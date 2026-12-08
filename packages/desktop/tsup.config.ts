@@ -256,6 +256,9 @@ export default defineConfig([
   {
     name: "main",
     entry: {
+      // 极薄启动壳：先启用 V8 编译缓存，再动态 import 真正的 main 入口（package.json main 指向它）。
+      // 两个都是 entry，esbuild 的 splitting 会把共享模块放进 chunk，不会重复打包整棵依赖图。
+      "main/bootstrap": "src/main/bootstrap.ts",
       "main/index": "src/main/index.ts",
       "preinstalled-tools/process": "src/preinstalled-tools/process.ts",
       "main/browserWebmRecorder": "src/main/browserView/electronBrowserWebmRecorder.ts",

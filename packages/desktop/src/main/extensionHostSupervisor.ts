@@ -21,6 +21,7 @@ import type {
   ExtensionHostSupervisorDeps,
 } from "#src/extension-host/contract.js";
 import { extensionHostModulePath } from "#src/main/desktopRuntimeEnv.js";
+import { resolveChildProcessCompileCacheDir } from "#src/main/mainCompileCache.js";
 
 /**
  * 5 分钟内最多自动重启 3 次，退避 1s、2s、4s；第 4 次崩溃时停止。
@@ -330,6 +331,12 @@ export function createExtensionHostSupervisor(
 
   const fork = (myGen: number, network: ExtensionHostNetworkSettings) => {
     const env = buildExtensionHostEnv(process.env, process.platform, network);
+    // 白名单刻意不继承整份进程环境；编译缓存目录是唯一额外注入的非业务变量，
+    // 让扩展进程冷启动复用 Main 的 code cache（Node 按版本分子目录，跨进程共享是安全的）。
+    const compileCacheDir = resolveChildProcessCompileCacheDir();
+    if (compileCacheDir) {
+      env.NODE_COMPILE_CACHE = compileCacheDir;
+    }
     log("info", `network ${describeNetworkSources(network)}`, { gen: myGen });
     const next = electronUtilityProcess.fork(extensionHostModulePath, [], {
       serviceName: "zcode-extension-host",

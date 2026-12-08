@@ -38,6 +38,7 @@ import {
 } from "./desktopZoom.js";
 import { exportLogs } from "./exportLogs.js";
 import { openResourceManager } from "./resourceManagerWindow.js";
+import { flushMainShutdownStateSync } from "./mainShutdownFlush.js";
 
 export const HELP_TOGGLE_DEV_TOOLS_MENU_ID = "help.toggle-dev-tools";
 export const HELP_TOGGLE_ZCODE_STDIO_TAP_MENU_ID = "help.toggle-zcode-stdio-tap";
@@ -129,6 +130,8 @@ export function restartAppAfterCrash(logger: { info: (...args: unknown[]) => voi
     logger.info("[crash-recovery] restarting application");
     // 崩溃后 renderer 或 Host 可能无法完成退出屏障；用户选择紧急重启时直接退出，
     // 不再走普通 quit 的确认和清理等待，否则重启按钮仍可能卡住。
+    // 但日志队列与编译缓存的同步收尾仍要做，崩溃现场最后几行不能丢。
+    flushMainShutdownStateSync();
     app.relaunch();
     app.exit(0);
   } catch (error) {
@@ -263,6 +266,9 @@ async function clearAllDataAndRelaunch(options: {
     options.logger.error("[clear-all-data] failed to clear session data:", error);
   }
 
+  // 清数据路径已 await 过退出屏障（beforeClearAllData）；这里同样是立即退出，
+  // 需要把屏障之后新产生的日志行同步落盘，否则用户导出的日志会缺尾巴。
+  flushMainShutdownStateSync();
   app.relaunch();
   app.exit(0);
 }

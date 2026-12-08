@@ -24,6 +24,7 @@ import {
   type UpdateStatePayload,
 } from "@zcode/shared";
 import { logger } from "./logger.js";
+import { flushMainShutdownStateSync } from "./mainShutdownFlush.js";
 import { readWindowsAuthenticodeSignature } from "../../scripts/powershell-command.mjs";
 
 export const CHECK_FOR_UPDATE_MENU_ID = "check-for-update";
@@ -142,6 +143,8 @@ function recoverFromFailedUpdateInstall(): void {
   quitAndInstallState = "recovering";
   logger.warn("[auto-update] install failed after shutdown started: relaunch app");
   app.relaunch();
+  // app.exit 不派发退出事件：退出前把最后的日志与编译缓存同步落盘。
+  flushMainShutdownStateSync();
   app.exit(0);
 }
 let devAutoUpdateVersionOverride: string | null = null;
@@ -767,6 +770,8 @@ async function quitAndInstallUpdate(rejectUnavailable = false, showLinuxAuthoriz
       // 避免点击“重启以更新”执行退出准备后停在无响应状态。
       logger.info("[auto-update] dev update install fallback: relaunch app");
       app.relaunch();
+      // 同上：立即退出前同步收尾日志与编译缓存。
+      flushMainShutdownStateSync();
       app.exit(0);
       return;
     }

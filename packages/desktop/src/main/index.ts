@@ -54,6 +54,7 @@ import {
   BrowserWindow,
   dialog,
   ipcMain,
+  Menu,
   MessageChannelMain,
   nativeImage,
   net,
@@ -112,7 +113,9 @@ import {
   HostMessageTypes,
   InternalChannels,
 } from "@zcode/shared";
-import { logger, webRemoteControlRelayLogger, flushLocalTtftLogs } from "./logger.js";
+import { logger, webRemoteControlRelayLogger, flushLocalTtftLogs, flushMainLogs } from "./logger.js";
+import { flushMainCompileCache } from "./mainCompileCache.js";
+import { flushMainShutdownStateSync } from "./mainShutdownFlush.js";
 import { markMainLaunchAppReady } from "./desktopLaunchMarks.js";
 import { createCuaPipFocusRouter, resolveCuaPipWindowKey } from "./cuaPipFocusRouter.js";
 import { createDesktopTelemetryFetch } from "./desktopTelemetryFetch.js";
@@ -373,6 +376,12 @@ if (!app.isPackaged && process.env.ZCODE_DISABLE_FIXED_REMOTE_DEBUGGING_PORT !==
 }
 
 app.setName(runtimeApplicationName);
+// Electron 在 ready 时会先构建一套默认菜单模板，随后 rebuildMenu() 立刻换成应用菜单。
+// 首个窗口前先清空可省掉这次构建（Windows/Linux 上省掉一整条可见菜单栏的创建）；
+// macOS 保留系统默认菜单直到自定义菜单安装，避免启动早期丢失 Cmd+Q/Cmd+C 等系统快捷键。
+if (process.platform !== "darwin") {
+  Menu.setApplicationMenu(null);
+}
 if (runtimeHomePath) {
   app.setPath("home", runtimeHomePath);
 }
@@ -1552,6 +1561,8 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
   markForceQuit(reason);
   windowsCuaOperationIndicator.dispose();
   browserScreenshotSurfaceCoordinator.dispose();
+  // 编译缓存是同步小文件写入；放在屏障最前，后面即便超时被带走也已经落盘。
+  flushMainCompileCache();
   // Bug 根因：资源样本改为 5 分钟窗口后，退出仍直接 stop 会清空未满窗口的数据。
   // 退出时只排空已存在的角色 / Agent 内存窗口，不启动新采样、目录扫描或外部探针。
   stopDesktopResourceTelemetry({ flushPendingWindows: true });
@@ -1589,6 +1600,9 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
     appTelemetryCore.flushPendingReports({ timeoutMs: 2_000 }),
     localTtftExporter.shutdown(),
     flushLocalTtftLogs(),
+    // 主日志队列是唯一的异步落盘出口；给它 250ms 上限，超时后由 exitPreparedApp 同步兜底，
+    // 不能因为磁盘慢把退出预算吃掉。
+    flushMainLogs({ timeoutMs: 250 }),
     rendererActionTraceBroker.shutdown().catch((error) => {
       logger.warn(`[app-quit] renderer action trace shutdown failed (${reason}):`, error);
     }),
@@ -1648,6 +1662,9 @@ function exitPreparedApp(reason: string): never | void {
     flushMainE2ECoverage((error) => {
       logger.warn("[e2e-coverage] main coverage flush failed", error);
     });
+    // app.exit / 外部 taskkill 都不派发退出事件，也不保证 Node 退出钩子执行：
+    // 真正结束进程前同步收尾日志队列与编译缓存，最后几行日志不能丢。
+    flushMainShutdownStateSync();
     // ChromeDriver 正在执行 deleteSession 时，Electron app.exit(0)
     // 和进程内的 process.kill 都可能被 Electron 生命周期吞掉。这里只在 E2E
     // run 身份明确、且 prepareAppQuit 已完成 host/agent 回收之后，启动独立系统
@@ -1666,6 +1683,7 @@ function exitPreparedApp(reason: string): never | void {
     killer.unref();
     return;
   }
+  flushMainShutdownStateSync();
   app.exit(0);
 }
 
@@ -2741,27 +2759,25 @@ app.whenReady().then(async () => {
     homeDir: app.getPath("home"),
     logger,
   });
-  await installWindowsOpenFolderContextMenu({
-    platform: process.platform,
-    executablePath: process.execPath,
-    argv: process.argv,
-    isDefaultApp: Boolean(process.defaultApp),
-    locale: currentApplicationLocale,
+
+  // 首窗前的三项初始化互不依赖，旧流程串行 await 会把三份延迟叠加进 T3-T6。
+  // 这里并行启动、在创建首窗前统一收口：renderer 不能早于这些策略/IPC 就绪发起请求或 attach guest。
+  const desktopChromiumNetworkPolicyPromise = applyDesktopChromiumNetworkPolicies(
+    session,
+    bootstrapSettings ?? {},
     logger,
-  });
-  try {
-    await applyDesktopChromiumNetworkPolicies(session, bootstrapSettings ?? {}, logger);
-  } catch (error) {
+  ).catch((error: unknown) => {
     logger.warn("[desktop-network] Chromium network policy bootstrap failed:", error);
-  }
+  });
 
   // 内置浏览器权限闸门（CNVD 未授权访问修复）：必须在任何 guest attach 前完成注册。
   // 弹窗桥把策略决策点接到主窗口 UI；store 落盘「访问此网站时允许/阻止」的站点同意记录。
   const embeddedBrowserPermissionUiBridge = createEmbeddedBrowserPermissionUiBridge({ logger });
   embeddedBrowserPermissionUiBridge.registerResolveListener();
   setActiveEmbeddedBrowserPermissionUiBridge(embeddedBrowserPermissionUiBridge);
-  try {
-    await applyEmbeddedBrowserPermissionPolicy(session.fromPartition(EMBEDDED_BROWSER_PARTITION), {
+  const embeddedBrowserPermissionPolicyPromise = applyEmbeddedBrowserPermissionPolicy(
+    session.fromPartition(EMBEDDED_BROWSER_PARTITION),
+    {
       logger,
       prompt: embeddedBrowserPermissionUiBridge.promptPermission,
       devicePicker: embeddedBrowserPermissionUiBridge.devicePicker,
@@ -2769,13 +2785,18 @@ app.whenReady().then(async () => {
       store: createEmbeddedBrowserSitePermissionStore(
         join(app.getPath("userData"), "embedded-browser-site-permissions.json"),
       ),
-    });
-  } catch (error) {
+    },
+  ).catch((error: unknown) => {
     logger.warn("[embedded-browser-permission] policy bootstrap failed:", error);
-  }
+  });
 
-  await hydratePendingPostUpdateReleaseNotes(mainSettingService);
-  logWindowsBundledRuntimeIntegrityDiagnostic();
+  // 更新说明恢复只影响更新 UI 与 ready 状态，不参与首屏渲染；与上面两项并行，不额外放大首窗等待。
+  // 结果必须在创建首窗前落地：窗口 dom-ready 时会同步 pending release notes 与 ready 更新状态。
+  const pendingPostUpdateReleaseNotesPromise = hydratePendingPostUpdateReleaseNotes(
+    mainSettingService,
+  ).catch((error: unknown) => {
+    logger.warn("[auto-update] pending update release notes hydration failed:", error);
+  });
 
   // 启动自动更新检查（后台执行，不阻塞主界面）
   // 个人系统始终启用更新检测，更新源在 autoUpdater 内固定为自有 GitHub Releases；
@@ -2938,6 +2959,8 @@ app.whenReady().then(async () => {
         isDefaultApp: Boolean(process.defaultApp),
         locale: currentApplicationLocale,
         logger,
+        stateFilePath: join(app.getPath("userData"), "windows-open-folder-menu.json"),
+        appVersion: ZCODE_VERSION,
       });
       configureDockMenu(
         () =>
@@ -3055,8 +3078,15 @@ app.whenReady().then(async () => {
     listSSHConfigAliases,
   });
 
-  // 等待 ARMS 完成 init（含渲染进程注入监听），避免首窗 dom-ready 早于 SDK 注册导致无上报
-  await armsInitPromise;
+  // 首窗前统一收口：网络策略、内置浏览器权限策略、更新说明恢复、ARMS 初始化。
+  // 四者从 whenReady 早期并行启动，这里只等最慢的一条；ARMS 必须早于首窗 dom-ready，
+  // 否则 SDK 注入晚于渲染进程就绪会零上报。
+  await Promise.all([
+    desktopChromiumNetworkPolicyPromise,
+    embeddedBrowserPermissionPolicyPromise,
+    pendingPostUpdateReleaseNotesPromise,
+    armsInitPromise,
+  ]);
 
   // ARMS init 完成后首次写入 user.name（落 device_mid）
   void armsUserIdentitySync.refresh();
@@ -3118,6 +3148,25 @@ app.whenReady().then(async () => {
   if (primaryWindow) {
     scheduleReportPerfAppStartAfterMainViewReady(primaryWindow.webContents, logger);
   }
+
+  // Windows Explorer 右键菜单安装要跑 ~8 次 reg.exe（每次都是一次进程创建 + 注册表事务），
+  // 旧流程在首窗前串行 await，直接把这段耗时搬进 T3-T6。改为首窗已创建后后台执行；
+  // 指纹未变化（同一版本/语言/路径/参数）时整段跳过。
+  if (process.platform === "win32") {
+    void installWindowsOpenFolderContextMenu({
+      platform: process.platform,
+      executablePath: process.execPath,
+      argv: process.argv,
+      isDefaultApp: Boolean(process.defaultApp),
+      locale: currentApplicationLocale,
+      logger,
+      stateFilePath: join(app.getPath("userData"), "windows-open-folder-menu.json"),
+      appVersion: ZCODE_VERSION,
+    });
+  }
+
+  // bundled runtime 完整性诊断只写日志，放在首窗之后，避免启动阶段 sync 扫描 resources。
+  logWindowsBundledRuntimeIntegrityDiagnostic();
 
   // 启动后检测 CPU 架构是否匹配（如 Apple 芯片误装 x64 版本经 Rosetta 转译运行），
   // 命中后异步弹框提示安装原生架构版本，不阻塞主界面。

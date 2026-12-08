@@ -56,6 +56,7 @@ import { BroadcastHub } from "./broadcastHub.js";
 import { bindDatabaseStartupRelay } from "./databaseStartupRelay.js";
 import { getMainLaunchPartialMarks } from "./desktopLaunchMarks.js";
 import { ingestHostNetworkObservations } from "./desktopNetworkTelemetry.js";
+import { resolveChildProcessCompileCacheDir } from "./mainCompileCache.js";
 import {
   buildHostProcessEnv,
   hostModulePath,
@@ -282,6 +283,11 @@ export function spawnHostProcess(
   // 与 Host 凭据服务共用同一路径解析入口，保证 Main 绑定的 cipher 与 Host 读写的文件一致。
   const credentialCipher = createSystemCredentialCipher({ filePath: getCredentialsFilePath() });
   const glmBinaryPath = resolveBundledGlmBinaryPath();
+  // Host 没有自己的 bootstrap，用 env 继承 Main 的 V8 编译缓存目录，冷启动少编译整棵 services 依赖图。
+  const compileCacheDir = resolveChildProcessCompileCacheDir();
+  const compileCacheEnv: Record<string, string> = compileCacheDir
+    ? { NODE_COMPILE_CACHE: compileCacheDir }
+    : {};
   const execArgv = [
     ...(RUNTIME_ZCODE_DEBUG ? [`--inspect-brk=${RUNTIME_ZCODE_DEBUG}`] : []),
     "--no-warnings",
@@ -292,6 +298,7 @@ export function spawnHostProcess(
     env: {
       ...buildHostProcessEnv(dependencies.hostProcessLocalEnv),
       ...buildHostE2ECoverageEnv(),
+      ...compileCacheEnv,
       ZCODE_PROCESS_LABEL: label,
       // macOS-only: the Computer Use Helper launcher runs inside this forked host utilityProcess, whose
       // code-signing identity is a nested Electron helper (NOT dev.zcode.app). Publish THIS (main

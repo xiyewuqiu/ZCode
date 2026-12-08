@@ -5,6 +5,7 @@ import { utilityProcess as electronUtilityProcess } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { HostMessageTypes } from "@zcode/shared";
 import { buildHostProcessEnv, schedulerModulePath } from "./desktopRuntimeEnv.js";
+import { resolveChildProcessCompileCacheDir } from "./mainCompileCache.js";
 import { ingestSchedulerSelfResourceSample } from "./processResourceSelfHeapSource.js";
 import { registerSchedulerProcess, unregisterSchedulerProcess } from "./resourceManagerWindow.js";
 import type {
@@ -59,11 +60,15 @@ export interface CronSchedulerHandle {
 const DISPOSE_FORCE_KILL_MS = 1_500;
 
 export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle {
+  // scheduler 与 Host 共用 Main 的 V8 编译缓存目录（Node 按版本分子目录），
+  // 避免常驻进程每次冷启动都重新编译 services 依赖图。
+  const compileCacheDir = resolveChildProcessCompileCacheDir();
   const child = electronUtilityProcess.fork(schedulerModulePath, [], {
     serviceName: "zcode-cron-scheduler",
     execArgv: ["--no-warnings"],
     env: {
       ...buildHostProcessEnv(deps.hostProcessLocalEnv),
+      ...(compileCacheDir ? { NODE_COMPILE_CACHE: compileCacheDir } : {}),
       ZCODE_PROCESS_LABEL: "scheduler",
     },
   });
