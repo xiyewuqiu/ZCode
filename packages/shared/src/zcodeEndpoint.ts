@@ -1,16 +1,21 @@
 import type { ZCodeEnv } from "./env.js";
 
+/**
+ * 唯一保留的上游 origin：仅用于手机远控 relay 与模型请求的 Source Header。
+ * 账号、Coding Plan、分享、反馈、遥测等业务接口全部下线，不再从这些 origin 派生业务 URL。
+ */
 export const DEFAULT_ZCODE_ENDPOINT_ORIGIN = "https://zcode.z.ai";
 export const TEST_ZCODE_ENDPOINT_ORIGIN = "https://zcode.z.ai";
-export const CODING_PLAN_LOCAL_WEBVIEW_ORIGIN = "http://localhost:3000";
-export const DEFAULT_BIGMODEL_API_ORIGIN = "https://bigmodel.cn";
-export const TEST_BIGMODEL_API_ORIGIN = "https://bigmodel.cn";
-export const DEFAULT_ZAI_OAUTH_ORIGIN = "https://chat.z.ai";
-export const TEST_ZAI_OAUTH_ORIGIN = "https://chat.z.ai";
-export const DEFAULT_ZAI_BUSINESS_BASE_URL = "https://api.z.ai";
-export const TEST_ZAI_BUSINESS_BASE_URL = "https://api.z.ai";
-export const DEFAULT_ZAI_OAUTH_CLIENT_ID = "client_P8X5CMWmlaRO9gyO-KSqtg";
-export const TEST_ZAI_OAUTH_CLIENT_ID = "client_P8X5CMWmlaRO9gyO-KSqtg";
+/** 官方 BigModel 业务接口已下线；保留导出名但不再提供可访问 origin。 */
+export const DEFAULT_BIGMODEL_API_ORIGIN = "";
+export const TEST_BIGMODEL_API_ORIGIN = "";
+/** 官方 Z.ai OAuth / 业务接口已下线。 */
+export const DEFAULT_ZAI_OAUTH_ORIGIN = "";
+export const TEST_ZAI_OAUTH_ORIGIN = "";
+export const DEFAULT_ZAI_BUSINESS_BASE_URL = "";
+export const TEST_ZAI_BUSINESS_BASE_URL = "";
+export const DEFAULT_ZAI_OAUTH_CLIENT_ID = "";
+export const TEST_ZAI_OAUTH_CLIENT_ID = "";
 export const DEFAULT_WEB_REMOTE_CONTROL_RELAY_WS_URL = "wss://zcode.z.ai/api/v1/remote/ws2";
 export const WEB_REMOTE_CONTROL_V4_MIN_APP_VERSION = "3.4.0";
 
@@ -126,15 +131,6 @@ function readRuntimeEnvValue(
   return value ? value : undefined;
 }
 
-function readRuntimeZCodeEnvScopedValue(
-  env: Record<string, string | undefined>,
-  zcodeEnv: ZCodeEnv,
-  testKey: string,
-  productionKey: string,
-): string | undefined {
-  return readRuntimeEnvValue(env, zcodeEnv === "production" ? productionKey : testKey);
-}
-
 export function normalizeZCodeEndpointOrigin(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) {
@@ -148,31 +144,14 @@ export function normalizeZCodeEndpointOrigin(value: string): string {
   return parsed.origin;
 }
 
-function isLoopbackHostname(hostname: string): boolean {
-  return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
-}
-
 export function isTrustedCodingPlanWebviewOrigin(
-  value: string | null | undefined,
-  options?: {
+  _value: string | null | undefined,
+  _options?: {
     e2eStoreBridgeEnabled?: boolean;
   },
 ): boolean {
-  if (!value) return false;
-  try {
-    const origin = normalizeZCodeEndpointOrigin(value);
-    if (
-      origin === DEFAULT_ZCODE_ENDPOINT_ORIGIN ||
-      origin === TEST_ZCODE_ENDPOINT_ORIGIN ||
-      origin === CODING_PLAN_LOCAL_WEBVIEW_ORIGIN
-    ) {
-      return true;
-    }
-    const parsed = new URL(origin);
-    return options?.e2eStoreBridgeEnabled === true && isLoopbackHostname(parsed.hostname);
-  } catch {
-    return false;
-  }
+  // Coding Plan 售卖页与官方账号体系已下线，任何 origin 都不再视为可嵌入业务页面。
+  return false;
 }
 
 export function resolveZCodeEndpointOrigin(options?: {
@@ -249,98 +228,49 @@ export function resolveWebRemoteControlRelayWsUrl(options?: {
   return origin.toString();
 }
 
-export function resolveBigModelApiOrigin(env: RuntimeBigModelApiEnv = {}): string {
-  const zcodeEnv = resolveRuntimeZCodeEnv(env);
-  const scopedBaseOrigin =
-    zcodeEnv === "production"
-      ? readRuntimeEnvValue(env, "BIGMODEL_PRODUCTION_API_BASE_URL")
-      : readRuntimeEnvValue(env, "BIGMODEL_TEST_API_BASE_URL");
-  const fallbackOrigin =
-    zcodeEnv === "production" ? DEFAULT_BIGMODEL_API_ORIGIN : TEST_BIGMODEL_API_ORIGIN;
-
-  return normalizeZCodeEndpointOrigin(
-    readRuntimeEnvValue(env, "BIGMODEL_API_BASE_URL") ?? scopedBaseOrigin ?? fallbackOrigin,
-  );
+/**
+ * 官方 BigModel / Z.ai 账号与业务接口（OAuth、Coding Plan、订阅、额度、购买）已整体下线。
+ * 以下构建器保留导出符号与返回类型，但恒为空串：调用方拿不到可访问地址，也不会产生网络请求。
+ * 模型推理仍使用用户自己配置的 Provider API URL，不经过这些函数。
+ */
+export function resolveBigModelApiOrigin(_env: RuntimeBigModelApiEnv = {}): string {
+  return "";
 }
 
-export function buildBigModelApiUrl(env: RuntimeBigModelApiEnv = {}, path: string): string {
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  return `${resolveBigModelApiOrigin(env)}${normalizedPath}`;
+export function buildBigModelApiUrl(_env: RuntimeBigModelApiEnv = {}, _path: string): string {
+  return "";
 }
 
-export function buildBigModelCodingPlanPersonalManageUrl(env: RuntimeBigModelApiEnv = {}): string {
-  // 修复原因：BigModel Coding Plan 管理页要跟随 ZCODE_ENV；
-  // 测试环境如果继续写死 bigmodel.cn，会把测试账号带到生产套餐页。
-  return buildBigModelApiUrl(env, "/coding-plan/personal/overview");
+export function buildBigModelCodingPlanPersonalManageUrl(_env: RuntimeBigModelApiEnv = {}): string {
+  return "";
 }
 
-export function buildBigModelCodingPlanTeamManageUrl(env: RuntimeBigModelApiEnv = {}): string {
-  return buildBigModelApiUrl(env, "/coding-plan/team/plans");
+export function buildBigModelCodingPlanTeamManageUrl(_env: RuntimeBigModelApiEnv = {}): string {
+  return "";
 }
 
-export function resolveZaiOAuthOrigin(env: RuntimeZaiEndpointEnv = {}): string {
-  const zcodeEnv = resolveRuntimeZCodeEnv(env);
-  const scopedOrigin = readRuntimeZCodeEnvScopedValue(
-    env,
-    zcodeEnv,
-    "ZAI_TEST_OAUTH_ORIGIN",
-    "ZAI_PRODUCTION_OAUTH_ORIGIN",
-  );
-  const fallbackOrigin =
-    zcodeEnv === "production" ? DEFAULT_ZAI_OAUTH_ORIGIN : TEST_ZAI_OAUTH_ORIGIN;
-
-  return normalizeZCodeEndpointOrigin(
-    readRuntimeEnvValue(env, "ZAI_OAUTH_ORIGIN") ?? scopedOrigin ?? fallbackOrigin,
-  );
+export function resolveZaiOAuthOrigin(_env: RuntimeZaiEndpointEnv = {}): string {
+  return "";
 }
 
-export function resolveZaiBusinessBaseUrl(env: RuntimeZaiEndpointEnv = {}): string {
-  const zcodeEnv = resolveRuntimeZCodeEnv(env);
-  const scopedOrigin = readRuntimeZCodeEnvScopedValue(
-    env,
-    zcodeEnv,
-    "ZAI_TEST_BUSINESS_BASE_URL",
-    "ZAI_PRODUCTION_BUSINESS_BASE_URL",
-  );
-  const fallbackOrigin =
-    zcodeEnv === "production" ? DEFAULT_ZAI_BUSINESS_BASE_URL : TEST_ZAI_BUSINESS_BASE_URL;
-
-  return normalizeZCodeEndpointOrigin(
-    readRuntimeEnvValue(env, "ZAI_BUSINESS_BASE_URL") ?? scopedOrigin ?? fallbackOrigin,
-  );
+export function resolveZaiBusinessBaseUrl(_env: RuntimeZaiEndpointEnv = {}): string {
+  return "";
 }
 
-export function resolveZaiOAuthClientId(env: RuntimeZaiEndpointEnv = {}): string {
-  const zcodeEnv = resolveRuntimeZCodeEnv(env);
-  const scopedClientId = readRuntimeZCodeEnvScopedValue(
-    env,
-    zcodeEnv,
-    "ZAI_TEST_OAUTH_CLIENT_ID",
-    "ZAI_PRODUCTION_OAUTH_CLIENT_ID",
-  );
-  const fallbackClientId =
-    zcodeEnv === "production" ? DEFAULT_ZAI_OAUTH_CLIENT_ID : TEST_ZAI_OAUTH_CLIENT_ID;
-
-  return (
-    readRuntimeEnvValue(env, "ZAI_OAUTH_CLIENT_ID") ??
-    scopedClientId ??
-    readRuntimeEnvValue(env, "ZAI_OAUTH_APP_ID") ??
-    fallbackClientId
-  );
+export function resolveZaiOAuthClientId(_env: RuntimeZaiEndpointEnv = {}): string {
+  return "";
 }
 
-export function buildZaiOAuthUrl(origin: string, path: string): string {
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  return `${normalizeZCodeEndpointOrigin(origin)}${normalizedPath}`;
+export function buildZaiOAuthUrl(_origin: string, _path: string): string {
+  return "";
 }
 
-export function buildRuntimeZaiOAuthUrl(env: RuntimeZaiEndpointEnv = {}, path: string): string {
-  return buildZaiOAuthUrl(resolveZaiOAuthOrigin(env), path);
+export function buildRuntimeZaiOAuthUrl(_env: RuntimeZaiEndpointEnv = {}, _path: string): string {
+  return "";
 }
 
-export function buildRuntimeZaiBusinessUrl(env: RuntimeZaiEndpointEnv = {}, path: string): string {
-  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
-  return `${resolveZaiBusinessBaseUrl(env)}${normalizedPath}`;
+export function buildRuntimeZaiBusinessUrl(_env: RuntimeZaiEndpointEnv = {}, _path: string): string {
+  return "";
 }
 
 export function resolveRuntimeProductEndpointConfig(
@@ -373,15 +303,16 @@ export function buildZCodeEndpointUrls(
 
   return {
     origin: normalizedOrigin,
-    apiBaseUrl: `${normalizedOrigin}/api/v1`,
+    // 官方 API / 登录 / 反馈 / 分享回调 / Coding Plan 计费均已下线；保留字段避免消费方编译失败。
+    apiBaseUrl: "",
     remoteUrl: `${normalizedOrigin}/remote/${remoteVersion}`,
-    webRemoteCallbackUrl: `${normalizedOrigin}/remote/v4`,
-    webShareCallbackUrl: `${normalizedOrigin}/cn/share/callback`,
+    webRemoteCallbackUrl: "",
+    webShareCallbackUrl: "",
     relayWsUrl: `${wsOrigin}/api/v1/remote/ws2`,
-    zcodePlanOpenAiBaseUrl: `${normalizedOrigin}/api/v1/zcode-plan`,
-    zcodePlanAnthropicBaseUrl: `${normalizedOrigin}/api/v1/zcode-plan/anthropic`,
-    zcodePlanBillingCurrentUrl: `${normalizedOrigin}/api/v1/zcode-plan/billing/current`,
-    zcodePlanBillingBalanceUrl: `${normalizedOrigin}/api/v1/zcode-plan/billing/balance`,
+    zcodePlanOpenAiBaseUrl: "",
+    zcodePlanAnthropicBaseUrl: "",
+    zcodePlanBillingCurrentUrl: "",
+    zcodePlanBillingBalanceUrl: "",
   };
 }
 

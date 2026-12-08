@@ -15,49 +15,24 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value != null;
 }
 
-function sanitizeUrl(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+/**
+ * 官方反馈与社群渠道已下线：即使本地/远端配置里仍有 URL 也不再读取。
+ * 保留导出签名供 Desktop/Web 编译，返回禁用值。
+ */
+export function getFeedbackUrlFromConfig(_config: unknown): undefined {
+  return undefined;
 }
 
-export function getFeedbackUrlFromConfig(config: unknown): string | undefined {
-  if (!isRecord(config)) {
-    return undefined;
-  }
-
-  return sanitizeUrl((config as RemoteAppConfigLike).feedback_url);
+export function getFeedbackApiBaseFromConfig(_config: unknown): undefined {
+  return undefined;
 }
 
-export function getFeedbackApiBaseFromConfig(config: unknown): string | undefined {
-  if (!isRecord(config)) {
-    return undefined;
-  }
-
-  return sanitizeUrl((config as RemoteAppConfigLike).feedback_api_base);
+export function getFeedbackUseExternalFormFromConfig(_config: unknown): false {
+  return false;
 }
 
-export function getFeedbackUseExternalFormFromConfig(config: unknown): boolean {
-  if (!isRecord(config)) {
-    return false;
-  }
-
-  const value = (config as RemoteAppConfigLike).feedback_use_external_form;
-  return value === true || value === "true";
-}
-
-export function getCommunityUrlsFromConfig(config: unknown): LocaleUrlMap {
-  if (!isRecord(config)) {
-    return {};
-  }
-
-  const rawCommunityUrls = (config as RemoteAppConfigLike).community_urls;
-  if (!isRecord(rawCommunityUrls)) {
-    return {};
-  }
-
-  return {
-    "zh-CN": sanitizeUrl(rawCommunityUrls["zh-CN"]),
-    "en-US": sanitizeUrl(rawCommunityUrls["en-US"]),
-  };
+export function getCommunityUrlsFromConfig(_config: unknown): LocaleUrlMap {
+  return {};
 }
 
 export function getCommunityUrlFromConfig(config: unknown, locale: Locale): string | undefined {

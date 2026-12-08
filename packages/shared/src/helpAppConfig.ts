@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { buildZCodeEndpointUrls } from "./zcodeEndpoint.js";
 import { getCommunityUrlFromConfigs, getFeedbackUrlFromConfig } from "./remoteAppConfig.js";
 
 const helpConfigSchema = z.object({
@@ -13,21 +12,18 @@ const helpConfigSchema = z.object({
   feedback_url: z.string().optional().catch(undefined),
   feedback_use_external_form: z.boolean().optional().catch(undefined),
 });
-const envelopeSchema = z.object({
-  code: z.literal(0),
-  data: z.object({ configs: z.object({ feedbackUrl: helpConfigSchema }) }),
-});
 export type HelpAppConfig = z.infer<typeof helpConfigSchema>;
 
+/**
+ * 官方 `/api/v1/client/configs` 帮助配置入口已下线；保留函数签名，返回空 URL。
+ * 调用方应把空串视为「无远端帮助配置」，不要发起请求。
+ */
 export function buildHelpAppConfigUrl(
-  endpoint: string,
-  version: string,
-  platform?: string,
+  _endpoint: string,
+  _version: string,
+  _platform?: string,
 ): string {
-  const url = new URL("/api/v1/client/configs", buildZCodeEndpointUrls(endpoint).origin);
-  url.searchParams.set("app_version", version);
-  if (platform) url.searchParams.set("platform", platform);
-  return url.toString();
+  return "";
 }
 
 export function resolveHelpAppConfig(remote: unknown, local: unknown): HelpAppConfig {
@@ -45,50 +41,18 @@ export function resolveHelpAppConfig(remote: unknown, local: unknown): HelpAppCo
   };
 }
 
-/** 帮助配置仅做内存缓存；可选登录身份不同的响应不能互相复用。 */
-export function createHelpAppConfigReader(options: {
-  fetchImpl: typeof fetch;
-  now?: () => number;
-}) {
-  const entries = new Map<
-    string,
-    { expiresAt: number; value?: HelpAppConfig; pending?: Promise<HelpAppConfig> }
-  >();
-  const now = options.now ?? Date.now;
-  return async (url: string, headers?: RequestInit["headers"]): Promise<HelpAppConfig> => {
-    for (const [key, entry] of entries) {
-      if (!entry.pending && entry.expiresAt <= now()) entries.delete(key);
-    }
-    const key = JSON.stringify([url, new Headers(headers).get("authorization")]);
-    const cached = entries.get(key);
-    if (cached?.pending) return cached.pending;
-    if (cached?.value && cached.expiresAt > now()) return cached.value;
-    const entry: { expiresAt: number; value?: HelpAppConfig; pending?: Promise<HelpAppConfig> } = {
-      expiresAt: 0,
-    };
-    entries.set(key, entry);
-    entry.pending = (async () => {
-      const response = await options.fetchImpl(url, {
-        method: "GET",
-        cache: "no-store",
-        credentials: "omit",
-        redirect: "error",
-        headers,
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) throw new Error(`Help config HTTP ${response.status}`);
-      const value = envelopeSchema.parse(await response.json()).data.configs.feedbackUrl;
-      entry.value = value;
-      entry.expiresAt = now() + 60 * 60 * 1000;
-      return value;
-    })();
-    try {
-      return await entry.pending;
-    } catch (error) {
-      entries.delete(key);
-      throw error;
-    } finally {
-      entry.pending = undefined;
-    }
-  };
+/**
+ * 只保留内存读取面：不接收 fetch、不设置缓存或超时，永远返回本地空配置。
+ * 官方远端帮助/反馈配置不再拉取。
+ */
+export function createHelpAppConfigReader(
+  _options: {
+    fetchImpl?: typeof fetch;
+    now?: () => number;
+  } = {},
+) {
+  return async (
+    _url: string,
+    _headers?: RequestInit["headers"],
+  ): Promise<HelpAppConfig> => resolveHelpAppConfig(undefined, undefined);
 }

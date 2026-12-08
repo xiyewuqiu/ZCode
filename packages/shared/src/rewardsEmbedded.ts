@@ -13,54 +13,30 @@ export const rewardsContextSchema = z.object({
 });
 export type RewardsContext = z.infer<typeof rewardsContextSchema>;
 
+/**
+ * 官方 Rewards 页面已下线：不再信任任何 rewards URL，也不再派生上游 origin。
+ * 保留导出符号供 UI/Desktop 编译；返回空值表示入口不可用且不会打开浏览器页面。
+ */
 export function isTrustedRewardsUrl(
-  value: string,
-  options: { dev?: boolean; e2e?: boolean } = {},
+  _value: string,
+  _options: { dev?: boolean; e2e?: boolean } = {},
 ): boolean {
-  try {
-    const url = new URL(value);
-    if (url.username || url.password) return false;
-    const trusted =
-      ["https://zcode.z.ai", "https://zcode.z.ai"].includes(url.origin) ||
-      (options.dev === true && url.origin === "http://localhost:3000") ||
-      (options.e2e === true &&
-        url.protocol === "http:" &&
-        ["127.0.0.1", "localhost"].includes(url.hostname));
-    return (
-      trusted &&
-      /^\/(cn|en)\/rewards\/?$/.test(url.pathname) &&
-      url.searchParams.get("embedded") === "app"
-    );
-  } catch {
-    return false;
-  }
+  return false;
 }
 
-export function resolveRewardsOrigin(options: {
+export function resolveRewardsOrigin(_options: {
   env: "test" | "production";
   dev?: boolean;
   override?: string;
   e2e?: boolean;
 }): string {
-  try {
-    if (
-      options.override &&
-      isTrustedRewardsUrl(buildRewardsUrl(options.override, "en-US", "zai-dark"), options)
-    )
-      return new URL(options.override).origin;
-  } catch {
-    // 配置值非法时回到受信任的环境地址，不让菜单点击直接抛异常。
-  }
-  return options.env === "test" ? "https://zcode.z.ai" : "https://zcode.z.ai";
+  return "";
 }
 
 export function buildRewardsUrl(
-  origin: string,
-  locale: string,
-  theme: RewardsContext["theme"],
+  _origin: string,
+  _locale: string,
+  _theme: RewardsContext["theme"],
 ): string {
-  const url = new URL(`/${locale === "zh-CN" ? "cn" : "en"}/rewards`, origin);
-  url.searchParams.set("embedded", "app");
-  url.searchParams.set("theme", theme);
-  return url.toString();
+  return "";
 }
