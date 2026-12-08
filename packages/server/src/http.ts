@@ -147,9 +147,8 @@ export interface HttpServerOptions {
   migrationFailedPathCount?: number;
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
   name?: string;
+  /** 仅允许回环地址；缺省 127.0.0.1，非回环值会让 createHttpServer 拒绝启动。 */
   host?: string;
-  authRequired?: boolean;
-  authToken?: string;
   spaFallback?: boolean;
   staticRoot?: string;
   workspaces?: ServerRemoteWorkspaceInfo[];
@@ -187,7 +186,9 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
       : {}),
     version: ZCODE_VERSION,
     protocolVersion: SERVER_REMOTE_PROTOCOL_VERSION,
-    authRequired: options.authRequired ?? Boolean(readTrimmedEnv("ZCODE_SERVER_TOKEN")),
+    // 个人构建的 HTTP Server 只在本机回环地址监听，且不提供账号登录；wire 字段保留给
+    // 远程连接协议做能力判断，但这里恒为 false。
+    authRequired: false,
     workspaces: resolveServerWorkspaces(options),
     compatibility: ZCODE_COMPATIBILITY_MANIFEST,
     migration: { failedPathCount: options.migrationFailedPathCount ?? 0 },
@@ -201,8 +202,6 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
     },
   });
 }
-
-const zcodeLiteTokenCookieName = "zcode_lite_token";
 
 const staticMimeTypes: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
@@ -223,50 +222,32 @@ const staticMimeTypes: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
-function parseCookieHeader(header: string | undefined): Map<string, string> {
-  const cookies = new Map<string, string>();
-  if (!header) {
-    return cookies;
-  }
-  for (const part of header.split(";")) {
-    const separator = part.indexOf("=");
-    if (separator <= 0) {
-      continue;
-    }
-    const name = part.slice(0, separator).trim();
-    const value = part.slice(separator + 1).trim();
-    if (name) {
-      cookies.set(name, value);
-    }
-  }
-  return cookies;
-}
-
-function hasValidLiteToken(c: Context, token: string): boolean {
-  const authorization = c.req.header("authorization");
-  if (
-    authorization?.startsWith("Bearer ") &&
-    authorization.slice("Bearer ".length).trim() === token
-  ) {
-    return true;
-  }
-  const url = new URL(c.req.url);
-  if (url.searchParams.get("token") === token) {
-    c.header(
-      "Set-Cookie",
-      `${zcodeLiteTokenCookieName}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax`,
-    );
-    return true;
-  }
-  return parseCookieHeader(c.req.header("cookie")).get(zcodeLiteTokenCookieName) === token;
-}
-
-function isTokenProtectedPath(pathname: string): boolean {
+// `/ws` 与 `/api` 是 RPC/接口保留路径。它们即使没有命中具体路由，也不能回落到
+// index.html；否则客户端会把 HTML 当 JSON/WebSocket 响应解析。
+function isReservedServerPath(pathname: string): boolean {
   return pathname === "/ws" || pathname.startsWith("/ws/") || pathname.startsWith("/api/");
 }
 
 function isStaticFallbackAllowed(pathname: string): boolean {
-  return !isTokenProtectedPath(pathname);
+  return !isReservedServerPath(pathname);
+}
+
+// 个人构建不接账号认证，因此只能监听回环地址；非回环绑定必须 fail-closed，
+// 避免把本机 RPC 和文件访问能力无认证暴露到局域网。
+const LOOPBACK_HOST_NAMES = new Set(["127.0.0.1", "::1", "localhost"]);
+
+export function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOST_NAMES.has(host.trim().toLowerCase());
+}
+
+export function resolveListenHost(host: string | undefined): string {
+  const listenHost = host?.trim() || "127.0.0.1";
+  if (!isLoopbackHost(listenHost)) {
+    throw new Error(
+      `ZCode personal server only listens on loopback addresses; refusing non-loopback host: ${listenHost}`,
+    );
+  }
+  return listenHost;
 }
 
 // 盘符路径（"Z:/x"、"Z:\x"、"Z:x"）在 Windows 的 path.resolve 下会被当作绝对/盘符相对
@@ -349,19 +330,7 @@ export function createHttpServer(
   const app = new Hono();
   const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
   const hostCapabilities = createHostCapabilityStore();
-
-  const authToken = options.authToken?.trim();
-  if (authToken) {
-    app.use("*", async (c, next) => {
-      const pathname = new URL(c.req.url).pathname;
-      const validToken = hasValidLiteToken(c, authToken);
-      if (!isTokenProtectedPath(pathname) || validToken) {
-        await next();
-        return;
-      }
-      return c.json({ error: "Unauthorized" }, 401);
-    });
-  }
+  const listenHost = resolveListenHost(options.host);
 
   app.get("/api/server-info", (c) => c.json(createServerInfo(options)));
   app.post("/api/rpc-host-capability", (c) => c.json(hostCapabilities.issue()));
@@ -469,10 +438,9 @@ export function createHttpServer(
     });
   }
 
-  const server = serve({ fetch: app.fetch, hostname: options.host, port }, () => {
+  const server = serve({ fetch: app.fetch, hostname: listenHost, port }, () => {
     const address = server.address();
     const listenPort = typeof address === "object" && address ? address.port : port;
-    const listenHost = options.host?.trim() || "localhost";
     log(`http://${listenHost}:${listenPort}`);
   });
 

@@ -15,6 +15,20 @@ export interface WebRemoteControlScreenCopy {
 
 const WEB_REMOTE_CONTROL_SCREEN_COPY = {
   "zh-CN": {
+    "auth-required": {
+      tone: "neutral",
+      badge: "本版本不可用",
+      title: "Web 远程控制未启用",
+      description:
+        "Web 远程控制需要 ZCode 账号会话。当前个人构建启动时不登录账号，因此配对入口已停用。",
+      detailLabel: "限制说明",
+      nextStepsTitle: "可以做什么",
+      nextSteps: [
+        "直接使用桌面端或 zcode --web 打开本地工作区。",
+        "远程控制只在已有账号会话时可用，不需要为它先登录。",
+      ],
+      action: "重新加载",
+    },
     "device-not-owned": {
       tone: "warning",
       badge: "账号不匹配",
@@ -140,6 +154,20 @@ const WEB_REMOTE_CONTROL_SCREEN_COPY = {
     },
   },
   "en-US": {
+    "auth-required": {
+      tone: "neutral",
+      badge: "Unavailable in this build",
+      title: "Web Remote Control Is Disabled",
+      description:
+        "Web remote control needs a ZCode account session. This personal build starts without an account, so the pairing entry is disabled.",
+      detailLabel: "Limitation",
+      nextStepsTitle: "What you can do",
+      nextSteps: [
+        "Use the desktop app or the local zcode --web workspace directly.",
+        "Remote control is only available when an account session already exists; it never blocks startup with a login gate.",
+      ],
+      action: "Reload",
+    },
     "device-not-owned": {
       tone: "warning",
       badge: "Account mismatch",
@@ -296,7 +324,7 @@ const WEB_REMOTE_CONTROL_SCREEN_COPY = {
   },
 } satisfies Record<
   WebRemoteControlScreenLocale,
-  Record<Exclude<WebRemoteControlFailureReason, "auth-required">, WebRemoteControlScreenCopy>
+  Record<WebRemoteControlFailureReason, WebRemoteControlScreenCopy>
 >;
 
 export function resolveWebRemoteControlScreenLocale(
@@ -309,7 +337,5 @@ export function resolveWebRemoteControlScreenCopy(
   failure: WebRemoteControlFailure,
   locale: WebRemoteControlScreenLocale,
 ): WebRemoteControlScreenCopy {
-  // auth-required 由入口回登录页；此处仅作为非入口调用者的防御性兜底。
-  const reason = failure.reason === "auth-required" ? "relay-unavailable" : failure.reason;
-  return WEB_REMOTE_CONTROL_SCREEN_COPY[locale][reason];
+  return WEB_REMOTE_CONTROL_SCREEN_COPY[locale][failure.reason];
 }

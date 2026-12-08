@@ -311,7 +311,6 @@ export type TuiOptions = {
   initialModel?: string;
   initialResult?: TuiSubmitPromptResult;
   initialThoughtLevel?: string;
-  loginRequired?: boolean;
   locale?: SupportedLocale;
   theme?: UiThemePreference;
   initialThemeMode?: UiThemeMode;
@@ -352,11 +351,16 @@ export type TuiStartupOptions = Pick<
   | "initialMode"
   | "initialModel"
   | "initialThoughtLevel"
-  | "loginRequired"
   | "locale"
   | "theme"
   | "modelOptions"
   | "effortOptions"
   | "slashCommands"
   | "workspaceGitBranch"
->;
+> & {
+  /**
+   * 旧启动元数据里的模型可用性标记。个人构建不再据此显示登录门禁；
+   * 保留字段只为 CLI 启动元数据结构不变，TUI 不读取。
+   */
+  loginRequired?: boolean;
+};

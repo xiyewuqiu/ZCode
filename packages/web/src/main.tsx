@@ -41,7 +41,6 @@ import {
 } from "@zcode/client";
 
 import { WebCallbackPage } from "./auth/WebCallbackPage.js";
-import { WebLoginPage } from "./auth/WebLoginPage.js";
 import { createWebAuthService } from "./auth/webAuthService.js";
 import { WEB_ZAI_OAUTH_CONFIG, resolveWebAuthDevReturnTo } from "./auth/webZaiOAuthConfig.js";
 import {
@@ -77,7 +76,6 @@ import type {
 
 import {
   WebRemoteControlEntry,
-  isWebRemoteControlOAuthCallback,
   type WebRemoteControlEntryConnection,
   createWebRemoteControlV2TokenClient,
   readKnownDevices,
@@ -257,15 +255,8 @@ function renderWebRemoteControlFailure(failure: WebRemoteControlFailure): void {
     <WebRemoteControlFailureScreen
       failure={failure}
       locale={resolveWebRemoteControlScreenLocale(navigator.language)}
-      primaryActionLabel={
-        failure.reason === "device-not-owned"
-          ? isZhLocale()
-            ? "切换账号"
-            : "Switch account"
-          : undefined
-      }
       secondaryAction={
-        isWebRemoteControlRoute()
+        failure.reason !== "auth-required" && isWebRemoteControlRoute()
           ? {
               label: isZhLocale() ? "选择其他设备" : "Choose another device",
               onClick: () => {
@@ -274,36 +265,33 @@ function renderWebRemoteControlFailure(failure: WebRemoteControlFailure): void {
             }
           : undefined
       }
-      onReload={() => {
-        if (failure.reason === "device-not-owned") void remoteEntry.switchAccount();
-        else window.location.reload();
-      }}
+      onReload={() => window.location.reload()}
     />,
   );
 }
 
 function isWebOAuthCallback(params: URLSearchParams): boolean {
+  // 个人构建没有账号登录门禁，只保留云端会话分享 owner 登录的回调入口。
   return (
-    isWebRemoteControlOAuthCallback(new URL(window.location.href)) ||
-    (["/cn/share/callback", "/share/callback"].includes(window.location.pathname) &&
-      params.has("state") &&
-      // BigModel 的 authCode 要先进入回调页，才能由 provider 归一化为 code。
-      (params.has("code") || params.has("authCode") || params.has("error")))
+    ["/cn/share/callback", "/share/callback"].includes(window.location.pathname) &&
+    params.has("state") &&
+    // BigModel 的 authCode 要先进入回调页，才能由 provider 归一化为 code。
+    (params.has("code") || params.has("authCode") || params.has("error"))
   );
 }
 
 function renderWebAuthCallbackPage(): void {
-  document.title = "ZCode - Web Remote Control Sign In";
+  document.title = "ZCode - Sign In";
   // 区域登录的 state 来自服务端，回跳地址只记在 pending 里；必须在 handleCallback 取出前读取。
   const safeRetryTarget = webAuthService.resolveCallbackReturnTo(window.location.href);
   root.render(
     <WebCallbackPage
       authService={webAuthService}
       onSuccess={({ appReturnTo }) => {
-        window.location.replace(appReturnTo ?? "/remote/v4");
+        window.location.replace(appReturnTo ?? "/");
       }}
       onRetry={() => {
-        window.location.replace(safeRetryTarget ?? "/remote/v4");
+        window.location.replace(safeRetryTarget ?? "/");
       }}
     />,
   );
@@ -383,13 +371,6 @@ async function renderConversationSharePage(): Promise<void> {
   );
 }
 
-function renderWebLoginPage(): void {
-  document.title = "ZCode - Web Remote Control Sign In";
-  root.render(
-    <WebLoginPage onLogin={(provider, signal) => remoteEntry.startLogin(provider, signal)} />,
-  );
-}
-
 // 访问 window.localStorage 本身在部分浏览器会抛错，统一包在方法里交给调用方兜底。
 const webRemoteControlStorage: Pick<Storage, "getItem" | "setItem"> = {
   getItem: (key) => window.localStorage.getItem(key),
@@ -410,15 +391,12 @@ const remoteEntry = new WebRemoteControlEntry({
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   },
-  loginOptions: { devReturnTo: resolveWebAuthDevReturnTo(WEB_ZAI_OAUTH_CONFIG) },
   token: createWebRemoteControlV2TokenClient(window.location.origin),
   connect: (connection) => {
     void bootstrapExternalRelayWebRemoteControl(connection);
   },
   onView: (view) => {
-    if (view.kind === "callback") renderWebAuthCallbackPage();
-    else if (view.kind === "login") renderWebLoginPage();
-    else if (view.kind === "devices") {
+    if (view.kind === "devices") {
       document.title = "ZCode - Web Remote Control";
       root.render(
         <WebRemoteControlDeviceListPage
@@ -426,9 +404,6 @@ const remoteEntry = new WebRemoteControlEntry({
           onSelect={(sid) => remoteEntry.selectDevice(sid)}
           onRefresh={() => {
             void remoteEntry.refreshDevices();
-          }}
-          onSwitchAccount={() => {
-            void remoteEntry.switchAccount();
           }}
           locale={resolveWebRemoteControlScreenLocale(navigator.language)}
         />,
@@ -1831,7 +1806,7 @@ async function bootstrapExternalRelayWebRemoteControl(
 
 async function bootstrapWebApp() {
   const params = new URLSearchParams(window.location.search);
-  if (isWebRemoteControlRoute() || isWebRemoteControlOAuthCallback(new URL(window.location.href))) {
+  if (isWebRemoteControlRoute()) {
     document.documentElement.lang = resolveWebRemoteControlScreenLocale(navigator.language);
   }
   if (isWebOAuthCallback(params)) {

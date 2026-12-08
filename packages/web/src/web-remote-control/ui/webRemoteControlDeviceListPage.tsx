@@ -14,13 +14,10 @@ import type {
 } from "#src/web-remote-control/contract.js";
 
 import type { WebRemoteControlScreenLocale } from "#src/web-remote-control/domain/webRemoteControlScreenCopy.js";
-import { WebRemoteControlSwitchAccountDialog } from "#src/web-remote-control/ui/webRemoteControlSwitchAccountDialog.js";
 
 const copyByLocale = {
   "zh-CN": {
     title: "选择电脑",
-    switchAccount: "切换",
-    switchAccountFallback: "切换账号",
     refresh: "刷新",
     loading: "正在加载设备…",
     online: "在线",
@@ -34,8 +31,6 @@ const copyByLocale = {
   },
   "en-US": {
     title: "Choose a computer",
-    switchAccount: "Switch",
-    switchAccountFallback: "Switch account",
     refresh: "Refresh",
     loading: "Loading devices…",
     online: "Online",
@@ -64,7 +59,6 @@ interface WebRemoteControlDeviceListPageProps {
   locale: WebRemoteControlScreenLocale;
   onSelect(sid: string): void;
   onRefresh(): void;
-  onSwitchAccount(): void;
   /** 多连接弹层的“启动于”相对时间基准，测试注入。 */
   now?: () => number;
 }
@@ -178,30 +172,11 @@ function DeviceSection({
 
 function AccountRow({
   account,
-  copy,
-  locale,
-  onSwitchAccount,
 }: {
   account?: WebRemoteControlDeviceListAccount;
-  copy: DeviceListCopy;
-  locale: WebRemoteControlScreenLocale;
-  onSwitchAccount(): void;
 }) {
-  const switchButton = (label: string) => (
-    <WebRemoteControlSwitchAccountDialog locale={locale} onConfirm={onSwitchAccount}>
-      <Button
-        type="button"
-        variant="ghost"
-        className="-my-2 h-9 shrink-0 rounded-lg px-2 font-medium focus-visible:bg-hover"
-      >
-        {label}
-      </Button>
-    </WebRemoteControlSwitchAccountDialog>
-  );
   if (!account) {
-    return (
-      <div className="-ml-2 mt-1 flex items-center">{switchButton(copy.switchAccountFallback)}</div>
-    );
+    return null;
   }
   return (
     <div className="mt-1 flex min-w-0 items-center gap-2 text-ui-sm text-foreground-subtle">
@@ -223,7 +198,6 @@ function AccountRow({
       <span className="min-w-0 truncate">
         {account.displayName} · {PROVIDER_LABELS[account.provider]}
       </span>
-      {switchButton(copy.switchAccount)}
     </div>
   );
 }
@@ -233,7 +207,6 @@ export function WebRemoteControlDeviceListPage({
   locale,
   onSelect,
   onRefresh,
-  onSwitchAccount,
   now = () => Date.now(),
 }: WebRemoteControlDeviceListPageProps) {
   const copy = copyByLocale[locale];
@@ -272,12 +245,7 @@ export function WebRemoteControlDeviceListPage({
             />
           </Button>
         </div>
-        <AccountRow
-          account={view.account}
-          copy={copy}
-          locale={locale}
-          onSwitchAccount={onSwitchAccount}
-        />
+        <AccountRow account={view.account} />
 
         {view.error ? (
           <p role="alert" className="mt-5 px-1 text-ui-sm text-destructive">

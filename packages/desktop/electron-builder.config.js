@@ -304,6 +304,36 @@ const PACKAGING_PRUNE_PATTERNS = [
   "!node_modules/nan/**",
 ];
 
+// Windows 生产包只保留运行时 JS / 原生 addon / 数据文件。下面都是构建链或调试产物，
+// 运行时不会加载：PDB 调试符号、链接器中间文件、TypeScript 声明与增量缓存。
+// 角色链（@wdio/webdriverio）、打包工具（@electron/*）和 E2E 报告包只在开发工作区使用，
+// 显式排除可避免 pnpm collector 在 hoisted 布局下把它们带进安装包。
+// 不移除 node-pty prebuild、keyring .node 或 out/ 下的运行时资产。
+const WINDOWS_PRODUCTION_PRUNE_PATTERNS =
+  targetPlatform.os === "win32"
+    ? [
+        "!**/*.pdb",
+        "!**/*.lib",
+        "!**/*.exp",
+        "!**/*.ilk",
+        "!**/*.d.ts",
+        "!**/*.d.mts",
+        "!**/*.d.cts",
+        "!**/*.tsbuildinfo",
+        "!**/*.dSYM/**",
+        "!node_modules/**/docs/**",
+        "!node_modules/**/coverage/**",
+        "!node_modules/**/.github/**",
+        "!node_modules/**/.vscode/**",
+        "!node_modules/**/.idea/**",
+        "!node_modules/@wdio/**",
+        "!node_modules/wdio-*/**",
+        "!node_modules/webdriverio/**",
+        "!node_modules/@electron/**",
+        "!node_modules/@zcode/e2e-report/**",
+      ]
+    : [];
+
 function buildDesktopArtifactName(platformName, extension = "${ext}") {
   // 测试环境产物必须和正式安装包文件名区分，避免上传、下载或人工验收时混用。
   return `\${productName}-\${version}-${platformName}-\${arch}${desktopArtifactEnvSuffix}.${extension}`;
@@ -690,6 +720,7 @@ export default {
     // app.asar 会把桌面端运行时 node_modules 一并打进去，依赖包自带的 .map / README
     // 默认也会原样进入安装包。这里统一在主包层做一次裁剪，只移除非运行时文件，LICENSE 继续保留。
     ...PACKAGING_PRUNE_PATTERNS,
+    ...WINDOWS_PRODUCTION_PRUNE_PATTERNS,
     ...createDesktopNativePackagePrunePatterns(targetPlatform.key),
     "!node_modules/@zcode/**",
     "!node_modules/react/**",

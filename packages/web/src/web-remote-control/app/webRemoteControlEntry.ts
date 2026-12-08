@@ -7,23 +7,11 @@ import type {
 import type { WebRemoteControlRelayV2Device } from "@zcode/shared/web-remote-relay";
 import { parseWebRemoteControlExternalQrParams, type WebRemoteControlFailure } from "@zcode/shared";
 import { WebRemoteControlV2ConnectionError } from "@zcode/shared/web-remote-relay";
-import type { WebOAuthProviderId } from "#src/auth/contract.js";
 import { groupWebRemoteControlDevices } from "#src/web-remote-control/domain/webRemoteControlDeviceGroups.js";
 import {
   readKnownDevices,
   rememberKnownDevices,
 } from "#src/web-remote-control/app/webRemoteControlKnownDevices.js";
-
-export function isWebRemoteControlOAuthCallback(url: URL): boolean {
-  return (
-    ["/remote/v4", "/remote/v4/"].includes(url.pathname) &&
-    url.searchParams.has("state") &&
-    // BigModel 使用 authCode；必须先进入既有回调校验，不能落回未登录门禁。
-    (url.searchParams.has("code") ||
-      url.searchParams.has("authCode") ||
-      url.searchParams.has("error"))
-  );
-}
 
 const LAST_DEVICE_KEY = "zcode-web-remote-last-device-sid";
 const LAST_DEVICE_MID_KEY = "zcode-web-remote-last-device-mid";
@@ -97,12 +85,10 @@ export class WebRemoteControlEntry {
   async start(): Promise<void> {
     this.reset();
     const url = new URL(this.options.getHref());
-    if (isWebRemoteControlOAuthCallback(url)) {
-      this.options.onView({ kind: "callback" });
-      return;
-    }
+    // 个人构建不提供账号登录门禁；没有账号会话时 remote control 作为独立能力停用，
+    // 不能把整个 Web workbench 重定向到登录页。
     if (!this.options.auth.getZCodeJwtToken()) {
-      this.options.onView({ kind: "login" });
+      this.showUnavailable();
       return;
     }
     const params = parseWebRemoteControlExternalQrParams(url.searchParams);
@@ -115,6 +101,10 @@ export class WebRemoteControlEntry {
       return;
     }
     this.connect({ ...params, deviceSid: params.deviceSid });
+  }
+
+  private showUnavailable(): void {
+    this.options.onView({ kind: "failure", failure: { reason: "auth-required" } });
   }
 
   private async openDevices(autoConnect: boolean): Promise<void> {
@@ -153,7 +143,7 @@ export class WebRemoteControlEntry {
     if (list.request) return list.request;
     const jwt = this.options.auth.getZCodeJwtToken();
     const revision = this.options.auth.getSessionRevision();
-    if (!jwt) return this.switchAccount();
+    if (!jwt) return this.showUnavailable();
     if (list.acceptedJwt && !this.matchesSession(list.acceptedJwt, list.acceptedRevision ?? null))
       return this.start();
     const { signal } = this.scope;
@@ -185,7 +175,7 @@ export class WebRemoteControlEntry {
           error instanceof WebRemoteControlV2ConnectionError &&
           error.reason === "auth-required"
         ) {
-          await this.switchAccount();
+          this.showUnavailable();
           return;
         }
         list.view = { ...list.view, loading: false, error: true };
@@ -243,7 +233,7 @@ export class WebRemoteControlEntry {
     const { signal } = this.scope;
     const jwt = this.options.auth.getZCodeJwtToken();
     const revision = this.options.auth.getSessionRevision();
-    if (!jwt) return this.switchAccount();
+    if (!jwt) return this.showUnavailable();
     try {
       const devices = await this.options.devices(jwt, signal);
       if (signal.aborted) return;
@@ -271,7 +261,7 @@ export class WebRemoteControlEntry {
       if (signal.aborted) return;
       if (!this.matchesSession(jwt, revision)) return this.start();
       if (error instanceof WebRemoteControlV2ConnectionError && error.reason === "auth-required")
-        return this.switchAccount();
+        return this.showUnavailable();
     }
     this.options.onView({ kind: "failure", failure });
   }
@@ -335,27 +325,11 @@ export class WebRemoteControlEntry {
       },
       onFailure: (failure) => {
         if (signal.aborted) return;
-        if (failure.reason === "auth-required") void this.switchAccount();
+        if (failure.reason === "auth-required") this.showUnavailable();
         else if (resolveLostTarget && LOST_TARGET_FAILURES.has(failure.reason))
           void this.resolveLostTarget(params, failure);
         else this.options.onView({ kind: "failure", failure });
       },
     });
-  }
-
-  startLogin(provider?: WebOAuthProviderId, signal?: AbortSignal): Promise<void> {
-    return this.options.auth.startLogin({
-      ...this.options.loginOptions,
-      ...(provider ? { provider } : {}),
-      appReturnTo: this.options.getHref(),
-      signal,
-    });
-  }
-
-  async switchAccount(): Promise<void> {
-    this.reset();
-    const { signal } = this.scope;
-    await this.options.auth.logout();
-    if (!signal.aborted) this.options.onView({ kind: "login" });
   }
 }

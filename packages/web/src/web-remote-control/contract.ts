@@ -17,7 +17,7 @@ export interface KnownDevice {
   platform?: string;
 }
 
-/** 设备页账号行的只读展示资料；不是登录事实，登录门禁仍以 JWT 为准。 */
+/** 设备页账号行的只读展示资料；不是登录事实，remote control 可用性仍以现有账号会话 JWT 为准。 */
 export interface WebRemoteControlDeviceListAccount {
   displayName: string;
   avatarUrl?: string;
@@ -33,7 +33,6 @@ export type WebRemoteControlDeviceListView = {
 };
 
 export type WebRemoteControlEntryView =
-  | { kind: "callback" | "login" }
   | WebRemoteControlDeviceListView
   | { kind: "failure"; failure: WebRemoteControlFailure };
 
@@ -47,14 +46,10 @@ export interface WebRemoteControlEntryConnection {
 
 export interface WebRemoteControlEntryOptions {
   // 浏览器 location/history/storage 经现有边界注入，不另存一份登录事实。
+  // 个人构建没有账号登录门禁；remote control 只在已有账号会话时可用。
   auth: Pick<
     WebAuthService,
-    | "getZCodeJwtToken"
-    | "getSessionRevision"
-    | "subscribeSessionChange"
-    | "getActiveAccount"
-    | "startLogin"
-    | "logout"
+    "getZCodeJwtToken" | "getSessionRevision" | "subscribeSessionChange" | "getActiveAccount"
   >;
   getHref(): string;
   replaceHref(href: string): void;
@@ -62,7 +57,6 @@ export interface WebRemoteControlEntryOptions {
   locale: "zh-CN" | "en-US";
   devices(jwt: string, signal: AbortSignal): Promise<WebRemoteControlRelayV2Device[]>;
   subscribeVisible(listener: () => void): () => void;
-  loginOptions?: Parameters<WebAuthService["startLogin"]>[0];
   token(jwt: string, signal: AbortSignal): Promise<string>;
   connect(connection: WebRemoteControlEntryConnection): void;
   onView(view: WebRemoteControlEntryView): void;

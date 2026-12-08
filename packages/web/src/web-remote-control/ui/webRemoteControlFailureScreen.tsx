@@ -1,6 +1,5 @@
 import { Button } from "@zcode/ui/button";
 import type { WebRemoteControlFailure } from "@zcode/shared";
-import { WebRemoteControlSwitchAccountDialog } from "#src/web-remote-control/ui/webRemoteControlSwitchAccountDialog.js";
 
 import {
   resolveWebRemoteControlScreenCopy,
@@ -100,13 +99,7 @@ export function WebRemoteControlFailureScreen({
           </section>
         ) : null}
 
-        {failure.reason === "device-not-owned" ? (
-          <WebRemoteControlSwitchAccountDialog locale={locale} onConfirm={onReload}>
-            <Button type="button" className="mt-5 w-full">
-              {primaryActionLabel ?? copy.action}
-            </Button>
-          </WebRemoteControlSwitchAccountDialog>
-        ) : (
+        {failure.reason === "auth-required" ? null : (
           <Button type="button" className="mt-5 w-full" onClick={onReload}>
             {primaryActionLabel ?? copy.action}
           </Button>
