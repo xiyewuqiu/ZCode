@@ -115,7 +115,7 @@ export class InlineReasoningStreamFilter {
   }
 
   private handleTextStart(event: TextStartEvent): ModelStreamEvent[] {
-    this.currentTextId = event.id;
+    this.currentTextId = event.id ?? this.currentTextId;
     this.currentTextReplay = event.providerReplay;
     if (this.mode === "text" || this.mode === "done") return [event];
     // 判定完成前先扣住 start，避免为纯思考块创建空的正文块。
@@ -128,7 +128,7 @@ export class InlineReasoningStreamFilter {
   ): ModelStreamEvent[] {
     if (this.mode === "text" || this.mode === "done") return [event];
 
-    this.currentTextId = event.id;
+    this.currentTextId = event.id ?? this.currentTextId;
     this.currentTextReplay = event.providerReplay;
     this.buffer += event.text;
     if (this.mode === "pending") {

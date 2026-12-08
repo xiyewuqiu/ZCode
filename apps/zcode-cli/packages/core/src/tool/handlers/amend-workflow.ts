@@ -381,7 +381,6 @@ export const amendWorkflowToolEntry: ToolEntry = {
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
     // 与 CreateWorkflow 同一道编排门；本会话自己的 run 由权限服务的 owner 规则放行。
-    alwaysAsk: false,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

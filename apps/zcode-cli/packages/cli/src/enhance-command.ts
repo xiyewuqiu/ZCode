@@ -108,7 +108,7 @@ export async function runEnhanceCommand(
         enhancer.cancel(requestId);
       },
       cleanup: async () => {
-        await promptHandler.close?.();
+        await promptHandler?.close?.();
         // 进程级 workspace engine 注册表只在这里释放一次；--enhance 本身不建会话回合。
         await disposeContextEngines();
       },
@@ -136,7 +136,7 @@ export async function runEnhanceCommand(
       if (typeof subscription === "function") subscription();
       else subscription.dispose();
     }
-    await promptHandler.close?.();
+    await promptHandler?.close?.();
     // CLI 正常退出：释放进程级 workspace engine 注册表（幂等）。
     await disposeContextEngines();
   }

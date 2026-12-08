@@ -58,18 +58,11 @@ export function pickOrgAndProject(customerInfo: RemoteCustomerInfo): {
 export class AccountProviderApiKeyResolver {
   readonly tokenClient: ProjectAccessTokenClient;
   constructor(
-    fetchRemoteData: <T>(url: string, init: RequestInit) => Promise<T | null>,
+    _fetchRemoteData: <T>(url: string, init: RequestInit) => Promise<T | null>,
     tokenClient?: ProjectAccessTokenClient,
   ) {
-    this.tokenClient =
-      tokenClient ??
-      new ProjectAccessTokenClient({
-        request: async (url, init) => ({
-          code: 200,
-          data: await fetchRemoteData(url, init),
-        }),
-        observe: (event) => log.warn(undefined, "项目 Token 获取失败", event),
-      });
+    // 官方 project access token 已禁用；保留参数以兼容现有装配，但不再构造带网络回调的 client。
+    this.tokenClient = tokenClient ?? new ProjectAccessTokenClient();
   }
 
   async resolveProviderApiKey(

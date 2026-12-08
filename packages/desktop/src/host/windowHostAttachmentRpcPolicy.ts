@@ -74,6 +74,11 @@ const WEB_REMOTE_REPLAYABLE_ALLOWED_CHANNELS = new Set<string>([
   ServiceChannels.Bots,
   ServiceChannels.Feedback,
   ServiceChannels.PromptAttachmentTransfer,
+  // 手机 web 远控复用同一 ConversationComposer：漏放行时索引胶囊和提示词增强按钮
+  // 会走 Unknown channel 并固定等待 1s 超时。两者都只作用于当前 workspace 的输入区，
+  // 不扩大文件/终端之外的 Host 权限面。
+  ServiceChannels.Context,
+  ServiceChannels.PromptEnhancer,
   ServiceChannels.OffPeakTask,
 ]);
 

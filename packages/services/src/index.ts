@@ -300,6 +300,7 @@ export {
 export { IVoiceInputService } from "./voice-input/index.js";
 export type { VoiceInputErrorCode, VoiceInputEvent } from "./voice-input/index.js";
 export { IMcpSyncService } from "./mcp-sync/mcpSync.js";
+export { BUILTIN_MCP_SERVER_TEMPLATES } from "./mcp-sync/mcpServerTemplates.js";
 export { IPluginSyncService } from "./plugin-sync/pluginSync.js";
 export {
   ICuaPermissionService,

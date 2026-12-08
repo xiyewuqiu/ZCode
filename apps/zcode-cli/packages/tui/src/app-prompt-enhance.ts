@@ -184,9 +184,11 @@ export function usePromptEnhancement({
         return;
       }
       const requestId = randomUUID();
-      const focusFiles = draftAttachmentsRef.current
-        .filter((attachment) => attachment.type === "file" && draft.includes(attachment.placeholder))
-        .map((attachment) => attachment.path);
+      const focusFiles = draftAttachmentsRef.current.flatMap((attachment) =>
+        attachment.type === "file" && draft.includes(attachment.placeholder)
+          ? [attachment.path]
+          : [],
+      );
       const recentMessages = collectRecentMessages(messages);
       const request: PromptEnhanceRequest = {
         requestId,

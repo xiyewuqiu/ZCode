@@ -19,6 +19,20 @@ import type { IContextService } from "./context.js";
 
 const log = createServiceLogger("context-service");
 
+/**
+ * 每个 Host 进程允许驻留的 workspace 引擎数。
+ * 引擎只在被使用时创建；超出上限按最近使用淘汰空闲引擎，避免 engines Map 随访问过的
+ * workspace 数量无界增长（缓存索引本体在磁盘，淘汰后可重新加载）。
+ */
+const MAX_WORKSPACE_ENGINES = 8;
+
+interface EngineEntry {
+  engine: ContextEngine;
+  lastUsed: number;
+  /** 正在使用该引擎的调用数（含后台索引）；非 0 时不能被淘汰。 */
+  active: number;
+}
+
 export interface ContextService extends IContextService {
   /** 释放所有 workspace 的索引；由 Host 的 dispose 生命周期调用。 */
   dispose(): Promise<void>;
@@ -59,7 +73,7 @@ function toSnapshot(
  * 索引/查询完成后发布，不额外起 timer。
  */
 export function createContextService(options: CreateContextServiceOptions = {}): ContextService {
-  const engines = new Map<string, ContextEngine>();
+  const engines = new Map<string, EngineEntry>();
   const emitter = new Emitter<ContextStatusSnapshot>();
   const logger: ContextEngineLogger = {
     debug: (...args: unknown[]) => log.debug(undefined, ...args),
@@ -67,18 +81,73 @@ export function createContextService(options: CreateContextServiceOptions = {}):
   };
   const createEngine = options.createEngine ?? createContextEngine;
   let disposed = false;
+  let usageClock = 0;
 
-  const getEngine = (workspacePath: string): ContextEngine => {
+  const disposeEngine = (engine: ContextEngine): void => {
+    void engine.dispose().catch((error) => {
+      log.warn(undefined, "释放 Context Engine 失败", error);
+    });
+  };
+
+  /** 淘汰判据必须是无异常的：trimEngines 在操作 finally 里执行，不能覆盖原调用的结果。 */
+  const isEvictable = (key: string, entry: EngineEntry): boolean => {
+    if (entry.active !== 0) return false;
+    try {
+      return !entry.engine.getStatus(key).indexing;
+    } catch {
+      return false;
+    }
+  };
+
+  /**
+   * 只淘汰空闲且未在索引的引擎：调用方仍持有引用（active > 0）时不 dispose，
+   * 避免在途查询拿到已释放实例。每次操作结束都会重试，Map 最终收敛到上限。
+   */
+  const trimEngines = (): void => {
+    if (disposed || engines.size <= MAX_WORKSPACE_ENGINES) return;
+    const candidates = [...engines.entries()]
+      .filter(([key, entry]) => isEvictable(key, entry))
+      .sort((left, right) => left[1].lastUsed - right[1].lastUsed);
+    for (const [key, entry] of candidates) {
+      if (engines.size <= MAX_WORKSPACE_ENGINES) break;
+      engines.delete(key);
+      disposeEngine(entry.engine);
+    }
+  };
+
+  const getEngineEntry = (workspacePath: string): EngineEntry => {
     if (disposed) {
       throw new Error("context service is disposed");
     }
     const key = resolve(workspacePath);
-    let engine = engines.get(key);
-    if (!engine) {
-      engine = createEngine({ cacheDir: workspaceCacheDir(key), logger });
-      engines.set(key, engine);
+    const existing = engines.get(key);
+    if (existing) {
+      existing.lastUsed = ++usageClock;
+      return existing;
     }
-    return engine;
+    const entry: EngineEntry = {
+      engine: createEngine({ cacheDir: workspaceCacheDir(key), logger }),
+      lastUsed: ++usageClock,
+      active: 0,
+    };
+    engines.set(key, entry);
+    // 不在插入时立即 trim：此时 entry.active 还是 0，若其它引擎都在用，刚创建的引擎
+    // 可能成为唯一候选而被淘汰。runWithEngine 的 finally 会在调用结束后统一收敛上限。
+    return entry;
+  };
+
+  const runWithEngine = async <T>(
+    workspacePath: string,
+    operation: (engine: ContextEngine, entry: EngineEntry) => Promise<T>,
+  ): Promise<T> => {
+    const entry = getEngineEntry(workspacePath);
+    entry.active += 1;
+    try {
+      return await operation(entry.engine, entry);
+    } finally {
+      entry.active -= 1;
+      trimEngines();
+    }
   };
 
   const emitStatus = (workspacePath: string, engine: ContextEngine): void => {
@@ -90,26 +159,33 @@ export function createContextService(options: CreateContextServiceOptions = {}):
     }
   };
 
-  const startIndexing = (workspacePath: string, engine: ContextEngine): void => {
-    void engine
+  const startIndexing = (workspacePath: string, entry: EngineEntry): void => {
+    // 后台索引也计入 active：索引期间引擎不能被 LRU 淘汰，否则结果会落在已释放实例上。
+    entry.active += 1;
+    void entry.engine
       .refresh(workspacePath)
-      .then(() => emitStatus(workspacePath, engine))
+      .then(() => emitStatus(workspacePath, entry.engine))
       .catch((error) => {
         log.warn(undefined, "后台索引失败", {
           workspacePath,
           error: error instanceof Error ? error.message : String(error),
         });
+      })
+      .finally(() => {
+        entry.active -= 1;
+        trimEngines();
       });
   };
 
   const status = async (workspacePath: string): Promise<ContextStatusSnapshot> => {
-    const engine = getEngine(workspacePath);
-    const current = engine.getStatus(workspacePath);
-    // getStatus 本身不触发索引；首次读取时补一次后台刷新，保证 UI 不需要额外调用。
-    if (!current.ready && !current.indexing) {
-      startIndexing(workspacePath, engine);
-    }
-    return toSnapshot(workspacePath, engine.getStatus(workspacePath));
+    return runWithEngine(workspacePath, async (engine, entry) => {
+      const current = engine.getStatus(workspacePath);
+      // getStatus 本身不触发索引；首次读取时补一次后台刷新，保证 UI 不需要额外调用。
+      if (!current.ready && !current.indexing) {
+        startIndexing(workspacePath, entry);
+      }
+      return toSnapshot(workspacePath, engine.getStatus(workspacePath));
+    });
   };
 
   return {
@@ -118,30 +194,33 @@ export function createContextService(options: CreateContextServiceOptions = {}):
     getStatus: status,
 
     async refresh(workspacePath: string): Promise<ContextStatusSnapshot> {
-      const engine = getEngine(workspacePath);
-      await engine.refresh(workspacePath);
-      const snapshot = toSnapshot(workspacePath, engine.getStatus(workspacePath));
-      emitStatus(workspacePath, engine);
-      return snapshot;
+      return runWithEngine(workspacePath, async (engine) => {
+        await engine.refresh(workspacePath);
+        const snapshot = toSnapshot(workspacePath, engine.getStatus(workspacePath));
+        emitStatus(workspacePath, engine);
+        return snapshot;
+      });
     },
 
     async query(input: ContextQueryInput): Promise<ContextQueryResult> {
-      const engine = getEngine(input.workspacePath);
-      try {
-        return await engine.queryContext(input);
-      } finally {
-        // 查询可能触发首次索引或后台刷新；完成后再广播状态，UI 才能拿到真实计数。
-        emitStatus(input.workspacePath, engine);
-      }
+      return runWithEngine(input.workspacePath, async (engine) => {
+        try {
+          return await engine.queryContext(input);
+        } finally {
+          // 查询可能触发首次索引或后台刷新；完成后再广播状态，UI 才能拿到真实计数。
+          emitStatus(input.workspacePath, engine);
+        }
+      });
     },
 
     async getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult> {
-      const engine = getEngine(input.workspacePath);
-      try {
-        return await engine.getRepoSymbolMap(input);
-      } finally {
-        emitStatus(input.workspacePath, engine);
-      }
+      return runWithEngine(input.workspacePath, async (engine) => {
+        try {
+          return await engine.getRepoSymbolMap(input);
+        } finally {
+          emitStatus(input.workspacePath, engine);
+        }
+      });
     },
 
     async dispose(): Promise<void> {
@@ -151,8 +230,8 @@ export function createContextService(options: CreateContextServiceOptions = {}):
       engines.clear();
       emitter.dispose();
       await Promise.all(
-        activeEngines.map((engine) =>
-          engine.dispose().catch((error) => {
+        activeEngines.map((entry) =>
+          entry.engine.dispose().catch((error) => {
             log.warn(undefined, "释放 Context Engine 失败", error);
           }),
         ),

@@ -54,6 +54,23 @@ export interface McpServerConfig {
   [key: string]: any;
 }
 
+/**
+ * 内置 MCP 服务器模板（设置页的可选项）。
+ *
+ * 模板只是一份可写入 `mcp.servers` 的本地 stdio 配置，不带依赖、不自动安装；
+ * `config.enabled === false` 表示默认停用，必须由用户显式启用后才会被 Agent 拉起。
+ */
+export interface McpServerTemplate {
+  /** 稳定标识，同时作为建议的 server name。 */
+  id: string;
+  /** 设置页展示名称；不参与运行。 */
+  displayName: string;
+  /** 一句话说明模板用途；不参与运行。 */
+  description: string;
+  /** 可直接 upsert 的配置；默认停用由 `enabled: false` 表达。 */
+  config: McpServerConfig;
+}
+
 export type McpServerStatus =
   | "connected"
   | "disconnected"

@@ -2875,8 +2875,9 @@ export function createLocalServices(options: {
     apiClient,
     onProviderLogout: handleOAuthProviderLogout,
   });
-  associatedProfileRefreshRef.current = async (expected) => {
-    await oauthService.refreshAccountProfile(expected);
+  associatedProfileRefreshRef.current = async () => {
+    // 官方账号资料刷新已禁用；OAuthService 只保留零参数的本地 no-op 合同。
+    await oauthService.refreshAccountProfile();
   };
   const zcodeJwtLogoutLogger = createServiceLogger("zcode-jwt-logout");
   zcodeJwtLogoutHandlerRef.current = (input, headers) => {

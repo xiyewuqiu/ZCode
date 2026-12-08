@@ -151,7 +151,7 @@ export function createCodingPlanApiKeyResolver(
     trace?: TraceContext;
   }>();
   const client = new ProjectAccessTokenClient({
-    request: (url, init) =>
+    request: (url: string, init: RequestInit) =>
       requestTokenJson(
         options.httpClient,
         url,

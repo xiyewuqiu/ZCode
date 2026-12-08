@@ -338,7 +338,6 @@ export const fillWorkflowHoleToolEntry: ToolEntry = {
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
     // 与 CreateWorkflow / AmendWorkflow 同属编排面，在 child 里不注册；主会话按全量授权执行。
-    alwaysAsk: false,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

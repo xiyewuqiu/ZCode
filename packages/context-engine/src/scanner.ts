@@ -1,10 +1,15 @@
 import type { Dirent } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import ignore from "ignore";
+import ignoreModule from "ignore";
+import type { Ignore, Options } from "ignore";
 import type { ContextEngineLogger, ContextLanguage } from "./contract.js";
 import { detectFileKind, isBlacklistedDirectory, isBlacklistedFile } from "./languages.js";
 import { yieldToEventLoop } from "./async.js";
+
+// ignore 是 CJS 默认导出函数；NodeNext + verbatimModuleSyntax 下 TS 会把它降级成命名空间类型，
+// 这里显式恢复可调用签名，运行时的 default import 仍是 module.exports 函数。
+const ignore = ignoreModule as unknown as (options?: Options) => Ignore;
 
 const MAX_DIRECTORY_DEPTH = 40;
 const YIELD_EVERY_ENTRIES = 256;

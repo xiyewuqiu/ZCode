@@ -16,6 +16,7 @@ import {
   resolveWebRemoteControlRelayWsUrl,
   matchesWebRemoteControlRoutePath,
   resolveWebRemoteControlWorkspaceKey,
+  type ContextStatusSnapshot,
 } from "@zcode/shared";
 /* eslint-disable max-lines -- Web 远程控制启动、错误页和 web 平台桥接暂时集中在入口编排。 */
 import type { ComponentProps } from "react";
@@ -677,6 +678,31 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
       adopt: async () => {},
       cancel: async () => {},
       cleanup: async () => {},
+    }),
+    // 未连接 bridge 时输入区仍会挂载索引胶囊与增强按钮；返回空状态/显式失败，避免 Unknown channel 等待。
+    contextService: createEmptyHomeOnlyService<RootServices["contextService"]>({
+      getStatus: async (workspacePath: string): Promise<ContextStatusSnapshot> => ({
+        workspacePath,
+        ready: false,
+        indexing: false,
+        fileCount: 0,
+        symbolCount: 0,
+        lastIndexedAt: null,
+      }),
+      refresh: async (workspacePath: string): Promise<ContextStatusSnapshot> => ({
+        workspacePath,
+        ready: false,
+        indexing: false,
+        fileCount: 0,
+        symbolCount: 0,
+        lastIndexedAt: null,
+      }),
+      query: async () => ({ items: [], total: 0 }),
+      getRepoSymbolMap: async () => ({ text: "", fileCount: 0, symbolCount: 0 }),
+    }),
+    promptEnhancerService: createEmptyHomeOnlyService<RootServices["promptEnhancerService"]>({
+      enhance: unsupported("promptEnhancerService.enhance"),
+      cancel: () => {},
     }),
     botsService: createUnsupportedHomeOnlyService<RootServices["botsService"]>("botsService"),
     fileWatcherService: createEmptyHomeOnlyService<RootServices["fileWatcherService"]>({

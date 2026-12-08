@@ -2,6 +2,7 @@ import type {
   LoadCliMcpFromUserDirectoryRequest,
   LoadCliMcpFromUserDirectoryResult,
   McpDataSyncPayload,
+  McpServerTemplate,
   SaveCliMcpToUserDirectoryRequest,
   ZCodeAgentMcpServer,
   ZCodeMcpListMode,
@@ -33,6 +34,11 @@ export interface IMcpSyncService extends IDataSyncCategoryService<McpDataSyncPay
   }): Promise<ZCodeMcpListResult>;
   setWorkspaceMcpTrust?(params: WorkspaceMcpTrustDecision): Promise<ZCodeWorkspaceMcpTrustResult>;
   saveMcpToUserDirectory(payload: SaveCliMcpToUserDirectoryRequest): Promise<void>;
+  /**
+   * 内置可选 MCP 模板：只读、默认停用，不写入任何配置。
+   * 用户选择后再通过 `saveMcpToUserDirectory` 的 upsert 写入，避免模板自动改变现有默认值。
+   */
+  listMcpServerTemplates(): Promise<readonly McpServerTemplate[]>;
 }
 
 export const IMcpSyncService = createServiceDescriptor<IMcpSyncService>(ServiceChannels.McpSync);

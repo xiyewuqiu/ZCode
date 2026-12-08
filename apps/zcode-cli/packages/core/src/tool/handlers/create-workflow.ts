@@ -429,7 +429,6 @@ export const createWorkflowToolEntry: ToolEntry = {
     denyPriority: "beforeAsk",
     // workflow 是一整块执行 + 模型调用，属于编排面：在 child 里没有确认窗口，因此不注册
     // （见 runtime/helpers/tool-allowlist.ts）；在主会话里按本会话的全量授权直接执行。
-    alwaysAsk: false,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

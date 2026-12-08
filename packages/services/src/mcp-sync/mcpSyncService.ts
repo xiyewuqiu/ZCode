@@ -13,6 +13,7 @@ import type {
   SettingsDirectorySource,
 } from "@zcode/shared";
 import type { IMcpSyncService } from "./mcpSync.js";
+import { BUILTIN_MCP_SERVER_TEMPLATES } from "./mcpServerTemplates.js";
 import { createMcpDataSyncMethods } from "../data-sync/node.js";
 import { createServiceLogger } from "../logger/serviceLogger.js";
 
@@ -96,6 +97,16 @@ export function createMcpSyncService(
     },
     async saveMcpToUserDirectory(payload) {
       await saveMcpToUserDirectory(payload);
+    },
+    async listMcpServerTemplates() {
+      // 模板是进程内常量；复制一层，避免本地调用方通过引用改写后续读取结果。
+      return BUILTIN_MCP_SERVER_TEMPLATES.map((template) => ({
+        ...template,
+        config: {
+          ...template.config,
+          ...(template.config.args ? { args: [...template.config.args] } : {}),
+        },
+      }));
     },
   };
 }

@@ -287,7 +287,6 @@ export const saveWorkflowToolEntry: ToolEntry = {
     denyPriority: "beforeAsk",
     // 写进仓库的东西会被提交、被别人看见、以后被再次运行；本会话的全量授权覆盖它，
     // 在 child 里则不经编排面（见 runtime/helpers/tool-allowlist.ts）。
-    alwaysAsk: false,
     askOptions: { allowAlways: false },
   },
   resultBudget: {

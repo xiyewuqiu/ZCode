@@ -251,7 +251,12 @@ export function createServerRemoteWorkspaceServiceCollection(params: {
     .register(
       IPromptAttachmentTransferService,
       params.connectionServices.promptAttachmentTransferService,
-    );
+    )
+    // Bug 原因：合同和注册清单已声明 context/prompt-enhancer，但全转发集合漏了实际 register，
+    // 下面的完整性检查会在建立远程 workspace 时直接抛错。索引与提示词增强属于目标 Environment
+    // 的文件事实，必须由远端 Host 提供，不能回落到本机 base services。
+    .register(IContextService, params.connectionServices.contextService)
+    .register(IPromptEnhancerService, params.connectionServices.promptEnhancerService);
   // 新频道必须以握手能力为准；客户端总能生成 proxy，不能用对象存在性判断旧 Server 支持。
   if (params.virtualProjects) {
     if (

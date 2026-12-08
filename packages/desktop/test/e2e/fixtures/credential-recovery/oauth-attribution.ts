@@ -23,7 +23,7 @@ const results = [];
 try {
   for (const provider of ["zai", "bigmodel"] as const) {
     await writeFile(file, "{}");
-    const flow = await oauth.startOAuth(provider);
+    const flow = await oauth.startOAuth();
     await writeFile(file, '{"unfinished":');
     const inspection = await credential.inspectStore();
     assert.equal(inspection.status, "corrupt");
@@ -39,13 +39,13 @@ try {
     assert.equal(await readFile(file, "utf8"), empty);
     assert.equal(await readFile(`${file}.recovery-generation`, "utf8"), generation);
     assert.equal(await credential.load("oauth:login_attribution"), null);
-    const fresh = await oauth.startOAuth(provider);
+    const fresh = await oauth.startOAuth();
     assert.equal((await oauth.handleCallback(callback(fresh.state)))?.kind, "attribution");
     assert.deepEqual(JSON.parse((await credential.load("oauth:login_attribution"))!), {
       utm_source: `synthetic-${provider}`,
     });
     await assert.rejects(oauth.handleCallback(callback(fresh.state)), /归因回调已处理/);
-    await oauth.cancelPending(provider);
+    await oauth.cancelPending();
     results.push({
       provider,
       staleAttributionRejected: true,
