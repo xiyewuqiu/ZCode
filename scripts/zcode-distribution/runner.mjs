@@ -1,9 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
 import { access, readFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { networkInterfaces } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -15,7 +13,7 @@ const agentEntry = join(root, "agent", "zcode.cjs");
 
 function usage() {
   return `Usage:
-  zcode --web [--host <host>] [--port <port>] [--workspace <path>] [--open|--no-open] [--token <token>|--no-token]
+  zcode --web [--host <host>] [--port <port>] [--workspace <path>] [--open|--no-open]
   zcode --version
 `;
 }
@@ -37,8 +35,6 @@ function parseArgs(argv) {
     host: "127.0.0.1",
     open: undefined,
     port: undefined,
-    token: undefined,
-    tokenEnabled: undefined,
     workspace: process.cwd(),
   };
 
@@ -81,17 +77,6 @@ function parseArgs(argv) {
       options.open = false;
       continue;
     }
-    if (arg === "--token" || arg.startsWith("--token=")) {
-      const parsed = readArgValue(argv, arg, index);
-      options.token = parsed.value;
-      options.tokenEnabled = true;
-      index = parsed.nextIndex;
-      continue;
-    }
-    if (arg === "--no-token") {
-      options.tokenEnabled = false;
-      continue;
-    }
     throw new Error(`Unknown option "${arg}".\n${usage()}`);
   }
 
@@ -100,14 +85,6 @@ function parseArgs(argv) {
 
 function isLocalHost(host) {
   return host === "127.0.0.1" || host === "localhost" || host === "::1";
-}
-
-function shouldProtectHost(host) {
-  return !isLocalHost(host);
-}
-
-function createToken() {
-  return randomBytes(24).toString("base64url");
 }
 
 function pickPort(host) {
@@ -128,24 +105,9 @@ function pickPort(host) {
   });
 }
 
-function formatUrl(host, port, token) {
+function formatUrl(host, port) {
   const displayHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-  const base = `http://${displayHost}:${port}/`;
-  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
-}
-
-function networkUrls(port, token) {
-  const urls = [];
-  for (const entries of Object.values(networkInterfaces())) {
-    for (const entry of entries ?? []) {
-      if (entry.internal || entry.family !== "IPv4") {
-        continue;
-      }
-      const base = `http://${entry.address}:${port}/`;
-      urls.push(token ? `${base}?token=${encodeURIComponent(token)}` : base);
-    }
-  }
-  return urls;
+  return `http://${displayHost}:${port}/`;
 }
 
 function openBrowser(url) {
@@ -170,10 +132,8 @@ async function assertRuntimeFiles() {
 async function serve(options) {
   await assertRuntimeFiles();
   const port = options.port && options.port > 0 ? options.port : await pickPort(options.host);
-  const protect = options.tokenEnabled ?? shouldProtectHost(options.host);
-  const token = protect ? (options.token ?? createToken()) : "";
   const open = options.open ?? isLocalHost(options.host);
-  const localUrl = formatUrl(options.host, port, token);
+  const localUrl = formatUrl(options.host, port);
 
   const child = spawn(process.execPath, [serverEntry], {
     cwd: options.workspace,
@@ -185,8 +145,6 @@ async function serve(options) {
       ZCODE_SERVER_HOST: options.host,
       ZCODE_SERVER_WORKSPACE: options.workspace,
       ZCODE_WEB_STATIC_ROOT: webRoot,
-      // 显式关闭 token 时必须清空继承值，否则 --no-token 仍会开启后端鉴权。
-      ZCODE_SERVER_AUTH_TOKEN: token,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -211,11 +169,6 @@ async function serve(options) {
   console.log("");
   console.log("ZCode Web is running");
   console.log(`Local:   ${localUrl}`);
-  if (options.host === "0.0.0.0" || options.host === "::") {
-    for (const url of networkUrls(port, token)) {
-      console.log(`Network: ${url}`);
-    }
-  }
   console.log("Press Ctrl+C to stop.");
   console.log("");
 
