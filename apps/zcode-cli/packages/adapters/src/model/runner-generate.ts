@@ -13,6 +13,7 @@ import { AiSdkModelAdapterError } from "./errors.js";
 import { resolveAnthropicRequestMetadataUserId } from "./anthropic-request-metadata.js";
 import { createGenerateTextOptions } from "./runner-options.js";
 import { detectProviderBusinessFinishError } from "./provider-finish-business-error.js";
+import { splitInlineReasoningText } from "./inline-reasoning.js";
 import {
   normalizeReasoning,
   orderGeneratedContent,
@@ -230,10 +231,19 @@ export async function runGenerateText(input: {
       const toolCalls = normalizeToolCalls(result, input.logger);
       const toolResults = normalizeToolResults(result, toolCalls);
       const sources = normalizeSources(result);
+      // 修复原因：部分兼容网关没有 reasoning 通道，把思考直接写进正文的 think 块。
+      // 非流式与流式必须产出同样的 reasoning/text 划分，否则同一会话切到非流式就泄漏思考。
+      const inlineReasoning = input.request.responseJsonSchema
+        ? undefined
+        : splitInlineReasoningText(result.text);
       const text = input.request.responseJsonSchema
         ? serializeStructuredOutput(result)
-        : result.text;
-      const reasoning = normalizeReasoning(result.reasoning);
+        : (inlineReasoning?.text ?? result.text);
+      let reasoning = normalizeReasoning(result.reasoning);
+      if (inlineReasoning?.reasoning !== undefined && (reasoning?.length ?? 0) === 0) {
+        // provider 已给出 reasoning 时，正文里的 think 块是重复内容：只剥离，不重复上报。
+        reasoning = [{ type: "reasoning", text: inlineReasoning.reasoning }];
+      }
       const contextError = createEmptyContextExceededError({
         finishReason: result.finishReason,
         rawFinishReason: result.rawFinishReason ?? result.providerMetadata?.rawFinishReason,
@@ -347,9 +357,11 @@ export async function runGenerateText(input: {
       );
 
       // 结构化输出的 text 是序列化结果，不对应模型块，不编号。
-      const textBlocks = input.request.responseJsonSchema
-        ? undefined
-        : orderGeneratedContent(result, { text, reasoning, toolCalls });
+      // 正文被拆出内联思考后，块文本与 result.text 不再一致，也不再编号。
+      const textBlocks =
+        input.request.responseJsonSchema || inlineReasoning !== undefined
+          ? undefined
+          : orderGeneratedContent(result, { text, reasoning, toolCalls });
       return {
         text,
         ...(textBlocks ? { textBlocks } : {}),

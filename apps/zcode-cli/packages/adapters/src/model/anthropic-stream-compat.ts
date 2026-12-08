@@ -3,6 +3,7 @@ import {
   rewriteProviderBuiltinToolContent,
   type SseFrame,
 } from "./provider-builtin-tool-compat/contract.js";
+import { StreamingToolArgumentsSanitizer } from "./tool-arguments-json.js";
 
 type ProviderFetch = typeof globalThis.fetch;
 
@@ -175,7 +176,7 @@ function sanitizeJsonThinkingBlocks(value: Record<string, unknown>): {
   }
 
   const providerTools = rewriteProviderBuiltinToolContent(value.content);
-  const content = providerTools.content.filter((block) => !isUnsignedThinkingBlock(block));
+  const content = providerTools.content.filter((block) => !isUnverifiableThinkingBlock(block));
   if (!providerTools.changed && content.length === value.content.length) {
     return { changed: false, value };
   }
@@ -189,21 +190,32 @@ function sanitizeJsonThinkingBlocks(value: Record<string, unknown>): {
   };
 }
 
-function isUnsignedThinkingBlock(value: unknown): boolean {
+function isUnverifiableThinkingBlock(value: unknown): boolean {
   const block = safeRecord(value);
-  if (block?.type !== "thinking") {
-    return false;
+  if (block?.type === "thinking") {
+    // 部分 Anthropic-compatible 服务在非流式 JSON 中返回无签名
+    // thinking block。AI SDK 会按 Anthropic 原生 schema 校验 signature 并拒绝
+    // 整个响应；这里删除不可校验的思考块，保留 text/usage/stop_reason 继续解析。
+    return typeof block.signature !== "string" && typeof block.redactedData !== "string";
   }
+  if (block?.type === "redacted_thinking") {
+    // redacted_thinking 必须带 data，缺失时 AI SDK 同样会拒绝整个响应；
+    // 它没有可展示文本，删掉不影响可见输出与签名回放规则。
+    return typeof block.data !== "string" || block.data.length === 0;
+  }
+  return false;
+}
 
-  // 部分 Anthropic-compatible 服务在非流式 JSON 中返回无签名
-  // thinking block。AI SDK 会按 Anthropic 原生 schema 校验 signature 并拒绝
-  // 整个响应；这里删除不可校验的思考块，保留 text/usage/stop_reason 继续解析。
-  return typeof block.signature !== "string" && typeof block.redactedData !== "string";
+interface AnthropicToolArgumentsState {
+  sanitizer: StreamingToolArgumentsSanitizer;
+  sawInput: boolean;
 }
 
 interface AnthropicStreamCompatState {
   pendingThinkingSignatures: Map<number, string>;
   suppressedIndexes: Set<number>;
+  /** 按 content block index 跟踪 tool_use 参数流，结束时补全可安全补齐的括号。 */
+  toolInputs: Map<number, AnthropicToolArgumentsState>;
   providerTools: ProviderBuiltinToolStreamRewriter;
 }
 
@@ -213,6 +225,7 @@ function createAnthropicStreamCompatTransform(): TransformStream<Uint8Array, Uin
   const state: AnthropicStreamCompatState = {
     pendingThinkingSignatures: new Map(),
     suppressedIndexes: new Set(),
+    toolInputs: new Map(),
     providerTools: new ProviderBuiltinToolStreamRewriter(),
   };
   let pending = "";
@@ -231,6 +244,14 @@ function createAnthropicStreamCompatTransform(): TransformStream<Uint8Array, Uin
       for (const held of state.providerTools.finish()) {
         emitFrame(held.frame, held.separator, controller, encoder, state);
       }
+      // 流在 content_block_stop 之前断开：把已判定可补全的闭合括号补发出去。
+      for (const [index, entry] of Array.from(state.toolInputs)) {
+        const tail = entry.sanitizer.finish();
+        if (tail.length > 0) {
+          controller.enqueue(encoder.encode(createInputJsonDeltaFrame(index, tail, "\n\n")));
+        }
+      }
+      state.toolInputs.clear();
     },
   });
 }
@@ -280,10 +301,117 @@ function emitFrame(
     return;
   }
 
+  const rewritten = rewriteAnthropicToolArguments(frame, separator, state);
   if (decision !== true) {
     controller.enqueue(encoder.encode(createSignatureDeltaFrame(decision, separator)));
   }
-  controller.enqueue(encoder.encode(`${frame}${separator}`));
+  for (const extra of rewritten.before) {
+    controller.enqueue(encoder.encode(extra));
+  }
+  controller.enqueue(encoder.encode(`${rewritten.frame}${separator}`));
+}
+
+/**
+ * Anthropic-compatible 网关的 tool_use 参数是分片的 input_json_delta.partial_json。
+ * 与 OpenAI-compatible 一样做确定性清洗（未转义反斜杠、裸换行、尾部垃圾），
+ * 并在 block stop 前补发可安全补全的闭合括号；不可补全时不改写，交给 SDK 报错。
+ */
+function rewriteAnthropicToolArguments(
+  frame: string,
+  separator: string,
+  state: AnthropicStreamCompatState,
+): { before: string[]; frame: string } {
+  const data = readSseData(frame);
+  if (data === undefined || data === "[DONE]") return { before: [], frame };
+
+  const parsed = safeParseRecord(data);
+  if (!parsed) return { before: [], frame };
+
+  const type = typeof parsed.type === "string" ? parsed.type : undefined;
+  const index = typeof parsed.index === "number" ? parsed.index : undefined;
+  if (index === undefined) return { before: [], frame };
+
+  if (type === "content_block_delta") {
+    const delta = safeRecord(parsed.delta);
+    if (delta?.type !== "input_json_delta" || typeof delta.partial_json !== "string") {
+      return { before: [], frame };
+    }
+    const entry = toolArgumentsEntry(state, index);
+    if (delta.partial_json.length > 0) entry.sawInput = true;
+    const sanitized = entry.sanitizer.push(delta.partial_json);
+    if (sanitized === delta.partial_json) return { before: [], frame };
+    return {
+      before: [],
+      frame: writeSseData(
+        frame,
+        JSON.stringify({ ...parsed, delta: { ...delta, partial_json: sanitized } }),
+      ),
+    };
+  }
+
+  if (type === "content_block_stop") {
+    const entry = state.toolInputs.get(index);
+    if (!entry) return { before: [], frame };
+    state.toolInputs.delete(index);
+    const tail = entry.sanitizer.finish();
+    if (tail.length > 0) {
+      return { before: [createInputJsonDeltaFrame(index, tail, separator)], frame };
+    }
+    if (!entry.sawInput) {
+      // 兼容网关的 tool_use 可能完全没有 input_json_delta；AI SDK 只从 delta 累积
+      // 参数文本，空字符串会 JSON.parse 失败。补一个 {} 与 OpenAI-compatible 保持一致。
+      return { before: [createInputJsonDeltaFrame(index, "{}", separator)], frame };
+    }
+    return { before: [], frame };
+  }
+
+  return { before: [], frame };
+}
+
+function toolArgumentsEntry(
+  state: AnthropicStreamCompatState,
+  index: number,
+): AnthropicToolArgumentsState {
+  const existing = state.toolInputs.get(index);
+  if (existing) return existing;
+  const created: AnthropicToolArgumentsState = {
+    sanitizer: new StreamingToolArgumentsSanitizer(),
+    sawInput: false,
+  };
+  state.toolInputs.set(index, created);
+  return created;
+}
+
+function createInputJsonDeltaFrame(index: number, partialJson: string, separator: string): string {
+  const data = JSON.stringify({
+    type: "content_block_delta",
+    index,
+    delta: { type: "input_json_delta", partial_json: partialJson },
+  });
+  return `event: content_block_delta${lineEndingFor(separator)}data: ${data}${separator || "\n\n"}`;
+}
+
+function writeSseData(frame: string, data: string): string {
+  const newline = frame.includes("\r\n") ? "\r\n" : frame.includes("\r") ? "\r" : "\n";
+  const output: string[] = [];
+  let inserted = false;
+  for (const line of frame.split(/\r\n|\n|\r/)) {
+    if (line.startsWith("data:")) {
+      if (!inserted) {
+        output.push(`data: ${data}`);
+        inserted = true;
+      }
+      continue;
+    }
+    output.push(line);
+  }
+  if (!inserted) output.push(`data: ${data}`);
+  return output.join(newline);
+}
+
+/** SSE 行的换行符必须和帧分隔符一致，否则网关会把帧拆错。 */
+function lineEndingFor(separator: string): string {
+  return separator === "\r\n\r\n" ? "\r\n" : separator === "\r\r" ? "\r" : "\n";
 }
 
 function decideFrame(
@@ -304,6 +432,7 @@ function decideFrame(
   if (type === "message_start") {
     state.pendingThinkingSignatures.clear();
     state.suppressedIndexes.clear();
+    state.toolInputs.clear();
     return true;
   }
 
@@ -325,6 +454,16 @@ function decideFrame(
     // Some Anthropic-compatible APIs expose provider-internal image tool results as
     // assistant-side bare tool_result blocks. AI SDK rejects that non-standard shape.
     if (block?.type === "tool_result") {
+      state.suppressedIndexes.add(index);
+      return false;
+    }
+
+    // redacted_thinking 必须带 data；缺失时 AI SDK 会拒绝整个流式响应，
+    // 而这类块本来就没有可见文本，直接按非标块丢弃。
+    if (
+      block?.type === "redacted_thinking" &&
+      (typeof block.data !== "string" || block.data.length === 0)
+    ) {
       state.suppressedIndexes.add(index);
       return false;
     }
