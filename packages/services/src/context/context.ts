@@ -1,5 +1,7 @@
 import type { Event } from "@zcode/rpc";
 import type {
+  ContextLineageQueryInput,
+  ContextLineageQueryResult,
   ContextQueryInput,
   ContextQueryResult,
   ContextStatusSnapshot,
@@ -22,6 +24,8 @@ export interface IContextService {
   refresh(workspacePath: string): Promise<ContextStatusSnapshot>;
   query(input: ContextQueryInput): Promise<ContextQueryResult>;
   getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult>;
+  /** 历史提交摘要检索；只做本地词法匹配，不调用模型。 */
+  queryLineage(input: ContextLineageQueryInput): Promise<ContextLineageQueryResult>;
 }
 
 export const IContextService =

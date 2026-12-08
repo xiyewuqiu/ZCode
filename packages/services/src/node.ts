@@ -450,6 +450,7 @@ import { IMemoryService } from "./memory/memory.js";
 import { IOutputStyleService } from "./output-style/outputStyle.js";
 import { IContextService, createContextService } from "./context/index.js";
 import type { ContextService } from "./context/index.js";
+import { createLineageModelEnricher } from "./context/lineageEnricher.js";
 import { IPromptEnhancerService, createPromptEnhancerService } from "./prompt-enhancer/index.js";
 import type { PromptEnhancerService } from "./prompt-enhancer/index.js";
 import { ISettingsSyncService } from "./settings-sync/settingsSync.js";
@@ -2954,7 +2955,27 @@ export function createLocalServices(options: {
   });
   // Context Engine 与 Prompt Enhancer 共享同一份索引：增强器通过 contextService.query 取锚点，
   // 避免 UI 与增强器各自持有一份 workspace 索引事实。
-  const contextService = createContextService();
+  // Git 历史摘要的可选增强复用当前增强模型；解析不到模型时索引器只用确定性摘要。
+  const contextService = createContextService({
+    lineageEnricher: createLineageModelEnricher({
+      modelSelection: providerRuntime.modelSelection,
+      async generateText(input) {
+        const result = await zcodeAgentService.generateWorkspaceText({
+          workspacePath: input.workspacePath,
+          selection: input.selection,
+          messages: input.messages.map((message) =>
+            message.role === "system"
+              ? { role: "system" as const, content: message.content }
+              : { role: "user" as const, content: message.content },
+          ),
+          maxOutputTokens: 512,
+          querySource: "context_lineage",
+          signal: input.signal,
+        });
+        return result.text;
+      },
+    }),
+  });
   const promptEnhancerService = createPromptEnhancerService({
     contextService,
     modelSelection: providerRuntime.modelSelection,

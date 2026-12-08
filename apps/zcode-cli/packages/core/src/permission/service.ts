@@ -440,6 +440,7 @@ export class PermissionService {
       "trace_references",
       "read_symbol_slice",
       "get_repo_map",
+      "search_git_lineage",
       "WebSearch",
       "WebFetch",
       "TodoRead",

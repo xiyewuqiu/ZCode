@@ -66,6 +66,8 @@ export function getSearchPrimaryText(intl: IntlLike, input: unknown): string {
     "query",
     "pattern",
     "path",
+    // trace_references 的入参键是 symbol；缺省时搜索卡只剩泛化的 “Find”。
+    "symbol",
     // WebFetch 同时带 url 和 prompt 时，权限/工具摘要展示 prompt 会遮住真正需要用户确认的目标地址。
     "url",
     "prompt",

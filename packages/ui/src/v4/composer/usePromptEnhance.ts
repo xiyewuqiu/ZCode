@@ -7,11 +7,13 @@
  * - 事件先订阅再调用 enhance，避免首包 delta 在订阅建立前丢失；
  * - 增强前把原稿压入有界快照栈；取消/失败回滚并弹出该快照，成功则保留供还原。
  */
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { useCallback, useContext, useEffect, useRef, useState, type RefObject } from "react";
 import type { PromptEnhanceStreamEvent } from "@zcode/shared";
 import type { LexicalChatInputHandle } from "@/LexicalChatInput.js";
+import { GitStatusRepositoryContext } from "@/hooks/useGitRepository.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import { logger } from "@/logger.js";
+import { buildUncommittedGitSummary } from "@/v4/composer/promptEnhanceLiveContext.js";
 
 /** 每个 composer 最多保留最近 10 次成功增强前的原稿。 */
 export const PROMPT_ENHANCE_SNAPSHOT_LIMIT = 10;
@@ -72,6 +74,8 @@ export function usePromptEnhance({
 }: UsePromptEnhanceParams): PromptEnhanceController {
   const services = useOptionalServices();
   const service = services?.promptEnhancerService ?? null;
+  // 实时现场只读 App 已订阅的 Git 状态；没有 Provider 或数据不可用时保持字段未设置。
+  const gitRepository = useContext(GitStatusRepositoryContext);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [snapshotCount, setSnapshotCount] = useState(0);
@@ -231,6 +235,7 @@ export function usePromptEnhance({
     }
 
     try {
+      const uncommittedDiff = buildUncommittedGitSummary(gitRepository?.state);
       void service
         .enhance({
           requestId,
@@ -240,6 +245,7 @@ export function usePromptEnhance({
             ? { providerId: enhancerModel.providerId, modelId: enhancerModel.modelId }
             : null,
           ...(locale ? { locale } : {}),
+          ...(uncommittedDiff ? { uncommittedDiff } : {}),
         })
         .catch((cause) => {
           failCurrent(formatEnhanceFailure(cause));
@@ -253,6 +259,7 @@ export function usePromptEnhance({
     enhancerModel,
     disposeSubscription,
     failCurrent,
+    gitRepository,
     inputApiRef,
     locale,
     pushSnapshot,

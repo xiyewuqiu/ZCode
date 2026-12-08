@@ -39,6 +39,7 @@ import { searchSymbolsToolEntry } from "./search-symbols.js";
 import { traceReferencesToolEntry } from "./trace-references.js";
 import { readSymbolSliceToolEntry } from "./read-symbol-slice.js";
 import { getRepoMapToolEntry } from "./get-repo-map.js";
+import { searchGitLineageToolEntry } from "./search-git-lineage.js";
 import { webFetchToolEntry } from "./webfetch.js";
 import { webSearchToolEntry } from "./websearch.js";
 import {
@@ -103,11 +104,12 @@ export const builtInTools: ToolEntry[] = [
   bashToolEntry,
   globToolEntry,
   grepToolEntry,
-  // 符号检索四件套：只读、无 gate，排在 Glob/Grep 之后保持既有工具相对顺序不变。
+  // Context Engine 只读检索五件套：无 gate，排在 Glob/Grep 之后保持既有工具相对顺序不变。
   searchSymbolsToolEntry,
   traceReferencesToolEntry,
   readSymbolSliceToolEntry,
   getRepoMapToolEntry,
+  searchGitLineageToolEntry,
   webFetchToolEntry,
   webSearchToolEntry,
   todoReadToolEntry,

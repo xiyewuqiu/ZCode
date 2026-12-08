@@ -5,8 +5,8 @@
 ## 包与依赖方向
 
 - `packages/context-engine`：纯 Node + WASM 索引内核，只依赖 `web-tree-sitter`、`@vscode/tree-sitter-wasm`、`ignore`。
-- `packages/services`：通过 `@zcode/context-engine` 暴露 `context.query` / `context.repoMap` / `context.status` / `context.refresh`。
-- `apps/zcode-cli/packages/core`：注册 `search_symbols`、`trace_references`、`read_symbol_slice`、`get_repo_map` 四个只读工具，并在系统提示词中引导优先符号检索。
+- `packages/services`：通过 `@zcode/context-engine` 暴露 `context.query` / `context.repoMap` / `context.status` / `context.refresh` / `context.queryLineage`。
+- `apps/zcode-cli/packages/core`：注册 `search_symbols`、`trace_references`、`read_symbol_slice`、`get_repo_map`、`search_git_lineage` 五个只读工具，并在系统提示词中引导“先定位、再追踪、按区间读取、最后查历史”的渐进式导航。
 
 ## 索引
 
@@ -27,6 +27,16 @@
 - AST 符号：TypeScript / TSX / JavaScript / JSX、Python、Go、Rust。
 - 其余源码按文本 BM25 索引，不产出符号。
 - grammar WASM 加载失败时降级为文本索引，不影响进程启动。
+
+## Context Lineage（Git 历史索引）
+
+- 只读本地 `HEAD` 上最近 60 条非 merge 提交；lockfile、构建产物与纯格式化提交记为噪声并跳过。
+- 缓存位于同一 workspace 缓存目录的 `lineage.json`，按 commit SHA 复用，已索引提交不重复执行 `git show`；原子写入，版本不符整份重建。
+- 每条提交保存确定性摘要：intent、变更摘要、触及模块、关键文件/符号、边界情况；来源为提交说明、`--numstat` 与有界 diff hunk。
+- `ContextService.refresh` 会启动后台增量刷新，但只等待代码索引；Git 历史索引不阻塞启动、查询或 UI 渲染。
+- 可选模型增强复用宿主 `preferredSelection`（enhancerModel），严格串行、每轮最多 5 条、单次 45s 超时，`dispose` 时通过 AbortSignal 中止；模型不可用时保留确定性摘要。
+- `queryLineage` 只对缓存摘要做本地 BM25/CJK bigram 检索，不调用模型、不读 diff。
+- `search_git_lineage` 工具直接调用进程级 Context Engine 的 `queryLineage`，返回短 SHA、subject、intent/summary、模块/文件/符号与边界情况；历史缓存尚在后台构建时返回空结果并标记 `indexing`，Git 不可用或没有提交时以明确失败返回，由 Agent 退回 Read/Grep。
 
 ## 边界
 

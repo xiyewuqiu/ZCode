@@ -1,6 +1,7 @@
 import {
   GET_REPO_MAP_TOOL_NAME,
   READ_SYMBOL_SLICE_TOOL_NAME,
+  SEARCH_GIT_LINEAGE_TOOL_NAME,
   SEARCH_SYMBOLS_TOOL_NAME,
   TRACE_REFERENCES_TOOL_NAME,
 } from "@zcode/contracts";
@@ -24,26 +25,31 @@ export function buildRepoNavigationSection(toolNames: readonly string[]): Contex
   const lines = ["# Repository navigation"];
   if (hasRepoMap && hasSearchSymbols) {
     lines.push(
-      `- In a large or unfamiliar repository, call \`${GET_REPO_MAP_TOOL_NAME}\` for layout or \`${SEARCH_SYMBOLS_TOOL_NAME}\` to locate definitions before broad Grep/Read.`,
+      `- Start by locating definitions and line ranges: \`${GET_REPO_MAP_TOOL_NAME}\` for repository layout or \`${SEARCH_SYMBOLS_TOOL_NAME}\` for an exact symbol, before broad Grep/Read.`,
     );
   } else if (hasRepoMap) {
     lines.push(
-      `- In a large or unfamiliar repository, call \`${GET_REPO_MAP_TOOL_NAME}\` for layout before broad Grep/Read.`,
+      `- Start by locating definitions and line ranges: call \`${GET_REPO_MAP_TOOL_NAME}\` for layout before broad Grep/Read.`,
     );
   } else {
     lines.push(
-      `- In a large or unfamiliar repository, call \`${SEARCH_SYMBOLS_TOOL_NAME}\` to locate definitions before broad Grep/Read.`,
+      `- Start by locating definitions and line ranges: call \`${SEARCH_SYMBOLS_TOOL_NAME}\` for an exact symbol before broad Grep/Read.`,
     );
   }
 
   if (tools.has(TRACE_REFERENCES_TOOL_NAME)) {
     lines.push(
-      `- Use \`${TRACE_REFERENCES_TOOL_NAME}\` to find call sites of a symbol instead of grepping the whole repository.`,
+      `- Before modifying a shared interface, use \`${TRACE_REFERENCES_TOOL_NAME}\` to inspect callers/callees instead of grepping the whole repository.`,
     );
   }
   if (tools.has(READ_SYMBOL_SLICE_TOOL_NAME)) {
     lines.push(
-      `- Use \`${READ_SYMBOL_SLICE_TOOL_NAME}\` with a symbol's exact line range; do not read a whole file when a slice is enough.`,
+      `- Read targeted ranges with \`${READ_SYMBOL_SLICE_TOOL_NAME}\` using the symbol's exact line range; do not dump entire large files.`,
+    );
+  }
+  if (tools.has(SEARCH_GIT_LINEAGE_TOOL_NAME)) {
+    lines.push(
+      `- For past architectural decisions or bug-fix patterns, use \`${SEARCH_GIT_LINEAGE_TOOL_NAME}\`; treat results as history, not current code facts.`,
     );
   }
   lines.push("- These tools report workspace-relative paths and 1-based inclusive line ranges.");

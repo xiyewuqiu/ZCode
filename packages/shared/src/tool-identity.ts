@@ -24,6 +24,8 @@ export const ZCODE_KNOWN_TOOL_NAMES = [
   "trace_references",
   "read_symbol_slice",
   "get_repo_map",
+  // Context Lineage：历史提交语义检索，属于只读 search family。
+  "search_git_lineage",
   "js",
   "js_reset",
   "js_add_node_module_dir",
@@ -87,6 +89,7 @@ const TOOL_FAMILY_BY_NAME: Record<ZCodeKnownToolName, ZCodeToolFamily> = {
   TaskStop: "task-control",
   search_symbols: "search",
   trace_references: "search",
+  search_git_lineage: "search",
   read_symbol_slice: "file-read",
   get_repo_map: "file-read",
   js: "node-repl",

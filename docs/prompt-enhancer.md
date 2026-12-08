@@ -7,9 +7,11 @@
 - `prompt.enhance` 由 `IPromptEnhancerService` 提供：
   - `enhance(request)`：开始一次增强；通过 `onDidEnhanceEvent` 推送 `started` / `delta` / `done` / `error`。
   - `cancel(requestId)`：中止底层模型请求。
-- `PromptEnhanceRequest` 至少包含 `requestId`、`workspacePath`、`draft`，可选 `focusFiles`、`selection`、`recentMessages`、`gitSummary`、`enhancerModel`、`locale`。
+- `PromptEnhanceRequest` 至少包含 `requestId`、`workspacePath`、`draft`，可选 `focusFiles`、`selection`、`recentMessages`、`gitSummary`、`enhancerModel`、`locale`、`diagnostics`、`uncommittedDiff`。
+- Desktop / Web 在发起增强时把 UI 已有的实时现场一并传入：当前诊断（若存在）与未提交变更摘要。数据直接来自现有状态/上下文，不新增轮询或阻塞式 Git 读取；没有数据时字段保持未设置。当前 UI 没有语言诊断源（Problems/LSP）时 `diagnostics` 保持未设置；`uncommittedDiff` 由 Git pane 已加载的 staged/unstaged 状态压缩为有界摘要，不读取 patch 原文。
 - 增强模型由 `AppSettings.promptEnhancerModelSelection` 指定；`null/undefined` 表示跟随当前对话模型。
 - 锚点来自 Context Engine 的真实检索结果；系统指令禁止虚构锚点之外的文件路径或函数名。
+- 增强器与锚点并行调用 `ContextService.queryLineage(draft)`，取最多 3 条历史提交摘要作为 `历史演进参考` 注入；该段只解释既有决策/修复模式/模块约定，不是当前代码事实。历史缓存缺失或 git 不可用时静默跳过，不增加增强延迟。
 
 ## 输出结构
 

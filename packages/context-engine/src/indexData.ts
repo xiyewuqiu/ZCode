@@ -1,5 +1,11 @@
 import type { ContextLanguage, ContextSymbol } from "./contract.js";
-import { normalizeIdentifier, tokenizeIdentifier, type TermFrequency } from "./tokenizer.js";
+import { buildImportGraph } from "./imports.js";
+import {
+  normalizeIdentifier,
+  tokenizeIdentifier,
+  tokenizePathSegments,
+  type TermFrequency,
+} from "./tokenizer.js";
 
 /** 单文件索引元数据：不保留文件全文，查询时按需读片段。 */
 export interface IndexedFile {
@@ -27,6 +33,12 @@ export interface IndexData {
   symbolList: readonly ContextSymbol[];
   invertedIndex: ReadonlyMap<string, ReadonlyMap<string, number>>;
   symbolTokenIndex: ReadonlyMap<string, readonly SymbolRef[]>;
+  /** 文件路径分词结果，查询时用于路径精确/分段加权。 */
+  pathTokens: ReadonlyMap<string, ReadonlySet<string>>;
+  /** 文件 -> 直接 import 的 workspace 文件（1-hop 扩展的向下边）。 */
+  importTargets: ReadonlyMap<string, readonly string[]>;
+  /** 文件 -> 直接 import 它的 workspace 文件（1-hop 扩展的向上边）。 */
+  importersByFile: ReadonlyMap<string, readonly string[]>;
   averageDocumentLength: number;
   generatedAt: number;
   goModulePath: string | null;
@@ -52,6 +64,12 @@ export function buildIndexData(
       symbolList.push(symbol);
     }
   }
+
+  const pathTokens = new Map<string, ReadonlySet<string>>();
+  for (const file of fileList) {
+    pathTokens.set(file.path, new Set(tokenizePathSegments(file.path)));
+  }
+  const importGraph = buildImportGraph(fileList, files, goModulePath);
 
   const invertedIndex = new Map<string, Map<string, number>>();
   let postings = 0;
@@ -117,6 +135,9 @@ export function buildIndexData(
     symbolList,
     invertedIndex,
     symbolTokenIndex,
+    pathTokens,
+    importTargets: importGraph.targetsByFile,
+    importersByFile: importGraph.importersByFile,
     averageDocumentLength: fileList.length > 0 ? totalLength / fileList.length : 0,
     generatedAt: Date.now(),
     goModulePath,

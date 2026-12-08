@@ -13,7 +13,7 @@ export * from "./bash.js";
 export * from "./node-repl.js";
 export * from "./glob.js";
 export * from "./grep.js";
-// 符号检索四件套：工具名常量、输入/输出 schema 由 core 的处理器注册读取。
+// Context Engine 检索工具集：工具名常量、输入/输出 schema 由 core 的处理器注册读取。
 export * from "./context.js";
 export * from "./webfetch.js";
 export * from "./agent.js";

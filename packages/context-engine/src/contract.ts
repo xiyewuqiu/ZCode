@@ -87,6 +87,83 @@ export interface ContextIndexStatus {
   fileCount: number;
   symbolCount: number;
   lastIndexedAt: number | null;
+  /** 已索引的非噪声历史提交数。 */
+  lineageCommits: number;
+  /** Git 历史索引（含可选模型增强）是否在后台运行。 */
+  lineageIndexing: boolean;
+}
+
+/** 一条历史提交的紧凑结构化摘要；与 `@zcode/shared` 的同名 DTO 保持结构一致。 */
+export interface ContextLineageCommitMatch {
+  sha: string;
+  shortSha: string;
+  author: string;
+  /** 提交时间（Unix 毫秒）。 */
+  authoredAt: number;
+  subject: string;
+  intent: string;
+  summary: string;
+  modules: string[];
+  files: string[];
+  symbols: string[];
+  edgeCases: string[];
+  enriched: boolean;
+  score: number;
+}
+
+export interface ContextLineageQueryInput {
+  workspacePath: string;
+  query: string;
+  limit?: number;
+}
+
+export interface ContextLineageQueryResult {
+  items: ContextLineageCommitMatch[];
+  total: number;
+  indexedCommits: number;
+}
+
+/**
+ * 可选模型增强的输入：只传有界的结构性证据，不传完整 diff。
+ * `signal` 同时承接 dispose 与单次调用超时。
+ */
+export interface ContextLineageEnrichmentInput {
+  workspacePath: string;
+  signal: AbortSignal;
+  commit: {
+    sha: string;
+    shortSha: string;
+    subject: string;
+    body: string;
+    files: string[];
+    modules: string[];
+    symbols: string[];
+    edgeCases: string[];
+    intent: string;
+    summary: string;
+    /** 有界 diff 摘要，最多约 2 KB。 */
+    excerpt: string;
+  };
+}
+
+export interface ContextLineageEnrichment {
+  intent: string;
+  summary: string;
+  edgeCases?: string[];
+}
+
+/** 模型不可用时应返回 null，而不是抛错；索引器只把 null 当作“本轮跳过”。 */
+export type ContextLineageEnricher = (
+  input: ContextLineageEnrichmentInput,
+) => Promise<ContextLineageEnrichment | null>;
+
+export interface ContextLineageOptions {
+  /** 保留的最近非噪声提交数，默认 60，硬上限 200。 */
+  maxCommits?: number;
+  /** 可选模型增强；缺省时只用确定性摘要。 */
+  enricher?: ContextLineageEnricher;
+  /** 后台刷新/增强结束后的通知；用于宿主广播状态，不阻塞索引。 */
+  onDidUpdate?: (workspacePath: string) => void;
 }
 
 export interface ContextEngineLogger {
@@ -107,13 +184,21 @@ export interface ContextEngineOptions {
   concurrency?: number;
   /** 持久化缓存视为新鲜的时长（毫秒），默认 5 分钟。 */
   cacheTtlMs?: number;
+  /** Git 历史索引（Context Lineage）配置。 */
+  lineage?: ContextLineageOptions;
   logger?: ContextEngineLogger;
 }
 
 export interface ContextEngine {
   queryContext(input: ContextQueryInput): Promise<ContextQueryResult>;
   getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult>;
+  /** 查询历史提交摘要；只做本地词法检索，不调用模型。 */
+  queryLineage(input: ContextLineageQueryInput): Promise<ContextLineageQueryResult>;
   getStatus(workspacePath: string): ContextIndexStatus;
+  getLineageStatus(workspacePath: string): {
+    indexedCommits: number;
+    indexing: boolean;
+  };
   refresh(workspacePath: string): Promise<void>;
   dispose(): Promise<void>;
 }

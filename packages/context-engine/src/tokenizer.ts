@@ -118,6 +118,75 @@ export function normalizeIdentifier(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
+export function isQueryStopWord(token: string): boolean {
+  return STOP_WORDS.has(token);
+}
+
+/**
+ * 路径分段 token：按目录分隔符切开，去掉扩展名后复用标识符拆分规则。
+ * `prompt-enhancer/promptEnhancerService.ts` 会产出
+ * `prompt` / `enhancer` / `promptenhancerservice` 等查询可命中的路径词。
+ */
+const PATH_NOISE = new Set([
+  "app",
+  "apps",
+  "build",
+  "cjs",
+  "common",
+  "dist",
+  "index",
+  "js",
+  "json",
+  "jsx",
+  "lib",
+  "mjs",
+  "main",
+  "md",
+  "node_modules",
+  "out",
+  "packages",
+  "py",
+  "rs",
+  "src",
+  "test",
+  "tests",
+  "ts",
+  "tsx",
+  "types",
+  "utils",
+]);
+
+export function tokenizePathSegments(value: string): string[] {
+  const tokens = new Set<string>();
+  for (const rawSegment of value.split(/[\\/]+/u)) {
+    const segment = rawSegment.trim();
+    if (!segment) {
+      continue;
+    }
+    const extension = extensionOfSegment(segment);
+    const stem = extension ? segment.slice(0, segment.length - extension.length) : segment;
+    const normalized = normalizeIdentifier(stem);
+    if (normalized.length >= 3 && !PATH_NOISE.has(normalized)) {
+      tokens.add(normalized);
+    }
+    for (const word of tokenizeIdentifier(stem)) {
+      if (word.length >= 2 && !PATH_NOISE.has(word)) {
+        tokens.add(word);
+      }
+    }
+  }
+  return [...tokens];
+}
+
+/** 只把末尾的点扩展名当扩展名，目录名里的点保留。 */
+function extensionOfSegment(segment: string): string {
+  const dot = segment.lastIndexOf(".");
+  if (dot <= 0 || dot === segment.length - 1) {
+    return "";
+  }
+  return segment.slice(dot);
+}
+
 /** 查询分词：返回去重后的 token 列表。 */
 export function tokenizeQuery(query: string): string[] {
   const tokens = new Set<string>();

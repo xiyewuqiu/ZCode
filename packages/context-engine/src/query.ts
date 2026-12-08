@@ -10,17 +10,32 @@ import type {
 import { mapLimit } from "./async.js";
 import type { IndexData, IndexedFile } from "./indexData.js";
 import { dirnamePosix, toWorkspaceRelative } from "./paths.js";
-import { normalizeIdentifier, tokenizeQuery } from "./tokenizer.js";
+import { expandQuery, type WeightedQueryTerm } from "./queryExpansion.js";
+import {
+  expandOneHopReferences,
+  type ExpandedSymbol,
+  type ExpansionSeed,
+} from "./referenceExpansion.js";
+import { normalizeIdentifier } from "./tokenizer.js";
 
 const K1 = 1.2;
 const B = 0.75;
-const MAX_QUERY_TOKENS = 12;
+const MAX_QUERY_TOKENS = 16;
 const MAX_CANDIDATE_FILES = 120;
 const MAX_SYMBOL_REFS_PER_TOKEN = 4_000;
 const MAX_ITEMS_PER_FILE = 2;
+const MAX_EXPANDED_ITEMS_PER_FILE = 1;
 const MAX_SNIPPET_LINES = 60;
 const MAX_SNIPPET_CHARS = 8_000;
 const READ_CONCURRENCY = 4;
+
+/** 符号/路径命中权重必须明显高于正文 BM25，才能压住注释和字符串里的偶然词。 */
+const SYMBOL_TERM_BOOST = 12;
+const SYMBOL_EXACT_QUERY_BONUS = 28;
+const SYMBOL_EXACT_TERM_BONUS = 16;
+const PATH_TERM_BOOST = 6;
+const PATH_EXACT_BONUS = 20;
+const EXPANSION_SCORE_RATIO = 0.6;
 
 export interface QueryRuntimeOptions {
   maxFileBytes: number;
@@ -43,12 +58,13 @@ export async function queryIndex(
   input: ContextQueryInput,
   options: QueryRuntimeOptions,
 ): Promise<ContextQueryResult> {
-  const tokens = tokenizeQuery(input.query).slice(0, MAX_QUERY_TOKENS);
-  if (tokens.length === 0 || data.fileList.length === 0) {
+  const expanded = expandQuery(input.query);
+  const terms = expanded.terms.slice(0, MAX_QUERY_TOKENS);
+  if (terms.length === 0 || data.fileList.length === 0) {
     return { items: [], total: 0 };
   }
   const limit = Math.min(50, Math.max(1, Math.floor(input.limit ?? 10)));
-  const normalizedQuery = normalizeIdentifier(input.query);
+  const normalizedQuery = expanded.normalized;
   const proximity = buildProximity(input.workspacePath, input.focusFiles ?? []);
   const proximityFor = (filePath: string): number => {
     const direct = proximity.get(filePath);
@@ -58,10 +74,15 @@ export async function queryIndex(
     return proximity.get(dirnamePosix(filePath)) ?? 0;
   };
 
-  const fileScores = scoreFilesByBm25(data, tokens);
-  const hitsByFile = collectSymbolHits(data, tokens, normalizedQuery);
+  const fileScores = scoreFilesByBm25(data, terms);
+  const pathScores = scoreFilesByPath(data, terms, normalizedQuery);
+  const hitsByFile = collectSymbolHits(data, terms, normalizedQuery, expanded.exactTokens);
 
-  const candidatePaths = new Set<string>([...fileScores.keys(), ...hitsByFile.keys()]);
+  const candidatePaths = new Set<string>([
+    ...fileScores.keys(),
+    ...pathScores.keys(),
+    ...hitsByFile.keys(),
+  ]);
   const candidates: FileCandidate[] = [];
   for (const path of candidatePaths) {
     const hits = hitsByFile.get(path) ?? [];
@@ -69,7 +90,8 @@ export async function queryIndex(
     for (const hit of hits) {
       symbolScore += hit.bonus;
     }
-    const baseScore = (fileScores.get(path) ?? 0) + proximityFor(path);
+    const baseScore =
+      (fileScores.get(path) ?? 0) + (pathScores.get(path) ?? 0) + proximityFor(path);
     if (baseScore <= 0 && symbolScore <= 0) {
       continue;
     }
@@ -84,21 +106,64 @@ export async function queryIndex(
   });
 
   const ranked = candidates.slice(0, MAX_CANDIDATE_FILES);
+  const primaryTopScore =
+    ranked.length > 0
+      ? Math.max(...ranked.map((candidate) => candidate.baseScore + candidate.symbolScore))
+      : 0;
+
+  // 1-hop 扩展只沿主命中的直接 import 边补一层相邻文件，不递归、不扩大候选集。
+  const expansionByFile = new Map<string, ExpandedSymbol[]>();
+  const seeds = collectExpansionSeeds(ranked, hitsByFile);
+  for (const expansion of expandOneHopReferences({ data, seeds, terms })) {
+    const list = expansionByFile.get(expansion.filePath);
+    if (list) {
+      list.push(expansion);
+    } else {
+      expansionByFile.set(expansion.filePath, [expansion]);
+    }
+  }
+  const candidateByPath = new Map(ranked.map((candidate) => [candidate.path, candidate]));
+  for (const [path, expansions] of expansionByFile) {
+    if (candidateByPath.has(path)) {
+      continue;
+    }
+    const candidate: FileCandidate = {
+      path,
+      baseScore: 0,
+      symbolScore: expansions.reduce((sum, expansion) => sum + expansion.score, 0),
+    };
+    candidateByPath.set(path, candidate);
+    ranked.push(candidate);
+  }
+
   const groups = await mapLimit<FileCandidate, ContextQueryItem[]>(
     ranked,
     READ_CONCURRENCY,
     async (candidate) => {
-    const file = data.files.get(candidate.path);
-    if (!file) {
-      return [];
-    }
-    const lines = await readSourceLines(input.workspacePath, candidate.path, options.maxFileBytes);
-    if (!lines) {
-      options.logger.debug(`context-engine: cannot read ${candidate.path} for query snippet`);
-      return [];
-    }
-    return buildItems(candidate, file, lines, hitsByFile.get(candidate.path) ?? [], tokens);
-  });
+      const file = data.files.get(candidate.path);
+      if (!file) {
+        return [];
+      }
+      const lines = await readSourceLines(
+        input.workspacePath,
+        candidate.path,
+        options.maxFileBytes,
+      );
+      if (!lines) {
+        options.logger.debug(`context-engine: cannot read ${candidate.path} for query snippet`);
+        return [];
+      }
+      return buildItems(
+        candidate,
+        file,
+        lines,
+        hitsByFile.get(candidate.path) ?? [],
+        expansionByFile.get(candidate.path) ?? [],
+        terms,
+        primaryTopScore,
+      );
+    },
+  );
 
   const deduped = new Map<string, ContextQueryItem>();
   for (const group of groups) {
@@ -106,7 +171,7 @@ export async function queryIndex(
       continue;
     }
     for (const item of group) {
-      const key = `${item.filePath}:${item.startLine}:${item.endLine}:${item.symbolName ?? ""}`;
+      const key = itemKey(item);
       const existing = deduped.get(key);
       if (!existing || existing.score < item.score) {
         deduped.set(key, item);
@@ -114,18 +179,20 @@ export async function queryIndex(
     }
   }
 
-  const items = [...deduped.values()].sort((left, right) => {
-    if (right.score !== left.score) {
-      return right.score - left.score;
+  const items = [...deduped.values()].sort(compareItems);
+
+  const expansionKeys = new Set<string>();
+  for (const expansions of expansionByFile.values()) {
+    for (const expansion of expansions) {
+      expansionKeys.add(
+        `${expansion.filePath}:${expansion.symbol.startLine}:${expansion.symbol.endLine}:${expansion.symbol.name}`,
+      );
     }
-    if (left.filePath !== right.filePath) {
-      return left.filePath < right.filePath ? -1 : 1;
-    }
-    return left.startLine - right.startLine;
-  });
+  }
 
   // 同一文件内重叠的片段只保留得分更高者（例如 class 片段已覆盖其方法）。
-  const selected: ContextQueryItem[] = [];
+  const primaryItems: ContextQueryItem[] = [];
+  const expansionItems: ContextQueryItem[] = [];
   const rangesByFile = new Map<string, Array<[number, number]>>();
   for (const item of items) {
     const ranges = rangesByFile.get(item.filePath) ?? [];
@@ -137,19 +204,80 @@ export async function queryIndex(
     }
     ranges.push([item.startLine, item.endLine]);
     rangesByFile.set(item.filePath, ranges);
-    selected.push(item);
+    if (expansionKeys.has(itemKey(item))) {
+      expansionItems.push(item);
+    } else {
+      primaryItems.push(item);
+    }
   }
 
-  return { items: selected.slice(0, limit), total: selected.length };
+  // 扩展结果与主结果共享 limit；预留最多一半名额，避免链路被高分主命中全部挤掉。
+  const desiredExpansion =
+    expansionItems.length > 0
+      ? Math.min(expansionItems.length, Math.max(1, Math.floor(limit / 2)))
+      : 0;
+  const primaryTake = primaryItems.slice(0, Math.max(1, limit - desiredExpansion));
+  const expansionTake = expansionItems.slice(
+    0,
+    Math.max(0, Math.min(desiredExpansion, limit - primaryTake.length)),
+  );
+  const selected = [...primaryTake, ...expansionTake].sort(compareItems);
+  return {
+    items: selected,
+    total: primaryItems.length + expansionItems.length,
+  };
 }
 
-function scoreFilesByBm25(data: IndexData, tokens: readonly string[]): Map<string, number> {
+function compareItems(left: ContextQueryItem, right: ContextQueryItem): number {
+  if (right.score !== left.score) {
+    return right.score - left.score;
+  }
+  if (left.filePath !== right.filePath) {
+    return left.filePath < right.filePath ? -1 : 1;
+  }
+  return left.startLine - right.startLine;
+}
+
+function itemKey(item: ContextQueryItem): string {
+  return `${item.filePath}:${item.startLine}:${item.endLine}:${item.symbolName ?? ""}`;
+}
+
+function collectExpansionSeeds(
+  ranked: readonly FileCandidate[],
+  hitsByFile: ReadonlyMap<string, readonly SymbolHit[]>,
+): ExpansionSeed[] {
+  const seeds: ExpansionSeed[] = [];
+  for (const candidate of ranked) {
+    if (seeds.length >= 4) {
+      break;
+    }
+    const hits = hitsByFile.get(candidate.path);
+    if (!hits || hits.length === 0) {
+      continue;
+    }
+    const top = [...hits].sort((left, right) => right.bonus - left.bonus)[0];
+    if (!top) {
+      continue;
+    }
+    seeds.push({
+      filePath: candidate.path,
+      symbol: top.symbol,
+      score: candidate.baseScore + candidate.symbolScore,
+    });
+  }
+  return seeds;
+}
+
+function scoreFilesByBm25(
+  data: IndexData,
+  terms: readonly WeightedQueryTerm[],
+): Map<string, number> {
   const scores = new Map<string, number>();
   const documentCount = data.fileList.length;
   const averageLength = data.averageDocumentLength > 0 ? data.averageDocumentLength : 1;
 
-  for (const token of tokens) {
-    const postings = data.invertedIndex.get(token);
+  for (const term of terms) {
+    const postings = data.invertedIndex.get(term.token);
     if (!postings || postings.size === 0) {
       continue;
     }
@@ -166,8 +294,39 @@ function scoreFilesByBm25(data: IndexData, tokens: readonly string[]): Map<strin
       if (denominator <= 0) {
         continue;
       }
-      const contribution = (idf * frequency * (K1 + 1)) / denominator;
+      const contribution = (term.weight * idf * frequency * (K1 + 1)) / denominator;
       scores.set(filePath, (scores.get(filePath) ?? 0) + contribution);
+    }
+  }
+  return scores;
+}
+
+/**
+ * 文件路径命中：目录/文件名分词与查询词逐项比对。
+ * 路径属于结构信号，权重显著高于正文 BM25；整词命中文件名时再叠加一次。
+ */
+function scoreFilesByPath(
+  data: IndexData,
+  terms: readonly WeightedQueryTerm[],
+  normalizedQuery: string,
+): Map<string, number> {
+  const scores = new Map<string, number>();
+  for (const file of data.fileList) {
+    const pathTokens = data.pathTokens.get(file.path);
+    if (!pathTokens || pathTokens.size === 0) {
+      continue;
+    }
+    let score = 0;
+    for (const term of terms) {
+      if (pathTokens.has(term.token)) {
+        score += term.weight * PATH_TERM_BOOST;
+      }
+    }
+    if (normalizedQuery.length >= 4 && pathTokens.has(normalizedQuery)) {
+      score += PATH_EXACT_BONUS;
+    }
+    if (score > 0) {
+      scores.set(file.path, score);
     }
   }
   return scores;
@@ -175,15 +334,16 @@ function scoreFilesByBm25(data: IndexData, tokens: readonly string[]): Map<strin
 
 function collectSymbolHits(
   data: IndexData,
-  tokens: readonly string[],
+  terms: readonly WeightedQueryTerm[],
   normalizedQuery: string,
+  exactTokens: ReadonlySet<string>,
 ): Map<string, SymbolHit[]> {
   const bonusById = new Map<string, number>();
   const symbolById = new Map<string, ContextSymbol>();
   const fileById = new Map<string, string>();
 
-  for (const token of tokens) {
-    const refs = data.symbolTokenIndex.get(token);
+  for (const term of terms) {
+    const refs = data.symbolTokenIndex.get(term.token);
     if (!refs) {
       continue;
     }
@@ -193,7 +353,10 @@ function collectSymbolHits(
       if (!ref) {
         continue;
       }
-      bonusById.set(ref.symbol.id, (bonusById.get(ref.symbol.id) ?? 0) + 1);
+      bonusById.set(
+        ref.symbol.id,
+        (bonusById.get(ref.symbol.id) ?? 0) + term.weight * SYMBOL_TERM_BOOST,
+      );
       symbolById.set(ref.symbol.id, ref.symbol);
       fileById.set(ref.symbol.id, ref.filePath);
     }
@@ -208,10 +371,10 @@ function collectSymbolHits(
     }
     let bonus = baseBonus;
     const normalizedName = normalizeIdentifier(symbol.name);
-    if (normalizedQuery.length > 0 && normalizedName === normalizedQuery) {
-      bonus += 10;
-    } else if (normalizedQuery.length >= 3 && normalizedName.includes(normalizedQuery)) {
-      bonus += 3;
+    if (normalizedQuery.length >= 3 && normalizedName === normalizedQuery) {
+      bonus += SYMBOL_EXACT_QUERY_BONUS;
+    } else if (exactTokens.has(normalizedName)) {
+      bonus += SYMBOL_EXACT_TERM_BONUS;
     }
     if (symbol.exported) {
       bonus += 0.5;
@@ -228,11 +391,32 @@ function buildItems(
   file: IndexedFile,
   lines: readonly string[],
   hits: readonly SymbolHit[],
-  queryTokens: readonly string[],
+  expansions: readonly ExpandedSymbol[],
+  queryTerms: readonly WeightedQueryTerm[],
+  primaryTopScore: number,
 ): ContextQueryItem[] {
   const items: ContextQueryItem[] = [];
   const chosen: SymbolHit[] = [];
   const seen = new Set<string>();
+
+  const pushSymbolItem = (symbol: ContextSymbol, score: number): void => {
+    const startLine = Math.max(1, Math.min(symbol.startLine, lines.length));
+    const endLine = Math.min(
+      Math.max(symbol.endLine, startLine),
+      lines.length,
+      startLine + MAX_SNIPPET_LINES - 1,
+    );
+    items.push({
+      filePath: candidate.path,
+      symbolName: symbol.name,
+      kind: symbol.kind,
+      startLine,
+      endLine,
+      signature: symbol.signature,
+      snippet: clampSnippet(lines.slice(startLine - 1, endLine).join("\n")),
+      score,
+    });
+  };
 
   const orderedHits = [...hits].sort((left, right) => right.bonus - left.bonus);
   for (const hit of orderedHits) {
@@ -245,37 +429,37 @@ function buildItems(
     seen.add(hit.symbol.id);
     chosen.push(hit);
   }
-  if (chosen.length === 0) {
-    for (const symbol of fallbackSymbols(file)) {
-      if (chosen.length >= MAX_ITEMS_PER_FILE) {
+  for (const hit of chosen) {
+    pushSymbolItem(hit.symbol, candidate.baseScore + hit.bonus + (hit.symbol.exported ? 0.4 : 0));
+  }
+  if (expansions.length > 0) {
+    const scoreCeiling =
+      primaryTopScore > 0 ? primaryTopScore * EXPANSION_SCORE_RATIO : Number.POSITIVE_INFINITY;
+    let added = 0;
+    for (const expansion of expansions) {
+      if (added >= MAX_EXPANDED_ITEMS_PER_FILE) {
         break;
       }
-      chosen.push({ symbol, bonus: 0 });
+      if (seen.has(expansion.symbol.id)) {
+        continue;
+      }
+      seen.add(expansion.symbol.id);
+      added += 1;
+      pushSymbolItem(expansion.symbol, Math.min(expansion.score, scoreCeiling));
     }
   }
 
-  for (const hit of chosen) {
-    const startLine = Math.max(1, Math.min(hit.symbol.startLine, lines.length));
-    const endLine = Math.min(
-      Math.max(hit.symbol.endLine, startLine),
-      lines.length,
-      startLine + MAX_SNIPPET_LINES - 1,
-    );
-    const snippet = clampSnippet(lines.slice(startLine - 1, endLine).join("\n"));
-    items.push({
-      filePath: candidate.path,
-      symbolName: hit.symbol.name,
-      kind: hit.symbol.kind,
-      startLine,
-      endLine,
-      signature: hit.symbol.signature,
-      snippet,
-      score: candidate.baseScore + hit.bonus + (hit.symbol.exported ? 0.4 : 0),
-    });
+  if (items.length === 0) {
+    for (const symbol of fallbackSymbols(file)) {
+      if (items.length >= MAX_ITEMS_PER_FILE) {
+        break;
+      }
+      pushSymbolItem(symbol, candidate.baseScore + 0.1);
+    }
   }
 
   if (items.length === 0) {
-    const window = findTextWindow(lines, queryTokens);
+    const window = findTextWindow(lines, queryTerms);
     if (window) {
       items.push({
         filePath: candidate.path,
@@ -301,9 +485,9 @@ function fallbackSymbols(file: IndexedFile): ContextSymbol[] {
 
 function findTextWindow(
   lines: readonly string[],
-  tokens: readonly string[],
+  terms: readonly WeightedQueryTerm[],
 ): { startLine: number; endLine: number } | null {
-  const probes = tokens.slice(0, 4);
+  const probes = terms.slice(0, 4).map((term) => term.token);
   if (probes.length === 0) {
     return null;
   }

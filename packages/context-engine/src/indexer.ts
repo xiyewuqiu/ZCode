@@ -6,6 +6,8 @@ import type {
   ContextEngineLogger,
   ContextEngineOptions,
   ContextIndexStatus,
+  ContextLineageQueryInput,
+  ContextLineageQueryResult,
   ContextQueryInput,
   ContextQueryResult,
   ContextSymbol,
@@ -17,6 +19,7 @@ import { mapLimit } from "./async.js";
 import { cachedFileToIndexedFile, readIndexCache, writeIndexCache } from "./cache.js";
 import { extractSymbols, type ExtractedSymbolDraft } from "./extract/index.js";
 import { buildIndexData, type IndexData, type IndexedFile } from "./indexData.js";
+import { LineageIndexer } from "./lineage/indexer.js";
 import { scanWorkspace, type ScannedFile, type ScanResult } from "./scanner.js";
 import { withSyntaxTree } from "./treeSitter.js";
 import {
@@ -70,6 +73,7 @@ export class ContextIndexer implements ContextEngine {
   private readonly cacheTtlMs: number;
   private readonly extraIgnore: readonly string[];
   private readonly logger: ContextEngineLogger;
+  private readonly lineage: LineageIndexer;
   private readonly states = new Map<string, WorkspaceState>();
   private disposed = false;
 
@@ -84,6 +88,7 @@ export class ContextIndexer implements ContextEngine {
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
     this.extraIgnore = options.ignore ?? [];
     this.logger = options.logger ?? NOOP_LOGGER;
+    this.lineage = new LineageIndexer(options);
   }
 
   async queryContext(input: ContextQueryInput): Promise<ContextQueryResult> {
@@ -119,6 +124,7 @@ export class ContextIndexer implements ContextEngine {
 
   getStatus(workspacePath: string): ContextIndexStatus {
     const state = this.states.get(resolve(workspacePath));
+    const lineage = this.lineage.getStatus(workspacePath);
     return {
       workspacePath,
       ready: state?.ready ?? false,
@@ -126,11 +132,28 @@ export class ContextIndexer implements ContextEngine {
       fileCount: state?.data?.fileList.length ?? 0,
       symbolCount: state?.data?.symbolList.length ?? 0,
       lastIndexedAt: state?.lastIndexedAt ?? null,
+      lineageCommits: lineage.indexedCommits,
+      lineageIndexing: lineage.indexing,
     };
+  }
+
+  getLineageStatus(workspacePath: string): { indexedCommits: number; indexing: boolean } {
+    return this.lineage.getStatus(workspacePath);
+  }
+
+  async queryLineage(input: ContextLineageQueryInput): Promise<ContextLineageQueryResult> {
+    if (this.disposed) {
+      return { items: [], total: 0, indexedCommits: 0 };
+    }
+    return this.lineage.queryLineage(input);
   }
 
   async refresh(workspacePath: string): Promise<void> {
     const state = await this.ensureState(workspacePath);
+    // Git 历史是独立、可中止的后台工作：不阻塞代码索引，也不拖慢 refresh 返回。
+    void this.lineage.refresh(state.workspacePath).catch((error) => {
+      this.logger.debug("context-engine: lineage refresh failed", error);
+    });
     await this.runIndex(state);
   }
 
@@ -140,6 +163,7 @@ export class ContextIndexer implements ContextEngine {
       state.disposed = true;
     }
     this.states.clear();
+    await this.lineage.dispose();
   }
 
   private async ensureState(workspacePath: string): Promise<WorkspaceState> {

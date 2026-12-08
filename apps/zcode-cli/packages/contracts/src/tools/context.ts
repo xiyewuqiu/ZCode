@@ -1,7 +1,7 @@
 // ============================================================
-// Context Tools - symbol search / references / slices / repo map
+// Context Tools - symbol search / references / slices / repo map / lineage
 // ============================================================
-// 四个工具都只读工作区、不写入；路径统一使用 workspace 相对路径（POSIX），
+// 五个工具都只读工作区、不写入；路径统一使用 workspace 相对路径（POSIX），
 // 行号统一 1-based 闭区间，与 @zcode/context-engine 的契约一致。
 
 import { z } from "zod";
@@ -11,6 +11,7 @@ export const SEARCH_SYMBOLS_TOOL_NAME = "search_symbols";
 export const TRACE_REFERENCES_TOOL_NAME = "trace_references";
 export const READ_SYMBOL_SLICE_TOOL_NAME = "read_symbol_slice";
 export const GET_REPO_MAP_TOOL_NAME = "get_repo_map";
+export const SEARCH_GIT_LINEAGE_TOOL_NAME = "search_git_lineage";
 
 /** 与 @zcode/context-engine 的 ContextSymbolKind 保持字面一致。 */
 export const ContextSymbolKindSchema = z.enum([
@@ -218,3 +219,67 @@ export const GetRepoMapOutputSchema = z
 
 export type GetRepoMapOutput = z.infer<typeof GetRepoMapOutputSchema>;
 export const GetRepoMapOutputJsonSchema = toToolJsonSchema(GetRepoMapOutputSchema);
+
+// -----------------------------------------------
+// search_git_lineage
+// -----------------------------------------------
+
+export const SEARCH_GIT_LINEAGE_DEFAULT_LIMIT = 5;
+export const SEARCH_GIT_LINEAGE_MAX_LIMIT = 10;
+
+export const SearchGitLineageInputSchema = z.object({
+  query: z
+    .string()
+    .min(1)
+    .describe(
+      "Keywords or a short natural-language description of an architectural decision, bug-fix pattern, or module change to look up in the local Git history.",
+    ),
+  limit: z
+    .number()
+    .int()
+    .positive()
+    .max(SEARCH_GIT_LINEAGE_MAX_LIMIT)
+    .optional()
+    .describe(
+      `Maximum number of commits to return. Defaults to ${SEARCH_GIT_LINEAGE_DEFAULT_LIMIT}, maximum ${SEARCH_GIT_LINEAGE_MAX_LIMIT}.`,
+    ),
+});
+
+export type SearchGitLineageInput = z.infer<typeof SearchGitLineageInputSchema>;
+export const SearchGitLineageInputJsonSchema = toToolJsonSchema(SearchGitLineageInputSchema);
+
+/**
+ * 单条历史提交摘要。字段与 @zcode/context-engine 的 ContextLineageCommitMatch 对齐，
+ * 只暴露摘要（不暴露 diff 原文）；`relevance` 是本地词法得分，仅用于排序参考。
+ */
+export const ContextLineageHitSchema = z
+  .object({
+    sha: z.string(),
+    short_sha: z.string(),
+    subject: z.string(),
+    intent: z.string(),
+    summary: z.string(),
+    modules: z.array(z.string()),
+    files: z.array(z.string()),
+    symbols: z.array(z.string()),
+    edge_cases: z.array(z.string()),
+    enriched: z.boolean(),
+    relevance: z.number(),
+  })
+  .strict();
+
+export type ContextLineageHit = z.infer<typeof ContextLineageHitSchema>;
+
+export const SearchGitLineageOutputSchema = z
+  .object({
+    query: z.string(),
+    hits: z.array(ContextLineageHitSchema),
+    total: z.number().int().nonnegative(),
+    indexed_commits: z.number().int().nonnegative(),
+    indexing: z.boolean(),
+    truncated: z.boolean(),
+  })
+  .strict();
+
+export type SearchGitLineageOutput = z.infer<typeof SearchGitLineageOutputSchema>;
+export const SearchGitLineageOutputJsonSchema = toToolJsonSchema(SearchGitLineageOutputSchema);

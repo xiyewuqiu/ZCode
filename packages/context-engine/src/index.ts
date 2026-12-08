@@ -4,6 +4,7 @@ import { ContextIndexer } from "./indexer.js";
 export * from "./contract.js";
 export { ContextIndexer } from "./indexer.js";
 export { CONTEXT_INDEX_CACHE_FILE, CONTEXT_INDEX_CACHE_VERSION } from "./cache.js";
+export { LINEAGE_CACHE_FILE, LINEAGE_CACHE_VERSION } from "./lineage/cache.js";
 
 /**
  * 创建独立的 Context Engine 实例。
