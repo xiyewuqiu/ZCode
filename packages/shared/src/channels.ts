@@ -215,6 +215,10 @@ export const ServiceChannels = {
   Feedback: "feedback",
   /** Composer 附件在 host-local 与 remote runtime 之间的预传服务 */
   PromptAttachmentTransfer: "prompt-attachment-transfer",
+  /** 工作区代码索引：状态、刷新、符号检索与仓库符号骨架。 */
+  Context: "context",
+  /** 输入框提示词增强：基于上下文的流式改写，不自动发送。 */
+  PromptEnhancer: "prompt-enhancer",
   /** 闲时任务管理服务（与 automation 服务面独立） */
   OffPeakTask: "off-peak-task",
   /** Highspeed 加速卡抽取与分享服务 */

@@ -362,6 +362,8 @@ export interface AppSettings {
   providerFamilyConnectionSelections?: ProviderFamilyConnectionSelectionSettings;
   /** 用户通过 WelcomeScreen 成功连接后确认的 ZAI / BigModel provider family 运行域。 */
   providerFamilyDomain?: ProviderFamilyDomain;
+  /** 提示词增强专用模型；null/undefined 表示跟随当前对话模型（见 docs/prompt-enhancer.md）。 */
+  promptEnhancerModelSelection?: { providerId: string; modelId: string } | null;
   /** 最近一次设置或清空 providerFamilyDomain 的时间。 */
   providerFamilyDomainUpdatedAt?: number;
   /** 新建或冷恢复 Session 是否为 Bash 注入 bfs/ugrep 增强；默认启用。 */

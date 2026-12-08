@@ -18,6 +18,12 @@ export const ZCODE_KNOWN_TOOL_NAMES = [
   "RespondToCoordinator",
   "TaskOutput",
   "TaskStop",
+  // Context Engine 工具（apps/zcode-cli/packages/contracts/src/tools/context.ts）。
+  // 未登记时 UI identity 退回 unknown，符号检索/切片会落到 raw fallback renderer。
+  "search_symbols",
+  "trace_references",
+  "read_symbol_slice",
+  "get_repo_map",
   "js",
   "js_reset",
   "js_add_node_module_dir",
@@ -79,6 +85,10 @@ const TOOL_FAMILY_BY_NAME: Record<ZCodeKnownToolName, ZCodeToolFamily> = {
   TaskOutput: "task-control",
   // TaskStop 未登记时 UI identity 会退回 unknown，最终落到 raw fallback renderer。
   TaskStop: "task-control",
+  search_symbols: "search",
+  trace_references: "search",
+  read_symbol_slice: "file-read",
+  get_repo_map: "file-read",
   js: "node-repl",
   js_reset: "node-repl",
   js_add_node_module_dir: "node-repl",

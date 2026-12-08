@@ -81,6 +81,14 @@ const enabledBuiltinAgentCliProvidersSchema = z
   .array(z.enum(["claude", "opencode", "gemini", "codex", "glm"]))
   .transform(() => [...ZCODE_ENABLED_AGENT_PROVIDERS]);
 const providerFamilyDomainSchema = z.enum(["zai", "bigmodel"]);
+// 提示词增强模型是显式偏好：null/undefined 都表示跟随当前对话模型，不能回退到某个写死的模型。
+const promptEnhancerModelSelectionSchema = z
+  .object({
+    providerId: nonEmptyStringSchema,
+    modelId: nonEmptyStringSchema,
+  })
+  .strict()
+  .nullish();
 
 export const postUpdateReleaseNotesPayloadSchema = z.object({
   version: nonEmptyStringSchema,
@@ -315,6 +323,7 @@ const appSettingsObjectSchema = z.object({
   providerFamilyConnectionSelections: providerFamilyConnectionSelectionSettingsSchema.default({}),
   providerFamilyDomain: providerFamilyDomainSchema.optional(),
   providerFamilyDomainUpdatedAt: z.number().int().nonnegative().optional(),
+  promptEnhancerModelSelection: promptEnhancerModelSelectionSchema,
   nativeSearchEnhancementsEnabled: z.boolean().default(true),
   toolSearchMode: appToolSearchModeSchema.default(DEFAULT_APP_TOOL_SEARCH_MODE),
   totalTokensReminderEnabled: z.boolean().default(false),
@@ -399,6 +408,7 @@ export const appSettingsPatchSchema = z.object({
   providerFamilyConnectionSelections: providerFamilyConnectionSelectionSettingsSchema.optional(),
   providerFamilyDomain: z.union([providerFamilyDomainSchema, z.literal("")]).optional(),
   providerFamilyDomainUpdatedAt: z.number().int().nonnegative().optional(),
+  promptEnhancerModelSelection: promptEnhancerModelSelectionSchema,
   nativeSearchEnhancementsEnabled: z.boolean().optional(),
   toolSearchMode: appToolSearchModeSchema.optional(),
   totalTokensReminderEnabled: z.boolean().optional(),
