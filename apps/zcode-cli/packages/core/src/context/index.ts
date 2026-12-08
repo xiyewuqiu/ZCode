@@ -14,3 +14,4 @@ export { buildEnvInfoSection, buildGitSystemContextSection } from "./sections/en
 export { buildCurrentDateSection } from "./sections/current-date.js";
 export { buildMemorySection } from "./sections/memory.js";
 export { buildDesktopContextSection } from "./sections/desktop.js";
+export { buildRepoNavigationSection } from "./sections/repo-navigation.js";

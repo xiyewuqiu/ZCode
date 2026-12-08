@@ -21,6 +21,7 @@ import { buildCurrentDateSection } from "./sections/current-date.js";
 import { buildMemorySection } from "./sections/memory.js";
 import { ACTIVE_PROJECT_MEMORY_RETRIEVAL_BRANCH } from "../memory/project-memory-retrieval-branch.js";
 import { buildDesktopContextSection } from "./sections/desktop.js";
+import { buildRepoNavigationSection } from "./sections/repo-navigation.js";
 import {
   buildContextManagementSection,
   buildDynamicBehaviorSection,
@@ -154,6 +155,14 @@ export class ContextBuilder {
           );
       if (sessionGuidanceSection) {
         sections.push(sessionGuidanceSection);
+      }
+
+      // 大仓库导航：只在索引工具实际可用时出现，模型不会被指向缺席的工具。
+      const repoNavigationSection = buildRepoNavigationSection(
+        this.config.guidanceToolNames ?? [],
+      );
+      if (repoNavigationSection) {
+        sections.push(repoNavigationSection);
       }
 
       // Memory

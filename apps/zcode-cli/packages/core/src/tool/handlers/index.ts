@@ -35,6 +35,10 @@ import type { BashTimeoutPolicy } from "../bash-timeout-policy.js";
 import { createJsToolEntry, jsToolEntry } from "./node-repl.js";
 import { globToolEntry } from "./glob.js";
 import { grepToolEntry } from "./grep.js";
+import { searchSymbolsToolEntry } from "./search-symbols.js";
+import { traceReferencesToolEntry } from "./trace-references.js";
+import { readSymbolSliceToolEntry } from "./read-symbol-slice.js";
+import { getRepoMapToolEntry } from "./get-repo-map.js";
 import { webFetchToolEntry } from "./webfetch.js";
 import { webSearchToolEntry } from "./websearch.js";
 import {
@@ -99,6 +103,11 @@ export const builtInTools: ToolEntry[] = [
   bashToolEntry,
   globToolEntry,
   grepToolEntry,
+  // 符号检索四件套：只读、无 gate，排在 Glob/Grep 之后保持既有工具相对顺序不变。
+  searchSymbolsToolEntry,
+  traceReferencesToolEntry,
+  readSymbolSliceToolEntry,
+  getRepoMapToolEntry,
   webFetchToolEntry,
   webSearchToolEntry,
   todoReadToolEntry,

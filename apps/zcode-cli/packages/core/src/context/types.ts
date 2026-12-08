@@ -44,6 +44,7 @@ export type ContextSource =
   | "subagent_notes" // 子 agent 通用操作提醒
   | "dynamic_behavior" // 动态行为边界
   | "session_guidance" // 当前可用内置能力指导
+  | "repo_navigation" // 大仓库符号检索工具的导航指导
   | "context_management" // 长上下文管理提示
   | "finishing_work" // 收尾：不在欠着工作时停下
   | "memory_notes" // 记忆保存与笔记的取舍规则

@@ -20,6 +20,14 @@ export type { ToolSchedule, ToolScheduleItem, ToolDependency } from "./tool/sche
 export { createToolRegistry, ToolRegistry, ToolRegistryImpl } from "./tool/registry.js";
 export { createToolExecutor, ToolExecutor, ToolExecutorImpl } from "./tool/executor.js";
 export { builtInTools, registerBuiltInTools } from "./tool/handlers/index.js";
+// Context Engine 生命周期：宿主退出时显式释放（进程退出另有兜底 hook）。
+export {
+  disposeContextEngines,
+  getContextEngine,
+  peekContextEngine,
+  resolveContextIndexBaseDir,
+  resolveContextIndexCacheDir,
+} from "./context-engine/index.js";
 export {
   supportsBackgroundTaskWaiter,
   supportsBashBackgroundLifecycle,

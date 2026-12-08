@@ -1,0 +1,267 @@
+// ============================================================
+// read_symbol_slice Tool Handler
+// ============================================================
+// 只读工作区内文件的指定行区间；路径越界、区间过大都在 handler 内以业务失败返回。
+
+import { Buffer } from "node:buffer";
+import {
+  READ_SYMBOL_SLICE_MAX_BYTES,
+  READ_SYMBOL_SLICE_MAX_LINES,
+  READ_SYMBOL_SLICE_TOOL_NAME,
+  ReadSymbolSliceInputJsonSchema,
+  ReadSymbolSliceInputSchema,
+  ReadSymbolSliceOutputJsonSchema,
+  ReadSymbolSliceOutputSchema,
+  isFileSystemPortError,
+  type ModelMessageContent,
+  type ReadSymbolSliceInput,
+  type ReadSymbolSliceOutput,
+} from "@zcode/contracts";
+import type { ToolEntry, ToolHandler, ToolHandlerFailure } from "../types.js";
+import { addReadLineNumbers } from "./read-text.js";
+import {
+  CONTEXT_TOOL_FAILURE_CODE,
+  contextToolFailure,
+  createTraceContext,
+  isToolHandlerFailureValue,
+  resolveWorkspaceFile,
+} from "./context-common.js";
+
+const READ_SYMBOL_SLICE_TIMEOUT_MS = 30_000;
+/** 行号前缀与格式化的余量；正文本身另有 128 KiB 上限。 */
+const READ_SYMBOL_SLICE_MODEL_BYTES = 192 * 1024;
+
+const READ_SYMBOL_SLICE_DESCRIPTION = [
+  "Reads an exact line range from a file in the workspace.",
+  "",
+  "- Use this instead of reading a whole file when search_symbols or trace_references already gave you the symbol's 1-based inclusive `start_line`/`end_line`.",
+  "- `file_path` must stay inside the workspace; relative paths are resolved against the workspace root.",
+  "- At most 400 lines and 128 KiB per call. The result is line-numbered (`<line>\\t<text>`) starting at `start_line`.",
+].join("\n");
+
+export const readSymbolSliceHandler: ToolHandler = async (input, context) => {
+  context.abortSignal.throwIfAborted();
+
+  let parsed: ReadSymbolSliceInput;
+  try {
+    parsed = ReadSymbolSliceInputSchema.parse(input);
+  } catch (error) {
+    return contextToolFailure(
+      CONTEXT_TOOL_FAILURE_CODE.INVALID_INPUT,
+      "context_tool_invalid_input",
+      `Invalid input for ${READ_SYMBOL_SLICE_TOOL_NAME}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  if (parsed.end_line < parsed.start_line) {
+    return invalidRangeFailure(
+      `end_line (${parsed.end_line}) must be greater than or equal to start_line (${parsed.start_line}).`,
+    );
+  }
+  const requestedLineCount = parsed.end_line - parsed.start_line + 1;
+  if (requestedLineCount > READ_SYMBOL_SLICE_MAX_LINES) {
+    return invalidRangeFailure(
+      `the requested range is ${requestedLineCount} lines; ${READ_SYMBOL_SLICE_TOOL_NAME} returns at most ${READ_SYMBOL_SLICE_MAX_LINES} lines per call. Narrow the range or use search_symbols to find the symbol boundary.`,
+    );
+  }
+
+  const resolved = resolveWorkspaceFile(parsed.file_path, context);
+  if (isToolHandlerFailureValue(resolved)) {
+    return resolved;
+  }
+
+  const fileSystemPort = context.fileSystemPort;
+  if (!fileSystemPort) {
+    return contextToolFailure(
+      CONTEXT_TOOL_FAILURE_CODE.FILE_READ_FAILED,
+      "context_tool_file_read_failed",
+      `${READ_SYMBOL_SLICE_TOOL_NAME} needs a file-system adapter to read the range.`,
+    );
+  }
+
+  try {
+    const read = await fileSystemPort.readTextFileRange(
+      {
+        path: resolved.absolutePath,
+        offsetLine: parsed.start_line - 1,
+        limitLines: requestedLineCount,
+        trace: createTraceContext(context),
+      },
+      { signal: context.abortSignal },
+    );
+
+    const hasContent = read.content.length > 0;
+    const actualStartLine = hasContent ? read.startLine : parsed.start_line;
+    const capped = capLinesToBytes(read.content, READ_SYMBOL_SLICE_MAX_BYTES);
+    // 未被字节上限截断时以端口报告的 lineCount 为准，避免尾随换行被算成额外一行。
+    const lineCount = capped.truncated ? capped.lineCount : read.lineCount;
+    const actualEndLine = lineCount > 0 ? actualStartLine + lineCount - 1 : actualStartLine;
+
+    return {
+      file_path: resolved.relativePath,
+      start_line: actualStartLine,
+      end_line: actualEndLine,
+      total_lines: read.totalLines,
+      line_count: lineCount,
+      content:
+        lineCount > 0
+          ? addReadLineNumbers({
+              content: capped.content,
+              startLine: actualStartLine,
+            })
+          : "",
+      truncated: capped.truncated || read.truncated,
+    } satisfies ReadSymbolSliceOutput;
+  } catch (error) {
+    if (context.abortSignal.aborted) throw error;
+    if (isFileSystemPortError(error)) {
+      if (error.code === "cancelled") throw error;
+      return contextToolFailure(
+        CONTEXT_TOOL_FAILURE_CODE.FILE_READ_FAILED,
+        "context_tool_file_read_failed",
+        `Cannot read ${resolved.relativePath}: ${error.message}`,
+      );
+    }
+    return contextToolFailure(
+      CONTEXT_TOOL_FAILURE_CODE.FILE_READ_FAILED,
+      "context_tool_file_read_failed",
+      `Cannot read ${resolved.relativePath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+};
+
+function invalidRangeFailure(message: string): ToolHandlerFailure {
+  return contextToolFailure(
+    CONTEXT_TOOL_FAILURE_CODE.INVALID_INPUT,
+    "context_tool_invalid_range",
+    message,
+  );
+}
+
+/** 按 UTF-8 字节上限保留完整行；单行超限时截断该行并加省略号。 */
+function capLinesToBytes(
+  content: string,
+  maxBytes: number,
+): { content: string; lineCount: number; truncated: boolean } {
+  if (content.length === 0) {
+    return { content: "", lineCount: 0, truncated: false };
+  }
+  if (Buffer.byteLength(content, "utf8") <= maxBytes) {
+    return {
+      content,
+      lineCount: content.split(/\r?\n/).length,
+      truncated: false,
+    };
+  }
+
+  const lines = content.split(/\r?\n/);
+  const kept: string[] = [];
+  let usedBytes = 0;
+  for (const line of lines) {
+    const lineBytes = Buffer.byteLength(line, "utf8") + (kept.length > 0 ? 1 : 0);
+    if (usedBytes + lineBytes <= maxBytes) {
+      kept.push(line);
+      usedBytes += lineBytes;
+      continue;
+    }
+    if (kept.length === 0) {
+      const truncatedLine = truncateLineToBytes(line, maxBytes);
+      kept.push(truncatedLine);
+    }
+    break;
+  }
+  return {
+    content: kept.join("\n"),
+    lineCount: kept.length,
+    truncated: true,
+  };
+}
+
+function truncateLineToBytes(line: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const char of line) {
+    const charBytes = Buffer.byteLength(char, "utf8");
+    if (bytes + charBytes > Math.max(0, maxBytes - 3)) {
+      break;
+    }
+    bytes += charBytes;
+    end += char.length;
+  }
+  return `${line.slice(0, end)}…`;
+}
+
+function formatReadSymbolSliceModelContent(output: unknown): ModelMessageContent {
+  const parsed = ReadSymbolSliceOutputSchema.safeParse(output);
+  if (!parsed.success) {
+    return `${READ_SYMBOL_SLICE_TOOL_NAME} returned an invalid result.`;
+  }
+  const result = parsed.data;
+  const header =
+    result.line_count === 0
+      ? `${result.file_path}: no lines at ${result.start_line} (file has ${result.total_lines} lines).`
+      : `${result.file_path}:${result.start_line}-${result.end_line} of ${result.total_lines} lines`;
+  const notice = result.truncated
+    ? "\n\n[Truncated: read a smaller range for the rest.]"
+    : "";
+  return result.line_count === 0 ? header : `${header}\n${result.content}${notice}`;
+}
+
+export const readSymbolSliceToolEntry: ToolEntry = {
+  capability: "Read an exact 1-based line range from a workspace file",
+  metadata: {
+    name: READ_SYMBOL_SLICE_TOOL_NAME,
+    description: READ_SYMBOL_SLICE_DESCRIPTION,
+    allowedInPlanMode: true,
+    readOnly: true,
+    destructive: false,
+    concurrentSafe: true,
+    timeoutMs: READ_SYMBOL_SLICE_TIMEOUT_MS,
+    maxOutputBytes: READ_SYMBOL_SLICE_MODEL_BYTES,
+    sideEffectScope: "none",
+    riskLevel: "low",
+    needsApproval: false,
+  },
+  handler: readSymbolSliceHandler,
+  inputSchema: ReadSymbolSliceInputJsonSchema,
+  outputSchema: ReadSymbolSliceOutputJsonSchema,
+  runtimeInputSchema: ReadSymbolSliceInputSchema,
+  runtimeOutputSchema: ReadSymbolSliceOutputSchema,
+  formatModelContent: formatReadSymbolSliceModelContent,
+  permission: {
+    permission: "read",
+    reason: "read_symbol_slice only reads a bounded line range inside the workspace",
+    riskLevel: "low",
+    sideEffectScope: "none",
+    needsApproval: false,
+    patternSources: ["path"],
+    alwaysAllowPatternSources: ["path"],
+    denyPriority: "beforeAsk",
+  },
+  resultBudget: {
+    maxInlineBytes: READ_SYMBOL_SLICE_MODEL_BYTES,
+    maxModelBytes: READ_SYMBOL_SLICE_MODEL_BYTES,
+    strategy: "truncate",
+    preview: {
+      maxBytes: READ_SYMBOL_SLICE_MODEL_BYTES,
+      direction: "head",
+    },
+  },
+  timeout: {
+    kind: "timed",
+    defaultMs: READ_SYMBOL_SLICE_TIMEOUT_MS,
+    maxMs: READ_SYMBOL_SLICE_TIMEOUT_MS,
+    allowCallOverride: false,
+  },
+  cancellation: {
+    supported: true,
+    cleanup: "none",
+    userVisibleMessage: "read_symbol_slice was cancelled before the range was returned",
+  },
+  trace: {
+    required: true,
+    propagateToAdapters: true,
+    recordInput: "summary",
+    recordOutput: "summary",
+  },
+};
