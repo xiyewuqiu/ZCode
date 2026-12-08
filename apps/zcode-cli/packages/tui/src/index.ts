@@ -1,6 +1,7 @@
 export { runTui } from "./tui.js";
 export type {
   TuiClipboardImage,
+  TuiContextService,
   TuiImageMediaType,
   TuiListMcpServers,
   TuiGetMainSessionId,
@@ -11,6 +12,8 @@ export type {
   TuiModelOption,
   TuiOptions,
   TuiPromptAttachment,
+  TuiPromptEnhanceEventSource,
+  TuiPromptEnhancerService,
   TuiPromptInput,
   TuiRecallPreviousInput,
   TuiReadClipboardImage,

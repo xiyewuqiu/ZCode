@@ -6,6 +6,9 @@ import type {
   ManagedCdpBrowserRuntimeOptions,
 } from "@zcode/adapters/browser";
 import type {
+  CliPromptEnhancerService,
+  CliServices,
+  CreateCliServicesInput,
   createDefaultProviderEndpointRoutingPort,
   createModelAdapter,
   createZCodeApp,
@@ -50,6 +53,10 @@ export type BootstrapModule = typeof import("@zcode/bootstrap");
 
 export interface RunDependencies extends PluginsCommandOverrides {
   migrateStorage?: () => Promise<import("@zcode/shared/sqlite-migrations").MigrationResult>;
+  /** CLI/TUI 唯一的共享服务访问器工厂；缺省取 bootstrap 的 createCliServices。 */
+  createCliServices?: (input: CreateCliServicesInput) => CliServices;
+  /** 共享 Prompt Enhancer 实例；由组合根/嵌入方注入，CLI 不重复实现模型请求。 */
+  promptEnhancerService?: CliPromptEnhancerService;
   protocolLifecycle?: RunZCodeProtocolAgentOptions["lifecycle"];
   protocolInput?: NodeJS.ReadableStream;
   createManagedCdpBrowserRuntime?: (

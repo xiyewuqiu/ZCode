@@ -14,6 +14,23 @@ import { isWorkflowModeEnabled } from "../workflow-mode.js";
 
 const WORKFLOW_COMMAND_NAME = "workflow";
 
+/**
+ * CLI/TUI 本地新增、尚未进入 shared 帮助表的 slash 命令。
+ * 放在命令面这里而不是 shared：它依赖 CLI/TUI 的草稿增强入口，不是服务端协议能力。
+ */
+const CLI_LOCAL_HELP_ENTRIES: readonly SlashCommandHelpEntry[] = [
+  {
+    details: [
+      "Enhances the current composer draft with the shared prompt enhancer.",
+      "In the TUI, use /enhance <draft> or press Ctrl+P; the result stays editable and is never submitted automatically.",
+      "Headless mode uses `zcode --enhance \"<prompt>\"` instead.",
+    ],
+    name: "enhance",
+    summary: "Enhance the current prompt draft.",
+    usage: "/enhance [draft]",
+  },
+];
+
 export type SlashCommandSurfaceOptions = {
   /** 缺席不设门（单测、嵌入方）；CLI 入口总会传入解析后的 `--workflow-mode`。 */
   workflowMode?: DynamicWorkflowMode;
@@ -26,9 +43,15 @@ export type SlashCommandSurfaceOptions = {
 function visibleHelpEntries(
   options?: SlashCommandSurfaceOptions,
 ): readonly SlashCommandHelpEntry[] {
-  return isWorkflowModeEnabled(options?.workflowMode)
+  const sharedEntries = isWorkflowModeEnabled(options?.workflowMode)
     ? SLASH_COMMAND_HELP_ENTRIES
     : SLASH_COMMAND_HELP_ENTRIES.filter((entry) => entry.name !== WORKFLOW_COMMAND_NAME);
+  return [
+    ...sharedEntries,
+    ...CLI_LOCAL_HELP_ENTRIES.filter(
+      (local) => !sharedEntries.some((entry) => entry.name === local.name),
+    ),
+  ];
 }
 
 export function listAvailableCommandNames(options?: SlashCommandSurfaceOptions): string[] {
@@ -78,6 +101,15 @@ export function parseSlashCommand(input: string): SlashCommand | null {
     return {
       args,
       name: "dwf",
+      rawName,
+      type: "known",
+    };
+  }
+
+  if (rawName === "enhance") {
+    return {
+      args,
+      name: "enhance",
       rawName,
       type: "known",
     };

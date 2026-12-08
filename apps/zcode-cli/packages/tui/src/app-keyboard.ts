@@ -58,13 +58,16 @@ type UseTuiKeyboardControlsOptions = {
   abortControllerRef: MutableRefObject<AbortController | undefined>;
   approvalQueue: ApprovalPrompt[];
   busy: boolean;
+  cancelEnhancement: () => void;
   copyCurrentSelection: () => boolean;
   draftValue: string;
+  enhancing: boolean;
   workflowExpansion?: TuiWorkflowExpansionControls;
   filteredEffortOptions: readonly TuiEffortOption[];
   filteredModeOptions: readonly TuiModeOption[];
   filteredModelOptions: readonly TuiModelOption[];
   filteredSlashCommands: readonly SlashCommand[];
+  fileMentionActive: boolean;
   handleFileMentionKey: (key: KeyEvent) => boolean;
   inputHistoryActive: boolean;
   messages: readonly Message[];
@@ -86,6 +89,7 @@ type UseTuiKeyboardControlsOptions = {
   setSlashSelection: Dispatch<SetStateAction<SlashSelectionState | undefined>>;
   setStatus: Dispatch<SetStateAction<string>>;
   slashSelection: SlashSelectionState | undefined;
+  startEnhancement: () => void;
   submitValue: (value: string, options?: SubmitValueOptions) => Promise<void>;
   switchMode: () => void;
   toggleSidebar: () => boolean;
@@ -97,13 +101,16 @@ export function useTuiKeyboardControls({
   abortControllerRef,
   approvalQueue,
   busy,
+  cancelEnhancement,
   copyCurrentSelection,
   draftValue,
+  enhancing,
   workflowExpansion,
   filteredEffortOptions,
   filteredModeOptions,
   filteredModelOptions,
   filteredSlashCommands,
+  fileMentionActive,
   handleFileMentionKey,
   inputHistoryActive,
   messages,
@@ -125,6 +132,7 @@ export function useTuiKeyboardControls({
   setSlashSelection,
   setStatus,
   slashSelection,
+  startEnhancement,
   submitValue,
   switchMode,
   toggleSidebar,
@@ -243,6 +251,33 @@ export function useTuiKeyboardControls({
             void submitValue(compactRetryCommand, { preserveSelection: true });
             return;
           }
+        }
+
+        // 提示词增强：Windows/Linux 终端统一用 Ctrl+P（TUI 没有既有 Meta+P 约定）。
+        // 优先级在复制/中断/侧栏快捷键之后，且在补全菜单、文件 mention 面板、选择面板
+        // （上面已提前 return）与输入历史导航之前；这些面板打开时绝不劫持按键。
+        if (key.name === "p" && key.ctrl && !key.meta && !key.shift) {
+          if (
+            !enhancing &&
+            draftValue.trim().length > 0 &&
+            !fileMentionActive &&
+            !modelSelection &&
+            !effortSelection &&
+            !modeSelection &&
+            !slashSelection
+          ) {
+            consumeKey(key);
+            startEnhancement();
+            return;
+          }
+        }
+
+        // 增强进行中 Esc 必须取消增强：提前到 @mention 面板/补全菜单处理之前，
+        // 避免 delta 文本里的 @ 触发 mention 面板后 Esc 被面板吃掉。
+        if (key.name === "escape" && enhancing) {
+          consumeKey(key);
+          cancelEnhancement();
+          return;
         }
 
         // Mode switching belongs to the composer, including while @ suggestions
@@ -381,13 +416,16 @@ export function useTuiKeyboardControls({
         approvalQueue,
         workflowExpansion,
         busy,
+        cancelEnhancement,
         copyCurrentSelection,
         draftValue,
+        enhancing,
         effortSelection,
         filteredEffortOptions,
         filteredModeOptions,
         filteredModelOptions,
         filteredSlashCommands,
+        fileMentionActive,
         handleFileMentionKey,
         inputHistoryActive,
         messages,
@@ -408,6 +446,7 @@ export function useTuiKeyboardControls({
         setSlashSelection,
         setStatus,
         slashSelection,
+        startEnhancement,
         submitValue,
         switchMode,
         toggleSidebar,

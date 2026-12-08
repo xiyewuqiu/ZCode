@@ -1,6 +1,15 @@
 // Bootstrap public API surface.
 
 export * from "./app/create-app.js";
+// CLI/TUI 的唯一共享服务访问器（懒建 ContextEngine + Prompt Enhancer 注入面）。
+export {
+  createCliServices,
+  type CliContextService,
+  type CliPromptEnhancerService,
+  type CliServices,
+  type CreateCliServicesInput,
+  type PromptEnhanceEventSource,
+} from "./app/cli-services.js";
 export type {
   ListZCodeSessionsOptions,
   PromptInput,

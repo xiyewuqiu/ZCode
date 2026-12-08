@@ -1,6 +1,7 @@
 import type { Logger, McpPort } from "@zcode/contracts";
 import type { McpConnectionPool, McpTelemetryTracker } from "@zcode/adapters/mcp";
 import type { SqliteSessionStore } from "@zcode/adapters/storage";
+import { disposeContextEngines } from "@zcode/core";
 import { shutdownPreparedModelTelemetry } from "@zcode/telemetry";
 import { closeSessionStore } from "../app/session-store.js";
 import type { NodeReplBrowserBroker } from "../app/node-repl-browser-broker.js";
@@ -67,4 +68,7 @@ export async function cleanupProtocolRuntime(options: {
     step("provider_registry", () => options.providerRegistryRuntime?.dispose()),
     step("telemetry", () => shutdownPreparedModelTelemetry()),
   ]);
+  // 进程级 workspace ContextEngine 注册表：只在 protocol 全局 shutdown 释放一次，
+  // 不随单个 session 的 shutdownSessionRuntime 回收（同 workspace 的其它会话仍在用）。
+  await step("context_engines", () => disposeContextEngines());
 }

@@ -37,33 +37,57 @@ export function InputActiveStatus({
   contentWidth,
   contextUsage,
   copy = DEFAULT_TUI_COPY,
+  enhancingHint,
   frameMs,
+  indexStatus,
 }: {
   active: boolean;
   contentWidth?: number;
   contextUsage?: ContextUsage;
   copy?: TuiCopy;
+  /** 本地增强文案（“Enhancing prompt... (Esc to cancel)”）；在场时优先于 busy hint。 */
+  enhancingHint?: string;
   frameMs?: number;
+  /** 底栏右侧的 Context Engine 索引状态；缺席不占位。 */
+  indexStatus?: string;
 }): React.ReactElement {
-  if (frameMs !== undefined || !active) {
-    return inputActiveStatusRow(copy, active ? spinnerFrame(frameMs ?? 0) : undefined, {
+  const spinning = active || (enhancingHint?.length ?? 0) > 0;
+  if (frameMs !== undefined || !spinning) {
+    return inputActiveStatusRow(copy, spinning ? spinnerFrame(frameMs ?? 0) : undefined, {
       contentWidth,
       contextUsage,
+      enhancingHint,
+      indexStatus,
     });
   }
-  return h(InputActiveStatusContent, { contentWidth, contextUsage, copy });
+  return h(InputActiveStatusContent, {
+    contentWidth,
+    contextUsage,
+    copy,
+    enhancingHint,
+    indexStatus,
+  });
 }
 
 function InputActiveStatusContent({
   contentWidth,
   contextUsage,
   copy,
+  enhancingHint,
+  indexStatus,
 }: {
   contentWidth?: number;
   contextUsage?: ContextUsage;
   copy: TuiCopy;
+  enhancingHint?: string;
+  indexStatus?: string;
 }): React.ReactElement {
-  return inputActiveStatusRow(copy, useSpinnerFrame(true), { contentWidth, contextUsage });
+  return inputActiveStatusRow(copy, useSpinnerFrame(true), {
+    contentWidth,
+    contextUsage,
+    enhancingHint,
+    indexStatus,
+  });
 }
 
 export function InputComposerStatus({
@@ -85,14 +109,22 @@ export function InputComposerStatus({
 export function inputActiveStatusRow(
   copy: TuiCopy,
   frame?: string,
-  options: { contentWidth?: number; contextUsage?: ContextUsage } = {},
+  options: {
+    contentWidth?: number;
+    contextUsage?: ContextUsage;
+    enhancingHint?: string;
+    indexStatus?: string;
+  } = {},
 ): React.ReactElement {
+  const hint = options.enhancingHint ?? copy.input.activeStatusHint;
+  const indexStatus = options.indexStatus?.trim() ? options.indexStatus.trim() : undefined;
   const contextBadge = fitStatusContextBadge(
     inputContextUsageBadge(options.contextUsage),
     activeStatusContextBadgeWidth({
       contentWidth: options.contentWidth,
-      copy,
+      hint,
       frame,
+      indexStatus,
     }),
   );
   return h(
@@ -115,10 +147,17 @@ export function inputActiveStatusRow(
             frame,
           ),
           h("text", { style: { fg: palette.muted } }, " "),
-          h("text", { style: { fg: palette.muted } }, copy.input.activeStatusHint),
+          h("text", { style: { fg: palette.muted } }, hint),
         )
       : null,
-    contextBadge ? h("box", { style: { flexGrow: 1, minWidth: 1 } }) : null,
+    contextBadge || indexStatus ? h("box", { style: { flexGrow: 1, minWidth: 1 } }) : null,
+    indexStatus
+      ? h(
+          "text",
+          { style: { fg: palette.muted, flexShrink: 0, paddingRight: 1 } },
+          indexStatus,
+        )
+      : null,
     contextBadge ? h("text", { style: { fg: palette.muted, flexShrink: 0 } }, contextBadge) : null,
   );
 }
@@ -195,20 +234,25 @@ function composerStatusMetadataWidth(contentWidth?: number): number {
 
 function activeStatusContextBadgeWidth({
   contentWidth,
-  copy,
+  hint,
   frame,
+  indexStatus,
 }: {
   contentWidth?: number;
-  copy: TuiCopy;
+  hint: string;
   frame?: string;
+  indexStatus?: string;
 }): number | undefined {
   const rowWidth = normalizeComposerStatusContentWidth(contentWidth);
-  const activeHintWidth = frame
-    ? displayWidth(frame) + 1 + displayWidth(copy.input.activeStatusHint)
-    : 0;
+  const activeHintWidth = frame ? displayWidth(frame) + 1 + displayWidth(hint) : 0;
   const activeSpacerWidth = activeHintWidth > 0 ? ACTIVE_STATUS_CONTEXT_SPACER_WIDTH : 0;
+  const indexStatusWidth = indexStatus ? displayWidth(indexStatus) + 1 : 0;
   const availableWidth =
-    rowWidth - ACTIVE_STATUS_HORIZONTAL_PADDING_WIDTH - activeHintWidth - activeSpacerWidth;
+    rowWidth -
+    ACTIVE_STATUS_HORIZONTAL_PADDING_WIDTH -
+    activeHintWidth -
+    activeSpacerWidth -
+    indexStatusWidth;
   if (availableWidth < STATUS_MIN_CONTEXT_WIDTH) return undefined;
   return Math.floor(availableWidth);
 }

@@ -1,5 +1,11 @@
 import type { WorkflowRunProgressEnvelope } from "@zcode/shared/zcode-protocol-v4";
-import type { ModelSelection, ZCodeModelOption } from "@zcode/shared";
+import type {
+  ContextStatusSnapshot,
+  ModelSelection,
+  PromptEnhanceRequest,
+  PromptEnhanceStreamEvent,
+  ZCodeModelOption,
+} from "@zcode/shared";
 import type {
   CollaborationMode,
   InputDelivery,
@@ -283,6 +289,36 @@ export type TuiGetMainSessionId = () => string | undefined;
 
 export type TuiListMcpServers = () => Promise<Record<string, McpServerStatus>>;
 
+/**
+ * `@zcode/rpc` 的 `Event<T>`（listener → IDisposable）与 services 常见的
+ * listener → unsubscribe 两种形状都满足。
+ */
+export type TuiPromptEnhanceEventSource = (
+  listener: (event: PromptEnhanceStreamEvent) => void,
+) => (() => void) | { dispose(): void };
+
+/**
+ * 共享 Prompt Enhancer 的消费面。TUI 只负责采集草稿与回填结果，
+ * 模型请求、取消与事件都归服务实现；CLI 负责把共享实例经 `TuiOptions.services` 注入。
+ */
+export type TuiPromptEnhancerService = {
+  enhance(request: PromptEnhanceRequest): Promise<void>;
+  cancel(requestId: string): void;
+  onDidEnhanceEvent: TuiPromptEnhanceEventSource;
+};
+
+/** 共享 Context Engine 的只读状态面（懒建，首个 refresh 才启动后台索引）。 */
+export type TuiContextService = {
+  getStatus(workspacePath: string): Promise<ContextStatusSnapshot>;
+  refresh(workspacePath: string): Promise<ContextStatusSnapshot>;
+};
+
+/** CLI 注入的唯一服务访问器；缺席时对应能力显示“不可用”，不另建容器。 */
+export type TuiServices = {
+  promptEnhancerService?: TuiPromptEnhancerService;
+  contextService?: TuiContextService;
+};
+
 export type TuiSlashCommandSuggestion = {
   aliases?: readonly string[];
   name: string;
@@ -339,6 +375,8 @@ export type TuiOptions = {
   modelOptions?: readonly TuiModelOption[];
   listModelOptions?: () => Promise<readonly TuiModelOption[]>;
   slashCommands?: readonly TuiSlashCommandSuggestion[];
+  /** 共享服务访问器：Prompt Enhancer / Context Engine 由 CLI 组合根创建并注入。 */
+  services?: TuiServices;
   submitPrompt: TuiSubmitPrompt;
   subscribeSessionEvents?: TuiSubscribeSessionEvents;
   subscribeThemeMode?: (listener: (mode: UiThemeMode) => void) => () => void;

@@ -18,6 +18,14 @@ import type { CliModeState, CliPermissionMode, CliRuntimeMode } from "./cli-type
 
 export type TuiPromptHandler = TuiSubmitPrompt & {
   close?: () => Promise<void>;
+  /**
+   * 共享 Prompt Enhancer 尚未注入时的 CLI 适配口：用当前 session 的模型经
+   * ZCodeApp.generateWorkspaceText 生成增强文本；模型选择与取消归 App/runtime。
+   */
+  enhancePrompt?: (input: {
+    abortSignal: AbortSignal;
+    messages: import("@zcode/contracts").ModelInputMessage[];
+  }) => Promise<string>;
   getSessionMetadata?: () => Promise<TuiSessionMetadata>;
   listEffortOptions?: () => Promise<readonly TuiEffortOption[]>;
   listMcpServers?: TuiListMcpServers;

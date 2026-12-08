@@ -27,6 +27,7 @@ import { CLI_COMMAND_NAME, CLI_PROCESS_NAME } from "./process-name.js";
 import { isPluginHostInvocation, runPluginHostCommand } from "./plugin-host-command.js";
 import { isDwfChildInvocation, runDwfChildCommand } from "./dwf-child-command.js";
 import { runPrompt } from "./prompt-command.js";
+import { runEnhanceCommand } from "./enhance-command.js";
 import { runPluginsCommand, type PluginsCommandFlags } from "./plugins-command.js";
 import { runSkillsCommand } from "./skills-command.js";
 import { runTuiCommand } from "./tui-command.js";
@@ -63,6 +64,9 @@ const AGENT_ALWAYS_BACKGROUND_VALUE_ERROR = "--agent-always-background must be o
 const TARGET_REPLACE_REQUIRES_TARGET_ERROR = "--target-replace requires --target.";
 const TARGET_CONFLICTS_WITH_PROMPT_ERROR =
   '--target cannot be used with --prompt. Use either --target <objective> or --prompt "/goal <objective>".';
+const ENHANCE_CONFLICTS_WITH_PROMPT_ERROR = "--enhance cannot be used with --prompt.";
+const ENHANCE_CONFLICTS_WITH_TARGET_ERROR = "--enhance cannot be used with --target.";
+const ENHANCE_REJECTS_COMMAND_ERROR = "--enhance does not accept a subcommand.";
 const BROWSER_EXECUTABLE_REQUIRES_HEADLESS_ERROR =
   "--browser-executable requires --browser-use=headless.";
 const BROWSER_USE_SCOPE_ERROR =
@@ -584,6 +588,24 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
     return 1;
   }
 
+  // --enhance 是独立的非交互快捷模式：不与普通 prompt/target/子命令混用，
+  // 避免调用方以为会执行会话却只拿到一段增强文本。--help/--version 已在上面优先返回。
+  const enhanceText = parsed.values.enhance as string | undefined;
+  if (enhanceText !== undefined) {
+    if (typeof parsed.values.prompt === "string") {
+      ctx.stderr.write(`${ENHANCE_CONFLICTS_WITH_PROMPT_ERROR}\n`);
+      return 1;
+    }
+    if (targetRequest) {
+      ctx.stderr.write(`${ENHANCE_CONFLICTS_WITH_TARGET_ERROR}\n`);
+      return 1;
+    }
+    if (parsed.positionals.length > 0) {
+      ctx.stderr.write(`${ENHANCE_REJECTS_COMMAND_ERROR}\n`);
+      return 1;
+    }
+  }
+
   let workingDirectory: string;
   try {
     workingDirectory = resolveCliCwd({
@@ -609,6 +631,11 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
       return dotenvResult;
     },
   };
+
+  // --enhance：复用共享 Prompt Enhancer，打印/流式输出结果后退出；不进入 TUI、不建会话。
+  if (enhanceText !== undefined) {
+    return await runEnhanceCommand(ctx, enhanceText, options, commandDeps, version);
+  }
 
   if (browserUse === "headless") {
     const browserState = await resolveBrowserStateSelection({

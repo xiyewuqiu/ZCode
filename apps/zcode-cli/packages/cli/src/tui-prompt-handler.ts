@@ -369,6 +369,20 @@ export function createTuiSubmitPrompt(
     );
   };
 
+  // Prompt Enhancer 的 CLI 适配口：复用 TUI 的 lazy App 与当前 session 模型。
+  // 与 /enhance、Ctrl+P、--enhance 共用同一路径；后端仍是 core 的 workspace 文本生成。
+  submitPrompt.enhancePrompt = async ({ messages, abortSignal }) => {
+    await getApp();
+    if (!app) throw new Error("ZCode app is unavailable.");
+    const selection = app.runtime.getSessionModelSelection();
+    if (!selection) throw new Error("Select a model before enhancing a prompt.");
+    const result = await app.generateWorkspaceText(
+      { selection, messages, querySource: "prompt_enhance" },
+      { abortSignal },
+    );
+    return result.text;
+  };
+
   attachTuiAppQueries(submitPrompt, getApp);
 
   submitPrompt.subscribeSessionEvents = (sink: (event: SessionEvent) => void) => {

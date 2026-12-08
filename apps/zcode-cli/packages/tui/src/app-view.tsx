@@ -62,7 +62,11 @@ export function AppView(props: {
   editorRef: React.MutableRefObject<PromptInputEditor | null>;
   effortOptions: readonly TuiEffortOption[];
   effortSelection?: EffortCommandSelectionState;
+  /** 正在增强提示词时的底栏文案（含 Esc 取消提示）。 */
+  enhancingHint?: string;
   fileMention?: FileMentionState;
+  /** Context Engine 索引状态；只在就绪/构建中时出现。 */
+  indexStatus?: string;
   inputCursorToEndVersion: number;
   lastError?: string;
   lastEvent: string;
@@ -208,7 +212,9 @@ export function AppView(props: {
               editorRef: props.editorRef,
               effortOptions: props.effortOptions,
               effortSelection: props.effortSelection,
+              enhancingHint: props.enhancingHint,
               fileMention: props.fileMention,
+              indexStatus: props.indexStatus,
               inputCursorToEndVersion: props.inputCursorToEndVersion,
               mode: props.mode,
               modeOptions: props.modeOptions,
@@ -238,7 +244,9 @@ export function ComposerInputArea(props: {
   editorRef: React.MutableRefObject<PromptInputEditor | null>;
   effortOptions: readonly TuiEffortOption[];
   effortSelection?: EffortCommandSelectionState;
+  enhancingHint?: string;
   fileMention?: FileMentionState;
+  indexStatus?: string;
   inputCursorToEndVersion: number;
   mode: string;
   modeOptions: readonly TuiModeOption[];
@@ -327,6 +335,8 @@ export function ComposerInputArea(props: {
       contentWidth: props.contentWidth,
       contextUsage: props.contextUsage,
       copy: props.copy,
+      enhancingHint: props.enhancingHint,
+      indexStatus: props.indexStatus,
     }),
   );
 }

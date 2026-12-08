@@ -75,6 +75,16 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
     }
 
     const result = await (async () => {
+      if (command.name === "enhance") {
+        // TUI 在提交前拦截 /enhance；走到命令中心的只可能是其它客户端/路径，
+        // 这里给出明确指引，绝不把命令本身当成 prompt 发给模型。
+        return {
+          mode: deps.getMode?.(),
+          response:
+            'Use Ctrl+P or /enhance <draft> in the TUI. For a non-interactive run, use zcode --enhance "<prompt>".',
+        };
+      }
+
       if (command.name === "help") {
         const customCommands = await listCustomCommandsForHelp(deps);
         return {

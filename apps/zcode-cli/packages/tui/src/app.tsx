@@ -36,6 +36,8 @@ import { useSessionEventApplier } from "./app-session-event-handler.js";
 import { useTuiWorkflowRuns } from "./app-workflow-controller.js";
 import { useTuiApplyResult } from "./app-result.js";
 import { useSubagents } from "./app-subagents.js";
+import { parsePromptEnhanceCommand, usePromptEnhancement } from "./app-prompt-enhance.js";
+import { contextIndexStatusLabel, useContextIndexStatus } from "./app-index-status.js";
 import type { TuiOptions } from "./types.js";
 
 type TuiAppProps = {
@@ -245,6 +247,39 @@ export function TuiApp({
     [effortCommand, filteredSlashCommands, modeCommand, modelCommand, slashSelection],
   );
 
+  // 增强流只改文本，不按占位符裁剪附件：取消/错误必须能逐字恢复原草稿，
+  // 而 delta 中间态可能暂时丢掉 @mention，不能因此永久删除附件。
+  const applyEnhancementDraft = useCallback((value: string) => {
+    draftRef.current = value;
+    setDraftState(value);
+    setSlashSelection(undefined);
+    inputHistoryIndexRef.current = 0;
+    inputHistoryDraftAttachmentsRef.current = undefined;
+    inputHistoryDraftRef.current = undefined;
+  }, []);
+
+  // 共享 Prompt Enhancer：草稿 → 流式回填；服务与工作区路径都由 CLI 注入。
+  const promptEnhancement = usePromptEnhancement({
+    draftAttachmentsRef,
+    draftRef,
+    locale,
+    messages,
+    service: options.services?.promptEnhancerService,
+    setDraftValue: applyEnhancementDraft,
+    setStatus,
+    workspacePath: options.workspaceDirectory,
+  });
+  const { start: startPromptEnhancement } = promptEnhancement;
+  const startEnhancement = useCallback(() => {
+    void startPromptEnhancement();
+  }, [startPromptEnhancement]);
+  // Context Engine 索引状态：低频轮询，启动不等索引。
+  const contextIndexStatus = useContextIndexStatus(
+    options.services?.contextService,
+    options.workspaceDirectory,
+  );
+  const indexStatusLabel = contextIndexStatusLabel(contextIndexStatus, locale);
+
   const submitValue = useSubmitValue({
     activeTurnId,
     applyResult,
@@ -269,6 +304,20 @@ export function TuiApp({
     setStatusDetails,
     turnRef: abortControllerRef,
   });
+
+  // `/enhance [draft]` 在本地拦截：增强当前草稿（参数即草稿），不创建回合、不提交模型。
+  // 先跑一遍提交解析，补全面板选中的 /enhance 也走这里，而不是落到命令中心。
+  const submitValueWithEnhance = useCallback(
+    async (value: string, submitOptions?: Parameters<typeof submitValue>[1]) => {
+      const enhanceDraft = parsePromptEnhanceCommand(resolveSubmittedText(value));
+      if (enhanceDraft !== undefined) {
+        await startPromptEnhancement(enhanceDraft);
+        return;
+      }
+      await submitValue(value, submitOptions);
+    },
+    [resolveSubmittedText, startPromptEnhancement, submitValue],
+  );
 
   const pasteClipboardImage = useClipboardImagePaste({
     abortControllerRef,
@@ -334,12 +383,15 @@ export function TuiApp({
     abortControllerRef,
     approvalQueue,
     busy,
+    cancelEnhancement: promptEnhancement.cancel,
     copyCurrentSelection,
     effortSelection: effortCommand.selection,
+    enhancing: promptEnhancement.enhancing,
     filteredEffortOptions: effortCommand.filteredOptions,
     filteredSlashCommands,
     filteredModeOptions: modeCommand.filteredOptions,
     filteredModelOptions: modelCommand.filteredOptions,
+    fileMentionActive: Boolean(fileMentions.state),
     handleFileMentionKey: fileMentions.handleKey,
     onExit,
     pasteClipboardImage,
@@ -361,7 +413,8 @@ export function TuiApp({
     setSlashSelection,
     setStatus,
     slashSelection,
-    submitValue,
+    startEnhancement,
+    submitValue: submitValueWithEnhance,
     switchMode,
     workflowExpansion: workflowRuns.expansion,
     toggleSidebar: sidebar.toggleSidebar,
@@ -380,6 +433,8 @@ export function TuiApp({
     copyCurrentSelection,
     draft,
     editorRef: inputEditorRef,
+    enhancingHint: promptEnhancement.statusText,
+    indexStatus: indexStatusLabel,
     inputCursorToEndVersion,
     lastError,
     lastEvent,
@@ -406,7 +461,7 @@ export function TuiApp({
     slashSelection,
     status,
     statusDetails,
-    submitValue,
+    submitValue: submitValueWithEnhance,
     thoughtLevel,
     todos,
     toggleSidebarSection: sidebar.toggleSidebarSection,

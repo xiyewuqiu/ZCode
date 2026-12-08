@@ -1,4 +1,5 @@
 import type { ToolSearchMode } from "@zcode/contracts";
+import { disposeContextEngines } from "@zcode/core";
 import { createCliProviderRefreshReporter } from "./provider-runtime-env.js";
 import { extname } from "node:path";
 import { formatJson, type PresentationSurface } from "@zcode/core";
@@ -63,6 +64,8 @@ const wantsEventStream = (options: GlobalOptions): boolean =>
 const IMAGE_EXTENSIONS = new Set([".gif", ".jpeg", ".jpg", ".png", ".webp"]);
 const VIDEO_EXTENSIONS = new Set([".mp4", ".m4v", ".mov", ".webm", ".mkv", ".avi"]);
 const EMPTY_PROMPT_ERROR = "--prompt requires non-empty text.";
+const ENHANCE_SLASH_IN_PROMPT_ERROR =
+  'The /enhance command needs its own non-interactive shortcut. Use zcode --enhance "<prompt>" instead.';
 const MEMORY_BENCH_DISABLED_ERROR =
   "--memory-bench requires Project Memory to be enabled (features.memory=true and memory.use=true).";
 const TARGET_SELECTION_UNAVAILABLE_ERROR =
@@ -111,6 +114,12 @@ export const runPrompt = async (
   }
   if (slashCommand?.type === "known" && slashCommand.name === "skill" && !slashCommand.skillName) {
     return await runSkillsCommand(ctx, options, deps, []);
+  }
+  // headless 的 /enhance 没有草稿可增强；把它误当普通 prompt 提交会直接建会话。
+  // 明确指向 --enhance 快捷模式，保持“不进入交互会话”的语义。
+  if (slashCommand?.type === "known" && slashCommand.name === "enhance") {
+    ctx.stderr.write(`${ENHANCE_SLASH_IN_PROMPT_ERROR}\n`);
+    return 1;
   }
   if (slashCommand?.type === "known" && slashCommand.name === "login") {
     if (slashCommand.args.length > 0) {
@@ -479,6 +488,8 @@ export const runPrompt = async (
     stopObservingEvents();
     unregisterShutdownHandlers();
     await closeApp();
+    // CLI headless 正常退出：释放进程级 workspace engine 注册表；不放进 App/session close。
+    await disposeContextEngines();
   }
 };
 

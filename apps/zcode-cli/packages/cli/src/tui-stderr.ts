@@ -22,6 +22,7 @@ export function isTuiInvocation(argv: readonly string[]): boolean {
     parsed.values.help === true ||
     parsed.values.version === true ||
     typeof parsed.values.prompt === "string" ||
+    typeof parsed.values.enhance === "string" ||
     typeof parsed.values.target === "string"
   ) {
     return false;

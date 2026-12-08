@@ -1,10 +1,13 @@
 import type { ToolSearchMode } from "@zcode/contracts";
+import { disposeContextEngines } from "@zcode/core";
 import type { RunContext, GlobalOptions } from "@zcode/shared-types";
 import { resolveZCodeRuntimeEnv, type DynamicWorkflowMode } from "@zcode/shared";
 import { createNodeClipboardImageReader } from "./clipboard-image.js";
 import { createNodeClipboardTextWriter } from "./clipboard-text.js";
 import { listSlashCommandSuggestions } from "./command-center.js";
 import { registerCliShutdownHandlers } from "./shutdown.js";
+import { loadBootstrapModule } from "./bootstrap-loader.js";
+import { createCliPromptEnhancerService } from "./prompt-enhancer-service.js";
 import { listCustomCommandsForTui, loadInitialTuiSessionMetadata } from "./tui-command-data.js";
 import { createTuiSubmitPrompt } from "./tui-prompt-handler.js";
 import { loadTuiRuntime } from "./tui-runtime-loader.js";
@@ -61,10 +64,29 @@ export const runTuiCommand = async (
     const unregisterShutdownHandlers = registerCliShutdownHandlers({
       cleanup: async () => {
         await promptHandler.close?.();
+        // 信号退出不会走到下面的 finally；这里补一次进程级 engine 释放。
+        await disposeContextEngines();
       },
       cleanupTimeoutMs: deps.shutdownCleanupTimeoutMs,
       exitProcess: deps.exitProcess,
       process: deps.shutdownProcess,
+    });
+    // 每次 TUI 启动只创建一个共享服务访问器：ContextEngine 复用 core 的 workspace 注册表，
+    // Prompt Enhancer 优先用共享注入，缺省用 App.generateWorkspaceText 的 CLI 薄适配。
+    const createCliServices = deps.createCliServices ?? (await loadBootstrapModule()).createCliServices;
+    const promptEnhancerService =
+      deps.promptEnhancerService ??
+      createCliPromptEnhancerService({
+        generateText: async ({ messages, abortSignal }) => {
+          const enhancePrompt = promptHandler.enhancePrompt;
+          if (!enhancePrompt) throw new Error("Prompt enhancement is unavailable.");
+          return await enhancePrompt({ messages, abortSignal });
+        },
+      });
+    const cliServices = createCliServices({
+      workspacePath: workspaceDirectory,
+      ...(deps.logger ? { logger: deps.logger } : {}),
+      promptEnhancerService,
     });
     try {
       return await runTui({
@@ -113,6 +135,12 @@ export const runTuiCommand = async (
         stdout: ctx.stdout,
         recallPreviousInput: promptHandler.recallPreviousInput,
         sendInput: promptHandler.sendInput,
+        services: {
+          ...(cliServices.promptEnhancerService
+            ? { promptEnhancerService: cliServices.promptEnhancerService }
+            : {}),
+          contextService: cliServices.contextService,
+        },
         setMode: promptHandler.setMode,
         submitPrompt: promptHandler,
         subscribeSessionEvents: promptHandler.subscribeSessionEvents,
@@ -120,6 +148,9 @@ export const runTuiCommand = async (
     } finally {
       unregisterShutdownHandlers();
       await promptHandler.close?.();
+      // 进程级 workspace engine 注册表在 TUI 正常退出时释放一次；
+      // 会话替换走 promptHandler 内部 close，不在这里重复释放。
+      await disposeContextEngines();
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

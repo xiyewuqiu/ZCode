@@ -37,6 +37,9 @@ export const parseGlobalArgs = (argv: string[]) =>
         short: "p",
         type: "string",
       },
+      enhance: {
+        type: "string",
+      },
       "memory-bench": {
         type: "boolean",
       },
@@ -123,6 +126,7 @@ export function isProtocolServerInvocation(argv: string[]): boolean {
     const parsed = parseGlobalArgs(argv);
     return (
       parsed.values.prompt === undefined &&
+      parsed.values.enhance === undefined &&
       parsed.values.target === undefined &&
       !parsed.values.help &&
       !parsed.values.version &&

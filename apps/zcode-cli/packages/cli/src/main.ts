@@ -31,6 +31,8 @@ async function main(): Promise<void> {
   applyCliRuntimeEnvSanitization(process.env);
   const isProtocol = argv[0] === STORAGE_MIGRATION_COMMAND || isProtocolServerInvocation(argv);
   const isTui = isTuiInvocation(argv);
+  // --enhance 独占 stdout（流式输出增强结果）；依赖的普通 console 日志必须走 stderr。
+  const isEnhance = argv.some((arg) => arg === "--enhance" || arg.startsWith("--enhance="));
   mintStandaloneCuaCredentialsIfEligible({
     isProtocol,
     isPluginHost: isPluginHostInvocation(argv),
@@ -46,7 +48,9 @@ async function main(): Promise<void> {
   // 进程级 console 统一引导到 stderr，否则任意依赖的一行普通日志都会触发传输层 JSON 解析崩溃。
   // TUI 同样独占 stdout；AI SDK 的首条提示使用 console.info，不能绕过 stderr 捕获。
   const restoreConsole =
-    isProtocol || isTui ? installStderrConsoleBoundary(process.stderr) : undefined;
+    isProtocol || isTui || isEnhance
+      ? installStderrConsoleBoundary(process.stderr)
+      : undefined;
   const runtimeWarnings = interceptKnownRuntimeWarnings(process.stderr);
   const tuiStderr = isTui ? interceptTuiStderr(process.stderr) : undefined;
   const stderr = tuiStderr?.passthrough ?? process.stderr;
