@@ -60,6 +60,8 @@ import type { IOutputStyleService } from "./output-style/outputStyle.js";
 import type { ISettingsSyncService } from "./settings-sync/settingsSync.js";
 import type { IFeedbackService } from "./feedback/feedback.js";
 import type { IPromptAttachmentTransferService } from "./prompt-attachment-transfer/promptAttachmentTransfer.js";
+import type { IContextService } from "./context/context.js";
+import type { IPromptEnhancerService } from "./prompt-enhancer/promptEnhancer.js";
 import type { IWindowControllerService } from "./window-controller/windowController.js";
 import type { ISourceServerWorkspaceService } from "./source-server-workspace/sourceServerWorkspace.js";
 import type { ISourceServerManagementService } from "./source-server-management/sourceServerManagement.js";
@@ -151,4 +153,8 @@ export interface IServiceAccessor {
   readonly settingsSyncService: ISettingsSyncService;
   readonly feedbackService: IFeedbackService;
   readonly promptAttachmentTransferService: IPromptAttachmentTransferService;
+  /** 工作区代码索引状态与检索。 */
+  readonly contextService: IContextService;
+  /** 输入框提示词增强；只通过事件返回文本，不写会话。 */
+  readonly promptEnhancerService: IPromptEnhancerService;
 }

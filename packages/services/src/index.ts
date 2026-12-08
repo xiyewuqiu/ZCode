@@ -242,6 +242,18 @@ export type { ProjectMemoryFileSummary, ProjectMemoryWorkspaceSummary } from "./
 export { IOutputStyleService } from "./output-style/outputStyle.js";
 export type { SessionRealtimePort } from "./session/sessionRealtimePort.js";
 
+// Context Engine service — IContextService is both a type (interface) and value (descriptor).
+export { IContextService, createContextService } from "./context/index.js";
+export type { ContextService, CreateContextServiceOptions } from "./context/index.js";
+
+// Prompt Enhancer service — IPromptEnhancerService is both a type (interface) and value (descriptor).
+export { IPromptEnhancerService, createPromptEnhancerService } from "./prompt-enhancer/index.js";
+export type {
+  CreatePromptEnhancerServiceOptions,
+  PromptEnhancerService,
+  PromptEnhancerTextGenerator,
+} from "./prompt-enhancer/index.js";
+
 // FileWatcher service — IFileWatcherService is both a type (interface) and value (descriptor)
 export { IFileWatcherService } from "./fileWatcher/fileWatcher.js";
 

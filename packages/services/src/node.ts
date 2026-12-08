@@ -448,6 +448,10 @@ import { ICommandsService } from "./commands/commands.js";
 import { IHooksService } from "./hooks/hooks.js";
 import { IMemoryService } from "./memory/memory.js";
 import { IOutputStyleService } from "./output-style/outputStyle.js";
+import { IContextService, createContextService } from "./context/index.js";
+import type { ContextService } from "./context/index.js";
+import { IPromptEnhancerService, createPromptEnhancerService } from "./prompt-enhancer/index.js";
+import type { PromptEnhancerService } from "./prompt-enhancer/index.js";
 import { ISettingsSyncService } from "./settings-sync/settingsSync.js";
 import { IFeedbackService } from "./feedback/feedback.js";
 import { IPromptAttachmentTransferService } from "./prompt-attachment-transfer/promptAttachmentTransfer.js";
@@ -751,6 +755,10 @@ const providerProvisioningTriggerDisposers = new WeakMap<
 >();
 // 自动归档定时扫描器不是 IPC 服务，随 services 释放时停掉定时器与设置监听。
 const taskAutoArchiveDisposers = new WeakMap<ServiceCollection, () => void>();
+// Context Engine 持有各 workspace 索引，Prompt Enhancer 持有在途模型请求；
+// 两者都随所属 ServiceCollection 释放，避免 Host 关闭后索引/请求残留。
+const contextServices = new WeakMap<ServiceCollection, ContextService>();
+const promptEnhancerServices = new WeakMap<ServiceCollection, PromptEnhancerService>();
 // TaskIndexRepo / OffPeakTaskRepo 等各自持有 tasks-index.sqlite 的连接句柄；
 // dispose 链必须统一关闭：Windows 上句柄悬着会让宿主回收后临时目录 rm 撞 EBUSY
 // （stdioDesktopPresentationSurface 单测稳定复现），Linux 的 unlink-while-open 语义掩盖了泄漏。
@@ -2943,6 +2951,29 @@ export function createLocalServices(options: {
   const marketingAssets = createMarketingAssetRegistry({
     allowLoopback: ZCODE_ENV === "test" || process.env.NODE_ENV === "development",
   });
+  // Context Engine 与 Prompt Enhancer 共享同一份索引：增强器通过 contextService.query 取锚点，
+  // 避免 UI 与增强器各自持有一份 workspace 索引事实。
+  const contextService = createContextService();
+  const promptEnhancerService = createPromptEnhancerService({
+    contextService,
+    modelSelection: providerRuntime.modelSelection,
+    textGenerator: {
+      async generateText(input) {
+        const result = await zcodeAgentService.generateWorkspaceText({
+          workspacePath: input.workspacePath,
+          selection: input.selection,
+          messages: input.messages.map((message) =>
+            message.role === "system"
+              ? { role: "system" as const, content: message.content }
+              : { role: "user" as const, content: message.content },
+          ),
+          querySource: "prompt_enhancer",
+          signal: input.signal,
+        });
+        return result.text;
+      },
+    },
+  });
   const services = new ServiceCollection()
     .register(
       IMarketingTouchService,
@@ -3287,7 +3318,12 @@ export function createLocalServices(options: {
         oauthService,
       }),
     )
-    .register(IPromptAttachmentTransferService, createLocalPromptAttachmentTransferService());
+    .register(IPromptAttachmentTransferService, createLocalPromptAttachmentTransferService())
+    .register(IContextService, contextService)
+    .register(IPromptEnhancerService, promptEnhancerService);
+
+  contextServices.set(services, contextService);
+  promptEnhancerServices.set(services, promptEnhancerService);
 
   // 即使初始配置关闭也必须登记 lifecycle disposer：terminal fence 需要早于任意延迟 setting/acquire
   // 恢复，不能把"当前还没有 Helper"误当成"不需要生命周期所有者"。dispose 时串行 stop host。
@@ -3481,6 +3517,12 @@ export function disposeServiceResources(services: ServiceCollection): void {
   providerProvisioningSources.delete(services);
   taskAutoArchiveDisposers.get(services)?.();
   taskAutoArchiveDisposers.delete(services);
+  // 先停增强请求，再释放索引；两者都不阻塞同步 dispose 路径。
+  promptEnhancerServices.get(services)?.dispose();
+  promptEnhancerServices.delete(services);
+  const contextService = contextServices.get(services);
+  contextServices.delete(services);
+  void contextService?.dispose().catch(() => {});
   managedHostApiNetworkTransports.get(services)?.dispose();
 }
 
@@ -3526,6 +3568,11 @@ export async function disposeServiceResourcesAndWait(services: ServiceCollection
   providerProvisioningSources.delete(services);
   taskAutoArchiveDisposers.get(services)?.();
   taskAutoArchiveDisposers.delete(services);
+  promptEnhancerServices.get(services)?.dispose();
+  promptEnhancerServices.delete(services);
+  const contextService = contextServices.get(services);
+  contextServices.delete(services);
+  await contextService?.dispose().catch(() => {});
   await managedHostApiNetworkTransports
     .get(services)
     ?.disposeAndWait()

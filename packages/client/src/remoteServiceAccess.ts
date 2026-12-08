@@ -61,6 +61,8 @@ import {
   ISettingsSyncService,
   IFeedbackService,
   IPromptAttachmentTransferService,
+  IContextService,
+  IPromptEnhancerService,
   IWindowControllerService,
   IWindowProjectService,
   IWindowRemoteProjectService,
@@ -144,6 +146,8 @@ export class RemoteServiceAccess implements IServiceAccessor {
   readonly settingsSyncService: ISettingsSyncService;
   readonly feedbackService: IFeedbackService;
   readonly promptAttachmentTransferService: IPromptAttachmentTransferService;
+  readonly contextService: IContextService;
+  readonly promptEnhancerService: IPromptEnhancerService;
 
   constructor(
     channelClient: IChannelClient,
@@ -387,6 +391,12 @@ export class RemoteServiceAccess implements IServiceAccessor {
     );
     this.promptAttachmentTransferService = ProxyChannel.toService<IPromptAttachmentTransferService>(
       channelClient.getChannel(IPromptAttachmentTransferService.channelName),
+    );
+    this.contextService = ProxyChannel.toService<IContextService>(
+      channelClient.getChannel(IContextService.channelName),
+    );
+    this.promptEnhancerService = ProxyChannel.toService<IPromptEnhancerService>(
+      channelClient.getChannel(IPromptEnhancerService.channelName),
     );
   }
 }
