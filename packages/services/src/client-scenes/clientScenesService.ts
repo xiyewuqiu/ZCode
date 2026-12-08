@@ -1,15 +1,13 @@
 import type { ApiClient } from "@zcode/shared";
-import { readApiJson } from "../providers/api/apiJson.js";
-import { ZCODE_CLIENT_SCENES_URL } from "../providers/api/apiEndpoints.js";
 import type { ClientScenesResponse, IClientScenesService } from "./clientScenes.js";
 
-export function createClientScenesService(dependencies: {
-  apiClient: ApiClient;
-}): IClientScenesService {
+/**
+ * 官方 `/api/v1/client/scenes` 场景配置已下线；返回空场景列表，不再请求上游。
+ */
+export function createClientScenesService(_dependencies: { apiClient: ApiClient }): IClientScenesService {
   return {
-    list: () =>
-      readApiJson<ClientScenesResponse>(dependencies.apiClient, ZCODE_CLIENT_SCENES_URL, {
-        method: "GET",
-      }),
+    async list(): Promise<ClientScenesResponse> {
+      return { code: 0, msg: "", data: [] };
+    },
   };
 }

@@ -930,6 +930,49 @@ export class TaskIndexRepo {
     });
   }
 
+  /**
+   * 是否存在任意任务（onboarding 老用户证据）。
+   *
+   * 只做 `SELECT 1 ... LIMIT 1`，不构造整张 tasks 结果集；过滤条件与 listTaskMetas 保持一致，
+   * 特别是 includeDeleted：tombstone 也是「用过本机」的证据。
+   */
+  async hasAnyTask(params: {
+    workspacePath?: string;
+    workspaceIdentity?: string;
+    provider?: ZCodeProvider;
+    pinned?: boolean;
+    archived?: boolean;
+    includeDeleted?: boolean;
+  }): Promise<boolean> {
+    await this.ensureReady();
+    const targetWorkspaceKey = params.workspacePath
+      ? workspaceKey({
+          workspacePath: params.workspacePath,
+          workspaceIdentity: params.workspaceIdentity,
+        })
+      : null;
+    const row = this.getDatabase()
+      .prepare(
+        `SELECT 1 AS has_task
+        FROM tasks
+        WHERE (@workspace_key IS NULL OR workspace_key = @workspace_key)
+          AND cli_created_at IS NOT NULL
+          AND (@include_deleted = 1 OR (deleted = 0 AND coalesce(cli_deleted,0) = 0))
+          AND (@provider IS NULL OR provider = @provider)
+          AND (@pinned IS NULL OR pinned = @pinned)
+          AND (@archived IS NULL OR archived = @archived)
+        LIMIT 1`,
+      )
+      .get({
+        workspace_key: targetWorkspaceKey,
+        include_deleted: params.includeDeleted ? 1 : 0,
+        provider: params.provider ?? null,
+        pinned: typeof params.pinned === "boolean" ? (params.pinned ? 1 : 0) : null,
+        archived: typeof params.archived === "boolean" ? (params.archived ? 1 : 0) : null,
+      }) as { has_task?: number } | undefined;
+    return row?.has_task === 1;
+  }
+
   async listTaskMetas(params: {
     workspacePath?: string;
     workspaceIdentity?: string;

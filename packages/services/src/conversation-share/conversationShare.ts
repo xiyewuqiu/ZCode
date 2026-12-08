@@ -3,6 +3,7 @@ import type {
   ConversationShareAccessMode,
   ConversationShareCapabilities,
   ConversationShareContinuation,
+  ConversationShareErrorKind,
   ConversationShareManagedItem,
   ConversationShareManagedList,
   ConversationSharePreview,
@@ -20,7 +21,8 @@ import type { WireConversationRow } from "@zcode/shared/zcode-protocol-v4";
 import { Event as RpcEvent, type Event } from "@zcode/rpc";
 
 import { createServiceDescriptor } from "../descriptors.js";
-import type { ConversationShareClientErrorKind } from "./conversationShareHttpClient.js";
+
+export type ConversationShareClientErrorKind = ConversationShareErrorKind;
 
 export type ConversationShareSelection =
   | { kind: "all" }

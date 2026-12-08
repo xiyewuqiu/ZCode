@@ -1,4 +1,4 @@
-import { downloadZCodeBuiltinRelease, type ZCodeBuiltinDownloadResult } from "@zcode/provider-node";
+import type { ZCodeBuiltinDownloadResult } from "@zcode/provider-node";
 import type { ApiClient, ZCodeJwtTokenResolver } from "@zcode/shared";
 
 export interface FetchZCodeBuiltinRemoteReleaseOptions {
@@ -11,17 +11,14 @@ export interface FetchZCodeBuiltinRemoteReleaseOptions {
   readonly reuseUrl?: string;
 }
 
-/** Services 仅注入既有网络装配；URL、预算与 Release 校验由 provider-node 唯一实现。 */
+const BUILTIN_REMOTE_DISABLED_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1_000;
+
+/**
+ * 官方 Built-in Provider 配置 CDN 刷新已下线：不请求 endpoint、CDN 或任何远端 Release，
+ * 直接返回 missing，让宿主使用磁盘上的内置配置并停止远端刷新。
+ */
 export async function fetchZCodeBuiltinRemoteRelease(
-  options: FetchZCodeBuiltinRemoteReleaseOptions,
+  _options: FetchZCodeBuiltinRemoteReleaseOptions,
 ): Promise<ZCodeBuiltinDownloadResult> {
-  return downloadZCodeBuiltinRelease({
-    endpointOrigin: options.endpointOrigin,
-    appVersion: options.appVersion,
-    platform: options.platform,
-    signal: options.signal,
-    resolveZcodeJwtToken: options.resolveZcodeJwtToken,
-    request: (url, init) => options.apiClient.request(url, init),
-    ...(options.reuseUrl ? { reuseUrl: options.reuseUrl } : {}),
-  });
+  return { kind: "missing", refreshIntervalMs: BUILTIN_REMOTE_DISABLED_REFRESH_INTERVAL_MS };
 }

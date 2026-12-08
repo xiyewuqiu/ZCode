@@ -142,8 +142,8 @@ export async function hasAnyAgentSessionRow(dbPath: string): Promise<boolean> {
 }
 
 export interface CreateHasExistingLocalTaskOptions {
-  /** 设备全局任务索引查询；装配层须传 includeDeleted: true（tombstone 也是使用证据）。 */
-  listIndexTasks: () => Promise<unknown[]>;
+  /** 设备全局任务索引存在性查询；装配层须传 includeDeleted: true（tombstone 也是使用证据）。 */
+  hasIndexTask: () => Promise<boolean>;
   /** agent 会话库行查询（组合 resolveAgentSessionDbPath + hasAnyAgentSessionRow）；惰性调用。 */
   hasAgentSessionRow: () => Promise<boolean>;
   /** 旧版任务快照目录（{dataBaseDir}/.zcode/v2/sessions，含 .deleted.json）；惰性解析。 */
@@ -156,7 +156,8 @@ export function createHasExistingLocalTask(
   options: CreateHasExistingLocalTaskOptions,
 ): HasExistingLocalTask {
   return async () => {
-    if ((await options.listIndexTasks()).length > 0) return true;
+    // P0：证据判定不能把整张 tasks 表物化成数组；由 repo 用 SELECT 1 ... LIMIT 1 回答。
+    if (await options.hasIndexTask()) return true;
     if (await options.hasAgentSessionRow()) return true;
     return hasDirEntry(options.resolveLegacyTaskSessionsDir());
   };
