@@ -36,7 +36,6 @@ export type {
 export type { WorkspacePurpose } from "./workspacePurpose.js";
 export { DEFAULT_LOCALE, SUPPORTED_LOCALES } from "./protocol.js";
 export {
-  hasLegacyIncompatiblePersistedLocale,
   isLocale,
   isLocalePreference,
   LOCALE_NATIVE_NAMES,
@@ -127,6 +126,7 @@ export * from "./zcode-session-content-profile.js";
 export * from "./zcode-tool-projection-memory.js";
 export * from "./zcode-slash-command-help.js";
 export * from "./zcodeEndpoint.js";
+export * from "./personalUpdate.js";
 export * from "./zcode-source-headers.js";
 export * from "./zcode-agent-policy.js";
 export * from "./zcode-media-policy.js";

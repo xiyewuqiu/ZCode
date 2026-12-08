@@ -36,6 +36,7 @@ import { useServices } from "@/hooks/useServices.js";
 import { useZCodeStore } from "@/store/StoreProvider.js";
 import { logger } from "@/logger.js";
 import {
+  PERSONAL_HIDE_ACCOUNT_PLAN_PROVIDERS,
   PRESET_PROVIDER_SPECS,
   PRESET_SUBSCRIPTION_TIMEOUT_MS,
   BIGMODEL_REGISTRATION_URL,
@@ -597,20 +598,21 @@ export function ModelProviderSection({
     };
   }, [providerConnectionRefreshSignal, refreshCodingPlanPurchaseTokenState]);
 
-  const presetProviders = useMemo(
-    () =>
-      PRESET_PROVIDER_SPECS.filter((preset) =>
-        shouldShowPresetProviderForActiveOAuth(
-          preset.id,
-          effectiveProviderFamilyDomain,
-          accountAvailability?.families,
-        ),
-      ).map((preset) => ({
-        ...preset,
-        provider: modelProviders.find((provider) => provider.providerId === preset.id) ?? null,
-      })),
-    [effectiveProviderFamilyDomain, accountAvailability, modelProviders],
-  );
+  const presetProviders = useMemo(() => {
+    if (PERSONAL_HIDE_ACCOUNT_PLAN_PROVIDERS) {
+      return [];
+    }
+    return PRESET_PROVIDER_SPECS.filter((preset) =>
+      shouldShowPresetProviderForActiveOAuth(
+        preset.id,
+        effectiveProviderFamilyDomain,
+        accountAvailability?.families,
+      ),
+    ).map((preset) => ({
+      ...preset,
+      provider: modelProviders.find((provider) => provider.providerId === preset.id) ?? null,
+    }));
+  }, [effectiveProviderFamilyDomain, accountAvailability, modelProviders]);
 
   useEffect(() => {
     if (!presetSubscriptionProviderId) {
@@ -864,7 +866,6 @@ export function ModelProviderSection({
         await updateSharedSettings({
           providerFamilyDomain: (nextProviderFamilyDomain ?? "") as never,
           providerFamilyDomainUpdatedAt: Date.now(),
-          providerFamilyDomainMigrated: true,
         });
         await refreshCodingPlanPurchaseTokenState({ clearUserWhenLoggedOut: true });
         await refresh();
@@ -963,7 +964,6 @@ export function ModelProviderSection({
           {
             providerFamilyDomain: familySpec.id,
             providerFamilyDomainUpdatedAt: Date.now(),
-            providerFamilyDomainMigrated: true,
             providerFamilyConnectionSelections: {
               ...sharedSettings?.providerFamilyConnectionSelections,
               [familySpec.id]: selection,

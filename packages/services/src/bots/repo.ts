@@ -15,18 +15,14 @@ import { getAppConfigDir } from "#src/paths.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import {
   BOTS_CONFIG_FILE,
-  BOTS_LEGACY_CONFIG_FILE,
-  BOTS_LEGACY_STATE_FILE,
-  BOTS_V2_STATE_FILE,
   BOTS_STATE_FILE,
   createDefaultBotsConfig,
 } from "./config.js";
-import { importLegacyBotConfig, importLegacyBotState } from "./storageMigration.js";
 
 const log = createServiceLogger("bots.storage");
 const storageFiles = {
-  config: [BOTS_CONFIG_FILE, BOTS_LEGACY_CONFIG_FILE],
-  state: [BOTS_STATE_FILE, BOTS_V2_STATE_FILE, BOTS_LEGACY_STATE_FILE],
+  config: [BOTS_CONFIG_FILE],
+  state: [BOTS_STATE_FILE],
 };
 
 class BotStorageCorruptionError extends Error {
@@ -39,15 +35,10 @@ function fingerprint(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function parseStorage(kind: BotStorageIssue["kind"], filename: string, value: unknown) {
-  if (kind === "config") {
-    return botsConfigFileSchema.parse(
-      filename === BOTS_CONFIG_FILE ? value : importLegacyBotConfig(value),
-    );
-  }
-  return botsStateFileSchema.parse(
-    filename === BOTS_STATE_FILE ? value : importLegacyBotState(value),
-  );
+function parseStorage(kind: BotStorageIssue["kind"], value: unknown) {
+  return kind === "config"
+    ? botsConfigFileSchema.parse(value)
+    : botsStateFileSchema.parse(value);
 }
 
 async function readOptionalJson<T>(
@@ -95,16 +86,12 @@ async function writeJson(path: string, value: unknown): Promise<void> {
 export class BotsRepo {
   private readonly configDir = getAppConfigDir();
   async readConfig(): Promise<BotsConfigFile> {
+    // 全新安装只需要创建 v3 默认文件；不再读取 bot-config.json / bot-state.v2.json 做一次性导入。
     const path = join(this.configDir, BOTS_CONFIG_FILE);
     return withFileLock(path, async () => {
       const current = await readOptionalJson(path, botsConfigFileSchema.parse);
-      // 回滚兼容：v3 已存在就只认 v3；损坏时暴露错误，绝不能恢复旧 Bot 或覆盖用户新修改。
       if (current !== undefined) return current;
-      const legacy = await readOptionalJson(
-        join(this.configDir, BOTS_LEGACY_CONFIG_FILE),
-        (value) => botsConfigFileSchema.parse(importLegacyBotConfig(value)),
-      );
-      const config = legacy ?? createDefaultBotsConfig();
+      const config = createDefaultBotsConfig();
       await writeJson(path, config);
       return config;
     });
@@ -125,14 +112,7 @@ export class BotsRepo {
   private async readStateUnlocked(path: string): Promise<BotsStateFile> {
     const current = await readOptionalJson(path, botsStateFileSchema.parse);
     if (current !== undefined) return current;
-    const parseLegacy = (value: unknown) => botsStateFileSchema.parse(importLegacyBotState(value));
-    const v2 = await readOptionalJson(join(this.configDir, BOTS_V2_STATE_FILE), parseLegacy);
-    const legacy =
-      v2 === undefined
-        ? await readOptionalJson(join(this.configDir, BOTS_LEGACY_STATE_FILE), parseLegacy)
-        : v2;
-    const state: BotsStateFile = legacy ?? { version: 3, bots: {} };
-    // 在同一文件锁内固定迁移结果；后续登录/套餐变化不再重新解释旧身份。
+    const state: BotsStateFile = { version: 3, bots: {} };
     await writeJson(path, state);
     return state;
   }
@@ -172,7 +152,7 @@ export class BotsRepo {
           for (const filename of filenames) {
             try {
               const value = await readOptionalJson(join(this.configDir, filename), (value) =>
-                parseStorage(expected.kind, filename, value),
+                parseStorage(expected.kind, value),
               );
               if (value !== undefined) break;
             } catch (error) {

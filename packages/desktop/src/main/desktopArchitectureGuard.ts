@@ -1,9 +1,5 @@
 import type { BrowserWindow, NativeImage } from "electron";
-import {
-  DEFAULT_ZCODE_ENDPOINT_ORIGIN,
-  buildZCodeEndpointUrls,
-  type Locale,
-} from "@zcode/shared";
+import { PERSONAL_UPDATE_RELEASES_URL, type Locale } from "@zcode/shared";
 
 export interface ArchitectureMismatch {
   /** 当前运行的二进制架构，例如 x64。 */
@@ -49,12 +45,11 @@ export function detectArchitectureMismatch(
 }
 
 export function resolveArchitectureDownloadUrl(
-  locale: Locale,
-  endpointOrigin = DEFAULT_ZCODE_ENDPOINT_ORIGIN,
+  _locale: Locale,
+  _endpointOrigin?: string,
 ): string {
-  // 与 changelog 等外链保持一致，按应用语言分流到官网下载页。
-  const origin = buildZCodeEndpointUrls(endpointOrigin).origin;
-  return locale === "zh-CN" ? `${origin}/cn` : `${origin}/en`;
+  // 个人构建的安装包只发布在自有 GitHub Releases，不再跳转上游官网。
+  return PERSONAL_UPDATE_RELEASES_URL;
 }
 
 interface ArchitectureMismatchDialogText {

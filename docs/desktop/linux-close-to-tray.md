@@ -102,24 +102,18 @@ linux:  trayReady ∧ DBus 能力探测通过
 
 ### 存储 key 兼容
 
-保留 `closeToTrayOnWindows` 存储 key 与 schema(避免存量设置迁移成本),仅扩展语义到 Linux。函数参数等内部命名改为语义中性的 `closeToTray`。
+保留 `closeToTrayOnWindows` 存储 key 与 schema，仅扩展语义到 Linux。函数参数等内部命名改为语义中性的 `closeToTray`。
 
-### Linux 默认值迁移
+### Linux 默认值
 
-问题:存量 Linux 用户已被 `migrateCloseToTrayOnWindowsDefault`(shared 无平台概念)把 `closeToTrayOnWindows` 归位为 `true`,且 Linux 此前**没有设置入口**(UI 仅 Windows 显示),存量 true 不可能是 Linux 用户显式选择。
-
-方案:新增标记字段 `closeToTrayLinuxMigrationInitialized`(schema default false),main 进程 bootstrap 加载设置时:
+新装 Linux 用户默认关闭关闭驻留；main 进程 bootstrap 直接按平台取默认值：
 
 ```
-Linux && !closeToTrayLinuxMigrationInitialized
-  → closeToTrayOnWindows 强制 false(归位默认关)+ 写入 initialized=true
-Linux && 已初始化 → closeToTrayOnWindows ?? false(尊重用户显式选择)
-非 Linux        → 现状不变(closeToTrayOnWindows ?? true,标记字段不读)
+Linux  → closeToTrayOnWindows ?? false
+非 Linux → closeToTrayOnWindows ?? true
 ```
 
-新装 Linux 用户首次启动即完成归位,默认关。
-
-**持久化时序(CR-02)**:迁移写入必须 `await` 完成后再继续启动(创建窗口/renderer 读取设置之前),保证设置页读到的一直是迁移后的值;本地 JSON 写入耗时可忽略。**写入失败**(磁盘满/只读等):内存值回退为持久化文件的当前值(`resolveCloseToTrayRuntimeValue`),维持"文件是唯一可信来源"——main 行为与设置页显示保持一致(都是文件值),避免双数据源;迁移在下次启动重试,失败期间 Linux 用户保持迁移未完成的旧行为。
+不再读取迁移标记，也不再在启动时改写存量设置；持久化值始终是唯一事实。
 
 ### 通道(状态层级)
 
@@ -161,5 +155,5 @@ SettingsPage(置灰判断;Web/远控无桥不实现,设置项本就仅桌面显�
 
 - 能力探测:mock 子进程 executor,覆盖 gdbus/busctl/qdbus 输出解析、工具缺失、超时、非 Linux 直通
 - 关窗分支:linux + supported/unsupported × 设置开/关 的矩阵单测(现有 `desktopWindowLifecycle.test.ts` 增补)
-- Linux 默认值归位:纯函数抽取后单测(未初始化强制 false;已初始化尊重显式值;非 Linux 不动)
+- Linux 默认值:纯函数单测(持久化值缺失时 Linux=false、非 Linux=true;显式 true/false 始终保留)
 - monitor:缓存刷新、stale 语义

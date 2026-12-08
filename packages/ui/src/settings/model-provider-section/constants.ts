@@ -20,6 +20,9 @@ export function generateId(): string {
 }
 
 export const PRESET_SUBSCRIPTION_TIMEOUT_MS = 2 * 60 * 1000;
+// 个人系统默认免登录，也不再展示任何账号套餐入口（Start Plan / Coding Plan）。
+// 模型设置只保留用户自己添加的 API Key 供应商，避免出现需要登录或购买的“模型”入口。
+export const PERSONAL_HIDE_ACCOUNT_PLAN_PROVIDERS = true;
 export const BIGMODEL_REGISTRATION_URL = buildBigModelApiUrl({ ZCODE_ENV }, "/login");
 export const BIGMODEL_CODING_PLAN_PERSONAL_MANAGE_URL = buildBigModelCodingPlanPersonalManageUrl({
   ZCODE_ENV,

@@ -1,6 +1,6 @@
-# 修复原因：显式开启开发态自动更新时 electron-updater 会读取 dev-app-update.yml 初始化下载缓存。
-# 服务端 manifest provider 仍负责返回真实安装包 URL；这里的 generic url 只作为本地配置占位。
+# 个人构建的更新源：自有 GitHub 仓库的最新 Release。
+# electron-updater 会按平台读取 latest.yml / latest-mac.yml / latest-linux.yml。
 provider: generic
-url: http://localhost:8081
+url: https://github.com/xiyewuqiu/ZCode/releases/latest/download
 useMultipleRangeRequest: false
 updaterCacheDirName: zcode-dev-updater

@@ -1,5 +1,9 @@
 # 桌面端服务端 Manifest 自动更新
 
+> 个人构建已改为直接读取 `github.com/xiyewuqiu/ZCode` 的 GitHub Releases（generic provider），
+> 本文描述的上游服务端 manifest 链路当前代码不再使用，仅保留作历史参考。
+
+
 ## 背景
 
 旧版桌面端直接让 `electron-updater` 读取 CDN 上的 `latest*.yml`。这种方式适合静态全量发布，但不适合按设备灰度、区分 stable / preview 或在服务端把 preview 提升为 stable。新版客户端改为先请求 ZCode 服务端 manifest 接口，再把服务端返回的 `latest.yml` 同格式内容交给 `electron-updater` 执行下载、校验和安装。

@@ -1863,7 +1863,6 @@ export function createWebRemoteControlManager(dependencies: WebRemoteControlMana
         }
         lifecycle.identity = { userId: login.userId, endpointOrigin };
         authRequiredWindows.delete(windowId);
-        await dependencies.deviceStorage.clearLegacy();
         assertActive();
         const http = createWebRemoteControlV2Http(
           endpointOrigin,

@@ -201,7 +201,6 @@ describe("BigModel Coding Plan 官网 webview 支付完成 E2E", () => {
     await writeFile(credentialsFile, JSON.stringify(saved), "utf8");
     await seedSettings({
       providerFamilyDomain: "bigmodel",
-      providerFamilyDomainMigrated: true,
       providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
       lastWorkspaceSession: [
         { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },
@@ -431,7 +430,6 @@ async function prepareZaiCodingPlanUpgradeState() {
       bigmodel: { kind: "individual-coding-plan" },
     },
     providerFamilyDomain: "zai",
-    providerFamilyDomainMigrated: true,
     lastWorkspaceSession: [
       {
         kind: "local",

@@ -397,7 +397,8 @@ export function ModelProviderSectionDetail({
   }, [selectedItemKey]);
 
   if (!selectedNavItem) {
-    return <ModelProviderLoadingCard loadingLabel={loadingLabel} />;
+    // 个人系统隐藏账号套餐后，没有自定义供应商时详情区不再永久停在 loading。
+    return presetLoading ? <ModelProviderLoadingCard loadingLabel={loadingLabel} /> : null;
   }
 
   if (selectedNavItem.type === "preset") {

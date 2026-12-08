@@ -3,7 +3,16 @@ import { toast } from "@/components/ui/toast.js";
 import { NewTabLauncher } from "@/new-tab-launcher/index.js";
 import type { CreateTaskRequest } from "@/app-shell/types.js";
 import { ServiceProvider, useComposerClientNamespace } from "@/hooks/useServices.js";
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from "react";
+import {
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 import type { IServiceAccessor } from "@zcode/services";
 import {
@@ -22,11 +31,9 @@ import {
   type BrowserViewScreenshotSurfacePreparePayload,
   type GitChangeSourceId,
 } from "@zcode/shared";
-import { FileManagerPane } from "@/WorkspaceFileTree.js";
 import type { FileManagerTarget } from "@/lib/workspaceSidePane.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { composerScopeKey, resolveComposerScope } from "@/v4/composer/composerDraftStore.js";
-import { SidePaneTerminalPane } from "@/SidePaneTerminalPane.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { WorkspaceSidePaneToggleButton } from "@/WorkspaceSidePaneToggleButton.js";
 import {
@@ -41,14 +48,14 @@ import { BrowserSitePermissionsPage } from "@/browser-use/BrowserSitePermissions
 import { findScreenshotSurfaceTabForRender } from "@/browser-use/useBrowserScreenshotSurfaceRequest.js";
 import { HumanBrowserView } from "@/browser-use/HumanBrowserView.js";
 import { ScopedErrorBoundary } from "@/ErrorBoundary.js";
-import { GitSessionReviewPane, GitRepositoryReviewPane } from "@/GitPane.js";
 import { TreemappingPane } from "@/TreemappingPane.js";
 import { WhiteboardPane } from "@/WhiteboardPane.js";
 import { ModelTrajectoryPane } from "@/ModelTrajectoryPane.js";
-import { PluginStorePage } from "@/settings/PluginStorePage.js";
+import { PluginStorePage } from "@/settings/PluginStorePageLazy.js";
 import { DeveloperToolsPane } from "@/DeveloperToolsPane.js";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
+import { Spinner } from "@/components/ui/spinner.js";
 
 import {
   ResizableHandle,
@@ -149,6 +156,34 @@ const EMPTY_TABS_SCROLL_MASK_EDGES: TabsScrollMaskEdges = {
   left: false,
   right: false,
 };
+
+// 终端面板只在用户激活 terminal tab 时挂载。xterm 及其 addon 体积较大，
+// 懒加载后不在冷启动 chunk 中执行；首次打开终端仍由 TerminalSession 恢复持久化 scrollback。
+const LazySidePaneTerminalPane = lazy(() =>
+  import("@/SidePaneTerminalPane.js").then((module) => ({
+    default: module.SidePaneTerminalPane,
+  })),
+);
+
+// 文件树/预览与 Git 审阅都是侧栏按需 tab；主 shell 不需要在启动时下载
+// PreviewPane、Office/PDF 预览和 diff 渲染栈。tab 激活时才请求对应 chunk。
+const LazyFileManagerPane = lazy(() =>
+  import("@/WorkspaceFileTree.js").then((module) => ({ default: module.FileManagerPane })),
+);
+const LazyGitRepositoryReviewPane = lazy(() =>
+  import("@/GitPane.js").then((module) => ({ default: module.GitRepositoryReviewPane })),
+);
+const LazyGitSessionReviewPane = lazy(() =>
+  import("@/GitPane.js").then((module) => ({ default: module.GitSessionReviewPane })),
+);
+
+function SidePaneChunkFallback() {
+  return (
+    <div className="flex h-full min-h-0 items-center justify-center bg-background">
+      <Spinner className="size-5 text-foreground-subtle" />
+    </div>
+  );
+}
 
 function SuspendedBrowserSidePaneContent({
   tab,
@@ -1342,115 +1377,121 @@ export function AnimatedSidePanePanel({
                             })}
                           />
                         ) : tab.type === "code-viewer" || tab.type === "file-manager" ? (
-                          <FileManagerPane
-                            markdownSelectionTarget={{
-                              sessionId: activeTaskId,
-                              workspaceKey,
-                              draftScopeKey,
-                            }}
-                            source={tab.source}
-                            target={
-                              tab.type === "file-manager"
-                                ? tab.target
-                                : {
-                                    workspacePath: tab.source.workspacePath ?? workspaceAbsPath,
-                                    workspaceIdentity: tab.source.workspacePath
-                                      ? tab.source.workspaceIdentity
-                                      : workspaceIdentity,
-                                    workspaceRemoteSessionId: tab.source.workspacePath
-                                      ? tab.source.workspaceRemoteSessionId
-                                      : workspaceRemoteSessionId,
+                          <Suspense fallback={<SidePaneChunkFallback />}>
+                            <LazyFileManagerPane
+                              markdownSelectionTarget={{
+                                sessionId: activeTaskId,
+                                workspaceKey,
+                                draftScopeKey,
+                              }}
+                              source={tab.source}
+                              target={
+                                tab.type === "file-manager"
+                                  ? tab.target
+                                  : {
+                                      workspacePath: tab.source.workspacePath ?? workspaceAbsPath,
+                                      workspaceIdentity: tab.source.workspacePath
+                                        ? tab.source.workspaceIdentity
+                                        : workspaceIdentity,
+                                      workspaceRemoteSessionId: tab.source.workspacePath
+                                        ? tab.source.workspaceRemoteSessionId
+                                        : workspaceRemoteSessionId,
+                                    }
+                              }
+                              mobileOverlay={mobileOverlay}
+                              canOpenLocalFileManager={Boolean(isDesktop)}
+                              onNavigate={(source) => onNavigateFileManager(tab.id, source)}
+                              // 文件链接定位只执行一次：已执行的请求记在 code-viewer tab 上，预览据此不再滚动。
+                              {...(tab.type === "code-viewer"
+                                ? {
+                                    appliedFocusRequestId: tab.appliedFocusRequestId,
+                                    onFocusRequestApplied: (requestId: string) =>
+                                      onCodeViewerFocusRequestApplied(tab.id, requestId),
                                   }
-                            }
-                            mobileOverlay={mobileOverlay}
-                            canOpenLocalFileManager={Boolean(isDesktop)}
-                            onNavigate={(source) => onNavigateFileManager(tab.id, source)}
-                            // 文件链接定位只执行一次：已执行的请求记在 code-viewer tab 上，预览据此不再滚动。
-                            {...(tab.type === "code-viewer"
-                              ? {
-                                  appliedFocusRequestId: tab.appliedFocusRequestId,
-                                  onFocusRequestApplied: (requestId: string) =>
-                                    onCodeViewerFocusRequestApplied(tab.id, requestId),
-                                }
-                              : {})}
-                            onClose={() => onCloseTab(tab.id)}
-                            workspacePath={taskCwd ?? workspaceAbsPath}
-                            onOpenBrowserUrl={onOpenBrowserUrl}
-                            onOpenCodeViewer={onOpenCodeViewer}
-                            // inactive/窄条/resize 中的 code preview 不应继续让
-                            // @pierre/diffs 的千行 Shadow DOM 参与布局；这里只裁剪 body，保留 tab/source/file state。
-                            renderHeavyContent={shouldRenderPreviewPaneHeavyContent({
-                              isActiveTab: tab.id === contentActiveTabId,
-                              // video/audio 原生全屏会触发 resize，resize settling
-                              // 期间必须保持当前媒体节点挂载，否则浏览器会立即退出全屏。
-                              isMediaPreview:
-                                tab.source?.type === "media" ||
-                                (tab.source?.type === "file" &&
-                                  inferMediaPreview(tab.source.path) !== null),
-                              isMobileOverlay: mobileOverlay,
-                              isResizeSettling: isWindowResizeSettling,
-                              isSidePaneVisible: isVisible,
-                              visibleInlineSizePx: sidePaneVisibleInlineSizePx,
-                            })}
-                          />
+                                : {})}
+                              onClose={() => onCloseTab(tab.id)}
+                              workspacePath={taskCwd ?? workspaceAbsPath}
+                              onOpenBrowserUrl={onOpenBrowserUrl}
+                              onOpenCodeViewer={onOpenCodeViewer}
+                              // inactive/窄条/resize 中的 code preview 不应继续让
+                              // @pierre/diffs 的千行 Shadow DOM 参与布局；这里只裁剪 body，保留 tab/source/file state。
+                              renderHeavyContent={shouldRenderPreviewPaneHeavyContent({
+                                isActiveTab: tab.id === contentActiveTabId,
+                                // video/audio 原生全屏会触发 resize，resize settling
+                                // 期间必须保持当前媒体节点挂载，否则浏览器会立即退出全屏。
+                                isMediaPreview:
+                                  tab.source?.type === "media" ||
+                                  (tab.source?.type === "file" &&
+                                    inferMediaPreview(tab.source.path) !== null),
+                                isMobileOverlay: mobileOverlay,
+                                isResizeSettling: isWindowResizeSettling,
+                                isSidePaneVisible: isVisible,
+                                visibleInlineSizePx: sidePaneVisibleInlineSizePx,
+                              })}
+                            />
+                          </Suspense>
                         ) : tab.type === "git" && tab.repositorySource ? (
-                          <GitRepositoryReviewPane
-                            // 再次点击 Changes 是新的 branch 审阅意图，不能沿用上次手动选的 unstaged 来源。
-                            key={tab.openedAt}
-                            source={tab.repositorySource}
-                            sessionId={tab.ownerTaskId ?? activeTaskId}
-                            conversationScope={{
-                              workspacePath: workspaceAbsPath,
-                              workspaceIdentity,
-                              remoteSessionId: workspaceRemoteSessionId,
-                            }}
-                            isDesktop={isDesktop}
-                            fileChangeFindActiveIndex={fileChangeFindActiveIndex}
-                            fileChangeFindNavigationRequestId={fileChangeFindNavigationRequestId}
-                            fileChangeFindQuery={fileChangeFindQuery}
-                            onFileChangeFindMatchCountChange={onFileChangeFindMatchCountChange}
-                            onClose={onCloseGit}
-                          />
+                          <Suspense fallback={<SidePaneChunkFallback />}>
+                            <LazyGitRepositoryReviewPane
+                              // 再次点击 Changes 是新的 branch 审阅意图，不能沿用上次手动选的 unstaged 来源。
+                              key={tab.openedAt}
+                              source={tab.repositorySource}
+                              sessionId={tab.ownerTaskId ?? activeTaskId}
+                              conversationScope={{
+                                workspacePath: workspaceAbsPath,
+                                workspaceIdentity,
+                                remoteSessionId: workspaceRemoteSessionId,
+                              }}
+                              isDesktop={isDesktop}
+                              fileChangeFindActiveIndex={fileChangeFindActiveIndex}
+                              fileChangeFindNavigationRequestId={fileChangeFindNavigationRequestId}
+                              fileChangeFindQuery={fileChangeFindQuery}
+                              onFileChangeFindMatchCountChange={onFileChangeFindMatchCountChange}
+                              onClose={onCloseGit}
+                            />
+                          </Suspense>
                         ) : tab.type === "git" ? (
-                          <GitSessionReviewPane
-                            // 普通 Git 标签跨会话保留；创建时 owner 不能成为 Last turn 的读取目标，
-                            // 否则切到 B 仍显示 A 的 patch。只有显式 Review 才固定会话来源。
-                            sessionId={tab.reviewSource?.sessionId ?? activeTaskId}
-                            conversationScope={{
-                              workspacePath: tab.reviewSource?.workspacePath ?? workspaceAbsPath,
-                              workspaceIdentity: tab.reviewSource
-                                ? tab.reviewSource.workspaceIdentity
-                                : workspaceIdentity,
-                              remoteSessionId: tab.reviewSource
-                                ? tab.reviewSource.workspaceRemoteSessionId
-                                : workspaceRemoteSessionId,
-                            }}
-                            reviewSource={tab.reviewSource}
-                            workspacePath={
-                              tab.reviewSource?.workspacePath ?? taskCwd ?? workspaceAbsPath
-                            }
-                            workspaceIdentity={
-                              tab.reviewSource
-                                ? tab.reviewSource.workspaceIdentity
-                                : workspaceIdentity
-                            }
-                            workspaceRemoteSessionId={
-                              tab.reviewSource
-                                ? tab.reviewSource.workspaceRemoteSessionId
-                                : workspaceRemoteSessionId
-                            }
-                            gitState={gitState}
-                            isDesktop={isDesktop}
-                            selectedSourceId={activeGitSourceId}
-                            fileChangeFindActiveIndex={fileChangeFindActiveIndex}
-                            fileChangeFindNavigationRequestId={fileChangeFindNavigationRequestId}
-                            fileChangeFindQuery={fileChangeFindQuery}
-                            onFileChangeFindMatchCountChange={onFileChangeFindMatchCountChange}
-                            onSelectSource={onSelectGitSource}
-                            onClose={onCloseGit}
-                            onRefresh={onRefreshGit}
-                            onRevealFileInTree={onRevealGitFileInTree}
-                          />
+                          <Suspense fallback={<SidePaneChunkFallback />}>
+                            <LazyGitSessionReviewPane
+                              // 普通 Git 标签跨会话保留；创建时 owner 不能成为 Last turn 的读取目标，
+                              // 否则切到 B 仍显示 A 的 patch。只有显式 Review 才固定会话来源。
+                              sessionId={tab.reviewSource?.sessionId ?? activeTaskId}
+                              conversationScope={{
+                                workspacePath: tab.reviewSource?.workspacePath ?? workspaceAbsPath,
+                                workspaceIdentity: tab.reviewSource
+                                  ? tab.reviewSource.workspaceIdentity
+                                  : workspaceIdentity,
+                                remoteSessionId: tab.reviewSource
+                                  ? tab.reviewSource.workspaceRemoteSessionId
+                                  : workspaceRemoteSessionId,
+                              }}
+                              reviewSource={tab.reviewSource}
+                              workspacePath={
+                                tab.reviewSource?.workspacePath ?? taskCwd ?? workspaceAbsPath
+                              }
+                              workspaceIdentity={
+                                tab.reviewSource
+                                  ? tab.reviewSource.workspaceIdentity
+                                  : workspaceIdentity
+                              }
+                              workspaceRemoteSessionId={
+                                tab.reviewSource
+                                  ? tab.reviewSource.workspaceRemoteSessionId
+                                  : workspaceRemoteSessionId
+                              }
+                              gitState={gitState}
+                              isDesktop={isDesktop}
+                              selectedSourceId={activeGitSourceId}
+                              fileChangeFindActiveIndex={fileChangeFindActiveIndex}
+                              fileChangeFindNavigationRequestId={fileChangeFindNavigationRequestId}
+                              fileChangeFindQuery={fileChangeFindQuery}
+                              onFileChangeFindMatchCountChange={onFileChangeFindMatchCountChange}
+                              onSelectSource={onSelectGitSource}
+                              onClose={onCloseGit}
+                              onRefresh={onRefreshGit}
+                              onRevealFileInTree={onRevealGitFileInTree}
+                            />
+                          </Suspense>
                         ) : tab.type === "treemapping" ? (
                           <TreemappingPane
                             activeTaskId={activeTaskId}
@@ -1517,15 +1558,17 @@ export function AnimatedSidePanePanel({
                             />
                           </ServiceProvider>
                         ) : tab.type === "terminal" ? (
-                          <SidePaneTerminalPane
-                            services={services}
-                            sessionId={tab.id}
-                            workspaceKey={workspaceKey}
-                            cwd={tab.cwd ?? taskCwd ?? workspaceAbsPath}
-                            isVisible={isVisible && tab.id === contentActiveTabId}
-                            isWindowsDesktop={isWindowsDesktop}
-                            onOpenBrowserUrl={onOpenBrowserUrl}
-                          />
+                          <Suspense fallback={<SidePaneChunkFallback />}>
+                            <LazySidePaneTerminalPane
+                              services={services}
+                              sessionId={tab.id}
+                              workspaceKey={workspaceKey}
+                              cwd={tab.cwd ?? taskCwd ?? workspaceAbsPath}
+                              isVisible={isVisible && tab.id === contentActiveTabId}
+                              isWindowsDesktop={isWindowsDesktop}
+                              onOpenBrowserUrl={onOpenBrowserUrl}
+                            />
+                          </Suspense>
                         ) : tab.type === "browser-permissions" ? (
                           <BrowserSitePermissionsPage
                             origin={tab.origin}

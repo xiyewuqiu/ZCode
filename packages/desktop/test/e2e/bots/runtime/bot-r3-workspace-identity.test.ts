@@ -30,7 +30,6 @@ it("BOT-E2E-RW-02 legacy 与 stable Bot 通过同一 Source 身份完成任务�
   });
   const legacy = buildRemoteWorkspaceIdentity(path, target);
   let settings = appSettingsSchema.parse({
-    sourceServerDirectoryMigrationVersion: 1,
     sourceServers: [
       {
         sourceServerId: "a1111111-1111-4111-8111-111111111111",

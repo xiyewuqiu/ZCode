@@ -95,7 +95,6 @@ async function relaunchWithLogin(provider: LoginProvider): Promise<void> {
       const settings = JSON.parse(await readFile(settingsFile, "utf8")) as Record<string, unknown>;
       delete settings.providerFamilyDomain;
       delete settings.providerFamilyConnectionSelections;
-      settings.providerFamilyDomainMigrated = true;
       await writeFile(settingsFile, JSON.stringify(settings), "utf8");
     },
   });

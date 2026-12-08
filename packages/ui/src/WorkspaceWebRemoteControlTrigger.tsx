@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { Smartphone } from "lucide-react";
 import type { WebRemoteControlStatus } from "@zcode/shared";
 import {
@@ -6,6 +6,7 @@ import {
   parseRemoteWorkspaceIdentity,
 } from "@zcode/shared";
 import { Button } from "@/components/ui/button.js";
+import { Spinner } from "@/components/ui/spinner.js";
 import { cn } from "@/components/lib/utils.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { useResolvedRemoteWorkspaceSessionId } from "@/hooks/useResolvedRemoteWorkspaceSessionId.js";
@@ -14,8 +15,28 @@ import { useWebRemoteControlStatus } from "@/hooks/useWebRemoteControlStatus.js"
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
 import { reportAppTelemetryEvent } from "@/lib/appTelemetry.js";
-import { WebRemoteControlDialog } from "@/web-remote-control/index.js";
 import { useWebRemoteControlFeatureEnabled } from "@/WebRemoteControlFeatureProvider.js";
+
+// 远控弹层包含二维码生成、Bot 配置与 OAuth 等仅在打开时才需要的能力。
+// 触发器在 sidebar footer 常驻，若静态引用会让这些 hooks/模块在冷启动就执行；
+// 改为首次打开后挂载，关闭时保留实例以避免重复下载 chunk。
+const LazyWebRemoteControlDialog = lazy(() =>
+  import("@/web-remote-control/WebRemoteControlDialog.js").then((module) => ({
+    default: module.WebRemoteControlDialog,
+  })),
+);
+
+function WebRemoteControlDialogFallback() {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/20"
+    >
+      <Spinner className="size-6 text-foreground" />
+    </div>
+  );
+}
 
 type FormatMessage = ReturnType<typeof useZCodeIntl>["intl"]["formatMessage"];
 
@@ -135,6 +156,8 @@ function WorkspaceWebRemoteControlTriggerContent({
   // resolver 按 identity 校验后的 live session，未恢复时让弹层保持 remote-waiting。
   const currentRemoteSessionId = mappedRemoteSessionId ?? undefined;
   const [webRemoteControlOpen, setWebRemoteControlOpen] = useState(false);
+  // 弹层 chunk 只在首次打开后挂载；挂载后保持实例，关闭再打开不重复加载。
+  const [webRemoteControlMounted, setWebRemoteControlMounted] = useState(false);
   const remoteControlStatus = useWebRemoteControlStatus();
   const triggerPresentation = getWebRemoteControlTriggerPresentation(
     remoteControlStatus,
@@ -172,6 +195,7 @@ function WorkspaceWebRemoteControlTriggerContent({
               remoteSessionId: currentRemoteSessionId ?? "none",
               initialTaskId: initialTaskId ?? "none",
             });
+            setWebRemoteControlMounted(true);
             setWebRemoteControlOpen(true);
           }}
           size={compact ? "icon-lg" : "lg"}
@@ -196,14 +220,18 @@ function WorkspaceWebRemoteControlTriggerContent({
           )}
         </Button>
       </ControlHintTooltip>
-      <WebRemoteControlDialog
-        open={webRemoteControlOpen}
-        onOpenChange={setWebRemoteControlOpen}
-        workspacePath={workspacePath}
-        workspaceIdentity={workspaceIdentity}
-        remoteSessionId={currentRemoteSessionId}
-        initialTaskId={initialTaskId}
-      />
+      {webRemoteControlMounted ? (
+        <Suspense fallback={<WebRemoteControlDialogFallback />}>
+          <LazyWebRemoteControlDialog
+            open={webRemoteControlOpen}
+            onOpenChange={setWebRemoteControlOpen}
+            workspacePath={workspacePath}
+            workspaceIdentity={workspaceIdentity}
+            remoteSessionId={currentRemoteSessionId}
+            initialTaskId={initialTaskId}
+          />
+        </Suspense>
+      ) : null}
     </>
   );
 }

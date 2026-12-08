@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import type { RefObject } from "react";
 import type { PanelImperativeHandle } from "react-resizable-panels";
 import type { IServiceAccessor } from "@zcode/services";
-import { Terminal } from "@/Terminal.js";
 import { ScopedErrorBoundary } from "@/ErrorBoundary.js";
+import { Spinner } from "@/components/ui/spinner.js";
 import { cn } from "@/components/lib/utils.js";
 import { ResizableHandle, ResizablePanel } from "@/components/ui/resizable.js";
+
+// 面板本身需要在首屏挂载以维持折叠/展开动画；真正的 xterm 会话只有首次展开终端时才需要。
+// 把 Terminal 放进懒加载边界，xterm、addon 和终端输入插件都不再进入冷启动 chunk。
+const LazyTerminal = lazy(() =>
+  import("@/Terminal.js").then((module) => ({ default: module.Terminal })),
+);
 
 export function AnimatedTerminalPanel({
   services,
@@ -133,17 +139,25 @@ export function AnimatedTerminalPanel({
                 variant="panel"
                 className="h-full"
               >
-                <Terminal
-                  services={services}
-                  cwd={workspaceAbsPath}
-                  workspaceIdentity={workspaceIdentity}
-                  openWorkspaceKeys={openWorkspaceKeys}
-                  isVisible={isVisible}
-                  isPanelResizing={isTerminalPanelResizing}
-                  isWindowsDesktop={isWindowsDesktop}
-                  onClose={onClose}
-                  onOpenBrowserUrl={onOpenBrowserUrl}
-                />
+                <Suspense
+                  fallback={
+                    <div className="flex h-full items-center justify-center bg-background">
+                      <Spinner className="size-5 text-foreground-subtle" />
+                    </div>
+                  }
+                >
+                  <LazyTerminal
+                    services={services}
+                    cwd={workspaceAbsPath}
+                    workspaceIdentity={workspaceIdentity}
+                    openWorkspaceKeys={openWorkspaceKeys}
+                    isVisible={isVisible}
+                    isPanelResizing={isTerminalPanelResizing}
+                    isWindowsDesktop={isWindowsDesktop}
+                    onClose={onClose}
+                    onOpenBrowserUrl={onOpenBrowserUrl}
+                  />
+                </Suspense>
               </ScopedErrorBoundary>
             </div>
           ) : null}

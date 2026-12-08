@@ -48,7 +48,6 @@ async function correctUnusableProviderFamilyDomain(
       {
         providerFamilyDomain: next,
         providerFamilyDomainUpdatedAt: Date.now(),
-        providerFamilyDomainMigrated: true,
       },
       {
         providerFamilyDomain: current,
@@ -161,7 +160,6 @@ export async function refreshLatestModelProviderFamilySelectionAfterLogin(params
         {
           providerFamilyDomain: domain,
           providerFamilyDomainUpdatedAt: Date.now(),
-          providerFamilyDomainMigrated: true,
         },
         {
           providerFamilyDomain: currentSettings.providerFamilyDomain,
@@ -240,7 +238,6 @@ export async function refreshLatestModelProviderFamilySelectionAfterLogin(params
     {
       providerFamilyDomain: domain,
       providerFamilyDomainUpdatedAt: Date.now(),
-      providerFamilyDomainMigrated: true,
       providerFamilyConnectionSelections: {
         ...currentSettings.providerFamilyConnectionSelections,
         [domain]: selection,

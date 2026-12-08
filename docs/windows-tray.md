@@ -27,20 +27,7 @@ tray Export Logs → restore primary window → DesktopCommandIds.ExportLogs
 
 `closeToTrayOnWindows` is a Windows desktop-only app setting. It defaults to `true` for new installations.
 
-The release that changes this default performs a one-time migration tracked by `closeToTrayOnWindowsMigrationInitialized`:
-
-- A persisted settings file without the migration marker is treated as a pre-migration installation. Its `closeToTrayOnWindows` value is set to `true` even when the old file contains `false`, because old settings do not record whether that value came from the previous default or an explicit user action.
-- The migrated settings and `closeToTrayOnWindowsMigrationInitialized: true` are persisted together. Persistence uses the setting service's serialized update path so it cannot overwrite a concurrent settings update.
-- Once the marker is present, the stored `closeToTrayOnWindows` value is authoritative. If the user disables the setting after migration, later reads and upgrades preserve `false`.
-- A new installation starts with close-to-tray enabled and is considered migrated. Its first settings write persists the marker together with the user's current choice.
-
-```text
-settings read
-  |
-  +-- migration marker missing --> force close-to-tray on --> persist marker
-  |
-  +-- migration marker present --> preserve stored true/false
-```
+Fresh installations start with close-to-tray enabled, and the persisted `closeToTrayOnWindows` value is always authoritative. There is no upgrade-time default rewrite in this build.
 
 When enabled:
 
@@ -52,12 +39,12 @@ When enabled:
 - Explicit quit paths still exit the app. Tray Quit marks an explicit quit request before `app.quit()`, so the close handler does not convert that quit into a hide.
 - Auto-update install and relaunch paths keep using the existing force-quit preparation flow and are not affected by the hide setting.
 
-The shared settings schema is the source of truth for the default and migration result. The Settings page and Electron main-process bootstrap use the same `true` fallback so the displayed toggle and close handler cannot disagree while settings are unavailable.
+The shared settings schema stores the persisted value without forcing a default. The Settings page and Electron main-process bootstrap both resolve a missing Windows value to `true`, so the displayed toggle and close handler cannot disagree while settings are unavailable.
 
 ## Verification
 
-- Schema tests cover the new-install default, one-time conversion of legacy `false`, preservation of migrated `false`, and preservation of migrated `true`.
-- Setting service tests cover persisting the migration marker and migrated value.
+- Schema tests cover the new-install default and preservation of explicit `true` / `false`.
+- Desktop bootstrap tests cover resolving a missing Windows value to `true` and a missing Linux value to `false`.
 - Desktop lifecycle tests continue to cover hiding only on Windows when the effective setting is enabled and preserving explicit quit behavior.
 - Tray menu unit tests cover Windows/Linux, English/Chinese, the absence of Clear All Data, locale refresh, and dispatching Export Logs only after the primary window is ready.
 - `feedback/logs/manual-review/pending/windows-tray-export-logs.test.ts` checks the actual Windows tray menu and invokes its native menu callback, verifying a ZIP archive and a system file reveal request. It does not automate clicking the Windows notification area itself; non-Windows hosts skip this case.

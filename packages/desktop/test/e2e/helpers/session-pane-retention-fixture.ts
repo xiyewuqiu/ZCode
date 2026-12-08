@@ -106,7 +106,6 @@ export async function seedSessionPaneRetentionFixture(options: {
     join(home, ".zcode/v2/setting.json"),
     JSON.stringify({
       providerFamilyDomain: "zai",
-      providerFamilyDomainMigrated: true,
       providerFamilyDomainUpdatedAt: Date.now(),
       providerFamilyConnectionSelections: {},
       recentProjects: [workspacePath],

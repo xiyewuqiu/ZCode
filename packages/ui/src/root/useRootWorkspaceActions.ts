@@ -519,7 +519,6 @@ export function useRootWorkspaceActions({
     await updateAppSettings({
       providerFamilyDomain: (nextProviderFamilyDomain ?? "") as AppSettings["providerFamilyDomain"],
       providerFamilyDomainUpdatedAt: Date.now(),
-      providerFamilyDomainMigrated: true,
     });
     // Bug 原因：OAuth flow 只保存在当前 Host 内存中。旧流程在下面打开登录页、setUser(null) 后就露出
     // 登录入口，约 1.5 秒后才执行 RelaunchApp；用户在这段时间发起的登录随 Host 退出丢失，浏览器

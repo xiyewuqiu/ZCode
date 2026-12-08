@@ -34,8 +34,6 @@ import {
 export interface AccountProviderConnectionSettings {
   readonly providerFamilyDomain: ProviderFamilyDomain | null;
   readonly selections: ProviderFamilyConnectionSelectionSettings;
-  /** Host 旧连接导入尚不能确定身份；仅运行时事实，不写入配置或协议。 */
-  readonly unresolvedFamilies?: readonly ProviderFamilyDomain[];
 }
 
 export interface AccountProviderFamilyAvailabilityInput {
@@ -159,15 +157,7 @@ export function createAccountProviderConnectionResolver(
         );
       if (configured.length === 0) continue;
 
-      // 旧团队身份补全只限制付费访问，Start 只依赖当前登录账号。
-      const queryable = configured.filter(({ providerId, planKind }) => {
-        if (settings.unresolvedFamilies?.includes(family) && planKind !== "start-plan") {
-          availabilityByProviderId.set(providerId, { kind: "unknown" });
-          return false;
-        }
-        return true;
-      });
-      if (queryable.length === 0) continue;
+      const queryable = configured;
 
       const accountIdentity = await loadAccountIdentity(family);
       const startPlanIdentity =

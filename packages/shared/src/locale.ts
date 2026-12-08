@@ -165,15 +165,3 @@ export function resolvePersistedUiLocalePreference(raw: Record<string, unknown>)
   }
   return localePreference;
 }
-
-/** 旧字段里是否存着旧版本不认识的值（需要尽快迁移写盘，否则降级会重置全部设置）。 */
-export function hasLegacyIncompatiblePersistedLocale(raw: Record<string, unknown>): boolean {
-  const { locale, localePreference } = raw;
-  return (
-    (locale !== undefined && locale !== "zh-CN" && locale !== "en-US") ||
-    (localePreference !== undefined &&
-      localePreference !== "system" &&
-      localePreference !== "zh-CN" &&
-      localePreference !== "en-US")
-  );
-}

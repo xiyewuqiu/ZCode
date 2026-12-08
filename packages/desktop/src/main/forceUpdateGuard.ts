@@ -1,5 +1,6 @@
 import {
   DEFAULT_ZCODE_ENDPOINT_ORIGIN,
+  PERSONAL_UPDATE_RELEASES_URL,
   ZCODE_VERSION,
   buildZCodeEndpointUrls,
   getForceUpdateMinimalVersionFromConfig,
@@ -195,11 +196,11 @@ export async function resolveDesktopForceUpdateRequirement(options: {
 }
 
 export function resolveForceUpdateDownloadUrl(
-  locale: Locale,
-  endpointOrigin = DEFAULT_ZCODE_ENDPOINT_ORIGIN,
+  _locale: Locale,
+  _endpointOrigin?: string,
 ): string {
-  const origin = buildZCodeEndpointUrls(endpointOrigin).origin;
-  return locale === "zh-CN" ? `${origin}/cn` : `${origin}/en`;
+  // 个人构建只发布到自有 GitHub 仓库，手动升级统一打开最新 Release。
+  return PERSONAL_UPDATE_RELEASES_URL;
 }
 
 export function formatForceUpdateDialogText(

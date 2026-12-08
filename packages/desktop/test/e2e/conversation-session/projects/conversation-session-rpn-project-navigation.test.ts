@@ -132,7 +132,6 @@ describe(`${CASE_MARKER}: 项目平铺与远程无项目入口停用`, () => {
           appSettingsSchema.parse({
             ...before,
             remoteStartupAutoReconnectEnabled: false,
-            sourceServerDirectoryMigrationVersion: 1,
             sourceServers: sources.map((sourceServerId, index) => ({
               sourceServerId,
               displayName: names[index]!,

@@ -63,7 +63,7 @@ import {
   buildPluginStoreTryPrompt,
 } from "@/settings/pluginStoreTryPrompt.js";
 
-interface PluginStorePageProps {
+export interface PluginStorePageProps {
   isDesktop?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;

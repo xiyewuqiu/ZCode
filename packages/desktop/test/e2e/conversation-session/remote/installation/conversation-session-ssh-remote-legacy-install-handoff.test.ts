@@ -36,8 +36,8 @@ import { prepareV4ConversationE2E } from "#e2e/helpers/v4-conversation";
 // - 上一条的第一版修复在线路未识别时忽略全部失败记录：普通失败后每次点击都静默重拨，向导打不开
 //   （违反项目导航规格 §2.2“再次点击进入向导……不自动再次拨号”）。LIH-03 覆盖该回归。
 // - CR-01：新重连失败没有错误码时仍被当成旧记录。LIH-04 在真实认证失败响应上移除码，覆盖该遗漏。
-// 迁移形状：App 退出后删除项目库，写入 3.15 的远程 workspace 条目与已存密码，清空 Source Directory
-// 迁移版本，冷启动时由当前版本完成迁移（与 legacy-remote-credential-decrypt 用例同一方式）。
+// 历史形状：App 退出后删除项目库，写入 3.15 的远程 workspace 条目与已存密码。
+// 注意：当前个人构建已移除 Source Directory 迁移，本用例的历史前置不再产生 Profile，需要随迁移删除一起退役。
 const MARKER = "E2E_SSH_LEGACY_INSTALL_HANDOFF";
 const PROJECT_DIR = "legacy-install-project";
 // LIH-03 的普通失败：远端 PAM 先记录每次认证尝试，再拒绝认证（不是等待点）。
@@ -296,7 +296,6 @@ describe(`${MARKER}: 迁移的密码 SSH 项目首次安装`, () => {
         }
         const current = await readSettings();
         await seedSettings({
-          sourceServerDirectoryMigrationVersion: undefined,
           sourceServers: [],
           connectionProfiles: [],
           sourceServerWorkspaceHistory: [],

@@ -1,11 +1,7 @@
 import { readFile, mkdir, rename } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import type {
-  AppSettings,
-  ProviderFamilyDomain,
-  ProviderFamilyConnectionSelectionSettings,
-} from "@zcode/shared";
+import type { AppSettings } from "@zcode/shared";
 import {
   appSettingsPatchSchema,
   appSettingsSchema,
@@ -14,7 +10,6 @@ import {
   DATA_BASE_DIR_MIGRATION_UNVERIFIED_ERROR_CODE,
   formatLogPrefix,
   formatZodError,
-  hasLegacyIncompatiblePersistedLocale,
   toPersistedSettingsLocaleFields,
   USER_INSTRUCTIONS_MAX_BYTES,
   USER_INSTRUCTIONS_TOO_LARGE_ERROR_CODE,
@@ -38,14 +33,6 @@ import {
   type AtomicWriteTextOptions,
 } from "../fs/atomicFileUtils.js";
 import { withSettingsWriteQueueTimeout } from "./settingsWriteQueue.js";
-import {
-  migrateLegacyAccountConnectionSettings,
-  needsLegacyAccountConnectionMigration,
-  readLegacyAccountConnectionSettingsFile,
-  readIncompleteLegacyTeamConnections,
-  retainLegacyAccountConnectionFields,
-  type LegacyTeamConnection,
-} from "#src/setting/legacyAccountConnectionSettings.js";
 const MAX_RECENT_PROJECTS = 10;
 const SETTINGS_PARSE_RETRY_DELAY_MS = 300;
 const SETTINGS_PARSE_RETRY_COUNT = 3;
@@ -123,29 +110,7 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function shouldPersistSettingsMigrations(rawValue: unknown): boolean {
-  if (!rawValue || typeof rawValue !== "object" || Array.isArray(rawValue)) return false;
-  const raw = rawValue as Record<string, unknown>;
-  return (
-    // 原因：只在内存迁移仍会把磁盘上的 3 留给回滚客户端；必须走现有写锁落盘。
-    raw.remoteBoundaryOnboardingVersion === 3 ||
-    // 原因：本特性开发期间内部版本把 ja-JP 等写进了旧字段 locale/localePreference；
-    // 旧版本读到会重置整份设置，所以读到就立即按新格式（旧字段降级 + uiLocale 新字段）落盘。
-    hasLegacyIncompatiblePersistedLocale(raw) ||
-    (needsLegacyAccountConnectionMigration(rawValue) &&
-      readIncompleteLegacyTeamConnections(rawValue).length === 0) ||
-    raw.closeToTrayOnWindowsMigrationInitialized !== true ||
-    raw.messageStreamShowReasoningMigrationInitialized !== true ||
-    raw.taskAutoArchiveResetVersion !== 1
-  );
-}
-
-interface ReadSettingsResult {
-  settings: AppSettings;
-  needsMigrationPersist: boolean;
-}
-
-async function readSettingsWithMetaAt(settingsFile: string): Promise<ReadSettingsResult> {
+async function readSettingsAt(settingsFile: string): Promise<AppSettings> {
   try {
     // settingService.get() 会被 UI 和远程会话高频调用。
     // 之前每次读取都把完整配置写入生产日志，导致日志暴涨且暴露路径/配置细节；普通读取只保留开发态 debug。
@@ -169,27 +134,18 @@ async function readSettingsWithMetaAt(settingsFile: string): Promise<ReadSetting
       }
       if (rawValue === undefined) {
         await quarantineCorruptSettingsFile(settingsFile, lastParseError);
-        return {
-          settings: defaultSettings(),
-          needsMigrationPersist: false,
-        };
+        return defaultSettings();
       }
     }
-    const result = appSettingsSchema.safeParse(migrateLegacyAccountConnectionSettings(rawValue));
+    const result = appSettingsSchema.safeParse(rawValue);
     if (!result.success) {
       log(
         "read failed schema validation, returning defaults. error:",
         formatZodError(result.error),
       );
-      return {
-        settings: defaultSettings(),
-        needsMigrationPersist: false,
-      };
+      return defaultSettings();
     }
-    return {
-      settings: result.data,
-      needsMigrationPersist: shouldPersistSettingsMigrations(rawValue),
-    };
+    return result.data;
   } catch (err) {
     if (
       err &&
@@ -198,18 +154,24 @@ async function readSettingsWithMetaAt(settingsFile: string): Promise<ReadSetting
       (err as { code?: string }).code === "ENOENT"
     ) {
       debugLog("settings file missing, using defaults");
-      return {
-        settings: defaultSettings(),
-        needsMigrationPersist: false,
-      };
+      return defaultSettings();
     }
 
     // 文件解析失败等异常兜底返回默认值
     log("read failed, returning defaults. error:", err);
-    return {
-      settings: defaultSettings(),
-      needsMigrationPersist: false,
-    };
+    return defaultSettings();
+  }
+}
+
+async function readSettingsFileObject(filePath: string): Promise<Record<string, unknown>> {
+  try {
+    const raw = JSON.parse(await readFile(filePath, "utf8")) as unknown;
+    return raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
   }
 }
 
@@ -218,7 +180,6 @@ async function writeSettingsAt(
   settings: AppSettings,
   shouldCommit: () => boolean = () => true,
   enterCommitPhase: () => void = () => undefined,
-  commitAccountSelection = false,
   migration?: { selectionId?: string; runRename?: AtomicWriteTextOptions["runRename"] },
 ): Promise<void> {
   const settingsDir = dirname(settingsFile);
@@ -227,12 +188,10 @@ async function writeSettingsAt(
   await mkdir(settingsDir, { recursive: true });
   if (!shouldCommit()) return;
   maybeThrowInjectedFsFault({ operation: "writeFile", path: settingsFile });
-  const raw = await readLegacyAccountConnectionSettingsFile(settingsFile);
-  const rollbackFields = retainLegacyAccountConnectionFields(raw);
+  const raw = await readSettingsFileObject(settingsFile);
   // 界面语言统一经 toPersistedSettingsLocaleFields 落盘：旧字段 locale/localePreference 只写中英，
   // 真实选择写 uiLocale/uiLocalePreference，避免旧版本读到 ja-JP 等新值时重置整份设置。
   const persisted = {
-    ...rollbackFields,
     ...settings,
     ...toPersistedSettingsLocaleFields(settings),
     // 这是仅供 bootstrap 核验的提交代数，不进入 AppSettings 或 RPC。普通写入不能丢失它，
@@ -243,11 +202,6 @@ async function writeSettingsAt(
         ? raw.dataDirectorySelectionId
         : undefined,
   };
-  // 旧 Team 尚待 OAuth 补组织时，schema 的默认 {} 不是用户的新选择。
-  // 普通偏好保存必须保留新字段缺席；只有迁移提交或用户显式选连接才结束旧导入。
-  if (!commitAccountSelection && readIncompleteLegacyTeamConnections(raw).length > 0) {
-    delete persisted.providerFamilyConnectionSelections;
-  }
   await atomicWriteText(settingsFile, JSON.stringify(persisted, null, 2), {
     useFileLock: false,
     runRename: migration?.runRename,
@@ -285,9 +239,6 @@ export function createSettingServiceWithMigrations(dependencies: SettingServiceD
     newDir: string | undefined,
     confirmCorruptTarget?: () => Promise<boolean>,
   ) => Promise<void>;
-  prepareLegacyAccountConnections: (
-    resolveOrganization: (connection: LegacyTeamConnection) => Promise<string | null>,
-  ) => Promise<readonly ProviderFamilyDomain[]>;
 } {
   // 原因：每次 IO 动态读 HOME 会让旧异步投影写进后来实例的目录。
   // 在实例创建时取值，既支持测试/Host 注入，也让读取、文件锁与替换始终同源。
@@ -306,15 +257,12 @@ export function createSettingServiceWithMigrations(dependencies: SettingServiceD
   };
   const getSettingsFile = () => settingsFile;
   const getSettingsDir = () => dirname(settingsFile);
-  const readSettingsWithMeta = () => readSettingsWithMetaAt(settingsFile);
-  const readSettings = async () => (await readSettingsWithMeta()).settings;
+  const readSettings = () => readSettingsAt(settingsFile);
   const writeSettings = (
     settings: AppSettings,
     shouldCommit?: () => boolean,
     enterCommitPhase?: () => void,
-    commitAccountSelection?: boolean,
-  ) =>
-    writeSettingsAt(settingsFile, settings, shouldCommit, enterCommitPhase, commitAccountSelection);
+  ) => writeSettingsAt(settingsFile, settings, shouldCommit, enterCommitPhase);
   let updateQueue = Promise.resolve();
   let writeQueueGeneration = 0;
   let workspaceProjection:
@@ -390,7 +338,6 @@ export function createSettingServiceWithMigrations(dependencies: SettingServiceD
                 await projectSettings(merged),
                 shouldCommit,
                 enterCommitPhase,
-                false,
                 { selectionId, runRename },
               );
             },
@@ -431,31 +378,7 @@ export function createSettingServiceWithMigrations(dependencies: SettingServiceD
       // 设置切换后可能立即创建或冷恢复 Session；读取若越过已入队写入，
       // runtime 会固定旧开关值。先等待现有写队列，保证启动偏好读取到已提交的选择。
       await updateQueue;
-      const result = await readSettingsWithMeta();
-      const projected = await projectSettings(result.settings);
-      if (
-        !result.needsMigrationPersist &&
-        JSON.stringify(projected) === JSON.stringify(result.settings)
-      ) {
-        return projected;
-      }
-
-      await enqueueSettingsWrite(async (shouldCommit, enterCommitPhase) => {
-        const latest = await readSettingsWithMeta();
-        const projected = await projectSettings(latest.settings);
-        if (
-          !latest.needsMigrationPersist &&
-          JSON.stringify(projected) === JSON.stringify(latest.settings)
-        ) {
-          return;
-        }
-
-        // 初始化原因：旧版设置可能已把无法区分来源的默认值落盘；升级后按 schema 统一迁移一次。
-        // 迁移写盘必须进入 updateQueue，并在队列内重读最新文件，避免覆盖并发保存的其他设置。
-        await writeSettings(projected, shouldCommit, enterCommitPhase);
-      });
-
-      return readSettings();
+      return projectSettings(await readSettings());
     },
 
     async update(patch: Partial<AppSettings>, expectedAccountSettings): Promise<void> {
@@ -509,12 +432,7 @@ export function createSettingServiceWithMigrations(dependencies: SettingServiceD
           merged.recentProjects = [...new Set(merged.recentProjects)].slice(0, MAX_RECENT_PROJECTS);
         }
 
-        await writeSettings(
-          await projectSettings(merged),
-          shouldCommit,
-          enterCommitPhase,
-          Object.hasOwn(patch, "providerFamilyConnectionSelections"),
-        );
+        await writeSettings(await projectSettings(merged), shouldCommit, enterCommitPhase);
       };
 
       await enqueueSettingsWrite(runUpdate);
@@ -573,77 +491,12 @@ export function createSettingServiceWithMigrations(dependencies: SettingServiceD
     },
   };
 
-  let inFlight: Promise<readonly ProviderFamilyDomain[]> | null = null;
-  let migrationComplete = false;
   return {
     service,
     migrateDesktopDataBaseDir: migrateDataBaseDir,
     setWorkspaceProjection(reader) {
       if (workspaceProjection) throw new Error("settings.workspace-projection-already-bound");
       workspaceProjection = reader;
-    },
-    prepareLegacyAccountConnections(resolveOrganization) {
-      // 已完成导入后不让每次请求鉴权重复读迁移文件。恢复旧备份需要重启 Host。
-      if (migrationComplete) return Promise.resolve([]);
-      if (inFlight) return inFlight;
-      const run = async (): Promise<readonly ProviderFamilyDomain[]> => {
-        await service.get();
-        const original = await readLegacyAccountConnectionSettingsFile(getSettingsFile());
-        const incomplete = readIncompleteLegacyTeamConnections(original);
-        if (incomplete.length === 0) return [];
-        // 网络在写队列外：代理设置读取及用户操作均可继续，不形成 get -> HTTP -> get 循环。
-        const resolved = await Promise.all(
-          incomplete.map(async (connection) => ({
-            ...connection,
-            organizationId: await resolveOrganization(connection).catch(() => null),
-          })),
-        );
-        await enqueueSettingsWrite(async (shouldCommit, enterCommitPhase) => {
-          const latest = await readLegacyAccountConnectionSettingsFile(getSettingsFile());
-          // 只核对迁移输入，不因普通语言/窗口设置变化丢失合法结果，也不覆盖用户新账号意图。
-          if (
-            Object.hasOwn(latest, "providerFamilyConnectionSelections") ||
-            latest.providerFamilyDomain !== original.providerFamilyDomain ||
-            JSON.stringify(retainLegacyAccountConnectionFields(latest)) !==
-              JSON.stringify(retainLegacyAccountConnectionFields(original))
-          )
-            return;
-          if (resolved.some((entry) => !entry.organizationId?.trim())) return;
-          const migrated = appSettingsSchema.parse(migrateLegacyAccountConnectionSettings(latest));
-          const selections: ProviderFamilyConnectionSelectionSettings = {
-            ...migrated.providerFamilyConnectionSelections,
-          };
-          for (const { family, productId, projectId, organizationId } of resolved) {
-            selections[family] = {
-              kind: "team-coding-plan",
-              productId,
-              projectId,
-              organizationId: organizationId!.trim(),
-            };
-          }
-          await writeSettings(
-            await projectSettings({ ...migrated, providerFamilyConnectionSelections: selections }),
-            shouldCommit,
-            enterCommitPhase,
-            true,
-          );
-        });
-        return readIncompleteLegacyTeamConnections(
-          await readLegacyAccountConnectionSettingsFile(getSettingsFile()),
-        ).map((entry) => entry.family);
-      };
-      const pending = run();
-      inFlight = pending;
-      void pending.then(
-        (unresolved) => {
-          migrationComplete = unresolved.length === 0;
-          if (inFlight === pending) inFlight = null;
-        },
-        () => {
-          if (inFlight === pending) inFlight = null;
-        },
-      );
-      return pending;
     },
   };
 }

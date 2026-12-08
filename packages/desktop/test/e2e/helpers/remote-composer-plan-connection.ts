@@ -151,7 +151,6 @@ export async function seedSignedInIndividualPlan(caseMarker: string) {
   await writeJsonPatch(SETTINGS_FILE, {
     providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
     providerFamilyDomain: "bigmodel",
-    providerFamilyDomainMigrated: true,
     lastWorkspaceSession: [
       { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },
     ],

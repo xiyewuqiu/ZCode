@@ -14,7 +14,6 @@ import {
   type SourceServerWorkspaceHistoryEntry,
   type SSHProfileTarget,
   type WSLProfileTarget,
-  type RemoteWorkspaceSessionEntry,
   type RemoteTarget,
   type SourceServerDeclaredWorkspaceWire,
 } from "@zcode/shared";
@@ -93,36 +92,6 @@ export interface SourceServerReconnectCandidate {
   target: Exclude<RemoteTarget, { kind: "server" }>;
 }
 
-type LegacySourceWorkspaceEntry = RemoteWorkspaceSessionEntry & {
-  target: Exclude<RemoteWorkspaceSessionEntry["target"], { kind: "server" }>;
-};
-
-function routeKey(
-  entry: Extract<NonNullable<AppSettings["lastWorkspaceSession"]>[number], { kind: "remote" }>,
-): string | null {
-  const target = entry.target;
-  switch (target.kind) {
-    case "ssh":
-      return [
-        "ssh",
-        target.host.trim().toLowerCase(),
-        String(target.port ?? 22),
-        target.username.trim(),
-        target.privateKeyPath?.trim() ?? "",
-      ].join("\u0000");
-    case "wsl":
-      return [
-        "wsl",
-        target.distro?.trim().toLowerCase() ?? "default",
-        target.user?.trim().toLowerCase() ?? "",
-      ].join("\u0000");
-    case "docker":
-      return ["docker", target.container.trim()].join("\u0000");
-    case "server":
-      return null;
-  }
-}
-
 function profileTargetIdentityKey(
   target: SSHProfileTarget | WSLProfileTarget | DockerProfileTarget,
 ): string {
@@ -154,7 +123,6 @@ function newCredentialKey(profileId: string, kind: "password" | "private-key-pas
 export class SourceServerDirectory {
   private readonly createProfileId: () => string;
   private readonly now: () => number;
-  private initializePromise: Promise<void> | null = null;
   private writeChain = Promise.resolve();
   private readonly changeEmitter = new Emitter<void>();
   /** 当前 enqueue 操作内是否发生过成功的持久化写入；enqueue 串行执行，实例字段无并发窗口。 */
@@ -179,26 +147,8 @@ export class SourceServerDirectory {
   public readonly onDidChange: Event<void> = this.changeEmitter.event;
 
   public async initialize(): Promise<void> {
-    if (!this.initializePromise) {
-      const flight = this.enqueue(async () => {
-        let settings = await this.options.settingService.get();
-        if (settings.sourceServerDirectoryMigrationVersion !== 1) {
-          await this.migrateLegacyRemoteEntries(settings);
-          settings = await this.options.settingService.get();
-        }
-        await this.repairDanglingProfileCredentials(settings);
-      });
-      this.initializePromise = flight;
-    }
-    const flight = this.initializePromise;
-    try {
-      await flight;
-    } catch (error) {
-      // Bug 原因：失败 flight 若永久缓存，临时 settings/credential IO 故障会让本 Host
-      // 生命周期内所有 Source Server 操作持续复用同一个 rejected promise。
-      if (this.initializePromise === flight) this.initializePromise = null;
-      throw error;
-    }
+    // 只读一次设置完成既有目录的可用性检查；新装不会有旧 lastWorkspaceSession 迁移。
+    await this.options.settingService.get();
   }
 
   public async snapshot(): Promise<SourceServerDirectorySnapshot> {
@@ -1068,220 +1018,6 @@ export class SourceServerDirectory {
     }
   }
 
-  private async migrateLegacyRemoteEntries(settings: AppSettings): Promise<void> {
-    const previousCredentials = new Map<string, string | null>();
-    try {
-      await this.persistLegacyRemoteEntries(settings, previousCredentials);
-    } catch (error) {
-      // Bug 原因：legacy 迁移先落新 Profile 凭据、最后提交 Directory settings；settings
-      // 写入失败后重试会生成新 profileId，旧 key 因无人引用而永久残留。迁移失败必须在
-      // 返回前恢复本轮所有凭据写入，保留 legacy key 供下一次初始化重新迁移。
-      await this.restoreCredentials(previousCredentials);
-      throw error;
-    }
-  }
-
-  private async persistLegacyRemoteEntries(
-    settings: AppSettings,
-    previousCredentials: Map<string, string | null>,
-  ): Promise<void> {
-    const remoteEntries = (settings.lastWorkspaceSession ?? [])
-      .filter((entry) => entry.kind === "remote" && entry.target.kind !== "server")
-      .map((entry) => entry as LegacySourceWorkspaceEntry);
-    const groups = new Map<string, typeof remoteEntries>();
-    for (const entry of remoteEntries) {
-      const key = routeKey(entry);
-      if (!key) continue;
-      const values = groups.get(key) ?? [];
-      values.push(entry);
-      groups.set(key, values);
-    }
-
-    const profiles: ConnectionProfile[] = [];
-    const workspaceHistory: SourceServerWorkspaceHistoryEntry[] = [];
-    const shouldMigrateProfiles = !settings.connectionProfiles?.length;
-    for (const entries of groups.values()) {
-      const ordered = [...entries].sort((left, right) => right.lastOpenedAt - left.lastOpenedAt);
-      const latest = ordered[0]!;
-      const profileId = this.createProfileId();
-      // 既有 Profile 会作为本次 settings patch 的权威值保留；为随后被丢弃的临时 Profile
-      // 复制凭据会在成功迁移时也制造 orphan key，因此只有真正进入提交集的 Profile 才落 secret。
-      const target = shouldMigrateProfiles
-        ? await this.migrateProfileTarget(
-            profileId,
-            latest.target,
-            previousCredentials,
-            ordered.map((entry) => entry.target),
-          )
-        : this.profileTargetFromRemote(latest.target);
-      const transport = target.kind;
-      profiles.push({
-        profileId,
-        transport,
-        target,
-        displayName:
-          target.kind === "ssh"
-            ? (target.sshConfigAlias ?? target.host)
-            : target.kind === "wsl"
-              ? (target.distro ?? "WSL")
-              : target.container,
-        createdAt: Math.min(...entries.map((entry) => entry.lastOpenedAt)),
-        lastConnectedAt:
-          latest.lastConnectionStatus === "connected" ? latest.lastOpenedAt : undefined,
-        lastConnectError: latest.lastConnectionError,
-      } as ConnectionProfile);
-      for (const entry of entries) {
-        workspaceHistory.push({
-          workspacePath: entry.workspacePath,
-          ...(entry.workspaceIdentity ? { legacyWorkspaceIdentity: entry.workspaceIdentity } : {}),
-          profileId,
-          lastOpenedAt: entry.lastOpenedAt,
-        });
-      }
-    }
-
-    await this.persistSettings({
-      sourceServers: settings.sourceServers ?? [],
-      connectionProfiles: settings.connectionProfiles?.length
-        ? settings.connectionProfiles
-        : profiles,
-      sourceServerWorkspaceHistory: settings.sourceServerWorkspaceHistory?.length
-        ? settings.sourceServerWorkspaceHistory
-        : workspaceHistory.sort((left, right) => left.lastOpenedAt - right.lastOpenedAt),
-      sourceServerDirectoryMigrationVersion: 1,
-    });
-  }
-
-  private async repairDanglingProfileCredentials(settings: AppSettings): Promise<void> {
-    // Bug 原因：旧 Desktop 写回 settings 会剥离 Source Directory，新版再次迁移时可能已把
-    // 空 legacy key 变成 canonical Profile ref。migrationVersion=1 也必须按精确 route 幂等
-    // 审计并恢复真实 value；禁止根据 alias/hostname 猜测其它连接的 secret。
-    const legacyEntriesByRoute = new Map<string, LegacySourceWorkspaceEntry[]>();
-    for (const entry of settings.lastWorkspaceSession ?? []) {
-      if (entry.kind !== "remote" || entry.target.kind === "server") continue;
-      const key = routeKey(entry);
-      if (!key) continue;
-      const entries = legacyEntriesByRoute.get(key) ?? [];
-      entries.push(entry as LegacySourceWorkspaceEntry);
-      legacyEntriesByRoute.set(key, entries);
-    }
-    for (const entries of legacyEntriesByRoute.values()) {
-      entries.sort((left, right) => right.lastOpenedAt - left.lastOpenedAt);
-    }
-
-    for (const profile of settings.connectionProfiles ?? []) {
-      if (!isActiveProfile(profile) || profile.target.kind !== "ssh") continue;
-      const entries = legacyEntriesByRoute.get(
-        [
-          "ssh",
-          profile.target.host.trim().toLowerCase(),
-          String(profile.target.port ?? 22),
-          profile.target.username.trim(),
-          profile.target.privateKeyPath?.trim() ?? "",
-        ].join("\u0000"),
-      );
-      if (!entries?.length) continue;
-
-      const passwordCredentialKey = profile.target.passwordCredentialKey;
-      if (
-        passwordCredentialKey &&
-        (await this.loadUsableCredential(passwordCredentialKey)) === null
-      ) {
-        await this.copyFirstAvailableCredential(
-          entries.flatMap((entry) =>
-            entry.target.kind === "ssh" && entry.target.passwordCredentialKey
-              ? [entry.target.passwordCredentialKey]
-              : [],
-          ),
-          passwordCredentialKey,
-        );
-      }
-
-      const privateKeyPassphraseCredentialKey =
-        profile.target.privateKeyPath && profile.target.privateKeyPassphraseCredentialKey;
-      if (
-        privateKeyPassphraseCredentialKey &&
-        (await this.loadUsableCredential(privateKeyPassphraseCredentialKey)) === null
-      ) {
-        await this.copyFirstAvailableCredential(
-          entries.flatMap((entry) =>
-            entry.target.kind === "ssh" &&
-            entry.target.privateKeyPath &&
-            entry.target.privateKeyPassphraseCredentialKey
-              ? [entry.target.privateKeyPassphraseCredentialKey]
-              : [],
-          ),
-          privateKeyPassphraseCredentialKey,
-        );
-      }
-    }
-  }
-
-  private async migrateProfileTarget(
-    profileId: string,
-    target: LegacySourceWorkspaceEntry["target"],
-    previousCredentials: Map<string, string | null>,
-    credentialSources: readonly LegacySourceWorkspaceEntry["target"][] = [target],
-  ): Promise<SSHProfileTarget | WSLProfileTarget | DockerProfileTarget> {
-    if (target.kind === "ssh") {
-      const nextPasswordCredentialKey = newCredentialKey(profileId, "password");
-      const nextPrivateKeyPassphraseCredentialKey = newCredentialKey(
-        profileId,
-        "private-key-passphrase",
-      );
-      const passwordCopied = await this.copyFirstAvailableCredential(
-        credentialSources.flatMap((candidate) =>
-          candidate.kind === "ssh" && candidate.passwordCredentialKey
-            ? [candidate.passwordCredentialKey]
-            : [],
-        ),
-        nextPasswordCredentialKey,
-        previousCredentials,
-      );
-      // 两类凭据必须顺序等待：并行 Promise 提前 reject 时，另一条迟到 save 可能越过
-      // migration rollback 再落盘，重新制造无人引用的 key。
-      const privateKeyPassphraseCopied = target.privateKeyPath
-        ? await this.copyFirstAvailableCredential(
-            credentialSources.flatMap((candidate) =>
-              candidate.kind === "ssh" &&
-              candidate.privateKeyPath &&
-              candidate.privateKeyPassphraseCredentialKey
-                ? [candidate.privateKeyPassphraseCredentialKey]
-                : [],
-            ),
-            nextPrivateKeyPassphraseCredentialKey,
-            previousCredentials,
-          )
-        : false;
-      // Bug 原因：旧 snapshot 可能在密码认证时仍携带私钥口令 ref。
-      // 口令只有在 privateKeyPath 存在时才属于当前认证方式，否则迁移后会平白阻断完整密码。
-      // 实际私钥认证的 ref 仍保留：若对应值缺失，它必须继续触发交互凭据，不能静默降级。
-      return {
-        kind: "ssh",
-        host: target.host.trim().toLowerCase(),
-        port: target.port ?? 22,
-        username: target.username.trim(),
-        ...(target.sshConfigAlias ? { sshConfigAlias: target.sshConfigAlias } : {}),
-        ...(target.privateKeyPath ? { privateKeyPath: target.privateKeyPath } : {}),
-        ...(target.assetInstallMode ? { assetInstallMode: target.assetInstallMode } : {}),
-        ...(passwordCopied ? { passwordCredentialKey: nextPasswordCredentialKey } : {}),
-        ...(privateKeyPassphraseCopied
-          ? {
-              privateKeyPassphraseCredentialKey: nextPrivateKeyPassphraseCredentialKey,
-            }
-          : {}),
-      };
-    }
-    if (target.kind === "wsl") {
-      return {
-        kind: "wsl",
-        ...(target.distro ? { distro: target.distro.trim() } : {}),
-        ...(target.user ? { user: target.user.trim() } : {}),
-      };
-    }
-    return { kind: "docker", container: target.container.trim() };
-  }
-
   private profileTargetFromRemote(
     target: Exclude<RemoteTarget, { kind: "server" }>,
   ): SSHProfileTarget | WSLProfileTarget | DockerProfileTarget {
@@ -1325,25 +1061,6 @@ export class SourceServerDirectory {
       );
       return null;
     }
-  }
-
-  private async copyFirstAvailableCredential(
-    sourceKeys: readonly string[],
-    destinationKey: string,
-    previousCredentials?: Map<string, string | null>,
-  ): Promise<boolean> {
-    for (const sourceKey of sourceKeys) {
-      const value = await this.loadUsableCredential(sourceKey);
-      if (value === null) continue;
-      // Bug 原因：旧迁移只看最新 workspace 的 key，源值为空时仍生成新的 Profile ref。
-      // 同 route 按 lastOpenedAt 顺序寻找首个真实值，且只有复制成功才允许调用方写引用。
-      if (previousCredentials && !previousCredentials.has(destinationKey)) {
-        previousCredentials.set(destinationKey, await this.loadUsableCredential(destinationKey));
-      }
-      await this.options.credentialService.save(destinationKey, value);
-      return true;
-    }
-    return false;
   }
 
   private async persistProfileCredentials(

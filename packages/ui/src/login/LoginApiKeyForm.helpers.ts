@@ -37,12 +37,11 @@ export function buildLoginApiKeySkipSettings(
   now: number,
 ): Pick<
   AppSettings,
-  "providerFamilyDomain" | "providerFamilyDomainUpdatedAt" | "providerFamilyDomainMigrated"
+  "providerFamilyDomain" | "providerFamilyDomainUpdatedAt"
 > {
   return {
     providerFamilyDomain: resolveLoginApiKeyProviderFamilyDomain(choice),
     providerFamilyDomainUpdatedAt: now,
-    providerFamilyDomainMigrated: true,
   };
 }
 

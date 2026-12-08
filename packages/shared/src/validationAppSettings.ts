@@ -1,4 +1,4 @@
-/* oxlint-disable eslint(max-lines) -- AppSettings schema 聚合历史迁移、默认值和 patch 校验，拆分会削弱设置迁移的单一入口。 */
+/* oxlint-disable eslint(max-lines) -- AppSettings schema 聚合默认值和 patch 校验，拆分会让完整 schema 与 patch 形状漂移。 */
 import { z } from "zod";
 import {
   appToolSearchModeSchema,
@@ -168,9 +168,6 @@ const remoteConversationWorkspaceRecordSchema = z
   })
   .strict();
 
-const webRemoteControlExternalRelayDeviceSchema = z.object({
-  deviceSid: nonEmptyStringSchema,
-});
 const webRemoteControlLastEnabledContextSchema = z.object({
   workspacePath: nonEmptyStringSchema,
   workspaceIdentity: nonEmptyStringSchema.optional(),
@@ -246,62 +243,6 @@ function sanitizeEmbeddedBrowserViewportPreference(value: unknown): unknown {
   return next;
 }
 
-function migrateRemoteBoundaryIntroAcknowledgement(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  const raw = value as Record<string, unknown>;
-  if (raw.remoteBoundaryOnboardingVersion !== 3) return value;
-  // 原因：旧客户端只接受 2，写 3 会让整份设置回退默认值。迁移已确认的 3 到新字段，
-  // 同时恢复旧字段合同；不能仅收窄 schema，否则修复版读取存量 3 也会丢设置。
-  return {
-    ...raw,
-    remoteBoundaryOnboardingVersion: 2,
-    remoteBoundaryIntroAcknowledgedVersion: 1,
-  };
-}
-
-function migrateTaskAutoArchiveReset(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-  const raw = value as Record<string, unknown>;
-  if (raw.taskAutoArchiveResetVersion === 1) return value;
-  // 旧版开关开启后可能未执行；修复后直接沿用会在启动时突然归档历史会话。
-  // 首次读取统一关闭并持久化标记，用户重新开启后不再重置。
-  return { ...raw, taskAutoArchiveEnabled: false, taskAutoArchiveResetVersion: 1 };
-}
-
-function migrateCloseToTrayOnWindowsDefault(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value;
-  }
-  const raw = value as Record<string, unknown>;
-  if (raw.closeToTrayOnWindowsMigrationInitialized === true) {
-    return value;
-  }
-  return {
-    ...raw,
-    // 初始化原因：旧版会把默认 false 和用户手动关闭都保存成同一个值，无法可靠区分。
-    // 本版本统一开启一次；写入迁移标记后，后续再按用户明确选择保留 true/false。
-    closeToTrayOnWindows: true,
-    closeToTrayOnWindowsMigrationInitialized: true,
-  };
-}
-
-function migrateMessageStreamShowReasoningDefault(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value;
-  }
-  const raw = value as Record<string, unknown>;
-  if (raw.messageStreamShowReasoningMigrationInitialized === true) {
-    return value;
-  }
-  return {
-    ...raw,
-    // 初始化原因：旧版会把默认 false 和用户手动关闭都保存成同一个值，无法可靠区分。
-    // 本版本统一开启一次；写入迁移标记后，后续再按用户明确选择保留 true/false。
-    messageStreamShowReasoning: true,
-    messageStreamShowReasoningMigrationInitialized: true,
-  };
-}
-
 /**
  * setting.json 的 uiLocale / uiLocalePreference（真实界面语言）合并回内存字段 locale / localePreference。
  * 落盘时旧字段只存中英以兼容旧版本 schema，见 locale.ts「setting.json 界面语言存储格式」。
@@ -321,217 +262,6 @@ function applyPersistedUiLocaleFields(value: unknown): unknown {
   if (locale !== undefined) merged.locale = locale;
   if (localePreference !== undefined) merged.localePreference = localePreference;
   return merged;
-}
-
-function migrateLegacyLocalePreference(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value;
-  }
-
-  const raw = value as Record<string, unknown>;
-  if ("localePreference" in raw || !("locale" in raw)) {
-    return value;
-  }
-
-  const parsedLocale = localeSchema.safeParse(raw.locale);
-  if (!parsedLocale.success) {
-    return value;
-  }
-
-  return {
-    ...raw,
-    // 旧 setting.json 只有 locale，无法区分“用户显式选择 zh-CN”和“默认值 zh-CN”。
-    // 对已经落盘的旧配置保留原 locale 作为显式偏好，避免升级后误切到 system。
-    localePreference: parsedLocale.data,
-  };
-}
-
-const legacyRemoteWorkspaceHistoryEntrySchema = z.object({
-  id: nonEmptyStringSchema,
-  workspacePath: nonEmptyStringSchema,
-  localWorkspacePath: nonEmptyStringSchema.optional(),
-  workspaceIdentity: nonEmptyStringSchema.optional(),
-  target: remoteWorkspaceTargetSchema,
-  lastOpenedAt: z.number().int().nonnegative(),
-  lastConnectionStatus: z.enum(["connected", "failed"]),
-  lastConnectionError: z.string().optional(),
-});
-
-function migrateLegacyBuiltinAgentCliProviders(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value;
-  }
-
-  const raw = value as {
-    enabledBuiltinAgentCliProviders?: unknown;
-  };
-
-  // Bugfix: 单 ZCode Agent 迁移后，旧 setting.json 可能还保存已移除的第三方 CLI provider
-  // 的启用状态。若这些值继续进入 UI / bot 的 provider 选项，会和 server 侧唯一 glm 状态打架。
-  // 这里在 schema 入口统一归一到 ZCode Agent，让核心 provider 状态只有一个事实源。
-  return {
-    ...raw,
-    enabledBuiltinAgentCliProviders: [...ZCODE_ENABLED_AGENT_PROVIDERS],
-  };
-}
-
-function stripHistoricalRemoteResourcePackages(target: unknown): unknown {
-  if (!target || typeof target !== "object" || Array.isArray(target)) {
-    return target;
-  }
-
-  const rawTarget = target as Record<string, unknown>;
-  if (rawTarget.kind !== "ssh" || !("resourcePackages" in rawTarget)) {
-    return target;
-  }
-
-  const { resourcePackages: _resourcePackages, ...nextTarget } = rawTarget;
-  // SSH 部署固定使用完整 active 资源集；旧 setting.json 里的 resourcePackages 是历史裁剪，
-  // 在配置入口清掉，避免后续重连或 tab 恢复继续读取。
-  return nextTarget;
-}
-
-function migrateLegacyWorkspaceSession(value: unknown): unknown {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value;
-  }
-
-  const raw = value as {
-    lastOpenTabs?: unknown;
-    lastWorkspaceSession?: unknown;
-    remoteWorkspaceHistory?: unknown;
-  };
-  const migrated = { ...raw } as Record<string, unknown>;
-  const lastWorkspaceSession = Array.isArray(raw.lastWorkspaceSession)
-    ? raw.lastWorkspaceSession
-    : [];
-
-  const hasLegacyRemoteEntries = lastWorkspaceSession.some((entry) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      return false;
-    }
-    return "historyId" in (entry as Record<string, unknown>);
-  });
-
-  const legacyRemoteHistory = Array.isArray(raw.remoteWorkspaceHistory)
-    ? raw.remoteWorkspaceHistory
-    : [];
-  const legacyRemoteHistoryById = new Map(
-    legacyRemoteHistory.flatMap((entry) => {
-      const sanitizedEntry =
-        entry && typeof entry === "object" && !Array.isArray(entry)
-          ? {
-              ...(entry as Record<string, unknown>),
-              // 更老的 remoteWorkspaceHistory 可能保存了已退役资源包 ID。
-              // 先剥离历史选择再走 schema，避免迁移阶段误删整条远程历史。
-              target: stripHistoricalRemoteResourcePackages(
-                (entry as Record<string, unknown>).target,
-              ),
-            }
-          : entry;
-      const parsed = legacyRemoteWorkspaceHistoryEntrySchema.safeParse(sanitizedEntry);
-      return parsed.success ? [[parsed.data.id, parsed.data] as const] : [];
-    }),
-  );
-
-  const migratedWorkspaceSessionEntries: Record<string, unknown>[] =
-    lastWorkspaceSession.length > 0
-      ? lastWorkspaceSession.flatMap((entry): Record<string, unknown>[] => {
-          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-            return [];
-          }
-
-          const rawEntry = entry as Record<string, unknown>;
-          if (rawEntry.kind === "local" && typeof rawEntry.workspacePath === "string") {
-            return [
-              {
-                kind: "local",
-                workspacePath: rawEntry.workspacePath,
-                workspacePurpose:
-                  rawEntry.workspacePurpose === "conversation" ? "conversation" : "project",
-              },
-            ];
-          }
-
-          if (rawEntry.kind === "remote") {
-            if (typeof rawEntry.workspacePath === "string" && rawEntry.target) {
-              return [
-                {
-                  ...rawEntry,
-                  target: stripHistoricalRemoteResourcePackages(rawEntry.target),
-                },
-              ];
-            }
-
-            if (typeof rawEntry.historyId === "string") {
-              const legacyRemoteEntry = legacyRemoteHistoryById.get(rawEntry.historyId);
-              return legacyRemoteEntry
-                ? [
-                    {
-                      kind: "remote",
-                      workspacePath: legacyRemoteEntry.workspacePath,
-                      ...(legacyRemoteEntry.localWorkspacePath
-                        ? { localWorkspacePath: legacyRemoteEntry.localWorkspacePath }
-                        : {}),
-                      ...(legacyRemoteEntry.workspaceIdentity
-                        ? { workspaceIdentity: legacyRemoteEntry.workspaceIdentity }
-                        : {}),
-                      target: stripHistoricalRemoteResourcePackages(legacyRemoteEntry.target),
-                      lastOpenedAt: legacyRemoteEntry.lastOpenedAt,
-                      lastConnectionStatus: legacyRemoteEntry.lastConnectionStatus,
-                      ...(legacyRemoteEntry.lastConnectionError
-                        ? { lastConnectionError: legacyRemoteEntry.lastConnectionError }
-                        : {}),
-                    },
-                  ]
-                : [];
-            }
-          }
-
-          return [];
-        })
-      : [];
-  const migratedLegacyLocalEntries = Array.isArray(raw.lastOpenTabs)
-    ? raw.lastOpenTabs.flatMap((workspacePath) =>
-        typeof workspacePath === "string"
-          ? [
-              {
-                kind: "local" as const,
-                workspacePath,
-                workspacePurpose: "project" as const,
-              },
-            ]
-          : [],
-      )
-    : [];
-  const existingLocalWorkspacePaths = new Set(
-    migratedWorkspaceSessionEntries.flatMap((entry) =>
-      entry.kind === "local" && typeof entry.workspacePath === "string"
-        ? [entry.workspacePath]
-        : [],
-    ),
-  );
-  const nextWorkspaceSession = [
-    ...migratedWorkspaceSessionEntries,
-    ...migratedLegacyLocalEntries.filter(
-      (entry) => !existingLocalWorkspacePaths.has(entry.workspacePath),
-    ),
-  ];
-
-  // 旧 setting.json 把本地会话、远端历史、组合会话拆在三处存，
-  // 一旦只删掉其中一处，启动恢复就会出现“列表还在但恢复不到”或“远端数据残留”的分叉状态。
-  // 这里在 schema 解析阶段统一合并进 lastWorkspaceSession，并主动移除旧字段，
-  // 保证后续所有读写都只围绕单一真相源展开。
-  if (
-    nextWorkspaceSession.length > 0 ||
-    hasLegacyRemoteEntries ||
-    Array.isArray(raw.lastOpenTabs)
-  ) {
-    migrated.lastWorkspaceSession = nextWorkspaceSession;
-  }
-  delete migrated.lastOpenTabs;
-  delete migrated.remoteWorkspaceHistory;
-  return migrated;
 }
 
 const appSettingsObjectSchema = z.object({
@@ -561,12 +291,9 @@ const appSettingsObjectSchema = z.object({
   // default 只对缺省字段生效，显式存过 false 的用户仍保持展示。
   computerUseComposerEntryHidden: z.boolean().default(true),
   taskAutoArchiveEnabled: z.boolean().default(false),
-  taskAutoArchiveResetVersion: z.literal(1).default(1),
   taskAutoArchiveOlderThanDays: z.number().int().positive().max(365).default(30),
-  closeToTrayOnWindows: z.boolean().default(true),
-  closeToTrayOnWindowsMigrationInitialized: z.boolean().default(true),
-  // default(false)：新装与存量用户首次启动都视为未归位，由 main 进程按平台决定是否迁移。
-  closeToTrayLinuxMigrationInitialized: z.boolean().default(false),
+  // 平台默认由 main 按 win32=true / linux=false 决定；这里不写死默认值，避免 Linux 新装被误判为开启。
+  closeToTrayOnWindows: z.boolean().optional(),
   keepAwakeWhileRunning: z.boolean().default(false),
   // 本机 offline push 上报开关（spec：docs/web-remote-control/mobile-event-push.md 6.4）。
   // 必须声明在完整 schema，否则合并后显式 false 会被剥离。
@@ -575,7 +302,6 @@ const appSettingsObjectSchema = z.object({
   desktopWindowSize: desktopWindowSizeSchema.optional(),
   desktopChromiumHardwareAccelerationEnabled: z.boolean().default(true),
   messageStreamShowReasoning: z.boolean().default(true),
-  messageStreamShowReasoningMigrationInitialized: z.boolean().default(true),
   messageStreamShowTodos: z.boolean().default(false),
   zcodeInteractionBehavior: zcodeInteractionBehaviorSchema.default("queue"),
   askUserQuestionAutoResolutionEnabled: z.boolean().default(true),
@@ -589,7 +315,6 @@ const appSettingsObjectSchema = z.object({
   providerFamilyConnectionSelections: providerFamilyConnectionSelectionSettingsSchema.default({}),
   providerFamilyDomain: providerFamilyDomainSchema.optional(),
   providerFamilyDomainUpdatedAt: z.number().int().nonnegative().optional(),
-  providerFamilyDomainMigrated: z.boolean().default(false),
   nativeSearchEnhancementsEnabled: z.boolean().default(true),
   toolSearchMode: appToolSearchModeSchema.default(DEFAULT_APP_TOOL_SEARCH_MODE),
   totalTokensReminderEnabled: z.boolean().default(false),
@@ -610,8 +335,6 @@ const appSettingsObjectSchema = z.object({
   // Bug 原因：该开关过去只声明在 patch schema，SettingService 合并后再走完整 schema 时会把
   // 显式 false 剥离，导致重启后恢复为默认开启。完整 schema 必须拥有这项持久化事实。
   remoteStartupAutoReconnectEnabled: z.boolean().optional(),
-  sourceServerDirectoryMigrationVersion: z.literal(1).optional(),
-  remoteBoundaryOnboardingVersion: z.literal(2).optional(),
   remoteBoundaryIntroAcknowledgedVersion: z.literal(1).optional(),
   lastActiveTabIndex: z.number().int().nonnegative().default(0),
   lastActiveTaskByWorkspace: z.record(z.string(), z.string()).optional(),
@@ -622,30 +345,16 @@ const appSettingsObjectSchema = z.object({
   skippedElectronUpdateVersions: skippedElectronUpdateVersionsSchema,
   settingsSyncFirstRunPromptHandled: z.boolean().optional(),
   webRemoteControlRelayV2Device: webRemoteControlRelayV2DeviceSchema.optional(),
-  webRemoteControlExternalRelayDevice: webRemoteControlExternalRelayDeviceSchema.optional(),
   webRemoteControlLastEnabledContext: webRemoteControlLastEnabledContextSchema.optional(),
   zcodeEndpointOrigin: zcodeEndpointOriginSchema.optional(),
 });
 
+// 个人构建只面向全新安装：读取时仅做当前格式清洗，不再把旧版 setting.json 迁移成新字段。
 export const appSettingsSchema = z.preprocess(
   (value) =>
     sanitizeEmbeddedBrowserViewportPreference(
       sanitizeDesktopWindowSize(
-        migrateMessageStreamShowReasoningDefault(
-          migrateCloseToTrayOnWindowsDefault(
-            migrateLegacyLocalePreference(
-              applyPersistedUiLocaleFields(
-                sanitizeZCodeEndpointOrigin(
-                  migrateLegacyWorkspaceSession(
-                    migrateLegacyBuiltinAgentCliProviders(
-                      migrateRemoteBoundaryIntroAcknowledgement(migrateTaskAutoArchiveReset(value)),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+        applyPersistedUiLocaleFields(sanitizeZCodeEndpointOrigin(value)),
       ),
     ),
   appSettingsObjectSchema,
@@ -674,13 +383,10 @@ export const appSettingsPatchSchema = z.object({
   closeToTrayOnWindows: z.boolean().optional(),
   keepAwakeWhileRunning: z.boolean().optional(),
   mobilePushEnabled: z.boolean().optional(),
-  closeToTrayOnWindowsMigrationInitialized: z.boolean().optional(),
-  closeToTrayLinuxMigrationInitialized: z.boolean().optional(),
   desktopZoomLevel: desktopZoomLevelSchema.optional(),
   desktopWindowSize: desktopWindowSizeSchema.optional(),
   desktopChromiumHardwareAccelerationEnabled: z.boolean().optional(),
   messageStreamShowReasoning: z.boolean().optional(),
-  messageStreamShowReasoningMigrationInitialized: z.boolean().optional(),
   messageStreamShowTodos: z.boolean().optional(),
   zcodeInteractionBehavior: zcodeInteractionBehaviorSchema.optional(),
   askUserQuestionAutoResolutionEnabled: z.boolean().optional(),
@@ -693,7 +399,6 @@ export const appSettingsPatchSchema = z.object({
   providerFamilyConnectionSelections: providerFamilyConnectionSelectionSettingsSchema.optional(),
   providerFamilyDomain: z.union([providerFamilyDomainSchema, z.literal("")]).optional(),
   providerFamilyDomainUpdatedAt: z.number().int().nonnegative().optional(),
-  providerFamilyDomainMigrated: z.boolean().optional(),
   nativeSearchEnhancementsEnabled: z.boolean().optional(),
   toolSearchMode: appToolSearchModeSchema.optional(),
   totalTokensReminderEnabled: z.boolean().optional(),
@@ -728,8 +433,6 @@ export const appSettingsPatchSchema = z.object({
   connectionProfiles: z.array(connectionProfileSchema).optional(),
   sourceServerWorkspaceHistory: z.array(sourceServerWorkspaceHistoryEntrySchema).optional(),
   remoteStartupAutoReconnectEnabled: z.boolean().optional(),
-  sourceServerDirectoryMigrationVersion: z.literal(1).optional(),
-  remoteBoundaryOnboardingVersion: z.literal(2).optional(),
   remoteBoundaryIntroAcknowledgedVersion: z.literal(1).optional(),
   lastActiveTabIndex: z.number().int().nonnegative().optional(),
   lastActiveTaskByWorkspace: z.record(z.string(), z.string()).optional(),
@@ -742,7 +445,6 @@ export const appSettingsPatchSchema = z.object({
     .optional(),
   settingsSyncFirstRunPromptHandled: z.boolean().optional(),
   webRemoteControlRelayV2Device: webRemoteControlRelayV2DeviceSchema.optional(),
-  webRemoteControlExternalRelayDevice: webRemoteControlExternalRelayDeviceSchema.optional(),
   webRemoteControlLastEnabledContext: webRemoteControlLastEnabledContextSchema.optional(),
   zcodeEndpointOrigin: zcodeEndpointOriginSchema.optional(),
 });

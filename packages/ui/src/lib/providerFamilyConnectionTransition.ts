@@ -26,7 +26,6 @@ export async function persistProviderFamilyConnection<T>({
     {
       providerFamilyDomain: family,
       providerFamilyDomainUpdatedAt: updatedAt,
-      providerFamilyDomainMigrated: true,
       providerFamilyConnectionSelections: {
         ...before.providerFamilyConnectionSelections,
         [family]: selection,

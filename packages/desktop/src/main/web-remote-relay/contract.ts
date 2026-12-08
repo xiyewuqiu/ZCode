@@ -7,7 +7,6 @@ export type WebRemoteControlRegisteredDevice = NonNullable<
 export interface WebRemoteControlDeviceStorage {
   load(): Promise<WebRemoteControlRegisteredDevice | undefined>;
   save(device: WebRemoteControlRegisteredDevice): Promise<void>;
-  clearLegacy(): Promise<void>;
 }
 
 export interface WebRemoteControlLogin {

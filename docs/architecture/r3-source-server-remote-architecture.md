@@ -1178,11 +1178,8 @@ Repo 不再独立建表/补列。旧 schema、未完成计划与回退兼容规�
   └─ 旧 identity 保留在历史条目上，用于打开时的远端历史匹配兜底
 ```
 
-- 迁移是纯本地、幂等、schema 解析阶段完成（沿用 `migrateLegacyWorkspaceSession` 的既有模式）；失败不阻塞 App 启动，只影响连接页展示并可重试。Directory 的 rejected initialize flight 必须清空，允许后续显式重试；Window Host 无论迁移结果如何都必须先暴露 local base attachment，禁止让 Source Server 目录故障把本地工作区一起卡死。
-- 同一 target 存在多份凭据（不同 workspace 条目各存一份）时，非敏感 target 元数据取 `lastOpenedAt` 最新条目；密码与私钥口令分别取按 `lastOpenedAt` 降序扫描后第一个“credential value 实际存在”的条目。空源不得遮蔽较旧的有效 sibling。本机无法解密的值（`ZCODE_CREDENTIAL_DECRYPT_FAILED`）按“无可用值”处理：记一条 warn（不含 key 与 value），继续扫描，原记录不删除、不改写；不得因此中断迁移。其他读取错误（凭据文件损坏、IO 失败）仍让本次迁移失败并回滚。
-- 新建 Profile 与迁移使用同一凭据 seam：拥有 plaintext target 的 Host 生成 `profileId` 后，把密码/私钥口令写入 `connection-profile:<profileId>:*` 并在同一持久化操作中写入引用。迁移只有在 value 复制成功后才写新引用；空源继续表达需要交互凭据，禁止制造悬空 key。
-- R4 兼容窗口内，Renderer 为旧 Desktop 投影 stable Source workspace 时，必须把 Profile secret 物化到每个 workspace 独立的 `remote-workspace:<legacyWorkspaceKey>:*` mirror，且先写 secret、后提交 `lastWorkspaceSession` 引用。旧 key 仅用于回退兼容，当前主链仍只消费 Profile credential。
-- `sourceServerDirectoryMigrationVersion=1` 不代表 credential 一定完整；Host initialize 对 active SSH Profile 做幂等审计，仅用相同标准化 route 的 legacy siblings 修复缺失或无法解密的 canonical value，不按 alias/hostname 相似度猜测。
+- 本构建只面向全新安装：不再从旧 `lastWorkspaceSession` 推导 Source Directory，也不再执行 `sourceServerDirectoryMigrationVersion` 迁移或凭据 sibling 审计。Directory 初始化只读取当前设置；连接页数据由用户新建 Profile/真实握手产生。Window Host 无论 Source Server 目录是否可用都必须先暴露 local base attachment，禁止让 Source Server 目录故障把本地工作区一起卡死。
+- 新建 Profile 使用统一凭据 seam：拥有 plaintext target 的 Host 生成 `profileId` 后，把密码/私钥口令写入 `connection-profile:<profileId>:*` 并在同一持久化操作中写入引用；空源继续表达需要交互凭据，禁止制造悬空 key。
 - “无法解密 = 无可用值”是 Host `SourceServerDirectory` 全部凭据读取的统一规则，不只用于迁移与审计（2026-10-21）：静默连接把不可解密的 Profile secret 当作缺失，返回 `credentials-required`；启动重连跳过该 Profile，其他 Profile 照常进入候选；用户补充凭据时直接覆盖该 key；编辑、删除、身份替换的回滚快照把它记为无值，回滚时删除而不恢复本机无法解密的密文。“原记录不删除、不改写”只约束 legacy 来源。Renderer 读取 Profile secret 时遵循同一规则（设备连接流程 `loadConnectionProfileCredentials` 与原项目重连）：解密失败按缺失处理，进入已有的补充凭据交互；其他读取错误照常上抛。
 - `SourceServerRecord` 不在此阶段创建——它只能来自真实握手（`sourceServerId` 未知）；未握手 Profile 在连接页独立展示，首次连接成功后按 `sourceServerId` 归并到 Server 卡片。
 - 控制端本地 `tasks-index.sqlite` 中引用旧 remote identity 的行在对应 Server 首次握手后重写为新 identity，禁止静默丢弃。逐表盘点如下（已实现：`packages/services/src/session/controllerRemoteIdentityMigration.ts`；2026-09-13 自 `docs/archive/remote-r3/r3-controller-remote-row-migration-inventory.md` 并入）。控制端 `tasks-index.sqlite` 只是 Controller 壳层 / 调度记录，不是远端 Session 正文权威；旧 `lastWorkspaceSession` 与旧 credential key 保留只读到 R4。

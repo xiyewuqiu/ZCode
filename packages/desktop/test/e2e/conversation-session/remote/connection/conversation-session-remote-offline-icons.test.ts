@@ -28,7 +28,6 @@ describe(`${CASE_MARKER}: 离线设备连接按钮`, () => {
     await prepareV4ConversationE2E({ skipProvider: true });
     await seedSettings({
       remoteStartupAutoReconnectEnabled: false,
-      sourceServerDirectoryMigrationVersion: 1,
       sourceServers: [
         {
           sourceServerId: SOURCE_ID,

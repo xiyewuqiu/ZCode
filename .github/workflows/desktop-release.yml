@@ -1,0 +1,213 @@
+name: Desktop Package (Windows production)
+
+# 触发契约（改触发条件前先读 docs/desktop-ci-cd.md）：
+# - push / pull_request / tag / schedule 永不打包。打包是显式发布动作，不是 CI 常规步骤。
+# - 唯一入口是手动 workflow_dispatch：GitHub Actions 页面 “Run workflow”，
+#   或 `gh workflow run desktop-release.yml --ref main`。
+# - 只产出正式（production）Windows x64 安装包；不产出 preview / _TEST 产物。
+on:
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "打包后把 Windows 资产（latest.yml + 安装包 + blockmap）上传到 Release v<version>"
+        type: boolean
+        default: false
+
+# 同一时间只允许一个正式打包，后发起的运行取消前一个，避免重复消耗 minutes。
+concurrency:
+  group: desktop-package-production
+  cancel-in-progress: true
+
+# 默认只读；写权限在 job 内单独声明，仅为可选的 Release 上传服务。
+permissions:
+  contents: read
+
+jobs:
+  package-windows:
+    name: Windows x64 production package
+    runs-on: windows-latest
+    timeout-minutes: 180
+    permissions:
+      # 上传 workflow artifact 不需要写权限；contents: write 只用于 publish_release 分支的 gh release。
+      contents: write
+    env:
+      # 正式后端 + 正式身份。ZCODE_PREVIEW_IDENTITY=0 显式关闭 Preview 身份，
+      # 避免将来默认值变化时把 Preview 包写进正式产物。
+      ZCODE_ENV: production
+      ZCODE_PREVIEW_IDENTITY: "0"
+      ZCODE_TARGET_OS: win32
+      ZCODE_TARGET_ARCH: x64
+    steps:
+      - name: Checkout (shallow)
+        uses: actions/checkout@v4
+        with:
+          # 打包只需要当前 commit；build-metadata 的 git rev-parse 在浅克隆上可用。
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Enforce production-only contract
+        id: contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ($env:ZCODE_ENV -ne "production") {
+            throw "Only production packaging is allowed (ZCODE_ENV='$env:ZCODE_ENV')."
+          }
+          if ($env:ZCODE_PREVIEW_IDENTITY -eq "1") {
+            throw "Preview identity is not allowed in the packaging workflow (ZCODE_PREVIEW_IDENTITY=1)."
+          }
+          if ($env:RUNNER_OS -ne "Windows") {
+            throw "This workflow only packages Windows installers (RUNNER_OS='$env:RUNNER_OS')."
+          }
+          if ($env:ZCODE_TARGET_OS -ne "win32" -or $env:ZCODE_TARGET_ARCH -ne "x64") {
+            throw "Unexpected packaging target: $env:ZCODE_TARGET_OS/$env:ZCODE_TARGET_ARCH."
+          }
+
+          # 只允许正式版本号；带预发布后缀（-alpha/-beta/-rc/-preview…）的版本不进入正式打包。
+          $package = Get-Content "package.json" -Raw | ConvertFrom-Json
+          $version = $package.version
+          if ($version -notmatch '^\d+\.\d+\.\d+(\+[0-9A-Za-z.-]+)?$') {
+            throw "Only formal x.y.z versions can be packaged, got '$version'."
+          }
+
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          # 版本来自根 package.json 的 packageManager 字段（pnpm@10.33.2）。
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          # pnpm store 缓存：冷启动之外不再重复下载依赖。
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Restore Electron download caches
+        uses: actions/cache@v4
+        with:
+          # electron / electron-builder 的下载缓存位于 %LOCALAPPDATA%，与 pnpm store 分开。
+          path: |
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: electron-${{ runner.os }}-${{ hashFiles('packages/desktop/package.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package Windows production installer
+        run: pnpm bundle:desktop -- --os win --arch x64
+
+      - name: Verify production artifacts
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ steps.contract.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dist = Join-Path $PWD "packages/desktop/dist"
+
+          $testArtifacts = @(Get-ChildItem -Path $dist -File -Filter "*_TEST*")
+          if ($testArtifacts.Count -gt 0) {
+            throw "Test artifacts are not allowed in a production package: $($testArtifacts.Name -join ', ')"
+          }
+
+          $manifestPath = Join-Path $dist "latest.yml"
+          if (-not (Test-Path $manifestPath)) {
+            throw "Missing update manifest: $manifestPath"
+          }
+
+          # 用仓库内的 yaml 依赖解析清单，避免按行正则误读 releaseNotes 内容。
+          $manifestJson = node -e 'const fs=require("node:fs");const {parse}=require("yaml");process.stdout.write(JSON.stringify(parse(fs.readFileSync(process.argv[1],"utf8"))))' $manifestPath
+          $manifest = $manifestJson | ConvertFrom-Json
+
+          if ($manifest.version -ne $env:EXPECTED_VERSION) {
+            throw "latest.yml version '$($manifest.version)' does not match package.json '$env:EXPECTED_VERSION'."
+          }
+
+          $primary = $manifest.path
+          if (-not $primary) { $primary = $manifest.files[0].url }
+          if ($primary -notmatch '^ZCode-\d[\w.+-]*-win-x64\.exe$') {
+            throw "Unexpected primary update artifact (expected production ZCode Windows x64 installer): '$primary'"
+          }
+
+          $primaryPath = Join-Path $dist $primary
+          if (-not (Test-Path $primaryPath)) {
+            throw "Primary installer referenced by latest.yml is missing: $primaryPath"
+          }
+          if (-not (Test-Path "$primaryPath.blockmap")) {
+            throw "Installer blockmap is missing: $primaryPath.blockmap"
+          }
+
+          $appUpdateConfig = Join-Path $dist "win-unpacked/resources/app-update.yml"
+          if (-not (Test-Path $appUpdateConfig)) {
+            throw "Packaged app-update.yml is missing: $appUpdateConfig"
+          }
+          if (-not (Select-String -Path $appUpdateConfig -Pattern 'github\.com/xiyewuqiu/ZCode/releases/latest/download' -Quiet)) {
+            throw "app-update.yml does not point at the personal GitHub Releases feed."
+          }
+
+          # 生产身份的可执行文件名固定为 ZCode.exe；Preview 身份是 "ZCode Preview.exe"。
+          if (-not (Test-Path (Join-Path $dist "win-unpacked/ZCode.exe"))) {
+            throw "Production app executable is missing (preview identity or broken package)."
+          }
+
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @(
+            "### Windows production package"
+            ""
+            "- version: ``$env:EXPECTED_VERSION``"
+            "- installer: ``$primary``"
+            "- manifest: ``latest.yml``"
+          )
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-windows-production-${{ steps.contract.outputs.version }}
+          path: |
+            packages/desktop/dist/latest.yml
+            packages/desktop/dist/*-win-x64.exe
+            packages/desktop/dist/*-win-x64.exe.blockmap
+          if-no-files-found: error
+          # 安装包本身已是压缩格式，再压缩只浪费 CPU；短期保留即可。
+          compression-level: 0
+          retention-days: 3
+
+      - name: Publish GitHub Release assets
+        # 只有显式请求发布时才创建/更新 Release；普通打包只上传 workflow artifact。
+        if: ${{ inputs.publish_release }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.contract.outputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "v$env:VERSION"
+          $dist = Join-Path $PWD "packages/desktop/dist"
+
+          $assets = @(Get-ChildItem -Path $dist -File | Where-Object {
+            $_.Name -eq "latest.yml" -or
+            $_.Name -like "*-win-x64.exe" -or
+            $_.Name -like "*-win-x64.exe.blockmap"
+          } | Select-Object -ExpandProperty FullName)
+          if ($assets.Count -lt 3) {
+            throw "Expected latest.yml, installer and blockmap before publishing; found: $($assets -join ', ')"
+          }
+
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Release $tag exists; replacing Windows assets with --clobber."
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --target $env:GITHUB_SHA --latest `
+              --title "ZCode $env:VERSION" `
+              --notes "Windows x64 production build. macOS and Linux update manifests (latest-mac.yml / latest-linux.yml) are not produced by this workflow."
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release command failed (exit $LASTEXITCODE)."
+          }

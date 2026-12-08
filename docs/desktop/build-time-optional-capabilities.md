@@ -8,10 +8,10 @@
 | --- | --- | --- |
 | ARMS RUM 上报 | `ZCODE_ARMS_RUM_ENDPOINT` | 主进程与渲染进程的 ARMS SDK 以 `enable: false` 初始化，不产生上报 |
 | 事件上报（数仓） | `ZCODE_TELEMETRY_REPORT_ENDPOINT` | 遥测事件在发送前直接返回 |
-| 自动更新 | `ZCODE_AUTO_UPDATE`（`1`、`true`、`yes` 为启用） | 与 Preview 形态相同，不检查、不下载更新 |
+| 自动更新 | 固定启用（个人构建） | 不适用 |
 
-这样同一份源码可以产出“默认不上报、不自动更新”的构建，也可以产出启用这些能力的正式构建，
-不需要在源码里写死上报地址。
+这样同一份源码可以产出“默认不上报”的构建，也可以产出启用上报能力的正式构建，
+不需要在源码里写死上报地址。自动更新不再属于构建期开关，个人构建固定启用。
 
 ## 配置来源与优先级
 
@@ -32,12 +32,12 @@ desktop tsup（main、host、preload）与 desktop vite（renderer）的 define
 ```
 
 - 未注入 define 的环境（测试、其他 bundle）得到关闭值；vitest 为测试注入固定的事件上报端点，以便验证上报链路。
-- 自动更新在 Desktop Main 启动时判定：`ZCODE_PRODUCT_FLAVOR === "production" && ZCODE_AUTO_UPDATE_ENABLED`。
+- 自动更新在 Desktop Main 启动时固定启用，更新源固定为 `github.com/xiyewuqiu/ZCode` 的 Releases；不再读取构建期开关。
 - Agent 的 OTLP 遥测沿用既有机制，由打包环境的 `ZCODE_PACKAGED_AGENT_OTEL_*` 注入，不在本文件范围内。
 
 ## 验收
 
-1. 内部仓库存在私有默认配置时，构建结果与改造前一致：ARMS、事件上报、自动更新均启用，地址不变。
-2. 没有私有默认配置、也没有环境变量时，三项均关闭。
+1. 内部仓库存在私有默认配置时，构建结果与改造前一致：ARMS、事件上报均启用，地址不变。
+2. 没有私有默认配置、也没有环境变量时，ARMS、事件上报关闭；自动更新始终启用并指向个人仓库。
 3. 环境变量优先于私有默认配置，显式空字符串可以关闭单项能力。
 4. 类型检查、Lint 与相关单测通过。

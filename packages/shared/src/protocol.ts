@@ -321,8 +321,6 @@ export interface AppSettings {
   computerUseComposerEntryHidden?: boolean;
   /** 自动归档旧会话的总开关 */
   taskAutoArchiveEnabled?: boolean;
-  /** 自动归档修复后的一次性关闭标记；只用于设置迁移，不参与归档判断。 */
-  taskAutoArchiveResetVersion?: 1;
   /** 自动归档阈值；当任务最后更新时间早于该天数时允许被归档 */
   taskAutoArchiveOlderThanDays?: number;
   /** 桌面端关闭窗口时隐藏到托盘驻留（Windows/Linux；spec：docs/desktop/linux-close-to-tray.md） */
@@ -331,14 +329,6 @@ export interface AppSettings {
   keepAwakeWhileRunning?: boolean;
   /** 本机 offline push 上报开关，缺省视为开启（spec：docs/web-remote-control/mobile-event-push.md 6.4）。 */
   mobilePushEnabled?: boolean;
-  /** Windows 关闭到托盘默认值是否已执行过一次性迁移；只用于设置迁移，不参与业务判断。 */
-  closeToTrayOnWindowsMigrationInitialized?: boolean;
-  /**
-   * Linux 关闭到托盘默认值（关）是否已执行过一次性归位迁移。
-   * shared 迁移无平台概念、曾把存量 Linux 用户归为 true，而 Linux 此前无设置入口，
-   * main 进程 bootstrap 借此标记把首次启动的 Linux 用户一次性归位为默认关。
-   */
-  closeToTrayLinuxMigrationInitialized?: boolean;
   /** 桌面端全局页面缩放档位；用于重启后恢复界面缩放，Web/手机端忽略。 */
   desktopZoomLevel?: number;
   /** 桌面主窗口最近一次非最大化宽高及最大化状态；Web/手机端忽略。 */
@@ -351,9 +341,6 @@ export interface AppSettings {
   desktopChromiumHardwareAccelerationEnabled?: boolean;
   /** 是否在消息流中展示模型思考过程 */
   messageStreamShowReasoning?: boolean;
-  // TODO(settings-schema-version): 能证明所有受支持升级路径都已执行本次迁移后，改用统一 settings schema version，并一起删除此 marker、迁移函数和持久化判断。
-  /** 显示模型思考过程的默认值是否已执行过一次性迁移；只用于设置迁移，不参与消息渲染判断。 */
-  messageStreamShowReasoningMigrationInitialized?: boolean;
   /** 是否在消息流中展示 todo 工具渲染；不影响摘要面板的 todo */
   messageStreamShowTodos?: boolean;
   /** ZCode 运行中继续输入时，是排队到下一轮，还是引导到下一次工具调用后运行 */
@@ -377,8 +364,6 @@ export interface AppSettings {
   providerFamilyDomain?: ProviderFamilyDomain;
   /** 最近一次设置或清空 providerFamilyDomain 的时间。 */
   providerFamilyDomainUpdatedAt?: number;
-  /** 旧 oauth/provider 状态是否已经尝试迁移到 providerFamilyDomain。 */
-  providerFamilyDomainMigrated?: boolean;
   /** 新建或冷恢复 Session 是否为 Bash 注入 bfs/ugrep 增强；默认启用。 */
   nativeSearchEnhancementsEnabled?: boolean;
   /** 新建或冷恢复时读取；已有 Runtime 保持原策略。 */
@@ -428,9 +413,6 @@ export interface AppSettings {
   sourceServerWorkspaceHistory?: import("./source-server/contracts.js").SourceServerWorkspaceHistoryEntry[];
   /** 桌面端启动时是否执行 Source Server 静默重连；缺失按 true 兼容旧设置。 */
   remoteStartupAutoReconnectEnabled?: boolean;
-  sourceServerDirectoryMigrationVersion?: 1;
-  /** 旧客户端只接受 2；保留回滚兼容，新介绍不使用该字段判断已读。 */
-  remoteBoundaryOnboardingVersion?: 2;
   /** 仅表示用户明确确认持续运行介绍。 */
   remoteBoundaryIntroAcknowledgedVersion?: 1;
   /** 上次关闭时激活的 tab 索引 */
@@ -461,9 +443,6 @@ export interface AppSettings {
     deviceSid: string;
     userId: string;
     endpointOrigin: string;
-  };
-  webRemoteControlExternalRelayDevice?: {
-    deviceSid: string;
   };
   /** 上次成功开启 Web 远控时的目标；缺失表示用户已明确关闭，不自动恢复。 */
   webRemoteControlLastEnabledContext?: {

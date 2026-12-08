@@ -73,7 +73,6 @@ describe("AUTH-CN-STALE-DOMAIN: 国内关联账号纠正登录前跳过写入的
         await seedSettings({
           // 登录前“跳过”写入的运行域；当前账号只有 BigModel 材料。
           providerFamilyDomain: "zai",
-          providerFamilyDomainMigrated: true,
           providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
           lastWorkspaceSession: [
             { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },
@@ -151,7 +150,6 @@ describe("AUTH-CN-STALE-DOMAIN: 国内关联账号纠正登录前跳过写入的
         await seedCredentials("zai-webview-oauth-token");
         await seedSettings({
           providerFamilyDomain: "bigmodel",
-          providerFamilyDomainMigrated: true,
           providerFamilyConnectionSelections: selections,
           lastWorkspaceSession: [
             { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },

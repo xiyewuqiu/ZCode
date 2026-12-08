@@ -80,14 +80,25 @@ export function useWebRemoteControlStatus({
       // main 已经是远控 session/transport 状态事实源，这里优先消费事件推送，轮询只保留为旧平台兜底。
       applyStatus(nextStatus);
     });
-    const intervalId = window.setInterval(() => {
+    // 窗口隐藏（最小化/切到后台）时 timer 仍会每秒向 main 拉状态，但界面不可见；
+    // 恢复可见时立即补一次同步即可。状态事件推送保持订阅，不会漏掉连接变化。
+    const syncWhenVisible = () => {
+      if (document.visibilityState === "hidden") return;
       void syncStatus();
-    }, intervalMs);
+    };
+    const intervalId = window.setInterval(syncWhenVisible, intervalMs);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void syncStatus();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       disposed = true;
       disposeStatusChanged?.();
       window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [enabled, intervalMs, platform]);
 

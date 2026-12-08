@@ -70,7 +70,6 @@ describe("PAT-KEY-E2E: 账号就绪时创建 Coding Plan Key", () => {
             bigmodel: { kind: "individual-coding-plan" },
           },
           providerFamilyDomain: "zai",
-          providerFamilyDomainMigrated: true,
           lastWorkspaceSession: [
             {
               kind: "local",
@@ -128,7 +127,6 @@ describe("PAT-KEY-E2E: 账号就绪时创建 Coding Plan Key", () => {
         await writeFile(credentialsFile, JSON.stringify(credentials), "utf8");
         await seedSettings({
           providerFamilyDomain: "bigmodel",
-          providerFamilyDomainMigrated: true,
           providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
           lastWorkspaceSession: [
             { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },
@@ -585,7 +583,6 @@ describe("PAT-KEY-E2E: 账号就绪时创建 Coding Plan Key", () => {
     };
     await seedSettings({
       providerFamilyDomain: undefined,
-      providerFamilyDomainMigrated: true,
       providerFamilyConnectionSelections: selections,
       lastWorkspaceSession: [
         { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },
@@ -727,7 +724,6 @@ describe("PAT-KEY-E2E: 账号就绪时创建 Coding Plan Key", () => {
     await writeFile(credentialsFile, JSON.stringify(saved), "utf8");
     await seedSettings({
       providerFamilyDomain: "bigmodel",
-      providerFamilyDomainMigrated: true,
       providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
       lastWorkspaceSession: [
         { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },
@@ -989,7 +985,6 @@ describe("PAT-KEY-E2E: 账号就绪时创建 Coding Plan Key", () => {
     await writeFile(credentialsFile, JSON.stringify(credentials));
     await seedSettings({
       providerFamilyDomain: "bigmodel",
-      providerFamilyDomainMigrated: true,
       providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
       lastWorkspaceSession: [
         { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },

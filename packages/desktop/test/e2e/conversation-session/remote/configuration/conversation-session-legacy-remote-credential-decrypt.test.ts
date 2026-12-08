@@ -54,8 +54,6 @@ describe(`${CASE_MARKER}: 旧远程凭据无法解密时升级启动`, () => {
         }
         const current = await readSettings();
         await seedSettings({
-          // undefined 会被 JSON 丢弃，模拟 3.15 尚未执行 Source Directory 迁移的设置文件。
-          sourceServerDirectoryMigrationVersion: undefined,
           connectionProfiles: [],
           sourceServerWorkspaceHistory: [],
           remoteStartupAutoReconnectEnabled: false,
@@ -93,15 +91,7 @@ describe(`${CASE_MARKER}: 旧远程凭据无法解密时升级启动`, () => {
       timeoutMsg: `${CASE_MARKER}: 冷启动后本地项目没有出现在侧栏`,
     });
 
-    // (b) Source Directory 迁移完成；不可解密的旧密码不产生 Profile 密码引用。
-    await browser.waitUntil(
-      async () => (await readSettings()).sourceServerDirectoryMigrationVersion === 1,
-      {
-        timeout: 30_000,
-        interval: 500,
-        timeoutMsg: `${CASE_MARKER}: Source Directory 迁移版本没有写入`,
-      },
-    );
+    // (b) 本构建不再从旧 lastWorkspaceSession 迁移 Source Directory；旧密码不应被重新引用。
     const settings = await readSettings();
     const legacyProfiles = (settings.connectionProfiles ?? []).filter(
       (profile) =>

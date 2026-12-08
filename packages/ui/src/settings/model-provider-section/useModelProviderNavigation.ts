@@ -17,6 +17,7 @@ import {
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import {
   CODING_PLAN_PROVIDER_SPECS,
+  PERSONAL_HIDE_ACCOUNT_PLAN_PROVIDERS,
   type CodingPlanEntitlementState,
   type ModelProviderNavGroup,
   type PresetProviderSpec,
@@ -96,16 +97,18 @@ export function useModelProviderNavigation({
     return sortModelProvidersForDisplay(allCustomProviders, displayOrder);
   }, [displayOrder, modelProviders]);
 
-  const codingPlanItems = useMemo(
-    () =>
-      CODING_PLAN_PROVIDER_SPECS.filter((spec) =>
-        shouldShowCodingPlanForProviderFamilyDomain(
-          spec.oauthProviderId,
-          // Bug 原因：国内无关联账号家族为空，Start 走“全部显示”分支，出现两个 Start 入口。
-          isStartPlanModelProviderId(spec.id) ? startPlanFamilyDomain : providerFamilyDomain,
-          availableFamilies,
-        ),
-      ).map((spec) => {
+  const codingPlanItems = useMemo(() => {
+    if (PERSONAL_HIDE_ACCOUNT_PLAN_PROVIDERS) {
+      return [];
+    }
+    return CODING_PLAN_PROVIDER_SPECS.filter((spec) =>
+      shouldShowCodingPlanForProviderFamilyDomain(
+        spec.oauthProviderId,
+        // Bug 原因：国内无关联账号家族为空，Start 走“全部显示”分支，出现两个 Start 入口。
+        isStartPlanModelProviderId(spec.id) ? startPlanFamilyDomain : providerFamilyDomain,
+        availableFamilies,
+      ),
+    ).map((spec) => {
         const provider = modelProviders.find((item) => item.providerId === spec.id) ?? null;
         const accountEntitled = entitledAccountProviderIds.has(spec.id);
         const entitlementProvider = pickCodingPlanEntitlementProvider(provider);
@@ -152,18 +155,17 @@ export function useModelProviderNavigation({
           purchaseUrl: spec.purchaseUrl,
           statusActive: entitlementProvider?.executable === true,
         };
-      }),
-    [
-      entitledAccountProviderIds,
-      codingPlanEntitlements,
-      intl,
-      modelProviders,
-      modelProvidersLoading,
-      providerFamilyDomain,
-      startPlanFamilyDomain,
-      availableFamilies,
-    ],
-  );
+      });
+  }, [
+    entitledAccountProviderIds,
+    codingPlanEntitlements,
+    intl,
+    modelProviders,
+    modelProvidersLoading,
+    providerFamilyDomain,
+    startPlanFamilyDomain,
+    availableFamilies,
+  ]);
   const connectionModeCodingPlanItems = useMemo(
     () =>
       buildVisibleFamilyConnectionItems({

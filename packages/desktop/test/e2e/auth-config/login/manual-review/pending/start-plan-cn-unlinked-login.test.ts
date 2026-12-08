@@ -79,7 +79,6 @@ describe("AUTH-CN-START: 国内登录未关联 BigModel 时使用 Start Plan", (
         >;
         delete settings.providerFamilyDomain;
         delete settings.providerFamilyConnectionSelections;
-        settings.providerFamilyDomainMigrated = true;
         await writeFile(settingsFile, JSON.stringify(settings), "utf8");
       },
     });

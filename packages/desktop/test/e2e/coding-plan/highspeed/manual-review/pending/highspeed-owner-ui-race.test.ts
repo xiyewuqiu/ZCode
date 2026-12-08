@@ -46,7 +46,6 @@ describe("Highspeed owner 页面占位并发", () => {
     await writeFile(credentialsFile, JSON.stringify(credentials));
     await seedSettings({
       providerFamilyDomain: "bigmodel",
-      providerFamilyDomainMigrated: true,
       providerFamilyConnectionSelections: { bigmodel: { kind: "individual-coding-plan" } },
       lastWorkspaceSession: [
         { kind: "local", workspacePath: DEFAULT_WORKSPACE, workspacePurpose: "project" },

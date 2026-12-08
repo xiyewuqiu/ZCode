@@ -143,7 +143,6 @@ describe(`${CASE_MARKER}: 首次主动连接的持续运行介绍`, () => {
     await $('[data-testid="virtual-project-browse"]').click();
     await $('[data-testid="virtual-project-directory-browser"]').waitForDisplayed();
     expect(await intro.isExisting()).toBe(false);
-    expect((await readSettings()).remoteBoundaryOnboardingVersion).not.toBe(3);
     facts.explicitAcknowledgement = true;
     facts.rollbackCompatibleAcknowledgement = true;
     facts.occupiedConfirmationRecovered = true;
