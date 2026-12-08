@@ -25,7 +25,9 @@ permissions:
 jobs:
   package-windows:
     name: Windows x64 production package
-    runs-on: windows-latest
+    # windows-latest 已切到 windows-2025-vs2026（VS18），而 runtime host 构建脚本固定
+    # 使用 Visual Studio 17 2022 生成器；固定 windows-2022 保证 CMake 能发现 VS2022。
+    runs-on: windows-2022
     timeout-minutes: 180
     permissions:
       # 上传 workflow artifact 不需要写权限；contents: write 只用于 publish_release 分支的 gh release。
