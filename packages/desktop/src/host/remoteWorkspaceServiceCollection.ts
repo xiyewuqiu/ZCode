@@ -43,6 +43,8 @@ import {
   ITaskGroupService,
   IRemoteProjectService,
   IPromptAttachmentTransferService,
+  IContextService,
+  IPromptEnhancerService,
   type ServiceDescriptor,
   type IServiceAccessor,
 } from "@zcode/services";
@@ -104,6 +106,8 @@ export const REMOTE_WORKSPACE_RPC_REGISTRATIONS = [
   ["outputStyleService", IOutputStyleService],
   ["settingsSyncService", ISettingsSyncService],
   ["promptAttachmentTransferService", IPromptAttachmentTransferService],
+  ["contextService", IContextService],
+  ["promptEnhancerService", IPromptEnhancerService],
 ] as const satisfies readonly [keyof IServiceAccessor, ServiceDescriptor<unknown>][];
 
 const conversationShareLog = createServiceLogger("conversation-share");
