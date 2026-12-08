@@ -64,6 +64,7 @@ export function ChatPromptEditor({
   topContent,
   inputLeadingContent,
   leadingActions,
+  inputTopRightOverlay,
   attachmentAction,
   betweenCancelAndSubmitAction,
   submitControl,
@@ -122,6 +123,8 @@ export function ChatPromptEditor({
   topContent?: ReactNode;
   /** 与输入正文同一行的前置内容；Highspeed 使用紧凑 Fast 标签。 */
   inputLeadingContent?: ReactNode;
+  /** 输入框右上角的浮层（如「还原原稿」）；只覆盖表面，不占正文布局。 */
+  inputTopRightOverlay?: ReactNode;
   leadingActions?: ReactNode;
   attachmentAction?: {
     label: string;
@@ -440,6 +443,12 @@ export function ChatPromptEditor({
         {topContent ? (
           // 单行布局下附件等内容单独占输入行上方一整行。
           <div className={isInline ? "basis-full" : "contents"}>{topContent}</div>
+        ) : null}
+        {inputTopRightOverlay ? (
+          // 浮层不参与正文布局；交互元素自行恢复 pointer-events。
+          <div className="pointer-events-none absolute right-2 top-2 z-10 flex max-w-[calc(100%_-_1rem)] justify-end">
+            {inputTopRightOverlay}
+          </div>
         ) : null}
         {/* 单行布局把「+」放到输入区左侧；只有菜单按钮换位置重新挂载，编辑器位置不变。 */}
         {isInline ? actionMenuNode : null}

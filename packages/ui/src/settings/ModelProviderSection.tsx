@@ -46,6 +46,7 @@ import {
 import { ModelProviderSectionDetail } from "./model-provider-section/Detail.js";
 import { ModelProviderSectionLayout } from "./model-provider-section/SectionLayout.js";
 import { ProviderTemplatePicker } from "./model-provider-section/ProviderTemplatePicker.js";
+import { PromptEnhancerModelSetting } from "./model-provider-section/PromptEnhancerModelSetting.js";
 import type { CodingPlanLoginOptions } from "./model-provider-section/codingPlanPricingCards.js";
 import { useModelProviderNavigation } from "./model-provider-section/useModelProviderNavigation.js";
 import { reportPresetSubscriptionSuccess } from "./model-provider-section/oauthActions.js";
@@ -1157,6 +1158,16 @@ export function ModelProviderSection({
       }}
       addProviderLabel={intl.formatMessage({ id: "settings.modelProvider.addProviderAction" })}
       onAddProvider={() => setTemplatePickerOpen(true)}
+      promptEnhancerSetting={
+        <PromptEnhancerModelSetting
+          modelSelectionService={modelSelectionService}
+          value={sharedSettings?.promptEnhancerModelSelection}
+          onChange={(selection) =>
+            updateSharedSettings({ promptEnhancerModelSelection: selection })
+          }
+          disabled={sharedSettingsLoading && sharedSettings === null}
+        />
+      }
       navigationGroups={navigationGroups}
       selectedNodeKey={selectedNodeKey}
       onSelectNavItem={handleSelectNavItem}

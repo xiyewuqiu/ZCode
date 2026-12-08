@@ -115,8 +115,15 @@ import {
 } from "@/ChatMediaAttachmentPreviewDialog.js";
 import type { LexicalChatInputHandle } from "@/LexicalChatInput.js";
 import { ChatPromptEditor } from "@/prompt-editor/ChatPromptEditor.js";
+import {
+  PromptEnhanceControl,
+  PromptEnhanceRestorePill,
+} from "@/v4/composer/PromptEnhanceControl.js";
+import { usePromptEnhance } from "@/v4/composer/usePromptEnhance.js";
+import { WorkspaceIndexStatusCapsule } from "@/v4/composer/WorkspaceIndexStatusCapsule.js";
 import { usePromptEditorDragState } from "@/prompt-editor/usePromptEditorDragState.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { useSettings } from "@/hooks/useSettingService.js";
 import { advanceComposerDraftRevision } from "@/v4/composer/composerDraftRevision.js";
 import type { AppSlashCommand } from "@/slashCommandHelpers.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
@@ -680,6 +687,8 @@ function ConversationComposerImpl({
   const disabled = disabledProp || !remoteAvailable || targetSelectionPending;
   const { intl, locale } = useZCodeIntl();
   const services = useOptionalServices();
+  // 增强专用模型是 AppSettings 级偏好；与 composer 使用同一 Host 的 settings 快照。
+  const { settings: composerSettings } = useSettings({ services: services ?? undefined });
   const conversationTelemetry = useScopedConversationTelemetrySupervisor({
     workspacePath,
     ...(workspaceIdentity ? { workspaceIdentity } : {}),
@@ -779,6 +788,20 @@ function ConversationComposerImpl({
   const activeShareContext = resolveAttachableShareContext(snapshot?.sharedContextImport);
   const pendingShareContext = activeShareContext?.status === "pending" ? activeShareContext : null;
   const inputApiRef = useRef<LexicalChatInputHandle | null>(null);
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
+  // 增强只服务当前 composer 的草稿；编辑历史消息/被阻塞的 composer 不接入快捷键。
+  const promptEnhance = usePromptEnhance({
+    enabled: !disabled && !isComposerEditScopeId(draftScopeId),
+    draftAvailable: textPresence.trimmed,
+    workspacePath,
+    scopeKey: configPickerScopeKey,
+    inputApiRef,
+    textRef,
+    enhancerModel: composerSettings?.promptEnhancerModelSelection ?? null,
+    locale,
+  });
+  const promptEnhanceHandleEditorTextChange = promptEnhance.handleEditorTextChange;
+  const promptEnhanceClearSnapshots = promptEnhance.clearSnapshots;
   // 语音输入只在桌面本机可用（docs/chat/composer-voice-input.md）；手机远控不显示。
   // 输入框不可用（禁用，或被审批/问答卡片隐藏）时语音输入一起不可用：按钮禁用、快捷键不注册、
   // 进行中的录音取消。按钮、快捷键与 hook 共用这一个值。
@@ -1506,6 +1529,8 @@ function ConversationComposerImpl({
     !connectionPending &&
     !disabled &&
     !pending &&
+    // 增强流未结束时不能把半成品或正在覆盖的草稿发出去。
+    !promptEnhance.streaming &&
     hasDraftToSubmit &&
     (canReload || (routingAllowsSend && attachmentsReady && submissionReady && !runtimeBlocked));
   // 旧 UI 状态机：streaming + 空草稿 → Stop；有草稿 → 发送键（入队）。
@@ -2026,7 +2051,9 @@ function ConversationComposerImpl({
 
   const handleUserInputClear = useCallback(() => {
     conversationTelemetry?.resetComposerInputStart();
-  }, [conversationTelemetry]);
+    // 用户清空输入框后旧增强快照不再可还原。
+    promptEnhanceClearSnapshots();
+  }, [conversationTelemetry, promptEnhanceClearSnapshots]);
 
   const handleUserInputPresenceChange = useCallback(
     (presence: { raw: boolean; trimmed: boolean }) => {
@@ -2051,8 +2078,10 @@ function ConversationComposerImpl({
     (value: string) => {
       updateText(value);
       scheduleDraftPersist();
+      // 流式增强的程序化写入也走这里；hook 只把非预期文本变更识别为用户接管。
+      promptEnhanceHandleEditorTextChange(value);
     },
-    [scheduleDraftPersist, updateText],
+    [promptEnhanceHandleEditorTextChange, scheduleDraftPersist, updateText],
   );
 
   const handleEditorFocus = useCallback(() => {
@@ -3015,6 +3044,7 @@ function ConversationComposerImpl({
     // 视觉上会被误认为输入卡标题栏；将 surface 边界收窄到工作区头和编辑器后，桌面与手机
     // Web 仍共享同一 DOM 顺序，同时恢复错误提示与输入卡之间的独立层级。
     <div
+      ref={composerRootRef}
       data-testid={TID_V4_COMPOSER}
       data-input-routing={mode}
       aria-hidden={isBlockedByInteraction ? true : undefined}
@@ -3094,6 +3124,12 @@ function ConversationComposerImpl({
       {statusContent && !visibleError && initialization?.status !== "failed" ? (
         <ComposerStatusRow key={JSON.stringify([workspaceIdentity, workspacePath, sessionId])}>
           {statusContent}
+          <WorkspaceIndexStatusCapsule key={workspaceKey} workspacePath={workspacePath} />
+        </ComposerStatusRow>
+      ) : layout !== "inline" && !visibleError && initialization?.status !== "failed" ? (
+        // 草稿态没有会话状态胶囊，但工作区索引状态仍属于输入区底部状态条。
+        <ComposerStatusRow key={JSON.stringify([workspaceIdentity, workspacePath])}>
+          <WorkspaceIndexStatusCapsule key={workspaceKey} workspacePath={workspacePath} />
         </ComposerStatusRow>
       ) : null}
       {/* 队列的负下边距用于衔接输入框；必须紧邻输入框，避免遮挡状态胶囊。 */}
@@ -3151,6 +3187,7 @@ function ConversationComposerImpl({
           submitDisabled={
             pending ||
             connectionPending ||
+            promptEnhance.streaming ||
             (!canReload &&
               (runtimeBlocked || !routingAllowsSend || !attachmentsReady || !submissionReady))
           }
@@ -3187,6 +3224,14 @@ function ConversationComposerImpl({
           enableMentionPanel
           leadingActions={leadingActionsNode}
           submitControl={submitControlNode}
+          betweenCancelAndSubmitAction={
+            <PromptEnhanceControl controller={promptEnhance} composerRootRef={composerRootRef} />
+          }
+          inputTopRightOverlay={
+            promptEnhance.snapshotCount > 0 && !promptEnhance.streaming ? (
+              <PromptEnhanceRestorePill controller={promptEnhance} />
+            ) : null
+          }
           layout={layout}
           className="p-0"
           shellClassName={

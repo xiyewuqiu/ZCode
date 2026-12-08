@@ -1,0 +1,354 @@
+/**
+ * 输入框提示词增强的 UI 状态机。
+ *
+ * 职责边界：
+ * - 只写 composer 编辑器（LexicalChatInputHandle.setText）和本 hook 的临时状态；
+ * - 不提交消息、不修改附件、不碰会话运行态；
+ * - 事件先订阅再调用 enhance，避免首包 delta 在订阅建立前丢失；
+ * - 增强前把原稿压入有界快照栈；取消/失败回滚并弹出该快照，成功则保留供还原。
+ */
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import type { PromptEnhanceStreamEvent } from "@zcode/shared";
+import type { LexicalChatInputHandle } from "@/LexicalChatInput.js";
+import { useOptionalServices } from "@/hooks/useServices.js";
+import { logger } from "@/logger.js";
+
+/** 每个 composer 最多保留最近 10 次成功增强前的原稿。 */
+export const PROMPT_ENHANCE_SNAPSHOT_LIMIT = 10;
+
+interface DisposableSubscription {
+  dispose(): void;
+}
+
+export interface PromptEnhanceModelSelection {
+  providerId: string;
+  modelId: string;
+}
+
+export interface UsePromptEnhanceParams {
+  /** composer 是否允许使用增强（禁用态、编辑历史消息态为 false）。 */
+  enabled: boolean;
+  /** 当前草稿是否有可增强的正文；由 Composer 的 textPresence 驱动。 */
+  draftAvailable: boolean;
+  workspacePath: string;
+  /** workspace + draft scope 身份；变化时清空快照并取消进行中的增强。 */
+  scopeKey: string;
+  inputApiRef: RefObject<LexicalChatInputHandle | null>;
+  textRef: RefObject<string>;
+  enhancerModel: PromptEnhanceModelSelection | null;
+  locale?: string;
+}
+
+export interface PromptEnhanceController {
+  streaming: boolean;
+  canEnhance: boolean;
+  error: string | null;
+  snapshotCount: number;
+  start: () => void;
+  cancel: () => void;
+  restoreLatest: () => void;
+  dismissError: () => void;
+  clearSnapshots: () => void;
+  handleEditorTextChange: (value: string) => void;
+}
+
+function formatEnhanceFailure(cause: unknown): string {
+  if (cause instanceof Error && cause.message.trim()) {
+    return cause.message.trim();
+  }
+  const text = String(cause ?? "").trim();
+  return text || "prompt_enhance_failed";
+}
+
+export function usePromptEnhance({
+  enabled,
+  draftAvailable,
+  workspacePath,
+  scopeKey,
+  inputApiRef,
+  textRef,
+  enhancerModel,
+  locale,
+}: UsePromptEnhanceParams): PromptEnhanceController {
+  const services = useOptionalServices();
+  const service = services?.promptEnhancerService ?? null;
+  const [streaming, setStreaming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [snapshotCount, setSnapshotCount] = useState(0);
+  const streamingRef = useRef(false);
+  const requestIdRef = useRef<string | null>(null);
+  const activeServiceRef = useRef<typeof service>(null);
+  const subscriptionRef = useRef<DisposableSubscription | null>(null);
+  const originalTextRef = useRef("");
+  const streamTextRef = useRef("");
+  // 程序化 setText 也会触发 onChange；只有与预期文本不一致的变更才是用户编辑。
+  const expectedTextRef = useRef<string | null>(null);
+  const snapshotsRef = useRef<string[]>([]);
+  const scopeKeyRef = useRef(scopeKey);
+  const serviceRef = useRef(service);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const disposeSubscription = useCallback(() => {
+    subscriptionRef.current?.dispose();
+    subscriptionRef.current = null;
+  }, []);
+
+  const writeEditorText = useCallback(
+    (text: string) => {
+      expectedTextRef.current = text;
+      inputApiRef.current?.setText(text);
+    },
+    [inputApiRef],
+  );
+
+  const updateSnapshotCount = useCallback(() => {
+    if (!mountedRef.current) return;
+    setSnapshotCount(snapshotsRef.current.length);
+  }, []);
+
+  const pushSnapshot = useCallback(
+    (text: string) => {
+      const next = [...snapshotsRef.current, text];
+      snapshotsRef.current = next.slice(-PROMPT_ENHANCE_SNAPSHOT_LIMIT);
+      updateSnapshotCount();
+    },
+    [updateSnapshotCount],
+  );
+
+  /**
+   * 中止当前请求。restore=false 用于用户开始改稿或 scope 切换：
+   * 此时保留用户已写入的正文，不拿旧快照覆盖。
+   */
+  const abortCurrent = useCallback(
+    (options: { restore: boolean; popSnapshot: boolean; error?: string | null }) => {
+      const requestId = requestIdRef.current;
+      requestIdRef.current = null;
+      streamingRef.current = false;
+      expectedTextRef.current = null;
+      disposeSubscription();
+      if (requestId) {
+        try {
+          // 取消必须发到请求创建时的 Host；远端重连后 service 已换代。
+          activeServiceRef.current?.cancel(requestId);
+        } catch (cause) {
+          logger.warn("[prompt-enhance] 取消增强失败", {
+            error: cause instanceof Error ? cause.message : String(cause),
+          });
+        }
+      }
+      activeServiceRef.current = null;
+      if (options.popSnapshot && snapshotsRef.current.length > 0) {
+        snapshotsRef.current.pop();
+        updateSnapshotCount();
+      }
+      if (options.restore) {
+        writeEditorText(originalTextRef.current);
+      }
+      if (mountedRef.current) {
+        setStreaming(false);
+        if (options.error !== undefined) setError(options.error);
+      }
+    },
+    [disposeSubscription, updateSnapshotCount, writeEditorText],
+  );
+
+  const failCurrent = useCallback(
+    (message: string) => {
+      if (!requestIdRef.current) return;
+      // 失败不保留半成品：恢复原稿并弹出本次快照，界面与请求前一致。
+      abortCurrent({ restore: true, popSnapshot: true, error: message });
+    },
+    [abortCurrent],
+  );
+
+  const start = useCallback(() => {
+    if (!enabled || !draftAvailable || streamingRef.current) return;
+    if (!workspacePath.trim()) return;
+    const draft = inputApiRef.current?.getMarkdown() ?? textRef.current;
+    if (!draft.trim()) return;
+    if (!service) {
+      setError("prompt_enhance_service_unavailable");
+      return;
+    }
+
+    setError(null);
+    const requestId = crypto.randomUUID();
+    requestIdRef.current = requestId;
+    activeServiceRef.current = service;
+    originalTextRef.current = draft;
+    streamTextRef.current = "";
+    expectedTextRef.current = draft;
+    pushSnapshot(draft);
+    streamingRef.current = true;
+    setStreaming(true);
+
+    // 先订阅再发请求：后端可能在同一 tick 发出 started/delta，不能丢首包。
+    try {
+      subscriptionRef.current = service.onDidEnhanceEvent(
+        (event: PromptEnhanceStreamEvent) => {
+          if (requestIdRef.current !== requestId) return;
+          switch (event.type) {
+            case "started":
+              return;
+            case "delta": {
+              streamTextRef.current += event.text;
+              writeEditorText(streamTextRef.current);
+              return;
+            }
+            case "done": {
+              const finalText = event.text.trim() ? event.text : streamTextRef.current;
+              if (!finalText.trim()) {
+                // 空结果不能覆盖为更差的草稿；按失败回滚到原稿。
+                failCurrent("prompt_enhance_empty");
+                return;
+              }
+              writeEditorText(finalText);
+              requestIdRef.current = null;
+              activeServiceRef.current = null;
+              streamingRef.current = false;
+              expectedTextRef.current = null;
+              disposeSubscription();
+              if (mountedRef.current) setStreaming(false);
+              // 成功增强保留快照，供「还原原稿」逐级回退。
+              return;
+            }
+            case "error":
+              failCurrent(event.message || "prompt_enhance_failed");
+              return;
+          }
+        },
+      );
+    } catch (cause) {
+      failCurrent(formatEnhanceFailure(cause));
+      return;
+    }
+
+    try {
+      void service
+        .enhance({
+          requestId,
+          workspacePath,
+          draft,
+          enhancerModel: enhancerModel
+            ? { providerId: enhancerModel.providerId, modelId: enhancerModel.modelId }
+            : null,
+          ...(locale ? { locale } : {}),
+        })
+        .catch((cause) => {
+          failCurrent(formatEnhanceFailure(cause));
+        });
+    } catch (cause) {
+      failCurrent(formatEnhanceFailure(cause));
+    }
+  }, [
+    draftAvailable,
+    enabled,
+    enhancerModel,
+    disposeSubscription,
+    failCurrent,
+    inputApiRef,
+    locale,
+    pushSnapshot,
+    service,
+    textRef,
+    workspacePath,
+    writeEditorText,
+  ]);
+
+  const cancel = useCallback(() => {
+    if (!requestIdRef.current) return;
+    // Esc / 停止按钮：既取消请求，也恢复请求开始前的完整原稿。
+    abortCurrent({ restore: true, popSnapshot: true, error: null });
+  }, [abortCurrent]);
+
+  const restoreLatest = useCallback(() => {
+    if (streamingRef.current) return;
+    const previous = snapshotsRef.current.pop();
+    if (previous === undefined) return;
+    updateSnapshotCount();
+    writeEditorText(previous);
+    setError(null);
+  }, [updateSnapshotCount, writeEditorText]);
+
+  const dismissError = useCallback(() => setError(null), []);
+
+  const clearSnapshots = useCallback(() => {
+    if (snapshotsRef.current.length === 0) return;
+    snapshotsRef.current = [];
+    updateSnapshotCount();
+  }, [updateSnapshotCount]);
+
+  const handleEditorTextChange = useCallback(
+    (value: string) => {
+      if (value.length === 0) {
+        // 发送成功或用户清空输入框：快照属于旧草稿，不能跨清除继续还原。
+        clearSnapshots();
+      }
+      if (!streamingRef.current) return;
+      if (value === expectedTextRef.current) return;
+      // 用户开始改稿：停止流式覆盖，保留用户输入；快照仍留给手动还原。
+      abortCurrent({ restore: false, popSnapshot: false, error: null });
+    },
+    [abortCurrent, clearSnapshots],
+  );
+
+  // scope 变化（切会话/切草稿/切 workspace）必须丢弃旧请求和旧快照。
+  useEffect(() => {
+    if (scopeKeyRef.current === scopeKey) return;
+    scopeKeyRef.current = scopeKey;
+    abortCurrent({ restore: false, popSnapshot: false, error: null });
+    snapshotsRef.current = [];
+    updateSnapshotCount();
+    setError(null);
+  }, [abortCurrent, scopeKey, updateSnapshotCount]);
+
+  // Host/Service 换代（远端重连）时旧请求的事件不再属于当前 composer。
+  useEffect(() => {
+    if (serviceRef.current === service) return;
+    serviceRef.current = service;
+    abortCurrent({ restore: false, popSnapshot: false, error: null });
+    snapshotsRef.current = [];
+    updateSnapshotCount();
+    setError(null);
+  }, [abortCurrent, service, updateSnapshotCount]);
+
+  // 卸载时取消在途请求，避免流式回调写入已销毁的 composer。
+  useEffect(
+    () => () => {
+      const requestId = requestIdRef.current;
+      requestIdRef.current = null;
+      streamingRef.current = false;
+      disposeSubscription();
+      if (!requestId) return;
+      try {
+        activeServiceRef.current?.cancel(requestId);
+      } catch {
+        // 卸载路径只做 best-effort 清理。
+      } finally {
+        activeServiceRef.current = null;
+      }
+    },
+    [disposeSubscription],
+  );
+
+  return {
+    streaming,
+    canEnhance:
+      enabled && draftAvailable && Boolean(workspacePath.trim()) && Boolean(service) && !streaming,
+    error,
+    snapshotCount,
+    start,
+    cancel,
+    restoreLatest,
+    dismissError,
+    clearSnapshots,
+    handleEditorTextChange,
+  };
+}

@@ -14,6 +14,8 @@ interface ModelProviderSectionLayoutProps {
   onRefresh: () => void;
   addProviderLabel: string;
   onAddProvider: () => void;
+  /** 模型设置页顶部的全局增强模型选择；与供应商列表同页但不属于单个 Provider。 */
+  promptEnhancerSetting?: ReactNode;
   navigationGroups: ModelProviderNavGroup[];
   selectedNodeKey: string | null;
   onSelectNavItem: (item: ModelProviderNavGroup["items"][number]) => void;
@@ -38,6 +40,7 @@ export function ModelProviderSectionLayout({
   onRefresh,
   addProviderLabel,
   onAddProvider,
+  promptEnhancerSetting,
   navigationGroups,
   selectedNodeKey,
   onSelectNavItem,
@@ -63,6 +66,8 @@ export function ModelProviderSectionLayout({
           newTestId={TID_MODEL_PROVIDER_ADD_PROVIDER_BUTTON}
         />
       </div>
+
+      {promptEnhancerSetting}
 
       <div className="overflow-clip rounded-xl border border-border bg-card">
         <div
