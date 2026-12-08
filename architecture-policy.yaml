@@ -115,6 +115,9 @@ modules:
   - id: rpc
     roots: [packages/rpc/src]
     managed: false
+  - id: context-engine
+    roots: [packages/context-engine/src]
+    managed: false
   - id: shared
     roots: [packages/shared/src]
     managed: false

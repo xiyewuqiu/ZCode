@@ -37,6 +37,8 @@
     "lint:fix": "oxlint --fix src --no-ignore"
   },
   "dependencies": {
+    "@vscode/tree-sitter-wasm": "0.3.1",
+    "@zcode/context-engine": "workspace:*",
     "@zcode/contracts": "workspace:*",
     "@zcode/dynamic-workflow": "workspace:*",
     "@zcode/session-control": "workspace:*",
@@ -49,6 +51,7 @@
     "marked": "16.4.2",
     "meriyah": "^7.1.1",
     "unbash": "4.0.1",
+    "web-tree-sitter": "0.25.10",
     "yaml": "^2.9.0",
     "zod": "4.6.5"
   },

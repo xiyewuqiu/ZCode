@@ -20,3 +20,14 @@
 
 - 模型设置页不展示 Start Plan / Coding Plan 等账号套餐供应商，只保留用户自行添加的 API Key 供应商。
 - 账号套餐的详情、购买和状态卡片因没有导航入口而不再可达。
+
+## 网络与遥测
+
+- `@zcode/telemetry` 为纯 no-op：不采集、不排队、不上报。
+- 官方 OAuth、账号资料、Coding Plan、云端分享、反馈、营销、云内容、语音、客户端灰度配置等上游业务请求全部禁用；本地 SQLite、设置、provider、插件、MCP 与模型 API 保留。
+- 远程控制 relay 保留；它只做鉴权、配对、心跳与转发。
+
+## 上下文引擎与提示词增强
+
+- Context Engine 见 [context-engine.md](context-engine.md)，Prompt Enhancer 见 [prompt-enhancer.md](prompt-enhancer.md)。
+- 索引与增强均不引入 Python、Docker、外部向量库或原生 C++ 依赖。
