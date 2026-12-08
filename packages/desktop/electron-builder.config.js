@@ -727,6 +727,9 @@ export default {
     "!node_modules/react-dom/**",
   ],
   asarUnpack: [
+    // Context Engine 的 WASM 语法文件必须保持真实文件路径，Emscripten 加载器不能从 asar 内读取。
+    "node_modules/@vscode/tree-sitter-wasm/wasm/*.wasm",
+    "node_modules/web-tree-sitter/**/*.wasm",
     "node_modules/@napi-rs/keyring-*/**/*.node",
     // node-pty 的 target prebuild 还包含 spawn-helper / winpty-agent.exe 等辅助可执行文件，
     // 整个目标目录必须 unpack；其他平台目录已由 files 规则裁剪。
