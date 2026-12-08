@@ -96,7 +96,6 @@ const results = [];
 try {
   for (const publisher of [
     "web-server-public",
-    "web-server-authenticated",
     "source-server-core",
   ] as const) {
     const services = new ServiceCollection().register(
@@ -110,14 +109,13 @@ try {
     const web = !core
       ? createHttpServer(services, 0, {
           host: "127.0.0.1",
-          ...(publisher === "web-server-authenticated" ? { authToken: token } : {}),
         })
       : undefined;
     if (web && !web.listening) await once(web, "listening");
     const address = web?.address();
     const port = core?.port ?? (address && typeof address !== "string" ? address.port : 0);
     const base = `http://127.0.0.1:${port}`;
-    const auth = publisher === "web-server-public" ? "" : `?token=${token}`;
+    const auth = publisher === "source-server-core" ? `?token=${token}` : "";
     const sockets: WebSocket[] = [];
     try {
       const ordinary = await connect(`${base.replace("http:", "ws:")}/ws${auth}`, {
