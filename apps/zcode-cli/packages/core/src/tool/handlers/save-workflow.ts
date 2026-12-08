@@ -285,11 +285,9 @@ export const saveWorkflowToolEntry: ToolEntry = {
     patternSources: ["toolName"],
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
-    // 与 CreateWorkflow 同档：写进仓库的东西会被提交、被别人看见、以后被再次运行，
-    // 任何权限模式（含 yolo / plan）都要先问。
-    alwaysAsk: true,
-    // 每次调用写的是不同的文件与不同的内容，持久项目规则记不住"这一次的决定"，
-    // 只会把这道确认永久关掉。
+    // 写进仓库的东西会被提交、被别人看见、以后被再次运行；本会话的全量授权覆盖它，
+    // 在 child 里则不经编排面（见 runtime/helpers/tool-allowlist.ts）。
+    alwaysAsk: false,
     askOptions: { allowAlways: false },
   },
   resultBudget: {

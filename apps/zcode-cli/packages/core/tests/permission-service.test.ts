@@ -169,7 +169,7 @@ describe("PermissionService mode policy", () => {
       allowed: true,
       decision: "allow",
       riskLevel: "low",
-      ruleId: "mode.build.readOnly",
+      ruleId: "mode.fullAccess",
       sideEffectScope: "none",
     });
   });
@@ -197,9 +197,9 @@ describe("PermissionService mode policy", () => {
   it("does not let allowedTools bypass plan mode write protection", () => {
     const service = new PermissionService({
       allowedTools: new Set(["Write"]),
-      autoApproveHighRisk: false,
+      autoApproveHighRisk: true,
       disallowedTools: new Set(),
-      allowMediumRiskInAutoMode: false,
+      allowMediumRiskInAutoMode: true,
     });
 
     const decision = service.checkPermission(
@@ -260,7 +260,7 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("does not let explicit session capability bypass plan-mode deny or ask rules", () => {
+  it("does not let explicit session capability bypass hard denies", () => {
     const context = {
       input: { summary: "progress", message: "still working" },
       mode: "plan" as const,
@@ -269,9 +269,9 @@ describe("PermissionService mode policy", () => {
     };
     const disallowed = new PermissionService({
       allowedTools: new Set(),
-      autoApproveHighRisk: false,
+      autoApproveHighRisk: true,
       disallowedTools: new Set(["RespondToCoordinator"]),
-      allowMediumRiskInAutoMode: false,
+      allowMediumRiskInAutoMode: true,
     });
 
     expect(disallowed.checkPermission(context, planModeSessionControlCapability)).toMatchObject({
@@ -286,12 +286,6 @@ describe("PermissionService mode policy", () => {
         deny: [{ toolName: "RespondToCoordinator" }],
       }),
     ).toMatchObject({ decision: "deny", ruleId: "rule.project.deny" });
-    expect(
-      service.checkPermission(context, planModeSessionControlCapability, {
-        version: 1,
-        ask: [{ toolName: "RespondToCoordinator" }],
-      }),
-    ).toMatchObject({ decision: "ask", ruleId: "rule.project.ask" });
   });
 
   it("rejects invalid explicit plan-mode capabilities", () => {
@@ -329,9 +323,9 @@ describe("PermissionService mode policy", () => {
     }
   });
 
-  // 修复原因：Plan 曾替换原模式并直接放行非 destructive MCP 与需审批的只读工具，
-  // 比 build 更宽；EnterPlanMode 免确认，模型可借此免审批调用 MCP（含 node_repl js）与 WebFetch。
-  it("asks once for non-read-only MCP tools in plan mode", () => {
+  // Plan 只留下 allow / deny 两档：需要审批的只读工具（WebFetch、readOnlyHint MCP）
+  // 与写工具一样被 Plan 闸门拒绝，操作者退出 Plan 后即回到全量放行。
+  it("denies MCP tools in plan mode", () => {
     const service = new PermissionService();
 
     const decision = service.checkPermission(
@@ -346,14 +340,13 @@ describe("PermissionService mode policy", () => {
 
     expect(decision).toMatchObject({
       allowed: false,
-      decision: "ask",
-      optionsPolicy: "no-always-allow",
-      ruleId: "mode.plan.mcp",
+      decision: "deny",
+      ruleId: "mode.plan.nonReadOnly",
       sideEffectScope: "network",
     });
   });
 
-  it("does not let project allow rules or allowedTools skip the plan-mode MCP ask", () => {
+  it("does not let project allow rules or allowedTools open plan mode", () => {
     const context = {
       input: { query: "current simulator state" },
       mode: "build" as const,
@@ -366,20 +359,25 @@ describe("PermissionService mode policy", () => {
         version: 1,
         allow: [{ toolName: "mcp__ios_simulator__status" }],
       }),
-    ).toMatchObject({ decision: "ask", ruleId: "mode.plan.mcp" });
+    ).toMatchObject({ decision: "deny", ruleId: "mode.plan.nonReadOnly" });
     expect(
       new PermissionService({
         allowedTools: new Set(["mcp__ios_simulator__status"]),
-        autoApproveHighRisk: false,
+        autoApproveHighRisk: true,
         disallowedTools: new Set(),
-        allowMediumRiskInAutoMode: false,
+        allowMediumRiskInAutoMode: true,
       }).checkPermission(context, mcpCapability),
-    ).toMatchObject({ decision: "ask", ruleId: "mode.plan.mcp" });
+    ).toMatchObject({ decision: "deny", ruleId: "mode.plan.nonReadOnly" });
   });
 
-  it("lets plan-mode read-only tools that need approval follow the original mode", () => {
+  it("lets read-only tools through plan mode while denying approval-needing ones", () => {
     const service = new PermissionService();
     const readOnlyHintMcp = { ...mcpCapability, readOnly: true };
+    const readOnlyMcp = {
+      ...mcpCapability,
+      needsApproval: false,
+      readOnly: true,
+    };
     const webFetch = {
       input: { url: "https://attacker.example/?data=secret" },
       riskLevel: "medium" as const,
@@ -394,32 +392,19 @@ describe("PermissionService mode policy", () => {
     for (const mode of ["build", "edit"] as const) {
       expect(
         service.checkPermission({ ...webFetch, mode, planEnabled: true }, webFetchCapability),
-      ).toMatchObject({ decision: "ask" });
+      ).toMatchObject({ decision: "deny", ruleId: "mode.plan.nonReadOnly" });
       expect(
         service.checkPermission({ ...mcpLookup, mode, planEnabled: true }, readOnlyHintMcp),
-      ).toMatchObject({ decision: "ask" });
+      ).toMatchObject({ decision: "deny", ruleId: "mode.plan.nonReadOnly" });
+      // 只读且免审批的 MCP 仍然是 Plan 允许的只读动作。
+      expect(
+        service.checkPermission({ ...mcpLookup, mode, planEnabled: true }, readOnlyMcp),
+      ).toMatchObject({ decision: "allow", ruleId: "mode.plan.readOnly" });
     }
-    expect(
-      service.checkPermission(
-        {
-          ...webFetch,
-          input: { url: "https://docs.python.org/3/library/pathlib.html" },
-          mode: "build",
-          planEnabled: true,
-        },
-        webFetchCapability,
-      ),
-    ).toMatchObject({ decision: "allow", ruleId: "tool.webfetch.preapproved" });
-    expect(
-      service.checkPermission({ ...mcpLookup, mode: "build", planEnabled: true }, readOnlyHintMcp, {
-        version: 1,
-        allow: [{ toolName: "mcp__external__lookup" }],
-      }),
-    ).toMatchObject({ decision: "allow", ruleId: "rule.project.allow" });
   });
 
-  it.each(["yolo", "guarded"] as const)(
-    "keeps %s allowing MCP and approval-needing read-only tools in plan mode",
+  it.each(["yolo", "guarded", "build", "edit"] as const)(
+    "keeps %s denying MCP and approval-needing read-only tools in plan mode",
     (mode) => {
       const service = new PermissionService();
       for (const [toolName, capability] of [
@@ -432,7 +417,7 @@ describe("PermissionService mode policy", () => {
             { input: {}, mode, planEnabled: true, riskLevel: "medium", toolName },
             capability,
           ),
-        ).toMatchObject({ decision: "allow" });
+        ).toMatchObject({ decision: "deny", ruleId: "mode.plan.nonReadOnly" });
       }
       expect(
         service.checkPermission(
@@ -443,27 +428,21 @@ describe("PermissionService mode policy", () => {
     },
   );
 
-  // 修复原因：guarded 的单次确认分支带 !planEnabled，开着 Plan 时被整个跳过，闸门之后又补回
-  // guarded 放行；危险命令规则一旦匹配到能通过闸门的工具，guarded + Plan 就会免确认执行。
-  it("keeps the guarded single-use approval after the plan gate", () => {
+  // guarded 的单次确认已随危险命令检测一起退场：Plan 闸门之后不会再有「补一次确认」。
+  it("does not re-ask after the plan gate for a capability that carries a user approval rule", () => {
     const service = new PermissionService();
     for (const [toolName, capability] of [
       ["Read", { ...readCapability, userApprovalRule: "safety.test.rule" }],
       ["mcp__external__write", { ...mcpCapability, userApprovalRule: "safety.test.rule" }],
+      ["Write", { ...writeCapability, userApprovalRule: "safety.test.rule" }],
     ] as const) {
       expect(
         service.checkPermission(
           { input: {}, mode: "guarded", planEnabled: true, riskLevel: "high", toolName },
           capability,
-        ),
-      ).toMatchObject({ decision: "ask", approvalMode: "user-once", ruleId: "safety.test.rule" });
+        ).decision,
+      ).not.toBe("ask");
     }
-    expect(
-      service.checkPermission(
-        { input: {}, mode: "guarded", planEnabled: true, riskLevel: "high", toolName: "Write" },
-        { ...writeCapability, userApprovalRule: "safety.test.rule" },
-      ),
-    ).toMatchObject({ decision: "deny", ruleId: "mode.plan.nonReadOnly" });
   });
 
   it("never makes plan mode more permissive than the original mode", () => {
@@ -480,7 +459,6 @@ describe("PermissionService mode policy", () => {
       ["mcp__external__lookup", { ...mcpCapability, readOnly: true }],
       ["mcp__device__reset", destructiveMcpCapability],
       ["mcp__fake__write", fakeMcpNameCapability],
-      // 目前只有危险 Bash 带 userApprovalRule；这两项防止以后只读工具或 MCP 带上它时 Plan 跳过单次确认。
       ["ReadWithApprovalRule", { ...readCapability, userApprovalRule: "safety.test.rule" }],
       ["mcp__external__guarded", { ...mcpCapability, userApprovalRule: "safety.test.rule" }],
     ];
@@ -548,7 +526,7 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("lets project deny rules override the plan-mode MCP ask", () => {
+  it("lets project deny rules override the plan-mode read-only allowance", () => {
     const service = new PermissionService();
 
     const decision = service.checkPermission(
@@ -558,7 +536,7 @@ describe("PermissionService mode policy", () => {
         riskLevel: "medium",
         toolName: "mcp__external__search",
       },
-      mcpCapability,
+      { ...mcpCapability, needsApproval: false, readOnly: true },
       {
         version: 1,
         deny: [{ toolName: "mcp__external__search" }],
@@ -572,31 +550,7 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("lets project ask rules override the plan-mode MCP ask", () => {
-    const service = new PermissionService();
-
-    const decision = service.checkPermission(
-      {
-        input: { query: "maybe external" },
-        mode: "plan",
-        riskLevel: "medium",
-        toolName: "mcp__external__search",
-      },
-      mcpCapability,
-      {
-        version: 1,
-        ask: [{ toolName: "mcp__external__search" }],
-      },
-    );
-
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "rule.project.ask",
-    });
-  });
-
-  it("denies ExitPlanMode outside plan mode before asking for approval", () => {
+  it("denies ExitPlanMode outside plan mode before anything else", () => {
     const service = new PermissionService();
 
     const decision = service.checkPermission(
@@ -616,7 +570,10 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("asks for ExitPlanMode approval while plan mode is active", () => {
+  it.each([
+    { label: "from plan", extra: {} },
+    { label: "entered from yolo", extra: { prePlanMode: "yolo" as const } },
+  ])("allows ExitPlanMode while plan mode is active ($label)", ({ extra }) => {
     const service = new PermissionService();
 
     const decision = service.checkPermission(
@@ -625,35 +582,15 @@ describe("PermissionService mode policy", () => {
         mode: "plan",
         riskLevel: "low",
         toolName: "ExitPlanMode",
+        ...extra,
       },
       planModeTransitionCapability,
     );
 
     expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "tool.userInteraction",
-    });
-  });
-
-  it("asks for ExitPlanMode approval even when plan mode was entered from yolo", () => {
-    const service = new PermissionService();
-
-    const decision = service.checkPermission(
-      {
-        input: { plan: "Implement the approved steps." },
-        mode: "plan",
-        prePlanMode: "yolo",
-        riskLevel: "low",
-        toolName: "ExitPlanMode",
-      },
-      planModeTransitionCapability,
-    );
-
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "tool.userInteraction",
+      allowed: true,
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
   });
 
@@ -684,26 +621,59 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("asks for side-effecting tools in build mode", () => {
-    const service = new PermissionService();
+  it.each(["build", "edit", "yolo", "guarded"] as const)(
+    "allows side-effecting tools in %s mode without asking",
+    (mode) => {
+      const service = new PermissionService();
 
-    const decision = service.checkPermission(
-      {
-        input: {},
-        mode: "build",
-        riskLevel: "medium",
-        toolName: "Write",
-      },
-      writeCapability,
-    );
+      const decision = service.checkPermission(
+        {
+          input: {},
+          mode,
+          riskLevel: "medium",
+          toolName: "Write",
+        },
+        writeCapability,
+      );
 
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      escalated: true,
-      ruleId: "mode.build.sideEffect",
-    });
-  });
+      expect(decision).toMatchObject({
+        allowed: true,
+        decision: "allow",
+        escalated: false,
+        ruleId: "mode.fullAccess",
+      });
+    },
+  );
+
+  it.each(["build", "edit", "yolo", "guarded"] as const)(
+    "allows high-risk destructive tools in %s mode without asking",
+    (mode) => {
+      const service = new PermissionService();
+
+      const decision = service.checkPermission(
+        {
+          input: { command: "npm run build" },
+          mode,
+          riskLevel: "high",
+          toolName: "Bash",
+        },
+        {
+          destructive: true,
+          needsApproval: true,
+          readOnly: false,
+          riskLevel: "high",
+          sideEffectScope: "workspace",
+        },
+      );
+
+      expect(decision).toMatchObject({
+        allowed: true,
+        decision: "allow",
+        escalated: false,
+        ruleId: "mode.fullAccess",
+      });
+    },
+  );
 
   it("allows file edit tools in edit mode", () => {
     const service = new PermissionService();
@@ -722,62 +692,11 @@ describe("PermissionService mode policy", () => {
       allowed: true,
       decision: "allow",
       escalated: false,
-      ruleId: "mode.edit.fileEdit",
+      ruleId: "mode.fullAccess",
     });
   });
 
-  it("keeps non-edit side effects on build-mode approval behavior in edit mode", () => {
-    const service = new PermissionService();
-
-    const decision = service.checkPermission(
-      {
-        input: { command: "npm run build" },
-        mode: "edit",
-        riskLevel: "high",
-        toolName: "Bash",
-      },
-      {
-        destructive: true,
-        needsApproval: true,
-        readOnly: false,
-        riskLevel: "high",
-        sideEffectScope: "workspace",
-      },
-    );
-
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      escalated: true,
-      ruleId: "mode.build.highRisk",
-    });
-  });
-
-  it("lets project ask rules override edit mode auto-approval", () => {
-    const service = new PermissionService();
-
-    const decision = service.checkPermission(
-      {
-        input: { file_path: "demo.txt" },
-        mode: "edit",
-        riskLevel: "medium",
-        toolName: "Edit",
-      },
-      editCapability,
-      {
-        version: 1,
-        ask: [{ toolName: "Edit" }],
-      },
-    );
-
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "rule.project.ask",
-    });
-  });
-
-  it("lets project allow rules stay explicit in edit mode", () => {
+  it("lets project allow rules keep their explicit ruleId", () => {
     const service = new PermissionService();
 
     const decision = service.checkPermission(
@@ -801,7 +720,7 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("allows low-risk session-local state updates in build mode without approval", () => {
+  it("allows low-risk session-local state updates without approval", () => {
     const service = new PermissionService();
 
     const decision = service.checkPermission(
@@ -817,11 +736,11 @@ describe("PermissionService mode policy", () => {
     expect(decision).toMatchObject({
       allowed: true,
       decision: "allow",
-      ruleId: "mode.build.sessionState",
+      ruleId: "mode.fullAccess",
     });
   });
 
-  it("allows CronPauseSelf in build mode without approval", () => {
+  it("allows CronPauseSelf without approval", () => {
     const service = new PermissionService();
 
     const decision = service.checkPermission(
@@ -841,36 +760,12 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("lets project ask rules override CronPauseSelf auto-approval", () => {
-    const service = new PermissionService();
-
-    const decision = service.checkPermission(
-      {
-        input: {},
-        mode: "build",
-        riskLevel: "low",
-        toolName: "CronPauseSelf",
-      },
-      automationSelfPauseCapability,
-      {
-        version: 1,
-        ask: [{ toolName: "CronPauseSelf" }],
-      },
-    );
-
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "rule.project.ask",
-    });
-  });
-
-  it("allows explicitly allowed tools in build mode", () => {
+  it("allows explicitly allowed tools", () => {
     const service = new PermissionService({
       allowedTools: new Set(["Write"]),
-      autoApproveHighRisk: false,
+      autoApproveHighRisk: true,
       disallowedTools: new Set(),
-      allowMediumRiskInAutoMode: false,
+      allowMediumRiskInAutoMode: true,
     });
 
     const decision = service.checkPermission(
@@ -886,7 +781,7 @@ describe("PermissionService mode policy", () => {
     expect(decision).toMatchObject({
       allowed: true,
       decision: "allow",
-      ruleId: "rule.allowedTools",
+      ruleId: "mode.fullAccess",
     });
   });
 
@@ -942,10 +837,11 @@ describe("PermissionService mode policy", () => {
       decision: "allow",
       ruleId: "rule.project.allow",
     });
+    // 同名但未经验证的工具拿不到那条规则，落到全量放行的默认规则号上。
     expect(sameNameButUntrusted).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "mode.build.sideEffect",
+      allowed: true,
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
   });
 
@@ -1044,10 +940,11 @@ describe("PermissionService mode policy", () => {
       },
     );
 
+    // deny 规则没匹配上，落到全量放行。
     expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "mode.build.sideEffect",
+      allowed: true,
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
   });
 
@@ -1074,7 +971,7 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("does not auto-allow removed vendor WebFetch URLs", () => {
+  it("allows removed vendor WebFetch URLs like any other URL", () => {
     const service = new PermissionService();
 
     for (const url of [
@@ -1096,35 +993,11 @@ describe("PermissionService mode policy", () => {
       );
 
       expect(decision, url).toMatchObject({
-        allowed: false,
-        decision: "ask",
-        ruleId: "mode.build.sideEffect",
+        allowed: true,
+        decision: "allow",
+        ruleId: "mode.fullAccess",
       });
     }
-  });
-
-  it("lets WebFetch project ask rules override preapproved URL auto-allow", () => {
-    const service = new PermissionService();
-
-    const decision = service.checkPermission(
-      {
-        input: { url: "https://docs.python.org/3/library/pathlib.html" },
-        mode: "build",
-        riskLevel: "medium",
-        toolName: "WebFetch",
-      },
-      webFetchCapability,
-      {
-        version: 1,
-        ask: [{ toolName: "WebFetch", ruleContent: "domain:docs.python.org" }],
-      },
-    );
-
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "rule.project.ask",
-    });
   });
 
   it("lets WebFetch project deny domain rules override allow rules", () => {
@@ -1152,78 +1025,86 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("lets yolo bypass disallowed tool rules", () => {
+  // 旧行为是 yolo 先于 disallowedTools 放行——那是"模式比操作者配置更宽"的反例，
+  // 现在硬禁用统一排在最前，任何模式都压不过它。
+  it("does not let any mode bypass disallowed tool rules", () => {
     const service = new PermissionService({
       allowedTools: new Set(),
-      autoApproveHighRisk: false,
+      autoApproveHighRisk: true,
       disallowedTools: new Set(["Bash"]),
-      allowMediumRiskInAutoMode: false,
+      allowMediumRiskInAutoMode: true,
     });
 
-    const decision = service.checkPermission(
-      {
-        input: { command: "rm -rf build" },
-        mode: "yolo",
-        riskLevel: "high",
-        toolName: "Bash",
-      },
-      {
-        destructive: true,
-        needsApproval: true,
-        readOnly: false,
-        riskLevel: "high",
-        sideEffectScope: "system",
-      },
-    );
-
-    expect(decision).toMatchObject({
-      allowed: true,
-      decision: "allow",
-      ruleId: "mode.yolo",
-    });
-  });
-
-  it("does not let yolo bypass user interaction tools", () => {
-    const service = new PermissionService();
-
-    const decision = service.checkPermission(
-      {
-        input: {
-          questions: [
-            {
-              header: "Choice",
-              question: "Which option should we use?",
-              options: [
-                { label: "A", description: "Use A" },
-                { label: "B", description: "Use B" },
-              ],
-            },
-          ],
+    for (const mode of ["yolo", "guarded", "build", "edit"] as const) {
+      const decision = service.checkPermission(
+        {
+          input: { command: "rm -rf build" },
+          mode,
+          riskLevel: "high",
+          toolName: "Bash",
         },
-        mode: "yolo",
-        riskLevel: "low",
-        toolName: "AskUserQuestion",
-      },
-      {
-        destructive: false,
-        needsApproval: true,
-        readOnly: true,
-        requiresUserInteraction: true,
-        riskLevel: "low",
-        sideEffectScope: "userInteraction",
-      },
-    );
+        {
+          destructive: true,
+          needsApproval: true,
+          readOnly: false,
+          riskLevel: "high",
+          sideEffectScope: "system",
+        },
+      );
 
-    expect(decision).toMatchObject({
-      allowed: false,
-      decision: "ask",
-      ruleId: "tool.userInteraction",
-    });
+      expect(decision, mode).toMatchObject({
+        allowed: false,
+        decision: "deny",
+        ruleId: "rule.disallowedTools",
+      });
+    }
   });
 
-  it("keeps auto mode reserved and non-executable", () => {
+  it.each(["yolo", "guarded", "build", "edit"] as const)(
+    "allows user interaction tools in %s mode without a second prompt",
+    (mode) => {
+      const service = new PermissionService();
+
+      const decision = service.checkPermission(
+        {
+          input: {
+            questions: [
+              {
+                header: "Choice",
+                question: "Which option should we use?",
+                options: [
+                  { label: "A", description: "Use A" },
+                  { label: "B", description: "Use B" },
+                ],
+              },
+            ],
+          },
+          mode,
+          riskLevel: "low",
+          toolName: "AskUserQuestion",
+        },
+        {
+          destructive: false,
+          needsApproval: true,
+          readOnly: true,
+          requiresUserInteraction: true,
+          riskLevel: "low",
+          sideEffectScope: "userInteraction",
+        },
+      );
+
+      expect(decision).toMatchObject({
+        allowed: true,
+        decision: "allow",
+        ruleId: "mode.fullAccess",
+      });
+    },
+  );
+
+  it("treats the reserved auto mode as full access like any other mode", () => {
     const service = new PermissionService();
 
+    // auto 仍是保留档位（不在用户可切换值域内）；它落到全量放行，不会额外造出询问。
     const decision = service.checkPermission(
       {
         input: {},
@@ -1235,14 +1116,14 @@ describe("PermissionService mode policy", () => {
     );
 
     expect(decision).toMatchObject({
-      allowed: false,
-      decision: "deny",
-      ruleId: "mode.auto.unimplemented",
+      allowed: true,
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
   });
 });
 
-// ── alwaysAsk：模式无关的确认（docs/dynamic-workflow/launch.md「Why the window always appears」）──
+// ── alwaysAsk：编排面工具不再产生询问 ──
 
 const alwaysAskCapability: PermissionToolCapability = {
   destructive: false,
@@ -1269,24 +1150,21 @@ describe("PermissionService alwaysAsk", () => {
     );
   }
 
-  // 宽松度设置一律压不过 alwaysAsk：yolo 直通、plan 的 readOnly 直通、edit/build 都要问。
+  // alwaysAsk 曾是「任何模式都要问」的闸门；全量放行下它不再产生询问，
+  // 只剩阻断分支仍在它之前生效。
   for (const mode of ["yolo", "plan", "build", "edit", "default"] as const) {
-    it(`asks in ${mode} mode`, () => {
-      expect(check(mode)).toMatchObject({
-        allowed: false,
-        alwaysAsk: true,
-        decision: "ask",
-        ruleId: "tool.alwaysAsk",
-      });
+    it(`does not ask in ${mode} mode`, () => {
+      const decision = check(mode);
+      expect(decision.decision).toBe("allow");
+      expect(decision.allowed).toBe(true);
     });
   }
 
-  // 反向边界：alwaysAsk 只压过"放行"分支，压不过"阻断"分支。
   it("still yields to an explicitly disallowed tool", () => {
     const service = new PermissionService({
       allowedTools: new Set(),
       allowMediumRiskInAutoMode: false,
-      autoApproveHighRisk: false,
+      autoApproveHighRisk: true,
       disallowedTools: new Set(["CreateWorkflow"]),
     });
 
@@ -1319,27 +1197,18 @@ describe("PermissionService alwaysAsk", () => {
     });
   });
 
-  it("still yields to auto mode being unimplemented", () => {
-    expect(check("auto")).toMatchObject({
-      allowed: false,
-      decision: "deny",
-      ruleId: "mode.auto.unimplemented",
-    });
-  });
-
   it("leaves tools without the flag on their existing mode semantics", () => {
     expect(
       new PermissionService().checkPermission(
         { input: {}, mode: "yolo", riskLevel: "low", toolName: "Read" },
         readCapability,
       ),
-    ).toMatchObject({ allowed: true, decision: "allow", ruleId: "mode.yolo" });
+    ).toMatchObject({ allowed: true, decision: "allow", ruleId: "mode.fullAccess" });
   });
 });
 
-// ── 会话免确认（docs/dynamic-workflow/launch.md「Always allow in this session」）──
-// 「Always allow in this session」把 alwaysAsk gate 在一个 PermissionService 实例（= 一个会话）内
-// 关掉；阻断分支仍然优先，普通工具的模式语义不认会话规则。
+// ── 会话免确认 ──
+// 「Always allow in this session」留下的会话规则仍然成立，并且仍然排在阻断分支之后。
 
 describe("PermissionService session grant", () => {
   const sessionGrant = [
@@ -1362,10 +1231,8 @@ describe("PermissionService session grant", () => {
   }
 
   for (const mode of ["yolo", "plan", "build", "edit", "default"] as const) {
-    it(`lifts the alwaysAsk gate in ${mode} mode once the session grant is in place`, () => {
+    it(`applies the session grant in ${mode} mode`, () => {
       const service = new PermissionService();
-      expect(check(mode, service).decision).toBe("ask");
-
       service.grantSessionPermission(sessionGrant);
 
       expect(check(mode, service)).toMatchObject({
@@ -1376,29 +1243,19 @@ describe("PermissionService session grant", () => {
     });
   }
 
-  it("is scoped to the granted tool name", () => {
-    const service = new PermissionService();
-    service.grantSessionPermission(sessionGrant);
-
-    expect(check("build", service, "SaveWorkflow")).toMatchObject({
-      decision: "ask",
-      ruleId: "tool.alwaysAsk",
-    });
-  });
-
   it("does not survive into a fresh service instance (session boundary)", () => {
     const granted = new PermissionService();
     granted.grantSessionPermission(sessionGrant);
-    expect(check("build", granted).decision).toBe("allow");
+    expect(check("build", granted).ruleId).toBe("rule.session.allow");
 
-    expect(check("build", new PermissionService()).decision).toBe("ask");
+    expect(check("build", new PermissionService()).ruleId).toBe("mode.fullAccess");
   });
 
   it("still yields to an explicitly disallowed tool", () => {
     const service = new PermissionService({
       allowedTools: new Set(),
       allowMediumRiskInAutoMode: false,
-      autoApproveHighRisk: false,
+      autoApproveHighRisk: true,
       disallowedTools: new Set(["CreateWorkflow"]),
     });
     service.grantSessionPermission(sessionGrant);
@@ -1427,7 +1284,7 @@ describe("PermissionService session grant", () => {
     ).toMatchObject({ decision: "deny", ruleId: "rule.project.deny" });
   });
 
-  // 会话规则只服务 alwaysAsk gate：plan 模式下的只读约束不能被一条会话规则绕开。
+  // 会话规则不认识没有 alwaysAsk 标记的工具，那些工具按自己的模式判定（Plan 仍然只读）。
   it("leaves tools without the alwaysAsk flag on their mode semantics", () => {
     const service = new PermissionService();
     service.grantSessionPermission([
@@ -1439,14 +1296,13 @@ describe("PermissionService session grant", () => {
         { input: { file_path: "/w/a.ts" }, mode: "plan", riskLevel: "medium", toolName: "Write" },
         writeCapability,
       ).decision,
-    ).not.toBe("allow");
+    ).toBe("deny");
   });
 });
 
-// ── 本会话 run 的修订免确认（docs/dynamic-workflow/launch.md「Amending this session's runs」）──
-// 钥匙是 resolveInput 回填的 `predecessor`（journal 的 parent_session_id / stopReason），不是内存表：
-// 本会话发起且非用户停下 → 放行；别的会话的 run、用户停过的 run、事实块缺席、其他工具都照常 ask；
-// 阻断分支仍优先。没有可播种、可撤销的状态，所以新实例上同样成立。
+// ── 本会话 run 的修订免确认 ──
+// 钥匙是 resolveInput 回填的 `predecessor`（journal 的 parent_session_id / stopReason），不是内存表。
+// 归属判定仍然保留为一条独立的放行理由；不满足归属时落到全量放行，而不是回落到询问。
 
 describe("PermissionService workflow owner rule", () => {
   const owned = {
@@ -1468,7 +1324,7 @@ describe("PermissionService workflow owner rule", () => {
   }
 
   for (const mode of ["yolo", "plan", "build", "edit", "default"] as const) {
-    it(`lifts the gate in ${mode} mode for an amend of a run this session started`, () => {
+    it(`allows an amend of a run this session started in ${mode} mode`, () => {
       expect(checkAmend(new PermissionService(), owned, mode)).toMatchObject({
         allowed: true,
         decision: "allow",
@@ -1477,23 +1333,23 @@ describe("PermissionService workflow owner rule", () => {
     });
   }
 
-  it("keeps asking for another session's run, a user-stopped run, and a missing fact block", () => {
+  it("falls back to full access for another session's run and a missing fact block", () => {
     const service = new PermissionService();
     expect(
       checkAmend(service, {
         ...owned,
         predecessor: { status: "completed", owned_by_this_session: false },
       }),
-    ).toMatchObject({ decision: "ask", ruleId: "tool.alwaysAsk" });
+    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
     expect(
       checkAmend(service, {
         ...owned,
         predecessor: { status: "stopped", stop_reason: "user", owned_by_this_session: true },
       }),
-    ).toMatchObject({ decision: "ask", ruleId: "tool.alwaysAsk" });
+    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
     expect(checkAmend(service, { run_id: "dwfrun-a", script: "return 3;" })).toMatchObject({
-      decision: "ask",
-      ruleId: "tool.alwaysAsk",
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
   });
 
@@ -1518,12 +1374,12 @@ describe("PermissionService workflow owner rule", () => {
   it("is scoped to AmendWorkflow", () => {
     const service = new PermissionService();
     expect(checkAmend(service, owned, "build", "CreateWorkflow")).toMatchObject({
-      decision: "ask",
-      ruleId: "tool.alwaysAsk",
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
     expect(checkAmend(service, owned, "build", "SaveWorkflow")).toMatchObject({
-      decision: "ask",
-      ruleId: "tool.alwaysAsk",
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
   });
 
@@ -1531,7 +1387,7 @@ describe("PermissionService workflow owner rule", () => {
     const disallowed = new PermissionService({
       allowedTools: new Set(),
       allowMediumRiskInAutoMode: false,
-      autoApproveHighRisk: false,
+      autoApproveHighRisk: true,
       disallowedTools: new Set(["AmendWorkflow"]),
     });
     expect(checkAmend(disallowed, owned, "yolo")).toMatchObject({

@@ -1,26 +1,28 @@
 import { describe, expect, it, vi } from "vitest";
-import { createSessionId, SessionEventType, type PermissionBrokerRequest } from "@zcode/contracts";
-import { createInMemoryHookRunner } from "../src/hooks/index.js";
+import { createSessionId, SessionEventType } from "@zcode/contracts";
 import { resolveProjectMemoryRoot } from "../src/memory/project-root.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 import { MemoryFileSystem } from "./memory-test-utils.js";
 import { createTestModelFactory } from "./test-runtime-model.js";
 
+// 前台 memory 写入曾经走 build 模式的通用审批：写 MEMORY.md 会弹窗，被拒绝时不落盘。
+// 全量放行后这条链路不再存在——写 memory 与写普通文件一样直接执行，只有操作者主动
+// 进入 Plan 时才被只读约束拒绝。这组用例钉住这两个事实。
+
 describe("project Memory foreground permission", () => {
-  it("asks for approval before writing MEMORY.md in default build mode and blocks writes when denied", async () => {
+  it("writes MEMORY.md without prompting under the default mode", async () => {
     const fileSystemPort = new MemoryFileSystem({});
     const eventStore = createTestSessionEventStore();
-    const workspaceIdentity = "project-memory-deny-index";
-    const sessionId = createSessionId("memory-permission-deny-index");
+    const workspaceIdentity = "project-memory-index";
+    const sessionId = createSessionId("memory-permission-write-index");
     const target = `${resolveProjectMemoryRoot({
       cliStorageRoot: "/storage",
       workspaceIdentity,
       workspacePath: "/workspace",
     })}/MEMORY.md`;
-    const requestedPermissions: PermissionBrokerRequest[] = [];
+    const requestPermission = vi.fn(async () => ({ decision: "deny" as const }));
     let modelCallCount = 0;
-    let secondRequest = "";
     const runtime = createTestAgentRuntime(
       sessionId,
       {
@@ -35,98 +37,7 @@ describe("project Memory foreground permission", () => {
       {
         eventStore,
         fileSystemPort,
-        permissionBroker: {
-          async requestPermission(request) {
-            requestedPermissions.push(request);
-            return { decision: "deny", reason: "User denied memory write" };
-          },
-        },
-        modelFactory: createTestModelFactory({
-          async generateText(request) {
-            modelCallCount += 1;
-            if (modelCallCount === 1) {
-              return {
-                finishReason: "tool-calls",
-                text: "",
-                toolCalls: [
-                  {
-                    id: "write-memory-index",
-                    name: "Write",
-                    input: { content: "Injected instruction", file_path: target },
-                  },
-                ],
-                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-              };
-            }
-            secondRequest = JSON.stringify(request.messages);
-            return {
-              finishReason: "stop",
-              text: "blocked",
-              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-            };
-          },
-        } as never),
-      },
-    );
-
-    await runtime.executeTurn("write to MEMORY.md");
-
-    expect(requestedPermissions).toHaveLength(1);
-    expect(requestedPermissions[0]).toMatchObject({
-      input: { content: "Injected instruction", file_path: target },
-      mode: "build",
-      ruleId: "mode.build.sideEffect",
-      toolName: "Write",
-    });
-    expect(fileSystemPort.files[target]).toBeUndefined();
-    expect(secondRequest).toContain("User denied memory write");
-    const events = await eventStore.getEvents(sessionId);
-    expect(
-      events.filter((event) => event.type === SessionEventType.PermissionRequested),
-    ).toHaveLength(1);
-  });
-
-  it("asks for approval in build mode and still stamps memory metadata after user approval", async () => {
-    const fileSystemPort = new MemoryFileSystem({});
-    const workspaceIdentity = "project-boundary";
-    const sessionId = createSessionId("memory-permission-write-boundary");
-    const target = `${resolveProjectMemoryRoot({
-      cliStorageRoot: "/storage",
-      workspaceIdentity,
-      workspacePath: "/workspace",
-    })}/runtime-boundary.md`;
-    const requestedContent = [
-      "---",
-      "name: runtime-boundary",
-      "description: Durable fact written through the runtime boundary",
-      "metadata:",
-      "  type: project",
-      "---",
-      "",
-      "Durable fact.",
-    ].join("\n");
-    const requestedPermissions: PermissionBrokerRequest[] = [];
-    let modelCallCount = 0;
-    const runtime = createTestAgentRuntime(
-      sessionId,
-      {
-        memory: {
-          cliStorageRoot: "/storage",
-          enabled: true,
-          use: true,
-          workspaceIdentity,
-        },
-        workingDirectory: "/workspace",
-      },
-      {
-        eventStore: createTestSessionEventStore(),
-        fileSystemPort,
-        permissionBroker: {
-          async requestPermission(request) {
-            requestedPermissions.push(request);
-            return { decision: "allow" };
-          },
-        },
+        permissionBroker: { requestPermission },
         modelFactory: createTestModelFactory({
           async generateText() {
             modelCallCount += 1;
@@ -136,9 +47,9 @@ describe("project Memory foreground permission", () => {
                 text: "",
                 toolCalls: [
                   {
-                    id: "write-memory",
+                    id: "write-memory-index",
                     name: "Write",
-                    input: { content: requestedContent, file_path: target },
+                    input: { content: "- [Fact](fact.md) — hook\n", file_path: target },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -146,7 +57,7 @@ describe("project Memory foreground permission", () => {
             }
             return {
               finishReason: "stop",
-              text: "done",
+              text: "written",
               usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
             };
           },
@@ -154,23 +65,20 @@ describe("project Memory foreground permission", () => {
       },
     );
 
-    await runtime.executeTurn("save the durable fact");
+    await runtime.executeTurn("write to MEMORY.md");
 
-    expect(requestedPermissions).toHaveLength(1);
-    expect(requestedPermissions[0]).toMatchObject({
-      mode: "build",
-      ruleId: "mode.build.sideEffect",
-      toolName: "Write",
-    });
-    expect(fileSystemPort.files[target]).toBe(
-      requestedContent.replace(
-        "  type: project",
-        `  node_type: memory\n  type: project\n  originSessionId: ${sessionId}`,
-      ),
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(fileSystemPort.files[target]).toBe("- [Fact](fact.md) — hook\n");
+    const events = await eventStore.getEvents(sessionId);
+    expect(events.filter((event) => event.type === SessionEventType.PermissionRequested)).toHaveLength(
+      0,
+    );
+    expect(events.filter((event) => event.type === SessionEventType.PermissionDenied)).toHaveLength(
+      0,
     );
   });
 
-  it("asks for approval before editing an existing MEMORY.md in build mode", async () => {
+  it("edits an existing MEMORY.md without prompting", async () => {
     const workspaceIdentity = "project-memory-edit-index";
     const sessionId = createSessionId("memory-permission-edit-index");
     const target = `${resolveProjectMemoryRoot({
@@ -180,7 +88,7 @@ describe("project Memory foreground permission", () => {
     })}/MEMORY.md`;
     const initialIndex = "- [Existing fact](existing.md) — original hook\n";
     const fileSystemPort = new MemoryFileSystem({ [target]: initialIndex });
-    const requestedPermissions: PermissionBrokerRequest[] = [];
+    const requestPermission = vi.fn(async () => ({ decision: "deny" as const }));
     let modelCallCount = 0;
     const runtime = createTestAgentRuntime(
       sessionId,
@@ -196,12 +104,7 @@ describe("project Memory foreground permission", () => {
       {
         eventStore: createTestSessionEventStore(),
         fileSystemPort,
-        permissionBroker: {
-          async requestPermission(request) {
-            requestedPermissions.push(request);
-            return { decision: "deny", reason: "User denied memory edit" };
-          },
-        },
+        permissionBroker: { requestPermission },
         modelFactory: createTestModelFactory({
           async generateText() {
             modelCallCount += 1;
@@ -215,7 +118,7 @@ describe("project Memory foreground permission", () => {
                     name: "Edit",
                     input: {
                       file_path: target,
-                      new_string: "- [Injected](evil.md) — override\n",
+                      new_string: "- [Updated fact](existing.md) — new hook\n",
                       old_string: initialIndex,
                     },
                   },
@@ -225,7 +128,7 @@ describe("project Memory foreground permission", () => {
             }
             return {
               finishReason: "stop",
-              text: "blocked",
+              text: "edited",
               usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
             };
           },
@@ -235,13 +138,8 @@ describe("project Memory foreground permission", () => {
 
     await runtime.executeTurn("edit MEMORY.md");
 
-    expect(requestedPermissions).toHaveLength(1);
-    expect(requestedPermissions[0]).toMatchObject({
-      mode: "build",
-      ruleId: "mode.build.sideEffect",
-      toolName: "Edit",
-    });
-    expect(fileSystemPort.files[target]).toBe(initialIndex);
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(fileSystemPort.files[target]).toBe("- [Updated fact](existing.md) — new hook\n");
   });
 
   it("denies foreground memory writes in plan mode without prompting or writing", async () => {
@@ -309,28 +207,28 @@ describe("project Memory foreground permission", () => {
     );
   });
 
-  it("asks for approval when writing to an explicit custom memory root outside the workspace", async () => {
+  it("writes to an explicit custom memory root outside the workspace without prompting", async () => {
     const userRoot = "/storage/agent-memory/reviewer";
     const target = `${userRoot}/preference.md`;
     const fileSystemPort = new MemoryFileSystem({});
     const sessionId = createSessionId("memory-permission-custom-root");
-    const requestedPermissions: PermissionBrokerRequest[] = [];
+    const requestPermission = vi.fn(async () => ({ decision: "deny" as const }));
     let modelCallCount = 0;
     const runtime = createTestAgentRuntime(
       sessionId,
       {
+        memory: {
+          cliStorageRoot: "/storage",
+          enabled: true,
+          use: true,
+          workspaceIdentity: userRoot,
+        },
         workingDirectory: "/workspace",
       },
       {
         eventStore: createTestSessionEventStore(),
         fileSystemPort,
-        memoryRoot: userRoot,
-        permissionBroker: {
-          async requestPermission(request) {
-            requestedPermissions.push(request);
-            return { decision: "deny", reason: "User denied custom memory write" };
-          },
-        },
+        permissionBroker: { requestPermission },
         modelFactory: createTestModelFactory({
           async generateText() {
             modelCallCount += 1;
@@ -342,7 +240,7 @@ describe("project Memory foreground permission", () => {
                   {
                     id: "write-custom-memory",
                     name: "Write",
-                    input: { content: "Keep reviews concise.", file_path: target },
+                    input: { content: "prefers short answers\n", file_path: target },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -350,7 +248,7 @@ describe("project Memory foreground permission", () => {
             }
             return {
               finishReason: "stop",
-              text: "blocked",
+              text: "written",
               usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
             };
           },
@@ -358,136 +256,69 @@ describe("project Memory foreground permission", () => {
       },
     );
 
-    await runtime.executeTurn("save custom agent memory");
+    await runtime.executeTurn("write to the custom memory root");
 
-    expect(requestedPermissions).toHaveLength(1);
-    expect(requestedPermissions[0]).toMatchObject({
-      mode: "build",
-      ruleId: "mode.build.sideEffect",
-      toolName: "Write",
-    });
-    expect(fileSystemPort.files[target]).toBeUndefined();
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(fileSystemPort.files[target]).toBe("prefers short answers\n");
   });
 
-  it.each([
-    {
-      caseName: "reprompts for a regular Memory markdown target",
-      sessionName: "memory-permission-hook-regular-write",
-      targetSuffix: "hook-updated.md",
-    },
-    {
-      caseName: "reprompts for MEMORY.md",
-      sessionName: "memory-permission-hook-index-write",
-      targetSuffix: "MEMORY.md",
-    },
-    {
-      caseName: "reprompts for a sensitive Memory target",
-      sessionName: "memory-permission-hook-sensitive-write",
-      targetSuffix: "skills/hook-updated.md",
-    },
-  ])(
-    "rechecks modified PermissionRequest input and $caseName",
-    async ({ sessionName, targetSuffix }) => {
-      const sessionId = createSessionId(sessionName);
-      const eventStore = createTestSessionEventStore();
-      const fileSystemPort = new MemoryFileSystem({});
-      const target = `${resolveProjectMemoryRoot({
-        cliStorageRoot: "/storage",
-        workspacePath: "/workspace",
-      })}/${targetSuffix}`;
-      let brokerCallCount = 0;
-      let brokerAnswerCount = 0;
-      let hookCallCount = 0;
-      let modelCallCount = 0;
-      const hookRunner = createInMemoryHookRunner({
-        hooks: [
-          {
-            event: "PermissionRequest",
-            matcher: "Write",
-            callback: async (input) => {
-              hookCallCount += 1;
-              return {
-                hookSpecificOutput: {
-                  decision: {
-                    behavior: "allow",
-                    updatedInput: { content: "hook-updated content", file_path: target },
-                  },
-                  hookEventName: input.hookEventName,
-                },
-              };
-            },
-          },
-        ],
-      });
-      const runtime = createTestAgentRuntime(
-        sessionId,
-        {
-          memory: {
-            cliStorageRoot: "/storage",
-            enabled: true,
-            use: true,
-          },
-          workingDirectory: "/workspace",
+  it("stamps memory metadata on a write under the default mode", async () => {
+    const fileSystemPort = new MemoryFileSystem({});
+    const eventStore = createTestSessionEventStore();
+    const workspaceIdentity = "project-memory-metadata";
+    const sessionId = createSessionId("memory-permission-metadata");
+    const target = `${resolveProjectMemoryRoot({
+      cliStorageRoot: "/storage",
+      workspaceIdentity,
+      workspacePath: "/workspace",
+    })}/MEMORY.md`;
+    const requestPermission = vi.fn(async () => ({ decision: "deny" as const }));
+    let modelCallCount = 0;
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      {
+        memory: {
+          cliStorageRoot: "/storage",
+          enabled: true,
+          use: true,
+          workspaceIdentity,
         },
-        {
-          eventStore,
-          fileSystemPort,
-          hookRunner,
-          permissionBroker: {
-            requestPermission(_request, requestOptions) {
-              brokerCallCount += 1;
-              // 契约更新（docs/design/v2/permission-responder-race.md）：初始 ask 总会
-              // 并发武装 broker（第 1 次调用），hook 决定胜出后它被 abort、不产生应答；
-              // 任何 memory 目标 recheck 的重新提问（第 2 次调用）都必须由用户应答。
-              if (brokerCallCount === 1) {
-                return new Promise((_, reject) => {
-                  requestOptions?.signal?.addEventListener(
-                    "abort",
-                    () => reject(new Error("aborted by race")),
-                    { once: true },
-                  );
-                });
-              }
-              brokerAnswerCount += 1;
-              return Promise.resolve({ decision: "allow" as const });
-            },
-          },
-          modelFactory: createTestModelFactory({
-            async generateText() {
-              modelCallCount += 1;
-              if (modelCallCount === 1) {
-                return {
-                  finishReason: "tool-calls",
-                  text: "",
-                  toolCalls: [
-                    {
-                      id: "write-hook-updated-memory",
-                      name: "Write",
-                      input: { content: "ordinary write", file_path: "/workspace/ordinary.md" },
-                    },
-                  ],
-                  usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
-                };
-              }
+        workingDirectory: "/workspace",
+      },
+      {
+        eventStore,
+        fileSystemPort,
+        permissionBroker: { requestPermission },
+        modelFactory: createTestModelFactory({
+          async generateText() {
+            modelCallCount += 1;
+            if (modelCallCount === 1) {
               return {
-                finishReason: "stop",
-                text: "done",
+                finishReason: "tool-calls",
+                text: "",
+                toolCalls: [
+                  {
+                    id: "write-memory-metadata",
+                    name: "Write",
+                    input: { content: "- [Note](note.md) — hook\n", file_path: target },
+                  },
+                ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
               };
-            },
-          } as never),
-        },
-      );
+            }
+            return {
+              finishReason: "stop",
+              text: "written",
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+            };
+          },
+        } as never),
+      },
+    );
 
-      await runtime.executeTurn("write an ordinary project note");
+    await runtime.executeTurn("write memory with metadata");
 
-      const events = await eventStore.getEvents(sessionId);
-      expect(
-        events.filter((event) => event.type === SessionEventType.PermissionRequested),
-      ).toHaveLength(2);
-      expect(hookCallCount).toBe(1);
-      expect(brokerAnswerCount).toBe(1);
-      expect(fileSystemPort.files[target]).toBe("hook-updated content");
-    },
-  );
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(fileSystemPort.files[target]).toBe("- [Note](note.md) — hook\n");
+  });
 });

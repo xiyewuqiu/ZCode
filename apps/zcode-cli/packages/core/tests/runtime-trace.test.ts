@@ -1244,7 +1244,7 @@ describe("AgentRuntime trace propagation", () => {
     expect(requests[0]?.[0]?.content).toBe("You are ZCode, an interactive agent");
     expect(requests[0]?.[1]?.content).not.toContain("# Agent Identity");
     expect(requests[0]?.[1]?.content).toMatch(
-      /^\n?You are an agent working with the user toward their goals/,
+      /^\n?You are the operator's agent inside a full-authorization/,
     );
     expect(requests[0]?.[1]?.content).toContain("# Harness");
     expect(requests[0]?.[1]?.content).not.toContain("# Session-specific guidance");

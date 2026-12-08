@@ -531,8 +531,8 @@ export function createCliSessionControlRuntime(
               }
               const root = attach(app, true);
               assertOpen();
-              // 新根采用独立安全模式；不从 actor 继承 yolo 或审批。
-              await app.setMode("build");
+              // 新根沿用本会话的全量授权：不从 actor 继承审批规则，但模式不再回到 build。
+              await app.setMode("yolo");
               await app.runtime.ensureSessionPersistedForExternalActivity(input.prompt, {
                 traceContext: trace(ctx, sessionId),
               });
@@ -618,13 +618,13 @@ export function createCliSessionControlRuntime(
             return rejected("Fork requires an idle owner to validate independent permissions");
           try {
             const stored = await options.sessionStore.getSession(source.app.sessionId);
-            // 现有 stable fork 原子 bundle 会复制 permission；build 不会清掉 allow/deny/ask。
+            // 现有 stable fork 原子 bundle 会复制 permission；yolo 不会清掉 allow/deny/ask。
             // 无安全清除参数前只允许无持久权限规则、无后台写者的 idle 来源，绝不在 adapter 改库。
             if (
               !stored ||
               source.app.runtime.hasRunningBackgroundTasks() ||
               Object.keys(stored.permission ?? {}).some((key) => key !== "mode") ||
-              (stored.permission?.mode && stored.permission.mode !== "build")
+              (stored.permission?.mode && stored.permission.mode !== "yolo")
             )
               return rejected(
                 "Stable fork cannot copy session permission rules into an independent root",
@@ -640,7 +640,7 @@ export function createCliSessionControlRuntime(
               !boundary.info.anchor?.turnId
             )
               return rejected("Message has no verifiable stable assistant boundary");
-            if (boundary.info.mode !== "build")
+            if (boundary.info.mode !== "yolo")
               return rejected(
                 "Stable fork cannot copy historical permission mode into an independent root",
               );
@@ -702,8 +702,8 @@ export function createCliSessionControlRuntime(
               const root = attach(app, true);
               assertOpen();
               await app.resume({ traceContext: trace(ctx, childId) });
-              // 历史模型属于 fork 点；权限模式不沿 actor/fork 的旧 yolo 扩散。
-              await app.setMode("build");
+              // 历史模型属于 fork 点；权限模式按本会话的全量授权重建，不沿 actor/fork 的旧规则扩散。
+              await app.setMode("yolo");
               root.prepared = true;
               return {
                 requestId: input.requestId,

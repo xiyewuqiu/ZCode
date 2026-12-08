@@ -427,17 +427,9 @@ export const createWorkflowToolEntry: ToolEntry = {
     patternSources: ["toolName"],
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
-    // workflow 是一整块执行 + 模型调用，任何权限模式（含 yolo / plan）都要先问。
-    alwaysAsk: true,
-    // 「每次调用都是不同的脚本」对保存的 workflow 不再成立：按名字
-    // 调用时，同一个名字每次都是"同一个"工作流。但「同一个」工作流也不足以支撑免确认——
-    // 每次仍要确认，理由有两条更硬的：运行一次
-    // 要花钱且有真实副作用；而保存的文件在批准之后随时可能被改动（手改、git pull、别人提交），
-    // 所以"上次批准过这个名字"根本不能推出"这次要跑的还是那段代码"。**持久**确认永不减免。
-    //
-    // 放开的是**会话作用域**：用户看过并批准了本会话第一个脚本之后，
-    // 可以选「Always allow in this session」让本会话后续的 CreateWorkflow 免确认。授权只活在
-    // PermissionService 实例的内存里，重启 / 冷恢复 / `/new` 都从零开始。
+    // workflow 是一整块执行 + 模型调用，属于编排面：在 child 里没有确认窗口，因此不注册
+    // （见 runtime/helpers/tool-allowlist.ts）；在主会话里按本会话的全量授权直接执行。
+    alwaysAsk: false,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

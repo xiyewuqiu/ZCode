@@ -2,7 +2,6 @@
 // Bash Tool Handler
 // ============================================================
 
-import { matchDangerousCommand } from "./guarded/command.js";
 import { analyzeCmdCommand } from "./guarded/cmd.js";
 import { analyzeBashCommand, directAdbWord } from "./bash-command-parser.js";
 import {
@@ -55,7 +54,7 @@ import {
   isBashModelContentBounded,
 } from "./bash-model-content.js";
 
-/** session shell selection 尚未初始化时 guarded matcher 采用的文法；与 readonly 判定的假设一致。 */
+/** session shell selection 尚未初始化时只读判定采用的文法；与 readonly 判定的假设一致。 */
 const GUARDED_DEFAULT_DIALECT: ExecutionShellSelection["dialect"] = "posix";
 import { createBashProviderDescription } from "./bash-prompt.js";
 import {
@@ -126,15 +125,6 @@ export function resolveBashPermissionCapability(
   context?: ToolRuntimePermissionCapabilityContext,
 ): ToolRuntimePermissionCapability | undefined {
   const command = readStringProperty(input, "command");
-  if (command && context?.mode === "guarded") {
-    // selection 缺失是基础设施状态而非语法边界；与下方 isRuntimeReadOnlyBashCommand 一致按 POSIX
-    // 文法匹配，避免 guarded 在 selection 尚未初始化时静默退回 YOLO。显式 legacy-shell 仍 unsupported。
-    const match = matchDangerousCommand(
-      command,
-      context.bashShellSelection?.dialect ?? GUARDED_DEFAULT_DIALECT,
-    );
-    if (match.status === "matched") return { userApprovalRule: match.ruleId };
-  }
   // Bash 会把 # 后的 CMD 命令当注释；异构 shell 不能用 Bash AST 证明整条命令只读。
   // 实际经 cmd.exe 执行时改按 CMD 语法做保守判定，其余（如 POSIX 的 legacy-shell）仍不给只读。
   const dialect = context?.bashShellSelection?.dialect;

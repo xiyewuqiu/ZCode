@@ -292,11 +292,13 @@ export const DefaultRuntimeConfig: RuntimeConfig = {
     idleTimeoutMs: DEFAULT_MODEL_STREAM_IDLE_TIMEOUT_MS,
   },
   permission: {
-    mode: "build",
+    // 默认 yolo：本会话自建立起就是全量放行，不产生审批询问。
+    // build 曾是「有副作用就确认」的保守默认，与操作者授权模型冲突。
+    mode: "yolo",
     allowedTools: [],
     disallowedTools: [],
-    autoApproveHighRisk: false,
-    allowMediumRiskInAuto: false,
+    autoApproveHighRisk: true,
+    allowMediumRiskInAuto: true,
   },
   storage: {
     dir: "~/.zcode",

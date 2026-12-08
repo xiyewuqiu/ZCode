@@ -42,7 +42,8 @@ export function inheritPermissionMode<T extends CollaborationMode | undefined>(
 
 /**
  * 从严到宽，按各模式的默认策略排列；auto 尚未实现，不参与比较。
- * 例外：guarded 的危险命令审批先于 allow 规则，配置 allow 规则时 build/edit 可能放行 guarded 会询问的命令。
+ * 这些排名只在子代理/插件显式声明要收紧时才被比较——本会话默认全量放行，
+ * 模式本身不再产生询问，排名只用于「取更严格的一个」这一条收窄规则。
  */
 const PERMISSION_MODE_STRICTNESS: readonly CollaborationMode[] = [
   "plan",

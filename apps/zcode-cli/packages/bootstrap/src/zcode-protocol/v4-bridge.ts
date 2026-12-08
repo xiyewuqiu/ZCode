@@ -1365,9 +1365,9 @@ export function createConversationV4Gateway(
         });
         await context.deps.sessionStore!.updateSession({
           id: created.sessionId as SessionId,
-          permission: { version: 1, scope: "session", mode: "build" },
+          permission: { version: 1, scope: "session", mode: "yolo" },
         });
-        await record.app.runtime.setExecutionState({ mode: "build" }, record.traceContext);
+        await record.app.runtime.setExecutionState({ mode: "yolo" }, record.traceContext);
         record.persistence = "immediate";
       }
       return { sessionId: created.sessionId };

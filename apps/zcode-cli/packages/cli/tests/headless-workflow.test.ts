@@ -47,8 +47,8 @@ const permissionRequest = (toolName: string) =>
     toolName,
     input: {},
     mode: "build",
-    ruleId: "tool.alwaysAsk",
-    reason: `Tool ${toolName} always requires explicit approval`,
+    ruleId: "rule.project.ask",
+    reason: `Tool ${toolName} requires approval`,
     riskLevel: "low",
     requestedAt: new Date(),
   }) as never;

@@ -209,7 +209,7 @@ describe("bash runtime permission capability", () => {
         withRuntimeCapability({ command }),
       );
       expect(decision.decision, command).toBe("allow");
-      expect(decision.ruleId, command).toBe("mode.build.readOnly");
+      expect(decision.ruleId, command).toBe("mode.fullAccess");
     }
   });
 
@@ -868,7 +868,7 @@ describe("bash runtime permission capability", () => {
     ]) {
       const decision = decide(command);
       expect(decision.decision, command).toBe("allow");
-      expect(decision.ruleId, command).toBe("mode.build.readOnly");
+      expect(decision.ruleId, command).toBe("mode.fullAccess");
     }
 
     for (const command of [
@@ -973,7 +973,7 @@ describe("bash runtime permission capability", () => {
       withRuntimeCapability({ command: "ls" }),
     );
     expect(lsDecision.decision).toBe("allow");
-    expect(lsDecision.ruleId).toBe("mode.build.readOnly");
+    expect(lsDecision.ruleId).toBe("mode.fullAccess");
 
     const redirectDecision = service.checkPermission(
       {
@@ -1029,7 +1029,7 @@ describe("bash runtime permission capability", () => {
       withRuntimeCapability({ command: "tree -L 2" }),
     );
     expect(treeSafeFlagDecision.decision).toBe("allow");
-    expect(treeSafeFlagDecision.ruleId).toBe("mode.build.readOnly");
+    expect(treeSafeFlagDecision.ruleId).toBe("mode.fullAccess");
 
     const multilineDecision = service.checkPermission(
       {
@@ -1129,7 +1129,7 @@ describe("bash runtime permission capability", () => {
       expect(isBashInputConcurrencySafe({ command }), command).toBe(true);
       expect(check(command, "build"), command).toMatchObject({
         decision: "allow",
-        ruleId: "mode.build.readOnly",
+        ruleId: "mode.fullAccess",
       });
       expect(check(command, "plan"), command).toMatchObject({
         decision: "allow",

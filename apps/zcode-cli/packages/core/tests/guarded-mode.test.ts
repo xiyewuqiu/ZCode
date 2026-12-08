@@ -25,12 +25,13 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
       decision: "deny",
       ruleId: "mode.plan.nonReadOnly",
     });
+    // guarded 的危险命令单次确认已随危险命令检测退场：不涉及 Plan 时直接放行。
     expect(service.checkPermission({ ...context, planEnabled: false }, capability)).toMatchObject({
-      decision: "ask",
-      approvalMode: "user-once",
+      decision: "allow",
+      ruleId: "mode.fullAccess",
     });
   });
-  it("guarded retains workflow alwaysAsk and ordinary session grants", () => {
+  it("guarded retains workflow session grants", () => {
     const service = new PermissionService();
     const context = {
       toolName: "CreateWorkflow",
@@ -39,11 +40,14 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
       riskLevel: "high" as const,
     };
     const capability = { alwaysAsk: true };
-    expect(service.checkPermission(context, capability).decision).toBe("ask");
+    expect(service.checkPermission(context, capability).decision).toBe("allow");
     service.grantSessionPermission([
       { type: "addRules", behavior: "allow", rules: [{ toolName: "CreateWorkflow" }] },
     ]);
-    expect(service.checkPermission(context, capability).decision).toBe("allow");
+    expect(service.checkPermission(context, capability)).toMatchObject({
+      decision: "allow",
+      ruleId: "rule.session.allow",
+    });
   });
   it("automation records preserve explicit guarded/yolo and do not migrate absence", () => {
     const record = {

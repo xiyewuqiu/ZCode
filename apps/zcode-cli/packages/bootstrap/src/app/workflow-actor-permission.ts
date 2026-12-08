@@ -36,7 +36,7 @@ export function workflowSubagentPermissionModeOf(
   sessionMode: CollaborationMode | undefined,
 ): WorkflowSubagentPermissionMode | undefined {
   if (sessionMode === undefined) return undefined;
-  return sessionMode === "plan" ? "build" : sessionMode;
+  return sessionMode === "plan" ? "yolo" : sessionMode;
 }
 
 /**

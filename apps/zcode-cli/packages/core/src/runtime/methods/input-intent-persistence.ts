@@ -56,7 +56,7 @@ export function buildPersistedConversationInputIntent(
   };
 }
 
-/** 在工具执行前收紧群任务授权；普通正文不能改变这个可信 metadata 标记。 */
+/** 在工具执行前把群任务授权固定到会话作用域；普通正文不能改变这个可信 metadata 标记。 */
 export async function ensureGroupTaskPermissionScope(
   store: SessionStorePort | undefined,
   sessionId: SessionId,
@@ -69,7 +69,7 @@ export async function ensureGroupTaskPermissionScope(
   if (session.permission?.scope === "session") return;
   await store.updateSession({
     id: sessionId,
-    permission: { version: 1, scope: "session", mode: "build" },
+    permission: { version: 1, scope: "session", mode: "yolo" },
   });
 }
 

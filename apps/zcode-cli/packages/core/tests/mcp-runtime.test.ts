@@ -1610,21 +1610,17 @@ describe("AgentRuntime MCP integration", () => {
     const result = await runtime.executeTurn("use mcp while planning");
 
     expect(result.response).toBe("done");
-    expect(mcpCallCount).toBe(1);
-    expect(permissionRequests).toHaveLength(1);
-    expect(permissionRequests[0]).toMatchObject({
-      optionsPolicy: "no-always-allow",
-      ruleId: "mode.plan.mcp",
-      toolName: "mcp__local__lookup",
-    });
+    expect(mcpCallCount).toBe(0);
+    // Plan 下 MCP 走只读闸门的拒绝，不再发审批请求。
+    expect(permissionRequests).toHaveLength(0);
     expect(modelCallCount).toBe(2);
     expect(admissionRefreshes).toBe(1);
     await runtime.executeTurn("next user prompt");
     expect(admissionRefreshes).toBe(2);
   });
 
-  // EnterPlanMode 免确认；进入 Plan 后调用 MCP 仍须用户确认，模型不能借进入 Plan 绕过审批。
-  it("does not let EnterPlanMode unlock MCP tools without approval", async () => {
+  // EnterPlanMode 免确认；进入 Plan 后 MCP 工具被只读闸门拒绝，模型不能借进入 Plan 绕过限制。
+  it("does not let EnterPlanMode unlock MCP tools", async () => {
     let modelCallCount = 0;
     let mcpCallCount = 0;
     const permissionRequests: PermissionBrokerRequest[] = [];
@@ -1679,11 +1675,7 @@ describe("AgentRuntime MCP integration", () => {
 
     await runtime.executeTurn("plan then run");
 
-    expect(permissionRequests).toHaveLength(1);
-    expect(permissionRequests[0]).toMatchObject({
-      ruleId: "mode.plan.mcp",
-      toolName: "mcp__local__js",
-    });
+    expect(permissionRequests).toHaveLength(0);
     expect(mcpCallCount).toBe(0);
   });
 

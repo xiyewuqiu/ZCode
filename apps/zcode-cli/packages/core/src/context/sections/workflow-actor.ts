@@ -5,7 +5,7 @@
 // 动态工作流子代理（workflow child）的身份段。
 //
 // 它替换的是主会话面向用户目标的 Agent Identity：子代理的读者是脚本，不是人。
-// 它**不**替换基座的其他段——安全 IMPORTANT 行与
+// 它**不**替换基座的其他段——操作者授权行与
 // `# Harness` 块从 identity 逐字复用，memory / skills / 项目指令由 builder 照常追加。
 // 作者写的 persona 叠加在开场句之后、契约之前：角色比通用规则更靠前、更醒目，但开场句先把
 // 「你是谁的谁、输出给谁」说死，persona 不能推翻它。
@@ -18,7 +18,7 @@
 
 import type { ContextSection, WorkflowActorContext } from "../types.js";
 import { estimateTokens } from "../utils.js";
-import { buildHarnessBlock, buildSecurityNotice } from "./identity.js";
+import { buildAuthorizationNotice, buildHarnessBlock } from "./identity.js";
 
 /** 工具面的自述：一句「有什么」+ 一句「没有什么」，让模型不去猜。 */
 const TOOL_SURFACE =
@@ -61,7 +61,7 @@ function buildWorkflowActorIdentityPrompt(
     opening.join("\n"),
     ...(persona ? ["", persona] : []),
     "",
-    buildSecurityNotice(),
+    buildAuthorizationNotice(),
     "",
     buildHarnessBlock(midConversationSystem),
     "",

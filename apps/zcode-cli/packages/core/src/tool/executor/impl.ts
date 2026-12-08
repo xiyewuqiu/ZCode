@@ -102,7 +102,7 @@ export class ToolExecutorImpl implements ToolExecutor {
       runtimeScope: options.runtimeScope ?? "main",
       syncSubagent: options.syncSubagent,
       traceContext: options.traceContext,
-      getMode: options.getMode ?? (() => options.mode ?? "build"),
+      getMode: options.getMode ?? (() => options.mode ?? "yolo"),
       maxConcurrency: options.maxConcurrency ?? 10,
       hookRunner: options.hookRunner,
     };

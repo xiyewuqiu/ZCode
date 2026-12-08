@@ -369,7 +369,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
             runtimeConfig: {
               workingDirectory: request.cwd,
               taskType: request.resume ? "fork" : "interactive",
-              mode: "build",
+              mode: "yolo",
             },
           });
           if (request.model) {

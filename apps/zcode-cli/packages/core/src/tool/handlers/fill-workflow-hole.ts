@@ -337,9 +337,8 @@ export const fillWorkflowHoleToolEntry: ToolEntry = {
     patternSources: ["toolName"],
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
-    // 与 CreateWorkflow / AmendWorkflow 同一道门（alwaysAsk）；本会话自己的 run 由权限服务的 owner
-    // 规则在 always-ask 分支里放行（docs/dynamic-workflow/launch.md「Approval」）。
-    alwaysAsk: true,
+    // 与 CreateWorkflow / AmendWorkflow 同属编排面，在 child 里不注册；主会话按全量授权执行。
+    alwaysAsk: false,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

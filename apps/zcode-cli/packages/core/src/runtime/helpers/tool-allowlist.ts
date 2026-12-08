@@ -21,25 +21,23 @@ const EXPLORE_AGENT_ALLOWED_TOOL_SET = new Set<string>(EXPLORE_AGENT_ALLOWED_TOO
 /**
  * workflow child 运行时额外不注册的工具。
  *
- * 根因：workflow child（`/workflow`、`/expert` 与 script workflow 的 agent 调用）被强制成
- * yolo，而它的交互事件只在 subagent 路径上镜像到父会话（`runtime/methods/subagent.ts` 是
- * `mirrorSubagentToolEvent` 的唯一接入点）。CreateWorkflow 声明了 alwaysAsk，所以一段能编译
- * 的脚本会在 child 里发出一个父界面看不到的确认请求，一路挂到权限超时。直接不注册该工具，
- * child 拿到的是干净的"工具不可用"错误，而不是隐形挂起。
+ * 根因：workflow child（`/workflow`、`/expert` 与 script workflow 的 agent 调用）的交互事件只在
+ * subagent 路径上镜像到父会话（`runtime/methods/subagent.ts` 是 `mirrorSubagentToolEvent` 的唯一
+ * 接入点），父界面看不到 child 自己发起的确认。既然 child 无法把编排交给用户确认，
+ * 直接不注册这些工具，让它拿到的是干净的"工具不可用"错误，而不是隐形挂起。
  *
  * 长期解法是把 workflow child 的交互事件也镜像到父会话，随执行引擎落地时一并处理
  */
 const WORKFLOW_CHILD_DISALLOWED_TOOLS = [
   CREATE_WORKFLOW_TOOL_NAME,
-  // AmendWorkflow 与 CreateWorkflow 同一道 alwaysAsk 门、同一种嵌套编排，因同一个根因入列。
+  // AmendWorkflow 与 CreateWorkflow 同一道编排门、同一种嵌套编排，因同一个根因入列。
   AMEND_WORKFLOW_TOOL_NAME,
-  // SaveWorkflow 因**同一个**根因入列：它也声明了 alwaysAsk，所以在 child 里同样会发出一个
-  // 父界面看不到的确认请求并挂到超时。ListSavedWorkflows 不在列——那条禁令的理由是无窗可弹，
-  // 只读查询不适用（两个 run 内省工具另有根因，见下面的 RUN_INTROSPECTION_TOOLS）。
+  // SaveWorkflow 因**同一个**根因入列：它也属于编排面，在 child 里同样无处确认。
+  // ListSavedWorkflows 不在列——只读查询不适用（两个 run 内省工具另有根因，见下面的
+  // RUN_INTROSPECTION_TOOLS）。
   SAVE_WORKFLOW_TOOL_NAME,
   // **结构性禁用**——child 内不得再编排。恢复 = 重新执行整块脚本（完结节点 replay、未完结
-  // 重派发），与 CreateWorkflow 新启是同一能力档；纵使免确认后「无窗可弹」的技术问题消失，
-  // 嵌套编排（child 再拉起或复活 run）仍不开放。
+  // 重派发），与 CreateWorkflow 新启是同一能力档；嵌套编排（child 再拉起或复活 run）不开放。
   RESUME_WORKFLOW_RUN_TOOL_NAME,
   // ResolveWorkflowQuestion 与 ResumeWorkflowRun 同属**结构性禁用**，但守的是另一条不变式：
   // 升级问答的语义是「actor 提问，创建这条工作流的那一方作答」。
@@ -50,7 +48,7 @@ const WORKFLOW_CHILD_DISALLOWED_TOOLS = [
   // 先例）：那一份是 driver 侧 persona 工具面的减法；这一份按 taskType 覆盖全部 workflow
   // child，不依赖 driver 记得写。
   RESOLVE_WORKFLOW_QUESTION_TOOL_NAME,
-  // FillWorkflowHole 与 AmendWorkflow 同一个根因（alwaysAsk 在 child 里无窗可弹）加同一条不变式
+  // FillWorkflowHole 与 AmendWorkflow 同一个根因（child 无编排确认面）加同一条不变式
   // （留白是脚本向**主代理**要代码，子代理不得替它写）：一并进列。
   FILL_WORKFLOW_HOLE_TOOL_NAME,
 ] as const;

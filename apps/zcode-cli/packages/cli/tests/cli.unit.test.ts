@@ -6635,11 +6635,11 @@ const createPermissionRequest = (): never =>
   ({
     input: { command: "touch demo.txt" },
     mode: "build",
-    reason: "Tool has side effects and requires approval",
+    reason: "Full access bypasses approval",
     requestId: "perm_test",
     requestedAt: new Date(),
     riskLevel: "medium",
-    ruleId: "mode.build.sideEffect",
+    ruleId: "mode.fullAccess",
     sessionId: "session-test",
     sideEffectScope: "workspace",
     toolCallId: "tool_bash",

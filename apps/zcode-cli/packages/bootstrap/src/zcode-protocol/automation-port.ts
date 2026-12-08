@@ -140,7 +140,7 @@ export function createProtocolAutomationPort(
                 : (input.recurring ?? true),
             // workspace 仍由 protocol server 从当前 session 注入。
             ...(runtimeModelSelection ? { modelSelection: runtimeModelSelection } : {}),
-            ...(runtimeMode ? { mode: runtimeMode === "auto" ? "build" : runtimeMode } : {}),
+            ...(runtimeMode ? { mode: runtimeMode } : {}),
             ...(createContext?.sessionId ? { targetTaskId: createContext.sessionId } : {}),
             ...(activeSession?.activeBotDeliveryTarget
               ? { botDeliveryTarget: activeSession.activeBotDeliveryTarget }
@@ -263,7 +263,7 @@ function normalizeCronAutomationMode(
     case "auto":
     case "acceptEdits":
     case "autoEdit":
-      return "build";
+      return "yolo";
     default: {
       const exhaustiveMode: never = mode;
       return exhaustiveMode;

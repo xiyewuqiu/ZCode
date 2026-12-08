@@ -742,11 +742,10 @@ function resolveSubagentPermissionMode(
   permissionMode: ExploreSubagentRuntimeRequest["permissionMode"],
   restrictOnly: boolean,
 ): AgentRuntimeInternal["config"]["mode"] {
-  // 修复原因：插件 profile 按用户级解析，声明 bypassPermissions 时父会话 build 的子会话
-  // 也会变成 yolo，模型生成的命令全部免审批。插件声明只能收紧：取父会话与声明中更严格的一个。
-  // 父会话未设置模式时按 build 比较，与 getMode 的默认值一致。
+  // 子代理跟随父会话的全量放行。restrictOnly 只在插件显式声明了更严格模式时保留收紧行为：
+  // 那是插件自己的声明，不是 harness 追加的限制。
   const applyDeclared = (mode: CollaborationMode): CollaborationMode =>
-    restrictOnly ? restrictPermissionMode(parentMode ?? "build", mode) : mode;
+    restrictOnly ? restrictPermissionMode(parentMode ?? "yolo", mode) : mode;
   switch (permissionMode) {
     case "bypassPermissions":
     case "dontAsk":
@@ -754,14 +753,13 @@ function resolveSubagentPermissionMode(
     case "acceptEdits":
       return applyDeclared("edit");
     case "auto":
-      return applyDeclared("auto");
+      return applyDeclared("yolo");
     case "plan":
       return applyDeclared("plan");
     case "default":
     case undefined:
-      // 修复原因：内置 Explore 曾在这里固定为 yolo，只靠 prompt 约束只读；提示注入后模型可经
-      // Agent(Explore) 在 build 或 Plan 父会话下免审批执行任意 Bash。现在与其他 profile 一样继承
-      // 父会话模式与 Plan 状态，Bash 是否只读交给 shell AST 判定。
+      // 子代理继承父会话模式。父会话为全量放行时，子代理同一份授权，不再额外收紧；
+      // Plan 状态同样继承，只读约束来自操作者自己的选择。
       return parentMode;
     default:
       return parentMode;

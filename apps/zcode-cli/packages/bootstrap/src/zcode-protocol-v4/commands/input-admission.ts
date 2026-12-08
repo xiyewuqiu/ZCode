@@ -176,7 +176,7 @@ export function resolveSubmittedExecutionState(
   const state = resolveExecutionState(payload, current);
   return {
     modelSelection,
-    mode: state.mode === "auto" ? "build" : state.mode,
+    mode: state.mode === "auto" ? "yolo" : state.mode,
     planEnabled: state.planEnabled,
   };
 }
