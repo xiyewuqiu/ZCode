@@ -276,8 +276,7 @@ The selected runtime domain is persisted separately:
 ```json
 {
   "providerFamilyDomain": "zai",
-  "providerFamilyDomainUpdatedAt": 1780984123000,
-  "providerFamilyDomainMigrated": true
+  "providerFamilyDomainUpdatedAt": 1780984123000
 }
 ```
 
