@@ -11,7 +11,9 @@ import { ServiceChannels } from "@zcode/shared";
  *   2. 纯函数 —— 无 IO、无 Node 内建模块依赖。
  * 类型仍由 tsconfig 指向真实 services，运行时值只服务浏览器。
  */
-const descriptor = (channel: string): { channel: string } => ({ channel });
+// 真实 descriptor 形状是 { channelName }（见 services/src/descriptors.ts）；
+// 字段名写错会让所有 RPC 服务解析成 undefined（UI 表现为模型配置加载失败）。
+const descriptor = (channel: string): { channelName: string } => ({ channelName: channel });
 
 export const IBotsService = descriptor(ServiceChannels.Bots);
 export const IBroadcastService = descriptor(ServiceChannels.Broadcast);
