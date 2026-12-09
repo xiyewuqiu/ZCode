@@ -455,8 +455,11 @@ export default {
     "node_modules/web-tree-sitter/**/*.wasm",
     "node_modules/@napi-rs/keyring-*/**/*.node",
     // node-pty 的 target prebuild 还包含 spawn-helper / winpty-agent.exe 等辅助可执行文件，
-    // 整个目标目录必须 unpack；其他平台目录已由白名单 staging 裁剪。
-    `node_modules/node-pty/prebuilds/${targetPlatform.key}/**`,
+    // 整个目标目录必须 unpack。这里用 **/ 前缀匹配：运行时 node_modules 由 files.from
+    // 从 staging 目录注入，asar 里的最终路径可能带额外层级，裸 node_modules/... 会漏匹配。
+    `**/node_modules/node-pty/prebuilds/${targetPlatform.key}/**`,
+    // ssh2 的 pageant 辅助进程同样不能被压进 asar。
+    "**/node_modules/ssh2/util/*.exe",
   ],
   // 返回 false 告知 electron-builder 跳过 rebuild 与默认 900+ node_modules 全量收集，
   // 运行时 node_modules 由 beforePack 阶段的白名单闭包一次性组装并随主包直接压入 app.asar。
