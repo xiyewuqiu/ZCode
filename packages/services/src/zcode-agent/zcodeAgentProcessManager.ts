@@ -1,5 +1,4 @@
 import { createAgentStderrTail } from "#src/zcode-agent/agentStderrCollector.js";
-import { ZCODE_PREINSTALLED_TOOLS_AVAILABLE_ENV } from "@zcode/shared/preinstalled-tools";
 import { spawnWindowsRuntimeHost } from "#src/windows-runtime-host/index.js";
 import { localRuntimeNetworkCapture } from "#src/zcode-agent/localRuntimeNetworkCapture.js";
 import { resolveZCodeAgentSpawnCwd } from "#src/zcode-agent/zcodeAgentSpawnCwd.js";
@@ -1238,9 +1237,6 @@ export class ZCodeAgentProcessManager {
       [ZCODE_RUNTIME_ENV_KEY]: runtimeEnv,
       ...spawnEnv,
       ...effectiveCommand.env,
-      // 管理入口由执行端 Host 决定，不能继承 shell 或部署命令中的桌面提示到远端。
-      [ZCODE_PREINSTALLED_TOOLS_AVAILABLE_ENV]: spawnEnv[ZCODE_PREINSTALLED_TOOLS_AVAILABLE_ENV],
-      ...(spawnEnv[ZCODE_PREINSTALLED_TOOLS_AVAILABLE_ENV] ? { PATH: spawnEnv.PATH } : {}),
       // 生成文件根目录由执行端 Host 唯一决定，保证 Agent 写入与 Host 读取授权一致。
       [GEN_UI_OUTPUT_ROOT_ENV]: join(getAppConfigDir(), GEN_UI_OUTPUT_DIRECTORY),
       // 身份/隔离语义使用 workspaceIdentity；cwd 继续使用 workspacePath。

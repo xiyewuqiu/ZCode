@@ -45,7 +45,6 @@ export function createTaskFacts(options: {
         taskId: fact.sessionId,
       };
       if (!fact.exists) {
-        await store.markCliOrphan(task);
         continue;
       }
       const before = publish ? await store.getTaskMeta(task) : null;
@@ -130,7 +129,7 @@ export function createTaskFacts(options: {
     },
     async reconcile(target, presentSessionIds, stillCurrent) {
       const rows = (await store.listReconciliationRows(target)).filter(
-        (row) => !presentSessionIds.has(row.meta.taskId) || (row.handoffPending & 3) !== 0,
+        (row) => !presentSessionIds.has(row.meta.taskId) || row.pendingDelete,
       );
       for (let offset = 0; offset < rows.length && stillCurrent(); offset += 256) {
         const batch = rows.slice(offset, offset + 256);
@@ -144,12 +143,10 @@ export function createTaskFacts(options: {
           if (!stillCurrent()) return;
           if (!fact.exists || fact.deleted) continue;
           const pending = batch.find((row) => row.meta.taskId === fact.sessionId)!;
-          if ((pending.handoffPending & 3) === 0) continue;
+          if (!pending.pendingDelete) continue;
           await source.execute(
             { ...target, taskId: fact.sessionId },
-            (pending.handoffPending & 1) !== 0
-              ? { type: "delete" }
-              : { type: "rename", title: pending.meta.title },
+            { type: "delete" },
           );
           changedIds.push(fact.sessionId);
         }

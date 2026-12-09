@@ -34,14 +34,7 @@ export async function readProjectCatalog(
         (project) => !project.deleted && project.hostId === host.id,
       );
       const exact = candidates.find((project) => project.id === entry.projectId);
-      // 尚未转换的旧入口只在目录唯一匹配时展示；不据读取结果新增/更新入口。
-      const legacy =
-        entry.projectId === null && entry.legacyWorkspace
-          ? candidates.filter((project) =>
-              project.roots.some((root) => root.rootPath === entry.legacyWorkspace?.workspacePath),
-            )
-          : [];
-      const selected = exact ?? (legacy.length === 1 ? legacy[0] : undefined);
+      const selected = exact;
       if (
         selected &&
         !projects.some(

@@ -94,12 +94,7 @@ export function createProjectWorkspaceNavigation(
         (entry) =>
           entry.hostId === hostId &&
           project &&
-          (entry.projectId === project.id ||
-            (entry.projectId === null &&
-              entry.legacyWorkspace &&
-              project.roots.some(
-                (root) => root.rootPath === entry.legacyWorkspace?.workspacePath,
-              ))),
+          entry.projectId === project.id,
       );
       const assertCurrent = async () => {
         const current = await port.remoteProjectService.readDirectory();

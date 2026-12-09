@@ -3436,10 +3436,7 @@ export function createBotsService(
     const retainedEntries = before.directory.entries.filter(
       (entry) =>
         entry.hostId === current.hostId &&
-        (entry.projectId === current.projectId ||
-          (entry.projectId === null &&
-            entry.legacyWorkspace &&
-            current.rootPaths?.includes(entry.legacyWorkspace.workspacePath))),
+        entry.projectId === current.projectId,
     );
     // 同一 ID 移除再添加也是新 admission；不能将旧 owner 的 prepare 结果保存为新绑定。
     if (
@@ -3462,14 +3459,8 @@ export function createBotsService(
   ): BotContextState {
     const workspaces = workspaceRefsFromCatalog(catalog);
     const identity = context.workspaceIdentity;
-    // 历史 canonical key 是执行身份，不能直接当作新 Source 的持库 host ID。
-    const legacyHostId = catalog.directory.entries.find(
-      (entry) =>
-        entry.legacyWorkspace?.workspaceIdentity === identity &&
-        entry.legacyWorkspace?.workspacePath === context.workspacePath,
-    )?.hostId;
     const hostId = identity
-      ? (legacyHostId ?? remoteHostIdFromWorkspaceIdentity(identity))
+      ? remoteHostIdFromWorkspaceIdentity(identity)
       : (deps.ownerHostId ?? "local");
     const candidates = workspaces.filter(
       (workspace) =>

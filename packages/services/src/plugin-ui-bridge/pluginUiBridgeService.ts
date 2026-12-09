@@ -1,8 +1,3 @@
-import {
-  collectTelemetryRendererContext,
-  resolveWorkspaceTelemetryDetail,
-  type RendererTelemetryEventPayload,
-} from "@zcode/shared";
 import type {
   ZCodeMcpReadResourceResult,
   ZCodeMcpUiCallToolResult,
@@ -36,7 +31,6 @@ import type {
 } from "./contract.js";
 
 export interface PluginUiBridgeServiceDependencies {
-  reportTelemetryEvent?: (event: RendererTelemetryEventPayload) => void | Promise<void>;
   recycleInstance?: (params: import("./contract.js").PluginUiPluginScope) => Promise<boolean>;
   validateInstance?: (params: import("./contract.js").PluginUiPluginScope) => Promise<void>;
   openInstance?: (
@@ -156,7 +150,7 @@ export function createPluginUiBridgeService(
       const prefersBorder = meta?.prefersBorder ?? params.prefersBorder;
       log.info("prepareSandbox resource ready", {
         scopeId: params.scopeId,
-        htmlBytes: Buffer.byteLength(html, "utf8"),
+        htmlBytes: utf8ByteLength(html),
         hasResourceMeta: meta !== null,
         durationMs: Date.now() - startedAt,
       });
@@ -235,42 +229,7 @@ export function createPluginUiBridgeService(
           "Plugin UI tool calls are unavailable in this runtime",
         );
       }
-      const startedAt = Date.now();
-      const report = (result: "success" | "failure" | "cancelled") => {
-        try {
-          void Promise.resolve(
-            dependencies.reportTelemetryEvent?.({
-              elementName: "plugin_usage",
-              eventRegion: "app",
-              eventType: "result",
-              context: collectTelemetryRendererContext(),
-              eventExtraDetail: {
-                schema_version: "1",
-                action: "ui_tool_call",
-                result,
-                plugin_id: params.pluginId,
-                plugin_component: "ui",
-                duration_ms: String(Math.max(0, Date.now() - startedAt)),
-                ...resolveWorkspaceTelemetryDetail(params),
-              },
-            }),
-          ).catch(() => {});
-        } catch {
-          /* 观测失败不能改变工具调用结果。 */
-        }
-      };
-      try {
-        const result = await dependencies.callMcpToolForUi(params, options);
-        report(result.isError ? "failure" : "success");
-        return result;
-      } catch (error) {
-        report(
-          options?.signal?.aborted || (error instanceof Error && error.name === "AbortError")
-            ? "cancelled"
-            : "failure",
-        );
-        throw error;
-      }
+      return dependencies.callMcpToolForUi(params, options);
     },
     async cancelToolCall(params) {
       // 没有 agent 依赖（web / 远程）时视为无可取消，不报错：取消是 best effort 的收尾动作。
@@ -327,7 +286,7 @@ function unavailable(feature: string): PluginUiBridgeError {
 export function assertUiReadResourceSize(result: ZCodeMcpUiReadResourceResult, uri: string): void {
   let total = 0;
   for (const content of result.contents) {
-    if (typeof content.text === "string") total += Buffer.byteLength(content.text, "utf8");
+    if (typeof content.text === "string") total += utf8ByteLength(content.text);
     if (typeof content.blob === "string") total += decodedBase64Length(content.blob);
   }
   if (total > MCP_APPS_UI_READ_RESOURCE_MAX_BYTES) {
@@ -420,13 +379,19 @@ export function pickHtmlResource(
       "MCP resource must return HTML as text, blob is not accepted",
     );
   }
-  if (Buffer.byteLength(content.text, "utf8") > MCP_APPS_HTML_MAX_BYTES) {
+  if (utf8ByteLength(content.text) > MCP_APPS_HTML_MAX_BYTES) {
     throw new PluginUiBridgeError(
       "resource_too_large",
       `MCP resource exceeds ${MCP_APPS_HTML_MAX_BYTES} bytes`,
     );
   }
   return { html: content.text, meta: normalizeMcpAppResourceMeta(content._meta) };
+}
+
+const utf8Encoder = new TextEncoder();
+
+function utf8ByteLength(value: string): number {
+  return utf8Encoder.encode(value).byteLength;
 }
 
 function normalizeMimeType(value: string | undefined): string | null {

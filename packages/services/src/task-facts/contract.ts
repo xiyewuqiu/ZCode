@@ -20,10 +20,9 @@ export interface CliTaskFacts {
 export interface TaskFactStore {
   applyCliFacts(facts: CliTaskFacts): Promise<ZCodeTaskMeta>;
   applyCliDeletion(target: TaskFactTarget): Promise<void>;
-  markCliOrphan(target: TaskFactTarget): Promise<void>;
   listReconciliationRows(
     target: TaskWorkspace,
-  ): Promise<Array<{ meta: ZCodeTaskMeta; handoffPending: number }>>;
+  ): Promise<Array<{ meta: ZCodeTaskMeta; pendingDelete: boolean }>>;
   getTaskMeta(target: TaskFactTarget): Promise<ZCodeTaskMeta | null>;
 }
 export interface TaskFactSource {

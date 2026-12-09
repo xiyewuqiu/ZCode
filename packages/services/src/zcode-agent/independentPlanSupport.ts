@@ -71,21 +71,3 @@ export function ensureGenUiContextSupport(
   genUiChecks.set(client, check);
   return check;
 }
-
-const highspeedOwnerChecks = new WeakMap<object, Promise<boolean>>();
-/** 旧CLI的严格metadata不认识ownerKey；不支持时只去掉新增字段，保留发送。 */
-export function supportsHighspeedCardOwner(
-  client: Pick<ZCodeProtocolClient, "request">,
-): Promise<boolean> {
-  const existing = highspeedOwnerChecks.get(client);
-  if (existing) return existing;
-  const check = client
-    .request(zcodeProtocolMethods.runtimeCapabilities, {}, zcodeRuntimeCapabilitiesSchema)
-    .then((result) => result.highspeedCardOwner === true)
-    .catch(() => {
-      highspeedOwnerChecks.delete(client);
-      return false;
-    });
-  highspeedOwnerChecks.set(client, check);
-  return check;
-}

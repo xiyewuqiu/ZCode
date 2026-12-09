@@ -19,7 +19,7 @@ import { DatabaseSync } from "node:sqlite";
  *      后者，与 CLI env adapter 的赋值顺序一致）；
  *    - ~/.zcode/cli/config.json 的 storage.sessionDbPath（CLI createConfig 默认
  *      位置在 home，不随 App dataBaseDir 迁移）；
- *    - 默认 ~/.zcode/cli/db/db.sqlite（homedir 展开）。
+ *    - 默认 ~/.zcode/cli/db/sessions.sqlite（homedir 展开）。
  *    值为相对路径时按未知跳过本证据源（CLI 按各工作区 cwd 解析，host 无法镜像）；
  *    project 级配置覆盖同样视为未知（已知限制，spec §4）。
  *    只读查询 session 表至少一行。
@@ -30,7 +30,7 @@ import { DatabaseSync } from "node:sqlite";
  * 一律上抛由 UI 保守判不弹——读不了 ≠ 没有。
  */
 
-const DEFAULT_SESSION_DB_PATH = "~/.zcode/cli/db/db.sqlite";
+const DEFAULT_SESSION_DB_PATH = "~/.zcode/cli/db/sessions.sqlite";
 
 /** 目录非空。仅 ENOENT 视为"无证据"；其他异常上抛，由 UI 侧保守判不弹。 */
 async function hasDirEntry(dir: string): Promise<boolean> {

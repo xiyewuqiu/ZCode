@@ -24,13 +24,8 @@ export function createBotProjectRuntime(port: BotProjectRuntimePort): BotRemoteR
     const identityHost = remoteHostIdFromWorkspaceIdentity(target.workspaceIdentity);
     if (target.hostId && parsed.sourceServerId && target.hostId !== identityHost)
       throw new Error("Bot host/identity mismatch");
-    const legacyHost = directory.entries.find(
-      (entry) =>
-        entry.legacyWorkspace?.workspaceIdentity === target.workspaceIdentity &&
-        entry.legacyWorkspace.workspacePath === target.workspacePath,
-    )?.hostId;
     return directory.hosts.find(
-      (host) => host.id === (target.hostId ?? legacyHost ?? identityHost),
+      (host) => host.id === (target.hostId ?? identityHost),
     );
   }
 

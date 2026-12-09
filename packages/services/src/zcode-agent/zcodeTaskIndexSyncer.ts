@@ -1983,7 +1983,7 @@ function buildSearchableTextFromSnapshot(snapshot: ZCodeSessionStateSnapshot): s
       break;
     }
   }
-  // 关键业务逻辑：上限截断，避免长任务把 tasks-index.sqlite 放大到影响启动和列表查询。
+  // 关键业务逻辑：上限截断，避免长任务把 tasks.sqlite 放大到影响启动和列表查询。
   return parts.join("\n").slice(0, TASK_SEARCH_TEXT_MAX_CHARS);
 }
 
