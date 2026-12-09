@@ -634,7 +634,7 @@ function verifyPackagedRuntimeDependencies(os, arch) {
   }
 
   const runtimeModules = resolveExpectedAsarRuntimeClosureEntries({
-    moduleLookupRoots,
+    moduleLookupRoots: runtimeModuleLookupRoots,
     targetPlatformKey,
   });
   const resolvableRuntimeModules = runtimeModules.filter((entry) => {
