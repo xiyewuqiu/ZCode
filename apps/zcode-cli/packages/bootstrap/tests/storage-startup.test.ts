@@ -11,7 +11,7 @@ const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
 });
-describe("迁移前的 stdio 启动控制帧", () => {
+describe("初始化前的 stdio 启动控制帧", () => {
   it("真实 Writable 回调完成前不执行 SQL；无账号/Provider 参数也能准备数据库", async () => {
     const dir = await mkdtemp(join(tmpdir(), "zcode-storage-wire-"));
     dirs.push(dir);
@@ -26,10 +26,7 @@ describe("迁移前的 stdio 启动控制帧", () => {
       write(chunk, _encoding, callback) {
         const packet = JSON.parse(String(chunk));
         packets.push(packet);
-        if (
-          packet.params.phase === "migrating" &&
-          packet.params.migrationId === "0001_base_session_store"
-        ) {
+        if (packet.params.phase === "initializing") {
           release = () => callback();
           observed();
         } else callback();

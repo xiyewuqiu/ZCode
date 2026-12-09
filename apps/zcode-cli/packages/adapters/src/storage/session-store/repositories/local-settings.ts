@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { CollaborationMode, PermissionRuleset, ProjectId } from "@zcode/contracts";
 import { isCollaborationMode } from "../codecs.js";
 import { decodeJson } from "../json.js";
-import type { LocalSettingRow, PermissionRow } from "../rows.js";
+import type { LocalSettingRow } from "../rows.js";
 
 export async function getProjectPermission(
   db: DatabaseSync,
@@ -14,14 +14,7 @@ export async function getProjectPermission(
     scope: "project",
     scopeID: projectID,
   });
-  if (setting) {
-    return decodeJson<PermissionRuleset>(setting.value) ?? null;
-  }
-
-  const row = db.prepare("select * from permission where project_id = ?").get(projectID) as
-    | PermissionRow
-    | undefined;
-  return row ? (decodeJson<PermissionRuleset>(row.data) ?? null) : null;
+  return setting ? (decodeJson<PermissionRuleset>(setting.value) ?? null) : null;
 }
 
 export async function saveProjectPermission(

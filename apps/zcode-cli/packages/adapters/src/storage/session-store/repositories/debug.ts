@@ -12,7 +12,6 @@ export function debugCounts(db: DatabaseSync, sessionID?: SessionId): SessionSto
     todos: count(db, "todo", scoped, values),
     targets: count(db, "session_target", scoped, values),
     sessionEntries: count(db, "session_entry", scoped, values),
-    permissions: count(db, "permission", "", []),
     localSettings: count(db, "local_setting", "", []),
     inputHistory: count(db, "input_history", scoped, values),
     modelUsage: count(db, "model_usage", scoped, values),

@@ -1581,19 +1581,13 @@ describe("session persistence", () => {
     }
   });
 
-  it("blocks app startup on database migration before resolving model config", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-bootstrap-migration-gate-"));
+  it("blocks app startup on unsupported database structure before resolving model config", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-bootstrap-schema-gate-"));
     const dbPath = join(tempRoot, "session.sqlite");
     const db = new DatabaseSync(dbPath);
     db.exec(`
-      create table schema_migration (
-        id text primary key,
-        checksum text not null,
-        app_version text,
-        time_applied integer not null
-      );
-      insert into schema_migration (id, checksum, app_version, time_applied)
-      values ('0001_base_session_store', 'not-the-current-checksum', '0.2.0', 1);
+      create table unsupported_storage (id text primary key);
+      insert into unsupported_storage values ('foreign');
     `);
     db.close();
 
@@ -1608,25 +1602,19 @@ describe("session persistence", () => {
           },
           skipUserConfig: true,
         }),
-      ).rejects.toThrow(/SQLite migration checksum mismatch for 0001_base_session_store/);
+      ).rejects.toMatchObject({ kind: "schema_mismatch" });
     } finally {
       await rm(tempRoot, { recursive: true, force: true });
     }
   });
 
-  it("blocks ZCode Protocol startup on database migration before protocol connection", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-protocol-migration-gate-"));
+  it("blocks ZCode Protocol startup on unsupported database structure before protocol connection", async () => {
+    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-protocol-schema-gate-"));
     const dbPath = join(tempRoot, "session.sqlite");
     const db = new DatabaseSync(dbPath);
     db.exec(`
-      create table schema_migration (
-        id text primary key,
-        checksum text not null,
-        app_version text,
-        time_applied integer not null
-      );
-      insert into schema_migration (id, checksum, app_version, time_applied)
-      values ('0001_base_session_store', 'not-the-current-checksum', '0.2.0', 1);
+      create table unsupported_storage (id text primary key);
+      insert into unsupported_storage values ('foreign');
     `);
     db.close();
     const output = createMemoryWritable();
@@ -1642,10 +1630,10 @@ describe("session persistence", () => {
           input: createNeverEndingReadable(),
           output,
         }),
-      ).rejects.toThrow(/SQLite migration checksum mismatch for 0001_base_session_store/);
-      // 启动控制面允许迁移进度；业务协议尚未连接，不能混入其它消息或普通 stdout。
+      ).rejects.toMatchObject({ kind: "schema_mismatch" });
+      // 启动控制面允许初始化进度；业务协议尚未连接，不能混入其它消息或普通 stdout。
       const states = readStorageStartupStates(output.output());
-      expect(states.at(-1)).toMatchObject({ phase: "failed", errorCode: "checksum_mismatch" });
+      expect(states.at(-1)).toMatchObject({ phase: "failed", errorCode: "schema_mismatch" });
       expect(states.some((state) => state.phase === "ready")).toBe(false);
     } finally {
       await rm(tempRoot, { recursive: true, force: true });

@@ -39,12 +39,12 @@ import {
 interface ConcurrentStartupResult {
   kind?: string;
   message?: string;
-  migrationIds?: string[];
+  initialized?: boolean;
   ok: boolean;
 }
 
 const CONCURRENT_STARTUP_ATTEMPTS = 5;
-// 五轮真实进程冷启动的加载时间已接近十秒，整组预算按轮数计算，避免把加载耗时误报为迁移失败。
+// 五轮真实进程冷启动的加载时间已接近十秒，整组预算按轮数计算，避免把加载耗时误报为初始化失败。
 const CONCURRENT_STARTUP_TEST_TIMEOUT_MS = CONCURRENT_STARTUP_ATTEMPTS * 10_000;
 
 function openSessionStoreInConcurrentProcesses(dbPath: string): Promise<ConcurrentStartupResult[]> {
@@ -797,7 +797,7 @@ describe("SQLite session store", () => {
   });
 
   it(
-    "allows two Agent processes to migrate the same new database concurrently",
+    "allows exactly one of two concurrent Agent processes to initialize the same database",
     async () => {
       const attempts: ConcurrentStartupResult[][] = [];
 
@@ -819,7 +819,11 @@ describe("SQLite session store", () => {
         ]),
       );
       expect(attempts.flat().filter((result) => !result.ok)).toEqual([]);
-      expect(attempts.flat().every((result) => result.migrationIds?.length === 25)).toBe(true);
+      for (const results of attempts) {
+        expect(results).toHaveLength(2);
+        expect(results.filter((result) => result.initialized === true)).toHaveLength(1);
+        expect(results.filter((result) => result.initialized === false)).toHaveLength(1);
+      }
     },
     CONCURRENT_STARTUP_TEST_TIMEOUT_MS,
   );
@@ -848,53 +852,6 @@ describe("SQLite session store", () => {
     } finally {
       lockOwner.exec("rollback");
       lockOwner.close();
-      await rm(tempRoot, { force: true, recursive: true });
-    }
-  });
-
-  it("backfills legacy project permissions into local settings", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-permission-migration-"));
-    const dbPath = join(tempRoot, "session.sqlite");
-    const projectID = createProjectId("legacy-permission");
-    const created = 1_700_000_000_000;
-    const legacyDb = new DatabaseSync(dbPath);
-    legacyDb.exec(`
-      create table permission (
-        project_id text primary key,
-        time_created integer not null,
-        time_updated integer not null,
-        data text not null
-      );
-    `);
-    legacyDb
-      .prepare(
-        "insert into permission (project_id, time_created, time_updated, data) values (?, ?, ?, ?)",
-      )
-      .run(
-        projectID,
-        created,
-        created,
-        JSON.stringify({
-          version: 1,
-          allow: [{ toolName: "Read" }],
-        }),
-      );
-    legacyDb.close();
-
-    try {
-      const store = await createSqliteSessionStore({ dbPath });
-      expect(await store.getProjectPermission(projectID)).toEqual({
-        version: 1,
-        allow: [{ toolName: "Read" }],
-      });
-      expect(store.debugCounts().permissions).toBe(1);
-      expect(store.debugCounts().localSettings).toBe(1);
-      store.close();
-
-      const reopenedStore = await createSqliteSessionStore({ dbPath });
-      expect(reopenedStore.debugCounts().localSettings).toBe(1);
-      reopenedStore.close();
-    } finally {
       await rm(tempRoot, { force: true, recursive: true });
     }
   });
@@ -2596,7 +2553,6 @@ describe("SQLite session store", () => {
           { toolName: OFFICIAL_CUA_PERMISSION_RULE_TOOL_NAME },
         ],
       });
-      expect(store.debugCounts().permissions).toBe(0);
       expect(store.debugCounts().localSettings).toBe(1);
     } finally {
       store.close();
@@ -2625,7 +2581,6 @@ describe("SQLite session store", () => {
       try {
         expect(await reopenedStore.getProjectPermission(projectID)).toEqual(permission);
         expect(reopenedStore.debugCounts().localSettings).toBe(1);
-        expect(reopenedStore.debugCounts().permissions).toBe(0);
       } finally {
         reopenedStore.close();
       }

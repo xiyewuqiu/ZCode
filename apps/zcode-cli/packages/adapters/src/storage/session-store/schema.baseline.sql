@@ -150,13 +150,6 @@ CREATE TABLE part (
         data text not null
       , sequence integer);
 
-CREATE TABLE permission (
-        project_id text primary key,
-        time_created integer not null,
-        time_updated integer not null,
-        data text not null
-      );
-
 CREATE TABLE session (
         id text primary key,
         project_id text not null,

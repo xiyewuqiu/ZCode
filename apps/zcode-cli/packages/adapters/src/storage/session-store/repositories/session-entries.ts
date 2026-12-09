@@ -12,8 +12,7 @@ import { touchSession } from "./sessions.js";
 
 export function saveSessionEntry(db: DatabaseSync, input: SessionEntryInfo): void {
   const isModelSelection = input.type === SESSION_ENTRY_MODEL_SELECTION;
-  // 旧版读取 data 的平铺身份；新版 port 仍传逻辑 Selection，包装只属于存储 adapter。
-  // undefined 与既有 fork 的 null 都写成明确空值，防止重启重新导入旧字段。
+  // 存储包装属于 adapter；明确空值使清空选择在重启后仍保持已清空。
   const encoded = encodeJson(
     isModelSelection ? { modelSelection: input.data ?? null } : input.data,
   );
@@ -29,13 +28,7 @@ export function saveSessionEntry(db: DatabaseSync, input: SessionEntryInfo): voi
         session_id = excluded.session_id,
         type = excluded.type,
         time_updated = excluded.time_updated,
-        data = case
-          when ? and session_entry.type = excluded.type
-            and session_entry.session_id = excluded.session_id
-            and json_type(session_entry.data) = 'object'
-          then json_set(session_entry.data, '$.modelSelection', json_extract(excluded.data, '$.modelSelection'))
-          else excluded.data
-        end
+        data = excluded.data
       `,
   ).run(
     input.id,
@@ -44,7 +37,6 @@ export function saveSessionEntry(db: DatabaseSync, input: SessionEntryInfo): voi
     input.time.created,
     input.time.updated,
     encoded,
-    Number(isModelSelection),
   );
   if (input.touchSession !== false) {
     touchSession(db, input.sessionID, input.time.updated);

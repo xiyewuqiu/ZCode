@@ -485,7 +485,7 @@ class SqliteDwfJournalStore implements JournalStorePort, DwfRunIntrospectionQuer
   }
 }
 
-/** 在既有 session 库上开一个 dwf journal 视图；表由 migration `0019_dwf_journal` 建立。 */
+/** 在已准备的会话数据库上打开 journal 视图；表属于完整初始基线。 */
 export function createDwfJournalStore(db: DatabaseSync): JournalStorePort {
   return new SqliteDwfJournalStore(db);
 }

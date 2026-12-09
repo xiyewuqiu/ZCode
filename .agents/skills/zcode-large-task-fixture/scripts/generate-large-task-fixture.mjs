@@ -126,7 +126,7 @@ function generateTask({ workspacePath, turnCount, title, backup }) {
 
 function insertSession(db, input) {
   // 本地会话按目录归属；把目录哈希写成显式身份会使冷恢复报 session-lineage-invalid。
-  db.prepare(`insert into session (id, project_id, workspace_id, parent_id, trace_id, task_type, slug, directory, path, title, title_source, title_message_id, version, share_url, summary_additions, summary_deletions, summary_files, summary_diffs, revert, permission, time_created, time_updated, time_title_updated, time_compacting, time_archived) values (?, ?, ?, null, ?, 'interactive', ?, ?, ?, ?, 'custom', null, 'perf-fixture', null, ?, ?, ?, ?, null, ?, ?, ?, ?, null, null)`).run(input.sessionId, `perf-${input.workspaceHash}`, null, input.traceId, slug(input.title), input.workspacePath, input.workspacePath, input.title, 42000, 17000, 1300, json([{ path: "synthetic/perf.ts", additions: 42000, deletions: 17000 }]), json({ defaultMode: "ask" }), input.baseTime, input.baseTime + input.turnCount * 1000, input.baseTime);
+  db.prepare(`insert into session (id, project_id, workspace_id, parent_id, trace_id, task_type, slug, directory, path, title, title_source, title_message_id, version, share_url, summary_additions, summary_deletions, summary_files, summary_diffs, revert, permission, time_created, time_updated, time_title_updated, time_compacting) values (?, ?, ?, null, ?, 'interactive', ?, ?, ?, ?, 'custom', null, 'perf-fixture', null, ?, ?, ?, ?, null, ?, ?, ?, ?, null)`).run(input.sessionId, `perf-${input.workspaceHash}`, null, input.traceId, slug(input.title), input.workspacePath, input.workspacePath, input.title, 42000, 17000, 1300, json([{ path: "synthetic/perf.ts", additions: 42000, deletions: 17000 }]), json({ defaultMode: "ask" }), input.baseTime, input.baseTime + input.turnCount * 1000, input.baseTime);
 }
 
 function insertTurn(params) {
@@ -182,11 +182,11 @@ function insertUsageRows({ insertUsage, insertTurnUsage, sessionId, traceId, pro
 }
 
 function userMessage({ n, t, workspacePath, providerId, modelId }) {
-  return { role: "user", time: { created: t }, agent: "zcode-agent", model: { providerID: providerId, modelID: modelId }, contextSnapshot: { envInfo: { cwd: workspacePath, platform: process.platform, shell: process.env.SHELL ?? "zsh", nodeVersion: process.version, isGitRepository: true, gitStatus: n % 2 === 0 ? "clean" : "modified synthetic fixture files" } }, tools: { Read: true, Write: true, Edit: true, Bash: true, Glob: true, Grep: true, WebFetch: true, WebSearch: true, TodoRead: true, TodoWrite: true, AskUserQuestion: true, Agent: true, Skill: true }, metadata: { fixture: true, clientMode: n % 10 === 0 ? "web-remote-replayable" : "desktop-continuous" } };
+  return { role: "user", time: { created: t }, agent: "zcode-agent", modelSelection: { providerId, modelId }, contextSnapshot: { envInfo: { cwd: workspacePath, platform: process.platform, shell: process.env.SHELL ?? "zsh", nodeVersion: process.version, isGitRepository: true, gitStatus: n % 2 === 0 ? "clean" : "modified synthetic fixture files" } }, tools: { Read: true, Write: true, Edit: true, Bash: true, Glob: true, Grep: true, WebFetch: true, WebSearch: true, TodoRead: true, TodoWrite: true, AskUserQuestion: true, Agent: true, Skill: true }, metadata: { fixture: true, clientMode: n % 10 === 0 ? "web-remote-replayable" : "desktop-continuous" } };
 }
 
 function assistantMessage({ n, parentId, t, completed, workspacePath, providerId, modelId }) {
-  return { role: "assistant", time: { created: t, completed }, parentID: parentId, modelID: modelId, providerID: providerId, mode: n % 7 === 0 ? "plan" : "build", agent: "zcode-agent", path: { cwd: workspacePath, root: workspacePath }, cost: 0, tokens: tokenUsage(n), finish: n % 13 === 0 ? "tool-calls" : "stop" };
+  return { role: "assistant", time: { created: t, completed }, parentID: parentId, modelId, providerId, mode: n % 7 === 0 ? "plan" : "build", agent: "zcode-agent", path: { cwd: workspacePath, root: workspacePath }, cost: 0, tokens: tokenUsage(n), finish: n % 13 === 0 ? "tool-calls" : "stop" };
 }
 
 function toolPart({ n, tool, status, start, workspacePath }) {

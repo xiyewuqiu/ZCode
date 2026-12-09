@@ -1,4 +1,4 @@
-import { openStartupSqliteSessionStore } from "../../src/storage/index.ts";
+import { SqliteSessionStore } from "../../src/storage/index.ts";
 
 process.send?.({ type: "ready" });
 process.once("message", async (message: { dbPath?: unknown; type?: unknown }) => {
@@ -9,10 +9,13 @@ process.once("message", async (message: { dbPath?: unknown; type?: unknown }) =>
   }
 
   try {
-    const store = await openStartupSqliteSessionStore({ dbPath: message.dbPath });
-    const migrationIds = store.debugMigrationIds();
+    let initialized = false;
+    const store = await SqliteSessionStore.openStartup(
+      { dbPath: message.dbPath },
+      { onProgress: (progress) => { if (progress.phase === "ready") initialized = progress.initialized === true; } },
+    );
     store.close();
-    process.send?.({ result: { migrationIds, ok: true }, type: "result" });
+    process.send?.({ result: { initialized, ok: true }, type: "result" });
   } catch (error) {
     process.send?.({
       result: {

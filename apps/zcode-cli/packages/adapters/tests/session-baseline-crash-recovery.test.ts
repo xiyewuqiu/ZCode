@@ -7,14 +7,14 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { SqliteSessionStore } from "../src/storage/session-store/sqlite-session-store.js";
 
-describe("迁移进程在提交边界崩溃", () => {
+describe("初始化进程在提交边界崩溃", () => {
   it.each(["committing", "ready"] as const)(
-    "%s 时终止：以磁盘账本决定重试，不依赖完成通知",
+    "%s 时终止：以已提交基线决定重试，不依赖完成通知",
     async (stopAt) => {
-      const root = await mkdtemp(join(tmpdir(), "zcode-migration-crash-"));
+      const root = await mkdtemp(join(tmpdir(), "zcode-baseline-crash-"));
       const dbPath = join(root, "db.sqlite");
       const child = fork(
-        new URL("./fixtures/session-migration-crash-process.ts", import.meta.url),
+        new URL("./fixtures/session-baseline-crash-process.ts", import.meta.url),
         {
           execArgv: ["--import", "tsx"],
           stdio: ["ignore", "ignore", "inherit", "ipc"],
@@ -35,12 +35,12 @@ describe("迁移进程在提交边界崩溃", () => {
         await exited;
         const db = new DatabaseSync(dbPath);
         try {
-          const ledgerExists = Boolean(
-            db.prepare("SELECT 1 FROM sqlite_schema WHERE name='schema_migration'").get(),
+          const baselineExists = Boolean(
+            db.prepare("SELECT 1 FROM sqlite_schema WHERE name='zcode_schema'").get(),
           );
-          expect(ledgerExists).toBe(stopAt === "ready");
-          const before = ledgerExists
-            ? db.prepare("SELECT * FROM schema_migration ORDER BY id").all()
+          expect(baselineExists).toBe(stopAt === "ready");
+          const before = baselineExists
+            ? db.prepare("SELECT * FROM zcode_schema").all()
             : null;
           const stages: string[] = [];
           const store = await SqliteSessionStore.openStartup(
@@ -52,9 +52,9 @@ describe("迁移进程在提交边界崩溃", () => {
             },
           );
           store.close();
-          expect(stages.includes("migrating")).toBe(stopAt === "committing");
+          expect(stages.includes("initializing")).toBe(stopAt === "committing");
           if (before)
-            expect(db.prepare("SELECT * FROM schema_migration ORDER BY id").all()).toEqual(before);
+            expect(db.prepare("SELECT * FROM zcode_schema").all()).toEqual(before);
           expect(stages.at(-1)).toBe("ready");
         } finally {
           db.close();

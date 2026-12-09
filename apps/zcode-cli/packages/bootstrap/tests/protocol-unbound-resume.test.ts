@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createSqliteSessionStore } from "@zcode/adapters/storage";
-import { createLegacySelectionStoreFixture } from "./helpers/legacy-selection-store.js";
+import { createSelectionStoreFixture } from "./helpers/session-selection-store.js";
 import { ProviderRegistry } from "@zcode/provider";
 import {
   createSessionId,
@@ -136,7 +136,7 @@ describe.each(["desktop-continuous", "web-remote-replayable"] as const)(
   "真实 Protocol/App/SQLite 的未绑定冷恢复 %s",
   (clientMode) => {
     it("冷恢复时 Provider 缺席，恢复后 Bot 首条输入沿用持久选择", async () => {
-      const fixture = await createLegacySelectionStoreFixture();
+      const fixture = await createSelectionStoreFixture();
       const { store } = fixture;
       const sessionID = createSessionId("bot-cold-model-recovery");
       await store.createSession({
@@ -272,12 +272,12 @@ describe.each(["desktop-continuous", "web-remote-replayable"] as const)(
           providerId: "builtin:bigmodel-coding-plan",
           modelId: identity.modelId,
         },
-        provider: "account:bigmodel-individual-coding-plan",
+        provider: "builtin:bigmodel-coding-plan",
         model: identity.modelId,
       },
     ])("当前选择 $stored 不被消息或恢复提示替换", async ({ stored, provider, model }) => {
-      const fixture = await createLegacySelectionStoreFixture();
-      let { store } = fixture;
+      const fixture = await createSelectionStoreFixture();
+      const { store } = fixture;
       const sessionID = createSessionId("protocol-unbound");
       const messageID = createMessageId("protocol-history");
       await store.createSession({
@@ -303,14 +303,7 @@ describe.each(["desktop-continuous", "web-remote-replayable"] as const)(
         type: "text",
         text: "Existing history",
       });
-      if ("providerId" in stored && stored.providerId?.startsWith("builtin:")) {
-        await fixture.seedLegacy(sessionID, {
-          providerId: stored.providerId,
-          modelId: stored.modelId,
-        });
-        store = fixture.store;
-      } else
-        await store.saveSessionEntry({
+      await store.saveSessionEntry({
           id: `${sessionID}:runtime-model-selection`,
           sessionID,
           type: SESSION_ENTRY_MODEL_SELECTION,

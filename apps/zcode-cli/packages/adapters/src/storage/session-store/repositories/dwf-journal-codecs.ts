@@ -27,7 +27,7 @@ import type {
 import { decodeJson, encodeJson } from "../json.js";
 
 /**
- * `dwf_run.status` 的**物理**词汇（migration 0019 的 CHECK 集，不迁移）。逻辑词汇是引擎的
+ * `dwf_run.status` 的**物理**词汇来自初始 schema 的 CHECK 约束。逻辑词汇是引擎的
  * `RunStatus`（`errored` / `stopped`），两者之间的映射只活在本文件：
  *
  * | 逻辑                    | 物理 status | failure_json                                        |

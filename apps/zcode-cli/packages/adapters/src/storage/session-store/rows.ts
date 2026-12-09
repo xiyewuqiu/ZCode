@@ -66,13 +66,6 @@ export interface TodoRow {
   time_updated: number;
 }
 
-export interface PermissionRow {
-  project_id: string;
-  time_created: number;
-  time_updated: number;
-  data: string;
-}
-
 export interface LocalSettingRow {
   value: string;
 }

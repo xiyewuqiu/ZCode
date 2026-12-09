@@ -94,8 +94,7 @@ function decodeStoredMessage(value: unknown): Record<string, unknown> {
   if (!isRecord(value)) return {};
   if (value.role === "user") {
     const { model: _legacyModel, modelSelection: rawSelection, ...message } = value;
-    // 迁移无法确定身份时可能留下 null；回滚后也可能缺字段。不能让配置残缺阻断整条消息的协议读取。
-    // 这里只校验新结构，不查执行资格、不回读旧快照，磁盘内容保持不变。
+    // 未选择或无效的模型配置不阻断消息读取；执行资格由运行边界校验。
     const modelSelection = parseModelSelectionValue(rawSelection);
     return { ...message, ...(modelSelection ? { modelSelection } : {}) };
   }
@@ -176,7 +175,6 @@ export function decodeSessionEntryRow(row: SessionEntryRow): SessionEntryInfo {
 }
 
 function decodeStoredSessionModelSelection(value: unknown): unknown {
-  // 旧平铺字段只属于升级入口。新成员即使为空/非法也不能借旧快照补值。
   // 解包在存储边界完成，core/bootstrap/fork 只消费 port 的当前逻辑 Selection。
   if (!isRecord(value)) return undefined;
   return parseModelSelectionValue(value.modelSelection) ?? value.modelSelection;

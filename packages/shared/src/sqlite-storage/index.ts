@@ -141,6 +141,8 @@ async function prepare(
   };
   const previousTimeout = db.prepare("PRAGMA busy_timeout").get()?.timeout;
   db.exec(`PRAGMA busy_timeout=${NATIVE_BUSY_TIMEOUT_MS}`);
+  let initialized = false;
+  let failure: { error: unknown } | undefined;
   try {
     await report("checking");
     // 旧库在任何持久化设置或建表前拒绝，不能把上游库悄悄接管为独立版。
@@ -155,7 +157,6 @@ async function prepare(
         throw new Error("SQLite refused the required journal mode");
     });
     db.exec("PRAGMA synchronous=NORMAL");
-    let initialized = false;
     if (!exists) {
       await acquire(() => db.exec("BEGIN IMMEDIATE"));
       try {
@@ -172,19 +173,39 @@ async function prepare(
           );
           initialized = true;
         }
-        await report("committing", initialized);
+        await report("committing");
         db.exec("COMMIT");
       } catch (error) {
-        if (db.isTransaction) db.exec("ROLLBACK");
+        // 回滚失败不能覆盖初始化的原始错误，调用方需要完整原因判断启动失败。
+        try {
+          if (db.isTransaction) db.exec("ROLLBACK");
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], "Database initialization rollback failed", {
+            cause: error,
+          });
+        }
         throw error;
       }
     }
-    await report("ready", initialized);
-    return { initialized, schemaId: schema.id, schemaVersion: schema.version };
-  } finally {
+  } catch (error) {
+    failure = { error };
+  }
+  try {
     if (db.isOpen && typeof previousTimeout === "number")
       db.exec(`PRAGMA busy_timeout=${previousTimeout}`);
+  } catch (error) {
+    // 连接设置恢复失败同样显式上报，并保留先前的初始化失败。
+    failure = {
+      error: failure
+        ? new AggregateError([failure.error, error], "Database preparation cleanup failed", {
+            cause: failure.error,
+          })
+        : error,
+    };
   }
+  if (failure) throw failure.error;
+  await report("ready", initialized);
+  return { initialized, schemaId: schema.id, schemaVersion: schema.version };
 }
 
 export const sqliteStorage: SqliteStorageContract = { prepare };

@@ -1439,16 +1439,19 @@ describe("v4 冷恢复（集成：真 sqlite + server + binder）", () => {
     }
   });
 
-  // 模型恢复须走真实 App，不能让生命周期测试替身复制生产迁移逻辑。
-  function prepareLegacySelectionUpgrade(dbPath: string) {
-    // 旧格式 fixture 必须走首次升级；新版 Reader 不再通过读取消息隐式补迁会话选择。
-    const db = new DatabaseSync(dbPath);
+  async function seedCurrentModelSelection(dbPath: string, sessionID = SESSION_ID) {
+    const store = await createSqliteSessionStore({ dbPath });
     try {
-      db.exec(
-        "DELETE FROM schema_migration WHERE id IN ('0020_provider_model_selection','0021_official_glm_selection','0022_backfilled_session_reasoning')",
-      );
+      await store.saveSessionEntry({
+        id: `${sessionID}:runtime-model-selection`,
+        sessionID,
+        type: SESSION_ENTRY_MODEL_SELECTION,
+        touchSession: false,
+        time: { created: 5, updated: 5 },
+        data: { modelId: "glm-4-air", providerId: "glm" },
+      });
     } finally {
-      db.close();
+      store.close();
     }
   }
 
@@ -3747,7 +3750,7 @@ describe("v4 冷恢复（集成：真 sqlite + server + binder）", () => {
       seedStore.close();
     }
 
-    prepareLegacySelectionUpgrade(dbPath);
+    await seedCurrentModelSelection(dbPath, legacyForkSessionId);
     const { server, close } = await bootRealRestartedServer(dbPath);
     try {
       await requestResult(server, {
@@ -3926,7 +3929,7 @@ describe("v4 冷恢复（集成：真 sqlite + server + binder）", () => {
   it("重启后冷订阅：旧 transcript 无档位时留空，不读取 task-index 提示", async () => {
     const dbPath = join(tempRoot, "sessions.db");
     await seedPersistedSession(dbPath);
-    prepareLegacySelectionUpgrade(dbPath);
+    await seedCurrentModelSelection(dbPath);
 
     const { server, close } = await bootRealRestartedServer(dbPath);
     try {
