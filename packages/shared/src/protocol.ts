@@ -101,9 +101,6 @@ export type LocalePreference = "system" | Locale;
 /** ZCode 运行中继续输入时的交互行为 */
 export type ZCodeInteractionBehavior = "queue" | "guide";
 
-/** 桌面端 Electron 自动更新发布通道。 */
-export type ElectronReleaseChannel = "stable" | "preview";
-
 /** Windows Bash 工具可使用的集成终端 shell 方言。 */
 export type IntegratedTerminalShellDialect = "cmd" | "git-bash";
 
@@ -274,8 +271,6 @@ export interface ResourceUsageSnapshot {
 }
 
 export interface AppSettings {
-  /** 当前 App/Host 不再显示提交前体验套餐推荐；不改变任何入口的模型选择。 */
-  startPlanRecommendationDismissed?: boolean;
   recentProjects: string[]; // 最近项目列表，最多保留 10 个
   locale: Locale; // 界面语言
   /**
@@ -298,10 +293,6 @@ export interface AppSettings {
   httpProxyNoProxy?: string;
   /** 自定义 PEM 根证书路径；下次启动 app/agent 时用于 renderer 校验与 agent NODE_EXTRA_CA_CERTS。 */
   httpProxyCaCertPath?: string;
-  /** 本机预装工具的自动准备偏好；由预装工具进程写入。 */
-  preinstalledToolsAutoInstall?: boolean;
-  /** Agent 禁用预装版本的工具；缺省全部开启，仅由本机预装进程写入。 */
-  preinstalledToolsAgentDisabled?: string[];
   /**
    * 内置浏览器忽略 HTTPS 证书校验错误（自签名、过期、域名不匹配等），用于访问内网测试站点。
    * 只影响内置浏览器出口，不影响 ZCode 自身对后端与模型 API 的请求。默认关闭，重启后生效。
@@ -325,10 +316,8 @@ export interface AppSettings {
   taskAutoArchiveOlderThanDays?: number;
   /** 桌面端关闭窗口时隐藏到托盘驻留（Windows/Linux；spec：docs/desktop/linux-close-to-tray.md） */
   closeToTrayOnWindows?: boolean;
-  /** 存在执行中的闲时任务时阻止系统闲置休眠（手动开关，防不了合盖）。 */
+  /** 存在执行中的定时任务时阻止系统闲置休眠（手动开关，防不了合盖）。 */
   keepAwakeWhileRunning?: boolean;
-  /** 本机 offline push 上报开关，缺省视为开启（spec：docs/web-remote-control/mobile-event-push.md 6.4）。 */
-  mobilePushEnabled?: boolean;
   /** 桌面端全局页面缩放档位；用于重启后恢复界面缩放，Web/手机端忽略。 */
   desktopZoomLevel?: number;
   /** 桌面主窗口最近一次非最大化宽高及最大化状态；Web/手机端忽略。 */
@@ -423,35 +412,8 @@ export interface AppSettings {
   lastActiveTaskByWorkspace?: Record<string, string>;
   /** 数据目录的根路径（替代 homedir），默认为 os.homedir()；.zcode/v2 后缀不变 */
   dataBaseDir?: string;
-  /** 自动更新安装完成后，等待首次启动展示的版本说明 */
-  pendingPostUpdateReleaseNotes?: {
-    version: string;
-    title: string;
-    markdown: string;
-    releaseDate?: string;
-    releaseNotesByLocale?: Partial<Record<Locale, { title: string; markdown: string }>>;
-  };
-  /** 设置页“接收 preview 自动更新”偏好；仅桌面端自动更新读取。 */
-  receivePreviewUpdates?: boolean;
-  /** 设置页/更新弹窗“以后自动下载并安装更新”偏好；仅桌面端自动更新读取。 */
-  autoDownloadAndInstallUpdates?: boolean;
-  /** 用户跳过的 Electron 自动更新版本；按通道隔离，避免 stable / preview 互相遮挡。 */
-  skippedElectronUpdateVersions?: Partial<Record<ElectronReleaseChannel, string>>;
   /** 首次启动设置同步提示是否已消费；只表示弹窗不再出现，不代表导入成功。 */
   settingsSyncFirstRunPromptHandled?: boolean;
-  /** 外部 Web 远控 relay 的非敏感设备身份；passHash 必须存 credentialService。 */
-  /** V2 非敏感注册身份；JWT 和一次性 token 不持久化于 AppSettings。 */
-  webRemoteControlRelayV2Device?: {
-    deviceSid: string;
-    userId: string;
-    endpointOrigin: string;
-  };
-  /** 上次成功开启 Web 远控时的目标；缺失表示用户已明确关闭，不自动恢复。 */
-  webRemoteControlLastEnabledContext?: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-    initialTaskId?: string;
-  };
   /** 设置页里的临时 endpoint override；正式/测试默认 base url 由 ZCODE_BASE_URL env 管理。 */
   zcodeEndpointOrigin?: string;
 }

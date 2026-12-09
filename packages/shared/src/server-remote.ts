@@ -29,7 +29,6 @@ export const serverRemoteInfoSchema = z.object({
   ...serverRemoteInfoBaseShape,
   workspaces: z.array(serverRemoteWorkspaceInfoSchema),
   compatibility: compatibilityManifestSchema.strip().optional(),
-  migration: z.object({ failedPathCount: z.number().int().nonnegative() }).optional(),
   identity: z
     .object({
       osUser: z.string().trim().min(1),
@@ -53,7 +52,6 @@ export const serverRemoteInfoOutputSchema = z
     ...serverRemoteInfoBaseShape,
     workspaces: z.array(serverRemoteWorkspaceInfoOutputSchema),
     compatibility: compatibilityManifestSchema.optional(),
-    migration: z.object({ failedPathCount: z.number().int().nonnegative() }).strict().optional(),
     identity: z
       .object({
         osUser: z.string().trim().min(1),

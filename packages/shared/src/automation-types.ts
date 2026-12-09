@@ -3,7 +3,7 @@ import type { ZCodeAutomationBotDeliveryTarget } from "./bots.js";
 import type { ModelSelection } from "./model-selection.js";
 
 // ---- 定时任务(Automation)领域类型 ----
-// automation / automation_runs 存 tasks-index.sqlite。
+// automation / automation_runs 存 tasks.sqlite。
 // 这里是跨 services / cli / desktop / ui 复用的 camelCase 领域类型；sqlite 列名为 snake_case。
 
 /** 单个本地任务索引允许保留的定时任务定义总数；所有生命周期状态都计入。 */

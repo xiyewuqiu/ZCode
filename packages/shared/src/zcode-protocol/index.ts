@@ -8,7 +8,6 @@ export { zcodeProtocolTraceSchema, type ZCodeProtocolTrace } from "./trace.js";
 // 扩展进程 P2 的插件只读查询（plugins/readUserOptions、plugins/mentionItems）。
 export * from "./plugin-host-queries/contract.js";
 import {
-  databaseMigrationFactsSchema,
   databaseStartupErrorCodeSchema,
   databaseStartupErrorDetailsSchema,
 } from "../database-startup.js";
@@ -527,13 +526,10 @@ export const zcodeStorageStartupStateSchema = z
     attemptId: z.string().min(1).max(128),
     sequence: z.number().int().positive(),
     databaseId: z.string().min(1).max(128),
-    databaseKind: z.enum(["session", "tasks-index"]),
-    phase: z.enum(["checking", "waiting_for_lock", "migrating", "committing", "ready", "failed"]),
-    // 包含锁内、版本 SQL 之前的可选 lastAppliedMigrationId；旧通知仍可解析。
-    migration: databaseMigrationFactsSchema.optional(),
+    databaseKind: z.enum(["session", "tasks"]),
+    phase: z.enum(["checking", "waiting_for_lock", "initializing", "committing", "ready", "failed"]),
+    initialized: z.boolean().optional(),
     elapsedMs: z.number().nonnegative().finite(),
-    completed: z.number().int().nonnegative().optional(),
-    total: z.number().int().nonnegative().optional(),
     errorCode: databaseStartupErrorCodeSchema.optional(),
     ...databaseStartupErrorDetailsSchema.shape,
   })
@@ -4675,10 +4671,6 @@ export type ZCodeProtocolSessionMethodContract =
   (typeof zcodeProtocolSessionMethodContracts)[keyof typeof zcodeProtocolSessionMethodContracts];
 
 // 启动入口的独立存储命令与严格结果 schema，和 CLI 共用一份契约。
-export {
-  STORAGE_MIGRATION_COMMAND,
-  storageMigrationReportSchema,
-} from "../sqlite-migrations/contract.js";
 
 /** 仅存储准备子进程的私有控制帧，原始路径不进入业务事件或遥测。 */
 export const zcodeStoragePreparationFrameSchema = z.discriminatedUnion("method", [
