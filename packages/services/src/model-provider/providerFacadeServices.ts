@@ -18,7 +18,6 @@ import {
 } from "@zcode/provider";
 import { createServiceDescriptor } from "../descriptors.js";
 import type { ModelConnectivityResult } from "@zcode/shared";
-import { createServiceLogger } from "../logger/serviceLogger.js";
 
 export type {
   ProviderSettingsProviderView,
@@ -213,8 +212,10 @@ export function createModelSelectionService(
   facade: ModelSelectionFacade,
   ensureReady: () => Promise<void> = async () => {},
   configuredDefaultSource?: ModelSelectionConfiguredDefaultSource,
+  logger: { warn(traceId: undefined, message: string): void } = {
+    warn: (_traceId, message) => console.warn(message),
+  },
 ): IModelSelectionService & { dispose(): void } {
-  const log = createServiceLogger("model-selection");
   let revision = 0;
   let disposed = false;
   const listeners = new Set<(view: ModelSelectionView) => void>();
@@ -240,7 +241,7 @@ export function createModelSelectionService(
         // 读取已释放的配置仓库，并形成未处理 rejection。dispose 是明确的取消边界；仅在服务
         // 仍存活时记录真实读取失败。
         if (disposed) return;
-        log.warn(undefined, `ModelSelection View 刷新失败: ${String(error)}`);
+        logger.warn(undefined, `ModelSelection View 刷新失败: ${String(error)}`);
       },
     );
   };

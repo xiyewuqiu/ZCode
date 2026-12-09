@@ -113,6 +113,7 @@ export class ProviderRuntime {
       createNodeModelSelectionFacade(this.registryService),
       ensureReady,
       dependencies.modelSelectionConfiguredDefaultSource,
+      log,
     );
     this.modelSelection = this.#modelSelectionRuntime;
   }

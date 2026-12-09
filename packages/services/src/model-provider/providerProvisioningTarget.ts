@@ -9,37 +9,24 @@ import {
 import { decodeProviderConfigFile, encodeProviderConfigFile } from "@zcode/provider-node";
 import {
   providerProvisioningEnvelopeSchema,
-  OAUTH_SESSION_REVISION_KEY,
   providerProvisioningResultSchema,
-  isProviderProvisioningAccountCredentialKey,
   type ProviderProvisioningEnvelope,
   type ProviderProvisioningResult,
   type ProviderProvisioningErrorCode,
 } from "@zcode/shared";
-import type { LocalCredentialService } from "#src/credential/credentialService.js";
 import type { ISettingService } from "../setting/setting.js";
 import type { ProviderRuntime } from "./providerRuntime.js";
-import type { AccountProviderService } from "@zcode/provider";
 import type { IProviderProvisioningTargetService } from "./providerProvisioning.js";
-import {
-  PROVIDER_PROVISIONING_OAUTH_CREDENTIAL_KEYS,
-  PROVIDER_PROVISIONING_LEGACY_OAUTH_CREDENTIAL_KEYS,
-  readProvisionablePersonalConfig,
-} from "./providerProvisioningSource.js";
+import { readProvisionablePersonalConfig } from "./providerProvisioningSource.js";
 
 const PROVISIONING_SCHEMA_VERSION = 1 as const;
-
-const OAUTH_CREDENTIAL_KEYS = new Set<string>(PROVIDER_PROVISIONING_OAUTH_CREDENTIAL_KEYS);
 
 export interface ProviderProvisioningTargetOptions {
   readonly providerRuntime: ProviderRuntime;
   readonly personalRepository: PersonalProviderConfigRepository;
-  readonly accountProviderSource: Pick<AccountProviderService, "refresh">;
-  readonly credentialService: Pick<LocalCredentialService, "loadMany" | "updateMany">;
   readonly settingService: ISettingService;
   readonly personalConfigFilePath: string;
   readonly stateFilePath: string;
-  readonly listProvisioningCredentialKeys?: () => Promise<readonly string[]>;
 }
 
 interface ProvisioningStateRecord {
@@ -71,14 +58,8 @@ export function createProviderProvisioningTarget(
           } satisfies ProviderProvisioningResult;
         }
 
-        validateCredentialEntries(envelope);
-        // schema v1 接受旧 Source 的账号 Key 字段，但新 Host 不再读取或应用它。
-        // 旧/手工 Key 留在原 Store，避免升级同步误删其它客户端共享的凭据。
-        const oauthCredentials = envelope.credentials.filter(
-          (entry) => entry.scope === "oauth-session",
-        );
         await options.providerRuntime.start();
-        const before = await captureBeforeState(envelope, options);
+        const before = await captureBeforeState(options);
         const personalUpdate = parsePersonalConfig(envelope);
         const applied: AppliedProvisioningState = {
           settings: false,
@@ -87,7 +68,6 @@ export function createProviderProvisioningTarget(
             Date.now(),
             (before.settings.providerFamilyDomainUpdatedAt ?? 0) + 1,
           ),
-          credentials: null,
           personalConfig: false,
           personalConfigExpected: personalUpdate,
         };
@@ -112,27 +92,6 @@ export function createProviderProvisioningTarget(
             },
           );
 
-          const incomingCredentials = new Map(
-            oauthCredentials.map((credential) => [credential.key, credential.value]),
-          );
-          const credentials = Object.fromEntries(
-            Object.keys(before.credentials).map((key) => [
-              key,
-              incomingCredentials.get(key) ?? null,
-            ]),
-          );
-          // revision 属于目标进程的会话提交，不能重放 Source 旧代次制造 A→B→A。
-          // 同 syncId 已在前面零写入返回；每次真正应用都生成新的目标代次。
-          credentials[OAUTH_SESSION_REVISION_KEY] = randomUUID();
-          applied.credentials = credentials;
-          if (
-            !(await options.credentialService.updateMany(credentials, {
-              expected: before.credentials,
-            }))
-          ) {
-            throw new Error("OAuth 会话在同步期间被其它操作修改");
-          }
-
           applied.personalConfig = true;
           await options.personalRepository.update((current) => {
             // 其他域写入期间 Personal 可能已被编辑；检查与替换必须在同一个文件锁内。
@@ -143,7 +102,6 @@ export function createProviderProvisioningTarget(
           });
 
           errorCode = "target-refresh-failed";
-          await options.accountProviderSource.refresh("provider-provisioning");
           const snapshot =
             await options.providerRuntime.registryService.refresh("provider-provisioning");
           // 失效默认只是新会话偏好；把它当同步硬条件会让正常 SSH 被旧模型/档位阻断。
@@ -153,7 +111,7 @@ export function createProviderProvisioningTarget(
             syncId: envelope.syncId,
             status: "applied" as const,
             personalProviderCount: personalUpdate.providers.keys().length,
-            credentialCount: oauthCredentials.length,
+            credentialCount: 0,
             configRevision: snapshot.sourceRevisions.config,
             rolledBack: false,
           } satisfies ProviderProvisioningResult;
@@ -169,7 +127,7 @@ export function createProviderProvisioningTarget(
               syncId: envelope.syncId,
               status: "rollback_failed",
               personalProviderCount: before.personal.providers.keys().length,
-              credentialCount: oauthCredentials.length,
+              credentialCount: 0,
               errorMessage: `${formatError(error)}；回滚失败：${formatError(rollbackError)}`,
               errorCode,
               rolledBack: false,
@@ -179,7 +137,7 @@ export function createProviderProvisioningTarget(
             syncId: envelope.syncId,
             status: "failed",
             personalProviderCount: before.personal.providers.keys().length,
-            credentialCount: oauthCredentials.length,
+            credentialCount: 0,
             errorMessage: formatError(error),
             errorCode,
             rolledBack: true,
@@ -193,14 +151,12 @@ export function createProviderProvisioningTarget(
 interface BeforeState {
   readonly personal: ProviderConfigLayerUpdate;
   readonly settings: Awaited<ReturnType<ISettingService["get"]>>;
-  readonly credentials: Readonly<Record<string, string | null>>;
 }
 
 interface AppliedProvisioningState {
   settings: boolean;
   settingsExpected: ProviderProvisioningEnvelope["accountSettings"];
   settingsVersion: number;
-  credentials: Readonly<Record<string, string | null>> | null;
   personalConfig: boolean;
   personalConfigExpected: ProviderConfigLayerUpdate;
 }
@@ -211,25 +167,15 @@ function parsePersonalConfig(envelope: ProviderProvisioningEnvelope): ProviderCo
 }
 
 async function captureBeforeState(
-  envelope: ProviderProvisioningEnvelope,
   options: ProviderProvisioningTargetOptions,
 ): Promise<BeforeState> {
   const [personal, settings] = await Promise.all([
     readProvisionablePersonalConfig(options.personalRepository, options.personalConfigFilePath),
     options.settingService.get(),
   ]);
-  const credentialKeys = new Set<string>([
-    ...OAUTH_CREDENTIAL_KEYS,
-    ...((await options.listProvisioningCredentialKeys?.()) ?? []),
-    ...envelope.credentials.map((entry) => entry.key),
-  ]);
-  const credentials = await options.credentialService.loadMany(
-    [...credentialKeys].filter((key) => OAUTH_CREDENTIAL_KEYS.has(key)),
-  );
   return {
     personal,
     settings,
-    credentials,
   };
 }
 
@@ -249,24 +195,6 @@ async function rollback(
         // 默认选择与 Provider/Model 共用一份 CAS；不能分别回滚制造混合状态或覆盖新选择。
         return before.personal;
       });
-    } catch (error) {
-      errors.push(error);
-    }
-  }
-  if (applied.credentials) {
-    try {
-      const current = await options.credentialService.loadMany(Object.keys(before.credentials));
-      if (!sameCredentials(current, before.credentials)) {
-        // 比较与回滚写入在同一凭据锁内完成；并发登录时整组保留，不逐键拼接两代会话。
-        if (
-          !(await options.credentialService.updateMany(
-            { ...before.credentials, [OAUTH_SESSION_REVISION_KEY]: randomUUID() },
-            { expected: applied.credentials },
-          ))
-        ) {
-          throw new Error("OAuth 会话在同步期间被其它操作修改，跳过整组回滚");
-        }
-      }
     } catch (error) {
       errors.push(error);
     }
@@ -304,7 +232,6 @@ async function rollback(
     return new Error(errors.map(formatError).join("；"));
   }
   try {
-    await options.accountProviderSource.refresh("provider-provisioning-rollback");
     await options.providerRuntime.registryService.refresh("provider-provisioning-rollback");
   } catch (error) {
     return error instanceof Error ? error : new Error(String(error));
@@ -336,29 +263,6 @@ function sameAccountSettings(
   expected: ProviderProvisioningEnvelope["accountSettings"],
 ): boolean {
   return JSON.stringify(toProvisioningAccountSettings(current)) === JSON.stringify(expected);
-}
-
-function sameCredentials(
-  left: Readonly<Record<string, string | null>>,
-  right: Readonly<Record<string, string | null>>,
-): boolean {
-  return Object.keys(right).every((key) => left[key] === right[key]);
-}
-
-function validateCredentialEntries(envelope: ProviderProvisioningEnvelope): void {
-  const seen = new Set<string>();
-  const oauthKeys =
-    envelope.schemaVersion === 3
-      ? OAUTH_CREDENTIAL_KEYS
-      : new Set<string>(PROVIDER_PROVISIONING_LEGACY_OAUTH_CREDENTIAL_KEYS);
-  for (const entry of envelope.credentials) {
-    if (seen.has(entry.key)) throw new Error(`重复 Provisioning Credential key: ${entry.key}`);
-    seen.add(entry.key);
-    const allowed =
-      (entry.scope === "oauth-session" && oauthKeys.has(entry.key)) ||
-      (entry.scope === "account-provider" && isProviderProvisioningAccountCredentialKey(entry.key));
-    if (!allowed) throw new Error(`不允许同步的 Credential key: ${entry.key}`);
-  }
 }
 
 async function readStateFile(filePath: string): Promise<ProvisioningStateFile | null> {
