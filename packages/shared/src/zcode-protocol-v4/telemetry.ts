@@ -1,7 +1,32 @@
 import { z } from "zod";
-import { sanitizeTelemetrySkillName } from "../telemetry.js";
 import { zcodeSyntheticUserMessageSourceSchema } from "../zcode-protocol-legacy-types.js";
 import { timestampSchema } from "./core.js";
+
+const MAX_TELEMETRY_SKILL_NAME_LENGTH = 64;
+const TELEMETRY_SKILL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/u;
+
+function isSecretLikeSkillName(value: string): boolean {
+  return (
+    /^(?:sk|rk|pk)-[A-Za-z0-9_-]{12,}$/iu.test(value) ||
+    /^gh[pousr]_[A-Za-z0-9]{20,}$/u.test(value) ||
+    /^AKIA[A-Z0-9]{16}$/u.test(value) ||
+    /^AIza[0-9A-Za-z_-]{30,}$/u.test(value)
+  );
+}
+
+/** 只用于已解析且有界的 Skill 标识符，避免自由文本或疑似凭据进入协议字段。 */
+export function sanitizeTelemetrySkillName(value: unknown): string {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > MAX_TELEMETRY_SKILL_NAME_LENGTH ||
+    !TELEMETRY_SKILL_NAME_PATTERN.test(value) ||
+    isSecretLikeSkillName(value)
+  ) {
+    return "unknown";
+  }
+  return value;
+}
 
 const factBaseFields = {
   /** 会话创建期采用的 App Memory 开关，不表示记忆读写结果。 */

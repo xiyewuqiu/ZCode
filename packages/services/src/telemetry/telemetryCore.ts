@@ -1,7 +1,6 @@
 /**
- * 上游事件上报已整体下线：这里不再组装 payload、不排队、不重试、不发送网络请求。
- * 仅保留本地 device mid 身份文件（模型请求的 X-Device-Mid 与远端 Host 共用），
- * `createTelemetryCore` 返回的空实现维持 Desktop Main 的启动/退出调用面。
+ * Local device-id persistence (`telemetry-state.json`).
+ * Remote telemetry reporting has been removed.
  */
 import { createUuid } from "@zcode/shared";
 import { mkdir, open, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
@@ -12,26 +11,6 @@ import { getAppConfigDir } from "../paths.js";
 const LOCK_RETRY_DELAY_MS = 10;
 const LOCK_RETRY_COUNT = 200;
 const LOCK_STALE_MS = 5 * 60 * 1000;
-
-interface TelemetryCoreDependencies {
-  fetchImpl?: typeof fetch;
-  loadUserId?: () => Promise<string>;
-  loadAuthorization?: (userId: string) => Promise<string | null>;
-  loadMarketingParams?: () => Promise<unknown>;
-  randomUUID?: () => string;
-  now?: () => number;
-  appVersion?: string;
-  platform?: NodeJS.Platform;
-  arch?: string;
-  releaseChannel?: string;
-  osVersion?: string;
-  homeDir?: string;
-  resolveZCodeEndpointOrigin?: () => Promise<string> | string;
-  resolveClientLanguage?: () => string | undefined;
-  requestTimeoutMs?: number;
-  sleep?: (ms: number) => Promise<void>;
-  warn?: (message: string) => void;
-}
 
 interface TelemetryState {
   lastDailyActiveDate?: string;
@@ -212,22 +191,4 @@ export function ensureTelemetryDeviceMid(
   });
   deviceMidCacheByStateFile.set(telemetryStateFile, pending);
   return pending;
-}
-
-/**
- * 空实现：所有上报入口直接 resolve，不读取凭据、不写状态、不排队、不重试、不 flush 网络。
- * 依赖参数仅为兼容 Desktop Main 的组装签名。
- */
-export function createTelemetryCore(_dependencies: TelemetryCoreDependencies = {}) {
-  return {
-    async reportEvent(_input: unknown): Promise<void> {},
-    async reportAppLaunch(_context: unknown): Promise<void> {},
-    async reportAppDailyActive(_context: unknown): Promise<void> {},
-    trackPendingReport(report: Promise<void>): Promise<void> {
-      // 接纳调用方已启动的投递 Promise，但不等待、也不上报；吞掉 rejection 避免未处理异常。
-      void report.catch(() => undefined);
-      return Promise.resolve();
-    },
-    async flushPendingReports(_options: { timeoutMs: number }): Promise<void> {},
-  };
 }
