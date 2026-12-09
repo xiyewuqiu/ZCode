@@ -10,7 +10,8 @@
 // 误判成「代码没起作用」。两边共用这一份，dev 与打包不可能再各自漂移。
 import { stageCredentialKeyring } from "../../../scripts/stage-credential-keyring.mjs";
 import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { resolve } from "node:path";
+import { stagePrunedRuntimePackage } from "./desktop-runtime-manifest.mjs";
 
 export const AGENT_BUNDLE_SOURCE_RELATIVE = "apps/zcode-cli/packages/cli/dist/zcode.cjs";
 
@@ -91,6 +92,7 @@ export async function stageAgentBundle({ repoRoot, platformKey, log = console.lo
   });
   // Context Engine 的纯 WASM 语法包不在 zcode.cjs 里：agent 从 resources/glm 启动时
   // createRequire 必须能在同级 node_modules 找到运行时与 grammar wasm，否则符号索引静默降级。
+  // 仅裁剪并暂存 Context Engine 实际使用的 6 种语言 grammar 与最小 web-tree-sitter 运行时。
   for (const packageName of ["web-tree-sitter", "@vscode/tree-sitter-wasm"]) {
     const sourcePath = resolve(repoRoot, "node_modules", packageName);
     if (!existsSync(sourcePath)) {
@@ -98,8 +100,13 @@ export async function stageAgentBundle({ repoRoot, platformKey, log = console.lo
       continue;
     }
     const targetPath = resolve(glmDir, "node_modules", packageName);
-    mkdirSync(dirname(targetPath), { recursive: true });
-    cpSync(sourcePath, targetPath, { recursive: true });
+    stagePrunedRuntimePackage({
+      moduleName: packageName,
+      sourceModulePath: sourcePath,
+      targetModulePath: targetPath,
+      targetPlatformKey: platformKey,
+      stripSourcemaps: true,
+    });
   }
   log(`[stage:agent-bundle] staged context-engine wasm runtime`);
   log(`[stage:agent-bundle] staged ${stagedBundlePath}`);
