@@ -76,5 +76,5 @@ export async function loadInitialTuiSessionMetadata(
 
 function isStartupGateError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return error.name === "SqliteSessionMigrationError";
+  return error.name === "SqliteSessionStorageError";
 }

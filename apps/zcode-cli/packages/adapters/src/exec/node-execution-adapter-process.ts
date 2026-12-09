@@ -17,7 +17,6 @@ import {
   terminateGenericPosixProcessGroup,
 } from "./process-tree.js";
 import {
-  gitBashPreinstalledPathExport,
   revalidateShellInitSnapshotForExecution,
   supportsShellInitSnapshot,
 } from "./shell-init-snapshot.js";
@@ -101,24 +100,7 @@ export class NodeExecutionAdapterProcess extends NodeExecutionAdapterResults {
         : undefined;
     const useLoginShell = shellInitSnapshot ? false : true;
     const resolvedShell = setResolvedShellLoginMode(resolvedCommand, useLoginShell);
-    const preinstalledPathExport =
-      !shellInitSnapshot &&
-      resolvedCommand.cwdDialect === "git-bash" &&
-      request.command.mode === "shell" &&
-      request.command.shellProfile === "posix-bash"
-        ? gitBashPreinstalledPathExport(snapshotEnv)
-        : undefined;
-    const requestWithSources = applyBashSourcesToExecutionRequest(
-      preinstalledPathExport && request.command.mode === "shell"
-        ? {
-            ...request,
-            command: {
-              ...request.command,
-              command: `${preinstalledPathExport}\n${request.command.command}`,
-            },
-          }
-        : request,
-      {
+    const requestWithSources = applyBashSourcesToExecutionRequest(request, {
         leadingSources: shellInitSnapshot
           ? [
               {

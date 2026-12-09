@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { SqliteSessionStore, type SqliteMigrationProgress } from "@zcode/adapters/storage";
+import { SqliteSessionStore } from "@zcode/adapters/storage";
 import {
   classifyDatabaseStartupError,
   databaseStartupErrorDetails,
@@ -17,7 +17,7 @@ export async function openProtocolStartupStorage(options: {
   const databaseId = createHash("sha256").update(options.dbPath).digest("hex");
   let sequence = 0;
   let failedReported = false;
-  const report = async (progress: SqliteMigrationProgress) => {
+  const report = async (progress: Pick<ZCodeStorageStartupState, "phase" | "elapsedMs" | "initialized" | "errorCode" | "sqliteCode" | "systemCode">) => {
     const params = zcodeStorageStartupStateSchema.parse({
       schemaVersion: 1,
       attemptId,

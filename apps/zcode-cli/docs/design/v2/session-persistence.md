@@ -1,40 +1,13 @@
 # Session Persistence
 
-## Workflow 活动历史查询索引
+## 独立版初始数据库
 
-完整活动计数按当前父会话查询，不能扫描其他会话的 run／actor。新增 `0026_dwf_run_parent_session_index`，只增加 `dwf_run(parent_session_id)` 索引，不修改既有迁移 checksum 或数据行；基线由实际迁移生成。run 查询从父会话索引开始，actor 查询先定位父会话的 run，再使用既有 `dwf_actor_run_idx`。新库与已发布结构升级都验证查询计划、无关历史增长后的结果隔离、升级前后数据不变以及重复打开幂等。沿用既有迁移事务、锁与备份机制；旧版本可忽略该附加索引，索引首次构建的成本只发生在升级时。
+当前版本从空库直接创建完整 v1 schema；不接管上游数据库、不执行历史 SQL migration、provider/reasoning 回填或降级兼容。
+默认数据库为 ~/.zcode/cli/db/sessions.sqlite。当前声明在 adapters/src/storage/session-store/schema/，所有启动入口使用共用 SQLite storage 准备端口。
+首次初始化原子提交；既有库只核对基线和实际结构。未知结构明确拒绝，不自动修复、删除或建立替代库。
+未来确实需要升级独立版已有数据时，再另行设计版本化迁移。完整规则见 [数据库基线](../../../../../docs/desktop/local-database-baseline.md)。
 
-## Provider 格式升级与回滚可读性（Todo109）
-
-以 `staging_backup@790884b1ce` 为旧格式对照。Agent 打开库时通过
-`0020_provider_model_selection` 一次转换；事务及回滚边界见
-[SQLite migrations](./local-setting-migrations.md)。旧 JSON 成员保留为回滚快照，
-不再由当前 Reader 解析为运行选择。配置新成员缺失不妨碍会话正文和任务内容读取，
-也不触发默认模型执行；配置恢复留给用户重选。历史来源保留当时 Provider 身份，
-只有当前 Session 选择使用既定迁移表。保存已有消息、Part 与 fork/复制都必须保留
-旧快照，但不把它恢复成当前配置。
-
-回滚或回滚后再升级，允许模型选择失效、需要重选；不能因为选择字段缺失或
-格式不合法而打不开会话/任务、丢失正文，或在浏览/读取时产生异常报告。
-存储 Reader 对 User、Timeline、Subtask 的新选择做结构校验，非法值按缺失投影，
-不报错、不删除整条内容、不回读旧字段，也不校验当前 Provider 可用性。
-Timeline 的展示 label 单独保留，不混入严格的 Selection 契约。
-已提交 migration 不修改、不重跑；这项读取保护同样覆盖回滚期间产生的缺字段记录。
-显式旧会话导入脚本也属于写入入口：User 必须补旧 Reader 所需的最小 `model` 对象；
-它不是第二份当前选择，当前 Reader 仍忽略它。Assistant 等无需兼容写入的字段不扩大双写。
-
-## 旧版本读取新数据（降级规则）
-
-用户可能回退版本，或在同一个 `~/.zcode` 上运行旧版 App。旧版本读新版本写的会话时，不能打不开会话、
-丢失正文或报错；显示内容、上下文顺序可以退化，退化要写进对应 spec。按旧版本怎样解析来分三类：
-
-| 旧版本的解析方式                     | 规则                                   | 例子                                                                                                                   |
-| ------------------------------------ | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| 解析失败就拒收整个会话或整条协议消息 | 不加字段，不加枚举值                   | user 消息顶层 `info.source`（App 在 strict 的 user info schema 里按封闭列表校验）；`compactBoundary` payload           |
-| 忽略未知成员                         | 新数据放这里                           | `info.metadata`、`part.metadata`（例：隐藏提醒的类型写在 `metadata.runtimeMessage.source`）；`CompactionPart.metadata` |
-| `safeParse`，失败时按原样显示        | 可以加字段；在 spec 里写明旧版本的退化 | `BashOutputSchema` 是 strict：新增 `timedOutAfterMs` 后，旧版本解析失败，工具卡退回 JSON 文本显示                      |
-
-新 Reader 也要接受缺失或非法的新数据、悬空 id，不抛错（旧版本 fork 会原样复制 metadata）。
+Workflow 活动历史从 dwf_run(parent_session_id) 索引查询，actor 查询复用 dwf_actor_run_idx；索引直接属于当前完整 schema。
 
 ## 结论
 
@@ -59,7 +32,7 @@ Timeline 的展示 label 单独保留，不混入严格的 Selection 契约。
 
 第一版使用 SQLite。TypeScript 层用运行时 schema 校验 `data` JSON，数据库只展开必要索引字段。
 
-默认物理路径由 `storage.sessionDbPath` 控制，默认值为 `~/.zcode/cli/db/db.sqlite`。用户配置和 `ZCODE_SESSION_DB_PATH` 可以覆盖该路径；为兼容早期开发入口，`ZCODE_SESSION_DB` 也作为同义环境变量解析。bootstrap 负责解析 `~` 和相对路径，业务层不得依赖 SQLite 文件名或目录结构。
+默认物理路径由 `storage.sessionDbPath` 控制，默认值为 `~/.zcode/cli/db/sessions.sqlite`。用户配置和 `ZCODE_SESSION_DB_PATH` 可以覆盖该路径。bootstrap 负责解析 `~` 和相对路径，业务层不得依赖 SQLite 文件名或目录结构。
 
 不要把所有字段都拆成列。关键点是：
 

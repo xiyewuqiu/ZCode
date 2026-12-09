@@ -56,7 +56,7 @@ export const readStateHashResumeCase = {
     const events = [];
     const failures = [];
     const paths = await makeCaseDirs({ ...input, caseName: CASE_NAME });
-    const sessionDbPath = join(paths.storageDir, "db", "db.sqlite");
+    const sessionDbPath = join(paths.storageDir, "db", "sessions.sqlite");
     const files = {
       big: join(paths.workspace, BIG_FILE),
       legacy: join(paths.workspace, LEGACY_FILE),

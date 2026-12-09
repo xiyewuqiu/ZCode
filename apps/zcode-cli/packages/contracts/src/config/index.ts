@@ -302,7 +302,7 @@ export const DefaultRuntimeConfig: RuntimeConfig = {
   },
   storage: {
     dir: "~/.zcode",
-    sessionDbPath: "~/.zcode/cli/db/db.sqlite",
+    sessionDbPath: "~/.zcode/cli/db/sessions.sqlite",
   },
   network: {
     timeout: 180000,
