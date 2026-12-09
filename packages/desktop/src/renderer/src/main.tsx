@@ -101,6 +101,7 @@ function registerE2EStoreBridgesIfEnabled() {
 }
 
 const isWindowsDesktop = navigator.userAgent.includes("Windows");
+const isMacDesktop = navigator.userAgent.includes("Macintosh");
 // Windows 的原生 titleBarOverlay 与 renderer 共用右上角，深层浮层拿不到
 // Root 的 isWindowsDesktop prop 时会把关闭按钮放进原生窗控命中区。
 document.documentElement.classList.toggle("platform-windows-desktop", isWindowsDesktop);

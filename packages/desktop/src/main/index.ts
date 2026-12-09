@@ -47,6 +47,7 @@ import {
 import { randomUUID } from "node:crypto";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import {
@@ -65,6 +66,7 @@ import {
   type AppSettings,
   type appSettingsPatchSchema,
   PlatformChannels,
+  ZCODE_AGENT_RUNTIME,
   ZCODE_ENV,
   ZCODE_PRODUCT_FLAVOR,
   DEFAULT_LOCALE,
@@ -1083,8 +1085,13 @@ function logWindowsBundledRuntimeIntegrityDiagnostic() {
     return;
   }
 
-  if (!resolveBundledGlmBinaryPath()) {
-    logger.warn("[startup] Windows bundled runtime missing bundled agent binary");
+  const bundledNodeEntry = join(
+    process.resourcesPath,
+    ZCODE_AGENT_RUNTIME.bundledResourceDir,
+    ZCODE_AGENT_RUNTIME.nodeBundleEntryFile,
+  );
+  if (!existsSync(bundledNodeEntry) && !resolveBundledGlmBinaryPath()) {
+    logger.warn("[startup] Windows bundled runtime missing bundled agent runtime");
   }
 }
 

@@ -5,7 +5,10 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { resolveRuntimeHostBuild, verifyRuntimeHostPe } from "../build-windows-runtime-host.mjs";
+import {
+  resolveLocalWindowsRuntimeHostPlan,
+  verifyRuntimeHostPe,
+} from "../build-windows-runtime-host.mjs";
 
 const source = resolve(import.meta.dirname, "../windows-runtime-host");
 const logName = "ZCode-process-cleanup.log";
@@ -121,14 +124,13 @@ test(
     t.after(() => rm(work, { recursive: true, force: true, maxRetries: 3 }));
     const build = join(work, "build");
     const arch = process.arch;
-    const plan = resolveRuntimeHostBuild(arch);
+    const plan = resolveLocalWindowsRuntimeHostPlan({ arch });
     for (const args of [
       ["-S", source, "-B", build, ...plan.configureArgs, "-DCMAKE_BUILD_TYPE=Release"],
       [
         "--build",
         build,
-        "--config",
-        "Release",
+        ...(plan.multiConfig ? ["--config", "Release"] : []),
         "--target",
         "zcode-installer-process-helper",
         "zcode-installer-process-fixture",
@@ -138,8 +140,9 @@ test(
       cmake.child.stdin.end();
       await expectExit(cmake, 0);
     }
-    const helper = join(build, "Release/zcode-installer-process-helper.exe");
-    const fixture = join(build, "Release/zcode-installer-process-fixture.exe");
+    const releaseDir = plan.multiConfig ? join(build, "Release") : build;
+    const helper = join(releaseDir, "zcode-installer-process-helper.exe");
+    const fixture = join(releaseDir, "zcode-installer-process-fixture.exe");
     for (const executable of [helper, fixture]) {
       verifyRuntimeHostPe(await readFile(executable), arch);
     }

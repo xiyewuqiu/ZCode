@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -89,8 +90,61 @@ export async function isRuntimeHostReady(outputDir, arch) {
   }
 }
 
+function commandExists(command) {
+  const result = spawnSync("where", [command], { stdio: "ignore", windowsHide: true });
+  return result.status === 0;
+}
+
+function detectVisualStudio2022Installed() {
+  const programFilesX86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const vswherePath = join(programFilesX86, "Microsoft Visual Studio", "Installer", "vswhere.exe");
+  if (!existsSync(vswherePath)) return false;
+  const result = spawnSync(
+    vswherePath,
+    ["-version", "[17.0,18.0)", "-products", "*", "-property", "installationPath"],
+    { encoding: "utf8", windowsHide: true },
+  );
+  return result.status === 0 && result.stdout.trim().length > 0;
+}
+
+export function resolveLocalWindowsRuntimeHostPlan({
+  arch,
+  hasVs2022 = detectVisualStudio2022Installed(),
+  hasNinja = commandExists("ninja"),
+  hasMingwMake = commandExists("mingw32-make"),
+  hasGxx = commandExists("g++"),
+}) {
+  if (hasVs2022) {
+    return {
+      ...resolveRuntimeHostBuild(arch, "win32"),
+      multiConfig: true,
+    };
+  }
+  if (arch === "x64" && hasGxx) {
+    if (hasNinja) {
+      return {
+        configureArgs: ["-G", "Ninja", "-DCMAKE_CXX_COMPILER=g++"],
+        multiConfig: false,
+      };
+    }
+    if (hasMingwMake) {
+      return {
+        configureArgs: ["-G", "MinGW Makefiles", "-DCMAKE_CXX_COMPILER=g++"],
+        multiConfig: false,
+      };
+    }
+  }
+  return {
+    ...resolveRuntimeHostBuild(arch, "win32"),
+    multiConfig: true,
+  };
+}
+
 export async function buildRuntimeHost({ arch, outputDir }) {
-  const plan = resolveRuntimeHostBuild(arch);
+  const plan =
+    process.platform === "win32"
+      ? resolveLocalWindowsRuntimeHostPlan({ arch })
+      : { ...resolveRuntimeHostBuild(arch), multiConfig: false };
   const binaries = runtimeHostBinaries();
   const manifest = await buildSourceDigests();
   const work = await mkdtemp(join(tmpdir(), "zcode-runtime-host-"));
@@ -99,12 +153,11 @@ export async function buildRuntimeHost({ arch, outputDir }) {
     await run([
       "--build",
       work,
-      "--config",
-      "Release",
+      ...(plan.multiConfig ? ["--config", "Release"] : []),
       "--target",
       ...binaries.map(([name]) => name.slice(0, -4)),
     ]);
-    const releaseDir = join(work, ...(process.platform === "win32" ? ["Release"] : []));
+    const releaseDir = join(work, ...(plan.multiConfig ? ["Release"] : []));
     const outputs = await Promise.all(
       binaries.map(async ([name, key]) => {
         const bytes = await readFile(join(releaseDir, name));

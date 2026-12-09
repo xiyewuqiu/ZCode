@@ -16,6 +16,7 @@ import {
   findDesktopNativePackageViolations,
   parseAsarListWithPackState,
 } from "./desktop-native-package-policy.mjs";
+import { verifyPackagedAsarModuleGraph } from "./packaged-asar-module-graph.mjs";
 import {
   resolveSpawnRuntimeOptions,
   runCommand,
@@ -664,6 +665,8 @@ function verifyPackagedRuntimeDependencies(os, arch) {
       throw new Error(`打包产物缺少运行时依赖 ${moduleName}: ${appAsarPath}`);
     }
   }
+
+  verifyPackagedAsarModuleGraph({ appAsarPath });
 }
 
 async function main() {

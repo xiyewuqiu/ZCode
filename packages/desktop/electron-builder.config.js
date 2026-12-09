@@ -40,6 +40,7 @@ import {
   findDesktopNativePackageViolations,
   parseAsarListWithPackState,
 } from "./scripts/desktop-native-package-policy.mjs";
+import { verifyPackagedAsarModuleGraph } from "./scripts/packaged-asar-module-graph.mjs";
 import { replaceAppAsarFromStaging } from "./scripts/app-asar-repack.mjs";
 
 const buildMetadata = getBuildMetadata();
@@ -108,22 +109,13 @@ const desktopArtifactEnvSuffix = resolveDesktopArtifactSuffix(process.env);
 const PACKAGING_PRUNE_PATTERNS = [
   "!**/*.map",
   "!**/*.pdb",
-  "!**/__tests__/**",
-  "!**/test/**",
-  "!**/tests/**",
-  "!**/example/**",
-  "!**/examples/**",
   "!**/README*",
   "!**/CHANGELOG*",
   "!**/CONTRIBUTING*",
   "!**/CODE_OF_CONDUCT*",
   "!**/SECURITY*",
-  // 26.17 的 pnpm 收集器按 lockfile 全平台图收包，会把纯构建期依赖带进 app.asar
-  // （2026-10-26 与 26.8.1 产物 asar 逐包对账 +24MB 未压缩）。以下均已核实零运行时引用：
-  // - shadcn 是 @zcode/ui 误声明在生产位的组件脚手架 CLI，连带 @ts-morph/ts-morph、
-  //   @babel 生态与 caniuse-lite/browserslist/baseline-browser-mapping 数据包；
-  // - node-gyp/node-addon-api 是 CUA 原生模块构建工具链；
-  // - cpu-features/nan 是 ssh2 的可选原生加速，缺失时 ssh2 自动降级。
+  // Runtime `node_modules` directory pruning belongs exclusively to `desktop-runtime-manifest.mjs`
+  // (`shouldIncludePackagedRuntimeFile`) + `verifyPackagedAsarModuleGraph`; keep legacy non-runtime ignores below.
   "!node_modules/shadcn/**",
   "!node_modules/@ts-morph/**",
   "!node_modules/ts-morph/**",
@@ -154,11 +146,6 @@ const WINDOWS_PRODUCTION_PRUNE_PATTERNS =
         "!**/*.d.cts",
         "!**/*.tsbuildinfo",
         "!**/*.dSYM/**",
-        "!node_modules/**/docs/**",
-        "!node_modules/**/coverage/**",
-        "!node_modules/**/.github/**",
-        "!node_modules/**/.vscode/**",
-        "!node_modules/**/.idea/**",
         "!node_modules/@wdio/**",
         "!node_modules/wdio-*/**",
         "!node_modules/webdriverio/**",
@@ -507,6 +494,12 @@ export default {
       runTimedSync("afterPack:assertPackagedNodePtyPrebuild", () =>
         assertPackagedNodePtyPrebuild(context),
       );
+      runTimedSync("afterPack:verifyPackagedAsarModuleGraph", () => {
+        const result = verifyPackagedAsarModuleGraph({
+          appAsarPath: resolveAppAsarPath(context),
+        });
+        console.log(`[afterPack] verified reachable app.asar modules count=${result.visitedFilesCount}`);
+      });
       runTimedSync("afterPack:assertPackagedCuaSharp", () => assertPackagedCuaSharp(context));
       runTimedSync("afterPack:assertPackagedCuaKoffi", () => assertPackagedCuaKoffi(context));
       if (actualWindowsTarget && shouldPackageComputerUseHelper) {

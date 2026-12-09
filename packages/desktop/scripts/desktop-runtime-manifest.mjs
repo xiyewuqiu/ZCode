@@ -198,8 +198,10 @@ const PRUNED_EXTENSIONS = new Set([
   ".tsbuildinfo",
 ]);
 const PRUNED_DECLARATION_RE = /\.d\.[cm]?ts$/i;
+// Only prune top-level documentation/test directories inside a dependency package;
+// never strip nested `doc/` subdirectories (e.g. `yaml/dist/doc/` contains runtime JS code).
 const PRUNED_DIRECTORY_RE =
-  /(?:^|\/)(?:\.github|\.vscode|\.idea|docs?|man|examples?|tests?|__tests__|coverage)(?:\/|$)/i;
+  /^(?:\.github|\.vscode|\.idea|docs|man|examples?|tests?|__tests__|coverage)\//i;
 const LICENSE_FILE_RE = /^(?:LICENSE|LICENCE|NOTICE|COPYING|THIRD[-_]?PARTY)/i;
 const PRUNED_DOC_PREFIX_RE = /^(?:README|CHANGELOG|HISTORY|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY)/i;
 

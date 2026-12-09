@@ -28,6 +28,17 @@ const STREAM_MIRROR_MAX_BATCH_BYTES = 512 * 1024;
 const STREAM_MIRROR_TEXT_OP_MAX_CHARS = 128 * 1024;
 const OWNER_COMMAND_TIMEOUT_MS = 30_000;
 const SESSION_MESSAGE_DELIVERY_TIMEOUT_MS = 30_000;
+const TASK_REALTIME_MESSAGE_TYPES = new Set<string>([
+  HostResponseTypes.TaskRealtimePublish,
+  HostResponseTypes.TaskRunLeaseAcquire,
+  HostResponseTypes.TaskRunLeaseRelease,
+  HostResponseTypes.TaskStreamOpPublish,
+  HostResponseTypes.TaskOwnerCommandRequest,
+  HostResponseTypes.TaskOwnerCommandResult,
+  HostResponseTypes.SessionMessageSendRequested,
+  HostResponseTypes.SessionRouteAnnounce,
+  HostResponseTypes.SessionMessageDeliverResult,
+]);
 
 type HostMessageListener = (message: unknown) => void;
 type HostExitListener = () => void;
@@ -231,6 +242,13 @@ export class TaskRealtimeBus {
   }
 
   private handleHostMessage(hostId: string, message: unknown): void {
+    const messageType =
+      typeof message === "object" && message !== null
+        ? (message as { type?: unknown }).type
+        : undefined;
+    if (typeof messageType !== "string" || !TASK_REALTIME_MESSAGE_TYPES.has(messageType)) {
+      return;
+    }
     const parsed = hostResponseMessageSchema.safeParse(message);
     if (!parsed.success) {
       this.logger.warn(

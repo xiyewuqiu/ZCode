@@ -15,6 +15,7 @@ import {
   shouldIncludePackagedRuntimeFile,
   verifyStagedAsarUnpackCoverage,
 } from "../scripts/desktop-runtime-manifest.mjs";
+import { findPackagedAsarModuleGraphViolations } from "../scripts/packaged-asar-module-graph.mjs";
 
 describe("desktop native package policy", () => {
   it("应裁剪 Canvas、node-pty 安装机产物和所有非目标 Windows 平台 prebuild", () => {
@@ -289,6 +290,36 @@ describe("desktop runtime manifest pruning", () => {
         targetPlatformKey: "win32-x64",
       }),
     ).toBe(true);
+
+    // 回归场景：PRUNED_DIRECTORY_RE 只能裁顶层非运行时目录，不能误杀 yaml/dist/doc/directives.js 等代码目录。
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "yaml",
+        relativePath: "dist/doc/directives.js",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "yaml",
+        relativePath: "browser/dist/doc/Document.js",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "yaml",
+        relativePath: "docs/index.html",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "yaml",
+        relativePath: "lib/doc/internal.js",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
   });
 
   it("beforePack 的 asarUnpack 前置检查必须捕获源路径不包含 node_modules 的配置错位", () => {
@@ -340,6 +371,58 @@ describe("desktop runtime manifest pruning", () => {
       ).toThrow(/missed by electron-builder asarUnpack/i);
     } finally {
       rmSync(fakeDesktopRoot, { force: true, recursive: true });
+    }
+  });
+
+  it("app.asar 可达模块图校验应拦截缺失子模块并放行 try/catch 可选回退", () => {
+    const fakeAsarRoot = mkdtempSync(resolve(tmpdir(), "zcode-asar-graph-test-"));
+    try {
+      mkdirSync(resolve(fakeAsarRoot, "out/main"), { recursive: true });
+      mkdirSync(resolve(fakeAsarRoot, "node_modules/yaml/dist/compose"), { recursive: true });
+      mkdirSync(resolve(fakeAsarRoot, "node_modules/yaml/dist/doc"), { recursive: true });
+
+      writeFileSync(
+        resolve(fakeAsarRoot, "package.json"),
+        JSON.stringify({ name: "fake-app", type: "module", main: "out/main/index.js" }),
+      );
+      writeFileSync(
+        resolve(fakeAsarRoot, "out/main/index.js"),
+        'import { parse } from "yaml";\ntry { require("./optional-missing.cjs"); } catch {}\nconsole.log(parse);\n',
+      );
+      writeFileSync(
+        resolve(fakeAsarRoot, "node_modules/yaml/package.json"),
+        JSON.stringify({ name: "yaml", main: "./dist/index.js" }),
+      );
+      writeFileSync(
+        resolve(fakeAsarRoot, "node_modules/yaml/dist/index.js"),
+        'const composer = require("./compose/composer.js");\nmodule.exports = { parse: composer };\n',
+      );
+      writeFileSync(
+        resolve(fakeAsarRoot, "node_modules/yaml/dist/compose/composer.js"),
+        'const directives = require("../doc/directives.js");\nmodule.exports = directives;\n',
+      );
+      writeFileSync(
+        resolve(fakeAsarRoot, "node_modules/yaml/dist/doc/directives.js"),
+        "module.exports = {};\n",
+      );
+
+      expect(
+        findPackagedAsarModuleGraphViolations({
+          extractedAsarDir: fakeAsarRoot,
+          requiredModules: ["yaml"],
+        }).violations,
+      ).toEqual([]);
+
+      rmSync(resolve(fakeAsarRoot, "node_modules/yaml/dist/doc/directives.js"));
+      const broken = findPackagedAsarModuleGraphViolations({
+        extractedAsarDir: fakeAsarRoot,
+        requiredModules: ["yaml"],
+      });
+      expect(broken.violations).toEqual([
+        expect.stringContaining('node_modules/yaml/dist/compose/composer.js -> "../doc/directives.js"'),
+      ]);
+    } finally {
+      rmSync(fakeAsarRoot, { force: true, recursive: true });
     }
   });
 });

@@ -32,6 +32,13 @@ type BroadcastClaimRecord = {
   expiresAt: number | null;
 };
 
+const BROADCAST_HUB_MESSAGE_TYPES = new Set<string>([
+  HostResponseTypes.Broadcast,
+  HostResponseTypes.BroadcastClaimRequest,
+  HostResponseTypes.BroadcastClaimCommit,
+  HostResponseTypes.BroadcastClaimRelease,
+]);
+
 function createClaimToken(windowId: number, requestId: string): string {
   claimTokenSequence += 1;
   return `${windowId}:${requestId}:${claimTokenSequence}`;
@@ -52,6 +59,11 @@ export class BroadcastHub {
     this.processes.set(windowId, child);
 
     child.on("message", (msg: unknown) => {
+      const msgType =
+        typeof msg === "object" && msg !== null ? (msg as { type?: unknown }).type : undefined;
+      if (typeof msgType !== "string" || !BROADCAST_HUB_MESSAGE_TYPES.has(msgType)) {
+        return;
+      }
       const result = hostResponseMessageSchema.safeParse(msg);
       if (!result.success) {
         logger.warn("[BroadcastHub] invalid host response message:", formatZodError(result.error));
