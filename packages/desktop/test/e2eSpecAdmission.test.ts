@@ -132,13 +132,6 @@ describe("desktop E2E environment-gated formal spec admission", () => {
       20 * 60_000,
     );
     expect(readBudget([formal, "conversation-session-r3-mobile.test.ts"])).toBe(40 * 60_000);
-    // 合并时两侧在同一预算表扩展用例，须同时保留预装工具预算与远端草稿预算。
-    expect(
-      readBudget([formal, "conversation-session-preinstalled-tools-real-loopback.test.ts"]),
-    ).toBe(25 * 60_000);
-    expect(
-      readBudget([formal, "conversation-session-preinstalled-tools-builtin-cdn.test.ts"]),
-    ).toBe(60 * 60_000);
     expect(readBudget(["smoke.test.ts"])).toBe(120_000);
     expect(
       readBudget([
@@ -172,9 +165,6 @@ describe("desktop E2E environment-gated formal spec admission", () => {
       applyWorkerBudget(config, [spec]);
       expect(config.mochaOpts.timeout).toBe(40 * 60_000);
     }
-    expect(
-      readBudget([relative, "conversation-session-preinstalled-tools-builtin-cdn.test.ts"]),
-    ).toBe(60 * 60_000);
     expect(readBudget(["smoke.test.ts"])).toBe(120_000);
   });
 
@@ -360,30 +350,6 @@ describe("desktop E2E environment-gated formal spec admission", () => {
     );
     expect(resolveEnvironmentGatedFormalSpecExcludes({ env: {}, targeted: true })).toEqual([]);
   });
-
-  it.each(["python-resource", "rewrite"])(
-    "keeps preinstalled tools %s in explicitly prepared runs",
-    (suffix) => {
-      const formal = `./test/e2e/conversation-session/conversation-session-preinstalled-tools-${suffix}.test.ts`;
-      const env = {
-        ZCODE_E2E_SSH_HOST: "ssh.example.test",
-        ZCODE_E2E_SSH_USERNAME: "dev",
-        ZCODE_E2E_SSH_PASSWORD: "test-password",
-        ZCODE_E2E_SSH_CONTAINER: "ordinary-ssh-target",
-        ZCODE_E2E_PYTHON_ARTIFACT: "/tmp/example.artifact.json",
-      };
-      for (const batchEnv of [{}, env]) {
-        expect(isFormalSpecAdmittedByEnvironment(formal, batchEnv)).toBe(false);
-        expect(
-          resolveEnvironmentGatedFormalSpecExcludes({ env: batchEnv, targeted: false }),
-        ).toContain(formal);
-        expect(
-          listDefaultFormalE2ESpecs(resolve(process.cwd(), "packages/desktop"), batchEnv),
-        ).not.toContain(formal);
-      }
-      expect(resolveEnvironmentGatedFormalSpecExcludes({ env, targeted: true })).toEqual([]);
-    },
-  );
 
   it("keeps dedicated fixture cases out of ordinary batches even with an SSH container", () => {
     const env = {

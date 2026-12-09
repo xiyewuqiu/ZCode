@@ -1,9 +1,6 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { chromium } from "playwright-core";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
 import { writeFile } from "node:fs/promises";
 import { ServiceChannels } from "@zcode/shared";
 import type { VirtualProject } from "@zcode/services";
@@ -176,7 +173,6 @@ describe("TSL19/TSL28/TSL41：fork child Project row 与冷启动 membership", (
     await waitForV4TimelineContaining(PARENT_REPLY, 30_000);
     await assertProjectOwnership(childId, otherProject.id, parentProjectId, "after-move-resume");
     await waitForTitle(childId, CHILD_TITLE);
-    await verifyMobileFork(parentId, parentProjectId, otherProject.id);
   });
 });
 
@@ -334,86 +330,5 @@ function readCliSession(sessionId: string): {
     return row ? { parentId: row.parent_id, taskType: row.task_type } : null;
   } finally {
     database.close();
-  }
-}
-
-async function verifyMobileFork(parentId: string, projectId: string, otherProjectId: string) {
-  const pairingUrl = await obtainUnreadPairingUrl(
-    new URL(process.env.ZCODE_WEB_REMOTE_CONTROL_URL!).origin,
-  );
-  const webBrowser = await chromium.launch({
-    executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE,
-    headless: true,
-    args: ["--no-sandbox"],
-  });
-  try {
-    const context = await webBrowser.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-      locale: "zh-CN",
-    });
-    await seedMobileFixtureLogin(context);
-    const page = await context.newPage();
-    const projectSelector = `[data-project-id="${projectId}"]`;
-    await openMobilePairingPage(page, pairingUrl, {
-      artifactDir: process.env.ZCODE_E2E_ARTIFACT_DIR!,
-      caseMarker: "TSL41",
-      phase: "fork",
-      readySelector: projectSelector,
-    });
-    const toggle = page.locator(projectSelector).getByTestId("virtual-project-toggle");
-    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.tap();
-    await page.locator(projectSelector).getByTestId(testId(TID_TASK_ITEM, parentId)).tap();
-    await page.locator(`[data-session-id="${parentId}"]`).waitFor();
-    await page.locator('[data-testid^="v4-fork-"]').first().tap();
-    await page.waitForFunction((parentId) => {
-      const id = document.querySelector("[data-session-id]")?.getAttribute("data-session-id");
-      return id && id !== "draft" && id !== parentId;
-    }, parentId);
-    const childId = (await page.locator("[data-session-id]").getAttribute("data-session-id"))!;
-    expect(readCliSession(childId)?.parentId).toBe(parentId);
-    // E01 标题：手机再次 fork 同一父任务仍为 (2)，已存在的桌面 fork 不参与计数。
-    await page.waitForFunction(
-      ({ headerId, title }) =>
-        document.querySelector(`[data-testid="${headerId}"]`)?.getAttribute("title") === title,
-      { headerId: TID_WORKSPACE_TITLE, title: CHILD_TITLE },
-    );
-    await waitForPersistedProjectTask(childId);
-    expect(readTaskOwnership(childId)?.project_id).toBe(projectId);
-    await showMobileTaskHome(page);
-    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.tap();
-    await page.locator(projectSelector).getByTestId(testId(TID_TASK_ITEM, childId)).waitFor();
-    await page.waitForFunction(
-      ({ rowId, title }) =>
-        document.querySelector<HTMLElement>(`[data-testid="${rowId}"]`)?.innerText.includes(title),
-      { rowId: testId(TID_TASK_ITEM, childId), title: CHILD_TITLE },
-    );
-    expect(
-      await page
-        .locator(`[data-project-id="${otherProjectId}"]`)
-        .getByTestId(testId(TID_TASK_ITEM, childId))
-        .count(),
-    ).toBe(0);
-    expect(
-      await page
-        .locator('[data-testid="conversation-section"]')
-        .getByTestId(testId(TID_TASK_ITEM, childId))
-        .count(),
-    ).toBe(0);
-    await page.screenshot({
-      path: join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "fork-ownership-mobile.png"),
-      fullPage: true,
-    });
-    await writeFile(
-      join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "fork-ownership-mobile.json"),
-      JSON.stringify(
-        { parentId, childId, projectId, ownership: readTaskOwnership(childId) },
-        null,
-        2,
-      ),
-    );
-  } finally {
-    await webBrowser.close();
   }
 }

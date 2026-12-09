@@ -8,8 +8,7 @@ const CASE_RUNTIME_DIR = "conversation-session-pdf-page-limit";
  * 用例的两份 PDF 夹具。页数只在这里定义一次：spec 用它生成真实的多页 PDF，pdfinfo 夹具按它回答。
  *
  * 两边必须给出同一个页数。Agent 的 PATH 不是 runner 的 PATH：Host 用登录 shell 输出的 PATH 整体
- * 替换继承的 PATH（runtimeCommandEnv.ts），resolveSpawnEnv 再把预装工具 bin 放到最前
- * （services/src/node.ts）。runner 层注入的夹具目录能不能到 Agent，取决于登录 shell 的启动文件：
+ * 替换继承的 PATH（runtimeCommandEnv.ts）。runner 层注入的夹具目录能不能到 Agent，取决于登录 shell 的启动文件：
  * - macOS：登录 shell 在系统目录之后保留继承的条目。宿主装了 Poppler 时执行系统目录里的 pdfinfo，
  *   没装时才轮到夹具。
  * - Windows：不采集登录 shell，继承的 PATH 原样保留。
@@ -113,7 +112,7 @@ export async function installPdfPageLimitPdfinfoShim(params: {
     await chmod(shimPath, 0o755);
   }
 
-  // E2E 用隔离 HOME，预装工具清单为空。PDF 页数用例只验证“页数超过上限后怎么投影”，不验证
+  // E2E 用隔离 HOME。PDF 页数用例只验证“页数超过上限后怎么投影”，不验证
   // Poppler 本身，因此在 runner 层注入确定性 pdfinfo，并由 Main -> Host -> Agent 继承这份 PATH。
   // 它只在登录 shell 保留继承的条目、且这些条目前面没有 pdfinfo 时起作用，见 PDF_PAGE_LIMIT_FIXTURES
   // 的说明。

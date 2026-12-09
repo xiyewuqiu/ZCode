@@ -1,23 +1,19 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium, type Browser } from "playwright-core";
 import { BufferReader, BufferWriter, deserialize, serialize, VSBuffer } from "@zcode/rpc";
 import { ServiceChannels } from "@zcode/shared";
-import { TID_TASK_ITEM, TID_V4_SESSION_PANE, testId } from "@zcode/shared/test-ids";
+import { TID_TASK_ITEM, testId } from "@zcode/shared/test-ids";
 import { clearAppData, DEFAULT_WORKSPACE } from "#e2e/helpers/desktop-app";
 import {
   buildReadonlyToolPrompt,
   ensureReadonlyToolFixtureFile,
 } from "#e2e/helpers/conversation-session-readonly-tool";
-import { openMobilePairingPage } from "#e2e/helpers/mobile-pairing";
 import { waitForUpstreamNetworkCapture } from "#e2e/helpers/upstream-capture";
 import {
   readAppControlToolResult,
   type AppControlToolEvidence,
 } from "#e2e/helpers/app-control-evidence";
 import { startDraftFromProject } from "#e2e/helpers/project-sidebar";
-import { obtainUnreadPairingUrl, waitMobileTaskView } from "#e2e/helpers/web-remote-unread";
-import { WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS } from "#e2e/helpers/web-remote-control-session-events-fixture";
 import {
   prepareV4ConversationE2E,
   getV4PaneSnapshot,
@@ -230,10 +226,8 @@ async function waitForRealTaskMeta(taskId: string, phase: string) {
 // SCT03 accepted；保持 pending，capture 只作为人工 review 证据，不自动转正。
 // 工具必须由真实 Agent 调用；测试不注入导航事件，也不直接写 UI store。
 describe(`${CASE}: explicit App session navigation`, () => {
-  let mobile: Browser | undefined;
   after(async () => {
     await browser.execute(() => window.__sct03TaskMetaProbe?.restore());
-    await mobile?.close();
     if (artifacts) {
       await mkdir(artifacts, { recursive: true });
       await writeFile(join(artifacts, "SCT03-navigation.json"), JSON.stringify(evidence, null, 2));
@@ -242,7 +236,7 @@ describe(`${CASE}: explicit App session navigation`, () => {
     await clearAppData();
   });
 
-  it("SCT03 / SCT02: sidebar and tool navigation share back/forward history; mobile stays on caller", async function () {
+  it("SCT03 / SCT02: sidebar and tool navigation share back/forward history", async function () {
     this.timeout(300_000);
     await ensureReadonlyToolFixtureFile();
     await prepareV4ConversationE2E();
@@ -268,44 +262,11 @@ describe(`${CASE}: explicit App session navigation`, () => {
     evidence.target = { workspacePath: DEFAULT_WORKSPACE, sessionId: targetId };
     evidence.callerId = callerId;
 
-    const pairUrl = await obtainUnreadPairingUrl();
-    mobile = await chromium.launch({
-      ...(process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-      headless: true,
-    });
-    const context = await mobile.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-    });
-    await context.addInitScript((credentials) => {
-      for (const [key, value] of Object.entries(credentials)) localStorage.setItem(key, value);
-    }, WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS);
-    const page = await context.newPage();
-    await openMobilePairingPage(page, pairUrl, {
-      artifactDir: artifacts,
-      caseMarker: CASE,
-      phase: "navigation",
-      readySelector: '[data-testid="sidebar"]',
-    });
-    await page.getByTestId(testId(TID_TASK_ITEM, callerId!)).click();
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
-    const mobilePane = page.locator(
-      `[data-testid^="${TID_V4_SESSION_PANE}-"][data-session-id="${callerId}"]`,
-    );
-    await mobilePane.waitFor();
-
     // 普通侧栏先覆盖 B→A→back B→forward A，与后面的真实工具共用同一历史。
     await selectV4TaskById(targetId!);
     await selectV4TaskById(callerId!);
     await navigateHistory("back", targetId!, "sidebar");
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
-    expect(await mobilePane.isVisible()).toBe(true);
     await navigateHistory("forward", callerId!, "sidebar");
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
-    expect(await mobilePane.isVisible()).toBe(true);
 
     await sendV4Prompt(
       `${CASE}_BACKGROUND: E2E_SCT03_TARGET_SESSION_ID:${targetId}. First call ListSessions in the current project and select sessionId=${targetId} from its returned entries. Preserve the COMPLETE returned session ref including sourceServerId, workspaceIdentity and project. Use ReadSession on that exact ref with view=summary, then SendToSession with the same ref (step marker ${CASE}_SEND; do not pass requestId) and prompt='${CASE}_BACKGROUND_TARGET: reply exactly background-done'. Do not open or switch any UI. After both tool results return, reply exactly SCT03_BACKGROUND_ACCEPTED.`,
@@ -333,7 +294,6 @@ describe(`${CASE}: explicit App session navigation`, () => {
     );
     expect(sent.admission).toBe("accepted");
     expect(sent.session.sessionId).toBe(targetId);
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
     evidence.backgroundDesktop = beforeOpen.sessionId;
     const historyBeforeOpen = await captureNavigationHistory("tool-before-open");
 
@@ -343,15 +303,11 @@ describe(`${CASE}: explicit App session navigation`, () => {
     await waitForV4PermissionDialog();
     expect(await approveV4Permission()).toBe(true);
     await waitForV4Pane(
-      (snapshot) => snapshot.sessionId === targetId,
+      (value) => value.sessionId === targetId,
       "SCT03 explicit tool did not open the target desktop session",
       90_000,
     );
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
-    expect(await mobilePane.isVisible()).toBe(true);
     evidence.openedDesktop = (await getV4PaneSnapshot()).sessionId;
-    evidence.mobileStayedOn = callerId;
-    await page.screenshot({ path: join(artifacts, "SCT03-mobile.png") });
 
     const historyAfterOpen = await captureNavigationHistory("tool-after-open");
     expect(historyAfterOpen.cursor).toBe(historyBeforeOpen.cursor + 1);
@@ -362,8 +318,6 @@ describe(`${CASE}: explicit App session navigation`, () => {
 
     // 通过 back 返回调用会话读取真实回执，确保工具导航与普通选择共用历史。
     await navigateHistory("back", callerId!, "tool");
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
-    expect(await mobilePane.isVisible()).toBe(true);
     await waitForV4AssistantMessageContaining("SCT03_OPEN_CONFIRMED", 90_000);
     const receipt = await getV4PaneSnapshot();
     const openCapture = await waitForUpstreamNetworkCapture("toolu_sct03_open");
@@ -377,8 +331,6 @@ describe(`${CASE}: explicit App session navigation`, () => {
     expect(receipt.timelineText).toContain("opened");
     evidence.receipt = receipt.timelineText;
     await navigateHistory("forward", targetId!, "tool");
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
-    expect(await mobilePane.isVisible()).toBe(true);
 
     const beforeFailure = await captureNavigationHistory("query-error-before-back");
     await holdTaskMeta(callerId!);
@@ -417,8 +369,6 @@ describe(`${CASE}: explicit App session navigation`, () => {
     expect(await captureNavigationHistory("late-query-after-release")).toEqual(afterSelection);
     expect((await getV4PaneSnapshot()).sessionId).toBe(targetId);
     await browser.execute(() => window.__sct03TaskMetaProbe!.restore());
-    await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId! });
-    expect(await mobilePane.isVisible()).toBe(true);
 
     evidence.assertions = {
       listFoundTarget: true,
@@ -428,7 +378,6 @@ describe(`${CASE}: explicit App session navigation`, () => {
       openNavigatesDesktopOnly: true,
       sidebarBackForwardPreservesHistory: true,
       toolBackForwardPreservesHistory: true,
-      mobilePreservesCallerThroughHistory: true,
       queryErrorPreservesHistoryAndSelection: true,
       lateQueryPreservesNewSelection: true,
     };

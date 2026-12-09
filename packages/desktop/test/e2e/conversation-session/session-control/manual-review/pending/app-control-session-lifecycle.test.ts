@@ -1,9 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
 import { ServiceChannels } from "@zcode/shared";
 import type { ProjectTask, ProjectTree } from "@zcode/services";
-import { TID_TASK_ITEM, TID_V4_SESSION_PANE, testId } from "@zcode/shared/test-ids";
+import { TID_TASK_ITEM, testId } from "@zcode/shared/test-ids";
 import { clearAppData, DEFAULT_WORKSPACE } from "#e2e/helpers/desktop-app";
 import {
   buildReadonlyToolPrompt,
@@ -11,7 +10,6 @@ import {
 } from "#e2e/helpers/conversation-session-readonly-tool";
 import { releaseControlledReplay, waitForControlledReplay } from "#e2e/helpers/controlled-replay";
 import { reloadElectronSessionSafely } from "#e2e/helpers/e2e-electron-reload";
-import { openMobilePairingPage } from "#e2e/helpers/mobile-pairing";
 import { setPluginPresentation } from "#e2e/helpers/plugin-management-lifecycle";
 import { startDraftFromProject } from "#e2e/helpers/project-sidebar";
 import {
@@ -24,12 +22,6 @@ import {
   type AppControlToolEvidence,
 } from "#e2e/helpers/app-control-evidence";
 import { waitForUpstreamNetworkCapture } from "#e2e/helpers/upstream-capture";
-import {
-  obtainUnreadPairingUrl,
-  showMobileTaskHome,
-  waitMobileTaskView,
-} from "#e2e/helpers/web-remote-unread";
-import { WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS } from "#e2e/helpers/web-remote-control-session-events-fixture";
 import {
   approveV4Permission,
   getV4PaneSnapshot,
@@ -123,32 +115,19 @@ function expectOperation(result: Wait, operation: Operation, status: string) {
     result.operations.find((value) => value.operation.commandId === operation.commandId),
   ).toMatchObject({ operation, status });
 }
-async function selectMobile(page: Page, id: string) {
-  await showMobileTaskHome(page);
-  for (const toggle of await page.getByTestId("virtual-project-toggle").all()) {
-    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  }
-  await page.getByTestId(testId(TID_TASK_ITEM, id)).click();
-  await page.locator(`[data-testid^="${TID_V4_SESSION_PANE}-"][data-session-id="${id}"]`).waitFor();
-}
-
 // SCT02/04/05/06 accepted；真实工具链候选保持 pending，不以 fixture 文本当工具证据。
 describe(`${CASE}: App session lifecycle through actual tools`, () => {
-  let mobile: Browser | undefined;
-  let page: Page | undefined;
   after(async () => {
     if (artifacts) {
       await mkdir(artifacts, { recursive: true });
       await writeFile(join(artifacts, "SCT04-lifecycle.json"), JSON.stringify(evidence, null, 2));
       await browser.saveScreenshot(join(artifacts, "SCT04-desktop.png"));
-      await page?.screenshot({ path: join(artifacts, "SCT04-mobile.png") });
     }
-    await mobile?.close();
     await restoreHandoffProbes();
     await clearAppData();
   });
 
-  it("creates, queues, waits, forks stable history, organizes and guards interruption on desktop and 390px mobile", async function () {
+  it("creates, queues, waits, forks stable history, organizes and guards interruption on desktop", async function () {
     this.timeout(900_000);
     await ensureReadonlyToolFixtureFile();
     await prepareV4ConversationE2E();
@@ -167,32 +146,8 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
       timeoutMsg: "SCT04 caller title not durable",
     });
 
-    const pairUrl = await obtainUnreadPairingUrl();
-    mobile = await chromium.launch({
-      ...(process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-      headless: true,
-    });
-    const context = await mobile.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-    });
-    await context.addInitScript((credentials) => {
-      for (const [key, value] of Object.entries(credentials)) localStorage.setItem(key, value);
-    }, WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS);
-    page = await context.newPage();
-    await openMobilePairingPage(page, pairUrl, {
-      artifactDir: artifacts,
-      caseMarker: CASE,
-      phase: "lifecycle",
-      readySelector: '[data-testid="sidebar"]',
-    });
-    await selectMobile(page, callerId);
     const assertBackground = async () => {
       expect((await getV4PaneSnapshot()).sessionId).toBe(callerId);
-      await waitMobileTaskView({ workspacePath: DEFAULT_WORKSPACE, taskId: callerId });
     };
 
     const projects = await action<{
@@ -243,7 +198,7 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
     expectOperation(pending, created.operation, "running");
     expectOperation(pending, sent.operation, "queued");
     await assertBackground();
-    assertions.createAndQueue = { created, sent, pending, desktop: callerId, mobile: callerId };
+    assertions.createAndQueue = { created, sent, pending, desktop: callerId };
     await releaseControlledReplay("sct04-create-target");
     const completed = await action<Wait>(
       "completed",
@@ -345,9 +300,6 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
     await $('[data-testid="project-pinned-tasks"]')
       .$(`[data-testid="${rowId}"]`)
       .waitForDisplayed();
-    await showMobileTaskHome(page);
-    await page.getByTestId("project-pinned-tasks").getByTestId(rowId).waitFor();
-    expect(await page.getByTestId(rowId).innerText()).toContain(TITLE);
     const pinned = await readTask(fork.session.sessionId);
     await mutate(
       "archive",
@@ -357,7 +309,6 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
       timeout: 30_000,
     });
     await $(`[data-testid="${rowId}"]`).waitForExist({ reverse: true, timeout: 30_000 });
-    await page.getByTestId(rowId).waitFor({ state: "detached" });
     const archived = await action<Summary>(
       "archived",
       "Call ReadSession on the archived fork, view=summary.",
@@ -373,7 +324,9 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
       "unarchive",
       "Call SetSessionArchived on the fork, archived=false (step marker E2E_SCT04_UNARCHIVE; do not pass requestId).",
     );
-    await page.getByTestId("project-pinned-tasks").getByTestId(rowId).waitFor();
+    await $('[data-testid="project-pinned-tasks"]')
+      .$(`[data-testid="${rowId}"]`)
+      .waitForDisplayed();
     await mutate(
       "unpin",
       "Call SetSessionPinned on the fork, pinned=false (step marker E2E_SCT04_UNPIN; do not pass requestId).",
@@ -390,17 +343,11 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
       reverse: true,
     });
     await $(`[data-testid="${rowId}"]`).waitForDisplayed();
-    await page
-      .getByTestId("project-pinned-tasks")
-      .getByTestId(rowId)
-      .waitFor({ state: "detached" });
-    await page.getByTestId(rowId).waitFor();
     assertions.organizationBothDirections = {
       pinned,
       archived: archived.summary,
       restored: await readTask(fork.session.sessionId),
     };
-    await selectMobile(page, callerId);
     await assertBackground();
 
     await mutate(
@@ -477,21 +424,6 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
       phase: string,
     ) => {
       await setPluginPresentation({ theme, locale, width: 1200, height: 900 });
-      await showMobileTaskHome(page!);
-      await page!.evaluate(
-        (next) => {
-          const actions = (
-            window as Window & {
-              __testActions?: { setLocale(value: string): void; setTheme(value: string): void };
-            }
-          ).__testActions;
-          if (!actions) throw new Error("SCT04 mobile presentation actions unavailable");
-          actions.setLocale(next.locale);
-          actions.setTheme(next.theme);
-        },
-        { theme, locale },
-      );
-      await selectMobile(page!, fork.session.sessionId);
       const label =
         locale === "zh-CN" ? `来自会话 ${CALLER_TITLE}` : `From session ${CALLER_TITLE}`;
       await browser.waitUntil(async () => (await $$(sourceSelector).length) === 2, {
@@ -499,29 +431,18 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
         timeoutMsg: "SCT04 recipient source badges missing",
       });
       for (const badge of await $$(sourceSelector)) expect(await badge.getText()).toBe(label);
-      await page!.locator(sourceSelector).first().waitFor();
-      expect(await page!.locator(sourceSelector).allTextContents()).toEqual([label, label]);
       const desktopOverflow = await browser.execute(
         () => document.documentElement.scrollWidth > window.innerWidth,
       );
-      const mobileLayout = await page!.evaluate(() => ({
-        width: window.innerWidth,
-        overflow: document.documentElement.scrollWidth > window.innerWidth,
-      }));
       expect(desktopOverflow).toBe(false);
-      expect(mobileLayout).toEqual({ width: 390, overflow: false });
       await browser.saveScreenshot(
         join(artifacts, `SCT04-source-${phase}-${theme}-${locale}-desktop.png`),
       );
-      await page!.screenshot({
-        path: join(artifacts, `SCT04-source-${phase}-${theme}-${locale}-mobile.png`),
-      });
       assertions[`source-${phase}-${theme}-${locale}`] = {
         label,
         callerId,
         recipient: fork.session,
         count: 2,
-        mobileLayout,
       };
     };
     await selectV4TaskById(fork.session.sessionId);
@@ -544,22 +465,9 @@ describe(`${CASE}: App session lifecycle through actual tools`, () => {
     );
     expect(navigated.sessionId).toBe(callerId);
     assertions.sourceNavigation = { from: fork.session.sessionId, to: callerId };
-    await selectV4TaskById(fork.session.sessionId);
-    await page.reload({ waitUntil: "domcontentloaded" });
-    await page.locator(sourceSelector).first().waitFor();
-    expect(await page.locator(sourceSelector).count()).toBe(2);
-    assertions.mobileReplaySource = true;
     await reloadElectronSessionSafely(browser);
     await selectV4TaskById(fork.session.sessionId);
     await waitForV4AssistantMessageContaining("SCT04_NEXT_DONE");
-    // 桌面重启会结束旧配对；沿真实入口重新连接后再验证持久来源，不能把离线页当作历史丢失。
-    await openMobilePairingPage(page, await obtainUnreadPairingUrl(), {
-      artifactDir: artifacts,
-      caseMarker: CASE,
-      phase: "cold-reconnect",
-      // 已有手机页面保留 task-chat 路由；配对就绪时不保证首页侧栏可见。
-      readySelector: '[data-testid="sidebar"], [data-testid^="v4-session-pane-"]',
-    });
     await captureSource("zai-dark", "en-US", "cold");
     await installHandoffRpcProbe();
     const restored = await readTask(fork.session.sessionId);

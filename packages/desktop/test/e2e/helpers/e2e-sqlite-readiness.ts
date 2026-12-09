@@ -29,19 +29,18 @@ export async function waitForSqliteTable(
   const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_SQLITE_READINESS_POLL_INTERVAL_MS;
   const timeoutMs = options.timeoutMs ?? DEFAULT_SQLITE_READINESS_TIMEOUT_MS;
   const startedAt = now();
-  let lastError = `table ${tableName} 尚未完成 migration`;
+  let lastError = `table ${tableName} 尚未完成初始化`;
 
   while (now() - startedAt <= timeoutMs) {
     let database: SqliteReadinessDatabase | null = null;
     try {
-      // Bug 根因：renderer ready 早于 Agent SQLite migration 完成。只用只读方式探测，
-      // 避免 fixture 抢先创建空 db.sqlite，再让 Agent 在错误的初始状态上跑 migration。
+      // Renderer 就绪不代表 CLI 数据库已初始化；只读探测避免夹具抢先创建库文件。
       database = openDatabase(databasePath);
       const ready = database
         .prepare("select 1 as ready from sqlite_master where type = 'table' and name = ?")
         .get(tableName);
       if (ready) return;
-      lastError = `table ${tableName} 尚未完成 migration`;
+      lastError = `table ${tableName} 尚未完成初始化`;
     } catch (error) {
       lastError = describeError(error);
     } finally {
@@ -59,7 +58,7 @@ export async function waitForSqliteTable(
 
 function openReadonlyDatabase(databasePath: string): SqliteReadinessDatabase {
   // Node 内置 SQLite 当前只提供同步句柄；这里只做一次 sqlite_master 查询并立即关闭，
-  // 重试等待本身保持异步，不阻塞事件循环等待文件或 migration。
+  // 重试等待本身保持异步，不阻塞事件循环等待文件或初始化。
   return new DatabaseSync(databasePath, { readOnly: true });
 }
 

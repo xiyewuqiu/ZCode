@@ -1,20 +1,11 @@
-import { chromium, type Browser, type Page } from "playwright-core";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { basename, join } from "node:path";
-import {
-  TID_WORKSPACE_MORE_BUTTON,
-  TID_TASK_ITEM,
-  TID_V4_COMPOSER_INPUT,
-  testId,
-} from "@zcode/shared/test-ids";
+import { join } from "node:path";
+import { TID_WORKSPACE_MORE_BUTTON } from "@zcode/shared/test-ids";
 import {
   getUpstreamRequestRecordCount,
   getUpstreamRequestEvidence,
 } from "#e2e/helpers/conversation-session-network";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl } from "#e2e/helpers/web-remote-unread";
-import { DEFAULT_WORKSPACE } from "#e2e/helpers/desktop-app";
 import { clearAppData } from "#e2e/helpers/desktop-app";
 import {
   waitForUpstreamNetworkCapture,
@@ -38,8 +29,6 @@ import {
 } from "#e2e/helpers/v4-conversation";
 
 describe("单任务运行实例重启", () => {
-  let webBrowser: Browser | undefined;
-  let mobile: Page | undefined;
   let fixtureServer: Server;
   let fixtureUrl: string;
   before(async () => {
@@ -53,11 +42,6 @@ describe("单任务运行实例重启", () => {
     fixtureUrl = `http://127.0.0.1:${(fixtureServer.address() as AddressInfo).port}/restart`;
   });
   after(async () => {
-    if (mobile && process.env.ZCODE_E2E_ARTIFACT_DIR)
-      await mobile
-        .screenshot({ path: join(process.env.ZCODE_E2E_ARTIFACT_DIR, "SLR-mobile.png") })
-        .catch(() => undefined);
-    await webBrowser?.close();
     await browser.electron.execute((electron, url) => {
       for (const guest of electron.webContents.getAllWebContents()) {
         if (!guest.isDestroyed() && guest.getURL() === url)
@@ -71,7 +55,7 @@ describe("单任务运行实例重启", () => {
     await browser.electron.restoreAllMocks();
     await clearAppData();
   });
-  it("SLR01–03/05/06/09–11 菜单、/reload 与手机重启保留历史和网页，关闭所属工作", async function () {
+  it("SLR01–03/05/06/09–11 菜单与 /reload 重启保留历史和网页，关闭所属工作", async function () {
     this.timeout(480000);
     await prepareV4ConversationE2E();
     const marker = `E2E_SESSION_RESTART_${Date.now()}`;
@@ -81,36 +65,8 @@ describe("单任务运行实例重启", () => {
     const sessionId = (await getV4ConversationState()).taskId;
     if (!sessionId) throw new Error("缺少持久任务身份");
     const selector = `[data-session-id="${sessionId}"]`;
-    const pairingUrl = await obtainUnreadPairingUrl(
-      new URL(process.env.ZCODE_WEB_REMOTE_CONTROL_URL!).origin,
-    );
-    webBrowser = await chromium.launch({
-      executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE,
-      headless: true,
-      args: ["--no-sandbox"],
-    });
-    const context = await webBrowser.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-      locale: "zh-CN",
-    });
-    await seedMobileFixtureLogin(context);
-    mobile = await context.newPage();
-    const project = `[data-project-name="${basename(DEFAULT_WORKSPACE)}"]`;
-    await openMobilePairingPage(mobile, pairingUrl, {
-      artifactDir: process.env.ZCODE_E2E_ARTIFACT_DIR!,
-      caseMarker: "SLR03",
-      phase: "restart",
-      readySelector: project,
-    });
-    const toggle = mobile.locator(project).getByTestId("virtual-project-toggle");
-    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.tap();
-    await mobile.getByTestId(testId(TID_TASK_ITEM, sessionId)).first().tap();
-    await mobile.locator(selector).waitFor();
     await browser.execute(observeLifecycleBanners);
-    await mobile.evaluate(observeLifecycleBanners);
-    // 标题入口保留已有草稿；两个真实客户端都必须切到新实例。
+    // 标题入口保留已有草稿，切到新实例。
     await setV4ComposerText("重启期间保留的草稿");
     await $(`[data-testid="${TID_WORKSPACE_MORE_BUTTON}"]`).click();
     // 必须确实命中标题仍在飞的窗口，不能把正常结束后的重启算作取消覆盖。
@@ -129,13 +85,6 @@ describe("单任务运行实例重启", () => {
       { timeout: 60000 },
     );
     await waitForV4ComposerText("重启期间保留的草稿", "菜单重启丢失草稿");
-    await mobile.waitForFunction((query) => {
-      const pane = document.querySelector(query);
-      return (
-        pane?.getAttribute("data-session-lifecycle") === "ready" &&
-        Number(pane.getAttribute("data-session-generation")) >= 2
-      );
-    }, selector);
     // AppSlashCommand 是操作菜单：正文与附件不作为参数，不应隐藏重启选项。
     const userRows = await getV4Messages("user");
     const requestsBeforeReload = await getUpstreamRequestRecordCount();
@@ -188,52 +137,20 @@ describe("单任务运行实例重启", () => {
       },
       { timeout: 60000, timeoutMsg: "同一任务的新实例没有就绪" },
     );
-    await mobile.waitForFunction((query) => {
-      const pane = document.querySelector(query);
-      return (
-        pane?.getAttribute("data-session-lifecycle") === "ready" &&
-        Number(pane.getAttribute("data-session-generation")) >= 5
-      );
-    }, selector);
-    // 手机使用真实触屏选择同一 AppSlashCommand；草稿属于手机，不应同步到桌面。
-    const mobileInput = mobile.getByTestId(TID_V4_COMPOSER_INPUT);
-    await mobileInput.fill("手机保留正文 /reload");
-    const mobileReload = mobile.locator('[data-option-id="app-slash:reload"]');
-    await mobileReload.waitFor();
-    expect(await mobileReload.innerText()).toContain("/reload");
-    expect(await mobileReload.innerText()).toContain(
-      "Reload the task runtime, preserving history and stopping current execution.",
-    );
-    await mobileReload.tap();
-    await mobile.waitForFunction((query) => {
-      const pane = document.querySelector(query);
-      return (
-        pane?.getAttribute("data-session-lifecycle") === "ready" &&
-        Number(pane.getAttribute("data-session-generation")) >= 6
-      );
-    }, selector);
-    expect(await mobileInput.innerText()).toBe("手机保留正文 ");
-    await mobileInput.fill("");
-    await browser.waitUntil(
-      async () =>
-        (await $(selector).getAttribute("data-session-lifecycle")) === "ready" &&
-        Number(await $(selector).getAttribute("data-session-generation")) >= 6,
-      { timeout: 60000 },
-    );
     expect(await getV4Messages("user")).toEqual(userRows);
     expect(await getUpstreamRequestRecordCount()).toBe(requestsBeforeReload);
-    // 真实运行中的模型流和队列都属于旧实例；由手机发起重启，桌面被动恢复。
+    // 真实运行中的模型流和队列都属于旧实例；重启后停止当前执行与队列。
     await sendV4Prompt(`E2E_SESSION_RESTART_RUNNING: Keep streaming until cancelled.`);
     await waitForUpstreamNetworkRequestStarted("E2E_SESSION_RESTART_RUNNING");
     await waitForV4ConversationState((s) => s.state === "streaming", "没有进入生成中", 30000);
     await sendV4Prompt("E2E_SESSION_RESTART_QUEUED: this input must be discarded by restart.");
     await waitForV4ConversationState((s) => s.queueCount === 1, "输入没有排队", 30000);
-    await mobile.getByTestId(TID_WORKSPACE_MORE_BUTTON).tap();
-    await mobile.getByTestId("task-restart").tap();
+    await $(`[data-testid="${TID_WORKSPACE_MORE_BUTTON}"]`).click();
+    await $('[data-testid="task-restart"]').click();
     await browser.waitUntil(
       async () =>
         (await $(selector).getAttribute("data-session-lifecycle")) === "ready" &&
-        Number(await $(selector).getAttribute("data-session-generation")) >= 7,
+        Number(await $(selector).getAttribute("data-session-generation")) >= 6,
       { timeout: 60000 },
     );
     await waitForV4ConversationState(
@@ -241,13 +158,6 @@ describe("单任务运行实例重启", () => {
       "重启后旧执行或队列仍然活跃",
       30000,
     );
-    await mobile.waitForFunction((query) => {
-      const pane = document.querySelector(query);
-      return (
-        pane?.getAttribute("data-session-lifecycle") === "ready" &&
-        Number(pane.getAttribute("data-session-generation")) >= 7
-      );
-    }, selector);
     const next = `${marker}_NEXT`;
     await sendV4Prompt(`${next}: Reply with exactly "${E2E_REPLY_TOKEN}" and no other text.`);
     const nextRequest = await waitForUpstreamNetworkCapture(next);
@@ -255,9 +165,9 @@ describe("单任务运行实例重启", () => {
     expect(JSON.stringify(nextRequest.requestJson)).not.toContain("E2E_SESSION_RESTART_QUEUED");
     await waitForV4ConversationState((s) => s.state === "idle", "重启后续发失败", 90000);
     await expect($("body")).toHaveText(expect.stringContaining(marker));
-    // 父 turn 已结束不代表后台子代理已结束；两种客户端入口都必须关闭它。
-    for (const [index, source] of ["desktop", "mobile"].entries()) {
-      const ownerMarker = `E2E_OWNED_RESTART_${source.toUpperCase()}`;
+    // 父 turn 已结束不代表后台子代理已结束；重启必须关闭它。
+    {
+      const ownerMarker = "E2E_OWNED_RESTART_DESKTOP";
       await sendV4Prompt(`${ownerMarker}: start the requested background agent.`);
       await waitForUpstreamNetworkRequestStarted(`${ownerMarker}_CHILD`);
       await waitForV4ConversationState((state) => state.state === "idle", "父任务未结束", 60000);
@@ -267,14 +177,9 @@ describe("单任务运行实例重启", () => {
       );
       // row id 是投影序号，重建快照后可变化；验证用户可见正文及顺序。
       const history = (await getV4Messages("user")).map(({ text }) => text);
-      if (source === "desktop") {
-        await $(`[data-testid="${TID_WORKSPACE_MORE_BUTTON}"]`).click();
-        await $('[data-testid="task-restart"]').click();
-      } else {
-        await mobile.getByTestId(TID_WORKSPACE_MORE_BUTTON).tap();
-        await mobile.getByTestId("task-restart").tap();
-      }
-      const generation = 8 + index;
+      await $(`[data-testid="${TID_WORKSPACE_MORE_BUTTON}"]`).click();
+      await $('[data-testid="task-restart"]').click();
+      const generation = 7;
       await browser.waitUntil(
         async () =>
           (await $(selector).getAttribute("data-session-lifecycle")) === "ready" &&
@@ -284,18 +189,6 @@ describe("单任务运行实例重启", () => {
       await browser.waitUntil(
         async () => ((await getV4ComposerBackgroundWorkCounts())?.subagentCount ?? 0) === 0,
         { timeout: 30000, timeoutMsg: "重启后仍显示运行中的子代理" },
-      );
-      await mobile.waitForFunction(
-        ({ query, generation }) => {
-          const pane = document.querySelector(query);
-          const counter = pane?.querySelector("[data-background-subagent-count]");
-          return (
-            pane?.getAttribute("data-session-lifecycle") === "ready" &&
-            Number(pane.getAttribute("data-session-generation")) >= generation &&
-            Number(counter?.getAttribute("data-background-subagent-count") ?? 0) === 0
-          );
-        },
-        { query: selector, generation },
       );
       expect((await getV4Messages("user")).map(({ text }) => text)).toEqual(history);
       const previousReply = (await getV4Messages("assistant")).at(-1)?.id;
@@ -316,9 +209,9 @@ describe("单任务运行实例重启", () => {
         60000,
       );
     }
-    // 三次真实 Browser JS 调用跨过桌面、手机重启，证明网页保留且新实例能继续控制。
+    // 真实 Browser JS 调用跨过桌面重启，证明网页保留且新实例能继续控制。
     let guestId: number | undefined;
-    for (const source of ["desktop", "mobile", "after"] as const) {
+    for (const source of ["desktop", "after"] as const) {
       const browserMarker = `E2E_BROWSER_RESTART_${source.toUpperCase()}`;
       await sendV4Prompt(
         `${browserMarker}: use the browser. E2E_BROWSER_FIXTURE_URL:${fixtureUrl}`,
@@ -360,28 +253,13 @@ describe("单任务运行实例重启", () => {
       }
       if (source === "after") break;
       const generation = Number(await $(selector).getAttribute("data-session-generation"));
-      if (source === "desktop") {
-        await $(`[data-testid="${TID_WORKSPACE_MORE_BUTTON}"]`).click();
-        await $('[data-testid="task-restart"]').click();
-      } else {
-        await mobile.getByTestId(TID_WORKSPACE_MORE_BUTTON).tap();
-        await mobile.getByTestId("task-restart").tap();
-      }
+      await $(`[data-testid="${TID_WORKSPACE_MORE_BUTTON}"]`).click();
+      await $('[data-testid="task-restart"]').click();
       await browser.waitUntil(
         async () =>
           (await $(selector).getAttribute("data-session-lifecycle")) === "ready" &&
           Number(await $(selector).getAttribute("data-session-generation")) > generation,
         { timeout: 60000, timeoutMsg: "浏览器控制资源释放失败" },
-      );
-      await mobile.waitForFunction(
-        ({ query, generation }) => {
-          const pane = document.querySelector(query);
-          return (
-            pane?.getAttribute("data-session-lifecycle") === "ready" &&
-            Number(pane.getAttribute("data-session-generation")) > generation
-          );
-        },
-        { query: selector, generation },
       );
       expect(await readRestartBrowser(fixtureUrl)).toEqual(before);
     }
@@ -392,7 +270,6 @@ describe("单任务运行实例重启", () => {
     await browser.keys("Escape");
     await setV4ComposerText("");
     expect(await browser.execute(readLifecycleBannerCount)).toBe(0);
-    expect(await mobile.evaluate(readLifecycleBannerCount)).toBe(0);
     for (const theme of ["light", "dark"]) {
       await browser.execute((value) => {
         const actions = (

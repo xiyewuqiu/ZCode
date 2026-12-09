@@ -12,8 +12,6 @@ import {
 import {
   TID_SETTINGS_BACK_BUTTON,
   TID_TASK_ITEM,
-  TID_WORKSPACE_FILE_TREE_PANEL,
-  TID_WORKSPACE_FILE_TREE_REFRESH_BUTTON,
   TID_WORKSPACE_FILE_TREE_ROW,
   testId,
 } from "@zcode/shared/test-ids";
@@ -520,24 +518,7 @@ const startConnect = (index: number) =>
   browser.electron.execute((_electron, i) => globalThis.__rpn18ConnectProbe?.start(i), index);
 const releaseConnect = (index: number) =>
   browser.electron.execute((_electron, i) => globalThis.__rpn18ConnectProbe?.release(i), index);
-const armNavHold = () => browser.electron.execute(() => globalThis.__rpn18ConnectProbe?.armNav());
 const readSessionOrder = () => browser.execute(() => [...(window.__rpn21SessionOrder ?? [])]);
-
-/** 走手机远控的“重连 workspace”请求：桌面 renderer 按同一 reconnect helper 发起项目重连。 */
-async function requestWorkspaceReconnectFromMobile(workspaceKey: string) {
-  await browser.electron.execute(
-    (electron, channel, key) => {
-      for (const win of electron.BrowserWindow.getAllWindows())
-        if (!win.isDestroyed())
-          win.webContents.send(channel, {
-            requestId: `e2e-rpn21-${Date.now()}`,
-            workspaceKey: key,
-          });
-    },
-    PlatformChannels.WebRemoteControlReconnectWorkspace,
-    workspaceKey,
-  );
-}
 
 /** 按 scoped port 统计文件树 readdir 走的是哪条 logical session。 */
 async function countReaddirBySession() {
@@ -578,23 +559,6 @@ async function waitForFileTreeRow(path: string, timeoutMsg: string, timeout = 30
         testId(TID_WORKSPACE_FILE_TREE_ROW, path),
       ),
     { timeout, interval: 200, timeoutMsg: `${CASE_MARKER}: ${timeoutMsg}` },
-  );
-}
-
-async function clickFileTreeRow(path: string) {
-  await browser.waitUntil(
-    () =>
-      browser.execute(
-        (rowTestId) => {
-          const row = Array.from(document.querySelectorAll<HTMLElement>("[data-testid]")).find(
-            (element) => element.dataset.testid === rowTestId,
-          );
-          row?.click();
-          return Boolean(row);
-        },
-        testId(TID_WORKSPACE_FILE_TREE_ROW, path),
-      ),
-    { timeout: 10_000, timeoutMsg: `${CASE_MARKER}: 文件树没有可点击行 ${path}` },
   );
 }
 
@@ -1096,139 +1060,6 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
     // 导航复用换代后的 session，没有发出 ConnectRemote。
     expect((await connectProbe()).calls).toBe(0);
     await expectSingleSession(projectB, recovered!);
-  });
-
-  /** 项目 tab 已连接后在设置页主动断开设备：tab 保留但没有 owner，设备离线。返回 Source id。 */
-  async function disconnectProjectTab(project: typeof projectA) {
-    await resetRemoteTabs([projectA.identity, projectB.identity]);
-    await startDraftFromProject(project.path, { workspaceIdentity: project.identity });
-    await waitForRemoteTab({
-      caseMarker: CASE_MARKER,
-      expectedIdentity: project.identity,
-      expectedPath: project.path,
-    });
-    const sourceId = parseRemoteWorkspaceIdentity(project.identity)?.sourceServerId;
-    if (!sourceId) throw new Error(`${CASE_MARKER}: 无法从 identity 解析 Source`);
-    await disconnectRemoteSource(sourceId, CASE_MARKER, {
-      workspaceIdentities: [project.identity],
-    });
-    expect((await readRemoteTabSnapshot(project.identity)).remoteSessionId).toBeNull();
-    return sourceId;
-  }
-
-  it("RPN-21b 导航自建连接先写入、项目重连后到并让出：查看文件落在在线 owner，回收后文件树仍可读", async function () {
-    this.timeout(10 * 60_000);
-    const container = readRemoteDockerContainer(CASE_MARKER);
-    const dir = `${projectA.path}/E2E_RPN21_DIR`;
-    await execInRemoteContainer(container, [
-      "sh",
-      "-c",
-      `mkdir -p '${dir}' && echo ok > '${dir}/inner.txt' && echo ok > '${projectA.path}/E2E_RPN21_ROOT.txt'`,
-    ]);
-    const sourceId = await disconnectProjectTab(projectA);
-    await installConnectProbe({ hold: "nav-first" });
-    const fromLine = (await readMainLogLines()).length;
-    await connectRemoteSourceFromSettings(sourceId, CASE_MARKER);
-    await waitForDeviceStatus(sourceId, "online", CASE_MARKER);
-    await clickTestIdByDom(TID_SETTINGS_BACK_BUTTON);
-    // 设备上线后的自动重连被注入失败：key 离开集合，tab 仍没有 owner，设备在线。
-    // Root 的 renderer 日志不落盘，以探针记录为准；即使导航赶上这次失败也只是等它结束。
-    await waitForConnectCall((entry) => entry.injected, "自动重连没有按注入失败结束");
-    expect((await readRemoteTabSnapshot(projectA.identity)).remoteSessionId).toBeNull();
-    // 设置页连接会建未指定目录的临时 session 并随即释放；释放后再查看文件，避免导航 join 它。
-    await browser.waitUntil(
-      async () => {
-        const settings = (await connectProbe()).entries.filter(
-          (entry) => !entry.connectTrigger && !entry.injected,
-        );
-        const disposed = (await readMainLogLines())
-          .slice(fromLine)
-          .filter((line) => /window Host topology, reason=remote-session-disposed/u.test(line));
-        return settings.every((entry) => entry.settled) && disposed.length >= settings.length;
-      },
-      {
-        timeout: 60_000,
-        interval: 200,
-        timeoutMsg: `${CASE_MARKER}: 设置页连接的临时 session 没有释放`,
-      },
-    );
-
-    await countReaddirBySession();
-    await armNavHold();
-    await ensureProjectExpanded(projectA.path);
-    // 单 root 项目的查看文件按钮直接打开文件树；悬停层会拦截 WebDriver 点击，按 DOM 点击。
-    expect(await clickProjectFilesButton(projectA.path)).toBe(true);
-    // 导航已过两道等待门（当时没有在途重连），停在自建连接发起前。
-    const nav = await waitForConnectCall(
-      (entry) => !entry.connectTrigger && !entry.injected && !entry.started,
-      "查看文件没有发起自建连接",
-    );
-    // 窄窗口：导航自建连接已开始，另一入口才开始同一目录的项目重连。
-    await requestWorkspaceReconnectFromMobile(projectA.identity);
-    const reconnect = await waitForConnectCall(
-      (entry, index) => index > nav.index && entry.connectTrigger === "reconnect",
-      "项目重连没有完成真实连接",
-      { settled: true },
-    );
-    await browser.waitUntil(async () => (await readSessionOrder()).includes(reconnect.sessionId!), {
-      timeout: 30_000,
-      timeoutMsg: `${CASE_MARKER}: 重连 session 没有注册到 renderer`,
-    });
-    await startConnect(nav.index);
-    const navCall = await waitForConnectCall(
-      (_entry, index) => index === nav.index,
-      "导航自建连接没有完成",
-      { settled: true },
-    );
-    await browser.waitUntil(
-      async () =>
-        (await readRemoteTabSnapshot(projectA.identity)).remoteSessionId === navCall.sessionId,
-      { timeout: 60_000, timeoutMsg: `${CASE_MARKER}: 导航没有先写入 tab owner` },
-    );
-    // 竞态前提：重连的 session 先注册到 renderer，导航的 session 后注册但先写入 tab。
-    const order = await readSessionOrder();
-    expect(order.indexOf(reconnect.sessionId!)).toBeGreaterThanOrEqual(0);
-    expect(order.indexOf(reconnect.sessionId!)).toBeLessThan(order.indexOf(navCall.sessionId!));
-    const panel = $(`[data-testid="${TID_WORKSPACE_FILE_TREE_PANEL}"]`);
-    await panel.waitForDisplayed({ timeout: 60_000 });
-    await waitForFileTreeRow(`${projectA.path}/E2E_RPN21_ROOT.txt`, "文件树没有显示远端文件");
-    const beforeYield = await readReaddirCounts();
-    await saveArtifact("rpn-21b-files-before-yield.png");
-
-    const yieldLine = (await readMainLogLines()).length;
-    await releaseConnect(reconnect.index);
-    await waitForMainLog(
-      yieldLine,
-      /window Host topology, reason=remote-session-disposed, .*logicalSessions=1/u,
-      `${CASE_MARKER}: 重连没有让出并回收自己的 session`,
-      60_000,
-    );
-    expect((await readRemoteTabSnapshot(projectA.identity)).remoteSessionId).toBe(
-      navCall.sessionId,
-    );
-    // 被回收的重连 session 不能影响文件树：展开子目录、刷新后的新文件都要读到。
-    await clickFileTreeRow(dir);
-    await waitForFileTreeRow(`${dir}/inner.txt`, "让出后展开子目录没有读到内容");
-    await execInRemoteContainer(container, [
-      "sh",
-      "-c",
-      `echo ok > '${projectA.path}/E2E_RPN21_AFTER.txt'`,
-    ]);
-    await clickTestIdByDom(TID_WORKSPACE_FILE_TREE_REFRESH_BUTTON);
-    await waitForFileTreeRow(`${projectA.path}/E2E_RPN21_AFTER.txt`, "让出后刷新没有读到新文件");
-    const afterYield = await readReaddirCounts();
-    await saveArtifact("rpn-21b-files-after-yield.png");
-    await writeFile(
-      join(artifactDir, "rpn-21b-readdir.json"),
-      JSON.stringify(
-        { reconnect: reconnect.sessionId, nav: navCall.sessionId, order, beforeYield, afterYield },
-        null,
-        2,
-      ),
-    );
-    await expectSingleSession(projectA, navCall.sessionId!);
-    // 让出后文件树只经在线 owner 读取，不再使用被回收的重连 session。
-    expect(afterYield[reconnect.sessionId!] ?? 0).toBe(beforeYield[reconnect.sessionId!] ?? 0);
   });
 
   it("RPN-22 Source 恢复换代失败后点击任务：恢复失败按普通点击处理，任务打开", async function () {

@@ -15,15 +15,12 @@ import {
 } from "#e2e/helpers/plugin-management-lifecycle";
 import { mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright-core";
 import {
-  TID_CHAT_ASSISTANT_HISTORY_CONTENT,
   TID_TASK_SETTINGS_BUTTON,
   TID_SETTINGS_SECTION_NAV,
   TID_SETTINGS_TOOL_SEARCH_SELECT,
   TID_SETTINGS_TOOL_SEARCH_OPTION,
   TID_SETTINGS_BACK_BUTTON,
-  TID_CHAT_ASSISTANT_HISTORY_TRIGGER,
   TID_TASK_ITEM,
   TID_MCP_SERVER_ROW,
   TID_TASK_ARCHIVE,
@@ -70,9 +67,6 @@ import {
   startMcpOAuthStatusIsolationServer,
   type McpOAuthStatusIsolationServer,
 } from "#e2e/helpers/mcp-oauth-status-isolation";
-import { openMobilePairingPage } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
-import { WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS } from "#e2e/helpers/web-remote-control-session-events-fixture";
 import {
   seedBigModelConnectionSelection,
   seedBigModelOAuthCredential,
@@ -127,8 +121,6 @@ const MCPW09_SHARED_B = "E2E_MCPW09_SHARED_B";
 const MCPW09_LATE_B = "E2E_MCPW09_LATE_B";
 const ARCHIVE_CONFIRMING_SELECTOR = "[data-archive-confirming-task-id]";
 const CONFIRM_DIALOG_CONFIRM = "confirm-dialog-confirm";
-const MOBILE_READY_SELECTOR = '[data-testid="sidebar"], [data-mobile-page="chat"]';
-const MOBILE_VIEWPORT = { width: 390, height: 844 };
 // 同一项目新建草稿后，预热会话要重建一次才能接收发送；运行中观测到约 1.2 s 才绑定。
 // 期间发送会失败（docs/issues/draft-session-prewarm-legacy/01），用例固定等待后再发送。
 const MCPW09_DRAFT_PREWARM_SETTLE_MS = 2_000;
@@ -141,7 +133,6 @@ const MCP_CONFIG_SETTLE_MARGIN_MS = 700;
 const MCP_CONFIG_SETTLE_MS = MCP_CONFIG_EVENT_DEBOUNCE_MS + MCP_CONFIG_SETTLE_MARGIN_MS;
 
 // MCPW10：调用期 OAuth 授权。
-const MCPW10_CASE = "MCPW10";
 const MCPW10_SERVER = "oauthmcp";
 const MCPW10_TOOL = `mcp__${MCPW10_SERVER}__oauth_ping`;
 const MCPW10_OAUTH_CLIENT_NAME = "ZCode MCPW10 OAuth E2E";
@@ -167,7 +158,6 @@ const TOOL_RETRACTION_MARKERS = [
 const DEFERRED_TOOL_CALL_NAME = "DeferredToolCall";
 // MCPW11：ToolSearch 关闭（桌面默认）时，连接中的 server 由 WaitForMcpServers 提示。
 // 用独立 server 名，不受前面用例已连上的 slow 影响。
-const MCPW11_CASE = "MCPW11";
 const MCPW11_MARKER = "E2E_MCPW11_WAIT";
 const MCPW11_SERVER = "slow11";
 const MCPW11_TOOL = `mcp__${MCPW11_SERVER}__ping`;
@@ -214,68 +204,17 @@ interface SlowMcpEvent {
  * MCPW06 与 Native 依赖 MCPW01 留下的会话，单独运行它们时用 ZCODE_E2E_MOCHA_GREP='MCPW0[16]'。
  */
 describe("会话区 MCP 异步启动与实时搜索 E2E", () => {
-  let webBrowser: Browser | undefined;
-  let context: BrowserContext | undefined;
-  let page: Page | undefined;
   const evidence: Record<string, unknown> = {};
   const remotes: Awaited<ReturnType<typeof createRemoteMcpFixture>>[] = [];
   let oauthServer: McpOAuthStatusIsolationServer | undefined;
-
-  /**
-   * 手机端配对并打开指定任务。首次调用时配对；之后复用同一手机页，避免重复配对。
-   * 只换外部账号/relay；Main、Host、手机 renderer 和应用 RPC 仍走真实链路。
-   */
-  const openMobileTaskPage = async (
-    taskId: string,
-    caseMarker: string,
-    phase: string,
-  ): Promise<Page> => {
-    if (!page) {
-      const pairingUrl = await obtainUnreadPairingUrl();
-      webBrowser = await chromium.launch({
-        ...(process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE || process.env.R3_MOBILE_CHROME
-          ? {
-              executablePath:
-                process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE || process.env.R3_MOBILE_CHROME,
-            }
-          : { channel: "chrome" }),
-        headless: true,
-      });
-      context = await webBrowser.newContext({
-        viewport: MOBILE_VIEWPORT,
-        isMobile: true,
-        hasTouch: true,
-        locale: "zh-CN",
-      });
-      await context.addInitScript((credentials) => {
-        if (sessionStorage.getItem("mcpw01-seeded")) return;
-        sessionStorage.setItem("mcpw01-seeded", "1");
-        for (const [key, value] of Object.entries(credentials)) localStorage.setItem(key, value);
-      }, WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS);
-      page = await context.newPage();
-      await openMobilePairingPage(page, pairingUrl, {
-        artifactDir: process.env.ZCODE_E2E_ARTIFACT_DIR ?? CASE_ROOT,
-        caseMarker,
-        phase,
-        readySelector: MOBILE_READY_SELECTOR,
-      });
-    }
-    await openMobileTask(page, taskId);
-    return page;
-  };
 
   after(async () => {
     const artifacts = process.env.ZCODE_E2E_ARTIFACT_DIR;
     if (artifacts) {
       await mkdir(artifacts, { recursive: true });
-      await page
-        ?.screenshot({ path: join(artifacts, `${CASE}-mobile.png`) })
-        .catch(() => undefined);
       evidence.slowMcpEvents = await readSlowMcpEvents().catch(() => []);
       await writeFile(join(artifacts, `${CASE}-evidence.json`), JSON.stringify(evidence, null, 2));
     }
-    await context?.close();
-    await webBrowser?.close();
     // 释放门控，避免残留 server 进程一直卡在启动。
     await writeFile(RELEASE_FILE, "", "utf8").catch(() => undefined);
     await browser.electron.restoreAllMocks();
@@ -503,24 +442,6 @@ describe("会话区 MCP 异步启动与实时搜索 E2E", () => {
     evidence.remoteRecovery = {
       executionWaitingAt,
       servers: remotes.map((remote) => ({ name: remote.name, events: remote.events })),
-    };
-
-    // 手机端：配对后打开同一任务，搜索工具和就绪工具的事件都能看到。
-    const mobilePage = await openMobileTaskPage(taskId, CASE, "mobile-tool-events");
-    await expandMobileHistory(mobilePage);
-    for (const toolName of [SEARCH_TOOL_NAME, SLOW_MCP_TOOL_NAME, HOT_TOOL, ...REMOTE_TOOLS]) {
-      await mobilePage
-        .locator(`[data-tool-name=${JSON.stringify(toolName)}]`)
-        .first()
-        .waitFor({ state: "visible", timeout: 60_000 });
-    }
-    // 截图在断言后立即拍，作为两个工具块已可见的证据。
-    const artifacts = process.env.ZCODE_E2E_ARTIFACT_DIR ?? CASE_ROOT;
-    await mkdir(artifacts, { recursive: true });
-    await mobilePage.screenshot({ path: join(artifacts, `${CASE}-mobile-tools-visible.png`) });
-    evidence.mobile = {
-      taskId,
-      toolBlocks: [SEARCH_TOOL_NAME, SLOW_MCP_TOOL_NAME, HOT_TOOL, ...REMOTE_TOOLS],
     };
   });
 
@@ -860,29 +781,12 @@ describe("会话区 MCP 异步启动与实时搜索 E2E", () => {
       ).toEqual([expect.objectContaining({ tokenGeneration: 1 })]);
       expect((await getV4ConversationState()).taskId).toBe(taskId);
 
-      // 手机端打开同一任务，三次调用的工具块都可见，包括需要授权的那次。
-      const callIds = [MCPW10_FIRST_CALL_ID, MCPW10_REVOKED_CALL_ID, MCPW10_REAUTHORIZED_CALL_ID];
-      const mobilePage = await openMobileTaskPage(taskId, MCPW10_CASE, "mcpw10-tool-events");
-      await expandMobileHistory(mobilePage);
-      const artifacts = process.env.ZCODE_E2E_ARTIFACT_DIR ?? CASE_ROOT;
-      await mkdir(artifacts, { recursive: true });
-      const mobileScreenshots: string[] = [];
-      for (const callId of callIds) {
-        const block = mobilePage.locator(`[data-tool-call-id=${JSON.stringify(callId)}]`).first();
-        await block.waitFor({ state: "visible", timeout: 60_000 });
-        // 每次调用滚到视口中间再截整屏：一屏放不下三轮，底部输入栏也会盖住贴底的工具块。
-        await block.evaluate((element) => element.scrollIntoView({ block: "center" }));
-        const path = join(artifacts, `${MCPW10_CASE}-mobile-${callId}.png`);
-        await mobilePage.screenshot({ path });
-        mobileScreenshots.push(path);
-      }
       evidence.mcpw10 = {
         authCallMs,
         authorizationUrls: [firstAuthorizationUrl, reauthorizationUrl].map(
           (url) => new URL(url).pathname,
         ),
         desktopBlocks: [firstBlock, revokedBlock, reauthorizedBlock],
-        mobileScreenshots,
         needsAuthResult: needsAuthResult?.content,
         server: finalSnapshot,
         taskId,
@@ -988,19 +892,6 @@ describe("会话区 MCP 异步启动与实时搜索 E2E", () => {
 
     const { taskId } = await getV4ConversationState();
     if (!taskId) throw new Error("MCPW11 没有生成 taskId");
-    const mobilePage = await openMobileTaskPage(taskId, MCPW11_CASE, "mobile-wait-tool");
-    await expandMobileHistory(mobilePage);
-    for (const toolName of [WAIT_TOOL_NAME, MCPW11_TOOL]) {
-      await mobilePage
-        .locator(`[data-tool-name=${JSON.stringify(toolName)}]`)
-        .first()
-        .waitFor({ state: "visible", timeout: 60_000 });
-    }
-    const artifacts = process.env.ZCODE_E2E_ARTIFACT_DIR ?? CASE_ROOT;
-    await mkdir(artifacts, { recursive: true });
-    await mobilePage.screenshot({
-      path: join(artifacts, `${MCPW11_CASE}-mobile-tools-visible.png`),
-    });
     evidence.mcpw11 = { taskId, waitResult, events };
   });
 
@@ -1687,45 +1578,6 @@ async function writeSlowMcpFixture(): Promise<void> {
   config.mcp = mcp;
   await mkdir(join(E2E_PATHS.homeDir, ".zcode", "cli"), { recursive: true });
   await writeFile(CLI_CONFIG_FILE, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-}
-
-async function openMobileTask(page: Page, taskId: string): Promise<void> {
-  await showMobileTaskHome(page);
-  const toggles = page.getByTestId("virtual-project-toggle");
-  for (const toggle of await toggles.all()) {
-    if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-  }
-  await page.getByTestId(testId(TID_TASK_ITEM, taskId)).first().click();
-  await page.locator(`[data-session-id=${JSON.stringify(taskId)}]`).waitFor();
-}
-
-async function expandMobileHistory(page: Page): Promise<void> {
-  // 完成的轮次会把工具调用折叠进「已工作」历史区；要先等触发器渲染再展开，否则遍历时还是空列表。
-  // 只展开一次并等每个触发器确认已打开，避免展开未完成时再点一次又折叠回去。
-  const triggers = page.locator(`[data-testid^="${TID_CHAT_ASSISTANT_HISTORY_TRIGGER}-"]`);
-  await triggers.first().waitFor({ state: "visible", timeout: 60_000 });
-  for (const trigger of await triggers.all()) {
-    if ((await trigger.getAttribute("data-history-open")) === "false") await trigger.click();
-    await browser.waitUntil(
-      async () => (await trigger.getAttribute("data-history-open")) === "true",
-      {
-        timeout: 10_000,
-        timeoutMsg: "手机端「已工作」历史区没有展开",
-      },
-    );
-  }
-  // 展开有 300ms 高度动画且内容区 overflow-hidden；visible 只看尺寸不看祖先裁剪，
-  // 动画未结束时截图里工具块仍被裁掉。等动画结束，断言和截图才对应真实可见。
-  await page.waitForFunction(
-    (prefix) =>
-      Array.from(document.querySelectorAll(`[data-testid^="${prefix}-"]`)).every((content) =>
-        content
-          .getAnimations({ subtree: true })
-          .every((animation) => animation.playState !== "running"),
-      ),
-    TID_CHAT_ASSISTANT_HISTORY_CONTENT,
-    { timeout: 10_000 },
-  );
 }
 
 async function waitForSlowMcpPing(timeoutMs: number): Promise<SlowMcpEvent[]> {

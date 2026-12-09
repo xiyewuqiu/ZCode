@@ -1,14 +1,8 @@
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
-import { ServiceChannels, parseRemoteWorkspaceIdentity } from "@zcode/shared";
+import { parseRemoteWorkspaceIdentity, ServiceChannels } from "@zcode/shared";
 import type { ProjectTree } from "@zcode/services";
 import {
-  TID_CHAT_MODEL_SELECT_TRIGGER,
-  TID_CHAT_MODEL_SELECT_GROUP,
-  TID_CHAT_MODEL_SELECT_ITEM,
-  TID_V4_MODEL_CONFIG,
-  testId,
   TID_V4_COMPOSER_INPUT,
   TID_V4_COMPOSER_SEND,
 } from "@zcode/shared/test-ids";
@@ -19,7 +13,6 @@ import {
 } from "#e2e/helpers/custom-openai-provider";
 import { clearAppData } from "#e2e/helpers/desktop-app";
 import { reloadElectronSessionPreservingBrowserProfile } from "#e2e/helpers/e2e-electron-reload";
-import { openMobilePairingPage } from "#e2e/helpers/mobile-pairing";
 import { disconnectRemoteSource } from "#e2e/helpers/remote-project-actions";
 import {
   callHandoffHost,
@@ -36,7 +29,6 @@ import {
 } from "#e2e/helpers/ssh-remote-lifecycle";
 import { prepareSSHConnectionPage, waitForRemoteTab } from "#e2e/helpers/ssh-remote-p0";
 import {
-  getUpstreamProviderModelValues,
   selectUpstreamProviderModelById,
   selectUpstreamThoughtLevelValue,
 } from "#e2e/helpers/upstream-provider";
@@ -45,8 +37,6 @@ import {
   waitForV4AssistantMessageContaining,
   waitForV4ConversationState,
 } from "#e2e/helpers/v4-conversation";
-import { WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS } from "#e2e/helpers/web-remote-control-session-events-fixture";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
 import { startDraftFromProject } from "#e2e/helpers/project-sidebar";
 
 const CASE = "E2E_REMOTE_DRAFT_PREWARM";
@@ -100,8 +90,6 @@ function assertNoCreateErrors(facts: ReturnType<typeof readDraft>) {
 describe(`${CASE}: 远端草稿先确定项目归属再预热`, () => {
   let provider: SSHLifecycleProvider | undefined;
   let task: SSHLifecycleTask;
-  let mobile: Browser | undefined;
-  let page: Page | undefined;
   const evidence: Record<string, unknown> = {};
   const artifactDir = process.env.ZCODE_E2E_ARTIFACT_DIR!;
 
@@ -110,17 +98,13 @@ describe(`${CASE}: 远端草稿先确定项目归属再预热`, () => {
       resolve(artifactDir, "draft-prewarm-evidence.json"),
       JSON.stringify(evidence, null, 2),
     );
-    await page
-      ?.screenshot({ path: resolve(artifactDir, "mobile-last.png") })
-      .catch(() => undefined);
-    await mobile?.close();
     await restoreHandoffProbes();
     await provider?.tunnel.close();
     await browser.electron.restoreAllMocks();
     await clearAppData();
   });
 
-  it("PD13–PD16：冷恢复缺归属不创建，项目恢复可首发，本地与手机路径可用", async function () {
+  it("PD13–PD16：冷恢复缺归属不创建，项目恢复可首发，本地路径可用", async function () {
     this.timeout(20 * 60_000);
     await prepareSSHConnectionPage(CASE);
     const prepared = await prepareSSHLifecycle(CASE);
@@ -245,140 +229,6 @@ describe(`${CASE}: 远端草稿先确定项目归属再预热`, () => {
       },
       { timeout: 30_000, timeoutMsg: "PD16: 没有进入本地未归类草稿" },
     );
-
-    const pairingUrl = await obtainUnreadPairingUrl();
-    mobile = await chromium.launch({
-      ...(process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-      headless: true,
-    });
-    const context = await mobile.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-      locale: "zh-CN",
-    });
-    await context.addInitScript((credentials) => {
-      for (const [key, value] of Object.entries(credentials)) localStorage.setItem(key, value);
-    }, WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS);
-    page = await context.newPage();
-    const rowSelector = `[data-project-id=${JSON.stringify(projectId)}]`;
-    await openMobilePairingPage(page, pairingUrl, {
-      artifactDir,
-      caseMarker: CASE,
-      phase: "draft-prewarm",
-      readySelector: rowSelector,
-    });
-    const openMobileProject = async () => {
-      await showMobileTaskHome(page!);
-      const row = page!.locator(rowSelector).first();
-      await row.hover();
-      await row.getByTestId("virtual-project-create-task").click();
-      await page!.waitForFunction(
-        ({ path, identity, projectId }) => {
-          const state = (window as ProbeWindow).__zcodeSessionStoreE2E
-            ?.getState()
-            .getWorkspaceState(path, identity);
-          return state?.draftProjectId === projectId && !state.activeTaskId;
-        },
-        { ...address, projectId },
-      );
-    };
-    const selectMobileModel = async () => {
-      // 桌面与手机的 Recent 独立；手机必须经真实菜单选择 SSH 可达的回放 Provider。
-      const values = getUpstreamProviderModelValues(SSH_LIFECYCLE_MODEL_ID, {
-        providerId: provider!.id,
-        includePlainModelFallback: false,
-      });
-      const trigger = page!.getByTestId(TID_CHAT_MODEL_SELECT_TRIGGER).first();
-      if (!values.includes((await trigger.getAttribute("data-model-current-value")) ?? "")) {
-        await trigger.click();
-        await page!.getByTestId("composer-provider-trigger").click();
-        await page!
-          .getByTestId(testId(TID_CHAT_MODEL_SELECT_GROUP, `registry-provider:${provider!.id}`))
-          .click();
-        const candidates = values
-          .map(
-            (value) => `[data-testid=${JSON.stringify(testId(TID_CHAT_MODEL_SELECT_ITEM, value))}]`,
-          )
-          .join(",");
-        await page!.waitForFunction(
-          ({ values, candidates }) =>
-            values.includes(
-              document
-                .querySelector('[data-testid="chat-model-select-trigger"]')
-                ?.getAttribute("data-model-current-value") ?? "",
-            ) || Boolean(document.querySelector(candidates)),
-          { values, candidates },
-        );
-        if (!values.includes((await trigger.getAttribute("data-model-current-value")) ?? ""))
-          await page!.locator(candidates).first().click();
-      }
-      await page!.waitForFunction(
-        (values) =>
-          values.includes(
-            document
-              .querySelector('[data-testid="chat-model-select-trigger"]')
-              ?.getAttribute("data-model-current-value") ?? "",
-          ),
-        values,
-      );
-      if ((await trigger.getAttribute("aria-expanded")) !== "true") await trigger.click();
-      const toggle = page!.getByTestId("composer-thought-switch");
-      const slider = page!.getByTestId("composer-thought-slider");
-      if (await toggle.isVisible()) {
-        expect(await toggle.getAttribute("data-off-value")).toBe("disabled");
-        if ((await toggle.getAttribute("aria-checked")) !== "false") await toggle.click();
-      } else if (await slider.isVisible()) {
-        const levels = JSON.parse((await slider.getAttribute("data-levels")) ?? "[]") as string[];
-        const index = levels.indexOf("disabled");
-        expect(index).toBeGreaterThanOrEqual(0);
-        await slider.press("Home");
-        for (let i = 0; i < index; i++) await slider.press("ArrowRight");
-      }
-      await page!.keyboard.press("Escape");
-      expect(await page!.getByTestId(TID_V4_MODEL_CONFIG).getAttribute("data-thought")).toBe(
-        "disabled",
-      );
-    };
-    const sendMobile = async (marker: string) => {
-      await selectMobileModel();
-      await page!.getByTestId(TID_V4_COMPOSER_INPUT).first().fill(marker);
-      await page!.getByTestId(TID_V4_COMPOSER_SEND).first().click({ timeout: 60_000 });
-      await page!.getByText(REPLY, { exact: false }).first().waitFor({ timeout: 90_000 });
-      await waitForUpstreamRequest(
-        { lastUserMessageIncludes: [marker] },
-        "手机首发没有到达 Provider",
-      );
-      const facts = await page!.evaluate(readDraft, address);
-      expect(facts.activeTaskId).toBeTruthy();
-      assertNoCreateErrors(facts);
-      await assertOwnership(facts.activeTaskId!, projectId, hostId);
-      return facts;
-    };
-    await openMobileProject();
-    evidence.mobileInitial = await sendMobile(`${CASE}_MOBILE_INITIAL`);
-    await page.evaluate(clearAcks);
-    // 手机正常导航显式交付项目；这里仅将缺失归属作为受控前置，后续恢复仍走真实 UI。
-    await page.evaluate(({ path, identity }) => {
-      (window as ProbeWindow)
-        .__zcodeSessionStoreE2E!.getState()
-        .startDraft(path, undefined, identity, { projectId: null });
-    }, address);
-    const input = page.getByTestId(TID_V4_COMPOSER_INPUT).first();
-    await input.fill(`${CASE}_MOBILE_UNASSIGNED`);
-    await input.press("Enter");
-    await page.waitForTimeout(4_500);
-    evidence.mobileMissing = await page.evaluate(readDraft, address);
-    expect((evidence.mobileMissing as ReturnType<typeof readDraft>).projectId).toBeNull();
-    expect((evidence.mobileMissing as ReturnType<typeof readDraft>).activeTaskId).toBeNull();
-    expect((evidence.mobileMissing as ReturnType<typeof readDraft>).createAcks).toEqual([]);
-    expect(await input.innerText()).toContain(`${CASE}_MOBILE_UNASSIGNED`);
-    expect(await page.getByTestId(TID_V4_COMPOSER_SEND).first().isDisabled()).toBe(true);
-    await page.screenshot({ path: resolve(artifactDir, "mobile-missing-scope.png") });
-    await openMobileProject();
-    evidence.mobileRecovered = await sendMobile(`${CASE}_MOBILE_RECOVERED`);
 
     // 远端 Provider 的 loopback 端口属于 SSH 目标；本地首发使用本轮本机 replay 入口。
     const localProvider = await seedCustomOpenAIChatCompletionsProvider({

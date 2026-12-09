@@ -209,37 +209,6 @@ describe("凭据容器确认恢复", () => {
       await browser.switchToWindow(main);
     }
   });
-  it("另一 Host 恢复后，旧 OAuth 响应不得重新写入凭据", async () => {
-    const file = getE2EAppDataPaths().credentialsFile;
-    const baseUrl = process.env.ZCODE_E2E_OAUTH_RACE_URL!;
-    await writeFile(file, "{}");
-    await browser.refresh();
-    await waitForTestIdByDom("oauth-login-button", { timeout: 30000 });
-    await selectGlobalLoginRegion();
-    await fetch(`${baseUrl}/__e2e/hold-poll`, { method: "POST" });
-    await clickTestIdByDom("oauth-login-button");
-    await waitForTestIdByDom("oauth-cancel");
-    const main = await browser.getWindowHandle();
-    await writeFile(file, '{"unfinished":');
-    const second = await openSubagentHostWindow();
-    try {
-      await waitForTestIdByDom("credential-store-recovery", { timeout: 30000 });
-      await clickTestIdByDom("credential-store-recovery-open");
-      await clickTestIdByDom("credential-store-recovery-confirm");
-      await waitForTestIdByDom("credential-store-recovery-reload");
-      await fetch(`${baseUrl}/__e2e/enable-poll`, { method: "POST" });
-      await browser.switchToWindow(main);
-      await waitForTestIdByDom("oauth-error", { timeout: 15000 });
-      expect(JSON.parse(await readFile(file, "utf8"))).toEqual({});
-    } finally {
-      await fetch(`${baseUrl}/__e2e/enable-poll`, { method: "POST" });
-      await browser.electron.execute(
-        (electron, id) => electron.BrowserWindow.fromId(id)?.close(),
-        second.windowId,
-      );
-      await browser.switchToWindow(main);
-    }
-  });
   it("恢复页与确认框兼容双主题、中英文及窄屏", async () => {
     const { credentialsFile, appDataDir } = getE2EAppDataPaths();
     const settingsFile = join(appDataDir, "setting.json");

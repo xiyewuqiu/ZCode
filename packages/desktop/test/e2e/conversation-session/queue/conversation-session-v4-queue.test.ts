@@ -1,8 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { chromium } from "playwright-core";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
 import {
   expectQueueFreezeEditWithoutFlash,
   finishQueueEditVisualProbe,
@@ -203,99 +200,6 @@ describe("v4 M4/B09 门禁：queue 单项管理与冻结编辑", () => {
       await waitForV4ComposerEditClosed("单条队列取消编辑后没有退出编辑态");
     });
   }
-
-  it("B09g：手机单条队列冻结编辑不闪动，深浅主题及桌面草稿隔离", async function () {
-    this.timeout(180000);
-    await prepareV4ConversationE2E();
-    await sendV4Prompt("E2E_V4_QUEUE_SLOW 慢慢回答");
-    await waitForV4TimelineContaining("V4_QUEUE_STREAMING", 45000);
-    const taskId = (await getV4PaneSnapshot()).sessionId;
-    await clickV4Stop();
-    await waitForV4Pane((snapshot) => !snapshot.canStop, "手机配对前停止首轮", 30000);
-    const endpoint = process.env.ZCODE_WEB_REMOTE_CONTROL_URL;
-    if (!endpoint || !taskId) throw new Error("缺少手机 fixture / task");
-    const pairingUrl = await obtainUnreadPairingUrl(new URL(endpoint).origin);
-    const executablePath = process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE;
-    const chrome = await chromium.launch({
-      ...(executablePath ? { executablePath } : { channel: "chrome" }),
-      headless: true,
-    });
-    try {
-      const context = await chrome.newContext({
-        viewport: { width: 390, height: 844 },
-        isMobile: true,
-        hasTouch: true,
-        locale: "zh-CN",
-      });
-      // WDIO 自动注入此构建辅助函数，Playwright 没有；让共享采样函数中的嵌套回调可序列化运行。
-      await context.addInitScript({
-        content:
-          'globalThis.__name = (target, value) => Object.defineProperty(target, "name", { value, configurable: true });',
-      });
-      await seedMobileFixtureLogin(context);
-      const page = await context.newPage();
-      await openMobilePairingPage(page, pairingUrl, {
-        artifactDir,
-        caseMarker: "B09g",
-        phase: "pairing",
-        readySelector: '[data-testid="sidebar"], [data-mobile-page="chat"]',
-      });
-      await showMobileTaskHome(page);
-      const toggles = page.getByTestId("virtual-project-toggle");
-      for (let i = 0; i < (await toggles.count()); i++) {
-        const toggle = toggles.nth(i);
-        if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-      }
-      await page.getByTestId(`task-item-${taskId}`).first().click();
-      // 配对耗时不应消耗 controlled stream 的运行窗口。
-      await sendV4Prompt("E2E_V4_QUEUE_SLOW 慢慢回答");
-      await waitForV4Pane((snapshot) => snapshot.canStop, "手机编辑前启动慢流", 30000);
-      for (const theme of ["zai-light", "zai-dark"] as const) {
-        await page.evaluate(setQueueTestTheme, theme);
-        const text = `E2E_V4_QUEUE_ITEM ${theme}\n第二行\n第三行`;
-        await sendV4Prompt(text);
-        await waitForV4QueueCount(1, 30000);
-        const [item] = await getV4QueueItems();
-        const edit = page.getByTestId(`v4-queue-item-edit-${item!.queueItemId}`);
-        await edit.waitFor();
-        // 手机发起的冻结编辑只进入手机 composer；桌面原草稿不得被覆盖。
-        await setV4ComposerText("desktop draft stays local");
-        await page.evaluate(startQueueEditVisualProbe, item!.queueItemId);
-        await edit.click();
-        await page.waitForFunction((expected) => {
-          const element = document.querySelector<HTMLElement>(
-            '[data-testid="v4-composer-input"]',
-          ) as (HTMLElement & { __zcodeLexicalInputE2E?: { getText(): string } }) | null;
-          return element?.__zcodeLexicalInputE2E?.getText() === expected;
-        }, text);
-        await page
-          .locator(`[data-queue-item-id="${item!.queueItemId}"][data-edit-locked="true"]`)
-          .waitFor();
-        const visual = await page.evaluate(finishQueueEditVisualProbe);
-        await saveVisualEvidence(`mobile-${theme}`, visual);
-        expectQueueFreezeEditWithoutFlash(visual, { initialComposerText: "", loadedText: text });
-        // 桌面看到其他设备持有的锁，自己的草稿不变。
-        await waitForV4QueueItemEditLock(
-          item!.queueItemId,
-          (state) => state.locked && state.owner === "other",
-          "桌面没有显示手机持有的编辑锁",
-        );
-        expect(await getV4ComposerText()).toBe("desktop draft stays local");
-        // 手机取消编辑释放锁，再删除本轮队列项，下一主题从单条队列重新开始。
-        await page.getByTestId("v4-composer-edit-cancel").click();
-        await waitForV4QueueItemEditLock(
-          item!.queueItemId,
-          (state) => state.exists && !state.locked,
-          "手机取消后锁没有释放",
-        );
-        expect(await clickV4QueueItemDelete(item!.queueItemId)).toBe(true);
-        await waitForV4QueueCount(0, 30000);
-        await setV4ComposerText("");
-      }
-    } finally {
-      await chrome.close();
-    }
-  });
 
   it("B09n：编辑中点取消 → 解锁并恢复原草稿，队列内容与位置不变", async () => {
     await prepareV4ConversationE2E();

@@ -1,15 +1,10 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { once } from "node:events";
-import { createServer } from "node:http";
-import { chromium } from "playwright-core";
 import { DEFAULT_WORKSPACE, waitForWorkspaceApp } from "#e2e/helpers/desktop-app";
 import { isIsolatedE2EHomeDir } from "#e2e/helpers/e2e-runtime-paths";
 import { restartIntoWorkspacePreservingProfile } from "#e2e/helpers/model-provider-restart-runtime";
 import { seedProviderReadinessHistoryFixture } from "#e2e/helpers/provider-readiness-history-fixture";
-import { openMobilePairingPage } from "#e2e/helpers/mobile-pairing";
-import { WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS } from "#e2e/helpers/web-remote-control-session-events-fixture";
 
 const marker = "E2E_HISTORY_TITLE";
 const bodyMarker = "E2E_HISTORY_BODY";
@@ -133,109 +128,6 @@ describe("Command Center Host 历史搜索", () => {
       ).toEqual({ archived: 1 });
     } finally {
       db.close();
-    }
-  });
-
-  it("CC-HISTORY-03：手机真实 shared-host 搜索旧任务标题和正文", async function () {
-    this.timeout(120_000);
-    let receivePair!: (url: string) => void;
-    const pairing = new Promise<string>((resolvePair) => {
-      receivePair = resolvePair;
-    });
-    // 配对链接只经过内存，不让 WDIO 命令日志保存配对密码。
-    const receiver = createServer(async (request, response) => {
-      response.setHeader("Access-Control-Allow-Origin", "*");
-      if (request.method !== "OPTIONS") {
-        let value = "";
-        for await (const chunk of request) value += String(chunk);
-        receivePair(value);
-      }
-      response.end();
-    });
-    receiver.listen(0, "127.0.0.1");
-    await once(receiver, "listening");
-    const address = receiver.address();
-    if (!address || typeof address === "string") throw new Error("pair receiver failed");
-    const mobile = await chromium.launch({
-      ...(process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-      headless: true,
-    });
-    try {
-      await browser.execute((port) => {
-        const target = window as typeof window & { __historyRestoreClipboard?: () => void };
-        const original = navigator.clipboard.writeText.bind(navigator.clipboard);
-        target.__historyRestoreClipboard = () => {
-          navigator.clipboard.writeText = original;
-        };
-        navigator.clipboard.writeText = async (text) => {
-          await fetch(`http://127.0.0.1:${port}`, { method: "POST", body: text });
-        };
-      }, address.port);
-      await $(
-        'button[aria-label="移动端远程控制"], button[aria-label="Mobile remote control"]',
-      ).click();
-      await browser.waitUntil(
-        () =>
-          browser.execute(() => {
-            const button = Array.from(
-              document.querySelectorAll<HTMLButtonElement>(
-                '[data-testid="web-remote-control-dialog-scroll"] button',
-              ),
-            ).find(
-              (node) => /^(复制链接|Copy link)$/.test(node.innerText.trim()) && !node.disabled,
-            );
-            button?.click();
-            return Boolean(button);
-          }),
-        { timeout: 45_000 },
-      );
-      const context = await mobile.newContext({
-        viewport: { width: 390, height: 844 },
-        isMobile: true,
-        hasTouch: true,
-        locale: "zh-CN",
-      });
-      await context.addInitScript((credentials) => {
-        for (const [key, value] of Object.entries(credentials)) localStorage.setItem(key, value);
-      }, WEB_REMOTE_CONTROL_FIXTURE_CREDENTIALS);
-      const page = await context.newPage();
-      await openMobilePairingPage(page, await pairing, {
-        artifactDir: process.env.ZCODE_E2E_ARTIFACT_DIR!,
-        caseMarker: "CC-HISTORY-03",
-        phase: "history-search",
-        readySelector: '[data-testid="sidebar-search-open"]',
-      });
-      await page.getByTestId("sidebar-search-open").tap();
-      await page.getByRole("tab", { name: /^(任务|Tasks)$/ }).click();
-      for (const query of [marker, bodyMarker]) {
-        await page.locator(inputSelector).fill(query);
-        await page.waitForFunction(
-          ({ rowSelector, marker, visibleCases }) => {
-            const rows = Array.from(document.querySelectorAll(rowSelector)).map(
-              (row) => row.textContent ?? "",
-            );
-            return (
-              rows.length === visibleCases.length &&
-              visibleCases.every((name) => rows.some((text) => text.includes(`${marker}_${name}`)))
-            );
-          },
-          { rowSelector, marker, visibleCases },
-        );
-      }
-      await page.screenshot({
-        path: join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "history-mobile-search.png"),
-      });
-    } finally {
-      await mobile.close();
-      receiver.close();
-      await browser.execute(() => {
-        const target = window as typeof window & { __historyRestoreClipboard?: () => void };
-        target.__historyRestoreClipboard?.();
-        delete target.__historyRestoreClipboard;
-      });
-      await browser.keys("Escape");
     }
   });
 });

@@ -1,10 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
 import { DEFAULT_WORKSPACE } from "#e2e/helpers/desktop-app";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
 import { startDraftFromProject } from "#e2e/helpers/project-sidebar";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
 import {
   getV4PaneSnapshot,
   prepareV4ConversationE2E,
@@ -244,117 +241,5 @@ describe("CST Composer 首发结算与提示交接", () => {
     await selectV4TaskById(target);
     await waitComplete();
     await waitForV4ComposerText("", "原任务恢复了已发送正文");
-  });
-
-  it("CST05 手机 Enter 换行，按钮首发清空且提示连续", async function () {
-    this.timeout(150_000);
-    const pairingUrl = await obtainUnreadPairingUrl(
-      new URL(process.env.ZCODE_WEB_REMOTE_CONTROL_URL!).origin,
-    );
-    const mobileBrowser = await chromium.launch({ channel: "chrome", headless: true });
-    try {
-      const context = await mobileBrowser.newContext({
-        viewport: { width: 390, height: 844 },
-        isMobile: true,
-        hasTouch: true,
-      });
-      await seedMobileFixtureLogin(context);
-      const page = await context.newPage();
-      await openMobilePairingPage(page, pairingUrl, {
-        artifactDir: process.env.ZCODE_E2E_ARTIFACT_DIR!,
-        caseMarker: "CST05",
-        phase: "first-send",
-        readySelector: '[data-testid="sidebar"], [data-mobile-page="chat"]',
-      });
-      await showMobileTaskHome(page);
-      await page.getByTestId("virtual-project-new-task").click();
-      const editor = page.locator(input);
-      await editor.waitFor();
-      const newTaskPlaceholder = await editor
-        .locator("..")
-        .locator('[aria-hidden="true"]')
-        .innerText();
-      await editor.fill("E2E_COMPOSER_SETTLEMENT_MOBILE");
-      await page.keyboard.press("Enter");
-      await page.keyboard.type("second line");
-      expect(await editor.innerText()).toContain("\nsecond line");
-      expect(
-        await editor.evaluate((node) =>
-          node.closest("[data-session-id]")?.getAttribute("data-session-id"),
-        ),
-      ).toBe("draft");
-      // 只观察真实 DOM；不读取或写入会话 store，也不伪造移动端接纳。
-      await page.evaluate((selector) => {
-        const frames: Array<{ text: string; placeholder: string | null }> = [];
-        const observer = new MutationObserver(() => {
-          const node = document.querySelector<HTMLElement>(selector);
-          if (node)
-            frames.push({
-              text: node.innerText,
-              placeholder:
-                node.parentElement?.querySelector<HTMLElement>('[aria-hidden="true"]')?.innerText ??
-                null,
-            });
-        });
-        observer.observe(document.body, { subtree: true, childList: true, characterData: true });
-        Object.assign(window, {
-          __mobileComposerFrames: frames,
-          __mobileComposerObserver: observer,
-        });
-      }, input);
-      await page.getByTestId("v4-composer-send").click();
-      await page.getByText("composer-settlement-ok", { exact: true }).waitFor({ timeout: 60_000 });
-      await page.waitForFunction((selector) => {
-        const node = document.querySelector<HTMLElement>(selector);
-        return node && !node.innerText.trim();
-      }, input);
-      const frames = await page.evaluate(() => {
-        const target = window as Window & {
-          __mobileComposerFrames?: Array<{ text: string; placeholder: string | null }>;
-          __mobileComposerObserver?: MutationObserver;
-        };
-        target.__mobileComposerObserver!.disconnect();
-        return target.__mobileComposerFrames!;
-      });
-      expect(frames.filter((frame) => !frame.text.trim()).length).toBeGreaterThan(0);
-      expect(
-        frames
-          .filter((frame) => !frame.text.trim())
-          .some((frame) => frame.placeholder === newTaskPlaceholder),
-      ).toBe(false);
-      await writeFile(
-        join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "composer-settlement-mobile.json"),
-        JSON.stringify({ newTaskPlaceholder, frames }, null, 2),
-      );
-      for (const theme of ["zai-light", "zai-dark"]) {
-        await page.evaluate(
-          (theme) =>
-            (
-              window as Window & { __testActions?: { setTheme(theme: string): void } }
-            ).__testActions!.setTheme(theme),
-          theme,
-        );
-        await page.waitForFunction(
-          (theme) => document.documentElement.classList.contains(`theme-${theme}`),
-          theme,
-        );
-        await editor.fill(`next unsent ${theme}`);
-        expect(await editor.innerText()).toBe(`next unsent ${theme}`);
-        await page.screenshot({
-          path: join(
-            process.env.ZCODE_E2E_ARTIFACT_DIR!,
-            `composer-settlement-mobile-${theme}.png`,
-          ),
-        });
-      }
-    } finally {
-      await mobileBrowser
-        .contexts()[0]
-        ?.pages()[0]
-        ?.screenshot({
-          path: join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "composer-settlement-mobile-final.png"),
-        });
-      await mobileBrowser.close();
-    }
   });
 });

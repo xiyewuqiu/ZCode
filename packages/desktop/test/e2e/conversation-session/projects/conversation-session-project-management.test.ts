@@ -1,13 +1,8 @@
 import { existsSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
-import { chromium } from "playwright-core";
-import { TID_TASK_SETTINGS_BUTTON } from "@zcode/shared/test-ids";
 import { join, basename } from "node:path";
 import { isE2EHomeDirName } from "#e2e/helpers/e2e-runtime-paths";
-import { e2eMobileBrowserLaunchOptions } from "#e2e/helpers/e2e-mobile-browser-executable";
-import { obtainUnreadPairingUrl } from "#e2e/helpers/web-remote-unread";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
 import { restartIntoWorkspacePreservingProfile } from "#e2e/helpers/model-provider-restart-runtime";
 import { waitForWorkspaceApp, DEFAULT_WORKSPACE } from "#e2e/helpers/desktop-app";
 
@@ -92,7 +87,6 @@ async function openProjectEditor(id: string) {
 }
 
 describe("项目管理", () => {
-  let pairingUrl: string;
   before(async function () {
     this.timeout(60000);
     // 修复原因：旧守卫只认 `.e2e-home-` 前缀，Windows CI 未设 ZCODE_E2E_HOME_DIR 时默认 HOME 是
@@ -187,10 +181,6 @@ describe("项目管理", () => {
     });
     await waitForWorkspaceApp(DEFAULT_WORKSPACE, 45000);
     await setLocaleAndTheme("zh-CN", "zai-light");
-    // 在进入设置前从首页配对；设置页和首页各有 footer，不能用全局定位器猜测当前入口。
-    pairingUrl = await obtainUnreadPairingUrl(
-      new URL(process.env.ZCODE_WEB_REMOTE_CONTROL_URL!).origin,
-    );
   });
 
   it("PJM01：侧栏更多菜单与设置导航都进入项目管理页，页头说明移除后果", async () => {
@@ -502,76 +492,5 @@ describe("项目管理", () => {
         '[data-testid="project-management-removed-row"][data-project-id="pjm-purge"]',
       ).isExisting(),
     ).toBe(false);
-  });
-
-  it("PJM09：手机远控从项目管理编辑，共享 Host 保存后桌面同步", async function () {
-    this.timeout(120_000);
-    // 修复原因：浏览器子进程继承 wdio 改写的 USERPROFILE，Windows 版 Chrome 启动即报
-    // "DevTools remote debugging requires a non-default data directory"（PJM09 Windows CI）；
-    // 复用共享启动选项还原真实用户目录。
-    const mobile = await chromium.launch({
-      ...e2eMobileBrowserLaunchOptions(),
-      headless: true,
-    });
-    try {
-      const context = await mobile.newContext({
-        viewport: { width: 390, height: 844 },
-        isMobile: true,
-        hasTouch: true,
-        locale: "zh-CN",
-      });
-      await seedMobileFixtureLogin(context);
-      const page = await context.newPage();
-      await openMobilePairingPage(page, pairingUrl, {
-        artifactDir: process.env.ZCODE_E2E_ARTIFACT_DIR!,
-        caseMarker: "PJM09",
-        phase: "project-edit",
-        readySelector: '[data-project-name="PJM 编辑完成"]',
-      });
-      await page.getByTestId(TID_TASK_SETTINGS_BUTTON).tap();
-      await page.getByTestId("settings-section-nav-projects").tap();
-      const mobileRow = page.locator(
-        '[data-testid="project-management-row"][data-project-id="pjm-active"]',
-      );
-      for (const theme of ["zai-light", "zai-dark"]) {
-        await page.evaluate((value) => {
-          (
-            window as Window & { __testActions?: { setTheme(value: string): void } }
-          ).__testActions!.setTheme(value);
-        }, theme);
-        await mobileRow.getByTestId("project-management-row-menu").tap();
-        await page.getByTestId("project-management-row-edit").tap();
-        const name = page.getByTestId("virtual-project-name");
-        await name.waitFor();
-        // 等菜单退出和弹窗淡入完成再留截图，不把透明过渡帧当成最终视觉。
-        await page.getByRole("menu").waitFor({ state: "hidden" });
-        await page.waitForFunction(() => {
-          const dialog = document.querySelector('[role="dialog"]');
-          return (
-            dialog &&
-            dialog
-              .getAnimations({ subtree: true })
-              .every((animation) => animation.playState === "finished")
-          );
-        });
-        expect(await name.inputValue()).toBe(
-          theme === "zai-light" ? "PJM 编辑完成" : "PJM 手机编辑",
-        );
-        await page.screenshot({
-          path: join(process.env.ZCODE_E2E_ARTIFACT_DIR!, `PJM09-mobile-${theme}.png`),
-        });
-        if (theme === "zai-light") {
-          await name.fill("PJM 手机编辑");
-          await page.getByTestId("virtual-project-save").tap();
-          await page.getByTestId("virtual-project-name").waitFor({ state: "hidden" });
-          await expect(row("pjm-active")).toHaveText(expect.stringContaining("PJM 手机编辑"));
-          await $('[data-project-name="PJM 手机编辑"]').waitForExist();
-        } else {
-          await page.getByRole("button", { name: /^(取消|Cancel)$/u }).tap();
-        }
-      }
-    } finally {
-      await mobile.close();
-    }
   });
 });

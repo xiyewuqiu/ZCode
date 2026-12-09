@@ -2,11 +2,7 @@ import { homedir } from "node:os";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { chromium } from "playwright-core";
 import { BufferReader, BufferWriter, deserialize, serialize, VSBuffer } from "@zcode/rpc";
-import { TID_TASK_ITEM, testId } from "@zcode/shared/test-ids";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl } from "#e2e/helpers/web-remote-unread";
 import { restartIntoWorkspacePreservingProfile } from "#e2e/helpers/model-provider-restart";
 import {
   clickFirstV4Fork,
@@ -59,7 +55,6 @@ export async function assertForkAfterBackgroundNotification(finalText: string) {
   // 只在测试 RPC 边界注入失败；真实 CLI/数据库不接受这些请求，也不会生成 child。
   await assertVisibleForkFailure("ack");
   await assertVisibleForkFailure("transport");
-  await assertMobileFork(childId, finalText);
   expect(readHistory(parentId)).toEqual(stableParent);
 }
 
@@ -192,50 +187,4 @@ function hasForkFailureToast() {
   return browser.execute(() =>
     /分叉会话失败|Could not fork session/u.test(document.body.innerText),
   );
-}
-
-async function assertMobileFork(parentId: string, finalText: string) {
-  const pairingUrl = await obtainUnreadPairingUrl(
-    new URL(process.env.ZCODE_WEB_REMOTE_CONTROL_URL!).origin,
-  );
-  const webBrowser = await chromium.launch({
-    executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE,
-    headless: true,
-    args: ["--no-sandbox"],
-  });
-  try {
-    const context = await webBrowser.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-      locale: "zh-CN",
-    });
-    await seedMobileFixtureLogin(context);
-    const page = await context.newPage();
-    await openMobilePairingPage(page, pairingUrl, {
-      artifactDir: process.env.ZCODE_E2E_ARTIFACT_DIR!,
-      caseMarker: "FX14",
-      phase: "fork",
-      readySelector: '[data-testid="virtual-project-toggle"]',
-    });
-    for (const toggle of await page.getByTestId("virtual-project-toggle").all()) {
-      if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.tap();
-    }
-    await page.getByTestId(testId(TID_TASK_ITEM, parentId)).first().tap();
-    await page.locator(`[data-session-id="${parentId}"]`).waitFor();
-    await page.locator('[data-testid^="v4-fork-"]').first().tap();
-    await page.waitForFunction((parentId) => {
-      const id = document.querySelector("[data-session-id]")?.getAttribute("data-session-id");
-      return id && id !== "draft" && id !== parentId;
-    }, parentId);
-    const childId = (await page.locator("[data-session-id]").getAttribute("data-session-id"))!;
-    await page.getByText(finalText, { exact: true }).first().waitFor();
-    assertInTurnNotification(readHistory(childId));
-    await page.screenshot({
-      path: join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "fork-background-mobile.png"),
-      fullPage: true,
-    });
-  } finally {
-    await webBrowser.close();
-  }
 }

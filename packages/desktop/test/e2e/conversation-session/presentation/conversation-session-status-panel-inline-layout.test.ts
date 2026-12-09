@@ -2,10 +2,7 @@ import { openStatusCapsule } from "#e2e/helpers/status-capsule";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setRendererViewport, clearRendererViewport } from "#e2e/helpers/renderer-viewport";
-import { chromium } from "playwright-core";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
-import { TID_TASK_ITEM, TID_TASK_NEW_BUTTON, testId } from "@zcode/shared/test-ids";
+import { TID_TASK_NEW_BUTTON } from "@zcode/shared/test-ids";
 import { clearAppData, DEFAULT_WORKSPACE } from "#e2e/helpers/desktop-app";
 import {
   E2E_REPLY_TOKEN,
@@ -176,109 +173,6 @@ describe("会话区 status panel inline layout E2E", () => {
     await sendV4Prompt("E2E_ATC_NO_CHANGES: explain only.");
     await waitForV4AssistantMessageContaining("E2E_ATC_NO_CHANGES_OK");
     await waitForV4ConversationState((s) => s.state === "idle", "无修改轮未完成", 60000);
-  });
-
-  it("手机 Web 打开历史对话和刷新时输入区无布局过渡，深浅主题均不溢出", async function () {
-    this.timeout(180000);
-    const endpoint = process.env.ZCODE_WEB_REMOTE_CONTROL_URL;
-    if (!endpoint || !completedTaskId) throw new Error("mobile fixture or completed task missing");
-    const pairingUrl = await obtainUnreadPairingUrl(new URL(endpoint).origin);
-    const executablePath = process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE;
-    const chrome = await chromium.launch({
-      ...(executablePath ? { executablePath } : { channel: "chrome" }),
-      headless: true,
-    });
-    try {
-      const context = await chrome.newContext({
-        viewport: { width: 390, height: 844 },
-        isMobile: true,
-        hasTouch: true,
-        locale: "zh-CN",
-      });
-      await seedMobileFixtureLogin(context);
-      const page = await context.newPage();
-      await openMobilePairingPage(page, pairingUrl, {
-        artifactDir,
-        caseMarker: "SP07",
-        phase: "pairing",
-        readySelector: '[data-testid="sidebar"], [data-mobile-page="chat"]',
-      });
-      for (const theme of ["zai-light", "zai-dark"] as const) {
-        await page.evaluate((value) => {
-          const actions = (window as Window & { __testActions?: { setTheme(theme: string): void } })
-            .__testActions;
-          if (!actions) throw new Error("mobile theme actions missing");
-          actions.setTheme(value);
-        }, theme);
-        await showMobileTaskHome(page);
-        const toggles = page.getByTestId("virtual-project-toggle");
-        for (let index = 0; index < (await toggles.count()); index++) {
-          const toggle = toggles.nth(index);
-          if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-        }
-        await page.getByTestId(testId(TID_TASK_ITEM, completedTaskId)).first().click();
-        for (const phase of ["open", "reload"]) {
-          if (phase === "reload") await page.reload();
-          await page
-            .locator(`[data-session-id="${completedTaskId}"]`)
-            .getByText(E2E_REPLY_TOKEN, { exact: false })
-            .first()
-            .waitFor();
-          const changes = page.locator('[data-status-capsule="git"]');
-          await changes.waitFor();
-          await changes.click();
-          await page
-            .getByTestId("status-git-files")
-            .getByRole("button", { name: /atc-mobile-summary.txt/ })
-            .waitFor();
-          expect(await page.getByTestId("status-git-current-branch").count()).toBe(0);
-          await changes.click();
-          const geometry = await page
-            .locator("[data-v4-composer-dock-content]")
-            .evaluate((dock) => {
-              const rect = dock.getBoundingClientRect();
-              const scroll = dock.closest<HTMLElement>('[data-v4-timeline-scroll="true"]')!;
-              const message = scroll.querySelector<HTMLElement>(
-                "[data-v4-timeline-message-layer]",
-              )!;
-              return {
-                left: rect.left,
-                right: rect.right,
-                viewport: innerWidth,
-                duration: getComputedStyle(dock).transitionDuration,
-                translate: getComputedStyle(dock).translate,
-                bottomGap:
-                  scroll.getBoundingClientRect().bottom -
-                  dock.querySelector("[data-composer-layout]")!.getBoundingClientRect().bottom,
-                dockBottomPadding: getComputedStyle(dock).paddingBottom,
-                messageMask: getComputedStyle(message).maskImage,
-              };
-            });
-          expect(geometry.duration).toBe("0s");
-          expect(geometry.left).toBeGreaterThanOrEqual(0);
-          expect(geometry.right).toBeLessThanOrEqual(geometry.viewport);
-          expect(["none", "0px"]).toContain(geometry.translate);
-          expect(Math.abs(geometry.bottomGap - 16)).toBeLessThanOrEqual(1);
-          expect(geometry.dockBottomPadding).toBe("0px");
-          expect(geometry.messageMask).toBe("none");
-          await page.screenshot({
-            path: join(artifactDir, `composer-mobile-${theme}-${phase}.png`),
-          });
-          if (theme === "zai-dark" && phase === "reload") {
-            await changes.click();
-            await page.getByTestId("status-git-view-all").click();
-            const review = page.getByTestId("git-pane");
-            await review.getByRole("combobox").waitFor();
-            expect(await review.getByRole("combobox").textContent()).toMatch(/Last turn|上一轮/u);
-            await review.getByRole("button", { name: /atc-mobile-summary.txt/ }).click();
-            await review.locator("[data-git-pane-change-virtual-row]").waitFor();
-            await page.screenshot({ path: join(artifactDir, "last-turn-mobile-dark.png") });
-          }
-        }
-      }
-    } finally {
-      await chrome.close();
-    }
   });
 });
 

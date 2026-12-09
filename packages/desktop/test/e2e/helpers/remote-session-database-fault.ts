@@ -1,7 +1,7 @@
 import { execInRemoteContainer } from "#e2e/helpers/remote-docker-target";
 
 const SESSION_DB_DIR = '"$HOME/.zcode/cli/db"';
-const SESSION_DB_FILES = "db.sqlite db.sqlite-wal db.sqlite-shm";
+const SESSION_DB_FILES = "sessions.sqlite sessions.sqlite-wal sessions.sqlite-shm";
 
 /**
  * 把 CLI 会话库换成非 SQLite 文件。远端 resolveWorkspace 打开它后第一次读取即抛 SQLite 错误，
@@ -13,7 +13,7 @@ export async function breakSessionDatabase(container: string): Promise<void> {
   await execInRemoteContainer(container, [
     "bash",
     "-lc",
-    `set -e; cd ${SESSION_DB_DIR}; test -f db.sqlite; for f in ${SESSION_DB_FILES}; do if [ -e "$f" ]; then mv "$f" "$f.e2e-bak"; fi; done; printf 'E2E not a sqlite database' > db.sqlite`,
+    `set -e; cd ${SESSION_DB_DIR}; test -f sessions.sqlite; for f in ${SESSION_DB_FILES}; do if [ -e "$f" ]; then mv "$f" "$f.e2e-bak"; fi; done; printf 'E2E not a sqlite database' > sessions.sqlite`,
   ]);
 }
 

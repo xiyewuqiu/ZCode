@@ -10,7 +10,6 @@
 // 运行时证据：Main 日志（fixture 的 E2E_WRITES_*）、Window Host 项目树、审计文件、桌面与手机的 DOM、截图。
 import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
 import { ServiceChannels } from "@zcode/shared";
 import { EXTENSION_SESSION_CONSENT_REVISION } from "@zcode/shared/extension-host";
 import type { ProjectTask, ProjectTree } from "@zcode/services";
@@ -19,9 +18,6 @@ import {
   TID_EXTENSION_PERMISSIONS_ACTION,
   TID_SETTINGS_BACK_BUTTON,
   TID_SETTINGS_PAGE,
-  TID_TASK_ITEM,
-  TID_V4_SESSION_PANE,
-  testId,
 } from "@zcode/shared/test-ids";
 import {
   DEFAULT_WORKSPACE,
@@ -43,8 +39,6 @@ import {
   installHandoffRpcProbe,
   restoreHandoffProbes,
 } from "#e2e/helpers/remote-project-handoff-probe";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
 import {
   UPSTREAM_PROVIDER_ID,
   UPSTREAM_SECONDARY_MODEL,
@@ -292,8 +286,6 @@ async function readAudit(): Promise<{ text: string; lines: Array<Record<string, 
 
 describe("PLM-EXT-P3C 扩展经 ctx.sessions.* 写会话", () => {
   let sessionId = "";
-  let mobile: Browser | undefined;
-  let page: Page | undefined;
 
   after(async () => {
     evidence.screenshots = screenshots;
@@ -301,10 +293,6 @@ describe("PLM-EXT-P3C 扩展经 ctx.sessions.* 写会话", () => {
       join(artifacts, "plm-ext-p3c-evidence.json"),
       JSON.stringify(evidence, null, 2),
     ).catch(() => undefined);
-    await page
-      ?.screenshot({ path: join(artifacts, "plm-ext-p3c-mobile-last.png") })
-      .catch(() => {});
-    await mobile?.close();
     await restoreHandoffProbes().catch(() => undefined);
     await clearAppData();
   });
@@ -625,59 +613,5 @@ describe("PLM-EXT-P3C 扩展经 ctx.sessions.* 写会话", () => {
       { name: "unwatchRows", input: { sessionId: streamId } },
       { name: "unwatchRows", input: { sessionId: failId } },
     ]);
-  });
-
-  it("手机远控显示同样的「来自插件」标识", async function () {
-    this.timeout(300000);
-    requirePluginManualReview();
-    expect(sessionId).toBeTruthy();
-    const endpoint = process.env.ZCODE_WEB_REMOTE_CONTROL_URL;
-    if (!endpoint) throw new Error("the mobile Web fixture is not configured for this spec");
-    const pairingUrl = await obtainUnreadPairingUrl(new URL(endpoint).origin);
-    mobile = await chromium.launch({
-      ...(process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE
-        ? { executablePath: process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE }
-        : { channel: "chrome" }),
-      headless: true,
-    });
-    const context = await mobile.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-      locale: "zh-CN",
-    });
-    await seedMobileFixtureLogin(context);
-    page = await context.newPage();
-    await openMobilePairingPage(page, pairingUrl, {
-      artifactDir: artifacts,
-      caseMarker: "P3C",
-      phase: "pairing",
-      readySelector: '[data-testid="sidebar"], [data-mobile-page="chat"]',
-    });
-    await showMobileTaskHome(page);
-    for (const toggle of await page.getByTestId("virtual-project-toggle").all()) {
-      if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-    }
-    await page.getByTestId(testId(TID_TASK_ITEM, sessionId)).first().click();
-    await page
-      .locator(`[data-testid^="${TID_V4_SESSION_PANE}-"][data-session-id="${sessionId}"]`)
-      .waitFor();
-    await page.locator(LABEL_SELECTOR).first().waitFor();
-    const mobileLabels = await page.locator(LABEL_SELECTOR).allTextContents();
-    evidence.mobileLabels = mobileLabels;
-    expect(mobileLabels).toEqual([
-      LABELS["zh-CN"],
-      LABELS["zh-CN"],
-      LABELS["zh-CN"],
-      LABELS["zh-CN"],
-    ]);
-    const layout = await page.evaluate(() => ({
-      width: window.innerWidth,
-      overflow: document.documentElement.scrollWidth > window.innerWidth,
-    }));
-    expect(layout).toEqual({ width: 390, overflow: false });
-    const shot = join(artifacts, "plm-ext-p3c-mobile-labels-zh-CN-light.png");
-    await page.screenshot({ path: shot });
-    screenshots.push(shot);
   });
 });

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
@@ -64,18 +64,14 @@ export async function seedProviderReadinessHistoryFixture(
   const databasePath = join(options.e2eHomeDir, ".zcode", "cli", "db", "sessions.sqlite");
   mkdirSync(join(options.e2eHomeDir, ".zcode", "cli", "db"), { recursive: true });
   const database = new DatabaseSync(databasePath);
-  await prepareSessionDatabase(database, databasePath);
-  const taskPath = join(options.e2eHomeDir, ".zcode", "v2", "tasks.sqlite");
-  mkdirSync(join(options.e2eHomeDir, ".zcode", "v2"), { recursive: true });
-  const tasks = new DatabaseSync(taskPath);
-  try { await prepareTasksDatabase(tasks); } finally { tasks.close(); }
   let timestamps: ProviderReadinessHistoryTimestamps;
   try {
+    await prepareSessionDatabase(database, databasePath);
     timestamps = writeHistorySession(database, options.workspacePath, history);
   } finally {
     database.close();
   }
-  writeTaskIndex(options, timestamps, history);
+  await writeTaskIndex(options, timestamps, history);
 }
 
 interface ProviderReadinessHistoryTimestamps {
@@ -102,9 +98,9 @@ function writeHistorySession(
           id, project_id, workspace_id, parent_id, trace_id, task_type, slug, directory, path,
           title, title_source, title_message_id, version, share_url, summary_additions,
           summary_deletions, summary_files, summary_diffs, revert, permission, time_created,
-          time_updated, time_title_updated, time_compacting, time_archived
+          time_updated, time_title_updated, time_compacting
         ) values (?, ?, null, null, ?, 'interactive', ?, ?, ?, ?, 'custom', null, 'e2e', null,
-          null, null, null, null, null, ?, ?, ?, ?, null, null)`,
+          null, null, null, null, null, ?, ?, ?, ?, null)`,
       )
       .run(
         history.sessionId,
@@ -131,9 +127,9 @@ function writeHistorySession(
         data: {
           agent: "zcode-agent",
           content: turn.userText,
-          model: {
-            modelID: history.modelId,
-            providerID: history.runtimeProviderId,
+          modelSelection: {
+            modelId: history.modelId,
+            providerId: history.runtimeProviderId,
           },
           role: "user",
           time: { created: userTime },
@@ -162,10 +158,10 @@ function writeHistorySession(
           cost: 0,
           finish: "stop",
           mode: "build",
-          modelID: history.modelId,
+          modelId: history.modelId,
           parentID: userMessageId,
           path: { cwd: workspacePath, root: workspacePath },
-          providerID: history.runtimeProviderId,
+          providerId: history.runtimeProviderId,
           role: "assistant",
           time: { completed: endTime, created: assistantCreatedAt },
           tokens: {
@@ -200,11 +196,11 @@ function writeHistorySession(
   }
 }
 
-function writeTaskIndex(
+async function writeTaskIndex(
   options: SeedProviderReadinessHistoryFixtureOptions,
   timestamps: ProviderReadinessHistoryTimestamps,
   history: ProviderReadinessHistoryFixture,
-): void {
+): Promise<void> {
   const appConfigDir = join(options.e2eHomeDir, ".zcode", "v2");
   mkdirSync(appConfigDir, { recursive: true });
   const database = new DatabaseSync(join(appConfigDir, "tasks.sqlite"));
@@ -223,34 +219,8 @@ function writeTaskIndex(
   };
 
   try {
-    // fixture 在 Host 启动前落盘；字段与 TaskIndexRepo 当前 schema 保持一致，Host 随后会
-    // 幂等创建其余索引和分组表。这里不借 sessions-index baseline 生成 membership。
-    database.exec(`
-      CREATE TABLE IF NOT EXISTS tasks (
-        workspace_key TEXT NOT NULL,
-        workspace_path TEXT NOT NULL,
-        workspace_identity TEXT,
-        task_id TEXT NOT NULL,
-        title TEXT NOT NULL DEFAULT '',
-        task_status TEXT,
-        provider TEXT,
-        mode TEXT NOT NULL DEFAULT 'build',
-        model TEXT,
-        migration_source TEXT,
-        forked_from_task_id TEXT,
-        cron_automation_id TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        unread_at INTEGER,
-        pinned INTEGER NOT NULL DEFAULT 0,
-        archived INTEGER NOT NULL DEFAULT 0,
-        deleted INTEGER NOT NULL DEFAULT 0,
-        title_overridden INTEGER NOT NULL DEFAULT 0,
-        searchable_text TEXT NOT NULL DEFAULT '',
-        meta_json TEXT NOT NULL DEFAULT '{}',
-        PRIMARY KEY (workspace_key, task_id)
-      );
-    `);
+    // 使用正式完整基线，避免夹具写入局部结构后被 Host 拒绝读取。
+    await prepareTasksDatabase(database);
     database
       .prepare(
         `INSERT INTO tasks (

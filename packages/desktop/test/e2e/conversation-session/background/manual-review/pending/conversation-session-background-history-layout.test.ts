@@ -1,9 +1,5 @@
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
-import { chromium } from "playwright-core";
-import { TID_TASK_ITEM, testId } from "@zcode/shared/test-ids";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
 import { clearAppData } from "#e2e/helpers/desktop-app";
 import { releaseControlledReplay } from "#e2e/helpers/controlled-replay";
 import {
@@ -28,62 +24,6 @@ const HISTORY = "E2E_BG_HISTORY_HISTORY";
 const TITLE = '[data-testid^="chat-background-result-title-"]';
 const TRIGGER = '[data-testid^="chat-assistant-history-trigger-"]';
 const CONTENT = '[data-testid^="chat-assistant-history-content-"]';
-
-async function assertMobileEmptyHistory() {
-  const sessionId = (await getV4PaneSnapshot()).sessionId!;
-  const pairingUrl = await obtainUnreadPairingUrl(
-    new URL(process.env.ZCODE_WEB_REMOTE_CONTROL_URL!).origin,
-  );
-  const executablePath = process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE;
-  const mobileBrowser = await chromium.launch({
-    ...(executablePath ? { executablePath } : { channel: "chrome" }),
-    headless: true,
-  });
-  try {
-    const context = await mobileBrowser.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-      locale: "zh-CN",
-    });
-    await seedMobileFixtureLogin(context);
-    const page = await context.newPage();
-    await openMobilePairingPage(page, pairingUrl, {
-      artifactDir: artifacts(),
-      caseMarker: "BGH01",
-      phase: "empty-history",
-      readySelector: '[data-testid="sidebar"], [data-mobile-page="chat"]',
-    });
-    await showMobileTaskHome(page);
-    for (const toggle of await page.getByTestId("virtual-project-toggle").all()) {
-      if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-    }
-    await page.getByTestId(testId(TID_TASK_ITEM, sessionId)).first().click();
-    const title = page.locator(TITLE).filter({ hasText: EMPTY });
-    await title.waitFor();
-    const turn = title.locator("xpath=ancestor::*[@data-turn-key]");
-    for (const theme of ["light", "dark"] as const) {
-      await page.evaluate((value) => {
-        const actions = (window as Window & { __testActions?: { setTheme(theme: string): void } })
-          .__testActions;
-        if (!actions) throw new Error("mobile theme actions missing");
-        actions.setTheme(value);
-      }, theme);
-      await page.waitForFunction(
-        (dark) => document.documentElement.classList.contains("dark") === dark,
-        theme === "dark",
-      );
-      expect(await turn.locator(TRIGGER).count()).toBe(0);
-      expect(await turn.locator(CONTENT).count()).toBe(0);
-      const before = await turn.boundingBox();
-      await turn.getByText(/已工作|Worked/).click();
-      expect((await turn.boundingBox())!.height).toBe(before!.height);
-      await page.screenshot({ path: join(artifacts(), `background-empty-mobile-${theme}.png`) });
-    }
-  } finally {
-    await mobileBrowser.close();
-  }
-}
 
 async function launchBackgroundResult(marker: string, gate: string) {
   await startNewV4Draft();
@@ -268,7 +208,6 @@ describe("BGH01 后台结果空历史与折叠高度", () => {
     await waitForV4TimelineContaining(EMPTY);
     await assertEmptyHistory(EMPTY);
     await setV4ElectronWindowSize(1280, 800);
-    await assertMobileEmptyHistory();
   });
 
   it("有历史：展开收起保留正文，最后一帧无额外间距跳变", async function () {

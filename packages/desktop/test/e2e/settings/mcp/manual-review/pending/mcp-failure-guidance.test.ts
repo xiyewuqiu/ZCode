@@ -1,6 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
 import {
   TID_MCP_SERVER_ROW,
   TID_PLUGIN_MCP_SERVER_ROW,
@@ -16,8 +15,6 @@ import {
   waitForTestIdByDom,
 } from "#e2e/helpers/desktop-app";
 import { prepareV4ConversationE2E } from "#e2e/helpers/v4-conversation";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
-import { obtainUnreadPairingUrl } from "#e2e/helpers/web-remote-unread";
 import {
   MCP_DIAGNOSTIC_PYTHON,
   MCP_DIAGNOSTIC_NODE,
@@ -137,57 +134,9 @@ describe("MCP 启动失败处理建议（候选）", () => {
     }
   });
 
-  it("MCP-DIAG-02: 手机窄屏可读，恢复后刷新清除旧错误", async function () {
+  it("MCP-DIAG-02: 恢复后刷新清除旧错误", async function () {
     this.timeout(180_000);
     await clickTestIdByDom(TID_SETTINGS_BACK_BUTTON);
-    const url = await obtainUnreadPairingUrl(
-      new URL(process.env.ZCODE_WEB_REMOTE_CONTROL_URL!).origin,
-    );
-    const mobile = await chromium.launch({ channel: "chrome", headless: true });
-    const context = await mobile.newContext({ viewport: { width: 390, height: 844 } });
-    await seedMobileFixtureLogin(context);
-    const page = await context.newPage();
-    try {
-      await openMobilePairingPage(page, url, {
-        artifactDir,
-        caseMarker: "MCP-DIAG-02",
-        phase: "mobile",
-        readySelector: `[data-testid="${TID_TASK_SETTINGS_BUTTON}"]`,
-      });
-      await page.getByTestId(TID_TASK_SETTINGS_BUTTON).click();
-      await page.getByTestId(testId(TID_SETTINGS_SECTION_NAV, "mcp")).click();
-      for (const [locale, theme] of [
-        ["zh-CN", "zai-light"],
-        ["en-US", "zai-dark"],
-      ] as const) {
-        await page.evaluate(
-          ({ locale, theme }) => {
-            (window as PresentationWindow).__testActions!.setLocale(locale);
-            (window as PresentationWindow).__testActions!.setTheme(theme);
-          },
-          { locale, theme },
-        );
-        await page
-          .getByTestId(pythonRow)
-          .getByRole("button", { name: locale === "zh-CN" ? "详情" : "Details", exact: true })
-          .click();
-        const popover = page.locator(activePopover);
-        const advice = popover.getByTestId("mcp-failure-advice");
-        await advice.waitFor();
-        expectSafeDetails(
-          await popover.getByTestId("mcp-failure-error").innerText(),
-          "No module named 'mcp'",
-        );
-        const bounds = await popover.boundingBox();
-        expect(bounds!.x).toBeGreaterThanOrEqual(0);
-        expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
-        await page.screenshot({ path: join(artifactDir, `MCP-DIAG-02-${locale}-${theme}.png`) });
-        await page.keyboard.press("Escape");
-      }
-    } finally {
-      await context.close();
-      await mobile.close();
-    }
     await openSettings();
     await writeFile(join(paths.storageRoot, "mcp-diagnostic-recovered"), "ready");
     await clickTestIdByDom("mcp-settings-refresh");

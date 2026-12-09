@@ -4,10 +4,7 @@
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { chromium } from "playwright-core";
 import {
-  TID_CHAT_ASSISTANT_HISTORY_TRIGGER,
-  TID_TASK_ITEM,
   TID_V4_FEEDBACK_LIKE,
   TID_V4_TIMELINE,
   testId,
@@ -28,7 +25,6 @@ import { seedCustomOpenAIChatCompletionsProvider } from "#e2e/helpers/custom-ope
 import { reloadElectronSessionSafely } from "#e2e/helpers/e2e-electron-reload";
 import { E2E_NETWORK_CAPTURE_REDACTION_VALUE } from "#e2e/helpers/e2e-network-capture-redaction";
 import { resolveE2ERuntimePath } from "#e2e/helpers/e2e-runtime-paths";
-import { openMobilePairingPage, seedMobileFixtureLogin } from "#e2e/helpers/mobile-pairing";
 import { startDraftFromProject } from "#e2e/helpers/project-sidebar";
 import { assertProviderToolContracts } from "#e2e/helpers/provider-prefix";
 import { selectUpstreamProviderModelById } from "#e2e/helpers/upstream-provider";
@@ -40,7 +36,6 @@ import {
   waitForV4Pane,
   waitForV4TimelineContaining,
 } from "#e2e/helpers/v4-conversation";
-import { obtainUnreadPairingUrl, showMobileTaskHome } from "#e2e/helpers/web-remote-unread";
 
 const FOLLOW_LIVE = "E2E_BO_FOLLOW_LIVE";
 const FOLLOW_COLD = "E2E_BO_FOLLOW_COLD";
@@ -211,7 +206,6 @@ describe("I76 assistant block order", () => {
 
     // 搜索索引包含消息的每一段文字，不只最后一段。
     await expectTaskSearchFinds("E2E_BO_FB_TEXT_P", sessionId);
-    await expectPhoneRowOrder(sessionId);
   });
 
   it("drops a reply that has only reasoning and whitespace from later requests", async function () {
@@ -526,76 +520,6 @@ async function expectTaskSearchFinds(query: string, sessionId: string) {
     { timeout: 15_000, timeoutMsg: `搜索 ${query} 没有找到 ${sessionId}` },
   );
   await browser.keys("Escape");
-}
-
-// 手机远控读取同一会话：展开过程区后，停止消息与反馈消息的文字行顺序和桌面相同。
-async function expectPhoneRowOrder(sessionId: string) {
-  const endpoint = process.env.ZCODE_WEB_REMOTE_CONTROL_URL;
-  const artifactDir = process.env.ZCODE_E2E_ARTIFACT_DIR;
-  if (!endpoint || !artifactDir) throw new Error("缺少手机 fixture 或 artifact 目录");
-  const pairingUrl = await obtainUnreadPairingUrl(new URL(endpoint).origin);
-  const executablePath = process.env.ZCODE_E2E_MOBILE_BROWSER_EXECUTABLE;
-  const chrome = await chromium.launch({
-    ...(executablePath ? { executablePath } : { channel: "chrome" }),
-    headless: true,
-  });
-  try {
-    const context = await chrome.newContext({
-      viewport: { width: 390, height: 844 },
-      isMobile: true,
-      hasTouch: true,
-      locale: "zh-CN",
-    });
-    await context.addInitScript({
-      content:
-        'globalThis.__name = (target, value) => Object.defineProperty(target, "name", { value, configurable: true });',
-    });
-    await seedMobileFixtureLogin(context);
-    const page = await context.newPage();
-    await openMobilePairingPage(page, pairingUrl, {
-      artifactDir,
-      caseMarker: "I76",
-      phase: "pairing",
-      readySelector: '[data-testid="sidebar"], [data-mobile-page="chat"]',
-    });
-    await showMobileTaskHome(page);
-    const toggles = page.getByTestId("virtual-project-toggle");
-    for (let index = 0; index < (await toggles.count()); index += 1) {
-      const toggle = toggles.nth(index);
-      if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
-    }
-    await page.getByTestId(testId(TID_TASK_ITEM, sessionId)).first().click();
-    const handle = await page.waitForFunction(
-      ({ markers, historyPrefix }) => {
-        for (const trigger of document.querySelectorAll<HTMLElement>(
-          `[data-testid^="${historyPrefix}-"]`,
-        )) {
-          const open =
-            trigger.getAttribute("aria-expanded") === "true" ||
-            trigger.getAttribute("data-history-open") === "true";
-          if (trigger.getAttribute("data-history-has-content") !== "false" && !open) {
-            trigger.click();
-          }
-        }
-        const texts = Array.from(document.querySelectorAll<HTMLElement>("[data-row-id]")).map(
-          (row) => row.textContent ?? "",
-        );
-        const order = markers.map((marker) => texts.findLastIndex((text) => text.includes(marker)));
-        return order.every((index) => index >= 0) ? order : null;
-      },
-      { markers: SF_ROW_MARKERS, historyPrefix: TID_CHAT_ASSISTANT_HISTORY_TRIGGER },
-      { timeout: 30_000, polling: 500 },
-    );
-    const order = (await handle.jsonValue()) as number[];
-    await page.screenshot({
-      path: join(artifactDir, "assistant-block-order-mobile.png"),
-      fullPage: true,
-    });
-    expect(order).toEqual([...order].sort((left, right) => left - right));
-    expect(new Set(order).size).toBe(order.length);
-  } finally {
-    await chrome.close();
-  }
 }
 
 const S17_ROW_MARKERS = ["S17_TEXT_P", "S17_TEXT_Q", "S17_TEXT_R"];

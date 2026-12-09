@@ -20,7 +20,6 @@ import {
   openFirstBrowserTab,
   readBrowserTabIds,
 } from "#e2e/helpers/browser-side-pane";
-import { buildTerminalProbeCommand } from "#e2e/helpers/web-remote-terminal-probe";
 
 type CloseHandler = (...args: unknown[]) => Promise<unknown>;
 declare global {
@@ -61,7 +60,9 @@ async function runTerminalProbe(label: string): Promise<string> {
     if (!input) throw new Error("Side pane terminal input missing");
     input.focus();
   });
-  await browser.keys(buildTerminalProbeCommand(label, "local").split(""));
+  await browser.keys(
+    `node -e "console.log(['E2E','MRO04','${label}'].join('_'))"`.split(""),
+  );
   await browser.waitUntil(async () => (await terminalText()).includes(`MRO04_${label}`));
   await browser.keys("Enter");
   await browser.waitUntil(async () => (await terminalText()).includes(`E2E_MRO04_${label}`), {
