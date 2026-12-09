@@ -727,6 +727,10 @@ export default {
     "!node_modules/react-dom/**",
   ],
   asarUnpack: [
+    // Host 的存储 Worker 由 worker_threads 从 asar 内路径加载；Electron 44 上该路径会
+    // 让 Worker 一帧不发就退出（启动停在数据库阶段）。解包后 Worker 与它的 chunk 走真实
+    // 文件路径，行为与直接运行 tsup 产物一致。
+    "out/host/**",
     // Context Engine 的 WASM 语法文件必须保持真实文件路径，Emscripten 加载器不能从 asar 内读取。
     "node_modules/@vscode/tree-sitter-wasm/wasm/*.wasm",
     "node_modules/web-tree-sitter/**/*.wasm",

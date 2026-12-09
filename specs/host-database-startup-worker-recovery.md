@@ -1,5 +1,11 @@
 # Host database startup: silent worker recovery
 
+## 根因
+
+真机运行时把安装目录的 `resources/app.asar` 解包成 `resources/app` 目录后用同一份产物启动，`tasks-index` 准备阶段通过（失败点前移到与本次无关的 session storage）；把同一份 `out/host` 放回 asar 内启动则回到 `transport_closed`。因此根因是 **Electron 44 从 asar 内路径加载 ESM Worker** 这条路径：Worker 一帧不发就退出，宿主只看到 `transport_closed`。同一份产物在纯 Node、Electron-Node、`utilityProcess`（父脚本在普通目录）下都正常，只有"父模块也在 asar 内"这一组合失败。
+
+修复分两层：打包侧把 `out/host/**` 加入 `asarUnpack`，让 Worker 与它的 chunk 走真实文件路径，从根上不再依赖 asar 内 ESM Worker 加载；运行时侧保留下面的宿主兜底，作为同类失败的第二道防线。
+
 ## 背景
 
 v4.2.0 覆盖安装后，桌面端启动停在数据库准备阶段：host 的 `tasks-index` 准备 Worker 一帧都没有发出就退出，宿主只收到 `transport_closed`，启动状态永远到不了 `ready`。v4.1.2 同一台机器正常。
@@ -9,8 +15,8 @@ v4.2.0 覆盖安装后，桌面端启动停在数据库准备阶段：host 的 `
 ## 产品规则
 
 - Worker 仍是默认执行者；宿主在有帧返回时保持原有校验与上报语义。
-- Worker 零帧退出（既无 progress/done/failed，也无 error 事件）时，宿主在主线程内联执行同一份准备逻辑一次，把启动推进到 `ready` 或抛出带真实错误码的失败。
-- 只有零帧退出触发兜底。消息校验失败、显式 `failed` 帧、取消（abort）和 `startup_status_timeout` 不触发，避免掩盖协议破损或用户取消。
+- Worker 未给出可信结论（零帧退出、帧形状破损、`error` 事件、首帧超时）时，宿主在主线程内联执行同一份准备逻辑一次，把启动推进到 `ready` 或抛出带真实错误码的失败。
+- 取消（abort）与显式 `failed` 帧不触发兜底：前者要尊重取消语义，后者是真实数据/迁移错误，重跑无意义。
 - 每次兜底都要在 host 日志记录 Worker 退出码与 stderr 尾部（截断到 2 KB），不允许再出现"只有 transport_closed、没有原因"的日志。
 - 准备逻辑必须幂等：迁移账本、`markTasksStoragePrepared`、索引维护均以库内状态为准，重跑不产生第二套事实。
 
