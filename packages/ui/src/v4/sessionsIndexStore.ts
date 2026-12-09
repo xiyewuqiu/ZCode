@@ -11,7 +11,7 @@ import {
   type TopicFrameDeliveryKind,
 } from "@zcode/shared/zcode-protocol-v4";
 import { isZCodeFileLockTimeoutError } from "@zcode/shared";
-import { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "@zcode/services";
+import { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "@zcode/shared";
 import { logger } from "@/logger.js";
 import type { SessionsIndexTransport } from "@/v4/agentSessionsIndexTransport.js";
 

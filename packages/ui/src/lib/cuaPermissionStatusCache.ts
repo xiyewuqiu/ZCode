@@ -20,12 +20,8 @@
  *   与本缓存无关，也不会由 Renderer 自动触发权限副作用。
  * 因此缓存最坏的后果是首屏多显示一瞬正确性未知的状态，随即被下一次事件驱动的查询覆盖。
  */
-import {
-  isCuaPermissionStatusAvailable,
-  type CuaPermissionState,
-  type CuaPermissionStatus,
-  type CuaPermissionStatusResult,
-} from "@zcode/services";
+import { isCuaPermissionStatusAvailable } from "@zcode/services";
+import { type CuaPermissionState, type CuaPermissionStatus, type CuaPermissionStatusResult } from "@zcode/services";
 
 interface StorageLike {
   getItem(key: string): string | null;

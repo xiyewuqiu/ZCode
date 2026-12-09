@@ -23,11 +23,8 @@ import type {
   ZCodeMcpServerStatusSnapshot,
   ZCodePluginInfo,
 } from "@zcode/shared";
-import {
-  isZCodeAgentMcpStatusModeUnsupportedError,
-  type IServiceAccessor,
-  type IMcpSyncService,
-} from "@zcode/services";
+import { isZCodeAgentMcpStatusModeUnsupportedError } from "@zcode/services";
+import { type IServiceAccessor, type IMcpSyncService } from "@zcode/services";
 import { Button } from "@/components/ui/button.js";
 import { toast } from "@/components/ui/toast.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";

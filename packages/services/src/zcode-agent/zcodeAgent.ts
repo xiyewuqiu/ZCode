@@ -26,6 +26,10 @@ import type {
 import type { RemoteConversationTelemetryEvent } from "@zcode/shared/conversation-telemetry";
 import type { Event, IDisposable } from "@zcode/rpc";
 import { ServiceChannels } from "@zcode/shared";
+// 稳定错误码定义在共享层：Renderer 也要用它判断可重试性，若 UI 从 services 顶层取，
+// 会把 services 的 Node-only 依赖拖进 renderer bundle（白屏）。
+import { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "@zcode/shared";
+export { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE };
 import type { AppUsageRange, AppUsageSnapshot, ZCodeTaskTokenUsageResult } from "@zcode/shared";
 import type { DynamicWorkflowMode } from "@zcode/shared";
 import type { ZCodeAutomation, ZCodeAutomationRun } from "@zcode/shared";
@@ -245,7 +249,6 @@ export interface ZCodeAgentWorkspaceRuntimeIdentity {
   workspaceKey: string;
 }
 
-export const ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE = "ZCODE_AGENT_RUNTIME_UNAVAILABLE";
 
 export type ZCodeAgentRuntimePolicy = "start-if-needed" | "existing-only";
 

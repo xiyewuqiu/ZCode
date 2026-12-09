@@ -14,7 +14,8 @@ import {
   isRemoteWorkspaceIdentity,
   ZCODE_CUA_OFFICIAL_PLUGIN_ID,
 } from "@zcode/shared";
-import { isCuaPermissionStatusAvailable, type CuaPermissionRestartOptions } from "@zcode/services";
+import { isCuaPermissionStatusAvailable } from "@zcode/services";
+import { type CuaPermissionRestartOptions } from "@zcode/services";
 import { Button } from "@/components/ui/button.js";
 import { toast } from "@/components/ui/toast.js";
 import { Switch } from "@/components/ui/switch.js";

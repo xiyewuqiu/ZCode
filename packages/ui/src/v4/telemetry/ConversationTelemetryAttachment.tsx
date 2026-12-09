@@ -1,7 +1,8 @@
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import type { ConversationTelemetryInput } from "@zcode/shared/zcode-protocol-v4";
 import { resolveWorkspaceTelemetryDetail, type IPlatformService } from "@zcode/shared";
-import { createConversationTelemetryService, type IServiceAccessor } from "@zcode/services";
+import { createConversationTelemetryService } from "@zcode/services";
+import { type IServiceAccessor } from "@zcode/services";
 import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { ConversationTelemetrySupervisor } from "@/v4/telemetry/conversationTelemetrySupervisor.js";
 

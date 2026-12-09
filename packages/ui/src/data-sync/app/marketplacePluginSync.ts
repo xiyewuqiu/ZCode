@@ -10,12 +10,8 @@ import {
   type RemoteTarget,
   type ZCodePluginsInstallResult,
 } from "@zcode/shared";
-import {
-  withPluginTelemetry,
-  type IDataSyncCategoryService,
-  type IPluginManagementService,
-  type IServiceAccessor,
-} from "@zcode/services";
+import { withPluginTelemetry } from "@zcode/services";
+import { type IDataSyncCategoryService, type IPluginManagementService, type IServiceAccessor } from "@zcode/services";
 import { reportAppTelemetryEvent } from "@/lib/appTelemetry.js";
 import { logger } from "@/logger.js";
 import {

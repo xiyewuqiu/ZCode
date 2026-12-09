@@ -1,5 +1,6 @@
 export { cloudContentPayloadSchema, contentBundleSchema } from "./cloudContent.js";
 export * from "./networkCapture.js";
+export * from "./agent-crash-diagnostic/agent-runtime-error.js";
 export type {
   CloudContentPayload,
   CloudContentBundle,

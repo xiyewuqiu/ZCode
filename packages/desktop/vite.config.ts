@@ -205,18 +205,51 @@ export default defineConfig(({ command, mode }) => {
     root: "src/renderer",
     plugins,
     resolve: {
-      alias: {
+      alias: [
+        // 精确匹配必须排在 "@" 前缀别名之前。
+        // Renderer 只能拿 services 的纯值与纯函数：顶层入口会把凭据、task-index、
+        // child_process、AsyncLocalStorage 等 Node 实现整链打进浏览器包，模块加载即抛错，
+        // 整棵 React 树挂载前崩掉（白屏）。
+        {
+          find: /^@zcode\/services$/,
+          replacement: resolve(__dirname, "src/renderer/src/shims/services-browser.ts"),
+        },
+        {
+          find: /^@zcode\/services\/browser$/,
+          replacement: resolve(__dirname, "../services/src/browser.ts"),
+        },
+        // `@zcode/shared/node` 只允许 Host/Main/CLI 使用（node:fs / AsyncLocalStorage）。
+        {
+          find: /^@zcode\/shared\/node$/,
+          replacement: resolve(__dirname, "src/renderer/src/shims/shared-node.ts"),
+        },
+        // 凭据加解密模块内部直接 import `../node/privateFilePersistence.js`。
+        {
+          find: /^@zcode\/shared\/credential-security$/,
+          replacement: resolve(__dirname, "src/renderer/src/shims/credential-security.ts"),
+        },
+        // Emscripten glue（web-tree-sitter 加载器）会调用 createRequire；Vite 默认 stub 无该导出。
+        {
+          find: /^node:module$/,
+          replacement: resolve(__dirname, "src/renderer/src/shims/node-module.ts"),
+        },
         // 修复 UI 组件库中的 @ 别名解析失败。
         // 问题原因：desktop 会直接打包 packages/ui 的源码，但当前 Vite 配置不知道 @ 应该指向 packages/ui/src，
         // 导致 spinner、alert 等组件里的内部导入在构建时全部失效。
         // 这里在消费端补齐别名，比逐个改组件导入更稳，也能和 web 端保持一致。
-        "@": resolve(__dirname, "../ui/src"),
-        ...desktopRendererDependencyAliases,
+        { find: "@", replacement: resolve(__dirname, "../ui/src") },
+        ...Object.entries(desktopRendererDependencyAliases).map(([find, replacement]) => ({
+          find,
+          replacement,
+        })),
         // Recharts 通过 d3-shape 读取 d3-path 的 Path 导出；hoisted node_modules
         // 里可能残留 d3-shape/node_modules/d3-path@1.x，Vite 预构建会优先命中旧包并报 Missing export。
         // 这里把 d3-path 固定到根部 3.x 入口，确保桌面端依赖优化和运行时解析一致。
-        "d3-path": resolve(__dirname, "../../node_modules/d3-path/src/index.js"),
-      },
+        {
+          find: "d3-path",
+          replacement: resolve(__dirname, "../../node_modules/d3-path/src/index.js"),
+        },
+      ],
       dedupe: ["react", "react-dom", "lucide-react"],
     },
     server: { port: 5174, strictPort: true },
