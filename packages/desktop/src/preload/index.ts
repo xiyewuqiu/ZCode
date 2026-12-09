@@ -68,7 +68,6 @@ import type {
   RemoteSessionReconnectedEvent,
   ZCodeStdioTapDevState,
   LoadCliMcpFromUserDirectoryRequest,
-  MigrateLegacyCommonMcpRequest,
   SaveCliMcpToUserDirectoryRequest,
   SaveFileRequest,
   SaveFileResult,
@@ -246,8 +245,6 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.invoke(PlatformChannels.LoadMcpFromUserDirectory, payload ?? {}),
   saveMcpToUserDirectory: (payload: SaveCliMcpToUserDirectoryRequest) =>
     ipcRenderer.invoke(PlatformChannels.SaveMcpToUserDirectory, payload),
-  migrateLegacyCommonMcp: (payload?: MigrateLegacyCommonMcpRequest) =>
-    ipcRenderer.invoke(PlatformChannels.MigrateLegacyCommonMcp, payload ?? {}),
   /** renderer 日志通过 IPC 传到 main 进程统一存储 */
   log: (level: "info" | "warn" | "error", args: unknown[]) =>
     ipcRenderer.send(PlatformChannels.Log, { level, args }),

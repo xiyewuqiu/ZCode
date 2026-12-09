@@ -34,13 +34,6 @@ export function createWebPlatform(): IPlatformService {
         success: false,
         error: "MCP native directory management is unavailable in standalone web mode",
       }),
-    migrateLegacyCommonMcp: () =>
-      Promise.resolve({
-        servers: {},
-        totalCount: 0,
-        importedCount: 0,
-        skippedCount: 0,
-      }),
     openExternal: (url) => {
       window.open(url, "_blank", "noopener,noreferrer");
     },
