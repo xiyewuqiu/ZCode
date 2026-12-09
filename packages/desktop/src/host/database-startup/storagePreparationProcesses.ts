@@ -47,10 +47,11 @@ export async function prepareHostStorage(
     await runHostStorageWorker(path, report, signal);
     return;
   } catch (error) {
-    if (!isSilentWorkerExit(error)) throw error;
+    // 用户取消不重试；只有 worker 没给出可信结论时才由宿主接管，显式 failed 帧照原样上报。
+    if (signal.aborted || !isUnverifiedWorkerFailure(error)) throw error;
     // host 进程的 console 已由 index.ts 接入 host 日志中继，失败原因必须留下可诊断线索。
     console.warn(
-      "[tasks-storage] storage worker exited without any frame, preparing task storage in host",
+      "[tasks-storage] storage worker produced no trusted verdict, preparing task storage in host",
       {
         exitCode: readWorkerField(error, "workerExitCode"),
         stderr: readWorkerField(error, "workerStderr"),
@@ -60,11 +61,15 @@ export async function prepareHostStorage(
   await prepareTasksStorage({ path }, (phase, migration) => report(phase, migration));
 }
 
-function isSilentWorkerExit(error: unknown): boolean {
+function markWorkerUnverified(error: unknown): void {
+  if (error && typeof error === "object") Object.assign(error, { workerUnverified: true });
+}
+
+function isUnverifiedWorkerFailure(error: unknown): boolean {
   return (
     Boolean(error) &&
     typeof error === "object" &&
-    (error as { silentWorkerExit?: unknown }).silentWorkerExit === true
+    (error as { workerUnverified?: unknown }).workerUnverified === true
   );
 }
 
@@ -92,6 +97,7 @@ function runHostStorageWorker(
     });
     const firstStateTimer = setTimeout(() => {
       failure = statusError("startup_status_timeout");
+      markWorkerUnverified(failure);
       void worker.terminate();
     }, 30_000);
     const abort = () => {
@@ -102,7 +108,9 @@ function runHostStorageWorker(
     worker.on("message", (raw: unknown) => {
       const result = workerMessageSchema.safeParse(raw);
       if (!result.success) {
+        // 帧形状破损时宿主拿不到可信结论，标记后走宿主内联重跑。
         failure = statusError("transport_closed");
+        markWorkerUnverified(failure);
         void worker.terminate();
         return;
       }
@@ -115,6 +123,7 @@ function runHostStorageWorker(
     });
     worker.once("error", (error) => {
       failure = error;
+      markWorkerUnverified(error);
     });
     worker.once("exit", (code) => {
       clearTimeout(firstStateTimer);
@@ -125,8 +134,8 @@ function runHostStorageWorker(
       }
       const reason: unknown = failure ?? statusError("transport_closed");
       if (reason && typeof reason === "object") {
-        // 首帧都没到的静默退出在宿主侧表示"执行者结果不可信"，标记后走内联兜底。
-        if (!failure && !firstState) Object.assign(reason, { silentWorkerExit: true });
+        // 一帧都没有的静默退出同样表示"执行者结果不可信"。
+        if (!failure && !firstState) markWorkerUnverified(reason);
         const stderr = stderrTail.trim();
         Object.assign(reason, {
           workerExitCode: code,
