@@ -40,28 +40,17 @@ import {
 } from "./subagentStorage.js";
 import type { ISubagentsService } from "./subagents.js";
 import { atomicWriteText } from "#src/fs/atomicFileUtils.js";
-import {
-  migrateUserSubagentMarkdown,
-  migrateSubagentStateFile,
-  scanOfficialPluginCacheRoots,
-} from "@zcode/shared/node";
-import { createServiceLogger } from "#src/logger/serviceLogger.js";
+import { scanOfficialPluginCacheRoots } from "@zcode/shared/node";
 
 import { createSubagentRuntimeConfigCache } from "./subagentRuntimeConfig.js";
 
-const subagentLogger = createServiceLogger("subagents");
-
 interface AgentsStateFile {
-  /** 内置模型默认值修订标记；缺失时由存储迁移清空一次内置覆盖。 */
   builtInModelDefaultsRevision?: number;
   builtInModelSelectionOverrides: BuiltInSubagentModelSelectionOverrides;
   /** 选了「跟随主模型」的内置 agent；与 builtInModelSelectionOverrides 互斥。 */
   builtInModelInheritParent: BuiltInSubagentName[];
   pluginAgentModelSelectionOverrides: PluginSubagentModelSelectionOverrides;
   disabledAgentIds: string[];
-  // 仅供旧版本回滚保留；新版存在选择字段后，禁止再从这两个字段恢复覆盖。
-  builtInModelOverrides?: unknown;
-  builtInThoughtLevelOverrides?: unknown;
 }
 
 interface InstalledPluginsStateFile {
@@ -178,15 +167,12 @@ async function readAgentStateFile(options?: SubagentsServiceOptions): Promise<Ag
 }
 
 async function readAgentStateAtPath(stateFile: string): Promise<AgentsStateFile> {
-  await migrateSubagentStateFile(stateFile);
   try {
     const raw = await readFile(stateFile, "utf-8");
     const parsed = JSON.parse(raw) as {
       builtInModelSelectionOverrides?: unknown;
       builtInModelInheritParent?: unknown;
       pluginAgentModelSelectionOverrides?: unknown;
-      builtInModelOverrides?: unknown;
-      builtInThoughtLevelOverrides?: unknown;
       disabledAgentIds?: unknown;
     };
     const selections = normalizeBuiltInSelectionOverrides(parsed.builtInModelSelectionOverrides);
@@ -620,12 +606,6 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
     },
     async prepareRuntimeState(workspace?: { workspacePath: string; workspaceIdentity?: string }) {
       return enqueue(async () => {
-        const markdownMigration = await migrateUserSubagentMarkdown(
-          await resolveUserSubagentRoot(storageOptions),
-        );
-        for (const failure of markdownMigration.failures)
-          subagentLogger.warn(undefined, "用户 Subagent Markdown 迁移失败，保留原文件", failure);
-        // state 的迁移由缓存读取入口统一执行，IO 失败同样发布回退，不能提前阻断 CLI 启动。
         await runtimeConfig.prepare(workspace);
       });
     },
@@ -639,17 +619,6 @@ export function createSubagentsService(options?: SubagentsServiceOptions): ISuba
       const capability = resolveCapabilities(options);
       const mode = params.mode ?? "allRuntimeScopes";
       const diagnostics: AgentDiagnostic[] = [];
-      if (capability.userScopeAvailable) {
-        const migration = await migrateUserSubagentMarkdown(
-          await resolveUserSubagentRoot(storageOptions),
-        );
-        for (const failure of migration.failures)
-          diagnostics.push({
-            code: "agent_read_failed",
-            message: "Subagent Markdown migration failed; original file preserved",
-            path: failure.path,
-          });
-      }
       const state = await readAgentStateFile(storageOptions);
       const builtInAgents = createBuiltInAgents(
         state.builtInModelSelectionOverrides,

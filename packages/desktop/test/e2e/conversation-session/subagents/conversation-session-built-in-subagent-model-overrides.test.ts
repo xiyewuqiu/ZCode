@@ -103,23 +103,9 @@ describe("Subagent 模型与 reasoning effort 覆盖 E2E", () => {
       providerId: UPSTREAM_PROVIDER_ID,
       reasoningLevel: PARENT_EFFORT,
     });
-    // Todo 88：冷启动前模拟真实旧存储，不能只测 UI 已写好的新版结构。
+    // 确认结构化内置子智能体覆盖在冷启动前后保持一致。
     const state = await readAgentsState();
-    const { builtInModelSelectionOverrides: _newSelections, ...rest } = state;
-    await writeFile(
-      join(resolveE2EStorageRoot(), "v2", "agents-state.json"),
-      JSON.stringify({
-        ...rest,
-        builtInModelOverrides: {
-          "general-purpose": OVERRIDE_MODEL_VALUE,
-          Explore: OVERRIDE_MODEL_VALUE,
-        },
-        builtInThoughtLevelOverrides: {
-          "general-purpose": GENERAL_EFFORT,
-          Explore: EXPLORE_EFFORT,
-        },
-      }),
-    );
+    expect(state.builtInModelSelectionOverrides).toBeTruthy();
     const customProfile = await readFile(CUSTOM_AGENT_PATH, "utf8");
     expect(customProfile).not.toContain("modelSelection:");
     await restartIntoWorkspacePreservingProfile();

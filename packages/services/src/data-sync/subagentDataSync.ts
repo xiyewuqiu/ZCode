@@ -16,14 +16,12 @@ import {
   type ModelSelection,
   type SubagentDataSyncPayload,
 } from "@zcode/shared";
-import { migrateSubagentStateFile, migrateUserSubagentMarkdown } from "@zcode/shared/node";
 import {
   pathExists,
   readJsonObjectFileForUpdate,
   updateJsonObjectFile,
   writeFileAtomically,
 } from "#src/fs/atomicFileUtils.js";
-import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import { checkRemoteSyncDirectoriesWriteAccess } from "#src/remote-sync/remoteSyncWriteAccess.js";
 import { parseSubagentMarkdown } from "#src/subagents/subagentMarkdown.js";
 import { normalizeSubagentModelSelection } from "#src/subagents/subagentModelSelection.js";
@@ -39,8 +37,6 @@ import {
 import type { IDataSyncCategoryService } from "./contract.js";
 import { errorMessage, stableStringify } from "./syncUtils.js";
 
-const logger = createServiceLogger("subagent-data-sync");
-
 const AGENT_FILE_NAME = /^[^/\\]+\.(md|markdown)$/iu;
 
 const BUILT_IN_AGENT_NAMES: readonly BuiltInSubagentName[] = ["general-purpose", "Explore"];
@@ -51,7 +47,6 @@ interface ResolvedUserSubagent {
   description: string;
   filePath: string;
   dependencies?: DataSyncItemDependencies;
-  /** 迁移之后的文件字节。 */
   content: Buffer;
 }
 
@@ -145,20 +140,12 @@ function toModelOverrideSummary(override: ResolvedBuiltInOverride): DataSyncMode
   };
 }
 
-/**
- * 本端用户子智能体，按 name 转小写对齐。根目录按本端 config.json 的 storage.dir 解析，两端可以不同。
- * 先完成本端 markdown 迁移再读字节：迁移只改写旧 Provider 身份，未迁移的一端与已迁移的一端
- * 内容实际相同，不先迁移就会被误判为「内容不同」。同名时保留排序中的第一个文件。
- */
+/** 本端用户子智能体，按 name 转小写对齐；同名时保留排序中的第一个文件。 */
 async function resolveUserSubagents(): Promise<{
   root: string;
   agents: Map<string, ResolvedUserSubagent>;
 }> {
   const root = await resolveUserSubagentRoot();
-  const migration = await migrateUserSubagentMarkdown(root);
-  for (const failure of migration.failures) {
-    logger.warn(undefined, "用户 Subagent Markdown 迁移失败，按原文件计算", failure);
-  }
   const agents = new Map<string, ResolvedUserSubagent>();
   for (const filePath of await collectAgentMarkdownPaths(root)) {
     const content = await readFile(filePath);
@@ -191,7 +178,6 @@ async function readSubagentState(): Promise<{
 }> {
   const stateFile = await resolveSubagentStateFile();
   try {
-    await migrateSubagentStateFile(stateFile);
     const parsed = JSON.parse(await readFile(stateFile, "utf-8")) as {
       disabledAgentIds?: unknown;
       builtInModelSelectionOverrides?: unknown;
@@ -392,7 +378,6 @@ async function applyCreatedEnabledState(
   if (entries.length === 0) return;
   const stateFile = await resolveSubagentStateFile();
   try {
-    await migrateSubagentStateFile(stateFile);
     await updateJsonObjectFile(stateFile, (state) => {
       const disabledIds = new Set(
         Array.isArray(state.disabledAgentIds)
@@ -504,7 +489,6 @@ async function importBuiltInModelOverrides(
   if (candidates.length > 0) {
     const stateFile = await resolveSubagentStateFile();
     try {
-      await migrateSubagentStateFile(stateFile);
       // 修复：原来核对写在 updateJsonObjectFile 的回调里，而它不论回调返回什么都会写文件，
       // 所有项都冲突时也重写远端状态文件（内容不变，字节与 mtime 改变），违背「冲突不写入」。
       // 修法同 hookDataSync：先在当前内容上试算，没有写入项时不碰文件；有写入项时在读改写中重新核对。
