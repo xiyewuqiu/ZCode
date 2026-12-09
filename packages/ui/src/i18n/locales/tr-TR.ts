@@ -1,71 +1,5 @@
 /** Turkish translations（缺失 key 由 IntlProvider 回退到 en-US） */
 const trTR: Record<string, string> = {
-  "preinstalledTools.purpose.python":
-    "Belge eklentilerinin betiklerini çalıştırır ve elektronik tablo, Word ve PDF işlemleri için kitaplıklar sağlar",
-  "preinstalledTools.purpose.qpdf": "PDF dosyalarını böler, birleştirir, şifreler ve onarır",
-  "preinstalledTools.purpose.pandoc": "Word belgelerinin içeriğini okur",
-  "preinstalledTools.purpose.poppler": "PDF sayfalarını görüntüye dönüştürür ve metinleri çıkarır",
-  "preinstalledTools.phase.queued": "Diğer araçların hazır olması bekleniyor...",
-  "preinstalledTools.update": "Güncelle",
-  "preinstalledTools.status.update-available": "Güncelleme var",
-  "preinstalledTools.currentInfo": "Şu anda kullanılan sürüm: {current}.",
-  "preinstalledTools.updateInfo":
-    "Şu anda kullanılan sürüm: {current}. {version} sürümü için yaklaşık {download} MB indirme ve kurulum için {installed} GB disk alanı gerekir.",
-  "preinstalledTools.delete": "Sil",
-  "preinstalledTools.deleteTitle": "{name} silinsin mi?",
-  "preinstalledTools.deleteDescription": "Yaklaşık {size} GB disk alanı boşalacak.",
-  "preinstalledTools.deleteNotice.python": "Ajanın eklediği Python paketleri de silinecek.",
-  "preinstalledTools.deleteAutoNotice":
-    "Otomatik ön kurulum açıksa ZCode bir sonraki başlatılışında bu aracı yeniden indirir.",
-  "preinstalledTools.deleteCancel": "İptal",
-  "preinstalledTools.deletionBlocked":
-    "Ajan şu anda {name} aracını kullanıyor. Daha sonra tekrar deneyin.",
-  "resourceManager.storage.category.preinstalledTools": "Önceden yüklenmiş araçlar",
-  "resourceManager.storage.categoryDescription.preinstalledTools":
-    "Yönetilen belge araçları. Bunları Yardım → Önceden yüklenmiş araçlar bölümünden silin.",
-  "preinstalledTools.autoInstall": "Otomatik ön kurulum",
-  "preinstalledTools.entryOutOfSync":
-    "Ayarınız kaydedildi ancak henüz uygulanmadı. Tekrar deneyin.",
-  "preinstalledTools.agentEnabled": "Ajan önceden yüklenmiş sürümü kullanır",
-  "preinstalledTools.agentEnabledDescription":
-    "Ajanın {name} aracının bu bilgisayarda zaten yüklü olan sürümünü kullanması için bu ayarı kapatın.",
-  "preinstalledTools.autoInstallDescription":
-    "ZCode başlatıldığında araçlar arka planda hazırlanır. Bu ayarı kapatırsanız bundan sonraki otomatik indirmeler durur. Yüklü araçları kullanmaya devam edebilirsiniz.",
-  "preinstalledTools.remoteNotice":
-    "Uzak bir çalışma alanı açık. Bu pencere bu bilgisayardaki araçları yönetir. Uzak cihaza araç yüklemez.",
-  "preinstalledTools.download": "İndir",
-  "preinstalledTools.cancel": "İndirmeyi iptal et",
-  "preinstalledTools.retry": "Tekrar dene",
-  "preinstalledTools.commandFailed": "İşlem tamamlanamadı. Tekrar deneyin.",
-  "preinstalledTools.title": "Önceden yüklenmiş araçlar",
-  "preinstalledTools.description": "Bu araçlar, belge işlemleri için bu bilgisayara yüklenir.",
-  "preinstalledTools.purpose.libreoffice":
-    "Belgeleri PDF biçimine dönüştürür, sunumları dönüştürür ve elektronik tablo formüllerini yeniden hesaplar",
-  "preinstalledTools.loading": "Yükleniyor...",
-  "preinstalledTools.loadFailed":
-    "Önceden yüklenmiş araçlar başlatılamadı. ZCode’u yeniden başlatıp tekrar deneyin. Sorun sürerse Yardım → Günlükleri dışa aktar seçeneğini kullanarak sorunu bildirin.",
-  "preinstalledTools.unavailable": "Bu araç henüz bu sürümde sunulmuyor.",
-  "preinstalledTools.readyInfo": "Sürüm {version} · Kullanılan alan: {size} GB",
-  "preinstalledTools.downloadInfo": "İndiriliyor: {loaded} / {total} MB",
-  "preinstalledTools.sizeInfo":
-    "İndirme yaklaşık {download} MB, kurulum sonrası kullanılan alan {installed} GB",
-  "preinstalledTools.status.not-installed": "Yüklü değil",
-  "preinstalledTools.status.preparing": "Hazırlanıyor",
-  "preinstalledTools.status.ready": "Hazır",
-  "preinstalledTools.status.failed": "Hazırlama başarısız",
-  "preinstalledTools.phase.verifying": "Dosyalar doğrulanıyor...",
-  "preinstalledTools.phase.extracting": "Dosyalar çıkarılıyor...",
-  "preinstalledTools.phase.checking": "Aracın çalışıp çalışmadığı kontrol ediliyor...",
-  "preinstalledTools.error.network":
-    "İndirme sunucusuna bağlanılamıyor. Ağ veya proxy ayarlarınızı kontrol edin.",
-  "preinstalledTools.error.interrupted": "İndirme kesintiye uğradı. Tekrar deneyin.",
-  "preinstalledTools.error.disk-space":
-    "Yeterli disk alanı yok. Yaklaşık {size} GB boş alan gerekiyor.",
-  "preinstalledTools.error.checksum": "İndirilen dosya bozuk. Tekrar deneyin.",
-  "preinstalledTools.error.extract": "Dosyalar çıkarılamadı. Tekrar deneyin.",
-  "preinstalledTools.error.runtime":
-    "Bu araç bu bilgisayarda çalıştırılamıyor. Yardım → Günlükleri dışa aktar seçeneğini kullanarak sorunu bildirin.",
-  "preinstalledTools.error.unsupported": "Bu sistem henüz desteklenmiyor.",
   "chat.capsule.todo.running": "Devam ediyor",
   "chat.capsule.todo.completed": "Tamamlandı",
   "chat.capsule.todo.pending": "Bekliyor",
@@ -871,7 +805,6 @@ const trTR: Record<string, string> = {
   "plugin.discovery.install": "Kur",
   "plugin.discovery.enable": "Etkinleştir",
   "startup.global.silent": "ZCode başlatılıyor",
-  "startup.global.upgrading": "Yerel veriler yeni sürüme geçiriliyor",
   "startup.global.initializing": "Yerel veriler ilk kullanıma hazırlanıyor",
   "startup.global.waiting": "Veritabanının hazırlanması bekleniyor",
   "startup.global.saving": "Güncellemeler kaydediliyor",
@@ -905,8 +838,7 @@ const trTR: Record<string, string> = {
     "Veriler hazırlanırken bellek ayrılamadı. Bellekte yer açmak için diğer uygulamaları kapatıp yeniden deneyin.",
   "startup.global.error.corrupt":
     "Veritabanı hasarlı görünüyor. Verilerinizi ve tanılama bilgilerini saklayıp destek ekibiyle iletişime geçin. Veritabanını silmeyin.",
-  "startup.global.error.checksum_mismatch":
-    "Veritabanı geçiş kayıtları bu uygulama sürümüyle eşleşmiyor. Verilerinizi ve tanılama bilgilerini saklayıp destek ekibiyle iletişime geçin.",
+  "startup.global.error.schema_mismatch": "Veritabanı yapısı bu sürümle eşleşmiyor. Veri dizinini ve uygulama sürümünü kontrol edin.",
   "startup.global.error.open_failed":
     "Veritabanı açılamadı. Veri dizininin mevcut ve erişilebilir olduğunu kontrol edip yeniden deneyin.",
   "startup.global.error.lock_timeout":
@@ -3571,7 +3503,6 @@ const trTR: Record<string, string> = {
   "settings.source.lastOnline": "Son çevrimiçi olma zamanı: {time}",
   "settings.source.lastOnlineNow": "Az önce çevrimiçiydi",
   "settings.source.neverOnline": "Hiç çevrimiçi olmadı",
-  "settings.source.migrationConnectRequired": "Bağlandıktan sonra kullanılabilir",
   "settings.source.connectionHistoryNeedsAttention": "Bağlantı geçmişinin incelenmesi gerekiyor",
   "settings.source.showMigrationReport": "Geçiş raporu",
   "settings.source.hideMigrationReport": "Geçiş raporunu gizle",
@@ -3603,7 +3534,6 @@ const trTR: Record<string, string> = {
   "settings.source.connectAndIdentify": "Bağlan",
   "settings.source.deleteProfileRecord": "Bağlantı kaydını sil",
   "settings.source.deleteConnectionRecord": "Bağlantı kaydını sil",
-  "settings.source.pendingMigrationCount": "{count} beklemede",
   "settings.source.removeAllLines": "Tüm bağlantıları kaldır",
   "settings.source.removeSourceServerTitle": "Bu cihaz kaldırılsın mı?",
   "settings.source.removeSourceServerDescription":
@@ -3670,23 +3600,9 @@ const trTR: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "Bağlantı hedefinin kimliği değiştiği için arşivlendi. Kayıt amacıyla saklanır.",
   "settings.source.empty": "Henüz uzak cihaz bağlantısı yok.",
-  "settings.source.migrationCountsRequireConnection":
-    "Geçiş sayılarını görmek için bu cihaza bağlanın.",
-  "settings.source.migrationReport": "Geçiş raporu",
   "settings.source.loginUnavailable":
     "Hesabınızla bu cihazda oturum açmanız gerekir. Ayarlar bölümünden oturum açılamaz.",
-  "settings.source.exportMigrationReport": "JSON olarak dışa aktar",
-  "settings.source.exportMigrationJson": "Geçiş ayrıntılarını JSON olarak dışa aktar",
   "settings.source.noMigrationIssues": "Geçiş sorunu yok.",
-  "settings.source.abandonMigration": "Birleştirmeden vazgeç",
-  "settings.source.abandonMigrationTitle":
-    "Mevcut geçmiş korunsun ve otomatik birleştirme durdurulsun mu?",
-  "settings.source.abandonMigrationDescription":
-    "Diğer geçmiş kayıtları arşivlenecek. Mevcut geçmiş bu dizinde kalacak. Birleştirmeyi daha sonra yeniden deneyebilirsiniz.",
-  "settings.source.retryMigration": "Birleştirmeyi yeniden dene",
-  "settings.source.migrationConflictCount": "{count} çakışma",
-  "settings.source.migrationMergedHistory": "{count} bağlantının geçmişi birleştirildi",
-  "settings.source.migrationDetailUnavailable": "Ayrıntılara ulaşılamıyor",
   "settings.source.state.absent": "Yapılandırılmadı",
   "settings.source.state.bootstrapping": "Başlatılıyor",
   "settings.source.state.needsInstall": "Kurulum gerekli",
@@ -3697,18 +3613,6 @@ const trTR: Record<string, string> = {
   "settings.source.state.offline": "Çevrimdışı",
   "settings.source.state.identityChangePending": "Kimlik değişikliği onay bekliyor",
   "settings.source.state.failed": "Bağlantı kurulamadı",
-  "settings.source.migrationStatus.running": "Geçiş yapılıyor",
-  "settings.source.migrationStatus.completed": "Tamamlandı",
-  "settings.source.migrationStatus.failed": "Başarısız",
-  "settings.source.migrationStatus.abandoned": "Arşivlendi",
-  "settings.source.migrationStatus.abandonedDiverged": "Arşivlendi (sonradan değişti)",
-  "settings.source.migrationPhase.preflight": "Ön kontrol",
-  "settings.source.migrationPhase.backupsCreated": "Yedekler oluşturuldu",
-  "settings.source.migrationPhase.taskDbMerged": "Görev verileri birleştirildi",
-  "settings.source.migrationPhase.sessionDbMerged": "Oturum verileri birleştirildi",
-  "settings.source.migrationPhase.configDirsMerged": "Yapılandırma dizinleri birleştirildi",
-  "settings.source.migrationPhase.aliasPublished": "Çalışma alanının diğer adı yayımlandı",
-  "settings.source.migrationPhase.completed": "Geçiş tamamlandı",
   "remote.connectingConfirmDescription":
     "Uzak bağlantı hâlâ kuruluyor. Şimdi geri dönerseniz veya bu pencereyi kapatırsanız mevcut bağlantı girişimi iptal edilecek.",
   "remote.stopConnecting": "Bağlantı girişimini durdur",

@@ -1,72 +1,5 @@
 /** Indonesian translations（缺失 key 由 IntlProvider 回退到 en-US） */
 const idID: Record<string, string> = {
-  "preinstalledTools.purpose.python":
-    "Menjalankan skrip plugin dokumen dan menyediakan pustaka spreadsheet, Word, dan PDF",
-  "preinstalledTools.purpose.qpdf":
-    "Memisahkan, menggabungkan, mengenkripsi, dan memperbaiki file PDF",
-  "preinstalledTools.purpose.pandoc": "Membaca isi dokumen Word",
-  "preinstalledTools.purpose.poppler":
-    "Mengonversi halaman PDF menjadi gambar dan mengekstrak teks",
-  "preinstalledTools.phase.queued": "Menunggu alat lain selesai disiapkan…",
-  "preinstalledTools.update": "Perbarui",
-  "preinstalledTools.status.update-available": "Pembaruan tersedia",
-  "preinstalledTools.currentInfo": "Saat ini menggunakan versi {current}.",
-  "preinstalledTools.updateInfo":
-    "Saat ini menggunakan versi {current}. Versi {version} memerlukan unduhan sekitar {download} MB dan {installed} GB untuk instalasi.",
-  "preinstalledTools.delete": "Hapus",
-  "preinstalledTools.deleteTitle": "Hapus {name}?",
-  "preinstalledTools.deleteDescription": "Ini akan mengosongkan sekitar {size} GB ruang disk.",
-  "preinstalledTools.deleteNotice.python":
-    "Paket Python yang ditambahkan oleh Agent juga akan dihapus.",
-  "preinstalledTools.deleteAutoNotice":
-    "Jika prainstal otomatis aktif, ZCode akan mengunduhnya lagi saat dijalankan berikutnya.",
-  "preinstalledTools.deleteCancel": "Batal",
-  "preinstalledTools.deletionBlocked": "{name} sedang digunakan oleh Agent. Coba lagi nanti.",
-  "resourceManager.storage.category.preinstalledTools": "Alat prainstal",
-  "resourceManager.storage.categoryDescription.preinstalledTools":
-    "Alat dokumen terkelola. Hapus melalui Bantuan → Alat prainstal.",
-  "preinstalledTools.autoInstall": "Prainstal otomatis",
-  "preinstalledTools.entryOutOfSync":
-    "Pengaturan Anda tersimpan tetapi belum berlaku. Silakan coba lagi.",
-  "preinstalledTools.agentEnabled": "Agent menggunakan versi prainstal",
-  "preinstalledTools.agentEnabledDescription":
-    "Nonaktifkan agar Agent menggunakan {name} yang sudah terinstal di komputer ini.",
-  "preinstalledTools.autoInstallDescription":
-    "Siapkan alat di latar belakang saat ZCode dijalankan. Menonaktifkannya akan menghentikan unduhan otomatis berikutnya. Alat yang sudah terinstal tetap dapat digunakan.",
-  "preinstalledTools.remoteNotice":
-    "Workspace jarak jauh sedang terbuka. Dialog ini mengelola komputer ini dan tidak menginstal alat di perangkat jarak jauh.",
-  "preinstalledTools.download": "Unduh",
-  "preinstalledTools.cancel": "Batalkan unduhan",
-  "preinstalledTools.retry": "Coba lagi",
-  "preinstalledTools.commandFailed": "Operasi tidak dapat diselesaikan. Silakan coba lagi.",
-  "preinstalledTools.title": "Alat prainstal",
-  "preinstalledTools.description": "Alat-alat ini diinstal di komputer ini untuk tugas dokumen.",
-  "preinstalledTools.purpose.libreoffice":
-    "Untuk konversi dokumen ke PDF, konversi presentasi, dan penghitungan ulang rumus spreadsheet",
-  "preinstalledTools.loading": "Memuat…",
-  "preinstalledTools.loadFailed":
-    "Alat prainstal tidak dapat dimulai. Mulai ulang ZCode lalu coba lagi. Jika masalah berlanjut, laporkan melalui Bantuan → Ekspor log.",
-  "preinstalledTools.unavailable": "Versi ini belum menyediakan alat ini.",
-  "preinstalledTools.readyInfo": "Versi {version} · {size} GB digunakan",
-  "preinstalledTools.downloadInfo": "Mengunduh {loaded} / {total} MB",
-  "preinstalledTools.sizeInfo": "Unduhan sekitar {download} MB; {installed} GB setelah instalasi",
-  "preinstalledTools.status.not-installed": "Belum terinstal",
-  "preinstalledTools.status.preparing": "Menyiapkan",
-  "preinstalledTools.status.ready": "Siap",
-  "preinstalledTools.status.failed": "Persiapan gagal",
-  "preinstalledTools.phase.verifying": "Memverifikasi file…",
-  "preinstalledTools.phase.extracting": "Mengekstrak…",
-  "preinstalledTools.phase.checking": "Memeriksa apakah alat dapat dijalankan…",
-  "preinstalledTools.error.network":
-    "Tidak dapat terhubung ke server unduhan. Periksa pengaturan jaringan atau proxy Anda.",
-  "preinstalledTools.error.interrupted": "Unduhan terputus. Silakan coba lagi.",
-  "preinstalledTools.error.disk-space":
-    "Ruang disk tidak cukup. Diperlukan sekitar {size} GB ruang kosong.",
-  "preinstalledTools.error.checksum": "File yang diunduh rusak. Silakan coba lagi.",
-  "preinstalledTools.error.extract": "Ekstraksi gagal. Silakan coba lagi.",
-  "preinstalledTools.error.runtime":
-    "Alat tidak dapat dijalankan di komputer ini. Laporkan masalah melalui Bantuan → Ekspor log.",
-  "preinstalledTools.error.unsupported": "Sistem ini belum didukung.",
   "chat.capsule.todo.running": "Sedang berjalan",
   "chat.capsule.todo.completed": "Selesai",
   "chat.capsule.todo.pending": "Tertunda",
@@ -861,7 +794,6 @@ const idID: Record<string, string> = {
   "plugin.discovery.install": "Instal",
   "plugin.discovery.enable": "Aktifkan",
   "startup.global.silent": "Memulai ZCode",
-  "startup.global.upgrading": "Meningkatkan data lokal",
   "startup.global.initializing": "Menginisialisasi data lokal",
   "startup.global.waiting": "Menunggu persiapan database",
   "startup.global.saving": "Menyimpan pembaruan",
@@ -895,8 +827,7 @@ const idID: Record<string, string> = {
     "Alokasi memori gagal saat menyiapkan data. Tutup aplikasi lain untuk mengosongkan memori, lalu coba lagi.",
   "startup.global.error.corrupt":
     "Database tampaknya rusak. Simpan data dan informasi diagnostik Anda, lalu hubungi dukungan. Jangan hapus database.",
-  "startup.global.error.checksum_mismatch":
-    "Catatan migrasi tidak cocok dengan versi aplikasi ini. Simpan data dan informasi diagnostik Anda, lalu hubungi dukungan.",
+  "startup.global.error.schema_mismatch": "Struktur database tidak cocok dengan versi ini. Periksa direktori data dan versi aplikasi.",
   "startup.global.error.open_failed":
     "Database tidak dapat dibuka. Pastikan direktori data ada dan dapat diakses, lalu coba lagi.",
   "startup.global.error.lock_timeout":
@@ -3554,7 +3485,6 @@ const idID: Record<string, string> = {
   "settings.source.lastOnline": "Terakhir online {time}",
   "settings.source.lastOnlineNow": "Baru saja online",
   "settings.source.neverOnline": "Belum pernah online",
-  "settings.source.migrationConnectRequired": "Tersedia setelah terhubung",
   "settings.source.connectionHistoryNeedsAttention": "Riwayat koneksi perlu ditinjau",
   "settings.source.showMigrationReport": "Laporan migrasi",
   "settings.source.hideMigrationReport": "Sembunyikan laporan migrasi",
@@ -3586,7 +3516,6 @@ const idID: Record<string, string> = {
   "settings.source.connectAndIdentify": "Hubungkan",
   "settings.source.deleteProfileRecord": "Hapus catatan koneksi",
   "settings.source.deleteConnectionRecord": "Hapus catatan koneksi",
-  "settings.source.pendingMigrationCount": "{count} tertunda",
   "settings.source.removeAllLines": "Hapus semua koneksi",
   "settings.source.removeSourceServerTitle": "Hapus perangkat ini?",
   "settings.source.removeSourceServerDescription":
@@ -3654,23 +3583,9 @@ const idID: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "Diarsipkan setelah identitas perangkat tujuan koneksi berubah dan disimpan sebagai catatan",
   "settings.source.empty": "Belum ada koneksi ke perangkat jarak jauh.",
-  "settings.source.migrationCountsRequireConnection":
-    "Hubungkan perangkat ini untuk melihat jumlah item migrasi.",
-  "settings.source.migrationReport": "Laporan migrasi",
   "settings.source.loginUnavailable":
     "Anda harus masuk ke akun langsung di perangkat ini. Opsi masuk tidak tersedia di Pengaturan.",
-  "settings.source.exportMigrationReport": "Ekspor JSON",
-  "settings.source.exportMigrationJson": "Ekspor detail migrasi sebagai JSON",
   "settings.source.noMigrationIssues": "Tidak ada masalah migrasi.",
-  "settings.source.abandonMigration": "Batalkan penggabungan",
-  "settings.source.abandonMigrationTitle":
-    "Pertahankan riwayat saat ini dan hentikan penggabungan otomatis?",
-  "settings.source.abandonMigrationDescription":
-    "Riwayat lainnya akan diarsipkan. Direktori ini tetap menyimpan riwayat saat ini. Anda dapat mencoba menggabungkannya lagi nanti.",
-  "settings.source.retryMigration": "Coba gabungkan lagi",
-  "settings.source.migrationConflictCount": "{count} konflik",
-  "settings.source.migrationMergedHistory": "Riwayat dari {count} koneksi telah digabungkan",
-  "settings.source.migrationDetailUnavailable": "Detail tidak tersedia",
   "settings.source.state.absent": "Belum dikonfigurasi",
   "settings.source.state.bootstrapping": "Sedang dimulai",
   "settings.source.state.needsInstall": "Perlu dipasang",
@@ -3681,18 +3596,6 @@ const idID: Record<string, string> = {
   "settings.source.state.offline": "Offline",
   "settings.source.state.identityChangePending": "Menunggu konfirmasi penggantian identitas",
   "settings.source.state.failed": "Koneksi gagal",
-  "settings.source.migrationStatus.running": "Migrasi berlangsung",
-  "settings.source.migrationStatus.completed": "Selesai",
-  "settings.source.migrationStatus.failed": "Gagal",
-  "settings.source.migrationStatus.abandoned": "Diarsipkan",
-  "settings.source.migrationStatus.abandonedDiverged": "Diarsipkan (berubah setelahnya)",
-  "settings.source.migrationPhase.preflight": "Pemeriksaan awal",
-  "settings.source.migrationPhase.backupsCreated": "Cadangan telah dibuat",
-  "settings.source.migrationPhase.taskDbMerged": "Data tugas telah digabungkan",
-  "settings.source.migrationPhase.sessionDbMerged": "Data sesi telah digabungkan",
-  "settings.source.migrationPhase.configDirsMerged": "Direktori konfigurasi telah digabungkan",
-  "settings.source.migrationPhase.aliasPublished": "Alias workspace telah dipublikasikan",
-  "settings.source.migrationPhase.completed": "Migrasi selesai",
   "remote.connectingConfirmDescription":
     "Koneksi jarak jauh masih dalam proses. Jika Anda kembali atau menutup jendela ini sekarang, upaya koneksi saat ini akan dibatalkan.",
   "remote.stopConnecting": "Batalkan upaya koneksi",

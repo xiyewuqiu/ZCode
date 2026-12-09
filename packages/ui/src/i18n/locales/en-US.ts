@@ -1,4 +1,3 @@
-import { requestSecurityMessagesEnUS } from "@/request-security-edition/messages.js";
 /** English translations */
 const enUS: Record<string, string> = {
   "codingPlan.credits.title": "Credits packs",
@@ -38,72 +37,6 @@ const enUS: Record<string, string> = {
   "newTab.remove": "Remove from recent",
   "newTab.showMore": "Show more",
   "newTab.showLess": "Show less",
-  "preinstalledTools.purpose.python":
-    "Runs document plugin scripts and provides spreadsheet, Word, and PDF libraries",
-  "preinstalledTools.purpose.qpdf": "Splits, merges, encrypts, and repairs PDF files",
-  "preinstalledTools.purpose.pandoc": "Reads the contents of Word documents",
-  "preinstalledTools.purpose.poppler": "Converts PDF pages to images and extracts text",
-  "preinstalledTools.phase.queued": "Waiting for other tools to finish preparing…",
-  "preinstalledTools.update": "Update",
-  "preinstalledTools.status.update-available": "Update available",
-  "preinstalledTools.currentInfo": "Currently using version {current}.",
-  "preinstalledTools.updateInfo":
-    "Currently using version {current}. Version {version} requires about {download} MB to download and {installed} GB to install.",
-  "preinstalledTools.delete": "Delete",
-  "preinstalledTools.deleteTitle": "Delete {name}?",
-  "preinstalledTools.deleteDescription": "This will free about {size} GB of disk space.",
-  "preinstalledTools.deleteNotice.python":
-    "Python packages added by the Agent will also be deleted.",
-  "preinstalledTools.deleteAutoNotice":
-    "With automatic preinstall enabled, ZCode will download it again the next time it starts.",
-  "preinstalledTools.deleteCancel": "Cancel",
-  "preinstalledTools.deletionBlocked": "{name} is being used by the Agent. Please try again later.",
-  "resourceManager.storage.category.preinstalledTools": "Preinstalled tools",
-  "resourceManager.storage.categoryDescription.preinstalledTools":
-    "Managed document tools. Delete them from Help → Preinstalled tools.",
-  "preinstalledTools.autoInstall": "Automatic preinstall",
-  "preinstalledTools.entryOutOfSync":
-    "Your setting is saved but has not taken effect. Please retry.",
-  "preinstalledTools.agentEnabled": "Agent uses preinstalled version",
-  "preinstalledTools.agentEnabledDescription":
-    "Turn this off to let the Agent use {name} already installed on this computer.",
-  "preinstalledTools.autoInstallDescription":
-    "Prepare tools in the background when ZCode starts. Turning this off stops future automatic downloads. Installed tools remain available.",
-  "preinstalledTools.remoteNotice":
-    "A remote workspace is open. This dialog manages this computer and does not install tools on the remote device.",
-  "preinstalledTools.download": "Download",
-  "preinstalledTools.cancel": "Cancel download",
-  "preinstalledTools.retry": "Retry",
-  "preinstalledTools.commandFailed": "The operation could not be completed. Please retry.",
-  "preinstalledTools.title": "Preinstalled tools",
-  "preinstalledTools.description": "These tools are installed on this computer for document tasks.",
-  "preinstalledTools.purpose.libreoffice":
-    "For document to PDF conversion, presentation conversion, and spreadsheet formula recalculation",
-  "preinstalledTools.loading": "Loading…",
-  "preinstalledTools.loadFailed":
-    "Preinstalled tools could not start. Restart ZCode and try again. If the problem continues, report it via Help → Export logs.",
-  "preinstalledTools.unavailable": "This version does not provide this tool yet.",
-  "preinstalledTools.readyInfo": "Version {version} · {size} GB used",
-  "preinstalledTools.downloadInfo": "Downloading {loaded} / {total} MB",
-  "preinstalledTools.sizeInfo":
-    "About {download} MB to download; {installed} GB after installation",
-  "preinstalledTools.status.not-installed": "Not installed",
-  "preinstalledTools.status.preparing": "Preparing",
-  "preinstalledTools.status.ready": "Ready",
-  "preinstalledTools.status.failed": "Preparation failed",
-  "preinstalledTools.phase.verifying": "Verifying files…",
-  "preinstalledTools.phase.extracting": "Extracting…",
-  "preinstalledTools.phase.checking": "Checking whether the tool can run…",
-  "preinstalledTools.error.network":
-    "Cannot connect to the download server. Check your network or proxy settings.",
-  "preinstalledTools.error.interrupted": "Download interrupted. Please retry.",
-  "preinstalledTools.error.disk-space":
-    "Not enough disk space. About {size} GB of free space is required.",
-  "preinstalledTools.error.checksum": "The downloaded file is corrupted. Please retry.",
-  "preinstalledTools.error.extract": "Extraction failed. Please retry.",
-  "preinstalledTools.error.runtime":
-    "The tool cannot run on this computer. Report the issue via Help → Export logs.",
-  "preinstalledTools.error.unsupported": "This system is not supported yet.",
   "chat.capsule.todo.running": "In progress",
   "chat.capsule.todo.completed": "Completed",
   "chat.capsule.todo.pending": "Pending",
@@ -897,7 +830,6 @@ const enUS: Record<string, string> = {
   "plugin.discovery.install": "Install",
   "plugin.discovery.enable": "Enable",
   "startup.global.silent": "Starting ZCode",
-  "startup.global.upgrading": "Upgrading local data",
   "startup.global.initializing": "Initializing local data",
   "startup.global.waiting": "Waiting for database preparation",
   "startup.global.saving": "Saving updates",
@@ -931,8 +863,7 @@ const enUS: Record<string, string> = {
     "A memory allocation failed while preparing data. Close other apps to free memory, then retry.",
   "startup.global.error.corrupt":
     "The database appears damaged. Preserve your data and diagnostics and contact support. Do not delete the database.",
-  "startup.global.error.checksum_mismatch":
-    "The migration records do not match this app version. Preserve your data and diagnostics and contact support.",
+  "startup.global.error.schema_mismatch": "The database structure does not match this version. Check the data directory and app version.",
   "startup.global.error.open_failed":
     "The database could not be opened. Check that the data directory exists and is accessible, then retry.",
   "startup.global.error.lock_timeout":
@@ -3576,7 +3507,6 @@ const enUS: Record<string, string> = {
   "settings.source.lastOnline": "Last online {time}",
   "settings.source.lastOnlineNow": "Online just now",
   "settings.source.neverOnline": "Never online",
-  "settings.source.migrationConnectRequired": "Available after connecting",
   "settings.source.connectionHistoryNeedsAttention": "Connection history needs attention",
   "settings.source.showMigrationReport": "Migration report",
   "settings.source.hideMigrationReport": "Hide migration report",
@@ -3608,7 +3538,6 @@ const enUS: Record<string, string> = {
   "settings.source.connectAndIdentify": "Connect",
   "settings.source.deleteProfileRecord": "Delete connection record",
   "settings.source.deleteConnectionRecord": "Delete connection record",
-  "settings.source.pendingMigrationCount": "{count} pending",
   "settings.source.removeAllLines": "Remove all connections",
   "settings.source.removeSourceServerTitle": "Remove this device?",
   "settings.source.removeSourceServerDescription":
@@ -3672,22 +3601,9 @@ const enUS: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "Archived after the connection target identity changed; kept for records",
   "settings.source.empty": "No remote device connections yet.",
-  "settings.source.migrationCountsRequireConnection":
-    "Connect this device to inspect its migration counts.",
-  "settings.source.migrationReport": "Migration report",
   "settings.source.loginUnavailable":
     "Account login must be completed on this device and is unavailable from Settings.",
-  "settings.source.exportMigrationReport": "Export JSON",
-  "settings.source.exportMigrationJson": "Export migration details JSON",
   "settings.source.noMigrationIssues": "No migration issues.",
-  "settings.source.abandonMigration": "Abandon merge",
-  "settings.source.abandonMigrationTitle": "Keep current history and stop automatic merging?",
-  "settings.source.abandonMigrationDescription":
-    "Other history will be archived. This directory keeps the current history; you can retry merging later.",
-  "settings.source.retryMigration": "Retry merge",
-  "settings.source.migrationConflictCount": "{count} conflict(s)",
-  "settings.source.migrationMergedHistory": "Merged history from {count} connection(s)",
-  "settings.source.migrationDetailUnavailable": "Details unavailable",
   "settings.source.state.absent": "Not configured",
   "settings.source.state.bootstrapping": "Starting",
   "settings.source.state.needsInstall": "Install required",
@@ -3698,18 +3614,6 @@ const enUS: Record<string, string> = {
   "settings.source.state.offline": "Offline",
   "settings.source.state.identityChangePending": "Identity replacement pending",
   "settings.source.state.failed": "Connection failed",
-  "settings.source.migrationStatus.running": "Migrating",
-  "settings.source.migrationStatus.completed": "Completed",
-  "settings.source.migrationStatus.failed": "Failed",
-  "settings.source.migrationStatus.abandoned": "Archived",
-  "settings.source.migrationStatus.abandonedDiverged": "Archived (changed later)",
-  "settings.source.migrationPhase.preflight": "Preflight",
-  "settings.source.migrationPhase.backupsCreated": "Backups created",
-  "settings.source.migrationPhase.taskDbMerged": "Task data merged",
-  "settings.source.migrationPhase.sessionDbMerged": "Session data merged",
-  "settings.source.migrationPhase.configDirsMerged": "Configuration directories merged",
-  "settings.source.migrationPhase.aliasPublished": "Workspace alias published",
-  "settings.source.migrationPhase.completed": "Migration completed",
   "remote.connectingConfirmDescription":
     "The remote connection is still in progress. If you go back or close this window now, the current connection attempt will be cancelled.",
   "remote.stopConnecting": "Stop connecting",
@@ -9438,7 +9342,6 @@ const enUS: Record<string, string> = {
   "voiceInput.error.audio_limit_exceeded":
     "The recording reached the maximum length. The recognized text was kept.",
   "voiceInput.error.failed": "Speech recognition failed. Try again.",
-  ...requestSecurityMessagesEnUS,
 };
 
 export default enUS;

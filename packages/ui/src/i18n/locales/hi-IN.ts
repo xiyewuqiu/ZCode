@@ -1,68 +1,5 @@
 /** Hindi translations（缺失 key 由 IntlProvider 回退到 en-US） */
 const hiIN: Record<string, string> = {
-  "preinstalledTools.purpose.python":
-    "दस्तावेज़ प्लगइन की स्क्रिप्ट चलाता है और स्प्रेडशीट, Word और PDF के लिए लाइब्रेरी उपलब्ध कराता है",
-  "preinstalledTools.purpose.qpdf":
-    "PDF फ़ाइलों को बाँटता, जोड़ता और एन्क्रिप्ट करता है, और उनकी मरम्मत करता है",
-  "preinstalledTools.purpose.pandoc": "Word दस्तावेज़ों की सामग्री पढ़ता है",
-  "preinstalledTools.purpose.poppler": "PDF पेजों को इमेज में बदलता है और टेक्स्ट निकालता है",
-  "preinstalledTools.phase.queued": "दूसरे टूल तैयार होने का इंतज़ार है...",
-  "preinstalledTools.update": "अपडेट करें",
-  "preinstalledTools.status.update-available": "अपडेट उपलब्ध है",
-  "preinstalledTools.currentInfo": "अभी वर्शन {current} इस्तेमाल हो रहा है।",
-  "preinstalledTools.updateInfo":
-    "अभी वर्शन {current} इस्तेमाल हो रहा है। वर्शन {version} के लिए लगभग {download} MB डाउनलोड करना होगा और इंस्टॉल करने के लिए {installed} GB जगह चाहिए।",
-  "preinstalledTools.delete": "हटाएँ",
-  "preinstalledTools.deleteTitle": "{name} हटाएँ?",
-  "preinstalledTools.deleteDescription": "इससे डिस्क पर लगभग {size} GB जगह खाली होगी।",
-  "preinstalledTools.deleteNotice.python": "एजेंट के जोड़े गए Python पैकेज भी हटा दिए जाएँगे।",
-  "preinstalledTools.deleteAutoNotice":
-    "ऑटोमैटिक प्रीइंस्टॉल चालू होने पर ZCode अगली बार शुरू होते ही इसे फिर से डाउनलोड करेगा।",
-  "preinstalledTools.deleteCancel": "रद्द करें",
-  "preinstalledTools.deletionBlocked": "एजेंट अभी {name} इस्तेमाल कर रहा है। बाद में फिर कोशिश करें।",
-  "resourceManager.storage.category.preinstalledTools": "प्रीइंस्टॉल किए गए टूल",
-  "resourceManager.storage.categoryDescription.preinstalledTools":
-    "दस्तावेज़ों के लिए प्रबंधित टूल। इन्हें सहायता → प्रीइंस्टॉल किए गए टूल से हटाएँ।",
-  "preinstalledTools.autoInstall": "ऑटोमैटिक प्रीइंस्टॉल",
-  "preinstalledTools.entryOutOfSync": "आपकी सेटिंग सहेज ली गई है, लेकिन अभी लागू नहीं हुई है। फिर कोशिश करें।",
-  "preinstalledTools.agentEnabled": "एजेंट प्रीइंस्टॉल किया गया वर्शन इस्तेमाल करता है",
-  "preinstalledTools.agentEnabledDescription":
-    "इसे बंद करें ताकि एजेंट इस कंप्यूटर पर पहले से इंस्टॉल किए गए {name} का इस्तेमाल कर सके।",
-  "preinstalledTools.autoInstallDescription":
-    "ZCode शुरू होने पर बैकग्राउंड में टूल तैयार करें। इसे बंद करने पर आगे ऑटोमैटिक डाउनलोड नहीं होंगे। इंस्टॉल किए गए टूल उपलब्ध रहेंगे।",
-  "preinstalledTools.remoteNotice":
-    "एक रिमोट वर्कस्पेस खुला है। इस डायलॉग से इस कंप्यूटर के टूल प्रबंधित होते हैं। रिमोट डिवाइस पर टूल इंस्टॉल नहीं होते।",
-  "preinstalledTools.download": "डाउनलोड करें",
-  "preinstalledTools.cancel": "डाउनलोड रद्द करें",
-  "preinstalledTools.retry": "फिर कोशिश करें",
-  "preinstalledTools.commandFailed": "कार्रवाई पूरी नहीं हो सकी। फिर कोशिश करें।",
-  "preinstalledTools.title": "प्रीइंस्टॉल किए गए टूल",
-  "preinstalledTools.description": "दस्तावेज़ों से जुड़े कामों के लिए ये टूल इस कंप्यूटर पर इंस्टॉल किए गए हैं।",
-  "preinstalledTools.purpose.libreoffice":
-    "दस्तावेज़ों को PDF में बदलने, प्रेज़ेंटेशन का फ़ॉर्मैट बदलने और स्प्रेडशीट फ़ॉर्मूलों की दोबारा गणना करने के लिए",
-  "preinstalledTools.loading": "लोड हो रहा है...",
-  "preinstalledTools.loadFailed":
-    "प्रीइंस्टॉल किए गए टूल शुरू नहीं हो सके। ZCode रीस्टार्ट करें और फिर कोशिश करें। समस्या बनी रहे तो सहायता → लॉग एक्सपोर्ट करें के ज़रिए इसकी रिपोर्ट करें।",
-  "preinstalledTools.unavailable": "इस वर्शन में यह टूल अभी उपलब्ध नहीं है।",
-  "preinstalledTools.readyInfo": "वर्शन {version} · {size} GB इस्तेमाल में",
-  "preinstalledTools.downloadInfo": "{loaded} / {total} MB डाउनलोड हो रहा है",
-  "preinstalledTools.sizeInfo": "डाउनलोड के लिए लगभग {download} MB, इंस्टॉल होने के बाद {installed} GB",
-  "preinstalledTools.status.not-installed": "इंस्टॉल नहीं है",
-  "preinstalledTools.status.preparing": "तैयारी जारी है",
-  "preinstalledTools.status.ready": "तैयार",
-  "preinstalledTools.status.failed": "तैयारी विफल रही",
-  "preinstalledTools.phase.verifying": "फ़ाइलों का सत्यापन हो रहा है...",
-  "preinstalledTools.phase.extracting": "फ़ाइलें निकाली जा रही हैं...",
-  "preinstalledTools.phase.checking": "जाँच हो रही है कि टूल चल सकता है या नहीं...",
-  "preinstalledTools.error.network":
-    "डाउनलोड सर्वर से कनेक्ट नहीं हो सका। अपने नेटवर्क या प्रॉक्सी की सेटिंग जाँचें।",
-  "preinstalledTools.error.interrupted": "डाउनलोड बीच में रुक गया। फिर कोशिश करें।",
-  "preinstalledTools.error.disk-space": "डिस्क पर पर्याप्त जगह नहीं है। लगभग {size} GB खाली जगह चाहिए।",
-  "preinstalledTools.error.checksum": "डाउनलोड की गई फ़ाइल खराब है। फिर कोशिश करें।",
-  "preinstalledTools.error.extract": "फ़ाइलें निकाली नहीं जा सकीं। फिर कोशिश करें।",
-  "preinstalledTools.error.runtime":
-    "यह टूल इस कंप्यूटर पर नहीं चल सकता। सहायता → लॉग एक्सपोर्ट करें के ज़रिए समस्या की रिपोर्ट करें।",
-  "preinstalledTools.error.unsupported": "इस सिस्टम के लिए अभी सपोर्ट उपलब्ध नहीं है।",
   "chat.capsule.todo.running": "काम जारी है",
   "chat.capsule.todo.completed": "पूरा हुआ",
   "chat.capsule.todo.pending": "लंबित",
@@ -828,7 +765,6 @@ const hiIN: Record<string, string> = {
   "plugin.discovery.install": "इंस्टॉल करें",
   "plugin.discovery.enable": "चालू करें",
   "startup.global.silent": "ZCode शुरू हो रहा है",
-  "startup.global.upgrading": "लोकल डेटा अपग्रेड हो रहा है",
   "startup.global.initializing": "लोकल डेटा इनिशियलाइज़ हो रहा है",
   "startup.global.waiting": "डेटाबेस तैयार होने का इंतज़ार है",
   "startup.global.saving": "अपडेट सहेजे जा रहे हैं",
@@ -861,8 +797,7 @@ const hiIN: Record<string, string> = {
     "डेटा तैयार करते समय मेमोरी आवंटित नहीं हो सकी। मेमोरी खाली करने के लिए दूसरे ऐप बंद करें, फिर कोशिश करें।",
   "startup.global.error.corrupt":
     "डेटाबेस क्षतिग्रस्त लगता है। अपना डेटा और डायग्नोस्टिक जानकारी सुरक्षित रखें और सहायता टीम से संपर्क करें। डेटाबेस न हटाएँ।",
-  "startup.global.error.checksum_mismatch":
-    "माइग्रेशन रिकॉर्ड ऐप के इस वर्शन से मेल नहीं खाते। अपना डेटा और डायग्नोस्टिक जानकारी सुरक्षित रखें और सहायता टीम से संपर्क करें।",
+  "startup.global.error.schema_mismatch": "डेटाबेस की संरचना इस संस्करण से मेल नहीं खाती। डेटा फ़ोल्डर और ऐप संस्करण जाँचें।",
   "startup.global.error.open_failed":
     "डेटाबेस नहीं खुल सका। जाँचें कि डेटा डायरेक्टरी मौजूद है और उसे ऐक्सेस किया जा सकता है। फिर दोबारा कोशिश करें।",
   "startup.global.error.lock_timeout":
@@ -3445,7 +3380,6 @@ const hiIN: Record<string, string> = {
   "settings.source.lastOnline": "आखिरी बार ऑनलाइन: {time}",
   "settings.source.lastOnlineNow": "अभी-अभी ऑनलाइन था",
   "settings.source.neverOnline": "कभी ऑनलाइन नहीं हुआ",
-  "settings.source.migrationConnectRequired": "कनेक्ट करने के बाद उपलब्ध होगा",
   "settings.source.connectionHistoryNeedsAttention": "कनेक्शन के इतिहास पर ध्यान दें",
   "settings.source.showMigrationReport": "माइग्रेशन रिपोर्ट",
   "settings.source.hideMigrationReport": "माइग्रेशन रिपोर्ट छिपाएँ",
@@ -3477,7 +3411,6 @@ const hiIN: Record<string, string> = {
   "settings.source.connectAndIdentify": "कनेक्ट करें",
   "settings.source.deleteProfileRecord": "कनेक्शन रिकॉर्ड हटाएँ",
   "settings.source.deleteConnectionRecord": "कनेक्शन रिकॉर्ड हटाएँ",
-  "settings.source.pendingMigrationCount": "{count} लंबित",
   "settings.source.removeAllLines": "सभी कनेक्शन हटाएँ",
   "settings.source.removeSourceServerTitle": "यह डिवाइस हटाएँ?",
   "settings.source.removeSourceServerDescription":
@@ -3542,22 +3475,9 @@ const hiIN: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "कनेक्शन टारगेट की पहचान बदलने पर आर्काइव किया गया; सिर्फ़ रिकॉर्ड के लिए रखा गया है",
   "settings.source.empty": "अभी तक कोई रिमोट डिवाइस कनेक्शन नहीं है।",
-  "settings.source.migrationCountsRequireConnection":
-    "माइग्रेशन की गिनती देखने के लिए इस डिवाइस को कनेक्ट करें।",
-  "settings.source.migrationReport": "माइग्रेशन रिपोर्ट",
   "settings.source.loginUnavailable":
     "अकाउंट में लॉगिन इसी डिवाइस पर करना होगा; यह सेटिंग्स से नहीं किया जा सकता।",
-  "settings.source.exportMigrationReport": "JSON एक्सपोर्ट करें",
-  "settings.source.exportMigrationJson": "माइग्रेशन का विवरण JSON में एक्सपोर्ट करें",
   "settings.source.noMigrationIssues": "माइग्रेशन में कोई समस्या नहीं है।",
-  "settings.source.abandonMigration": "मर्ज छोड़ें",
-  "settings.source.abandonMigrationTitle": "मौजूदा इतिहास रखें और अपने आप होने वाला मर्ज रोकें?",
-  "settings.source.abandonMigrationDescription":
-    "बाकी इतिहास आर्काइव हो जाएगा। इस डायरेक्टरी में मौजूदा इतिहास रहेगा। आप बाद में मर्ज करने की फिर कोशिश कर सकते हैं।",
-  "settings.source.retryMigration": "मर्ज करने की फिर कोशिश करें",
-  "settings.source.migrationConflictCount": "{count} टकराव",
-  "settings.source.migrationMergedHistory": "{count} कनेक्शन का इतिहास मर्ज हुआ",
-  "settings.source.migrationDetailUnavailable": "विवरण उपलब्ध नहीं है",
   "settings.source.state.absent": "कॉन्फ़िगर नहीं है",
   "settings.source.state.bootstrapping": "शुरू हो रहा है",
   "settings.source.state.needsInstall": "इंस्टॉल करना ज़रूरी है",
@@ -3568,18 +3488,6 @@ const hiIN: Record<string, string> = {
   "settings.source.state.offline": "ऑफ़लाइन",
   "settings.source.state.identityChangePending": "पहचान बदलने की पुष्टि लंबित है",
   "settings.source.state.failed": "कनेक्शन विफल",
-  "settings.source.migrationStatus.running": "माइग्रेशन जारी है",
-  "settings.source.migrationStatus.completed": "पूरा हुआ",
-  "settings.source.migrationStatus.failed": "विफल",
-  "settings.source.migrationStatus.abandoned": "आर्काइव किया गया",
-  "settings.source.migrationStatus.abandonedDiverged": "आर्काइव किया गया (बाद में बदला गया)",
-  "settings.source.migrationPhase.preflight": "प्रारंभिक जाँच",
-  "settings.source.migrationPhase.backupsCreated": "बैकअप बनाए गए",
-  "settings.source.migrationPhase.taskDbMerged": "टास्क डेटा मर्ज हुआ",
-  "settings.source.migrationPhase.sessionDbMerged": "सेशन डेटा मर्ज हुआ",
-  "settings.source.migrationPhase.configDirsMerged": "कॉन्फ़िगरेशन डायरेक्टरी मर्ज हो गईं",
-  "settings.source.migrationPhase.aliasPublished": "वर्कस्पेस का उपनाम प्रकाशित हुआ",
-  "settings.source.migrationPhase.completed": "माइग्रेशन पूरा हुआ",
   "remote.connectingConfirmDescription":
     "रिमोट कनेक्शन अभी स्थापित हो रहा है। अगर आप अभी वापस जाते हैं या यह विंडो बंद करते हैं, तो कनेक्ट करने की मौजूदा कोशिश रद्द हो जाएगी।",
   "remote.stopConnecting": "कनेक्ट करने की कोशिश रोकें",

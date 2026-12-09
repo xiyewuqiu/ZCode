@@ -1,73 +1,5 @@
 /** Brazilian Portuguese translations（缺失 key 由 IntlProvider 回退到 en-US） */
 const ptBR: Record<string, string> = {
-  "preinstalledTools.purpose.python":
-    "Executa scripts de plugins de documentos e fornece bibliotecas para planilhas, Word e PDF",
-  "preinstalledTools.purpose.qpdf": "Divide, mescla, criptografa e repara arquivos PDF",
-  "preinstalledTools.purpose.pandoc": "Lê o conteúdo de documentos do Word",
-  "preinstalledTools.purpose.poppler": "Converte páginas de PDF em imagens e extrai texto",
-  "preinstalledTools.phase.queued": "Aguardando a preparação de outras ferramentas…",
-  "preinstalledTools.update": "Atualizar",
-  "preinstalledTools.status.update-available": "Atualização disponível",
-  "preinstalledTools.currentInfo": "Usando a versão {current}.",
-  "preinstalledTools.updateInfo":
-    "Usando a versão {current}. A versão {version} requer cerca de {download} MB para download e {installed} GB após a instalação.",
-  "preinstalledTools.delete": "Excluir",
-  "preinstalledTools.deleteTitle": "Excluir {name}?",
-  "preinstalledTools.deleteDescription": "Isso liberará cerca de {size} GB de espaço em disco.",
-  "preinstalledTools.deleteNotice.python":
-    "Os pacotes Python adicionados pelo Agent também serão excluídos.",
-  "preinstalledTools.deleteAutoNotice":
-    "Com a pré-instalação automática ativada, o ZCode fará o download novamente na próxima vez que for iniciado.",
-  "preinstalledTools.deleteCancel": "Cancelar",
-  "preinstalledTools.deletionBlocked":
-    "{name} está sendo usado pelo Agent. Tente novamente mais tarde.",
-  "resourceManager.storage.category.preinstalledTools": "Ferramentas pré-instaladas",
-  "resourceManager.storage.categoryDescription.preinstalledTools":
-    "Ferramentas de documentos gerenciadas. Exclua-as em Ajuda → Ferramentas pré-instaladas.",
-  "preinstalledTools.autoInstall": "Pré-instalação automática",
-  "preinstalledTools.entryOutOfSync":
-    "Sua configuração foi salva, mas ainda não entrou em vigor. Tente novamente.",
-  "preinstalledTools.agentEnabled": "Agent usa a versão pré-instalada",
-  "preinstalledTools.agentEnabledDescription":
-    "Desative para que o Agent use o {name} já instalado neste computador.",
-  "preinstalledTools.autoInstallDescription":
-    "Prepara as ferramentas em segundo plano quando o ZCode é iniciado. Desativar interrompe os downloads automáticos futuros. As ferramentas já instaladas continuam disponíveis.",
-  "preinstalledTools.remoteNotice":
-    "Um espaço de trabalho remoto está aberto. Esta caixa de diálogo gerencia este computador e não instala ferramentas no dispositivo remoto.",
-  "preinstalledTools.download": "Baixar",
-  "preinstalledTools.cancel": "Cancelar download",
-  "preinstalledTools.retry": "Tentar novamente",
-  "preinstalledTools.commandFailed": "Não foi possível concluir a operação. Tente novamente.",
-  "preinstalledTools.title": "Ferramentas pré-instaladas",
-  "preinstalledTools.description":
-    "Estas ferramentas estão instaladas neste computador para tarefas com documentos.",
-  "preinstalledTools.purpose.libreoffice":
-    "Para conversão de documentos em PDF, conversão de apresentações e recálculo de fórmulas de planilhas",
-  "preinstalledTools.loading": "Carregando…",
-  "preinstalledTools.loadFailed":
-    "Não foi possível iniciar as ferramentas pré-instaladas. Reinicie o ZCode e tente novamente. Se o problema persistir, relate-o em Ajuda → Exportar logs.",
-  "preinstalledTools.unavailable": "Esta versão ainda não oferece esta ferramenta.",
-  "preinstalledTools.readyInfo": "Versão {version} · {size} GB em uso",
-  "preinstalledTools.downloadInfo": "Baixando {loaded} / {total} MB",
-  "preinstalledTools.sizeInfo":
-    "Cerca de {download} MB para download; {installed} GB após a instalação",
-  "preinstalledTools.status.not-installed": "Não instalado",
-  "preinstalledTools.status.preparing": "Preparando",
-  "preinstalledTools.status.ready": "Pronto",
-  "preinstalledTools.status.failed": "Falha na preparação",
-  "preinstalledTools.phase.verifying": "Verificando arquivos…",
-  "preinstalledTools.phase.extracting": "Extraindo…",
-  "preinstalledTools.phase.checking": "Verificando se a ferramenta pode ser executada…",
-  "preinstalledTools.error.network":
-    "Não foi possível conectar ao servidor de download. Verifique sua rede ou as configurações de proxy.",
-  "preinstalledTools.error.interrupted": "Download interrompido. Tente novamente.",
-  "preinstalledTools.error.disk-space":
-    "Espaço em disco insuficiente. São necessários cerca de {size} GB livres.",
-  "preinstalledTools.error.checksum": "O arquivo baixado está corrompido. Tente novamente.",
-  "preinstalledTools.error.extract": "Falha na extração. Tente novamente.",
-  "preinstalledTools.error.runtime":
-    "A ferramenta não pode ser executada neste computador. Relate o problema em Ajuda → Exportar logs.",
-  "preinstalledTools.error.unsupported": "Este sistema ainda não é compatível.",
   "chat.capsule.todo.running": "Em andamento",
   "chat.capsule.todo.completed": "Concluído",
   "chat.capsule.todo.pending": "Pendente",
@@ -884,7 +816,6 @@ const ptBR: Record<string, string> = {
   "plugin.discovery.install": "Instalar",
   "plugin.discovery.enable": "Ativar",
   "startup.global.silent": "Iniciando o ZCode",
-  "startup.global.upgrading": "Atualizando dados locais",
   "startup.global.initializing": "Inicializando dados locais",
   "startup.global.waiting": "Aguardando a preparação do banco de dados",
   "startup.global.saving": "Salvando atualizações",
@@ -918,8 +849,7 @@ const ptBR: Record<string, string> = {
     "Falha na alocação de memória durante a preparação dos dados. Feche outros apps para liberar memória e tente novamente.",
   "startup.global.error.corrupt":
     "O banco de dados parece estar danificado. Preserve seus dados e o diagnóstico e entre em contato com o suporte. Não exclua o banco de dados.",
-  "startup.global.error.checksum_mismatch":
-    "Os registros de migração não correspondem a esta versão do app. Preserve seus dados e o diagnóstico e entre em contato com o suporte.",
+  "startup.global.error.schema_mismatch": "A estrutura do banco de dados não corresponde a esta versão. Verifique o diretório de dados e a versão do aplicativo.",
   "startup.global.error.open_failed":
     "Não foi possível abrir o banco de dados. Verifique se o diretório de dados existe e está acessível e tente novamente.",
   "startup.global.error.lock_timeout":
@@ -3591,7 +3521,6 @@ const ptBR: Record<string, string> = {
   "settings.source.lastOnline": "Online pela última vez {time}",
   "settings.source.lastOnlineNow": "Online agora mesmo",
   "settings.source.neverOnline": "Nunca esteve online",
-  "settings.source.migrationConnectRequired": "Disponível após conectar",
   "settings.source.connectionHistoryNeedsAttention": "O histórico de conexões requer atenção",
   "settings.source.showMigrationReport": "Relatório de migração",
   "settings.source.hideMigrationReport": "Ocultar relatório de migração",
@@ -3623,7 +3552,6 @@ const ptBR: Record<string, string> = {
   "settings.source.connectAndIdentify": "Conectar",
   "settings.source.deleteProfileRecord": "Excluir registro de conexão",
   "settings.source.deleteConnectionRecord": "Excluir registro de conexão",
-  "settings.source.pendingMigrationCount": "{count} pendente(s)",
   "settings.source.removeAllLines": "Remover todas as conexões",
   "settings.source.removeSourceServerTitle": "Remover este dispositivo?",
   "settings.source.removeSourceServerDescription":
@@ -3690,23 +3618,9 @@ const ptBR: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "Arquivadas após a mudança de identidade do destino da conexão; mantidas para registro",
   "settings.source.empty": "Ainda não há conexões com dispositivos remotos.",
-  "settings.source.migrationCountsRequireConnection":
-    "Conecte este dispositivo para ver as contagens de migração.",
-  "settings.source.migrationReport": "Relatório de migração",
   "settings.source.loginUnavailable":
     "É preciso entrar na conta neste dispositivo; isso não está disponível nas Configurações.",
-  "settings.source.exportMigrationReport": "Exportar JSON",
-  "settings.source.exportMigrationJson": "Exportar JSON com detalhes da migração",
   "settings.source.noMigrationIssues": "Nenhum problema de migração.",
-  "settings.source.abandonMigration": "Abandonar mesclagem",
-  "settings.source.abandonMigrationTitle":
-    "Manter o histórico atual e interromper a mesclagem automática?",
-  "settings.source.abandonMigrationDescription":
-    "Os demais históricos serão arquivados. Este diretório mantém o histórico atual; você pode tentar mesclar novamente mais tarde.",
-  "settings.source.retryMigration": "Tentar mesclar novamente",
-  "settings.source.migrationConflictCount": "{count} conflito(s)",
-  "settings.source.migrationMergedHistory": "Histórico de {count} conexão(ões) mesclado",
-  "settings.source.migrationDetailUnavailable": "Detalhes indisponíveis",
   "settings.source.state.absent": "Não configurado",
   "settings.source.state.bootstrapping": "Iniciando",
   "settings.source.state.needsInstall": "Instalação necessária",
@@ -3717,18 +3631,6 @@ const ptBR: Record<string, string> = {
   "settings.source.state.offline": "Offline",
   "settings.source.state.identityChangePending": "Substituição de identidade pendente",
   "settings.source.state.failed": "Falha na conexão",
-  "settings.source.migrationStatus.running": "Migrando",
-  "settings.source.migrationStatus.completed": "Concluída",
-  "settings.source.migrationStatus.failed": "Falhou",
-  "settings.source.migrationStatus.abandoned": "Arquivada",
-  "settings.source.migrationStatus.abandonedDiverged": "Arquivada (alterada depois)",
-  "settings.source.migrationPhase.preflight": "Verificação prévia",
-  "settings.source.migrationPhase.backupsCreated": "Backups criados",
-  "settings.source.migrationPhase.taskDbMerged": "Dados de tarefas mesclados",
-  "settings.source.migrationPhase.sessionDbMerged": "Dados de sessão mesclados",
-  "settings.source.migrationPhase.configDirsMerged": "Diretórios de configuração mesclados",
-  "settings.source.migrationPhase.aliasPublished": "Alias do espaço de trabalho publicado",
-  "settings.source.migrationPhase.completed": "Migração concluída",
   "remote.connectingConfirmDescription":
     "A conexão remota ainda está em andamento. Se você voltar ou fechar esta janela agora, a tentativa de conexão atual será cancelada.",
   "remote.stopConnecting": "Parar conexão",

@@ -581,7 +581,6 @@ const koKR: Record<string, string> = {
     "새 대화에 제안을 표시합니다. 클릭하면 입력창에 채워집니다.",
   "occupationOnboarding.close": "온보딩 종료",
   "startup.global.silent": "ZCode 시작 중",
-  "startup.global.upgrading": "로컬 데이터 업그레이드 중",
   "startup.global.initializing": "로컬 데이터 초기화 중",
   "startup.global.waiting": "데이터베이스 준비 대기 중",
   "startup.global.saving": "업데이트 저장 중",
@@ -615,8 +614,7 @@ const koKR: Record<string, string> = {
     "데이터를 준비하는 중 메모리 할당에 실패했습니다. 다른 앱을 닫아 메모리를 확보한 후 다시 시도하세요.",
   "startup.global.error.corrupt":
     "데이터베이스가 손상된 것 같습니다. 데이터와 진단 정보를 보존하고 지원팀에 문의하세요. 데이터베이스를 삭제하지 마세요.",
-  "startup.global.error.checksum_mismatch":
-    "마이그레이션 기록이 이 앱 버전과 일치하지 않습니다. 데이터와 진단 정보를 보존하고 지원팀에 문의하세요.",
+  "startup.global.error.schema_mismatch": "데이터베이스 구조가 이 버전과 일치하지 않습니다. 데이터 디렉터리와 앱 버전을 확인하세요.",
   "startup.global.error.open_failed":
     "데이터베이스를 열 수 없습니다. 데이터 디렉터리가 존재하고 액세스할 수 있는지 확인한 후 다시 시도하세요.",
   "startup.global.error.lock_timeout":
@@ -3052,7 +3050,6 @@ const koKR: Record<string, string> = {
   "settings.source.lastOnline": "마지막 온라인 {time}",
   "settings.source.lastOnlineNow": "방금 온라인",
   "settings.source.neverOnline": "온라인 기록 없음",
-  "settings.source.migrationConnectRequired": "연결 후 사용할 수 있습니다",
   "settings.source.connectionHistoryNeedsAttention": "연결 기록 확인이 필요합니다",
   "settings.source.showMigrationReport": "마이그레이션 보고서",
   "settings.source.hideMigrationReport": "마이그레이션 보고서 숨기기",
@@ -3084,7 +3081,6 @@ const koKR: Record<string, string> = {
   "settings.source.connectAndIdentify": "연결",
   "settings.source.deleteProfileRecord": "연결 기록 삭제",
   "settings.source.deleteConnectionRecord": "연결 기록 삭제",
-  "settings.source.pendingMigrationCount": "{count}개 대기 중",
   "settings.source.removeAllLines": "모든 연결 제거",
   "settings.source.removeSourceServerTitle": "이 기기를 제거하시겠습니까?",
   "settings.source.removeSourceServerDescription":
@@ -3150,22 +3146,9 @@ const koKR: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "연결 대상 ID가 변경된 후 보관되었으며 기록용으로 유지됩니다",
   "settings.source.empty": "아직 원격 기기 연결이 없습니다.",
-  "settings.source.migrationCountsRequireConnection":
-    "마이그레이션 수를 확인하려면 이 기기에 연결하세요.",
-  "settings.source.migrationReport": "마이그레이션 보고서",
   "settings.source.loginUnavailable":
     "계정 로그인은 이 기기에서 완료해야 하며 설정에서는 사용할 수 없습니다.",
-  "settings.source.exportMigrationReport": "JSON 내보내기",
-  "settings.source.exportMigrationJson": "마이그레이션 세부 정보 JSON 내보내기",
   "settings.source.noMigrationIssues": "마이그레이션 문제가 없습니다.",
-  "settings.source.abandonMigration": "병합 포기",
-  "settings.source.abandonMigrationTitle": "현재 기록을 유지하고 자동 병합을 중지하시겠습니까?",
-  "settings.source.abandonMigrationDescription":
-    "다른 기록은 보관됩니다. 이 디렉터리는 현재 기록을 유지하며, 나중에 병합을 다시 시도할 수 있습니다.",
-  "settings.source.retryMigration": "병합 다시 시도",
-  "settings.source.migrationConflictCount": "충돌 {count}개",
-  "settings.source.migrationMergedHistory": "연결 {count}개의 기록을 병합했습니다",
-  "settings.source.migrationDetailUnavailable": "세부 정보를 사용할 수 없음",
   "settings.source.state.absent": "구성되지 않음",
   "settings.source.state.bootstrapping": "시작 중",
   "settings.source.state.needsInstall": "설치 필요",
@@ -3176,18 +3159,6 @@ const koKR: Record<string, string> = {
   "settings.source.state.offline": "오프라인",
   "settings.source.state.identityChangePending": "ID 교체 대기 중",
   "settings.source.state.failed": "연결 실패",
-  "settings.source.migrationStatus.running": "마이그레이션 중",
-  "settings.source.migrationStatus.completed": "완료됨",
-  "settings.source.migrationStatus.failed": "실패",
-  "settings.source.migrationStatus.abandoned": "보관됨",
-  "settings.source.migrationStatus.abandonedDiverged": "보관됨(이후 변경됨)",
-  "settings.source.migrationPhase.preflight": "사전 확인",
-  "settings.source.migrationPhase.backupsCreated": "백업 생성됨",
-  "settings.source.migrationPhase.taskDbMerged": "작업 데이터 병합됨",
-  "settings.source.migrationPhase.sessionDbMerged": "세션 데이터 병합됨",
-  "settings.source.migrationPhase.configDirsMerged": "구성 디렉터리 병합됨",
-  "settings.source.migrationPhase.aliasPublished": "워크스페이스 별칭 게시됨",
-  "settings.source.migrationPhase.completed": "마이그레이션 완료",
   "remote.connectingConfirmDescription":
     "원격 연결이 아직 진행 중입니다. 지금 뒤로 가거나 이 창을 닫으면 현재 연결 시도가 취소됩니다.",
   "remote.stopConnecting": "연결 중지",

@@ -602,7 +602,6 @@ const jaJP: Record<string, string> = {
     "新しい会話で提案を表示します。クリックすると入力欄に入力されます。",
   "occupationOnboarding.close": "オンボーディングを終了",
   "startup.global.silent": "ZCode を起動中",
-  "startup.global.upgrading": "ローカルデータをアップグレード中",
   "startup.global.initializing": "ローカルデータを初期化中",
   "startup.global.waiting": "データベースの準備を待っています",
   "startup.global.saving": "更新を保存中",
@@ -636,8 +635,7 @@ const jaJP: Record<string, string> = {
     "データの準備中にメモリを確保できませんでした。他のアプリを閉じてメモリを空けてから再試行してください。",
   "startup.global.error.corrupt":
     "データベースが破損しているようです。データと診断情報を保持したまま、サポートにお問い合わせください。データベースは削除しないでください。",
-  "startup.global.error.checksum_mismatch":
-    "移行記録がこのアプリのバージョンと一致しません。データと診断情報を保持したまま、サポートにお問い合わせください。",
+  "startup.global.error.schema_mismatch": "データベースの構造がこのバージョンと一致しません。データディレクトリとアプリのバージョンを確認してください。",
   "startup.global.error.open_failed":
     "データベースを開けませんでした。データディレクトリが存在しアクセス可能であることを確認してから再試行してください。",
   "startup.global.error.lock_timeout":
@@ -3142,7 +3140,6 @@ const jaJP: Record<string, string> = {
   "settings.source.lastOnline": "最終オンライン {time}",
   "settings.source.lastOnlineNow": "たった今オンライン",
   "settings.source.neverOnline": "オンライン履歴なし",
-  "settings.source.migrationConnectRequired": "接続後に利用できます",
   "settings.source.connectionHistoryNeedsAttention": "接続履歴に対応が必要です",
   "settings.source.showMigrationReport": "移行レポート",
   "settings.source.hideMigrationReport": "移行レポートを非表示",
@@ -3174,7 +3171,6 @@ const jaJP: Record<string, string> = {
   "settings.source.connectAndIdentify": "接続",
   "settings.source.deleteProfileRecord": "接続記録を削除",
   "settings.source.deleteConnectionRecord": "接続記録を削除",
-  "settings.source.pendingMigrationCount": "{count} 件保留中",
   "settings.source.removeAllLines": "すべての接続を削除",
   "settings.source.removeSourceServerTitle": "このデバイスを削除しますか？",
   "settings.source.removeSourceServerDescription":
@@ -3240,22 +3236,9 @@ const jaJP: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "接続先の ID が変更されたためアーカイブしました。記録として保持しています",
   "settings.source.empty": "リモートデバイスの接続はまだありません。",
-  "settings.source.migrationCountsRequireConnection":
-    "移行件数を確認するには、このデバイスに接続してください。",
-  "settings.source.migrationReport": "移行レポート",
   "settings.source.loginUnavailable":
     "アカウントのサインインはこのデバイス上で行う必要があり、設定からは利用できません。",
-  "settings.source.exportMigrationReport": "JSON をエクスポート",
-  "settings.source.exportMigrationJson": "移行の詳細を JSON でエクスポート",
   "settings.source.noMigrationIssues": "移行の問題はありません。",
-  "settings.source.abandonMigration": "マージを中止",
-  "settings.source.abandonMigrationTitle": "現在の履歴を維持し、自動マージを停止しますか？",
-  "settings.source.abandonMigrationDescription":
-    "その他の履歴はアーカイブされます。このディレクトリは現在の履歴を維持し、後でマージを再試行できます。",
-  "settings.source.retryMigration": "マージを再試行",
-  "settings.source.migrationConflictCount": "{count} 件の競合",
-  "settings.source.migrationMergedHistory": "{count} 件の接続の履歴をマージしました",
-  "settings.source.migrationDetailUnavailable": "詳細を利用できません",
   "settings.source.state.absent": "未構成",
   "settings.source.state.bootstrapping": "起動中",
   "settings.source.state.needsInstall": "インストールが必要",
@@ -3266,18 +3249,6 @@ const jaJP: Record<string, string> = {
   "settings.source.state.offline": "オフライン",
   "settings.source.state.identityChangePending": "ID の置き換え保留中",
   "settings.source.state.failed": "接続に失敗しました",
-  "settings.source.migrationStatus.running": "移行中",
-  "settings.source.migrationStatus.completed": "完了",
-  "settings.source.migrationStatus.failed": "失敗",
-  "settings.source.migrationStatus.abandoned": "アーカイブ済み",
-  "settings.source.migrationStatus.abandonedDiverged": "アーカイブ済み（後で変更あり）",
-  "settings.source.migrationPhase.preflight": "事前チェック",
-  "settings.source.migrationPhase.backupsCreated": "バックアップを作成済み",
-  "settings.source.migrationPhase.taskDbMerged": "タスクデータをマージ済み",
-  "settings.source.migrationPhase.sessionDbMerged": "セッションデータをマージ済み",
-  "settings.source.migrationPhase.configDirsMerged": "構成ディレクトリをマージ済み",
-  "settings.source.migrationPhase.aliasPublished": "ワークスペースのエイリアスを公開済み",
-  "settings.source.migrationPhase.completed": "移行が完了しました",
   "remote.connectingConfirmDescription":
     "リモート接続はまだ進行中です。今戻るかこのウィンドウを閉じると、現在の接続試行はキャンセルされます。",
   "remote.stopConnecting": "接続を中止",

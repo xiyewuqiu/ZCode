@@ -595,7 +595,6 @@ const ruRU: Record<string, string> = {
     "Показывать подсказки в новых диалогах. Нажмите, чтобы подставить в поле ввода.",
   "occupationOnboarding.close": "Выйти из мастера",
   "startup.global.silent": "Запуск ZCode",
-  "startup.global.upgrading": "Обновление локальных данных",
   "startup.global.initializing": "Инициализация локальных данных",
   "startup.global.waiting": "Ожидание подготовки базы данных",
   "startup.global.saving": "Сохранение обновлений",
@@ -629,8 +628,7 @@ const ruRU: Record<string, string> = {
     "Не удалось выделить память при подготовке данных. Закройте другие приложения и повторите попытку.",
   "startup.global.error.corrupt":
     "База данных, похоже, повреждена. Сохраните данные и диагностику и обратитесь в поддержку. Не удаляйте базу данных.",
-  "startup.global.error.checksum_mismatch":
-    "Записи миграций не соответствуют этой версии приложения. Сохраните данные и диагностику и обратитесь в поддержку.",
+  "startup.global.error.schema_mismatch": "Структура базы данных не соответствует этой версии. Проверьте каталог данных и версию приложения.",
   "startup.global.error.open_failed":
     "Не удалось открыть базу данных. Проверьте, что папка данных существует и доступна, и повторите попытку.",
   "startup.global.error.lock_timeout":
@@ -3114,7 +3112,6 @@ const ruRU: Record<string, string> = {
   "settings.source.lastOnline": "Был в сети {time}",
   "settings.source.lastOnlineNow": "Был в сети только что",
   "settings.source.neverOnline": "Ни разу не был в сети",
-  "settings.source.migrationConnectRequired": "Доступно после подключения",
   "settings.source.connectionHistoryNeedsAttention": "История подключений требует внимания",
   "settings.source.showMigrationReport": "Отчёт о миграции",
   "settings.source.hideMigrationReport": "Скрыть отчёт о миграции",
@@ -3146,7 +3143,6 @@ const ruRU: Record<string, string> = {
   "settings.source.connectAndIdentify": "Подключиться",
   "settings.source.deleteProfileRecord": "Удалить запись подключения",
   "settings.source.deleteConnectionRecord": "Удалить запись подключения",
-  "settings.source.pendingMigrationCount": "Ожидают: {count}",
   "settings.source.removeAllLines": "Удалить все подключения",
   "settings.source.removeSourceServerTitle": "Удалить это устройство?",
   "settings.source.removeSourceServerDescription":
@@ -3212,23 +3208,9 @@ const ruRU: Record<string, string> = {
   "settings.source.retiredProfilesDescription":
     "Архивировано после смены идентификатора цели подключения; сохранено для истории",
   "settings.source.empty": "Подключений к удалённым устройствам пока нет.",
-  "settings.source.migrationCountsRequireConnection":
-    "Подключите устройство, чтобы посмотреть статистику миграции.",
-  "settings.source.migrationReport": "Отчёт о миграции",
   "settings.source.loginUnavailable":
     "Вход в аккаунт нужно выполнить на этом устройстве, из настроек он недоступен.",
-  "settings.source.exportMigrationReport": "Экспорт JSON",
-  "settings.source.exportMigrationJson": "Экспорт подробностей миграции в JSON",
   "settings.source.noMigrationIssues": "Проблем миграции нет.",
-  "settings.source.abandonMigration": "Отказаться от слияния",
-  "settings.source.abandonMigrationTitle":
-    "Сохранить текущую историю и остановить автоматическое слияние?",
-  "settings.source.abandonMigrationDescription":
-    "Остальная история будет архивирована. В этой папке останется текущая история; повторить слияние можно позже.",
-  "settings.source.retryMigration": "Повторить слияние",
-  "settings.source.migrationConflictCount": "Конфликтов: {count}",
-  "settings.source.migrationMergedHistory": "Объединена история подключений: {count}",
-  "settings.source.migrationDetailUnavailable": "Подробности недоступны",
   "settings.source.state.absent": "Не настроено",
   "settings.source.state.bootstrapping": "Запуск",
   "settings.source.state.needsInstall": "Требуется установка",
@@ -3239,18 +3221,6 @@ const ruRU: Record<string, string> = {
   "settings.source.state.offline": "Не в сети",
   "settings.source.state.identityChangePending": "Ожидает замены идентификатора",
   "settings.source.state.failed": "Ошибка подключения",
-  "settings.source.migrationStatus.running": "Миграция",
-  "settings.source.migrationStatus.completed": "Завершено",
-  "settings.source.migrationStatus.failed": "Ошибка",
-  "settings.source.migrationStatus.abandoned": "Архивировано",
-  "settings.source.migrationStatus.abandonedDiverged": "Архивировано (позже изменено)",
-  "settings.source.migrationPhase.preflight": "Предварительная проверка",
-  "settings.source.migrationPhase.backupsCreated": "Резервные копии созданы",
-  "settings.source.migrationPhase.taskDbMerged": "Данные задач объединены",
-  "settings.source.migrationPhase.sessionDbMerged": "Данные сеансов объединены",
-  "settings.source.migrationPhase.configDirsMerged": "Папки конфигурации объединены",
-  "settings.source.migrationPhase.aliasPublished": "Псевдоним рабочего пространства опубликован",
-  "settings.source.migrationPhase.completed": "Миграция завершена",
   "remote.connectingConfirmDescription":
     "Удалённое подключение ещё устанавливается. Если сейчас вернуться назад или закрыть окно, текущая попытка будет отменена.",
   "remote.stopConnecting": "Прервать подключение",
