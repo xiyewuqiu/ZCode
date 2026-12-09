@@ -2,7 +2,7 @@ import type { ZCodeTaskMode } from "./zcode-task-types-core.js";
 import type { ModelSelection } from "./model-selection.js";
 
 // ---- 闲时任务(Off-Peak Task)领域类型 ----
-// off_peak_tasks 存 tasks-index.sqlite。
+// off_peak_tasks 存 tasks.sqlite。
 // 与 automation 共用 scheduler 进程与派发管道，但数据表、消息类型、状态机全部独立，
 // 禁止往 ZCodeAutomation 上加字段。sqlite 列名 snake_case，此处为跨域 camelCase 领域类型。
 
