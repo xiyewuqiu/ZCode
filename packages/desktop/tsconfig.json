@@ -9,7 +9,6 @@
     { "path": "./tsconfig.scheduler.json" },
     { "path": "./tsconfig.extension-host.json" },
     { "path": "./tsconfig.preload.json" },
-    { "path": "./tsconfig.renderer.json" },
-    { "path": "./tsconfig.e2e.json" }
+    { "path": "./tsconfig.renderer.json" }
   ]
 }

@@ -12,9 +12,6 @@ import {
   requestSecurityCaptureMocks,
   recordRequestSecurityCaptureMode,
   requestSecurityWorkerEnv,
-  restoreRequestSecurityEndpointEnv,
-  requestSecurityClientConfig,
-  requestSecurityAgentConfig,
   requestSecuritySpecTimeout,
   startRequestSecurityFixture,
   stopRequestSecurityFixture,
@@ -37,11 +34,6 @@ import {
 } from "./test/e2e/reporting/e2e-source-evidence.js";
 import { config as loadDotenv } from "dotenv";
 import {
-  PROVIDER_RESPONSIVE_TEAM_NAME,
-  buildProviderResponsiveStartBalance,
-} from "./test/e2e/fixtures/provider-family-responsive.js";
-import {
-  findFixtureIndex,
   startUpstreamReplayServer,
   type UpstreamReplayServer,
 } from "./test/e2e/helpers/upstream-replay-server.js";
@@ -101,7 +93,6 @@ import {
   prepareOfficialPluginCacheTemplate,
 } from "./test/e2e/helpers/official-plugin-cache-prewarm.js";
 import { getE2EProviderEndpointEnv } from "#e2e/helpers/e2e-provider-endpoint";
-import { prepareOfficialMcpAuthRoutingFixture } from "#e2e/helpers/mcp-official-auth-routing-fixture";
 import { prepareMcpFailureGuidanceFixture } from "#e2e/helpers/mcp-failure-guidance-fixture";
 import { createE2EReplayFixtureVariables } from "./test/e2e/helpers/e2e-runtime-paths.js";
 import { stageE2EAppOutput } from "./test/e2e/helpers/e2e-app-output-stage.js";
@@ -119,10 +110,7 @@ import {
   listSpecsRequiringRemoteRelease,
   REMOTE_RELEASE_DIR_ENV,
 } from "./test/e2e/helpers/e2e-remote-release-requirement.js";
-import {
-  ASK_USER_QUESTION_E2E_CLOCK_SCALE_ENV,
-  BUILTIN_MODEL_PROVIDER_IDS,
-} from "@zcode/shared";
+import { ASK_USER_QUESTION_E2E_CLOCK_SCALE_ENV } from "@zcode/shared";
 import {
   seedPersonalProviderConfig,
   seedPersonalDefaultModelSelection,
@@ -191,7 +179,6 @@ import {
 import { seedTurnNavigatorHistory } from "./test/e2e/helpers/turn-navigator-history-fixture.js";
 import { seedSessionHistoryFirstFixture } from "./test/e2e/helpers/session-history-first-fixture.js";
 import { seedTaskIndexRowAuthorityFixture } from "./test/e2e/helpers/task-list-row-authority-fixture.js";
-import { seedDeleteAllArchivedTasksFixture } from "./test/e2e/helpers/delete-all-archived-tasks-fixture.js";
 import { seedTaskTitleMarqueeFixture } from "./test/e2e/helpers/task-title-marquee-fixture.js";
 import { seedAppUsageE2EFixture } from "./test/e2e/helpers/usage-stats-app-usage-fixture.js";
 
@@ -602,7 +589,6 @@ let upstreamCaptureProxy: E2ENetworkCaptureProxy | null = null;
 let upstreamReplayServer: UpstreamReplayServer | null = null;
 let modelContextBudgetConfigMockServer: ModelContextBudgetConfigMockServer | null = null;
 let dynamicWorkflowConfigMockServer: DynamicWorkflowConfigMockServer | null = null;
-let stopOfficialMcpAuthRoutingFixture: (() => Promise<void>) | null = null;
 let stopMcpFailureGuidanceFixture: (() => Promise<void>) | null = null;
 let pluginCdnZipFixtureServer: PluginCdnZipFixtureServer | null = null;
 let upstreamE2EBaseUrl: string = e2eProviderPreset.baseUrl;
@@ -808,7 +794,6 @@ function readE2EProviderPresetName(): E2EProviderPresetName {
   }
   if (
     configured === "env" ||
-    configured === "glmhighspeed" ||
     configured === "bigmodel53" ||
     configured === "stagingmodel"
   ) {
@@ -816,11 +801,11 @@ function readE2EProviderPresetName(): E2EProviderPresetName {
   }
   throw new Error(
     `Unsupported E2E_PROVIDER_PRESET=${configured}. ` +
-      "Expected env, glmhighspeed, bigmodel53, or stagingmodel.",
+      "Expected env, bigmodel53, or stagingmodel.",
   );
 }
 
-function resolveActiveE2EProviderEnv(specs: string[] = configuredE2ESpecs) {
+function resolveActiveE2EProviderEnv() {
   return {
     providerId: e2eProviderPreset.providerId,
     providerName: e2eProviderPreset.providerName,
@@ -830,7 +815,7 @@ function resolveActiveE2EProviderEnv(specs: string[] = configuredE2ESpecs) {
 }
 
 function applyE2EProviderEnv(specs: string[] = configuredE2ESpecs) {
-  const providerEnv = resolveActiveE2EProviderEnv(specs);
+  const providerEnv = resolveActiveE2EProviderEnv();
   process.env.E2E_PROVIDER_PRESET = e2eProviderPresetName;
   process.env.E2E_PROVIDER_ID = providerEnv.providerId;
   process.env.E2E_PROVIDER_NAME = providerEnv.providerName;
@@ -1321,21 +1306,6 @@ async function stopUpstreamE2EHttp() {
     await upstreamReplayServer.stop();
     upstreamReplayServer = null;
   }
-}
-
-function restoreE2EProviderEndpointEnv() {
-  const endpointEnv = getE2EProviderEndpointEnv(
-    configuredE2ESpecs,
-    e2eProviderPresetName,
-    upstreamE2EHttpMode,
-  );
-  if (Object.keys(endpointEnv).length > 0) {
-    // 修复原因：每轮 beforeSession 都会执行 mock 清理；请求安全 capture 与 live-team
-    // 的生产控制面选择必须恢复，否则生产凭据会被送到测试域。
-    Object.assign(process.env, endpointEnv);
-    return;
-  }
-  restoreRequestSecurityEndpointEnv(process.env, e2eProviderPresetName, upstreamE2EHttpMode);
 }
 
 async function startModelContextBudgetConfigE2EMock(specs: string[] = []) {
@@ -3731,12 +3701,6 @@ export const config: WebdriverIO.Config = {
           );
         }
         await startRequestSecurityFixture(specs, E2E_HOME_DIR);
-        stopOfficialMcpAuthRoutingFixture = await prepareOfficialMcpAuthRoutingFixture({
-          specs,
-          credentialsFile: E2E_APP_CREDENTIALS_FILE,
-          settingsFile: E2E_APP_SETTINGS_FILE,
-          workspacePath: resolve(E2E_HOME_DIR, "ZCodeProject"),
-        });
         stopMcpFailureGuidanceFixture = await prepareMcpFailureGuidanceFixture({
           specs,
           credentialsFile: E2E_APP_CREDENTIALS_FILE,
@@ -3860,8 +3824,6 @@ export const config: WebdriverIO.Config = {
           await stopModelContextBudgetConfigE2EMock();
           await stopDynamicWorkflowConfigE2EMock();
           currentE2EElectronAppPid = null;
-          await stopOfficialMcpAuthRoutingFixture?.();
-          stopOfficialMcpAuthRoutingFixture = null;
           await stopMcpFailureGuidanceFixture?.();
           stopMcpFailureGuidanceFixture = null;
           currentE2EBeforeSessionError = null;
@@ -3942,8 +3904,6 @@ export const config: WebdriverIO.Config = {
           await stopRequestSecurityFixture();
           await stopModelContextBudgetConfigE2EMock();
           await stopDynamicWorkflowConfigE2EMock();
-          await stopOfficialMcpAuthRoutingFixture?.();
-          stopOfficialMcpAuthRoutingFixture = null;
           await stopMcpFailureGuidanceFixture?.();
           stopMcpFailureGuidanceFixture = null;
           await stopPluginCdnZipFixture();

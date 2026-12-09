@@ -130,7 +130,7 @@
         // 不为行数拆分 attempt 循环。
         "**/apps/zcode-cli/packages/adapters/src/model/runner-stream.ts",
         "**/apps/zcode-cli/packages/bootstrap/src/plugins.ts",
-        "**/apps/zcode-cli/packages/adapters/src/storage/session-store/migrations.ts",
+        "**/apps/zcode-cli/packages/adapters/src/storage/session-store/schema/definition.ts",
         "**/apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts",
         "**/apps/zcode-cli/packages/bootstrap/src/app/create-app.ts",
         "**/apps/zcode-cli/packages/bootstrap/src/app/session-facade.ts",

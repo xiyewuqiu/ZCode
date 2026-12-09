@@ -1,8 +1,9 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "outDir": "out/e2e",
-    "rootDir": ".",
+    "composite": false,
+    "declaration": false,
+    "declarationMap": false,
     "lib": ["es2025", "dom", "dom.iterable"],
     "types": ["node", "@wdio/globals/types", "@wdio/electron-types", "mocha"],
     "noEmit": true,
@@ -14,6 +15,7 @@
     "wdio.conf.ts",
     "test/e2e",
     "src/host/botRemoteWorkspaceResolver.ts",
+    "src/host/bot-remote-workspace/contract.ts",
     "src/host/sourceServerDirectory.ts",
     "src/host/windowRemoteConnectionRegistry.ts",
     "src/host/windowHostAttachmentRpcPolicy.ts"
