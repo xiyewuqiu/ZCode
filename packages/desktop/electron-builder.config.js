@@ -15,10 +15,7 @@ import {
   resolvePackagedNodePtyPrebuildPath,
   restoreTargetNodePtyPrebuild,
 } from "./scripts/node-pty-package-assets.mjs";
-import {
-  cleanupPackagedSourcemaps,
-  hasSourceMappingUrlReferencesInDirectory,
-} from "./scripts/packaged-sourcemap-cleanup.mjs";
+import { cleanupPackagedSourcemaps } from "./scripts/packaged-sourcemap-cleanup.mjs";
 import { pruneIncompatiblePlatformPackages } from "./scripts/packaged-platform-dependency-prune.mjs";
 import { getTargetPlatform } from "./scripts/target-platform.mjs";
 import { buildAttachmentFileAssociations } from "./scripts/attachment-file-associations.mjs";
@@ -267,11 +264,12 @@ function assertPackagedRuntimeClosurePresent(asarEntries) {
   }
 }
 
-async function stripPackagedSourcemapReferences(context, asarEntries) {
-  // beforePack 阶段已对暂存 runtime node_modules 清理 sourceMappingURL；若 out/ 与 app.asar
-  // 也无 .map / sourceMappingURL 引用，则直接跳过 app.asar 解包重打，只清理 extraResources。
-  const hasAsarMap = asarEntries.some((entry) => entry.path.endsWith(".map"));
-  const hasOutRefs = hasSourceMappingUrlReferencesInDirectory(resolve(desktopPackageRoot, "out"));
+async function finalizePackagedAppAsar(context) {
+  // app.asar 必须在任何校验之前定稿：运行时 node_modules 由 files.from 从 staging 目录注入，
+  // electron-builder 的 asarUnpack 对这种注入树不生效，native(.node/.dll/.dylib/.exe) 只能靠
+  // 这里的一次重打解包（@electron/asar 的 --unpack 按 basename 匹配 + node-pty 目录 unpack-dir）。
+  // 因此不按 .map / sourceMappingURL 是否存在决定是否跳过：一旦跳过，native 会整批被压进
+  // app.asar payload，afterPack 的 native 边界校验必然中断打包。
   await cleanupPackagedSourcemaps({
     appAsarPath: resolveAppAsarPath(context),
     resourcesDir: resolvePackagedResourcesDir(context),
@@ -290,7 +288,7 @@ async function stripPackagedSourcemapReferences(context, asarEntries) {
       process.env.ZCODE_PRUNE_PACKAGED_PLATFORM_DEPENDENCIES === "1"
         ? (stagingDir) => pruneIncompatiblePlatformPackages(stagingDir, targetPlatform)
         : null,
-    skipAppAsar: !hasAsarMap && !hasOutRefs,
+    skipAppAsar: false,
   });
 }
 
@@ -492,6 +490,9 @@ export default {
               configuredTargetPlatform: targetPlatform,
             })
           : null;
+      await runTimedAsync("afterPack:finalizePackagedAppAsar", () =>
+        finalizePackagedAppAsar(context),
+      );
       const asarEntries = runTimedSync("afterPack:listAppAsarEntries", () =>
         readPackagedAsarEntries(context),
       );
@@ -500,9 +501,6 @@ export default {
       );
       runTimedSync("afterPack:assertPackagedNativeResourcePolicy", () =>
         assertPackagedNativeResourcePolicy(asarEntries),
-      );
-      await runTimedAsync("afterPack:stripPackagedSourcemapReferences", () =>
-        stripPackagedSourcemapReferences(context, asarEntries),
       );
       runTimedSync("afterPack:assertPackagedNodePtyPrebuild", () =>
         assertPackagedNodePtyPrebuild(context),
