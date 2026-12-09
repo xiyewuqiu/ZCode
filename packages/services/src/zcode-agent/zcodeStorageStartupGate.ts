@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { Emitter } from "@zcode/rpc";
 import {
+  classifyUnexpectedProcessExit,
+  extractProcessSystemCode,
   zcodeStorageStartupStateSchema,
   type ZCodeStorageStartupState,
   type DatabaseStartupErrorCode,
@@ -76,10 +78,24 @@ export class ZCodeStorageStartupGate {
     }
   }
 
-  dispose(): void {
+  dispose(closeReason?: {
+    code?: number | null;
+    signal?: string | null;
+    reason?: string;
+  }): void {
     clearTimeout(this.timer);
-    if (this.pending && this.current?.phase !== "ready" && !this.terminalError)
-      this.fail("transport_closed");
+    if (this.pending && this.current?.phase !== "ready" && !this.terminalError) {
+      const errorCode = classifyUnexpectedProcessExit({
+        handshakeReceived: Boolean(this.current),
+        code: closeReason?.code,
+        signal: closeReason?.signal,
+      });
+      const systemCode = extractProcessSystemCode({
+        code: closeReason?.code,
+        signal: closeReason?.signal,
+      });
+      this.fail(errorCode, systemCode);
+    }
     this.changed.dispose();
   }
 
@@ -93,11 +109,17 @@ export class ZCodeStorageStartupGate {
     void this.pending.catch(() => undefined);
   }
 
-  private fail(code: DatabaseStartupErrorCode): void {
+  private fail(code: DatabaseStartupErrorCode, systemCode?: string): void {
     // 首帧之前失败也必须形成快照；未知数据库身份不能伪装成某个已解析路径。
     if (this.current?.phase !== "failed") {
       this.current = this.current
-        ? { ...this.current, phase: "failed", errorCode: code, sequence: this.current.sequence + 1 }
+        ? {
+            ...this.current,
+            phase: "failed",
+            errorCode: code,
+            ...(systemCode ? { systemCode } : {}),
+            sequence: this.current.sequence + 1,
+          }
         : {
             schemaVersion: 1,
             attemptId: randomUUID(),
@@ -107,10 +129,11 @@ export class ZCodeStorageStartupGate {
             phase: "failed",
             elapsedMs: 0,
             errorCode: code,
+            ...(systemCode ? { systemCode } : {}),
           };
       this.changed.fire(this.current);
     }
-    this.terminalError = new Error(`SQLite startup failed: ${code}`);
+    this.terminalError = new Error(`SQLite startup failed: ${code}${systemCode ? ` (${systemCode})` : ""}`);
     this.reject?.(this.terminalError);
   }
 }

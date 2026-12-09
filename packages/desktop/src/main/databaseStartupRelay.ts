@@ -3,7 +3,9 @@ import { ipcMain, type BrowserWindow, type UtilityProcess } from "electron";
 import {
   HostMessageTypes,
   InternalChannels,
+  classifyUnexpectedProcessExit,
   databaseStartupControlSchema,
+  extractProcessSystemCode,
   type DatabaseStartupState,
 } from "@zcode/shared";
 
@@ -69,9 +71,10 @@ export function bindDatabaseStartupRelay(
     if (!exited)
       child.postMessage({ type: HostMessageTypes.DatabaseStartupControl, control: result.data });
   };
-  const onExit = () => {
+  const onExit = (code: number) => {
     exited = true;
     hostStartupIds.delete(child);
+    const handshakeReceived = Boolean(latest && latest.phase !== "starting");
     if (!latest) {
       const now = Date.now();
       latest = {
@@ -86,15 +89,19 @@ export function bindDatabaseStartupRelay(
       };
     }
     // 即使旧代曾 ready，退出后的 reload 也只能读到失败，不能用旧证明放行新端口。
-    if (latest.phase !== "failed")
+    if (latest.phase !== "failed") {
+      const errorCode = classifyUnexpectedProcessExit({ handshakeReceived, code });
+      const systemCode = extractProcessSystemCode({ code });
       applyState({
         ...latest,
         sequence: latest.sequence + 1,
         updatedAt: Date.now(),
         failedPhase: latest.phase,
         phase: "failed",
-        errorCode: "transport_closed",
+        errorCode,
+        ...(systemCode ? { systemCode } : {}),
       });
+    }
   };
   const dispose = () => {
     if (disposed) return;

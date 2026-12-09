@@ -8,8 +8,10 @@ import { noticesFileName, stageElectronNotices } from "../../scripts/third-party
 import { resolveNativeSearchReleasePlan } from "../../scripts/native-search-tools-config.mjs";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
 import {
+  createDesktopAsarUnpackPatterns,
   resolveExpectedAsarRuntimeClosureEntries,
   stageDesktopRuntimeNodeModules,
+  verifyStagedAsarUnpackCoverage,
 } from "./scripts/desktop-runtime-manifest.mjs";
 import {
   resolvePackagedNodePtyPrebuildPath,
@@ -67,7 +69,10 @@ const runtimeModuleLookupRoots = [
   resolve(desktopPackageRoot, "node_modules", ".pnpm", "node_modules"),
   resolve(workspaceRoot, "node_modules", ".pnpm", "node_modules"),
 ];
-const stagedRuntimeNodeModulesDir = resolve(desktopPackageRoot, ".packaged-node-modules");
+// Must keep `node_modules` as the trailing directory name so `app-builder-lib`'s
+// source-path `asarUnpack` filter (`**\/node_modules/...`) matches staged native/WASM files.
+const stagedRuntimeRootDir = resolve(desktopPackageRoot, ".packaged-staging");
+const stagedRuntimeNodeModulesDir = resolve(stagedRuntimeRootDir, "node_modules");
 const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
 const DEFAULT_ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/";
 // `pnpm exec asar` 依赖 `.bin/asar`，但 @electron/asar 仅是 electron-builder 传递依赖时，
@@ -447,18 +452,7 @@ export default {
       filter: ["**/*"],
     },
   ],
-  asarUnpack: [
-    // Context Engine 的 WASM 语法文件必须保持真实文件路径，Emscripten 加载器不能从 asar 内读取。
-    "node_modules/@vscode/tree-sitter-wasm/wasm/*.wasm",
-    "node_modules/web-tree-sitter/**/*.wasm",
-    "node_modules/@napi-rs/keyring-*/**/*.node",
-    // node-pty 的 target prebuild 还包含 spawn-helper / winpty-agent.exe 等辅助可执行文件，
-    // 整个目标目录必须 unpack。这里用 **/ 前缀匹配：运行时 node_modules 由 files.from
-    // 从 staging 目录注入，asar 里的最终路径可能带额外层级，裸 node_modules/... 会漏匹配。
-    `**/node_modules/node-pty/prebuilds/${targetPlatform.key}/**`,
-    // ssh2 的 pageant 辅助进程同样不能被压进 asar。
-    "**/node_modules/ssh2/util/*.exe",
-  ],
+  asarUnpack: createDesktopAsarUnpackPatterns(targetPlatform.key),
   // 返回 false 告知 electron-builder 跳过 rebuild 与默认 900+ node_modules 全量收集，
   // 运行时 node_modules 由 beforePack 阶段的白名单闭包一次性组装并随主包直接压入 app.asar。
   beforeBuild: async () => false,
@@ -470,6 +464,14 @@ export default {
       stageDesktopRuntimeNodeModules({
         stagingNodeModulesDir: stagedRuntimeNodeModulesDir,
         moduleLookupRoots: runtimeModuleLookupRoots,
+        targetPlatformKey: targetPlatform.key,
+      }),
+    );
+    runTimedSync("beforePack:verifyStagedAsarUnpackCoverage", () =>
+      verifyStagedAsarUnpackCoverage({
+        stagedNodeModulesDir: stagedRuntimeNodeModulesDir,
+        desktopPackageRoot,
+        patterns: createDesktopAsarUnpackPatterns(targetPlatform.key),
         targetPlatformKey: targetPlatform.key,
       }),
     );
@@ -525,7 +527,7 @@ export default {
         );
       }
     } finally {
-      rmSync(stagedRuntimeNodeModulesDir, { force: true, recursive: true });
+      rmSync(stagedRuntimeRootDir, { force: true, recursive: true });
     }
   },
   afterSign: async (context) => {

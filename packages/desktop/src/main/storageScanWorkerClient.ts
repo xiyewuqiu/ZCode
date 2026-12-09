@@ -3,6 +3,11 @@
  * 取消时先发 abort 让 Worker 收敛，随后无论如何 terminate，保证 main 不会残留遍历线程。
  */
 import { Worker } from "node:worker_threads";
+import {
+  appendBoundedDiagnosticTail,
+  classifyUnexpectedProcessExit,
+  extractProcessSystemCode,
+} from "@zcode/shared";
 import type { StorageScanProgress, StorageScanRunnerPort } from "@zcode/services/node";
 import {
   isStorageScanWorkerMessage,
@@ -25,8 +30,11 @@ export function createStorageScanWorkerRunner(
     run: ({ roots, signal, onProgress }) =>
       new Promise<StorageScanProgress>((resolve, reject) => {
         const workerData: StorageScanWorkerData = { roots, progressIntervalMs };
-        const worker = new Worker(workerUrl, { workerData });
+        const worker = new Worker(workerUrl, { workerData, stderr: true });
         let settled = false;
+        let handshakeReceived = false;
+        let workerError: unknown;
+        let stderrTail = "";
         let graceTimer: NodeJS.Timeout | null = null;
         const finish = (run: () => void) => {
           if (settled) return;
@@ -36,6 +44,9 @@ export function createStorageScanWorkerRunner(
           void worker.terminate();
           run();
         };
+        worker.stderr?.on("data", (chunk: unknown) => {
+          stderrTail = appendBoundedDiagnosticTail(stderrTail, chunk);
+        });
         const onAbort = () => {
           worker.postMessage({ type: "abort" });
           graceTimer = setTimeout(() => finish(() => reject(abortError())), ABORT_GRACE_MS);
@@ -43,6 +54,10 @@ export function createStorageScanWorkerRunner(
         };
         worker.on("message", (message: unknown) => {
           if (!isStorageScanWorkerMessage(message)) return;
+          handshakeReceived = true;
+          if (message.type === "ready") {
+            return;
+          }
           if (message.type === "progress") {
             if (!settled) onProgress(message.progress);
             return;
@@ -57,11 +72,36 @@ export function createStorageScanWorkerRunner(
           }
           finish(() => reject(Object.assign(new Error(message.message), { code: message.code })));
         });
-        worker.once("error", (error) => finish(() => reject(error)));
+        worker.once("error", (error) => {
+          workerError ??= error;
+        });
         worker.once("exit", (code) => {
-          if (code !== 0) {
-            finish(() => reject(new Error(`storage scan worker exited with code ${code}`)));
-          }
+          if (settled) return;
+          const kind = classifyUnexpectedProcessExit({
+            handshakeReceived,
+            code,
+            spawnError: workerError,
+          });
+          const trimmedStderr = stderrTail.trim();
+          const systemCode = extractProcessSystemCode({
+            code,
+            stderrTail: trimmedStderr,
+            error: workerError,
+          });
+          const err = Object.assign(
+            new Error(
+              `storage scan worker failed (${kind}, code=${code}${systemCode ? `, ${systemCode}` : ""})`,
+              workerError instanceof Error ? { cause: workerError } : undefined,
+            ),
+            {
+              kind,
+              code: systemCode ?? kind,
+              workerExitCode: code,
+              workerStderr: trimmedStderr || undefined,
+              handshakeReceived,
+            },
+          );
+          finish(() => reject(err));
         });
         if (signal.aborted) {
           finish(() => reject(abortError()));

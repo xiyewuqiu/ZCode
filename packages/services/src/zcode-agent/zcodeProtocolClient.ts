@@ -193,7 +193,7 @@ export class ZCodeProtocolClient implements IDisposable {
     this.disposables.push(
       transport.onMessage((message) => this.handleMessage(message)),
       transport.onClose((event) => {
-        this.storageStartup.dispose();
+        this.storageStartup.dispose(event);
         const suffix = event.reason ? `: ${event.reason}` : "";
         this.rejectAll(new Error(`ZCode agent transport closed${suffix}`));
         this.closeEmitter.fire();

@@ -9,6 +9,7 @@ export interface StorageScanWorkerData {
 export type StorageScanWorkerCommand = { type: "abort" };
 
 export type StorageScanWorkerMessage =
+  | { type: "ready" }
   | { type: "progress"; progress: StorageScanProgress }
   | { type: "done"; progress: StorageScanProgress }
   | { type: "aborted"; message: string; code?: string }
@@ -23,5 +24,11 @@ export function isStorageScanWorkerCommand(value: unknown): value is StorageScan
 export function isStorageScanWorkerMessage(value: unknown): value is StorageScanWorkerMessage {
   if (typeof value !== "object" || value === null) return false;
   const type = (value as { type?: unknown }).type;
-  return type === "progress" || type === "done" || type === "aborted" || type === "error";
+  return (
+    type === "ready" ||
+    type === "progress" ||
+    type === "done" ||
+    type === "aborted" ||
+    type === "error"
+  );
 }

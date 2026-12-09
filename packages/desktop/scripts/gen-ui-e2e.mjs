@@ -18,10 +18,15 @@ const alias = {
   "@desktop": join(desktop, "src"),
   "@": join(root, "packages/ui/src"),
   ...Object.fromEntries(
-    Object.entries(shared.exports).map(([key, path]) => [
-      `@zcode/shared${key === "." ? "" : key.slice(1)}`,
-      resolve(root, "packages/shared", path),
-    ]),
+    Object.entries(shared.exports).flatMap(([key, rawTarget]) => {
+      const target =
+        typeof rawTarget === "string"
+          ? rawTarget
+          : (rawTarget?.default ?? rawTarget?.import ?? null);
+      return target
+        ? [[`@zcode/shared${key === "." ? "" : key.slice(1)}`, resolve(root, "packages/shared", target)]]
+        : [];
+    }),
   ),
 };
 const bundle = (entry, name, platform = "browser") =>

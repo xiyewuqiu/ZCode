@@ -799,6 +799,12 @@ const zhCN: Record<string, string> = {
     "准备过程未完成。请复制诊断信息查看日志，排除问题后手动重试。应用不会自动重试。",
   "startup.global.error.startup_status_timeout":
     "未能收到启动状态。请退出并重新打开 ZCode；如果仍失败，请提供诊断信息。",
+  "startup.global.error.process_spawn_failed":
+    "无法拉起存储准备进程。请检查安装包完整性或权限后退出并重新打开 ZCode。",
+  "startup.global.error.bootstrap_crash_before_handshake":
+    "存储准备进程在完成初始化握手前异常退出。请导出日志并提供诊断信息。",
+  "startup.global.error.silent_exit_without_verdict":
+    "存储准备进程未返回完成结论即退出（通道可能失效或消息丢失）。请导出日志并提供诊断信息。",
   "startup.global.error.transport_closed":
     "数据准备进程意外退出或连接中断。请退出并重新打开 ZCode，应用会重新检查迁移记录。",
   "startup.global.error.unsupported_runtime":

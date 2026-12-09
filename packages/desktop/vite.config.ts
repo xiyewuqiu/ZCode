@@ -8,6 +8,7 @@ import tailwindcss from "@tailwindcss/vite";
 import { pdfJsCMapsPlugin } from "../ui/vite/pdfJsCMapsPlugin.js";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
 import { resolveDesktopProductFlavor } from "./scripts/desktop-product-identity.mjs";
+import { createBrowserRuntimeBoundaryPlugin } from "../../scripts/browser-runtime-boundary.mjs";
 
 // 动态加载仓库根的构建工具，避免配置打包后其 import.meta.dirname 被重定位到 desktop。
 // 构建期可选能力（ARMS、事件上报、自动更新），见 docs/desktop/build-time-optional-capabilities.md
@@ -181,6 +182,7 @@ export default defineConfig(({ command, mode }) => {
   const e2eStoreBridgeEnabled =
     env.VITE_ZCODE_E2E_STORE_BRIDGE === "1" || process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1";
   const plugins = [
+    createBrowserRuntimeBoundaryPlugin(),
     // 仅开发服务器装配，所有 build 都不注入；后端 ZCODE_ENV 不决定是否开启开发工具。
     ...(command === "serve" && mode !== "production" && env.ZCODE_REACT_SCAN !== "0"
       ? [createReactScanDevPlugin()]
@@ -196,29 +198,6 @@ export default defineConfig(({ command, mode }) => {
     plugins,
     resolve: {
       alias: [
-        // 精确匹配必须排在 "@" 前缀别名之前。
-        // Renderer 只能拿 services 的纯值与纯函数：顶层入口会把凭据、task-index、
-        // child_process、AsyncLocalStorage 等 Node 实现整链打进浏览器包，模块加载即抛错，
-        // 整棵 React 树挂载前崩掉（白屏）。
-        {
-          find: /^@zcode\/services$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/services-browser.ts"),
-        },
-        // `@zcode/shared/node` 只允许 Host/Main/CLI 使用（node:fs / AsyncLocalStorage）。
-        {
-          find: /^@zcode\/shared\/node$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/shared-node.ts"),
-        },
-        // 凭据加解密模块内部直接 import `../node/privateFilePersistence.js`。
-        {
-          find: /^@zcode\/shared\/credential-security$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/credential-security.ts"),
-        },
-        // Emscripten glue（web-tree-sitter 加载器）会调用 createRequire；Vite 默认 stub 无该导出。
-        {
-          find: /^node:module$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/node-module.ts"),
-        },
         // 修复 UI 组件库中的 @ 别名解析失败。
         // 问题原因：desktop 会直接打包 packages/ui 的源码，但当前 Vite 配置不知道 @ 应该指向 packages/ui/src，
         // 导致 spinner、alert 等组件里的内部导入在构建时全部失效。
@@ -270,10 +249,6 @@ export default defineConfig(({ command, mode }) => {
       // 生产使用 hidden sourcemap：本地/发布流程保留 .map，不在产物里暴露映射入口。
       sourcemap: mode === "production" ? "hidden" : true,
       rollupOptions: {
-        // keyring 是 main/host 的 Node 原生依赖，会通过 shared 的动态 import 被扫描到；
-        // renderer 不执行它，且跨平台 .node 在构建机上不可加载。保留为外部依赖，避免
-        // Rolldown 尝试读取 darwin/arm64/linux 的二进制导致 renderer build 失败。
-        external: ["@napi-rs/keyring", /^@napi-rs\/keyring-/],
         // 多入口：主窗口 + 进程监控 + CUA 权限拖拽浮窗
         input: {
           index: resolve(__dirname, "src/renderer/index.html"),

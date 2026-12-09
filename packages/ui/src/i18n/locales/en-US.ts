@@ -872,6 +872,12 @@ const enUS: Record<string, string> = {
     "Preparation did not finish. Copy the diagnostics and check the logs. Resolve the issue, then retry manually. The app will not retry automatically.",
   "startup.global.error.startup_status_timeout":
     "No startup status was received. Exit and reopen ZCode. If it fails again, provide the diagnostics to support.",
+  "startup.global.error.process_spawn_failed":
+    "Could not start the storage preparation process. Check installation integrity and permissions, then reopen ZCode.",
+  "startup.global.error.bootstrap_crash_before_handshake":
+    "The storage preparation process crashed before completing the startup handshake. Export logs and share the diagnostics.",
+  "startup.global.error.silent_exit_without_verdict":
+    "The storage preparation process exited without reporting a completion verdict (channel loss). Export logs and share the diagnostics.",
   "startup.global.error.transport_closed":
     "The preparation process exited or disconnected. Exit and reopen ZCode to check the migration records again.",
   "startup.global.error.unsupported_runtime":

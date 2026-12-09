@@ -16,6 +16,7 @@ import {
 } from "./policy.mjs";
 import { loadWorkspace } from "./resolver.mjs";
 import { cycleViolations, unmanagedNewFileViolations, violation } from "./violations.mjs";
+import { isForbiddenBrowserSpecifier } from "../browser-runtime-boundary.mjs";
 
 async function readBaseline(cwd) {
   try {
@@ -36,6 +37,8 @@ export async function checkArchitecture({
   const knownFiles = new Set(files);
   const modulesByFile = new Map(files.map((file) => [file, moduleForFile(file, policy)]));
   const edges = new Map(files.map((file) => [file, []]));
+  const valueEdges = new Map(files.map((file) => [file, []]));
+  const rawValueSpecifiers = new Map(files.map((file) => [file, []]));
   const violations = [];
   const manifestRequiresByModule = new Map();
   const moduleIds = new Set(policy.modules.map((module) => module.id));
@@ -123,9 +126,13 @@ export async function checkArchitecture({
     const source = await fs.readFile(file, "utf8");
     const declarations = importDeclarationsOf(file, source);
     // 边对所有文件建立（含 unmanaged），否则 --changed 的反向闭包与环检测都会缺边；规则只对 managed 生效。
-    for (const { specifier } of declarations) {
+    for (const { specifier, typeOnly } of declarations) {
       const target = resolveImport(file, specifier, knownFiles, workspace);
       if (target) edges.get(file).push(target);
+      if (!typeOnly) {
+        rawValueSpecifiers.get(file).push(specifier);
+        if (target) valueEdges.get(file).push(target);
+      }
     }
     if (policy.global.managedOnly && !module.managed) continue;
 
@@ -293,6 +300,9 @@ export async function checkArchitecture({
 
   if (policy.global.forbidCycles)
     violations.push(...cycleViolations(edges, policy, modulesByFile, cwd));
+  violations.push(
+    ...browserRuntimeBoundaryViolations(policy, valueEdges, rawValueSpecifiers, knownFiles, cwd),
+  );
   if (addedFiles) violations.push(...unmanagedNewFileViolations(addedFiles, policy, cwd));
 
   const baseline = await readBaseline(cwd);
@@ -345,6 +355,64 @@ export async function updateBaseline({ cwd = process.cwd(), violations, scope = 
   const entries = [...merged.values()].sort((a, b) => a.fingerprint.localeCompare(b.fingerprint));
   await fs.writeFile(filename, `${JSON.stringify({ version: 1, violations: entries }, null, 2)}\n`);
   return entries;
+}
+
+export function browserRuntimeBoundaryViolations(
+  policy,
+  valueEdges,
+  rawValueSpecifiers,
+  knownFiles,
+  cwd,
+) {
+  const entrypoints = policy.global.browserRuntimeEntrypoints ?? [];
+  if (entrypoints.length === 0) return [];
+  const visited = new Set();
+  const queue = [];
+  const results = [];
+  for (const relEntry of entrypoints) {
+    const absEntry = path.resolve(cwd, relEntry);
+    if (!knownFiles.has(absEntry)) {
+      results.push(
+        violation({
+          cwd,
+          rule: "browser-runtime-leak",
+          file: absEntry,
+          detail: relEntry,
+          message: `浏览器运行时入口不存在或未纳入架构扫描范围: ${relEntry}`,
+          global: true,
+        }),
+      );
+      continue;
+    }
+    if (!visited.has(absEntry)) {
+      visited.add(absEntry);
+      queue.push(absEntry);
+    }
+  }
+  while (queue.length > 0) {
+    const current = queue.shift();
+    for (const specifier of rawValueSpecifiers.get(current) ?? []) {
+      if (isForbiddenBrowserSpecifier(specifier)) {
+        results.push(
+          violation({
+            cwd,
+            rule: "browser-runtime-leak",
+            file: current,
+            detail: specifier,
+            message: `浏览器运行时闭包禁止值依赖非浏览器模块 "${specifier}"`,
+            global: true,
+          }),
+        );
+      }
+    }
+    for (const next of valueEdges.get(current) ?? []) {
+      if (!visited.has(next)) {
+        visited.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return results;
 }
 
 export { loadPolicy };

@@ -1843,6 +1843,13 @@ global:
   forbidDeepImports: true
   managedOnly: true
   acceptedUpstreamSnapshot: scripts/architecture/upstream-snapshot.json
+  browserRuntimeEntrypoints:
+    - packages/desktop/src/renderer/src/main.tsx
+    - packages/desktop/src/renderer/src/resource-manager.tsx
+    - packages/desktop/src/renderer/src/plugin-sandbox/main.ts
+    - packages/desktop/src/renderer/src/plugin-sandbox/alias.ts
+    - packages/desktop/src/renderer/src/plugin-sandbox/genUi.ts
+    - packages/web/src/main.tsx
 
 exceptions:
   - id: independent-session-schema-declaration-size
@@ -2421,3 +2428,9 @@ exceptions:
     rule: unmanaged-new-file
     paths: [ apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-config.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-holes.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-state.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-world.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/errors.ts, apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-compile.ts ]
     reason: 已准入的引擎与编译产物只增加 world.run 的执行侧授权：脚本声明的命令集（确认窗展示的那一份）随编译产物进引擎、补全时与 askSpecs 一起换成有效脚本的，readWorld 在落 journal、进 driver 之前核验命令在集合里，不在即 UndeclaredWorldRun（docs/dynamic-workflow/authoring.md「Running commands」）。修的是没被批准的命令可经宿主桥静默执行的问题；不新增 owner、协议或模块边界，接管整个 zcode-cli 未受管模块不在本次范围内。
+  - id: database-startup-attribution-unmanaged-edit
+    rule: unmanaged-new-file
+    paths:
+      - packages/desktop/src/main/databaseStartupRelay.ts
+      - packages/services/src/zcode-agent/zcodeStorageStartupGate.ts
+    reason: 已准入的启动中继与协议门只透传结构化退出归因（process_spawn_failed / bootstrap_crash_before_handshake / silent_exit_without_verdict），共享归因逻辑仍在 @zcode/shared；不新增文件、状态 owner 或模块边界，接管整个 desktop/services 未受管目录不在本次重构范围内。

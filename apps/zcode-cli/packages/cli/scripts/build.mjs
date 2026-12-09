@@ -5,6 +5,7 @@ import { build } from "esbuild";
 import sharedPackage from "../../../../../packages/shared/package.json" with { type: "json" };
 import { stageBuiltinProviderConfig } from "../../../../../scripts/builtin-provider-config.mjs";
 import { stageThirdPartyNotices } from "../../../../../scripts/third-party-notices.mjs";
+import { assertCjsBundleInvariants } from "../../../../../scripts/cjs-bundle-invariants.mjs";
 
 const cliRoot = resolve(import.meta.dirname, "..");
 const projectRoot = resolve(cliRoot, "../..");
@@ -138,6 +139,14 @@ export const resolveBuildOptions = (args = [], env = process.env) => {
   };
 };
 
+export const resolvePackageExportTarget = (target) => {
+  if (typeof target === "string") return target;
+  if (target && typeof target === "object") {
+    return target.import ?? target.default ?? target.node ?? target.require ?? null;
+  }
+  return null;
+};
+
 export const resolveBuildAliases = ({
   cliDirectory = cliRoot,
   rootDirectory = projectRoot,
@@ -148,10 +157,17 @@ export const resolveBuildAliases = ({
   ...Object.fromEntries(
     Object.entries(sharedPackage.exports)
       .sort(([a], [b]) => Number(a === ".") - Number(b === "."))
-      .map(([subpath, target]) => [
-        subpath === "." ? "@zcode/shared" : `@zcode/shared/${subpath.slice(2)}`,
-        resolve(rootDirectory, "../../packages/shared", target),
-      ]),
+      .flatMap(([subpath, rawTarget]) => {
+        const target = resolvePackageExportTarget(rawTarget);
+        return target
+          ? [
+              [
+                subpath === "." ? "@zcode/shared" : `@zcode/shared/${subpath.slice(2)}`,
+                resolve(rootDirectory, "../../packages/shared", target),
+              ],
+            ]
+          : [];
+      }),
   ),
   "@zcode/core": resolve(cliDirectory, "../core/dist/index.js"),
 });
@@ -224,6 +240,8 @@ export const buildCli = async ({
   if (!sourcemap) {
     await rm(sourcemapFile, { force: true });
   }
+
+  assertCjsBundleInvariants(outfile);
 
   await chmod(outfile, executableFileMode);
   // zcode.cjs 内联了第三方代码；dist 旁的伴随声明供发行 CLI 与统一分发包（build-zcode）复制。

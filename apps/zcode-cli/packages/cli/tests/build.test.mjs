@@ -13,6 +13,7 @@ import {
   resolveBuildAliases,
   resolveBuildOptions,
   resolveBuildExternal,
+  resolvePackageExportTarget,
 } from "../scripts/build.mjs";
 
 async function withZodFixture(run) {
@@ -207,8 +208,10 @@ test("every shared package export has an exact build alias, including SQLite mig
   );
   const rootDirectory = resolve("/repo/apps/zcode-cli");
   const aliases = resolveBuildAliases({ rootDirectory });
-  for (const [subpath, target] of Object.entries(shared.exports)) {
+  for (const [subpath, rawTarget] of Object.entries(shared.exports)) {
+    const target = resolvePackageExportTarget(rawTarget);
     const name = subpath === "." ? "@zcode/shared" : `@zcode/shared/${subpath.slice(2)}`;
+    assert.ok(target, `missing concrete target for ${subpath}`);
     assert.equal(aliases[name], resolve(rootDirectory, "../../packages/shared", target));
     if (subpath !== ".")
       assert.ok(Object.keys(aliases).indexOf(name) < Object.keys(aliases).indexOf("@zcode/shared"));

@@ -81,10 +81,12 @@ const sharedExports = JSON.parse(await readFile(join(shared, "../package.json"),
 const alias = {
   "@": join(root, "packages/ui/src"),
   ...Object.fromEntries(
-    Object.entries(sharedExports).map(([key, value]) => [
-      key === "." ? "@zcode/shared" : `@zcode/shared/${key.slice(2)}`,
-      resolve(shared, "..", value),
-    ]),
+    Object.entries(sharedExports).flatMap(([key, value]) => {
+      const target = typeof value === "string" ? value : (value?.default ?? value?.import ?? null);
+      return target
+        ? [[key === "." ? "@zcode/shared" : `@zcode/shared/${key.slice(2)}`, resolve(shared, "..", target)]]
+        : [];
+    }),
   ),
   "@modelcontextprotocol/ext-apps": require.resolve("@modelcontextprotocol/ext-apps", {
     paths: [join(root, "packages/ui")],

@@ -80,6 +80,9 @@ function validatePolicy(raw, cwd) {
       : null,
     acceptedUpstreamCommits: raw.global?.acceptedUpstreamCommits ?? [],
     acceptedUpstreamSnapshot: raw.global?.acceptedUpstreamSnapshot ?? null,
+    browserRuntimeEntrypoints: Array.isArray(raw.global?.browserRuntimeEntrypoints)
+      ? raw.global.browserRuntimeEntrypoints.map((entry) => String(entry))
+      : [],
   };
   if (
     !Array.isArray(global.acceptedUpstreamCommits) ||
@@ -213,13 +216,29 @@ export function importDeclarationsOf(file, source) {
         typeOnly: !!clause?.isTypeOnly || allMembersTypeOnly,
       });
     } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-      imports.push({ specifier: node.moduleSpecifier.text, typeOnly: !!node.isTypeOnly });
+      const named = node.exportClause;
+      const allMembersTypeOnly =
+        !!named &&
+        ts.isNamedExports(named) &&
+        named.elements.length > 0 &&
+        named.elements.every((element) => element.isTypeOnly);
+      imports.push({
+        specifier: node.moduleSpecifier.text,
+        typeOnly: !!node.isTypeOnly || allMembersTypeOnly,
+      });
     } else if (
       ts.isImportEqualsDeclaration(node) &&
       ts.isExternalModuleReference(node.moduleReference) &&
       ts.isStringLiteral(node.moduleReference.expression)
     ) {
       imports.push({ specifier: node.moduleReference.expression.text, typeOnly: false });
+    } else if (
+      ts.isCallExpression(node) &&
+      node.expression.kind === ts.SyntaxKind.ImportKeyword &&
+      node.arguments[0] &&
+      ts.isStringLiteral(node.arguments[0])
+    ) {
+      imports.push({ specifier: node.arguments[0].text, typeOnly: false });
     }
     ts.forEachChild(node, visit);
   }

@@ -1,9 +1,12 @@
+import { existsSync, readdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import process from "node:process";
 import { spawn } from "node:child_process";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveSpawnRuntimeOptions } from "../../../scripts/spawn-command.mjs";
+import { assertBuiltBrowserDirectoryClean } from "../../../scripts/browser-runtime-boundary.mjs";
+import { assertCjsBundleInvariants } from "../../../scripts/cjs-bundle-invariants.mjs";
 
 export function resolveDesktopBuildCwd() {
   // tsup / vite 配置里的入口路径都是相对 desktop 包根目录声明的。
@@ -89,6 +92,19 @@ function runCommandAsync(step) {
   });
 }
 
+export function verifyDesktopProductionOutputInvariants({ cwd }) {
+  assertBuiltBrowserDirectoryClean(resolve(cwd, "out/renderer"));
+  assertBuiltBrowserDirectoryClean(resolve(cwd, "out/plugin-sandbox"));
+  const preloadDir = resolve(cwd, "out/preload");
+  if (existsSync(preloadDir)) {
+    for (const entry of readdirSync(preloadDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".cjs")) {
+        assertCjsBundleInvariants(join(preloadDir, entry.name));
+      }
+    }
+  }
+}
+
 export async function runDesktopProductionBuild({ cwd = resolveDesktopBuildCwd() } = {}) {
   await cleanDesktopProductionOutput({ cwd });
   for (const step of createDesktopProductionBuildPlan({ cwd })) {
@@ -101,6 +117,7 @@ export async function runDesktopProductionBuild({ cwd = resolveDesktopBuildCwd()
 
     await runCommandAsync(step);
   }
+  verifyDesktopProductionOutputInvariants({ cwd });
 }
 
 const isEntrypoint = process.argv[1] === fileURLToPath(import.meta.url);

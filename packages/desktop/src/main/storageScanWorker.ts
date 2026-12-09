@@ -17,6 +17,7 @@ if (!isMainThread && port) {
   const data = workerData as StorageScanWorkerData;
   const controller = new AbortController();
   const post = (message: StorageScanWorkerMessage) => port.postMessage(message);
+  post({ type: "ready" });
   port.on("message", (message: unknown) => {
     if (isStorageScanWorkerCommand(message) && message.type === "abort") {
       controller.abort();

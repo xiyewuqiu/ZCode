@@ -5,10 +5,11 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, join, resolve } from "node:path";
+import { dirname, extname, join, relative, resolve } from "node:path";
 import { keyringPlatformPackage } from "../../../scripts/stage-credential-keyring.mjs";
 import { stripSourceMappingUrlComments } from "./packaged-sourcemap-cleanup.mjs";
 import { collectRuntimeModuleClosureEntries } from "./runtime-dependency-closure.mjs";
@@ -69,6 +70,92 @@ export const REQUIRED_ASAR_RUNTIME_MODULES = [
   "bcrypt-pbkdf",
   "tweetnacl",
 ];
+
+/**
+ * Single source of truth for `asarUnpack` patterns.
+ * Uses `**\/node_modules/...` because app-builder-lib evaluates `asarUnpack`
+ * against the source path relative to `appDir` (`.packaged-staging/node_modules/...`),
+ * rather than the remapped `to: "node_modules"` destination.
+ */
+export function createDesktopAsarUnpackPatterns(targetPlatformKey) {
+  return [
+    "**/node_modules/@vscode/tree-sitter-wasm/wasm/*.wasm",
+    "**/node_modules/web-tree-sitter/**/*.wasm",
+    "**/node_modules/@napi-rs/keyring-*/**/*.node",
+    `**/node_modules/node-pty/prebuilds/${targetPlatformKey}/**`,
+    "**/node_modules/ssh2/util/*.exe",
+  ];
+}
+
+export function isExpectedUnpackedRuntimeFile(normalizedAsarRelativePath, targetPlatformKey) {
+  if (/\.(?:node|dll|dylib|exe|wasm)$/i.test(normalizedAsarRelativePath)) {
+    return true;
+  }
+  return (
+    normalizedAsarRelativePath ===
+    `node_modules/node-pty/prebuilds/${targetPlatformKey}/spawn-helper`
+  );
+}
+
+/**
+ * Verify in `beforePack` that every staged file requiring extraction out of `app.asar`
+ * actually matches `app-builder-lib`'s `asarUnpack` filter using its source path on disk.
+ */
+export function verifyStagedAsarUnpackCoverage({
+  stagedNodeModulesDir,
+  desktopPackageRoot,
+  patterns,
+  targetPlatformKey,
+}) {
+  const { getFileMatchers } = requireFromManifest("app-builder-lib/out/fileMatcher");
+  const matchers = getFileMatchers(
+    { asarUnpack: patterns },
+    "asarUnpack",
+    resolve(desktopPackageRoot, "dist", "app"),
+    {
+      macroExpander: (value) => value,
+      customBuildOptions: {},
+      globalOutDir: resolve(desktopPackageRoot, "dist"),
+      defaultSrc: desktopPackageRoot,
+    },
+  );
+  const unpackFilter = matchers?.[0]?.createFilter();
+  if (!unpackFilter) {
+    throw new Error("[desktop-runtime-manifest] Failed to construct app-builder-lib asarUnpack matcher");
+  }
+
+  const missed = [];
+  function walkStaged(currentDir) {
+    for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
+      const fullPath = join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        walkStaged(fullPath);
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const asarRelativePath = `node_modules/${relative(stagedNodeModulesDir, fullPath).replaceAll("\\", "/")}`;
+      if (!isExpectedUnpackedRuntimeFile(asarRelativePath, targetPlatformKey)) {
+        continue;
+      }
+      const stat = statSync(fullPath);
+      if (!unpackFilter(fullPath, stat)) {
+        missed.push(relative(desktopPackageRoot, fullPath).replaceAll("\\", "/"));
+      }
+    }
+  }
+
+  if (existsSync(stagedNodeModulesDir)) {
+    walkStaged(stagedNodeModulesDir);
+  }
+
+  if (missed.length > 0) {
+    throw new Error(
+      `[desktop-runtime-manifest] staged files missed by electron-builder asarUnpack (source path filter):\n- ${missed.join("\n- ")}`,
+    );
+  }
+}
 
 const CONTEXT_ENGINE_VSCODE_ALLOWED_FILES = new Set([
   "package.json",

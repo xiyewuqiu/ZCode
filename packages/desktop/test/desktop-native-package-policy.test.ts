@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -9,8 +10,10 @@ import {
 import {
   ASAR_RUNTIME_MODULE_ROOTS,
   CONTEXT_ENGINE_GRAMMAR_WASM_FILES,
+  createDesktopAsarUnpackPatterns,
   isPackagedRuntimeModuleSkipped,
   shouldIncludePackagedRuntimeFile,
+  verifyStagedAsarUnpackCoverage,
 } from "../scripts/desktop-runtime-manifest.mjs";
 
 describe("desktop native package policy", () => {
@@ -233,10 +236,74 @@ describe("desktop runtime manifest pruning", () => {
       }),
     ).toBe(false);
     expect(
+      findDesktopNativePackageViolations(
+        parseAsarListWithPackState(
+          [
+            "pack   : /node_modules/web-tree-sitter/tree-sitter.wasm",
+            "unpack : /node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter-typescript.wasm",
+          ].join("\n"),
+        ),
+        "win32-x64",
+      ),
+    ).toEqual([expect.stringContaining("packed payload")]);
+
+    expect(
       isPackagedRuntimeModuleSkipped({
         moduleName: "cpu-features",
         targetPlatformKey: "win32-x64",
       }),
     ).toBe(true);
+  });
+
+  it("beforePack 的 asarUnpack 前置检查必须捕获源路径不包含 node_modules 的配置错位", () => {
+    const fakeDesktopRoot = mkdtempSync(resolve(tmpdir(), "zcode-unpack-coverage-"));
+    try {
+      const validStagedDir = resolve(fakeDesktopRoot, ".packaged-staging/node_modules");
+      mkdirSync(resolve(validStagedDir, "node-pty/prebuilds/win32-x64"), { recursive: true });
+      mkdirSync(resolve(validStagedDir, "@vscode/tree-sitter-wasm/wasm"), { recursive: true });
+      mkdirSync(resolve(validStagedDir, "ssh2/util"), { recursive: true });
+      writeFileSync(resolve(validStagedDir, "node-pty/prebuilds/win32-x64/pty.node"), "x");
+      writeFileSync(resolve(validStagedDir, "node-pty/prebuilds/win32-x64/winpty-agent.exe"), "x");
+      writeFileSync(
+        resolve(validStagedDir, "@vscode/tree-sitter-wasm/wasm/tree-sitter-typescript.wasm"),
+        "x",
+      );
+      writeFileSync(resolve(validStagedDir, "ssh2/util/pageant.exe"), "x");
+
+      const patterns = createDesktopAsarUnpackPatterns("win32-x64");
+      expect(() =>
+        verifyStagedAsarUnpackCoverage({
+          stagedNodeModulesDir: validStagedDir,
+          desktopPackageRoot: fakeDesktopRoot,
+          patterns,
+          targetPlatformKey: "win32-x64",
+        }),
+      ).not.toThrow();
+
+      // 回归场景：若 staging 目录不带 `node_modules` 段，或 asarUnpack 写裸 `node_modules/...`，
+      // app-builder-lib 按源路径过滤时会全部漏掉。
+      expect(() =>
+        verifyStagedAsarUnpackCoverage({
+          stagedNodeModulesDir: validStagedDir,
+          desktopPackageRoot: fakeDesktopRoot,
+          patterns: ["node_modules/node-pty/prebuilds/win32-x64/**"],
+          targetPlatformKey: "win32-x64",
+        }),
+      ).toThrow(/missed by electron-builder asarUnpack/i);
+
+      const brokenStagedDir = resolve(fakeDesktopRoot, ".packaged-node-modules");
+      mkdirSync(resolve(brokenStagedDir, "node-pty/prebuilds/win32-x64"), { recursive: true });
+      writeFileSync(resolve(brokenStagedDir, "node-pty/prebuilds/win32-x64/pty.node"), "x");
+      expect(() =>
+        verifyStagedAsarUnpackCoverage({
+          stagedNodeModulesDir: brokenStagedDir,
+          desktopPackageRoot: fakeDesktopRoot,
+          patterns,
+          targetPlatformKey: "win32-x64",
+        }),
+      ).toThrow(/missed by electron-builder asarUnpack/i);
+    } finally {
+      rmSync(fakeDesktopRoot, { force: true, recursive: true });
+    }
   });
 });

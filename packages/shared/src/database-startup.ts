@@ -11,10 +11,82 @@ export const databaseStartupErrorCodeSchema = z.enum([
   "schema_mismatch",
   "sql_failed",
   "startup_status_timeout",
+  "process_spawn_failed",
+  "bootstrap_crash_before_handshake",
+  "silent_exit_without_verdict",
   "transport_closed",
   "unsupported_runtime",
 ]);
 export type DatabaseStartupErrorCode = z.infer<typeof databaseStartupErrorCodeSchema>;
+
+export function appendBoundedDiagnosticTail(
+  current: string,
+  chunk: unknown,
+  maxChars = 8_192,
+): string {
+  const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk ?? "");
+  if (!text) {
+    return current;
+  }
+  const combined = `${current}${text}`;
+  return combined.length <= maxChars ? combined : combined.slice(combined.length - maxChars);
+}
+
+export function classifyUnexpectedProcessExit(options: {
+  handshakeReceived: boolean;
+  code?: number | null;
+  signal?: string | null;
+  spawnError?: unknown;
+}): DatabaseStartupErrorCode {
+  if (options.spawnError) {
+    const code =
+      typeof options.spawnError === "object" && options.spawnError !== null
+        ? (options.spawnError as { code?: unknown }).code
+        : undefined;
+    if (
+      !options.handshakeReceived &&
+      code !== "ENOENT" &&
+      code !== "EACCES" &&
+      code !== "EPERM" &&
+      code !== "ERR_WORKER_PATH"
+    ) {
+      return "bootstrap_crash_before_handshake";
+    }
+    return "process_spawn_failed";
+  }
+  if (options.code === 0 && !options.signal) {
+    return "silent_exit_without_verdict";
+  }
+  if (!options.handshakeReceived) {
+    return "bootstrap_crash_before_handshake";
+  }
+  return "transport_closed";
+}
+
+export function extractProcessSystemCode(options: {
+  code?: number | null;
+  signal?: string | null;
+  stderrTail?: string;
+  error?: unknown;
+}): string | undefined {
+  const details = options.error ? databaseStartupErrorDetails(options.error) : {};
+  if (details.systemCode) {
+    return details.systemCode;
+  }
+  if (options.stderrTail) {
+    const nodeCodeMatch = /\b(ERR_[A-Z0-9_]{2,60})\b/.exec(options.stderrTail);
+    if (nodeCodeMatch) {
+      return nodeCodeMatch[1];
+    }
+  }
+  if (typeof options.signal === "string" && /^[A-Z_0-9]{1,32}$/.test(options.signal)) {
+    return options.signal;
+  }
+  if (typeof options.code === "number" && Number.isSafeInteger(options.code)) {
+    return options.code === 0 ? "EXIT_0_NO_VERDICT" : `EXIT_${options.code}`;
+  }
+  return undefined;
+}
 
 /** 原始结构化 cause 比外层通用包装更准确；禁止从错误文案推断满盘或 OOM。 */
 export function classifyDatabaseStartupError(error: unknown): DatabaseStartupErrorCode {
@@ -117,7 +189,10 @@ export function canRetryDatabaseStartup(
     state.failedPhase !== "starting_services" &&
     ![
       "corrupt",
-          "schema_mismatch",
+      "schema_mismatch",
+      "process_spawn_failed",
+      "bootstrap_crash_before_handshake",
+      "silent_exit_without_verdict",
       "transport_closed",
       "startup_status_timeout",
       "unsupported_runtime",

@@ -3,6 +3,9 @@ import { resolve as resolvePath } from "node:path";
 import { Worker } from "node:worker_threads";
 import { createInterface } from "node:readline";
 import {
+  appendBoundedDiagnosticTail,
+  classifyUnexpectedProcessExit,
+  extractProcessSystemCode,
   zcodeStoragePreparationFrameSchema,
   type DatabaseStartupState,
 } from "@zcode/shared";
@@ -16,13 +19,26 @@ const statusError = (
   details?: {
     sqliteCode?: number;
     systemCode?: string;
+    cause?: unknown;
+    workerExitCode?: number | null;
+    workerStderr?: string;
+    handshakeReceived?: boolean;
   },
 ) =>
-  Object.assign(new Error(`Storage preparation failed: ${kind}`), {
-    kind,
-    errcode: details?.sqliteCode,
-    code: details?.systemCode,
-  });
+  Object.assign(
+    new Error(
+      `Storage preparation failed: ${kind}`,
+      details?.cause !== undefined ? { cause: details.cause } : undefined,
+    ),
+    {
+      kind,
+      errcode: details?.sqliteCode,
+      code: details?.systemCode,
+      workerExitCode: details?.workerExitCode,
+      workerStderr: details?.workerStderr,
+      handshakeReceived: details?.handshakeReceived,
+    },
+  );
 
 /**
  * Host 直接调用统一基线入口；取消和有界等锁由初始化所有者处理。
@@ -66,8 +82,11 @@ export async function prepareSessionStorage(options: {
     let settled = false;
     let prepared = false;
     let pathReceived = false;
+    let handshakeReceived = false;
     let preparedPath: string | undefined;
     let failure: unknown;
+    let workerError: unknown;
+    let stderrTail = "";
     const terminate = () => {
       void child.terminate();
     };
@@ -80,8 +99,10 @@ export async function prepareSessionStorage(options: {
       terminate();
     }, 30_000);
     options.signal.addEventListener("abort", abort, { once: true });
-    // stdout 只有有界控制帧，stderr 排空但不把可能含本地路径的原始文本上报。
-    child.stderr.resume();
+    // Keep bounded stderr tail for crash attribution instead of draining to /dev/null.
+    child.stderr.on("data", (chunk: unknown) => {
+      stderrTail = appendBoundedDiagnosticTail(stderrTail, chunk);
+    });
     input.on("error", (error) => {
       failure ??= error;
       terminate();
@@ -90,6 +111,7 @@ export async function prepareSessionStorage(options: {
       try {
         if (line.length > 65536) throw statusError("transport_closed");
         const frame = zcodeStoragePreparationFrameSchema.parse(JSON.parse(line));
+        handshakeReceived = true;
         clearTimeout(firstStateTimer);
         if (frame.method === "startup/storagePath") {
           if (pathReceived) throw statusError("transport_closed");
@@ -127,7 +149,15 @@ export async function prepareSessionStorage(options: {
       }
     });
     child.once("error", (error) => {
-      failure ??= error;
+      workerError ??= error;
+      failure ??= statusError(
+        classifyUnexpectedProcessExit({ handshakeReceived, spawnError: error }),
+        {
+          cause: error,
+          systemCode: extractProcessSystemCode({ error, stderrTail }),
+          handshakeReceived,
+        },
+      );
     });
     child.once("exit", (code) => {
       settled = true;
@@ -137,7 +167,28 @@ export async function prepareSessionStorage(options: {
       if (code === 0 && prepared && !failure) {
         if (preparedPath) options.preparedPaths?.add(preparedPath);
         resolve();
-      } else reject(failure ?? statusError("transport_closed"));
+        return;
+      }
+      const trimmedStderr = stderrTail.trim();
+      const attributedError =
+        failure ??
+        statusError(
+          classifyUnexpectedProcessExit({ handshakeReceived, code, spawnError: workerError }),
+          {
+            systemCode: extractProcessSystemCode({ code, stderrTail: trimmedStderr, error: workerError }),
+            workerExitCode: code,
+            workerStderr: trimmedStderr || undefined,
+            handshakeReceived,
+          },
+        );
+      if (attributedError && typeof attributedError === "object") {
+        Object.assign(attributedError, {
+          workerExitCode: code,
+          workerStderr: trimmedStderr || undefined,
+          handshakeReceived,
+        });
+      }
+      reject(attributedError);
     });
     if (options.signal.aborted) abort();
   });

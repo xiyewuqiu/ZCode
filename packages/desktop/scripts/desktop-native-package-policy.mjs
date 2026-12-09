@@ -111,7 +111,7 @@ export function parseAsarListWithPackState(output) {
 }
 
 function isNativeRuntimeFile(path, targetPlatformKey) {
-  if (/\.(?:node|dll|dylib|exe)$/i.test(path)) return true;
+  if (/\.(?:node|dll|dylib|exe|wasm)$/i.test(path)) return true;
   return path === `/node_modules/node-pty/prebuilds/${targetPlatformKey}/spawn-helper`;
 }
 
