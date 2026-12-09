@@ -21,7 +21,7 @@ async function main(): Promise<void> {
   });
   const topicResourcePeers = createTopicResourcePeers();
   const serverId = resolveHttpServerId();
-  const { services, workspaceIdentityMapper, migrationFailedPathCount } =
+  const { services, workspaceIdentityMapper } =
     await createServerHostServices({
       topicResourceRelayChannel: (request) => topicResourcePeers.getChannel(request),
       sourceServerId: serverId,
@@ -35,7 +35,6 @@ async function main(): Promise<void> {
   createHttpServer(services, port, {
     serverId,
     workspaceIdentityMapper,
-    migrationFailedPathCount,
     virtualProjects: true,
     topicResourcePeers,
     host: listenHost,

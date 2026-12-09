@@ -85,7 +85,7 @@ export async function runServerCore(generation: number): Promise<void> {
   // 同一份清单里，远端更新、停止与重启前的确认因此会提示。服务先于 tracker 创建，回调晚绑定。
   let worktreeActivities: readonly SourceServerRunningTask[] = [];
   let onWorktreeActivity: () => void = () => {};
-  const { services, workspaceIdentityMapper, migrationFailedPathCount } =
+  const { services, workspaceIdentityMapper } =
     await createServerHostServices({
       sourceServerId,
       zcodeBuiltinProviderConfigFilePath,
@@ -110,7 +110,6 @@ export async function runServerCore(generation: number): Promise<void> {
   const http = await createCoreHttpServer(services, {
     serverId: sourceServerId,
     ingressToken,
-    migrationFailedPathCount,
     workspaceIdentityMapper,
     topicResourcePeers,
   });

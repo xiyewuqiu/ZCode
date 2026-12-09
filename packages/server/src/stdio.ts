@@ -9,9 +9,9 @@ import {
 } from "@zcode/rpc";
 import {
   IZCodeAgentService,
-  createZCodeAgentConnectionScope,
   type ServiceCollection,
 } from "@zcode/services";
+import { createZCodeAgentConnectionScope } from "@zcode/services/node";
 
 /**
  * Wrap process.stdin/stdout as an ISocket for RPC communication.

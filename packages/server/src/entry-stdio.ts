@@ -1,4 +1,4 @@
-import { migrateApplicationStorage, createSettingService } from "@zcode/services/node";
+import { initializeApplicationStorage } from "@zcode/services/node";
 import {
   disposeServiceResourcesAndWait,
   getAppConfigDir,
@@ -18,7 +18,6 @@ import { prepareServerCredentialStorage } from "@zcode/shared/credential-securit
 import { createStdioServer } from "./stdio.js";
 import { registerStdioProcessLifecycle } from "./stdio-lifecycle.js";
 import { createStdioServices } from "./stdioServices.js";
-import { ensureRemoteServerDeviceMid } from "./stdioDeviceMid.js";
 import {
   materializeBundledZCodeBuiltinProviderConfig,
   readBundledZCodeBuiltinProviderConfig,
@@ -59,10 +58,6 @@ async function main() {
   const ack = await waitForAck();
   log(`client connected: ${ack.clientId} (v${ack.version})`);
 
-  // 远端主机没有 Desktop main，没人写 telemetry-state.json，services 发往 ZCode endpoint
-  // 的请求缺 X-Device-Mid，Start Plan 的 billing/balance 被拒。远端 server 是本机设备身份的
-  // 生命周期所有者，必须在 services 创建前确保 deviceMid 存在（详见 stdioDeviceMid.ts）。
-  await ensureRemoteServerDeviceMid({ log });
   if (process.argv.includes("--prepare-credentials")) {
     await prepareServerCredentialStorage({ filePath: getCredentialsFilePath() });
   }
@@ -73,7 +68,7 @@ async function main() {
     environmentConfigRoot: getAppConfigDir(),
     content: readBundledZCodeBuiltinProviderConfig(),
   });
-  await migrateApplicationStorage(await createSettingService().get());
+  await initializeApplicationStorage();
   const { authorityModeParseResult, services } = await createStdioServices({
     env: process.env,
     zcodeBuiltinProviderConfigFilePath,

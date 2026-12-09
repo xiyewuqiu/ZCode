@@ -1,10 +1,25 @@
 import { z } from "zod";
-import {
-  resolveClientConfigRefreshIntervalMs,
-  resolveOptionalZCodeAuthorization,
-  type ZCodeJwtTokenResolver,
-} from "@zcode/shared";
+import { resolveOptionalZCodeAuthorization, type ZCodeJwtTokenResolver } from "@zcode/shared";
 import { decodeZCodeBuiltinRelease, type ZCodeBuiltinRelease } from "./zcode-builtin-release.js";
+
+const REFRESH_INTERVAL_DEFAULT_SECONDS = 3600;
+const REFRESH_INTERVAL_MIN_SECONDS = 60;
+const REFRESH_INTERVAL_MAX_SECONDS = 3600;
+
+function resolveClientConfigRefreshIntervalMs(configs: unknown): number {
+  const value =
+    configs && typeof configs === "object" && !Array.isArray(configs)
+      ? (configs as Record<string, unknown>).clientConfigRefreshIntervalSeconds
+      : undefined;
+  const seconds =
+    typeof value === "number" && Number.isFinite(value) && value > 0
+      ? Math.min(
+          Math.max(Math.floor(value), REFRESH_INTERVAL_MIN_SECONDS),
+          REFRESH_INTERVAL_MAX_SECONDS,
+        )
+      : REFRESH_INTERVAL_DEFAULT_SECONDS;
+  return seconds * 1000;
+}
 
 const clientConfigSchema = z
   .object({

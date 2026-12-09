@@ -23,7 +23,6 @@ import { TOPIC_RESOURCE_RELAY_CHANNEL } from "@zcode/shared";
 import {
   ServiceCollection,
   IZCodeAgentService,
-  createZCodeAgentConnectionScope,
   IBotsService,
   IProviderProvisioningTargetService,
 } from "@zcode/services";
@@ -40,6 +39,7 @@ import {
   type ServerRemoteWorkspaceInfo,
 } from "@zcode/shared";
 import {
+  createZCodeAgentConnectionScope,
   SourceServerWorkspaceIdentityChannelServer,
   type SourceServerWorkspaceIdentityMapper,
 } from "@zcode/services/node";
@@ -144,7 +144,6 @@ export interface HttpServerOptions {
   topicResourcePeers?: TopicResourcePeers;
   serverId?: string;
   virtualProjects?: boolean;
-  migrationFailedPathCount?: number;
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
   name?: string;
   /** 仅允许回环地址；缺省 127.0.0.1，非回环值会让 createHttpServer 拒绝启动。 */
@@ -191,14 +190,11 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
     authRequired: false,
     workspaces: resolveServerWorkspaces(options),
     compatibility: ZCODE_COMPATIBILITY_MANIFEST,
-    migration: { failedPathCount: options.migrationFailedPathCount ?? 0 },
     identity: { osUser: resolveServerOsUser(), hostname: hostname() },
     capabilities: {
       desktopContinuous: true,
       websocketRpc: true,
       ...(options.virtualProjects ? { virtualProjects: true } : {}),
-      processResourceTelemetry: true,
-      remoteConversationTelemetry: true,
     },
   });
 }

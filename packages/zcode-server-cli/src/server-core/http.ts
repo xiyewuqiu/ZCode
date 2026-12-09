@@ -1,4 +1,3 @@
-import { scopeConversationShareServiceForAttachment } from "@zcode/services/node";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { hostname } from "node:os";
 import { resolveServerOsUser } from "@zcode/shared/node";
@@ -20,16 +19,15 @@ import {
   type CancellationToken,
 } from "@zcode/rpc";
 import {
-  createZCodeAgentConnectionScope,
   IManagedWorktreeInventoryService,
   IManagedWorktreeService,
   IProviderProvisioningTargetService,
   IZCodeAgentService,
-  IConversationShareService,
   ServiceCollection,
 } from "@zcode/services";
 import {
   createServiceLogger,
+  createZCodeAgentConnectionScope,
   type TopicResourcePeers,
   SourceServerWorkspaceIdentityChannelServer,
   type SourceServerWorkspaceIdentityMapper,
@@ -163,18 +161,6 @@ function exposeWebSocket(
   if (scope) {
     overrides.set(IZCodeAgentService.channelName, scope.service);
   }
-  const shareService = services.getOptional(IConversationShareService);
-  if (shareService) {
-    overrides.set(
-      IConversationShareService.channelName,
-      scopeConversationShareServiceForAttachment(
-        shareService,
-        clientMode,
-        scope?.service,
-        connectionContext,
-      ),
-    );
-  }
   // Provisioning envelope 携带跨 Environment 的 Personal 配置与凭据，只允许受信 Desktop Host
   // 通过 /ws/host 下发；/ws 上的 Web / 手机 replayable 客户端即使知道频道名，也只能拿到抛错 stub，
   // 不能把凭据写进本 Source Server。
@@ -224,7 +210,6 @@ export async function createCoreHttpServer(
     port?: number;
     serverId?: string;
     ingressToken?: string;
-    migrationFailedPathCount?: number;
     hostCapabilityStore?: HostCapabilityStore;
     workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
     topicResourcePeers?: TopicResourcePeers;
@@ -247,14 +232,11 @@ export async function createCoreHttpServer(
     authRequired: Boolean(ingressToken),
     workspaces: [],
     compatibility: ZCODE_COMPATIBILITY_MANIFEST,
-    migration: { failedPathCount: options.migrationFailedPathCount ?? 0 },
     identity: { osUser: resolveServerOsUser(), hostname: hostname() },
     capabilities: {
       desktopContinuous: true,
       websocketRpc: true,
       virtualProjects: true,
-      processResourceTelemetry: true,
-      remoteConversationTelemetry: true,
       managedWorktrees: true,
     },
   });

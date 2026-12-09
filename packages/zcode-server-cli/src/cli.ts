@@ -6,7 +6,6 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { isPublicZCodeErrorCode, ZCODE_VERSION, type PublicZCodeErrorCode } from "@zcode/shared";
 import { prepareServerCredentialFile } from "@zcode/shared/credential-security";
-import { SourceServerWorkspaceAliasRepo } from "@zcode/services/node";
 import {
   CORE_KILL_TIMEOUT_MS,
   CORE_READY_TIMEOUT_MS,
@@ -68,7 +67,6 @@ export interface CliIO {
 export interface ServerCliRuntimeOptions {
   bundledAgentWiring?: BundledAgentWiring | null;
   proxyStdioStreams?: { input: Readable; output: Writable };
-  workspaceAliasRepo?: Pick<SourceServerWorkspaceAliasRepo, "retryFailedWorkspace">;
   /** process/service manager 是更新协调器的外部边界；测试可注入受控实现。 */
   updateDaemonHandoff?: UpdateDaemonHandoff;
 }
@@ -132,7 +130,6 @@ export async function runServerCli(
     }
     const proxyStdioRequested =
       command === "proxy-stdio" || (command === "server" && parsed.argv[1] === "proxy-stdio");
-    const migrateRetryRequested = command === "migrate" && parsed.argv[1] === "retry";
     if (!command) {
       return await (io.legacyDelegate?.(parsed.argv) ?? delegateLegacyCli(parsed.argv, io));
     }
@@ -140,8 +137,7 @@ export async function runServerCli(
     // identity。生命周期命令统一在 IO 前收敛 root，避免第二个 Supervisor 绕过探测重复注册。
     const layout =
       ["serve", "status", "stop", "restart", "update", "uninstall"].includes(command) ||
-      proxyStdioRequested ||
-      migrateRetryRequested
+      proxyStdioRequested
         ? await resolveCanonicalServerLayout(parsed.layout.serverRoot)
         : parsed.layout;
     if (["serve", "update"].includes(command) && parsed.argv.includes("--prepare-credentials")) {
@@ -171,17 +167,6 @@ export async function runServerCli(
         );
         return 1;
       }
-    }
-    if (migrateRetryRequested) {
-      const pathIndex = parsed.argv.indexOf("--path");
-      const workspacePath = pathIndex >= 0 ? parsed.argv[pathIndex + 1] : undefined;
-      if (!workspacePath) throw new Error("migrate retry requires --path");
-      if (!isAbsolute(workspacePath)) throw new Error("migrate retry --path must be absolute");
-      const result = await (
-        runtimeOptions.workspaceAliasRepo ?? new SourceServerWorkspaceAliasRepo()
-      ).retryFailedWorkspace(workspacePath);
-      stdout(io, json ? { ok: true, ...result } : `Migration recovered: ${result.canonicalKey}`);
-      return 0;
     }
     switch (command) {
       case "serve":
