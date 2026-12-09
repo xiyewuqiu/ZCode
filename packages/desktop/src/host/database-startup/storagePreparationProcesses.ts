@@ -8,9 +8,12 @@ import {
   type DatabaseStartupState,
 } from "@zcode/shared";
 import { resolveDefaultZCodeAgentCommand } from "@zcode/services/storage-startup";
+import { prepareTasksStorage } from "./tasksStoragePreparation.js";
 
 type Phase = NonNullable<DatabaseStartupState["databasePhase"]>;
 import { workerMessageSchema } from "./contract.js";
+
+const WORKER_STDERR_LIMIT = 2_048;
 const statusError = (
   kind: string,
   details?: {
@@ -30,7 +33,46 @@ const statusError = (
       databaseId && details?.migration ? { databaseId, migration: details.migration } : undefined,
   });
 
-export function prepareHostStorage(
+/**
+ * Worker 一帧都没有就退出时，宿主拿不到任何迁移结论；但准备逻辑本身幂等（迁移账本与
+ * 已准备标记都在库内），所以这里在宿主内联重跑一次，避免单个 Worker 静默失败把启动
+ * 永久钉死在数据库阶段。非静默失败仍按原契约直接上报。
+ */
+export async function prepareHostStorage(
+  path: string,
+  report: (phase: Phase, migration?: DatabaseMigrationFacts) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  try {
+    await runHostStorageWorker(path, report, signal);
+    return;
+  } catch (error) {
+    if (!isSilentWorkerExit(error)) throw error;
+    // host 进程的 console 已由 index.ts 接入 host 日志中继，失败原因必须留下可诊断线索。
+    console.warn(
+      "[tasks-storage] storage worker exited without any frame, preparing task storage in host",
+      {
+        exitCode: readWorkerField(error, "workerExitCode"),
+        stderr: readWorkerField(error, "workerStderr"),
+      },
+    );
+  }
+  await prepareTasksStorage({ path }, (phase, migration) => report(phase, migration));
+}
+
+function isSilentWorkerExit(error: unknown): boolean {
+  return (
+    Boolean(error) &&
+    typeof error === "object" &&
+    (error as { silentWorkerExit?: unknown }).silentWorkerExit === true
+  );
+}
+
+function readWorkerField(error: unknown, key: string): unknown {
+  return error && typeof error === "object" ? (error as Record<string, unknown>)[key] : undefined;
+}
+
+function runHostStorageWorker(
   path: string,
   report: (phase: Phase, migration?: DatabaseMigrationFacts) => void,
   signal: AbortSignal,
@@ -38,10 +80,16 @@ export function prepareHostStorage(
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL("./tasksStorageWorker.js", import.meta.url), {
       workerData: { path },
+      // Worker 崩溃/加载失败的原始 stderr 是唯一可诊断线索，宿主日志中继会丢弃它的管道输出。
+      stderr: true,
     });
     let done = false;
     let failure: unknown;
     let firstState = false;
+    let stderrTail = "";
+    worker.stderr?.on("data", (chunk: Buffer | string) => {
+      stderrTail = `${stderrTail}${String(chunk)}`.slice(-WORKER_STDERR_LIMIT);
+    });
     const firstStateTimer = setTimeout(() => {
       failure = statusError("startup_status_timeout");
       void worker.terminate();
@@ -71,8 +119,21 @@ export function prepareHostStorage(
     worker.once("exit", (code) => {
       clearTimeout(firstStateTimer);
       signal.removeEventListener("abort", abort);
-      if (done && code === 0 && !failure && firstState) resolve();
-      else reject(failure ?? statusError("transport_closed"));
+      if (done && code === 0 && !failure && firstState) {
+        resolve();
+        return;
+      }
+      const reason: unknown = failure ?? statusError("transport_closed");
+      if (reason && typeof reason === "object") {
+        // 首帧都没到的静默退出在宿主侧表示"执行者结果不可信"，标记后走内联兜底。
+        if (!failure && !firstState) Object.assign(reason, { silentWorkerExit: true });
+        const stderr = stderrTail.trim();
+        Object.assign(reason, {
+          workerExitCode: code,
+          ...(stderr ? { workerStderr: stderr } : {}),
+        });
+      }
+      reject(reason);
     });
     if (signal.aborted) abort();
   });
