@@ -130,9 +130,13 @@ describe("browser runtime boundary & bundle artifact invariants", () => {
     expect(rules).toContain("broken-create-require");
 
     const goodCode = [
+      '#!/usr/bin/env node',
       'var __zcode_module_url = require("node:url").pathToFileURL(__filename).href;',
+      'const parserRegexWithQuote = /\'|"/;',
       'const docNote = "createRequire(import.meta.url) var import_meta = {}";',
+      "const childTemplate = `import { fileURLToPath } from 'node:url'; fileURLToPath(import.meta.url);`;",
       "const req = require('node:module').createRequire(__zcode_module_url);",
+      "void parserRegexWithQuote; void docNote; void childTemplate; void req;",
     ].join("\n");
     expect(findCjsBundleInvariantViolations({ code: goodCode, filePath: "good.cjs" })).toEqual([]);
   });

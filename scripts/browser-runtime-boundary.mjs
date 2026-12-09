@@ -20,8 +20,8 @@ export const NODE_ONLY_WORKSPACE_SUBPATHS = new Set([
 ]);
 
 const NODE_ONLY_WORKSPACE_FILE_PATTERNS = [
-  /packages[/\\]shared[/\\]src[/\\](?:node\.ts|node[/\\]|credential-security[/\\]|sqlite-storage[/\\])/,
-  /packages[/\\]services[/\\]src[/\\](?:node\.ts|project-storage[/\\]|cua-permission-broker[/\\]index\.ts|process[/\\]processTreeTerminator\.ts)/,
+  /packages[/\\]shared[/\\]src[/\\](?:node\.ts|node[/\\]|credential-security[/\\](?!contract\.ts)|sqlite-storage[/\\])/,
+  /packages[/\\]services[/\\]src[/\\](?:node\.ts|project-storage[/\\](?!.*contract\.ts$)|cua-permission-broker[/\\](?:index\.ts|windowsCua|cuaPipSessionService\.ts|cuaAgentAdmissionGate\.ts|cuaStandaloneStatusLaunch\.ts)|process[/\\]processTreeTerminator\.ts)/,
 ];
 
 export const FORBIDDEN_BROWSER_PACKAGES = new Set([

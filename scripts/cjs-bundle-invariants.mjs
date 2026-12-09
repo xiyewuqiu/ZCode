@@ -4,114 +4,77 @@ import ts from "typescript";
 const IMPORT_META_OBJECT_NAME_RE = /^import_meta\d*$/;
 
 /**
- * Scan compiled CJS bundle tokens (ignoring comments and string literals) for
- * unlowered `import.meta` accesses, esbuild's empty `var import_meta = {}`
- * fallback, and `createRequire(undefined / {} / void 0)` traps.
+ * Walk a compiled CJS AST (using TypeScript's full JS parser so regex literals
+ * and template strings never desynchronize string boundaries) to catch:
+ * - unlowered `import.meta` accesses
+ * - esbuild's empty `var import_meta = {}` fallback
+ * - `createRequire(...)` called with `undefined`, `void 0`, `{}`, `()`, or `import_meta*`
  */
 export function findCjsBundleInvariantViolations({ code, filePath = "<cjs-bundle>" }) {
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, true, ts.LanguageVariant.Standard, code);
+  const sourceFile = ts.createSourceFile(
+    filePath,
+    code,
+    ts.ScriptTarget.Latest,
+    false,
+    ts.ScriptKind.JS,
+  );
   const violations = [];
-  const window = [];
 
-  let token = scanner.scan();
-  while (token !== ts.SyntaxKind.EndOfFileToken) {
-    const text = scanner.getTokenText();
-    window.push({ kind: token, text, pos: scanner.getTokenStart() });
-    if (window.length > 6) {
-      window.shift();
-    }
+  function tokenOffset(node) {
+    return ts.skipTrivia(code, node.pos);
+  }
 
-    const len = window.length;
-
-    // 1. Unlowered `import.meta` (tokens: import . meta)
-    if (
-      len >= 3 &&
-      window[len - 3].kind === ts.SyntaxKind.ImportKeyword &&
-      window[len - 2].kind === ts.SyntaxKind.DotToken &&
-      window[len - 1].kind === ts.SyntaxKind.Identifier &&
-      window[len - 1].text === "meta"
-    ) {
+  function visit(node) {
+    if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
       violations.push({
         file: filePath,
         rule: "unlowered-import-meta",
-        pos: window[len - 3].pos,
+        pos: tokenOffset(node),
         snippet: "import.meta",
       });
-    }
-
-    // 2. esbuild empty CJS lowering `var import_meta = {}`
-    if (
-      len >= 5 &&
-      (window[len - 5].kind === ts.SyntaxKind.VarKeyword ||
-        window[len - 5].kind === ts.SyntaxKind.ConstKeyword ||
-        window[len - 5].kind === ts.SyntaxKind.LetKeyword) &&
-      window[len - 4].kind === ts.SyntaxKind.Identifier &&
-      IMPORT_META_OBJECT_NAME_RE.test(window[len - 4].text) &&
-      window[len - 3].kind === ts.SyntaxKind.EqualsToken &&
-      window[len - 2].kind === ts.SyntaxKind.OpenBraceToken &&
-      window[len - 1].kind === ts.SyntaxKind.CloseBraceToken
+    } else if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      IMPORT_META_OBJECT_NAME_RE.test(node.name.text) &&
+      node.initializer &&
+      ts.isObjectLiteralExpression(node.initializer) &&
+      node.initializer.properties.length === 0
     ) {
       violations.push({
         file: filePath,
         rule: "empty-import-meta-lowering",
-        pos: window[len - 5].pos,
-        snippet: `${window[len - 5].text} ${window[len - 4].text} = {}`,
+        pos: tokenOffset(node),
+        snippet: `${node.name.text} = {}`,
       });
-    }
-
-    // 3. Direct broken createRequire invocations: createRequire(), createRequire(undefined), createRequire({}), createRequire(import_meta...)
-    if (
-      len >= 3 &&
-      window[len - 3].kind === ts.SyntaxKind.Identifier &&
-      window[len - 3].text === "createRequire" &&
-      window[len - 2].kind === ts.SyntaxKind.OpenParenToken &&
-      (window[len - 1].kind === ts.SyntaxKind.CloseParenToken ||
-        window[len - 1].text === "undefined" ||
-        IMPORT_META_OBJECT_NAME_RE.test(window[len - 1].text))
+    } else if (
+      ts.isCallExpression(node) &&
+      ts.isIdentifier(node.expression) &&
+      node.expression.text === "createRequire"
     ) {
-      violations.push({
-        file: filePath,
-        rule: "broken-create-require",
-        pos: window[len - 3].pos,
-        snippet: `createRequire(${window[len - 1].kind === ts.SyntaxKind.CloseParenToken ? "" : window[len - 1].text})`,
-      });
+      const arg = node.arguments[0];
+      const brokenArg =
+        !arg ||
+        (ts.isIdentifier(arg) && arg.text === "undefined") ||
+        ts.isVoidExpression(arg) ||
+        (ts.isObjectLiteralExpression(arg) && arg.properties.length === 0) ||
+        (ts.isPropertyAccessExpression(arg) &&
+          ts.isIdentifier(arg.expression) &&
+          IMPORT_META_OBJECT_NAME_RE.test(arg.expression.text));
+      if (brokenArg) {
+        const start = tokenOffset(node);
+        violations.push({
+          file: filePath,
+          rule: "broken-create-require",
+          pos: start,
+          snippet: code.slice(start, Math.min(code.length, node.end)).slice(0, 80),
+        });
+      }
     }
 
-    if (
-      len >= 4 &&
-      window[len - 4].kind === ts.SyntaxKind.Identifier &&
-      window[len - 4].text === "createRequire" &&
-      window[len - 3].kind === ts.SyntaxKind.OpenParenToken &&
-      window[len - 2].kind === ts.SyntaxKind.VoidKeyword
-    ) {
-      violations.push({
-        file: filePath,
-        rule: "broken-create-require",
-        pos: window[len - 4].pos,
-        snippet: `createRequire(void ${text})`,
-      });
-    }
-
-    if (
-      len >= 4 &&
-      window[len - 4].kind === ts.SyntaxKind.Identifier &&
-      window[len - 4].text === "createRequire" &&
-      window[len - 3].kind === ts.SyntaxKind.OpenParenToken &&
-      window[len - 2].kind === ts.SyntaxKind.OpenBraceToken &&
-      window[len - 1].kind === ts.SyntaxKind.CloseBraceToken
-    ) {
-      violations.push({
-        file: filePath,
-        rule: "broken-create-require",
-        pos: window[len - 4].pos,
-        snippet: "createRequire({})",
-      });
-    }
-
-    // Handle re-scanning after `/` or regex ambiguity gracefully by default TS scanner rules.
-    token = scanner.scan();
+    ts.forEachChild(node, visit);
   }
 
+  visit(sourceFile);
   return violations;
 }
 
