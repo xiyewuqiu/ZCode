@@ -134,8 +134,9 @@ function runHostStorageWorker(
       }
       const reason: unknown = failure ?? statusError("transport_closed");
       if (reason && typeof reason === "object") {
-        // 一帧都没有的静默退出同样表示"执行者结果不可信"。
-        if (!failure && !firstState) markWorkerUnverified(reason);
+        // "没给出结论"= 既没有 done 也没有 failed 帧。worker 可能已经报过 progress 后才退出，
+        // 只看"首帧是否到达"会漏掉这种情况，把启动钉死在数据库阶段。
+        if (failure == null && !done) markWorkerUnverified(reason);
         const stderr = stderrTail.trim();
         Object.assign(reason, {
           workerExitCode: code,
