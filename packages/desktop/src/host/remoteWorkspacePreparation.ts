@@ -8,7 +8,7 @@ import {
 interface RemoteWorkspaceIdentityInput {
   workspacePath: string;
   stableWorkspaceIdentity: string;
-  legacyRouteHint?: string;
+  routeWorkspaceIdentity?: string;
   signal?: AbortSignal;
 }
 

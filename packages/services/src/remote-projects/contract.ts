@@ -1,6 +1,5 @@
 import type {
   RemoteTargetSnapshot,
-  RemoteWorkspaceSessionEntry,
   SourceServerRunningTask,
   SourceServerUpdateTarget,
 } from "@zcode/shared";
@@ -39,10 +38,7 @@ export interface RemoteProjectEntry {
   projectId: string | null;
   name: string;
   roots: ProjectRoot[];
-  legacyWorkspace: RemoteWorkspaceSessionEntry | null;
   lastSyncedAt: number | null;
-  /** 从 3.15 首次升级的混排位置；仅用作控制端排序初值。 */
-  initialPosition?: number;
   /** 远端删除态缓存，仅在为 true 时出现；离线回退据此隐藏，不改变入口归属。 */
   deleted?: true;
 }

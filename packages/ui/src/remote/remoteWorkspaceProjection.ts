@@ -15,34 +15,10 @@ import type { WorkspaceTabState } from "@/store/tabStore.js";
 
 // 旧侧栏 Source 分组（lib/workspaceSourceGroups.ts）随 Group 视图下线；这是其中唯一仍被
 // 远端投影使用的推导，迁到这里以免为 3 行逻辑保留 250 行死文件。
-function getWorkspaceSourceServerId(
-  tab: Pick<WorkspaceTabState, "workspaceIdentity" | "workspacePath" | "remoteTarget">,
-  options: { workspaceHistory?: readonly SourceServerWorkspaceHistoryEntry[] } = {},
-): string | null {
-  // Direct URL Server 不属于 Source 管理域；不能仅凭相同的 identity 格式冒充 Source 设备。
+function getWorkspaceSourceServerId(tab: Pick<WorkspaceTabState, "workspaceIdentity" | "workspacePath" | "remoteTarget">): string | null {
   if (tab.remoteTarget?.kind === "server") return null;
   const parsed = tab.workspaceIdentity ? parseRemoteWorkspaceIdentity(tab.workspaceIdentity) : null;
-  if (parsed?.kind === "server") return parsed.sourceServerId ?? null;
-
-  const legacyWorkspaceIdentity = tab.workspaceIdentity?.trim();
-  if (!legacyWorkspaceIdentity) return null;
-  const matchingSourceServerIds = new Set(
-    options.workspaceHistory
-      ?.filter(
-        (entry) =>
-          entry.workspacePath === tab.workspacePath &&
-          entry.legacyWorkspaceIdentity?.trim() === legacyWorkspaceIdentity &&
-          Boolean(entry.sourceServerId?.trim()),
-      )
-      .map((entry) => entry.sourceServerId!.trim()) ?? [],
-  );
-  // 修复原因：旧版本回退兼容会在 lastWorkspaceSession 中保留 route identity，
-  // 即使 Source Directory 已经确认设备，侧栏也会把同一个 tab 再画成“待识别线路”。
-  // 这里只消费 Directory 已持久化的精确 legacy alias，不改写旧数据，也不按 hostname/账号猜测；
-  // 若换代历史产生歧义则继续保持待识别，避免把 workspace 归到错误设备。
-  return matchingSourceServerIds.size === 1
-    ? (matchingSourceServerIds.values().next().value ?? null)
-    : null;
+  return parsed?.kind === "server" ? parsed.sourceServerId ?? null : null;
 }
 
 export type WorkspaceAttachmentViewState =
@@ -167,9 +143,7 @@ export function buildRemoteWorkspaceProjection(
   const remoteTabs = input.tabs.filter(isRemoteWorkspaceTab);
   const openWorkspaces = remoteTabs.map((tab): RemoteOpenWorkspaceView => {
     const workspaceKey = buildWorkspaceSessionKey(tab);
-    const sourceServerId = getWorkspaceSourceServerId(tab, {
-      workspaceHistory: snapshot?.workspaceHistory,
-    });
+    const sourceServerId = getWorkspaceSourceServerId(tab);
     const source = sourceServerId ? serverById.get(sourceServerId) : undefined;
     const sourceStatus = sourceServerId ? statuses.get(sourceServerId) : undefined;
     const attachment =

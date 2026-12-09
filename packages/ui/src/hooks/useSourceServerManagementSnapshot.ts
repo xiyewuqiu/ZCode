@@ -41,15 +41,13 @@ export function useSourceServerManagementSnapshot(
     let disposed = false;
     let refreshInFlight: Promise<void> | null = null;
     let refreshQueued = false;
-    let migrationRefreshQueued = false;
-    const refresh = (refreshMigrationCounts = false): void => {
+    const refresh = (): void => {
       if (refreshInFlight) {
         refreshQueued = true;
-        migrationRefreshQueued ||= refreshMigrationCounts;
         return;
       }
       refreshInFlight = management
-        .getSnapshot({ refreshMigrationCounts })
+        .getSnapshot()
         .then((next) => {
           if (!disposed) applySnapshot(next);
         })
@@ -62,15 +60,12 @@ export function useSourceServerManagementSnapshot(
           refreshInFlight = null;
           if (!disposed && refreshQueued) {
             refreshQueued = false;
-            const refreshCounts = migrationRefreshQueued;
-            migrationRefreshQueued = false;
-            refresh(refreshCounts);
+            refresh();
           }
         });
     };
-    // 统计完成也会触发目录事件；只有显式进入/刷新页面才主动重读，避免事件反馈形成轮询。
-    refreshRef.current = () => refresh(true);
-    refresh(true);
+    refreshRef.current = () => refresh();
+    refresh();
     const stateSubscription = management.onDidChangeState(() => refresh());
     const directorySubscription = management.onDidChangeDirectory?.(() =>
       refresh(),

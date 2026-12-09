@@ -1,6 +1,5 @@
 /* eslint-disable max-lines -- Source/Profile/Workspace 三实体迁移与凭据重定向需要保持同一事务编排。 */
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
 import { Emitter, type Event } from "@zcode/rpc";
 import {
   buildServerRemoteWorkspaceIdentity,
@@ -22,21 +21,12 @@ import type {
   ISettingService,
   UpdateConnectionProfileInput,
 } from "@zcode/services";
-import {
-  getDataBaseDir,
-  migrateControllerRemoteWorkspaceIdentity,
-  type ControllerRemoteIdentityMigrationReport,
-} from "@zcode/services/node";
 
 export interface SourceServerDirectoryOptions {
   settingService: ISettingService;
   credentialService: ICredentialService;
   createProfileId?: () => string;
   now?: () => number;
-  migrateControllerIdentity?: (input: {
-    oldWorkspaceKey: string;
-    newWorkspaceKey: string;
-  }) => Promise<ControllerRemoteIdentityMigrationReport>;
   /** 远端 identity 被 canonical 覆盖等非错误诊断信息；生产环境应注入 no-op。 */
   logDebug?: (message: string) => void;
   /** 可恢复的降级（如凭据无法解密被跳过）；生产环境保留。 */
@@ -54,7 +44,6 @@ export interface SourceServerHandshakeRecord {
 
 export interface SourceServerHandshakeResult {
   identityChanged: boolean;
-  migrationFailures: string[];
   effectiveProfileId: string;
   effectiveProfile: ConnectionProfile;
 }
@@ -127,20 +116,10 @@ export class SourceServerDirectory {
   private readonly changeEmitter = new Emitter<void>();
   /** 当前 enqueue 操作内是否发生过成功的持久化写入；enqueue 串行执行，实例字段无并发窗口。 */
   private didPersistInCurrentOperation = false;
-  private readonly migrateControllerIdentity: NonNullable<
-    SourceServerDirectoryOptions["migrateControllerIdentity"]
-  >;
 
   public constructor(private readonly options: SourceServerDirectoryOptions) {
     this.createProfileId = options.createProfileId ?? randomUUID;
     this.now = options.now ?? Date.now;
-    this.migrateControllerIdentity =
-      options.migrateControllerIdentity ??
-      (async (input) =>
-        await migrateControllerRemoteWorkspaceIdentity({
-          dbPath: join(getDataBaseDir(), ".zcode", "v2", "tasks-index.sqlite"),
-          ...input,
-        }));
   }
 
   /** 目录持久化成功后的统一变更通知，管理服务负责将其映射为 generation。 */
@@ -159,21 +138,6 @@ export class SourceServerDirectory {
       servers: [...(settings.sourceServers ?? [])],
       workspaceHistory: [...(settings.sourceServerWorkspaceHistory ?? [])],
     };
-  }
-
-  public async resolveLegacyWorkspaceIdentity(input: {
-    profileId: string;
-    workspacePath: string;
-    fallback: string;
-  }): Promise<string> {
-    await this.initialize();
-    const settings = await this.options.settingService.get();
-    const historical = (settings.sourceServerWorkspaceHistory ?? []).find(
-      (entry) => entry.profileId === input.profileId && entry.workspacePath === input.workspacePath,
-    )?.legacyWorkspaceIdentity;
-    // Bug 原因：Renderer stable identity 曾覆盖当前 route hint，导致旧 alias 行丢失时无法命中
-    // 更精确的历史 key。legacy hint 的优先级属于 Host Directory 权威，不允许 UI 决定。
-    return historical?.trim() || input.fallback;
   }
 
   public async ensureProfile(
@@ -367,7 +331,6 @@ export class SourceServerDirectory {
         // 已经来不及。pending 阶段必须严格零写入。
         return {
           identityChanged: true,
-          migrationFailures: [],
           effectiveProfileId: profileId,
           effectiveProfile: currentProfile,
         };
@@ -424,24 +387,6 @@ export class SourceServerDirectory {
             }
           : entry,
       );
-      const migrationFailures: string[] = [];
-      for (const entry of workspaceHistory) {
-        if (
-          entry.profileId !== profileId ||
-          !entry.legacyWorkspaceIdentity ||
-          !entry.workspaceIdentity ||
-          entry.legacyWorkspaceIdentity === entry.workspaceIdentity
-        ) {
-          continue;
-        }
-        const report = await this.migrateControllerIdentity({
-          oldWorkspaceKey: entry.legacyWorkspaceIdentity,
-          newWorkspaceKey: entry.workspaceIdentity,
-        });
-        if (report.status === "failed") {
-          migrationFailures.push(report.error ?? entry.workspacePath);
-        }
-      }
       await this.persistSettings({
         connectionProfiles: profiles,
         sourceServers: servers,
@@ -449,7 +394,6 @@ export class SourceServerDirectory {
       });
       return {
         identityChanged: false,
-        migrationFailures,
         effectiveProfileId: profileId,
         effectiveProfile: profiles[profileIndex]!,
       };
@@ -462,7 +406,6 @@ export class SourceServerDirectory {
     workspacePath: string;
     workspaceIdentity: string;
     workspacePurpose?: "project" | "conversation";
-    legacyWorkspaceIdentity?: string;
     openedAt?: number;
     signal?: AbortSignal;
   }): Promise<void> {
@@ -483,15 +426,9 @@ export class SourceServerDirectory {
           entry.sourceServerId === input.sourceServerId &&
           entry.workspacePath === input.workspacePath,
       );
-      const existing = index >= 0 ? history[index] : undefined;
-      const legacyWorkspaceIdentity =
-        input.legacyWorkspaceIdentity?.trim() || existing?.legacyWorkspaceIdentity?.trim();
       const next: SourceServerWorkspaceHistoryEntry = {
         workspacePath: input.workspacePath,
         workspaceIdentity: input.workspaceIdentity,
-        // Bug 原因：stable identity 重连不会再次携带 route hint；整行覆盖会抹掉冻结的
-        // legacy identity，下一次启动无法投影 stable key，也读不到 Profile 密码。
-        ...(legacyWorkspaceIdentity ? { legacyWorkspaceIdentity } : {}),
         profileId: input.profileId,
         sourceServerId: input.sourceServerId,
         lastOpenedAt: input.openedAt ?? this.now(),
@@ -1004,7 +941,6 @@ export class SourceServerDirectory {
       });
       return {
         identityChanged: true,
-        migrationFailures: [],
         effectiveProfileId: newProfileId,
         effectiveProfile: newProfile,
       };

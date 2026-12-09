@@ -212,66 +212,19 @@ export const sourceServerWorkspaceHistoryEntrySchema = z
   .object({
     workspacePath: nonEmptyStringSchema,
     workspaceIdentity: nonEmptyStringSchema.optional(),
-    legacyWorkspaceIdentity: nonEmptyStringSchema.optional(),
     profileId: z.string().uuid(),
     sourceServerId: z.string().uuid().optional(),
     lastOpenedAt: timestampSchema,
   })
-  .strict();
+  .strip();
 
 export type SourceServerWorkspaceHistoryEntry = z.infer<
   typeof sourceServerWorkspaceHistoryEntrySchema
 >;
 
-export const sourceServerMigrationConflictSchema = z
-  .object({
-    kind: z.enum(["task-identity", "config-file"]),
-    key: nonEmptyStringSchema,
-    taskId: nonEmptyStringSchema.optional(),
-    relativePath: nonEmptyStringSchema.optional(),
-    sourceKey: nonEmptyStringSchema,
-    canonicalKey: nonEmptyStringSchema,
-    reason: nonEmptyStringSchema,
-  })
-  .strict();
-export type SourceServerMigrationConflict = z.infer<typeof sourceServerMigrationConflictSchema>;
-
-export const sourceServerMigrationReportRowSchema = z
-  .object({
-    migrationId: nonEmptyStringSchema,
-    workspacePath: nonEmptyStringSchema,
-    canonicalKey: nonEmptyStringSchema,
-    variantKeys: z.array(nonEmptyStringSchema),
-    status: z.enum(["running", "completed", "failed", "abandoned", "abandoned-diverged"]),
-    phase: nonEmptyStringSchema.optional(),
-    errorCode: nonEmptyStringSchema.optional(),
-    taskBackupPath: nonEmptyStringSchema.optional(),
-    sessionBackupPath: nonEmptyStringSchema.optional(),
-    updatedAt: timestampSchema,
-    abandonedAt: timestampSchema.optional(),
-    abandonedTrigger: nonEmptyStringSchema.optional(),
-    conflicts: z.array(sourceServerMigrationConflictSchema),
-  })
-  .strict();
-export type SourceServerMigrationReportRow = z.infer<typeof sourceServerMigrationReportRowSchema>;
-
-export const sourceServerMigrationReportSchema = z
-  .object({ rows: z.array(sourceServerMigrationReportRowSchema) })
-  .strict();
-export type SourceServerMigrationReport = z.infer<typeof sourceServerMigrationReportSchema>;
-
-export const sourceServerMigrationPathActionSchema = z
-  .object({
-    workspacePath: nonEmptyStringSchema,
-    migrationId: nonEmptyStringSchema.optional(),
-  })
-  .strict();
-export type SourceServerMigrationPathAction = z.infer<typeof sourceServerMigrationPathActionSchema>;
-
 export const sourceServerResolveWorkspaceRequestSchema = z
   .object({
     workspacePath: nonEmptyStringSchema,
-    legacyRouteHint: nonEmptyStringSchema.optional(),
   })
   .strict();
 export type SourceServerResolveWorkspaceRequest = z.infer<
@@ -281,8 +234,6 @@ export type SourceServerResolveWorkspaceRequest = z.infer<
 export const sourceServerResolveWorkspaceResultSchema = z
   .object({
     canonicalWorkspaceKey: nonEmptyStringSchema,
-    mergedKeys: z.array(nonEmptyStringSchema),
-    migrationId: nonEmptyStringSchema.optional(),
   })
   .strict();
 export type SourceServerResolveWorkspaceResult = z.infer<
@@ -380,15 +331,6 @@ export type SourceServerConnectionStateSnapshot = z.infer<
   typeof sourceServerConnectionStateSnapshotSchema
 >;
 
-export const sourceServerManagementSnapshotRequestSchema = z
-  .object({
-    refreshMigrationCounts: z.boolean().optional(),
-  })
-  .strict();
-export type SourceServerManagementSnapshotRequest = z.infer<
-  typeof sourceServerManagementSnapshotRequestSchema
->;
-
 export const sourceServerManagementSnapshotSchema = z
   .object({
     generation: z.number().int().nonnegative(),
@@ -396,30 +338,6 @@ export const sourceServerManagementSnapshotSchema = z
     servers: z.array(sourceServerRecordSchema),
     workspaceHistory: z.array(sourceServerWorkspaceHistoryEntrySchema),
     states: z.array(sourceServerConnectionStateSnapshotSchema),
-    failedPathCount: z.number().int().nonnegative(),
-    abandonedPathCount: z.number().int().nonnegative(),
-    migrationCounts: z.array(
-      z.discriminatedUnion("status", [
-        z
-          .object({
-            sourceServerId: nonEmptyStringSchema,
-            status: z.literal("available"),
-            failedPathCount: z.number().int().nonnegative(),
-            abandonedPathCount: z.number().int().nonnegative(),
-          })
-          .strict(),
-        z
-          .object({
-            sourceServerId: nonEmptyStringSchema,
-            status: z.literal("requires-connection"),
-          })
-          .strict(),
-        z.object({ sourceServerId: nonEmptyStringSchema, status: z.literal("loading") }).strict(),
-        z
-          .object({ sourceServerId: nonEmptyStringSchema, status: z.literal("unavailable") })
-          .strict(),
-      ]),
-    ),
   })
   .strict();
 export type SourceServerManagementSnapshot = z.infer<typeof sourceServerManagementSnapshotSchema>;

@@ -19,7 +19,6 @@ import {
   ChevronDown,
   ChevronRight,
   Ellipsis,
-  FileWarning,
   Folder,
   ListTree,
   LoaderCircle,
@@ -40,7 +39,6 @@ import type {
   ConnectionProfile,
   AppSettings,
   SourceServerManagementSnapshot,
-  SourceServerMigrationReport,
   SourceServerRecord,
   SourceServerWorkspaceHistoryEntry,
 } from "@zcode/shared";
@@ -55,7 +53,6 @@ import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { useSourceServerManagementSnapshot } from "@/hooks/useSourceServerManagementSnapshot.js";
 import { useSourceServerOperationLogs } from "@/hooks/useSourceServerOperationLogs.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { SourceServerMigrationReportPanel } from "@/settings/SourceServerMigrationReportPanel.js";
 import {
   resolveSourceServerUpdatePercent,
   SourceServerLogList,
@@ -333,9 +330,6 @@ export function SourceServerManagementPanel({
     return () => clearInterval(timer);
   }, []);
   const [error, setError] = useState<string | null>(null);
-  const [migrationReports, setMigrationReports] = useState<
-    Record<string, SourceServerMigrationReport | undefined>
-  >({});
 
   const {
     snapshot,
@@ -479,7 +473,7 @@ export function SourceServerManagementPanel({
       if (hasBusyScope(`source:${server.sourceServerId}`)) return;
       const affectedProjects = workspaceTabs.filter(
         (tab) =>
-          getWorkspaceSourceServerId(tab, { workspaceHistory: snapshot?.workspaceHistory }) ===
+          getWorkspaceSourceServerId(tab) ===
           server.sourceServerId,
       );
       const projectNotice =
@@ -516,47 +510,7 @@ export function SourceServerManagementPanel({
         [`source:${server.sourceServerId}`],
       );
     },
-    [confirmDialog, intl, management, run, snapshot?.workspaceHistory, workspaceTabs, hasBusyScope],
-  );
-
-  const loadMigrationReport = useCallback(
-    async (sourceServerId: string) => {
-      if (!management) return;
-      await run(`report:${sourceServerId}`, async () => {
-        const report = await management.getMigrationReport(sourceServerId);
-        setMigrationReports((current) => ({ ...current, [sourceServerId]: report }));
-      });
-    },
-    [management, run],
-  );
-
-  const toggleMigrationReport = useCallback(
-    (sourceServerId: string) => {
-      if (migrationReports[sourceServerId]) {
-        setMigrationReports((current) => {
-          const next = { ...current };
-          delete next[sourceServerId];
-          return next;
-        });
-        return;
-      }
-      void loadMigrationReport(sourceServerId);
-    },
-    [loadMigrationReport, migrationReports],
-  );
-
-  const runMigrationOperation = useCallback(
-    async (
-      key: string,
-      sourceServerId: string,
-      operation: () => Promise<SourceServerMigrationReport>,
-    ) => {
-      await run(key, async () => {
-        const report = await operation();
-        setMigrationReports((current) => ({ ...current, [sourceServerId]: report }));
-      }, [`source:${sourceServerId}`]);
-    },
-    [run],
+    [confirmDialog, intl, management, run, workspaceTabs, hasBusyScope],
   );
 
   const updateProfile = useCallback(
@@ -799,7 +753,7 @@ export function SourceServerManagementPanel({
     switch (presentation.primaryAction) {
       case "update-desktop":
         void run("desktop-update", async () => {
-          await platform?.executeDesktopCommand(DesktopCommandIds.CheckForUpdates);
+          await platform?.executeDesktopCommand(DesktopCommandIds.OpenChangelog);
         });
         return;
       case "update-server":
@@ -1085,9 +1039,7 @@ export function SourceServerManagementPanel({
                 workspaceTabs
                   .filter(
                     (tab) =>
-                      getWorkspaceSourceServerId(tab, {
-                        workspaceHistory: snapshot?.workspaceHistory,
-                      }) === server.sourceServerId,
+                      getWorkspaceSourceServerId(tab) === server.sourceServerId,
                   )
                   .map((tab) => tab.workspacePath),
               );
@@ -1098,15 +1050,7 @@ export function SourceServerManagementPanel({
                   )
                 : [];
               const online = device?.aggregatedStatus === "online";
-              const migrationReport = migrationReports[server.sourceServerId];
-              const migrationCount = snapshot?.migrationCounts.find(
-                (count) => count.sourceServerId === server.sourceServerId,
-              );
               const showServerLines = server.installState !== "uninstalled";
-              const pendingMigrationCount =
-                showServerLines && migrationCount?.status === "available"
-                  ? migrationCount.failedPathCount + migrationCount.abandonedPathCount
-                  : 0;
               // 覆盖可更新/必须升级/更新中/更新失败四态：更新中不再携带 updateAvailability，也要选中。
               const profileStates = serverProfiles
                 .map((profile) => stateByProfile.get(profile.profileId))
@@ -1250,24 +1194,8 @@ export function SourceServerManagementPanel({
                     if (element) deviceTogglesRef.current.set(server.sourceServerId, element);
                     else deviceTogglesRef.current.delete(server.sourceServerId);
                   }}
-                  metaTone={pendingMigrationCount > 0 ? "warning" : "muted"}
-                  metaTitle={
-                    pendingMigrationCount > 0
-                      ? intl.formatMessage({
-                          id: "settings.source.connectionHistoryNeedsAttention",
-                        })
-                      : undefined
-                  }
-                  meta={
-                    pendingMigrationCount > 0 ? (
-                      <>
-                        <FileWarning className="size-3.5 text-warning" aria-hidden="true" />
-                        {intl.formatMessage(
-                          { id: "settings.source.pendingMigrationCount" },
-                          { count: pendingMigrationCount },
-                        )}
-                      </>
-                    ) : optionalUpdateVersion !== null ? (
+                  metaTone={"muted"}
+                  meta={optionalUpdateVersion !== null ? (
                       intl.formatMessage(
                         { id: "settings.source.updateAvailableVersion" },
                         { version: optionalUpdateVersion },
@@ -1288,8 +1216,7 @@ export function SourceServerManagementPanel({
                           ),
                         },
                       )
-                    ) : undefined
-                  }
+                    ) : undefined}
                   status={
                     <RemoteConnectionStatusTag
                       presentation={rowPresentation}
@@ -1407,9 +1334,7 @@ export function SourceServerManagementPanel({
                           {onShowInSidebar &&
                           workspaceTabs.some(
                             (tab) =>
-                              getWorkspaceSourceServerId(tab, {
-                                workspaceHistory: snapshot?.workspaceHistory,
-                              }) === server.sourceServerId,
+                              getWorkspaceSourceServerId(tab) === server.sourceServerId,
                           ) ? (
                             <DropdownMenuItem
                               onSelect={() => onShowInSidebar(server.sourceServerId)}
@@ -1688,7 +1613,7 @@ export function SourceServerManagementPanel({
                             if (serverState.upgradeTarget === "controller")
                               void run("desktop-update", async () => {
                                 await platform?.executeDesktopCommand(
-                                  DesktopCommandIds.CheckForUpdates,
+                                  DesktopCommandIds.OpenChangelog,
                                 );
                               });
                             else if (profile) void updateProfile(profile);
@@ -1920,77 +1845,7 @@ export function SourceServerManagementPanel({
                     </div>
                   ) : null}
                   {/* 产品边界：迁移账本是内部兼容机制，仅在存在待处理问题时以用户可理解的连接历史提醒暴露。 */}
-                  {pendingMigrationCount > 0 ? (
-                    <div className="border-t border-border pt-2">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        className="-ml-2 justify-start text-ui-base text-remote-foreground-muted"
-                        onClick={() => toggleMigrationReport(server.sourceServerId)}
-                      >
-                        {migrationReport ? (
-                          <ChevronDown className="size-3.5" />
-                        ) : (
-                          <ChevronRight className="size-3.5" />
-                        )}
-                        <FileWarning className="size-3.5 text-warning" />
-                        {intl.formatMessage({
-                          id: "settings.source.connectionHistoryNeedsAttention",
-                        })}
-                        <span className="font-medium text-warning-surface-foreground">
-                          {intl.formatMessage(
-                            { id: "settings.source.pendingMigrationCount" },
-                            { count: pendingMigrationCount },
-                          )}
-                        </span>
-                      </Button>
-                      {migrationReport ? (
-                        <SourceServerMigrationReportPanel
-                          report={migrationReport}
-                          disabled={deviceBusy}
-                          onAbandon={(workspacePath, migrationId) => {
-                            void confirmDialog({
-                              title: intl.formatMessage({
-                                id: "settings.source.abandonMigrationTitle",
-                              }),
-                              description: intl.formatMessage({
-                                id: "settings.source.abandonMigrationDescription",
-                              }),
-                              confirmLabel: intl.formatMessage({
-                                id: "settings.source.abandonMigration",
-                              }),
-                              confirmVariant: "destructive",
-                            }).then((confirmed) => {
-                              if (!confirmed) return;
-                              void runMigrationOperation(
-                                `abandon:${server.sourceServerId}:${migrationId}`,
-                                server.sourceServerId,
-                                () =>
-                                  management.abandonWorkspaceMigration(
-                                    server.sourceServerId,
-                                    workspacePath,
-                                    migrationId,
-                                  ),
-                              );
-                            });
-                          }}
-                          onRetry={(workspacePath, migrationId) =>
-                            void runMigrationOperation(
-                              `retry:${server.sourceServerId}:${migrationId}`,
-                              server.sourceServerId,
-                              () =>
-                                management.retryWorkspaceMigration(
-                                  server.sourceServerId,
-                                  workspacePath,
-                                  migrationId,
-                                ),
-                            )
-                          }
-                        />
-                      ) : null}
-                    </div>
-                  ) : null}
+                  
                 </SourceServerDeviceRow>
               );
             })}

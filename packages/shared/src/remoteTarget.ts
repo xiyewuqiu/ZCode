@@ -1,6 +1,8 @@
 import type { RemoteAssetInstallMode } from "./remoteAssetInstallMode.js";
 import type { RemoteResourcePackageSelection } from "./remoteResourcePackages.js";
 
+export type RemoteWorkspaceConnectTrigger = "new" | "reconnect" | "restore";
+
 export interface SSHConnectOptions {
   kind: "ssh";
   host: string;

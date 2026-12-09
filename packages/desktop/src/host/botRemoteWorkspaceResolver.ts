@@ -1,10 +1,9 @@
 import {
-  buildRemoteWorkspaceIdentity,
   buildServerRemoteWorkspaceIdentity,
   parseRemoteWorkspaceIdentity,
   type RemoteTarget,
 } from "@zcode/shared";
-import type { BotRemoteWorkspaceResolver } from "@zcode/services";
+import type { BotRemoteWorkspaceResolver } from "./bot-remote-workspace/contract.js";
 import type { SourceServerDirectory } from "./sourceServerDirectory.js";
 import type { WindowRemoteLogicalSessionSnapshot } from "./windowRemoteConnectionRegistry.js";
 
@@ -20,29 +19,10 @@ export async function resolveBotRemoteWorkspace(
 ): ReturnType<BotRemoteWorkspaceResolver> {
   const identity = workspace.workspaceIdentity.trim();
   const parsed = parseRemoteWorkspaceIdentity(identity);
-  if (!parsed) return null;
+  if (!parsed || parsed.kind !== "server") return null;
   const snapshot = await deps.directory.snapshot();
-  let sourceServerId = parsed.sourceServerId;
-  let workspacePath = parsed.workspacePath;
-  if (parsed.kind !== "server") {
-    const historical = snapshot.workspaceHistory.filter(
-      (entry) => entry.legacyWorkspaceIdentity === identity && entry.sourceServerId,
-    );
-    const sources = new Set(historical.map((entry) => entry.sourceServerId!));
-    // retired Profile 也参与消歧，避免相同 host/port 被新设备占用后把旧授权移给新 Source。
-    for (const profile of snapshot.profiles) {
-      if (
-        profile.sourceServerId &&
-        buildRemoteWorkspaceIdentity(parsed.workspacePath, profile.target) === identity
-      )
-        sources.add(profile.sourceServerId);
-    }
-    if (sources.size !== 1) return null;
-    sourceServerId = [...sources][0];
-    const paths = new Set(historical.map((entry) => entry.workspacePath));
-    if (paths.size > 1) return null;
-    workspacePath = [...paths][0] ?? parsed.workspacePath;
-  }
+  const sourceServerId = parsed.sourceServerId;
+  const workspacePath = parsed.workspacePath;
   const server = snapshot.servers.find((candidate) => candidate.sourceServerId === sourceServerId);
   // dev server 没有 Source Directory；保留显式 server target 的既有路由，不猜 SSH 线路。
   if (!server) {
@@ -75,7 +55,7 @@ export async function resolveBotRemoteWorkspace(
     workspace.workspacePath !== workspacePath &&
     !snapshot.workspaceHistory.some(
       (entry) =>
-        (entry.workspaceIdentity === identity || entry.legacyWorkspaceIdentity === identity) &&
+        entry.workspaceIdentity === identity &&
         entry.sourceServerId === sourceServerId &&
         entry.workspacePath === workspacePath,
     )

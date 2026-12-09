@@ -51,10 +51,7 @@ function entry(row: Record<string, unknown>): RemoteProjectEntry {
     projectId: row.remote_project_id == null ? null : String(row.remote_project_id),
     name: String(row.cached_name),
     roots: z.array(rootSchema).parse(JSON.parse(String(row.cached_roots_json))),
-    legacyWorkspace:
-      row.legacy_workspace_json == null ? null : JSON.parse(String(row.legacy_workspace_json)),
     lastSyncedAt: row.last_synced_at == null ? null : Number(row.last_synced_at),
-    ...(row.initial_position == null ? {} : { initialPosition: Number(row.initial_position) }),
     ...(Number(row.cached_deleted) ? { deleted: true as const } : {}),
   };
 }

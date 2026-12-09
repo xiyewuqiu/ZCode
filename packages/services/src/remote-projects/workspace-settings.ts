@@ -41,42 +41,27 @@ export function projectWorkspaceSettings(
     const host = hosts.get(entry.hostId);
     // 与本地已删项目一致，远端已删除的入口不导出给旧版本。
     if (!host?.target || entry.deleted) continue;
-    const paths = entry.roots.length
-      ? entry.roots.map((root) => root.rootPath)
-      : entry.legacyWorkspace
-        ? [entry.legacyWorkspace.workspacePath]
-        : [];
+    const paths = entry.roots.map((root) => root.rootPath);
     for (const workspacePath of paths) {
       const stableKey = buildRemoteHostWorkspaceIdentity(host.id, workspacePath);
       if (seen.has(stableKey)) continue;
       seen.add(stableKey);
       identityOrder.push(stableKey);
-      const legacy =
-        entry.legacyWorkspace?.workspacePath === workspacePath ? entry.legacyWorkspace : null;
-      const target = legacy?.target ?? host.target;
+      const target = host.target;
       // 旧版通过 snapshot 中的实际 credential key 取凭据；不制造无值的镜像 key。
       lastWorkspaceSession.push({
-        ...legacy,
         kind: "remote",
         workspacePath,
-        workspaceIdentity:
-          legacy?.workspaceIdentity &&
-          parseRemoteWorkspaceIdentity(legacy.workspaceIdentity)?.kind !== "server"
-            ? legacy.workspaceIdentity
-            : buildRemoteWorkspaceIdentity(workspacePath, target),
+        workspaceIdentity: stableKey,
         workspacePurpose: "project",
         target,
-        lastOpenedAt: legacy?.lastOpenedAt ?? host.lastOpenedAt ?? 0,
-        lastConnectionStatus: legacy?.lastConnectionStatus ?? "connected",
+        lastOpenedAt: host.lastOpenedAt ?? 0,
+        lastConnectionStatus: host.lastConnectionStatus === "failed" ? "failed" : "connected",
       });
     }
   }
 
-  // 只在新字段缺席的首次升级取旧选择；null 是已经清空，不再被旧 index 填回。
-  let active =
-    settings.lastActiveWorkspace === undefined
-      ? (settings.lastWorkspaceSession?.[settings.lastActiveTabIndex ?? 0] ?? null)
-      : settings.lastActiveWorkspace;
+  let active = settings.lastActiveWorkspace ?? null;
   if (active?.kind === "remote") {
     const identity = key(active);
     let host: RemoteProjectHost | undefined = hosts.get(
@@ -100,8 +85,7 @@ export function projectWorkspaceSettings(
       directory.entries.some(
         (entry) =>
           entry.hostId === host.id &&
-          (entry.roots.some((root) => root.rootPath === active!.workspacePath) ||
-            entry.legacyWorkspace?.workspacePath === active!.workspacePath),
+          entry.roots.some((root) => root.rootPath === active!.workspacePath),
       );
     active =
       host?.target && (retained || active.workspacePurpose === "conversation")

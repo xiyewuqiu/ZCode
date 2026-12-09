@@ -1,4 +1,3 @@
-import { createSourceServerMigrationCounts } from "./sourceServerMigrationCounts.js";
 import { Emitter, type Event } from "@zcode/rpc";
 import {
   sourceServerManagementSnapshotSchema,
@@ -7,8 +6,6 @@ import {
   sourceServerUpdateCancelProfileIdSchema,
   sourceServerUpdateRequestSchema,
   isSameSourceServerUpdateTarget,
-  sourceServerManagementSnapshotRequestSchema,
-  type SourceServerManagementSnapshotRequest,
   sourceServerManagementDirectoryDeltaSchema,
   sourceServerManagementStateDeltaSchema,
   sourceServerOperationLogSchema,
@@ -119,39 +116,25 @@ export function createSourceServerManagementService(options: {
   const operationLogSubscription = options.manager.onDidAppendOperationLog?.((entry) => {
     operationLogEmitter.fire(sourceServerOperationLogSchema.parse(entry));
   });
-  const migrationCounts = createSourceServerMigrationCounts({
-    getOnlineConnection: (id) => options.manager.getOnlineConnection(id),
-    onDidChange: publishDirectoryChange,
-  });
   function publishDirectoryChange() {
     if (disposed) return;
     generation += 1;
     directoryEmitter.fire(sourceServerManagementDirectoryDeltaSchema.parse({ generation }));
   }
   const stateSubscription = options.manager.onDidChangeState((state) => {
-    if (state.sourceServerId) migrationCounts.invalidate(state.sourceServerId);
+    if (state.sourceServerId)
     generation += 1;
     stateEmitter.fire(sourceServerManagementStateDeltaSchema.parse({ generation, state }));
   });
   const directorySubscription = options.directory.onDidChange?.(() => {
-    migrationCounts.invalidate();
     publishDirectoryChange();
   });
 
-  async function getSnapshot(
-    input?: SourceServerManagementSnapshotRequest,
-  ): Promise<SourceServerManagementSnapshot> {
-    if (
-      sourceServerManagementSnapshotRequestSchema.parse(input === undefined ? {} : input)
-        .refreshMigrationCounts
-    ) {
-      migrationCounts.invalidate();
-    }
+  async function getSnapshot(): Promise<SourceServerManagementSnapshot> {
     for (;;) {
       const startGeneration = generation;
       const directory = await options.directory.snapshot();
       options.onDirectorySnapshot?.(directory);
-      const counts = migrationCounts.read(directory);
       const states = options.manager.listStates();
       const endGeneration = generation;
       if (startGeneration !== endGeneration) continue;
@@ -159,7 +142,6 @@ export function createSourceServerManagementService(options: {
         generation: endGeneration,
         ...directory,
         states,
-        ...counts,
       });
     }
   }
@@ -169,12 +151,6 @@ export function createSourceServerManagementService(options: {
     const profile = directory.profiles.find((candidate) => candidate.profileId === profileId);
     if (!profile) throw new Error(`Unknown Connection Profile: ${profileId}`);
     return profile;
-  }
-
-  function migrationService(sourceServerId: string) {
-    const connection = options.manager.getOnlineConnection(sourceServerId);
-    if (!connection) throw new Error(`Source Server must be connected: ${sourceServerId}`);
-    return connection.services.sourceServerWorkspaceService;
   }
 
   return {
@@ -381,37 +357,8 @@ export function createSourceServerManagementService(options: {
       }
       return await getSnapshot();
     },
-    async getMigrationReport(sourceServerId) {
-      return await migrationService(sourceServerId).listMigrationReports();
-    },
-    async exportMigrationReport(sourceServerId) {
-      return `${JSON.stringify(await migrationService(sourceServerId).listMigrationReports(), null, 2)}\n`;
-    },
-    async abandonWorkspaceMigration(sourceServerId, workspacePath, migrationId) {
-      try {
-        return await migrationService(sourceServerId).abandonFailedWorkspace({
-          workspacePath,
-          migrationId,
-        });
-      } finally {
-        migrationCounts.invalidate(sourceServerId);
-        publishDirectoryChange();
-      }
-    },
-    async retryWorkspaceMigration(sourceServerId, workspacePath, migrationId) {
-      try {
-        return await migrationService(sourceServerId).retryWorkspaceMigration({
-          workspacePath,
-          migrationId,
-        });
-      } finally {
-        migrationCounts.invalidate(sourceServerId);
-        publishDirectoryChange();
-      }
-    },
     dispose() {
       disposed = true;
-      migrationCounts.dispose();
       stateSubscription.dispose();
       directorySubscription?.dispose();
       stateEmitter.dispose();

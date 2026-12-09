@@ -596,7 +596,6 @@ export function readPersistedWorkspaceSessionEntries(
     return settings.lastActiveWorkspace ? [settings.lastActiveWorkspace] : [];
   }
   const projectAliases = mergeIdentityAliases([
-    buildSourceServerWorkspaceIdentityAliases(settings.sourceServerWorkspaceHistory ?? []),
     buildSourceProfileWorkspaceIdentityAliases(
       settings.sourceServerWorkspaceHistory ?? [],
       settings.connectionProfiles ?? [],
@@ -647,20 +646,6 @@ export function readPersistedWorkspaceSessionEntries(
     }
   }
   return result;
-}
-
-function buildSourceServerWorkspaceIdentityAliases(
-  historyEntries: NonNullable<AppSettings["sourceServerWorkspaceHistory"]>,
-): Map<string, string> {
-  const aliases = new Map<string, string>();
-  for (const history of historyEntries) {
-    const legacyIdentity = history.legacyWorkspaceIdentity?.trim();
-    const stableIdentity = history.workspaceIdentity?.trim();
-    if (legacyIdentity && stableIdentity && legacyIdentity !== stableIdentity) {
-      aliases.set(`${history.workspacePath}\0${legacyIdentity}`, stableIdentity);
-    }
-  }
-  return aliases;
 }
 
 function buildSourceConversationWorkspaceIdentityAliases(
@@ -788,7 +773,6 @@ export function projectRemoteWorkspaceSessionIdentityAliases(
     ? {}
     : sourceServerWorkspaceHistoryOrSettings;
   const aliases = mergeIdentityAliases([
-    buildSourceServerWorkspaceIdentityAliases(sourceServerWorkspaceHistory),
     buildSourceProfileWorkspaceIdentityAliases(
       sourceServerWorkspaceHistory,
       settings.connectionProfiles ?? [],

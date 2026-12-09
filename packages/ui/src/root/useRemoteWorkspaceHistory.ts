@@ -2003,9 +2003,7 @@ export function useRemoteWorkspaceHistory({
       const isCurrent = () =>
         tabStoreApi.getState().tabs.some((candidate) => candidate.id === tab.id);
       if (!isCurrent()) return;
-      const sourceId = getWorkspaceSourceServerId(tab, {
-        workspaceHistory: snapshot?.workspaceHistory,
-      });
+      const sourceId = getWorkspaceSourceServerId(tab);
       const device = sourceId ? getRemoteDevicePresentationInput(snapshot, sourceId) : undefined;
       const profile = snapshot?.profiles.find(
         (candidate) => candidate.profileId === device?.profileId,
