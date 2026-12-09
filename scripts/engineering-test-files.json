@@ -107,7 +107,6 @@
   "packages/desktop/test/modelProviderRestartWorkspace.test.ts",
   "packages/desktop/test/node-pty-package-assets.test.ts",
   "packages/desktop/test/node-pty-rebuild.test.ts",
-  "packages/desktop/test/nsis-install-section-patch.test.ts",
   "packages/desktop/test/packagedPlatformDependencyPrune.test.ts",
   "packages/desktop/test/packagedSourcemapCleanup.test.ts",
   "packages/desktop/test/permissionInteractionId.test.ts",
@@ -115,9 +114,6 @@
   "packages/desktop/test/pluginE2EAdmissionScripts.test.ts",
   "packages/desktop/test/pluginMarketStartupCredentials.test.ts",
   "packages/desktop/test/powershell-command.test.ts",
-  "packages/desktop/test/preinstalledEntryShim.test.ts",
-  "packages/desktop/test/preinstalledEntryShimBuild.test.ts",
-  "packages/desktop/test/preinstalledToolsFaultServer.test.ts",
   "packages/desktop/test/prepare-native-search-tools.test.ts",
   "packages/desktop/test/projectPointerDrag.test.ts",
   "packages/desktop/test/providerPrefix.test.ts",
@@ -180,6 +176,5 @@
   "scripts/check-document-python.test.ts",
   "packages/desktop/test/credential-keyring-assets.test.ts",
   "packages/desktop/test/stdioTapCredentialRedaction.test.ts",
-  "scripts/preinstalled-tools/catalog.test.ts",
   "scripts/test/audit-conversation-session-json-out.test.mjs"
 ]

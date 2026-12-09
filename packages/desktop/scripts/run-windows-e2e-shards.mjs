@@ -10,7 +10,6 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { spawnCancellableStep, startStepExecution } from "./e2e-step-process.mjs";
 import { normalizeE2EDesktopBuildEnv } from "./ensure-e2e-desktop-build.mjs";
-import { PREINSTALLED_ENTRY_SHIM_PROCESS_TIMEOUT_MS } from "./build-windows-preinstalled-entry-shim.mjs";
 import { isFormalSpecAdmittedByEnvironment } from "./e2e-formal-spec-selection.mjs";
 
 const RUNNER_SHARD_ARG_PREFIX = "--shards=";
@@ -211,24 +210,6 @@ export function createWindowsE2EShardPlan({
   const buildEnv = createBuildEnv(env);
 
   const buildSteps = [
-    ...(platform === "win32"
-      ? [
-          {
-            id: "prepare-windows-entry-shim",
-            kind: "build",
-            command: process.execPath,
-            args: [
-              join(desktopDir, "scripts/build-windows-preinstalled-entry-shim.mjs"),
-              "--ensure",
-            ],
-            cwd: repoRoot,
-            env: buildEnv,
-            timeoutMs: PREINSTALLED_ENTRY_SHIM_PROCESS_TIMEOUT_MS,
-            killProcessTree: true,
-            killSignal: "SIGKILL",
-          },
-        ]
-      : []),
     ...(sharded
       ? [
           {

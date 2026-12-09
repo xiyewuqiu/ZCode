@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: "打包后把 Windows 资产（latest.yml + 安装包 + blockmap）上传到 Release v<version>"
+        description: "打包后把 Windows Inno Setup 安装包上传到 Release v<version>"
         type: boolean
         default: false
 
@@ -119,39 +119,10 @@ jobs:
             throw "Test artifacts are not allowed in a production package: $($testArtifacts.Name -join ', ')"
           }
 
-          $manifestPath = Join-Path $dist "latest.yml"
-          if (-not (Test-Path $manifestPath)) {
-            throw "Missing update manifest: $manifestPath"
-          }
-
-          # 用仓库内的 yaml 依赖解析清单，避免按行正则误读 releaseNotes 内容。
-          $manifestJson = node -e 'const fs=require("node:fs");const {parse}=require("yaml");process.stdout.write(JSON.stringify(parse(fs.readFileSync(process.argv[1],"utf8"))))' $manifestPath
-          $manifest = $manifestJson | ConvertFrom-Json
-
-          if ($manifest.version -ne $env:EXPECTED_VERSION) {
-            throw "latest.yml version '$($manifest.version)' does not match package.json '$env:EXPECTED_VERSION'."
-          }
-
-          $primary = $manifest.path
-          if (-not $primary) { $primary = $manifest.files[0].url }
-          if ($primary -notmatch '^ZCode-\d[\w.+-]*-win-x64\.exe$') {
-            throw "Unexpected primary update artifact (expected production ZCode Windows x64 installer): '$primary'"
-          }
-
+          $primary = "ZCode-$($env:EXPECTED_VERSION)-win-x64.exe"
           $primaryPath = Join-Path $dist $primary
           if (-not (Test-Path $primaryPath)) {
-            throw "Primary installer referenced by latest.yml is missing: $primaryPath"
-          }
-          if (-not (Test-Path "$primaryPath.blockmap")) {
-            throw "Installer blockmap is missing: $primaryPath.blockmap"
-          }
-
-          $appUpdateConfig = Join-Path $dist "win-unpacked/resources/app-update.yml"
-          if (-not (Test-Path $appUpdateConfig)) {
-            throw "Packaged app-update.yml is missing: $appUpdateConfig"
-          }
-          if (-not (Select-String -Path $appUpdateConfig -Pattern 'github\.com/xiyewuqiu/ZCode/releases/latest/download' -Quiet)) {
-            throw "app-update.yml does not point at the personal GitHub Releases feed."
+            throw "Inno Setup installer is missing: $primaryPath"
           }
 
           # 生产身份的可执行文件名固定为 ZCode.exe；Preview 身份是 "ZCode Preview.exe"。
@@ -160,11 +131,10 @@ jobs:
           }
 
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value @(
-            "### Windows production package"
+            "### Windows production package (Inno Setup 6)"
             ""
             "- version: ``$env:EXPECTED_VERSION``"
             "- installer: ``$primary``"
-            "- manifest: ``latest.yml``"
           )
 
       - name: Upload workflow artifact
@@ -172,9 +142,7 @@ jobs:
         with:
           name: desktop-windows-production-${{ steps.contract.outputs.version }}
           path: |
-            packages/desktop/dist/latest.yml
             packages/desktop/dist/*-win-x64.exe
-            packages/desktop/dist/*-win-x64.exe.blockmap
           if-no-files-found: error
           # 安装包本身已是压缩格式，再压缩只浪费 CPU；短期保留即可。
           compression-level: 0
@@ -193,12 +161,10 @@ jobs:
           $dist = Join-Path $PWD "packages/desktop/dist"
 
           $assets = @(Get-ChildItem -Path $dist -File | Where-Object {
-            $_.Name -eq "latest.yml" -or
-            $_.Name -like "*-win-x64.exe" -or
-            $_.Name -like "*-win-x64.exe.blockmap"
+            $_.Name -like "*-win-x64.exe"
           } | Select-Object -ExpandProperty FullName)
-          if ($assets.Count -lt 3) {
-            throw "Expected latest.yml, installer and blockmap before publishing; found: $($assets -join ', ')"
+          if ($assets.Count -lt 1) {
+            throw "Expected Inno Setup installer before publishing; found none in $dist"
           }
 
           gh release view $tag --json tagName 2>$null | Out-Null
@@ -208,7 +174,7 @@ jobs:
           } else {
             gh release create $tag @assets --target $env:GITHUB_SHA --latest `
               --title "ZCode $env:VERSION" `
-              --notes "Windows x64 production build. macOS and Linux update manifests (latest-mac.yml / latest-linux.yml) are not produced by this workflow."
+              --notes "Windows x64 production installer (Inno Setup 6)."
           }
           if ($LASTEXITCODE -ne 0) {
             throw "gh release command failed (exit $LASTEXITCODE)."

@@ -5,7 +5,6 @@ import { pathToFileURL } from "node:url";
 import { defineConfig, loadEnv, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { resolveZCodeEndpointOrigin } from "@zcode/shared/zcodeEndpoint";
 import { pdfJsCMapsPlugin } from "../ui/vite/pdfJsCMapsPlugin.js";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
 import { resolveDesktopProductFlavor } from "./scripts/desktop-product-identity.mjs";
@@ -181,15 +180,6 @@ export default defineConfig(({ command, mode }) => {
     env.ZCODE_E2E_COVERAGE === "1" || process.env.ZCODE_E2E_COVERAGE === "1";
   const e2eStoreBridgeEnabled =
     env.VITE_ZCODE_E2E_STORE_BRIDGE === "1" || process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1";
-  const zcodeEndpointOrigin = resolveZCodeEndpointOrigin({
-    env: zcodeEnv,
-    envBaseOrigin:
-      env.ZCODE_BASE_URL ??
-      env.ZCODE_ENDPOINT_ORIGIN ??
-      (zcodeEnv === "production" ? env.ZCODE_PRODUCTION_BASE_URL : env.ZCODE_TEST_BASE_URL),
-  });
-  const codingPlanWebviewOrigin =
-    env.VITE_CODING_PLAN_WEBVIEW_ORIGIN ?? process.env.VITE_CODING_PLAN_WEBVIEW_ORIGIN ?? "";
   const plugins = [
     // 仅开发服务器装配，所有 build 都不注入；后端 ZCODE_ENV 不决定是否开启开发工具。
     ...(command === "serve" && mode !== "production" && env.ZCODE_REACT_SCAN !== "0"
@@ -206,33 +196,6 @@ export default defineConfig(({ command, mode }) => {
     plugins,
     resolve: {
       alias: [
-        // 精确匹配必须排在 "@" 前缀别名之前。
-        // Renderer 只能拿 services 的纯值与纯函数：顶层入口会把凭据、task-index、
-        // child_process、AsyncLocalStorage 等 Node 实现整链打进浏览器包，模块加载即抛错，
-        // 整棵 React 树挂载前崩掉（白屏）。
-        {
-          find: /^@zcode\/services$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/services-browser.ts"),
-        },
-        {
-          find: /^@zcode\/services\/browser$/,
-          replacement: resolve(__dirname, "../services/src/browser.ts"),
-        },
-        // `@zcode/shared/node` 只允许 Host/Main/CLI 使用（node:fs / AsyncLocalStorage）。
-        {
-          find: /^@zcode\/shared\/node$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/shared-node.ts"),
-        },
-        // 凭据加解密模块内部直接 import `../node/privateFilePersistence.js`。
-        {
-          find: /^@zcode\/shared\/credential-security$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/credential-security.ts"),
-        },
-        // Emscripten glue（web-tree-sitter 加载器）会调用 createRequire；Vite 默认 stub 无该导出。
-        {
-          find: /^node:module$/,
-          replacement: resolve(__dirname, "src/renderer/src/shims/node-module.ts"),
-        },
         // 修复 UI 组件库中的 @ 别名解析失败。
         // 问题原因：desktop 会直接打包 packages/ui 的源码，但当前 Vite 配置不知道 @ 应该指向 packages/ui/src，
         // 导致 spinner、alert 等组件里的内部导入在构建时全部失效。
@@ -262,13 +225,6 @@ export default defineConfig(({ command, mode }) => {
       __ZCODE_PRODUCT_FLAVOR__: JSON.stringify(zcodeProductFlavor),
       ...buildTimeConfigDefines,
       __ZCODE_LOCAL_DEVELOPMENT_RUNTIME__: JSON.stringify(mode !== "production"),
-      "import.meta.env.VITE_ZCODE_BASE_URL": JSON.stringify(zcodeEndpointOrigin),
-      // 兼容旧 renderer 读取名；新代码统一读 VITE_ZCODE_BASE_URL。
-      "import.meta.env.VITE_ZCODE_ENDPOINT_ORIGIN": JSON.stringify(zcodeEndpointOrigin),
-      "import.meta.env.VITE_CODING_PLAN_WEBVIEW_ORIGIN": JSON.stringify(codingPlanWebviewOrigin),
-      "import.meta.env.VITE_REWARDS_WEBVIEW_ORIGIN": JSON.stringify(
-        env.VITE_REWARDS_WEBVIEW_ORIGIN ?? process.env.VITE_REWARDS_WEBVIEW_ORIGIN ?? "",
-      ),
       // Bugfix: E2E store bridge 只能由 WDIO 专用变量打开，避免把 ZCODE_ENV=test 产品环境误当成测试运行态。
       "import.meta.env.VITE_ZCODE_E2E_STORE_BRIDGE": JSON.stringify(
         e2eStoreBridgeEnabled ? "1" : "",

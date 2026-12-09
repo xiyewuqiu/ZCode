@@ -1,17 +1,12 @@
 import { keyringPlatformPackage } from "../../../scripts/stage-credential-keyring.mjs";
 const SUPPORTED_DESKTOP_PLATFORM_KEYS = [
-  "darwin-arm64",
-  "darwin-x64",
-  "linux-arm64",
-  "linux-x64",
   "win32-arm64",
   "win32-x64",
 ];
 
 // sharp 通过 optionalDependencies 分发全平台二进制变体。electron-builder 26.17 的
-// pnpm 收集器按 lockfile 全平台图收包，会把 darwin/linux/异架构 win32 变体（Mach-O/ELF，
-// 约 110MB 未压缩）全部带进 app.asar：既撑大安装包，又会被 signApp 送进 Windows 签名
-// 触发 0x8010006a 连锁失败（2026-10-26 CI 实况，签名钩子已按 PE 魔数跳过）。
+// pnpm 收集器按 lockfile 全平台图收包，会把 darwin/linux/异架构 win32 变体（Mach-O/ELF）
+// 带进 app.asar：既撑大安装包，又会被 signApp 送进 Windows 签名失败。
 // 每个目标平台只保留运行时实际解析的一组变体。
 const SHARP_VARIANT_PACKAGES = [
   "sharp-win32-x64",
@@ -33,10 +28,6 @@ const SHARP_VARIANT_PACKAGES = [
 const SHARP_VARIANTS_BY_PLATFORM = {
   "win32-x64": ["sharp-win32-x64"],
   "win32-arm64": ["sharp-win32-arm64"],
-  "darwin-x64": ["sharp-darwin-x64", "sharp-libvips-darwin-x64"],
-  "darwin-arm64": ["sharp-darwin-arm64", "sharp-libvips-darwin-arm64"],
-  "linux-x64": ["sharp-linux-x64", "sharp-libvips-linux-x64"],
-  "linux-arm64": ["sharp-linux-arm64", "sharp-libvips-linux-arm64"],
 };
 
 function assertSupportedTargetPlatformKey(targetPlatformKey) {

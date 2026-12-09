@@ -8,10 +8,6 @@ import {
 const dedicatedFormalSpecs = [
   ...DEDICATED_FIXTURE_SPECS,
   ...QUEUED_SPECIAL_ENVIRONMENT_SPECS,
-  // 转正后默认递归集合会命中专项：Python 缺真实资源，Mach-O 改写缺 macOS 与中文空格 HOME。
-  // 沿用逐文件准入，保留原有资源和平台预检，避免普通 CI 将缺环境报成产品失败。
-  "conversation-session/conversation-session-preinstalled-tools-python-resource.test.ts",
-  "conversation-session/conversation-session-preinstalled-tools-rewrite.test.ts",
 ].map((spec) => spec.replace("/manual-review/pending/", "/"));
 
 export const SSH_FORMAL_SPEC_GLOB =

@@ -23,7 +23,7 @@ import {
   runCommandAndReadStdout,
 } from "../../../scripts/spawn-command.mjs";
 import { resolveIntranetDepsBaseUrl } from "../../../scripts/intranetDefaults.mjs";
-import { stampMacosUpdateManifests } from "./macos-update-manifest.mjs";
+import { buildInnoInstaller } from "./build-inno-installer.mjs";
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const workspaceRoot = resolve(desktopRoot, "../..");
@@ -40,21 +40,16 @@ const runtimeModuleLookupRoots = [
   resolve(workspaceRoot, "node_modules", ".pnpm", "node_modules"),
 ];
 const pnpmCommand = "pnpm";
-const DEFAULT_TARGET_OS = "mac";
-const DEFAULT_TARGET_ARCH = "arm64";
+const DEFAULT_TARGET_OS = "win";
+const DEFAULT_TARGET_ARCH = "x64";
 const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
 const desktopDistRoot = resolve(desktopRoot, desktopDistDir);
 const desktopProductIdentity = resolveDesktopProductIdentity(process.env);
 
 const osAliasMap = new Map([
-  ["mac", "mac"],
-  ["macos", "mac"],
-  ["darwin", "mac"],
-  ["osx", "mac"],
   ["win", "win"],
   ["windows", "win"],
   ["win32", "win"],
-  ["linux", "linux"],
 ]);
 
 const archAliasMap = new Map([
@@ -66,9 +61,7 @@ const archAliasMap = new Map([
 ]);
 
 const osBuilderFlagMap = {
-  mac: "--mac",
   win: "--win",
-  linux: "--linux",
 };
 
 const archBuilderFlagMap = {
@@ -77,9 +70,7 @@ const archBuilderFlagMap = {
 };
 
 const artifactExtensionsByOs = {
-  mac: [".dmg", ".zip"],
   win: [".exe"],
-  linux: [".AppImage", ".deb", ".rpm", ".pkg.tar.zst"],
 };
 const artifactArchHintsByArch = {
   x64: ["x64", "x86_64", "amd64"],
@@ -88,22 +79,7 @@ const artifactArchHintsByArch = {
 const commandStdoutMaxBuffer = 64 * 1024 * 1024;
 const requiredRuntimeModules = [
   "module-details-from-path",
-  "pngjs",
-  // Bugfix: telemetry 的 OTLP exporter 在启动阶段依赖 sdk-metrics；开发态 hoist 会掩盖
-  // electron-builder 漏包。最终产物必须机械校验该闭包，禁止可生成但无法启动的安装包流出。
-  "@opentelemetry/sdk-metrics",
-  // 与 afterPack 注入名单同口径：校验 OTLP proto 导出链（exporter → otlp-transformer → protobufjs）完整进包，
-  // 缺包产物在打包阶段直接失败，而不是等安装后启动崩溃。
-  "@opentelemetry/exporter-trace-otlp-proto",
-  "@opentelemetry/exporter-metrics-otlp-proto",
-  // Bugfix: @arms/rum-core 运行时会从 CJS 入口继续 require('@babel/runtime/helpers/*')。
-  // 它把 @babel/runtime 挂在 peerDependencies，pnpm workspace 开发态通常能解析，
-  // 但如果生产包没把该 peer 运行时带进 app.asar，已安装应用会在主进程启动阶段直接崩溃。
-  // 这里把 @babel/runtime 纳入 bundle 后机械校验，防止坏包继续流出。
-  "@babel/runtime",
   // services 里的代理探测会在运行时 require("undici")。
-  // 如果这里只校验 pngjs/ssh2 依赖，打包链路就会放过“产物能生成但主进程启动即缺 undici”的坏包。
-  // 这里把 undici 纳入机械校验，让 bundle 阶段就能把问题拦下来。
   "undici",
   // app 自签 CA 生成用 node-forge，它内部动态 require("crypto") 内联进 ESM main bundle 会崩，
   // 因此作为外部依赖保留；生产包必须显式校验 app.asar 中存在该包，避免漏打导致启动即崩。
@@ -115,8 +91,6 @@ const requiredRuntimeModules = [
   // Bugfix: 飞书 SDK 为了避开 Electron ESM 动态 require 崩溃会作为外部依赖保留，
   // 生产包必须显式校验 app.asar 中存在该 scoped 包。
   "@larksuiteoapi/node-sdk",
-  // 26.17.0 的 pnpm collector 仍可能漏掉 deduped 传递依赖；最终包从 updater 入口校验完整闭包。
-  "electron-updater",
   // ssh2 的关键依赖链（asn1/bcrypt-pbkdf/tweetnacl）若缺失，
   // 连接远程 workspace 时会在 keyParser 阶段直接抛 MODULE_NOT_FOUND。
   // 这里把 ssh2 关键依赖链纳入机械校验，避免坏包流出。
@@ -284,16 +258,16 @@ export function artifactNameMatchesArch(fileName, archHint) {
 }
 
 function printHelp() {
-  console.log(`桌面端打包脚本
+  console.log(`桌面端打包脚本 (Windows + Inno Setup 6)
 
 用法:
   pnpm bundle:desktop
-  pnpm bundle:desktop -- --os mac --arch x64
-  pnpm bundle:desktop -- linux arm64
+  pnpm bundle:desktop -- --arch x64
+  pnpm bundle:desktop -- win arm64
 
 参数:
-  --os, -o <mac|win|linux>     目标操作系统，默认 mac
-  --arch, -a <x64|arm64>       目标 CPU 架构，默认 arm64
+  --os, -o <win>               目标操作系统，仅支持 win（默认 win）
+  --arch, -a <x64|arm64>       目标 CPU 架构，默认 x64
   --skip-prepare               跳过 prepare:runtime-assets
   --skip-build                 跳过 pnpm build
   --dry-run                    只打印最终命令，不执行打包
@@ -302,6 +276,7 @@ function printHelp() {
 环境变量:
   ZCODE_TARGET_OS              与 --os 等价
   ZCODE_TARGET_ARCH            与 --arch 等价
+  INNO_SETUP_ISCC              指定 Inno Setup 6 ISCC.exe 路径
 `);
 }
 
@@ -642,40 +617,14 @@ async function runElectronBuilderWithRetry(args, envPatch) {
   }
 }
 
-function resolveAppAsarPath(os, arch) {
-  if (os === "mac") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "mac-arm64" : "mac",
-      `${desktopProductIdentity.productName}.app`,
-      "Contents",
-      "Resources",
-      "app.asar",
-    );
-  }
-
-  if (os === "win") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "win-arm64-unpacked" : "win-unpacked",
-      "resources",
-      "app.asar",
-    );
-  }
-
-  if (os === "linux") {
-    return resolve(
-      desktopRoot,
-      desktopDistDir,
-      arch === "arm64" ? "linux-arm64-unpacked" : "linux-unpacked",
-      "resources",
-      "app.asar",
-    );
-  }
-
-  throw new Error(`不支持的目标操作系统: ${os}`);
+function resolveAppAsarPath(_os, arch) {
+  return resolve(
+    desktopRoot,
+    desktopDistDir,
+    arch === "arm64" ? "win-arm64-unpacked" : "win-unpacked",
+    "resources",
+    "app.asar",
+  );
 }
 
 function verifyPackagedRuntimeDependencies(os, arch) {
@@ -696,7 +645,7 @@ function verifyPackagedRuntimeDependencies(os, arch) {
   );
   const asarEntries = asarEntriesWithPackState.map((entry) => entry.path);
 
-  const targetPlatformKey = `${os === "mac" ? "darwin" : os === "win" ? "win32" : os}-${arch}`;
+  const targetPlatformKey = `win32-${arch}`;
   const nativePackageViolations = findDesktopNativePackageViolations(
     asarEntriesWithPackState,
     targetPlatformKey,
@@ -764,6 +713,9 @@ async function main() {
 
   if (dryRun) {
     console.log(`[bundle] dry-run: ${pnpmCommand} ${buildArgs.join(" ")}`);
+    if (os === "win") {
+      buildInnoInstaller({ arch, distDir: desktopDistDir, dryRun: true });
+    }
     process.exit(0);
   }
 
@@ -779,7 +731,11 @@ async function main() {
     runElectronBuilderWithRetry(buildArgs, electronBuilderEnv),
   );
 
-  await stampMacosUpdateManifests({ outputDir: desktopDistRoot, platform: os });
+  if (os === "win") {
+    runTimedSync("bundle:inno-setup", () =>
+      buildInnoInstaller({ arch, distDir: desktopDistDir }),
+    );
+  }
 
   runTimedSync("bundle:verify-runtime-dependencies", () =>
     verifyPackagedRuntimeDependencies(os, arch),

@@ -7,7 +7,6 @@ import { pathToFileURL } from "node:url";
 
 const root = resolve(import.meta.dirname, "..");
 const source = join(root, "scripts/windows-runtime-host");
-export const windowsUpdateSignatureFilename = "zcode-update-signature.exe";
 const binaryDigests = {
   "zcode-runtime-host.exe": "binary",
   "zcode-installer-process-helper.exe": "installerProcessHelper",
@@ -53,20 +52,14 @@ async function sourceDigest() {
   return hash.digest("hex");
 }
 
-async function buildSourceDigests(withUpdateSignature) {
+async function buildSourceDigests() {
   return {
     source: await sourceDigest(),
-    ...(withUpdateSignature
-      ? { updateSignatureSource: digest(await readFile(join(source, "update-signature.cpp"))) }
-      : {}),
   };
 }
 
-function runtimeHostBinaries(withUpdateSignature) {
-  return Object.entries({
-    ...binaryDigests,
-    ...(withUpdateSignature ? { [windowsUpdateSignatureFilename]: "updateSignature" } : {}),
-  });
+function runtimeHostBinaries() {
+  return Object.entries(binaryDigests);
 }
 
 function run(args) {
@@ -79,13 +72,13 @@ function run(args) {
   });
 }
 
-export async function isRuntimeHostReady(outputDir, arch, { withUpdateSignature = false } = {}) {
+export async function isRuntimeHostReady(outputDir, arch) {
   try {
     const manifest = JSON.parse(await readFile(join(outputDir, "build.json"), "utf8"));
-    for (const [key, value] of Object.entries(await buildSourceDigests(withUpdateSignature))) {
+    for (const [key, value] of Object.entries(await buildSourceDigests())) {
       if (manifest[key] !== value) return false;
     }
-    for (const [name, key] of runtimeHostBinaries(withUpdateSignature)) {
+    for (const [name, key] of runtimeHostBinaries()) {
       const bytes = await readFile(join(outputDir, name));
       verifyRuntimeHostPe(bytes, arch);
       if (manifest[key] !== digest(bytes)) return false;
@@ -96,10 +89,10 @@ export async function isRuntimeHostReady(outputDir, arch, { withUpdateSignature 
   }
 }
 
-export async function buildRuntimeHost({ arch, outputDir, withUpdateSignature = false }) {
+export async function buildRuntimeHost({ arch, outputDir }) {
   const plan = resolveRuntimeHostBuild(arch);
-  const binaries = runtimeHostBinaries(withUpdateSignature);
-  const manifest = await buildSourceDigests(withUpdateSignature);
+  const binaries = runtimeHostBinaries();
+  const manifest = await buildSourceDigests();
   const work = await mkdtemp(join(tmpdir(), "zcode-runtime-host-"));
   try {
     await run(["-S", source, "-B", work, ...plan.configureArgs, "-DCMAKE_BUILD_TYPE=Release"]);
@@ -137,13 +130,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const outputDir =
     args.find((arg) => arg.startsWith("--output-dir="))?.slice(13) ||
     join(root, "packages/desktop/bundled-tools", `win32-${arch}`, "runtime-host");
-  const withUpdateSignature = args.includes("--with-update-signature");
   if (!args.includes("--if-windows") || process.platform === "win32") {
-    if (
-      !args.includes("--ensure") ||
-      !(await isRuntimeHostReady(outputDir, arch, { withUpdateSignature }))
-    ) {
-      await buildRuntimeHost({ arch, outputDir, withUpdateSignature });
+    if (!args.includes("--ensure") || !(await isRuntimeHostReady(outputDir, arch))) {
+      await buildRuntimeHost({ arch, outputDir });
     }
   }
 }

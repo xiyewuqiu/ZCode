@@ -1,15 +1,11 @@
 /* eslint-disable max-lines -- Electron Builder config keeps related packaging hooks together so build order stays explicit. */
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { readFile, readdir, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
-import { HELPER_APP_NAME } from "@zcode/zcode-cua/broker/helperConstants";
 import { runCommand, runCommandAndReadStdout } from "../../scripts/spawn-command.mjs";
-import {
-  verifyRuntimeHostPe,
-  windowsUpdateSignatureFilename,
-} from "../../scripts/build-windows-runtime-host.mjs";
+import { verifyRuntimeHostPe } from "../../scripts/build-windows-runtime-host.mjs";
 import { loadBuiltinProviderConfig } from "../../scripts/builtin-provider-config.mjs";
 import { noticesFileName, stageElectronNotices } from "../../scripts/third-party-notices.mjs";
 import { resolveNativeSearchReleasePlan } from "../../scripts/native-search-tools-config.mjs";
@@ -28,17 +24,11 @@ import {
   resolveDesktopProductIdentity,
 } from "./scripts/desktop-product-identity.mjs";
 import { createWindowsPowerShellSecurityArgs } from "./scripts/powershell-command.mjs";
-import { writeWindowsUpdatePublisher } from "./scripts/windows-update-publisher.mjs";
 import {
   isSharpRequiredByComputerUse,
   verifyStagedSharp,
 } from "./scripts/sharp-package-assets.mjs";
 import { isRealComputerUseProducerInstalled } from "./scripts/computer-use-producer.mjs";
-import {
-  MAC_ELECTRON_LANGUAGES,
-  findMissingMacElectronLocales,
-  resolveMacElectronFrameworkResourcesDir,
-} from "./scripts/mac-electron-locales.mjs";
 import { verifyStagedKoffi } from "./scripts/koffi-package-assets.mjs";
 import {
   finalizePackagedWindowsCuaHelper,
@@ -50,11 +40,6 @@ import {
   parseAsarListWithPackState,
 } from "./scripts/desktop-native-package-policy.mjs";
 import { replaceAppAsarFromStaging } from "./scripts/app-asar-repack.mjs";
-import {
-  patchNsisInstallSectionFile,
-  patchNsisInstallUtilFile,
-  restoreNsisInstallSectionFileSync,
-} from "./scripts/patch-nsis-install-section.mjs";
 
 const buildMetadata = getBuildMetadata();
 const targetPlatform = getTargetPlatform();
@@ -71,19 +56,11 @@ const nativeSearchReleasePlan = resolveNativeSearchReleasePlan({
   platform: targetPlatform.os,
   arch: targetPlatform.arch,
 });
-const rawMacSigningIdentity = process.env.APPLE_SIGNING_IDENTITY || process.env.CSC_NAME;
-const macSigningIdentity =
-  rawMacSigningIdentity?.replace(/^Developer ID Application:\s*/, "") ?? null;
-const shouldEnableMacSigning =
-  process.env.ZCODE_ENABLE_MAC_SIGN === "1" && Boolean(macSigningIdentity);
 const workspaceRoot = resolve(import.meta.dirname, "../..");
 const desktopPackageRoot = import.meta.dirname;
-// Computer Use Helper（macOS .app、Windows runtime）只随真实 producer 打包；开源占位包下跳过随包资源与校验。
+// Computer Use Helper (Windows runtime) 只随真实 producer 打包；开源占位包下跳过随包资源与校验。
 const shouldPackageComputerUseHelper = isRealComputerUseProducerInstalled({ desktopPackageRoot });
 const HELPER_FILENAME = "zcode-browser-import-helper.exe";
-// 预装工具的 Windows 入口 shim 会被复制到用户的预装 bin 目录，由 Agent 直接运行，必须与 App 同一签名。
-const PREINSTALLED_ENTRY_SHIM = "preinstalled-entry-shim/zcode-preinstalled-entry-shim.exe";
-const WINDOWS_UPDATE_SIGNATURE = `windows-update-signature/${windowsUpdateSignatureFilename}`;
 const BROWSER_IMPORT_HELPER = `browser-import/${HELPER_FILENAME}`;
 const runtimeModuleLookupRoots = [
   desktopPackageRoot,
@@ -92,20 +69,11 @@ const runtimeModuleLookupRoots = [
   resolve(workspaceRoot, "node_modules", ".pnpm", "node_modules"),
 ];
 const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
-const bundledCuaHelperSource = resolve(
-  desktopPackageRoot,
-  "bundled-cua-helper",
-  targetPlatform.arch,
-  HELPER_APP_NAME,
-);
 const DEFAULT_ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/";
 // `pnpm exec asar` 依赖 `.bin/asar`，但 @electron/asar 仅是 electron-builder 传递依赖时，
 // Linux CI（pnpm hoisted）往往解析不到该二进制，`asar list` 未运行即 exit 1。
 // 显式依赖 @electron/asar 并用 Node 直接执行 CLI，避免跨平台找不齐 shim。
 const requireFromConfig = createRequire(import.meta.url);
-let nsisInstallSectionPatched = false;
-let nsisInstallSectionOriginalSource = null;
-let nsisInstallSectionPath = null;
 const desktopElectronVersion = requireFromConfig("./package.json").devDependencies.electron;
 const asarCliPath = resolve(
   dirname(requireFromConfig.resolve("@electron/asar/package.json")),
@@ -114,27 +82,7 @@ const asarCliPath = resolve(
 );
 const REQUIRED_ASAR_RUNTIME_MODULES = [
   "module-details-from-path",
-  "@opentelemetry/api-logs",
-  // Bugfix: telemetry 的 OTLP exporter 会在启动阶段加载 sdk-metrics。pnpm 开发态可从
-  // workspace 根目录解析，但 electron-builder 不会稳定复制这条 hoisted 依赖，导致安装包启动即崩溃。
-  // 将 sdk-metrics 作为闭包根注入，同时递归带齐它的 OpenTelemetry 运行时依赖。
-  "@opentelemetry/sdk-metrics",
-  // Bugfix：主进程的本地 TTFT / renderer 动作追踪导出器使用 OTLP proto 导出链。pnpm hoisted 布局下
-  // electron-builder 会把 otlp-transformer 打进 app.asar，却漏拷其传递依赖 protobufjs，已安装应用启动即报
-  // Cannot find module protobufjs/minimal（开源侧 3.14.0 arm64 DMG 实测复现）。以两个 proto exporter
-  // 作为闭包根注入，递归带齐 otlp-transformer、protobufjs 与 @protobufjs/* 全链。
-  "@opentelemetry/exporter-trace-otlp-proto",
-  "@opentelemetry/exporter-metrics-otlp-proto",
-  "pngjs",
-  // Bugfix: @arms/rum-core 把 @babel/runtime 声明成 peerDependency，pnpm 安装时可由 peer 解析兜住，
-  // 但 electron-builder 重打 app.asar 时不会因为 @arms/rum-electron 本体进包，就稳定把这个 peer 运行时一起带上。
-  // 线上已出现安装包启动即报 Cannot find module '@babel/runtime/helpers/interopRequireDefault'，
-  // 这里显式把 @babel/runtime 作为闭包根注入，确保 ARMS 主进程埋点链路在生产包内可解析。
-  "@babel/runtime",
   // Bugfix: @zcode/services 的代理连通性探测会动态 require("undici") 取 ProxyAgent。
-  // tsup 虽然把 services 代码并进了主/host 产物，但不会把这个运行时 require 的包内联进去，
-  // electron-builder 产物又可能漏掉 hoisted 的 undici，最终 mac 安装包启动即报 Cannot find module "undici"。
-  // 这里把 undici 和其他兜底依赖一样强制注入 app.asar，避免用户在已安装应用里主进程直接崩溃。
   "undici",
   // node-forge 一直只写在 bundle.mjs 的校验名单里，靠 electron-builder 自己打进 app.asar；
   // 这与 yauzl 漏 pend 是同一类隐患——校验要求的模块必须有人负责补齐。node-forge 无子依赖，
@@ -161,53 +109,7 @@ const REQUIRED_ASAR_RUNTIME_MODULES = [
   "asn1",
   "bcrypt-pbkdf",
   "tweetnacl",
-  // 26.17.0 的 pnpm collector 仍可能漏掉 deduped 传递依赖。以 updater 入口展开完整闭包，
-  // 与现有 afterPack 补齐和最终产物校验共同阻止安装后才暴露 MODULE_NOT_FOUND。
-  "electron-updater",
-  // electron-updater → builder-util-runtime → debug 运行时 require("ms")。
-  // pnpm hoisted 布局下 electron-builder 偶发漏拷这个叶子依赖；3.4.0(ci/cua-v0.3.17 打的)
-  // 已在线上触发安装包启动即报 Cannot find module 'ms'（Require stack: debug/src/common.js），
-  // 自动更新链路直接崩。ms 是叶子包，显式注入即可让 debug 在 app.asar 内稳定解析。
-  "ms",
 ];
-// pacman 依赖必须使用 Arch 官方仓库中的包名。electron-builder 的历史默认集合包含
-// 已移除的 libappindicator-gtk3/http-parser，且缺少 Electron 实际需要的运行库；显式
-// 维护最小运行时闭包，避免 pacman -U 无法解析依赖或启动时才暴露缺库。
-const PACMAN_RUNTIME_DEPENDENCIES = [
-  "gtk3",
-  "nss",
-  "libxss",
-  "libxtst",
-  "libnotify",
-  "alsa-lib",
-  "mesa",
-  "xdg-utils",
-];
-
-const WINDOWS_INSTALL_MANIFEST_NAME = ".zcode-install-manifest";
-
-async function writeWindowsInstallManifest(context) {
-  if (context.electronPlatformName !== "win32") return;
-
-  const root = context.appOutDir;
-  const files = [];
-  const visit = async (directory, relativeDirectory = "") => {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      const relativePath = relativeDirectory ? `${relativeDirectory}/${entry.name}` : entry.name;
-      if (relativePath.toLowerCase() === WINDOWS_INSTALL_MANIFEST_NAME) continue;
-      const absolutePath = join(directory, entry.name);
-      if (entry.isDirectory()) {
-        await visit(absolutePath, relativePath);
-      } else if (entry.isFile() || entry.isSymbolicLink()) {
-        files.push(relativePath.replaceAll("/", "\\"));
-      }
-    }
-  };
-
-  await visit(root);
-  files.sort();
-  await writeFile(join(root, WINDOWS_INSTALL_MANIFEST_NAME), `${files.join("\r\n")}\r\n`, "utf8");
-}
 
 function resolveElectronDownloadMirror(env = process.env) {
   const existingMirror =
@@ -222,53 +124,11 @@ function resolveElectronDownloadMirror(env = process.env) {
 
   return DEFAULT_ELECTRON_MIRROR;
 }
-
-function assertPackagedMacElectronLocales(context) {
-  if (context.electronPlatformName !== "darwin") return;
-  // .app 名以 electron-builder 的 productFilename 为准，和同文件 asar 路径同源。
-  const resourcesDir = resolveMacElectronFrameworkResourcesDir(
-    join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`),
-  );
-  const missing = findMissingMacElectronLocales(resourcesDir);
-  if (missing.length > 0) {
-    // 语言包名对不上时 electron-builder 会静默删光所有 lproj，3.16.2 就因此丢了视频菜单文案。
-    throw new Error(
-      `Packaged ZCode is missing Electron locales: ${missing.map((l) => `${l}.lproj`).join(", ")} in ${resourcesDir}`,
-    );
-  }
-}
-
-function assertPackagedCuaHelper(context) {
-  if (targetPlatform.os !== "darwin" || !shouldPackageComputerUseHelper) return;
-  const appPath = join(
-    context.appOutDir,
-    `${desktopProductIdentity.productName}.app`,
-    "Contents",
-    "Resources",
-    "cua-helper",
-    HELPER_APP_NAME,
-  );
-  if (!existsSync(appPath)) {
-    throw new Error(`Packaged ZCode is missing bundled Computer Use Helper: ${appPath}`);
-  }
-}
 const shouldEnableWindowsVsign =
   process.platform === "win32" && process.env.ZCODE_ENABLE_WINDOWS_SIGN === "1";
 const commandStdoutMaxBuffer = 64 * 1024 * 1024;
 // 产物后缀只标记后端环境（_TEST）；身份靠 productName 区分，生产后端的 Preview 包没有后缀。
 const desktopArtifactEnvSuffix = resolveDesktopArtifactSuffix(process.env);
-
-// Preview 是内部签名测试包。CI 明确打开 macOS 签名时若没有身份，必须在生成未签名包前失败，
-// 避免“产物存在”被误认为已经走完和生产版相同的签名链路。
-if (
-  desktopProductIdentity.flavor === "preview" &&
-  process.env.ZCODE_ENABLE_MAC_SIGN === "1" &&
-  !macSigningIdentity
-) {
-  throw new Error(
-    "ZCode Preview macOS packaging requires APPLE_SIGNING_IDENTITY or CSC_NAME when ZCODE_ENABLE_MAC_SIGN=1",
-  );
-}
 
 const PACKAGING_PRUNE_PATTERNS = [
   "!**/*.map",
@@ -289,12 +149,10 @@ const PACKAGING_PRUNE_PATTERNS = [
   //   @babel 生态与 caniuse-lite/browserslist/baseline-browser-mapping 数据包；
   // - node-gyp/node-addon-api 是 CUA 原生模块构建工具链；
   // - cpu-features/nan 是 ssh2 的可选原生加速，缺失时 ssh2 自动降级。
-  // @babel/runtime 可能被在包库运行时 require，紧随整目录排除后重新包含。
   "!node_modules/shadcn/**",
   "!node_modules/@ts-morph/**",
   "!node_modules/ts-morph/**",
   "!node_modules/@babel/**",
-  "node_modules/@babel/runtime/**",
   "!node_modules/caniuse-lite/**",
   "!node_modules/browserslist/**",
   "!node_modules/baseline-browser-mapping/**",
@@ -378,20 +236,10 @@ async function runTimedAsync(label, fn) {
 }
 
 function resolveAppAsarPath(context) {
-  if (context.electronPlatformName === "darwin") {
-    const appName = `${context.packager?.appInfo?.productFilename ?? "ZCode"}.app`;
-    return resolve(context.appOutDir, appName, "Contents", "Resources", "app.asar");
-  }
-
   return resolve(context.appOutDir, "resources", "app.asar");
 }
 
 function resolvePackagedResourcesDir(context) {
-  if (context.electronPlatformName === "darwin") {
-    const appName = `${context.packager?.appInfo?.productFilename ?? "ZCode"}.app`;
-    return resolve(context.appOutDir, appName, "Contents", "Resources");
-  }
-
   return resolve(context.appOutDir, "resources");
 }
 
@@ -640,41 +488,6 @@ function signWindowsHelper(context, relativeHelperPath) {
   ]);
 }
 
-// CR-01 修复原因：普通 NSIS 构建只提供 APP_64/APP_ARM64（压缩包路径），没有 APP_DIR_*；
-// installer.nsh 无法自行推导 helper 来源。afterPack 先于 makensis 执行，在这里把实际
-// appOutDir 下的 helper 写成按架构命名的生成 define 文件，NSIS 编译时按架构 include。
-export function installerProcessHelperDefineLine(appOutDir) {
-  const helperPath = join(
-    appOutDir,
-    "resources",
-    "tools",
-    "runtime-host",
-    "zcode-installer-process-helper.exe",
-  );
-  // NSIS 的 File 指令只认反斜杠绝对路径；引号字符串中 $ 与 " 需转义，属防御性处理。
-  const escaped = helperPath.replaceAll("$", "$$").replaceAll('"', '$\\"');
-  return `!define ZCODE_INSTALLER_PROCESS_HELPER "${escaped}"\n`;
-}
-
-async function writeInstallerProcessHelperDefine(context, archName) {
-  const helperPath = resolve(
-    context.appOutDir,
-    "resources",
-    "tools",
-    "runtime-host",
-    "zcode-installer-process-helper.exe",
-  );
-  if (!existsSync(helperPath)) {
-    throw new Error(`Installer process helper missing after pack: ${helperPath}`);
-  }
-  mkdirSync(join(desktopPackageRoot, "build", "generated"), { recursive: true });
-  await writeFile(
-    join(desktopPackageRoot, "build", "generated", `zcode-process-helper-${archName}.nsh`),
-    installerProcessHelperDefineLine(context.appOutDir),
-    "utf8",
-  );
-}
-
 /** @type {import("electron-builder").Configuration} */
 export default {
   appId: desktopProductIdentity.appId,
@@ -727,11 +540,6 @@ export default {
     "!node_modules/react-dom/**",
   ],
   asarUnpack: [
-    // Host 的存储 Worker 由 worker_threads 从 asar 内路径加载；Electron 44 上该路径会
-    // 让 Worker 一帧不发就退出（启动停在数据库阶段）。解包后 Worker 与它的 chunk 走真实
-    // 文件路径，行为与直接运行 tsup 产物一致。
-    // 用 **/ 前缀匹配，避免 electron-builder 26 对顶层相对路径不展开目录。
-    "**/out/host/**",
     // Context Engine 的 WASM 语法文件必须保持真实文件路径，Emscripten 加载器不能从 asar 内读取。
     "node_modules/@vscode/tree-sitter-wasm/wasm/*.wasm",
     "node_modules/web-tree-sitter/**/*.wasm",
@@ -740,59 +548,15 @@ export default {
     // 整个目标目录必须 unpack；其他平台目录已由 files 规则裁剪。
     `node_modules/node-pty/prebuilds/${targetPlatform.key}/**`,
   ],
-  beforePack: async (context) => {
+  beforePack: async () => {
     runTimedSync("beforePack:restoreTargetNodePtyPrebuild", () =>
       restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }),
     );
-    if (context.electronPlatformName !== "win32" || nsisInstallSectionPatched) {
-      return;
-    }
-
-    nsisInstallSectionPath = resolve(
-      dirname(requireFromConfig.resolve("app-builder-lib/package.json")),
-      "templates",
-      "nsis",
-      "installSection.nsh",
-    );
-    const patchResult = await runTimedAsync("beforePack:patchNsisInstallSection", () =>
-      patchNsisInstallSectionFile(nsisInstallSectionPath),
-    );
-    nsisInstallSectionOriginalSource = patchResult.originalSource;
-    if (patchResult.changed) {
-      // electron-builder 在当前进程内随后才会编译 NSIS；等整个构建进程退出后恢复 node_modules
-      // 中的上游模板，避免把一次打包的定制内容永久留在开发依赖里。
-      process.once("exit", () => {
-        restoreNsisInstallSectionFileSync({
-          filePath: nsisInstallSectionPath,
-          originalSource: nsisInstallSectionOriginalSource,
-        });
-      });
-    }
-    const installUtilPath = resolve(dirname(nsisInstallSectionPath), "include", "installUtil.nsh");
-    const utilPatch = await patchNsisInstallUtilFile(installUtilPath);
-    if (utilPatch.changed) {
-      process.once("exit", () => {
-        restoreNsisInstallSectionFileSync({
-          filePath: installUtilPath,
-          originalSource: utilPatch.originalSource,
-        });
-      });
-    }
-    nsisInstallSectionPatched = true;
   },
   afterExtract: async (context) => {
-    // 修复：macOS 重命名阶段会删除归档顶层许可证，必须在 afterExtract 保留目标平台原文。
     const framework = context.packager.info.framework;
-    const resources =
-      context.electronPlatformName === "darwin"
-        ? resolve(context.appOutDir, framework.distMacOsAppName, "Contents", "Resources")
-        : resolve(context.appOutDir, "resources");
-    // 26.17.0 在 afterExtract 前已将 macOS 的 LICENSE/Chromium 声明移动到 app Resources；
-    // Windows/Linux 仍把许可文件保留在 appOutDir 根目录。源目录必须跟随 Builder 的平台布局，
-    // 否则 macOS 会继续读取已经被移动的 LICENSE.electron.txt 并在签名前失败。
-    const extractedLicenseRoot =
-      context.electronPlatformName === "darwin" ? resources : context.appOutDir;
-    await stageElectronNotices(extractedLicenseRoot, resources, framework.version);
+    const resources = resolve(context.appOutDir, "resources");
+    await stageElectronNotices(context.appOutDir, resources, framework.version);
   },
   afterPack: async (context) => {
     const actualWindowsTarget =
@@ -817,10 +581,6 @@ export default {
     );
     runTimedSync("afterPack:assertPackagedCuaSharp", () => assertPackagedCuaSharp(context));
     runTimedSync("afterPack:assertPackagedCuaKoffi", () => assertPackagedCuaKoffi(context));
-    runTimedSync("afterPack:assertPackagedCuaHelper", () => assertPackagedCuaHelper(context));
-    runTimedSync("afterPack:assertPackagedMacElectronLocales", () =>
-      assertPackagedMacElectronLocales(context),
-    );
     if (actualWindowsTarget && shouldPackageComputerUseHelper) {
       await runTimedAsync("afterPack:finalizePackagedWindowsCuaHelper", () =>
         finalizePackagedWindowsCuaHelper({
@@ -831,104 +591,34 @@ export default {
       );
     }
     if (actualWindowsTarget) {
-      await runTimedAsync("afterPack:writeWindowsInstallManifest", () =>
-        writeWindowsInstallManifest(context),
-      );
-      // extraResources 跳过缺失源文件时仍可能打包成功；缺失或架构不符的验签器会阻止所有更新。
-      await runTimedAsync("afterPack:assertWindowsUpdateSignature", async () => {
-        const helperPath = resolve(context.appOutDir, "resources", WINDOWS_UPDATE_SIGNATURE);
-        verifyRuntimeHostPe(await readFile(helperPath), actualWindowsTarget.arch);
-      });
-      // 普通打包没有 APP_DIR_* 宏；makensis 前落盘按架构的 helper define（见函数注释）。
-      await writeInstallerProcessHelperDefine(context, actualWindowsTarget.arch);
       signWindowsHelper(context, "tools/runtime-host/zcode-runtime-host.exe");
-      signWindowsHelper(context, "tools/runtime-host/zcode-installer-process-helper.exe");
-      runTimedSync("afterPack:signWindowsUpdateSignature", () =>
-        signWindowsHelper(context, WINDOWS_UPDATE_SIGNATURE),
-      );
     }
     if (shouldPackageWindowsBrowserImportHelper) {
       runTimedSync("afterPack:signWindowsBrowserImportHelper", () =>
         signWindowsHelper(context, BROWSER_IMPORT_HELPER),
       );
     }
-    if (targetPlatform.os === "win32") {
-      // extraResources 缺源文件时 electron-builder 不报错；没有 shim，Windows 预装入口全部无法写入。
-      const shimPath = resolve(context.appOutDir, "resources", PREINSTALLED_ENTRY_SHIM);
-      if (!existsSync(shimPath)) {
-        throw new Error(`Preinstalled entry shim is missing in the packaged app: ${shimPath}`);
-      }
-      runTimedSync("afterPack:signPreinstalledEntryShim", () =>
-        signWindowsHelper(context, PREINSTALLED_ENTRY_SHIM),
-      );
-    }
   },
   afterSign: async (context) => {
     if (context.electronPlatformName === "win32") {
       assertSignedWindowsHelper(context, "tools/runtime-host/zcode-runtime-host.exe");
-      assertSignedWindowsHelper(context, "tools/runtime-host/zcode-installer-process-helper.exe");
-      runTimedSync("afterSign:assertSignedWindowsUpdateSignature", () =>
-        assertSignedWindowsHelper(context, WINDOWS_UPDATE_SIGNATURE),
-      );
-      runTimedSync("afterSign:assertSignedPreinstalledEntryShim", () =>
-        assertSignedWindowsHelper(context, PREINSTALLED_ENTRY_SHIM),
-      );
     }
     if (shouldPackageWindowsBrowserImportHelper) {
       runTimedSync("afterSign:assertSignedWindowsBrowserImportHelper", () =>
         assertSignedWindowsHelper(context, BROWSER_IMPORT_HELPER),
       );
     }
-    if (context.electronPlatformName === "win32" && shouldEnableWindowsVsign) {
-      await runTimedAsync("afterSign:writeWindowsUpdatePublisher", () =>
-        writeWindowsUpdatePublisher({
-          appOutDir: context.appOutDir,
-          executableName: context.packager.appInfo.productFilename,
-        }),
-      );
-    }
   },
   extraResources: [
-    // Host 的存储 Worker 由 worker_threads 加载；Electron 44 从 asar 内路径加载 ESM Worker
-    // 会静默失败（启动停在数据库阶段）。复制到 asar 外的 resources/host-runtime，
-    // 宿主优先从真实文件路径创建 Worker。
-    { from: "out/host", to: "host-runtime" },
     ...(targetPlatform.os === "win32"
       ? [
           {
             from: `bundled-tools/${targetPlatform.key}/runtime-host/zcode-runtime-host.exe`,
             to: "tools/runtime-host/zcode-runtime-host.exe",
           },
-          {
-            from: `bundled-tools/${targetPlatform.key}/runtime-host/zcode-installer-process-helper.exe`,
-            to: "tools/runtime-host/zcode-installer-process-helper.exe",
-          },
-          {
-            from: `bundled-tools/${targetPlatform.key}/runtime-host/${windowsUpdateSignatureFilename}`,
-            to: WINDOWS_UPDATE_SIGNATURE,
-          },
         ]
       : []),
     { from: resolve(workspaceRoot, noticesFileName), to: noticesFileName },
-    ...(targetPlatform.os === "darwin"
-      ? [
-          ...(shouldPackageComputerUseHelper
-            ? [
-                {
-                  from: bundledCuaHelperSource,
-                  to: `cua-helper/${HELPER_APP_NAME}`,
-                },
-              ]
-            : []),
-          {
-            // CUA 权限浮窗的吸附数据源（CGWindowListCopyWindowInfo，不需要任何 TCC 权限）。
-            // 主进程按 process.resourcesPath 解析；缺失时 watcher fail-open，浮窗仍可用
-            // 只是不吸附，所以这里不做存在性断言。
-            from: "resources/macos-window-bounds/zcode-window-bounds",
-            to: "macos-window-bounds/zcode-window-bounds",
-          },
-        ]
-      : []),
     {
       // ZCode 浏览器连接器（Chrome 扩展）。Main 在用户打开「扩展文件夹」时把它同步到数据目录，
       // 用户从那里加载；包内路径只作为同步源（macOS 的选择框进不了 .app）。
@@ -953,15 +643,6 @@ export default {
       from: "build/icon.png",
       to: "icon.png",
     },
-    ...(targetPlatform.os === "linux"
-      ? [
-          {
-            // AppImage 用户级 hicolor 图标安装使用真实 512x512 资源，避免目录标称尺寸和 PNG IHDR 不一致。
-            from: "build/icons/512x512.png",
-            to: "icon_512x512.png",
-          },
-        ]
-      : []),
     {
       // Windows 独立图标：开发态和打包态都统一走同一套任务栏/窗口图标资源。
       from: "build/icon_windows.png",
@@ -974,15 +655,6 @@ export default {
             // 这里不复用窗口 PNG，避免通知区域在高 DPI 下退化成模糊缩放图。
             from: "build/icon.ico",
             to: "tray_icon.ico",
-          },
-        ]
-      : []),
-    ...(targetPlatform.os === "win32"
-      ? [
-          {
-            // 预装工具入口 shim；Main 按 process.resourcesPath 解析后交给预装进程。
-            from: `bundled-tools/${targetPlatform.key}/preinstalled-entry-shim/zcode-preinstalled-entry-shim.exe`,
-            to: PREINSTALLED_ENTRY_SHIM,
           },
         ]
       : []),
@@ -1043,53 +715,11 @@ export default {
   // 「用 ZCode 打开」：向系统登记输入框支持的附件类型（备选程序，不抢默认），
   // 文件交给主进程后放进当前会话输入框，见 docs/desktop/open-file-with-zcode.md。
   fileAssociations: buildAttachmentFileAssociations(desktopProductIdentity.productName),
-  mac: {
-    minimumSystemVersion: "13.0.0",
-    target: ["dmg", "zip"],
-    category: "public.app-category.developer-tools",
-    artifactName: buildDesktopArtifactName("mac"),
-    // macOS 语言包是 en.lproj / zh_CN.lproj，沿用顶层 "en-US" 会一个都匹配不上被全部删掉，
-    // Chromium 自带文案随之丢失（视频控件菜单只剩图标、播放速度子菜单空白）。
-    electronLanguages: MAC_ELECTRON_LANGUAGES,
-    extendInfo: {
-      NSAppleEventsUsageDescription: `${desktopProductIdentity.productName} needs Apple Events access to coordinate local automation workflows with user-approved desktop apps.`,
-      // 缺失该 key 时 macOS 会静默拒绝 CoreBluetooth 枚举，内置浏览器 Web Bluetooth
-      // 的设备选择器列表恒为空（实测 Chrome 有蓝牙隐私权限则正常）。
-      NSBluetoothAlwaysUsageDescription: `${desktopProductIdentity.productName} needs Bluetooth access to list nearby devices when a website you open in the embedded browser requests one.`,
-      // 语音输入（docs/chat/composer-voice-input.md）：缺失该 key 时 askForMediaAccess 直接失败。
-      NSMicrophoneUsageDescription: `${desktopProductIdentity.productName} needs microphone access to turn your speech into text when you use voice input.`,
-    },
-    // 预签名脚本走的是原生 codesign，要求完整的 "Developer ID Application: ..." 身份串；
-    // 但 electron-builder 的 mac.identity 在 26.x 下会拒绝带此前缀的名字。
-    // 这里仅对 electron-builder 侧做前缀归一化，避免本地预签名和最终 .app 签名互相打架。
-    // z-code 之前只有本地未签名打包配置，CI 即使注入了证书变量，
-    // electron-builder 也不会自动切到 hardened runtime / entitlement 这套发布参数。
-    // 这里显式收拢到环境开关，保证本地开发不被签名配置绑死，CI 发布时再按需打开。
-    identity: shouldEnableMacSigning ? macSigningIdentity : null,
-    // macOS 产物采用“build 阶段签名 + 独立公证阶段”的两段式流水线。
-    // 如果这里不显式关闭 electron-builder 内置 notarize，它会在 build 阶段读取 Apple 凭据后直接尝试公证，
-    // 并强制要求 APPLE_APP_SPECIFIC_PASSWORD，导致 build 还没产出 DMG 就提前失败。
-    notarize: false,
-    hardenedRuntime: shouldEnableMacSigning,
-    gatekeeperAssess: false,
-    entitlements: "build/entitlements.mac.plist",
-    entitlementsInherit: "build/entitlements.mac.inherit.plist",
-    // runtime 可执行文件已在打包前的独立预签名阶段完成签名，
-    // electron-builder 在签主 app 时若继续深度扫描这些目录，会显著拉长 macOS codesign 时长。
-    // 这里按“任意前缀 + Contents/Resources”匹配绝对路径，避免 ^Contents/... 在 CI 中无法命中。
-    // 命中后可跳过已预签名目录的重复签名/遍历，同时保留主 app 与框架签名。
-    // CUA Helper 在独立 job 中已完成 Developer ID 签名和 notarization staple；
-    // electron-builder 若再次签名嵌套 Helper 会改变 CDHash，使最终用户包中的 staple 失效。
-    signIgnore: [
-      "[/\\\\]Contents[/\\\\]Resources[/\\\\]cua-helper([/\\\\]|$)",
-      "[/\\\\]Contents[/\\\\]Resources[/\\\\]glm([/\\\\]|$)",
-      "[/\\\\]Contents[/\\\\]Resources[/\\\\]tools([/\\\\]|$)",
-    ],
-  },
   win: {
-    target: ["nsis"],
+    // Windows 安装包完全交由 Inno Setup (ISCC.exe + build/installer.iss) 编译；
+    // electron-builder 只负责产出干净的 unpacked 目录（win-unpacked / win-arm64-unpacked）。
+    target: ["dir"],
     artifactName: buildDesktopArtifactName("win"),
-    verifyUpdateCodeSignature: true,
     signExts: [".node", ".dll"],
     // Bugfix: Windows CI 之前完全依赖 electron-builder 内置 signtool.exe，
     // 一旦 runner 的证书链路要求改走 vsigntool，打包阶段就会在内置签名环节卡死。
@@ -1103,75 +733,5 @@ export default {
         }
       : {}),
   },
-  linux: {
-    target: ["AppImage", "deb", "rpm", "pacman"],
-    artifactName: buildDesktopArtifactName("linux"),
-    // desktop 包名是 scoped package（@zcode/desktop），electron-builder 默认会把
-    // Linux executable/Icon 推成 @zcodedesktop。部分桌面环境无法按这个 icon name 命中
-    // hicolor 图标，最终回退成系统齿轮。这里固定成稳定的小写名称，让 Icon=zcode
-    // 与 /usr/share/icons/hicolor/*/apps/zcode.png 保持一致。
-    executableName: desktopProductIdentity.linuxExecutableName,
-    category: "Development",
-    maintainer: "ZCode <dev@zcode.z.ai>",
-  },
-  deb: {
-    // 生产版与 Preview 必须是两个 dpkg package；只改可执行名仍会让安装器把另一版本当成升级替换。
-    packageName: desktopProductIdentity.linuxPackageName,
-  },
-  pacman: {
-    // 与 deb/rpm 保持相同的 flavor 隔离，避免 Preview/Production 被 pacman 当作同一包覆盖。
-    packageName: desktopProductIdentity.linuxPackageName,
-    // 显式列出 Arch 官方仓库可解析的 Electron 运行时依赖，替换 electron-builder
-    // 陈旧默认集合，避免安装阶段因已移除包名直接失败。
-    depends: PACMAN_RUNTIME_DEPENDENCIES,
-    // Electron Builder 默认把 pacman target 命名为 .pacman；Arch 原生包的标准扩展名是 .pkg.tar.zst。
-    artifactName: buildDesktopArtifactName("linux", "pkg.tar.zst"),
-  },
-  rpm: {
-    // 与 deb 同一约束：生产版与 Preview 必须是两个独立 rpm 包，否则 dnf 会把另一 flavor 当成升级替换。
-    // rpm 面向 RHEL 8+（glibc 2.28）分发；整包 glibc 下限由 node-pty prebuild 与 bfs/ugrep 抬到 2.28，
-    // Electron 41 主二进制只引用到 2.25，不会更高。fpm 产 rpm 需要构建机提供 rpmbuild 与 xz。
-    packageName: desktopProductIdentity.linuxPackageName,
-    // electron-builder 的 rpm 默认 Requires（gtk3/nss/libXtst 等）不包含 Electron ELF 实际
-    // DT_NEEDED 的 mesa-libgbm 与 alsa-lib；rockylinux:8 最小化容器实测装完后启动报
-    // libgbm.so.1 缺失。这里用 fpm 追加 -d（在默认 Requires 之后累积），不能用 depends——
-    // depends 会整组替换默认 Requires 集。
-    fpm: ["-d", "mesa-libgbm", "-d", "alsa-lib"],
-  },
-  dmg: {
-    // 当前安装包携带的运行时资源（尤其 agent node_modules）体积已超过默认 DMG 估算值。
-    // 之前依赖自动容量时，生成的 DMG 挂载卷只有约 1.9Gi，复制 .app 过程中会因为空间耗尽
-    // 丢失 Electron Framework 主二进制，安装后启动直接报 DYLD Library missing。
-    // 显式放大 DMG 容量，避免拷贝截断导致的“Framework 目录存在但核心文件缺失”。
-    size: "3200m",
-    // 使用自定义安装背景图。
-    background: "build/dmg_background.png",
-    // 安装盘图标统一使用安装专用素材，避免复用应用图标导致安装识别度不足。
-    icon: "build/icon_installer.icns",
-    contents: [
-      // dmg-builder@1.2.5 的 dmgbuild 会对每个 type:"file" 条目执行 ditto <path>，
-      // path 被当作真实源文件解析。.background.tiff / .VolumeIcon.icns 是 dmgbuild
-      // 在镜像内自行生成的隐藏文件，不是源文件；把它们列进 contents 在旧 dmgbuild
-      // 上被容忍，在新 dmgbuild 上直接 ditto 报 "Cannot get the real path"（2026-10-23
-      // CI x64 DMG 实况）。隐藏文件坐标交给 dmgbuild 默认摆放，不再显式列举。
-      { x: 130, y: 220 },
-      { x: 410, y: 220, type: "link", path: "/Applications" },
-    ],
-  },
-  nsis: {
-    oneClick: false,
-    allowToChangeInstallationDirectory: true,
-    // Windows 安装流程使用独立安装图标，和应用运行时图标解耦。
-    installerIcon: "build/icon_installer.ico",
-    uninstallerIcon: "build/icon_installer.ico",
-    installerHeaderIcon: "build/icon_installer.ico",
-  },
   detectUpdateChannel: false,
-  publish: {
-    provider: "generic",
-    // 个人构建统一从自有 GitHub Releases 读取 latest*.yml 与安装包。
-    // 该配置同时生成 app-update.yml；运行时 autoUpdater 也会强制使用同一地址。
-    useMultipleRangeRequest: false,
-    url: "https://github.com/xiyewuqiu/ZCode/releases/latest/download",
-  },
 };

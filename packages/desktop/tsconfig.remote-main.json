@@ -8,7 +8,7 @@
     "noEmit": true,
     "types": ["node", "electron"]
   },
-  "include": ["src/main/desktopRemoteSessions.ts", "src/main/webRemoteControlManager.ts"],
+  "include": ["src/main/desktopRemoteSessions.ts"],
   "references": [
     { "path": "../rpc" },
     { "path": "../shared" },

@@ -1,6 +1,0 @@
-# 个人构建的更新源：自有 GitHub 仓库的最新 Release。
-# electron-updater 会按平台读取 latest.yml / latest-mac.yml / latest-linux.yml。
-provider: generic
-url: https://github.com/xiyewuqiu/ZCode/releases/latest/download
-useMultipleRangeRequest: false
-updaterCacheDirName: zcode-dev-updater
