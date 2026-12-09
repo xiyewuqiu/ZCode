@@ -178,11 +178,19 @@ export const buildCli = async ({
 
   await build({
     banner: {
-      js: "#!/usr/bin/env node",
+      js: [
+        "#!/usr/bin/env node",
+        // CJS bundle 里 esbuild 会把 import.meta 降级成空对象，`createRequire(import.meta.url)`
+        // 因此拿到 undefined，进程在初始化阶段直接抛 ERR_INVALID_ARG_VALUE（真机表现为
+        // app-server --prepare-storage 一行输出都没有就退出，桌面端会话索引准备永远失败）。
+        // 以 bundle 自身的文件 URL 作为解析基准，与源模块语义一致。
+        "var __zcode_module_url = require('node:url').pathToFileURL(__filename).href;",
+      ].join("\n"),
     },
     bundle: true,
     define: {
       __CLI_VERSION__: JSON.stringify(cliVersion),
+      "import.meta.url": "__zcode_module_url",
     },
     entryPoints: [resolve(cliDirectory, "src/main.ts")],
     // Ink 7 and yoga-layout use top-level await, so the CJS CLI bundle loads the TUI
