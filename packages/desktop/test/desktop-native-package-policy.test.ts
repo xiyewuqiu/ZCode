@@ -7,42 +7,45 @@ import {
 
 describe("desktop native package policy", () => {
   it("应裁剪 Canvas、node-pty 安装机产物和所有非目标平台 prebuild", () => {
-    const patterns = createDesktopNativePackagePrunePatterns("darwin-arm64");
+    const patterns = createDesktopNativePackagePrunePatterns("win32-x64");
 
     expect(patterns).toContain("!node_modules/@napi-rs/canvas/**");
     expect(patterns).toContain("!node_modules/@napi-rs/canvas-*/**");
     expect(patterns).toContain("!node_modules/@lydell/node-pty-*/**");
     expect(patterns).toContain("!node_modules/node-pty/build/**");
     expect(patterns).toContain("!node_modules/node-pty/bin/**");
+    // 回归：平台清单收窄到仅 win32 后，node-pty 的 darwin prebuild 曾既不被裁剪、
+    // 又被违规检查判为“非目标平台”，Actions 打包在 native 资源校验阶段直接失败。
     expect(patterns).toContain("!node_modules/node-pty/prebuilds/darwin-x64/**");
+    expect(patterns).toContain("!node_modules/node-pty/prebuilds/darwin-arm64/**");
     expect(patterns).toContain("!node_modules/node-pty/prebuilds/win32-arm64/**");
-    expect(patterns).not.toContain("!node_modules/node-pty/prebuilds/darwin-arm64/**");
+    expect(patterns).not.toContain("!node_modules/node-pty/prebuilds/win32-x64/**");
   });
 
   it("应接受仅包含目标平台且正确 unpack 的 native 资源", () => {
     const entries = parseAsarListWithPackState(
       [
-        "unpack : /node_modules/node-pty/prebuilds/darwin-arm64/pty.node",
-        "unpack : /node_modules/node-pty/prebuilds/darwin-arm64/spawn-helper",
+        "unpack : /node_modules/node-pty/prebuilds/win32-x64/pty.node",
+        "unpack : /node_modules/node-pty/prebuilds/win32-x64/winpty-agent.exe",
         "pack   : /node_modules/node-pty/package.json",
       ].join("\n"),
     );
 
-    expect(findDesktopNativePackageViolations(entries, "darwin-arm64")).toEqual([]);
+    expect(findDesktopNativePackageViolations(entries, "win32-x64")).toEqual([]);
   });
 
   it("应同时拒绝跨平台包、安装机产物和仍留在 asar payload 的 native", () => {
     const entries = parseAsarListWithPackState(
       [
         "pack   : \\node_modules\\@napi-rs\\canvas-win32-x64-msvc\\skia.node",
-        "unpack : /node_modules/@lydell/node-pty-linux-x64/prebuilds/linux-x64/pty.node",
+        "unpack : /node_modules/@lydell/node-pty-darwin-arm64/prebuilds/darwin-arm64/pty.node",
         "unpack : /node_modules/node-pty/build/Release/pty.node",
-        "unpack : /node_modules/node-pty/prebuilds/win32-x64/pty.node",
-        "pack   : /node_modules/node-pty/prebuilds/darwin-arm64/pty.node",
+        "unpack : /node_modules/node-pty/prebuilds/darwin-x64/pty.node",
+        "pack   : /node_modules/node-pty/prebuilds/win32-x64/pty.node",
       ].join("\n"),
     );
 
-    expect(findDesktopNativePackageViolations(entries, "darwin-arm64")).toEqual([
+    expect(findDesktopNativePackageViolations(entries, "win32-x64")).toEqual([
       expect.stringContaining("Canvas native"),
       expect.stringContaining("平台源包"),
       expect.stringContaining("安装机生成"),
@@ -54,8 +57,6 @@ describe("desktop native package policy", () => {
   it.each([
     ["win32-x64", ["sharp-win32-x64"]],
     ["win32-arm64", ["sharp-win32-arm64"]],
-    ["darwin-arm64", ["sharp-darwin-arm64", "sharp-libvips-darwin-arm64"]],
-    ["linux-x64", ["sharp-linux-x64", "sharp-libvips-linux-x64"]],
   ])("应只保留目标平台的 @img/sharp 变体（%s）", (targetPlatformKey, keepVariants) => {
     const patterns = createDesktopNativePackagePrunePatterns(targetPlatformKey);
 
@@ -103,12 +104,21 @@ describe("desktop native package policy", () => {
 
     expect(findDesktopNativePackageViolations(entries, "win32-x64")).toEqual([]);
   });
+
+  it.each(["darwin-arm64", "darwin-x64", "linux-x64"])(
+    "应拒绝非 Windows 目标平台（%s）",
+    (targetPlatformKey) => {
+      expect(() => createDesktopNativePackagePrunePatterns(targetPlatformKey)).toThrow(
+        `不支持的桌面目标平台: ${targetPlatformKey}`,
+      );
+    },
+  );
 });
 
 it("keyring keeps the target native package and prunes other variants", () => {
-  const patterns = createDesktopNativePackagePrunePatterns("linux-arm64");
+  const patterns = createDesktopNativePackagePrunePatterns("win32-arm64");
   expect(patterns).toContain("!node_modules/@napi-rs/keyring-win32-x64-msvc/**");
-  expect(patterns).not.toContain("!node_modules/@napi-rs/keyring-linux-arm64-gnu/**");
+  expect(patterns).not.toContain("!node_modules/@napi-rs/keyring-win32-arm64-msvc/**");
   expect(
     findDesktopNativePackageViolations(
       [
@@ -117,7 +127,7 @@ it("keyring keeps the target native package and prunes other variants", () => {
           path: "/node_modules/@napi-rs/keyring-win32-x64-msvc/keyring.win32-x64-msvc.node",
         },
       ],
-      "linux-arm64",
+      "win32-arm64",
     ),
   ).toEqual([expect.stringContaining("keyring")]);
 });

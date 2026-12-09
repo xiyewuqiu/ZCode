@@ -4,6 +4,19 @@ const SUPPORTED_DESKTOP_PLATFORM_KEYS = [
   "win32-x64",
 ];
 
+// node-pty 的 prebuilds 目录按 lockfile 全平台安装，与桌面目标平台无关：即使只打
+// win32，node_modules 里照样有 darwin 变体。裁剪必须以“实际可能出现的目标目录”为准，
+// 不能复用 SUPPORTED_DESKTOP_PLATFORM_KEYS——该清单收窄到仅 win32 后，darwin 目录
+// 会既不被裁剪、又被下方 fail-closed 校验判为违规，打包直接失败。
+const NODE_PTY_PREBUILD_KEYS = [
+  "win32-arm64",
+  "win32-x64",
+  "darwin-arm64",
+  "darwin-x64",
+  "linux-arm64",
+  "linux-x64",
+];
+
 // sharp 通过 optionalDependencies 分发全平台二进制变体。electron-builder 26.17 的
 // pnpm 收集器按 lockfile 全平台图收包，会把 darwin/linux/异架构 win32 变体（Mach-O/ELF）
 // 带进 app.asar：既撑大安装包，又会被 signApp 送进 Windows 签名失败。
@@ -68,7 +81,7 @@ export function createDesktopNativePackagePrunePatterns(targetPlatformKey) {
     // 桌面运行时统一使用目标 prebuild，禁止把安装机现场编译物或 ABI bin 缓存带进跨平台包。
     "!node_modules/node-pty/build/**",
     "!node_modules/node-pty/bin/**",
-    ...SUPPORTED_DESKTOP_PLATFORM_KEYS.filter((key) => key !== targetPlatformKey).map(
+    ...NODE_PTY_PREBUILD_KEYS.filter((key) => key !== targetPlatformKey).map(
       (key) => `!node_modules/node-pty/prebuilds/${key}/**`,
     ),
     // 裁剪非目标平台的 @img/sharp 变体；目标平台变体由下方违规检查兜底确认。
