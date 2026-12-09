@@ -6,7 +6,6 @@ import {
 import "./desktopEarlyDataBaseDirBootstrap.js";
 import "./desktopEarlyChromiumHardwareAccelerationBootstrap.js";
 import { powerSaveBlocker } from "electron";
-import { crashCapturePaths } from "./appCrashCaptureBootstrap.js";
 import {
   onLocalDatabaseStartupReady,
   configureDatabaseStartupQuit,
@@ -43,27 +42,22 @@ import {
   nativeImage,
   protocol,
   session,
-  shell,
   webContents,
 } from "electron";
 import { randomUUID } from "node:crypto";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { spawn } from "node:child_process";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { homedir } from "node:os";
 import {
   createSettingService,
   buildRuntimeProcessEnvPatch,
   captureLoginShellEnvSnapshot,
   getConversationWorkspaceDir,
-  getDataBaseDir,
-  getExportLogDir,
   normalizeRuntimeProcessEnv,
   setDataBaseDir,
-  resolveDefaultZCodeAgentCommand,
 } from "@zcode/services/node";
 import {
-  desktopMenuMessageIds,
   dataBaseDirRecoveryRequestSchema,
   type HostQuitBlocker,
   type HostDataBaseDirUpdateResult,
@@ -75,7 +69,6 @@ import {
   ZCODE_PRODUCT_FLAVOR,
   DEFAULT_LOCALE,
   ZCODE_VERSION,
-  shouldEnableE2ETestBridge,
   HostMessageTypes,
   InternalChannels,
 } from "@zcode/shared";
@@ -92,7 +85,6 @@ import {
   type AppShutdownKind,
 } from "./appShutdownPolicy.js";
 import { createPrimaryWindowCoordinator } from "./primaryWindowCoordinator.js";
-import { createTempTextAttachment } from "./tempTextAttachment.js";
 import { flushMainE2ECoverage } from "./e2eCoverage.js";
 import { resolveStartupWindowBootstrap, type StartupWindowBootstrap } from "./startupWorkspace.js";
 import {
@@ -107,13 +99,10 @@ import {
 } from "@desktop/main/desktopCommandHandlers.js";
 import { clampDesktopZoomLevel, resolveDesktopZoomLevelFromFactor } from "./desktopZoom.js";
 import {
-  getDesktopMenuLabel as getDesktopMenuLabelByLocale,
   rebuildApplicationMenu,
   resolveSystemApplicationLocale,
   updateZCodeStdioTapDevMenuState,
 } from "./desktopApplicationMenu.js";
-import { getWindowOverlayTheme, guardWindowNavigation } from "./desktopWindowChrome.js";
-import { buildWindowsTitleBarOverlayColors } from "./desktopWindowButtonPosition.js";
 import { resolveWindowsAppUserModelIdForFlavor } from "../../scripts/desktop-product-identity.mjs";
 import type { DesktopWindowSize } from "./desktopWindowSize.js";
 import { maybeWarnArchitectureMismatch } from "./desktopArchitectureGuard.js";
@@ -145,7 +134,6 @@ import {
   disposeHostProcess,
   disposeHostProcessAndWait,
   listDisposingHostProcesses,
-  loadWindow,
   spawnHostProcess,
 } from "./desktopHostProcess.js";
 import { spawnCronScheduler, type CronSchedulerHandle } from "./desktopCronScheduler.js";
@@ -171,18 +159,10 @@ import {
 } from "./desktopDeepLinkUrl.js";
 import { createRemoteWorkspaceSessionManager } from "./desktopRemoteSessions.js";
 import { resolveCanonicalWslTarget } from "./desktopWslTargetResolver.js";
-import {
-  listRegisteredHostAgentProcessIds,
-  setBrowserUseGuestWebContentsIdsProvider,
-} from "./resourceManagerWindow.js";
+import { setBrowserUseGuestWebContentsIdsProvider } from "./resourceManagerWindow.js";
 import { registerPlatformIpcHandlers } from "./desktopMainIpcPlatform.js";
 import { createExecutableFileOpenConfirmer } from "@desktop/main/file-open-apps/index.js";
 import { registerAppControlNavigationIpc } from "#src/app-control-navigation/main.js";
-import {
-  loadCliMcpFromUserDirectory,
-  migrateLegacyCommonMcp,
-  saveCliMcpToUserDirectory,
-} from "./mcpUserDirectory/index.js";
 import { registerRemoteIpcHandlers } from "./desktopMainIpcRemote.js";
 import { applyDesktopChromiumNetworkPolicies } from "./desktopNetworkPolicy.js";
 import { applyEmbeddedBrowserPermissionPolicy } from "./embeddedBrowserPermissionPolicy.js";
@@ -275,18 +255,12 @@ const iconPath = app.isPackaged
 // 都带 X-Client-Language=zh-CN。首次启动没有设置文件时，在 app ready 后按系统语言确定。
 const bootstrapApplicationLocale = readBootstrapApplicationLocale();
 let currentApplicationLocale: Locale = bootstrapApplicationLocale ?? DEFAULT_LOCALE;
-// 界面语言是否已确定（持久化设置 / 系统语言 / renderer 推送三者之一）。未确定前，
-// 可选带语言头的请求一律不带 X-Client-Language，不能拿 DEFAULT_LOCALE 冒充用户语言。
-let applicationLocaleResolved = bootstrapApplicationLocale !== undefined;
 /**
  * Agent 回复语言的实时值（docs/i18n/agent-reply-language.md）。每个窗口有自己的 Local Host，
  * 所以由 Main 持有、写盘后推送给所有 Host；Host 只认 InitLocal 初值与 reply-language-changed。
  * 启动时在 spawn 任何 Host 之前从 setting.json 读初值。
  */
 let currentReplyLanguage: string | null = null;
-function resolveKnownApplicationLocale(): Locale | undefined {
-  return applicationLocaleResolved ? currentApplicationLocale : undefined;
-}
 let closeToTrayOnWindows = true;
 let desktopTrayReady = false;
 // keep-awake：全局开关 keepAwakeWhileRunning。打开后主进程持有
@@ -1607,7 +1581,6 @@ app.whenReady().then(async () => {
     if (bootstrapSettings.locale) {
       loadedBootstrapLocale = true;
       currentApplicationLocale = bootstrapSettings.locale;
-      applicationLocaleResolved = true;
     }
     currentReplyLanguage = bootstrapSettings.replyLanguage ?? null;
     closeToTrayOnWindows = bootstrapSettings.closeToTrayOnWindows ?? true;
@@ -1624,7 +1597,6 @@ app.whenReady().then(async () => {
   if (!loadedBootstrapLocale) {
     currentApplicationLocale = resolveSystemApplicationLocale();
   }
-  applicationLocaleResolved = true;
 
   // scheduler 也会打开 tasks-index；等 Host 完成统一准备，避免在启动页出现前抢先迁移。
   configureDatabaseStartupQuit(() => {
@@ -1750,7 +1722,6 @@ app.whenReady().then(async () => {
     applyReplyLanguage,
     applyApplicationLocale: async (locale) => {
       currentApplicationLocale = locale;
-      applicationLocaleResolved = true;
       // Host 的 ZCode endpoint 请求以此为实时语言；setting.json 写入可能滞后或失败，不能作为来源。
       for (const child of windowHostProcessMap.values()) {
         child.postMessage({ type: HostMessageTypes.ApplicationLocaleChanged, locale });
