@@ -92,10 +92,10 @@ export async function openStartupSessionStore(
   startupTimer: StartupTimer,
 ): Promise<SqliteSessionStore> {
   const dbPath = getSessionDbPath(configResult);
-  startupTimer.start("ZCode SQLite migration started", {
+  startupTimer.start("ZCode SQLite initialization started", {
     context: { dbPath },
-    event: "bootstrap.app.startup.sqlite_migration.started",
-    stage: "migrate_session_db",
+    event: "bootstrap.app.startup.sqlite_initialization.started",
+    stage: "prepare_session_db",
   });
   const store = await SqliteSessionStore.openStartup(
     { dbPath },
@@ -103,16 +103,16 @@ export async function openStartupSessionStore(
       onProgress: async (progress) => {
         startupTimer.mark("SQLite startup state", {
           event: "bootstrap.app.startup.storage_state",
-          stage: "migrate_session_db",
+          stage: "prepare_session_db",
           context: { ...progress },
         });
       },
     },
   );
-  startupTimer.mark("ZCode SQLite migration completed", {
+  startupTimer.mark("ZCode SQLite initialization completed", {
     context: { dbPath },
-    event: "bootstrap.app.startup.sqlite_migration.completed",
-    stage: "migrate_session_db",
+    event: "bootstrap.app.startup.sqlite_initialization.completed",
+    stage: "prepare_session_db",
   });
   return store;
 }
@@ -122,16 +122,16 @@ export async function openStartupZCodeProtocolSessionStore(
   startupTimer: StartupTimer,
 ): Promise<SqliteSessionStore> {
   const dbPath = getSessionDbPath(configResult);
-  startupTimer.start("ZCode Protocol SQLite migration started", {
+  startupTimer.start("ZCode Protocol SQLite initialization started", {
     context: { dbPath },
-    event: "zcode_protocol.startup.sqlite_migration.started",
-    stage: "migrate_session_db",
+    event: "zcode_protocol.startup.sqlite_initialization.started",
+    stage: "prepare_session_db",
   });
   const store = await SqliteSessionStore.openStartup({ dbPath });
-  startupTimer.mark("ZCode Protocol SQLite migration completed", {
+  startupTimer.mark("ZCode Protocol SQLite initialization completed", {
     context: { dbPath },
-    event: "zcode_protocol.startup.sqlite_migration.completed",
-    stage: "migrate_session_db",
+    event: "zcode_protocol.startup.sqlite_initialization.completed",
+    stage: "prepare_session_db",
   });
   return store;
 }

@@ -439,10 +439,10 @@ export interface IZCodeTaskService {
     workspaceIdentity?: string;
   }): Promise<ZCodeTaskMeta[]>;
 
-  /** 读取全局 pinned task id 列表，真相源为 tasks-index.sqlite */
+  /** 读取全局 pinned task id 列表，真相源为 tasks.sqlite */
   listPinnedTaskIds(): Promise<string[]>;
 
-  /** 按 tasks-index.sqlite 中的 pinned 状态列出当前 workspace 下所有 pinned task */
+  /** 按 tasks.sqlite 中的 pinned 状态列出当前 workspace 下所有 pinned task */
   listPinnedTasks(params: {
     workspacePath: string;
     workspaceIdentity?: string;

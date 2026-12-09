@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { classifyDatabaseStartupError, type DatabaseStartupErrorCode } from "@zcode/shared";
 
-export const TASKS_INDEX_FILE = "tasks-index.sqlite";
+export const TASKS_INDEX_FILE = "tasks.sqlite";
 
 export const TASKS_INDEX_SIDECARS = ["-wal", "-shm", "-journal"];
 const TASKS_INDEX_GROUP = [

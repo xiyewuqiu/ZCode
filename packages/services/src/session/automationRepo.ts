@@ -1,8 +1,4 @@
 import { z } from "zod";
-import {
-  isTasksStorageMigrated,
-  isTasksStoragePrepared,
-} from "#src/session/tasksDatabase/prepared.js";
 /* eslint-disable max-lines -- automation 仓库集中维护 automations / automation_runs 的 sqlite schema、
    调度状态机写入与运行历史，稳定后再按读写职责拆分。 */
 import { mkdir } from "node:fs/promises";
@@ -28,8 +24,8 @@ import {
   type ZCodeAutomationTrigger,
   type ZCodeAutomationUpdateParams,
 } from "@zcode/shared";
-import { getTasksIndexDatabasePath } from "#src/paths.js";
-import { runTasksDatabaseMigrations } from "#src/session/tasksDatabase/migrations.js";
+import { getTasksDatabasePath } from "#src/paths.js";
+import { prepareTasksDatabase } from "#src/session/tasksDatabase/schema.js";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
@@ -248,21 +244,20 @@ export function computeRetryAt(now: number, attempts: number): number {
 
 /**
  * automation 存储仓库：automations（定义 + 调度状态）与 automation_runs（运行历史 + runId 幂等台账），
- * 与 task index 同库 tasks-index.sqlite（WAL、多进程安全）。
+ * 与 task index 同库 tasks.sqlite（WAL、多进程安全）。
  *
  * 仓库只做存储与原子状态迁移；cron 表达式解析 / next_run_at 计算由调用方（scheduler / 管理层）
  * 用 cron 库算好后传入，仓库不感知 cron 语义。
  */
 export class AutomationRepo {
-  migrationBackupSkipped = false;
   private db: DatabaseSyncInstance | null = null;
   private dbPath: string | null = null;
   private initializePromise: Promise<void> | null = null;
-  // db 路径不能从进程级全局 _dataBaseDir（getTasksIndexDatabasePath）解析：
+  // db 路径不能从进程级全局 _dataBaseDir（getTasksDatabasePath）解析：
   // vitest threads 池会在同一进程并发跑多个测试文件，各文件的 setDataBaseDir(tempDir)
   // 互相覆盖全局值，导致 repo 与裸 SQL 操作在并发窗口内写进真实库 ~/.zcode/v2（历史脏数据
   // /tmp/ws 系列即因此污染）。改为构造期固定一份 dbPath，测试通过依赖注入传入临时库路径，
-  // 生产路径不传则回退 getTasksIndexDatabasePath，向后兼容。
+  // 生产路径不传则回退 getTasksDatabasePath，向后兼容。
   private readonly resolvedDbPath: string | null;
 
   constructor(
@@ -273,7 +268,7 @@ export class AutomationRepo {
   }
 
   private resolveDbPath(): string {
-    return this.resolvedDbPath ?? getTasksIndexDatabasePath();
+    return this.resolvedDbPath ?? getTasksDatabasePath();
   }
 
   async ensureReady(): Promise<void> {
@@ -310,12 +305,8 @@ export class AutomationRepo {
       this.db = new DatabaseSync(path);
       this.dbPath = path;
       this.db.exec(`PRAGMA busy_timeout = ${this.startupBusyTimeoutMs}`);
-      this.db.exec("PRAGMA journal_mode = WAL");
-      this.db.exec("PRAGMA synchronous = NORMAL");
     }
-    if (isTasksStoragePrepared(path, this.db)) return;
-    if (!isTasksStorageMigrated(path, this.db))
-      this.migrationBackupSkipped = (await runTasksDatabaseMigrations(this.db, path)).backupSkipped;
+    await prepareTasksDatabase(this.db, { lockWaitTimeoutMs: this.startupBusyTimeoutMs });
   }
 
   private getDatabase(): DatabaseSyncInstance {

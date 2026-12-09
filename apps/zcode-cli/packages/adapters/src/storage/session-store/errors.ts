@@ -1,23 +1,20 @@
 import type { DatabaseStartupErrorCode } from "@zcode/shared";
-export type SqliteSessionMigrationErrorKind = DatabaseStartupErrorCode;
+export type SqliteSessionStorageErrorKind = DatabaseStartupErrorCode;
 
-export interface SqliteSessionMigrationErrorOptions {
+export interface SqliteSessionStorageErrorOptions {
   cause?: unknown;
   dbPath: string;
-  kind: SqliteSessionMigrationErrorKind;
-  migrationId?: string;
+  kind: SqliteSessionStorageErrorKind;
 }
 
-export class SqliteSessionMigrationError extends Error {
+export class SqliteSessionStorageError extends Error {
   readonly dbPath: string;
-  readonly kind: SqliteSessionMigrationErrorKind;
-  readonly migrationId?: string;
+  readonly kind: SqliteSessionStorageErrorKind;
 
-  constructor(message: string, options: SqliteSessionMigrationErrorOptions) {
+  constructor(message: string, options: SqliteSessionStorageErrorOptions) {
     super(message, { cause: options.cause });
-    this.name = "SqliteSessionMigrationError";
+    this.name = "SqliteSessionStorageError";
     this.dbPath = options.dbPath;
     this.kind = options.kind;
-    this.migrationId = options.migrationId;
   }
 }

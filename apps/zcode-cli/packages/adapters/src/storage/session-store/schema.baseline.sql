@@ -157,8 +157,6 @@ CREATE TABLE permission (
         data text not null
       );
 
-CREATE TABLE "schema_migration" (id text primary key, checksum text not null, app_version text, "time_applied" integer not null);
-
 CREATE TABLE session (
         id text primary key,
         project_id text not null,
@@ -179,8 +177,7 @@ CREATE TABLE session (
         time_created integer not null,
         time_updated integer not null,
         time_compacting integer,
-        time_archived integer
-      , task_type text not null default 'interactive', title_source text not null default 'first_input'
+        task_type text not null default 'interactive', title_source text not null default 'first_input'
         check(title_source in ('default', 'first_input', 'generated', 'custom')), title_message_id text, time_title_updated integer, trace_id text, time_deleted integer, last_outcome text, owner_project_path text);
 
 CREATE TABLE session_entry (
@@ -416,10 +413,13 @@ CREATE TABLE workflow_run (
         time_completed integer
       );
 
-CREATE TABLE zcode_database_identity (
-      scope TEXT PRIMARY KEY,
-      identity TEXT NOT NULL
-    );
+CREATE TABLE zcode_schema (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  schema_id TEXT NOT NULL,
+  schema_version INTEGER NOT NULL,
+  schema_checksum TEXT NOT NULL,
+  structure_checksum TEXT NOT NULL
+);
 
 CREATE INDEX dwf_actor_run_idx on dwf_actor(run_id);
 

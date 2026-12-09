@@ -25,14 +25,17 @@ export type {
   DwfRunTimestamps,
   DwfWorldNodeRow,
 } from "./session-store/repositories/dwf-journal-codecs.js";
-export { SqliteSessionMigrationError } from "./session-store/errors.js";
+export { SqliteSessionStorageError } from "./session-store/errors.js";
 export type {
-  SqliteSessionMigrationErrorKind,
-  SqliteSessionMigrationErrorOptions,
+  SqliteSessionStorageErrorKind,
+  SqliteSessionStorageErrorOptions,
 } from "./session-store/errors.js";
 export type {
   SessionStoreDebugCounts,
   SqliteSessionStoreOptions,
 } from "./session-store/options.js";
 
-export type { AsyncSqliteMigrationOptions, SqliteMigrationProgress } from "./session-store/migration-runner.js";
+export type {
+  SessionDatabasePreparationOptions,
+  SessionDatabasePreparationProgress,
+} from "./session-store/schema/index.js";

@@ -2,12 +2,6 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { SessionId } from "@zcode/contracts";
 import type { SessionStoreDebugCounts } from "../options.js";
 
-export function debugMigrationIds(db: DatabaseSync): string[] {
-  return (
-    db.prepare("select id from schema_migration order by id").all() as Array<{ id: string }>
-  ).map((row) => row.id);
-}
-
 export function debugCounts(db: DatabaseSync, sessionID?: SessionId): SessionStoreDebugCounts {
   const scoped = sessionID ? " where session_id = ?" : "";
   const values = sessionID ? [sessionID] : [];
@@ -20,7 +14,6 @@ export function debugCounts(db: DatabaseSync, sessionID?: SessionId): SessionSto
     sessionEntries: count(db, "session_entry", scoped, values),
     permissions: count(db, "permission", "", []),
     localSettings: count(db, "local_setting", "", []),
-    schemaMigrations: count(db, "schema_migration", "", []),
     inputHistory: count(db, "input_history", scoped, values),
     modelUsage: count(db, "model_usage", scoped, values),
     toolUsage: count(db, "tool_usage", scoped, values),

@@ -103,9 +103,7 @@ CREATE TABLE projects (
 CREATE TABLE remote_project_entries (
  entry_id TEXT PRIMARY KEY, host_id TEXT NOT NULL REFERENCES hosts(host_id) ON DELETE CASCADE,
  remote_project_id TEXT, cached_name TEXT NOT NULL, cached_roots_json TEXT NOT NULL DEFAULT '[]',
- legacy_workspace_json TEXT, last_synced_at INTEGER, initial_position INTEGER, cached_deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(host_id,remote_project_id));
-
-CREATE TABLE "schema_migration" (id text primary key, checksum text not null, app_version text, "applied_at" integer not null);
+ last_synced_at INTEGER, cached_deleted INTEGER NOT NULL DEFAULT 0, UNIQUE(host_id,remote_project_id));
 
 CREATE TABLE session_creation_commands (
   workspace_key TEXT NOT NULL,
@@ -147,13 +145,6 @@ CREATE TABLE task_group_view_node_orders (
         PRIMARY KEY (node_type, node_key)
       );
 
-CREATE TABLE task_group_workspace_bootstraps (
-        workspace_key TEXT PRIMARY KEY,
-        group_id TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
 CREATE TABLE task_groups (
         group_id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -188,11 +179,17 @@ CREATE TABLE tasks (
         archived INTEGER NOT NULL DEFAULT 0,
         deleted INTEGER NOT NULL DEFAULT 0,
         title_overridden INTEGER NOT NULL DEFAULT 0,
-        meta_json TEXT NOT NULL DEFAULT '{}', searchable_text TEXT NOT NULL DEFAULT '', cron_automation_id TEXT, off_peak_task_id TEXT, host_id TEXT, root_path TEXT, project_id TEXT, execution_directories TEXT, sort_order INTEGER, cli_title TEXT, handoff_pending INTEGER NOT NULL DEFAULT 0, cli_title_source TEXT, cli_created_at INTEGER, cli_updated_at INTEGER, cli_last_outcome TEXT, cli_deleted INTEGER, worktree_root TEXT, unarchived_at INTEGER,
+        meta_json TEXT NOT NULL DEFAULT '{}', searchable_text TEXT NOT NULL DEFAULT '', cron_automation_id TEXT, off_peak_task_id TEXT, host_id TEXT, root_path TEXT, project_id TEXT, execution_directories TEXT, sort_order INTEGER, cli_title TEXT, ownership_decided INTEGER NOT NULL DEFAULT 0 CHECK(ownership_decided IN (0,1)), pending_delete INTEGER NOT NULL DEFAULT 0 CHECK(pending_delete IN (0,1)), cli_title_source TEXT, cli_created_at INTEGER, cli_updated_at INTEGER, cli_last_outcome TEXT, cli_deleted INTEGER, worktree_root TEXT, unarchived_at INTEGER,
         PRIMARY KEY (workspace_key, task_id)
       );
 
-CREATE TABLE "tasks_schema_migration" (id text primary key, checksum text not null,  "time_applied" integer not null);
+CREATE TABLE zcode_schema (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  schema_id TEXT NOT NULL,
+  schema_version INTEGER NOT NULL,
+  schema_checksum TEXT NOT NULL,
+  structure_checksum TEXT NOT NULL
+);
 
 CREATE INDEX idx_automation_runs_by_automation
       ON automation_runs (automation_id, created_at DESC);

@@ -26,7 +26,7 @@ export function GlobalDatabaseStartupLoading({
   // 新 attempt 会作废仍在打包的旧导出结果，避免迟到结果落到下一次失败页。
   const exportGenerationRef = useRef(0);
   const failed = state?.phase === "failed";
-  const showProgress = state?.migration !== undefined && state.migration.kind !== "none";
+  const showProgress = state?.databasePhase !== undefined && ["waiting_for_lock", "initializing", "committing"].includes(state.databasePhase);
   const visible = failed || showProgress;
   useEffect(() => {
     if (failed || !visible) return;
@@ -55,7 +55,7 @@ export function GlobalDatabaseStartupLoading({
       setCopyStatus("copyFailed");
     }
   };
-  // 导出日志只走 Main 进程的既有导出链路，不依赖 Host/Agent 就绪；迁移失败时仍可打包。
+  // 导出日志只走 Main 进程的既有导出链路，不依赖 Host/Agent 就绪；初始化失败时仍可打包。
   const exportLogs = async () => {
     const generation = exportGenerationRef.current;
     setExportStatus("exporting");
@@ -173,27 +173,11 @@ export function GlobalDatabaseStartupLoading({
   );
 }
 
-/** 迁移提示覆盖本次准备；最后一个库之前不展示保存/收尾，避免跨库倒序。 */
 function startupLabelId(state: DatabaseStartupState | null, visible: boolean): string {
   if (state?.phase === "failed") return "startup.global.failed";
   if (!visible) return "startup.global.silent";
-  if (
-    state?.phase === "starting_services" ||
-    state?.phase === "ready" ||
-    (state?.finalDatabase && state.databasePhase === "ready")
-  )
-    return "startup.global.finishing";
-  const current = state?.currentMigration;
-  if (state?.databasePhase === "waiting_for_lock" && current && current.kind !== "none")
-    return "startup.global.waiting";
-  if (
-    state?.finalDatabase &&
-    state.databasePhase === "committing" &&
-    current &&
-    current.executedCount > current.committedCount
-  )
-    return "startup.global.saving";
-  return state?.migration?.kind === "initialize"
-    ? "startup.global.initializing"
-    : "startup.global.upgrading";
+  if (state?.phase === "starting_services" || state?.phase === "ready") return "startup.global.finishing";
+  if (state?.databasePhase === "waiting_for_lock") return "startup.global.waiting";
+  if (state?.databasePhase === "committing") return "startup.global.saving";
+  return "startup.global.initializing";
 }

@@ -8,8 +8,8 @@ import { spawnSync } from "node:child_process";
 
 const args = parseArgs(process.argv.slice(2));
 const zcodeRoot = join(homedir(), ".zcode");
-const cliDbPath = join(zcodeRoot, "cli", "db", "db.sqlite");
-const taskIndexPath = join(zcodeRoot, "v2", "tasks-index.sqlite");
+const cliDbPath = join(zcodeRoot, "cli", "db", "sessions.sqlite");
+const taskIndexPath = join(zcodeRoot, "v2", "tasks.sqlite");
 
 if (args.help) {
   printHelp();
@@ -317,8 +317,8 @@ function backupDatabases() {
   const stamp = new Date().toISOString().replace(/[-:.TZ]/g, "").slice(0, 14);
   const backupDir = join(zcodeRoot, "perf-task-backups", stamp);
   mkdirSync(backupDir, { recursive: true });
-  sqliteBackup(taskIndexPath, join(backupDir, "tasks-index.sqlite"));
-  sqliteBackup(cliDbPath, join(backupDir, "cli-db.sqlite"));
+  sqliteBackup(taskIndexPath, join(backupDir, "tasks.sqlite"));
+  sqliteBackup(cliDbPath, join(backupDir, "cli-sessions.sqlite"));
   return backupDir;
 }
 

@@ -24,7 +24,7 @@ import {
   ensureHost,
   OWNERSHIP_DECIDED,
   readInheritedWorktreePlacement,
-} from "#src/project-storage/legacy-tasks.js";
+} from "#src/project-storage/task-identity.js";
 import type { ProjectDataRepositoryContract } from "#src/project-storage/purge/contract.js";
 import {
   assertRemoteProjectRoots,
@@ -80,12 +80,6 @@ function requireProject(db: DatabaseSync, id: string): VirtualProject {
   const project = readProjects(db).find((entry) => entry.id === id);
   if (!project) throw new Error("project.not-found");
   return project;
-}
-
-function tableExists(db: DatabaseSync, name: string): boolean {
-  return (
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name) !== undefined
-  );
 }
 
 /**
@@ -427,8 +421,6 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
 
   purgeTasks(tasks: readonly ProjectTaskRef[]): void {
     const host = this.ownerHostId ?? "local";
-    // 分组准入表只在新版本库里存在；旧库或测试库缺表时没有可删的行。
-    const admissions = tableExists(this.db, "task_group_admissions");
     transaction(this.db, () => {
       for (const task of tasks) {
         const key = resolveWorkspaceKey(task);
@@ -440,10 +432,9 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
         this.db
           .prepare("DELETE FROM task_group_members WHERE workspace_key=? AND task_id=?")
           .run(key, task.taskId);
-        if (admissions)
-          this.db
-            .prepare("DELETE FROM task_group_admissions WHERE workspace_key=? AND task_id=?")
-            .run(key, task.taskId);
+        this.db
+          .prepare("DELETE FROM task_group_admissions WHERE workspace_key=? AND task_id=?")
+          .run(key, task.taskId);
       }
     });
   }
@@ -454,7 +445,7 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
       for (const task of tasks)
         this.db
           .prepare(
-            "UPDATE tasks SET deleted=1,cli_deleted=1,handoff_pending=handoff_pending & ~1 WHERE workspace_key=? AND task_id=? AND host_id=?",
+            "UPDATE tasks SET deleted=1,cli_deleted=1,pending_delete=0 WHERE workspace_key=? AND task_id=? AND host_id=?",
           )
           .run(resolveWorkspaceKey(task), task.taskId, host);
     });
@@ -517,7 +508,7 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
       }
       this.db
         .prepare(
-          "UPDATE tasks SET project_id=?,handoff_pending=handoff_pending | ? WHERE workspace_key=? AND task_id=?",
+          "UPDATE tasks SET project_id=?,ownership_decided=? WHERE workspace_key=? AND task_id=?",
         )
         .run(project.id, OWNERSHIP_DECIDED, resolveWorkspaceKey(input.task), input.task.taskId);
     });
@@ -614,7 +605,7 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
         // fork 正文先由 CLI 提交；Host 在 ACK 对 UI 可见之前持久化父任务归属，避免立即打开时空归属。
         this.db
           .prepare(`INSERT INTO tasks(workspace_key,workspace_path,workspace_identity,task_id,created_at,updated_at,
-          host_id,root_path,project_id,handoff_pending,execution_directories,forked_from_task_id,worktree_root)
+          host_id,root_path,project_id,ownership_decided,execution_directories,forked_from_task_id,worktree_root)
           VALUES(?,?,?,?,0,0,?,?,?,?,?,?,?)`)
           .run(
             resolveWorkspaceKey(input.task),
@@ -632,12 +623,12 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
       } else if (
         parent.host_id !== "local" &&
         existing.project_id == null &&
-        (Number(existing.handoff_pending) & OWNERSHIP_DECIDED) === 0
+        Number(existing.ownership_decided) === 0
       ) {
         // sessions-index 可能先于 ACK 到达；只补同父链的缺失远端归属，重放不能覆盖用户移动。
         this.db
-          .prepare(`UPDATE tasks SET project_id=?,handoff_pending=handoff_pending | ?
-          WHERE workspace_key=? AND task_id=? AND project_id IS NULL AND (handoff_pending & ${OWNERSHIP_DECIDED})=0`)
+          .prepare(`UPDATE tasks SET project_id=?,ownership_decided=?
+          WHERE workspace_key=? AND task_id=? AND project_id IS NULL AND ownership_decided=0`)
           .run(
             directories.projectId,
             OWNERSHIP_DECIDED,
@@ -715,7 +706,7 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
         }
         // 创建归属必须先于 CLI 首发；空事实不是假会话，列表只读取已有 CLI 事实的行。
         this.db
-          .prepare(`INSERT INTO tasks(workspace_key,workspace_path,workspace_identity,task_id,created_at,updated_at,host_id,root_path,project_id,handoff_pending,execution_directories,worktree_root)
+          .prepare(`INSERT INTO tasks(workspace_key,workspace_path,workspace_identity,task_id,created_at,updated_at,host_id,root_path,project_id,ownership_decided,execution_directories,worktree_root)
           VALUES(?,?,?,?,0,0,?,?,?,?,?,?)`)
           .run(
             key,

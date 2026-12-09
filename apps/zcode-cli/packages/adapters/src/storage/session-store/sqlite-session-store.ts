@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { MigrationResult } from "@zcode/shared/sqlite-migrations";
+import type { SqlitePreparationResult } from "@zcode/shared/sqlite-storage";
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import * as permissionFullAccessRepository from "./repositories/permission-full-access.js";
@@ -82,12 +82,12 @@ import {
   updateSessionTargetSummaryTitle,
   updateSessionTargetStatus,
 } from "../session-target.js";
-import { SqliteSessionMigrationError } from "./errors.js";
+import { SqliteSessionStorageError } from "./errors.js";
 import {
   DEFAULT_SQLITE_STARTUP_LOCK_TIMEOUT_MS,
-  runSqliteSessionMigrationsAsync,
-  type AsyncSqliteMigrationOptions,
-} from "./migration-runner.js";
+  prepareSessionDatabase,
+  type SessionDatabasePreparationOptions,
+} from "./schema/index.js";
 import type {
   ForkCommitFaultStage,
   SessionStoreDebugCounts,
@@ -249,7 +249,7 @@ export class SqliteSessionStore
     db: DatabaseSync,
     dbPath: string,
     options: SqliteSessionStoreOptions,
-    readonly migrationResult: MigrationResult,
+    readonly preparationResult: SqlitePreparationResult,
   ) {
     this.db = db;
     this.dbPath = dbPath;
@@ -258,7 +258,7 @@ export class SqliteSessionStore
 
   static async open(
     options: SqliteSessionStoreOptions = {},
-    migrationOptions?: AsyncSqliteMigrationOptions,
+    preparationOptions?: SessionDatabasePreparationOptions,
   ): Promise<SqliteSessionStore> {
     const dbPath = options.dbPath ?? getDefaultSessionDbPath();
     const startupLockTimeoutMs =
@@ -272,24 +272,24 @@ export class SqliteSessionStore
       maybeThrowStorageFsFault({ operation: "sqliteOpen", path: dbPath });
       db = new DatabaseSync(dbPath, { timeout: startupLockTimeoutMs });
     } catch (error) {
-      throw new SqliteSessionMigrationError(`Failed to open SQLite session database at ${dbPath}`, {
+      throw new SqliteSessionStorageError(`Failed to open SQLite session database at ${dbPath}`, {
         cause: error,
         dbPath,
         kind: "open_failed",
       });
     }
     try {
-      const migration = await runSqliteSessionMigrationsAsync(
+      const preparation = await prepareSessionDatabase(
         db,
         dbPath,
-        migrationOptions ?? { lockWaitTimeoutMs: startupLockTimeoutMs },
+        preparationOptions ?? { lockWaitTimeoutMs: startupLockTimeoutMs },
       );
-      return new SqliteSessionStore(db, dbPath, options, migration);
+      return new SqliteSessionStore(db, dbPath, options, preparation);
     } catch (error) {
       try {
         db.close();
       } catch {
-        /* 关闭失败不能覆盖迁移错误。 */
+        /* 关闭失败不能覆盖初始化错误。 */
       }
       throw error;
     }
@@ -297,9 +297,9 @@ export class SqliteSessionStore
 
   static async openStartup(
     options: SqliteSessionStoreOptions = {},
-    migrationOptions: AsyncSqliteMigrationOptions = {},
+    preparationOptions: SessionDatabasePreparationOptions = {},
   ) {
-    return SqliteSessionStore.open(options, migrationOptions);
+    return SqliteSessionStore.open(options, preparationOptions);
   }
 
   private readonly runtimeOwnerId = `${process.pid}:${randomUUID()}`;
@@ -1172,10 +1172,6 @@ export class SqliteSessionStore
   workflowJournalStore(): JournalStorePort {
     this.dwfJournalStore ??= createDwfJournalStore(this.db);
     return this.dwfJournalStore;
-  }
-
-  debugMigrationIds(): string[] {
-    return debugRepository.debugMigrationIds(this.db);
   }
 
   debugCounts(sessionID?: SessionId): SessionStoreDebugCounts {

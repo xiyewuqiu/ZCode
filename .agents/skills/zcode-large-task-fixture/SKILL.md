@@ -9,8 +9,8 @@ disable-model-invocation: true
 Use this skill to create a large local task that behaves like a long-running ZCode Agent task.
 It writes both persistence layers:
 
-- App task index: `~/.zcode/v2/tasks-index.sqlite`
-- Agent session DB: `~/.zcode/cli/db/db.sqlite`
+- App task index: `~/.zcode/v2/tasks.sqlite`
+- Agent session DB: `~/.zcode/cli/db/sessions.sqlite`
 
 The generated task is synthetic test data. Always back up before writing and record the manifest path.
 
@@ -51,7 +51,7 @@ node .agents/skills/zcode-large-task-fixture/scripts/generate-large-task-fixture
 - The script uses SQLite `.backup` before generation unless `--no-backup` is passed.
 - Backups are stored under `~/.zcode/perf-task-backups/<timestamp>/`.
 - Manifests are stored under `~/.zcode/perf-task-manifests/<sessionId>.json`.
-- Use `--delete <sessionId>` for generated fixtures. It deletes from `tasks-index.sqlite` and cascades the agent `session` rows.
+- Use `--delete <sessionId>` for generated fixtures. It deletes from `tasks.sqlite` and cascades the agent `session` rows.
 - Do not delete manually unless you have checked the manifest and confirmed the task id starts with `sess_perf_large_`.
 
 ## Coverage

@@ -11,12 +11,7 @@ import { createZCodeAgentConnectionScope } from "#src/zcode-agent/zcodeAgentConn
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import {
-  Emitter,
-  Event,
-  emitNetworkTelemetryObservation,
-  type NetworkObservation,
-} from "@zcode/rpc";
+import { Emitter, Event } from "@zcode/rpc";
 import {
   coalesceConsecutiveZCodeAssistants,
   createSessionTraceId,
@@ -132,10 +127,7 @@ import type {
   ZCodeTaskTerminalOutcome,
 } from "../session/zcodeTaskService.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import {
-  AUTOMATION_MUTATION_TOOL_NAMES,
-  OFF_PEAK_MUTATION_TOOL_NAMES,
-} from "#src/zcode-agent/automationToolPolicy.js";
+import { AUTOMATION_MUTATION_TOOL_NAMES } from "#src/zcode-agent/automationToolPolicy.js";
 import type { ISettingService } from "#src/setting/setting.js";
 import type {
   SessionMessageDeliveryResult,
@@ -313,7 +305,6 @@ export function createZCodeTaskServiceAdapter(
 
   function resolvePromptToolDenylist(params: {
     automationId?: string;
-    offPeakTaskId?: string;
     toolDenylist?: string[];
   }): string[] | undefined {
     const toolDenylist = new Set(params.toolDenylist);
@@ -325,12 +316,6 @@ export function createZCodeTaskServiceAdapter(
         toolDenylist.add(toolName);
       }
     }
-    // 闲时派发轮纵深隐藏 OffPeakCreate；不与 automation 分支合并（cron 轮放行）。
-    if (params.offPeakTaskId) {
-      for (const toolName of OFF_PEAK_MUTATION_TOOL_NAMES) {
-        toolDenylist.add(toolName);
-      }
-    }
     return toolDenylist.size > 0 ? [...toolDenylist] : undefined;
   }
 
@@ -338,12 +323,6 @@ export function createZCodeTaskServiceAdapter(
     params: ZCodeBackgroundTurnAttribution,
   ): ZCodeBackgroundTurnAttribution {
     if (params.automationId) return { automationId: params.automationId };
-    if (params.offPeakTaskId) {
-      return {
-        offPeakTaskId: params.offPeakTaskId,
-        ...(params.offPeakRunType ? { offPeakRunType: params.offPeakRunType } : {}),
-      };
-    }
     return {};
   }
 
@@ -1423,7 +1402,6 @@ export function createZCodeTaskServiceAdapter(
       target,
       migrationSource,
       cronAutomationId,
-      offPeakTaskId,
     } = meta;
     const presentation = Object.fromEntries(
       Object.entries({
@@ -1434,7 +1412,6 @@ export function createZCodeTaskServiceAdapter(
         target,
         migrationSource,
         cronAutomationId,
-        offPeakTaskId,
       }).filter(([, value]) => value !== undefined),
     );
     const indexedMeta = await taskIndexRepo.updateTaskPresentation({ ...meta, presentation });
@@ -1617,12 +1594,7 @@ export function createZCodeTaskServiceAdapter(
       return;
     }
 
-    if (event.type === "providerRuntimeHeaders.request") {
-      return;
-    }
-
     if (event.type === "session.event") {
-      recordAgentModelNetworkTelemetry(event.event);
       if (event.event.type === "turn.started") {
         const payload = asRecord(event.event.payload);
         const inputId = stringValue(payload.inputId);
@@ -1846,8 +1818,6 @@ export function createZCodeTaskServiceAdapter(
       const meta = await updateIndexedPresentation({
         ...baseMeta,
         ...(params.automationId ? { cronAutomationId: params.automationId } : {}),
-        // 闲时派发在创建时即盖章持久归属；月亮图标与后续系统分组归属都只看该标记。
-        ...(params.offPeakTaskId ? { offPeakTaskId: params.offPeakTaskId } : {}),
       });
 
       notifySyncerSession({
@@ -2479,8 +2449,6 @@ export function createZCodeTaskServiceAdapter(
         const meta = await updateIndexedPresentation({
           ...restored.snapshot.meta,
           ...(params.automationId ? { cronAutomationId: params.automationId } : {}),
-          // D48：pre-打点会话被闲时续跑恢复时补写归属；backfill 之外的双保险。
-          ...(params.offPeakTaskId ? { offPeakTaskId: params.offPeakTaskId } : {}),
         });
         // 打开/恢复任务是快照收敛，不涉及归属，与 resumeSession 广播同语义。
         emitWorkspaceTaskListChanged(params, meta, "task_status_changed");
@@ -2489,15 +2457,12 @@ export function createZCodeTaskServiceAdapter(
       const snapshot = restored.snapshot;
       emitWorkspaceConfig(params, snapshot.settings);
       const snapshotMeta = await syncTaskIndexSnapshot(snapshot);
-      const meta =
-        params.automationId || params.offPeakTaskId
-          ? await updateIndexedPresentation({
-              ...snapshotMeta,
-              ...(params.automationId ? { cronAutomationId: params.automationId } : {}),
-              // 续跑时补写闲时归属标记。
-              ...(params.offPeakTaskId ? { offPeakTaskId: params.offPeakTaskId } : {}),
-            })
-          : snapshotMeta;
+      const meta = params.automationId
+        ? await updateIndexedPresentation({
+            ...snapshotMeta,
+            cronAutomationId: params.automationId,
+          })
+        : snapshotMeta;
       notifySyncerSession({
         taskId: meta.taskId,
         workspacePath: meta.workspacePath,
@@ -5562,104 +5527,6 @@ function apiRetryFromSessionInfoPayload(
     zcodeApiRetryFromStreamRecoveryPayload(payload) ??
     zcodeApiRetryFromModelNetworkStatusPayload(payload)
   );
-}
-
-function recordAgentModelNetworkTelemetry(event: ZCodeSessionEvent): void {
-  const observation = agentModelNetworkObservationFromEvent(event);
-  if (!observation) {
-    return;
-  }
-  try {
-    emitNetworkTelemetryObservation(observation);
-  } catch (error) {
-    // 修复原因：agent 模型网络遥测属于旁路指标，sink 异常不能影响主会话消息流。
-    logger.warn(undefined, "上报 agent 模型网络遥测失败", error);
-  }
-}
-
-function agentModelNetworkObservationFromEvent(
-  event: ZCodeSessionEvent,
-): NetworkObservation | null {
-  const payload = asRecord(event.payload);
-  const type = stringValue(payload.type);
-  if (type !== "model_request_completed" && type !== "model_request_failed") {
-    return null;
-  }
-  // 修复原因：retryable failed 只是同一次逻辑请求的中间 attempt，最终 completed/failed 会带总 attempt。
-  // 如果这里也计数，会把成功率、失败率和重试率同时放大。
-  if (type === "model_request_failed" && booleanValue(payload.retryable) === true) {
-    return null;
-  }
-
-  const durationMs = Math.max(0, Math.round(numberValue(payload.durationMs) ?? 0));
-  const statusCode = nonNegativeIntegerValue(payload.statusCode);
-  const ok = type === "model_request_completed";
-  return {
-    transport: "http",
-    interface: buildAgentModelNetworkInterface(payload),
-    durationMs,
-    ok,
-    ...(statusCode !== undefined ? { statusCode } : {}),
-    ...(ok ? {} : { errorKind: classifyAgentModelNetworkError(payload, statusCode) }),
-    attempt: positiveIntegerValue(payload.attempt) ?? 1,
-  };
-}
-
-function buildAgentModelNetworkInterface(payload: Record<string, unknown>): string {
-  const providerKind = safeNetworkDimension(stringValue(payload.providerKind)) ?? "unknown";
-  const transport = safeNetworkDimension(stringValue(payload.transport)) ?? "unknown";
-  const base = normalizeAgentModelBaseUrl(stringValue(payload.baseURL));
-  return `zcode_agent.model.${providerKind}.${transport}.${base}`;
-}
-
-function normalizeAgentModelBaseUrl(value: string | undefined): string {
-  if (!value) {
-    return "unknown";
-  }
-  try {
-    const parsed = new URL(value);
-    const pathname = parsed.pathname.replace(/\/+$/u, "") || "/";
-    const safePath = pathname.length > 80 ? `${pathname.slice(0, 80)}...` : pathname;
-    return `${parsed.host}${safePath}`;
-  } catch {
-    return safeNetworkDimension(value, 120) ?? "unknown";
-  }
-}
-
-function safeNetworkDimension(value: string | undefined, maxLength = 48): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return undefined;
-  }
-  const safe = trimmed.replace(/[?#[\]{}|\\^`"'<>\s]+/gu, "_");
-  return safe.length > maxLength ? `${safe.slice(0, maxLength)}...` : safe;
-}
-
-function classifyAgentModelNetworkError(
-  payload: Record<string, unknown>,
-  statusCode: number | undefined,
-): string {
-  const reason = stringValue(payload.reason);
-  switch (reason) {
-    case "timeout":
-    case "stream_idle_timeout":
-      return "timeout";
-    case "network_error":
-    case "stale_connection":
-      return "connection_reset";
-    case "proxy_error":
-      return "proxy_error";
-    case "tls_error":
-      return "tls_error";
-    default:
-      if (statusCode !== undefined && statusCode >= 500) {
-        return "server_error";
-      }
-      if (statusCode !== undefined && statusCode >= 400) {
-        return "client_error";
-      }
-      return "other";
-  }
 }
 
 type ContextUsageUpdate = Pick<

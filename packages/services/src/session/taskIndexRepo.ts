@@ -1,13 +1,9 @@
 import { TaskGroupRepository } from "#src/task-groups/index.js";
 import { pauseAutomationsForArchivedTask } from "#src/session/automationRepo.js";
-import {
-  isTasksStorageMigrated,
-  isTasksStoragePrepared,
-} from "#src/session/tasksDatabase/prepared.js";
 /* eslint-disable max-lines -- task 索引仓库集中维护 sqlite schema、查询和状态写入，迁移稳定后再按读写职责拆分。 */
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import {
   isRemoteWorkspaceIdentity,
   normalizeAgentProviderToZCodeAgent,
@@ -23,13 +19,12 @@ import type {
 } from "#src/session/zcodeTaskListTypes.js";
 
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import { getTasksIndexDatabasePath, getZCodeDataRootDir } from "#src/paths.js";
+import { getTasksDatabasePath } from "#src/paths.js";
 import {
   createProjectDataRepository,
   projectStorage,
-  type ProjectMigrationContext,
 } from "#src/project-storage/index.js";
-import { runTasksDatabaseMigrations } from "#src/session/tasksDatabase/migrations.js";
+import { prepareTasksDatabase } from "#src/session/tasksDatabase/schema.js";
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
@@ -53,7 +48,7 @@ interface TaskIndexRow {
   cli_updated_at?: number | null;
   cli_last_outcome?: "completed" | "interrupted" | "error" | null;
   cli_deleted?: number | null;
-  handoff_pending?: number;
+  pending_delete?: number;
 
   workspace_key: string;
   workspace_path: string;
@@ -99,7 +94,7 @@ interface TaskIndexStatePatch {
 }
 
 // 关键业务逻辑：聊天内容搜索只需要可匹配文本，不需要把完整超长会话无限塞进 sqlite 索引。
-// 这里做上限截断，避免长任务把 tasks-index.sqlite 放大到影响启动和列表查询。
+// 这里做上限截断，避免长任务把 tasks.sqlite 放大到影响启动和列表查询。
 const TASK_SEARCH_SNIPPET_PREFIX_RADIUS = 20;
 const TASK_SEARCH_SNIPPET_SUFFIX_RADIUS = 72;
 const TASK_SEARCH_SNIPPET_MAX_CHARS = 140;
@@ -289,19 +284,20 @@ function rowToTaskListItem(row: TaskIndexRow, search: string | null): ZCodeTaskL
 }
 
 export class TaskIndexRepo {
-  /** 启动迁移结果，供 main 提示；不参与任务事实或组织状态。 */
-  migrationBackupSkipped = false;
   private db: DatabaseSyncInstance | null = null;
   private dbPath: string | null = null;
   private initializePromise: Promise<void> | null = null;
   private readonly writeChains = new Map<string, Promise<void>>();
 
-  constructor(
-    private readonly migrationSettings?: ProjectMigrationContext["settings"],
-    private readonly storageHostId?: string,
-    private readonly startupDbPath?: string,
-    private readonly startupBusyTimeoutMs = 5000,
-  ) {}
+  private readonly storageHostId?: string;
+  private readonly startupDbPath?: string;
+  private readonly startupBusyTimeoutMs: number;
+
+  constructor(options: { hostId?: string; dbPath?: string; busyTimeoutMs?: number } = {}) {
+    this.storageHostId = options.hostId;
+    this.startupDbPath = options.dbPath;
+    this.startupBusyTimeoutMs = options.busyTimeoutMs ?? 5000;
+  }
 
   /** Host 装配层共用迁移后的组织库；UI 只能通过 project/remote-projects 服务访问。 */
   private admitTaskGroup(meta: ZCodeTaskMeta, archived: boolean, deleted: boolean) {
@@ -329,7 +325,7 @@ export class TaskIndexRepo {
   }
 
   async ensureReady(): Promise<void> {
-    const path = this.startupDbPath ?? getTasksIndexDatabasePath();
+    const path = this.startupDbPath ?? getTasksDatabasePath();
     if (this.dbPath && this.dbPath !== path) {
       this.close();
     }
@@ -365,42 +361,8 @@ export class TaskIndexRepo {
       this.dbPath = path;
       // 多窗口 Host 共用 tasks-index；写事务和首次 schema 升级应短暂等待，而不是立即 SQLITE_BUSY。
       this.db.exec(`PRAGMA busy_timeout = ${this.startupBusyTimeoutMs}`);
-      this.db.exec("PRAGMA foreign_keys = ON");
-      this.db.exec("PRAGMA journal_mode = WAL");
-      this.db.exec("PRAGMA synchronous = NORMAL");
     }
-    const taskMigration = await runTasksDatabaseMigrations(this.db, path);
-    const migration = await projectStorage.migrate(this.getDatabase(), {
-      settings: this.migrationSettings,
-      hostId: this.storageHostId,
-      backupDirectories: [join(getZCodeDataRootDir(), "backup")],
-      warn: (message, details) => createServiceLogger("project-migration").warn(message, details),
-    });
-    this.migrationBackupSkipped = taskMigration.backupSkipped || migration.backupSkipped;
-    this.backfillOffPeakTaskMarkers();
-  }
-
-  private backfillOffPeakTaskMarkers(): void {
-    const database = this.getDatabase();
-    const hasOffPeakTable = database
-      .prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'off_peak_tasks'`)
-      .get();
-    if (!hasOffPeakTable) {
-      return;
-    }
-    database
-      .prepare(
-        `UPDATE tasks SET off_peak_task_id = (
-          SELECT o.off_peak_task_id FROM off_peak_tasks o
-          WHERE o.session_id = tasks.task_id AND o.workspace_key = tasks.workspace_key
-        )
-        WHERE off_peak_task_id IS NULL
-          AND EXISTS (
-            SELECT 1 FROM off_peak_tasks o
-            WHERE o.session_id = tasks.task_id AND o.workspace_key = tasks.workspace_key
-          )`,
-      )
-      .run();
+    await prepareTasksDatabase(this.db, { lockWaitTimeoutMs: this.startupBusyTimeoutMs });
   }
 
   private getDatabase(): DatabaseSyncInstance {
@@ -468,7 +430,7 @@ export class TaskIndexRepo {
           deleted,
           title_overridden,
           searchable_text,
-          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, root_path, worktree_root
+          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, pending_delete, root_path, worktree_root
         FROM tasks
         WHERE workspace_key = ? AND task_id = ?`,
       )
@@ -591,13 +553,6 @@ export class TaskIndexRepo {
           meta_json: serializeMetaJson(record.meta),
         });
       projectStorage.admitTaskIdentity(database, record.meta, this.storageHostId);
-      if (record.titleOverridden)
-        database
-          .prepare(
-            "UPDATE tasks SET handoff_pending=handoff_pending | 2 WHERE workspace_key=? AND task_id=? AND cli_title_source IS NULL",
-          )
-          .run(workspaceKey(record.meta), record.meta.taskId);
-
       const persisted = this.getTaskRow(record.meta);
       if (!persisted) {
         throw new Error(`task index 写入后缺少 task: ${record.meta.taskId}`);
@@ -614,12 +569,12 @@ export class TaskIndexRepo {
   async listReconciliationRows(target: {
     workspacePath: string;
     workspaceIdentity?: string;
-  }): Promise<Array<{ meta: ZCodeTaskMeta; handoffPending: number }>> {
+  }): Promise<Array<{ meta: ZCodeTaskMeta; pendingDelete: boolean }>> {
     await this.ensureReady();
     const rows = this.getDatabase()
       .prepare("SELECT * FROM tasks WHERE workspace_key=?")
       .all(workspaceKey(target)) as unknown as TaskIndexRow[];
-    return rows.map((row) => ({ meta: rowToMeta(row), handoffPending: row.handoff_pending ?? 0 }));
+    return rows.map((row) => ({ meta: rowToMeta(row), pendingDelete: row.pending_delete === 1 }));
   }
 
   /** CLI 确认 child 后移除旧版本误建的派生行，不修改会话正文或 CLI deleted。 */
@@ -636,21 +591,6 @@ export class TaskIndexRepo {
     });
   }
 
-  async markCliOrphan(target: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-    taskId: string;
-  }): Promise<void> {
-    await this.ensureReady();
-    return this.enqueueWrite(target, () => {
-      this.getDatabase()
-        .prepare(
-          "UPDATE tasks SET handoff_pending=handoff_pending | 4 WHERE workspace_key=? AND task_id=?",
-        )
-        .run(workspaceKey(target), target.taskId);
-    });
-  }
-
   /** 仅 syncer 消费 CLI 明确删除，不以列表缺席推断删除。 */
   async applyCliDeletion(target: {
     workspacePath: string;
@@ -663,7 +603,7 @@ export class TaskIndexRepo {
       db.exec("BEGIN IMMEDIATE");
       try {
         db.prepare(
-          "UPDATE tasks SET cli_deleted=1,deleted=1,handoff_pending=handoff_pending & ~1 WHERE workspace_key=? AND task_id=?",
+          "UPDATE tasks SET cli_deleted=1,deleted=1,pending_delete=0 WHERE workspace_key=? AND task_id=?",
         ).run(workspaceKey(target), target.taskId);
         const row = this.getTaskRow(target);
         if (row) this.admitTaskGroup(rowToMeta(row), row.archived === 1, true);
@@ -693,12 +633,11 @@ export class TaskIndexRepo {
           this.writeRecord({
             meta: {
               ...params.meta,
-              ...(existing?.title_overridden === 1 ? { title: existing.title } : {}),
-            },
+                          },
             pinned: existing?.pinned === 1,
             archived: existing?.archived === 1,
             deleted: existing?.deleted === 1,
-            titleOverridden: existing?.title_overridden === 1,
+            titleOverridden: params.titleSource === "custom",
           });
         const source = params.titleSource ?? "default";
         db.prepare(`UPDATE tasks SET
@@ -706,10 +645,10 @@ export class TaskIndexRepo {
           cli_title_source=CASE WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title_source ELSE ? END,
           cli_created_at=?,cli_updated_at=max(coalesce(cli_updated_at,0),?),
           cli_last_outcome=coalesce(?,cli_last_outcome),cli_deleted=max(coalesce(cli_deleted,0),?),
-          title=CASE WHEN (handoff_pending & 2)<>0 THEN title WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title ELSE ? END,
-          title_overridden=CASE WHEN (handoff_pending & 2)<>0 THEN title_overridden WHEN ?='custom' OR cli_title_source='custom' THEN 1 ELSE 0 END,
+          title=CASE WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title ELSE ? END,
+          title_overridden=CASE WHEN ?='custom' OR cli_title_source='custom' THEN 1 ELSE 0 END,
           updated_at=?,created_at=?,task_status=coalesce(?,task_status),deleted=max(deleted,?),
-          handoff_pending=(handoff_pending & ~4) & CASE WHEN ?=1 THEN ~1 ELSE -1 END & CASE WHEN ?=title AND ?='custom' THEN ~2 ELSE -1 END
+          pending_delete=CASE WHEN ?=1 THEN 0 ELSE pending_delete END
           WHERE workspace_key=? AND task_id=?`).run(
           source,
           params.meta.title,
@@ -727,8 +666,6 @@ export class TaskIndexRepo {
           params.lastOutcome ?? null,
           params.deleted ? 1 : 0,
           params.deleted ? 1 : 0,
-          params.meta.title,
-          source,
           workspaceKey(params.meta),
           params.meta.taskId,
         );
@@ -804,10 +741,10 @@ export class TaskIndexRepo {
           deleted: true,
           titleOverridden: row.title_overridden === 1,
         });
-        // 删除事实交给 CLI；持久化意图使中途断线后仍可按既有 handoff 对账完成。
+        // 删除事实交给 CLI；独立的 pending_delete 保留已接受命令，断线后继续对账。
         database
           .prepare(
-            "UPDATE tasks SET handoff_pending=handoff_pending | 1 WHERE workspace_key=? AND task_id=?",
+            "UPDATE tasks SET pending_delete=1 WHERE workspace_key=? AND task_id=?",
           )
           .run(row.workspace_key, row.task_id);
         database.exec("COMMIT");
@@ -1014,7 +951,7 @@ export class TaskIndexRepo {
           deleted,
           title_overridden,
           searchable_text,
-          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, root_path, worktree_root
+          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, pending_delete, root_path, worktree_root
         FROM tasks
         WHERE (@workspace_key IS NULL OR workspace_key = @workspace_key)
           AND cli_created_at IS NOT NULL
@@ -1157,7 +1094,7 @@ export class TaskIndexRepo {
           deleted,
           title_overridden,
           searchable_text,
-          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, root_path, worktree_root
+          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, pending_delete, root_path, worktree_root
         FROM tasks
         WHERE ${whereClause}
         ORDER BY ${orderBy}${limit === null ? "" : " LIMIT ?"}`,

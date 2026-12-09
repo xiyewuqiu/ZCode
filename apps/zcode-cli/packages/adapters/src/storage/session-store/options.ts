@@ -24,7 +24,6 @@ export interface SessionStoreDebugCounts {
   sessionEntries: number;
   permissions: number;
   localSettings: number;
-  schemaMigrations: number;
   inputHistory: number;
   modelUsage: number;
   toolUsage: number;

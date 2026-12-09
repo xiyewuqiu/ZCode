@@ -1,6 +1,5 @@
 import {
-  getTasksIndexDatabasePath,
-  markTasksStoragePrepared,
+  getTasksDatabasePath,
   resolveZCodeAgentSpawnCwd,
 } from "@zcode/services/storage-startup";
 import type { DatabaseStartupState } from "@zcode/shared";
@@ -44,16 +43,14 @@ export function createHostDatabaseStartup(options: {
       };
       try {
         report("preparing_host_storage", "checking");
-        const tasksPath = getTasksIndexDatabasePath();
+        const tasksPath = getTasksDatabasePath();
         await observePath(tasksPath);
         currentSampler.start();
         await prepareHostStorage(
           tasksPath,
-          (phase, migration) =>
-            report("preparing_host_storage", phase, { databaseId: "tasks-index", migration }),
+          (phase) => report("preparing_host_storage", phase),
           abort.signal,
         );
-        markTasksStoragePrepared(tasksPath);
         report("preparing_session_storage", "checking");
         const candidates = options.workingDirectories?.length
           ? options.workingDirectories
@@ -70,18 +67,13 @@ export function createHostDatabaseStartup(options: {
         }
         // 相对 sessionDbPath 按实际进程 cwd 解析；不能先准备 fallback 下的另一个空库。
         const pendingDirectories = [...directories];
-        for (const [index, cwd] of pendingDirectories.entries())
+        for (const cwd of pendingDirectories)
           await prepareSessionStorage({
             cwd,
             env: options.env,
             signal: abort.signal,
             preparedPaths,
-            report: (phase, details) =>
-              report("preparing_session_storage", phase, {
-                databaseId: details?.databaseId ?? "session",
-                migration: details?.migration,
-                finalDatabase: index === pendingDirectories.length - 1,
-              }),
+            report: (phase) => report("preparing_session_storage", phase),
             observePath,
           });
         report("starting_services");

@@ -31,3 +31,10 @@
 
 - Context Engine 见 [context-engine.md](context-engine.md)，Prompt Enhancer 见 [prompt-enhancer.md](prompt-enhancer.md)。
 - 索引与增强均不引入 Python、Docker、外部向量库或原生 C++ 依赖。
+
+## 数据库
+
+- 独立版从空库直接创建当前完整结构，不执行上游历史迁移、回填或降级兼容。
+- Host 使用 tasks.sqlite，CLI 使用 sessions.sqlite；旧上游数据库不参与启动。
+- schema 身份、版本和实际结构必须匹配；未知结构明确拒绝，后续独立版升级另行设计。
+- 完整规则见 [独立构建数据库基线](desktop/local-database-baseline.md)。

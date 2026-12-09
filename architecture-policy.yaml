@@ -140,7 +140,6 @@ modules:
       - packages/services/src/session/automationRepo.ts
       - packages/services/src/session/offPeakTaskRepo.ts
       - packages/services/src/session/tasksDatabase/migrations.ts
-      - packages/services/src/session/tasksDatabase/prepared.ts
     owner: conversation
   - id: storage
     roots: [ packages/services/src/storage ]
@@ -190,7 +189,19 @@ modules:
   - id: zcode-cli
     roots: [ apps/zcode-cli ]
     managed: false
-  # sqlite-migrations：由 architecture:adopt 登记
+  - id: cli-session-schema
+    roots:
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/schema
+      - apps/zcode-cli/packages/adapters/tests/session-database-baseline.test.ts
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol/storage-startup.ts
+    managed: true
+    requires: [ sqlite-storage, shared, zcode-cli ]
+    publicEntrypoints:
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/schema/index.ts
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/schema/contract.ts
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol/storage-startup.ts
+    layers: { adapters: . }
+    owner: persistence
   # Agent runtime 退出诊断：desktop 稳定性上报与 Host 退出提示共用的纯函数判定。
   - id: agent-crash-diagnostic
     roots: [ packages/shared/src/agent-crash-diagnostic ]
@@ -232,14 +243,16 @@ modules:
       - packages/services/src/conversation-telemetry/contract.ts
     layers: { app: "." }
     owner: conversation
-  - id: sqlite-migrations
+  - id: sqlite-storage
     roots:
-      - packages/shared/src/sqlite-migrations
+      - packages/shared/src/sqlite-storage
+      - packages/shared/src/database-startup.ts
     managed: true
     requires: []
     publicEntrypoints:
-      - packages/shared/src/sqlite-migrations/index.ts
-      - packages/shared/src/sqlite-migrations/contract.ts
+      - packages/shared/src/sqlite-storage/index.ts
+      - packages/shared/src/sqlite-storage/contract.ts
+      - packages/shared/src/database-startup.ts
     layers:
       adapters: .
     owner: persistence
@@ -251,12 +264,12 @@ modules:
     managed: true
     requires:
       - shared
-      - sqlite-migrations
+      - sqlite-storage
       - services
       - session
       - task-groups
     publicEntrypoints:
-      - packages/services/src/session/tasksDatabase/migrations.ts
+      - packages/services/src/session/tasksDatabase/schema.ts
       - packages/services/src/session/tasksDatabase/prepared.ts
       - packages/services/src/project-storage/index.ts
       - packages/services/src/project-storage/contract.ts
@@ -335,19 +348,6 @@ modules:
     layers:
       adapters: .
     owner: conversation
-  # startup-storage：由 architecture:adopt 登记
-  - id: startup-storage
-    roots:
-      - packages/services/src/startup-storage
-    managed: true
-    requires:
-      - sqlite-migrations
-    publicEntrypoints:
-      - packages/services/src/startup-storage/index.ts
-      - packages/services/src/startup-storage/contract.ts
-    layers:
-      adapters: .
-    owner: persistence
   # workspace-config-catalog：由 architecture:adopt 登记
   - id: workspace-config-catalog
     roots:
@@ -545,19 +545,32 @@ modules:
   - id: host-database-startup
     roots:
       - packages/desktop/src/host/database-startup
+      - packages/desktop/src/host/databaseStartupCoordinator.ts
     managed: true
     requires:
       - project-storage
       - shared
       - desktop
+      - sqlite-storage
     publicEntrypoints:
       - packages/desktop/src/host/database-startup/contract.ts
-      - packages/desktop/src/host/database-startup/tasksStorageWorker.ts
       - packages/desktop/src/host/database-startup/hostDatabaseStartup.ts
       - packages/desktop/src/host/database-startup/storagePreparationProcesses.ts
+      - packages/desktop/src/host/databaseStartupCoordinator.ts
     layers:
       adapters: .
     owner: persistence
+  - id: bot-remote-workspace
+    roots:
+      - packages/desktop/src/host/bot-remote-workspace
+      - packages/desktop/src/host/botRemoteWorkspaceResolver.ts
+    managed: true
+    requires: [ shared, services, desktop ]
+    publicEntrypoints:
+      - packages/desktop/src/host/bot-remote-workspace/contract.ts
+      - packages/desktop/src/host/botRemoteWorkspaceResolver.ts
+    layers: { adapters: . }
+    owner: conversation
   # cli-subagent-config：由 architecture:adopt 登记
   - id: cli-subagent-config
     roots:
@@ -1880,45 +1893,6 @@ modules:
       adapters: .
     owner: authentication
 
-  # preinstalled-tools-contract：由 architecture:adopt 登记
-  - id: preinstalled-tools-contract
-    roots:
-      - packages/shared/src/preinstalled-tools
-    managed: true
-    requires: []
-    publicEntrypoints:
-      - packages/shared/src/preinstalled-tools/contract.ts
-      - packages/shared/src/preinstalled-tools/node.ts
-    layers:
-      adapters: .
-    owner: desktop
-
-  # desktop-preinstalled-tools：由 architecture:adopt 登记
-  - id: desktop-preinstalled-tools
-    roots:
-      - packages/desktop/src/preinstalled-tools
-    managed: true
-    requires: [ desktop, services, shared, preinstalled-tools-contract ]
-    publicEntrypoints:
-      - packages/desktop/src/preinstalled-tools/index.ts
-      - packages/desktop/src/preinstalled-tools/contract.ts
-    layers:
-      adapters: .
-    owner: desktop
-
-  # ui-preinstalled-tools：由 architecture:adopt 登记
-  - id: ui-preinstalled-tools
-    roots:
-      - packages/ui/src/preinstalled-tools
-    managed: true
-    requires: [ ui, shared, preinstalled-tools-contract ]
-    publicEntrypoints:
-      - packages/ui/src/preinstalled-tools/index.ts
-      - packages/ui/src/preinstalled-tools/contract.ts
-    layers:
-      ui: .
-    owner: desktop
-
   - id: resource-manager
     roots:
       - packages/ui/src/resource-manager
@@ -2096,18 +2070,20 @@ modules:
       - packages/ui/src/GitPane/contract.ts
     layers:
       ui: .
-  # desktop-renderer-shims：由 architecture:adopt 登记
-  - id: desktop-renderer-shims
+  # node-bootstrap：由 architecture:adopt 登记
+  - id: node-bootstrap
     roots:
-      - packages/desktop/src/renderer/src/shims
+      - packages/services/src/node-bootstrap
     managed: true
     requires:
+      - services
       - shared
     publicEntrypoints:
-      - packages/desktop/src/renderer/src/shims/index.ts
-      - packages/desktop/src/renderer/src/shims/contract.ts
+      - packages/services/src/node-bootstrap/index.ts
+      - packages/services/src/node-bootstrap/contract.ts
     layers:
-      ui: .
+      adapters: .
+    owner: runtime
 
 global:
   # 临时时间戳（2026-09-10）：unmanaged-new-file 只约束此日期之后首次入库的文件。
@@ -2123,6 +2099,10 @@ global:
   acceptedUpstreamSnapshot: scripts/architecture/upstream-snapshot.json
 
 exceptions:
+  - id: independent-session-schema-declaration-size
+    rule: max-file-lines
+    paths: [ apps/zcode-cli/packages/adapters/src/storage/session-store/schema/definition.ts ]
+    reason: 完整 v1 SQLite schema 是单一声明式数据基线，保留表、索引和触发器的整体可审阅性；文件不包含迁移或业务执行逻辑。按根规范的数据声明例外保留，不为行数拆散同一初始结构。
   - id: official-glm54-model-id-catalog-edit
     rule: unmanaged-new-file
     paths: [ packages/shared/src/official-glm-model-id.ts ]
