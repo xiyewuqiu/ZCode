@@ -19,9 +19,9 @@ import type {
   CuaLocalHelperHandle,
   CuaLocalRuntime,
   CuaLocalRuntimeDeps,
-  CuaPermissionHostHandle,
   ManagedCuaLocalHelper,
 } from "./contract.js";
+import type { CuaPermissionHostHandle } from "./cuaHelperTypes.js";
 
 const STABLE_SOCKET_PROBE_TIMEOUT_MS = 300;
 const STATUS_LAUNCH_POLL_ATTEMPTS = 50;

@@ -8,30 +8,11 @@ import type {
   ICuaPermissionService,
 } from "#src/cua-permission-broker/index.js";
 import type { CuaPipSessionService } from "#src/cua-permission-broker/cuaPipSession.js";
-
-export interface CuaPermissionProbeReport {
-  grant_owner: string | null;
-  owner?: { display_name?: string | null } | null;
-  accessibility: CuaPermissionState;
-  accessibility_probe?: { ok?: boolean; classification?: string };
-  screen_recording: CuaPermissionState;
-}
-
-export interface CuaPermissionHostHandle {
-  readonly running: boolean;
-  readonly socketPath?: string | null;
-  queryPermissionStatus(): Promise<CuaPermissionProbeReport>;
-}
-
-export interface CuaManagedHostProcess {
-  start(): Promise<unknown>;
-  stop(): Promise<void>;
-}
-
-export interface CuaLocalHelperResolver extends CuaProductMcpServerResolver {
-  restart(): Promise<void>;
-  restartAfterPermissionGrant(onboardingSessionId?: string): Promise<void>;
-}
+import type {
+  CuaLocalHelperResolver,
+  CuaManagedHostProcess,
+  CuaPermissionHostHandle,
+} from "./cuaHelperTypes.js";
 
 export interface CuaLocalHelperHandle<
   THost extends CuaPermissionHostHandle = CuaPermissionHostHandle,
