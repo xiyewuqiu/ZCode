@@ -318,7 +318,7 @@ async function setSessionTargetForE2E(
   objective: string,
   status: "active" | "paused" | "budget_limited" | "complete",
 ) {
-  const dbPath = join(homedir(), ".zcode", "cli", "db", "db.sqlite");
+  const dbPath = join(homedir(), ".zcode", "cli", "db", "sessions.sqlite");
   const db = new DatabaseSync(dbPath);
   const now = Date.now();
   const targetId = `target_e2e_${randomUUID()}`;
@@ -357,7 +357,7 @@ async function setSessionTargetForE2E(
 }
 
 function readSessionTargetForE2E(sessionId: string): { objective: string; status: string } | null {
-  const dbPath = join(homedir(), ".zcode", "cli", "db", "db.sqlite");
+  const dbPath = join(homedir(), ".zcode", "cli", "db", "sessions.sqlite");
   const db = new DatabaseSync(dbPath);
   try {
     return (

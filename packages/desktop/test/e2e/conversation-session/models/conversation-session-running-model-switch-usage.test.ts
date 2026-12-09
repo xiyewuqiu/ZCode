@@ -118,7 +118,7 @@ async function waitForMainTurnUsage(sessionId: string): Promise<ModelUsageRow> {
 function readMainTurnUsage(sessionId: string): ModelUsageRow | null {
   // Node 内置 SQLite 当前只提供同步只读接口；E2E 每次只读一行并立即关闭句柄。
   const database = new DatabaseSync(
-    join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+    join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
     { readOnly: true },
   );
   try {

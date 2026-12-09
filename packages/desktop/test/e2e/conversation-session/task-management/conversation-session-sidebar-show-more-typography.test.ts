@@ -18,7 +18,7 @@ async function seedRows() {
   if (!isIsolatedE2EHomeDir(home)) throw new Error("需要本 case 的隔离 HOME");
   const root = join(DEFAULT_WORKSPACE, ".zcode-e2e", "show-more");
   await mkdir(root, { recursive: true });
-  const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"));
+  const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"));
   try {
     const now = Date.now();
     db.exec("BEGIN IMMEDIATE");
@@ -31,8 +31,8 @@ async function seedRows() {
       ).run(id, root);
     }
     const insert = db.prepare(
-      `INSERT INTO tasks(workspace_key,workspace_path,task_id,title,created_at,updated_at,provider,host_id,root_path,project_id,cli_title,cli_title_source,cli_created_at,cli_updated_at,cli_last_outcome,cli_deleted,handoff_pending,meta_json)
-       VALUES(?,?,?,?,?,?,'glm','local',?,?,?,'custom',?,?,'completed',0,8,?)`,
+      `INSERT INTO tasks(workspace_key,workspace_path,task_id,title,created_at,updated_at,provider,host_id,root_path,project_id,cli_title,cli_title_source,cli_created_at,cli_updated_at,cli_last_outcome,cli_deleted,ownership_decided,meta_json)
+       VALUES(?,?,?,?,?,?,'glm','local',?,?,?,'custom',?,?,'completed',0,1,?)`,
     );
     for (let index = 0; index < 6; index++) {
       const id = `${projectId}_${index}`;

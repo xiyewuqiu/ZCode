@@ -566,7 +566,7 @@ describe("虚拟项目", () => {
     const project = $('[data-project-name="E2E_PROJECT_EDITOR"]');
     await project.waitForDisplayed();
     const id = await project.getAttribute("data-project-id");
-    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks-index.sqlite"), {
+    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks.sqlite"), {
       readOnly: true,
     });
     const primary = () =>
@@ -762,8 +762,8 @@ describe("虚拟项目", () => {
     )
       throw new Error("isolated temporary E2E HOME required");
     for (const [path, migrationId] of [
-      [join(testHome, ".zcode", "v2", "tasks-index.sqlite"), "0005_projects"],
-      [join(testHome, ".zcode", "cli", "db", "db.sqlite"), "0023_session_soft_delete_outcome"],
+      [join(testHome, ".zcode", "v2", "tasks.sqlite"), "0005_projects"],
+      [join(testHome, ".zcode", "cli", "db", "sessions.sqlite"), "0023_session_soft_delete_outcome"],
     ] as const) {
       const db = new DatabaseSync(path, { readOnly: true });
       try {
@@ -789,7 +789,7 @@ describe("虚拟项目", () => {
       )
     )
       throw new Error("isolated temporary E2E HOME required");
-    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks-index.sqlite"));
+    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks.sqlite"));
     try {
       // 只在隔离 HOME 注入离线缓存，不接触真实设备、网络或用户目录。
       db.prepare("INSERT INTO hosts(host_id,kind,target_json,membership_id) VALUES(?,?,?,?)").run(
@@ -873,7 +873,7 @@ describe("虚拟项目", () => {
     ).toBe(false);
     await refreshVirtualProjectWorkspace();
     expect(await offline.isExisting()).toBe(false);
-    const check = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks-index.sqlite"), {
+    const check = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks.sqlite"), {
       readOnly: true,
     });
     try {
@@ -951,7 +951,7 @@ describe("虚拟项目", () => {
           }
         });
       });
-      const dbPath = join(testHome, ".zcode/v2/tasks-index.sqlite");
+      const dbPath = join(testHome, ".zcode/v2/tasks.sqlite");
       const db = new DatabaseSync(dbPath);
       try {
         db.prepare("INSERT INTO hosts(host_id,kind,target_json,membership_id) VALUES(?,?,?,?)").run(
@@ -1055,7 +1055,7 @@ describe("虚拟项目", () => {
       await $('[data-testid="virtual-project-save"]').click();
       const renamed = $('[data-project-name="E2E_VP08_URL_RENAMED"]');
       await renamed.waitForDisplayed();
-      const remoteDb = new DatabaseSync(join(serverHome, ".zcode/v2/tasks-index.sqlite"), {
+      const remoteDb = new DatabaseSync(join(serverHome, ".zcode/v2/tasks.sqlite"), {
         readOnly: true,
       });
       try {
@@ -1191,7 +1191,7 @@ describe("虚拟项目", () => {
       expect(JSON.stringify(captured.requestJson).includes("E2E_VP17_REMOTE_EXTRA_SKILL")).toBe(
         true,
       );
-      const remoteFacts = new DatabaseSync(join(serverHome, ".zcode/v2/tasks-index.sqlite"), {
+      const remoteFacts = new DatabaseSync(join(serverHome, ".zcode/v2/tasks.sqlite"), {
         readOnly: true,
       });
       let remoteTaskId: string;
@@ -1316,7 +1316,7 @@ describe("虚拟项目", () => {
       await $('//*[normalize-space(.)="E2E_VP18_READY" and not(*)]').waitForDisplayed({
         reverse: true,
       });
-      const archiveFacts = new DatabaseSync(join(serverHome, ".zcode/v2/tasks-index.sqlite"), {
+      const archiveFacts = new DatabaseSync(join(serverHome, ".zcode/v2/tasks.sqlite"), {
         readOnly: true,
       });
       try {
@@ -1334,7 +1334,7 @@ describe("虚拟项目", () => {
       await waitForWorkspaceApp(DEFAULT_WORKSPACE, 30_000);
       await removeRemoteProjectEntryForRow('[data-project-name="E2E_VP08_URL_RENAMED"]');
       await renamed.waitForDisplayed({ reverse: true });
-      const cliDb = new DatabaseSync(join(serverHome, ".zcode", "cli", "db", "db.sqlite"), {
+      const cliDb = new DatabaseSync(join(serverHome, ".zcode", "cli", "db", "sessions.sqlite"), {
         readOnly: true,
       });
       try {
@@ -1369,7 +1369,7 @@ describe("虚拟项目", () => {
           await once(child, "exit");
         }
       }
-      const factsDb = new DatabaseSync(join(serverHome, ".zcode/v2/tasks-index.sqlite"), {
+      const factsDb = new DatabaseSync(join(serverHome, ".zcode/v2/tasks.sqlite"), {
         readOnly: true,
       });
       try {
@@ -1482,7 +1482,7 @@ describe("虚拟项目", () => {
     });
     // 从草稿新建项目会初始化主目录；恢复必须选回实际 roots，不能再次用空 roots 比较。
     const db = new DatabaseSync(
-      join(process.env.ZCODE_E2E_HOME_DIR!, ".zcode/v2/tasks-index.sqlite"),
+      join(process.env.ZCODE_E2E_HOME_DIR!, ".zcode/v2/tasks.sqlite"),
       { readOnly: true },
     );
     let restoreRoots: string[];
@@ -1653,7 +1653,7 @@ describe("虚拟项目", () => {
     await $(`[data-testid="${TID_AUTOMATIONS_LIST}"]`).waitForDisplayed({ timeout: 15_000 });
     const testHome = process.env.ZCODE_E2E_HOME_DIR;
     if (!testHome) throw new Error("isolated E2E HOME required");
-    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks-index.sqlite"), {
+    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks.sqlite"), {
       readOnly: true,
     });
     try {

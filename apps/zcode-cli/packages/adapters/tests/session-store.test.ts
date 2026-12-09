@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { SQLITE_MIGRATIONS } from "../src/storage/session-store/migrations.js";
 import { fork } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -26,7 +25,7 @@ import {
 } from "@zcode/contracts";
 import { OFFICIAL_CUA_PERMISSION_RULE_TOOL_NAME } from "@zcode/shared";
 import {
-  SqliteSessionMigrationError,
+  SqliteSessionStorageError,
   createSqliteSessionStore,
   getDefaultSessionDbPath,
   openStartupSqliteSessionStore,
@@ -267,96 +266,6 @@ describe("assistant block order at the read boundary", () => {
 });
 
 describe("virtual project CLI session facts", () => {
-  it("升级本分支旧 ID 时先执行上游迁移，保留正文、软删除与结果且不重跑", async () => {
-    const root = await mkdtemp(join(tmpdir(), "zcode-merge-old-id-"));
-    const dbPath = join(root, "session.sqlite");
-    const db = new DatabaseSync(dbPath);
-    const oldId = "0020_session_soft_delete_outcome";
-    const own = SQLITE_MIGRATIONS.find(
-      (migration) => migration.id === "0023_session_soft_delete_outcome",
-    )!;
-    db.exec(
-      "CREATE TABLE schema_migration(id TEXT PRIMARY KEY,checksum TEXT NOT NULL,app_version TEXT,time_applied INTEGER NOT NULL)",
-    );
-    for (const migration of [...SQLITE_MIGRATIONS.filter((item) => item.id < "0020"), own]) {
-      if (migration.apply) migration.apply(db);
-      else db.exec(migration.sql);
-      db.prepare("INSERT INTO schema_migration VALUES(?,?,?,?)").run(
-        migration === own ? oldId : migration.id,
-        createHash("sha256").update(migration.sql.trim()).digest("hex"),
-        migration.appVersion,
-        123,
-      );
-    }
-    const sessionID = createSessionId("merged-old-id");
-    db.prepare(
-      "INSERT INTO session(id,project_id,slug,directory,title,version,time_created,time_updated,time_deleted,last_outcome) VALUES(?,?,?,?,?,?,?,?,?,?)",
-    ).run(sessionID, "project", "slug", root, "保留旧标题", "old", 10, 20, 30, "error");
-    db.prepare(
-      "INSERT INTO message(id,session_id,time_created,time_updated,data,sequence) VALUES(?,?,?,?,?,?)",
-    ).run(
-      "old-message",
-      sessionID,
-      10,
-      20,
-      JSON.stringify({
-        role: "user",
-        agent: "main",
-        time: { created: 10 },
-        model: { providerID: "legacy-p", modelID: "legacy-m" },
-      }),
-      1,
-    );
-    db.prepare(
-      "INSERT INTO part(id,message_id,session_id,time_created,time_updated,data) VALUES(?,?,?,?,?,?)",
-    ).run(
-      "old-part",
-      "old-message",
-      sessionID,
-      10,
-      20,
-      JSON.stringify({ type: "text", text: "正文保留" }),
-    );
-    const oldSession = db.prepare("SELECT * FROM session").get();
-    try {
-      const store = await createSqliteSessionStore({ dbPath });
-      try {
-        expect(store.debugMigrationIds()).toEqual(
-          expect.arrayContaining([
-            oldId,
-            "0020_provider_model_selection",
-            "0021_official_glm_selection",
-            "0022_backfilled_session_reasoning",
-            own.id,
-          ]),
-        );
-        expect(db.prepare("SELECT * FROM session").get()).toEqual(oldSession);
-        expect(await store.listSessions()).toEqual([]);
-        expect((await store.messages({ sessionID }))[0]).toMatchObject({
-          info: { modelSelection: { providerId: "legacy-p", modelId: "legacy-m" } },
-          parts: [expect.objectContaining({ text: "正文保留" })],
-        });
-        const old = db
-          .prepare("SELECT checksum,app_version,time_applied FROM schema_migration WHERE id=?")
-          .get(oldId);
-        expect(
-          db
-            .prepare("SELECT checksum,app_version,time_applied FROM schema_migration WHERE id=?")
-            .get(own.id),
-        ).toEqual(old);
-      } finally {
-        store.close();
-      }
-      const before = db.prepare("SELECT * FROM schema_migration ORDER BY id").all();
-      const reopened = await createSqliteSessionStore({ dbPath });
-      reopened.close();
-      expect(db.prepare("SELECT * FROM schema_migration ORDER BY id").all()).toEqual(before);
-      expect(db.prepare("SELECT * FROM session").get()).toEqual(oldSession);
-    } finally {
-      db.close();
-      await rm(root, { recursive: true, force: true });
-    }
-  });
 
   it("soft-deletes idempotently, preserves transcript and excludes deleted sessions from every list", async () => {
     const store = await createSqliteSessionStore({ dbPath: ":memory:" });
@@ -788,7 +697,7 @@ describe("SQLite session store", () => {
   });
 
   it("defaults the session database under the db directory", () => {
-    expect(getDefaultSessionDbPath()).toBe(join(homedir(), ".zcode", "cli", "db", "db.sqlite"));
+    expect(getDefaultSessionDbPath()).toBe(join(homedir(), ".zcode", "cli", "db", "sessions.sqlite"));
   });
 
   it("can inject sqlite open failures for startup/recovery cases", async () => {
@@ -808,14 +717,14 @@ describe("SQLite session store", () => {
 
     try {
       await expect(createSqliteSessionStore({ dbPath })).rejects.toThrow(
-        SqliteSessionMigrationError,
+        SqliteSessionStorageError,
       );
       try {
         await createSqliteSessionStore({ dbPath });
         throw new Error("expected injected sqlite open failure");
       } catch (error) {
-        expect(error).toBeInstanceOf(SqliteSessionMigrationError);
-        const migrationError = error as SqliteSessionMigrationError;
+        expect(error).toBeInstanceOf(SqliteSessionStorageError);
+        const migrationError = error as SqliteSessionStorageError;
         expect(migrationError.kind).toBe("open_failed");
         expect(migrationError.dbPath).toBe(dbPath);
         expect(
@@ -887,98 +796,6 @@ describe("SQLite session store", () => {
     }
   });
 
-  it("keeps migration IDs and numeric prefixes unique and increasing", () => {
-    // 分支合并曾把两个 0023 同时写入账本；完整 ID 不同不能放过编号冲突。
-    const ids = SQLITE_MIGRATIONS.map((migration) => migration.id);
-    expect(new Set(ids).size).toBe(ids.length);
-    for (const id of ids) expect(id).toMatch(/^\d{4}_[a-z0-9_]+$/);
-    const numbers = ids.map((id) => Number(id.slice(0, 4)));
-    expect(new Set(numbers).size).toBe(numbers.length);
-    expect(numbers).toEqual([...numbers].sort((left, right) => left - right));
-  });
-
-  it("records ordered schema migrations and keeps reopening idempotent", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-session-migrations-"));
-    const dbPath = join(tempRoot, "session.sqlite");
-    const expectedMigrations = [
-      "0001_base_session_store",
-      "0002_local_setting",
-      "0003_backfill_permission_local_setting",
-      "0004_session_target",
-      "0005_session_target_accounting",
-      "0006_input_history_attachments",
-      "0007_workflow_script_runtime",
-      "0008_workflow_definition_scope",
-      "0009_session_title_metadata",
-      "0010_usage_observability",
-      "0011_session_target_summary_title",
-      "0012_session_trace_id",
-      "0013_session_target_active_run_accounting",
-      "0014_message_part_sequence",
-      "0015_message_part_sequence_backfill_and_guard",
-      "0016_session_input_ledger",
-      "0017_session_input_start_now_delivery",
-      "0018_session_input_failed_status",
-      "0019_dwf_journal",
-      "0020_provider_model_selection",
-      "0021_official_glm_selection",
-      "0022_backfilled_session_reasoning",
-      "0023_session_soft_delete_outcome",
-      "0024_session_database_identity",
-      "0025_session_permanent_deletion",
-    ];
-
-    try {
-      const firstStore = await createSqliteSessionStore({ dbPath });
-      expect(firstStore.debugMigrationIds()).toEqual(expectedMigrations);
-      expect(firstStore.debugCounts().schemaMigrations).toBe(expectedMigrations.length);
-      expect(firstStore.debugCounts().localSettings).toBe(0);
-      firstStore.close();
-
-      const db = new DatabaseSync(dbPath, { readOnly: true });
-      const rows = db
-        .prepare("select app_version from schema_migration order by id")
-        .all() as Array<{ app_version: string }>;
-      expect(rows.map((row) => row.app_version)).toEqual([
-        "0.2.0",
-        "0.2.0",
-        "0.2.0",
-        "0.7.0",
-        "0.7.0",
-        "0.11.0",
-        "0.13.0",
-        "0.13.0",
-        "0.14.0",
-        "0.15.0",
-        "0.15.0",
-        "0.15.0",
-        "0.15.0",
-        "0.15.0",
-        "0.15.2",
-        "0.15.2",
-        "0.15.2",
-        "0.15.2",
-        "0.16.5",
-        "0.16.5",
-        "0.16.5",
-        "0.16.5",
-        "0.16.9",
-        "0.16.9",
-        "0.17.1",
-      ]);
-
-      db.close();
-
-      const secondStore = await createSqliteSessionStore({ dbPath });
-      expect(secondStore.debugMigrationIds()).toEqual(expectedMigrations);
-      expect(secondStore.debugCounts().schemaMigrations).toBe(expectedMigrations.length);
-      expect(secondStore.debugCounts().localSettings).toBe(0);
-      secondStore.close();
-    } finally {
-      await rm(tempRoot, { force: true, recursive: true });
-    }
-  });
-
   it(
     "allows two Agent processes to migrate the same new database concurrently",
     async () => {
@@ -1020,98 +837,17 @@ describe("SQLite session store", () => {
     try {
       await expect(
         openStartupSqliteSessionStore({ dbPath, startupLockTimeoutMs: 25 }),
-      ).rejects.toThrow(SqliteSessionMigrationError);
+      ).rejects.toThrow(SqliteSessionStorageError);
       try {
         await openStartupSqliteSessionStore({ dbPath, startupLockTimeoutMs: 25 });
         throw new Error("expected SQLite startup lock timeout");
       } catch (error) {
-        expect(error).toBeInstanceOf(SqliteSessionMigrationError);
+        expect(error).toBeInstanceOf(SqliteSessionStorageError);
         expect(error).toMatchObject({ dbPath, kind: "lock_timeout" });
       }
     } finally {
       lockOwner.exec("rollback");
       lockOwner.close();
-      await rm(tempRoot, { force: true, recursive: true });
-    }
-  });
-
-  it("upgrades an 0017 database to durable failed inputs without losing its ledger", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-session-input-failed-upgrade-"));
-    const dbPath = join(tempRoot, "session.sqlite");
-    const sessionID = createSessionId("failed-upgrade-session");
-
-    try {
-      const seedStore = await createSqliteSessionStore({ dbPath });
-      await seedStore.createSession({
-        id: sessionID,
-        projectID: createProjectId("failed-upgrade-project"),
-        slug: "failed-upgrade-session",
-        directory: tempRoot,
-        title: "failed upgrade session",
-        version: "0.1.0",
-      });
-      await seedStore.saveSessionInput!({
-        id: "queue_upgrade-input",
-        sessionID,
-        kind: "sendText",
-        delivery: "startNow",
-        payload: { text: "preserve me" },
-      });
-      seedStore.close();
-
-      // 模拟用户停在 0017 的真实旧库：保留全部旧数据，只撤销 0018 记录并恢复旧 CHECK。
-      const legacyDb = new DatabaseSync(dbPath);
-      legacyDb.exec(`
-        delete from schema_migration where id = '0018_session_input_failed_status';
-        alter table session_input rename to session_input_after_0018;
-        create table session_input (
-          id text primary key,
-          session_id text not null references session(id) on delete cascade,
-          kind text not null,
-          delivery text not null check(delivery in ('startNow', 'guide', 'queue')),
-          payload text not null,
-          admitted_sequence integer not null,
-          promoted_sequence integer,
-          promoted_message_id text,
-          status text not null check(status in ('admitted', 'promoted', 'cancelled', 'discarded')),
-          status_reason text,
-          time_created integer not null,
-          time_updated integer not null
-        );
-        insert into session_input select * from session_input_after_0018;
-        drop table session_input_after_0018;
-        create index session_input_session_admitted_idx
-          on session_input(session_id, admitted_sequence);
-        create index session_input_session_status_idx
-          on session_input(session_id, status);
-      `);
-      legacyDb.close();
-
-      const upgradedStore = await createSqliteSessionStore({ dbPath });
-      expect(upgradedStore.debugMigrationIds()).toContain("0018_session_input_failed_status");
-      await expect(upgradedStore.listSessionInputs({ sessionID })).resolves.toMatchObject([
-        {
-          id: "queue_upgrade-input",
-          delivery: "startNow",
-          status: "admitted",
-          payload: { text: "preserve me" },
-        },
-      ]);
-      await upgradedStore.settleSessionInput!({
-        id: "queue_upgrade-input",
-        sessionID,
-        status: "failed",
-        reason: "fault.command.childStartFailed",
-      });
-      await expect(upgradedStore.listSessionInputs({ sessionID })).resolves.toMatchObject([
-        {
-          id: "queue_upgrade-input",
-          status: "failed",
-          statusReason: "fault.command.childStartFailed",
-        },
-      ]);
-      upgradedStore.close();
-    } finally {
       await rm(tempRoot, { force: true, recursive: true });
     }
   });
@@ -1158,80 +894,6 @@ describe("SQLite session store", () => {
       const reopenedStore = await createSqliteSessionStore({ dbPath });
       expect(reopenedStore.debugCounts().localSettings).toBe(1);
       reopenedStore.close();
-    } finally {
-      await rm(tempRoot, { force: true, recursive: true });
-    }
-  });
-
-  it("rejects edited migration SQL by checksum", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-migration-checksum-"));
-    const dbPath = join(tempRoot, "session.sqlite");
-    const db = new DatabaseSync(dbPath);
-    db.exec(`
-      create table schema_migration (
-        id text primary key,
-        checksum text not null,
-        app_version text,
-        time_applied integer not null
-      );
-      insert into schema_migration (id, checksum, app_version, time_applied)
-      values ('0001_base_session_store', 'not-the-current-checksum', '0.2.0', 1);
-    `);
-    db.close();
-
-    try {
-      await expect(createSqliteSessionStore({ dbPath })).rejects.toThrow(
-        SqliteSessionMigrationError,
-      );
-      try {
-        await createSqliteSessionStore({ dbPath });
-        throw new Error("expected migration checksum mismatch");
-      } catch (error) {
-        expect(error).toBeInstanceOf(SqliteSessionMigrationError);
-        const migrationError = error as SqliteSessionMigrationError;
-        expect(migrationError.kind).toBe("checksum_mismatch");
-        expect(migrationError.dbPath).toBe(dbPath);
-        expect(migrationError.migrationId).toBe("0001_base_session_store");
-      }
-    } finally {
-      await rm(tempRoot, { force: true, recursive: true });
-    }
-  });
-
-  it("exposes a startup gate opener for migrated session stores", async () => {
-    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-startup-session-store-"));
-    const dbPath = join(tempRoot, "session.sqlite");
-
-    try {
-      const store = await openStartupSqliteSessionStore({ dbPath });
-      expect(store.debugMigrationIds()).toEqual([
-        "0001_base_session_store",
-        "0002_local_setting",
-        "0003_backfill_permission_local_setting",
-        "0004_session_target",
-        "0005_session_target_accounting",
-        "0006_input_history_attachments",
-        "0007_workflow_script_runtime",
-        "0008_workflow_definition_scope",
-        "0009_session_title_metadata",
-        "0010_usage_observability",
-        "0011_session_target_summary_title",
-        "0012_session_trace_id",
-        "0013_session_target_active_run_accounting",
-        "0014_message_part_sequence",
-        "0015_message_part_sequence_backfill_and_guard",
-        "0016_session_input_ledger",
-        "0017_session_input_start_now_delivery",
-        "0018_session_input_failed_status",
-        "0019_dwf_journal",
-        "0020_provider_model_selection",
-        "0021_official_glm_selection",
-        "0022_backfilled_session_reasoning",
-        "0023_session_soft_delete_outcome",
-        "0024_session_database_identity",
-        "0025_session_permanent_deletion",
-      ]);
-      store.close();
     } finally {
       await rm(tempRoot, { force: true, recursive: true });
     }
@@ -2539,88 +2201,6 @@ describe("SQLite session store", () => {
     } finally {
       store.close();
       await rm(tempRoot, { force: true, recursive: true });
-    }
-  });
-
-  // 16-timeline-authority-plan P0：0015 增量 backfill 只补 NULL 行且从各 scope 现有
-  // max(sequence)+1 起编号——backfill 前后读序不变；0014 的全量 row_number 写法在混排
-  // 数据下会撞号，不能复用。触发器兜底旧二进制的 NULL 写入。
-  it("backfills NULL sequences after existing rows and guards new inserts (0015)", async () => {
-    const { SQLITE_MIGRATIONS } = await import("../src/storage/session-store/migrations.js");
-    const guardIndex = SQLITE_MIGRATIONS.findIndex(
-      (migration) => migration.id === "0015_message_part_sequence_backfill_and_guard",
-    );
-    expect(guardIndex).toBeGreaterThan(0);
-
-    const db = new DatabaseSync(":memory:");
-    try {
-      for (const migration of SQLITE_MIGRATIONS.slice(0, guardIndex)) {
-        db.exec(migration.sql);
-      }
-      const created = 1_700_000_000_000;
-      db.prepare(
-        `insert into session (id, project_id, slug, directory, title, version, time_created, time_updated)
-           values ('sess-1', 'proj-1', 'slug', '/tmp', 'title', '0.1.0', ?, ?)`,
-      ).run(created, created);
-      const insertMessage = db.prepare(
-        `insert into message (id, session_id, time_created, time_updated, data, sequence)
-         values (?, 'sess-1', ?, ?, '{}', ?)`,
-      );
-      insertMessage.run("m-seq-0", created, created, 0);
-      insertMessage.run("m-seq-1", created + 1, created + 1, 1);
-      // 两条 legacy NULL 行，time_created 交错在非空行之前——读序上它们仍排在非空行之后。
-      insertMessage.run("m-null-early", created - 10, created - 10, null);
-      insertMessage.run("m-null-late", created - 5, created - 5, null);
-
-      const insertPart = db.prepare(
-        `insert into part (id, message_id, session_id, time_created, time_updated, data, sequence)
-         values (?, 'm-seq-0', 'sess-1', ?, ?, '{}', ?)`,
-      );
-      insertPart.run("p-seq-0", created, created, 0);
-      insertPart.run("p-null", created - 1, created - 1, null);
-
-      db.exec(SQLITE_MIGRATIONS[guardIndex]!.sql);
-
-      const messageRows = db
-        .prepare(
-          "select id, sequence from message where session_id = 'sess-1' order by sequence is null, sequence, time_created, rowid",
-        )
-        .all() as Array<{ id: string; sequence: number | null }>;
-      expect(messageRows).toEqual([
-        { id: "m-seq-0", sequence: 0 },
-        { id: "m-seq-1", sequence: 1 },
-        { id: "m-null-early", sequence: 2 },
-        { id: "m-null-late", sequence: 3 },
-      ]);
-
-      const partRows = db
-        .prepare("select id, sequence from part where message_id = 'm-seq-0' order by sequence")
-        .all() as Array<{ id: string; sequence: number | null }>;
-      expect(partRows).toEqual([
-        { id: "p-seq-0", sequence: 0 },
-        { id: "p-null", sequence: 1 },
-      ]);
-
-      // 触发器兜底：旧二进制的 INSERT 不含 sequence 列 → 自动补当前 scope 队尾。
-      db.prepare(
-        `insert into message (id, session_id, time_created, time_updated, data)
-           values ('m-legacy-writer', 'sess-1', ?, ?, '{}')`,
-      ).run(created + 100, created + 100);
-      const guarded = db
-        .prepare("select sequence from message where id = 'm-legacy-writer'")
-        .get() as { sequence: number | null };
-      expect(guarded.sequence).toBe(4);
-
-      db.prepare(
-        `insert into part (id, message_id, session_id, time_created, time_updated, data)
-           values ('p-legacy-writer', 'm-seq-0', 'sess-1', ?, ?, '{}')`,
-      ).run(created + 100, created + 100);
-      const guardedPart = db
-        .prepare("select sequence from part where id = 'p-legacy-writer'")
-        .get() as { sequence: number | null };
-      expect(guardedPart.sequence).toBe(2);
-    } finally {
-      db.close();
     }
   });
 

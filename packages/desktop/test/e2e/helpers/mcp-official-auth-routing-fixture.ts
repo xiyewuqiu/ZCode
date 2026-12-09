@@ -2,7 +2,6 @@ import { once } from "node:events";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
-import { prepareWebRemoteControlSessionEventsFixture } from "#e2e/helpers/web-remote-control-session-events-fixture";
 
 export const OFFICIAL_AUTH_ROUTING_PLUGIN = "e2e-official-auth";
 export const OFFICIAL_AUTH_ROUTING_SERVER = `plugin:${OFFICIAL_AUTH_ROUTING_PLUGIN}:identity`;
@@ -16,10 +15,6 @@ export async function prepareOfficialMcpAuthRoutingFixture(options: {
 }): Promise<(() => Promise<void>) | null> {
   if (!options.specs.some((spec) => spec.endsWith("mcp-official-auth-routing.test.ts")))
     return null;
-  const stopRemote = await prepareWebRemoteControlSessionEventsFixture({
-    ...options,
-    webUrl: "http://127.0.0.1:0/remote/v4",
-  });
   const requests: Array<{ method: string; authenticated: boolean }> = [];
   const server = createServer(async (request, response) => {
     response.setHeader("content-type", "application/json");
@@ -82,7 +77,6 @@ export async function prepareOfficialMcpAuthRoutingFixture(options: {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
-    await stopRemote();
   };
   try {
     server.listen(0, "127.0.0.1");

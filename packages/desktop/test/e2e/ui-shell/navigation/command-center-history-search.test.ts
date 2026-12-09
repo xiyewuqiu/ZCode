@@ -62,12 +62,12 @@ describe("Command Center Host 历史搜索", () => {
           });
         }
         // node:sqlite 只提供同步接口；夹具在 Host 退出后写入，避免与迁移/索引写入竞争。
-        const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"));
+        const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"));
         try {
           const stamp = Date.now() - 36 * 24 * 60 * 60 * 1000;
           db.prepare(`UPDATE tasks SET host_id='local', root_path=workspace_path,
             project_id=NULL, cli_title=title, cli_title_source='custom', cli_created_at=?,
-            cli_updated_at=?, created_at=?, updated_at=?, cli_deleted=0, handoff_pending=8
+            cli_updated_at=?, created_at=?, updated_at=?, cli_deleted=0, ownership_decided=1
             WHERE task_id LIKE 'session_e2e_history_%'`).run(stamp, stamp, stamp, stamp);
           db.exec(`UPDATE tasks SET pinned=1 WHERE task_id='session_e2e_history_pinned';
             UPDATE tasks SET archived=1 WHERE task_id='session_e2e_history_archived';
@@ -126,7 +126,7 @@ describe("Command Center Host 历史搜索", () => {
     await openSearch();
     await searchAndExpect(marker, visibleCases);
     await browser.keys("Escape");
-    const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"), { readOnly: true });
+    const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"), { readOnly: true });
     try {
       expect(
         db.prepare("SELECT archived FROM tasks WHERE task_id='session_e2e_history_archived'").get(),

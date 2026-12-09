@@ -30,7 +30,7 @@ const recent = fixtures[4].id;
 const item = (id: string) => $(`[data-testid="task-item-${id}"]`);
 const header = () => $('[data-testid="workspace-header"]');
 function facts(id: string) {
-  const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"), { readOnly: true });
+  const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"), { readOnly: true });
   try {
     return db
       .prepare("SELECT archived,pinned,unread_at,cli_title FROM tasks WHERE task_id=?")
@@ -72,8 +72,8 @@ describe("当前任务元数据与自动归档", () => {
     )
       throw new Error("isolated active-task HOME required");
     await waitForWorkspaceApp(DEFAULT_WORKSPACE, 45_000);
-    const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"));
-    const cli = new DatabaseSync(join(home, ".zcode/cli/db/db.sqlite"));
+    const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"));
+    const cli = new DatabaseSync(join(home, ".zcode/cli/db/sessions.sqlite"));
     try {
       const projectId = db
         .prepare("SELECT project_id FROM project_roots WHERE root_path=? LIMIT 1")
@@ -259,7 +259,7 @@ describe("当前任务元数据与自动归档", () => {
     await confirm.click();
     await target.waitForExist({ reverse: true, timeout: 30_000 });
     expect(facts(oldUnread)).toBeUndefined();
-    const cli = new DatabaseSync(join(home, ".zcode/cli/db/db.sqlite"), { readOnly: true });
+    const cli = new DatabaseSync(join(home, ".zcode/cli/db/sessions.sqlite"), { readOnly: true });
     try {
       expect(cli.prepare("SELECT id FROM session WHERE id=?").get(oldUnread)).toBeUndefined();
     } finally {
@@ -309,7 +309,7 @@ async function readSettings() {
 }
 /** 把夹具任务恢复成“超期、未置顶、未归档”，作为下一轮扫描必定归档的哨兵。 */
 function setSentinel(id: string) {
-  const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"));
+  const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"));
   try {
     db.prepare("UPDATE tasks SET pinned=0,archived=0 WHERE task_id=?").run(id);
   } finally {

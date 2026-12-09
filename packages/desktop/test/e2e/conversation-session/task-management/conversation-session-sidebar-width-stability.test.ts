@@ -17,7 +17,7 @@ async function seedTaskRows() {
     throw new Error("隔离 HOME required");
   const root = join(home, "E2E_SIDEBAR_WIDTH_ROOT");
   await mkdir(root, { recursive: true });
-  const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"));
+  const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"));
   try {
     const now = Date.now();
     db.exec("BEGIN IMMEDIATE");
@@ -28,8 +28,8 @@ async function seedTaskRows() {
       "INSERT INTO project_roots(project_id,root_path,position,is_primary) VALUES(?,?,0,1)",
     ).run(projectId, root);
     const insert =
-      db.prepare(`INSERT INTO tasks(workspace_key,workspace_path,task_id,title,created_at,updated_at,provider,host_id,root_path,project_id,cli_title,cli_title_source,cli_created_at,cli_updated_at,cli_last_outcome,cli_deleted,handoff_pending)
-      VALUES(?,?,?,?,?,?,'glm','local',?,?,?,'custom',?,?,'completed',0,8)`);
+      db.prepare(`INSERT INTO tasks(workspace_key,workspace_path,task_id,title,created_at,updated_at,provider,host_id,root_path,project_id,cli_title,cli_title_source,cli_created_at,cli_updated_at,cli_last_outcome,cli_deleted,ownership_decided)
+      VALUES(?,?,?,?,?,?,'glm','local',?,?,?,'custom',?,?,'completed',0,1)`);
     for (const group of [projectId, null]) {
       for (let index = 0; index < 25; index++) {
         const id = `E2E_WIDTH_${group ?? "TASKS"}_${index}`;

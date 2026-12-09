@@ -105,7 +105,7 @@ describe("SAT31 升级前的 Agent part 冷加载", () => {
 
 /** 父会话里每个 Agent 调用的 child session（当前版本写在 part.metadata 上）。 */
 function readAgentChildren(parentId: string): Record<string, string> {
-  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "db.sqlite"), {
+  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {
@@ -140,7 +140,7 @@ function readAgentChildren(parentId: string): Record<string, string> {
  */
 function stripStructuredAgentFacts(parentId: string): string[] {
   // node:sqlite 只有同步 API；只在 Electron 进程树退出后、新进程启动前的离线窗口里改写。
-  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "db.sqlite"));
+  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "sessions.sqlite"));
   const stripped: string[] = [];
   try {
     db.exec("BEGIN IMMEDIATE");

@@ -648,7 +648,7 @@ async function removeAppDataWithRetry() {
           throw error;
         } else {
           // Bugfix: after hook 的 app 数据清理只负责收尾；Windows 可能短时间保留
-          // tasks-index.sqlite 句柄，下一轮 beforeSession 会先杀进程再强制重置 .e2e-home。
+          // tasks.sqlite 句柄，下一轮 beforeSession 会先杀进程再强制重置 .e2e-home。
           process.stderr.write(
             `[desktop-e2e-cleanup] clearAppData skipped locked app data cleanup: ${formatErrorMessage(error)}\n`,
           );
@@ -656,7 +656,7 @@ async function removeAppDataWithRetry() {
         }
       }
       // 修复原因：Windows 上 host/service 进程可能在 Electron 主进程退出后仍短暂持有
-      // tasks-index.sqlite 的 WAL/SHM 句柄；删除前先清掉遗留 E2E 进程，避免 after hook
+      // tasks.sqlite 的 WAL/SHM 句柄；删除前先清掉遗留 E2E 进程，避免 after hook
       // 因清理失败把业务 case 误报为失败。
       await cleanupLeftoverE2EProcesses();
       await browser.pause(REMOVE_APP_DATA_RETRY_DELAYS_MS[attempt]);

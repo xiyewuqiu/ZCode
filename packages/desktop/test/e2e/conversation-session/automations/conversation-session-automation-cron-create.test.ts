@@ -304,7 +304,7 @@ async function waitForAutomationRecordByTitle(title: string): Promise<Automation
 function readAutomationRecordByTitle(title: string): AutomationRecord | null {
   // Node 内置 SQLite 当前只提供同步 DatabaseSync；E2E 每次仅做一行只读查询并立即关闭。
   const database = new DatabaseSync(
-    join(getE2EAppDataPaths().storageRoot, "v2", "tasks-index.sqlite"),
+    join(getE2EAppDataPaths().storageRoot, "v2", "tasks.sqlite"),
     { readOnly: true },
   );
   try {

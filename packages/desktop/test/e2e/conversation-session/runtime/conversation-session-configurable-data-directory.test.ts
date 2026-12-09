@@ -55,10 +55,10 @@ const PROJECT_CANARY_CONTENT = "CDD01_PROJECT_DATA_CANARY\n";
 const paths = getE2EAppDataPaths();
 const customDataBaseDir = join(paths.homeDir, "cdd01-custom-data-root");
 const customAppDataDir = join(customDataBaseDir, ".zcode", "v2");
-const oldTasksIndex = join(paths.appDataDir, "tasks-index.sqlite");
-const customTasksIndex = join(customAppDataDir, "tasks-index.sqlite");
+const oldTasksIndex = join(paths.appDataDir, "tasks.sqlite");
+const customTasksIndex = join(customAppDataDir, "tasks.sqlite");
 const bootstrapSettingsFile = join(paths.appDataDir, "setting.json");
-const cliDatabase = join(paths.homeDir, ".zcode", "cli", "db", "db.sqlite");
+const cliDatabase = join(paths.homeDir, ".zcode", "cli", "db", "sessions.sqlite");
 const customCliRoot = join(customDataBaseDir, ".zcode", "cli");
 const projectCanary = join(paths.workspace, ".zcode", "e2e-cdd01-project-canary.txt");
 
@@ -204,7 +204,7 @@ describe("CDD06：迁移前校验目标任务库且不覆盖、不重复复制",
       expect(await waitForDataBaseDirResult()).toBe("error");
       expect(await readBootstrapDataBaseDir()).toBeNull();
       expect((await readdir(targetAppDataDir)).sort()).toEqual(
-        [APP_CANARY_NAME, ...original.map(([suffix]) => `tasks-index.sqlite${suffix}`)].sort(),
+        [APP_CANARY_NAME, ...original.map(([suffix]) => `tasks.sqlite${suffix}`)].sort(),
       );
       for (const [suffix, bytes] of original) {
         expect(await readFile(`${targetDatabase}${suffix}`)).toEqual(bytes);
@@ -228,7 +228,7 @@ describe("CDD06：迁移前校验目标任务库且不覆盖、不重复复制",
       expect(readTaskUpdatedAt(targetDatabase, "cdd07-written-during-dialog")).toBe(1);
       expect(await readFile(unrelated, "utf8")).toBe("target-only");
       const archivedMain = (await readdir(targetAppDataDir, { recursive: true })).filter(
-        (path) => path !== "tasks-index.sqlite" && path.endsWith("tasks-index.sqlite"),
+        (path) => path !== "tasks.sqlite" && path.endsWith("tasks.sqlite"),
       );
       expect(archivedMain).toHaveLength(1);
       for (const [suffix, bytes] of original) {
@@ -264,7 +264,7 @@ describe("CDD06：迁移前校验目标任务库且不覆盖、不重复复制",
       expect(await waitForDataBaseDirResult()).toBe("error");
       expect(await readBootstrapDataBaseDir()).toBeNull();
       expect(await readFile(targetDatabase)).toEqual(replacement);
-      expect(await readdir(targetAppDataDir)).toEqual(["tasks-index.sqlite"]);
+      expect(await readdir(targetAppDataDir)).toEqual(["tasks.sqlite"]);
     } finally {
       await finishDataBaseDirRecoveryDialog(false);
     }
@@ -295,7 +295,7 @@ describe("CDD06：迁移前校验目标任务库且不覆盖、不重复复制",
       expect((await stat(`${oldTasksIndex}-wal`)).size).toBeGreaterThan(32);
       const targetBytes = await readFile(targetDatabase);
       const sourceSqliteFiles = await listSqliteMainFiles(paths.appDataDir);
-      expect(sourceSqliteFiles).toContain("tasks-index.sqlite");
+      expect(sourceSqliteFiles).toContain("tasks.sqlite");
 
       await openGeneralSettings();
       expect(await readDataBaseDirInput()).toBe(paths.homeDir);
@@ -607,7 +607,7 @@ async function createMigrationTarget(prefix: string) {
   return {
     targetRoot,
     targetAppDataDir,
-    targetDatabase: join(targetAppDataDir, "tasks-index.sqlite"),
+    targetDatabase: join(targetAppDataDir, "tasks.sqlite"),
   };
 }
 

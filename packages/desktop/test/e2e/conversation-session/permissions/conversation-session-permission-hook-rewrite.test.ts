@@ -217,7 +217,7 @@ describe("PermissionRequest Hook 改写后的确认替换", () => {
 });
 
 function withDatabase<T>(action: (db: DatabaseSync) => T): T {
-  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"));
+  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"));
   try {
     return action(db);
   } finally {

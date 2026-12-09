@@ -170,7 +170,7 @@ describe("generic empty completion retry E2E", () => {
 function readRecoveryUsage(sessionId: string) {
   // Node 内置 SQLite 仅提供同步接口；测试只读当前 turn 的少量记录并立即关闭。
   const database = new DatabaseSync(
-    join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+    join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
     { readOnly: true },
   );
   try {

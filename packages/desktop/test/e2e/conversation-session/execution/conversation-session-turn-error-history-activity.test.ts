@@ -139,7 +139,7 @@ async function waitForAdmittedQueueInput(sessionId: string) {
 
 function readQueueInputStatus(sessionId: string): string | null {
   const { storageRoot } = getE2EAppDataPaths();
-  const database = new DatabaseSync(join(storageRoot, "cli", "db", "db.sqlite"), {
+  const database = new DatabaseSync(join(storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {
@@ -161,7 +161,7 @@ function readQueueInputStatus(sessionId: string): string | null {
 function agePersistedTask(sessionId: string) {
   const historicalAt = Date.now() - HISTORICAL_AGE_MS;
   const { storageRoot } = getE2EAppDataPaths();
-  const sessionDatabase = new DatabaseSync(join(storageRoot, "cli", "db", "db.sqlite"));
+  const sessionDatabase = new DatabaseSync(join(storageRoot, "cli", "db", "sessions.sqlite"));
   try {
     sessionDatabase
       .prepare("update session set time_updated = ? where id = ?")
@@ -170,7 +170,7 @@ function agePersistedTask(sessionId: string) {
     sessionDatabase.close();
   }
 
-  const taskDatabase = new DatabaseSync(join(storageRoot, "v2", "tasks-index.sqlite"));
+  const taskDatabase = new DatabaseSync(join(storageRoot, "v2", "tasks.sqlite"));
   try {
     const row = taskDatabase
       .prepare("select meta_json from tasks where task_id = ?")

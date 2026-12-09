@@ -2,13 +2,12 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { commitPermissionFullAccess } from "../src/storage/session-store/repositories/permission-full-access.js";
 import type { SessionId } from "@zcode/contracts";
-import { SQLITE_MIGRATIONS } from "../src/storage/session-store/migrations.js";
+import { SESSION_DATABASE_SCHEMA } from "../src/storage/session-store/schema/index.js";
 
 function fixture(mode: "guarded" | "yolo" = "yolo") {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON");
-  for (const id of ["0001_base_session_store", "0016_session_input_ledger"])
-    db.exec(SQLITE_MIGRATIONS.find((migration) => migration.id === id)!.sql);
+  db.exec(SESSION_DATABASE_SCHEMA.sql);
   for (const id of ["s", "other"])
     db.prepare(
       "insert into session (id, project_id, slug, directory, title, version, time_created, time_updated) values (?, 'project', 'test', '/workspace', 'test', '1', 0, 0)",

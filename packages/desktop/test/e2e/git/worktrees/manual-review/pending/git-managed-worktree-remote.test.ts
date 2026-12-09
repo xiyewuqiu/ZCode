@@ -159,7 +159,7 @@ describe("受管 worktree 远程项目 manual-review E2E", () => {
 
   /** 远端 Core 的 tasks-index（任务事实属于远端设备）。 */
   function readRemoteTasks(): RemoteTaskRow[] {
-    const db = new DatabaseSync(join(serverHome, ".zcode", "v2", "tasks-index.sqlite"), {
+    const db = new DatabaseSync(join(serverHome, ".zcode", "v2", "tasks.sqlite"), {
       readOnly: true,
     });
     try {
@@ -174,7 +174,7 @@ describe("受管 worktree 远程项目 manual-review E2E", () => {
   }
 
   function readCliSessionDirectory(taskId: string): string | undefined {
-    const db = new DatabaseSync(join(serverHome, ".zcode", "cli", "db", "db.sqlite"), {
+    const db = new DatabaseSync(join(serverHome, ".zcode", "cli", "db", "sessions.sqlite"), {
       readOnly: true,
     });
     try {
@@ -304,7 +304,7 @@ describe("受管 worktree 远程项目 manual-review E2E", () => {
     });
 
     // 本机只登记设备入口；项目与任务的事实都在远端 Core。
-    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks-index.sqlite"));
+    const db = new DatabaseSync(join(testHome, ".zcode", "v2", "tasks.sqlite"));
     try {
       db.prepare("INSERT INTO hosts(host_id,kind,target_json,membership_id) VALUES(?,?,?,?)").run(
         ready.hostId,

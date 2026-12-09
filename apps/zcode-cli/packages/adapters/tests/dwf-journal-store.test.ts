@@ -1,8 +1,4 @@
-import {
-  applySqliteSchemaMigration,
-  ensureSqliteSchemaMigrationTable,
-} from "@zcode/shared/sqlite-migrations";
-import { SQLITE_MIGRATIONS } from "../src/storage/session-store/migrations.js";
+import { SESSION_DATABASE_SCHEMA, prepareSessionDatabase } from "../src/storage/session-store/schema/index.js";
 /**
  * SQLite 版 JournalStorePort（dwf_* 表）的测试。
  *
@@ -26,19 +22,15 @@ import type {
 import { runJournalStoreContract } from "@zcode/dynamic-workflow/testing";
 import type { DwfRunIntrospectionQueries, DwfRunSessionListItem } from "../src/storage/index.js";
 import { createDwfJournalStore, createSqliteSessionStore } from "../src/storage/index.js";
-import { runSqliteSessionMigrations } from "../src/storage/session-store/migration-runner.js";
 
 const openDatabases: DatabaseSync[] = [];
 
-/** 每次调用开一个全新的已迁移库；契约套件要求实现之间互不共享状态。 */
+/** 每次调用开一个全新的基线库；契约套件要求实现之间互不共享状态。 */
 function openJournalDb(dbPath = ":memory:"): { db: DatabaseSync; journal: JournalStorePort } {
   const db = new DatabaseSync(dbPath);
   openDatabases.push(db);
-  // Journal 同步工厂只装载冻结 schema；异步启动、备份与锁由迁移专用测试验证。
-  db.exec("BEGIN IMMEDIATE");
-  ensureSqliteSchemaMigrationTable(db);
-  for (const migration of SQLITE_MIGRATIONS) applySqliteSchemaMigration(db, migration);
-  db.exec("COMMIT");
+  // Journal 契约夹具使用完整的当前结构；启动准入由独立基线场景验证。
+  db.exec(SESSION_DATABASE_SCHEMA.sql);
   return { db, journal: createDwfJournalStore(db) };
 }
 
@@ -1120,7 +1112,7 @@ describe("SQLite dwf journal store — listRunsByParentSession", () => {
   it("枚举查询的 SQL 取 failure_json 而不取 result_json", async () => {
     const db = new DatabaseSync(":memory:");
     openDatabases.push(db);
-    await runSqliteSessionMigrations(db, ":memory:");
+    await prepareSessionDatabase(db, ":memory:");
     const prepared: string[] = [];
     // prepare 的旁路记录器：只为了看见这条查询真正发出的列清单。
     const recordingDb = new Proxy(db, {
@@ -2031,28 +2023,14 @@ it("reads complete lightweight workflow activity history beyond preview limits",
   ).toBe(settled.timeCreated);
 });
 
-it.each(["baseline", "upgrade"] as const)(
-  "%s 活动历史查询只检索本会话，升级不改数据且重复打开幂等",
-  async (mode) => {
+it(
+  "活动历史查询只检索本会话，保留无关会话数据",
+  async () => {
     const directory = await mkdtemp(join(tmpdir(), "dwf-parent-index-"));
     const dbPath = join(directory, "session.sqlite");
     const db = new DatabaseSync(dbPath);
-    const migrationId = "0026_dwf_run_parent_session_index";
     try {
-      if (mode === "baseline") {
-        db.exec(
-          await readFile(
-            new URL("../src/storage/session-store/schema.baseline.sql", import.meta.url),
-            "utf8",
-          ),
-        );
-      } else {
-        db.exec("BEGIN IMMEDIATE");
-        ensureSqliteSchemaMigrationTable(db);
-        for (const migration of SQLITE_MIGRATIONS.filter((item) => item.id < migrationId))
-          applySqliteSchemaMigration(db, migration);
-        db.exec("COMMIT");
-      }
+      db.exec(SESSION_DATABASE_SCHEMA.sql);
       const journal = createDwfJournalStore(db);
       const history = journal as JournalStorePort & {
         getActivityHistory(
@@ -2082,17 +2060,6 @@ it.each(["baseline", "upgrade"] as const)(
           db.prepare(`SELECT * FROM ${table} ORDER BY id`).all(),
         );
       const before = rows();
-      if (mode === "upgrade") {
-        await runSqliteSessionMigrations(db, dbPath);
-        expect(rows()).toEqual(before);
-        const record = db.prepare("SELECT * FROM schema_migration WHERE id=?").get(migrationId);
-        expect(record).toBeDefined();
-        await runSqliteSessionMigrations(db, dbPath);
-        expect(db.prepare("SELECT * FROM schema_migration WHERE id=?").get(migrationId)).toEqual(
-          record,
-        );
-        expect(rows()).toEqual(before);
-      }
       const prepare = vi.spyOn(db, "prepare");
       const actual = history.getActivityHistory(RUN.parentSessionId!);
       const queries = prepare.mock.calls.map(([sql]) => sql);

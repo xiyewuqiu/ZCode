@@ -21,7 +21,7 @@ const serverId = "e2e-virtual-url-server";
 const hostId = remoteHostIdFromWorkspaceIdentity(
   buildServerRemoteWorkspaceIdentity({ serverId, workspacePath: "/" }),
 )!;
-const { services, workspaceIdentityMapper, migrationFailedPathCount } =
+const { services, workspaceIdentityMapper } =
   await createServerHostServices({
     sourceServerId: serverId,
     providerProvisioningTargetEnabled: true,
@@ -78,7 +78,6 @@ const server = await createCoreHttpServer(services, {
   port: 0,
   serverId,
   workspaceIdentityMapper,
-  migrationFailedPathCount,
 });
 process.stdout.write(
   `E2E_VP_SERVER_READY ${JSON.stringify({ port: server.port, serverId, hostId, projectId: project.id })}\n`,

@@ -126,7 +126,7 @@ describe("定时任务立即运行：会话归属不符提示 E2E", () => {
 });
 
 function tasksDatabasePath(): string {
-  return join(homedir(), ".zcode", "v2", "tasks-index.sqlite");
+  return join(homedir(), ".zcode", "v2", "tasks.sqlite");
 }
 
 function bindAutomationToForeignHostTask(title: string, taskId: string): void {

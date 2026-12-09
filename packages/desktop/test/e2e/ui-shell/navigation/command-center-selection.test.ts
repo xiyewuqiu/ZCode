@@ -39,15 +39,15 @@ describe("Command Center 重名任务选中", () => {
     }
     // 纯列表 fixture：在隔离索引准备重名任务，不恢复合成会话或发送模型请求。
     // node:sqlite 仅提供同步接口，短事务结束后立即关闭连接。
-    const db = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"));
+    const db = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"));
     try {
       const now = Date.now();
       const insert = db.prepare(`
         INSERT INTO tasks (
           workspace_key, workspace_path, task_id, title, created_at, updated_at, provider,
           host_id, root_path, cli_title, cli_title_source, cli_created_at,
-          cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, meta_json
-        ) VALUES (?, ?, ?, ?, ?, ?, 'glm', 'local', ?, ?, 'custom', ?, ?, 'completed', 0, 8, ?)
+          cli_updated_at, cli_last_outcome, cli_deleted, ownership_decided, meta_json
+        ) VALUES (?, ?, ?, ?, ?, ?, 'glm', 'local', ?, ?, 'custom', ?, ?, 'completed', 0, 1, ?)
       `);
       db.exec("BEGIN IMMEDIATE");
       for (let index = 0; index < 4; index++) {

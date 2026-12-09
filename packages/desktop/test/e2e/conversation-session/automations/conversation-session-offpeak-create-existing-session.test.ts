@@ -232,7 +232,7 @@ interface OffPeakRecord {
 
 function readPersistedSessionSelection(sessionId: string): ModelSelection {
   const database = new DatabaseSync(
-    join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+    join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
     { readOnly: true },
   );
   try {
@@ -263,7 +263,7 @@ async function waitForOffPeakRecordByTitle(title: string): Promise<OffPeakRecord
 
 function readOffPeakRecordByTitle(title: string): OffPeakRecord | null {
   const database = new DatabaseSync(
-    join(getE2EAppDataPaths().storageRoot, "v2", "tasks-index.sqlite"),
+    join(getE2EAppDataPaths().storageRoot, "v2", "tasks.sqlite"),
     { readOnly: true },
   );
   try {

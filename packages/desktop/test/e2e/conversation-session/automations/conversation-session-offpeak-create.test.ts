@@ -229,7 +229,7 @@ interface OffPeakRecord {
 
 function readTaskTitleById(taskId: string): string | null {
   const database = new DatabaseSync(
-    join(getE2EAppDataPaths().storageRoot, "v2", "tasks-index.sqlite"),
+    join(getE2EAppDataPaths().storageRoot, "v2", "tasks.sqlite"),
     { readOnly: true },
   );
   try {
@@ -258,7 +258,7 @@ async function waitForOffPeakRecordByTitle(title: string): Promise<OffPeakRecord
 function readOffPeakRecordByTitle(title: string): OffPeakRecord | null {
   // off_peak_tasks 与 tasks 同库；E2E 每次只做一行只读查询并立即关闭。
   const database = new DatabaseSync(
-    join(getE2EAppDataPaths().storageRoot, "v2", "tasks-index.sqlite"),
+    join(getE2EAppDataPaths().storageRoot, "v2", "tasks.sqlite"),
     { readOnly: true },
   );
   try {

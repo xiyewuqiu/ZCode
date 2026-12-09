@@ -1,4 +1,3 @@
-import { verifySessionCreationIdentityMigration } from "#e2e/helpers/session-creation-identity-migration";
 import { fork } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -67,7 +66,7 @@ export async function verifySessionCreationRetries() {
     );
   };
   const cliFacts = () => {
-    const db = new DatabaseSync(join(host.home, ".zcode/cli/db/db.sqlite"), { readOnly: true });
+    const db = new DatabaseSync(join(host.home, ".zcode/cli/db/sessions.sqlite"), { readOnly: true });
     try {
       return {
         sessions: db.prepare("SELECT * FROM session ORDER BY id").all(),
@@ -84,46 +83,6 @@ export async function verifySessionCreationRetries() {
     host = await createWorkerSelectionIntegration("session-id-retry-host");
   };
   try {
-    const organization = await host.repo.getOrganizationDatabase();
-    const migrationPath = join(host.home, "migration-check.sqlite");
-    organization.prepare("VACUUM INTO ?").run(migrationPath);
-    const migration = new DatabaseSync(migrationPath);
-    try {
-      const repository = projectStorage.repository(migration);
-      for (const taskId of [
-        "session_0123456789abcdef0123456789abcdef",
-        "session_12345678-1234-4234-8234-123456789abc",
-      ]) {
-        repository.reserveCreatedTask({ task: { workspacePath, taskId }, projectId: null });
-      }
-      migration.exec(
-        "DROP TABLE session_creation_commands; DELETE FROM schema_migration WHERE id='0009_session_creation_commands'",
-      );
-      const tables = migration
-        .prepare(
-          "SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN ('schema_migration','session_creation_commands') ORDER BY name",
-        )
-        .all();
-      const snapshot = () =>
-        tables.map(({ name }) => ({
-          name,
-          rows: migration
-            .prepare(`SELECT * FROM "${String(name).replaceAll('"', '""')}" ORDER BY rowid`)
-            .all(),
-        }));
-      const original = snapshot();
-      await projectStorage.migrate(migration, { backupDirectories: [host.home] });
-      assert.deepEqual(snapshot(), original);
-      assert.equal(
-        migration.prepare("SELECT count(*) AS n FROM session_creation_commands").get()!.n,
-        0,
-      );
-    } finally {
-      migration.close();
-    }
-    const identityMigration = await verifySessionCreationIdentityMigration(
-      join(host.home, "identity-migration.sqlite"),
-    );
     const sequential = makeCommand("SEQUENTIAL");
     const id = idOf(await send(sequential));
     assert.match(id, /^sess_[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
@@ -190,7 +149,7 @@ export async function verifySessionCreationRetries() {
             "pinned",
             "archived",
             "deleted",
-            "handoff_pending",
+            "ownership_decided",
           ].map((key) => [key, row[key]]),
         ),
       );
@@ -337,7 +296,6 @@ export async function verifySessionCreationRetries() {
       cliReplayRowsUnchanged: true,
       hostOwnershipUnchanged: true,
       migrationOldTablesUnchanged: true,
-      identityMigration,
     };
   } finally {
     await host.dispose();

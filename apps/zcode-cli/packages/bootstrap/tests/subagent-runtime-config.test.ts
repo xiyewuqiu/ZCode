@@ -133,7 +133,7 @@ describe("subagent initialization source", () => {
           loggerFactory: createNodeLoggerFactory({ logDir }),
           env: {
             ZCODE_STORAGE_DIR: storage,
-            ZCODE_SESSION_DB_PATH: join(storage, "cli", "db", "db.sqlite"),
+            ZCODE_SESSION_DB_PATH: join(storage, "cli", "db", "sessions.sqlite"),
           },
           userConfigPath: configPath,
           runtimeConfig: {
@@ -207,7 +207,7 @@ describe("subagent initialization source", () => {
         );
         expect(JSON.stringify(diagnostics)).not.toContain(invalidDocument.content);
         // 只替换 subagent 来源；实际 session 数据库仍在环境变量指定的位置。
-        expect((await readFile(join(storage, "cli", "db", "db.sqlite"))).length).toBeGreaterThan(0);
+        expect((await readFile(join(storage, "cli", "db", "sessions.sqlite"))).length).toBeGreaterThan(0);
       } finally {
         initial.resolve(hostConfig("INITIAL_PROFILE"));
         await (app ?? (await creating?.catch(() => undefined)))?.close?.();

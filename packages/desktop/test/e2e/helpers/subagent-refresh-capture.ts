@@ -49,7 +49,7 @@ export function assertSubagentProfile(
 }
 /** 只读生产数据库；排序由原场景保留，不能靠测试 helper 改写 session。 */
 export function readSubagentRows(sql: string, sessionId: string) {
-  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"), {
+  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {

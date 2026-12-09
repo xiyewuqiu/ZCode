@@ -222,7 +222,7 @@ describe("Guarded dangerous command once approval", () => {
 });
 
 async function readProjectRules(): Promise<string> {
-  const path = join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite");
+  const path = join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite");
   if (!(await exists(path))) return "[]";
   const database = new DatabaseSync(path, { readOnly: true });
   try {

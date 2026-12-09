@@ -78,7 +78,7 @@ describe("BOT-E2E-GR-02/04 real Host CLI group queue", () => {
     expect(workspacePath).toBeTruthy();
     // V4 不再写旧 renderer activeInputId；从真实 CLI 输入账本按持久消息关联读取命令身份。
     const inputDatabase = new DatabaseSync(
-      join(resolveE2EStorageRoot(), "cli", "db", "db.sqlite"),
+      join(resolveE2EStorageRoot(), "cli", "db", "sessions.sqlite"),
       { readOnly: true },
     );
     let sourceCommandId: string;
@@ -250,7 +250,7 @@ describe("BOT-E2E-GR-02/04 real Host CLI group queue", () => {
       );
     const readPermissions = (sessionId?: string) => {
       // Node SQLite 只提供同步查询；只读隔离 E2E 数据库的一行并立即关闭。
-      const database = new DatabaseSync(join(resolveE2EStorageRoot(), "cli", "db", "db.sqlite"), {
+      const database = new DatabaseSync(join(resolveE2EStorageRoot(), "cli", "db", "sessions.sqlite"), {
         readOnly: true,
       });
       try {

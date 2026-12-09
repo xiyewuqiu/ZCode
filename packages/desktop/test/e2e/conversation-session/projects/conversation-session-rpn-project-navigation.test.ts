@@ -164,7 +164,7 @@ describe(`${CASE_MARKER}: 项目平铺与远程无项目入口停用`, () => {
         );
         // 项目入口权威已迁到 SQLite；仅写旧 tab/history 不会创建 membership。
         // node:sqlite 仅提供同步连接，此时旧 App 已退出，不与 Host 并发写库。
-        const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks-index.sqlite"));
+        const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks.sqlite"));
         try {
           const projects = createRemoteProjectService({ database: async () => db });
           for (const [index, profile] of profiles.entries()) {

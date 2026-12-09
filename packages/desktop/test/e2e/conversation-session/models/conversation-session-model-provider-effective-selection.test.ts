@@ -294,7 +294,7 @@ describe("SR87 当前有效选择与原意图", () => {
     await restartIntoWorkspace({
       afterElectronProcessExit: async () => {
         // 只改本 case 的旧存储前置，不能通过设置页保存提前执行迁移或对应账号。
-        const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks-index.sqlite"));
+        const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks.sqlite"));
         try {
           const changed = db
             .prepare(
@@ -346,7 +346,7 @@ describe("SR87 当前有效选择与原意图", () => {
       model: E2E_PLAN_NON_DEFAULT_MODEL,
       output_config: { effort: "high" },
     });
-    const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks-index.sqlite"), {
+    const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks.sqlite"), {
       readOnly: true,
     });
     try {
@@ -369,7 +369,7 @@ function readAutomationSelections(title: string): {
   original?: ModelSelection;
   run?: ModelSelection;
 } {
-  const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks-index.sqlite"), {
+  const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks.sqlite"), {
     readOnly: true,
   });
   try {

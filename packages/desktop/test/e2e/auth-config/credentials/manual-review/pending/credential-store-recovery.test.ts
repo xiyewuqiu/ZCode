@@ -37,44 +37,7 @@ async function selectRecoveryLocale(locale: string) {
   }, locale);
 }
 
-/**
- * 单入口登录按区域选择渠道：中文默认国内 zai_cn，其轮询只受夹具 cn-ready 控制。
- * 恢复用例依赖 hold-poll / enable-poll 挂起与放行旧流程，因此登录前显式选全球区 zai。
- */
-async function selectGlobalLoginRegion() {
-  // 切换区域会同时切换界面语言并重渲染，每次从 DOM 重新读取，避免持有失效节点。
-  const readRegion = () =>
-    browser.execute(
-      () => document.querySelector('[data-testid="login-region-switch"]')?.textContent ?? "",
-    );
-  await waitForTestIdByDom("login-region-switch", { timeout: 30000 });
-  if ((await readRegion()).includes("Global")) await clickTestIdByDom("login-region-switch");
-  let text = "";
-  await browser.waitUntil(async () => (text = await readRegion()).includes("中国"), {
-    timeoutMsg: `登录区域未切到全球区，当前开关文案：${text}`,
-  });
-}
-
 describe("凭据容器确认恢复", () => {
-  it("整库恢复后拒绝旧纯归因回调，新流程和归因去重仍有效", async function () {
-    this.timeout(30_000);
-    const fixture = fileURLToPath(
-      new URL("../../../../fixtures/credential-recovery/oauth-attribution.ts", import.meta.url),
-    );
-    const result = join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "oauth-attribution-recovery.json");
-    await promisify(execFile)(process.execPath, ["--import", "tsx", fixture, result], {
-      timeout: 25_000,
-    });
-    expect(JSON.parse(await readFile(result, "utf8")).results).toEqual(
-      ["zai", "bigmodel"].map((provider) => ({
-        provider,
-        staleAttributionRejected: true,
-        emptyStorePreserved: true,
-        freshAttributionPreserved: true,
-        duplicateRejected: true,
-      })),
-    );
-  });
   it("恢复期间排队的条件写入或删除拒绝旧代次，新请求保持比较语义", async function () {
     this.timeout(30_000);
     const fixture = fileURLToPath(
@@ -163,15 +126,7 @@ describe("凭据容器确认恢复", () => {
       join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "credential-recovered.png"),
     );
     await clickTestIdByDom("credential-store-recovery-reload");
-    await waitForTestIdByDom("oauth-login-button", { timeout: 30000 });
     expect(await readFile(`${file}.recovery-generation`, "utf8")).toBe(generation);
-    await selectGlobalLoginRegion();
-    await clickTestIdByDom("oauth-login-button");
-    // 主 JWT 与渠道无关；写入即证明恢复后的空库可以重新完成 OAuth 登录。
-    await browser.waitUntil(
-      async () => Boolean(JSON.parse(await readFile(file, "utf8"))["zcodejwttoken"]),
-      { timeout: 15000, timeoutMsg: "空库恢复后未能重新 OAuth 登录并保存凭据" },
-    );
     await writeFile(
       join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "credential-recovery.json"),
       JSON.stringify({

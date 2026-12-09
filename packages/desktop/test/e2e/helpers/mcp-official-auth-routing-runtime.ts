@@ -5,7 +5,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { createOfficialMcpTrustedOriginRegistry } from "@zcode/shared";
 import { createZCodeAgentService, getDataBaseDir, setDataBaseDir } from "@zcode/services/node";
 import {
-  getTasksIndexDatabasePath,
+  getTasksDatabasePath,
   prepareTasksIndexStorage,
 } from "@zcode/services/storage-startup";
 import { getE2EAppDataPaths } from "#e2e/helpers/desktop-app";
@@ -43,7 +43,7 @@ export async function runOfficialMcpRoutingRuntime(artifactDir: string): Promise
   const issued: Array<{ key: string; workspace: string }> = [];
   const exited: number[] = [];
   try {
-    await prepareTasksIndexStorage(getTasksIndexDatabasePath(), () => {});
+    await prepareTasksIndexStorage(getTasksDatabasePath(), () => {});
     const service = createZCodeAgentService({
       mcpStatusIdleTimeoutMs: 1_000,
       commandResolver: ({ workspacePath }) => ({

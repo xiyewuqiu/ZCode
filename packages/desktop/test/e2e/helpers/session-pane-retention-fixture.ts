@@ -40,7 +40,7 @@ export async function seedSessionPaneRetentionFixture(options: {
     });
   }
   // node:sqlite 只有同步 API；此处仅离线播种测试 fixture，不在产品 IO 路径执行。
-  const db = new DatabaseSync(join(home, ".zcode/cli/db/db.sqlite"));
+  const db = new DatabaseSync(join(home, ".zcode/cli/db/sessions.sqlite"));
   try {
     for (let index = 0; index < 8; index++) {
       const sessionId = `sess_probe_retention_${index}`;

@@ -108,7 +108,7 @@ describe(`${CASE_MARKER}: 同一 target 的多个等待者与连接中项目入�
     if (!projectAId || !projectBId) throw new Error(`${CASE_MARKER}: 缺少项目身份`);
     const entryPresent = (projectId: string) => {
       // node:sqlite 只有同步连接；只读提交后的 membership，不把导航缓存当作项目入口的权威。
-      const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks-index.sqlite"), {
+      const db = new DatabaseSync(join(getE2EAppDataPaths().appDataDir, "tasks.sqlite"), {
         readOnly: true,
       });
       try {

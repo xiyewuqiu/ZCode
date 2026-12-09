@@ -39,7 +39,7 @@ await writeFile(join(root, baselineFile), "baseline\n", "utf8");
 await git("add", baselineFile);
 await git("commit", "-qm", "test: remote worktree baseline");
 
-const { services, workspaceIdentityMapper, migrationFailedPathCount } =
+const { services, workspaceIdentityMapper } =
   await createServerHostServices({
     sourceServerId: serverId,
     providerProvisioningTargetEnabled: true,
@@ -64,7 +64,6 @@ const server = await createCoreHttpServer(services, {
   port: 0,
   serverId,
   workspaceIdentityMapper,
-  migrationFailedPathCount,
 });
 process.stdout.write(
   `E2E_WT_CORE_READY ${JSON.stringify({

@@ -131,7 +131,7 @@ describe("SAT32 失败的前台 Agent 冷恢复后续接", () => {
 });
 
 function readChildIds(parentId: string): string[] {
-  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "db.sqlite"), {
+  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {

@@ -215,11 +215,11 @@ test("every shared package export has an exact build alias, including SQLite mig
   }
 });
 
-test("CLI bundles session migrations through the shared sqlite subpath", async () => {
+test("CLI bundles session initialization through the shared sqlite subpath", async () => {
   const result = await build({
     entryPoints: [
       fileURLToPath(
-        new URL("../../adapters/src/storage/session-store/migration-runner.ts", import.meta.url),
+        new URL("../../adapters/src/storage/session-store/schema/index.ts", import.meta.url),
       ),
     ],
     alias: resolveBuildAliases(),
@@ -233,13 +233,13 @@ test("CLI bundles session migrations through the shared sqlite subpath", async (
 
   assert.equal(
     Object.keys(result.metafile.inputs).filter((path) =>
-      path.endsWith("/shared/src/sqlite-migrations/index.ts"),
+      path.endsWith("/shared/src/sqlite-storage/index.ts"),
     ).length,
     1,
   );
   assert.ok(
     Object.values(result.metafile.outputs).every((output) =>
-      output.imports.every((entry) => entry.path !== "@zcode/shared/sqlite-migrations"),
+      output.imports.every((entry) => entry.path !== "@zcode/shared/sqlite-storage"),
     ),
   );
 });

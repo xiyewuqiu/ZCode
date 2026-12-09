@@ -20,7 +20,7 @@ it("worktree removed after preview releases Host reservation; lost execution res
   const project = join(root, "repo"),
     wt = join(root, ".zcode", "worktrees", "abcd", "repo");
   const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
-  const hostRepo = new TaskIndexRepo(undefined, undefined, join(root, "host.sqlite"));
+  const hostRepo = new TaskIndexRepo({ dbPath: join(root, "host.sqlite") });
   const store = await SqliteSessionStore.open({ dbPath: join(root, "cli.sqlite") });
   try {
     git("init", "-q", project);

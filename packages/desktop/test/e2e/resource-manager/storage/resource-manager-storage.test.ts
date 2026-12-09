@@ -52,7 +52,7 @@ const { storageRoot } = getE2EAppDataPaths();
 const TRAJECTORY_FILE = join(storageRoot, "cli", "debug", "model-io-sess_e2e.jsonl");
 const TRAJECTORY_BYTES = 4096;
 const BACKUP_DIR = join(storageRoot, "backup", "session-projects-e2e");
-const BACKUP_FILE = join(BACKUP_DIR, "v2", "tasks-index.sqlite");
+const BACKUP_FILE = join(BACKUP_DIR, "v2", "tasks.sqlite");
 const BACKUP_BYTES = 6144;
 const OLD_LOG_FILE = join(storageRoot, "v2", "logs", "2020-01-01.log");
 // E2E 里主进程日志不一定落在 <storageRoot>/v2/logs，不能拿它当"当天日志"；fixture 自己写一份当天文件。

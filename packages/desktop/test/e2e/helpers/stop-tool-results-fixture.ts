@@ -138,7 +138,7 @@ export async function waitForTextBashBarrier(sessionId: string, toolId: string):
 
 export function holdToolResultDatabaseWriteLock(): () => void {
   // Node 内置 SQLite 只提供同步连接；仅对本次隔离 E2E 数据库持锁，不写会话数据。
-  const database = new DatabaseSync(join(resolveE2EStorageRoot(), "cli", "db", "db.sqlite"));
+  const database = new DatabaseSync(join(resolveE2EStorageRoot(), "cli", "db", "sessions.sqlite"));
   try {
     database.exec("BEGIN IMMEDIATE");
   } catch (error) {

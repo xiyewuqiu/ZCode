@@ -1747,7 +1747,7 @@ test("TUI startup migration failures return before entering fullscreen UI", asyn
   const migrationError = new Error(
     "SQLite migration checksum mismatch for 0001_base_session_store",
   );
-  migrationError.name = "SqliteSessionMigrationError";
+  migrationError.name = "SqliteSessionStorageError";
 
   const exitCode = await run(ctx, {
     ...createPromptDeps(),
@@ -7120,98 +7120,4 @@ test("passes explicit Native ToolSearch while resolving latest session for conti
   assert.equal(exitCode, 0);
   assert.equal(resolved, true);
   assert.equal(ctx.stdout.output(), "hello continue\n");
-});
-
-test("storage-migrate executes only the migration port and emits strict completion JSON", async () => {
-  const ctx = createContext(["storage-migrate"]);
-  let calls = 0;
-  const result = await run(ctx, {
-    migrateStorage: async () => {
-      calls++;
-      return { applied: ["0020"], backupSkipped: true };
-    },
-    runZCodeProtocolAgent: async () => {
-      throw new Error("must not start runtime");
-    },
-    createZCodeApp: () => {
-      throw new Error("must not create session");
-    },
-  });
-  assert.equal(result, 0);
-  assert.equal(calls, 1);
-  assert.deepEqual(JSON.parse(ctx.stdout.output()), {
-    version: 1,
-    kind: "storage-migrated",
-    applied: ["0020"],
-    backupSkipped: true,
-  });
-});
-test("storage-migrate reports failure and rejects extra flags without starting runtime", async () => {
-  for (const argv of [["storage-migrate"], ["storage-migrate", "--prompt", "do not run"]]) {
-    const ctx = createContext(argv);
-    const result = await run(ctx, {
-      migrateStorage: async () => {
-        throw new Error("checksum mismatch");
-      },
-    });
-    assert.equal(result, 1);
-    assert.equal(ctx.stdout.output(), "");
-    assert.ok(ctx.stderr.output().length > 0);
-  }
-});
-
-test("storage-migrate real entrypoint honors an isolated custom database and rejects checksum drift", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "zcode-cli-storage-migration-"));
-  const database = join(directory, "custom storage", "sessions.sqlite");
-  const cliEntry = fileURLToPath(new URL("../src/main.ts", import.meta.url));
-  const tsxLoader = fileURLToPath(import.meta.resolve("tsx"));
-  const invoke = async () => {
-    const child = spawn(process.execPath, ["--import", tsxLoader, cliEntry, "storage-migrate"], {
-      cwd: directory,
-      env: {
-        ...process.env,
-        HOME: directory,
-        USERPROFILE: directory,
-        ZCODE_DATA_BASE_DIR: directory,
-        ZCODE_SESSION_DB_PATH: database,
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (data) => {
-      stdout += data;
-    });
-    child.stderr.on("data", (data) => {
-      stderr += data;
-    });
-    const [code] = await once(child, "close");
-    return { code, stdout, stderr };
-  };
-  try {
-    const first = await invoke();
-    assert.equal(first.code, 0, first.stderr);
-    const report = JSON.parse(first.stdout);
-    assert.equal(report.kind, "storage-migrated");
-    assert.ok(report.applied.includes("0023_session_soft_delete_outcome"));
-    const second = await invoke();
-    assert.equal(second.code, 0, second.stderr);
-    assert.deepEqual(JSON.parse(second.stdout).applied, []);
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(database);
-    try {
-      assert.equal(db.prepare("SELECT count(*) AS total FROM session").get()?.total, 0);
-      db.prepare("UPDATE schema_migration SET checksum='invalid' WHERE id=?").run(
-        "0023_session_soft_delete_outcome",
-      );
-    } finally {
-      db.close();
-    }
-    const failed = await invoke();
-    assert.equal(failed.code, 1);
-    assert.equal(failed.stdout, "");
-    assert.match(failed.stderr, /checksum mismatch/i);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
 });

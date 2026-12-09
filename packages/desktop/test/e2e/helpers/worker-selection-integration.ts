@@ -133,7 +133,6 @@ export async function createWorkerSelectionIntegration(
       },
     }),
     modelSelectionReadinessSource: modelSelectionService,
-    accountProviderConfigSource: deliverySource,
     // 测试只核对选择合同；不使用真实账号、真实 secret 或外部 IM 网络。
     accountRequestAuthService: {
       resolveAccessCurrent: async () => ({

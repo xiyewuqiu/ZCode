@@ -52,7 +52,7 @@ describe("子代理冷恢复主列表隔离", () => {
 });
 
 function readChildId(parentId: string): string {
-  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "db.sqlite"), {
+  const db = new DatabaseSync(join(paths.storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {

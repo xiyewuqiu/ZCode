@@ -1564,7 +1564,7 @@ describe("session persistence", () => {
 
   it("opens the default session store from the configured db path", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-bootstrap-session-db-"));
-    const dbPath = join(tempRoot, "db", "db.sqlite");
+    const dbPath = join(tempRoot, "db", "sessions.sqlite");
 
     try {
       const latest = await resolveLatestSession({

@@ -7,7 +7,7 @@ import type { ZCodeAutomation, ZCodeAutomationCreateParams } from "@zcode/shared
 export async function seedArchiveAutomations(target: { workspacePath?: string; taskId: string }) {
   const home = process.env.ZCODE_E2E_HOME_DIR;
   if (!home) throw new Error("archive automation fixture requires isolated E2E HOME");
-  const database = new DatabaseSync(join(home, ".zcode/v2/tasks-index.sqlite"), { readOnly: true });
+  const database = new DatabaseSync(join(home, ".zcode/v2/tasks.sqlite"), { readOnly: true });
   let workspacePath = target.workspacePath;
   try {
     if (!workspacePath) {
@@ -20,7 +20,7 @@ export async function seedArchiveAutomations(target: { workspacePath?: string; t
   } finally {
     database.close();
   }
-  const repo = new AutomationRepo(join(home, ".zcode/v2/tasks-index.sqlite"));
+  const repo = new AutomationRepo(join(home, ".zcode/v2/tasks.sqlite"));
   const records: ZCodeAutomation[] = [];
   try {
     for (const kind of [

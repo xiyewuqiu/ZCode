@@ -178,7 +178,7 @@ test("fatal startup errors restore the terminal and propagate the original failu
   const startup = deferred<TuiStartupOptions>();
   const terminal = await terminalFixture({ loadStartupOptions: () => startup.promise });
   const failure = new Error("Storage migration failed");
-  failure.name = "SqliteSessionMigrationError";
+  failure.name = "SqliteSessionStorageError";
   try {
     await terminal.action(() => terminal.renderOnce());
     await terminal.action(() => startup.reject(failure));

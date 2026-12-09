@@ -395,10 +395,10 @@ describe("SID01–SID05: 会话 ID 创建、历史引用和完整重启恢复", 
 });
 
 function readIdentityFacts(newId: string) {
-  const cli = new DatabaseSync(join(paths.storageRoot, "cli", "db", "db.sqlite"), {
+  const cli = new DatabaseSync(join(paths.storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
-  const host = new DatabaseSync(join(paths.appDataDir, "tasks-index.sqlite"), { readOnly: true });
+  const host = new DatabaseSync(join(paths.appDataDir, "tasks.sqlite"), { readOnly: true });
   try {
     return [newId, ...LEGACY_IDS].map((id) => {
       const session = cli.prepare("select id,parent_id from session where id=?").get(id);
@@ -428,8 +428,8 @@ function insertRow(db: DatabaseSync, table: string, row: Record<string, SQLInput
 }
 
 function seedLegacySessions(sourceId: string) {
-  const cli = new DatabaseSync(join(paths.storageRoot, "cli", "db", "db.sqlite"));
-  const host = new DatabaseSync(join(paths.appDataDir, "tasks-index.sqlite"));
+  const cli = new DatabaseSync(join(paths.storageRoot, "cli", "db", "sessions.sqlite"));
+  const host = new DatabaseSync(join(paths.appDataDir, "tasks.sqlite"));
   try {
     const source = cli.prepare("select * from session where id=?").get(sourceId)!;
     const sourceTask = host.prepare("select * from tasks where task_id=?").get(sourceId)!;

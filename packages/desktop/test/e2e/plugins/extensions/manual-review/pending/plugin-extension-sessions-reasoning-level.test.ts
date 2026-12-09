@@ -240,7 +240,7 @@ async function waitForModelConfig(expected: ModelConfigAnchor, message: string) 
 }
 /** CLI 会话库里的常驻选择：单轮覆盖不得改写它。 */
 function readStoredSelection(sessionId: string): StoredSelection | undefined {
-  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"), {
+  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {

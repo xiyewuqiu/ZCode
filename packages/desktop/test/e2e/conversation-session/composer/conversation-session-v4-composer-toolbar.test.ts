@@ -205,7 +205,7 @@ async function seedAckProvider() {
 }
 
 async function expectPersistedThought(sessionId: string, thought: string) {
-  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"), {
+  const db = new DatabaseSync(join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {
@@ -1622,7 +1622,7 @@ describe("v4 M5 门禁：composer 工具条与 slash 候选面板", () => {
       expect(sends).toBe(1);
       await waitForV4Pane((pane) => !pane.canStop, "CPG01 手机请求未结束", 30000);
       const db = new DatabaseSync(
-        join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+        join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
         { readOnly: true },
       );
       try {
@@ -1874,7 +1874,7 @@ describe("v4 M5 门禁：composer 工具条与 slash 候选面板", () => {
         expect((await readProbe()).sends).toBe(1);
         // Node SQLite 只提供同步接口；只读一条实际请求归属，不以工具栏展示替代请求断言。
         const db = new DatabaseSync(
-          join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+          join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
           { readOnly: true },
         );
         try {

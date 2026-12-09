@@ -1,6 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { prepareWebRemoteControlSessionEventsFixture } from "#e2e/helpers/web-remote-control-session-events-fixture";
 
 export const MCP_DIAGNOSTIC_PYTHON = "e2e_python_dependency";
 export const MCP_DIAGNOSTIC_COMMAND = "e2e_missing_command";
@@ -13,12 +12,7 @@ export async function prepareMcpFailureGuidanceFixture(options: {
   workspacePath: string;
 }): Promise<(() => Promise<void>) | null> {
   if (!options.specs.some((spec) => spec.endsWith("mcp-failure-guidance.test.ts"))) return null;
-  const stopRemote = await prepareWebRemoteControlSessionEventsFixture({
-    ...options,
-    webUrl: "http://127.0.0.1:0/remote/v4",
-  });
-  try {
-    const storageRoot = dirname(dirname(options.credentialsFile));
+  const storageRoot = dirname(dirname(options.credentialsFile));
     const cliRoot = join(storageRoot, "cli");
     const marker = join(storageRoot, "mcp-diagnostic-recovered");
     const script = resolve("test/e2e/fixtures/mcp/startup-diagnostic-server.mjs");
@@ -88,9 +82,5 @@ export async function prepareMcpFailureGuidanceFixture(options: {
       },
     };
     await writeFile(configPath, JSON.stringify(config));
-    return stopRemote;
-  } catch (error) {
-    await stopRemote();
-    throw error;
-  }
+    return async () => {};
 }

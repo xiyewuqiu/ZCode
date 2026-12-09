@@ -108,7 +108,7 @@ async function waitForSessionInput(
 }
 
 function readSessionInput(sessionId: string): SessionInputRow | null {
-  const database = new DatabaseSync(join(homedir(), ".zcode", "cli", "db", "db.sqlite"), {
+  const database = new DatabaseSync(join(homedir(), ".zcode", "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {

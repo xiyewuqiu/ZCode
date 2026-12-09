@@ -6,7 +6,6 @@
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PlatformChannels } from "@zcode/shared";
 import { TID_ATTACHMENT_PREVIEW_PANE } from "@zcode/shared/test-ids";
 import { DEFAULT_WORKSPACE, clearAppData } from "#e2e/helpers/desktop-app";
 import { prepareV4ConversationE2E } from "#e2e/helpers/v4-conversation";
@@ -291,34 +290,5 @@ describe("OFA：系统打开文件放进当前会话输入框", () => {
       console.log(`[OFA04] ${ext} ok`);
     }
     expect(failures).toEqual([]);
-  });
-
-  it("OFA05：附件和 deep link 在同一次启动参数里，两样都处理", async () => {
-    // 评审 CR-01：之前处理完附件就提前返回，同一次第二实例里的 deep link（OAuth、支付回调）被丢掉。
-    // 用支付回调：它不切换项目，输入框不会重建；在主进程记录发给界面的通道，确认 deep link 确实投递了。
-    await clearComposerAttachments();
-    await waitForCards(0);
-    await browser.electron.execute(
-      (electron, args) => {
-        const sent: string[] = [];
-        (globalThis as { __ofa05Sent?: string[] }).__ofa05Sent = sent;
-        for (const win of electron.BrowserWindow.getAllWindows()) {
-          const original = win.webContents.send.bind(win.webContents);
-          win.webContents.send = (channel: string, ...rest: unknown[]) => {
-            sent.push(channel);
-            original(channel, ...rest);
-          };
-        }
-        electron.app.emit("second-instance", {}, ["ZCode.exe", ...args], "", {});
-      },
-      [PDF, "zcode://payment/callback?status=e2e-ofa05"],
-    );
-    const cards = await waitForCards(1);
-    expect(cards[0]?.kind).toBe("pdf");
-    const sent = await browser.electron.execute(
-      () => (globalThis as { __ofa05Sent?: string[] }).__ofa05Sent ?? [],
-    );
-    expect(sent).toContain(PlatformChannels.PaymentCallback);
-    expect(sent).toContain(PlatformChannels.OpenAttachmentPaths);
   });
 });

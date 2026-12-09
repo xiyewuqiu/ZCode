@@ -327,7 +327,7 @@ export async function waitForLastSelectedAgentConfig(params: {
 }
 
 export async function seedGlobalAgentReasoningLevel(thoughtLevel: string) {
-  const databasePath = join(paths.storageRoot, "cli", "db", "db.sqlite");
+  const databasePath = join(paths.storageRoot, "cli", "db", "sessions.sqlite");
   // Bug 根因：workspace UI ready 不代表 Agent DB migration ready；直接打开 writable DB
   // 会在父目录尚未创建时报 unable to open，甚至可能抢先生成缺少 schema 的空库。
   await waitForSqliteTable(databasePath, "local_setting");

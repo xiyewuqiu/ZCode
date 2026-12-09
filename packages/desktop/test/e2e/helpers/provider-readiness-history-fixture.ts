@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const exec = promisify(execFile);
+import { prepareSessionDatabase } from "../../../../../apps/zcode-cli/packages/adapters/src/storage/session-store/schema/index.js";
+import { prepareTasksDatabase } from "../../../../services/src/session/tasksDatabase/schema.js";
 
 export const PROVIDER_READINESS_HISTORY_SESSION_ID = "sess_e2e_provider_readiness_history";
 export const PROVIDER_READINESS_HISTORY_TITLE = "E2E_PROVIDER_READINESS_HISTORY 可读历史";
@@ -62,25 +61,14 @@ export async function seedProviderReadinessHistoryFixture(
   options: SeedProviderReadinessHistoryFixtureOptions,
 ): Promise<void> {
   const history = options.history ?? DEFAULT_PROVIDER_READINESS_HISTORY_FIXTURE;
-  // 空 stdin 会在异步迁移完成前关闭协议；显式等待既有存储迁移命令，不启动会话运行态。
-  await exec(process.execPath, [options.cliEntryPoint, "storage-migrate"], {
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      HOME: options.e2eHomeDir,
-      USERPROFILE: options.e2eHomeDir,
-      ZCODE_DATA_BASE_DIR: options.e2eHomeDir,
-    },
-    timeout: 30_000,
-    windowsHide: true,
-  });
-
-  const databasePath = join(options.e2eHomeDir, ".zcode", "cli", "db", "db.sqlite");
-  if (!existsSync(databasePath)) {
-    throw new Error(`provider readiness history fixture 没有初始化 CLI DB: ${databasePath}`);
-  }
-
+  const databasePath = join(options.e2eHomeDir, ".zcode", "cli", "db", "sessions.sqlite");
+  mkdirSync(join(options.e2eHomeDir, ".zcode", "cli", "db"), { recursive: true });
   const database = new DatabaseSync(databasePath);
+  await prepareSessionDatabase(database, databasePath);
+  const taskPath = join(options.e2eHomeDir, ".zcode", "v2", "tasks.sqlite");
+  mkdirSync(join(options.e2eHomeDir, ".zcode", "v2"), { recursive: true });
+  const tasks = new DatabaseSync(taskPath);
+  try { await prepareTasksDatabase(tasks); } finally { tasks.close(); }
   let timestamps: ProviderReadinessHistoryTimestamps;
   try {
     timestamps = writeHistorySession(database, options.workspacePath, history);
@@ -219,7 +207,7 @@ function writeTaskIndex(
 ): void {
   const appConfigDir = join(options.e2eHomeDir, ".zcode", "v2");
   mkdirSync(appConfigDir, { recursive: true });
-  const database = new DatabaseSync(join(appConfigDir, "tasks-index.sqlite"));
+  const database = new DatabaseSync(join(appConfigDir, "tasks.sqlite"));
   const meta = {
     taskId: history.sessionId,
     traceId: `trace_${history.sessionId}`,

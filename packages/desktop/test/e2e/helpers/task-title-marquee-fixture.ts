@@ -17,7 +17,7 @@ interface SeedTaskTitleMarqueeFixtureOptions {
 }
 
 export function resolveTaskTitleMarqueeDatabasePath(e2eHomeDir: string): string {
-  return join(resolveE2EStorageRoot(e2eHomeDir), "v2", "tasks-index.sqlite");
+  return join(resolveE2EStorageRoot(e2eHomeDir), "v2", "tasks.sqlite");
 }
 
 /** 在 Host 打开 tasks-index 前准备短标题、普通长标题与置顶标题。 */

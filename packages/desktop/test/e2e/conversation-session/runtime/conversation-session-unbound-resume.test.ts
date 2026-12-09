@@ -129,7 +129,7 @@ describe("Todo 70：模型选择残缺不阻止历史打开", () => {
         afterElectronProcessExit: () => {
           // 仅篡改本 case 的隔离会话，且等旧 Agent 退出，避免迟到写盘覆盖 fixture。
           const db = new DatabaseSync(
-            join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+            join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
           );
           try {
             if (index === 0) {
@@ -178,7 +178,7 @@ describe("Todo 70：模型选择残缺不阻止历史打开", () => {
         /ZodError|invalid_type|Expected object|Invalid input|读取失败|加载失败/,
       );
       const db = new DatabaseSync(
-        join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+        join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
         { readOnly: true },
       );
       try {

@@ -185,7 +185,7 @@ describe(`${CASE_MARKER}: 多 Source task 的置顶/归档写操作命中原 Sou
           `python3 - <<'PY'
 import base64,json,os,sqlite3
 ids=json.loads(base64.b64decode("${idsBase64}"))
-path=os.path.expanduser("~/.zcode/v2/tasks-index.sqlite")
+path=os.path.expanduser("~/.zcode/v2/tasks.sqlite")
 with sqlite3.connect("file:"+path+"?mode=ro",uri=True) as connection:
     connection.row_factory=sqlite3.Row
     rows=connection.execute("SELECT task_id,workspace_path,pinned,archived FROM tasks WHERE task_id IN (?,?)",ids).fetchall()

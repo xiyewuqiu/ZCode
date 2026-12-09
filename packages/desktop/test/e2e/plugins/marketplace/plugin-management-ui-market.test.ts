@@ -270,7 +270,7 @@ describe("PLM-UI-001 UI 插件市场与项目配置", () => {
       const draftSessionId = decodeURIComponent(draftTabId.split(":")[2]!);
       const readDraftRows = () => {
         const db = new DatabaseSync(
-          join(getE2EAppDataPaths().storageRoot, "cli", "db", "db.sqlite"),
+          join(getE2EAppDataPaths().storageRoot, "cli", "db", "sessions.sqlite"),
           { readOnly: true },
         );
         try {

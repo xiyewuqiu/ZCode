@@ -85,7 +85,7 @@ type StoredMessage = {
 };
 function readHistory(sessionId: string): StoredMessage[] {
   // Node 内置 SQLite 只有同步 API；隔离测试库仅作短只读查询，立即关闭句柄。
-  const db = new DatabaseSync(join(homedir(), ".zcode", "cli", "db", "db.sqlite"), {
+  const db = new DatabaseSync(join(homedir(), ".zcode", "cli", "db", "sessions.sqlite"), {
     readOnly: true,
   });
   try {
