@@ -224,6 +224,42 @@ describe("desktop runtime manifest pruning", () => {
     ).toBe(false);
 
     expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "ssh2",
+        relativePath: "lib/protocol/crypto/build/Release/sshcrypto.node",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "ssh2",
+        relativePath: "lib/protocol/crypto/src/binding.cc",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "ssh2",
+        relativePath: "lib/protocol/crypto/binding.gyp",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "ssh2",
+        relativePath: "lib/protocol/crypto.js",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "ssh2",
+        relativePath: "util/pagent.exe",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+
+    expect(
       isPackagedRuntimeModuleSkipped({
         moduleName: "@napi-rs/keyring-darwin-arm64",
         targetPlatformKey: "win32-x64",

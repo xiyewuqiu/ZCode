@@ -264,6 +264,18 @@ export function shouldIncludePackagedRuntimeFile({ moduleName, relativePath, tar
     }
   }
 
+  if (moduleName === "ssh2") {
+    // sshcrypto.node is an optional NAN addon built against host Node headers during pnpm install;
+    // it mismatches Electron ABI and ssh2/lib/protocol/crypto.js falls back cleanly to node:crypto.
+    if (
+      normalized.startsWith("lib/protocol/crypto/build/") ||
+      normalized.startsWith("lib/protocol/crypto/src/") ||
+      normalized === "lib/protocol/crypto/binding.gyp"
+    ) {
+      return false;
+    }
+  }
+
   return true;
 }
 
