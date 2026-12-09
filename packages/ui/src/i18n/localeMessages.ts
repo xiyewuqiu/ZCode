@@ -1,29 +1,64 @@
 import type { Locale } from "@zcode/shared";
 import zhCN from "./locales/zh-CN.js";
 import enUS from "./locales/en-US.js";
-import jaJP from "./locales/ja-JP.js";
-import ruRU from "./locales/ru-RU.js";
-import koKR from "./locales/ko-KR.js";
-import esES from "./locales/es-ES.js";
-import ptBR from "./locales/pt-BR.js";
-import idID from "./locales/id-ID.js";
-import hiIN from "./locales/hi-IN.js";
-import trTR from "./locales/tr-TR.js";
+
+type LocaleMessages = Record<string, string>;
+type ExtraLocale = Exclude<Locale, "zh-CN" | "en-US">;
+
+const EXTRA_LOCALE_LOADERS: Record<ExtraLocale, () => Promise<{ default: LocaleMessages }>> = {
+  "ja-JP": () => import("./locales/ja-JP.js"),
+  "ko-KR": () => import("./locales/ko-KR.js"),
+  "es-ES": () => import("./locales/es-ES.js"),
+  "pt-BR": () => import("./locales/pt-BR.js"),
+  "ru-RU": () => import("./locales/ru-RU.js"),
+  "id-ID": () => import("./locales/id-ID.js"),
+  "hi-IN": () => import("./locales/hi-IN.js"),
+  "tr-TR": () => import("./locales/tr-TR.js"),
+};
 
 /**
- * 语言 → 翻译消息映射。IntlProvider 与 ErrorBoundary 共用这一份。
- * 中英以外的文案表可能缺 key（例如官方版本安全校验文案只有中英），缺失时先回退 en-US，
- * 避免界面直接露出 key；中文表是完整的，不需要合并。
+ * 仅将中英两套基础文案保留在同步首屏包内，其余语言按需动态分包加载。
+ * 中英以外的文案表缺失 key 时统一回退到 en-US，避免界面露出原始 key。
  */
-export const LOCALE_MESSAGES: Record<Locale, Record<string, string>> = {
+const loadedLocaleMessages: Partial<Record<Locale, LocaleMessages>> = {
   "zh-CN": zhCN,
   "en-US": enUS,
-  "ja-JP": { ...enUS, ...jaJP },
-  "ko-KR": { ...enUS, ...koKR },
-  "es-ES": { ...enUS, ...esES },
-  "pt-BR": { ...enUS, ...ptBR },
-  "ru-RU": { ...enUS, ...ruRU },
-  "id-ID": { ...enUS, ...idID },
-  "hi-IN": { ...enUS, ...hiIN },
-  "tr-TR": { ...enUS, ...trTR },
 };
+
+const inFlightLocaleLoads = new Map<Locale, Promise<LocaleMessages>>();
+
+export function isLocaleMessagesLoaded(locale: Locale): boolean {
+  return loadedLocaleMessages[locale] !== undefined;
+}
+
+export function getLoadedLocaleMessages(locale: Locale): LocaleMessages {
+  return loadedLocaleMessages[locale] ?? enUS;
+}
+
+export function loadLocaleMessages(locale: Locale): Promise<LocaleMessages> {
+  const existing = loadedLocaleMessages[locale];
+  if (existing) {
+    return Promise.resolve(existing);
+  }
+  const pending = inFlightLocaleLoads.get(locale);
+  if (pending) {
+    return pending;
+  }
+
+  const loader = EXTRA_LOCALE_LOADERS[locale as ExtraLocale];
+  if (!loader) {
+    return Promise.resolve(enUS);
+  }
+
+  const promise = loader()
+    .then((mod) => {
+      const merged: LocaleMessages = { ...enUS, ...mod.default };
+      loadedLocaleMessages[locale] = merged;
+      return merged;
+    })
+    .finally(() => {
+      inFlightLocaleLoads.delete(locale);
+    });
+  inFlightLocaleLoads.set(locale, promise);
+  return promise;
+}

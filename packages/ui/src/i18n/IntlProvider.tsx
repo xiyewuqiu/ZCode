@@ -9,7 +9,11 @@ import {
 } from "@zcode/shared";
 import type { BroadcastMessage, IBroadcastService, ISettingService } from "@zcode/services";
 import { readNavigatorLanguage, readSafeLocalStorage, writeSafeLocalStorage } from "@/lib/browserEnvironment.js";
-import { LOCALE_MESSAGES as MESSAGES } from "./localeMessages.js";
+import {
+  getLoadedLocaleMessages,
+  isLocaleMessagesLoaded,
+  loadLocaleMessages,
+} from "./localeMessages.js";
 
 /** 简易 intl 工具：根据 id 查找翻译，支持 {key} 占位符替换 */
 export interface IntlInstance {
@@ -92,8 +96,8 @@ export function shouldApplyLocaleBroadcastMessage(
 }
 
 function createIntl(locale: Locale): IntlInstance {
-  // noUncheckedIndexedAccess：用 ?? 回退到默认语言的翻译
-  const messages = MESSAGES[locale] ?? MESSAGES[DEFAULT_LOCALE]!;
+  // 未命中的扩展语言在 chunk 加载完成前先回退到默认/英文词表。
+  const messages = getLoadedLocaleMessages(locale);
   return {
     formatMessage({ id }, values) {
       let msg = messages[id] ?? id;
@@ -180,6 +184,7 @@ export function ZCodeIntlProvider({
   // 数据库启动页，再在同一位置渲染带 settingService 的 Provider，React 会复用同一个实例的
   // state，初值 true 会被带过来，导致设置还没读完就被当成"已确定"。所以按 settingService 派生。
   const [localeResolvedBySettings, setLocaleResolved] = useState(false);
+  const [loadedLocaleVersion, setLoadedLocaleVersion] = useState(0);
   const localeResolved = !settingService || localeResolvedBySettings;
   const enqueueLocalePreferenceUpdate = useCallback(
     (operationSeq: number, resolvedLocale: Locale, preference: LocalePreference) => {
@@ -383,7 +388,25 @@ export function ZCodeIntlProvider({
     [setLocalePreference],
   );
 
-  const intl = useMemo(() => createIntl(locale), [locale]);
+  useEffect(() => {
+    if (isLocaleMessagesLoaded(locale)) {
+      return;
+    }
+    let cancelled = false;
+    void loadLocaleMessages(locale).then(() => {
+      if (!cancelled) {
+        setLoadedLocaleVersion((version) => version + 1);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [locale]);
+
+  const intl = useMemo(() => {
+    void loadedLocaleVersion;
+    return createIntl(locale);
+  }, [locale, loadedLocaleVersion]);
 
   const value = useMemo<IntlContextValue>(
     () => ({ intl, locale, localePreference, localeResolved, setLocale, setLocalePreference }),

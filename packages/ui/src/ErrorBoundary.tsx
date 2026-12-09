@@ -3,7 +3,7 @@ import type { ErrorInfo, ReactNode } from "react";
 import type { Locale } from "@zcode/shared";
 import { DEFAULT_LOCALE, isLocale, resolveLocaleFromLanguageTag } from "@zcode/shared";
 import { DesktopWindowFrame } from "@/DesktopWindowFrame.js";
-import { LOCALE_MESSAGES } from "@/i18n/localeMessages.js";
+import { getLoadedLocaleMessages } from "@/i18n/localeMessages.js";
 import { logger } from "@/logger.js";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
@@ -85,7 +85,7 @@ function resolveBoundaryLocale(): Locale {
 
 function formatBoundaryMessage(id: string): string {
   const locale = resolveBoundaryLocale();
-  const messages = LOCALE_MESSAGES[locale];
+  const messages = getLoadedLocaleMessages(locale);
   return messages[id] ?? id;
 }
 
