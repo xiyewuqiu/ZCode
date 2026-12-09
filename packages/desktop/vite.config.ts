@@ -258,6 +258,10 @@ export default defineConfig(({ command, mode }) => {
       // 生产使用 hidden sourcemap：本地/发布流程保留 .map，不在产物里暴露映射入口。
       sourcemap: mode === "production" ? "hidden" : true,
       rollupOptions: {
+        // keyring 是 main/host 的 Node 原生依赖，会通过 shared 的动态 import 被扫描到；
+        // renderer 不执行它，且跨平台 .node 在构建机上不可加载。保留为外部依赖，避免
+        // Rolldown 尝试读取 darwin/arm64/linux 的二进制导致 renderer build 失败。
+        external: ["@napi-rs/keyring", /^@napi-rs\/keyring-/],
         // 多入口：主窗口 + 进程监控 + CUA 权限拖拽浮窗
         input: {
           index: resolve(__dirname, "src/renderer/index.html"),
