@@ -889,6 +889,10 @@ export default {
     }
   },
   extraResources: [
+    // Host 的存储 Worker 由 worker_threads 加载；Electron 44 从 asar 内路径加载 ESM Worker
+    // 会静默失败（启动停在数据库阶段）。复制到 asar 外的 resources/host-runtime，
+    // 宿主优先从真实文件路径创建 Worker。
+    { from: "out/host", to: "host-runtime" },
     ...(targetPlatform.os === "win32"
       ? [
           {

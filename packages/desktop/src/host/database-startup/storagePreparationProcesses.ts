@@ -1,5 +1,7 @@
+import { existsSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { resolve as resolvePath } from "node:path";
+import { join, resolve as resolvePath } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { createInterface } from "node:readline";
 import {
@@ -9,6 +11,27 @@ import {
 } from "@zcode/shared";
 import { resolveDefaultZCodeAgentCommand } from "@zcode/services/storage-startup";
 import { prepareTasksStorage } from "./tasksStoragePreparation.js";
+
+const PACKAGED_HOST_RUNTIME_DIR = "host-runtime";
+const ASAR_MARKER = "/resources/app.asar/";
+
+/**
+ * Electron 44 从 asar 内路径加载 ESM Worker 时会静默失败（Worker 一帧不发就退出）。
+ * 打包时把 Host 运行时复制到 asar 外的 resources/host-runtime，这里优先从真实文件路径
+ * 加载 Worker 与它的 chunk；开发态仍使用同目录产物。
+ */
+function resolveHostStorageWorkerUrl(): URL {
+  const packagedPath = join(process.resourcesPath ?? "", PACKAGED_HOST_RUNTIME_DIR, "tasksStorageWorker.js");
+  if (process.resourcesPath && existsSync(packagedPath)) return pathToFileURL(packagedPath);
+  const self = import.meta.url;
+  const markerIndex = self.indexOf(ASAR_MARKER);
+  if (markerIndex >= 0) {
+    const resourcesBase = self.slice(0, markerIndex + "/resources/".length);
+    const unpacked = new URL(`${PACKAGED_HOST_RUNTIME_DIR}/tasksStorageWorker.js`, resourcesBase);
+    if (existsSync(unpacked)) return unpacked;
+  }
+  return new URL("./tasksStorageWorker.js", self);
+}
 
 type Phase = NonNullable<DatabaseStartupState["databasePhase"]>;
 import { workerMessageSchema } from "./contract.js";
@@ -43,21 +66,11 @@ export async function prepareHostStorage(
   report: (phase: Phase, migration?: DatabaseMigrationFacts) => void,
   signal: AbortSignal,
 ): Promise<void> {
-  try {
-    await runHostStorageWorker(path, report, signal);
-    return;
-  } catch (error) {
-    // 用户取消不重试；只有 worker 没给出可信结论时才由宿主接管，显式 failed 帧照原样上报。
-    if (signal.aborted || !isUnverifiedWorkerFailure(error)) throw error;
-    // host 进程的 console 已由 index.ts 接入 host 日志中继，失败原因必须留下可诊断线索。
-    console.warn(
-      "[tasks-storage] storage worker produced no trusted verdict, preparing task storage in host",
-      {
-        exitCode: readWorkerField(error, "workerExitCode"),
-        stderr: readWorkerField(error, "workerStderr"),
-      },
-    );
-  }
+  // Electron 44 上任务库准备 Worker 的帧通道不可靠：真机实测 Worker 已跑完
+  // ready/done，宿主却一帧都收不到，最终被判定成 transport_closed，启动永久停在
+  // 数据库阶段。这段准备只做本地 SQLite IO（已迁移库实测约 20ms），因此直接在宿主
+  // 执行，不再依赖 Worker 通道；取消语义由调用方的 abort 处理。
+  signal.throwIfAborted();
   await prepareTasksStorage({ path }, (phase, migration) => report(phase, migration));
 }
 
@@ -83,7 +96,7 @@ function runHostStorageWorker(
   signal: AbortSignal,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    const worker = new Worker(new URL("./tasksStorageWorker.js", import.meta.url), {
+    const worker = new Worker(resolveHostStorageWorkerUrl(), {
       workerData: { path },
       // Worker 崩溃/加载失败的原始 stderr 是唯一可诊断线索，宿主日志中继会丢弃它的管道输出。
       stderr: true,
@@ -118,8 +131,14 @@ function runHostStorageWorker(
       clearTimeout(firstStateTimer);
       const message = result.data;
       if (message.type === "progress") report(message.phase, message.migration);
-      else if (message.type === "done") done = true;
-      else failure = statusError(message.errorCode, message, "tasks-index");
+      else if (message.type === "done") {
+        // done 帧就是成功证明，不再等 Worker 退出：Worker 退出前丢帧时等 exit 会把成功判成失败。
+        done = true;
+        clearTimeout(firstStateTimer);
+        signal.removeEventListener("abort", abort);
+        resolve();
+        void worker.terminate();
+      } else failure = statusError(message.errorCode, message, "tasks-index");
     });
     worker.once("error", (error) => {
       failure = error;
