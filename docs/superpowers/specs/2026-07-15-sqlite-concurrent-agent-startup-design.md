@@ -1,5 +1,7 @@
 # SQLite 多 Agent 并发启动设计
 
+> 已退役：本文为上游历史设计记录。独立版采用 [完整初始数据库基线](../../desktop/local-database-baseline.md)，不执行本文的迁移链。
+
 ## 背景
 
 ZCode 的本地工作区和远程工作区都会启动独立 Agent 进程；同一系统用户下的 Agent

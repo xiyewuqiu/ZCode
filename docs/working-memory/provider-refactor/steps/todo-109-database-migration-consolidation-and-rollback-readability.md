@@ -1,5 +1,7 @@
 # Todo 109：全库数据库迁移收口与回滚内容可读性
 
+> 已退役：本文仅保留上游历史实施记录，不约束当前独立版。当前规则以 [独立数据库基线](../../../desktop/local-database-baseline.md) 为准；不恢复历史迁移、旧库回填或旧模型快照。
+
 > 2026-09-11 后续发现：0020 无 entry 的消息回填会遗漏旧 user 已记录、assistant 未记录的思考档位。已复现，修复由 [Todo121](./todo-121-repair-backfilled-session-reasoning-level.md) 承接，尚待实施；保留原完成记录，但不将该遗漏算作已修。仅追加迁移，不改冻结的 0020。
 
 > 状态：2026-09-10 已实现并完成存储、协议与 Pro 本地桌面关键验收；手机/真实远程联合实机仍未覆盖，外部协调尚未确认，详见[实施账本](../research/todo109-database-implementation-ledger.md)。不宣称全平台全绿；没有修改真实用户数据库，不自动推送。
@@ -213,7 +215,7 @@
 
 ### 7.3 实施前资料回填及 E2E 交接
 
-- 对实际发现的结构变更先更新 `apps/zcode-cli/docs/design/v2/local-setting-migrations.md`、`apps/zcode-cli/docs/design/v2/session-persistence.md`、`docs/task/task-sqlite-index.md` 等对应 spec；不把本 Todo 的候选字段名写成既成事实。
+- 对实际发现的结构变更先更新 `apps/zcode-cli/docs/design/v2/local-setting-storage.md`、`apps/zcode-cli/docs/design/v2/session-persistence.md`、`docs/task/task-sqlite-index.md` 等对应 spec；不把本 Todo 的候选字段名写成既成事实。
 - 实施前按 Agent 指令完成数据库结构变更的 CLI 负责人同步；本次没有向外部发送消息。
 - 编写交互 E2E 前读取当前 conversation 声明、case catalog、coverage matrix 和 E2E workflow，按 DB109 场景补对应需求/覆盖行，使用 e2e-case-lifecycle；实施阶段复用并扩展既有 pending 冷历史用例，不自动转正。
 - 文件 fixture：临时库按固定旧基线生成，必要旧 Reader 冻结来源 SHA；不用真实账号/用户库。Provider 使用离线 fixture，模型执行非必需；确需验证补选后执行可用可控 replay/测试模型。

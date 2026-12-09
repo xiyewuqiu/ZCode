@@ -138,7 +138,6 @@ modules:
       - packages/services/src/session/contract.ts
       - packages/services/src/session/taskIndexRepo.ts
       - packages/services/src/session/automationRepo.ts
-      - packages/services/src/session/offPeakTaskRepo.ts
       - packages/services/src/session/tasksDatabase/migrations.ts
     owner: conversation
   - id: storage
@@ -193,6 +192,9 @@ modules:
     roots:
       - apps/zcode-cli/packages/adapters/src/storage/session-store/schema
       - apps/zcode-cli/packages/adapters/tests/session-database-baseline.test.ts
+      - apps/zcode-cli/packages/adapters/tests/session-baseline-crash-recovery.test.ts
+      - apps/zcode-cli/packages/adapters/tests/fixtures/session-baseline-crash-process.ts
+      - apps/zcode-cli/packages/bootstrap/tests/helpers/session-selection-store.ts
       - apps/zcode-cli/packages/bootstrap/src/zcode-protocol/storage-startup.ts
     managed: true
     requires: [ sqlite-storage, shared, zcode-cli ]
@@ -222,27 +224,6 @@ modules:
       - packages/shared/src/feedback-privacy/contract.ts
     layers: { app: "." }
     owner: desktop
-  - id: conversation-telemetry-engine
-    roots: [ packages/shared/src/conversation-telemetry, packages/shared/vitest.config.ts ]
-    managed: true
-    requires: [ shared ]
-    publicEntrypoints:
-      - packages/shared/src/conversation-telemetry/index.ts
-      - packages/shared/src/conversation-telemetry/contract.ts
-      - packages/shared/src/conversation-telemetry/messageTelemetry.ts
-      - packages/shared/src/conversation-telemetry/providerTelemetryIdentity.ts
-      - packages/shared/src/conversation-telemetry/remoteTelemetryEvent.ts
-    layers: { app: "." }
-    owner: conversation
-  - id: conversation-telemetry-service
-    roots: [ packages/services/src/conversation-telemetry ]
-    managed: true
-    requires: [ shared, services, rpc, conversation-telemetry-engine ]
-    publicEntrypoints:
-      - packages/services/src/conversation-telemetry/remoteConversationTelemetry.ts
-      - packages/services/src/conversation-telemetry/contract.ts
-    layers: { app: "." }
-    owner: conversation
   - id: sqlite-storage
     roots:
       - packages/shared/src/sqlite-storage
@@ -314,7 +295,6 @@ modules:
       - shared
       - ui
       - conversation-workspace-target
-      - web-remote-control-ui
       - remote-connection-flow
       - data-sync
       - managed-worktree-ui
@@ -607,49 +587,6 @@ modules:
     layers:
       app: .
     owner: conversation
-  # web-remote-relay：由 architecture:adopt 登记
-  - id: web-remote-relay
-    roots:
-      - packages/shared/src/web-remote-relay
-    managed: true
-    requires: []
-    publicEntrypoints:
-      - packages/shared/src/web-remote-relay/index.ts
-      - packages/shared/src/web-remote-relay/contract.ts
-    layers:
-      contract: contract.ts
-      domain: domain
-      adapters: .
-    owner: remote
-    layerOrder:
-      - contract
-      - domain
-      - app
-      - adapters
-      - ui
-  # desktop-web-remote-relay：由 architecture:adopt 登记
-  - id: desktop-web-remote-relay
-    roots:
-      - packages/desktop/src/main/web-remote-relay
-    managed: true
-    requires:
-      - client
-      - desktop
-      - shared
-      - web-remote-relay
-    publicEntrypoints:
-      - packages/desktop/src/main/web-remote-relay/index.ts
-      - packages/desktop/src/main/web-remote-relay/contract.ts
-    layers:
-      contract: contract.ts
-      adapters: .
-    owner: remote
-    layerOrder:
-      - contract
-      - domain
-      - app
-      - adapters
-      - ui
   # mobile-ui：由 architecture:adopt 登记
   - id: mobile-ui
     roots:
@@ -666,64 +603,6 @@ modules:
     layers:
       contract: contract.ts
       ui: .
-    owner: remote
-    layerOrder:
-      - contract
-      - domain
-      - app
-      - adapters
-      - ui
-  # web-remote-control-ui：由 architecture:adopt 登记
-  - id: web-remote-control-ui
-    roots:
-      - packages/ui/src/web-remote-control
-    managed: true
-    requires:
-      - mobile-ui
-      - services
-      - shared
-      - ui
-    publicEntrypoints:
-      - packages/ui/src/web-remote-control/index.ts
-      - packages/ui/src/web-remote-control/contract.ts
-      - packages/ui/src/web-remote-control/WebRemoteControlDeviceHeader.tsx
-      - packages/ui/src/web-remote-control/app/useWebRemoteControlAuthSync.ts
-    layers:
-      contract: contract.ts
-      domain: domain
-      app: app
-      ui: .
-    owner: remote
-    layerOrder:
-      - contract
-      - domain
-      - app
-      - adapters
-      - ui
-  # web-remote-control：由 architecture:adopt 登记
-  - id: web-remote-control
-    roots:
-      - packages/web/src/web-remote-control
-    managed: true
-    requires:
-      - client
-      - mobile-ui
-      - shared
-      - ui
-      - web
-      - web-auth
-      - web-remote-relay
-    publicEntrypoints:
-      - packages/web/src/web-remote-control/index.ts
-      - packages/web/src/web-remote-control/contract.ts
-      - packages/web/src/web-remote-control/views.ts
-      - packages/web/src/web-remote-control/adapters/webRemoteControlThemeSeed.ts
-    layers:
-      contract: contracts
-      domain: domain
-      app: app
-      adapters: adapters
-      ui: ui
     owner: remote
     layerOrder:
       - contract
@@ -1166,31 +1045,6 @@ modules:
     layers:
       adapters: .
     owner: conversation
-  # conversation-share-interaction：由 architecture:adopt 登记
-  - id: conversation-share-interaction
-    roots:
-      - packages/ui/src/conversation-share-interaction
-    managed: true
-    requires:
-      - services
-      - shared
-      - ui
-    publicEntrypoints:
-      - packages/ui/src/conversation-share-interaction/index.ts
-      - packages/ui/src/conversation-share-interaction/contract.ts
-      - packages/ui/src/conversation-share-interaction/ConversationSharePopover.tsx
-      - packages/ui/src/conversation-share-interaction/ConversationShareExpiryPicker.tsx
-      - packages/ui/src/conversation-share-interaction/ConversationSharePreflightStatus.tsx
-      - packages/ui/src/conversation-share-interaction/ConversationShareWarningGroups.tsx
-      - packages/ui/src/conversation-share-interaction/conversationSharePopoverActions.ts
-      - packages/ui/src/conversation-share-interaction/conversationSharePreflightRequest.ts
-      - packages/ui/src/conversation-share-interaction/conversationSharePreflightResponse.ts
-      - packages/ui/src/conversation-share-interaction/conversationSharePreflightCache.ts
-      - packages/ui/src/conversation-share-interaction/SettingsShareManagement.tsx
-    layers:
-      contract: contract.ts
-      ui: .
-    owner: conversation
 
   # workspace-plugin-preview：由 architecture:adopt 登记
   - id: workspace-plugin-preview
@@ -1235,22 +1089,6 @@ modules:
     layers:
       adapters: .
     owner: desktop
-  # marketing-touch-controller：由 architecture:adopt 登记
-  - id: marketing-touch-controller
-    roots:
-      - packages/ui/src/marketing-touch-contract
-      - packages/ui/src/components/marketing-touch/marketingTouchController.ts
-    managed: true
-    requires:
-      - services
-      - shared
-      - ui
-    publicEntrypoints:
-      - packages/ui/src/components/marketing-touch/marketingTouchController.ts
-      - packages/ui/src/marketing-touch-contract/contract.ts
-    layers:
-      app: .
-    owner: desktop
   # data-sync-service：数据同步分类服务形状与本机设备同步状态（docs/remote/data-sync.md）
   - id: data-sync-service
     roots:
@@ -1266,22 +1104,6 @@ modules:
     layers:
       app: .
     owner: remote
-  # voice-input-service：Composer 语音输入的本机 Host ASR 连接（docs/chat/composer-voice-input.md）
-  - id: voice-input-service
-    roots:
-      - packages/services/src/voice-input
-    managed: true
-    requires:
-      - services
-      - shared
-      - rpc
-    publicEntrypoints:
-      - packages/services/src/voice-input/index.ts
-      - packages/services/src/voice-input/contract.ts
-      - packages/services/src/voice-input/node.ts
-    layers:
-      adapters: .
-    owner: desktop
   # provider-provisioning-status：数据同步页模型提供商读取 / 重试 Main 协调器的 Provisioning lane（R3 §8.3.6）
   - id: provider-provisioning-status
     roots:
@@ -1317,26 +1139,6 @@ modules:
       ui: .
     layerOrder: [ contract, domain, app, ui ]
     owner: remote
-  # voice-input：Composer 语音输入按钮、状态机与麦克风采集（docs/chat/composer-voice-input.md）
-  - id: voice-input
-    roots:
-      - packages/ui/src/voice-input
-    managed: true
-    requires:
-      - services
-      - shared
-      - ui
-      - shortcuts
-    publicEntrypoints:
-      - packages/ui/src/voice-input/index.ts
-      - packages/ui/src/voice-input/contract.ts
-    layers:
-      contract: contract.ts
-      domain: domain
-      adapters: adapters
-      ui: .
-    layerOrder: [ contract, domain, adapters, ui ]
-    owner: desktop
   # settings-scope：设置页 Scope 菜单按设备分组（docs/remote/data-sync.md「Scope 菜单按设备分组」）
   - id: settings-scope
     roots:
@@ -1396,30 +1198,6 @@ modules:
       - packages/shared/src/local-ttft/contract.ts
     layers:
       contract: .
-  # local-ttft-renderer：由 architecture:adopt 登记
-  - id: local-ttft-renderer
-    roots:
-      - packages/ui/src/v4/telemetry/local-ttft
-    managed: true
-    requires:
-      - shared
-      - ui
-    publicEntrypoints:
-      - packages/ui/src/v4/telemetry/local-ttft/contract.ts
-    layers:
-      ui: .
-  # local-ttft-desktop：由 architecture:adopt 登记
-  - id: local-ttft-desktop
-    roots:
-      - packages/desktop/src/renderer/src/local-ttft
-    managed: true
-    requires:
-      - shared
-      - ui
-    publicEntrypoints:
-      - packages/desktop/src/renderer/src/local-ttft/contract.ts
-    layers:
-      ui: .
   # local-ttft-cli：由 architecture:adopt 登记
   - id: local-ttft-cli
     roots:
@@ -1645,23 +1423,6 @@ modules:
     layers:
       adapters: .
     owner: desktop
-  # web-share-manage：由 architecture:adopt 登记
-  - id: web-share-manage
-    roots:
-      - packages/web/src/share-manage
-    managed: true
-    requires:
-      - shared
-      - ui
-      - web
-      - web-auth
-    publicEntrypoints:
-      - packages/web/src/share-manage/index.ts
-      - packages/web/src/share-manage/contract.ts
-      - packages/web/src/share-manage/mockConversationShareManageClient.ts
-    layers:
-      ui: .
-    owner: conversation
   # managed-worktree-shared：由 architecture:adopt 登记
   - id: managed-worktree-shared
     roots:
@@ -1865,21 +1626,6 @@ modules:
     layers:
       ui: .
     owner: conversation
-
-  - id: web-auth
-    roots:
-      - packages/web/src/auth
-    managed: true
-    requires:
-      - mobile-ui
-      - shared
-      - ui
-    publicEntrypoints:
-      - packages/web/src/auth/index.ts
-      - packages/web/src/auth/contract.ts
-    layers:
-      app: .
-    owner: identity
 
   - id: credential-security
     roots:
@@ -2156,10 +1902,6 @@ exceptions:
     paths:
       - apps/zcode-cli/packages/node-repl-host/src/cua-broker.ts
     reason: 已准入的 node_repl CUA broker 仅增透传可选 actionTitle 字段（node_repl cell title → badge 文字，docs/cua/producer/multi-session-cursor-overlay-spec.md §4.8）——cua-broker 按 ledger meta 构建的 requestContext 注入、parseContext 白名单补字段；签名、broker 形态与模块边界不变，不接管 zcode-cli 目录。
-  - id: conversation-share-manage-scope-passthrough-edit
-    rule: unmanaged-new-file
-    paths: [ packages/services/src/conversation-share/conversationShareConnectionScope.ts ]
-    reason: 已准入的分享 attachment 作用域包装只追加设置页分享管理的四个方法（docs/conversation-share-v1.md「设置页分享管理」）：桌面分支原样透传，手机远控分支拒绝；不改变 R3 受信连接、发布/导入作用域与模块边界，接管整个 services/conversation-share 目录（含既有超长文件）不在本次范围内。
   - id: conversation-selection-comment-quote-schema-edit
     rule: unmanaged-new-file
     paths: [ packages/shared/src/conversationSelection.ts ]
@@ -2194,7 +1936,6 @@ exceptions:
     paths:
       - packages/shared/src/project-access-token.ts
       - packages/shared/src/project-access-token-client.ts
-      - packages/services/src/model-provider/accountProjectTokenClient.ts
       - packages/services/src/credential/credentialService.ts
     reason: 已有项目 Token 与凭据存储增加派生缓存的局部恢复端口，并把换证请求失败按固定类别分码（ZCT-2111046389485834240）；已确认的 PAT 签发临时故障仅在原 pending 内重试一次，不扩展到 Key 创建或 OAuth；保持原有 owner 和共享文件锁，不接管全目录。
   - id: plugin-agent-permission-mode-restrict-only-existing-edit
@@ -2207,7 +1948,6 @@ exceptions:
     rule: unmanaged-new-file
     paths:
       - packages/ui/src/browser-use/EmbeddedBrowserPermissionPrompts.tsx
-      - packages/ui/src/hooks/useStartPlanRecommendation.ts
       - packages/ui/src/settings/DynamicWorkflowModeSetting.tsx
     reason: 已准入的存量文件只把 TID 导入从 @zcode/shared 根入口改为 @zcode/shared/test-ids 子路径（根入口不再导出 test-ids，以收窄受影响单测范围）；行为与模块边界不变，接管 ui 目录不在本次范围内。
   - id: settings-personalization-section-new-file
@@ -2246,24 +1986,14 @@ exceptions:
     rule: unmanaged-new-file
     paths: [ packages/desktop/src/host/sourceServerOperationLogs.ts ]
     reason: 已有连接日志封装透传 TransportContext 已定义的 level，使低版本 glibc 提示保留 warn；Host 仍是唯一日志 owner，签名与模块边界不变，接管整个 desktop 包不在本次范围内。
-  - id: client-config-public-field-unmanaged-edit
-    rule: unmanaged-new-file
-    paths: [ packages/shared/src/clientConfig.ts ]
-    reason: Existing upstream public config parser gains one validated recommendation field; ownership and module boundaries remain unchanged, and adopting the shared package is outside this change.
   - id: draft-model-migration-composer-files
     rule: unmanaged-new-file
     paths:
-      - packages/ui/src/v4/composer/draftModelMigration.ts
       - packages/ui/src/v4/composer/newTaskDraft.ts
-    reason: 服务端规则驱动的草稿模型迁移（docs/chat/draft-model-migration.md）。新增文件只含纯判定与本设备 localStorage 标记；newTaskDraft 仅额外返回 Recent 来源。草稿 owner 仍是 useDraftConfigControl，不新增模块、IO 通道或状态 owner；接管整个 ui 目录不在本次紧急上线范围内。
-  - id: highspeed-transcript-owner-existing-edit
-    rule: unmanaged-new-file
-    paths: [ packages/ui/src/highspeed/highspeedTurnHydration.ts ]
-    reason: 该文件已存在于集成基线；本次仅在既有 transcript 水合映射中保留稳定匿名 ownerKey，不新增模块、IO 或状态 owner。账号归属校验仍由 Host 执行，UI store 继续拥有临时查询占位。接管整个 UI 目录不在此变更范围，行为和验收见 docs/highspeed/highspeed-card-spec.md。
+    reason: 服务端规则驱动的草稿模型迁移（docs/chat/draft-model-migration.md）。newTaskDraft 仅额外返回 Recent 来源。草稿 owner 仍是 useDraftConfigControl，不新增模块、IO 通道或状态 owner；接管整个 ui 目录不在本次紧急上线范围内。
   - id: client-config-optional-authorization-existing-readers
     rule: unmanaged-new-file
     paths:
-      - packages/services/src/client-config/clientConfigService.ts
       - packages/provider-node/src/zcode-builtin-download.ts
     reason: 现有配置读取器新增宿主注入的可选 JWT，并隔离身份缓存和 CDN 请求头；不新增源码文件或改变服务与下载器的 owner，整包架构接管不属于本次请求头修复。
   - id: highspeed-fallback-snapshot-unmanaged-edit
@@ -2399,13 +2129,6 @@ exceptions:
   - id: workflow-share-unmanaged-new-files
     rule: unmanaged-new-file
     paths:
-      - packages/services/src/conversation-share/conversationShareInlineImages.ts
-      - packages/services/src/conversation-share/conversationShareWorkflowSnapshot.ts
-      - packages/shared/src/conversation-share-content.ts
-      - packages/shared/src/conversation-share-tool-presentation.ts
-      - packages/ui/src/v4/ConversationShareContent.tsx
-      - packages/ui/src/v4/ConversationShareWorkflow.tsx
-      - packages/ui/src/v4/conversationShareItems.ts
       - packages/ui/src/ToolCallBlocks/ToolPresentation.tsx
       - packages/ui/src/ToolCallBlocks/presentationCapabilities.tsx
       - packages/ui/src/ToolCallBlocks/renderers/list-models.tsx
@@ -2415,7 +2138,7 @@ exceptions:
       - packages/ui/src/chat-input-toolbar/thoughtLevelLabels.ts
       - packages/ui/src/components/workflow-timeline/subagent-model-label.ts
       - packages/desktop/src/main/fileApplications.ts
-    reason: Feature-branch files admitted path-exact; adopting conversation-share, tool presentation or renderer directories needs a separate module boundary refactor (same pattern as settings-machine-unmanaged-edit).
+    reason: Feature-branch files admitted path-exact; adopting tool presentation or renderer directories needs a separate module boundary refactor (same pattern as settings-machine-unmanaged-edit).
   # 既有 workflow 摘要 renderer 的展示调整；仅登记这两个文件，不放开整个 renderer 目录。
   - id: workflow-summary-row-existing-ui-edit
     rule: unmanaged-new-file
@@ -2441,9 +2164,6 @@ exceptions:
       - packages/ui/src/chat-input-toolbar/ComposerModelMenu.tsx
       - packages/ui/src/chat-input-toolbar/ComposerProviderMenu.tsx
       - packages/ui/src/chat-input-toolbar/ComposerTriggerTransition.tsx
-      - packages/ui/src/hooks/useComposerConnectionSwitch.ts
-      - packages/ui/src/lib/composerPlanGroups.ts
-      - packages/ui/src/lib/providerFamilyConnectionTransition.ts
       - packages/ui/src/prompt-editor/useComposerToolbarFit.ts
     reason: Composer model, provider and toolbar files reached staging without the MR architecture gate running; adopting the packages/ui composer toolbar needs a separate module boundary refactor.
   - id: google-provider-api-type-enum-edit
@@ -2494,22 +2214,6 @@ exceptions:
     rule: unmanaged-new-file
     paths: [ apps/zcode-cli/packages/core/src/tool/handlers/workflow-skill-gate.ts ]
     reason: 已入库的工作流技能门只更新一句注释，跟随 compaction 后读取状态改为只留补回的文件；门的判据、代码与 Core 模块边界不变，接管整个 tool 目录不在本次范围内。
-  - id: conversation-telemetry-existing-state-machine-size
-    rule: max-file-lines
-    paths:
-      - packages/shared/src/conversation-telemetry/conversationTelemetryEngine.ts
-      - packages/shared/src/conversation-telemetry/messageTelemetry.ts
-    reason: Relocate the existing renderer state machine and builders unchanged so desktop and execution share token/step semantics; retain one lifecycle owner instead of splitting state to meet line counts.
-  - id: conversation-telemetry-existing-state-machine-lint
-    rule: disable-count
-    paths:
-      - packages/shared/src/conversation-telemetry/conversationTelemetryEngine.ts
-      - packages/shared/src/conversation-telemetry/messageTelemetry.ts
-    reason: Preserve the two original file-length annotations while relocating the existing implementation.
-  - id: host-service-telemetry-existing-file
-    rule: unmanaged-new-file
-    paths: [ packages/desktop/src/host/hostServiceResourceTelemetry.ts ]
-    reason: Existing main-branch registration point gains a Host-only event and capability gate; adopting the whole Host runtime is outside this telemetry change.
   - id: browser-device-presets-export-unmanaged-new-files
     rule: unmanaged-new-file
     paths:
@@ -2545,11 +2249,6 @@ exceptions:
     rule: unmanaged-new-file
     paths: [ packages/ui/src/settings/FileTreeHtmlOpenSetting.tsx ]
     reason: The opt-in "open HTML in the built-in browser on click" switch (docs/browser-use/2026-11-03-browser-element-screenshot-and-live-reload-spec.md) is a self-contained settings row rendered by the existing unmanaged BrowserSettingsSection, following the ProactiveSuggestionsSetting pattern; adopting packages/ui/src/settings needs a separate module boundary refactor.
-  - id: request-verification-config-recovery-presentation
-    rule: unmanaged-new-file
-    paths:
-      - packages/ui/src/request-security-edition/errors.ts
-    reason: 在现有官方版本安全校验展示入口补充配置读取失败的分类与本地化，不改变状态 owner 或模块边界；公共 errors.ts 入口及其开源占位实现承接同一契约，沿用本条精确路径准入；接管整个 UI 安全校验目录不属于本次网络恢复修复。
   - id: node-repl-no-progress-hint-unmanaged-edit
     rule: unmanaged-new-file
     paths:
@@ -2590,17 +2289,11 @@ exceptions:
   - id: ui-more-locales-existing-edit
     rule: unmanaged-new-file
     paths:
-      - packages/desktop/src/host/hostSessionCreateTelemetry.ts
-      - packages/services/src/marketing-touch/marketingTouch.ts
-      - packages/services/src/marketing-touch/marketingTouchService.ts
-      - packages/shared/src/marketingTouch.ts
       - packages/ui/src/app-shell/WorkflowRunHoleParts.tsx
       - packages/ui/src/app-shell/WorkflowRunProvenance.tsx
-      - packages/ui/src/components/marketing-touch/MarketingDialogs.tsx
-      - packages/ui/src/components/marketing-touch/MarketingTouchProvider.tsx
       - packages/ui/src/components/workflow-timeline/WorkflowSettingsChangeRow.tsx
       - packages/ui/src/components/workflow-timeline/WorkflowTimelineFills.tsx
-    reason: 已准入的存量文件只把中英二选一的 locale 类型放宽为全部界面语言（X-Client-Language 带真实界面语言，投放内容仍按中英渲染），会话创建遥测接收 Host 界面语言，时间格式化传入界面语言；owner、签名形态与模块边界不变，接管 marketing-touch/workflow-timeline 目录不在本次范围内。
+    reason: 已准入的存量文件只把中英二选一的 locale 类型放宽为全部界面语言，时间格式化传入界面语言；owner、签名形态与模块边界不变，接管 workflow-timeline 目录不在本次范围内。
   - id: dwf-held-elsewhere-and-leftovers-existing-edit
     rule: unmanaged-new-file
     paths:
@@ -2728,7 +2421,3 @@ exceptions:
     rule: unmanaged-new-file
     paths: [ apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-config.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-holes.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-state.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/engine-world.ts, apps/zcode-cli/packages/dynamic-workflow/src/engine/errors.ts, apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-compile.ts ]
     reason: 已准入的引擎与编译产物只增加 world.run 的执行侧授权：脚本声明的命令集（确认窗展示的那一份）随编译产物进引擎、补全时与 askSpecs 一起换成有效脚本的，readWorld 在落 journal、进 driver 之前核验命令在集合里，不在即 UndeclaredWorldRun（docs/dynamic-workflow/authoring.md「Running commands」）。修的是没被批准的命令可经宿主桥静默执行的问题；不新增 owner、协议或模块边界，接管整个 zcode-cli 未受管模块不在本次范围内。
-  - id: linux-window-transform-state-unmanaged-new-file
-    rule: unmanaged-new-file
-    paths: [ packages/desktop/src/main/desktopWindowTransform.ts ]
-    reason: v4.2.0 已合入的 Linux 窗口缩放/拖动状态跟踪器（commit 3f367f4680），位于既有的 desktopWindowChrome.ts 同目录并仅由其调用以在非拖动期间移除外壳 clip-path；原提交漏登架构例外，不新增模块边界，接管整个 desktop 主进程目录不在本次开源同步范围内。

@@ -1,31 +1,21 @@
 # 个人构建行为约定
 
-本仓库用于个人自用构建，以下行为与上游默认值不同：
+本仓库用于纯本地 Windows 个人自用构建，以下行为与上游默认值不同：
 
-## 更新
+## 打包与分发（Windows + Inno Setup 6）
 
-- 更新检测与下载固定使用 `github.com/xiyewuqiu/ZCode` 的 GitHub Releases。
-- electron-updater 使用 generic provider，读取最新 Release 中的 `latest.yml` / `latest-mac.yml` / `latest-linux.yml`。
-- 打包版忽略 `ZCODE_UPDATE_FEED_URL` 与 `--zcode-update-feed-url`；开发态仍保留本地 feed 调试入口。
-- 启动时不再请求上游 `client/configs` 强制升级接口。
-- 手动升级、架构不匹配下载和更新日志链接统一指向最新 Release 页面。
+- 桌面端仅面向 Windows（x64 / arm64）构建，移除 macOS / Linux 打包目标及 `electron-updater` 自动更新链路。
+- 使用 `electron-builder --win --dir` 生成解包目录（`win-unpacked` / `win-arm64-unpacked`），再由 Inno Setup 6（默认 `D:\Application\DailyUse\Inno Setup 6\ISCC.exe` 或 `INNO_SETUP_ISCC`，脚本 `packages/desktop/build/installer.iss`，入口 `pnpm --filter @zcode/desktop run package:inno`）编译安装包。
 
-## 登录
+## 登录与账号服务
 
-- 首次启动不因缺少账号或可用 provider 自动打开登录页，直接进入工作区。
-- 上次 JWT 失效留下的重启标记只清理，不再自动弹出登录页。
-- 手动登录、provider 连接等显式入口保留。
+- 移除官方 ZCode 账号登录、Token 刷新、Coding Plan / Start Plan、加油包、营销触达、客户端灰度配置与官网收银台跳转；首次启动直接进入本地工作区。
+- 保留用户自行添加的 API Key / 自定义模型供应商、第三方 MCP OAuth、Bot 及 SSH / WSL / Docker 远程连接。
 
-## 模型设置
+## 网络、遥测与远端能力
 
-- 模型设置页不展示 Start Plan / Coding Plan 等账号套餐供应商，只保留用户自行添加的 API Key 供应商。
-- 账号套餐的详情、购买和状态卡片因没有导航入口而不再可达。
-
-## 网络与遥测
-
-- `@zcode/telemetry` 为纯 no-op：不采集、不排队、不上报。
-- 官方 OAuth、账号资料、Coding Plan、云端分享、反馈、营销、云内容、语音、客户端灰度配置等上游业务请求全部禁用；本地 SQLite、设置、provider、插件、MCP 与模型 API 保留。
-- 远程控制 relay 保留；它只做鉴权、配对、心跳与转发。
+- 完全移除上游 `@zcode/telemetry`、对话级埋点、云端对话分享、语音输入、日志反馈工单与手机 Web 远控 relay。
+- 保留独立本地 Web Server（`packages/server`、`packages/zcode-server-cli`、`packages/web`）、插件市场/本地插件、MCP、Skills、Automation / Cron 与 Dynamic Workflows；默认不上传任何本地日志或遥测数据。
 
 ## 上下文引擎与提示词增强
 
