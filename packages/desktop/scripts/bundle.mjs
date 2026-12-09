@@ -11,8 +11,7 @@ import { createRequire } from "node:module";
 import process from "node:process";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { collectRuntimeModuleClosureEntries } from "./runtime-dependency-closure.mjs";
-import { resolveDesktopProductIdentity } from "./desktop-product-identity.mjs";
+import { resolveExpectedAsarRuntimeClosureEntries } from "./desktop-runtime-manifest.mjs";
 import {
   findDesktopNativePackageViolations,
   parseAsarListWithPackState,
@@ -44,7 +43,6 @@ const DEFAULT_TARGET_OS = "win";
 const DEFAULT_TARGET_ARCH = "x64";
 const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
 const desktopDistRoot = resolve(desktopRoot, desktopDistDir);
-const desktopProductIdentity = resolveDesktopProductIdentity(process.env);
 
 const osAliasMap = new Map([
   ["win", "win"],
@@ -77,27 +75,6 @@ const artifactArchHintsByArch = {
   arm64: ["arm64", "aarch64"],
 };
 const commandStdoutMaxBuffer = 64 * 1024 * 1024;
-const requiredRuntimeModules = [
-  "module-details-from-path",
-  // services 里的代理探测会在运行时 require("undici")。
-  "undici",
-  // app 自签 CA 生成用 node-forge，它内部动态 require("crypto") 内联进 ESM main bundle 会崩，
-  // 因此作为外部依赖保留；生产包必须显式校验 app.asar 中存在该包，避免漏打导致启动即崩。
-  "node-forge",
-  // Main 静态依赖 PKIjs；收集其完整闭包并校验产物，避免 pnpm 去重后漏包。
-  "pkijs",
-  // 与 tsup external 对齐，保留 ZIP 解包器的 CommonJS 运行时边界。
-  "yauzl",
-  // Bugfix: 飞书 SDK 为了避开 Electron ESM 动态 require 崩溃会作为外部依赖保留，
-  // 生产包必须显式校验 app.asar 中存在该 scoped 包。
-  "@larksuiteoapi/node-sdk",
-  // ssh2 的关键依赖链（asn1/bcrypt-pbkdf/tweetnacl）若缺失，
-  // 连接远程 workspace 时会在 keyParser 阶段直接抛 MODULE_NOT_FOUND。
-  // 这里把 ssh2 关键依赖链纳入机械校验，避免坏包流出。
-  "asn1",
-  "bcrypt-pbkdf",
-  "tweetnacl",
-];
 const electronBuilderRetryCount = 3;
 const electronBuilderRetryDelayMs = 5_000;
 const electronBuilderHeartbeatIntervalMs = 30_000;
@@ -656,14 +633,13 @@ function verifyPackagedRuntimeDependencies(os, arch) {
     throw new Error(`打包产物包含越界 native 资源:\n- ${nativePackageViolations.join("\n- ")}`);
   }
 
-  const runtimeModules = collectRuntimeModuleClosureEntries(
-    requiredRuntimeModules,
-    runtimeModuleLookupRoots,
-  );
+  const runtimeModules = resolveExpectedAsarRuntimeClosureEntries({
+    moduleLookupRoots,
+    targetPlatformKey,
+  });
   const resolvableRuntimeModules = runtimeModules.filter((entry) => {
     if (!entry.sourceModulePath) {
-      // afterPack 会按当前平台实际可解析依赖注入；bundle 校验也需保持同口径。
-      // 否则在某些 CI 安装布局中会出现“注入阶段已跳过，但校验阶段仍硬失败”的误报。
+      // 只检查当前环境确实可解析的依赖，避免构建布局差异时误报。
       console.warn(
         `[bundle] runtime module not found in workspace, skip verify: ${entry.moduleName}; searched=${runtimeModuleLookupRoots
           .map((lookupRoot) => resolve(lookupRoot, "node_modules", entry.moduleName))

@@ -1,12 +1,29 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { runInNewContext } from "node:vm";
 
 const runtimeRequire = createRequire(import.meta.url);
 const GENERATED_SOURCE_ASSIGNMENT = /const source\s*=\s*/;
+export const BUNDLED_PLAYWRIGHT_INJECTED_SCRIPT_ASSET_RELATIVE_PATH = join(
+  "assets",
+  "playwright-injected-script-source.js",
+);
 
 let cachedSource: string | undefined;
+
+function resolveGeneratedSourcePath(): string {
+  const bundledPath = join(
+    import.meta.dirname,
+    BUNDLED_PLAYWRIGHT_INJECTED_SCRIPT_ASSET_RELATIVE_PATH,
+  );
+  if (existsSync(bundledPath)) {
+    return bundledPath;
+  }
+
+  const packageJsonPath = runtimeRequire.resolve("playwright-core/package.json");
+  return join(dirname(packageJsonPath), "lib", "generated", "injectedScriptSource.js");
+}
 
 function readStringLiteralEnd(source: string, start: number): number {
   const quote = source[start];
@@ -37,13 +54,7 @@ function readStringLiteralEnd(source: string, start: number): number {
 export function getPlaywrightInjectedScriptSource(): string {
   if (cachedSource) return cachedSource;
 
-  const packageJsonPath = runtimeRequire.resolve("playwright-core/package.json");
-  const generatedSourcePath = join(
-    dirname(packageJsonPath),
-    "lib",
-    "generated",
-    "injectedScriptSource.js",
-  );
+  const generatedSourcePath = resolveGeneratedSourcePath();
   const generatedModule = readFileSync(generatedSourcePath, "utf8");
   const assignment = GENERATED_SOURCE_ASSIGNMENT.exec(generatedModule);
   if (!assignment) {

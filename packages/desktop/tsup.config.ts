@@ -4,6 +4,10 @@ import { pathToFileURL } from "node:url";
 import { defineConfig } from "tsup";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
 import { resolveDesktopProductFlavor } from "./scripts/desktop-product-identity.mjs";
+import {
+  DESKTOP_NODE_RUNTIME_EXTERNALS,
+  stagePlaywrightInjectedScriptAsset,
+} from "./scripts/desktop-runtime-manifest.mjs";
 const { copyGenUiRuntimeAssets } = await import(
   pathToFileURL(resolve(import.meta.dirname, "scripts/gen-ui-runtime-assets.mjs")).href
 );
@@ -20,10 +24,6 @@ const buildTimeConfigDefines = createBuildTimeConfigDefines(
 );
 
 const buildMetadata = getBuildMetadata();
-
-function resolveZCodeEnv(value: string | undefined): "test" | "production" {
-  return value?.trim().toLowerCase() === "production" ? "production" : "test";
-}
 
 // 手动加载 .env 文件，tsup 不像 Vite 会自动读取 .env.*；这些文件只提供链接常量。
 function loadEnvFiles(): Record<string, string> {
@@ -131,20 +131,7 @@ function createSharedDefines() {
   };
 }
 
-const desktopNodeRuntimeExternals = [
-  "electron",
-  "node-pty",
-  "@napi-rs/keyring",
-  "ssh2",
-  "undici",
-  "@larksuiteoapi/node-sdk",
-  "yaml",
-  // node-forge 内部用动态 require("crypto")，内联进 ESM main/host bundle 后 Electron 会报
-  // Dynamic require of "crypto" is not supported。和 undici 同样保留为运行时外部依赖。
-  "node-forge",
-  // ZIP 解包器内部依赖 CommonJS require("fs")，不能内联到 ESM main/host 产物。
-  "yauzl",
-];
+const desktopNodeRuntimeExternals = DESKTOP_NODE_RUNTIME_EXTERNALS;
 
 function createDevReadyMarkerHook(
   target: "main" | "host" | "preload" | "scheduler" | "extension-host",
@@ -196,6 +183,21 @@ export default defineConfig([
     // 修复原因：main/host 同时 watch 且共享 out 根目录时，默认 chunk 命名会互相覆盖，
     // 可能让 main 的 import 指向被 host 刚重写的 chunk，触发“缺少命名导出”的偶发启动报错。
     // 这里按目标分目录输出 chunk，确保并发构建下产物隔离。
+    esbuildPlugins: [
+      {
+        name: "zcode-copy-playwright-injected-script",
+        setup(build) {
+          build.onEnd((result) => {
+            if (result.errors.length === 0) {
+              stagePlaywrightInjectedScriptAsset({
+                desktopPackageRoot: import.meta.dirname,
+                outMainDir: resolve(import.meta.dirname, "out", "main"),
+              });
+            }
+          });
+        },
+      },
+    ],
     esbuildOptions(options) {
       applyDesktopTsupEsbuildSecurityOptions(options);
       options.chunkNames = "main/chunk-[hash]";

@@ -18,6 +18,7 @@ packages/desktop/.e2e-home-*/
 packages/desktop/.e2e-artifacts/
 packages/desktop/.e2e-cache/
 packages/desktop/.e2e-network-capture/
+packages/desktop/.packaged-node-modules/
 *.tsbuildinfo
 .DS_Store
 coverage/

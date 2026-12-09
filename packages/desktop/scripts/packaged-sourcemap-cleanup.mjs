@@ -76,6 +76,22 @@ export function removeSourceMapFilesInDirectory(rootDir) {
   return summary;
 }
 
+export function hasSourceMappingUrlReferencesInDirectory(rootDir) {
+  let found = false;
+  walkFiles(rootDir, (filePath) => {
+    if (found || !SOURCEMAP_REFERENCE_EXTENSIONS.has(extname(filePath))) {
+      return;
+    }
+    const source = readFileSync(filePath, "utf8");
+    if (SOURCE_MAPPING_URL_LINE_RE.test(source) || SOURCE_MAPPING_URL_BLOCK_RE.test(source)) {
+      found = true;
+    }
+    SOURCE_MAPPING_URL_LINE_RE.lastIndex = 0;
+    SOURCE_MAPPING_URL_BLOCK_RE.lastIndex = 0;
+  });
+  return found;
+}
+
 export async function cleanupPackagedSourcemaps({
   appAsarPath,
   resourcesDir,
@@ -84,9 +100,10 @@ export async function cleanupPackagedSourcemaps({
   runTimedAsync,
   replaceAppAsarFromStaging,
   pruneStagingDirectory = null,
+  skipAppAsar = false,
   logger = console,
 }) {
-  if (existsSync(appAsarPath)) {
+  if (!skipAppAsar && existsSync(appAsarPath)) {
     mkdirSync(tmpdir(), { recursive: true });
     const stagingDir = mkdtempSync(resolve(tmpdir(), "zcode-app-asar-sourcemap-"));
     try {

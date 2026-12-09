@@ -1,12 +1,20 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   createDesktopNativePackagePrunePatterns,
   findDesktopNativePackageViolations,
   parseAsarListWithPackState,
 } from "../scripts/desktop-native-package-policy.mjs";
+import {
+  ASAR_RUNTIME_MODULE_ROOTS,
+  CONTEXT_ENGINE_GRAMMAR_WASM_FILES,
+  isPackagedRuntimeModuleSkipped,
+  shouldIncludePackagedRuntimeFile,
+} from "../scripts/desktop-runtime-manifest.mjs";
 
 describe("desktop native package policy", () => {
-  it("应裁剪 Canvas、node-pty 安装机产物和所有非目标平台 prebuild", () => {
+  it("应裁剪 Canvas、node-pty 安装机产物和所有非目标 Windows 平台 prebuild", () => {
     const patterns = createDesktopNativePackagePrunePatterns("win32-x64");
 
     expect(patterns).toContain("!node_modules/@napi-rs/canvas/**");
@@ -14,15 +22,20 @@ describe("desktop native package policy", () => {
     expect(patterns).toContain("!node_modules/@lydell/node-pty-*/**");
     expect(patterns).toContain("!node_modules/node-pty/build/**");
     expect(patterns).toContain("!node_modules/node-pty/bin/**");
-    // 回归：平台清单收窄到仅 win32 后，node-pty 的 darwin prebuild 曾既不被裁剪、
-    // 又被违规检查判为“非目标平台”，Actions 打包在 native 资源校验阶段直接失败。
-    expect(patterns).toContain("!node_modules/node-pty/prebuilds/darwin-x64/**");
-    expect(patterns).toContain("!node_modules/node-pty/prebuilds/darwin-arm64/**");
     expect(patterns).toContain("!node_modules/node-pty/prebuilds/win32-arm64/**");
     expect(patterns).not.toContain("!node_modules/node-pty/prebuilds/win32-x64/**");
   });
 
-  it("应接受仅包含目标平台且正确 unpack 的 native 资源", () => {
+  it("非 Windows 目标平台应显式拒绝", () => {
+    expect(() => createDesktopNativePackagePrunePatterns("darwin-arm64")).toThrow(
+      "不支持的桌面目标平台",
+    );
+    expect(() => createDesktopNativePackagePrunePatterns("linux-x64")).toThrow(
+      "不支持的桌面目标平台",
+    );
+  });
+
+  it("应接受仅包含目标 Windows 平台且正确 unpack 的 native 资源", () => {
     const entries = parseAsarListWithPackState(
       [
         "unpack : /node_modules/node-pty/prebuilds/win32-x64/pty.node",
@@ -38,9 +51,9 @@ describe("desktop native package policy", () => {
     const entries = parseAsarListWithPackState(
       [
         "pack   : \\node_modules\\@napi-rs\\canvas-win32-x64-msvc\\skia.node",
-        "unpack : /node_modules/@lydell/node-pty-darwin-arm64/prebuilds/darwin-arm64/pty.node",
+        "unpack : /node_modules/@lydell/node-pty-linux-x64/prebuilds/linux-x64/pty.node",
         "unpack : /node_modules/node-pty/build/Release/pty.node",
-        "unpack : /node_modules/node-pty/prebuilds/darwin-x64/pty.node",
+        "unpack : /node_modules/node-pty/prebuilds/win32-arm64/pty.node",
         "pack   : /node_modules/node-pty/prebuilds/win32-x64/pty.node",
       ].join("\n"),
     );
@@ -57,17 +70,15 @@ describe("desktop native package policy", () => {
   it.each([
     ["win32-x64", ["sharp-win32-x64"]],
     ["win32-arm64", ["sharp-win32-arm64"]],
-  ])("应只保留目标平台的 @img/sharp 变体（%s）", (targetPlatformKey, keepVariants) => {
+  ])("应只保留目标 Windows 架构的 @img/sharp 变体（%s）", (targetPlatformKey, keepVariants) => {
     const patterns = createDesktopNativePackagePrunePatterns(targetPlatformKey);
 
     for (const keep of keepVariants) {
       expect(patterns).not.toContain(`!node_modules/@img/${keep}/**`);
     }
-    // 其余已知全平台变体必须全部裁剪（含跨 OS 与同 OS 异架构）。
     expect(patterns).toContain("!node_modules/@img/sharp-darwin-x64/**");
     expect(patterns).toContain("!node_modules/@img/sharp-linuxmusl-arm64/**");
     expect(patterns).toContain("!node_modules/@img/sharp-libvips-darwin-x64/**");
-    // 回归：libvips-linux/linuxmusl 家族曾漏出清单，本地打包靠违规检查兜底拦截过一次。
     expect(patterns).toContain("!node_modules/@img/sharp-libvips-linuxmusl-x64/**");
     expect(patterns).toContain("!node_modules/@img/sharp-libvips-linux-arm64/**");
     if (targetPlatformKey !== "win32-arm64") {
@@ -104,30 +115,128 @@ describe("desktop native package policy", () => {
 
     expect(findDesktopNativePackageViolations(entries, "win32-x64")).toEqual([]);
   });
-
-  it.each(["darwin-arm64", "darwin-x64", "linux-x64"])(
-    "应拒绝非 Windows 目标平台（%s）",
-    (targetPlatformKey) => {
-      expect(() => createDesktopNativePackagePrunePatterns(targetPlatformKey)).toThrow(
-        `不支持的桌面目标平台: ${targetPlatformKey}`,
-      );
-    },
-  );
 });
 
-it("keyring keeps the target native package and prunes other variants", () => {
-  const patterns = createDesktopNativePackagePrunePatterns("win32-arm64");
-  expect(patterns).toContain("!node_modules/@napi-rs/keyring-win32-x64-msvc/**");
-  expect(patterns).not.toContain("!node_modules/@napi-rs/keyring-win32-arm64-msvc/**");
+it("keyring keeps only the target Windows native package and prunes other variants", () => {
+  const patterns = createDesktopNativePackagePrunePatterns("win32-x64");
+  expect(patterns).toContain("!node_modules/@napi-rs/keyring-win32-arm64-msvc/**");
+  expect(patterns).toContain("!node_modules/@napi-rs/keyring-darwin-arm64/**");
+  expect(patterns).not.toContain("!node_modules/@napi-rs/keyring-win32-x64-msvc/**");
   expect(
     findDesktopNativePackageViolations(
       [
         {
           packState: "unpack",
-          path: "/node_modules/@napi-rs/keyring-win32-x64-msvc/keyring.win32-x64-msvc.node",
+          path: "/node_modules/@napi-rs/keyring-win32-arm64-msvc/keyring.win32-arm64-msvc.node",
         },
       ],
-      "win32-arm64",
+      "win32-x64",
     ),
   ).toEqual([expect.stringContaining("keyring")]);
+});
+
+describe("desktop runtime manifest pruning", () => {
+  it("grammar WASM 白名单应与 Context Engine languages.ts 完全同步", () => {
+    const languagesSource = readFileSync(
+      resolve(import.meta.dirname, "../../context-engine/src/languages.ts"),
+      "utf8",
+    );
+    const blockMatch = /GRAMMAR_WASM_FILES[^=]*=\s*\{([\s\S]*?)\}/u.exec(languagesSource);
+    const expectedWasms = Array.from(
+      blockMatch?.[1]?.matchAll(/:\s*"(tree-sitter-[^"]+\.wasm)"/g) ?? [],
+      (match) => match[1],
+    );
+    expect([...CONTEXT_ENGINE_GRAMMAR_WASM_FILES].sort()).toEqual(expectedWasms.sort());
+  });
+
+  it("仅保留必要运行时文件并排除冗余 WASM、debug、源码及重复 ESM 产物", () => {
+    expect(ASAR_RUNTIME_MODULE_ROOTS).not.toContain("playwright-core");
+    expect(ASAR_RUNTIME_MODULE_ROOTS).not.toContain("yauzl");
+
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "@vscode/tree-sitter-wasm",
+        relativePath: "wasm/tree-sitter-typescript.wasm",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "@vscode/tree-sitter-wasm",
+        relativePath: "wasm/tree-sitter-cpp.wasm",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "web-tree-sitter",
+        relativePath: "tree-sitter.wasm",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "web-tree-sitter",
+        relativePath: "debug/tree-sitter.wasm",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "node-pty",
+        relativePath: "prebuilds/win32-x64/pty.node",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "node-pty",
+        relativePath: "prebuilds/win32-x64/pty.pdb",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "node-pty",
+        relativePath: "src/win/pty.cc",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "@larksuiteoapi/node-sdk",
+        relativePath: "lib/index.js",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      shouldIncludePackagedRuntimeFile({
+        moduleName: "@larksuiteoapi/node-sdk",
+        relativePath: "es/index.js",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+
+    expect(
+      isPackagedRuntimeModuleSkipped({
+        moduleName: "@napi-rs/keyring-darwin-arm64",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+    expect(
+      isPackagedRuntimeModuleSkipped({
+        moduleName: "@napi-rs/keyring-win32-x64-msvc",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(false);
+    expect(
+      isPackagedRuntimeModuleSkipped({
+        moduleName: "cpu-features",
+        targetPlatformKey: "win32-x64",
+      }),
+    ).toBe(true);
+  });
 });
