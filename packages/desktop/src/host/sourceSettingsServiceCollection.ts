@@ -1,8 +1,6 @@
 import {
   ServiceCollection,
   ICredentialService,
-  IOAuthService,
-  ICodingPlanSubscriptionService,
   ISettingService,
   ISystemService,
   ISourceServerWorkspaceService,
@@ -66,14 +64,6 @@ export function createSourceSettingsServiceCollection(
     .register(
       ICredentialService,
       read(ICredentialService, (accessor) => accessor.credentialService),
-    )
-    .register(
-      IOAuthService,
-      read(IOAuthService, (accessor) => accessor.oauthService),
-    )
-    .register(
-      ICodingPlanSubscriptionService,
-      read(ICodingPlanSubscriptionService, (accessor) => accessor.codingPlanSubscriptionService),
     )
     .register(
       ISettingService,

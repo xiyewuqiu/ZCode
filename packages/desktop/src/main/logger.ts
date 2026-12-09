@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createLocalTtftLogQueue, formatTimestamp } from "@zcode/shared";
+import { formatTimestamp } from "@zcode/shared";
 import { getAppConfigDir, maybeThrowInjectedFsFault } from "@zcode/services/node";
 import { isElectronAppPackaged } from "./desktopElectronApp.js";
 import { cleanupExpiredLogFiles, LOG_RETENTION_DAYS } from "./logRetention.js";
@@ -92,25 +92,6 @@ let logRetentionTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
   }
 }, LOG_RETENTION_START_DELAY_MS);
 logRetentionTimer.unref?.();
-
-let reportedTtftDrops = 0;
-const localTtftLogs = createLocalTtftLogQueue(async (entries, dropped) => {
-  const files = new Map<string, string>();
-  for (const entry of entries) files.set(entry.path, (files.get(entry.path) ?? "") + entry.line);
-  for (const [path, contents] of files) {
-    await mkdir(dirname(path), { recursive: true });
-    maybeThrowInjectedFsFault({ operation: "appendFile", path });
-    const loss =
-      dropped > reportedTtftDrops
-        ? `[ttft] ${JSON.stringify({ event: "ttft.log.dropped", count: dropped })}\n`
-        : "";
-    await appendFile(path, loss + contents, "utf8");
-    reportedTtftDrops = dropped;
-  }
-});
-export async function flushLocalTtftLogs(): Promise<void> {
-  await localTtftLogs.flush();
-}
 
 function formatDate(date: Date): string {
   const y = date.getFullYear();
@@ -268,11 +249,6 @@ function write(level: LogLevel, source: string, ...args: unknown[]) {
   const line = `[${ts}] [${level}] [pid:${pid}] [${source}] ${message}\n`;
   const logDir = getLogDir();
   const filePath = join(logDir, `${formatDate(now)}.log`);
-  // TTFT 会经过 renderer IPC 和 host relay；只分流专用标记，避免观测同步写盘拖慢被测链路。
-  if (message.includes("[ttft] ")) {
-    localTtftLogs.enqueue({ path: filePath, line });
-    return;
-  }
 
   // 同时保留 console 输出，方便开发调试；console 也加时间戳和 PID，与文件格式对齐
   safeConsoleWrite(level, `[${ts}] [pid:${pid}] [${source}]`, ...args);
@@ -318,17 +294,4 @@ export const logger = {
 
   /** renderer 日志通过 IPC 传入后调用此方法写入同一文件 */
   fromRenderer: (level: LogLevel, args: unknown[]) => write(level, "renderer", ...args),
-};
-
-/**
- * Web remote control relay message trace 专用日志。
- * 仅用于高频链路排障，独立落盘避免淹没主日志文件。
- */
-export const webRemoteControlRelayLogger = {
-  info: (...args: unknown[]) =>
-    writeDedicated("web-remote-control-relay", "info", "web-remote-control-relay", ...args),
-  warn: (...args: unknown[]) =>
-    writeDedicated("web-remote-control-relay", "warn", "web-remote-control-relay", ...args),
-  error: (...args: unknown[]) =>
-    writeDedicated("web-remote-control-relay", "error", "web-remote-control-relay", ...args),
 };

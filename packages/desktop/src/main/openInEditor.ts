@@ -339,26 +339,17 @@ export async function openInEditor(
     const applicationPath = await resolveFileApplicationPath(fileApp);
     if (!applicationPath) return { success: false, error: "application is not installed" };
     try {
-      if (process.platform === "darwin") {
-        await execFileAsync("open", [
-          "-a",
-          applicationPath,
-          path,
-          ...(fileApp.launchArgs?.length ? ["--args", ...fileApp.launchArgs] : []),
-        ]);
-      } else {
-        // 阅读器可能长时间运行并输出日志；不能用 execFile 缓冲输出或等待其退出。
-        const child = spawn(applicationPath, [...(fileApp.launchArgs ?? []), path], {
-          detached: true,
-          stdio: "ignore",
-          windowsHide: false,
-        });
-        await new Promise<void>((resolve, reject) => {
-          child.once("spawn", resolve);
-          child.once("error", reject);
-        });
-        child.unref();
-      }
+      // 阅读器可能长时间运行并输出日志；不能用 execFile 缓冲输出或等待其退出。
+      const child = spawn(applicationPath, [...(fileApp.launchArgs ?? []), path], {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false,
+      });
+      await new Promise<void>((resolve, reject) => {
+        child.once("spawn", resolve);
+        child.once("error", reject);
+      });
+      child.unref();
       return { success: true };
     } catch (error) {
       logger.warn("[editors] 打开文件应用失败", { editorId, path, error: stringifyError(error) });

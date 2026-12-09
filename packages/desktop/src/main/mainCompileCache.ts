@@ -36,7 +36,7 @@ export function enableMainCompileCache(): string | undefined {
 }
 
 /**
- * 子进程（Host / scheduler / extension-host / preinstalled-tools）没有自己的 bootstrap，
+ * 子进程（Host / scheduler / extension-host）没有自己的 bootstrap，
  * 通过 NODE_COMPILE_CACHE 继承同一目录；未成功启用时返回 undefined，避免下发无效路径。
  */
 export function resolveChildProcessCompileCacheDir(): string | undefined {

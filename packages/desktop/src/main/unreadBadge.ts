@@ -20,9 +20,8 @@ export function maxWindowUnreadCounts(windowUnreadCountMap: ReadonlyMap<number, 
   return maxUnreadCount;
 }
 
-// 应用级 badge：macOS Dock / Linux LauncherEntry。spec 见 docs/desktop/windows-taskbar-unread-badge.md
-export function supportsAppUnreadBadge(platform: NodeJS.Platform): boolean {
-  return platform === "darwin" || platform === "linux";
+export function supportsAppUnreadBadge(_platform: NodeJS.Platform): boolean {
+  return false;
 }
 
 // Windows 的 app.setBadgeCount 是 no-op，任务栏角标要走窗口级 overlay（setOverlayIcon）。
@@ -42,14 +41,9 @@ export function resolveBadgeOverlayLabel(totalUnreadCount: number): string | nul
 export function syncUnreadBadgeForPlatform(options: {
   platform: NodeJS.Platform;
   totalUnreadCount: number;
-  setBadgeCount: AppBadgeSetter;
+  setBadgeCount?: AppBadgeSetter;
   applyOverlay: (label: string | null) => void;
 }): void {
-  if (supportsAppUnreadBadge(options.platform)) {
-    options.setBadgeCount(options.totalUnreadCount);
-    return;
-  }
-
   if (supportsWindowOverlayBadge(options.platform)) {
     options.applyOverlay(resolveBadgeOverlayLabel(options.totalUnreadCount));
   }

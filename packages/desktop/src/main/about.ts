@@ -200,13 +200,9 @@ export function formatAboutCopyright(
 }
 
 export function formatAboutOptimizationLine(
-  snapshot: Pick<AboutSnapshot, "osPlatform" | "osArch">,
-  locale: Locale = DEFAULT_LOCALE,
+  _snapshot: Pick<AboutSnapshot, "osPlatform" | "osArch">,
+  _locale: Locale = DEFAULT_LOCALE,
 ): string {
-  if (snapshot.osPlatform === "darwin" && snapshot.osArch === "arm64") {
-    return getAboutMessages(locale).optimizedForAppleSilicon;
-  }
-
   return "";
 }
 

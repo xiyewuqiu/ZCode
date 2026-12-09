@@ -16,9 +16,15 @@ import {
 } from "@zcode/shared";
 import { logger } from "./logger.js";
 import { configureNetworkCaptureHost, observeNetworkWindow } from "./resourceManagerNetwork.js";
-import { normalizeElectronCpuToMachinePercent } from "./electronCpuNormalization.js";
-import type { ChromiumProcessRolePids } from "./processResourceRoleClassifier.js";
 import { buildAuxiliaryRendererName } from "./resourceManagerProcessNames.js";
+
+export interface ChromiumProcessRolePids {
+  mainPid: number;
+  mainWindowRendererPids: ReadonlySet<number>;
+  guestRendererPids: ReadonlySet<number>;
+  hostPids: ReadonlySet<number>;
+  schedulerPids: ReadonlySet<number>;
+}
 import {
   forgetHostResourceUsage,
   requestHostResourceUsage,
@@ -323,14 +329,12 @@ function collectElectronProcesses(): ResourceUsageProcess[] {
   const metricsByPid = new Map(metrics.map((m) => [m.pid, m]));
   const assigned = new Set<number>();
   const rows: ResourceUsageProcess[] = [];
-  const logicalCpuCount = os.cpus().length;
 
   const metricsOf = (pid: number): { cpuPercent: number; memoryBytes: number } => {
     const metric = metricsByPid.get(pid);
+    const cpuUsage = metric?.cpu.percentCPUUsage;
     return {
-      cpuPercent: normalizeElectronCpuToMachinePercent(metric?.cpu.percentCPUUsage, {
-        logicalCpuCount,
-      }),
+      cpuPercent: typeof cpuUsage === "number" && Number.isFinite(cpuUsage) ? cpuUsage : 0,
       // getAppMetrics 的 workingSetSize 单位是 KB
       memoryBytes: (metric?.memory.workingSetSize ?? 0) * 1024,
     };

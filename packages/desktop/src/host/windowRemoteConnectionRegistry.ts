@@ -146,7 +146,7 @@ interface LogicalSession<TServices, TCapabilities> {
   workspacePath?: string;
   workspaceIdentity?: string;
   workspacePurpose?: WorkspacePurpose;
-  legacyWorkspaceIdentity?: string;
+  routeWorkspaceIdentity?: string;
   generation: number;
   state: WindowRemoteConnectionState;
   sourceAvailability: "online" | "offline";
@@ -242,7 +242,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       sourceServerId: string;
       workspacePath: string;
       stableWorkspaceIdentity: string;
-      legacyRouteHint?: string;
+      routeWorkspaceIdentity?: string;
       signal?: AbortSignal;
     },
   ) => Promise<void>;
@@ -298,7 +298,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
 
   /**
    * Source 身份已知后，logical session 的 workspace identity/workspaceKey 只允许是
-   * `remote:server:<sourceServerId>:<path>`；调用方传入的 route identity 只保留为 legacyRouteHint。
+   * `remote:server:<sourceServerId>:<path>`；调用方传入的 route identity 只保留为 routeWorkspaceIdentity。
    * 握手上线、Source owner 转交、在线 entry 直接 join 三条路径必须共用这一处规则。
    */
   function applyStableWorkspaceIdentity(
@@ -307,7 +307,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
   ): void {
     session.sourceServerId = sourceServerId;
     if (!session.workspacePath) return;
-    session.legacyWorkspaceIdentity ??= session.workspaceIdentity;
+    session.routeWorkspaceIdentity ??= session.workspaceIdentity;
     session.workspaceIdentity = buildServerRemoteWorkspaceIdentity({
       serverId: sourceServerId,
       workspacePath: session.workspacePath,
@@ -651,9 +651,6 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
             sourceServerId: session.sourceServerId,
             workspacePath: session.workspacePath,
             stableWorkspaceIdentity: session.workspaceIdentity,
-            ...(session.legacyWorkspaceIdentity
-              ? { legacyRouteHint: session.legacyWorkspaceIdentity }
-              : {}),
             ...(signal ? { signal } : {}),
           })
         : null;
@@ -1251,7 +1248,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       ...(params.workspacePath ? { workspacePath: params.workspacePath } : {}),
       ...(workspaceIdentity ? { workspaceIdentity } : {}),
       ...(params.workspacePurpose ? { workspacePurpose: params.workspacePurpose } : {}),
-      ...(params.workspaceIdentity ? { legacyWorkspaceIdentity: params.workspaceIdentity } : {}),
+      ...(params.workspaceIdentity ? { routeWorkspaceIdentity: params.workspaceIdentity } : {}),
       generation: 1,
       state: initialEntry.state === "online" ? "online" : "connecting",
       sourceAvailability: initialEntry.state === "online" ? "online" : "offline",
@@ -1457,7 +1454,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     workspacePath: string;
     workspaceIdentity: string;
     workspacePurpose?: WorkspacePurpose;
-    legacyWorkspaceIdentity?: string;
+    routeWorkspaceIdentity?: string;
     signal?: AbortSignal;
   }): Promise<void> {
     const session = sessionsById.get(params.remoteSessionId);
@@ -1472,7 +1469,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     };
     const previousSession = {
       workspacePath: session.workspacePath,
-      legacyWorkspaceIdentity: session.legacyWorkspaceIdentity,
+      routeWorkspaceIdentity: session.routeWorkspaceIdentity,
       workspaceIdentity: session.workspaceIdentity,
       workspacePurpose: session.workspacePurpose,
       generation: session.generation,
@@ -1482,7 +1479,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       workspaceReadyState: session.workspaceReadyState,
     };
     session.workspacePath = params.workspacePath;
-    session.legacyWorkspaceIdentity = params.legacyWorkspaceIdentity ?? params.workspaceIdentity;
+    session.routeWorkspaceIdentity = params.routeWorkspaceIdentity ?? params.workspaceIdentity;
     session.workspaceIdentity = session.sourceServerId
       ? buildServerRemoteWorkspaceIdentity({
           serverId: session.sourceServerId,
@@ -1512,7 +1509,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
           workspaceGeneration: session.workspaceGeneration,
         };
         session.workspacePath = previousSession.workspacePath;
-        session.legacyWorkspaceIdentity = previousSession.legacyWorkspaceIdentity;
+        session.routeWorkspaceIdentity = previousSession.routeWorkspaceIdentity;
         session.workspaceIdentity = previousSession.workspaceIdentity;
         session.workspacePurpose = previousSession.workspacePurpose;
         session.generation = previousSession.generation;

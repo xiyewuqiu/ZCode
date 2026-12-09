@@ -12,11 +12,7 @@ import {
 } from "pkijs";
 import { readFileSync } from "node:fs";
 import type { ProxyConfig, Session } from "electron";
-import electronUpdater from "electron-updater";
 import { EMBEDDED_BROWSER_PARTITION } from "./browserDataManager.js";
-
-// electron-updater 是 CommonJS；命名导入在正式 ESM 包中会导致主进程加载失败。
-const { autoUpdater } = electronUpdater;
 
 interface DesktopNetworkPolicySettings {
   httpProxy?: string;
@@ -76,14 +72,6 @@ export async function applyDesktopChromiumNetworkPolicies(
       session: sessionProvider.defaultSession,
       allowInsecure: false,
       // ZCode 自身对后端与模型 API 的出口，收敛到设置页的显式配置，不被本机系统代理左右。
-      fallbackProxyMode: "direct" as const,
-    },
-    {
-      name: "auto-updater",
-      // 更新器使用独立 Session；只配置 defaultSession 会让设置页代理和 CA 对下载无效。
-      // 从公开入口取得实际传输 Session，避免复制 electron-updater 内部的 partition 名称。
-      session: autoUpdater.netSession,
-      allowInsecure: false,
       fallbackProxyMode: "direct" as const,
     },
     {

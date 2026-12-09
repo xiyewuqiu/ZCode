@@ -11,26 +11,6 @@ import { BrowserWindow, dialog } from "electron";
  * 后缀表按平台拆分：只列该平台交给系统打开会执行的类型，避免对普通源码反复打扰。
  */
 const EXECUTABLE_EXTENSIONS: Partial<Record<NodeJS.Platform, ReadonlySet<string>>> = {
-  darwin: new Set([
-    "app",
-    "command",
-    "tool",
-    "terminal",
-    "scpt",
-    "scptd",
-    "applescript",
-    "workflow",
-    "action",
-    "pkg",
-    "mpkg",
-    "fileloc",
-    "inetloc",
-    "webloc",
-    "mobileconfig",
-    "jar",
-    "osax",
-    "prefpane",
-  ]),
   win32: new Set([
     "exe",
     "com",
@@ -58,16 +38,7 @@ const EXECUTABLE_EXTENSIONS: Partial<Record<NodeJS.Platform, ReadonlySet<string>
     "settingcontent-ms",
     "jar",
   ]),
-  linux: new Set(["desktop", "sh", "run", "appimage", "jar"]),
 };
-
-/** macOS 上会把任意文件当脚本执行的应用（file-open-apps 的 darwin-bundle 身份）。 */
-const MACOS_SCRIPT_RUNNER_IDENTITIES = new Set([
-  "darwin-bundle:com.apple.terminal",
-  "darwin-bundle:com.googlecode.iterm2",
-  "darwin-bundle:com.apple.scripteditor2",
-  "darwin-bundle:com.apple.automator",
-]);
 
 function fileExtension(path: string): string {
   // Windows 路径可能带反斜杠；NFKC 让全角后缀与系统识别的 ASCII 后缀一致。
@@ -88,13 +59,10 @@ export async function isExecutableFilePath(
 }
 
 export function isScriptRunnerApplication(
-  identity: string | undefined,
-  platform: NodeJS.Platform = process.platform,
+  _identity: string | undefined,
+  _platform: NodeJS.Platform = process.platform,
 ): boolean {
-  return (
-    platform === "darwin" &&
-    MACOS_SCRIPT_RUNNER_IDENTITIES.has(identity?.trim().toLowerCase() ?? "")
-  );
+  return false;
 }
 
 const MESSAGES: Record<

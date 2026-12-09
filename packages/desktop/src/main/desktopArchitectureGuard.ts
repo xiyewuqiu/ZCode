@@ -36,8 +36,8 @@ export function detectArchitectureMismatch(
   if (!translated) {
     return null;
   }
-  // 仅 macOS / Windows 存在 ARM64 翻译运行；其余平台直接放行，避免误报。
-  if (platform !== "darwin" && platform !== "win32") {
+  // 仅 Windows 存在 ARM64 翻译运行；其余平台直接放行，避免误报。
+  if (platform !== "win32") {
     return null;
   }
 
@@ -70,9 +70,9 @@ export function formatArchitectureMismatchDialogText(
       title: "架构不匹配",
       message: "当前安装的不是适配本机的版本",
       detail:
-        `你正在运行 ${mismatch.binaryArch} 版本，但本机是 ${mismatch.nativeArch}（Apple 芯片）架构，` +
+        `你正在运行 ${mismatch.binaryArch} 版本，但本机是 ${mismatch.nativeArch} 架构，` +
         `当前通过系统转译运行，会更慢、更耗电。\n\n` +
-        `建议前往官网下载并安装 ${mismatch.nativeArch} 原生版本以获得最佳性能。`,
+        `建议下载并安装 ${mismatch.nativeArch} 原生版本以获得最佳性能。`,
       downloadButton: "前往下载",
       dismissButton: "暂不处理",
     };

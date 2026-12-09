@@ -1,51 +1,26 @@
 import { normalizeRemoteConnectionError } from "@zcode/shared";
-/* eslint-disable max-lines -- 远程连接、OAuth 回调、遥测和通知 IPC 共用窗口级上下文，集中注册避免跨文件状态漂移。 */
+/* eslint-disable max-lines -- 远程连接与通知 IPC 共用窗口级上下文，集中注册避免跨文件状态漂移。 */
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from "electron";
-import armsRum from "@arms/rum-electron";
 import {
-  armsCustomEventPayloadSchema,
-  buildRemoteWorkspaceConnectResultTelemetry,
-  classifyRemoteUsageError,
   formatZodError,
   hostRemoteWorkspaceConnectFailedResponseSchema,
   normalizeUnknownError,
   InternalChannels,
   isPublicZCodeErrorCode,
-  isTrustedCodingPlanWebviewOrigin,
   PlatformChannels,
   remoteTargetSchema,
-  rendererTelemetryEventPayloadSchema,
-  telemetryRendererContextSchema,
-  type ArmsRumEnv,
   type BindRemoteWorkspaceSessionContextIpcResult,
   type RemoteTarget,
   type WindowHostRemoteWorkspaceDescriptor,
   type BindRemoteWorkspaceSessionContextResult,
-  type TelemetryEventPayload,
 } from "@zcode/shared";
 import { dispatchExtensionNotification, dispatchTaskNotification } from "./desktopNotifications.js";
 import {
-  clearOAuthRoutesForWindow,
+  clearDeepLinkRoutesForWindow,
   deliverPendingDeepLink,
-  parseOAuthStateRegistration,
-  registerOAuthState,
 } from "./desktopOAuthDeepLink.js";
-import {
-  dispatchFinalArmsCustomEvent,
-  enableSharedFinalArmsCustomEventE2EController,
-} from "./desktopArmsCustomEvent.js";
-import {
-  configureRemoteUsageArmsTelemetry,
-  reportRemoteConnectResultToArms,
-  type RemoteConnectionStats,
-} from "./desktopRemoteUsageArmsTelemetry.js";
-import {
-  registerWebRemoteControlIpcHandlers,
-  type WebRemoteControlIpcManager,
-} from "./desktopWebRemoteControlIpc.js";
 import { openFileUrlInDefaultApp, openPathInDefaultApp } from "./desktopMainIpcHelpers.js";
 import type { ConfirmExecutableFileOpen } from "@desktop/main/file-open-apps/index.js";
-import { getStabilityLifecycleScene } from "@desktop/main/desktopStabilityTelemetry.js";
 
 function isPublicRemoteReasonCode(code: string | undefined): code is string {
   // Bug 原因：前缀 OR 形成第二份公开码真源，任何内部 source-server-* 字符串都会穿透
@@ -118,82 +93,6 @@ function parseOpenExternalRequest(payload: unknown): OpenExternalRequest | null 
   };
 }
 
-const CODING_PLAN_ZAI_PAYPAL_RELAY_HOSTS = new Set(["api.z.ai", "api.z.ai"]);
-
-function isPaypalHostname(hostname: string): boolean {
-  return hostname === "paypal.com" || hostname.endsWith(".paypal.com");
-}
-
-function isCodingPlanPaypalNavigationUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:") return false;
-    if (isPaypalHostname(parsed.hostname)) return true;
-    return (
-      CODING_PLAN_ZAI_PAYPAL_RELAY_HOSTS.has(parsed.hostname) &&
-      parsed.pathname.startsWith("/api/pay/paypal/")
-    );
-  } catch {
-    return false;
-  }
-}
-
-function isCodingPlanWebviewUrl(src: string | undefined): boolean {
-  if (!src) return false;
-  try {
-    const url = new URL(src);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-    if (
-      !isTrustedCodingPlanWebviewOrigin(url.origin, {
-        e2eStoreBridgeEnabled: process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
-      })
-    ) {
-      return false;
-    }
-    if (!url.pathname.includes("coding-plan")) return false;
-    return url.searchParams.get("embedded") === "app";
-  } catch {
-    return false;
-  }
-}
-
-function isCodingPlanPaymentCallbackUrl(src: string | undefined): boolean {
-  if (!src) return false;
-  try {
-    const url = new URL(src);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return false;
-    if (
-      !isTrustedCodingPlanWebviewOrigin(url.origin, {
-        e2eStoreBridgeEnabled: process.env.VITE_ZCODE_E2E_STORE_BRIDGE === "1",
-      })
-    ) {
-      return false;
-    }
-    if (!url.pathname.endsWith("/coding-plan/payment/callback")) return false;
-    const returnTo = url.searchParams.get("returnTo");
-    if (!returnTo) return false;
-    const target = new URL(returnTo, url.origin);
-    return target.origin === url.origin && isCodingPlanWebviewUrl(target.toString());
-  } catch {
-    return false;
-  }
-}
-
-function isAllowedCodingPlanEmbeddedNavigationUrl(url: string): boolean {
-  return (
-    isCodingPlanWebviewUrl(url) ||
-    isCodingPlanPaypalNavigationUrl(url) ||
-    isCodingPlanPaymentCallbackUrl(url)
-  );
-}
-
-function shouldKeepCodingPlanOpenExternalInWebview(currentUrl: string, targetUrl: string): boolean {
-  return (
-    (isCodingPlanWebviewUrl(currentUrl) || isCodingPlanPaypalNavigationUrl(currentUrl)) &&
-    isAllowedCodingPlanEmbeddedNavigationUrl(targetUrl)
-  );
-}
-
 export function registerRemoteIpcHandlers(options: {
   logger: {
     info: (...args: unknown[]) => void;
@@ -202,26 +101,6 @@ export function registerRemoteIpcHandlers(options: {
   };
   /** 系统默认打开可执行类文件前的用户确认（见 file-open-apps/executableOpenGuard）。 */
   confirmExecutableFileOpen: ConfirmExecutableFileOpen;
-  appTelemetryRuntime: {
-    onRendererReady(payload: { hasPendingOAuthCallback: boolean; rendererId: number }): void;
-    syncRendererContext(payload: { rendererId: number; context: unknown }): void;
-    onOAuthCallbackHandled(payload: { rendererId: number }): void;
-  };
-  /** OAuth 回调处理完成后的额外副作用（如刷新 ARMS user.id）；不影响既有 runtime 流程 */
-  onOAuthCallbackHandledSideEffect?: () => void;
-  appTelemetryCore: {
-    reportEvent(payload: unknown): Promise<void>;
-  };
-  reportRemoteUsageEvent: (rendererId: number, event: TelemetryEventPayload) => void;
-  armsCustomContext: {
-    deviceMid: string;
-    platform: NodeJS.Platform;
-    appVersion: string;
-    armsEnv: ArmsRumEnv;
-  };
-  /** 仅由 VITE_ZCODE_E2E_STORE_BRIDGE + test runner 双门禁打开。 */
-  finalArmsCustomEventE2EEnabled?: boolean;
-  webRemoteControlManager: WebRemoteControlIpcManager;
   createRemoteWorkspaceSession: (
     win: BrowserWindow,
     target: RemoteTarget,
@@ -232,11 +111,9 @@ export function registerRemoteIpcHandlers(options: {
       confirmSourceServerInstall?: boolean;
     },
     lifecycle?: {
-      remoteUsageTelemetryEligible?: boolean;
       onConnected?: (descriptor: WindowHostRemoteWorkspaceDescriptor) => void;
     },
   ) => Promise<string>;
-  getRemoteConnectionStats: () => RemoteConnectionStats;
   disposeRemoteWorkspaceSession: (
     sessionId: string,
     reason: string,
@@ -266,41 +143,6 @@ export function registerRemoteIpcHandlers(options: {
   listAvailableDockerContainers: () => Promise<unknown[]>;
   listSSHConfigAliases: () => Promise<unknown[]>;
 }) {
-  function reportRemoteUsageEvent(rendererId: number, event: TelemetryEventPayload): void {
-    try {
-      options.reportRemoteUsageEvent(rendererId, event);
-    } catch (error) {
-      // 埋点是旁路能力，不能把已成功的远程连接改写成业务失败。
-      options.logger.warn("[remote-usage-telemetry] dispatch failed", {
-        elementName: event.elementName,
-        error,
-      });
-    }
-  }
-
-  const finalArmsCustomEventE2E = options.finalArmsCustomEventE2EEnabled
-    ? enableSharedFinalArmsCustomEventE2EController()
-    : null;
-
-  configureRemoteUsageArmsTelemetry({
-    armsCustomContext: options.armsCustomContext,
-    getRemoteConnectionStats: options.getRemoteConnectionStats,
-    sendCustom: (payload) =>
-      armsRum.sendCustom(payload as Parameters<typeof armsRum.sendCustom>[0]),
-    e2eController: finalArmsCustomEventE2E,
-    logger: options.logger,
-  });
-
-  function reportRemoteConnectResultToArmsSafely(
-    params: Parameters<typeof reportRemoteConnectResultToArms>[0],
-  ): void {
-    try {
-      reportRemoteConnectResultToArms(params);
-    } catch (error) {
-      options.logger.warn("[remote-usage-arms] connect result reporter failed", { error });
-    }
-  }
-
   ipcMain.on(InternalChannels.ScopedServicePortReady, (event, rawPayload: unknown) => {
     if (!rawPayload || typeof rawPayload !== "object") return;
     const payload = rawPayload as {
@@ -316,39 +158,8 @@ export function registerRemoteIpcHandlers(options: {
       attachmentId,
     });
   });
-  if (finalArmsCustomEventE2E) {
-    ipcMain.handle(PlatformChannels.ReadFinalArmsCustomEventsE2E, () =>
-      finalArmsCustomEventE2E.read(),
-    );
-    ipcMain.handle(PlatformChannels.ClearFinalArmsCustomEventsE2E, () => {
-      finalArmsCustomEventE2E.clear();
-    });
-    ipcMain.handle(
-      PlatformChannels.ConfigureFinalArmsCustomEventsE2E,
-      (_event, request: unknown) => {
-        finalArmsCustomEventE2E.configure(
-          request as Parameters<typeof finalArmsCustomEventE2E.configure>[0],
-        );
-      },
-    );
-  }
 
-  registerWebRemoteControlIpcHandlers({
-    reportRemoteUsageEvent,
-    webRemoteControlManager: options.webRemoteControlManager,
-  });
-
-  ipcMain.on(PlatformChannels.OAuthRegisterState, (event, payload: unknown) => {
-    const registration = parseOAuthStateRegistration(payload);
-    if (!registration) {
-      options.logger.warn("[oauth-register-state] invalid payload", payload);
-      return;
-    }
-
-    registerOAuthState(event.sender.id, registration);
-  });
-
-  ipcMain.on(PlatformChannels.OpenExternal, (event, payload: unknown) => {
+  ipcMain.on(PlatformChannels.OpenExternal, (_event, payload: unknown) => {
     const request = parseOpenExternalRequest(payload);
     if (!request) {
       options.logger.warn("[open-external] blocked unsupported request", payload);
@@ -361,25 +172,6 @@ export function registerRemoteIpcHandlers(options: {
     }
     if (new URL(url).protocol === "file:") {
       void openFileUrlInDefaultApp(url, options.logger, options.confirmExecutableFileOpen);
-      return;
-    }
-    const sender = event.sender;
-    const senderUrl = typeof sender?.getURL === "function" ? sender.getURL() : "";
-    const senderFrameUrl =
-      typeof event.senderFrame?.url === "string" ? event.senderFrame.url : undefined;
-    const sourceUrl = senderFrameUrl ?? request.sourceUrl ?? senderUrl;
-    if (
-      typeof sender?.loadURL === "function" &&
-      shouldKeepCodingPlanOpenExternalInWebview(sourceUrl, url)
-    ) {
-      // 官网 embedded bridge 的 openExternal 会绕过 webview 导航守卫；
-      // PayPal 授权完成后的可信回调仍需回到当前 webview，不能拉起系统默认浏览器。
-      void sender.loadURL(url).catch((error: unknown) => {
-        options.logger.warn("[open-external] failed to load coding-plan callback in webview", {
-          error: error instanceof Error ? error.message : String(error),
-          url,
-        });
-      });
       return;
     }
     void Promise.resolve(shell.openExternal(url)).catch((error: unknown) => {
@@ -395,83 +187,7 @@ export function registerRemoteIpcHandlers(options: {
   );
 
   ipcMain.on(PlatformChannels.RendererReady, (event) => {
-    const hasPendingOAuthCallback = deliverPendingDeepLink(event.sender);
-    options.appTelemetryRuntime.onRendererReady({
-      hasPendingOAuthCallback,
-      rendererId: event.sender.id,
-    });
-  });
-
-  ipcMain.on(PlatformChannels.SyncTelemetryContext, (event, context: unknown) => {
-    const result = telemetryRendererContextSchema.safeParse(context);
-    if (!result.success) return;
-    options.appTelemetryRuntime.syncRendererContext({
-      rendererId: event.sender.id,
-      context: result.data,
-    });
-  });
-
-  ipcMain.handle(PlatformChannels.ReportTelemetryEvent, async (_event, payload: unknown) => {
-    const result = rendererTelemetryEventPayloadSchema.safeParse(payload);
-    if (!result.success) {
-      options.logger.warn(
-        "[report-telemetry-event] invalid payload:",
-        formatZodError(result.error),
-      );
-      return;
-    }
-
-    await options.appTelemetryCore.reportEvent(result.data);
-  });
-
-  ipcMain.handle(PlatformChannels.ReportArmsCustomEvent, async (event, payload: unknown) => {
-    const result = armsCustomEventPayloadSchema.safeParse(payload);
-    if (!result.success) {
-      options.logger.warn(
-        "[report-arms-custom-event] invalid payload:",
-        formatZodError(result.error),
-      );
-      return;
-    }
-
-    // 正常退出清理会取消在途握手；只在 Main 已确认 app_quit 后排除这条曝光，避免吞掉运行期故障。
-    if (
-      options.armsCustomContext.platform === "win32" &&
-      getStabilityLifecycleScene() === "app_quit" &&
-      result.data.name === "chat_error_banner" &&
-      result.data.group === "ui_error" &&
-      result.data.properties?.surface === "session_subscription_error" &&
-      result.data.properties.error_message === "Windows runtime start was cancelled"
-    ) {
-      return;
-    }
-
-    try {
-      dispatchFinalArmsCustomEvent({
-        payload: result.data,
-        context: {
-          ...options.armsCustomContext,
-          rendererId: event.sender.id,
-        },
-        e2eController: finalArmsCustomEventE2E,
-        // FinalArmsCustomEventPayload 是 SDK RumCustomEvent 的收窄子集；SDK 额外要求
-        // BaseObject 索引签名，但这里不会动态追加未声明字段。
-        sendCustom: (payload) =>
-          armsRum.sendCustom(payload as Parameters<typeof armsRum.sendCustom>[0]),
-      });
-    } catch (error) {
-      options.logger.warn(
-        "[report-arms-custom-event] sendCustom failed:",
-        normalizeUnknownError(error).message,
-      );
-    }
-  });
-
-  ipcMain.on(PlatformChannels.OAuthCallbackHandled, (event) => {
-    options.appTelemetryRuntime.onOAuthCallbackHandled({
-      rendererId: event.sender.id,
-    });
-    options.onOAuthCallbackHandledSideEffect?.();
+    deliverPendingDeepLink(event.sender);
   });
 
   ipcMain.on(PlatformChannels.ShowTaskNotification, (event, payload: unknown) => {
@@ -490,7 +206,7 @@ export function registerRemoteIpcHandlers(options: {
       // BrowserWindow 的 closed 阶段里 webContents 可能已被 Electron 释放。
       // 之前这里直接读取 win.webContents.id，会把正常关窗流程变成主进程未捕获异常。
       // 提前缓存 id 后再做清理，避免访问已经销毁的对象。
-      clearOAuthRoutesForWindow(windowWebContentsId);
+      clearDeepLinkRoutesForWindow(windowWebContentsId);
     });
   });
 
@@ -559,26 +275,11 @@ export function registerRemoteIpcHandlers(options: {
             }
           : undefined,
         {
-          remoteUsageTelemetryEligible: true,
           onConnected: (descriptor) => {
             reusedConnectionTarget = descriptor.reusedConnectionTarget;
           },
         },
       );
-      reportRemoteUsageEvent(
-        event.sender.id,
-        buildRemoteWorkspaceConnectResultTelemetry({
-          result: "success",
-          remoteKind: result.data.kind,
-          connectTrigger,
-        }),
-      );
-      reportRemoteConnectResultToArmsSafely({
-        rendererId: event.sender.id,
-        result: "success",
-        remoteKind: result.data.kind,
-        connectTrigger,
-      });
       return {
         success: true,
         sessionId,
@@ -586,7 +287,6 @@ export function registerRemoteIpcHandlers(options: {
       };
     } catch (error) {
       const normalizedError = normalizeRemoteConnectionError(error);
-      const errorCategory = classifyRemoteUsageError(error);
       // 这里之前直接把 Error 对象交给 logger，落盘时会被 JSON.stringify 压成 `{}`。
       // 改成显式展开 message/code/stack，保证远程建连失败时主进程日志里能看到真实上下文。
       options.logger.error("[connect-remote] caught error:", {
@@ -595,22 +295,6 @@ export function registerRemoteIpcHandlers(options: {
         message: normalizedError.message,
         code: normalizedError.code,
         stack: error instanceof Error ? error.stack : undefined,
-      });
-      reportRemoteUsageEvent(
-        event.sender.id,
-        buildRemoteWorkspaceConnectResultTelemetry({
-          result: "failure",
-          remoteKind: result.data.kind,
-          connectTrigger,
-          errorCategory,
-        }),
-      );
-      reportRemoteConnectResultToArmsSafely({
-        rendererId: event.sender.id,
-        result: "failure",
-        remoteKind: result.data.kind,
-        connectTrigger,
-        errorCategory,
       });
       const reasonCode = isPublicRemoteReasonCode(normalizedError.code)
         ? normalizedError.code

@@ -1,8 +1,7 @@
 import { constants } from "node:fs";
 import { access, readdir, stat } from "node:fs/promises";
 import { execFile } from "node:child_process";
-import { homedir } from "node:os";
-import { basename, extname, join, win32 } from "node:path";
+import { extname, win32 } from "node:path";
 
 export interface FileApplicationDef {
   id: string;
@@ -27,23 +26,6 @@ const queryAppPath = (key: string): Promise<string> =>
   });
 const OFFICE = ["docx", "pptx", "xlsx"];
 const MEDIA = ["mp3", "mp4"];
-
-function mac(
-  id: string,
-  name: string,
-  bundle: string,
-  fileExtensions: string[],
-): FileApplicationDef {
-  const appPath = bundle.startsWith("/") ? bundle : `/Applications/${bundle}.app`;
-  return {
-    id,
-    name,
-    appPath,
-    appPathCandidates: [join(homedir(), "Applications", basename(appPath))],
-    command: null,
-    fileExtensions,
-  };
-}
 
 function windows(
   id: string,
@@ -75,57 +57,9 @@ function windows(
   };
 }
 
-function linux(
-  id: string,
-  name: string,
-  executable: string,
-  fileExtensions: string[],
-  launchArgs?: string[],
-): FileApplicationDef {
-  return {
-    id,
-    name,
-    appPath: `/usr/bin/${executable}`,
-    command: null,
-    executableNames: [executable],
-    fileExtensions,
-    launchArgs,
-  };
-}
-
 export function getFileApplicationDefs(
   platform: NodeJS.Platform = process.platform,
 ): FileApplicationDef[] {
-  if (platform === "darwin")
-    return [
-      mac("preview", "Preview", "/System/Applications/Preview.app", ["pdf"]),
-      mac("adobe-acrobat", "Adobe Acrobat", "Adobe Acrobat DC/Adobe Acrobat", ["pdf"]),
-      mac("adobe-reader", "Adobe Acrobat Reader", "Adobe Acrobat Reader", ["pdf"]),
-      mac("pdf-expert", "PDF Expert", "PDF Expert", ["pdf"]),
-      mac("word", "Microsoft Word", "Microsoft Word", ["docx"]),
-      mac("pages", "Pages", "Pages", ["docx"]),
-      mac("powerpoint", "Microsoft PowerPoint", "Microsoft PowerPoint", ["pptx"]),
-      mac("keynote", "Keynote", "Keynote", ["pptx"]),
-      mac("excel", "Microsoft Excel", "Microsoft Excel", ["xlsx"]),
-      mac("numbers", "Numbers", "Numbers", ["xlsx"]),
-      mac("wps", "WPS Office", "wpsoffice", ["pdf", ...OFFICE]),
-      {
-        ...mac("libreoffice-writer", "LibreOffice Writer", "LibreOffice", ["docx"]),
-        launchArgs: ["--writer"],
-      },
-      {
-        ...mac("libreoffice-impress", "LibreOffice Impress", "LibreOffice", ["pptx"]),
-        launchArgs: ["--impress"],
-      },
-      {
-        ...mac("libreoffice-calc", "LibreOffice Calc", "LibreOffice", ["xlsx"]),
-        launchArgs: ["--calc"],
-      },
-      mac("music", "Music", "/System/Applications/Music.app", ["mp3"]),
-      mac("quicktime", "QuickTime Player", "/System/Applications/QuickTime Player.app", MEDIA),
-      mac("iina", "IINA", "IINA", MEDIA),
-      mac("vlc", "VLC", "VLC", MEDIA),
-    ];
   if (platform === "win32") {
     const wps = windows(
       "wps",
@@ -238,20 +172,6 @@ export function getFileApplicationDefs(
       ),
     ];
   }
-  if (platform === "linux")
-    return [
-      linux("evince", "Evince", "evince", ["pdf"]),
-      linux("okular", "Okular", "okular", ["pdf"]),
-      linux("firefox", "Firefox", "firefox", ["pdf"]),
-      linux("wps", "WPS Office", "wps", ["docx"]),
-      linux("wps-presentation", "WPS Presentation", "wpp", ["pptx"]),
-      linux("wps-spreadsheets", "WPS Spreadsheets", "et", ["xlsx"]),
-      linux("libreoffice-writer", "LibreOffice Writer", "libreoffice", ["docx"], ["--writer"]),
-      linux("libreoffice-impress", "LibreOffice Impress", "libreoffice", ["pptx"], ["--impress"]),
-      linux("libreoffice-calc", "LibreOffice Calc", "libreoffice", ["xlsx"], ["--calc"]),
-      linux("vlc", "VLC", "vlc", MEDIA),
-      linux("mpv", "mpv", "mpv", MEDIA),
-    ];
   return [];
 }
 
@@ -263,21 +183,12 @@ export function matchesFileApplication(def: FileApplicationDef, filePath?: strin
 export async function resolveFileApplicationPath(
   def: FileApplicationDef,
   platform: NodeJS.Platform = process.platform,
-  searchPath = process.env.PATH || "",
 ): Promise<string | null> {
   const candidates = [def.appPath, ...(def.appPathCandidates ?? [])];
-  if (platform === "linux") {
-    candidates.push(
-      ...searchPath
-        .split(":")
-        .filter(Boolean)
-        .flatMap((root) => (def.executableNames ?? []).map((name) => join(root, name))),
-    );
-  }
   async function findPath(): Promise<string | null> {
     for (const path of candidates) {
       try {
-        await access(path, platform === "linux" ? constants.X_OK : constants.F_OK);
+        await access(path, constants.F_OK);
         return path;
       } catch {
         /* 未安装的可选应用不进入列表。 */

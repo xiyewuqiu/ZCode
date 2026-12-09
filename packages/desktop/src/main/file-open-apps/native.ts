@@ -2,14 +2,19 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { win32 } from "node:path";
 import type { FileApplicationNativeAdapter, NativeFileApplication } from "./contract.js";
-import { MAC_APPLICATION_QUERY } from "./mac.js";
 import { WINDOWS_APPLICATION_SCRIPT } from "./windows.js";
 import { resolveWindowsAssociationIcon } from "./windows-icon.js";
 import {
   applyWindowsDefaultAssociation,
   type WindowsDefaultAssociation,
 } from "./windows-default.js";
-import { queryLinuxApplications, type NativeRun } from "./linux.js";
+
+type NativeRun = (
+  command: string,
+  args: string[],
+  env?: Record<string, string>,
+  detached?: boolean,
+) => Promise<string>;
 
 const exec = promisify(execFile);
 const runNative: NativeRun = async (command, args, env, detached) => {
@@ -105,27 +110,15 @@ export function createNativeApplicationAdapter(
     );
   return {
     async query(path, options) {
-      if (platform === "darwin")
-        return parseNativeApplications(
-          await run("/usr/bin/osascript", ["-l", "JavaScript", "-e", MAC_APPLICATION_QUERY, path]),
-        );
       if (platform === "win32")
         return parseWindowsApplications(
           await windowsCall(path, "query", "", options?.includeIcons !== false),
         );
-      if (platform === "linux") return queryLinuxApplications(path, run);
       return [];
     },
     async open(application, path) {
-      if (platform === "darwin") {
-        await run("/usr/bin/open", ["-a", application.key, "--", path]);
-      } else if (platform === "win32") {
+      if (platform === "win32") {
         await windowsCall(path, "open", application.key);
-      } else if (platform === "linux") {
-        // 桌面启动器负责 desktop Exec 字段展开，不在 Node 中手写 shell 解析。
-        if (application.launchKind === "system-default")
-          await run("xdg-open", [path], undefined, true);
-        else await run("gio", ["launch", application.key, path]);
       } else throw new Error("platform_not_supported");
     },
   };

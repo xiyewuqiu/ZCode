@@ -4,12 +4,11 @@ import { release as readPlatformRelease } from "node:os";
 import { app, BrowserWindow, Menu, MessageChannelMain, nativeImage } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { HostMessageTypes, InternalChannels, PlatformChannels, type Locale } from "@zcode/shared";
-import { scheduleArmsBrowserPerfLoadNudge } from "./armsBrowserPerfLoadNudge.js";
 import { createBrowserWindow } from "./desktopWindowChrome.js";
 import type { HostInitMessage, WindowBootstrapOptions } from "./desktopHostProcess.js";
 import type { StartupWorkspaceWarmupTarget } from "./startupWorkspace.js";
 import type { RemoteAssetDirs } from "./desktopRuntimeEnv.js";
-import { handleDarwinWindowCloseRequest } from "./desktopDarwinCloseBehavior.js";
+
 import { supportsNativeWindowsRoundedCorners } from "./desktopWindowChromeState.js";
 import {
   createWindowsTaskbarOverlayApplier,
@@ -45,10 +44,6 @@ export function createWindow(options: {
     label: string,
     forceKillDelayMs?: number,
   ) => void;
-  syncAutoUpdaterStateToWindow: (win: BrowserWindow) => void;
-  syncReadyUpdateToWindow: (win: BrowserWindow) => void;
-  syncPostUpdateReleaseNotesToWindow: (win: BrowserWindow) => void;
-  webRemoteControlManager: { disposeWindow(windowId: number): Promise<void> };
   disposeRemoteWorkspaceSessionsForWindow: (windowId: number, reason: string) => void;
   reattachRemoteWorkspaceSessionsForWindow: (win: BrowserWindow, reason: string) => void;
   bootstrap?: WindowBootstrapOptions;
@@ -68,14 +63,6 @@ export function createWindow(options: {
   runtimeProcessEnvFallbackPatch: Record<string, string>;
   /** 仅供启动门禁和测试注入；超过该时间必须 fail-open 创建 Local Host。 */
   runtimeProcessEnvWaitTimeoutMs?: number;
-  /**
-   * 首个 Local Host 创建前的有界灰度裁决门。
-   *
-   * 缺省（undefined）时完全不触发 await，dom-ready handler 同步执行——保证既有调用方
-   * 与测试零回归。仅 desktop main 注入：在 spawnLocalHost 之前等待一次 rollout 裁决，
-   * 避免冷启动快照 { enabled:false } 被烤进首 Host env 后无法被异步成功结果覆盖。
-   */
-  awaitFirstHostSpawnDecision?: () => Promise<void>;
   /** Local Host map insertion completed; presentation facts can now be replayed safely. */
   onHostProcessReady?: (windowKey: number) => void;
   resolveBrowserViewOwner?: Parameters<typeof createBrowserWindow>[0]["resolveBrowserViewOwner"];
@@ -105,20 +92,7 @@ export function createWindow(options: {
     });
   }
 
-  if (process.platform === "darwin") {
-    win.on("close", (event) => {
-      if (
-        handleDarwinWindowCloseRequest({
-          win,
-          forceQuit: options.forceQuitRef.current,
-          label,
-          logger: options.logger,
-        })
-      ) {
-        event.preventDefault();
-      }
-    });
-  } else if (options.handleBeforeClose) {
+  if (options.handleBeforeClose) {
     win.on("close", (event) => {
       if (options.handleBeforeClose?.(win, label)) {
         event.preventDefault();
@@ -132,7 +106,6 @@ export function createWindow(options: {
   registerMainApplicationWindow(wcId);
   let domReadyGeneration = 0;
   let cancelRuntimeProcessEnvWait: (() => void) | null = null;
-  scheduleArmsBrowserPerfLoadNudge(win.webContents);
   win.webContents.on("dom-ready", async () => {
     cancelRuntimeProcessEnvWait?.();
     cancelRuntimeProcessEnvWait = null;
@@ -170,9 +143,6 @@ export function createWindow(options: {
         options.logger.info(
           `[createWindow] renderer reloaded, reattached to existing host (${label}), pid=${oldChild.pid}`,
         );
-        options.syncAutoUpdaterStateToWindow(win);
-        options.syncReadyUpdateToWindow(win);
-        options.syncPostUpdateReleaseNotesToWindow(win);
         options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:renderer-reload`);
         return;
       } catch (error) {
@@ -187,13 +157,6 @@ export function createWindow(options: {
         `[createWindow] killing previous host process for (${label}), pid=${oldChild.pid ?? "unknown"}`,
       );
       options.disposeHostProcess(oldChild, `${label}:reload`, 150);
-    }
-
-    // 首个 Local Host 创建前的有界灰度裁决门。用 `if` 守卫而非 `await cb?.()`——
-    // cb 缺省时不触发任何 await，async handler 同步跑完，保证既有调用方与测试零回归。
-    // 仅在需要 spawn 新 Host 的路径上等待（reattach 早退路径已在上方 return，不触发）。
-    if (options.awaitFirstHostSpawnDecision) {
-      await options.awaitFirstHostSpawnDecision();
     }
 
     const spawnLocalHost = (runtimeProcessEnvPatch: Record<string, string>) => {
@@ -221,9 +184,6 @@ export function createWindow(options: {
       });
       options.windowHostProcessMap.set(wcId, child);
       options.onHostProcessReady?.(wcId);
-      options.syncAutoUpdaterStateToWindow(win);
-      options.syncReadyUpdateToWindow(win);
-      options.syncPostUpdateReleaseNotesToWindow(win);
       options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:renderer-ready`);
     };
 
@@ -285,21 +245,10 @@ export function createWindow(options: {
       options.disposeHostProcess(child, `${label}:window-closed`);
       options.windowHostProcessMap.delete(wcId);
     }
-    void options.webRemoteControlManager.disposeWindow(browserWindowId);
     options.disposeRemoteWorkspaceSessionsForWindow(wcId, `${label}:window-closed`);
   });
 
   return win;
-}
-
-export function showCurrentWindowFromDock(primaryWindowCoordinator: {
-  ensurePrimaryWindow(reason: string): Promise<void>;
-}) {
-  if (process.platform === "darwin") {
-    app.show();
-  }
-
-  void primaryWindowCoordinator.ensurePrimaryWindow("dock-show-current-window");
 }
 
 export function focusWorkspaceInExistingWindow(
@@ -400,21 +349,6 @@ export function handleWindowUnreadCountSync(
   return true;
 }
 
-export function configureDockMenu(getLabel: () => string, onShowCurrentWindow: () => void) {
-  if (process.platform !== "darwin" || app.dock == null) {
-    return;
-  }
-
-  const dockMenu = Menu.buildFromTemplate([
-    {
-      label: getLabel(),
-      click: onShowCurrentWindow,
-    },
-  ]);
-
-  app.dock.setMenu(dockMenu);
-}
-
 export function handleDesktopWindowCloseRequest(options: {
   platform: NodeJS.Platform;
   forceQuit: boolean;
@@ -443,7 +377,7 @@ export function handleDesktopWindowCloseRequest(options: {
   // 的合并裁决(Windows=托盘实例创建成功)。托盘创建失败时隐藏窗口即失联,与 spec
   // "关窗分支与设置页能力查询都读同一合并结果"保持一致。
   const canHideToTray =
-    (options.platform === "win32" || options.platform === "linux") &&
+    options.platform === "win32" &&
     options.closeToTraySupported === true;
   if (
     canHideToTray &&
@@ -457,7 +391,7 @@ export function handleDesktopWindowCloseRequest(options: {
   }
 
   if (options.forceQuit) return false;
-  if (options.platform === "darwin" || !options.isLastWindow) {
+  if (!options.isLastWindow) {
     // 关闭窗口会结束该窗口的 Host；Host 内正在进行、无法恢复的事项需要用户确认。
     if (options.confirmWindowClose && !options.confirmWindowClose()) {
       options.logger.info(`[createWindow] window close canceled by user (${options.label})`);
