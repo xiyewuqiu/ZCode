@@ -250,7 +250,7 @@ export function resolveEntryProject(
       ? entry.roots[0]!.rootPath
       : entry.projectId
         ? undefined
-        : entry.legacyWorkspace?.workspacePath;
+        : undefined;
   const candidates = tree.projects.filter(
     (project) =>
       project.hostId === entry.hostId &&
@@ -300,13 +300,11 @@ export function mergeProjectTrees(
       createdAt: 0,
       updatedAt: 0,
     };
-    const project =
-      entry.initialPosition == null ? source : { ...source, position: entry.initialPosition };
+    const project = source;
     const key = projectKey(project);
     if (!availability.has(key)) projects.push(project);
     availability.set(key, {
       entryId: entry.id,
-      ...(entry.initialPosition == null ? {} : { upgradeEntryId: entry.id }),
       online: Boolean(resolved),
       ...(!resolved && tree ? { unresolved: true } : {}),
     });

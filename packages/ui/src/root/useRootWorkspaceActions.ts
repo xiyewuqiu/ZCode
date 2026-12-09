@@ -3,11 +3,8 @@ import { readProjectSidebarView } from "@/project-sidebar/index.js";
 /* eslint-disable max-lines -- Root workspace action hook 集中编排项目、远程和 conversation 入口；合并期保持动作边界完整，后续按领域拆分。 */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  DesktopCommandIds,
   remoteHostIdFromWorkspaceIdentity,
-  type AppSettings,
   type IPlatformService,
-  type UserInfo,
   type ZCodeTaskClientMode,
 } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
@@ -16,9 +13,6 @@ import type {
   CreateTaskRequest,
   RemoteConnectionOpenPreference,
 } from "@/app-shell/types.js";
-import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
-import { reportAppTelemetryEvent } from "@/lib/appTelemetry.js";
-import { resolveLogoutProviderFamilyDomain } from "@/lib/providerFamilyDomainSettings.js";
 import { isRendererReloadNavigation } from "@/lib/rendererNavigation.js";
 import { parseWslUncWorkspacePath } from "@/lib/wslUncWorkspace.js";
 import { logger } from "@/logger.js";
@@ -34,6 +28,7 @@ import {
   readComposerWorkspaceScope,
 } from "@/v4/composer/composerDraftStore.js";
 import { openFolderFromWorkspaceEntry } from "@/root/openWorkspaceFolderEntry.js";
+import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { useConversationWorkspaceActions } from "@/root/useConversationWorkspaceActions.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { notifyTaskNavigationCommitted } from "@/store/zcodeSessionStoreNavigation.js";
@@ -98,16 +93,8 @@ export function useRootWorkspaceActions({
   allowOpenWorkspace,
   preferDirectoryBrowser,
   openDirectoryBrowser,
-  refreshProviderState,
-  updateAppSettings,
-  setOAuthError,
-  setUser,
-  onProviderFamilyDomainClearedAfterLogout,
-  setLogoutRelaunchPending,
-  userId,
   onOpenRemoteConnection,
   openRemoteProjectWorkspace,
-  openMobileProjectDraft,
   workbenchGroupClientMode = "desktop-continuous",
 }: {
   intl: ReturnType<typeof import("@/i18n/IntlProvider.js").useZCodeIntl>["intl"];
@@ -122,14 +109,6 @@ export function useRootWorkspaceActions({
   allowOpenWorkspace: NonNullable<RootProps["allowOpenWorkspace"]>;
   preferDirectoryBrowser: boolean;
   openDirectoryBrowser?: () => void;
-  refreshProviderState: () => Promise<void>;
-  updateAppSettings: (patch: Partial<AppSettings>) => Promise<void>;
-  setOAuthError: (error: string | null) => void;
-  setUser: (user: UserInfo | null) => void;
-  onProviderFamilyDomainClearedAfterLogout?: () => void;
-  /** 桌面端退出流程露出登录入口前到 App 重启的阻断态；为 true 时 Root 只渲染启动画面。 */
-  setLogoutRelaunchPending: (pending: boolean) => void;
-  userId?: string;
   onOpenRemoteConnection?: (preference?: RemoteConnectionOpenPreference) => void;
   openRemoteProjectWorkspace?: (target: {
     hostId: string;
@@ -139,12 +118,11 @@ export function useRootWorkspaceActions({
     projectId: string | null;
     isCurrent?: () => boolean;
   }) => Promise<void>;
-  openMobileProjectDraft?: (request: CreateTaskOptions) => Promise<void>;
   workbenchGroupClientMode?: ZCodeTaskClientMode;
 }) {
   const navigationSequence = useRef(0);
-  const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
   const requestConfirmation = useConfirmDialog();
+  const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
   // Root 的远端装配依赖本 hook 返回的动作，函数引用每轮都会变化；它只用于点击执行，
   // 不应使整个新建入口失稳。与任务导航一致，读取最近已提交实现，并冻结本次操作的实现。
   const remoteProjectOpener = useRef(openRemoteProjectWorkspace);
@@ -367,16 +345,6 @@ export function useRootWorkspaceActions({
             throw new Error("project.remote-project-required");
         }
         if (!isCurrent()) return;
-        if (workbenchGroupClientMode === "web-remote-replayable") {
-          if (!openMobileProjectDraft) throw new Error("project.remote-navigation-unavailable");
-          // 归属先在共享入口解析，目录仍只由 bridge owner 准备；旧 Root 不写交接后的草稿。
-          await openMobileProjectDraft({
-            ...requestOptions,
-            ...(projectId ? { projectId } : {}),
-            ...(hostId ? { hostId } : {}),
-          });
-          return;
-        }
         if (!services.projectService) throw new Error("project.service-unavailable");
         const pendingDraft =
           !projectId && (!hostId || hostId === "local")
@@ -452,7 +420,6 @@ export function useRootWorkspaceActions({
       activeWorkspaceIdentity,
       tabStoreApi,
       addTab,
-      openMobileProjectDraft,
       workbenchGroupClientMode,
       startDraftInWorkspace,
     ],
@@ -469,98 +436,6 @@ export function useRootWorkspaceActions({
     createTask: startNewTaskFromActiveWorkspace,
     setWorkspaceActionError,
   });
-
-  const handleLogout = useCallback(async () => {
-    let runningAgentSessionCount: number | null = null;
-    try {
-      const sessionActivity = await platform.getDesktopSessionActivity?.();
-      runningAgentSessionCount =
-        typeof sessionActivity?.runningAgentSessionCount === "number"
-          ? sessionActivity.runningAgentSessionCount
-          : null;
-    } catch (error) {
-      logger.warn("[Root] 查询桌面运行中会话数量失败，使用保守退出登录文案", { error });
-    }
-
-    const confirmed = await requestConfirmation({
-      title: intl.formatMessage({ id: "logout.confirm.title" }),
-      description:
-        runningAgentSessionCount !== null && runningAgentSessionCount > 0
-          ? intl.formatMessage(
-              { id: "logout.confirm.descriptionWithRunningSessions" },
-              { count: String(runningAgentSessionCount) },
-            )
-          : intl.formatMessage({ id: "logout.confirm.descriptionDefault" }),
-      confirmLabel: intl.formatMessage({ id: "logout.confirm.ok" }),
-      cancelLabel: intl.formatMessage({ id: "logout.confirm.cancel" }),
-    });
-    if (!confirmed) {
-      return;
-    }
-
-    // Bug 原因：telemetry 是辅助链路；等待网络重试会延迟退出登录，甚至在旧的无超时实现里
-    // 无限阻塞主流程。这里只调度事件，Main 侧负责有界重试与退出 drain。
-    void reportAppTelemetryEvent(
-      platform,
-      {
-        elementName: "app_user_logout",
-        eventRegion: "app_profile",
-        eventType: "ck",
-        eventExtraDetail: {},
-        userId,
-      },
-      "Root",
-    );
-    const settingsBeforeLogout = await services.settingService.get();
-    const nextProviderFamilyDomain = resolveLogoutProviderFamilyDomain({
-      currentDomain: settingsBeforeLogout.providerFamilyDomain,
-    });
-    await services.oauthService.logout();
-    await updateAppSettings({
-      providerFamilyDomain: (nextProviderFamilyDomain ?? "") as AppSettings["providerFamilyDomain"],
-      providerFamilyDomainUpdatedAt: Date.now(),
-    });
-    // Bug 原因：OAuth flow 只保存在当前 Host 内存中。旧流程在下面打开登录页、setUser(null) 后就露出
-    // 登录入口，约 1.5 秒后才执行 RelaunchApp；用户在这段时间发起的登录随 Host 退出丢失，浏览器
-    // 授权完成后新进程只能报“OAuth state 不匹配或已过期”。桌面端在登录入口出现之前进入退出中
-    // 阻断态，直到 App 重启。阻断态会卸载工作区，所以不在确认时就进入：更早的步骤失败时保持原界面，
-    // 不丢失仅存于内存的界面状态。Web 的 RelaunchApp 是 no-op，退出后直接展示登录入口，不进入阻断态。
-    if (isDesktop) setLogoutRelaunchPending(true);
-    try {
-      if (!nextProviderFamilyDomain) {
-        onProviderFamilyDomainClearedAfterLogout?.();
-      }
-      // ZAI/BigModel provider 已恢复为 App 登录镜像。
-      // 派生 Coding/Start key 由 OAuth logout 的 host hook 统一清理，Root 只负责刷新展示态。
-      setOAuthError(null);
-      setUser(null);
-      // 退出登录后刷新 Account Source 与 Registry，避免继续展示退出前的 Provider 状态。
-      await refreshProviderState();
-      // Coding Plan 官网 webview 使用独立持久 partition，App logout 必须同步清理。
-      await platform.executeDesktopCommand(DesktopCommandIds.ClearCodingPlanWebviewStorage);
-      await platform.executeDesktopCommand(DesktopCommandIds.RelaunchApp);
-    } catch (error) {
-      // 重启前任一步失败都不会再重启；必须解除阻断态，否则界面停在启动画面。
-      // 此时用户已清空，解除后展示登录入口，与修复前失败后的界面一致。
-      setLogoutRelaunchPending(false);
-      throw error;
-    }
-  }, [
-    intl,
-    isDesktop,
-    requestConfirmation,
-    refreshProviderState,
-    onProviderFamilyDomainClearedAfterLogout,
-    platform,
-    services.oauthService,
-    services.modelSelectionService,
-    services.settingService,
-    setLogoutRelaunchPending,
-    setOAuthError,
-    setUser,
-    updateAppSettings,
-    userId,
-  ]);
 
   const handleSelectProject = useCallback(
     async (path: string, activateOtherWindow = true) => {
@@ -815,7 +690,6 @@ export function useRootWorkspaceActions({
     setWorkspaceActionError,
     startDraftInWorkspace,
     startNewTaskFromActiveWorkspace,
-    handleLogout,
     handleSelectProject,
     handleSelectConversationWorkspace,
     handleResolveConversationWorkspace,

@@ -23,8 +23,6 @@ export interface ConversationDraftSuggestedPromptsContainerProps {
   workspacePath: string;
   workspaceIdentity?: string;
   remoteSessionId?: string;
-  isDesktop?: boolean;
-  isWebRemoteControl?: boolean;
 }
 
 export async function trackDraftSuggestedPluginOperation<T>(
@@ -53,11 +51,4 @@ export function resolveDraftSuggestedPluginFlowStage(
   }
   if (status === "missing" || status === "disabled") return status;
   return status === "ready" ? "checking" : "unavailable";
-}
-
-export function resolveSuggestedPluginClientBoundary(isWebRemoteControl: boolean) {
-  const profile = isWebRemoteControl
-    ? ("web-remote-replayable" as const)
-    : ("desktop-continuous" as const);
-  return { clientMode: profile, deliveryKind: profile };
 }

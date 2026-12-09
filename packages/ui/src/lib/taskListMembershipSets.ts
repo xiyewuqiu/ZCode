@@ -1,4 +1,4 @@
-// 侧栏持久行与 pin/archive/groups 权威读取。tasks-index.sqlite 提供行集合和
+// 侧栏持久行与 pin/archive/groups 权威读取。tasks.sqlite 提供行集合和
 // membership，sessions-index 只在后续投影中补充实时 activity/detail。
 // unread 同为组织态（setTaskUnread 写 tasks-index），与 pin/archive 同类，
 // 不进冻结的 sessions-index schema；这里平行拉取 unreadAt map，列表构建时 join。

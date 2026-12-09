@@ -4,7 +4,6 @@ import { Input } from "@/components/ui/input.js";
 import { Button } from "@/components/ui/button.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { ScrollFadeViewport } from "@/components/ui/scroll-fade-viewport.js";
-import type { ComposerPlanGroup } from "@/lib/composerPlanGroups.js";
 import type { ModelSelectGroup } from "@/ModelConfigSelect.js";
 import { isNoThoughtLevel } from "@/chat-input-toolbar/thoughtLevelOptions.js";
 import { ComposerEffortHeading } from "@/chat-input-toolbar/ComposerEffortHeading.js";
@@ -35,11 +34,11 @@ const HIGHSPEED_BUBBLES = Array.from({ length: 32 }, (_, index) => ({
 
 export interface ComposerModelOptions {
   providerMenu?: {
-    groups: readonly ComposerPlanGroup[];
+    groups: readonly ModelSelectGroup[];
     selectedKey?: string;
     pending: boolean;
     error: string | null;
-    onSelect: (group: ComposerPlanGroup) => void;
+    onSelect: (group: ModelSelectGroup) => void;
   };
   providerLabel: string;
   modelsLabel: string;
@@ -127,7 +126,7 @@ export function ComposerModelMenu({
   const { intl } = useZCodeIntl();
   // 无可用模型的分组仍可浏览配置；实际选择始终由 Composer owner 回传。
   const [browse, setBrowse] = useState<{ key: string; selection: string } | null>(null);
-  const menuGroups: readonly ComposerPlanGroup[] = options.providerMenu?.groups ?? groups;
+  const menuGroups: readonly ModelSelectGroup[] = options.providerMenu?.groups ?? groups;
   const selected =
     menuGroups.find((group) => group.key === options.providerMenu?.selectedKey) ??
     menuGroups.find((group) => group.items.some((item) => item.value === normalizedValue));
@@ -178,22 +177,13 @@ export function ComposerModelMenu({
         error={options.providerMenu?.error}
         disabled={options.providerMenu?.pending}
         loading={options.providerMenu?.pending}
-        isDisabled={(candidate) => Boolean((candidate as ComposerPlanGroup).connection?.disabled)}
-        separatorBeforeKey={
-          options.providerMenu
-            ? menuGroups.find(
-                (candidate) =>
-                  !candidate.connection && !candidate.key.startsWith("registry-provider:account:"),
-              )?.key
-            : undefined
-        }
         group={group}
         label={options.providerLabel}
         providerFooter={providerFooter}
         onSelect={(candidate) => {
           setSearch({ groupKey: candidate.key, query: "" });
           if (options.providerMenu) {
-            options.providerMenu.onSelect(candidate as ComposerPlanGroup);
+            options.providerMenu.onSelect(candidate);
             return;
           }
           setBrowse({ key: candidate.key, selection: normalizedValue });

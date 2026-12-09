@@ -24,3 +24,4 @@ export {
   WorktreesSettingsSection,
   type WorktreesSettingsSectionProps,
 } from "./WorktreesSettingsSection.js";
+export type { WorktreeTaskTarget } from "./WorktreeInventoryRow.js";

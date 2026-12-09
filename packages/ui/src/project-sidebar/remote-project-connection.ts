@@ -25,7 +25,7 @@ export function resolveRecentRemoteProjectPreference(
   const entries = directory.entries.filter(
     (entry) =>
       directory.hosts.some((host) => host.id === entry.hostId) &&
-      [...entry.roots.map((root) => root.rootPath), entry.legacyWorkspace?.workspacePath].some(
+      entry.roots.map((root) => root.rootPath).some(
         (path) => path && buildRemoteHostWorkspaceIdentity(entry.hostId, path) === identity,
       ),
   );
@@ -51,12 +51,7 @@ export async function requestRetainedRemoteProjectConnection(input: {
     entry.roots.find(
       (root) =>
         buildRemoteHostWorkspaceIdentity(entry.hostId, root.rootPath) === input.workspaceKey,
-    )?.rootPath ??
-    (entry.legacyWorkspace &&
-    buildRemoteHostWorkspaceIdentity(entry.hostId, entry.legacyWorkspace.workspacePath) ===
-      input.workspaceKey
-      ? entry.legacyWorkspace.workspacePath
-      : undefined);
+    )?.rootPath;
   const entry = directory.entries.find((candidate) => pathForEntry(candidate));
   const host = directory.hosts.find((candidate) => candidate.id === entry?.hostId);
   const path = entry && pathForEntry(entry);
@@ -85,7 +80,6 @@ export async function requestRetainedRemoteProjectConnection(input: {
       workspaceIdentity: input.workspaceKey,
       remoteTarget: host.target ?? undefined,
     },
-    { workspaceHistory: snapshot?.workspaceHistory },
   );
   // 展示聚合会优先选失败/待处理线路，不能据此替换 Host 的默认操作线路。
   const profile =

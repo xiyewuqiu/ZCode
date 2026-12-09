@@ -4,8 +4,8 @@ import { memo, useContext, useState } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
 import type { UniqueIdentifier } from "@dnd-kit/core";
-import { isCronTask, isOffPeakTask } from "@zcode/shared";
-import { ArrowUpToLine, Clock, GitBranch, ListTree, LoaderCircle, Moon, X } from "lucide-react";
+import { isCronTask } from "@zcode/shared";
+import { ArrowUpToLine, Clock, GitBranch, ListTree, LoaderCircle, X } from "lucide-react";
 import { formatWorktreeLabel } from "@/managed-worktrees/index.js";
 import { cn } from "@/components/lib/utils.js";
 import { Badge } from "@/components/ui/badge.js";
@@ -18,9 +18,7 @@ import {
   isTaskRowRenameBlockedTarget,
 } from "@/lib/taskListItemPresentation.js";
 import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
-import { buildTaskFeedbackDescription } from "@/lib/taskFeedbackDraft.js";
 import { useTaskListItemContextActions } from "@/useTaskListItemContextActions.js";
-import { useFeedbackStore } from "@/feedback/feedbackStore.js";
 import {
   getTaskListAttention,
   getTaskListRowActivity,
@@ -127,9 +125,6 @@ function GroupedTaskRowComponent({
     });
   const taskTimeLabel = formatTaskRelativeTime(task.updatedAt, intl);
   const isTaskCron = isCronTask(task);
-  // 月亮身份改为持久 meta 标记判断；off-peak store 反查在任务被删除后会丢失
-  // 会话溯源，且让每一行多背一个全局 store 订阅。
-  const isTaskOffPeak = isOffPeakTask(task);
   // worktree 标识只读任务的 worktree 根目录（tasks-index worktree_root，docs/git/worktree.md §3.7）。
   const worktreeLabel = formatWorktreeLabel(intl, task.worktreeRoot);
   const statusDotClassName =
@@ -217,12 +212,6 @@ function GroupedTaskRowComponent({
                 aria-label={intl.formatMessage({ id: "taskList.cronTaskLabel" })}
                 className="size-3.5 shrink-0"
               />
-            ) : !hasPendingInteraction && isTaskOffPeak ? (
-              <Moon
-                data-off-peak-task-icon="true"
-                aria-label={intl.formatMessage({ id: "taskList.offPeakTaskLabel" })}
-                className="size-3.5 shrink-0"
-              />
             ) : null}
             {!hasPendingInteraction ? <span className="mr-1">{taskTimeLabel}</span> : null}
           </span>
@@ -243,7 +232,6 @@ function GroupedTaskRowComponent({
       typeof window.matchMedia === "function" &&
       window.matchMedia("(hover: none)").matches,
   );
-  const openFeedbackSubmit = useFeedbackStore((state) => state.openSubmit);
   const {
     taskSessionFile,
     taskNativeSessionLogFile,
@@ -303,33 +291,6 @@ function GroupedTaskRowComponent({
       return;
     }
     onMoveTaskToTop(task);
-  };
-  const handleOpenTaskFeedback = async () => {
-    openFeedbackSubmit({
-      title: intl
-        .formatMessage(
-          { id: "feedback.submit.template.section.taskFeedbackTitle" },
-          { title: taskTitle },
-        )
-        .slice(0, 80),
-      type: "bug",
-      module: "Agent任务执行失败",
-      severity: "P2-中",
-      includeLogs: true,
-      description: buildTaskFeedbackDescription({
-        taskTitle,
-        taskId: task.taskId,
-        workspacePath: task.workspacePath,
-        taskSessionPath: taskSessionFile.path,
-        taskLogPath: taskNativeSessionLogFile.path,
-        formatMessage: (id: string, values?: Record<string, string>) =>
-          intl.formatMessage({ id }, values),
-      }),
-      screenshots: [],
-      // 右键的任务未必是当前打开的会话；带上它的 ID，模型只取这条会话的。
-      sessionId: task.taskId,
-    });
-    toast(intl.formatMessage({ id: "taskList.feedbackOpened" }));
   };
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.target !== event.currentTarget) {
@@ -435,12 +396,6 @@ function GroupedTaskRowComponent({
                   aria-label={intl.formatMessage({ id: "taskList.cronTaskLabel" })}
                   className="size-3.5 shrink-0"
                 />
-              ) : !hasPendingInteraction && isTaskOffPeak ? (
-                <Moon
-                  data-off-peak-task-icon="true"
-                  aria-label={intl.formatMessage({ id: "taskList.offPeakTaskLabel" })}
-                  className="size-3.5 shrink-0"
-                />
               ) : null}
               {!hasPendingInteraction && worktreeLabel ? (
                 <GitBranch
@@ -499,7 +454,6 @@ function GroupedTaskRowComponent({
           task={task}
           workspaceLabel={workspaceLabel}
           remoteSessionId={remoteSessionId}
-          disabled={presentation.isWebRemoteControl}
         >
           <ContextMenuTrigger asChild>{interactiveTaskRow}</ContextMenuTrigger>
         </TaskRowIdentityHoverCard>
@@ -523,7 +477,6 @@ function GroupedTaskRowComponent({
           onOpenTaskPathInFileManager={() => void handleOpenTaskPathInFileManager()}
           onCopyText={(label, text) => void handleCopyText(label, text)}
           onOpenProviderConfig={() => void handleOpenProviderConfig()}
-          onOpenTaskFeedback={() => void handleOpenTaskFeedback()}
           disabledReason={workspaceActionsDisabledReason}
           archiveDisabledReason={archiveDisabledReason}
         />

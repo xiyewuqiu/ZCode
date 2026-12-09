@@ -21,7 +21,6 @@ import {
 } from "@/components/ui/dialog.js";
 import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { logger } from "@/logger.js";
 import { DialogFooterBar } from "@/data-sync/ui/DataSyncDialogFooter.js";
 import {
@@ -32,7 +31,6 @@ import { DATA_SYNC_CATEGORIES, DATA_SYNC_OVERVIEW_ICON } from "@/data-sync/app/c
 import type { DataSyncCategoryId, DataSyncDialogProps } from "@/data-sync/contract.js";
 import {
   DATA_SYNC_STOPPED_ERROR,
-  createPluginSyncResultReporter,
 } from "@/data-sync/app/marketplacePluginSync.js";
 import {
   findMissingDataSyncDependencies,
@@ -162,12 +160,6 @@ function readyDependencyKeys(
 export function DataSyncDialog(props: DataSyncDialogProps) {
   const { intl } = useZCodeIntl();
   const [activeTab, setActiveTab] = useState<ActiveTab>(props.initialCategory ?? "overview");
-  const platform = useOptionalPlatform();
-  const remoteKind = props.device.remoteKind;
-  const reportPluginSyncResult = useMemo(
-    () => (platform ? createPluginSyncResultReporter(platform, remoteKind) : undefined),
-    [platform, remoteKind],
-  );
   const state = useDataSyncDialog({
     categories: DATA_SYNC_CATEGORIES,
     sourceServerId: props.device.sourceServerId,
@@ -178,7 +170,6 @@ export function DataSyncDialog(props: DataSyncDialogProps) {
     workspaceTabs: props.workspaceTabs,
     workspace: props.workspace,
     onPushFinished: props.onPushFinished,
-    reportPluginSyncResult,
   });
   const providers = useDataSyncProviders({
     sourceServices: props.sourceServices,

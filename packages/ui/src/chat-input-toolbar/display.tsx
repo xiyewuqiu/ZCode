@@ -51,7 +51,6 @@ import { RollingToolbarLabel } from "@/chat-input-toolbar/RollingToolbarLabel.js
 
 export {
   ChatContextUsage,
-  getContextCompressionCommand,
   getRenderableTaskUsage,
 } from "@/chat-input-toolbar/contextUsage.js";
 

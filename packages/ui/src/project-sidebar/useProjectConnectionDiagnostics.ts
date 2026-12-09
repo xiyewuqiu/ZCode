@@ -26,9 +26,6 @@ export function useProjectConnectionDiagnostics(
               .concat(props.reconnectingRemoteWorkspaceKeys ?? [])
               .filter((key) => remoteHostIdFromWorkspaceIdentity(key) === host.id),
           );
-          for (const entry of directory.entries)
-            if (entry.hostId === host.id && entry.legacyWorkspace?.workspaceIdentity)
-              keys.add(entry.legacyWorkspace.workspaceIdentity);
           return [
             host.id,
             {

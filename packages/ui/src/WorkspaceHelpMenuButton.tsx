@@ -1,4 +1,3 @@
-import { PreinstalledToolsDialog } from "@/preinstalled-tools/index.js";
 import { useState } from "react";
 import { DesktopCommandIds } from "@zcode/shared";
 import {
@@ -7,18 +6,11 @@ import {
 } from "@zcode/shared/test-ids";
 import {
   ActivityIcon,
-  BookOpenIcon,
   CircleHelpIcon,
   CopyIcon,
   DownloadIcon,
-  LightbulbIcon,
   InfoIcon,
-  MessageSquareIcon,
-  UsersIcon,
-  RefreshCwIcon,
-  ShieldAlertIcon,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge.js";
 import { Button } from "@/components/ui/button.js";
 import {
   DropdownMenu,
@@ -29,12 +21,9 @@ import {
 } from "@/components/ui/dropdown-menu.js";
 import { cn } from "@/components/lib/utils.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
-import { useFeedbackStore } from "@/feedback/feedbackStore.js";
-import { useDesktopUpdateMenu } from "@/hooks/useDesktopUpdateMenu.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
-import { useVulnerabilityReportUrl } from "@/hooks/useVulnerabilityReportUrl.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { createHelpMenuActionHandlers } from "@/lib/helpMenuActions.js";
+import { runExportLogsAction } from "@/lib/exportLogsAction.js";
 import { toast } from "@/components/ui/toast.js";
 
 export function WorkspaceHelpMenuButton({
@@ -51,20 +40,9 @@ export function WorkspaceHelpMenuButton({
   const { intl } = useZCodeIntl();
   const platform = usePlatform();
   const [open, setOpen] = useState(false);
-  const [preinstalledToolsOpen, setPreinstalledToolsOpen] = useState(false);
-  const { url: vulnerabilityReportUrl, loading: vulnerabilityReportLoading } =
-    useVulnerabilityReportUrl(open);
-  const updateMenu = useDesktopUpdateMenu(isDesktop);
-  const openFeedbackSubmit = useFeedbackStore((state) => state.openSubmit);
-  const openFeatureRequest = useFeedbackStore((state) => state.openFeatureRequest);
   const helpMenuLabel = intl.formatMessage({ id: "workspaceHeader.help.menu" });
-  const helpMenuActions = createHelpMenuActionHandlers({
-    platform,
-    intl,
-    openSubmit: openFeedbackSubmit,
-  });
-  const handleOpenCommunity = () => {
-    void platform.openCommunity();
+  const handleExportLogs = () => {
+    void runExportLogsAction(platform, intl);
   };
   const handleOpenResourceManager = () => {
     void platform.executeDesktopCommand(DesktopCommandIds.OpenResourceManager);
@@ -86,6 +64,10 @@ export function WorkspaceHelpMenuButton({
       toast(intl.formatMessage({ id: "workspaceHeader.help.deviceMidCopyFailed" }));
     }
   };
+
+  if (!isDesktop) {
+    return null;
+  }
 
   return (
     <>
@@ -113,101 +95,28 @@ export function WorkspaceHelpMenuButton({
           align="end"
           className="min-w-0 w-max [&_[data-slot=dropdown-menu-item]]:pr-6"
         >
-          <DropdownMenuItem onSelect={helpMenuActions.openProductDocs}>
-            <BookOpenIcon className="size-4" />
-            {intl.formatMessage({ id: "workspaceHeader.help.docs" })}
+          <DropdownMenuItem onSelect={handleExportLogs}>
+            <DownloadIcon className="size-4" />
+            {intl.formatMessage({ id: "titleBar.menu.help.exportLogs" })}
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={handleOpenCommunity}>
-            <UsersIcon className="size-4" />
-            {intl.formatMessage({ id: "workspaceHeader.help.community" })}
+          <DropdownMenuItem onSelect={handleCopyDeviceMid}>
+            <CopyIcon className="size-4" />
+            {intl.formatMessage({ id: "workspaceHeader.help.copyDeviceMid" })}
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={helpMenuActions.openIssueReport}>
-            <MessageSquareIcon className="size-4" />
-            {intl.formatMessage({ id: "workspaceHeader.help.issueReport" })}
+          <DropdownMenuItem
+            data-testid={TID_WORKSPACE_HELP_MENU_RESOURCE_MANAGER}
+            onSelect={handleOpenResourceManager}
+          >
+            <ActivityIcon className="size-4" />
+            {intl.formatMessage({ id: "titleBar.menu.help.resourceManager" })}
           </DropdownMenuItem>
-          {vulnerabilityReportLoading || vulnerabilityReportUrl ? (
-            <DropdownMenuItem
-              disabled={vulnerabilityReportLoading}
-              aria-busy={vulnerabilityReportLoading}
-              onSelect={
-                vulnerabilityReportUrl
-                  ? () => platform.openExternal(vulnerabilityReportUrl)
-                  : undefined
-              }
-            >
-              <ShieldAlertIcon className="size-4" />
-              {intl.formatMessage({ id: "workspaceHeader.help.reportVulnerability" })}
-            </DropdownMenuItem>
-          ) : null}
-          <DropdownMenuItem onSelect={openFeatureRequest}>
-            <LightbulbIcon className="size-4" />
-            {intl.formatMessage({ id: "workspaceHeader.help.productRequest" })}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onSelect={handleShowAbout}>
+            <InfoIcon className="size-4" />
+            {intl.formatMessage({ id: "titleBar.menu.help.about" })}
           </DropdownMenuItem>
-          {/* Windows/Linux 没有原生菜单栏，自绘标题栏箭头菜单也已下线，
-            资源管理器只能从这里进；Web 端没有该窗口，不渲染。 */}
-          {isDesktop ? (
-            <>
-              <DropdownMenuSeparator />
-              {/* 独立导出入口曾被移除；复用原菜单动作，保持打包、系统定位与提示一致。 */}
-              <DropdownMenuItem onSelect={helpMenuActions.exportLogs}>
-                <DownloadIcon className="size-4" />
-                {intl.formatMessage({ id: "titleBar.menu.help.exportLogs" })}
-              </DropdownMenuItem>
-              <DropdownMenuItem onSelect={handleCopyDeviceMid}>
-                <CopyIcon className="size-4" />
-                {intl.formatMessage({ id: "workspaceHeader.help.copyDeviceMid" })}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                data-testid={TID_WORKSPACE_HELP_MENU_RESOURCE_MANAGER}
-                onSelect={handleOpenResourceManager}
-              >
-                <ActivityIcon className="size-4" />
-                {intl.formatMessage({ id: "titleBar.menu.help.resourceManager" })}
-              </DropdownMenuItem>
-              <DropdownMenuItem
-                data-testid="workspace-help-menu-preinstalled-tools"
-                onSelect={() => setPreinstalledToolsOpen(true)}
-              >
-                <DownloadIcon className="size-4" />
-                {intl.formatMessage({ id: "preinstalledTools.title" })}
-              </DropdownMenuItem>
-              {updateMenu.visible ? (
-                <DropdownMenuItem
-                  disabled={updateMenu.disabled}
-                  onSelect={updateMenu.checkForUpdates}
-                >
-                  <RefreshCwIcon className="size-4" />
-                  {updateMenu.labelId === "desktopMenu.help.restartToUpdate" ? (
-                    <>
-                      <span className="whitespace-nowrap">
-                        {intl.formatMessage({ id: "desktopMenu.help.restartUpdateAction" })}
-                      </span>
-                      <Badge
-                        variant="secondary"
-                        className="h-4 px-1.5 py-0 bg-success/10 text-success"
-                      >
-                        {updateMenu.labelValues?.version}
-                      </Badge>
-                    </>
-                  ) : (
-                    intl.formatMessage({ id: updateMenu.labelId }, updateMenu.labelValues)
-                  )}
-                </DropdownMenuItem>
-              ) : null}
-              <DropdownMenuItem onSelect={handleShowAbout}>
-                <InfoIcon className="size-4" />
-                {intl.formatMessage({ id: "titleBar.menu.help.about" })}
-              </DropdownMenuItem>
-            </>
-          ) : null}
         </DropdownMenuContent>
       </DropdownMenu>
-      {isDesktop ? (
-        <PreinstalledToolsDialog
-          open={preinstalledToolsOpen}
-          onOpenChange={setPreinstalledToolsOpen}
-        />
-      ) : null}
     </>
   );
 }

@@ -88,12 +88,10 @@ export function resolveChatEnterShortcut({
 
 export function shouldAvoidIosInputFocusZoom({
   isMobileTextInputViewport,
-  isWebRemoteControl,
 }: {
   isMobileTextInputViewport: boolean;
-  isWebRemoteControl: boolean;
 }): boolean {
-  return isWebRemoteControl && isMobileTextInputViewport;
+  return isMobileTextInputViewport;
 }
 
 export function resolveMobileInputTextSizeClassName({

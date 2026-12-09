@@ -30,7 +30,6 @@ import {
   resolveConversationTurnWorkDurationMs,
   resolveConversationTurnWorkStatus,
 } from "@/v4/conversationTurnWorkSegments.js";
-import { markHighspeedOutputFooterUnits } from "@/highspeed/highspeedOutputFooter.js";
 
 export type { AssistantWorkRow, ConversationTurnFlowItem } from "@/v4/conversationTurnFlowItems.js";
 export type {
@@ -492,14 +491,9 @@ function buildRenderUnits(
     materialize(unit, index, units.length, options),
   );
   const keptUnits = materializedUnits.filter(shouldKeepRenderUnit);
-  const normalizedUnits = keptUnits.map((unit, index) =>
+  return keptUnits.map((unit, index) =>
     normalizeRenderUnitPosition(unit, index, keptUnits.length, options),
   );
-  return markHighspeedOutputFooterUnits(normalizedUnits, options.nowMs ?? Date.now());
-}
-
-function hasHighspeedCard(unit: ConversationTurnRenderUnit): boolean {
-  return unit.visibleUserInputs.some((row) => row.highspeed !== undefined);
 }
 
 /** 与 rows 分区对应的 render unit（spec：docs/ui/chat-virtual-scroll.md「每帧派生成本」）。 */
@@ -517,9 +511,7 @@ export interface ConversationTurnRenderUnitsPartition {
  * 成本随历史长度线性增长；宽屏问题目录补齐完整历史后，长会话流式输出明显卡顿。
  * 现在历史段结果按 history 数组引用缓存。只有历史中存在无 header 的轮次（读 phase）、
  * 仍在运行的轮次（读时钟）或可固定的插件卡片（读固定裁决）时，缓存键才额外带上对应输入。
- * 跨轮规则在合并时处理：尾轮 unit 被过滤掉时，历史末项按最后一轮重新归一化；
- * highspeed footer 只在含卡片的 unit 上收口，不含卡片的 unit 既不影响也不会得到 footer，
- * 所以在“含卡片历史 unit + 尾轮 unit”子序列上收口，结果与全量收口相同。
+ * 跨轮规则在合并时处理：尾轮 unit 被过滤掉时，历史末项按最后一轮重新归一化。
  */
 export function createConversationTurnRenderUnitsSelector() {
   type Entry = {
@@ -530,7 +522,6 @@ export function createConversationTurnRenderUnitsSelector() {
     pinnedRows: ConversationRow[];
     unit: ConversationTurnRenderUnit;
   };
-  type UnitMap = Map<string, ConversationTurnRenderUnit>;
   type HistoryCache = {
     rows: readonly ConversationRow[];
     draftCount: number;
@@ -540,9 +531,7 @@ export function createConversationTurnRenderUnitsSelector() {
     clock: number;
     pinDependent: boolean;
     resolver: BuildConversationTurnRenderUnitsOptions["pluginUiPinResolver"];
-    // 已过滤并按“后面还有尾轮”归一化，尚未收口 footer。
     units: ConversationTurnRenderUnit[];
-    cardIndexes: number[];
     /**
      * 尾轮 unit 全部被过滤时，历史末项按最后一轮重新归一化后的历史数组。
      * Bug 根因：原先每次调用都新建这个数组，history 引用每次都变，下游按 history 缓存的派生全部失效。
@@ -553,14 +542,7 @@ export function createConversationTurnRenderUnitsSelector() {
   // materialize 复用表按 turn key 分历史段与尾段；轮次在两段之间迁移时两边都查。
   let historyEntries = new Map<string, Entry>();
   let tailEntries = new Map<string, Entry>();
-  // 最终 unit（footer 收口后）的复用表。
-  let historyFinalByKey: UnitMap = new Map();
-  let tailFinalByKey: UnitMap = new Map();
   let history: HistoryCache | null = null;
-  let historyFinal: {
-    base: readonly ConversationTurnRenderUnit[];
-    units: ConversationTurnRenderUnit[];
-  } | null = null;
 
   const materializeReusing = (
     draft: DraftTurnRenderUnit,
@@ -598,22 +580,6 @@ export function createConversationTurnRenderUnitsSelector() {
     return entry;
   };
 
-  // 卡级 footer 每次重新收口；仅当数值与其他派生字段都未变时复用上一份最终 unit。
-  const reuseFinal = (
-    unit: ConversationTurnRenderUnit,
-    lookup: (key: string) => ConversationTurnRenderUnit | undefined,
-  ): ConversationTurnRenderUnit => {
-    const old = lookup(unit.key);
-    if (!old || old === unit) return unit;
-    const target = unit.highspeedOutputFooterTarget;
-    const oldTarget = old.highspeedOutputFooterTarget;
-    return sameFields(unit, old, "highspeedOutputFooterTarget") &&
-      target?.cardId === oldTarget?.cardId &&
-      sameFields(target?.metrics, oldTarget?.metrics)
-      ? old
-      : unit;
-  };
-
   const isHistoryReusable = (
     cache: HistoryCache | null,
     rows: readonly ConversationRow[],
@@ -632,8 +598,6 @@ export function createConversationTurnRenderUnitsSelector() {
     const currentOptions = { ...options, nowMs: options.nowMs ?? Date.now() };
     const previousHistoryEntries = historyEntries;
     const previousTailEntries = tailEntries;
-    const previousHistoryFinalByKey = historyFinalByKey;
-    const previousTailFinalByKey = tailFinalByKey;
     const tailDrafts = groupDraftUnits(partition.tail);
 
     if (!isHistoryReusable(history, partition.history, currentOptions)) {
@@ -673,7 +637,6 @@ export function createConversationTurnRenderUnitsSelector() {
         ),
         resolver: currentOptions.pluginUiPinResolver,
         units,
-        cardIndexes: units.flatMap((unit, index) => (hasHighspeedCard(unit) ? [index] : [])),
       };
     }
 
@@ -725,35 +688,6 @@ export function createConversationTurnRenderUnitsSelector() {
       historyUnits = history.tailDropped.units;
     }
 
-    const cardIndexes = history.cardIndexes;
-    const marked = markHighspeedOutputFooterUnits(
-      [...cardIndexes.map((index) => historyUnits[index]!), ...tailUnits],
-      currentOptions.nowMs,
-    );
-    const historyLookup = (key: string) =>
-      previousHistoryFinalByKey.get(key) ?? previousTailFinalByKey.get(key);
-    const markedCards = cardIndexes.map((_, index) => reuseFinal(marked[index]!, historyLookup));
-    const previousFinal = historyFinal;
-    if (
-      previousFinal?.base !== historyUnits ||
-      cardIndexes.some((unitIndex, index) => previousFinal.units[unitIndex] !== markedCards[index])
-    ) {
-      const units = historyUnits.map((unit) => reuseFinal(unit, historyLookup));
-      cardIndexes.forEach((unitIndex, index) => {
-        units[unitIndex] = markedCards[index]!;
-      });
-      historyFinal = { base: historyUnits, units };
-      historyFinalByKey = new Map(units.map((unit) => [unit.key, unit]));
-    }
-    const tailFinal = marked
-      .slice(cardIndexes.length)
-      .map((unit) =>
-        reuseFinal(
-          unit,
-          (key) => previousTailFinalByKey.get(key) ?? previousHistoryFinalByKey.get(key),
-        ),
-      );
-    tailFinalByKey = new Map(tailFinal.map((unit) => [unit.key, unit]));
-    return { history: historyFinal!.units, tail: tailFinal };
+    return { history: historyUnits, tail: tailUnits };
   };
 }

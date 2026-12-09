@@ -6,7 +6,6 @@ import type {
   EditorInfo,
   GitRepositorySummary,
   RemoteTarget,
-  UserInfo,
 } from "@zcode/shared";
 import { useState } from "react";
 import { TID_WORKSPACE_HEADER } from "@zcode/shared/test-ids";
@@ -27,19 +26,16 @@ export function resolveTopOverlayLeadingPaddingClass({
   isSidebarVisible,
   isMacDesktop,
   isMacFullscreen,
-  hasUpdateReady,
 }: {
   isSidebarVisible: boolean;
   isMacDesktop?: boolean;
   isMacFullscreen?: boolean;
-  hasUpdateReady?: boolean;
 }): string | false {
   if (isSidebarVisible) return false;
   if (isMacDesktop) {
-    if (hasUpdateReady) return isMacFullscreen ? "pl-48" : "pl-66";
     return isMacFullscreen ? "pl-38" : "pl-58";
   }
-  return hasUpdateReady ? "pl-44" : "pl-38";
+  return "pl-38";
 }
 
 export function WorkspaceHeader({
@@ -55,9 +51,7 @@ export function WorkspaceHeader({
   projectName,
   activeTaskTitle,
   activeTaskChangeSummary,
-  hasUpdateReady,
   activeTaskId,
-  user,
   activeTraceId,
   activeSessionId,
   activeTaskProvider,
@@ -76,8 +70,6 @@ export function WorkspaceHeader({
   isMacDesktop,
   isMacFullscreen,
   isWindowsDesktop,
-  isWebRemoteControl = false,
-
   isDesktop,
   simplifyForNarrowRemote = false,
   isSidebarVisible,
@@ -103,9 +95,7 @@ export function WorkspaceHeader({
   projectName: string;
   activeTaskTitle: string;
   activeTaskChangeSummary?: ZCodeTaskChangeSummary | null;
-  hasUpdateReady: boolean;
   activeTaskId: string | null;
-  user?: UserInfo | null;
   activeTraceId: string | null;
   activeSessionId: string | null;
   activeTaskProvider: ZCodeProvider | null;
@@ -125,7 +115,6 @@ export function WorkspaceHeader({
   isMacFullscreen?: boolean;
   isWindowsDesktop?: boolean;
   reserveWindowControls?: boolean;
-  isWebRemoteControl?: boolean;
   windowsWindowControlsRightPaddingPx?: number;
   isDesktop?: boolean;
   simplifyForNarrowRemote?: boolean;
@@ -155,7 +144,6 @@ export function WorkspaceHeader({
     isSidebarVisible,
     isMacDesktop,
     isMacFullscreen,
-    hasUpdateReady,
   });
 
   return (
@@ -215,7 +203,6 @@ export function WorkspaceHeader({
             isMacDesktop={isMacDesktop}
             isMacFullscreen={isMacFullscreen}
             isWindowsDesktop={isWindowsDesktop}
-            isWebRemoteControl={isWebRemoteControl}
             simplifyForNarrowRemote={simplifyForNarrowRemote}
             selectedEditor={selectedEditor}
             onReloadSession={onReloadSession}
@@ -229,14 +216,11 @@ export function WorkspaceHeader({
         )}
         <WorkspaceHeaderActionSection
           variant={variant}
-          activeTaskId={activeTaskId}
-          user={user}
           readOnlyReason={readOnlyReason}
           workspaceAbsPath={workspaceAbsPath}
           workspaceIdentity={workspaceIdentity}
           remoteSessionId={remoteSessionId}
           remoteTarget={remoteTarget}
-          isWebRemoteControl={isWebRemoteControl}
           isDesktop={isDesktop}
           isTerminalOpen={isTerminalOpen}
           isSidePaneOpen={isSidePaneOpen}

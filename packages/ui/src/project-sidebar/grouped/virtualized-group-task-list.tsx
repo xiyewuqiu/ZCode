@@ -50,7 +50,6 @@ export function VirtualizedGroupedTaskList({
   activeWorkspacePath,
   activeWorkspaceIdentity,
   activeTaskId,
-  mobileActiveTaskKey,
   getTaskRemoteSessionId,
   getTaskWorkspaceLabel,
   onSelectTask,
@@ -70,7 +69,6 @@ export function VirtualizedGroupedTaskList({
   activeWorkspacePath: string;
   activeWorkspaceIdentity?: string;
   activeTaskId: string | null;
-  mobileActiveTaskKey?: string | null;
   getTaskRemoteSessionId: (task: ZCodeTaskMeta) => string | undefined;
   getTaskWorkspaceLabel: (task: ZCodeTaskMeta) => string;
   onSelectTask: (workspacePath: string, taskId: string, workspaceIdentity?: string) => void;
@@ -180,10 +178,7 @@ export function VirtualizedGroupedTaskList({
           buildTaskWorkspaceKey(activeWorkspacePath, activeWorkspaceIdentity) ===
             buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity)
         }
-        isMobileActive={
-          mobileActiveTaskKey ===
-          `${buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity)}:${task.taskId}`
-        }
+        isMobileActive={false}
         onSelectTask={onSelectTask}
         onCloseTask={onCloseTask}
         onOpenFileTree={onOpenFileTree}
@@ -205,7 +200,6 @@ export function VirtualizedGroupedTaskList({
       getTaskWorkspaceLabel,
       groupId,
       groups,
-      mobileActiveTaskKey,
       onArchiveTask,
       onCloseTask,
       onMarkTaskAsUnread,

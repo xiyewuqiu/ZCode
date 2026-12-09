@@ -1,7 +1,7 @@
 // 编辑提交后把新模型/mode 应用到其他排队消息（docs/ui/composer-edit-mode.md「提交后应用到其他排队消息」）。
 // 候选项与要带的字段只从当前投影派生；弹窗确认时按当时投影重算，不缓存弹窗打开时的列表。
 import { useCallback, useEffect, useRef } from "react";
-import { isHighspeedProviderId, ZCODE_AGENT_PROVIDER, type ModelSelection } from "@zcode/shared";
+import { ZCODE_AGENT_PROVIDER, type ModelSelection } from "@zcode/shared";
 import type { CommandAck, QueueItem, SubmissionMode } from "@zcode/shared/zcode-protocol-v4";
 import { TID_V4_COMPOSER_EDIT_APPLY_QUEUE_DIALOG } from "@zcode/shared/test-ids";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
@@ -32,7 +32,7 @@ function sameModelSelection(a: ModelSelection | undefined, b: ModelSelection): b
 
 /**
  * 候选项：仍在等待（queued）、无编辑锁、非 compact、不是本次编辑的项。只带与候选项不同的字段；
- * 都相同返回 null（不提示）。Highspeed 是单轮加速卡，不作为排队项的模型。
+ * 都相同返回 null（不提示）。
  */
 export function planQueueConfigApply(
   items: readonly QueueItem[],
@@ -46,10 +46,7 @@ export function planQueueConfigApply(
       !item.editLock &&
       item.kind !== "compact",
   );
-  const model =
-    submitted.modelSelection && !isHighspeedProviderId(submitted.modelSelection.providerId)
-      ? submitted.modelSelection
-      : undefined;
+  const model = submitted.modelSelection;
   const modelDiffers = (item: QueueItem) =>
     model !== undefined && !sameModelSelection(item.modelSelection, model);
   const modeDiffers = (item: QueueItem) =>

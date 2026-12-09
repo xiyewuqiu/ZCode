@@ -1,4 +1,4 @@
-import type { Locale, RemoteTarget, UserInfo } from "@zcode/shared";
+import type { Locale, RemoteTarget } from "@zcode/shared";
 import type { LucideIcon } from "lucide-react";
 import type {
   AppProps,
@@ -10,7 +10,6 @@ export {
   LEGACY_SINGLE_ROOT_PROJECT_PREFIX,
   isArchivedTaskDeletionBatchUnsupported,
 } from "@zcode/services";
-export type { WebRemoteControlMobileTaskView, WebRemoteControlStatus } from "@zcode/shared";
 export interface ProjectDevice {
   id: string;
   label: string;
@@ -128,7 +127,6 @@ export interface ProjectSidebarProps {
   onCreateConversationTaskOnSource?: (sourceServerId: string) => void;
   onOpenFolderFromWorkspaceMenu: () => void;
   onOpenRemoteWorkspace?: AppProps["onOpenRemoteWorkspace"];
-  webRemoteControlWorkspaceSwitcher?: import("@/root/types.js").WebRemoteControlWorkspaceSwitcherApi;
   theme: Theme;
   onConnectRemote: (
     options: RemoteTarget,
@@ -145,14 +143,10 @@ export interface ProjectSidebarProps {
   ) => Promise<void>;
   onCancelRemoteProject: (sessionId: string) => Promise<void>;
   onReconnectRemoteWorkspace: (workspaceKey: string) => Promise<void>;
-  onLogout?: () => void;
-  onLogin?: () => void;
-  user?: UserInfo | null;
   reconnectingRemoteWorkspaceKeys: string[];
   remoteWorkspaceRecoveryByWorkspaceKey?: Record<string, RemoteWorkspaceRecoveryStatus>;
   remoteWorkspaceErrorByWorkspaceKey: Record<string, string>;
   isDesktop?: boolean;
-  isWebRemoteControl?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
   isSidebarVisible?: boolean;
@@ -174,6 +168,4 @@ export interface ProjectSidebarProps {
   /** 「插件市场」之后的扩展导航条目（docs/plugins/extension-host.md §16.4）；Shell 提供打开入口。 */
   navPrimarySlot?: import("@/extension-slots/contract.js").NavPrimarySlotHost;
   onFileTreeOpenChange?: (open: boolean) => void;
-  onWebRemoteTaskOpen?: (options: { crossWorkspace: boolean }) => void;
-  onWebRemoteTaskSwitchingChange?: (switching: boolean) => void;
 }

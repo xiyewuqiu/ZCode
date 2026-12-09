@@ -42,16 +42,6 @@ import {
   pendingUserInputToViewModel,
 } from "@/v4/pendingInteractionAdapter.js";
 import { V4UserInputDialog } from "@/v4/V4UserInputDialog.js";
-import { reportAppTelemetryEvent } from "@/lib/appTelemetry.js";
-import {
-  buildPermissionPromptResultTelemetryEvent,
-  createPermissionPromptShownClock,
-  resolveConversationRewindTarget,
-} from "@zcode/shared/conversation-telemetry";
-
-// 授权弹窗首次在本窗口出现的时间（wait_ms 起点）。按 interactionId 存在模块级：切换会话、
-// SessionPane 重挂载都不能重置计时；不用 CLI 的 createdAt，远程工作区两端时钟可能不一致。
-const permissionPromptShownClock = createPermissionPromptShownClock();
 import { PluginInstallCard } from "@/v4/PluginInstallCard.js";
 import { useV4Conversation } from "@/v4/V4ConversationContext.js";
 
@@ -60,7 +50,6 @@ export interface V4InteractionDialogsProps {
   workspacePath: string;
   workspaceIdentity?: string;
   remoteSessionId?: string;
-  isWebRemoteControl?: boolean;
   provider?: ZCodeProvider;
   snapshot: ConversationSnapshot | null;
   onCommandSettled?: (commandId: string) => void;
@@ -99,7 +88,6 @@ export function V4InteractionDialogs({
   workspacePath,
   workspaceIdentity,
   remoteSessionId,
-  isWebRemoteControl = false,
   provider,
   snapshot,
   onCommandSettled,
@@ -369,8 +357,6 @@ export function V4InteractionDialogs({
   }
 
   if (pending.payload.kind === "permission") {
-    permissionPromptShownClock.markShown(pending.interactionId, Date.now());
-    const permissionPayload = pending.payload;
     const response =
       permissionResponse?.interactionId === pending.interactionId ? permissionResponse : null;
     const request = pendingPermissionToLegacyRequest(sessionId, {
@@ -388,7 +374,6 @@ export function V4InteractionDialogs({
         {...(workspaceIdentity === undefined ? {} : { workspaceIdentity })}
         {...(remoteSessionId === undefined ? {} : { remoteSessionId })}
         {...(workflowSessionModel === undefined ? {} : { workflowSessionModel })}
-        isWebRemoteControl={isWebRemoteControl}
         provider={provider}
         responding={response?.pending}
         committedMode={response?.committedMode}
@@ -418,36 +403,7 @@ export function V4InteractionDialogs({
             optionId: option.optionId,
             ...(feedback ? { freeText: feedback } : {}),
             ...(content === undefined ? {} : { content }),
-          }).then(({ accepted, ackStatus, committedMode }) => {
-            // 已收口过的 interaction 不再上报（双击 / 连点）；规则见 createPermissionPromptShownClock。
-            const claim = permissionPromptShownClock.claimReport(interactionId, ackStatus);
-            if (platform && claim.report) {
-              void reportAppTelemetryEvent(
-                platform,
-                buildPermissionPromptResultTelemetryEvent({
-                  sessionId,
-                  // anchorRowId 所在轮次的 sourceCommandId，与该轮 agent_step 的 message_id 一致。
-                  messageId:
-                    pending.anchorRowId === null || !currentSnapshot
-                      ? undefined
-                      : resolveConversationRewindTarget(
-                          currentSnapshot.rows.window,
-                          pending.anchorRowId,
-                        ).targetMessageId,
-                  toolName: permissionPayload.toolName,
-                  toolCallId: permissionPayload.toolCallId,
-                  option,
-                  feedback,
-                  fromSubagent: permissionPayload.origin?.kind === "subagent",
-                  askMode: currentSnapshot?.config?.mode,
-                  modeSwitch: permissionPayload.modeSwitch,
-                  shownAt: claim.shownAt,
-                  respondedAt: Date.now(),
-                  ackStatus,
-                }),
-                "V4InteractionDialogs",
-              );
-            }
+          }).then(({ accepted, committedMode }) => {
             if (permissionResponseFlight.current !== interactionId) return;
             permissionResponseFlight.current = null;
             setPermissionResponse({

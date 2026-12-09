@@ -1,4 +1,3 @@
-import type { SessionCreateSource } from "@zcode/shared";
 import type { ComposerRecentReceipt, FullAccessRecentReceipt } from "@/lib/composerRecent.js";
 export interface PendingCommandClientContext {
   fullAccess?: FullAccessRecentReceipt;
@@ -9,7 +8,6 @@ export interface PendingCommandClientContext {
   };
   projectId?: string | null;
   taskGroupId?: string | null;
-  sessionCreateSource?: SessionCreateSource;
 }
 
 interface WorkspaceScopedPendingCommand {

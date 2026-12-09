@@ -28,7 +28,6 @@ import type {
   SessionPhase,
 } from "@zcode/shared/zcode-protocol-v4";
 import { cn } from "@/components/lib/utils.js";
-import { runUserAction } from "@/lib/userActionTelemetry.js";
 import { Button } from "@/components/ui/button.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
@@ -43,7 +42,6 @@ import {
 import { ConversationPendingGuideList } from "@/v4/ConversationPendingGuideList.js";
 import type { AssistantFeedbackHandler, UserInputEditHandler } from "@/v4/ConversationRowView.js";
 import { ConversationTurnNavigator } from "@/v4/ConversationTurnNavigator.js";
-import { syncConversationShareSelectionPanelLayout } from "@/v4/conversationShareSelectionPanelLayout.js";
 import type { ConversationRowRenderContext } from "@/v4/conversationRowContext.js";
 import {
   isSameConversationLatestTurnSummary,
@@ -52,8 +50,6 @@ import {
   withTopicPreparationUnits,
   type ConversationLatestTurnSummary,
 } from "@/v4/conversationTimelineLiveTail.js";
-import { armHighspeedFooterExpiryClock } from "@/highspeed/highspeedFooterExpiryClock.js";
-import { resolveNextHighspeedExpiryMsInPartition } from "@/highspeed/highspeedConversationRows.js";
 import { getConversationRowsPartition } from "@/v4/conversationProjectionStore.js";
 import { getConversationContentWidthClassName } from "@/v4/conversationLayout.js";
 import {
@@ -169,14 +165,7 @@ function ConversationBackToBottomButton({
         className,
       )}
       data-testid={TID_V4_TIMELINE_BOTTOM}
-      onClick={() =>
-        runUserAction({
-          input: { featureId: "conversation.navigation", action: "jump_bottom", trigger: "button" },
-          operation: onClick,
-          completed: { resultSource: "local_commit" },
-          failureStage: "timeline_scroll",
-        })
-      }
+      onClick={onClick}
     >
       <ArrowDownIcon className="size-4" />
     </Button>
@@ -311,15 +300,6 @@ export interface ConversationTimelineProps {
   turnNavigatorDirectoryRevision?: number;
   /** 与旧 ChatView 对齐：composer dock 属于同一个滚动视口，sticky 到滚动容器底部。 */
   bottomDock?: ReactNode;
-  /** 分享选择面板所在的共享父容器；用于把 dock 的真实位置写入同一坐标系。 */
-  selectionPanelLayoutContainerRef?: { current: HTMLElement | null };
-  /**
-   * 锁定背景滚动。
-   *
-   * 分享选择面板只用 scrim 隔离了正文指针事件，滚动容器仍是 overflow-y-auto，
-   * 原生滚动条拖拽和键盘 PageUp/Down 仍能改变 scrollTop，勾选目标会在面板下方漂走。
-   */
-  backgroundScrollLocked?: boolean;
   /** rows 为空时的可选内容；正式空 session 传空，草稿态传问候语。 */
   emptyState?: ReactNode;
   /**
@@ -371,8 +351,6 @@ export interface ConversationTimelineProps {
     /** 不提供时不显示“在辅助对话中提问”（辅助对话自身的时间线）。 */
     onAskInSideChat?: (reference: ConversationSelectionReference) => void;
   };
-  /** 范围编辑时，左侧 rail 由分享选择面板独占。 */
-  hideTurnNavigator?: boolean;
 }
 
 /**
@@ -402,8 +380,6 @@ function ConversationTimelineImpl({
   onLoadAllOlder,
   turnNavigatorDirectoryRevision = 0,
   bottomDock,
-  selectionPanelLayoutContainerRef,
-  backgroundScrollLocked = false,
   emptyState,
   headerSlot,
   centerEmptyStateWithDock = false,
@@ -421,7 +397,6 @@ function ConversationTimelineImpl({
   scrollToBottomActionRef,
   scrollToQueryActionRef,
   selectionActions,
-  hideTurnNavigator = false,
 }: ConversationTimelineProps) {
   const { intl } = useZCodeIntl();
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -537,10 +512,6 @@ function ConversationTimelineImpl({
     };
     onLatestTurnSummaryChange(latestTurnSummary);
   }, [latestTurnSummary, onLatestTurnSummaryChange]);
-  const nextHighspeedExpiryMs = useMemo(
-    () => resolveNextHighspeedExpiryMsInPartition(rowsPartition, liveNowMs),
-    [liveNowMs, rowsPartition],
-  );
   const selectTurnNavigatorQueryRowIds = useMemo(
     () => createConversationTurnNavigatorQueryRowIdsSelector(),
     [],
@@ -615,8 +586,7 @@ function ConversationTimelineImpl({
   const [backToBottomVisible, setBackToBottomVisible] = useState(false);
   const [turnNavigatorActiveQueryRowId, setTurnNavigatorActiveQueryRowId] = useState<number>();
   const [turnNavigatorContainerWide, setTurnNavigatorContainerWide] = useState(false);
-  const turnNavigatorEnabled =
-    !hideTurnNavigator && turnNavigatorContainerWide && turnNavigatorQueryRowIds.size >= 2;
+  const turnNavigatorEnabled = turnNavigatorContainerWide && turnNavigatorQueryRowIds.size >= 2;
   const turnNavigatorEnabledRef = useRef(turnNavigatorEnabled);
   turnNavigatorEnabledRef.current = turnNavigatorEnabled;
   const turnNavigatorAnchorsRef = useRef<{
@@ -635,54 +605,9 @@ function ConversationTimelineImpl({
   const [turnNavigatorHydrationRetryRevision, setTurnNavigatorHydrationRetryRevision] = useState(0);
   const timelineRootRef = useRef<HTMLDivElement>(null);
   const composerDockRef = useRef<HTMLDivElement>(null);
-  const shareSelectionPanelLayoutRef = useRef<{
-    centerYPx: number;
-    maxHeightPx: number;
-  } | null>(null);
   const contentWidthClassName = getConversationContentWidthClassName({
     centeredEmptyLayout,
   });
-
-  const syncShareSelectionPanelLayout = useCallback(() => {
-    if (!backgroundScrollLocked) return;
-    const container = selectionPanelLayoutContainerRef?.current;
-    const dock = composerDockRef.current;
-    if (!container || !dock) return;
-
-    // 选择面板是 SessionPane 的兄弟节点，不能把 CSS 变量写在 Timeline
-    // 自身，否则面板拿不到 dock 的真实边界；统一写入共享父容器供两者使用。
-    const layout = syncConversationShareSelectionPanelLayout(container, dock);
-    const previous = shareSelectionPanelLayoutRef.current;
-    if (previous?.centerYPx === layout.centerYPx && previous.maxHeightPx === layout.maxHeightPx) {
-      return;
-    }
-    shareSelectionPanelLayoutRef.current = layout;
-  }, [backgroundScrollLocked, selectionPanelLayoutContainerRef]);
-
-  useLayoutEffect(() => {
-    if (!backgroundScrollLocked) return;
-    const container = selectionPanelLayoutContainerRef?.current;
-    const dock = composerDockRef.current;
-    if (!container || !dock) return;
-
-    syncShareSelectionPanelLayout();
-    let resizeObserver: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== "undefined") {
-      resizeObserver = new ResizeObserver(syncShareSelectionPanelLayout);
-      resizeObserver.observe(container);
-      resizeObserver.observe(timelineRootRef.current ?? container);
-      if (scrollRef.current) resizeObserver.observe(scrollRef.current);
-      resizeObserver.observe(dock);
-    }
-
-    // ResizeObserver 在部分 Electron flex 布局中可能晚于窗口尺寸变化回调，
-    // 因此窗口 resize 也始终触发一次几何同步，保证面板随窗口放大/缩小。
-    window.addEventListener("resize", syncShareSelectionPanelLayout);
-    return () => {
-      window.removeEventListener("resize", syncShareSelectionPanelLayout);
-      resizeObserver?.disconnect();
-    };
-  }, [backgroundScrollLocked, selectionPanelLayoutContainerRef, syncShareSelectionPanelLayout]);
 
   const hasBottomDock = Boolean(bottomDock);
   useLayoutEffect(() => {
@@ -712,18 +637,6 @@ function ConversationTimelineImpl({
 
     return () => window.clearInterval(timer);
   }, [hasRunningUnit]);
-
-  useEffect(() => {
-    if (nextHighspeedExpiryMs === undefined) return;
-
-    // Bug 根因：会话完成后工作时钟会停止；若 Highspeed 卡稍后才到期，footer 不会自行出现。
-    // 单独订阅最近的卡片到期边界，避免为了等待倒计时持续刷新整个历史列表。
-    // spec §9.3：到期唤醒基于 renderer setTimeout，窗口隐藏/被遮挡时会被 Chromium 冻结停摆；
-    // helper 额外监听窗口恢复可见/获得焦点并即时追平 liveNowMs，footer 才能不依赖用户再发
-    // 消息就出现。与 SessionPane 的 highspeedAutoShareClock 窗口唤醒补偿分工：那条刷新分享
-    // 入口/查看按钮的完成态数据，这条刷新组尾 footer 的显隐时钟。
-    return armHighspeedFooterExpiryClock(nextHighspeedExpiryMs, () => setLiveNowMs(Date.now()));
-  }, [nextHighspeedExpiryMs]);
 
   useLayoutEffect(() => {
     const element = timelineRootRef.current;
@@ -755,7 +668,6 @@ function ConversationTimelineImpl({
 
   useEffect(() => {
     if (
-      hideTurnNavigator ||
       !shouldHydrateConversationTurnNavigatorDirectory({
         canLoadOlder,
         containerWidthPx: turnNavigatorContainerWide ? CONVERSATION_TURN_NAVIGATOR_MIN_WIDTH_PX : 0,
@@ -822,7 +734,6 @@ function ConversationTimelineImpl({
     sessionKey,
     totalCount,
     turnNavigatorContainerWide,
-    hideTurnNavigator,
     turnNavigatorDirectoryRevision,
     turnNavigatorHydrationRetryRevision,
   ]);
@@ -1981,25 +1892,20 @@ function ConversationTimelineImpl({
         capture={captureScrollMemoryBeforeScopeMutation}
         commit={commitCapturedScrollMemory}
       />
-      {/* Bugfix：分享选择流程无论面板展开还是收起，左 rail 都由分享面板或 reopen 按钮独占，
-          必须隐藏对话轮导航，避免两个绝对定位控件互相覆盖。退出分享选择后自动恢复。 */}
-      {hideTurnNavigator ? null : (
-        <ConversationTurnNavigator
-          enabled={turnNavigatorEnabled}
-          renderUnits={renderUnits}
-          isHydratingDirectory={loadingOlder}
-          scrollOffsetPx={virtualizer.scrollOffset ?? 0}
-          viewportHeightPx={virtualizer.scrollRect?.height ?? 0}
-          virtualItems={turnNavigatorVirtualItems}
-          activeQueryRowId={turnNavigatorActiveQueryRowId}
-          onJumpToQuery={scrollToQuery}
-        />
-      )}
+      <ConversationTurnNavigator
+        enabled={turnNavigatorEnabled}
+        renderUnits={renderUnits}
+        isHydratingDirectory={loadingOlder}
+        scrollOffsetPx={virtualizer.scrollOffset ?? 0}
+        viewportHeightPx={virtualizer.scrollRect?.height ?? 0}
+        virtualItems={turnNavigatorVirtualItems}
+        activeQueryRowId={turnNavigatorActiveQueryRowId}
+        onJumpToQuery={scrollToQuery}
+      />
       <div
         ref={scrollRef}
         data-testid={TID_V4_TIMELINE}
         data-v4-timeline-scroll="true"
-        data-v4-timeline-scroll-locked={backgroundScrollLocked ? "true" : "false"}
         data-markdown-table-layout-root="true"
         data-row-count={rows.length}
         data-window-row-count={rows.length}
@@ -2023,9 +1929,6 @@ function ConversationTimelineImpl({
           // 只声明 overflow-y-auto 会让浏览器把横轴计算为 auto，宽内容会把
           // 整条 Conversation 撑出横向滚动；表格和代码块应由各自内部容器滚动。
           "min-h-0 flex-1 overflow-x-hidden overflow-y-auto [scrollbar-gutter:stable_both-edges] [--markdown-table-layout-left-inset:16px] [--markdown-table-layout-right-inset:16px] max-md:[--markdown-table-layout-left-inset:8px] max-md:[--markdown-table-layout-right-inset:8px]",
-          // 分享选择面板展开时改为 overflow-hidden：scrollTop 与 scrollbar-gutter 都保持不变，
-          // 但原生滚动条、滚轮和键盘翻页都不再能移动背景，勾选目标不会漂走。
-          backgroundScrollLocked && "!overflow-y-hidden",
           compactForRemoteControl && "min-w-0",
           // 正文与输入框的间距由共同内容层提供，避免重复计算 gutter。
           !floatingComposerDock &&
@@ -2054,8 +1957,7 @@ function ConversationTimelineImpl({
                 : "flex min-h-full flex-col",
             // 以外层会话面板为基准，实际 gutter 已包含在居中后的两侧留白中。
             !centeredEmptyLayout && !floatingComposerDock && "v4-conversation-inset",
-            !hideTurnNavigator &&
-              turnNavigatorQueryRowIds.size >= 2 &&
+            turnNavigatorQueryRowIds.size >= 2 &&
               "@min-[800px]/conversation:mx-6 @min-[800px]/conversation:[--conversation-inset:48px]",
           )}
           // session 切到 draft 时内容高度骤降，Chrome 会把子树里的
@@ -2121,7 +2023,6 @@ function ConversationTimelineImpl({
                     >
                       <ConversationTurnGroup
                         unit={unit}
-                        nowMs={unit.isRunning ? liveNowMs : undefined}
                         apiRetry={null}
                         context={rowContext}
                         onFork={onFork}
@@ -2147,7 +2048,6 @@ function ConversationTimelineImpl({
                 >
                   <ConversationTurnGroup
                     unit={liveUnit}
-                    nowMs={liveUnit.isRunning ? liveNowMs : undefined}
                     apiRetry={apiRetry}
                     context={rowContext}
                     onFork={onFork}

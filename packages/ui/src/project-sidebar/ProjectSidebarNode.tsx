@@ -42,7 +42,7 @@ type Props = Pick<
 > &
   Pick<
     ProjectSidebarProps,
-    "isDesktop" | "isWebRemoteControl" | "onCreateTask" | "onReconnectRemoteWorkspace"
+    "isDesktop" | "onCreateTask" | "onReconnectRemoteWorkspace"
   > & {
     service?: IProjectService;
     remoteService?: IRemoteProjectService;
@@ -61,7 +61,6 @@ export const ProjectSidebarNode = memo(
     service,
     remoteService,
     isDesktop,
-    isWebRemoteControl,
     onCreateTask,
     onReconnectRemoteWorkspace,
     onExpandedChange,
@@ -87,7 +86,7 @@ export const ProjectSidebarNode = memo(
         onCreateTask({
           projectId: project.id,
           taskGroupId: null,
-          ...(isWebRemoteControl || remoteHost ? { hostId: project.hostId } : {}),
+          ...(remoteHost ? { hostId: project.hostId } : {}),
           ...(onComplete ? { onComplete } : {}),
         });
       });
@@ -117,7 +116,7 @@ export const ProjectSidebarNode = memo(
           ...remoteActions(project),
           // 设置 › Worktrees 按设备管理，并预选项目所在设备与该项目（docs/git/worktree.md §3.10）。
           // 只在桌面显示；远程项目需要能定位到设备（Source Server 项目）。
-          ...(isDesktop && !isWebRemoteControl && (project.hostId === "local" || sourceServerId)
+          ...(isDesktop && (project.hostId === "local" || sourceServerId)
             ? [
                 {
                   id: "worktrees",

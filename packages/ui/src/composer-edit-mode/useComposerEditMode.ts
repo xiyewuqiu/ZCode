@@ -8,7 +8,7 @@ import type {
   ConversationRowTarget,
   ConversationSnapshot,
 } from "@zcode/shared/zcode-protocol-v4";
-import { createUuid, isHighspeedProviderId, type ConversationSelectionText } from "@zcode/shared";
+import { createUuid, type ConversationSelectionText } from "@zcode/shared";
 import {
   isConversationSelectionReference,
   setConversationSelectionReferenceScope,
@@ -17,7 +17,6 @@ import { toast } from "@/components/ui/toast.js";
 import { useConfirmDialogStore } from "@/store/confirmDialogStore.js";
 import { TID_V4_COMPOSER_EDIT_SWITCH_DIALOG } from "@zcode/shared/test-ids";
 import { logger } from "@/logger.js";
-import { parseConversationShareContext } from "@/lib/conversationShareContext.js";
 import { v4QueuedCommandText } from "@/v4/slashCommands.js";
 import { splitUserInputEpilogue } from "@/v4/ConversationUserInputEpilogue.js";
 import { parseComposerPromptContexts } from "@/v4/composer/composerPromptContexts.js";
@@ -65,21 +64,16 @@ const lockRequestsInFlight = new Set<string>();
 
 /**
  * 编辑一条消息时工具栏载入它提交时的配置（最后一条消息与排队项同一规则，docs/ui/composer-edit-mode.md）；
- * 旧消息/旧队列项缺少的字段保留当前草稿配置。旧版本曾把单轮 Highspeed Provider 持久化进输入，
- * 载入工具栏会污染后续 fallback，因此不载入 Highspeed 模型。
+ * 旧消息/旧队列项缺少的字段保留当前草稿配置。
  */
 function submittedEditConfig(
   submitted: Pick<DraftConfig, "mode" | "planEnabled" | "modelSelection">,
   fallback: DraftConfig,
 ): DraftConfig {
-  const modelSelection =
-    submitted.modelSelection && !isHighspeedProviderId(submitted.modelSelection.providerId)
-      ? submitted.modelSelection
-      : undefined;
   return {
     mode: submitted.mode ?? fallback.mode,
     planEnabled: submitted.planEnabled ?? fallback.planEnabled,
-    modelSelection: modelSelection ?? fallback.modelSelection,
+    modelSelection: submitted.modelSelection ?? fallback.modelSelection,
   };
 }
 
@@ -123,7 +117,7 @@ function createEnterEditScope({
       workspacePath,
       workspaceIdentity,
     });
-    const visibleText = parseConversationShareContext(parsed.visibleContent).visibleContent;
+    const visibleText = parsed.visibleContent;
     persistV4ComposerDraft(workspacePath, workspaceIdentity, scopeId, {
       text: visibleText,
       ...content.config,

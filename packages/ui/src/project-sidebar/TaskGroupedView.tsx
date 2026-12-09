@@ -319,7 +319,6 @@ export function TaskGroupedView({
       isActive:
         buildTaskWorkspaceKey(workspacePath, workspaceIdentity) === key &&
         activeTaskId === task.taskId,
-      isMobileActive: presentation.mobileActiveTaskKey === `${key}:${task.taskId}`,
     };
   };
   const [stickyId, setStickyId] = useState<string | null>(null);
@@ -475,7 +474,6 @@ export function TaskGroupedView({
                     activeWorkspacePath={workspacePath}
                     activeWorkspaceIdentity={workspaceIdentity}
                     activeTaskId={activeTaskId}
-                    mobileActiveTaskKey={presentation.mobileActiveTaskKey}
                     node={node}
                     getTaskRemoteSessionId={getTaskRemoteSessionId}
                     getTaskWorkspaceLabel={getWorkspaceLabel}
@@ -505,6 +503,7 @@ export function TaskGroupedView({
                   {...rowCallbacks}
                   key={taskKey(node.task)}
                   {...rowSelection(node.task)}
+                  isMobileActive={false}
                   task={node.task}
                   remoteSessionId={getTaskRemoteSessionId(node.task)}
                   workspaceLabel={getWorkspaceLabel(node.task)}
@@ -535,6 +534,7 @@ export function TaskGroupedView({
                 <GroupedTaskItem
                   {...rowCallbacks}
                   {...rowSelection(activeTask)}
+                  isMobileActive={false}
                   task={activeTask}
                   remoteSessionId={getTaskRemoteSessionId(activeTask)}
                   workspaceLabel={getWorkspaceLabel(activeTask)}

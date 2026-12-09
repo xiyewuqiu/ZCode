@@ -1,8 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   parseRemoteWorkspaceIdentity,
-  buildRemoteWorkspaceIdentity,
-  remoteTargetSchema,
   type IServiceAccessor,
 } from "@/workspace-config-catalog/contract.js";
 import { useWorkspaceServicesResolution } from "@/hooks/useWorkspaceServices.js";
@@ -29,18 +27,12 @@ export function useConfigWorkspaceServicesResolution(
   } | null>(null);
   const workspacePath = args[0];
   const workspaceKey = args[2]?.trim() || workspacePath || "";
-  const target = remoteTargetSchema.safeParse(args[3]);
-  const legacyRouteHint =
-    target.success && workspacePath
-      ? buildRemoteWorkspaceIdentity(workspacePath, target.data)
-      : undefined;
   useEffect(() => {
     if (workspace.rpcReady || !canAttach || !sourceServices || !workspacePath) return;
     let current = true;
-    // 原因：无 tab 的 Source 配置没有经历 workspace attach，直接写会绕过旧 canonical key。
-    // alias admission 完成后才开放该目录的配置 RPC，迟到结果只属于原 attachment/目标。
+    // 配置 attachment 先确认可信 Server 身份，迟到结果只属于原 attachment 和目标。
     void sourceServices.sourceServerWorkspaceService
-      .resolveWorkspace({ workspacePath, legacyRouteHint })
+      .resolveWorkspace({ workspacePath })
       .then(
         () => {
           if (current) setBinding({ services: sourceServices, workspaceKey });
@@ -52,7 +44,7 @@ export function useConfigWorkspaceServicesResolution(
     return () => {
       current = false;
     };
-  }, [workspace.rpcReady, canAttach, sourceServices, workspacePath, workspaceKey, legacyRouteHint]);
+  }, [workspace.rpcReady, canAttach, sourceServices, workspacePath, workspaceKey]);
   useEffect(() => {
     if (workspace.rpcReady || !sourceId || !platform?.requestSourceSettingsAttachment) return;
     void ensureSourceSettingsServices(sourceId, platform.requestSourceSettingsAttachment).catch(

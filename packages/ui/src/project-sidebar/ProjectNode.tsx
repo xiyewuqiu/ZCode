@@ -1,16 +1,14 @@
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Collapsible } from "@/components/ui/collapsible.js";
 import { ProjectNodeContent, type ProjectNodeProps } from "@/project-sidebar/ProjectNodeContent.js";
 import { buildRemoteHostWorkspaceIdentity } from "@/project-sidebar/contract.js";
-import { ProjectTaskListContext } from "@/project-sidebar/ProjectTaskListContext.js";
 import { projectKey } from "@/project-sidebar/view.js";
 import { parseWorkbenchSessionDragPayload } from "@/v4/workbenchDragDrop.js";
 
 export function ProjectNode(props: ProjectNodeProps) {
   const { project, expanded, onExpandedChange, onMove } = props;
-  const { isWebRemoteControl = false } = useContext(ProjectTaskListContext);
   const online = props.availability?.online ?? true;
   const editable = online && !project.legacySingleRoot;
   const [sessionDropOver, setSessionDropOver] = useState(false);
@@ -55,8 +53,6 @@ export function ProjectNode(props: ProjectNodeProps) {
     isOver,
   } = useSortable({
     id: projectKey(project),
-    // 修复原因：共享项目行曾在手机注册排序手势，滑动列表会误拖；由入口统一禁用。
-    disabled: isWebRemoteControl,
     data,
   });
   // 原因：仅有排序位移无法明确落点；直接读取同一拖拽状态，避免提示与提交目标分叉。
@@ -151,7 +147,7 @@ export function ProjectNode(props: ProjectNodeProps) {
         <ProjectNodeContent
           {...props}
           editable={editable}
-          dragEnabled={!isWebRemoteControl}
+          dragEnabled
           canOpen={canOpen}
           isOpen={isOpen}
           attributes={attributes}

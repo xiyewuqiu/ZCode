@@ -68,7 +68,7 @@ export const DATA_SYNC_OVERVIEW_ICON = LayoutDashboard;
 function tabsOnDevice(context: DataSyncAfterPushContext): WorkspaceTabState[] {
   return (context.workspaceTabs ?? []).filter(
     (tab) =>
-      getWorkspaceSourceServerId(tab, { workspaceHistory: context.workspaceHistory }) ===
+      getWorkspaceSourceServerId(tab) ===
       context.sourceServerId,
   );
 }

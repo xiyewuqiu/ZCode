@@ -44,7 +44,6 @@ export function useWorkspaceTaskNavigation({
   intl,
   workspaceAbsPath,
   workspaceIdentity,
-  isWebRemoteControl = false,
   activateTabByPath,
   onNavigateToTask,
   onNavigateToAutomations,
@@ -53,7 +52,6 @@ export function useWorkspaceTaskNavigation({
   intl: { formatMessage: (descriptor: { id: string }) => string };
   workspaceAbsPath: string;
   workspaceIdentity?: string;
-  isWebRemoteControl?: boolean;
   activateTabByPath: (workspacePath: string, options?: { workspaceIdentity?: string }) => boolean;
   onNavigateToTask?: () => void;
   onNavigateToAutomations?: (target: AutomationsNavigationTarget) => void;
@@ -349,21 +347,20 @@ export function useWorkspaceTaskNavigation({
           });
           if (!workspace.accepted) throw new Error("Navigation target is disconnected");
           // 与侧栏选择共用工作台 owner，避免只改 shell activeTaskId 而分屏仍显示原会话。
-          if (!isWebRemoteControl)
-            selectWorkbenchSession(
-              origin.activeTaskId
-                ? {
-                    sessionId: origin.activeTaskId,
-                    workspaceScope: { workspacePath: workspaceAbsPath, workspaceIdentity },
-                  }
-                : null,
-              {
-                workspacePath: entry.workspacePath,
-                workspaceIdentity: entry.workspaceIdentity,
-                remoteSessionId,
-                sessionId: entry.taskId,
-              },
-            );
+          selectWorkbenchSession(
+            origin.activeTaskId
+              ? {
+                  sessionId: origin.activeTaskId,
+                  workspaceScope: { workspacePath: workspaceAbsPath, workspaceIdentity },
+                }
+              : null,
+            {
+              workspacePath: entry.workspacePath,
+              workspaceIdentity: entry.workspaceIdentity,
+              remoteSessionId,
+              sessionId: entry.taskId,
+            },
+          );
           useZCodeSessionStore.setState({ taskNavHistory: next.history });
           handleSelectTask(
             entry.workspacePath,
@@ -395,7 +392,6 @@ export function useWorkspaceTaskNavigation({
       baseServices,
       handleSelectTask,
       intl,
-      isWebRemoteControl,
       onNavigateToAutomations,
       onNavigateToPluginStore,
       tabStoreApi,
