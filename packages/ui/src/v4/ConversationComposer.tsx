@@ -104,6 +104,10 @@ import {
   PromptEnhanceRestorePill,
 } from "@/v4/composer/PromptEnhanceControl.js";
 import { usePromptEnhance } from "@/v4/composer/usePromptEnhance.js";
+import {
+  extractLiveComposerEnhanceContext,
+  type LiveComposerEnhanceContext,
+} from "@/v4/composer/promptEnhanceLiveContext.js";
 import { WorkspaceIndexStatusCapsule } from "@/v4/composer/WorkspaceIndexStatusCapsule.js";
 import { usePromptEditorDragState } from "@/prompt-editor/usePromptEditorDragState.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
@@ -684,6 +688,9 @@ function ConversationComposerImpl({
   snapshotRef.current = snapshot;
   const inputApiRef = useRef<LexicalChatInputHandle | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
+  const getLiveEnhanceContextRef = useRef<(draft: string) => LiveComposerEnhanceContext>(
+    () => ({}),
+  );
   // 增强只服务当前 composer 的草稿；编辑历史消息/被阻塞的 composer 不接入快捷键。
   const promptEnhance = usePromptEnhance({
     enabled: !disabled && !isComposerEditScopeId(draftScopeId),
@@ -694,6 +701,7 @@ function ConversationComposerImpl({
     textRef,
     enhancerModel: composerSettings?.promptEnhancerModelSelection ?? null,
     locale,
+    getLiveContext: (draft) => getLiveEnhanceContextRef.current(draft),
   });
   const promptEnhanceHandleEditorTextChange = promptEnhance.handleEditorTextChange;
   const promptEnhanceClearSnapshots = promptEnhance.clearSnapshots;
@@ -1076,6 +1084,14 @@ function ConversationComposerImpl({
     requestFocus: requestComposerFocus,
     scopeKey: `${workspaceKey}\0${draftScopeId}`,
   });
+  getLiveEnhanceContextRef.current = (draft) =>
+    extractLiveComposerEnhanceContext({
+      workspacePath,
+      draft,
+      attachments: attachmentsApi.attachments,
+      codeComments: getCodeCommentContexts(),
+      snapshot: snapshotRef.current,
+    });
 
   // 离开 composer 编辑态的 edit scope 时（取消、切换目标）丢弃其中未提交的附件；
   // 已提交的附件在结算时已 adopt 并移除，这里只剩需要按未发送规则清理的部分。

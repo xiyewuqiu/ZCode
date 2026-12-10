@@ -301,6 +301,30 @@ export const SETTINGS_SEARCH_ITEMS = [
     description: "settings.browser.htmlClickOpensBrowserDescription",
     visibility: "desktop",
   },
+  {
+    id: "settings.contextEngine.title",
+    section: "contextEngine",
+    description: "settings.contextEngine.description",
+    visibility: "all",
+  },
+  {
+    id: "settings.modelProvider.promptEnhancer.title",
+    section: "contextEngine",
+    description: "settings.modelProvider.promptEnhancer.description",
+    visibility: "all",
+  },
+  {
+    id: "settings.modelProvider.contextEmbedding.title",
+    section: "contextEngine",
+    description: "settings.modelProvider.contextEmbedding.description",
+    visibility: "all",
+  },
+  {
+    id: "settings.modelProvider.contextRerank.title",
+    section: "contextEngine",
+    description: "settings.modelProvider.contextRerank.description",
+    visibility: "all",
+  },
 ] as const satisfies readonly {
   id: string;
   section: SettingsSectionId;

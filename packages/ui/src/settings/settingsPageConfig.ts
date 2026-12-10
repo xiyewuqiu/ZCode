@@ -2,6 +2,7 @@ import {
   Archive,
   Folders,
   FolderGit2,
+  Database,
   Monitor,
   Moon,
   Settings,
@@ -92,6 +93,12 @@ const BASE_SETTINGS_SECTIONS: SettingsSectionDefinition[] = [
     id: "agentBehavior",
     icon: SlidersHorizontal,
     titleId: "settings.agentBehavior.title",
+    groupId: "agentCapabilities",
+  },
+  {
+    id: "contextEngine",
+    icon: Database,
+    titleId: "settings.contextEngine.title",
     groupId: "agentCapabilities",
   },
   {

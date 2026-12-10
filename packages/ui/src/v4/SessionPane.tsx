@@ -86,6 +86,7 @@ import { resolveProviderLabel } from "@/lib/registryProviderView.js";
 import { useComposerClientNamespace } from "@/hooks/useServices.js";
 import {
   readPendingTaskDraft,
+  rememberComposerWorkspaceScope,
   resolveComposerScope,
   composerScopeKey,
 } from "@/v4/composer/composerDraftStore.js";
@@ -1214,42 +1215,44 @@ export function SessionPane({
       if (!remoteAvailable) throw createRemoteWorkspaceDisconnectedError();
       const submission = submissionConfigFromCommand(type, payload);
       const recentSubmission = recentSubmissionOverride ?? submission;
-      // 发送时固定组织归属；同 cwd 可属于多个项目，切页和迟到 ACK 不得改写目标。
-      let recentScope =
-        creationProjectId === undefined
-          ? newTaskComposerScope
-          : { ...newTaskComposerScope, projectId: creationProjectId };
-      // 在异步查询归属前冻结选择与发起顺序，避免慢查询把早发命令排成最新。
-      const recentReceipt = recentSubmission
-        ? prepareComposerRecentReceipt(recentScope, recentSubmission)
-        : undefined;
-      if (recentSubmission && sessionId && targetSessionId) {
-        recentScope = await resolveRecentScope(targetSessionId);
-      }
-      if (recentReceipt) recentReceipt.scope = recentScope;
-      const pendingDraft =
-        sessionId === null && recentScope.projectId === null
-          ? readPendingTaskDraft(recentScope)
-          : null;
-      const acceptSelection =
-        submission && (sessionId === null || targetSessionId === sessionId)
-          ? captureAcceptedModelSelection(submission.modelSelection)
+      let effectiveCreationProjectId = creationProjectId;
+      for (let attempt = 0; ; attempt += 1) {
+        // 发送时固定组织归属；同 cwd 可属于多个项目，切页和迟到 ACK 不得改写目标。
+        let recentScope =
+          effectiveCreationProjectId === undefined
+            ? newTaskComposerScope
+            : { ...newTaskComposerScope, projectId: effectiveCreationProjectId };
+        // 在异步查询归属前冻结选择与发起顺序，避免慢查询把早发命令排成最新。
+        const recentReceipt = recentSubmission
+          ? prepareComposerRecentReceipt(recentScope, recentSubmission)
           : undefined;
-      const envelope = createCommandEnvelope({
-        type,
-        sessionId: targetSessionId,
-        payload: payload as never,
-        ...(baseRevision !== undefined ? { baseRevision } : {}),
-        ...(baseLogEpoch ? { baseLogEpoch } : {}),
-      });
-      onEnvelopeCreated?.(envelope);
-      const projectId =
-        type === "createSession"
-          ? creationProjectId !== undefined
-            ? creationProjectId
-            : useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
-                .draftProjectId
-          : undefined;
+        if (recentSubmission && sessionId && targetSessionId) {
+          recentScope = await resolveRecentScope(targetSessionId);
+        }
+        if (recentReceipt) recentReceipt.scope = recentScope;
+        const pendingDraft =
+          sessionId === null && recentScope.projectId === null
+            ? readPendingTaskDraft(recentScope)
+            : null;
+        const acceptSelection =
+          submission && (sessionId === null || targetSessionId === sessionId)
+            ? captureAcceptedModelSelection(submission.modelSelection)
+            : undefined;
+        const envelope = createCommandEnvelope({
+          type,
+          sessionId: targetSessionId,
+          payload: payload as never,
+          ...(baseRevision !== undefined ? { baseRevision } : {}),
+          ...(baseLogEpoch ? { baseLogEpoch } : {}),
+        });
+        onEnvelopeCreated?.(envelope);
+        const projectId =
+          type === "createSession"
+            ? effectiveCreationProjectId !== undefined
+              ? effectiveCreationProjectId
+              : useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
+                  .draftProjectId
+            : undefined;
       // 必须早于第一次上行：transport error/renderer refresh 后仍有可查询线索。
       pendingCommandRegistry.record(
         envelope,
@@ -1320,6 +1323,41 @@ export function SessionPane({
               ? await sendCommand(envelope, { projectId })
               : await sendCommand(envelope);
         } catch (error) {
+          const errorText =
+            error && typeof error === "object" && "message" in error && typeof error.message === "string"
+              ? error.message
+              : String(error);
+          if (
+            attempt === 0 &&
+            type === "createSession" &&
+            !workspaceIdentity &&
+            effectiveCreationProjectId === undefined &&
+            typeof projectId === "string" &&
+            errorText.includes("project.not-found") &&
+            baseWorkspaceServices.projectService
+          ) {
+            const tree = await baseWorkspaceServices.projectService
+              .readTree({ includeDeleted: true })
+              .catch(() => null);
+            const existsInDatabase = tree?.projects.some(
+              (item) => item.id === projectId && item.hostId === "local",
+            );
+            if (tree && !existsInDatabase) {
+              // 根因：切到独立 tasks.sqlite 或外部清库后，旧 localStorage 里的 draftProjectId 已不存在，
+              // 继续携带会在 reserveCreatedTask 触发 project.not-found（提示“草稿会话创建失败，请重试”）。
+              // 确认非软删除而是完全无此项目后，清理失效本地作用域并按未归类会话（projectId=null）重发一次。
+              pendingCommandRegistry.rejectCommand(envelope.sessionId, envelope.commandId);
+              rememberComposerWorkspaceScope(workspacePath, workspaceIdentity, {
+                ...newTaskComposerScope,
+                projectId: null,
+              });
+              useZCodeSessionStore
+                .getState()
+                .reconcileStaleDraftProjectId(workspacePath, projectId, workspaceIdentity);
+              effectiveCreationProjectId = null;
+              continue;
+            }
+          }
           if (commandLease) {
             commandLease.store.settleCommand(envelope.commandId);
           }
@@ -1388,6 +1426,7 @@ export function SessionPane({
       } finally {
         commandLease?.release();
       }
+      }
     },
     [
       captureAcceptedModelSelection,
@@ -1400,6 +1439,7 @@ export function SessionPane({
       sessionId,
       workspaceIdentity,
       workspacePath,
+      baseWorkspaceServices.projectService,
     ],
   );
   dispatchCommandRef.current = dispatchCommand;
@@ -1855,6 +1895,7 @@ export function SessionPane({
       sessionId,
       workspaceIdentity,
       workspacePath,
+      baseWorkspaceServices.projectService,
     ],
   );
 
@@ -3202,6 +3243,7 @@ export function SessionPane({
       sessionId,
       workspaceIdentity,
       workspacePath,
+      baseWorkspaceServices.projectService,
     ],
   );
 

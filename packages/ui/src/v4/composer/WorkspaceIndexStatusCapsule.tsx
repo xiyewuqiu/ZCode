@@ -153,6 +153,56 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
       { id: "status.index.symbols" },
       { count: numberFormatter.format(snapshot?.symbolCount ?? 0) },
     ),
+    ...(snapshot?.chunkCount !== undefined
+      ? [
+          intl.formatMessage(
+            { id: "status.index.chunks" },
+            { count: numberFormatter.format(snapshot.chunkCount) },
+          ),
+        ]
+      : []),
+    ...(snapshot?.edgeCount !== undefined
+      ? [
+          intl.formatMessage(
+            { id: "status.index.edges" },
+            { count: numberFormatter.format(snapshot.edgeCount) },
+          ),
+        ]
+      : []),
+    ...(snapshot?.cochangeEdgeCount
+      ? [
+          intl.formatMessage(
+            { id: "status.index.cochange" },
+            { count: numberFormatter.format(snapshot.cochangeEdgeCount) },
+          ),
+        ]
+      : []),
+    ...(snapshot?.vectorEnabled || (snapshot?.vectorCount ?? 0) > 0
+      ? [
+          intl.formatMessage(
+            { id: "status.index.vectors" },
+            { count: numberFormatter.format(snapshot?.vectorCount ?? 0) },
+          ),
+        ]
+      : []),
+    ...(snapshot?.fileVectorCount
+      ? [
+          intl.formatMessage(
+            { id: "status.index.fileVectors" },
+            { count: numberFormatter.format(snapshot.fileVectorCount) },
+          ),
+        ]
+      : []),
+    ...(snapshot?.fileSummaryCount
+      ? [
+          intl.formatMessage(
+            { id: "status.index.fileSummaries" },
+            { count: numberFormatter.format(snapshot.fileSummaryCount) },
+          ),
+        ]
+      : []),
+    ...(snapshot?.rerankEnabled ? [intl.formatMessage({ id: "status.index.rerankActive" })] : []),
+    ...(snapshot?.watching ? [intl.formatMessage({ id: "status.index.watching" })] : []),
     lastIndexedAt
       ? intl.formatMessage(
           { id: "status.index.lastIndexed" },

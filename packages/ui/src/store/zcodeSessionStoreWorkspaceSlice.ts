@@ -1065,5 +1065,27 @@ export function createWorkspaceSlice(set: SetFn) {
         ),
       );
     },
+
+    reconcileStaleDraftProjectId: (
+      workspacePath: string,
+      staleProjectId: string,
+      workspaceIdentity?: string,
+    ) =>
+      set((state) =>
+        updateWorkspaceState(
+          state,
+          workspacePath,
+          (current) => {
+            if (current.draftProjectId !== staleProjectId) return current;
+            return {
+              ...current,
+              draftProjectId: null,
+              draftRuntimeInvalidationVersion: current.draftRuntimeInvalidationVersion + 1,
+              draftRuntime: { status: "idle", error: null },
+            };
+          },
+          workspaceIdentity,
+        ),
+      ),
   };
 }

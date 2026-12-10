@@ -1,19 +1,25 @@
 /**
- * 输入框提示词增强的 UI 状态机。
+ * 输入框提示词增强的 UI 状态机（V2）：
  *
- * 职责边界：
  * - 只写 composer 编辑器（LexicalChatInputHandle.setText）和本 hook 的临时状态；
  * - 不提交消息、不修改附件、不碰会话运行态；
- * - 事件先订阅再调用 enhance，避免首包 delta 在订阅建立前丢失；
- * - 增强前把原稿压入有界快照栈；取消/失败回滚并弹出该快照，成功则保留供还原。
+ * - 事件先订阅再调用 enhance，支持流式进度（progress）、真流式 delta、引用证据与对比还原。
  */
 import { useCallback, useContext, useEffect, useRef, useState, type RefObject } from "react";
-import type { PromptEnhanceStreamEvent } from "@zcode/shared";
+import type {
+  PromptEnhanceModePreference,
+  PromptEnhanceProgressStage,
+  PromptEnhanceResultMetadata,
+  PromptEnhanceStreamEvent,
+} from "@zcode/shared";
 import type { LexicalChatInputHandle } from "@/LexicalChatInput.js";
 import { GitStatusRepositoryContext } from "@/hooks/useGitRepository.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import { logger } from "@/logger.js";
-import { buildUncommittedGitSummary } from "@/v4/composer/promptEnhanceLiveContext.js";
+import {
+  buildUncommittedGitSummary,
+  type LiveComposerEnhanceContext,
+} from "@/v4/composer/promptEnhanceLiveContext.js";
 
 /** 每个 composer 最多保留最近 10 次成功增强前的原稿。 */
 export const PROMPT_ENHANCE_SNAPSHOT_LIMIT = 10;
@@ -25,6 +31,20 @@ interface DisposableSubscription {
 export interface PromptEnhanceModelSelection {
   providerId: string;
   modelId: string;
+}
+
+export interface PromptEnhanceProgressState {
+  stage: PromptEnhanceProgressStage;
+  message: string;
+  hop?: number;
+  maxHops?: number;
+  toolName?: string;
+  query?: string;
+}
+
+export interface PromptEnhanceComparison {
+  original: string;
+  enhanced: string;
 }
 
 export interface UsePromptEnhanceParams {
@@ -39,6 +59,8 @@ export interface UsePromptEnhanceParams {
   textRef: RefObject<string>;
   enhancerModel: PromptEnhanceModelSelection | null;
   locale?: string;
+  /** 按需读取当前附件、代码评论选区与最近对话窗口的回调。 */
+  getLiveContext?: (draft: string) => LiveComposerEnhanceContext;
 }
 
 export interface PromptEnhanceController {
@@ -46,9 +68,15 @@ export interface PromptEnhanceController {
   canEnhance: boolean;
   error: string | null;
   snapshotCount: number;
+  modePreference: PromptEnhanceModePreference;
+  progress: PromptEnhanceProgressState | null;
+  lastMetadata: PromptEnhanceResultMetadata | null;
+  lastComparison: PromptEnhanceComparison | null;
+  setModePreference: (mode: PromptEnhanceModePreference) => void;
   start: () => void;
   cancel: () => void;
   restoreLatest: () => void;
+  dismissComparison: () => void;
   dismissError: () => void;
   clearSnapshots: () => void;
   handleEditorTextChange: (value: string) => void;
@@ -71,14 +99,18 @@ export function usePromptEnhance({
   textRef,
   enhancerModel,
   locale,
+  getLiveContext,
 }: UsePromptEnhanceParams): PromptEnhanceController {
   const services = useOptionalServices();
   const service = services?.promptEnhancerService ?? null;
-  // 实时现场只读 App 已订阅的 Git 状态；没有 Provider 或数据不可用时保持字段未设置。
   const gitRepository = useContext(GitStatusRepositoryContext);
   const [streaming, setStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [snapshotCount, setSnapshotCount] = useState(0);
+  const [modePreference, setModePreference] = useState<PromptEnhanceModePreference>("auto");
+  const [progress, setProgress] = useState<PromptEnhanceProgressState | null>(null);
+  const [lastMetadata, setLastMetadata] = useState<PromptEnhanceResultMetadata | null>(null);
+  const [lastComparison, setLastComparison] = useState<PromptEnhanceComparison | null>(null);
   const streamingRef = useRef(false);
   const requestIdRef = useRef<string | null>(null);
   const activeServiceRef = useRef<typeof service>(null);
@@ -90,6 +122,8 @@ export function usePromptEnhance({
   const snapshotsRef = useRef<string[]>([]);
   const scopeKeyRef = useRef(scopeKey);
   const serviceRef = useRef(service);
+  const getLiveContextRef = useRef(getLiveContext);
+  getLiveContextRef.current = getLiveContext;
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -126,10 +160,6 @@ export function usePromptEnhance({
     [updateSnapshotCount],
   );
 
-  /**
-   * 中止当前请求。restore=false 用于用户开始改稿或 scope 切换：
-   * 此时保留用户已写入的正文，不拿旧快照覆盖。
-   */
   const abortCurrent = useCallback(
     (options: { restore: boolean; popSnapshot: boolean; error?: string | null }) => {
       const requestId = requestIdRef.current;
@@ -139,7 +169,6 @@ export function usePromptEnhance({
       disposeSubscription();
       if (requestId) {
         try {
-          // 取消必须发到请求创建时的 Host；远端重连后 service 已换代。
           activeServiceRef.current?.cancel(requestId);
         } catch (cause) {
           logger.warn("[prompt-enhance] 取消增强失败", {
@@ -157,6 +186,7 @@ export function usePromptEnhance({
       }
       if (mountedRef.current) {
         setStreaming(false);
+        setProgress(null);
         if (options.error !== undefined) setError(options.error);
       }
     },
@@ -166,7 +196,6 @@ export function usePromptEnhance({
   const failCurrent = useCallback(
     (message: string) => {
       if (!requestIdRef.current) return;
-      // 失败不保留半成品：恢复原稿并弹出本次快照，界面与请求前一致。
       abortCurrent({ restore: true, popSnapshot: true, error: message });
     },
     [abortCurrent],
@@ -183,6 +212,7 @@ export function usePromptEnhance({
     }
 
     setError(null);
+    setProgress(null);
     const requestId = crypto.randomUUID();
     requestIdRef.current = requestId;
     activeServiceRef.current = service;
@@ -193,59 +223,77 @@ export function usePromptEnhance({
     streamingRef.current = true;
     setStreaming(true);
 
-    // 先订阅再发请求：后端可能在同一 tick 发出 started/delta，不能丢首包。
     try {
-      subscriptionRef.current = service.onDidEnhanceEvent(
-        (event: PromptEnhanceStreamEvent) => {
-          if (requestIdRef.current !== requestId) return;
-          switch (event.type) {
-            case "started":
-              return;
-            case "delta": {
-              streamTextRef.current += event.text;
-              writeEditorText(streamTextRef.current);
-              return;
+      subscriptionRef.current = service.onDidEnhanceEvent((event: PromptEnhanceStreamEvent) => {
+        if (requestIdRef.current !== requestId) return;
+        switch (event.type) {
+          case "started":
+            return;
+          case "progress": {
+            if (mountedRef.current) {
+              setProgress({
+                stage: event.stage,
+                message: event.message,
+                ...(event.hop !== undefined ? { hop: event.hop } : {}),
+                ...(event.maxHops !== undefined ? { maxHops: event.maxHops } : {}),
+                ...(event.toolName ? { toolName: event.toolName } : {}),
+                ...(event.query ? { query: event.query } : {}),
+              });
             }
-            case "done": {
-              const finalText = event.text.trim() ? event.text : streamTextRef.current;
-              if (!finalText.trim()) {
-                // 空结果不能覆盖为更差的草稿；按失败回滚到原稿。
-                failCurrent("prompt_enhance_empty");
-                return;
-              }
-              writeEditorText(finalText);
-              requestIdRef.current = null;
-              activeServiceRef.current = null;
-              streamingRef.current = false;
-              expectedTextRef.current = null;
-              disposeSubscription();
-              if (mountedRef.current) setStreaming(false);
-              // 成功增强保留快照，供「还原原稿」逐级回退。
-              return;
-            }
-            case "error":
-              failCurrent(event.message || "prompt_enhance_failed");
-              return;
+            return;
           }
-        },
-      );
+          case "delta": {
+            streamTextRef.current += event.text;
+            writeEditorText(streamTextRef.current);
+            return;
+          }
+          case "done": {
+            const finalText = event.text.trim() ? event.text : streamTextRef.current;
+            if (!finalText.trim()) {
+              failCurrent("prompt_enhance_empty");
+              return;
+            }
+            writeEditorText(finalText);
+            requestIdRef.current = null;
+            activeServiceRef.current = null;
+            streamingRef.current = false;
+            expectedTextRef.current = null;
+            disposeSubscription();
+            if (mountedRef.current) {
+              setStreaming(false);
+              setProgress(null);
+              setLastMetadata(event.metadata ?? null);
+              setLastComparison({ original: originalTextRef.current, enhanced: finalText });
+            }
+            return;
+          }
+          case "error":
+            failCurrent(event.message || "prompt_enhance_failed");
+            return;
+        }
+      });
     } catch (cause) {
       failCurrent(formatEnhanceFailure(cause));
       return;
     }
 
     try {
-      const uncommittedDiff = buildUncommittedGitSummary(gitRepository?.state);
+      const liveContext = getLiveContextRef.current?.(draft);
+      const gitSummary = buildUncommittedGitSummary(gitRepository?.state);
       void service
         .enhance({
           requestId,
           workspacePath,
           draft,
+          mode: modePreference,
           enhancerModel: enhancerModel
             ? { providerId: enhancerModel.providerId, modelId: enhancerModel.modelId }
             : null,
           ...(locale ? { locale } : {}),
-          ...(uncommittedDiff ? { uncommittedDiff } : {}),
+          ...(liveContext?.focusFiles ? { focusFiles: liveContext.focusFiles } : {}),
+          ...(liveContext?.selection ? { selection: liveContext.selection } : {}),
+          ...(liveContext?.recentMessages ? { recentMessages: liveContext.recentMessages } : {}),
+          ...(gitSummary ? { gitSummary } : {}),
         })
         .catch((cause) => {
           failCurrent(formatEnhanceFailure(cause));
@@ -254,14 +302,15 @@ export function usePromptEnhance({
       failCurrent(formatEnhanceFailure(cause));
     }
   }, [
+    disposeSubscription,
     draftAvailable,
     enabled,
     enhancerModel,
-    disposeSubscription,
     failCurrent,
     gitRepository,
     inputApiRef,
     locale,
+    modePreference,
     pushSnapshot,
     service,
     textRef,
@@ -271,7 +320,6 @@ export function usePromptEnhance({
 
   const cancel = useCallback(() => {
     if (!requestIdRef.current) return;
-    // Esc / 停止按钮：既取消请求，也恢复请求开始前的完整原稿。
     abortCurrent({ restore: true, popSnapshot: true, error: null });
   }, [abortCurrent]);
 
@@ -282,7 +330,14 @@ export function usePromptEnhance({
     updateSnapshotCount();
     writeEditorText(previous);
     setError(null);
+    setLastComparison(null);
+    setLastMetadata(null);
   }, [updateSnapshotCount, writeEditorText]);
+
+  const dismissComparison = useCallback(() => {
+    setLastComparison(null);
+    setLastMetadata(null);
+  }, []);
 
   const dismissError = useCallback(() => setError(null), []);
 
@@ -290,23 +345,22 @@ export function usePromptEnhance({
     if (snapshotsRef.current.length === 0) return;
     snapshotsRef.current = [];
     updateSnapshotCount();
+    setLastComparison(null);
+    setLastMetadata(null);
   }, [updateSnapshotCount]);
 
   const handleEditorTextChange = useCallback(
     (value: string) => {
       if (value.length === 0) {
-        // 发送成功或用户清空输入框：快照属于旧草稿，不能跨清除继续还原。
         clearSnapshots();
       }
       if (!streamingRef.current) return;
       if (value === expectedTextRef.current) return;
-      // 用户开始改稿：停止流式覆盖，保留用户输入；快照仍留给手动还原。
       abortCurrent({ restore: false, popSnapshot: false, error: null });
     },
     [abortCurrent, clearSnapshots],
   );
 
-  // scope 变化（切会话/切草稿/切 workspace）必须丢弃旧请求和旧快照。
   useEffect(() => {
     if (scopeKeyRef.current === scopeKey) return;
     scopeKeyRef.current = scopeKey;
@@ -314,9 +368,10 @@ export function usePromptEnhance({
     snapshotsRef.current = [];
     updateSnapshotCount();
     setError(null);
+    setLastComparison(null);
+    setLastMetadata(null);
   }, [abortCurrent, scopeKey, updateSnapshotCount]);
 
-  // Host/Service 换代（远端重连）时旧请求的事件不再属于当前 composer。
   useEffect(() => {
     if (serviceRef.current === service) return;
     serviceRef.current = service;
@@ -324,9 +379,10 @@ export function usePromptEnhance({
     snapshotsRef.current = [];
     updateSnapshotCount();
     setError(null);
+    setLastComparison(null);
+    setLastMetadata(null);
   }, [abortCurrent, service, updateSnapshotCount]);
 
-  // 卸载时取消在途请求，避免流式回调写入已销毁的 composer。
   useEffect(
     () => () => {
       const requestId = requestIdRef.current;
@@ -351,9 +407,15 @@ export function usePromptEnhance({
       enabled && draftAvailable && Boolean(workspacePath.trim()) && Boolean(service) && !streaming,
     error,
     snapshotCount,
+    modePreference,
+    progress,
+    lastMetadata,
+    lastComparison,
+    setModePreference,
     start,
     cancel,
     restoreLatest,
+    dismissComparison,
     dismissError,
     clearSnapshots,
     handleEditorTextChange,

@@ -278,6 +278,12 @@ export interface ZCodeSessionStoreState {
     workspaceIdentity?: string,
   ) => void;
   clearDraftTaskGroup: (workspacePath: string, workspaceIdentity?: string) => void;
+  /** 仅当草稿仍指向已不存在的本地幽灵 projectId 时归零为 null，不抢占输入框焦点。 */
+  reconcileStaleDraftProjectId: (
+    workspacePath: string,
+    staleProjectId: string,
+    workspaceIdentity?: string,
+  ) => void;
   setDraftWorktree: (
     workspacePath: string,
     worktree: { ref: string | null } | null,

@@ -1,0 +1,46 @@
+import type {
+  ContextEmbeddingSettings,
+  ContextEmbeddingTestResult,
+  ContextRerankSettings,
+  ContextRerankTestResult,
+  ContextStatusSnapshot,
+} from "@zcode/shared";
+import type { useModelSelectionServiceView } from "@/hooks/useModelSelectionView.js";
+import type { buildRegistryModelSelectGroups } from "@/lib/modelSelectionGroups.js";
+
+export type PromptEnhancerModelSelection = {
+  providerId: string;
+  modelId: string;
+};
+
+export interface ContextEngineSettingsSectionProps {
+  workspacePath?: string | null;
+  workspaceIdentity?: string;
+}
+
+export interface ContextServicePort {
+  getStatus(workspacePath: string): Promise<ContextStatusSnapshot>;
+  refresh(workspacePath: string): Promise<ContextStatusSnapshot>;
+  onDidChangeStatus?: (listener: (status: ContextStatusSnapshot) => void) => {
+    dispose(): void;
+  };
+  testEmbeddingConnection?(
+    settings: ContextEmbeddingSettings,
+    apiKey?: string,
+  ): Promise<ContextEmbeddingTestResult>;
+  testRerankConnection?(
+    settings: ContextRerankSettings,
+    apiKey?: string,
+  ): Promise<ContextRerankTestResult>;
+}
+
+export interface CredentialServicePort {
+  load(key: string): Promise<string | null | undefined>;
+  save(key: string, value: string): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+export type ModelSelectionServicePort = NonNullable<
+  Parameters<typeof useModelSelectionServiceView>[0]
+>;
+export type ModelSelectionViewPort = Parameters<typeof buildRegistryModelSelectGroups>[1];

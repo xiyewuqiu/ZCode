@@ -6,8 +6,6 @@ import { Button } from "@/components/ui/button.js";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { useModelProviders } from "@/hooks/useModelProviders.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
-import { useServices } from "@/hooks/useServices.js";
-import { useSettings } from "@/hooks/useSettingService.js";
 import { logger } from "@/logger.js";
 import { sortModelProvidersForDisplay } from "@/lib/modelProviderOrdering.js";
 import {
@@ -17,7 +15,6 @@ import {
 } from "@/lib/settingsNavigation.js";
 import { ModelProviderSectionDetail } from "./model-provider-section/Detail.js";
 import { confirmAndDeleteModelProvider } from "./model-provider-section/modelProviderActions.js";
-import { PromptEnhancerModelSetting } from "./model-provider-section/PromptEnhancerModelSetting.js";
 import { ProviderTemplatePicker } from "./model-provider-section/ProviderTemplatePicker.js";
 import { ModelProviderSectionLayout } from "./model-provider-section/SectionLayout.js";
 import { useModelProviderNavigation } from "./model-provider-section/useModelProviderNavigation.js";
@@ -49,7 +46,6 @@ export function ModelProviderSection({
   const { intl, locale } = useZCodeIntl();
   const confirmDialog = useConfirmDialog();
   const platform = usePlatform();
-  const { modelSelectionService } = useServices();
   const {
     modelProviders,
     providerTemplates,
@@ -79,12 +75,6 @@ export function ModelProviderSection({
       id: "settings.modelProvider.testModel.localWorkspaceUnavailable",
     }),
   });
-  const {
-    settings: sharedSettings,
-    loading: sharedSettingsLoading,
-    update: updateSharedSettings,
-  } = useSettings();
-
   const [initialModelProviderTarget] = useState(() => consumePendingSettingsModelProviderTarget());
   const [deferredProviderTarget, setDeferredProviderTarget] = useState<
     SettingsModelProviderTarget | undefined
@@ -286,16 +276,6 @@ export function ModelProviderSection({
       }}
       addProviderLabel={intl.formatMessage({ id: "settings.modelProvider.addProviderAction" })}
       onAddProvider={() => setTemplatePickerOpen(true)}
-      promptEnhancerSetting={
-        <PromptEnhancerModelSetting
-          modelSelectionService={modelSelectionService}
-          value={sharedSettings?.promptEnhancerModelSelection}
-          onChange={(selection) =>
-            updateSharedSettings({ promptEnhancerModelSelection: selection })
-          }
-          disabled={sharedSettingsLoading && sharedSettings === null}
-        />
-      }
       navigationGroups={navigationGroups}
       selectedNodeKey={selectedNodeKey}
       onSelectNavItem={handleSelectNavItem}
