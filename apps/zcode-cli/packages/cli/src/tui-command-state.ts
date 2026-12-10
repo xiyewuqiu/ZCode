@@ -25,7 +25,10 @@ export type TuiPromptHandler = TuiSubmitPrompt & {
   enhancePrompt?: (input: {
     abortSignal: AbortSignal;
     messages: import("@zcode/contracts").ModelInputMessage[];
-  }) => Promise<string>;
+    tools?: import("@zcode/contracts").ModelToolContract[];
+    stream?: boolean;
+    onTextDelta?: (text: string) => void;
+  }) => Promise<{ text: string; toolCalls?: import("@zcode/contracts").ModelToolCall[] } | string>;
   getSessionMetadata?: () => Promise<TuiSessionMetadata>;
   listEffortOptions?: () => Promise<readonly TuiEffortOption[]>;
   listMcpServers?: TuiListMcpServers;

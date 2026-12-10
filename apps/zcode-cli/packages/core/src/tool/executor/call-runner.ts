@@ -23,6 +23,7 @@ import {
   prepareInitialToolExecutionInput,
 } from "../input-normalization.js";
 import { hasOfficialCuaFrameAuthority } from "../../mcp/image-normalization.js";
+import { peekContextEngine } from "../../context-engine/index.js";
 import type { SkillTelemetryMetadata } from "@zcode/contracts";
 import type { ToolExecutionContext, ToolExecutionResult } from "../types.js";
 import type { ToolEntry } from "../types.js";
@@ -813,6 +814,18 @@ async function executeToolCallImpl(
       telemetry?.setOutputBytes(serialization.returnedBytes);
       telemetry?.setOutputTruncated(serialization.truncated);
       telemetry?.finishCompleted();
+      if (fileMutations.length > 0) {
+        const workspaceRoot = deps.getWorkspaceRoot();
+        const engine = workspaceRoot ? peekContextEngine(workspaceRoot) : undefined;
+        if (engine) {
+          void engine
+            .applyFileChanges(
+              workspaceRoot,
+              fileMutations.map((mutation) => mutation.path),
+            )
+            .catch(() => undefined);
+        }
+      }
       return fileMutations.length ? { ...result, fileMutations } : result;
     } catch (error) {
       // Stop 可能先于不可取消的系统写入返回；先结算在途 IO，错误结果才包含完整副作用。

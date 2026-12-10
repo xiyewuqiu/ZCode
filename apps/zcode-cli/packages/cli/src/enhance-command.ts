@@ -59,10 +59,10 @@ export async function runEnhanceCommand(
   const enhancer =
     deps.promptEnhancerService ??
     createCliPromptEnhancerService({
-      generateText: async ({ messages, abortSignal }) => {
+      generateText: async ({ messages, tools, stream, onTextDelta, abortSignal }) => {
         const enhancePrompt = promptHandler?.enhancePrompt;
         if (!enhancePrompt) throw new Error(UNAVAILABLE_ENHANCE_ERROR);
-        return await enhancePrompt({ messages, abortSignal });
+        return await enhancePrompt({ messages, tools, stream, onTextDelta, abortSignal });
       },
     });
 

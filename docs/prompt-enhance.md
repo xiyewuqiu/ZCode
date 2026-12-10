@@ -1,19 +1,10 @@
-# Prompt Enhance
+# Prompt Enhance Architecture Alignment
 
-聊天输入框新增了“增强提示词”能力，用于在发送前先把当前草稿交给已选中的自定义模型供应商做一次润色。
+桌面端（Host `PromptEnhancerService`）与 CLI/TUI（`zcode --enhance`、TUI `/enhance` / `Ctrl+P`）共同遵循 `docs/prompt-enhancer.md` 契约，模型调用统一走 ZCode Agent Runtime 的 `generateWorkspaceText`（支持 `messages`、`tools` 与真实 token 流通知）。
 
-## 设计
-
-- UI 只负责收集当前草稿和最近对话上下文，并把增强后的文本回填到 composer。
-- 真正的网络请求下沉到 `modelProviderService.enhancePrompt()`，由 host 侧按 `modelProviderId` 重新读取最新 provider 配置。
-- 请求格式会按当前 ZCode provider 选择优先级：
-  - `claude` 优先 Anthropic
-  - `codex` / `opencode` 优先 Responses
-  - `glm` 优先 OpenAI Chat
-  - `gemini` 优先 Gemini
-- 若首选协议失败，会自动尝试同一 provider 可用的其他兼容格式。
-
-## 当前范围
-
-- 仅支持“自定义模型供应商”场景。
-- 原生 CLI/native 模型暂未接入，因为它们没有统一暴露可复用的直接 HTTP 鉴权配置。
+- 所有增强通道共享同一套自适应 Fast-Path / Multi-Hop Agentic 编排与防幻觉提示词策略；
+- 最终文本在 `done` 前经过共享的引用证据守卫（`guardEnhanceCitations`）：未验证的路径/行号会被降级或移除，未验证的外部链接会被移除；`done.text` 仍是权威结果；
+- 外部资料只通过 `PromptEnhanceRequest.externalSources` 显式传入，增强器不自动联网；外部正文以随机 nonce 包裹的数据块注入 user message，metadata 通过 `usedExternalSources` / `externalSources` 证明实际来源。
+- 可选 MCP 只读检索通过 `externalRetrieval` + 注入的 `PromptEnhanceExternalEvidenceProvider` 接入；默认关闭，失败/超时明确回退本地，不自动发现 server/tool。
+- 不单独区分第三方独立直连 HTTP 分支，直接复用当前用户所选模型或 `AppSettings.promptEnhancerModelSelection` 解析后的完整能力；
+- 工作区上下文索引优先读写 Host 与 CLI 统一路径下的 `context-v2.sqlite`，保证增强阶段与真正发送执行阶段看到一致的代码与变更事实。

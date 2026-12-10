@@ -594,6 +594,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
         {
           abortSignal: options?.abortSignal,
           traceContext: options?.traceContext ?? deps.traceContext,
+          ...(options?.onTextDelta ? { onTextDelta: options.onTextDelta } : {}),
         },
       );
     },

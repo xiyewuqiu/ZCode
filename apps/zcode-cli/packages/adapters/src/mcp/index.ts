@@ -3021,3 +3021,10 @@ function waitForMcpRetry(ms: number, signal?: AbortSignal): Promise<void> {
     signal?.addEventListener("abort", abort, { once: true });
   });
 }
+
+export {
+  createMcpExternalEvidenceProvider,
+  McpExternalEvidenceError,
+  type CreateMcpExternalEvidenceProviderOptions,
+  type McpExternalEvidenceFailureCode,
+} from "./external-evidence/index.js";

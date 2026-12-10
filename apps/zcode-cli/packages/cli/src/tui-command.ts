@@ -77,10 +77,10 @@ export const runTuiCommand = async (
     const promptEnhancerService =
       deps.promptEnhancerService ??
       createCliPromptEnhancerService({
-        generateText: async ({ messages, abortSignal }) => {
+        generateText: async ({ messages, tools, stream, onTextDelta, abortSignal }) => {
           const enhancePrompt = promptHandler.enhancePrompt;
           if (!enhancePrompt) throw new Error("Prompt enhancement is unavailable.");
-          return await enhancePrompt({ messages, abortSignal });
+          return await enhancePrompt({ messages, tools, stream, onTextDelta, abortSignal });
         },
       });
     const cliServices = createCliServices({

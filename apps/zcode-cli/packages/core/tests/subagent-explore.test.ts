@@ -575,6 +575,11 @@ describe("Explore subagent", () => {
       "TodoWrite",
       "WebFetch",
       "WebSearch",
+      "search_symbols",
+      "trace_references",
+      "read_symbol_slice",
+      "get_repo_map",
+      "search_git_lineage",
       RESPOND_TO_COORDINATOR_TOOL_NAME,
     ]);
     expect(
@@ -598,6 +603,11 @@ describe("Explore subagent", () => {
     expect(spawnPayload.allowedTools).toEqual([
       "ToolSearch",
       "DeferredToolCall",
+      "get_repo_map",
+      "search_symbols",
+      "trace_references",
+      "read_symbol_slice",
+      "search_git_lineage",
       "Bash",
       "Read",
       "WebFetch",
@@ -4000,6 +4010,11 @@ describe("Explore subagent", () => {
       "TodoWrite",
       "WebFetch",
       "WebSearch",
+      "search_symbols",
+      "trace_references",
+      "read_symbol_slice",
+      "get_repo_map",
+      "search_git_lineage",
       RESPOND_TO_COORDINATOR_TOOL_NAME,
     ]);
   });
@@ -4774,6 +4789,11 @@ describe("Explore subagent", () => {
       "TodoWrite",
       "WebFetch",
       "WebSearch",
+      "search_symbols",
+      "trace_references",
+      "read_symbol_slice",
+      "get_repo_map",
+      "search_git_lineage",
       RESPOND_TO_COORDINATOR_TOOL_NAME,
     ]);
   });

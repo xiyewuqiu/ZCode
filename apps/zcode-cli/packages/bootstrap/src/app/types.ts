@@ -677,7 +677,11 @@ export interface ZCodeApp {
   ): ReturnType<AgentRuntime["sampleModel"]>;
   generateWorkspaceText(
     input: WorkspaceGenerateTextInput,
-    options?: { abortSignal?: AbortSignal; traceContext?: TraceContext },
+    options?: {
+      abortSignal?: AbortSignal;
+      traceContext?: TraceContext;
+      onTextDelta?: (text: string) => void;
+    },
   ): Promise<{
     text: string;
     selection: WorkspaceGenerateTextInput["selection"];

@@ -5,6 +5,11 @@
 export const EXPLORE_AGENT_ALLOWED_TOOLS = [
   "ToolSearch",
   "DeferredToolCall",
+  "get_repo_map",
+  "search_symbols",
+  "trace_references",
+  "read_symbol_slice",
+  "search_git_lineage",
   "Bash",
   "Glob",
   "Grep",
@@ -19,6 +24,11 @@ export type ExploreAgentAllowedTool = (typeof EXPLORE_AGENT_ALLOWED_TOOLS)[numbe
 export const EXPLORE_AGENT_EMBEDDED_SEARCH_ALLOWED_TOOLS = [
   "ToolSearch",
   "DeferredToolCall",
+  "get_repo_map",
+  "search_symbols",
+  "trace_references",
+  "read_symbol_slice",
+  "search_git_lineage",
   "Bash",
   "Read",
   "WebFetch",
@@ -27,6 +37,11 @@ export const EXPLORE_AGENT_EMBEDDED_SEARCH_ALLOWED_TOOLS = [
 ] as const;
 
 const EXPLORE_AGENT_DESCRIPTION_TOOL_PRIORITY = [
+  "get_repo_map",
+  "search_symbols",
+  "trace_references",
+  "read_symbol_slice",
+  "search_git_lineage",
   "Glob",
   "Grep",
   "Read",

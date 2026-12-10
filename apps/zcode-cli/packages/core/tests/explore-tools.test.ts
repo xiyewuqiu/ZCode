@@ -9,6 +9,11 @@ describe("Explore tool policy", () => {
     expect(buildExploreAllowedTools()).toEqual([
       "ToolSearch",
       "DeferredToolCall",
+      "get_repo_map",
+      "search_symbols",
+      "trace_references",
+      "read_symbol_slice",
+      "search_git_lineage",
       "Bash",
       "Glob",
       "Grep",
@@ -18,12 +23,17 @@ describe("Explore tool policy", () => {
       "TodoWrite",
     ]);
     expect(formatExploreAllowedToolsForAgentDescription()).toBe(
-      "Glob, Grep, Read, Bash, WebFetch, WebSearch, TodoWrite",
+      "get_repo_map, search_symbols, trace_references, read_symbol_slice, search_git_lineage, Glob, Grep, Read, Bash, WebFetch, WebSearch, TodoWrite",
     );
 
     expect(buildExploreAllowedTools({ embeddedSearchEnabled: true })).toEqual([
       "ToolSearch",
       "DeferredToolCall",
+      "get_repo_map",
+      "search_symbols",
+      "trace_references",
+      "read_symbol_slice",
+      "search_git_lineage",
       "Bash",
       "Read",
       "WebFetch",
@@ -31,7 +41,7 @@ describe("Explore tool policy", () => {
       "TodoWrite",
     ]);
     expect(formatExploreAllowedToolsForAgentDescription({ embeddedSearchEnabled: true })).toBe(
-      "Read, Bash, WebFetch, WebSearch, TodoWrite",
+      "get_repo_map, search_symbols, trace_references, read_symbol_slice, search_git_lineage, Read, Bash, WebFetch, WebSearch, TodoWrite",
     );
   });
 });
