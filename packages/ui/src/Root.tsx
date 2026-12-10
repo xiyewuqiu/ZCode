@@ -1,4 +1,7 @@
-import { ProjectDirectoryProvider } from "@/project-sidebar/ProjectDirectoryProvider.js";
+import {
+  ProjectDirectoryProvider,
+  useOptionalProjectDirectory,
+} from "@/project-sidebar/ProjectDirectoryProvider.js";
 import { DataSyncDialogProvider } from "@/data-sync/index.js";
 import { RemoteProjectPicker } from "@/project-sidebar/RemoteProjectPicker.js";
 import {
@@ -24,6 +27,7 @@ import { PlatformProvider } from "@/hooks/usePlatform.js";
 import { ServiceProvider, useComposerClientNamespace } from "@/hooks/useServices.js";
 import {
   readComposerWorkspaceScope,
+  rememberComposerWorkspaceScope,
   readV4ComposerDraft,
   V4_DRAFT_SCOPE_ROOT,
 } from "@/v4/composer/composerDraftStore.js";
@@ -219,6 +223,9 @@ function RootInner({
   const didRequestFallbackWorkspaceRef = useRef(false);
   const rootInnerMountedRef = useRef(true);
   const [hasEnteredNativeThemeSyncSurface, setHasEnteredNativeThemeSyncSurface] = useState(false);
+  const rootProjectDirectory = useOptionalProjectDirectory();
+  const localProjectDirectoryReady = Boolean(rootProjectDirectory?.onlineHostIds.has("local"));
+  const factDirectoryProjects = rootProjectDirectory?.factTree.projects;
 
   useEffect(() => {
     return () => {
@@ -643,9 +650,74 @@ function RootInner({
   }, [activeWorkspacePath, setWorkspaceActionError]);
 
   const composerClientNamespace = useComposerClientNamespace();
+
+  useEffect(() => {
+    if (!localProjectDirectoryReady || !factDirectoryProjects) return;
+    // 只清理数据库中已彻底不存在的幽灵 local projectId（如从旧 tasks-index.sqlite 切到空 tasks.sqlite
+    // 后的 localStorage 残留）；软删除项目（deleted=true 仍在 factTree.projects）保留原状以遵守 PDN01。
+    const knownLocalProjectIds = new Set(
+      factDirectoryProjects.filter((project) => project.hostId === "local").map((project) => project.id),
+    );
+    const sessionStore = useZCodeSessionStore.getState();
+    for (const tab of tabStoreApi.getState().tabs) {
+      if (!isWorkspaceTab(tab) || tab.workspaceIdentity || tab.remoteSessionId) continue;
+      const savedScope = readComposerWorkspaceScope(tab.workspacePath, undefined, composerClientNamespace);
+      if (savedScope?.projectId && !knownLocalProjectIds.has(savedScope.projectId)) {
+        rememberComposerWorkspaceScope(tab.workspacePath, undefined, {
+          ...savedScope,
+          projectId: null,
+        });
+      }
+    }
+    for (const [workspaceKey, workspaceState] of Object.entries(sessionStore.workspaces)) {
+      const staleId = workspaceState.draftProjectId;
+      if (typeof staleId !== "string" || !staleId) continue;
+      if (remoteHostIdFromWorkspaceIdentity(workspaceKey) !== null) continue;
+      if (knownLocalProjectIds.has(staleId)) continue;
+      const savedScope = readComposerWorkspaceScope(workspaceKey, undefined, composerClientNamespace);
+      if (savedScope?.projectId === staleId) {
+        rememberComposerWorkspaceScope(workspaceKey, undefined, {
+          ...savedScope,
+          projectId: null,
+        });
+      }
+      sessionStore.reconcileStaleDraftProjectId(workspaceKey, staleId, undefined);
+    }
+  }, [localProjectDirectoryReady, factDirectoryProjects, composerClientNamespace, tabStoreApi]);
+
   const restorePersistedSession = useCallback(
     async (...args: Parameters<typeof restoreWorkspaceTabs>) => {
       const restored = await restoreWorkspaceTabs(...args);
+      const localTabsWithScopedProject = tabStoreApi
+        .getState()
+        .tabs.filter(
+          (tab) =>
+            isWorkspaceTab(tab) &&
+            !tab.workspaceIdentity &&
+            Boolean(
+              readComposerWorkspaceScope(
+                tab.workspacePath,
+                tab.workspaceIdentity,
+                composerClientNamespace,
+              )?.projectId,
+            ),
+        );
+      // 原因：浏览器 localStorage 的 composerWorkspaceScope 可能在切库（tasks-index → tasks.sqlite）
+      // 或外部删库后继续持有过期 projectId；若恢复草稿时直接挂载，首条消息会在 reserveCreatedTask 报 project.not-found。
+      const activeLocalProjectIds =
+        localTabsWithScopedProject.length > 0 && services.projectService
+          ? await services.projectService
+              .readProjects()
+              .then(
+                (projects) =>
+                  new Set(
+                    projects
+                      .filter((project) => project.hostId === "local" && !project.deleted)
+                      .map((project) => project.id),
+                  ),
+              )
+              .catch(() => null)
+          : null;
       const restoreDraftIntents = () => {
         // 桌面刷新通过历史 tab 恢复，不经过 initialWorkspace 入口。先恢复项目意图，
         // 再打开首屏门禁，避免 Composer 按未归类范围读取并预热同目录的项目草稿。
@@ -655,12 +727,26 @@ function RootInner({
             .getState()
             .getWorkspaceState(tab.workspacePath, tab.workspaceIdentity);
           if (workspace.activeTaskId || workspace.draftProjectId !== undefined) continue;
-          const scope = readComposerWorkspaceScope(
+          const rawScope = readComposerWorkspaceScope(
             tab.workspacePath,
             tab.workspaceIdentity,
             composerClientNamespace,
           );
-          if (!scope) continue;
+          if (!rawScope) continue;
+          let scope = rawScope;
+          if (
+            !tab.workspaceIdentity &&
+            scope.projectId !== null &&
+            activeLocalProjectIds !== null &&
+            !activeLocalProjectIds.has(scope.projectId)
+          ) {
+            scope = { ...scope, projectId: null };
+            rememberComposerWorkspaceScope(tab.workspacePath, tab.workspaceIdentity, scope);
+            logger.info("[Root] 已清理恢复期失效的本地草稿项目归属", {
+              workspacePath: tab.workspacePath,
+              staleProjectId: rawScope.projectId,
+            });
+          }
           const draft = readV4ComposerDraft(
             tab.workspacePath,
             tab.workspaceIdentity,
@@ -693,7 +779,7 @@ function RootInner({
           : {}),
       };
     },
-    [restoreWorkspaceTabs, composerClientNamespace, tabStoreApi],
+    [restoreWorkspaceTabs, composerClientNamespace, tabStoreApi, services.projectService],
   );
 
   const { isRestoring, hasCompletedInitialRestore, hasCompletedFullRestore } = useTabPersistence({

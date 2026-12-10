@@ -44,7 +44,8 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; 允许通过命令行 /ALLUSERS 或 /CURRENTUSER 覆盖安装范围；避免使用 dialog 导致 /VERYSILENT 静默升级弹窗阻塞
+PrivilegesRequiredOverridesAllowed=commandline
 OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
 SetupIconFile={#SetupIconFile}

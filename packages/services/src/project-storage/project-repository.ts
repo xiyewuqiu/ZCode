@@ -337,6 +337,9 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
       )
         name = `${baseName} (${suffix})`;
       const now = Date.now();
+      // 独立基线空库首次启动 hosts 表为空；写入 projects 前必须先幂等确保宿主行存在，
+      // 否则 projects.host_id REFERENCES hosts(host_id) 会在首建项目时触发外键失败。
+      ensureHost(this.db, roots[0] ?? "", hostId);
       // 原先用 max(position)+1 导致新建项目落在末尾；同一 Host 写事务内取最小值减一，保留已有顺序。
       this.db
         .prepare(`INSERT INTO projects(project_id,host_id,name,name_overridden,position,pinned,pinned_at,created_at,updated_at)
