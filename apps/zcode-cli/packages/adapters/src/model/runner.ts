@@ -342,7 +342,11 @@ export class AiSdkModelAdapter {
       request: projectedRequest,
       resolveModel,
       resolved,
-      retry: resolveRetryOptionsForBudget(this.retry, projectedRequest.modelRetryBudget),
+      retry: resolveRetryOptionsForBudget(
+        this.retry,
+        projectedRequest.modelRetryBudget,
+        projectedRequest.modelMaxRetries,
+      ),
       runtime: this.runtime,
       statusSink: this.statusSink,
       modelIoFullRetentionEnabled: this.modelIoFullRetentionEnabled,
@@ -363,7 +367,11 @@ export class AiSdkModelAdapter {
       resolveModel,
       resolved,
       // single-attempt 预算（带 selectionFallback 的执行作用域句柄）把 maxAttempts 收敛为 1。
-      retry: resolveRetryOptionsForBudget(this.retry, projectedRequest.modelRetryBudget),
+      retry: resolveRetryOptionsForBudget(
+        this.retry,
+        projectedRequest.modelRetryBudget,
+        projectedRequest.modelMaxRetries,
+      ),
       runtime: this.runtime,
       statusSink: this.statusSink,
       streamIdleTimeoutMs: this.streamIdleTimeoutMs,

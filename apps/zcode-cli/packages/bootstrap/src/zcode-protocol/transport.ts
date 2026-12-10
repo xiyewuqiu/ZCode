@@ -38,6 +38,49 @@ const SESSION_LIFECYCLE_CONCURRENT_METHODS = new Set<string>([
   zcodeProtocolMethods.sessionLifecycleStop,
   zcodeProtocolMethods.sessionLifecycleRestart,
 ]);
+// V4 只读查询、分块附件、订阅重连、能力探测与 workspace 独立模型请求不共享会话主串行状态机：
+// 若让 workspace/generateText 进入全连接串行队列，后台摘要 429 退避会把 runtime/capabilities、
+// workspace/readPresentation 与历史会话打开全部卡死直到 180s 超时。
+const WORKSPACE_OR_READ_CONCURRENT_METHODS = new Set<string>([
+  zcodeProtocolMethods.runtimeCapabilities,
+  zcodeProtocolMethods.workspaceGenerateText,
+  zcodeProtocolMethods.workspaceCancelGenerateText,
+  zcodeProtocolMethods.providerTestModelConnectivity,
+  V4_METHODS.controllerSubscribe,
+  V4_METHODS.controllerResync,
+  V4_METHODS.controllerUnsubscribe,
+  V4_METHODS.sessionsIndexReconcile,
+  V4_METHODS.conversationResync,
+  V4_METHODS.conversationUnsubscribe,
+  V4_METHODS.conversationRowsRange,
+  V4_METHODS.conversationInputPrediction,
+  V4_METHODS.conversationPlans,
+  V4_METHODS.conversationFileChanges,
+  V4_METHODS.backgroundBashOutput,
+  V4_METHODS.offPeakControl,
+  V4_METHODS.conversationFileRewindPreview,
+  V4_METHODS.conversationWorkflowRunEvents,
+  V4_METHODS.conversationWorkflowRuns,
+  V4_METHODS.conversationWorkflowRunArtifacts,
+  V4_METHODS.conversationWorkflowRunArtifactData,
+  V4_METHODS.conversationWorkflowRunArtifactRead,
+  V4_METHODS.conversationWorkflowRunWorkspace,
+  V4_METHODS.conversationWorkflowRunNodeResult,
+  V4_METHODS.usageStats,
+  V4_METHODS.conversationUsage,
+  V4_METHODS.conversationContextComposition,
+  V4_METHODS.sessionDataMeasure,
+  V4_METHODS.sessionDeletionPreview,
+  V4_METHODS.sessionDeletionPreviewBatch,
+  V4_METHODS.attachmentBegin,
+  V4_METHODS.attachmentChunk,
+  V4_METHODS.attachmentCommit,
+  V4_METHODS.attachmentAbort,
+  V4_METHODS.attachmentRead,
+  V4_METHODS.conversationAttachmentRead,
+  V4_METHODS.conversationAttachmentStat,
+  V4_METHODS.attachmentPreviewSource,
+]);
 // 插件读请求收到即处理，不排在安装/更新之后。describe 写 manifest 的分支自带 storage lock；
 // list/overview 是同步 handler，执行中不让出事件循环，seed 只在内容变化时写盘，
 // 不会与安装跨 await 的读改写交错。
@@ -246,14 +289,20 @@ export class ZCodeProtocolNdjsonConnection {
       "id" in message &&
       "method" in message &&
       (PLUGIN_READ_IMMEDIATE_METHODS.has(message.method) ||
-        SESSION_LIFECYCLE_CONCURRENT_METHODS.has(message.method))
+        SESSION_LIFECYCLE_CONCURRENT_METHODS.has(message.method) ||
+        WORKSPACE_OR_READ_CONCURRENT_METHODS.has(message.method))
     ) {
-      // Bugfix：插件详情与列表曾排在串行队列里，安装 A 下载期间打开详情卡在组件 loading，
-      // 新建右侧标签页（新 store 首次加载 list/overview）卡在骨架屏。读请求不依赖前序请求的
-      // 执行结果，因此也不等 lastQueuedMessageStarted：否则 B 排在 A 后面时仍要等到 A 完成。
-      void this.handleMessage(message).catch((error: unknown) => {
-        this.fail(error instanceof Error ? error : new Error(String(error)));
-      });
+      // Bugfix：插件详情与列表、V4 生命周期、能力查询、workspace 独立模型请求与取消控制均不进入全连接串行队列，
+      // 也不等待 lastQueuedMessageStarted；否则后台摘要或长串行队列会与 cancel/capabilities 互锁。
+      const running = this.handleMessage(message);
+      this.presentationReads.add(running);
+      void running.then(
+        () => this.presentationReads.delete(running),
+        (error: unknown) => {
+          this.presentationReads.delete(running);
+          this.fail(error instanceof Error ? error : new Error(String(error)));
+        },
+      );
       return;
     }
     if (this.shouldBypassProcessingQueue(message)) {
@@ -329,13 +378,12 @@ export class ZCodeProtocolNdjsonConnection {
   }
 
   private shouldBypassProcessingQueue(message: ZCodeProtocolMessage): boolean {
-    // 模型任务占住串行队列时，停止/取消请求必须仍能进入 server，
+    // 模型任务占住串行队列时，停止/MCP 控制请求必须仍能进入 server，
     // 才能把底层 AbortSignal 传给真实模型请求。控制面只旁路当前执行，普通请求仍保持串行。
     return (
       "id" in message &&
       "method" in message &&
       (message.method === zcodeProtocolMethods.sessionStop ||
-        message.method === zcodeProtocolMethods.workspaceCancelGenerateText ||
         MCP_APP_CONCURRENT_METHODS.has(message.method))
     );
   }

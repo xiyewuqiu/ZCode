@@ -286,4 +286,145 @@ describe("workspace generateText streaming aggregation", () => {
     expect(result.text).toBe("fix: commit message");
     expect(boundOptions).toEqual({ maxOutputTokens: 5_000, reasoningLevel: "disabled" });
   });
+
+  it("fills maxOutputTokens from optionSpecs when ModelFactory leaves model.options.maxOutputTokens unset", async () => {
+    let capturedRequest: ModelRequest | undefined;
+    const model = createStreamingModel({ maxOutputTokens: 8_192 });
+    model.options = { reasoningLevel: "max" };
+    model.generateText = async (request: ModelRequest) => {
+      capturedRequest = request;
+      return {
+        finishReason: "stop",
+        text: "enhanced prompt",
+        usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+      };
+    };
+    const runtime = createRuntimeWithModel(model);
+
+    const result = await runtime.generateWorkspaceText({
+      selection: { providerId: "test-provider", modelId: "glm-test" },
+      messages: [{ role: "user", content: "enhance this prompt" }],
+      querySource: "prompt_enhancer",
+    });
+
+    expect(result.text).toBe("enhanced prompt");
+    expect(capturedRequest?.options).toEqual({ maxOutputTokens: 8_192 });
+  });
+
+  it("clamps positive explicit maxOutputTokens to the model optionSpec cap", async () => {
+    let capturedRequest: ModelRequest | undefined;
+    const model = createStreamingModel({ maxOutputTokens: 4_096 });
+    model.options = { reasoningLevel: "enabled" };
+    model.generateText = async (request: ModelRequest) => {
+      capturedRequest = request;
+      return {
+        finishReason: "stop",
+        text: "enhanced within cap",
+        usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3 },
+      };
+    };
+    const runtime = createRuntimeWithModel(model);
+
+    const result = await runtime.generateWorkspaceText({
+      selection: { providerId: "test-provider", modelId: "glm-test" },
+      messages: [{ role: "user", content: "enhance this prompt" }],
+      querySource: "prompt_enhancer",
+      maxOutputTokens: 16_384,
+    });
+
+    expect(result.text).toBe("enhanced within cap");
+    expect(capturedRequest?.options).toEqual({ maxOutputTokens: 4_096 });
+  });
+
+  it("streams text deltas live and preserves tool calls when stream=true and onTextDelta is supplied", async () => {
+    const model = createStreamingModel({
+      streamEvents: (async function* () {
+        yield { type: "start" };
+        yield { type: "text_delta", text: "Hello " };
+        yield { type: "text_delta", text: "V2" };
+        yield {
+          type: "tool_call",
+          toolCall: { id: "tc-1", name: "search_symbols", input: { query: "verify" } },
+        };
+        yield {
+          type: "finish",
+          finishReason: "tool_calls",
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        };
+      })(),
+    });
+    const runtime = createRuntimeWithModel(model);
+    const receivedDeltas: string[] = [];
+
+    const result = await runtime.generateWorkspaceText(
+      {
+        selection: { providerId: "test-provider", modelId: "glm-test" },
+        messages: [{ role: "user", content: "stream this" }],
+        querySource: "prompt_enhancer",
+        stream: true,
+      },
+      {
+        onTextDelta: (delta) => receivedDeltas.push(delta),
+      },
+    );
+
+    expect(receivedDeltas).toEqual(["Hello ", "V2"]);
+    expect(result.text).toBe("Hello V2");
+    expect(result.finishReason).toBe("tool_calls");
+    expect(result.toolCalls).toHaveLength(1);
+    expect(result.toolCalls?.[0]?.name).toBe("search_symbols");
+  });
+
+  it("propagates maxRetries=0 as single-attempt and skips usage persistence for unpersisted runtimes", async () => {
+    const seen: (ModelInvocationContext | undefined)[] = [];
+    const model = createStreamingModel({ maxOutputTokens: 4_096 });
+    model.generateText = async () => {
+      seen.push(getCurrentModelInvocationContext());
+      return {
+        finishReason: "stop",
+        text: "fast-fail",
+        usage: { inputTokens: 2, outputTokens: 3, totalTokens: 5 },
+      };
+    };
+    const recordModelUsage = async () => {
+      throw new Error("should not persist usage for unpersisted runtime");
+    };
+    const runtime = createTestAgentRuntime(
+      createSessionId("workspace-generate-text-ephemeral"),
+      {
+        modelSelection: createTestModelSelection(
+          createTestModelSelection("test-provider/glm-test", {}),
+        ),
+      },
+      {
+        eventStore: createTestSessionEventStore(),
+        sessionStore: {
+          recordModelUsage,
+          upsertTurnUsage: async () => {},
+          upsertToolUsage: async () => {},
+        } as never,
+        modelFactory: () => model,
+      },
+    );
+
+    const resZero = await runtime.generateWorkspaceText({
+      selection: { providerId: "test-provider", modelId: "glm-test" },
+      prompt: "summarize",
+      querySource: "context_file_summary",
+      maxRetries: 0,
+    });
+    expect(resZero.text).toBe("fast-fail");
+    expect(seen[0]?.modelRetryBudget).toBe("single-attempt");
+    expect(seen[0]?.modelMaxRetries).toBe(0);
+
+    const resOne = await runtime.generateWorkspaceText({
+      selection: { providerId: "test-provider", modelId: "glm-test" },
+      prompt: "enhance",
+      querySource: "prompt_enhancer",
+      maxRetries: 1,
+    });
+    expect(resOne.text).toBe("fast-fail");
+    expect(seen[1]?.modelMaxRetries).toBe(1);
+    expect(seen[1]?.modelRetryBudget).not.toBe("single-attempt");
+  });
 });

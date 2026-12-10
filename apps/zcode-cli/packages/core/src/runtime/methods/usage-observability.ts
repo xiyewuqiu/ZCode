@@ -334,6 +334,10 @@ export async function recordToolUsageFromEvent(
 }
 
 function usageStoreFor(runtime: AgentRuntimeInternal): UsageStorePort | undefined {
+  // 临时 workspace 运行时或未落库的 deferred draft 在 SQLite session 表里没有对应行，
+  // 跳过用量写入可避免触发 SQLITE_CONSTRAINT_FOREIGNKEY (usage.model.write.failed)。
+  // 测试替身省略 sessionPersisted 时（undefined）保持兼容。
+  if (runtime.sessionPersisted === false) return undefined;
   const candidate = runtime.sessionStore as Partial<UsageStorePort> | undefined;
   return candidate?.recordModelUsage && candidate.upsertTurnUsage && candidate.upsertToolUsage
     ? (candidate as UsageStorePort)

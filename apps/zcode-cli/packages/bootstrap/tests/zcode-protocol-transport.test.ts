@@ -461,7 +461,7 @@ describe("ZCodeProtocolNdjsonConnection", () => {
     });
   });
 
-  it("lets workspace cancellation abort an active model request before the serial queue advances", async () => {
+  it("runs workspace model requests concurrently and handles immediate cancellation without blocking the serial queue", async () => {
     const input = new PassThrough();
     const output = new PassThrough();
     const responses: unknown[] = [];
@@ -501,7 +501,7 @@ describe("ZCodeProtocolNdjsonConnection", () => {
             await generateReleased;
           }
           activeGenerateCount -= 1;
-          generateActive = false;
+          generateActive = activeGenerateCount > 0;
           return { id: message.id, result: { text: `generate-${generateCount}` } };
         }
         if (message.method === zcodeProtocolMethods.workspaceCancelGenerateText) {
@@ -556,12 +556,93 @@ describe("ZCodeProtocolNdjsonConnection", () => {
     input.end();
     await connection.waitForClose();
     expect(generateCount).toBe(2);
-    expect(maxActiveGenerateCount).toBe(1);
+    expect(maxActiveGenerateCount).toBe(2);
     expect(responses).toContainEqual({
       id: 2,
       result: { operationId: "workspace-model-1", cancelled: true },
     });
     expect(responses).toContainEqual({ id: 3, result: { text: "generate-2" } });
+  });
+
+  it("never blocks capabilities, v4 chat/subscribe, readPresentation, or workspace cancel behind stalled workspace/generateText or serial queue", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const responses: Array<{ id?: unknown; result?: unknown }> = [];
+    const hungGenerate = Promise.withResolvers<void>();
+    const hungCompact = Promise.withResolvers<void>();
+    let sawCancelWhileGenerateHung = false;
+
+    output.on("data", (chunk: Buffer) => {
+      for (const line of chunk.toString("utf8").trim().split("\n")) {
+        if (line) responses.push(JSON.parse(line));
+      }
+    });
+
+    const connection = new ZCodeProtocolNdjsonConnection({
+      handleMessage: async (message) => {
+        if (!("id" in message) || !("method" in message)) return undefined;
+        if (message.method === zcodeProtocolMethods.workspaceGenerateText) {
+          await hungGenerate.promise;
+          return { id: message.id, result: { text: "late" } };
+        }
+        if (message.method === zcodeProtocolMethods.sessionCompact) {
+          await hungCompact.promise;
+          return { id: message.id, result: {} };
+        }
+        if (message.method === zcodeProtocolMethods.workspaceCancelGenerateText) {
+          sawCancelWhileGenerateHung = true;
+          return { id: message.id, result: { operationId: "hung-bg", cancelled: true } };
+        }
+        return { id: message.id, result: { ok: message.method } };
+      },
+      input,
+      output,
+    });
+    connection.start();
+
+    try {
+      // Stage 1: only background workspace/generateText is hung — readPresentation must also stay fast
+      input.write(
+        [
+          frame({ id: "gen-hung", method: zcodeProtocolMethods.workspaceGenerateText }),
+          frame({ id: "pres-1", method: zcodeProtocolMethods.workspaceReadPresentation }),
+          frame({ id: "cap-1", method: zcodeProtocolMethods.runtimeCapabilities }),
+          frame({ id: "sub-1", method: "v4/conversation/subscribe" }),
+          frame({ id: "cmd-1", method: "v4/command" }),
+        ].join(""),
+      );
+
+      await vi.waitFor(() => {
+        const ids = responses.map((r) => r.id);
+        expect(ids).toEqual(expect.arrayContaining(["pres-1", "cap-1", "sub-1", "cmd-1"]));
+      });
+
+      // Stage 2: serial queue is ALSO blocked by session/compact — cancel/cap/v4 must still run immediately
+      input.write(
+        [
+          frame({ id: "compact-hung", method: zcodeProtocolMethods.sessionCompact }),
+          frame({ id: "cap-2", method: zcodeProtocolMethods.runtimeCapabilities }),
+          frame({
+            id: "cancel-gen",
+            method: zcodeProtocolMethods.workspaceCancelGenerateText,
+            params: { operationId: "hung-bg" },
+          }),
+          frame({ id: "sub-2", method: "v4/conversation/subscribe" }),
+          frame({ id: "cmd-2", method: "v4/command" }),
+        ].join(""),
+      );
+
+      await vi.waitFor(() => {
+        const ids = responses.map((r) => r.id);
+        expect(ids).toEqual(expect.arrayContaining(["cap-2", "cancel-gen", "sub-2", "cmd-2"]));
+      });
+      expect(sawCancelWhileGenerateHung).toBe(true);
+    } finally {
+      hungGenerate.resolve();
+      hungCompact.resolve();
+      input.end();
+      await connection.waitForClose();
+    }
   });
 
   it("lets protocol responses bypass a long-running request with later requests queued", async () => {

@@ -91,6 +91,7 @@ import {
   zcodeSessionSubagentsParamsSchema,
   zcodeTaskTokenUsageParamsSchema,
   zcodeUsageStatsParamsSchema,
+  zcodeProtocolNotifications,
   zcodeWorkspaceGenerateTextParamsSchema,
   getConversationMessageProjectionPolicy,
   isRemoteWorkspaceIdentity,
@@ -3245,6 +3246,8 @@ export async function generateWorkspaceText(
       : {}),
     querySource: params.querySource,
     ...(params.maxOutputTokens ? { maxOutputTokens: params.maxOutputTokens } : {}),
+    ...(params.maxRetries !== undefined ? { maxRetries: params.maxRetries } : {}),
+    ...(params.stream ? { stream: true } : {}),
   };
   const app =
     active?.app ??
@@ -3259,7 +3262,20 @@ export async function generateWorkspaceText(
     }));
 
   try {
-    const result = await app.generateWorkspaceText(input, { abortSignal });
+    const operationId = params.operationId;
+    const result = await app.generateWorkspaceText(input, {
+      abortSignal,
+      ...(params.stream && operationId
+        ? {
+            onTextDelta: (text: string) => {
+              context.notify({
+                method: zcodeProtocolNotifications.workspaceGenerateTextDelta,
+                params: { operationId, text },
+              });
+            },
+          }
+        : {}),
+    });
     return {
       text: result.text,
       selection: result.selection,

@@ -767,6 +767,8 @@ export interface ModelTextRequest extends ModelRequestSettings {
    * 不进 JSON schema、不进 provider 请求。缺省即 `default`。
    */
   modelRetryBudget?: ModelRetryBudget;
+  /** Runtime-only 单次请求的最大重试次数上限（0 = 不重试）。不进 JSON schema 或 provider 请求。 */
+  modelMaxRetries?: number;
   /**
    * Runtime-only 准入端口（见 {@link ModelRequestAdmission}）：在场时 runner 每次尝试先 acquire、
    * 结束即 release。与 statusSink 同族：不进 JSON schema、不进 provider 请求。

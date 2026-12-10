@@ -4,18 +4,20 @@ import {
   runWithModelInvocationContext,
   traceContextToLogContext,
 } from "../deps.js";
-import type {
-  ModelInputMessage,
-  ModelSelection,
-  ModelRequest,
-  ModelToolCall,
-  ModelToolContract,
-  ModelUsage,
-  SessionEvent,
-  TraceContext,
-} from "../deps.js";
+import {
+  ModelRetryBudget,
+  type ModelInputMessage,
+  type ModelSelection,
+  type ModelRequest,
+  type ModelToolCall,
+  type ModelToolContract,
+  type ModelUsage,
+  type SessionEvent,
+  type TraceContext,
+} from "@zcode/contracts";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { createRefreshRuntimeHeadersBeforeModelAttempt } from "./model-runtime-headers.js";
+import { resolveNormalRequestMaxOutputTokens } from "./model-token-limits.js";
 import { recordModelUsageFact } from "./usage-observability.js";
 import { createRuntimeModel } from "./runtime-model.js";
 import { normalizeStreamError } from "../helpers/index.js";
@@ -36,6 +38,8 @@ export interface WorkspaceGenerateTextInput {
   tools?: ModelToolContract[];
   querySource: string;
   maxOutputTokens?: number;
+  maxRetries?: number;
+  stream?: boolean;
 }
 
 export interface WorkspaceGenerateTextResult {
@@ -108,7 +112,11 @@ export async function testModelConnectivity(
 export async function generateWorkspaceText(
   this: AgentRuntimeInternal,
   input: WorkspaceGenerateTextInput,
-  options?: { abortSignal?: AbortSignal; traceContext?: TraceContext },
+  options?: {
+    abortSignal?: AbortSignal;
+    traceContext?: TraceContext;
+    onTextDelta?: (text: string) => void;
+  },
 ): Promise<WorkspaceGenerateTextResult> {
   assertWorkspaceModelInput(input);
   const querySource = input.querySource.trim() || "workspace_generate_text";
@@ -143,12 +151,20 @@ export async function generateWorkspaceText(
 async function generateWorkspaceTextImpl(
   this: AgentRuntimeInternal,
   input: WorkspaceGenerateTextInput,
-  options?: { abortSignal?: AbortSignal; traceContext?: TraceContext },
+  options?: {
+    abortSignal?: AbortSignal;
+    traceContext?: TraceContext;
+    onTextDelta?: (text: string) => void;
+  },
 ): Promise<WorkspaceGenerateTextResult> {
   assertWorkspaceModelInput(input);
   const requestedSelection = input.selection;
   const querySource = input.querySource.trim() || "workspace_generate_text";
-  const baseModel = createRuntimeModel(this, { selection: requestedSelection, scope: "workspace" });
+  const baseModel = createRuntimeModel(this, {
+    selection: requestedSelection,
+    scope: "workspace",
+    ...(input.maxRetries === 0 ? { retryBudget: ModelRetryBudget.SingleAttempt } : {}),
+  });
   // 辅助请求需要的是最低公开档位，不是扫描 off/nothink 等名称后强制关闭。
   // 输入预测按键触发、要求低延迟，同样走最低档位。
   const model =
@@ -186,10 +202,14 @@ async function generateWorkspaceTextImpl(
   const networkEventStartIndex = events.length;
   const abortSignal =
     options?.abortSignal ?? AbortSignal.timeout(WORKSPACE_GENERATE_TEXT_TIMEOUT_MS);
-  // Git Commit 调用方曾传入固定 256，Core 又按 querySource 丢弃，形成虚假接口。
-  // 通用生成入口只处理调用方真实提供的预算；Git 辅助调用不再由上游伪造固定上限。
-  const requestMaxOutputTokens =
-    querySource === GIT_COMMIT_MESSAGE_QUERY_SOURCE ? undefined : input.maxOutputTokens;
+  // 根因：ModelFactory 统一不再预先绑定 maxOutputTokens，非 auxiliary 调用（如 prompt_enhancer / prompt_enhance）
+  // 省略 input.maxOutputTokens 时，adapter validateOptions 会因 undefined 报 maxOutputTokens is outside the model option range。
+  // 这里按模型上限兜底并截断超限正整数请求，既有 git_commit_message / input_prediction 已绑定 options 则保持透传。
+  const requestMaxOutputTokens = resolveWorkspaceRequestMaxOutputTokens(
+    model,
+    querySource,
+    input.maxOutputTokens,
+  );
 
   const modelRequest = {
     abortSignal,
@@ -215,13 +235,46 @@ async function generateWorkspaceTextImpl(
       },
       statusSink,
       traceContext: modelTraceContext,
+      ...(input.maxRetries === 0
+        ? { modelRetryBudget: ModelRetryBudget.SingleAttempt, modelMaxRetries: 0 }
+        : input.maxRetries !== undefined
+          ? { modelMaxRetries: input.maxRetries }
+          : {}),
       refreshRuntimeHeadersBeforeAttempt: createRefreshRuntimeHeadersBeforeModelAttempt(this, {
         abortSignal,
         model,
         traceContext: modelTraceContext,
       }),
     },
-    () => model.generateText(modelRequest),
+    async () => {
+      if (!input.stream || !options?.onTextDelta) {
+        return await model.generateText(modelRequest);
+      }
+      let streamedText = "";
+      let finishReason = "stop";
+      let usage: ModelUsage | undefined;
+      const streamedToolCalls: ModelToolCall[] = [];
+      for await (const event of model.streamText(modelRequest)) {
+        if (event.type === "error") {
+          throw normalizeStreamError(event.error);
+        }
+        if (event.type === "text_delta" && event.text.length > 0) {
+          streamedText += event.text;
+          options.onTextDelta(event.text);
+        } else if (event.type === "tool_call") {
+          streamedToolCalls.push(event.toolCall);
+        } else if (event.type === "finish") {
+          finishReason = event.finishReason;
+          usage = event.usage;
+        }
+      }
+      return {
+        text: streamedText,
+        finishReason,
+        usage: usage ?? {},
+        ...(streamedToolCalls.length > 0 ? { toolCalls: streamedToolCalls } : {}),
+      };
+    },
   ).catch(async (error: unknown) => {
     await recordModelUsageFact(this, {
       error,
@@ -273,6 +326,36 @@ async function generateWorkspaceTextImpl(
     usage: result.usage,
     ...(toolCalls.length > 0 ? { toolCalls } : {}),
   };
+}
+
+function resolveWorkspaceRequestMaxOutputTokens(
+  model: {
+    optionSpecs: { maxOutputTokens: { max: number } };
+    options: { maxOutputTokens?: number };
+  },
+  querySource: string,
+  requested: number | undefined,
+): number | undefined {
+  // Git Commit 调用方曾传入固定 256，Core 又按 querySource 丢弃，这里继续由 auxiliaryModelOptions 统一限定。
+  if (querySource === GIT_COMMIT_MESSAGE_QUERY_SOURCE) return undefined;
+  const maxAllowed = model.optionSpecs.maxOutputTokens.max;
+  if (requested !== undefined) {
+    if (
+      typeof maxAllowed === "number" &&
+      Number.isFinite(maxAllowed) &&
+      maxAllowed > 0 &&
+      Number.isInteger(requested) &&
+      requested > 0
+    ) {
+      return Math.min(requested, maxAllowed);
+    }
+    return requested;
+  }
+  if (model.options.maxOutputTokens !== undefined) return undefined;
+  const resolved = resolveNormalRequestMaxOutputTokens({ modelMaxOutputTokens: maxAllowed });
+  return typeof maxAllowed === "number" && Number.isFinite(maxAllowed) && maxAllowed > 0
+    ? Math.min(resolved, maxAllowed)
+    : resolved;
 }
 
 function assertWorkspaceModelInput(input: WorkspaceGenerateTextInput): void {

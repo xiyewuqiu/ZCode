@@ -992,7 +992,11 @@ export interface AgentRuntime {
   ): Promise<import("@zcode/shared/mcp-apps").McpAppsSamplingResult>;
   generateWorkspaceText(
     input: WorkspaceGenerateTextInput,
-    options?: { abortSignal?: AbortSignal; traceContext?: TraceContext },
+    options?: {
+      abortSignal?: AbortSignal;
+      traceContext?: TraceContext;
+      onTextDelta?: (text: string) => void;
+    },
   ): Promise<WorkspaceGenerateTextResult>;
   testModelConnectivity(
     input: ModelConnectivityTestInput,

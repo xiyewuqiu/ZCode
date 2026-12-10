@@ -134,6 +134,7 @@ import { refreshProviderRegistry, updateAccountProviderConfig } from "./account-
 import { updateModelIoPreferences } from "./model-io-preferences.js";
 import { updateOffPeakToolPolicy } from "./off-peak-tool-policy.js";
 import { updateDynamicWorkflowPolicy } from "./dynamic-workflow-policy.js";
+import { updateContextRetrievalConfig } from "./context-retrieval/index.js";
 import { grantWorkspaceHookTrustForProtocol } from "./workspace-hook-trust.js";
 import {
   V4InteractionRegistry,
@@ -323,6 +324,7 @@ export class ZCodeProtocolAgentServer {
   private readonly pendingClientRequests = new Map<string, PendingClientRequest<unknown>>();
   private readonly pluginOperationControllers = new Map<string, AbortController>();
   private readonly workspaceGenerateTextControllers = new Map<string, AbortController>();
+  private readonly cancelledWorkspaceGenerateOps = new Set<string>();
   private readonly inputPrediction: ConversationInputPredictionHandler;
   /**
    * subscribe initial frame 按 JSON-RPC request id 隔离。connection 必须先 take，
@@ -490,6 +492,7 @@ export class ZCodeProtocolAgentServer {
       controller.abort(error);
     }
     this.workspaceGenerateTextControllers.clear();
+    this.cancelledWorkspaceGenerateOps.clear();
     this.inputPrediction.dispose(error);
     for (const controller of this.pluginOperationControllers.values()) {
       controller.abort(error);
@@ -882,6 +885,8 @@ export class ZCodeProtocolAgentServer {
         return await updateOffPeakToolPolicy(this.context, request.params);
       case zcodeProtocolMethods.workspaceUpdateDynamicWorkflowPolicy:
         return await updateDynamicWorkflowPolicy(this.context, request.params);
+      case zcodeProtocolMethods.workspaceUpdateContextRetrievalConfig:
+        return await updateContextRetrievalConfig(this.context, request.params);
       case zcodeProtocolMethods.workspaceGenerateText:
         return await this.withWorkspaceGenerateTextSignal(request, (signal) =>
           generateWorkspaceText(this.context, request.params, signal),
@@ -1096,6 +1101,10 @@ export class ZCodeProtocolAgentServer {
 
     const controller = new AbortController();
     this.workspaceGenerateTextControllers.set(operationId, controller);
+    if (this.cancelledWorkspaceGenerateOps.delete(operationId)) {
+      // 并发调度下取消可能先于请求主体进入 handler；预取消墓碑确保请求一注册即收到 AbortSignal。
+      controller.abort(new DOMException("Workspace model request cancelled", "AbortError"));
+    }
     try {
       return await run(controller.signal);
     } finally {
@@ -1108,7 +1117,14 @@ export class ZCodeProtocolAgentServer {
   private cancelWorkspaceGenerateText(rawParams: unknown) {
     const params = parseParams(zcodeWorkspaceCancelGenerateTextParamsSchema, rawParams);
     const controller = this.workspaceGenerateTextControllers.get(params.operationId);
-    if (!controller) return { operationId: params.operationId, cancelled: false };
+    if (!controller) {
+      this.cancelledWorkspaceGenerateOps.add(params.operationId);
+      if (this.cancelledWorkspaceGenerateOps.size > 256) {
+        const oldest = this.cancelledWorkspaceGenerateOps.values().next().value;
+        if (oldest !== undefined) this.cancelledWorkspaceGenerateOps.delete(oldest);
+      }
+      return { operationId: params.operationId, cancelled: false };
+    }
     controller.abort(new DOMException("Workspace model request cancelled", "AbortError"));
     this.workspaceGenerateTextControllers.delete(params.operationId);
     return { operationId: params.operationId, cancelled: true };

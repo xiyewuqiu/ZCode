@@ -32,10 +32,23 @@ export function isSingleAttemptRetryBudget(budget: ModelRetryBudget | undefined)
 export function resolveRetryOptionsForBudget(
   retry: ResolvedAiSdkModelRetryOptions,
   budget: ModelRetryBudget | undefined,
+  maxRetriesOverride?: number,
 ): ResolvedAiSdkModelRetryOptions {
-  return isSingleAttemptRetryBudget(budget)
-    ? { ...retry, maxAttempts: SINGLE_ATTEMPT_MAX_ATTEMPTS }
-    : retry;
+  if (isSingleAttemptRetryBudget(budget)) {
+    return { ...retry, maxAttempts: SINGLE_ATTEMPT_MAX_ATTEMPTS };
+  }
+  if (
+    !isUnboundedRetryBudget(budget) &&
+    typeof maxRetriesOverride === "number" &&
+    Number.isInteger(maxRetriesOverride) &&
+    maxRetriesOverride >= 0
+  ) {
+    return {
+      ...retry,
+      maxAttempts: Math.min(retry.maxAttempts, maxRetriesOverride + 1),
+    };
+  }
+  return retry;
 }
 
 /** 失败之后还允许再试一次吗（等价于既有的 `retryBudgetAttempt < maxAttempts`，unbounded 恒真）。 */

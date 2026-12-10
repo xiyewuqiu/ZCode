@@ -66,6 +66,10 @@ describe("retry budget predicates", () => {
     expect(retryBudgetMaxAttempts(ModelRetryBudget.SingleAttempt, SINGLE_ATTEMPT_MAX_ATTEMPTS)).toBe(
       1,
     );
+    expect(resolveRetryOptionsForBudget({ ...RETRY, maxAttempts: 11 }, ModelRetryBudget.Default, 1).maxAttempts).toBe(2);
+    expect(resolveRetryOptionsForBudget({ ...RETRY, maxAttempts: 2 }, ModelRetryBudget.Default, 5).maxAttempts).toBe(2);
+    expect(resolveRetryOptionsForBudget({ ...RETRY, maxAttempts: 11 }, ModelRetryBudget.Default, 0).maxAttempts).toBe(1);
+    expect(resolveRetryOptionsForBudget({ ...RETRY, maxAttempts: 11 }, ModelRetryBudget.Unbounded, 1).maxAttempts).toBe(11);
   });
 });
 
