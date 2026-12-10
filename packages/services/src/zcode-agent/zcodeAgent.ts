@@ -399,6 +399,9 @@ export interface ZCodeAgentGenerateWorkspaceTextParams extends ZCodeAgentWorkspa
   tools?: ZCodeWorkspaceGenerateTextParams["tools"];
   querySource: string;
   maxOutputTokens?: number;
+  maxRetries?: number;
+  stream?: boolean;
+  onTextDelta?: (text: string) => void;
   signal?: AbortSignal;
   /**
    * 协议层 RPC 超时。thinking 模型的长请求会超过协议 client 默认的
@@ -702,6 +705,8 @@ export interface IZCodeAgentService {
    * Host 记下选择即返回，不等 CLI 应答；返回后重读的可用性快照已是新模式。
    */
   syncDynamicWorkflowUserMode(params: { mode?: DynamicWorkflowMode }): Promise<void>;
+  /** 同步语义向量 / Rerank 精排配置及凭据至所有活跃工作区 CLI（Host 内调用，不拉起空闲 Agent）。 */
+  syncContextRetrievalConfig?(): Promise<void>;
   getWorkspaceRuntimeIdentity(
     params: ZCodeAgentWorkspaceTarget,
   ): Promise<ZCodeAgentWorkspaceRuntimeIdentity>;

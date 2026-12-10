@@ -1,10 +1,16 @@
 import type { Event } from "@zcode/rpc";
 import type {
+  ContextEmbeddingSettings,
+  ContextEmbeddingTestResult,
   ContextLineageQueryInput,
   ContextLineageQueryResult,
   ContextQueryInput,
   ContextQueryResult,
+  ContextRerankSettings,
+  ContextRerankTestResult,
   ContextStatusSnapshot,
+  ContextTraceReferencesInput,
+  ContextTraceReferencesResult,
   RepoMapInput,
   RepoMapResult,
 } from "@zcode/shared";
@@ -26,7 +32,20 @@ export interface IContextService {
   getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult>;
   /** 历史提交摘要检索；只做本地词法匹配，不调用模型。 */
   queryLineage(input: ContextLineageQueryInput): Promise<ContextLineageQueryResult>;
+  /** 基于 AST 与 trigram 的跨文件符号引用追溯（V2 可选能力）。 */
+  traceReferences?(input: ContextTraceReferencesInput): Promise<ContextTraceReferencesResult>;
+  /** 文件写入后主动通知增量重索，不等轮询过期（V2 可选能力）。 */
+  notifyFileChanges?(workspacePath: string, changedRelativePaths: readonly string[]): Promise<void>;
+  /** 测试语义向量连接配置（仅传配置和可选临时 API Key，不持久化凭据）。 */
+  testEmbeddingConnection?(
+    settings: ContextEmbeddingSettings,
+    apiKey?: string,
+  ): Promise<ContextEmbeddingTestResult>;
+  /** 测试 Cross-Encoder Rerank 连接配置（如 `/v1/rerank` + `bge-rr-v2-m3`）。 */
+  testRerankConnection?(
+    settings: ContextRerankSettings,
+    apiKey?: string,
+  ): Promise<ContextRerankTestResult>;
 }
 
-export const IContextService =
-  createServiceDescriptor<IContextService>(ServiceChannels.Context);
+export const IContextService = createServiceDescriptor<IContextService>(ServiceChannels.Context);

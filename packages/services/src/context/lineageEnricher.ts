@@ -5,6 +5,8 @@ import {
 } from "@zcode/provider";
 import type { ModelSelection } from "@zcode/shared";
 import type {
+  ContextFileSummaryEnricher,
+  ContextFileSummaryInput,
   ContextLineageEnricher,
   ContextLineageEnrichment,
   ContextLineageEnrichmentInput,
@@ -24,8 +26,12 @@ const SYSTEM_INSTRUCTION = `你是 ZCode 的 Git 历史摘要器。根据提交�
 {"intent":"一句话变更意图","summary":"2-3 句变更摘要，点出关键模块与符号","edgeCases":["这次提交修复或覆盖的边界情况"]}
 edgeCases 没有证据时输出空数组；所有字段使用提交说明本身的语言。`;
 
+const FILE_SUMMARY_SYSTEM_INSTRUCTION = `你是 ZCode 的源码文件职责摘要器。根据文件路径、导入依赖、导出符号与首段源码，用 1~2 句简练中文+关键英文符号写清该文件的核心职责、状态所有权或契约角色。
+硬性约束：只依据输入中真实出现的代码与符号，严禁猜测或编造；控制在 180 字以内，只输出摘要正文，不加标题、前缀或代码块。`;
+
 export interface LineageEnrichmentDependencies {
   modelSelection: { getView(): Promise<ModelSelectionView> };
+  getPreferredSelection?: () => Promise<ModelSelection | undefined>;
   generateText(input: {
     workspacePath: string;
     selection: ModelSelection;
@@ -54,7 +60,10 @@ export function createLineageModelEnricher(
       });
       return null;
     }
-    const selection = resolveSelection(view);
+    const selection = resolveEnricherSelection(
+      view,
+      await dependencies.getPreferredSelection?.().catch(() => undefined),
+    );
     if (!selection) return null;
 
     try {
@@ -82,17 +91,91 @@ export function createLineageModelEnricher(
   };
 }
 
-function resolveSelection(view: ModelSelectionView): ModelSelection | null {
-  const selection = view.preferredSelection;
-  if (!selection) return null;
-  const provider = view.providers.find((item) => item.providerId === selection.providerId);
-  const model = provider?.models.find((item) => item.modelId === selection.modelId);
-  if (!provider || !model) return null;
-  const validation = validateModelSelectionOptions(model, selection);
-  if (validation.ok) return selection;
-  return validation.code === "reasoning-level-missing"
-    ? (completeNewModelSelection(view, selection) ?? null)
-    : null;
+/**
+ * 用宿主当前增强模型为高优先级源码文件生成简练的双语职责摘要，供双粒度语义向量使用。
+ */
+export function createFileSummaryEnricher(
+  dependencies: LineageEnrichmentDependencies,
+): ContextFileSummaryEnricher {
+  return async (input: ContextFileSummaryInput): Promise<string | null> => {
+    if (input.signal.aborted) return null;
+    let view: ModelSelectionView;
+    try {
+      view = await dependencies.modelSelection.getView();
+    } catch {
+      return null;
+    }
+    const selection = resolveEnricherSelection(
+      view,
+      await dependencies.getPreferredSelection?.().catch(() => undefined),
+    );
+    if (!selection) return null;
+
+    const userPrompt = [
+      `文件：\`${input.filePath}\`${input.language ? ` (${input.language})` : ""}`,
+      input.imports.length > 0 ? `导入：${input.imports.slice(0, 10).join("、")}` : null,
+      input.exports.length > 0 ? `导出/符号：${input.exports.slice(0, 12).join("；")}` : null,
+      input.excerpt.trim()
+        ? `源码节选：\n\`\`\`\n${clamp(input.excerpt.trim(), 2_000)}\n\`\`\``
+        : null,
+    ]
+      .filter((section): section is string => Boolean(section))
+      .join("\n\n");
+
+    try {
+      const text = await dependencies.generateText({
+        workspacePath: input.workspacePath,
+        selection,
+        messages: [
+          { role: "system", content: FILE_SUMMARY_SYSTEM_INSTRUCTION },
+          { role: "user", content: userPrompt },
+        ],
+        signal: input.signal,
+      });
+      const cleaned = text
+        .trim()
+        .replace(/^```[^\n]*\n?|\n?```$/gu, "")
+        .trim();
+      return cleaned ? clamp(cleaned, 260) : null;
+    } catch (error) {
+      if (isRateLimitOrConcurrencyError(error)) {
+        // 限流/并发满错误必须透传给 fileSummaryQueue 熔断，禁止静默返回 null 导致连续撞墙 12 次。
+        throw error;
+      }
+      if (!input.signal.aborted) {
+        log.debug(undefined, "文件职责摘要增强跳过", {
+          filePath: input.filePath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return null;
+    }
+  };
+}
+
+function isRateLimitOrConcurrencyError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /\b(?:HTTP\s*)?429\b|rate[_ -]?limit|too many requests|concurrent requests/iu.test(msg);
+}
+
+function resolveEnricherSelection(
+  view: ModelSelectionView,
+  explicitSelection?: ModelSelection,
+): ModelSelection | null {
+  const candidates = explicitSelection ? [explicitSelection, view.preferredSelection] : [view.preferredSelection];
+  for (const selection of candidates) {
+    if (!selection) continue;
+    const provider = view.providers.find((item) => item.providerId === selection.providerId);
+    const model = provider?.models.find((item) => item.modelId === selection.modelId);
+    if (!provider || !model) continue;
+    const validation = validateModelSelectionOptions(model, selection);
+    if (validation.ok) return selection;
+    if (validation.code === "reasoning-level-missing") {
+      const completed = completeNewModelSelection(view, selection);
+      if (completed) return completed;
+    }
+  }
+  return null;
 }
 
 function buildUserContent(input: ContextLineageEnrichmentInput): string {

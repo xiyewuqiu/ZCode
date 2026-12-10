@@ -88,6 +88,8 @@ import {
 import {
   buildLocalMediaPreviewUrl,
   buildServerRemoteWorkspaceIdentity,
+  CONTEXT_EMBEDDING_API_KEY_CREDENTIAL_KEY,
+  CONTEXT_RERANK_API_KEY_CREDENTIAL_KEY,
   createDynamicWorkflowClientConfig,
   DEFAULT_APP_TOOL_SEARCH_MODE,
   DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
@@ -266,7 +268,6 @@ export {
   SourceServerWorkspaceIdentityMapper,
 } from "./source-server-workspace/sourceServerWorkspaceIdentityChannelServer.js";
 
-
 export { createUsageStatsService } from "./usage-stats/usageStatsService.js";
 export {
   collectServiceMemoryDiagnostics,
@@ -388,11 +389,15 @@ import { ICommandsService } from "./commands/commands.js";
 import { IHooksService } from "./hooks/hooks.js";
 import { IMemoryService } from "./memory/memory.js";
 import { IOutputStyleService } from "./output-style/outputStyle.js";
+import { createHttpEmbeddingProvider, createHttpRerankProvider } from "@zcode/context-engine";
 import { IContextService, createContextService } from "./context/index.js";
 import type { ContextService } from "./context/index.js";
 export { createContextService };
 export type { ContextService, CreateContextServiceOptions } from "./context/index.js";
-import { createLineageModelEnricher } from "./context/lineageEnricher.js";
+import {
+  createFileSummaryEnricher,
+  createLineageModelEnricher,
+} from "./context/lineageEnricher.js";
 import { IPromptEnhancerService, createPromptEnhancerService } from "./prompt-enhancer/index.js";
 import type { PromptEnhancerService } from "./prompt-enhancer/index.js";
 export { createPromptEnhancerService };
@@ -550,7 +555,6 @@ type DefaultCuaProductHelper = {
   resolver: CuaProductMcpServerResolver;
 };
 
-
 function hasDisposeAll(instance: unknown): instance is ServiceWithDisposeAll {
   return (
     typeof instance === "object" &&
@@ -588,6 +592,7 @@ const taskAutoArchiveDisposers = new WeakMap<ServiceCollection, () => void>();
 // Context Engine 持有各 workspace 索引，Prompt Enhancer 持有在途模型请求；
 // 两者都随所属 ServiceCollection 释放，避免 Host 关闭后索引/请求残留。
 const contextServices = new WeakMap<ServiceCollection, ContextService>();
+const contextEmbeddingDisposers = new WeakMap<ServiceCollection, () => void>();
 const promptEnhancerServices = new WeakMap<ServiceCollection, PromptEnhancerService>();
 // TaskIndexRepo 持有 tasks.sqlite 的连接句柄；
 // dispose 链必须统一关闭：Windows 上句柄悬着会让宿主回收后临时目录 rm 撞 EBUSY
@@ -1207,11 +1212,18 @@ export function createLocalServices(options: {
   const credentialCipherProvider =
     options.credentialCipherProvider ??
     createSystemCredentialCipher({ filePath: getCredentialsFilePath() });
+  let syncContextRetrievalProvidersFn: (() => Promise<void>) | undefined;
   const credentialService = createCredentialService({
     cipherProvider: credentialCipherProvider,
-    onDidMutate: ({ operation }) => {
+    onDidMutate: ({ operation, keys }) => {
       if (operation === "recover") {
         options.onProviderProvisioningSourceChanged?.("credential");
+        void syncContextRetrievalProvidersFn?.().catch(() => {});
+      } else if (
+        keys.includes(CONTEXT_EMBEDDING_API_KEY_CREDENTIAL_KEY) ||
+        keys.includes(CONTEXT_RERANK_API_KEY_CREDENTIAL_KEY)
+      ) {
+        void syncContextRetrievalProvidersFn?.().catch(() => {});
       }
     },
   });
@@ -1228,6 +1240,61 @@ export function createLocalServices(options: {
       };
     });
   const systemService = createSystemService();
+  const resolveContextRetrievalSyncPayload = async () => {
+    const currentSettings = await settingService.get();
+    const embeddingSettings = currentSettings.contextEmbedding;
+    const rerankSettings = currentSettings.contextRerank;
+    const storedEmbeddingKey =
+      (await credentialService.load(CONTEXT_EMBEDDING_API_KEY_CREDENTIAL_KEY)) ?? undefined;
+    const embeddingKey = embeddingSettings?.enabled ? storedEmbeddingKey : undefined;
+    const rerankStoredKey =
+      (await credentialService.load(CONTEXT_RERANK_API_KEY_CREDENTIAL_KEY)) ?? undefined;
+    const rerankKey = rerankSettings?.enabled
+      ? rerankSettings.useEmbeddingApiKey !== false
+        ? (storedEmbeddingKey ?? rerankStoredKey)
+        : rerankStoredKey
+      : undefined;
+    return {
+      embeddingSettings,
+      rerankSettings,
+      embeddingKey,
+      rerankKey,
+      cliPayload: {
+        embedding: embeddingSettings
+          ? {
+              enabled: embeddingSettings.enabled,
+              provider: embeddingSettings.provider,
+              baseUrl: embeddingSettings.baseUrl,
+              model: embeddingSettings.model,
+              ...(embeddingSettings.dimensions !== undefined
+                ? { dimensions: embeddingSettings.dimensions }
+                : {}),
+              ...(embeddingSettings.contextualSummaries !== undefined
+                ? { contextualSummaries: embeddingSettings.contextualSummaries }
+                : {}),
+              ...(embeddingKey ? { apiKey: embeddingKey } : {}),
+            }
+          : null,
+        rerank: rerankSettings
+          ? {
+              enabled: rerankSettings.enabled,
+              baseUrl: rerankSettings.baseUrl,
+              model: rerankSettings.model,
+              ...(rerankSettings.topN !== undefined ? { topN: rerankSettings.topN } : {}),
+              ...(rerankSettings.useEmbeddingApiKey !== undefined
+                ? { useEmbeddingApiKey: rerankSettings.useEmbeddingApiKey }
+                : {}),
+              ...(rerankKey ? { apiKey: rerankKey } : {}),
+            }
+          : null,
+        ...(currentSettings.httpProxy ? { httpProxy: currentSettings.httpProxy } : {}),
+        ...(currentSettings.httpProxyNoProxy ? { noProxy: currentSettings.httpProxyNoProxy } : {}),
+        ...(currentSettings.httpProxyCaCertPath
+          ? { caCertPath: currentSettings.httpProxyCaCertPath }
+          : {}),
+      },
+    };
+  };
   // onboarding 资格与任务列表共用同一份全局 tasks-index；repo 懒加载数据库，提前构造不会
   // 增加启动 I/O，后续 session syncer 也继续复用这一实例。
   const taskIndexRepo = new TaskIndexRepo({ hostId: options?.projectStorageHostId });
@@ -1685,6 +1752,7 @@ export function createLocalServices(options: {
       : {}),
     // 只有 Desktop Host 注入回复语言；远端与 Web 不注入，CLI 读到 null 后按对话语言回复。
     resolveReplyLanguage: options?.resolveReplyLanguage,
+    resolveContextRetrievalConfig: async () => (await resolveContextRetrievalSyncPayload()).cliPayload,
     ...(isDesktopAttachedRemote
       ? { sessionRuntimePreferencesAuthority: "external" as const }
       : {
@@ -1919,46 +1987,79 @@ export function createLocalServices(options: {
     authorizeLocalMediaPreviewPath: options?.authorizeLocalMediaPreviewPath,
     createLocalMediaPreviewUrl: buildLocalMediaPreviewUrl,
   });
-  // Context Engine 与 Prompt Enhancer 共享同一份索引：增强器通过 contextService.query 取锚点，
-  // 避免 UI 与增强器各自持有一份 workspace 索引事实。
-  // Git 历史摘要的可选增强复用当前增强模型；解析不到模型时索引器只用确定性摘要。
+  const fileWatcherService = createFileWatcherService();
+  const createContextModelCaller = (querySource: string) => ({
+    modelSelection: providerRuntime.modelSelection,
+    getPreferredSelection: async () =>
+      (await settingService.get()).promptEnhancerModelSelection ?? undefined,
+    async generateText(input: {
+      workspacePath: string;
+      selection: import("@zcode/shared").ModelSelection;
+      messages: readonly { role: "system" | "user"; content: string }[];
+      signal: AbortSignal;
+    }) {
+      const result = await zcodeAgentService.generateWorkspaceText({
+        workspacePath: input.workspacePath,
+        selection: input.selection,
+        messages: input.messages.map((message) =>
+          message.role === "system"
+            ? { role: "system" as const, content: message.content }
+            : { role: "user" as const, content: message.content },
+        ),
+        // 统一开启流式接收（不向外转发空 delta），避免推理模型在部分网关的非流式长耗时超时。
+        stream: true,
+        onTextDelta: () => undefined,
+        maxOutputTokens: 2048,
+        // 后台上下文摘要/血缘请求绝不在 429 时睡满 10 次退避，首次受挫即交给熔断器降级。
+        maxRetries: 0,
+        querySource,
+        signal: input.signal,
+        requestTimeoutMs: 30_000,
+      });
+      return result.text;
+    },
+  });
+  // Context Engine 与 Prompt Enhancer 共享同一份索引：增强器通过 contextService 取锚点与图谱，
+  // 并联动 FileWatcher 做防抖增量重索，避免 UI、增强器与 CLI 各自重复建库。
   const contextService = createContextService({
-    lineageEnricher: createLineageModelEnricher({
-      modelSelection: providerRuntime.modelSelection,
-      async generateText(input) {
-        const result = await zcodeAgentService.generateWorkspaceText({
-          workspacePath: input.workspacePath,
-          selection: input.selection,
-          messages: input.messages.map((message) =>
-            message.role === "system"
-              ? { role: "system" as const, content: message.content }
-              : { role: "user" as const, content: message.content },
-          ),
-          maxOutputTokens: 512,
-          querySource: "context_lineage",
-          signal: input.signal,
-        });
-        return result.text;
-      },
-    }),
+    fileWatcherService,
+    fetch: hostApiNetworkTransport.fetch,
+    loadEmbeddingApiKey: async () =>
+      (await credentialService.load(CONTEXT_EMBEDDING_API_KEY_CREDENTIAL_KEY)) ?? undefined,
+    loadRerankApiKey: async () =>
+      (await credentialService.load(CONTEXT_RERANK_API_KEY_CREDENTIAL_KEY)) ?? undefined,
+    lineageEnricher: createLineageModelEnricher(createContextModelCaller("context_lineage")),
+    fileSummaryEnricher: createFileSummaryEnricher(
+      createContextModelCaller("context_file_summary"),
+    ),
   });
   const promptEnhancerService = createPromptEnhancerService({
     contextService,
     modelSelection: providerRuntime.modelSelection,
+    fileService,
+    gitService,
     textGenerator: {
       async generateText(input) {
         const result = await zcodeAgentService.generateWorkspaceText({
           workspacePath: input.workspacePath,
           selection: input.selection,
-          messages: input.messages.map((message) =>
-            message.role === "system"
-              ? { role: "system" as const, content: message.content }
-              : { role: "user" as const, content: message.content },
-          ),
+          messages: [...input.messages],
+          ...(input.tools && input.tools.length > 0 ? { tools: [...input.tools] } : {}),
+          ...(input.stream ? { stream: true } : {}),
+          ...(input.onDelta ? { onTextDelta: input.onDelta } : {}),
           querySource: "prompt_enhancer",
+          // 为提示词增强提供显式输出上限（CLI 侧会按目标模型 optionSpecs.maxOutputTokens.max 自动截断），
+          // 既避免大上限模型按全量 262K 预算请求，又防止省略 maxOutputTokens 触发校验失败。
+          maxOutputTokens: 16_384,
+          maxRetries: 1,
           signal: input.signal,
         });
-        return result.text;
+        return {
+          text: result.text,
+          ...(result.toolCalls && result.toolCalls.length > 0
+            ? { toolCalls: result.toolCalls }
+            : {}),
+        };
       },
     },
   });
@@ -2007,7 +2108,7 @@ export function createLocalServices(options: {
         runStartupBackgroundTasks: !isDesktopAttachedRemote,
       }),
     )
-    .register(IFileWatcherService, createFileWatcherService())
+    .register(IFileWatcherService, fileWatcherService)
     .register(ISourceServerWorkspaceService, sourceServerWorkspaceService)
     .register(IUsageStatsService, createUsageStatsService({ zcodeAgentService }))
     .register(ISkillsService, skillsService)
@@ -2047,6 +2148,50 @@ export function createLocalServices(options: {
 
   contextServices.set(services, contextService);
   promptEnhancerServices.set(services, promptEnhancerService);
+  const syncContextRetrievalProviders = async (): Promise<void> => {
+    const resolved = await resolveContextRetrievalSyncPayload();
+    const netOpts = { fetch: hostApiNetworkTransport.fetch };
+    contextService.updateRetrievalConfig({
+      contextualSummariesEnabled: resolved.embeddingSettings?.contextualSummaries !== false,
+      embeddingProvider: createHttpEmbeddingProvider(
+        resolved.embeddingSettings,
+        resolved.embeddingKey,
+        netOpts,
+      ),
+      rerankProvider: createHttpRerankProvider(
+        resolved.rerankSettings,
+        resolved.rerankKey,
+        netOpts,
+      ),
+    });
+    await zcodeAgentService.syncContextRetrievalConfig?.();
+  };
+  const contextRetrievalLog = createServiceLogger("context-retrieval");
+  syncContextRetrievalProvidersFn = syncContextRetrievalProviders;
+  void syncContextRetrievalProviders().catch((error: unknown) => {
+    contextRetrievalLog.warn(undefined, "启动同步上下文向量配置失败，稍后将自动重试", {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    setTimeout(() => {
+      void syncContextRetrievalProviders().catch((retryError: unknown) => {
+        contextRetrievalLog.warn(undefined, "重试同步上下文向量配置失败", {
+          error: retryError instanceof Error ? retryError.message : String(retryError),
+        });
+      });
+    }, 3_000);
+  });
+  const stopContextEmbeddingSync = settingService.onDidUpdate((event) => {
+    if (
+      event.keys.includes("contextEmbedding") ||
+      event.keys.includes("contextRerank") ||
+      event.keys.includes("httpProxy") ||
+      event.keys.includes("httpProxyNoProxy") ||
+      event.keys.includes("httpProxyCaCertPath")
+    ) {
+      void syncContextRetrievalProviders().catch(() => {});
+    }
+  });
+  contextEmbeddingDisposers.set(services, stopContextEmbeddingSync);
 
   registerManagedCuaHelperHostForDispose(services, {
     stop: async () => {
@@ -2147,6 +2292,8 @@ export function disposeServiceResources(services: ServiceCollection): void {
   // 先停增强请求，再释放索引；两者都不阻塞同步 dispose 路径。
   promptEnhancerServices.get(services)?.dispose();
   promptEnhancerServices.delete(services);
+  contextEmbeddingDisposers.get(services)?.();
+  contextEmbeddingDisposers.delete(services);
   const contextService = contextServices.get(services);
   contextServices.delete(services);
   void contextService?.dispose().catch(() => {});
@@ -2194,6 +2341,8 @@ export async function disposeServiceResourcesAndWait(services: ServiceCollection
   taskAutoArchiveDisposers.delete(services);
   promptEnhancerServices.get(services)?.dispose();
   promptEnhancerServices.delete(services);
+  contextEmbeddingDisposers.get(services)?.();
+  contextEmbeddingDisposers.delete(services);
   const contextService = contextServices.get(services);
   contextServices.delete(services);
   await contextService?.dispose().catch(() => {});
@@ -2213,7 +2362,6 @@ export {
   bindRemoteProjectIdentities,
   createRemoteIdentityRegistrationCache,
 } from "#src/project/index.js";
-
 
 /** 独立 Server 共用迁移屏障与身份装配；入口不得以 local owner 开放远端项目 RPC。 */
 export async function createServerHostServices(options: {

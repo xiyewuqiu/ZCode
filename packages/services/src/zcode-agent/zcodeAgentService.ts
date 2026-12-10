@@ -24,6 +24,7 @@ import {
   type PluginUiToolResultNotification,
 } from "@zcode/shared/mcp-apps";
 import {
+  seedDiscoveredCapabilities,
   supportsHistoryFirst,
   supportsPluginDiscoveryUi,
   supportsPluginExtensionSummary,
@@ -106,6 +107,7 @@ import {
   zcodeWorkflowsUpdateMetaResultSchema,
   zcodePluginsResolveSuggestedReferenceResultSchema,
   zcodePluginOperationProgressNotificationSchema,
+  zcodeWorkspaceGenerateTextDeltaNotificationSchema,
   zcodePluginsRestoreBuiltinResultSchema,
   zcodePluginsSetEnabledResultSchema,
   zcodePluginsWorkspaceTrustResultSchema,
@@ -152,6 +154,8 @@ import {
   type ZCodeAutomation,
   type ZCodeAutomationRun,
   zcodeWorkspaceUpdateDynamicWorkflowPolicyResultSchema,
+  zcodeWorkspaceUpdateContextRetrievalConfigResultSchema,
+  type ZCodeWorkspaceUpdateContextRetrievalConfigParams,
   type DynamicWorkflowClientConfig,
   type DynamicWorkflowMode,
   applyDynamicWorkflowUserMode,
@@ -1096,6 +1100,10 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
   resolveDynamicWorkflowUserMode?: () => Promise<DynamicWorkflowMode | undefined>;
   /** 用户选择同步后交给装配层转发（Desktop Host 推给本窗口的远程 Host）；值取自本机设置。 */
   forwardDynamicWorkflowUserMode?: (mode: DynamicWorkflowMode | undefined) => void;
+  /** 读取当前 Host 的语义向量 / Cross-Encoder Rerank 运行时配置，下发到工作区 CLI。 */
+  resolveContextRetrievalConfig?: () => Promise<
+    Omit<ZCodeWorkspaceUpdateContextRetrievalConfigParams, "workspace">
+  >;
   /**
    * browser-use 执行桥：把 agent 的 interaction/browserExecute 反向请求转发到 main
    * （WebContentsView+CDP）。desktop host 装配时注入；缺省（纯 CLI/远控无 main）则
@@ -1224,6 +1232,7 @@ export function createZCodeAgentService(
     string,
     Emitter<ZCodePluginOperationProgressNotification>
   >();
+  const workspaceTextDeltaEmitters = new Map<string, Emitter<string>>();
   // v4 conversation 帧 fan-out：workspace 级 emitter，renderer 侧按 topic 自行路由。
   const sessionLifecycleEmitter = new Emitter<{
     workspaceKey: string;
@@ -1401,6 +1410,7 @@ export function createZCodeAgentService(
   let pushedDynamicWorkflowUserMode: DynamicWorkflowMode | undefined;
   /** 每个物理 CLI 的策略同步链：后入队的步骤在前一步落地后才读取生效模式并发送。 */
   const dynamicWorkflowPolicySyncByClient = new WeakMap<ZCodeProtocolClient, Promise<void>>();
+  const contextRetrievalConfigSyncByClient = new WeakMap<ZCodeProtocolClient, Promise<void>>();
   const waitingWorkspaceStartups = new Map<string, WaitingWorkspaceStartup>();
   /** 在 runtime/capabilities 中声明 worktreeCwd 的 CLI 连接（docs/git/worktree.md §9.3）。 */
   const worktreeCwdClients = new WeakSet<ZCodeProtocolClient>();
@@ -2117,6 +2127,13 @@ export function createZCodeAgentService(
                 path: issue.path.join("."),
               })),
             });
+          }
+          return;
+        }
+        if (message.method === zcodeProtocolNotifications.workspaceGenerateTextDelta) {
+          const parsed = zcodeWorkspaceGenerateTextDeltaNotificationSchema.safeParse(message.params);
+          if (parsed.success && parsed.data.text.length > 0) {
+            workspaceTextDeltaEmitters.get(parsed.data.operationId)?.fire(parsed.data.text);
           }
           return;
         }
@@ -3111,6 +3128,7 @@ export function createZCodeAgentService(
     // 生效模式为关闭时不发请求（CLI 缺省即关闭，对旧 CLI/测试假客户端零打扰）；之后用户改选择时
     // 经同一条 workspace 串行链重发（launch.md「The user's choice」）。
     const dynamicWorkflowPolicyReady = enqueueDynamicWorkflowPolicySync(entry);
+    const contextRetrievalReady = enqueueContextRetrievalConfigSync(entry);
     // 复用启动屏障：回调与元数据只在双方确认能力后携带目录来源，旧 Host 不收新字段。
     const directorySourceReady = (async () => {
       try {
@@ -3123,6 +3141,8 @@ export function createZCodeAgentService(
           },
           zcodeRuntimeCapabilitiesSchema,
         );
+        // 复用启动阶段已完成的能力协商结果，避免 subscribe/send 热点路径重复发起 runtime/capabilities。
+        seedDiscoveredCapabilities(client, capabilities);
         // worktree 任务只在 CLI 声明该能力时启用：旧 CLI 会静默丢弃 cwd / targetCwd，
         // 把会话建在 workspace 目录（docs/git/worktree.md §9.3），所以 Host 不能盲发。
         if (capabilities.worktreeCwd === true) worktreeCwdClients.add(client);
@@ -3153,6 +3173,7 @@ export function createZCodeAgentService(
       directorySourceReady,
       interactionPreferencesReady,
       dynamicWorkflowPolicyReady,
+      contextRetrievalReady,
     ]).then(() => undefined);
     try {
       // 新建或重启 runtime 在允许任何 session 工作前追平缓存；同步期间的新开关
@@ -3391,6 +3412,10 @@ export function createZCodeAgentService(
       emitter.dispose();
     }
     pluginOperationProgressEmitters.clear();
+    for (const emitter of workspaceTextDeltaEmitters.values()) {
+      emitter.dispose();
+    }
+    workspaceTextDeltaEmitters.clear();
     for (const emitter of conversationFrameEmitters.values()) {
       emitter.dispose();
     }
@@ -3532,6 +3557,37 @@ export function createZCodeAgentService(
    */
   async function awaitQueuedDynamicWorkflowPolicy(client: ZCodeProtocolClient): Promise<void> {
     await dynamicWorkflowPolicySyncByClient.get(client)?.catch(() => undefined);
+  }
+
+  function enqueueContextRetrievalConfigSync(entry: ActiveWorkspaceClient): Promise<void> {
+    if (!options?.resolveContextRetrievalConfig) return Promise.resolve();
+    const resolveConfig = options.resolveContextRetrievalConfig;
+    const workspaceKey = resolveWorkspaceKey(entry.workspace);
+    const previous = contextRetrievalConfigSyncByClient.get(entry.client) ?? Promise.resolve();
+    const current = previous.then(async () => {
+      try {
+        const config = await resolveConfig();
+        const synced = await entry.client.request(
+          zcodeProtocolMethods.workspaceUpdateContextRetrievalConfig,
+          { workspace: buildWorkspaceRef(entry.workspace), ...config },
+          zcodeWorkspaceUpdateContextRetrievalConfigResultSchema,
+        );
+        logger.info(undefined, "上下文检索引擎配置已同步到 ZCode Agent CLI", {
+          workspaceKey,
+          vectorEnabled: synced.vectorEnabled,
+          rerankEnabled: synced.rerankEnabled,
+        });
+      } catch (error) {
+        if (!isProtocolMethodNotFoundError(error)) {
+          logger.warn(undefined, "上下文检索引擎配置同步 CLI 失败，维持原配置", {
+            workspaceKey,
+            errorMessage: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    });
+    contextRetrievalConfigSyncByClient.set(entry.client, current);
+    return current;
   }
 
   /** 三条创建路径共用：布尔 + mode 的下发对（关闭时两者都缺席）。先等该 CLI 的策略追平。 */
@@ -3683,6 +3739,12 @@ export function createZCodeAgentService(
             errorMessage: error instanceof Error ? error.message : String(error),
           });
         });
+      }
+    },
+
+    async syncContextRetrievalConfig(): Promise<void> {
+      for (const entry of activeClientsByWorkspaceKey.values()) {
+        enqueueContextRetrievalConfigSync(entry).catch(() => undefined);
       }
     },
 
@@ -5144,7 +5206,15 @@ export function createZCodeAgentService(
         client,
         reason: "workspace_generate_text",
       });
-      const operationId = params.signal ? randomUUID() : undefined;
+      const shouldStream = Boolean(params.onTextDelta) && params.stream !== false;
+      const operationId = params.signal || shouldStream ? randomUUID() : undefined;
+      let deltaEmitter: Emitter<string> | undefined;
+      let deltaSub: { dispose(): void } | undefined;
+      if (operationId && shouldStream && params.onTextDelta) {
+        deltaEmitter = new Emitter<string>();
+        deltaSub = deltaEmitter.event(params.onTextDelta);
+        workspaceTextDeltaEmitters.set(operationId, deltaEmitter);
+      }
       const cancel = () => {
         if (!operationId) return;
         void client
@@ -5176,6 +5246,8 @@ export function createZCodeAgentService(
             ...(params.tools ? { tools: params.tools } : {}),
             querySource: params.querySource,
             ...(params.maxOutputTokens ? { maxOutputTokens: params.maxOutputTokens } : {}),
+            ...(params.maxRetries !== undefined ? { maxRetries: params.maxRetries } : {}),
+            ...(shouldStream ? { stream: true } : {}),
             ...(operationId ? { operationId } : {}),
           },
           zcodeWorkspaceGenerateTextResultSchema,
@@ -5189,6 +5261,11 @@ export function createZCodeAgentService(
         );
       } finally {
         params.signal?.removeEventListener("abort", cancel);
+        deltaSub?.dispose();
+        if (operationId && deltaEmitter && workspaceTextDeltaEmitters.get(operationId) === deltaEmitter) {
+          workspaceTextDeltaEmitters.delete(operationId);
+          deltaEmitter.dispose();
+        }
       }
     },
 
@@ -5787,40 +5864,49 @@ export function createZCodeAgentService(
         cliProcessState === "spawned"
           ? Math.max(0, Math.round(performance.now() - cliBootstrapStartedAt))
           : undefined;
-      const providerRegistryStartedAt = performance.now();
-      await refreshAgentProviderRegistry({
-        client,
-        reason: "conversation_subscribe",
-      });
-      const providerRegistrySyncMs = Math.max(
-        0,
-        Math.round(performance.now() - providerRegistryStartedAt),
-      );
       const connection = resolveV4Connection(params);
-      const historyFirst = connection.historyFirst === true && (await supportsHistoryFirst(client));
       const topic = conversationTopic(params.sessionId);
       const taskMetaStartedAt = performance.now();
-      const resumeThoughtLevel = await automationTaskIndexRepo
-        .getTaskMeta({
-          workspacePath: params.workspacePath,
-          workspaceIdentity: params.workspaceIdentity,
-          taskId: params.sessionId,
-        })
-        .then((meta) => meta?.thoughtLevel?.trim() || undefined)
-        .catch((error) => {
-          // desktop-continuous 的 V4 冷订阅绕过 task adapter，旧 session 没有
-          // Agent durable selection 时也就丢了 task-local thought。索引读取失败仍允许只读恢复。
-          logger.warn(undefined, "读取 V4 cold resume thought hint 失败，继续无 hint 订阅", {
-            error: error instanceof Error ? error.message : String(error),
-            event: "v4.conversation.subscribe.resume_thought_hint_failed",
-            sessionId: params.sessionId,
-            workspaceIdentity: params.workspaceIdentity ?? null,
-            workspaceKey: resolveWorkspaceKey(params),
-            workspacePath: params.workspacePath,
+      let providerRegistrySyncMs = 0;
+      const [
+        ,
+        historyFirst,
+        pluginDiscoveryUiSupported,
+        resumeThoughtLevel,
+        additionalDirectories,
+      ] = await Promise.all([
+        (async () => {
+          const startedAt = performance.now();
+          await refreshAgentProviderRegistry({
+            client,
+            reason: "conversation_subscribe",
           });
-          return undefined;
-        });
-      const additionalDirectories = await readSessionDirectories(client, params);
+          providerRegistrySyncMs = Math.max(0, Math.round(performance.now() - startedAt));
+        })(),
+        connection.historyFirst === true ? supportsHistoryFirst(client) : Promise.resolve(false),
+        connection.pluginDiscoveryUi ? supportsPluginDiscoveryUi(client) : Promise.resolve(false),
+        automationTaskIndexRepo
+          .getTaskMeta({
+            workspacePath: params.workspacePath,
+            workspaceIdentity: params.workspaceIdentity,
+            taskId: params.sessionId,
+          })
+          .then((meta) => meta?.thoughtLevel?.trim() || undefined)
+          .catch((error) => {
+            // desktop-continuous 的 V4 冷订阅绕过 task adapter，旧 session 没有
+            // Agent durable selection 时也就丢了 task-local thought。索引读取失败仍允许只读恢复。
+            logger.warn(undefined, "读取 V4 cold resume thought hint 失败，继续无 hint 订阅", {
+              error: error instanceof Error ? error.message : String(error),
+              event: "v4.conversation.subscribe.resume_thought_hint_failed",
+              sessionId: params.sessionId,
+              workspaceIdentity: params.workspaceIdentity ?? null,
+              workspaceKey: resolveWorkspaceKey(params),
+              workspacePath: params.workspacePath,
+            });
+            return undefined;
+          }),
+        readSessionDirectories(client, params),
+      ]);
       const taskMetaReadMs = Math.max(0, Math.round(performance.now() - taskMetaStartedAt));
       const cliRequestStartedAt = performance.now();
       const result = await client.request(
@@ -5833,9 +5919,7 @@ export function createZCodeAgentService(
           // 缺席即 CLI 按旧消费者发整键 patch，并先裁到旧界——重订阅、recovery、手机
           // relay attachment 都走这一条 subscribe，所以这一处写全即可。
           ...(connection.workflowRunDeltas === true ? { workflowRunDeltas: true } : {}),
-          ...(connection.pluginDiscoveryUi && (await supportsPluginDiscoveryUi(client))
-            ? { pluginDiscoveryUi: true }
-            : {}),
+          ...(pluginDiscoveryUiSupported ? { pluginDiscoveryUi: true } : {}),
           ...(historyFirst
             ? {
                 historyFirst: true,

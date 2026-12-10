@@ -1,73 +1,77 @@
 import { zcodeProtocolMethods, zcodeRuntimeCapabilitiesSchema } from "@zcode/shared";
 import type { ZCodeProtocolClient } from "./zcodeProtocolClient.js";
 
-const checks = new WeakMap<object, Promise<void>>();
+type CapabilityClient = Pick<ZCodeProtocolClient, "request">;
+type RuntimeCapabilities = ReturnType<typeof zcodeRuntimeCapabilitiesSchema.parse>;
 
-/** Host 更新不代表远端 CLI 已更新；旧 CLI 会剥掉 Plan 字段，必须在发送前确认执行端。 */
-export function ensureIndependentPlanSupport(
-  client: Pick<ZCodeProtocolClient, "request">,
-): Promise<void> {
-  const cached = checks.get(client);
-  if (cached) return cached;
-  const check = client
-    .request(zcodeProtocolMethods.runtimeCapabilities, {}, zcodeRuntimeCapabilitiesSchema)
-    .then((result) => {
-      if (result.independentPlanState !== true) throw new Error("proto.independentPlanUnsupported");
-    })
-    .catch((cause: unknown) => {
-      checks.delete(client);
-      throw new Error("proto.independentPlanUnsupported", { cause });
-    });
-  checks.set(client, check);
-  return check;
+// 单一连接级能力缓存：同一 CLI 进程生命周期内所有能力判定共用同一次 runtime/capabilities 探测；
+// 失败时立即清理缓存以允许重试，并在冷启动握手取得能力快照后通过 seedDiscoveredCapabilities 预热。
+const discoveredCapabilities = new WeakMap<object, Promise<RuntimeCapabilities>>();
+
+export function seedDiscoveredCapabilities(
+  client: CapabilityClient,
+  capabilities: RuntimeCapabilities,
+): void {
+  discoveredCapabilities.set(client, Promise.resolve(capabilities));
 }
 
-// 一个 CLI 实例只探测一次；失败时允许下次重试，旧严格 schema 一律不发新字段。
-type CapabilityClient = Pick<ZCodeProtocolClient, "request">;
-const discoveredCapabilities = new WeakMap<
-  object,
-  Promise<{ historyFirst?: boolean; pluginDiscoveryUi?: boolean; pluginExtensionSummary?: boolean }>
->();
-function discoverCapabilities(client: CapabilityClient) {
+function discoverCapabilities(client: CapabilityClient): Promise<RuntimeCapabilities> {
   let result = discoveredCapabilities.get(client);
   if (!result) {
     result = client
       .request(zcodeProtocolMethods.runtimeCapabilities, {}, zcodeRuntimeCapabilitiesSchema)
-      .catch(() => {
-        discoveredCapabilities.delete(client);
-        return {};
+      .catch((cause: unknown) => {
+        if (discoveredCapabilities.get(client) === result) {
+          discoveredCapabilities.delete(client);
+        }
+        throw cause;
       });
     discoveredCapabilities.set(client, result);
   }
   return result;
 }
-export async function supportsHistoryFirst(client: CapabilityClient): Promise<boolean> {
-  return (await discoverCapabilities(client)).historyFirst === true;
-}
-export async function supportsPluginDiscoveryUi(client: CapabilityClient): Promise<boolean> {
-  return (await discoverCapabilities(client)).pluginDiscoveryUi === true;
-}
-/** plugins/overview 的 includeExtensionSummary：旧 CLI 的参数 schema 是 strict，多一个键整条拒绝。 */
-export async function supportsPluginExtensionSummary(client: CapabilityClient): Promise<boolean> {
-  return (await discoverCapabilities(client)).pluginExtensionSummary === true;
+
+function readOptionalCapabilities(client: CapabilityClient): Promise<Partial<RuntimeCapabilities>> {
+  return discoverCapabilities(client).catch(() => ({}));
 }
 
-const genUiChecks = new WeakMap<object, Promise<void>>();
+/** Host 更新不代表远端 CLI 已更新；旧 CLI 会剥掉 Plan 字段，必须在发送前确认执行端。 */
+export function ensureIndependentPlanSupport(client: CapabilityClient): Promise<void> {
+  return discoverCapabilities(client).then(
+    (result) => {
+      if (result.independentPlanState !== true) {
+        throw new Error("proto.independentPlanUnsupported");
+      }
+    },
+    (cause: unknown) => {
+      throw new Error("proto.independentPlanUnsupported", { cause });
+    },
+  );
+}
+
+export async function supportsHistoryFirst(client: CapabilityClient): Promise<boolean> {
+  return (await readOptionalCapabilities(client)).historyFirst === true;
+}
+
+export async function supportsPluginDiscoveryUi(client: CapabilityClient): Promise<boolean> {
+  return (await readOptionalCapabilities(client)).pluginDiscoveryUi === true;
+}
+
+/** plugins/overview 的 includeExtensionSummary：旧 CLI 的参数 schema 是 strict，多一个键整条拒绝。 */
+export async function supportsPluginExtensionSummary(client: CapabilityClient): Promise<boolean> {
+  return (await readOptionalCapabilities(client)).pluginExtensionSummary === true;
+}
+
 /** 状态不能回退到拼接用户正文；不支持时保留草稿并拒绝发送。 */
-export function ensureGenUiContextSupport(
-  client: Pick<ZCodeProtocolClient, "request">,
-): Promise<void> {
-  const cached = genUiChecks.get(client);
-  if (cached) return cached;
-  const check = client
-    .request(zcodeProtocolMethods.runtimeCapabilities, {}, zcodeRuntimeCapabilitiesSchema)
-    .then((result) => {
-      if (result.genUiContext !== true) throw new Error("proto.genUiContextUnsupported");
-    })
-    .catch((cause: unknown) => {
-      genUiChecks.delete(client);
+export function ensureGenUiContextSupport(client: CapabilityClient): Promise<void> {
+  return discoverCapabilities(client).then(
+    (result) => {
+      if (result.genUiContext !== true) {
+        throw new Error("proto.genUiContextUnsupported");
+      }
+    },
+    (cause: unknown) => {
       throw new Error("proto.genUiContextUnsupported", { cause });
-    });
-  genUiChecks.set(client, check);
-  return check;
+    },
+  );
 }
