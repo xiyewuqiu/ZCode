@@ -1,45 +1,42 @@
 # Context Engine
 
-个人构建的原生代码上下文引擎，独立于 Desktop / Web / CLI 的 UI。
+本地多进程共享的代码上下文检索引擎（V2），服务于 Desktop Host、独立 Web Server、CLI/TUI 以及 Agent 工具。
 
 ## 包与依赖方向
 
-- `packages/context-engine`：纯 Node + WASM 索引内核，只依赖 `web-tree-sitter`、`@vscode/tree-sitter-wasm`、`ignore`。
-- `packages/services`：通过 `@zcode/context-engine` 暴露 `context.query` / `context.repoMap` / `context.status` / `context.refresh` / `context.queryLineage`。
-- `apps/zcode-cli/packages/core`：注册 `search_symbols`、`trace_references`、`read_symbol_slice`、`get_repo_map`、`search_git_lineage` 五个只读工具，并在系统提示词中引导“先定位、再追踪、按区间读取、最后查历史”的渐进式导航。
+- `packages/context-engine`：纯 Node + Node 内置 `node:sqlite`（WAL + FTS5）+ `web-tree-sitter` WASM 索引与检索内核；仅依赖 `web-tree-sitter`、`@vscode/tree-sitter-wasm`、`ignore`、`@zcode/shared`，不引入 Python、Docker 或原生 C++ 编译插件。
+- `packages/context-engine` 同时导出 Prompt Enhancer 的纯核心与引用证据守卫（`guardEnhanceCitations`）；守卫只读 `EnhanceEvidenceTracker`，不依赖网络、索引实现或 UI。
+- Prompt Enhancer 核心支持调用方显式传入外部资料：只做数据块格式化与来源追踪，不发起网络请求；外部正文不进入 system 段。
+- 可选 MCP 只读检索由服务层注入 provider 实现；核心只负责超时、取消、合并来源和确定性回退，不依赖 MCP 适配器。
+- `packages/services/src/context`：通过 `@zcode/context-engine` 暴露 `IContextService`（`getStatus` / `refresh` / `query` / `getRepoSymbolMap` / `queryLineage` / Embedding 连通测试与配置注入），由 Host 负责工作区监听、实时更新与可选模型增强。
+- `apps/zcode-cli/packages/core`：注册 `search_symbols`、`trace_references`、`read_symbol_slice`、`get_repo_map`、`search_git_lineage` 五个只读工具，对主会话、`Explore` 等只读子代理及系统提示词统一开放，并与 Host 共享同一 SQLite 索引库路径。
 
-## 索引
+## 索引与实时同步
 
-- 首次查询/刷新才启动扫描，不在模块加载或进程启动时扫描。
-- 遵守 `.gitignore` 与硬黑名单（`node_modules`、`.git`、`dist`、`out`、`build`、`coverage` 等）。
-- 文件 SHA-256 指纹增量更新；删除文件从内存索引和持久化缓存中移除。
-- 缓存位于 `<appConfigDir>/context-index/<workspace hash>/context-index.json`，原子写入，版本不兼容时整份丢弃。
-- 默认上限：8000 文件、单文件 1 MiB、并发 4。
+- 按需冷启动、增量持久化：首次查询/刷新打开对应 workspace 的 `<cacheDir>/context-v2.sqlite`（WAL 模式 + `busy_timeout`），不在模块加载或应用启动时阻塞主线程。
+- 统一工作区缓存路径：Host 与 CLI 默认共同落在 `{dataBaseDir}/.zcode/v2/context-index/<workspaceKeyHash16>/`，避免跨进程双写双份目录；当缓存版本不兼容时整库丢弃重建，不做旧格式迁移。
+- 目录 Merkle 摘要与三阶增量校验：遍历时遵守 `.gitignore` 与黑名单，先比对目录摘要与文件 `(mtimeMs, size)`，仅变更候选读盘计算 SHA-256 与 AST 解析；支持按单文件/批次原地 `upsert` 与删除。
+- 实时监听与未保存 Overlay：Host `FileWatcher` 与 Agent `Write`/`Edit`/`ApplyPatch` 文件变更会触发防抖（~150ms）单文件增量刷新；查询时支持传入内存级未保存/未提交 `dirtyOverlays`，零落盘即时参与检索与符号打分。
+- 可扩展容量上限：默认支持最高 `20,000` 源码文件、单文件 `1.5 MiB`、并发 `6`，同时用 SQLite 按需存取替代整库 64 MiB JSON 全量重写。
 
-## 检索
+## cAST 切片、多路混合检索与引用图
 
-- 标识符分词（camelCase / snake_case / 下划线）BM25 + AST 符号名精确命中 + 焦点文件邻近加权。
-- 返回真实文件路径、符号签名、精确 1-based 起止行号和按需读取的代码片段。
-- `getRepoSymbolMap` 基于文件级 import 图做 PageRank，在 `budgetTokens` 内输出紧凑符号骨架。
+- **cAST 结构感知切片**：沿 Tree-sitter CST/AST 自顶向下递归切分代码块（大函数拆分、相邻小声明合并、前置 JSDoc/docstring/注释强制随声明归档，区间控制在约 350–900 tokens），并将文本与配置（Markdown/JSON/YAML/SQL/CSS 等）按段落切块。
+- **跨包解析与符号调用图**：启动时解析工作区 `tsconfig.json`（`baseUrl` / `paths`）与 `package.json`（`name` / `exports` / `workspaces`），打通 `@/*`、`#src/*`、`@zcode/*` 跨包边；Tree-sitter 同步提取函数调用、实例化、类型/接口引用边写入 `symbol_edges`，支持精确引用追溯与个性化 PageRank RepoMap。
+- **双 FTS5 + 量化向量混合检索（RRF 融合）**：
+  - FTS5 `unicode61`：camelCase/snake_case 切词与 CJK 词元联合入库（取消单文件 48 词硬截断）。
+  - FTS5 `trigram`：原生支持错误码、字符串字面量、精确子串及部分标识符匹配。
+  - 可选量化语义向量：支持通过设置页接入本地 Ollama 或 OpenAI 兼容 `/v1/embeddings` 端点；向量同时保存 `1-bit` 二值签名（Hamming 粗筛）、`Int8` 标量量化（低内存余弦打分）与精选重排，经 RRF（Reciprocal Rank Fusion）与符号精确命中、调用图拓扑及焦点邻域融合排序。
+  - 无可用 Embedding 服务或请求失败/超时时，无缝退回三路混合检索引擎（`FTS5 unicode61 + trigram + AST Call/Import Graph`），不阻断任何功能。
 
 ## 支持语言
 
-- AST 符号：TypeScript / TSX / JavaScript / JSX、Python、Go、Rust。
-- 其余源码按文本 BM25 索引，不产出符号。
-- grammar WASM 加载失败时降级为文本索引，不影响进程启动。
+- AST 符号、cAST 切片与引用边：TypeScript / TSX / JavaScript / JSX、Python、Go、Rust。
+- 其余源码、脚本、样式、文档与配置按结构段落 + 双 FTS5 索引（可选向量化）。
+- grammar WASM 加载失败时降级为文本切片，不影响进程启动。
 
 ## Context Lineage（Git 历史索引）
 
-- 只读本地 `HEAD` 上最近 60 条非 merge 提交；lockfile、构建产物与纯格式化提交记为噪声并跳过。
-- 缓存位于同一 workspace 缓存目录的 `lineage.json`，按 commit SHA 复用，已索引提交不重复执行 `git show`；原子写入，版本不符整份重建。
-- 每条提交保存确定性摘要：intent、变更摘要、触及模块、关键文件/符号、边界情况；来源为提交说明、`--numstat` 与有界 diff hunk。
-- `ContextService.refresh` 会启动后台增量刷新，但只等待代码索引；Git 历史索引不阻塞启动、查询或 UI 渲染。
-- 可选模型增强复用宿主 `preferredSelection`（enhancerModel），严格串行、每轮最多 5 条、单次 45s 超时，`dispose` 时通过 AbortSignal 中止；模型不可用时保留确定性摘要。
-- `queryLineage` 只对缓存摘要做本地 BM25/CJK bigram 检索，不调用模型、不读 diff。
-- `search_git_lineage` 工具直接调用进程级 Context Engine 的 `queryLineage`，返回短 SHA、subject、intent/summary、模块/文件/符号与边界情况；历史缓存尚在后台构建时返回空结果并标记 `indexing`，Git 不可用或没有提交时以明确失败返回，由 Agent 退回 Read/Grep。
-
-## 边界
-
-- 不引入 Python、Docker、外部图/向量数据库或原生 C++ 模块。
-- 不做旧索引格式迁移；缓存版本变化直接重建。
-- 远程 workspace 的索引仍按本地文件系统处理；需要远端索引时应由远端 Host 自己提供。
+- 读本地 `HEAD` 上最近非 merge 提交（默认 60 条，上限 200 条），过滤纯噪声提交，按 commit SHA 增量落盘，不重复执行 `git show`。
+- 可选模型增强复用宿主 `preferredSelection`，严格串行并支持取消；不可用时保留确定性摘要。
+- `queryLineage` 检索历史决策、触及模块与边界条件（支持中英混合分词与 CJK bigram），供 `search_git_lineage` 与 Prompt Enhancer V2 调用。

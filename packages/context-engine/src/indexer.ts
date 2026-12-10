@@ -1,41 +1,57 @@
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type {
+  ContextEmbeddingProvider,
   ContextEngine,
   ContextEngineLogger,
   ContextEngineOptions,
+  ContextEngineRetrievalConfig,
+  ContextFileSummaryEnricher,
   ContextIndexStatus,
   ContextLineageQueryInput,
   ContextLineageQueryResult,
   ContextQueryInput,
   ContextQueryResult,
-  ContextSymbol,
+  ContextRerankProvider,
+  ContextTraceReferencesInput,
+  ContextTraceReferencesResult,
   RepoMapInput,
   RepoMapResult,
-  ContextLanguage,
 } from "./contract.js";
-import { mapLimit } from "./async.js";
-import { cachedFileToIndexedFile, readIndexCache, writeIndexCache } from "./cache.js";
-import { extractSymbols, type ExtractedSymbolDraft } from "./extract/index.js";
-import { buildIndexData, type IndexData, type IndexedFile } from "./indexData.js";
-import { LineageIndexer } from "./lineage/indexer.js";
-import { scanWorkspace, type ScannedFile, type ScanResult } from "./scanner.js";
-import { withSyntaxTree } from "./treeSitter.js";
+import { mapLimit, yieldToEventLoop } from "./async.js";
+import type { ExtractedReferenceDraft } from "./extract/index.js";
+import { ensureStructuralFileSummaries } from "./fileSummaryQueue.js";
 import {
-  countSourceTokens,
-  normalizeIdentifier,
-  selectFileTerms,
-  tokenizeIdentifier,
-} from "./tokenizer.js";
-import { queryIndex } from "./query.js";
-import { buildRepoMap } from "./repoMap.js";
+  processWorkspaceFile,
+  readGoModulePath,
+  type FileProcessOutcome,
+} from "./fileProcessor.js";
+import { executeHybridQuery } from "./hybridQuery.js";
+import { resolveAllWorkspaceEdges } from "./imports.js";
+import { detectFileKind } from "./languages.js";
+import { LineageIndexer } from "./lineage/indexer.js";
+import { toWorkspaceRelative } from "./paths.js";
+import { buildRepoMapFromStore } from "./repoMap.js";
+import { scanWorkspace, type ScannedFile, type ScanResult } from "./scanner.js";
+import { ContextSqliteStore, CONTEXT_SQLITE_FILE, type UpsertFilePayload } from "./sqliteStore.js";
+import {
+  listFileStats,
+  loadAllFilesForGraph,
+  loadAllSymbolsGroupedByFile,
+} from "./sqliteQueries.js";
+import { traceReferencesFromStore } from "./traceReferences.js";
+import { processVectorQueue } from "./vectorQueue.js";
+import { buildWorkspaceConfigResolver } from "./workspaceConfigResolver.js";
 
-const DEFAULT_MAX_FILES = 8_000;
-const DEFAULT_MAX_FILE_BYTES = 1_048_576;
-const DEFAULT_CONCURRENCY = 4;
+const DEFAULT_MAX_FILES = 20_000;
+const DEFAULT_MAX_FILE_BYTES = 1_572_864; // 1.5 MiB
+const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 const MAX_CONCURRENCY = 16;
+const STORE_WRITE_BATCH_SIZE = 40;
+const EDGE_WRITE_BATCH_SIZE = 10_000;
+const WAL_CHECKPOINT_BATCH_INTERVAL = 25;
 
 const NOOP_LOGGER: ContextEngineLogger = {
   debug: () => undefined,
@@ -44,94 +60,134 @@ const NOOP_LOGGER: ContextEngineLogger = {
 
 interface WorkspaceState {
   workspacePath: string;
-  data: IndexData | null;
+  store: ContextSqliteStore;
   ready: boolean;
-  /** 缓存加载 promise；完成后置空。 */
-  loading: Promise<void> | null;
-  /** 正在执行的索引 promise，用于 single-flight。 */
   running: Promise<void> | null;
+  vectorRunning: Promise<void> | null;
+  backgroundResumed: boolean;
   lastIndexedAt: number | null;
-  /** 缓存已加载但超过 TTL，查询可先用旧数据并后台刷新。 */
-  stale: boolean;
   disposed: boolean;
+  refsByFile: Map<string, ExtractedReferenceDraft[]>;
+  pendingPaths: Set<string>;
 }
 
 /**
- * Context Engine 的索引实现。
- *
- * 生命周期约定：
- * - 构造不触碰文件系统；第一次 query/refresh 才在后台开始扫描。
- * - 有缓存时先加载缓存；缓存新鲜（TTL 内）不再扫描。
- * - 缓存过期时 query 先用旧数据返回，并后台增量刷新。
- * - 无缓存时 query 等待首轮索引完成，保证首次调用就有结果。
+ * Context Engine V2 协调器：
+ * - 单库共享：每个 workspace 对应一份 `<cacheDir>/context-v2.sqlite`（WAL 并发安全）；
+ * - 三级增量过滤：`mtimeMs + size` 未变跳过读盘；读盘后 `sha256` 未变跳过 AST 与切片；
+ * - 实时增量：`applyFileChanges` 精准更新单个文件与关联图边，触发后台向量增量补算；
+ * - 无向量降级：Embedding Provider 缺席/失败时不影响词法 FTS5 + Trigram + AST 图检索。
  */
 export class ContextIndexer implements ContextEngine {
   private readonly cacheDir: string | null;
   private readonly maxFiles: number;
   private readonly maxFileBytes: number;
+  private readonly extraIgnore: readonly string[];
   private readonly concurrency: number;
   private readonly cacheTtlMs: number;
-  private readonly extraIgnore: readonly string[];
   private readonly logger: ContextEngineLogger;
-  private readonly lineage: LineageIndexer;
+  private readonly onDidUpdateStatus: ((workspacePath: string) => void) | undefined;
   private readonly states = new Map<string, WorkspaceState>();
+  private readonly lineage: LineageIndexer;
+  private readonly abort = new AbortController();
+  private embeddingProvider: ContextEmbeddingProvider | null;
+  private rerankProvider: ContextRerankProvider | null;
+  private readonly fileSummaryEnricher: ContextFileSummaryEnricher | null;
+  private contextualSummariesEnabled: boolean;
   private disposed = false;
 
   constructor(options: ContextEngineOptions = {}) {
     this.cacheDir = options.cacheDir ? resolve(options.cacheDir) : null;
     this.maxFiles = Math.max(1, Math.floor(options.maxFiles ?? DEFAULT_MAX_FILES));
-    this.maxFileBytes = Math.max(1, Math.floor(options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES));
-    this.concurrency = Math.min(
-      MAX_CONCURRENCY,
-      Math.max(1, Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY)),
-    );
-    this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
-    this.extraIgnore = options.ignore ?? [];
+    this.maxFileBytes = Math.max(1024, Math.floor(options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES));
+    this.extraIgnore = [...(options.ignore ?? [])];
+    const requestedConcurrency = Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY);
+    this.concurrency = Math.min(MAX_CONCURRENCY, Math.max(1, requestedConcurrency));
+    this.cacheTtlMs = Math.max(0, Math.floor(options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS));
     this.logger = options.logger ?? NOOP_LOGGER;
-    this.lineage = new LineageIndexer(options);
+    this.onDidUpdateStatus = options.onDidUpdateStatus;
+    this.embeddingProvider = options.embeddingProvider ?? null;
+    this.rerankProvider = options.rerankProvider ?? null;
+    this.fileSummaryEnricher = options.fileSummaryEnricher ?? null;
+    this.contextualSummariesEnabled = options.contextualSummariesEnabled ?? true;
+    this.lineage = new LineageIndexer(options, (workspacePath) => {
+      try {
+        return this.ensureState(workspacePath).store;
+      } catch {
+        return null;
+      }
+    });
   }
 
   async queryContext(input: ContextQueryInput): Promise<ContextQueryResult> {
-    const state = await this.ensureState(input.workspacePath);
-    if (!state.data || state.data.fileList.length === 0) {
-      await this.runIndex(state);
-    } else if (state.stale) {
+    const state = this.ensureState(input.workspacePath);
+    this.syncExternalReadyFlag(state);
+    if (!state.ready && !state.running) {
+      await this.runFullIndex(state);
+    } else if (this.isStale(state) && !state.running) {
       this.startBackgroundRefresh(state);
     }
-    const data = state.data;
-    if (!data) {
-      return { items: [], total: 0 };
-    }
-    return queryIndex(data, input, {
-      maxFileBytes: this.maxFileBytes,
+    return executeHybridQuery(state.store, input, {
+      embeddingProvider: this.embeddingProvider,
+      rerankProvider: this.rerankProvider,
       logger: this.logger,
     });
   }
 
   async getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult> {
-    const state = await this.ensureState(input.workspacePath);
-    if (!state.data || state.data.fileList.length === 0) {
-      await this.runIndex(state);
-    } else if (state.stale) {
+    const state = this.ensureState(input.workspacePath);
+    this.syncExternalReadyFlag(state);
+    if (!state.ready && !state.running) {
+      await this.runFullIndex(state);
+    } else if (this.isStale(state) && !state.running) {
       this.startBackgroundRefresh(state);
     }
-    const data = state.data;
-    if (!data) {
-      return { text: "", fileCount: 0, symbolCount: 0 };
+    return buildRepoMapFromStore(state.store, input, this.logger);
+  }
+
+  async traceReferences(input: ContextTraceReferencesInput): Promise<ContextTraceReferencesResult> {
+    const state = this.ensureState(input.workspacePath);
+    this.syncExternalReadyFlag(state);
+    if (!state.ready && !state.running) {
+      await this.runFullIndex(state);
+    } else if (this.isStale(state) && !state.running) {
+      this.startBackgroundRefresh(state);
     }
-    return buildRepoMap(data, input, this.logger);
+    return traceReferencesFromStore(state.store, input);
   }
 
   getStatus(workspacePath: string): ContextIndexStatus {
-    const state = this.states.get(resolve(workspacePath));
+    const resolvedPath = resolve(workspacePath);
+    let state = this.states.get(resolvedPath);
+    if (!state && !this.disposed && this.cacheDir) {
+      const workspaceCacheDir = resolveWorkspaceCacheDir(this.cacheDir, resolvedPath);
+      if (workspaceCacheDir && existsSync(join(workspaceCacheDir, CONTEXT_SQLITE_FILE))) {
+        state = this.ensureState(resolvedPath);
+      }
+    }
+    const stats = state ? state.store.getStats() : null;
+    if (state && !state.disposed) {
+      this.syncExternalReadyFlag(state);
+      this.maybeResumePendingVectors(state);
+    }
     const lineage = this.lineage.getStatus(workspacePath);
+    const ready = Boolean(state && (state.ready || (stats && stats.fileCount > 0)));
     return {
       workspacePath,
-      ready: state?.ready ?? false,
-      indexing: state ? state.loading !== null || state.running !== null : false,
-      fileCount: state?.data?.fileList.length ?? 0,
-      symbolCount: state?.data?.symbolList.length ?? 0,
-      lastIndexedAt: state?.lastIndexedAt ?? null,
+      ready,
+      indexing: state ? state.running !== null : false,
+      fileCount: stats?.fileCount ?? 0,
+      symbolCount: stats?.symbolCount ?? 0,
+      chunkCount: stats?.chunkCount ?? 0,
+      edgeCount: stats?.edgeCount ?? 0,
+      vectorCount: stats?.vectorCount ?? 0,
+      vectorEnabled: Boolean(this.embeddingProvider),
+      rerankEnabled: Boolean(this.rerankProvider),
+      fileSummaryCount: stats?.fileSummaryCount ?? 0,
+      fileVectorCount: stats?.fileVectorCount ?? 0,
+      cochangeEdgeCount: stats?.cochangeEdgeCount ?? 0,
+      backend: "sqlite-v2",
+      lastIndexedAt: stats?.lastIndexedAt ?? state?.lastIndexedAt ?? null,
       lineageCommits: lineage.indexedCommits,
       lineageIndexing: lineage.indexing,
     };
@@ -149,109 +205,225 @@ export class ContextIndexer implements ContextEngine {
   }
 
   async refresh(workspacePath: string): Promise<void> {
-    const state = await this.ensureState(workspacePath);
-    // Git 历史是独立、可中止的后台工作：不阻塞代码索引，也不拖慢 refresh 返回。
+    const state = this.ensureState(workspacePath);
     void this.lineage.refresh(state.workspacePath).catch((error) => {
       this.logger.debug("context-engine: lineage refresh failed", error);
     });
-    await this.runIndex(state);
+    await this.runFullIndex(state);
+  }
+
+  async applyFileChanges(
+    workspacePath: string,
+    changedRelativePaths: readonly string[],
+  ): Promise<void> {
+    if (this.disposed || changedRelativePaths.length === 0) return;
+    const state = this.ensureState(workspacePath);
+    if (!state.ready && !state.running) {
+      await this.runFullIndex(state);
+      return;
+    }
+    if (state.running) {
+      for (const raw of changedRelativePaths) {
+        const rel = toWorkspaceRelative(state.workspacePath, raw);
+        if (rel) state.pendingPaths.add(rel);
+      }
+      return;
+    }
+
+    const targets = new Set<string>();
+    for (const raw of changedRelativePaths) {
+      const rel = toWorkspaceRelative(state.workspacePath, raw);
+      if (rel) targets.add(rel);
+    }
+    if (targets.size === 0) return;
+
+    const existingStats = listFileStats(state.store);
+    let mutated = false;
+
+    const toUpsert: FileProcessOutcome[] = [];
+    const touchedMtimes: Array<{ filePath: string; mtimeMs: number }> = [];
+    const toDelete: string[] = [];
+
+    for (const relPath of targets) {
+      if (this.disposed || state.disposed) return;
+      const detected = detectFileKind(relPath);
+      if (!detected) continue;
+
+      const prev = existingStats.get(relPath);
+      const outcome = await processWorkspaceFile({
+        workspacePath: state.workspacePath,
+        entry: { path: relPath, language: detected.language, textOnly: detected.textOnly },
+        prev,
+        maxFileBytes: this.maxFileBytes,
+        logger: this.logger,
+      });
+      if (outcome.status === "deleted") {
+        if (prev) {
+          toDelete.push(relPath);
+          state.refsByFile.delete(relPath);
+          mutated = true;
+        }
+      } else if (outcome.status === "updated") {
+        toUpsert.push(outcome);
+        state.refsByFile.set(relPath, outcome.references);
+        mutated = true;
+      } else if (outcome.status === "hash_matched_mtime" && outcome.mtimeMs !== undefined) {
+        touchedMtimes.push({ filePath: relPath, mtimeMs: outcome.mtimeMs });
+      }
+    }
+
+    if (touchedMtimes.length > 0 && !this.disposed && !state.disposed) {
+      state.store.runTransaction(() => {
+        for (const item of touchedMtimes) {
+          state.store.touchFileMtime(item.filePath, item.mtimeMs);
+        }
+      });
+    }
+
+    if (!mutated || this.disposed || state.disposed) return;
+
+    state.store.runTransaction(() => {
+      for (const del of toDelete) {
+        state.store.deleteFileFtsAndRows(del);
+      }
+      for (const item of toUpsert) {
+        if (item.payload) {
+          state.store.upsertFileInTransaction(item.payload, {
+            skipDelete: !existingStats.has(item.payload.meta.filePath),
+          });
+        }
+      }
+      state.store.setMeta("last_indexed_at", String(Date.now()));
+    });
+
+    const changedSourceFiles = toUpsert
+      .map((u) => u.payload?.meta.filePath)
+      .filter((p): p is string => Boolean(p));
+    if (changedSourceFiles.length > 0) {
+      await this.rebuildEdgesForSubset(state, changedSourceFiles);
+    }
+    state.lastIndexedAt = Date.now();
+    state.backgroundResumed = true;
+    ensureStructuralFileSummaries(state.store, () => this.disposed || state.disposed);
+    this.notifyStatus(state.workspacePath);
+    this.scheduleVectorIndexing(state);
+  }
+
+  private maybeResumePendingVectors(state: WorkspaceState): void {
+    if (this.disposed || state.disposed || !state.ready || state.backgroundResumed) return;
+    if (!this.embeddingProvider) return;
+    state.backgroundResumed = true;
+    this.scheduleVectorIndexing(state);
+  }
+
+  updateRetrievalConfig(config: ContextEngineRetrievalConfig): void {
+    const prevEmbedKey = this.embeddingProvider?.modelKey;
+    const prevContextual = this.contextualSummariesEnabled;
+    if (config.embeddingProvider !== undefined) {
+      this.embeddingProvider = config.embeddingProvider;
+    }
+    if (config.rerankProvider !== undefined) {
+      this.rerankProvider = config.rerankProvider;
+    }
+    if (config.contextualSummariesEnabled !== undefined) {
+      this.contextualSummariesEnabled = config.contextualSummariesEnabled;
+    }
+
+    const configExpanded =
+      Boolean(this.embeddingProvider) &&
+      (this.embeddingProvider?.modelKey !== prevEmbedKey ||
+        (!prevContextual && this.contextualSummariesEnabled && Boolean(this.fileSummaryEnricher)));
+    for (const state of this.states.values()) {
+      this.syncExternalReadyFlag(state);
+      if (configExpanded) {
+        state.backgroundResumed = false;
+      }
+      if (this.embeddingProvider && state.ready) {
+        this.scheduleVectorIndexing(state);
+      }
+      this.notifyStatus(state.workspacePath);
+    }
   }
 
   async dispose(): Promise<void> {
+    if (this.disposed) return;
     this.disposed = true;
+    this.abort.abort();
+    const pending: Promise<unknown>[] = [];
     for (const state of this.states.values()) {
       state.disposed = true;
+      if (state.running) pending.push(state.running);
+      if (state.vectorRunning) pending.push(state.vectorRunning);
+    }
+    await Promise.allSettled([...pending, this.lineage.dispose()]);
+    for (const state of this.states.values()) {
+      state.store.close();
     }
     this.states.clear();
-    await this.lineage.dispose();
   }
 
-  private async ensureState(workspacePath: string): Promise<WorkspaceState> {
+  private isStale(state: WorkspaceState): boolean {
+    if (this.cacheTtlMs <= 0 || state.lastIndexedAt === null) return false;
+    return Date.now() - state.lastIndexedAt > this.cacheTtlMs;
+  }
+
+  private ensureState(workspacePath: string): WorkspaceState {
     if (this.disposed) {
       throw new Error("context engine is disposed");
     }
     const resolvedPath = resolve(workspacePath);
     const existing = this.states.get(resolvedPath);
-    if (existing) {
-      if (existing.loading) {
-        await existing.loading;
-      }
-      return existing;
-    }
+    if (existing) return existing;
 
+    const workspaceCacheDir = resolveWorkspaceCacheDir(this.cacheDir, resolvedPath);
+    const store = ContextSqliteStore.open(workspaceCacheDir, this.logger);
+    const stats = store.getStats();
     const state: WorkspaceState = {
       workspacePath: resolvedPath,
-      data: null,
-      ready: false,
-      loading: null,
+      store,
+      ready: stats.fileCount > 0,
       running: null,
-      lastIndexedAt: null,
-      stale: false,
+      vectorRunning: null,
+      backgroundResumed: false,
+      lastIndexedAt: stats.lastIndexedAt,
       disposed: false,
+      refsByFile: new Map(),
+      pendingPaths: new Set(),
     };
     this.states.set(resolvedPath, state);
-
-    const loading = this.loadWorkspace(state).finally(() => {
-      state.loading = null;
-    });
-    state.loading = loading;
-    await loading;
+    if (state.ready && this.embeddingProvider) {
+      this.scheduleVectorIndexing(state);
+    }
     return state;
   }
 
-  private async loadWorkspace(state: WorkspaceState): Promise<void> {
-    if (!this.cacheDir) {
-      return;
-    }
-    try {
-      const cache = await readIndexCache(this.cacheDir, state.workspacePath, this.logger);
-      if (!cache || state.disposed || this.disposed) {
-        return;
-      }
-      const files: IndexedFile[] = [];
-      for (const cached of cache.files) {
-        if (files.length >= this.maxFiles) {
-          break;
-        }
-        files.push(cachedFileToIndexedFile(cached));
-      }
-      state.data = buildIndexData(state.workspacePath, files, cache.goModulePath, false);
-      state.ready = true;
-      state.lastIndexedAt = cache.generatedAt;
-      state.stale = Date.now() - cache.generatedAt > this.cacheTtlMs;
-    } catch (error) {
-      this.logger.warn("context-engine: failed to load index cache", error);
-    }
-  }
-
   private startBackgroundRefresh(state: WorkspaceState): void {
-    if (state.running || this.disposed || state.disposed) {
-      return;
-    }
-    void this.runIndex(state).catch((error) => {
+    if (state.running || this.disposed || state.disposed) return;
+    void this.runFullIndex(state).catch((error) => {
       this.logger.warn("context-engine: background refresh failed", error);
     });
   }
 
-  private runIndex(state: WorkspaceState): Promise<void> {
-    if (this.disposed || state.disposed) {
-      return Promise.resolve();
-    }
-    if (state.running) {
-      return state.running;
-    }
-    const run = this.performIndex(state)
+  private runFullIndex(state: WorkspaceState): Promise<void> {
+    if (this.disposed || state.disposed) return Promise.resolve();
+    if (state.running) return state.running;
+    const run = this.performFullIndex(state)
       .catch((error) => {
         this.logger.warn("context-engine: index refresh failed", error);
       })
-      .finally(() => {
+      .finally(async () => {
         state.running = null;
+        if (state.pendingPaths.size > 0 && !this.disposed && !state.disposed) {
+          const queued = [...state.pendingPaths];
+          state.pendingPaths.clear();
+          await this.applyFileChanges(state.workspacePath, queued).catch(() => undefined);
+        }
       });
     state.running = run;
     return run;
   }
 
-  private async performIndex(state: WorkspaceState): Promise<void> {
+  private async performFullIndex(state: WorkspaceState): Promise<void> {
     let scan: ScanResult;
     try {
       scan = await scanWorkspace({
@@ -264,9 +436,7 @@ export class ContextIndexer implements ContextEngine {
       this.logger.warn("context-engine: workspace scan failed", error);
       return;
     }
-    if (this.disposed || state.disposed) {
-      return;
-    }
+    if (this.disposed || state.disposed) return;
 
     if (scan.truncated) {
       this.logger.warn(
@@ -274,168 +444,265 @@ export class ContextIndexer implements ContextEngine {
       );
     }
 
-    const previousFiles = state.data?.files ?? new Map<string, IndexedFile>();
-    const outcomes = await mapLimit<ScannedFile, IndexedFile>(
+    const existingStats = listFileStats(state.store);
+    const scannedSet = new Set(scan.files.map((f) => f.path));
+    const removedPaths: string[] = [];
+    for (const oldPath of existingStats.keys()) {
+      if (!scannedSet.has(oldPath)) {
+        removedPaths.push(oldPath);
+        state.refsByFile.delete(oldPath);
+      }
+    }
+
+    const outcomes = await mapLimit<ScannedFile, FileProcessOutcome>(
       scan.files,
       this.concurrency,
-      (entry) => this.indexFile(state.workspacePath, entry, previousFiles.get(entry.path)),
+      (entry) =>
+        processWorkspaceFile({
+          workspacePath: state.workspacePath,
+          entry,
+          prev: existingStats.get(entry.path),
+          maxFileBytes: this.maxFileBytes,
+          logger: this.logger,
+        }),
     );
-    if (this.disposed || state.disposed) {
-      return;
-    }
+    if (this.disposed || state.disposed) return;
 
-    const files: IndexedFile[] = [];
+    const updatedPayloads: UpsertFilePayload[] = [];
+    const touchedMtimes: Array<{ filePath: string; mtimeMs: number }> = [];
     for (const outcome of outcomes) {
-      if (outcome) {
-        files.push(outcome);
+      if (!outcome) continue;
+      if (outcome.status === "updated" && outcome.payload) {
+        updatedPayloads.push(outcome.payload);
+        state.refsByFile.set(outcome.payload.meta.filePath, outcome.references);
+      } else if (outcome.status === "deleted") {
+        removedPaths.push(outcome.filePath);
+        state.refsByFile.delete(outcome.filePath);
+      } else if (outcome.status === "hash_matched_mtime" && outcome.mtimeMs !== undefined) {
+        touchedMtimes.push({ filePath: outcome.filePath, mtimeMs: outcome.mtimeMs });
       }
     }
 
-    // 扫描发现文件但全部读取失败（例如目录级权限/IO 故障）时，
-    // 保留旧索引，避免用空结果覆盖可用缓存。
-    if (files.length === 0 && scan.files.length > 0 && (state.data?.fileList.length ?? 0) > 0) {
-      this.logger.warn("context-engine: all scanned files failed to read; keeping previous index");
-      return;
-    }
-
+    const now = Date.now();
     const goModulePath = await readGoModulePath(state.workspacePath);
-    const data = buildIndexData(state.workspacePath, files, goModulePath, scan.truncated);
-    state.data = data;
+
+    if (
+      removedPaths.length > 0 ||
+      updatedPayloads.length > 0 ||
+      touchedMtimes.length > 0 ||
+      !state.ready
+    ) {
+      // 分批提交并让出事件循环，避免大型工作区首建单次同步事务长期锁死宿主 RPC 与 WAL 膨胀。
+      for (let i = 0; i < touchedMtimes.length; i += STORE_WRITE_BATCH_SIZE * 5) {
+        if (this.disposed || state.disposed) return;
+        const slice = touchedMtimes.slice(i, i + STORE_WRITE_BATCH_SIZE * 5);
+        state.store.runTransaction(() => {
+          for (const item of slice) state.store.touchFileMtime(item.filePath, item.mtimeMs);
+        });
+        await yieldToEventLoop();
+      }
+      for (let i = 0; i < removedPaths.length; i += STORE_WRITE_BATCH_SIZE) {
+        if (this.disposed || state.disposed) return;
+        const slice = removedPaths.slice(i, i + STORE_WRITE_BATCH_SIZE);
+        state.store.runTransaction(() => {
+          for (const delPath of slice) state.store.deleteFileFtsAndRows(delPath);
+        });
+        await yieldToEventLoop();
+      }
+      let writeBatchCount = 0;
+      for (let i = 0; i < updatedPayloads.length; i += STORE_WRITE_BATCH_SIZE) {
+        if (this.disposed || state.disposed) return;
+        const slice = updatedPayloads.slice(i, i + STORE_WRITE_BATCH_SIZE);
+        state.store.runTransaction(() => {
+          for (const payload of slice) {
+            state.store.upsertFileInTransaction(payload, {
+              skipDelete: !existingStats.has(payload.meta.filePath),
+            });
+          }
+        });
+        writeBatchCount += 1;
+        if (writeBatchCount % WAL_CHECKPOINT_BATCH_INTERVAL === 0) {
+          state.store.checkpointWal("PASSIVE");
+          this.notifyStatus(state.workspacePath);
+        }
+        await yieldToEventLoop();
+      }
+      if (this.disposed || state.disposed) return;
+      state.store.runTransaction(() => {
+        if (goModulePath) {
+          state.store.setMeta("go_module_path", goModulePath);
+        } else {
+          state.store.db.prepare("DELETE FROM meta WHERE key='go_module_path'").run();
+        }
+        state.store.setMeta("truncated", scan.truncated ? "1" : "0");
+        state.store.setMeta("last_indexed_at", String(now));
+      });
+    } else {
+      state.store.setMeta("last_indexed_at", String(now));
+    }
+
+    if (removedPaths.length > 0 || updatedPayloads.length > 0) {
+      const shouldRebuildAll =
+        allUpdatedOrFullThreshold(updatedPayloads.length, scan.files.length) &&
+        state.refsByFile.size >= scan.files.length * 0.5;
+      if (shouldRebuildAll) {
+        await this.rebuildWorkspaceEdges(state, goModulePath);
+      } else if (updatedPayloads.length > 0) {
+        await this.rebuildEdgesForSubset(
+          state,
+          updatedPayloads.map((p) => p.meta.filePath),
+          goModulePath,
+        );
+      }
+    } else if (state.store.getStats().edgeCount === 0) {
+      await this.rebuildWorkspaceEdges(state, goModulePath);
+    }
+
     state.ready = true;
-    state.stale = false;
-    state.lastIndexedAt = data.generatedAt;
+    state.lastIndexedAt = now;
+    state.backgroundResumed = true;
+    ensureStructuralFileSummaries(state.store, () => this.disposed || state.disposed);
+    state.store.checkpointWal("PASSIVE");
+    this.notifyStatus(state.workspacePath);
+    this.scheduleVectorIndexing(state);
+  }
 
-    if (this.cacheDir) {
-      await writeIndexCache(this.cacheDir, state.workspacePath, data, this.logger);
+  private syncExternalReadyFlag(state: WorkspaceState): void {
+    if (state.ready) return;
+    const stats = state.store.getStats();
+    if (stats.fileCount > 0) {
+      state.ready = true;
+      state.lastIndexedAt = stats.lastIndexedAt;
     }
   }
 
-  private async indexFile(
-    workspacePath: string,
-    entry: ScannedFile,
-    previous: IndexedFile | undefined,
-  ): Promise<IndexedFile | null> {
-    const absolutePath = join(workspacePath, entry.path);
-    try {
-      const info = await stat(absolutePath);
-      if (!info.isFile() || info.size === 0 || info.size > this.maxFileBytes) {
-        return null;
-      }
-    } catch {
-      return null;
-    }
+  private async rebuildEdgesForSubset(
+    state: WorkspaceState,
+    sourceFiles: readonly string[],
+    knownGoModulePath?: string | null,
+  ): Promise<void> {
+    if (this.disposed || state.disposed || sourceFiles.length === 0) return;
+    const allFiles = loadAllFilesForGraph(state.store);
+    if (allFiles.length === 0) return;
+    const knownPaths = new Set(allFiles.map((f) => f.path));
+    const symbolsByFile = loadAllSymbolsGroupedByFile(state.store);
+    const configResolver = await buildWorkspaceConfigResolver(state.workspacePath, [...knownPaths]);
+    const goModulePath =
+      knownGoModulePath !== undefined ? knownGoModulePath : state.store.getMeta("go_module_path");
 
-    let buffer: Buffer;
-    try {
-      buffer = await readFile(absolutePath);
-    } catch {
-      return null;
-    }
-    if (buffer.byteLength === 0 || buffer.byteLength > this.maxFileBytes || looksBinary(buffer)) {
-      return null;
-    }
+    const fileMap = new Map(allFiles.map((f) => [f.path, f]));
+    const subsetInputs = sourceFiles
+      .map((path) => fileMap.get(path))
+      .filter((f): f is NonNullable<typeof f> => Boolean(f))
+      .map((file) => ({
+        filePath: file.path,
+        imports: file.imports,
+        references: state.refsByFile.get(file.path) ?? [],
+      }));
+    if (subsetInputs.length === 0) return;
 
-    const hash = createHash("sha256").update(buffer).digest("hex");
-    if (previous && previous.hash === hash) {
-      return previous;
+    const { edges } = resolveAllWorkspaceEdges({
+      files: subsetInputs,
+      symbolsByFile,
+      knownPaths,
+      goModulePath,
+      configResolver,
+    });
+
+    const grouped = new Map<string, import("./contract.js").ContextEdge[]>();
+    for (const s of sourceFiles) grouped.set(s, []);
+    for (const edge of edges) {
+      grouped.get(edge.sourceFile)?.push(edge);
     }
-
-    let source = buffer.toString("utf8");
-    if (source.charCodeAt(0) === 0xfeff) {
-      source = source.slice(1);
-    }
-
-    const tokenStats = countSourceTokens(source);
-    const language = entry.language;
-    const extracted = language ? await this.extractFile(entry.path, language, source) : null;
-    const symbols = extracted ? toContextSymbols(entry.path, extracted.symbols) : [];
-    const imports = extracted ? extracted.imports : [];
-    const textOnly = entry.textOnly || (language !== null && extracted === null);
-
-    const symbolTokens = new Set<string>();
-    for (const symbol of symbols) {
-      const normalized = normalizeIdentifier(symbol.name);
-      if (normalized.length >= 2) {
-        symbolTokens.add(normalized);
-      }
-      for (const token of tokenizeIdentifier(symbol.name)) {
-        symbolTokens.add(token);
-      }
-    }
-    const terms = selectFileTerms(tokenStats.counts, symbolTokens);
-
-    return {
-      path: entry.path,
-      language,
-      hash,
-      textOnly,
-      symbols,
-      imports,
-      terms,
-      length: tokenStats.total,
-    };
-  }
-
-  private async extractFile(
-    filePath: string,
-    language: ContextLanguage,
-    source: string,
-  ): Promise<{ symbols: ExtractedSymbolDraft[]; imports: string[] } | null> {
-    try {
-      return await withSyntaxTree(
-        language,
-        source,
-        (root) => extractSymbols(language, root, source),
-        this.logger,
-      );
-    } catch (error) {
-      // 语法损坏或 wasm 解析异常时退回文本索引，而不是让整个 workspace 失败。
-      this.logger.debug(`context-engine: AST parse failed for ${filePath}`, error);
-      return null;
-    }
-  }
-}
-
-function toContextSymbols(filePath: string, drafts: readonly ExtractedSymbolDraft[]): ContextSymbol[] {
-  const symbols: ContextSymbol[] = [];
-  const seen = new Set<string>();
-  for (const draft of drafts) {
-    const id = `${filePath}#${draft.kind}:${draft.name}:${draft.startLine}`;
-    if (seen.has(id)) {
-      continue;
-    }
-    seen.add(id);
-    symbols.push({
-      id,
-      name: draft.name,
-      kind: draft.kind,
-      filePath,
-      startLine: draft.startLine,
-      endLine: draft.endLine,
-      signature: draft.signature,
-      exported: draft.exported,
-      ...(draft.containerName ? { containerName: draft.containerName } : {}),
+    state.store.runTransaction(() => {
+      state.store.replaceEdgesForFiles(grouped);
     });
   }
-  return symbols;
-}
 
-function looksBinary(buffer: Buffer): boolean {
-  const limit = Math.min(buffer.length, 8192);
-  for (let index = 0; index < limit; index += 1) {
-    if (buffer[index] === 0) {
-      return true;
+  private async rebuildWorkspaceEdges(
+    state: WorkspaceState,
+    knownGoModulePath?: string | null,
+  ): Promise<void> {
+    if (this.disposed || state.disposed) return;
+    const allFiles = loadAllFilesForGraph(state.store);
+    if (allFiles.length === 0) return;
+
+    const knownPaths = new Set(allFiles.map((f) => f.path));
+    const symbolsByFile = loadAllSymbolsGroupedByFile(state.store);
+    const configResolver = await buildWorkspaceConfigResolver(state.workspacePath, [...knownPaths]);
+    const goModulePath =
+      knownGoModulePath !== undefined ? knownGoModulePath : state.store.getMeta("go_module_path");
+
+    const fileInputs = allFiles.map((file) => ({
+      filePath: file.path,
+      imports: file.imports,
+      references: state.refsByFile.get(file.path) ?? [],
+    }));
+    const { edges } = resolveAllWorkspaceEdges({
+      files: fileInputs,
+      symbolsByFile,
+      knownPaths,
+      goModulePath,
+      configResolver,
+    });
+
+    state.store.runTransaction(() => {
+      state.store.clearAllEdgesInTransaction();
+    });
+    for (let i = 0; i < edges.length; i += EDGE_WRITE_BATCH_SIZE) {
+      if (this.disposed || state.disposed) return;
+      const slice = edges.slice(i, i + EDGE_WRITE_BATCH_SIZE);
+      state.store.runTransaction(() => {
+        state.store.insertEdgesBatchInTransaction(slice);
+      });
+      await yieldToEventLoop();
     }
   }
-  return false;
+
+  private scheduleVectorIndexing(state: WorkspaceState): void {
+    const provider = this.embeddingProvider;
+    if (!provider || this.disposed || state.disposed || state.vectorRunning) return;
+
+    const run = processVectorQueue({
+      store: state.store,
+      workspacePath: state.workspacePath,
+      getProvider: () => this.embeddingProvider,
+      fileSummaryEnricher: this.fileSummaryEnricher,
+      isContextualSummariesEnabled: () => this.contextualSummariesEnabled,
+      isDisposed: () => this.disposed || state.disposed,
+      signal: this.abort.signal,
+      logger: this.logger,
+      onBatchCommitted: () => this.notifyStatus(state.workspacePath),
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        state.vectorRunning = null;
+      });
+
+    state.vectorRunning = run;
+  }
+
+  private notifyStatus(workspacePath: string): void {
+    if (this.disposed) return;
+    try {
+      this.onDidUpdateStatus?.(workspacePath);
+    } catch {
+      // 忽略通知订阅者异常
+    }
+  }
 }
 
-async function readGoModulePath(workspacePath: string): Promise<string | null> {
-  try {
-    const content = await readFile(join(workspacePath, "go.mod"), "utf8");
-    const match = /^\s*module\s+(\S+)/mu.exec(content);
-    return match?.[1] ?? null;
-  } catch {
-    return null;
-  }
+function allUpdatedOrFullThreshold(updatedCount: number, totalScanned: number): boolean {
+  return updatedCount > Math.max(50, totalScanned * 0.5);
+}
+
+function resolveWorkspaceCacheDir(
+  baseCacheDir: string | null | undefined,
+  resolvedWorkspacePath: string,
+): string | undefined {
+  if (!baseCacheDir) return undefined;
+  const canonical =
+    process.platform === "win32" ? resolvedWorkspacePath.toLowerCase() : resolvedWorkspacePath;
+  const key = createHash("sha256").update(canonical).digest("hex").slice(0, 16);
+  return join(baseCacheDir, key);
 }

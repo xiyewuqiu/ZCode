@@ -1,0 +1,727 @@
+import { mkdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import type {
+  ContextChunk,
+  ContextEdge,
+  ContextEngineLogger,
+  ContextLanguage,
+  ContextSymbol,
+} from "./contract.js";
+import { buildChunkFtsSearchText } from "./tokenizer.js";
+
+/**
+ * Context Engine V2 SQLite WAL 持久化存储核心（建表与事务写入）。
+ */
+
+export const CONTEXT_SQLITE_FILE = "context-v2.sqlite";
+export const CONTEXT_SQLITE_SCHEMA_VERSION = 5;
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS files (
+  file_path TEXT PRIMARY KEY,
+  language TEXT,
+  text_only INTEGER NOT NULL,
+  mtime_ms REAL NOT NULL,
+  size INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  total_tokens INTEGER NOT NULL,
+  imports_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+  id TEXT PRIMARY KEY,
+  file_path TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL,
+  symbol_name TEXT,
+  kind TEXT,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  signature TEXT,
+  content_hash TEXT NOT NULL,
+  content TEXT NOT NULL,
+  tokens_approx INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_file ON chunks(file_path);
+CREATE INDEX IF NOT EXISTS idx_chunks_hash ON chunks(content_hash);
+
+CREATE TABLE IF NOT EXISTS symbols (
+  id TEXT PRIMARY KEY,
+  file_path TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  norm_name TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line INTEGER NOT NULL,
+  doc_start_line INTEGER,
+  signature TEXT NOT NULL,
+  exported INTEGER NOT NULL,
+  container_name TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_symbols_norm ON symbols(norm_name);
+CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
+CREATE INDEX IF NOT EXISTS idx_symbols_file ON symbols(file_path);
+
+CREATE TABLE IF NOT EXISTS edges (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source_file TEXT NOT NULL REFERENCES files(file_path) ON DELETE CASCADE,
+  source_symbol TEXT,
+  target_file TEXT,
+  target_symbol TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  line INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_edges_target_sym ON edges(target_symbol);
+CREATE INDEX IF NOT EXISTS idx_edges_target_file ON edges(target_file);
+CREATE INDEX IF NOT EXISTS idx_edges_source_file ON edges(source_file);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+  chunk_id UNINDEXED,
+  file_path,
+  symbol_name,
+  search_tokens,
+  tokenize='unicode61'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_trigram USING fts5(
+  chunk_id UNINDEXED,
+  file_path,
+  raw_text,
+  tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS vectors (
+  chunk_id TEXT PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
+  content_hash TEXT NOT NULL,
+  model_key TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  scale REAL NOT NULL,
+  bin_sig BLOB NOT NULL,
+  int8_vec BLOB NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vectors_model ON vectors(model_key, content_hash);
+
+CREATE TABLE IF NOT EXISTS lineage_commits (
+  sha TEXT PRIMARY KEY,
+  short_sha TEXT NOT NULL,
+  author TEXT NOT NULL,
+  authored_at INTEGER NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL,
+  intent TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  modules_json TEXT NOT NULL,
+  files_json TEXT NOT NULL,
+  symbols_json TEXT NOT NULL,
+  edge_cases_json TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
+  terms_json TEXT NOT NULL,
+  length INTEGER NOT NULL,
+  enriched INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lineage_skipped (
+  sha TEXT PRIMARY KEY
+);
+
+CREATE TABLE IF NOT EXISTS cochange_edges (
+  file_a TEXT NOT NULL,
+  file_b TEXT NOT NULL,
+  weight REAL NOT NULL,
+  commit_count INTEGER NOT NULL,
+  last_authored_at INTEGER NOT NULL,
+  PRIMARY KEY (file_a, file_b)
+);
+CREATE INDEX IF NOT EXISTS idx_cochange_a ON cochange_edges(file_a);
+CREATE INDEX IF NOT EXISTS idx_cochange_b ON cochange_edges(file_b);
+
+CREATE TABLE IF NOT EXISTS file_summaries (
+  file_path TEXT PRIMARY KEY REFERENCES files(file_path) ON DELETE CASCADE,
+  file_sha256 TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  summary_hash TEXT NOT NULL,
+  enriched INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS file_vectors (
+  file_path TEXT PRIMARY KEY REFERENCES files(file_path) ON DELETE CASCADE,
+  summary_hash TEXT NOT NULL,
+  model_key TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  scale REAL NOT NULL,
+  bin_sig BLOB NOT NULL,
+  int8_vec BLOB NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_file_vectors_model ON file_vectors(model_key, summary_hash);
+`;
+
+export interface StoredFileMeta {
+  filePath: string;
+  language: ContextLanguage | null;
+  textOnly: boolean;
+  mtimeMs: number;
+  size: number;
+  sha256: string;
+  totalTokens: number;
+  imports: string[];
+  updatedAt: number;
+}
+
+export interface StoredChunkRow {
+  id: string;
+  filePath: string;
+  chunkIndex: number;
+  symbolName?: string;
+  kind?: string;
+  startLine: number;
+  endLine: number;
+  signature?: string;
+  contentHash: string;
+  content: string;
+  tokensApprox: number;
+}
+
+export interface UpsertFilePayload {
+  meta: StoredFileMeta;
+  symbols: readonly ContextSymbol[];
+  chunks: readonly ContextChunk[];
+}
+
+export interface ContextDbStats {
+  fileCount: number;
+  symbolCount: number;
+  chunkCount: number;
+  edgeCount: number;
+  vectorCount: number;
+  fileSummaryCount: number;
+  fileVectorCount: number;
+  cochangeEdgeCount: number;
+  lastIndexedAt: number | null;
+  goModulePath: string | null;
+  truncated: boolean;
+}
+
+export class ContextSqliteStore {
+  readonly dbPath: string;
+  readonly db: DatabaseSync;
+  private closed = false;
+
+  private constructor(dbPath: string, db: DatabaseSync) {
+    this.dbPath = dbPath;
+    this.db = db;
+  }
+
+  private cachedStmts:
+    | {
+        selectPreservedVectors: ReturnType<DatabaseSync["prepare"]>;
+        insertFile: ReturnType<DatabaseSync["prepare"]>;
+        insertSym: ReturnType<DatabaseSync["prepare"]>;
+        insertChunk: ReturnType<DatabaseSync["prepare"]>;
+        insertFts: ReturnType<DatabaseSync["prepare"]>;
+        insertTrigram: ReturnType<DatabaseSync["prepare"]>;
+        insertVector: ReturnType<DatabaseSync["prepare"]>;
+        touchMtime: ReturnType<DatabaseSync["prepare"]>;
+        selectChunkRowids: ReturnType<DatabaseSync["prepare"]>;
+        deleteFtsByRowid: ReturnType<DatabaseSync["prepare"]>;
+        deleteTrigramByRowid: ReturnType<DatabaseSync["prepare"]>;
+        deleteFile: ReturnType<DatabaseSync["prepare"]>;
+        insertEdge: ReturnType<DatabaseSync["prepare"]>;
+        deleteEdgesBySource: ReturnType<DatabaseSync["prepare"]>;
+      }
+    | undefined;
+
+  private stmts() {
+    if (this.cachedStmts) return this.cachedStmts;
+    this.cachedStmts = {
+      selectPreservedVectors: this.db.prepare(
+        `SELECT content_hash, model_key, dims, scale, bin_sig, int8_vec, updated_at
+         FROM vectors WHERE chunk_id IN (SELECT id FROM chunks WHERE file_path = ?)`,
+      ),
+      insertFile: this.db.prepare(
+        `INSERT INTO files(file_path, language, text_only, mtime_ms, size, sha256, total_tokens, imports_json, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      insertSym: this.db.prepare(
+        `INSERT INTO symbols(id, file_path, name, norm_name, kind, start_line, end_line, doc_start_line, signature, exported, container_name)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      insertChunk: this.db.prepare(
+        `INSERT INTO chunks(id, file_path, chunk_index, symbol_name, kind, start_line, end_line, signature, content_hash, content, tokens_approx)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      insertFts: this.db.prepare(
+        `INSERT INTO chunks_fts(rowid, chunk_id, file_path, symbol_name, search_tokens) VALUES(?, ?, ?, ?, ?)`,
+      ),
+      insertTrigram: this.db.prepare(
+        `INSERT INTO chunks_trigram(rowid, chunk_id, file_path, raw_text) VALUES(?, ?, ?, ?)`,
+      ),
+      insertVector: this.db.prepare(
+        `INSERT OR REPLACE INTO vectors(chunk_id, content_hash, model_key, dims, scale, bin_sig, int8_vec, updated_at)
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+      ),
+      touchMtime: this.db.prepare("UPDATE files SET mtime_ms = ? WHERE file_path = ?"),
+      selectChunkRowids: this.db.prepare("SELECT rowid FROM chunks WHERE file_path = ?"),
+      deleteFtsByRowid: this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?"),
+      deleteTrigramByRowid: this.db.prepare("DELETE FROM chunks_trigram WHERE rowid = ?"),
+      deleteFile: this.db.prepare("DELETE FROM files WHERE file_path = ?"),
+      insertEdge: this.db.prepare(
+        `INSERT INTO edges(source_file, source_symbol, target_file, target_symbol, kind, line)
+         VALUES(?, ?, ?, ?, ?, ?)`,
+      ),
+      deleteEdgesBySource: this.db.prepare("DELETE FROM edges WHERE source_file = ?"),
+    };
+    return this.cachedStmts;
+  }
+
+  static open(
+    cacheDir: string | null | undefined,
+    logger: ContextEngineLogger,
+  ): ContextSqliteStore {
+    if (!cacheDir) {
+      return new ContextSqliteStore(":memory:", ContextSqliteStore.openAndInitialize(":memory:"));
+    }
+    mkdirSync(cacheDir, { recursive: true });
+    const dbPath = join(cacheDir, CONTEXT_SQLITE_FILE);
+    try {
+      return new ContextSqliteStore(dbPath, ContextSqliteStore.openAndInitialize(dbPath));
+    } catch (error) {
+      logger.warn(
+        `context-engine: resetting corrupt/incompatible sqlite index at ${dbPath}`,
+        error,
+      );
+      unlinkSidecars(dbPath);
+      return new ContextSqliteStore(dbPath, ContextSqliteStore.openAndInitialize(dbPath));
+    }
+  }
+
+  private static openAndInitialize(dbPath: string): DatabaseSync {
+    const isMemory = dbPath === ":memory:";
+    const configure = (conn: DatabaseSync): void => {
+      if (!isMemory) {
+        conn.exec("PRAGMA journal_mode = WAL;");
+        conn.exec("PRAGMA synchronous = NORMAL;");
+        conn.exec("PRAGMA busy_timeout = 5000;");
+        conn.exec("PRAGMA journal_size_limit = 67108864;");
+      }
+      conn.exec("PRAGMA temp_store = MEMORY;");
+      conn.exec("PRAGMA foreign_keys = ON;");
+    };
+
+    const db = new DatabaseSync(dbPath);
+    try {
+      configure(db);
+      const hasMeta = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'")
+        .get();
+      if (hasMeta) {
+        const verRow = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as
+          | { value?: string }
+          | undefined;
+        if (verRow?.value !== String(CONTEXT_SQLITE_SCHEMA_VERSION)) {
+          db.close();
+          if (!isMemory) unlinkSidecars(dbPath);
+          const fresh = new DatabaseSync(dbPath);
+          configure(fresh);
+          fresh.exec(SCHEMA_SQL);
+          fresh
+            .prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)")
+            .run(String(CONTEXT_SQLITE_SCHEMA_VERSION));
+          return fresh;
+        }
+        db.exec(SCHEMA_SQL);
+        return db;
+      }
+
+      db.exec(SCHEMA_SQL);
+      db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)").run(
+        String(CONTEXT_SQLITE_SCHEMA_VERSION),
+      );
+      return db;
+    } catch (error) {
+      try {
+        db.close();
+      } catch {
+        // 忽略关闭异常
+      }
+      throw error;
+    }
+  }
+
+  getDataVersion(): number {
+    if (this.closed) return 0;
+    const row = this.db.prepare("PRAGMA data_version").get() as
+      | { data_version?: number }
+      | undefined;
+    return typeof row?.data_version === "number" ? row.data_version : 0;
+  }
+
+  getMeta(key: string): string | null {
+    if (this.closed) return null;
+    const row = this.db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as
+      | { value?: string }
+      | undefined;
+    return typeof row?.value === "string" ? row.value : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    if (this.closed) return;
+    this.db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)").run(key, value);
+  }
+
+  runTransaction<T>(fn: () => T): T {
+    if (this.closed) throw new Error("ContextSqliteStore is closed");
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const out = fn();
+      this.db.exec("COMMIT;");
+      return out;
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK;");
+      } catch {
+        // 忽略回滚失败
+      }
+      throw error;
+    }
+  }
+
+  upsertFileInTransaction(payload: UpsertFilePayload, options?: { skipDelete?: boolean }): void {
+    const { meta, symbols, chunks } = payload;
+    const s = this.stmts();
+
+    const vectorByHash = new Map<
+      string,
+      {
+        content_hash: string;
+        model_key: string;
+        dims: number;
+        scale: number;
+        bin_sig: Uint8Array;
+        int8_vec: Uint8Array;
+        updated_at: number;
+      }
+    >();
+    if (!options?.skipDelete) {
+      const preservedVectors = s.selectPreservedVectors.all(meta.filePath) as Array<{
+        content_hash: string;
+        model_key: string;
+        dims: number;
+        scale: number;
+        bin_sig: Uint8Array;
+        int8_vec: Uint8Array;
+        updated_at: number;
+      }>;
+      for (const v of preservedVectors) {
+        vectorByHash.set(`${v.model_key}:${v.content_hash}`, v);
+      }
+      this.deleteFileFtsAndRows(meta.filePath);
+    }
+
+    s.insertFile.run(
+      meta.filePath,
+      meta.language,
+      meta.textOnly ? 1 : 0,
+      meta.mtimeMs,
+      meta.size,
+      meta.sha256,
+      meta.totalTokens,
+      JSON.stringify(meta.imports),
+      meta.updatedAt,
+    );
+
+    for (const sym of symbols) {
+      const normName = sym.name.toLowerCase().replace(/[^a-z0-9\u3400-\u9fff]/gu, "");
+      s.insertSym.run(
+        sym.id,
+        sym.filePath,
+        sym.name,
+        normName,
+        sym.kind,
+        sym.startLine,
+        sym.endLine,
+        sym.docStartLine ?? null,
+        sym.signature,
+        sym.exported ? 1 : 0,
+        sym.containerName ?? null,
+      );
+    }
+
+    for (const chunk of chunks) {
+      const info = s.insertChunk.run(
+        chunk.id,
+        chunk.filePath,
+        chunk.chunkIndex,
+        chunk.symbolName ?? null,
+        chunk.kind ?? null,
+        chunk.startLine,
+        chunk.endLine,
+        chunk.signature ?? null,
+        chunk.contentHash,
+        chunk.content,
+        chunk.tokensApprox,
+      );
+      const rowid = info.lastInsertRowid;
+      s.insertFts.run(
+        rowid,
+        chunk.id,
+        chunk.filePath,
+        chunk.symbolName ?? "",
+        buildChunkFtsSearchText(chunk.content, chunk.filePath, chunk.symbolName),
+      );
+      s.insertTrigram.run(rowid, chunk.id, chunk.filePath, `${chunk.filePath}\n${chunk.content}`);
+
+      if (vectorByHash.size > 0) {
+        for (const [, prev] of vectorByHash) {
+          if (prev.content_hash === chunk.contentHash) {
+            s.insertVector.run(
+              chunk.id,
+              chunk.contentHash,
+              prev.model_key,
+              prev.dims,
+              prev.scale,
+              prev.bin_sig,
+              prev.int8_vec,
+              prev.updated_at,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  touchFileMtime(filePath: string, mtimeMs: number): void {
+    this.stmts().touchMtime.run(mtimeMs, filePath);
+  }
+
+  deleteFileFtsAndRows(filePath: string): void {
+    const s = this.stmts();
+    // FTS5 `chunk_id` 为 UNINDEXED，按 IN (SELECT id ...) 触发 O(N) 全表扫描；
+    // 通过 chunks.rowid 主键对齐 FTS rowid 删除可降为 O(log N) 常数级。
+    const rows = s.selectChunkRowids.all(filePath) as Array<{ rowid: number | bigint }>;
+    for (const { rowid } of rows) {
+      s.deleteFtsByRowid.run(rowid);
+      s.deleteTrigramByRowid.run(rowid);
+    }
+    s.deleteFile.run(filePath);
+  }
+
+  clearAllEdgesInTransaction(): void {
+    this.db.exec("DELETE FROM edges;");
+  }
+
+  insertEdgesBatchInTransaction(edges: readonly ContextEdge[]): void {
+    const { insertEdge } = this.stmts();
+    for (const edge of edges) {
+      insertEdge.run(
+        edge.sourceFile,
+        edge.sourceSymbol ?? null,
+        edge.targetFile ?? null,
+        edge.targetSymbol,
+        edge.kind,
+        edge.line,
+      );
+    }
+  }
+
+  replaceAllEdgesInTransaction(edges: readonly ContextEdge[]): void {
+    this.clearAllEdgesInTransaction();
+    this.insertEdgesBatchInTransaction(edges);
+  }
+
+  replaceEdgesForFiles(edgesBySource: ReadonlyMap<string, readonly ContextEdge[]>): void {
+    const { deleteEdgesBySource, insertEdge } = this.stmts();
+    for (const [sourceFile, fileEdges] of edgesBySource) {
+      deleteEdgesBySource.run(sourceFile);
+      for (const edge of fileEdges) {
+        insertEdge.run(
+          edge.sourceFile,
+          edge.sourceSymbol ?? null,
+          edge.targetFile ?? null,
+          edge.targetSymbol,
+          edge.kind,
+          edge.line,
+        );
+      }
+    }
+  }
+
+  checkpointWal(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): void {
+    if (this.closed || this.dbPath === ":memory:") return;
+    try {
+      this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
+    } catch {
+      // 忽略 WAL 检查点竞争
+    }
+  }
+
+  upsertVectorsInTransaction(
+    modelKey: string,
+    entries: readonly {
+      chunkId: string;
+      contentHash: string;
+      dims: number;
+      scale: number;
+      binary: Uint8Array;
+      int8: Uint8Array;
+    }[],
+  ): void {
+    const stmt = this.db.prepare(
+      `INSERT OR REPLACE INTO vectors(chunk_id, content_hash, model_key, dims, scale, bin_sig, int8_vec, updated_at)
+       VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const now = Date.now();
+    this.runTransaction(() => {
+      for (const e of entries) {
+        stmt.run(e.chunkId, e.contentHash, modelKey, e.dims, e.scale, e.binary, e.int8, now);
+      }
+    });
+  }
+
+  upsertFileSummariesInTransaction(
+    entries: readonly {
+      filePath: string;
+      fileSha256: string;
+      summary: string;
+      summaryHash: string;
+      enriched: boolean;
+    }[],
+  ): void {
+    const stmt = this.db.prepare(
+      `INSERT OR REPLACE INTO file_summaries(file_path, file_sha256, summary, summary_hash, enriched, updated_at)
+       SELECT f.file_path, ?, ?, ?, ?, ?
+       FROM files f WHERE f.file_path = ? AND f.sha256 = ?`,
+    );
+    const now = Date.now();
+    this.runTransaction(() => {
+      for (const e of entries) {
+        stmt.run(
+          e.fileSha256,
+          e.summary,
+          e.summaryHash,
+          e.enriched ? 1 : 0,
+          now,
+          e.filePath,
+          e.fileSha256,
+        );
+      }
+    });
+  }
+
+  upsertFileVectorsInTransaction(
+    modelKey: string,
+    entries: readonly {
+      filePath: string;
+      summaryHash: string;
+      dims: number;
+      scale: number;
+      binary: Uint8Array;
+      int8: Uint8Array;
+    }[],
+  ): void {
+    const stmt = this.db.prepare(
+      `INSERT OR REPLACE INTO file_vectors(file_path, summary_hash, model_key, dims, scale, bin_sig, int8_vec, updated_at)
+       SELECT fs.file_path, ?, ?, ?, ?, ?, ?, ?
+       FROM file_summaries fs WHERE fs.file_path = ? AND fs.summary_hash = ?`,
+    );
+    const now = Date.now();
+    this.runTransaction(() => {
+      for (const e of entries) {
+        stmt.run(
+          e.summaryHash,
+          modelKey,
+          e.dims,
+          e.scale,
+          e.binary,
+          e.int8,
+          now,
+          e.filePath,
+          e.summaryHash,
+        );
+      }
+    });
+  }
+
+  getStats(): ContextDbStats {
+    if (this.closed) {
+      return {
+        fileCount: 0,
+        symbolCount: 0,
+        chunkCount: 0,
+        edgeCount: 0,
+        vectorCount: 0,
+        fileSummaryCount: 0,
+        fileVectorCount: 0,
+        cochangeEdgeCount: 0,
+        lastIndexedAt: null,
+        goModulePath: null,
+        truncated: false,
+      };
+    }
+    const fileCount = (this.db.prepare("SELECT COUNT(*) AS c FROM files").get() as { c: number }).c;
+    const symbolCount = (
+      this.db.prepare("SELECT COUNT(*) AS c FROM symbols").get() as { c: number }
+    ).c;
+    const chunkCount = (this.db.prepare("SELECT COUNT(*) AS c FROM chunks").get() as { c: number })
+      .c;
+    const edgeCount = (this.db.prepare("SELECT COUNT(*) AS c FROM edges").get() as { c: number }).c;
+    const vectorCount = (
+      this.db.prepare("SELECT COUNT(*) AS c FROM vectors").get() as { c: number }
+    ).c;
+    const fileSummaryCount = (
+      this.db.prepare("SELECT COUNT(*) AS c FROM file_summaries WHERE enriched = 1").get() as {
+        c: number;
+      }
+    ).c;
+    const fileVectorCount = (
+      this.db.prepare("SELECT COUNT(*) AS c FROM file_vectors").get() as { c: number }
+    ).c;
+    const cochangeEdgeCount = (
+      this.db.prepare("SELECT COUNT(*) AS c FROM cochange_edges").get() as { c: number }
+    ).c;
+    const lastStr = this.getMeta("last_indexed_at");
+    const lastIndexedAt = lastStr ? Number(lastStr) : null;
+    return {
+      fileCount,
+      symbolCount,
+      chunkCount,
+      edgeCount,
+      vectorCount,
+      fileSummaryCount,
+      fileVectorCount,
+      cochangeEdgeCount,
+      lastIndexedAt: lastIndexedAt && Number.isFinite(lastIndexedAt) ? lastIndexedAt : null,
+      goModulePath: this.getMeta("go_module_path"),
+      truncated: this.getMeta("truncated") === "1",
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.cachedStmts = undefined;
+    try {
+      this.db.close();
+    } catch {
+      // 忽略关闭异常
+    }
+  }
+}
+
+function unlinkSidecars(dbPath: string): void {
+  for (const suffix of ["", "-wal", "-shm"]) {
+    try {
+      rmSync(`${dbPath}${suffix}`, { force: true });
+    } catch {
+      // 忽略无法清理的残留边车文件
+    }
+  }
+}

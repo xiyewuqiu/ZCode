@@ -8,6 +8,7 @@ import type { DynamicWorkflowMode } from "./dynamic-workflow-feature.js";
 import type { EmbeddedBrowserViewportPreference } from "./browser-use/command-metadata.js";
 import type { BrowserUseDefaultBrowser } from "./browser-use/backend.js";
 import type { AppToolSearchMode } from "./app-runtime-preferences.js";
+import type { ContextEmbeddingSettings, ContextRerankSettings } from "./context-engine.js";
 
 // ── Domain types ──
 
@@ -353,6 +354,10 @@ export interface AppSettings {
   providerFamilyDomain?: ProviderFamilyDomain;
   /** 提示词增强专用模型；null/undefined 表示跟随当前对话模型（见 docs/prompt-enhancer.md）。 */
   promptEnhancerModelSelection?: { providerId: string; modelId: string } | null;
+  /** 工作区量化语义检索（Ollama / OpenAI 兼容）非敏感连接配置；密钥存放在 ICredentialService。 */
+  contextEmbedding?: ContextEmbeddingSettings | null;
+  /** 工作区 Cross-Encoder 交叉精排（/v1/rerank）非敏感连接配置；密钥优先复用向量密钥或存放在 ICredentialService。 */
+  contextRerank?: ContextRerankSettings | null;
   /** 最近一次设置或清空 providerFamilyDomain 的时间。 */
   providerFamilyDomainUpdatedAt?: number;
   /** 新建或冷恢复 Session 是否为 Bash 注入 bfs/ugrep 增强；默认启用。 */

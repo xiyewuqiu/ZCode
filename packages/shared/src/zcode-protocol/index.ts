@@ -513,9 +513,20 @@ export const zcodeProtocolNotifications = {
   mcpResourceSamples: "process/mcpResourceSamples",
   toolExecResource: "process/toolExecResource",
   pluginOperationProgress: "plugins/operationProgress",
+  workspaceGenerateTextDelta: "workspace/generateTextDelta",
   processResourceSample: "process/resourceSample",
   processNetworkRequests: "process/networkRequests",
 } as const;
+
+export const zcodeWorkspaceGenerateTextDeltaNotificationSchema = z
+  .object({
+    operationId: nonEmptyString,
+    text: z.string(),
+  })
+  .strict();
+export type ZCodeWorkspaceGenerateTextDeltaNotification = z.infer<
+  typeof zcodeWorkspaceGenerateTextDeltaNotificationSchema
+>;
 
 export const zcodePluginStartupDegradedSchema = z.object({ reason: z.literal("timeout") }).strict();
 
@@ -2564,14 +2575,15 @@ export const zcodeWorkspaceHookTrustGrantResultSchema = z
 export type ZCodeWorkspaceHookTrustGrantResult = z.infer<
   typeof zcodeWorkspaceHookTrustGrantResultSchema
 >;
-const zcodeWorkspaceModelToolCallSchema = z
+export const zcodeWorkspaceModelToolCallSchema = z
   .object({
     id: nonEmptyString,
     name: nonEmptyString,
     input: z.unknown(),
   })
   .strict();
-const zcodeWorkspaceModelMessageSchema = z.discriminatedUnion("role", [
+export type ZCodeWorkspaceModelToolCall = z.infer<typeof zcodeWorkspaceModelToolCallSchema>;
+export const zcodeWorkspaceModelMessageSchema = z.discriminatedUnion("role", [
   z.object({ role: z.literal("system"), content: z.string() }).strict(),
   z.object({ role: z.literal("user"), content: z.string() }).strict(),
   z
@@ -2591,13 +2603,15 @@ const zcodeWorkspaceModelMessageSchema = z.discriminatedUnion("role", [
     })
     .strict(),
 ]);
-const zcodeWorkspaceModelToolSchema = z
+export type ZCodeWorkspaceModelMessage = z.infer<typeof zcodeWorkspaceModelMessageSchema>;
+export const zcodeWorkspaceModelToolSchema = z
   .object({
     name: nonEmptyString,
     description: z.string().optional(),
     inputSchema: z.record(z.string(), z.unknown()),
   })
   .strict();
+export type ZCodeWorkspaceModelTool = z.infer<typeof zcodeWorkspaceModelToolSchema>;
 
 export const zcodeWorkspaceGenerateTextParamsSchema = z
   .object({
@@ -2608,6 +2622,8 @@ export const zcodeWorkspaceGenerateTextParamsSchema = z
     tools: z.array(zcodeWorkspaceModelToolSchema).optional(),
     querySource: nonEmptyString,
     maxOutputTokens: z.number().int().positive().optional(),
+    maxRetries: z.number().int().min(0).max(10).optional(),
+    stream: z.boolean().optional(),
     operationId: nonEmptyString.optional(),
   })
   .strict()
@@ -2644,8 +2660,6 @@ export const zcodeWorkspaceGenerateTextResultSchema = z
 export type ZCodeWorkspaceGenerateTextParams = z.infer<
   typeof zcodeWorkspaceGenerateTextParamsSchema
 >;
-export type ZCodeWorkspaceModelMessage = z.infer<typeof zcodeWorkspaceModelMessageSchema>;
-export type ZCodeWorkspaceModelTool = z.infer<typeof zcodeWorkspaceModelToolSchema>;
 export type ZCodeWorkspaceGenerateTextResult = z.infer<
   typeof zcodeWorkspaceGenerateTextResultSchema
 >;
@@ -2820,6 +2834,54 @@ export const zcodeWorkspaceUpdateDynamicWorkflowPolicyResultSchema = z
   .strict();
 export type ZCodeWorkspaceUpdateDynamicWorkflowPolicyResult = z.infer<
   typeof zcodeWorkspaceUpdateDynamicWorkflowPolicyResultSchema
+>;
+
+export const zcodeWorkspaceContextEmbeddingConfigSchema = z
+  .object({
+    enabled: z.boolean(),
+    provider: z.enum(["ollama", "openai-compatible"]),
+    baseUrl: nonEmptyString,
+    model: nonEmptyString,
+    dimensions: z.number().int().min(32).max(16_384).optional(),
+    contextualSummaries: z.boolean().optional(),
+    apiKey: z.string().optional(),
+  })
+  .strict();
+
+export const zcodeWorkspaceContextRerankConfigSchema = z
+  .object({
+    enabled: z.boolean(),
+    baseUrl: nonEmptyString,
+    model: nonEmptyString,
+    topN: z.number().int().min(1).max(100).optional(),
+    useEmbeddingApiKey: z.boolean().optional(),
+    apiKey: z.string().optional(),
+  })
+  .strict();
+
+export const zcodeWorkspaceUpdateContextRetrievalConfigParamsSchema = z
+  .object({
+    workspace: zcodeWorkspaceRefSchema,
+    embedding: zcodeWorkspaceContextEmbeddingConfigSchema.nullable().optional(),
+    rerank: zcodeWorkspaceContextRerankConfigSchema.nullable().optional(),
+    httpProxy: z.string().optional(),
+    noProxy: z.string().optional(),
+    caCertPath: z.string().optional(),
+  })
+  .strict();
+export type ZCodeWorkspaceUpdateContextRetrievalConfigParams = z.infer<
+  typeof zcodeWorkspaceUpdateContextRetrievalConfigParamsSchema
+>;
+
+export const zcodeWorkspaceUpdateContextRetrievalConfigResultSchema = z
+  .object({
+    workspace: zcodeWorkspaceRefSchema,
+    vectorEnabled: z.boolean(),
+    rerankEnabled: z.boolean(),
+  })
+  .strict();
+export type ZCodeWorkspaceUpdateContextRetrievalConfigResult = z.infer<
+  typeof zcodeWorkspaceUpdateContextRetrievalConfigResultSchema
 >;
 
 export const zcodePermissionRequestParamsSchema = z
@@ -4475,6 +4537,8 @@ export const zcodeProtocolMethods = {
   workspaceUpdateOffPeakToolPolicy: "workspace/updateOffPeakToolPolicy",
   // 动态工作流灰度门禁：同 Off-Peak 的同步模式。
   workspaceUpdateDynamicWorkflowPolicy: "workspace/updateDynamicWorkflowPolicy",
+  // 工作区语义向量与 Rerank 精排运行时配置同步（Host -> CLI ContextEngine）。
+  workspaceUpdateContextRetrievalConfig: "workspace/updateContextRetrievalConfig",
   // LLM 执行面在 CLI，直连不可行；消费仅 services 内部
   // （commit message），待 v4 workspace 查询/命令面覆盖后移除。
   workspaceGenerateText: "workspace/generateText",

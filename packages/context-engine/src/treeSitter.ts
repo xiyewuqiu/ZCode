@@ -6,12 +6,18 @@ import { GRAMMAR_WASM_FILES } from "./languages.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
+const MAX_POOLED_PARSERS = 4;
+
+interface PooledParser {
+  parser: Parser;
+  language: ContextLanguage | null;
+}
+
 let initializePromise: Promise<void> | null = null;
 const grammarPromises = new Map<ContextLanguage, Promise<Language | null>>();
-
-let parser: Parser | null = null;
-let parserLanguage: ContextLanguage | null = null;
-let parseMutex: Promise<void> = Promise.resolve();
+const idleParsers: PooledParser[] = [];
+const waitingResolvers: Array<(entry: PooledParser) => void> = [];
+let totalAllocatedParsers = 0;
 
 function resolveExisting(specifier: string): string | null {
   try {
@@ -23,37 +29,23 @@ function resolveExisting(specifier: string): string | null {
 
 function resolveRuntimeWasm(): string | null {
   const direct = resolveExisting("web-tree-sitter/tree-sitter.wasm");
-  if (direct) {
-    return direct;
-  }
+  if (direct) return direct;
   const vscodeMain = resolveExisting("@vscode/tree-sitter-wasm");
-  if (vscodeMain) {
-    return join(dirname(vscodeMain), "tree-sitter.wasm");
-  }
+  if (vscodeMain) return join(dirname(vscodeMain), "tree-sitter.wasm");
   return null;
 }
 
 function resolveGrammarWasm(language: ContextLanguage): string | null {
   const fileName = GRAMMAR_WASM_FILES[language];
   const direct = resolveExisting(`@vscode/tree-sitter-wasm/wasm/${fileName}`);
-  if (direct) {
-    return direct;
-  }
+  if (direct) return direct;
   const vscodeMain = resolveExisting("@vscode/tree-sitter-wasm");
-  if (vscodeMain) {
-    return join(dirname(vscodeMain), fileName);
-  }
+  if (vscodeMain) return join(dirname(vscodeMain), fileName);
   return null;
 }
 
-/**
- * `Parser.init` 是模块级全局状态，只执行一次。
- * 失败时清空 promise，允许后续调用重试，而不是让引擎永久不可用。
- */
 function ensureTreeSitter(): Promise<void> {
-  if (initializePromise) {
-    return initializePromise;
-  }
+  if (initializePromise) return initializePromise;
   const promise = (async () => {
     const wasmPath = resolveRuntimeWasm();
     if (!wasmPath) {
@@ -68,22 +60,17 @@ function ensureTreeSitter(): Promise<void> {
   })();
   initializePromise = promise;
   promise.catch(() => {
-    if (initializePromise === promise) {
-      initializePromise = null;
-    }
+    if (initializePromise === promise) initializePromise = null;
   });
   return promise;
 }
 
-/**
- * 懒加载 grammar；加载失败缓存为 null，文件继续按文本索引，
- * 不让单个缺失/损坏的 wasm 中断整个 workspace。
- */
-function loadGrammar(language: ContextLanguage, logger: ContextEngineLogger): Promise<Language | null> {
+function loadGrammar(
+  language: ContextLanguage,
+  logger: ContextEngineLogger,
+): Promise<Language | null> {
   const cached = grammarPromises.get(language);
-  if (cached) {
-    return cached;
-  }
+  if (cached) return cached;
   const promise = (async (): Promise<Language | null> => {
     try {
       await ensureTreeSitter();
@@ -107,54 +94,59 @@ function loadGrammar(language: ContextLanguage, logger: ContextEngineLogger): Pr
   return promise;
 }
 
-function runExclusive<T>(task: () => Promise<T> | T): Promise<T> {
-  const run = parseMutex.then(task);
-  parseMutex = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+function acquireParser(): Promise<PooledParser> {
+  const idle = idleParsers.pop();
+  if (idle) return Promise.resolve(idle);
+  if (totalAllocatedParsers < MAX_POOLED_PARSERS) {
+    totalAllocatedParsers += 1;
+    return Promise.resolve({ parser: new Parser(), language: null });
+  }
+  return new Promise<PooledParser>((resolve) => {
+    waitingResolvers.push(resolve);
+  });
+}
+
+function releaseParser(entry: PooledParser): void {
+  const waiter = waitingResolvers.shift();
+  if (waiter) {
+    waiter(entry);
+    return;
+  }
+  idleParsers.push(entry);
 }
 
 /**
- * 串行执行解析与 AST 遍历：tree-sitter 的 Parser 实例有状态，
- * 并发解析同一实例会互相污染。读取/哈希仍可并发，只有 parse 段被串行化。
+ * 并发安全的 Tree-sitter 解析器池：共享已加载 WASM grammar，允许最多 4 路并发解析而互不污染。
  */
-export function withSyntaxTree<T>(
+export async function withSyntaxTree<T>(
   language: ContextLanguage,
   source: string,
   handler: (root: Node) => T,
   logger: ContextEngineLogger,
 ): Promise<T | null> {
-  return runExclusive(async (): Promise<T | null> => {
-    const grammar = await loadGrammar(language, logger);
-    if (!grammar) {
-      return null;
-    }
-    let activeParser = parser;
-    if (!activeParser) {
-      activeParser = new Parser();
-      parser = activeParser;
-    }
-    if (parserLanguage !== language) {
+  const grammar = await loadGrammar(language, logger);
+  if (!grammar) return null;
+
+  const slot = await acquireParser();
+  try {
+    if (slot.language !== language) {
       try {
-        activeParser.setLanguage(grammar);
+        slot.parser.setLanguage(grammar);
       } catch (error) {
         logger.warn(`context-engine: incompatible ${language} grammar; file indexed as text`, error);
-        // 标记该语言不可用，避免每个文件重复失败与刷日志。
         grammarPromises.set(language, Promise.resolve(null));
         return null;
       }
-      parserLanguage = language;
+      slot.language = language;
     }
-    const tree = activeParser.parse(source);
-    if (!tree) {
-      return null;
-    }
+    const tree = slot.parser.parse(source);
+    if (!tree) return null;
     try {
       return handler(tree.rootNode);
     } finally {
       tree.delete();
     }
-  });
+  } finally {
+    releaseParser(slot);
+  }
 }

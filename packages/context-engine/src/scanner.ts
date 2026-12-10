@@ -74,9 +74,15 @@ export async function scanWorkspace(options: ScanOptions): Promise<ScanResult> {
 
     entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0));
 
-    // 先列目录再按需读 .gitignore：避免为每个目录都触发一次 ENOENT 读。
+    // 先列目录再按需读 .gitignore / .zcodeignore：避免为每个目录都触发一次 ENOENT 读。
     if (entries.some((entry) => entry.name === ".gitignore" && entry.isFile())) {
-      await addNestedGitignore(gitignore, directory);
+      await addNestedIgnoreFile(gitignore, directory, ".gitignore");
+    }
+    if (
+      !directory.relativePath &&
+      entries.some((entry) => entry.name === ".zcodeignore" && entry.isFile())
+    ) {
+      await addNestedIgnoreFile(gitignore, directory, ".zcodeignore");
     }
 
     for (const entry of entries) {
@@ -144,11 +150,15 @@ function isIgnored(gitignore: IgnoreMatcher, relativePath: string, isDirectory: 
  * 嵌套 .gitignore 的规则按所在目录加前缀后合并到同一个 matcher：
  * git 语义要求子目录规则相对该目录解释，`ignore` 包本身不维护目录层级。
  */
-async function addNestedGitignore(gitignore: IgnoreMatcher, directory: DirectoryEntry): Promise<void> {
-  const gitignorePath = join(directory.absolutePath, ".gitignore");
+async function addNestedIgnoreFile(
+  gitignore: IgnoreMatcher,
+  directory: DirectoryEntry,
+  filename: ".gitignore" | ".zcodeignore",
+): Promise<void> {
+  const ignorePath = join(directory.absolutePath, filename);
   let content: string;
   try {
-    content = await readFile(gitignorePath, "utf8");
+    content = await readFile(ignorePath, "utf8");
   } catch {
     return;
   }

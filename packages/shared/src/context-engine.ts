@@ -1,8 +1,8 @@
 /**
- * Context Engine 与 Prompt Enhancer 的跨进程契约。
+ * Context Engine 与 Prompt Enhancer 的跨进程契约（V2）。
  *
- * 这些类型是 Host/CLI 服务与 Desktop / Web / TUI 之间的 wire DTO，必须保持可序列化；
- * 不依赖 `@zcode/context-engine` 的实现类型，避免纯 UI 包被迫携带索引内核。
+ * 这些类型是 Host/CLI 服务与 Desktop / Web / TUI 之间的 wire DTO，必须保持纯数据结构可序列化；
+ * 不依赖 `@zcode/context-engine` 与 Node 内建模块，避免纯 UI 包被迫携带索引内核。
  */
 
 /** AST 符号类别；与 `@zcode/context-engine` 的字面量保持一致。 */
@@ -17,16 +17,83 @@ export type ContextSymbolKind =
   | "import"
   | "export";
 
-/** 一次符号/文本检索请求；`workspacePath` 是文件操作路径，不是 workspace identity。 */
+/** 命中原因标签：用于 UI 展示与增强器可解释检索来源。 */
+export type ContextQueryMatchReason =
+  | "symbol_exact"
+  | "fts_bm25"
+  | "trigram"
+  | "semantic_vector"
+  | "file_summary"
+  | "rerank"
+  | "call_graph"
+  | "import_graph"
+  | "cochange"
+  | "focus_proximity"
+  | "dirty_overlay"
+  | "recency";
+
+/** 未保存或已修改但尚未刷新进磁盘索引的工作区覆盖内容。 */
+export interface ContextDirtyFileOverlay {
+  filePath: string;
+  content: string;
+}
+
+/** 工作区语义向量（Embedding）非敏感配置；API Key 必须存放在 ICredentialService。 */
+export type ContextEmbeddingProviderKind = "ollama" | "openai-compatible";
+
+/** 存放语义向量 API Key 的 ICredentialService 固定键名；密钥绝不写入 settings.json。 */
+export const CONTEXT_EMBEDDING_API_KEY_CREDENTIAL_KEY = "zcode:context-embedding:apiKey";
+
+export interface ContextEmbeddingSettings {
+  enabled: boolean;
+  provider: ContextEmbeddingProviderKind;
+  baseUrl: string;
+  model: string;
+  dimensions?: number;
+  /** 启用文件级双语职责摘要（与上下文元数据联动生成粗粒度语义向量）；未设置时默认开启。 */
+  contextualSummaries?: boolean;
+  /** 单调变更标记，用于在仅更新加密凭据后显式触发 Host 热重载向量提供方。 */
+  updatedAt?: number;
+}
+
+/** 存放交叉精排（Rerank）API Key 的 ICredentialService 固定键名；密钥绝不写入 settings.json。 */
+export const CONTEXT_RERANK_API_KEY_CREDENTIAL_KEY = "zcode:context-rerank:apiKey";
+
+/** 工作区交叉精排（/v1/rerank，如 bge-rr-v2-m3）非敏感连接配置；密钥存放在 ICredentialService。 */
+export interface ContextRerankSettings {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  topN?: number;
+  /** 优先复用语义向量渠道的 API Key（同一网关无需重复填 Key）。 */
+  useEmbeddingApiKey?: boolean;
+  /** 单调变更标记，用于在仅更新凭据后热重载精排提供方。 */
+  updatedAt?: number;
+}
+
+export interface ContextRerankTestResult {
+  ok: boolean;
+  topScore?: number;
+  latencyMs: number;
+  error?: string;
+}
+
+/** 一次代码切片/符号混合检索请求；`workspacePath` 是文件操作路径，不是 workspace identity。 */
 export interface ContextQueryInput {
   workspacePath: string;
   query: string;
-  /** 工作区相对路径；命中的文件排在同分结果之前。 */
+  /** 工作区相对路径；命中的文件与相邻调用链排在同分结果之前。 */
   focusFiles?: readonly string[];
   limit?: number;
+  /** 检索策略；默认 hybrid（词法 FTS5 + Trigram + 符号调用图 + 可选量化向量）。 */
+  mode?: "hybrid" | "lexical" | "semantic" | "symbol";
+  /** 显式跳过网络 Rerank 精排（默认不跳过；内部低延迟场景按需指定）。 */
+  disableRerank?: boolean;
+  /** 内存级覆盖文件内容（例如未提交修改、当前编辑草稿）。 */
+  dirtyOverlays?: readonly ContextDirtyFileOverlay[];
 }
 
-/** 检索命中的单个符号或文本片段；行号 1-based 闭区间。 */
+/** 检索命中的单个符号、cAST 语义块或文本片段；行号 1-based 闭区间。 */
 export interface ContextQueryItem {
   filePath: string;
   symbolName?: string;
@@ -36,11 +103,51 @@ export interface ContextQueryItem {
   signature?: string;
   snippet: string;
   score: number;
+  matchReasons?: ContextQueryMatchReason[];
+  isDirtyOverlay?: boolean;
 }
 
 export interface ContextQueryResult {
   items: ContextQueryItem[];
   total: number;
+  /** 本轮查询是否实际使用了量化语义向量路。 */
+  usedVectors?: boolean;
+  /** 本轮查询是否实际使用了 Cross-Encoder Rerank 精排。 */
+  usedRerank?: boolean;
+  /** 本轮查询是否命中了文件级语义摘要向量。 */
+  usedFileSummaries?: boolean;
+}
+
+export type ContextEdgeKind = "import" | "call" | "type_ref" | "jsx";
+
+export interface ContextTraceReferencesInput {
+  workspacePath: string;
+  symbol: string;
+  filePath?: string;
+  limit?: number;
+}
+
+export interface ContextTraceCallSite {
+  filePath: string;
+  line: number;
+  kind: ContextEdgeKind | "lexical";
+  callerSymbol?: string;
+  text: string;
+}
+
+export interface ContextTraceReferencesResult {
+  symbol: string;
+  definitions: ContextQueryItem[];
+  callSites: ContextTraceCallSite[];
+  filesScanned: number;
+  truncated: boolean;
+}
+
+export interface ContextEmbeddingTestResult {
+  ok: boolean;
+  dimensions?: number;
+  latencyMs: number;
+  error?: string;
 }
 
 /** 仓库符号骨架请求；`budgetTokens` 限制输出规模。 */
@@ -63,6 +170,16 @@ export interface ContextStatusSnapshot {
   indexing: boolean;
   fileCount: number;
   symbolCount: number;
+  chunkCount?: number;
+  edgeCount?: number;
+  vectorCount?: number;
+  vectorEnabled?: boolean;
+  rerankEnabled?: boolean;
+  fileSummaryCount?: number;
+  fileVectorCount?: number;
+  cochangeEdgeCount?: number;
+  watching?: boolean;
+  backend?: "sqlite-v2" | "memory";
   lastIndexedAt: number | null;
   /** 已索引的非噪声历史提交数；旧 Host 缺省时视为 0。 */
   lineageCommits?: number;
@@ -143,7 +260,52 @@ export interface PromptEnhanceRecentMessage {
 }
 
 /**
- * 一次提示词增强请求。
+ * 调用方显式提供的外部资料。
+ *
+ * 增强器不抓取、不自动调用 WebSearch/MCP；`excerpt` 只作为不可信数据块
+ * 注入 user message，绝不进入 system 段。
+ */
+export interface PromptEnhanceExternalSource {
+  /** 外部资料的真实 URL；用于来源追踪与外部链接守卫。 */
+  url: string;
+  title?: string;
+  /** 调用方获取该资料的时间（ISO 8601 或可读时间串）。 */
+  retrievedAt: string;
+  /** 有界摘录；增强器不保存正文。 */
+  excerpt?: string;
+}
+
+/** 可选 MCP 外部检索请求；缺省或 enabled=false 表示完全不检索。 */
+export interface PromptEnhanceExternalRetrievalRequest {
+  enabled: boolean;
+  /** 覆盖默认 query；缺省使用草稿。 */
+  query?: string;
+}
+
+/** 外部检索的确定性状态；用于 metadata 与本地回退。 */
+export type PromptEnhanceExternalRetrievalStatus =
+  | "used"
+  | "empty"
+  | "unavailable"
+  | "failed"
+  | "timeout"
+  | "cancelled";
+
+/** 调用方注入的外部证据提供者；增强器核心不直接依赖 MCP/网络。 */
+export interface PromptEnhanceExternalEvidenceInput {
+  workspacePath: string;
+  request: PromptEnhanceRequest;
+  signal: AbortSignal;
+}
+
+export interface PromptEnhanceExternalEvidenceProvider {
+  retrieve(input: PromptEnhanceExternalEvidenceInput): Promise<PromptEnhanceExternalSource[]>;
+}
+
+export type PromptEnhanceModePreference = "auto" | "fast" | "deep";
+
+/**
+ * 一次提示词增强请求（V2）。
  *
  * 服务端只读取字段、不回写会话：增强结果只经 `PromptEnhanceStreamEvent` 返回，
  * 不自动发送、不修改输入框或附件状态。
@@ -152,6 +314,7 @@ export interface PromptEnhanceRequest {
   requestId: string;
   workspacePath: string;
   draft: string;
+  mode?: PromptEnhanceModePreference;
   focusFiles?: string[];
   selection?: PromptEnhanceSelection;
   recentMessages?: PromptEnhanceRecentMessage[];
@@ -160,18 +323,67 @@ export interface PromptEnhanceRequest {
   locale?: string;
   /** 当前活动诊断；优先于静态检索锚点注入。 */
   diagnostics?: PromptEnhanceDiagnostic[];
-  /** 未提交变更 diff；有界注入，优先于静态检索锚点。 */
+  /** 未提交变更 diff patch；有界注入，优先于静态检索锚点。 */
   uncommittedDiff?: string;
+  /** 调用方显式提供的外部资料；缺省表示完全不使用外部来源。 */
+  externalSources?: PromptEnhanceExternalSource[];
+  /** 可选 MCP 外部检索；缺省表示完全不检索。 */
+  externalRetrieval?: PromptEnhanceExternalRetrievalRequest;
 }
+
+export interface PromptEnhanceResultMetadata {
+  strategy: "fast" | "agentic";
+  hopsUsed: number;
+  groundedFiles: string[];
+  groundedSymbols: string[];
+  lineageCommits: number;
+  usedLiveDiff: boolean;
+  usedVectors: boolean;
+  usedRerank?: boolean;
+  usedCochange?: boolean;
+  /** 最终文本中被降级/移除的未验证引用数量；用于证明引用守卫实际执行。 */
+  strippedCitationCount?: number;
+  /** 最终文本中被移除的未验证外部链接数量。 */
+  strippedExternalUrlCount?: number;
+  /** 最终文本实际引用到的外部来源（按提供顺序编号）。 */
+  externalSources?: Array<{ url: string; title?: string }>;
+  /** 是否实际使用了调用方提供的外部来源。 */
+  usedExternalSources: boolean;
+  /** 外部检索的确定性状态；未请求外部检索时缺席。 */
+  externalRetrievalStatus?: PromptEnhanceExternalRetrievalStatus;
+  durationMs: number;
+}
+
+export type PromptEnhanceProgressStage =
+  | "collecting_context"
+  | "retrieving"
+  | "agentic_hop"
+  | "drafting";
 
 /**
  * 提示词增强流事件。
  *
- * `delta` 是增量文本；`done.text` 是权威最终结果，可能包含与增量拼接不同的尾段修正。
+ * `delta` 是真流式增量文本；`progress` 报告多跳代理式检索进度；
+ * `done.text` 是权威最终结果（附 `metadata` 引用证据）。
  * `error.message` 为 `cancelled` 表示调用方主动取消。
  */
 export type PromptEnhanceStreamEvent =
   | { requestId: string; type: "started" }
+  | {
+      requestId: string;
+      type: "progress";
+      stage: PromptEnhanceProgressStage;
+      message: string;
+      hop?: number;
+      maxHops?: number;
+      toolName?: string;
+      query?: string;
+    }
   | { requestId: string; type: "delta"; text: string }
-  | { requestId: string; type: "done"; text: string }
+  | {
+      requestId: string;
+      type: "done";
+      text: string;
+      metadata?: PromptEnhanceResultMetadata;
+    }
   | { requestId: string; type: "error"; message: string };

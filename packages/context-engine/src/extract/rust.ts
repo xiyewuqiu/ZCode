@@ -2,9 +2,9 @@ import type { Node } from "web-tree-sitter";
 import {
   MAX_IMPORTS_PER_FILE,
   SymbolCollector,
-  cleanSignature,
   declarationSignature,
   endLineOf,
+  findLeadingDocStartLine,
   memberSignature,
   readName,
   signatureSlice,
@@ -41,11 +41,13 @@ export function extractRust(root: Node, source: string): ExtractResult {
     }
     const nameNode = node.childForFieldName("name");
     const isMember = container !== null;
+    const docStartLine = findLeadingDocStartLine(node);
     collector.add({
       name,
       kind: isMember ? "method" : "function",
       startLine: startLineOf(node),
       endLine: endLineOf(node),
+      ...(docStartLine ? { docStartLine } : {}),
       signature:
         isMember && nameNode
           ? memberSignature(source, node, nameNode)
@@ -199,7 +201,7 @@ export function extractRust(root: Node, source: string): ExtractResult {
     }
   }
 
-  return { symbols: collector.symbols, imports };
+  return { symbols: collector.symbols, imports, references: [] };
 }
 
 function hasVisibilityModifier(node: Node): boolean {

@@ -1,4 +1,5 @@
-import type { IndexedFile } from "./indexData.js";
+import type { ContextEdge, ContextSymbol } from "./contract.js";
+import type { ExtractedReferenceDraft } from "./extract/shared.js";
 import {
   basenamePosix,
   dirnamePosix,
@@ -7,12 +8,14 @@ import {
   normalizePosix,
 } from "./paths.js";
 import { normalizeIdentifier } from "./tokenizer.js";
+import type { WorkspaceConfigResolver } from "./workspaceConfigResolver.js";
 
 /**
- * 模块说明符解析与文件级 import 图。
+ * 模块说明符解析与全工作区引用图构建（V2）。
  *
- * 索引构建时一次性解析 import 边，查询/RepoMap 复用同一份结果，
- * 避免每次查询重复解析说明符，也让 1-hop 扩展只需查表。
+ * - 优先走 `WorkspaceConfigResolver`（解析 tsconfig `baseUrl`/`paths` 与 package.json `imports`/`exports`）；
+ * - 再退回相对路径、TS/JS NodeNext `.js -> .ts` 重写、Go/Python/Rust 语言规则与 Monorepo 约定；
+ * - 同步将 AST 提取的调用/类型/JSX 引用解析到目标文件（基于本文件 imports 或唯一导出符号表）。
  */
 
 const MODULE_EXTENSIONS = [
@@ -30,7 +33,6 @@ const MODULE_EXTENSIONS = [
   ".rs",
 ] as const;
 
-/** NodeNext 风格：源码里 `./foo.js` 实际指向 `foo.ts`。 */
 const TS_JS_REWRITES: Readonly<Record<string, readonly string[]>> = {
   ".js": [".ts", ".tsx", ".d.ts"],
   ".jsx": [".tsx", ".ts"],
@@ -38,25 +40,27 @@ const TS_JS_REWRITES: Readonly<Record<string, readonly string[]>> = {
   ".cjs": [".cts"],
 };
 
-/** import 边总量上限；防止超大 monorepo 的 barrel import 把内存撑爆。 */
-const MAX_IMPORT_EDGES = 200_000;
+const MAX_IMPORT_EDGES = 300_000;
+
+export interface ImportFileEntry {
+  path: string;
+  imports: readonly string[];
+}
 
 export interface ImportGraph {
-  /** 文件 -> 它直接 import 的 workspace 文件。 */
   targetsByFile: ReadonlyMap<string, readonly string[]>;
-  /** 文件 -> 直接 import 它的 workspace 文件（反向边）。 */
   importersByFile: ReadonlyMap<string, readonly string[]>;
 }
 
-function buildDirectoryIndex(files: readonly IndexedFile[]): Map<string, string[]> {
+function buildDirectoryIndex(paths: Iterable<string>): Map<string, string[]> {
   const dirIndex = new Map<string, string[]>();
-  for (const file of files) {
-    const directory = dirnamePosix(file.path);
+  for (const filePath of paths) {
+    const directory = dirnamePosix(filePath);
     const bucket = dirIndex.get(directory);
     if (bucket) {
-      bucket.push(file.path);
+      bucket.push(filePath);
     } else {
-      dirIndex.set(directory, [file.path]);
+      dirIndex.set(directory, [filePath]);
     }
   }
   for (const bucket of dirIndex.values()) {
@@ -66,31 +70,30 @@ function buildDirectoryIndex(files: readonly IndexedFile[]): Map<string, string[
 }
 
 export function buildImportGraph(
-  files: readonly IndexedFile[],
-  byPath: ReadonlyMap<string, IndexedFile>,
+  files: readonly ImportFileEntry[],
+  knownPaths: ReadonlySet<string>,
   goModulePath: string | null,
+  configResolver?: WorkspaceConfigResolver | null,
 ): ImportGraph {
-  const dirIndex = buildDirectoryIndex(files);
+  const dirIndex = buildDirectoryIndex(knownPaths);
   const targetsByFile = new Map<string, string[]>();
   const importersByFile = new Map<string, string[]>();
+  const hasFile = (p: string) => knownPaths.has(p);
   let edgeCount = 0;
 
   outer: for (const file of files) {
     const targets = new Set<string>();
     for (const specifier of file.imports) {
-      if (edgeCount >= MAX_IMPORT_EDGES) {
-        break outer;
-      }
+      if (edgeCount >= MAX_IMPORT_EDGES) break outer;
       const resolved = resolveImportSpecifier(
         file.path,
         specifier,
-        byPath,
+        hasFile,
         dirIndex,
         goModulePath,
+        configResolver,
       );
-      if (!resolved || resolved === file.path || targets.has(resolved)) {
-        continue;
-      }
+      if (!resolved || resolved === file.path || targets.has(resolved)) continue;
       targets.add(resolved);
       edgeCount += 1;
       appendToBucket(importersByFile, resolved, file.path);
@@ -112,37 +115,33 @@ function appendToBucket(bucketMap: Map<string, string[]>, key: string, value: st
   }
 }
 
-function resolveImportSpecifier(
+export function resolveImportSpecifier(
   fromFile: string,
   rawSpecifier: string,
-  files: ReadonlyMap<string, IndexedFile>,
+  hasFile: (path: string) => boolean,
   dirIndex: ReadonlyMap<string, readonly string[]>,
   goModulePath: string | null,
+  configResolver?: WorkspaceConfigResolver | null,
 ): string | null {
   let specifier = rawSpecifier.trim();
-  if (!specifier) {
-    return null;
-  }
+  if (!specifier) return null;
   const queryStart = specifier.search(/[?#]/u);
-  if (queryStart >= 0) {
+  if (queryStart > 0) {
+    // 保留 `#` 开头（package.json `#src/*`），只剥除路径后缀 `?raw` / `#hash`。
     specifier = specifier.slice(0, queryStart);
   }
-  if (!specifier) {
-    return null;
-  }
+  if (!specifier) return null;
 
   if (specifier.startsWith(".")) {
     if (fromFile.endsWith(".py")) {
-      return resolvePythonImport(fromFile, specifier, files);
+      return resolvePythonImport(fromFile, specifier, hasFile);
     }
-    return resolvePathLike(fromFile, specifier, files);
+    return resolvePathLike(fromFile, specifier, hasFile);
   }
 
   if (fromFile.endsWith(".rs")) {
-    const rust = resolveRustImport(fromFile, specifier, files);
-    if (rust) {
-      return rust;
-    }
+    const rust = resolveRustImport(fromFile, specifier, hasFile);
+    if (rust) return rust;
   }
 
   if (fromFile.endsWith(".go") && goModulePath) {
@@ -155,47 +154,136 @@ function resolveImportSpecifier(
   }
 
   if (fromFile.endsWith(".py")) {
-    const pythonAbsolute = resolvePythonAbsolute(specifier, files);
-    if (pythonAbsolute) {
-      return pythonAbsolute;
-    }
+    const pythonAbsolute = resolvePythonAbsolute(specifier, hasFile);
+    if (pythonAbsolute) return pythonAbsolute;
   }
 
-  // 包内 `#src/*` 风格别名：以最近的 `src` 根为基准解析。
+  if (configResolver) {
+    const configured = configResolver.resolveSpecifier(fromFile, specifier, hasFile, (base, hf) =>
+      resolvePathLike("", base, hf),
+    );
+    if (configured) return configured;
+  }
+
   if (specifier.startsWith("#")) {
     const sourceRoot = workspaceSourceRoot(fromFile);
     if (sourceRoot) {
       const subPath = specifier.replace(/^#/u, "").replace(/^src\//u, "");
-      const resolved = resolvePathLike("", `${sourceRoot}/${subPath}`, files);
-      if (resolved) {
-        return resolved;
-      }
+      const resolved = resolvePathLike("", `${sourceRoot}/${subPath}`, hasFile);
+      if (resolved) return resolved;
     }
     return null;
   }
 
-  const rootRelative = resolvePathLike("", specifier, files);
-  if (rootRelative) {
-    return rootRelative;
+  const rootRelative = resolvePathLike("", specifier, hasFile);
+  if (rootRelative) return rootRelative;
+
+  return resolvePackageSpecifier(specifier, hasFile, dirIndex);
+}
+
+export interface FileReferenceInput {
+  filePath: string;
+  imports: readonly string[];
+  references: readonly ExtractedReferenceDraft[];
+}
+
+/**
+ * 把文件名与 AST 符号引用解析为统一的有向图边：
+ * - import 边：`targetFile` 为被导入文件；
+ * - call / type_ref / jsx 边：优先绑定到本文件直接 import 目标里声明了该符号的文件，
+ *   否则匹配本文件内部声明或工作区内唯一导出的同名符号，避免把无关重名方法混成误报。
+ */
+export function resolveAllWorkspaceEdges(input: {
+  files: readonly FileReferenceInput[];
+  symbolsByFile: ReadonlyMap<string, readonly ContextSymbol[]>;
+  knownPaths: ReadonlySet<string>;
+  goModulePath: string | null;
+  configResolver?: WorkspaceConfigResolver | null;
+}): { importGraph: ImportGraph; edges: ContextEdge[] } {
+  const importGraph = buildImportGraph(
+    input.files.map((f) => ({ path: f.filePath, imports: f.imports })),
+    input.knownPaths,
+    input.goModulePath,
+    input.configResolver,
+  );
+
+  const exportedFilesBySymbol = new Map<string, Set<string>>();
+  for (const [filePath, symbols] of input.symbolsByFile) {
+    for (const sym of symbols) {
+      if (!sym.exported) continue;
+      let set = exportedFilesBySymbol.get(sym.name);
+      if (!set) {
+        set = new Set<string>();
+        exportedFilesBySymbol.set(sym.name, set);
+      }
+      set.add(filePath);
+    }
   }
 
-  return resolvePackageSpecifier(specifier, files, dirIndex);
+  const edges: ContextEdge[] = [];
+  for (const [sourceFile, targets] of importGraph.targetsByFile) {
+    for (const targetFile of targets) {
+      edges.push({
+        sourceFile,
+        targetFile,
+        targetSymbol: basenamePosix(targetFile),
+        kind: "import",
+        line: 1,
+      });
+    }
+  }
+
+  for (const file of input.files) {
+    const importedTargets = importGraph.targetsByFile.get(file.filePath) ?? [];
+    const localSymbols = input.symbolsByFile.get(file.filePath) ?? [];
+
+    for (const ref of file.references) {
+      let targetFile: string | undefined;
+
+      // 1. 优先查本文件显式 import 链中定义了 targetSymbol 的目标文件
+      for (const impTarget of importedTargets) {
+        const syms = input.symbolsByFile.get(impTarget);
+        if (syms?.some((s) => s.name === ref.targetSymbol)) {
+          targetFile = impTarget;
+          break;
+        }
+      }
+      // 2. 若未在直接 import 中命中，则看是否指向本文件内另一声明
+      if (!targetFile && localSymbols.some((s) => s.name === ref.targetSymbol)) {
+        targetFile = file.filePath;
+      }
+      // 3. 若全局仅 1~2 处导出同名符号且与当前语言族相同，也可建立跨层参考边
+      if (!targetFile) {
+        const candidates = exportedFilesBySymbol.get(ref.targetSymbol);
+        if (candidates && candidates.size === 1) {
+          targetFile = candidates.values().next().value;
+        }
+      }
+
+      edges.push({
+        sourceFile: file.filePath,
+        ...(ref.sourceSymbol ? { sourceSymbol: ref.sourceSymbol } : {}),
+        ...(targetFile ? { targetFile } : {}),
+        targetSymbol: ref.targetSymbol,
+        kind: ref.kind,
+        line: ref.line,
+      });
+    }
+  }
+
+  return { importGraph, edges };
 }
 
 function resolvePathLike(
   fromFile: string,
   specifier: string,
-  files: ReadonlyMap<string, IndexedFile>,
+  hasFile: (path: string) => boolean,
 ): string | null {
   const base = specifier.startsWith("/")
     ? normalizePosix(specifier.slice(1))
     : normalizePosix(joinPosix(dirnamePosix(fromFile), specifier));
-  if (!base || base.startsWith("..")) {
-    return null;
-  }
-  if (files.has(base)) {
-    return base;
-  }
+  if (!base || base.startsWith("..")) return null;
+  if (hasFile(base)) return base;
 
   const extension = extensionPosix(base);
   const rewrites = extension ? TS_JS_REWRITES[extension] : undefined;
@@ -203,23 +291,17 @@ function resolvePathLike(
     const stem = base.slice(0, base.length - extension.length);
     for (const replacement of rewrites) {
       const candidate = `${stem}${replacement}`;
-      if (files.has(candidate)) {
-        return candidate;
-      }
+      if (hasFile(candidate)) return candidate;
     }
   }
 
   for (const candidateExtension of MODULE_EXTENSIONS) {
     const candidate = `${base}${candidateExtension}`;
-    if (files.has(candidate)) {
-      return candidate;
-    }
+    if (hasFile(candidate)) return candidate;
   }
   for (const candidateExtension of MODULE_EXTENSIONS) {
     const candidate = `${base}/index${candidateExtension}`;
-    if (files.has(candidate)) {
-      return candidate;
-    }
+    if (hasFile(candidate)) return candidate;
   }
   return null;
 }
@@ -227,12 +309,10 @@ function resolvePathLike(
 function resolvePythonImport(
   fromFile: string,
   specifier: string,
-  files: ReadonlyMap<string, IndexedFile>,
+  hasFile: (path: string) => boolean,
 ): string | null {
   const match = /^(\.+)([\s\S]*)$/u.exec(specifier);
-  if (!match) {
-    return null;
-  }
+  if (!match) return null;
   const dots = match[1]?.length ?? 0;
   const rest = (match[2] ?? "").replace(/^\./u, "").replace(/\./gu, "/");
   let base = dirnamePosix(fromFile);
@@ -241,71 +321,58 @@ function resolvePythonImport(
   }
   if (!rest) {
     const initFile = joinPosix(base, "__init__.py");
-    return files.has(initFile) ? initFile : null;
+    return hasFile(initFile) ? initFile : null;
   }
   const modulePath = normalizePosix(joinPosix(base, rest));
-  return firstExisting(
-    files,
-    [`${modulePath}.py`, `${modulePath}.pyi`, joinPosix(modulePath, "__init__.py")],
-  );
+  return firstExisting(hasFile, [
+    `${modulePath}.py`,
+    `${modulePath}.pyi`,
+    joinPosix(modulePath, "__init__.py"),
+  ]);
 }
 
-function resolvePythonAbsolute(
-  specifier: string,
-  files: ReadonlyMap<string, IndexedFile>,
-): string | null {
+function resolvePythonAbsolute(specifier: string, hasFile: (path: string) => boolean): string | null {
   const modulePath = normalizePosix(specifier.replace(/\./gu, "/"));
-  if (!modulePath) {
-    return null;
-  }
-  return firstExisting(
-    files,
-    [`${modulePath}.py`, `${modulePath}.pyi`, joinPosix(modulePath, "__init__.py")],
-  );
+  if (!modulePath) return null;
+  return firstExisting(hasFile, [
+    `${modulePath}.py`,
+    `${modulePath}.pyi`,
+    joinPosix(modulePath, "__init__.py"),
+  ]);
 }
 
 function resolveRustImport(
   fromFile: string,
   specifier: string,
-  files: ReadonlyMap<string, IndexedFile>,
+  hasFile: (path: string) => boolean,
 ): string | null {
   const moduleDeclaration = specifier.startsWith("mod::") ? specifier.slice("mod::".length) : null;
   const segments = moduleDeclaration
     ? []
     : specifier.replace(/^::/u, "").split("::").filter(Boolean);
-  if (!moduleDeclaration && segments.length === 0) {
-    return null;
-  }
+  if (!moduleDeclaration && segments.length === 0) return null;
 
   const findModule = (root: string, parts: readonly string[]): string | null => {
     for (let length = parts.length; length > 0; length -= 1) {
       const candidateBase = normalizePosix(joinPosix(root, parts.slice(0, length).join("/")));
-      if (!candidateBase || candidateBase.startsWith("..")) {
-        continue;
-      }
-      const found = firstExisting(files, [
+      if (!candidateBase || candidateBase.startsWith("..")) continue;
+      const found = firstExisting(hasFile, [
         `${candidateBase}.rs`,
         joinPosix(candidateBase, "mod.rs"),
       ]);
-      if (found) {
-        return found;
-      }
+      if (found) return found;
     }
     return null;
   };
 
-  if (moduleDeclaration) {
-    return findModule(rustModuleDir(fromFile), [moduleDeclaration]);
-  }
+  if (moduleDeclaration) return findModule(rustModuleDir(fromFile), [moduleDeclaration]);
 
   const first = segments[0];
   if (first === "crate") {
     const root = rustCrateRoot(fromFile);
     return root ? findModule(root, segments.slice(1)) : null;
   }
-  if (first === "self") {
-    return findModule(rustModuleDir(fromFile), segments.slice(1));
-  }
+  if (first === "self") return findModule(rustModuleDir(fromFile), segments.slice(1));
   if (first === "super") {
     let base = rustModuleDir(fromFile);
     let index = 0;
@@ -316,21 +383,19 @@ function resolveRustImport(
     return findModule(base, segments.slice(index));
   }
 
-  const local = findModule(rustModuleDir(fromFile), segments);
-  if (local) {
-    return local;
-  }
-  const crateRoot = rustCrateRoot(fromFile);
-  return crateRoot ? findModule(crateRoot, segments) : null;
+  return (
+    findModule(rustModuleDir(fromFile), segments) ??
+    (() => {
+      const crateRoot = rustCrateRoot(fromFile);
+      return crateRoot ? findModule(crateRoot, segments) : null;
+    })()
+  );
 }
 
-/** Rust 模块目录：非 mod/lib/main 文件把子模块放在同名目录下。 */
 function rustModuleDir(fromFile: string): string {
   const fileName = basenamePosix(fromFile);
   const directory = dirnamePosix(fromFile);
-  if (fileName === "mod.rs" || fileName === "lib.rs" || fileName === "main.rs") {
-    return directory;
-  }
+  if (fileName === "mod.rs" || fileName === "lib.rs" || fileName === "main.rs") return directory;
   const extension = extensionPosix(fileName);
   const stem = extension ? fileName.slice(0, fileName.length - extension.length) : fileName;
   return normalizePosix(joinPosix(directory, stem));
@@ -338,76 +403,50 @@ function rustModuleDir(fromFile: string): string {
 
 function rustCrateRoot(fromFile: string): string | null {
   const marker = fromFile.indexOf("/src/");
-  if (marker >= 0) {
-    return fromFile.slice(0, marker + 4);
-  }
-  if (fromFile.startsWith("src/")) {
-    return "src";
-  }
+  if (marker >= 0) return fromFile.slice(0, marker + 4);
+  if (fromFile.startsWith("src/")) return "src";
   return null;
 }
 
-/** 最近的 `src` 根，用于解析包内 `#src/*` / `#internal` 别名。 */
 function workspaceSourceRoot(fromFile: string): string | null {
   const marker = fromFile.indexOf("/src/");
-  if (marker >= 0) {
-    return fromFile.slice(0, marker + 4);
-  }
-  if (fromFile.startsWith("src/")) {
-    return "src";
-  }
+  if (marker >= 0) return fromFile.slice(0, marker + 4);
+  if (fromFile.startsWith("src/")) return "src";
   return null;
 }
 
 function resolvePackageSpecifier(
   specifier: string,
-  files: ReadonlyMap<string, IndexedFile>,
+  hasFile: (path: string) => boolean,
   dirIndex: ReadonlyMap<string, readonly string[]>,
 ): string | null {
-  if (specifier.startsWith("#") || specifier.startsWith("/")) {
-    return null;
-  }
   const parts = specifier.split("/").filter(Boolean);
-  const first = parts[0];
-  if (!first) {
-    return null;
-  }
-  const scoped = first.startsWith("@");
-  const packageName = scoped ? parts[1] : first;
-  if (!packageName) {
-    return null;
-  }
-  const subParts = scoped ? parts.slice(2) : parts.slice(1);
+  if (parts.length === 0) return null;
+  const packageName = parts[0]?.startsWith("@") ? parts[1] : parts[0];
+  if (!packageName) return null;
+  const subParts = parts[0]?.startsWith("@") ? parts.slice(2) : parts.slice(1);
   const bases = [
     `packages/${packageName}/src`,
     `packages/${packageName}`,
     `apps/${packageName}/src`,
+    `apps/zcode-cli/packages/${packageName}/src`,
   ];
 
   for (const base of bases) {
     if (subParts.length > 0) {
       const subPath = subParts.join("/");
-      const direct = resolvePathLike("", `${base}/${subPath}`, files);
-      if (direct) {
-        return direct;
-      }
-      // 子路径可能是一个目录（例如 @zcode/shared/zcode-protocol-v4）。
+      const direct = resolvePathLike("", `${base}/${subPath}`, hasFile);
+      if (direct) return direct;
       const inDirectory = dirIndex.get(normalizePosix(`${base}/${subPath}`));
-      if (inDirectory && inDirectory.length > 0) {
-        return inDirectory[0] ?? null;
-      }
+      if (inDirectory && inDirectory.length > 0) return inDirectory[0] ?? null;
       const lastName = subParts[subParts.length - 1];
       if (lastName) {
         const loose = findLooseFile(base, lastName, dirIndex);
-        if (loose) {
-          return loose;
-        }
+        if (loose) return loose;
       }
     }
-    const index = resolvePathLike("", `${base}/index`, files);
-    if (index) {
-      return index;
-    }
+    const index = resolvePathLike("", `${base}/index`, hasFile);
+    if (index) return index;
   }
   return null;
 }
@@ -418,28 +457,19 @@ function findLooseFile(
   dirIndex: ReadonlyMap<string, readonly string[]>,
 ): string | null {
   const target = normalizeIdentifier(name);
-  if (!target) {
-    return null;
-  }
+  if (!target) return null;
   for (const filePath of dirIndex.get(directory) ?? []) {
     const base = basenamePosix(filePath);
     const extension = extensionPosix(base);
     const stem = extension ? base.slice(0, base.length - extension.length) : base;
-    if (normalizeIdentifier(stem) === target) {
-      return filePath;
-    }
+    if (normalizeIdentifier(stem) === target) return filePath;
   }
   return null;
 }
 
-function firstExisting(
-  files: ReadonlyMap<string, IndexedFile>,
-  candidates: readonly string[],
-): string | null {
+function firstExisting(hasFile: (path: string) => boolean, candidates: readonly string[]): string | null {
   for (const candidate of candidates) {
-    if (files.has(candidate)) {
-      return candidate;
-    }
+    if (hasFile(candidate)) return candidate;
   }
   return null;
 }

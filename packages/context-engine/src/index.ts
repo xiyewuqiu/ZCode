@@ -3,13 +3,18 @@ import { ContextIndexer } from "./indexer.js";
 
 export * from "./contract.js";
 export { ContextIndexer } from "./indexer.js";
-export { CONTEXT_INDEX_CACHE_FILE, CONTEXT_INDEX_CACHE_VERSION } from "./cache.js";
-export { LINEAGE_CACHE_FILE, LINEAGE_CACHE_VERSION } from "./lineage/cache.js";
+export { CONTEXT_SQLITE_FILE, CONTEXT_SQLITE_SCHEMA_VERSION } from "./sqliteStore.js";
+export {
+  createHttpEmbeddingProvider,
+  testEmbeddingProviderConnection,
+  type HttpProviderNetworkOptions,
+} from "./embeddingClient.js";
+export { createHttpRerankProvider, testRerankProviderConnection } from "./rerankClient.js";
+export * from "./promptEnhancerCore.js";
 
 /**
- * 创建独立的 Context Engine 实例。
- * 每个实例可服务多个 workspace（按 workspacePath 隔离内存索引），
- * cacheDir 由调用方按 workspace 隔离。
+ * 创建独立的 Context Engine V2 实例。
+ * 每个实例按 workspacePath 管理独立的 SQLite WAL 存储与增量更新状态。
  */
 export function createContextEngine(options: ContextEngineOptions = {}): ContextEngine {
   return new ContextIndexer(options);

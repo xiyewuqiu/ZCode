@@ -6,6 +6,7 @@ import {
   collapseWhitespace,
   declarationSignature,
   endLineOf,
+  findLeadingDocStartLine,
   memberSignature,
   readName,
   startLineOf,
@@ -85,11 +86,13 @@ export function extractTypescript(root: Node, source: string): ExtractResult {
     if (!name) {
       return;
     }
+    const docStartLine = findLeadingDocStartLine(node);
     collector.add({
       name,
       kind: "class",
       startLine: startLineOf(node),
       endLine: endLineOf(node),
+      ...(docStartLine ? { docStartLine } : {}),
       signature: declarationSignature(source, node),
       exported,
     });
@@ -110,11 +113,13 @@ export function extractTypescript(root: Node, source: string): ExtractResult {
       const rawName = nameNode?.text.trim() ?? "";
       const header = source.slice(member.startIndex, nameNode ? nameNode.startIndex : member.startIndex);
       const nonPublic = rawName.startsWith("#") || /(^|\s)(private|protected)(\s|$)/u.test(header);
+      const docStartLine = findLeadingDocStartLine(member);
       collector.add({
         name: memberName,
         kind: "method",
         startLine: startLineOf(member),
         endLine: endLineOf(member),
+        ...(docStartLine ? { docStartLine } : {}),
         signature: nameNode ? memberSignature(source, member, nameNode) : declarationSignature(source, member),
         exported: exported && !nonPublic,
         containerName: name,
@@ -151,11 +156,13 @@ export function extractTypescript(root: Node, source: string): ExtractResult {
         (valueNode.type === "arrow_function" ||
           valueNode.type === "function_expression" ||
           valueNode.type === "generator_function");
+      const varDoc = findLeadingDocStartLine(node);
       collector.add({
         name,
         kind: valueSuggestsFunction ? "function" : "variable",
         startLine: startLineOf(declarator),
         endLine: endLineOf(declarator),
+        ...(varDoc ? { docStartLine: varDoc } : {}),
         signature,
         exported,
       });
@@ -175,11 +182,13 @@ export function extractTypescript(root: Node, source: string): ExtractResult {
         if (!name) {
           return;
         }
+        const docStartLine = findLeadingDocStartLine(node);
         collector.add({
           name,
           kind: "function",
           startLine: startLineOf(node),
           endLine: endLineOf(node),
+          ...(docStartLine ? { docStartLine } : {}),
           signature: declarationSignature(source, node),
           exported,
         });
@@ -190,11 +199,13 @@ export function extractTypescript(root: Node, source: string): ExtractResult {
         if (!name) {
           return;
         }
+        const docStartLine = findLeadingDocStartLine(node);
         collector.add({
           name,
           kind: "interface",
           startLine: startLineOf(node),
           endLine: endLineOf(node),
+          ...(docStartLine ? { docStartLine } : {}),
           signature: declarationSignature(source, node),
           exported,
         });
@@ -205,11 +216,13 @@ export function extractTypescript(root: Node, source: string): ExtractResult {
         if (!name) {
           return;
         }
+        const docStartLine = findLeadingDocStartLine(node);
         collector.add({
           name,
           kind: "type",
           startLine: startLineOf(node),
           endLine: endLineOf(node),
+          ...(docStartLine ? { docStartLine } : {}),
           signature: declarationSignature(source, node),
           exported,
         });
@@ -290,5 +303,5 @@ export function extractTypescript(root: Node, source: string): ExtractResult {
     handleDeclaration(child, false);
   }
 
-  return { symbols: collector.symbols, imports };
+  return { symbols: collector.symbols, imports, references: [] };
 }

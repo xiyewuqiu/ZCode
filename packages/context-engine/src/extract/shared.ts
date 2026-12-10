@@ -1,19 +1,28 @@
 import type { Node } from "web-tree-sitter";
-import type { ContextSymbolKind } from "../contract.js";
+import type { ContextEdgeKind, ContextSymbolKind } from "../contract.js";
 
 export interface ExtractedSymbolDraft {
   name: string;
   kind: ContextSymbolKind;
   startLine: number;
   endLine: number;
+  docStartLine?: number;
   signature: string;
   exported: boolean;
   containerName?: string;
 }
 
+export interface ExtractedReferenceDraft {
+  sourceSymbol?: string;
+  targetSymbol: string;
+  kind: ContextEdgeKind;
+  line: number;
+}
+
 export interface ExtractResult {
   symbols: ExtractedSymbolDraft[];
   imports: string[];
+  references: ExtractedReferenceDraft[];
 }
 
 /** 单文件符号/导入上限，防止压缩/生成文件把内存撑爆。 */
@@ -45,6 +54,37 @@ export function startLineOf(node: Node): number {
 
 export function endLineOf(node: Node): number {
   return node.endPosition.row + 1;
+}
+
+const COMMENT_NODE_TYPES = new Set(["comment", "line_comment", "block_comment"]);
+
+/**
+ * 向上查找紧邻声明前方的文档注释首行（1-based）：
+ * 只合并垂直间隔不超过 1 行的连续注释，避免把模块顶部版权头吸进最后一个声明。
+ */
+export function findLeadingDocStartLine(node: Node): number | undefined {
+  let cursor: Node = node;
+  if (
+    cursor.parent &&
+    (cursor.parent.type === "export_statement" || cursor.parent.type === "decorated_definition")
+  ) {
+    cursor = cursor.parent;
+  }
+  let topRow = cursor.startPosition.row;
+  let foundComment = false;
+  let sibling = cursor.previousSibling;
+  while (sibling) {
+    if (!COMMENT_NODE_TYPES.has(sibling.type)) {
+      break;
+    }
+    if (topRow - sibling.endPosition.row > 1) {
+      break;
+    }
+    foundComment = true;
+    topRow = sibling.startPosition.row;
+    sibling = sibling.previousSibling;
+  }
+  return foundComment ? topRow + 1 : undefined;
 }
 
 export function collapseWhitespace(text: string): string {

@@ -5,6 +5,7 @@ import {
   cleanSignature,
   declarationSignature,
   endLineOf,
+  findLeadingDocStartLine,
   memberSignature,
   readName,
   startLineOf,
@@ -41,11 +42,13 @@ export function extractPython(root: Node, source: string): ExtractResult {
       if (!name) {
         return;
       }
+      const docStartLine = findLeadingDocStartLine(outer ?? node);
       collector.add({
         name,
         kind: "class",
         startLine: startLineOf(outer ?? node),
         endLine: endLineOf(node),
+        ...(docStartLine ? { docStartLine } : {}),
         signature: declarationSignature(source, node),
         exported: !name.startsWith("_"),
       });
@@ -67,11 +70,13 @@ export function extractPython(root: Node, source: string): ExtractResult {
         return;
       }
       const nameNode = node.childForFieldName("name");
+      const docStartLine = findLeadingDocStartLine(outer ?? node);
       collector.add({
         name,
         kind: container ? "method" : "function",
         startLine: startLineOf(outer ?? node),
         endLine: endLineOf(node),
+        ...(docStartLine ? { docStartLine } : {}),
         signature:
           container && nameNode
             ? memberSignature(source, node, nameNode)
@@ -162,7 +167,7 @@ export function extractPython(root: Node, source: string): ExtractResult {
     }
   }
 
-  return { symbols: collector.symbols, imports };
+  return { symbols: collector.symbols, imports, references: [] };
 }
 
 function findRelativeImport(node: Node): Node | null {

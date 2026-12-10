@@ -3,7 +3,27 @@
  *
  * This subpath must not be imported by renderer/browser bundles.
  */
-import { userInfo } from "node:os";
+import { homedir, userInfo } from "node:os";
+import { join, resolve } from "node:path";
+
+export const ZCODE_CONTEXT_INDEX_ROOT_ENV = "ZCODE_CONTEXT_INDEX_ROOT";
+
+/**
+ * 解析 Host 与 CLI 共享的工作区上下文索引根目录（不含单工作区 hash 子目录）。
+ * 优先级：显式 ZCODE_CONTEXT_INDEX_ROOT > {dataBaseDir}/.zcode/v2/context-index > ~/.zcode/v2/context-index。
+ */
+export function resolveSharedContextIndexRootDir(options?: {
+  dataBaseDir?: string | null;
+  env?: Record<string, string | undefined>;
+}): string {
+  const explicit = options?.env?.[ZCODE_CONTEXT_INDEX_ROOT_ENV]?.trim();
+  if (explicit) {
+    return resolve(explicit);
+  }
+  const baseDir =
+    options?.dataBaseDir?.trim() || options?.env?.ZCODE_DATA_BASE_DIR?.trim() || homedir();
+  return join(resolve(baseDir), ".zcode", "v2", "context-index");
+}
 
 /** Server 展示系统用户；容器的数字 UID 无需在 passwd 中有名称条目。 */
 export function resolveServerOsUser(): string {

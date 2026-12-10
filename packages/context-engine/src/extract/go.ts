@@ -6,6 +6,7 @@ import {
   collectDescendants,
   declarationSignature,
   endLineOf,
+  findLeadingDocStartLine,
   findFirstDescendant,
   memberSignature,
   readName,
@@ -68,11 +69,13 @@ export function extractGo(root: Node, source: string): ExtractResult {
       } else {
         signature = cleanSignature(`type ${name} ${typeNode?.text ?? ""}`);
       }
+      const docStartLine = findLeadingDocStartLine(node);
       collector.add({
         name,
         kind,
         startLine: startLineOf(spec),
         endLine: endLineOf(spec),
+        ...(docStartLine ? { docStartLine } : {}),
         signature,
         exported: /^[A-Z]/u.test(name),
       });
@@ -119,11 +122,13 @@ export function extractGo(root: Node, source: string): ExtractResult {
       .replace(/\[[\s\S]*$/u, "")
       .replace(/[*]/gu, "")
       .trim();
+    const docStartLine = findLeadingDocStartLine(node);
     collector.add({
       name,
       kind: "method",
       startLine: startLineOf(node),
       endLine: endLineOf(node),
+      ...(docStartLine ? { docStartLine } : {}),
       signature: nameNode
         ? memberSignature(source, node, nameNode)
         : declarationSignature(source, node),
@@ -137,11 +142,13 @@ export function extractGo(root: Node, source: string): ExtractResult {
     if (!name) {
       return;
     }
+    const docStartLine = findLeadingDocStartLine(node);
     collector.add({
       name,
       kind: "function",
       startLine: startLineOf(node),
       endLine: endLineOf(node),
+      ...(docStartLine ? { docStartLine } : {}),
       signature: declarationSignature(source, node),
       exported: /^[A-Z]/u.test(name),
     });
@@ -173,5 +180,5 @@ export function extractGo(root: Node, source: string): ExtractResult {
     }
   }
 
-  return { symbols: collector.symbols, imports };
+  return { symbols: collector.symbols, imports, references: [] };
 }

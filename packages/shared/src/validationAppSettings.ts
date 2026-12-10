@@ -4,7 +4,7 @@ import {
   appToolSearchModeSchema,
   DEFAULT_APP_TOOL_SEARCH_MODE,
 } from "./app-runtime-preferences.js";
-import { SUPPORTED_LOCALES, type AppSettings } from "./protocol.js";
+import { SUPPORTED_LOCALES } from "./protocol.js";
 import { resolvePersistedUiLocale, resolvePersistedUiLocalePreference } from "./locale.js";
 import { REMOTE_ASSET_INSTALL_MODES } from "./remoteAssetInstallMode.js";
 import { isKnownRemoteResourcePackageId } from "./remoteResourcePackages.js";
@@ -88,6 +88,32 @@ const promptEnhancerModelSelectionSchema = z
   })
   .strict()
   .nullish();
+
+// 语义检索仅存非敏感连接参数（provider/baseUrl/model/dimensions）；API Key 必须存放在 ICredentialService。
+const contextEmbeddingSettingsSchema = z
+  .object({
+    enabled: z.boolean(),
+    provider: z.enum(["ollama", "openai-compatible"]),
+    baseUrl: nonEmptyStringSchema.max(512).refine((val) => /^https?:\/\//i.test(val)),
+    model: nonEmptyStringSchema.max(256),
+    dimensions: z.number().int().min(32).max(16_384).optional(),
+    contextualSummaries: z.boolean().optional(),
+    updatedAt: z.number().int().nonnegative().optional(),
+  })
+  .strict()
+  .nullable();
+
+const contextRerankSettingsSchema = z
+  .object({
+    enabled: z.boolean(),
+    baseUrl: nonEmptyStringSchema.max(512).refine((val) => /^https?:\/\//i.test(val)),
+    model: nonEmptyStringSchema.max(256),
+    topN: z.number().int().min(1).max(100).optional(),
+    useEmbeddingApiKey: z.boolean().optional(),
+    updatedAt: z.number().int().nonnegative().optional(),
+  })
+  .strict()
+  .nullable();
 
 const remoteWorkspaceTargetSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -182,6 +208,29 @@ function sanitizeZCodeEndpointOrigin(value: unknown): unknown {
   }
   const { zcodeEndpointOrigin: _zcodeEndpointOrigin, ...next } = raw;
   // 非生产 endpoint override 是开发辅助字段，坏值只丢弃该字段，不能拖垮整个 settings 读取。
+  return next;
+}
+
+function sanitizeContextEmbeddingSettings(value: unknown): unknown {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return value;
+  }
+  const raw = value as Record<string, unknown>;
+  let next = raw;
+  if ("contextEmbedding" in raw) {
+    const parsed = contextEmbeddingSettingsSchema.safeParse(raw.contextEmbedding);
+    if (!parsed.success) {
+      const { contextEmbedding: _contextEmbedding, ...rest } = next;
+      next = rest;
+    }
+  }
+  if ("contextRerank" in next) {
+    const parsed = contextRerankSettingsSchema.safeParse(next.contextRerank);
+    if (!parsed.success) {
+      const { contextRerank: _contextRerank, ...rest } = next;
+      next = rest;
+    }
+  }
   return next;
 }
 
@@ -290,6 +339,8 @@ const appSettingsObjectSchema = z.object({
   providerFamilyDomain: providerFamilyDomainSchema.optional(),
   providerFamilyDomainUpdatedAt: z.number().int().nonnegative().optional(),
   promptEnhancerModelSelection: promptEnhancerModelSelectionSchema,
+  contextEmbedding: contextEmbeddingSettingsSchema.optional(),
+  contextRerank: contextRerankSettingsSchema.optional(),
   nativeSearchEnhancementsEnabled: z.boolean().default(true),
   toolSearchMode: appToolSearchModeSchema.default(DEFAULT_APP_TOOL_SEARCH_MODE),
   totalTokensReminderEnabled: z.boolean().default(false),
@@ -321,9 +372,9 @@ const appSettingsObjectSchema = z.object({
 // 个人构建只面向全新安装：读取时仅做当前格式清洗，不再把旧版 setting.json 迁移成新字段。
 export const appSettingsSchema = z.preprocess(
   (value) =>
-    sanitizeEmbeddedBrowserViewportPreference(
-      sanitizeDesktopWindowSize(
-        applyPersistedUiLocaleFields(sanitizeZCodeEndpointOrigin(value)),
+    sanitizeContextEmbeddingSettings(
+      sanitizeEmbeddedBrowserViewportPreference(
+        sanitizeDesktopWindowSize(applyPersistedUiLocaleFields(sanitizeZCodeEndpointOrigin(value))),
       ),
     ),
   appSettingsObjectSchema,
@@ -365,6 +416,8 @@ export const appSettingsPatchSchema = z.object({
   providerFamilyDomain: z.union([providerFamilyDomainSchema, z.literal("")]).optional(),
   providerFamilyDomainUpdatedAt: z.number().int().nonnegative().optional(),
   promptEnhancerModelSelection: promptEnhancerModelSelectionSchema,
+  contextEmbedding: contextEmbeddingSettingsSchema.optional(),
+  contextRerank: contextRerankSettingsSchema.optional(),
   nativeSearchEnhancementsEnabled: z.boolean().optional(),
   toolSearchMode: appToolSearchModeSchema.optional(),
   totalTokensReminderEnabled: z.boolean().optional(),
