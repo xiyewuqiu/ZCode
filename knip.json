@@ -1,10 +1,14 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
-  "tags": [
-    "-lintignore"
-  ],
+  "tags": ["-lintignore"],
   "workspaces": {
     ".": {}
   },
-  "ignore": [".agents/**", ".claude/**", "docs/**", "packages/ui/src/components/**"]
+  "ignore": [
+    ".agents/**",
+    ".claude/**",
+    "docs/**",
+    "packages/ui/src/components/**",
+    "packages/ui/test/browser/manual-review/pending/image-preview-edit.test.mjs"
+  ]
 }
