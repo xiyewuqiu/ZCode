@@ -3607,7 +3607,15 @@ export class BrowserGuestManager {
 
   private setupDownloadTracking(tab: ManagedTab, guest: GuestWebContents): void {
     tab.downloadCleanup?.();
-    if (!guest.session) return;
+    // 修复原因：webview 未设 partition，guest.session 就是进程级 defaultSession，
+    // will-download 监听挂在它上面。原 cleanup 闭包每次重新读 guest.session，
+    // guest 被销毁后该属性变成 undefined，`?.` 直接短路，listener 永远摘不掉；
+    // detachGuest 里又有 `if (!guestDestroyed)` 守卫，关窗时必然跳过。
+    // 结果是每关一个窗口泄漏 N 个持有 tab/owner/manager 的闭包（超过 10 个还会
+    // 触发 MaxListenersExceededWarning）。这里在注册时就把 session 引用捕获下来，
+    // 后续清理只依赖该引用，不再取决于 guest 是否还活着。
+    const guestSession = guest.session;
+    if (!guestSession) return;
     const listener = (_event: unknown, item: GuestDownloadItem, contents: GuestWebContents) => {
       if (contents !== guest || tab.guest !== guest || tab.lifecycle === "closed") return;
       const downloadId = `iab-download:${randomUUID()}`;
@@ -3634,8 +3642,8 @@ export class BrowserGuestManager {
         this.queuedDownloads.set(tab.tabId, queued);
       }
     };
-    guest.session.on("will-download", listener);
-    tab.downloadCleanup = () => guest.session?.removeListener("will-download", listener);
+    guestSession.on("will-download", listener);
+    tab.downloadCleanup = () => guestSession.removeListener("will-download", listener);
   }
 
   private waitForDownload(
@@ -4498,9 +4506,12 @@ export class BrowserGuestManager {
     }
     this.pendingDialogs.delete(tab.tabId);
     try {
-      // Electron 会在 renderer 卸载 <webview> 时先销毁 guest；此时 listener 已随对象释放，
-      // 再调用 session.removeListener 只会产生无意义的 "Object has been destroyed" 日志。
-      if (!guestDestroyed) tab.downloadCleanup?.();
+      // 修复原因：原实现认为「guest 先销毁时 listener 已随对象释放」所以跳过清理，
+      // 但 will-download 挂的是 session（无 partition 时是进程级 defaultSession），
+      // 不随 guest 销毁而释放。跳过就等于永久泄漏，且随后 downloadCleanup 被置
+      // undefined，再无第二次机会。这里一律尝试清理：session 自身已销毁的情况由
+      // catch 兜住，只做降噪日志，不再阻断清理。
+      tab.downloadCleanup?.();
     } catch (error) {
       // guest renderer 被 Chromium 杀死后，旧 session 的 removeListener 也会抛
       // "Object has been destroyed"；清理失败不能阻断替代 guest 的 CDP 重新绑定。

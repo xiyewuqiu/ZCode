@@ -93,6 +93,29 @@ function getOrCreateSnapshotCacheMap(
   return created;
 }
 
+/**
+ * 内存快照缓存写入。
+ *
+ * 修复原因：持久层一直有「20 条 / 2MB / 256KB」三重上限，内存层却没有任何限制——
+ * 每打开一个 task 就多一条，同一个 task 换 messageLimit/model/thoughtLevel 还会再加一条，
+ * 而 value 是含完整 messages 的 ZCodeTaskSnapshot。按 Map 的插入顺序做 LRU 淘汰，
+ * 与持久层保持同一套口径，避免两层上限策略漂移。
+ */
+function writeMemorySnapshotEntry(
+  cache: Map<string, { etag: string; snapshot: ZCodeTaskSnapshot }>,
+  key: string,
+  entry: { etag: string; snapshot: ZCodeTaskSnapshot },
+): void {
+  // delete + set 把该 key 移到末尾，维持 Map 的 LRU 顺序。
+  cache.delete(key);
+  cache.set(key, entry);
+  while (cache.size > SNAPSHOT_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    cache.delete(oldestKey);
+  }
+}
+
 function getBrowserStorage(): Storage | null {
   if (typeof window === "undefined") {
     return null;
@@ -183,11 +206,7 @@ function readPersistedSnapshotEntry(key: string) {
   return { etag: entry.etag, snapshot: entry.snapshot };
 }
 
-function writePersistedSnapshotEntry(
-  key: string,
-  etag: string,
-  snapshot: ZCodeTaskSnapshot,
-): void {
+function writePersistedSnapshotEntry(key: string, etag: string, snapshot: ZCodeTaskSnapshot): void {
   ensurePersistedSnapshotCacheLoaded();
   const serializedSnapshot = JSON.stringify(snapshot);
   const sizeBytes = new TextEncoder().encode(serializedSnapshot).byteLength;
@@ -234,8 +253,10 @@ function createZCodeTaskServiceProxy(service: IZCodeTaskService): IZCodeTaskServ
         }
         const cachedSnapshotEntry =
           snapshotCache.get(requestKey) ?? readPersistedSnapshotEntry(requestKey);
-        if (cachedSnapshotEntry && !snapshotCache.has(requestKey)) {
-          snapshotCache.set(requestKey, cachedSnapshotEntry);
+        // 无论来自内存还是持久层，都经同一入口写回：内存命中时刷新 LRU 位置，
+        // 避免反复访问的热门 task 被后来的冷门 task 挤出。
+        if (cachedSnapshotEntry) {
+          writeMemorySnapshotEntry(snapshotCache, requestKey, cachedSnapshotEntry);
         }
 
         // 远控首屏恢复时，多个 hook 会并发请求同一 task snapshot，
@@ -262,12 +283,8 @@ function createZCodeTaskServiceProxy(service: IZCodeTaskService): IZCodeTaskServ
                 etag: fallbackResult.etag,
                 snapshot: fallbackResult.snapshot,
               };
-              snapshotCache.set(requestKey, nextEntry);
-              writePersistedSnapshotEntry(
-                requestKey,
-                fallbackResult.etag,
-                fallbackResult.snapshot,
-              );
+              writeMemorySnapshotEntry(snapshotCache, requestKey, nextEntry);
+              writePersistedSnapshotEntry(requestKey, fallbackResult.etag, fallbackResult.snapshot);
             }
             return fallbackResult.snapshot;
           }
@@ -276,12 +293,8 @@ function createZCodeTaskServiceProxy(service: IZCodeTaskService): IZCodeTaskServ
               etag: firstResult.etag,
               snapshot: firstResult.snapshot,
             };
-            snapshotCache.set(requestKey, nextEntry);
-            writePersistedSnapshotEntry(
-              requestKey,
-              firstResult.etag,
-              firstResult.snapshot,
-            );
+            writeMemorySnapshotEntry(snapshotCache, requestKey, nextEntry);
+            writePersistedSnapshotEntry(requestKey, firstResult.etag, firstResult.snapshot);
           } else if (!firstResult.snapshot) {
             snapshotCache.delete(requestKey);
             deletePersistedSnapshotEntry(requestKey);

@@ -1439,6 +1439,29 @@ export function createZCodeAgentService(
   const sessionRuntimePreferencesAuthority = options?.sessionRuntimePreferencesAuthority ?? "local";
   const resolveSessionRuntimePreferences = options?.resolveSessionRuntimePreferences;
 
+  /**
+   * 会话关闭后回收该会话的本地镜像状态。
+   *
+   * 修复原因：这三张表都按 `workspaceKey\0sessionId` 索引，此前只有整服务 dispose 才 clear()，
+   * closeSession / releaseSessionsUnderDirectory 都不碰。于是每关闭一个会话就留下
+   * 一条 seq 状态（单 entry 上限 1 万个事件 id）、一个 emitter、一个 traceId；
+   * 长跑的多会话客户端会持续增长，且 sessionEmitters 上的 emitWorkspaceEvent 是全表线性扫描，
+   * 残留越多每次广播越慢。
+   *
+   * 只清这三项：它们都是从协议事件派生的纯缓存，重开会话时会被重新填充；
+   * 权限与用户输入的 pending 表另有 client 维度的清理，不在会话关闭语义内。
+   */
+  function releaseSessionMirrorState(workspaceKey: string, sessionId: string): void {
+    const key = `${workspaceKey}\u0000${sessionId}`;
+    const emitter = sessionEmitters.get(key);
+    if (emitter) {
+      emitter.dispose();
+      sessionEmitters.delete(key);
+    }
+    sessionEventSequenceStates.delete(key);
+    sessionTraceIdBySessionKey.delete(key);
+  }
+
   function invalidateWorkspaceClient(workspaceKey: string, client: ZCodeProtocolClient): void {
     for (const [key, pending] of pendingPermissions) {
       if (pending.client === client) {
@@ -2131,7 +2154,9 @@ export function createZCodeAgentService(
           return;
         }
         if (message.method === zcodeProtocolNotifications.workspaceGenerateTextDelta) {
-          const parsed = zcodeWorkspaceGenerateTextDeltaNotificationSchema.safeParse(message.params);
+          const parsed = zcodeWorkspaceGenerateTextDeltaNotificationSchema.safeParse(
+            message.params,
+          );
           if (parsed.success && parsed.data.text.length > 0) {
             workspaceTextDeltaEmitters.get(parsed.data.operationId)?.fire(parsed.data.text);
           }
@@ -3849,10 +3874,7 @@ export function createZCodeAgentService(
         // 可选字段降级重试，避免 thoughtLevel/persistence 版本差阻塞首发创建。
         const snapshot = await client.request(
           zcodeProtocolMethods.sessionCreate,
-          buildSessionCreateParams(
-            { ...params, ...dynamicWorkflowFlags },
-            new Set(compatFields),
-          ),
+          buildSessionCreateParams({ ...params, ...dynamicWorkflowFlags }, new Set(compatFields)),
           zcodeSessionStateSnapshotSchema,
           sessionTraceId ? { trace: { traceId: sessionTraceId } } : undefined,
         );
@@ -3960,10 +3982,7 @@ export function createZCodeAgentService(
         });
         const snapshot = await client.request(
           zcodeProtocolMethods.sessionResume,
-          buildSessionResumeParams(
-            { ...params, ...dynamicWorkflowFlags },
-            new Set(compatFields),
-          ),
+          buildSessionResumeParams({ ...params, ...dynamicWorkflowFlags }, new Set(compatFields)),
           zcodeSessionStateSnapshotSchema,
         );
         const sessionTraceId = rememberSessionTrace(params, snapshot) ?? cachedTraceId;
@@ -5262,7 +5281,11 @@ export function createZCodeAgentService(
       } finally {
         params.signal?.removeEventListener("abort", cancel);
         deltaSub?.dispose();
-        if (operationId && deltaEmitter && workspaceTextDeltaEmitters.get(operationId) === deltaEmitter) {
+        if (
+          operationId &&
+          deltaEmitter &&
+          workspaceTextDeltaEmitters.get(operationId) === deltaEmitter
+        ) {
           workspaceTextDeltaEmitters.delete(operationId);
           deltaEmitter.dispose();
         }
@@ -5480,7 +5503,10 @@ export function createZCodeAgentService(
         zcodeSessionCloseResultSchema,
       );
       // 兼容尚未返回 closed 字段、但已成功执行普通 close 的 Agent。
-      return result.closed ?? true;
+      const closed = result.closed ?? true;
+      // 会话已关闭，本地派生缓存同步回收，避免关闭的会话长期占着 seq 表与 emitter。
+      if (closed) releaseSessionMirrorState(resolveWorkspaceKey(params), params.sessionId);
+      return closed;
     },
 
     async releaseSessionsUnderDirectory(params) {
@@ -5497,6 +5523,14 @@ export function createZCodeAgentService(
         );
         if (result.busy.length > 0) return { released, busy: result.busy };
         released.push(...result.released);
+        // 该进程释放掉的会话已经不存在驻留 CLI，本地派生缓存一并回收。
+        const workspaceKey = resolveWorkspaceKey({
+          workspacePath: runtime.workspacePath,
+          workspaceIdentity: runtime.workspaceIdentity,
+        });
+        for (const sessionId of result.released) {
+          releaseSessionMirrorState(workspaceKey, sessionId);
+        }
       }
       return { released, busy: [] };
     },

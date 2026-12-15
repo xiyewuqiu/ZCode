@@ -387,7 +387,13 @@ export class TaskRealtimeBus {
     if (!existing || existing.ownerHostId !== hostId || existing.runId !== target.runId) {
       return;
     }
-    this.flushBatch(this.getBatchKey(target.workspaceKey, target.taskId, target.runId), true);
+    const batchKey = this.getBatchKey(target.workspaceKey, target.taskId, target.runId);
+    this.flushBatch(batchKey, true);
+    // 修复原因：flushBatch 只清 pendingOps 与 timer，不删 entry。lease 释放代表这一轮
+    // run 已结束（中断 / 取消 / sendPrompt 抛错 / 远端断连都不会产生终态事件），
+    // 不在这里删就会让 PendingStreamBatch 永久驻留；registerHost /
+    // updateHostWorkspaceKeys 还会遍历残留 batch 向新 host 重放，开窗越多滚得越大。
+    this.discardStreamBatch(batchKey);
     this.leases.delete(key);
     this.logger.info("[task-realtime] task run lease released", {
       hostId,
@@ -403,11 +409,25 @@ export class TaskRealtimeBus {
       if (lease.ownerHostId !== hostId) {
         continue;
       }
-      this.flushBatch(this.getBatchKey(lease.workspaceKey, lease.taskId, lease.runId), true);
+      const batchKey = this.getBatchKey(lease.workspaceKey, lease.taskId, lease.runId);
+      this.flushBatch(batchKey, true);
+      // 同 releaseLease：host 卸载时必须连同 batch 一起丢弃，否则断连后无人再引用它。
+      this.discardStreamBatch(batchKey);
       this.leases.delete(key);
       released.push(lease);
     }
     return released;
+  }
+
+  /** 释放一个 stream batch 占用的 timer 与 entry；entry 已不存在时是空操作。 */
+  private discardStreamBatch(batchKey: string): void {
+    const batch = this.streamBatches.get(batchKey);
+    if (!batch) return;
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+    this.streamBatches.delete(batchKey);
   }
 
   private handleStreamOpPublish(
