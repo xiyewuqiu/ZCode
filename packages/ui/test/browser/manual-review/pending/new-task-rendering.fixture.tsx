@@ -246,7 +246,6 @@ const common = {
   workspacePath: "/example",
   theme,
   isDesktop: !mobile,
-  isWebRemoteControl: mobile,
   onSelectTask: (...args: unknown[]) => {
     Object.assign(window, { __selectedTask: args });
     if (sessionSwitch)
@@ -458,7 +457,6 @@ function Fixture() {
                     ? buildRemoteHostWorkspaceIdentity("remote:server:header-host", "/example")
                     : undefined
                 }
-                isWebRemoteControl={mobile}
                 projectName="Project 0"
                 activeTaskTitle={headerTitle}
                 activeTaskId="old-session"

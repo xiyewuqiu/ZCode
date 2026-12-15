@@ -35,7 +35,9 @@ persistV4ComposerDraft(
   workspace,
   undefined,
   V4_DRAFT_SCOPE_ROOT,
-  { text: "", mode: "build", updatedAt: 0 },
+  // 类型演进：persistV4ComposerDraft 的入参是 Omit<V4ComposerDraft, "updatedAt">
+  // （composerDraftStore.ts:360），时间戳由落盘函数自己盖，夹具不再传。
+  { text: "", mode: "build" },
   resolveComposerScope(null),
 );
 let ownerRenders = 0;
@@ -43,7 +45,7 @@ function DraftOwner() {
   const [sessionId, setSessionId] = useState<string | null>(null);
   const owner = useDraftConfigControl({
     workspacePath: workspace,
-    provider: "zcode",
+    provider: "glm",
     sessionId,
     sessionConfig: null,
     agentStartupAllowed: false,
@@ -55,12 +57,10 @@ function DraftOwner() {
       renders: () => ownerRenders,
       type: (text: string) => {
         owner.stageComposerContent({ text });
-        // 修复前落入旧保存路径，先保留真实失败基线。
-        const persist =
-          "persistComposerContent" in owner
-            ? owner.persistComposerContent
-            : owner.updateComposerContent;
-        (persist as (content: { text: string }) => void)({ text });
+        // 功能已删除：useDraftConfigControl 的返回类型里 updateComposerContent 已不存在
+        // （useDraftConfigControl.ts:125-133 只剩 persistComposerContent / replaceComposerDraft），
+        // 普通保存统一走 persistComposerContent，这里直接用它。
+        owner.persistComposerContent({ text });
       },
       mode: () => owner.handleDraftSwitchMode("yolo"),
       switch: () => setSessionId((value) => (value ? null : "another")),
@@ -170,6 +170,9 @@ function Search() {
   const units = useMemo(() => select(getConversationRowsPartition(source), {}), [select, source]);
   const rootRef = useRef<HTMLDivElement>(null);
   const [query, setQuery] = useState("");
+  // 类型收窄：ConversationFindMatchState 只有 matchCount 与可选 activeIndex
+  // （legacyChatViewTypes.ts:12），没有 query；本地 state 仍留 query 给 UI 展示，
+  // 回调形参按回调真实入参类型声明。
   const [matches, setMatches] = useState({ query: "", activeIndex: 0, matchCount: 0 });
   const scrollToUnit = useMemo(() => () => undefined, []);
   useConversationTimelineFind({
@@ -184,13 +187,15 @@ function Search() {
     conversationFindActiveIndex: 0,
     conversationFindNavigationRequestId: 0,
     onConversationFindMatchStateChange: useMemo(
-      () => (next: typeof matches) =>
+      () => (next: ConversationFindMatchState) =>
         setMatches((old) =>
-          old.query === next.query &&
-          old.activeIndex === next.activeIndex &&
-          old.matchCount === next.matchCount
+          old.activeIndex === (next.activeIndex ?? -1) && old.matchCount === next.matchCount
             ? old
-            : next,
+            : {
+                query: old.query,
+                activeIndex: next.activeIndex ?? -1,
+                matchCount: next.matchCount,
+              },
         ),
       [],
     ),

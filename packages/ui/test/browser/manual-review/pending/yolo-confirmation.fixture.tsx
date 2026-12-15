@@ -9,7 +9,6 @@ import { ConfirmDialogHost } from "@/ConfirmDialog.js";
 import { PermissionDialog } from "@/PermissionDialog.js";
 import { V4ComposerModeSwitch } from "@/v4/composer/V4ComposerModeControls.js";
 import { AutomationEditView } from "@/settings/AutomationEditView.js";
-import { OffPeakEditView } from "@/settings/OffPeakEditView.js";
 import { TabStoreProvider } from "@/store/TabStoreProvider.js";
 import { TooltipProvider } from "@/components/ui/tooltip.js";
 import "@/styles.css";
@@ -70,6 +69,9 @@ function Fixture() {
         <V4ComposerModeSwitch
           workspacePath="/example"
           draftConfig={{ mode: mode as "build", planEnabled }}
+          // 类型演进：V4ComposerModeSwitch 的 Pick 要求 disabled（V4ComposerModeControls.tsx:60），
+          // 它同时控制 yolo 确认的启用；夹具模拟可交互态，传 false。
+          disabled={false}
           activeConfigPicker={picker}
           onConfigPickerOpenChange={(_picker, open) => setPicker(open ? "mode" : null)}
           onSwitchMode={switchMode}
@@ -79,7 +81,6 @@ function Fixture() {
         <PermissionDialog
           request={request}
           workspacePath="/example"
-          isWebRemoteControl={innerWidth < 600}
           onRespond={(_id, option) => setResponse(option.optionId)}
         />
       )}
@@ -87,20 +88,6 @@ function Fixture() {
         <AutomationEditView
           key={target}
           editing={null}
-          defaultWorkspacePath="/example"
-          saving={false}
-          onBack={() => setResponse("back")}
-          onSubmit={async (value) => {
-            setResponse(JSON.stringify(value));
-            return true;
-          }}
-        />
-      )}
-      {surface === "offpeak" && (
-        <OffPeakEditView
-          key={target}
-          editing={null}
-          modelSelectionView={modelView}
           defaultWorkspacePath="/example"
           saving={false}
           onBack={() => setResponse("back")}

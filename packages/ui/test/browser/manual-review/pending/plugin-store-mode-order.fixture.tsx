@@ -154,7 +154,7 @@ function Fixture() {
       <button data-testid="code" onClick={() => store.getState().setInterfaceMode("coding")}>
         Code
       </button>
-      <button data-testid="work" onClick={() => store.getState().setInterfaceMode("general")}>
+      <button data-testid="work" onClick={() => store.getState().setInterfaceMode("office")}>
         Work
       </button>
       <button data-testid="refresh" onClick={() => void refresh(true)}>

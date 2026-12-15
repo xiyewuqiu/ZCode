@@ -1,7 +1,17 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
-import type { IServiceAccessor } from "@zcode/services";
-import type { IPlatformService } from "@zcode/shared";
+import type {
+  IMcpSyncService,
+  IPluginSyncService,
+  IServiceAccessor,
+  ISkillSyncService,
+  IUserConfigSyncService,
+} from "@zcode/services";
+import type {
+  IPlatformService,
+  UserConfigSyncCategory,
+  UserConfigSyncPayloadMap,
+} from "@zcode/shared";
 import { DataSyncDialogProvider, useDataSyncEntry } from "@/data-sync/index.js";
 import { PlatformProvider } from "@/hooks/usePlatform.js";
 import { ServiceProvider } from "@/hooks/useServices.js";
@@ -11,7 +21,9 @@ import { registerSourceSettingsServices } from "@/store/sourceSettingsServiceSto
 import "@/styles.css";
 
 const params = new URLSearchParams(location.search);
-const locale = params.get("locale") ?? "zh-CN";
+// 依据：ZCodeIntlProvider 的 initialLocale 已收窄为 Locale 字面量联合，URL 参数是 string，
+// 用一个受支持的取值兜底，缺省仍落到 zh-CN。
+const locale = params.get("locale") === "en-US" ? "en-US" : "zh-CN";
 localStorage.setItem("zcode-locale-preference", locale);
 document.documentElement.className =
   params.get("theme") === "dark" ? "theme-zai-dark dark" : "theme-zai-light";
@@ -28,12 +40,92 @@ const item = {
   description: "E2E_MINIMIZE",
   enabled: true,
 };
-const empty = { listSyncItems: async () => ({ items: [], homeDir: "/home/dev" }) };
-const skillService = (target: boolean) => ({
+// 以下替身按真实服务接口实现：RemoteSyncWriteAccessResult 已把 path 变成必填，
+// 各分类的 export 载荷也早已换成带 archive/sourceHomeDir 的结构（IPC 只认这个形状）。
+// 这里只保留弹窗真正读取的字段，行为（列表、写入预检、导入时序）与旧替身一致。
+const emptySkill: ISkillSyncService = {
+  listSyncItems: async () => ({ items: [], homeDir: "/home/dev" }),
+  getSyncContentHashes: async () => ({ hashes: {} }),
+  checkSyncWriteAccess: async () => ({ ok: true, path: "/home/dev/skills" }),
+  exportSyncItems: async () => ({
+    archive: new Uint8Array(),
+    sourceHomeDir: "/home/dev",
+    items: [],
+  }),
+  importSyncItems: async () => ({ results: [] }),
+};
+const emptyPlugin: IPluginSyncService = {
+  listSyncItems: async () => ({ items: [], homeDir: "/home/dev" }),
+  getSyncContentHashes: async () => ({ hashes: {} }),
+  checkSyncWriteAccess: async () => ({ ok: true, path: "/home/dev/plugins" }),
+  exportSyncItems: async () => ({
+    archive: new Uint8Array(),
+    sourceHomeDir: "/home/dev",
+    items: [],
+  }),
+  importSyncItems: async () => ({ results: [] }),
+  exportMarketplaceSourceArchive: async ({ marketplaceId, pluginNames }) => ({
+    archive: new Uint8Array(),
+    archiveBytes: 0,
+    marketplaceId,
+    pluginNames,
+  }),
+  inspectMarketplaceSourceMirror: async () => ({ blocked: {} }),
+  importMarketplaceSourceArchive: async ({ archive: _archive, overwrite: _overwrite }) => ({
+    marketplaceId: "",
+    path: "",
+    status: "skipped",
+  }),
+};
+const emptyMcp: IMcpSyncService = {
+  listSyncItems: async () => ({ items: [], homeDir: "/home/dev" }),
+  getSyncContentHashes: async () => ({ hashes: {} }),
+  checkSyncWriteAccess: async () => ({ ok: true, path: "/home/dev/mcp" }),
+  exportSyncItems: async () => ({ sourceHomeDir: "/home/dev", items: [] }),
+  importSyncItems: async () => ({ results: [] }),
+  loadMcpFromUserDirectory: async () => ({ servers: [] }),
+  listWorkspaceMcpServerStatuses: async () => ({ statuses: {} }),
+  saveMcpToUserDirectory: async () => {},
+  listMcpServerTemplates: async () => [],
+};
+const skillService = (target: boolean): ISkillSyncService => ({
   listSyncItems: async () => ({ items: target && !imported ? [] : [item], homeDir: "/home/dev" }),
   getSyncContentHashes: async () => ({ hashes: { [item.key]: "same" } }),
-  checkSyncWriteAccess: async () => ({ ok: true }),
-  exportSyncItems: async () => ({ items: [{ key: item.key, pluginId: "minimize-plugin" }] }),
+  checkSyncWriteAccess: async () => ({ ok: true, path: "/home/dev/skills" }),
+  exportSyncItems: async () => ({
+    archive: new Uint8Array(),
+    sourceHomeDir: "/home/dev",
+    // SkillDataSyncPayload 的条目按目录同步，必须带 directoryName。
+    items: [{ key: item.key, name: item.name, directoryName: item.name, enabled: item.enabled }],
+  }),
+  importSyncItems: async () => {
+    events.push("import-start");
+    await new Promise<void>((resolve) => {
+      releaseImport = resolve;
+    });
+    imported = true;
+    events.push("import-finish");
+    return { results: [{ key: item.key, status: "created" }] };
+  },
+});
+const pluginService = (target: boolean): IPluginSyncService => ({
+  ...emptyPlugin,
+  listSyncItems: async () => ({ items: target && !imported ? [] : [item], homeDir: "/home/dev" }),
+  getSyncContentHashes: async () => ({ hashes: { [item.key]: "same" } }),
+  exportSyncItems: async () => ({
+    archive: new Uint8Array(),
+    sourceHomeDir: "/home/dev",
+    // PluginDataSyncPayload 的条目需要 inline 插件的完整身份，导入侧才不会把它当成 marketplace 项。
+    items: [
+      {
+        key: item.key,
+        pluginId: "minimize-plugin",
+        directoryName: "minimize-plugin",
+        enabled: item.enabled,
+        options: {},
+      },
+    ],
+  }),
   importSyncItems: async () => {
     events.push("import-start");
     await new Promise<void>((resolve) => {
@@ -51,15 +143,22 @@ const subagentItems = ["Explore", "general-purpose"].map((name) => ({
   enabled: true,
   builtInModelOverride: { modelId: "example-model", reasoningLevel: "high" },
 }));
-const userConfigService = (target: boolean) => ({
-  listSyncItems: async ({ category }: { category: string }) => ({
+// 各分类的空导出载荷；按 category 索引直接得到 UserConfigSyncPayloadMap[C]，
+// 不需要泛型断言——分支形状本来就由协议定义。
+const emptyUserConfigPayloads: UserConfigSyncPayloadMap = {
+  subagents: { sourceHomeDir: "/home/dev", items: [], builtInModelOverrides: [] },
+  commands: { sourceHomeDir: "/home/dev", items: [] },
+  hooks: { sourceHomeDir: "/home/dev", rootEnabled: false, items: [] },
+};
+const userConfigService = (target: boolean): IUserConfigSyncService => ({
+  listSyncItems: async ({ category }: { category: UserConfigSyncCategory }) => ({
     items: sibling && category === "subagents" && !target ? subagentItems : [],
     homeDir: "/home/dev",
   }),
   getSyncContentHashes: async () => ({ hashes: {} }),
-  checkSyncWriteAccess: async () => ({ ok: true }),
-  exportSyncItems: async () => ({ items: [] }),
-  importSyncItems: async ({ items }: { items: { key: string }[] }) => ({
+  checkSyncWriteAccess: async () => ({ ok: true, path: "/home/dev/subagents" }),
+  exportSyncItems: async ({ category }) => emptyUserConfigPayloads[category],
+  importSyncItems: async ({ items }) => ({
     results: items.map(({ key }) => ({
       key,
       status: "failed",
@@ -68,9 +167,10 @@ const userConfigService = (target: boolean) => ({
   }),
 });
 const services = {
-  skillSyncService: sibling ? empty : skillService(false),
-  mcpSyncService: empty,
-  pluginSyncService: sibling ? skillService(false) : empty,
+  // sibling 场景里插件分类承担在途导入，所以两处各自用对应分类的替身，导出载荷才与分类匹配。
+  skillSyncService: sibling ? emptySkill : skillService(false),
+  mcpSyncService: emptyMcp,
+  pluginSyncService: sibling ? pluginService(false) : emptyPlugin,
   userConfigSyncService: userConfigService(false),
   systemService: { info: async () => ({ homedir: "/home/dev" }) },
   pluginManagementService: {
@@ -109,8 +209,8 @@ registerSourceSettingsServices({
   attachmentId: "e2e",
   services: {
     ...services,
-    skillSyncService: sibling ? empty : skillService(true),
-    pluginSyncService: sibling ? skillService(true) : empty,
+    skillSyncService: sibling ? emptySkill : skillService(true),
+    pluginSyncService: sibling ? pluginService(true) : emptyPlugin,
     userConfigSyncService: userConfigService(true),
   } as IServiceAccessor,
   dispose() {},

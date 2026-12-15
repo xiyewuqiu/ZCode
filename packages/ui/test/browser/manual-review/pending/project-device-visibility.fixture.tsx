@@ -103,7 +103,6 @@ function Fixture() {
               remoteHost={local ? undefined : host}
               deviceLabel={local ? undefined : `Device ${project.id}`}
               isDesktop={!mobile}
-              isWebRemoteControl={mobile}
               availability={availability}
               hasUnread
               tasks={[]}

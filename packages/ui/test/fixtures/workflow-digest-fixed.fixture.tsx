@@ -4,10 +4,14 @@ import "@/styles.css";
 import { createRoot } from "react-dom/client";
 import type { WorkflowRunState } from "@zcode/shared/zcode-protocol-v4";
 import type { WorkflowRunCardSummary } from "@/ToolCallBlocks/shared.js";
+import type { WorkflowCausalityGraphData } from "@/components/workflow-graph/types.js";
 import { ZCodeIntlProvider } from "@/i18n/IntlProvider.js";
 import { TooltipProvider } from "@/components/ui/tooltip.js";
 import { WorkflowRunDigest } from "@/components/workflow-timeline/WorkflowRunDigest.js";
-const LOOP_GRAPH = {
+// 类型演进：buildWorkflowTimeline/WorkflowRunDigest 的入参是 WorkflowCausalityGraphData
+// （components/workflow-graph/types.ts），其 steps/lanes 等字段是可变数组；
+// 原先的 `as const` 把它推成 readonly 元组，这里改为显式标注协议类型。
+const LOOP_GRAPH: WorkflowCausalityGraphData = {
   steps: [
     {
       id: "ask#1",
@@ -46,7 +50,7 @@ const LOOP_GRAPH = {
     { from: "phase#b", to: "phase#a", back: true },
   ],
   exits: ["phase#b"],
-} as const;
+};
 
 function runState(overrides: Partial<WorkflowRunState> = {}): WorkflowRunState {
   return {
@@ -94,13 +98,17 @@ createRoot(document.getElementById("root")!).render(
   <ZCodeIntlProvider initialLocale="en-US">
     <TooltipProvider>
       <div className="relative h-8" data-testid="spine-preview">
-        <SpineRail ink="march" position="above" />
+        {/* 类型演进：SpineRail 现要求 pitch（轨距，WorkflowRunSpineParts.tsx:64）；
+            生产由 workflowRunSpine.ts 按分支宽度算（12 或 8），夹具用单轨常用的 12。 */}
+        <SpineRail ink="march" position="above" pitch={12} />
       </div>
       <AvatarCluster
         pills={buildWorkflowTimeline(LOOP_GRAPH, runState()).stations.flatMap(
           (station) => station.pills,
         )}
-        nameOf={(pill) => pill.runtimeName ?? pill.lane.name}
+        // 类型收窄：LaneRef.name 是可选的（lane-name.ts:70 的 LaneNaming），nameOf 必须返回 string。
+        // 生产用 laneDisplayName 走本地化兜底；夹具里的车道都带 name，缺省时退回车道 id 保持返回 string。
+        nameOf={(pill) => pill.runtimeName ?? pill.lane.name ?? pill.lane.id}
       />
       <WorkflowRunDigest
         graph={LOOP_GRAPH}

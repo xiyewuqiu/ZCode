@@ -8,7 +8,9 @@ createRoot(document.getElementById("root")!).render(
   <ZCodeIntlProvider initialLocale="en-US">
     <TooltipProvider>
       <WorkflowArtifactPill
-        artifact={{ id: "sample", kind: "markdown", title: "Sample" }}
+        // 类型演进：WorkflowNotificationMeta 的 artifacts 元素要求 version（workflow-row-meta.ts:48），
+        // 首次发布即 v1，与 WorkflowArtifactPill 内部 `artifact.version ?? 1` 的缺省一致。
+        artifact={{ id: "sample", kind: "markdown", title: "Sample", version: 1 }}
         testId="sample-artifact"
       />
       <WorkflowNotificationToolRow
@@ -20,7 +22,7 @@ createRoot(document.getElementById("root")!).render(
             Array.from({ length: 40 }, (_, i) => ({ step: i, status: "done" })),
           ),
           resultForm: "json",
-          artifacts: [{ id: "doc", kind: "markdown", title: "Desktop startup" }],
+          artifacts: [{ id: "doc", kind: "markdown", title: "Desktop startup", version: 1 }],
         }}
         runName="Desktop workflow"
         testIdKey="link"

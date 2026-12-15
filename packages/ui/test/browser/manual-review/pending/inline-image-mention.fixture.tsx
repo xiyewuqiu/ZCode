@@ -1,11 +1,11 @@
 import React, { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ConversationRowView } from "@/v4/ConversationRowView";
-import { ZCodeIntlProvider } from "@/i18n/IntlProvider";
-import { ServiceProvider } from "@/hooks/useServices";
-import { PlatformProvider } from "@/hooks/usePlatform";
-import { TooltipProvider } from "@/components/ui/tooltip";
-import { buildFileMentionMarkdown } from "@/mentions/mentionMarkdown";
+import { ConversationRowView } from "@/v4/ConversationRowView.js";
+import { ZCodeIntlProvider } from "@/i18n/IntlProvider.js";
+import { ServiceProvider } from "@/hooks/useServices.js";
+import { PlatformProvider } from "@/hooks/usePlatform.js";
+import { TooltipProvider } from "@/components/ui/tooltip.js";
+import { buildFileMentionMarkdown } from "@/mentions/mentionMarkdown.js";
 import "@/styles.css";
 const params = new URLSearchParams(location.search);
 const evidence: any[] = [];

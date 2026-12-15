@@ -8,7 +8,7 @@ import { ConversationTimeline } from "@/v4/ConversationTimeline.js";
 import "@/styles.css";
 
 const query = new URLSearchParams(location.search);
-const theme = query.get("theme") === "dark" ? "dark" : "light";
+const theme = query.get("theme") === "dark" ? ("dark" as const) : ("light" as const);
 const mobile = query.get("mobile") === "true";
 document.documentElement.className = `${theme} theme-zai-${theme}`;
 const count = Number(query.get("groups") ?? 40);

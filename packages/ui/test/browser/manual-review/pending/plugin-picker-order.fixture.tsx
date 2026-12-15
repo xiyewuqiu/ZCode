@@ -54,7 +54,7 @@ function Fixture() {
       <button data-testid="code" onClick={() => store.getState().setInterfaceMode("coding")}>
         Code
       </button>
-      <button data-testid="work" onClick={() => store.getState().setInterfaceMode("general")}>
+      <button data-testid="work" onClick={() => store.getState().setInterfaceMode("office")}>
         Work
       </button>
       <button data-testid="draft" onClick={() => setSessionId(null)}>
@@ -82,7 +82,7 @@ function Fixture() {
             workspacePath="/fixture"
             workspaceIdentity="ssh:fixture"
             sessionId={sessionId}
-            provider="zcode"
+            provider="glm"
             container={container}
           />
         </LexicalComposer>

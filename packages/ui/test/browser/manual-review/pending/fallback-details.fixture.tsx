@@ -2,6 +2,7 @@ import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { FallbackToolCallBlock } from "@/ToolCallBlocks/renderers/fallback.js";
 import type { ToolCallBlockRenderContext } from "@/ToolCallBlocks/shared.js";
+import { readRawToolCallFileSummaries } from "@/ToolCallBlocks/shared.js";
 import { buildToolDisplayModel } from "@/lib/toolDisplay.js";
 import { ZCodeIntlProvider } from "@/i18n/IntlProvider.js";
 import { TooltipProvider } from "@/components/ui/tooltip.js";
@@ -47,21 +48,38 @@ function Fixture() {
       {cases.map(({ id, ...fields }) => {
         const toolCall = {
           toolId: id,
-          name: "ListSessions",
+          // 依据：TaskChatToolCall 已把工具名字段改名为 toolName（kind 仅保留给旧快照/聚合分类），
+          // 旧的 name 字段不在类型里。
+          toolName: "ListSessions",
           kind: "other",
           title: "ListSessions",
           status: "completed",
           raw: { secret: "internal-metadata" },
           ...fields,
         } as ToolCallBlockRenderContext["toolCallNode"]["toolCall"];
+        // 一次构建供 displayModel 与 viewerSource 共用，避免重复解析同一份 toolCall。
+        const displayModel = buildToolDisplayModel(toolCall, "/example");
         const context = {
+          // 依据：ToolCallBlockRenderContext 新增了三个必填字段（与 ToolCallBlocks.tsx 的真实构造一致）：
+          // nestedToolRenderer（嵌套工具渲染器，兜底卡片不递归，用空组件占位）、
+          // viewerSource / rawFileSummaries（从 displayModel 与 raw 派生）。
+          nestedToolRenderer: () => null,
           toolCallNode: { toolCall, childToolCalls: [] },
           workspacePath: "/example",
           isRunning: toolCall.status === "running",
           statusLabel: toolCall.status,
           errorText: toolCall.error,
           childToolList: null,
-          displayModel: buildToolDisplayModel(toolCall, "/example"),
+          displayModel,
+          viewerSource: displayModel.viewerSource,
+          rawFileSummaries: readRawToolCallFileSummaries(toolCall.raw, {
+            toolName: toolCall.toolName,
+            kind: toolCall.kind,
+            title: toolCall.title,
+            input: toolCall.input,
+            output: toolCall.output,
+            raw: toolCall.raw,
+          }),
           theme,
         } as ToolCallBlockRenderContext;
         return (

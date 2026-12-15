@@ -56,7 +56,7 @@ function Fixture() {
           <MentionPlugin
             workspacePath={params.get("workspace")!}
             workspaceIdentity="ssh:test-host"
-            provider="zcode"
+            provider="glm"
             container={container}
           />
         </LexicalComposer>

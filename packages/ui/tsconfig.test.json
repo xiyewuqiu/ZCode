@@ -1,0 +1,37 @@
+{
+  // UI 测试夹具的类型门禁。
+  //
+  // 背景：packages/ui/tsconfig.json 只 include "src/**"，而 62 个浏览器夹具都在
+  // test/browser/manual-review/pending。它们既不在 vitest 白名单、也不在任何 npm
+  // script 里，typecheck 又看不到，于是删功能后 fixture 里指向已删模块的 import
+  // 能活整整一年（conversationShare / offpeak / highspeed / StatusCards 都是这样
+  // 烂掉的）。这个配置只补「它们能被类型系统看见」这一件事，不改夹具本身的运行方式。
+  //
+  // 用 noEmit + composite:false：夹具不需要产物，只做校验；非 composite 才能让
+  // tsc -p 独立跑而不要求被其他工程引用。
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": false,
+    "noEmit": true,
+    "declaration": false,
+    "declarationMap": false,
+    "sourceMap": false,
+    "lib": ["es2025", "dom", "dom.iterable"],
+    "types": ["node"],
+    "jsx": "react-jsx",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": ["test/**/*.ts", "test/**/*.tsx", "src/**/*.ts", "src/**/*.tsx"],
+  "exclude": ["dist", "node_modules"],
+  // 与主 tsconfig 一致地引用工作区包，否则 src 会去 node_modules 读旧的 dist 类型，
+  // 制造出主 typecheck 看不到的假错误（例如 V4InteractionDialogs 的 union 收窄）。
+  "references": [
+    { "path": "../provider" },
+    { "path": "../shared" },
+    { "path": "../design-runtime" },
+    { "path": "../services" },
+    { "path": "../rpc" }
+  ]
+}
