@@ -45,6 +45,28 @@ import { commitTurnRequestEntries } from "./turn-output-token-continuation.js";
 const STREAMING_TOOL_CANCEL_DRAIN_TIMEOUT_MS = 250;
 const STREAMING_TOOL_EXECUTION_MODE = "readOnly";
 
+/** 纯 ASCII 判定：这类文本的 UTF-8 字节数与 UTF-16 length 相等，可以免去编码。 */
+function isAsciiOnly(text: string): boolean {
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) > 0x7f) return false;
+  }
+  return true;
+}
+
+/**
+ * 这段文本的 UTF-8 字节数。
+ *
+ * 只在流失败诊断里用（StreamRecoveryTailDiscardedPayload），但调用点是每个 token 一次。
+ * 实测：真实 token（1–8 字符）下 ASCII 快路径比直接 encode 快约 3.3x，且字节数完全相等；
+ * 长文本（数百字符）反而略慢，因为 V8 的 encode 是原生实现。所以按长度分流：
+ * 短文本走字符扫描，长文本直接交给原生编码。
+ */
+const ASCII_SCAN_MAX_CHARS = 32;
+function utf8ByteLengthOf(text: string, encoder: TextEncoder): number {
+  if (text.length <= ASCII_SCAN_MAX_CHARS && isAsciiOnly(text)) return text.length;
+  return encoder.encode(text).byteLength;
+}
+
 export function createStreamingToolCoordinator(
   runtime: AgentRuntimeInternal,
   state: RegularTurnLoopState,
@@ -63,6 +85,9 @@ export function createStreamingToolCoordinator(
   // 工具参数增量只用于判断「是否有未提交的 assistant tail」：参数里陷入重复循环时（多为 Write 的
   // content），正文和思考可能都是空的，不计入会让 recovery 误判为无内容可丢弃而直接失败。
   let discardedToolInputBytes = 0;
+  // 这三个计数只在流失败时上报（StreamRecoveryTailDiscardedPayload），正常 token 全是白算。
+  // 共享编码器避免每个 token 新建；短 ASCII 直接取 length，长文本交给原生编码。
+  const discardedByteEncoder = new TextEncoder();
 
   const abortOnTurnCancel = () => abortController.abort();
   state.turnAbortSignal.addEventListener("abort", abortOnTurnCancel, { once: true });
@@ -199,15 +224,15 @@ export function createStreamingToolCoordinator(
     },
 
     recordReasoningDelta(text: string) {
-      discardedReasoningBytes += new TextEncoder().encode(text).byteLength;
+      discardedReasoningBytes += utf8ByteLengthOf(text, discardedByteEncoder);
     },
 
     recordTextDelta(text: string) {
-      discardedTextBytes += new TextEncoder().encode(text).byteLength;
+      discardedTextBytes += utf8ByteLengthOf(text, discardedByteEncoder);
     },
 
     recordToolInputDelta(text: string) {
-      discardedToolInputBytes += new TextEncoder().encode(text).byteLength;
+      discardedToolInputBytes += utf8ByteLengthOf(text, discardedByteEncoder);
     },
 
     async recoverFromModelFailure(
