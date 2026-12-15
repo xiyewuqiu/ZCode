@@ -158,5 +158,6 @@
   "packages/desktop/test/credential-keyring-assets.test.ts",
   "packages/desktop/test/stdioTapCredentialRedaction.test.ts",
   "scripts/test/audit-conversation-session-json-out.test.mjs",
-  "scripts/test/check-package-exports.test.mjs"
+  "scripts/test/check-package-exports.test.mjs",
+  "packages/shared/test/applyConversationDeltasBatched.test.ts"
 ]

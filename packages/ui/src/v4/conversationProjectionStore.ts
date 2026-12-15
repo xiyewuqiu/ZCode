@@ -7,7 +7,7 @@ import type { SessionLifecycleSnapshot } from "@zcode/shared";
 //   3. base 与状态同生共死——断档时状态未被污染，携当前水位重订阅，由服务端裁决 resume/snapshot。
 // 除 optimistic overlay（pending 命令展示）外，本 store 不产生任何 conversation 事实。
 import {
-  applyConversationDeltas,
+  applyConversationDeltasBatched,
   isDeterministicContentFault,
   parseConversationTopic,
   PROTOCOL_V4_LIMITS,
@@ -1000,7 +1000,8 @@ export class ConversationProjectionStore {
       }
       return;
     }
-    const applied = applyConversationDeltas(current, frame.payload.deltas);
+    // 用批量版本：一帧多条 delta 时只复制一次 rows.window，避免逐条复制退化成 O(N²)。
+    const applied = applyConversationDeltasBatched(current, frame.payload.deltas);
     // seq 是快照对齐水位（R-03），delta 帧应用完推进到帧右端点。
     const next = this.shareDeltaRows({ ...applied, seq: frame.toSeq }, frame.payload.deltas);
     // 先于 setState 登记分区：订阅方在同一次通知里读取新 rows 时，分区已就绪。
