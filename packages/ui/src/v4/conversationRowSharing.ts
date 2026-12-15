@@ -81,7 +81,11 @@ export class ConversationRowPool {
   }
 
   shareRow(topic: string, row: ConversationRow): ConversationRow {
+    // 行引用未变时不必递归比较：流式 upsert 常把同一个对象再送一遍，
+    // shareStructure(prev, prev) 会白走一整棵子树。remember 内部也有同样的早退，
+    // 所以这里直接返回即可，不需要重新登记。
     const prev = this.rows.get(this.key(topic, row.rowId))?.deref();
+    if (prev === row) return row;
     const shared = prev ? shareStructure(prev, row) : row;
     this.remember(topic, shared);
     return shared;

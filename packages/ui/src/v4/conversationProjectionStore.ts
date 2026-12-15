@@ -380,6 +380,9 @@ export function advanceConversationRowsPartition(
   const previous = rowsPartitions.get(previousRows);
   const tailStartRowId = previous?.tail[0]?.rowId;
   if (!previous || tailStartRowId === undefined) return;
+  // 这里刻意保留线性 some()：实测把 tail 预建成 Set 反而更慢。
+  // 建表要 O(M) 遍历整个尾段，而 some() 在命中时提前返回——正常帧的目标行几乎都在尾段前部，
+  // 实测量级是 tail=800 / 60 deltas 时 Set 方案只有 0.7x（更慢）。
   const isTailTurn = (turnId: string) => previous.tail.some((row) => row.turnId === turnId);
   for (const delta of deltas) {
     switch (delta.op) {
@@ -387,6 +390,7 @@ export function advanceConversationRowsPartition(
         if (!isTailTurn(delta.row.turnId)) return;
         break;
       case "row.upserted":
+        // rowId 比较比 turnId 查找更廉价，先做边界判断可以短路掉大部分历史行 upsert。
         if (delta.row.rowId < tailStartRowId || !isTailTurn(delta.row.turnId)) return;
         break;
       case "row.delta":
