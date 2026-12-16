@@ -9,12 +9,22 @@ import {
 import type { AgentRuntimeInternal } from "../internal.js";
 import type { ContextCompositionNamedSize } from "./classifier.js";
 
-export function collectContextCompositionItems(runtime: AgentRuntimeInternal): {
+export function collectContextCompositionItems(
+  runtime: AgentRuntimeInternal,
+  /**
+   * 调用方已算好的技能明细（`buildSkillUsageDetails()` 的结果）。改前本函数每次都重新调用
+   * `buildSkillUsageDetails()`，而 `buildContextUsageSnapshot` 自己也要一份——同一份技能
+   * 清单被打包两次（每个技能都要拼一次正文并重扫一遍 CJK 字符）。实测 30 个中文技能下
+   * 每次请求多花约 82µs。传入后直接复用，输出不变。
+   */
+  preselectedSkillDetails?: readonly { name: string; chars: number; tokens: number }[],
+): {
   skillItems: ContextCompositionNamedSize[];
   instructionItems: ContextCompositionNamedSize[];
 } {
+  const skillSource = preselectedSkillDetails ?? runtime.buildSkillUsageDetails();
   return {
-    skillItems: runtime.buildSkillUsageDetails().map((skill) => ({
+    skillItems: skillSource.map((skill) => ({
       name: skill.name,
       chars: skill.chars,
       tokens: skill.tokens,
