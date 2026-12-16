@@ -202,9 +202,22 @@ export async function persistUserPrompt(
     return;
   }
 
-  await this.persistMessage(message, traceContext);
-  for (const part of parts) {
-    await this.persistPart(part, traceContext);
+  // 修复原因：原先 message 与 parts 各自 autocommit，任一 part 写失败（附件元数据过大、
+  // 磁盘错误、store 关闭）都会留下「没有正文的 user 消息」或「缺附件的 user 消息」，
+  // 冷恢复后这一轮用户输入内容丢失或渲染成空轮。store 已有 commitMessageBundle 事务入口
+  // （合成提醒与 promoteSessionInput 都在用），真正由用户发起的输入反而没用上。
+  // 这里改走同一事务，保证 message 与全部 parts 要么全落盘、要么全不落。
+  if (this.sessionStore.commitMessageBundle) {
+    await this.sessionStore.commitMessageBundle({
+      sessionID: this.sessionId,
+      messages: [{ info: message, parts }],
+    });
+  } else {
+    // 没有事务能力的最小 store（测试替身）退回逐条写入，行为与修复前一致。
+    await this.persistMessage(message, traceContext);
+    for (const part of parts) {
+      await this.persistPart(part, traceContext);
+    }
   }
   // 全部落盘成功后才推进锚点，保证失败时不会留下指向不存在消息的指针。
   this.latestConversationMessageId = messageID;
