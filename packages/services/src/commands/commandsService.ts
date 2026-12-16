@@ -20,6 +20,7 @@ import {
   type ZCodeCommand,
 } from "@zcode/shared";
 import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "@zcode/shared";
+import { isPathWithin } from "@zcode/shared/node";
 import type { ICommandsService } from "./commands.js";
 import { CommandFileParser, type CommandFileFormat } from "./commandFileParser.js";
 import { readInstalledPluginRoots } from "#src/plugins/installedPluginRoots.js";
@@ -265,14 +266,9 @@ function resolveInside(rootPath: string, rawPath: string): string | null {
     return null;
   }
   const resolved = resolve(rootPath, rawPath);
-  const relativePath = relative(rootPath, resolved);
-  if (
-    relativePath === "" ||
-    (!relativePath.startsWith("..") && !relativePath.includes(`..${sep}`))
-  ) {
-    return resolved;
-  }
-  return null;
+  // 包含判定统一走 shared 的单点实现：这里原来手写的版本只查 ".." 前缀与 `..${sep}` 子串，
+  // 漏了 isAbsolute 与 ".." 精确匹配两种形态，与其它服务也不一致。
+  return isPathWithin(rootPath, resolved) ? resolved : null;
 }
 
 async function scanOfficialPluginCacheRoots(pluginStorageRoot: string): Promise<string[]> {

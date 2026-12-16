@@ -3,9 +3,9 @@
  *
  * This subpath must not be imported by renderer/browser bundles.
  */
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { BlockList, isIP } from "node:net";
 import { homedir, userInfo } from "node:os";
-import { join, resolve } from "node:path";
 
 export const ZCODE_CONTEXT_INDEX_ROOT_ENV = "ZCODE_CONTEXT_INDEX_ROOT";
 
@@ -81,6 +81,31 @@ export {
   type NodeSelfResourceSampler,
   type NodeSelfResourceSamplerOptions,
 } from "./node/nodeSelfResourceTelemetry.js";
+
+// ============================================================
+// 路径包含判定（唯一实现）
+// ============================================================
+
+/**
+ * `path` 严格位于 `root` 之内（不包含 `root` 自身）。
+ *
+ * 修复原因（安全）：仓库里至少有 3 处手写同一个判断——commandsService、skillsService、
+ * subagentsService 各写一份，写法还互不相同：有的只查 `startsWith("..")`，
+ * 有的额外查 `` `..${sep}` ``，只有一处查了 `isAbsolute`。这类判定漏掉任何一种形态
+ * 就是路径穿越的绕过入口。统一到这里后修一处即全场生效。
+ *
+ * 四个必须排除的形态：空串（root 自身）、`..`（父目录）、
+ * 以 `` `..${sep}` `` 开头（祖先目录）、绝对路径（Windows 跨盘符时 relative 直接回绝对路径）。
+ */
+export function isPathWithin(root: string, path: string): boolean {
+  const relativePath = relative(resolve(root), resolve(path));
+  return (
+    relativePath !== "" &&
+    relativePath !== ".." &&
+    !relativePath.startsWith(`..${sep}`) &&
+    !isAbsolute(relativePath)
+  );
+}
 
 // ============================================================
 // 公网出口 IP 判定（唯一实现）
