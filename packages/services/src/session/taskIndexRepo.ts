@@ -21,10 +21,7 @@ import type {
 
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import { getTasksDatabasePath } from "#src/paths.js";
-import {
-  createProjectDataRepository,
-  projectStorage,
-} from "#src/project-storage/index.js";
+import { createProjectDataRepository, projectStorage } from "#src/project-storage/index.js";
 import { prepareTasksDatabase } from "#src/session/tasksDatabase/schema.js";
 
 const require = createRequire(import.meta.url);
@@ -195,10 +192,7 @@ function readPresentation(row: TaskIndexRow): ZCodeTaskMeta {
     }
     warnCorruptMetaOnce(row.task_id, describeMetaIssue(parsed.error));
   } catch (error) {
-    warnCorruptMetaOnce(
-      row.task_id,
-      error instanceof Error ? error.message : String(error),
-    );
+    warnCorruptMetaOnce(row.task_id, error instanceof Error ? error.message : String(error));
   }
 
   // meta_json 损坏时的降级读取：不能给出的字段（如 title）只能留空，
@@ -661,7 +655,7 @@ export class TaskIndexRepo {
           this.writeRecord({
             meta: {
               ...params.meta,
-                          },
+            },
             pinned: existing?.pinned === 1,
             archived: existing?.archived === 1,
             deleted: existing?.deleted === 1,
@@ -771,9 +765,7 @@ export class TaskIndexRepo {
         });
         // 删除事实交给 CLI；独立的 pending_delete 保留已接受命令，断线后继续对账。
         database
-          .prepare(
-            "UPDATE tasks SET pending_delete=1 WHERE workspace_key=? AND task_id=?",
-          )
+          .prepare("UPDATE tasks SET pending_delete=1 WHERE workspace_key=? AND task_id=?")
           .run(row.workspace_key, row.task_id);
         database.exec("COMMIT");
         return meta;
@@ -1242,6 +1234,16 @@ export class TaskIndexRepo {
     await this.ensureReady();
     const row = this.getTaskRow(params);
     if (!row || row.deleted === 1) {
+      return null;
+    }
+    // 修复原因：project-repository 在「创建归属先于 CLI 首发」和「fork ACK 对 UI 可见前」
+    // 会插入一条只带 task_id / workspace 的预留行，meta_json 走列默认值 '{}'、
+    // created_at 写 0。这类行不是任务事实——列表查询用 cli_created_at IS NOT NULL
+    // 把它们过滤掉了，但单任务读取没有，于是每个未完成首发的会话都会在读取时
+    // 触发一次「meta_json 非法」并把空壳 meta 当成真实任务返回。
+    // 实测用户库 87 行里有 34 行是这种预留行（39%）。
+    // 与列表查询保持同一口径：没有 CLI 事实的行不是会话，直接视为不存在。
+    if (row.cli_created_at === null || row.cli_created_at === undefined) {
       return null;
     }
     return rowToMeta(row);
