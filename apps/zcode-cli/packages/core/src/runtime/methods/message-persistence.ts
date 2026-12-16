@@ -67,8 +67,16 @@ export async function persistUserPrompt(
     epilogueStart?: number;
   },
 ): Promise<void> {
-  this.latestConversationMessageId = messageID;
-  if (!this.sessionStore) return;
+  // 修复原因：原先在落盘之前就推进 latestConversationMessageId，且失败时不回滚。
+  // 这些指针是下游的持久化锚点——压缩用它当总结边界、时间线用它当父消息、
+  // 目标校验用它当锚点。落盘失败（库被锁、磁盘满、store 已关闭）后，
+  // 下一次写入会以一条从未落盘的消息为父锚，撞外键级联，
+  // 或让压缩跳过一条实际不存在的消息，冷恢复后内存与磁盘结构分叉。
+  // 没有 sessionStore 时不落盘，指针推进不受影响。
+  if (!this.sessionStore) {
+    this.latestConversationMessageId = messageID;
+    return;
+  }
 
   const created = Date.now();
   const tools = Object.fromEntries(this.getTools().map((tool) => [tool.name, true]));
@@ -198,6 +206,8 @@ export async function persistUserPrompt(
   for (const part of parts) {
     await this.persistPart(part, traceContext);
   }
+  // 全部落盘成功后才推进锚点，保证失败时不会留下指向不存在消息的指针。
+  this.latestConversationMessageId = messageID;
 }
 
 export async function persistSyntheticUserNotice(
@@ -312,12 +322,19 @@ export async function persistAssistantMessage(
   traceContext: TraceContext,
   model?: Model,
 ): Promise<void> {
-  this.latestConversationMessageId = messageID;
-  this.latestAssistantMessageId = messageID;
-  if (traceContext.turnId) {
-    this.latestAssistantTurnId = traceContext.turnId;
+  // 与 persistUserPrompt 同理：三个锚点必须在落盘成功后才推进。
+  // 无 sessionStore 时不落盘，指针直接推进即可。
+  const advanceAnchors = () => {
+    this.latestConversationMessageId = messageID;
+    this.latestAssistantMessageId = messageID;
+    if (traceContext.turnId) {
+      this.latestAssistantTurnId = traceContext.turnId;
+    }
+  };
+  if (!this.sessionStore) {
+    advanceAnchors();
+    return;
   }
-  if (!this.sessionStore) return;
   const selection = this.getSessionModelSelection();
   const providerId =
     model?.providerId ?? (selection && createModelProviderId(selection.providerId));
@@ -365,6 +382,8 @@ export async function persistAssistantMessage(
     },
     traceContext,
   );
+  // 落盘成功后才推进锚点。
+  advanceAnchors();
 }
 
 export async function persistMessage(

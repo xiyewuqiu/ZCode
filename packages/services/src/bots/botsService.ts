@@ -285,6 +285,17 @@ function validateBotConfig(config: BotsConfigFile, candidate: BotConfig): void {
   if (!candidate.id.trim()) {
     throw new Error("Bot id is required.");
   }
+  // webhook provider 没有轮询凭据，回调端点只靠 webhookSecret 认证。
+  // 未配置 secret 的回调端点等于对本机任意页面开放（回调是 CORS 简单请求，无 preflight），
+  // 因此启用时必须强制配置。已是历史遗留的未配置 bot 仍会被读取，
+  // 但认证侧已改为 fail-closed，不会在缺少期望密钥时放行。
+  if (
+    candidate.enabled &&
+    candidate.provider === "webhook" &&
+    !candidate.webhookSecretRef?.trim()
+  ) {
+    throw new Error("An enabled webhook bot requires a webhook secret.");
+  }
   if (candidate.enabled && candidate.providerUserId?.trim()) {
     const duplicateBinding = config.bots.find(
       (bot) =>
@@ -3434,9 +3445,7 @@ export function createBotsService(
     const after = await readProjectCatalog(deps);
     const host = before.directory.hosts.find((item) => item.id === current.hostId);
     const retainedEntries = before.directory.entries.filter(
-      (entry) =>
-        entry.hostId === current.hostId &&
-        entry.projectId === current.projectId,
+      (entry) => entry.hostId === current.hostId && entry.projectId === current.projectId,
     );
     // 同一 ID 移除再添加也是新 admission；不能将旧 owner 的 prepare 结果保存为新绑定。
     if (
@@ -3861,7 +3870,11 @@ export function createBotsService(
       const bot = findBot(config, inbound.botId);
       if (bot?.provider === "webhook" && bot.webhookSecretRef) {
         const expectedSecret = await deps.credentialService.load(bot.webhookSecretRef);
-        if (expectedSecret && expectedSecret !== inboundSecret) {
+        // 修复原因：原判断 `expectedSecret && expectedSecret !== inboundSecret` 在
+        // credentialService.load 返回 null 时（密钥文件缺失、损坏或 keyring 不可用）
+        // 短路为假，整段校验被跳过——等于「读不到密钥就不校验」，是 fail-open。
+        // 认证必须 fail-closed：期望值读不到时同样拒绝。
+        if (!expectedSecret || expectedSecret !== inboundSecret) {
           replies.push(createOutbound(inbound.actor, msg(locale, "webhookSecretInvalid")));
           continue;
         }
@@ -3878,7 +3891,7 @@ export function createBotsService(
             : typeof payloadHeader?.token === "string"
               ? payloadHeader.token
               : undefined;
-        if (expectedToken && expectedToken !== inboundToken) {
+        if (!expectedToken || expectedToken !== inboundToken) {
           replies.push(createOutbound(inbound.actor, msg(locale, "webhookSecretInvalid")));
           continue;
         }
