@@ -4,6 +4,7 @@ import { pauseAutomationsForArchivedTask } from "#src/session/automationRepo.js"
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname } from "node:path";
+import type { z } from "zod";
 import {
   isRemoteWorkspaceIdentity,
   normalizeAgentProviderToZCodeAgent,
@@ -101,6 +102,31 @@ const TASK_SEARCH_SNIPPET_MAX_CHARS = 140;
 const TASK_SEARCH_SNIPPET_LIMIT = 4;
 const logger = createServiceLogger("task-index-repo");
 
+/**
+ * 已报告过损坏的行，避免 `listTaskList` 每次都重复刷同一条 warn。
+ *
+ * 背景：实测用户库里存在 meta_json 为 `{}` 的行（迁移/早期写入留下的孤儿），
+ * schema 解析必然失败。原实现每次列举任务都会 warn 一次，两天产生几十条同义日志，
+ * 反而把真正的异常淹没。损坏行是持久事实，每个 taskId 报一次即可。
+ */
+const reportedCorruptMetaTaskIds = new Set<string>();
+
+/** 把 zod 的首个问题压成一行，便于在日志里直接看出缺哪个字段。 */
+function describeMetaIssue(error: z.ZodError): string {
+  const first = error.issues[0];
+  if (!first) return "unknown";
+  const path = first.path.length > 0 ? first.path.join(".") : "(root)";
+  return `${path}: ${first.message}`;
+}
+
+function warnCorruptMetaOnce(taskId: string, reason: string): void {
+  if (reportedCorruptMetaTaskIds.has(taskId)) return;
+  reportedCorruptMetaTaskIds.add(taskId);
+  logger.warn(undefined, `task index meta 损坏，已降级读取 taskId=${taskId}`, {
+    reason,
+  });
+}
+
 function workspaceKey(params: { workspacePath: string; workspaceIdentity?: string }): string {
   return resolveWorkspaceKey(params);
 }
@@ -167,15 +193,17 @@ function readPresentation(row: TaskIndexRow): ZCodeTaskMeta {
         titleOverridden: row.title_overridden === 1,
       };
     }
-    logger.warn(
-      undefined,
-      `读取 task index meta_json 非法 taskId=${row.task_id}`,
-      parsed.error.flatten(),
-    );
+    warnCorruptMetaOnce(row.task_id, describeMetaIssue(parsed.error));
   } catch (error) {
-    logger.warn(undefined, `读取 task index meta_json 失败 taskId=${row.task_id}`, error);
+    warnCorruptMetaOnce(
+      row.task_id,
+      error instanceof Error ? error.message : String(error),
+    );
   }
 
+  // meta_json 损坏时的降级读取：不能给出的字段（如 title）只能留空，
+  // 但时间戳与 mode 在 tasks 表上有索引列，优先用列而不是硬写 0——
+  // 否则 UI 侧按 createdAt 排序会把损坏行全部挤到 1970，混在正常任务之间。
   return {
     taskId: row.task_id,
     traceId: `zcode-${row.task_id}`,
@@ -183,8 +211,8 @@ function readPresentation(row: TaskIndexRow): ZCodeTaskMeta {
     titleOverridden: row.title_overridden === 1,
     workspacePath: row.workspace_path,
     workspaceIdentity,
-    createdAt: 0,
-    updatedAt: 0,
+    createdAt: row.created_at ?? 0,
+    updatedAt: row.updated_at ?? row.created_at ?? 0,
     mode: row.mode as ZCodeTaskMeta["mode"],
     model: row.model ?? undefined,
     // 旧行 provider 列可能残留三方 CLI 值；meta 回退投影时统一归一为 glm。
