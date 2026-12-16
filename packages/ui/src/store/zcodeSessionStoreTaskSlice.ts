@@ -11,7 +11,7 @@ import {
   type ZCodeTaskMeta,
 } from "@zcode/shared";
 import type { ZCodeUiError } from "@/lib/zcodeUiError.js";
-import { removeTaskFromHistory } from "@/lib/taskNavigationHistory.js";
+import { clearWorkspaceNavHistory, removeTaskFromHistory } from "@/lib/taskNavigationHistory.js";
 import { mergeTaskWithOptimisticMeta } from "@/lib/zcodeTaskMetaMerge.js";
 import type {
   ConfigOptionsStatus,
@@ -889,6 +889,27 @@ export function createTaskSlice(set: SetFn) {
         return {
           ...workspaceUpdate,
           taskNavHistory: removeTaskFromHistory(state.taskNavHistory, taskId),
+        };
+      });
+    },
+
+    removeWorkspaceState: (workspacePath: string, workspaceIdentity?: string) => {
+      // 项目移除是 workspace 桶的唯一明确生命周期终点。桶里全是派生缓存
+      // （taskListCache / taskRuntimeByTaskId / configOptions / 草稿状态），
+      // 权威事实在 Host 与 sqlite；重新打开项目会自然重建，因此整体丢弃是安全的。
+      const workspaceKey = resolveWorkspaceStateKey(workspacePath, workspaceIdentity);
+      set((state) => {
+        // identity 桶与 path 桶都要清：历史版本可能只写过其中一个。
+        if (!state.workspaces[workspaceKey] && !state.workspaces[workspacePath]) {
+          return state;
+        }
+        const nextWorkspaces = { ...state.workspaces };
+        delete nextWorkspaces[workspaceKey];
+        delete nextWorkspaces[workspacePath];
+        return {
+          ...state,
+          workspaces: nextWorkspaces,
+          taskNavHistory: clearWorkspaceNavHistory(state.taskNavHistory, workspaceKey),
         };
       });
     },
