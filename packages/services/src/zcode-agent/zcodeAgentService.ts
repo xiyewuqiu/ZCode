@@ -1571,11 +1571,39 @@ export function createZCodeAgentService(
     client: ZCodeProtocolClient;
     reason: string;
   }): Promise<void> {
-    await params.client.request(
-      zcodeProtocolMethods.providerRefreshRegistry,
-      { reason: params.reason },
-      zcodeProviderRefreshRegistryResultSchema,
-    );
+    // 修复原因：这条请求原先走协议默认 3 分钟超时，且超时会触发
+    // 「disposing stale protocol client」——整个 CLI 进程被回收。
+    // 实测日志里能看到完整连锁：provider/refreshRegistry 超时(180006ms)
+    // → 同连接的 subscribeConversationV4 被连带超时(180006.5ms)
+    // → renderer「v4 conversation subscription failed」(180028ms)，
+    // 用户体感是「打开会话卡三分钟然后失败」。
+    //
+    // 两处收紧：
+    // 1. 超时上限从默认 3 分钟收到 30 秒——配置刷新本就该是快操作，
+    //    让它长期占着会话首帧之前的关键路径是错的。
+    // 2. 关闭超时连接失效判定：刷新失败最多让本次仍用旧配置，
+    //    绝不该连带杀掉正在服务的进程。
+    //
+    // 失败在这里就地收敛而不是抛给调用方：9 处调用点全部没有 catch，
+    // 且多处位于「provider-ready 后启动等待会话」这类关键路径上，
+    // 抛错会直接中断启动流程、连带后续订阅一起失败。刷新 Registry 只是
+    // 「让新配置尽快生效」的优化动作，不是会话可用性的前提。
+    try {
+      await params.client.request(
+        zcodeProtocolMethods.providerRefreshRegistry,
+        { reason: params.reason },
+        zcodeProviderRefreshRegistryResultSchema,
+        {
+          timeoutMs: 30_000,
+          invalidateConnectionOnTimeout: false,
+        },
+      );
+    } catch (error) {
+      logger.warn(undefined, "provider registry 刷新失败，继续使用现有配置", {
+        reason: params.reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   function enqueueInteractionPreferenceSync(params: {
