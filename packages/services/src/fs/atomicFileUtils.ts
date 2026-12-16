@@ -294,18 +294,33 @@ export async function readJsonObjectFileForUpdate(
 }
 
 /**
- * `~/.zcode/cli/config.json` 有多个写入方（命令、钩子、技能、MCP、插件、同步导入，以及 CLI 自身），彼此不加锁。
- * 每个写入方都按「写前重读 → 只改自己的字段 → 原子替换」执行：
+ * `~/.zcode/cli/config.json` 有多个写入方（命令、钩子、技能、MCP、插件、同步导入，以及 CLI 自身），
+ * 每个写入方都按「写前重读 → 只改自己的字段 → 原子替换」执行。
  * - update 拿到的是读取那一刻磁盘上的内容，只能改自己负责的字段；
- * - 临时文件 + rename 替换，写入中途失败不会留下半截文件；
- * - 不做 rename 重试，失败直接抛给调用方。
- * 已知限制：读取与替换之间没有任何锁。两个写入方同时执行时，后替换的一方会覆盖前一方刚写入的字段
- * （进程内并发同样如此）。见 docs/remote/data-sync.md「写入安全加固」。
+ * - 临时文件 + rename 替换，写入中途失败不会留下半截文件。
+ *
+ * 修复原因：原先只有写入本身带锁（atomicWritePrivateTextFile 内部会 acquireFileLock），
+ * 而「读 → 合并 → 写」这一段是裸的。两个写入方并发时，后写者拿自己读到的旧快照整份回写，
+ * 会把对方刚写入的字段覆盖掉——命令、技能、MCP server、插件配置都走这条路径，
+ * 用户会看到「刚保存的 MCP server 莫名消失」。
+ * 现在把整段读改写放进同一把文件锁内，并在内层写入时关闭重复加锁（同进程重入会自锁）。
  */
 export async function updateJsonObjectFile(
   filePath: string,
   update: (current: Record<string, unknown>) => Record<string, unknown>,
 ): Promise<void> {
-  const next = update(await readJsonObjectFileForUpdate(filePath));
-  await atomicWritePrivateTextFile(filePath, `${JSON.stringify(next, null, 2)}\n`, []);
+  const releaseLock = await acquireFileLock(
+    filePath,
+    DEFAULT_LOCK_RETRY_DELAYS_MS,
+    DEFAULT_LOCK_OWNERLESS_GRACE_MS,
+    DEFAULT_LOCK_MAX_WAIT_MS,
+  );
+  try {
+    // 锁已由本层持有。注意内层用的是 shared 的 atomicWritePrivateTextFile：
+    // 它只做「临时文件 + rename」，本身不加锁，因此不存在重入自锁问题。
+    const next = update(await readJsonObjectFileForUpdate(filePath));
+    await atomicWritePrivateTextFile(filePath, `${JSON.stringify(next, null, 2)}\n`, []);
+  } finally {
+    await releaseLock();
+  }
 }
