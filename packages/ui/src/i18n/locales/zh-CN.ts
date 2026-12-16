@@ -5064,6 +5064,9 @@ const zhCN: Record<string, string> = {
   "settings.modelProvider.fetchRemoteModels.clearAll": "取消全选",
   "settings.modelProvider.fetchRemoteModels.alreadyConfigured": "已配置",
   "settings.modelProvider.fetchRemoteModels.partialFailure": "以下模型添加失败：{models}",
+  "settings.modelProvider.fetchRemoteModels.loading": "正在拉取模型列表…",
+  "settings.modelProvider.fetchRemoteModels.empty":
+    "远程接口没有返回任何模型，请检查 Base URL 与 API Key。",
   "settings.modelProvider.modelId": "模型 ID",
   "settings.modelProvider.modelDisplayName": "显示名称",
   "settings.modelProvider.modelApiFormat.anthropic": "Anthropic Messages",

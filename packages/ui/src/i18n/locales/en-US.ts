@@ -5434,6 +5434,9 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.fetchRemoteModels.clearAll": "Clear all",
   "settings.modelProvider.fetchRemoteModels.alreadyConfigured": "Configured",
   "settings.modelProvider.fetchRemoteModels.partialFailure": "Failed to add: {models}",
+  "settings.modelProvider.fetchRemoteModels.loading": "Fetching model list…",
+  "settings.modelProvider.fetchRemoteModels.empty":
+    "The remote endpoint returned no models. Check the Base URL and API key.",
   "settings.modelProvider.modelId": "Model ID",
   "settings.modelProvider.modelDisplayName": "Display name",
   "settings.modelProvider.modelApiFormat.anthropic": "Anthropic messages",

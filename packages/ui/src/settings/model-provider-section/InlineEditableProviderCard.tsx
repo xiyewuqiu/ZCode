@@ -246,6 +246,7 @@ export function InlineEditableProviderCard({
     const resolvedBaseUrl = provider.config.api?.baseUrl ?? "";
     const resolvedApiKey = getProviderFormApiKey(provider);
     const resolvedLabel = getProviderFormLabel(provider);
+    const resolvedProxyMode = provider.config.proxyMode ?? "inherit";
     if (providerIdRef.current !== provider.providerId) {
       providerIdRef.current = provider.providerId;
       nameEditProviderIdRef.current = null;
@@ -269,6 +270,9 @@ export function InlineEditableProviderCard({
     syncField("apiFormat", resolvedApiFormat, setApiFormat);
     syncField("baseUrlValue", resolvedBaseUrl, setBaseUrlValue);
     syncField("apiKeyValue", resolvedApiKey, setApiKeyValue);
+    // proxyMode 没有独立的受控 state（展示值直接读 provider.config），但 draftRef 是保存的事实来源。
+    // 切换供应商时若不同步，会带着上一个供应商的出口策略保存，把 A 的代理设置写到 B 上。
+    syncField("proxyMode", resolvedProxyMode, () => undefined);
   }, [provider]);
 
   const markDraftDirty = useCallback((field: keyof ProviderDraftValues) => {
@@ -766,6 +770,12 @@ export function InlineEditableProviderCard({
   const isAccountProvider = provider.config.access?.type === "zhipu-account";
   const isApiKeyProvider = isApiKeyAccess(provider.config.access);
   const effectiveHeaderVisible = headerVisible && statusSection === undefined;
+  // 账号授权型供应商没有可直接用于发现端点的 apiKey，Agent 侧会直接拒绝（no-credentials）；
+  // 不隐藏按钮等于给用户一个点了必然报错的入口。
+  const fetchRemoteModelsTarget =
+    onFetchRemoteModels && !readOnlyEndpoints && !isAccountProvider
+      ? () => onFetchRemoteModels(provider.providerId)
+      : undefined;
 
   return (
     <div className="space-y-3">
@@ -872,9 +882,7 @@ export function InlineEditableProviderCard({
           onAddModel={handleAddModel}
           onReorderModelIds={onReorderModelIds ? handleReorderModelIds : undefined}
           settingsRevision={settingsRevision ?? 0}
-          {...(onFetchRemoteModels && !readOnlyEndpoints
-            ? { onFetchRemoteModels: () => onFetchRemoteModels(provider.providerId) }
-            : {})}
+          {...(fetchRemoteModelsTarget ? { onFetchRemoteModels: fetchRemoteModelsTarget } : {})}
         />
       </div>
     </div>
