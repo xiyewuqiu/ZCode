@@ -3,7 +3,7 @@ import { access, appendFile, cp, mkdir, realpath, rm, readFile, readdir } from "
 import { existsSync, type Dirent } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type {
   ZCodeProvider,
@@ -686,7 +686,7 @@ function resolveInside(rootPath: string, rawPath: string): string | null {
     return null;
   }
   const resolved = resolve(rootPath, rawPath);
-  // 包含判定统一走 shared 的单点实现：这里原来手写的版本只查 ".." 前缀与 `..${sep}` 子串，
+  // 包含判定统一走 shared 的单点实现：这里原来手写的版本只查父目录前缀与路径分隔符子串，
   // 漏了 isAbsolute 与 ".." 精确匹配两种形态，与其它服务也不一致。
   return isPathWithin(rootPath, resolved) ? resolved : null;
 }

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, readlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { isPathWithin as sharedIsPathWithin } from "@zcode/shared/node";
 import type { DataSyncItemSignature } from "@zcode/shared";
 
