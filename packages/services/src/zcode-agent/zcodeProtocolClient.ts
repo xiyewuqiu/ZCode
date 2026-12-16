@@ -34,6 +34,16 @@ export interface ZCodeProtocolRequestTimeoutEvent {
   method: ZCodeProtocolClientMethod;
   requestId: ZCodeProtocolRequestId;
   timeoutMs: number;
+  /**
+   * 该请求的用途标记（如 context_file_summary / context_lineage）。
+   *
+   * 修复原因：后台可降级请求（上下文摘要、血缘增强）与用户主动请求共用同一条
+   * workspace/generateText 通道，超时处理器原本无法区分，于是后台摘要超时也会
+   * 触发「杀整个 CLI 进程」。实测日志里 18 次 generateText 超时中有多次来自
+   * 这类后台来源，代价是用户正在使用的会话被连带重建。
+   * 把 querySource 带到超时事件上，让消费方可以只回收请求、不回收进程。
+   */
+  querySource?: string;
 }
 
 interface PendingRequest<T> {

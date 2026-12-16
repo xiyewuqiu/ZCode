@@ -2029,6 +2029,10 @@ export function createLocalServices(options: {
         querySource,
         signal: input.signal,
         requestTimeoutMs: 30_000,
+        // 后台摘要/血缘是可降级请求：超时只放弃本次结果，不能因此回收
+        // 用户正在使用的 Agent 进程。实测日志里 generateText 超时多次来自
+        // 这条链路，代价是用户当前会话被连带重建。
+        degradableOnTimeout: true,
       });
       return result.text;
     },

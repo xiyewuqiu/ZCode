@@ -5278,6 +5278,9 @@ export function createZCodeAgentService(
           {
             signal: params.signal,
             ...(params.requestTimeoutMs ? { timeoutMs: params.requestTimeoutMs } : {}),
+            // 可降级请求（后台摘要、血缘增强）超时只放弃本次结果；
+            // 否则用户正在使用的会话会被连带杀进程重建。
+            ...(params.degradableOnTimeout ? { invalidateConnectionOnTimeout: false } : {}),
           },
         );
       } finally {

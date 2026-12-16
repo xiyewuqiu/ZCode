@@ -518,6 +518,20 @@ export function createZCodeTaskIndexSyncer(
         broadcastReason: "task_status_changed",
       });
     } catch (error) {
+      // runtime 不驻留是预期状态而非故障：existing-only 策略下，会话被去激活后
+      // readSession 必然报 "Session runtime is not ready"。订阅路径
+      // （activateIndexSubscribe / activateConfigSubscribe）对同一错误是
+      // suspendWorkspaceAfterRuntimeUnavailable 后静默返回，回源路径却 warn，
+      // 于是每次 inactive 会话完成一轮都会刷一条「同步失败」——实测日志里同一
+      // taskId 连续多轮重复出现，把真正的同步故障淹没了。
+      // 这里对齐订阅路径的处理：不当作失败，也不重试（下次激活会自然回源）。
+      if (isRuntimeUnavailableError(error)) {
+        logger.debug("task index 回源跳过：runtime 未驻留", {
+          taskId: target.sessionId,
+          reason,
+        });
+        return;
+      }
       logger.warn(
         undefined,
         `回源同步 task index 行失败 reason=${reason} taskId=${target.sessionId}`,
