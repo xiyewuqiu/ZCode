@@ -97,7 +97,8 @@
     "./memory-diagnostics": {
       "types": "./dist/memory-diagnostics/index.d.ts",
       "import": "./dist/memory-diagnostics/index.js"
-    }
+    },
+    "./network/proxy-fetch": "./src/network/proxy-fetch.ts"
   },
   "scripts": {
     "build": "tsc",

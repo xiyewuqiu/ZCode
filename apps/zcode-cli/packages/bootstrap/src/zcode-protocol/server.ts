@@ -76,6 +76,7 @@ import {
 import {
   readWorkspacePresentation,
   testProviderModelConnectivity,
+  listProviderRemoteModels,
 } from "./workspace-model-runtime.js";
 import {
   addPluginMarketplace,
@@ -895,6 +896,9 @@ export class ZCodeProtocolAgentServer {
         return this.cancelWorkspaceGenerateText(request.params);
       case zcodeProtocolMethods.providerTestModelConnectivity:
         return await testProviderModelConnectivity(this.context, request.params);
+      case zcodeProtocolMethods.providerListRemoteModels:
+        // 与连接测试一致：不接请求级 abort，探测本身有内部超时兜底。
+        return await listProviderRemoteModels(this.context, request.params);
       case zcodeProtocolMethods.workspaceMcpTrust:
         return await setWorkspaceMcpTrust(this.context, request.params);
       case zcodeProtocolMethods.mcpList:

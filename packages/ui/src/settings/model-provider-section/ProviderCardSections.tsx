@@ -12,9 +12,14 @@ import type {
 } from "@/lib/providerSettingsFormTypes.js";
 import type { ModelConnectivityResult } from "@zcode/shared";
 import type { ProviderApiType } from "@zcode/provider";
+import type { RemoteModelListingResult } from "@zcode/services";
 import {
   TID_MODEL_PROVIDER_ADD_MODEL_BUTTON,
   TID_MODEL_PROVIDER_BASE_URL_INPUT,
+  TID_MODEL_PROVIDER_FETCH_REMOTE_BUTTON,
+  TID_MODEL_PROVIDER_FETCH_REMOTE_CONFIRM,
+  TID_MODEL_PROVIDER_FETCH_REMOTE_ERROR,
+  TID_MODEL_PROVIDER_FETCH_REMOTE_PANEL,
   TID_MODEL_PROVIDER_MODEL_DELETE_BUTTON,
   TID_MODEL_PROVIDER_MODEL_INPUT,
   TID_MODEL_PROVIDER_NAME_EDIT_BUTTON,
@@ -22,7 +27,16 @@ import {
   TID_MODEL_PROVIDER_PROXY_MODE_SELECT,
   testId,
 } from "@zcode/shared/test-ids";
-import { InfoIcon, LockKeyholeIcon, Plus, Pencil, Trash2, MoreHorizontal } from "lucide-react";
+import {
+  CloudDownload,
+  InfoIcon,
+  LoaderCircle,
+  LockKeyholeIcon,
+  Plus,
+  Pencil,
+  Trash2,
+  MoreHorizontal,
+} from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import { Input } from "@/components/ui/input.js";
 import {
@@ -370,6 +384,119 @@ export function ProviderApiKeySection({
   );
 }
 
+/** 远程模型列表里的一个候选项。 */
+interface RemoteModelCandidate {
+  modelId: string;
+  displayName?: string;
+  /** 该模型已在本地配置中，不再重复添加，列表里作为「已配置」展示。 */
+  alreadyConfigured: boolean;
+}
+
+/** 远程模型预览与勾选面板：只负责呈现与选择，写入由调用方的既有保存链路完成。 */
+function RemoteModelPicker({
+  endpoint,
+  candidates,
+  selected,
+  onToggle,
+  onToggleAll,
+  onCancel,
+  onConfirm,
+  saving,
+}: {
+  endpoint: string;
+  candidates: readonly RemoteModelCandidate[];
+  selected: ReadonlySet<string>;
+  onToggle: (modelId: string) => void;
+  onToggleAll: () => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+  saving: boolean;
+}) {
+  const { intl } = useZCodeIntl();
+  const selectable = candidates.filter((item) => !item.alreadyConfigured);
+  const selectedCount = selectable.filter((item) => selected.has(item.modelId)).length;
+  const allSelected = selectable.length > 0 && selectedCount === selectable.length;
+
+  return (
+    <div
+      className="mb-3 overflow-hidden rounded-lg border border-input-border bg-input"
+      data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_PANEL}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-input-border px-3 py-2">
+        <div className="min-w-0">
+          <p className="text-ui-base text-foreground">
+            {intl.formatMessage({ id: "settings.modelProvider.fetchRemoteModels.title" })}
+          </p>
+          <p className="truncate text-ui-smaller text-foreground-subtle" title={endpoint}>
+            {endpoint}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {selectable.length > 0 ? (
+            <Button type="button" variant="ghost" size="sm" onClick={onToggleAll} disabled={saving}>
+              {intl.formatMessage({
+                id: allSelected
+                  ? "settings.modelProvider.fetchRemoteModels.clearAll"
+                  : "settings.modelProvider.fetchRemoteModels.selectAll",
+              })}
+            </Button>
+          ) : null}
+          <Button type="button" variant="ghost" size="sm" onClick={onCancel} disabled={saving}>
+            {intl.formatMessage({ id: "common.cancel" })}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            onClick={onConfirm}
+            disabled={saving || selectedCount === 0}
+            data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_CONFIRM}
+          >
+            {intl.formatMessage(
+              { id: "settings.modelProvider.fetchRemoteModels.confirm" },
+              { count: selectedCount },
+            )}
+          </Button>
+        </div>
+      </div>
+      <ul className="max-h-64 overflow-y-auto">
+        {candidates.map((candidate) => {
+          const disabled = candidate.alreadyConfigured || saving;
+          return (
+            <li
+              key={candidate.modelId}
+              className="flex items-center gap-2 border-b border-input-border/60 px-3 py-1.5 last:border-b-0"
+            >
+              <input
+                type="checkbox"
+                className="size-3.5 shrink-0"
+                checked={!candidate.alreadyConfigured && selected.has(candidate.modelId)}
+                disabled={disabled}
+                onChange={() => onToggle(candidate.modelId)}
+                aria-label={candidate.modelId}
+              />
+              <span className="min-w-0 flex-1 truncate text-ui-base text-foreground">
+                {candidate.modelId}
+              </span>
+              {candidate.displayName ? (
+                <span className="max-w-40 truncate text-ui-smaller text-foreground-subtle">
+                  {candidate.displayName}
+                </span>
+              ) : null}
+              {candidate.alreadyConfigured ? (
+                <span className="shrink-0 text-ui-smaller text-foreground-subtle">
+                  {intl.formatMessage({
+                    id: "settings.modelProvider.fetchRemoteModels.alreadyConfigured",
+                  })}
+                </span>
+              ) : null}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 function createEmptyModel(): ProviderSettingsFormModel {
   return {
     kind: "candidate",
@@ -399,6 +526,7 @@ export function ProviderModelsSection({
   onAddModel,
   onReorderModelIds,
   settingsRevision = 0,
+  onFetchRemoteModels,
 }: {
   providerId: string;
   providerName?: string;
@@ -406,6 +534,8 @@ export function ProviderModelsSection({
   providerAccess?: ProviderConfigObject["access"];
   models: ProviderSettingsFormModel[];
   onTestModel?: (model: string) => Promise<ModelConnectivityResult>;
+  /** 拉取远程模型列表；未提供时不渲染拉取按钮（只读或账号型供应商）。 */
+  onFetchRemoteModels?: () => Promise<RemoteModelListingResult>;
   onModelCommit: (
     originalModelId: string,
     model: ProviderSettingsFormModel,
@@ -507,24 +637,173 @@ export function ProviderModelsSection({
       })
     : null;
 
+  // ── 远程模型拉取 ──────────────────────────────────────────────
+  // 只做「预览 + 勾选 + 逐个走既有 onAddModel」：不新建保存通道，
+  // 已配置的模型不会被覆盖，用户手填的自定义模型也不会丢。
+  const [remoteFetchState, setRemoteFetchState] = useState<"idle" | "loading">("idle");
+  const [remoteFetchError, setRemoteFetchError] = useState<string | null>(null);
+  const [remoteEndpoint, setRemoteEndpoint] = useState("");
+  const [remoteCandidates, setRemoteCandidates] = useState<RemoteModelCandidate[]>([]);
+  const [remoteSelected, setRemoteSelected] = useState<ReadonlySet<string>>(new Set());
+  const [remoteImporting, setRemoteImporting] = useState(false);
+
+  const handleFetchRemoteModels = useCallback(async () => {
+    if (!onFetchRemoteModels || remoteFetchState === "loading") return;
+    setRemoteFetchState("loading");
+    setRemoteFetchError(null);
+    try {
+      const result = await onFetchRemoteModels();
+      if (!result.success) {
+        setRemoteFetchError(result.error.message);
+        return;
+      }
+      const existing = new Set(models.map((model) => model.modelId));
+      const candidates: RemoteModelCandidate[] = result.models.map((entry) => ({
+        modelId: entry.modelId,
+        displayName: entry.displayName,
+        alreadyConfigured: existing.has(entry.modelId),
+      }));
+      setRemoteEndpoint(result.endpoint);
+      setRemoteCandidates(candidates);
+      // 默认勾选「远程有、本地没有」的项：这是用户点这个按钮最可能想要的结果。
+      setRemoteSelected(
+        new Set(candidates.filter((item) => !item.alreadyConfigured).map((item) => item.modelId)),
+      );
+    } catch (error) {
+      setRemoteFetchError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRemoteFetchState("idle");
+    }
+  }, [models, onFetchRemoteModels, remoteFetchState]);
+
+  const toggleRemoteCandidate = useCallback((modelId: string) => {
+    setRemoteSelected((current) => {
+      const next = new Set(current);
+      if (next.has(modelId)) next.delete(modelId);
+      else next.add(modelId);
+      return next;
+    });
+  }, []);
+
+  const toggleAllRemoteCandidates = useCallback(() => {
+    setRemoteSelected((current) => {
+      const selectable = remoteCandidates.filter((item) => !item.alreadyConfigured);
+      const allSelected = selectable.every((item) => current.has(item.modelId));
+      return allSelected ? new Set() : new Set(selectable.map((item) => item.modelId));
+    });
+  }, [remoteCandidates]);
+
+  const closeRemotePicker = useCallback(() => {
+    setRemoteCandidates([]);
+    setRemoteSelected(new Set());
+    setRemoteEndpoint("");
+    setRemoteFetchError(null);
+  }, []);
+
+  const confirmRemoteModels = useCallback(async () => {
+    if (remoteImporting) return;
+    const targets = remoteCandidates.filter(
+      (item) => !item.alreadyConfigured && remoteSelected.has(item.modelId),
+    );
+    if (targets.length === 0) {
+      closeRemotePicker();
+      return;
+    }
+    setRemoteImporting(true);
+    try {
+      // 逐个添加：走既有 onAddModel，让每个模型都得到完整校验与错误定位。
+      // 一个失败不阻断其余，最后统一汇报。
+      const failed: string[] = [];
+      for (const target of targets) {
+        try {
+          await onAddModel({ ...createEmptyModel(), modelId: target.modelId });
+        } catch {
+          failed.push(target.modelId);
+        }
+      }
+      if (failed.length > 0) {
+        setRemoteFetchError(
+          intl.formatMessage(
+            { id: "settings.modelProvider.fetchRemoteModels.partialFailure" },
+            { models: failed.join(", ") },
+          ),
+        );
+        // 失败的留在列表里让用户重试，成功的不再显示。
+        setRemoteCandidates((current) =>
+          current.filter((item) => failed.includes(item.modelId) || item.alreadyConfigured),
+        );
+        setRemoteSelected(new Set(failed));
+      } else {
+        closeRemotePicker();
+      }
+    } finally {
+      setRemoteImporting(false);
+    }
+  }, [closeRemotePicker, intl, onAddModel, remoteCandidates, remoteImporting, remoteSelected]);
+
   return (
     <div>
       <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
         <span className="text-ui-base text-foreground-subtle">
           {intl.formatMessage({ id: "settings.modelProvider.models" })}
         </span>
-        <Button
-          type="button"
-          variant="secondary"
-          size="default"
-          className="rounded-lg"
-          data-testid={TID_MODEL_PROVIDER_ADD_MODEL_BUTTON}
-          onClick={openAddDialog}
-        >
-          <Plus data-icon="inline-start" aria-hidden="true" />
-          {intl.formatMessage({ id: "settings.modelProvider.addModel" })}
-        </Button>
+        <div className="flex items-center gap-2">
+          {onFetchRemoteModels ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="default"
+              className="rounded-lg"
+              data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_BUTTON}
+              disabled={remoteFetchState === "loading"}
+              onClick={() => void handleFetchRemoteModels()}
+            >
+              {remoteFetchState === "loading" ? (
+                <LoaderCircle
+                  data-icon="inline-start"
+                  className="animate-spin"
+                  aria-hidden="true"
+                />
+              ) : (
+                <CloudDownload data-icon="inline-start" aria-hidden="true" />
+              )}
+              {intl.formatMessage({ id: "settings.modelProvider.fetchRemoteModels" })}
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="secondary"
+            size="default"
+            className="rounded-lg"
+            data-testid={TID_MODEL_PROVIDER_ADD_MODEL_BUTTON}
+            onClick={openAddDialog}
+          >
+            <Plus data-icon="inline-start" aria-hidden="true" />
+            {intl.formatMessage({ id: "settings.modelProvider.addModel" })}
+          </Button>
+        </div>
       </div>
+      {remoteFetchError ? (
+        <p
+          className="mb-2 text-ui-smaller text-destructive"
+          role="alert"
+          data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_ERROR}
+        >
+          {remoteFetchError}
+        </p>
+      ) : null}
+      {remoteCandidates.length > 0 ? (
+        <RemoteModelPicker
+          endpoint={remoteEndpoint}
+          candidates={remoteCandidates}
+          selected={remoteSelected}
+          onToggle={toggleRemoteCandidate}
+          onToggleAll={toggleAllRemoteCandidates}
+          onCancel={closeRemotePicker}
+          onConfirm={() => void confirmRemoteModels()}
+          saving={remoteImporting}
+        />
+      ) : null}
       {models.length > 0 ? (
         <div className="overflow-hidden rounded-lg border border-input-border bg-input">
           <SortableProviderModelList

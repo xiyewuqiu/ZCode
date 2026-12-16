@@ -1,7 +1,7 @@
 import { useState, useCallback, useMemo, useRef } from "react";
 import type { ProviderSettingsFormProvider } from "@/lib/providerSettingsFormTypes.js";
 import type { ModelConnectivityResult } from "@zcode/shared";
-import type { ProviderSettingsView } from "@zcode/services";
+import type { ProviderSettingsView, RemoteModelListingResult } from "@zcode/services";
 import { useServices } from "@/hooks/useServices.js";
 import { logger } from "@/logger.js";
 import { useProviderSettingsServiceView } from "@/hooks/useProviderSettingsView.js";
@@ -223,6 +223,47 @@ export function useModelProviders(target: {
     ],
   );
 
+  /**
+   * 拉取供应商远程模型列表。
+   *
+   * 与连接测试共用同一套 workspace 解析：Provider 配置是本机全局配置，不依赖项目，
+   * 远程激活时也必须落到本机对话目录，不能把远端路径交给本机 Agent。
+   */
+  const listRemoteModels = useCallback(
+    async (providerId: string): Promise<RemoteModelListingResult> => {
+      const remoteActive = Boolean(
+        target.connectivityWorkspaceRequired || target.workspaceIdentity?.trim(),
+      );
+      let workspacePath =
+        target.connectivityWorkspacePath?.trim() || (remoteActive ? "" : target.workspacePath);
+      if (!workspacePath.trim()) {
+        try {
+          workspacePath = (await fileService.ensureConversationWorkspace()).path;
+        } catch (err) {
+          logger.warn("[useModelProviders] 解析本机对话目录失败，无法拉取远程模型", err);
+          return {
+            success: false,
+            error: {
+              message:
+                target.connectivityUnavailableMessage ??
+                "A local workspace is unavailable for remote model discovery.",
+            },
+          };
+        }
+      }
+      return providerSettingsService.listRemoteModels({ workspacePath, providerId });
+    },
+    [
+      fileService,
+      providerSettingsService,
+      target.connectivityUnavailableMessage,
+      target.connectivityWorkspacePath,
+      target.connectivityWorkspaceRequired,
+      target.workspacePath,
+      target.workspaceIdentity,
+    ],
+  );
+
   return {
     modelProviders: effectiveModelProviders,
     providerTemplates: providerSettingsView?.providerTemplates ?? [],
@@ -244,6 +285,7 @@ export function useModelProviders(target: {
     reorderProviderModels,
     saveDisplayOrder,
     testModelConnectivity,
+    listRemoteModels,
     providerSettingsView,
   };
 }

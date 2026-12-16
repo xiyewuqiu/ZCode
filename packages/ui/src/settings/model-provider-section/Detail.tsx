@@ -1,5 +1,6 @@
 import type { ModelConnectivityResult } from "@zcode/shared";
 import type { SavePersonalModelDraftInput } from "@zcode/provider";
+import type { RemoteModelListingResult } from "@zcode/services";
 import { LoaderCircle } from "lucide-react";
 import {
   getProviderFormApiKeyManagementUrl,
@@ -30,6 +31,7 @@ export function ModelProviderSectionDetail({
   onDelete,
   onReorderProviderModels,
   onTestModel,
+  onFetchRemoteModels,
   onOpenApiKeyUrl,
 }: {
   selectedNavItem: ModelProviderNavItem | null;
@@ -52,6 +54,8 @@ export function ModelProviderSectionDetail({
   onDelete: (provider: ProviderSettingsFormProvider) => Promise<void>;
   onReorderProviderModels?: (providerId: string, modelIds: string[]) => Promise<void>;
   onTestModel: (providerId: string, modelId: string) => Promise<ModelConnectivityResult>;
+  /** 拉取供应商远程模型列表；未提供时不渲染拉取入口。 */
+  onFetchRemoteModels?: (providerId: string) => Promise<RemoteModelListingResult>;
   onOpenApiKeyUrl: (url: string) => void;
 }) {
   const { intl } = useZCodeIntl();
@@ -82,6 +86,7 @@ export function ModelProviderSectionDetail({
           : undefined
       }
       onTestModel={onTestModel}
+      {...(onFetchRemoteModels ? { onFetchRemoteModels } : {})}
       presetApiKeyUrl={customApiKeyUrl}
       readOnlyEndpoints={false}
       nameEditable

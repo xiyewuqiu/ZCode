@@ -244,7 +244,6 @@ export interface ZCodeAgentWorkspaceRuntimeIdentity {
   workspaceKey: string;
 }
 
-
 export type ZCodeAgentRuntimePolicy = "start-if-needed" | "existing-only";
 
 export interface ZCodeAgentRuntimeLifecycleEvent extends ZCodeAgentWorkspaceTarget {
@@ -413,6 +412,12 @@ export interface ZCodeAgentGenerateWorkspaceTextParams extends ZCodeAgentWorkspa
 
 export interface ZCodeAgentTestModelConnectivityParams extends ZCodeAgentWorkspaceTarget {
   selection: ZCodeProviderTestModelConnectivityParams["selection"];
+  signal?: AbortSignal;
+}
+
+/** 拉取供应商远程模型列表；只读探测，不改配置。 */
+export interface ZCodeAgentListRemoteModelsParams extends ZCodeAgentWorkspaceTarget {
+  providerId: string;
   signal?: AbortSignal;
 }
 
@@ -916,6 +921,11 @@ export interface IZCodeAgentService {
   testModelConnectivity(
     params: ZCodeAgentTestModelConnectivityParams,
   ): Promise<ZCodeProviderTestModelConnectivityResult>;
+  /** 拉取供应商远程模型列表；需要明文凭据，因此只在 Agent 侧执行。 */
+  listRemoteModels(params: ZCodeAgentListRemoteModelsParams): Promise<{
+    endpoint: string;
+    models: Array<{ modelId: string; displayName?: string }>;
+  }>;
   /**
    * @deprecated：send 主路径已收敛 v4 sendText 命令。仅剩两个消费点——
    * adapter 带附件输入回退（待附件命令面落地后移除）与 zcodeSessionService

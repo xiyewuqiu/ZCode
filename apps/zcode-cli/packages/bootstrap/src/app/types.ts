@@ -693,6 +693,14 @@ export interface ZCodeApp {
     input: { selection: ModelSelection },
     options?: { abortSignal?: AbortSignal; traceContext?: TraceContext },
   ): Promise<void>;
+  /**
+   * 拉取供应商远程模型列表（只读探测，不改配置、不落盘）。
+   * 请求需要明文凭据，因此只在 Agent 侧实现；Host 侧经 provider/listRemoteModels 转发。
+   */
+  listRemoteModels(
+    input: { providerId: string },
+    options?: { abortSignal?: AbortSignal },
+  ): Promise<{ endpoint: string; models: Array<{ modelId: string; displayName?: string }> }>;
   expertWorkflowStatus(options?: {
     abortSignal?: AbortSignal;
     definitionId?: string;

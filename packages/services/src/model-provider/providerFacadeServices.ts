@@ -67,6 +67,13 @@ export interface IProviderSettingsService {
   testModelConnectivity(
     input: ProviderSettingsConnectivityRequest,
   ): Promise<ModelConnectivityResult>;
+  /**
+   * 拉取供应商远程模型列表（只读探测，不改配置）。
+   * 需要明文凭据，实际请求由 Agent 侧执行，这里只做转发与结果整形。
+   */
+  listRemoteModels(
+    input: ProviderSettingsRemoteModelDiscoveryInput,
+  ): Promise<RemoteModelListingResult>;
 }
 
 export const IProviderSettingsService = createServiceDescriptor<IProviderSettingsService>(
@@ -91,6 +98,25 @@ export type ProviderSettingsConnectivityTester = (
   input: ProviderSettingsConnectivityTestInput,
 ) => Promise<ModelConnectivityResult>;
 
+/** 远程模型发现的返回：成功带端点与条目，失败只带用户可读消息。 */
+export type RemoteModelListingResult =
+  | {
+      readonly success: true;
+      readonly endpoint: string;
+      readonly models: ReadonlyArray<{ modelId: string; displayName?: string }>;
+    }
+  | { readonly success: false; readonly error: { readonly message: string } };
+
+export interface ProviderSettingsRemoteModelDiscoveryInput {
+  readonly workspacePath: string;
+  readonly workspaceIdentity?: string;
+  readonly providerId: ProviderId;
+}
+
+export type ProviderSettingsRemoteModelDiscoverer = (
+  input: ProviderSettingsRemoteModelDiscoveryInput,
+) => Promise<RemoteModelListingResult>;
+
 export interface IModelSelectionService {
   readonly onDidChange: Event<ModelSelectionView>;
   getView(input?: ModelSelectionViewInput): Promise<ModelSelectionView>;
@@ -109,6 +135,7 @@ export function createProviderSettingsService(
   facade: ProviderSettingsFacade,
   ensureReady: () => Promise<void> = async () => {},
   testConnectivity?: ProviderSettingsConnectivityTester,
+  discoverRemoteModels?: ProviderSettingsRemoteModelDiscoverer,
 ): IProviderSettingsService {
   return {
     onDidChange: toEvent((listener) => facade.onDidChange(listener)),
@@ -203,6 +230,21 @@ export function createProviderSettingsService(
         ...(input.workspaceIdentity ? { workspaceIdentity: input.workspaceIdentity } : {}),
         providerId: input.providerId,
         modelId: input.modelId,
+      });
+    },
+    listRemoteModels: async (input) => {
+      await ensureReady();
+      if (!discoverRemoteModels) {
+        return {
+          success: false,
+          error: { message: "当前 Environment 未装配远程模型发现能力" },
+        };
+      }
+      // 与连接测试一致：只转发，不在服务层判断凭据/权益；那些事实属于 Agent 侧。
+      return discoverRemoteModels({
+        workspacePath: input.workspacePath,
+        ...(input.workspaceIdentity ? { workspaceIdentity: input.workspaceIdentity } : {}),
+        providerId: input.providerId,
       });
     },
   };

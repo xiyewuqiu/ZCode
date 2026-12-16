@@ -1,5 +1,6 @@
 /* oxlint-disable eslint(max-lines) -- provider 卡片同时承载名称、连接、鉴权、模型和映射编辑；本阶段先维持单组件，后续再按表单域拆分。 */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { RemoteModelListingResult } from "@zcode/services";
 import {
   getProviderFormApiKey,
   getProviderFormLabel,
@@ -147,6 +148,7 @@ export function InlineEditableProviderCard({
   onDeletePersonalModel,
   onDelete,
   onTestModel,
+  onFetchRemoteModels,
   onReorderModelIds,
   readOnlyEndpoints,
   presetApiKeyUrl,
@@ -174,6 +176,8 @@ export function InlineEditableProviderCard({
   onDeletePersonalModel?: (providerId: string, modelId: string) => Promise<unknown>;
   onDelete?: () => void | Promise<void>;
   onTestModel?: (providerId: string, modelId: string) => Promise<ModelConnectivityResult>;
+  /** 拉取该供应商的远程模型列表；未提供时不渲染拉取入口。 */
+  onFetchRemoteModels?: (providerId: string) => Promise<RemoteModelListingResult>;
   onReorderModelIds?: (modelIds: string[]) => Promise<void>;
   readOnlyEndpoints?: boolean;
   presetApiKeyUrl?: string;
@@ -868,6 +872,9 @@ export function InlineEditableProviderCard({
           onAddModel={handleAddModel}
           onReorderModelIds={onReorderModelIds ? handleReorderModelIds : undefined}
           settingsRevision={settingsRevision ?? 0}
+          {...(onFetchRemoteModels && !readOnlyEndpoints
+            ? { onFetchRemoteModels: () => onFetchRemoteModels(provider.providerId) }
+            : {})}
         />
       </div>
     </div>

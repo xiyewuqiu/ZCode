@@ -456,6 +456,7 @@ import {
   IProviderSettingsService,
 } from "./model-provider/providerFacadeServices.js";
 import { createProviderSettingsConnectivityTester } from "./model-provider/providerSettingsConnectivity.js";
+import { createProviderSettingsRemoteModelDiscovery } from "./model-provider/providerSettingsRemoteModels.js";
 import {
   createProviderProvisioningSource,
   type ProviderProvisioningSource,
@@ -1370,6 +1371,9 @@ export function createLocalServices(options: {
   let providerConnectivityAgentService:
     | Pick<IZCodeAgentService, "testModelConnectivity">
     | undefined;
+  // 远程模型发现与连通性测试共用同一个 Agent 服务句柄：两者都需要明文凭据，
+  // 也都必须落到目标 Environment 的真实网络出口。
+  let providerRemoteModelsAgentService: Pick<IZCodeAgentService, "listRemoteModels"> | undefined;
   const providerRuntime = createProviderRuntimeFromConfigRuntime({
     configRuntime: providerConfigRuntime,
     modelSelectionConfiguredDefaultSource,
@@ -1381,6 +1385,14 @@ export function createLocalServices(options: {
           throw new Error("Agent Service 尚未完成模型连通性测试装配");
         }
         return providerConnectivityAgentService.testModelConnectivity(input);
+      },
+    }),
+    discoverRemoteModels: createProviderSettingsRemoteModelDiscovery({
+      listRemoteModels: async (input) => {
+        if (!providerRemoteModelsAgentService) {
+          throw new Error("Agent Service 尚未完成远程模型发现装配");
+        }
+        return providerRemoteModelsAgentService.listRemoteModels(input);
       },
     }),
   });
@@ -1752,7 +1764,8 @@ export function createLocalServices(options: {
       : {}),
     // 只有 Desktop Host 注入回复语言；远端与 Web 不注入，CLI 读到 null 后按对话语言回复。
     resolveReplyLanguage: options?.resolveReplyLanguage,
-    resolveContextRetrievalConfig: async () => (await resolveContextRetrievalSyncPayload()).cliPayload,
+    resolveContextRetrievalConfig: async () =>
+      (await resolveContextRetrievalSyncPayload()).cliPayload,
     ...(isDesktopAttachedRemote
       ? { sessionRuntimePreferencesAuthority: "external" as const }
       : {
@@ -1780,6 +1793,7 @@ export function createLocalServices(options: {
         }),
   });
   providerConnectivityAgentService = zcodeAgentService;
+  providerRemoteModelsAgentService = zcodeAgentService;
   // Helper health probe 短暂超时不应在 Computer Use turn 中途回收 Agent。resolver 会把 restart
   // 推迟到下一个 request/turn 边界；若 broker 确实已失效，当前 turn 会自然失败并由下一次请求恢复。
   hasActiveTurnRef = () => zcodeAgentService.hasActiveCuaOperationTurn();

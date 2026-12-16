@@ -1,4 +1,5 @@
 import { updateUiLocaleInFileConfig, type ConfigResult } from "@zcode/adapters/config";
+import { createNetworkProxyFetch } from "@zcode/adapters/network/proxy-fetch";
 import {
   McpResourceSubscribeUnsupportedError,
   resolveMcpToolVisibility,
@@ -611,6 +612,24 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
           traceContext: options?.traceContext ?? deps.traceContext,
         },
       );
+    },
+    listRemoteModels: async (input, options) => {
+      // 供应商级出口策略必须作用于发现端点：用户把某家设成 direct 时，
+      // 拉模型列表也不该偷偷走全局代理。
+      const provider = deps.providerRegistry.getProvider(input.providerId);
+      const networkFetch = createNetworkProxyFetch({
+        caCertFile: deps.configResult.config.network.caCertFile,
+        env: process.env,
+        httpProxy: deps.configResult.config.network.httpProxy,
+        noProxy: deps.configResult.config.network.noProxy,
+        proxyMode: provider?.config.proxyMode ?? undefined,
+      });
+      const listing = await listRemoteModels(input.providerId, {
+        registry: deps.providerRegistry,
+        fetch: networkFetch,
+        ...(options?.abortSignal ? { signal: options.abortSignal } : {}),
+      });
+      return listing;
     },
     setMode: async (mode: CollaborationMode) => {
       const previousMode = deps.runtime.getMode();

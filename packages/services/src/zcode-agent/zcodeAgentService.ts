@@ -123,6 +123,7 @@ import {
   zcodeAutomationUpdateParamsSchema,
   zcodeComputerUseOperationEventSchema,
   zcodeProviderRefreshRegistryResultSchema,
+  zcodeProviderListRemoteModelsResultSchema,
   zcodeProviderTestModelConnectivityResultSchema,
   zcodeProtocolEmptyResultSchema,
   zcodeProtocolMethods,
@@ -203,6 +204,7 @@ import type {
   ZCodeAgentInstallPluginParams,
   ZCodeAgentGenerateWorkspaceTextParams,
   ZCodeAgentTestModelConnectivityParams,
+  ZCodeAgentListRemoteModelsParams,
   ZCodeAgentGoalParams,
   ZCodeAgentGrantWorkspaceHookTrustParams,
   ZCodeAgentInitializeResult,
@@ -5307,6 +5309,32 @@ export function createZCodeAgentService(
         zcodeProviderTestModelConnectivityResultSchema,
         { signal: params.signal },
       );
+    },
+
+    async listRemoteModels(params: ZCodeAgentListRemoteModelsParams) {
+      const client = await getClient(params);
+      // 与连接测试同理：先刷新 Registry，避免刚改完配置就拉到旧凭据对应的模型列表。
+      await refreshAgentProviderRegistry({
+        client,
+        reason: "provider_list_remote_models",
+      });
+      const result = await client.request(
+        zcodeProtocolMethods.providerListRemoteModels,
+        {
+          workspace: buildWorkspaceRef(params),
+          providerId: params.providerId,
+        },
+        zcodeProviderListRemoteModelsResultSchema,
+        { signal: params.signal },
+      );
+      return {
+        endpoint: result.endpoint,
+        models: result.models.map((model) =>
+          model.displayName === undefined || model.displayName === null
+            ? { modelId: model.modelId }
+            : { modelId: model.modelId, displayName: model.displayName },
+        ),
+      };
     },
 
     async sendPrompt(params: ZCodeAgentSendPromptParams) {

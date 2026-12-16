@@ -538,7 +538,14 @@ export const zcodeStorageStartupStateSchema = z
     sequence: z.number().int().positive(),
     databaseId: z.string().min(1).max(128),
     databaseKind: z.enum(["session", "tasks"]),
-    phase: z.enum(["checking", "waiting_for_lock", "initializing", "committing", "ready", "failed"]),
+    phase: z.enum([
+      "checking",
+      "waiting_for_lock",
+      "initializing",
+      "committing",
+      "ready",
+      "failed",
+    ]),
     initialized: z.boolean().optional(),
     elapsedMs: z.number().nonnegative().finite(),
     errorCode: databaseStartupErrorCodeSchema.optional(),
@@ -2686,6 +2693,45 @@ export type ZCodeProviderTestModelConnectivityResult = z.infer<
   typeof zcodeProviderTestModelConnectivityResultSchema
 >;
 
+/**
+ * 拉取供应商远程模型列表（`GET {baseUrl}/models`）。
+ *
+ * 为什么必须在 Agent 侧执行：请求需要明文 API Key，而 Host 侧的 provider 视图是脱敏的
+ * （apiKeyRef 不可回显）。只有 CLI/Agent 持有解密后的凭据与网络出口策略。
+ *
+ * 只读探测：不改配置、不落盘、不触发模型调用，失败时由调用方决定如何提示。
+ * 返回的是上游原始 id 列表，不做本地 diff，也不替调用方决定哪些该加。
+ */
+export const zcodeProviderListRemoteModelsParamsSchema = z
+  .object({
+    workspace: zcodeWorkspaceRefSchema,
+    providerId: nonEmptyString,
+  })
+  .strict();
+export const zcodeProviderListRemoteModelEntrySchema = z
+  .object({
+    modelId: nonEmptyString,
+    /** 上游给出的展示名；多数 OpenAI 兼容实现只回 id，因此可选。 */
+    displayName: nonEmptyString.nullable().optional(),
+  })
+  .strict();
+export const zcodeProviderListRemoteModelsResultSchema = z
+  .object({
+    /** 实际请求的发现端点，便于用户在失败或异常时核对地址是否正确。 */
+    endpoint: nonEmptyString,
+    models: z.array(zcodeProviderListRemoteModelEntrySchema).readonly(),
+  })
+  .strict();
+export type ZCodeProviderListRemoteModelsParams = z.infer<
+  typeof zcodeProviderListRemoteModelsParamsSchema
+>;
+export type ZCodeProviderListRemoteModelEntry = z.infer<
+  typeof zcodeProviderListRemoteModelEntrySchema
+>;
+export type ZCodeProviderListRemoteModelsResult = z.infer<
+  typeof zcodeProviderListRemoteModelsResultSchema
+>;
+
 export const zcodeProviderUpdateAccountConfigParamsSchema = z
   .object({
     revision: nonEmptyString,
@@ -4544,6 +4590,7 @@ export const zcodeProtocolMethods = {
   workspaceGenerateText: "workspace/generateText",
   workspaceCancelGenerateText: "workspace/cancelGenerateText",
   providerTestModelConnectivity: "provider/testModelConnectivity",
+  providerListRemoteModels: "provider/listRemoteModels",
   mcpList: "mcp/list",
   workspaceMcpTrust: "workspace/mcp/trust",
   mcpReadResource: "mcp/readResource",
