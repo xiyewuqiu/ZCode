@@ -27,6 +27,11 @@ const ENRICH_INITIAL_DELAY_MS = 1_200;
 const ENRICH_ROUND_INTERVAL_MS = 250;
 const WAL_CHECKPOINT_INTERVAL_ROUNDS = 20;
 const TRANSIENT_BACKOFF_MS = [1_000, 2_500, 5_000] as const;
+/** 重试预算耗尽后的批量冷却；与 file summary 侧同一套退避思路。 */
+const VECTOR_RATE_LIMIT_COOLDOWN_MS = 60_000;
+const VECTOR_RATE_LIMIT_MAX_COOLDOWN_MS = 5 * 60_000;
+const vectorCooldownUntilByStore = new WeakMap<ContextSqliteStore, number>();
+const vectorCooldownStreakByStore = new WeakMap<ContextSqliteStore, number>();
 
 function formatChunkEmbeddingText(
   chunk: PendingVectorChunkRow,
@@ -142,6 +147,10 @@ async function embedPendingFileVectors(input: {
   logger: ContextEngineLogger;
   onBatchCommitted: () => void;
 }): Promise<boolean> {
+  // 上一轮限流后仍在冷却期内则整轮跳过，避免紧接着重撞上游。
+  if (Date.now() < (vectorCooldownUntilByStore.get(input.store) ?? 0)) {
+    return false;
+  }
   let embeddedAny = false;
   while (!input.isDisposed() && !input.signal.aborted) {
     const batch = listPendingFileVectors(input.store, input.targetModelKey, VECTOR_BATCH_SIZE);
@@ -156,9 +165,30 @@ async function embedPendingFileVectors(input: {
       );
     } catch (error) {
       if (!input.signal.aborted) {
-        input.logger.warn("context-engine: file vector batch paused", {
-          error: error instanceof Error ? error.message : String(error),
-        });
+        // 修复原因：重试预算耗尽后原先直接 return，但调用方会立刻再次进入本函数，
+        // 于是在上游持续限流时形成「重试→失败→立刻重试」的紧密循环。实测用户日志里
+        // 两天出现 12 次分批降级 + 9 次批量暂停，全是同一个限流窗口内的重复挣扎。
+        // 这里记录一段冷却时间，让下一轮先等而不是立刻重撞。
+        const streak = (vectorCooldownStreakByStore.get(input.store) ?? 0) + 1;
+        vectorCooldownStreakByStore.set(input.store, streak);
+        const cooldownMs = Math.min(
+          VECTOR_RATE_LIMIT_COOLDOWN_MS * 2 ** (streak - 1),
+          VECTOR_RATE_LIMIT_MAX_COOLDOWN_MS,
+        );
+        vectorCooldownUntilByStore.set(input.store, Date.now() + cooldownMs);
+        // 只在首次限流时 warn，连续限流是同一次故障的延续。
+        if (streak === 1) {
+          input.logger.warn("context-engine: file vector batch paused", {
+            cooldownMs,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } else {
+          input.logger.debug("context-engine: file vector batch still paused", {
+            cooldownMs,
+            streak,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
       return embeddedAny;
     }
@@ -190,6 +220,8 @@ async function embedPendingFileVectors(input: {
     input.store.upsertFileVectorsInTransaction(input.targetModelKey, toWrite);
     embeddedAny = true;
     input.onBatchCommitted();
+    // 成功写下这批说明上游已恢复，退避计数清零。
+    vectorCooldownStreakByStore.delete(input.store);
   }
   return embeddedAny;
 }

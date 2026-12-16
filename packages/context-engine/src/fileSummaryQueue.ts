@@ -14,9 +14,20 @@ const ENRICH_MAX_PER_CYCLE = 8;
 const ENRICH_CONCURRENCY = 1;
 const ENRICH_TIMEOUT_MS = 18_000;
 const ENRICH_RATE_LIMIT_COOLDOWN_MS = 60_000;
+/**
+ * 限流退避上限。
+ *
+ * 修复原因：原先冷却时间固定 60 秒。实测用户日志里两天出现 27 次
+ * 「file summary enrichment rate-limited」，说明上游是持续限流而不是偶发——
+ * 固定 60 秒等于每轮都重撞一次，既白烧请求也把日志刷满。
+ * 连续限流时按 60s → 2min → 4min → 5min 递增，成功一轮后清零。
+ */
+const ENRICH_RATE_LIMIT_MAX_COOLDOWN_MS = 5 * 60_000;
 const MAX_SUMMARY_CHARS = 500;
 
 const rateLimitCooldownByStore = new WeakMap<ContextSqliteStore, number>();
+/** 连续限流次数；用于计算退避时长，成功一轮后清零。 */
+const rateLimitStreakByStore = new WeakMap<ContextSqliteStore, number>();
 
 export function isRateLimitError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
@@ -160,13 +171,29 @@ export async function processFileSummaryEnrichmentQueue(input: {
     } catch (error) {
       if (isRateLimitError(error)) {
         rateLimited = true;
-        rateLimitCooldownByStore.set(input.store, Date.now() + ENRICH_RATE_LIMIT_COOLDOWN_MS);
+        const streak = (rateLimitStreakByStore.get(input.store) ?? 0) + 1;
+        rateLimitStreakByStore.set(input.store, streak);
+        // 60s → 120s → 240s → 300s（封顶）。持续限流时不至于每轮都重撞。
+        const cooldownMs = Math.min(
+          ENRICH_RATE_LIMIT_COOLDOWN_MS * 2 ** (streak - 1),
+          ENRICH_RATE_LIMIT_MAX_COOLDOWN_MS,
+        );
+        rateLimitCooldownByStore.set(input.store, Date.now() + cooldownMs);
         cycleAbort.abort(error);
-        input.logger.warn("context-engine: file summary enrichment rate-limited; cooling down", {
-          filePath: row.filePath,
-          cooldownMs: ENRICH_RATE_LIMIT_COOLDOWN_MS,
-          error: error instanceof Error ? error.message : String(error),
-        });
+        // 只在首次限流时 warn：连续限流是同一次故障的延续，逐轮重复只会刷满日志。
+        if (streak === 1) {
+          input.logger.warn("context-engine: file summary enrichment rate-limited; cooling down", {
+            filePath: row.filePath,
+            cooldownMs,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } else {
+          input.logger.debug("context-engine: file summary enrichment still rate-limited", {
+            filePath: row.filePath,
+            cooldownMs,
+            streak,
+          });
+        }
         return null;
       }
       if (!input.signal.aborted && !cycleAbort.signal.aborted) {
@@ -187,6 +214,8 @@ export async function processFileSummaryEnrichmentQueue(input: {
     input.store.upsertFileSummariesInTransaction(valid);
     enrichedCount = valid.length;
     input.onBatchCommitted();
+    // 本轮取到了结果说明上游已恢复，退避计数清零。
+    rateLimitStreakByStore.delete(input.store);
   }
   return { enrichedCount, rateLimited };
 }
