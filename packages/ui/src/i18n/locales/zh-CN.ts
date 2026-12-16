@@ -4470,6 +4470,13 @@ const zhCN: Record<string, string> = {
   "settings.modelProvider.readOnlyField": "{field}（只读）",
   "settings.modelProvider.endpointPath": "接口路径：{format}",
   "settings.modelProvider.apiFormat": "API 格式",
+  "settings.modelProvider.proxyMode": "网络代理",
+  "settings.modelProvider.proxyMode.inherit": "跟随全局",
+  "settings.modelProvider.proxyMode.inherit.hint": "使用全局代理配置；命中 NO_PROXY 时直连。",
+  "settings.modelProvider.proxyMode.proxy": "强制走代理",
+  "settings.modelProvider.proxyMode.proxy.hint": "始终经全局代理发送请求，忽略 NO_PROXY。",
+  "settings.modelProvider.proxyMode.direct": "强制直连",
+  "settings.modelProvider.proxyMode.direct.hint": "不经任何代理，即使已配置全局代理。",
   "settings.modelProvider.apiFormat.chatCompletions": "Chat Completions (/v1/chat/completions)",
   "settings.modelProvider.apiFormat.responses": "Responses (/responses)",
   "settings.modelProvider.apiFormat.anthropicMessages":

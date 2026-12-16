@@ -9,6 +9,8 @@ export interface ProviderDraftValues {
   apiFormat: ProviderApiType;
   baseUrlValue: string;
   apiKeyValue: string;
+  /** 供应商级网络出口策略；inherit 表示跟随全局代理配置。 */
+  proxyMode: "inherit" | "proxy" | "direct";
 }
 
 function normalizeConfiguredBaseUrl(value: string): string {
@@ -53,7 +55,10 @@ export function resolvePendingProviderDraftSave({
   const keyChanged =
     isApiKeyAccess(provider.config.access) &&
     draft.apiKeyValue !== (provider.config.access.apiKey ?? "");
-  if (!labelChanged && !typeChanged && !urlChanged && !keyChanged) return null;
+  // proxyMode 是 sparse 字段：inherit 与「未设置」等价，两者都不产生脏值。
+  const currentProxyMode = provider.config.proxyMode ?? "inherit";
+  const proxyModeChanged = draft.proxyMode !== currentProxyMode;
+  if (!labelChanged && !typeChanged && !urlChanged && !keyChanged && !proxyModeChanged) return null;
 
   // 表单只拥有名称、连接类型、地址和 Key；重建整个 api 会删除隐藏 headers，
   // 保存 Effective 对象又会把继承字段物化。分别在各自基线上只应用修改过的叶子。
@@ -71,10 +76,17 @@ export function resolvePendingProviderDraftSave({
     ...provider.config,
     access,
     api,
+    // inherit 写回 undefined 表示「跟随全局」，让 sparse 语义与缺失字段一致。
+    ...(proxyModeChanged
+      ? { proxyMode: draft.proxyMode === "inherit" ? undefined : draft.proxyMode }
+      : {}),
   };
 
   const personalConfig = {
     ...provider.personalConfig,
+    ...(proxyModeChanged
+      ? { proxyMode: draft.proxyMode === "inherit" ? undefined : draft.proxyMode }
+      : {}),
     ...(keyChanged && isApiKeyAccess(provider.config.access)
       ? {
           access: {

@@ -23,6 +23,7 @@ import {
   ProviderCardHeader,
   ProviderConnectionSection,
   ProviderModelsSection,
+  type ProviderProxyMode,
 } from "./ProviderCardSections.js";
 import { resolveModelProviderDisplayName } from "./constants.js";
 import { useProviderDetailFeedback } from "./ProviderDetailFeedback.js";
@@ -233,6 +234,7 @@ export function InlineEditableProviderCard({
     apiFormat: provider.config.api?.type ?? "anthropic-messages",
     baseUrlValue: provider.config.api?.baseUrl ?? "",
     apiKeyValue: getProviderFormApiKey(provider),
+    proxyMode: provider.config.proxyMode ?? "inherit",
   });
 
   useEffect(() => {
@@ -584,6 +586,17 @@ export function InlineEditableProviderCard({
     [commitPendingDraft, markDraftDirty],
   );
 
+  // 出口策略不另建本地 state：展示值直接读 provider.config（保存后由上层视图回写），
+  // 这里只改 draft 并立即提交，避免多维护一份可能与视图漂移的副本。
+  const handleProxyModeChange = useCallback(
+    (value: ProviderProxyMode) => {
+      markDraftDirty("proxyMode");
+      draftRef.current.proxyMode = value;
+      void commitPendingDraft("proxy-mode-change").catch(() => undefined);
+    },
+    [commitPendingDraft, markDraftDirty],
+  );
+
   const handleApiKeyBlur = useCallback(() => {
     void commitPendingDraft("api-key-blur").catch(() => undefined);
   }, [commitPendingDraft]);
@@ -820,6 +833,8 @@ export function InlineEditableProviderCard({
             onBaseUrlKeyDown={handleTextCommitKeyDown}
             onBaseUrlCompositionStart={handleTechnicalInputCompositionStart}
             onBaseUrlCompositionEnd={handleTechnicalInputCompositionEnd}
+            proxyMode={readOnlyEndpoints ? undefined : (provider.config.proxyMode ?? "inherit")}
+            onProxyModeChange={readOnlyEndpoints ? undefined : handleProxyModeChange}
           />
         )}
 

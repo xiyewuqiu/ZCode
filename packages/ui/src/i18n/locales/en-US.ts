@@ -4797,6 +4797,16 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.readOnlyField": "{field} (read only)",
   "settings.modelProvider.endpointPath": "Endpoint path: {format}",
   "settings.modelProvider.apiFormat": "API format",
+  "settings.modelProvider.proxyMode": "Network proxy",
+  "settings.modelProvider.proxyMode.inherit": "Follow global",
+  "settings.modelProvider.proxyMode.inherit.hint":
+    "Use the global proxy settings; connect directly when NO_PROXY matches.",
+  "settings.modelProvider.proxyMode.proxy": "Always proxy",
+  "settings.modelProvider.proxyMode.proxy.hint":
+    "Always send requests through the global proxy, ignoring NO_PROXY.",
+  "settings.modelProvider.proxyMode.direct": "Always direct",
+  "settings.modelProvider.proxyMode.direct.hint":
+    "Never use a proxy, even when a global proxy is configured.",
   "settings.modelProvider.apiFormat.chatCompletions": "Chat completions (/v1/chat/completions)",
   "settings.modelProvider.apiFormat.responses": "Responses (/responses)",
   "settings.modelProvider.apiFormat.anthropicMessages":

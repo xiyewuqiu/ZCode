@@ -575,6 +575,8 @@ export const TID_MODEL_PROVIDER_BASE_URL_INPUT = "model-provider-base-url-input"
 export const TID_MODEL_PROVIDER_API_FORMAT_TRIGGER = "model-provider-api-format-trigger";
 /** 模型供应商 API 格式下拉项（动态后缀为 API 格式） */
 export const TID_MODEL_PROVIDER_API_FORMAT_ITEM = "model-provider-api-format-item";
+/** 模型供应商网络出口策略下拉框 */
+export const TID_MODEL_PROVIDER_PROXY_MODE_SELECT = "model-provider-proxy-mode-select";
 /** 模型供应商模型输入框（动态后缀为模型行号） */
 export const TID_MODEL_PROVIDER_MODEL_INPUT = "model-provider-model-input";
 /** 模型供应商模型删除按钮（动态后缀为模型行号） */

@@ -19,6 +19,7 @@ import {
   TID_MODEL_PROVIDER_MODEL_INPUT,
   TID_MODEL_PROVIDER_NAME_EDIT_BUTTON,
   TID_MODEL_PROVIDER_NAME_INPUT,
+  TID_MODEL_PROVIDER_PROXY_MODE_SELECT,
   testId,
 } from "@zcode/shared/test-ids";
 import { InfoIcon, LockKeyholeIcon, Plus, Pencil, Trash2, MoreHorizontal } from "lucide-react";
@@ -54,6 +55,11 @@ export {
   resolveProviderConnectionApiFormatOptions,
 } from "@/settings/model-provider-section/ProviderApiFormatSelect.js";
 export { formatModelContextWindowLabel } from "@/lib/tokenNumberFormat.js";
+
+/** 供应商级网络出口策略。inherit 表示跟随全局代理配置。 */
+export type ProviderProxyMode = "inherit" | "proxy" | "direct";
+const PROXY_MODE_OPTIONS: readonly ProviderProxyMode[] = ["inherit", "proxy", "direct"];
+const PROXY_MODE_SELECT_ID = "model-provider-proxy-mode";
 
 export function resolveProviderApiFormatOptions(
   _provider: Pick<ProviderSettingsFormProvider, "config" | "models">,
@@ -192,6 +198,8 @@ export function ProviderConnectionSection({
   onBaseUrlKeyDown,
   onBaseUrlCompositionStart,
   onBaseUrlCompositionEnd,
+  proxyMode,
+  onProxyModeChange,
 }: {
   provider: ProviderSettingsFormProvider;
   readOnly?: boolean;
@@ -203,6 +211,9 @@ export function ProviderConnectionSection({
   onBaseUrlKeyDown?: (event: ReactKeyboardEvent<HTMLInputElement>) => void;
   onBaseUrlCompositionStart?: () => void;
   onBaseUrlCompositionEnd?: () => void;
+  /** 当前供应商的出口策略；未提供时整个选择器不渲染（只读视图与账号型供应商）。 */
+  proxyMode?: ProviderProxyMode;
+  onProxyModeChange?: (value: ProviderProxyMode) => void;
 }) {
   const { intl } = useZCodeIntl();
   const showApiFormat = shouldShowProviderApiFormat(provider);
@@ -273,6 +284,34 @@ export function ProviderConnectionSection({
             {intl.formatMessage({ id: "settings.modelProvider.apiFormat" })}
           </label>
           <ProviderApiFormatSelect value={apiFormat} onChange={onApiFormatChange} />
+        </div>
+      ) : null}
+      {onProxyModeChange ? (
+        <div>
+          <label
+            htmlFor={PROXY_MODE_SELECT_ID}
+            className="mb-1 block text-ui-base text-foreground-subtle"
+          >
+            {intl.formatMessage({ id: "settings.modelProvider.proxyMode" })}
+          </label>
+          <select
+            id={PROXY_MODE_SELECT_ID}
+            data-testid={TID_MODEL_PROVIDER_PROXY_MODE_SELECT}
+            className="h-9 w-full rounded-lg border border-input-border bg-input px-2 text-ui-base text-foreground"
+            value={proxyMode ?? "inherit"}
+            onChange={(event) => onProxyModeChange(event.target.value as ProviderProxyMode)}
+          >
+            {PROXY_MODE_OPTIONS.map((option) => (
+              <option key={option} value={option}>
+                {intl.formatMessage({ id: `settings.modelProvider.proxyMode.${option}` })}
+              </option>
+            ))}
+          </select>
+          <p className="mt-1 text-ui-smaller text-foreground-subtle">
+            {intl.formatMessage({
+              id: `settings.modelProvider.proxyMode.${proxyMode ?? "inherit"}.hint`,
+            })}
+          </p>
         </div>
       ) : null}
     </>
