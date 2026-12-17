@@ -20,6 +20,7 @@ import {
 } from "./server-types.js";
 import { createProviderRuntimeHeadersPort } from "./provider-runtime-headers.js";
 import { offPeakLifecycleNotificationSchema } from "@zcode/shared";
+import { projectRemoteModelEntries } from "@zcode/shared";
 import { V4_NOTIFICATIONS } from "@zcode/shared/zcode-protocol-v4";
 
 export async function readWorkspacePresentation(
@@ -106,11 +107,8 @@ export async function listProviderRemoteModels(
     const listing = await app.listRemoteModels({ providerId: params.providerId }, { abortSignal });
     return {
       endpoint: listing.endpoint,
-      models: listing.models.map((model) =>
-        model.displayName === undefined
-          ? { modelId: model.modelId }
-          : { modelId: model.modelId, displayName: model.displayName },
-      ),
+      // 单一投影函数：与 Host 侧共用同一形状定义，避免两处各写一遍时漏字段。
+      models: projectRemoteModelEntries(listing.models),
     };
   } finally {
     if (!active) await app.close?.();

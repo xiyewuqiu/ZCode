@@ -16,6 +16,7 @@ import {
   isNetworkFailure,
 } from "#src/providers/api/networkErrorClassifier.js";
 import { isAuxiliarySessionKind } from "@zcode/shared";
+import { projectRemoteModelEntries } from "@zcode/shared";
 import { createAppControlReverseRpc } from "#src/app-control/index.js";
 import type { AppControlService } from "#src/app-control/contract.js";
 import { SessionControlError } from "@zcode/session-control/contracts";
@@ -5360,11 +5361,9 @@ export function createZCodeAgentService(
       );
       return {
         endpoint: result.endpoint,
-        models: result.models.map((model) =>
-          model.displayName === undefined || model.displayName === null
-            ? { modelId: model.modelId }
-            : { modelId: model.modelId, displayName: model.displayName },
-        ),
+        // 单一投影函数：能力字段漏传过一次（协议里可选，类型检查抓不到），
+        // 现在形状由 projectRemoteModelEntries 独占，两处协议边界共用。
+        models: projectRemoteModelEntries(result.models),
       };
     },
 
