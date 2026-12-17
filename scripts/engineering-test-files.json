@@ -160,5 +160,6 @@
   "scripts/test/audit-conversation-session-json-out.test.mjs",
   "scripts/test/check-package-exports.test.mjs",
   "packages/shared/test/applyConversationDeltasBatched.test.ts",
-  "packages/services/test/atomicFileUtils.concurrency.test.ts"
+  "packages/services/test/atomicFileUtils.concurrency.test.ts",
+  "scripts/test/builtin-provider-deepseek-vision-naming.test.mjs"
 ]

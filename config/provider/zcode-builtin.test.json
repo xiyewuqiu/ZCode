@@ -2645,7 +2645,7 @@
           }
         },
         {
-          "modelMatch": ".*deepseek-v4[.-]1-flash.*",
+          "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash.*",
           "config": {
             "properties": {
               "inputFormat": {
@@ -3846,7 +3846,7 @@
           }
         },
         {
-          "modelMatch": ".*deepseek-v4[.-]1-flash.*",
+          "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash.*",
           "apiTypeMatch": "anthropic-messages",
           "config": {
             "optionSpecs": {
@@ -3857,7 +3857,7 @@
           }
         },
         {
-          "modelMatch": ".*deepseek-v4[.-]1-flash.*",
+          "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash.*",
           "apiTypeMatch": "openai-chat-completions",
           "config": {
             "optionSpecs": {
@@ -5061,7 +5061,7 @@
           }
         },
         {
-          "modelMatch": ".*deepseek-v4[.-]1-flash(?:[.\\-:/\\[].*)?",
+          "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash(?:[.\\-:/\\[].*)?",
           "apiTypeMatch": ".*",
           "baseUrlMatch": "https://openrouter\\.ai/api(?:/v1)?/?",
           "config": {
@@ -5072,7 +5072,7 @@
           }
         },
         {
-          "modelMatch": ".*deepseek-v4[.-]1-flash(?:[.\\-:/\\[].*)?",
+          "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash(?:[.\\-:/\\[].*)?",
           "apiTypeMatch": "openai-chat-completions",
           "config": {
             "optionSpecs": {
