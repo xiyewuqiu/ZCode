@@ -2910,14 +2910,18 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
 
   if (msg.type === HostMessageTypes.CuaPipFocusChanged) {
     const service = activeServices?.getOptional(ICuaPipSessionService);
-    if (service) {
-      void service.publishFocus(msg.event);
-    } else {
+    if (!service) {
       // 取不到服务时过去静默丢弃，focus-changed 于是从链路上凭空消失
       // （dev 实测 0 条，正式包同期 92 条）。补这条才能把「main 没发」与
       // 「host 收到了但服务没注册」分开。
       logger.warn("[cua-pip-session] focus event dropped: service unavailable");
+      return;
     }
+    // 服务已装配但当前版本 CUA 是占位能力（enabled: false）。此时每次焦点变化都
+    // 走一遍 publish → 判空 → 丢弃，实测单日 260 次、同一秒最多 4 次。
+    // 先问开关即可整条短路，同时避免污染日志。
+    if (!service.isEnabled()) return;
+    void service.publishFocus(msg.event);
     return;
   }
 
@@ -3294,7 +3298,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
         workspacePath: msg.workspacePath,
         workspaceIdentity: msg.workspaceIdentity,
         ...(msg.workspacePurpose ? { workspacePurpose: msg.workspacePurpose } : {}),
-        ...(msg.routeWorkspaceIdentity ? { routeWorkspaceIdentity: msg.routeWorkspaceIdentity } : {}),
+        ...(msg.routeWorkspaceIdentity
+          ? { routeWorkspaceIdentity: msg.routeWorkspaceIdentity }
+          : {}),
         signal: bindAbortController.signal,
       });
     } catch (error) {
@@ -3366,7 +3372,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
             workspacePath: msg.workspacePath,
             workspaceIdentity: currentSession.workspaceIdentity,
             ...(msg.workspacePurpose ? { workspacePurpose: msg.workspacePurpose } : {}),
-            ...(msg.routeWorkspaceIdentity ? { routeWorkspaceIdentity: msg.routeWorkspaceIdentity } : {}),
+            ...(msg.routeWorkspaceIdentity
+              ? { routeWorkspaceIdentity: msg.routeWorkspaceIdentity }
+              : {}),
             signal: bindAbortController.signal,
           });
         if (cancelledWorkspaceBindRequestIds.has(msg.requestId)) {
@@ -3390,7 +3398,8 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           // Bug 原因：首次从旧 route tab 打开 Source workspace 时，Renderer 只拿到 stable
           // identity 会误认为没有旧 tab，随后 addTab 产生第二个 workspace。把本次 bind
           // 使用的旧 route 作为一次性 tab rekey 提示返回；它不是任务路由身份，手机端忽略。
-          ...(msg.routeWorkspaceIdentity && msg.routeWorkspaceIdentity !== currentSession.workspaceIdentity
+          ...(msg.routeWorkspaceIdentity &&
+          msg.routeWorkspaceIdentity !== currentSession.workspaceIdentity
             ? { previousWorkspaceIdentity: msg.routeWorkspaceIdentity }
             : {}),
         });

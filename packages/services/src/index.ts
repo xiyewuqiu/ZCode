@@ -8,6 +8,7 @@ export {
   type ModelSelectionViewInput,
   type ProviderSettingsProviderView,
   type ProviderSettingsView,
+  type RemoteModelListingResult,
 } from "./model-provider/providerFacadeServices.js";
 export { IProviderProvisioningTargetService } from "./model-provider/providerProvisioning.js";
 

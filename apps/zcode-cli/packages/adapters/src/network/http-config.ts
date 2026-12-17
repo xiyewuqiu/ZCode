@@ -11,6 +11,13 @@ interface NetworkProxyOptions {
   env?: Record<string, string | undefined>;
   httpProxy?: string;
   noProxy?: string;
+  /**
+   * 供应商级出口策略，只决定「用不用代理」，不改代理地址的来源。
+   * - `inherit` / 未设置：维持原行为（NO_PROXY 优先，其次显式代理与用户环境）。
+   * - `proxy`：跳过 NO_PROXY 判定，强制使用显式代理地址。
+   * - `direct`：直接返回无代理，完全绕过代理与 NO_PROXY 逻辑。
+   */
+  proxyMode?: "inherit" | "proxy" | "direct";
 }
 
 interface NetworkTlsOptions {
@@ -62,6 +69,24 @@ function resolveProxyForRequestInternal(
   const url = typeof requestUrl === "string" ? safeUrl(requestUrl) : requestUrl;
   if (!url || (url.protocol !== "http:" && url.protocol !== "https:")) {
     return { noProxyMatched: false };
+  }
+
+  // 供应商级 override 先于所有既有判定，语义最小且可预测。
+  // direct：无条件不代理；proxy：无条件用显式代理地址（跳过 NO_PROXY 与用户环境回退）。
+  const proxyMode = options.proxyMode ?? "inherit";
+  if (proxyMode === "direct") {
+    return { noProxyMatched: false };
+  }
+  if (proxyMode === "proxy") {
+    const forcedProxy = normalizeProxyUrl(options.httpProxy);
+    // 没配全局代理时「强制代理」无从谈起，退回默认解析，避免静默变成直连。
+    if (forcedProxy) {
+      return {
+        noProxyMatched: false,
+        proxySource: "provider.proxyMode",
+        proxyUrl: forcedProxy,
+      };
+    }
   }
 
   if (shouldBypassProxy(url, readExplicitNoProxyValue(options))) {

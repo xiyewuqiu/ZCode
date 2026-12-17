@@ -1249,6 +1249,9 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       prepareResume,
       projectID,
       providerRegistry: options.providerRegistry,
+      ...(options.externalModelCatalog
+        ? { externalModelCatalog: options.externalModelCatalog }
+        : {}),
       resolveUiLocale: (locale) => resolveEffectiveLocale(locale, options),
       runtime,
       sessionId,

@@ -46,6 +46,8 @@ const WORKSPACE_OR_READ_CONCURRENT_METHODS = new Set<string>([
   zcodeProtocolMethods.workspaceGenerateText,
   zcodeProtocolMethods.workspaceCancelGenerateText,
   zcodeProtocolMethods.providerTestModelConnectivity,
+  // 远程模型发现是只读 GET，耗时取决于上游；不能占住串行队列拖慢会话打开。
+  zcodeProtocolMethods.providerListRemoteModels,
   V4_METHODS.controllerSubscribe,
   V4_METHODS.controllerResync,
   V4_METHODS.controllerUnsubscribe,

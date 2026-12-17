@@ -16,6 +16,7 @@ import {
   isNetworkFailure,
 } from "#src/providers/api/networkErrorClassifier.js";
 import { isAuxiliarySessionKind } from "@zcode/shared";
+import { projectRemoteModelEntries } from "@zcode/shared";
 import { createAppControlReverseRpc } from "#src/app-control/index.js";
 import type { AppControlService } from "#src/app-control/contract.js";
 import { SessionControlError } from "@zcode/session-control/contracts";
@@ -123,6 +124,7 @@ import {
   zcodeAutomationUpdateParamsSchema,
   zcodeComputerUseOperationEventSchema,
   zcodeProviderRefreshRegistryResultSchema,
+  zcodeProviderListRemoteModelsResultSchema,
   zcodeProviderTestModelConnectivityResultSchema,
   zcodeProtocolEmptyResultSchema,
   zcodeProtocolMethods,
@@ -203,6 +205,7 @@ import type {
   ZCodeAgentInstallPluginParams,
   ZCodeAgentGenerateWorkspaceTextParams,
   ZCodeAgentTestModelConnectivityParams,
+  ZCodeAgentListRemoteModelsParams,
   ZCodeAgentGoalParams,
   ZCodeAgentGrantWorkspaceHookTrustParams,
   ZCodeAgentInitializeResult,
@@ -1439,6 +1442,29 @@ export function createZCodeAgentService(
   const sessionRuntimePreferencesAuthority = options?.sessionRuntimePreferencesAuthority ?? "local";
   const resolveSessionRuntimePreferences = options?.resolveSessionRuntimePreferences;
 
+  /**
+   * 会话关闭后回收该会话的本地镜像状态。
+   *
+   * 修复原因：这三张表都按 `workspaceKey\0sessionId` 索引，此前只有整服务 dispose 才 clear()，
+   * closeSession / releaseSessionsUnderDirectory 都不碰。于是每关闭一个会话就留下
+   * 一条 seq 状态（单 entry 上限 1 万个事件 id）、一个 emitter、一个 traceId；
+   * 长跑的多会话客户端会持续增长，且 sessionEmitters 上的 emitWorkspaceEvent 是全表线性扫描，
+   * 残留越多每次广播越慢。
+   *
+   * 只清这三项：它们都是从协议事件派生的纯缓存，重开会话时会被重新填充；
+   * 权限与用户输入的 pending 表另有 client 维度的清理，不在会话关闭语义内。
+   */
+  function releaseSessionMirrorState(workspaceKey: string, sessionId: string): void {
+    const key = `${workspaceKey}\u0000${sessionId}`;
+    const emitter = sessionEmitters.get(key);
+    if (emitter) {
+      emitter.dispose();
+      sessionEmitters.delete(key);
+    }
+    sessionEventSequenceStates.delete(key);
+    sessionTraceIdBySessionKey.delete(key);
+  }
+
   function invalidateWorkspaceClient(workspaceKey: string, client: ZCodeProtocolClient): void {
     for (const [key, pending] of pendingPermissions) {
       if (pending.client === client) {
@@ -1546,11 +1572,39 @@ export function createZCodeAgentService(
     client: ZCodeProtocolClient;
     reason: string;
   }): Promise<void> {
-    await params.client.request(
-      zcodeProtocolMethods.providerRefreshRegistry,
-      { reason: params.reason },
-      zcodeProviderRefreshRegistryResultSchema,
-    );
+    // 修复原因：这条请求原先走协议默认 3 分钟超时，且超时会触发
+    // 「disposing stale protocol client」——整个 CLI 进程被回收。
+    // 实测日志里能看到完整连锁：provider/refreshRegistry 超时(180006ms)
+    // → 同连接的 subscribeConversationV4 被连带超时(180006.5ms)
+    // → renderer「v4 conversation subscription failed」(180028ms)，
+    // 用户体感是「打开会话卡三分钟然后失败」。
+    //
+    // 两处收紧：
+    // 1. 超时上限从默认 3 分钟收到 30 秒——配置刷新本就该是快操作，
+    //    让它长期占着会话首帧之前的关键路径是错的。
+    // 2. 关闭超时连接失效判定：刷新失败最多让本次仍用旧配置，
+    //    绝不该连带杀掉正在服务的进程。
+    //
+    // 失败在这里就地收敛而不是抛给调用方：9 处调用点全部没有 catch，
+    // 且多处位于「provider-ready 后启动等待会话」这类关键路径上，
+    // 抛错会直接中断启动流程、连带后续订阅一起失败。刷新 Registry 只是
+    // 「让新配置尽快生效」的优化动作，不是会话可用性的前提。
+    try {
+      await params.client.request(
+        zcodeProtocolMethods.providerRefreshRegistry,
+        { reason: params.reason },
+        zcodeProviderRefreshRegistryResultSchema,
+        {
+          timeoutMs: 30_000,
+          invalidateConnectionOnTimeout: false,
+        },
+      );
+    } catch (error) {
+      logger.warn(undefined, "provider registry 刷新失败，继续使用现有配置", {
+        reason: params.reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   function enqueueInteractionPreferenceSync(params: {
@@ -2131,7 +2185,9 @@ export function createZCodeAgentService(
           return;
         }
         if (message.method === zcodeProtocolNotifications.workspaceGenerateTextDelta) {
-          const parsed = zcodeWorkspaceGenerateTextDeltaNotificationSchema.safeParse(message.params);
+          const parsed = zcodeWorkspaceGenerateTextDeltaNotificationSchema.safeParse(
+            message.params,
+          );
           if (parsed.success && parsed.data.text.length > 0) {
             workspaceTextDeltaEmitters.get(parsed.data.operationId)?.fire(parsed.data.text);
           }
@@ -3849,10 +3905,7 @@ export function createZCodeAgentService(
         // 可选字段降级重试，避免 thoughtLevel/persistence 版本差阻塞首发创建。
         const snapshot = await client.request(
           zcodeProtocolMethods.sessionCreate,
-          buildSessionCreateParams(
-            { ...params, ...dynamicWorkflowFlags },
-            new Set(compatFields),
-          ),
+          buildSessionCreateParams({ ...params, ...dynamicWorkflowFlags }, new Set(compatFields)),
           zcodeSessionStateSnapshotSchema,
           sessionTraceId ? { trace: { traceId: sessionTraceId } } : undefined,
         );
@@ -3960,10 +4013,7 @@ export function createZCodeAgentService(
         });
         const snapshot = await client.request(
           zcodeProtocolMethods.sessionResume,
-          buildSessionResumeParams(
-            { ...params, ...dynamicWorkflowFlags },
-            new Set(compatFields),
-          ),
+          buildSessionResumeParams({ ...params, ...dynamicWorkflowFlags }, new Set(compatFields)),
           zcodeSessionStateSnapshotSchema,
         );
         const sessionTraceId = rememberSessionTrace(params, snapshot) ?? cachedTraceId;
@@ -5257,12 +5307,19 @@ export function createZCodeAgentService(
           {
             signal: params.signal,
             ...(params.requestTimeoutMs ? { timeoutMs: params.requestTimeoutMs } : {}),
+            // 可降级请求（后台摘要、血缘增强）超时只放弃本次结果；
+            // 否则用户正在使用的会话会被连带杀进程重建。
+            ...(params.degradableOnTimeout ? { invalidateConnectionOnTimeout: false } : {}),
           },
         );
       } finally {
         params.signal?.removeEventListener("abort", cancel);
         deltaSub?.dispose();
-        if (operationId && deltaEmitter && workspaceTextDeltaEmitters.get(operationId) === deltaEmitter) {
+        if (
+          operationId &&
+          deltaEmitter &&
+          workspaceTextDeltaEmitters.get(operationId) === deltaEmitter
+        ) {
           workspaceTextDeltaEmitters.delete(operationId);
           deltaEmitter.dispose();
         }
@@ -5284,6 +5341,30 @@ export function createZCodeAgentService(
         zcodeProviderTestModelConnectivityResultSchema,
         { signal: params.signal },
       );
+    },
+
+    async listRemoteModels(params: ZCodeAgentListRemoteModelsParams) {
+      const client = await getClient(params);
+      // 与连接测试同理：先刷新 Registry，避免刚改完配置就拉到旧凭据对应的模型列表。
+      await refreshAgentProviderRegistry({
+        client,
+        reason: "provider_list_remote_models",
+      });
+      const result = await client.request(
+        zcodeProtocolMethods.providerListRemoteModels,
+        {
+          workspace: buildWorkspaceRef(params),
+          providerId: params.providerId,
+        },
+        zcodeProviderListRemoteModelsResultSchema,
+        { signal: params.signal },
+      );
+      return {
+        endpoint: result.endpoint,
+        // 单一投影函数：能力字段漏传过一次（协议里可选，类型检查抓不到），
+        // 现在形状由 projectRemoteModelEntries 独占，两处协议边界共用。
+        models: projectRemoteModelEntries(result.models),
+      };
     },
 
     async sendPrompt(params: ZCodeAgentSendPromptParams) {
@@ -5480,7 +5561,10 @@ export function createZCodeAgentService(
         zcodeSessionCloseResultSchema,
       );
       // 兼容尚未返回 closed 字段、但已成功执行普通 close 的 Agent。
-      return result.closed ?? true;
+      const closed = result.closed ?? true;
+      // 会话已关闭，本地派生缓存同步回收，避免关闭的会话长期占着 seq 表与 emitter。
+      if (closed) releaseSessionMirrorState(resolveWorkspaceKey(params), params.sessionId);
+      return closed;
     },
 
     async releaseSessionsUnderDirectory(params) {
@@ -5497,6 +5581,14 @@ export function createZCodeAgentService(
         );
         if (result.busy.length > 0) return { released, busy: result.busy };
         released.push(...result.released);
+        // 该进程释放掉的会话已经不存在驻留 CLI，本地派生缓存一并回收。
+        const workspaceKey = resolveWorkspaceKey({
+          workspacePath: runtime.workspacePath,
+          workspaceIdentity: runtime.workspaceIdentity,
+        });
+        for (const sessionId of result.released) {
+          releaseSessionMirrorState(workspaceKey, sessionId);
+        }
       }
       return { released, busy: [] };
     },

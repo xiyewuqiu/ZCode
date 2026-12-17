@@ -16,7 +16,7 @@ import type {
   ProviderConfigSnapshot,
   ProviderSource,
 } from "./sources.js";
-
+import type { ExternalModelCapabilityLookup } from "./external-model-capability.js";
 export interface ProviderRegistryServiceSnapshot {
   readonly sourceRevisions: {
     readonly config: string;
@@ -42,6 +42,14 @@ export interface ProviderRegistryServiceDependencies {
   readonly configSource: ProviderSource<ProviderConfigSnapshot>;
   readonly accountSource: ProviderSource<AccountProviderConfigSnapshot>;
   readonly resolver?: ProviderConfigResolver;
+  /**
+   * 外部模型能力目录（models.dev），可选。
+   *
+   * 传一个「取当前目录」的函数而不是目录本身：目录是异步抓取的，Registry 可能在
+   * 它到达之前就已经解析过一次。每次刷新重新取值，目录到达后补一次刷新即可生效。
+   * 返回 null 时全链路按本地规则跑，与改造前完全一致。
+   */
+  readonly externalModelCapabilities?: () => ExternalModelCapabilityLookup | null;
 }
 
 interface RefreshWaiter {
@@ -54,6 +62,14 @@ export class ProviderRegistryService {
   readonly #configSource: ProviderSource<ProviderConfigSnapshot>;
   readonly #accountSource: ProviderSource<AccountProviderConfigSnapshot>;
   readonly #resolver: ProviderConfigResolver;
+  /**
+   * 目录提供者是函数而不是快照值。
+   *
+   * 原因：目录是异步抓取的，Registry 可能在目录到达之前就已经启动并解析过一次。
+   * 每次刷新都重新取一次当前值，目录到达后只需再刷新一次就能生效，
+   * 不必重建整个 Service。
+   */
+  readonly #externalModelCapabilitiesProvider: () => ExternalModelCapabilityLookup | null;
   readonly #registry = new ProviderRegistry();
   readonly #changeListeners = new Set<(event: ProviderRegistryServiceChangedEvent) => void>();
   readonly #errorListeners = new Set<(event: ProviderRegistryServiceRefreshErrorEvent) => void>();
@@ -71,6 +87,8 @@ export class ProviderRegistryService {
     this.#configSource = dependencies.configSource;
     this.#accountSource = dependencies.accountSource;
     this.#resolver = dependencies.resolver ?? new ProviderConfigResolver();
+    this.#externalModelCapabilitiesProvider =
+      dependencies.externalModelCapabilities ?? (() => null);
   }
 
   async start(): Promise<void> {
@@ -219,6 +237,7 @@ export class ProviderRegistryService {
       }
 
       try {
+        const externalCapabilities = this.#externalModelCapabilitiesProvider();
         const resolution = this.#resolver.resolve({
           zcodeBuiltinProviders: config.zcodeBuiltinProviders,
           zcodeBuiltinProviderTemplates: config.zcodeBuiltinProviderTemplates,
@@ -228,6 +247,7 @@ export class ProviderRegistryService {
           accountProviders: account.providers,
           accountStates: account.states,
           personalProviderOrder: config.personalProviderOrder,
+          ...(externalCapabilities ? { externalModelCapabilities: externalCapabilities } : {}),
         });
         this.#registry.replace(resolution.registryProviders, [...reasons].join(","));
         const snapshot = Object.freeze({

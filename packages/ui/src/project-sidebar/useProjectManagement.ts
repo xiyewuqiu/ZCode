@@ -10,6 +10,7 @@ import { dismissToast, toast, updateToast } from "@/components/ui/toast.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { logger } from "@/logger.js";
 import { formatBytes } from "@/resource-manager/resourceUsageView.js";
+import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 
 /** 本批成功移除的项；远程入口在移除前抓取，撤销时按原 projectId / roots / membership 重新登记。 */
 interface RemovedProject {
@@ -288,6 +289,15 @@ export function useProjectManagement() {
         () => remove(failed.map(({ row }) => row)),
       );
       if (!removed.length) return;
+      // 项目已从 Host 删除，回收对应 workspace 桶。桶里全是派生缓存
+      // （taskListCache / taskRuntimeByTaskId / configOptions），权威事实在
+      // Host 与 sqlite；撤销删除后重新打开项目会自然重建，因此在这里回收是安全的。
+      // 不做这件事的话，workspaces 桶全仓没有删除路径，会一直涨到应用退出。
+      for (const { row } of removed) {
+        for (const root of row.project.roots) {
+          useZCodeSessionStore.getState().removeWorkspaceState(root.rootPath);
+        }
+      }
       return () =>
         toast(formatCountMessage(intl, "projectManagement.removedToast", removed.length), {
           position: "bottom-center",

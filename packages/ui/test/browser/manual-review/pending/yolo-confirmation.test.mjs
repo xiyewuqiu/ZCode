@@ -268,7 +268,8 @@ for (const width of [390, 1200])
           await choose(page, "build");
           await page.evaluate(() => window.syncYoloMode("yolo"));
           assert.equal(await dialog(page).count(), 0);
-          for (const surface of ["automation", "offpeak"]) {
+          // off-peak 编辑视图随 off-peak 调度一起移除（5014766c），这里只保留 automation surface。
+          for (const surface of ["automation"]) {
             await page.goto(`${url}&surface=${surface}`);
             const trigger = page.getByTestId("chat-mode-select-trigger");
             await trigger.waitFor();

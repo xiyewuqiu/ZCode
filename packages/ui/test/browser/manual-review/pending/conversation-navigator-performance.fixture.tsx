@@ -8,7 +8,7 @@ import { DEFAULT_CODE_PREVIEW_SETTINGS } from "@/lib/codePreviewSettings.js";
 import "@/styles.css";
 
 const params = new URLSearchParams(location.search);
-const theme = params.get("theme") === "light" ? "light" : "dark";
+const theme = params.get("theme") === "light" ? ("light" as const) : ("dark" as const);
 document.documentElement.className = `${theme} theme-zai-${theme}`;
 const paragraph = "Deterministic long conversation. 保留完整的问题目录和正文阅读位置。 ".repeat(6);
 const initial: ConversationRow[] = Array.from({ length: 80 }, (_, index) => {
@@ -52,7 +52,10 @@ const initial: ConversationRow[] = Array.from({ length: 80 }, (_, index) => {
 
 function Fixture() {
   const [rows, setRows] = useState(params.has("entrance") ? initial.slice(-6) : initial);
+  // 会话分享能力连同 hideTurnNavigator 一起移除（1077fd1c），组件不再有“隐藏问题导航器”
+  // 的开关；hide 钩子保留为空操作，避免测试脚本调用时报错。
   const [hidden, setHidden] = useState(false);
+  void hidden;
   const [query, setQuery] = useState("");
   const find = useRef({ calls: 0, matchCount: 0 });
   const onFind = useCallback((state: { matchCount: number }) => {
@@ -109,7 +112,6 @@ function Fixture() {
             totalCount={rows.length}
             sessionKey="tn10"
             rowContext={context}
-            hideTurnNavigator={hidden}
             conversationFindQuery={query}
             onConversationFindMatchStateChange={onFind}
             scrollToQueryActionRef={locate}

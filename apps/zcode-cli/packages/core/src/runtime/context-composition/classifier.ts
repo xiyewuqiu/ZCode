@@ -23,7 +23,7 @@ import type { ContextSection } from "../../context/types.js";
 import { estimateTokens } from "../../context/utils.js";
 import type { ModelToolContract } from "../deps.js";
 import { isMetaUserContextMessage } from "../helpers/conversation.js";
-import { parseMcpToolName, stringifyForEstimation } from "../helpers/tool-result.js";
+import { parseMcpToolName, stringifyForEstimation, toolEstimationText, messageEstimationText } from "../helpers/tool-result.js";
 
 const APP_TOOL_NAME_PREFIX = "app__";
 const SECTION_SOURCE_TOOLS = "tools";
@@ -93,6 +93,17 @@ export interface ContextCompositionClassifierInput {
   skillItems?: readonly ContextCompositionNamedSize[];
   /** 指令文件条目；只作 meta_user_context 类别的条目。 */
   instructionItems?: readonly ContextCompositionNamedSize[];
+  /**
+   * 与 messages 同索引的估算文本（`stringifyForEstimation({role, content, toolCalls, toolCallId, toolName})`）。
+   * 调用方在同一个请求里已经算过这份文本时传进来，避免一次请求内对同一批消息重复
+   * JSON.stringify + 全文字符扫描。缺省时本函数自行计算。
+   */
+  messageEstimationTexts?: readonly string[];
+  /**
+   * 与 tools 同索引的估算文本（`stringifyForEstimation` 后的字符串）。同样用于跨调用方复用，
+   * 缺省时本函数自行计算。
+   */
+  toolEstimationTexts?: readonly string[];
 }
 
 interface Accumulator {
@@ -135,13 +146,7 @@ export function classifyContextComposition(
   }
 
   input.messages.forEach((message, index) => {
-    const content = stringifyForEstimation({
-      role: message.role,
-      content: message.content,
-      toolCalls: message.toolCalls,
-      toolCallId: message.toolCallId,
-      toolName: message.toolName,
-    });
+    const content = input.messageEstimationTexts?.[index] ?? messageEstimationText(message);
     const origins = input.originEntries?.[index];
     const parts =
       origins && origins.length > 0
@@ -166,8 +171,11 @@ export function classifyContextComposition(
     });
   });
 
-  for (const tool of input.tools) {
-    const { id, content, toolOrigin } = toolCategory(tool);
+  for (const [toolIndex, tool] of input.tools.entries()) {
+    const { id, content, toolOrigin } = toolCategory(
+      tool,
+      input.toolEstimationTexts?.[toolIndex],
+    );
     add(id, {
       name: tool.name,
       chars: content.length,
@@ -319,7 +327,10 @@ function entryCategory(
   return { id: "messages", itemName: message.role };
 }
 
-function toolCategory(tool: ModelToolContract): {
+function toolCategory(
+  tool: ModelToolContract,
+  preselectedContent: string | undefined,
+): {
   id: ContextCompositionCategoryId;
   content: string;
   toolOrigin?: ContextCompositionToolOrigin;
@@ -333,18 +344,8 @@ function toolCategory(tool: ModelToolContract): {
       toolOrigin: mcp ? "mcp" : "system",
     };
   }
-  const content = stringifyForEstimation({
-    name: tool.name,
-    description: tool.description,
-    capability: tool.capability,
-    inputSchema: tool.inputSchema,
-    outputSchema: tool.outputSchema,
-    readOnly: tool.readOnly,
-    destructive: tool.destructive,
-    sideEffectScope: tool.sideEffectScope,
-    permission: tool.permission,
-    resultBudget: tool.resultBudget,
-  });
+  // 调用方在同一个请求里已按同一字段集合算过估算文本时直接复用（见 toolEstimationText）。
+  const content = preselectedContent ?? toolEstimationText(tool);
   if (mcp) return { id: "mcp_tool_schemas", content };
   // 修复原因：页面工具（app__）以前只因不是 mcp__ 前缀被算成内置工具。
   if (tool.name.startsWith(APP_TOOL_NAME_PREFIX)) return { id: "app_tool_schemas", content };

@@ -69,11 +69,17 @@ function Fixture() {
           <ToolCallBody
             childToolList={null}
             workspacePath="/workspace"
-            toolCall={{ toolId: "image", kind: "read", status: "completed" }}
+            toolCall={{ toolId: "image", kind: "read", status: "completed", input: {} }}
             displayModel={{
               inlinePreview: {
                 type: "image",
-                source: { type: "image", title: "Tool image", path },
+                source: {
+                  type: "image",
+                  title: "Tool image",
+                  path,
+                  mediaType: "image/png",
+                  workspacePath: "/workspace",
+                },
               },
               planResult: null,
               viewerSource: null,

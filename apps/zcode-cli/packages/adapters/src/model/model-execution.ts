@@ -56,6 +56,8 @@ interface AiSdkProviderConfig {
   headers?: Record<string, string>;
   providerOptions?: Record<string, unknown>;
   name?: string;
+  /** 供应商级网络出口策略，由 provider config 的 proxyMode 带入。 */
+  proxyMode?: "inherit" | "proxy" | "direct" | null;
 }
 
 export interface AiSdkModelExecutionConfig {
@@ -304,7 +306,7 @@ export class AiSdkModelExecution {
     // SDK 会合并 factory 默认 header；必须在这里去掉静态来源，才能保证缺失时真正省略。
     const headers = withoutContextOwnedModelHeaders(providerConfig.headers);
     const networkTransport = observeProviderFetch(
-      this.resolveProviderTransport(providerId),
+      this.resolveProviderTransport(providerId, providerConfig.proxyMode ?? undefined),
       this.logger,
       providerId,
     );
@@ -397,8 +399,14 @@ export class AiSdkModelExecution {
     return providerConfig.apiKey;
   }
 
-  private resolveProviderTransport(providerId: string): ProviderFetch {
-    const current = this.providerTransports.get(providerId);
+  private resolveProviderTransport(
+    providerId: string,
+    proxyMode: "inherit" | "proxy" | "direct" | undefined,
+  ): ProviderFetch {
+    // 按 providerId + proxyMode 分键：同一 provider 改完出口策略后必须重新构造 transport，
+    // 否则用户保存设置后仍走旧策略。
+    const cacheKey = `${providerId}\u0000${proxyMode ?? "inherit"}`;
+    const current = this.providerTransports.get(cacheKey);
     if (current) {
       return current;
     }
@@ -408,10 +416,11 @@ export class AiSdkModelExecution {
       fetch: this.baseTransport,
       httpProxy: this.network.httpProxy,
       noProxy: this.network.noProxy,
+      proxyMode,
     });
     // 观测若放在底层 fetch 注入点，配置代理或 CA 时会被网络适配器绕过。
     const observedTransport = this.observeTransport?.(networkTransport) ?? networkTransport;
-    this.providerTransports.set(providerId, observedTransport);
+    this.providerTransports.set(cacheKey, observedTransport);
     return observedTransport;
   }
 }
@@ -435,6 +444,8 @@ function toAiSdkProviderConfig(
     ...(config.api.headers ? { headers: { ...config.api.headers } } : {}),
     providerOptions: { apiFormat: config.api.type },
     access: config.access,
+    // 带上供应商级出口策略；null 与 undefined 都按继承全局处理。
+    proxyMode: config.proxyMode ?? undefined,
   };
   switch (config.api.type) {
     case "anthropic-messages":
@@ -684,11 +695,14 @@ interface ProviderProxyFetchOptions {
   fetch?: ProviderFetch;
   httpProxy?: string;
   noProxy?: string;
+  /** 供应商级出口策略；未设置或 inherit 时保持全局行为。 */
+  proxyMode?: "inherit" | "proxy" | "direct";
 }
 
 function createProviderProxyFetch(options: ProviderProxyFetchOptions): ProviderFetch {
   // Node 的 global fetch 不会自动读取 HTTP_PROXY/http_proxy。
   // 模型 provider 和 MCP HTTP transport 都复用同一层 proxy-aware fetch，避免多套出口规则漂移。
+  // proxyMode 随 options 透传给网络层：inherit/direct/proxy 三态在 http-config 里裁决。
   return createNetworkProxyFetch(options);
 }
 

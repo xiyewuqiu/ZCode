@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { parseZCodeBuiltinModelConfigRules } from "@zcode/provider";
+import { completeModelConfigDataSchema } from "@zcode/shared/model-config";
 import type { IServiceAccessor, ProviderSettingsView } from "@zcode/services";
 import { ZCodeIntlProvider } from "@/i18n/IntlProvider.js";
 import { ServiceProvider } from "@/hooks/useServices.js";
@@ -22,10 +23,9 @@ import {
   getProviderFormApiKeyManagementUrl,
   type ProviderSettingsFormProvider,
 } from "@/lib/providerSettingsFormTypes.js";
-import release from "../../../../../../config/provider/zcode-builtin.json";
+// TS 要求 ESM 下 JSON import 显式声明类型属性。
+import release from "../../../../../../config/provider/zcode-builtin.json" with { type: "json" };
 import { ProviderModelEditorFixture } from "./provider-model-editor.fixture.js";
-import { OffPeakEligibilityFixture } from "./offpeak-eligibility.fixture.js";
-import { OffPeakTeamEntryFixture } from "./offpeak-team-entry.fixture.js";
 import "@/styles.css";
 import { Checkbox } from "@/components/ui/checkbox.js";
 
@@ -37,24 +37,32 @@ const templates = release.config.providerConfigRules
   .templateRules as ProviderSettingsView["providerTemplates"];
 function createProvider(templateId: string): ProviderSettingsFormProvider {
   const template = templates.find((t) => t.templateId === templateId)!;
+  const startPlan = params.get("access")?.startsWith("start-");
+  const wantsAccountAccess =
+    params.get("access") === "account" || params.get("access") === "team" || startPlan;
+  // config.access 是只读联合类型，这里一次性构造而不是先赋值再改字段。
   const config: ProviderSettingsFormProvider["config"] = {
     ...template.config,
     group: "standard-personal" as const,
-    access: { ...template.config.access, apiKey: "fixture-key" },
+    access: wantsAccountAccess
+      ? {
+          type: "zhipu-account",
+          accountType: params.get("access") === "start-zai" ? "zai" : "bigmodel",
+          mode: startPlan
+            ? "start-plan"
+            : params.get("access") === "team"
+              ? "team-coding-plan"
+              : "individual-coding-plan",
+          entitled: true,
+        }
+      : {
+          // 先展开 template（可能带别的 type 或为 null），再显式钉住 api-key 变体和 key，
+          // 保证结果是带 type 判别的必填联合成员。
+          ...template.config.access,
+          type: "api-key",
+          apiKey: "fixture-key",
+        },
   };
-  const startPlan = params.get("access")?.startsWith("start-");
-  if (params.get("access") === "account" || params.get("access") === "team" || startPlan) {
-    config.access = {
-      type: "zhipu-account",
-      accountType: params.get("access") === "start-zai" ? "zai" : "bigmodel",
-      mode: startPlan
-        ? "start-plan"
-        : params.get("access") === "team"
-          ? "team-coding-plan"
-          : "individual-coding-plan",
-      entitled: true,
-    };
-  }
   return {
     providerId: "fixture",
     providerName: "Fixture Provider",
@@ -68,15 +76,20 @@ function createProvider(templateId: string): ProviderSettingsFormProvider {
       kind: "candidate",
       modelId,
       builtin: modelId !== "custom-fixture",
-      config: rules
-        .resolve({
-          providerId: "fixture",
-          templateId,
-          modelId,
-          apiType: config.api?.type,
-          baseUrl: config.api?.baseUrl,
-        })
-        .toJSON(),
+      config: {
+        // RegistryModelConfigObject 要求 enabled 必填，而 ModelConfigObject 里它是可选的，
+        // 这里补默认 true，让解析结果同时满足两边的结构。
+        ...rules
+          .resolve({
+            providerId: "fixture",
+            templateId,
+            modelId,
+            apiType: config.api?.type,
+            baseUrl: config.api?.baseUrl,
+          })
+          .toJSON(),
+        enabled: true,
+      },
       personalConfig: {},
       hasPersonalConfig: modelId === "custom-fixture",
       executable: true,
@@ -120,7 +133,22 @@ function Fixture() {
         <ModelConfigSelect
           modelGroups={buildRegistryModelSelectGroups("glm", {
             revision: 1,
-            providers: [provider],
+            // ProviderSettingsFormProvider.config 是稀疏模型配置，而选择器要的是
+            // RegistryModelConfigObject（enabled/properties/optionSpecs 全部必填）。
+            // 用 completeModelConfigDataSchema 把稀疏值补成完整结构，而不是手搓字段。
+            providers: [
+              {
+                ...provider,
+                models: provider.models.map((model) => ({
+                  modelId: model.modelId,
+                  config: completeModelConfigDataSchema.parse({
+                    enabled: model.config.enabled ?? true,
+                    properties: model.config.properties ?? {},
+                    optionSpecs: model.config.optionSpecs ?? {},
+                  }),
+                })),
+              },
+            ],
           })}
           normalizedValue=""
           triggerLabel="Pick model"
@@ -142,6 +170,7 @@ function Fixture() {
               supportsText: true,
               supportsImage: selected,
               supportsVideo: false,
+              supportsAudio: false,
               supportsPdf: false,
             }}
             onChange={(next) => setSelected(next.supportsImage)}
@@ -177,8 +206,7 @@ function Fixture() {
               },
             ]}
             selectedNodeKey="fixture"
-            presetLoading={false}
-            customLoading={false}
+            loading={false}
             onSelectNavItem={() => setPicker(false)}
             onReorderProviderIds={async (ids) => {
               await request("reorder", ids);
@@ -263,15 +291,7 @@ createRoot(document.getElementById("root")!).render(
   >
     <TooltipProvider>
       <ZCodeIntlProvider initialLocale={params.get("locale") === "zh-CN" ? "zh-CN" : "en-US"}>
-        {params.has("teamEntry") ? (
-          <OffPeakTeamEntryFixture />
-        ) : params.has("offpeak") ? (
-          <OffPeakEligibilityFixture />
-        ) : params.has("editor") ? (
-          <ProviderModelEditorFixture />
-        ) : (
-          <Fixture />
-        )}
+        {params.has("editor") ? <ProviderModelEditorFixture /> : <Fixture />}
       </ZCodeIntlProvider>
     </TooltipProvider>
   </ServiceProvider>,

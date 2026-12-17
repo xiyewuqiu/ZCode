@@ -4797,6 +4797,16 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.readOnlyField": "{field} (read only)",
   "settings.modelProvider.endpointPath": "Endpoint path: {format}",
   "settings.modelProvider.apiFormat": "API format",
+  "settings.modelProvider.proxyMode": "Network proxy",
+  "settings.modelProvider.proxyMode.inherit": "Follow global",
+  "settings.modelProvider.proxyMode.inherit.hint":
+    "Use the global proxy settings; connect directly when NO_PROXY matches.",
+  "settings.modelProvider.proxyMode.proxy": "Always proxy",
+  "settings.modelProvider.proxyMode.proxy.hint":
+    "Always send requests through the global proxy, ignoring NO_PROXY.",
+  "settings.modelProvider.proxyMode.direct": "Always direct",
+  "settings.modelProvider.proxyMode.direct.hint":
+    "Never use a proxy, even when a global proxy is configured.",
   "settings.modelProvider.apiFormat.chatCompletions": "Chat completions (/v1/chat/completions)",
   "settings.modelProvider.apiFormat.responses": "Responses (/responses)",
   "settings.modelProvider.apiFormat.anthropicMessages":
@@ -5417,6 +5427,21 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.models": "Model list",
   "settings.modelProvider.modelsEmpty": "No models are configured. Add a model to use it in chat.",
   "settings.modelProvider.addModel": "Add model",
+  "settings.modelProvider.fetchRemoteModels": "Fetch models",
+  "settings.modelProvider.fetchRemoteModels.title": "Remote models",
+  "settings.modelProvider.fetchRemoteModels.confirm": "Add {count} selected",
+  "settings.modelProvider.fetchRemoteModels.selectAll": "Select all",
+  "settings.modelProvider.fetchRemoteModels.clearAll": "Clear all",
+  "settings.modelProvider.fetchRemoteModels.alreadyConfigured": "Configured",
+  "settings.modelProvider.fetchRemoteModels.partialFailure": "Failed to add: {models}",
+  "settings.modelProvider.fetchRemoteModels.loading": "Fetching model list…",
+  "settings.modelProvider.fetchRemoteModels.empty":
+    "The remote endpoint returned no models. Check the Base URL and API key.",
+  "settings.modelProvider.fetchRemoteModels.summary": "{total} found · {configured} configured",
+  "settings.modelProvider.fetchRemoteModels.searchPlaceholder": "Search models",
+  "settings.modelProvider.fetchRemoteModels.noSearchMatch": "No models match your search.",
+  "settings.modelProvider.fetchRemoteModels.supportsImage": "Accepts image input",
+  "settings.modelProvider.fetchRemoteModels.image": "Image",
   "settings.modelProvider.modelId": "Model ID",
   "settings.modelProvider.modelDisplayName": "Display name",
   "settings.modelProvider.modelApiFormat.anthropic": "Anthropic messages",

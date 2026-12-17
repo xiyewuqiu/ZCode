@@ -62,7 +62,9 @@ after(async () => {
 
 for (const mobile of [false, true])
   for (const theme of ["light", "dark"])
-    for (const highspeed of [false, true]) {
+    // Highspeed 输出页脚随 speed-card 流程一起移除（0b9441c0），
+    // data-highspeed-output-footer 已不在源码中，highspeed 分支无法再成立。
+    for (const highspeed of [false]) {
       test(`HK08/HK11 ${mobile ? "mobile" : "desktop"}/${theme}/${highspeed ? "highspeed-no-text" : "normal"}`, async () => {
         const page = await browser.newPage({
           viewport: { width: mobile ? 390 : 1200, height: 800 },

@@ -25,8 +25,10 @@ import {
 /* eslint-disable max-lines -- Bots 服务仍复用原 RPC 文件名，先把鉴权、命令路由、ZCode Agent 桥接收口集中在同一服务内。 */
 import { Buffer } from "node:buffer";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { Agent, fetch as undiciFetch } from "undici";
 import type { IDisposable } from "@zcode/rpc";
 import { completeNewModelSelection } from "@zcode/provider";
 import {
@@ -98,12 +100,16 @@ import {
   remoteHostIdFromWorkspaceIdentity,
   toZhOrEnLocale,
 } from "@zcode/shared";
+// 修复原因（安全 SSRF）：公网出口 CIDR 判定的唯一实现在 @zcode/shared/node。
+// Bot 附件下载在 Host 侧，不能依赖 CLI 树的 adapters/contracts，因此从共享层取同一份策略。
+import { getPublicEgressIpBlockReason, getIpAddressVersion, normalizeIpAddressLiteral } from "@zcode/shared/node";
 import type { IZCodeTaskService } from "../session/zcodeTaskService.js";
 import { resolveProviderModeIdFromConfigOptions } from "#src/session/sessionModeOptions.js";
 import { deriveSessionTitle as deriveTaskTitle } from "#src/session/sessionTitle.js";
 import type { IBroadcastService } from "../broadcast/broadcast.js";
 import type { ICredentialService } from "../credential/credential.js";
 import { getAppConfigDir } from "../paths.js";
+import { isPathWithin } from "#src/data-sync/directoryContent.js";
 import type { ISettingService } from "../setting/setting.js";
 import type {
   IModelSelectionService,
@@ -284,6 +290,17 @@ const helpMessageByCommand = {
 function validateBotConfig(config: BotsConfigFile, candidate: BotConfig): void {
   if (!candidate.id.trim()) {
     throw new Error("Bot id is required.");
+  }
+  // webhook provider 没有轮询凭据，回调端点只靠 webhookSecret 认证。
+  // 未配置 secret 的回调端点等于对本机任意页面开放（回调是 CORS 简单请求，无 preflight），
+  // 因此启用时必须强制配置。已是历史遗留的未配置 bot 仍会被读取，
+  // 但认证侧已改为 fail-closed，不会在缺少期望密钥时放行。
+  if (
+    candidate.enabled &&
+    candidate.provider === "webhook" &&
+    !candidate.webhookSecretRef?.trim()
+  ) {
+    throw new Error("An enabled webhook bot requires a webhook secret.");
   }
   if (candidate.enabled && candidate.providerUserId?.trim()) {
     const duplicateBinding = config.bots.find(
@@ -738,6 +755,8 @@ const BOT_TYPING_INTERVAL_MS = 4_000;
 const BOT_TASK_META_RETRY_DELAYS_MS = [80, 160, 320] as const;
 const BOT_MAX_ATTACHMENTS_PER_MESSAGE = 4;
 const BOT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 30_000;
+// 与 desktop 保存远端文件的重定向上限保持一致；每一跳都会重新做公网出口校验。
+const BOT_ATTACHMENT_MAX_DOWNLOAD_REDIRECTS = 5;
 const REMOTE_RECONNECT_DEDUPE_TTL_MS = 3_000;
 const REMOTE_RECONNECT_DELIVERY_DEDUPE_TTL_MS = 2 * 60_000;
 const BOT_INBOUND_DELIVERY_DEDUPE_TTL_MS = 2 * 60_000;
@@ -1932,6 +1951,85 @@ export function createBotsService(
     );
   }
 
+  /**
+   * Bot 附件缓存根目录：`buildAttachmentCachePath` 固定把文件写在这棵树下，
+   * 因此它也是可信 `localPath` 的唯一合法范围。
+   */
+  function resolveBotAttachmentCacheRoot(): string {
+    return resolve(getAppConfigDir(), "bot-attachments");
+  }
+
+  /**
+   * 修复原因（安全：任意本地文件读取）：
+   * `localPath` 来自 webhook 回调 JSON（webhookProvider 原样透传），回调方完全可控，
+   * 旧实现直接 `readFile(attachment.localPath)`，认证通过即可把 `~/.ssh/id_rsa` 之类
+   * 当附件读进模型上下文。这里限定只能读 bot 附件缓存目录内的文件。
+   *
+   * 判定复用 data-sync 的 `isPathWithin`（resolve 后按路径分段比较）：
+   * 字符串前缀会被 `<root>-evil/x` 绕过，`..` 穿越与跨盘符时 relative 返回绝对路径
+   * 也必须一并拦掉。
+   */
+  function assertAttachmentLocalPathWithinCacheRoot(localPath: string): string {
+    const cacheRoot = resolveBotAttachmentCacheRoot();
+    const resolvedPath = resolve(cacheRoot, localPath);
+    if (!isPathWithin(cacheRoot, resolvedPath)) {
+      // 不回显完整本地路径：避免把本机目录结构写进日志或回复给回调方。
+      throw new Error("attachment localPath is outside the bot attachment cache directory");
+    }
+    return resolvedPath;
+  }
+
+  /**
+   * 修复原因（安全：SSRF）：
+   * `downloadUrl` 来自 webhook 回调 JSON（webhookProvider 原样透传），回调方完全可控。
+   * 旧实现直接 `fetch(attachment.downloadUrl)`，认证通过即可让 Host 进程请求
+   * `http://169.254.169.254/`、`http://127.0.0.1:<port>` 等内网/本机目标。
+   *
+   * 这里复用 CLI 侧同一份公网出口策略（`@zcode/shared/node` 的单 owner CIDR 判定）：
+   * 先拒绝非 http(s) 协议与本地主机名，再解析 DNS 并对每个解析结果做公网校验，
+   * 然后把校验过的地址固定进 `Agent` 的 lookup，禁止连接阶段再次解析域名，
+   * 从而关闭「先校验公网、再 rebinding 到私网」的时间窗。
+   * 重定向手动跟随，每一跳都重新走同样的校验。
+   */
+  async function resolvePublicAttachmentDownloadUrl(url: URL): Promise<Array<{ address: string; family: number }>> {
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+      throw new Error(`download attachment failed: unsupported protocol ${url.protocol}`);
+    }
+    const hostname = normalizeIpAddressLiteral(url.hostname);
+    if (hostname.length === 0) {
+      throw new Error("download attachment failed: missing hostname");
+    }
+    // 本机别名不经过 DNS 也能命中 loopback，必须先按主机名拦掉。
+    if (hostname === "localhost" || hostname.endsWith(".localhost") || hostname.endsWith(".local")) {
+      throw new Error(
+        `download attachment failed: public egress blocked local hostname ${hostname}`,
+      );
+    }
+    if (getIpAddressVersion(hostname) === 0 && hostname.split(".").length < 2) {
+      throw new Error(
+        `download attachment failed: public egress requires a public hostname ${hostname}`,
+      );
+    }
+    const literalVersion = getIpAddressVersion(hostname);
+    const addresses =
+      literalVersion === 0
+        ? await dnsLookup(hostname, { all: true, verbatim: true })
+        : [{ address: hostname, family: literalVersion }];
+    if (addresses.length === 0) {
+      throw new Error(`download attachment failed: DNS returned no addresses for ${hostname}`);
+    }
+    for (const address of addresses) {
+      const blocked = getPublicEgressIpBlockReason(address.address);
+      if (blocked) {
+        // 不回显完整 URL：那可能带有回调方的签名 query。
+        throw new Error(
+          `download attachment failed: public egress blocked ${hostname} (${blocked.reason})`,
+        );
+      }
+    }
+    return addresses.map((entry) => ({ address: entry.address, family: entry.family }));
+  }
+
   async function fetchAttachmentDownloadUrl(
     attachment: BotInboundAttachment,
   ): Promise<Uint8Array | null> {
@@ -1941,16 +2039,78 @@ export function createBotsService(
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), BOT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS);
     try {
-      const response = await fetch(attachment.downloadUrl, {
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        throw new Error(`download ${attachment.filename} failed: HTTP ${response.status}`);
+      let currentUrl = new URL(attachment.downloadUrl);
+      // 与 desktopSaveFile 的重定向策略保持一致：不自动跟随，逐跳重新做公网校验。
+      for (let redirectCount = 0; redirectCount <= BOT_ATTACHMENT_MAX_DOWNLOAD_REDIRECTS; redirectCount += 1) {
+        const addresses = await resolvePublicAttachmentDownloadUrl(currentUrl);
+        const [first] = addresses;
+        if (!first) {
+          throw new Error("download attachment failed: DNS returned no addresses");
+        }
+        // DNS 校验结果必须绑定到建连阶段：lookup 只回已校验地址，
+        // 避免校验后再次解析域名导致的 DNS rebinding。
+        const agent = new Agent({
+          connect: {
+            lookup: (_hostname, _options, callback) => {
+              callback(null, first.address, first.family);
+            },
+          },
+        });
+        let response: Awaited<ReturnType<typeof undiciFetch>>;
+        try {
+          response = await undiciFetch(currentUrl, {
+            dispatcher: agent,
+            redirect: "manual",
+            signal: controller.signal,
+          });
+        } catch (error) {
+          await agent.close().catch(() => undefined);
+          throw error;
+        }
+        if (response.status < 300 || response.status >= 400) {
+          try {
+            if (!response.ok) {
+              throw new Error(`download ${attachment.filename} failed: HTTP ${response.status}`);
+            }
+            return new Uint8Array(await response.arrayBuffer());
+          } finally {
+            await agent.close().catch(() => undefined);
+          }
+        }
+        await response.body?.cancel().catch(() => undefined);
+        await agent.close().catch(() => undefined);
+        const location = response.headers.get("location");
+        if (!location || redirectCount === BOT_ATTACHMENT_MAX_DOWNLOAD_REDIRECTS) {
+          throw new Error(`download ${attachment.filename} failed: too many redirects`);
+        }
+        currentUrl = new URL(location, currentUrl);
       }
-      return new Uint8Array(await response.arrayBuffer());
+      throw new Error(`download ${attachment.filename} failed: too many redirects`);
     } catch (error) {
       if ((error as { name?: unknown })?.name === "AbortError") {
         // Bugfix: 附件下载卡住时必须尽快失败并回复用户，不能让 bot 回调一直悬挂。
+        throw new Error(`download ${attachment.filename} timed out.`);
+      }
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async function readAttachmentLocalPath(
+    attachment: BotInboundAttachment,
+    localPath: string,
+  ): Promise<Uint8Array> {
+    // 修复原因（安全 + 可用性）：localPath 来自回调方，先做缓存目录包含校验；
+    // 同时必须带超时边界——FIFO、挂载失效或网络盘上的 readFile 会永久悬挂，
+    // 堵住 bot actor 串行队列（与 downloadUrl 分支保持同样的超时语义）。
+    const containedPath = assertAttachmentLocalPathWithinCacheRoot(localPath);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), BOT_ATTACHMENT_DOWNLOAD_TIMEOUT_MS);
+    try {
+      return new Uint8Array(await readFile(containedPath, { signal: controller.signal }));
+    } catch (error) {
+      if ((error as { name?: unknown })?.name === "AbortError") {
         throw new Error(`download ${attachment.filename} timed out.`);
       }
       throw error;
@@ -1973,7 +2133,9 @@ export function createBotsService(
     if (attachment.localPath) {
       return {
         attachment,
-        data: await readFile(attachment.localPath),
+        // 修复原因（安全：任意本地文件读取）：localPath 由 webhook 回调方控制，
+        // 必须限制在 bot 附件缓存目录内，不能直接 readFile 任意路径。
+        data: await readAttachmentLocalPath(attachment, attachment.localPath),
       };
     }
     const provider = providers[bot.provider];
@@ -3434,9 +3596,7 @@ export function createBotsService(
     const after = await readProjectCatalog(deps);
     const host = before.directory.hosts.find((item) => item.id === current.hostId);
     const retainedEntries = before.directory.entries.filter(
-      (entry) =>
-        entry.hostId === current.hostId &&
-        entry.projectId === current.projectId,
+      (entry) => entry.hostId === current.hostId && entry.projectId === current.projectId,
     );
     // 同一 ID 移除再添加也是新 admission；不能将旧 owner 的 prepare 结果保存为新绑定。
     if (
@@ -3861,7 +4021,11 @@ export function createBotsService(
       const bot = findBot(config, inbound.botId);
       if (bot?.provider === "webhook" && bot.webhookSecretRef) {
         const expectedSecret = await deps.credentialService.load(bot.webhookSecretRef);
-        if (expectedSecret && expectedSecret !== inboundSecret) {
+        // 修复原因：原判断 `expectedSecret && expectedSecret !== inboundSecret` 在
+        // credentialService.load 返回 null 时（密钥文件缺失、损坏或 keyring 不可用）
+        // 短路为假，整段校验被跳过——等于「读不到密钥就不校验」，是 fail-open。
+        // 认证必须 fail-closed：期望值读不到时同样拒绝。
+        if (!expectedSecret || expectedSecret !== inboundSecret) {
           replies.push(createOutbound(inbound.actor, msg(locale, "webhookSecretInvalid")));
           continue;
         }
@@ -3878,7 +4042,7 @@ export function createBotsService(
             : typeof payloadHeader?.token === "string"
               ? payloadHeader.token
               : undefined;
-        if (expectedToken && expectedToken !== inboundToken) {
+        if (!expectedToken || expectedToken !== inboundToken) {
           replies.push(createOutbound(inbound.actor, msg(locale, "webhookSecretInvalid")));
           continue;
         }

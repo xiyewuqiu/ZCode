@@ -16,6 +16,8 @@ interface NetworkProxyFetchOptions {
   fetch?: NetworkFetch;
   httpProxy?: string;
   noProxy?: string;
+  /** 供应商级出口策略；inherit / 未设置时保持全局行为。 */
+  proxyMode?: "inherit" | "proxy" | "direct";
 }
 
 interface NormalizedFetchRequest {
@@ -28,6 +30,10 @@ interface NormalizedFetchRequest {
 
 export function createNetworkProxyFetch(options: NetworkProxyFetchOptions): NetworkFetch {
   const directFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+  // direct 策略下无论如何都不代理，直接返回原始 fetch，省掉整条判定与 TLS 载入。
+  if (options.proxyMode === "direct") {
+    return directFetch;
+  }
   if (!hasNetworkFetchPolicy(options)) {
     return directFetch;
   }
@@ -64,7 +70,15 @@ export function createNetworkProxyFetch(options: NetworkProxyFetchOptions): Netw
 }
 
 function hasNetworkFetchPolicy(options: NetworkProxyFetchOptions): boolean {
-  return Boolean(options.caCertFile || options.env || options.httpProxy || options.noProxy);
+  // 只有 proxy 需要新增判定：它要在没有 httpProxy 之外的任何配置时也走强制代理分支。
+  // inherit 刻意不计入——保持该字段出现前的快速路径与性能特征，direct 在入口已提前返回。
+  return Boolean(
+    options.caCertFile ||
+      options.env ||
+      options.httpProxy ||
+      options.noProxy ||
+      options.proxyMode === "proxy",
+  );
 }
 
 function readFetchInputUrl(input: Parameters<NetworkFetch>[0]): URL | undefined {

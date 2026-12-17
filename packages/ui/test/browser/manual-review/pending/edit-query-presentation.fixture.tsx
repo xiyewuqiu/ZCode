@@ -97,8 +97,20 @@ function makeSnapshot(sessionId: string, initialRows = rows): ConversationSnapsh
       lastError: null,
       apiRetry: null,
     },
-    availability: {},
-    inputRouting: {},
+    // 依据：SessionActionAvailability 的八个动作已全部转为必填字段（snapshot.ts 的
+    // sessionActionAvailabilitySchema），空对象不再满足契约；这里按“会话已结束、全部允许”构造。
+    availability: {
+      fork: { allowed: true },
+      compact: { allowed: true },
+      switchModelConfig: { allowed: true },
+      setFollowupMode: { allowed: true },
+      queueEdit: { allowed: true },
+      sendQueuedNow: { allowed: true },
+      pauseGoal: { allowed: true },
+      resumeGoal: { allowed: true },
+    },
+    // 依据：InputRouting.mode 也是必填枚举，空对象不可比；用空闲态 startNow。
+    inputRouting: { mode: "startNow" },
     meta: { title: "Fixture", titleSource: "default" },
     config: {
       provider: "",
@@ -146,6 +158,8 @@ function makeStore(sessionId: string, initialRows = rows) {
           subscriptionId,
           logEpoch: snapshot.logEpoch,
           fromSeq: 0,
+          // 协议为帧补了必填时间戳；夹具用固定值保持确定性。
+          sentAt: 1_700_000_000_000,
           toSeq: 0,
           payload: { kind: "snapshot", snapshot },
         } as ConversationTopicFrame,
@@ -172,6 +186,8 @@ const send = (deltas: ConversationDelta[]) => {
     subscriptionId: store.getState().subscriptionId!,
     logEpoch: current.logEpoch,
     fromSeq: current.seq,
+    // 协议为帧补了必填时间戳；夹具用固定值保持确定性。
+    sentAt: 1_700_000_000_000,
     toSeq: current.seq + 1,
     payload: { kind: "deltas", deltas },
   } as ConversationTopicFrame);
@@ -256,6 +272,8 @@ const probe = {
         subscriptionId: store.getState().subscriptionId!,
         logEpoch: snapshot.logEpoch,
         fromSeq: 0,
+        // 协议为帧补了必填时间戳；夹具用固定值保持确定性。
+        sentAt: 1_700_000_000_000,
         toSeq: 0,
         payload: { kind: "snapshot", snapshot },
       } as ConversationTopicFrame,

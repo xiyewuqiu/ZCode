@@ -244,7 +244,6 @@ export interface ZCodeAgentWorkspaceRuntimeIdentity {
   workspaceKey: string;
 }
 
-
 export type ZCodeAgentRuntimePolicy = "start-if-needed" | "existing-only";
 
 export interface ZCodeAgentRuntimeLifecycleEvent extends ZCodeAgentWorkspaceTarget {
@@ -409,10 +408,24 @@ export interface ZCodeAgentGenerateWorkspaceTextParams extends ZCodeAgentWorkspa
    * 还会被 onRequestTimeout 误判 stale 杀进程。
    */
   requestTimeoutMs?: number;
+  /**
+   * 该请求是否「可降级」——超时只放弃本次结果，不回收整个 Agent 进程。
+   *
+   * 后台摘要、血缘增强这类请求即使失败也不影响用户当前会话，但它们与用户主动
+   * 生成共用 workspace/generateText 通道，超时处理器原本一视同仁地杀进程，
+   * 导致用户正在用的会话被连带重建。置为 true 时只 reject 本次请求。
+   */
+  degradableOnTimeout?: boolean;
 }
 
 export interface ZCodeAgentTestModelConnectivityParams extends ZCodeAgentWorkspaceTarget {
   selection: ZCodeProviderTestModelConnectivityParams["selection"];
+  signal?: AbortSignal;
+}
+
+/** 拉取供应商远程模型列表；只读探测，不改配置。 */
+export interface ZCodeAgentListRemoteModelsParams extends ZCodeAgentWorkspaceTarget {
+  providerId: string;
   signal?: AbortSignal;
 }
 
@@ -916,6 +929,11 @@ export interface IZCodeAgentService {
   testModelConnectivity(
     params: ZCodeAgentTestModelConnectivityParams,
   ): Promise<ZCodeProviderTestModelConnectivityResult>;
+  /** 拉取供应商远程模型列表；需要明文凭据，因此只在 Agent 侧执行。 */
+  listRemoteModels(params: ZCodeAgentListRemoteModelsParams): Promise<{
+    endpoint: string;
+    models: Array<{ modelId: string; displayName?: string }>;
+  }>;
   /**
    * @deprecated：send 主路径已收敛 v4 sendText 命令。仅剩两个消费点——
    * adapter 带附件输入回退（待附件命令面落地后移除）与 zcodeSessionService

@@ -17,6 +17,8 @@ const WEIXIN_MESSAGE_TYPE_BOT = 2;
 const WEIXIN_MESSAGE_STATE_FINISH = 2;
 const WEIXIN_CDN_AES_ALGORITHM = "aes-128-ecb";
 const WEIXIN_GET_UPDATES_TIMEOUT_MS = 90_000;
+/** 附件下载上限；与 telegram 的同类常量取同值，避免各家行为漂移。 */
+const WEIXIN_ATTACHMENT_DOWNLOAD_TIMEOUT_MS = 30_000;
 
 interface WeixinProviderDeps {
   loadCredential(key: string): Promise<string | null>;
@@ -46,12 +48,18 @@ function readString(record: Record<string, unknown> | null | undefined, key: str
   return typeof value === "string" ? value : "";
 }
 
-function readNumber(record: Record<string, unknown> | null | undefined, key: string): number | null {
+function readNumber(
+  record: Record<string, unknown> | null | undefined,
+  key: string,
+): number | null {
   const value = record?.[key];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-function readNumberOrString(record: Record<string, unknown> | null | undefined, key: string): string {
+function readNumberOrString(
+  record: Record<string, unknown> | null | undefined,
+  key: string,
+): string {
   const value = record?.[key];
   if (typeof value === "string") {
     return value;
@@ -151,7 +159,10 @@ async function requestWeixinJson(
   const ret = readNumber(data, "ret");
   const errcode = readNumber(data, "errcode");
   if ((ret !== null && ret !== 0) || (errcode !== null && errcode !== 0)) {
-    const message = readString(data, "errmsg") || readString(data, "message") || `ret=${ret ?? ""} errcode=${errcode ?? ""}`.trim();
+    const message =
+      readString(data, "errmsg") ||
+      readString(data, "message") ||
+      `ret=${ret ?? ""} errcode=${errcode ?? ""}`.trim();
     throw new Error(`Weixin iLink ${path} failed: ${message}`);
   }
   return payload;
@@ -184,11 +195,21 @@ function inferWeixinAttachmentKind(item: Record<string, unknown>): BotInboundAtt
   if (isRecord(item.image_item)) {
     return "image";
   }
-  const explicit = readString(item, "kind") || readString(item, "media_type") || readString(item, "mediaType") || readString(item, "type_name");
+  const explicit =
+    readString(item, "kind") ||
+    readString(item, "media_type") ||
+    readString(item, "mediaType") ||
+    readString(item, "type_name");
   const mimeType = readString(item, "mime_type") || readString(item, "mimeType");
-  const filename = readString(item, "filename") || readString(item, "file_name") || readString(item, "name");
+  const filename =
+    readString(item, "filename") || readString(item, "file_name") || readString(item, "name");
   const normalized = `${explicit} ${mimeType} ${filename}`.toLowerCase();
-  if (normalized.includes("image") || normalized.includes("photo") || normalized.includes("picture") || /\.(svg|png|jpe?g|gif|webp|heic|bmp)$/iu.test(filename)) {
+  if (
+    normalized.includes("image") ||
+    normalized.includes("photo") ||
+    normalized.includes("picture") ||
+    /\.(svg|png|jpe?g|gif|webp|heic|bmp)$/iu.test(filename)
+  ) {
     return "image";
   }
   if (normalized.includes("audio") || normalized.includes("voice")) {
@@ -207,13 +228,17 @@ function readWeixinAttachmentItem(item: unknown, index: number): BotInboundAttac
   if (readWeixinTextItem(item)) {
     return null;
   }
-  const media =
-    isRecord(item.image_item) ? item.image_item :
-      isRecord(item.file_item) ? item.file_item :
-        isRecord(item.video_item) ? item.video_item :
-          isRecord(item.audio_item) ? item.audio_item :
-            isRecord(item.media_item) ? item.media_item :
-              item;
+  const media = isRecord(item.image_item)
+    ? item.image_item
+    : isRecord(item.file_item)
+      ? item.file_item
+      : isRecord(item.video_item)
+        ? item.video_item
+        : isRecord(item.audio_item)
+          ? item.audio_item
+          : isRecord(item.media_item)
+            ? item.media_item
+            : item;
   const mediaPayload = isRecord(media.media) ? media.media : null;
   const mediaSource = mediaPayload ? { ...media, ...mediaPayload } : media;
   const providerFileId =
@@ -251,7 +276,13 @@ function readWeixinAttachmentItem(item: unknown, index: number): BotInboundAttac
     readString(mediaSource, "mime_type") ||
     readString(mediaSource, "mimeType") ||
     inferMimeTypeFromFilename(filename) ||
-    (kind === "image" ? "image/jpeg" : kind === "audio" ? "audio/mpeg" : kind === "video" ? "video/mp4" : "application/octet-stream");
+    (kind === "image"
+      ? "image/jpeg"
+      : kind === "audio"
+        ? "audio/mpeg"
+        : kind === "video"
+          ? "video/mp4"
+          : "application/octet-stream");
   const sizeBytes =
     readNumber(mediaSource, "size") ??
     readNumber(mediaSource, "sizeBytes") ??
@@ -295,20 +326,12 @@ function inferMimeTypeFromFilename(filename: string): string {
   return "";
 }
 
-function readWeixinDirectAttachment(
-  item: unknown,
-  index: number,
-): BotInboundAttachment | null {
+function readWeixinDirectAttachment(item: unknown, index: number): BotInboundAttachment | null {
   if (!isRecord(item)) {
     return null;
   }
   const kind = readString(item, "kind");
-  if (
-    kind !== "image" &&
-    kind !== "audio" &&
-    kind !== "video" &&
-    kind !== "file"
-  ) {
+  if (kind !== "image" && kind !== "audio" && kind !== "video" && kind !== "file") {
     return null;
   }
   const id = readString(item, "id") || `weixin-${index + 1}`;
@@ -316,16 +339,23 @@ function readWeixinDirectAttachment(
   const mimeType =
     readString(item, "mimeType") ||
     readString(item, "mime_type") ||
-    (kind === "image" ? "image/jpeg" : kind === "audio" ? "audio/mpeg" : kind === "video" ? "video/mp4" : "application/octet-stream");
+    (kind === "image"
+      ? "image/jpeg"
+      : kind === "audio"
+        ? "audio/mpeg"
+        : kind === "video"
+          ? "video/mp4"
+          : "application/octet-stream");
   const sizeBytes = readNumber(item, "sizeBytes") ?? readNumber(item, "size");
   const providerFileId = readString(item, "providerFileId") || readString(item, "file_id");
   const downloadUrl = readString(item, "downloadUrl") || readString(item, "download_url");
   const dataBase64 = readString(item, "dataBase64") || readString(item, "data_base64");
   const providerMetadata = isRecord(item.providerMetadata)
     ? Object.fromEntries(
-      Object.entries(item.providerMetadata)
-        .filter((entry): entry is [string, string] => typeof entry[1] === "string"),
-    )
+        Object.entries(item.providerMetadata).filter(
+          (entry): entry is [string, string] => typeof entry[1] === "string",
+        ),
+      )
     : null;
   return {
     id,
@@ -341,18 +371,39 @@ function readWeixinDirectAttachment(
 }
 
 function readWeixinText(message: Record<string, unknown>): string {
-  const text = readString(message, "text") || readString(message, "content") || readString(message, "message");
+  const text =
+    readString(message, "text") || readString(message, "content") || readString(message, "message");
   if (text) {
     return text;
   }
-  const inner = isRecord(message.msg) ? message.msg : isRecord(message.message) ? message.message : null;
-  const itemList = Array.isArray(message.item_list) ? message.item_list : Array.isArray(inner?.item_list) ? inner.item_list : [];
-  return itemList.map(readWeixinTextItem).filter(Boolean).join("\n") || readString(inner, "text") || readString(inner, "content");
+  const inner = isRecord(message.msg)
+    ? message.msg
+    : isRecord(message.message)
+      ? message.message
+      : null;
+  const itemList = Array.isArray(message.item_list)
+    ? message.item_list
+    : Array.isArray(inner?.item_list)
+      ? inner.item_list
+      : [];
+  return (
+    itemList.map(readWeixinTextItem).filter(Boolean).join("\n") ||
+    readString(inner, "text") ||
+    readString(inner, "content")
+  );
 }
 
 function readWeixinAttachments(message: Record<string, unknown>): BotInboundAttachment[] {
-  const inner = isRecord(message.msg) ? message.msg : isRecord(message.message) ? message.message : null;
-  const itemList = Array.isArray(message.item_list) ? message.item_list : Array.isArray(inner?.item_list) ? inner.item_list : [];
+  const inner = isRecord(message.msg)
+    ? message.msg
+    : isRecord(message.message)
+      ? message.message
+      : null;
+  const itemList = Array.isArray(message.item_list)
+    ? message.item_list
+    : Array.isArray(inner?.item_list)
+      ? inner.item_list
+      : [];
   const directAttachments = Array.isArray(message.attachments)
     ? message.attachments
     : Array.isArray(inner?.attachments)
@@ -360,8 +411,8 @@ function readWeixinAttachments(message: Record<string, unknown>): BotInboundAtta
       : [];
   return [
     ...itemList
-    .map((item, index) => readWeixinAttachmentItem(item, index))
-    .filter((attachment): attachment is BotInboundAttachment => attachment !== null),
+      .map((item, index) => readWeixinAttachmentItem(item, index))
+      .filter((attachment): attachment is BotInboundAttachment => attachment !== null),
     ...directAttachments
       .map((item, index) => readWeixinDirectAttachment(item, index))
       .filter((attachment): attachment is BotInboundAttachment => attachment !== null),
@@ -401,7 +452,11 @@ function readWeixinChatId(message: Record<string, unknown>): string | undefined 
 function readWeixinDisplayName(message: Record<string, unknown>): string | undefined {
   const from = isRecord(message.from) ? message.from : null;
   const sender = isRecord(message.sender) ? message.sender : null;
-  const inner = isRecord(message.msg) ? message.msg : isRecord(message.message) ? message.message : null;
+  const inner = isRecord(message.msg)
+    ? message.msg
+    : isRecord(message.message)
+      ? message.message
+      : null;
   return (
     readString(message, "name") ||
     readString(message, "displayName") ||
@@ -416,7 +471,11 @@ function readWeixinDisplayName(message: Record<string, unknown>): string | undef
 }
 
 function readWeixinMessageId(message: Record<string, unknown>): string | undefined {
-  const inner = isRecord(message.msg) ? message.msg : isRecord(message.message) ? message.message : null;
+  const inner = isRecord(message.msg)
+    ? message.msg
+    : isRecord(message.message)
+      ? message.message
+      : null;
   const messageId =
     readString(message, "id") ||
     readString(message, "msgid") ||
@@ -441,7 +500,8 @@ function readWeixinMessageId(message: Record<string, unknown>): string | undefin
 
 function readWeixinMessages(payload: unknown): Record<string, unknown>[] {
   const container = readMessagesContainer(payload);
-  const rawMessages = container.msgs ?? container.messages ?? container.updates ?? container.items ?? container.list;
+  const rawMessages =
+    container.msgs ?? container.messages ?? container.updates ?? container.items ?? container.list;
   if (Array.isArray(rawMessages)) {
     return rawMessages.filter(isRecord);
   }
@@ -465,7 +525,11 @@ function readNextBuf(payload: unknown): string | undefined {
 }
 
 function readWeixinContextToken(message: Record<string, unknown>): string | undefined {
-  const inner = isRecord(message.msg) ? message.msg : isRecord(message.message) ? message.message : null;
+  const inner = isRecord(message.msg)
+    ? message.msg
+    : isRecord(message.message)
+      ? message.message
+      : null;
   return (
     readString(message, "context_token") ||
     readString(message, "contextToken") ||
@@ -485,7 +549,10 @@ function buildWeixinText(message: BotOutboundMessage): string {
   return message.text.replace(/\r\n|\r|\n/g, "\r\n");
 }
 
-function buildInboundMessage(botId: string, rawMessage: Record<string, unknown>): BotInboundMessage | null {
+function buildInboundMessage(
+  botId: string,
+  rawMessage: Record<string, unknown>,
+): BotInboundMessage | null {
   if (readNumber(rawMessage, "message_type") === 2) {
     return null;
   }
@@ -514,7 +581,11 @@ function buildInboundMessage(botId: string, rawMessage: Record<string, unknown>)
 }
 
 function summarizeWeixinRawMessage(rawMessage: Record<string, unknown>, index: number): string {
-  const inner = isRecord(rawMessage.msg) ? rawMessage.msg : isRecord(rawMessage.message) ? rawMessage.message : null;
+  const inner = isRecord(rawMessage.msg)
+    ? rawMessage.msg
+    : isRecord(rawMessage.message)
+      ? rawMessage.message
+      : null;
   const itemList = Array.isArray(rawMessage.item_list)
     ? rawMessage.item_list
     : Array.isArray(inner?.item_list)
@@ -522,29 +593,39 @@ function summarizeWeixinRawMessage(rawMessage: Record<string, unknown>, index: n
       : [];
   const itemTypes = itemList
     .filter(isRecord)
-    .map((item) => readNumber(item, "type") ?? readNumber(item, "item_type") ?? readNumber(item, "message_type") ?? "unknown")
+    .map(
+      (item) =>
+        readNumber(item, "type") ??
+        readNumber(item, "item_type") ??
+        readNumber(item, "message_type") ??
+        "unknown",
+    )
     .slice(0, 6)
     .join(",");
   const firstItem = itemList.find(isRecord);
-  const firstMedia =
-    isRecord(firstItem?.image_item) ? firstItem.image_item :
-      isRecord(firstItem?.file_item) ? firstItem.file_item :
-        isRecord(firstItem?.video_item) ? firstItem.video_item :
-          isRecord(firstItem?.audio_item) ? firstItem.audio_item :
-            isRecord(firstItem?.media_item) ? firstItem.media_item :
-              null;
+  const firstMedia = isRecord(firstItem?.image_item)
+    ? firstItem.image_item
+    : isRecord(firstItem?.file_item)
+      ? firstItem.file_item
+      : isRecord(firstItem?.video_item)
+        ? firstItem.video_item
+        : isRecord(firstItem?.audio_item)
+          ? firstItem.audio_item
+          : isRecord(firstItem?.media_item)
+            ? firstItem.media_item
+            : null;
   const mediaTypes = firstMedia
     ? Object.entries(firstMedia)
-      .slice(0, 8)
-      .map(([key, value]) => `${key}:${Array.isArray(value) ? "array" : typeof value}`)
-      .join(",")
+        .slice(0, 8)
+        .map(([key, value]) => `${key}:${Array.isArray(value) ? "array" : typeof value}`)
+        .join(",")
     : "none";
   const nestedMedia = firstMedia && isRecord(firstMedia.media) ? firstMedia.media : null;
   const nestedMediaTypes = nestedMedia
     ? Object.entries(nestedMedia)
-      .slice(0, 8)
-      .map(([key, value]) => `${key}:${Array.isArray(value) ? "array" : typeof value}`)
-      .join(",")
+        .slice(0, 8)
+        .map(([key, value]) => `${key}:${Array.isArray(value) ? "array" : typeof value}`)
+        .join(",")
     : "none";
   return [
     `index=${index}`,
@@ -598,7 +679,10 @@ export function createWeixinBotProvider(deps: WeixinProviderDeps): BotProviderAd
         return { ok: false, message: "Weixin bot is disabled." };
       }
       if (!bot.credentialRef) {
-        return { ok: false, message: "Weixin iLink bot token is missing. Scan the Weixin login QR code first." };
+        return {
+          ok: false,
+          message: "Weixin iLink bot token is missing. Scan the Weixin login QR code first.",
+        };
       }
       await requestWeixinJson(bot, deps, "/getconfig");
       return {
@@ -648,7 +732,12 @@ export function createWeixinBotProvider(deps: WeixinProviderDeps): BotProviderAd
       if (!attachment.downloadUrl || !aesKey) {
         return null;
       }
-      const response = await fetch(attachment.downloadUrl);
+      // 修复原因：这条请求原先没有任何超时。Bot 回调按 actor 串行处理
+      // （见 providerRequest.ts 的注释），一条卡住的 CDN 请求会让该 Bot 后续的
+      // 权限、审批、消息全部无法处理。与 telegram / feishu / fallback 路径保持一致。
+      const response = await fetch(attachment.downloadUrl, {
+        signal: AbortSignal.timeout(WEIXIN_ATTACHMENT_DOWNLOAD_TIMEOUT_MS),
+      });
       if (!response.ok) {
         throw new Error(`Weixin attachment download failed: HTTP ${response.status}`);
       }

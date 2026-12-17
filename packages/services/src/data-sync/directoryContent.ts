@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, readlink } from "node:fs/promises";
-import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
+import { dirname, join, posix } from "node:path";
+import { isPathWithin as sharedIsPathWithin } from "@zcode/shared/node";
 import type { DataSyncItemSignature } from "@zcode/shared";
 
 export interface DirectoryContentScan extends DataSyncItemSignature {
@@ -20,16 +21,13 @@ export interface DirectoryContentOptions {
   excludeTopLevel?: readonly string[];
 }
 
-/** `path` 严格位于 `root` 之内（不含 root 本身）。 */
-export function isPathWithin(root: string, path: string): boolean {
-  const relativePath = relative(root, path);
-  return (
-    relativePath !== "" &&
-    relativePath !== ".." &&
-    !relativePath.startsWith(`..${sep}`) &&
-    !isAbsolute(relativePath)
-  );
-}
+/**
+ * `path` 严格位于 `root` 之内（不含 root 本身）。
+ *
+ * 实现已下沉到 `@zcode/shared/node`：仓库里还有多个服务各自手写同一判定且写法互不相同，
+ * 统一到单点后修一处即全场生效。这里保留同名导出，既有调用方无需改动。
+ */
+export const isPathWithin = sharedIsPathWithin;
 
 /** `path` 本身或它位于 `root` 以内的某个上级目录是软链。 */
 export async function hasSymlinkWithin(root: string, path: string): Promise<boolean> {

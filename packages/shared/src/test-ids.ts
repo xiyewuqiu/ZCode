@@ -575,6 +575,16 @@ export const TID_MODEL_PROVIDER_BASE_URL_INPUT = "model-provider-base-url-input"
 export const TID_MODEL_PROVIDER_API_FORMAT_TRIGGER = "model-provider-api-format-trigger";
 /** 模型供应商 API 格式下拉项（动态后缀为 API 格式） */
 export const TID_MODEL_PROVIDER_API_FORMAT_ITEM = "model-provider-api-format-item";
+/** 模型供应商网络出口策略下拉框 */
+export const TID_MODEL_PROVIDER_PROXY_MODE_SELECT = "model-provider-proxy-mode-select";
+/** 一键拉取远程模型按钮 */
+export const TID_MODEL_PROVIDER_FETCH_REMOTE_BUTTON = "model-provider-fetch-remote-button";
+/** 远程模型候选面板 */
+export const TID_MODEL_PROVIDER_FETCH_REMOTE_PANEL = "model-provider-fetch-remote-panel";
+/** 远程模型候选确认按钮 */
+export const TID_MODEL_PROVIDER_FETCH_REMOTE_CONFIRM = "model-provider-fetch-remote-confirm";
+/** 远程模型拉取错误提示 */
+export const TID_MODEL_PROVIDER_FETCH_REMOTE_ERROR = "model-provider-fetch-remote-error";
 /** 模型供应商模型输入框（动态后缀为模型行号） */
 export const TID_MODEL_PROVIDER_MODEL_INPUT = "model-provider-model-input";
 /** 模型供应商模型删除按钮（动态后缀为模型行号） */

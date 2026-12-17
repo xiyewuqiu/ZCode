@@ -157,5 +157,13 @@
   "scripts/check-document-python.test.ts",
   "packages/desktop/test/credential-keyring-assets.test.ts",
   "packages/desktop/test/stdioTapCredentialRedaction.test.ts",
-  "scripts/test/audit-conversation-session-json-out.test.mjs"
+  "scripts/test/audit-conversation-session-json-out.test.mjs",
+  "scripts/test/check-package-exports.test.mjs",
+  "packages/shared/test/applyConversationDeltasBatched.test.ts",
+  "packages/services/test/atomicFileUtils.concurrency.test.ts",
+  "scripts/test/builtin-provider-deepseek-vision-naming.test.mjs",
+  "apps/zcode-cli/packages/bootstrap/tests/external-model-catalog.test.ts",
+  "scripts/test/builtin-capability-strip.test.mjs",
+  "packages/services/test/remoteModelCapabilityPassthrough.test.ts",
+  "packages/shared/test/remoteModelWireProjection.test.ts"
 ]

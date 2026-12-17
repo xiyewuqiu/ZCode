@@ -57,6 +57,13 @@ const request: ZCodePermissionRequest = {
   ],
 };
 // 使用移动端同一审批组件、回执账本和新建草稿入口。传输替身只控制是否真的获得授权。
+// 类型演进：ModelSelectionView 现要求 revision 且 providers 为只读数组
+// （packages/provider/src/facades.ts:201）；空视图即 revision 0 + 无候选。
+// preferredSelection 是可选的 ModelSelection（不是 null），无首选就整体省略。
+const emptyModelSelectionView: Parameters<typeof initializeNewTaskDraft>[3] = {
+  revision: 0,
+  providers: [],
+};
 function MobileProjectApproval() {
   const scope = {
     clientNamespace: innerWidth < 600 ? "mobile" : "desktop",
@@ -129,7 +136,7 @@ function MobileProjectApproval() {
         { text: "", updatedAt: 0 },
         "/example",
         undefined,
-        { preferredSelection: null, providers: [] } as Parameters<typeof initializeNewTaskDraft>[3],
+        emptyModelSelectionView,
         { ...scope, projectId },
       ).draft.mode!,
     );
@@ -139,7 +146,6 @@ function MobileProjectApproval() {
         <V4InteractionDialogs
           sessionId="s"
           workspacePath="/example"
-          isWebRemoteControl={innerWidth < 600}
           snapshot={snapshot}
           resolveRecentScope={async () => {
             if (params.has("holdScope")) await scopeGate.promise;
@@ -171,7 +177,6 @@ function Fixture() {
       <PermissionDialog
         workspacePath="/example"
         request={request}
-        isWebRemoteControl={innerWidth < 600}
         onRespond={(_id, option) => setResponse(option.optionId)}
       />
       <ConfirmDialogHost />

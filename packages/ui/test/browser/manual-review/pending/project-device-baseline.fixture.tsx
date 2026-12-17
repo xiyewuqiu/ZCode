@@ -63,6 +63,9 @@ createRoot(document.getElementById("root")!).render(
             onExpandedChange={noop}
             tasks={[]}
             onCreate={noop}
+            // 类型演进：ProjectNodeProps 新增 onOpenProjectDraft（ProjectNodeContent.tsx:69）；
+            // 夹具不预置 creating-worktree 行，用 noop 占位。
+            onOpenProjectDraft={noop}
             onEdit={noop}
             onDelete={noop}
             onPin={noop}

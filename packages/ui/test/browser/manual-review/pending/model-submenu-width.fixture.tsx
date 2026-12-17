@@ -31,7 +31,8 @@ function Fixture() {
           ]}
           normalizedValue={selected}
           triggerLabel="Models"
-          triggerAriaLabel="Models"
+          // 依据：ModelConfigSelectProps 已删除 triggerAriaLabel，无障碍名由
+          // tooltipTitle ?? triggerLabel 派生（ModelConfigSelect.tsx:379），triggerLabel="Models" 即可满足查询。
           showManageModelsAction={false}
           lockReasonMessage=""
           isItemLocked={() => false}

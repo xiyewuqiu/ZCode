@@ -85,6 +85,19 @@ export const personalProviderApiDataSchema = providerApiDataSchema.extend({
 });
 
 const modelIdsDataSchema = z.array(z.string().min(1)).readonly().nullable().optional();
+
+/**
+ * 供应商网络出口策略。
+ *
+ * - `inherit`（缺省）：跟随全局 `ConfigKey.HttpProxy` 与 NO_PROXY，行为与该字段出现前一致。
+ * - `proxy`：强制走全局代理地址，即使目标命中 NO_PROXY 也照样代理。
+ * - `direct`：强制直连，即使全局配了代理也不代理。
+ *
+ * 只表达「用不用代理」，不承载代理地址本身——地址仍只有一处全局配置，
+ * 避免每个供应商各存一份 URL 后，排障时不知道该看哪一份。
+ */
+export const providerProxyModeDataSchema = z.enum(["inherit", "proxy", "direct"]);
+
 export const providerConfigDataSchema = z
   .object({
     group: providerGroupDataSchema.nullable().optional(),
@@ -95,6 +108,7 @@ export const providerConfigDataSchema = z
     personalModelIds: modelIdsDataSchema,
     modelOrder: modelIdsDataSchema,
     visibility: providerVisibilityDataSchema.nullable().optional(),
+    proxyMode: providerProxyModeDataSchema.nullable().optional(),
   })
   .strict();
 export const completeProviderConfigDataSchema = providerConfigDataSchema.extend({

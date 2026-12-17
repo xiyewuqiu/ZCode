@@ -5,6 +5,7 @@ import {
   ZCODE_REPLY_LANGUAGE_REQUEST_TIMEOUT_MS,
   zcodeProtocolMethods,
   zcodeProviderTestModelConnectivityParamsSchema,
+  zcodeProviderListRemoteModelsParamsSchema,
   zcodeSessionReadReplyLanguageResultSchema,
   zcodeWorkspaceReadPresentationParamsSchema,
   type ZCodeWorkspaceRef,
@@ -19,6 +20,7 @@ import {
 } from "./server-types.js";
 import { createProviderRuntimeHeadersPort } from "./provider-runtime-headers.js";
 import { offPeakLifecycleNotificationSchema } from "@zcode/shared";
+import { projectRemoteModelEntries } from "@zcode/shared";
 import { V4_NOTIFICATIONS } from "@zcode/shared/zcode-protocol-v4";
 
 export async function readWorkspacePresentation(
@@ -70,6 +72,44 @@ export async function testProviderModelConnectivity(
       { abortSignal },
     );
     return { success: true as const };
+  } finally {
+    if (!active) await app.close?.();
+  }
+}
+
+/**
+ * 拉取供应商远程模型列表。
+ *
+ * 与连接测试共用同一套 workspace app 生命周期：优先复用该 workspace 已存在的会话实例，
+ * 没有就临时建一个并在结束时关闭，避免为一次只读探测长期持有运行时。
+ */
+export async function listProviderRemoteModels(
+  context: ZCodeProtocolAgentServerContext,
+  rawParams: unknown,
+  abortSignal?: AbortSignal,
+) {
+  const params = parseParams(zcodeProviderListRemoteModelsParamsSchema, rawParams);
+  // 与连接测试同理：先刷新 Registry，否则刚改完配置就拉列表会读到旧凭据。
+  await context.deps.refreshProviderRegistry?.("provider-list-remote-models");
+  const active = Array.from(context.sessions.values()).find(
+    (record) => record.workspace.workspaceKey === params.workspace.workspaceKey,
+  );
+  const app =
+    active?.app ??
+    (await createWorkspaceZCodeApp(context, params.workspace, {
+      env: context.deps.env,
+      eventStore: createInMemorySessionEventStore(),
+      runtimeConfig: { workingDirectory: params.workspace.workspacePath },
+      sessionStore: context.deps.sessionStore,
+      version: context.deps.version,
+    }));
+  try {
+    const listing = await app.listRemoteModels({ providerId: params.providerId }, { abortSignal });
+    return {
+      endpoint: listing.endpoint,
+      // 单一投影函数：与 Host 侧共用同一形状定义，避免两处各写一遍时漏字段。
+      models: projectRemoteModelEntries(listing.models),
+    };
   } finally {
     if (!active) await app.close?.();
   }

@@ -18,6 +18,7 @@ import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { setPendingSettingsSectionIntent } from "@/lib/settingsNavigation.js";
 import { toast } from "@/components/ui/toast.js";
 import { logger } from "@/logger.js";
+import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { useZCodeStoreWithDefault } from "@/store/StoreProvider.js";
 
 export function runProjectAction(body: () => Promise<void>) {
@@ -40,10 +41,7 @@ type Props = Pick<
   | "onSelect"
   | "refresh"
 > &
-  Pick<
-    ProjectSidebarProps,
-    "isDesktop" | "onCreateTask" | "onReconnectRemoteWorkspace"
-  > & {
+  Pick<ProjectSidebarProps, "isDesktop" | "onCreateTask" | "onReconnectRemoteWorkspace"> & {
     service?: IProjectService;
     remoteService?: IRemoteProjectService;
     onExpandedChange(project: VirtualProject, expanded: boolean): void;
@@ -180,6 +178,10 @@ export const ProjectSidebarNode = memo(
         onDelete={() =>
           runProjectAction(async () => {
             await service!.deleteProject(project.id, project.hostId);
+            // 与其他删除路径一致：回收该项目的 workspace 桶，避免派生缓存永久驻留。
+            for (const root of project.roots) {
+              useZCodeSessionStore.getState().removeWorkspaceState(root.rootPath);
+            }
             await refresh();
           })
         }

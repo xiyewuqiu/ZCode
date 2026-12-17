@@ -44,6 +44,7 @@ import { getPathLeaf } from "@/lib/path.js";
 import { RemoteProjectList } from "@/project-sidebar/RemoteProjectList.js";
 import type { IRemoteProjectService } from "@/project-sidebar/contract.js";
 import { logger } from "@/logger.js";
+import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { remoteHostLabel } from "@/project-sidebar/RemoteHostSection.js";
 import {
   resolveRemoteConnectionPresentation,
@@ -373,6 +374,10 @@ export function ProjectEditor({
     try {
       // 编辑器曾漏掉删除入口；复用所属 Host 的软删除，不触碰文件或任务。
       await service.deleteProject(project.id, project.hostId);
+      // 与其他删除路径一致：回收该项目的 workspace 桶，避免派生缓存永久驻留。
+      for (const root of project.roots) {
+        useZCodeSessionStore.getState().removeWorkspaceState(root.rootPath);
+      }
       await onDeleted?.();
       onClose();
     } catch (cause) {

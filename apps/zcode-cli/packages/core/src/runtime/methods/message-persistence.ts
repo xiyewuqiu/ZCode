@@ -67,8 +67,16 @@ export async function persistUserPrompt(
     epilogueStart?: number;
   },
 ): Promise<void> {
-  this.latestConversationMessageId = messageID;
-  if (!this.sessionStore) return;
+  // 修复原因：原先在落盘之前就推进 latestConversationMessageId，且失败时不回滚。
+  // 这些指针是下游的持久化锚点——压缩用它当总结边界、时间线用它当父消息、
+  // 目标校验用它当锚点。落盘失败（库被锁、磁盘满、store 已关闭）后，
+  // 下一次写入会以一条从未落盘的消息为父锚，撞外键级联，
+  // 或让压缩跳过一条实际不存在的消息，冷恢复后内存与磁盘结构分叉。
+  // 没有 sessionStore 时不落盘，指针推进不受影响。
+  if (!this.sessionStore) {
+    this.latestConversationMessageId = messageID;
+    return;
+  }
 
   const created = Date.now();
   const tools = Object.fromEntries(this.getTools().map((tool) => [tool.name, true]));
@@ -194,10 +202,25 @@ export async function persistUserPrompt(
     return;
   }
 
-  await this.persistMessage(message, traceContext);
-  for (const part of parts) {
-    await this.persistPart(part, traceContext);
+  // 修复原因：原先 message 与 parts 各自 autocommit，任一 part 写失败（附件元数据过大、
+  // 磁盘错误、store 关闭）都会留下「没有正文的 user 消息」或「缺附件的 user 消息」，
+  // 冷恢复后这一轮用户输入内容丢失或渲染成空轮。store 已有 commitMessageBundle 事务入口
+  // （合成提醒与 promoteSessionInput 都在用），真正由用户发起的输入反而没用上。
+  // 这里改走同一事务，保证 message 与全部 parts 要么全落盘、要么全不落。
+  if (this.sessionStore.commitMessageBundle) {
+    await this.sessionStore.commitMessageBundle({
+      sessionID: this.sessionId,
+      messages: [{ info: message, parts }],
+    });
+  } else {
+    // 没有事务能力的最小 store（测试替身）退回逐条写入，行为与修复前一致。
+    await this.persistMessage(message, traceContext);
+    for (const part of parts) {
+      await this.persistPart(part, traceContext);
+    }
   }
+  // 全部落盘成功后才推进锚点，保证失败时不会留下指向不存在消息的指针。
+  this.latestConversationMessageId = messageID;
 }
 
 export async function persistSyntheticUserNotice(
@@ -312,12 +335,19 @@ export async function persistAssistantMessage(
   traceContext: TraceContext,
   model?: Model,
 ): Promise<void> {
-  this.latestConversationMessageId = messageID;
-  this.latestAssistantMessageId = messageID;
-  if (traceContext.turnId) {
-    this.latestAssistantTurnId = traceContext.turnId;
+  // 与 persistUserPrompt 同理：三个锚点必须在落盘成功后才推进。
+  // 无 sessionStore 时不落盘，指针直接推进即可。
+  const advanceAnchors = () => {
+    this.latestConversationMessageId = messageID;
+    this.latestAssistantMessageId = messageID;
+    if (traceContext.turnId) {
+      this.latestAssistantTurnId = traceContext.turnId;
+    }
+  };
+  if (!this.sessionStore) {
+    advanceAnchors();
+    return;
   }
-  if (!this.sessionStore) return;
   const selection = this.getSessionModelSelection();
   const providerId =
     model?.providerId ?? (selection && createModelProviderId(selection.providerId));
@@ -365,6 +395,8 @@ export async function persistAssistantMessage(
     },
     traceContext,
   );
+  // 落盘成功后才推进锚点。
+  advanceAnchors();
 }
 
 export async function persistMessage(

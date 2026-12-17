@@ -11,6 +11,7 @@ import {
   type ApiKeyAccessConfig,
   ModelConfig,
   ModelConfigRules,
+  type ModelConfigRuleResolutionInput,
   type ZhipuAccountAccessConfig,
   type ModelId,
   ProviderConfig,
@@ -19,6 +20,8 @@ import {
   type ProviderTemplateMap,
   type ProviderId,
 } from "./config/index.js";
+import { applyExternalModelCapability } from "./external-model-capability.js";
+import type { ExternalModelCapabilityLookup } from "./external-model-capability.js";
 import { resolveOwnedOrder } from "./owned-order.js";
 import type { AccountProviderStates } from "./account-provider-state.js";
 
@@ -134,6 +137,14 @@ export interface ProviderConfigResolverInput {
   readonly accountProviders: ProviderConfigMap;
   readonly accountStates?: AccountProviderStates;
   readonly personalProviderOrder?: readonly ProviderId[];
+  /**
+   * 外部模型能力目录（models.dev），可选。
+   *
+   * 定位：ZCode 不再以本地表作为模型能力的权威源。模型「支持什么」由这份外部
+   * 目录提供，本地规则退化为查不到时的兜底。缺省或为 null 时行为与改造前一致——
+   * 目录暂时不可用绝不能把模型能力清空。
+   */
+  readonly externalModelCapabilities?: ExternalModelCapabilityLookup | null;
 }
 
 export interface ResolvedProviderModelCandidate {
@@ -227,13 +238,16 @@ export class ProviderConfigResolver {
         );
         return logo ? config.overlay(new ProviderConfig({ logo })) : config;
       });
-    const effectiveModelRules = ModelConfigRules.composeEffective(
-      input.zcodeBuiltinModelRules,
-      input.personalModels,
-    );
     const issues: ConfigValidationIssue[] = [];
     const resolvedProviders: ResolvedProvider[] = [];
     const registryProviders: Provider[] = [];
+    // 外部能力目录只在「内置规则之后、个人规则之前」生效：
+    // 内置规则负责连接语义，外部目录负责能力事实，用户显式配置必须最后落地。
+    const externalCapabilities = input.externalModelCapabilities ?? null;
+    const personalModelRules = ModelConfigRules.composeEffective(
+      ModelConfigRules.empty(),
+      input.personalModels,
+    );
 
     for (const providerId of resolveProviderOrder(input, effectiveProviders)) {
       const rule = effectiveProviders.getRule(providerId)!;
@@ -275,20 +289,24 @@ export class ProviderConfigResolver {
       const providerExecutable =
         enabled && accessEntitled && accountCurrent && providerIssues.length === 0;
       const models = orderedModelIds.map((modelId): ResolvedProviderModel => {
-        const modelConfig = effectiveModelRules.resolve({
+        const ruleInput: ModelConfigRuleResolutionInput = {
           providerId,
           templateId,
           modelId,
           apiType: config.api?.type,
           baseUrl: config.api?.baseUrl,
-        });
-        const effectiveBuiltinConfig = input.zcodeBuiltinModelRules.resolve({
-          providerId,
-          templateId,
-          modelId,
-          apiType: config.api?.type,
-          baseUrl: config.api?.baseUrl,
-        });
+        };
+        // 能力事实来源的优先级：外部目录 > 本地内置规则。
+        // 本地能力表是「社区共识的手抄副本」，漏一条就静默降级；外部目录是同一份
+        // 共识的权威源。目录查不到时退回内置规则，绝不清空能力。
+        const capability = externalCapabilities?.lookup(modelId) ?? null;
+        const modelConfig = personalModelRules.resolveOver(
+          applyExternalModelCapability(input.zcodeBuiltinModelRules.resolve(ruleInput), capability),
+          ruleInput,
+        );
+        // 「恢复默认」的基线不叠加外部能力：它是用户回退的目标，必须保持
+        // 内置语义本身。否则用户永远回不到真正的默认值。
+        const effectiveBuiltinConfig = input.zcodeBuiltinModelRules.resolve(ruleInput);
         const registryModelResult = createRegistryModelConfig(modelConfig, [
           ...providerPath,
           "models",

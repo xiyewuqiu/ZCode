@@ -36,6 +36,19 @@ import {
 // -----------------------------------------------
 
 const EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" as const };
+/**
+ * stable system 段用 1 小时缓存。
+ *
+ * 这份内容是整个会话里最稳定的前缀（工具说明、行为准则按固定顺序拼装）。
+ * 默认 5 分钟的有效期会在用户读完回复、离开一会儿再回来追问时整段失效，
+ * 每次重建都按全价计费。业界实测把最稳定前缀的有效期拉长后，缓存命中率可从
+ * 个位数升到八成以上、总成本降一半左右——缓存写入按 1.25 倍、读取按十分之一
+ * 计价时，「写一次、读多次」在会话场景里几乎总是划算。
+ *
+ * dynamic system 段继续用默认 5 分钟：它含日期与环境更新，本来就会变，
+ * 拉长有效期只会占缓存配额而不产生命中。
+ */
+const STABLE_SYSTEM_CACHE_CONTROL = { type: "ephemeral", ttl: "1h" } as const;
 
 export class ContextBuilder {
   private config: ContextBuilderConfig;
@@ -263,7 +276,7 @@ export class ContextBuilder {
       messages.push({
         role: "system",
         content: stableBodyContent,
-        cacheControl: EPHEMERAL_CACHE_CONTROL,
+        cacheControl: STABLE_SYSTEM_CACHE_CONTROL,
       });
     }
 

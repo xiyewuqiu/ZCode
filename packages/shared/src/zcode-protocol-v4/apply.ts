@@ -36,11 +36,7 @@ export function createMutableConversationSnapshotAccumulator(
 
 // row.delta 只允许作用于流式态行（§4.4.4 不变量，服务端保证）。
 // 本函数按协议语义实现为：路径不存在/行不存在时 no-op（§4.3：patch 命中未加载行 = no-op）。
-function appendToRow(
-  row: ConversationRow,
-  path: StreamablePath,
-  append: string,
-): ConversationRow {
+function appendToRow(row: ConversationRow, path: StreamablePath, append: string): ConversationRow {
   switch (path) {
     case "text":
       if (row.kind === "assistantText" || row.kind === "reasoning") {
@@ -87,9 +83,7 @@ export function applyConversationDelta(
     case "row.upserted": {
       // 窗口内 rowId 唯一（rows.ts：session 内单调、永不复用），从尾部查找与从头查找结果相同。
       // upsert/delta 的目标几乎总是尾部的流式行；从头 findIndex 会让每条 delta 都扫描整段历史。
-      const index = snapshot.rows.window.findLastIndex(
-        (row) => row.rowId === delta.row.rowId,
-      );
+      const index = snapshot.rows.window.findLastIndex((row) => row.rowId === delta.row.rowId);
       // §4.3：未加载 rowId = no-op（被逐出的行只能经 rows/range 取回）。
       if (index === -1) return snapshot;
       const window = [...snapshot.rows.window];
@@ -97,9 +91,7 @@ export function applyConversationDelta(
       return { ...snapshot, rows: { ...snapshot.rows, window } };
     }
     case "row.removed": {
-      const window = snapshot.rows.window.filter(
-        (row) => row.rowId < delta.fromRowId,
-      );
+      const window = snapshot.rows.window.filter((row) => row.rowId < delta.fromRowId);
       const removed = snapshot.rows.window.length - window.length;
       const removesEntireActiveBranch =
         snapshot.rows.firstRowId !== null && delta.fromRowId <= snapshot.rows.firstRowId;
@@ -119,9 +111,7 @@ export function applyConversationDelta(
       };
     }
     case "row.delta": {
-      const index = snapshot.rows.window.findLastIndex(
-        (row) => row.rowId === delta.rowId,
-      );
+      const index = snapshot.rows.window.findLastIndex((row) => row.rowId === delta.rowId);
       const target = snapshot.rows.window[index];
       if (index === -1 || target === undefined) return snapshot;
       const window = [...snapshot.rows.window];
@@ -152,7 +142,13 @@ export function applyConversationDelta(
   }
 }
 
-/** 按序应用一串 delta。 */
+/**
+ * 按序应用一串 delta（不可变）。
+ *
+ * 逐条调用 applyConversationDelta 时，每条 delta 都会复制一次随历史增长的 rows.window，
+ * 一帧 N 条 delta 就是 N 次全量拷贝再加 O(N) 的 rowId 查找，长会话退化为 O(N²)。
+ * 批量场景优先用 applyConversationDeltasBatched，它只在最后产出一份数组。
+ */
 export function applyConversationDeltas(
   snapshot: ConversationSnapshot,
   deltas: readonly ConversationDelta[],
@@ -162,6 +158,30 @@ export function applyConversationDeltas(
     current = applyConversationDelta(current, delta);
   }
   return current;
+}
+
+/**
+ * 按序应用一串 delta，整批只复制一次 rows.window。
+ *
+ * 与 applyConversationDeltas 的语义完全相同（微基准以 applyAll 为裁判），区别只在
+ * 中间态不对外暴露：内部复用 mutable 累加器的增量索引，最后一次产出新的 window 数组。
+ * 入参 snapshot 不会被修改，返回的快照与它没有共享可变状态。
+ *
+ * 行对象本身始终不被就地改写（row.appended 压入新对象、upsert 换引用、removed 只重排），
+ * 因此入参里的行引用可以安全共享给返回值。
+ */
+export function applyConversationDeltasBatched(
+  snapshot: ConversationSnapshot,
+  deltas: readonly ConversationDelta[],
+): ConversationSnapshot {
+  // 空批次直接返回入参，避免为 0 条 delta 复制数组。
+  if (deltas.length === 0) return snapshot;
+  // 单条 delta 没有中间态可省，走不可变路径保持与逐条调用完全一致的复制行为。
+  if (deltas.length === 1) return applyConversationDelta(snapshot, deltas[0]!);
+
+  const accumulator = createMutableConversationSnapshotAccumulator(snapshot);
+  applyConversationDeltasMutable(accumulator, deltas);
+  return accumulator.snapshot;
 }
 
 /**

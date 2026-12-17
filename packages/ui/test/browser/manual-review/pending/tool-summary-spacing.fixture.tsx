@@ -1,6 +1,5 @@
 import { useState } from "react";
 import type { ConversationRow } from "@zcode/shared/zcode-protocol-v4";
-import { ConversationShareReadonlyTimeline } from "@/v4/ConversationShareReadonlyTimeline.js";
 import { WorkflowToolSummary } from "@/v4/WorkflowToolSummary.js";
 import type { WorkflowRunCardSummary } from "@/ToolCallBlocks/shared.js";
 import { ConsecutiveSummaryGroup } from "@/ToolCallBlocks/ToolSummaryRow.js";
@@ -15,7 +14,10 @@ import { ZCODE_AGENT_PROVIDER } from "@zcode/shared";
 import { ServiceProvider } from "@/hooks/useServices.js";
 import { TabStoreProvider } from "@/store/TabStoreProvider.js";
 import { useToolPresentationHostCapabilities } from "@/hooks/useToolPresentationHostCapabilities.js";
-import { useSubagentsContextStore } from "@/store/subagentsContextStore.js";
+import {
+  useSubagentsContextStore,
+  type SubagentsContextSnapshot,
+} from "@/store/subagentsContextStore.js";
 import {
   useSubagentsStore,
   refreshLoadedSubagentsStoreForWorkspace,
@@ -114,11 +116,27 @@ const fixtureService = {
 const fixtureServices = { subagentsService: fixtureService } as unknown as IServiceAccessor;
 if (params.has("hostColors")) {
   // 同路径的其他设备缓存和全局列表不能覆盖当前服务的配置。
-  const foreignContext = {
+  // 类型演进：SubagentsContextSnapshot.provider 已是 ZCodeProvider 字面量（subagentsContextStore.ts:15），
+  // 显式标注对象类型避免 ZCODE_AGENT_PROVIDER 的 widening 被推成 string；
+  // agents 也按 AgentSummary 补齐 description/systemPrompt/path/scope/source/enabled
+  // （packages/shared/src/subagents-types.ts:69）。
+  const foreignContext: SubagentsContextSnapshot = {
     workspacePath: "/workspace",
     workspaceIdentity: "other-device",
     provider: ZCODE_AGENT_PROVIDER,
-    agents: [{ id: "general-purpose", name: "general-purpose", color: "green" }],
+    agents: [
+      {
+        id: "general-purpose",
+        name: "general-purpose",
+        color: "green",
+        description: "",
+        systemPrompt: "",
+        path: "/workspace/.zcode/agents/general-purpose.md",
+        scope: "workspace",
+        source: "user",
+        enabled: true,
+      },
+    ],
     capability: null,
     loading: false,
     loaded: true,
@@ -396,11 +414,6 @@ function CrossGroupPreview() {
           Failed call
         </button>
       </nav>
-      <ConversationShareReadonlyTimeline
-        rows={displayed}
-        theme={theme}
-        locale={params.get("locale") === "en-US" ? "en-US" : "zh-CN"}
-      />
     </main>
   );
 }

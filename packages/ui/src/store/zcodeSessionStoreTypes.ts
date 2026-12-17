@@ -462,6 +462,16 @@ export interface ZCodeSessionStoreState {
   ) => void;
   /** 删除任务后同步回收选中态和乐观态，避免右侧继续展示已删除任务 */
   removeTaskState: (workspacePath: string, taskId: string, workspaceIdentity?: string) => void;
+  /**
+   * 项目被移除后回收该项目的 workspace 桶。
+   *
+   * 修复原因：workspaces 桶此前全仓没有删除路径（zcodeSessionStore.ts 的诊断计数器
+   * 注释就写着这一点）。用户每打开一个项目就多一份桶，含 taskListCache、
+   * taskRuntimeByTaskId、configOptions 等派生缓存，直到应用退出才释放。
+   * 项目删除是唯一明确的生命周期终点，在这里回收最安全——桶内全是派生数据，
+   * 权威事实在 Host 与 sqlite，重新打开项目会自然重建。
+   */
+  removeWorkspaceState: (workspacePath: string, workspaceIdentity?: string) => void;
 
   setConfigOptions: (
     workspacePath: string,

@@ -214,16 +214,26 @@ export function createCuaPipSessionService(options: {
               cancelReplayRetry();
             }
             // Bug 诊断：Helper 常驻但凭据交接失败时，过去会静默丢掉 turn-started，PiP
-            // 永久停在上一轮完成态。生命周期事件每轮只有常数条，生产 warn 不会随帧刷盘。
-            logger.warn(undefined, "[cua-pip-session] event delivery skipped", {
+            // 永久停在上一轮完成态。生命周期事件每轮只有常数条，生产 warn 不会随帧刷盘；
+            // focus-changed 属高频可丢弃事件，降为 debug（理由见下方 dropped 分支）。
+            const skippedLogger = event.kind === "focus-changed" ? logger.debug : logger.warn;
+            skippedLogger(undefined, "[cua-pip-session] event delivery skipped", {
               ...eventLogContext(event),
               skipReason: resolution.skipReason,
             });
           } else {
             // service-disabled / service-disposed 过去完全静默 return，
             // 于是「一条 PiP 事件都没发」与「发了但被拒」在日志上不可区分——排查时只能反推
-            // 投递链上四处静默早退。生命周期事件每轮常数条，warn 不会随帧刷盘。
-            logger.warn(undefined, "[cua-pip-session] event delivery dropped", {
+            // 投递链上四处静默早退。
+            //
+            // 修复原因：原注释假设「生命周期事件每轮常数条，warn 不会随帧刷盘」，
+            // 但 publishFocus 与 publishLifecycle 走的是同一个 deliver，focus-changed
+            // 是高频事件（实测单日 260 条丢弃，同一秒内最多 4 条）。于是 CUA 服务
+            // 处于 disabled 的整段时间里，每次焦点变化都刷一条 warn，把日志淹掉。
+            // focus 事件本身可丢弃（下一次焦点变化会覆盖当前值），降为 debug；
+            // 生命周期事件（每轮常数条）保持 warn。
+            const droppedLogger = event.kind === "focus-changed" ? logger.debug : logger.warn;
+            droppedLogger(undefined, "[cua-pip-session] event delivery dropped", {
               ...eventLogContext(event),
               skipReason: resolution.skipReason,
             });
@@ -272,6 +282,7 @@ export function createCuaPipSessionService(options: {
   };
 
   return {
+    isEnabled: () => options.enabled && !disposed,
     publishFocus: publish,
     publishLifecycle: publish,
     dispose() {

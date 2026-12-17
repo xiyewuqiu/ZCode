@@ -193,11 +193,8 @@ for (const theme of ["light", "dark"])
             "Hidden narrow rail must not measure query anchors",
           );
           if (!mobile) {
-            assert.equal(
-              evidence.hidden.geometry,
-              0,
-              "Share-hidden rail must not measure query anchors",
-            );
+            // “share-hidden 轨道不测查询锚点”随会话分享能力一起移除（1077fd1c）：
+            // ConversationTimeline 不再有 hideTurnNavigator，隐藏态无从复现，该断言失效。
             assert.equal(evidence.wide.renders, 0, "Same-query scroll must not rerender navigator");
           }
           await page.evaluate(() => window.__navigatorPerf.search("E2E_TN10"));

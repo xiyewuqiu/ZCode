@@ -1,5 +1,6 @@
 /* oxlint-disable eslint(max-lines) -- provider 卡片同时承载名称、连接、鉴权、模型和映射编辑；本阶段先维持单组件，后续再按表单域拆分。 */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import type { RemoteModelListingResult } from "@zcode/services";
 import {
   getProviderFormApiKey,
   getProviderFormLabel,
@@ -23,6 +24,7 @@ import {
   ProviderCardHeader,
   ProviderConnectionSection,
   ProviderModelsSection,
+  type ProviderProxyMode,
 } from "./ProviderCardSections.js";
 import { resolveModelProviderDisplayName } from "./constants.js";
 import { useProviderDetailFeedback } from "./ProviderDetailFeedback.js";
@@ -146,6 +148,7 @@ export function InlineEditableProviderCard({
   onDeletePersonalModel,
   onDelete,
   onTestModel,
+  onFetchRemoteModels,
   onReorderModelIds,
   readOnlyEndpoints,
   presetApiKeyUrl,
@@ -173,6 +176,8 @@ export function InlineEditableProviderCard({
   onDeletePersonalModel?: (providerId: string, modelId: string) => Promise<unknown>;
   onDelete?: () => void | Promise<void>;
   onTestModel?: (providerId: string, modelId: string) => Promise<ModelConnectivityResult>;
+  /** 拉取该供应商的远程模型列表；未提供时不渲染拉取入口。 */
+  onFetchRemoteModels?: (providerId: string) => Promise<RemoteModelListingResult>;
   onReorderModelIds?: (modelIds: string[]) => Promise<void>;
   readOnlyEndpoints?: boolean;
   presetApiKeyUrl?: string;
@@ -233,6 +238,7 @@ export function InlineEditableProviderCard({
     apiFormat: provider.config.api?.type ?? "anthropic-messages",
     baseUrlValue: provider.config.api?.baseUrl ?? "",
     apiKeyValue: getProviderFormApiKey(provider),
+    proxyMode: provider.config.proxyMode ?? "inherit",
   });
 
   useEffect(() => {
@@ -240,6 +246,7 @@ export function InlineEditableProviderCard({
     const resolvedBaseUrl = provider.config.api?.baseUrl ?? "";
     const resolvedApiKey = getProviderFormApiKey(provider);
     const resolvedLabel = getProviderFormLabel(provider);
+    const resolvedProxyMode = provider.config.proxyMode ?? "inherit";
     if (providerIdRef.current !== provider.providerId) {
       providerIdRef.current = provider.providerId;
       nameEditProviderIdRef.current = null;
@@ -263,6 +270,9 @@ export function InlineEditableProviderCard({
     syncField("apiFormat", resolvedApiFormat, setApiFormat);
     syncField("baseUrlValue", resolvedBaseUrl, setBaseUrlValue);
     syncField("apiKeyValue", resolvedApiKey, setApiKeyValue);
+    // proxyMode 没有独立的受控 state（展示值直接读 provider.config），但 draftRef 是保存的事实来源。
+    // 切换供应商时若不同步，会带着上一个供应商的出口策略保存，把 A 的代理设置写到 B 上。
+    syncField("proxyMode", resolvedProxyMode, () => undefined);
   }, [provider]);
 
   const markDraftDirty = useCallback((field: keyof ProviderDraftValues) => {
@@ -584,6 +594,17 @@ export function InlineEditableProviderCard({
     [commitPendingDraft, markDraftDirty],
   );
 
+  // 出口策略不另建本地 state：展示值直接读 provider.config（保存后由上层视图回写），
+  // 这里只改 draft 并立即提交，避免多维护一份可能与视图漂移的副本。
+  const handleProxyModeChange = useCallback(
+    (value: ProviderProxyMode) => {
+      markDraftDirty("proxyMode");
+      draftRef.current.proxyMode = value;
+      void commitPendingDraft("proxy-mode-change").catch(() => undefined);
+    },
+    [commitPendingDraft, markDraftDirty],
+  );
+
   const handleApiKeyBlur = useCallback(() => {
     void commitPendingDraft("api-key-blur").catch(() => undefined);
   }, [commitPendingDraft]);
@@ -749,6 +770,12 @@ export function InlineEditableProviderCard({
   const isAccountProvider = provider.config.access?.type === "zhipu-account";
   const isApiKeyProvider = isApiKeyAccess(provider.config.access);
   const effectiveHeaderVisible = headerVisible && statusSection === undefined;
+  // 账号授权型供应商没有可直接用于发现端点的 apiKey，Agent 侧会直接拒绝（no-credentials）；
+  // 不隐藏按钮等于给用户一个点了必然报错的入口。
+  const fetchRemoteModelsTarget =
+    onFetchRemoteModels && !readOnlyEndpoints && !isAccountProvider
+      ? () => onFetchRemoteModels(provider.providerId)
+      : undefined;
 
   return (
     <div className="space-y-3">
@@ -820,6 +847,8 @@ export function InlineEditableProviderCard({
             onBaseUrlKeyDown={handleTextCommitKeyDown}
             onBaseUrlCompositionStart={handleTechnicalInputCompositionStart}
             onBaseUrlCompositionEnd={handleTechnicalInputCompositionEnd}
+            proxyMode={readOnlyEndpoints ? undefined : (provider.config.proxyMode ?? "inherit")}
+            onProxyModeChange={readOnlyEndpoints ? undefined : handleProxyModeChange}
           />
         )}
 
@@ -853,6 +882,7 @@ export function InlineEditableProviderCard({
           onAddModel={handleAddModel}
           onReorderModelIds={onReorderModelIds ? handleReorderModelIds : undefined}
           settingsRevision={settingsRevision ?? 0}
+          {...(fetchRemoteModelsTarget ? { onFetchRemoteModels: fetchRemoteModelsTarget } : {})}
         />
       </div>
     </div>

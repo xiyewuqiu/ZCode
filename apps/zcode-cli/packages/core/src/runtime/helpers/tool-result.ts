@@ -125,6 +125,56 @@ export function stringifyForEstimation(value: unknown): string {
   }
 }
 
+/**
+ * 单条模型消息的估算文本（体积估算的唯一构造点）。
+ *
+ * 修复原因：classifier 的类别分解与 context-usage 的 role 拆分用的是同一份文本，改前两处各拼一次
+ * JSON.stringify 并对整串重扫一遍 CJK 字符。实测 400 条 × 1500 字会话仅这条重复就约 0.78ms/请求；
+ * 抽成单点后调用方只算一次再分发给两处。
+ */
+export function messageEstimationText(message: {
+  role: string;
+  content: unknown;
+  toolCalls?: unknown;
+  toolCallId?: string;
+  toolName?: string;
+}): string {
+  return stringifyForEstimation({
+    role: message.role,
+    content: message.content,
+    toolCalls: message.toolCalls,
+    toolCallId: message.toolCallId,
+    toolName: message.toolName,
+  });
+}
+
+/** 单个工具契约的估算文本（与 classifier 的 toolCategory 使用的字段集合一致）。 */
+export function toolEstimationText(tool: {
+  name: string;
+  description?: string;
+  capability?: unknown;
+  inputSchema?: unknown;
+  outputSchema?: unknown;
+  readOnly?: boolean;
+  destructive?: boolean;
+  sideEffectScope?: string;
+  permission?: unknown;
+  resultBudget?: unknown;
+}): string {
+  return stringifyForEstimation({
+    name: tool.name,
+    description: tool.description,
+    capability: tool.capability,
+    inputSchema: tool.inputSchema,
+    outputSchema: tool.outputSchema,
+    readOnly: tool.readOnly,
+    destructive: tool.destructive,
+    sideEffectScope: tool.sideEffectScope,
+    permission: tool.permission,
+    resultBudget: tool.resultBudget,
+  });
+}
+
 export function parseMcpToolName(
   name: string,
 ): { serverName: string; toolName: string } | undefined {

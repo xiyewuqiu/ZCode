@@ -3,6 +3,7 @@ import {
   MutableAccountProviderConfigSource,
   createFailClosedAccountProviderConfigSnapshot,
   type AccountProviderConfigSnapshot,
+  type ExternalModelCapabilityLookup,
   type ProviderSource,
 } from "@zcode/provider";
 import {
@@ -15,6 +16,14 @@ export interface NodeProviderRegistryRuntimeOptions extends NodeProviderConfigRu
   readonly createAccountSource?: (
     configService: NodeProviderConfigRuntime["configService"],
   ) => ProviderSource<AccountProviderConfigSnapshot>;
+  /**
+   * 外部模型能力目录（models.dev）的取值函数，可选。
+   *
+   * 函数而不是值：目录是异步抓回来的，Registry 可能先于它完成首次解析。
+   * 每次刷新重新取值，目录到达后补一次刷新即可生效。返回 null 时全链路
+   * 按本地规则跑，与改造前一致。
+   */
+  readonly externalModelCapabilities?: () => ExternalModelCapabilityLookup | null;
 }
 
 /** 一个 Node.js 进程内共享的 Config + Registry 生命周期。 */
@@ -35,6 +44,9 @@ export class NodeProviderRegistryRuntime {
     this.registryService = new ProviderRegistryService({
       configSource: this.configService,
       accountSource: this.#accountSource,
+      ...(options.externalModelCapabilities
+        ? { externalModelCapabilities: options.externalModelCapabilities }
+        : {}),
     });
   }
 

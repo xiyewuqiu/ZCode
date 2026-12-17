@@ -91,6 +91,9 @@ function Fixture() {
               <PluginStoreCard
                 key={item.id}
                 item={item}
+                // 类型演进：PluginStoreCard 现要求 locale（PluginStoreCard.tsx:400），
+                // 生产由 useZCodeIntl().locale 传入，夹具沿用同一意图值。
+                locale="en-US"
                 actions={{
                   ...state,
                   onOpenDetail() {},

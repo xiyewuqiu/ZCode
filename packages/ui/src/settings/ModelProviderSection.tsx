@@ -66,6 +66,7 @@ export function ModelProviderSection({
     saveDisplayOrder,
     reorderableProviderIds,
     testModelConnectivity,
+    listRemoteModels,
     providerSettingsView,
   } = useModelProviders({
     workspacePath,
@@ -248,6 +249,11 @@ export function ModelProviderSection({
     [testModelConnectivity],
   );
 
+  const handleFetchRemoteModels = useCallback(
+    (providerId: string) => listRemoteModels(providerId),
+    [listRemoteModels],
+  );
+
   const listLoading = loading || modelProvidersRefreshing;
 
   if (loadError) {
@@ -312,6 +318,7 @@ export function ModelProviderSection({
           onDelete={handleDelete}
           onReorderProviderModels={reorderProviderModels}
           onTestModel={handleTestModel}
+          onFetchRemoteModels={handleFetchRemoteModels}
           onOpenApiKeyUrl={handleOpenApiKeyUrl}
         />
       )}

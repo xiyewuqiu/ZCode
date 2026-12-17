@@ -40,10 +40,11 @@ function Fixture() {
   const { intl } = useZCodeIntl();
   const [value, setValue] = useState("minimal");
   const [committed, setCommitted] = useState("");
-  const selectRef = useRef<HTMLSpanElement>(null);
-  const cycleRef = useRef<HTMLSpanElement>(null);
+  const selectRef = useRef<HTMLDivElement>(null);
+  const cycleRef = useRef<HTMLDivElement>(null);
   const option: ZCodeConfigOption = {
     id: "thought_level",
+    name: "thought_level",
     category: "thought_level",
     type: "select",
     currentValue: value,

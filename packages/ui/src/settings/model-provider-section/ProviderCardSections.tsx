@@ -1,6 +1,7 @@
 /* eslint-disable max-lines -- 模型供应商卡片仍在迁移期集中维护多个紧耦合区块，后续拆分时再移除。 */
 import {
   useCallback,
+  useId,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -12,18 +13,38 @@ import type {
 } from "@/lib/providerSettingsFormTypes.js";
 import type { ModelConnectivityResult } from "@zcode/shared";
 import type { ProviderApiType } from "@zcode/provider";
+import type { RemoteModelListingResult } from "@zcode/services";
 import {
   TID_MODEL_PROVIDER_ADD_MODEL_BUTTON,
   TID_MODEL_PROVIDER_BASE_URL_INPUT,
+  TID_MODEL_PROVIDER_FETCH_REMOTE_BUTTON,
+  TID_MODEL_PROVIDER_FETCH_REMOTE_ERROR,
   TID_MODEL_PROVIDER_MODEL_DELETE_BUTTON,
   TID_MODEL_PROVIDER_MODEL_INPUT,
   TID_MODEL_PROVIDER_NAME_EDIT_BUTTON,
   TID_MODEL_PROVIDER_NAME_INPUT,
+  TID_MODEL_PROVIDER_PROXY_MODE_SELECT,
   testId,
 } from "@zcode/shared/test-ids";
-import { InfoIcon, LockKeyholeIcon, Plus, Pencil, Trash2, MoreHorizontal } from "lucide-react";
+import {
+  CloudDownload,
+  InfoIcon,
+  LoaderCircle,
+  LockKeyholeIcon,
+  Plus,
+  Pencil,
+  Trash2,
+  MoreHorizontal,
+} from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import { Input } from "@/components/ui/input.js";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select.js";
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -36,6 +57,10 @@ import { useServices } from "@/hooks/useServices.js";
 import { TECHNICAL_INPUT_ATTRIBUTES } from "@/lib/technicalInputAttributes.js";
 import { ApiKeyInput } from "./ApiKeyInput.js";
 import { ModelRowInput } from "./ProviderFormControls.js";
+import {
+  RemoteModelPicker,
+  type RemoteModelCandidate,
+} from "./RemoteModelPicker.js";
 import { PresetProviderApiKeyBanner } from "./PresetProviderApiKeyBanner.js";
 import { type ProviderModelDraftValues } from "@/settings/model-provider-section/ProviderModelMetadata.js";
 import { ProviderModelMetadataDialog } from "@/settings/model-provider-section/ProviderModelMetadataDialog.js";
@@ -54,6 +79,10 @@ export {
   resolveProviderConnectionApiFormatOptions,
 } from "@/settings/model-provider-section/ProviderApiFormatSelect.js";
 export { formatModelContextWindowLabel } from "@/lib/tokenNumberFormat.js";
+
+/** 供应商级网络出口策略。inherit 表示跟随全局代理配置。 */
+export type ProviderProxyMode = "inherit" | "proxy" | "direct";
+const PROXY_MODE_OPTIONS: readonly ProviderProxyMode[] = ["inherit", "proxy", "direct"];
 
 export function resolveProviderApiFormatOptions(
   _provider: Pick<ProviderSettingsFormProvider, "config" | "models">,
@@ -192,6 +221,8 @@ export function ProviderConnectionSection({
   onBaseUrlKeyDown,
   onBaseUrlCompositionStart,
   onBaseUrlCompositionEnd,
+  proxyMode,
+  onProxyModeChange,
 }: {
   provider: ProviderSettingsFormProvider;
   readOnly?: boolean;
@@ -203,15 +234,27 @@ export function ProviderConnectionSection({
   onBaseUrlKeyDown?: (event: ReactKeyboardEvent<HTMLInputElement>) => void;
   onBaseUrlCompositionStart?: () => void;
   onBaseUrlCompositionEnd?: () => void;
+  /** 当前供应商的出口策略；未提供时整个选择器不渲染（只读视图与账号型供应商）。 */
+  proxyMode?: ProviderProxyMode;
+  onProxyModeChange?: (value: ProviderProxyMode) => void;
 }) {
   const { intl } = useZCodeIntl();
+  // label 与触发器、触发器与说明都要靠 id 关联；原先写死常量在多卡片/多窗口渲染时会产生重复 id。
+  const baseUrlInputId = useId();
+  const apiFormatTriggerId = useId();
+  const proxyTriggerId = useId();
+  const proxyHintId = useId();
   const showApiFormat = shouldShowProviderApiFormat(provider);
   const readOnlyBaseUrl = provider.config.api?.baseUrl ?? "";
   const resolvedApiFormat = provider.config.api?.type ?? "anthropic-messages";
+  // 未设置等价于 inherit；这里只服务于可编辑态，只读态沿用原行为不展示该字段。
+  const resolvedProxyMode: ProviderProxyMode = proxyMode ?? "inherit";
 
   const renderReadOnlyField = (label: string, value: string) => (
     <div>
-      <label className="mb-1 block text-ui-base text-foreground-subtle">{label}</label>
+      {/* 只读态展示的是静态文本，没有可关联的控件；用 label 元素会留下指向空目标的悬空标签，
+          screen reader 会报「label 未关联表单控件」。 */}
+      <span className="mb-1 block text-ui-base text-foreground-subtle">{label}</span>
       <div className="flex min-h-8 items-center gap-2 rounded-lg border border-input-border bg-input px-3 py-1.5 text-ui-base text-foreground">
         <span className="min-w-0 flex-1 break-all">{value || "-"}</span>
         <span
@@ -248,11 +291,12 @@ export function ProviderConnectionSection({
   return (
     <>
       <div>
-        <label className="mb-1 block text-ui-base text-foreground-subtle">
+        <label htmlFor={baseUrlInputId} className="mb-1 block text-ui-base text-foreground-subtle">
           {intl.formatMessage({ id: "settings.modelProvider.baseUrl" })}
         </label>
         <Input
           {...TECHNICAL_INPUT_ATTRIBUTES}
+          id={baseUrlInputId}
           type="text"
           size="lg"
           data-testid={TID_MODEL_PROVIDER_BASE_URL_INPUT}
@@ -269,10 +313,56 @@ export function ProviderConnectionSection({
       </div>
       {showApiFormat ? (
         <div>
-          <label className="mb-1 block text-ui-base text-foreground-subtle">
+          <label
+            htmlFor={apiFormatTriggerId}
+            className="mb-1 block text-ui-base text-foreground-subtle"
+          >
             {intl.formatMessage({ id: "settings.modelProvider.apiFormat" })}
           </label>
-          <ProviderApiFormatSelect value={apiFormat} onChange={onApiFormatChange} />
+          <ProviderApiFormatSelect
+            triggerId={apiFormatTriggerId}
+            value={apiFormat}
+            onChange={onApiFormatChange}
+          />
+        </div>
+      ) : null}
+      {onProxyModeChange ? (
+        <div>
+          <label
+            htmlFor={proxyTriggerId}
+            className="mb-1 block text-ui-base text-foreground-subtle"
+          >
+            {intl.formatMessage({ id: "settings.modelProvider.proxyMode" })}
+          </label>
+          {/* 与 API 格式选择器统一为 Radix Select：原生 select 在桌面端外观、展开层和键盘行为
+              都与同页其它下拉不一致（原生弹层跟随系统主题，深色主题下会闪白）。 */}
+          <Select
+            value={resolvedProxyMode}
+            onValueChange={(next) => onProxyModeChange(next as ProviderProxyMode)}
+          >
+            <SelectTrigger
+              id={proxyTriggerId}
+              data-testid={TID_MODEL_PROVIDER_PROXY_MODE_SELECT}
+              size="lg"
+              className="w-full justify-between"
+              aria-describedby={proxyHintId}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent align="start">
+              {PROXY_MODE_OPTIONS.map((option) => (
+                <SelectItem key={option} value={option}>
+                  {intl.formatMessage({ id: `settings.modelProvider.proxyMode.${option}` })}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {/* 说明用 ui-sm：原 ui-smaller 不是仓库内存在的字号令牌，实际会继承父级字号。 */}
+          <p id={proxyHintId} className="mt-1 text-ui-sm text-foreground-subtle">
+            {intl.formatMessage({
+              id: `settings.modelProvider.proxyMode.${resolvedProxyMode}.hint`,
+            })}
+          </p>
         </div>
       ) : null}
     </>
@@ -360,6 +450,7 @@ export function ProviderModelsSection({
   onAddModel,
   onReorderModelIds,
   settingsRevision = 0,
+  onFetchRemoteModels,
 }: {
   providerId: string;
   providerName?: string;
@@ -367,6 +458,8 @@ export function ProviderModelsSection({
   providerAccess?: ProviderConfigObject["access"];
   models: ProviderSettingsFormModel[];
   onTestModel?: (model: string) => Promise<ModelConnectivityResult>;
+  /** 拉取远程模型列表；未提供时不渲染拉取按钮（只读或账号型供应商）。 */
+  onFetchRemoteModels?: () => Promise<RemoteModelListingResult>;
   onModelCommit: (
     originalModelId: string,
     model: ProviderSettingsFormModel,
@@ -468,24 +561,192 @@ export function ProviderModelsSection({
       })
     : null;
 
+  // ── 远程模型拉取 ──────────────────────────────────────────────
+  // 只做「预览 + 勾选 + 逐个走既有 onAddModel」：不新建保存通道，
+  // 已配置的模型不会被覆盖，用户手填的自定义模型也不会丢。
+  const [remoteFetchState, setRemoteFetchState] = useState<"idle" | "loading">("idle");
+  const [remoteFetchError, setRemoteFetchError] = useState<string | null>(null);
+  const [remoteEndpoint, setRemoteEndpoint] = useState("");
+  // 面板是否打开用独立状态表达：远程返回 0 个模型时列表也是空的，
+  // 只看 candidates.length 会把「拉取成功但没有模型」误当成「还没拉过」而不给任何反馈。
+  const [remotePanelOpen, setRemotePanelOpen] = useState(false);
+  const [remoteCandidates, setRemoteCandidates] = useState<RemoteModelCandidate[]>([]);
+  const [remoteSelected, setRemoteSelected] = useState<ReadonlySet<string>>(new Set());
+  const [remoteImporting, setRemoteImporting] = useState(false);
+
+  const handleFetchRemoteModels = useCallback(async () => {
+    if (!onFetchRemoteModels || remoteFetchState === "loading") return;
+    setRemoteFetchState("loading");
+    setRemoteFetchError(null);
+    try {
+      const result = await onFetchRemoteModels();
+      if (!result.success) {
+        // 拉取失败只报错，不清空面板：上一轮结果和用户的勾选仍是有效工作，
+        // 为一次失败的网络请求丢掉已选项是更大的损失。
+        setRemoteFetchError(result.error.message);
+        return;
+      }
+      const existing = new Set(models.map((model) => model.modelId));
+      const candidates: RemoteModelCandidate[] = result.models.map((entry) => ({
+        modelId: entry.modelId,
+        displayName: entry.displayName,
+        alreadyConfigured: existing.has(entry.modelId),
+        ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
+        ...(entry.supportsImage !== undefined ? { supportsImage: entry.supportsImage } : {}),
+      }));
+      setRemoteEndpoint(result.endpoint);
+      setRemoteCandidates(candidates);
+      setRemotePanelOpen(true);
+      // 默认勾选「远程有、本地没有」的项：这是用户点这个按钮最可能想要的结果。
+      setRemoteSelected(
+        new Set(candidates.filter((item) => !item.alreadyConfigured).map((item) => item.modelId)),
+      );
+    } catch (error) {
+      setRemoteFetchError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setRemoteFetchState("idle");
+    }
+  }, [models, onFetchRemoteModels, remoteFetchState]);
+
+  const toggleRemoteCandidate = useCallback((modelId: string) => {
+    setRemoteSelected((current) => {
+      const next = new Set(current);
+      if (next.has(modelId)) next.delete(modelId);
+      else next.add(modelId);
+      return next;
+    });
+  }, []);
+
+  // 全选只作用于调用方传入的范围（当前筛选结果）：用户搜索后点全选，
+  // 意图是「就这些」，不是「把没显示出来的也选中」。
+  const toggleAllRemoteCandidates = useCallback((modelIds: readonly string[]) => {
+    setRemoteSelected((current) => {
+      const allSelected = modelIds.length > 0 && modelIds.every((modelId) => current.has(modelId));
+      if (allSelected) {
+        const next = new Set(current);
+        for (const modelId of modelIds) next.delete(modelId);
+        return next;
+      }
+      return new Set([...current, ...modelIds]);
+    });
+  }, []);
+
+  const closeRemotePicker = useCallback(() => {
+    setRemotePanelOpen(false);
+    setRemoteCandidates([]);
+    setRemoteSelected(new Set());
+    setRemoteEndpoint("");
+    setRemoteFetchError(null);
+  }, []);
+
+  const confirmRemoteModels = useCallback(async () => {
+    if (remoteImporting) return;
+    const targets = remoteCandidates.filter(
+      (item) => !item.alreadyConfigured && remoteSelected.has(item.modelId),
+    );
+    if (targets.length === 0) {
+      closeRemotePicker();
+      return;
+    }
+    setRemoteImporting(true);
+    try {
+      // 逐个添加：走既有 onAddModel，让每个模型都得到完整校验与错误定位。
+      // 一个失败不阻断其余，最后统一汇报。
+      const failed: string[] = [];
+      for (const target of targets) {
+        try {
+          await onAddModel({ ...createEmptyModel(), modelId: target.modelId });
+        } catch {
+          failed.push(target.modelId);
+        }
+      }
+      if (failed.length > 0) {
+        setRemoteFetchError(
+          intl.formatMessage(
+            { id: "settings.modelProvider.fetchRemoteModels.partialFailure" },
+            { models: failed.join(", ") },
+          ),
+        );
+        // 失败的留在列表里让用户重试，成功的不再显示。
+        setRemoteCandidates((current) =>
+          current.filter((item) => failed.includes(item.modelId) || item.alreadyConfigured),
+        );
+        setRemoteSelected(new Set(failed));
+      } else {
+        closeRemotePicker();
+      }
+    } finally {
+      setRemoteImporting(false);
+    }
+  }, [closeRemotePicker, intl, onAddModel, remoteCandidates, remoteImporting, remoteSelected]);
+
   return (
     <div>
       <div className="mb-1 flex flex-wrap items-center justify-between gap-3">
         <span className="text-ui-base text-foreground-subtle">
           {intl.formatMessage({ id: "settings.modelProvider.models" })}
         </span>
-        <Button
-          type="button"
-          variant="secondary"
-          size="default"
-          className="rounded-lg"
-          data-testid={TID_MODEL_PROVIDER_ADD_MODEL_BUTTON}
-          onClick={openAddDialog}
-        >
-          <Plus data-icon="inline-start" aria-hidden="true" />
-          {intl.formatMessage({ id: "settings.modelProvider.addModel" })}
-        </Button>
+        {/* 窄屏下「拉取模型」「添加模型」并排会超出卡片宽度，允许换行。 */}
+        <div className="flex flex-wrap items-center gap-2">
+          {onFetchRemoteModels ? (
+            <Button
+              type="button"
+              variant="secondary"
+              size="default"
+              className="rounded-lg"
+              data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_BUTTON}
+              disabled={remoteFetchState === "loading"}
+              // 拉取期间把忙碌状态暴露给辅助技术，而不是只靠图标旋转。
+              aria-busy={remoteFetchState === "loading"}
+              onClick={() => void handleFetchRemoteModels()}
+            >
+              {remoteFetchState === "loading" ? (
+                <LoaderCircle
+                  data-icon="inline-start"
+                  className="animate-spin"
+                  aria-hidden="true"
+                />
+              ) : (
+                <CloudDownload data-icon="inline-start" aria-hidden="true" />
+              )}
+              {intl.formatMessage({ id: "settings.modelProvider.fetchRemoteModels" })}
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="secondary"
+            size="default"
+            className="rounded-lg"
+            data-testid={TID_MODEL_PROVIDER_ADD_MODEL_BUTTON}
+            onClick={openAddDialog}
+          >
+            <Plus data-icon="inline-start" aria-hidden="true" />
+            {intl.formatMessage({ id: "settings.modelProvider.addModel" })}
+          </Button>
+        </div>
       </div>
+      {remoteFetchError ? (
+        <p
+          className="mb-2 text-ui-sm text-destructive"
+          role="alert"
+          data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_ERROR}
+        >
+          {remoteFetchError}
+        </p>
+      ) : null}
+      {remotePanelOpen ? (
+        <RemoteModelPicker
+          endpoint={remoteEndpoint}
+          candidates={remoteCandidates}
+          selected={remoteSelected}
+          onToggle={toggleRemoteCandidate}
+          onToggleAll={toggleAllRemoteCandidates}
+          onCancel={closeRemotePicker}
+          onConfirm={() => void confirmRemoteModels()}
+          saving={remoteImporting}
+          loading={remoteFetchState === "loading"}
+        />
+      ) : null}
       {models.length > 0 ? (
         <div className="overflow-hidden rounded-lg border border-input-border bg-input">
           <SortableProviderModelList

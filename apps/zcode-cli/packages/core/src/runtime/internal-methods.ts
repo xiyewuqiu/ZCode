@@ -329,10 +329,16 @@ export interface AgentRuntimeCoreMethods {
     source: ContextUsageCategory["source"],
     metric: ContextUsageMetric,
   ): ContextUsageCategory;
-  buildToolUsageDetail(tool: ModelToolContract): ContextUsageToolDetail;
+  buildToolUsageDetail(
+    tool: ModelToolContract,
+    /** 调用方已算好的估算文本，避免同一工具被重复 stringify（见 context-usage.ts）。 */
+    preselectedContent?: string,
+  ): ContextUsageToolDetail;
   buildSkillUsageDetails(): ContextUsageSkillDetail[];
   buildMessageRoleBreakdown(
     messages: RunModelTextRequestOptions["messages"],
+    /** 与 messages 同索引的估算文本；缺省时逐条自行构造。 */
+    preselectedContents?: readonly string[],
   ): ContextUsageMessageRoleBreakdown[];
   estimatedMetric(content: string, confidence: ContextUsageConfidence): ContextUsageMetric;
   estimatedMetricFromKnown(

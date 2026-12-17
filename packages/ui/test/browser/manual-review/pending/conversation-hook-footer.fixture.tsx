@@ -64,6 +64,7 @@ const rows: ConversationRow[] = [
         didExecute: true,
         state: "completed",
         outcome: "success",
+        displayName: "fixture-hook",
         sourceKind: "user",
         startedAt: base.createdAt,
         endedAt: base.createdAt + 25,
@@ -91,8 +92,9 @@ createRoot(document.getElementById("root")!).render(
   <TooltipProvider>
     <ZCodeIntlProvider initialLocale={mobile ? "en-US" : "zh-CN"}>
       <main className="min-h-dvh bg-background text-foreground @container/conversation">
+        {/* showHighspeedOutputFooter 随 speed-card 流程移除（0b9441c0），unit 不再有这个投影字段。 */}
         <ConversationTurnGroup
-          unit={{ ...unit!, showHighspeedOutputFooter: highspeed }}
+          unit={unit!}
           context={{
             workspacePath: "/fixture",
             theme,

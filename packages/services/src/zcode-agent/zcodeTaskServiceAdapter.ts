@@ -344,6 +344,30 @@ export function createZCodeTaskServiceAdapter(
     return `${workspaceKey(params)}\u0000${params.taskId}`;
   }
 
+  /**
+   * 任务删除后回收该任务的本地镜像状态。
+   *
+   * 修复原因：toolProjectionMemoryByTaskKey 持有完整的工具输入（Write / Edit 常是整个文件），
+   * taskEmitters 每个任务一个 emitter。两者此前只在 disposeAll 时统一清空，
+   * deleteTask / deleteArchivedTask 都不碰。用户在一轮会话里删得越多，残留的整文件内容就越多；
+   * 且 emitWorkspaceEvent 会全表扫描 taskEmitters，残留越多每次广播越慢。
+   *
+   * 只清任务维度的派生缓存；任务索引与持久化由 taskIndexRepo 负责，不在此处涉及。
+   */
+  function releaseTaskMirrorState(params: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): void {
+    const key = taskKey(params);
+    const emitter = taskEmitters.get(key);
+    if (emitter) {
+      emitter.dispose();
+      taskEmitters.delete(key);
+    }
+    toolProjectionMemoryByTaskKey.delete(key);
+  }
+
   function createTaskOwnerCommandError(
     message: string,
     code: "NO_ACTIVE_TASK_OWNER" | "STALE_TASK_OWNER_COMMAND",
@@ -1394,15 +1418,8 @@ export function createZCodeTaskServiceAdapter(
   }
 
   async function updateIndexedPresentation(meta: ZCodeTaskMeta): Promise<ZCodeTaskMeta> {
-    const {
-      mode,
-      model,
-      thoughtLevel,
-      lastError,
-      target,
-      migrationSource,
-      cronAutomationId,
-    } = meta;
+    const { mode, model, thoughtLevel, lastError, target, migrationSource, cronAutomationId } =
+      meta;
     const presentation = Object.fromEntries(
       Object.entries({
         mode,
@@ -3008,6 +3025,8 @@ export function createZCodeTaskServiceAdapter(
         { ...params, sessionId: params.taskId },
         { type: "delete" },
       );
+      // 任务记录已删除，本地派生缓存不再需要保留。
+      releaseTaskMirrorState(params);
     },
 
     async deleteArchivedTask(params): Promise<boolean> {
@@ -3017,6 +3036,7 @@ export function createZCodeTaskServiceAdapter(
         { ...params, sessionId: params.taskId },
         { type: "delete" },
       );
+      releaseTaskMirrorState(params);
       emitWorkspaceTaskListChanged(params, meta, "task_deleted");
       return true;
     },
@@ -3047,6 +3067,7 @@ export function createZCodeTaskServiceAdapter(
             { ...target, sessionId: taskId },
             { type: "delete" },
           );
+          releaseTaskMirrorState(target);
           result.deletedTaskIds.push(taskId);
         } catch (error) {
           result.failedTaskIds.push(taskId);

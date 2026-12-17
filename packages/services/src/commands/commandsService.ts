@@ -20,6 +20,7 @@ import {
   type ZCodeCommand,
 } from "@zcode/shared";
 import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "@zcode/shared";
+import { isPathWithin } from "@zcode/shared/node";
 import type { ICommandsService } from "./commands.js";
 import { CommandFileParser, type CommandFileFormat } from "./commandFileParser.js";
 import { readInstalledPluginRoots } from "#src/plugins/installedPluginRoots.js";
@@ -265,14 +266,9 @@ function resolveInside(rootPath: string, rawPath: string): string | null {
     return null;
   }
   const resolved = resolve(rootPath, rawPath);
-  const relativePath = relative(rootPath, resolved);
-  if (
-    relativePath === "" ||
-    (!relativePath.startsWith("..") && !relativePath.includes(`..${sep}`))
-  ) {
-    return resolved;
-  }
-  return null;
+  // 包含判定统一走 shared 的单点实现：这里原来手写的版本只查 ".." 前缀与 `..${sep}` 子串，
+  // 漏了 isAbsolute 与 ".." 精确匹配两种形态，与其它服务也不一致。
+  return isPathWithin(rootPath, resolved) ? resolved : null;
 }
 
 async function scanOfficialPluginCacheRoots(pluginStorageRoot: string): Promise<string[]> {
@@ -438,6 +434,49 @@ async function resolvePluginCommandRootDescriptors(): Promise<PluginCommandRootD
 
 function getUserCommandsRootForDescriptor(descriptor: CommandAgentSourceDescriptor): string {
   return join(resolveUserHomeDir(), ...descriptor.userDirectorySegments);
+}
+
+/**
+ * 校验命令文件路径确实落在命令目录内。
+ *
+ * 修复原因：deleteCommandFile / updateCommandFile 直接对客户端传入的绝对路径执行 rm，
+ * 服务层没有任何包含校验——UI 的 NAME_REGEX 只在表单层生效，绕过 RPC 就能删任意文件。
+ *
+ * 判定同时覆盖 user 与 project 两种作用域：
+ * - user：路径位于某个 descriptor 的用户命令根之下；
+ * - project：路径含完整的 `<workspaceDirectorySegments>` 目录段（项目级命令必然落在这里）。
+ * 用路径分段比较而不是字符串前缀，避免 `.../commands-evil/x.md` 被误判为合法。
+ */
+export function assertCommandFilePathWithinRoots(
+  filePath: string,
+  descriptors: readonly CommandAgentSourceDescriptor[],
+): void {
+  const target = resolve(filePath);
+  const targetSegments = target.split(sep).filter(Boolean);
+  const allowed = descriptors.some((descriptor) => {
+    const userRootSegments = resolve(getUserCommandsRootForDescriptor(descriptor))
+      .split(sep)
+      .filter(Boolean);
+    if (startsWithSegments(targetSegments, userRootSegments)) return true;
+    const projectSegments = descriptor.workspaceDirectorySegments;
+    if (projectSegments.length === 0) return false;
+    return containsSegmentRun(targetSegments, projectSegments);
+  });
+  if (!allowed) {
+    throw new Error(`Command file path is outside the commands directory: ${filePath}`);
+  }
+}
+
+function startsWithSegments(target: readonly string[], prefix: readonly string[]): boolean {
+  if (prefix.length === 0 || target.length <= prefix.length) return false;
+  return prefix.every((segment, index) => target[index] === segment);
+}
+
+function containsSegmentRun(target: readonly string[], run: readonly string[]): boolean {
+  for (let start = 0; start + run.length < target.length; start += 1) {
+    if (run.every((segment, offset) => target[start + offset] === segment)) return true;
+  }
+  return false;
 }
 
 function getCommandsRootForStorage(params: {
@@ -664,6 +703,8 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
 
     // 如果文件名变了，需要删除旧文件
     if (params.oldFilePath && params.oldFilePath !== newFilePath) {
+      // 旧路径同样来自客户端，删除前必须校验归属，避免借改名删任意文件。
+      assertCommandFilePathWithinRoots(params.oldFilePath, COMMAND_DIRECTORY_SOURCE_DESCRIPTORS);
       try {
         await rm(params.oldFilePath);
       } catch {
@@ -737,6 +778,9 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
   }
 
   async function deleteCommandFile(params: CommandDeleteParams): Promise<void> {
+    // 客户端传入的是绝对路径；必须在删除前确认它属于命令目录，否则 RPC 可达的
+    // 调用方可删任意有权限的文件。
+    assertCommandFilePathWithinRoots(params.filePath, COMMAND_DIRECTORY_SOURCE_DESCRIPTORS);
     try {
       await rm(params.filePath);
     } catch (error) {

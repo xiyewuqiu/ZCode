@@ -1,5 +1,5 @@
 import { PlatformProvider } from "@/hooks/usePlatform.js";
-import { parseClientConfigSnapshot, type IPlatformService } from "@zcode/shared";
+import { type IPlatformService } from "@zcode/shared";
 import { useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { IServiceAccessor } from "@zcode/services";
@@ -40,13 +40,6 @@ const services = (params.has("noBridge")
         setPluginEnabled: (input: unknown) => mutatePlugin("/enable", input),
       },
       skillsService: {},
-      clientConfigService: {
-        getSnapshot: async () => {
-          const response = await fetch("/client-config");
-          if (!response.ok) throw new Error("config unavailable");
-          return parseClientConfigSnapshot(await response.json());
-        },
-      },
       pluginUiBridgeService: {
         listSurfaces: async (scope: unknown) => {
           const response = await fetch("/surfaces", {
@@ -165,6 +158,11 @@ function Fixture() {
       onOpenBrowserUrl={noop}
       onOpenCodeViewer={noop}
       onOpenSubagentSession={noop}
+      // 类型演进：AnimatedSidePanePanel 新增文件管理/跳转回调三个必填项
+      // （AnimatedSidePanePanel.tsx:480-482），夹具统一用 noop 占位。
+      onOpenFileManager={noop}
+      onNavigateFileManager={noop}
+      onCodeViewerFocusRequestApplied={noop}
       onRefreshGit={noop}
       onBrowserNavigationRequestHandled={noop}
       onBrowserUrlChange={noop}

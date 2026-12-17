@@ -10,8 +10,6 @@
     "./dropdown-menu": "./src/components/ui/dropdown-menu.tsx",
     "./select": "./src/components/ui/select.tsx",
     "./useTheme": "./src/useTheme.ts",
-    "./conversation-share-readonly": "./src/v4/ConversationShareReadonlyTimeline.tsx",
-    "./oauth-provider-icon": "./src/lib/oauthProviderIcon.tsx",
     "./app-logo": "./src/components/mobile-ui/ZCodeAppLogo.tsx",
     "./bottom-sheet": "./src/components/mobile-ui/bottom-sheet.tsx",
     "./device-platform-icon": "./src/components/mobile-ui/DevicePlatformIcon.tsx",
