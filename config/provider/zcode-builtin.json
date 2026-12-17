@@ -19,7 +19,11 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.z.ai/api/anthropic"
             },
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "logo": {
               "type": "builtin",
               "key": "zai"
@@ -90,7 +94,11 @@
               "type": "anthropic-messages",
               "baseUrl": "https://open.bigmodel.cn/api/anthropic"
             },
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "logo": {
               "type": "builtin",
               "key": "bigmodel"
@@ -279,7 +287,11 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.minimax.cn/anthropic"
             },
-            "builtinModelIds": ["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash-Preview"],
+            "builtinModelIds": [
+              "MiniMax-M4",
+              "MiniMax-M3.1-Flash",
+              "MiniMax-M3.1-Flash-Preview"
+            ],
             "logo": {
               "type": "builtin",
               "key": "minimax"
@@ -301,7 +313,10 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.deepseek.com/anthropic"
             },
-            "builtinModelIds": ["deepseek-flash", "deepseek-v4-pro"],
+            "builtinModelIds": [
+              "deepseek-flash",
+              "deepseek-v4-pro"
+            ],
             "logo": {
               "type": "builtin",
               "key": "deepseek"
@@ -396,7 +411,9 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://coding.dashscope.aliyuncs.com/v1"
             },
-            "builtinModelIds": ["qwen3.7-plus"],
+            "builtinModelIds": [
+              "qwen3.7-plus"
+            ],
             "logo": {
               "type": "builtin",
               "key": "alibaba-model-studio"
@@ -418,7 +435,10 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
             },
-            "builtinModelIds": ["qwen3.8-max", "qwen3.8-flash"],
+            "builtinModelIds": [
+              "qwen3.8-max",
+              "qwen3.8-flash"
+            ],
             "logo": {
               "type": "builtin",
               "key": "alibaba-model-studio"
@@ -440,7 +460,12 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.xiaomimimo.com/anthropic"
             },
-            "builtinModelIds": ["mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.5-pro", "mimo-v2.5"],
+            "builtinModelIds": [
+              "mimo-v2.6-pro",
+              "mimo-v2.6-flash",
+              "mimo-v2.5-pro",
+              "mimo-v2.5"
+            ],
             "logo": {
               "type": "builtin",
               "key": "xiaomi-mimo"
@@ -462,7 +487,10 @@
               "type": "anthropic-messages",
               "baseUrl": "https://token-plan-cn.xiaomimimo.com/anthropic"
             },
-            "builtinModelIds": ["mimo-v2.6-pro", "mimo-v2.6-flash"],
+            "builtinModelIds": [
+              "mimo-v2.6-pro",
+              "mimo-v2.6-flash"
+            ],
             "logo": {
               "type": "builtin",
               "key": "xiaomi-mimo"
@@ -586,7 +614,10 @@
               "type": "anthropic-messages",
               "baseUrl": "https://ark.cn-beijing.volces.com/api/coding"
             },
-            "builtinModelIds": ["doubao-seed-2.1-pro", "doubao-seed-2.1-lite"],
+            "builtinModelIds": [
+              "doubao-seed-2.1-pro",
+              "doubao-seed-2.1-lite"
+            ],
             "logo": {
               "type": "builtin",
               "key": "volcengine"
@@ -608,7 +639,10 @@
               "type": "anthropic-messages",
               "baseUrl": "https://ark.cn-beijing.volces.com/api/plan"
             },
-            "builtinModelIds": ["doubao-seed-2.1-pro", "doubao-seed-2.1-lite"],
+            "builtinModelIds": [
+              "doubao-seed-2.1-pro",
+              "doubao-seed-2.1-lite"
+            ],
             "logo": {
               "type": "builtin",
               "key": "volcengine"
@@ -630,7 +664,10 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.stepfun.com"
             },
-            "builtinModelIds": ["step-5-preview", "step-3.7-flash"],
+            "builtinModelIds": [
+              "step-5-preview",
+              "step-3.7-flash"
+            ],
             "logo": {
               "type": "builtin",
               "key": "stepfun"
@@ -652,7 +689,10 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.stepfun.com/step_plan"
             },
-            "builtinModelIds": ["step-5-preview", "step-3.7-flash"],
+            "builtinModelIds": [
+              "step-5-preview",
+              "step-3.7-flash"
+            ],
             "logo": {
               "type": "builtin",
               "key": "stepfun"
@@ -741,7 +781,12 @@
               "type": "openai-responses",
               "baseUrl": "https://api.x.ai/v1"
             },
-            "builtinModelIds": ["grok-build-0.1", "grok-4.7", "grok-4.6", "grok-4.3"],
+            "builtinModelIds": [
+              "grok-build-0.1",
+              "grok-4.7",
+              "grok-4.6",
+              "grok-4.3"
+            ],
             "logo": {
               "type": "builtin",
               "key": "xai"
@@ -914,7 +959,12 @@
               "type": "openai-responses",
               "baseUrl": "https://opencode.ai/zen/go/v1"
             },
-            "builtinModelIds": ["gpt-6-luna", "grok-4.7", "gpt-5.6-luna", "grok-4.6"],
+            "builtinModelIds": [
+              "gpt-6-luna",
+              "grok-4.7",
+              "gpt-5.6-luna",
+              "grok-4.6"
+            ],
             "logo": {
               "type": "builtin",
               "key": "opencode"
@@ -1012,7 +1062,9 @@
               "type": "google-generative-ai",
               "baseUrl": "https://opencode.ai/inference/go/google/v1beta"
             },
-            "builtinModelIds": ["gemini-4-argon"],
+            "builtinModelIds": [
+              "gemini-4-argon"
+            ],
             "logo": {
               "type": "builtin",
               "key": "opencode"
@@ -1172,7 +1224,11 @@
           "providerName": "Z.AI Individual Coding Plan",
           "config": {
             "group": "zai-family",
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "access": {
               "type": "zhipu-account",
               "mode": "individual-coding-plan",
@@ -1193,7 +1249,11 @@
           "providerName": "Z.AI Team Coding Plan",
           "config": {
             "group": "zai-family",
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "access": {
               "type": "zhipu-account",
               "mode": "team-coding-plan",
@@ -1214,7 +1274,12 @@
           "providerName": "Start Plan",
           "config": {
             "group": "zai-family",
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3-Flash",
+              "GLM-5.2",
+              "GLM-5-Turbo"
+            ],
             "access": {
               "type": "zhipu-account",
               "mode": "start-plan",
@@ -1235,7 +1300,11 @@
           "providerName": "BigModel Individual Coding Plan",
           "config": {
             "group": "bigmodel-family",
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "access": {
               "type": "zhipu-account",
               "mode": "individual-coding-plan",
@@ -1256,7 +1325,11 @@
           "providerName": "BigModel Team Coding Plan",
           "config": {
             "group": "bigmodel-family",
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "access": {
               "type": "zhipu-account",
               "mode": "team-coding-plan",
@@ -1277,7 +1350,12 @@
           "providerName": "Start Plan",
           "config": {
             "group": "bigmodel-family",
-            "builtinModelIds": ["GLM-5.4", "GLM-5.3-Flash", "GLM-5.2", "GLM-5-Turbo"],
+            "builtinModelIds": [
+              "GLM-5.4",
+              "GLM-5.3-Flash",
+              "GLM-5.2",
+              "GLM-5-Turbo"
+            ],
             "access": {
               "type": "zhipu-account",
               "mode": "start-plan",
@@ -1298,7 +1376,10 @@
           "providerName": "Z.AI Idle plan",
           "config": {
             "group": "zai-family",
-            "builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "visibility": "hidden",
             "access": {
               "type": "zhipu-account",
@@ -1320,7 +1401,10 @@
           "providerName": "BigModel Idle plan",
           "config": {
             "group": "bigmodel-family",
-            "builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "visibility": "hidden",
             "access": {
               "type": "zhipu-account",
@@ -1342,7 +1426,10 @@
           "providerName": "Z.AI Highspeed card",
           "config": {
             "group": "zai-family",
-            "builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "visibility": "hidden",
             "access": {
               "type": "zhipu-account",
@@ -1364,7 +1451,10 @@
           "providerName": "BigModel Highspeed card",
           "config": {
             "group": "bigmodel-family",
-            "builtinModelIds": ["GLM-5.3", "GLM-5.3-Flash"],
+            "builtinModelIds": [
+              "GLM-5.3",
+              "GLM-5.3-Flash"
+            ],
             "visibility": "hidden",
             "access": {
               "type": "zhipu-account",
@@ -1412,1637 +1502,11 @@
                 "max": 128000
               },
               "reasoningLevel": {
-                "values": ["disabled", "enabled"],
+                "values": [
+                  "disabled",
+                  "enabled"
+                ],
                 "map": "{}"
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": "(?:.*/)?glm[^/]*",
-          "config": {
-            "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": true
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 128000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": "(?:.*/)?glm-5(?:-[0-9]{6,8})?",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 64000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*GLM-5\\.2.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 128000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*GLM-5-Turbo.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 64000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-5\\.3.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 128000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-5\\.3-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": true
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-5\\.3",
-          "config": {
-            "properties": {
-              "contextWindow": 500000
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-5\\.4.*",
-          "config": {
-            "properties": {
-              "contextWindow": 500000
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-5\\.1.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 64000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-5\\.1-highspeed.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 64000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-5v-turbo.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.7.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.7-flash.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.7-flashx.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.6.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.5.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 98304
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.5-air.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 98304
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.6v.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.6v-flash.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.6v-flashx.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.1v-thinking-flash.*",
-          "config": {
-            "properties": {
-              "contextWindow": 65536,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32768
-              },
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4\\.1v-thinking-flashx.*",
-          "config": {
-            "properties": {
-              "contextWindow": 65536,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4-flashx-250414.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 16384
-              },
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4-flash-250414.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 16384
-              },
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*glm-4v-flash.*",
-          "config": {
-            "properties": {
-              "contextWindow": 16384,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 1024
-              },
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*codegeex-4.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*charglm-4.*",
-          "config": {
-            "properties": {
-              "contextWindow": 8192,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 4096
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*emohaa.*",
-          "config": {
-            "properties": {
-              "contextWindow": 8192,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 4096
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gpt-5\\.6.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh", "max"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gpt-5\\.3-codex.*",
-          "config": {
-            "properties": {
-              "contextWindow": 400000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gpt-6-astra.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gpt-5\\.4.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gpt-5\\.4-pro.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gpt-5\\.4-mini.*",
-          "config": {
-            "properties": {
-              "contextWindow": 400000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gpt-5\\.4-nano.*",
-          "config": {
-            "properties": {
-              "contextWindow": 400000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*claude-(?:fable|opus|sonnet)-5.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*claude-haiku-4[.-]5.*",
-          "config": {
-            "properties": {
-              "contextWindow": 200000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 64000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*claude-(?:fable|mythos)-5[.-]1.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*grok-4\\.6.*",
-          "config": {
-            "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*grok-build-0\\.1.*",
-          "config": {
-            "properties": {
-              "contextWindow": 256000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsJsonSchemaOutput": true
-            }
-          }
-        },
-        {
-          "modelMatch": ".*grok-4\\.3.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsJsonSchemaOutput": true
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gemini-4-(?:carbon|neon|hydrogen|argon).*",
-          "config": {
-            "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 65536
-              },
-              "reasoningLevel": {
-                "values": ["low", "medium", "high"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*gemini-4-(?:neon|hydrogen).*",
-          "config": {
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*kimi-k3.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*k3.*",
-          "config": {
-            "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*k3-256k.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*kimi-k2\\.7-code.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 98304
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*kimi-k2\\.6.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 98304
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*kimi-k2\\.5.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 98304
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*moonshot-v1-8k.*",
-          "config": {
-            "properties": {
-              "contextWindow": 8192,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*moonshot-v1-32k.*",
-          "config": {
-            "properties": {
-              "contextWindow": 32768,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*moonshot-v1-128k.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*moonshot-v1-8k-vision-preview.*",
-          "config": {
-            "properties": {
-              "contextWindow": 8192,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*moonshot-v1-32k-vision-preview.*",
-          "config": {
-            "properties": {
-              "contextWindow": 32768,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*moonshot-v1-128k-vision-preview.*",
-          "config": {
-            "properties": {
-              "contextWindow": 131072,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M3.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M2.*",
-          "config": {
-            "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M2\\.7.*",
-          "config": {
-            "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M2\\.7-highspeed.*",
-          "config": {
-            "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M2\\.5.*",
-          "config": {
-            "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M2\\.5-highspeed.*",
-          "config": {
-            "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M2\\.1.*",
-          "config": {
-            "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*MiniMax-M2\\.1-highspeed.*",
-          "config": {
-            "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 32000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*deepseek-v4-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 384000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*deepseek-v4-pro.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 384000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*deepseek-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 384000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": false
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 384000
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.8-(?:max|flash).*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "xhigh"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.5-plus.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.5-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3-max.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 65536
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen-plus.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3-vl-plus.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 32768
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-max.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-plus.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.6-plus.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.6-flash.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-max-2026-06-08.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.8-omni-flash.*",
-          "config": {
-            "properties": {
-              "contextWindow": 65536,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": true
-              },
-              "supportsJsonSchemaOutput": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
-              },
-              "maxOutputTokens": {
-                "max": 16384
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*mimo-v2\\.6-(?:pro|flash).*",
-          "config": {
-            "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": true
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*mimo-v2\\.5.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": true
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*mimo-v2\\.5-pro.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*mimo-v2-pro.*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*mimo-v2-omni.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            },
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 131072
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*mimo-v2-flash.*",
-          "config": {
-            "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsImage": false,
-                "supportsVideo": false
-              }
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
               }
             }
           }
@@ -3134,7 +1598,6 @@
           "config": {
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               }
             }
@@ -3146,7 +1609,6 @@
           "config": {
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               }
             }
@@ -3930,24 +2392,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": true,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -3959,24 +2410,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -3988,24 +2428,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4017,24 +2446,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 202752,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{}"
               },
               "maxOutputTokens": {
-                "max": 32768,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4046,24 +2464,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4075,24 +2482,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{}"
               },
               "maxOutputTokens": {
-                "max": 262144,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4104,24 +2500,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{}"
               },
               "maxOutputTokens": {
-                "max": 65536,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4133,24 +2518,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4162,24 +2536,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4191,24 +2554,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4220,24 +2572,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4249,24 +2590,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": true
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4278,24 +2608,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4307,24 +2626,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "high"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 64000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4336,24 +2644,13 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 256000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "high"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -4365,24 +2662,11 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "enabled"],
                 "map": "{\n  \"thinking\": {\n    \"type\": reasoningLevel == \"disabled\" ? \"disabled\" : \"adaptive\"\n  }\n}"
-              },
-              "maxOutputTokens": {
-                "max": 131072
               }
             }
           }
@@ -4393,24 +2677,11 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{}"
-              },
-              "maxOutputTokens": {
-                "max": 131072
               }
             }
           }
@@ -4421,24 +2692,11 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 204800,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{}"
-              },
-              "maxOutputTokens": {
-                "max": 65536
               }
             }
           }
@@ -4449,24 +2707,7 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "xhigh"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
             }
           }
         },
@@ -4476,24 +2717,7 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["low", "medium", "xhigh"]
-              },
-              "maxOutputTokens": {
-                "max": 131072
-              }
             }
           }
         },
@@ -4503,24 +2727,7 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
-              }
             }
           }
         },
@@ -4530,24 +2737,7 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
-              }
             }
           }
         },
@@ -4557,24 +2747,7 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
-            },
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["disabled", "enabled"]
-              },
-              "maxOutputTokens": {
-                "max": 65536
-              }
             }
           }
         },
@@ -4584,24 +2757,11 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": true,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
-              },
-              "maxOutputTokens": {
-                "max": 128000
               }
             }
           }
@@ -4612,24 +2772,11 @@
           "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
           "config": {
             "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsPdf": false,
-                "supportsAudio": false
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
-              },
-              "maxOutputTokens": {
-                "max": 500000
               }
             }
           }
@@ -4642,90 +2789,6 @@
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "reasoningLevel == \"disabled\" || reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"thinking\": {\n        \"type\": \"adaptive\"\n      },\n      \"output_config\": {\n        \"effort\": reasoningLevel == \"enabled\" ? \"high\" : reasoningLevel\n      }\n    }"
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*",
-          "baseUrlMatch": "https://api\\.z\\.ai/api/anthropic/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*",
-          "baseUrlMatch": "https://open\\.bigmodel\\.cn/api/anthropic/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*",
-          "baseUrlMatch": "https://zcode\\.z\\.ai/api/v1/zcode-plan/anthropic/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*",
-          "baseUrlMatch": "https://zcode\\.z\\.ai/api/v1/highspeed/anthropic/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsVideo": true
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": "glm-5\\.3",
-          "apiTypeMatch": "anthropic-messages",
-          "baseUrlMatch": "https://api\\.z\\.ai/api/anthropic/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsVideo": false
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": "glm-5\\.3",
-          "apiTypeMatch": "anthropic-messages",
-          "baseUrlMatch": "https://open\\.bigmodel\\.cn/api/anthropic/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsVideo": false
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": "glm-5\\.3",
-          "apiTypeMatch": "anthropic-messages",
-          "baseUrlMatch": "https://zcode\\.z\\.ai/api/v1/highspeed/anthropic/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsVideo": false
               }
             }
           }
@@ -4833,9 +2896,6 @@
           "apiTypeMatch": "openai-responses",
           "baseUrlMatch": "https://api\\.deepseek\\.com(?:/.*)?",
           "config": {
-            "properties": {
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel == \"disabled\" ? \"none\" : reasoningLevel\n  }\n}"
@@ -4848,9 +2908,6 @@
           "apiTypeMatch": "openai-responses",
           "baseUrlMatch": "https://api\\.deepseek\\.com(?:/.*)?",
           "config": {
-            "properties": {
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel == \"disabled\" ? \"none\" : reasoningLevel\n  }\n}"
@@ -4863,24 +2920,9 @@
           "apiTypeMatch": "openai-responses",
           "baseUrlMatch": "https://api\\.deepseek\\.com(?:/.*)?",
           "config": {
-            "properties": {
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel == \"disabled\" ? \"none\" : reasoningLevel\n  }\n}"
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": "deepseek-v4-flash(?:-vision-exp)?",
-          "baseUrlMatch": "https://api\\.deepseek\\.com(?:/.*)?",
-          "apiTypeMatch": ".*",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true
               }
             }
           }
@@ -4923,17 +2965,6 @@
         },
         {
           "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash(?:[.\\-:/\\[].*)?",
-          "apiTypeMatch": ".*",
-          "baseUrlMatch": "https://openrouter\\.ai/api(?:/v1)?/?",
-          "config": {
-            "properties": {
-              "contextWindow": 1048576,
-              "supportsJsonSchemaOutput": true
-            }
-          }
-        },
-        {
-          "modelMatch": ".*deepseek-(?:v)?4[.-]1-flash(?:[.\\-:/\\[].*)?",
           "apiTypeMatch": "openai-chat-completions",
           "config": {
             "optionSpecs": {
@@ -4955,82 +2986,6 @@
             }
           },
           "baseUrlMatch": "https://openrouter\\.ai/api(?:/v1)?/?"
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-flash(?:-20\\d{2}(?:-?\\d{2}){2})?(?:[:/\\[].*)?",
-          "apiTypeMatch": ".*",
-          "baseUrlMatch": "https://openrouter\\.ai/api(?:/v1)?/?",
-          "config": {
-            "optionSpecs": {
-              "maxOutputTokens": {
-                "max": 65536
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-plus(?:-20\\d{2}(?:-?\\d{2}){2})?(?:[:/\\[].*)?",
-          "apiTypeMatch": ".*",
-          "baseUrlMatch": "https://openrouter\\.ai/api(?:/v1)?/?",
-          "config": {
-            "properties": {
-              "inputFormat": {
-                "supportsVideo": false
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-(?:max|plus|flash)(?:-20\\d{2}(?:-?\\d{2}){2})?(?:[:/\\[].*)?",
-          "apiTypeMatch": "anthropic-messages",
-          "baseUrlMatch": "https://dashscope\\.aliyuncs\\.com/apps/anthropic/?",
-          "config": {
-            "properties": {
-              "supportsJsonSchemaOutput": true
-            }
-          }
-        },
-        {
-          "modelMatch": ".*qwen3\\.7-(?:max|plus|flash)(?:-20\\d{2}(?:-?\\d{2}){2})?(?:[:/\\[].*)?",
-          "apiTypeMatch": "anthropic-messages",
-          "baseUrlMatch": "https://dashscope-intl\\.aliyuncs\\.com/apps/anthropic/?",
-          "config": {
-            "properties": {
-              "supportsJsonSchemaOutput": true
-            }
-          }
-        },
-        {
-          "modelMatch": "qwen/qwen3\\.8-max-0902",
-          "apiTypeMatch": ".*",
-          "baseUrlMatch": "https://openrouter\\.ai/api(?:/v1)?/?",
-          "config": {
-            "optionSpecs": {
-              "reasoningLevel": {
-                "values": ["minimal", "low", "medium", "high", "xhigh"]
-              }
-            }
-          }
-        },
-        {
-          "modelMatch": "qwen/qwen3\\.6-(?:plus|flash)",
-          "apiTypeMatch": ".*",
-          "baseUrlMatch": "https://openrouter\\.ai/api(?:/v1)?/?",
-          "config": {
-            "properties": {
-              "supportsJsonSchemaOutput": true
-            }
-          }
-        },
-        {
-          "modelMatch": ".*",
-          "apiTypeMatch": "openai-chat-completions",
-          "baseUrlMatch": "https://opencode\\.ai/zen/go/v1/?",
-          "config": {
-            "properties": {
-              "supportsJsonSchemaOutput": false
-            }
-          }
         }
       ],
       "templateModelRules": [
@@ -5145,25 +3100,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 262144,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -5175,25 +3118,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 524288,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -6842,17 +4773,8 @@
           "modelId": "gpt-6.1-sol",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -6866,22 +4788,12 @@
           "modelId": "gpt-6.1-terra",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "map": "{\"max_output_tokens\": maxOutputTokens}",
-                "max": 128000
+                "map": "{\"max_output_tokens\": maxOutputTokens}"
               }
             }
           }
@@ -6891,17 +4803,8 @@
           "modelId": "gpt-6-luna",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -6946,16 +4849,10 @@
           "config": {
             "enabled": true,
             "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -6969,16 +4866,8 @@
           "modelId": "grok-4.7",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsImage": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -6992,11 +4881,6 @@
           "modelId": "glm-5.3-flashx",
           "config": {
             "enabled": true,
-            "properties": {
-              "inputFormat": {
-                "supportsPdf": false
-              }
-            },
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "{\n  \"thinking\": {\n    \"type\": \"enabled\"\n  },\n  \"reasoning_effort\": reasoningLevel\n}"
@@ -7012,17 +4896,8 @@
           "modelId": "openai/gpt-6.1-sol",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7036,17 +4911,8 @@
           "modelId": "openai/gpt-6-luna",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh", "max"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
@@ -7084,16 +4950,8 @@
           "modelId": "anthropic/claude-haiku-5.5",
           "config": {
             "enabled": true,
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7107,21 +4965,11 @@
           "modelId": "x-ai/grok-4.7",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 450000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7132,18 +4980,11 @@
           "modelId": "z-ai/glm-5.3-flashx",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsPdf": false
-              }
-            },
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7154,10 +4995,6 @@
           "modelId": "xiaomi/mimo-v2.6-pro",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1048576,
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "{\n  \"thinking\": {\n    \"type\": reasoningLevel\n  }\n}"
@@ -7173,10 +5010,6 @@
           "modelId": "xiaomi/mimo-v2.6-flash",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1048576,
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
                 "map": "{\n  \"thinking\": {\n    \"type\": reasoningLevel\n  }\n}"
@@ -7192,17 +5025,8 @@
           "modelId": "gpt-6.1-sol",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7216,17 +5040,8 @@
           "modelId": "gpt-6-luna",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7240,16 +5055,8 @@
           "modelId": "grok-4.7",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsImage": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7287,16 +5094,8 @@
           "modelId": "claude-haiku-5-5",
           "config": {
             "enabled": true,
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7322,17 +5121,8 @@
           "modelId": "gpt-6-luna",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 1050000,
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7346,16 +5136,8 @@
           "modelId": "grok-4.7",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsImage": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh"],
                 "map": "{\n  \"reasoning\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7369,16 +5151,8 @@
           "modelId": "claude-haiku-5-5",
           "config": {
             "enabled": true,
-            "properties": {
-              "inputFormat": {
-                "supportsImage": true,
-                "supportsPdf": true
-              },
-              "supportsJsonSchemaOutput": true
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
@@ -7416,12 +5190,8 @@
           "modelId": "hy3",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 256000
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "high"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
@@ -7436,25 +5206,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel, \"reasoning_split\": true}"
               },
               "maxOutputTokens": {
-                "max": 262144,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7466,25 +5224,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel, \"reasoning_split\": true}"
               },
               "maxOutputTokens": {
-                "max": 524288,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7496,24 +5242,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7525,24 +5260,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7554,25 +5278,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7584,25 +5296,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7614,25 +5314,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7644,25 +5332,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7674,25 +5350,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7704,25 +5368,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"],
                 "map": "reasoningLevel == \"disabled\" ? {\"thinking\": {\"type\": \"disabled\"}} : {\"thinking\": {\"type\": \"enabled\"}, \"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7734,25 +5386,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"],
                 "map": "reasoningLevel == \"disabled\" ? {\"thinking\": {\"type\": \"disabled\"}} : {\"thinking\": {\"type\": \"enabled\"}, \"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7764,25 +5404,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "enabled"],
                 "map": "{\"thinking\": {\"type\": reasoningLevel == \"enabled\" ? \"enabled\" : \"disabled\"}}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7794,25 +5422,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "enabled"],
                 "map": "{\"thinking\": {\"type\": reasoningLevel == \"enabled\" ? \"enabled\" : \"disabled\"}}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7824,25 +5440,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 64000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7853,12 +5457,8 @@
           "modelId": "hy3",
           "config": {
             "enabled": true,
-            "properties": {
-              "contextWindow": 256000
-            },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "high"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
@@ -7873,25 +5473,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel, \"reasoning_split\": true}"
               },
               "maxOutputTokens": {
-                "max": 524288,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7903,24 +5491,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7932,24 +5509,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7961,25 +5527,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -7991,25 +5545,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8021,25 +5563,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8051,25 +5581,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8081,25 +5599,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8111,25 +5617,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"],
                 "map": "reasoningLevel == \"disabled\" ? {\"thinking\": {\"type\": \"disabled\"}} : {\"thinking\": {\"type\": \"enabled\"}, \"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8141,25 +5635,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "low", "high", "max"],
                 "map": "reasoningLevel == \"disabled\" ? {\"thinking\": {\"type\": \"disabled\"}} : {\"thinking\": {\"type\": \"enabled\"}, \"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 384000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8171,25 +5653,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "enabled"],
                 "map": "{\"thinking\": {\"type\": reasoningLevel == \"enabled\" ? \"enabled\" : \"disabled\"}}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8201,25 +5671,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "enabled"],
                 "map": "{\"thinking\": {\"type\": reasoningLevel == \"enabled\" ? \"enabled\" : \"disabled\"}}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8231,25 +5689,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 64000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8261,25 +5707,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 256000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8291,25 +5725,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 256000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8321,25 +5743,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 256000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8351,25 +5761,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 256000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 256000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8381,25 +5779,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 65536,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8411,25 +5797,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 65536,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8441,25 +5815,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 256000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8471,25 +5833,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1024000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["none", "low", "medium", "high"],
                 "map": "reasoningLevel == \"none\"\n  ? {\n      \"thinking\": {\n        \"type\": \"disabled\"\n      }\n    }\n  : {\n      \"output_config\": {\n        \"effort\": reasoningLevel\n      }\n    }"
               },
               "maxOutputTokens": {
-                "max": 256000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8501,25 +5851,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 64000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8531,25 +5869,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8561,25 +5887,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 64000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8591,25 +5905,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8621,25 +5923,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 500000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{\"enable_thinking\": true}"
               },
               "maxOutputTokens": {
-                "max": 128000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8651,25 +5941,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": false,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "high", "max"],
                 "map": "reasoningLevel == \"disabled\" ? {\"enable_thinking\": false} : {\"enable_thinking\": true, \"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 393216,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8681,25 +5959,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{\"enable_thinking\": true}"
               },
               "maxOutputTokens": {
-                "max": 98304,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8711,25 +5977,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["disabled", "enabled"],
                 "map": "{\"enable_thinking\": reasoningLevel == \"enabled\"}"
               },
               "maxOutputTokens": {
-                "max": 65536,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8741,25 +5995,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "xhigh"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8771,25 +6013,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "xhigh"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8801,25 +6031,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8831,25 +6049,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8861,25 +6067,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8891,25 +6085,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"enabled\"\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 98304,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8921,25 +6103,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8951,25 +6121,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": false,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -8981,25 +6139,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9011,25 +6157,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 262144,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["enabled"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"enabled\"\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 98304,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9041,25 +6175,13 @@
           "config": {
             "enabled": false,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 32000,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9071,25 +6193,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9101,25 +6211,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9131,25 +6229,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9161,25 +6247,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9191,25 +6265,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9221,25 +6283,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9251,25 +6301,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "high", "max"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 943718,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9281,25 +6319,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["max"],
                 "map": "{\"reasoning_effort\": reasoningLevel}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9311,25 +6337,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 262144,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9341,25 +6355,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 524288,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9371,25 +6373,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 262144,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9401,25 +6391,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"thinking\": {\n    \"type\": \"adaptive\"\n  },\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 524288,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9431,25 +6409,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 262144,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9461,25 +6427,13 @@
           "config": {
             "enabled": true,
             "properties": {
-              "contextWindow": 1048576,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": true,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["low", "medium", "high", "xhigh", "max"],
                 "map": "{\n  \"output_config\": {\n    \"effort\": reasoningLevel\n  }\n}"
               },
               "maxOutputTokens": {
-                "max": 524288,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }
@@ -9491,25 +6445,13 @@
           "config": {
             "enabled": false,
             "properties": {
-              "contextWindow": 1000000,
-              "inputFormat": {
-                "supportsText": true,
-                "supportsImage": true,
-                "supportsVideo": true,
-                "supportsAudio": false,
-                "supportsPdf": false
-              },
-              "supportsToolCall": true,
-              "supportsJsonSchemaOutput": false,
               "supportsNativeWebSearch": false
             },
             "optionSpecs": {
               "reasoningLevel": {
-                "values": ["max"],
                 "map": "{\n  \"reasoning_effort\": reasoningLevel\n}"
               },
               "maxOutputTokens": {
-                "max": 131072,
                 "map": "{\"max_tokens\": maxOutputTokens}"
               }
             }

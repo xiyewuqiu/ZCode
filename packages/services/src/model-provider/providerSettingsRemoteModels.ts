@@ -15,7 +15,14 @@ interface RemoteModelDiscoveryInput {
 
 export type RemoteModelDiscoveryExecutor = (input: RemoteModelDiscoveryInput) => Promise<{
   readonly endpoint: string;
-  readonly models: ReadonlyArray<{ modelId: string; displayName?: string }>;
+  readonly models: ReadonlyArray<{
+    modelId: string;
+    displayName?: string;
+    /** 上下文窗口（models.dev）；上游 /v1/models 不提供，目录查不到时缺席。 */
+    contextWindow?: number;
+    /** 图片输入支持（models.dev）；缺席表示未知。 */
+    supportsImage?: boolean;
+  }>;
 }>;
 
 export function createProviderSettingsRemoteModelDiscovery(dependencies: {

@@ -2713,6 +2713,20 @@ export const zcodeProviderListRemoteModelEntrySchema = z
     modelId: nonEmptyString,
     /** 上游给出的展示名；多数 OpenAI 兼容实现只回 id，因此可选。 */
     displayName: nonEmptyString.nullable().optional(),
+    /**
+     * 上下文窗口，来自 models.dev 能力目录；上游 `/v1/models` 不提供这个字段。
+     *
+     * 可选且可为 null：目录查不到时如实留空，绝不猜一个数字。选择列表需要它
+     * 让用户一眼比较模型，但缺了它绝不能阻止添加。
+     */
+    contextWindow: z.number().int().positive().nullable().optional(),
+    /**
+     * 是否接受图片输入，来自 models.dev。
+     *
+     * 用 nullable 而不是 default(false)：null/undefined 表示「未知」，false 表示
+     * 「目录明确说只支持文本」。两者在 UI 上的呈现必须不同，否则未知会被误读成不支持。
+     */
+    supportsImage: z.boolean().nullable().optional(),
   })
   .strict();
 export const zcodeProviderListRemoteModelsResultSchema = z

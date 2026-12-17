@@ -3,6 +3,7 @@ import type { SkillCatalogSourceRegistry } from "@zcode/adapters/skills/catalog"
 import type { OfficialPluginPreparation } from "./bundled-plugins.js";
 import type { OfficialCommandSessionObserver } from "../official-command-endpoint/index.js";
 import type { AiSdkModelAdapter } from "@zcode/adapters/model";
+import type { ExternalModelCatalogLoader } from "@zcode/provider-node";
 import type { SessionControlBinding } from "@zcode/core/session-control";
 import type {
   AgentTelemetryRuntimeOwner,
@@ -183,6 +184,13 @@ export interface ZCodeAppOptions {
   modelAdapter?: AiSdkModelAdapter;
   /** Worker 进程拥有的 Registry；App 只借用，不负责释放。 */
   providerRegistry: ProviderRegistryModelSource;
+  /**
+   * 外部模型能力目录（models.dev），可选。
+   *
+   * 远程模型列表用它补充上下文窗口与图片支持——上游 `/v1/models` 只给 id。
+   * 缺省时列表照常工作，只是不带能力列。
+   */
+  externalModelCatalog?: Pick<ExternalModelCatalogLoader, "peek">;
   resolveEffectiveModelSelection?: EffectiveModelSelectionResolver;
   /** 新 Session 使用的 Environment 默认选择；仅在没有显式 runtime modelSelection 时参与初始化。 */
   configuredDefaultModelSelection?: ModelSelection;

@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { Provider, ProviderRegistryModelSource } from "./provider-registry-model-runtime.js";
+import type { Provider } from "@zcode/provider";
+import type { ProviderRegistryModelSource } from "./provider-registry-model-runtime.js";
 
 /**
  * 拉取供应商远程模型列表。

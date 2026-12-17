@@ -27,6 +27,8 @@ import {
   type RegistryModelConfigObject,
 } from "./resolver.js";
 import { resolveInitialModelSelection } from "./model-selection-config.js";
+import { applyExternalModelCapability } from "./external-model-capability.js";
+import type { ExternalModelCapabilityLookup } from "./external-model-capability.js";
 import {
   resolveEffectiveModelSelection,
   type EffectiveModelSelectionResult,
@@ -207,11 +209,24 @@ export interface ModelSelectionView extends Partial<EffectiveModelSelectionResul
 export class ProviderSettingsFacade {
   readonly #source: ProviderRegistryFacadeSource;
   readonly #mutations?: ProviderSettingsMutationTarget;
+  /**
+   * 外部能力目录，与 Registry 用同一份来源。
+   *
+   * 设置页预览（resolveModelConfig）必须和运行时给出同一个答案，否则用户会看到
+   * 「设置里显示支持图片、实际请求被本地校验拒绝」。所以这里不允许各自解析，
+   * 必须共用同一份目录。
+   */
+  readonly #externalModelCapabilities?: () => ExternalModelCapabilityLookup | null;
   readonly #providerMutationTails = new Map<ProviderId, Promise<unknown>>();
 
-  constructor(source: ProviderRegistryFacadeSource, mutations?: ProviderSettingsMutationTarget) {
+  constructor(
+    source: ProviderRegistryFacadeSource,
+    mutations?: ProviderSettingsMutationTarget,
+    externalModelCapabilities?: () => ExternalModelCapabilityLookup | null,
+  ) {
     this.#source = source;
     this.#mutations = mutations;
+    this.#externalModelCapabilities = externalModelCapabilities;
   }
 
   getView(): ProviderSettingsView {
@@ -239,20 +254,32 @@ export class ProviderSettingsFacade {
   resolveModelConfig(input: ResolveModelConfigInput): ModelConfigResolution {
     const snapshot = requireSnapshot(this.#source);
     const provider = requireEffectiveProvider(snapshot, input.providerId);
+    // 预览与运行时必须走同一条叠加链：内置规则 → 外部能力目录 → 个人规则。
+    // 少了中间这层，设置页会显示一份和实际请求判定不同的能力（例如预览说支持图片、
+    // 真正发请求却被本地媒体校验拒绝），这种不一致比直接报错更难排查。
+    const externalCapability = this.#externalModelCapabilities?.()?.lookup(input.modelId) ?? null;
+    const ruleInput = {
+      providerId: input.providerId,
+      templateId: provider.templateId,
+      modelId: input.modelId,
+      apiType: provider.config.api?.type,
+      baseUrl: provider.config.api?.baseUrl,
+    };
     if (!("personalConfig" in input)) {
       const modelRules = ModelConfigRules.composeEffective(
         snapshot.config.zcodeBuiltinModelRules,
         snapshot.config.personalModels,
       );
-      const config = modelRules.resolve({
-        providerId: input.providerId,
-        templateId: provider.templateId,
-        modelId: input.modelId,
-        apiType: provider.config.api?.type,
-        baseUrl: provider.config.api?.baseUrl,
-      });
+      const config = modelRules.resolveOver(
+        applyExternalModelCapability(
+          snapshot.config.zcodeBuiltinModelRules.resolve(ruleInput),
+          externalCapability,
+        ),
+        ruleInput,
+      );
       return Object.freeze({
-        inheritedConfig: config.toJSON(),
+        // 「恢复默认」的基线不叠加外部能力：它是用户回退的目标。
+        inheritedConfig: snapshot.config.zcodeBuiltinModelRules.resolve(ruleInput).toJSON(),
         effectiveConfig: config.toJSON(),
         issues: Object.freeze([
           ...config.validateComplete(["providers", input.providerId, "models", input.modelId]),
@@ -261,13 +288,7 @@ export class ProviderSettingsFacade {
     }
 
     const personalConfig = parseModelConfig(input.personalConfig);
-    const inheritedConfig = snapshot.config.zcodeBuiltinModelRules.resolve({
-      providerId: input.providerId,
-      templateId: provider.templateId,
-      modelId: input.modelId,
-      apiType: provider.config.api?.type,
-      baseUrl: provider.config.api?.baseUrl,
-    });
+    const inheritedConfig = snapshot.config.zcodeBuiltinModelRules.resolve(ruleInput);
     let personalRules = snapshot.config.personalModels;
     if (input.originalModelId !== input.modelId) {
       personalRules = personalRules.renameExactModel(
@@ -279,15 +300,15 @@ export class ProviderSettingsFacade {
     // 此入口预览智能配置草稿；固定模式不请求推荐，重新开启时不能沿用旧固定标记。
     personalRules = personalRules.setExact(input.providerId, input.modelId, personalConfig, true);
     const config = ModelConfigRules.composeEffective(
-      snapshot.config.zcodeBuiltinModelRules,
+      ModelConfigRules.empty(),
       personalRules,
-    ).resolve({
-      providerId: input.providerId,
-      templateId: provider.templateId,
-      modelId: input.modelId,
-      apiType: provider.config.api?.type,
-      baseUrl: provider.config.api?.baseUrl,
-    });
+    ).resolveOver(
+      applyExternalModelCapability(
+        snapshot.config.zcodeBuiltinModelRules.resolve(ruleInput),
+        externalCapability,
+      ),
+      ruleInput,
+    );
     return Object.freeze({
       inheritedConfig: inheritedConfig.toJSON(),
       effectiveConfig: config.toJSON(),

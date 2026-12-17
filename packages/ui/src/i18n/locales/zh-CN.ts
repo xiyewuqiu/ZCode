@@ -5067,6 +5067,11 @@ const zhCN: Record<string, string> = {
   "settings.modelProvider.fetchRemoteModels.loading": "正在拉取模型列表…",
   "settings.modelProvider.fetchRemoteModels.empty":
     "远程接口没有返回任何模型，请检查 Base URL 与 API Key。",
+  "settings.modelProvider.fetchRemoteModels.summary": "共 {total} 个 · 已配置 {configured} 个",
+  "settings.modelProvider.fetchRemoteModels.searchPlaceholder": "搜索模型",
+  "settings.modelProvider.fetchRemoteModels.noSearchMatch": "没有匹配的模型。",
+  "settings.modelProvider.fetchRemoteModels.supportsImage": "支持图片输入",
+  "settings.modelProvider.fetchRemoteModels.image": "图片",
   "settings.modelProvider.modelId": "模型 ID",
   "settings.modelProvider.modelDisplayName": "显示名称",
   "settings.modelProvider.modelApiFormat.anthropic": "Anthropic Messages",

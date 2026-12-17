@@ -96,11 +96,13 @@ export function applyProtocolProviderRegistry(
   options: Omit<ZCodeAppOptions, "providerRegistry">,
   providerRegistry: ZCodeAppOptions["providerRegistry"],
   configuredDefaultModelSelection?: ModelSelection,
+  externalModelCatalog?: ZCodeAppOptions["externalModelCatalog"],
 ): ZCodeAppOptions {
   return {
     ...options,
     providerRegistry,
     ...(configuredDefaultModelSelection ? { configuredDefaultModelSelection } : {}),
+    ...(externalModelCatalog ? { externalModelCatalog } : {}),
   };
 }
 
@@ -405,6 +407,7 @@ export async function runZCodeProtocolAgent(
             applyProtocolPresentationSurface(appOptions, presentationSurface),
             activeProviderRegistryRuntime.runtime.registryService,
             activeProviderRegistryRuntime.configuredDefaultModelSelection,
+            activeProviderRegistryRuntime.externalModelCatalog,
           ),
           // 只读同进程已应用快照；不为子任务另发 Host RPC，也不在 ModelFactory 偷换模型。
           resolveEffectiveModelSelection:

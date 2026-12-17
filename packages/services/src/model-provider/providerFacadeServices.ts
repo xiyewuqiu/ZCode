@@ -103,7 +103,14 @@ export type RemoteModelListingResult =
   | {
       readonly success: true;
       readonly endpoint: string;
-      readonly models: ReadonlyArray<{ modelId: string; displayName?: string }>;
+      readonly models: ReadonlyArray<{
+        modelId: string;
+        displayName?: string;
+        /** 上下文窗口（models.dev）；目录查不到时缺席，不猜数字。 */
+        contextWindow?: number;
+        /** 图片输入支持（models.dev）；缺席表示未知，false 才是「明确不支持」。 */
+        supportsImage?: boolean;
+      }>;
     }
   | { readonly success: false; readonly error: { readonly message: string } };
 

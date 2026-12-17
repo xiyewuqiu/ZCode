@@ -5437,6 +5437,11 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.fetchRemoteModels.loading": "Fetching model list…",
   "settings.modelProvider.fetchRemoteModels.empty":
     "The remote endpoint returned no models. Check the Base URL and API key.",
+  "settings.modelProvider.fetchRemoteModels.summary": "{total} found · {configured} configured",
+  "settings.modelProvider.fetchRemoteModels.searchPlaceholder": "Search models",
+  "settings.modelProvider.fetchRemoteModels.noSearchMatch": "No models match your search.",
+  "settings.modelProvider.fetchRemoteModels.supportsImage": "Accepts image input",
+  "settings.modelProvider.fetchRemoteModels.image": "Image",
   "settings.modelProvider.modelId": "Model ID",
   "settings.modelProvider.modelDisplayName": "Display name",
   "settings.modelProvider.modelApiFormat.anthropic": "Anthropic messages",

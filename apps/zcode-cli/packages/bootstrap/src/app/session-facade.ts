@@ -1,5 +1,7 @@
 import { updateUiLocaleInFileConfig, type ConfigResult } from "@zcode/adapters/config";
 import { createNetworkProxyFetch } from "@zcode/adapters/network/proxy-fetch";
+import type { ExternalModelCatalogLoader } from "@zcode/provider-node";
+import { listRemoteModels } from "./remote-model-discovery.js";
 import {
   McpResourceSubscribeUnsupportedError,
   resolveMcpToolVisibility,
@@ -68,6 +70,7 @@ type SessionFacade = Pick<
   | "generateWorkspaceText"
   | "sampleModel"
   | "testModelConnectivity"
+  | "listRemoteModels"
   | "forkFromCheckpoint"
   | "getMode"
   | "getModel"
@@ -143,6 +146,13 @@ interface CreateSessionFacadeDeps {
   prepareResume(traceContext?: TraceContext): Promise<void>;
   projectID: ProjectId;
   providerRegistry: ProviderRegistryModelSource;
+  /**
+   * 外部模型能力目录（models.dev），可选。
+   *
+   * 远程模型列表本来只有 id 和展示名，用户在选择列表里只能靠猜。带上目录后
+   * 每个候选都能显示上下文窗口与图片支持。缺省时列表照常返回，只是没有能力列。
+   */
+  externalModelCatalog?: Pick<ExternalModelCatalogLoader, "peek">;
   resolveUiLocale(locale: UiLocale): SupportedLocale;
   runtime: AgentRuntime;
   sessionId: SessionId;
@@ -629,7 +639,24 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
         fetch: networkFetch,
         ...(options?.abortSignal ? { signal: options.abortSignal } : {}),
       });
-      return listing;
+      // 能力事实来自 models.dev：上游 /v1/models 只给 id，没有上下文窗口和模态。
+      // 目录不可用时保持缺席（不是 false），让 UI 区分「未知」与「明确不支持」。
+      const catalog = deps.externalModelCatalog?.peek() ?? null;
+      if (!catalog) return listing;
+      return {
+        ...listing,
+        models: listing.models.map((model) => {
+          const capability = catalog.lookup(model.modelId);
+          if (!capability) return model;
+          return {
+            ...model,
+            ...(capability.contextWindow !== undefined && capability.contextWindow > 0
+              ? { contextWindow: capability.contextWindow }
+              : {}),
+            supportsImage: capability.supportsImage,
+          };
+        }),
+      };
     },
     setMode: async (mode: CollaborationMode) => {
       const previousMode = deps.runtime.getMode();

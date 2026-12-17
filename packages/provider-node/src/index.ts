@@ -11,4 +11,5 @@ export * from "./provider-config-file-codec.js";
 export * from "./provider-config-runtime.js";
 export * from "./provider-registry-runtime.js";
 export * from "./model-selection-facade.js";
+export * from "./external-model-catalog.js";
 export * from "./runtime-paths.js";

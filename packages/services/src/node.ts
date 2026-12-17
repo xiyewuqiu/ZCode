@@ -66,6 +66,7 @@ import { join } from "node:path";
 import {
   createNodeProviderRuntimePathEnv,
   materializeZCodeBuiltinProviderConfig,
+  ExternalModelCatalogLoader,
   NodeModelSelectionConfigRepository,
   PERSONAL_PROVIDER_CONFIG_FILE_NAME,
 } from "@zcode/provider-node";
@@ -1374,8 +1375,13 @@ export function createLocalServices(options: {
   // 远程模型发现与连通性测试共用同一个 Agent 服务句柄：两者都需要明文凭据，
   // 也都必须落到目标 Environment 的真实网络出口。
   let providerRemoteModelsAgentService: Pick<IZCodeAgentService, "listRemoteModels"> | undefined;
+  // 能力事实来自 models.dev。这里与 CLI 侧共用同一个抓取器：7MB 目录只抓一次，
+  // TTL 缓存，失败保留旧值。Registry 与设置页预览读的是同一份目录，
+  // 避免「设置里说支持图片、实际请求被本地校验拒绝」。
+  const externalModelCatalog = new ExternalModelCatalogLoader();
   const providerRuntime = createProviderRuntimeFromConfigRuntime({
     configRuntime: providerConfigRuntime,
+    externalModelCapabilities: () => externalModelCatalog.peek(),
     modelSelectionConfiguredDefaultSource,
     disposeModelSelectionConfiguredDefaultSource: () =>
       modelSelectionConfiguredDefaultSource.dispose(),
@@ -2260,6 +2266,16 @@ export function createLocalServices(options: {
         configRevision: snapshot.sourceRevisions.config,
         providerCount: snapshot.registry.providers.length,
       });
+      // 目录预热：后台抓取，不阻塞启动。到达后补一次 Registry 刷新，
+      // 把能力事实从「本地兜底」切到「外部权威」。失败时本地规则继续兜底。
+      void externalModelCatalog
+        .get()
+        .then((catalog) =>
+          catalog ? providerRuntime.registryService.refresh("external-model-catalog") : undefined,
+        )
+        .catch((error: unknown) => {
+          log.debug(undefined, "外部模型能力目录预热失败，继续使用本地规则", { error });
+        });
     },
     (error: unknown) => {
       log.error("Provider 配置事实初始化失败", error);

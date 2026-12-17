@@ -385,7 +385,19 @@ export class ModelConfigRules {
   }
 
   resolve(input: ModelConfigRuleResolutionInput): ModelConfig {
-    let result = ModelConfig.empty();
+    return this.resolveOver(ModelConfig.empty(), input);
+  }
+
+  /**
+   * 在给定基线上继续叠加本规则集合。
+   *
+   * 语义与 `resolve` 完全一致，只是起点不是空配置。存在这个入口的唯一原因是
+   * 外部能力目录（models.dev）需要插在「内置规则」与「用户个人规则」之间：
+   * 内置规则只说明连接语义，能力事实来自外部目录，而用户显式配置必须最后落地。
+   * 若用一次 `resolve` 再从外面整体覆盖，会连用户配置一起推翻。
+   */
+  resolveOver(base: ModelConfig, input: ModelConfigRuleResolutionInput): ModelConfig {
+    let result = base;
     const baseUrl = input.baseUrl == null ? undefined : normalizeBaseURLForRuleMatch(input.baseUrl);
     for (const rule of this.#rules) {
       if (isExactModelRule(rule)) {

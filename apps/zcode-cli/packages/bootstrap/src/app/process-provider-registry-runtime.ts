@@ -17,6 +17,7 @@ import {
   resolveNodeProviderRuntimePaths,
   downloadZCodeBuiltinRelease,
   resolveZCodeBuiltinClientPlatform,
+  ExternalModelCatalogLoader,
   ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE_ENV,
   type ZCodeBuiltinRefreshEvent,
 } from "@zcode/provider-node";
@@ -52,6 +53,7 @@ export async function startProcessProviderRegistryRuntime(
   }
 
   const accountSource = new MutableAccountProviderConfigSource();
+  const externalModelCatalog = new ExternalModelCatalogLoader();
   const credentialStore = options.standalone
     ? (options.standalone.credentialStore ?? createSharedZCodeCredentialStore({ env: { ...env } }))
     : undefined;
@@ -61,6 +63,10 @@ export async function startProcessProviderRegistryRuntime(
     : undefined;
   const runtime = new NodeProviderRegistryRuntime({
     ...paths,
+    // 能力事实来自 models.dev，本地只保留连接语义与在售名单。
+    // 传 peek 而不是 await：Registry 首次解析绝不等待 7MB 网络请求，
+    // 目录到达后再补一次刷新（见下方 warmExternalModelCatalog）。
+    externalModelCapabilities: () => externalModelCatalog.peek(),
     ...(bundledFile
       ? {
           zcodeBuiltinFilePath: bundledFile,
@@ -151,6 +157,17 @@ export async function startProcessProviderRegistryRuntime(
   });
   try {
     await runtime.start();
+    // 目录预热：后台抓取，不阻塞启动。到达后补一次 Registry 刷新，
+    // 让能力事实从「本地兜底」切到「外部权威」。
+    // 失败时什么也不做——本地规则继续兜底，模型能力不会因此清空。
+    void externalModelCatalog
+      .get()
+      .then((catalog) =>
+        catalog ? runtime.registryService.refresh("external-model-catalog") : undefined,
+      )
+      .catch(() => {
+        /* 目录预热失败不影响启动；本地规则继续兜底。 */
+      });
     const snapshot = runtime.registryService.getSnapshot()!;
     const modelSelectionConfigRepository = new NodeModelSelectionConfigRepository({
       personalRepository: runtime.personalRepository,
@@ -185,6 +202,9 @@ export async function startProcessProviderRegistryRuntime(
         snapshot,
         modelSelectionConfigRepository,
         configuredDefaultModelSelection,
+        // 远程模型列表要带上能力事实（上下文窗口、是否支持图片），
+        // 与 Registry 共用同一份目录，避免两处给出不同答案。
+        externalModelCatalog,
       });
     } catch (error) {
       disposeCredentialSubscription?.();

@@ -7,6 +7,7 @@ import {
   ProviderSettingsFacade,
   createFailClosedAccountProviderConfigSnapshot,
   type AccountProviderConfigSnapshot,
+  type ExternalModelCapabilityLookup,
   type ProviderConfigSnapshot,
   type ProviderSettingsMutationTarget,
   type ProviderSource,
@@ -32,6 +33,8 @@ const log = createServiceLogger("provider-runtime");
 export interface ProviderRuntimeOptions extends ProviderConfigRuntimeOptions {
   readonly accountSource?: RefreshableProviderSource<AccountProviderConfigSnapshot>;
   readonly testConnectivity?: ProviderSettingsConnectivityTester;
+  /** 外部模型能力目录（models.dev）取值函数；缺省时全部按本地规则解析。 */
+  readonly externalModelCapabilities?: () => ExternalModelCapabilityLookup | null;
 }
 
 export interface ProviderRuntimeDependencies {
@@ -43,6 +46,13 @@ export interface ProviderRuntimeDependencies {
   readonly discoverRemoteModels?: ProviderSettingsRemoteModelDiscoverer;
   readonly modelSelectionConfiguredDefaultSource?: ModelSelectionConfiguredDefaultSource;
   readonly disposeModelSelectionConfiguredDefaultSource?: () => void;
+  /**
+   * 外部模型能力目录（models.dev）的取值函数，可选。
+   *
+   * Registry 与设置页预览必须共用同一份：否则用户在设置里看到的能力和实际请求
+   * 判定会不一致。返回 null 时全链路按本地规则跑。
+   */
+  readonly externalModelCapabilities?: () => ExternalModelCapabilityLookup | null;
 }
 
 interface RefreshableProviderSource<TSnapshot> extends ProviderSource<TSnapshot> {
@@ -99,6 +109,9 @@ export class ProviderRuntime {
     this.registryService = new ProviderRegistryService({
       configSource: this.configService,
       accountSource,
+      ...(dependencies.externalModelCapabilities
+        ? { externalModelCapabilities: dependencies.externalModelCapabilities }
+        : {}),
     });
     const mutations = createSettingsMutationTarget(
       this.#configRuntime,
@@ -106,7 +119,11 @@ export class ProviderRuntime {
       accountSource,
     );
     const ensureReady = () => this.start();
-    const settingsFacade = new ProviderSettingsFacade(this.registryService, mutations);
+    const settingsFacade = new ProviderSettingsFacade(
+      this.registryService,
+      mutations,
+      dependencies.externalModelCapabilities,
+    );
     this.providerSettings = createProviderSettingsService(
       settingsFacade,
       ensureReady,
@@ -207,7 +224,8 @@ function createSettingsMutationTarget(
 }
 
 export function createProviderRuntime(options: ProviderRuntimeOptions): ProviderRuntime {
-  const { accountSource, testConnectivity, ...configRuntimeOptions } = options;
+  const { accountSource, testConnectivity, externalModelCapabilities, ...configRuntimeOptions } =
+    options;
   const configRuntime = createProviderConfigRuntime(configRuntimeOptions);
   const modelSelectionConfiguredDefaultSource = new NodeModelSelectionConfigRepository({
     personalRepository: configRuntime.personalRepository,
@@ -216,6 +234,7 @@ export function createProviderRuntime(options: ProviderRuntimeOptions): Provider
     configRuntime,
     accountSource,
     testConnectivity,
+    externalModelCapabilities,
     modelSelectionConfiguredDefaultSource,
     disposeModelSelectionConfiguredDefaultSource: () =>
       modelSelectionConfiguredDefaultSource.dispose(),

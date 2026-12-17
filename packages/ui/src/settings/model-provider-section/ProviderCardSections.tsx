@@ -426,6 +426,15 @@ interface RemoteModelCandidate {
   displayName?: string;
   /** 该模型已在本地配置中，不再重复添加，列表里作为「已配置」展示。 */
   alreadyConfigured: boolean;
+  /**
+   * 该模型的上下文窗口（来自 models.dev 能力目录，未知时缺席）。
+   *
+   * 为什么放进候选列表：用户在这一屏的核心决策是「这几个模型该加哪个」，
+   * 而上下文窗口是最主要的判据。不给任何信号，等于让人靠模型名字猜。
+   */
+  contextWindow?: number;
+  /** 是否支持图片输入；未知时缺席（不是 false）。 */
+  supportsImage?: boolean;
 }
 
 /** 远程模型预览与勾选面板：只负责呈现与选择，写入由调用方的既有保存链路完成。 */
@@ -444,7 +453,7 @@ function RemoteModelPicker({
   candidates: readonly RemoteModelCandidate[];
   selected: ReadonlySet<string>;
   onToggle: (modelId: string) => void;
-  onToggleAll: () => void;
+  onToggleAll: (modelIds: readonly string[]) => void;
   onCancel: () => void;
   onConfirm: () => void;
   saving: boolean;
@@ -454,15 +463,34 @@ function RemoteModelPicker({
   const { intl } = useZCodeIntl();
   const selectable = candidates.filter((item) => !item.alreadyConfigured);
   const selectedCount = selectable.filter((item) => selected.has(item.modelId)).length;
-  const allSelected = selectable.length > 0 && selectedCount === selectable.length;
   const title = intl.formatMessage({ id: "settings.modelProvider.fetchRemoteModels.title" });
+
+  // 搜索是这一屏最要紧的可用性改造：openrouter 一次能返回 70+ 个模型，
+  // 只给一个 64px 高的滚动列表，用户只能靠肉眼扫。按 id 与显示名同时匹配，
+  // 因为用户记的往往是"哪个便宜的那个"这种显示名，不是规范 id。
+  const [query, setQuery] = useState("");
+  const normalizedQuery = query.trim().toLowerCase();
+  const visibleCandidates = normalizedQuery
+    ? candidates.filter(
+        (item) =>
+          item.modelId.toLowerCase().includes(normalizedQuery) ||
+          (item.displayName?.toLowerCase().includes(normalizedQuery) ?? false),
+      )
+    : candidates;
+  // 「全选」只作用于当前筛选结果：用户搜索后点全选，意图显然是"就这些"。
+  const visibleSelectable = visibleCandidates.filter((item) => !item.alreadyConfigured);
+  const visibleSelectedCount = visibleSelectable.filter((item) =>
+    selected.has(item.modelId),
+  ).length;
+  const allVisibleSelected =
+    visibleSelectable.length > 0 && visibleSelectedCount === visibleSelectable.length;
 
   return (
     <div
       className="mb-3 overflow-hidden rounded-lg border border-input-border bg-input"
       data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_PANEL}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-input-border px-3 py-2">
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-input-border px-3 py-2">
         {/* min-w-0 + flex-1 保证 endpoint 真的能截断，而不是把操作按钮挤出面板。 */}
         <div className="min-w-0 flex-1">
           <p className="flex items-center gap-1.5 text-ui-base text-foreground">
@@ -474,6 +502,13 @@ function RemoteModelPicker({
                 aria-hidden="true"
               />
             ) : null}
+            {/* 总数与已配置数直接摊在标题里：用户不用滚动就知道"这次能加几个"。 */}
+            <span className="text-ui-sm font-normal text-foreground-subtle">
+              {intl.formatMessage(
+                { id: "settings.modelProvider.fetchRemoteModels.summary" },
+                { total: candidates.length, configured: candidates.length - selectable.length },
+              )}
+            </span>
           </p>
           {/* endpoint 是技术路径，按 DESIGN.md 用等宽字体；截断时靠 title 提供完整值。 */}
           <p className="truncate font-mono text-ui-sm text-foreground-subtle" title={endpoint}>
@@ -488,11 +523,11 @@ function RemoteModelPicker({
               type="button"
               variant="ghost"
               size="sm"
-              onClick={onToggleAll}
+              onClick={() => onToggleAll(visibleSelectable.map((item) => item.modelId))}
               disabled={saving || loading}
             >
               {intl.formatMessage({
-                id: allSelected
+                id: allVisibleSelected
                   ? "settings.modelProvider.fetchRemoteModels.clearAll"
                   : "settings.modelProvider.fetchRemoteModels.selectAll",
               })}
@@ -516,19 +551,38 @@ function RemoteModelPicker({
           </Button>
         </div>
       </div>
-      {candidates.length === 0 ? (
-        // 远程返回 0 个模型时过去整块面板不渲染，用户点完按钮看不到任何反馈。
+      {/* 只有候选足够多时搜索框才出现：一屏能看全的列表加个搜索框只是噪声。 */}
+      {candidates.length > 8 ? (
+        <div className="border-b border-input-border px-3 py-1.5">
+          <Input
+            type="search"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            placeholder={intl.formatMessage({
+              id: "settings.modelProvider.fetchRemoteModels.searchPlaceholder",
+            })}
+            aria-label={intl.formatMessage({
+              id: "settings.modelProvider.fetchRemoteModels.searchPlaceholder",
+            })}
+            className="h-7 rounded-md text-ui-sm"
+          />
+        </div>
+      ) : null}
+      {visibleCandidates.length === 0 ? (
+        // 两种"空"含义完全不同，必须分开说：远程真没返回模型 vs 搜索没命中。
         <p className="flex items-center justify-center gap-2 px-3 py-6 text-center text-ui-sm text-foreground-subtle">
           {loading ? <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" /> : null}
           {intl.formatMessage({
             id: loading
               ? "settings.modelProvider.fetchRemoteModels.loading"
-              : "settings.modelProvider.fetchRemoteModels.empty",
+              : normalizedQuery
+                ? "settings.modelProvider.fetchRemoteModels.noSearchMatch"
+                : "settings.modelProvider.fetchRemoteModels.empty",
           })}
         </p>
       ) : (
-        <ul className="max-h-64 overflow-y-auto" aria-label={title}>
-          {candidates.map((candidate) => {
+        <ul className="max-h-72 overflow-y-auto" aria-label={title}>
+          {visibleCandidates.map((candidate) => {
             // 重新拉取期间旧列表整块不可操作，避免用户对着即将失效的数据继续勾选。
             const disabled = candidate.alreadyConfigured || saving || loading;
             return (
@@ -558,6 +612,23 @@ function RemoteModelPicker({
                 >
                   {candidate.modelId}
                 </span>
+                {/* 能力徽标：只在目录确实给出答案时显示，未知就什么都不画。
+                    凭空补一个「未知」标签只会让列表更吵。 */}
+                {candidate.supportsImage === true ? (
+                  <span
+                    className="inline-flex h-4 shrink-0 items-center rounded-sm bg-tag px-1 text-ui-xs text-foreground-subtle"
+                    title={intl.formatMessage({
+                      id: "settings.modelProvider.fetchRemoteModels.supportsImage",
+                    })}
+                  >
+                    {intl.formatMessage({ id: "settings.modelProvider.fetchRemoteModels.image" })}
+                  </span>
+                ) : null}
+                {candidate.contextWindow !== undefined ? (
+                  <span className="shrink-0 font-mono text-ui-xs text-foreground-subtle">
+                    {formatContextWindow(candidate.contextWindow)}
+                  </span>
+                ) : null}
                 {candidate.displayName ? (
                   <span
                     className="max-w-32 shrink-0 truncate text-ui-sm text-foreground-subtle"
@@ -581,6 +652,21 @@ function RemoteModelPicker({
       )}
     </div>
   );
+}
+
+/**
+ * 上下文窗口的人类可读形式。
+ *
+ * 200000 → "200K"、1048576 → "1M"、4000 → "4K"。
+ * 用 K/M 而不是精确数字：候选列表里要一眼比较大小，精确到个位只会挤占宽度。
+ */
+function formatContextWindow(tokens: number): string {
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000;
+    return `${Number.isInteger(millions) ? millions : millions.toFixed(1)}M`;
+  }
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+  return String(tokens);
 }
 
 function createEmptyModel(): ProviderSettingsFormModel {
@@ -753,6 +839,8 @@ export function ProviderModelsSection({
         modelId: entry.modelId,
         displayName: entry.displayName,
         alreadyConfigured: existing.has(entry.modelId),
+        ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
+        ...(entry.supportsImage !== undefined ? { supportsImage: entry.supportsImage } : {}),
       }));
       setRemoteEndpoint(result.endpoint);
       setRemoteCandidates(candidates);
@@ -777,13 +865,19 @@ export function ProviderModelsSection({
     });
   }, []);
 
-  const toggleAllRemoteCandidates = useCallback(() => {
+  // 全选只作用于调用方传入的范围（当前筛选结果）：用户搜索后点全选，
+  // 意图是「就这些」，不是「把没显示出来的也选中」。
+  const toggleAllRemoteCandidates = useCallback((modelIds: readonly string[]) => {
     setRemoteSelected((current) => {
-      const selectable = remoteCandidates.filter((item) => !item.alreadyConfigured);
-      const allSelected = selectable.every((item) => current.has(item.modelId));
-      return allSelected ? new Set() : new Set(selectable.map((item) => item.modelId));
+      const allSelected = modelIds.length > 0 && modelIds.every((modelId) => current.has(modelId));
+      if (allSelected) {
+        const next = new Set(current);
+        for (const modelId of modelIds) next.delete(modelId);
+        return next;
+      }
+      return new Set([...current, ...modelIds]);
     });
-  }, [remoteCandidates]);
+  }, []);
 
   const closeRemotePicker = useCallback(() => {
     setRemotePanelOpen(false);
