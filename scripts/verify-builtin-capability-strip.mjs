@@ -46,23 +46,34 @@ const REQUIRED_PROPERTY_KEYS = [
   "supportsMidConversationSystem",
 ];
 
-function collectModelIds(release) {
-  const ids = new Set();
-  for (const rule of release.config.providerConfigRules.templateRules ?? []) {
-    for (const id of rule.config?.builtinModelIds ?? []) ids.add(id);
-  }
-  for (const rule of release.config.providerConfigRules.providerRules ?? []) {
-    for (const id of rule.config?.builtinModelIds ?? []) ids.add(id);
-  }
-  return ids;
-}
-
 function collectDisabled(release) {
   const disabled = new Set();
   for (const rule of release.config.modelConfigRules.templateModelRules ?? []) {
     if (rule.config?.enabled === false) disabled.add(`${rule.templateId}|${rule.modelId}`);
   }
   return disabled;
+}
+
+/**
+ * 实际可选的模型 id 集合（去重）。
+ *
+ * 「在售」= 在名单里 且 没有被 enabled:false 关掉。名单里可能残留同时被关掉的
+ * 冗余条目（历史写法），它们不构成可选性，所以必须先排除。
+ */
+function collectEnabledModelIds(release) {
+  const disabled = collectDisabled(release);
+  const ids = new Set();
+  for (const rule of release.config.providerConfigRules.templateRules ?? []) {
+    for (const modelId of rule.config?.builtinModelIds ?? []) {
+      if (!disabled.has(`${rule.templateId}|${modelId}`)) ids.add(modelId);
+    }
+  }
+  for (const rule of release.config.providerConfigRules.providerRules ?? []) {
+    for (const modelId of rule.config?.builtinModelIds ?? []) {
+      if (!disabled.has(`${rule.providerId}|${modelId}`)) ids.add(modelId);
+    }
+  }
+  return ids;
 }
 
 async function loadCatalog() {
@@ -98,14 +109,24 @@ async function main() {
 
     console.log(`\n=== ${file}`);
 
-    // 判据 1：策展信息必须一模一样。
-    const headIds = [...collectModelIds(head)].sort();
-    const currentIds = [...collectModelIds(current)].sort();
-    if (JSON.stringify(headIds) !== JSON.stringify(currentIds)) {
-      console.error(`  ❌ 模型名单发生变化（${headIds.length} -> ${currentIds.length}）`);
+    // 判据 1：**在售模型集合**必须一模一样。
+    //
+    // 这里比较的是「实际可选」而非「名单条数」：名单里允许存在同时被 enabled:false
+    // 关掉的冗余条目（历史写法），压缩脚本会把它们删掉——那是纯减负，不影响可选性。
+    // 真正的不变量是「用户能选到哪些模型」，所以从两边各自算出可选集合再比。
+    const headSelectable = [...collectEnabledModelIds(head)].sort();
+    const currentSelectable = [...collectEnabledModelIds(current)].sort();
+    if (JSON.stringify(headSelectable) !== JSON.stringify(currentSelectable)) {
+      console.error(
+        `  ❌ 在售模型集合发生变化（${headSelectable.length} -> ${currentSelectable.length}）`,
+      );
+      const removed = headSelectable.filter((id) => !currentSelectable.includes(id));
+      const added = currentSelectable.filter((id) => !headSelectable.includes(id));
+      if (removed.length) console.error(`       消失: ${removed.join(", ")}`);
+      if (added.length) console.error(`       新增: ${added.join(", ")}`);
       failures += 1;
     } else {
-      console.log(`  ✅ 模型名单未变：${headIds.length} 个`);
+      console.log(`  ✅ 在售模型集合未变：${headSelectable.length} 个`);
     }
 
     const headDisabled = [...collectDisabled(head)].sort();
@@ -114,7 +135,7 @@ async function main() {
       console.error(`  ❌ 下架集合发生变化（${headDisabled.length} -> ${currentDisabled.length}）`);
       failures += 1;
     } else {
-      console.log(`  ✅ 下架集合未变：${headDisabled.length} 个`);
+      console.log(`  ✅ 下架集合未变：${currentDisabled.length} 个`);
     }
 
     // 判据 2：每个启用中的模型都要能从目录查到能力。

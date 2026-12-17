@@ -20,7 +20,7 @@ function toTarPosixPath(pathValue) {
   return pathValue.replaceAll("\\", "/");
 }
 
-function resolveTarArchiveArg(archivePath, cwd) {
+export function resolveTarArchiveArg(archivePath, cwd) {
   if (process.platform === "win32") {
     try {
       const relativeArchivePath = relative(cwd, archivePath);
@@ -28,11 +28,24 @@ function resolveTarArchiveArg(archivePath, cwd) {
         return toTarPosixPath(relativeArchivePath);
       }
     } catch {
-      // 跨盘符时 relative 会抛错，退回正斜杠绝对路径（bsdtar 可用）。
+      // 跨盘符时 relative 会抛错。下面退回绝对路径 + --force-local，
+      // 不能只依赖「bsdtar 可用」——Git Bash 的 GNU tar 1.35 同样会把
+      // `D:/...` 的盘符冒号当成远程主机名，报 "Cannot connect to D"。
     }
   }
 
   return toTarPosixPath(archivePath);
+}
+
+/**
+ * 是否需要给 tar 加 `--force-local`。
+ *
+ * 只在 Windows 且归档路径是带盘符的绝对路径时需要：GNU tar 把 `X:` 前缀解释为
+ * 远程主机（rsh 语义），跨盘符解包（仓库在 D:、临时目录在 C:）必失败。
+ * Linux/macOS 与 Windows 上的 bsdtar 不认这个参数，所以不能无条件加。
+ */
+export function needsForceLocal(archiveArg) {
+  return process.platform === "win32" && /^[A-Za-z]:\//u.test(archiveArg);
 }
 
 export function extractPrebuiltArchive({ archivePath, archiveExt, extractDir, cwd }) {
@@ -58,9 +71,16 @@ export function extractPrebuiltArchive({ archivePath, archiveExt, extractDir, cw
   }
 
   const tarCwd = cwd ?? process.cwd();
+  const archiveArg = resolveTarArchiveArg(archivePath, tarCwd);
   runCommand(
     "tar",
-    ["-xzf", resolveTarArchiveArg(archivePath, tarCwd), "-C", toTarPosixPath(extractDir)],
+    [
+      "-xzf",
+      archiveArg,
+      ...(needsForceLocal(archiveArg) ? ["--force-local"] : []),
+      "-C",
+      toTarPosixPath(extractDir),
+    ],
     { cwd: tarCwd },
   );
 }

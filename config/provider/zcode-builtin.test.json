@@ -49,29 +49,7 @@
               "GLM-5.4",
               "GLM-5.3",
               "GLM-5.3-Flash",
-              "glm-5.3-flashx",
-              "GLM-5V-Turbo",
-              "GLM-5.1",
-              "GLM-5.1-Highspeed",
-              "GLM-5",
-              "GLM-5-Turbo",
-              "GLM-4.7",
-              "GLM-4.7-FlashX",
-              "GLM-4.7-Flash",
-              "GLM-4.6",
-              "GLM-4.5-Air",
-              "GLM-4.5",
-              "GLM-4.6V",
-              "GLM-4.6V-Flash",
-              "GLM-4.6V-FlashX",
-              "GLM-4.1V-Thinking-FlashX",
-              "GLM-4.1V-Thinking-Flash",
-              "GLM-4-FlashX-250414",
-              "GLM-4-Flash-250414",
-              "GLM-4V-Flash",
-              "codegeex-4",
-              "charglm-4",
-              "emohaa"
+              "glm-5.3-flashx"
             ],
             "logo": {
               "type": "builtin",
@@ -123,29 +101,7 @@
             "builtinModelIds": [
               "GLM-5.4",
               "GLM-5.3",
-              "GLM-5.3-Flash",
-              "GLM-5V-Turbo",
-              "GLM-5.1",
-              "GLM-5.1-Highspeed",
-              "GLM-5",
-              "GLM-5-Turbo",
-              "GLM-4.7",
-              "GLM-4.7-FlashX",
-              "GLM-4.7-Flash",
-              "GLM-4.6",
-              "GLM-4.5-Air",
-              "GLM-4.5",
-              "GLM-4.6V",
-              "GLM-4.6V-Flash",
-              "GLM-4.6V-FlashX",
-              "GLM-4.1V-Thinking-FlashX",
-              "GLM-4.1V-Thinking-Flash",
-              "GLM-4-FlashX-250414",
-              "GLM-4-Flash-250414",
-              "GLM-4V-Flash",
-              "codegeex-4",
-              "charglm-4",
-              "emohaa"
+              "GLM-5.3-Flash"
             ],
             "logo": {
               "type": "builtin",
@@ -173,10 +129,7 @@
               "kimi-k3.1-pro-highspeed",
               "kimi-k3",
               "kimi-k2.7-code",
-              "kimi-k2.6",
-              "kimi-k2.7-code-highspeed",
-              "k3",
-              "k3-256k"
+              "kimi-k2.6"
             ],
             "logo": {
               "type": "builtin",
@@ -259,12 +212,7 @@
             },
             "builtinModelIds": [
               "MiniMax-M4",
-              "MiniMax-M3.1-Flash",
-              "MiniMax-M3",
-              "MiniMax-M2.7",
-              "MiniMax-M2.7-highspeed",
-              "MiniMax-M2.5",
-              "MiniMax-M2.5-highspeed"
+              "MiniMax-M3.1-Flash"
             ],
             "logo": {
               "type": "builtin",
@@ -289,8 +237,7 @@
             },
             "builtinModelIds": [
               "MiniMax-M4",
-              "MiniMax-M3.1-Flash",
-              "MiniMax-M3.1-Flash-Preview"
+              "MiniMax-M3.1-Flash"
             ],
             "logo": {
               "type": "builtin",
@@ -340,18 +287,7 @@
             },
             "builtinModelIds": [
               "qwen3.8-max",
-              "qwen3.8-flash",
-              "qwen3.7-max",
-              "qwen3.7-plus",
-              "qwen3.7-flash",
-              "qwen3.6-plus",
-              "qwen3.6-flash",
-              "qwen3.5-plus",
-              "qwen3.5-flash",
-              "qwen3-max",
-              "qwen-plus",
-              "qwen-flash",
-              "qwen3-vl-plus"
+              "qwen3.8-flash"
             ],
             "logo": {
               "type": "builtin",
@@ -376,19 +312,7 @@
             },
             "builtinModelIds": [
               "qwen3.8-max",
-              "qwen3.8-flash",
-              "qwen3.8-omni-flash",
-              "qwen3.7-max",
-              "qwen3.7-plus",
-              "qwen3.7-flash",
-              "qwen3.6-plus",
-              "qwen3.6-flash",
-              "qwen3.5-plus",
-              "qwen3.5-flash",
-              "qwen3-max",
-              "qwen-plus",
-              "qwen-flash",
-              "qwen3-vl-plus"
+              "qwen3.8-flash"
             ],
             "logo": {
               "type": "builtin",
@@ -462,9 +386,7 @@
             },
             "builtinModelIds": [
               "mimo-v2.6-pro",
-              "mimo-v2.6-flash",
-              "mimo-v2.5-pro",
-              "mimo-v2.5"
+              "mimo-v2.6-flash"
             ],
             "logo": {
               "type": "builtin",
@@ -719,15 +641,7 @@
               "gpt-5.6-terra",
               "gpt-6.1-sol",
               "gpt-6.1-terra",
-              "gpt-6-luna",
-              "gpt-5.6-sol",
-              "gpt-5.6-luna",
-              "gpt-5.6",
-              "gpt-5.4",
-              "gpt-5.4-pro",
-              "gpt-5.4-mini",
-              "gpt-5.4-nano",
-              "gpt-5.3-codex"
+              "gpt-6-luna"
             ],
             "logo": {
               "type": "builtin",
@@ -754,11 +668,7 @@
               "claude-fable-5-1",
               "claude-opus-5-5",
               "claude-sonnet-5-5",
-              "claude-haiku-5-5",
-              "claude-fable-5",
-              "claude-opus-5",
-              "claude-sonnet-5",
-              "claude-haiku-4-5-20251001"
+              "claude-haiku-5-5"
             ],
             "logo": {
               "type": "builtin",
@@ -783,9 +693,7 @@
             },
             "builtinModelIds": [
               "grok-build-0.1",
-              "grok-4.7",
-              "grok-4.6",
-              "grok-4.3"
+              "grok-4.7"
             ],
             "logo": {
               "type": "builtin",
@@ -871,7 +779,6 @@
               "moonshotai/kimi-k3",
               "z-ai/glm-5.3",
               "qwen/qwen3.8-max",
-              "minimax/minimax-m3",
               "openai/gpt-6.1-sol",
               "openai/gpt-6-luna",
               "anthropic/claude-opus-5.5",
@@ -881,58 +788,6 @@
               "z-ai/glm-5.3-flashx",
               "xiaomi/mimo-v2.6-pro",
               "xiaomi/mimo-v2.6-flash",
-              "openai/gpt-5.6-sol",
-              "anthropic/claude-opus-5",
-              "xiaomi/mimo-v2.5-pro",
-              "x-ai/grok-4.6",
-              "deepseek/deepseek-v4.1-flash",
-              "qwen/qwen3.8-max-0902",
-              "openai/gpt-5.6-terra",
-              "openai/gpt-5.6-luna",
-              "openai/gpt-5.6",
-              "openai/gpt-5.4",
-              "openai/gpt-5.4-pro",
-              "openai/gpt-5.4-mini",
-              "openai/gpt-5.4-nano",
-              "openai/gpt-5.3-codex",
-              "anthropic/claude-sonnet-5",
-              "anthropic/claude-haiku-4.5",
-              "anthropic/claude-opus-4.8",
-              "anthropic/claude-opus-4.7",
-              "anthropic/claude-opus-4.6",
-              "anthropic/claude-opus-4.5",
-              "anthropic/claude-sonnet-4.6",
-              "anthropic/claude-sonnet-4.5",
-              "deepseek/deepseek-v4-flash",
-              "moonshotai/kimi-k2.7-code",
-              "moonshotai/kimi-k2.6",
-              "moonshotai/kimi-k2.5",
-              "z-ai/glm-5.3-flash",
-              "z-ai/glm-5.2",
-              "z-ai/glm-5.1",
-              "z-ai/glm-5v-turbo",
-              "z-ai/glm-5",
-              "z-ai/glm-5-turbo",
-              "z-ai/glm-4.7",
-              "z-ai/glm-4.7-flash",
-              "z-ai/glm-4.6",
-              "z-ai/glm-4.6v",
-              "z-ai/glm-4.5-air",
-              "z-ai/glm-4.5",
-              "qwen/qwen3.8-flash",
-              "qwen/qwen3.7-max",
-              "qwen/qwen3.7-plus",
-              "qwen/qwen3.7-flash",
-              "qwen/qwen3.6-plus",
-              "qwen/qwen3.6-flash",
-              "qwen/qwen3.5-plus-20260420",
-              "qwen/qwen3-vl-plus",
-              "qwen/qwen3-vl-flash",
-              "minimax/minimax-m2.7",
-              "minimax/minimax-m2.5",
-              "xiaomi/mimo-v2.5",
-              "x-ai/grok-build-0.1",
-              "x-ai/grok-4.3",
               "google/gemini-4-carbon",
               "google/gemini-4-neon",
               "google/gemini-4-hydrogen",
@@ -961,9 +816,7 @@
             },
             "builtinModelIds": [
               "gpt-6-luna",
-              "grok-4.7",
-              "gpt-5.6-luna",
-              "grok-4.6"
+              "grok-4.7"
             ],
             "logo": {
               "type": "builtin",
@@ -989,15 +842,9 @@
             "builtinModelIds": [
               "minimax-m4",
               "minimax-m3.1-flash",
-              "minimax-m3",
               "qwen3.8-max",
               "qwen3.8-flash",
-              "claude-haiku-5-5",
-              "minimax-m2.7",
-              "minimax-m2.5",
-              "qwen3.7-max",
-              "qwen3.7-plus",
-              "qwen3.6-plus"
+              "claude-haiku-5-5"
             ],
             "logo": {
               "type": "builtin",
@@ -1021,7 +868,6 @@
               "baseUrl": "https://opencode.ai/zen/go/v1"
             },
             "builtinModelIds": [
-              "minimax-m3.1-flash",
               "kimi-k3.1-pro",
               "glm-5.3-flash",
               "glm-5.3",
@@ -1030,16 +876,7 @@
               "deepseek-v4.1-flash",
               "deepseek-v4-pro",
               "mimo-v2.6-pro",
-              "mimo-v2.6-flash",
-              "mimo-v2.5",
-              "mimo-v2.5-pro",
-              "glm-5.2",
-              "glm-5.1",
-              "kimi-k2.6",
-              "deepseek-v4-flash",
-              "deepseek-v4-flash-vision-exp",
-              "hy4-preview",
-              "hy3"
+              "mimo-v2.6-flash"
             ],
             "logo": {
               "type": "builtin",
@@ -1090,20 +927,7 @@
               "gpt-6-astra",
               "gpt-6.1-sol",
               "gpt-6-luna",
-              "grok-4.7",
-              "gpt-5.6-sol",
-              "gpt-5.6-terra",
-              "gpt-5.6-luna",
-              "gpt-5.5",
-              "gpt-5.5-pro",
-              "gpt-5.4",
-              "gpt-5.4-pro",
-              "gpt-5.4-mini",
-              "gpt-5.4-nano",
-              "gpt-5.3-codex",
-              "gpt-5.3-codex-spark",
-              "gpt-5.2",
-              "gpt-5.1"
+              "grok-4.7"
             ],
             "logo": {
               "type": "builtin",
@@ -1133,18 +957,7 @@
               "qwen3.5-plus",
               "claude-opus-5-5",
               "claude-sonnet-5-5",
-              "claude-haiku-5-5",
-              "claude-fable-5",
-              "claude-opus-5",
-              "claude-sonnet-5",
-              "claude-haiku-4-5",
-              "claude-opus-4-8",
-              "claude-opus-4-7",
-              "claude-opus-4-6",
-              "claude-opus-4-5",
-              "claude-sonnet-4-6",
-              "claude-sonnet-4-5",
-              "qwen3.7-plus"
+              "claude-haiku-5-5"
             ],
             "logo": {
               "type": "builtin",
@@ -1178,11 +991,7 @@
               "ling-3.0-flash-fin-free",
               "nemotron-3-ultra-free",
               "muse-spark-1.2-contributor-free",
-              "mimo-v2.6-flash-free",
-              "minimax-m2.7",
-              "deepseek-v4-flash",
-              "glm-5.1",
-              "nemotron-3.5-lightning-free"
+              "mimo-v2.6-flash-free"
             ],
             "logo": {
               "type": "builtin",
