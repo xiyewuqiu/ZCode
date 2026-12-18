@@ -258,7 +258,22 @@ export class ContextSqliteStore {
   readonly dbPath: string;
   readonly db: DatabaseSync;
   private closed = false;
-
+  /**
+   * getStats 的计数缓存。
+   *
+   * 为什么必须缓存：设置页索引状态卡在索引进行中每 3 秒轮询一次 getStatus，
+   * 而 `COUNT(*) FROM edges` 在真实库（77MB / 3 个索引）上实测 26ms——
+   * SQLite 选了 `SCAN edges USING COVERING INDEX idx_edges_source_file`，
+   * 把整张覆盖索引扫一遍。DatabaseSync 是同步的，这 26ms 会直接按住事件循环，
+   * 在流式输出期间表现为周期性掉帧。8 条 COUNT 合计实测 45ms/次。
+   *
+   * 计数只有在数据变更后才可能变化，所以在事务提交处失效缓存即可：
+   * - runTransaction 覆盖 upsertFileInTransaction / 批量写入等主路径；
+   * - 单独调用的事务外写入（edges 系列、touchFileMtime）显式失效。
+   *
+   * 缓存本身不持久化：进程重启后第一次 getStats 会重算一次，这是正确代价。
+   */
+  private statsCache: ContextDbStats | null = null;
   private constructor(dbPath: string, db: DatabaseSync) {
     this.dbPath = dbPath;
     this.db = db;
@@ -429,6 +444,8 @@ export class ContextSqliteStore {
     try {
       const out = fn();
       this.db.exec("COMMIT;");
+      // 事务提交后计数可能已变，下一次 getStats 必须重算。
+      this.statsCache = null;
       return out;
     } catch (error) {
       try {
@@ -561,6 +578,9 @@ export class ContextSqliteStore {
       s.deleteFtsByRowid.run(rowid);
     }
     s.deleteFile.run(filePath);
+    // 级联删除会带走 chunks/symbols/vectors，计数缓存必须失效。
+    // （通常在事务内，runTransaction 也会失效一次，这里覆盖直调场景。）
+    this.statsCache = null;
   }
 
   clearAllEdgesInTransaction(): void {
@@ -601,6 +621,8 @@ export class ContextSqliteStore {
         );
       }
     }
+    // 事务外写入：计数缓存必须显式失效，否则 edgeCount 会停在旧值。
+    this.statsCache = null;
   }
 
   checkpointWal(mode: "PASSIVE" | "TRUNCATE" = "PASSIVE"): void {
@@ -747,42 +769,51 @@ export class ContextSqliteStore {
         truncated: false,
       };
     }
-    const fileCount = (this.db.prepare("SELECT COUNT(*) AS c FROM files").get() as { c: number }).c;
-    const symbolCount = (
-      this.db.prepare("SELECT COUNT(*) AS c FROM symbols").get() as { c: number }
-    ).c;
-    const chunkCount = (this.db.prepare("SELECT COUNT(*) AS c FROM chunks").get() as { c: number })
-      .c;
-    const edgeCount = (this.db.prepare("SELECT COUNT(*) AS c FROM edges").get() as { c: number }).c;
-    const vectorCount = (
-      this.db.prepare("SELECT COUNT(*) AS c FROM vectors").get() as { c: number }
-    ).c;
-    const fileSummaryCount = (
-      this.db.prepare("SELECT COUNT(*) AS c FROM file_summaries WHERE enriched = 1").get() as {
-        c: number;
-      }
-    ).c;
-    const fileVectorCount = (
-      this.db.prepare("SELECT COUNT(*) AS c FROM file_vectors").get() as { c: number }
-    ).c;
-    const cochangeEdgeCount = (
-      this.db.prepare("SELECT COUNT(*) AS c FROM cochange_edges").get() as { c: number }
-    ).c;
+    // 命中缓存直接返回：状态轮询每 3 秒一次，而重算一次要 45ms 同步阻塞。
+    // 只在没有任何写入发生时缓存才有意义——失效点见 statsCache 的注释。
+    const cached = this.statsCache;
+    if (cached && cached.goModulePath === this.getMeta("go_module_path") && cached.truncated === (this.getMeta("truncated") === "1")) {
+      return cached;
+    }
+    const counts = this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM files) AS file_count,
+           (SELECT COUNT(*) FROM symbols) AS symbol_count,
+           (SELECT COUNT(*) FROM chunks) AS chunk_count,
+           (SELECT COUNT(*) FROM edges) AS edge_count,
+           (SELECT COUNT(*) FROM vectors) AS vector_count,
+           (SELECT COUNT(*) FROM file_summaries WHERE enriched = 1) AS file_summary_count,
+           (SELECT COUNT(*) FROM file_vectors) AS file_vector_count,
+           (SELECT COUNT(*) FROM cochange_edges) AS cochange_edge_count`,
+      )
+      .get() as {
+      file_count: number;
+      symbol_count: number;
+      chunk_count: number;
+      edge_count: number;
+      vector_count: number;
+      file_summary_count: number;
+      file_vector_count: number;
+      cochange_edge_count: number;
+    };
     const lastStr = this.getMeta("last_indexed_at");
     const lastIndexedAt = lastStr ? Number(lastStr) : null;
-    return {
-      fileCount,
-      symbolCount,
-      chunkCount,
-      edgeCount,
-      vectorCount,
-      fileSummaryCount,
-      fileVectorCount,
-      cochangeEdgeCount,
+    const stats: ContextDbStats = {
+      fileCount: counts.file_count,
+      symbolCount: counts.symbol_count,
+      chunkCount: counts.chunk_count,
+      edgeCount: counts.edge_count,
+      vectorCount: counts.vector_count,
+      fileSummaryCount: counts.file_summary_count,
+      fileVectorCount: counts.file_vector_count,
+      cochangeEdgeCount: counts.cochange_edge_count,
       lastIndexedAt: lastIndexedAt && Number.isFinite(lastIndexedAt) ? lastIndexedAt : null,
       goModulePath: this.getMeta("go_module_path"),
       truncated: this.getMeta("truncated") === "1",
     };
+    this.statsCache = stats;
+    return stats;
   }
 
   close(): void {
