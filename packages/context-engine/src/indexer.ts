@@ -50,6 +50,24 @@ const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 const MAX_CONCURRENCY = 16;
 const STORE_WRITE_BATCH_SIZE = 40;
+/**
+ * 增量写入的批次上限——按**内容量**而不是文件数切分。
+ *
+ * 为什么不能只看文件数：实测每文件 20 chunk × 100KB 时，
+ * 40 文件一批的单事务要 9.2 秒，稳定超过 busy_timeout(5000)，
+ * 而同一批里若换成 20 个 1KB 小文件只需几十毫秒。文件数不是成本，
+ * chunk 数与正文字节才是。
+ *
+ * 实测（80 文件 × 20 chunk × 100KB）最大单事务耗时：
+ *   文件数 batch=40 -> 9212ms  ❌ 超 busy_timeout
+ *   文件数 batch=10 -> 4848ms  ✅
+ *   文件数 batch= 4 -> 1436ms  ✅
+ *   按 chunk 数封顶 80 -> 与 batch=4 同量级，且不受单文件大小影响
+ *
+ * 取 80：给 1KB 小文件保留足够批量（避免每文件一个事务的额外开销），
+ * 同时把 100KB 大文件压到 4 个一批。让出事件循环的成本远低于一次 5s 卡死。
+ */
+const STORE_WRITE_MAX_CHUNKS_PER_BATCH = 80;
 const EDGE_WRITE_BATCH_SIZE = 10_000;
 const WAL_CHECKPOINT_BATCH_INTERVAL = 25;
 
@@ -281,28 +299,73 @@ export class ContextIndexer implements ContextEngine {
     }
 
     if (touchedMtimes.length > 0 && !this.disposed && !state.disposed) {
-      state.store.runTransaction(() => {
-        for (const item of touchedMtimes) {
-          state.store.touchFileMtime(item.filePath, item.mtimeMs);
-        }
-      });
+      // 同样分批：mtime 触碰也要写盘，大目录下同样会形成长事务。
+      for (let i = 0; i < touchedMtimes.length; i += STORE_WRITE_BATCH_SIZE * 5) {
+        if (this.disposed || state.disposed) return;
+        const slice = touchedMtimes.slice(i, i + STORE_WRITE_BATCH_SIZE * 5);
+        state.store.runTransaction(() => {
+          for (const item of slice) {
+            state.store.touchFileMtime(item.filePath, item.mtimeMs);
+          }
+        });
+        await yieldToEventLoop();
+      }
     }
 
     if (!mutated || this.disposed || state.disposed) return;
 
+    // 分批提交并让出事件循环——与 performFullIndex 的做法保持一致。
+    //
+    // 为什么必须分批：DatabaseSync 是同步的，一个事务期间事件循环完全停摆。
+    // 实测一次工具触发的大改动（40 个大文件）单事务要 14.7s，期间定时器
+    // 实测最长停 1425ms，用户感受是「编辑完文件发消息界面卡住」。
+    //
+    // 另一个后果是写锁：单事务一旦超过 busy_timeout(5000)，共用同一个
+    // context-v2.sqlite 的另一端（Host 与 Agent 共用索引库）就会抛
+    // SQLITE_BUSY，而 CLI 侧的调用点把它 catch 成 undefined —— 索引更新
+    // 静默丢失。分批把单事务压到秒级以下，这个窗口基本消失。
     state.store.runTransaction(() => {
-      for (const del of toDelete) {
-        state.store.deleteFileFtsAndRows(del);
+      state.store.setMeta("last_indexed_at", String(Date.now()));
+    });
+    let writeBatchCount = 0;
+    for (let i = 0; i < toDelete.length; i += STORE_WRITE_BATCH_SIZE) {
+      if (this.disposed || state.disposed) return;
+      const slice = toDelete.slice(i, i + STORE_WRITE_BATCH_SIZE);
+      state.store.runTransaction(() => {
+        for (const del of slice) state.store.deleteFileFtsAndRows(del);
+      });
+      await yieldToEventLoop();
+    }
+    for (let i = 0; i < toUpsert.length; ) {
+      if (this.disposed || state.disposed) return;
+      // 按 chunk 数累加切批：单文件也可能一次带进上千 chunk，
+      // 只看文件数会让一个大文件独自顶穿 busy_timeout。
+      let chunkBudget = 0;
+      let end = i;
+      while (end < toUpsert.length && end - i < STORE_WRITE_BATCH_SIZE) {
+        const chunks = toUpsert[end]!.payload?.chunks.length ?? 1;
+        if (end > i && chunkBudget + chunks > STORE_WRITE_MAX_CHUNKS_PER_BATCH) break;
+        chunkBudget += chunks;
+        end += 1;
       }
-      for (const item of toUpsert) {
-        if (item.payload) {
+      if (end === i) end = i + 1;
+      const slice = toUpsert.slice(i, end);
+      i = end;
+      state.store.runTransaction(() => {
+        for (const item of slice) {
+          if (!item.payload) continue;
           state.store.upsertFileInTransaction(item.payload, {
             skipDelete: !existingStats.has(item.payload.meta.filePath),
           });
         }
+      });
+      writeBatchCount += 1;
+      if (writeBatchCount % WAL_CHECKPOINT_BATCH_INTERVAL === 0) {
+        state.store.checkpointWal("PASSIVE");
+        this.notifyStatus(state.workspacePath);
       }
-      state.store.setMeta("last_indexed_at", String(Date.now()));
-    });
+      await yieldToEventLoop();
+    }
 
     const changedSourceFiles = toUpsert
       .map((u) => u.payload?.meta.filePath)

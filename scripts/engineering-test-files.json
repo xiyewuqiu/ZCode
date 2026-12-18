@@ -169,6 +169,7 @@
   "scripts/test/context-index-path-match-parity.test.mjs",
   "scripts/test/context-index-stats-cache.test.mjs",
   "scripts/test/context-index-trigram-content-mode.test.mjs",
+  "scripts/test/context-index-write-batching.test.mjs",
   "scripts/test/context-indexer-ready-claim.test.mjs",
   "scripts/test/prebuilt-binary-extract-tar.test.mjs"
 ]
