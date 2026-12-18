@@ -449,6 +449,57 @@ export class ProviderConfigService implements ProviderSource<ProviderConfigSnaps
     return { added, skipped };
   }
 
+  /**
+   * 隐藏/恢复一个内置模型。
+   *
+   * 内置模型属于产品策展（用户改不了它的定义），但用户有权不看其中某几个——
+   * 套餐用不上、只想留一个便宜的、列表太长。之前这些模型「不能删除」，
+   * 用户只能忍着一屏用不到的东西。
+   *
+   * 实现方式是记入个人配置的 `disabledBuiltinModelIds`，而不是改内置定义：
+   * 排除意图属于用户，跟着个人配置走（恢复默认、换设备、重装都还在），
+   * 而内置定义保持产品语义不变。
+   *
+   * 非内置模型走的是删除成员的路径，这里明确拒绝，避免两个语义混用。
+   */
+  async setBuiltinModelHidden(
+    providerId: ProviderId,
+    modelId: ModelId,
+    hidden: boolean,
+    membership?: ProviderModelMembership,
+  ): Promise<ProviderConfigLayerSnapshot> {
+    const id = normalizeId("providerId", providerId);
+    const model = normalizeId("modelId", modelId);
+    if (typeof hidden !== "boolean") throw new Error("Model hidden 必须是 boolean");
+    const builtin = await this.#zcodeBuiltinSource.read();
+    return this.#updatePersonal((current) => {
+      assertMembershipCurrent(membership, id, current);
+      const inherited =
+        membership?.inheritedModelIds ??
+        resolveProviderBuiltinModelIds(builtin, current.providers, id);
+      if (!inherited.includes(model)) {
+        throw new Error(`不是内置 Model，不能隐藏: ${id}/${model}`);
+      }
+      const provider = writableProviderOverlay(builtin, current, id);
+      const currentDisabled = provider.disabledBuiltinModelIds ?? [];
+      const nextDisabled = hidden
+        ? [...new Set([...currentDisabled, model])]
+        : currentDisabled.filter((candidate) => candidate !== model);
+      // 无变化就不写盘：反复点同一个开关不该产生事务。
+      if (nextDisabled.length === currentDisabled.length && hidden === currentDisabled.includes(model)) {
+        return current;
+      }
+      return {
+        providers: current.providers.set(
+          id,
+          provider.withDisabledBuiltinModelIds(nextDisabled),
+        ),
+        models: current.models,
+        providerOrder: current.providerOrder,
+      };
+    });
+  }
+
   async renamePersonalModel(
     providerId: ProviderId,
     currentModelId: ModelId,

@@ -181,6 +181,8 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
   /** 目录尚未收录但在售的例外模型；名单本身由目录派生。 */
   readonly catalogModelExceptions?: ProviderConfigObject["catalogModelExceptions"];
   readonly personalModelIds?: ProviderConfigObject["personalModelIds"];
+  /** 用户主动移除的内置模型：只影响成员并集，不改内置定义。 */
+  readonly disabledBuiltinModelIds?: ProviderConfigObject["disabledBuiltinModelIds"];
   readonly modelOrder?: ProviderConfigObject["modelOrder"];
   readonly visibility?: ProviderConfigObject["visibility"];
 
@@ -194,6 +196,7 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
     this.catalogProviderId = input.catalogProviderId;
     this.catalogModelExceptions = freezeModelIds(input.catalogModelExceptions);
     this.personalModelIds = freezeModelIds(input.personalModelIds);
+    this.disabledBuiltinModelIds = freezeModelIds(input.disabledBuiltinModelIds);
     this.modelOrder = freezeModelIds(input.modelOrder);
     this.visibility = input.visibility;
     Object.freeze(this);
@@ -212,6 +215,10 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
         next.catalogModelExceptions,
       ),
       personalModelIds: this.overlayValue(this.personalModelIds, next.personalModelIds),
+      disabledBuiltinModelIds: this.overlayValue(
+        this.disabledBuiltinModelIds,
+        next.disabledBuiltinModelIds,
+      ),
       modelOrder: this.overlayValue(this.modelOrder, next.modelOrder),
       visibility: this.overlayValue(this.visibility, next.visibility),
     });
@@ -219,6 +226,11 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
 
   withBuiltinModelIds(builtinModelIds: readonly ModelId[]): ProviderConfig {
     return this.overlay(new ProviderConfig({ builtinModelIds }));
+  }
+
+  /** 记录用户主动隐藏的内置模型；只影响成员并集，不改内置定义。 */
+  withDisabledBuiltinModelIds(modelIds: readonly ModelId[]): ProviderConfig {
+    return this.overlay(new ProviderConfig({ disabledBuiltinModelIds: modelIds }));
   }
 
   withPersonalModelIds(modelIds: readonly ModelId[]): ProviderConfig {
@@ -238,6 +250,7 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       catalogProviderId: this.catalogProviderId,
       catalogModelExceptions: this.catalogModelExceptions,
       personalModelIds: this.personalModelIds,
+      disabledBuiltinModelIds: this.disabledBuiltinModelIds,
       modelOrder: this.modelOrder,
       visibility: this.visibility,
     });
@@ -272,6 +285,7 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       catalogProviderId: this.catalogProviderId,
       catalogModelExceptions: this.catalogModelExceptions,
       personalModelIds: this.personalModelIds,
+      disabledBuiltinModelIds: this.disabledBuiltinModelIds,
       modelOrder: this.modelOrder,
       visibility: this.visibility,
     });

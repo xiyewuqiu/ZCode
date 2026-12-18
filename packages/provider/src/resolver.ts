@@ -269,18 +269,20 @@ export class ProviderConfigResolver {
         });
       }
       issues.push(...providerIssues);
-      // 在售名单：目录派生为主，本地只保留目录查不到的例外。
+      // 成员只来自两处：本地策展的默认项 + 用户自己添加的。
       //
-      // 过去 `builtinModelIds` 是手抄的上游模型表——上游发新模型就得有人改 JSON，
-      // 改慢了用户就看不到。现在名单从 models.dev 派生：目录里该 provider 下的
-      // 对话模型即为在售集合；本地 JSON 只留 `catalogModelExceptions`，
-      // 用来表达「目录还没收录、但我们确认在售」的极少数模型。
-      //
-      // 目录不可用时 `resolveBuiltinModelIds` 会原样返回本地名单，
-      // 行为退回改造前，绝不让用户因为网络问题看不到任何模型。
-      const builtinModelIds = resolveBuiltinModelIds(config, externalCapabilities);
+      // 目录派生的是「可选项」，不是「已选项」——把两者混为一谈会让用户打开设置
+      // 就看到几十上百个从没选过的模型，而且删不掉（它们不在个人配置里）。
+      // 目录的用途是：给拉取面板提供候选、给模型提供能力事实。
+      const builtinModelIds = config.builtinModelIds ?? [];
       const personalModelIds = config.personalModelIds ?? [];
-      const builtinIdsInOrder = uniqueInOrder(builtinModelIds);
+      // 用户主动移除的内置模型：内置定义仍属产品策展，但用户有权不看它们。
+      // 排除只作用在成员并集上，不动内置配置本身——这样恢复默认、换设备、
+      // 重装都还能记住这份排除，因为它在个人配置里。
+      const disabledBuiltinIds = new Set(config.disabledBuiltinModelIds ?? []);
+      const builtinIdsInOrder = uniqueInOrder(builtinModelIds).filter(
+        (modelId) => !disabledBuiltinIds.has(modelId),
+      );
       const builtinIds = new Set(builtinIdsInOrder);
       const personalIdsInOrder = uniqueInOrder(personalModelIds).filter(
         (modelId) => !builtinIds.has(modelId),
@@ -401,41 +403,33 @@ function uniqueInOrder(modelIds: readonly ModelId[]): readonly ModelId[] {
 }
 
 /**
- * 计算某个供应商的在售模型名单。
+ * 计算某个供应商的**可选**模型名单（供拉取面板与自动补全使用）。
  *
- * 顺序：目录派生 → 合并本地例外 → 目录不可用时退回本地名单。
+ * 注意与「已选成员」的区别：成员只来自 `builtinModelIds` + `personalModelIds`，
+ * 用户不选就不该出现在配置里。这个函数产出的是「你可以选哪些」——
+ * 由目录派生为主，本地例外表补充目录还没收录的模型。
  *
- * 为什么以目录为主：`builtinModelIds` 曾经是手抄的上游模型表，上游发新模型
- * 就得有人改 JSON，改慢一步用户就看不到新模型。这件事 models.dev 做得更好——
- * 它由社区持续维护同一份事实。
- *
- * 本地仍然保留两样东西，因为它们不是「上游有哪些模型」：
- * - `catalogProviderId`：这个模板对应目录里的哪个 provider（产品身份，一行一个）；
- * - `catalogModelExceptions`：目录尚未收录、但确认在售的极少数模型。
- *
- * 关键约束：目录派生失败时**必须**返回本地名单而不是空数组。
- * 返回空数组会让用户在离线或目录改版时突然一个模型都看不到——
- * 那比名单稍微过时严重得多。
+ * 目录不可用时回退本地例外表：绝不返回空数组冒充答案，那会让用户在离线时
+ * 发现面板里一个模型都没有。
  */
-function resolveBuiltinModelIds(
+export function resolveSelectableModelIds(
   config: ProviderConfig,
   capabilities: ExternalModelCapabilityLookup | null,
 ): readonly ModelId[] {
-  const local = config.builtinModelIds ?? [];
-  if (!capabilities?.deriveModelIds) return local;
+  const exceptions = config.catalogModelExceptions ?? [];
+  if (!capabilities?.deriveModelIds) return exceptions;
 
   const catalogProviderId =
     config.catalogProviderId?.trim() ||
     (config.api?.baseUrl
       ? capabilities.resolveProviderIdForBaseUrl?.(config.api.baseUrl) ?? null
       : null);
-  if (!catalogProviderId) return local;
+  if (!catalogProviderId) return exceptions;
 
   const derived = capabilities.deriveModelIds(catalogProviderId);
   // deriveModelIds 返回 null 表示「无法确定」，不是「一个都没有」。
-  if (!derived) return local;
+  if (!derived) return exceptions;
 
-  const exceptions = config.catalogModelExceptions ?? [];
   const seen = new Set<ModelId>();
   const merged: ModelId[] = [];
   // 例外在前：它们是产品明确要保留的模型，不应该因为目录顺序而后移。

@@ -120,6 +120,17 @@ export const providerConfigDataSchema = z
      */
     catalogModelExceptions: modelIdsDataSchema,
     personalModelIds: modelIdsDataSchema,
+    /**
+     * 用户主动移除的内置模型。
+     *
+     * 内置成员来自产品策展，用户改不了配置本身；但他们有正当理由不想要其中某几个
+     * （套餐用不上、只想留一个便宜的）。之前这些模型是「不能删除」的，
+     * 用户只能忍着一个长列表。这里记录用户的排除意图，resolver 在成员并集里减掉。
+     *
+     * 只影响成员展示与选择，不改内置定义——所以恢复默认、切设备、
+     * 重装之后这个排除仍然有效，因为它在个人配置里。
+     */
+    disabledBuiltinModelIds: modelIdsDataSchema,
     modelOrder: modelIdsDataSchema,
     visibility: providerVisibilityDataSchema.nullable().optional(),
     proxyMode: providerProxyModeDataSchema.nullable().optional(),
