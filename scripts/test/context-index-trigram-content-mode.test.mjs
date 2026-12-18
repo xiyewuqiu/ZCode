@@ -161,3 +161,62 @@ describe("chunks_trigram 外部内容模式", () => {
     expect(external.bytes).toBeLessThan(copied.bytes * 0.85);
   });
 });
+
+/**
+ * 增量空间回收。
+ *
+ * 索引是「重建频率不低 + 删除频繁」的负载：文件改名、删除、chunk 重新切分都会
+ * 留下空闲页。实测一个真实工作区的库有 23.8% 碎片（766MB），而且此前代码里
+ * 没有任何 vacuum 机制——碎片只增不减。
+ *
+ * 用 `incremental_vacuum` 而不是 `VACUUM`：后者在 3GB 库上要几十秒并持排他写锁，
+ * 用户会明显卡住；前者可按页分批回收。代价是 auto_vacuum 必须在建表前设为
+ * INCREMENTAL，建库之后改不了（要整库 VACUUM）。
+ */
+describe("索引库的增量空间回收", () => {
+  test("auto_vacuum=INCREMENTAL 时 incremental_vacuum 能真正还空间", () => {
+    const db = new DatabaseSync(":memory:");
+    // 注意：:memory: 库的 auto_vacuum 也必须在建表前设置。
+    db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, data TEXT);");
+    const insert = db.prepare("INSERT INTO t(data) VALUES(?)");
+    db.exec("BEGIN");
+    for (let index = 0; index < 5000; index += 1) insert.run("x".repeat(2000));
+    db.exec("COMMIT");
+
+    const before = db.prepare("PRAGMA page_count").get().page_count;
+    db.exec("DELETE FROM t WHERE id <= 4000;");
+    const fragmented = db.prepare("PRAGMA freelist_count").get().freelist_count;
+    expect(fragmented, "删除后应产生空闲页").toBeGreaterThan(0);
+
+    db.exec("PRAGMA incremental_vacuum(100000);");
+    const after = db.prepare("PRAGMA page_count").get().page_count;
+    const remaining = db.prepare("PRAGMA freelist_count").get().freelist_count;
+
+    expect(remaining, "回收后不应残留空闲页").toBe(0);
+    expect(after, "库应实际变小").toBeLessThan(before);
+    db.close();
+  });
+
+  test("没有 auto_vacuum=INCREMENTAL 时 incremental_vacuum 是空操作", () => {
+    // 这条守的是「别指望对旧库直接回收」：auto_vacuum 默认 0，
+    // 此时 incremental_vacuum 什么都不做，必须先整库 VACUUM 才能切模式。
+    // 代码里的 reclaimFreePages 因此先读 PRAGMA auto_vacuum 再决定，避免白跑。
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, data TEXT);");
+    const insert = db.prepare("INSERT INTO t(data) VALUES(?)");
+    db.exec("BEGIN");
+    for (let index = 0; index < 2000; index += 1) insert.run("x".repeat(2000));
+    db.exec("COMMIT");
+    db.exec("DELETE FROM t WHERE id <= 1500;");
+    const fragmented = db.prepare("PRAGMA freelist_count").get().freelist_count;
+    const before = db.prepare("PRAGMA page_count").get().page_count;
+
+    db.exec("PRAGMA incremental_vacuum(100000);");
+    const after = db.prepare("PRAGMA page_count").get().page_count;
+
+    expect(fragmented).toBeGreaterThan(0);
+    expect(after, "auto_vacuum=0 时不应有任何变化").toBe(before);
+    db.close();
+  });
+});

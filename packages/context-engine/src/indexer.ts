@@ -571,6 +571,9 @@ export class ContextIndexer implements ContextEngine {
     state.backgroundResumed = true;
     ensureStructuralFileSummaries(state.store, () => this.disposed || state.disposed);
     state.store.checkpointWal("PASSIVE");
+    // 全量索引会删掉大量旧 chunk（文件改名、内容变化），是碎片产生的主要时刻。
+    // 在这里做一次有上限的增量回收，避免库随使用无限膨胀。
+    state.store.reclaimFreePages();
     this.notifyStatus(state.workspacePath);
     this.scheduleVectorIndexing(state);
   }

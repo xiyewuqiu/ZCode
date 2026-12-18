@@ -349,6 +349,12 @@ export class ContextSqliteStore {
         conn.exec("PRAGMA synchronous = NORMAL;");
         conn.exec("PRAGMA busy_timeout = 5000;");
         conn.exec("PRAGMA journal_size_limit = 67108864;");
+        // auto_vacuum 必须在建表之前设置，之后改需要整库 VACUUM。
+        // 实测一个真实工作区的索引库有 23.8% 碎片（766MB 空闲页），
+        // 而此前代码里没有任何 vacuum 机制——碎片会随增量索引无限累积。
+        // INCREMENTAL 让 reclaimFreePages 能增量回收，不必整库重写
+        // （3GB 库上整库 VACUUM 要几十秒且持有写锁）。
+        conn.exec("PRAGMA auto_vacuum = INCREMENTAL;");
       }
       conn.exec("PRAGMA temp_store = MEMORY;");
       conn.exec("PRAGMA foreign_keys = ON;");
@@ -601,6 +607,38 @@ export class ContextSqliteStore {
       this.db.exec(`PRAGMA wal_checkpoint(${mode});`);
     } catch {
       // 忽略 WAL 检查点竞争
+    }
+  }
+
+  /**
+   * 增量回收空闲页。
+   *
+   * 索引是「重建频率不低 + 删除频繁」的负载：文件改名、删除、chunk 重新切分
+   * 都会留下空闲页。实测一个真实工作区的库有 23.8% 碎片（766MB），
+   * 且此前完全没有回收机制，碎片只增不减。
+   *
+   * 用 `incremental_vacuum` 而不是 `VACUUM`：后者在 3GB 库上要几十秒并持有
+   * 排他写锁，用户会明显卡住；前者按页回收，可以分批做。
+   *
+   * @param maxPages 每次最多回收多少页（默认 2000 页 ≈ 8MB），
+   *                 刻意限制单次工作量，避免在索引路径上产生长事务。
+   */
+  reclaimFreePages(maxPages = 2000): void {
+    if (this.closed || this.dbPath === ":memory:") return;
+    try {
+      const mode = this.db.prepare("PRAGMA auto_vacuum").get() as
+        | { auto_vacuum?: number }
+        | undefined;
+      // 1 = FULL，2 = INCREMENTAL。库是旧版本建的（auto_vacuum=0）时这里是 0，
+      // 需要整库 VACUUM 才能切过去——那属于版本升级路径，不在每条索引路径上做。
+      if (mode?.auto_vacuum !== 2) return;
+      const free = this.db.prepare("PRAGMA freelist_count").get() as
+        | { freelist_count?: number }
+        | undefined;
+      if ((free?.freelist_count ?? 0) < maxPages) return;
+      this.db.exec(`PRAGMA incremental_vacuum(${Math.max(1, Math.floor(maxPages))});`);
+    } catch {
+      // 回收失败不影响索引正确性，下次全量索引还会再来一次。
     }
   }
 
