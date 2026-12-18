@@ -1,5 +1,8 @@
 import { describe, expect, test } from "vitest";
 import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 /**
  * chunks_trigram 的外部内容模式（FTS5 `content=`）契约。
@@ -160,6 +163,52 @@ describe("chunks_trigram 外部内容模式", () => {
     // 外部内容模式必须明显更小；给足余量避免不同 SQLite 版本实现差异导致误报。
     expect(external.bytes).toBeLessThan(copied.bytes * 0.85);
   });
+
+  /**
+   * 生产查询形状的回归。
+   *
+   * 上一轮改成外部内容模式后，sqliteQueries 里仍然写着
+   * `SELECT chunk_id FROM chunks_trigram WHERE chunks_trigram MATCH ?`。
+   * 外部内容模式下列名解析会落到基表 chunks，而 chunks 的主键叫 id 不叫 chunk_id，
+   * 于是每次查询都抛 `no such column: T.chunk_id`，再被 catch 静默吞成空数组——
+   * trigram 召回整条链路对所有新库完全失效，而上面那些 raw_text MATCH 用例全绿。
+   *
+   * 所以这条必须照抄生产查询形状：按 rowid 回连基表取 id。
+   */
+  test("按生产查询形状能取回 chunk id（回连基表，不能直取 chunk_id）", async () => {
+    // 直接调生产实现，而不是抄一份 SQL：只要有人把语句改错，这里必须红。
+    const { queryTrigramChunks } = await import(
+      "../../packages/context-engine/src/sqliteQueries.ts"
+    );
+    const db = createDb();
+    insertChunk(db, "c1", "/src/hash.ts", CHUNK_TEXT);
+    insertChunk(db, "c2", "/src/other.ts", "export const unrelated = 1;");
+
+    // 反面锚点：直取 chunk_id 在生产 schema 上必然失败，这正是当年的 bug。
+    expect(() =>
+      db
+        .prepare("SELECT chunk_id FROM chunks_trigram WHERE chunks_trigram MATCH ?")
+        .all("computeRollingHash"),
+    ).toThrow(/no such column/i);
+
+    // queryTrigramChunks 只读 store.db，用一个最小替身即可覆盖真实 SQL。
+    const store = { db };
+    expect(queryTrigramChunks(store, "computeRollingHash", 10)).toEqual(["c1"]);
+    expect(queryTrigramChunks(store, "unrelated", 10)).toEqual(["c2"]);
+    db.close();
+  });
+
+  test("外部内容模式下不存在重复的 content 影子表", () => {
+    // 默认内容模式会建 chunks_trigram_content 再存一份全文。
+    // 实测真实库里它占 278MB，是「同一份代码文本存三遍」的中间那一份。
+    const db = createDb();
+    insertChunk(db, "c1", "/src/hash.ts", CHUNK_TEXT);
+    const shadow = db
+      .prepare("SELECT name FROM sqlite_master WHERE name = 'chunks_trigram_content'")
+      .all();
+    expect(shadow).toEqual([]);
+    db.close();
+  });
 });
 
 /**
@@ -218,5 +267,41 @@ describe("索引库的增量空间回收", () => {
     expect(fragmented).toBeGreaterThan(0);
     expect(after, "auto_vacuum=0 时不应有任何变化").toBe(before);
     db.close();
+  });
+
+  /**
+   * pragma 顺序的回归（必须用真实文件库）。
+   *
+   * 生产代码里曾经先 `journal_mode = WAL` 再设 `auto_vacuum = INCREMENTAL`。
+   * 真实文件库上这个顺序会让 auto_vacuum 停留在 0（关闭），于是
+   * reclaimFreePages 每次都提前返回，碎片回收从未执行——真实库里 766MB
+   * 空闲页就是这么攒下来的。
+   *
+   * 关键：`:memory:` 库对两种顺序都读回 2，所以上面那些内存库用例
+   * 永远不会发现这个错。必须落盘测。
+   */
+  test("真实文件库上 auto_vacuum 必须先于 WAL 设置", () => {
+    const readMode = (order) => {
+      const dir = mkdtempSync(join(tmpdir(), "zcode-av-"));
+      const file = join(dir, "t.sqlite");
+      const db = new DatabaseSync(file);
+      if (order === "wal-first") {
+        db.exec("PRAGMA journal_mode = WAL;");
+        db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+      } else {
+        db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+        db.exec("PRAGMA journal_mode = WAL;");
+      }
+      db.exec("CREATE TABLE t(id INTEGER PRIMARY KEY, data TEXT);");
+      const mode = db.prepare("PRAGMA auto_vacuum").get().auto_vacuum;
+      db.close();
+      rmSync(dir, { force: true, recursive: true });
+      return mode;
+    };
+
+    // 反面锚点：先 WAL 会让 auto_vacuum 变成 0，这正是当年的 bug。
+    expect(readMode("wal-first")).toBe(0);
+    // 生产必须取这个顺序。
+    expect(readMode("auto-vacuum-first")).toBe(2);
   });
 });

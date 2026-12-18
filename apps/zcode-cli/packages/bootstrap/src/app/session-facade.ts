@@ -626,13 +626,18 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     listRemoteModels: async (input, options) => {
       // 供应商级出口策略必须作用于发现端点：用户把某家设成 direct 时，
       // 拉模型列表也不该偷偷走全局代理。
-      const provider = deps.providerRegistry.getProvider(input.providerId);
+      //
+      // 出口策略读解析层的连接配置，不读 Registry：成员为空的供应商不在 Registry 里，
+      // 却仍然需要按它自己的 proxyMode 发发现请求（否则会静默改用全局策略）。
+      const connectionConfig =
+        deps.providerRegistry.getProviderConfig?.(input.providerId) ??
+        deps.providerRegistry.getProvider(input.providerId)?.config;
       const networkFetch = createNetworkProxyFetch({
         caCertFile: deps.configResult.config.network.caCertFile,
         env: process.env,
         httpProxy: deps.configResult.config.network.httpProxy,
         noProxy: deps.configResult.config.network.noProxy,
-        proxyMode: provider?.config.proxyMode ?? undefined,
+        proxyMode: connectionConfig?.proxyMode ?? undefined,
       });
       const listing = await listRemoteModels(input.providerId, {
         registry: deps.providerRegistry,

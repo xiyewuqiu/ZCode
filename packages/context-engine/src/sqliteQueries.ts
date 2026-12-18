@@ -118,8 +118,17 @@ export function queryTrigramChunks(
   limit: number,
 ): string[] {
   try {
+    // 外部内容模式（content='chunks'）下 chunks_trigram 没有自己的行存储：
+    // 列名解析会落到基表 chunks，而 chunks 的主键列叫 id 而不是 chunk_id。
+    // 因此 `SELECT chunk_id FROM chunks_trigram` 会抛 no such column: T.chunk_id，
+    // 再被下面的 catch 静默吞掉——trigram 召回整条链路静默失效，且功能测试全绿。
+    // 必须按 rowid 回连基表取 id。
     const rows = store.db
-      .prepare(`SELECT chunk_id FROM chunks_trigram WHERE chunks_trigram MATCH ? LIMIT ?`)
+      .prepare(
+        `SELECT c.id AS chunk_id
+         FROM chunks_trigram JOIN chunks c ON c.rowid = chunks_trigram.rowid
+         WHERE chunks_trigram MATCH ? LIMIT ?`,
+      )
       .all(probeExpr, limit) as Array<{ chunk_id: string }>;
     return rows.map((r) => r.chunk_id);
   } catch {

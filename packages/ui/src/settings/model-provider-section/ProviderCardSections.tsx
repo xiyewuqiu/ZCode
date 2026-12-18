@@ -852,9 +852,16 @@ export function ProviderModelsSection({
           />
         </div>
       ) : (
-        <div className="mt-1 flex h-12 items-center justify-start gap-2 rounded-lg border border-dashed border-border px-4 text-left text-ui-base text-foreground-subtle">
+        <div className="mt-1 flex min-h-12 items-center justify-start gap-2 rounded-lg border border-dashed border-border px-4 py-2 text-left text-ui-base text-foreground-subtle">
           <InfoIcon className="size-4 shrink-0" aria-hidden="true" />
-          {intl.formatMessage({ id: "settings.modelProvider.modelsEmpty" })}
+          {/*
+            空列表的含义必须说清楚：过去只有一句「当前没有配置模型」，用户不知道
+            这是自己删空了、还是供应商坏了。而「成员为空的供应商不进入 Registry」
+            这个事实会让「拉取模型」显得像坏掉——所以这里直接给出两条可行下一步。
+          */}
+          {onFetchRemoteModels
+            ? intl.formatMessage({ id: "settings.modelProvider.modelsEmptyAction" })
+            : intl.formatMessage({ id: "settings.modelProvider.modelsEmpty" })}
         </div>
       )}
       <>

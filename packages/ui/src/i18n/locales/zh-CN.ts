@@ -5072,6 +5072,7 @@ const zhCN: Record<string, string> = {
   "settings.modelProvider.fetchRemoteModels.noSearchMatch": "没有匹配的模型。",
   "settings.modelProvider.fetchRemoteModels.supportsImage": "支持图片输入",
   "settings.modelProvider.fetchRemoteModels.image": "图片",
+  "settings.modelProvider.modelsEmptyAction": "这个供应商还没有模型，用上方「拉取模型」一次选好，或手动添加。",
   "settings.modelProvider.modelId": "模型 ID",
   "settings.modelProvider.modelDisplayName": "显示名称",
   "settings.modelProvider.modelApiFormat.anthropic": "Anthropic Messages",

@@ -69,6 +69,9 @@ export function serializeRegistryProviderConfig(
     ...(config.personalModelIds == null ? {} : { personalModelIds: [...config.personalModelIds] }),
     ...(config.modelOrder == null ? {} : { modelOrder: [...config.modelOrder] }),
     ...(config.visibility === undefined ? {} : { visibility: config.visibility }),
+    // 出口策略属于连接事实，必须随 Registry Provider 一起投影出去；
+    // 漏掉它会让走序列化路径的消费者把它读成「未设置」= 跟随全局。
+    ...(config.proxyMode == null ? {} : { proxyMode: config.proxyMode }),
   };
 }
 

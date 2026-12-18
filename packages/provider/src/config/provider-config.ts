@@ -8,6 +8,7 @@ import {
   completeProviderConfigDataSchema,
   type providerApiTypeDataSchema,
   type providerGroupDataSchema,
+  type providerProxyModeDataSchema,
   type zhipuAccountModeDataSchema,
   type providerVisibilityDataSchema,
   type providerLogoDataSchema,
@@ -25,6 +26,7 @@ import type { ProviderConfigRuleData } from "./rule-data-schema.js";
 
 export type ProviderApiType = z.infer<typeof providerApiTypeDataSchema>;
 export type ProviderGroup = z.infer<typeof providerGroupDataSchema>;
+export type ProviderProxyMode = z.infer<typeof providerProxyModeDataSchema>;
 export type ZhipuAccountMode = z.infer<typeof zhipuAccountModeDataSchema>;
 
 export type ApiKeyAccessConfigInput = Omit<ApiKeyAccessConfigObject, "type"> & {
@@ -185,6 +187,15 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
   readonly disabledBuiltinModelIds?: ProviderConfigObject["disabledBuiltinModelIds"];
   readonly modelOrder?: ProviderConfigObject["modelOrder"];
   readonly visibility?: ProviderConfigObject["visibility"];
+  /**
+   * 供应商级网络出口策略。
+   *
+   * 这个字段曾经只存在于 schema：zod 解析时通过，但领域类没有接住，于是
+   * `createProviderConfig` 构造时被静默丢弃——设置页保存「强制直连」后回读永远
+   * 是「跟随全局」，模型请求也一直走全局代理。它必须在 overlay / toJSON /
+   * withoutGroup / withModelMembershipFrom 四处都出现，否则任何一条保存路径都会丢。
+   */
+  readonly proxyMode?: ProviderConfigObject["proxyMode"];
 
   constructor(input: ProviderConfigInput = {}) {
     super();
@@ -199,6 +210,7 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
     this.disabledBuiltinModelIds = freezeModelIds(input.disabledBuiltinModelIds);
     this.modelOrder = freezeModelIds(input.modelOrder);
     this.visibility = input.visibility;
+    this.proxyMode = input.proxyMode;
     Object.freeze(this);
   }
 
@@ -221,6 +233,7 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       ),
       modelOrder: this.overlayValue(this.modelOrder, next.modelOrder),
       visibility: this.overlayValue(this.visibility, next.visibility),
+      proxyMode: this.overlayValue(this.proxyMode, next.proxyMode),
     });
   }
 
@@ -253,6 +266,7 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       disabledBuiltinModelIds: this.disabledBuiltinModelIds,
       modelOrder: this.modelOrder,
       visibility: this.visibility,
+      proxyMode: this.proxyMode,
     });
   }
 
@@ -267,6 +281,8 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       personalModelIds: source?.personalModelIds,
       modelOrder: source?.modelOrder,
       visibility: this.visibility,
+      // 出口策略由本次保存自己持有，不来自成员来源。
+      proxyMode: this.proxyMode,
     });
   }
 
@@ -288,6 +304,9 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       disabledBuiltinModelIds: this.disabledBuiltinModelIds,
       modelOrder: this.modelOrder,
       visibility: this.visibility,
+      // 漏掉这一行会让设置页 View（走 toJSON）永远看不到已保存的出口策略：
+      // 保存后回读变回 inherit，用户以为保存失败，实际是序列化丢了字段。
+      proxyMode: this.proxyMode,
     });
   }
 }

@@ -24,15 +24,36 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-/** 递归建立硬链接；跨分区或单个失败时退回复制。 */
-function linkTree(from, to) {
+/**
+ * 递归同步成硬链接。
+ *
+ * 为什么是「同步」而不是「建一次」：编辑器保存通常先写临时文件再 rename，
+ * 这会换掉源文件的 inode，旧硬链接仍指向已经没人用的旧 inode。结果是
+ * node_modules 里留着上一次的内容副本——typecheck 报的错误和源码对不上，
+ * 而且重跑不带 force 的脚本会因为「目录已存在」直接跳过，问题长期潜伏。
+ *
+ * 所以每次都比对 size + mtime：一致就跳过（硬链接本来就同 inode），
+ * 不一致就删掉重建。同时清掉源目录里已经不存在的条目，避免残留。
+ */
+function syncTree(from, to, options = {}) {
   mkdirSync(to, { recursive: true });
+  const sourceNames = new Set();
   for (const entry of readdirSync(from, { withFileTypes: true })) {
     const src = join(from, entry.name);
     const dst = join(to, entry.name);
     if (entry.isDirectory()) {
-      linkTree(src, dst);
+      sourceNames.add(entry.name);
+      syncTree(src, dst, options);
       continue;
+    }
+    // package.json 由调用方决定如何写（可能被改写），这里不参与同步。
+    if (entry.name === "package.json") continue;
+    sourceNames.add(entry.name);
+    if (!options.force && isSameFile(src, dst)) continue;
+    try {
+      rmSync(dst, { force: true });
+    } catch {
+      /* 目标不存在或不可删，下面 link 会再失败一次并记录 */
     }
     try {
       linkSync(src, dst);
@@ -44,6 +65,32 @@ function linkTree(from, to) {
       }
     }
   }
+  // 源里没有、目标里还留着的条目属于过期副本。
+  for (const entry of readdirSync(to, { withFileTypes: true })) {
+    if (sourceNames.has(entry.name)) continue;
+    if (entry.name === "package.json") continue;
+    try {
+      rmSync(join(to, entry.name), { recursive: true, force: true });
+    } catch {
+      /* 忽略 */
+    }
+  }
+}
+
+/** 目标是否是源的最新硬链接：同 inode 必然一致，退化为 size + mtime 比对。 */
+function isSameFile(src, dst) {
+  let srcStat;
+  let dstStat;
+  try {
+    srcStat = lstatSync(src);
+    dstStat = lstatSync(dst);
+  } catch {
+    return false;
+  }
+  if (!dstStat.isFile() || !srcStat.isFile()) return false;
+  // 同一 inode 直接判定一致：这是硬链接的正常状态，省掉时间戳精度问题。
+  if (srcStat.ino !== 0 && srcStat.ino === dstStat.ino) return true;
+  return srcStat.size === dstStat.size && srcStat.mtimeMs === dstStat.mtimeMs;
 }
 
 /**
@@ -95,8 +142,14 @@ function linkPackageEntries(packageDir, destDir, manifestText) {
     } catch {
       continue;
     }
-    if (stat.isDirectory()) linkTree(src, dst);
+    if (stat.isDirectory()) syncTree(src, dst);
     else if (stat.isFile()) {
+      if (isSameFile(src, dst)) continue;
+      try {
+        rmSync(dst, { force: true });
+      } catch {
+        /* 忽略 */
+      }
       try {
         linkSync(src, dst);
       } catch {
@@ -127,11 +180,18 @@ function linkPackageEntries(packageDir, destDir, manifestText) {
     if (entry.name === "package.json") continue; // 已在上面按需写出（可能改写）
     if (!ROOT_FILE_PATTERN.test(entry.name)) continue;
     const dst = join(destDir, entry.name);
+    const src = join(packageDir, entry.name);
+    if (isSameFile(src, dst)) continue;
     try {
-      linkSync(join(packageDir, entry.name), dst);
+      rmSync(dst, { force: true });
+    } catch {
+      /* 忽略 */
+    }
+    try {
+      linkSync(src, dst);
     } catch {
       try {
-        copyFileSync(join(packageDir, entry.name), dst);
+        copyFileSync(src, dst);
       } catch {
         /* 忽略 */
       }
@@ -188,7 +248,7 @@ for (const base of WORKSPACE_ROOTS) {
 
 let created = 0;
 let replaced = 0;
-let kept = 0;
+let resynced = 0;
 const failures = [];
 for (const nodeModules of nodeModulesDirs) {
   const scope = join(nodeModules, "@zcode");
@@ -202,24 +262,23 @@ for (const nodeModules of nodeModulesDirs) {
     } catch {
       stat = null;
     }
-    if (stat) {
-      if (!stat.isSymbolicLink()) {
-        kept += 1;
-        continue;
-      }
+    if (stat?.isSymbolicLink()) {
       try {
         rmSync(dest, { recursive: true, force: true });
         replaced += 1;
       } catch {
         continue;
       }
+    } else if (stat) {
+      // 已存在真实目录：必须继续走同步，不能跳过。
+      // 编辑器保存会换 inode，旧硬链接因此变成陈旧副本——跳过就等于让
+      // node_modules 停留在旧代码上，typecheck/构建结果与源码不对应。
+      resynced += 1;
     }
     try {
       mkdirSync(dest, { recursive: true });
-      // linkPackageEntries 负责写 manifest（有 dist 时会把 exports 改写到 dist）。
-      // 用硬链接放内容而不是复制：同一分区上是 O(1) 且不占额外空间。
       linkPackageEntries(dir, dest, readFileSync(join(dir, "package.json"), "utf8"));
-      created += 1;
+      if (!stat) created += 1;
     } catch (error) {
       // 静默吞掉会让「目录建了但 manifest 没写」这种半成品混过去，
       // 然后在 typecheck 里表现成「找不到模块」，排查代价极高。所以打出来。
@@ -233,5 +292,5 @@ if (failures.length > 0) {
   for (const f of failures.slice(0, 5)) console.log(`  ${f}`);
 }
 console.log(
-  `workspace 包 ${packages.size} 个 | node_modules 目录 ${nodeModulesDirs.length} 个 | 新建 ${created} | 替换软链 ${replaced} | 保留 ${kept}`,
+  `workspace 包 ${packages.size} 个 | node_modules 目录 ${nodeModulesDirs.length} 个 | 新建 ${created} | 替换软链 ${replaced} | 同步已有 ${resynced}`,
 );

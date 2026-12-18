@@ -345,16 +345,18 @@ export class ContextSqliteStore {
     const isMemory = dbPath === ":memory:";
     const configure = (conn: DatabaseSync): void => {
       if (!isMemory) {
+        // auto_vacuum 必须在 journal_mode=WAL 之前设置。
+        //
+        // 实测（真实文件库，不是 :memory:）：先 WAL 再设 INCREMENTAL，读回是
+        // `auto_vacuum = 0`（完全关闭）；顺序反过来才是 2（INCREMENTAL）。
+        // 内存库上两种顺序都读 2，所以这个错误只有落在真实文件上才暴露。
+        // 直接后果是 reclaimFreePages 每次都命中 "不是 INCREMENTAL 就返回" 的
+        // 提前退出，碎片回收从未真正执行——真实索引库里 766MB 空闲页就是这么攒下的。
+        conn.exec("PRAGMA auto_vacuum = INCREMENTAL;");
         conn.exec("PRAGMA journal_mode = WAL;");
         conn.exec("PRAGMA synchronous = NORMAL;");
         conn.exec("PRAGMA busy_timeout = 5000;");
         conn.exec("PRAGMA journal_size_limit = 67108864;");
-        // auto_vacuum 必须在建表之前设置，之后改需要整库 VACUUM。
-        // 实测一个真实工作区的索引库有 23.8% 碎片（766MB 空闲页），
-        // 而此前代码里没有任何 vacuum 机制——碎片会随增量索引无限累积。
-        // INCREMENTAL 让 reclaimFreePages 能增量回收，不必整库重写
-        // （3GB 库上整库 VACUUM 要几十秒且持有写锁）。
-        conn.exec("PRAGMA auto_vacuum = INCREMENTAL;");
       }
       conn.exec("PRAGMA temp_store = MEMORY;");
       conn.exec("PRAGMA foreign_keys = ON;");

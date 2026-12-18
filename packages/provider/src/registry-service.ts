@@ -1,4 +1,5 @@
 import type { ModelId, ProviderId } from "./config/index.js";
+import type { ProviderConfig } from "./config/index.js";
 import {
   ProviderRegistry,
   type ModelSelection,
@@ -126,6 +127,20 @@ export class ProviderRegistryService {
 
   getProvider(providerId: ProviderId): Provider | undefined {
     return this.#registry.getProvider(providerId);
+  }
+
+  /**
+   * 读取供应商的生效连接配置，不要求它当前有可执行模型。
+   *
+   * 与 `getProvider` 的分界是「解析层」vs「Registry 可执行层」：Registry 只发布有
+   * 可执行模型的供应商，而操作连接事实（例如按 Base URL + Key 拉取远程模型列表）
+   * 只要求配置存在。用 `getProvider` 判断存在性会把成员为空的供应商判成「不存在」，
+   * 于是用户既拉不到模型、也没法补齐成员——一个自我封闭的死锁。
+   *
+   * 只返回配置，不暴露可执行性、成员或选择语义。
+   */
+  getProviderConfig(providerId: ProviderId): ProviderConfig | undefined {
+    return this.#snapshot?.resolution.effectiveProviders.get(providerId);
   }
 
   getModel(providerId: ProviderId, modelId: ModelId): ProviderModel | undefined {

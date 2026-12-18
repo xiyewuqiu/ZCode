@@ -5442,6 +5442,7 @@ const enUS: Record<string, string> = {
   "settings.modelProvider.fetchRemoteModels.noSearchMatch": "No models match your search.",
   "settings.modelProvider.fetchRemoteModels.supportsImage": "Accepts image input",
   "settings.modelProvider.fetchRemoteModels.image": "Image",
+  "settings.modelProvider.modelsEmptyAction": "This provider has no models yet. Use Fetch models above to pick them, or add one manually.",
   "settings.modelProvider.modelId": "Model ID",
   "settings.modelProvider.modelDisplayName": "Display name",
   "settings.modelProvider.modelApiFormat.anthropic": "Anthropic messages",
