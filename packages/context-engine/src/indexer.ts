@@ -218,6 +218,14 @@ export class ContextIndexer implements ContextEngine {
   ): Promise<void> {
     if (this.disposed || changedRelativePaths.length === 0) return;
     const state = this.ensureState(workspacePath);
+    // 与 queryContext / getRepoSymbolMap 保持一致：先认领「库里已有数据」这个事实。
+    //
+    // 漏掉这一行会产生一次白跑的全量索引：进程重启后 state.ready 仍是 false，
+    // 而索引库里可能已有几万个 chunk。第一次工具改文件就会掉进下面的全量分支，
+    // 把整个工作区重新索引一遍。它虽然是 fire-and-forget（调用方 void），
+    // 但会占住 CPU 与 SQLite 写锁，用户感受到的就是
+    // 「编辑完文件立刻发消息，界面卡住」。
+    this.syncExternalReadyFlag(state);
     if (!state.ready && !state.running) {
       await this.runFullIndex(state);
       return;

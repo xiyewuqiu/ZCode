@@ -167,5 +167,6 @@
   "packages/services/test/remoteModelCapabilityPassthrough.test.ts",
   "packages/shared/test/remoteModelWireProjection.test.ts",
   "scripts/test/prebuilt-binary-extract-tar.test.mjs",
-  "scripts/test/context-index-trigram-content-mode.test.mjs"
+  "scripts/test/context-index-trigram-content-mode.test.mjs",
+  "scripts/test/context-indexer-ready-claim.test.mjs"
 ]
