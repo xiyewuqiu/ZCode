@@ -110,6 +110,29 @@ export function useModelProviders(target: {
     [commitProviderSettingsView, providerSettingsService],
   );
 
+  /**
+   * 批量添加：一次事务提交全部选中项。
+   *
+   * 从远程列表勾选多个模型时用这个，不要循环调用 addPersonalModel——
+   * 那会让每个模型各触发一次完整 Registry 重建与视图提交。
+   */
+  const addPersonalModels = useCallback(
+    (providerId: string, models: readonly { readonly modelId: string; readonly config: unknown }[]) =>
+      providerSettingsService
+        .addPersonalModels(
+          providerId,
+          models.map((model) => ({
+            modelId: model.modelId,
+            config: model.config as ProviderSettingsFormProvider["models"][number]["personalConfig"],
+          })),
+        )
+        .then((view) => {
+          commitProviderSettingsView(view);
+          return view;
+        }),
+    [commitProviderSettingsView, providerSettingsService],
+  );
+
   const savePersonalModelDraft = useCallback(
     async (input: Parameters<typeof providerSettingsService.savePersonalModelDraft>[0]) => {
       const view = await providerSettingsService.savePersonalModelDraft(input);
@@ -278,6 +301,7 @@ export function useModelProviders(target: {
     saveProvider,
     createPersonalProvider,
     addPersonalModel,
+    addPersonalModels,
     savePersonalModelDraft,
     setPersonalModelEnabled,
     deletePersonalModel,

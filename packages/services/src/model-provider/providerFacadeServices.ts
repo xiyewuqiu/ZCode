@@ -51,6 +51,16 @@ export interface IProviderSettingsService {
     config: ModelConfigObject,
     useRecommendedConfig?: boolean,
   ): Promise<ProviderSettingsView>;
+  /**
+   * 批量添加个人模型：一次事务、一次 Registry 刷新。
+   *
+   * 从远程列表勾选多个模型时必须走这个入口——逐个调用会让每次添加都重建整个
+   * Registry，几十个模型就是几卡顿十余秒。
+   */
+  addPersonalModels(
+    providerId: ProviderId,
+    inputs: readonly { readonly modelId: ModelId; readonly config: ModelConfigObject }[],
+  ): Promise<ProviderSettingsView>;
   renamePersonalModel(
     providerId: ProviderId,
     currentModelId: ModelId,
@@ -181,6 +191,10 @@ export function createProviderSettingsService(
     addPersonalModel: async (providerId, modelId, config, useRecommendedConfig) => {
       await ensureReady();
       return facade.addPersonalModel(providerId, modelId, config, useRecommendedConfig);
+    },
+    addPersonalModels: async (providerId, inputs) => {
+      await ensureReady();
+      return facade.addPersonalModels(providerId, inputs);
     },
     renamePersonalModel: async (providerId, currentModelId, nextModelId) => {
       await ensureReady();

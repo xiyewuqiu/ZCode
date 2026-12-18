@@ -25,6 +25,7 @@ export function ModelProviderSectionDetail({
   settingsRevision,
   onSave,
   onAddPersonalModel,
+  onAddPersonalModels,
   onSavePersonalModelDraft,
   onSetPersonalModelEnabled,
   onDeletePersonalModel,
@@ -43,6 +44,11 @@ export function ModelProviderSectionDetail({
     modelId: string,
     config: ProviderSettingsFormProvider["models"][number]["personalConfig"],
     useRecommendedConfig?: boolean,
+  ) => Promise<unknown>;
+  /** 批量添加：从远程列表勾选多个模型时用它，避免每个模型各触发一次 Registry 重建。 */
+  onAddPersonalModels?: (
+    providerId: string,
+    models: readonly { readonly modelId: string; readonly config: unknown }[],
   ) => Promise<unknown>;
   onSavePersonalModelDraft?: (input: SavePersonalModelDraftInput) => Promise<unknown>;
   onSetPersonalModelEnabled?: (
@@ -75,6 +81,7 @@ export function ModelProviderSectionDetail({
       provider={customProvider}
       onSave={onSave}
       onAddPersonalModel={onAddPersonalModel}
+      onAddPersonalModels={onAddPersonalModels}
       onSavePersonalModelDraft={onSavePersonalModelDraft}
       onSetPersonalModelEnabled={onSetPersonalModelEnabled}
       onDeletePersonalModel={onDeletePersonalModel}

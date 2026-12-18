@@ -448,6 +448,7 @@ export function ProviderModelsSection({
   onModelEnabledChange,
   onDeleteModel,
   onAddModel,
+  onAddModels,
   onReorderModelIds,
   settingsRevision = 0,
   onFetchRemoteModels,
@@ -468,6 +469,11 @@ export function ProviderModelsSection({
   onDeleteModel: (modelId: string) => void;
   onModelEnabledChange?: (modelId: string, enabled: boolean) => void | Promise<void>;
   onAddModel: (model: ProviderSettingsFormModel) => void | Promise<void>;
+  /**
+   * 批量添加：从远程列表一次勾选多个模型时用它而不是循环调用 onAddModel。
+   * 逐个添加会让每次添加都触发一次完整 Registry 重建。
+   */
+  onAddModels?: (modelIds: readonly string[]) => void | Promise<void>;
   onReorderModelIds?: (modelIds: string[]) => void;
   settingsRevision?: number;
 }) {
@@ -650,6 +656,19 @@ export function ProviderModelsSection({
     }
     setRemoteImporting(true);
     try {
+      // 批量入口优先：一次事务写完所有选中项。逐个添加会让每个模型都触发一次
+      // 完整 Registry 重建——远程列表常有几十个模型，串行添加就是几十次重建，
+      // 用户看到的是「点完确认后界面卡住十几秒」。
+      if (onAddModels) {
+        try {
+          await onAddModels(targets.map((target) => target.modelId));
+          closeRemotePicker();
+          return;
+        } catch {
+          // 批量写入失败时退回逐个模式，让每个模型各自承担错误定位，
+          // 用户能看清到底哪个没加进去，而不是整批静默失败。
+        }
+      }
       // 逐个添加：走既有 onAddModel，让每个模型都得到完整校验与错误定位。
       // 一个失败不阻断其余，最后统一汇报。
       const failed: string[] = [];
@@ -678,7 +697,15 @@ export function ProviderModelsSection({
     } finally {
       setRemoteImporting(false);
     }
-  }, [closeRemotePicker, intl, onAddModel, remoteCandidates, remoteImporting, remoteSelected]);
+  }, [
+    closeRemotePicker,
+    intl,
+    onAddModel,
+    onAddModels,
+    remoteCandidates,
+    remoteImporting,
+    remoteSelected,
+  ]);
 
   return (
     <div>

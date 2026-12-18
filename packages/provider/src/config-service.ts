@@ -365,6 +365,90 @@ export class ProviderConfigService implements ProviderSource<ProviderConfigSnaps
     });
   }
 
+  /**
+   * 批量添加个人模型：一次事务、一次落盘、一次 Registry 刷新。
+   *
+   * 为什么需要它：`addPersonalModel` 每次都会走完整的 `#updatePersonal` +
+   * Registry 重建。从远程拉取一次能拿到几十上百个模型，逐个调用就是几十上百次
+   * 重建——用户看到的是「点完确认之后界面卡住十几秒」，而每一次重建的结果
+   * 除了最后一个之外全部被下一次覆盖，纯属浪费。
+   *
+   * 语义与逐个调用保持一致：
+   * - 已存在（内置成员或个人成员）的模型跳过而不是报错——批量场景下用户勾了一堆，
+   *   其中个别已存在是常态，整批失败对用户毫无帮助；
+   * - 返回值区分「新加入」与「已存在」，调用方据此给准确反馈；
+   * - 只有真正新增了模型才写盘，避免无变化的空事务。
+   */
+  async addPersonalModels(
+    providerId: ProviderId,
+    inputs: readonly { readonly modelId: ModelId; readonly config: ModelConfig; readonly useRecommendedConfig?: boolean }[],
+    membership?: ProviderModelMembership,
+  ): Promise<{ readonly added: readonly ModelId[]; readonly skipped: readonly ModelId[] }> {
+    const normalizedProviderId = normalizeId("providerId", providerId);
+    if (inputs.length === 0) return { added: [], skipped: [] };
+
+    const zcodeBuiltin = await this.#zcodeBuiltinSource.read();
+    let added: readonly ModelId[] = [];
+    let skipped: readonly ModelId[] = [];
+
+    await this.#updatePersonal((current) => {
+      assertMembershipCurrent(membership, normalizedProviderId, current);
+      const provider = writableProviderOverlay(zcodeBuiltin, current, normalizedProviderId);
+      const builtinModelIds =
+        membership?.inheritedModelIds ??
+        resolveProviderBuiltinModelIds(zcodeBuiltin, current.providers, normalizedProviderId);
+
+      const builtinSet = new Set(builtinModelIds);
+      const existing = new Set(provider.personalModelIds ?? []);
+      const addedIds: ModelId[] = [];
+      const skippedIds: ModelId[] = [];
+      // 用 Set 去重：上游返回重复 id 时不能把同一个模型加两遍。
+      const seen = new Set<string>();
+      let models = current.models;
+
+      for (const input of inputs) {
+        const modelId = normalizeId("modelId", input.modelId);
+        if (seen.has(modelId)) continue;
+        seen.add(modelId);
+        if (builtinSet.has(modelId) || existing.has(modelId)) {
+          skippedIds.push(modelId);
+          continue;
+        }
+        addedIds.push(modelId);
+        existing.add(modelId);
+        models = models.setExact(
+          normalizedProviderId,
+          modelId,
+          input.config.overlay(new ModelConfig({ enabled: true })),
+          input.useRecommendedConfig,
+        );
+      }
+
+      added = addedIds;
+      skipped = skippedIds;
+      if (addedIds.length === 0) {
+        // 全是已存在：不写盘。返回当前快照等价物，让 #updatePersonal 判定无变化。
+        return current;
+      }
+
+      const nextModelIds = [...(provider.personalModelIds ?? []), ...addedIds];
+      return {
+        providers: current.providers.set(
+          normalizedProviderId,
+          provider
+            .withPersonalModelIds(nextModelIds)
+            .withModelOrder(
+              normalizeModelOrder(builtinModelIds, nextModelIds, provider.modelOrder ?? []),
+            ),
+        ),
+        models,
+        providerOrder: current.providerOrder,
+      };
+    });
+
+    return { added, skipped };
+  }
+
   async renamePersonalModel(
     providerId: ProviderId,
     currentModelId: ModelId,

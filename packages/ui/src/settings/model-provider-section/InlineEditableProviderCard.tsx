@@ -143,6 +143,7 @@ export function InlineEditableProviderCard({
   provider,
   onSave,
   onAddPersonalModel,
+  onAddPersonalModels,
   onSavePersonalModelDraft,
   onSetPersonalModelEnabled,
   onDeletePersonalModel,
@@ -166,6 +167,16 @@ export function InlineEditableProviderCard({
     modelId: string,
     config: ProviderSettingsFormModel["personalConfig"],
     useRecommendedConfig?: boolean,
+  ) => Promise<unknown>;
+  /**
+   * 批量添加个人模型：一次事务、一次 Registry 刷新。
+   *
+   * 从远程列表勾选多个模型时必须走这个入口。逐个调用 onAddPersonalModel 会让
+   * 每个模型都触发一次完整 Registry 重建，几十个就是几十次重建。
+   */
+  onAddPersonalModels?: (
+    providerId: string,
+    models: readonly { readonly modelId: string; readonly config: unknown }[],
   ) => Promise<unknown>;
   onSavePersonalModelDraft?: (input: SavePersonalModelDraftInput) => Promise<unknown>;
   onSetPersonalModelEnabled?: (
@@ -746,6 +757,31 @@ export function InlineEditableProviderCard({
     [onAddPersonalModel, provider.providerId, runSaveOperation],
   );
 
+  /**
+   * 批量添加：从远程列表一次勾选多个模型时走这里。
+   *
+   * 逐个调用 `handleAddModel` 会让每个模型都触发一次完整保存事务与 Registry 重建。
+   * 从远程列表勾几十个就是几十次重建，用户看到界面长时间卡在「保存中」，
+   * 而中间每一次重建的结果都被下一次覆盖——纯浪费。批量入口合并成一次事务。
+   */
+  const handleAddModels = useCallback(
+    async (modelIds: readonly string[]) => {
+      if (!onAddPersonalModels) return;
+      const unique = [...new Set(modelIds.map((id) => id.trim()).filter(Boolean))];
+      if (unique.length === 0) return;
+      await runSaveOperation(
+        async () => {
+          await onAddPersonalModels(
+            provider.providerId,
+            unique.map((modelId) => ({ modelId, config: {} })),
+          );
+        },
+        { modelId: unique[0]!, draftOwnsRetry: true },
+      );
+    },
+    [onAddPersonalModels, provider.providerId, runSaveOperation],
+  );
+
   const handleReorderModelIds = useCallback(
     (modelIds: string[]) => {
       if (!onReorderModelIds) return;
@@ -880,6 +916,7 @@ export function InlineEditableProviderCard({
           onModelEnabledChange={handleModelEnabledChange}
           onDeleteModel={handleDeleteModel}
           onAddModel={handleAddModel}
+          onAddModels={handleAddModels}
           onReorderModelIds={onReorderModelIds ? handleReorderModelIds : undefined}
           settingsRevision={settingsRevision ?? 0}
           {...(fetchRemoteModelsTarget ? { onFetchRemoteModels: fetchRemoteModelsTarget } : {})}

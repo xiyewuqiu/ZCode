@@ -74,6 +74,16 @@ export interface ProviderSettingsMutationTarget {
     membership?: ProviderModelMembership,
     useRecommendedConfig?: boolean,
   ): Promise<unknown>;
+  /** 批量添加：一次事务、一次刷新。已存在的模型跳过而非整批失败。 */
+  addPersonalModels(
+    providerId: ProviderId,
+    inputs: readonly {
+      readonly modelId: ModelId;
+      readonly config: ModelConfig;
+      readonly useRecommendedConfig?: boolean;
+    }[],
+    membership?: ProviderModelMembership,
+  ): Promise<{ readonly added: readonly ModelId[]; readonly skipped: readonly ModelId[] }>;
   renamePersonalModel(
     providerId: ProviderId,
     currentModelId: ModelId,
@@ -389,6 +399,29 @@ export class ProviderSettingsFacade {
         parseModelConfig(config),
         this.#modelMembership(providerId),
         useRecommendedConfig,
+      ),
+    );
+  }
+
+  /**
+   * 批量添加个人模型：一次事务加多个，只刷新一次 Registry。
+   *
+   * 逐个调用 `addPersonalModel` 时，每次都会重建整个 Registry。从远程列表一次
+   * 勾几十个模型就是几十次重建，界面会长时间卡在「保存中」。这里合并成一次。
+   */
+  addPersonalModels(
+    providerId: ProviderId,
+    inputs: readonly { readonly modelId: ModelId; readonly config: ModelConfigObject }[],
+  ): Promise<ProviderSettingsView> {
+    if (inputs.length === 0) return Promise.resolve(this.getView());
+    return this.#mutateProvider(providerId, "add-models", (target) =>
+      target.addPersonalModels(
+        providerId,
+        inputs.map((input) => ({
+          modelId: input.modelId,
+          config: parseModelConfig(input.config),
+        })),
+        this.#modelMembership(providerId),
       ),
     );
   }

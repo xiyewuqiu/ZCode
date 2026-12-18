@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { LoaderCircle } from "lucide-react";
 import { TID_MODEL_PROVIDER_FETCH_REMOTE_CONFIRM, TID_MODEL_PROVIDER_FETCH_REMOTE_PANEL } from "@zcode/shared/test-ids";
 import { Button } from "@/components/ui/button.js";
@@ -57,8 +57,6 @@ export function RemoteModelPicker({
   loading: boolean;
 }) {
   const { intl } = useZCodeIntl();
-  const selectable = candidates.filter((item) => !item.alreadyConfigured);
-  const selectedCount = selectable.filter((item) => selected.has(item.modelId)).length;
   const title = intl.formatMessage({ id: "settings.modelProvider.fetchRemoteModels.title" });
 
   // 搜索是这一屏最要紧的可用性改造：openrouter 一次能返回 70+ 个模型，
@@ -66,20 +64,65 @@ export function RemoteModelPicker({
   // 因为用户记的往往是"哪个便宜的那个"这种显示名，不是规范 id。
   const [query, setQuery] = useState("");
   const normalizedQuery = query.trim().toLowerCase();
-  const visibleCandidates = normalizedQuery
-    ? candidates.filter(
-        (item) =>
-          item.modelId.toLowerCase().includes(normalizedQuery) ||
-          (item.displayName?.toLowerCase().includes(normalizedQuery) ?? false),
-      )
-    : candidates;
-  // 「全选」只作用于当前筛选结果：用户搜索后点全选，意图显然是"就这些"。
-  const visibleSelectable = visibleCandidates.filter((item) => !item.alreadyConfigured);
-  const visibleSelectedCount = visibleSelectable.filter((item) =>
-    selected.has(item.modelId),
-  ).length;
-  const allVisibleSelected =
-    visibleSelectable.length > 0 && visibleSelectedCount === visibleSelectable.length;
+
+  /**
+   * 一次遍历算出筛选结果与计数。
+   *
+   * 之前每敲一个字符就要跑四遍全量 filter（可选项、已选数、可见可选项、可见已选数），
+   * openrouter 那种 340 个候选的列表每次按键就是 1300+ 次回调。这里合并成一遍，
+   * 并用 useMemo 让「selection 变化」和「搜索词变化」各自只付一次。
+   */
+  const { visibleCandidates, selectable, selectedCount, allVisibleSelected } =
+    useMemo(() => {
+      const visible: RemoteModelCandidate[] = [];
+      let totalSelectable = 0;
+      let totalSelected = 0;
+      let visibleSelectableCount = 0;
+      let visibleSelected = 0;
+      for (const candidate of candidates) {
+        const matches =
+          normalizedQuery === "" ||
+          candidate.modelId.toLowerCase().includes(normalizedQuery) ||
+          (candidate.displayName?.toLowerCase().includes(normalizedQuery) ?? false);
+        const isSelectable = !candidate.alreadyConfigured;
+        if (isSelectable) {
+          totalSelectable += 1;
+          if (selected.has(candidate.modelId)) totalSelected += 1;
+        }
+        if (!matches) continue;
+        visible.push(candidate);
+        if (isSelectable) {
+          visibleSelectableCount += 1;
+          if (selected.has(candidate.modelId)) visibleSelected += 1;
+        }
+      }
+      return {
+        visibleCandidates: visible,
+        selectable: totalSelectable,
+        selectedCount: totalSelected,
+        allVisibleSelected: visibleSelectableCount > 0 && visibleSelected === visibleSelectableCount,
+      };
+    }, [candidates, normalizedQuery, selected]);
+
+  const visibleSelectableIds = useMemo(
+    () =>
+      visibleCandidates
+        .filter((item) => !item.alreadyConfigured)
+        .map((item) => item.modelId),
+    [visibleCandidates],
+  );
+
+  // 静态文案只查一次。此前徽标在每一行里各调两次 formatMessage，
+  // 340 个候选就是 680 次 i18n 查表——文案是常量，查表结果不可能变。
+  const imageBadgeLabel = intl.formatMessage({
+    id: "settings.modelProvider.fetchRemoteModels.image",
+  });
+  const imageBadgeTitle = intl.formatMessage({
+    id: "settings.modelProvider.fetchRemoteModels.supportsImage",
+  });
+  const configuredLabel = intl.formatMessage({
+    id: "settings.modelProvider.fetchRemoteModels.alreadyConfigured",
+  });
 
   return (
     <div
@@ -102,7 +145,7 @@ export function RemoteModelPicker({
             <span className="text-ui-sm font-normal text-foreground-subtle">
               {intl.formatMessage(
                 { id: "settings.modelProvider.fetchRemoteModels.summary" },
-                { total: candidates.length, configured: candidates.length - selectable.length },
+                { total: candidates.length, configured: candidates.length - selectable },
               )}
             </span>
           </p>
@@ -114,12 +157,12 @@ export function RemoteModelPicker({
         {/* 窄屏（<400px）三个按钮换行而不是横向溢出；这里不加 shrink-0，
             让按钮组在放不下时能先收缩、再换行。 */}
         <div className="flex flex-wrap items-center justify-end gap-2">
-          {selectable.length > 0 ? (
+          {selectable > 0 ? (
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => onToggleAll(visibleSelectable.map((item) => item.modelId))}
+              onClick={() => onToggleAll(visibleSelectableIds)}
               disabled={saving || loading}
             >
               {intl.formatMessage({
@@ -187,6 +230,10 @@ export function RemoteModelPicker({
                 // 行级锚点：验收与自动化需要一个稳定的「这一行是哪个模型」的定位，
                 // 而不是从若干 span 的 title 里猜（displayName 与徽标也带 title）。
                 data-model-id={candidate.modelId}
+                // 340 个候全会全部挂成 DOM，滚动时每帧都要为屏幕外行做样式与绘制。
+                // content-visibility 让浏览器跳过视口外行的渲染，并靠 contain-intrinsic-size
+                // 提供占位高度避免滚动条跳动——这是原生能力，不值得为此引入虚拟列表依赖。
+                style={{ contentVisibility: "auto", containIntrinsicSize: "0 33px" }}
                 className="flex items-center gap-2 border-b border-input-border px-3 py-1.5 last:border-b-0"
               >
                 {/* 复用共享 Checkbox：原生 input 在深色主题下取系统配色，和页面其它勾选控件不一致，
@@ -216,11 +263,9 @@ export function RemoteModelPicker({
                 {candidate.supportsImage === true ? (
                   <span
                     className="inline-flex h-4 shrink-0 items-center rounded-sm bg-tag px-1 text-ui-xs text-foreground-subtle"
-                    title={intl.formatMessage({
-                      id: "settings.modelProvider.fetchRemoteModels.supportsImage",
-                    })}
+                    title={imageBadgeTitle}
                   >
-                    {intl.formatMessage({ id: "settings.modelProvider.fetchRemoteModels.image" })}
+                    {imageBadgeLabel}
                   </span>
                 ) : null}
                 {candidate.contextWindow !== undefined ? (
@@ -239,9 +284,7 @@ export function RemoteModelPicker({
                 {candidate.alreadyConfigured ? (
                   // 已配置项用标签承载状态，和导航/列表里的既有 tag 版式一致。
                   <span className="inline-flex h-4 shrink-0 items-center rounded-sm bg-tag px-1 text-ui-xs text-foreground-subtle">
-                    {intl.formatMessage({
-                      id: "settings.modelProvider.fetchRemoteModels.alreadyConfigured",
-                    })}
+                    {configuredLabel}
                   </span>
                 ) : null}
               </li>
