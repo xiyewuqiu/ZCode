@@ -15,8 +15,32 @@ import { buildChunkFtsSearchText } from "./tokenizer.js";
  */
 
 export const CONTEXT_SQLITE_FILE = "context-v2.sqlite";
-export const CONTEXT_SQLITE_SCHEMA_VERSION = 5;
+/**
+ * 索引库 schema 版本。
+ *
+ * 6：chunks_trigram 改用 FTS5 外部内容模式（content='chunks'），不再复制原文。
+ * 实测同一工作区的 trigram 表占 1949MB，改后省约 41%。旧库布局不同，
+ * 版本不匹配时由初始化逻辑删库重建——索引是可重建的派生数据，重建比原地迁移
+ * 更简单也更可靠（原地 ALTER 一个 2GB 的 FTS 表风险与耗时都不划算）。
+ */
+export const CONTEXT_SQLITE_SCHEMA_VERSION = 6;
 
+/**
+ * chunks_trigram 使用 FTS5 的外部内容模式（content='chunks'），只维护倒排索引、
+ * 不再复制一份原文。
+ *
+ * 为什么必须这样：默认模式下 FTS5 会另存完整内容。实测一个真实工作区
+ * （4098 文件 / 49557 chunk）的索引库达到 3.4GB，其中 chunks_trigram 独占 1949MB
+ * ——是 chunks.content（266MB）的 7.3 倍。同一份代码文本存了三遍
+ * （chunks、chunks_fts_content、chunks_trigram_content），既吃磁盘也让
+ * 首次打开与查询时的页缓存压力成倍上升。
+ *
+ * chunks_fts 保留内容模式：它索引的是 file_path / symbol_name / search_tokens，
+ * 这些短字符串不在 chunks 里，且整表只有 124MB。
+ *
+ * 外部内容模式要求写入时 FTS 与基表同步，由 schema 里的三个 chunks_trigram 触发器承担；
+ * 代码侧不再手工插入/删除该表。
+ */
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -93,8 +117,28 @@ CREATE VIRTUAL TABLE IF NOT EXISTS chunks_trigram USING fts5(
   chunk_id UNINDEXED,
   file_path,
   raw_text,
+  content='chunks',
+  content_rowid='rowid',
   tokenize='trigram'
 );
+
+-- 外部内容模式下 FTS 不能自己感知基表变化，必须由触发器同步。
+-- 这是 SQLite 文档对外部内容模式的推荐做法：普通 DELETE 会报
+-- "no such column: T.chunk_id"，只有 'delete' 命令能正确维护倒排索引。
+CREATE TRIGGER IF NOT EXISTS chunks_trigram_ai AFTER INSERT ON chunks BEGIN
+  INSERT INTO chunks_trigram(rowid, chunk_id, file_path, raw_text)
+  VALUES (new.rowid, new.id, new.file_path, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_trigram_ad AFTER DELETE ON chunks BEGIN
+  INSERT INTO chunks_trigram(chunks_trigram, rowid, chunk_id, file_path, raw_text)
+  VALUES ('delete', old.rowid, old.id, old.file_path, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_trigram_au AFTER UPDATE ON chunks BEGIN
+  INSERT INTO chunks_trigram(chunks_trigram, rowid, chunk_id, file_path, raw_text)
+  VALUES ('delete', old.rowid, old.id, old.file_path, old.content);
+  INSERT INTO chunks_trigram(rowid, chunk_id, file_path, raw_text)
+  VALUES (new.rowid, new.id, new.file_path, new.content);
+END;
 
 CREATE TABLE IF NOT EXISTS vectors (
   chunk_id TEXT PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
@@ -227,12 +271,10 @@ export class ContextSqliteStore {
         insertSym: ReturnType<DatabaseSync["prepare"]>;
         insertChunk: ReturnType<DatabaseSync["prepare"]>;
         insertFts: ReturnType<DatabaseSync["prepare"]>;
-        insertTrigram: ReturnType<DatabaseSync["prepare"]>;
         insertVector: ReturnType<DatabaseSync["prepare"]>;
         touchMtime: ReturnType<DatabaseSync["prepare"]>;
         selectChunkRowids: ReturnType<DatabaseSync["prepare"]>;
         deleteFtsByRowid: ReturnType<DatabaseSync["prepare"]>;
-        deleteTrigramByRowid: ReturnType<DatabaseSync["prepare"]>;
         deleteFile: ReturnType<DatabaseSync["prepare"]>;
         insertEdge: ReturnType<DatabaseSync["prepare"]>;
         deleteEdgesBySource: ReturnType<DatabaseSync["prepare"]>;
@@ -261,9 +303,6 @@ export class ContextSqliteStore {
       insertFts: this.db.prepare(
         `INSERT INTO chunks_fts(rowid, chunk_id, file_path, symbol_name, search_tokens) VALUES(?, ?, ?, ?, ?)`,
       ),
-      insertTrigram: this.db.prepare(
-        `INSERT INTO chunks_trigram(rowid, chunk_id, file_path, raw_text) VALUES(?, ?, ?, ?)`,
-      ),
       insertVector: this.db.prepare(
         `INSERT OR REPLACE INTO vectors(chunk_id, content_hash, model_key, dims, scale, bin_sig, int8_vec, updated_at)
          VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -271,7 +310,6 @@ export class ContextSqliteStore {
       touchMtime: this.db.prepare("UPDATE files SET mtime_ms = ? WHERE file_path = ?"),
       selectChunkRowids: this.db.prepare("SELECT rowid FROM chunks WHERE file_path = ?"),
       deleteFtsByRowid: this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?"),
-      deleteTrigramByRowid: this.db.prepare("DELETE FROM chunks_trigram WHERE rowid = ?"),
       deleteFile: this.db.prepare("DELETE FROM files WHERE file_path = ?"),
       insertEdge: this.db.prepare(
         `INSERT INTO edges(source_file, source_symbol, target_file, target_symbol, kind, line)
@@ -477,7 +515,8 @@ export class ContextSqliteStore {
         chunk.symbolName ?? "",
         buildChunkFtsSearchText(chunk.content, chunk.filePath, chunk.symbolName),
       );
-      s.insertTrigram.run(rowid, chunk.id, chunk.filePath, `${chunk.filePath}\n${chunk.content}`);
+      // chunks_trigram 由 schema 里的 AFTER INSERT 触发器自动维护
+      // （外部内容模式要求走 'delete'/'insert' 命令，手工插会破坏索引一致性）。
 
       if (vectorByHash.size > 0) {
         for (const [, prev] of vectorByHash) {
@@ -506,10 +545,12 @@ export class ContextSqliteStore {
     const s = this.stmts();
     // FTS5 `chunk_id` 为 UNINDEXED，按 IN (SELECT id ...) 触发 O(N) 全表扫描；
     // 通过 chunks.rowid 主键对齐 FTS rowid 删除可降为 O(log N) 常数级。
+    //
+    // chunks_trigram 不用手工删：schema 里的 AFTER DELETE 触发器会在
+    // deleteFile 级联删除 chunks 时同步维护索引（外部内容模式必须走 'delete' 命令）。
     const rows = s.selectChunkRowids.all(filePath) as Array<{ rowid: number | bigint }>;
     for (const { rowid } of rows) {
       s.deleteFtsByRowid.run(rowid);
-      s.deleteTrigramByRowid.run(rowid);
     }
     s.deleteFile.run(filePath);
   }

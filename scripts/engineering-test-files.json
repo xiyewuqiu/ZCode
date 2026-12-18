@@ -166,5 +166,6 @@
   "scripts/test/builtin-capability-strip.test.mjs",
   "packages/services/test/remoteModelCapabilityPassthrough.test.ts",
   "packages/shared/test/remoteModelWireProjection.test.ts",
-  "scripts/test/prebuilt-binary-extract-tar.test.mjs"
+  "scripts/test/prebuilt-binary-extract-tar.test.mjs",
+  "scripts/test/context-index-trigram-content-mode.test.mjs"
 ]
