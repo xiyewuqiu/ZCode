@@ -11,6 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import process from "node:process";
+import { spawnSync } from "node:child_process";
 import { runCommand } from "./spawn-command.mjs";
 
 // Bugfix: Windows GNU tar（Git Bash）会把绝对路径里的盘符冒号（C:）当成远程主机名，
@@ -40,12 +41,45 @@ export function resolveTarArchiveArg(archivePath, cwd) {
 /**
  * 是否需要给 tar 加 `--force-local`。
  *
- * 只在 Windows 且归档路径是带盘符的绝对路径时需要：GNU tar 把 `X:` 前缀解释为
- * 远程主机（rsh 语义），跨盘符解包（仓库在 D:、临时目录在 C:）必失败。
- * Linux/macOS 与 Windows 上的 bsdtar 不认这个参数，所以不能无条件加。
+ * 只在 Windows 且归档路径是带盘符的绝对路径时可能需要：GNU tar 把 `X:` 前缀
+ * 解释为远程主机（rsh 语义），跨盘符解包（仓库在 D:、临时目录在 C:）必失败。
+ *
+ * 但**能不能加要问 tar 自己**：这个参数是 GNU tar 独有的，bsdtar（GitHub Actions
+ * 的 windows runner 就是它）不认，加上去会直接 `Option --force-local is not supported`
+ * 并让整个构建失败。所以这里只判断「需不需要」，实际加不加由
+ * `tarSupportsForceLocal()` 探测决定。
  */
 export function needsForceLocal(archiveArg) {
   return process.platform === "win32" && /^[A-Za-z]:\//u.test(archiveArg);
+}
+
+/** 探测结果缓存：同一个进程里没必要反复问 tar 自己的用法。 */
+let forceLocalSupport = null;
+
+/**
+ * 探测当前 tar 是否支持 `--force-local`。
+ *
+ * 为什么不按实现名猜（GNU vs bsdtar）：`process.env` 里没有可靠字段，
+ * 靠 `tar --version` 文本判断在 Windows 上还会被不同发行包的输出格式坑到。
+ * 直接看 `tar --help` 里有没有这个参数最稳——支持就加，不支持就当它不存在，
+ * 两种情况都退化成「用相对路径或直接绝对路径」的原有行为。
+ */
+export function tarSupportsForceLocal() {
+  if (forceLocalSupport !== null) return forceLocalSupport;
+  try {
+    const result = spawnSync("tar", ["--help"], { encoding: "utf8" });
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+    forceLocalSupport = output.includes("--force-local");
+  } catch {
+    // 连 --help 都跑不了：保守地认为不支持，走不需要该参数的分支。
+    forceLocalSupport = false;
+  }
+  return forceLocalSupport;
+}
+
+/** 仅供测试重置探测缓存。 */
+export function resetForceLocalSupportCache() {
+  forceLocalSupport = null;
 }
 
 export function extractPrebuiltArchive({ archivePath, archiveExt, extractDir, cwd }) {
@@ -72,12 +106,15 @@ export function extractPrebuiltArchive({ archivePath, archiveExt, extractDir, cw
 
   const tarCwd = cwd ?? process.cwd();
   const archiveArg = resolveTarArchiveArg(archivePath, tarCwd);
+  // 只有「需要」且「tar 支持」时才加：bsdtar 收到这个参数会直接报错退出，
+  // 那会把一次本来能成功的解包变成构建失败。
+  const forceLocal = needsForceLocal(archiveArg) && tarSupportsForceLocal();
   runCommand(
     "tar",
     [
       "-xzf",
       archiveArg,
-      ...(needsForceLocal(archiveArg) ? ["--force-local"] : []),
+      ...(forceLocal ? ["--force-local"] : []),
       "-C",
       toTarPosixPath(extractDir),
     ],

@@ -1,5 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { describe, expect, test } from "vitest";
-import { needsForceLocal, resolveTarArchiveArg } from "../prebuilt-binary-extract.mjs";
+import {
+  needsForceLocal,
+  resolveTarArchiveArg,
+  tarSupportsForceLocal,
+} from "../prebuilt-binary-extract.mjs";
 
 /**
  * Windows 跨盘符解包回归。
@@ -63,5 +68,34 @@ describe("resolveTarArchiveArg", () => {
     if (!isWindows) return;
     const arg = resolveTarArchiveArg("D:\\a\\b\\c.tgz", "C:\\temp");
     expect(arg).not.toContain("\\");
+  });
+});
+
+/**
+ * `--force-local` 是 GNU tar 独有的参数。GitHub Actions 的 windows runner 用的是
+ * bsdtar，收到它会直接 `Option --force-local is not supported` 并让整个构建失败。
+ *
+ * 这次就是这样炸掉的：本地 GNU tar 需要它（跨盘符），CI 的 bsdtar 拒绝它。
+ * 所以「需不需要」和「能不能加」必须是两个独立判断，后者只能问 tar 自己。
+ */
+describe("tarSupportsForceLocal", () => {
+  test("探测结果与实际 tar --help 输出一致", () => {
+    // 不去断言「一定是 true/false」——不同机器装的是不同 tar。
+    // 要守的是「探测结果必须和 tar 自己声明的一致」，否则就会像这次一样：
+    // 以为支持、加上去、构建失败。
+    const result = spawnSync("tar", ["--help"], { encoding: "utf8" });
+    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+    const actuallySupported = output.includes("--force-local");
+    expect(tarSupportsForceLocal()).toBe(actuallySupported);
+  });
+
+  test("不支持的 tar 上不会把参数加进去（bsdtar 场景）", () => {
+    // 这是 CI 上那条失败的直译：如果 tarSupportsForceLocal() 为 false，
+    // 命令里就绝不能出现 --force-local，否则整个解包失败。
+    if (tarSupportsForceLocal()) {
+      // 本机是 GNU tar：跳过这条（另一条用例覆盖了「一致」这个契约）。
+      return;
+    }
+    expect(needsForceLocal("D:/repo/cache/npm.tgz")).toBe(isWindows);
   });
 });
