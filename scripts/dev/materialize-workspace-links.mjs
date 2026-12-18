@@ -109,6 +109,35 @@ function linkPackageEntries(packageDir, destDir, manifestText) {
     }
   }
 
+  // 包根的散文件也要带过来，分两类：
+  //
+  // 1. 许可证与声明类（LICENSE/COPYING/NOTICE）：打包脚本会遍历 node_modules
+  //    里每个包，读 license 字段或这些文件来生成第三方声明。workspace 包大多没
+  //    声明 license 字段，真实 pnpm 软链能直接看到包目录里的文件，这里若不带
+  //    就会报 "Missing license for bundled dependency"。
+  //
+  // 2. 包根的脚本/样式资源（*.mjs / *.css / *.json 等）：有些源码用相对路径
+  //    引用包根文件，例如 @zcode/ui 里 `import '../lucide-colors.mjs'`。
+  //    只复制 exports 引用的 src/dist 会让这些相对引用在 node_modules 里悬空，
+  //    vite 报 "Can't resolve '../lucide-colors.mjs'"。
+  const ROOT_FILE_PATTERN =
+    /^(license|licence|copying|notice|third-party-notices)([.-]|$)|\.(mjs|cjs|js|json|css|txt|md)$/iu;
+  for (const entry of readdirSync(packageDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (entry.name === "package.json") continue; // 已在上面按需写出（可能改写）
+    if (!ROOT_FILE_PATTERN.test(entry.name)) continue;
+    const dst = join(destDir, entry.name);
+    try {
+      linkSync(join(packageDir, entry.name), dst);
+    } catch {
+      try {
+        copyFileSync(join(packageDir, entry.name), dst);
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
   // manifest 原样复制：pnpm 怎么装，这里就怎么放，不改写任何字段。
   writeFileSync(
     join(destDir, "package.json"),

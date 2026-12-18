@@ -27,6 +27,16 @@ export async function writeNotices(metafiles, destination) {
   const notices = [];
   const seen = new Set();
   for (const [directory, pkg] of [...packages].sort((a, b) => a[1].name.localeCompare(b[1].name))) {
+    // workspace 私有包不进第三方声明。
+    //
+    // 它们是本仓库自己的代码，既没有 license 字段也没有 LICENSE 文件。
+    // 真实 pnpm 软链下 esbuild 多把它们解析到 dist，因此不出现在 metafile 输入里，
+    // 这条分支长期没被触发。但用硬链接还原 node_modules 时（本机符号链接不可用），
+    // esbuild 会看到 src/*.ts 并算作输入，于是打包因为
+    // "Missing license for bundled dependency @zcode/shared@undefined" 失败——
+    // 一个与许可证无关的环境差异把整个构建挡住。按 private 过滤既修掉它，
+    // 也让声明内容更准确（不该声称打包了自家私有代码的第三方许可）。
+    if (pkg.private === true) continue;
     const key = `${pkg.name}@${pkg.version}`;
     if (seen.has(key)) continue;
     seen.add(key);
