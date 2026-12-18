@@ -41,6 +41,16 @@ export interface ExternalModelCapability {
  */
 export interface ExternalModelCapabilityLookup {
   lookup(modelId: string): ExternalModelCapability | null;
+  /**
+   * 派生某个供应商的在售模型名单，可选。
+   *
+   * 「哪些模型在售」与「某个模型能做什么」来自同一份目录，所以放在同一个接口上。
+   * 返回 null 表示无法确定（目录里找不到对应 provider 或目录尚未就绪），
+   * 调用方据此回退本地名单——绝不返回空数组冒充答案。
+   */
+  deriveModelIds?(catalogProviderId: string): readonly string[] | null;
+  /** baseUrl host → 目录 provider id，供 resolver 在未显式指定时推导。可选。 */
+  resolveProviderIdForBaseUrl?(baseUrl: string | undefined): string | null;
 }
 
 /**

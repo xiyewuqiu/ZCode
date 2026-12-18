@@ -176,6 +176,10 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
   readonly access?: ProviderAccessConfig | null;
   readonly api?: ProviderApiConfig | null;
   readonly builtinModelIds?: ProviderConfigObject["builtinModelIds"];
+  /** models.dev 里对应的 provider id；只在 baseUrl 无法反推时写。 */
+  readonly catalogProviderId?: ProviderConfigObject["catalogProviderId"];
+  /** 目录尚未收录但在售的例外模型；名单本身由目录派生。 */
+  readonly catalogModelExceptions?: ProviderConfigObject["catalogModelExceptions"];
   readonly personalModelIds?: ProviderConfigObject["personalModelIds"];
   readonly modelOrder?: ProviderConfigObject["modelOrder"];
   readonly visibility?: ProviderConfigObject["visibility"];
@@ -187,6 +191,8 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
     this.access = input.access;
     this.api = input.api;
     this.builtinModelIds = freezeModelIds(input.builtinModelIds);
+    this.catalogProviderId = input.catalogProviderId;
+    this.catalogModelExceptions = freezeModelIds(input.catalogModelExceptions);
     this.personalModelIds = freezeModelIds(input.personalModelIds);
     this.modelOrder = freezeModelIds(input.modelOrder);
     this.visibility = input.visibility;
@@ -200,6 +206,11 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       access: overlayProviderAccess(this.access, next.access),
       api: this.overlayConfig(this.api, next.api),
       builtinModelIds: this.overlayValue(this.builtinModelIds, next.builtinModelIds),
+      catalogProviderId: this.overlayValue(this.catalogProviderId, next.catalogProviderId),
+      catalogModelExceptions: this.overlayValue(
+        this.catalogModelExceptions,
+        next.catalogModelExceptions,
+      ),
       personalModelIds: this.overlayValue(this.personalModelIds, next.personalModelIds),
       modelOrder: this.overlayValue(this.modelOrder, next.modelOrder),
       visibility: this.overlayValue(this.visibility, next.visibility),
@@ -224,6 +235,8 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       access: this.access,
       api: this.api,
       builtinModelIds: this.builtinModelIds,
+      catalogProviderId: this.catalogProviderId,
+      catalogModelExceptions: this.catalogModelExceptions,
       personalModelIds: this.personalModelIds,
       modelOrder: this.modelOrder,
       visibility: this.visibility,
@@ -256,6 +269,8 @@ export class ProviderConfig extends ConfigOverlay<ProviderConfig> {
       access: this.access?.toJSON() ?? this.access,
       api: this.api?.toJSON() ?? this.api,
       builtinModelIds: this.builtinModelIds,
+      catalogProviderId: this.catalogProviderId,
+      catalogModelExceptions: this.catalogModelExceptions,
       personalModelIds: this.personalModelIds,
       modelOrder: this.modelOrder,
       visibility: this.visibility,

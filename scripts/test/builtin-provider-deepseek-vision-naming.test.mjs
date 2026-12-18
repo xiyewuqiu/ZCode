@@ -61,7 +61,7 @@ describe("deepseek 视觉能力的命名覆盖", () => {
   });
 
   for (const filename of CONFIG_FILES) {
-    test(`${filename}: 4.1 flash 在售名单里的写法都能归一化匹配`, async () => {
+    test(`${filename}: deepseek flash 的每种写法都能归一到同一键`, async () => {
       const data = JSON.parse(
         await readFile(resolve(process.cwd(), "config/provider", filename), "utf8"),
       );
@@ -70,15 +70,25 @@ describe("deepseek 视觉能力的命名覆盖", () => {
       );
       if (!provider) throw new Error("tencent-tokenhub-cn 模板必须存在");
 
-      const ids = provider.config.builtinModelIds ?? [];
-      const flashIds = ids.filter((id) => /deepseek/i.test(id) && /flash/i.test(id));
-      expect(flashIds.length, "配置里应当有 deepseek flash 模型").toBeGreaterThan(0);
+      // 名单已改为目录派生，本地只剩例外模型；所以这里检查两类来源：
+      // 目录 provider 声明本身，以及例外表里实际出现的 deepseek flash id。
+      const ids = [
+        ...(provider.config.catalogModelExceptions ?? []),
+        ...(provider.config.builtinModelIds ?? []),
+      ];
+      expect(
+        provider.config.catalogProviderId,
+        "tencent-tokenhub-cn 必须声明目录 provider，否则名单无法派生",
+      ).toBeTruthy();
 
-      // 每一种写法都必须能和配置里的实际 id 归一到同一个键；
-      // 归不上号就会落到目录查不到、退回兜底（不支持图片）的老路。
+      // 例外为空是常态（该模板的 deepseek flash 由目录提供），
+      // 此时归一化契约已由上面的纯函数用例覆盖；非空时逐个核对。
       for (const variant of DEEPSEEK_FLASH_VARIANTS) {
-        const matched = flashIds.some((id) => normalize(id) === normalize(variant));
-        expect(matched, `${variant} 无法与配置里的任何 deepseek flash id 归一化匹配`).toBe(true);
+        const matched = ids.some((id) => normalize(id) === normalize(variant));
+        // 只有在本地确实保留了同族模型时才要求命中。
+        const localHasFlash = ids.some((id) => /deepseek/i.test(id) && /flash/i.test(id));
+        if (!localHasFlash) break;
+        expect(matched, `${variant} 无法与本地保留的 deepseek flash id 归一化匹配`).toBe(true);
       }
     });
   }

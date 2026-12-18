@@ -105,6 +105,20 @@ export const providerConfigDataSchema = z
     access: providerAccessDataSchema.nullable().optional(),
     api: providerApiDataSchema.nullable().optional(),
     builtinModelIds: modelIdsDataSchema,
+    /**
+     * 该供应商在 models.dev 里对应的 provider id。
+     *
+     * 只在 baseUrl 无法反推时写（同一 host 挂多个产品、或目录缺 api 字段）。
+     * 这是产品身份映射，不是模型清单：上游发新模型不需要改它。
+     */
+    catalogProviderId: z.string().min(1).nullable().optional(),
+    /**
+     * 目录尚未收录、但确认在售的模型。
+     *
+     * 名单以目录派生为主（见 resolver 的 resolveBuiltinModelIds），这里只放
+     * 目录查不到的例外。这样上游发的新模型不必有人改 JSON 就能出现在列表里。
+     */
+    catalogModelExceptions: modelIdsDataSchema,
     personalModelIds: modelIdsDataSchema,
     modelOrder: modelIdsDataSchema,
     visibility: providerVisibilityDataSchema.nullable().optional(),

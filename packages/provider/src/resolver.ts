@@ -269,7 +269,16 @@ export class ProviderConfigResolver {
         });
       }
       issues.push(...providerIssues);
-      const builtinModelIds = config.builtinModelIds ?? [];
+      // 在售名单：目录派生为主，本地只保留目录查不到的例外。
+      //
+      // 过去 `builtinModelIds` 是手抄的上游模型表——上游发新模型就得有人改 JSON，
+      // 改慢了用户就看不到。现在名单从 models.dev 派生：目录里该 provider 下的
+      // 对话模型即为在售集合；本地 JSON 只留 `catalogModelExceptions`，
+      // 用来表达「目录还没收录、但我们确认在售」的极少数模型。
+      //
+      // 目录不可用时 `resolveBuiltinModelIds` 会原样返回本地名单，
+      // 行为退回改造前，绝不让用户因为网络问题看不到任何模型。
+      const builtinModelIds = resolveBuiltinModelIds(config, externalCapabilities);
       const personalModelIds = config.personalModelIds ?? [];
       const builtinIdsInOrder = uniqueInOrder(builtinModelIds);
       const builtinIds = new Set(builtinIdsInOrder);
@@ -389,6 +398,53 @@ function uniqueInOrder(modelIds: readonly ModelId[]): readonly ModelId[] {
     seen.add(modelId);
     return true;
   });
+}
+
+/**
+ * 计算某个供应商的在售模型名单。
+ *
+ * 顺序：目录派生 → 合并本地例外 → 目录不可用时退回本地名单。
+ *
+ * 为什么以目录为主：`builtinModelIds` 曾经是手抄的上游模型表，上游发新模型
+ * 就得有人改 JSON，改慢一步用户就看不到新模型。这件事 models.dev 做得更好——
+ * 它由社区持续维护同一份事实。
+ *
+ * 本地仍然保留两样东西，因为它们不是「上游有哪些模型」：
+ * - `catalogProviderId`：这个模板对应目录里的哪个 provider（产品身份，一行一个）；
+ * - `catalogModelExceptions`：目录尚未收录、但确认在售的极少数模型。
+ *
+ * 关键约束：目录派生失败时**必须**返回本地名单而不是空数组。
+ * 返回空数组会让用户在离线或目录改版时突然一个模型都看不到——
+ * 那比名单稍微过时严重得多。
+ */
+function resolveBuiltinModelIds(
+  config: ProviderConfig,
+  capabilities: ExternalModelCapabilityLookup | null,
+): readonly ModelId[] {
+  const local = config.builtinModelIds ?? [];
+  if (!capabilities?.deriveModelIds) return local;
+
+  const catalogProviderId =
+    config.catalogProviderId?.trim() ||
+    (config.api?.baseUrl
+      ? capabilities.resolveProviderIdForBaseUrl?.(config.api.baseUrl) ?? null
+      : null);
+  if (!catalogProviderId) return local;
+
+  const derived = capabilities.deriveModelIds(catalogProviderId);
+  // deriveModelIds 返回 null 表示「无法确定」，不是「一个都没有」。
+  if (!derived) return local;
+
+  const exceptions = config.catalogModelExceptions ?? [];
+  const seen = new Set<ModelId>();
+  const merged: ModelId[] = [];
+  // 例外在前：它们是产品明确要保留的模型，不应该因为目录顺序而后移。
+  for (const modelId of [...exceptions, ...derived]) {
+    if (seen.has(modelId)) continue;
+    seen.add(modelId);
+    merged.push(modelId);
+  }
+  return merged;
 }
 
 function resolveProviderOrder(

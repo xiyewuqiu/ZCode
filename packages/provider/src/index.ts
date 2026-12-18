@@ -7,6 +7,7 @@ export * from "./config/index.js";
 export * from "./facades.js";
 export * from "./effective-model-selection.js";
 export * from "./external-model-capability.js";
+export * from "./model-roster-derivation.js";
 export * from "./model-selection-config.js";
 export * from "./owned-order.js";
 export * from "./resolver.js";

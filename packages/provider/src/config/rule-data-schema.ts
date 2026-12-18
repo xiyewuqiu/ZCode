@@ -95,7 +95,16 @@ export const providerConfigRuleSchema = z
   .strict();
 export const providerTemplateConfigRuleSchema = providerTemplateDataSchema.extend({
   config: providerConfigDataSchema
-    .pick({ logo: true, access: true, api: true, builtinModelIds: true })
+    .pick({
+      logo: true,
+      access: true,
+      api: true,
+      builtinModelIds: true,
+      // 名单已改为目录派生：模板要声明自己对应目录里哪个 provider，
+      // 以及目录尚未收录的例外模型。
+      catalogProviderId: true,
+      catalogModelExceptions: true,
+    })
     .extend({
       access: apiKeyAccessDataSchema.omit({ apiKey: true }).nullable().optional(),
     }),

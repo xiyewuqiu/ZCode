@@ -101,12 +101,37 @@ describe.each(FILES)("Built-in 配置的能力剥离（%s）", (file) => {
     }
   });
 
-  it("在售名单与下架标记仍然本地维护", () => {
-    // 名单是产品策展（哪些模型允许选），不是能力事实。
+  it("名单来源是目录派生，本地只剩产品身份与例外", () => {
+    // 名单不再本地维护：每个模板声明「对应目录里哪个 provider」，
+    // 本地只留目录尚未收录的例外模型。
+    //
+    // 这条用例守的是「不许回退成手工全量枚举」——如果谁又往 builtinModelIds
+    // 里塞一份长名单，说明有人重新开始手抄上游，那就该当场失败。
     const templates = release.config.providerConfigRules.templateRules;
     expect(templates.length).toBeGreaterThan(0);
-    const withModels = templates.filter((rule) => (rule.config?.builtinModelIds ?? []).length > 0);
-    expect(withModels.length).toBe(templates.length);
+
+    const withCatalog = templates.filter((rule) => Boolean(rule.config?.catalogProviderId));
+    const withoutCatalog = templates.filter((rule) => !rule.config?.catalogProviderId);
+    // 目录里没有对应 provider 的模板（如 qwen-token-plan-team-cn）只能留本地名单，
+    // 这类模板必须用例外表显式说明，不能悄悄留一份全量名单。
+    expect(withCatalog.length + withoutCatalog.length).toBe(templates.length);
+    expect(withCatalog.length).toBeGreaterThan(0);
+
+    for (const rule of withoutCatalog) {
+      const exceptions = rule.config?.catalogModelExceptions ?? [];
+      expect(
+        exceptions.length,
+        `${rule.templateId} 没有 catalogProviderId，必须用 catalogModelExceptions 说明在售模型`,
+      ).toBeGreaterThan(0);
+    }
+
+    // 手工全量枚举的回归防线：单个模板的本地名单不应该再是长列表。
+    const oversized = templates.filter((rule) => (rule.config?.builtinModelIds ?? []).length > 10);
+    expect(
+      oversized.map((rule) => rule.templateId),
+      "这些模板的 builtinModelIds 又变长了，说明名录回退成了手工维护",
+    ).toEqual([]);
+
     const disabled = release.config.modelConfigRules.templateModelRules.filter(
       (rule) => rule.config?.enabled === false,
     );

@@ -437,6 +437,15 @@ function createEmptyModel(): ProviderSettingsFormModel {
   };
 }
 
+/**
+ * 候选超过这个数量时不再默认全选。
+ *
+ * 各家自己的网关通常只返回个位数到几十个模型，全选是合理默认；
+ * 但 openrouter 这类聚合商有三百多个，默认全选会把用户从没听过的模型
+ * 一次性塞进配置——列表变长、选择失去意义。超过这条线让用户自己挑。
+ */
+const AUTO_SELECT_LIMIT = 30;
+
 export function ProviderModelsSection({
   providerId,
   providerName,
@@ -603,9 +612,17 @@ export function ProviderModelsSection({
       setRemoteEndpoint(result.endpoint);
       setRemoteCandidates(candidates);
       setRemotePanelOpen(true);
-      // 默认勾选「远程有、本地没有」的项：这是用户点这个按钮最可能想要的结果。
+      // 默认勾选策略随候选规模变化：
+      //
+      // 候选少（拉的是某家自己的网关）时，全选是新模型最可能的意图；
+      // 候选多（openrouter 这类聚合商动辄三百多个）时，全选等于把用户从没听过
+      // 的模型全塞进配置——那既拖慢列表也让「用不用这个模型」这件事失去意义。
+      // 这种情况默认不选，让用户用搜索自己挑。
+      const newCandidates = candidates.filter((item) => !item.alreadyConfigured);
       setRemoteSelected(
-        new Set(candidates.filter((item) => !item.alreadyConfigured).map((item) => item.modelId)),
+        newCandidates.length > AUTO_SELECT_LIMIT
+          ? new Set()
+          : new Set(newCandidates.map((item) => item.modelId)),
       );
     } catch (error) {
       setRemoteFetchError(error instanceof Error ? error.message : String(error));

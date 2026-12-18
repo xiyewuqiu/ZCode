@@ -18,7 +18,11 @@
  */
 
 import {
+  buildCatalogBaseUrlIndex,
+  deriveSelectableModelIds,
   normalizeModelIdForCatalog,
+  resolveCatalogProviderId,
+  type CatalogProviderRecord,
   type ExternalModelCapability,
   type ExternalModelCapabilityLookup,
 } from "@zcode/provider";
@@ -104,9 +108,18 @@ export interface ExternalModelCatalogOptions {
  */
 export class ExternalModelCatalog implements ExternalModelCapabilityLookup {
   readonly #byNormalizedId: ReadonlyMap<string, ExternalModelCapability>;
+  /** 目录 provider id → 原始记录，用于派生在售名单。 */
+  readonly #providersById: ReadonlyMap<string, CatalogProviderRecord>;
+  readonly #baseUrlIndex: ReadonlyMap<string, readonly string[]>;
 
-  constructor(byNormalizedId: ReadonlyMap<string, ExternalModelCapability>) {
+  constructor(
+    byNormalizedId: ReadonlyMap<string, ExternalModelCapability>,
+    providersById: ReadonlyMap<string, CatalogProviderRecord> = new Map(),
+    baseUrlIndex: ReadonlyMap<string, readonly string[]> = new Map(),
+  ) {
     this.#byNormalizedId = byNormalizedId;
+    this.#providersById = providersById;
+    this.#baseUrlIndex = baseUrlIndex;
   }
 
   get size(): number {
@@ -116,16 +129,42 @@ export class ExternalModelCatalog implements ExternalModelCapabilityLookup {
   lookup(modelId: string): ExternalModelCapability | null {
     return this.#byNormalizedId.get(normalizeModelIdForCatalog(modelId)) ?? null;
   }
+
+  /**
+   * 派生某供应商的在售模型名单。
+   *
+   * 返回 null 而不是空数组表示「无法确定」：目录里没有这个 provider 时，
+   * 调用方必须回退本地名单。把「查不到」当成「一个都没有」会让用户在目录
+   * 改版或离线时突然失去所有模型——那是最糟的失败方式。
+   */
+  deriveModelIds(catalogProviderId: string): readonly string[] | null {
+    const provider = this.#providersById.get(catalogProviderId);
+    if (!provider) return null;
+    return deriveSelectableModelIds(provider);
+  }
+
+  /** baseUrl → 目录 provider id。找不到返回 null（调用方回退本地名单）。 */
+  resolveProviderIdForBaseUrl(baseUrl: string | undefined): string | null {
+    const providers: Record<string, CatalogProviderRecord> = {};
+    for (const [id, record] of this.#providersById) providers[id] = record;
+    return resolveCatalogProviderId({
+      baseUrl,
+      baseUrlIndex: this.#baseUrlIndex,
+      catalog: providers,
+    });
+  }
 }
 
 /** 解析 models.dev 原始 JSON 成 lookup；结构不符时返回 null。 */
 export function parseExternalModelCatalog(payload: unknown): ExternalModelCatalog | null {
   if (!payload || typeof payload !== "object") return null;
   const byNormalizedId = new Map<string, ExternalModelCapability>();
-  for (const provider of Object.values(payload as Record<string, unknown>)) {
+  const providersById = new Map<string, CatalogProviderRecord>();
+  for (const [providerId, provider] of Object.entries(payload as Record<string, unknown>)) {
     if (!provider || typeof provider !== "object") continue;
     const models = (provider as { models?: unknown }).models;
     if (!models || typeof models !== "object") continue;
+    providersById.set(providerId, provider as CatalogProviderRecord);
     for (const [modelId, raw] of Object.entries(models as Record<string, unknown>)) {
       if (!raw || typeof raw !== "object") continue;
       const key = normalizeModelIdForCatalog(modelId);
@@ -133,7 +172,17 @@ export function parseExternalModelCatalog(payload: unknown): ExternalModelCatalo
       byNormalizedId.set(key, toCapability(raw as ModelsDevModel));
     }
   }
-  return byNormalizedId.size > 0 ? new ExternalModelCatalog(byNormalizedId) : null;
+  if (byNormalizedId.size === 0) return null;
+  // baseUrl 索引在解析期一次建好：名单派生发生在每次 Registry 解析的同步路径上，
+  // 不能在那里重新遍历 330 个 provider。
+  const baseUrlIndex = buildCatalogBaseUrlIndex(
+    Object.fromEntries(providersById) as Record<string, CatalogProviderRecord>,
+  );
+  return new ExternalModelCatalog(
+    byNormalizedId,
+    providersById,
+    baseUrlIndex as ReadonlyMap<string, readonly string[]>,
+  );
 }
 
 export interface ExternalModelCatalogLoaderOptions extends ExternalModelCatalogOptions {

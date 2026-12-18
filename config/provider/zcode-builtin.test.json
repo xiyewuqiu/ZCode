@@ -19,15 +19,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.z.ai/api/anthropic"
             },
-            "builtinModelIds": [
-              "GLM-5.4",
-              "GLM-5.3",
-              "GLM-5.3-Flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "zai"
-            }
+            },
+            "catalogProviderId": "zai-coding-plan",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -45,16 +43,13 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://api.z.ai/api/paas/v4"
             },
-            "builtinModelIds": [
-              "GLM-5.4",
-              "GLM-5.3",
-              "GLM-5.3-Flash",
-              "glm-5.3-flashx"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "zai"
-            }
+            },
+            "catalogProviderId": "zai",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -72,15 +67,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://open.bigmodel.cn/api/anthropic"
             },
-            "builtinModelIds": [
-              "GLM-5.4",
-              "GLM-5.3",
-              "GLM-5.3-Flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "bigmodel"
-            }
+            },
+            "catalogProviderId": "zhipuai-coding-plan",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -98,15 +91,13 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://open.bigmodel.cn/api/paas/v4"
             },
-            "builtinModelIds": [
-              "GLM-5.4",
-              "GLM-5.3",
-              "GLM-5.3-Flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "bigmodel"
-            }
+            },
+            "catalogProviderId": "zhipuai",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -124,17 +115,16 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.moonshot.cn/anthropic"
             },
-            "builtinModelIds": [
-              "kimi-k3.1-pro",
-              "kimi-k3.1-pro-highspeed",
-              "kimi-k3",
-              "kimi-k2.7-code",
-              "kimi-k2.6"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "moonshot-kimi"
-            }
+            },
+            "catalogProviderId": "moonshotai-cn",
+            "catalogModelExceptions": [
+              "kimi-k2.7-code",
+              "kimi-k2.6"
+            ]
           }
         },
         {
@@ -152,18 +142,16 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://api.kimi.com/coding/v1"
             },
-            "builtinModelIds": [
-              "k3.1-pro",
-              "k3.1-pro-highspeed",
-              "k3",
-              "k3-256k",
-              "kimi-for-coding",
-              "kimi-for-coding-highspeed"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "moonshot-kimi"
-            }
+            },
+            "catalogProviderId": "kimi-code-plan-cn",
+            "catalogModelExceptions": [
+              "k3",
+              "k3-256k"
+            ]
           }
         },
         {
@@ -181,18 +169,16 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://api.kimi.ai/coding/v1"
             },
-            "builtinModelIds": [
-              "k3.1-pro",
-              "k3.1-pro-highspeed",
-              "k3",
-              "k3-256k",
-              "kimi-for-coding",
-              "kimi-for-coding-highspeed"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "moonshot-kimi"
-            }
+            },
+            "catalogProviderId": "kimi-code-plan-global",
+            "catalogModelExceptions": [
+              "k3",
+              "k3-256k"
+            ]
           }
         },
         {
@@ -210,14 +196,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.minimaxi.com/anthropic"
             },
-            "builtinModelIds": [
-              "MiniMax-M4",
-              "MiniMax-M3.1-Flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "minimax"
-            }
+            },
+            "catalogProviderId": "minimax",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -235,14 +220,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.minimax.cn/anthropic"
             },
-            "builtinModelIds": [
-              "MiniMax-M4",
-              "MiniMax-M3.1-Flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "minimax"
-            }
+            },
+            "catalogProviderId": "minimax-cn-coding-plan",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -260,14 +244,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.deepseek.com/anthropic"
             },
-            "builtinModelIds": [
-              "deepseek-flash",
-              "deepseek-v4-pro"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "deepseek"
-            }
+            },
+            "catalogProviderId": "deepseek",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -285,14 +268,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://dashscope.aliyuncs.com/apps/anthropic"
             },
-            "builtinModelIds": [
-              "qwen3.8-max",
-              "qwen3.8-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "alibaba-model-studio"
-            }
+            },
+            "catalogProviderId": "alibaba-cn",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -310,14 +292,13 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
             },
-            "builtinModelIds": [
-              "qwen3.8-max",
-              "qwen3.8-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "alibaba-model-studio"
-            }
+            },
+            "catalogProviderId": "alibaba",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -335,13 +316,13 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://coding.dashscope.aliyuncs.com/v1"
             },
-            "builtinModelIds": [
-              "qwen3.7-plus"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "alibaba-model-studio"
-            }
+            },
+            "catalogProviderId": "alibaba-coding-plan-cn",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -359,14 +340,15 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
             },
-            "builtinModelIds": [
-              "qwen3.8-max",
-              "qwen3.8-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "alibaba-model-studio"
-            }
+            },
+            "catalogModelExceptions": [
+              "qwen3.8-max",
+              "qwen3.8-flash"
+            ]
           }
         },
         {
@@ -384,14 +366,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.xiaomimimo.com/anthropic"
             },
-            "builtinModelIds": [
-              "mimo-v2.6-pro",
-              "mimo-v2.6-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "xiaomi-mimo"
-            }
+            },
+            "catalogProviderId": "xiaomi",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -409,14 +390,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://token-plan-cn.xiaomimimo.com/anthropic"
             },
-            "builtinModelIds": [
-              "mimo-v2.6-pro",
-              "mimo-v2.6-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "xiaomi-mimo"
-            }
+            },
+            "catalogProviderId": "xiaomi-token-plan-cn",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -434,27 +414,15 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://tokenhub.tencentmaas.com/v1"
             },
-            "builtinModelIds": [
-              "hy3",
-              "minimax-m4",
-              "minimax-m3.1-flash",
-              "glm-5.4",
-              "glm-5.3",
-              "glm-5.3-flash",
-              "glm-5.3-flashx",
-              "kimi-k3.1-pro",
-              "kimi-k3.1-pro-highspeed",
-              "kimi-k3",
-              "deepseek-v4.1-flash",
-              "deepseek-v4-pro",
-              "mimo-v2.6-pro",
-              "mimo-v2.6-flash",
-              "step-5"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "tencent-cloud"
-            }
+            },
+            "catalogProviderId": "tencent-tokenhub",
+            "catalogModelExceptions": [
+              "hy3"
+            ]
           }
         },
         {
@@ -472,26 +440,21 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://tokenhub-intl.tencentmaas.com/v1"
             },
-            "builtinModelIds": [
-              "hy3",
-              "minimax-m3.1-flash",
-              "glm-5.4",
-              "glm-5.3",
-              "glm-5.3-flash",
-              "glm-5.3-flashx",
-              "kimi-k3.1-pro",
-              "kimi-k3.1-pro-highspeed",
-              "kimi-k3",
-              "deepseek-v4.1-flash",
-              "deepseek-v4-pro",
-              "mimo-v2.6-pro",
-              "mimo-v2.6-flash",
-              "step-5-preview"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "tencent-cloud"
-            }
+            },
+            "catalogProviderId": "tencent-token-plan-intl",
+            "catalogModelExceptions": [
+              "hy3",
+              "glm-5.3",
+              "glm-5.3-flashx",
+              "kimi-k3.1-pro-highspeed",
+              "deepseek-v4.1-flash",
+              "mimo-v2.6-pro",
+              "step-5-preview"
+            ]
           }
         },
         {
@@ -509,16 +472,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://ark.cn-beijing.volces.com/api/compatible"
             },
-            "builtinModelIds": [
-              "doubao-seed-evolving",
-              "doubao-seed-2-1-pro-260915",
-              "doubao-seed-2-1-lite-260915",
-              "doubao-seed-2-1-turbo-260628"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "volcengine"
-            }
+            },
+            "catalogProviderId": "volcengine",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -536,14 +496,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://ark.cn-beijing.volces.com/api/coding"
             },
-            "builtinModelIds": [
-              "doubao-seed-2.1-pro",
-              "doubao-seed-2.1-lite"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "volcengine"
-            }
+            },
+            "catalogProviderId": "volcengine-coding-plan",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -561,14 +520,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://ark.cn-beijing.volces.com/api/plan"
             },
-            "builtinModelIds": [
-              "doubao-seed-2.1-pro",
-              "doubao-seed-2.1-lite"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "volcengine"
-            }
+            },
+            "catalogProviderId": "volcengine-coding-plan",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -586,14 +544,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.stepfun.com"
             },
-            "builtinModelIds": [
-              "step-5-preview",
-              "step-3.7-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "stepfun"
-            }
+            },
+            "catalogProviderId": "stepfun",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -611,14 +568,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.stepfun.com/step_plan"
             },
-            "builtinModelIds": [
-              "step-5-preview",
-              "step-3.7-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "stepfun"
-            }
+            },
+            "catalogProviderId": "stepfun",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -636,17 +592,13 @@
               "type": "openai-responses",
               "baseUrl": "https://api.openai.com/v1"
             },
-            "builtinModelIds": [
-              "gpt-6-astra",
-              "gpt-5.6-terra",
-              "gpt-6.1-sol",
-              "gpt-6.1-terra",
-              "gpt-6-luna"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "openai"
-            }
+            },
+            "catalogProviderId": "openai",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -664,16 +616,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://api.anthropic.com/v1"
             },
-            "builtinModelIds": [
-              "claude-fable-5-1",
-              "claude-opus-5-5",
-              "claude-sonnet-5-5",
-              "claude-haiku-5-5"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "anthropic"
-            }
+            },
+            "catalogProviderId": "anthropic",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -691,14 +640,15 @@
               "type": "openai-responses",
               "baseUrl": "https://api.x.ai/v1"
             },
-            "builtinModelIds": [
-              "grok-build-0.1",
-              "grok-4.7"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "xai"
-            }
+            },
+            "catalogProviderId": "xai",
+            "catalogModelExceptions": [
+              "grok-build-0.1"
+            ]
           }
         },
         {
@@ -716,16 +666,15 @@
               "type": "google-interactions",
               "baseUrl": "https://generativelanguage.googleapis.com/v1beta"
             },
-            "builtinModelIds": [
-              "gemini-4-carbon",
-              "gemini-4-neon",
-              "gemini-4-hydrogen",
-              "gemini-4-argon"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "google"
-            }
+            },
+            "catalogProviderId": "google",
+            "catalogModelExceptions": [
+              "gemini-4-argon"
+            ]
           }
         },
         {
@@ -743,15 +692,13 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://api.siliconflow.cn/v1"
             },
-            "builtinModelIds": [
-              "zai-org/GLM-5.3",
-              "deepseek-ai/DeepSeek-V4-Flash",
-              "moonshotai/Kimi-K2.7-Code"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "siliconflow"
-            }
+            },
+            "catalogProviderId": "siliconflow-cn",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -769,34 +716,15 @@
               "type": "anthropic-messages",
               "baseUrl": "https://openrouter.ai/api"
             },
-            "builtinModelIds": [
-              "minimax/minimax-m4",
-              "minimax/minimax-m3.1-flash",
-              "moonshotai/kimi-k3.1-pro",
-              "anthropic/claude-fable-5.1",
-              "openai/gpt-6-astra",
-              "deepseek/deepseek-v4-pro",
-              "moonshotai/kimi-k3",
-              "z-ai/glm-5.3",
-              "qwen/qwen3.8-max",
-              "openai/gpt-6.1-sol",
-              "openai/gpt-6-luna",
-              "anthropic/claude-opus-5.5",
-              "anthropic/claude-sonnet-5.5",
-              "anthropic/claude-haiku-5.5",
-              "x-ai/grok-4.7",
-              "z-ai/glm-5.3-flashx",
-              "xiaomi/mimo-v2.6-pro",
-              "xiaomi/mimo-v2.6-flash",
-              "google/gemini-4-carbon",
-              "google/gemini-4-neon",
-              "google/gemini-4-hydrogen",
-              "google/gemini-4-argon"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "openrouter"
-            }
+            },
+            "catalogProviderId": "openrouter",
+            "catalogModelExceptions": [
+              "qwen/qwen3.8-max"
+            ]
           }
         },
         {
@@ -814,14 +742,13 @@
               "type": "openai-responses",
               "baseUrl": "https://opencode.ai/zen/go/v1"
             },
-            "builtinModelIds": [
-              "gpt-6-luna",
-              "grok-4.7"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "opencode"
-            }
+            },
+            "catalogProviderId": "opencode-go",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -839,17 +766,13 @@
               "type": "anthropic-messages",
               "baseUrl": "https://opencode.ai/zen/go/v1"
             },
-            "builtinModelIds": [
-              "minimax-m4",
-              "minimax-m3.1-flash",
-              "qwen3.8-max",
-              "qwen3.8-flash",
-              "claude-haiku-5-5"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "opencode"
-            }
+            },
+            "catalogProviderId": "opencode-go",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -867,21 +790,15 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://opencode.ai/zen/go/v1"
             },
-            "builtinModelIds": [
-              "kimi-k3.1-pro",
-              "glm-5.3-flash",
-              "glm-5.3",
-              "kimi-k3",
-              "kimi-k2.7-code",
-              "deepseek-v4.1-flash",
-              "deepseek-v4-pro",
-              "mimo-v2.6-pro",
-              "mimo-v2.6-flash"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "opencode"
-            }
+            },
+            "catalogProviderId": "opencode-go",
+            "catalogModelExceptions": [
+              "kimi-k2.7-code"
+            ]
           }
         },
         {
@@ -899,13 +816,13 @@
               "type": "google-generative-ai",
               "baseUrl": "https://opencode.ai/inference/go/google/v1beta"
             },
-            "builtinModelIds": [
-              "gemini-4-argon"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "opencode"
-            }
+            },
+            "catalogProviderId": "opencode-go",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -923,16 +840,13 @@
               "type": "openai-responses",
               "baseUrl": "https://opencode.ai/zen/v1"
             },
-            "builtinModelIds": [
-              "gpt-6-astra",
-              "gpt-6.1-sol",
-              "gpt-6-luna",
-              "grok-4.7"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "opencode"
-            }
+            },
+            "catalogProviderId": "opencode",
+            "catalogModelExceptions": []
           }
         },
         {
@@ -950,19 +864,15 @@
               "type": "anthropic-messages",
               "baseUrl": "https://opencode.ai/zen/v1"
             },
-            "builtinModelIds": [
-              "claude-fable-5-1",
-              "qwen3.7-max",
-              "qwen3.6-plus",
-              "qwen3.5-plus",
-              "claude-opus-5-5",
-              "claude-sonnet-5-5",
-              "claude-haiku-5-5"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "opencode"
-            }
+            },
+            "catalogProviderId": "opencode",
+            "catalogModelExceptions": [
+              "qwen3.7-max"
+            ]
           }
         },
         {
@@ -980,23 +890,20 @@
               "type": "openai-chat-completions",
               "baseUrl": "https://opencode.ai/zen/v1"
             },
-            "builtinModelIds": [
-              "kimi-k3",
-              "minimax-m3",
-              "deepseek-v4-pro",
+            "builtinModelIds": [],
+            "logo": {
+              "type": "builtin",
+              "key": "opencode"
+            },
+            "catalogProviderId": "opencode",
+            "catalogModelExceptions": [
               "glm-5.2",
-              "big-pickle",
               "mimo-v2.5-free",
               "hy3-free",
               "ling-3.0-flash-fin-free",
               "nemotron-3-ultra-free",
-              "muse-spark-1.2-contributor-free",
-              "mimo-v2.6-flash-free"
-            ],
-            "logo": {
-              "type": "builtin",
-              "key": "opencode"
-            }
+              "muse-spark-1.2-contributor-free"
+            ]
           }
         },
         {
@@ -1014,16 +921,13 @@
               "type": "google-generative-ai",
               "baseUrl": "https://opencode.ai/inference/google/v1beta"
             },
-            "builtinModelIds": [
-              "gemini-4-carbon",
-              "gemini-4-neon",
-              "gemini-4-hydrogen",
-              "gemini-4-argon"
-            ],
+            "builtinModelIds": [],
             "logo": {
               "type": "builtin",
               "key": "opencode"
-            }
+            },
+            "catalogProviderId": "opencode",
+            "catalogModelExceptions": []
           }
         }
       ],
