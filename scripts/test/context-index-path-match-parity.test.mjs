@@ -111,10 +111,14 @@ describe("findFilePathsMatching", () => {
     }
   });
 
-  test("大小写不敏感（token 大写也能命中小写路径）", () => {
+  test("token 大小写敏感：只 lower 化路径，token 由调用方给成小写", () => {
+    // 既有契约：实现只对 file_path 做 toLowerCase()，token 原样参与 includes。
+    // 调用方（hybridQuery 的 termTokens）本身就产出小写。钉住它，
+    // 避免有人"顺手"把 token 也 lower 化而改变命中集。
     const { store, cleanup } = openStoreWithPaths(SAMPLE_PATHS);
     try {
-      expect(findFilePathsMatching(store, ["PROVIDER"], 20)).toEqual(
+      expect(findFilePathsMatching(store, ["PROVIDER"], 20)).toEqual([]);
+      expect(findFilePathsMatching(store, ["provider"], 20)).toEqual(
         referenceMatch(SAMPLE_PATHS, ["provider"], 20),
       );
     } finally {

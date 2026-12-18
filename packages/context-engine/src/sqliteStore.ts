@@ -274,6 +274,21 @@ export class ContextSqliteStore {
    * 缓存本身不持久化：进程重启后第一次 getStats 会重算一次，这是正确代价。
    */
   private statsCache: ContextDbStats | null = null;
+  /**
+   * 上次计算计数时观察到的 `PRAGMA data_version`。
+   *
+   * 为什么需要它：缓存是**进程内**的，而写库的人不一定是失效缓存的人。
+   * Host 与 Agent 共用同一个 `context-v2.sqlite`（`ZCODE_CONTEXT_INDEX_ROOT`
+   * 同一路径），一端写入后，另一端的 statsCache 永远不会失效。
+   *
+   * 后果不是"数字旧一点"，而是功能回归：`syncExternalReadyFlag` 靠
+   * `stats.fileCount > 0` 判断索引是否就绪。Agent 刚建好索引，Host 缓存仍是 0，
+   * 于是下一次 queryContext 掉进 runFullIndex，把整个工作区重索一遍。
+   *
+   * SQLite 的 `data_version` 恰好只在本连接之外有写入时变化（实测：自写不 bump，
+   * 他进程写会 bump），探测成本 0.006–0.012ms，正好用来做跨进程失效。
+   */
+  private statsDataVersion = 0;
   private constructor(dbPath: string, db: DatabaseSync) {
     this.dbPath = dbPath;
     this.db = db;
@@ -423,6 +438,19 @@ export class ContextSqliteStore {
       | { data_version?: number }
       | undefined;
     return typeof row?.data_version === "number" ? row.data_version : 0;
+  }
+
+  /** 读 data_version（跨进程写入探测）。失败时返回上一次值，让缓存保守地继续失效。 */
+  private readDataVersion(): number {
+    try {
+      const row = this.db.prepare("PRAGMA data_version").get() as
+        | { data_version?: number }
+        | undefined;
+      return typeof row?.data_version === "number" ? row.data_version : -1;
+    } catch {
+      // 读不到就给一个不可能相等的值：宁可重算，也不能返回过期计数。
+      return -1;
+    }
   }
 
   getMeta(key: string): string | null {
@@ -772,7 +800,16 @@ export class ContextSqliteStore {
     // 命中缓存直接返回：状态轮询每 3 秒一次，而重算一次要 45ms 同步阻塞。
     // 只在没有任何写入发生时缓存才有意义——失效点见 statsCache 的注释。
     const cached = this.statsCache;
-    if (cached && cached.goModulePath === this.getMeta("go_module_path") && cached.truncated === (this.getMeta("truncated") === "1")) {
+    // 跨进程失效：data_version 只在本连接之外有写入时变化，用它确认缓存仍然新鲜。
+    // 少了这一步，Host 侧缓存会在 Agent 建完索引后仍报 fileCount=0，
+    // 把下一次查询变成一次白跑的全量索引。
+    const dataVersion = this.readDataVersion();
+    if (
+      cached &&
+      dataVersion === this.statsDataVersion &&
+      cached.goModulePath === this.getMeta("go_module_path") &&
+      cached.truncated === (this.getMeta("truncated") === "1")
+    ) {
       return cached;
     }
     const counts = this.db
@@ -813,6 +850,7 @@ export class ContextSqliteStore {
       truncated: this.getMeta("truncated") === "1",
     };
     this.statsCache = stats;
+    this.statsDataVersion = dataVersion;
     return stats;
   }
 

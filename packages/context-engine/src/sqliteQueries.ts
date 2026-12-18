@@ -139,14 +139,21 @@ export function queryTrigramChunks(
 /**
  * 按 token 命中文件路径的排序列表。
  *
- * 旧实现把 `SELECT file_path FROM files` 的全量结果拉进 JS，再逐条 `includes`。
- * 真实库（15775 文件）实测 11.77ms/次，而且这段开销发生在**每次** hybrid 查询上
- * （hybridQuery.ts 用它做 focus_proximity 召回），属于无条件税。
+ * 语义：命中 token 数降序 → 同分按 JS 的 localeCompare 字典序 → 取前 limit 条。
  *
- * 改成 SQL 侧过滤后实测 1.21ms/次（同一份数据、同一组 token），语义保持一致：
- * 命中 token 数降序、同分按路径字典序、取前 limit 条。
- * 多回一些候选再在 JS 里精算命中数与排序，保证与旧实现完全同序——
- * 只把「不可能命中任何 token」的行留给 SQLite 排除。
+ * 曾经尝试把过滤下推到 SQL（`instr(lower(file_path), ?)` + 候选截断）来省掉
+ * 全量拉取。实测这个方向**不成立**，两个原因都必须记住：
+ *
+ * 1. **正确性**：候选窗口截断会丢掉排序靠前的结果。真实库（15775 文件）上
+ *    「context index」共 611 个命中，前 400 行截断让 top20 丢了 7 条；
+ *    六 token 的真实 hybrid 用集丢了 19 条。检索质量静默下降，没有任何报错。
+ * 2. **性能不成立**：去掉截断后把命中数与排序交给 SQL，实测比这里慢 2–3 倍
+ *    （单 token 1.66ms -> 4.05ms，六 token 7.88ms -> 23.36ms）——每行 × token 数
+ *    的 `instr()` 调用比纯 JS `includes` 更贵。而且 SQL 的 `file_path ASC`
+ *    与 JS `localeCompare` 不同序，要完全同序只得拉回 JS 再排，等于白做。
+ *
+ * 所以保留全量拉取 + JS 排序：11.77ms 的绝对值不值得用正确性和语义漂移去换。
+ * 真要再优化，应给 files 表加 norm_path 预小写列 + FTS（schema 变更，另案评估）。
  */
 export function findFilePathsMatching(
   store: ContextSqliteStore,
@@ -154,34 +161,20 @@ export function findFilePathsMatching(
   limit: number,
 ): string[] {
   if (tokens.length === 0) return [];
-  const lowered = tokens.map((token) => token.toLowerCase());
-  // 候选上限：命中数排序需要看到全部命中行才能保证与旧实现同序，
-  // 但单 token 就能命中上千行时，多回的只是排序工作量。
-  // 取 limit 的 20 倍并设下限，兼顾正确性与内存。
-  const candidateLimit = Math.max(200, limit * 20);
-  const where = lowered.map(() => "instr(lower(file_path), ?) > 0").join(" OR ");
-  let rows: Array<{ file_path: string }>;
-  try {
-    rows = store.db
-      .prepare(`SELECT file_path FROM files WHERE ${where} LIMIT ?`)
-      .all(...lowered, candidateLimit) as Array<{ file_path: string }>;
-  } catch {
-    // 查询失败退回空集：与旧实现「查不到就返回空」的失败语义一致。
-    return [];
-  }
   const matched = new Map<string, number>();
-  for (const row of rows) {
-    const lower = row.file_path.toLowerCase();
+  const all = store.db.prepare("SELECT file_path FROM files").all() as Array<{ file_path: string }>;
+  for (const { file_path } of all) {
+    const lower = file_path.toLowerCase();
     let hits = 0;
-    for (const token of lowered) {
-      if (lower.includes(token)) hits += 1;
+    for (const t of tokens) {
+      if (lower.includes(t)) hits += 1;
     }
-    if (hits > 0) matched.set(row.file_path, hits);
+    if (hits > 0) matched.set(file_path, hits);
   }
   return [...matched.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .slice(0, limit)
-    .map(([path]) => path);
+    .map(([p]) => p);
 }
 
 export function queryMatchingSymbols(
