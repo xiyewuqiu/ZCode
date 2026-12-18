@@ -494,7 +494,17 @@ export const permissionGrantCommittedReasons = {
   guarded: "fault.permissionGrant.committed.guarded",
   yolo: "fault.permissionGrant.committed.yolo",
 } as const;
-export function committedPermissionGrantMode(reasonCode: string | undefined) {
+/**
+ * 从 ACK 原因码取出「已提交的那个权限模式」。
+ *
+ * 必须显式标注返回类型：不写的话 TS 会把两个字面量推断成 `string`，
+ * 调用方 `committedMode?: "guarded" | "yolo"` 处就报
+ * 「Type 'string' is not assignable to ...」。那个错误只在 UI 包里暴露，
+ * 容易被当成 UI 自己的问题。显式联合类型让契约在源头固定住。
+ */
+export function committedPermissionGrantMode(
+  reasonCode: string | undefined,
+): "guarded" | "yolo" | undefined {
   if (reasonCode === permissionGrantCommittedReasons.guarded) return "guarded";
   if (reasonCode === permissionGrantCommittedReasons.yolo) return "yolo";
   return undefined;

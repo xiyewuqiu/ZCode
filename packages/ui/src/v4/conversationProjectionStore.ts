@@ -41,6 +41,17 @@ import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
 const RUNTIME_RECYCLE_RETRY_DELAYS_MS = [250, 1_000, 3_000] as const;
 
 /**
+ * 「完整问题目录」补拉历史时的页数上限。
+ *
+ * 原实现是无条件 `while (true)` 拉到底：1000 轮会话按每页 200 行算会有几十页、
+ * 上万行全部驻留 renderer 内存，而问题目录只需要能定位到每一轮。
+ *
+ * 25 页 = 5000 行，按每轮约 20 行算覆盖 250 轮；超出部分用户滚到顶部时
+ * 由 `loadOlder` 按需继续补，不会丢内容。
+ */
+const LOAD_ALL_OLDER_MAX_PAGES = 25;
+
+/**
  * runtime 反复回收、退避重连额度耗尽时写入 `lastError` 的终态 code（`fault.subscription.*` 词表）。
  *
  * Bug 原因：这里原来直接存中文句子「ZCode agent runtime 已被回收，重连未成功」，会话错误面板和
@@ -1445,7 +1456,18 @@ export class ConversationProjectionStore {
     });
 
     try {
-      while (true) {
+      // 页数上限：够导航定位即可，不把整个历史搬进内存。
+      //
+      // 原实现无条件 `while (true)` 拉到底，1000 轮会话（每轮十几二十行、
+      // 每页 200 行）就是几十页、上万行全部驻留 renderer。这是「内存占用大」
+      // 与「打开问题目录后卡」的直接来源——而问题目录只需要能定位到每一轮，
+      // 不需要把每轮的完整内容都读进来。
+      //
+      // 25 页 × 200 行 = 5000 行，按每轮 20 行算够覆盖 250 轮，
+      // 对绝大多数会话已经足够；超出的部分用户滚到顶部时由 loadOlder 继续补。
+      let pagesFetched = 0;
+      while (pagesFetched < LOAD_ALL_OLDER_MAX_PAGES) {
+        pagesFetched += 1;
         const result = await this.transport.rowsRange({
           sessionId,
           beforeRowId,
@@ -1481,6 +1503,19 @@ export class ConversationProjectionStore {
         pages.push(older);
         beforeRowId = nextBeforeRowId;
         if (!result.hasMore) break;
+      }
+
+      // 触顶而不是到底：说明还有更早的历史没读。
+      // 这不是失败——问题目录已经能定位最近 250 轮，用户滚到顶部时 loadOlder 会继续补。
+      // 但必须记一条 debug，否则「目录里看不到很早的轮次」会被当成 bug 排查。
+      if (pagesFetched >= LOAD_ALL_OLDER_MAX_PAGES && pages.length >= LOAD_ALL_OLDER_MAX_PAGES) {
+        logger.debug("[v4-store] 完整问题目录补拉达到页数上限，更早历史按需加载", {
+          pagesFetched,
+          loadedRows: pages.reduce((sum, page) => sum + page.length, 0),
+          maxPages: LOAD_ALL_OLDER_MAX_PAGES,
+          totalRows: snapshot.rows.totalCount,
+          sessionId,
+        });
       }
 
       const current = this.state.snapshot;
