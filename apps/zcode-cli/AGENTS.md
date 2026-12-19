@@ -99,5 +99,11 @@
 
 以下命令从 z-code 仓库根目录执行；若当前已在 `apps/zcode-cli`，省略 `--dir apps/zcode-cli`。
 
-- CLI 代码变更除根验证矩阵外，运行 `pnpm --dir apps/zcode-cli typecheck`、`pnpm --dir apps/zcode-cli lint`，以及受影响 CLI 包与调用方的测试。用 CLI 自身的 package scripts / Turbo 选择范围，不能用根 `pnpm test:unit:affected` 代替。
-- 无法可靠确定影响范围，或修改 CLI 公共配置、测试基础设施时，运行 `pnpm --dir apps/zcode-cli test`。必要检查通过后不重复运行；纯文档、环境阻塞、提交条件均遵循根规则。
+- CLI 代码变更除根验证矩阵外，由 CI `Verify` 工作流的 CLI tests job 执行
+  `pnpm --dir apps/zcode-cli typecheck`、`pnpm --dir apps/zcode-cli lint`
+  与 `pnpm run test:cli`（= `pnpm --dir apps/zcode-cli test`，CLI 全量入口）。
+  这些命令都需要 `node_modules` 与工作区构建产物，本地不执行；本地只跑根目录的
+  零依赖静态守卫 `node scripts/verify-local.mjs`。分工见
+  [验证门禁规格](../../docs/ci/verify-gate.md)。
+- 根工程测试入口是 `pnpm test:engineering:affected`，它只覆盖 engineering 项目，
+  **不能**代替 CLI 自身的包测试；判定 CLI 是否通过只看 `Verify` 的 CLI tests job。

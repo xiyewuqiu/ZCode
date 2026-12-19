@@ -1,30 +1,151 @@
 name: Verify
 
-# 只在需要时手动触发：跑类型检查与受影响测试，验证代码正确性。
-# 与 desktop-release.yml 分工：那个负责出包，这个负责验证。
+# 仓库唯一的权威验证门禁（规格：docs/ci/verify-gate.md）。
+#
+# 分工契约：
+# - 本地只做零依赖静态守卫（pnpm verify:pre-push → scripts/verify-local.mjs），
+#   不安装依赖、不构建、不跑 tsc / oxlint / vitest。
+# - 类型检查、Lint、knip、schema、架构检查、工程测试、CLI 测试与工作区构建
+#   全部在这里执行。本地不跑这些不等于通过，远程结论才是结论。
+#   格式检查（fmt:check）暂未接入，原因见 docs/ci/verify-gate.md。
+# - 与 desktop-release.yml 分工：那个负责出包（手动），这个负责验证（push 自动）。
+#
+# 复现同一套命令：pnpm verify:ci（需要已安装依赖的环境，仅用于排查 CI 失败）。
 on:
   workflow_dispatch:
   push:
     branches: [main]
     paths:
-      - "apps/zcode-cli/**"
+      - "apps/**"
       - "packages/**"
       - "scripts/**"
+      - "docs/**"
+      - ".github/workflows/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "mise.toml"
+  pull_request:
+    branches: [main]
 
 concurrency:
-  group: verify-${{ github.ref }}
+  group: verify-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  # 比较基线只算一次，供架构检查与受影响工程测试共用，避免两边各算一套。
+  # push 用 push 之前的 SHA；PR 用 base；手动触发回落到默认分支 merge-base。
+  base:
+    name: Resolve diff base
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # merge-base 与 push before SHA 都需要完整历史。
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve base commit
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          zero="0000000000000000000000000000000000000000"
+          base=""
+
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ]; then
+            base="$PR_BASE_SHA"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$zero" ]; then
+            # force-push 后 before 可能已不可达；不可达时回落到 merge-base。
+            if git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+              base="$PUSH_BEFORE"
+            fi
+          fi
+
+          if [ -z "$base" ]; then
+            git fetch --no-tags origin "$DEFAULT_BRANCH"
+            base="$(git merge-base "origin/$DEFAULT_BRANCH" HEAD)"
+          fi
+
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "::error::无法解析有效的比较基线：$base"
+            exit 1
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+          echo "比较基线：$base（$EVENT_NAME）"
+
+  static:
+    name: Static checks
+    needs: base
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # 架构检查与受影响测试共用同一基线；由上面的 base job 统一解析。
+      ARCHITECTURE_BASE: ${{ needs.base.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # architecture:check --changed 需要基线 commit 及其历史。
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      # 零依赖守卫自身的回归；证明本地门禁清单没被悄悄拽进第三方依赖。
+      # 放在 static 而不是 CLI job：它不依赖 CLI 构建产物，且失败应尽早暴露。
+      - name: Local guard regression
+        run: pnpm run test:verify-local
+      - name: Package export map
+        run: pnpm run check:package-exports
+      # 文档里的 pnpm 命令必须指向真实脚本。删除脚本不改文档是最高频的
+      # "文档骗人"事故，pre-push 和 CI 都检查。
+      - name: Documented script references
+        run: pnpm run check:doc-scripts
+      - name: Remote target inventory
+        run: pnpm run check:e2e-remote-targets
+      - name: Stale doc phrases
+        run: pnpm run docs:stale-phrases:check
+      # fmt:check 暂不进 CI：当前基线有 8704 个文件未格式化，接入会让门禁永久红。
+      # 需要先单独做一次全量格式化提交，再把它加回来（见 docs/ci/verify-gate.md）。
+      - name: Lint
+        run: pnpm run lint
+      - name: Unresolved imports
+        run: pnpm run knip:unresolved
+      - name: SQLite schema contract
+        run: pnpm run db:schema:check
+      - name: Architecture tool regression
+        run: pnpm run test:architecture
+      # 推送工具与推送守卫的回归（affected 选择器、worktree 检查、清单检查、本地守卫）。
+      # 此前没有任何门禁执行这条命令，改动这些脚本时只能靠人工记得。
+      - name: Engineering tool regression
+        run: pnpm run test:engineering-tools
+      - name: Architecture check (changed)
+        run: pnpm run architecture:check -- --changed
+
   typecheck:
     name: Typecheck
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.2
@@ -34,13 +155,25 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      # UI 浏览器夹具使用独立 tsconfig.test.json，吃不到 tsc -b 的增量缓存；
+      # 因此单独跑，且必须 --force（CI 无 pre-push stdin，按范围判断会误跳过）。
+      - name: UI fixture typecheck
+        run: node scripts/check-ui-test-types.mjs --force
 
-  cli-tests:
-    name: CLI tests (bootstrap)
+  engineering-tests:
+    name: Engineering tests (affected)
+    needs: base
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      # CI 没有 pre-push stdin；显式基线 + --scope push 让选择器走与本地一致的路径。
+      ZCODE_AFFECTED_TEST_BASE: ${{ needs.base.outputs.sha }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 选择器需要基线 commit 可达，否则 Vitest 会退化成全量或零选择。
+          fetch-depth: 0
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
         with:
           version: 10.33.2
@@ -49,12 +182,31 @@ jobs:
           node-version: "24.22.3"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # bootstrap 通过 @zcode/adapters/config 等子路径导入工作区包，而这些包的
+      - name: Run affected engineering tests
+        run: pnpm run test:engineering:affected --scope push
+
+  cli-tests:
+    name: CLI tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.22.3"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # CLI 测试通过 @zcode/adapters/config 等子路径导入工作区包，而这些包的
       # exports 指向 dist/。pnpm install 不构建，必须先产出 dist，
       # 否则测试在加载阶段就报 ERR_MODULE_NOT_FOUND。
       - name: Build workspace packages
         # 只构建 desktop 之外的包：desktop 需要 Electron 运行时资源，与本 job 无关。
         run: pnpm -r --filter "!@zcode/desktop" build
-      - name: Run bootstrap tests
-        working-directory: apps/zcode-cli
-        run: node ../../node_modules/vitest/vitest.mjs run packages/bootstrap/tests/mcp-protocol.test.ts
+      - name: Run CLI test suites
+        # 仓库定义的 CLI 全量入口（turbo run test）；CI 是权威判定，不做本地增量取舍。
+        run: pnpm run test:cli

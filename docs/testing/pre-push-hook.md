@@ -1,38 +1,77 @@
-# Pre-push Hook
+# Pre-push Hook（本地零依赖守卫）
 
-Husky 的 `.husky/pre-push` 使用当前 PATH 中的 Node / pnpm，执行 `pnpm verify:pre-push`。
+Husky 的 `.husky/pre-push` 使用当前 PATH 中的 Node，转调 `scripts/verify-local.mjs`。
 不强制依赖 mise，也不自动安装工具、stash 工作区或跳过失败检查。
 
+**本地不跑类型检查、Lint、测试和构建。** 那些需要 `node_modules` 的重活由
+GitHub Actions 的 `Verify` 工作流承担，分工与不变量见 [验证门禁规格](../ci/verify-gate.md)。
+
 ```text
-Git push ref 输入 → 清理 Git local env → 工作区与目标检查
-                                      → 远程目标清单一致性 → lint → 过时文档措辞 → schema → 架构工具测试 → 变更架构检查 → 受影响工程测试
+Git push ref 输入 → 清理 Git local env → 工作区与推送目标
+                                      → 包导出映射 → 远程目标清单
+                                      → 过时文档措辞 → 文档 Python 调用
+                                      → 文档 LibreOffice launcher 一致性
+                                      → 通过（重活交给 Actions Verify）
 ```
 
-- 已暂存、未暂存或未跟踪修改均阻止 push；忽略 Git 已忽略的文件。
-- hook 每个非删除目标先解析为 commit，再与当前 HEAD 比较；附注标签可以指向 HEAD；删除 ref 可通过目标检查，多 ref 逐项校验。
-- hook 继续通过 ZCODE_PRE_PUSH_STDIN 传递 ref 和 SHA，架构检查与工程测试使用真实推送基线。
-- 架构基线优先级：显式参数或环境变量、CI 变量、push remote SHA、upstream merge-base、
-  默认分支 merge-base、HEAD。首次推送优先 origin/staging。具体实现见 scripts/architecture/git-base.mjs。
-- 无效的显式架构基线仍失败。工程测试保留 remote SHA / 首推 staging merge-base / 手动 upstream 的基线语义；无效基线不能静默跳过。
-- Git local env 必须先清理，避免工程测试的临时 Git 仓库误操作当前仓库。
-- 过时文档措辞检查（`pnpm docs:stale-phrases:check`，`scripts/check-stale-doc-phrases.mjs`）：规则改了以后，旧说法常留在复述这条规则的其他文档里。脚本登记已作废的说法，扫描 `docs/` 与 `apps/zcode-cli/docs/` 的 Markdown，出现即失败并指向现行规则；`docs/plans/`、`docs/v4-refactor/` 是历史记录，不检查。改规则时把旧说法加进登记表。
-- 远程目标清单一致性检查（`pnpm check:e2e-remote-targets`）直接比较内部队列声明与公开 JSON，不依赖 affected 的 import 图。只有私有 harness 目录不存在时跳过；有队列时清单缺失、损坏或漂移均阻止 push，且检查不改写文件。
-- 任何检查失败均阻止 push；工作区检查也可独立执行 node scripts/check-push-worktree.mjs。
+## 本地检查清单
+
+清单的唯一事实来源是 `scripts/verify-local.mjs` 的 `LOCAL_CHECKS`。当前六项：
+
+| 检查                      | 脚本                                     | 说明                                                                 |
+| ------------------------- | ---------------------------------------- | -------------------------------------------------------------------- |
+| 推送工作区                | `scripts/check-push-worktree.mjs`        | 已暂存、未暂存、未跟踪改动均阻止 push；忽略 Git 已忽略的文件          |
+| 包导出映射                | `scripts/check-package-exports.mjs`      | 删除源文件必须同步删除或改写 `package.json` 的 `exports`              |
+| 远程目标清单              | `scripts/check-e2e-remote-targets.mjs`   | 比较内部队列声明与公开 JSON；私有 harness 缺失时跳过                  |
+| 过时文档措辞              | `scripts/check-stale-doc-phrases.mjs`    | 登记已作废说法，扫描 `docs/` 与 `apps/zcode-cli/docs/`                  |
+| 文档 Python 调用          | `scripts/check-document-python.mjs`      | 必须使用选定解释器，不直接调用系统 `python3` / `pip`                   |
+| 文档 LibreOffice 启动器   | `scripts/check-document-libreoffice.mjs` | 三份文档插件的 launcher 与 profile 必须与 documents 插件逐字节一致     |
+
+- 任一检查非零退出都阻止 push；子进程被信号杀死或无法启动同样按失败处理。
+- hook 每个非删除目标先解析为 commit，再与当前 HEAD 比较；附注标签可以指向 HEAD；
+  删除 ref 可通过目标检查，多 ref 逐项校验。
+- Git local env 必须先清理，避免检查脚本里的临时 Git 仓库误操作当前仓库。
+- 工作区检查也可独立执行：`node scripts/check-push-worktree.mjs`。
+- 过时文档措辞检查：规则改了以后，旧说法常留在复述这条规则的其他文档里。脚本登记
+  已作废的说法，出现即失败并指向现行规则；`docs/plans/`、`docs/v4-refactor/` 是历史记录，
+  不检查。改规则时把旧说法加进登记表。
+- 远程目标清单检查不依赖 affected 的 import 图，有队列时清单缺失、损坏或漂移均阻止 push，
+  且检查不改写文件。
+
+## 零依赖约束
+
+本地守卫的每个脚本都**只能** import `node:` 内置模块和仓库内相对路径。
+`scripts/test/verify-local.test.mjs` 递归校验该 import 闭包，引入第三方依赖会让 CI 失败。
+
+这条约束是硬的：本地守卫一旦依赖 `node_modules`，就等于要求每次会话先安装完整依赖树，
+与 [验证门禁规格](../ci/verify-gate.md) 声明的分工冲突。
 
 ## 测试边界
 
 App 单测已按 [测试规格](unit-test-quality.md) 退役；不再提供根 test、test:unit、
 test:unit:affected、test:coverage 或 lint-staged 测试入口。
 
-- 工程 Vitest：pnpm test:engineering <文件>，精确清单见 scripts/engineering-test-files.json。
-- 工程增量：pnpm test:engineering:affected --base <任务起点>；--dry-run 可预览官方依赖图选中清单。
-  pre-push 使用 --scope push；仅选择 engineering 项目，CLI/CUA 仍走独立入口。
-  全量选择按既有规则报告跳过，不把跳过当通过；显式全量使用 pnpm test:engineering。
-- 工程执行工具回归：pnpm test:engineering-tools。
-- 架构及推送工具：pnpm test:architecture；schema：pnpm db:schema:check。
-- Node 工程测试：按受影响文件执行 node --test。
-- CUA：pnpm --filter @zcode/zcode-cua test；Agent CLI 按 apps/zcode-cli/AGENTS.md 执行。
+重活全部在 Actions `Verify` 工作流执行。需要在本地复现 CI 结论时，用
+`pnpm verify:ci`（要求已安装依赖的环境），它不是常规入口。
+
+- 工程 Vitest：`pnpm test:engineering <文件>`，精确清单见 `scripts/engineering-test-files.json`。
+- 工程增量：`pnpm test:engineering:affected --base <任务起点>`；`--dry-run` 可预览官方依赖图选中清单。
+  仅选择 engineering 项目，CLI/CUA 仍走独立入口。
+  全量选择按既有规则报告跳过，不把跳过当通过；显式全量使用 `pnpm test:engineering`。
+- 工程执行工具回归：`pnpm test:engineering-tools`。
+- 架构及推送工具：`pnpm test:architecture`；schema：`pnpm db:schema:check`。
+- 本地守卫回归：`pnpm test:verify-local`。
+- CUA：`pnpm --filter @zcode/zcode-cua test`；Agent CLI 按 `apps/zcode-cli/AGENTS.md` 执行。
 - 桌面与浏览器验收保留既有入口及生命周期，不由工程检查代替。
 
 工程 Vitest 使用独立进程串行执行真实 IO 测试，避免并发 Git、构建和原生模块互相干扰。
 未执行、零收集、平台跳过或环境失败均不代表测试通过。日常只运行受影响工程测试，不默认全量。
+
+## 查看远程结论
+
+```sh
+gh run list --workflow verify.yml --limit 5
+gh run view <run-id> --log-failed
+```
+
+本地通过只代表静态一致性没问题。`Verify` 未跑完或未通过时，不能宣称改动已验证。

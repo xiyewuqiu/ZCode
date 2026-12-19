@@ -60,11 +60,11 @@ pnpm architecture:context <module-id>
 pnpm architecture:adopt <module-id> --root <dir> [--layer domain|app|adapters|ui] [--owner <group>]
 ```
 
-`--changed` 的比较基线按顺序选择：`--base <sha>` 或 `ZCODE_PRE_PUSH_BASE` > CI 合并请求变量（`CI_MERGE_REQUEST_DIFF_BASE_SHA` 等）> pre-push stdin 的远端 sha > `@{upstream}` > 默认分支 merge-base（由 `scripts/architecture/default-branch.mjs` 维护，`origin/staging` 优先）> `HEAD`。报告第二行打印实际使用的基线。2026-09 review 发现首版只用 `git diff HEAD`，CI 干净 checkout 与 pre-push 时差异为空，门禁实际只检查环；已修复。
+`--changed` 的比较基线按顺序选择：`--base <sha>` 或 `ZCODE_PRE_PUSH_BASE` 等显式变量 > CI 变量（`ARCHITECTURE_BASE`，由 `Verify` 工作流的 `base` job 统一解析；兼容 `CI_MERGE_REQUEST_DIFF_BASE_SHA` 等）> pre-push stdin 的远端 sha > `@{upstream}` > 默认分支 merge-base（由 `scripts/architecture/default-branch.mjs` 维护，`origin/staging` 优先）> `HEAD`。报告第二行打印实际使用的基线。2026-09 review 发现首版只用 `git diff HEAD`（工作树 vs HEAD），CI 干净 checkout 与 pre-push 时改动已提交，差异为空，scoped 违规只剩 cycle 等 global 规则，门禁实际不工作；已修复。
 
 `architecture:adopt` 把一个目录登记为 managed 模块：从真实 import 反推 `requires`、生成缺失的四件套骨架（`module.ts`、`contract.ts`、`contract.example.ts`、`CONTRACT.md`），不再要求或生成 App 单测、在策略文件登记并保留注释。它存在的理由是让"登记模块"比"绕过规则"更便宜。
 
-本地与 CI 使用同一检查器。`--changed` 解析完整依赖图，但只对本次变更及其必要影响闭包阻断；全局策略、循环依赖和 baseline 增长始终检查。CI 不得自动刷新 baseline；`baseline:update -- --changed` 只替换变更闭包内的条目，不会丢弃闭包之外的记录。违规与 baseline 中的文件路径都是相对仓库根的 posix 路径，跨机器稳定。检查器自身的回归测试是 `pnpm test:architecture`，已接入 `verify:pre-push` 与 CI 的 lint 任务。
+本地与 CI 使用同一检查器。`--changed` 解析完整依赖图，但只对本次变更及其必要影响闭包阻断；全局策略、循环依赖和 baseline 增长始终检查。CI 不得自动刷新 baseline；`baseline:update -- --changed` 只替换变更闭包内的条目，不会丢弃闭包之外的记录。违规与 baseline 中的文件路径都是相对仓库根的 posix 路径，跨机器稳定。检查器自身的回归测试是 `pnpm test:architecture`，与 `architecture:check --changed` 一起由 CI `Verify` 工作流的 Static checks 任务执行（本地 pre-push 不跑，见 [验证门禁规格](../ci/verify-gate.md)）。
 
 ### Git 文件枚举与 CI 缓存
 

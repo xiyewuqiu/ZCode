@@ -18,7 +18,9 @@ Web、Provider、RPC、Client、Server 和 Source Server 中的业务 test/spec 
 - 保留独立 test:engineering（Vitest 工程检查）、test:architecture、db:schema:check、
   CLI/CUA 自有测试命令与现有 E2E 入口。根 Vitest 配置只注册工程测试和 CUA。
 - 根 `pnpm typecheck` 纳入 `packages/desktop/tsconfig.renderer-services.json`，检查 Renderer 的远程服务装配是否满足共享接口；工程回归验证该文件确实被根命令及其项目引用覆盖。该窄工程不宣称覆盖完整 Renderer，后者仍由 `tsconfig.renderer.json` 单独检查。
-- pre-push 保留工作区干净、非删除目标解析为 HEAD commit、Lint、schema、架构检查及受影响工程测试；不选择或执行 App 单测。
+- 本地 pre-push 只做零依赖静态守卫（工作区干净、非删除目标解析为 HEAD commit、包导出映射、
+  远程目标清单、文档措辞与文档解释器一致性）；Lint、schema、架构检查、类型检查与受影响工程测试
+  由 CI `Verify` 工作流执行，见 [验证门禁规格](../ci/verify-gate.md)。不选择或执行 App 单测。
 - 例外：守隐私或安全边界的定向取样，可以作为按路径触发的 MR CI job 自动执行（不进 pre-push，也不进工程 Vitest 清单），
   如 `test:auto-update-source-security`、`test:project-token-retry-after`。
   `test:agent-crash-diagnostic`（`.gitlab/ci/23-agent-crash-diagnostic.yml`）运行
@@ -60,8 +62,8 @@ App 单测路径属于退役前证据，不表示当前仍有该覆盖；历史�
 1. 记录起点，固定业务删除清单与工程保留清单；检查 CLI/CUA/E2E 和产品运行时文件未被删除或改写。
 2. 先验证架构检查器不要求 contract.test.ts，生成器不再生成它，并仍拒绝缺少其它契约文件的模块。
 3. 校验保留测试的导入、文件资源、配置与命令；清除失效的执行入口和测试专用依赖。
-4. 执行 typecheck、lint、architecture:check --changed、变更格式检查、schema 检查和受影响工程测试。
+4. 由 CI `Verify` 工作流执行 typecheck、lint、architecture:check --changed、格式检查、schema 检查和受影响工程测试。
    验证 Vitest 注册清单不含 App 业务测试，E2E 夹具仍可类型检查；有修改 E2E 接线时执行对应 E2E。
-5. 保留测试未执行或环境受限时如实说明，不能以没有测试可选当作通过。必要检查通过后本地 commit。
+5. 保留测试未执行或环境受限时如实说明，不能以没有测试可选当作通过。`Verify` 通过后本地 commit。
 
 历史逐文件质量审查规则和清理记录可从本文件 Git 历史读取；不再用旧规则要求恢复 App 单测。

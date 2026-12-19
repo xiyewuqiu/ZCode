@@ -18,7 +18,9 @@
 - `react/rules-of-hooks` 默认 `error`；2026-11-04 首次扫描发现的七个文件精确登记为
   `warn`，诊断仍可见。该例外覆盖这些文件中的同规则诊断，不是按行或按条数冻结的基线。
   后续逐文件清理并删除例外，不放宽其他规则或新增文件。
-- `pnpm lint` 自动执行这些检查；CI/pre-push 沿用同一入口。
+- `pnpm lint` 自动执行这些检查。该命令需要 `node_modules`，由 CI `Verify` 工作流的
+  Lint 任务执行；本地 pre-push 不跑 Lint（见 [验证门禁规格](../ci/verify-gate.md)），
+  因此本地不产生 Hooks 诊断，结论以 CI 的 Lint 任务为准。
 - 不使用 `lint:fix` 批量修复 Hooks。新增依赖可能重建订阅或扩大渲染范围，删除依赖
   可能移除业务上的失效条件，均须结合 owner、调用方与运行时场景判断。
 
@@ -39,7 +41,7 @@
 ## 验收
 
 工程回归：`node --test scripts/test/react-hooks-lint.test.mjs scripts/test/source-size-policy.test.mjs`。
-该回归也纳入现有 `test:architecture` 入口。验证缺失/多余依赖可见、普通文件非法
+该回归需要 `node_modules`，由 CI `Verify` 的 `test:architecture` 任务执行。验证缺失/多余依赖可见、普通文件非法
 Hook 调用阻断、精确存量文件仍告警、包内运行继承配置，以及原有插件规则不丢失。
 正确的精确依赖和完整对象依赖均保持规则原有语义，不把静态检查包装成性能证明。
 

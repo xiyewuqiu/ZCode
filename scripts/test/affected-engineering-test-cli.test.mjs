@@ -237,10 +237,12 @@ test("实际选中测试失败返回 1，无关测试不执行", async (t) => {
   assert.ok(!result.stdout.includes("UNSELECTED_TEST_EXECUTED"));
 });
 
-test("pre-push retains the engineering runner and the E2E provider seed regression", async () => {
+test("CI 保留工程测试增量入口与 E2E provider seed 回归", async () => {
   const root = resolve(fileURLToPath(new URL("../..", import.meta.url)));
   const pkg = JSON.parse(await readFile(join(root, "package.json"), "utf8"));
-  assert.match(pkg.scripts["verify:pre-push"], /test:engineering:affected --scope push/);
+  // 分工契约：重活（含工程测试增量）在 CI；本地 pre-push 只是零依赖静态守卫。
+  assert.match(pkg.scripts["verify:ci"], /test:engineering:affected --scope push/);
+  assert.equal(pkg.scripts["verify:pre-push"], "node scripts/verify-local.mjs");
   const files = JSON.parse(
     await readFile(join(root, "scripts/engineering-test-files.json"), "utf8"),
   );

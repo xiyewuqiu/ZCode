@@ -13,7 +13,7 @@
     "dev:e2e-report": "pnpm --filter @zcode/e2e-report dev",
     "dev:desktop:remote-prod": "node scripts/dev-desktop-remote-prod.mjs",
     "dev:server": "pnpm --filter @zcode/server dev",
-    "prepare": "husky && pnpm build:cua",
+    "prepare": "husky",
     "prepare:desktop-runtime": "pnpm --filter @zcode/desktop prepare:runtime-assets",
     "dep:graph": "node scripts/dependency-graph.mjs",
     "dep:refs": "node scripts/dep-refs.mjs",
@@ -27,7 +27,7 @@
     "test:e2e:container:conversation": "bash scripts/test-desktop-e2e-container.sh conversation-session-verified",
     "test:e2e:container:plugins": "bash scripts/test-desktop-e2e-container.sh plugins-verified",
     "test:docker:web-app-gateway": "node scripts/test-web-app-gateway-reset.mjs",
-    "verify:pre-push": "node scripts/check-push-worktree.mjs && pnpm run check:package-exports && pnpm run check:e2e-remote-targets && pnpm run typecheck && node scripts/check-ui-test-types.mjs --scope push && pnpm run lint && pnpm run knip:unresolved && pnpm run docs:stale-phrases:check && pnpm run db:schema:check && pnpm run test:architecture && pnpm run architecture:check -- --changed && pnpm run test:engineering:affected --scope push",
+    "verify:pre-push": "node scripts/verify-local.mjs",
     "check:package-exports": "node scripts/check-package-exports.mjs",
     "check:ui-test-types": "node scripts/check-ui-test-types.mjs",
     "knip:unresolved": "knip --include unresolved",
@@ -79,7 +79,10 @@
     "test:engineering": "vitest run --project engineering",
     "test:engineering:affected": "node scripts/run-affected-engineering-tests.mjs",
     "test:engineering-tools": "node --test scripts/test/affected-engineering-test-cli.test.mjs scripts/test/pre-push-worktree.test.mjs scripts/test/retired-app-unit-evidence.test.mjs scripts/test/e2e-remote-targets-check.test.mjs",
-    "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs"
+    "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs",
+    "verify:ci": "pnpm run test:verify-local && pnpm run check:package-exports && pnpm run check:e2e-remote-targets && pnpm run docs:stale-phrases:check && pnpm run lint && pnpm run knip:unresolved && pnpm run db:schema:check && pnpm run test:architecture && pnpm run test:engineering-tools && pnpm run architecture:check -- --changed && pnpm run typecheck && node scripts/check-ui-test-types.mjs --force && pnpm run test:engineering:affected --scope push && pnpm run test:cli",
+    "test:verify-local": "node --test scripts/test/verify-local.test.mjs",
+    "test:cli": "pnpm --dir apps/zcode-cli test"
   },
   "dependencies": {
     "border-beam": "^1.0.1",
