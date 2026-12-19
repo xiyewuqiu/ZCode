@@ -45,6 +45,17 @@ docs/cua/producer/ 对外有效的 CUA producer 文档
 
 ## 构建链路
 
+> **现状（2026-12-19）**：`packages/zcode-cua` 已是 **API-compatible placeholder**
+> （`package.json` 的 `description` 与 `README.md` 均声明本构建不含 Computer Use）。
+> 包内只有仓库根目录下的平铺 `.js` / `.d.ts` 文件，没有 `src/`、也没有 `dist/`；
+> `pnpm build:cua` 现在只是 `tsc --noEmit -p tsconfig.json`——类型检查，不产出任何文件。
+> 消费方通过 `exports` 直接解析这些平铺文件，**不需要构建步骤**。
+>
+> 根 `prepare` 只执行 `husky`，不再调用 `build:cua`：依赖安装不产生构建副作用。
+> 验证分工见 [验证门禁规格](../ci/verify-gate.md)。下文是迁移当时的记录。
+
+迁移当时的构建链路：
+
 ```
 pnpm install
   └─ zcode-cua install hook：node-gyp 编 ax_native.node（非 macOS/失败时 best-effort）
@@ -54,13 +65,16 @@ pnpm install
   └─ 通过 workspace 软链解析 @zcode/zcode-cua → dist/**
 ```
 
-`typecheck`、CUA 独立测试、`dev:desktop`、`build:cua-helper` 以及 CI 安装步骤之后都依赖 `dist` 已存在。
+`typecheck` 现在只做 `tsc --noEmit`，不再依赖 `dist` 存在。
 
-eval 的依赖回归测试同时核对 CI 安装先于 evaluator 执行，以及根 `prepare` 调用 `build:cua` 并指向 workspace producer。CI 不再单独重复执行 `pnpm build:cua`，测试不能继续要求这条已移除的命令。
+迁移当时 eval 的依赖回归测试会核对 CI 安装先于 evaluator 执行，以及根 `prepare` 调用 `build:cua`。现在根 `prepare` 只跑 `husky`，该断言已不适用。
 
 包内 lint 使用自带的 `packages/zcode-cua/.oxlintrc.json`（oxlint 默认规则，与原仓库一致），不继承根配置的 `max-lines`；根 `pnpm lint` 通过 `ignorePatterns` 跳过本包。
 
 ## CI
+
+> 下表的 job 属于迁移当时的 GitLab 流水线，本仓库不再有 `.gitlab-ci.yml`。
+> 现行验证入口是 GitHub Actions 的 `Verify` 工作流，见 [验证门禁规格](../ci/verify-gate.md)。
 
 | job                  | 触发                                                                                    | 内容                                                                     |
 | -------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |

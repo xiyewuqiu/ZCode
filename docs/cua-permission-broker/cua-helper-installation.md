@@ -94,7 +94,7 @@ TCC 身份或 release 可交付性。
 
 ```bash
 ZCODE_CUA_HELPER_RUNTIME_PACKAGE_DIR=/absolute/path/to/zcode-cua \
-  pnpm build:cua-helper -- --version <version>
+  # 历史：build:cua-helper --version <version>（当前不存在）
 ZCODE_CUA_RUNTIME_PACKAGE_DIR=/absolute/path/to/zcode-cua \
   pnpm --filter @zcode/cli build
 ```

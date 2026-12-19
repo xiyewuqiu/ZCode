@@ -1,5 +1,10 @@
 # Web App Docker Image Spec
 
+> ⛔ **已移除（2026-12-19 核实）**：Web App Docker 镜像方案不在当前仓库。
+> 没有对应的 Dockerfile（仓库仅存 `Dockerfile.desktop-e2e`，服务于桌面 E2E），
+> `docker:build:web-app` / `docker:run:web-app` 脚本不存在。
+> **本文仅作历史记录保留，不是当前实现，不要按本文构建镜像。**
+
 ## 目标
 
 提供一个本地可运行的完整 Web App Docker 镜像，包含 Web 静态资源、`@zcode/server` HTTP/WS 服务和 ZCode agent app-server。镜像用于本地 Docker 验证，不替代桌面端远控 shared-host 架构。
@@ -52,16 +57,22 @@ zcode.cjs app-server
 
 ## 本地使用
 
+> ⛔ 下列命令在当前仓库不存在，仅记录当时的入口。当前如需本地 Docker 验证，
+> 只保留 `Dockerfile.desktop-e2e` 与桌面 E2E 相关流程。
+
+历史入口（不可执行）：
+
 ```bash
-pnpm docker:build:web-app
-pnpm docker:run:web-app
+# 已不存在
+docker:build:web-app
+docker:run:web-app
 ```
 
-可覆盖变量：
+可覆盖变量（历史）：
 
 ```bash
-IMAGE=zcode-web-app:dev NODE_BASE_IMAGE=node:24-bookworm-slim pnpm docker:build:web-app
-PORT=3030 DATA_VOLUME=zcode-web-data WORKSPACE_DIR="$PWD" pnpm docker:run:web-app
+# IMAGE=zcode-web-app:dev NODE_BASE_IMAGE=node:24-bookworm-slim
+# 上述变量曾用于构建镜像；当前无对应构建入口
 ```
 
 访问 `http://localhost:3030/`。

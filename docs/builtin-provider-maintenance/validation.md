@@ -59,15 +59,19 @@ App 业务单测已退役，Provider 配置和下载器也在此范围内；不�
 以下命令从仓库根目录执行，按变更选择验证范围：
 
 ```bash
-pnpm provider:config:check-test
 pnpm typecheck
 pnpm lint
 pnpm architecture:check --changed
+pnpm test:engineering:affected --scope push
 ```
+
+配置本身没有专用校验脚本：两份 `zcode-builtin*.json` 是独立源文件，
+型号不变量由 `scripts/test/builtin-provider-*.test.mjs` 覆盖，Schema 由构建期
+`decodeZCodeBuiltinRelease()` 校验。
 
 通过现有产品 Decoder/Resolver 和自动回归工具加载正式、测试两份 Release，检查完整执行配置、参数映射及用户显式覆盖。模型回归使用本目录的测试清单，桌面继承与选择使用已有 E2E；不把生成同步检查当作模型能力验证，也不另造产品实现。
 
-普通代码变更执行 `pnpm typecheck`、`pnpm lint`、`pnpm architecture:check --changed` 和 `pnpm test:engineering:affected --base <起点commit>`。CLI 代码另执行 `pnpm --dir apps/zcode-cli typecheck`、`pnpm --dir apps/zcode-cli lint`，并使用其包脚本/Turbo 选择受影响包及调用方的测试；根工程检查不能代替 CLI 测试。CLI 范围无法可靠确定或改动公共测试基础设施时，执行 `pnpm --dir apps/zcode-cli test`。
+普通代码变更由 CI `Verify` 工作流执行 `pnpm typecheck`、`pnpm lint`、`pnpm architecture:check --changed` 和 `pnpm test:engineering:affected --scope push`。CLI 测试由同一工作流的 CLI tests job 执行 `pnpm run test:cli`；根工程检查不能代替 CLI 测试。分工与不变量见 [验证门禁规格](../ci/verify-gate.md)。本地只跑零依赖静态守卫（`pnpm verify:pre-push`），不装依赖、不构建。
 
 APP 交互变化先补桌面 E2E 场景，再实现；覆盖新增实例、已有实例继承、显式覆盖保留、模型选择及真实执行链，按影响补手机路径。场景、spec 和测试 case 保持一致；验证使用 `pnpm test:e2e` 并按实际受影响 spec 选择范围，不把一次本地 HTTP fixture 的通过当作供应商公网验证。视觉变化还需桌面/手机、深浅主题及相关语言检查。缺环境时列出未验证组合，不写成全部通过。
 
@@ -79,7 +83,7 @@ APP 交互变化先补桌面 E2E 场景，再实现；覆盖新增实例、已�
 
 提交判断区分本次引入的问题与集成基线已有的问题。本次改动引入的失败须修复；已在同一 staging 基线独立复现、确认与本次无关且已反馈的失败，记录范围、证据和跟进状态后继续提交/MR，不因这些失败扩大任务或阻塞交付。无法归因的失败继续调查，不能直接写成无关；不得把失败或未执行写成通过。
 
-Push 保留 `pnpm verify:pre-push` 门禁，不绕过 hook。门禁检查工作区、Lint、schema、架构与受影响工程测试；使用实际推送基线，不恢复已退役的 App 单测入口。未经明确要求不运行全量工程或 CLI 测试。
+Push 时本地 `pnpm verify:pre-push` 只做零依赖静态守卫（工作区、包导出映射、远程目标清单、文档措辞与解释器一致性），不绕过 hook。Lint、schema、架构检查与受影响工程测试由 CI `Verify` 工作流执行；以该 run 的结论为准，不恢复已退役的 App 单测入口。未经明确要求不运行全量工程或 CLI 测试。
 
 ## 证据留存
 

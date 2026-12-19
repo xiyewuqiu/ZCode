@@ -162,7 +162,7 @@ into a separate preset or container only when it needs real capture, fault
 injection, performance/timing-sensitive replay, global-state pollution, or
 special network/file-system setup.
 
-For E2E code changes, run the following required code checks once for the final change. Documentation-only edits use the documentation checks in [AGENTS.md](../../../AGENTS.md):
+For E2E code changes, the following required code checks run in CI, not locally:
 
 ```bash
 pnpm --filter @zcode/desktop typecheck:e2e
@@ -170,4 +170,11 @@ pnpm typecheck
 pnpm lint
 ```
 
-After the applicable lifecycle checks and code checks pass, finish; repeat or expand only after new edits, failures, or unresolved risks. Keep human review and promotion/admission requirements above intact. If a required environment or check is blocked, finish the executable parts and report the remaining evidence; use the root AGENTS.md completion rules and do not automatically commit incomplete verification. Report existing warnings separately from new failures.
+Do not install dependencies or build locally to run them. Push the change and confirm the
+`Verify` workflow passes; that run is the authoritative result (see
+[docs/ci/verify-gate.md](../../../docs/ci/verify-gate.md)). Locally you only run the
+zero-dependency guard: `node scripts/verify-local.mjs`. Reproduce CI locally with
+`pnpm verify:ci` only when you already have an installed environment and need to
+localize a failure. Documentation-only edits use the checks in [AGENTS.md](../../../AGENTS.md).
+
+After the applicable lifecycle checks run and the `Verify` run passes, finish; repeat or expand only after new edits, failures, or unresolved risks. Keep human review and promotion/admission requirements above intact. If a required environment or check is blocked, finish the executable parts and report the remaining evidence; use the root AGENTS.md completion rules and do not automatically commit incomplete verification. Report existing warnings separately from new failures.

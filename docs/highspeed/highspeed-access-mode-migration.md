@@ -117,16 +117,23 @@ Coding Plan 权益的抽取，因此**必须按账号 Family 拆分**，不跨 F
 那不是设计结论，只是没有站点规则的副作用。若后端确认加速端点确实不透传 native
 web search，只需把这一条属性改 `false`，不影响其余迁移面。
 
-**测试环境发布包必须同步派生。** 生产文件 `config/provider/zcode-builtin.json` 是唯一编辑源，
-`config/provider/zcode-builtin.test.json` 由 `pnpm provider:config:sync-test` 机械派生
-（`ZCODE_ENV` 选择实际加载哪个）。派生脚本按端点白名单改写 `zhipu-account` 的 `baseUrl`
-并复制站点规则，因此新增加速端点必须同时登记测试孪生端点，否则 `pnpm provider:config:check-test`
-直接抛 `Unknown account Provider endpoint`，加速卡在测试环境也拿不到 Provider：
+**测试环境发布包需要单独核对。** 生产文件 `config/provider/zcode-builtin.json` 与测试文件
+`config/provider/zcode-builtin.test.json` 是两个**独立源文件**（`ZCODE_ENV` 决定实际加载哪个）。
+当前仓库没有把生产配置派生成测试配置的脚本，也没有端点白名单校验器。
 
-| 位置                                                                            | 内容                                                                                                                                               |
-| ------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `scripts/sync-test-builtin-provider-config.mjs` 的 `accountEndpoints`           | `https://zcode.z.ai/api/v1/highspeed/anthropic` → `https://zcode.z.ai/api/v1/highspeed/anthropic`                                          |
-| `scripts/test/sync-test-builtin-provider-config.test.mjs` 的 `pairs` 与数量断言 | 该测试独立维护一份端点表，用于校验脚本的白名单没被改错；新增内置账号 Provider 后 `providerRules` 数量与派生站点规则副本数（当前 10 / 9）要一起更新 |
+> **修正（2026-12-19）**：本节旧版本称测试配置由同步脚本从生产配置机械派生、
+> 另有脚本校验端点白名单，并列出了 `scripts/sync-test-builtin-provider-config.mjs` 的
+> `accountEndpoints` 表与配套测试的数量断言（10 / 9）。那些脚本和测试在当前仓库
+> **全都不存在**，也从未出现在根 `package.json`。按旧描述操作会去找不存在的文件，已删除。
+
+新增加速端点时的实际要求：
+
+1. 在**两个**配置文件里分别确认该端点是否有对应站点规则——不要假设一份改完另一份跟随。
+2. 生产文件新增 `zcode.z.ai` 加速站点规则时，同时判断测试文件是否需要对应规则；
+   测试环境的可用站点集合与生产不同，按实际可访问性决定。
+3. 两份文件都要通过构建期 `decodeZCodeBuiltinRelease()` 的 Schema 校验。
+4. 用 `scripts/test/builtin-provider-*.test.mjs` 的型号不变量确认加速型号配置在
+   两个入口都成立。
 
 ### 3.3 单轮执行材料
 

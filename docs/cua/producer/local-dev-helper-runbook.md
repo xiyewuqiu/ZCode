@@ -30,7 +30,7 @@ cd <z-code 仓> && node scripts/ensure-cua-helper-dev-identity.mjs
    失败并给出精确指引（`import_needs_gui_session`）。
 2. 用户在**本地 GUI 终端**跑 `node scripts/ensure-cua-helper-dev-identity.mjs
    --reimport`——复用第 1 步持久化的同一密钥（不重新生成），完成 import + trust。
-3. 之后 `pnpm build:cua-helper` 自动用稳定身份签名；构建输出不再出现 adhoc 警告。
+3. 之后 Helper 构建入口（已随构建链路移除）自动用稳定身份签名；构建输出不再出现 adhoc 警告。
 
 **防护**（同步固化）：
 - build 脚本在退回 adhoc 签名时会打印醒目黄色警告（说明 TCC 后果 + 一次性修复

@@ -328,7 +328,8 @@ revision 38 的测试与验证结果见[M3.1 Flash 规格](./minimax-m31-flash.m
 
 ## 重新核对清单
 
-从仓库根执行下面的只读命令，打印当前成员与对应精确规则；同时检查正式/测试派生，不把旧文档当作配置源：
+从仓库根执行下面的只读命令，打印当前成员与对应精确规则。两份配置文件是独立源文件，
+要核对测试环境时把路径换成 `config/provider/zcode-builtin.test.json`：
 
 ```bash
 node --input-type=module - <<'JS'
@@ -343,5 +344,4 @@ for (const template of release.config.providerConfigRules.templateRules) {
   }
 }
 JS
-pnpm provider:config:check-test
 ```

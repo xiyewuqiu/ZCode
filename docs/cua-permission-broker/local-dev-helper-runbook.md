@@ -1,8 +1,15 @@
 # 本地评测 Computer Use Helper(dev 构建)— Runbook
 
-> 本笔记记录 dev Helper 构建相关的关键事实。dev Helper 的构建脚本
+> ⛔ **不可执行（2026-12-19 核实）**：`packages/zcode-cua` 现为 API-compatible
+> **placeholder** 包，本构建不含 Computer Use。本文引用的
+> `scripts/build-cua-helper-app.mjs` 与 `scripts/ensure-cua-helper-dev-identity.mjs`
+> 在当前仓库**不存在**，`build:cua-helper` / `build:cua-helper:dev` 脚本也不存在。
+> **本文仅作历史记录保留，不是当前操作手册，不要照此执行。**
+> 若需恢复 Computer Use，先按功能需求重新引入 producer 包与构建链路。
+
+> 历史说明：本笔记曾记录 dev Helper 构建相关的关键事实。dev Helper 的构建脚本
 > （`scripts/build-cua-helper-app.mjs`）与稳定签名身份工具
-> （`scripts/ensure-cua-helper-dev-identity.mjs`）都在本仓（z-code）；
+> （`scripts/ensure-cua-helper-dev-identity.mjs`）当时都在本仓（z-code）；
 > producer（zcode-cua）仓的 `docs/cua-permission-broker/` 另有评测侧笔记。
 
 ## 稳定 TCC 授权（一次性设置，消除每次 rebuild 重新授权）
@@ -29,8 +36,8 @@ cd <z-code 仓> && node scripts/ensure-cua-helper-dev-identity.mjs
    它会生成并把密钥**持久化**到 `~/.zcode/cua-helper-dev-identity/`，然后 import
    失败并给出精确指引（`import_needs_gui_session`）。
 2. 用户在**本地 GUI 终端**跑 `node scripts/ensure-cua-helper-dev-identity.mjs --reimport`——复用第 1 步持久化的同一密钥（不重新生成），完成 import + trust。
-3. 之后 `pnpm build:cua-helper:dev`（= `build-cua-helper-app.mjs --allow-unsigned-launcher-local-dev`）自动用稳定身份签名；构建输出不再出现
-   adhoc 警告。注意：裸 `pnpm build:cua-helper` 不带 dev flag，走的是 release
+3. 之后 dev 构建入口（= `build-cua-helper-app.mjs --allow-unsigned-launcher-local-dev`，已随构建链路移除）自动用稳定身份签名；构建输出不再出现
+   adhoc 警告。注意：当时裸的 release 入口不带 dev flag，走的是 release
    产物路径（adhoc 临时封装，后续 Developer ID 重签），不会使用 dev identity。
 
 **防护**（同步固化）：

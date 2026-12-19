@@ -1,5 +1,10 @@
 # Windows CUA 源码开发运行手册
 
+> ⛔ **不可执行（2026-12-19 核实）**：`packages/zcode-cua` 现为 API-compatible
+> **placeholder** 包，本构建不含 Computer Use，也不再编译 native addon。
+> 本文引用的 `rebuild:native`、`smoke:windows:*`、`test:unit:affected` 等命令
+> 在当前仓库不存在。**本文仅作历史记录保留，不是当前操作手册，不要照此执行。**
+
 本手册只覆盖 Windows 登录用户桌面上的本地开发链路。它不适用于 SSH、WSL、Docker、远程 workspace 或手机 `/remote`；这些路径不能启动或附着 Windows Computer Use Helper。
 
 ## 准备 source Helper
@@ -10,7 +15,7 @@
 $zcodeCuaRoot = 'D:\path\to\zcode-cua'
 Set-Location $zcodeCuaRoot
 pnpm install
-pnpm rebuild:native
+# 历史：rebuild:native（当前不存在）
 pnpm build
 pnpm test
 ```
@@ -22,7 +27,7 @@ pnpm test
 <zcode-cua>\build\Release\ax_native.node
 ```
 
-每次修改 `zcode-cua` source 后都要再次执行 `pnpm rebuild:native`（改动 native addon 时）和 `pnpm build`。不需要重新打包 ZCode 产品。
+每次修改 `zcode-cua` source 后都要再次执行 `# 历史：rebuild:native（当前不存在）`（改动 native addon 时）和 `pnpm build`。不需要重新打包 ZCode 产品。
 
 若 Windows Smart App Control 处于强制模式，新编译且未由 Trusted Root Program CA
 签名的 `ax_native.node` 会被 Code Integrity 拒绝加载；成功编译不等于当前机器可执行。
@@ -171,10 +176,10 @@ Windows 指针实机冒烟必须在已解锁的交互桌面上显式 opt in：
 
 ```powershell
 Set-Location $zcodeCuaRoot
-pnpm rebuild:native
+# 历史：rebuild:native（当前不存在）
 pnpm build
 $env:ZCODE_CUA_WINDOWS_POINTER_LIVE='1'
-pnpm smoke:windows:pointer
+# 历史：smoke:windows:pointer（当前不存在）
 Remove-Item Env:ZCODE_CUA_WINDOWS_POINTER_LIVE
 ```
 
@@ -188,10 +193,10 @@ Windows 原生文本剪贴板冒烟同样必须在已解锁的交互桌面上显
 
 ```powershell
 Set-Location $zcodeCuaRoot
-pnpm rebuild:native
+# 历史：rebuild:native（当前不存在）
 pnpm build
 $env:ZCODE_CUA_WINDOWS_CLIPBOARD_LIVE='1'
-pnpm smoke:windows:clipboard
+# 历史：smoke:windows:clipboard（当前不存在）
 Remove-Item Env:ZCODE_CUA_WINDOWS_CLIPBOARD_LIVE
 ```
 
@@ -205,10 +210,10 @@ Windows WGC 视觉冒烟也必须在已解锁的普通交互桌面上显式 opt 
 
 ```powershell
 Set-Location $zcodeCuaRoot
-pnpm rebuild:native
+# 历史：rebuild:native（当前不存在）
 pnpm build
 $env:ZCODE_CUA_WINDOWS_SCREEN_CAPTURE_LIVE='1'
-pnpm smoke:windows:screen-capture
+# 历史：smoke:windows:screen-capture（当前不存在）
 Remove-Item Env:ZCODE_CUA_WINDOWS_SCREEN_CAPTURE_LIVE
 ```
 
@@ -224,10 +229,10 @@ Windows canonical 30-tool 总验收在同一受控桌面上运行：
 
 ```powershell
 Set-Location $zcodeCuaRoot
-pnpm rebuild:native
+# 历史：rebuild:native（当前不存在）
 pnpm build
 $env:ZCODE_CUA_WINDOWS_TOOL_SURFACE_LIVE='1'
-pnpm smoke:windows:tool-surface
+# 历史：smoke:windows:tool-surface（当前不存在）
 Remove-Item Env:ZCODE_CUA_WINDOWS_TOOL_SURFACE_LIVE
 ```
 
@@ -311,9 +316,9 @@ provider-driven task 仍未完成：等待退避窗口后的首次 bounded retry
 
 完成 Windows CUA 单测可移植性治理并再次退避后，于 source desktop 新建 task `sess_70f5f0a4-f1de-4bda-9840-e9693cb6e3da`，仍只发送一次完整 Notepad 指令。该 task 的唯一 `main_turn` model I/O 在 941ms 后限流；请求已注入 48 个工具，其中 30 个是 official `mcp__computer-use__*` 工具，但响应仍为 `tool_use=0`、`tool_result=0`。UI 显示“已工作 2 秒”后返回同一 rate-limit 文本。session title 生成器另有 6 次内部、无工具的限流重试；它们不是用户指令重发，也没有进入 CUA。Notepad 未启动，任何写动作都未 dispatch。退出时先通过非持久化 main-process setting 关闭本次进程的 close-to-tray，再走正式 `before-quit -> Host dispose -> agent/plugin/Helper cleanup`；最终 source Electron、Windows Helper、source CUA plugin-host、app-server、watcher、5174/9229 端口和 Notepad 均无遗留，用户持久化的 close-to-tray 仍为 `true`。本轮仍不能完成 provider-driven Notepad 验收，状态继续保持 `BLOCKED/NEEDS_CONTEXT`，且不得自动再次发送。
 
-此前 Task 8 门禁中，zcode-cua 的 typecheck、lint、build 和全量 test 均为 exit 0；当时全量为 107 passed / 6 skipped files、1952 passed / 67 skipped / 18 todo tests。两轮复审补强后的 C1 focused 为 2 files / 24 tests，C2 delivery-state focused 为 4 files / 116 tests，均 exit 0。`pnpm test:unit:affected` 在当时 HEAD 与隔离 clean worktree 的 exact `bb8798db1c` 上使用同一 Windows / Node / pnpm / lockfile 环境运行：base 为 29 failed files / 100 failed tests / 1 unhandled，HEAD 本次为 31 / 102 / 1。集合差分显示 29/100 的 baseline failure 全部仍在 HEAD；HEAD-only 是 `animatedSidePanePanelLayout` 的 30 秒 timeout 和 `workspaceShellRemoteMobileLayout` 的 15 秒 timeout，两者都不在 Task 8 代码路径，且独立 review 先前在同一 HEAD 得到 29/100，属于 full-suite 负载相关的非稳定 timeout。该对照没有发现 C1/C2 回归，但不能把 brief 的 exit-0 gate 自行改成通过；仍需 gate owner 明确 waiver 或独立治理 Windows 全量基线。
+此前 Task 8 门禁中，zcode-cua 的 typecheck、lint、build 和全量 test 均为 exit 0；当时全量为 107 passed / 6 skipped files、1952 passed / 67 skipped / 18 todo tests。两轮复审补强后的 C1 focused 为 2 files / 24 tests，C2 delivery-state focused 为 4 files / 116 tests，均 exit 0。历史校验命令（现行入口为 test:engineering:affected） 在当时 HEAD 与隔离 clean worktree 的 exact `bb8798db1c` 上使用同一 Windows / Node / pnpm / lockfile 环境运行：base 为 29 failed files / 100 failed tests / 1 unhandled，HEAD 本次为 31 / 102 / 1。集合差分显示 29/100 的 baseline failure 全部仍在 HEAD；HEAD-only 是 `animatedSidePanePanelLayout` 的 30 秒 timeout 和 `workspaceShellRemoteMobileLayout` 的 15 秒 timeout，两者都不在 Task 8 代码路径，且独立 review 先前在同一 HEAD 得到 29/100，属于 full-suite 负载相关的非稳定 timeout。该对照没有发现 C1/C2 回归，但不能把 brief 的 exit-0 gate 自行改成通过；仍需 gate owner 明确 waiver 或独立治理 Windows 全量基线。
 
-随后继续治理 Windows 单测基线：通用 broker/auth/Node Helper live tests 改用每例唯一 named pipe，macOS `.app`、LaunchServices、codesign、`/usr/bin/unzip` 和 POSIX mode/symlink 断言按平台精确分类。独立审查后又把 broker round-trip/lifecycle、installer 注入状态机、Helper PID evidence、owner/reaper 纯决策逻辑恢复为 Windows 必跑；`pnpm exec vitest run packages/services/test/cua` 现为 38 files passed、788 tests passed、35 platform skips、2 todo，exit 0。所有认证、NDJSON、dispatch、超时、graceful-stop 和 Node Helper 生命周期仍在 Windows 真实 named pipe 上运行。再次执行 `pnpm test:unit:affected` 后从 31 files / 102 tests / 1 unhandled 降为 17 files / 17 tests / 0 unhandled，936 files / 8017 tests passed；剩余失败均不在 CUA 文件，门禁仍保持 exit 1，不宣称全仓通过。
+随后继续治理 Windows 单测基线：通用 broker/auth/Node Helper live tests 改用每例唯一 named pipe，macOS `.app`、LaunchServices、codesign、`/usr/bin/unzip` 和 POSIX mode/symlink 断言按平台精确分类。独立审查后又把 broker round-trip/lifecycle、installer 注入状态机、Helper PID evidence、owner/reaper 纯决策逻辑恢复为 Windows 必跑；`pnpm exec vitest run packages/services/test/cua` 现为 38 files passed、788 tests passed、35 platform skips、2 todo，exit 0。所有认证、NDJSON、dispatch、超时、graceful-stop 和 Node Helper 生命周期仍在 Windows 真实 named pipe 上运行。再次执行 历史校验命令（现行入口为 test:engineering:affected） 后从 31 files / 102 tests / 1 unhandled 降为 17 files / 17 tests / 0 unhandled，936 files / 8017 tests passed；剩余失败均不在 CUA 文件，门禁仍保持 exit 1，不宣称全仓通过。
 
 本轮又完成 Windows 原生文本剪贴板链路：TypeScript adapter 只在交互桌面预检通过且
 native addon 同时具备异步读写导出时报告能力，broker 会等待 Promise 完成；原生层使用
@@ -335,7 +340,7 @@ test 均为 exit 0；剪贴板相关 focused 为 8 files / 139 tests，全量为
 6 skipped files、2016 passed / 67 skipped / 18 todo tests。ZCode source Helper 真子进程
 集成为 1 file / 2 tests，CUA 服务回归为 38 files / 788 passed / 35 skipped / 2 todo，
 官方插件构建及凭据边界为 6 tests，主仓 typecheck/lint 均为 exit 0。最新
-`pnpm test:unit:affected` 仍为 exit 1：13 files / 17 tests failed，940 files /
+历史校验命令（现行入口为 test:engineering:affected） 仍为 exit 1：13 files / 17 tests failed，940 files /
 8135 tests passed，且 17 条失败都不在 CUA 测试文件；失败分布在 UI 超时/源码文本断言、
 bot 锁、Git/CI 和桌面环境等既有区域。因此 CUA focused 门禁通过，但仍不宣称全仓单测通过。
 
@@ -376,7 +381,7 @@ typecheck、lint 均 exit 0；screen、pointer、clipboard、30-tool surface 四
 共 6 tests，主仓 typecheck/lint 均 exit 0。裸跑 plugin 的 `node --test` 不是有效门禁，
 因为它缺少 package `build` 前置；必须使用上述 package test 命令。
 
-最新 `pnpm test:unit:affected` 仍为 exit 1：13 failed files / 20 failed tests，
+最新 历史校验命令（现行入口为 test:engineering:affected） 仍为 exit 1：13 failed files / 20 failed tests，
 940 passed files / 8132 passed tests / 104 skipped / 2 todo。失败分布在既有 agent 时序、
 UI 超时、bot lock、Git/CI 和 desktop 文本断言，没有 CUA 源码或 CUA 测试文件。因此
 Windows 本地 source CUA 功能与 30-tool 运行证据已收口，但不能把该结论外推到正式签名、

@@ -77,7 +77,7 @@ local/custom:        ws://localhost:3030/api/v1/remote/ws2
 
 ```bash
 ZCODE_WEB_REMOTE_CONTROL_URL=http://localhost:5173/remote/v4 \
-pnpm dev:web-remote-control
+# 历史：dev:web-remote-control（该包已移除）
 ```
 
 ## 静态部署

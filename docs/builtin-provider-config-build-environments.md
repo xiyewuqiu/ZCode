@@ -13,90 +13,51 @@
 | production | config/provider/zcode-builtin.json      |
 | test       | config/provider/zcode-builtin.test.json |
 
-两份都是完整 Release。生产文件是唯一编辑源，测试文件由
-`pnpm provider:config:sync-test` 生成并提交，revision 跟随生产文件。
-`pnpm provider:config:check-test` 只检查生成结果是否过期，不写文件；纳入单测。
+两份都是完整 Release，分别维护、分别提交。
+
+> **修正（2026-12-19）**：本文旧版本称「生产文件是唯一编辑源，测试文件由同步脚本生成
+> 并提交，另有脚本检查新鲜度」。那两个同步／检查脚本在当前仓库**不存在**，也从未出现在
+> 根 `package.json`。实测两份文件的 `providerSiteRules` 分别为 43 条与 48 条，域名集合
+> 也不同——不可能互相派生。旧描述会导出「改生产再生成」的错误操作路径，已删除。
+
 不更改 Release Schema、个人 Overlay、Registry 或账号／模型选择。
 
-## 测试配置的生成规则（Todo147）
+## 两份文件的关系
 
-对照 `staging_backup@790884b1ce`，仅转换 `zhipu-account` Provider 的以下模型地址：
+它们服务两类不同的账号与站点，**不保证同构**：
 
-| 生产 Base URL                                  | 测试 Base URL                                          |
-| ---------------------------------------------- | ------------------------------------------------------ |
-| https://api.z.ai/api/anthropic                 | https://api.z.ai/api/anthropic                 |
-| https://open.bigmodel.cn/api/anthropic         | https://open.bigmodel.cn/api/anthropic                  |
-| https://zcode.z.ai/api/v1/zcode-plan/anthropic | https://zcode.z.ai/api/v1/zcode-plan/anthropic |
-| https://zcode.z.ai/api/v1/off-peak/anthropic   | https://zcode.z.ai/api/v1/off-peak/anthropic   |
-| https://zcode.z.ai/api/v1/highspeed/anthropic  | https://zcode.z.ai/api/v1/highspeed/anthropic  |
+- 生产文件面向正式产品入口（含 `zcode.z.ai` 的 plan / off-peak / highspeed
+  站点规则、DeepSeek 官方端点等）。
+- 测试文件面向测试环境可用站点（`api.z.ai`、`open.bigmodel.cn` 等）。
 
-- 每次从完整生产配置重新生成，不增量修改旧测试配置，不维护第二份模型能力。
-- 手动模板、第三方地址、Key 管理链接等字段原样保留；新增未知账号地址时明确失败，要求补充映射，不偷偷请求生产。
-- 对命中上述生产地址的站点规则，保留原规则并在其后生成测试 URL 对应规则。
-  一条规则只描述一个站点，模型匹配、API 类型、能力、Map 和相对顺序全部继承。
-  保留生产规则是因为测试包里的手动 API 模板仍指向生产官方入口。
-- 完整 Release 校验后才写生成文件；无网络、无用户数据迁移、无在线发布。
-- 构建仍只读取选定文件，不在并行构建时隐式重写源文件；先同步再构建，沿用 Todo146 缓存输入。
+因此模型清单与站点规则都可能不同。改一份时不要假设另一份会自动跟随：
+需要同步就手工改两份，并分别验证。
+
+## 选择与落地
 
 ```text
-编辑生产 JSON → 同步脚本（账号 URL 映射 + 派生站点规则）→ 测试 JSON
-                       ↓ 校验生成结果
-                  原双环境打包流程
+resolveBuiltinProviderBuildEnvironment()
+  ├─ 显式 ZCODE_ENV=production|test → 直接使用
+  ├─ 否则读 .env / .env.production（NODE_ENV=production）
+  │        或 .env / .env.development / .env.development.local
+  └─ 都没有 → 默认 test
+        ↓
+environment === "production" ? zcode-builtin.json : zcode-builtin.test.json
+        ↓
+decodeZCodeBuiltinRelease() 运行时校验；Schema 不合法直接构建失败
 ```
 
-签名准入另外在现有 Adapter 增加 `api.z.ai`、`zcode.z.ai` 精确 hostname，
-`bigmodel.cn` 已由既有 `*.bigmodel.cn` 覆盖。不扩大到整个 `*.z.ai`，
-也不改变公共 Family 分类工具的其他消费者。与产品环境开关无关，仅依实际 URL 判断。
-账号 Start／Off-Peak 的不签名例外优先于域名；个人／团队及显式套餐 Key 继续走原入口。
+`stageBuiltinProviderConfig()` 把选中的文件原样写入构建产物目录，不改写内容。
+生产产物一律落成 `zcode-builtin.json`，避免复用上一环境或上一版本的独立配置资源。
+构建只读取选定文件，不在并行构建时隐式重写源文件。
 
-```text
-ZCODE_ENV + 对应完整 JSON
-             |
-             v
-共同构建入口：选文件、完整 Release 解码校验
-             |
-       +-----+--------------------+
-       |                          |
-       v                          v
-Desktop / CLI / SEA 资源     HTTP / Remote / Server CLI 嵌入常量
-       |                          |
-       +------------+-------------+
-                    v
-          原有 Built-in Source / Registry
-```
+## 校验
 
-Desktop 资源仍为 `resources/config/provider/zcode-builtin.json`；CLI 为
-`dist/provider/zcode-builtin.json`；SEA key 仍为 `zcode-provider/zcode-builtin.json`。
-Server 保持原有 JSON 编译常量。开发态 Desktop 根据同一个编译环境定位仓库源文件。
-显式配置路径注入优先级不变。
+配置由现有工程测试覆盖，不需要专用脚本：
 
-读取／解析失败直接终止构建，禁止跨环境 fallback。复用现有 Release 解码器，
-不维护第二份 Schema。构建工具只做本地文件读取，不联网下载配置。
+- `scripts/test/builtin-provider-*.test.mjs`：型号不变量（任何入口出现某型号就必须满足
+  它的配置约束）。
+- `packages/server/test/tsupConfig.test.ts` 等构建侧测试：加载入口与环境选择。
+- 构建期 `decodeZCodeBuiltinRelease()`：Release Schema 校验。
 
-跨平台加载 Release 解码器时，必须将文件系统路径转换为 `file:` URL 后交给
-`tsImport`，避免 Windows 盘符被 ESM loader 识别为协议。两种环境共用这一入口，
-不改变配置选择、校验和禁止跨环境 fallback 的策略。
-
-## 缓存与时序
-
-- 普通 CLI、Desktop、Server 构建仍按原流程执行，不新增缓存层。
-- bootstrap 每次重新构建 Agent JS，并由同次 CLI 构建验证和刷新旁边的配置资源，避免 Source Server archive 带入旧 Agent。
-- Turbo 的 CLI build 与 build:desktop-agent 包含 ZCODE_ENV、相关 .env、两份配置及公共构建工具。
-- Desktop E2E 构建指纹包含公共工具与配置输入；已有环境指纹继续复用。
-- 远程 Server 已将配置嵌入 JS；现有 source hash / artifact hash 自然使配置变化触发重新打包。
-- 不通过覆写仓库源文件选择环境；不同环境并行构建须使用各自 worktree／输出目录，
-  不新增对同一个 dist 的并发写入保证。
-
-线上配置发布、revision/LKG 选择和 endpoint 隔离不变：本次只决定包内初始配置。
-桌面 continuous 和手机 shared-host/replayable 链路无状态、协议或执行权变更。
-
-## 验证
-
-用内容不同的临时 Release 区分环境，覆盖缺失／坏 JSON／坏 Schema、环境优先级、
-已有 JS 时重新构建并刷新配置、同环境内容更新、SEA 资源及最终嵌入产物。真实两份配置分别解码。
-不以“当前两份相同所以测试通过”代替环境选择断言，不要求真实模型请求。
-
-公共构建入口测试与测试环境配置同步测试分文件维护：`builtin-provider-build.test.ts`
-只运行公共构建契约；`builtin-provider-test-config-sync.test.ts` 运行内部同步脚本的 Node 测试。
-后者与同步脚本及其脚本测试一起按文件排除，公共构建测试在开源导出时原样保留，
-不通过补丁删除参数化用例，也不以缺文件时跳过代替闭源侧验证。
+改配置的验收要求见[供应商维护验证](./builtin-provider-maintenance/validation.md)。

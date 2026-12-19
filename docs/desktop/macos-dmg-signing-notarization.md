@@ -122,14 +122,20 @@ xcrun stapler validate ZCode-<version>-mac-<arch>.dmg
 spctl -a -t open --context context:primary-signature ZCode-<version>-mac-<arch>.dmg
 ```
 
-安装后最终验收主 app 与外置 Computer Use Helper：
+安装后最终验收主 app：
+
+> ⛔ `doctor:macos-release` 脚本不在当前仓库（从未出现在根 `package.json`）。
+> 下列内容仅记录当时的验收方式，不可直接执行。当前可用上文列出的
+> `codesign` / `spctl` 命令直接验证安装后的 app。
+
+历史入口（不可执行）：
 
 ```bash
-pnpm run doctor:macos-release -- "/Applications/ZCode.app"
-ZCODE_CUA_REQUIRE_HELPER=1 pnpm run doctor:macos-release -- "/Applications/ZCode.app"
+# 发布诊断脚本已不提供
+# "ZCODE_CUA_REQUIRE_HELPER=1" 相关的 Helper 验收也随 Computer Use 下线失效
 ```
 
-该命令会依次执行：
+该命令曾依次执行：
 
 ```bash
 codesign --verify --deep --strict "/Applications/ZCode.app"

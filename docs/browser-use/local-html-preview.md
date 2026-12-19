@@ -165,7 +165,7 @@ pnpm --filter @zcode/desktop test:e2e -- --spec './test/e2e/browser/files/browse
 
 - 分支已 rebase 到 `origin/staging`（`8ef505a287`）；`browser-local-html-preview.test.ts` 在该基线上通过（macOS / Electron）。
 - 多链接文件保持 403（决策见上文「多链接一律拒绝」），不放行 `node_modules` 或目标不敏感的文件。
-- 运行前需先执行 `pnpm build:cua`，否则 `node-repl-host` 的构建因缺少 `@zcode/zcode-cua` 产物而失败（与本改动无关）。
+- 运行前需先执行 `pnpm build:cua`，否则 `node-repl-host` 的构建因缺少 `@zcode/zcode-cua` 产物而失败（与本改动无关）。该条记录的是 2026-11 的现状；`packages/zcode-cua` 现为无需构建的 placeholder 包。
 
 ### 验证记录（2026-11-23，ZP-20261117-05 地址改写修复）
 

@@ -59,8 +59,10 @@ CUA 并入 monorepo，git SHA pin、`bump-zcode-cua-producer.mjs`、`upstream.js
 - 各消费方（desktop / services / node-repl-host / core / adapters / wrapper）对 `@zcode/zcode-cua`
   的依赖声明必须是 `workspace:*`。
 
-`dist/` 不入 git：版本经 esbuild define `__ZCODE_CUA_VERSION__` 注入 bundle，改版本号后必须
-重跑 `pnpm build:cua`（根 `prepare` 与 CI 安装后都会执行），否则本地 dist 仍是旧版本号。
+改版本号后不再需要重跑构建：`packages/zcode-cua` 现为 API-compatible placeholder 包，
+没有 `dist/`，`pnpm build:cua` 只是 `tsc --noEmit`（类型检查）。根 `prepare` 只执行 `husky`，
+依赖安装不产生构建副作用。版本一致性由 `check-version-coherence.mjs` 直接读取
+`packages/zcode-cua/package.json` 与各消费方声明校验。
 
 ## 3. 发布与缓存链路
 

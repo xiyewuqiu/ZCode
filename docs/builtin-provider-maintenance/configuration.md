@@ -201,35 +201,34 @@ Map 使用受限 CEL，输入是对应选项值，输出是 JSON Merge Patch；�
 
 ## 正式与测试配置
 
+两份都是完整 Release 源文件，分别维护、分别提交：
+
 ```text
-编辑正式 JSON → sync-test → 测试 JSON → check-test → 同一 MR
+config/provider/zcode-builtin.json        生产环境
+config/provider/zcode-builtin.test.json   测试环境
 ```
 
-生成器从完整正式文件重新派生，不在旧测试文件上增量修补：
+> **修正（2026-12-19）**：本节旧版本描述了一条「编辑正式 JSON → 同步脚本 → 测试 JSON →
+> 新鲜度检查」的派生流水线，并称两份文件「同源、只有端点不同」。该流水线的两个脚本
+> 在当前仓库**不存在**，也从未出现在根 `package.json`。实测两份文件的
+> `providerSiteRules` 分别为 43 条与 48 条，域名集合也不同，不是互相派生的关系。
+> 按旧描述操作会得到错误的同步假设，已删除。
 
-- 仅转换固定 `zhipu-account` Provider 的已知正式端点，包括个人/团队、Start、闲时和加速卡；未知账号端点明确失败。
-- 普通手工 API 模板、第三方地址和 Key 管理链接保留原值。因此测试包中的普通模板仍可能请求正式供应商并产生真实费用。
-- 保留正式 Site 规则，紧随其后追加测试端点规则，继承相同型号/API 条件、能力和 Map。
-- 模板、模型成员、其余规则、schemaVersion、revision 保持同源。测试环境差异不能用来维护第二套模型能力。
+两份文件的实际差异：
 
-```bash
-pnpm provider:config:sync-test
-pnpm provider:config:check-test
-```
+- 生产文件面向正式产品入口（含 `zcode.z.ai` 的 plan / off-peak / highspeed 站点规则、
+  DeepSeek 官方端点等）。
+- 测试文件面向测试环境可用站点（`api.z.ai`、`open.bigmodel.cn` 等）。
+- 因此模型清单、站点规则数量和域名集合都可能不同，**不要假设改一份另一份自动跟随**。
 
-新普通模板若确需不同测试端点，先确认环境要求，再修改生成策略及脚本测试；不能手工改测试 JSON。
+改配置时：
 
-### 当前账号端点映射
-
-| 正式 Base URL                                    | 测试 Base URL                                            |
-| ------------------------------------------------ | -------------------------------------------------------- |
-| `https://api.z.ai/api/anthropic`                 | `https://api.z.ai/api/anthropic`                 |
-| `https://open.bigmodel.cn/api/anthropic`         | `https://open.bigmodel.cn/api/anthropic`                  |
-| `https://zcode.z.ai/api/v1/zcode-plan/anthropic` | `https://zcode.z.ai/api/v1/zcode-plan/anthropic` |
-| `https://zcode.z.ai/api/v1/off-peak/anthropic`   | `https://zcode.z.ai/api/v1/off-peak/anthropic`   |
-| `https://zcode.z.ai/api/v1/highspeed/anthropic`  | `https://zcode.z.ai/api/v1/highspeed/anthropic`  |
-
-此表只驱动固定账号 Provider 地址转换及对应 Site 规则派生，不改同 URL 的普通模板。新增测试地址还需核对现有 Adapter 的官方版本请求安全校验准入；产品环境开关本身不授予新域名访问行为。
+1. 明确本次改的是哪个环境；需要两个环境都生效时，手工改两份文件。
+2. 两份都要通过构建期 `decodeZCodeBuiltinRelease()` 的 Schema 校验。
+3. 型号不变量由 `scripts/test/builtin-provider-*.test.mjs` 覆盖，两个文件都会被检查。
+4. 测试环境差异不应用来维护第二套模型能力；能力差异应回到产品规则层讨论。
+5. 新增测试端点仍需核对现有 Adapter 的官方版本请求安全校验准入；
+   产品环境开关本身不授予新域名访问行为。
 
 ### 构建选源与最终资源
 

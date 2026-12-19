@@ -1,10 +1,17 @@
 # 会话分享与继续工作 V1
 
+> ⛔ **已移除（2026-12-19 核实）**：会话分享功能已由提交 `1077fd1c`
+> (`chore(share): remove conversation sharing`) 整体删除。
+> `packages/shared/src/conversation-share.ts`、`ConversationShareMenu.tsx`、
+> share 落地页与相关服务均不在当前源码中，配套的构建与开发脚本也已删除。
+> **本文仅作历史记录保留，不是当前实现，不要按本文实现功能。**
+> 若需恢复分享能力，按新功能重新走 spec 与 E2E 流程。
+
 ## 状态
 
-- 当前事实 spec，日期：2026-10-28（新增「分享有效期与分享管理」）。
-- API 基线：会话分享接口 revision 27，加 2026-08-12 联调约定。
-- 本文同时约束发布端、Desktop 导入端和同仓库 `packages/web` 的独立 share 落地页契约。
+- **历史文档**：记录 2026-10-28 版本的行为，此后功能已整体移除。
+- API 基线：会话分享接口 revision 27，加 2026-08-12 联调约定（同样已随功能移除）。
+- 本文同时约束发布端、Desktop 导入端和同仓库 `packages/web` 的独立 share 落地页契约（已不存在）。
 
 ## 文本 URI 分享规则
 
@@ -38,7 +45,7 @@ Web preview
   -> 当前本地 workspace 新 task/session + shared_context + 全部产物
 ```
 
-Share 落地页是独立静态构建：`pnpm run build:web-share` 使用 Vite `base=/cn/share/`，由
+Share 落地页曾经是独立静态构建：使用 Vite `base=/cn/share/`（构建脚本已删除），由
 `Dockerfile.web-share` 和 `nginx.web-share.conf` 发布到 `/cn/share` 与 `/share` 两个语言入口。
 两者共用同一份 SPA 和静态资源，路径前缀决定中文或英文 UI locale；它与 `/remote/v4` 使用独立镜像、
 Deployment、CI Job 和回滚版本；公开 Preview 匿名访问，private Preview 使用同源 Web OAuth。
@@ -87,16 +94,19 @@ Preview not_found → 现有 Loader
 状态仍由 `ConversationShareLandingLoader` 唯一持有，状态组件只负责展示。
 不修改错误映射、OAuth、其他错误页、Desktop continuous 或手机 remote replayable 链路。
 
-验收用例 SHARE-NF01（pending）：启动 `pnpm dev:web-share:mock` 后运行
+> ⛔ **以下验收步骤已不可执行**：分享功能与 `@zcode/web-share` 包均已移除，
+> 相关脚本不存在。保留原文仅为记录当时如何验证。
+
+验收用例 SHARE-NF01（pending，历史）：曾经先启动 mock 服务，再运行
 `node packages/web/test/e2e/sharing/content/manual-review/pending/share-not-found.mjs`。
 通过匿名访问 fixture → 登录 → 检查账号提示 → 重试 → 同标签页首页导航，验证上述边界；
 另覆盖中英文、320px 手机/桌面视口、深浅主题、无横向溢出及过期页不出现新增内容。
 首页请求由浏览器测试拦截，不依赖外网。组件单测补充其他错误状态的隔离断言。
 
-本地 Share 验证入口：`pnpm dev:web-share:test` 启动与生产相同的 `@zcode/web-share` Vite 入口，
+本地 Share 验证入口（历史）：曾经用 mock / test 两种 Vite 入口启动 `@zcode/web-share`，
 固定连接测试环境；启动后手动打开
 `http://localhost:5173/cn/share/<share_code>` 或 `http://localhost:5173/share/<share_code>`，分享码只从 URL
-路径读取，不需要环境变量；前者显示中文，后者显示英文。`pnpm dev:web-share:mock` 使用开发态
+路径读取，不需要环境变量；前者显示中文，后者显示英文。mock 入口使用开发态
 `/cn/share/mock-private`、`/cn/share/mock-readonly`、`/cn/share/mock-importable`、`/cn/share/mock-expired`
 和 `/cn/share/mock-not-found` fixture。两者都只启动 Vite，
 不启动 Desktop、relay 或独立 Agent。跨版本兼容另有两个 fixture：
@@ -278,7 +288,7 @@ artifact 只经 `window.open` 打开、不做 `<img src>`，因此不受 `img-sr
 验收：7 种展示完整投影、服务端 confirm 校验和导入解码通过；嵌套未知字段、类型/枚举错误、
 越界数组/字符串/整数、显式 null 失败，错误包含 row 和嵌套字段路径；普通工具、图片转换与
 分享完整性校验不回退。两端测试使用相同的 workflow display JSON 样本。
-浏览器验收 SHARE-WF01（pending）：启动 `pnpm dev:web-share:test`，运行
+浏览器验收 SHARE-WF01（pending，历史）：曾经启动 mock/test 入口后运行
 `node packages/web/test/e2e/sharing/workflows/manual-review/pending/share-workflow.mjs`；测试拦截 preview API，
 覆盖桌面/手机、中英文、Zai Light/Dark 的基本展示、展开诊断、历史兜底、只读与无横向溢出。
 
@@ -624,7 +634,7 @@ ConversationShareManagePage（页面内唯一状态 owner）
 - 首屏的列表与有效期两个请求并行。任一请求先返回 401 时，页面回到登录页并清理登录态；之后迟到的另一个响应（成功或失败）一律丢弃，不能把页面改回列表或错误页。判断依据与有效期请求相同：响应返回时当前 token 已不是发请求时的 token。
 - 兼容中英文、320px 手机与桌面视口、Zai Light / Zai Dark。
 
-验收用例 SHARE-MG01（pending）：启动 `pnpm dev:web-share:mock` 后运行
+验收用例 SHARE-MG01（pending，历史）：曾经启动 mock 入口后运行
 `node packages/web/test/e2e/sharing/content/manual-review/pending/share-manage.mjs`。覆盖：未登录显示登录页 → 登录后列表 → 加载更多 → 有效期菜单只含服务端范围内的选项（mock 上限 7 天，不出现 30 天；`?mockTtlDelayMs` 模拟慢响应时列表照常出现，返回后分组出现） → 有效期请求先返回 401、列表迟到成功时（`?mockTtlAuthFail=1&mockListDelayMs=N`）页面停留在登录页，不显示列表→ 从更多菜单修改有效期 → 私有改公开的确认与取消 → 导入权限在私有时禁用 → 撤销与删除的确认文案告知附件最长可下载时间（mock 为 10 分钟）→ 撤销确认后状态变化与恢复 → 删除确认后移除 → 没有附件的分享（mock share-5 下发 0）撤销确认不提附件下载，取消后保持生效；中英文、320px/1280px、深浅主题与无横向溢出。
 
 ### 来源会话（source_session_id）

@@ -28,7 +28,9 @@
     "test:e2e:container:plugins": "bash scripts/test-desktop-e2e-container.sh plugins-verified",
     "test:docker:web-app-gateway": "node scripts/test-web-app-gateway-reset.mjs",
     "verify:pre-push": "node scripts/verify-local.mjs",
+    "verify:ci": "pnpm run test:verify-local && pnpm run check:package-exports && pnpm run check:doc-scripts && pnpm run check:e2e-remote-targets && pnpm run docs:stale-phrases:check && pnpm run lint && pnpm run knip:unresolved && pnpm run db:schema:check && pnpm run test:architecture && pnpm run test:engineering-tools && pnpm run architecture:check -- --changed && pnpm run typecheck && node scripts/check-ui-test-types.mjs --force && pnpm run test:engineering:affected --scope push && pnpm run test:cli",
     "check:package-exports": "node scripts/check-package-exports.mjs",
+    "check:doc-scripts": "node scripts/check-doc-scripts.mjs",
     "check:ui-test-types": "node scripts/check-ui-test-types.mjs",
     "knip:unresolved": "knip --include unresolved",
     "build": "pnpm -r build",
@@ -78,11 +80,10 @@
     "test:worktree-lifecycle": "node --import tsx --test scripts/test/worktree-lifecycle.test.ts scripts/test/worktree-purge-admission.test.ts",
     "test:engineering": "vitest run --project engineering",
     "test:engineering:affected": "node scripts/run-affected-engineering-tests.mjs",
-    "test:engineering-tools": "node --test scripts/test/affected-engineering-test-cli.test.mjs scripts/test/pre-push-worktree.test.mjs scripts/test/retired-app-unit-evidence.test.mjs scripts/test/e2e-remote-targets-check.test.mjs",
-    "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs",
-    "verify:ci": "pnpm run test:verify-local && pnpm run check:package-exports && pnpm run check:e2e-remote-targets && pnpm run docs:stale-phrases:check && pnpm run lint && pnpm run knip:unresolved && pnpm run db:schema:check && pnpm run test:architecture && pnpm run test:engineering-tools && pnpm run architecture:check -- --changed && pnpm run typecheck && node scripts/check-ui-test-types.mjs --force && pnpm run test:engineering:affected --scope push && pnpm run test:cli",
     "test:verify-local": "node --test scripts/test/verify-local.test.mjs",
-    "test:cli": "pnpm --dir apps/zcode-cli test"
+    "test:engineering-tools": "node --test scripts/test/affected-engineering-test-cli.test.mjs scripts/test/pre-push-worktree.test.mjs scripts/test/retired-app-unit-evidence.test.mjs scripts/test/e2e-remote-targets-check.test.mjs scripts/test/check-doc-scripts.test.mjs",
+    "test:cli": "pnpm --dir apps/zcode-cli test",
+    "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs"
   },
   "dependencies": {
     "border-beam": "^1.0.1",
