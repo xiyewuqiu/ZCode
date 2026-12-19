@@ -80,11 +80,15 @@ cli-tests（装依赖 → 构建工作区包 → CLI 全量测试）
   基线只算一次，`static` 与 `engineering-tests` 共用，避免两套语义漂移。
 - `static` 通过 `ARCHITECTURE_BASE` 注入，`engineering-tests` 通过
   `ZCODE_AFFECTED_TEST_BASE` 注入，两者都要求 `fetch-depth: 0`。
-- `cli-tests` 必须先 `pnpm -r --filter "!@zcode/desktop" build`：
-  `apps/zcode-cli` 各包 `exports` 指向 `dist/`，`pnpm install` 不产出构建结果。
-  这是 `verify:ci` 唯一无法表达的一步——它需要先产出构建产物，所以复现时先手动跑一次该构建。
-- 复现整套命令：`pnpm verify:ci`。除上述构建步骤外，它与工作流步骤一一对应、顺序一致；
-  它需要已安装依赖与已构建的工作区包，用途是排查 CI 失败，不是本地常规入口。
+- `cli-tests` 必须先构建。两步顺序固定：
+  1. `pnpm run build:sea:prepare` —— 先 `tsc -b packages/shared --force`。`packages/shared`
+     没有 `build` 脚本（`exports` 直接指 `src/`），但 SEA 相关断言（如
+     `process-errors.test.ts`）要求它的 `dist` 存在。该命令同时构建 CLI 各包。
+  2. `pnpm -r --filter "!@zcode/desktop" build` —— 补根 `packages/*`（`@zcode/rpc`、
+     `@zcode/provider*` 等，`exports` 指向 `dist/`）。desktop 需要 Electron 运行时资源，排除。
+- 复现整套命令：`pnpm verify:ci`。它与工作流步骤一一对应、顺序一致（含
+  `build:sea:prepare`）；`pnpm -r --filter` 工作区构建被 drift 检测视为 setup 前置，不在比对范围。
+  它需要已安装依赖，用途是排查 CI 失败，不是本地常规入口。
 
 ## 不变量
 

@@ -201,11 +201,17 @@ jobs:
           node-version: "24.22.3"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # CLI 测试通过 @zcode/adapters/config 等子路径导入工作区包，而这些包的
-      # exports 指向 dist/。pnpm install 不构建，必须先产出 dist，
-      # 否则测试在加载阶段就报 ERR_MODULE_NOT_FOUND。
+      # 两步构建，顺序不能反：
+      # 1) build:sea:prepare 先 `tsc -b packages/shared --force`。packages/shared 没有
+      #    build 脚本（exports 直接指 src/），但 SEA 相关断言（process-errors.test.ts）
+      #    要求它的 dist 存在——首次在 CI 跑 CLI 全量测试时暴露了这个缺口。
+      #    该命令同时构建 CLI 各包（含 @zcode/cli 自身）。
+      # 2) 再补根 packages：CLI 测试通过 @zcode/rpc、@zcode/provider* 等子路径导入，
+      #    这些包的 exports 指向 dist/，pnpm install 不产出构建结果。
+      #    desktop 需要 Electron 运行时资源，与本 job 无关，排除。
+      - name: Prepare shared dist for SEA-dependent tests
+        run: pnpm run build:sea:prepare
       - name: Build workspace packages
-        # 只构建 desktop 之外的包：desktop 需要 Electron 运行时资源，与本 job 无关。
         run: pnpm -r --filter "!@zcode/desktop" build
       - name: Run CLI test suites
         # 仓库定义的 CLI 全量入口（turbo run test）；CI 是权威判定，不做本地增量取舍。

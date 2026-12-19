@@ -83,11 +83,15 @@ export async function checkPackageManifest(packageJsonPath, root) {
   if (!manifest.exports || typeof manifest.exports !== "object") return failures;
 
   const packageDir = dirname(absolute);
-  const hasDist = await exists(join(packageDir, "dist"));
 
   for (const target of collectExportTargets(manifest.exports)) {
-    // 构建产物：仅在 dist/ 已存在时才校验，避免未构建的包被误判为断链。
-    if (/^(\.\/)?dist\//.test(target) && !hasDist) continue;
+    // 构建产物：仅在对应输出目录已存在时才校验，避免未构建的包被误判为断链。
+    // 修复原因：首版只豁免 `dist/`，而 packages/e2e-report 的输出目录是 `dist-node/`。
+    // 本地因为构建过而跳过，CI 干净检出时该目录不存在，于是把「尚未构建」误报成
+    // 「exports 断链」，门禁在远程恒红。这里按 target 的首段目录判断，兼容任意
+    // dist / dist-node / dist-* 产物目录。
+    const outputDirectory = /^(?:\.\/)?(dist[\w-]*)\//.exec(target)?.[1];
+    if (outputDirectory && !(await exists(join(packageDir, outputDirectory)))) continue;
 
     const wildcardAt = target.indexOf("*");
     const probe = wildcardAt === -1 ? target : target.slice(0, wildcardAt);
