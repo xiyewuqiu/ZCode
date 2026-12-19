@@ -22,7 +22,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /**
  * 递归同步成硬链接。
@@ -207,7 +207,7 @@ function linkPackageEntries(packageDir, destDir, manifestText) {
 
 const WORKSPACE_ROOTS = ["packages", "apps/zcode-cli/packages", "apps/zcode-cli/tools"];
 
-/** workspace 包名 → 包目录。 */
+/** workspace 包名（完整名）→ 包目录。 */
 const packages = new Map();
 for (const base of WORKSPACE_ROOTS) {
   let entries;
@@ -224,7 +224,7 @@ for (const base of WORKSPACE_ROOTS) {
     try {
       const name = JSON.parse(readFileSync(manifest, "utf8")).name;
       if (typeof name === "string" && name.startsWith("@zcode/")) {
-        packages.set(name.slice("@zcode/".length), dir);
+        packages.set(name, dir);
       }
     } catch {
       /* 坏掉的 manifest 跳过，不阻塞其余包 */
@@ -232,8 +232,47 @@ for (const base of WORKSPACE_ROOTS) {
   }
 }
 
-/** 需要 `@zcode/*` 的 node_modules 目录。 */
-const nodeModulesDirs = ["node_modules"];
+/**
+ * 每个工作区包声明依赖的 workspace 包集合（完整包名）。
+ *
+ * 为什么必须按声明裁剪：pnpm 只把 `dependencies`/`devDependencies`/`peerDependencies`
+ * 里的包链进该包的 node_modules。旧实现把全部 workspace 包塞进每个 node_modules，
+ * 本机于是出现真实 pnpm 永远不会有的东西——最要命的是 `zcode-cua-plugin/node_modules`
+ * 从 117KB 膨胀到 1.2GB，而官方插件 seed 会把 `node_modules` 整目录复制到每个
+ * 全新 storage root。bootstrap 单测每次 `mkdtemp` 都要付一次 1.07GB 拷贝，
+ * 单条用例从秒级变成 30s+，默认 5s 超时全打穿——看起来像 "vitest 死锁"，
+ * 实际是本机 materialize 造出来的假依赖在拖地。
+ */
+function declaredWorkspaceDeps(packageDir) {
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
+  } catch {
+    return new Set();
+  }
+  const declared = new Set();
+  for (const field of [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies",
+  ]) {
+    for (const name of Object.keys(manifest[field] ?? {})) {
+      if (packages.has(name)) declared.add(name);
+    }
+  }
+  return declared;
+}
+
+/**
+ * node_modules 目录的信息。
+ *
+ * `hoistAll` 表示这是工作区根部（仓库根、apps/zcode-cli），保留旧行为把全部
+ * workspace 包放进去：Node 会沿父目录向上查找，根部保留全集，子包没声明的依赖
+ * 仍能解析（desktop scripts/e2e 这类跨包引用依赖这条链）。只有真正属于某个
+ * workspace 包的 node_modules 才按 manifest 裁剪，与 pnpm 一致。
+ */
+const nodeModulesDirs = [{ dir: "node_modules", hoistAll: true }];
 for (const base of WORKSPACE_ROOTS) {
   let entries;
   try {
@@ -242,17 +281,27 @@ for (const base of WORKSPACE_ROOTS) {
     continue;
   }
   for (const entry of entries) {
-    if (entry.isDirectory()) nodeModulesDirs.push(join(base, entry.name, "node_modules"));
+    if (entry.isDirectory()) {
+      nodeModulesDirs.push({ dir: join(base, entry.name, "node_modules"), hoistAll: false });
+    }
   }
 }
+// 注意：apps/zcode-cli 是独立 pnpm workspace 根，但旧脚本从未 materialize 它的
+// node_modules；这里不新增目录，保持 blast radius 不变（新增目录属于另一件事）。
 
 let created = 0;
 let replaced = 0;
 let resynced = 0;
+let dropped = 0;
 const failures = [];
-for (const nodeModules of nodeModulesDirs) {
+for (const { dir: nodeModules, hoistAll } of nodeModulesDirs) {
   const scope = join(nodeModules, "@zcode");
-  for (const [leaf, dir] of packages) {
+  // 子包的 node_modules 位于 <packageDir>/node_modules，owner 就是上一级目录。
+  const ownerDir = dirname(nodeModules);
+  const allowed = hoistAll ? undefined : declaredWorkspaceDeps(ownerDir);
+  for (const [fullName, dir] of packages) {
+    const leaf = fullName.slice("@zcode/".length);
+    if (allowed && !allowed.has(fullName)) continue;
     const dest = join(scope, leaf);
     // 关键：失效的软链会让 existsSync 返回 false，所以用 lstatSync 判断「条目是否存在」。
     // 直接相信 existsSync 会把「存在但解析不了」当成「不存在」，于是既不替换也不新建。
@@ -285,6 +334,39 @@ for (const nodeModules of nodeModulesDirs) {
       failures.push(`${leaf}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+
+  // 清掉不再声明的残留条目。
+  //
+  // 裁剪如果只做「不新建」，旧机器上那批全量拷贝会永远留着：zcode-cua-plugin
+  // 的 node_modules 仍是 1.2GB，seed 照抄不误，超时问题等于没修。所以按
+  // manifest 算出应存在的集合，多出来的直接删。
+  // 只删本脚本自己会创建的东西：@zcode/* 且是真实目录（硬链接副本）。符号链接
+  // 保留给 pnpm 自己的布局，避免踩坏正常安装。
+  if (allowed) {
+    let existing;
+    try {
+      existing = readdirSync(scope, { withFileTypes: true });
+    } catch {
+      existing = [];
+    }
+    for (const entry of existing) {
+      const fullName = `@zcode/${entry.name}`;
+      if (allowed.has(fullName)) continue;
+      if (!packages.has(fullName)) continue;
+      const dest = join(scope, entry.name);
+      try {
+        if (lstatSync(dest).isSymbolicLink()) continue;
+      } catch {
+        continue;
+      }
+      try {
+        rmSync(dest, { recursive: true, force: true });
+        dropped += 1;
+      } catch (error) {
+        failures.push(`prune ${entry.name}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
 }
 
 if (failures.length > 0) {
@@ -292,5 +374,5 @@ if (failures.length > 0) {
   for (const f of failures.slice(0, 5)) console.log(`  ${f}`);
 }
 console.log(
-  `workspace 包 ${packages.size} 个 | node_modules 目录 ${nodeModulesDirs.length} 个 | 新建 ${created} | 替换软链 ${replaced} | 同步已有 ${resynced}`,
+  `workspace 包 ${packages.size} 个 | node_modules 目录 ${nodeModulesDirs.length} 个 | 新建 ${created} | 替换软链 ${replaced} | 同步已有 ${resynced} | 清理多余 ${dropped}`,
 );

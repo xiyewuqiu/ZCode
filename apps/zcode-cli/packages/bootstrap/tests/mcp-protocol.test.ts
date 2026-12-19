@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { McpPort } from "@zcode/contracts";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   zcodeMcpListResultSchema,
   zcodeMcpListParamsSchema,
@@ -261,4 +261,286 @@ it("preserves workspace provenance and cwd from Host DTO to runtime; rejects arb
   expect(zcodeProtocolMcpServerSchema.safeParse({ ...dto, source: { kind: "user" } }).success).toBe(
     false,
   );
+});
+
+/**
+ * 设置页租约必须归还引用。
+ *
+ * 背景（实测）：`protocol-settings` 是进程级 lease，从 acquire 到进程退出都不释放。
+ * 连接池的空闲回收判定是 `entry.refs.size === 0`，所以只要这个 lease 持有过某个
+ * server，30 秒回收定时器永远不会被 arm。表现为重启后即使什么都不做，5 个官方插件
+ * MCP 宿主进程（documents/presentations/spreadsheets/pdf/zcode-site，约 150MB）
+ * 也长期驻留。
+ *
+ * 修法是设置页用完连接后归还引用（disconnectServer），让池子自己回收。
+ * 这组用例钉住「会归还」和「只读轮询不归还」两个方向。
+ */
+describe("设置页 MCP 租约归还", () => {
+  /**
+   * 为什么用真实计时器 + 极短窗口，而不用 vi.useFakeTimers：
+   *
+   * `listMcpServers` 内部的 `waitForOAuthAuthorizationSnapshot` 用真实 `delay()`
+   * 轮询（最长 5s、每 100ms 一次），判断依据是 `Date.now()`。fake timers 会同时
+   * 冻结 `Date.now()` 与定时器，那段轮询永远不返回——测试会挂死而不是失败。
+   * 所以这里通过 `ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS` 把空闲窗口压到
+   * 几十毫秒，用真实时间等它自然触发。
+   *
+   * 忠实模拟连接池的 lease 语义：`status()` 只报**本 lease 实际连上**的 server，
+   * `connectConfiguredServers` 才把它们登记进来，`disconnectServer` 移除登记。
+   * 最初的 mock 让 `status()` 无条件返回 connected，于是 `settingsPort()` 首次
+   * 调用时的既有清理分支就把它们断了——那是 mock 的错，不是实现的错。
+   */
+  function createFakePort(options: { connectGate?: Promise<void>; oauthGate?: Promise<void> }) {
+    const connectedNames = new Set<string>();
+    const disconnected: string[] = [];
+    const connectCalls: string[][] = [];
+
+    const statusMap = () =>
+      Object.fromEntries(
+        [...connectedNames].map((name) => [
+          name,
+          {
+            status: "connected" as const,
+            transport: "stdio" as const,
+            toolCount: 1,
+            updatedAt: "t",
+          },
+        ]),
+      );
+
+    return {
+      disconnected,
+      connectCalls,
+      get connected() {
+        return [...connectedNames];
+      },
+      port: {
+        status: async () => statusMap(),
+        listTools: async () => [],
+        connectConfiguredServers: async (servers: Record<string, { enabled?: boolean }>) => {
+          const names = Object.entries(servers)
+            .filter(([, config]) => config.enabled !== false)
+            .map(([name]) => name);
+          connectCalls.push(names);
+          // 与真实 pool 一致：先登记 lease 引用，再 await 握手。
+          for (const name of names) connectedNames.add(name);
+          if (options.oauthGate) await options.oauthGate;
+          if (options.connectGate) await options.connectGate;
+          return { statuses: statusMap(), tools: [] };
+        },
+        disconnectServer: async (name: string) => {
+          disconnected.push(name);
+          connectedNames.delete(name);
+          return {
+            status: "disconnected" as const,
+            transport: "stdio" as const,
+            toolCount: 0,
+            updatedAt: "t",
+          };
+        },
+      },
+    };
+  }
+
+  function createContext(fake: ReturnType<typeof createFakePort>, root: string) {
+    return {
+      logger: { warn: () => undefined, info: () => undefined, debug: () => undefined },
+      deps: {
+        env: { ...process.env, ZCODE_STORAGE_DIR: join(root, "cli") },
+        mcpPort: fake.port,
+      },
+    } as unknown as ZCodeProtocolAgentServerContext;
+  }
+
+  const serversFor = (names: readonly string[]) =>
+    names.map((name) => ({
+      name,
+      command: "node",
+      args: [] as string[],
+      env: [] as Array<{ name: string; value: string }>,
+      isolation: "workspace" as const,
+    }));
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+  const originalWindow = process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS;
+  afterEach(() => {
+    if (originalWindow === undefined) delete process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS;
+    else process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = originalWindow;
+  });
+
+  it("connect 模式在空闲窗口后归还全部连接", async () => {
+    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "40";
+    const root = await mkdtemp(join(tmpdir(), "zcode-mcp-release-"));
+    try {
+      const fake = createFakePort({});
+      const result = await listMcpServers(createContext(fake, root), {
+        workspace: { workspaceKey: root, workspacePath: root },
+        mcpServers: serversFor(["documents", "pdf"]),
+        mode: "connect",
+      } as never);
+      expect(Object.keys(result.statuses)).toEqual(
+        expect.arrayContaining(["documents", "pdf"]),
+      );
+      // 请求刚返回时不能立刻断开：设置页可能马上再刷新。
+      // 只看本用例配置的 server —— settingsPort 首次调用还会清理真实插件 server。
+      const mine = () => fake.disconnected.filter((name) => name === "documents" || name === "pdf");
+      expect(mine()).toEqual([]);
+      expect(fake.connected.filter((n) => n === "documents" || n === "pdf").sort()).toEqual([
+        "documents",
+        "pdf",
+      ]);
+
+      await sleep(150);
+      expect(mine().sort()).toEqual(["documents", "pdf"]);
+      expect(fake.connected.filter((n) => n === "documents" || n === "pdf")).toEqual([]);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("status 模式只读，绝不建立连接也不调度释放", async () => {
+    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "40";
+    const root = await mkdtemp(join(tmpdir(), "zcode-mcp-release-"));
+    try {
+      const fake = createFakePort({});
+      await listMcpServers(createContext(fake, root), {
+        workspace: { workspaceKey: root, workspacePath: root },
+        mcpServers: serversFor(["documents"]),
+        mode: "status",
+      } as never);
+      await sleep(150);
+      expect(fake.disconnected).toEqual([]);
+      // status 模式不发起任何连接。
+      expect(fake.connectCalls).toEqual([]);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("连接进行中到点的定时器不得断开该连接（真实竞态）", async () => {
+    // 竞态窗口：pool 是「先把 server 记进 lease，再 await 握手」，所以慢握手期间
+    // `status()` 已经能看到这些 server。没有 claim 时，上一个请求到点的释放会
+    // 把它们断掉（OAuth 场景更糟：closeEntry 会 abort 授权信号）。
+    //
+    // 这条用例的做法：让第二个请求的握手卡在一个 gate 上，在它进行中越过第一个
+    // 请求的释放窗口，然后断言「此刻没有任何 disconnect 落在第二个请求的连接上」。
+    // 释放一定会在第二个请求结束后再次到来——那是正确行为，不是误伤。
+    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "60";
+    const root = await mkdtemp(join(tmpdir(), "zcode-mcp-release-"));
+    try {
+      const gate = Promise.withResolvers<void>();
+      let gateArmed = false;
+      const fake = createFakePort({});
+      // 只让第二次握手受 gate 控制，第一次正常完成。
+      const gatedPort = {
+        ...fake.port,
+        connectConfiguredServers: async (servers: Record<string, unknown>) => {
+          if (gateArmed) await gate.promise;
+          return fake.port.connectConfiguredServers(servers as never);
+        },
+      };
+      const context = {
+        logger: { warn: () => undefined, info: () => undefined, debug: () => undefined },
+        deps: {
+          env: { ...process.env, ZCODE_STORAGE_DIR: join(root, "cli") },
+          mcpPort: gatedPort,
+        },
+      } as unknown as ZCodeProtocolAgentServerContext;
+      const params = {
+        workspace: { workspaceKey: root, workspacePath: root },
+        mcpServers: serversFor(["documents"]),
+        mode: "connect" as const,
+      };
+
+      // 第一次：正常完成并调度释放（窗口 60ms）。
+      await listMcpServers(context, params as never);
+      const mine = () => fake.disconnected.filter((name) => name === "documents");
+
+      // 第二次：在窗口内进入，握手卡住。
+      gateArmed = true;
+      const second = listMcpServers(context, params as never);
+      await sleep(30);
+
+      // 越过第一个请求的窗口，再等一个完整窗口：释放动作必须已经因为 claim 而放弃，
+      // 不能把正在连接的 documents 断掉。
+      await sleep(200);
+      const disconnectsWhileConnecting = mine().length;
+
+      gate.resolve();
+      await second;
+
+      // 关键断言：握手期间零断开。
+      expect(disconnectsWhileConnecting).toBe(0);
+      // 第二个请求结束后重新调度，这才允许释放。
+      await sleep(220);
+      expect(mine()).toEqual(["documents"]);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("OAuth 授权挂起期间不断开，连接结束后才调度", async () => {
+    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "40";
+    const root = await mkdtemp(join(tmpdir(), "zcode-mcp-release-"));
+    try {
+      const oauth = Promise.withResolvers<void>();
+      const fake = createFakePort({ oauthGate: oauth.promise });
+
+      const pending = listMcpServers(createContext(fake, root), {
+        workspace: { workspaceKey: root, workspacePath: root },
+        mcpServers: serversFor(["documents"]),
+        mode: "connect",
+      } as never);
+      await sleep(120);
+
+      // 授权窗内推进大量时间，绝不能断开。
+      const mine = () => fake.disconnected.filter((name) => name === "documents");
+      expect(mine()).toEqual([]);
+
+      oauth.resolve();
+      await pending;
+      await sleep(150);
+      expect(mine()).toEqual(["documents"]);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
+
+  it("连接抛错时仍会调度释放（否则部分登记会永久钉住）", async () => {
+    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "40";
+    const root = await mkdtemp(join(tmpdir(), "zcode-mcp-release-"));
+    try {
+      const fake = createFakePort({});
+      const failingPort = {
+        ...fake.port,
+        connectConfiguredServers: async () => {
+          // 模拟 Promise.all 里前几个已登记引用、随后整批 reject。
+          await fake.port.connectConfiguredServers({ documents: { enabled: true } } as never);
+          throw new Error("connect failed");
+        },
+      };
+      const context = {
+        logger: { warn: () => undefined, info: () => undefined, debug: () => undefined },
+        deps: {
+          env: { ...process.env, ZCODE_STORAGE_DIR: join(root, "cli") },
+          mcpPort: failingPort,
+        },
+      } as unknown as ZCodeProtocolAgentServerContext;
+
+      await expect(
+        listMcpServers(context, {
+          workspace: { workspaceKey: root, workspacePath: root },
+          mcpServers: serversFor(["documents"]),
+          mode: "connect",
+        } as never),
+      ).rejects.toThrow();
+
+      // 即使连接失败，也必须安排回收：documents 已经被登记过。
+      await sleep(150);
+      expect(fake.disconnected.filter((name) => name === "documents")).toEqual(["documents"]);
+    } finally {
+      await rm(root, { force: true, recursive: true });
+    }
+  });
 });
