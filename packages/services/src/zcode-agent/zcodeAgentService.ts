@@ -408,6 +408,18 @@ const cuaOperationLogger = createServiceLogger("cua-operation-turn");
 const PLUGIN_MANAGEMENT_WORKSPACE_DIR_NAME = "plugin-workspace";
 // 状态探测完成后释放闲置的 MCP 子进程；只作用于控制面，不回收会话进程。
 const MCP_STATUS_LANE_IDLE_TIMEOUT_MS = 5 * 60_000;
+/**
+ * 插件管理面 Agent 进程的空闲回收窗口。
+ *
+ * 该进程只为低频控制面能力存在（插件页、全局工作流载体），单进程实测约 216MB。
+ * 过去没有 idleTimeoutMs，于是启动期一次 `resolveGlobalSavedWorkflowCarrier`
+ * 回落就把它钉到应用退出。
+ *
+ * 取 10 分钟：插件页不是高频操作，用户打开时被触达就会重置计时；真闲置十分钟
+ * 说明这一轮不需要它。回收后下次请求会自动重新拉起（实测约 1s），
+ * 用 1s 冷启动换回 216MB 常驻是划算的。
+ */
+const PLUGIN_CONTROL_LANE_IDLE_TIMEOUT_MS = 10 * 60_000;
 // 官方 Claude marketplace 首次接入需要 clone/copy GitHub 仓库，30s 默认协议超时会杀掉健康 agent。
 // 插件市场管理属于低频网络 I/O 操作，单独放宽超时，不影响普通会话消息的实时失败边界。
 const PLUGIN_MANAGEMENT_REQUEST_TIMEOUT_MS = 5 * 60_000;
@@ -1044,6 +1056,8 @@ interface CreateZCodeAgentServiceBaseOptions extends Omit<
 > {
   /** 仅供 MCP 状态探测进程使用，不能把空闲回收传给 chat。 */
   mcpStatusIdleTimeoutMs?: number;
+  /** 仅供插件管理面进程使用；同样与 chat 的空闲策略隔离。 */
+  pluginControlIdleTimeoutMs?: number;
   /** Desktop Host 请求 Main 登记 Agent 已授权的精确本地视频路径。 */
   authorizeLocalMediaPreviewPath?: (path: string) => Promise<string>;
   modelSelectionReadinessSource?: ModelSelectionReadinessSource;
@@ -1200,9 +1214,21 @@ export function createZCodeAgentService(
   const pluginProcessManager = new ZCodeAgentProcessManager({
     commandResolver: options?.commandResolver,
     presentationSurface: options?.presentationSurface,
+    processLifecycleReporter: options?.processLifecycleReporter,
     requestTimeoutMs: options?.requestTimeoutMs,
     resolveSpawnEnv: options?.resolveSpawnEnv,
     waitForSpawnAdmission: options?.waitForSpawnAdmission,
+    // 插件管理是低频控制面能力（打开插件页、全局工作流载体），却会拉起一个完整的
+    // Agent 进程（实测约 216MB）。没有空闲回收时，只要启动期来过一次请求
+    // （`resolveGlobalSavedWorkflowCarrier` 在活跃 workspace 尚未就绪时会回落到它），
+    // 这个进程就活到应用退出——用户什么都不做也一直占着。
+    //
+    // 与 mcpStatusProcessManager 对齐：两者都是由低频控制面请求驱动的辅助进程，
+    // 区别只在这一条过去漏配了 idleTimeoutMs。
+    // 取 30 分钟：全局工作流载体是它的主用途，使用中会被频繁触达；
+    // 真正闲置才回收，下次请求重新拉起（约 1s）。
+    lane: "plugin",
+    idleTimeoutMs: options?.pluginControlIdleTimeoutMs ?? PLUGIN_CONTROL_LANE_IDLE_TIMEOUT_MS,
   });
   // 合并时误删了独立进程：mcp/list 的慢握手会堵住串行 stdio 队列，连带卡住插件卸载。
   // 恢复专用控制面进程及空闲回收；共享 workspace 路径，不共享请求队列或 watchdog。
