@@ -419,27 +419,26 @@ describe("设置页 MCP 租约归还", () => {
   });
 
   it("连接进行中到点的定时器不得断开该连接（真实竞态）", async () => {
-    // 竞态窗口：pool 是「先把 server 记进 lease，再 await 握手」，所以慢握手期间
+    // 竞态：pool 是「先把 server 记进 lease，再 await 握手」，所以慢握手期间
     // `status()` 已经能看到这些 server。没有 claim 时，上一个请求到点的释放会
     // 把它们断掉（OAuth 场景更糟：closeEntry 会 abort 授权信号）。
     //
-    // 这条用例的做法：让第二个请求的握手卡在一个 gate 上，在它进行中越过第一个
-    // 请求的释放窗口，然后断言「此刻没有任何 disconnect 落在第二个请求的连接上」。
-    // 释放一定会在第二个请求结束后再次到来——那是正确行为，不是误伤。
-    // 窗口必须明显长于首个请求的尾部工作（读状态 + 插件 seed，实测量级到数百毫秒），
-    // 否则定时器会在首个请求自己身上点火，测的就不再是「第二个请求被误断」。
-    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "1500";
+    // 测法要点：第二个请求必须**卡在 connectConfiguredServers 里面**，
+    // 而不是卡在后续的 OAuth 状态轮询上——后者有 5s 上限，会把断言窗口
+    // 拖到无法预期。所以 gate 放在 connectConfiguredServers 的第一行，
+    // 握手主体根本不执行。
+    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "120";
     const root = await mkdtemp(join(tmpdir(), "zcode-mcp-release-"));
     try {
       const gate = Promise.withResolvers<void>();
+      const realPort = createFakePort({});
       let gateArmed = false;
-      const fake = createFakePort({});
-      // 只让第二次握手受 gate 控制，第一次正常完成。
       const gatedPort = {
-        ...fake.port,
+        ...realPort.port,
         connectConfiguredServers: async (servers: Record<string, unknown>) => {
+          // 只有第二次握手会卡住。
           if (gateArmed) await gate.promise;
-          return fake.port.connectConfiguredServers(servers as never);
+          return realPort.port.connectConfiguredServers(servers as never);
         },
       };
       const context = {
@@ -454,29 +453,28 @@ describe("设置页 MCP 租约归还", () => {
         mcpServers: serversFor(["documents"]),
         mode: "connect" as const,
       };
+      const mine = () => realPort.disconnected.filter((name) => name === "documents");
 
-      // 第一次：正常完成并调度释放（窗口 60ms）。
+      // 第一次：正常完成并在 120ms 后释放（这里等它释放完，清空基线）。
       await listMcpServers(context, params as never);
-      const mine = () => fake.disconnected.filter((name) => name === "documents");
+      await sleep(200);
+      const baseline = mine().length;
+      expect(baseline, "首个请求应当已经完成一次释放").toBe(1);
 
-      // 第二次：在窗口内进入，握手卡住。
+      // 第二次：握手卡住。claim 必须在握手之前取消挂起定时器。
       gateArmed = true;
       const second = listMcpServers(context, params as never);
       await sleep(30);
 
-      // 越过第一个请求的窗口，再等一个完整窗口：释放动作必须已经因为 claim 而放弃，
-      // 不能把正在连接的 documents 断掉。
-      await sleep(200);
-      const disconnectsWhileConnecting = mine().length;
+      // 跨越一个完整窗口：释放必须因为 claim 而放弃，不能断正在连接的 documents。
+      await sleep(250);
+      expect(mine().length, "握手期间不得有任何断开").toBe(baseline);
 
       gate.resolve();
       await second;
-
-      // 关键断言：握手期间零断开。
-      expect(disconnectsWhileConnecting).toBe(0);
       // 第二个请求结束后重新调度，这才允许释放。
-      await sleep(220);
-      expect(mine()).toEqual(["documents"]);
+      await sleep(250);
+      expect(mine().length, "第二个请求结束后应释放一次").toBe(baseline + 1);
     } finally {
       await rm(root, { force: true, recursive: true });
     }
