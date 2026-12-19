@@ -82,7 +82,7 @@
     "test:engineering:affected": "node scripts/run-affected-engineering-tests.mjs",
     "test:verify-local": "node --test scripts/test/verify-local.test.mjs",
     "test:engineering-tools": "node --test scripts/test/affected-engineering-test-cli.test.mjs scripts/test/pre-push-worktree.test.mjs scripts/test/retired-app-unit-evidence.test.mjs scripts/test/e2e-remote-targets-check.test.mjs scripts/test/check-doc-scripts.test.mjs",
-    "test:cli": "pnpm --dir apps/zcode-cli test",
+    "test:cli": "pnpm --dir apps/zcode-cli test:ci",
     "check:e2e-remote-targets": "node scripts/check-e2e-remote-targets.mjs"
   },
   "dependencies": {

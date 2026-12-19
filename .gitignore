@@ -79,3 +79,6 @@ __pycache__/
 
 # CR-01：afterPack 生成的 NSIS helper define，按架构命名，不得入库
 packages/desktop/build/generated/
+
+# 本地排查日志，不入库（曾误提交 .fail.log）
+*.log
