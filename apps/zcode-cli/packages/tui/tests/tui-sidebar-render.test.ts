@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import { getZCodeCopy } from "@zcode/i18n";
 import React, { act } from "react";
 import type { SidebarState } from "../src/app-model.js";
 import { Sidebar } from "../src/app-sidebar.js";
 
-test("renders localized sidebar rows without section title glyph tails", async () => {
+const renderSkip = await renderBackendSkipReason();
+
+test("renders localized sidebar rows without section title glyph tails", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
 
   await act(async () => {

@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import React, { act } from "react";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import { toDraftAttachments, toPromptInput } from "../src/app-input.js";
 import { TuiApp } from "../src/app.js";
 import type { TuiOptions, TuiPromptInput } from "../src/types.js";
 
-test("submits pasted clipboard images as prompt attachments", async () => {
+const renderSkip = await renderBackendSkipReason();
+
+test("submits pasted clipboard images as prompt attachments", { skip: renderSkip }, async () => {
   let submitted: TuiPromptInput | undefined;
   let clipboardReads = 0;
   let view: Awaited<ReturnType<typeof testRender>> | undefined;

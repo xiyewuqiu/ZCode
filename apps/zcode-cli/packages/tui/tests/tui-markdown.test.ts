@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import { MessageRow } from "../src/app-transcript-components.js";
 import { palette } from "../src/app-model.js";
 import { detectMarkdownRenderMode, MarkdownText } from "../src/app-markdown.js";
 import { markdownSyntaxRules } from "../src/app-markdown-theme.js";
 import { DARK_TUI_THEME } from "../src/theme/index.js";
 
+// 这三个用例断言 OpenTUI 原生 markdown 组件存在；后端不可用时 MarkdownText
+// 会降级成 text 节点，断言必然失败。属于环境能力依赖，不是实现缺陷。
+const renderSkip = await renderBackendSkipReason();
 test("detects the best available markdown render mode", () => {
   assert.equal(
     detectMarkdownRenderMode({ code: class Code {}, markdown: class Markdown {} }),
@@ -27,7 +31,7 @@ test("maps markdown theme tokens from the TUI palette", () => {
   assert.equal(inlineCode?.style.background, DARK_TUI_THEME.backgroundPanel);
 });
 
-test("uses OpenTUI native markdown when available", () => {
+test("uses OpenTUI native markdown when available", { skip: renderSkip }, () => {
   const node = MarkdownText({
     content: "## Title\n\nThis is **bold** and `code`.",
     mode: "markdown",
@@ -41,7 +45,7 @@ test("uses OpenTUI native markdown when available", () => {
   assert.ok(node.props.syntaxStyle);
 });
 
-test("passes underscore-delimited text through to native markdown unchanged", () => {
+test("passes underscore-delimited text through to native markdown unchanged", { skip: renderSkip }, () => {
   const sessionId = "sess_workflow_activity_26c91a65-2d5a-4f7b-9954-3ff7dbe92771";
   const node = MarkdownText({
     content: `- completed · import-audit · ${sessionId}\n_keep_ underscores`,
@@ -52,7 +56,7 @@ test("passes underscore-delimited text through to native markdown unchanged", ()
   assert.equal(node.props.content, `- completed · import-audit · ${sessionId}\n_keep_ underscores`);
 });
 
-test("falls markdown text back to code or plain text", () => {
+test("falls markdown text back to code or plain text", { skip: renderSkip }, () => {
   const codeNode = MarkdownText({
     content: "**bold**",
     mode: "code",

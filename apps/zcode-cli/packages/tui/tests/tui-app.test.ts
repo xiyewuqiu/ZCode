@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import React, { act } from "react";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import { getZCodeCopy } from "@zcode/i18n";
@@ -12,7 +13,8 @@ import { SelectionPanel } from "../src/app-selection-panel.js";
 import { ComposerInputArea } from "../src/app-view.js";
 import type { TuiOptions } from "../src/types.js";
 
-test("starts without a runtime readiness system message", async () => {
+const renderSkip = await renderBackendSkipReason();
+test("starts without a runtime readiness system message", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
 
   const options: TuiOptions = {
@@ -161,7 +163,7 @@ test("places queued input panel immediately above the prompt input", () => {
   assert.equal(children.at(-1)?.type, InputActiveStatus);
 });
 
-test("Shift+Tab switches mode through the injected mode setter", async () => {
+test("Shift+Tab switches mode through the injected mode setter", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
   const requestedModes: string[] = [];
 
@@ -225,7 +227,7 @@ test("Shift+Tab switches mode through the injected mode setter", async () => {
   }
 });
 
-test("Shift+Tab can cycle guarded mode to yolo mode", async () => {
+test("Shift+Tab can cycle guarded mode to yolo mode", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
   const requestedModes: string[] = [];
 
@@ -276,7 +278,7 @@ test("Shift+Tab can cycle guarded mode to yolo mode", async () => {
   }
 });
 
-test("recalls input history while model output is active", async () => {
+test("recalls input history while model output is active", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
   const pendingTurn = deferred<TuiOptions["initialResult"]>();
   let recalled = 0;
@@ -346,7 +348,7 @@ test("recalls input history while model output is active", async () => {
   }
 });
 
-test("mode composer popup submits the highlighted explicit mode command", async () => {
+test("mode composer popup submits the highlighted explicit mode command", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
   const submitted: string[] = [];
 
@@ -423,7 +425,7 @@ test("mode composer popup submits the highlighted explicit mode command", async 
   }
 });
 
-test("mode composer popup can submit guarded mode command", async () => {
+test("mode composer popup can submit guarded mode command", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
   const submitted: string[] = [];
 

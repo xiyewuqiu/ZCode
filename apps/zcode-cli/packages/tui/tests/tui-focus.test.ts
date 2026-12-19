@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import React, { act } from "react";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import { getZCodeCopy } from "@zcode/i18n";
@@ -9,6 +10,8 @@ import { Sidebar } from "../src/app-sidebar.js";
 import type { SidebarState } from "../src/app-model.js";
 import type { PromptInputEditor } from "../src/app-input-pane.js";
 import type { TuiSlashCommandSuggestion } from "../src/types.js";
+
+const renderSkip = await renderBackendSkipReason();
 
 test("ordinary tab does not change prompt text or expose transcript focus", () => {
   let nextDraft: string | undefined;
@@ -51,7 +54,7 @@ test("tab still completes an active slash command candidate", () => {
   assert.equal(nextDraft, "/compact ");
 });
 
-test("mouse clicks outside the prompt return focus to the prompt input", async () => {
+test("mouse clicks outside the prompt return focus to the prompt input", { skip: renderSkip }, async () => {
   const editorRef = { current: null } as React.MutableRefObject<PromptInputEditor | null>;
   let copySelectionCount = 0;
   let view: Awaited<ReturnType<typeof testRender>> | undefined;

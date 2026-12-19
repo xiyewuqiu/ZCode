@@ -737,7 +737,13 @@ test("includes bundled official plugin assets", async () => {
     assert.equal(typeof assets[seaOfficialPluginManifestAssetKey], "string");
     assert.equal(iosPlugin?.marketplace, "zcode-plugins-official");
     assert.equal(androidPlugin?.marketplace, "zcode-plugins-official");
-    assert.equal(androidPlugin?.version, "0.1.2");
+    // Bug 根因：首版把版本号写死成 "0.1.2"，插件升到 0.1.3 后断言恒失败，
+    // 且每次升版本都要改测试。版本真相源是包自己的 package.json，
+    // 这里改为校验「SEA 清单与包声明一致」。
+    const androidPackageVersion = JSON.parse(
+      await readFile(join(root, "packages/android-emulator-plugin/package.json"), "utf8"),
+    ).version;
+    assert.equal(androidPlugin?.version, androidPackageVersion);
     assert.equal(browserUsePlugin?.marketplace, "zcode-plugins-official");
     assert.equal(documentPlugin?.marketplace, "zcode-plugins-official");
     assert.equal(skillCreatorPlugin?.marketplace, "zcode-plugins-official");

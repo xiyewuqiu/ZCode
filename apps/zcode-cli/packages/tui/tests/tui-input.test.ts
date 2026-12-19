@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import React, { act } from "react";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import { getZCodeCopy } from "@zcode/i18n";
@@ -33,6 +34,7 @@ import { modelDisplayParts } from "../src/app-model-ref.js";
 
 const TEST_STATUS_PROPS = { model: "default-deepseek/deepseek-v4-pro", thoughtLevel: "max" };
 
+const renderSkip = await renderBackendSkipReason();
 test("prompt textarea binds Enter to submit and Shift+Enter to newline", () => {
   assert.deepEqual(PROMPT_TEXTAREA_KEY_BINDINGS, [
     { name: "return", action: "submit" },
@@ -249,7 +251,7 @@ test("captures history navigation only when the editor is not actively drafting"
   );
 });
 
-test("Shift+Enter inserts a newline while Enter submits the textarea draft", async () => {
+test("Shift+Enter inserts a newline while Enter submits the textarea draft", { skip: renderSkip }, async () => {
   const inputs: string[] = [];
   const submitted: string[] = [];
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
@@ -298,7 +300,7 @@ test("Shift+Enter inserts a newline while Enter submits the textarea draft", asy
   }
 });
 
-test("keeps the shared prompt editor ref live after title updates", async () => {
+test("keeps the shared prompt editor ref live after title updates", { skip: renderSkip }, async () => {
   const editorRef = { current: null } as React.MutableRefObject<PromptInputEditor | null>;
   let setMode: React.Dispatch<React.SetStateAction<string>> | undefined;
   let view: Awaited<ReturnType<typeof testRender>> | undefined;

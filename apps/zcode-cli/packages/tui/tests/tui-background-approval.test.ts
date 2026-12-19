@@ -2,6 +2,7 @@
 // 原先入口只在单次提交内有效，CreateSession 建的后台会话在发起者回合之外询问时被直接拒绝。
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import React, { act } from "react";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import type { PermissionBrokerRequest, PermissionBrokerResult } from "@zcode/contracts";
@@ -28,13 +29,14 @@ function permissionRequest(sessionId: string, file: string): PermissionBrokerReq
   };
 }
 
+const renderSkip = await renderBackendSkipReason();
 test("labels only requests from another session, and never guesses without a main session", () => {
   assert.equal(approvalOriginSessionId(BACKGROUND, MAIN), BACKGROUND);
   assert.equal(approvalOriginSessionId(MAIN, MAIN), undefined);
   assert.equal(approvalOriginSessionId(BACKGROUND, undefined), undefined);
 });
 
-test("approvals raised outside any submit show their source session and resolve from the keyboard", async () => {
+test("approvals raised outside any submit show their source session and resolve from the keyboard", { skip: renderSkip }, async () => {
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
   let registered: TuiRequestPermission | undefined;
   let unregistered = 0;

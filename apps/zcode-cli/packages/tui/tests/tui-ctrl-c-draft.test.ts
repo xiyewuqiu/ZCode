@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { renderBackendSkipReason } from "./render-capability.js";
 import React, { act } from "react";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import { TuiApp } from "../src/app.js";
 import type { TuiOptions, TuiPromptInput } from "../src/types.js";
 
-test("Ctrl-C clears a non-empty prompt draft without exiting or submitting", async () => {
+const renderSkip = await renderBackendSkipReason();
+
+test("Ctrl-C clears a non-empty prompt draft without exiting or submitting", { skip: renderSkip }, async () => {
   let exitCount = 0;
   const submitted: TuiPromptInput[] = [];
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
@@ -84,7 +87,7 @@ test("Ctrl-C clears a non-empty prompt draft without exiting or submitting", asy
   }
 });
 
-test("Ctrl-C clears pasted image draft attachments", async () => {
+test("Ctrl-C clears pasted image draft attachments", { skip: renderSkip }, async () => {
   let submitted: TuiPromptInput | undefined;
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
 
