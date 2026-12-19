@@ -28,7 +28,7 @@
     "test:e2e:container:plugins": "bash scripts/test-desktop-e2e-container.sh plugins-verified",
     "test:docker:web-app-gateway": "node scripts/test-web-app-gateway-reset.mjs",
     "verify:pre-push": "node scripts/verify-local.mjs",
-    "verify:ci": "pnpm run test:verify-local && pnpm run check:package-exports && pnpm run check:doc-scripts && pnpm run check:e2e-remote-targets && pnpm run docs:stale-phrases:check && pnpm run lint && pnpm run knip:unresolved && pnpm run db:schema:check && pnpm run test:architecture && pnpm run test:engineering-tools && pnpm run architecture:check -- --changed && pnpm run typecheck && node scripts/check-ui-test-types.mjs --force && pnpm run test:engineering:affected --scope push && pnpm run build:sea:prepare && pnpm run test:cli",
+    "verify:ci": "pnpm run test:verify-local && pnpm run check:package-exports && pnpm run check:doc-scripts && pnpm run check:e2e-remote-targets && pnpm run docs:stale-phrases:check && pnpm run lint && pnpm run db:schema:check && pnpm run test:architecture && pnpm run test:engineering-tools && pnpm run architecture:check -- --changed && pnpm run typecheck && node scripts/check-ui-test-types.mjs --force && pnpm run test:engineering:affected --scope push && pnpm run build:sea:prepare && pnpm run knip:unresolved && pnpm run test:cli",
     "check:package-exports": "node scripts/check-package-exports.mjs",
     "check:doc-scripts": "node scripts/check-doc-scripts.mjs",
     "check:ui-test-types": "node scripts/check-ui-test-types.mjs",

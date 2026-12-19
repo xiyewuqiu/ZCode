@@ -80,15 +80,31 @@ cli-tests（装依赖 → 构建工作区包 → CLI 全量测试）
   基线只算一次，`static` 与 `engineering-tests` 共用，避免两套语义漂移。
 - `static` 通过 `ARCHITECTURE_BASE` 注入，`engineering-tests` 通过
   `ZCODE_AFFECTED_TEST_BASE` 注入，两者都要求 `fetch-depth: 0`。
-- `cli-tests` 必须先构建。两步顺序固定：
+- `cli-tests` 必须先构建。三步顺序固定：
   1. `pnpm run build:sea:prepare` —— 先 `tsc -b packages/shared --force`。`packages/shared`
      没有 `build` 脚本（`exports` 直接指 `src/`），但 SEA 相关断言（如
      `process-errors.test.ts`）要求它的 `dist` 存在。该命令同时构建 CLI 各包。
   2. `pnpm -r --filter "!@zcode/desktop" build` —— 补根 `packages/*`（`@zcode/rpc`、
      `@zcode/provider*` 等，`exports` 指向 `dist/`）。desktop 需要 Electron 运行时资源，排除。
+  3. `pnpm run knip:unresolved` —— knip 会加载 `packages/desktop/wdio.conf.ts`，
+     它 import `@zcode/e2e-report`（`exports` 指向构建产物）。放在构建前必然报
+     `No exports main defined`；本地能提前跑通只是因为曾经构建过。
 - 复现整套命令：`pnpm verify:ci`。它与工作流步骤一一对应、顺序一致（含
-  `build:sea:prepare`）；`pnpm -r --filter` 工作区构建被 drift 检测视为 setup 前置，不在比对范围。
-  它需要已安装依赖，用途是排查 CI 失败，不是本地常规入口。
+  `build:sea:prepare` 与构建后的 `knip:unresolved`）；`pnpm -r --filter` 工作区构建被
+  drift 检测视为 setup 前置，不在比对范围。它需要已安装依赖，用途是排查 CI 失败，
+  不是本地常规入口。
+
+### TUI 渲染用例的能力跳过
+
+`@mbears/opentui-core` 的 Node FFI 后端（koffi）不支持 `usize` 类型，构造渲染库直接
+抛 `Node FFI backend does not support usize until (yet)`。依赖真实渲染的 TUI 用例
+因此在 Node 下必然失败。它们不删除，改为能力探测后跳过：
+
+- `apps/zcode-cli/packages/tui/tests/render-capability.ts` 的
+  `renderBackendSkipReason()` 用 `createTestRenderer` 探测（不能用 `resolveRenderLib`，
+  它在有缓存实例时会假成功），返回 skip 说明或 `false`。
+- 各测试文件顶层 `await` 一次，把结果传给 `test(name, { skip }, ...)`。
+- 跳过在输出里打印原因，`skipped` 计数可见，不静默变绿。后端补齐后自动重新执行。
 
 ## 不变量
 

@@ -125,8 +125,10 @@ jobs:
       # 需要先单独做一次全量格式化提交，再把它加回来（见 docs/ci/verify-gate.md）。
       - name: Lint
         run: pnpm run lint
-      - name: Unresolved imports
-        run: pnpm run knip:unresolved
+      # knip 会加载 packages/desktop/wdio.conf.ts，它 import @zcode/e2e-report，
+      # 而该包的 exports 指向构建产物。本 job 不构建，因此 knip 在本 job 必然
+      # 报 "No exports main defined in @zcode/e2e-report"；本地能过只是因为
+      # 曾构建过（还会顺带触发 Electron 下载）。挪到构建过的 CLI job 执行。
       - name: SQLite schema contract
         run: pnpm run db:schema:check
       - name: Architecture tool regression
@@ -213,6 +215,11 @@ jobs:
         run: pnpm run build:sea:prepare
       - name: Build workspace packages
         run: pnpm -r --filter "!@zcode/desktop" build
+      # knip 会加载 packages/desktop/wdio.conf.ts，它 import @zcode/e2e-report，
+      # 而该包的 exports 指向构建产物。必须放在构建之后执行；本地能提前跑通
+      # 只是因为曾经构建过（还会顺带触发 Electron 下载）。
+      - name: Unresolved imports
+        run: pnpm run knip:unresolved
       - name: Run CLI test suites
         # 仓库定义的 CLI 全量入口（turbo run test）；CI 是权威判定，不做本地增量取舍。
         run: pnpm run test:cli
