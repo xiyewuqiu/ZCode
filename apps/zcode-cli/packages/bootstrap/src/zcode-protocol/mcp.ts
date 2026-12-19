@@ -151,11 +151,15 @@ export async function listMcpServers(
   const mcpPort = context.deps.mcpPort
     ? await settingsPort(context.deps.mcpPort, params.workspace.workspaceKey, authority)
     : undefined;
-  if (mcpPort) {
-    // 必须在连接**之前**声明租约在使用中：pool 是先登记 server 再 await 握手，
-    // 挂起定时器若在此刻到点会把正在连接的 server（含 OAuth 授权中的）断掉。
-    if (context.deps.mcpPort) claimSettingsLease(context.deps.mcpPort);
-    try {
+  // claim 覆盖**整个请求**：从连接开始到状态读取结束。
+  //
+  // 为什么必须这么宽：pool 是「先把 server 记进 lease 的 leased 表，再 await 握手」，
+  // 所以握手中和随后读状态期间 `status()` 都能看到它们。上一个请求到点的释放定时器
+  // 若在这段窗口内点火，会把正在连接的 server 断掉；OAuth 场景更糟——closeEntry
+  // 会 abort 授权信号，直接把用户的浏览器授权流程杀掉。
+  if (mcpPort && context.deps.mcpPort) claimSettingsLease(context.deps.mcpPort);
+  try {
+    if (mcpPort) {
       // OAuth 轮询已由 mode=status 隔离；默认/connect 必须继续执行 replace 收敛，
       // 否则任一 server 待授权时，配置新增/删除和 stale MCP 清理都会被跳过。
       // 默认/connect 模式服务的是设置页刷新这类"重新探测"诉求，而 mcpPort 是进程级
@@ -196,24 +200,24 @@ export async function listMcpServers(
         return projectMcpListResult(await withReviews(pendingAuthorizationSnapshot.statuses));
       }
       await connectPromise;
-    } finally {
-      // 设置页请求本身是"重新探测"的一次性动作，不是常驻订阅。
-      // 归还引用后，池子会在 DEFAULT_IDLE_GRACE_MS 之后回收这些 server
-      // （前提是没有任何会话租约同时持有它们）。
-      //
-      // 放在 finally 而不是正常路径末尾：连接抛错时 pool 可能已经为部分 server
-      // 登记了引用（`Promise.all` 里前几个成功后整批 reject），不调度释放就等于
-      // 永久钉住——这正是本次要修的泄漏本身。
-      if (context.deps.mcpPort)
-        scheduleSettingsLeaseRelease(context.deps.mcpPort, context.logger);
     }
+    const statuses = await listMcpServerStatuses(
+      mcpPort,
+      configuredMcpServers,
+      untrustedProjectMcpServers,
+    );
+    return projectMcpListResult(await withReviews(statuses));
+  } finally {
+    // 设置页请求本身是"重新探测"的一次性动作，不是常驻订阅。
+    // 归还引用后，池子会在 DEFAULT_IDLE_GRACE_MS 之后回收这些 server
+    // （前提是没有任何会话租约同时持有它们）。
+    //
+    // 放在 finally 而不是正常路径末尾：连接抛错时 pool 可能已经为部分 server
+    // 登记了引用（`Promise.all` 里前几个成功后整批 reject），不调度释放就等于
+    // 永久钉住——这正是本次要修的泄漏本身。
+    if (mcpPort && context.deps.mcpPort)
+      scheduleSettingsLeaseRelease(context.deps.mcpPort, context.logger);
   }
-  const statuses = await listMcpServerStatuses(
-    mcpPort,
-    configuredMcpServers,
-    untrustedProjectMcpServers,
-  );
-  return projectMcpListResult(await withReviews(statuses));
 }
 
 function projectMcpListResult(statuses: Record<string, McpServerStatus>): ZCodeMcpListResult {

@@ -426,7 +426,9 @@ describe("设置页 MCP 租约归还", () => {
     // 这条用例的做法：让第二个请求的握手卡在一个 gate 上，在它进行中越过第一个
     // 请求的释放窗口，然后断言「此刻没有任何 disconnect 落在第二个请求的连接上」。
     // 释放一定会在第二个请求结束后再次到来——那是正确行为，不是误伤。
-    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "60";
+    // 窗口必须明显长于首个请求的尾部工作（读状态 + 插件 seed，实测量级到数百毫秒），
+    // 否则定时器会在首个请求自己身上点火，测的就不再是「第二个请求被误断」。
+    process.env.ZCODE_MCP_SETTINGS_LEASE_IDLE_RELEASE_MS = "1500";
     const root = await mkdtemp(join(tmpdir(), "zcode-mcp-release-"));
     try {
       const gate = Promise.withResolvers<void>();
