@@ -34,14 +34,22 @@
 - [在设备卡上停止和重启远端服务](../issues/remote-daemon-lifecycle/01-stop-restart-remote-service.md)：CLI `stop --wait` / 整棵进程树 `restart`、Host 生命周期操作 flight 与设备卡「更多」菜单入口
   - 实施票 [02](../issues/remote-daemon-lifecycle/02-prefactor-stop-wait-and-lifecycle-flight.md)～[05](../issues/remote-daemon-lifecycle/05-confirm-running-tasks-and-impact.md)：02 预备重构可立即开始；03 停止依赖 02；04 重启依赖 02、03；05 确认弹窗依赖 03、04
   - 后续 [06](../issues/remote-daemon-lifecycle/06-online-error-shown-as-failed.md)：生命周期操作失败但连接仍在时显示“连接失败”（needs-triage）
-- [桌面文档工具预装：LibreOffice](../issues/document-tool-preinstall/01-libreoffice-preinstall.md)：独立常驻的预装工具进程、帮助菜单“预装工具”对话框（工具卡片方案）、统一调用脚本与系统版本回退（in-progress）；2026-10-29 起实施细节迁至下方通用规格
-  - 实施票 [02](../issues/document-tool-preinstall/02-install-contract-and-agent-env.md)～[12](../issues/document-tool-preinstall/12-other-platform-verification.md)，按依赖先后编号：02 可立即开始；03、07、09 依赖 02，三条线可并行；11 依赖 05、06、08、09；12 为其他平台的人工验证（ready-for-human），不阻塞开发阶段
-- [预装工具（通用）](../preinstalled-tools/README.md)：预装链路通用化，预装 Python、qpdf、Pandoc、Poppler、LibreOffice；固定入口目录、每个工具的“Agent 使用预装版本”开关（ready-for-agent）
-  - 工具规格：[Python](../preinstalled-tools/python.md)、[LibreOffice](../preinstalled-tools/libreoffice.md)、[Poppler](../preinstalled-tools/poppler.md)、[Pandoc](../preinstalled-tools/pandoc.md)、[qpdf](../preinstalled-tools/qpdf.md)
-  - 待办 [01 法务确认](../issues/preinstalled-tools/01-license-review.md)（needs-info）：资源进入正式 catalog 前必须完成
-  - 实施票 [02](../issues/preinstalled-tools/02-agent-bin-entry-libreoffice.md)～[14](../issues/preinstalled-tools/14-release-cdn-and-catalog.md)：02 可立即开始；03 依赖 02；04、05、06、07 依赖 03，可并行；08 只依赖 02；09、10 依赖 06 和 07；11 依赖 10；12 依赖 04、05、08、09、11；13（ready-for-human）依赖 12；14（ready-for-human）依赖 01 和 12
-  - 后续 [15 Python 资源裁剪](../issues/preinstalled-tools/15-python-resource-trim.md)（done）：删除 site-packages 的 `tests` 目录、只编译 0 级字节码，缩短 Windows 首次解包时间
-  - 后续 [16 Windows 资源签名](../issues/preinstalled-tools/16-windows-resource-signing.md)（needs-info）：用 App 证书给 Python、qpdf、Poppler 中没有签名的 PE 文件签名，应对 SAC；LibreOffice、Pandoc 不签
+- ⛔ **已删除（2026-12-21 核实）**：以下是整条「预装文档工具链」的工单，全部随 47984174
+  （chore(tools): remove the preinstalled document toolchain）连同实现、E2E 与文档一起删除。
+  保留条目名是为了让搜索「预装工具」时能落到"它已经没了"这个结论，而不是 404。
+  原路径 `docs/issues/document-tool-preinstall/01-12-*.md`、`docs/issues/preinstalled-tools/01-16-*.md`、
+  `docs/preinstalled-tools/*.md` 均已不存在；需要恢复预装链路时先按功能需求重新设计，
+  不要照这些旧票号重建文件。
+  - 桌面文档工具预装：LibreOffice（原 `docs/issues/document-tool-preinstall/01-libreoffice-preinstall.md`）
+    及实施票 02～12（install contract、preinstall process tracer、dialog full interaction、
+    download faults、delete cleanup、unified invocation script、migrate document plugins、
+    converter tool、other platform packages、real resources、other platform verification）。
+  - 预装工具（通用，原 `docs/preinstalled-tools/README.md`）：Python / LibreOffice / Poppler /
+    Pandoc / qpdf 五件套；原路径含各工具规格与 `windows-entry-shim.md`。
+  - 原实施票 01（法务确认）、02～14（agent-bin-entry、multi-tool contract、upgrade cleanup、
+    agent-use switch、install rewrite、packaging common、plugins use zcode-python、python resource、
+    qpdf+pandoc resources、poppler resource、macos arm64 full chain、other platform verification、
+    release-cdn-and-catalog），以及后续 15（Python 资源裁剪）、16（Windows 资源签名）。
 - 文档插件已有缺陷（梳理预装依赖时发现，均为 needs-triage）：[01](../issues/document-plugin-defects/01-missing-html2pdf-script.md)～[06](../issues/document-plugin-defects/06-glyph-check-false-ok.md)
 - [官方插件首次 seed 同步阻塞 CLI 事件循环](../issues/official-plugin-seed/01-sync-seed-blocks-cli-event-loop.md)：Windows 冷 HOME 首条消息等待 8–15 s（needs-triage）
 - [归档页「删除全部」每条都冷恢复 session](../issues/agent-cold-start-performance/02-archived-bulk-delete-cold-resume.md)：删除 25 条约 50–75 s（needs-triage）

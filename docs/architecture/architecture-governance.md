@@ -39,6 +39,26 @@
 
 策略文件和模块声明必须互相校验（规则 `manifest-policy-mismatch`），禁止出现未被策略覆盖的模块或模块声明中的未知依赖。
 
+### exception 的 `expires` 策略（2026-12-21 定案）
+
+`architecture-policy.yaml` 的 exception 支持可选字段 `expires: YYYY-MM-DD`。检查器
+（`scripts/architecture/index.mjs` 的 `expired-exception` 规则）只在字段存在且已过当天时阻断。
+
+现状：**存量 exception 全部不带 `expires`**，因此 `expired-exception` 在真实仓库里从不触发。
+这不是检查器坏了，而是这些条目本来就是结构债的长期登记（例如某个单一声明式数据文件
+超行数上限），不是"限时豁免"。
+
+决定：
+
+- 不回填历史条目。给上百条长期例外批量写上随便挑的日期，只会把"到期"变成噪音，
+  到期后面对一片红也没有人知道哪条真的该清理。
+- **新增 exception 建议带 `expires`**，尤其"先放行、后面再收口"的临时例外。
+  写日期，不写"以后再说"。
+- 到期时先判断：问题是否已消失（删条目），是否该真正收口（改代码后删条目），
+  只有确实无法在本期解决才续期并更新理由。
+- 登记 exception 时写清依据（PR / commit / 工单），并顺手确认 `paths` 指向的文件真实存在——
+  指向已删文件的例外是后门，不是豁免。
+
 import 边按 Node 与 TypeScript 的真实解析建立：相对路径、`package.json` 的 `imports`（`#src/*`）、`tsconfig.json` 的 `paths`（`@/*`）、workspace 包名加 `exports`（条件导出与 `dist/` 目标回映到 `src/`）。2026-09 review 发现首版只解析相对路径，跨包依赖全部不建边，module-dependency / deep-import / cycle / layer-direction 对 `@zcode/*` 导入失明；已修复并有回归测试。
 
 配置读取使用 TypeScript 的 JSONC 解析器，支持块注释、行尾注释与尾逗号，并保留字符串中的 glob。

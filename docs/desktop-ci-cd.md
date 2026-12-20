@@ -22,27 +22,33 @@
 ### 为什么不在 push 时打包
 
 1. 每次 Windows 打包包含全量依赖安装、Electron 下载和安装包构建，属于数十分钟级任务；私有仓库的 Windows 分钟按 2 倍计费。
-2. push 打包会把 `latest.yml` 和安装包写进 Release，等于把“发布”变成每次提交的副作用，更新器会直接看到未经验证的版本。
+2. push 打包会把安装包直接写进 Release，等于把“发布”变成每次提交的副作用；用户会在未验证的版本上收到正式分发资产。
 3. 正式包需要人确认版本号、签名条件和发布时机，这些不能由推送事件代替。
 
 ## 手动输入
 
 | 输入              | 类型    | 默认  | 语义                                                                                                                                                                       |
 | ----------------- | ------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `publish_release` | boolean | false | true：打包成功且产物校验通过后，创建/更新 GitHub Release `v<version>`，上传 `latest.yml`、`ZCode-<version>-win-x64.exe`、`ZCode-<version>-win-x64.exe.blockmap`；false：只上传 workflow artifact，不碰任何 Release |
+| `publish_release` | boolean | false | true：打包成功且产物校验通过后，创建/更新 GitHub Release `v<version>` 并上传 `ZCode-<version>-win-x64.exe`；false：只上传 workflow artifact，不碰任何 Release |
 
 ## 产物
 
 `packages/desktop/dist/`：
 
-- `ZCode-<version>-win-x64.exe`：NSIS 安装包
-- `ZCode-<version>-win-x64.exe.blockmap`：增量更新 blockmap
-- `latest.yml`：electron-builder 生成的 Windows 更新清单，`path` 指向同目录安装包
+- `ZCode-<version>-win-x64.exe`：Inno Setup 6 安装包（`packages/desktop/build/installer.iss` 经 `ISCC.exe` 编译；54939391 起取代 NSIS）
+- `win-unpacked/ZCode.exe`：electron-builder 先产出 `target: ["dir"]` 的未打包应用目录，Inno 以它为源
 
 上传位置：
 
-- workflow artifact：`desktop-windows-production-<version>`，保留 **3 天**，不做二次压缩。
-- `publish_release=true` 时：Release `v<version>` 根目录下的同名三个文件。Release 已存在用 `gh release upload --clobber` 覆盖 Windows 资产；不存在用 `gh release create --latest` 创建（tag 不存在时在当前 commit 创建 tag）。
+- workflow artifact：`desktop-windows-production-<version>`，只含 `*-win-x64.exe`，保留 **3 天**，不做二次压缩。
+- `publish_release=true` 时：Release `v<version>` 根目录下的同名 `.exe`。Release 已存在用 `gh release upload --clobber` 覆盖 Windows 资产；不存在用 `gh release create --latest` 创建（tag 不存在时在当前 commit 创建 tag）。
+
+> 2026-12-21 核实：本工作流**不产出** `latest.yml`、`*.exe.blockmap`、`app-update.yml`，
+> 也不上传它们。三样东西都随 54939391（改用 Inno Setup、删除 macOS 打包）与
+> d7b01e79（删除上游专属依赖，`electron-updater` 一并移除）从构建链路消失：
+> `electron-builder.config.js` 只有 `win.target: ["dir"]`、没有 `publish` 段，
+> `build-inno-installer.mjs` 只调 ISCC 产出一个 `.exe`。仓库内已无 `electron-updater`
+> 依赖（`pnpm-lock.yaml` 中零命中）。旧文档把这三样写成产物，属于工具链迁移后的残留。
 
 ## 只产出正式版
 
@@ -50,22 +56,37 @@
 
 - 环境固定为 `ZCODE_ENV=production`、`ZCODE_PREVIEW_IDENTITY=0`、`ZCODE_TARGET_OS=win32`、`ZCODE_TARGET_ARCH=x64`，只允许 Windows runner。
 - 根 `package.json` 版本必须是正式版本 `x.y.z`（允许 `+build` metadata），拒绝 `-alpha` / `-beta` / `-rc` / `-preview` 等预发布后缀。
-- 打包后校验：`latest.yml` 版本与 `package.json` 一致；primary `path` 匹配 `ZCode-<version>-win-x64.exe` 且文件存在；同目录 blockmap 存在；`dist` 中不存在任何 `*_TEST*` 产物。
-- 校验 `win-unpacked/resources/app-update.yml` 指向 `https://github.com/xiyewuqiu/ZCode/releases/latest/download`，并确认 `win-unpacked/ZCode.exe` 存在（Preview 身份的可执行文件名不同），确保安装包内置的更新源与产品身份都是正式版。
+- 打包后校验：`dist` 中不存在任何 `*_TEST*` 产物；`ZCode-<version>-win-x64.exe` 存在；
+  `win-unpacked/ZCode.exe` 存在（Preview 身份的可执行文件名不同）。
+  工作流**不校验** `latest.yml` / blockmap / `app-update.yml`——它们不在产物集里。
 
 本工作流不提供 Preview / test 打包入口，也不产出 `_TEST` 产物；内部测试包在本地按 `docs/desktop/zcode-preview-packaging.md` 生成，不进入 Actions。
 
 ## 更新器契约
 
-- 打包版 `autoUpdater` 固定使用 generic provider，feed 根地址为 `https://github.com/xiyewuqiu/ZCode/releases/latest/download`（`packages/shared/src/personalUpdate.ts`；`packages/desktop/electron-builder.config.js` 的 `publish.url` 使用同一地址）。
+> ⛔ **已失效（2026-12-21 核实）**：本节原写"打包版 `autoUpdater` 固定使用 generic provider，
+> feed 根地址为 `https://github.com/xiyewuqiu/ZCode/releases/latest/download`"。
+> 当前仓库既没有 `electron-updater` 依赖（d7b01e79 移除），也没有 autoUpdater 实现
+> 与 `app-update.yml` 生成步骤；`packages/shared/src/personalUpdate.ts` 只剩一个
+> GitHub Releases 页面地址常量，用于手动下载入口，不是更新器 feed。
+> 因此下面三条是**历史契约**，恢复自动更新前不要据此判断现状。
+
+- 打包版 `autoUpdater` 固定使用 generic provider，feed 根地址为 `https://github.com/xiyewuqiu/ZCode/releases/latest/download`（当时在 `packages/shared/src/personalUpdate.ts`；`packages/desktop/electron-builder.config.js` 的 `publish.url` 使用同一地址——该 `publish` 段今已不存在）。
 - Windows 客户端请求 `<feed>/latest.yml`；因此**最新的已发布 Release 必须包含 `latest.yml` 和它引用的安装包**，否则更新检查 404。
 - macOS / Linux 客户端分别请求 `latest-mac.yml` / `latest-linux.yml`；本工作流不产出这两个文件。
 
 ## 仍需手工完成的部分
 
-1. **macOS / Linux 打包与更新清单**：在对应平台的机器上执行 `pnpm bundle:desktop -- --os mac --arch arm64`（或 `--os linux`），再把该平台安装包与 `latest-mac.yml` / `latest-linux.yml` 上传到同一个 Release。GitHub 托管 macOS runner 按 10 倍计费，所以不放进本工作流。
-2. **Release 说明**：electron-builder 生成的 `latest.yml` 不含 `releaseNotesByLocale`。如果更新卡片需要多语言日志，先手工编辑 `latest.yml`，再用 `gh release upload v<version> latest.yml --clobber` 覆盖。
-3. **Windows 代码签名**：工作流不注入证书。仓库的 `writeWindowsUpdatePublisher` 只在 `ZCODE_ENABLE_WINDOWS_SIGN=1` 的自建签名路径执行；未签名时 `app-update.yml` 没有 `publisherName`，更新校验和系统信任都不可靠。正式分发前应配置签名证书（electron-builder 读取 `CSC_LINK` / `CSC_KEY_PASSWORD`），并补充对应的 workflow 环境变量。
+> 2026-12-21 核实：`packages/desktop/scripts/bundle.mjs` 的 `--os` 只接受 `win`
+> （54939391 起删除 macOS 打包链路），所以下面第 1 条提到的 mac/linux 打包入口
+> 当前**不存在**；要恢复需先恢复对应平台的构建与清单链路。
+
+1. **macOS / Linux 打包与更新清单（⛔ 当前无入口）**：54939391 删除了 macOS 签名/公证、
+   `latest-mac.yml` 生成与 dmg 资源；`bundle:desktop -- --os mac|linux` 会直接拒绝。
+   恢复自动更新链路前，本工作流只交付 Windows x64 安装包。
+2. **Release 说明**：仓库当前不生成 `latest.yml`，因此没有可编辑的 `releaseNotesByLocale` 载体。
+   Release 说明由 `gh release create --notes` 的固定文案给出；需要完整更新说明时恢复清单生成链路后再处理。
+3. **Windows 代码签名**：工作流不注入证书。仓库的 `writeWindowsUpdatePublisher` 只在 `ZCODE_ENABLE_WINDOWS_SIGN=1` 的自建签名路径执行；正式分发前应配置签名证书（electron-builder 读取 `CSC_LINK` / `CSC_KEY_PASSWORD`），并补充对应的 workflow 环境变量。
 4. **版本与 tag**：`pnpm release`（release-it）只负责版本号、CHANGELOG、tag 与 push，不打包。打包在 tag 之后手动触发；`publish_release=true` 复用已存在的 `v<version>`，不存在时创建。
 
 ## Secrets 与权限
@@ -93,7 +114,7 @@
 
 ## Runner、网络与已知限制
 
-- Runner 固定 `windows-latest`：自带 VS 2022、CMake、Python，满足 `prepare:windows-runtime-host` 的构建前提。
+- Runner 固定 `windows-2022`（不是 `windows-latest`）：`windows-latest` 已切到 VS18，而 runtime host 构建脚本固定用 VS17 2022 生成器；该标签自带 VS 2022、CMake、Python，满足 `prepare:windows-runtime-host` 的构建前提。见 `.github/workflows/desktop-release.yml:28-30`。
 - 未配置 `ZCODE_DEPS_BASE_URL` / `INTRANET_MACHINE_HOST` 时：native-search 使用仓库内归档（`apps/zcode-cli/dependencies/native-search/`），electron-builder binaries 回退官方 GitHub 镜像；Electron 运行时使用 `bundle.mjs` 的默认 npmmirror 镜像，首次运行需要下载，之后命中缓存。
 - 只用 GitHub 托管 runner 打 Windows x64；ARM64 Windows 安装包需要另加 `--arch arm64` 的显式入口，当前不提供。
 - 取消正在进行 Release 上传的运行可能留下不完整资产；上传阶段不要重复触发。

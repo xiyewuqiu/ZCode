@@ -315,13 +315,20 @@ async function createModel(options: { reasoningMap?: string } = {}) {
     apiType: "openai-responses",
     baseUrl: BASE_URL,
   });
-  // 用个人覆盖的方式改映射，和用户给非推理模型改配置的路径一致。
-  const config =
-    options.reasoningMap === undefined
-      ? resolved
-      : resolved.overlay(
-          parseModelConfig({ optionSpecs: { reasoningLevel: { map: options.reasoningMap } } }),
-        );
+  // 修复原因（2026-12-21）：`gpt-6.1-terra` 在 config/provider/zcode-builtin.json 里只声明了
+  // `optionSpecs.reasoningLevel.map`，**没有 `values`**。而 adapters/src/model/model.ts:127
+  // 的 validateOptions 要求 `specs.reasoningLevel.values.includes(reasoningLevel)`，
+  // values 缺省为空数组 → 传任何档位都抛 "reasoningLevel is not supported by the model"。
+  // 本测试要验证的是「加密推理密文按 provider/model 隔离」，与档位白名单无关；
+  // 所以用 overlay 补一组 values（与用户自定义模型配置走同一条路径），
+  // 而不是把断言改成「期望抛错」。
+  const reasoningLevelSpec = {
+    values: ["low", "medium", "high"] as const,
+    ...(options.reasoningMap === undefined ? {} : { map: options.reasoningMap }),
+  };
+  const config = resolved.overlay(
+    parseModelConfig({ optionSpecs: { reasoningLevel: reasoningLevelSpec } }),
+  );
   const modelConfig = createRegistryModelConfig(config);
   const providerConfig = createRegistryProviderConfig(
     parseProviderConfig({

@@ -8,8 +8,14 @@
 | Capability | Engineering Infrastructure |
 | Change layer | presentation |
 | Operating mode | planning |
-| Primary seeds | `.gitlab/ci/*.yml`、`packages/desktop/scripts`、`packages/desktop/test/e2e`、`packages/distillation`、`packages/e2e-report`、`scripts/ci` |
+| Primary seeds | `.github/workflows/*.yml`、`packages/desktop/scripts`、`packages/desktop/test/e2e`、`packages/e2e-report`、`scripts/`、`package.json` |
 | Out of scope | 修改真实 CI、发布、E2E 或产品运行时行为 |
+
+> 2026-12-21 按仓库现状重写：原文整篇写 GitLab pipeline（`.gitlab/ci/*.yml`、`.gitlab-ci.yml`、
+> GitLab Runner / artifacts），本仓库已迁到 GitHub Actions，只有
+> `.github/workflows/verify.yml` 与 `.github/workflows/desktop-release.yml` 两个工作流，
+> 不存在 `.gitlab-ci.yml`。原文引用的 `packages/distillation` 与 `scripts/ci/` 目录也已删除。
+> 下面所有证据路径都已逐条对着当前工作树核实。
 
 ## UI Surface Matrix
 
@@ -30,9 +36,9 @@
 
 | Rank | From | Semantic edge | To | Condition | Why inspect it | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| must-inspect | 构建与发布工程 | produces update artifacts for | Host 客户端更新生命周期 | 仅通过安装包和 update feed 交付 | 现有 Host “更新与发布”混合了研发发布与客户端 updater | `.gitlab/ci/30-build.yml`、`.gitlab/ci/50-release.yml`、`packages/desktop/src/main/autoUpdater.ts` |
+| must-inspect | 构建与发布工程 | produces update artifacts for | Host 客户端更新生命周期 | 仅通过安装包交付（当前仓库不生成 update feed 清单） | 现有 Host “更新与发布”混合了研发发布与客户端分发 | `.github/workflows/desktop-release.yml`、`packages/desktop/scripts/build-inno-installer.mjs` |
 | must-inspect | 测试自动化平台 | publishes results to | 质量数据与工程治理 | E2E 结束后生成 summary、coverage、video | 报告和执行平台是两个维护边界 | `packages/desktop/test/e2e/reporting`、`packages/e2e-report` |
-| should-inspect | CI 流水线 | schedules | 构建、测试和静态门禁 | GitLab pipeline | 确认 CI 是编排者而不是所有能力的 owner | `.gitlab/ci/20-test.yml`、`.gitlab/ci/30-build.yml` |
+| should-inspect | CI 流水线 | schedules | 构建、测试和静态门禁 | GitHub Actions `Verify` 工作流 | 确认 CI 是编排者而不是所有能力的 owner | `.github/workflows/verify.yml` |
 | invariant-only | 工程质量数据 | must remain isolated from | 产品可观测性 | 所有环境 | 测试通过率、覆盖率和时长不是用户行为数据 | `docs/testing/desktop-e2e-reporting.md`、`docs/monitoring/performance-telemetry-catalog.md` |
 | evidence-only | E2E case | verifies | 对应产品能力 | 仅作为验证证据 | 测试可达性不构成产品运行时依赖 | `docs/feature-impact-discovery.md` |
 
@@ -40,17 +46,18 @@
 
 | State/fact | Draft/display owner | Authoritative owner | Commit command/service | Persistence/cache | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| Pipeline DAG | GitLab UI | `.gitlab/ci/*.yml` | GitLab Runner | CI pipeline/job/artifact | `.gitlab-ci.yml` |
-| Release artifacts | CI job | 构建与发布 pipeline | build/sign/upload/publish scripts | GitLab artifact、OSS/CDN、update feed | `.gitlab/ci/30-build.yml`、`.gitlab/ci/50-release.yml` |
-| E2E execution | WDIO/CLI runner | test harness + fixture contract | WDIO、Docker、capture/replay runner | `.e2e-artifacts`、fixture/capture | `packages/desktop/wdio.conf.ts`、`packages/distillation` |
-| Quality summary | report generator/viewer | E2E summary and coverage artifacts | reporter/upload scripts | summary JSON/Markdown、video、Bitable/report platform | `packages/e2e-report`、`scripts/ci/push-e2e-*.mjs` |
+| CI job 图 | GitHub Actions UI | `.github/workflows/verify.yml` | GitHub-hosted runner | workflow run / job log / artifact | `.github/workflows/verify.yml` |
+| 发布运行 | GitHub Actions UI | `.github/workflows/desktop-release.yml` | 手动 `workflow_dispatch` → `bundle:desktop` | workflow artifact（3 天）/ GitHub Release | `.github/workflows/desktop-release.yml`、`packages/desktop/scripts/bundle.mjs` |
+| Release 制品 | 打包 job | 构建 job 产出的 `packages/desktop/dist/*-win-x64.exe` | `build-inno-installer.mjs`（ISCC.exe + `build/installer.iss`） | GitHub Release 资产（仅 `.exe`，无 blockmap / `latest.yml`） | `packages/desktop/build/installer.iss` |
+| E2E execution | WDIO/CLI runner | test harness + fixture contract | WDIO、Docker、capture/replay runner | `.e2e-artifacts`、fixture/capture | `packages/desktop/wdio.conf.ts` |
+| Quality summary | report generator/viewer | E2E summary and coverage artifacts | reporter/upload scripts | summary JSON/Markdown、video、report 平台 | `packages/e2e-report` |
 
 ## Must-Preserve Invariants
 
 | Invariant | Surfaces/modes | Proof needed | Evidence |
 | --- | --- | --- | --- |
 | 工程基础设施不成为产品运行时依赖 | Renderer/Host/CLI | 图中只画构建、验证、度量、交付关系 | 能力图边审计 |
-| 客户端 updater 与研发发布 pipeline 分属不同节点 | Desktop + CI | Host 节点仅保留检查/下载/安装；基础设施拥有打包/签名/发布 | 节点文案和边 |
+| 客户端更新检查与研发发布 pipeline 分属不同节点 | Desktop + CI | Host 节点仅保留检查/下载/安装；基础设施拥有打包/签名/发布 | 节点文案和边 |
 | 产品功能 E2E case 不重复计入测试平台 LOC | 所有测试域 | 只统计共享 harness/runner/reporter | 代码量审计口径 |
 | 工程质量数据不进入产品 telemetry/App Usage | CI + runtime | 使用隔离关系边明确表达 | 质量数据节点与可观测性节点 |
 
@@ -60,23 +67,23 @@
 
 | Seed | Query | Direct callers / key path | Depth | Interpretation |
 | --- | --- | --- | --- | --- |
-| `.gitlab/ci/00-workflow.yml` | `rg` stage/rule | test -> build -> notify -> approve -> validate -> upload -> preload -> publish -> promote | 2 | 发布是异步 CI DAG，不是 Host 进程能力 |
+| `.github/workflows/verify.yml` | job `needs` | `base` → `static` / `engineering-tests`；`typecheck` 与 `cli-tests` 并行 | 2 | 发布与验证是两个独立工作流，都不是 Host 进程能力 |
 | `packages/desktop/wdio.conf.ts` | `rg` E2E helper/reporter | Electron service、fixture、capture/replay、summary | 2 | Desktop E2E 有独立共享平台 |
-| `packages/e2e-report` | file inventory | node reporter -> viewer -> CI upload | 2 | 质量数据有独立生成、展示和上传链 |
+| `packages/e2e-report` | file inventory | node reporter → viewer → 上传 | 2 | 质量数据有独立生成、展示和上传链 |
 
 ## Graph Drift Candidates
 
 | Candidate | Live-code evidence | Missing/stale graph relation | Proposed follow-up |
 | --- | --- | --- | --- |
-| Engineering Infrastructure | `.gitlab/ci`、E2E harness、report package 均为稳定边界 | 功能语义图此前只有产品运行时能力 | 增加构建发布、测试自动化、质量治理能力及隔离关系 |
-| Client Update Lifecycle | `autoUpdater.ts` 与 CI release scripts 权威源不同 | 原能力图 “Update & Release” 混合两个 owner | 收窄 Host 节点并由发布制品边连接 |
+| Engineering Infrastructure | GitHub Actions 工作流、E2E harness、report package 均为稳定边界 | 功能语义图此前只有产品运行时能力 | 增加构建发布、测试自动化、质量治理能力及隔离关系 |
+| Build/Release owner | `desktop-release.yml` 与 `electron-builder.config.js`（Windows 只出 `dir` + Inno 包装） | 原能力图仍按 GitLab release DAG 描述 | 收窄为 GitHub Actions 显式打包 |
 
 ## Graph Delta
 
 | Status | Node/edge | Semantic reason | Evidence | Action |
 | --- | --- | --- | --- | --- |
 | confirmed | `capability.engineering-infrastructure` | 用户确认三大运行块之外需要独立基建区域 | 用户决策 + 仓库事实 | 更新功能语义图 |
-| confirmed | build/release、test automation、quality intelligence | 三类工作有不同权威源和交付物 | CI、WDIO/distillation、E2E report | 更新功能语义图 |
+| confirmed | build/release、test automation、quality intelligence | 三类工作有不同权威源和交付物 | CI、WDIO、E2E report | 更新功能语义图 |
 | confirmed | quality intelligence must remain separate from data observability | 工程质量与产品行为数据用途、对象和通道不同 | 当前监控与 E2E 文档 | 增加隔离边 |
 
 ## Unresolved Questions
@@ -109,3 +116,4 @@
 | Coverage matrix | 本文 Accepted Cases | complete |
 | Decision backlog | 无 | complete |
 | E2E handoff | dev-docs layout/data unit tests + browser smoke | ready |
+

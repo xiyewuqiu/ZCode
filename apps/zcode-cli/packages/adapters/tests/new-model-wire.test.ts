@@ -4,6 +4,7 @@ import { createModelId, createModelProviderId } from "@zcode/contracts";
 import {
   createRegistryModelConfig,
   createRegistryProviderConfig,
+  parseModelConfig,
   parseProviderConfig,
   parseZCodeBuiltinModelConfigRules,
 } from "@zcode/provider";
@@ -52,12 +53,27 @@ describe("新目录通过真实 SDK 发出的请求", () => {
             "utf8",
           ),
         );
-        const config = parseZCodeBuiltinModelConfigRules(release.config.modelConfigRules).resolve({
+        // 修复原因（2026-12-21）：这两个字段原本由 config/provider/zcode-builtin.json 的
+        // 本地能力表按模型给出；e990dda2「refactor(provider): move model capability facts from
+        // local table to models.dev」把能力事实整体交给外部目录，本地 JSON 只剩连接语义，
+        // 于是 resolve 结果不再声明 reasoningLevel.values / supportsJsonSchemaOutput。
+        // 生产路径由 packages/provider/src/resolver.ts:318 的 applyExternalModelCapability 叠加
+        // 目录事实；本文件断言的是 SDK wire 字节，因此按同序只补回这两项被移走的本地事实，
+        // 让原有 wire 断言继续验证真实序列化结果，而不是放宽断言。
+        const resolved = parseZCodeBuiltinModelConfigRules(
+          release.config.modelConfigRules,
+        ).resolve({
           providerId: "fixture",
           modelId,
           apiType,
           baseUrl,
         });
+        const config = resolved.overlay(
+          parseModelConfig({
+            optionSpecs: { reasoningLevel: { values: [...levels] } },
+            properties: { supportsJsonSchemaOutput: true },
+          }),
+        );
         const modelConfig = createRegistryModelConfig(config);
         const providerConfig = createRegistryProviderConfig(
           parseProviderConfig({

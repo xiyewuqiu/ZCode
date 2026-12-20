@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ModelMessageContentBlock } from "@zcode/contracts";
 import {
+  applyExternalModelCapability,
   createRegistryModelConfig,
   createRegistryProviderConfig,
   parseProviderConfig,
@@ -41,8 +42,24 @@ async function capture(
   media: ModelMessageContentBlock[] = [],
   schema = false,
 ) {
+  // 修复原因（2026-12-21）：`reasoningLevel` 的取值清单已由 e990dda2
+  //「refactor(provider): move model capability facts from local table to models.dev」
+  // 从 config/provider/zcode-builtin.json 移除，改由外部目录在生产路径上叠加
+  //（packages/provider/src/resolver.ts:318 applyExternalModelCapability）。
+  // 本文件的断言针对 SDK wire 字节，档位清单不是本地仓库事实；
+  // 按生产同序注入同一份能力事实后，原有 wire 断言逐条保持有效。
+  // 三个模型族各自支持的档位见下方 it.each（pro 用 medium/xhigh，其余 none/xhigh）。
   const config = createRegistryModelConfig(
-    rules.resolve({ providerId: "fixture", modelId, apiType, baseUrl }),
+    applyExternalModelCapability(
+      rules.resolve({ providerId: "fixture", modelId, apiType, baseUrl }),
+      {
+        supportsImage: true,
+        supportsPdf: true,
+        supportsVideo: false,
+        supportsJsonSchemaOutput: true,
+        reasoningLevels: [reasoningLevel],
+      },
+    ),
   );
   const provider = createRegistryProviderConfig(
     parseProviderConfig({
