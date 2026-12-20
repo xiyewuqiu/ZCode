@@ -89,7 +89,7 @@ import {
   recordMainTurnCacheHitUsage,
   recordMainTurnModelUsage,
 } from "./turn-model-step-usage.js";
-import { estimateCurrentModelInputTokens, estimateRequestToolsTokens } from "./compact.js";
+import { estimateCurrentModelInputTokens } from "./compact.js";
 import {
   resolveModelStepMaxOutputTokens,
   resolveNormalRequestMaxOutputTokens,
@@ -269,14 +269,14 @@ async function runModelBackedTurnStepImpl(
       maxOutputTokens: resolveModelStepMaxOutputTokens({
         baselineMaxOutputTokens,
         contextWindow: executionContextWindow,
-        // 修复原因（2026-12-20）：把工具面 token 计入请求预算估算。
-        // 此前只看 messages，忽略 tools 定义（内置 55 个 + MCP 可达数万 token），
-        // 导致 output 预算按"还有余量"给满，实际请求已被工具定义挤爆。
-        // 估算文本口径与 context-usage.ts 一致，避免又出现第三套算法。
+        // 刻意**不**把 tools token 加进这里（2026-12-20 修正）。
+        // 这个值决定「本步还能输出多少」，加进去会把 output cap 从 62992 压到 18690
+        // 之类的量级——直接截断模型回复，是远比「少算几万 token」严重的回归。
+        // 工具面 token 只用于**压缩阈值**（compact.ts 的 autoCompactIfNeeded），
+        // 那里多算的代价只是提早压缩，不会丢输出。
         estimatedCurrentUsage: estimateCurrentModelInputTokens(
           options.messages,
           options.sourceEntries,
-          estimateRequestToolsTokens(options.tools),
         ),
         modelContextBudgetStrategy: this.config.modelContextBudgetStrategy,
       }),

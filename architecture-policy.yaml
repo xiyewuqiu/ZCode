@@ -1948,7 +1948,7 @@ exceptions:
   - id: guarded-command-matchers-legacy
     rule: unmanaged-new-file
     paths: ["apps/zcode-cli/packages/core/src/tool/handlers/guarded/**"]
-    reason: guarded/ 下的危险命令匹配器（command/find/git/windows-delete 等）首次入库于 2026-10-10（aac47556），晚于 newFilesEnforcedSince 2026-09-10，故一直被当作「新增」。危险命令单次确认已在 e38b89c4 随 matchDangerousCommand 一起退役，这些文件在生产路径上零引用，仅由 guarded-command/guarded-deletion 测试用于验证 CMD/POSIX/Git 方言的分类能力（那是「哪些命令算写操作」这一安全事实的来源，删掉会让分类失去回归保障）。本次只加说明性注释，不新增导入、不改模块边界，不接管整个 zcode-cli 未受管目录。
+    reason: guarded/ 整个目录首次入库于 2026-10-10（aac47556），晚于 newFilesEnforcedSince 2026-09-10，故目录内每个文件一直被当作「新增」——这是 newFilesEnforcedSince 的存量陷阱，不是本次改动造成的。目录内分两类：command.ts / git.ts / find.ts / windows-delete.ts 是危险命令匹配器（已在 e38b89c4 随 matchDangerousCommand 退役，生产零引用，仅由 guarded-* 测试验证方言分类能力）；cmd.ts / wrappers.ts / word.ts / options.ts 是活代码（bash.ts 与 bash-command-parser.ts 在用）。本次对全目录只加说明性注释，不新增导入、不改模块边界。若将来要在本目录新增源文件，应显式审查后用 architecture:adopt 登记，不要默认享有本例外。
   - id: context-engine-sqlite-store-size
     rule: max-file-lines
     paths: [packages/context-engine/src/sqliteStore.ts]

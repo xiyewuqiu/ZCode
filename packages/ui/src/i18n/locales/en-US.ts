@@ -7170,6 +7170,7 @@ const enUS: Record<string, string> = {
   "chat.toolCall.execute.expandCommand": "Show full command",
   "chat.toolCall.execute.collapseCommand": "Collapse",
   "chat.toolCall.execute.noOutput": "No output.",
+  "chat.toolCall.execute.truncated": "Output truncated, original size {size}",
   "chat.toolCall.nodeRepl.processing": "Working",
   "chat.toolCall.nodeRepl.completed": "Completed",
   "chat.toolCall.nodeRepl.finished": "Operation completed",

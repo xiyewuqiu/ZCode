@@ -89,17 +89,14 @@ export function getAutoCompactOutputReserveTokens(config: AutoCompactPolicyConfi
 export function getAutoCompactThreshold(config: AutoCompactPolicyConfig = {}): number {
   const effectiveContextWindow = getEffectiveContextWindowSize(config);
   const buffer = positiveInt(config.bufferTokens) ?? AUTOCOMPACT_BUFFER_TOKENS;
-  const baseThreshold = Math.max(0, effectiveContextWindow - buffer);
-  // 修复原因（2026-12-20）：`thresholdPercentOverride` 此前只有类型声明与一处测试，
-  // 判定里直接用硬编码的 DEFAULT_AUTOCOMPACT_THRESHOLD_PERCENT（100），配置永远不生效。
-  // 这里把它真正接进阈值计算：百分比按 effectiveContextWindow 折算，再与 buffer 取较小值，
-  // 保证「百分比阈值」与「预留 buffer」两种保护同时成立，任一更早触发就先压缩。
-  const percentOverride = positiveInt(config.thresholdPercentOverride);
-  if (percentOverride === undefined || percentOverride <= 0 || percentOverride >= 100) {
-    return baseThreshold;
-  }
-  const percentThreshold = Math.floor((effectiveContextWindow * percentOverride) / 100);
-  return Math.max(0, Math.min(baseThreshold, percentThreshold));
+  // 修复原因（2026-12-20，回滚一次错误接线）：`thresholdPercentOverride` 是**已退役**的旧开关。
+  // docs/model-request-output-tokens.md:81 明确写着「输入 legacy 或旧 percent override 也不改变
+  // 该算法」，compact-policy.test.ts 的「旧 percent override 不再改变统一算法」也断言
+  // 传 50 仍得 166000。我一度把它接进阈值（取 min(buffer 阈值, 百分比阈值)），
+  // 那等于复活一个文档里明确退役的开关，并让配置能显著提前压缩——违背既有设计决策，
+  // 也会让上述测试变红。这里恢复为「不读取」，字段保留仅为旧配置兼容。
+  // 真正的阈值只有一个来源：effectiveContextWindow - bufferTokens。
+  return Math.max(0, effectiveContextWindow - buffer);
 }
 
 export function shouldAutoCompact(input: {
@@ -122,13 +119,10 @@ export function shouldAutoCompact(input: {
   const effectiveContextWindow = getEffectiveContextWindowSize(config);
   const outputReserveTokens = Math.min(getAutoCompactOutputReserveTokens(config), contextWindow);
   const threshold = getAutoCompactThreshold(config);
-  // 修复原因（2026-12-20）：这里原来恒等于硬编码的 100，即使 thresholdPercentOverride
-  // 生效了，日志/遥测里报的百分比仍是假的。现在回显真正参与计算的那个值。
-  const overridePercent = positiveInt(config.thresholdPercentOverride);
-  const thresholdPercent =
-    overridePercent !== undefined && overridePercent > 0 && overridePercent < 100
-      ? overridePercent
-      : DEFAULT_AUTOCOMPACT_THRESHOLD_PERCENT;
+  // 修复原因（2026-12-20，随 getAutoCompactThreshold 的回滚一起恢复）：
+  // thresholdPercentOverride 已退役、不参与计算，这里也就不能回显它的值——
+  // 否则日志会报一个「声明了 50% 但实际按 100% 算」的假百分比。
+  const thresholdPercent = DEFAULT_AUTOCOMPACT_THRESHOLD_PERCENT;
   const estimatedTokenCount = estimateMessageTokens(input.messages);
   const tokenCount =
     input.tokenOverride?.tokenCount ??

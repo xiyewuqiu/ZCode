@@ -648,8 +648,9 @@ export function PermissionDialog({
     // sortPermissionOptions 把 allowOnce 排在第一位（permissionRequest.ts:70 优先级 0），
     // 于是弹窗一出现焦点就落在「允许一次」上——用户随手一个回车就授权了工具执行，
     // 这是不可撤销的操作。现在改为聚焦根容器：用户必须显式用方向键/Tab 进入选项，
-    // Enter 才可能触发 confirmSelection。键盘用户不受影响（方向键一下即到位），
-    // 但"误触回车"不再等于"批准"。
+    // Enter 才可能触发 confirmSelection。
+    // 注意：这个 effect 只在「弹窗打开」时跑一次（依赖不含 selectedIndex），
+    // 后续导航的焦点同步交给下面那个 effect，两者职责分离，避免互相抢焦点。
     const frameId = requestAnimationFrame(() => {
       if (!feedbackInputFocusedRef.current) {
         rootRef.current?.focus();
@@ -661,15 +662,50 @@ export function PermissionDialog({
     };
   }, [orderedOptions.length, request.requestId]);
 
-  // 修复原因（2026-12-20）：根容器拿到初始焦点后，选项按钮的 keydown 处理收不到事件，
-  // 键盘用户会以为方向键失灵。这里在容器上兜一层：方向键 / Tab 把焦点交给第一个选项，
-  // 之后的一切（上下导航、数字快捷键、Enter 确认）都回到选项按钮原有的处理里，行为不变。
-  // 只转发「进入列表」这一个动作，不在这里响应 Enter——那正是要防的误触。
+  // 修复原因（2026-12-20）：补齐键盘用户进入反馈输入框的路径。
+  // 上面那个 effect 改成「只初始聚焦容器」后，原来「选中反馈行 → 聚焦 textarea」的通路被一并
+  // 删掉了：键盘走到 feedbackIndex 时 selectedIndex 变了但焦点还在选项按钮上，
+  // textarea 从未获得焦点，handleFeedbackKeyDown 永不生效，用户感知为「按了没反应」。
+  // 这里在选中项变化后同步焦点，但有两个前提，避免退回「自动聚焦 allowOnce」的老问题：
+  //   1. 焦点必须**已经在弹窗内**（用户已经进入交互，不是刚打开）；
+  //   2. 不能是初始挂载那一帧（那由上面的 effect 负责）。
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    if (feedbackInputFocusedRef.current) {
+      return;
+    }
+    const root = rootRef.current;
+    if (!root) return;
+    // 焦点还在弹窗外（例如刚打开、或用户点了别处）时不抢。
+    if (!root.contains(document.activeElement)) return;
+
+    const frameId = requestAnimationFrame(() => {
+      if (feedbackInputFocusedRef.current) return;
+      if (isFeedbackSelected) feedbackInputRef.current?.focus();
+      else optionRefs.current[selectedIndex]?.focus();
+    });
+    return () => {
+      cancelAnimationFrame(frameId);
+    };
+  }, [isFeedbackSelected, selectedIndex]);
+
+  // 修复原因（2026-12-20，安全回归修正）：根容器兜这一层，只为把「初始聚焦在容器上」的
+  // 键盘用户送进选项列表。**必须只在 event.target === rootRef.current 时生效**——
+  // 否则选项按钮上的 keydown 冒泡上来会被再次处理：选项 handler 先 moveSelection(1)
+  // 把 selectedIndex 改成 1，这里又 setSelectedIndex(0) + first.focus()，
+  // 于是「按 ↓ 再回车」本意选第二项（通常是 Deny），实际批准了第一项（allowOnce）。
+  // 那正是这次改动要防的方向，反而被做成了它的反面。
+  // 同时尊重 defaultPrevented：选项 handler 里已处理过的按键（含 Shift+Tab 的各个出口）
+  // 不该再被这里抢回。
   const handleRootKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLDivElement>) => {
-      if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && !event.shiftKey) {
-        if (event.key !== "Tab") return;
-      }
+      if (event.target !== rootRef.current) return;
+      if (event.defaultPrevented) return;
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && event.key !== "Tab") return;
       const first = optionRefs.current[0];
       if (!first) return;
       event.preventDefault();

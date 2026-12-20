@@ -52,8 +52,15 @@ export interface TreemappingActivityModel {
 //   - 但补回来会实际改渲染：文件节点会重新出现脉冲点，空状态会把它计进
 //     runningWithoutPathCount 并显示「N 个 tool call 正在运行」（文案是「正在运行」，
 //     对一个在等批准的调用并不准确）。
-// 因此本轮只加注释；要改需单独提，并同时决定空状态文案是否需要区分「等待批准」。
-const ACTIVE_TOOL_CALL_STATUSES = new Set(["pending", "in_progress"]);
+// 修复原因（2026-12-20）：把 awaitng_approval 计入活跃态，**恢复**改动前的行为，而不是新增行为。
+//   - 历史行为：dfaca8a5 之前 v4/toolCallRowAdapter.ts 把 pendingApproval 适配成 `pending`，
+//     而 `pending` 就在这个集合里。改成 `awaiting_approval` 后它静默掉出了集合——
+//     这是我那次改动引入的隐性回归（文件节点丢了脉冲点、空状态少计一个在飞调用），不是有意的产品决策。
+//   - 语义上也站得住：v4 的 pendingApproval 是「参数已定稿、等用户批准」，工具尚未执行，
+//     本轮工作未收口（v4/conversationTurnRenderUnits.ts:159 也把它算进 running）。
+//   - 空状态文案「N 个 tool call 正在运行」对「等批准」不够精确，但这是改动前就存在的措辞问题
+//     （pending 时代同样如此），要改文案应单独提，不该用「漏计」来回避。
+const ACTIVE_TOOL_CALL_STATUSES = new Set(["pending", "awaiting_approval", "in_progress"]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);

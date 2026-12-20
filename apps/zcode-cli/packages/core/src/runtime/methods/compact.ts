@@ -363,19 +363,29 @@ export function estimateCurrentModelInputTokens(
   messages: RunModelTextRequestOptions["messages"],
   sourceEntries: readonly (RuntimeMessageEntry | undefined)[] = [],
   /**
+   * 工具定义占用的 token。
+   *
    * 修复原因（2026-12-20）：此前估算只看 messages，而真实请求还带 tools
-   * （turn-loop.ts 的 prepareRuntimeProviderRequest 会把 exposure.tools 一起送出）。
+   *（turn-loop.ts 的 prepareRuntimeProviderRequest 会把 exposure.tools 一起送出）。
    * 内置工具 + MCP 工具的定义可达数万 token，压缩阈值却对此完全失明：
    * 本地以为「还有余量」→ provider 侧 400/413 → 才走昂贵的 reactive compact。
-   * UI 侧（context-usage.ts）本来就算 tools，两套口径长期不一致。
-   * 这里补上工具面估算，与 UI 对齐；缺省不传时行为不变（保持既有调用兼容）。
+   *
+   * 口径是**保守上界**：toolEstimationText 比 wire 实际载荷多序列化 capability /
+   * outputSchema / permission / resultBudget 等字段（adapters/src/model/tool-transform.ts:36-47
+   * 只发 description + inputSchema + strict 等），所以多算的代价只是「更早压缩」，
+   * 不会漏算到撞窗。不要把它当成与请求体量精确对齐。
+   *
+   * provider usage 路径**不叠加**：buildProviderUsageTokenOverride 返回的
+   * contextUsageTokens/inputTokens 已包含上一次请求的 tools，再叠加就是重复计数
+   *（那会把 estimatedCurrentUsage 虚高整个工具面，进而压小 output cap、截断回复）。
+   * 与 autoCompactIfNeeded 的处理保持一致。
    */
   toolsTokenCount = 0,
 ): number {
-  const messageTokens =
-    buildProviderUsageTokenOverride(messages, sourceEntries)?.tokenCount ??
-    estimateMessageTokens(messages);
-  return messageTokens + Math.max(0, toolsTokenCount);
+  const override = buildProviderUsageTokenOverride(messages, sourceEntries);
+  // 有 provider 权威用量时原样返回（其中已含工具面），只在本地估算路径上补 tools。
+  if (override) return override.tokenCount;
+  return estimateMessageTokens(messages) + Math.max(0, toolsTokenCount);
 }
 
 /**

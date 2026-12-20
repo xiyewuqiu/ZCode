@@ -6701,6 +6701,8 @@ const zhCN: Record<string, string> = {
   "chat.toolCall.execute.expandCommand": "展开命令",
   "chat.toolCall.execute.collapseCommand": "收起",
   "chat.toolCall.execute.noOutput": "没有输出。",
+  // 修复原因（2026-12-20）：大输出被协议层 head/tail 截断时的事实提示。
+  "chat.toolCall.execute.truncated": "输出已截断，原始大小 {size}",
   "chat.toolCall.nodeRepl.processing": "正在执行代码",
   "chat.toolCall.nodeRepl.completed": "已完成",
   "chat.toolCall.nodeRepl.finished": "操作已完成",

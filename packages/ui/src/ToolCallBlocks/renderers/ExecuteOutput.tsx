@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { logger } from "@/logger.js";
 import { ScrollFadeViewport } from "@/components/ui/scroll-fade-viewport.js";
+import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 
 export function ExecuteOutput({
   text,
@@ -22,6 +23,9 @@ export function ExecuteOutput({
   const previousTop = useRef(0);
   const hasStreamed = useRef(running);
   const [frozen, setFrozen] = useState<string | null>(null);
+  // 修复原因（2026-12-20）：截断提示原先硬编码中文，10 个 locale 里 9 个会看到中文。
+  // 走 i18n 键，缺翻译时按 localeMessages 的既有规则回落到 en-US。
+  const { intl } = useZCodeIntl();
   const following = frozen === null;
   const display = frozen ?? text;
 
@@ -65,7 +69,10 @@ export function ExecuteOutput({
           data-testid="bash-output-truncated"
           className="sticky bottom-0 -mx-1 border-t border-border bg-panel px-1 py-1 font-sans text-ui-sm text-foreground-subtlest"
         >
-          输出已截断，原始大小 {formatByteSize(truncated.totalBytes)}
+          {intl.formatMessage(
+            { id: "chat.toolCall.execute.truncated" },
+            { size: formatByteSize(truncated.totalBytes) },
+          )}
         </div>
       ) : null}
     </ScrollFadeViewport>
