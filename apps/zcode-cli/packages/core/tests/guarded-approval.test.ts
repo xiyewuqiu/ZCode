@@ -19,7 +19,11 @@ import { bashToolEntry } from "../src/tool/handlers/bash.js";
 import { matchDangerousCommand } from "../src/tool/handlers/guarded/command.js";
 import { PermissionService } from "../src/permission/service.js";
 import { createManualPermissionBroker } from "../src/permission/broker.js";
-import type { ToolEntry, ToolExecutionContext } from "../src/tool/types.js";
+import type {
+  ToolEntry,
+  ToolExecutionContext,
+  ToolRuntimePermissionCapabilityContext,
+} from "../src/tool/types.js";
 
 // 修复原因（2026-12-20）：本文件原来整体围绕「guarded 危险命令单次确认」这条流水线
 // （bash.ts 的 matchDangerousCommand → userApprovalRule → PermissionService 产出
@@ -539,7 +543,10 @@ describe("Guarded executor authorization boundary", () => {
       // 只传 runtimeScope/cwd/shell（permission-capability.ts:41-51），本来就没有 mode。
       // 原来对**所有**取样断言 mode 必然失败。判权上下文只认带 mode 的那些，
       // 用「判权次数 + 被判权输入顺序」锁住重判真的发生了，而不是靠恒真过滤。
-      const contexts: { input: unknown; context: Record<string, unknown> }[] = [];
+      const contexts: {
+        input: unknown;
+        context: ToolRuntimePermissionCapabilityContext;
+      }[] = [];
       let brokerCalls = 0;
       const h = harness({
         alwaysAsk: true,
@@ -551,7 +558,7 @@ describe("Guarded executor authorization boundary", () => {
           return { decision: "allow" };
         },
         resolvePermissionCapability: (input, context) => {
-          contexts.push({ input, context: context as Record<string, unknown> });
+          contexts.push({ input, context: { ...(context ?? {}) } });
           return bashToolEntry.resolvePermissionCapability?.(input, context);
         },
       });

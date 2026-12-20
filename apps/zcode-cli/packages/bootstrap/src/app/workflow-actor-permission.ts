@@ -36,7 +36,12 @@ export function workflowSubagentPermissionModeOf(
   sessionMode: CollaborationMode | undefined,
 ): WorkflowSubagentPermissionMode | undefined {
   if (sessionMode === undefined) return undefined;
-  return sessionMode === "plan" ? "yolo" : sessionMode;
+  // 修复原因（2026-12-21）：本函数 JSDoc 上一行写着「遗留的 `plan` 枚举值记为 build」，
+  // 规格 docs/dynamic-workflow/launch.md:1093 也写「an old session whose mode is still the
+  // legacy `plan` value passes on **`build`**」。e38b89c4 只把返回值改成 yolo、没改注释，
+  // 属机械替换未复核。这里按 spec 与注释返回 build。
+  // 影响面：旧 mode=plan 会话发起的 dynamic workflow，子代理此前从「需批准」变成「免审批」。
+  return sessionMode === "plan" ? "build" : sessionMode;
 }
 
 /**

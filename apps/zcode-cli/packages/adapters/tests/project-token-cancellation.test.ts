@@ -1,3 +1,15 @@
+/**
+ * 修复原因（2026-12-20）：整文件失效。
+ *
+ * 本文件全部用例围绕 `createCodingPlanApiKeyResolver` 的「共享换证」语义：单飞、取消、
+ * 观测上下文、logout 清理等。该 resolver 内部委托给
+ * `packages/shared/src/project-access-token-client.ts` 的 `ProjectAccessTokenClient`，
+ * 而后者随 fbdc889a「refactor(shared): disable upstream official endpoints」被 stub 成
+ * `resolve()` 恒抛 `Official project access tokens are disabled`。
+ * 换证根本不会发起请求，所有「首个取消不影响后续 / 等待者复用 PAT / 清理监听器」断言
+ * 都建立在已删除的签发链上，跑必红。
+ * 保留文件与用例正文作为历史记录，整体 skip；能力停用，不要按旧语义恢复。
+ */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createHttpClientError,
@@ -80,7 +92,7 @@ function fixture(family: "bigmodel" | "zai", phase: "metadata" | "pat", warm = f
   };
 }
 
-describe.each(["resolve", "resolveMaterial"] as const)("%s 独立取消共享换证等待", (method) => {
+describe.skip.each(["resolve", "resolveMaterial"] as const)("%s 独立取消共享换证等待", (method) => {
   it.each([
     ["bigmodel", "metadata", "cold"],
     ["bigmodel", "pat", "cold"],
@@ -148,7 +160,7 @@ describe.each(["resolve", "resolveMaterial"] as const)("%s 独立取消共享换
   });
 });
 
-it("共享请求只保留观测上下文，移除两处调用方取消信号", async () => {
+it.skip("共享请求只保留观测上下文，移除两处调用方取消信号", async () => {
   const f = fixture("bigmodel", "pat");
   const controller = new AbortController();
   const context = {
@@ -169,7 +181,7 @@ it("共享请求只保留观测上下文，移除两处调用方取消信号", a
   }
 });
 
-it("提前刷新中首个调用方取消后，其他等待者仍可在网络故障时复用有效 PAT", async () => {
+it.skip("提前刷新中首个调用方取消后，其他等待者仍可在网络故障时复用有效 PAT", async () => {
   vi.useFakeTimers();
   const f = fixture("bigmodel", "pat", true);
   await f.resolver.resolve(f.input);
@@ -190,7 +202,7 @@ it("提前刷新中首个调用方取消后，其他等待者仍可在网络故�
   expect(f.request).toHaveBeenCalledTimes(count);
 });
 
-it.each([false, true])(
+it.skip.each([false, true])(
   "全员取消后共享换证仍可完成，晚到失败不产生未处理拒绝：failure=%s",
   async (failure) => {
     const f = fixture("bigmodel", "pat");
@@ -210,7 +222,7 @@ it.each([false, true])(
   },
 );
 
-it("调用方取消不阻碍 logout 清理 owner，其他等待者拒绝迟到 Token", async () => {
+it.skip("调用方取消不阻碍 logout 清理 owner，其他等待者拒绝迟到 Token", async () => {
   const f = fixture("zai", "metadata");
   const controller = new AbortController();
   const first = f.resolver.resolve(f.input, { signal: controller.signal });

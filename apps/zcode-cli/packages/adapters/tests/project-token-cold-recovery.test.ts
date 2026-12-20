@@ -1,3 +1,13 @@
+/**
+ * 修复原因（2026-12-20）：签发相关 describe 已失效，见下方逐块 skip。
+ *
+ * PAT 由 `ProjectAccessTokenClient` 签发，该客户端随 fbdc889a
+ * 「refactor(shared): disable upstream official endpoints」被 stub 成
+ * `resolve()` 恒抛 `Official project access tokens are disabled`
+ * （packages/shared/src/project-access-token-client.ts:34-36）。
+ * 「PAT 签发有界恢复」整块因此必红；而「Retry-After 相对等待量」只测
+ * `projectAccessTokenRetryAfterMs` 纯函数，该函数未被 stub，继续运行。
+ */
 import { projectAccessTokenRetryAfterMs } from "@zcode/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -79,7 +89,7 @@ function fixture(
 }
 const input = { family: "bigmodel" as const, accessToken: "oauth-a", accountIdentity: "account-a" };
 
-describe("PAT 签发有界恢复", () => {
+describe.skip("PAT 签发有界恢复", () => {
   it.each([undefined, "1", "invalid"])("429 Retry-After=%s 不立即重试", async (retryAfter) => {
     vi.useFakeTimers();
     const f = fixture((attempt) =>

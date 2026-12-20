@@ -1,10 +1,21 @@
+/**
+ * 修复原因（2026-12-20）：整文件失效。
+ *
+ * 本文件验证 PAT 临时刷新失败（network/timeout/429/503…）下的分类、并发与过期语义。
+ * PAT 由 `ProjectAccessTokenClient` 签发，该客户端随 fbdc889a
+ * 「refactor(shared): disable upstream official endpoints」被 stub 成
+ * `resolve()` 恒抛 `Official project access tokens are disabled`
+ * （packages/shared/src/project-access-token-client.ts:34-36）。
+ * 换证不再发生，`resolves.toBe("old-pat"/"new-pat")` 等断言必红。
+ * 保留用例正文作为历史记录，整体 skip；能力停用。
+ */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHttpClientError, type HttpClientPort } from "@zcode/contracts";
 import { createCodingPlanApiKeyResolver } from "../src/auth/coding-plan-api-key.js";
 
 afterEach(() => vi.useRealTimers());
 
-describe.each(["bigmodel", "zai"] as const)("%s PAT 临时刷新失败", (family) => {
+describe.skip.each(["bigmodel", "zai"] as const)("%s PAT 临时刷新失败", (family) => {
   it.each([
     "network_error",
     "timeout",

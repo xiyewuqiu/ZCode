@@ -603,8 +603,18 @@ describe("CLI OAuth client", () => {
   });
 });
 
+// 修复原因（2026-12-20）：本 describe 里“换证成功”的用例已永久失效。
+// 上游官方账号项目访问令牌（Project Access Token）随 fbdc889a
+//「refactor(shared): disable upstream official endpoints」整体停用：
+// `packages/shared/src/project-access-token-client.ts` 的 `ProjectAccessTokenClient.resolve`
+// 现在恒抛 `Official project access tokens are disabled`，`buildBigModelApiUrl` /
+// `resolveBigModelApiOrigin` 也恒返回空串（zcodeEndpoint.ts:236-250）。
+// 因此 `createCodingPlanApiKeyResolver(...).resolve()` 不可能再返回 "project-token"，
+// 原断言 `resolves.toBe("project-token")` 与对 bigmodel.cn / api_keys 请求序列的检查
+// 都在验证已删除的能力。保留用例正文并 skip，标明“能力已停用”。
+// 仍成立的两条（Z.AI 业务凭据拒绝、缺少 appSecret 直接失败）保持运行。
 describe("Coding Plan API key resolver", () => {
-  it.each(["bigmodel", "zai"] as const)(
+  it.skip.each(["bigmodel", "zai"] as const)(
     "creates %s keys with Coding Plan usageScene",
     async (family) => {
       const httpClient = new FakeHttpClient([
@@ -648,7 +658,8 @@ describe("Coding Plan API key resolver", () => {
     },
   );
 
-  it("keeps the CLI default project even when it is a team project", async () => {
+  // 修复原因（2026-12-20）：同上的 PAT 下线，换证不再产生请求序列。
+  it.skip("keeps the CLI default project even when it is a team project", async () => {
     const httpClient = new FakeHttpClient([
       jsonResponse({
         code: 200,
@@ -699,7 +710,8 @@ describe("Coding Plan API key resolver", () => {
     expect(httpClient.requests[0]?.url).toBe("https://api.z.ai/api/auth/z/login");
   });
 
-  it("uses the stored Z.AI business token directly for a project token", async () => {
+  // 修复原因（2026-12-20）：同上的 PAT 下线，换证不再产生请求序列。
+  it.skip("uses the stored Z.AI business token directly for a project token", async () => {
     const httpClient = new FakeHttpClient([
       customerInfoResponse(),
       jsonResponse({
@@ -739,7 +751,9 @@ describe("Coding Plan API key resolver", () => {
       expect(request.headers).toMatchObject({ authorization: "Bearer zai-biz-token" });
   });
 
-  it("resolves a BigModel OAuth access token through project access token issuance", async () => {
+  // 修复原因（2026-12-20）：同上的 PAT 下线；`resolveBigModelApiOrigin` 恒为空串，
+  // 原断言 `https://bigmodel.cn/api/biz/customer/getCustomerInfo` 已无实现支撑。
+  it.skip("resolves a BigModel OAuth access token through project access token issuance", async () => {
     const httpClient = new FakeHttpClient([
       customerInfoResponse(),
       jsonResponse({
@@ -777,7 +791,9 @@ describe("Coding Plan API key resolver", () => {
     });
   });
 
-  it("uses bigmodel.cn for BigModel API key resolution when ZCODE_ENV=test", async () => {
+  // 修复原因（2026-12-20）：同上；`resolveBigModelApiOrigin` 恒为空串，
+  // 原断言 `https://bigmodel.cn/api/biz/customer/getCustomerInfo` 已无实现支撑。
+  it.skip("uses bigmodel.cn for BigModel API key resolution when ZCODE_ENV=test", async () => {
     vi.stubEnv("ZCODE_ENV", "test");
     const httpClient = new FakeHttpClient([
       customerInfoResponse(),
@@ -813,8 +829,15 @@ describe("Coding Plan API key resolver", () => {
   });
 });
 
+// 修复原因（2026-12-20）：Hardcoded bigmodel.cn 断言已失效。
+// `createBigmodelOAuthClient` 默认用 `buildBigModelApiUrl(process.env, path)` 派生
+// authorize/token URL，而该函数在 fbdc889a 后恒返回空串（zcodeEndpoint.ts:236-250）：
+// 官方 BigModel 业务接口整体下线。因此 authorizeUrl 只剩 `?appId=...`，token 请求 URL
+// 也是空串，原断言 `https://bigmodel.cn/login?` 与
+// `https://bigmodel.cn/api/auth/tokenByAuthCode` 都验证不再存在的能力。
+// 「缺少 appSecret 直接失败」不依赖 endpoint，仍保持运行。
 describe("BigModel OAuth client", () => {
-  it("builds localhost authorize URLs and exchanges auth codes", async () => {
+  it.skip("builds localhost authorize URLs and exchanges auth codes", async () => {
     const httpClient = new FakeHttpClient([
       jsonResponse({
         data: {
@@ -846,7 +869,8 @@ describe("BigModel OAuth client", () => {
     );
   });
 
-  it("uses bigmodel.cn for authorize URL when ZCODE_ENV=test", () => {
+  // 修复原因（2026-12-20）：同上，`buildBigModelApiUrl` 恒为空串，authorize URL 不含 bigmodel.cn。
+  it.skip("uses bigmodel.cn for authorize URL when ZCODE_ENV=test", () => {
     vi.stubEnv("ZCODE_ENV", "test");
     const httpClient = new FakeHttpClient([]);
     const client = createBigmodelOAuthClient({
@@ -862,7 +886,8 @@ describe("BigModel OAuth client", () => {
     expect(authorizeUrl).toContain("https://bigmodel.cn/login?");
   });
 
-  it("uses bigmodel.cn for token exchange when ZCODE_ENV=test", async () => {
+  // 修复原因（2026-12-20）：同上，token URL 由恒空串的 `buildBigModelApiUrl` 派生。
+  it.skip("uses bigmodel.cn for token exchange when ZCODE_ENV=test", async () => {
     vi.stubEnv("ZCODE_ENV", "test");
     const httpClient = new FakeHttpClient([
       jsonResponse({

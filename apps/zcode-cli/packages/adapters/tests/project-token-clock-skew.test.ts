@@ -1,3 +1,14 @@
+/**
+ * 修复原因（2026-12-20）：整文件失效。
+ *
+ * 本文件验证「本机时钟偏快/偏慢 24 小时」时 PAT 仍按相对有效期处理。PAT 由
+ * `ProjectAccessTokenClient` 签发，该客户端随 fbdc889a
+ * 「refactor(shared): disable upstream official endpoints」被 stub 成
+ * `resolve()` 恒抛 `Official project access tokens are disabled`
+ * （packages/shared/src/project-access-token-client.ts:34-36）。
+ * 换证不再发生，`resolve()` 永远 reject，所有 `resolves.toBe("pat-1")` 断言必红。
+ * 保留用例正文作为历史记录，整体 skip；能力停用。
+ */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HttpClientPort } from "@zcode/contracts";
 import { createCodingPlanApiKeyResolver } from "../src/auth/coding-plan-api-key.js";
@@ -11,7 +22,7 @@ afterEach(() => vi.useRealTimers());
  * PAT（expiresAt = 服务端签发时刻 + expiresIn）在本机看来已经过期，每次签发都被判
  * project_token_invalid_response。本地有效期只能按「签发请求发出时刻 + expiresIn」计算。
  */
-describe.each(["bigmodel", "zai"] as const)("%s PAT 本机时钟偏差", (family) => {
+describe.skip.each(["bigmodel", "zai"] as const)("%s PAT 本机时钟偏差", (family) => {
   function fixture(options: { serverNowMs: () => number; issueDelayMs?: number }) {
     let issues = 0;
     const request = vi.fn(async ({ url }: { url: string }) => {

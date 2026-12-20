@@ -752,8 +752,13 @@ function resolveSubagentPermissionMode(
       return applyDeclared(inheritPermissionMode(parentMode, "yolo"));
     case "acceptEdits":
       return applyDeclared("edit");
+    // 修复原因（2026-12-21）：`auto` 是三份 spec 一致写明的「尚未实现」模式——
+    // docs/security/deep-link-project-trust-boundary.md:56、docs/design/v2/tool/07-subagent.md:908、
+    // apps/zcode-cli/docs/design/v2/plugin-compat.md:584 都要求「不参与比较，按继承处理」。
+    // e38b89c4 把它改成显式 yolo，等于把「继承父模式」悄悄换成「全量放行」。
+    // 恢复为继承父会话模式（与下面 default/undefined 分支同一条路）。
     case "auto":
-      return applyDeclared("yolo");
+      return parentMode;
     case "plan":
       return applyDeclared("plan");
     case "default":

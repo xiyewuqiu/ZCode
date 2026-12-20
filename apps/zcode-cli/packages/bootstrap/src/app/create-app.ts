@@ -369,7 +369,14 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
             runtimeConfig: {
               workingDirectory: request.cwd,
               taskType: request.resume ? "fork" : "interactive",
-              mode: "yolo",
+              // 修复原因（2026-12-21）：同函数上方 348 行的注释明确写「只共用通道，
+              // 不共用批准结果，权限模式**仍固定 build**」，规格
+              // docs/architecture/zcode-app-control-design.md:83 也写「会话 B（后台根，
+              // **固定 build**；A 的 yolo 不传给 B）」。e38b89c4 只改了值没改注释，
+              // 属机械替换未复核——注释与代码在同一屏内自相矛盾。
+              // 按 spec 与注释恢复 build：后台根与父会话的授权隔离是本设计的核心边界，
+              // 不是偏好问题。需要审批时经上面那只共用 broker 转发给用户。
+              mode: "build",
             },
           });
           if (request.model) {

@@ -135,7 +135,16 @@ export class EventReducer {
           ? {
               pendingSteerInputs: p.pendingSteerInputs.map((item) =>
                 payload.permissionGrant!.queueItemIds.includes(item.pendingInputId) && item.intent
-                  ? { ...item, intent: { ...item.intent, mode: "yolo" as const } }
+                  ? {
+                      ...item,
+                      // 修复原因（2026-12-21）：原来这里硬编码 `mode: "yolo"`，无视用户实际批准的
+                      // `payload.mode`。用户批的是 guarded 时，队列项被标成 yolo——比授权更宽。
+                      // 规格 docs/permission-project-approval.md:191 要求「批量切换为用户提交的
+                      // `guarded` 或 `yolo`」，即用真实值。
+                      // 同仓 v4 投影（bootstrap/src/zcode-protocol-v4/product-projection.ts:5098）
+                      // 本来就正确使用 payload.mode，两套投影此前不一致。
+                      intent: { ...item.intent, mode: payload.mode },
+                    }
                   : item,
               ),
             }

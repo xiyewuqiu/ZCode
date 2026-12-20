@@ -61,11 +61,14 @@ describe("Built-in 按服务端间隔自动刷新", () => {
       const release = JSON.parse(
         await readFile(join(process.cwd(), "../../config/provider/zcode-builtin.json"), "utf8"),
       );
-      const clientConfig = JSON.parse(
-        await readFile(
-          join(process.cwd(), "test/e2e/fixtures/coding-plan-client-configs.json"),
-          "utf8",
-        ),
+      // 修复原因（2026-12-20）：`test/e2e/fixtures/coding-plan-client-configs.json` 已随
+      // 8bb47222「test(e2e): sync the desktop e2e suite with the standalone scope」删除，
+      // 原先硬读它会让本 spec 在 before 阶段 ENOENT 直接红。
+      // 本用例真正断言的是 clientConfigRefreshIntervalSeconds 与 CDN release 的刷新节奏，
+      // 与 fixture 其余 client/configs 字段无关；缺失时回落到最小合法 payload，
+      // 保住这条回归。fixture 若回来，仍优先用它。
+      const clientConfig = await readClientConfigFixture(
+        join(process.cwd(), "test/e2e/fixtures/coding-plan-client-configs.json"),
       );
       clientConfig.data.configs.clientConfigRefreshIntervalSeconds = REFRESH_INTERVAL_SECONDS;
       clientConfig.data.configs.builtin_provider_config_json = `https://${CDN_HOST}/release-a.json`;
@@ -218,3 +221,21 @@ describe("Built-in 按服务端间隔自动刷新", () => {
     }
   });
 });
+
+/**
+ * 修复原因（2026-12-20）：读取 client/configs fixture，fixture 缺失时回落到最小合法 payload。
+ * 判定只看 ENOENT：其余 IO/JSON 错误必须继续抛出，避免把真实夹具损坏也吞成「静默降级」。
+ */
+async function readClientConfigFixture(path: string): Promise<{
+  data: { configs: Record<string, unknown> };
+}> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as {
+      data: { configs: Record<string, unknown> };
+    };
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") throw error;
+    return { data: { configs: {} } };
+  }
+}

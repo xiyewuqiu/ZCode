@@ -259,11 +259,18 @@ function normalizeCronAutomationMode(
     case "dontAsk":
     case "bypassPermissions":
       return "yolo";
+    // 修复原因（2026-12-21）：这四个是 Claude Code 兼容枚举，语义都不是「全量放行」。
+    // e38b89c4 把它们一律归到 yolo，等于让历史/扩展配置在无人值守轮里直接全量放行。
+    // 同文件既有测试 automation-port.test.ts:561-566 断言这四个 → "build"，
+    // 代码与该断言直接冲突。按测试与 spec（architecture.md:556 / automation-edit-status.md:450）
+    // 统一收敛到保守默认：
+    //   default / auto / acceptEdits / autoEdit → build
+    // 其中 auto 是 spec 明确拒绝的保留模式，退化到 build（而非 yolo）已是最保守的可执行选择。
     case "default":
     case "auto":
     case "acceptEdits":
     case "autoEdit":
-      return "yolo";
+      return "build";
     default: {
       const exhaustiveMode: never = mode;
       return exhaustiveMode;
