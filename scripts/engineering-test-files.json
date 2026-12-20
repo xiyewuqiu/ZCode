@@ -146,7 +146,6 @@
   "packages/desktop/test/upstreamReplayFixtureResolution.test.ts",
   "packages/desktop/test/upstreamReplayServer.test.ts",
   "packages/desktop/test/viteRendererConfig.test.ts",
-  "packages/desktop/test/webRemoteTerminalProbe.test.ts",
   "packages/desktop/test/windows-e2e-shards.test.ts",
   "packages/plugin-api/test/version.test.ts",
   "packages/server/test/remoteOfficialPluginAssets.test.ts",

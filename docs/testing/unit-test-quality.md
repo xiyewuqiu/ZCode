@@ -21,11 +21,19 @@ Web、Provider、RPC、Client、Server 和 Source Server 中的业务 test/spec 
 - 本地 pre-push 只做零依赖静态守卫（工作区干净、非删除目标解析为 HEAD commit、包导出映射、
   远程目标清单、文档措辞与文档解释器一致性）；Lint、schema、架构检查、类型检查与受影响工程测试
   由 CI `Verify` 工作流执行，见 [验证门禁规格](../ci/verify-gate.md)。不选择或执行 App 单测。
-- 例外：守隐私或安全边界的定向取样，可以作为按路径触发的 MR CI job 自动执行（不进 pre-push，也不进工程 Vitest 清单），
-  如 `test:auto-update-source-security`、`test:project-token-retry-after`。
-  `test:agent-crash-diagnostic`（`.gitlab/ci/23-agent-crash-diagnostic.yml`）运行
-  `packages/desktop/test/agent-crash-diagnostic.node.test.ts`：Agent 退出诊断与上报 ARMS 前的 stderr 凭据遮盖；
+- 例外：守隐私或安全边界的定向取样，可以作为按路径触发的 CI job 自动执行（不进 pre-push，也不进工程 Vitest 清单）。
+  当前仓库实际保留的只有 `test:agent-crash-diagnostic`（`packages/desktop/package.json`），
+  它运行 `packages/desktop/test/agent-crash-diagnostic.node.test.ts`：Agent 退出诊断与上报 ARMS 前的 stderr 凭据遮盖；
   0xE0000008 在 Linux 上无法由真实进程产生，只能对纯函数取样。
+  该脚本当前没有接入任何 `Verify` job，改到诊断规则或 stderr 收集时须手动执行
+  `pnpm --filter @zcode/desktop test:agent-crash-diagnostic`。
+- ⛔ 已删除（2026-12-21 核实）：本节曾把 `test:auto-update-source-security`、
+  `test:project-token-retry-after` 写成按路径触发的 MR job。两者都不在仓库内：
+  前者的 smoke 脚本随 54939391（改用 Inno Setup、删除 macOS 打包）删除；
+  后者的 `project-token-retry-after-smoke.mjs` 随 e34422e4（移除 `accountProjectTokenClient`）删除。
+  原引用的 `.gitlab/ci/23-agent-crash-diagnostic.yml` 也不存在——仓库已迁到 GitHub Actions，
+  只有 `.github/workflows/` 下的两个工作流。恢复这两条链路前先恢复被测实现与 smoke 脚本，
+  不要只把文档改回旧写法。
   架构与工程测试继续接收 push ref 信息并使用真实 Git 基线；附注标签先剥离到 commit。
   工程选择沿用 Vitest 官方依赖图，仅选择 engineering 项目；无关联或全量选择时明确报告未执行，
   全量选择仍按既有规则跳过，不据此宣称测试通过；显式全量使用 test:engineering。

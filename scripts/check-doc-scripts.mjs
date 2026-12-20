@@ -15,6 +15,21 @@
 //    同时把替代入口写清楚，供 agent 判断该跑什么。
 // 3. 明确标为当前状态的文档（CURRENT_DOCS）不允许引用退役脚本——
 //    这类文档说「当前有效实现」却让人跑不存在的命令，是最坏的误导。
+//
+// 2026-12-21 补充：裸脚本名盲区。
+// 原实现只识别 `pnpm <name>` / `pnpm run <name>` 前缀，文档里直接写
+// `` `test:xxx` `` 完全漏检：docs/testing/unit-test-quality.md 一度同时引用
+// `test:auto-update-source-security`、`test:project-token-retry-after`、
+// `test:agent-crash-diagnostic`，前两个脚本早已随功能删除，检查器却报「全部可解析」。
+//
+// 裸名扫描的误报边界（这是本文件最容易腐化的地方，改之前先看这里）：
+// - 只认命名空间前缀白名单（BARE_SCRIPT_PREFIXES）里的名字，且必须至少两段。
+//   这样 `file:line`、`http://x`、`user:pass`、`foo:bar`、`注意:事项` 天然不触发。
+// - 只扫行内代码（反引号跨度），不扫围栏代码块：YAML/JSON 里的 `test:` 一类键名
+//   不是命令，扫进来只会制造噪声。
+// - 只有 CURRENT_DOCS 里的未知裸名算失败。其它文档整体视为历史记录
+//   （GitLab 流水线文档、重构记录等），逐条改成本高、收益低，改为打印提示行
+//   并提供 `--all-bare` 全量输出，供有人在时排查。
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -60,7 +75,35 @@ export const RETIRED_SCRIPTS = new Map([
   ["smoke:windows:clipboard", "CUA Windows smoke 已随 Computer Use 下线"],
   ["smoke:windows:screen-capture", "CUA Windows smoke 已随 Computer Use 下线"],
   ["smoke:windows:tool-surface", "CUA Windows smoke 已随 Computer Use 下线"],
+  // 2026-12-21 补登：裸名扫描上线时才发现这两个引用长期未被防护。
+  // auto-update-source-security-smoke.mjs 随 54939391（改用 Inno Setup、删除 macOS 打包）
+  // 一并删除；project-token-retry-after-smoke.mjs 随 e34422e4（accountProjectTokenClient 移除）
+  // 删除。两条链路都没有替代入口，恢复需要先恢复被测实现。
+  ["test:auto-update-source-security", "回归脚本已随 54939391 删除，无替代入口（恢复需先恢复 smoke 脚本）"],
+  ["test:project-token-retry-after", "回归脚本已随 e34422e4 删除，无替代入口（恢复需先恢复 token 客户端）"],
+  // desktop 包内的 smoke 变体也一并登记，避免文档改写成 --filter 形式后再次漏检。
+  ["test:auto-update-source-security-smoke", "同上，脚本已随 54939391 删除"],
 ]);
+
+/**
+ * 裸脚本名允许的前缀白名单。
+ *
+ * 只认这些前缀是为了把 `file:line`、`http://`、`user:pass`、`foo:bar` 这类
+ * 「看起来像 name:name」的普通文本挡在门外。新增脚本命名空间时同步加到这里，
+ * 否则新命名空间的裸引用仍然漏检。
+ */
+export const BARE_SCRIPT_PREFIXES = [
+  "test", "build", "lint", "check", "verify", "dev", "prepare", "docs",
+  "release", "architecture", "provider", "audit", "db", "bundle", "ci", "dep",
+  "fmt", "knip", "pack",
+];
+
+/** 形如 `test:engineering:affected` 的裸脚本体，且前缀在白名单内。 */
+export function isBareScriptName(raw) {
+  const match = /^([a-z][a-z0-9-]*)((?::[a-z0-9][a-z0-9-]*)+)$/u.exec(raw);
+  if (!match) return false;
+  return BARE_SCRIPT_PREFIXES.includes(match[1]);
+}
 
 /**
  * 历史记录与第三方 vendored 文档：整份跳过。
@@ -84,7 +127,7 @@ export const EXCLUDED_PREFIXES = [
 ];
 
 /**
- * 声明为「当前有效」的文档：不允许引用退役脚本。
+ * 声明为「当前有效」的文档：不允许引用退役脚本，也不允许裸引不存在的脚本。
  * 这些文档是 agent 的行为依据，写着已删除的命令等于给出错误前提。
  */
 export const CURRENT_DOCS = [
@@ -99,10 +142,12 @@ export const CURRENT_DOCS = [
   "docs/builtin-provider-maintenance/configuration.md",
   "docs/builtin-provider-maintenance/workflow.md",
   "docs/builtin-provider-maintenance/current-state.md",
-  "docs/cua/windows-source-development.md",
-  "docs/cua/producer/local-dev-helper-runbook.md",
+  // 2026-12-21 移除：docs/cua/windows-source-development.md 与
+  // docs/cua-permission-broker/local-dev-helper-runbook.md 首页已用 ⛔ 自我声明
+  // 「不可执行、仅作历史记录」，按 AGENTS.md「已移除功能的 spec 用 ⛔ 标明身份」，
+  // 它们不再是当前状态文档；继续留在 CURRENT_DOCS 会与自身声明矛盾，
+  // 并且会把「本文引用的命令不存在」这句免责声明当成违规引用。
   "docs/cua-permission-broker/cua-helper-installation.md",
-  "docs/cua-permission-broker/local-dev-helper-runbook.md",
   "docs/web-app-docker-image.md",
   "docs/conversation-share-v1.md",
   "docs/web-remote-control/web-remote-control-architecture.md",
@@ -175,6 +220,16 @@ export function extractCommandSegments(text) {
   return segments;
 }
 
+/**
+ * 只提取行内代码（反引号跨度）。
+ *
+ * 裸脚本名不看围栏代码块：YAML/JSON 里的 `test:`、`build:` 键名不是命令，
+ * 把它们当脚本引用会让检查器噪声爆炸，最后被人整体关掉。
+ */
+export function extractInlineCode(text) {
+  return [...text.matchAll(/(?<!`)`([^`\n]+)`(?!`)/gu)].map((match) => match[1]);
+}
+
 /** 占位符而非真实脚本名：`<script>`、`…`、`xxx`、`lint:*` 这类写法。 */
 function isPlaceholder(raw, segmentAfter) {
   // `pnpm run <script>`：尖括号占位符，紧跟的名字就是占位符本体。
@@ -187,13 +242,18 @@ function isPlaceholder(raw, segmentAfter) {
 
 /**
  * 找出文档里引用的脚本名及其分类。
- * 返回 { missing, retired }：missing 是完全没登记的错名，retired 是已登记退役脚本。
+ * 返回 { missing, retired, bareMissing }：
+ * - missing 是 `pnpm ...` 前缀里完全没登记的错名；
+ * - retired 是 `pnpm ...` 前缀里的已登记退役脚本；
+ * - bareMissing 是不带 pnpm 前缀、直接写在行内代码里的未知脚本名。
  */
 export function analyzeDocument(text, scriptNames, options = {}) {
   const subcommands = options.pnpmSubcommands ?? PNPM_SUBCOMMANDS;
   const retired = options.retiredScripts ?? RETIRED_SCRIPTS;
   const missing = new Set();
   const usedRetired = new Set();
+  const bareMissing = new Set();
+  const bareRetired = new Set();
 
   for (const segment of extractCommandSegments(text)) {
     for (const match of segment.matchAll(/\bpnpm(?:\s+run)?\s+([a-z][\w:-]*)(.*)/gu)) {
@@ -206,7 +266,23 @@ export function analyzeDocument(text, scriptNames, options = {}) {
       else missing.add(raw);
     }
   }
-  return { missing: [...missing], retired: [...usedRetired] };
+
+  // 裸名：整段行内代码就是一个脚本名，才算引用。带空格的（`pnpm run x`、
+  // `test a b`）已经由上面的 pnpm 分支处理，这里不重复计。
+  for (const segment of extractInlineCode(text)) {
+    const raw = segment.trim();
+    if (!isBareScriptName(raw)) continue;
+    if (scriptNames.has(raw)) continue;
+    if (retired.has(raw)) bareRetired.add(raw);
+    else bareMissing.add(raw);
+  }
+
+  return {
+    missing: [...missing],
+    retired: [...usedRetired],
+    bareMissing: [...bareMissing],
+    bareRetired: [...bareRetired],
+  };
 }
 
 /** 兼容旧调用点：只返回完全未登记的脚本名。 */
@@ -214,7 +290,34 @@ export function findMissingScripts(text, scriptNames, options = {}) {
   return analyzeDocument(text, scriptNames, options).missing;
 }
 
+/**
+ * 「墓碑区」里出现的脚本名：明确标为已删除/已退役的段落，属于历史说明，不是命令。
+ *
+ * 为什么需要这层：AGENTS.md 要求「已移除功能的 spec 用 ⛔ 标明身份」，退役命令要登记替代入口。
+ * 一份当前文档想老老实实写「某某脚本已随 xxx 删除」，就会被本检查器判违规——
+ * 于是作者只剩两条路：把真相反着写，或者用不加反引号的方式绕过去。两条都比误报更糟。
+ * 判据很窄：只有同一段落里带 ⛔ / 已删除 / 已退役 标记的脚本名才豁免；
+ * 段落以空行、新列表项或新标题结束，标记不会外溢到下一段。
+ */
+export function collectTombstonedScriptNames(text) {
+  const names = new Set();
+  let inTombstone = false;
+  for (const line of text.split("\n")) {
+    const startsBlock = /^\s*(?:[-*+]\s|#{1,6}\s)/u.test(line) || line.trim() === "";
+    if (startsBlock) inTombstone = false;
+    if (!inTombstone && /⛔|已删除|已退役|已下线|已移除/u.test(line)) inTombstone = true;
+    if (!inTombstone) continue;
+    for (const match of line.matchAll(/(?<!`)`([^`\n]+)`(?!`)/gu)) {
+      const raw = match[1].trim();
+      if (/^[a-z][a-z0-9-]*(?::[a-z0-9][a-z0-9-]*)+$/u.test(raw)) names.add(raw);
+    }
+    for (const match of line.matchAll(/\bpnpm(?:\s+run)?\s+([a-z][\w:-]*)/gu)) names.add(match[1]);
+  }
+  return names;
+}
+
 async function main() {
+  const reportAllBare = process.argv.includes("--all-bare");
   const scriptNames = await collectScriptNames();
   const files = [...(await Promise.all(SCAN_ROOTS.map((dir) => listMarkdownFiles(dir)))).flat()];
   for (const extra of EXTRA_FILES) {
@@ -229,20 +332,41 @@ async function main() {
   const currentDocs = new Set(CURRENT_DOCS);
   const missingFindings = [];
   const retiredFindings = [];
+  const bareFindings = [];
+  const bareAdvisory = [];
 
   for (const file of files) {
     const text = await readFile(join(REPO_ROOT, file), "utf8");
-    const { missing, retired } = analyzeDocument(text, scriptNames);
-    for (const script of missing) missingFindings.push(`${file}: "${script}" 既不是现有脚本也不是已登记退役项`);
+    const tombstoned = collectTombstonedScriptNames(text);
+    const { missing, retired, bareMissing, bareRetired } = analyzeDocument(text, scriptNames);
+    // 墓碑段落里的名字是「说明它已不存在」，不是让人照着跑。
+    const keep = (name) => !tombstoned.has(name);
+    for (const script of missing) if (keep(script)) missingFindings.push(`${file}: "${script}" 既不是现有脚本也不是已登记退役项`);
     // 只有声明「当前有效」的文档禁止引用退役脚本；验证记录保留当时写法。
-    if (currentDocs.has(file))
+    const isCurrent = currentDocs.has(file);
+    if (isCurrent) {
       for (const script of retired)
-        retiredFindings.push(
-          `${file}: 声明为当前文档却引用退役脚本 "${script}"，现行入口：${RETIRED_SCRIPTS.get(script)}`,
-        );
+        if (keep(script))
+          retiredFindings.push(
+            `${file}: 声明为当前文档却引用退役脚本 "${script}"，现行入口：${RETIRED_SCRIPTS.get(script)}`,
+          );
+      for (const script of bareRetired)
+        if (keep(script))
+          retiredFindings.push(
+            `${file}: 声明为当前文档却裸引退役脚本 "${script}"，现行入口：${RETIRED_SCRIPTS.get(script)}`,
+          );
+      for (const script of bareMissing)
+        if (keep(script))
+          bareFindings.push(`${file}: 裸引脚本 "${script}" 不在任何 package.json 的 scripts 里`);
+    } else if (reportAllBare) {
+      for (const script of bareMissing) bareFindings.push(`${file}: 裸引脚本 "${script}" 不在任何 package.json 的 scripts 里`);
+      for (const script of bareRetired) bareAdvisory.push(`${file}: 裸引退役脚本 "${script}"`);
+    } else {
+      for (const script of [...bareMissing, ...bareRetired]) bareAdvisory.push(`${file}: ${script}`);
+    }
   }
 
-  const findings = [...missingFindings, ...retiredFindings];
+  const findings = [...missingFindings, ...retiredFindings, ...bareFindings];
   if (findings.length > 0) {
     console.error(`✗ 文档脚本引用问题（${findings.length} 处）：\n`);
     for (const finding of findings) console.error(`  - ${finding}`);
@@ -253,11 +377,20 @@ async function main() {
         "  - 拼错或已删除的脚本：改文档，或删掉对应操作指令。",
         "  - 确实退役但出现在验证记录里：加进 scripts/check-doc-scripts.mjs 的 RETIRED_SCRIPTS。",
         "  - 声明为当前有效的文档（CURRENT_DOCS）：必须改成现行入口，不能只登记。",
+        "  - 历史文档里的裸脚本名不算失败；用 --all-bare 可全量列出后再决定是否清理。",
       ].join("\n"),
     );
     return 1;
   }
-  console.log(`✓ ${files.length} 份现行文档的 pnpm 命令全部可解析。`);
+  console.log(`✓ ${files.length} 份现行文档的 pnpm 命令与裸脚本名全部可解析。`);
+  if (bareAdvisory.length > 0) {
+    // 历史文档（GitLab 流水线文档、重构记录）里仍有大量当时的脚本名。
+    // 逐条改成本高、收益低；这里只给数量，避免噪声淹没真问题。
+    console.log(
+      `  · 另有 ${bareAdvisory.length} 处历史文档裸脚本名未校验（含已退役项），用 --all-bare 查看明细。`,
+    );
+    if (reportAllBare) for (const line of bareAdvisory) console.log(`    - ${line}`);
+  }
   return 0;
 }
 

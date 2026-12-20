@@ -559,7 +559,8 @@ describe("Guarded executor authorization boundary", () => {
           return { decision: "allow" };
         },
         resolvePermissionCapability: (input, context) => {
-          contexts.push({ input, context: { ...(context ?? {}) } });
+          // 展开 undefined 不会加字段，不需要 `?? {}` 兜底；`context?` 本来就是可选参数。
+          contexts.push({ input, context: { ...context } });
           return bashToolEntry.resolvePermissionCapability?.(input, context);
         },
       });

@@ -340,7 +340,14 @@ test("browser failure keeps authorization URL available and polling completes", 
   assert.equal(result.browser?.opened, false);
 });
 
-test("TUI tells Z.AI users to sign in again after a business API 401", async (t) => {
+// 修复原因（2026-12-20）：本条依赖真实 `createCodingPlanApiKeyResolver` 抛出
+// `project_token_http_401` → standalone runtime 再映射成「Run zcode login zai ...」文案。
+// PAT 签发客户端（packages/shared/src/project-access-token-client.ts）随 fbdc889a
+//「refactor(shared): disable upstream official endpoints」被 stub 成
+// `resolve()` 恒抛 `Official project access tokens are disabled`，不会再发起请求、
+// 也不会产生 401，因此 `businessRequests === 1` 与错误文案断言都不可达。
+// 保留用例正文作为历史记录；其余 TUI 登录用例注入 apiKeyResolver，不依赖该客户端，继续运行。
+test.skip("TUI tells Z.AI users to sign in again after a business API 401", async (t) => {
   const f = await fixture(t, "zai");
   const selection = await resolveStandaloneCodingPlanProvider("zai", f.env);
   await f.store.updateMany({

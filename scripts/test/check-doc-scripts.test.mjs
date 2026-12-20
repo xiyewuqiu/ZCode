@@ -4,11 +4,15 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   analyzeDocument,
+  BARE_SCRIPT_PREFIXES,
   collectScriptNames,
+  collectTombstonedScriptNames,
   CURRENT_DOCS,
   EXCLUDED_PREFIXES,
   extractCommandSegments,
+  extractInlineCode,
   findMissingScripts,
+  isBareScriptName,
   RETIRED_SCRIPTS,
 } from "../check-doc-scripts.mjs";
 
@@ -114,9 +118,111 @@ test("真实仓库：声明为当前有效的文档不引用退役脚本", async
   const failures = [];
   for (const doc of CURRENT_DOCS) {
     const text = await readFile(join(root, doc), "utf8");
-    const { retired } = analyzeDocument(text, names);
-    for (const script of retired)
-      failures.push(`${doc}: ${script} → ${RETIRED_SCRIPTS.get(script)}`);
+    const tombstoned = collectTombstonedScriptNames(text);
+    const { retired, bareRetired } = analyzeDocument(text, names);
+    for (const script of [...retired, ...bareRetired])
+      if (!tombstoned.has(script)) failures.push(`${doc}: ${script} → ${RETIRED_SCRIPTS.get(script)}`);
+  }
+  assert.deepEqual(failures, []);
+});
+
+// ---- 2026-12-21：裸反引号盲区回归 ----
+// 修复原因：原实现只识别 `pnpm <name>` 前缀。docs/testing/unit-test-quality.md 里
+// 直接写 `test:auto-update-source-security`、`test:project-token-retry-after`
+// 这类裸名字，检查器全部漏过，于是"全部可解析"是一句假话。
+
+test("不带 pnpm 前缀的裸脚本名同样要被发现", () => {
+  const markdown = "如 `test:trace-retention`、`build:legacy-helper`。";
+  assert.deepEqual(findMissingScripts(markdown, scripts), []);
+  // 裸名走独立通道，不能被 findMissingScripts 吞掉。
+  const result = analyzeDocument(markdown, scripts);
+  assert.deepEqual(result.bareMissing.sort(), ["build:legacy-helper", "test:trace-retention"]);
+});
+
+test("裸引已登记退役脚本单独归类，不混进 missing", () => {
+  const markdown = "如 `test:auto-update-source-security`、`test:project-token-retry-after`。";
+  const result = analyzeDocument(markdown, scripts);
+  assert.deepEqual(result.bareMissing, []);
+  assert.deepEqual(result.bareRetired.sort(), [
+    "test:auto-update-source-security",
+    "test:project-token-retry-after",
+  ]);
+});
+
+test("存在但没写 pnpm 前缀的脚本不报", () => {
+  const markdown = "验证入口是 `test:engineering:affected`，也常写 `typecheck`。";
+  const result = analyzeDocument(markdown, scripts);
+  assert.deepEqual(result.bareMissing, []);
+});
+
+test("裸名排除规则：file:line、URL、账号、任意 foo:bar 都不触发", () => {
+  // 这些是误报的主要来源；白名单前缀 + 至少两段 + 段内只允许 [a-z0-9-] 才挡得住。
+  const markdown = [
+    "见 `docs/a.md:25` 与 `scripts/x.mjs:205`。",
+    "地址是 `https://example.com` 或 `http://host:8080/path`。",
+    "凭据形如 `user:pass`，环境变量 `PATH:value`。",
+    "普通标识 `foo:bar`、`Note:thing`、`中文:词条`。",
+    "时间 `2026-12-21 10:30`、范围 `1:2`。",
+  ].join("\n");
+  assert.deepEqual(analyzeDocument(markdown, scripts).bareMissing, []);
+});
+
+test("裸名必须落在命名空间白名单前缀内", () => {
+  assert.ok(isBareScriptName("test:e2e"));
+  assert.ok(isBareScriptName("build:desktop:app"));
+  assert.ok(isBareScriptName("release:approve"));
+  // 单段没有命名空间，不算脚本引用。
+  assert.ok(!isBareScriptName("typecheck"));
+  // 前缀不在白名单的普通文本。
+  assert.ok(!isBareScriptName("docs/readme:42"));
+  assert.ok(!isBareScriptName("TODO:fix"));
+  // 大写段不是脚本名。
+  assert.ok(!isBareScriptName("test:Foo"));
+  for (const prefix of BARE_SCRIPT_PREFIXES) assert.ok(isBareScriptName(`${prefix}:x`));
+});
+
+test("围栏代码块里的 YAML/JSON 键名不算裸脚本引用", () => {
+  // 裸名只扫行内代码。YAML 里 `test:`、`build:` 是键，不是命令。
+  const markdown = ["```yaml", "test:", "  script: node x.mjs", "build:", "  stage: build", "```"].join("\n");
+  assert.deepEqual(analyzeDocument(markdown, scripts).bareMissing, []);
+  assert.deepEqual(extractInlineCode(markdown), []);
+});
+
+test("墓碑段落里的脚本名是历史说明，不算违规", () => {
+  // 一份当前文档必须能老实写"某脚本已删除"，否则作者只能把真相反着写。
+  const markdown = [
+    "## 已删除入口",
+    "",
+    "- ⛔ 已删除：`test:auto-update-source-security` 随 54939391 移除。",
+    "- ⛔ 已删除：`test:project-token-retry-after` 随 e34422e4 移除。",
+    "",
+    "下面这条不在墓碑里，必须照常报：`test:still-missing`。",
+  ].join("\n");
+  const tombstoned = collectTombstonedScriptNames(markdown);
+  assert.ok(tombstoned.has("test:auto-update-source-security"));
+  assert.ok(tombstoned.has("test:project-token-retry-after"));
+  assert.ok(!tombstoned.has("test:still-missing"));
+});
+
+test("墓碑标记不外溢到下一个列表项", () => {
+  // 标记只覆盖同一条列表项；否则一条 "已删除" 就能把后面整节豁免掉。
+  const markdown = [
+    "- ⛔ 已删除：`test:old`",
+    "- 现行入口：`test:new-missing`",
+  ].join("\n");
+  const tombstoned = collectTombstonedScriptNames(markdown);
+  assert.ok(tombstoned.has("test:old"));
+  assert.ok(!tombstoned.has("test:new-missing"));
+});
+
+test("真实仓库：当前文档不裸引不存在的脚本", async () => {
+  const names = await collectScriptNames();
+  const failures = [];
+  for (const doc of CURRENT_DOCS) {
+    const text = await readFile(join(root, doc), "utf8");
+    const tombstoned = collectTombstonedScriptNames(text);
+    for (const script of analyzeDocument(text, names).bareMissing)
+      if (!tombstoned.has(script)) failures.push(`${doc}: ${script}`);
   }
   assert.deepEqual(failures, []);
 });
