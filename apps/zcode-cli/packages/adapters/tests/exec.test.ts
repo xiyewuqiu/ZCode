@@ -405,7 +405,14 @@ describe("NodeExecutionAdapter", () => {
     "keeps Bash descendant enumeration out of generic argv cancellation",
     async () => {
       const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-exec-generic-group-stop-"));
-      const adapter = new NodeExecutionAdapter({ outputRootDir });
+      // 修复原因（2026-12-21）：本用例此前用默认配置建 adapter，而
+      // `DEFAULT_PROGRESS_INTERVAL_MS = 1000`（execution-utils.ts:15）——
+      // 快照里的 stdoutTail 每 1 秒才刷新一次。测试只轮询 100×20ms = 2 秒，
+      // 共享 runner 上 launcher 启动 + worker spawn + 首个 progress tick 经常超过这个窗口，
+      // `worker:<pid>` 根本没进快照，于是第 436 行 `Number.isInteger(workerPid)` 判红
+      //（CI: `expected false to be true`）。
+      // 隔壁 cross-pgid 用例一直传 progressIntervalMs: 10，这条漏了；补齐到同一口径。
+      const adapter = new NodeExecutionAdapter({ outputRootDir, progressIntervalMs: 10 });
       let workerPid = Number.NaN;
       const workerScript = "setInterval(() => {}, 10_000);";
       const launcherScript = [
