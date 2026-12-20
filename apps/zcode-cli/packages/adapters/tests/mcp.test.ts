@@ -5,8 +5,10 @@ import {
   withTimeout,
 } from "../src/mcp/timeout.js";
 import { createMcpConnectionPool } from "../src/mcp/pool.js";
-import { delimiter, dirname } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SdkError, SdkErrorCode, UnauthorizedError } from "@modelcontextprotocol/client";
 import { ZCODE_TOOL_ENV_PASSTHROUGH_ENV_KEY } from "@zcode/shared";
 import type { SharedZCodeCredentialStore } from "../src/auth/shared-credentials.js";
@@ -132,8 +134,59 @@ vi.mock("@modelcontextprotocol/client/stdio", () => ({
   },
 }));
 
-import { createMcpAdapter } from "../src/mcp/index.js";
+import { createMcpAdapter as createRawMcpAdapter } from "../src/mcp/index.js";
+import { createSharedZCodeCredentialStore } from "../src/auth/shared-credentials.js";
 import { createMcpTelemetryTracker } from "../src/mcp/telemetry.js";
+
+/**
+ * 修复原因（2026-12-21）：本文件 16 条 OAuth 交互授权用例在 CI 上全部失败，
+ * 报错为 `System credential storage is unavailable`（日志 run 50658913683 job 156317081636），
+ * 落到 `failureKind: "oauth_authorization_failed"` 或直接卡到用例超时。
+ *
+ * 根因：这些用例用 `createMcpAdapter()` 不传 `mcpOAuth.credentialStore`，adapter 于是走
+ * apps/zcode-cli/packages/adapters/src/mcp/index.ts:2480 的
+ * `createSharedZCodeCredentialStore()` 默认实现——它用系统 keyring 派生密钥
+ * （packages/shared/src/credential-security/systemCredentialCipher.ts:334 systemKeyStore）。
+ * GitHub 的 Linux runner 没有 Secret Service，Phase 2 交互授权在读写 pending 授权记录时
+ * 必然抛错，授权永远无法进入「等用户点授权」这一状态，断言取不到 authorizationUrl。
+ *
+ * 本文件验的是 MCP OAuth 编排（lease 抢占、follower 投影、相位 2 重连、目录保留…），
+ * 与密钥存在哪无关。修法与仓库内同类 OAuth 用例一致
+ * （mcp-oauth.e2e.test.ts:163-170、mcp-oauth-refresh.test.ts:115 都用显式
+ * `ZCODE_CREDENTIAL_SECRET` + 临时目录）：注入一个测试专用凭据库，
+ * 让 cipher 走 env 分支，所有断言保持原样。
+ *
+ * 只在测试文件内包装工厂，不改源码默认行为。
+ * 每个用例独占一个临时凭据目录，避免上一用例的 pending_authorization / authz lease
+ * 残留影响下一用例（同名 server「runtime」在多个用例中出现）。
+ */
+let testCredentialRoot: string | undefined;
+beforeEach(async () => {
+  testCredentialRoot = await mkdtemp(join(tmpdir(), "zcode-mcp-test-credentials-"));
+});
+afterEach(async () => {
+  const root = testCredentialRoot;
+  testCredentialRoot = undefined;
+  // 后台 OAuth 任务可能在 adapter.close() 后仍有一次迟到写入；清理失败不能让用例判红，
+  // 目录位于临时目录下，残留由系统回收。断言结果在这里已经定论。
+  if (root) await rm(root, { force: true, recursive: true }).catch(() => undefined);
+});
+function createMcpAdapter(
+  options: Parameters<typeof createRawMcpAdapter>[0] = {},
+): ReturnType<typeof createRawMcpAdapter> {
+  if (!testCredentialRoot) throw new Error("credential fixture missing: beforeEach did not run");
+  return createRawMcpAdapter({
+    ...options,
+    mcpOAuth: {
+      // 用例显式传入的 credentialStore 必须优先（见「converges Phase 2 orchestration errors」）。
+      credentialStore: createSharedZCodeCredentialStore({
+        baseDir: testCredentialRoot,
+        env: { ZCODE_CREDENTIAL_SECRET: "mcp-adapter-test-secret" },
+      }),
+      ...options.mcpOAuth,
+    },
+  });
+}
 
 // 宿主内建的 stdio server（node_repl）：source 只由宿主生成。
 const BUILT_IN_STDIO_CONFIG = {

@@ -14,6 +14,25 @@ import {
 } from "@zcode/shared/node";
 import { createSharedZCodeCredentialStore } from "../src/auth/shared-credentials.js";
 
+/**
+ * 修复原因（2026-12-21）：本文件 7 条用例在 CI（Linux、无 Secret Service）上全部报
+ * `System credential storage is unavailable`。
+ *
+ * 根因：这些用例调用 `createSharedZCodeCredentialStore({ filePath })` 时没有注入 `env`，
+ * 于是 `createSystemCredentialCipher` 落到系统 keyring
+ * （packages/shared/src/credential-security/systemCredentialCipher.ts:334 的
+ * `systemKeyStore`），headless runner 上没有 Secret Service，密钥加载必然失败。
+ * 本文件验的是「恢复代次栅栏」语义（读锁不等待写锁、代次变化后旧读取失效、
+ * 并发保存锁内合并…），与密钥来自系统库还是环境变量无关。
+ *
+ * 修法与仓库内同类用例一致（credential-security.test.ts:439、mcp-oauth-refresh.test.ts:115
+ * 都用显式 `ZCODE_CREDENTIAL_SECRET`）：注入固定密钥，让 cipher 走 env 分支，
+ * 所有断言保持原样——不是把断言改成期望抛错。
+ */
+const TEST_ENV = { ZCODE_CREDENTIAL_SECRET: "credential-recovery-fence-test-secret" };
+const createStore = (filePath: string) =>
+  createSharedZCodeCredentialStore({ filePath, env: TEST_ENV });
+
 vi.mock("node:fs/promises", async (original) => {
   const actual = await original<typeof import("node:fs/promises")>();
   return { ...actual, readFile: vi.fn(actual.readFile), mkdir: vi.fn(actual.mkdir) };
@@ -22,7 +41,7 @@ vi.mock("node:fs/promises", async (original) => {
 it("正常读取不等待另一进程的写锁", async () => {
   const root = await mkdtemp(join(tmpdir(), "credential-read-lock-"));
   const file = join(root, "credentials.json");
-  const store = createSharedZCodeCredentialStore({ filePath: file });
+  const store = createStore(file);
   await store.save("healthy", "value");
   const unlock = await acquireFileLock(file, [], 0, 10000);
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -45,7 +64,7 @@ it("恢复推进代次但尚未替换时，损坏原件不能被读为有效凭�
   const unlock = await acquireFileLock(file, [], 0, 10000);
   try {
     await writeFile(`${file}.recovery-generation`, "new");
-    const store = createSharedZCodeCredentialStore({ filePath: file });
+    const store = createStore(file);
     await expect(store.load("old")).rejects.toThrow();
     await writeFile(file, "{}");
     expect(await store.load("old")).toBeNull();
@@ -58,7 +77,7 @@ it("恢复推进代次但尚未替换时，损坏原件不能被读为有效凭�
 it("非法 UTF-8 的容器不能返回有效字段或被写回覆盖", async () => {
   const root = await mkdtemp(join(tmpdir(), "credential-utf8-"));
   const file = join(root, "credentials.json");
-  const store = createSharedZCodeCredentialStore({ filePath: file });
+  const store = createStore(file);
   try {
     await store.save("ok", "valid-value");
     const valid = await readFile(file);
@@ -85,7 +104,7 @@ it("恢复前开始的流程不能在网络返回后重新取得新库的写入�
     await writeFile(file, "{}");
     const guard = await captureCredentialFileGuard(file);
     await writeFile(`${file}.recovery-generation`, "new-flow-generation");
-    const store = createSharedZCodeCredentialStore({ filePath: file });
+    const store = createStore(file);
     await expect(guard(async () => store.save("old-flow", "old-value"))).rejects.toThrow(
       "Credential store changed",
     );
@@ -163,7 +182,7 @@ it("恢复后的并发 CLI 保存继续锁内合并，不丢失独立 key", asyn
   try {
     await writeFile(file, "{}");
     await writeFile(`${file}.recovery-generation`, "recovered");
-    const store = createSharedZCodeCredentialStore({ filePath: file });
+    const store = createStore(file);
     await Promise.all([store.save("first", "one"), store.save("second", "two")]);
     expect(await store.loadMany(["first", "second"])).toEqual({ first: "one", second: "two" });
   } finally {
@@ -200,7 +219,7 @@ it("确认恢复之后，已接收但尚未取得文件锁的 CLI 保存必须�
   try {
     await writeFile(file, "{}");
     await writeFile(generationFile, "old");
-    const store = createSharedZCodeCredentialStore({ filePath: file });
+    const store = createStore(file);
     const save = store.save("late", "must-not-return");
     const rejected = expect(save).rejects.toThrow("Credential store changed");
     await ready;
@@ -237,7 +256,7 @@ it.each([
   });
   try {
     await writeFile(file, "{}");
-    const store = createSharedZCodeCredentialStore({ filePath: file });
+    const store = createStore(file);
     let background: Promise<unknown> | undefined;
     const dispose = store.onDidChange!(() => {
       background ??= gate.then(async () => {

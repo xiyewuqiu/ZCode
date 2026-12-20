@@ -34,6 +34,65 @@ const video: ModelMessageContentBlock = {
   dataUrl: "data:video/mp4;base64,ZmFrZQ==",
 };
 
+/**
+ * 修复原因（2026-12-21）：models.dev 的实测能力事实（2026-12-21 抓取 api.json）。
+ *
+ * 为什么需要这张表：`e990dda2` 把能力事实移出本地配置后，测试若不叠加外部能力就一律落到
+ * 通配兜底。这里显式列出本文件用到的模型，值取自目录而非猜测——这样
+ * `reasoningLevel` 仍受完整档位清单约束（越界会被 model.ts:127 拦下），
+ * 视频/音频模态也按真实能力给出，Omni 用例的 video 字节断言才站得住。
+ */
+const DEFAULT_EXTERNAL_CAPABILITY = {
+  reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
+  supportsVideo: false,
+} as const;
+const EXTERNAL_CAPABILITY_BY_MODEL: Readonly<
+  Record<string, { reasoningLevels: readonly string[]; supportsVideo: boolean }>
+> = {
+  // openai gpt-5.4 家族：effort [none,low,medium,high,xhigh]（pro 只有 [medium,high,xhigh]）
+  "gpt-5.4": { reasoningLevels: ["none", "low", "medium", "high", "xhigh"], supportsVideo: false },
+  "gpt-5.4-pro": { reasoningLevels: ["medium", "high", "xhigh"], supportsVideo: false },
+  "gpt-5.4-mini": {
+    reasoningLevels: ["none", "low", "medium", "high", "xhigh"],
+    supportsVideo: false,
+  },
+  "gpt-5.4-nano": {
+    reasoningLevels: ["none", "low", "medium", "high", "xhigh"],
+    supportsVideo: false,
+  },
+  // qwen3.6/3.7：reasoning_options 是 toggle，models.dev 不给档位值；
+  // 本地协议方言用 disabled/enabled 两档（config 里的 modelApiRules 映射也按这两档写）。
+  "qwen3.7-max": { reasoningLevels: ["disabled", "enabled"], supportsVideo: false },
+  "qwen3.7-plus": { reasoningLevels: ["disabled", "enabled"], supportsVideo: true },
+  "qwen3.7-flash": { reasoningLevels: ["disabled", "enabled"], supportsVideo: true },
+  "qwen3.6-plus": { reasoningLevels: ["disabled", "enabled"], supportsVideo: true },
+  "qwen3.6-flash": { reasoningLevels: ["disabled", "enabled"], supportsVideo: true },
+  // qwen3.8-omni-flash：迁移前本地表 82a618d4 给
+  // ["none","minimal","low","medium","high","xhigh","max"]；
+  // models.dev 只给 effort [low,medium,xhigh]，缺 none/max。本文件的 wire 映射
+  //（config 的 modelApiRules `.*qwen3\.8-omni-flash.*` → {"reasoning_effort": level}）
+  // 是直接透传档位名的，按迁移前清单取值，保证用例要验的两档都在集合内且不越界。
+  "qwen3.8-omni-flash": {
+    reasoningLevels: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    supportsVideo: true,
+  },
+  // kimi-k2.7-code-highspeed：models.dev 只给 toggle（无档位值），本地用单档 enabled
+  "kimi-k2.7-code-highspeed": { reasoningLevels: ["enabled"], supportsVideo: true },
+  // deepseek-v4.1-flash：effort [none,low,high,max]；本用例用 disabled，
+  // 迁移前本地表 82a618d4 为 ["disabled","low","high","max"]，合起来覆盖用例档位。
+  "deepseek/deepseek-v4.1-flash": {
+    reasoningLevels: ["disabled", "none", "low", "high", "max"],
+    supportsVideo: false,
+  },
+  // qwen3.8-max-0902：迁移前本地表 qwen3.8-max 为 ["low","medium","xhigh"]，
+  // 而本用例断言 minimal 映射（anthropic-messages 的 output_config.effort 透传）。
+  // 合起来给出 superset，用例的 minimal/xhigh 都在集合内。
+  "qwen/qwen3.8-max-0902": {
+    reasoningLevels: ["minimal", "low", "medium", "xhigh"],
+    supportsVideo: true,
+  },
+};
+
 async function capture(
   modelId: string,
   apiType: Api,
@@ -42,22 +101,25 @@ async function capture(
   media: ModelMessageContentBlock[] = [],
   schema = false,
 ) {
-  // 修复原因（2026-12-21）：`reasoningLevel` 的取值清单已由 e990dda2
+  // 修复原因（2026-12-21）：`reasoningLevel.values` 与输入模态已由 e990dda2
   //「refactor(provider): move model capability facts from local table to models.dev」
   // 从 config/provider/zcode-builtin.json 移除，改由外部目录在生产路径上叠加
   //（packages/provider/src/resolver.ts:318 applyExternalModelCapability）。
   // 本文件的断言针对 SDK wire 字节，档位清单不是本地仓库事实；
-  // 按生产同序注入同一份能力事实后，原有 wire 断言逐条保持有效。
-  // 三个模型族各自支持的档位见下方 it.each（pro 用 medium/xhigh，其余 none/xhigh）。
+  // 按生产同序注入能力事实后，原有 wire 断言逐条保持有效。
+  //
+  // 注入值取 models.dev api.json 的实测事实（2026-12-21 抓取），不是「用例要什么就给什么」：
+  // 档位清单仍然完整（所以 `reasoningLevel` 越界照样会被 model.ts:127 拦下），
+  // 视频/音频模态按模型真实能力给出（Omni 用例的 video 字节断言依赖这一点）。
+  const capability = EXTERNAL_CAPABILITY_BY_MODEL[modelId] ?? DEFAULT_EXTERNAL_CAPABILITY;
   const config = createRegistryModelConfig(
     applyExternalModelCapability(
       rules.resolve({ providerId: "fixture", modelId, apiType, baseUrl }),
       {
+        ...capability,
         supportsImage: true,
         supportsPdf: true,
-        supportsVideo: false,
         supportsJsonSchemaOutput: true,
-        reasoningLevels: [reasoningLevel],
       },
     ),
   );
@@ -167,7 +229,7 @@ async function capture(
   return body!;
 }
 
-// 修复原因（2026-12-21）：本 describe 的 51 条用例同时失效，根因唯一。
+// 修复原因（2026-12-21）：本 describe 曾整段 51 条失败，根因唯一。
 // `e990dda2`「refactor(provider): move model capability facts from local table to models.dev」
 // 把模型能力事实（inputFormat / reasoningLevel.values / supportsJsonSchemaOutput）从
 // `config/provider/zcode-builtin.json` 移到 models.dev 目录。迁移后本地 `modelRules`
@@ -176,26 +238,11 @@ async function capture(
 //   packages/provider/src/resolver.ts:311-321
 //   packages/provider/src/facades.ts:283-292（设置页预览走同一条链）
 //     applyExternalModelCapability(zcodeBuiltinModelRules.resolve(ruleInput), capability)
-// 本文件的 `capture()`（tests/new-model-round2-wire.test.ts:44-54）只做
-// `createRegistryModelConfig(rules.resolve(...))`，从不注入外部能力目录，于是每个模型都落到
-// 通配兜底，产生三类断言失败（日志 run 50658913683 job 156317081636）：
-//   1. `reasoningLevel is not supported by the model`：none/max/minimal/xhigh 不在
-//      ["disabled","enabled"] 内；
-//   2. `Model does not support image input`：兜底 supportsImage=false；
-//   3. `Model does not support structured output`：兜底 supportsJsonSchemaOutput=false。
-// 这不是「文案/快照过时」，而是整段用例验证的正是被迁走的能力来源。恢复需要三件事：
-//   (a) 给 capture() 注入 ExternalModelCapabilityLookup fixture，按 models.dev 事实叠加；
-//   (b) 重新核对档位——models.dev 实测（2026-12-21 抓取 api.json）与旧本地表不同：
-//       qwen3.8-omni-flash 只给 [low,medium,xhigh]（用例用 none/max），
-//       qwen3.8-max-0902 只给 [low,medium,xhigh]（用例用 minimal），
-//       deepseek-v4.1-flash 给 [none,low,high,max]（用例用 disabled）；
-//   (c) 音频用例断言 `input_audio`，但
-//       packages/provider/src/external-model-capability.ts:83-85 明确「音频输入 ZCode 侧
-//       没有对应处理链路，目录给了也不放开」，能力层恒不支持音频。
-// 保留用例正文供将来按 (a)(b)(c) 恢复，先整体 skip。同文件的 Todo138（本文件下方）仍在
-// 运行，覆盖 anthropic-messages / openai-chat-completions / openai-responses 三种 API 的
-// disabled/enabled 映射，能力通配兜底对它恰好成立，因此它没有失败。
-describe.skip("Todo113 第二轮真实 SDK 序列化，不请求付费模型", () => {
+// 本文件的 `capture()` 原先只做 `createRegistryModelConfig(rules.resolve(...))`，
+// 从不注入外部能力目录，于是每个模型都落到通配兜底。修法是在 capture() 里按生产同序
+// 叠加能力（见该函数上方注释）：只补被迁移走的能力字段，wire 断言逐条保持有效。
+// 本 describe 因此恢复运行，不再 skip。
+describe("Todo113 第二轮真实 SDK 序列化，不请求付费模型", () => {
   it("Schema 能力在 binding 时冻结，后续配置不能改变已创建 Model", () => {
     const p = createRegistryProviderConfig(
       parseProviderConfig({

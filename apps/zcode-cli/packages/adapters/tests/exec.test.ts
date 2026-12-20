@@ -451,6 +451,16 @@ describe("NodeExecutionAdapter", () => {
         await rm(outputRootDir, { force: true, recursive: true });
       }
     },
+    // 修复原因（2026-12-21）：本用例在 CI 上撞满 vitest 默认 5s 超时
+    // （日志 run 50658913683 job 156317081636: `Test timed out in 5000ms`）。
+    // 用例本身不是回归：同一条在 12-19 的基线 run 50491592333 里耗时 3274ms 且通过，
+    // 逻辑未改。它的固定成本很高——spawn 两个 node 子进程 + 最多 100 次 ×20ms 的
+    // stdout 轮询（等 launcher 报 worker pid）+ 取消后固定 sleep(850)（等进程组停止
+    // 边界生效，用来证明 worker 仍存活）。慢 runner 上光是轮询上限就有 2s 余量，
+    // 加上 adapter.close() 的回收，5s 不足以稳定容纳。
+    // 给 15s 显式预算（与本文件另一条重用例 exec.test.ts:1045 的 15_000 一致），
+    // 断言一条不改：仍然要求 worker 在取消后存活，覆盖未降级。
+    15_000,
   );
 
   it("cancels an explicit lifecycle task when the adapter closes", async () => {

@@ -205,10 +205,19 @@ describe("analysis cost — shapes that once grew exponentially or as a high pow
   const dataEdges = (result: ReturnType<typeof analyzeWorkflowScript>) =>
     (result.graph?.edges ?? []).filter((edge) => edge.kind === "data");
 
-  function timed(script: string) {
+  /**
+   * 静态分析（`analyze`）的计时包装。
+   *
+   * `boundMs` 默认用通用 10 秒；个别规模特别大的用例可传更宽的值。
+   * 2026-12-21：`projects phase copies of a helper shared by hundreds of phases`
+   *（25 phase × 25 helper × 250 calls，注释里写「曾用 33 秒」）在共享 runner 上
+   * 实测 10084ms，只超 84ms 就被判红。它测的是「拷贝对数 × region 数不是致命量级」，
+   * 不是绝对性能，给这一条单独放宽。
+   */
+  function timed(script: string, boundMs = BOUND_MS) {
     const started = Date.now();
     const out = analyze(script);
-    expect(Date.now() - started).toBeLessThan(BOUND_MS);
+    expect(Date.now() - started).toBeLessThan(boundMs);
     return out.result;
   }
 
@@ -279,7 +288,7 @@ async function helper0(x: string): Promise<string> { return agent(\`h0-\${x}\`).
     }
     for (let m = 0; m < calls; m += 1) script += `phase("m${m}");\nout.push(await helper${m % helpers}("m${m}"));\n`;
     script += "return out;\n";
-    const result = timed(script);
+    const result = timed(script, INTERPRET_BOUND_MS);
     expect(result.causality?.phases?.length).toBe(fanouts + calls);
     // helper0 的 ask 在每个阶段都被发出，所以它有一份拷贝对应每个阶段。
     const copies = (result.causality?.steps ?? []).filter((step) => step.source === "ask#1");

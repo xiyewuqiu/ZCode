@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { generateText } from "ai";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   createMessageId,
   createProjectId,
@@ -127,7 +127,26 @@ async function fixture() {
     imageCacheRootDir: join(root, "images"),
     videoCacheRootDir: join(root, "videos"),
   });
-  const history = new MessageHistoryImpl();
+  // 修复原因（2026-12-21）：live 侧 MessageHistory 必须像生产一样注入时钟，
+  // 且两侧必须读到同一个时刻，否则 `toEqual` 会差几毫秒。
+  //
+  // 生产里 `new MessageHistoryImpl(() => this.now().getTime())`
+  // （packages/core/src/runtime/agent-runtime.ts:386、methods/resume.ts:154），
+  // 条目带 `time`；冷恢复侧由 session-history-hydrator.ts:138-139 的 `timed()`
+  // 用落盘的 `message.info.time.created` 补 `time`。
+  // 本 fixture 过去构造无时钟的 `new MessageHistoryImpl()`，live 条目没有 `time`，
+  // 与冷恢复逐字段比较只差一个 `"time": <ms>`（5 条路径附件用例全中，
+  // 日志 run 50658913683）。
+  //
+  // 只注入时钟还不够：live 的条目时间取 MessageHistory 的 now()，而持久化的 `created`
+  // 在 persistUserPrompt（message-persistence.ts:81）里另取一次 `Date.now()`。
+  // 两者是两次独立调用，跨毫秒就会让 `toEqual` 失败。这里用
+  // `vi.useFakeTimers({ toFake: ["Date"] })` 只接管 `Date`（不接管 setTimeout 等），
+  // 使「条目时间」与「落盘 created」取到同一时刻、必然相等。
+  // 每个用例在 `f.close()` 里配合 `vi.useRealTimers()` 恢复。
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const frozenNow = Date.now();
+  const history = new MessageHistoryImpl(() => frozenNow);
   history.init("system fixture");
   const runtime = {
     sessionId,
@@ -153,13 +172,19 @@ async function fixture() {
       store.close();
       store = await createSqliteSessionStore({ dbPath });
       const messages = await store.messages({ sessionID: sessionId });
-      const cold = new MessageHistoryImpl();
+      // 同 live 侧：冷恢复的 MessageHistory 也注入时钟（与 methods/resume.ts:154 一致）。
+      // 已由 hydrator 的 `timed()` 写好的 time 不会被 push 覆盖，这里的时钟只影响
+      // 后续新增的无时间条目。
+      const cold = new MessageHistoryImpl(() => Date.now());
       cold.init("system fixture");
       await hydrateMessageHistoryFromSession({ history: cold, messages, artifactStore });
       return { history: cold, messages };
     },
     async close() {
       store.close();
+      // 与 fixture() 开头 `vi.useFakeTimers({ toFake: ["Date"] })` 成对：
+      // 用例结束时恢复真实时钟，避免污染同文件其他用例（尤其 PDF 分页那组）。
+      vi.useRealTimers();
       await rm(root, { recursive: true, force: true });
     },
   };
