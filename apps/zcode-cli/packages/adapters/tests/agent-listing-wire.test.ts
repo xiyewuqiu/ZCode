@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { describe, expect, it, vi } from "vitest";
 import { createModelId, createModelProviderId } from "@zcode/contracts";
 import {
+  applyExternalModelCapability,
   createRegistryModelConfig,
   createRegistryProviderConfig,
   parseModelConfig,
@@ -23,6 +24,28 @@ const EXPECTED_LISTING = [
 ].join("\n");
 const MODEL_ID = "claude-fable-5-1";
 const BASE_URL = "https://api.anthropic.com/v1";
+/**
+ * 修复原因（2026-12-21）：`e990dda2` 把模型能力事实（reasoningLevel.values 等）从
+ * `config/provider/zcode-builtin.json` 移到 models.dev，本地 `modelRules` 只剩通配兜底
+ * `.*`（reasoningLevel.values=["disabled","enabled"]）。本用例构造 model 时传
+ * `reasoningLevel: "low"`，在只解析内置规则的情况下被判成「不支持」，4 条 MCS 组合全部
+ * 报 `reasoningLevel is not supported by the model`。
+ *
+ * 生产路径不是只解析内置规则：Resolver 会在内置规则与个人规则之间叠加外部能力
+ * （packages/provider/src/resolver.ts:311-321、facades.ts:283-292）。这里显式复刻那一步：
+ * 给 claude-fable-5-1 提供与 models.dev 一致的能力事实（抓取自 api.json：
+ * reasoning_options effort values=[low,medium,high,xhigh,max]、image/PDF 输入、
+ * structured_output=true），从而保持本用例原意（验 MCS + listing 投影），
+ * 而不是把 `reasoningLevel` 降级成通配兜底里恰好合法的 "enabled"。
+ */
+const CLAUDE_FABLE_5_1_CAPABILITY = {
+  reasoningLevels: ["low", "medium", "high", "xhigh", "max"],
+  supportsImage: true,
+  supportsPdf: true,
+  supportsJsonSchemaOutput: true,
+  supportsToolCall: true,
+  supportsVideo: false,
+} as const;
 
 describe("agent listing final Anthropic wire", () => {
   it.each([
@@ -37,12 +60,18 @@ describe("agent listing final Anthropic wire", () => {
         "utf8",
       ),
     );
-    let config = parseZCodeBuiltinModelConfigRules(release.config.modelConfigRules).resolve({
-      providerId: "fixture",
-      baseUrl: BASE_URL,
-      modelId: MODEL_ID,
-      apiType: "anthropic-messages",
-    });
+    // 修复原因（2026-12-21）：复刻 Resolver 的「内置规则 → 外部能力」叠加
+    // （packages/provider/src/resolver.ts:311-321），否则 reasoningLevel "low" 会落到
+    // 通配兜底的 ["disabled","enabled"] 上被判不支持。见文件头 CLAUDE_FABLE_5_1_CAPABILITY。
+    let config = applyExternalModelCapability(
+      parseZCodeBuiltinModelConfigRules(release.config.modelConfigRules).resolve({
+        providerId: "fixture",
+        baseUrl: BASE_URL,
+        modelId: MODEL_ID,
+        apiType: "anthropic-messages",
+      }),
+      CLAUDE_FABLE_5_1_CAPABILITY,
+    );
     if (!mcs)
       config = config.overlay(
         parseModelConfig({ properties: { supportsMidConversationSystem: false } }),

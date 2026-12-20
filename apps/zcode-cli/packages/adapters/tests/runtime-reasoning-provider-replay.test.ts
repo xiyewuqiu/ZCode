@@ -23,6 +23,7 @@ import {
   parseModelConfig,
   parseProviderConfig,
 } from "@zcode/provider";
+import { BUILTIN_MODEL_PROVIDER_IDS } from "@zcode/shared";
 import { createSqliteSessionStore } from "../src/storage/session-store/sqlite-session-store.js";
 import { AiSdkModelAdapter } from "../src/model/runner.js";
 import { orderGeneratedContent } from "../src/model/runner-normalization.js";
@@ -40,9 +41,30 @@ const HISTORICAL_CONTENT = [
   { type: "text", text: "Inspecting report" },
   { type: "tool_use", id: "old-read", name: "Read", input: { file_path: "report.txt" } },
 ];
+// 修复原因（2026-12-21）：cases 原为 provider-a / provider-b 两个任意 id。
+// 本用例要回归的是「同一服务的不同 Provider 身份之间，签名/密文推理原样回放」，
+// 而跨服务的签名推理必须删除（reasoning-history-normalization.ts:207 removeCrossModelReasoning，
+// 兼容组见同文件 REASONING_PROVIDER_GROUPS）。
+// provider-a/provider-b 不在任何兼容组里，断言「内容原样保留」与既定语义冲突，跑必红。
+// 9739f007 删除 legacy local-setting 迁移时把原 zai/bigmodel 身份机械替换成了这两个假 id，
+// 因此按原意图恢复成同一服务的 individual ↔ team 身份（不引入已停用的 builtin: 旧身份）。
 const cases = [
-  ["provider-a", "provider-b"],
-  ["provider-b", "provider-a"],
+  [
+    BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+    BUILTIN_MODEL_PROVIDER_IDS.zaiTeamCodingPlan,
+  ],
+  [
+    BUILTIN_MODEL_PROVIDER_IDS.zaiTeamCodingPlan,
+    BUILTIN_MODEL_PROVIDER_IDS.zaiIndividualCodingPlan,
+  ],
+  [
+    BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+    BUILTIN_MODEL_PROVIDER_IDS.bigmodelTeamCodingPlan,
+  ],
+  [
+    BUILTIN_MODEL_PROVIDER_IDS.bigmodelTeamCodingPlan,
+    BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
+  ],
 ] as const;
 
 describe.each(["off", "on"] as const)(

@@ -153,8 +153,13 @@ describe("model tool input normalization", () => {
   });
 
   it("marks unparseable JSON on an empty object that serializes as {}", () => {
-    // 缺少结尾的 `}`，JSON.parse 失败；第 200 个码元（下标 199）是高位代理。
-    const raw = `{"content":"${"x".repeat(187)}\u{1F600}"`;
+    // 修复原因（2026-12-21）：be97ab44「feat(adapters): harden generic tool-call streaming and
+    // JSON repair」新增有界修复（tool-arguments-json.ts:80-91）：结尾是完整值、只缺闭合括号时
+    // 会被补全成合法 JSON。原夹具 `{"content":"…😀"` 正好命中该规则，现在是可修复输入，
+    // 不再是「unparseable」。本用例要回归的是「解析失败时返回带 symbol 标记的 {}，
+    // 且 preview 在第 200 个码元处不切断代理对」，所以改用真正不可修复的输入：
+    // 字符串在低位代理后仍未闭合（结尾没有 `"`），属于不可安全补全的截断。
+    const raw = `{"content":"${"x".repeat(187)}\u{1F600}`;
     const input = normalizeModelToolInput(raw, { source: "streamText", toolName: "Write" });
 
     // 只有 symbol 键：provider 历史、持久化与 model-io 序列化后仍是 {}。

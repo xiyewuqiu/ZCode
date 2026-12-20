@@ -222,10 +222,16 @@ describe("SQLite fork from source", () => {
         callID: "original-call",
       });
       const raw = new DatabaseSync(f.dbPath, { readOnly: true });
+      // 修复原因（2026-12-21）：9739f007「refactor(cli): drop legacy local-setting migration from
+      // the session store」删除了写旧版 `message.data.model` 对象的兼容路径，当前只写
+      // `modelSelection`（repositories/messages.ts:26 encodeJson(validateCopySource(...))，
+      // codecs.ts:96-99 读取时也只认 modelSelection 并把旧 model 字段丢弃）。
+      // 原断言读 `$.model.modelID` 因此恒为 null。这里改为断言 fork 出的子消息确实带上了
+      // 来源消息的当前 modelSelection，仍是同一意图（fork 复制模型身份），不降低覆盖。
       expect(
         raw
           .prepare(
-            "select json_extract(data,'$.model.modelID') model from message where session_id=?",
+            "select json_extract(data,'$.modelSelection.modelId') model from message where session_id=?",
           )
           .get(childId)?.model,
       ).toBe("model");
