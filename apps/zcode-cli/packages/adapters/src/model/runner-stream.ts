@@ -186,7 +186,15 @@ export async function* runStreamText(input: {
       },
       attempt,
     );
-    const toolCallAssembler = new StreamingToolCallAssembler({ logger: input.logger });
+    // 修复原因（2026-12-21）：compact 请求的重试边界由首个 provider 事件决定，内联 think 过滤器
+    // 会扣住 `text_start`、丢弃空块 `text_end`，让边界判定看不到这些 provider 事件，compact SSE
+    // 失败后因此被错误重放（runner.test.ts「stops compact SSE retry after the first provider
+    // 'text start' event」「ends compact SSE retry after a completed empty 'text' block」，
+    // 日志 run 50679512422）。compact 没有用户可见正文，也不需要内联思考拆分，显式关闭。
+    const toolCallAssembler = new StreamingToolCallAssembler({
+      logger: input.logger,
+      splitInlineReasoning: input.request.preserveProviderStreamBoundaries !== true,
+    });
     let streamIterator: AsyncIterator<TextStreamPart<ToolSet>> | undefined;
     let streamReachedNaturalEnd = false;
     let attemptFailed = false;
@@ -1198,18 +1206,28 @@ async function handleStreamChunk(input: {
     return streamChunkResult();
   }
 
+  // 修复原因（2026-12-21）：非空 text_delta 的重试边界必须看 provider 原始事件，不能看 assembler 输出。
+  // 内联 think 过滤器会把开头的空白正文（如 text_delta " "）暂扣到判定完成（inline-reasoning.ts
+  // 的 mode="pending"），于是 assembler 返回空数组，边界判定误以为「还没有可见输出」，
+  // ECONNRESET 后错误地重放一次（runner-empty-delta-retry.test.ts
+  // 「leaves failures after nonempty text to core recovery」）。stream-error-retry.md 规定
+  // 「非空 text_delta / reasoning_delta 是用户可见输出，必须越过 adapter 重试边界」。
+  // 非空 reasoning_delta 本来就由 isRetrySafePreludeStreamEvent 判定越界，这里只补 text_delta。
+  const visibleTextDelta = event.type === "text_delta" && event.text.length > 0;
   return applyStreamEventsToRetryBoundary({
     emittedRetryBoundaryEvent: input.emittedRetryBoundaryEvent,
     events: input.toolCallAssembler.handle(event),
     pendingRetrySafeEvents: input.pendingRetrySafeEvents,
     providerEventObserved,
     preserveProviderStreamBoundaries: input.input.request.preserveProviderStreamBoundaries,
+    forceBoundaryEvent: visibleTextDelta,
   });
 }
 
 function applyStreamEventsToRetryBoundary(input: {
   emittedRetryBoundaryEvent: boolean;
   events: ModelStreamEvent[];
+  forceBoundaryEvent?: boolean;
   pendingRetrySafeEvents: ModelStreamEvent[];
   providerEventObserved?: boolean;
   preserveProviderStreamBoundaries?: boolean;
@@ -1219,6 +1237,12 @@ function applyStreamEventsToRetryBoundary(input: {
   const visibleEvents: ModelStreamEvent[] = [];
 
   if (input.providerEventObserved && !emittedRetryBoundaryEvent) {
+    visibleEvents.push(...input.pendingRetrySafeEvents.splice(0));
+    emittedRetryBoundaryEvent = true;
+  }
+
+  // provider 已越过重试边界但 assembler 还暂扣着事件：先把前奏放出去，保持可见顺序。
+  if (input.forceBoundaryEvent === true && !emittedRetryBoundaryEvent) {
     visibleEvents.push(...input.pendingRetrySafeEvents.splice(0));
     emittedRetryBoundaryEvent = true;
   }

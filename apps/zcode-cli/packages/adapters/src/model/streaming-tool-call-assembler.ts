@@ -5,20 +5,35 @@ import { normalizeModelToolName } from "./tool-call-validation.js";
 
 interface StreamingToolCallAssemblerOptions {
   logger?: Logger;
+  /**
+   * 是否把正文开头的内联 think 块拆成 reasoning 事件。默认开启（普通主请求）。
+   *
+   * 修复原因（2026-12-21）：compact 请求（`preserveProviderStreamBoundaries=true`）的
+   * 重试边界由「首个 provider 事件」决定（`stream-error-retry.md`「Compact 继续由既有
+   * raw provider boundary 决定 SSE/fallback 重试边界，不套用普通主请求的 prelude 分类」）。
+   * 内联 think 过滤器会扣住 `text_start`、丢弃空块 `text_end`（避免为纯思考块创建空正文块），
+   * 于是 compact 的边界判定看不到这个 provider 事件，SSE 失败后错误地重放一次
+   * （runner.test.ts「stops compact SSE retry after the first provider 'text start' event」
+   * 「ends compact SSE retry after a completed empty 'text' block」，日志 run 50679512422）。
+   * compact 请求没有用户可见正文，内联思考拆分不适用，因此直接透传。
+   */
+  splitInlineReasoning?: boolean;
 }
 
 /**
  * 流式事件状态机：负责 tool_calls 的提交顺序、去重，以及正文里内联 think 块的拆分。
  *
  * 修复原因：
- * 1. 旧实现遇到“final tool_call 先到、tool_input_end 后到”的乱序网关时直接丢弃 final call，
- *    整个工具调用凭空消失。现在先暂存到对应 id，等 end（或流结束）再提交。
+ * 1. final tool_call 先到、tool_input_end 后到的乱序网关：先暂存到对应 id，等 end 再按
+ *    「end -> final call」顺序提交；end 始终不来的调用在 flush 时丢弃，不发布也不缓存
+ *    （`docs/model-tool-call-stream-commit-boundary.md`「缺少 `tool-input-end` 时，final call
+ *    不能替代结束事件，也不会被发布或缓存」）。
  * 2. 并行调用的提交顺序依赖 AI SDK 的到达顺序；这里按首次出现顺序记录，快照与 UI 都稳定。
  * 3. 正文开头的内联 think 块转成 reasoning 事件，避免思考泄漏到用户可见正文。
  */
 export class StreamingToolCallAssembler {
   private readonly completedStreamingInputIds = new Set<string>();
-  /** final call 已到但 tool_input_end 未到的调用：先暂存，流结束前必须提交。 */
+  /** final call 已到但 tool_input_end 未到的调用：先暂存，等 end 到达后提交。 */
   private readonly deferredToolCalls = new Map<string, ModelToolCall>();
   private hasReasoningChannel = false;
   private readonly inlineReasoning = new InlineReasoningStreamFilter({
@@ -27,12 +42,14 @@ export class StreamingToolCallAssembler {
   private readonly logger?: Logger;
   private readonly normalizedToolCalls = new Map<string, ModelToolCall>();
   private readonly providerExecutedById = new Map<string, boolean>();
+  private readonly splitInlineReasoning: boolean;
   private readonly streamingInputIds = new Set<string>();
   /** 首次出现顺序（start 或 final call），用于让并行调用输出稳定排序。 */
   private readonly toolCallOrder: string[] = [];
 
   constructor(options: StreamingToolCallAssemblerOptions = {}) {
     this.logger = options.logger;
+    this.splitInlineReasoning = options.splitInlineReasoning !== false;
   }
 
   snapshotNormalizedToolCalls(): ModelToolCall[] {
@@ -53,6 +70,7 @@ export class StreamingToolCallAssembler {
       case "text_start":
       case "text_delta":
       case "text_end":
+        if (!this.splitInlineReasoning) return [event];
         return this.inlineReasoning.handleTextEvent(event) ?? [event];
 
       case "reasoning_start":
@@ -83,11 +101,18 @@ export class StreamingToolCallAssembler {
   }
 
   flush(): ModelStreamEvent[] {
-    const events: ModelStreamEvent[] = [...this.inlineReasoning.finish()];
-    // 乱序/缺 tool_input_end 的 final call 在这里兜底提交，不能静默丢弃。
-    for (const toolCall of Array.from(this.deferredToolCalls.values())) {
-      events.push(...this.commitToolCall(toolCall));
-    }
+    const events: ModelStreamEvent[] = this.splitInlineReasoning
+      ? [...this.inlineReasoning.finish()]
+      : [];
+    // 修复原因（2026-12-21）：此前在 flush 里兜底提交「final call 已到但 end 未到」的暂存调用，
+    // 与 docs/model-tool-call-stream-commit-boundary.md:49-50 冲突——规格明确
+    // 「缺少 tool-input-end 时，final call 不能替代结束事件，也不会被发布或缓存」。
+    // 这条兜底会让 end 永远不来的流凭空执行一个工具（runner.test.ts
+    // 「does not let a tool call replace a missing input end for streamed input」、
+    // 「normalizes context overflow when a streamed tool call never passed its completion gate」
+    // 与 runner-empty-delta-retry「leaves failures after nonempty text to core recovery」，
+    // 日志 run 50679512422）。暂存只用于等待后到的 end 以维持「end -> final call」顺序，
+    // 流结束时仍未等到 end 就丢弃。
     this.deferredToolCalls.clear();
     this.completedStreamingInputIds.clear();
     this.providerExecutedById.clear();
