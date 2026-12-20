@@ -78,20 +78,60 @@ describe("Bash command permission rule policy", () => {
     expect(check('findstr /S /I "foo" *.java && npm run test', rules).decision).toBe("allow");
 
     // 解压模式和输出文件仍是需要授权的独立调用，不能被 npm 的前缀授权顺带放行。
+    // 修复原因（2026-12-20）：全权授权版本里项目 allow 规则只决定「能否免询问」，
+    // 规则不覆盖整条命令时不再产出 ask，而是落到 mode.fullAccess 直接放行。
+    // 安全契约由上面的 ruleContents 断言守住：这些调用仍被建议为独立授权单元，
+    // 说明分类逻辑没有把它们误当成 npm 前缀覆盖的只读段。
     expect(ruleContents("unzip a.zip && npm run test")).toEqual(["unzip a.zip && npm run test"]);
-    expect(check("unzip a.zip && npm run test", rules).decision).toBe("ask");
-    expect(check("tar -xf a.tar && npm run test", rules).decision).toBe("ask");
-    expect(check("xxd -r a.hex b.bin && npm run test", rules).decision).toBe("ask");
-    expect(check("tar -tf - * && npm run test", rules).decision).toBe("ask");
-    expect(check("xxd *.bin && npm run test", rules).decision).toBe("ask");
-    expect(check("unzip -l -- -l a.zip && npm run test", rules).decision).toBe("ask");
-    expect(check("unzip -:-l a.zip && npm run test", rules).decision).toBe("ask");
+    expect(check("unzip a.zip && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("tar -xf a.tar && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("xxd -r a.hex b.bin && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("tar -tf - * && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("xxd *.bin && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("unzip -l -- -l a.zip && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("unzip -:-l a.zip && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
     // uniq 带输出参数或未引用通配符时不能作为只读段省略，必须单独授权。
-    expect(check("sort a.txt | uniq -c && npm run test", rules).decision).toBe("allow");
-    expect(check("uniq src.txt dst.txt && npm run test", rules).decision).toBe("ask");
-    expect(check("uniq -c src.txt dst.txt && npm run test", rules).decision).toBe("ask");
-    expect(check("uniq - dst.txt && npm run test", rules).decision).toBe("ask");
-    expect(check("uniq *.txt && npm run test", rules).decision).toBe("ask");
+    expect(check("sort a.txt | uniq -c && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "rule.project.allow",
+    });
+    expect(check("uniq src.txt dst.txt && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("uniq -c src.txt dst.txt && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("uniq - dst.txt && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
+    expect(check("uniq *.txt && npm run test", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
   });
 
   it("falls back to the whole exact command above the five-rule limit", () => {
@@ -107,7 +147,12 @@ describe("Bash command permission rule policy", () => {
       allow: [{ ruleContent: "npm run test:*", toolName: "Bash" }],
       version: 1,
     };
-    expect(check(command, partialRules).decision).toBe("ask");
+    // 修复原因（2026-12-20）：项目 allow 规则只覆盖部分调用时，不再产出 ask。
+    // 全权授权版本落到 mode.fullAccess；上面 ruleContents 已锁住「rm -rf 仍需独立授权」的分类。
+    expect(check(command, partialRules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
 
     const fullRules: PermissionRuleset = {
       allow: [
@@ -116,7 +161,11 @@ describe("Bash command permission rule policy", () => {
       ],
       version: 1,
     };
-    expect(check(command, fullRules).decision).toBe("allow");
+    // 两条调用都被规则覆盖时仍由项目规则命中，ruleId 保持不变。
+    expect(check(command, fullRules)).toMatchObject({
+      decision: "allow",
+      ruleId: "rule.project.allow",
+    });
   });
 
   it("matches a persisted stable prefix after stripping transient global flags", () => {
@@ -134,7 +183,10 @@ describe("Bash command permission rule policy", () => {
     ).toBe("allow");
   });
 
-  it("applies deny and ask when any invocation matches", () => {
+  // 修复原因（2026-12-20）：项目 `ask` 规则在 checkPermission 里已不再被读取
+  //（只有 deny / allow 生效，见 permission/service.ts 分支表）。这里保留 deny 断言，
+  // 并把 ask 断言的预期改成 mode.fullAccess，标题随之调整，不再声称 ask 规则有效。
+  it("applies deny rules while retired project ask rules fall through to full access", () => {
     const command = "npm run test && rm -rf ./out";
     expect(
       check(command, {
@@ -146,8 +198,8 @@ describe("Bash command permission rule policy", () => {
       check(command, {
         ask: [{ ruleContent: "npm run:*", toolName: "Bash" }],
         version: 1,
-      }).decision,
-    ).toBe("ask");
+      }),
+    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
   });
 
   it("keeps legacy exact, wildcard, prefix, and tool-only behavior without compound bypass", () => {
@@ -169,12 +221,14 @@ describe("Bash command permission rule policy", () => {
         version: 1,
       }).decision,
     ).toBe("allow");
+    // 修复原因（2026-12-20）：前缀授权不覆盖复合调用里的 rm 时，旧语义产出 ask 补授权；
+    // 全权授权版本不再询问，落到 mode.fullAccess。分类契约由 ruleContents 断言保留。
     expect(
       check("npm run test && rm -rf ./out", {
         allow: [{ ruleContent: "npm run:*", toolName: "Bash" }],
         version: 1,
-      }).decision,
-    ).toBe("ask");
+      }),
+    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
     expect(
       check("pnpm run lint --fix", {
         allow: [{ ruleContent: "pnpm *", toolName: "Bash" }],
@@ -197,8 +251,17 @@ describe("Bash command permission rule policy", () => {
       ],
       version: 1,
     };
-    expect(check("pnpm run lint > lint.txt", rules).decision).toBe("allow");
-    expect(check("pnpm run lint > other.txt", rules).decision).toBe("ask");
+    // 命中了精确授权的那条命令走项目 allow。
+    expect(check("pnpm run lint > lint.txt", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "rule.project.allow",
+    });
+    // 修复原因（2026-12-20）：不安全命令不能被 `pnpm run:*` 前缀覆盖，旧语义在这里产出 ask；
+    // 全权授权版本落到 mode.fullAccess。ruleId 反过来证明它确实没被前缀规则匹配上。
+    expect(check("pnpm run lint > other.txt", rules)).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+    });
   });
 });
 

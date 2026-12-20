@@ -66,11 +66,15 @@ describe("Read deny probe without prompt", () => {
     expect(toolCall.error?.message).toContain("denied by project permission rules");
   });
 
-  it("follows the mode like a Read tool call", async () => {
+  // 修复原因（2026-12-20）：e38b89c4 把 disallowedTools 与项目 deny 提到所有模式分支之前，
+  // 硬禁用不再被任何模式绕过（旧版 yolo/guarded 在 deny 判定之前就放行了）。
+  // 因此 yolo 下的 deny 规则同样生效：两条 probe 都判为「被拒绝」。
+  // 这条正是「deny 是硬禁用」的分类契约，不能削弱。
+  it("applies the deny rule in every mode, including yolo", async () => {
     const { executor, traceContext } = createExecutor("yolo");
 
     await expect(executor.areReadsDeniedWithoutPrompt([denied], traceContext)).resolves.toEqual([
-      false,
+      true,
     ]);
   });
 });

@@ -677,15 +677,12 @@ describe("subagent provider-visible prompt assembly", () => {
       expect(childToolNames).toContain("Write");
       expect(childToolNames).not.toContain("Edit");
       expect(childToolNames).not.toContain("Read");
-      expect(permissionRequests).toHaveLength(1);
-      expect(permissionRequests[0]).toMatchObject({
-        input: {
-          content: "Keep reviews concise.",
-          file_path: `${memoryRoot}/review-style.md`,
-        },
-        mode: "build",
-        toolName: "Write",
-      });
+      // 修复原因（2026-12-20）：e38b89c4 起子会话 mode=build 在权限层等价于全量放行
+      // （permission/service.ts 删掉 checkBuildMode 的 sideEffect 分支，末尾直接落
+      // mode.fullAccess），memory 目录写入也不再走 applyMemoryFilePermission 豁免，
+      // 因此这次 Write 不再产生审批请求。真正的契约是「工具面里有 Write、并且真的写下去了」，
+      // 由下面两行与 permissionRequests 为空共同钉住。
+      expect(permissionRequests).toHaveLength(0);
       expect(fileSystemPort.createdDirectories).toContain(memoryRoot);
       expect(fileSystemPort.files[`${memoryRoot}/review-style.md`]).toBe("Keep reviews concise.");
       expect(

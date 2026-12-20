@@ -428,7 +428,15 @@ export const createWorkflowToolEntry: ToolEntry = {
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
     // workflow 是一整块执行 + 模型调用，属于编排面：在 child 里没有确认窗口，因此不注册
-    // （见 runtime/helpers/tool-allowlist.ts）；在主会话里按本会话的全量授权直接执行。
+    // （见 runtime/helpers/tool-allowlist.ts）；在主会话里走确认窗。
+    //
+    // 修复原因（2026-12-20）：e38b89c4 把这里改成 `alwaysAsk: false`，但字段类型是
+    // `alwaysAsk?: true`（contracts/src/tools/contract.ts），`false` 不合法；随后 7383d567
+    // 为了消掉类型错误把整行删掉。两种写法都让 PermissionService.checkPermission 的
+    // alwaysAsk 分支永远进不去——prepareApproval 不被调用，causality graph 预览、窗内调参、
+    // 会话免确认同时失效（create-workflow-permission 的 27 条用例由此变红）。
+    // 恢复声明本身：这条确认窗是「配置确认 + 预览」，不是「问用户要不要授权」，全权授权不覆盖它。
+    alwaysAsk: true,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

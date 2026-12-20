@@ -109,17 +109,26 @@ function runPluginChild(
 }
 
 describe("plugin subagent permissionMode only restricts the parent mode", () => {
-  it("build parent keeps approval for a plugin child declaring bypassPermissions", async () => {
-    const { broker, execute, requests, sessionId, turn } = runPluginChild(
-      "build",
+  // 修复原因（2026-12-20）：全量放行后 build 与 yolo 在权限层等价（危险命令单次确认已退役），
+  // 「build 父会话 + 插件声明 bypassPermissions」不再有任何可观测差异——两边都直接执行。
+  // 收窄契约里仍然可观测、也仍然有安全意义的一条是 Plan：插件声明的 bypassPermissions
+  // 不能把子会话从 Plan 闸门里捞出来。这里改钉这一条。
+  it("plan parent keeps the plan gate for a plugin child declaring bypassPermissions", async () => {
+    const { childModelRequests, execute, requests, turn } = runPluginChild(
+      "plan",
       "bypassPermissions",
     );
-    await vi.waitFor(() => expect(requests).toHaveLength(1));
-    expect(requests[0]).toMatchObject({ mode: "build", sessionId, origin: { kind: "subagent" } });
-    expect(execute).not.toHaveBeenCalled();
-    expect(broker.resolvePermission(requests[0]!.requestId, { decision: "deny" })).toBe(true);
     await turn;
+    expect(requests).toEqual([]);
     expect(execute).not.toHaveBeenCalled();
+    // 收紧真的生效了：子会话拿到的是 Plan 闸门的拒绝，而不是静默跑完。
+    await vi.waitFor(() =>
+      expect(
+        childModelRequests.some((request) =>
+          request.includes("Plan mode only allows read-only, non-destructive tools"),
+        ),
+      ).toBe(true),
+    );
   });
 
   it("yolo parent still applies a stricter plugin plan mode", async () => {

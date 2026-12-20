@@ -635,6 +635,10 @@ describe("CreateWorkflow Refine feedback", () => {
   });
 
   // 升级按 toolName 键入：其他工具的 deny 即便伪造该 source 也不得变成用户消息。
+  //
+  // 修复原因（2026-12-20）：对照组工具原本靠 build 的通用副作用询问进入 deny 分支；全量放行后
+  // 它直接 allow，handler 返回成功，这条对照就失去了「另一个工具被 deny」的前提。
+  // 让它走仍然存在的交互 ask 通道（requiresUserInteraction），对照条件与工具类型无关。
   it("非 CreateWorkflow 工具带该 source 的 deny 不被升级", async () => {
     const sessionId = createSessionId("refine-other-tool");
     const turnId = createTurnId("refine-other-tool");
@@ -642,12 +646,14 @@ describe("CreateWorkflow Refine feedback", () => {
     const registry = createToolRegistry();
     registry.register({
       capability: "Write a marker file",
+      requiresUserInteraction: true,
       metadata: {
         name: "ControlWrite",
         description: "Ask-gated control tool for refine-source regression",
         readOnly: false,
         destructive: false,
         concurrentSafe: true,
+        requiresUserInteraction: true,
         timeoutMs: 1_000,
         maxOutputBytes: 1_000,
         sideEffectScope: "workspace",

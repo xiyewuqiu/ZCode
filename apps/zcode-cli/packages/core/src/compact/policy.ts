@@ -89,7 +89,17 @@ export function getAutoCompactOutputReserveTokens(config: AutoCompactPolicyConfi
 export function getAutoCompactThreshold(config: AutoCompactPolicyConfig = {}): number {
   const effectiveContextWindow = getEffectiveContextWindowSize(config);
   const buffer = positiveInt(config.bufferTokens) ?? AUTOCOMPACT_BUFFER_TOKENS;
-  return Math.max(0, effectiveContextWindow - buffer);
+  const baseThreshold = Math.max(0, effectiveContextWindow - buffer);
+  // 修复原因（2026-12-20）：`thresholdPercentOverride` 此前只有类型声明与一处测试，
+  // 判定里直接用硬编码的 DEFAULT_AUTOCOMPACT_THRESHOLD_PERCENT（100），配置永远不生效。
+  // 这里把它真正接进阈值计算：百分比按 effectiveContextWindow 折算，再与 buffer 取较小值，
+  // 保证「百分比阈值」与「预留 buffer」两种保护同时成立，任一更早触发就先压缩。
+  const percentOverride = positiveInt(config.thresholdPercentOverride);
+  if (percentOverride === undefined || percentOverride <= 0 || percentOverride >= 100) {
+    return baseThreshold;
+  }
+  const percentThreshold = Math.floor((effectiveContextWindow * percentOverride) / 100);
+  return Math.max(0, Math.min(baseThreshold, percentThreshold));
 }
 
 export function shouldAutoCompact(input: {
@@ -99,15 +109,30 @@ export function shouldAutoCompact(input: {
   tokenOverride?: AutoCompactTokenOverride;
   /** 调用方按存储的条目判断历史是否够压缩；不传时按 messages 判断。 */
   hasEnoughHistory?: boolean;
+  /**
+   * 工具定义占用的 token。
+   * 修复原因（2026-12-20）：真实请求带 tools（turn-loop 的 prepareRuntimeProviderRequest），
+   * 而这里原来只估 messages，导致「本地以为还有余量、provider 直接 400/413」。
+   * 有 provider usage 时调用方传 0（usage 已含工具面），只在本地估算路径上生效。
+   */
+  toolsTokenCount?: number;
 }): AutoCompactDecision {
   const config = input.config ?? {};
   const contextWindow = positiveInt(config.contextWindow) ?? DEFAULT_COMPACT_CONTEXT_WINDOW;
   const effectiveContextWindow = getEffectiveContextWindowSize(config);
   const outputReserveTokens = Math.min(getAutoCompactOutputReserveTokens(config), contextWindow);
   const threshold = getAutoCompactThreshold(config);
-  const thresholdPercent = DEFAULT_AUTOCOMPACT_THRESHOLD_PERCENT;
+  // 修复原因（2026-12-20）：这里原来恒等于硬编码的 100，即使 thresholdPercentOverride
+  // 生效了，日志/遥测里报的百分比仍是假的。现在回显真正参与计算的那个值。
+  const overridePercent = positiveInt(config.thresholdPercentOverride);
+  const thresholdPercent =
+    overridePercent !== undefined && overridePercent > 0 && overridePercent < 100
+      ? overridePercent
+      : DEFAULT_AUTOCOMPACT_THRESHOLD_PERCENT;
   const estimatedTokenCount = estimateMessageTokens(input.messages);
-  const tokenCount = input.tokenOverride?.tokenCount ?? estimatedTokenCount;
+  const tokenCount =
+    input.tokenOverride?.tokenCount ??
+    estimatedTokenCount + Math.max(0, Math.floor(input.toolsTokenCount ?? 0));
   const tokenSource = input.tokenOverride?.source ?? "estimate";
   const common = {
     contextWindow,

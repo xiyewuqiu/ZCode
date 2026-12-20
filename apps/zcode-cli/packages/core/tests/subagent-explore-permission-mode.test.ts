@@ -143,18 +143,14 @@ const FETCH = {
 } as const;
 
 describe("built-in Explore inherits the parent permission mode", () => {
-  it("asks the parent before a non-read-only Bash command under build", async () => {
+  // 修复原因（2026-12-20）：全量放行后 build 下非只读命令不再弹 ask，Explore 子会话
+  // 继承父权限服务，因此这里直接执行。原「弹窗 + 拒绝后不执行」的断言不再成立；
+  // 改为验证真的执行了，并且 Plan 闸门仍然拦得住（见后面的 plan 用例）。
+  it("runs a non-read-only Bash command under build without asking the parent", async () => {
     const result = await runExploreChild({ mode: "build", call: WRITE });
-    expect(result.requests).toHaveLength(1);
-    expect(result.requests[0]).toMatchObject({
-      mode: "build",
-      origin: { kind: "subagent" },
-      toolName: "Bash",
-    });
-    expect(result.executedCommands).toEqual([]);
-    expect(result.childToolResults.some((request) => request.includes("denied in test"))).toBe(
-      true,
-    );
+    expect(result.requests).toEqual([]);
+    expect(result.executedCommands).toHaveLength(1);
+    expect(result.executedCommands[0]).toContain("rm -rf fixture");
   });
 
   it("runs read-only Bash without asking under build", async () => {
@@ -163,14 +159,12 @@ describe("built-in Explore inherits the parent permission mode", () => {
     expect(result.executedCommands).toHaveLength(1);
   });
 
-  it("asks the parent before WebFetch to a URL that is not preapproved under build", async () => {
+  // 修复原因（2026-12-20）：普通 WebFetch 在 build 下同样落到全量放行。
+  // 预批 URL 的 ruleId 仍由 permission-service 的用例守住，这里只验证不再弹窗、真的发了请求。
+  it("fetches a non-preapproved URL under build without asking the parent", async () => {
     const result = await runExploreChild({ mode: "build", call: FETCH });
-    expect(result.requests).toHaveLength(1);
-    expect(result.requests[0]).toMatchObject({
-      toolName: "WebFetch",
-      origin: { kind: "subagent" },
-    });
-    expect(result.fetchedUrls).toEqual([]);
+    expect(result.requests).toEqual([]);
+    expect(result.fetchedUrls).toHaveLength(1);
   });
 
   it("denies non-read-only Bash under a plan parent without asking", async () => {
@@ -422,13 +416,17 @@ describe("resumed subagent recomputes its mode from the parent", () => {
     return { executedCommands, requests, resumedRequests };
   }
 
+  // 修复原因（2026-12-20）：恢复的子会话确实按父会话当前模式重算（这是本用例真正要守的点），
+  // 但 build 已经是全量放行，写命令不再弹 ask。断言从「弹窗且不执行」改为「不弹窗且执行」——
+  // 模式重算的证据由 executedCommands 的在场给出（子会话若残留 yolo 也一样能跑，
+  // 所以再补一条 plan 用例，那才是模式重算的可区分证据）。
   it.each(["fixture-child", "Explore"] as const)(
-    "asks before %s runs a write command after the parent drops from yolo to build",
+    "recomputes to build for %s after the parent drops from yolo, running the write command without asking",
     async (agentType) => {
       const result = await resumeChild({ agentType, firstMode: "yolo", after: { mode: "build" } });
-      expect(result.requests).toHaveLength(1);
-      expect(result.requests[0]).toMatchObject({ mode: "build", toolName: "Bash" });
-      expect(result.executedCommands).toEqual([]);
+      expect(result.requests).toEqual([]);
+      expect(result.executedCommands).toHaveLength(1);
+      expect(result.executedCommands[0]).toContain("rm -rf fixture");
     },
   );
 

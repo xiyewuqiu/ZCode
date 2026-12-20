@@ -85,6 +85,13 @@ export interface PermissionDecisionResult {
    * allow 覆盖）靠这个结构化标记识别"不可抹掉的确认"，而不是去匹配 ruleId 字符串。
    */
   alwaysAsk?: boolean;
+  /**
+   * 该 ask 是「工具需要与操作者对话」（AskUserQuestion / ExitPlanMode），不是审批。
+   * 修复原因（2026-12-20）：PreToolUse hook 的 allow 会把 ask 提升成 allow，但这条 ask
+   * 是取用户输入的**唯一通道**——被抹掉后 AskUserQuestion 拿不到 answers 必然抛错。
+   * 与 alwaysAsk 同属"不可被 hook 抹掉"的一类，需要独立的结构化标记。
+   */
+  requiresUserInteraction?: boolean;
 }
 
 // -----------------------------------------------
@@ -140,16 +147,34 @@ export class PermissionService {
       );
     }
 
-    // 工具自报 alwaysAsk（workflow 的 Create/Amend/Save/Fill）在全量放行下不再询问；
-    // 这条分支保留下来只为带上会话 allow 与 run 归属两条既有放行理由。
+    // 修复原因（2026-12-20）：全量放行改造把这里一起落到了 allow，把「启动昂贵工作流前的
+    // 配置确认窗」误当成「问用户要不要授权」。二者语义不同：
+    //   - needsApproval：这个操作要不要用户点头 → 全权授权下确实不用；
+    //   - alwaysAsk：这个工具本身要一个确认窗来呈现预览、并让人在启动前调整模型/并发
+    //     （CreateWorkflow 的 causality graph、AmendWorkflow/SaveWorkflow/FillWorkflowHole 同理）。
+    // 落到 allow 之后，prepareApproval 与 applyInputAdjustments 再也走不到，causality graph
+    // 预览、窗内调参、会话免确认三件事同时失效（create-workflow-permission 的 27 条用例
+    // 就是这么红的）。这里恢复 ask：下面的会话 allow 与 run 归属两条放行理由照旧生效，
+    // 其余情况回到「开窗」，与 requiresUserInteraction 的修法同源。
     if (capability.alwaysAsk) {
       return this.checkAlwaysAsk(context, capability, rulePolicy);
     }
 
     if (capability.requiresUserInteraction) {
-      // AskUserQuestion / EnterPlanMode / ExitPlanMode 属于「工具自己要和操作者对话」，
-      // 不是「要找操作者批准工具本身」。全量放行下它们照常可用，不再二次确认。
-      return this.allow(context, capability, "mode.fullAccess", "Full access bypasses approval");
+      // 修复原因（2026-12-20）：全量放行改造时把这条改成 allow，混淆了两件事——
+      // `needsApproval` 是「执行这个工具要不要用户点头」，全权授权下确实不用；
+      // `requiresUserInteraction` 是「这个工具的存在意义就是跟用户对话」，它必须走
+      // broker 才能拿到用户输入。改成 allow 后 PermissionBroker 永不被调，
+      // AskUserQuestion 拿不到 answers，handler 必然抛
+      // "AskUserQuestion requires user answers before execution"——工具彻底不可用。
+      // ExitPlanMode 同理，Plan 审批通道一并断掉。这里恢复 ask：不是重新要审批，
+      // 而是保留交互通道（旧版 yolo 下也走这条，见 e38b89c4^:service.ts:127）。
+      return this.ask(
+        context,
+        capability,
+        "tool.userInteraction",
+        `Tool ${context.toolName} requires user interaction`,
+      );
     }
 
     // 独立 Plan 优先：操作者主动进入 Plan 时，只读约束是他们的意图，不是外部限制。
@@ -314,8 +339,15 @@ export class PermissionService {
 
   /**
    * 工具自报 alwaysAsk 时的判定。`checkPermission` 已判过 disallowedTools 与项目 deny，
-   * 这里只剩两条既有放行理由：会话 allow 规则（用户点过「本会话始终允许」的记录）
-   * 与 AmendWorkflow 的 run 归属判定。两者都保留，其余情况落到全量放行。
+   * 这里只剩三条出路：
+   *   1. 会话 allow 规则命中（用户点过「本会话始终允许」）→ allow；
+   *   2. AmendWorkflow / FillWorkflowHole 的 run 归属判定成立 → allow；
+   *   3. 其余 → ask（`mode.alwaysAsk`），把确认窗开出来。
+   *
+   * 注意第 3 条：这里**不是**「落到全量放行」。2026-12-20 曾一度改成 allow，导致
+   * prepareApproval / applyInputAdjustments 永远不被调用，causality graph 预览、
+   * 窗内调参、会话免确认三件事同时失效。alwaysAsk 是「配置确认 + 预览」，不是
+   * 「问用户要不要授权」，全权授权不覆盖它。
    */
   private checkAlwaysAsk(
     context: PermissionContext,
@@ -343,7 +375,15 @@ export class PermissionService {
         `Tool ${context.toolName} amends a run this session started`,
       );
     }
-    return this.allow(context, capability, "mode.fullAccess", "Full access bypasses approval");
+    // 恢复原因（2026-12-20）：前两条放行理由都不成立时，alwaysAsk 工具必须回到「开窗」，
+    // 而不是落到全量放行——否则 prepareApproval / applyInputAdjustments 永远不被调用，
+    // 预览与窗内调参整体失效。ruleId 沿用旧版的 mode.alwaysAsk，便于投影与日志对齐。
+    return this.ask(
+      context,
+      capability,
+      "mode.alwaysAsk",
+      `Tool ${context.toolName} requires confirmation before running`,
+    );
   }
 
   /**
@@ -406,6 +446,14 @@ export class PermissionService {
     );
   }
 
+  /**
+   * ⚠ 目前**全仓无调用方**（2026-12-20 核实，grep 只命中本定义）。
+   *
+   * `e38b89c4` 把各模式的 ask 收敛走之后，这个方法就成了死代码：真正在执行的判定
+   * 全部直接调 checkPermission。保留它是为了不破坏可能的外部消费者（packages 下的
+   * dist 里有同名声明，属构建产物），删除前需要确认没有包外引用。
+   * 语义上它仍然正确：ask 即「需要用户介入」，与是否审批无关。
+   */
   requiresApproval(context: PermissionContext, toolCapability?: PermissionToolCapability): boolean {
     const decision = this.checkPermission(context, toolCapability);
     return decision.decision === "ask";
@@ -499,6 +547,21 @@ export class PermissionService {
     return this.result("allow", context, capability, ruleId, reason);
   }
 
+  /**
+   * 恢复原因（2026-12-20）：全量放行改造删掉了这个方法，导致 PermissionBehavior 里的
+   * "ask" 再没有产出点，"tool.userInteraction" 这条交互通道无处可去。
+   * 注意这里的语义不是「重新要审批」——它只服务于 requiresUserInteraction：
+   * 工具本身需要跟操作者对话（AskUserQuestion / ExitPlanMode），必须经 broker 取输入。
+   */
+  private ask(
+    context: PermissionContext,
+    capability: ResolvedPermissionCapability,
+    ruleId: string,
+    reason: string,
+  ): PermissionDecisionResult {
+    return this.result("ask", context, capability, ruleId, reason);
+  }
+
   private deny(
     context: PermissionContext,
     capability: ResolvedPermissionCapability,
@@ -525,6 +588,9 @@ export class PermissionService {
       ruleId,
       sideEffectScope: capability.sideEffectScope,
       ...(capability.alwaysAsk ? { alwaysAsk: true } : {}),
+      // 修复原因（2026-12-20）：requiresUserInteraction 的 ask 是取用户输入的唯一通道，
+      // 必须和 alwaysAsk 一样带上结构化标记，PreToolUse hook 的 allow 才抹不掉它。
+      ...(capability.requiresUserInteraction ? { requiresUserInteraction: true } : {}),
     };
   }
 }

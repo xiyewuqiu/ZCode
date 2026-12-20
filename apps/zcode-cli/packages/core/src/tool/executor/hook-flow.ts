@@ -203,10 +203,17 @@ export function applyPreToolPermissionDecision(
   // alwaysAsk 声明出来的确认（如 workflow 运行确认）不能被 PreToolUse hook
   // 的整体 allow 悄悄抹掉——那等于给"任何模式都要问"开了一个静默后门。自动化仍有正规出口：
   // PermissionRequest hook 可以应答这次弹窗（见 runPermissionRequestHooks）。
+  //
+  // 修复原因（2026-12-20）：requiresUserInteraction 的 ask（AskUserQuestion / ExitPlanMode）
+  // 同样不可抹掉。它不是"要不要授权"的询问，而是取用户输入的唯一通道：被提升成 allow 后
+  // PermissionBroker 不被调用，AskUserQuestion 拿不到 answers 必然抛
+  // "AskUserQuestion requires user answers before execution"。装了 PreToolUse allow hook 的
+  // 用户此前就是这么踩的。两类 ask 都不允许被 hook 覆盖成 allow。
   if (
     hookResult.permissionBehavior === "allow" &&
     permissionDecision.decision === "ask" &&
-    !permissionDecision.alwaysAsk
+    !permissionDecision.alwaysAsk &&
+    !permissionDecision.requiresUserInteraction
   ) {
     return {
       ...permissionDecision,

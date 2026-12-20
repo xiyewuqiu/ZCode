@@ -7063,6 +7063,8 @@ const enUS: Record<string, string> = {
   "chat.longRunning.elapsedSeconds": "Running for {seconds}s",
   "chat.longRunning.elapsedMinutesSeconds": "Running for {minutes}m {seconds}s",
   "chat.toolCall.status.pending": "Pending",
+  // 审批等待与「参数流式中」原本同形；见 shared/src/tool-call-summary.ts 的 awaiting_approval 分支。
+  "chat.toolCall.status.awaitingApproval": "Awaiting approval",
   "chat.toolCall.status.running": "Running",
   "chat.toolCall.status.completed": "Completed",
   "chat.toolCall.status.failed": "Failed",

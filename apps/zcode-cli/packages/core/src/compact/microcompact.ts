@@ -8,6 +8,8 @@ import {
 } from "@zcode/contracts";
 import type { CompactModelMessage } from "./manual.js";
 import { estimateMessageTokens } from "./manual.js";
+// 修复原因（2026-12-20）：候选集判定需要识别 MCP 工具名，避免旧的大输出永远留在上下文里。
+import { isMcpToolName } from "../mcp/name.js";
 
 export const MICROCOMPACT_CLEARED_TOOL_RESULT_PREFIX = "[Old tool result content cleared]";
 export const MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE = "[Old tool result content cleared]";
@@ -235,7 +237,12 @@ function collectCompactableToolResultGroups<T extends LocalMicrocompactMessage>(
       ? resolveToolResultName(message, index)
       : message.toolName;
     if (!message.toolCallId || !toolName) return;
-    if (!compactableTools.has(toolName)) return;
+    // 修复原因（2026-12-20）：原来只认写死的 compactableToolNames 名单，MCP 工具结果
+    //（`mcp__<server>__<tool>`）永远清不掉——而它们恰恰是单条 resultBudget 默认 100KB
+    //（tool/executor/result-serialization.ts:25-32）的最大持有者。微压缩最该清的就是这些。
+    // 判定改为「名单内 或 MCP 工具」：MCP 输出是外部输入、可重新取回，且体积不可控，
+    // 属于最安全的清理对象。
+    if (!compactableTools.has(toolName) && !isMcpToolName(toolName)) return;
     if (message.isError && !clearErrorResults) return;
     if (isMicrocompactClearedToolResultContent(message.content)) return;
     if (hasMediaToolResultContent(message.content)) return;

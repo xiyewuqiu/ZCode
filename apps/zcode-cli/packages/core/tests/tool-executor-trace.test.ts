@@ -779,6 +779,21 @@ describe("ToolExecutor trace propagation", () => {
         riskLevel: "medium",
         sideEffectScope: "workspace",
       },
+      // 修复原因（2026-12-20）：e38b89c4 的全量放行让 build/yolo/edit/guarded 在权限层等价，
+      // 「有副作用 → ask」的 build 分支已删（service.ts:227-248 直接落 mode.fullAccess）。
+      // 这条用例验证的是「ask 已经发出、但没有审批客户端时必须 fail closed」，只有经过 ask
+      // 通道才成立。alwaysAsk 是本次改造刻意保留的确认门（service.ts:150-161），用它把请求送进
+      // broker，断言（permission_denied + 未授予文案 + 事件序列）保持原样。
+      permission: {
+        alwaysAsk: true,
+        denyPriority: "beforeAsk",
+        needsApproval: true,
+        patternSources: ["toolName"],
+        permission: "write-like",
+        reason: "test write tool",
+        riskLevel: "medium",
+        sideEffectScope: "workspace",
+      },
       handler: async () => "should not run",
     });
 
@@ -846,6 +861,19 @@ describe("ToolExecutor trace propagation", () => {
         name: "WriteLike",
         needsApproval: true,
         readOnly: false,
+        riskLevel: "medium",
+        sideEffectScope: "workspace",
+      },
+      // 修复原因（2026-12-20）：全量放行下 build 不再因 workspace 副作用产出 ask，
+      // 本用例要验证的「broker 批准后执行 + suggestedPermissionUpdates 载荷」必须自己进 ask 通道。
+      // alwaysAsk 是本次改造保留的确认门（service.ts:150-161，checkAlwaysAsk）。
+      permission: {
+        alwaysAsk: true,
+        denyPriority: "beforeAsk",
+        needsApproval: true,
+        patternSources: ["toolName"],
+        permission: "write-like",
+        reason: "test write tool",
         riskLevel: "medium",
         sideEffectScope: "workspace",
       },
@@ -1591,6 +1619,10 @@ describe("ToolExecutor trace propagation", () => {
         sideEffectScope: "workspace",
       },
       permission: {
+        // 修复原因（2026-12-20）：全量放行后 build 的 workspace 副作用不再产出 ask，
+        // broker 竞速这条链路根本不会启动。alwaysAsk 是保留的确认门（service.ts:150-161），
+        // 用它把请求送进 ask → PermissionRequest hook 与 broker 并发竞速。
+        alwaysAsk: true,
         permission: "write-like",
         reason: "test write tool",
         riskLevel: "medium",
@@ -1795,6 +1827,21 @@ describe("ToolExecutor trace propagation", () => {
         riskLevel: "medium",
         sideEffectScope: "workspace",
       },
+      // 修复原因（2026-12-20）：全量放行下 build 不再因副作用产出 ask，「写盘的项目规则在
+      // 第二次调用被用上」这条链路就断了。alwaysAsk 工具是保留的确认门：它的判定只认会话
+      // allow 规则与 run 归属（service.ts:340-380 checkAlwaysAsk），第一次允许写盘的
+      // permissionUpdates 会在第二次调用时命中 rule.session.allow，从而不出第二次 broker 请求。
+      // 这正是本用例要钉住的语义。
+      permission: {
+        alwaysAsk: true,
+        denyPriority: "beforeAsk",
+        needsApproval: true,
+        patternSources: ["toolName"],
+        permission: "write-like",
+        reason: "test write tool",
+        riskLevel: "medium",
+        sideEffectScope: "workspace",
+      },
       handler: async () => {
         handlerRuns += 1;
         return "write-ok";
@@ -1812,6 +1859,16 @@ describe("ToolExecutor trace propagation", () => {
           return {
             decision: "allow",
             permissionUpdates: [
+              {
+                behavior: "allow",
+                rules: [{ toolName: "WriteLike" }],
+                type: "addRules",
+              },
+            ],
+            // 修复原因（2026-12-20）：alwaysAsk 的第二次判定只看会话 allow 与 run 归属
+            // （service.ts:340-380），不看项目 allow。要让「第二次不再问」这条断言继续成立，
+            // 必须同时下发会话级授权——它进内存 ruleset，项目级那份照旧落盘。
+            sessionPermissionUpdates: [
               {
                 behavior: "allow",
                 rules: [{ toolName: "WriteLike" }],
@@ -1897,6 +1954,19 @@ describe("ToolExecutor trace propagation", () => {
           riskLevel: "medium" as const,
           sideEffectScope: "system" as const,
         },
+        // 修复原因（2026-12-20）：全量放行后 system 副作用不再产出 ask，「一次授权覆盖整个
+        // CUA 工具族」这条链路就断了。alwaysAsk 是保留的确认门（service.ts:150-161），
+        // 用它把首笔请求送进 broker；后续调用靠同一枚 official_cua 规则命中会话 allow。
+        permission: {
+          alwaysAsk: true,
+          denyPriority: "beforeAsk",
+          needsApproval: true,
+          patternSources: ["toolName"],
+          permission: "mcp",
+          reason: "official CUA tool",
+          riskLevel: "medium" as const,
+          sideEffectScope: "system" as const,
+        },
         permissionCapabilityGroup: "official_cua",
       } as ToolEntry & { permissionCapabilityGroup: "official_cua" };
       registry.register(entry);
@@ -1918,6 +1988,9 @@ describe("ToolExecutor trace propagation", () => {
           return {
             decision: "allow",
             permissionUpdates: request.suggestedPermissionUpdates,
+            // 同上：alwaysAsk 的复判只认会话 allow（service.ts:340-380）。项目级那份仍然落盘，
+            // 由下面的 getProjectPermission 断言钉住；会话级这份让同族后续调用不再问。
+            sessionPermissionUpdates: request.suggestedPermissionUpdates,
             reason: "approved official CUA for project",
           };
         },
@@ -1966,6 +2039,19 @@ describe("ToolExecutor trace propagation", () => {
         name: "WriteLike",
         needsApproval: true,
         readOnly: false,
+        riskLevel: "medium",
+        sideEffectScope: "workspace",
+      },
+      // 修复原因（2026-12-20）：全量放行下 build 的 workspace 副作用不再产出 ask，
+      // broker 的 modify 分支走不到。alwaysAsk 把请求送进保留的确认门（service.ts:150-161），
+      // 断言（broker 改写后的入参进入 handler、perf 记到 permissionWaitMs）保持原样。
+      permission: {
+        alwaysAsk: true,
+        denyPriority: "beforeAsk",
+        needsApproval: true,
+        patternSources: ["toolName"],
+        permission: "write-like",
+        reason: "test write tool",
         riskLevel: "medium",
         sideEffectScope: "workspace",
       },

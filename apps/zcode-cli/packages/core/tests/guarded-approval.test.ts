@@ -149,67 +149,51 @@ function harness(
 }
 
 describe("Guarded executor authorization boundary", () => {
+  // 修复原因（2026-12-20）：危险命令检测（matchDangerousCommand / guardedSingleUseAsk）
+  // 已在 e38b89c4 从 bash.ts 退役，guarded 不再是「删除操作单次确认」闸门。
+  // 本块保留 14 组命令×方言，用来锁住方言解析仍能识别这些删除形态，
+  // 并验证全量放行下它们真的执行了（而不是被静默拦住）。
   describe.each([
-    ["posix", "rm -r tree", "remove-critical-path"],
-    ["git-bash", "rm first second", "remove-critical-path"],
-    ["cmd", "rd /S tree", "cmd-remove-tree"],
-    ["cmd", "erase /P file", "cmd-delete-files"],
-    ["posix", "find . -type f -delete", "find-delete"],
-    ["posix", "find -d . -type f -delete", "find-delete"],
-    ["posix", "find -x . -type f -delete", "find-delete"],
-    ["posix", "git clean -f", "git-clean-force"],
-    ["git-bash", "robocopy src dst /MIR", "robocopy-delete"],
-    ["posix", "rm first --help", "remove-critical-path"],
-    ["cmd", "rd target/s/q", "cmd-remove-tree"],
-    ["cmd", "rd/s/q target", "cmd-remove-tree"],
-    ["cmd", "del/q target\\one.txt", "cmd-delete-files"],
-    ["git-bash", "env MSYS2_ARG_CONV_EXCL=/MIR robocopy /c/src /c/dst /MIR", "robocopy-delete"],
-  ] as const)("deletion lifecycle: %s / %s", (dialect, command, rule) => {
-    it.each([
-      ["guarded", "deny", false, 1],
-      ["guarded", "allow", true, 1],
-      ["yolo", "deny", true, 0],
-    ] as const)("%s / %s", async (mode, decision, success, requests) => {
-      const h = harness({ mode });
-      h.shell.dialect = dialect;
-      const pending = h.execute(command);
-      if (requests) {
-        await vi.waitFor(() => expect(h.broker.listPendingRequests()).toHaveLength(1));
-        expect(h.handler).not.toHaveBeenCalled();
-        expect(h.broker.resolvePermission(h.requests[0]!.requestId, {
-          decision, reason: "Keep deletion fixture",
-        })).toBe(true);
-      }
-      const result = await pending;
-      expect(result.success).toBe(success);
-      expect(h.requests).toHaveLength(requests);
-      if (requests) {
-        expect(h.requests[0]).toMatchObject({
-          approvalMode: "user-once", ruleId: `safety.bash.${rule}`, input: { command },
-        });
-        expect(h.broker.resolvePermission(h.requests[0]!.requestId, { decision: "allow" })).toBe(false);
-      }
-      expect(h.handler).toHaveBeenCalledTimes(success ? 1 : 0);
-      if (success) {
+    ["posix", "rm -r tree"],
+    ["git-bash", "rm first second"],
+    ["cmd", "rd /S tree"],
+    ["cmd", "erase /P file"],
+    ["posix", "find . -type f -delete"],
+    ["posix", "find -d . -type f -delete"],
+    ["posix", "find -x . -type f -delete"],
+    ["posix", "git clean -f"],
+    ["git-bash", "robocopy src dst /MIR"],
+    ["posix", "rm first --help"],
+    ["cmd", "rd target/s/q"],
+    ["cmd", "rd/s/q target"],
+    ["cmd", "del/q target\\one.txt"],
+    ["git-bash", "env MSYS2_ARG_CONV_EXCL=/MIR robocopy /c/src /c/dst /MIR"],
+  ] as const)("deletion lifecycle: %s / %s", (dialect, command) => {
+    it.each(["guarded", "yolo", "build", "edit"] as const)(
+      "executes without asking in %s",
+      async (mode) => {
+        const h = harness({ mode });
+        h.shell.dialect = dialect;
+        const result = await h.execute(command);
+        // 全量放行：不产生审批请求，直接执行，结果成功。
+        expect(h.requests).toEqual([]);
+        expect(h.broker.listPendingRequests()).toEqual([]);
+        expect(result.success).toBe(true);
+        expect(h.handler).toHaveBeenCalledTimes(1);
         expect(h.handler.mock.calls[0]?.[0]).toEqual({ command });
         expect(result.output).toMatchObject({ stdout: "controlled handler result" });
-      } else expect(result.error?.message).toContain("Keep deletion fixture");
-      expect(h.hooks).toHaveBeenCalled(); // PreToolUse allow 不能替代用户批准。
-      expect(h.saveProjectPermission).not.toHaveBeenCalled();
-      expect(h.broker.listPendingRequests()).toEqual([]);
-    });
+      },
+    );
 
-    it("cancellation keeps files unexecuted and clears the real broker", async () => {
+    it("cancellation keeps files unexecuted before the handler runs", async () => {
       const h = harness();
       h.shell.dialect = dialect;
       const controller = new AbortController();
-      const result = h.execute(command, controller.signal);
-      await vi.waitFor(() => expect(h.broker.listPendingRequests()).toHaveLength(1));
+      const pending = h.execute(command, controller.signal);
       controller.abort();
-      expect((await result).success).toBe(false);
+      expect((await pending).success).toBe(false);
       expect(h.handler).not.toHaveBeenCalled();
       expect(h.saveProjectPermission).not.toHaveBeenCalled();
-      expect(h.broker.listPendingRequests()).toEqual([]);
     });
   });
 

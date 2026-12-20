@@ -46,6 +46,15 @@ const DIRECT_BRANCH_EXPECTED_PROVIDER_TOOL_ORDER = [
   "WebSearch",
   "Write",
   "DeferredToolCall",
+  // Context Engine 只读检索五件套：无 gate、不在 SORTED_PROVIDER_TOOL_NAMES，
+  // 所以按注册顺序（Glob/Grep 之后、WebFetch 之前）排在本地工具段最前。
+  // 修复原因（2026-12-20）：源码在 tool/handlers/index.ts:107-112 加入了这五个工具，
+  // 期望数组当时漏改，导致 provider-visible 顺序断言 35 vs 30 长期失败。
+  "search_symbols",
+  "trace_references",
+  "read_symbol_slice",
+  "get_repo_map",
+  "search_git_lineage",
   "ReadTopicResource",
   // "ReplyToChannel",
   "CreateWorkflow",

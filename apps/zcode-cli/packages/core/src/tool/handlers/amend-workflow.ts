@@ -381,6 +381,11 @@ export const amendWorkflowToolEntry: ToolEntry = {
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
     // 与 CreateWorkflow 同一道编排门；本会话自己的 run 由权限服务的 owner 规则放行。
+    //
+    // 修复原因（2026-12-20）：e38b89c4 写成 `alwaysAsk: false`（字段类型是 `alwaysAsk?: true`，
+    // 不合法），7383d567 为消类型错误删掉了整行，结果权限层的 alwaysAsk 分支永远进不去：
+    // 确认窗、修订预览、窗内调参与 owner 免确认一并失效。恢复声明。
+    alwaysAsk: true,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

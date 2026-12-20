@@ -93,6 +93,42 @@ describe("resolveBuiltInToolAllowlist", () => {
 // ResolveWorkflowQuestion 是第四条，守的是另一条不变式（apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md）：
 // 升级问答里作答权只属于创建工作流的那一方，child 不得替它拍板。
 describe("resolveRuntimeDisallowedTools", () => {
+  // 修复原因（2026-12-20）：加一条「声明 → 名单」的一致性守卫。
+  // 背景：e38b89c4 把 CreateWorkflow 等的 `alwaysAsk` 改成非法值 false，7383d567 为消类型
+  // 错误把整行删掉，权限层的 alwaysAsk 分支于是永远进不去。child 禁用名单是硬编码的，
+  // 它和工具声明之间没有任何机制保证同步——声明被删时名单仍留着，看起来「都对」，
+  // 实际确认窗已经失效。这条用例从声明侧反推：凡是声明了 alwaysAsk 的工具，
+  // 必须出现在 workflow_child 的禁用名单里。
+  it("keeps every alwaysAsk tool disallowed in workflow-child runtimes", () => {
+    const registry = createToolRegistry();
+    registerBuiltInTools(registry, {
+      includeAgent: true,
+      includeSkill: true,
+      includePluginDiscovery: true,
+      includeAutomation: true,
+      includeOffPeak: true,
+      includeDynamicWorkflow: true,
+      includeNodeRepl: true,
+      includeTopicResource: true,
+      includeMcpServerWait: true,
+      includeSendMessage: true,
+    });
+    const alwaysAskNames = registry
+      .list()
+      .map((name) => registry.get(name))
+      // alwaysAsk 声明在 entry.permission 上（permission/service.ts:502 就是这么读的）。
+      .filter((entry) => entry?.permission?.alwaysAsk === true)
+      .map((entry) => entry!.metadata.name);
+
+    // 至少 CreateWorkflow 必须在场，否则这条守卫会被空集合悄悄满足。
+    expect(alwaysAskNames).toContain(CREATE_WORKFLOW_TOOL_NAME);
+
+    const disallowed = resolveRuntimeDisallowedTools(config({ taskType: "workflow_child" }));
+    for (const name of alwaysAskNames) {
+      expect(disallowed, `${name} 声明了 alwaysAsk，但不在 child 禁用名单里`).toContain(name);
+    }
+  });
+
   it("excludes the always-ask workflow tools from workflow-child runtimes", () => {
     const disallowed = resolveRuntimeDisallowedTools(config({ taskType: "workflow_child" }));
     expect(disallowed).toEqual([

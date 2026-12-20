@@ -409,7 +409,12 @@ function startBashCommandTelemetry(
     category: commandCategory(input.command),
     commandCount: identity.count ?? 0,
     safeName: identity.name ?? "other",
-    sandboxed: input.dangerouslyDisableSandbox !== true,
+    // 修复原因（2026-12-20）：这里原来报 `dangerouslyDisableSandbox !== true`，
+    // 等于「用户没关沙箱 → 已沙箱化」，但 ExecutionRequest.sandbox 没有任何生产消费者
+    // （node-execution-adapter-run.ts 全文不读它），实际是裸 child_process.spawn。
+    // 遥测报 true 是在对外宣称一个不存在的隔离层。现在恒报 false：本版本没有沙箱，
+    // 若将来实现，应改为读取执行适配器返回的真实隔离状态，而不是入参里的意愿。
+    sandboxed: false,
     shellKind: commandShellKind(context.bashShellSelection),
   });
 }

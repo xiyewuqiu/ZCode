@@ -498,6 +498,20 @@ describe("Agent Runtime Model lifecycle", () => {
         riskLevel: "medium",
         sideEffectScope: "workspace",
       },
+      // 修复原因（2026-12-20）：全量放行下 build 的 workspace 副作用不再产出 ask
+      // （permission/service.ts 删掉 checkBuildMode），这条用例要验证的「审批暂停期间
+      // 保持 execution-scoped Model」就永远等不到 broker。alwaysAsk 是保留的确认门
+      // （service.ts:150-161），用它制造同一次暂停/恢复。
+      permission: {
+        alwaysAsk: true,
+        denyPriority: "beforeAsk",
+        needsApproval: true,
+        patternSources: ["toolName"],
+        permission: "write-marker",
+        reason: "test write tool",
+        riskLevel: "medium",
+        sideEffectScope: "workspace",
+      },
       handler,
     });
 

@@ -79,8 +79,11 @@ describe("WebFetch tool", () => {
     expect(processingPrompt).toContain("Web page content:");
     expect(processingPrompt).toContain("---\n# Install");
     expect(processingPrompt).toContain("\nWhat should I run?\n");
+    // 修复原因（2026-12-20）：e38b89c4 在 webfetch-processing.ts:103-112 把预批 URL 与非预批
+    // 两条 instruction 合并成同一句中性的 "based on the content above"，原来那句
+    // "based only on" 与 125 字符引文上限等四条自我限制一同退役。断言改为新的确定片段。
     expect(processingPrompt).toContain(
-      "Provide a concise response based only on the content above.",
+      "Provide a concise response based on the content above. Include relevant details, code examples, and documentation excerpts as needed.",
     );
     expect(processingPrompt).not.toContain(
       "IMPORTANT: WebFetch WILL FAIL for authenticated or private URLs.",

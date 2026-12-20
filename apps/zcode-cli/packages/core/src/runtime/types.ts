@@ -146,6 +146,18 @@ export interface AgentRuntimeConfig {
   streamingToolExecution?: "off" | "readOnly";
   /** Session 创建时固定；缺省使用共享的模型上下文预算默认策略。 */
   modelContextBudgetStrategy?: "legacy" | "preflight-v1";
+  /**
+   * ⚠️ 目前**未生效**（2026-12-20 核实）。
+   *
+   * 该字段一路传到子代理启动参数，但 `runRegularTurnLoop`（turn-loop.ts:72 的
+   * `while (true)`）与 turn-model-step / turn-stop 全文没有任何读取点，也没有
+   * `maxSteps` / `stepLimit` 之类的替代执行点。写 4 与写 Infinity 等价，
+   * e2e 的 `MAX_TURNS = 8` 也不约束任何东西。
+   *
+   * 接执行点是行为变更（改变会话终止条件），需要 spec + E2E 配套，
+   * 不能顺手改。接上之前不要依赖它防跑飞：当前硬边界只有工具层 timeout
+   * 与重试预算；`TOTAL_TOKENS_BUDGET` 只是提醒，不阻断。
+   */
   maxTurns?: number;
   permissionTimeoutMs?: number;
   compact?: AutoCompactPolicyConfig;

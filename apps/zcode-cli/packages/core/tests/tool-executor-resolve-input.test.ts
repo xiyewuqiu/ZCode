@@ -30,12 +30,18 @@ import type { ToolEntry } from "../src/tool/types.js";
 function probeEntry(overrides: Partial<ToolEntry>): ToolEntry {
   return {
     capability: "Echo the execution input back",
+    // 修复原因（2026-12-20）：本文件要观察「gate 载荷里是哪个 input」，而全量放行后
+    // 普通写工具在 build 下直接 allow，根本不会发 PermissionRequested 事件，gateInputs 恒为 []。
+    // 让探针工具走仍然存在的交互 ask 通道（requiresUserInteraction），
+    // resolveInput 的契约（同一个归一化输入喂给 hook / gate / handler）与工具类型无关。
+    requiresUserInteraction: true,
     metadata: {
       name: "ResolveProbe",
       description: "Probe for the resolveInput contract",
       readOnly: false,
       destructive: false,
       concurrentSafe: true,
+      requiresUserInteraction: true,
       timeoutMs: 1_000,
       maxOutputBytes: 10_000,
       sideEffectScope: "workspace",

@@ -287,6 +287,17 @@ export function ExecuteToolCallBlock(context: ToolCallBlockRenderContext) {
     return parsed.success ? parsed.data : undefined;
   }, [toolCall.raw]);
   const resultText = outputDisplay?.output ?? outputText ?? rawOutputText;
+  // 修复原因（2026-12-20）：协议层 output.truncated 已是事实（projection-rows.ts:204），
+  // 适配层也带进了 raw.outputTruncated，但此前无任何消费点。这里把它提出来给 ExecuteOutput。
+  const outputTruncated = useMemo(() => {
+    if (!isPlainRecord(toolCall.raw)) return undefined;
+    const value = toolCall.raw.outputTruncated;
+    if (!isPlainRecord(value)) return undefined;
+    const totalBytes = value.totalBytes;
+    const ref = value.ref;
+    if (typeof totalBytes !== "number" || typeof ref !== "string") return undefined;
+    return { totalBytes, ref };
+  }, [toolCall.raw]);
   const outputPreview = useMemo(() => {
     if (!isRunning || !isPlainRecord(toolCall.raw)) return undefined;
     const parsed = executionOutputPreviewSchema.safeParse(toolCall.raw.outputPreview);
@@ -319,6 +330,9 @@ export function ExecuteToolCallBlock(context: ToolCallBlockRenderContext) {
           <ExecuteOutput
             text={outputPreview?.fullText ?? failureVisibleText ?? resultText ?? ""}
             running={isRunning}
+            // 修复原因（2026-12-20）：把适配层已经带过来的截断事实真正用起来
+            // （toolCallRowAdapter.ts 的 raw.outputTruncated），让用户知道这段输出不完整。
+            truncated={outputTruncated}
           />
         ) : (
           !isRunning && (

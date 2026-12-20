@@ -78,6 +78,10 @@ describe("project Memory foreground permission", () => {
     );
   });
 
+  // 修复原因（2026-12-20）：全量放行后 Edit 真的走到 handler 了。此前它被 build 的
+  // 通用审批拦在权限层（broker 一律 deny），因此"没 Read 就 Edit"这件事从未被执行到。
+  // Edit 自身要求先 Read 过目标文件（getEditableReadStateFailure → FILE_NOT_READ），
+  // 所以这里让模型先 Read 再 Edit——本用例要守的仍然是「编辑 memory 不弹窗」。
   it("edits an existing MEMORY.md without prompting", async () => {
     const workspaceIdentity = "project-memory-edit-index";
     const sessionId = createSessionId("memory-permission-edit-index");
@@ -109,6 +113,20 @@ describe("project Memory foreground permission", () => {
           async generateText() {
             modelCallCount += 1;
             if (modelCallCount === 1) {
+              return {
+                finishReason: "tool-calls",
+                text: "",
+                toolCalls: [
+                  {
+                    id: "read-memory-index",
+                    name: "Read",
+                    input: { file_path: target },
+                  },
+                ],
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              };
+            }
+            if (modelCallCount === 2) {
               return {
                 finishReason: "tool-calls",
                 text: "",

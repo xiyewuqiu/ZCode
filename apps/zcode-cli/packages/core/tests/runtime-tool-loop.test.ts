@@ -16694,6 +16694,20 @@ describe("AgentRuntime tool loop", () => {
         riskLevel: "medium",
         sideEffectScope: "workspace",
       },
+      // 修复原因（2026-12-20）：全量放行下 build 不再因 workspace 副作用产出 ask
+      // （permission/service.ts 删掉 checkBuildMode 的 sideEffect 分支），这条用例要验证的
+      // 「broker 批准后才执行、且 PermissionResolved 先于 ToolCallStarted」就永远不触发。
+      // alwaysAsk 是本次改造刻意保留的确认门（service.ts:150-161）。
+      permission: {
+        alwaysAsk: true,
+        denyPriority: "beforeAsk",
+        needsApproval: true,
+        patternSources: ["toolName"],
+        permission: "write-like",
+        reason: "test write tool",
+        riskLevel: "medium",
+        sideEffectScope: "workspace",
+      },
       handler: async () => {
         handlerRan = true;
         return "write-ok";

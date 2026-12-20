@@ -22,6 +22,9 @@ import {
   hasEnoughRuntimeEntriesToCompact,
 } from "../helpers/index.js";
 import type { TurnResult, RunModelTextRequestOptions } from "../types.js";
+// 修复原因（2026-12-20）：工具面 token 估算复用 UI 同一套算法，避免出现第三套口径。
+import { estimateTokens } from "../../context/utils.js";
+import { toolEstimationText } from "../helpers/tool-result.js";
 import type { Model } from "../deps.js";
 import type { ProviderContextUsageSnapshot } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
@@ -194,11 +197,19 @@ export async function autoCompactIfNeeded(
   });
   const { messages: activeMessages, sourceEntries } = activeProjection;
   const tokenOverride = buildProviderUsageTokenOverride(activeMessages, sourceEntries);
+  // 修复原因（2026-12-20）：压缩判据此前只算 messages，忽略 tools（内置 + MCP 可达数万
+  // token）。provider usage 是权威值（已含 tools），此时不再叠加；只有回落到本地估算时，
+  // 才把工具面 token 补进来，让阈值与 provider 看到的请求体量对齐。
+  // 工具来源与本次请求一致（getContinuationTools 就是 turn-loop 递给模型的那份）。
+  const toolsTokenCount = tokenOverride
+    ? 0
+    : estimateRequestToolsTokens(context.getContinuationTools?.());
   const decision = shouldAutoCompact({
     messages: activeMessages,
     config,
     consecutiveFailures: this.autoCompactConsecutiveFailures,
     tokenOverride,
+    toolsTokenCount,
     // 修复原因同 reactive compact：按投影后的消息判断时，被删的回复不算历史，可总结的部分没有 assistant 就不压缩。
     hasEnoughHistory: hasEnoughRuntimeEntriesToCompact(activeEntries),
   });
@@ -351,11 +362,39 @@ function buildProviderUsageTokenOverride(
 export function estimateCurrentModelInputTokens(
   messages: RunModelTextRequestOptions["messages"],
   sourceEntries: readonly (RuntimeMessageEntry | undefined)[] = [],
+  /**
+   * 修复原因（2026-12-20）：此前估算只看 messages，而真实请求还带 tools
+   * （turn-loop.ts 的 prepareRuntimeProviderRequest 会把 exposure.tools 一起送出）。
+   * 内置工具 + MCP 工具的定义可达数万 token，压缩阈值却对此完全失明：
+   * 本地以为「还有余量」→ provider 侧 400/413 → 才走昂贵的 reactive compact。
+   * UI 侧（context-usage.ts）本来就算 tools，两套口径长期不一致。
+   * 这里补上工具面估算，与 UI 对齐；缺省不传时行为不变（保持既有调用兼容）。
+   */
+  toolsTokenCount = 0,
 ): number {
-  return (
+  const messageTokens =
     buildProviderUsageTokenOverride(messages, sourceEntries)?.tokenCount ??
-    estimateMessageTokens(messages)
-  );
+    estimateMessageTokens(messages);
+  return messageTokens + Math.max(0, toolsTokenCount);
+}
+
+/**
+ * 估算一次请求里工具定义占用的 token。
+ *
+ * 修复原因（2026-12-20）：请求预算是全仓最容易失准的一处——messages 有估算，
+ * tools 没有。工具定义（name + description + inputSchema 序列化）在 mode=off 时
+ * 55 个内置全量下发，加上 MCP 工具可轻松上万 token，而压缩阈值对此完全失明。
+ *
+ * 口径与 UI（context-usage.ts:175-177）完全一致：复用 toolEstimationText +
+ * estimateTokens，不引入第三套算法。
+ */
+export function estimateRequestToolsTokens(
+  tools: readonly RunModelTextRequestOptions["tools"][number][] | undefined,
+): number {
+  if (!tools || tools.length === 0) return 0;
+  let total = 0;
+  for (const tool of tools) total += estimateTokens(toolEstimationText(tool));
+  return total;
 }
 
 export async function reactiveCompactAfterContextExceeded(

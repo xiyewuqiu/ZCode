@@ -247,6 +247,20 @@ describe("DeferredToolCall execution", () => {
             riskLevel: "medium",
             stopTurnOnSuccess: true,
           },
+          // 修复原因（2026-12-20）：全量放行后 workspace 副作用不再产出 ask（permission/service.ts
+          // 删掉 checkBuildMode，直接落 mode.fullAccess），这条用例要验证的「目标工具自己的审批 +
+          // 终态行为」就永远拿不到 broker 请求。alwaysAsk 是保留的确认门（service.ts:150-161），
+          // 用它把两类调用（直呼 DeferredA 与经 DeferredToolCall）都送进审批。
+          permission: {
+            alwaysAsk: true,
+            denyPriority: "beforeAsk",
+            needsApproval: true,
+            patternSources: ["toolName"],
+            permission: "deferred.target",
+            reason: "target tool requires confirmation",
+            riskLevel: "medium",
+            sideEffectScope: "workspace",
+          },
         },
         { getMode: () => "default", permissionBroker: { requestPermission: permission } },
       );

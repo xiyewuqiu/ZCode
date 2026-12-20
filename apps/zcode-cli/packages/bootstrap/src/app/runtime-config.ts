@@ -141,6 +141,15 @@ export function resolveAppRuntimeConfig(input: {
       ...options.runtimeConfig?.modelAnomalyGuard,
     },
     mcp: { ...input.mcpConfiguration, servers: mcpServers },
+    // 修复原因（2026-12-20）：`features.compact` 在 adapters/src/config/index.ts:117,284
+    // 有写入与读回，但没有任何消费点——用户把自动压缩关掉后仍会被压缩（同一份 features
+    // 里 subagent / memory / skill / mcp 都有消费点，只有 compact 漏了）。
+    // 这里按同构形状接上：显式 runtimeConfig.compact 优先，其次 features.compact。
+    // 注意只关 enabled，microcompact / 阈值等子项仍走各自的默认值。
+    compact: {
+      ...options.runtimeConfig?.compact,
+      enabled: options.runtimeConfig?.compact?.enabled ?? configResult.config.features.compact,
+    },
     hooks: mergeRuntimeHooks(
       options.runtimeConfig?.hooks
         ? withHookConfigSource(options.runtimeConfig.hooks, { kind: "internal" })

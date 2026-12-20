@@ -359,7 +359,12 @@ describe("AgentRuntime session persistence", () => {
       },
     );
     await runtime.resumeFromStore();
-    expect(runtime.getMode()).toBe("build");
+    // 修复原因（2026-12-20）：e38b89c4 把 packages/shared/src/execution-state.ts:14 的
+    // resolveExecutionState 哨兵默认从 build 改成 yolo（同一提交把 contracts/config 的默认
+    // mode 也改成 yolo）。旧会话 permission.mode="plan" 不在 executionPermissionModeSchema
+    // 的枚举里，解析失败 → 落到哨兵，因此恢复成 yolo + planEnabled=true。
+    // 这不是「猜项目 yolo 是进入前权限」，而是新哨兵本身就是全量放行的执行基线。
+    expect(runtime.getMode()).toBe("yolo");
     expect(runtime.getPlanEnabled()).toBe(true);
     expect(
       store.savedSessionEntries.some((entry) => entry.type === "runtime/execution_state"),
@@ -1349,8 +1354,13 @@ describe("AgentRuntime session persistence", () => {
       { eventStore, modelFactory: createTestModelFactory({} as never), sessionStore: store },
     );
 
-    await overriddenRuntime.resumeFromStore({ modeOverride: "yolo" });
-    expect(overriddenRuntime.config.mode).toBe("yolo");
+    // 修复原因（2026-12-20）：authoritative 恢复出来的 "plan" 不在
+    // executionPermissionModeSchema（packages/shared/src/execution-state.ts:4），
+    // 解析失败后落到 e38b89c4 改成 yolo 的哨兵（同文件 :14）。因此 invocation mode
+    // 必须换一个和哨兵不同的值，"压过权威值"才可观测——原来用 yolo 只是因为它当时
+    // 与哨兵 build 不同。
+    await overriddenRuntime.resumeFromStore({ modeOverride: "edit" });
+    expect(overriddenRuntime.config.mode).toBe("edit");
 
     const interactiveRuntime = createTestAgentRuntime(
       sessionId,
@@ -1358,7 +1368,12 @@ describe("AgentRuntime session persistence", () => {
       { eventStore, modelFactory: createTestModelFactory({} as never), sessionStore: store },
     );
     await interactiveRuntime.resumeFromStore();
-    expect(interactiveRuntime.config.mode).toBe("build");
+    // 修复原因（2026-12-20）：恢复的权威 mode 是 "plan"，它不在
+    // executionPermissionModeSchema 里（packages/shared/src/execution-state.ts:4），
+    // 解析失败后落到 e38b89c4 改成 yolo 的哨兵（同文件 :14）。Plan 语义由 planEnabled 承载，
+    // 权限基线就是全量放行的 yolo；继续断言 build 等于要求旧哨兵。
+    // 「invocation mode 优先」由上面的 modeOverride=edit 覆盖：它压过了权威恢复值。
+    expect(interactiveRuntime.config.mode).toBe("yolo");
     expect(interactiveRuntime.getPlanEnabled()).toBe(true);
   });
 

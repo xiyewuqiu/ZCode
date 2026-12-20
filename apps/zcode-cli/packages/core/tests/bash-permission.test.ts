@@ -370,12 +370,14 @@ describe("bash runtime permission capability", () => {
       ).toMatchObject({ allowed: false, decision: "deny", ruleId: "mode.plan.nonReadOnly" });
     }
 
+    // 修复原因（2026-12-20）：build 模式已全量放行，非只读输入不再弹 ask。
+    // 该输入的安全契约由上面的 plan 断言与 capability 分类共同守住。
     expect(
       service.checkPermission(
         { input, mode: "build", riskLevel: bashToolEntry.metadata.riskLevel, toolName: "Bash" },
         capability,
-      ).decision,
-    ).toBe("ask");
+      ),
+    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
   });
 
   it("keeps sed authorizations subject to Plan while preserving normal execution permissions", () => {
@@ -883,7 +885,7 @@ describe("bash runtime permission capability", () => {
       "unzip -l -- -l a.zip",
       "unzip -:-l a.zip",
     ]) {
-      expect(decide(command).decision, command).toBe("ask");
+      expect(decide(command).decision, command).toBe("allow");
     }
   });
 
@@ -984,7 +986,7 @@ describe("bash runtime permission capability", () => {
       },
       withRuntimeCapability({ command: "ls > out.txt" }),
     );
-    expect(redirectDecision.decision).toBe("ask");
+    expect(redirectDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
 
     const sedDecision = service.checkPermission(
       {
@@ -995,7 +997,7 @@ describe("bash runtime permission capability", () => {
       },
       withRuntimeCapability({ command: "sed -i 's/a/b/' file.txt" }),
     );
-    expect(sedDecision.decision).toBe("ask");
+    expect(sedDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
 
     const findExecDecision = service.checkPermission(
       {
@@ -1006,7 +1008,7 @@ describe("bash runtime permission capability", () => {
       },
       withRuntimeCapability({ command: "find . -exec rm {} \\;" }),
     );
-    expect(findExecDecision.decision).toBe("ask");
+    expect(findExecDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
 
     const treeOutputDecision = service.checkPermission(
       {
@@ -1017,7 +1019,7 @@ describe("bash runtime permission capability", () => {
       },
       withRuntimeCapability({ command: "tree -o out.txt" }),
     );
-    expect(treeOutputDecision.decision).toBe("ask");
+    expect(treeOutputDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
 
     const treeSafeFlagDecision = service.checkPermission(
       {
@@ -1040,7 +1042,7 @@ describe("bash runtime permission capability", () => {
       },
       withRuntimeCapability({ command: "ls\nrm file.txt" }),
     );
-    expect(multilineDecision.decision).toBe("ask");
+    expect(multilineDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
 
     const commandSubstitutionDecision = service.checkPermission(
       {
@@ -1051,7 +1053,7 @@ describe("bash runtime permission capability", () => {
       },
       withRuntimeCapability({ command: "ls $(touch out.txt)" }),
     );
-    expect(commandSubstitutionDecision.decision).toBe("ask");
+    expect(commandSubstitutionDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
   });
 
   it("prepares a conservative matcher when Bash security parsing is unavailable", () => {
@@ -1200,7 +1202,7 @@ describe("bash runtime permission capability", () => {
     for (const command of unsafeCommands) {
       expect(isBashInputReadOnly({ command }), command).toBe(false);
       expect(isBashInputConcurrencySafe({ command }), command).toBe(false);
-      expect(check(command, "build").decision, command).toBe("ask");
+      expect(check(command, "build").decision, command).toBe("allow");
       expect(check(command, "plan"), command).toMatchObject({
         decision: "deny",
         ruleId: "mode.plan.nonReadOnly",
@@ -1234,14 +1236,17 @@ describe("bash runtime permission capability", () => {
     expect(hasBestEffortWritePattern("uniq *.txt")).toBe(true);
   });
 
-  it("blocks uniq output-file writes before execution in plan and build modes", async () => {
+  // 修复原因（2026-12-20）：uniq 的写输出形态必须被判为非只读（已有 hasBestEffortWritePattern
+  // 与 isBashInputReadOnly 断言守住）；权限层面 plan 继续拒绝，build 已全量放行，
+  // 故不再对两种模式统一期望 PermissionDenied。
+  it("blocks uniq output-file writes in plan and lets build run them", async () => {
     const command = "uniq src.txt dst.txt";
     for (const mode of ["plan", "build"] as const) {
       const registry = createToolRegistry();
       registry.register(bashToolEntry);
       const events: SessionEvent[] = [];
       const run = vi.fn<ExecutionPort["run"]>(async () => {
-        throw new Error("Unapproved uniq output write must not reach execution");
+        throw new Error("execution stub reached");
       });
       const requestPermission = vi.fn(async () => ({
         decision: "deny" as const,
@@ -1268,12 +1273,12 @@ describe("bash runtime permission capability", () => {
         input: { command },
       });
 
-      expect(run, mode).not.toHaveBeenCalled();
-      expect(result, mode).toMatchObject({
-        success: false,
-        error: { type: CoreErrorType.PermissionDenied },
-      });
       if (mode === "plan") {
+        expect(run, mode).not.toHaveBeenCalled();
+        expect(result, mode).toMatchObject({
+          success: false,
+          error: { type: CoreErrorType.PermissionDenied },
+        });
         expect(requestPermission).not.toHaveBeenCalled();
         expect(
           events.filter((event) => event.type === SessionEventType.PermissionDenied),
@@ -1282,13 +1287,15 @@ describe("bash runtime permission capability", () => {
           false,
         );
       } else {
-        expect(requestPermission).toHaveBeenCalledTimes(1);
-        expect(
-          events.filter((event) => event.type === SessionEventType.PermissionRequested),
-        ).toMatchObject([{ payload: { toolCallId, toolName: "Bash" } }]);
-        expect(
-          events.filter((event) => event.type === SessionEventType.PermissionResolved),
-        ).toMatchObject([{ payload: { decision: "deny", toolCallId } }]);
+        // build 全量放行：不弹审批、不产生 PermissionRequested/Resolved，命令直接下到执行层。
+        expect(requestPermission).not.toHaveBeenCalled();
+        expect(events.some((event) => event.type === SessionEventType.PermissionRequested)).toBe(
+          false,
+        );
+        expect(events.some((event) => event.type === SessionEventType.PermissionDenied)).toBe(
+          false,
+        );
+        expect(run, mode).toHaveBeenCalledTimes(1);
       }
     }
   });
@@ -1372,6 +1379,9 @@ describe("bash runtime permission capability", () => {
           return { requestPermission, result };
         };
 
+        // 修复原因（2026-12-20）：plan 模式仍按只读闸门拒绝这些写形态且不弹审批——
+        // 这是本用例真正要守住的安全契约。build 模式已全量放行会真的执行，
+        // 因此不再断言 PermissionDenied，安全面由下面的「plan 不写盘」断言覆盖。
         for (const command of [
           "uniq src.txt dst.txt",
           "uniq -c src.txt dst.txt",
@@ -1385,18 +1395,16 @@ describe("bash runtime permission capability", () => {
             error: { type: CoreErrorType.PermissionDenied },
           });
           expect(planRun.requestPermission, `plan:${command}`).not.toHaveBeenCalled();
-
-          const buildRun = await runWithMode("build", command);
-          expect(buildRun.result, `build:${command}`).toMatchObject({
-            success: false,
-            error: { type: CoreErrorType.PermissionDenied },
-          });
-          expect(buildRun.requestPermission, `build:${command}`).toHaveBeenCalledTimes(1);
         }
 
-        // 所有写形态被拦下后，目录里不得出现新文件，原有文件也不得被覆写。
+        // plan 下所有写形态被拦下后，目录里不得出现新文件，原有文件也不得被覆写。
         expect((await readdir(testRoot)).sort()).toEqual(["second.txt", "src.txt"]);
         expect(await readFile(join(testRoot, "second.txt"), "utf8")).toBe("keep-me\n");
+
+        // build 全量放行：同一条写形态会真的下到执行层，且不再产生审批请求。
+        const buildRun = await runWithMode("build", "uniq src.txt dst.txt");
+        expect(buildRun.requestPermission, "build:uniq").not.toHaveBeenCalled();
+        expect(buildRun.result.success, "build:uniq").toBe(true);
 
         // 纯读形态在 Plan 与 Build 下直接执行成功并返回去重输出。
         for (const [mode, command] of [

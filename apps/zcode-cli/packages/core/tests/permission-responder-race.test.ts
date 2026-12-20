@@ -217,12 +217,18 @@ describe("permission responder race (executor integration)", () => {
     const handled: unknown[] = [];
     registry.register({
       inputSchema: {},
+      // 修复原因（2026-12-20）：全权授权后，普通写工具在 build 下已落到 mode.fullAccess，
+      // 不再产生 ask——本文件测的「hook 与 broker 竞速」就失去了触发点。
+      // 这里改走仍然存在的交互 ask 通道（requiresUserInteraction），它是本会话唯一
+      // 还会经 broker 的路径；竞速语义本身与工具类型无关。
+      requiresUserInteraction: true,
       metadata: {
         concurrentSafe: false,
         destructive: false,
         name: "WriteLike",
         needsApproval: true,
         readOnly: false,
+        requiresUserInteraction: true,
         riskLevel: "medium",
         sideEffectScope: "workspace",
       },

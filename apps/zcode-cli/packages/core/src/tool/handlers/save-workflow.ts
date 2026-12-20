@@ -287,6 +287,11 @@ export const saveWorkflowToolEntry: ToolEntry = {
     denyPriority: "beforeAsk",
     // 写进仓库的东西会被提交、被别人看见、以后被再次运行；本会话的全量授权覆盖它，
     // 在 child 里则不经编排面（见 runtime/helpers/tool-allowlist.ts）。
+    //
+    // 修复原因（2026-12-20）：e38b89c4 写成 `alwaysAsk: false`（字段类型是 `alwaysAsk?: true`，
+    // 不合法），7383d567 为消类型错误删掉了整行，于是权限层的 alwaysAsk 分支永远进不去，
+    // 写仓库的确认窗失效。恢复声明。
+    alwaysAsk: true,
     askOptions: { allowAlways: false },
   },
   resultBudget: {

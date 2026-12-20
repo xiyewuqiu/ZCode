@@ -508,6 +508,10 @@ describe("tool execution input normalization", () => {
     registry.register(
       createToolEntry({
         name: "BrokerUpdatedInputTool",
+        // 修复原因（2026-12-20）：全量放行删掉了 build 的 sideEffect ask 分支，
+        // needsApproval 不再产生 broker 请求。本用例要验证「broker 改写后的字符串入参必须重新归一化」，
+        // 因此改用保留的 alwaysAsk 确认门（permission/service.ts:150-161）进入 broker。
+        alwaysAsk: true,
         needsApproval: true,
         runtimeInputSchema: objectRuntimeSchema((value) =>
           typeof value.value === "string" ? { value: value.value } : undefined,
@@ -567,6 +571,8 @@ describe("tool execution input normalization", () => {
     registry.register(
       createToolEntry({
         name: "BrokerInvalidInputTool",
+        // 修复原因（2026-12-20）：同上，broker 的改写链路只由 alwaysAsk 触发。
+        alwaysAsk: true,
         needsApproval: true,
         runtimeInputSchema: objectRuntimeSchema((value) =>
           typeof value.value === "string" ? { value: value.value } : undefined,
@@ -614,6 +620,8 @@ function createToolEntry(options: {
   handler: ToolHandler;
   inputSchema: ToolEntry["inputSchema"];
   needsApproval?: boolean;
+  /** 修复原因（2026-12-20）：全量放行后 needsApproval 不再产出 ask，只有 alwaysAsk 才会经 broker。 */
+  alwaysAsk?: boolean;
   runtimeInputSchema: unknown;
 }): ToolEntry {
   const needsApproval = options.needsApproval ?? false;
@@ -645,6 +653,7 @@ function createToolEntry(options: {
       needsApproval,
       patternSources: ["none"],
       denyPriority: "beforeAsk",
+      ...(options.alwaysAsk ? { alwaysAsk: true as const } : {}),
     },
     resultBudget: {
       maxInlineBytes: 100_000,

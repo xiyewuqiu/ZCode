@@ -6593,6 +6593,9 @@ const zhCN: Record<string, string> = {
   "chat.longRunning.elapsedSeconds": "已运行 {seconds} 秒",
   "chat.longRunning.elapsedMinutesSeconds": "已运行 {minutes} 分 {seconds} 秒",
   "chat.toolCall.status.pending": "等待中",
+  // 修复原因（2026-12-20）：审批等待与「参数流式中」在 UI 上原本同形，用户看不出阻塞点。
+  // 见 shared/src/tool-call-summary.ts 的 awaiting_approval 分支。
+  "chat.toolCall.status.awaitingApproval": "等待批准",
   "chat.toolCall.status.running": "执行中",
   "chat.toolCall.status.completed": "已执行",
   "chat.toolCall.status.failed": "执行失败",

@@ -337,7 +337,12 @@ export const fillWorkflowHoleToolEntry: ToolEntry = {
     patternSources: ["toolName"],
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
-    // 与 CreateWorkflow / AmendWorkflow 同属编排面，在 child 里不注册；主会话按全量授权执行。
+    // 与 CreateWorkflow / AmendWorkflow 同属编排面，在 child 里不注册；主会话走确认窗。
+    //
+    // 修复原因（2026-12-20）：e38b89c4 写成 `alwaysAsk: false`（字段类型是 `alwaysAsk?: true`，
+    // 不合法），7383d567 为消类型错误删掉了整行，于是权限层的 alwaysAsk 分支永远进不去：
+    // 补全确认窗与 owner 免确认一并失效。恢复声明。
+    alwaysAsk: true,
     askOptions: { allowAlways: "session" },
   },
   resultBudget: {

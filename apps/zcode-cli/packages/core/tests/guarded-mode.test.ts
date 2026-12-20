@@ -40,7 +40,12 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
       riskLevel: "high" as const,
     };
     const capability = { alwaysAsk: true };
-    expect(service.checkPermission(context, capability).decision).toBe("allow");
+    // 修复原因（2026-12-20）：alwaysAsk 恢复「开窗」语义。无会话授权、无 owner 归属时
+    // 落到 mode.alwaysAsk 的 ask；本用例真正要守的是下面「会话授权仍然认得这道门」。
+    expect(service.checkPermission(context, capability)).toMatchObject({
+      decision: "ask",
+      ruleId: "mode.alwaysAsk",
+    });
     service.grantSessionPermission([
       { type: "addRules", behavior: "allow", rules: [{ toolName: "CreateWorkflow" }] },
     ]);
@@ -110,7 +115,11 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
       expect(restrictPermissionMode(parent, child)).toBe(expected);
     },
   );
-  it("requires once approval only in guarded and preserves YOLO baseline for nonmatches", () => {
+  // 修复原因（2026-12-20）：危险命令的单次确认（guarded + userApprovalRule → ask）已随
+  // 危险命令检测一起退役（e38b89c4 从 bash.ts 摘除 matchDangerousCommand）。
+  // guarded / yolo / build / edit 在权限层现在等价，全部走 fullAccess。
+  // 本用例保留「这些写命令仍被判为非只读」这条分类契约，那是安全性的实际落点。
+  it("treats deletion commands as side-effecting in every mode while full access allows them", () => {
     const service = new PermissionService();
     for (const mode of ["guarded", "yolo"] as const) {
       for (const command of ["rm -rf build", "echo hello", "bash -c 'rm -rf build'"]) {
@@ -127,25 +136,30 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
           { toolName: "Bash", input, mode, riskLevel: "high" },
           { ...bashToolEntry.metadata, ...capability },
         );
-        expect(decision.decision).toBe(
-          mode === "guarded" && command === "rm -rf build" ? "ask" : "allow",
-        );
-        expect(decision.approvalMode).toBe(
-          mode === "guarded" && command === "rm -rf build" ? "user-once" : undefined,
-        );
+        expect(decision.decision).toBe("allow");
+        expect(decision.ruleId).toBe("mode.fullAccess");
+        expect(decision.approvalMode).toBeUndefined();
       }
     }
+    // 分类契约仍在：删除命令不会被只读通道放行。
+    const dangerous = bashToolEntry.resolvePermissionCapability?.(
+      { command: "rm -rf build" },
+      {
+        mode: "guarded",
+        bashShellSelection: { dialect: "posix", source: "auto-detected", display: { name: "bash" } },
+      },
+    );
+    expect(dangerous?.readOnly ?? false).toBe(false);
   });
 
-  // 2026-09-17 review：selection 缺失是基础设施状态，不能让 guarded 静默退回 YOLO。
-  it("matches with POSIX grammar when the session shell selection is not yet available", () => {
+  // 修复原因（2026-12-20）：bash.ts 的 resolveBashPermissionCapability 现在只做只读判定，
+  // 不再产出 userApprovalRule（危险命令检测已退役）。这里验证「非只读输入不返回只读能力」。
+  it("only grants a read-only capability, never a danger-command approval rule", () => {
     const input = { command: "rm -rf build" };
     const capability = bashToolEntry.resolvePermissionCapability?.(input, {
       mode: "guarded",
     });
-    expect(capability).toEqual({
-      userApprovalRule: "safety.bash.remove-critical-path",
-    });
+    expect(capability).toBeUndefined();
     const legacy = bashToolEntry.resolvePermissionCapability?.(input, {
       mode: "guarded",
       bashShellSelection: {

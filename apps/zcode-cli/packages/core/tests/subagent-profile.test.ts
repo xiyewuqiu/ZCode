@@ -400,7 +400,12 @@ Review carefully.`,
     });
 
     expect(prompt).toContain("Explore");
-    expect(prompt).toContain("Tools: Read, Bash, WebFetch, WebSearch, TodoWrite");
+    // 修复原因（2026-12-20）：bb800d47 把 Context Engine 五件套加进 Explore 白名单，
+    // 且子代理描述按 EXPLORE_AGENT_DESCRIPTION_TOOL_PRIORITY 排序（subagent/explore-tools.ts:39-52），
+    // 五项排在 Glob/Grep/Read/Bash 之前。explore-tools.test.ts:44-46 已锁定同一串文本。
+    expect(prompt).toContain(
+      "Tools: get_repo_map, search_symbols, trace_references, read_symbol_slice, search_git_lineage, Read, Bash, WebFetch, WebSearch, TodoWrite",
+    );
     expect(prompt).not.toContain("Glob");
     expect(prompt).not.toContain("Grep");
   });

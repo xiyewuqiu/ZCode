@@ -13,7 +13,7 @@ import { createToolRegistry } from "../src/tool/registry.js";
 import { bashToolEntry } from "../src/tool/handlers/bash.js";
 import { PermissionService } from "../src/permission/service.js";
 
-function harness(mode: CollaborationMode, hookFailure = false) {
+function harness(mode: CollaborationMode, hookFailure = false, options: { ask?: boolean } = {}) {
   const sessionId = createSessionId("permission-log-session");
   const turnId = createTurnId("permission-log-turn");
   const traceContext = createRootTraceContext({ sessionId, turnId });
@@ -32,7 +32,14 @@ function harness(mode: CollaborationMode, hookFailure = false) {
     exitCode: 0,
     interrupted: false,
   }));
-  registry.register({ ...bashToolEntry, handler });
+  registry.register({
+    ...bashToolEntry,
+    handler,
+    // 修复原因（2026-12-20）：build / guarded 下 Bash 已落到 mode.fullAccess，不再经 broker，
+    // 「记录 broker 应答」这条日志契约就失去了触发点。需要 ask 的用例让工具声明
+    // requiresUserInteraction——那是本会话唯一还会走 broker 的通路，日志链路与工具类型无关。
+    ...(options.ask ? { metadata: { ...bashToolEntry.metadata, requiresUserInteraction: true } } : {}),
+  });
   const response = Promise.withResolvers<PermissionBrokerResult>();
   const requestPermission = vi.fn(() => response.promise);
   const executor = createToolExecutor({
@@ -120,11 +127,13 @@ describe("permission lifecycle log compatibility", () => {
     },
   );
 
+  // 修复原因（2026-12-20）：全量放行后 build / guarded 的普通 Bash 不再 ask，
+  // 这条日志链路改用仍然 ask 的交互通路（harness 的 ask 选项）来驱动。
   it.each(["build", "guarded"] as const)(
     "logs each %s broker outcome once with its request and trace",
     async (mode) => {
       for (const decision of ["allow", "deny"] as const) {
-        const h = harness(mode);
+        const h = harness(mode, false, { ask: true });
         const pending = h.execute();
         await vi.waitFor(() => expect(h.requestPermission).toHaveBeenCalledOnce());
         h.response.resolve({ decision, reason: "explicit test response" });
@@ -158,7 +167,7 @@ describe("permission lifecycle log compatibility", () => {
   );
 
   it("retains hook failure correlation while waiting for the actual broker", async () => {
-    const h = harness("build", true);
+    const h = harness("build", true, { ask: true });
     const pending = h.execute();
     try {
       await vi.waitFor(() =>

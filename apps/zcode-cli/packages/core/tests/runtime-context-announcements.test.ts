@@ -1749,7 +1749,10 @@ describe("runtime context announcements", () => {
     });
 
     it("adopts the re-read only when the compaction commits", async () => {
-      let failCommit = true;
+      // 修复原因（2026-12-20）：31fdf09e 起 persistUserPrompt 也走 commitMessageBundle
+      // （message-persistence.ts:207-215），若从第一次写入就 failCommit，两轮 executeTurn 在
+      // 落库阶段就抛 disk full，根本没走到 compact。这里只在要失败的 compact 之前打开开关。
+      let failCommit = false;
       Object.assign(store, {
         async commitMessageBundle(bundle: { messages: { info: never; parts: never[] }[] }) {
           if (failCommit) throw new Error("disk full");
@@ -1769,6 +1772,7 @@ describe("runtime context announcements", () => {
       await runtime.executeTurn("first");
       await runtime.executeTurn("second");
       agentsFile.content = "Rule changed during the session.";
+      failCommit = true;
       await expect(compact(runtime, CompactTrigger.Reactive)).rejects.toThrow("disk full");
       // 修复原因：重读结果原来在落库之前交给 runtime；写库失败后 runtime 已持有新内容，
       // 下一次请求以 session_start 为原因宣告。现在写库失败时内容与 reason 都不变。
@@ -1923,8 +1927,16 @@ describe("runtime context announcements", () => {
     await runtime.executeTurn("first");
     await runtime.executeTurn("second");
     const savedBefore = saveMessage.mock.calls.length;
+    // 修复原因（2026-12-20）：31fdf09e 让 persistUserPrompt 也走 commitMessageBundle
+    // （message-persistence.ts:207-215），两轮用户输入各提交一个 bundle。本用例断言的是
+    // 「compact 把公告、summary、附件合成一次事务」，所以只统计 compact 期间新增的 bundle，
+    // 不能把前面两轮用户输入的提交算进来。
+    const bundlesBeforeCompact = bundles.length;
     const compacted = await compact(runtime, CompactTrigger.Reactive);
     expect(compacted.outcome).toBe("compacted");
+    // 只看 compact 那一次提交，避免把用户输入事务的 message id 也当成 compact 组。
+    expect(bundles.length - bundlesBeforeCompact).toBe(1);
+    bundles.splice(0, bundlesBeforeCompact);
     expect(bundles).toHaveLength(1);
     const bundleIds = bundles[0]!.messages.map((message) => message.info.id);
     const committed = new Set(bundleIds);
@@ -1984,7 +1996,9 @@ describe("runtime context announcements", () => {
       ...config.envInfo!,
       gitBranch: "after-compact",
     }));
-    let failCommit = true;
+    // 修复原因（2026-12-20）：同上，31fdf09e 让用户输入也走 commitMessageBundle，
+    // 磁盘失败只应作用在 compact 那一笔，否则两轮 executeTurn 根本跑不完。
+    let failCommit = false;
     Object.assign(store, {
       async commitMessageBundle(bundle: { messages: { info: never; parts: never[] }[] }) {
         if (failCommit) throw new Error("disk full");
@@ -2008,6 +2022,7 @@ describe("runtime context announcements", () => {
       contextEntries(runtime)
         .filter((entry) => entry.metadata.source === "session_context")
         .map((entry) => entry.content);
+    failCommit = true;
     await expect(compact(runtime, CompactTrigger.Reactive)).rejects.toThrow("disk full");
     // 写库失败：历史没有替换，仍是原来的公告；runtime 没有任何新的 Git 事实。
     expect(resolveGitContext).toHaveBeenCalledTimes(1);

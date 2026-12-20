@@ -43,11 +43,20 @@ describe("main agent tool pool", () => {
 
     // 无 skillPort 故不含 Skill；WebSearch 是普通 client-side wrapper。
     // 顺序按 builtInTools 注册顺序。
+    // 修复原因（2026-12-20）：bb800d47 把 Context Engine 只读检索五件套加进 Explore 白名单
+    // （subagent/explore-tools.ts:5-20），并在 tool/handlers/index.ts:107-112 完成注册，
+    // 因此 Explore 工具面在 Bash 之后、WebFetch 之前多出这五项。explore-tools.test.ts 已按新
+    // 白名单断言过，这里漏改。
     expect(defaultRuntime.getToolRegistry().list()).toEqual([
       "ToolSearch",
       "DeferredToolCall",
       "Read",
       "Bash",
+      "search_symbols",
+      "trace_references",
+      "read_symbol_slice",
+      "get_repo_map",
+      "search_git_lineage",
       "WebFetch",
       "WebSearch",
       "TodoWrite",

@@ -8,10 +8,14 @@ import { normalizeWrappedErrorText } from "@/lib/toolError.js";
 
 // v4 status → 旧 ChatToolCall.status（mapToolStatus 的输入词表：
 // pending/in_progress/completed/failed/stopped）。
-// pendingApproval 视为 pending：审批中输入已定，展示为待执行。
+// 修复原因（2026-12-20）：`pendingApproval` 原来也映射成 `pending`，导致「已定稿、等用户批准」
+// 与「参数还在流」在 UI 上完全同形（都显示「等待中」），用户看不出阻塞点在哪。
+// 现在映射成 `awaiting_approval`：它不在旧词表里，mapToolStatus 会回落到 input-streaming
+// （视觉仍是等待态），但 getCompactToolCallStatusMessageId 会按 rawStatus 给出
+// 「等待批准」这份独立文案（shared/src/tool-call-summary.ts:201）。
 const STATUS_MAP: Record<ToolCallRow["status"], string> = {
   inputStreaming: "pending",
-  pendingApproval: "pending",
+  pendingApproval: "awaiting_approval",
   running: "in_progress",
   success: "completed",
   error: "failed",

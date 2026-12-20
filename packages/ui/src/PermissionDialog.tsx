@@ -644,19 +644,40 @@ export function PermissionDialog({
       return;
     }
 
-    // 反馈输入框新增后，旧的 RAF 可能在用户获得输入焦点后才回调，重新抢回选项焦点。
-    // 回调执行时再次确认焦点状态，避免打断用户输入。
+    // 修复原因（2026-12-20）：这里原本无条件聚焦 selectedIndex 指向的选项，而
+    // sortPermissionOptions 把 allowOnce 排在第一位（permissionRequest.ts:70 优先级 0），
+    // 于是弹窗一出现焦点就落在「允许一次」上——用户随手一个回车就授权了工具执行，
+    // 这是不可撤销的操作。现在改为聚焦根容器：用户必须显式用方向键/Tab 进入选项，
+    // Enter 才可能触发 confirmSelection。键盘用户不受影响（方向键一下即到位），
+    // 但"误触回车"不再等于"批准"。
     const frameId = requestAnimationFrame(() => {
       if (!feedbackInputFocusedRef.current) {
-        if (isFeedbackSelected) feedbackInputRef.current?.focus();
-        else optionRefs.current[selectedIndex]?.focus();
+        rootRef.current?.focus();
       }
     });
 
     return () => {
       cancelAnimationFrame(frameId);
     };
-  }, [isFeedbackSelected, orderedOptions.length, request.requestId, selectedIndex]);
+  }, [orderedOptions.length, request.requestId]);
+
+  // 修复原因（2026-12-20）：根容器拿到初始焦点后，选项按钮的 keydown 处理收不到事件，
+  // 键盘用户会以为方向键失灵。这里在容器上兜一层：方向键 / Tab 把焦点交给第一个选项，
+  // 之后的一切（上下导航、数字快捷键、Enter 确认）都回到选项按钮原有的处理里，行为不变。
+  // 只转发「进入列表」这一个动作，不在这里响应 Enter——那正是要防的误触。
+  const handleRootKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLDivElement>) => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp" && !event.shiftKey) {
+        if (event.key !== "Tab") return;
+      }
+      const first = optionRefs.current[0];
+      if (!first) return;
+      event.preventDefault();
+      setSelectedIndex(0);
+      first.focus();
+    },
+    [],
+  );
 
   const moveSelection = useCallback(
     (direction: 1 | -1) => {
@@ -885,7 +906,21 @@ export function PermissionDialog({
   // 滚动区（选项随内容滚动），够高才切到「选项以上滚、选项钉底」；两种高度下都只有一个滚动容器。
   const bounded = shouldUseSaveWorkflowBlock;
   return (
-    <div ref={rootRef} className="w-full shrink-0 relative z-1">
+    // 修复原因（2026-12-20）：根节点缺 role="dialog" / data-slot，导致
+    // v4/composer/escapeStop.ts 的仲裁识别不到"当前有阻塞交互"，Esc 冒泡到
+    // SessionPane.tsx:4000 的 handleStop("escape")，把正在跑的任务停掉——
+    // 用户本意只是想关掉审批提示。两个标记都加：data-slot 对齐 Radix 系弹窗的既有嗅探口径，
+    // role/aria 是无障碍基线。
+    <div
+      ref={rootRef}
+      role="dialog"
+      aria-modal="true"
+      aria-label="Permission required"
+      data-slot="dialog-content"
+      tabIndex={-1}
+      onKeyDown={handleRootKeyDown}
+      className="w-full shrink-0 relative z-1 outline-none"
+    >
       <div
         className={cn(
           "w-full rounded-2xl border border-border bg-popover shadow-xs",

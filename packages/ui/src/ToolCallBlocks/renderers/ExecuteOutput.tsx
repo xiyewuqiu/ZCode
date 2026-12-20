@@ -2,7 +2,22 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { logger } from "@/logger.js";
 import { ScrollFadeViewport } from "@/components/ui/scroll-fade-viewport.js";
 
-export function ExecuteOutput({ text, running }: { text: string; running: boolean }) {
+export function ExecuteOutput({
+  text,
+  running,
+  truncated,
+}: {
+  text: string;
+  running: boolean;
+  /**
+   * 修复原因（2026-12-20）：CLI 在 buildToolOutput（projection-rows.ts:204）按 head/tail
+   * 各 32K 截断，并把 `{ totalBytes, ref }` 放进 output.truncated；但 UI 侧只把它塞进
+   * toolCall.raw.outputTruncated 后无人读取——用户看到中间被 `…` 吃掉的输出，既没有
+   * 「已截断」说明，也没有取回全文的入口，比"看不到"更糟的是"看不出自己没看全"。
+   * 这里先把事实显示出来（原始大小），全文取回通道另行接入。
+   */
+  truncated?: { totalBytes: number; ref: string };
+}) {
   const scroll = useRef<HTMLDivElement>(null);
   const previousTop = useRef(0);
   const hasStreamed = useRef(running);
@@ -45,6 +60,21 @@ export function ExecuteOutput({ text, running }: { text: string; running: boolea
       >
         {display}
       </pre>
+      {truncated ? (
+        <div
+          data-testid="bash-output-truncated"
+          className="sticky bottom-0 -mx-1 border-t border-border bg-panel px-1 py-1 font-sans text-ui-sm text-foreground-subtlest"
+        >
+          输出已截断，原始大小 {formatByteSize(truncated.totalBytes)}
+        </div>
+      ) : null}
     </ScrollFadeViewport>
   );
+}
+
+/** 人类可读的字节数；与 CLI 侧 resultBudget 的 originalBytes 口径一致（1024 进制）。 */
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }

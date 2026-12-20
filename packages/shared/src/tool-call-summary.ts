@@ -198,6 +198,13 @@ export function getCompactToolCallStatusMessageId(state: string, rawStatus?: str
   if (rawStatus === "stopped") {
     return "chat.toolCall.status.stopped";
   }
+  // 修复原因（2026-12-20）：v4 的 `pendingApproval` 在 toolCallRowAdapter.ts:14 被压平成
+  // 旧词表的 `pending`，于是「已定稿、等用户批准」和「参数还在流」显示成同一句「等待中」。
+  // 用户看到工具卡不动却不知道为什么，只能去底部 dock 找弹窗。这里按 rawStatus 单独给文案，
+  // 与上面 stopped 的既有做法同构，不需要改动 ai-sdk 的 ToolUIPart 状态枚举。
+  if (rawStatus === "awaiting_approval") {
+    return "chat.toolCall.status.awaitingApproval";
+  }
 
   return (
     TOOL_CALL_STATUS_MESSAGE_IDS[state as CompactToolCallState] ?? "chat.toolCall.status.pending"

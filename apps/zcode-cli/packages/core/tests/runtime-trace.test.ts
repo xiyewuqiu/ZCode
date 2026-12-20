@@ -40,6 +40,10 @@ function providerContentToText(content: unknown): string {
 }
 
 const EPHEMERAL = { type: "ephemeral" };
+// 修复原因（2026-12-20）：context/builder.ts:43-51 把 stable system 段的缓存从默认 5 分钟
+// 改成了 STABLE_SYSTEM_CACHE_CONTROL = { type: "ephemeral", ttl: "1h" }（成本优化，dynamic 段
+// 仍是默认）。这里把「stable 段」单独命名，避免三个用例继续按旧形状比对整个 messages 数组。
+const STABLE_EPHEMERAL = { type: "ephemeral", ttl: "1h" };
 const reminderText = (body: string) => `<system-reminder>\n${body}\n</system-reminder>`;
 const MODEL_REMINDER = reminderText(
   "You are powered by the model named test/default-runtime-model.",
@@ -1036,12 +1040,17 @@ describe("AgentRuntime trace propagation", () => {
     const second = requests[1];
     // 完整形状：三段 system、请求前公告、第一轮问答、工具批次后的 output style 提醒、第二问。
     // 只有 system 的后两段和最后一条带 cacheControl；公告与历史消息不带。
+    // stable 段（index 1）带 1h TTL，dynamic 段（index 2）仍是默认 5 分钟。
     const styleActive = reminderText(
       "Learning output style is active. Remember to follow the specific guidelines for this style.",
     );
     expect(second?.messages).toEqual([
       { role: "system", cacheControl: undefined, content: "You are ZCode, an interactive agent" },
-      { role: "system", cacheControl: EPHEMERAL, content: expect.stringContaining("# Harness") },
+      {
+        role: "system",
+        cacheControl: STABLE_EPHEMERAL,
+        content: expect.stringContaining("# Harness"),
+      },
       {
         role: "system",
         cacheControl: EPHEMERAL,
@@ -1226,9 +1235,10 @@ describe("AgentRuntime trace propagation", () => {
     await runtime.executeTurn("second question");
 
     // 完整形状：三段 system，然后是请求前公告（环境、模型、日期）和第一问，公告不带 cacheControl。
+    // stable system 段（index 1）用 1h TTL；dynamic 段（index 2）与用户输入仍是默认 5 分钟。
     expect(requests[0]?.map(({ role, cacheControl }) => ({ role, cacheControl }))).toEqual([
       { role: "system", cacheControl: undefined },
-      { role: "system", cacheControl: EPHEMERAL },
+      { role: "system", cacheControl: STABLE_EPHEMERAL },
       { role: "system", cacheControl: EPHEMERAL },
       { role: "user", cacheControl: undefined },
       { role: "user", cacheControl: undefined },
@@ -1397,7 +1407,7 @@ describe("AgentRuntime trace propagation", () => {
     ];
     const systems = [
       { role: "system", cacheControl: undefined, content: "You are ZCode, an interactive agent" },
-      { role: "system", cacheControl: EPHEMERAL, content: expect.any(String) },
+      { role: "system", cacheControl: STABLE_EPHEMERAL, content: expect.any(String) },
       { role: "system", cacheControl: EPHEMERAL, content: expect.any(String) },
     ];
     expect(requests[0]).toEqual([

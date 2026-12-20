@@ -63,6 +63,19 @@ const EDIT_PROVIDER_DESCRIPTION = [
 ].join("\n");
 const NON_UNIQUE_OLD_STRING_MESSAGE =
   "old_string is not unique in the file. Provide more surrounding context or set replace_all to true.";
+/**
+ * 可编辑文件大小上限，文档化设计值见 docs/design/v2/tool/03-edit.md:146。
+ *
+ * ⚠ 内存代价（2026-12-20 核实）：`edit.ts:181` 的 `readTextFile` 不传 maxBytes，
+ * 而 adapter 在 maxBytes 缺省时走 `readFile(path)`（adapters/src/fs/index.ts:177），
+ * 即**整文件进内存**。匹配器对 line_trimmed / indentation_flexible / block_anchor
+ * 是 O(行数 × 匹配行数) 的滑动窗口（tool/edit-matchers.ts:175-222），大文件上是 CPU 炸弹。
+ * 1 GiB 文件会同时压三份内存（原文、匹配窗口、diff）。
+ *
+ * 对照：`Read` 的整文件上限是 256 KiB（contracts/src/tools/read.ts:19），两者差 4096 倍。
+ * 这个不对称是有意的（编辑需要完整文件做唯一性匹配），但若线上出现大文件卡顿，
+ * 优先改这里而不是改 Read。降上限属于产品决策，需同步 03-edit.md。
+ */
 const MAX_EDIT_FILE_SIZE_BYTES = 1024 * 1024 * 1024;
 const EDIT_NOT_READ_MESSAGE = "File has not been read yet. Read it first before writing to it.";
 const EDIT_STALE_MESSAGE =
