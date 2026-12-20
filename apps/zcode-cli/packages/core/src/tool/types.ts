@@ -319,13 +319,12 @@ export interface ToolEmbeddedSearchContext {
  *
  * 现在没降级的原因（两条都核实过）：
  *   1. `read-file-state-metadata.ts:90` 生成 tool part 快照时，`entry.content === undefined`
- *      直接 return undefined——只有哈希的记录产不出 resume 快照，冷恢复就没法恢复
+ *      直接 return undefined——只有哈希的记录产不出 resume 快照，冷恢复就拿不回
  *      mtime/size/revision 基线，写前 stale guard 会退化成「每次都要求先 Read」。
- *   2. 降级只省内存，不改判定正确性：`readFileStateContentMatches` 在「无正文」分支比对
- *      `contentSha256`，而 `hashReadFileStateContent` 按 UTF-16LE 计算、哈希等价于字符串相同。
+ *   2. 降级换来的是内存，不是判定正确性：`readFileStateContentMatches` 的「无正文」分支比
+ *      `contentSha256`，而 `hashReadFileStateContent` 按 UTF-16LE 计算，哈希相同等价于字符串相同；
  *      Edit/Write 手里本来就有 `currentRead.content`（工具自身已读入），算哈希不额外产生 IO。
- *      也就是说这是纯粹的「内存 vs 快照能力」取舍，不是性能问题——所以收益只落在超长会话，
- *      代价却是冷恢复路径整体变弱，目前不值得。
+ *      所以收益只落在超长会话的内存占用，代价却是第 1 条的冷恢复能力整体变弱，目前不值得。
  */
 export interface ReadFileStateEntry {
   path: string;
