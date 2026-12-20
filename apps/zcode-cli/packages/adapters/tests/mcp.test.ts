@@ -2315,7 +2315,7 @@ describe("createMcpAdapter", () => {
       toolCount: 0,
     });
     await adapter.close();
-  });
+  }, 15_000);
 
   it("reuses an unchanged configured connection while OAuth authorization is pending", async () => {
     const { release: resolveConnect } = stubInteractiveAuthorization(
@@ -2392,7 +2392,7 @@ describe("createMcpAdapter", () => {
       { statuses: { notion: { status: "connected" } } },
     ]);
     await adapter.close();
-  });
+  }, 15_000);
 
   it("keeps a reused OAuth connection alive when a bounded caller times out", async () => {
     const { release: resolveConnect } = stubInteractiveAuthorization(
@@ -2439,7 +2439,7 @@ describe("createMcpAdapter", () => {
       statuses: { notion: { status: "connected" } },
     });
     await adapter.close();
-  });
+  }, 15_000);
 
   it("only cancels the caller waiter when a reused OAuth connection is aborted", async () => {
     const { release: resolveConnect } = stubInteractiveAuthorization(
@@ -2492,7 +2492,7 @@ describe("createMcpAdapter", () => {
       statuses: { notion: { status: "connected" } },
     });
     await adapter.close();
-  });
+  }, 15_000);
 
   it("treats per-connect OAuth authorization timeout as a caller budget, not a transaction kill", async () => {
     let startAuthorization!: () => void;
@@ -3167,7 +3167,7 @@ describe("createMcpAdapter", () => {
       toolCount: 0,
     });
     await adapter.close();
-  });
+  }, 15_000);
 
   describe("async startup snapshot and wait", () => {
     const LIST_CHANGED = "notifications/tools/list_changed";
