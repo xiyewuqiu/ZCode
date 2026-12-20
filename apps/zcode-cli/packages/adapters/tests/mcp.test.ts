@@ -2295,12 +2295,17 @@ describe("createMcpAdapter", () => {
     });
 
     let authorizationUrl: string | undefined;
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const status = await adapter.status();
-      authorizationUrl = status.notion?.authorization?.authorizationUrl;
-      if (authorizationUrl) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    // 修复原因（2026-12-21）：原实现是 20 次 × 10ms = 200ms 的手写轮询，
+    // 在共享 runner 上 OAuth 交互流程还没走到 redirectToAuthorization 就超时了
+    // （CI: "expected undefined to be 'https://auth.example.test/authorize?...'"）。
+    // 改用 vi.waitFor 的默认 1 秒窗口，失败信息也更清楚。
+    await vi.waitFor(
+      async () => {
+        authorizationUrl = (await adapter.status()).notion?.authorization?.authorizationUrl;
+        expect(authorizationUrl).toBeDefined();
+      },
+      { timeout: 5_000 },
+    );
 
     expect(authorizationUrl).toBe("https://auth.example.test/authorize?state=state_test");
 
@@ -2329,12 +2334,17 @@ describe("createMcpAdapter", () => {
     });
 
     let authorizationUrl: string | undefined;
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const status = await adapter.status();
-      authorizationUrl = status.notion?.authorization?.authorizationUrl;
-      if (authorizationUrl) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    // 修复原因（2026-12-21）：原实现是 20 次 × 10ms = 200ms 的手写轮询，
+    // 在共享 runner 上 OAuth 交互流程还没走到 redirectToAuthorization 就超时了
+    // （CI: "expected undefined to be 'https://auth.example.test/authorize?...'"）。
+    // 改用 vi.waitFor 的默认 1 秒窗口，失败信息也更清楚。
+    await vi.waitFor(
+      async () => {
+        authorizationUrl = (await adapter.status()).notion?.authorization?.authorizationUrl;
+        expect(authorizationUrl).toBeDefined();
+      },
+      { timeout: 5_000 },
+    );
 
     const secondConnect = adapter.connectConfiguredServers({
       notion: {
@@ -2401,11 +2411,13 @@ describe("createMcpAdapter", () => {
     };
     const settingsConnect = adapter.connectConfiguredServers(servers);
 
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const status = await adapter.status();
-      if (status.notion?.authorization?.authorizationUrl) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    // 修复原因（2026-12-21）：20×10ms 手写轮询在共享 runner 上不够，改用 vi.waitFor。
+    await vi.waitFor(
+      async () => {
+        expect((await adapter.status()).notion?.authorization?.authorizationUrl).toBeDefined();
+      },
+      { timeout: 5_000 },
+    );
 
     const sessionConnect = await adapter.connectConfiguredServers(servers, {
       oauthAuthorizationTimeoutMs: 20,
@@ -2446,11 +2458,13 @@ describe("createMcpAdapter", () => {
     };
     const settingsConnect = adapter.connectConfiguredServers(servers);
 
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const status = await adapter.status();
-      if (status.notion?.authorization?.authorizationUrl) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    // 修复原因（2026-12-21）：20×10ms 手写轮询在共享 runner 上不够，改用 vi.waitFor。
+    await vi.waitFor(
+      async () => {
+        expect((await adapter.status()).notion?.authorization?.authorizationUrl).toBeDefined();
+      },
+      { timeout: 5_000 },
+    );
 
     const abortController = new AbortController();
     const sessionConnect = adapter.connectConfiguredServers(servers, {
@@ -3132,11 +3146,13 @@ describe("createMcpAdapter", () => {
       },
     });
 
-    for (let attempt = 0; attempt < 20; attempt += 1) {
-      const status = await adapter.status();
-      if (status.notion?.authorization?.authorizationUrl) break;
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+    // 修复原因（2026-12-21）：20×10ms 手写轮询在共享 runner 上不够，改用 vi.waitFor。
+    await vi.waitFor(
+      async () => {
+        expect((await adapter.status()).notion?.authorization?.authorizationUrl).toBeDefined();
+      },
+      { timeout: 5_000 },
+    );
 
     expect(openAuthorizationUrl).toHaveBeenCalledWith(
       expect.objectContaining({
