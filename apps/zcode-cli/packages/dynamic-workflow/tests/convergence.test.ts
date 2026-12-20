@@ -196,6 +196,12 @@ describe("analysis cost — shapes that once grew exponentially or as a high pow
   // 界限都放得很松（10 秒）：修复前这些形状要跑十几秒到几小时，修复后在一秒上下，不会因机器慢而误报。
   // vitest 的超时另放宽到 30 秒：分析是同步的，满载跑全套时单个用例会被拖慢，超时只防真正卡死。
   const BOUND_MS = 10_000;
+  // 修复原因（2026-12-21）：`interpret()` 走的是**同步解释执行**（真的把脚本跑一遍），
+  // 比 `analyze()` 的静态图分析重一个量级。这一组里三条 interpret 用例在共享 runner 上
+  // 实测 10.3–10.7 秒，仅超出通用 10 秒边界 3–7%；本地约 1–3 秒。
+  // 它们测的是「不会指数爆炸」这个性质（修复前是十几秒到几小时甚至 OOM），
+  // 不是绝对性能，所以给解释执行单独的、更宽的边界，避免 runner 抖动把正确实现判成回归。
+  const INTERPRET_BOUND_MS = 20_000;
   const dataEdges = (result: ReturnType<typeof analyzeWorkflowScript>) =>
     (result.graph?.edges ?? []).filter((edge) => edge.kind === "data");
 
@@ -306,13 +312,9 @@ async function helper0(x: string): Promise<string> { return agent(\`h0-\${x}\`).
     const workflow = createWorkflowProgram(script);
     const started = Date.now();
     const core = interpret(workflow, collectSites(workflow));
-    // 修复原因（2026-12-20）：本用例是这一组里唯一跑「解释执行」而非「静态分析」的形状，
-    // 规模为 helpers 80 × fanouts 80 × calls 800，同步解释上千次 ask。它在本地约 1-3 秒，
-    // 但在共享 runner 上实测 10317ms——超出通用 BOUND_MS 10 秒边界仅 317ms。
-    // 测的是「不会指数爆炸」这个性质（修复前是十几秒到几小时），不是绝对性能；
-    // 给这一条单独放宽到 20 秒，避免 runner 抖动把正确实现判成回归。
-    // 其余用例仍用通用 10 秒边界。
-    expect(Date.now() - started).toBeLessThan(BOUND_MS * 2);
+    // 规模 helpers 80 × fanouts 80 × calls 800，同步解释上千次 ask。
+    // 边界说明见 describe 顶部的 INTERPRET_BOUND_MS。
+    expect(Date.now() - started).toBeLessThan(INTERPRET_BOUND_MS);
     expect(core.trace.events.length).toBeGreaterThan(calls);
   });
 
@@ -328,7 +330,7 @@ async function helper0(x: string): Promise<string> { return agent(\`h0-\${x}\`).
     const workflow = createWorkflowProgram(script);
     const started = Date.now();
     const core = interpret(workflow, collectSites(workflow));
-    expect(Date.now() - started).toBeLessThan(BOUND_MS);
+    expect(Date.now() - started).toBeLessThan(INTERPRET_BOUND_MS);
     expect(core.trace.regions.filter((region) => region.kind === "call")).toHaveLength(2 * callers);
     expect(core.trace.regions.filter((region) => region.kind === "choice")).toEqual([]);
   });
@@ -350,7 +352,7 @@ async function helper0(x: string): Promise<string> { return agent(\`h0-\${x}\`).
     const workflow = createWorkflowProgram(script);
     const started = Date.now();
     const core = interpret(workflow, collectSites(workflow));
-    expect(Date.now() - started).toBeLessThan(BOUND_MS);
+    expect(Date.now() - started).toBeLessThan(INTERPRET_BOUND_MS);
     expect(core.trace.regions.filter((region) => region.kind === "call")).toHaveLength(2 * layers * callers);
   });
 });

@@ -151,11 +151,15 @@ modules:
     roots: [packages/services/src/session]
     managed: false
     requires: [shared]
+    # 2026-12-21 核实：原 entrypoints 里有两个指向不存在文件——
+    #   - contract.ts：全仓历史中从未存在（872ad960 起就是幽灵条目）；
+    #   - tasksDatabase/migrations.ts：随 1c19fb6f（replace upstream migration chains
+    #     with a single baseline schema）删除，tasksDatabase 现在由 schema.ts 单点声明，
+    #     且该目录归属 project-storage（更长的 root 优先），已在那边登记。
+    # 幽灵 entrypoint 让 deep-import 白名单指向空气，报告里也查不到对应文件。
     publicEntrypoints:
-      - packages/services/src/session/contract.ts
       - packages/services/src/session/taskIndexRepo.ts
       - packages/services/src/session/automationRepo.ts
-      - packages/services/src/session/tasksDatabase/migrations.ts
     owner: conversation
   - id: storage
     roots: [packages/services/src/storage]
@@ -280,7 +284,8 @@ modules:
       - task-groups
     publicEntrypoints:
       - packages/services/src/session/tasksDatabase/schema.ts
-      - packages/services/src/session/tasksDatabase/prepared.ts
+      # 2026-12-21 删除 packages/services/src/session/tasksDatabase/prepared.ts：
+      # 该文件随 1c19fb6f 移除，prepareTasksDatabase 现在定义在 schema.ts。
       - packages/services/src/project-storage/index.ts
       - packages/services/src/project-storage/contract.ts
       - packages/services/src/project-storage/startup.ts
@@ -1012,10 +1017,12 @@ modules:
     layers: { domain: . }
     owner: agent
   - id: window-topic-resource-relay
+    # 2026-12-21 核实：原 roots 里的 packages/desktop/test/topic-resource-relay 不存在，
+    # 该目录在 a60ba6a7（2026-10-30 sync ZCode source）随上游同步删除，当前无替代测试目录。
+    # 保留它会让架构检查按不存在的路径建层，报告里出现幽灵文件。已删除该 root。
     roots:
       - packages/desktop/src/host/topic-resource-relay
       - packages/desktop/src/host/windowTopicResourceRelay.ts
-      - packages/desktop/test/topic-resource-relay
     managed: true
     requires: [services, shared]
     publicEntrypoints:
@@ -1061,11 +1068,14 @@ modules:
     owner: conversation
 
   # composer-toolbar-layout：登记既有 DOM 布局入口，不改调用路径。
+  # 2026-12-21 核实：原 roots 里的 packages/ui/test/composer-toolbar-layout 不存在，
+  # 唯一文件 contract.test.ts 在 a60ba6a7（2026-10-30）随 App 业务单测退役一并删除。
+  # 组件级布局验证现在落在 packages/ui/test/browser/manual-review/pending/composer-toolbar-fit.*。
+  # 已删除该失效 root；不把它指向新位置，因为那个用例是浏览器手动评审夹具，不是模块契约测试。
   - id: composer-toolbar-layout
     roots:
       - packages/ui/src/composer-toolbar-layout
       - packages/ui/src/prompt-editor/useComposerToolbarFit.ts
-      - packages/ui/test/composer-toolbar-layout
     managed: true
     requires: []
     publicEntrypoints:
@@ -1086,7 +1096,9 @@ modules:
     publicEntrypoints:
       - packages/services/src/task-groups/index.ts
       - packages/services/src/task-groups/contract.ts
-      - packages/services/src/task-groups/migration-v6.ts
+      # 2026-12-21 删除 packages/services/src/task-groups/migration-v6.ts：
+      # 该文件随 77aea885（prune exports left over from removed features）删除，
+      # 迁移链已被 1c19fb6f 的 baseline schema 取代。
     layers:
       adapters: .
     owner: conversation
@@ -1838,7 +1850,9 @@ modules:
     managed: true
     requires: []
     publicEntrypoints:
-      - packages/shared/src/node/windowsGitBashDiscovery/index.ts
+      # 2026-12-21 删除 windowsGitBashDiscovery/index.ts：该文件从未存在过
+      # （a4b44451 同步上游时按惯例写了 index.ts，实际入口是 contract.ts）。
+      # 包内唯一对外导出走 packages/shared/src/node.ts 的 re-export，指的就是 contract.ts。
       - packages/shared/src/node/windowsGitBashDiscovery/contract.ts
     layers:
       adapters: .
@@ -1928,6 +1942,13 @@ global:
   # 临时时间戳（2026-09-10）：unmanaged-new-file 只约束此日期之后首次入库的文件。
   # 基于领先 staging 很多的分支开工时，merge-base 之前的"新增"文件不应被追溯。
   newFilesEnforcedSince: "2026-09-10"
+  # expires 字段策略（2026-12-21 定案，规则实现见 scripts/architecture/index.mjs:48-56）：
+  # expires 是可选字段，缺失表示永不过期。当前 111 条存量 exception 全部没有 expires，
+  # 因此 expired-exception 规则在现实中永不触发——这不是"过期检查坏了"，而是这些例外
+  # 本来就是长期存在的结构债登记，不是限时豁免。
+  # 决定：不回填 111 条历史 exception（那是一次没有信息量的大规模改写，还会让
+  # "到期"变成批量噪音）；新增 exception 建议带 expires（YYYY-MM-DD），
+  # 尤其是"先放行、后面再收口"的临时例外。到期未清理时检查器会报 expired-exception。
   acceptedUpstreamCommits: []
   maxFileLines: 800
   maxContractLines: 300
@@ -1981,10 +2002,11 @@ exceptions:
     rule: unmanaged-new-file
     paths: [packages/ui/src/app-shell/WorkflowRunFillFrames.tsx]
     reason: 上游已有的侧板补全框只修一处崩溃——框的 svg 不再按量到的尺寸定盒子，消除它与滚动条互相触发的无限更新（Maximum update depth）；不新增导入、不改模块边界，本次不接管整个 ui 未受管模块。
-  - id: removed-tool-grouping-action-catalog
-    rule: unmanaged-new-file
-    paths: [packages/ui/src/lib/userActionTraceCatalog.ts]
-    reason: 上游已有埋点目录仅删除已移除分组选项的三个事件声明；本次不接管整个 UI lib 目录。
+  # 2026-12-21 删除 exception `removed-tool-grouping-action-catalog`：
+  # 它豁免 packages/ui/src/lib/userActionTraceCatalog.ts，而该文件在 26c46d46
+  # （refactor(ui): trim settings and shell surfaces to the standalone scope）整体删除
+  # 173 行后已不存在。保留一条指向已删文件的 exception，等于给不存在的文件留后门，
+  # 升级为错误后也无从验证。
   - id: assistant-block-order-tool-part-order-edit
     rule: unmanaged-new-file
     paths: [apps/zcode-cli/packages/core/src/agent/tool-part-order.ts]
@@ -2375,11 +2397,29 @@ exceptions:
     paths:
       - apps/zcode-cli/packages/node-repl-host/src/tool-contract.ts
     reason: Admitted upstream node_repl host keeps bumping its serverInfo version in tool-contract.ts (the no-progress hint file itself was removed in 0.7.1); adopting the whole node-repl-host package needs a separate module boundary refactor.
+  # 2026-12-21 修正：原路径 packages/zcode-cua/src/** 通配匹配 0 个文件。
+  # packages/zcode-cua 在 54939391 后已改为 API-compatible placeholder 包
+  # （根目录直接放 .js/.d.ts，没有 src/）。glob 匹配不到时这条例外永远不生效，
+  # 而 isException 的前缀匹配又可能误伤同前缀的新目录——两头都不对。
+  # 改为显式列出该包实际存在的源码文件，并保留整包意图说明。
   - id: zcode-cua-unmanaged-new-files
     rule: unmanaged-new-file
     paths:
-      - packages/zcode-cua/src/**
-    reason: The whole zcode-cua producer package (broker, native adapters, tools) entered the repo after the gate timestamp as pre-existing code moved from a separate repository; adopting its internal layers needs a dedicated CONTRACT pass (it has known internal cycles by design), not a mechanical split in this branch.
+      - packages/zcode-cua/broker-in-process.js
+      - packages/zcode-cua/broker-server.js
+      - packages/zcode-cua/broker-socket-path.js
+      - packages/zcode-cua/broker.js
+      - packages/zcode-cua/broker-helper-constants.js
+      - packages/zcode-cua/broker-helper-health.js
+      - packages/zcode-cua/broker-ports.js
+      - packages/zcode-cua/frame-contract.js
+      - packages/zcode-cua/host-display-contract.js
+      - packages/zcode-cua/index.js
+      - packages/zcode-cua/pip-session.js
+      - packages/zcode-cua/pip-session-node.js
+      - packages/zcode-cua/request-access-contract.js
+      # test/ 下的文件本来就被 unmanaged-new-file 的 TEST_LIKE 排除，不列。
+    reason: The whole zcode-cua producer package (broker, native adapters, tools) entered the repo after the gate timestamp as pre-existing code moved from a separate repository; adopting its internal layers needs a dedicated CONTRACT pass (it has known internal cycles by design), not a mechanical split in this branch. 2026-12-21 改为显式文件清单：原 `src/**` 通配已匹配不到任何文件（包已降级为 placeholder，无 src/ 目录）。新增文件仍需单独登记。
   - id: ui-more-locales-new-files
     rule: unmanaged-new-file
     paths:

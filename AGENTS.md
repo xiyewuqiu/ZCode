@@ -16,7 +16,7 @@
 | ---------------- | --------------------------------------------------- |
 | 类型检查         | `pnpm typecheck`                                    |
 | Lint             | `pnpm lint` / `pnpm lint:fix`                       |
-| 格式检查         | `pnpm fmt:check`                                    |
+| 格式检查         | `pnpm fmt:check`（当前未接入 CI 门禁，见验证门禁规格） |
 | 桌面开发         | `pnpm dev:desktop`                                  |
 | Web 开发         | `pnpm dev:web`                                      |
 | 本地推送守卫     | `pnpm verify:pre-push`（零依赖静态检查，不装依赖）  |
@@ -28,9 +28,11 @@
 | 导出引用查询     | `pnpm dep:refs --list-exports <file>`               |
 
 验证分工见 [验证门禁规格](docs/ci/verify-gate.md)：**本地只跑零依赖静态守卫，类型检查、
-Lint、格式、schema、架构检查、工程测试、CLI 测试与工作区构建全部由 GitHub Actions 的
+Lint、schema、架构检查、工程测试、CLI 测试与工作区构建全部由 GitHub Actions 的
 `Verify` 工作流执行**。本地不安装依赖、不构建。本地通过只代表静态一致性没问题，
 远程结论才是权威结论；用 `gh run list --workflow verify.yml` 查看。
+格式检查（`fmt:check`）当前既不进本地守卫也不进 CI——基线 8704 个文件未格式化，
+接入会让门禁永久变红；恢复前提见验证门禁规格。
 
 App 业务单测已退役，不新增或恢复 App 业务单测 test/spec 或 `contract.test.ts`；保留 CLI、CUA、E2E、浏览器验收和工程门禁测试。工程 Vitest 使用 `pnpm test:engineering <文件>`，受影响工程测试由 CI 执行 `pnpm test:engineering:affected --scope push`，CLI/CUA 使用各包独立入口，不默认在本地全量。范围见 [测试规格](docs/testing/unit-test-quality.md)，推送合同见 [pre-push 说明](docs/testing/pre-push-hook.md)。
 

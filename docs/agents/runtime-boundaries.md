@@ -4,7 +4,7 @@
 
 ## 进程归属
 
-- App 通过子进程 stdio 与 Agent 通信，协议为 `@zcode/protocol`。
+- App 通过子进程 stdio 与 Agent 通信，协议位于 `packages/shared/src/zcode-protocol/`（v4 快照另在 `packages/shared/src/zcode-protocol-v4/`），通过 `@zcode/shared`（`node` 子路径）导出。仓库里没有 `@zcode/protocol` 包——协议改动同步修改 `packages/shared/src/zcode-protocol/index.ts` 与 `zcode-protocol-v4/`，见根 `AGENTS.md`「进程、协议与远程控制」。
 - Main 只负责窗口/native dialog、进程 fork、广播中转、日志接收，以及远控鉴权/配对/心跳、payload 透传和 host attachment 调度；session/task、stream、queue、snapshot 业务状态保留在业务 owner。
 - 每个 BrowserWindow 有且只有一个 window-scoped Local Host，通过 MessagePort 直连 renderer。同一窗口的多个本地 workspace tab 共用该 Host，服务按 workspaceKey 隔离；不要把 workspace service scope 变成独立 Host 进程。
 - Local Host 通过 `createLocalServices({ parentPort })` 承载 file/system/terminal/setting/credential/broadcast。Agent 选择统一由 ProcessManager 管理：本地无项目 workspace 共用 chat CLI，项目与远端继续独立；workspaceKey 仍用于业务隔离。活跃归属固定到进程退出，详见[共享 CLI](../shared-task-cli.md)。

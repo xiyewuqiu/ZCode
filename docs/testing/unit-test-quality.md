@@ -70,7 +70,8 @@ App 单测路径属于退役前证据，不表示当前仍有该覆盖；历史�
 1. 记录起点，固定业务删除清单与工程保留清单；检查 CLI/CUA/E2E 和产品运行时文件未被删除或改写。
 2. 先验证架构检查器不要求 contract.test.ts，生成器不再生成它，并仍拒绝缺少其它契约文件的模块。
 3. 校验保留测试的导入、文件资源、配置与命令；清除失效的执行入口和测试专用依赖。
-4. 由 CI `Verify` 工作流执行 typecheck、lint、architecture:check --changed、格式检查、schema 检查和受影响工程测试。
+4. 由 CI `Verify` 工作流执行 typecheck、lint、architecture:check --changed、schema 检查和受影响工程测试。
+   格式检查当前未接入（基线未格式化，见 [验证门禁规格](../ci/verify-gate.md)），不要按"已在 CI 运行"理解。
    验证 Vitest 注册清单不含 App 业务测试，E2E 夹具仍可类型检查；有修改 E2E 接线时执行对应 E2E。
 5. 保留测试未执行或环境受限时如实说明，不能以没有测试可选当作通过。`Verify` 通过后本地 commit。
 
