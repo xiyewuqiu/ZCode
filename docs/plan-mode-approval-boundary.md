@@ -16,12 +16,17 @@ Plan mode 的 `ExitPlanMode` 是计划审阅边界：模型提交计划后，必
 
 Plan 只在进入前的模式（下称原模式）之上收紧，不新增放行。判定顺序：
 
+> ⛔ 项目 `ask` 规则已退役（2026-12-20）。下表里的「项目 ask」是按旧实现写的，当前
+> `PermissionService.checkPermission` 只匹配 project `deny` 与 project `allow`，
+> 从不读取 project `ask`；写进项目 ruleset 的 ask 规则会被静默丢弃，不产生询问。
+> 保留在下表只为说明历史顺序，不能当作现行语义。
+
 ```text
 Plan 切换工具（EnterPlanMode / ExitPlanMode）   （各自的既有规则）
   → 需要用户交互的工具（AskUserQuestion 等）    → 询问
   → guarded 危险命令单次确认（未开 Plan 时）
   → alwaysAsk 工具                              → 询问；会话内授权、本会话发起的 workflow 修订放行
-  → disallowedTools / 项目 deny / 项目 ask       （顺序不变，优先于 Plan）
+  → disallowedTools / 项目 deny / 项目 ask⛔已退役（顺序不变，优先于 Plan）
   → ReplyToChannel 预批                         （只匹配原会话回复）
   → Plan 闸门
       只读、非 destructive、免审批              → 放行（原模式同样放行）
@@ -40,6 +45,7 @@ Plan 切换工具（EnterPlanMode / ExitPlanMode）   （各自的既有规则�
 - 排在 Plan 闸门之前的分支不受 Plan 约束：alwaysAsk 工具的会话内授权，以及项目 ask 规则的询问
   （同意或 PreToolUse Hook 放行后即执行）。因此 guarded + Plan 下，命中项目 ask 规则的危险命令
   走普通询问而不是单次确认。这两处是既有顺序，未在本次调整。
+  **⛔ 已退役（2026-12-20）**：项目 ask 规则的询问分支已不存在，只有 alwaysAsk 工具仍在闸门前询问。
 - 旧会话的 `mode=plan` 没有记录原模式，原模式按 build 判定。
 - MCP 身份由工具权限声明 `permission.permission === "mcp"` 识别，不靠 `mcp__` 名称前缀推断。
 - `readOnlyHint` 由 MCP server 自报，只用于让工具通过 Plan 闸门，不能直接放行；
@@ -49,7 +55,8 @@ Plan 切换工具（EnterPlanMode / ExitPlanMode）   （各自的既有规则�
   在 Plan 下记住的规则不会生效，提供这些选项会让用户以为已经授权。
   PreToolUse 与 PermissionRequest Hook 仍可按既有规则应答这次询问。
 - 显式 `destructiveHint: true` 的 MCP 与其他非只读工具在 Plan 下拒绝，原模式为 yolo 也一样。
-- `Agent` 与 `SendMessage` 都声明为只读，按上表通过 Plan 闸门（项目 deny / ask 规则仍在闸门之前生效）：
+- `Agent` 与 `SendMessage` 都声明为只读，按上表通过 Plan 闸门（项目 deny 规则仍在闸门之前生效；
+  项目 ask⛔已退役，只剩 deny）：
   子代理的工具由子会话自己的权限模式判定。
   新开与恢复已结束的子代理用同一规则、按父会话当前状态计算子会话模式（见 CLI `07-subagent.md`
   「子会话权限模式」），profile 未声明 `permissionMode` 时父会话在 Plan，子会话也在 Plan；

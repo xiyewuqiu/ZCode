@@ -1,3 +1,7 @@
+// 修复原因（2026-12-20）：本轮已确认生产零引用，仅测试使用；删除需同时清理对应测试。
+// `matchDangerousCommand` 从 bash.ts 退役后，生产侧只剩 `guarded/cmd.ts` 的 analyzeCmdCommand
+// 仍在用（bash.ts:5）。保留本文件是因为 guarded-command.test.ts / guarded-deletion.test.ts
+// 仍用它验证 POSIX/CMD 方言的安全分类能力——那是危险命令识别的事实来源，删了等于丢掉回归网。
 import type { ExecutionShellSelection } from "@zcode/contracts";
 import { analyzeBashCommand } from "../bash-command-parser.js";
 import { analyzeCmdCommand } from "./cmd.js";

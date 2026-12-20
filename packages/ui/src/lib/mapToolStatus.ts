@@ -13,6 +13,13 @@ const statusMap: Record<string, ToolPart["state"]> = {
   failed: "output-error",
   stopped: "output-error",
   denied: "output-denied", // todo ZCode schema 定义里没这个字段
+  // 修复原因（2026-12-20）：v4 把 `pendingApproval` 适配成旧词表里没有的 `awaiting_approval`
+  // （v4/toolCallRowAdapter.ts:18），此前靠 `?? "input-streaming"` 隐式兜底。
+  // 这里显式写死同一个值：视觉仍是等待态（工具卡在等待，参数已定稿），
+  // 文案则由 getCompactToolCallStatusMessageId 的 rawStatus 分支覆盖成「等待批准」
+  // （shared/src/tool-call-summary.ts:205）。值不变，只是把隐式回落变成显式声明，
+  // 免得以后有人改默认分支时连带改掉审批等待的视觉。
+  awaiting_approval: "input-streaming",
 };
 
 export function mapToolStatus(status: string): ToolPart["state"] {

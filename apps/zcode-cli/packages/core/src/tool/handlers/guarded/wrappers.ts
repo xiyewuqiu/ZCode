@@ -1,3 +1,6 @@
+// 注意：本文件是活代码——`bash-command-parser.ts` 的 unwrapCommand 依赖它，
+// 后者服务于 Bash 只读判定、权限规则与 memory agent 等多条生产链路。
+// 2026-12-20 核查结论：只有同目录 `command.ts` 属于死路径。
 import { optionTable, parseOptions, WRAPPER_SCAN } from "./options.js";
 import { commandBasename, type CommandWord } from "./word.js";
 

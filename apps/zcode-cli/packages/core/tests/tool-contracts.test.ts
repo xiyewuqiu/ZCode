@@ -1281,8 +1281,10 @@ describe("tool contract declarations", () => {
     expect(bashInput.properties.run_in_background.description).toBe(
       "Set to true to run this command in the background.",
     );
+    // 修复原因（2026-12-20）：字段描述改为如实说明「本版本没有沙箱、该参数是 no-op」，
+    // 不再向模型承诺一个不存在的隔离层。字段本身仍在（协议兼容）。
     expect(bashInput.properties.dangerouslyDisableSandbox.description).toBe(
-      "Set this to true to dangerously override sandbox mode and run commands without sandboxing.",
+      "Deprecated and currently a no-op: this build has no command sandbox, so this flag does not change isolation. Kept only for protocol compatibility.",
     );
   });
 

@@ -43,6 +43,16 @@ export interface TreemappingActivityModel {
   runningWithoutPathCount: number;
 }
 
+// 2026-12-20 核查结论：这个集合**不含** `awaiting_approval`，而它是否该含是一个真实的行为差异，
+// 本轮按要求不改行为，只记录判断依据。
+//   - 语义上它确实「还没结束」：v4 的 pendingApproval 是「参数已定稿、等用户批准」，工具还没执行，
+//     本轮工作仍未收口（v4/conversationTurnRenderUnits.ts 也把它算进 running）。
+//   - 历史行为上它曾经算「进行中」：dfaca8a5 之前 v4/toolCallRowAdapter.ts 把 pendingApproval
+//     适配成 `pending`，而 `pending` 就在这个集合里；改成 `awaiting_approval` 后它静默掉出了集合。
+//   - 但补回来会实际改渲染：文件节点会重新出现脉冲点，空状态会把它计进
+//     runningWithoutPathCount 并显示「N 个 tool call 正在运行」（文案是「正在运行」，
+//     对一个在等批准的调用并不准确）。
+// 因此本轮只加注释；要改需单独提，并同时决定空状态文案是否需要区分「等待批准」。
 const ACTIVE_TOOL_CALL_STATUSES = new Set(["pending", "in_progress"]);
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

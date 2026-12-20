@@ -27,6 +27,14 @@ export interface PermissionRuleset {
   version?: 1;
   allow?: PermissionRuleValue[];
   deny?: PermissionRuleValue[];
+  /**
+   * 修复原因（2026-12-20）：project ask 规则已退役（⛔）。`PermissionService.checkPermission`
+   * 只匹配 project `deny` 与 project `allow`，从不读 `ask`——用户写进项目 ruleset 的 ask 规则
+   * 会被静默丢弃，既不询问也不提示。全量放行模式下，未命中 deny 的操作直接放行，
+   * 这正是「不再逐次询问」的既定语义，所以 ask 分支没有保留价值。
+   * 字段保留仅为兼容既有持久化 JSON 与对外协议（`zcodePermissionRuleBehaviorSchema`
+   * 仍接受 "ask"）；新增代码不要依赖它产生询问。
+   */
   ask?: PermissionRuleValue[];
   mode?: CollaborationMode;
   [key: string]: unknown;

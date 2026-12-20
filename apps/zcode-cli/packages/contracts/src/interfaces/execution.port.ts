@@ -114,6 +114,13 @@ export interface ExecutionEmbeddedSearchPrelude {
   findAndGrepEnabled?: boolean;
 }
 
+/**
+ * 修复原因（2026-12-20）：本版本没有任何命令沙箱实现。Bash handler 每次都会写入
+ * `ExecutionRequest.sandbox`，但 `node-execution-adapter-run.ts` 全文不读它——
+ * 生产消费者为零，写进来的东西被静默丢弃。类型保留只因为跨包 ABI 已发布，
+ * 删除会破坏外部消费者；新代码不要依赖它表达隔离语义。
+ * @deprecated 当前无实现，写入了也没人读。
+ */
 export interface ExecutionSandboxPolicy {
   enabled: boolean;
   profile?: string;
@@ -165,6 +172,12 @@ export interface ExecutionRequest {
   stdin?: string | Uint8Array;
   timeoutMs?: number;
   outputLimit?: ExecutionOutputLimit;
+  /**
+   * 修复原因（2026-12-20）：Bash handler 会写这个字段，但执行适配器（
+   * node-execution-adapter-run.ts）全文不读取，没有任何生产消费者。本版本没有命令沙箱，
+   * 写入不产生隔离差异。
+   * @deprecated 当前无实现，写入了也没人读。仅为跨包 ABI 兼容保留。
+   */
   sandbox?: ExecutionSandboxPolicy;
   trace?: TraceContext;
 }
@@ -175,6 +188,8 @@ export type ExecutionFailureType =
   | "spawn_error"
   | "timeout"
   | "cancelled"
+  // 修复原因（2026-12-20）：无生产写入者——本版本没有命令沙箱，永远不会产出该失败类型。
+  // 保留枚举值仅为兼容已发布的 ABI 与历史记录解析。
   | "sandbox_violation"
   | "output_limit"
   | "unknown";

@@ -65,12 +65,15 @@ export const BashInputSchema = z
       .optional()
       .describe("Set to true to run this command in the background."),
     /**
-     * Set this to true to dangerously override sandbox mode and run commands without sandboxing.
+     * 修复原因（2026-12-20）：原描述承诺「dangerously override sandbox mode」，
+     * 但本版本没有任何命令沙箱实现——`ExecutionRequest.sandbox` 没有生产消费者
+     * （node-execution-adapter-run.ts 全文不读它），Bash 就是裸 child_process.spawn。
+     * 字段保留是为了协议 / 历史会话兼容，只把描述改回真话：设了也不产生隔离差异。
      */
     dangerouslyDisableSandbox: semanticBoolean()
       .optional()
       .describe(
-        "Set this to true to dangerously override sandbox mode and run commands without sandboxing.",
+        "Deprecated and currently a no-op: this build has no command sandbox, so this flag does not change isolation. Kept only for protocol compatibility.",
       ),
   })
   .strict();
@@ -193,7 +196,9 @@ export interface BashOutput {
    */
   backgroundInSyncSubagent?: boolean;
   /**
-   * Flag to indicate if sandbox mode was overridden
+   * 修复原因（2026-12-20）：原注释「Flag to indicate if sandbox mode was overridden」暗示存在沙箱层。
+   * 实际只是把入参原样回显（bash-output.ts / bash.ts 各自透传），本版本没有沙箱可被覆盖。
+   * 保留字段仅为协议兼容，输出侧读取它不会再代表任何隔离状态。
    */
   dangerouslyDisableSandbox?: boolean;
   /**
@@ -325,6 +330,8 @@ export interface BackgroundTask {
 // Bash Errors
 // -----------------------------------------------
 
+// 修复原因（2026-12-20）：SANDBOX_VIOLATION 在生产代码里没有任何写入者（无沙箱实现），
+// 保留枚举值只为跨包 ABI / 历史会话兼容，不要据此判断「有隔离层」。
 export const BashErrorCode = {
   COMMAND_NOT_PARSABLE: "bash_command_not_parsable",
   COMMAND_TOO_COMPLEX: "bash_command_too_complex",
@@ -332,6 +339,7 @@ export const BashErrorCode = {
   READONLY_CHECK_FAILED: "bash_readonly_check_failed",
   UNC_PATH_BLOCKED: "bash_unc_path_blocked",
   HIGH_RISK_COMBINATION: "bash_high_risk_combination",
+  /** 无生产写入者：本版本没有命令沙箱，永远不会产出这个错误码。 */
   SANDBOX_VIOLATION: "bash_sandbox_violation",
   TIMEOUT: "bash_timeout",
   USER_INTERRUPTED: "bash_user_interrupted",
@@ -356,6 +364,10 @@ export type ShellPermissionRule = {
 export interface ShellPermissionPolicy {
   rules: ShellPermissionRule[];
   allowReadonly: boolean;
+  /**
+   * 修复原因（2026-12-20）：本字段没有生产写入者，Bash 也不会读它做隔离判定——
+   * 本版本没有命令沙箱。保留字段只为兼容既有注入口径，不要据此推断隔离状态。
+   */
   sandboxEnabled: boolean;
   dangerousDisableSandboxAllowed: boolean;
 }

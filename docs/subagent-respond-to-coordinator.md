@@ -66,6 +66,9 @@ stop/cancel/interrupted 等无法继续当前 turn 的终态，或既有 FIFO ba
 - Plan mode 通过显式 `allowedInPlanMode` capability 允许该非破坏、无需审批的 session-local
   control action。
 - 全局 disallow、project deny 和 project ask 继续先于 Plan-mode capability 生效。
+  **⛔ 已退役（2026-12-20）**：project `ask` 规则不再被 `PermissionService.checkPermission` 读取
+  （只匹配 deny/allow），因此「project ask 先于 Plan」只剩 deny 一条仍成立。见
+  [permission-project-approval.md](permission-project-approval.md) 的退役说明。
 - 不得把 session mutation 伪装成 read-only。
 
 ## Result Semantics

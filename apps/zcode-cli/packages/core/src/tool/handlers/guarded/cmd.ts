@@ -1,3 +1,5 @@
+// 注意：本文件是活代码——`bash.ts` 的 prepareAdbCommand 仍调用 analyzeCmdCommand
+// （CMD 方言下解析 adb 调用）。2026-12-20 核查结论：只有同目录 `command.ts` 属于死路径。
 import type { CommandWord } from "./word.js";
 
 const CMD_DELETE_BUILTIN = /^(?:rd|rmdir|del|erase)$/i;

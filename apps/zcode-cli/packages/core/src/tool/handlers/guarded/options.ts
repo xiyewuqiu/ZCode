@@ -1,3 +1,8 @@
+// 修复原因（2026-12-20）：生产侧只有 `guarded/command.ts`（已死代码）与 `guarded/wrappers.ts`
+// 引用本文件；tests 的 guarded-command.test.ts 也直接 import parseOptions/optionTable。
+// 注意 wrappers.ts 仍被 bash-command-parser.ts 使用（活代码），所以 options.ts 的
+// parseOptions/optionTable 属于活代码，不能连带删除；只有被 command.ts 独占的
+// COMMAND_SCAN / enabled / settleRule 属于死路径。
 import type { CommandWord } from "./word.js";
 
 export type OptionArity = "flag" | "value" | "optional";

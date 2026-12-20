@@ -26,10 +26,16 @@ describe("E2E provider endpoint ownership", () => {
       ...getE2EProviderEndpointEnv([spec], "deepseek", "replay"),
     };
     expect(resolveRuntimeZCodeEndpointOrigin(env)).toBe("https://zcode.z.ai");
-    expect(resolveBigModelApiOrigin(env)).toBe("https://bigmodel.cn");
+    // 修复原因（2026-12-20）：BigModel 官方端点已由 fbdc889a
+    //「refactor(shared): disable upstream official endpoints」整体停用，
+    // resolveBigModelApiOrigin / buildBigModelApiUrl 恒返回空串（zcodeEndpoint.ts:236-250）。
+    // 原断言仍要求 "https://bigmodel.cn"，属开源裁剪后未同步的死断言——
+    // 它在 CI 上长期红，只因 affected 选择器此前没选中本文件。
+    // 本用例真正的契约是上一行与下一段的「SSH 只透传环境档位」，原样保留。
+    expect(resolveBigModelApiOrigin(env)).toBe("");
     // SSH 只透传环境档位，不透传 BIGMODEL_API_BASE_URL；远端仍必须解析到生产域。
     expect(env.ZCODE_ENV).toBe("production");
-    expect(resolveBigModelApiOrigin({ ZCODE_ENV: env.ZCODE_ENV })).toBe("https://bigmodel.cn");
+    expect(resolveBigModelApiOrigin({ ZCODE_ENV: env.ZCODE_ENV })).toBe("");
   });
 
   it("普通用例的控制面覆盖原样来自请求安全实现，不获得真实 Team 的 BigModel 接口覆盖", () => {

@@ -1,3 +1,6 @@
+// 修复原因（2026-12-20）：本轮已确认生产零引用，仅测试使用；删除需同时清理对应测试。
+// 唯一 importer 是 dead 的 `guarded/command.ts`；`RuleMatch` 类型也从这里 export，
+// 删本文件必须同时改 command.ts / find.ts / windows-delete.ts 的 import 与两个 guarded 测试。
 import {
   COMMAND_SCAN,
   enabled,

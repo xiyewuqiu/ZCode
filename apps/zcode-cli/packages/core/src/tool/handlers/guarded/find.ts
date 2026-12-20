@@ -1,3 +1,5 @@
+// 修复原因（2026-12-20）：本轮已确认生产零引用，仅测试使用；删除需同时清理对应测试。
+// 唯一 importer 是 dead 的 `guarded/command.ts`（经 matchFindDelete 接入）。
 import type { RuleMatch } from "./git.js";
 import type { CommandWord } from "./word.js";
 

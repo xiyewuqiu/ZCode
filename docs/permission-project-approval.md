@@ -152,6 +152,22 @@ prefix/wildcard 改由 AST evaluator 按 invocation 安全匹配，避免旧宽�
 
 这样能覆盖 shell 命令、文件路径、网络 URL 等常见权限请求，同时保留 agent 侧规则解释权。
 
+## ⛔ 项目 `ask` 规则已退役（2026-12-20）
+
+`PermissionRuleset.ask` 字段保留（存储/协议兼容，`zcodePermissionRuleBehaviorSchema` 仍接受
+`"ask"`），但 `PermissionService.checkPermission` 只匹配 project `deny` 与 project `allow`，
+**从不读取 project `ask`**。写进项目 ruleset 的 ask 规则会被静默丢弃：既不弹确认，也没有提示。
+
+这是全量放行改造的既定结果——未命中 deny 的操作直接放行，不再逐次询问，因此 ask 分支没有
+可执行语义。下面几条旧描述对应的行为已不存在，仅作历史记录：
+
+- 旧文中「项目 ask 规则的询问先于 Plan 闸门」：询问分支已删除。
+- `permission-input-recheck.ts` 仍保留 `rule.project.ask` 的字符串判断，但该 ruleId 已没有生产
+  产出点，命不中即走不到。
+
+现状咨询：若需要「某些操作必须确认」，请改用项目 `deny`（硬禁用）或工具自身的
+`alwaysAsk` / `requiresUserInteraction` 能力，而不是在项目设置里写 `ask`。
+
 ## 验收
 
 - 不支持完全访问能力的权限弹窗保留三项：仅允许这一次、在该项目中一直允许、拒绝；支持时使用下述四项与可选第五行反馈。

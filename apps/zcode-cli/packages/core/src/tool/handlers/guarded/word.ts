@@ -1,3 +1,5 @@
+// 注意：本文件是活代码——`bash-command-parser.ts` 使用 commandBasename / literalPosixWord /
+// CommandWord 做只读判定与权限规则解析；`guarded/command.ts` 是唯一死路径。
 /** AST 定位后的单词事实；不执行 expansion，也不将未知词当作已知选项。 */
 export interface CommandWord {
   value: string;

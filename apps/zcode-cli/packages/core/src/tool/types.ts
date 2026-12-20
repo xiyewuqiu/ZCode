@@ -304,6 +304,29 @@ export interface ToolEmbeddedSearchContext {
   findAndGrepEnabled?: boolean;
 }
 
+/**
+ * 修复原因（2026-12-20）：边界说明（只加注释，不改行为）。
+ *
+ * 当前策略：**每个被读/写过的文件在会话内存里保留一份完整正文**，Map 只增不减
+ * （`setReadFileStateEntry` 按文件覆盖，但条目本身不会过期）。唯一的收缩点是
+ * compact 之后 `runtime/helpers/compact-post-reminders.ts:135` 的
+ * `replaceReadFileStateAfterCompact`：它 clear 整张表，再按 token 预算补回少量文件。
+ * 也就是说，compact 之外，长会话读过大文件后会一直持有这些字符串。
+ *
+ * 可选的降级路径（本类型已经支持，`read-file-state.ts:71` 的
+ * `readFileStateContentMatches` 也已实现「无正文则比 contentSha256」）：
+ * 写入时只留 `contentSha256` + mtime/size，正文用完即弃。
+ *
+ * 现在没降级的原因（两条都核实过）：
+ *   1. `read-file-state-metadata.ts:90` 生成 tool part 快照时，`entry.content === undefined`
+ *      直接 return undefined——只有哈希的记录产不出 resume 快照，冷恢复就没法恢复
+ *      mtime/size/revision 基线，写前 stale guard 会退化成「每次都要求先 Read」。
+ *   2. 降级只省内存，不改判定正确性：`readFileStateContentMatches` 在「无正文」分支比对
+ *      `contentSha256`，而 `hashReadFileStateContent` 按 UTF-16LE 计算、哈希等价于字符串相同。
+ *      Edit/Write 手里本来就有 `currentRead.content`（工具自身已读入），算哈希不额外产生 IO。
+ *      也就是说这是纯粹的「内存 vs 快照能力」取舍，不是性能问题——所以收益只落在超长会话，
+ *      代价却是冷恢复路径整体变弱，目前不值得。
+ */
 export interface ReadFileStateEntry {
   path: string;
   /**

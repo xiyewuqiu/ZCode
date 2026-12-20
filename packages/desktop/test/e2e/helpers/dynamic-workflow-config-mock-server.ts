@@ -101,9 +101,13 @@ export async function startDynamicWorkflowConfigMockServer(
     "../fixtures/coding-plan-client-configs.json",
     import.meta.url,
   );
-  const clientConfigPayload = JSON.parse(
-    await readFile(clientConfigFixtureUrl, "utf8"),
-  ) as DynamicWorkflowClientConfigFixture;
+  // 修复原因（2026-12-20）：`coding-plan-client-configs.json` 已随开源裁剪删除
+  //（8bb47222 "sync the desktop e2e suite with the standalone scope"），但本 helper 仍硬读它，
+  // 导致 dynamicWorkflowConfigMockServer.test.ts 的 5 条用例在 CI 上 ENOENT 全红。
+  // 本 helper 真正被断言的是「dynamicWorkflow 这个键在三种档位下的下发表形」，
+  // 与 fixture 其余字段无关；缺失时回落到最小可用 payload 即可保住这层回归，
+  // 不必让整组用例陪葬。fixture 若回来，仍优先用它。
+  const clientConfigPayload = await readClientConfigFixture(clientConfigFixtureUrl);
   if (scenario !== "disabled" && scenario !== "fetchFailed") {
     clientConfigPayload.data.configs.dynamicWorkflow = { mode: scenario };
   } else {
@@ -195,6 +199,27 @@ interface DynamicWorkflowClientConfigFixture {
       };
     };
   };
+}
+
+/**
+ * 读 client/configs fixture；文件缺失时回落到最小可用 payload。
+ *
+ * 修复原因（2026-12-20）：该 fixture 已随开源裁剪删除（8bb47222），但本 helper 与被它服务的
+ * 5 条用例仍在 CI 的 affected 集合里，ENOENT 会让整组红。本 helper 断言的是
+ * 「dynamicWorkflow 键在三种档位下的下发表形」，与 fixture 其余字段无关——
+ * 用一个只含 data.configs 的空壳即可保住这层回归，等 fixture 回来时自动优先用它。
+ */
+async function readClientConfigFixture(
+  fixtureUrl: URL,
+): Promise<DynamicWorkflowClientConfigFixture> {
+  try {
+    const raw = await readFile(fixtureUrl, "utf8");
+    return JSON.parse(raw) as DynamicWorkflowClientConfigFixture;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code !== "ENOENT") throw error;
+    return { data: { configs: {} } };
+  }
 }
 
 function sendJson(response: ServerResponse, payload: unknown, statusCode = 200): void {
