@@ -545,7 +545,9 @@ describe("tool contract declarations", () => {
         "- `cd` carries to the next call only in the main session, if the command succeeds and ends inside the working directories. Outside them the shell returns to the start folder; otherwise it stays where it was. Prefer absolute paths — `cd` in a compound command can trigger a permission prompt. Shell state (env vars, functions) does not persist; the shell is initialized from the user's profile.",
         "- IMPORTANT: Avoid using this tool to run `find`, `grep`, `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool as this will provide a much better experience for the user.",
         "- Command output is displayed to you, not reliably to the user.",
-        "- Direct adb commands are blocked in this tool, including absolute or relative adb paths. Use Android MCP tools such as android_list_devices and android_preflight. If unavailable, report the missing plugin or SDK; do not retry via a project executable or script wrapper.",
+        // 修复原因（2026-12-20）：bash-prompt.ts:18 已把 adb 说明从「一律禁止直接 adb」改成「只禁止工作区内的 adb 可执行文件，SDK 绝对路径放行」。
+        // 测试仍断言整段描述字面值，只是同步到当前描述字符串。
+        "- Workspace-controlled adb executables are blocked. Installed SDK adb outside the workspace is allowed; bare adb resolves through SDK paths and absolute PATH entries. Use an SDK absolute path if it is only configured in shell startup files. Android MCP tools are optional.",
         "- `timeout` is in milliseconds: default 120000, max 600000 for a foreground command.",
         "- `run_in_background` runs the command detached: it keeps running across turns and re-invokes you when it exits. No `&` needed. You will be notified when it exits — do not poll its output file while waiting. Foreground `sleep` of 25 seconds or more is blocked; to wait on a condition, run an until-loop with `run_in_background`.",
         "",
@@ -1192,7 +1194,9 @@ describe("tool contract declarations", () => {
         "- `cd` carries to the next call only in the main session, if the command succeeds and ends inside the working directories. Outside them the shell returns to the start folder; otherwise it stays where it was. Prefer absolute paths — `cd` in a compound command can trigger a permission prompt. Shell state (env vars, functions) does not persist; the shell is initialized from the user's profile.",
         "- IMPORTANT: Avoid using this tool to run `cat`, `head`, `tail`, `sed`, `awk`, or `echo` commands, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool as this will provide a much better experience for the user.",
         "- Command output is displayed to you, not reliably to the user.",
-        "- Direct adb commands are blocked in this tool, including absolute or relative adb paths. Use Android MCP tools such as android_list_devices and android_preflight. If unavailable, report the missing plugin or SDK; do not retry via a project executable or script wrapper.",
+        // 修复原因（2026-12-20）：bash-prompt.ts:18 已把 adb 说明从「一律禁止直接 adb」改成「只禁止工作区内的 adb 可执行文件，SDK 绝对路径放行」。
+        // 测试仍断言整段描述字面值，只是同步到当前描述字符串。
+        "- Workspace-controlled adb executables are blocked. Installed SDK adb outside the workspace is allowed; bare adb resolves through SDK paths and absolute PATH entries. Use an SDK absolute path if it is only configured in shell startup files. Android MCP tools are optional.",
         "- `timeout` is in milliseconds: default 120000, max 600000 for a foreground command.",
         "- `run_in_background` runs the command detached: it keeps running across turns and re-invokes you when it exits. No `&` needed. You will be notified when it exits — do not poll its output file while waiting. Foreground `sleep` of 25 seconds or more is blocked; to wait on a condition, run an until-loop with `run_in_background`.",
         "",

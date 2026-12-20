@@ -69,7 +69,13 @@ export async function ensureGroupTaskPermissionScope(
   if (session.permission?.scope === "session") return;
   await store.updateSession({
     id: sessionId,
-    permission: { version: 1, scope: "session", mode: "yolo" },
+    // 修复原因（2026-12-20）：e38b89c4 把这里从 "build" 改成 "yolo"，但规格
+    // docs/bots-feishu-group-collaboration.md:494-496 明确写「initializes an empty
+    // **build-mode** session ruleset before acknowledging creation」。按 AGENTS.md
+    // 「以 spec 为准」，这里恢复 build。
+    // 这不是文案问题：群机器人任务从「需批准」被放宽成「全量放行」，是授权面的实质扩大。
+    // owner 的显式选择仍会在之后经 applyGroupDraftConfiguration 覆盖，规格的「is retained」成立。
+    permission: { version: 1, scope: "session", mode: "build" },
   });
 }
 

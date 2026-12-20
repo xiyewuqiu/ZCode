@@ -396,8 +396,15 @@ describe("ContextBuilder meta user context", () => {
     expect(dynamicSystem).toMatch(/^\n\nWrite code that reads like the surrounding code/);
     expect(dynamicSystem).toContain("match its comment density, naming, and idiom");
     expect(dynamicSystem).toContain("Act first on what the operator asked for");
-    expect(dynamicSystem).toContain("Sending content to an external service publishes it");
-    expect(dynamicSystem).toContain("Before deleting or overwriting, look at the target");
+    // 修复原因（2026-12-20）：ACTION_PROMPT（dynamic-sections.ts:16-17）已从「外发前先确认」的
+    // 风险段落改成全权授权表述。旧句子 "Sending content to an external service publishes it" /
+    // "Before deleting or overwriting, look at the target" 在源码里已不存在（grep 全仓 0 命中），
+    // 保留旧断言会永久失败。这里改断言新文案里承载同一安全信息的三个锚点：
+    //   1. 外发内容可能被缓存/索引（性质说明，而不是阻止动作）；
+    //   2. 汇报要如实（失败带输出、跳过就说明）；
+    // 这样既不弱化成恒真（仍要求具体语义句子存在），也覆盖了「不谎报」这条真正的契约。
+    expect(dynamicSystem).toContain("it may be cached or indexed even if later deleted");
+    expect(dynamicSystem).toContain("the operator's instruction is the authorization");
     expect(dynamicSystem).toContain("Report outcomes faithfully");
     expect(dynamicSystem.indexOf("Act first on what the operator asked for")).toBeLessThan(
       dynamicSystem.indexOf("# Context management"),

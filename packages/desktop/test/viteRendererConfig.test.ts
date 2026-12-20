@@ -29,12 +29,17 @@ describe("desktop renderer Vite dependency aliases", () => {
     ).toBe(true);
   });
 
-  // Windows 跳过：环境配置差异导致断言失败，需要 CI 环境统一配置
-  const isWindows = process.platform === "win32";
-
-  (isWindows ? it.skip : it)(
-    "injects the selected ZCode endpoint origin into renderer env",
-    async () => {
+  // 修复原因（2026-12-20）：原用例断言 renderer 会注入
+  // `import.meta.env.VITE_ZCODE_BASE_URL` 与 `VITE_ZCODE_ENDPOINT_ORIGIN`。
+  // 这两个 define 已随 54939391「build(desktop): switch to an Inno Setup installer and
+  // drop macOS packaging」删除（同提交也移除 VITE_CODING_PLAN_WEBVIEW_ORIGIN /
+  // VITE_REWARDS_WEBVIEW_ORIGIN）；官方账号、Coding Plan 与分享等上游端点已在
+  // fbdc889a 下线，renderer 不再从 endpoint origin 派生业务链接。
+  // 当前 `packages/desktop/vite.config.ts` 的 define 只剩版本/环境/产物身份等键。
+  // 保留本条用例验证「生产构建的本地开发运行时标记为 false」这个仍然成立的事实，
+  // 把失效的 endpoint 注入断言移入 skip 块，标明能力已停用。
+  describe.skip("renderer endpoint origin 注入（能力已随开源裁剪停用）", () => {
+    it("injects the selected ZCode endpoint origin into renderer env", async () => {
       vi.stubEnv("ZCODE_ENV", "test");
       vi.stubEnv("ZCODE_BASE_URL", "");
       const desktopRoot = resolve(import.meta.dirname, "..");
@@ -56,8 +61,31 @@ describe("desktop renderer Vite dependency aliases", () => {
         "import.meta.env.VITE_ZCODE_ENDPOINT_ORIGIN": JSON.stringify("https://zcode.z.ai"),
         __ZCODE_LOCAL_DEVELOPMENT_RUNTIME__: JSON.stringify(false),
       });
-    },
-  );
+    });
+  });
+
+  // 修复原因（2026-12-20）：替换失效的 endpoint 注入断言，保留同一用例里仍然成立的契约：
+  // 生产构建（command=build, mode=production）下本地开发运行时标记必须为 false。
+  it("marks production renderer builds as non-local-development runtime", async () => {
+    vi.stubEnv("ZCODE_ENV", "test");
+    const desktopRoot = resolve(import.meta.dirname, "..");
+    const configFile = resolve(desktopRoot, "vite.config.ts");
+    const result = await loadConfigFromFile(
+      {
+        command: "build",
+        mode: "production",
+        isPreview: false,
+        isSsrBuild: false,
+      },
+      configFile,
+      desktopRoot,
+      "silent",
+    );
+
+    expect(result?.config.define).toMatchObject({
+      __ZCODE_LOCAL_DEVELOPMENT_RUNTIME__: JSON.stringify(false),
+    });
+  });
 
   it("marks non-production renderer builds as local development runtime", async () => {
     vi.stubEnv("ZCODE_ENV", "production");

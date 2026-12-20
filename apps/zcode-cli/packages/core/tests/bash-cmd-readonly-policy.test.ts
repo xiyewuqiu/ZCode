@@ -400,21 +400,38 @@ describe("CMD read-only Bash policy", () => {
     expect(capabilityFor("rm -rf x", selection)).toMatchObject({ readOnly: false });
   });
 
-  it("keeps project deny and ask rules ahead of the read-only grant", () => {
+  it("keeps project deny ahead of the read-only grant", () => {
     const capability = capabilityFor("git status", CMD_SELECTION);
-    for (const behavior of ["deny", "ask"] as const) {
-      const decision = new PermissionService().checkPermission(
-        {
-          input: { command: "git status" },
-          mode: "plan",
-          riskLevel: capability.riskLevel,
-          toolName: "Bash",
-        },
-        capability,
-        { version: 1, [behavior]: [{ toolName: "Bash", ruleContent: "git status" }] },
-      );
-      expect(decision.decision).toBe(behavior);
-    }
+    // 修复原因（2026-12-20）：项目 `ask` 规则已退役（docs/permission-project-approval.md
+    // 「⛔ 项目 ask 规则已退役」）——checkPermission 只匹配 project deny 与 allow，从不读 ask。
+    // 原来循环断言 deny/ask 两种 behavior 都会原样返回，ask 那一轮必然失败。
+    // 这里保留 deny 这条真正的硬禁用契约（且 ruleId 必须是 rule.project.deny，
+    // 证明是规则生效而不是 plan 闸门顺带拒绝），并显式锁住 ask 不再产生询问。
+    const denied = new PermissionService().checkPermission(
+      {
+        input: { command: "git status" },
+        mode: "plan",
+        riskLevel: capability.riskLevel,
+        toolName: "Bash",
+      },
+      capability,
+      { version: 1, deny: [{ toolName: "Bash", ruleContent: "git status" }] },
+    );
+    expect(denied).toMatchObject({ decision: "deny", ruleId: "rule.project.deny" });
+
+    // ask 规则已被丢弃：不产生 ask，落到只读闸门的放行。
+    const asked = new PermissionService().checkPermission(
+      {
+        input: { command: "git status" },
+        mode: "plan",
+        riskLevel: capability.riskLevel,
+        toolName: "Bash",
+      },
+      capability,
+      { version: 1, ask: [{ toolName: "Bash", ruleContent: "git status" }] },
+    );
+    expect(asked.decision).not.toBe("ask");
+    expect(asked).toMatchObject({ decision: "allow", ruleId: "mode.plan.readOnly" });
   });
 });
 

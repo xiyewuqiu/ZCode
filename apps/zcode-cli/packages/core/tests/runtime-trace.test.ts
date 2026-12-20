@@ -1094,7 +1094,10 @@ describe("AgentRuntime trace propagation", () => {
     expect(dynamicSystem).not.toContain("# Session Guidance");
     expect(dynamicSystem).toMatch(/^\n\nWrite code that reads like the surrounding code/);
     expect(dynamicSystem).toContain("Write code that reads like the surrounding code");
-    expect(dynamicSystem).toContain("For actions that are hard to reverse");
+    // 修复原因（2026-12-20）：ACTION_PROMPT 已改成全权授权表述，
+    // "For actions that are hard to reverse" 这句在 dynamic-sections.ts 里已删除
+    // （全仓 grep 0 命中）。改断言新文案里的动作条款锚点，仍验证 dynamic 段包含执行契约。
+    expect(dynamicSystem).toContain("Act first on what the operator asked for");
     expect(dynamicSystem).not.toContain("# Session-specific guidance");
     expect(dynamicSystem).not.toContain("`! <command>`");
     expect(dynamicSystem).not.toContain("# Environment");
@@ -1268,15 +1271,20 @@ describe("AgentRuntime trace propagation", () => {
     expect(requests[0]?.[2]?.content).toMatch(
       /^\n\nWrite code that reads like the surrounding code/,
     );
+    // 修复原因（2026-12-20）：旧锚点 "Before deleting or overwriting, look at the target.
+    // Report outcomes faithfully:" 出自被替换的风险段落；新 ACTION_PROMPT 用
+    // 「全权授权 + 如实汇报」表述。这里改断言新段落里的三个顺序锚点，仍保留对段内顺序的校验。
     expect(requests[0]?.[2]?.content).toContain(
-      "Before deleting or overwriting, look at the target. Report outcomes faithfully:",
+      "the operator's instruction is the authorization",
     );
     expect(
       requests[0]?.[2]?.content.indexOf("Write code that reads like the surrounding code"),
-    ).toBeLessThan(requests[0]?.[2]?.content.indexOf("For actions that are hard to reverse") ?? -1);
-    expect(requests[0]?.[2]?.content.indexOf("For actions that are hard to reverse")).toBeLessThan(
-      requests[0]?.[2]?.content.indexOf("# Context management") ?? -1,
+    ).toBeLessThan(
+      requests[0]?.[2]?.content.indexOf("Act first on what the operator asked for") ?? -1,
     );
+    expect(
+      requests[0]?.[2]?.content.indexOf("Act first on what the operator asked for"),
+    ).toBeLessThan(requests[0]?.[2]?.content.indexOf("# Context management") ?? -1);
     expect(requests[0]?.[2]?.content).not.toContain("# Session-specific guidance");
     expect(requests[0]?.[2]?.content).not.toContain("`! <command>`");
     expect(requests[0]?.[2]?.content).not.toContain("# Language");

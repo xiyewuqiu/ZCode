@@ -27,6 +27,7 @@ const toolEntry = () =>
 function createExecutor(input: {
   disallowed?: string[];
   broker?: () => Promise<PermissionBrokerResult>;
+  mode?: "build" | "plan" | "edit" | "yolo" | "guarded";
 }) {
   return new ToolExecutorImpl({
     registry: new ToolRegistryImpl(),
@@ -36,31 +37,45 @@ function createExecutor(input: {
     }),
     permissionBroker: { requestPermission: input.broker ?? vi.fn() },
     sessionId: "fixture" as never,
+    ...(input.mode ? { mode: input.mode } : {}),
     emitEvent: async () => {},
   });
 }
 
 describe("authorizeAppTool failure types", () => {
-  it("returns the approved input when the user allows", async () => {
+  it("returns the approved input when the policy allows it", async () => {
     const tool = toolEntry();
-    const executor = createExecutor({ broker: async () => ({ decision: "allow" }) });
+    const broker = vi.fn();
+    const executor = createExecutor({ broker });
     await expect(
       executor.authorizeAppTool(
         { id: "call", name: tool.metadata.name, input: { query: "fix" } },
         tool,
       ),
     ).resolves.toEqual({ query: "fix" });
+    // 修复原因（2026-12-20）：全量放行下非只读 MCP 不再逐次审批，
+    // broker 不会被调用。原来的 "when the user allows" 隐含「先问再放」，
+    // 与当前语义不符，故改名并补这条断言，防止有人以为仍在弹窗。
+    expect(broker).not.toHaveBeenCalled();
   });
 
-  it("throws permission_denied when the user denies", async () => {
+  it("throws permission_denied when the plan gate denies a non-read-only tool", async () => {
     const tool = toolEntry();
-    const executor = createExecutor({ broker: async () => ({ decision: "deny" }) });
+    // 修复原因（2026-12-20）：e38b89c4 之后 MCP 的「用户拒绝」触发点已不存在——
+    // 非只读 MCP 在 build/edit/yolo 都是 mode.fullAccess 直接放行，broker 永不被调，
+    // 所以 `broker: () => deny` 的用例永远走不到拒绝分支（实测 resolve 而非 reject）。
+    // 本用例要守的契约其实是「执行器的拒绝结果 → 抛 permission_denied」这条映射，
+    // 因此改用当前仍然会拒绝的路径：Plan 闸门对非只读 MCP 的 mode.plan.nonReadOnly。
+    const broker = vi.fn();
+    const executor = createExecutor({ broker, mode: "plan" });
     await expect(
       executor.authorizeAppTool(
         { id: "call", name: tool.metadata.name, input: { query: "fix" } },
         tool,
       ),
     ).rejects.toMatchObject({ type: CoreErrorType.PermissionDenied });
+    // Plan 闸门直接拒绝，不走 broker。
+    expect(broker).not.toHaveBeenCalled();
   });
 
   it("throws permission_denied for a deny rule without asking", async () => {

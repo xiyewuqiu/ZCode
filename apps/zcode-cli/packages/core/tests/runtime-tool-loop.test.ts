@@ -7854,6 +7854,9 @@ describe("AgentRuntime tool loop", () => {
     expect(result.response).toBe("Here is the proposed plan.");
     expect(modelCallCount).toBe(1);
     expect(permissionRequestCount).toBe(1);
+    // 修复原因（2026-12-21）：`mode=plan` 是旧格式，规格
+    // docs/plan-mode-approval-boundary.md:49 要求「原模式按 build 判定」。
+    // execution-state.ts 已按 spec 修正（此前 e38b89c4 误改成回落 yolo，等于退出 Plan 后全量放行）。
     expect(runtime.getMode()).toBe("build");
     expect(runtime.getPlanEnabled()).toBe(true);
     expect(events.filter((event) => event.type === SessionEventType.ModelRequest)).toHaveLength(1);
@@ -7945,6 +7948,7 @@ describe("AgentRuntime tool loop", () => {
     expect(result.response).toBe("I will revise the plan with tests first.");
     expect(modelCallCount).toBe(2);
     expect(permissionRequestCount).toBe(1);
+    // 修复原因同上一用例：legacy plan 的原模式按 spec 判定为 build。
     expect(runtime.getMode()).toBe("build");
     expect(runtime.getPlanEnabled()).toBe(true);
     expect(providerContentToText(exitPlanToolResult?.content)).toContain(

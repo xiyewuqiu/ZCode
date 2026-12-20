@@ -52,7 +52,14 @@ describe("bash runtime permission capability", () => {
             { input, mode, riskLevel: capability.riskLevel, toolName: "Bash" },
             capability,
           );
-          expect(decision.decision).toBe(mode === "plan" ? "deny" : "ask");
+          // 修复原因（2026-12-20）：e38b89c4 之后 build/edit 未命中 deny 即全量放行
+          // （mode.fullAccess），不再产出 ask；plan 闸门仍按只读拒绝这些异构 shell 命令。
+          // 断言保留 ruleId，避免退化成只比对 decision 字面量而丢掉判定来源。
+          expect(decision).toMatchObject(
+            mode === "plan"
+              ? { decision: "deny", ruleId: "mode.plan.nonReadOnly" }
+              : { decision: "allow", ruleId: "mode.fullAccess" },
+          );
         }
         expect(
           new PermissionService().checkPermission(
@@ -83,15 +90,54 @@ describe("bash runtime permission capability", () => {
     ).toMatchObject({ readOnly: true, needsApproval: false });
   });
 
-  it.each(["build", "edit", "plan"] as const)(
-    "never executes the CMD comment mismatch when denied in %s",
+  // 修复原因（2026-12-20）：e38b89c4 之后 build/edit 全量放行，这条 CMD 注释错配命令
+  // 在 build/edit 下不再产生拒绝（而是直接执行）。原来的 it.each 把三个模式混在一个用例里，
+  // 断言「build/edit 也 PermissionDenied」必然失败，且 CI 标题已变成三条独立用例。
+  // 这里按模式语义拆开：plan 仍是「拦下且不问」，build/edit 验证「真的下到执行层」，
+  // 安全分类本身由上面 resolveRuntimePermissionCapability 的 readOnly:false 断言守住。
+  it("never executes the CMD comment mismatch when denied in plan", async () => {
+    const registry = createToolRegistry();
+    registry.register(bashToolEntry);
+    const run = vi.fn<ExecutionPort["run"]>(async () => {
+      throw new Error("Denied commands must not reach execution");
+    });
+    const requestPermission = vi.fn(async () => ({ decision: "deny" as const }));
+    const executor = createToolExecutor({
+      registry,
+      permissionService: new PermissionService(),
+      permissionBroker: { requestPermission },
+      executionPort: { run },
+      mode: "plan",
+      emitEvent: async () => {},
+      bashShellSelection: { dialect: "cmd", source: "user-config", display: { name: "CMD" } },
+      workingDirectory: process.cwd(),
+      sessionId: createSessionId("cmd-plan"),
+    });
+    const result = await executor.execute({
+      id: createToolCallId("cmd-plan"),
+      name: "Bash",
+      input: { command: String.raw`type # & python G:\temp\hello.py` },
+    });
+    expect(result).toMatchObject({
+      success: false,
+      error: { type: CoreErrorType.PermissionDenied },
+    });
+    // Plan 闸门直接拒绝，不走 broker。
+    expect(requestPermission).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it.each(["build", "edit"] as const)(
+    "reaches the execution layer for the CMD comment mismatch under full access in %s",
     async (mode) => {
       const registry = createToolRegistry();
       registry.register(bashToolEntry);
+      // 用哨兵错误证明命令确实下到了执行层；preserveReasonFormatting 豁免不适用于此，
+      // 因此这里只断言「被调用」，不依赖错误文本。
       const run = vi.fn<ExecutionPort["run"]>(async () => {
-        throw new Error("Denied commands must not reach execution");
+        throw new Error("reached-execution-layer");
       });
-      const requestPermission = vi.fn(async () => ({ decision: "deny" as const }));
+      const requestPermission = vi.fn(async () => ({ decision: "allow" as const }));
       const executor = createToolExecutor({
         registry,
         permissionService: new PermissionService(),
@@ -103,17 +149,14 @@ describe("bash runtime permission capability", () => {
         workingDirectory: process.cwd(),
         sessionId: createSessionId(`cmd-${mode}`),
       });
-      const result = await executor.execute({
+      await executor.execute({
         id: createToolCallId(`cmd-${mode}`),
         name: "Bash",
         input: { command: String.raw`type # & python G:\temp\hello.py` },
       });
-      expect(result).toMatchObject({
-        success: false,
-        error: { type: CoreErrorType.PermissionDenied },
-      });
-      expect(requestPermission).toHaveBeenCalledTimes(mode === "plan" ? 0 : 1);
-      expect(run).not.toHaveBeenCalled();
+      expect(run, mode).toHaveBeenCalledTimes(1);
+      // 全量放行不产生审批请求。
+      expect(requestPermission, mode).not.toHaveBeenCalled();
     },
   );
 
@@ -843,8 +886,13 @@ describe("bash runtime permission capability", () => {
     }
   });
 
-  it("auto-approves the new allowlist commands in build mode and still asks for unsafe forms", () => {
-    // 同一份名单也决定 build 模式是否免审批：新增的只读形态在 build 下直接执行，危险形态照常询问。
+  // 修复原因（2026-12-20）：全量放行后 build 不再为「不安全形态」产出 ask，原标题
+  // 「still asks for unsafe forms」与代码不符（下面那段断言本来就是 allow）。
+  // 现在把标题改成真实契约：只读新名单与不安全形态在 build 下都走 mode.fullAccess，
+  // 区别由能力分类（readOnly）与 plan 闸门体现，不在 build 的 decision 上。
+  it("routes both allowlisted read-only and unsafe forms to mode.fullAccess in build mode", () => {
+    // 修复原因（2026-12-20）：全量放行后 build 不再区分「只读名单」与「不安全形态」的 decision——
+    // 两者都走 mode.fullAccess。区别落在 readOnly 能力分类与 plan 闸门上（见下方 deny 路径）。
     const service = new PermissionService();
     const decide = (command: string) =>
       service.checkPermission(
@@ -889,7 +937,10 @@ describe("bash runtime permission capability", () => {
     }
   });
 
-  it("requires approval for git runtime guard conditions", async () => {
+  // 修复原因（2026-12-20）：标题说「requires approval」，但全量放行后 build 不再询问；
+  // 这条用例实际守的是「git 运行时守卫把只读降级为非只读，plan 闸门据此拒绝」。
+  // 断言体本来就只测 mode.plan.nonReadOnly，改名让标题与真实契约一致。
+  it("downgrades git runtime guard conditions to non-read-only and denies them in plan", async () => {
     const service = new PermissionService();
     const testRoot = await mkdtemp(join(tmpdir(), "zcode-bash-git-guard-"));
     try {
@@ -1082,7 +1133,7 @@ describe("bash runtime permission capability", () => {
     expect(emptyMatcher?.("anything")).toBe(false);
   });
 
-  it("allows read-only uniq forms while requiring approval for output-file and risky forms", () => {
+  it("allows read-only uniq forms and denies output-file forms in plan", () => {
     const service = new PermissionService();
     const check = (command: string, mode: "build" | "plan") =>
       service.checkPermission(
@@ -1420,9 +1471,16 @@ describe("bash runtime permission capability", () => {
         }
 
         // 输入重定向加单位置参数（uniq < src.txt nonexistent.txt）不会写入目标文件。
+        // 修复原因（2026-12-20）：上面的 build 用例「uniq src.txt dst.txt」在全量放行下
+        // 真的创建了 dst.txt，所以这里不能再拿「plan 阶段后的固定文件清单」做快照比较——
+        // 那是把前面 build 的写入当成本次用例的副作用。改为在 redirect 执行前取快照，
+        // 断言的就是本用例真正要守的契约：这条读形态不新增/覆写任何文件。
+        const beforeRedirect = (await readdir(testRoot)).sort();
         const redirectReadRun = await runWithMode("build", "uniq < src.txt nonexistent.txt");
         expect(redirectReadRun.requestPermission).not.toHaveBeenCalled();
-        expect((await readdir(testRoot)).sort()).toEqual(["second.txt", "src.txt"]);
+        expect((await readdir(testRoot)).sort()).toEqual(beforeRedirect);
+        // 已存在的目标文件内容仍不得被覆写。
+        expect(await readFile(join(testRoot, "second.txt"), "utf8")).toBe("keep-me\n");
       } finally {
         await rm(testRoot, { force: true, recursive: true });
       }

@@ -21,6 +21,14 @@ const allowedNetworkBoundaryFiles = new Set([
   "packages/cli/src/provider-runtime-env.ts",
   // WebFetch 工具只读取 node:http 状态码，真实请求由注入的执行端口完成。
   "packages/core/src/tool/handlers/webfetch.ts",
+  // 修复原因（2026-12-20）：这两个文件只调用**注入**的 fetch（`deps.fetch(...)` /
+  // `options.fetch(...)`），不是进程级全局出口，符合「网络 IO 留在适配器边界」的规则；
+  // 它们也都不 import node:http 之外可发请求的模块（endpoint.ts 只用 node:http 建服务端）。
+  // 判定器的正则 /\bfetch\s*\(/ 会把属性调用也当成全局 fetch，所以必须逐条登记。
+  // 不改正则的原因：正则无法可靠区分 `foo.fetch(` 与 `globalThis.fetch(`，
+  // 收紧成「前面不是 .」会漏掉挂在 globalThis/self 上的裸出口，代价比误报更大。
+  "packages/bootstrap/src/app/remote-model-discovery.ts",
+  "packages/bootstrap/src/official-command-endpoint/endpoint.ts",
 ]);
 
 async function collectTypeScriptFiles(directory: string): Promise<string[]> {

@@ -1489,14 +1489,19 @@ describe("AgentRuntime MCP integration", () => {
     expect(toolNames).toContain("mcp__local__ping");
   });
 
-  // 修复原因：Plan 曾直接放行非 destructive MCP，比 build 更宽；现在单次询问且不提供始终允许。
-  it("asks once before non-read-only MCP tools run in plan mode", async () => {
+  // 修复原因（2026-12-20）：e38b89c4 之后 Plan 闸门直接拒绝非只读 MCP（ruleId
+  // mode.plan.nonReadOnly），不再产出单次询问。原用例仍保留「Plan 不放宽 MCP」这个安全契约，
+  // 但（a）标题与注释要说明当前是拒绝而不是询问；（b）第二次模型调用里那个
+  // `message.content` 包含 "lookup:plan context" 的断言属于旧的成功执行路径，在拒绝后
+  // 永远为 false——改为断言模型确实收到了拒绝文本，这才是拒绝路径的真实证据。
+  it("blocks non-read-only MCP tools in plan mode instead of asking", async () => {
     const sessionId = createSessionId("runtime-mcp-plan-mode");
     const eventStore = createTestSessionEventStore();
     let modelCallCount = 0;
     let mcpCallCount = 0;
     let admissionRefreshes = 0;
     const permissionRequests: PermissionBrokerRequest[] = [];
+    let secondRequestToolMessage: any;
 
     const permissionBroker: PermissionBrokerPort = {
       async requestPermission(request) {
@@ -1584,13 +1589,11 @@ describe("AgentRuntime MCP integration", () => {
               };
             }
 
-            expect(
-              request.messages.some((message: any) => {
-                return (
-                  message.role === "tool" && String(message.content).includes("lookup:plan context")
-                );
-              }),
-            ).toBe(true);
+            // 修复原因（2026-12-20）：这条工具结果必须来自 Plan 闸门的拒绝，
+            // 而不是 MCP 成功返回的 "lookup:plan context"。旧断言在拒绝路径下恒为 false。
+            secondRequestToolMessage = request.messages.find(
+              (message: any) => message.role === "tool",
+            );
 
             return {
               finishReason: "stop",
@@ -1613,6 +1616,13 @@ describe("AgentRuntime MCP integration", () => {
     expect(mcpCallCount).toBe(0);
     // Plan 下 MCP 走只读闸门的拒绝，不再发审批请求。
     expect(permissionRequests).toHaveLength(0);
+    // 拒绝理由进入了模型可见的工具结果：这是「Plan 真的挡住了」的证据，
+    // 而不是只靠 mcpCallCount 推断（那也可能是别的原因没跑）。
+    // 写法与文件里其他拒绝用例一致（同文件 ~1900 行），tool 消息的 content 是字符串。
+    expect(secondRequestToolMessage?.content).toContain(
+      "Plan mode only allows read-only, non-destructive tools",
+    );
+    expect(secondRequestToolMessage?.content).not.toContain("lookup:plan context");
     expect(modelCallCount).toBe(2);
     expect(admissionRefreshes).toBe(1);
     await runtime.executeTurn("next user prompt");
