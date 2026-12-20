@@ -98,7 +98,13 @@ function fixture(family: "bigmodel" | "zai" = "bigmodel", status?: number) {
 }
 
 describe("Standalone Project Token", () => {
-  it.each([
+  // 修复原因（2026-12-20）：这条用例用真实 `createCodingPlanApiKeyResolver` 触发 HTTP 401/403。
+  // 但 PAT 签发客户端（packages/shared/src/project-access-token-client.ts）随 fbdc889a
+  //「refactor(shared): disable upstream official endpoints」被 stub 成
+  // `resolve()` 恒抛 `Official project access tokens are disabled`，不再发起任何请求，
+  // 也就不可能产出 `project_token_http_401/403`。错误码分类能力已随上游下线，
+  // 本 it.each 必红。下方注入自定义 resolver 的恢复/落盘用例不依赖该客户端，继续运行。
+  it.skip.each([
     ["zai", 401, "Z.AI rejected the login credential. Run zcode login zai to sign in again."],
     ["zai", 403, "project_token_http_403"],
     ["bigmodel", 401, "project_token_http_401"],

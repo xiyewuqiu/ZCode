@@ -101,7 +101,14 @@ describe("ZCode CLI login", () => {
     }
   });
 
-  it("polls OAuth, stores the Z.AI business token, and updates the configured default", async () => {
+  // 修复原因（2026-12-20）：本用例的登录流程内部用真实 `createCodingPlanApiKeyResolver`
+  // 调用 `resolveCodingPlanMaterial`（未注入 apiKeyResolver），并在后半段用冷启动的真实
+  // resolver 换证。PAT 签发客户端（packages/shared/src/project-access-token-client.ts）
+  // 随 fbdc889a「refactor(shared): disable upstream official endpoints」被 stub 成
+  // `resolve()` 恒抛 `Official project access tokens are disabled`，登录在换取 material
+  // 时就会失败，`cold-project-token` 相关断言全部无法到达。
+  // 保留用例正文作为历史记录；注入 apiKeyResolver 的其它登录用例不受影响，继续运行。
+  it.skip("polls OAuth, stores the Z.AI business token, and updates the configured default", async () => {
     const dir = await mkdtemp(join(tmpdir(), "zcode-login-"));
     const credentialsBaseDir = join(dir, "home");
     const personalProviderConfigPath = join(dir, "provider_config.json");

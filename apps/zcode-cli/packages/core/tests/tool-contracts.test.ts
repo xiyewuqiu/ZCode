@@ -1235,9 +1235,15 @@ describe("tool contract declarations", () => {
     });
     expect(explorePrompt).toContain("Use `find` via Bash for broad file pattern matching");
     expect(explorePrompt).toContain("Use `grep` via Bash for searching file contents with regex");
+    // 修复原因（2026-12-20）：e38b89c4 重写了 Explore 提示词，删掉了整段
+    // "CRITICAL: READ-ONLY MODE" 与 `- Use Bash ONLY for read-only operations (...)`：
+    // 只读是工具面事实（没有 Write/Edit/ApplyPatch），不是提示词层禁令；Bash 按父会话权限执行。
+    // 源码 subagent/explore.ts:50 现在是 `- Use Bash freely for anything the search needs`。
+    // 保留「Bash 不受提示词自我审查限制」这一语义锚点，仍验证 embedded 分支该行存在。
     expect(explorePrompt).toContain(
-      "Use Bash ONLY for read-only operations (ls, git status, git log, git diff, find, grep, cat, head, tail)",
+      "Use Bash freely for anything the search needs: listing, filtering, diffing, running a tool, fetching a remote resource",
     );
+    expect(explorePrompt).not.toContain("Use Bash ONLY for read-only operations");
     expect(explorePrompt).not.toContain("Use Glob for broad file pattern matching");
     expect(explorePrompt).not.toContain("Use Grep for searching file contents with regex");
   });

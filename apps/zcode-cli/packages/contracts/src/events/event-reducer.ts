@@ -129,22 +129,24 @@ export class EventReducer {
 
     [EventTypes.SessionModeChanged]: (p, e) => {
       const payload = e.payload as SessionModeChangedPayload;
+      // 修复原因（2026-12-21）：原来这里硬编码 `mode: "yolo"`，无视用户实际批准的
+      // `payload.mode`。用户批的是 guarded 时，队列项被标成 yolo——比授权更宽。
+      // 规格 docs/permission-project-approval.md:191 要求「批量切换为用户提交的
+      // `guarded` 或 `yolo`」，即用真实值。
+      // 同仓 v4 投影（bootstrap/src/zcode-protocol-v4/product-projection.ts:5098）
+      // 本来就正确使用 payload.mode，两套投影此前不一致。
+      //
+      // `payload.mode` 是 CollaborationMode（含 "auto"），而 TurnInputIntentMetadata.mode
+      // 的联合类型不含 "auto"（session.port.ts:428）。"auto" 是内部保留值、UI 不会提交，
+      // 但类型上必须收窄：落到 "build"（保守默认），而不是断言强转。
+      const grantedIntentMode = payload.mode === "auto" ? "build" : payload.mode;
       return {
         ...p,
         ...(payload.permissionGrant
           ? {
               pendingSteerInputs: p.pendingSteerInputs.map((item) =>
                 payload.permissionGrant!.queueItemIds.includes(item.pendingInputId) && item.intent
-                  ? {
-                      ...item,
-                      // 修复原因（2026-12-21）：原来这里硬编码 `mode: "yolo"`，无视用户实际批准的
-                      // `payload.mode`。用户批的是 guarded 时，队列项被标成 yolo——比授权更宽。
-                      // 规格 docs/permission-project-approval.md:191 要求「批量切换为用户提交的
-                      // `guarded` 或 `yolo`」，即用真实值。
-                      // 同仓 v4 投影（bootstrap/src/zcode-protocol-v4/product-projection.ts:5098）
-                      // 本来就正确使用 payload.mode，两套投影此前不一致。
-                      intent: { ...item.intent, mode: payload.mode },
-                    }
+                  ? { ...item, intent: { ...item.intent, mode: grantedIntentMode } }
                   : item,
               ),
             }

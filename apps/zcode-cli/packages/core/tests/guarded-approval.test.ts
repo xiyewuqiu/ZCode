@@ -541,8 +541,9 @@ describe("Guarded executor authorization boundary", () => {
       // 同时修正本用例的取样范围：entry.resolvePermissionCapability 也会被
       // emitToolCallStarted 的 resolveToolCallCapabilityFlags 调用一次，那条路径
       // 只传 runtimeScope/cwd/shell（permission-capability.ts:41-51），本来就没有 mode。
-      // 原来对**所有**取样断言 mode 必然失败。判权上下文只认带 mode 的那些，
-      // 用「判权次数 + 被判权输入顺序」锁住重判真的发生了，而不是靠恒真过滤。
+      // 原来对**所有**取样断言 mode 必然失败。这里把判权取样与能力事件取样分开：
+      // 判权取样必须至少两次、首轮是原输入、并且包含 hook 改写后的输入，
+      // 用这三点锁住「重判真的发生了」，而不是靠恒真过滤或只看次数。
       const contexts: {
         input: unknown;
         context: ToolRuntimePermissionCapabilityContext;

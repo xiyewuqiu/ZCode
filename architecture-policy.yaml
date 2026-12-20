@@ -1953,6 +1953,10 @@ exceptions:
     rule: unmanaged-new-file
     paths: [packages/shared/src/execution-state.ts]
     reason: 该文件首次入库 2026-09-21（872ad960），晚于 newFilesEnforcedSince 2026-09-10，故一直被当作「新增」；本次只修 legacy  的回退值（按 docs/plan-mode-approval-boundary.md:49 从 yolo 改回 build），不新增导入、不改模块边界，不接管整个 shared 未受管包。
+  - id: workflow-actor-legacy-plan-mode
+    rule: unmanaged-new-file
+    paths: [apps/zcode-cli/packages/bootstrap/src/app/workflow-actor-permission.ts]
+    reason: 该文件首次入库 2026-10-10（aac47556），晚于 newFilesEnforcedSince 2026-09-10，故一直被当作「新增」；本次只修 legacy plan 的子代理权限映射（yolo → build，依据 docs/dynamic-workflow/launch.md:1093 与本函数 JSDoc），不新增导入、不改模块边界，不接管整个 zcode-cli 未受管目录。
   - id: context-engine-sqlite-store-size
     rule: max-file-lines
     paths: [packages/context-engine/src/sqliteStore.ts]
