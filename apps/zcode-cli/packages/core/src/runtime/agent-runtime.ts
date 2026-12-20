@@ -315,7 +315,14 @@ export class AgentRuntime {
       ...config,
       modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
     };
-    Object.assign(this.config, resolveExecutionState(config));
+    // 修复原因（2026-12-21）：这里是 **runtime 构造**，`config` 可能来自冷恢复的持久化载荷
+    //（历史会话可能存着旧格式的 `mode: "plan"`）。此类输入按 legacyRead 处理：规格
+    // docs/plan-mode-approval-boundary.md:49 要求「旧会话的 mode=plan 没有记录原模式，
+    // 原模式按 build 判定」。
+    // 必须与「实时切换到 Plan」区分——后者走 updateConfig（methods/config.ts:58-59），
+    // 那里不传 legacyRead，保留用户原模式；否则 yolo/guarded/edit 用户一进 Plan 就被降权
+    //（这是 2026-12-21 引入又被 runtime-config-plan-mode.test.ts 抓住的 bug）。
+    Object.assign(this.config, resolveExecutionState(config, undefined, { legacyRead: true }));
     const definitions = createTurnAgentDefinitions(
       deps.getAgentDefinitions ??
         createAgentDefinitionsReader(this.config.subagents?.profiles ?? [], {
