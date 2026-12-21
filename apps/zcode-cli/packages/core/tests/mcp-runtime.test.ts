@@ -470,7 +470,8 @@ describe("AgentRuntime MCP integration", () => {
     }
   });
 
-  it("waits only for the target server and revalidates cached tools before permission", async () => {
+  // 用例预算 30s 严格大于 waitForCondition 的 10s 窗口，避免窗口未满就被默认 5000ms 掐死。
+  it("waits only for the target server and revalidates cached tools before permission", { timeout: 30_000 }, async () => {
     const sessionId = createSessionId("runtime-mcp-cached-live-preflight");
     const serverReady = deferred<{ timedOut: boolean }>();
     const waitCalls: { serverName: string; timeoutMs: number }[] = [];
@@ -675,7 +676,8 @@ describe("AgentRuntime MCP integration", () => {
     expect(waitCalls).toEqual([{ reconnect: true, reauthorize: true }]);
   });
 
-  it("keeps remote workspaces on the cold path until remote session identity is available", async () => {
+  // 用例预算 30s 严格大于 waitForCondition 的 10s 窗口，避免窗口未满就被默认 5000ms 掐死。
+  it("keeps remote workspaces on the cold path until remote session identity is available", { timeout: 30_000 }, async () => {
     const sessionId = createSessionId("runtime-mcp-remote-cold");
     const startup = deferred<McpConnectionSnapshot>();
     let catalogPrepareCount = 0;
@@ -736,7 +738,8 @@ describe("AgentRuntime MCP integration", () => {
     expect(modelRequestCount).toBe(1);
   });
 
-  it("does not register or cache a startup that resolves after shutdown began", async () => {
+  // 用例预算 30s 严格大于 waitForCondition 的 10s 窗口，避免窗口未满就被默认 5000ms 掐死。
+  it("does not register or cache a startup that resolves after shutdown began", { timeout: 30_000 }, async () => {
     const sessionId = createSessionId("runtime-mcp-late-startup-after-shutdown");
     const startup = deferred<McpConnectionSnapshot>();
     let publishCount = 0;
@@ -878,7 +881,8 @@ describe("AgentRuntime MCP integration", () => {
     expect(toolNames[0]?.some((name) => name.startsWith("mcp__"))).toBe(false);
   });
 
-  it("waits for MCP startup by default even when the port exposes tool snapshots", async () => {
+  // 用例预算 30s 严格大于 waitForCondition 的 10s 窗口，避免窗口未满就被默认 5000ms 掐死。
+  it("waits for MCP startup by default even when the port exposes tool snapshots", { timeout: 30_000 }, async () => {
     const sessionId = createSessionId("runtime-mcp-snapshot-blocking");
     const startup = deferred<McpConnectionSnapshot>();
     const toolNames: string[][] = [];
@@ -956,7 +960,8 @@ describe("AgentRuntime MCP integration", () => {
       // 自动任务无人可交互，即使会话策略是 background 也必须等启动结束。
       const turn = runtime.executeTurn("automatic task", undefined, attribution);
       // 启动未释放前模型请求不得发出；background 不等待时这里会先看到模型请求。
-      await expect(waitForCondition(() => toolNames.length > 0)).rejects.toThrow("Timed out");
+      // 负向断言：这里要证明「这段时间内模型请求没发生」，必须用短观察窗，不能用正向等待的超时窗口。
+      await expectConditionNeverTrue(() => toolNames.length > 0);
       snapshot.local = { status: mcpStatus("connected"), tools: [liveTool], toolsVersion: "c1:1" };
       startup.resolve({ statuses: { local: mcpStatus("connected") }, tools: [liveTool] });
       await turn;
@@ -1401,7 +1406,8 @@ describe("AgentRuntime MCP integration", () => {
                 toolCall: { id: "lookup", name: "mcp__a__lookup", input: {} },
               };
               // MCP 必须等流结束、经执行前校验后才调用；提前执行会在这里被看到。
-              await expect(waitForCondition(() => mcpCallCount > 0)).rejects.toThrow("Timed out");
+              // 负向断言：观察窗内 mcpCallCount 必须保持 0，用短窗口而非正向等待的超时窗口。
+              await expectConditionNeverTrue(() => mcpCallCount > 0);
               callsBeforeFinish = mcpCallCount;
               yield { type: "finish", finishReason: "tool-calls", usage: {} };
               return;
@@ -2000,12 +2006,45 @@ async function waitForEvent(
   throw new Error(`Timed out waiting for event: ${type}`);
 }
 
+/**
+ * 正向等待：条件最终必须成立。
+ *
+ * 修复原因（2026-12-22）：原先各用例手写固定轮询窗口（500ms 左右），在共享 runner 上
+ * 事件循环被打断就静默失败。收敛到 vi.waitFor。
+ *
+ * 配套约束：调用它的用例必须显式声明 `{ timeout: 30_000 }`，让用例预算严格大于本窗口，
+ * 否则窗口没等满就先被 vitest 默认 5000ms 用例预算掐死，报成 "Test timed out in 5000ms"，
+ * 把真实原因（条件不成立）掩盖成超时。
+ */
 async function waitForCondition(condition: () => boolean): Promise<void> {
-  // 修复原因（2026-12-22）：同上，固定 500ms 窗口收敛到 vi.waitFor 的 10s 预算。
   await vi.waitFor(
     () => {
       expect(condition()).toBe(true);
     },
     { timeout: 10_000, interval: 10 },
   );
+}
+
+/**
+ * 负向等待：证明在观察窗内条件**始终不成立**（例如「模型流未结束前 MCP 调用不得发生」）。
+ *
+ * 修复原因（2026-12-22，run 50899126472）：负向断言与正向断言语义完全相反——它必须等满
+ * 整个窗口才有意义。此前两者共用同一个 10s 窗口，导致 mcp-runtime.test.ts:923 与 :1358
+ * 必然等满 10s，直接击穿 vitest 默认 5000ms 用例预算，报 "Test timed out in 5000ms"。
+ *
+ * 负向断言要的是「足够暴露竞态的观察窗」，不是「尽量长」：500ms 足以让本该同步发生的
+ * 越权调用暴露出来，同时不侵占用例预算。
+ */
+async function expectConditionNeverTrue(
+  condition: () => boolean,
+  observationMs = 500,
+): Promise<void> {
+  await expect(
+    vi.waitFor(
+      () => {
+        expect(condition()).toBe(true);
+      },
+      { timeout: observationMs, interval: 10 },
+    ),
+  ).rejects.toThrow("Timed out");
 }
