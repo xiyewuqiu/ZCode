@@ -261,6 +261,14 @@ Local 下还会经 DeferredToolCall 包装而丢掉 typed 声明的 strict 约�
 "Call TodoWrite directly using its normal tool call"，模型改为直接调用即可。
 其余已注册内置工具统一在各自 metadata 声明 shouldDefer: true，
 包括 ZCode 工作流（含 FillWorkflowHole）、OffPeak、TodoRead、CronUpdate、js、escalate 和子 Agent 协作工具。
+
+**Context Engine 只读检索五件套必须 defer（2026-12-22 明确）。** `search_symbols`、
+`trace_references`、`read_symbol_slice`、`get_repo_map`、`search_git_lineage` 属于纯检索/关系型
+工具：参数形态稳定、名字自解释，正是延迟加载收益最大的一类，绝不属于「高频到值得常驻」。
+`bb800d47` 注册它们时漏写 `shouldDefer`，使五件套（实测 5,643 wire 字符，约占 Local 常驻面 19%）
+常驻；`core/tests/tool-search-builtins.test.ts` 当时把它们补进 `RESIDENT_NAMES` 只是让测试与
+既成事实对齐，并不表示这是设计意图。**本 spec 是权威口径：它们必须 defer。**
+对照业界结论：Anthropic 建议只保留 3–5 个最常用工具不延迟，其余全部按需发现。
 ReplyToChannel 保留实现但不默认注册，因此不进入搜索目录或 provider 工具列表。
 Task 兼容入口保持 providerVisible: false，不因 deferred 分类而进入请求或搜索目录。
 不开启 ToolSearch 时保留完整工具集；开启时首轮只发送常驻定义，真实搜索发现后才追加

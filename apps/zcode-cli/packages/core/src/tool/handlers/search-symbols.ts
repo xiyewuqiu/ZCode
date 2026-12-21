@@ -145,6 +145,10 @@ export const searchSymbolsToolEntry: ToolEntry = {
     sideEffectScope: "none",
     riskLevel: "low",
     needsApproval: false,
+    // 修复原因（2026-12-22）：检索五件套此前漏写 shouldDefer，被当成常驻工具（实测 5,643
+    // wire 字符，约占 Local 常驻面 19%）。spec 19-tool-search.md 的权威口径是「其余已注册内置
+    // 工具统一声明 shouldDefer: true」，它们属于延迟加载收益最大的检索类，必须 defer。
+    shouldDefer: true,
   },
   handler: searchSymbolsHandler,
   inputSchema: SearchSymbolsInputJsonSchema,

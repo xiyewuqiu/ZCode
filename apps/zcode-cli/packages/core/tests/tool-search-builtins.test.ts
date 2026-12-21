@@ -24,18 +24,14 @@ const RESIDENT_NAMES = [
   "WebFetch",
   "WebSearch",
   "Write",
-  // 修复原因（2026-12-20）：bb800d47 在 tool/handlers/index.ts:107-112 注册了 Context Engine
-  // 只读检索五件套，它们的 metadata 没有 shouldDefer（exposure.ts:47 的 isDeferredTool 只认
-  // shouldDefer / mcpPresentation），因此和 Read/Grep 一样常驻，不进 ToolSearch 目录。
-  // 原期望数组漏了这五个，导致「只暴露常驻工具」与「其余都 deferLoading」两条断言同时失败。
-  // 本数组同时参与 sorted 名称比对与 shouldDefer 排除，所以按字典序插入。
-  "get_repo_map",
-  "read_symbol_slice",
-  "search_git_lineage",
-  "search_symbols",
+  // 修复原因（2026-12-22）：Context Engine 只读检索五件套（get_repo_map / read_symbol_slice /
+  // search_git_lineage / search_symbols / trace_references）此前因为漏写 shouldDefer 而常驻；
+  // bb800d47 修测试时把它们补进本数组只是让测试与既成事实对齐，不是设计意图。
+  // spec（apps/zcode-cli/docs/design/v2/tool/19-tool-search.md）要求「其余已注册内置工具统一
+  // 声明 shouldDefer: true」，它们属于检索类、延迟加载收益最大。现在它们必须 defer，
+  // 因此不在常驻名单里。
   // 只在注入 workflowSubmitPort 的 actor 会话注册；fixture 打开了 includeSubmitResult。
   "submit_result",
-  "trace_references",
 ];
 
 function fixture(embeddedSearchEnabled = false) {
