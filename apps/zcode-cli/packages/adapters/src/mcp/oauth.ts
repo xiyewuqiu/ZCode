@@ -40,6 +40,14 @@ interface CredentialSnapshot<T> {
 
 interface StoredCredentialPair {
   clientInformation?: OAuthClientInformationMixed;
+  /**
+   * 派生自 canonical 快照的 generation；只有 legacy 记录时按内容派生（见 `deriveCredentialPair`）。
+   *
+   * 修复原因（2026-12-22）：本接口此前把 `CredentialPairSnapshot.generation` 丢弃了，导致
+   * `clientInformation()` 抛 interactiveRequired 时无法把「此刻观察到的基线」交给 Phase 2。
+   * 丢掉它等价于要求 Phase 2 在入口重读，而那正是跨进程重复 DCR 的根因（§3.3）。
+   */
+  generation?: string;
   source: "canonical" | "legacy";
   tokens?: OAuthTokens;
 }
@@ -245,6 +253,8 @@ class ZCodeMcpAuthorizationCodeProvider implements OAuthClientProvider {
     this.credentialSnapshotsLoaded = true;
     this.storedCredentialPair = {
       clientInformation,
+      // 这里刚用 publishCanonicalCredentials 发布，拿它的新 generation 当快照基线。
+      generation: published.generation,
       source: "legacy",
       tokens,
     };
@@ -487,6 +497,9 @@ class ZCodeMcpAuthorizationCodeProvider implements OAuthClientProvider {
     this.storedCredentialPair = pair
       ? {
           ...(pair.clientInformation ? { clientInformation: pair.clientInformation } : {}),
+          // 修复原因（2026-12-22）：generation 必须随派生结果一起保留，否则
+          // `clientInformation()` 的 interactiveRequired 无法携带授权基线。
+          ...(pair.generation ? { generation: pair.generation } : {}),
           source: pair.source,
           ...(pair.tokens ? { tokens: pair.tokens } : {}),
         }
