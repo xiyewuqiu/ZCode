@@ -127,6 +127,24 @@ describe("MCP OAuth authorization lease", () => {
     await reclaimed?.release();
     await expect(readdir(`${leasePath}.lock`)).rejects.toMatchObject({ code: "ENOENT" });
   });
+
+  it("creates the credentials directory before locking when it does not exist yet", async () => {
+    // 修复原因（2026-12-21）：`acquireFileLock` 用不带 recursive 的 `mkdir(lockFile)` 建锁，
+    // 父目录缺失时直接 ENOENT，而 ENOENT 不是锁竞争、不会被等待循环吸收。凭据文件是懒创建的，
+    // 全新安装或首次授权时 `.zcode/v2` 尚不存在，tryAcquire 正是第一个碰这个目录的调用方，
+    // 于是整个 Phase 2 在抢锁前就失败（CI run 50693568083 的 19 条 mcp.test.ts 失败）。
+    // 本用例故意不预先建目录，锁必须自己把父目录补出来。
+    const directory = await mkdtemp(join(tmpdir(), "zcode-mcp-oauth-lease-"));
+    temporaryDirectories.push(directory);
+    const credentialsPath = join(directory, "absent", "nested", "credentials.json");
+
+    const lease = await tryAcquireAuthorizationLease({
+      credentialsFilePath: credentialsPath,
+      keyPrefix: KEY_PREFIX,
+    });
+    expect(lease).toBeDefined();
+    await lease?.release();
+  });
 });
 
 describe("MCP OAuth pending authorization record", () => {

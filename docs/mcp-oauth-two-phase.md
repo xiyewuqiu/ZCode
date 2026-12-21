@@ -330,6 +330,12 @@ tryAcquire(authz lease, attemptId)
 caller 一样收到 `EEXIST`，随后读到的 owner PID 是本进程自己且存活，因此不会误回收，正确降级为
 follower。锁路径 basename 同样只含 hash 与连字符（`mcp-oauth-<hash>.authz`）。
 
+**建目录是 tryAcquire 的前置条件。** `acquireFileLock` 用不带 `recursive` 的 `mkdir(lockFile)` 建锁目录，
+父目录不存在时直接 `ENOENT`，而 `ENOENT` 不是锁竞争、不会被等待循环吸收，整个 Phase 2 在抢锁前就失败。
+凭据文件是懒创建的，全新 workspace 或首次授权时 `~/.zcode/v2` 尚不存在，tryAcquire 正是第一个碰这个
+目录的调用方，因此它必须先 `mkdir(dirname(leasePath), { recursive: true })` 再取锁。EACCES/EPERM 等真实
+不可写仍向上抛，不静默降级为 follower。
+
 ### 4.5 pending 键必须与 attempt 绑定
 
 pending 至少包含 `attemptId`、`baselineGeneration`、`authorizationUrl`、`state`、`expiresAt`。删除必须是

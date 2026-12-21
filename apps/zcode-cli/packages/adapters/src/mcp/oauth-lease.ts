@@ -55,6 +55,13 @@ export async function tryAcquireAuthorizationLease(input: {
 }): Promise<McpOAuthAuthorizationLease | undefined> {
   const leasePath = resolveAuthorizationLeasePath(input.credentialsFilePath, input.keyPrefix);
   try {
+    // 修复原因（2026-12-21）：`acquireFileLock` 用 `mkdir(lockFile)`（不带 recursive）建锁，
+    // 父目录不存在时直接抛 `ENOENT: no such file or directory, mkdir '<dir>/<hash>.authz.lock'`。
+    // 凭据文件是懒创建的：全新安装 / 首次授权时 `~/.zcode/v2` 还不存在，而本函数正是第一个
+    // 碰这个目录的调用方，于是整个 Phase 2 在抢锁前就失败，收敛为 oauth_authorization_failed。
+    // 建目录必须发生在取锁之前。放在 try 内是为了让 EACCES/EPERM 等真实不可写与锁超时走
+    // 同一出口：锁超时降级 follower，其余仍向上抛，不静默吞掉。
+    await mkdir(dirname(leasePath), { recursive: true });
     const release = await acquireFileLock(
       leasePath,
       AUTHORIZATION_LEASE_RETRY_DELAYS_MS,
