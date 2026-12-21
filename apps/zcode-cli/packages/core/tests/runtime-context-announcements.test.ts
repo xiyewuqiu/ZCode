@@ -643,6 +643,48 @@ describe("runtime context announcements", () => {
     expect(restateContextAfterCompact(internal, [style, reset], [])).toEqual([]);
   });
 
+  it("pins governance constraints across compact so hook and goal rules survive summarization", () => {
+    // 回归（2026-12-22，arXiv 2606.22528 Governance Decay）：hook 注入与 goal 下达的约束是
+    // attachment，`isContextPrefixEntry` 对其返回 false，因此会进入摘要序列并被有损压缩吞掉。
+    // 实测约束被丢弃后违规率 38%（幸存进摘要则 0%），所以必须结构性重述，不能只靠 prompt 自觉。
+    runtime = createRuntime({ now, skillPort }, config);
+    const internal = runtime as unknown as AgentRuntimeInternal;
+    internal.latestContextBuildResult = { sections: [] } as never;
+
+    const hook = systemReminderAttachmentEntry("hook_context", "Never touch infra/ without asking.");
+    const toolHook = systemReminderAttachmentEntry(
+      "tool_hook_context",
+      "Run `pnpm lint` before commit.",
+    );
+    const goal = systemReminderAttachmentEntry(
+      "goal_state_change",
+      "Do not delete any .sql fixtures.",
+    );
+    const resumeGoal = systemReminderAttachmentEntry("resume_goal_state", "Keep the API stable.");
+
+    // 保留段里没有它们 → 全部按原样重述（顺序与声明顺序一致）。
+    expect(
+      restateContextAfterCompact(internal, [hook, toolHook, goal, resumeGoal], []).map((entry) => [
+        entry.metadata.source,
+        entry.content,
+      ]),
+    ).toEqual([
+      ["hook_context", hook.content],
+      ["tool_hook_context", toolHook.content],
+      ["goal_state_change", goal.content],
+      ["resume_goal_state", resumeGoal.content],
+    ]);
+
+    // 保留段里已有同来源 → 不重复重述。
+    expect(restateContextAfterCompact(internal, [hook, toolHook], [hook, toolHook])).toEqual([]);
+
+    // 同来源多条时只重述最近一条，与其它公告的来源去重语义一致。
+    const olderHook = systemReminderAttachmentEntry("hook_context", "Old rule.");
+    expect(
+      restateContextAfterCompact(internal, [olderHook, hook], []).map((entry) => entry.content),
+    ).toEqual([hook.content]);
+  });
+
   describe("reply language", () => {
     const languageBody = (name: string) =>
       [

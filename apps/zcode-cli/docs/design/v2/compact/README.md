@@ -97,6 +97,28 @@ Compact summary 应稳定覆盖这些信息：
 - 仍未完成的待办和不应再重复尝试的路径。
 - 对后续 agent 有用的环境、权限、模式和工具状态。
 
+#### 治理约束必须 pin，不能只靠摘要模型自觉（2026-12-22）
+
+背景：arXiv 2606.22528「Governance Decay」实测——约束在完整上下文里时违规率 0%，经过有损压缩后
+升到 30%（某些模型 59%）；**约束幸存进摘要时仍为 0%，被丢弃时 38%**。也就是说「把约束写进摘要
+prompt 并请模型逐字保留」只是概率事件，不是保证。
+
+因此本仓库的边界必须写死：
+
+- **权限规则不进消息序列，因此天然免疫**：`needsApproval` / `alwaysAsk` /
+  `requiresUserInteraction` 只存在于 ToolEntry capability 与 PermissionService，走请求的 `tools`
+  段（`tool/registry.ts`、`adapters/src/model/tool-transform.ts`），压缩只作用于 messages。
+  任何「把权限规则写进 prompt 以求保险」的改动都是**倒退**，禁止。
+- **hook 注入的约束必须进入 post-compact 重注入清单**：`hook_context` 与 `tool_hook_context` 是
+  `kind: "attachment"`，`isContextPrefixEntry` 对其返回 false（`agent/message-history.ts`），
+  因此会进入摘要序列。它们此前不在 `RESTATED_SOURCES`（`runtime/methods/context-refresh.ts`）
+  里，压缩后唯一补偿是重跑 SessionStart hook，且只匹配 matcher 命中的那些。现在要求：
+  compact 前的 `hook_context` / `tool_hook_context` 若在保留段中缺失，必须原样重述。
+- **AGENTS.md / 项目指令 / MEMORY 已有多重 pinning**（leading full block + 下一次请求 delta/full
+  + 摘要期重读磁盘），保持不变；不要为了「更保险」再加一条重复通道。
+- 摘要 prompt 里「standing operating instructions 逐字保留」的要求保留，但**它是补充、不是保证**：
+  不能因为 prompt 写了这句就省掉上面的结构性重述。
+
 Summary prompt 可以要求模型先写内部分析块，但进入 post-compact context 的内容必须是清洗后的 summary。ZCode 不应把 summary agent 的草稿推回主上下文。
 
 ### 1.5 Microcompact 和 full compact 的边界

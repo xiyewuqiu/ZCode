@@ -555,6 +555,8 @@ export function restateContextAfterCompact(
       ? restateEnvironmentAndModel(preCompactEntries, keptEntries)
       : []),
     ...restateLatestAnnouncements(preCompactEntries, keptEntries),
+    // 治理约束最后重述：顺序上排在环境/模型/风格之后，让它在请求里更靠近新内容。
+    ...restatePinnedGovernanceSources(preCompactEntries, keptEntries),
   ];
 }
 
@@ -604,6 +606,43 @@ const RESTATED_SOURCES = [
   ["output_style_instructions", OUTPUT_STYLE_RESET_REMINDER],
   ["language", LANGUAGE_CLEARED_REMINDER],
 ] as const;
+
+/**
+ * 治理类约束：压缩前存在、保留段里缺失时必须原样重述（Constraint Pinning）。
+ *
+ * 修复原因（2026-12-22）：`hook_context` / `tool_hook_context` 是 `kind: "attachment"`，
+ * `isContextPrefixEntry` 对其返回 false（agent/message-history.ts），所以它们会进入摘要序列、
+ * 被有损压缩吞掉。此前唯一的补偿是重跑 SessionStart hook，且只匹配 matcher 命中的那些——
+ * 用户写 matcher=startup 的「不要动 infra/」「提交前必须跑 X」在长会话首次 compact 后即失效。
+ * arXiv 2606.22528 实测：约束被压缩丢弃后违规率 38%（幸存进摘要则 0%），不重述就是赌模型自觉。
+ * `goal_state_change` / `resume_goal_state` 同理：用户用 /goal 下达的否定型约束一旦丢失，
+ * 没有任何自动恢复路径。这些内容没有「清除公告」语义（sentinel = 永不因哨兵跳过），丢过就补回来。
+ *
+ * 注意：权限规则（needsApproval / alwaysAsk / requiresUserInteraction）不在这里，也不该在这里——
+ * 它们只走请求的 tools 段，压缩碰不到。把权限规则往 prompt 里搬是倒退。
+ */
+const PINNED_GOVERNANCE_SOURCES = [
+  "hook_context",
+  "tool_hook_context",
+  // goal 状态同样属于「丢了就没有自动恢复路径」的治理面：它是用户用 /goal 明确下达的约束，
+  // 否定型约束（不要做 X）一旦被压掉，后续没有任何机制能把它找回来。
+  "goal_state_change",
+  "resume_goal_state",
+] as const;
+
+function restatePinnedGovernanceSources(
+  preCompactEntries: readonly RuntimeMessageEntry[],
+  keptEntries: readonly RuntimeMessageEntry[],
+): RuntimeAttachmentEntry[] {
+  const kept = lastAnnouncedAttachments(keptEntries);
+  const previous = lastAnnouncedAttachments(preCompactEntries);
+  return PINNED_GOVERNANCE_SOURCES.flatMap((source) => {
+    const latest = previous.get(source);
+    return latest && !kept.has(source)
+      ? [systemReminderAttachmentEntry(source, latest.content)]
+      : [];
+  });
+}
 
 function restateLatestAnnouncements(
   preCompactEntries: readonly RuntimeMessageEntry[],
