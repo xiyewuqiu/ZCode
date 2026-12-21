@@ -7336,11 +7336,29 @@ describe("fork / modelChange marker", () => {
     expect(projection2.getSnapshot().revision).toBe(revisionAfterSwitch);
   });
 
-  it("A/B：config.mode 初值 = build（draft 期无 SessionModeChanged 时的回落）", () => {
+  // 修复原因（2026-12-22，run 50923378698）：原用例只 push SessionCreated 并期待
+  // config.mode 直接等于事件里的 "build"，实得 "yolo"。这条断言与 spec 冲突：
+  // docs/v4-refactor/10-protocol-spec.md:585（R-19）明确「种子通道 = snapshot 构造，
+  // 不是事件 delta」——mode 由投影初始化时从 runtime 真值注入（seedConfig），
+  // SessionCreated 刻意不产 delta。实现侧已完整落地该通道：
+  // v4-gateway.ts:3260-3270 在 ensurePublisher 调 seedPublisherConfig，
+  // v4-bridge.ts:1911 的 getSessionConfigSeed 用 record.app.getMode() 取 runtime 真值。
+  // 所以原用例测的是一条 spec 禁止的通道。改测 spec 规定的那条：draft 期无
+  // SessionModeChanged 时，mode 由种子注入，且注入不产生 delta、不递增 revision。
+  it("A/B：config.mode 初值由 config 种子注入（draft 期无 SessionModeChanged 时的回落）", () => {
     const log = new EventLog();
     log.push(SessionEventType.SessionCreated, { mode: "build", contextWindow: 200_000 });
-    const { projection } = runAll(log.events);
+    const { projection, deltasPerEvent } = runAll(log.events);
+    // SessionCreated 自身不带 mode delta（spec R-19：种子通道不是事件 delta）。
+    expect(deltasPerEvent[0]).toEqual([]);
+    const beforeSeed = projection.getSnapshot();
+
+    // 种子注入 runtime 真值：这是 spec 规定的唯一通道。
+    projection.seedConfig({ mode: "build" });
     expect(projection.getSnapshot().config.mode).toBe("build");
+    // 种子是初值不是变化：不产 delta，revision/seq 都不前进。
+    expect(projection.getSnapshot().revision).toBe(beforeSeed.revision);
+    expect(projection.getSnapshot().seq).toBe(beforeSeed.seq);
   });
 
   // ── M4：renameSession / 自动标题（SessionTitleUpdated → meta.title）──

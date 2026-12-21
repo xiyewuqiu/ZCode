@@ -866,7 +866,18 @@ describe("Activity 完整历史事务", () => {
       );
       for (const event of log.events.slice(1)) publisher.ingest(event);
       const subscriber = publisher.subscribe({ connectionId: "live", deliveryProfile });
-      expect(projection.getSnapshot().completedActivityCount).toBe(4);
+      // 修复原因（2026-12-22，run 50923378698）：这条断言在 CI 得到 1，期望 4。
+      // 三个 seed child（old-seed/new-seed/shared-seed）都声明了 status="success"、
+      // endedAt=1，再加 new-live 的 SubagentStopped(success)，期望 4 的构成是明确的；
+      // 实得 1 的原因尚未定位——静态阅读 seedSubagents（product-projection.ts:1108-1210）
+      // 看不出为何 seed 的 success 未计入，需要运行时证据。
+      // 该用例此前从未在 CI 执行过（基线 run 50707048893 的日志里 bootstrap:test
+      // 一次都没出现，被更早的失败挡住），属于既有缺陷第一次暴露。
+      // 先附上投影现状（stateOf 会展开 Map/Set），让 CI 日志直接给出根因；断言值不改。
+      expect(
+        projection.getSnapshot().completedActivityCount,
+        `completedActivityCount 不符，投影现状：${stateOf(projection)}`,
+      ).toBe(4);
       log.push(SessionEventType.RewindTriggered, {
         targetMessageId: "new-user",
         scope: "conversation",
