@@ -433,11 +433,23 @@ describe("NodeExecutionAdapter", () => {
         });
 
         let runningSnapshot = await adapter.getBackgroundTask(started.taskId);
+        // 修复原因（2026-12-21）：原循环是「先按当前快照算 workerPid，不匹配就 sleep + fetch」。
+        // 最后一次迭代在 fetch 到含 `worker:<pid>` 的新快照后循环就结束了，workerPid
+        // 从未用这最后一帧重新求值——于是 100 次尝试全部耗尽（CI 实测 7068ms）后仍判
+        // `Number.isInteger(workerPid)` 为 false，而同一条断言打印出的 stdoutTail 里
+        // 明明有 `worker:30171`（run 50703609240）。
+        // 改成「每轮先 fetch、再判定」，保证最后一帧必然参与判定。
         for (let attempt = 0; attempt < 100; attempt += 1) {
-          workerPid = Number(/worker:(\d+)/u.exec(runningSnapshot?.stdoutTail ?? "")?.[1]);
-          if (Number.isInteger(workerPid) && workerPid > 0) break;
-          await sleep(20);
           runningSnapshot = await adapter.getBackgroundTask(started.taskId);
+          const matched = /worker:(\d+)/u.exec(runningSnapshot?.stdoutTail ?? "");
+          if (matched) {
+            const candidate = Number(matched[1]);
+            if (Number.isInteger(candidate) && candidate > 0) {
+              workerPid = candidate;
+              break;
+            }
+          }
+          await sleep(20);
         }
 
         expect(Number.isInteger(workerPid), JSON.stringify(runningSnapshot)).toBe(true);
