@@ -2014,17 +2014,6 @@ class NodeMcpAdapter implements McpPort {
         trigger && config.type !== "stdio"
           ? resolveAuthorizationCodeOAuthConfig(config)
           : undefined;
-      // 修复原因（2026-12-22）：401 / 403 是 SDK 自己抛的，classify 给不出 observedGeneration，
-      // Phase 2 于是退回入口重读基线——那正是跨进程重复 DCR 的 ABA 窗口
-      // （run 50881690364: drivenUrls 长度 2）。这里在「刚判定要授权」的那一刻补上观察值，
-      // 语义与 refreshLocked / onUnauthorized 的四处抛错点一致：先读、再带着它进 Phase 2。
-      if (trigger && authorizationCodeOAuthConfig && trigger.observedGeneration === undefined) {
-        const observed = await loadCredentialPair(
-          this.resolveCredentialStore(),
-          createCredentialKeyPrefix(name, config.url, authorizationCodeOAuthConfig),
-        );
-        trigger.observedGeneration = observed?.generation ?? null;
-      }
       if (trigger && authorizationCodeOAuthConfig && !interactive) {
         // 恢复期不打开授权页面：修复前 5 次恢复各自发起一次交互授权。结果对模型表现为 needs-auth，
         // 由用户在设置页显式重连或下一次工具调用时授权。
@@ -2167,16 +2156,27 @@ class NodeMcpAdapter implements McpPort {
       );
       const credentialStore = oauthOptions?.credentialStore ?? createSharedZCodeCredentialStore();
       const keyPrefix = createCredentialKeyPrefix(input.name, input.serverUrl, input.oauthConfig);
+      // 修复原因（2026-12-22）：401 / 403 由 SDK 自己抛，classifyInteractiveAuthorizationTrigger
+      // 给不出 observedGeneration，Phase 2 于是退回入口重读基线——那正是跨进程重复 DCR 的 ABA 窗口
+      // （run 50881690364: drivenUrls 长度 2）。这里用与 Phase 2 完全相同的 credentialStore /
+      // keyPrefix，在「决定进入授权」这一刻读一次快照；语义与 refreshLocked / onUnauthorized
+      // 的四处抛错点一致：基线永远来自触发授权那一刻的读取。
+      // 必须在这里做（而不是 connect 的 catch 里）：catch 拿不到 oauthOptions 解析出的 store，
+      // 用 resolveCredentialStore() 会与 Phase 2 实际使用的实例不一致。
+      // 与 requiredScope 的并集计算共用这一次读取，避免两次读之间的窗口。
+      const observedPair = await loadCredentialPair(credentialStore, keyPrefix);
+      if (input.trigger.observedGeneration === undefined) {
+        input.trigger.observedGeneration = observedPair?.generation ?? null;
+      }
       // 403 step-up 的最终 scope 必须是 config ∪ token.scope ∪ challenge
       // 的并集。只带 challenge scope 重新授权时，授权服务器可能按新请求收回先前授予的 scope，
       // 下一个请求换个 challenge 又 403，形成重授权乒乓。token response 的 scope 允许缺失
       // （RFC 6749 §3.3），所以配置里声明过的 scope 必须显式并入，不能只看 token 回显。
       let requestedScope: string | undefined = input.oauthConfig.scope;
       if (input.trigger.requiredScope) {
-        const currentPair = await loadCredentialPair(credentialStore, keyPrefix);
         requestedScope = computeScopeUnion(
           input.oauthConfig.scope,
-          currentPair?.tokens?.scope,
+          observedPair?.tokens?.scope,
           input.trigger.requiredScope,
         );
       }
