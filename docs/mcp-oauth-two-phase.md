@@ -175,6 +175,16 @@ flowchart TD
   凭据（`refreshLocked` 的 no_credentials / no_refresh_token、`onUnauthorized`、legacy client seam
   四处抛错点都按当时读到的快照填），`undefined` 仅用于 caller 没有快照的路径（SDK 自己抛的 401 / 403），
   此时才退回入口读取。落地后「A 已授权 → B 晚到」与「A/B 同时进 Phase 2」两种时序都只产生一次 DCR。
+- **但基线透传还不够，必须有对 ABA 免疫的兜底判据（2026-12-22 二次收窄）。** 透传只覆盖
+  「我们自己抛 interactiveRequired」的四条路径。e2e 的首次连接走 `connectServer`：Phase 1 的
+  `token()` 返回 undefined，请求拿到 401，SDK 抛 `UnauthorizedError` /
+  `SdkHttpError(ClientHttpAuthentication)`，`classifyInteractiveAuthorizationTrigger` 只能给出
+  `{reason:"unauthorized"}`——**没有 observedGeneration**，于是退回入口重读，ABA 窗口原样重现
+  （run 50881690364 复现：`drivenUrls` 长度 2）。因此 leader 在拿到授权锁之后再加一条判据：
+  **「我拿锁时 canonical 里是否已有 token」**。授权锁保证同一时刻只有一个 leader，所以
+  「拿锁时已有 token」只可能是别人先完成，本次必须复用而不是再 DCR。这条不依赖 caller 基线，
+  对 ABA 免疫。`forceReauthorization`（403 step-up / 用户显式重授权）必须短路，否则新 scope
+  会被静默丢弃。
 - **锁文件独立于 credentials 文件。** 锁内会调用 `publishCanonical()`，后者自身用
   `withFileLock(credentials.json)`。两个不同路径的锁不会自重入死锁。
 - **锁文件 basename 只含 hash 与连字符。** `keyPrefix` 形如 `mcp:oauth:<hash>`，冒号在 Windows
