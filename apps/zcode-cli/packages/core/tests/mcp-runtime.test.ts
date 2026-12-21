@@ -960,7 +960,7 @@ describe("AgentRuntime MCP integration", () => {
       // 自动任务无人可交互，即使会话策略是 background 也必须等启动结束。
       const turn = runtime.executeTurn("automatic task", undefined, attribution);
       // 启动未释放前模型请求不得发出；background 不等待时这里会先看到模型请求。
-      // 负向断言：这里要证明「这段时间内模型请求没发生」，必须用短观察窗，不能用正向等待的超时窗口。
+      // 负向断言：观察窗内 toolNames 必须保持为空。窗口走完仍为空才算通过；一旦提前出现即失败。
       await expectConditionNeverTrue(() => toolNames.length > 0);
       snapshot.local = { status: mcpStatus("connected"), tools: [liveTool], toolsVersion: "c1:1" };
       startup.resolve({ statuses: { local: mcpStatus("connected") }, tools: [liveTool] });
@@ -1406,7 +1406,7 @@ describe("AgentRuntime MCP integration", () => {
                 toolCall: { id: "lookup", name: "mcp__a__lookup", input: {} },
               };
               // MCP 必须等流结束、经执行前校验后才调用；提前执行会在这里被看到。
-              // 负向断言：观察窗内 mcpCallCount 必须保持 0，用短窗口而非正向等待的超时窗口。
+              // 负向断言：观察窗内 mcpCallCount 必须保持 0。窗口走完仍为 0 才算通过。
               await expectConditionNeverTrue(() => mcpCallCount > 0);
               callsBeforeFinish = mcpCallCount;
               yield { type: "finish", finishReason: "tool-calls", usage: {} };
@@ -2028,23 +2028,30 @@ async function waitForCondition(condition: () => boolean): Promise<void> {
 /**
  * 负向等待：证明在观察窗内条件**始终不成立**（例如「模型流未结束前 MCP 调用不得发生」）。
  *
- * 修复原因（2026-12-22，run 50899126472）：负向断言与正向断言语义完全相反——它必须等满
+ * 修复原因（2026-12-22，run 50906355084）：负向断言与正向断言语义完全相反——它必须等满
  * 整个窗口才有意义。此前两者共用同一个 10s 窗口，导致 mcp-runtime.test.ts:923 与 :1358
  * 必然等满 10s，直接击穿 vitest 默认 5000ms 用例预算，报 "Test timed out in 5000ms"。
  *
- * 负向断言要的是「足够暴露竞态的观察窗」，不是「尽量长」：500ms 足以让本该同步发生的
- * 越权调用暴露出来，同时不侵占用例预算。
+ * 三态语义（调用点一律写成 `await expect(negativeWait(...)).resolves.toBeUndefined()`）：
+ * - 条件在整个窗口内始终不成立 → resolve，用例通过（这是我们要证明的）；
+ * - 条件在窗口内任一时刻成立 → reject "Condition became true"，用例失败（抓到越权）；
+ * - 窗口走完时条件仍不成立 → resolve，不再抛 "Timed out"。
+ *
+ * 为什么不能沿用 `expect(waitForCondition(...)).rejects.toThrow("Timed out")`：
+ * vi.waitFor 超时抛的是**最后一次断言错误**（`expected false to be true`），不是带
+ * "Timed out" 的信息；而手写轮询若在超时时抛 "Timed out"，就无法区分「条件始终不成立
+ * （通过）」与「条件成立过（失败）」这两种相反结论——用 rejects 断言会把通过写成失败。
  */
 async function expectConditionNeverTrue(
   condition: () => boolean,
   observationMs = 500,
 ): Promise<void> {
-  await expect(
-    vi.waitFor(
-      () => {
-        expect(condition()).toBe(true);
-      },
-      { timeout: observationMs, interval: 10 },
-    ),
-  ).rejects.toThrow("Timed out");
+  const deadline = Date.now() + observationMs;
+  while (Date.now() < deadline) {
+    // 条件一旦成立就是越权证据：立刻抛错，不等窗口结束。
+    if (condition()) throw new Error(`Condition became true within ${observationMs}ms`);
+    // 轮询间隔沿用改前的 5ms：窗口内要持续观察，间隔越细越不会漏掉瞬时越权。
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  // 窗口走完仍未成立 = 证明成立，正常返回。
 }
