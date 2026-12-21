@@ -57,10 +57,12 @@ describe("真实 Protocol/App/SQLite 的未绑定创建", () => {
         "id" in message &&
         message.method === zcodeProtocolMethods.sessionRequestRuntimePreferences
       ) {
+        // 修复原因（2026-12-22）：这是同步 notification sink 回调，不能 await；
+        // 但裸 void 会把 reject 变成 unhandled rejection 并崩掉整个 worker。显式收尾。
         void server.handleMessage({
           id: message.id,
           result: { nativeSearchEnhancementsEnabled: false, memoryEnabled: false },
-        });
+        }).catch(() => undefined);
       }
     });
     try {
@@ -184,10 +186,11 @@ describe.each(["desktop-continuous", "web-remote-replayable"] as const)(
           "id" in message &&
           message.method === zcodeProtocolMethods.sessionRequestRuntimePreferences
         )
+          // 修复原因（2026-12-22）：同步回调内不能 await，显式吞掉 reject 避免泄漏。
           void server.handleMessage({
             id: message.id,
             result: { nativeSearchEnhancementsEnabled: false, memoryEnabled: false },
-          });
+          }).catch(() => undefined);
       });
       try {
         const subscribed = await server.handleMessage({
@@ -334,17 +337,19 @@ describe.each(["desktop-continuous", "web-remote-replayable"] as const)(
         if (answerReplyLanguageRequest(server, message)) return;
         if (!("id" in message)) return;
         if (message.method === zcodeProtocolMethods.sessionRequestRuntimePreferences) {
+          // 修复原因（2026-12-22）：同步回调内不能 await，显式吞掉 reject 避免泄漏。
           void server.handleMessage({
             id: message.id,
             result: { nativeSearchEnhancementsEnabled: false, memoryEnabled: false },
-          });
+          }).catch(() => undefined);
         }
         if (message.method === "session/resolveLegacyModelProvider") {
           legacyProviderResolveRequests.push(message);
+          // 修复原因（2026-12-22）：同步回调内不能 await，显式吞掉 reject 避免泄漏。
           void server.handleMessage({
             id: message.id,
             result: { providerId: "account:bigmodel-individual-coding-plan" },
-          });
+          }).catch(() => undefined);
         }
       });
       try {

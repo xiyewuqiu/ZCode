@@ -1,4 +1,4 @@
-import { describe, expect, it, onTestFinished } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   CoreErrorType,
   InMemorySessionEventStore,
@@ -1072,14 +1072,14 @@ function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-async function waitForCondition(
-  predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 1000,
-): Promise<void> {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < timeoutMs) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error("Timed out waiting for condition");
+async function waitForCondition(predicate: () => boolean | Promise<boolean>): Promise<void> {
+  // 修复原因（2026-12-22）：原实现是固定墙钟窗口（500/1000/2000ms 视文件而定），
+  // 慢机上不够、失败也只抛一句 Timed out。收敛到 vi.waitFor 的 10s 预算，
+  // 失败时直接指向没满足的断言。本仓另有 7 份同名副本，一并统一口径。
+  await vi.waitFor(
+    async () => {
+      expect(await predicate()).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 },
+  );
 }

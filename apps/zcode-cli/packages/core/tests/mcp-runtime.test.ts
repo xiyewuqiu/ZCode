@@ -1,5 +1,5 @@
 import { createMockMcpPort, mcpStatus } from "./mcp-runtime-fixture.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   resetCapturedZCodeCuaBrokerCredentialsForTest,
   sanitizeZCodeRuntimeEnv,
@@ -2001,10 +2001,11 @@ async function waitForEvent(
 }
 
 async function waitForCondition(condition: () => boolean): Promise<void> {
-  const deadline = Date.now() + 500;
-  while (Date.now() < deadline) {
-    if (condition()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error("Timed out waiting for condition");
+  // 修复原因（2026-12-22）：同上，固定 500ms 窗口收敛到 vi.waitFor 的 10s 预算。
+  await vi.waitFor(
+    () => {
+      expect(condition()).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 },
+  );
 }

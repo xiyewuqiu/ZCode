@@ -737,9 +737,16 @@ describe("runner request admission — 主代理重试参考冷却", () => {
     });
 
     const pending = drainStream(adapter, admission, events, controller.signal);
-    while (!events.some((event) => event.type === "model_retry_scheduled")) {
-      await new Promise((resolve) => setTimeout(resolve, 1));
-    }
+    // 修复原因（2026-12-22）：原写法是 `while (!events.some(...)) { await sleep(1) }`，
+    // 既没有 attempt 上限也没有墙钟 deadline。一旦事件永远不来（实现回归、mock 失效），
+    // 这条循环会把整个测试文件挂到 vitest 的用例超时才退出，现场只剩下一个超时噪音，
+    // 看不出等的是什么。改成带 deadline 的 waitFor：失败时直接指出期望的事件。
+    await vi.waitFor(
+      () => {
+        expect(events.some((event) => event.type === "model_retry_scheduled")).toBe(true);
+      },
+      { timeout: 10_000, interval: 5 },
+    );
     const abortedAt = Date.now();
     controller.abort();
     const error = await pending.catch((cause: unknown) => cause);

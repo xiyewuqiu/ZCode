@@ -248,13 +248,16 @@ describe("tool call retry after reconnect", () => {
       server.expireSessions();
       const call = adapter.callTool(ping);
       await reconnecting.promise;
-      if (change === "replaced") {
-        void adapter.connectServer("remote", httpConfig(server, { timeoutMs: 12_345 }));
-      } else {
-        void adapter.close();
-      }
+      // 修复原因（2026-12-22）：这里必须并发发起（不能 await，否则测不到「重连等待期间
+      // 连接被替换/关闭」的竞态），但裸 `void` 会把中途的 reject 变成 unhandled rejection，
+      // 在 Vitest 里直接崩掉整个 worker。用 allSettled 显式收尾：既不改变时序，也不泄漏。
+      const concurrent =
+        change === "replaced"
+          ? adapter.connectServer("remote", httpConfig(server, { timeoutMs: 12_345 }))
+          : adapter.close();
       reconnect.resolve();
       await expect(call).rejects.toBeDefined();
+      await Promise.allSettled([concurrent]);
       expect(server.stats.executed.ping ?? 0).toBe(0);
     },
   );

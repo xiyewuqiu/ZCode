@@ -81,17 +81,16 @@ const exploreSystemMessages = [
 
 // 也接受异步检查。修复原因：原来只按同步结果判断，传入 async 回调时 Promise 总是真值，等待立即返回、什么都没等；
 // 收尾改为先入队通知、再写结果文件和终态事件后，通知那一轮可能先于 SubagentStopped，用例因此偶发失败。
-async function waitForCondition(
-  check: () => boolean | Promise<boolean>,
-  timeoutMs = 1_000,
-): Promise<void> {
-  const startedAt = Date.now();
-  while (!(await check())) {
-    if (Date.now() - startedAt > timeoutMs) {
-      throw new Error("Timed out waiting for condition");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
+async function waitForCondition(predicate: () => boolean | Promise<boolean>): Promise<void> {
+  // 修复原因（2026-12-22）：原实现是固定墙钟窗口（500/1000/2000ms 视文件而定），
+  // 慢机上不够、失败也只抛一句 Timed out。收敛到 vi.waitFor 的 10s 预算，
+  // 失败时直接指向没满足的断言。本仓另有 7 份同名副本，一并统一口径。
+  await vi.waitFor(
+    async () => {
+      expect(await predicate()).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 },
+  );
 }
 
 describe("Explore subagent", () => {

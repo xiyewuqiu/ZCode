@@ -4548,11 +4548,15 @@ interface RecordingSessionStore extends SessionStorePort, UsageStorePort {
 }
 
 async function waitFor(predicate: () => Promise<boolean>): Promise<void> {
-  for (let attempt = 0; attempt < 50; attempt++) {
-    if (await predicate()) return;
-    await new Promise((resolveWait) => setTimeout(resolveWait, 5));
-  }
-  expect(await predicate()).toBe(true);
+  // 修复原因（2026-12-22）：原实现 50×5ms = 250ms 固定窗口，且耗尽后只在循环外再求值一次
+  // （`expect(await predicate())`），慢机上既等不够、失败信息也只指向那一次瞬时求值。
+  // 本 helper 有 20+ 处调用，改一处覆盖全部。vi.waitFor 支持 async 断言并自带墙钟预算。
+  await vi.waitFor(
+    async () => {
+      expect(await predicate()).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 },
+  );
 }
 
 function isTitleGenerationObservation(observation: TestModelExecutionObservation): boolean {

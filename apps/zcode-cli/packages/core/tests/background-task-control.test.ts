@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SessionEventType,
   CoreErrorType,
@@ -42,12 +42,15 @@ function deferred<T = void>(): {
 }
 
 async function waitForCondition(predicate: () => boolean | Promise<boolean>): Promise<void> {
-  const startedAt = Date.now();
-  while (Date.now() - startedAt < 1_000) {
-    if (await predicate()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-  throw new Error("Timed out waiting for condition");
+  // 修复原因（2026-12-22）：原实现是固定墙钟窗口（500/1000/2000ms 视文件而定），
+  // 慢机上不够、失败也只抛一句 Timed out。收敛到 vi.waitFor 的 10s 预算，
+  // 失败时直接指向没满足的断言。本仓另有 7 份同名副本，一并统一口径。
+  await vi.waitFor(
+    async () => {
+      expect(await predicate()).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 },
+  );
 }
 
 describe("background task control", () => {

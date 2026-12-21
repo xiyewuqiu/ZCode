@@ -12,7 +12,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import {
   SessionEventType,
   WORKFLOW_DRAFTS_DIR,
@@ -208,10 +208,15 @@ function makeRuntime(options: {
 
 /** 设置轮经运行时队列落下；空闲会话里入队即跑，等到它的 TurnComplete。 */
 async function settleQueue(events: SessionEvent[]): Promise<void> {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (events.some((event) => event.type === SessionEventType.TurnComplete)) return;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  }
+  // 修复原因（2026-12-22）：原实现 50 轮 setTimeout(0) 且耗尽后**静默返回**——
+  // 既没有墙钟预算（实际只等几十毫秒），失败也不报错，后续断言只会报「找不到消息」，
+  // 根因被掩盖。改成 vi.waitFor：有真实时间预算，等不到就直接指出 TurnComplete 缺失。
+  await vi.waitFor(
+    () => {
+      expect(events.some((event) => event.type === SessionEventType.TurnComplete)).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 },
+  );
 }
 
 describe("amendWorkflowRunSettings — 拒绝在 port.amend 之前", () => {

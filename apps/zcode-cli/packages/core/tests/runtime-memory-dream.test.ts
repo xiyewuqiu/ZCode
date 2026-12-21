@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createModelId,
   createModelProviderId,
@@ -490,11 +490,15 @@ function deferred<T>() {
 }
 
 async function waitFor(predicate: () => boolean): Promise<void> {
-  for (let attempt = 0; attempt < 100; attempt += 1) {
-    if (predicate()) return;
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-  }
-  throw new Error("Timed out waiting for auto Dream state");
+  // 修复原因（2026-12-22）：原实现是 100 轮 setTimeout(0)，墙钟上只有几十毫秒——在慢机上
+  // 等于「等了个寂寞」，失败信息也只有一句 Timed out。vi.waitFor 自带墙钟预算与真实轮询间隔，
+  // 失败时能直接指出是哪个断言没满足。默认 10s 与第 3.6 节的收敛目标一致。
+  await vi.waitFor(
+    () => {
+      expect(predicate()).toBe(true);
+    },
+    { timeout: 10_000, interval: 10 },
+  );
 }
 
 async function temporaryDirectory(): Promise<string> {
