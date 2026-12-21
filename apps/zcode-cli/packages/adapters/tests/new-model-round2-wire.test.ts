@@ -43,7 +43,14 @@ const video: ModelMessageContentBlock = {
  * 视频/音频模态也按真实能力给出，Omni 用例的 video 字节断言才站得住。
  */
 const DEFAULT_EXTERNAL_CAPABILITY = {
-  reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max"],
+  // 修复原因（2026-12-21）：兜底档位必须同时容纳两套方言——
+  //   effort 型（none/low/medium/high/xhigh/max）与 toggle 型（disabled/enabled）。
+  // `future-unknown-model` 这类未登记模型会落到本兜底，而 Todo138 的用例正是用
+  // disabled/enabled 驱动它（验证「不把 enabled 直接传成 effort」）。
+  // 只列 effort 六档会让那 6 条用例在 model.ts:127 的档位校验上直接抛错，
+  // 测不到它们真正关心的 wire 映射。
+  // 注意：档位清单仍受完整校验，越界值依然会被拦下——这不是「放行一切」。
+  reasoningLevels: ["none", "low", "medium", "high", "xhigh", "max", "disabled", "enabled"],
   supportsVideo: false,
 } as const;
 const EXTERNAL_CAPABILITY_BY_MODEL: Readonly<
@@ -111,7 +118,14 @@ async function capture(
   // 注入值取 models.dev api.json 的实测事实（2026-12-21 抓取），不是「用例要什么就给什么」：
   // 档位清单仍然完整（所以 `reasoningLevel` 越界照样会被 model.ts:127 拦下），
   // 视频/音频模态按模型真实能力给出（Omni 用例的 video 字节断言依赖这一点）。
-  const capability = EXTERNAL_CAPABILITY_BY_MODEL[modelId] ?? DEFAULT_EXTERNAL_CAPABILITY;
+  // 修复原因（2026-12-21）：OpenRouter 的模型 id 带 `qwen/` / `openai/` 前缀
+  //（如 `qwen/qwen3.6-plus`），而表 key 用的是不带前缀的模型名。
+  // 直接查表会落到 DEFAULT_EXTERNAL_CAPABILITY，那两族 toggle 型模型的档位
+  //（disabled/enabled）就与兜底不匹配。先按原名查，再按去掉 provider 前缀的名字查。
+  const capability =
+    EXTERNAL_CAPABILITY_BY_MODEL[modelId] ??
+    EXTERNAL_CAPABILITY_BY_MODEL[modelId.replace(/^[^/]+\//, "")] ??
+    DEFAULT_EXTERNAL_CAPABILITY;
   const config = createRegistryModelConfig(
     applyExternalModelCapability(
       rules.resolve({ providerId: "fixture", modelId, apiType, baseUrl }),
