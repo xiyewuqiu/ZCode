@@ -18,6 +18,14 @@ test("starts without a runtime readiness system message", { skip: renderSkip }, 
   let view: Awaited<ReturnType<typeof testRender>> | undefined;
 
   const options: TuiOptions = {
+    // 修复原因（2026-12-22，run 50917671019）：本用例用 `╭─ Build` 定位 composer 顶边
+    // （第 55 行），但 TuiApp 的默认 mode 是 "yolo"（app.tsx:69：
+    // `initialResult?.mode ?? options.initialMode ?? "yolo"`），边框标题由
+    // formatInputModeLabel 首字母大写得到，默认实际渲染 "╭─ Yolo"，findIndex 返回 -1，
+    // 于是下面的 notEqual(composerTopRow, -1) 必然失败。
+    // 本用例真正要验的是 logo 与 composer 的垂直居中对齐（最后一条断言），Build 只是
+    // 定位锚点。显式固定成 build：既让锚点与断言一致，也不再依赖会变的默认值。
+    initialMode: "build",
     noColor: true,
     stderr: process.stderr,
     stdin: process.stdin,
