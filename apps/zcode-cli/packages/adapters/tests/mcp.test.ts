@@ -2609,11 +2609,15 @@ describe("createMcpAdapter", () => {
       });
 
       releaseAuthorization();
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        const status = await adapter.status();
-        if (status.runtime?.status === "connected") break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      // 修复原因（2026-12-22）：原窗口 50×10ms = 500ms，短于共享 runner 上授权收尾 + 重连的
+      // 常见耗时。用 vi.waitFor 让窗口与轮询间隔解耦，并保持同文件 2302/2415/3150 的既有写法。
+      await vi.waitFor(
+        async () => {
+          const status = await adapter.status();
+          expect(status.runtime?.status).toBe("connected");
+        },
+        { timeout: 10_000, interval: 25 },
+      );
 
       await expect(adapter.status()).resolves.toMatchObject({
         runtime: { status: "connected" },
@@ -2686,11 +2690,14 @@ describe("createMcpAdapter", () => {
     );
 
     try {
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        const status = await adapter.status();
-        if (status.runtime?.authorization?.authorizationUrl) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      // 修复原因（2026-12-22）：原窗口 50×10ms = 500ms，短于共享 runner 上授权链接发布的耗时。
+      await vi.waitFor(
+        async () => {
+          const status = await adapter.status();
+          expect(status.runtime?.authorization?.authorizationUrl).toBeTruthy();
+        },
+        { timeout: 10_000, interval: 25 },
+      );
       await expect(adapter.status()).resolves.toMatchObject({
         runtime: {
           authorization: {
@@ -2795,11 +2802,14 @@ describe("createMcpAdapter", () => {
         status: "rejected",
       });
       publish.resolve();
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        if (authorizationContext) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      expect(authorizationContext).toBeDefined();
+      // 修复原因（2026-12-22）：原窗口 50×10ms = 500ms。上下文发布是同步赋值的，
+      // 但回调腿要等异步收尾；waitFor 让窗口与负载解耦。
+      await vi.waitFor(
+        () => {
+          expect(authorizationContext).toBeDefined();
+        },
+        { timeout: 10_000, interval: 25 },
+      );
 
       const callbackUrl = new URL(authorizationContext!.redirectUrl);
       callbackUrl.searchParams.set("code", "authorized-after-caller-abort");
@@ -2809,11 +2819,14 @@ describe("createMcpAdapter", () => {
       );
       await expect(fetch(callbackUrl)).resolves.toMatchObject({ ok: true });
 
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        const status = await adapter.status();
-        if (status.runtime?.status === "connected") break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      // 修复原因（2026-12-22）：同上，500ms 窗口不足以覆盖授权收尾 + 重连。
+      await vi.waitFor(
+        async () => {
+          const status = await adapter.status();
+          expect(status.runtime?.status).toBe("connected");
+        },
+        { timeout: 10_000, interval: 25 },
+      );
       await expect(adapter.status()).resolves.toMatchObject({
         runtime: { status: "connected" },
       });
@@ -2835,8 +2848,6 @@ describe("createMcpAdapter", () => {
     const OAUTH_TOOLS = { tools: [{ name: "oauth_ping", inputSchema: { type: "object" } }] };
     const AUTHORIZATION_URL = "https://auth.example.test/authorize";
     const RECONNECT_WAIT_CAP_MS = 30_000;
-    const STATUS_POLL_ATTEMPTS = 50;
-    const STATUS_POLL_INTERVAL_MS = 10;
 
     /** 发布授权链接后停在 gate 上；gate 以 error 结束时模拟授权到期或失败。 */
     function publishAuthorizationThen(gate: Promise<"AUTHORIZED" | Error>) {
@@ -2858,11 +2869,15 @@ describe("createMcpAdapter", () => {
       adapter: ReturnType<typeof createMcpAdapter>,
       predicate: (row: ReturnType<typeof adapter.getToolSnapshot>[string] | undefined) => boolean,
     ) {
-      for (let attempt = 0; attempt < STATUS_POLL_ATTEMPTS; attempt += 1) {
-        if (predicate(adapter.getToolSnapshot().runtime)) return;
-        await new Promise((resolve) => setTimeout(resolve, STATUS_POLL_INTERVAL_MS));
-      }
-      throw new Error(`snapshot did not converge: ${JSON.stringify(adapter.getToolSnapshot())}`);
+      // 修复原因（2026-12-22）：原实现是 50×10ms = 500ms 固定窗口，短于共享 runner 上授权
+      // 链接发布的常见耗时，失败时抛的是自己的字符串错误而不是断言。同文件 2302/2415/3150
+      // 早已改成 vi.waitFor，这个 helper 漏了。改成 waitFor 后窗口与轮询间隔解耦。
+      await vi.waitFor(
+        () => {
+          expect(predicate(adapter.getToolSnapshot().runtime)).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
     }
 
     /** 调用期 401 触发授权，授权以 error 结束；返回保留了目录的 adapter。 */

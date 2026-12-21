@@ -147,6 +147,9 @@ const timer = setInterval(() => {
       }
       expect(resolveEncoding.mock.calls.length).toBe(1);
     },
+    // 修复原因（2026-12-22）：本用例体内有 waitFor(5_000)，而 vitest 默认用例预算是 5000ms，
+    // 等于「等满就超时」，断言永远不可能有意义地失败。用例预算必须严格大于 waitFor 窗口。
+    30_000,
   );
 
   it("does not probe output encoding when cancelled before preparation", async () => {

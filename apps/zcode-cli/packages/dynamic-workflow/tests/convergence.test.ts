@@ -142,7 +142,13 @@ return holder;
   });
 });
 
-describe("convergence — placeholder resolution is linear in the placeholder graph", () => {
+// 修复原因（2026-12-22）：本 describe 里的断言是 `toBeLessThan(10_000)`，而 vitest 默认用例
+// 预算是 5000ms——断言窗口比用例预算还大，慢机上永远先抛 `Test timed out in 5000ms`，断言沦为
+// 装饰品。与下面 195 行的同类 describe 统一用 30s 预算，断言值本身不动。
+describe(
+  "convergence — placeholder resolution is linear in the placeholder graph",
+  { timeout: 30_000 },
+  () => {
   // 一个被很多处共用的 callback 包装器（`limited(slots, async () => …)` 这类限流 helper）的
   // 摘要是所有 callback 返回值的并集，各调用方的参数占位符原样穿过它，于是每个调用方的实参
   // 都含有每个调用方的占位符——占位符图是完全图。发射期曾按「栈上去重、不记忆」逐条枚举

@@ -3743,14 +3743,16 @@ describe("NodeExecutionAdapter", () => {
       );
 
       let childPid = Number.NaN;
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        const trimmed = childPidText.trim();
-        childPid = Number(trimmed);
-        if (trimmed.length > 0 && Number.isInteger(childPid) && childPid > 0) {
-          break;
-        }
-        await sleep(20);
-      }
+      // 修复原因（2026-12-22）：原写法在清空判定后 sleep，最后一轮 sleep 期间到达的 stdout
+      // 永不参与判定。`childPidText` 由 onEvent 累积，先等事件、后取值即可保证最后一帧生效。
+      // 用 vi.waitFor 而不是固定次数轮询：CI 慢机上的产物到达时间没有上界。
+      await vi.waitFor(
+        () => {
+          childPid = Number(childPidText.trim());
+          expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
 
       expect(Number.isInteger(childPid)).toBe(true);
       expect(childPid).toBeGreaterThan(0);
@@ -3760,15 +3762,15 @@ describe("NodeExecutionAdapter", () => {
       expect(result.status).toBe("cancelled");
 
       let childStillRunning = true;
-      for (let attempt = 0; attempt < 50; attempt += 1) {
-        childStillRunning = isProcessAlive(childPid);
-        if (!childStillRunning) {
-          break;
-        }
-        await sleep(20);
-      }
-
-      expect(childStillRunning).toBe(false);
+      // 修复原因（2026-12-22）：原写法在循环开头算 childStillRunning、退出前 sleep 20ms，
+      // 断言读的是 sleep 之前的旧值。判定必须放在最后（waitFor 每轮先求值再决定是否重试）。
+      await vi.waitFor(
+        () => {
+          childStillRunning = isProcessAlive(childPid);
+          expect(childStillRunning).toBe(false);
+        },
+        { timeout: 10_000, interval: 25 },
+      );
     },
   );
 
@@ -3805,12 +3807,15 @@ describe("NodeExecutionAdapter", () => {
           },
         );
 
-        for (let attempt = 0; attempt < 100; attempt += 1) {
-          descendantPid = Number(/descendant:(\d+)/u.exec(output)?.[1]);
-          if (Number.isInteger(descendantPid) && descendantPid > 0) break;
-          await sleep(20);
-        }
-        expect(Number.isInteger(descendantPid)).toBe(true);
+        // 修复原因（2026-12-22）：原写法「取值 → 判定 → sleep」，最后一轮 sleep 期间到达的
+        // descendant 行永不参与判定；这里改成先等事件、后取值，并用 vi.waitFor 取代固定 2 秒窗口。
+        await vi.waitFor(
+          () => {
+            descendantPid = Number(/descendant:(\d+)/u.exec(output)?.[1]);
+            expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+          },
+          { timeout: 10_000, interval: 25 },
+        );
 
         // 超过旧实现的一秒 drain 窗口后仍应由 execution 持有，而不是伪 completed。
         await sleep(1_100);
@@ -3821,7 +3826,14 @@ describe("NodeExecutionAdapter", () => {
         const snapshot = await adapter.getBackgroundTask(started.taskId);
         expect(snapshot?.status).toBe("cancelled");
         expect(snapshot?.result?.status).toBe("cancelled");
-        expect(isProcessAlive(descendantPid)).toBe(false);
+        // 修复原因（2026-12-22）：进程退出是异步的，close() 返回不代表后代已被回收；
+        // 单次读取会把「还没死」当成失败。用 waitFor 等到它真的消失。
+        await vi.waitFor(
+          () => {
+            expect(isProcessAlive(descendantPid)).toBe(false);
+          },
+          { timeout: 10_000, interval: 25 },
+        );
       } finally {
         if (Number.isInteger(descendantPid) && descendantPid > 0 && isProcessAlive(descendantPid)) {
           process.kill(descendantPid, "SIGKILL");
@@ -4980,12 +4992,16 @@ describe("NodeExecutionAdapter", () => {
       await expect(readFile(started.stderrPersistedOutputPath!, "utf8")).resolves.toBe("");
 
       let snapshot = await adapter.getBackgroundTask(started.taskId);
-      for (let attempt = 0; attempt < 20 && snapshot?.status === "running"; attempt++) {
-        await sleep(20);
-        snapshot = await adapter.getBackgroundTask(started.taskId);
-      }
+      // 修复原因（2026-12-22）：原窗口 20×20ms = 400ms，短于共享 runner 上 shell 冷启动 +
+      // 落盘的常见耗时。改成 vi.waitFor，窗口与轮询间隔解耦。
+      await vi.waitFor(
+        async () => {
+          snapshot = await adapter.getBackgroundTask(started.taskId);
+          expect(snapshot?.status).toBe("completed");
+        },
+        { timeout: 10_000, interval: 25 },
+      );
 
-      expect(snapshot?.status).toBe("completed");
       expect(snapshot?.outputPath).toBe(started.outputPath);
       expect(snapshot?.stdoutPersistedOutputPath).toBe(started.stdoutPersistedOutputPath);
       expect(snapshot?.stderrPersistedOutputPath).toBe(started.stderrPersistedOutputPath);
@@ -5013,12 +5029,15 @@ describe("NodeExecutionAdapter", () => {
       });
 
       let snapshot = await adapter.getBackgroundTask(started.taskId);
-      for (let attempt = 0; attempt < 20 && snapshot?.status === "running"; attempt++) {
-        await sleep(20);
-        snapshot = await adapter.getBackgroundTask(started.taskId);
-      }
+      // 修复原因（2026-12-22）：同上，20×20ms = 400ms 窗口在慢机上不够。
+      await vi.waitFor(
+        async () => {
+          snapshot = await adapter.getBackgroundTask(started.taskId);
+          expect(snapshot?.status).toBe("completed");
+        },
+        { timeout: 10_000, interval: 25 },
+      );
 
-      expect(snapshot?.status).toBe("completed");
       expect(snapshot?.result?.stdout.text).toBe("bg");
       expect(snapshot?.result?.resolvedCwd).toBeUndefined();
     } finally {
@@ -5059,12 +5078,16 @@ describe("NodeExecutionAdapter", () => {
         });
 
         let snapshot = await adapter.getBackgroundTask(started.taskId);
-        for (let attempt = 0; attempt < 50 && snapshot?.status === "running"; attempt++) {
-          await sleep(20);
-          snapshot = await adapter.getBackgroundTask(started.taskId);
-        }
+        // 修复原因（2026-12-22）：50×20ms = 1s 窗口短于 posix-bash 冷启动 + 落盘；
+        // vi.waitFor 让窗口与轮询间隔解耦。
+        await vi.waitFor(
+          async () => {
+            snapshot = await adapter.getBackgroundTask(started.taskId);
+            expect(snapshot?.status).toBe("completed");
+          },
+          { timeout: 10_000, interval: 25 },
+        );
 
-        expect(snapshot?.status).toBe("completed");
         expect(snapshot?.result?.stdout.text).toBe("bg");
         expect(snapshot?.result?.resolvedCwd).toBeUndefined();
       } finally {
@@ -5160,13 +5183,17 @@ describe("NodeExecutionAdapter", () => {
     });
 
     let snapshot = await adapter.getBackgroundTask(started.taskId);
-    for (let attempt = 0; attempt < 50 && snapshot?.stdoutBytes !== 5; attempt++) {
-      await sleep(20);
-      snapshot = await adapter.getBackgroundTask(started.taskId);
-    }
+    // 修复原因（2026-12-22）：progressIntervalMs=10 但窗口 50×20ms 仍可能短于首个 progress
+    // 落地（进程启动 + 写 stdout + 首次 tick）。vi.waitFor 只延长等待上限，不改变「等的是什么」。
+    await vi.waitFor(
+      async () => {
+        snapshot = await adapter.getBackgroundTask(started.taskId);
+        expect(snapshot?.stdoutBytes).toBe(5);
+      },
+      { timeout: 10_000, interval: 25 },
+    );
 
     expect(snapshot?.status).toBe("running");
-    expect(snapshot?.stdoutBytes).toBe(5);
     expect(snapshot?.stdoutTail).toBe("ready");
 
     const cancelled = await adapter.cancelBackgroundTask(started.taskId);
