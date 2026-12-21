@@ -405,14 +405,21 @@ describe("NodeExecutionAdapter", () => {
     "keeps Bash descendant enumeration out of generic argv cancellation",
     async () => {
       const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-exec-generic-group-stop-"));
-      // 修复原因（2026-12-21）：本用例此前用默认配置建 adapter，而
-      // `DEFAULT_PROGRESS_INTERVAL_MS = 1000`（execution-utils.ts:15）——
-      // 快照里的 stdoutTail 每 1 秒才刷新一次。测试只轮询 100×20ms = 2 秒，
-      // 共享 runner 上 launcher 启动 + worker spawn + 首个 progress tick 经常超过这个窗口，
-      // `worker:<pid>` 根本没进快照，于是第 436 行 `Number.isInteger(workerPid)` 判红
-      //（CI: `expected false to be true`）。
-      // 隔壁 cross-pgid 用例一直传 progressIntervalMs: 10，这条漏了；补齐到同一口径。
-      const adapter = new NodeExecutionAdapter({ outputRootDir, progressIntervalMs: 10 });
+      // 修复原因（2026-12-22）：本用例是 argv 模式，不会走 BashFileOutput.watchProgress，
+      // 而是走 node-execution-adapter-run.ts:409 的 setInterval 分支，该分支里
+      // `if (elapsedMs < this.progressThresholdMs) return;`（:416）——**首个 progress 事件
+      // 的门槛是 progressThresholdMs，不是 progressIntervalMs**。
+      // 默认 DEFAULT_PROGRESS_THRESHOLD_MS = 2000（execution-utils.ts:14），于是前 2 秒一个
+      // progress 都不会发；而 updateBackgroundTaskRecordFromEvent 只在 progress 事件里写
+      // stdoutTail（node-execution-adapter-base.ts:180），所以快照里连 stdoutTail 这个键都没有。
+      // 本用例只轮询 100×20ms ≈ 2 秒，正好卡在门槛上，`worker:<pid>` 永远进不了快照
+      //（CI run 50707048893: `{"status":"running","pid":35470}: expected false to be true`）。
+      // 结论：阈值 ≠ 间隔。只调 interval 不改 threshold 等于什么都没调，两者必须成对传。
+      const adapter = new NodeExecutionAdapter({
+        outputRootDir,
+        progressIntervalMs: 10,
+        progressThresholdMs: 0,
+      });
       let workerPid = Number.NaN;
       const workerScript = "setInterval(() => {}, 10_000);";
       const launcherScript = [
@@ -3631,14 +3638,23 @@ describe("NodeExecutionAdapter", () => {
   it("timeout 只约束子进程运行阶段，准备较慢的命令不会未启动就被判 timed_out", async () => {
     // 回归：protected-resource sandbox 时代计时器被提前到准备阶段（覆盖 capability probe），
     // sandbox 撤除后该行为一度被保留——shell 初始化较慢或 timeout 较短时，命令还没 spawn
-    // 就返回 timed_out。计时器必须在 spawn 之后才启动。
+    // 就返回 timed_out。计时器必须在 spawn 之后才启动（node-execution-adapter-run.ts:404
+    // 的 setTimeout 位于 :327 的 spawn 之后）。
+    //
+    // 修复原因（2026-12-22）：原写法定成 prepare 150ms / timeoutMs 60ms，CI 实测整条用例
+    // 耗时 233ms（run 50707048893），扣掉 150ms 打桩只剩 83ms ≥ 60ms —— 计时器**确实是
+    // spawn 之后**才启动的，输掉的是「node -e process.exit(0) 的运行期必须 < 60ms」这个
+    // 前提：共享 runner 上 node 冷启动 + 退出本身就要 80ms 上下，于是运行期真实超时。
+    // 判别力不需要靠 60ms 这种极限预算来拿：把 prepare 抬到 1500ms、运行预算抬到 1000ms，
+    // 只要计时器被错误地提前到准备阶段，1500ms 准备期就必然越过 1000ms 预算 → timed_out，
+    // 回归能力一点没丢，同时给 node 冷启动留出 10 倍余量。
     const adapter = new NodeExecutionAdapter();
     const internals = adapter as unknown as {
       prepareChildSpawn: (request: unknown) => Promise<unknown>;
     };
     const originalPrepare = internals.prepareChildSpawn.bind(adapter);
     internals.prepareChildSpawn = async (request: unknown) => {
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
       return originalPrepare(request);
     };
 
@@ -3648,13 +3664,13 @@ describe("NodeExecutionAdapter", () => {
         file: process.execPath,
         args: ["-e", "process.exit(0)"],
       },
-      timeoutMs: 60,
+      timeoutMs: 1_000,
     });
 
     expect(result.status).toBe("completed");
     expect(result.timedOut).toBe(false);
     expect(result.exitCode).toBe(0);
-  });
+  }, 20_000);
 
   it("stops commands with a structured cancellation result", async () => {
     const adapter = new NodeExecutionAdapter();
