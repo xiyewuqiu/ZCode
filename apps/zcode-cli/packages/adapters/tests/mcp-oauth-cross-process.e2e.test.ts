@@ -290,7 +290,16 @@ async function handleMcp(
 interface ChildResult {
   authorizationUrls?: string[];
   error?: string;
-  status?: { authorization?: { authorizationUrl?: string }; status?: string; toolCount?: number };
+  // 诊断字段来自适配器的 createStatus：连不上时由它携带失败原因，原先没进类型定义，
+  // 于是失败现场在断言消息里取不到。补上后既能断言，也能在 CI 日志里直接看到根因。
+  status?: {
+    authorization?: { authorizationUrl?: string };
+    errorCode?: string;
+    error?: string;
+    failureKind?: string;
+    status?: string;
+    toolCount?: number;
+  };
   token?: string;
 }
 
@@ -410,10 +419,34 @@ describe("MCP OAuth cross-process end-to-end", () => {
     const racers = [runChild(config), runChild(config)];
     const [first, second] = await Promise.all(racers.map((child) => child.result));
 
+    // 修复原因（2026-12-22）：这条用例是间歇性失败（基线 6f15666c 的 run 50707048893
+    // 就失败过，之后依次 absent/✓/✓/✗）。原先失败时只断言 status 字段，把 createStatus
+    // 已经带出来的 error / errorCode / failureKind 全丢掉，CI 日志里只剩
+    // expected 'failed' to be 'connected' —— 无法判断是 lease 单飞失败、DCR 被拒
+    // 还是 token 交换出错。这里把两端的失败详情拼成一条断言消息，断言值一处未改。
+    const failureDetail = [first, second]
+      .map((result, index) => {
+        const label = index === 0 ? "first" : "second";
+        const status = result.status;
+        if (status?.status === "connected") return `${label}=connected`;
+        return [
+          `${label}.status=${status?.status ?? "(missing)"}`,
+          `${label}.status.error=${status?.error ?? "(none)"}`,
+          `${label}.status.errorCode=${status?.errorCode ?? "(none)"}`,
+          `${label}.status.failureKind=${status?.failureKind ?? "(none)"}`,
+          `${label}.authorizationUrls=${JSON.stringify(result.authorizationUrls ?? [])}`,
+        ].join(" ");
+      })
+      .join(" | ");
+
     // 根因 2 的现场形态:过去两个连接各开一个 listener、各注册一个 client、各生成一个
     // 授权 URL,且 client 的 redirect_uris 锁死各自的随机端口。修复后跨进程授权 lease
     // 单飞:恰好一次 DCR、一个授权 URL;follower 观察 canonical 换代后用新凭据重连。
-    expect(first.status?.status).toBe("connected");
+    // 断言消息带上失败现场：失败时 CI 日志直接给出 status.error / errorCode / failureKind。
+    expect(
+      first.status?.status,
+      `first 未连上（${failureDetail}；registrations=${stack.state.registrations.length} authorizationRequests=${stack.state.authorizationRequests.length} tokenExchanges=${stack.state.tokenExchanges.length}）`,
+    ).toBe("connected");
     expect(second.status?.status).toBe("connected");
     expect(first.status?.toolCount).toBe(1);
     expect(second.status?.toolCount).toBe(1);
