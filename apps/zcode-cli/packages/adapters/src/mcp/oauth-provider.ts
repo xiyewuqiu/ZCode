@@ -52,7 +52,13 @@ export function createMcpOAuthTokenProvider(
       if (!isCanonicalTokenNearExpiry(pair)) return pair.tokens.access_token;
       // 临期主动刷新。没有 refresh token 就直接用现值撑到 401，不虚构刷新。
       if (!pair.tokens.refresh_token) return pair.tokens.access_token;
-      return await refreshMcpOAuthTokensUnderLock({ ...refreshInput, reactive: false });
+      // 修复原因（2026-12-21）：把本次读到的快照作为刷新基线传给锁。锁内函数自己再读一次会
+      // 引入 ABA 窗口（另一进程在两次读之间发布新 generation），导致跨进程重复刷新。
+      return await refreshMcpOAuthTokensUnderLock({
+        ...refreshInput,
+        observedPair: pair,
+        reactive: false,
+      });
     },
 
     async onUnauthorized(): Promise<void> {
@@ -65,7 +71,12 @@ export function createMcpOAuthTokenProvider(
       }
       // 契约是「让下一次 token() 返回可用 token」，返回值本身被 SDK 忽略；刷新结果已发布到
       // canonical，下一次 token() 会重新读取。
-      await refreshMcpOAuthTokensUnderLock({ ...refreshInput, reactive: true });
+      // 修复原因（2026-12-21）：同上，基线必须用本次读取的快照，不能在锁外重新读。
+      await refreshMcpOAuthTokensUnderLock({
+        ...refreshInput,
+        observedPair: pair,
+        reactive: true,
+      });
     },
   };
 }

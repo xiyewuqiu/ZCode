@@ -40,6 +40,16 @@ export interface RefreshMcpOAuthTokensInput {
   keyPrefix: string;
   logger?: Logger;
   /**
+   * 调用方发起本次刷新时**已经观察到**的 canonical 快照（即 `token()` / `onUnauthorized()`
+   * 自己那次读取的结果）。
+   *
+   * 必填：基线只能由「决定刷新的那次读取」提供。若在这里锁外重新读一次，会制造 ABA 窗口——
+   * 另一个进程可能在 caller 决定刷新之后、本次基线读取之前发布新 generation，于是基线已经
+   * 是新值，锁内重读看到「generation 未变」而重复刷新，跨进程单飞失效。设为必填也防止未来
+   * 调用方漏传时静默退回有竞态的路径。
+   */
+  observedPair: Pick<CredentialPairSnapshot, "generation">;
+  /**
    * reactive = 由 401 的 `onUnauthorized` 触发。
    *
    * 决定网络失败时的语义：proactive（临期主动刷新）可以 fail-soft 返回现值，因为那个 token 还没
@@ -69,8 +79,11 @@ export interface ResolvedAsMetadata {
 export async function refreshMcpOAuthTokensUnderLock(
   input: RefreshMcpOAuthTokensInput,
 ): Promise<string> {
-  const observedGeneration = (await loadCredentialPair(input.credentialStore, input.keyPrefix))
-    ?.generation;
+  // 修复原因（2026-12-21）：基线来自 caller 决定刷新时那次读取，不能在锁外再读一次。
+  // 跨进程 E2E 的 refreshRequestCount 2/1 就是这条 ABA 窗口：A 读 G0 后决定刷新；B 抢锁写 G1；
+  // A 这时才取基线、读到 G1，锁内重读看到「未换代」于是自己也刷新一次，严格 rotation 服务器
+  // 收到两次请求。用 caller 的快照做基线后，A 在锁内一定能看到 G1 != G0 并直接复用 winner。
+  const observedGeneration = input.observedPair.generation;
   const lockPath = resolveRefreshLockPath(input.credentialStore.filePath, input.keyPrefix);
 
   try {

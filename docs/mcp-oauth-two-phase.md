@@ -136,7 +136,7 @@ baseline generation。
 
 ```mermaid
 flowchart TD
-    A["refreshUnderLock(pair, reactive)"] --> B["withFileLock(refresh 锁文件)"]
+    A["refreshUnderLock(pair, reactive)<br/>pair 是 caller 决定刷新时的快照"] --> B["withFileLock(refresh 锁文件)"]
     B --> C[锁内重读 canonical: cur]
     C --> D{cur.generation<br/>!= pair.generation}
     D -- 是 --> E{cur.tokens 存在}
@@ -161,6 +161,12 @@ flowchart TD
 
 关键约束：
 
+- **基线 generation 只能由 caller 的读取提供。** `refreshUnderLock` 的 `pair` 必须是 provider 在
+  `token()` / `onUnauthorized()` 里那次读取得到的快照，函数内部不得在锁外再读一次当基线。锁外重读会
+  制造 ABA 窗口：A 读到 G0 后决定刷新，B 在 A 取基线之前抢到锁并发布 G1，A 的「基线」于是变成 G1，
+  锁内重读看到「generation 未变」，A 自己再刷新一次——两个进程各发一次 refresh，严格 rotation 服务器
+  会判定 refresh token 二次使用并撤销整个 family。把 caller 快照作为基线后，A 在锁内一定能看到
+  `G1 != G0` 并直接复用 winner 的结果。该字段因此设为必填，避免新调用方漏传时静默退回有竞态的实现。
 - **锁文件独立于 credentials 文件。** 锁内会调用 `publishCanonical()`，后者自身用
   `withFileLock(credentials.json)`。两个不同路径的锁不会自重入死锁。
 - **锁文件 basename 只含 hash 与连字符。** `keyPrefix` 形如 `mcp:oauth:<hash>`，冒号在 Windows
