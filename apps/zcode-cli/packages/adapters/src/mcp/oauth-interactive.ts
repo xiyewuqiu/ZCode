@@ -58,6 +58,17 @@ export interface McpInteractiveAuthorizationInput {
   logger?: Logger;
   onAuthorizationRequired?: (context: McpOAuthAuthorizationContext) => Promise<void> | void;
   openAuthorizationUrl?: (context: McpOAuthAuthorizationContext) => Promise<void> | void;
+  /**
+   * caller 在「决定进入交互授权」那一刻读到的 canonical generation。
+   *
+   * `null` = 当时读到没有 canonical 凭据；`string` = 当时读到的 generation；
+   * `undefined`（缺省）= caller 没有快照（SDK 自己抛的 401 / 403），退回入口读取。
+   *
+   * 见 `docs/mcp-oauth-two-phase.md` §3.3「基线 generation 只能由 caller 的读取提供」：
+   * 授权事务在入口重读会把「另一进程在 401 之后刚发布的凭据」误当成本次基线，于是判定
+   * 「没有换代」并重复整套 fresh DCR + 授权（跨进程 E2E 的两个 authorization URL）。
+   */
+  observedGeneration?: string | null;
   /** 编排层算好的最终 scope（config scope ∪ token.scope ∪ challenge scope）。 */
   requestedScope?: string;
   resourceMetadataUrl?: URL;
@@ -78,8 +89,22 @@ export async function runMcpInteractiveAuthorization(
   input: McpInteractiveAuthorizationInput,
 ): Promise<McpInteractiveAuthorizationOutcome> {
   const transactionTtlMs = input.transactionTtlMs ?? MCP_OAUTH_AUTHORIZATION_TRANSACTION_TTL_MS;
-  const baseline = await loadCanonicalCredentials(input.credentialStore, input.keyPrefix);
-  const baselineGeneration = baseline?.generation;
+  // 修复原因（2026-12-22，跨进程 E2E「两个 authorization URL」）：
+  // baseline 过去无条件在这里重读一次，于是授权侧重复了 `6cac87da` 在 refresh 侧修掉的 ABA。
+  // 时序：A 在 401 时读到「无凭据」→ B 抢到租约、发布 G1 → A 进 Phase 2 时重读，把 B 刚发布的
+  // G1 当成自己的基线 → 锁内重读看到「未换代」→ A 再跑一遍 fresh DCR + 授权。
+  // 现在：caller 有快照就用 caller 的（`null` 表示当时确实无凭据），只有 caller 没有快照
+  // （SDK 裸 401/403）时才退回入口读取——那种情况下基线确实只能由本函数取。
+  const baseline =
+    input.observedGeneration === undefined
+      ? await loadCanonicalCredentials(input.credentialStore, input.keyPrefix)
+      : undefined;
+  // `null` 归一成 undefined：hasNewerCredentials 只比较 generation 字符串，
+  // 「基线是无凭据」等价于「任何带 token 的快照都是新的」。
+  const baselineGeneration =
+    input.observedGeneration === undefined
+      ? baseline?.generation
+      : (input.observedGeneration ?? undefined);
 
   const lease = await tryAcquireAuthorizationLease({
     credentialsFilePath: input.credentialStore.filePath,

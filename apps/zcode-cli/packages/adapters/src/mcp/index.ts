@@ -2189,6 +2189,12 @@ class NodeMcpAdapter implements McpPort {
         ...(input.trigger.resourceMetadataUrl
           ? { resourceMetadataUrl: new URL(input.trigger.resourceMetadataUrl) }
           : {}),
+        // 修复原因（2026-12-22）：授权基线必须来自「触发 401/403 那一刻」的观察，不能让
+        // Phase 2 在入口重读（见 docs/mcp-oauth-two-phase.md §3.3）。重读会把另一进程刚发布的
+        // 凭据误当成本次基线，于是重复 DCR + 授权（跨进程 E2E 的两个 authorization URL）。
+        ...(input.trigger.observedGeneration !== undefined
+          ? { observedGeneration: input.trigger.observedGeneration }
+          : {}),
         serverName: input.name,
         serverUrl: input.serverUrl,
         signal: input.signal,

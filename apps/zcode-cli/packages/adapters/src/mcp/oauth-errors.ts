@@ -29,6 +29,14 @@ export interface McpOAuthInteractiveRequiredError extends Error {
   reason: McpOAuthInteractiveRequiredReason;
   requiredScope?: string;
   resourceMetadataUrl?: string;
+  /**
+   * 产生本错误的那一刻，caller 读到的 canonical generation。
+   *
+   * `null` 表示 caller 当时读到「没有 canonical 凭据」；`undefined`（字段缺失）表示 caller
+   * 根本没有快照（例如 SDK 自己抛的 401）。Phase 2 必须用它当授权基线，不能在事务入口重读——
+   * 重读会把「别人刚发布的凭据」误当成本次基线，从而重复 DCR 与授权。
+   */
+  observedGeneration?: string | null;
 }
 
 export interface McpOAuthTemporaryRefreshFailureError extends Error {
@@ -37,6 +45,7 @@ export interface McpOAuthTemporaryRefreshFailureError extends Error {
 
 export function createInteractiveAuthorizationRequiredError(input: {
   cause?: unknown;
+  observedGeneration?: string | null;
   reason: McpOAuthInteractiveRequiredReason;
   requiredScope?: string;
   resourceMetadataUrl?: string;
@@ -54,6 +63,9 @@ export function createInteractiveAuthorizationRequiredError(input: {
   error.reason = input.reason;
   if (input.requiredScope) error.requiredScope = input.requiredScope;
   if (input.resourceMetadataUrl) error.resourceMetadataUrl = input.resourceMetadataUrl;
+  if (input.observedGeneration !== undefined) {
+    error.observedGeneration = input.observedGeneration;
+  }
   return error;
 }
 
@@ -95,6 +107,8 @@ export interface InteractiveAuthorizationTrigger {
   reason: McpOAuthInteractiveRequiredReason;
   requiredScope?: string;
   resourceMetadataUrl?: string;
+  /** 见 `McpOAuthInteractiveRequiredError.observedGeneration`：null=观察时无凭据，undefined=无快照。 */
+  observedGeneration?: string | null;
 }
 
 /**
@@ -117,6 +131,9 @@ export function classifyInteractiveAuthorizationTrigger(
       reason: error.reason,
       ...(error.requiredScope ? { requiredScope: error.requiredScope } : {}),
       ...(error.resourceMetadataUrl ? { resourceMetadataUrl: error.resourceMetadataUrl } : {}),
+      ...(error.observedGeneration !== undefined
+        ? { observedGeneration: error.observedGeneration }
+        : {}),
     };
   }
   if (error instanceof InsufficientScopeError) {

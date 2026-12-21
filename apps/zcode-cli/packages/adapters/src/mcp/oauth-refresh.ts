@@ -114,7 +114,10 @@ async function refreshLocked(
   if (!current?.tokens) {
     // generation 变了但 winner 没留下 token（例如它收到 invalid_grant）：不能当成「没有凭据」
     // 静默返回，必须转入交互授权。
+    // 修复原因（2026-12-22）：基线取「此刻观察到的快照」，与 §3.3 一致——没有快照就是无凭据，
+    // 于是任何随后出现的带 token 换代都算「别人已授权」，不会再重复 DCR。
     throw createInteractiveAuthorizationRequiredError({
+      observedGeneration: current?.generation ?? null,
       reason: "no_credentials",
       serverName: input.serverName,
     });
@@ -122,7 +125,10 @@ async function refreshLocked(
   const refreshToken = current.tokens.refresh_token;
   const clientInformation = current.clientInformation;
   if (!refreshToken || !clientInformation) {
+    // 修复原因（2026-12-22）：基线是当前这份「有 token 但没有 refresh token」的快照。
+    // 若另一进程随后发布了更新的一代，就说明授权已被别人完成，不必再 DCR 一遍。
     throw createInteractiveAuthorizationRequiredError({
+      observedGeneration: current.generation ?? null,
       reason: "no_refresh_token",
       serverName: input.serverName,
     });
@@ -195,6 +201,9 @@ async function handleRefreshFailure(
     }
     throw createInteractiveAuthorizationRequiredError({
       cause: error,
+      // 修复原因（2026-12-22）：刚刚 CAS 掉的这一代就是本次授权基线。若另一进程在此之后
+      // 发布了更新的一代，Phase 2 锁内重读会看到换代并直接复用，不再重复 DCR。
+      observedGeneration: current.generation ?? null,
       reason: "invalid_grant",
       serverName: input.serverName,
     });
@@ -223,6 +232,8 @@ async function handleRefreshFailure(
     }
     throw createInteractiveAuthorizationRequiredError({
       cause: error,
+      // 修复原因（2026-12-22）：同上，整对 CAS 清掉的那一代就是基线。
+      observedGeneration: current.generation ?? null,
       reason: "invalid_client",
       serverName: input.serverName,
     });

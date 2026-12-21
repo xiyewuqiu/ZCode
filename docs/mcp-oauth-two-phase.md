@@ -167,6 +167,14 @@ flowchart TD
   锁内重读看到「generation 未变」，A 自己再刷新一次——两个进程各发一次 refresh，严格 rotation 服务器
   会判定 refresh token 二次使用并撤销整个 family。把 caller 快照作为基线后，A 在锁内一定能看到
   `G1 != G0` 并直接复用 winner 的结果。该字段因此设为必填，避免新调用方漏传时静默退回有竞态的实现。
+- **同一条约束同样适用于 Phase 2（2026-12-22 补齐）。** `runMcpInteractiveAuthorization` 过去在事务
+  入口无条件重读一次 canonical 当基线，等于把上面那段 ABA 原样复制到授权侧：A 在 401 时读到「无凭据」，
+  B 抢到授权租约并发布 G1，A 进 Phase 2 时重读把 B 刚发布的 G1 当成自己的基线，锁内重读看到「未换代」，
+  于是 A 再走一遍 fresh DCR + 授权——两个 authorization URL、两次 DCR。现在基线由 caller 通过
+  `InteractiveAuthorizationTrigger.observedGeneration` 透传：`null` 表示触发那一刻确实没有 canonical
+  凭据（`refreshLocked` 的 no_credentials / no_refresh_token、`onUnauthorized`、legacy client seam
+  四处抛错点都按当时读到的快照填），`undefined` 仅用于 caller 没有快照的路径（SDK 自己抛的 401 / 403），
+  此时才退回入口读取。落地后「A 已授权 → B 晚到」与「A/B 同时进 Phase 2」两种时序都只产生一次 DCR。
 - **锁文件独立于 credentials 文件。** 锁内会调用 `publishCanonical()`，后者自身用
   `withFileLock(credentials.json)`。两个不同路径的锁不会自重入死锁。
 - **锁文件 basename 只含 hash 与连字符。** `keyPrefix` 形如 `mcp:oauth:<hash>`，冒号在 Windows

@@ -428,6 +428,39 @@ describe("MCP OAuth cross-process end-to-end", () => {
     ]);
   }, 90_000);
 
+  it("skips DCR entirely when another process completed authorization first", async () => {
+    // 回归（2026-12-22）：上面那条用例依赖两个子进程的启动抖动去撞竞态，撞不撞得上全看
+    // 时序——它测得到 bug，但不能稳定证明「后到的进程一定幂等」。这条用例把时序做成确定性的
+    // 串行：先让 A 完整授权成功，再起 B。B 的 Phase 1 会直接读到 A 发布的凭据，因此连 401 都
+    // 不该出现，更不该有第二次 DCR。
+    //
+    // 它锁住的是真正的产品契约：授权是幂等的，晚到的进程必须复用，不得重复注册 client。
+    const stack = await startFakeStack();
+    const { credentialsPath } = await createCredentials("cross-process-authorize-serial");
+    const config = {
+      autoDrive: true,
+      credentialsPath,
+      mcpUrl: stack.mcpUrl,
+      mode: "authorize" as const,
+      secret: "cross-process-authorize-serial",
+    };
+
+    const first = await runChild(config).result;
+    expect(first.status?.status).toBe("connected");
+    expect(first.authorizationUrls).toHaveLength(1);
+
+    const second = await runChild(config).result;
+    expect(second.status?.status).toBe("connected");
+    expect(second.status?.toolCount).toBe(1);
+    // 晚到者不应驱动任何授权 URL。
+    expect(second.authorizationUrls ?? []).toHaveLength(0);
+
+    // 整个过程中只有一次 DCR、一次授权请求、一次 code exchange。
+    expect(stack.state.registrations).toHaveLength(1);
+    expect(stack.state.authorizationRequests).toHaveLength(1);
+    expect(stack.state.tokenExchanges).toHaveLength(1);
+  }, 90_000);
+
   it("reclaims the authorization lease and completes after the leader process is killed", async () => {
     const stack = await startFakeStack();
     const { credentialStore, credentialsPath } = await createCredentials("cross-process-kill");

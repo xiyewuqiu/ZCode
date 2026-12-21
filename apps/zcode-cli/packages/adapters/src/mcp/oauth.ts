@@ -200,7 +200,10 @@ class ZCodeMcpAuthorizationCodeProvider implements OAuthClientProvider {
     // 修复原因（根因 2 的过渡 seam）：返回 undefined 会让 SDK 立刻做一次动态注册，而 DCR 的
     // 归属已经整体移交 Phase 2。没有 client 也就没有 refresh token，本来就只能交互授权，
     // 因此这里直接抛 interactiveRequired，避免在授权服务器上留下一个永不会被使用的注册。
+    // 修复原因（2026-12-22）：带上此刻的 generation 作为 Phase 2 授权基线，避免它在入口
+    // 重读时把另一进程刚发布的凭据误当成自己的基线而重复 DCR（§3.3）。
     throw createInteractiveAuthorizationRequiredError({
+      observedGeneration: storedPair?.generation ?? null,
       reason: "no_credentials",
       serverName: this.serverName,
     });

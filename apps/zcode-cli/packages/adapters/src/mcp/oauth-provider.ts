@@ -64,7 +64,11 @@ export function createMcpOAuthTokenProvider(
     async onUnauthorized(): Promise<void> {
       const pair = await loadCredentialPair(input.credentialStore, input.keyPrefix);
       if (!pair?.tokens?.refresh_token) {
+        // 修复原因（2026-12-22）：把「此刻读到的 generation」作为交互授权基线传给 Phase 2。
+        // 没有它，Phase 2 会在自己入口重读，把另一进程在此之后发布的凭据当成自己的基线，
+        // 于是判定「未换代」并重复 fresh DCR + 授权（跨进程 E2E 的两个 authorization URL）。
         throw createInteractiveAuthorizationRequiredError({
+          observedGeneration: pair?.generation ?? null,
           reason: pair?.tokens ? "no_refresh_token" : "no_credentials",
           serverName: input.serverName,
         });
