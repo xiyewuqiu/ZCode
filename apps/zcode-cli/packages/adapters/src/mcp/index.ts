@@ -2014,6 +2014,17 @@ class NodeMcpAdapter implements McpPort {
         trigger && config.type !== "stdio"
           ? resolveAuthorizationCodeOAuthConfig(config)
           : undefined;
+      // 修复原因（2026-12-22）：401 / 403 是 SDK 自己抛的，classify 给不出 observedGeneration，
+      // Phase 2 于是退回入口重读基线——那正是跨进程重复 DCR 的 ABA 窗口
+      // （run 50881690364: drivenUrls 长度 2）。这里在「刚判定要授权」的那一刻补上观察值，
+      // 语义与 refreshLocked / onUnauthorized 的四处抛错点一致：先读、再带着它进 Phase 2。
+      if (trigger && authorizationCodeOAuthConfig && trigger.observedGeneration === undefined) {
+        const observed = await loadCredentialPair(
+          this.resolveCredentialStore(),
+          createCredentialKeyPrefix(name, config.url, authorizationCodeOAuthConfig),
+        );
+        trigger.observedGeneration = observed?.generation ?? null;
+      }
       if (trigger && authorizationCodeOAuthConfig && !interactive) {
         // 恢复期不打开授权页面：修复前 5 次恢复各自发起一次交互授权。结果对模型表现为 needs-auth，
         // 由用户在设置页显式重连或下一次工具调用时授权。

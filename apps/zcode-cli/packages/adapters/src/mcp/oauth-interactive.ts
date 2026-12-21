@@ -115,20 +115,15 @@ export async function runMcpInteractiveAuthorization(
   }
 
   try {
-    // 修复原因（2026-12-22，第二次收窄）：只看「generation 是否换代」还不够。
-    // e2e 的首次连接路径（connectServer）里 Phase 1 的 token() 返回 undefined，请求拿到 401，
-    // SDK 抛 UnauthorizedError / SdkHttpClientAuthenticationError，classify 只能给出
-    // `{reason:"unauthorized"}`——没有 observedGeneration，于是退回入口重读，ABA 窗口原样重现。
-    // 真正对 ABA 免疫的不变量是「**我拿到锁的那一刻，canonical 里是否已有可用的 token**」：
-    // 若已有，说明别人在我之前完成了授权，本次不需要再 DCR。这个观察点是最早可观测点，
-    // 无论 caller 有没有传基线都成立，因此作为兜底判据与 hasNewerCredentials 并列。
+    // 锁内重读：等待 lease 期间别人可能已经完成授权。
+    //
+    // 2026-12-22 备注（跨进程 E2E drivenUrls 长度 2）：这里只能靠 baselineGeneration 判断换代，
+    // 而基线必须是 caller 在「决定授权那一刻」的观察。401 / 403 由 SDK 自己抛出，
+    // classify 给不出 observedGeneration，因此由编排层（index.ts 的 connect / reconnect catch）
+    // 在判定要授权时补读一次并填进 trigger。不要在 Phase 2 里退回「入口重读」——
+    // 那正是 ABA 窗口本身。
     const current = await loadCanonicalCredentials(input.credentialStore, input.keyPrefix);
-    if (
-      hasNewerCredentials(current, baselineGeneration) ||
-      // forceReauthorization（403 step-up / 用户显式重授权）必须真正重走授权，
-      // 「已有 token」不是跳过理由，否则新 scope 会被静默丢弃。
-      (!input.forceReauthorization && hasUsableCredentials(current))
-    ) {
+    if (hasNewerCredentials(current, baselineGeneration)) {
       return { status: "already-authorized" };
     }
     return await leadAuthorization(input, {
@@ -492,19 +487,6 @@ function hasNewerCredentials(
   return Boolean(current?.tokens && current.generation !== baselineGeneration);
 }
 
-/**
- * 拿到授权锁的那一刻，canonical 里是否已有可用的 token。
- *
- * 与 `hasNewerCredentials` 的区别：后者依赖 caller 的基线（换代判定），本条只看「此刻有没有」。
- * 这是对 ABA 免疫的兜底判据——授权锁保证同一时刻只有一个 leader，所以「我拿锁时已经有 token」
- * 只可能是别人在我之前完成的，本次无需再走 fresh DCR（否则会在授权服务器上留下第二个 client）。
- *
- * 临期 token 也算「已有」：临期意味着别人刚授权、需要的是 refresh 而不是重新 DCR 授权；
- * 这里返回 already-authorized 后 Phase 1 重连会用 refresh 路径处理，语义正确。
- */
-function hasUsableCredentials(current: CanonicalCredentialSnapshot | undefined): boolean {
-  return Boolean(current?.tokens);
-}
 
 function normalizeCallbackPath(value: string | undefined, serverName: string): string {
   const fallback = `/oauth/callback/mcp/${encodeURIComponent(serverName)}`;

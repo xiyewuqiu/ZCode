@@ -175,15 +175,19 @@ flowchart TD
   凭据（`refreshLocked` 的 no_credentials / no_refresh_token、`onUnauthorized`、legacy client seam
   四处抛错点都按当时读到的快照填），`undefined` 仅用于 caller 没有快照的路径（SDK 自己抛的 401 / 403），
   此时才退回入口读取。落地后「A 已授权 → B 晚到」与「A/B 同时进 Phase 2」两种时序都只产生一次 DCR。
-- **但基线透传还不够，必须有对 ABA 免疫的兜底判据（2026-12-22 二次收窄）。** 透传只覆盖
-  「我们自己抛 interactiveRequired」的四条路径。e2e 的首次连接走 `connectServer`：Phase 1 的
-  `token()` 返回 undefined，请求拿到 401，SDK 抛 `UnauthorizedError` /
+- **401 / 403 由编排层补基线（2026-12-22 二次收窄）。** 透传只覆盖「我们自己抛
+  interactiveRequired」的四条路径。e2e 的首次连接走 `connectServer`：Phase 1 的 `token()`
+  返回 undefined，请求拿到 401，SDK 抛 `UnauthorizedError` /
   `SdkHttpError(ClientHttpAuthentication)`，`classifyInteractiveAuthorizationTrigger` 只能给出
   `{reason:"unauthorized"}`——**没有 observedGeneration**，于是退回入口重读，ABA 窗口原样重现
-  （run 50881690364 复现：`drivenUrls` 长度 2）。因此 leader 在拿到授权锁之后再加一条判据：
-  **「我拿锁时 canonical 里是否已有 token」**。授权锁保证同一时刻只有一个 leader，所以
-  「拿锁时已有 token」只可能是别人先完成，本次必须复用而不是再 DCR。这条不依赖 caller 基线，
-  对 ABA 免疫。`forceReauthorization`（403 step-up / 用户显式重授权）必须短路，否则新 scope
+  （run 50881690364 复现：`drivenUrls` 长度 2）。修法：`NodeMcpAdapter.openServerConnection`
+  的 catch 在 `trigger.observedGeneration === undefined` 时，用**同一时刻**的 `loadCredentialPair`
+  补一次观察值再进 Phase 2。这样「基线永远来自触发授权那一刻的读取」这条约束对 401/403 也成立。
+- **不要在 Phase 2 里加「拿锁时已有 token 就跳过」的兜底判据**（2026-12-22 实测否决）。
+  该判据看似对 ABA 免疫，但它会让 follower 语义退化成「立刻重连」：跨进程凭据可见性滞后于
+  发布时，重连会 401，而 `oauthAuthorizationAttempted: true` 禁止再授权，直接 failed
+  （run 50887850299: `expected 'failed' to be 'connected'`）。正确做法是补基线，让既有的
+  「换代判定 + follower 等待」逻辑正常工作。`forceReauthorization`（403 step-up / 用户显式重授权）必须短路，否则新 scope
   会被静默丢弃。
 - **锁文件独立于 credentials 文件。** 锁内会调用 `publishCanonical()`，后者自身用
   `withFileLock(credentials.json)`。两个不同路径的锁不会自重入死锁。
