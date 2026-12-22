@@ -1,5 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-vi.mock("electron", () => ({ webContents: { getAllWebContents: () => [] } }));
+// 修复原因（2026-12-22，run 51068003423）：mock 只给了 webContents，而 browserGuestManager 的
+// 传递依赖链会读 Electron app——browserPlaywrightLocatorExecutor.ts:6 →
+// desktop/src/main/logger.ts:278 → desktopElectronApp.ts:8
+// `(app as {isPackaged?})?.isPackaged`。于是整个测试文件在模块加载阶段就抛
+// 「No "app" export is defined on the "electron" mock」，0 个用例执行、报 Failed Suites。
+// 补 app 即可；isPackaged=false 对应未打包的开发态，正是本用例（纯内存 manager）的期望行为。
+vi.mock("electron", () => ({
+  app: { isPackaged: false },
+  webContents: { getAllWebContents: () => [] },
+}));
 import { BrowserGuestManager } from "../../../../../packages/desktop/src/main/browserView/browserGuestManager.js";
 
 function setup() {
