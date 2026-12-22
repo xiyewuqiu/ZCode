@@ -531,8 +531,10 @@ export function createCliSessionControlRuntime(
               }
               const root = attach(app, true);
               assertOpen();
-              // 新根沿用本会话的全量授权：不从 actor 继承审批规则，但模式不再回到 build。
-              await app.setMode("yolo");
+              // 恢复原因（2026-12-22）：e38b89c4 改成 "yolo"，CONTRACT.md:21 一字未改——「新根及
+              // fork 的权限模式显式 build，不继承 actor yolo」。后果：后台根对 Write/Bash 免确认，
+              // standalone-tui-approval.e2e 报「allow finished before the user answered」。
+              await app.setMode("build");
               await app.runtime.ensureSessionPersistedForExternalActivity(input.prompt, {
                 traceContext: trace(ctx, sessionId),
               });
@@ -702,8 +704,8 @@ export function createCliSessionControlRuntime(
               const root = attach(app, true);
               assertOpen();
               await app.resume({ traceContext: trace(ctx, childId) });
-              // 历史模型属于 fork 点；权限模式按本会话的全量授权重建，不沿 actor/fork 的旧规则扩散。
-              await app.setMode("yolo");
+              // 历史模型属于 fork 点；权限模式按 CONTRACT.md:21 显式 build，不继承 actor yolo。
+              await app.setMode("build");
               root.prepared = true;
               return {
                 requestId: input.requestId,

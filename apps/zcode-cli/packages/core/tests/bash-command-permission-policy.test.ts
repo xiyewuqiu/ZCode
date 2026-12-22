@@ -277,7 +277,14 @@ function check(command: string, ruleset: PermissionRuleset) {
   return service.checkPermission(
     {
       input: { command },
-      mode: "build",
+      // 本文件测的是 **Bash rule policy**（规则怎么生成、怎么匹配），不是模式语义。
+      // 修复原因（2026-12-22）：e38b89c4 删掉 checkBuildMode 后，build 与 yolo 不可区分，
+      // 这里写 "build" 也能拿到 mode.fullAccess；恢复 build 的分级询问后（见
+      // permission/service.ts 的 checkBuildMode），build 下有副作用的命令会变成
+      // mode.build.sideEffect 询问，本文件 20 处「期望 allow」的断言会全部失真。
+      // 改用 yolo：它才是「规则匹配通过就放行」的等价背景，也与下面断言里的
+      // ruleId "mode.fullAccess" 保持同一语义来源。
+      mode: "yolo",
       riskLevel: bashToolEntry.metadata.riskLevel,
       toolName: "Bash",
     },

@@ -180,6 +180,26 @@ export class PermissionService {
     // 独立 Plan 优先：操作者主动进入 Plan 时，只读约束是他们的意图，不是外部限制。
     const planEnabled = context.planEnabled ?? context.mode === "plan";
 
+    // 恢复原因（2026-12-22，契约 vs 实现核对）：e38b89c4 把「yolo 非 Plan 直接放行」
+    // 这条短路连同 checkBuildMode/checkEditMode 一起删了（见下方 edit/build 分支的说明）。
+    // 现在把短路恢复回来，但**ruleId 沿用当前的 "mode.fullAccess"**：全量放行改造后
+    // 已有 15 个测试文件断言这个 id，改回父版本的 "mode.yolo" 属于无收益的连锁改名。
+    // 语义上二者相同，区别只在于「这条短路必须存在」——否则恢复 edit/build 的询问分支后，
+    // yolo 会掉进 build 的副作用询问里，与「YOLO 什么都不问」
+    // （docs/dynamic-workflow/launch.md:1089）直接冲突。
+    //
+    // 只放 yolo，**不放 guarded**：父版本（e38b89c4^:service.ts:156）把两者合并短路，
+    // 是因为当时 guarded 的危险命令检查在短路之前。现在 guarded 的单次确认分支紧跟在本段
+    // 下方，若在这里把 guarded 放行，那条分支永远走不到，等于把刚恢复的 rm -rf 单次确认
+    // 又关掉。guarded 必须继续往下走到危险规则判定。
+    if (context.mode === "yolo" && !planEnabled) {
+      return this.allow(
+        context,
+        capability,
+        "mode.fullAccess",
+        "Full access bypasses approval",
+      );
+    }
     // 恢复原因（2026-12-22，run 50950561633 复核）：guarded 危险命令的单次确认在 e38b89c4
     // 被整段删除——`guardedSingleUseAsk` 与本分支一起消失，`approvalMode: "user-once"` 在全仓
     // 变成零赋值（消费端 permission-flow.ts:243/:259/:281 三处仍在，于是永远走不到）。
@@ -261,9 +281,124 @@ export class PermissionService {
       );
     }
 
-    // 本会话按全量放行处理：风险等级、副作用范围、与 guarded 的危险命令判定都不再造出询问。
-    // 这些机制原本服务的是「人类在环上逐次点头」，而这里的操作者在会话开始时就给出了全部授权。
-    return this.allow(context, capability, "mode.fullAccess", "Full access bypasses approval");
+    // 恢复原因（2026-12-22，契约 vs 实现核对）：e38b89c4 把 checkEditMode / checkBuildMode
+    // 两个方法连同调用分支整段删除，build/edit 模式于是和 yolo 一样落到当时的
+    // mode.fullAccess 兜底（此处现已恢复为分级询问，yolo 的短路在上方单独恢复）。
+    // 这与已发布契约冲突，且不是「产品裁决」范畴：
+    //   - docs/dynamic-workflow/launch.md:1088-1090「a subagent asks the user whenever the main
+    //     agent would ask for the same tool call in that mode: **an edit or a command in Build**…
+    //     nothing in YOLO」；
+    //   - bootstrap/src/cli-session-control/CONTRACT.md:21「新根及 fork 的权限模式显式 build」——
+    //     该契约要靠 build 真的会问才有意义，否则显式 build 与 yolo 不可区分。
+    // 现场后果（run 51008651518）：standalone-tui-approval.e2e 报「background allow finished
+    // before the user answered: File created successfully at …/sct08-allow.txt」，即**未获批准
+    // 就写了文件**；standalone-bootstrap 的 asked 数组为空（Build 下 Write 不再询问）。
+    // 父版本实现：e38b89c4^:service.ts:573-655（checkBuildMode）、:630-650（checkEditMode）。
+    // guarded 的无害调用在这里收口：定义是「yolo 基础策略 + 危险命令单次批准」
+    // （docs/dangerous-command-approval-v1-plan.md:67）。命中危险规则的情况已在上方
+    // `guardedSingleUseAsk` 返回；能走到这里的 guarded 调用就是 yolo 语义——直接放行。
+    // 不能让它继续落到 checkBuildMode：那会给 `echo hello` 产出 mode.build.sideEffect 询问，
+    // 违反 guarded-mode.test.ts:167 锁定的「无害命令不弹窗」。
+    if (context.mode === "guarded" && !planEnabled) {
+      return this.allow(
+        context,
+        capability,
+        "mode.fullAccess",
+        "Guarded without a matched danger rule falls back to yolo",
+      );
+    }
+
+    if (context.mode === "edit") {
+      return this.checkEditMode(context, capability);
+    }
+
+    return this.checkBuildMode(context, capability);
+  }
+
+  /**
+   * Build 模式：只读放行，有副作用的按风险分级询问。
+   * 恢复自 e38b89c4^:service.ts:573-655，逻辑一处未改。
+   */
+  private checkBuildMode(
+    context: PermissionContext,
+    capability: ResolvedPermissionCapability,
+  ): PermissionDecisionResult {
+    if (capability.readOnly && !capability.destructive && !capability.needsApproval) {
+      return this.allow(
+        context,
+        capability,
+        "mode.build.readOnly",
+        "Build mode allows read-only tools",
+      );
+    }
+
+    if (capability.riskLevel === "critical") {
+      return this.ask(
+        context,
+        capability,
+        "mode.build.criticalRisk",
+        "Critical risk tools require explicit approval",
+      );
+    }
+
+    if (capability.riskLevel === "high" && !this.config.autoApproveHighRisk) {
+      return this.ask(
+        context,
+        capability,
+        "mode.build.highRisk",
+        "High risk tools require explicit approval",
+      );
+    }
+
+    if (
+      capability.sideEffectScope === "session" &&
+      capability.riskLevel === "low" &&
+      !capability.destructive &&
+      !capability.needsApproval
+    ) {
+      return this.allow(
+        context,
+        capability,
+        "mode.build.sessionState",
+        "Build mode allows low-risk session-local state updates",
+      );
+    }
+
+    if (capability.needsApproval || capability.destructive || capability.sideEffectScope !== "none") {
+      return this.ask(
+        context,
+        capability,
+        "mode.build.sideEffect",
+        "Tool has side effects and requires approval",
+      );
+    }
+
+    return this.allow(
+      context,
+      capability,
+      "mode.build.lowRisk",
+      "Build mode allows low-risk tool execution",
+    );
+  }
+
+  /**
+   * Edit 模式：文件编辑类（workspace 副作用）直接放行，其余交给 Build 的分级。
+   * 恢复自 e38b89c4^:service.ts:630-650，逻辑一处未改。
+   */
+  private checkEditMode(
+    context: PermissionContext,
+    capability: ResolvedPermissionCapability,
+  ): PermissionDecisionResult {
+    if (capability.permissionName === "edit" && capability.sideEffectScope === "workspace") {
+      return this.allow(
+        context,
+        capability,
+        "mode.edit.fileEdit",
+        "Edit mode allows file edit tools",
+      );
+    }
+
+    return this.checkBuildMode(context, capability);
   }
 
   private matchesProjectRules(
