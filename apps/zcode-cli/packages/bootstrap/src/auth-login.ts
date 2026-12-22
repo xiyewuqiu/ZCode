@@ -37,7 +37,7 @@ import {
 import { createConfig } from "@zcode/adapters/config";
 import { createNodeHttpClientAdapter } from "@zcode/adapters/http";
 import type { EnvRecord } from "@zcode/adapters/model";
-import { buildZCodeEndpointUrls, resolveRuntimeZCodeEndpointOrigin } from "@zcode/shared";
+import { buildRuntimeZCodeApiUrl } from "@zcode/shared";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   createStandaloneAccountIdentityFromSecret,
@@ -93,9 +93,16 @@ export async function loginZCodeCli(
     await waitWithAbort(credentialStore.assertWritable(), signal);
     const httpClient = options.httpClient ?? createDefaultHttpClient(env);
     const oauthClient = createCliOAuthClient({
-      baseUrl:
-        options.baseUrl ??
-        buildZCodeEndpointUrls(resolveRuntimeZCodeEndpointOrigin(env)).apiBaseUrl,
+      // 修复原因（2026-12-22，run 51008651518）：fbdc889a「disable upstream official
+      // endpoints」把 buildZCodeEndpointUrls().apiBaseUrl 恒置为空串（zcodeEndpoint.ts:307，
+      // 注释写「官方 API / 登录 / 反馈 / 分享回调 / Coding Plan 计费均已下线」），但
+      // `zcode login` 在 CLI 里仍然完整接线（cli/src/run.ts:685 的 case "login"、
+      // cli/src/prompt-command.ts:124 的 /login），于是登录 URL 退化成相对路径
+      // "/oauth/cli/init"，请求必然打不到服务端。
+      // 现按 spec 重建（docs/design/v2/auth-login.md:152 写死 Base URL
+      // https://zcode.z.ai/api/v1，第 3 步 POST /oauth/cli/init）：用 origin 拼 /api/v1，
+      // 与已迁移的 relayWebSocket 等消费方同一口径（同文件 buildRuntimeZCodeApiUrl）。
+      baseUrl: options.baseUrl ?? buildRuntimeZCodeApiUrl(env, "/api/v1"),
       providerId,
       httpClient,
     });
