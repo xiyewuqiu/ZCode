@@ -453,12 +453,11 @@ describe("loadPluginAgentProfiles", () => {
             options: { reasoningLevel: "high" },
           });
         expect(plugins.profiles.length).toBeGreaterThan(0);
-        expect(await readFile(paths[0]!, "utf8")).toBe(
-          markdown.replace(
-            "model: builtin:zai-coding-plan",
-            "model: account:zai-individual-coding-plan",
-          ),
-        );
+        // 修复原因（2026-12-22，run 51051127424）：上一轮只改了上面三条 providerId 断言，漏了这里。
+        // 它仍期望用户根文件被改写成 `account:zai-individual-coding-plan`，但 26f1b8d8 已删除
+        // 旧版 provider 身份改写（连同 legacy-model-provider-identity.ts），读取时不再重写
+        // frontmatter，用户根文件应与原文逐字相同。这是同一根因的最后一处残留。
+        expect(await readFile(paths[0]!, "utf8")).toBe(markdown);
         for (const path of paths.slice(1)) expect(await readFile(path, "utf8")).toBe(markdown);
       }
     } finally {

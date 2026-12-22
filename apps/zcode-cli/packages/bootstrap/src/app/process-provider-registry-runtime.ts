@@ -4,6 +4,7 @@ import {
   parseAccountProviderConfigMap,
   type AccountProviderConfigSnapshot,
   type AccountProviderStates,
+  type ExternalModelCapabilityLookup,
 } from "@zcode/provider";
 import {
   isBuiltinModelProviderId,
@@ -32,6 +33,16 @@ import {
 } from "./standalone-account-provider-runtime.js";
 
 export interface ProcessProviderRegistryRuntimeOptions {
+  /**
+   * 外部模型能力事实（models.dev）的取值函数，可选。
+   *
+   * 生产不传：默认走 `ExternalModelCatalogLoader` 真网络抓取。测试必须注入确定性事实——
+   * 能力事实从本地配置剥离后（scripts/strip-builtin-model-capabilities.mjs）模型的档位值域
+   * 只由这份外部目录提供；没有网络或目录未就绪时回落到本地 toggle 基线（disabled/enabled），
+   * 于是同一份断言的结果随环境漂移（见 tests/process-provider-registry-runtime.test.ts 的
+   * GLM-5.3 档位用例）。底层 NodeProviderRegistryRuntime 早已支持该参数，这里只是透出来。
+   */
+  readonly externalModelCapabilities?: () => ExternalModelCapabilityLookup | null;
   /** Standalone Prompt CLI / TUI 自己拥有账号凭据与旧配置的一次性导入。 */
   readonly standalone?: {
     readonly credentialStore?: SharedZCodeCredentialStore;
@@ -66,7 +77,9 @@ export async function startProcessProviderRegistryRuntime(
     // 能力事实来自 models.dev，本地只保留连接语义与在售名单。
     // 传 peek 而不是 await：Registry 首次解析绝不等待 7MB 网络请求，
     // 目录到达后再补一次刷新（见下方 warmExternalModelCatalog）。
-    externalModelCapabilities: () => externalModelCatalog.peek(),
+    // 调用方显式注入时优先用它：测试需要确定性能力事实，否则档位值域取决于是否联网。
+    externalModelCapabilities:
+      options.externalModelCapabilities ?? (() => externalModelCatalog.peek()),
     ...(bundledFile
       ? {
           zcodeBuiltinFilePath: bundledFile,

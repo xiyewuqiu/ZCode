@@ -151,12 +151,39 @@ describe("process provider registry runtime", () => {
   });
   it("真实 Built-in 下完整状态跨协议往返；仅切 current 即更新 Worker 的有效选择", async () => {
     const root = await temporaryDirectory();
-    const runtime = await startProcessProviderRegistryRuntime({
-      [ZCODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV]: fileURLToPath(
-        new URL("../../../../../config/provider/zcode-builtin.json", import.meta.url),
-      ),
-      [ZCODE_PERSONAL_PROVIDER_CONFIG_FILE_ENV]: join(root, "personal.json"),
-    });
+    const runtime = await startProcessProviderRegistryRuntime(
+      {
+        [ZCODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV]: fileURLToPath(
+          new URL("../../../../../config/provider/zcode-builtin.json", import.meta.url),
+        ),
+        [ZCODE_PERSONAL_PROVIDER_CONFIG_FILE_ENV]: join(root, "personal.json"),
+      },
+      {
+        // 修复原因（2026-12-22，run 51060578503）：本用例断言「切 current 时保留
+        // reasoningLevel: high」，但档位值域已从本地配置剥离（scripts/strip-builtin-model-capabilities.mjs），
+        // 只由 models.dev 提供。生产实现用 ExternalModelCatalogLoader 真网络抓取，测试没有 stub，
+        // 于是「有网且目录里 GLM-5.3 含 high」通过、「无网回落到本地 toggle 基线 disabled/enabled」
+        // 失败，同一条断言随环境漂移；目录里同一归一化 id 还有多个 provider 值域，结果也取决于排列顺序。
+        // 这里注入确定性能力事实，让断言只检验「切 provider 保留档位」这一被测行为。
+        // 未改成放宽断言：effective-model-selection.ts:62-68 在校验失败时只保留模型身份，是
+        // model-selection-config.ts:74-76 写明的失败态契约（执行入口必须看 selectionIssue，不能静默补档位）。
+        externalModelCapabilities: () => ({
+          lookup: (modelId: string) =>
+            modelId === "GLM-5.3"
+              ? {
+                  contextWindow: 200_000,
+                  maxOutputTokens: 128_000,
+                  reasoningLevels: ["low", "high", "max"],
+                  supportsImage: false,
+                  supportsJsonSchemaOutput: true,
+                  supportsPdf: false,
+                  supportsToolCall: true,
+                  supportsVideo: false,
+                }
+              : null,
+        }),
+      },
+    );
     const personal = "account:bigmodel-individual-coding-plan";
     const team = "account:bigmodel-team-coding-plan";
     const original = Object.freeze({
