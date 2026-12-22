@@ -2606,11 +2606,13 @@ describe("session persistence", () => {
         transcriptVisibility: "hidden",
         providerVisibility: "visible",
       });
+      // 修复原因（2026-12-22）：过去是 7 个 user——多出来的那个是 design 插件 SessionStart hook
+      // 写下的 `hook_context` 公告。design 默认关闭（plugins.test.ts:72 钉住它不在
+      // DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS），该公告不存在，模型请求里也就少一条 user。
       expect(capturedMessages.map((message) => message.role)).toEqual([
         "system",
         "system",
         "system",
-        "user",
         "user",
         "user",
         "user",
@@ -2739,9 +2741,14 @@ describe("session persistence", () => {
       ]);
       expect(capturedMessages[2]?.content).not.toContain("# Environment");
       // 冷恢复会先补齐持久标题事件，再发布 SessionResumed。
+      // 修复原因（2026-12-22，run 51051127424）：实测此后还会发一条 WorkspaceMcpAdmissionUpdated——
+      // create-app.ts:604 的 onAdmissionChanged 在 workspace MCP 准入状态刷新时无条件 appendEvent，
+      // resume 会重新初始化该端口，因此这条事件必然出现在 SessionResumed 之后。原断言写于该事件
+      // 接入之前，遗漏了它。这里按实际顺序补上，断言不再依赖「准入端口是否被初始化」这一隐含假设。
       expect(liveEventTypes).toEqual([
         SessionEventType.SessionTitleUpdated,
         SessionEventType.SessionResumed,
+        SessionEventType.WorkspaceMcpAdmissionUpdated,
       ]);
     } finally {
       store.close();
