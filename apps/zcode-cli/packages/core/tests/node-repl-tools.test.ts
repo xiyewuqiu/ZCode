@@ -124,4 +124,14 @@ describe("node_repl tools", () => {
       "Return `{ controlledTabs, userTabs }` as that cell's final result",
     );
   });
+
+  // 回归锁（2026-12-22）：node_repl 跑任意 JS、权限等同 Bash，输入 `{ code, timeout_ms, title }`
+  // 里没有任何一个 PROJECT_RULE_INPUT_KEYS（command/url/file_path/path/pattern），按默认规则生成
+  // 会退化成 `{ toolName: "node_repl" }` 的项目级整体授权——点一次「始终允许」，
+  // 本会话任意 JS 都被静默放行。这里锁死「不提供始终允许选项」，只用「仅允许一次 / 拒绝」。
+  it("never offers a persistent always-allow option for js", () => {
+    for (const entry of [jsToolEntry, createJsToolEntry()]) {
+      expect(entry.permission.askOptions).toEqual({ allowAlways: false });
+    }
+  });
 });

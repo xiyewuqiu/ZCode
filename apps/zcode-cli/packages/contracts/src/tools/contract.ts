@@ -93,6 +93,19 @@ export interface ToolPermissionSpec {
   sideEffectScope: ToolSideEffectScope;
   needsApproval: boolean;
   patternSources: ToolPermissionPatternSource[];
+  /**
+   * ⚠️ 当前**没有任何读取点**，声明它不会改变授权行为。
+   *
+   * 2026-12-22 核查：全仓只有写入（约 100 处 handler 声明），读取点为 0。真正决定
+   * 「始终允许」记住什么的是 `permission-options.ts` / `permission-suggestions.ts` 里
+   * 硬编码的 `PROJECT_RULE_INPUT_KEYS`（command / url / file_path / path / pattern），
+   * 权限服务也不读 `ToolPermissionPatternSource` 枚举。
+   *
+   * 后果：工具的输入若不含那 5 个键（例如 `js` 的 `code`），「始终允许」会退化成
+   * `{ toolName }` 的项目级整体授权。要表达「本工具绝不该有持久免确认」，用下面已经
+   * 接通的 `askOptions.allowAlways: false`（先例：save-workflow、node-repl），
+   * 不要依赖本字段。
+   */
   alwaysAllowPatternSources?: ToolPermissionPatternSource[];
   denyPriority: "beforeAsk" | "afterStaticAllow";
   /**

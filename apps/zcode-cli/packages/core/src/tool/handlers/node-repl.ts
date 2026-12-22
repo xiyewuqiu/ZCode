@@ -388,7 +388,21 @@ export const jsToolEntry: ToolEntry = {
       "Node REPL can run arbitrary JavaScript with full Node privileges (require/process), like Bash",
     ...HIGH_RISK_PERMISSION,
     patternSources: ["input"],
-    alwaysAllowPatternSources: [],
+    // 修复原因（2026-12-22，接上从未生效的安全意图）：这里原本写
+    // `alwaysAllowPatternSources: []`，表达「这段代码每次都不一样，绝不能有持久免确认」。
+    // 但 `alwaysAllowPatternSources` 全仓只有声明、没有任何读取点：
+    //   grep -rn "alwaysAllowPatternSources" core/src --include=*.ts  → 全是写入
+    // 真正决定「始终允许」记住什么的是 permission-options.ts / permission-suggestions.ts 里
+    // 硬编码的 PROJECT_RULE_INPUT_KEYS（command/url/file_path/path/pattern）——注意 `input`
+    // 与 `code` 都不在里面；且权限服务不读 ToolPermissionPatternSource 枚举。
+    // 结果是：用户点「始终允许」会拿到 `{ toolName: "node_repl" }` 的项目级整体授权，
+    // 之后本会话任何 JS 都静默放行。声明说「永不」，实际是「永远」。
+    //
+    // 改用已经接通的下游机制（approval-gate.ts 的 resolveOptionsPolicy 读 askOptions）：
+    // `allowAlways: false` 撤掉「始终允许」这一项，只剩「仅允许一次 / 拒绝」，
+    // 与 save-workflow.ts 同一先例。不新增字段、不改 spec
+    // （docs/permission-project-approval.md「规则生成」：提取不到时只记录工具名）。
+    askOptions: { allowAlways: false },
   },
   resultBudget: {
     maxInlineBytes: 1_000_000,
