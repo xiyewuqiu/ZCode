@@ -82,5 +82,26 @@ export default defineConfig({
       "packages/*/test/**/*.test.ts",
       "packages/*/tests/**/*.test.ts",
     ],
+    // 修复原因（2026-12-22）：vitest 的配置发现是从 cwd 向上找**第一个**命中，命中即止、
+    // 不与更上层合并。bootstrap 的 `vitest tests`（packages/bootstrap/package.json:21）
+    // 从包目录向上走，命中的是本文件——根 vitest.config.ts:55 的 testTimeout: 30_000
+    // 对 apps/zcode-cli 下所有包**从不生效**。本文件此前没有 testTimeout，于是回落到
+    // vitest 内置默认 5000ms。
+    //
+    // 实测后果（run 50981228843）：bootstrap 54 条失败里 34 条是 `Test timed out in 5000ms`。
+    // 逐条静态核查确认其中 14 处是纯预算不足——用例本身在 CI 共享 runner 上要起真实
+    // createZCodeApp、真实 SQLite、多次 submitPrompt/resume、两次 listProtocolSlashCommands
+    // 插件播种，单例 0.5–6s；同一 it.each 内结构完全相同、只差参数，通过的恰是最轻的、
+    // 超时的恰是最重的（app-unbound-resume: 13 条里 3 条过；standalone-bootstrap: 9 条
+    // 里 7 条过），分布只随「app 构建数 × turn 数」分层，不是数据相关的确定性 bug。
+    //
+    // 旁证：tests/cli-session-control/vitest.config.ts 早就给 standalone-bootstrap 写了
+    // testTimeout: 20_000，但没有任何脚本用 --config 引它（全仓 grep 无引用），是死配置——
+    // 说明维护者已知这些文件慢，只是这份预算从未生效。
+    //
+    // 与根配置对齐到同一组值，不是给单个用例放水：断言值一处未改，失败断言仍然失败；
+    // 真正 hang 住的用例（等一个永不兑现的闸门）仍会超时，只是不再被误报成「5 秒就挂」。
+    testTimeout: 30_000,
+    hookTimeout: 30_000,
   },
 });
