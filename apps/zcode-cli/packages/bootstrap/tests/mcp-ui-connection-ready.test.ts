@@ -34,6 +34,17 @@ describe("MCP App connection readiness", () => {
       const sessionLifecycle = new SessionLifecycleController({
         exists: async (id) => sessions.has(id),
         hasRuntime: (id) => sessions.has(id),
+        // 修复原因（2026-12-22，run 50944125424）：本组 5 条用例全部 "Test timed out in
+        // 5000ms"。根因是这里缺 SessionLifecycleHost 的必填成员 validateActivation
+        // （session-lifecycle/contract.ts:25），而 controller.ts:76 的 ensureReady 无条件调它。
+        // 该属性运行时为 undefined → TypeError；openMcpUiInstance（protocol.ts:224）没有
+        // try/catch，于是 opening 立刻 reject，record.app.waitForMcpAppConnection 永不被调用，
+        // 测试的 `await connecting.promise` 就等一个永不兑现的闸门，精确耗满 5000ms。
+        // 反证：唯一通过的 missing 用例 exists=false，先撞 controller.ts:75 的 assertExists，
+        // 走不到 :76，且它不 await connecting.promise。
+        // validateActivation 语义是「激活预检，可异步读取但不得修改归属」（contract.ts:22），
+        // 本组不测该预检，给空实现即可。
+        validateActivation: async () => {},
         activate: async () => {},
         assertCanStop: () => {},
         release: async () => {},
@@ -89,6 +100,14 @@ describe("MCP App connection readiness", () => {
       const sessionLifecycle = new SessionLifecycleController({
         exists: async () => outcome !== "missing",
         hasRuntime: (id) => sessions.has(id),
+        // 修复原因（2026-12-22，run 50944125424）：本组 4 条里 3 条 "Test timed out in
+        // 5000ms"，与本文件上一组同因——缺 SessionLifecycleHost 必填成员 validateActivation
+        // （session-lifecycle/contract.ts:25）→ controller.ts:76 抛 TypeError →
+        // openMcpUiInstance 在 protocol.ts:224 就 reject → 这里的 activate 永不被调用 →
+        // 测试的 `await activating.promise` 等一个永不兑现的闸门。
+        // missing 用例走 controller.ts:75 的 assertExists 提前返回且不 await 该闸门，
+        // 所以它是本组唯一通过的。
+        validateActivation: async () => {},
         activate,
         assertCanStop: () => {},
         release: async () => {
