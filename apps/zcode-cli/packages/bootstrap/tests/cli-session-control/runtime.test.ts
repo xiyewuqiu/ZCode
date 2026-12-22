@@ -128,7 +128,7 @@ describe("CLI session control runtime", () => {
       entered.resolve();
       return await finish.promise;
     });
-    const input = { cwd: f.cwd, prompt: "first request", requestId: "create-one" };
+    const input = { prompt: "first request", requestId: "create-one" };
     const created = await f.manager.control.createSession(f.ctx, input);
     expect(created).toMatchObject({
       creation: "created",
@@ -180,7 +180,6 @@ describe("CLI session control runtime", () => {
       return finishes[index]!.promise;
     });
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "one",
       requestId: "one",
     });
@@ -277,7 +276,6 @@ describe("CLI session control runtime", () => {
   it("projects the active branch and hides model-only reminders when reading", async () => {
     const f = await fixture(async () => answer);
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "visible question",
       requestId: "active-branch",
     });
@@ -326,7 +324,6 @@ describe("CLI session control runtime", () => {
       });
     });
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "long work",
       requestId: "long",
     });
@@ -346,13 +343,12 @@ describe("CLI session control runtime", () => {
       (await f.store.messages({ sessionID: created.session!.sessionId as SessionId })).length,
     ).toBeGreaterThan(0);
     await expect(
-      f.manager.control.createSession(f.ctx, { cwd: f.cwd, prompt: "late", requestId: "late" }),
+      f.manager.control.createSession(f.ctx, { prompt: "late", requestId: "late" }),
     ).rejects.toMatchObject({ code: "unavailable" });
   });
   it("renames and forks a stable completed message into an independent safe-mode root", async () => {
     const f = await fixture(async () => answer);
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "parent",
       requestId: "parent",
     });
@@ -402,7 +398,6 @@ describe("CLI session control runtime", () => {
       );
     });
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "blocked",
       requestId: "blocked",
     });
@@ -447,7 +442,7 @@ describe("CLI session control runtime", () => {
     await expect(
       f.manager.control.createSession(
         { ...f.ctx, allowedScopes: [] },
-        { cwd: f.cwd, prompt: "revoked", requestId: "revoked" },
+        { prompt: "revoked", requestId: "revoked" },
       ),
     ).rejects.toMatchObject({ code: "forbidden" });
     await expect(
@@ -469,7 +464,7 @@ describe("CLI session control runtime", () => {
       );
       return app;
     });
-    const input = { cwd: f.cwd, prompt: "persist", requestId: "persist" };
+    const input = { prompt: "persist", requestId: "persist" };
     const result = await f.manager.control.createSession(f.ctx, input);
     expect(result).toMatchObject({
       creation: "created",
@@ -483,7 +478,7 @@ describe("CLI session control runtime", () => {
 
   it("retains existing receipts at request capacity and rejects additional roots before allocation", async () => {
     const f = await fixture(async () => answer, { requests: 2, roots: 2 });
-    const input = { cwd: f.cwd, prompt: "bounded", requestId: "bounded" };
+    const input = { prompt: "bounded", requestId: "bounded" };
     const created = await f.manager.control.createSession(f.ctx, input);
     await f.manager.control.waitSessions(f.ctx, { operations: [created.operation!], mode: "all" });
     await expect(
@@ -509,7 +504,6 @@ describe("CLI session control runtime", () => {
       return app;
     });
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "fork source",
       requestId: "source",
     });
@@ -559,7 +553,6 @@ describe("CLI session control runtime", () => {
       return app;
     });
     const creating = f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "late",
       requestId: "late",
     });
@@ -579,7 +572,6 @@ describe("CLI session control runtime", () => {
   it("atomically admits concurrent inputs in Core order without duplicate executions", async () => {
     const f = await fixture(async () => answer);
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "initial",
       requestId: "initial",
     });
@@ -608,7 +600,6 @@ describe("CLI session control runtime", () => {
   it("does not copy persisted session approvals through stable fork", async () => {
     const f = await fixture(async () => answer);
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "permission source",
       requestId: "permission-source",
     });
@@ -658,7 +649,6 @@ describe("CLI session control runtime", () => {
   it("closes app resources even if background cancellation fails and reports that failure", async () => {
     const f = await fixture(async () => answer);
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "cleanup",
       requestId: "cleanup",
     });
@@ -683,7 +673,7 @@ describe("CLI session control runtime", () => {
       vi.spyOn(app, "sendInput").mockRejectedValueOnce(new Error("admission boundary failed"));
       return app;
     });
-    const input = { cwd: f.cwd, prompt: "unknown admission", requestId: "unknown-admission" };
+    const input = { prompt: "unknown admission", requestId: "unknown-admission" };
     const result = await f.manager.control.createSession(f.ctx, input);
     expect(result).toMatchObject({
       creation: "created",
@@ -715,7 +705,6 @@ describe("CLI session control runtime", () => {
   it("rejects an App-control unsafe fork at the real owner without a child database row", async () => {
     const f = await fixture(async () => answer);
     const created = await f.manager.control.createSession(f.ctx, {
-      cwd: f.cwd,
       prompt: "App fork source",
       requestId: "app-fork-source",
     });
