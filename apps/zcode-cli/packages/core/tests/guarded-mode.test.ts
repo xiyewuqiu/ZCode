@@ -138,7 +138,10 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
       ...bashToolEntry.metadata,
       ...bashToolEntry.resolvePermissionCapability?.(input, { mode, bashShellSelection: shell }),
     });
-    for (const command of ["rm -rf build", "bash -c 'rm -rf build'"]) {
+    // 只列 matcher 能静态定性的形态。`bash -c 'rm -rf build'` 这类解释器包裹返回
+    // unsupported（INTERPRETERS 直接 return undefined，不展开子命令），因此 guarded 下
+    // 不产生 user-once——那是识别层的既有边界，不是授权层可以补的（run 50976464108 现场）。
+    for (const command of ["rm -rf build", "rm -R tree"]) {
       const input = { command };
       const guarded = service.checkPermission(
         { toolName: "Bash", input, mode: "guarded", riskLevel: "high" },
@@ -163,6 +166,17 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
     );
     expect(harmless.decision).toBe("allow");
     expect(harmless.approvalMode).toBeUndefined();
+    // 解释器包裹是识别层的既有边界：matcher 返回 unsupported，因此不产出 userApprovalRule。
+    // 钉住它，避免有人把「bash -c 里藏 rm -rf 没被拦」当成授权层回归而错改 PermissionService。
+    for (const wrapped of ["bash -c 'rm -rf build'", "sh -c 'rm -r dir'"]) {
+      expect(
+        bashToolEntry.resolvePermissionCapability?.(
+          { command: wrapped },
+          { mode: "guarded", bashShellSelection: shell },
+        )?.userApprovalRule,
+        wrapped,
+      ).toBeUndefined();
+    }
     // 分类契约仍在：删除命令不会被只读通道放行。
     const dangerous = bashToolEntry.resolvePermissionCapability?.(
       { command: "rm -rf build" },

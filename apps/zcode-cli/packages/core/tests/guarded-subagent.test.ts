@@ -162,9 +162,13 @@ describe("guarded real subagent ingress", () => {
     },
   );
 
-  // 修复原因（2026-12-20）：guarded 下非只读 Bash 现在直接执行（危险命令单次确认已退役）。
-  // 保留一条用例把这个新结论钉住，避免有人把「guarded 等价于全量放行」当成回归又加回闸门。
-  it("runs a child's non-read-only Bash under guarded without asking the parent", async () => {
+  // 恢复原因（2026-12-22，run 50976464108）：上一条注释的前提已撤销——guarded 的危险命令
+  // 单次确认在 e38b89c4 被删、已于本轮恢复（bash.ts 的 userApprovalRule →
+  // PermissionService 的 approvalMode: "user-once"）。所以子代理执行 `rm -rf fixture`
+  // 现在必须经父会话要一次确认，而不是直接放行。权威：spec
+  // docs/dangerous-command-approval-v1-plan.md:79/:238 与 :254（guarded 子代理的危险命令
+  // 经父会话 broker 以 user-once 请求，origin 标注子代理）。
+  it("asks the parent once for a child's dangerous Bash under guarded", async () => {
     const requests: PermissionBrokerRequest[] = [];
     const executed: string[] = [];
     let mainCalls = 0;
@@ -172,6 +176,9 @@ describe("guarded real subagent ingress", () => {
     const broker = createManualPermissionBroker({
       onRequest: (request) => {
         requests.push(request);
+        // 立即拒绝：本用例只验证「请求确实路由到父会话且带 user-once」，
+        // 不验证批准路径；让它悬着会白等 3s 的 broker 超时。
+        broker.resolvePermission(request.requestId, { decision: "deny", reason: "fixture deny" });
       },
     });
     const runtime = createTestAgentRuntime(
@@ -247,8 +254,15 @@ describe("guarded real subagent ingress", () => {
 
     await runtime.executeTurn("Run the fixture child");
 
-    expect(requests).toEqual([]);
-    expect(executed).toHaveLength(1);
-    expect(executed[0]).toContain("rm -rf fixture");
+    // 恰好一次确认，且带 user-once 与子代理 origin —— 路由回父会话、不能被代答。
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toMatchObject({
+      approvalMode: "user-once",
+      mode: "guarded",
+      input: { command: "rm -rf fixture" },
+    });
+    expect(requests[0]?.origin?.kind).toBe("subagent");
+    // 未获批准前绝不执行。
+    expect(executed).toHaveLength(0);
   });
 });
