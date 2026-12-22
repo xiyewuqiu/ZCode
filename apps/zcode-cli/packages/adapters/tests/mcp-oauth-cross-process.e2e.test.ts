@@ -301,6 +301,8 @@ interface ChildResult {
     toolCount?: number;
   };
   token?: string;
+  /** 子进程内 OAuth 决策轨迹（driver 内存 logger 收集），只用于诊断输出。 */
+  trail?: string[];
 }
 
 interface ChildHandle {
@@ -438,6 +440,14 @@ describe("MCP OAuth cross-process end-to-end", () => {
         ].join(" ");
       })
       .join(" | ");
+    // 取证（2026-12-22，run 50959924834）：注册/授权/换 token 全为 2，说明两个进程都跑完
+    // Phase 2，只有 first 在重连时被 SDK 打成 401。锁原语（atomicFileLock）、换代判断
+    // （hasNewerCredentials）与触发分类（classifyInteractiveAuthorizationTrigger）均已逐行
+    // 读过且无缺陷，所以只能从「谁先抢到 lease、谁观察到哪一代、谁重连时带了哪个 token」
+    // 这条时间线定性。trail 由 driver 内存 logger 收集，仅拼进断言消息，断言值一处未改。
+    const trailDetail = [first, second]
+      .map((result, index) => `${index === 0 ? "first" : "second"}.trail=${JSON.stringify(result.trail ?? [])}`)
+      .join(" | ");
 
     // 根因 2 的现场形态:过去两个连接各开一个 listener、各注册一个 client、各生成一个
     // 授权 URL,且 client 的 redirect_uris 锁死各自的随机端口。修复后跨进程授权 lease
@@ -445,7 +455,7 @@ describe("MCP OAuth cross-process end-to-end", () => {
     // 断言消息带上失败现场：失败时 CI 日志直接给出 status.error / errorCode / failureKind。
     expect(
       first.status?.status,
-      `first 未连上（${failureDetail}；registrations=${stack.state.registrations.length} authorizationRequests=${stack.state.authorizationRequests.length} tokenExchanges=${stack.state.tokenExchanges.length}）`,
+      `first 未连上（${failureDetail}；registrations=${stack.state.registrations.length} authorizationRequests=${stack.state.authorizationRequests.length} tokenExchanges=${stack.state.tokenExchanges.length}；${trailDetail}）`,
     ).toBe("connected");
     expect(second.status?.status).toBe("connected");
     expect(first.status?.toolCount).toBe(1);
