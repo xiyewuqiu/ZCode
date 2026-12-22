@@ -25,21 +25,23 @@ import type {
   ToolRuntimePermissionCapabilityContext,
 } from "../src/tool/types.js";
 
-// 修复原因（2026-12-20）：本文件原来整体围绕「guarded 危险命令单次确认」这条流水线
-// （bash.ts 的 matchDangerousCommand → userApprovalRule → PermissionService 产出
-// approvalMode: "user-once" → user-once 专属的 broker/生命周期语义）。
-// e38b89c4 把 matchDangerousCommand 从 bash.ts 退役后，userApprovalRule 与
-// approvalMode 在生产里都**没有产出点**（grep 只命中类型声明与读取方），
-// 所以 33 条断言全部失去语义，且无法靠改期望值救回来。
+// 本文件围绕「guarded 危险命令单次确认」这条流水线：
+//   bash.ts 的 matchDangerousCommand → userApprovalRule → PermissionService 产出
+//   approvalMode: "user-once" → user-once 专属的 broker/生命周期语义。
 //
-// 本次处理分两类：
-//   1. 安全分类：命令仍必须被 matcher 识别为危险（下面「dangerous command classification」
-//      直接断言 matchDangerousCommand 的 ruleId），这是识别层的事实来源，不能删；
-//      全量放行下这些命令会真的执行，这一条由 deletion lifecycle 块守住。
+// 结论更正（2026-12-22）：上一轮基于 e38b89c4 的删除面，判定这条流水线「生产零产出点、
+// 无法救回来」，把断言改成了 approvalMode 永为 undefined 的反向锁。那是错的方向——
+// 删除面本身就是权限绕过（guarded 下 rm -rf / 落到 mode.fullAccess 全量放行），
+// 权威 spec 一直是「危险命中 → user-once → 单次批准/拒绝」
+// （docs/dangerous-command-approval-v1-plan.md:79）与「显式 approvalMode=user-once
+// 贯穿 broker/event/投影」（同文件 :238）。生产端已恢复，本文件的正向断言随之恢复。
+//
+// 两类断言并存，互不替代：
+//   1. 安全分类 + 单次确认（本文件顶部与 guarded-mode.test.ts）：危险命令必须被识别，
+//      且必须产出 approvalMode: "user-once"。
 //   2. 通用审批生命周期（requestId 重写、超时、取消、pending 清理、broker 先登记后发布、
-//      输入快照与冻结、拒绝/非法响应映射）：这些机制**没有**退役，只是不再由 user-once
-//      触发。改用仍然存在于生产的 ask 来源 `alwaysAsk`（contracts/tools/contract.ts:107，
-//      见 CreateWorkflow 等四个工具的声明）驱动，断言全部落在当前代码上。
+//      输入快照与冻结、拒绝/非法响应映射）：这些机制与 user-once 正交，用 still-live 的
+//      ask 来源 `alwaysAsk`（contracts/tools/contract.ts:107）驱动，断言落在当前代码上。
 const POSIX: ExecutionShellSelection = {
   dialect: "posix",
   source: "auto-detected",
@@ -60,10 +62,10 @@ function harness(
     resolvePermissionCapability?: ToolEntry["resolvePermissionCapability"];
     projectRules?: PermissionRuleset;
     /**
-     * 让工具声明 alwaysAsk，从而在当前代码里产生 ask。
-     * 修复原因（2026-12-20）：user-once 退役后，除 requiresUserInteraction 外只有
-     * alwaysAsk 能稳定产生 ask（build/edit/yolo 未命中 deny 时都是 mode.fullAccess 放行）。
-     * 默认 false，保持 deletion lifecycle 块「全量放行不问」的语义不变。
+     * 让工具声明 alwaysAsk，从而在非危险命令的通路上产生 ask。
+     * 注意：guarded 危险命令（user-once）不需要它——那条通路由 bash.ts 的
+     * userApprovalRule 触发，且 permission-flow.ts:281 会以 runHooks:false 直接屏蔽
+     * PermissionRequest hook，不需要靠 permissionHookAllow 让 hook 退赛。
      */
     alwaysAsk?: boolean;
     /** PermissionRequest hook 是否自动 allow。alwaysAsk 的用例必须关掉，否则 hook 会赢掉竞速。 */
@@ -105,9 +107,9 @@ function harness(
   const shell = structuredClone(POSIX);
   let mode = options.mode ?? "guarded";
   let cwd = "/workspace/original";
-  // 修复原因（2026-12-20）：默认值取决于场景。非 alwaysAsk（全量放行块）沿用原 mock 的
-  // PermissionRequest allow，保持既有语义；alwaysAsk 用例必须让 hook 退赛，
-  // 才能证明「请求真的送到 broker」而不是被 hook 提前放行。
+  // alwaysAsk 用例必须让 hook 退赛，才能证明「请求真的送到 broker」而不是被 hook 提前放行。
+  // guarded 危险命令（user-once）不受此影响：permission-flow.ts:281 用 runHooks:false
+  // 直接把 hook 从竞速里摘掉，这条默认值对它无意义。
   const permissionHookAllow = options.permissionHookAllow ?? !options.alwaysAsk;
   const hooks = vi.fn(async (input: unknown) => {
     const hookEventName = (input as { hookEventName?: string }).hookEventName;
@@ -202,10 +204,11 @@ function harness(
 }
 
 describe("Guarded executor authorization boundary", () => {
-  // 修复原因（2026-12-20）：危险命令检测（matchDangerousCommand / guardedSingleUseAsk）
-  // 已在 e38b89c4 从 bash.ts 退役，guarded 不再是「删除操作单次确认」闸门。
-  // 本块保留 14 组命令×方言，用来锁住方言解析仍能识别这些删除形态，
-  // 并验证全量放行下它们真的执行了（而不是被静默拦住）。
+  // 更正（2026-12-22）：本块原先把 14 组命令×方言×4 模式的期望写成「一律不询问、直接执行」，
+  // 前提是 e38b89c4 删掉了 guarded 危险命令的单次确认。该前提已撤销：生产端恢复后
+  // guarded 必须是「确认一次才执行」，而 yolo / build / edit 仍是全量放行。
+  // 本块现在同时锁两件事：方言解析仍能识别这些删除形态（matcher 未退化），
+  // 以及**按模式区分的授权边界**——guarded 不能免确认，其它模式不能被误加一次确认。
   describe.each([
     ["posix", "rm -r tree"],
     ["git-bash", "rm first second"],
@@ -222,7 +225,37 @@ describe("Guarded executor authorization boundary", () => {
     ["cmd", "del/q target\\one.txt"],
     ["git-bash", "env MSYS2_ARG_CONV_EXCL=/MIR robocopy /c/src /c/dst /MIR"],
   ] as const)("deletion lifecycle: %s / %s", (dialect, command) => {
-    it.each(["guarded", "yolo", "build", "edit"] as const)(
+    // guarded：必须确认一次才执行。批准后执行，且批准不落永久规则。
+    it("asks exactly once before executing in guarded", async () => {
+      const h = harness({ mode: "guarded", answer: async () => ({ decision: "allow" }) });
+      h.shell.dialect = dialect;
+      const result = await h.execute(command);
+      expect(h.requests).toHaveLength(1);
+      expect(h.requests[0]?.ruleId).toMatch(/^safety\.bash\./);
+      expect(h.broker.listPendingRequests()).toEqual([]);
+      expect(result.success).toBe(true);
+      expect(h.handler).toHaveBeenCalledTimes(1);
+      expect(h.handler.mock.calls[0]?.[0]).toEqual({ command });
+      expect(result.output).toMatchObject({ stdout: "controlled handler result" });
+      // 单次确认：不写项目/会话永久规则。
+      expect(h.saveProjectPermission).not.toHaveBeenCalled();
+    });
+
+    // 拒绝时绝不执行——这是「确认」这道闸门真正的价值。
+    it("never executes in guarded when the user denies", async () => {
+      const h = harness({
+        mode: "guarded",
+        answer: async () => ({ decision: "deny", reason: "no" }),
+      });
+      h.shell.dialect = dialect;
+      const result = await h.execute(command);
+      expect(h.requests).toHaveLength(1);
+      expect(result.success).toBe(false);
+      expect(h.handler).not.toHaveBeenCalled();
+    });
+
+    // yolo / build / edit：既有的全量放行语义不受影响，不允许被误加一次确认。
+    it.each(["yolo", "build", "edit"] as const)(
       "executes without asking in %s",
       async (mode) => {
         const h = harness({ mode });
@@ -239,10 +272,15 @@ describe("Guarded executor authorization boundary", () => {
     );
 
     it("cancellation keeps files unexecuted before the handler runs", async () => {
-      const h = harness();
+      // 不传 answer：走手工 broker（无人 resolve），让请求真的停在 pending 上，
+      // abort 才有东西可取消。若传 answer 会走同步应答，abort 与 allow 竞速，断言不稳定。
+      const h = harness({ mode: "guarded" });
       h.shell.dialect = dialect;
       const controller = new AbortController();
       const pending = h.execute(command, controller.signal);
+      // 等请求真的登记进 broker 再 abort：恢复 user-once 后 guarded 会先开确认窗，
+      // 同步 abort 可能早于登记，测到的就不是「取消正在等待的请求」。
+      await vi.waitFor(() => expect(h.requests).toHaveLength(1));
       controller.abort();
       expect((await pending).success).toBe(false);
       expect(h.handler).not.toHaveBeenCalled();
@@ -250,12 +288,9 @@ describe("Guarded executor authorization boundary", () => {
     });
   });
 
-  // 修复原因（2026-12-20）：这三条命令原来各有一个「guarded / deny」「guarded / allow」
-  // 「yolo / deny」的矩阵，断言的是 user-once 请求的 approvalMode 与 safety.bash.* ruleId。
-  // 该请求来源已退役，同一悲观证据现在由两处独立覆盖：
-  //   - 识别层：guarded-command.test.ts / guarded-deletion.test.ts 的 matchDangerousCommand 用例；
-  //   - 执行层：上面的 deletion lifecycle 块（全量放行真的执行）。
-  // 这里补一条就地断言，确保「退役的是审批，不是识别」——删掉这层会让「分类退化」无人发现。
+  // 识别层就地断言（2026-12-22 更正）：本条只锁「分类未退化」，与授权是否询问解耦——
+  // 询问层由下面 routes-through-user-once 一条单独钉住。两层分开写，是因为有人可能只改
+  // matcher 的 ruleId 而授权路径仍正确，或反之；合并会掩盖其中一层的退化。
   // 显式类型避免 readonly tuple 与 it.each 的重载摩擦。
   const dangerousSamples: [string, string, ExecutionShellSelection["dialect"], string][] = [
     ["git push force refspec", "git push origin +refs/heads/*:refs/heads/*", "posix", "git-push-force"],
@@ -269,56 +304,70 @@ describe("Guarded executor authorization boundary", () => {
     });
   });
 
-  it("still executes those commands under full access without a request", async () => {
+  // 更正（2026-12-22）：本条原先断言「危险命令在 guarded 下全量放行、不发请求」，那是把
+  // e38b89c4 引入的权限绕过当契约。恢复后 guarded 必须开一次确认窗；请求被批准才执行。
+  // 同时保留分类层证据：非只读（readOnly:false），否则只读通道会让它绕过确认。
+  it("asks before executing those commands in guarded mode", async () => {
     for (const [command, dialect] of [
       ["git push origin +refs/heads/*:refs/heads/*", "posix"],
       [">rem git reset --hard", "cmd"],
       ["rm -rf target --help --version", "posix"],
     ] as const) {
-      const h = harness({ mode: "guarded" });
+      const h = harness({ mode: "guarded", answer: async () => ({ decision: "allow" }) });
       h.shell.dialect = dialect;
       const result = await h.execute(command);
       expect(result.success, command).toBe(true);
-      expect(h.requests, command).toEqual([]);
+      // 必须恰好一次询问，且带危险规则号与 user-once 语义。
+      expect(h.requests, command).toHaveLength(1);
+      expect(h.requests[0]?.ruleId, command).toMatch(/^safety\.bash\./);
       expect(h.handler, command).toHaveBeenCalledTimes(1);
+      // 单次确认不落永久规则。
       expect(h.saveProjectPermission, command).not.toHaveBeenCalled();
     }
   });
 
-  // 修复原因（2026-12-20）：上面那条只断言「没有审批请求」——任何提前返回都能让它变绿，
-  // 属于弱证据。这里用生产侧同一个能力解析入口，把判定来源钉死在 mode.fullAccess，
-  // 证明 guarded 走的是全量放行分支，而不是命中某条 deny/ask 规则后被静默吞掉；
-  // 同时锁死已退役的 approvalMode 不再产出。
-  // 安全分类断言（readOnly:false）必须保留：否则有人把危险命令误标只读也会让上面变绿。
-  const fullAccessSamples: [string, string, ExecutionShellSelection["dialect"]][] = [
+  // 修复原因（2026-12-22，复核 e38b89c4 删除面）：上一轮把这里写成「锁定 approvalMode 不再产出」
+  // 的反向断言，等于把权限绕过写进回归网——guarded 下命中危险规则的命令落到 mode.fullAccess
+  // 全量放行，rm -rf / 再也拿不到一次确认。生产端已恢复：bash.ts 的
+  // resolveBashPermissionCapability 在 guarded 下用 matchDangerousCommand 产出 userApprovalRule，
+  // PermissionService 据此产出 approvalMode: "user-once"。权威：spec
+  // docs/dangerous-command-approval-v1-plan.md:79（危险命中 → user-once → 单次批准/拒绝）
+  // 与 :238（显式 approvalMode=user-once 贯穿 broker/event/投影）。
+  // 安全分类断言（readOnly:false）必须保留：否则有人把危险命令误标只读也会让这条变绿。
+  const singleUseSamples: [string, string, ExecutionShellSelection["dialect"]][] = [
     ["git push force refspec", "git push origin +refs/heads/*:refs/heads/*", "posix"],
     ["CMD REM-named redirection", ">rem git reset --hard", "cmd"],
     ["rm trailing help/version", "rm -rf target --help --version", "posix"],
   ];
-  it.each(fullAccessSamples)("routes %s through mode.fullAccess, not an approval", (_label, command, dialect) => {
-    const capability = resolveRuntimePermissionCapability(bashToolEntry, { command }, {
-      bashShellSelection: { dialect, source: "auto-detected", display: { name: dialect } },
-    });
-    // 分类层没退化：这些命令仍不是只读。
-    expect(capability.readOnly, command).toBe(false);
-    const decision = new PermissionService().checkPermission(
-      {
-        input: { command },
+  it.each(singleUseSamples)(
+    "routes %s through a user-once approval in guarded mode",
+    (_label, command, dialect) => {
+      const capability = resolveRuntimePermissionCapability(bashToolEntry, { command }, {
+        bashShellSelection: { dialect, source: "auto-detected", display: { name: dialect } },
         mode: "guarded",
-        riskLevel: capability.riskLevel ?? "high",
-        toolName: "Bash",
-      },
-      capability,
-    );
-    expect(decision).toMatchObject({
-      decision: "allow",
-      escalated: false,
-      ruleId: "mode.fullAccess",
-    });
-    // 退役事实：危险命令单次确认已随 matchDangerousCommand 离开 bash.ts，
-    // 生产里再没有 approvalMode 的产出点。写成断言，防止它被悄悄加回来。
-    expect(decision.approvalMode).toBeUndefined();
-  });
+      });
+      // 分类层没退化：这些命令仍不是只读。
+      expect(capability.readOnly, command).toBe(false);
+      // 生产端必须能给出危险规则号，否则下一条断言会以「非 user-once」失败。
+      expect(capability.userApprovalRule, command).toMatch(/^safety\.bash\./);
+      const decision = new PermissionService().checkPermission(
+        {
+          input: { command },
+          mode: "guarded",
+          riskLevel: capability.riskLevel ?? "high",
+          toolName: "Bash",
+        },
+        capability,
+      );
+      // 危险命令必须开一次确认窗，且这一次的授权不可复用。
+      expect(decision).toMatchObject({
+        decision: "ask",
+        escalated: true,
+        approvalMode: "user-once",
+        ruleId: capability.userApprovalRule,
+      });
+    },
+  );
 
   // ---------------------------------------------------------------
   // ask 生命周期（alwaysAsk 驱动；机制本身未退役）
@@ -329,8 +378,8 @@ describe("Guarded executor authorization boundary", () => {
       const result = await h.execute();
       expect(result.success).toBe(true);
       expect(h.requests).toHaveLength(1);
-      // 修复原因（2026-12-20）：此处原断言 approvalMode: "user-once" + safety.bash.* ruleId，
-      // 两者都已无产出点。现在 ask 的来源是 alwaysAsk，ruleId 由 checkAlwaysAsk 给出。
+      // 这里的 ask 来源是 alwaysAsk（checkAlwaysAsk 在 guarded 危险命令分支之前），
+      // 所以 ruleId 是 mode.alwaysAsk 而不是 safety.bash.*；两条通道互不覆盖。
       expect(h.requests[0]).toMatchObject({
         ruleId: "mode.alwaysAsk",
         mode: "guarded",
@@ -388,11 +437,10 @@ describe("Guarded executor authorization boundary", () => {
     });
 
     it("lets prepareApproval's proceed short-circuit the window", async () => {
-      // 修复原因（2026-12-20）：旧用例断言「单次确认不会被工具预览的 proceed 放行」，
-      // 那是 user-once 的专属规则（permission-flow 里 decision.approvalMode === "user-once"
-      // 时不调用 resolveToolApproval）。user-once 退役后这条分支不可达；
-      // 当前语义是 CreateWorkflow 等工具的真实契约：编不过的脚本没有可确认的东西，
-      // prepareApproval 回 proceed 直接放行并回诊断（create-workflow.ts:353-356）。
+      // 本用例走 alwaysAsk 通路（CreateWorkflow 等工具的真实契约）：编不过的脚本没有可确认
+      // 的东西，prepareApproval 回 proceed 直接放行并回诊断（create-workflow.ts:353-356）。
+      // 注意：guarded 危险命令（approvalMode: "user-once"）的 proceed 短路是另一条规则，
+      // permission-flow.ts:243 强制 gate: "ask"，由 guarded-approval 顶部的单次确认用例覆盖。
       const prepareApproval = vi.fn(() => ({ gate: "proceed" as const }));
       const h = harness({ alwaysAsk: true, prepareApproval });
       const result = await h.execute();
@@ -611,10 +659,9 @@ describe("Guarded executor authorization boundary", () => {
       { decision: "modify" },
       { decision: "allow", reason: {} },
     ])("rejects illegal/invalid responses without executing: %j", async (answer) => {
-      // 修复原因（2026-12-20）：guarded 的响应校验以前带 once=true，因此
-      // 「allow + permissionUpdates」也被判非法。user-once 退役后 once=false，
-      // 持久化规则是合法应答；真正非法的只剩未知 decision、缺 modifiedInput 的 modify、
-      // 非字符串 reason。这里只保留这三类，避免把合法应答误判成红的。
+      // 本组走 alwaysAsk 通路（once=false），持久化规则是合法应答；真正非法的只剩
+      // 未知 decision、缺 modifiedInput 的 modify、非字符串 reason。
+      // guarded 危险命令（once=true）的应答校验更严，由 guarded 单次确认用例覆盖。
       const h = harness({
         alwaysAsk: true,
         // 故意构造协议外应答：字段类型不满足 PermissionBrokerResult，

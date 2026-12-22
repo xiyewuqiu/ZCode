@@ -4,6 +4,7 @@ import {
   inheritPermissionMode,
   restrictPermissionMode,
   type CollaborationMode,
+  type ExecutionShellSelection,
 } from "@zcode/contracts";
 import { PermissionService } from "../src/permission/service.js";
 import { bashToolEntry } from "../src/tool/handlers/bash.js";
@@ -21,14 +22,18 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
       ...bashToolEntry.metadata,
       userApprovalRule: "safety.bash.remove-critical-path",
     };
+    // Plan 闸门优先：非只读命令在 Plan 下直接拒绝，补做的单次确认不覆盖拒绝。
     expect(service.checkPermission({ ...context, planEnabled: true }, capability)).toMatchObject({
       decision: "deny",
       ruleId: "mode.plan.nonReadOnly",
     });
-    // guarded 的危险命令单次确认已随危险命令检测退场：不涉及 Plan 时直接放行。
+    // 恢复原因（2026-12-22，复核 e38b89c4 删除面）：上一轮这里断言 `allow / mode.fullAccess`，
+    // 那是把权限绕过当契约。guarded 下命中危险规则的命令必须单次确认一次，
+    // 权威：docs/dangerous-command-approval-v1-plan.md:79/:238。
     expect(service.checkPermission({ ...context, planEnabled: false }, capability)).toMatchObject({
-      decision: "allow",
-      ruleId: "mode.fullAccess",
+      decision: "ask",
+      approvalMode: "user-once",
+      ruleId: "safety.bash.remove-critical-path",
     });
   });
   it("guarded retains workflow session grants", () => {
@@ -115,51 +120,71 @@ describe("Guarded is an opt-in mode, not a global gate", () => {
       expect(restrictPermissionMode(parent, child)).toBe(expected);
     },
   );
-  // 修复原因（2026-12-20）：危险命令的单次确认（guarded + userApprovalRule → ask）已随
-  // 危险命令检测一起退役（e38b89c4 从 bash.ts 摘除 matchDangerousCommand）。
-  // guarded / yolo / build / edit 在权限层现在等价，全部走 fullAccess。
-  // 本用例保留「这些写命令仍被判为非只读」这条分类契约，那是安全性的实际落点。
-  it("treats deletion commands as side-effecting in every mode while full access allows them", () => {
+  // 修复原因（2026-12-22，复核 e38b89c4 删除面）：上一轮把这里写成「模式等价、一律 fullAccess」
+  // 的反向锁，等于把权限绕过固化进回归网。生产端已恢复：bash.ts 在 guarded 下用
+  // matchDangerousCommand 产出 userApprovalRule，PermissionService 产出 approvalMode: "user-once"。
+  // 权威：docs/dangerous-command-approval-v1-plan.md:79/:238。
+  // 关键区分：guarded 危险命令不再放行，yolo 仍全量放行——两者不再等价。
+  it("asks once for deletion commands in guarded but lets yolo through", () => {
     const service = new PermissionService();
-    for (const mode of ["guarded", "yolo"] as const) {
-      for (const command of ["rm -rf build", "echo hello", "bash -c 'rm -rf build'"]) {
-        const input = { command };
-        const capability = bashToolEntry.resolvePermissionCapability?.(input, {
-          mode,
-          bashShellSelection: {
-            dialect: "posix",
-            source: "auto-detected",
-            display: { name: "bash" },
-          },
-        });
-        const decision = service.checkPermission(
-          { toolName: "Bash", input, mode, riskLevel: "high" },
-          { ...bashToolEntry.metadata, ...capability },
-        );
-        expect(decision.decision).toBe("allow");
-        expect(decision.ruleId).toBe("mode.fullAccess");
-        expect(decision.approvalMode).toBeUndefined();
-      }
+    const shell: ExecutionShellSelection = {
+      dialect: "posix",
+      source: "auto-detected",
+      display: { name: "bash" },
+    };
+    // 同一份落权器：能力解析要拿到 mode 才能产出 userApprovalRule（生产侧由
+    // resolvePermissionFlowContext 注入，此处显式传）。
+    const capabilityFor = (input: unknown, mode: "guarded" | "yolo") => ({
+      ...bashToolEntry.metadata,
+      ...bashToolEntry.resolvePermissionCapability?.(input, { mode, bashShellSelection: shell }),
+    });
+    for (const command of ["rm -rf build", "bash -c 'rm -rf build'"]) {
+      const input = { command };
+      const guarded = service.checkPermission(
+        { toolName: "Bash", input, mode: "guarded", riskLevel: "high" },
+        capabilityFor(input, "guarded"),
+      );
+      expect(guarded.decision, command).toBe("ask");
+      expect(guarded.approvalMode, command).toBe("user-once");
+      expect(guarded.ruleId, command).toMatch(/^safety\.bash\./);
+
+      const yolo = service.checkPermission(
+        { toolName: "Bash", input, mode: "yolo", riskLevel: "high" },
+        capabilityFor(input, "yolo"),
+      );
+      expect(yolo.decision, command).toBe("allow");
+      expect(yolo.ruleId, command).toBe("mode.fullAccess");
+      expect(yolo.approvalMode, command).toBeUndefined();
     }
+    // 无害命令在 guarded 下仍然免确认：只读通道不受危险规则影响。
+    const harmless = service.checkPermission(
+      { toolName: "Bash", input: { command: "echo hello" }, mode: "guarded", riskLevel: "high" },
+      capabilityFor({ command: "echo hello" }, "guarded"),
+    );
+    expect(harmless.decision).toBe("allow");
+    expect(harmless.approvalMode).toBeUndefined();
     // 分类契约仍在：删除命令不会被只读通道放行。
     const dangerous = bashToolEntry.resolvePermissionCapability?.(
       { command: "rm -rf build" },
-      {
-        mode: "guarded",
-        bashShellSelection: { dialect: "posix", source: "auto-detected", display: { name: "bash" } },
-      },
+      { mode: "guarded", bashShellSelection: shell },
     );
     expect(dangerous?.readOnly ?? false).toBe(false);
   });
 
-  // 修复原因（2026-12-20）：bash.ts 的 resolveBashPermissionCapability 现在只做只读判定，
-  // 不再产出 userApprovalRule（危险命令检测已退役）。这里验证「非只读输入不返回只读能力」。
-  it("only grants a read-only capability, never a danger-command approval rule", () => {
+  // 恢复原因（2026-12-22）：bash.ts 的 resolveBashPermissionCapability 已恢复在 guarded 下
+  // 用 matchDangerousCommand 产出 userApprovalRule。这里锁死三个边界：
+  // 非 guarded 模式不产出、无 selection 时按 POSIX 默认文法仍能识别、显式 legacy-shell 仍 unsupported。
+  it("returns a danger-command approval rule only in guarded mode", () => {
     const input = { command: "rm -rf build" };
-    const capability = bashToolEntry.resolvePermissionCapability?.(input, {
-      mode: "guarded",
-    });
-    expect(capability).toBeUndefined();
+    // 无 selection：按 GUARDED_DEFAULT_DIALECT（posix）匹配，不能静默退回 YOLO。
+    const guarded = bashToolEntry.resolvePermissionCapability?.(input, { mode: "guarded" });
+    expect(guarded?.userApprovalRule).toMatch(/^safety\.bash\./);
+    // 非 guarded 不给危险确认：yolo / build / edit 仍是全量放行语义。
+    for (const mode of ["yolo", "build", "edit"] as const) {
+      const capability = bashToolEntry.resolvePermissionCapability?.(input, { mode });
+      expect(capability?.userApprovalRule, mode).toBeUndefined();
+    }
+    // 显式 legacy-shell 无法用 AST 证明整条命令的语义，按 unsupported 处理、不给规则。
     const legacy = bashToolEntry.resolvePermissionCapability?.(input, {
       mode: "guarded",
       bashShellSelection: {

@@ -1,7 +1,8 @@
-// 修复原因（2026-12-20）：本轮已确认生产零引用，仅测试使用；删除需同时清理对应测试。
-// `matchDangerousCommand` 从 bash.ts 退役后，生产侧只剩 `guarded/cmd.ts` 的 analyzeCmdCommand
-// 仍在用（bash.ts:5）。保留本文件是因为 guarded-command.test.ts / guarded-deletion.test.ts
-// 仍用它验证 POSIX/CMD 方言的安全分类能力——那是危险命令识别的事实来源，删了等于丢掉回归网。
+// 修复原因（2026-12-22）：e38b89c4 曾把 matchDangerousCommand 从 bash.ts 退役，本文件一度
+// 只剩测试引用。生产端已恢复：bash.ts 的 resolveBashPermissionCapability 在 guarded 模式下
+// 用它产出 userApprovalRule，PermissionService 据此产出 approvalMode: "user-once"
+// （docs/dangerous-command-approval-v1-plan.md:79/:238）。本文件是危险命令识别的事实来源，
+// guarded-command.test.ts / guarded-deletion.test.ts 仍直接断言它的 POSIX/CMD 分类能力。
 import type { ExecutionShellSelection } from "@zcode/contracts";
 import { analyzeBashCommand } from "../bash-command-parser.js";
 import { analyzeCmdCommand } from "./cmd.js";

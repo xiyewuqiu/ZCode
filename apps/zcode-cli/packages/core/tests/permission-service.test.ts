@@ -433,20 +433,42 @@ describe("PermissionService mode policy", () => {
     },
   );
 
-  // guarded 的单次确认已随危险命令检测一起退场：Plan 闸门之后不会再有「补一次确认」。
-  it("does not re-ask after the plan gate for a capability that carries a user approval rule", () => {
-    const service = new PermissionService();
+  // 恢复原因（2026-12-22，复核 e38b89c4）：上一轮把这里写成「Plan 闸门之后不再补确认」，
+  // 那是把漏洞当契约——guarded + Plan 下匹配到危险规则的命令会免确认执行。权威实现
+  // （e38b89c4^ 的 service.ts Plan 分支）在闸门没拒绝时补做单次确认，Plan 的 deny 仍优先。
+  // spec：docs/dangerous-command-approval-v1-plan.md:79/:238。
+  //
+  // 关键：补确认只在「Plan 闸门没说 deny」时执行，所以期望必须按能力的只读性分开：
+  //   - 只读能力（readCapability）→ 闸门 allow（mode.plan.readOnly）→ 补出 user-once ask；
+  //   - 非只读能力（write / mcp）→ 闸门直接 deny（mode.plan.nonReadOnly）→ 不补确认。
+  it("re-asks after a plan allow for a read-only capability carrying a user approval rule", () => {
+    const decision = new PermissionService().checkPermission(
+      { input: {}, mode: "guarded", planEnabled: true, riskLevel: "high", toolName: "Read" },
+      { ...readCapability, userApprovalRule: "safety.test.rule" },
+    );
+    expect(decision).toMatchObject({
+      decision: "ask",
+      approvalMode: "user-once",
+      ruleId: "safety.test.rule",
+    });
+  });
+
+  // 反向边界：Plan 闸门的 deny 优先于补做的单次确认，不能被降级成询问。
+  // Write / MCP 在 Plan 下是非只读 → 闸门直接 deny，approvalMode 不得出现。
+  it("keeps the plan gate denial ahead of the user-once re-ask", () => {
     for (const [toolName, capability] of [
-      ["Read", { ...readCapability, userApprovalRule: "safety.test.rule" }],
-      ["mcp__external__write", { ...mcpCapability, userApprovalRule: "safety.test.rule" }],
-      ["Write", { ...writeCapability, userApprovalRule: "safety.test.rule" }],
+      ["Write", writeCapability],
+      ["mcp__external__write", mcpCapability],
     ] as const) {
-      expect(
-        service.checkPermission(
-          { input: {}, mode: "guarded", planEnabled: true, riskLevel: "high", toolName },
-          capability,
-        ).decision,
-      ).not.toBe("ask");
+      const decision = new PermissionService().checkPermission(
+        { input: {}, mode: "guarded", planEnabled: true, riskLevel: "high", toolName },
+        { ...capability, userApprovalRule: "safety.test.rule" },
+      );
+      expect(decision, toolName).toMatchObject({
+        decision: "deny",
+        ruleId: "mode.plan.nonReadOnly",
+      });
+      expect(decision.approvalMode, toolName).toBeUndefined();
     }
   });
 

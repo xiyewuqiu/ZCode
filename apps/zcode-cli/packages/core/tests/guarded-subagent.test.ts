@@ -11,12 +11,12 @@ import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestModelFactory } from "./test-runtime-model.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 
-// 修复原因（2026-12-20）：guarded 的危险命令单次确认（userApprovalRule → ask, approvalMode:
-// "user-once"）已随 matchDangerousCommand 一起从 bash.ts 退役，guarded 在权限层与 yolo/build
-// 等价，非只读 Bash 不再产生任何请求。本组用例原本靠「子会话的 rm 触发审批」来验证
-// **子会话的阻塞交互是否路由回父会话**——这个契约仍然存在，只是唯一还会经 broker 的通路
-// 变成 requiresUserInteraction（AskUserQuestion）。因此把子会话的动作换成一次提问：
-// 路由断言（origin.kind、"sessionId 改写为父会话"）原样保留，Bash 的全量放行由另一条用例单独钉住。
+// 修复原因（2026-12-20，2026-12-22 更正结论）：本组用例原本靠「子会话的 rm 触发审批」验证
+// **子会话的阻塞交互是否路由回父会话**。危险命令的单次确认在 e38b89c4 一度被删除，
+// 已于 2026-12-22 恢复（bash.ts 的 resolveBashPermissionCapability 在 guarded 下重新产出
+// userApprovalRule）。但本组用的通路仍是 requiresUserInteraction（AskUserQuestion）：
+// 它验证的是「阻塞交互路由回父会话」这一条独立契约，与危险命令识别无关，两条通路互不替代。
+// 路由断言（origin.kind、"sessionId 改写为父会话"）原样保留。
 //
 // Explore 不在这张表里：它的工具白名单（subagent/explore-tools.ts）不含 AskUserQuestion，
 // 没法走提问通路；它的全量放行改由下面那条 Bash 用例覆盖。

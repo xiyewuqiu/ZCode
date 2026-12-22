@@ -180,6 +180,18 @@ export class PermissionService {
     // 独立 Plan 优先：操作者主动进入 Plan 时，只读约束是他们的意图，不是外部限制。
     const planEnabled = context.planEnabled ?? context.mode === "plan";
 
+    // 恢复原因（2026-12-22，run 50950561633 复核）：guarded 危险命令的单次确认在 e38b89c4
+    // 被整段删除——`guardedSingleUseAsk` 与本分支一起消失，`approvalMode: "user-once"` 在全仓
+    // 变成零赋值（消费端 permission-flow.ts:243/:259/:281 三处仍在，于是永远走不到）。
+    // 这不是修测试能收口的事：spec 明确要求「危险命中 → user-once → 单次批准/拒绝」
+    // （docs/dangerous-command-approval-v1-plan.md:79），且「显式 approvalMode=user-once
+    // 贯穿 broker/event/投影」（同文件 :238）。删掉之后 guarded 下命中危险规则的工具会直接落到
+    // 末尾的 mode.fullAccess 全量放行——rm -rf / 这类命令再也拿不到一次确认，是权限绕过。
+    // 位置必须在 planEnabled 之前：独立 Plan 的只读闸门要优先，见下方 Plan 分支内的补做。
+    if (!planEnabled && context.mode === "guarded" && toolCapability?.userApprovalRule) {
+      return this.guardedSingleUseAsk(context, capability, toolCapability.userApprovalRule);
+    }
+
     // 原会话回复的接收范围由 Host 再次校验；network 副作用不能让这个免审批契约重新弹窗。
     // 放在显式 deny/ask 之后，且同时匹配内置工具名和能力，不能扩大其他网络工具的权限。
     if (
@@ -200,10 +212,16 @@ export class PermissionService {
 
     if (planEnabled) {
       const planDecision = this.checkPlanMode(context, capability);
-      if (planDecision) return planDecision;
-      // Plan 闸门没拒绝时，本会话就是全量放行：不再回到 build/edit 的副作用询问，
-      // 也不再对 guarded 的危险命令补一次单次确认。
-      return this.allow(context, capability, "mode.fullAccess", "Full access bypasses approval");
+      // 恢复原因（2026-12-22）：e38b89c4 删除本分支时连带丢了这条漏洞修复。
+      // 上方的 guarded 单次确认带 `!planEnabled`，开着 Plan 时被整个跳过；此处若不补做，
+      // guarded + Plan 下匹配到危险规则的命令就能免确认执行。顺序必须是「Plan deny 优先，
+      // 不 deny 时再补一次单次确认」——把补做写在上方会让拒绝被降级成询问。
+      // checkPlanMode 恒返回结果（allow 或 deny），所以只能按 decision 分支，不能靠返回值是否为空。
+      if (planDecision.decision === "deny") return planDecision;
+      if (context.mode === "guarded" && toolCapability?.userApprovalRule) {
+        return this.guardedSingleUseAsk(context, capability, toolCapability.userApprovalRule);
+      }
+      return planDecision;
     }
 
     if (this.matchesProjectRules(projectRules, "allow", context, capability, rulePolicy)) {
@@ -560,6 +578,30 @@ export class PermissionService {
     reason: string,
   ): PermissionDecisionResult {
     return this.result("ask", context, capability, ruleId, reason);
+  }
+
+  /**
+   * 恢复原因（2026-12-22）：guarded 危险命令的单次确认，e38b89c4 与本方法一并删除。
+   *
+   * 语义：不提供「始终允许」，确认只对这一次执行有效。`approvalMode: "user-once"` 是消费端的
+   * 唯一开关——permission-flow.ts:243 靠它强制 `gate: "ask"`（工具预览不能覆盖），:259 靠它
+   * 清空 suggestedPermissionUpdates（不给项目/会话永久 allow），:281 靠它关闭 PreToolUse hook
+   * 代批。三者任一缺失都会让危险命令获得可复用的授权，所以这个字段不能省。
+   */
+  private guardedSingleUseAsk(
+    context: PermissionContext,
+    capability: ResolvedPermissionCapability,
+    ruleId: string,
+  ): PermissionDecisionResult {
+    return {
+      ...this.ask(
+        context,
+        capability,
+        ruleId,
+        "Dangerous command requires your approval for this execution",
+      ),
+      approvalMode: "user-once",
+    };
   }
 
   private deny(

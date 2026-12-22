@@ -3,6 +3,7 @@
 // ============================================================
 
 import { analyzeCmdCommand } from "./guarded/cmd.js";
+import { matchDangerousCommand } from "./guarded/command.js";
 import { analyzeBashCommand, directAdbWord } from "./bash-command-parser.js";
 import {
   BashInputSchema,
@@ -125,6 +126,22 @@ export function resolveBashPermissionCapability(
   context?: ToolRuntimePermissionCapabilityContext,
 ): ToolRuntimePermissionCapability | undefined {
   const command = readStringProperty(input, "command");
+  // 恢复原因（2026-12-22）：e38b89c4 把 matchDangerousCommand 从这里整段退役，guarded 下
+  // 危险命令再没有任何能力声明，于是 PermissionService 的 guarded 单次确认分支永远拿不到
+  // userApprovalRule（全仓零生产者），危险命令直接落到 mode.fullAccess 全量放行。
+  // 权威形态见 a9fe401e:bash.ts:120-131 与 spec
+  // docs/dangerous-command-approval-v1-plan.md:79/:238（危险命中 → user-once → 单次批准/拒绝）。
+  // 位置必须先于只读判定：命中危险规则的命令即使某条文本上看似只读，也不能被下面的
+  // readOnly/needsApproval:false 覆盖成免确认。
+  if (command && context?.mode === "guarded") {
+    // selection 缺失是基础设施状态而非语法边界：与下方只读判定一致按 POSIX 文法匹配，
+    // 避免 guarded 在 selection 尚未初始化时静默退回 YOLO。显式 legacy-shell 仍 unsupported。
+    const match = matchDangerousCommand(
+      command,
+      context.bashShellSelection?.dialect ?? GUARDED_DEFAULT_DIALECT,
+    );
+    if (match.status === "matched") return { userApprovalRule: match.ruleId };
+  }
   // Bash 会把 # 后的 CMD 命令当注释；异构 shell 不能用 Bash AST 证明整条命令只读。
   // 实际经 cmd.exe 执行时改按 CMD 语法做保守判定，其余（如 POSIX 的 legacy-shell）仍不给只读。
   const dialect = context?.bashShellSelection?.dialect;
