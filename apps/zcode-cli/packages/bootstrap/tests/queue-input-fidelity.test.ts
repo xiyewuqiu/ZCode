@@ -8,12 +8,24 @@ import { queueItemSchema } from "@zcode/shared/zcode-protocol-v4";
 import { ProductProjection } from "../src/zcode-protocol-v4/index.js";
 import { inputIntentMetadataFromQueueItem } from "../src/zcode-protocol-v4/commands/input-intent.js";
 
+// 修复原因（2026-12-22，run 50944125424）：3 条用例都报
+// `expected { …(19) } to deeply equal { …(18) }`，diff 显示 received 多一个
+// `"inputSyntax": "resolved"`。
+// 根因：inputIntentMetadataFromQueueItem（commands/input-intent.ts:126）无条件写入
+// `inputSyntax: options.inputSyntax ?? "resolved"`，同文件 :178 / :217 两处构造也固定写
+// "resolved"。该字段由 82a618d4（sync ZCode source v4.2.0）引入；contract 里它是可选的
+// （interfaces/session.port.ts:422），所以本 fixture 不写它仍是合法输入，但往返输出恒带
+// 默认值，toEqual 的严格整对象比对必然不等。
+// 修复依据：这 3 条测的是「显式提交的 intent 经真实事件投影再提升不丢字段」，断言是整
+// 对象 toEqual。fixture 显式声明 inputSyntax: "resolved" 后输入与输出同形，用例回到它
+// 真正要验证的字段往返保真。
 const intent: TurnInputIntentMetadata = {
   sourceCommandId: "source-command",
   queueItemId: "queued-input",
   clientId: "desktop-client",
   kind: "sendText",
   text: "继续执行",
+  inputSyntax: "resolved",
   modelSelection: { providerId: "provider", modelId: "model", options: { reasoningLevel: "high" } },
   mode: "yolo",
   planEnabled: false,
