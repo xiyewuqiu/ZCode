@@ -461,7 +461,14 @@ describe("MCP OAuth cross-process end-to-end", () => {
     expect(first.status?.toolCount).toBe(1);
     expect(second.status?.toolCount).toBe(1);
     const drivenUrls = [...(first.authorizationUrls ?? []), ...(second.authorizationUrls ?? [])];
-    expect(drivenUrls).toHaveLength(1);
+    // 取证（2026-12-22，run 51041258890）：这条断言只报 `expected [ …(2) ] to have a length
+    // of 1 but got 2`，看不出是两个进程各跑一遍授权（lease 失效），还是一个进程内部重复驱动。
+    // first.status 那条取证实则上一轮已挂、本轮通过，所以现场必须挂在这条会炸的断言上：
+    // first/second 各自驱动了几条 URL、服务器侧注册/授权/换 token 各几次，一并拼出来。
+    expect(
+      drivenUrls,
+      `drivenUrls=${JSON.stringify(drivenUrls)}；first.urls=${JSON.stringify(first.authorizationUrls ?? [])} second.urls=${JSON.stringify(second.authorizationUrls ?? [])}；registrations=${stack.state.registrations.length} authorizationRequests=${stack.state.authorizationRequests.length} tokenExchanges=${stack.state.tokenExchanges.length}；${trailDetail}`,
+    ).toHaveLength(1);
     expect(stack.state.registrations).toHaveLength(1);
     expect(stack.state.authorizationRequests).toHaveLength(1);
     expect(stack.state.tokenExchanges).toHaveLength(1);
