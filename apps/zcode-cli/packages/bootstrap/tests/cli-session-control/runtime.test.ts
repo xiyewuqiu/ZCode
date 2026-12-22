@@ -353,13 +353,18 @@ describe("CLI session control runtime", () => {
       requestId: "parent",
     });
     await f.manager.control.waitSessions(f.ctx, { operations: [created.operation!], mode: "all" });
+    // 修复原因（2026-12-22）：`mutationResultSchema` 是 z.strictObject，requestId 必填
+    // （packages/session-control/src/contract/common.ts:304-309「规格 0.14：重试要用的身份
+    // 必须由回执给出」）。实现自 b95ebaff 起就返回 { requestId, status }（module.ts:584/601）；
+    // 本用例在 82a618d4（v4.2.0 sync）才补进来，断言还停在无 requestId 的旧形态。
+    // 同形的三处（rename / stop / rename-root）一并修正。
     expect(
       await f.manager.control.renameSession(f.ctx, {
         session: created.session!,
         title: "Renamed",
         requestId: "rename",
       }),
-    ).toEqual({ status: "applied" });
+    ).toEqual({ requestId: "rename", status: "applied" });
     expect((await f.store.getSession(created.session!.sessionId as SessionId))?.title).toBe(
       "Renamed",
     );
@@ -421,7 +426,7 @@ describe("CLI session control runtime", () => {
         expectedExecutionId: read.summary.executionId!,
         requestId: "stop",
       }),
-    ).toEqual({ status: "applied" });
+    ).toEqual({ requestId: "stop", status: "applied" });
     expect(
       await f.manager.control.waitSessions(f.ctx, {
         operations: [created.operation!],
@@ -638,7 +643,7 @@ describe("CLI session control runtime", () => {
         title: "Fresh root",
         requestId: "rename-root",
       }),
-    ).toEqual({ status: "applied" });
+    ).toEqual({ requestId: "rename-root", status: "applied" });
     const listed = await f.manager.control.listSessions(f.ctx, {});
     expect(listed.sessions[0]?.availableActions).toContain("renameSession");
     await f.manager.close();

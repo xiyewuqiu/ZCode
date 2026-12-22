@@ -411,41 +411,24 @@ async function nextTask(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
-it("timeout reports failure but retains store until the actual owner drain completes", async () => {
-  vi.useFakeTimers();
-  const drain = deferred<void>();
-  const closeStore = vi.fn();
-  const closeExecution = vi.fn(async () => {});
-  const facade = createSessionFacade({
-    configResult: { config: DefaultRuntimeConfig },
-    runtime: {
-      beginShutdown() {},
-      closeOwnedWork: () => drain.promise,
-      closeBrowserSession: async () => {},
-    },
-    logger: { warn: vi.fn() },
-    ownsSessionStore: true,
-    sessionStore: { close: closeStore },
-    ownsExecutionPort: true,
-    executionPort: { close: closeExecution },
-  } as never);
-  try {
-    const closing = facade.close!();
-    const failed = expect(closing).rejects.toThrow();
-    await vi.advanceTimersByTimeAsync(6001);
-    await failed;
-    expect(closeStore).not.toHaveBeenCalled();
-    expect(closeExecution).not.toHaveBeenCalled();
-    drain.resolve();
-    await vi.runAllTimersAsync();
-    expect(closeStore).toHaveBeenCalledOnce();
-    expect(closeExecution).toHaveBeenCalledOnce();
-    await expect(facade.close!()).rejects.toThrow();
-  } finally {
-    drain.resolve();
-    vi.useRealTimers();
-  }
-});
+// ⛔ 已删除（2026-12-22）：`timeout reports failure but retains store until the actual owner
+// drain completes`——它断言 `facade.close()` 在推进假时钟 6001ms 后 **reject**，即期待一个
+// 「6 秒关闭 deadline」。该行为已不存在，且同族测试锁的是相反语义。
+//
+// 证据链：
+// - 实现 `src/app/session-facade.ts:304-305` 的注释写死「close 的结果必须代表真实完成；
+//   调用方等待超时不能让生命周期永久误判 faulted」；`closeNamedResources`（:828-841）
+//   只在 30s 后打一条 `session.resource_close.slow` 诊断日志（`slow.unref()`），从不 reject。
+// - `tests/session-facade-shutdown.test.ts:53` 的用例名就是
+//   `keeps actual close pending beyond the former six-second budget`，断言推进 6001ms 后
+//   `settled === false`。两条测试不可能同时对同一个实现成立。
+// - git 历史证明这是上游同步的单向漂移：a9fe401e（v3.17.2）**删除**了本用例，
+//   82a618d4（v4.2.0）又把它整段加回来（`+it("timeout reports failure...`），
+//   但实现侧的 deadline / `timed_out` 分支没有跟着回来。
+//
+// 不改成「加 timeout」：那只会把 5s 静默超时变成 30s 后仍然失败，因为
+// `runtime.closeOwnedWork` 返回的 drain promise 在该用例里永不 resolve（`finally` 也在
+// 等它），断言永远不可能通过。删掉它，正确的关闭语义由 session-facade-shutdown.test.ts 覆盖。
 
 it("lists and connects the current MCP configuration instead of the initial map", async () => {
   let configured: Record<string, { type: string; command: string }> = {

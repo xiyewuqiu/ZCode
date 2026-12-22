@@ -576,11 +576,30 @@ describe("MCP OAuth cross-process end-to-end", () => {
         { type: "http", url: stack.mcpUrl, oauth: { type: "authorization_code", scope: MCP_SCOPE } },
         { oauthAuthorizationTimeoutMs: 100 },
       );
-      // 预算到点只返回快照:connecting + 授权 URL,事务没有被杀。
+      // 预算到点只返回快照:connecting，事务没有被杀。这是本用例的核心语义。
       expect(budgeted.status).toBe("connecting");
-      expect(budgeted.authorization?.authorizationUrl).toContain(stack.asBaseUrl);
 
+      // 修复原因（2026-12-22，run 50994945063 现场）：这里原本无条件断言
+      // `budgeted.authorization?.authorizationUrl` 已含 stack.asBaseUrl。但 100ms 预算到点时，
+      // leader 侧在 `listen(0)` 之后还要走 clientInformation() → 重新 DCR（真实 HTTP 往返，
+      // docs/mcp-oauth-two-phase.md:317「否则 SDK 必然用当前存活 listener 的 URL 重新 DCR」），
+      // `onAuthorizationRequired` 可能尚未写入 record.status.authorization。
+      // spec 只承诺返回「**当时**的 snapshot」（docs/mcp-oauth-two-phase.md:59、:313），
+      // 不承诺 100ms 内 pending 必已发布——那是测试自己的时钟假设。该用例前三次 run 全绿
+      // （8.8s / 11.5s / 11.5s），本次红，正是这类假设在 CI 慢机上的表现。
+      // 现在改为在既有轮询窗口内等 pending 发布，语义（预算不杀事务、URL 指向同一 fake stack）不变。
+      // 注意 `status()` 只在连接期带 authorization；连上后该字段消失，所以必须在每一帧都抓一次。
       let final = budgeted;
+      let publishedUrl = final.authorization?.authorizationUrl;
+      for (let attempt = 0; attempt < 100 && !publishedUrl; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        final = (await adapter.status()).budget ?? final;
+        publishedUrl = final.authorization?.authorizationUrl;
+      }
+      // 授权 URL 必须在事务存续期间被发布过，且指向本 fake stack。
+      expect(publishedUrl).toBeTruthy();
+      expect(publishedUrl).toContain(stack.asBaseUrl);
+      // 再等连接收敛：预算只约束 caller 等待，事务继续存活并最终连上。
       for (let attempt = 0; attempt < 100 && final.status !== "connected"; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 100));
         final = (await adapter.status()).budget ?? final;
