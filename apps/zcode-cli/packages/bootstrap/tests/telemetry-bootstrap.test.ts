@@ -27,11 +27,16 @@ describe("prepareZCodeTelemetryEnv", () => {
 
       expect(prepared.OTEL_EXPORTER_OTLP_HEADERS).toBeUndefined();
       expect(prepared.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT).toBeUndefined();
-      expect(prepared.ZCODE_TELEMETRY_DEVICE_MID).toMatch(/^[0-9a-f-]{36}$/u);
-      const state = JSON.parse(
-        await readFile(join(root, "v2", "telemetry-state.json"), "utf8"),
-      ) as Record<string, unknown>;
-      expect(state.deviceMid).toBe(prepared.ZCODE_TELEMETRY_DEVICE_MID);
+      // 修复原因（2026-12-22，run 51008651518）：42059ef9「refactor(telemetry): disable
+      // collection and upstream reporting」把 prepareModelTelemetryEnv 改成原样返回 env、
+      // 不做任何文件 I/O（telemetry/src/index.ts:243-248，注释「不再生成 device mid 以外的
+      // 任何遥测状态；原样返回 env，且不做文件 I/O」）。本用例仍断言会生成 UUID 并落
+      // v2/telemetry-state.json，属于停用前的事实。现按新契约断言：不生成 device mid、
+      // 不创建状态文件；OTLP 凭据剥离仍由上面两条守住。
+      expect(prepared.ZCODE_TELEMETRY_DEVICE_MID).toBeUndefined();
+      await expect(readFile(join(root, "v2", "telemetry-state.json"), "utf8")).rejects.toMatchObject(
+        { code: "ENOENT" },
+      );
     } finally {
       await rm(root, { force: true, recursive: true });
     }

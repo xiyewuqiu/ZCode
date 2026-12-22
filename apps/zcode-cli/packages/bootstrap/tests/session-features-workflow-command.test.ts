@@ -41,6 +41,16 @@ async function withApp(
       runtimeConfig: {
         workingDirectory: root,
         titleGeneration: { enabled: false },
+        // 修复原因（2026-12-22，run 51008651518）：本用例按「请求次数」断言
+        // [undefined, undefined, ["workflow_cmd"], ["workflow_cmd"]]，但 Memory 默认开启
+        //（contracts/src/config/index.ts 的 features.memory=true），且 runtime-config 会注入
+        // cliStorageRoot；于是每轮成功 turn 都会 scheduleProjectMemoryExtraction
+        //（core/src/runtime/methods/turn.ts:1014-1019），用户 prose ≥3 词即触发
+        //（core/src/memory/extraction.ts:8）。Extraction 复用 runtime model 句柄、带会话能力
+        // 标签（runtime-model.ts:85-90），于是多出第 5 次请求。
+        // 同包计数敏感用例早已显式关闭（见 session-persistence.test.ts「后台 Memory Extraction
+        // 是独立请求链，需显式关闭，避免消费 Main fixture」），本文件漏了。
+        memory: { enabled: false },
         ...runtimeConfig,
       },
       sessionStore,

@@ -53,6 +53,14 @@ function makeApp(overrides: Record<string, unknown> = {}) {
       turnId: "turn-1",
     }),
     getModel: vi.fn().mockReturnValue("account:bigmodel-start-plan/glm-5"),
+    // 修复原因（2026-12-22，run 51008651518）：真实 App 一定有 getMode
+    //（core/src/runtime/agent-runtime.ts 的公开成员），本 fixture 此前只有 getModel。
+    // input-admission.ts:172-181 用 `record.app.getMode?.()` 组装 current execution state，
+    // 缺它时回落 execution-state.ts 的全局哨兵 { mode: "yolo" }；用例把 payload.mode 写成
+    // "plan"，而 "plan" 不在 executionPermissionModeSchema 里，于是走 2819c3dc 的
+    //「缺省 B：沿用当前模式」拿到 yolo，断言期望的 build 永远不成立。
+    // 兄弟用例 v4-native-queue.test.ts:47 一直提供这个成员，本文件漏了。
+    getMode: vi.fn().mockReturnValue("build"),
     readTarget: vi.fn().mockResolvedValue(null),
     updateTargetStatus: vi.fn().mockResolvedValue(null),
     ...overrides,
