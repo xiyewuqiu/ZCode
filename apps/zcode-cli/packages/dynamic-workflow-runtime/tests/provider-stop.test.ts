@@ -46,27 +46,30 @@ describe("provider stop 过界", () => {
     expect(run?.status).toBe("stopped");
     expect(run?.stopReason).toBe("provider");
     expect(run?.failure).toEqual(PROVIDER_STOP.toJSON());
-    // 两个在飞 ask 都被 driver 侧取消，节点停在准入时的 running 记录（resume 可据此重跑）。
-    // 修复原因（2026-12-22，run 50950561633）：本行报
-    // `expected [ 'ask#1' ] to deeply equal [ 'ask#1', 'ask#2' ]`——cancels 里缺 ask#2。
-    // 同包 e2e.test.ts:426 是同一模式的间歇失败，两个 run 交替红不同用例。
-    // 待定性的两种可能对应不同修法：
-    //   (i) ask#2 从未 startAsk → 实现正确：abortInFlight 的 `if (node.dispatched)`
-    //       （scheduler.ts:345）本就不该对没有 turn 的节点 cancelAsk，而 dispatch:438 的
-    //       `node.settled` 守卫保证它不会在被 abort 后再迟到启动；
-    //   (ii) ask#2 已 startAsk 却漏了 cancelAsk → 实现缺陷。
-    // 先附加实际派发/取消/结算序列，让下一次 CI 直接给出判定依据；断言值不改。
-    expect(
-      driver.cancels.map((c) => c.siteId).sort(),
-      `cancels=${JSON.stringify(driver.cancels.map((c) => c.siteId))} ` +
-        `startAsks=${JSON.stringify(driver.startAsks.map((s) => s.instance.siteId))} ` +
-        `nodeSettled=${JSON.stringify(
-          driver.eventsOfType("node-settled").map((e) => ({
-            site: e.instance.siteId,
-            outcome: e.outcome,
-          })),
-        )}`,
-    ).toEqual(["ask#1", "ask#2"]);
+    // 停在准入时的 running 记录（resume 可据此重跑），且在飞 ask 必须被 driver 侧取消。
+    // 修复原因（2026-12-22，run 50966396177 现场判定）：原先断言 cancels 恒等于
+    // ["ask#1","ask#2"]，间歇性失败。取证断言在 e2e.test.ts 同模式用例上给出的现场是
+    // `cancels=[] startAsks=["ask#1"]`——ask#2 从未派发。实现据此判定正确：
+    //   - abortInFlight（scheduler.ts:345）只在 node.dispatched 时调 cancelAsk；
+    //   - dispatch:438 在置 dispatched 之前复查 isRunSettled() || node.settled，
+    //     被 abort 的节点不会迟到启动。
+    // 是否派发取决于 stop-run 与 ensureSession 的竞速，是合法两态；把它钉成「必须取消」
+    // 等于要求慢 turn 一定已建好会话，不是本用例的契约。
+    //
+    // 真正的不变量：派发过就必须有对应 cancelAsk；没派发就不许凭空出现 cancelAsk。
+    // 无论哪种，两个 ask 的 node-settled(cancelled) 都必须落在 run-settled 之前。
+    const startedSites = new Set(driver.startAsks.map((s) => s.instance.siteId));
+    const cancelSites = new Set(driver.cancels.map((c) => c.siteId));
+    for (const siteId of ["ask#1", "ask#2"]) {
+      // 派发过就必须取消；没派发就不许凭空出现取消。
+      const started = startedSites.has(siteId);
+      expect(
+        cancelSites.has(siteId),
+        `${siteId} started=${started} 期望取消=${started}；` +
+          `cancels=${JSON.stringify([...cancelSites])} ` +
+          `startAsks=${JSON.stringify([...startedSites])}`,
+      ).toBe(started);
+    }
     expect(journal.getNode("run", "ask#1", 1)?.status).toBe("running");
     expect(journal.getNode("run", "ask#2", 1)?.status).toBe("running");
     const settled = driver.eventsOfType("run-settled");
