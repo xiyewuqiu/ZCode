@@ -758,7 +758,12 @@ describe("ZCode plugins", () => {
             id: "zcode-plugins-official",
             isOfficial: true,
             name: "zcode-plugins-official",
-            pluginCount: 16,
+            // 修复原因（2026-12-22，run 51017592406）：实际 15，原断言 16。
+            // d1f01383「build(agents): trim bundled official plugin assets」从
+            // OFFICIAL_PLUGIN_DEFINITIONS 删掉了 restore-legacy-sessions 条目（16→15），
+            // 而本断言由 b95ebaff 写于删除之前。pluginCount 由
+            // plugins.ts:286-293 countVisibleMarketplacePlugins 对种子清单计算，实现侧无需改。
+            pluginCount: 15,
             source: {
               source: "url",
               url: "https://cdn-zcode.z.ai/zcode/official-plugin/marketplace.json",
@@ -2641,7 +2646,8 @@ describe("ZCode plugins", () => {
       expect(
         overview.marketplaces.find((marketplace) => marketplace.id === "zcode-plugins-official"),
       ).toMatchObject({
-        pluginCount: 16,
+        // 同上（d1f01383 删 restore-legacy-sessions，16→15）。
+        pluginCount: 15,
         source: {
           source: "url",
           url: "https://cdn-zcode.z.ai/zcode/official-plugin/marketplace.json",

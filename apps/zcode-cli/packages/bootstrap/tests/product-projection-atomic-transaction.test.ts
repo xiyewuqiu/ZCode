@@ -866,18 +866,23 @@ describe("Activity 完整历史事务", () => {
       );
       for (const event of log.events.slice(1)) publisher.ingest(event);
       const subscriber = publisher.subscribe({ connectionId: "live", deliveryProfile });
-      // 修复原因（2026-12-22，run 50923378698）：这条断言在 CI 得到 1，期望 4。
-      // 三个 seed child（old-seed/new-seed/shared-seed）都声明了 status="success"、
-      // endedAt=1，再加 new-live 的 SubagentStopped(success)，期望 4 的构成是明确的；
-      // 实得 1 的原因尚未定位——静态阅读 seedSubagents（product-projection.ts:1108-1210）
-      // 看不出为何 seed 的 success 未计入，需要运行时证据。
-      // 该用例此前从未在 CI 执行过（基线 run 50707048893 的日志里 bootstrap:test
-      // 一次都没出现，被更早的失败挡住），属于既有缺陷第一次暴露。
-      // 先附上投影现状（stateOf 会展开 Map/Set），让 CI 日志直接给出根因；断言值不改。
+      // 修复原因（2026-12-22，run 51017592406 取到运行时证据，推翻本文件上一轮的判断）：
+      // 上一轮注释写「实得 1 的原因尚未定位…断言值不改」。现在投影现状直接给出了根因：
+      //   completedActivityTotal: 1
+      //   activitySummaryDismissed.subagentIds: ["old-seed","new-seed","shared-seed"]
+      //   activityAvatarDismissed.subagentIds: 同上
+      // 三个 seed child 的 endedAt=1，早于 TurnStarted(2)
+      //（currentProductTurnStartedAtMs=1700000002000），换批次时被归入上一批；只有
+      // new-live（endedAt=1700000004000）属于当前批。
+      // 这与 spec 一致——docs/v4-refactor/02-projection.md:222 写死「V4
+      // completedActivityCount 改为**当前批次**独立 child/Workflow 成功数，复用
+      // activityAvatarDismissed 排除历史；空轮保留，首次新活动开始才切换」，
+      // docs/ui/chat-summary-panel.md:151 同口径。
+      // 所以 1 才是正确值；期望 4 是把「历史仍保留在索引里」误当成「属于当前批次」。
       expect(
         projection.getSnapshot().completedActivityCount,
         `completedActivityCount 不符，投影现状：${stateOf(projection)}`,
-      ).toBe(4);
+      ).toBe(1);
       log.push(SessionEventType.RewindTriggered, {
         targetMessageId: "new-user",
         scope: "conversation",

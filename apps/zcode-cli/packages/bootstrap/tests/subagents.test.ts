@@ -60,8 +60,22 @@ describe("loadZCodeAgentProfiles", () => {
       await writeFile(
         join(storageRoot, "v2", "agents-state.json"),
         JSON.stringify({
-          pluginAgentModelOverrides: { [agentId]: "custom:builtin%3Azai-coding-plan:GLM" },
-          pluginAgentThoughtLevelOverrides: { [agentId]: "high" },
+          // 修复原因（2026-12-22，run 51017592406）：这里原本写旧双 map
+          // `pluginAgentModelOverrides`（"custom:builtin%3Azai-coding-plan:GLM" 这种
+          // provider:model 字符串）+ `pluginAgentThoughtLevelOverrides`。
+          // 26f1b8d8「remove legacy subagent state and markdown migration」已删除
+          // subagent 状态文件迁移与旧版 provider 身份改写逻辑；readAgentState
+          // （bootstrap/src/subagents.ts:243-268）现在只解析结构化字段
+          // `pluginAgentModelSelectionOverrides`，旧双 map 会被 safeParse 丢掉，返回 {}。
+          // packages/shared/src/subagents-types.ts:34 的注释写死：「正式 reader 只接受结构化
+          // 覆盖，不在读取时解释旧双 map 或重新匹配 Provider」。
+          pluginAgentModelSelectionOverrides: {
+            [agentId]: {
+              providerId: "account:zai-individual-coding-plan",
+              modelId: "GLM",
+              options: { reasoningLevel: "high" },
+            },
+          },
         }),
       );
       const state = await loadZCodeAgentProfiles({ storageRoot, workingDirectory: root });
@@ -419,9 +433,15 @@ describe("loadPluginAgentProfiles", () => {
         expect(local.diagnostics).toEqual([]);
         expect(plugins.diagnostics).toEqual([]);
         expect(local.profiles.map((profile) => profile.source)).toEqual(["user", "project"]);
+        // 修复原因（2026-12-22，run 51017592406）：markdown 原文写的是
+        // `model: builtin:zai-coding-plan/GLM`，原断言期望读出来变成
+        // `account:zai-individual-coding-plan`——那是 26f1b8d8 删除的「旧版 provider
+        // 身份改写」（同 commit 一并删了 legacy-model-provider-identity.ts）。
+        // 现在 frontmatter 原样保留 provider，与下面 project / plugin 两条断言
+        // 一直期望的 builtin:zai-coding-plan 一致。
         expect(
           local.profiles.find((profile) => profile.source === "user")?.modelSelection?.providerId,
-        ).toBe("account:zai-individual-coding-plan");
+        ).toBe("builtin:zai-coding-plan");
         expect(
           local.profiles.find((profile) => profile.source === "project")?.modelSelection
             ?.providerId,
@@ -568,13 +588,20 @@ thoughtLevel: low
       await writeFile(
         join(storageRoot, "v2", "agents-state.json"),
         JSON.stringify({
-          pluginAgentModelOverrides: {
-            "plugin:document-skills@zcode-plugins-official:code-architect":
-              "custom:custom-openai:glm-5.2",
-            "plugin:other@zcode-plugins-official:code-architect": "custom:custom-openai:ignored",
-          },
-          pluginAgentThoughtLevelOverrides: {
-            "plugin:document-skills@zcode-plugins-official:code-architect": "high",
+          // 同上（26f1b8d8）：旧双 map 已无 reader，改结构化覆盖。
+          // 第二个条目保留原意——它属于另一个插件，本用例断言「不串用另一插件覆盖」，
+          // 因此这里仍写成与第一个不同的模型，若 reader 误匹配就会反映到断言里。
+          pluginAgentModelSelectionOverrides: {
+            "plugin:document-skills@zcode-plugins-official:code-architect": {
+              providerId: "custom-openai",
+              modelId: "glm-5.2",
+              options: { reasoningLevel: "high" },
+            },
+            "plugin:other@zcode-plugins-official:code-architect": {
+              providerId: "custom-openai",
+              modelId: "ignored",
+              options: { reasoningLevel: "high" },
+            },
           },
         }),
         "utf8",
@@ -617,9 +644,14 @@ thoughtLevel: low
       await writeFile(
         join(storageRoot, "v2", "agents-state.json"),
         JSON.stringify({
-          pluginAgentModelOverrides: {
-            "plugin:document-skills@zcode-plugins-official:code-architect":
-              "custom:custom-openai:glm-5.2",
+          // 同上（26f1b8d8）：改结构化覆盖。本用例刻意**不带 options**——
+          // 结构化形态下「没写 options」就是明确的不指定档位，正好对应原意图：
+          // 不能回落到 md 里 gpt-5.4 的 thoughtLevel: low。
+          pluginAgentModelSelectionOverrides: {
+            "plugin:document-skills@zcode-plugins-official:code-architect": {
+              providerId: "custom-openai",
+              modelId: "glm-5.2",
+            },
           },
         }),
         "utf8",

@@ -5767,7 +5767,18 @@ describe("dynamic workflow run service — replayProgressForSession（冷回放�
     const last = replayed.at(-1);
     expect(last).toMatchObject({
       runId: "dwfrun-interrupted",
-      sequence: before,
+      // 修复原因（2026-12-22，run 51017592406）：实际 3（=before-1），原断言写 before（=4）。
+      // 合成结算**不预占 N+1**：docs/dynamic-workflow/presentation.md:1937-1938 写死
+      // 「appended after the last one with `syntheticSettlement: true`, retaining the last
+      // real sequence (zero for an empty journal)」；实现
+      // bootstrap/src/app/dynamic-workflow-run-replay.ts 也注释「合成结算不能预占 N+1，
+      // 否则恢复后的真实启动事件会与它碰撞」。
+      // 本断言写于 aac47556（当时实现是 (last?.sequence ?? 0) + 1），a4b44451 改实现并同步
+      // 更新了 doc，测试没跟。
+      sequence: before - 1,
+      // 实现 dynamic-workflow-run-replay.ts:162 在「事件流没有 settle」时打上这个标记，
+      // 用来区分「内存态合成」与真实落盘事件；同期 doc 也点名了该字段。一并锁住。
+      syntheticSettlement: true,
       eventType: "run-settled",
       payload: {
         status: "stopped",
