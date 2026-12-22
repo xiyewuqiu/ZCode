@@ -15,12 +15,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { addZCodePluginMarketplace, getZCodePluginsOverview } from "../src/plugins.js";
+import {
+  createOfficialPluginPreparation,
+  type OfficialPluginPreparation,
+} from "../src/app/bundled-plugins.js";
 // popover 调用约定：source 为自由文本；pluginStorageRoot 真实运行时由 config 推导，
 // 这里显式覆盖到临时目录做隔离，等价「换一个干净工作区做导入」。
-function addViaFacade(source: string, storageRoot: string, workingDirectory: string) {
+//
+// 修复原因（2026-12-22，run 51068003423）：不传 pluginPreparation 时，facade 会自己在后台
+// 播种官方插件（storage/cache/zcode-plugins-official/<plugin>/<version>.tmp-*/…，解包 pdf 的
+// fonts 等资源）。用例在 finally 里立刻 rm 整个 base，与那条后台写撞车：
+//   - 原始形态：rm 遍历时播种正在写 → `ENOTEMPTY: rmdir '…/storage'`
+//   - 给 rm 加重试后：播种写时目录已被删 → `ENOENT: mkdir '…/fonts'`
+// 也就是说这是「用例没有后台任务的收敛句柄」，不是 rm 参数不够。
+// OfficialPluginPreparation 自带 dispose()（bundled-plugins.ts:211-216：abort + await
+// Promise.allSettled(pending)），显式传入并在 teardown 先 dispose 即可。
+function addViaFacade(
+  source: string,
+  storageRoot: string,
+  workingDirectory: string,
+  pluginPreparation: OfficialPluginPreparation,
+) {
   return addZCodePluginMarketplace({
     source,
     pluginStorageRoot: storageRoot,
+    pluginPreparation,
     workingDirectory,
     skipUserConfig: true,
   });
@@ -59,11 +78,12 @@ describe("marketplace 自定义导入 E2E (真实 agent facade)", () => {
     const base = await mkdtemp(join(tmpdir(), "zcode-e2e-localdir-"));
     const storageRoot = join(base, "storage");
     const market = join(base, "my-local-market");
+    const pluginPreparation = createOfficialPluginPreparation({ startupTimeoutMs: 5_000 });
     try {
       await makeLocalMarketplace(market, "e2e-local-dir-market");
 
       // popover 直接把目录路径作为 source 传入（未结构化）。
-      const summary = await addViaFacade(market, storageRoot, base);
+      const summary = await addViaFacade(market, storageRoot, base, pluginPreparation);
       expect(summary.id).toBe("e2e-local-dir-market");
       expect(summary.pluginCount).toBe(1);
 
@@ -86,25 +106,33 @@ describe("marketplace 自定义导入 E2E (真实 agent facade)", () => {
       expect(existsSync(manifestCopy)).toBe(true);
 
       // 复核：overview 列出新市场（popover 关闭后 UI refresh 能看到它）。
-      const ov = overview(storageRoot, base);
+      const ov = await overview(storageRoot, base);
       expect(ov.marketplaces.some((m) => m.id === "e2e-local-dir-market")).toBe(true);
     } finally {
-      await rm(base, { force: true, recursive: true });
+      // 修复原因（2026-12-22，run 51068003423）：teardown 稳定报
+      // `ENOTEMPTY: rmdir '…/storage'`。取证（临时 readdir 转储）显示删除时刻 storage 里
+      // 只有本次导入写下的正常市场文件，没有锁残留；真正的并发方是 facade 在后台播种官方插件
+      // （storage/cache/zcode-plugins-official/…，解包 pdf 的 fonts 等资源）。所以先 dispose
+      // preparation 收敛后台写，再删目录；rm 的 maxRetries 只是兜住残余的瞬时 ENOTEMPTY。
+      await pluginPreparation.dispose();
+      await rm(base, { force: true, maxRetries: 10, recursive: true, retryDelay: 50 });
     }
   });
 
   it("非法来源：facade 抛错（驱动 store 失败分支 -> 返回 false -> popover 保留输入），且不误落盘", async () => {
     const base = await mkdtemp(join(tmpdir(), "zcode-e2e-invalid-"));
     const storageRoot = join(base, "storage");
+    const pluginPreparation = createOfficialPluginPreparation({ startupTimeoutMs: 5_000 });
     try {
       // popover 里随手敲的一个不存在的本地路径。
       await expect(
-        addViaFacade("./definitely-not-a-real-marketplace-xyz", storageRoot, base),
+        addViaFacade("./definitely-not-a-real-marketplace-xyz", storageRoot, base, pluginPreparation),
       ).rejects.toThrow();
       // 失败时不应写 known_marketplaces.json。
       expect(existsSync(join(storageRoot, "known_marketplaces.json"))).toBe(false);
     } finally {
-      await rm(base, { force: true, recursive: true });
+      await pluginPreparation.dispose();
+      await rm(base, { force: true, maxRetries: 10, recursive: true, retryDelay: 50 });
     }
   });
 });
