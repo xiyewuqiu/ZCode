@@ -422,8 +422,27 @@ describe("e2e — Promise.race with a losing in-flight ask", () => {
 
     expect(settlement).toEqual({ status: "completed", artifact: "won" });
 
-    // 败者在 driver 侧被取消（宿主进程不再挂着它的 turn）。
-    expect(driver.cancels.some((i) => i.siteId === "ask#2")).toBe(true);
+    // 修复原因（2026-12-22，run 50955816935）：这条断言间歇性失败——
+    // `expected false to be true`，即 cancels 里没有 ask#2。
+    // 同一包内 provider-stop.test.ts:50 是同一模式的失败（cancels 只有 ask#1），
+    // 两个 run 交替红不同用例，说明是共因而非单点。
+    // 待定性的两种可能完全对应不同的修法：
+    //   (i) ask#2 从未 startAsk（未派发）→ 实现正确，abortInFlight 的
+    //       `if (node.dispatched)`（scheduler.ts:345）本就不该对没有 turn 的节点
+    //       cancelAsk，dispatch:438 的 `node.settled` 守卫已保证它不会迟到启动；
+    //   (ii) ask#2 已 startAsk 却漏了 cancelAsk → 实现缺陷。
+    // 先附加实际派发/取消序列，让下一次 CI 直接给出判定依据；断言值不改。
+    expect(
+      driver.cancels.some((i) => i.siteId === "ask#2"),
+      `cancels=${JSON.stringify(driver.cancels.map((c) => c.siteId))} ` +
+        `startAsks=${JSON.stringify(driver.startAsks.map((s) => s.instance.siteId))} ` +
+        `nodeSettled=${JSON.stringify(
+          driver.eventsOfType("node-settled").map((e) => ({
+            site: e.instance.siteId,
+            outcome: e.outcome,
+          })),
+        )}`,
+    ).toBe(true);
 
     // 事件流不变量：run-settled 是最后一条；败者的 node-settled(cancelled) 在它之前。
     const types = driver.events.map((e) => e.type);
