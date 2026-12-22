@@ -10,8 +10,21 @@ const mocks = vi.hoisted(() => ({
   update: vi.fn(),
   confirm: vi.fn(),
 }));
+// 修复原因（2026-12-22，run 50929960190）：本文件 12 条用例全红，报
+// `[vitest] No "createConfigWithPluginMigrations" export is defined on the
+// "@zcode/adapters/config" mock`。
+// 根因：实现 plugin-discovery-port.ts:68 在 catalog() 里改调
+// createConfigWithPluginMigrations（b95ebaff / v3.18.0 同步引入，
+// adapters/src/config/config-factory.ts:178 定义，config/index.ts:490 导出），
+// 而这里的 vi.mock 工厂只给了 createConfig 和 resolvePath。vi.mock 工厂是**全量替换**，
+// 缺的导出在被调用时直接抛错，不是 undefined。
+// 修复依据：createConfigWithPluginMigrations 的返回类型就是 ConfigResult
+// （config-factory.ts:179），与 createConfig 同型；本文件后续把 configResult 传给
+// 已 mock 的 getZCodePluginsOverview / resolveZCodePlugins，内容不被本文件消费。
+// 因此直接复用 mocks.config，既补齐导出又保持与 createConfig 同一份桩数据。
 vi.mock("@zcode/adapters/config", () => ({
   createConfig: mocks.config,
+  createConfigWithPluginMigrations: mocks.config,
   resolvePath: (path: string) => path,
 }));
 vi.mock("../src/plugins.js", () => ({
