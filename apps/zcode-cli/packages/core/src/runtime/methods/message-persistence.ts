@@ -212,6 +212,32 @@ export async function persistUserPrompt(
       sessionID: this.sessionId,
       messages: [{ info: message, parts }],
     });
+    // 修复原因（2026-12-22，session-persistence 用例「日志必须与数据库对齐」暴露）：
+    // 走事务分支时事件流里完全没有 session.message.persisted / session.part.persisted，
+    // 只有不支持事务的替身 store 走下面 else 才补。真实 SQLite store 恒有 commitMessageBundle，
+    // 于是「用户提交的每一条输入」都不落持久化日志——会话库里 messageCount 涨了、日志里没有对应
+    // 记录，任何「日志与 DB 对账」的排查都会得出「消息没被持久化」的错误结论。
+    // 事务一旦 resolve 就代表整包已落盘，因此在这里补发与逐条路径完全一致的事件，
+    // 保持两分支的可观测语义相同；事件字段直接复用下面 persistMessage/persistPart 的形态。
+    this.logger?.debug("Session message persisted", {
+      ...traceContextToLogContext(traceContext),
+      event: "session.message.persisted",
+      messageId: message.id,
+      module: "core.runtime",
+      role: message.role,
+      status: "completed",
+    });
+    for (const part of parts) {
+      this.logger?.debug("Session part persisted", {
+        ...traceContextToLogContext(traceContext),
+        event: "session.part.persisted",
+        messageId: part.messageID,
+        module: "core.runtime",
+        partId: part.id,
+        partType: part.type,
+        status: "completed",
+      });
+    }
   } else {
     // 没有事务能力的最小 store（测试替身）退回逐条写入，行为与修复前一致。
     await this.persistMessage(message, traceContext);

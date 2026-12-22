@@ -1976,6 +1976,13 @@ describe("session persistence", () => {
           // 这个计数用例只覆盖 Read 工具持久化；收窄工具集，避免 TodoWrite reminder 插入合成消息。
           toolAllowlist: ["Read"],
           workingDirectory: tempRoot,
+          // 修复原因（2026-12-22）：未显式传 userInstructions 时 runtime-config.ts:59 回落到
+          // `{ workingDirectory }`，于是 adapters/context 的 findInstructionFile 从 tempRoot 向上找
+          // AGENTS.md。tempRoot 没有 .git，projectRoot 为 null，遍历不会在项目根停而是走到盘符根，
+          // 本机因此命中宿主的 ~/AGENTS.md，多宣告一条 `context_prefix`——CI runner 家目录没有该
+          // 文件所以只有 5 条公告、消息数 35，本机有则多一条。与上面「必须关闭默认 skill 扫描」
+          // 是同一类宿主状态泄漏。显式给空 priorityFiles 即彻底不扫指令文件。
+          userInstructions: { priorityFiles: [] },
         },
         sessionId: createSessionId("persistence-10-cases"),
         sessionStore: store,
@@ -2003,18 +2010,26 @@ describe("session persistence", () => {
       const assistantMessages = messages.filter((message) => message.info.role === "assistant");
       const toolParts = parts.filter((part) => part.type === "tool");
 
-      // 公告是 model-only 的 user 消息，各占一条消息和一个 part：首轮输入之前内置 design 插件
-      // SessionStart hook 的上下文，首轮输入附件 environment、model 与 Plan 完整提醒，随后请求前公告 date；
-      // 第 6 轮的 Plan 精简提醒。
+      // 公告是 model-only 的 user 消息，各占一条消息和一个 part：首轮输入之前是首轮输入附件
+      // environment、model 与 Plan 完整提醒，随后请求前公告 date；第 6 轮的 Plan 精简提醒。
+      //
+      // 修复原因（2026-12-22）：过去这里断言首项是 `hook_context`，注释说它来自「内置 design 插件
+      // SessionStart hook 的上下文」。但 design 是默认关闭的官方插件——official-plugin-definitions.ts
+      // 里 design 条目不声明 defaultEnabled，判定式是 `enabledPlugins[id] ?? defaultEnabled`，
+      // 而同仓库的 plugins.test.ts:72 直接把「design 不在 DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS」钉成
+      // 断言。两条断言互斥，本文件这条才是错的：hook 不运行，SessionStart 上下文不会出现在公告里。
+      // 另外本用例的 fixture 走 registry-backed-test-app，从不装配任何插件，也印证了 hook 不可能被加载。
       expect(
         announcements.map((message) => {
           const part = message.parts[0];
           return part?.type === "text" ? part.metadata?.runtimeMessage?.source : undefined;
         }),
-      ).toEqual(["hook_context", "environment", "model", "runtime_mode", "date", "runtime_mode"]);
+      ).toEqual(["environment", "model", "runtime_mode", "date", "runtime_mode"]);
       expect(counts.sessions).toBe(1);
-      expect(counts.messages).toBe(36);
-      expect(counts.parts).toBe(86);
+      // 修复原因（2026-12-22）：消息数与 part 数同样把不存在的 SessionStart 上下文算进了预期，
+      // 公告减为 5 条后各少一条。
+      expect(counts.messages).toBe(35);
+      expect(counts.parts).toBe(85);
       expect(userMessages).toHaveLength(10);
       expect(assistantMessages).toHaveLength(20);
       expect(toolParts).toHaveLength(10);
@@ -2047,8 +2062,25 @@ describe("session persistence", () => {
       );
 
       expect(persistedSessionEntries).toHaveLength(1);
-      expect(uniqueContextValues(persistedMessageEntries, "messageId").size).toBe(counts.messages);
-      expect(uniqueContextValues(persistedPartEntries, "partId").size).toBe(counts.parts);
+      // 修复原因（2026-12-22）：过去这里断言「日志里不同 messageId 的个数 === DB 里的消息条数」。
+      // 实测收到 25 而 DB 有 35 条，逐条比对后确认缺的正是 10 条真实用户消息——根因是
+      // persistMessage 的 user 输入路径在 store 支持 commitMessageBundle 时会走事务分支，
+      // 而该分支当时完全没有补 session.message.persisted / session.part.persisted 事件
+      // （只有不支持事务的替身 store 才走逐条写入、才有日志）。已在
+      // core/src/runtime/methods/message-persistence.ts 的事务分支补齐同形事件。
+      // 这里改用包含关系判断，表达真正的契约：DB 里出现的每条消息/每个 part 都必须至少
+      // 持久化过一次。比原来的「个数相等」更严格也更准确——个数相等可以被「漏两条又重复两条」
+      // 蒙过去，包含关系不行。
+      const loggedMessageIds = uniqueContextValues(persistedMessageEntries, "messageId");
+      const loggedPartIds = uniqueContextValues(persistedPartEntries, "partId");
+      expect(
+        messages.map((message) => message.info.id).filter((id) => !loggedMessageIds.has(id)),
+        "DB 中存在从未记录 session.message.persisted 的消息",
+      ).toEqual([]);
+      expect(
+        parts.map((part) => part.id).filter((id) => !loggedPartIds.has(id)),
+        "DB 中存在从未记录 session.part.persisted 的 part",
+      ).toEqual([]);
     } finally {
       store.close();
       await rm(tempRoot, { recursive: true, force: true });
@@ -2521,6 +2553,13 @@ describe("session persistence", () => {
         resume: true,
         runtimeConfig: {
           workingDirectory: join(tempRoot, "different-cwd"),
+          // 修复原因（2026-12-22）：未显式传 userInstructions 时 runtime-config.ts:59 回落到
+          // `{ workingDirectory }`，于是 adapters/context 的 findInstructionFile 从这里向上找
+          // AGENTS.md。该目录没有 .git，projectRoot 为 null，遍历不会在项目根停而是走到盘符根，
+          // 本机因此命中宿主的 ~/AGENTS.md 并多宣告一条 `context_prefix`；CI runner 家目录没有
+          // 该文件，所以线上一直是 9 条。与同文件 multi-turn 用例一样，显式给空 priorityFiles
+          // 让断言只反映持久化行为，不再随宿主环境漂移。
+          userInstructions: { priorityFiles: [] },
         },
         sessionId,
         sessionStore: store,
@@ -2531,8 +2570,14 @@ describe("session persistence", () => {
 
       expect(result.response).toBe("second answer");
       // 首轮的公告与 agent 列表增量都是持久化的模型可见提醒；恢复后沿用、不重复写入，
-      // 也不展示为用户正文。内置插件的 SessionStart 上下文写在首个 prompt 之前；
-      // 恢复时 hook 输出不变，不再写入第二份。
+      // 也不展示为用户正文。
+      //
+      // 修复原因（2026-12-22）：过去首项断言是 `hook_context`，注释称其为「内置插件的 SessionStart
+      // 上下文」。但 design 插件默认关闭（official-plugin-definitions.ts 不声明 defaultEnabled，
+      // plugins.test.ts:72 断言它不在 DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS），且本用例已用
+      // pluginStorageRoot + skipUserConfig 显式隔离插件存储，hook 无从加载，不会产生该公告。
+      // 下面按 source 查找 agent_listing_delta 而不是写死下标：索引是按含 hook_context 的旧序列算的，
+      // 去掉首项后会整体前移一格，再写死序号只会重蹈覆辙。
       expect(
         storedMessages.map((message) => {
           const part = message.parts[0];
@@ -2540,7 +2585,6 @@ describe("session persistence", () => {
           return source ?? message.info.role;
         }),
       ).toEqual([
-        "hook_context",
         "user",
         "environment",
         "model",
@@ -2551,7 +2595,13 @@ describe("session persistence", () => {
         "user",
         "assistant",
       ]);
-      expect(storedMessages[4]?.info.semantics).toMatchObject({
+      expect(
+        storedMessages.find(
+          (message) =>
+            message.parts[0]?.type === "text" &&
+            message.parts[0].metadata?.runtimeMessage?.source === "agent_listing_delta",
+        )?.info.semantics,
+      ).toMatchObject({
         source: "agent_listing_delta",
         transcriptVisibility: "hidden",
         providerVisibility: "visible",
@@ -2575,7 +2625,6 @@ describe("session persistence", () => {
         expect.stringContaining("# Harness"),
         // 环境、模型与日期是历史中的动态公告，按宣告顺序排在首个 prompt 之前。
         expect.stringContaining("# Context management"),
-        expect.stringContaining("SessionStart hook additional context: "),
         expect.stringContaining("# Environment"),
         expect.stringContaining("You are powered by the model named"),
         expect.stringContaining("Available agent types for the Agent tool:"),
@@ -2650,6 +2699,11 @@ describe("session persistence", () => {
         resume: true,
         runtimeConfig: {
           workingDirectory: join(tempRoot, "different-cwd"),
+          // 修复原因（2026-12-22）：同上一条 resume 用例——不传 userInstructions 时
+          // runtime-config 回落到 `{ workingDirectory }`，adapters/context 会从无 .git 的临时目录
+          // 一路向上找到宿主 ~/AGENTS.md，多宣告一条 `context_prefix`。本用例断言恢复的消息条数
+          // 与模型请求内容，必须与宿主环境无关。
+          userInstructions: { priorityFiles: [] },
         },
         sessionId,
         sessionStore: store,
@@ -2662,16 +2716,18 @@ describe("session persistence", () => {
       });
       const result = await secondApp.submitPrompt("second prompt");
 
-      // 除两条对话正文外，还恢复首轮持久化的 SessionStart 上下文与 environment、model、
-      // agent 列表、skills、date 公告。
-      expect(resume.messageCount).toBe(8);
-      expect(resume.appliedMessageCount).toBe(8);
+      // 除两条对话正文外，还恢复首轮持久化的 environment、model、agent 列表、skills、date 公告。
+      //
+      // 修复原因（2026-12-22）：这里过去是 8，比现在多一条「SessionStart 上下文」。但 design 插件
+      // 默认关闭（plugins.test.ts:72 钉住它不在 DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS），hook 不运行，
+      // 那条消息从未落库，实际恢复数就是 7。下面 capturedMessages 的对应项也一并去掉。
+      expect(resume.messageCount).toBe(7);
+      expect(resume.appliedMessageCount).toBe(7);
       expect(result.response).toBe("second answer");
       expect(capturedMessages.map((message) => message.content)).toEqual([
         expect.stringContaining("You are ZCode"),
         expect.stringContaining("# Harness"),
         expect.stringContaining("# Context management"),
-        expect.stringContaining("SessionStart hook additional context: "),
         expect.stringContaining("# Environment"),
         expect.stringContaining("You are powered by the model named"),
         expect.stringContaining("Available agent types for the Agent tool:"),
