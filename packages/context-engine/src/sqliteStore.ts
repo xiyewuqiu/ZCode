@@ -10,6 +10,7 @@ import type {
 import type { ContextLanguage } from "./languages.js";
 import type { QuantizedVectorRecord } from "./quantizedVectors.js";
 import { buildChunkFtsSearchText } from "./tokenizer.js";
+import { VectorCache } from "./vectorCache.js";
 
 /**
  * Context Engine V2 SQLite WAL 持久化存储核心（建表与事务写入）。
@@ -298,13 +299,11 @@ export class ContextSqliteStore {
    * 直接把 Host 主线程按住几十到上百毫秒。向量只在建库/增量时变化，
    * 用 `data_version`（跨进程）+ 事务提交（本进程）双条件失效即可。
    */
-  private vectorCache = new Map<
-    string,
-    { dataVersion: number; records: QuantizedVectorRecord[] }
-  >();
+  private readonly vectorCache: VectorCache;
   private constructor(dbPath: string, db: DatabaseSync) {
     this.dbPath = dbPath;
     this.db = db;
+    this.vectorCache = new VectorCache(db, () => this.getDataVersion());
   }
 
   private cachedStmts:
@@ -471,51 +470,14 @@ export class ContextSqliteStore {
 
   /** 语义检索用：切片向量，按 (表, 模型键) 常驻缓存，`data_version` 变化即失效。 */
   getVectorsForModel(modelKey: string): QuantizedVectorRecord[] {
-    return this.readVectorsCached("vectors", "chunk_id", modelKey);
+    if (this.closed) return [];
+    return this.vectorCache.getVectors("vectors", "chunk_id", modelKey);
   }
 
   /** 语义检索用：文件摘要向量；与切片向量同一套缓存/失效规则。 */
   getFileVectorsForModel(modelKey: string): QuantizedVectorRecord[] {
-    return this.readVectorsCached("file_vectors", "file_path", modelKey);
-  }
-
-  private readVectorsCached(
-    table: "vectors" | "file_vectors",
-    keyColumn: "chunk_id" | "file_path",
-    modelKey: string,
-  ): QuantizedVectorRecord[] {
     if (this.closed) return [];
-    const cacheKey = `${table}:${modelKey}`;
-    const dataVersion = this.getDataVersion();
-    const cached = this.vectorCache.get(cacheKey);
-    if (cached && cached.dataVersion === dataVersion) {
-      return cached.records;
-    }
-    try {
-      const rows = this.db
-        .prepare(
-          `SELECT ${keyColumn} AS id, dims, scale, bin_sig, int8_vec FROM ${table} WHERE model_key = ?`,
-        )
-        .all(modelKey) as Array<{
-        id: string;
-        dims: number;
-        scale: number;
-        bin_sig: Uint8Array;
-        int8_vec: Uint8Array;
-      }>;
-      const records = rows.map((row) => ({
-        chunkId: row.id,
-        dims: row.dims,
-        scale: row.scale,
-        binary: row.bin_sig instanceof Uint8Array ? row.bin_sig : new Uint8Array(row.bin_sig),
-        int8: row.int8_vec instanceof Uint8Array ? row.int8_vec : new Uint8Array(row.int8_vec),
-      }));
-      this.vectorCache.set(cacheKey, { dataVersion, records });
-      return records;
-    } catch {
-      // 旧库/只读目录等异常：返回空，让上层退回词法+图，不阻断查询。
-      return [];
-    }
+    return this.vectorCache.getVectors("file_vectors", "file_path", modelKey);
   }
 
   /** 读 data_version（跨进程写入探测）。失败时返回上一次值，让缓存保守地继续失效。 */
