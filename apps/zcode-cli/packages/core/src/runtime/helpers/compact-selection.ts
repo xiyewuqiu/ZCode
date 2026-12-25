@@ -21,6 +21,121 @@ interface CompactRetryLogger {
   warn(message: string, context?: Record<string, unknown>): void;
 }
 
+// ---------------------------------------------------------------------------
+// 压缩切点安全线（Wave 0.5）
+//
+// 对照 jcode 的 `safe_compaction_cutoff`
+//（`_research/jcode/crates/jcode-compaction-core/src/lib.rs:277`）：压缩只在消息边界上切，
+// 但 provider 语法要求 assistant 的 tool_use 与随后的 tool_result 成对出现。切点一旦落在
+// 两者之间，摘要请求会带一个永远等不到结果的 tool_use，保留段则从一条悬空 tool_result
+// 开始，下一轮请求直接被 provider 拒绝。
+//
+// `safeCutoff` 是纯函数、无 IO：输入 provider 形状的消息列表和“允许进入摘要前缀的消息条数”
+// 预算，返回安全的切点下标。硬不变量：
+// 1. 保留段 [cutoff, end) 里的每条 tool_result，都能在保留段内找到对应的 tool_use；
+// 2. 完整保留的 tool pair 要么整体进摘要、要么整体留在保留段，绝不切在中间；
+// 3. 永远不留下悬空 tool_result；保留段里已有真孤儿（历史里根本没有对应 tool_use，
+//    或 tool_use 排在 result 之后）时，回退也无法修复，直接放弃压缩；
+// 4. 返回的切点只会等于或小于 budget；返回 0 表示不能压缩（预算太小或历史自相矛盾），
+//    绝不猜一个会破坏 provider 语法、或越过预算吞掉最新输入的下标。
+//
+// 不校验反方向（保留段末尾的 tool_use 暂时没有 result）：中断/流式场景下这属于正常形态，
+// jcode 也只约束 result 一侧，压缩不应该因此拒绝工作。
+// ---------------------------------------------------------------------------
+
+export interface CompactCutoffMessage {
+  readonly role: string;
+  /** tool 消息对应的 tool_use id。 */
+  readonly toolCallId?: string;
+  /** assistant 消息上的工具调用；只需要 id，避免把 input 带进纯函数。 */
+  readonly toolCalls?: readonly { readonly id: string }[];
+}
+
+/** 0 同时也是“无法安全切分”的哨兵：此时不允许压缩。 */
+export const UNSAFE_COMPACT_CUTOFF = 0;
+
+/**
+ * 计算安全切点。
+ *
+ * @param messages provider 形状的历史消息（tool_use 在 assistant 的 toolCalls，tool_result 在 tool 的 toolCallId）。
+ * @param budget 允许进入摘要前缀的消息条数上限，也就是期望切点；返回值为不超过它的安全切点。
+ * @returns 安全切点下标；0 表示不能压缩（预算太小或历史自相矛盾）。
+ */
+export function safeCutoff(messages: readonly CompactCutoffMessage[], budget: number): number {
+  const messageCount = messages.length;
+  if (messageCount === 0) return UNSAFE_COMPACT_CUTOFF;
+
+  const requestedCutoff = normalizeCutoffBudget(budget, messageCount);
+  if (requestedCutoff <= 0) return UNSAFE_COMPACT_CUTOFF;
+
+  // 预计算每个 tool_use 在历史里最后出现的位置：保留段需要回退时，取离切点最近的那次即可配对。
+  const lastToolUseIndexById = indexLastToolUsePositions(messages);
+
+  let cutoff = requestedCutoff;
+  // 只会向更小的切点单调修复；每条消息最多被吸收一次，迭代上限取消息条数。
+  for (let attempt = 0; attempt <= messageCount; attempt += 1) {
+    const unpairedToolResultIds = collectUnpairedToolResults(messages, cutoff);
+    if (unpairedToolResultIds.size === 0) return cutoff;
+
+    let repairedCutoff = cutoff;
+    for (const toolResultId of unpairedToolResultIds) {
+      const toolUseIndex = lastToolUseIndexById.get(toolResultId);
+      // 历史里没有这条 tool_use，或它本身也在保留段里却排在 result 之后：无论怎么回退
+      // 都修不成“result 之前先有 use”。保留段已经坏了，安全线不能替它背书 → 放弃压缩。
+      if (toolUseIndex === undefined || toolUseIndex >= cutoff) return UNSAFE_COMPACT_CUTOFF;
+      // 对应的 tool_use 还在摘要前缀里：把切点回退到它，整对保留。
+      repairedCutoff = Math.min(repairedCutoff, toolUseIndex);
+    }
+
+    if (repairedCutoff >= cutoff) return UNSAFE_COMPACT_CUTOFF;
+    cutoff = repairedCutoff;
+  }
+  return UNSAFE_COMPACT_CUTOFF;
+}
+
+function normalizeCutoffBudget(budget: number, messageCount: number): number {
+  if (!Number.isFinite(budget)) {
+    // +Infinity 表示“全部可摘要”；NaN / -Infinity 都不能当作有效预算。
+    return budget === Number.POSITIVE_INFINITY ? messageCount : 0;
+  }
+  return Math.min(messageCount, Math.max(0, Math.floor(budget)));
+}
+
+function indexLastToolUsePositions(
+  messages: readonly CompactCutoffMessage[],
+): ReadonlyMap<string, number> {
+  const positions = new Map<string, number>();
+  for (let index = 0; index < messages.length; index += 1) {
+    for (const toolCall of messages[index]?.toolCalls ?? []) {
+      positions.set(toolCall.id, index);
+    }
+  }
+  return positions;
+}
+
+/** 保留段里所有找不到配对 tool_use 的 tool_result id。 */
+function collectUnpairedToolResults(
+  messages: readonly CompactCutoffMessage[],
+  cutoff: number,
+): ReadonlySet<string> {
+  const pairedToolUseIds = new Set<string>();
+  const unpairedToolResultIds = new Set<string>();
+
+  for (let index = cutoff; index < messages.length; index += 1) {
+    const message = messages[index]!;
+    for (const toolCall of message.toolCalls ?? []) {
+      pairedToolUseIds.add(toolCall.id);
+      unpairedToolResultIds.delete(toolCall.id);
+    }
+    const toolResultId = message.toolCallId;
+    if (toolResultId !== undefined && !pairedToolUseIds.has(toolResultId)) {
+      unpairedToolResultIds.add(toolResultId);
+    }
+  }
+
+  return unpairedToolResultIds;
+}
+
 export interface CompactEntrySelection {
   entriesForSummary: RuntimeMessageEntry[];
   groupsPreserved: number;
@@ -40,8 +155,15 @@ export function selectCompactEntries(input: {
     positiveInt(input.minimumGroupsToPreserve) ?? 0,
   );
   const maxGroupsToPreserve = Math.max(0, split.groups.length - 1);
-  const groupsToPreserve = split.shouldPreserveRecent
+  const boundedGroupsToPreserve = split.shouldPreserveRecent
     ? Math.min(requestedGroupsToPreserve, maxGroupsToPreserve)
+    : 0;
+  // 修复原因（Wave 0.5）：组边界不一定等于 tool pair 边界（服务端内置工具一条 assistant 拆成
+  // 多条 runtime entry）。切点若把 assistant 的 tool_use 留在摘要前缀、tool_result 留在保留段，
+  // 摘要请求会带悬空 tool_use，冷恢复后的历史从悬空 tool_result 开始，provider 直接报语法错。
+  // 安全线只允许把切点往“多保留一整组”回退，不改变正常的组选择结果。
+  const groupsToPreserve = split.shouldPreserveRecent
+    ? resolveSafeGroupsToPreserve(split, boundedGroupsToPreserve)
     : 0;
   const summaryGroups =
     groupsToPreserve > 0
@@ -212,6 +334,7 @@ function splitRuntimeEntriesForCompactSelection(
   inputEntries: readonly RuntimeMessageEntry[],
   trigger: CompactTrigger,
 ): {
+  bodyEntries: RuntimeMessageEntry[];
   groups: RuntimeMessageEntry[][];
   prefixEntries: RuntimeMessageEntry[];
   shouldPreserveRecent: boolean;
@@ -222,9 +345,63 @@ function splitRuntimeEntriesForCompactSelection(
   const bodyEntries = entries.slice(prefixCount);
 
   return {
+    bodyEntries,
     groups: groupRuntimeEntriesByCompactRound(bodyEntries),
     prefixEntries,
     shouldPreserveRecent: trigger === CompactTrigger.Auto || trigger === CompactTrigger.Reactive,
+  };
+}
+
+/**
+ * 把组边界的切点收敛到 tool pair 安全线。
+ *
+ * 返回的保留组数只会 ≥ 传入值：安全线要求某个 tool_use 也留在保留段时，就把包含它的整组
+ * 一起保留，宁可在自动压缩时少摘要一轮，也不制造悬空 tool_result。安全切点退化到 0
+ *（预算太小或历史自相矛盾）时返回全部组，让上层照常走“历史不足，跳过压缩”的既有分支。
+ */
+function resolveSafeGroupsToPreserve(
+  split: {
+    readonly bodyEntries: readonly RuntimeMessageEntry[];
+    readonly groups: readonly RuntimeMessageEntry[][];
+  },
+  groupsToPreserve: number,
+): number {
+  if (groupsToPreserve <= 0 || split.groups.length === 0) return groupsToPreserve;
+
+  const preservedEntryCount = split.groups
+    .slice(-groupsToPreserve)
+    .reduce((total, group) => total + group.length, 0);
+  const desiredCutoff = split.bodyEntries.length - preservedEntryCount;
+  if (desiredCutoff <= 0) return groupsToPreserve;
+
+  const safe = safeCutoff(split.bodyEntries.map(toCompactCutoffMessage), desiredCutoff);
+  if (safe >= desiredCutoff) return groupsToPreserve;
+
+  const groupStarts: number[] = [];
+  let offset = 0;
+  for (const group of split.groups) {
+    groupStarts.push(offset);
+    offset += group.length;
+  }
+
+  // 切点回退到“包含 safe 位置的那一组”的起点；组边界永远整体保留或整体摘要。
+  let firstPreservedGroup = split.groups.length - groupsToPreserve;
+  while (firstPreservedGroup > 0 && (groupStarts[firstPreservedGroup] ?? 0) > safe) {
+    firstPreservedGroup -= 1;
+  }
+  return split.groups.length - firstPreservedGroup;
+}
+
+/** runtime entry → 纯函数输入；附件按 user 处理，不参与 tool pair 配对。 */
+function toCompactCutoffMessage(entry: RuntimeMessageEntry): CompactCutoffMessage {
+  if (isRuntimeAttachmentEntry(entry)) return { role: "user" };
+  const { message } = entry;
+  return {
+    role: message.role,
+    ...(message.toolCallId === undefined ? {} : { toolCallId: message.toolCallId }),
+    ...(message.toolCalls === undefined || message.toolCalls.length === 0
+      ? {}
+      : { toolCalls: message.toolCalls }),
   };
 }
 

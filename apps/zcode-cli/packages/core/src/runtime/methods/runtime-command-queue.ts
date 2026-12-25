@@ -468,6 +468,9 @@ function beginForegroundExecution(
     foregroundExecutionId: String(command.id),
     preserveQueueAutoDrainOnCancel: false,
   };
+  // 取消「世代」在每条前台执行开始时翻页：上一轮发出、还没落地的 Esc 句柄到此失效。
+  // 轮内多轮（goal continuation）由 beginActiveTurn 再翻页，保证陈旧句柄打不到新 turn。
+  this.runtimeCommandQueue.beginCancelEpoch();
   // 旧 Stop 只持有 bootstrap 外层 controller，而 goal verifier/continuation
   // 已经越过普通 turn 生命周期。取消域必须覆盖整条 runtime command，才能在两个阶段
   // 的交界处仍命中同一次前台执行。
@@ -512,6 +515,12 @@ export function stopActiveForegroundExecution(
       kind: "mismatch",
       activeForegroundExecutionId: active.foregroundExecutionId,
     };
+  }
+  // 取消世代闸门：陈旧句柄（上一轮 turn/执行铸造）和同一世代里的重复 Esc 都不产生第二次中断。
+  // 这里保留原有 foreground execution id 判定，permission/dialog 竞态语义不变。
+  const cancelHandle = options.cancelHandle ?? this.runtimeCommandQueue.issueCancelHandle();
+  if (this.runtimeCommandQueue.claimCancel(cancelHandle) !== "applied") {
+    return { kind: "idle" };
   }
   // sendQueuedNow 的内部抢占过去与用户手动 Stop 共用同一种 cancelled，
   // turn catch 因而把 queueAutoDrain 关闭。把调用意图固定在当前 foreground

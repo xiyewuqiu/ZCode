@@ -362,6 +362,9 @@ export function beginActiveTurn(
     turnId,
     ...(options?.inputId === undefined ? {} : { inputId: options.inputId }),
   };
+  // 取消世代：每开一轮 turn 翻页。上一轮按下 Esc 铸造、尚未落地的句柄到此失效，
+  // 不会误杀这条新 turn；同一轮内的重复 Esc 由 issueCancelHandle 合并。
+  this.runtimeCommandQueue.beginCancelEpoch();
   this.activeTurnStartReservation = undefined;
   this.activeTurn = activeTurn;
   return activeTurn;

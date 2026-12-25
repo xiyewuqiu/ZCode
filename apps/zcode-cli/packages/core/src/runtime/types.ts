@@ -30,6 +30,7 @@ import type {
 import type { ZCodeProviderAccountAccess } from "@zcode/shared";
 import type { EffectiveModelSelectionResolver } from "@zcode/shared/model-selection";
 import type { RuntimeMessageEntry } from "../agent/message-history.js";
+import type { RuntimeCancelHandle } from "./command-queue.js";
 import type { ProviderToolRound } from "./provider-tool-rounds/contract.js";
 import type {
   CompactPhase,
@@ -683,6 +684,11 @@ export interface StopActiveForegroundExecutionOptions {
   expectedForegroundExecutionId?: string;
   preserveQueueAutoDrainOnCancel?: boolean;
   reason?: string;
+  /**
+   * 跨异步窗口的调用方可携带铸造时的取消句柄；不传时由 runtime 在调用点铸造并立即消费，
+   * 与原有同步停止语义一致。
+   */
+  cancelHandle?: RuntimeCancelHandle;
 }
 
 export type StopActiveForegroundExecutionResult =
