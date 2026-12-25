@@ -20,6 +20,7 @@ import type {
   RepoMapInput,
   RepoMapResult,
 } from "@zcode/shared";
+import type { ContextLanguage } from "./languages.js";
 
 export type {
   ContextDirtyFileOverlay,
@@ -44,7 +45,13 @@ export type {
   RepoMapResult,
 };
 
-export type ContextLanguage = "typescript" | "tsx" | "javascript" | "python" | "go" | "rust";
+/**
+ * 索引支持的语言闭集。
+ *
+ * 单一权威定义在 `languages.ts` 的注册表；这里只做公开转出，避免出现两套语言词表
+ * （旧 V2 的 6 种 + v3 的 18 种）导致「扩展名已注册、契约类型却收不进去」的静默分裂。
+ */
+export type { ContextLanguage };
 
 /** AST 符号定义与行号范围；1-based 闭区间。 */
 export interface ContextSymbol {

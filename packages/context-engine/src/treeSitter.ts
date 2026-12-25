@@ -1,8 +1,10 @@
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Language, Parser, type Node } from "web-tree-sitter";
-import type { ContextEngineLogger, ContextLanguage } from "./contract.js";
-import { GRAMMAR_WASM_FILES } from "./languages.js";
+import type { ContextEngineLogger } from "./contract.js";
+import { GRAMMAR_WASM_FILES, type ContextLanguage } from "./languages.js";
 
 const requireFromHere = createRequire(import.meta.url);
 
@@ -40,7 +42,52 @@ function resolveGrammarWasm(language: ContextLanguage): string | null {
   const direct = resolveExisting(`@vscode/tree-sitter-wasm/wasm/${fileName}`);
   if (direct) return direct;
   const vscodeMain = resolveExisting("@vscode/tree-sitter-wasm");
-  if (vscodeMain) return join(dirname(vscodeMain), fileName);
+  if (vscodeMain) {
+    const inVscode = join(dirname(vscodeMain), fileName);
+    if (existsSync(inVscode)) return inVscode;
+  }
+  // dart/kotlin/swift/scala/lua 不在 @vscode 包里，必须走包内 vendored 目录。
+  return resolveVendoredGrammarWasm(fileName);
+}
+
+/**
+ * 定位随包 vendored 的 grammar WASM。
+ *
+ * 索引内核在三种布局下都要能跑，单靠 `import.meta.url` 会在其中两种里失效：
+ * 1. 源码/测试（`src/treeSitter.ts`）与 tsc 产物（`dist/treeSitter.js`）都在包根下一层，
+ *    `../wasm` 命中 `packages/context-engine/wasm`；
+ * 2. monorepo 里的 `@zcode/context-engine` 是 node_modules 软链，自引用 `./contract`
+ *    解析到真实 `src/contract.ts`，`../wasm` 同样命中；
+ * 3. 桌面端 `resources/glm/zcode.cjs` 是单文件 bundle，`import.meta.url` 指向 bundle，
+ *    包目录不存在——vendored WASM 由 `stage-agent-bundle.mjs` / `desktop-runtime-manifest.mjs`
+ *    暂存到 `node_modules/@zcode/context-engine-wasm/`，与 `@vscode/tree-sitter-wasm`
+ *    同级的 node_modules 即该目录。
+ */
+function resolveVendoredGrammarWasm(fileName: string): string | null {
+  const candidates: string[] = [];
+  try {
+    candidates.push(fileURLToPath(new URL(`../wasm/${fileName}`, import.meta.url)));
+  } catch {
+    // import.meta.url 非 file: 时忽略该候选
+  }
+  const contractPath = resolveExisting("@zcode/context-engine/contract");
+  if (contractPath) {
+    candidates.push(join(dirname(contractPath), "..", "wasm", fileName));
+  }
+  const vscodeMain = resolveExisting("@vscode/tree-sitter-wasm");
+  if (vscodeMain) {
+    // .../node_modules/@vscode/tree-sitter-wasm/wasm/tree-sitter.js → .../node_modules
+    const nodeModulesDir = dirname(dirname(vscodeMain));
+    candidates.push(join(nodeModulesDir, "@zcode", "context-engine-wasm", fileName));
+  }
+  const entryPath = process.argv[1];
+  if (entryPath) {
+    // bundled agent：resources/glm/zcode.cjs → resources/glm/wasm/
+    candidates.push(join(dirname(entryPath), "wasm", fileName));
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
   return null;
 }
 

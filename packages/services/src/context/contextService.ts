@@ -1,6 +1,10 @@
-import { relative, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import {
+  copyIndexSettings,
   createContextEngine,
+  forgetIndexEntry,
+  isIndexEnabled,
+  setIndexEnabled,
   testEmbeddingProviderConnection,
   testRerankProviderConnection,
   type ContextEmbeddingProvider,
@@ -9,12 +13,14 @@ import {
   type ContextEngineOptions,
   type ContextEngineRetrievalConfig,
   type ContextFileSummaryEnricher,
+  type ContextIndexLifecycle,
   type ContextLineageEnricher,
   type ContextRerankProvider,
 } from "@zcode/context-engine";
 import type {
   ContextEmbeddingSettings,
   ContextEmbeddingTestResult,
+  ContextIndexRootInfo,
   ContextLineageQueryInput,
   ContextLineageQueryResult,
   ContextQueryInput,
@@ -33,6 +39,15 @@ import { getDataBaseDir } from "#src/paths.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import type { IFileWatcherService } from "#src/fileWatcher/fileWatcher.js";
 import type { IContextService } from "./context.js";
+import {
+  CONTEXT_DB_FILE,
+  createIndexStorage,
+  idleSnapshot,
+  resolveIndexState,
+  resolveReadyChannels,
+  toSnapshot,
+  type IndexStorage,
+} from "./indexStorage.js";
 
 const log = createServiceLogger("context-service");
 
@@ -73,6 +88,12 @@ interface EngineEntry {
   active: number;
   watchState: WorkspaceWatchState | null;
 }
+
+/**
+ * 引擎生命周期以特性探测方式接入：内核导出 `ContextIndexLifecycle`，旧引擎没有方法时
+ * 管理页的暂停/继续/取消会自动隐藏，不需要第二套接口定义。
+ */
+type LifecycleAction = keyof ContextIndexLifecycle;
 
 export interface ContextService extends IContextService {
   /** 运行期热更新量化语义向量、Rerank 精排与文件 AI 摘要配置（Settings 变更或销毁时由 Host 调用）。 */
@@ -120,35 +141,6 @@ function shouldIgnoreChangedPath(relPosixPath: string): boolean {
   return normalized.split("/").some((segment) => IGNORED_WATCH_SEGMENTS.has(segment));
 }
 
-function toSnapshot(
-  workspacePath: string,
-  status: ReturnType<ContextEngine["getStatus"]>,
-  watching: boolean,
-): ContextStatusSnapshot {
-  return {
-    workspacePath,
-    ready: status.ready,
-    indexing: status.indexing,
-    fileCount: status.fileCount,
-    symbolCount: status.symbolCount,
-    ...(status.chunkCount !== undefined ? { chunkCount: status.chunkCount } : {}),
-    ...(status.edgeCount !== undefined ? { edgeCount: status.edgeCount } : {}),
-    ...(status.vectorCount !== undefined ? { vectorCount: status.vectorCount } : {}),
-    ...(status.vectorEnabled !== undefined ? { vectorEnabled: status.vectorEnabled } : {}),
-    ...(status.rerankEnabled !== undefined ? { rerankEnabled: status.rerankEnabled } : {}),
-    ...(status.fileSummaryCount !== undefined ? { fileSummaryCount: status.fileSummaryCount } : {}),
-    ...(status.fileVectorCount !== undefined ? { fileVectorCount: status.fileVectorCount } : {}),
-    ...(status.cochangeEdgeCount !== undefined
-      ? { cochangeEdgeCount: status.cochangeEdgeCount }
-      : {}),
-    watching,
-    ...(status.backend !== undefined ? { backend: status.backend } : {}),
-    lastIndexedAt: status.lastIndexedAt,
-    lineageCommits: status.lineageCommits,
-    lineageIndexing: status.lineageIndexing,
-  };
-}
-
 /**
  * Context Engine 的 Host 侧服务（V2）。
  *
@@ -169,6 +161,41 @@ export function createContextService(options: CreateContextServiceOptions = {}):
   let activeContextualSummariesEnabled = options.contextualSummariesEnabled ?? true;
   let disposed = false;
   let usageClock = 0;
+  /**
+   * 索引根目录是服务内唯一可变状态（v3 `migrateIndexRoot`）：新建引擎一律读它，
+   * 迁移成功后在这里切换；迁移失败时保持原值，旧索引继续可用。
+   */
+  let indexRootDir = resolveSharedContextIndexRootDir({
+    dataBaseDir: getDataBaseDir(),
+    env: process.env,
+  });
+  /** 摘要/占用/根目录统计等磁盘读面；根目录用取值函数，迁移后自动指向新根。 */
+  const storage: IndexStorage = createIndexStorage(() => indexRootDir);
+
+  /**
+   * 给状态快照附加「索引是否启用」（v3 M4 的唯一开关事实）。
+   *
+   * 读的是索引根下的 `index-settings.json` 小文件，**不打开 SQLite**：这条路径要服务
+   * 管理页 20 行 × 每 3 秒的轮询，任何一次建库/开库都会让「只是看看状态」变成重操作。
+   * 默认 false：没有条目、文件损坏、版本不认识都按未启用处理。
+   */
+  const markSnapshotEnabled = (
+    snapshot: ContextStatusSnapshot,
+    enabled: boolean = isIndexEnabled(indexRootDir, snapshot.workspacePath),
+  ): ContextStatusSnapshot => ({ ...snapshot, indexEnabled: enabled });
+
+  /** 摘要只是列表加速器：写失败降级为 debug（丢了下一页会回落 idle），不影响索引本身。 */
+  const persistSummarySnapshot = (workspacePath: string, snapshot: ContextStatusSnapshot): void => {
+    void storage
+      .readIndexBytes(workspacePath)
+      .then((bytes) => storage.writeSummary(workspacePath, snapshot, bytes))
+      .catch((error: unknown) => {
+        log.debug(undefined, "写入工作区索引摘要失败", {
+          workspacePath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+  };
 
   const stopWatchState = (entry: EngineEntry): void => {
     const ws = entry.watchState;
@@ -226,13 +253,16 @@ export function createContextService(options: CreateContextServiceOptions = {}):
   const emitStatus = (workspacePath: string, entry: EngineEntry): void => {
     if (disposed) return;
     try {
-      emitter.fire(
+      const snapshot = markSnapshotEnabled(
         toSnapshot(
           workspacePath,
           entry.engine.getStatus(workspacePath),
           Boolean(entry.watchState?.watcherId),
         ),
       );
+      // refresh / 增量索引 / 查询结束都会走到这里：顺手刷新摘要，全局管理页才有新鲜计数。
+      persistSummarySnapshot(workspacePath, snapshot);
+      emitter.fire(snapshot);
     } catch (error) {
       log.warn(undefined, "发布索引状态失败", error);
     }
@@ -328,13 +358,18 @@ export function createContextService(options: CreateContextServiceOptions = {}):
       existing.lastUsed = ++usageClock;
       return existing;
     }
-    const cacheDir = resolveSharedContextIndexRootDir({
-      dataBaseDir: getDataBaseDir(),
-      env: process.env,
-    });
+    // 默认关闭（v3 M4）：未启用时拒绝创建引擎。创建引擎会打开 SQLite，而查询路径
+    // （query/traceReferences 等）在内核里会顺带 kick 后台索引——那就绕过了「只有
+    // 显式启用才建库」。enableIndex 先写开关再调用这里，所以不会被自己挡住。
+    if (!isIndexEnabled(indexRootDir, key)) {
+      throw new Error(
+        "workspace index is disabled; enable it in Settings → Context Engine before using index-backed queries",
+      );
+    }
     const entry: EngineEntry = {
       engine: createEngine({
-        cacheDir,
+        // 读服务内可变根目录：迁移成功后新建的引擎必须落到新根。
+        cacheDir: indexRootDir,
         logger,
         embeddingProvider: activeEmbeddingProvider,
         rerankProvider: activeRerankProvider,
@@ -403,17 +438,128 @@ export function createContextService(options: CreateContextServiceOptions = {}):
   };
 
   const status = async (workspacePath: string): Promise<ContextStatusSnapshot> => {
+    // 默认关闭（v3 M4）：未启用时连引擎都不创建，只读磁盘摘要/零值。
+    // 「打开项目/查询状态/轮询胶囊」因此不可能把索引建起来；建库唯一入口是 enableIndex。
+    if (!isIndexEnabled(indexRootDir, workspacePath)) {
+      return readWorkspaceSnapshot(workspacePath, false);
+    }
     return runWithEngine(workspacePath, async (engine, entry) => {
-      const current = engine.getStatus(workspacePath);
-      // getStatus 本身不触发全量扫盘；首次读取若未就绪则触发全量，否则由引擎内部续传挂起向量任务。
-      if (!current.ready && !current.indexing) {
-        startIndexing(workspacePath, entry);
-      }
-      return toSnapshot(
-        workspacePath,
-        engine.getStatus(workspacePath),
-        Boolean(entry.watchState?.watcherId),
+      // v3：读状态绝不启动索引。
+      //
+      // 旧实现这里会 `startIndexing`，导致「打开设置页/挂载 TUI」就把整个工作区扫一遍；
+      // 建库只允许由首次查询（内核 M2 的 kickIndexing）或显式 refresh 触发。
+      const snapshot = markSnapshotEnabled(
+        toSnapshot(
+          workspacePath,
+          engine.getStatus(workspacePath),
+          Boolean(entry.watchState?.watcherId),
+        ),
       );
+      // 读状态不发布事件，但摘要要跟上：否则管理页会一直读到上一次 push 的旧计数。
+      persistSummarySnapshot(workspacePath, snapshot);
+      return snapshot;
+    });
+  };
+
+  /**
+   * v3 只读单工作区状态（`listIndexStatuses` / 生命周期动作的公共读面）。
+   *
+   * 关键约束：**默认绝不创建引擎、绝不打开 SQLite**。已驻留引擎直接读；未驻留读摘要；
+   * 摘要缺失（哪怕磁盘上有库）返回 idle 零值——判断「有没有建过库」不是这里的职责，
+   * 列表页只负责如实展示「当前可读到的信息」。
+   */
+  const readWorkspaceSnapshot = async (
+    workspacePath: string,
+    startIndexingIfIdle: boolean,
+  ): Promise<ContextStatusSnapshot> => {
+    const key = resolve(workspacePath);
+    // 未启用时禁止「未就绪就建库」这条分支：它只能被 enableIndex 显式打开，
+    // 否则一个遗留的 startIndexing 调用就能绕过默认关闭。
+    const indexEnabled = isIndexEnabled(indexRootDir, key);
+    const allowStart = startIndexingIfIdle && indexEnabled;
+    const entry = engines.get(key);
+    if (entry) {
+      entry.lastUsed = ++usageClock;
+      const snapshot = markSnapshotEnabled(
+        toSnapshot(
+          workspacePath,
+          entry.engine.getStatus(key),
+          Boolean(entry.watchState?.watcherId),
+        ),
+        indexEnabled,
+      );
+      // 驻留引擎的占用现算（最多 8 个）；未驻留走摘要里的缓存值，避免列表打开 DB。
+      const indexBytes = await storage.readIndexBytes(workspacePath);
+      return indexBytes > 0 ? { ...snapshot, indexBytes } : snapshot;
+    }
+    if (allowStart) {
+      // 显式 opt-in：只有调用方明确要求「未就绪就建库」时才走这条路径。
+      // 注意不能复用 `status()`——v3 已把读状态改成零副作用，这里必须显式 startIndexing，
+      // 否则该选项会变成静默 no-op（名字说会建、实际不建）。
+      const startedEntry = getEngineEntry(workspacePath);
+      startIndexing(workspacePath, startedEntry);
+      const snapshot = markSnapshotEnabled(
+        toSnapshot(
+          workspacePath,
+          startedEntry.engine.getStatus(workspacePath),
+          Boolean(startedEntry.watchState?.watcherId),
+        ),
+        indexEnabled,
+      );
+      persistSummarySnapshot(workspacePath, snapshot);
+      return snapshot;
+    }
+    const summary = await storage.readSummary(workspacePath);
+    if (summary) {
+      const snapshot = summary.snapshot;
+      const indexBytes = summary.indexBytes ?? (await storage.readIndexBytes(workspacePath));
+      return markSnapshotEnabled(
+        {
+          ...snapshot,
+          watching: false,
+          indexState: resolveIndexState(snapshot),
+          ...(indexBytes > 0 ? { indexBytes } : {}),
+        },
+        indexEnabled,
+      );
+    }
+    return markSnapshotEnabled(idleSnapshot(workspacePath), indexEnabled);
+  };
+
+  /** 生命周期动作统一下发：引擎缺席或未实现时返回当前只读快照（语义等价于「没变」）。 */
+  const runLifecycleAction = async (
+    workspacePath: string,
+    action: LifecycleAction,
+  ): Promise<ContextStatusSnapshot> => {
+    const key = resolve(workspacePath);
+    const entry = engines.get(key);
+    const method = entry
+      ? (entry.engine as ContextEngine & Partial<ContextIndexLifecycle>)[action]
+      : undefined;
+    if (!entry || typeof method !== "function") {
+      return readWorkspaceSnapshot(workspacePath, false);
+    }
+    entry.lastUsed = ++usageClock;
+    try {
+      await method.call(entry.engine, workspacePath);
+    } catch (error) {
+      log.warn(undefined, `工作区索引生命周期动作失败: ${action}`, {
+        workspacePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return readWorkspaceSnapshot(workspacePath, false);
+    }
+    return runWithEngine(workspacePath, async (engine, currentEntry) => {
+      const snapshot = markSnapshotEnabled(
+        toSnapshot(
+          workspacePath,
+          engine.getStatus(workspacePath),
+          Boolean(currentEntry.watchState?.watcherId),
+        ),
+      );
+      persistSummarySnapshot(workspacePath, snapshot);
+      emitter.fire(snapshot);
+      return snapshot;
     });
   };
 
@@ -423,16 +569,221 @@ export function createContextService(options: CreateContextServiceOptions = {}):
     getStatus: status,
 
     async refresh(workspacePath: string): Promise<ContextStatusSnapshot> {
+      // 默认关闭（v3 M4）：显式 refresh 也不能建库，唯一入口是 enableIndex。
+      // 否则管理页/旧调用方残留的一次 refresh 就能把「默认关闭」变成摆设。
+      if (!isIndexEnabled(indexRootDir, workspacePath)) {
+        return readWorkspaceSnapshot(workspacePath, false);
+      }
       return runWithEngine(workspacePath, async (engine, entry) => {
         await engine.refresh(workspacePath);
-        const snapshot = toSnapshot(
-          workspacePath,
-          engine.getStatus(workspacePath),
-          Boolean(entry.watchState?.watcherId),
+        const snapshot = markSnapshotEnabled(
+          toSnapshot(
+            workspacePath,
+            engine.getStatus(workspacePath),
+            Boolean(entry.watchState?.watcherId),
+          ),
         );
         emitStatus(workspacePath, entry);
         return snapshot;
       });
+    },
+
+    /**
+     * v3 M4：显式启用某工作区索引。
+     *
+     * 顺序固定为「先落开关 → 再创建引擎 → 启动构建」：
+     * 开关是跨进程唯一事实，先写它才能保证 CLI 下次工具调用立刻放行；
+     * 构建走 `startIndexing`（内核 `refresh` 的 fire-and-forget 封装），
+     * 管理页立刻能拿到 building 状态，不会因为等整库建完而卡住 UI。
+     */
+    async enableIndex(workspacePath: string): Promise<ContextStatusSnapshot> {
+      const key = resolve(workspacePath);
+      await setIndexEnabled(indexRootDir, key, true);
+      const entry = getEngineEntry(key);
+      startIndexing(key, entry);
+      const snapshot = markSnapshotEnabled(
+        toSnapshot(key, entry.engine.getStatus(key), Boolean(entry.watchState?.watcherId)),
+        true,
+      );
+      persistSummarySnapshot(key, snapshot);
+      emitter.fire(snapshot);
+      return snapshot;
+    },
+
+    /**
+     * v3 M4：关闭某工作区索引。
+     *
+     * 「关闭」不是「删除」：取消在跑构建、停止文件监听、释放内存里的引擎，
+     * 但 `context-v2.sqlite` 与摘要原样保留——重新启用后继续增量，不用重扫全仓。
+     */
+    async disableIndex(workspacePath: string): Promise<ContextStatusSnapshot> {
+      const key = resolve(workspacePath);
+      await setIndexEnabled(indexRootDir, key, false);
+      const entry = engines.get(key);
+      if (entry) {
+        const cancel = (entry.engine as ContextEngine & Partial<ContextIndexLifecycle>).cancel;
+        if (typeof cancel === "function") {
+          try {
+            // 生命周期接口是同步的（`cancel(): void`），这里只负责吞掉异常：
+            // 取消失败不影响关闭，开关已经落盘，后续也不会再自动开跑。
+            cancel.call(entry.engine, key);
+          } catch {
+            // 引擎已释放 / 旧实现异常都不阻断关闭流程。
+          }
+        }
+        stopWatchState(entry);
+        if (entry.active === 0) {
+          engines.delete(key);
+          await entry.engine.dispose().catch((error: unknown) => {
+            log.warn(undefined, "释放 Context Engine 失败", error);
+          });
+        }
+        // active !== 0：在途查询仍持有引擎，绝不中途释放；它不会再被新调用复用
+        // （getEngineEntry 已被开关挡住），等 enable 时复用或进程退出时统一释放。
+      }
+      const snapshot = await readWorkspaceSnapshot(key, false);
+      emitter.fire(snapshot);
+      return snapshot;
+    },
+
+    /**
+     * v3：只读批量状态。默认 `startIndexing: false`，保证全局管理页「打开即建库」不可能发生。
+     */
+    async listIndexStatuses(
+      workspacePaths: readonly string[],
+      listOptions: { startIndexing?: boolean } = {},
+    ): Promise<ContextStatusSnapshot[]> {
+      const seen = new Set<string>();
+      const unique: string[] = [];
+      for (const raw of workspacePaths) {
+        const trimmed = raw?.trim();
+        if (!trimmed) continue;
+        const key = resolve(trimmed);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        unique.push(trimmed);
+      }
+      const snapshots: ContextStatusSnapshot[] = [];
+      for (const workspacePath of unique) {
+        snapshots.push(
+          await readWorkspaceSnapshot(workspacePath, listOptions.startIndexing === true),
+        );
+      }
+      return snapshots;
+    },
+
+    async deleteIndex(workspacePath: string): Promise<void> {
+      const key = resolve(workspacePath);
+      const entry = engines.get(key);
+      if (entry) {
+        // 先摘掉 Map 再释放：释放期间到达的状态推送不应再引用这个工作区。
+        engines.delete(key);
+        stopWatchState(entry);
+        await entry.engine.dispose().catch((error: unknown) => {
+          log.warn(undefined, "释放 Context Engine 失败", error);
+        });
+      }
+      // 幂等：目录不存在 / 已被删掉都视为成功。
+      await storage.deleteWorkspaceDir(key).catch((error: unknown) => {
+        log.warn(undefined, "删除工作区索引失败", {
+          workspacePath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      // 库没了就必须摘掉开关条目，否则管理页会显示「已启用但 0 文件」的自相矛盾状态。
+      await forgetIndexEntry(indexRootDir, key).catch((error: unknown) => {
+        log.warn(undefined, "删除工作区索引开关失败", {
+          workspacePath,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+      // 广播 idle 快照，管理页与胶囊无需再猜「删掉了但界面还在显示旧计数」。
+      emitter.fire(markSnapshotEnabled(idleSnapshot(workspacePath), false));
+    },
+
+    pauseIndexing(workspacePath: string): Promise<ContextStatusSnapshot> {
+      return runLifecycleAction(workspacePath, "pause");
+    },
+
+    resumeIndexing(workspacePath: string): Promise<ContextStatusSnapshot> {
+      return runLifecycleAction(workspacePath, "resume");
+    },
+
+    cancelIndexing(workspacePath: string): Promise<ContextStatusSnapshot> {
+      return runLifecycleAction(workspacePath, "cancel");
+    },
+
+    async exportDiagnostics(workspacePath: string): Promise<string> {
+      const snapshot = await readWorkspaceSnapshot(workspacePath, false);
+      const dir = storage.cacheDirOf(workspacePath);
+      const [rootInfo, indexBytes, schemaVersion] = await Promise.all([
+        storage.readRootInfo(),
+        storage.readIndexBytes(workspacePath),
+        storage.readSchemaVersion(join(dir, CONTEXT_DB_FILE)),
+      ]);
+      const payload = {
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        workspacePath,
+        indexRoot: indexRootDir,
+        workspaceCacheDir: dir,
+        schemaVersion,
+        root: rootInfo,
+        indexBytes,
+        indexState: resolveIndexState(snapshot),
+        // 语言矩阵与通道就绪度决定「没找到」是否可信，诊断必须原样带出。
+        languages: snapshot.languages ?? [],
+        readyChannels: resolveReadyChannels(snapshot),
+        lastError: snapshot.lastError ?? null,
+        snapshot,
+      };
+      return JSON.stringify(payload, null, 2);
+    },
+
+    getIndexRootInfo(): Promise<ContextIndexRootInfo> {
+      return storage.readRootInfo();
+    },
+
+    /**
+     * v3：迁移索引根。
+     *
+     * 顺序固定为「复制 → 校验 → 切换」：任何一步失败都保留旧根（旧索引仍可查询），
+     * 也绝不删除旧副本——磁盘占用不是约束，丢索引才是。
+     */
+    async migrateIndexRoot(newRoot: string): Promise<ContextIndexRootInfo> {
+      const targetRoot = resolve(newRoot.trim());
+      if (!targetRoot || targetRoot === indexRootDir) return storage.readRootInfo();
+      const sourceRoot = indexRootDir;
+      try {
+        const workspaces = await storage.listWorkspaceDirs();
+        for (const sourceDir of workspaces) {
+          const targetDir = join(targetRoot, sourceDir.slice(sourceRoot.length + 1));
+          await storage.copyWorkspaceDir(sourceDir, targetDir);
+          if (!(await storage.verifyCopiedWorkspaceDir(sourceDir, targetDir))) {
+            log.warn(undefined, "索引根迁移校验失败，保留旧根", { sourceDir, targetDir });
+            return storage.readRootInfo();
+          }
+        }
+        // 开关文件与库同根：不搬走的话迁移后所有工作区突然变「未启用」，用户会以为索引丢了。
+        await copyIndexSettings(sourceRoot, targetRoot);
+        // 校验通过才切换：驻留引擎仍指向旧库，空闲的先释放，忙的留给 LRU 收敛，
+        // 避免旧根目录被继续写入后与新根出现双份事实。
+        for (const [key, entry] of engines.entries()) {
+          if (entry.active !== 0) continue;
+          engines.delete(key);
+          disposeEngineEntry(entry);
+        }
+        indexRootDir = targetRoot;
+        storage.clearSummaryCache();
+        return storage.readRootInfo();
+      } catch (error) {
+        log.warn(undefined, "迁移索引根失败，保留旧根", {
+          targetRoot,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        // 迁移失败必须显式报告旧根（storage 已指向旧根），调用方据此保持原状。
+        return storage.readRootInfo();
+      }
     },
 
     async query(input: ContextQueryInput): Promise<ContextQueryResult> {
@@ -483,6 +834,8 @@ export function createContextService(options: CreateContextServiceOptions = {}):
       workspacePath: string,
       changedRelativePaths: readonly string[],
     ): Promise<void> {
+      // 未启用时文件写入不做增量重索：这是后台维护动作，不是用户要求建库。
+      if (!isIndexEnabled(indexRootDir, workspacePath)) return;
       return runWithEngine(workspacePath, async (engine, entry) => {
         await engine.applyFileChanges(workspacePath, changedRelativePaths);
         emitStatus(workspacePath, entry);

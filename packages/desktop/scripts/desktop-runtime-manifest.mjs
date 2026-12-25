@@ -38,8 +38,9 @@ export const DESKTOP_NODE_RUNTIME_EXTERNALS = [
 
 /**
  * Context Engine grammar WASM filenames (synchronized with `packages/context-engine/src/languages.ts`).
- * `@vscode/tree-sitter-wasm` ships many unused languages (C++, C#, Ruby, PHP, etc.);
- * only these 6 grammars are packaged into desktop `app.asar` and `bundled-agents/glm`.
+ * `@vscode/tree-sitter-wasm` ships many unused languages; only the grammars the
+ * Context Engine registry actually references are packaged into desktop `app.asar`
+ * and `bundled-agents/glm`.
  */
 export const CONTEXT_ENGINE_GRAMMAR_WASM_FILES = [
   "tree-sitter-typescript.wasm",
@@ -48,7 +49,31 @@ export const CONTEXT_ENGINE_GRAMMAR_WASM_FILES = [
   "tree-sitter-python.wasm",
   "tree-sitter-go.wasm",
   "tree-sitter-rust.wasm",
+  "tree-sitter-java.wasm",
+  "tree-sitter-c-sharp.wasm",
+  "tree-sitter-cpp.wasm",
+  "tree-sitter-php.wasm",
+  "tree-sitter-ruby.wasm",
+  "tree-sitter-bash.wasm",
 ];
+
+/**
+ * Vendored grammars that are NOT in `@vscode/tree-sitter-wasm` (v3 M3).
+ * Source of truth: `packages/context-engine/wasm/` (from `tree-sitter-wasms@0.1.13`,
+ * Unlicense). They are staged as a synthetic `@zcode/context-engine-wasm` package next
+ * to `@vscode/tree-sitter-wasm`; the runtime resolver looks there first and falls back
+ * to the package-relative directory in dev.
+ */
+export const CONTEXT_ENGINE_VENDORED_WASM_FILES = [
+  "tree-sitter-dart.wasm",
+  "tree-sitter-kotlin.wasm",
+  "tree-sitter-swift.wasm",
+  "tree-sitter-scala.wasm",
+  "tree-sitter-lua.wasm",
+];
+
+/** Synthetic package name used to stage vendored grammars next to the vscode grammars. */
+export const CONTEXT_ENGINE_VENDORED_WASM_PACKAGE = "@zcode/context-engine-wasm";
 
 /**
  * Root runtime modules required inside `app.asar/node_modules` (excluding `electron`,
@@ -80,6 +105,7 @@ export const REQUIRED_ASAR_RUNTIME_MODULES = [
 export function createDesktopAsarUnpackPatterns(targetPlatformKey) {
   return [
     "**/node_modules/@vscode/tree-sitter-wasm/wasm/*.wasm",
+    "**/node_modules/@zcode/context-engine-wasm/*.wasm",
     "**/node_modules/web-tree-sitter/**/*.wasm",
     "**/node_modules/@napi-rs/keyring-*/**/*.node",
     `**/node_modules/node-pty/prebuilds/${targetPlatformKey}/**`,
@@ -344,6 +370,59 @@ export function stagePrunedRuntimePackage({
 }
 
 /**
+ * Locate `packages/context-engine/wasm` for the vendored grammars.
+ *
+ * Prefers the workspace package (pnpm symlink in CI, hoisted copy locally) and falls
+ * back to the repo-relative source directory so a fresh checkout without a rebuilt
+ * hoisted copy still stages the assets.
+ */
+function resolveVendoredContextEngineWasmDir(moduleLookupRoots) {
+  for (const lookupRoot of moduleLookupRoots) {
+    const candidates = [
+      resolve(lookupRoot, "node_modules", "@zcode/context-engine", "wasm"),
+      resolve(lookupRoot, "packages", "context-engine", "wasm"),
+    ];
+    for (const candidate of candidates) {
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * Stage vendored grammars as a synthetic package beside `@vscode/tree-sitter-wasm`.
+ *
+ * Runtime resolver candidate (see `treeSitter.ts::resolveVendoredGrammarWasm`) is
+ * `<node_modules-of-@vscode/tree-sitter-wasm>/@zcode/context-engine-wasm/<file>`,
+ * so staging into the same `node_modules` directory keeps dev/bundled/packaged layouts
+ * on one resolution rule.
+ */
+export function stageVendoredContextEngineWasm({ stagingNodeModulesDir, moduleLookupRoots }) {
+  const sourceDir = resolveVendoredContextEngineWasmDir(moduleLookupRoots);
+  if (!sourceDir) {
+    return { staged: false, filesCopied: 0 };
+  }
+  const targetDir = resolve(stagingNodeModulesDir, CONTEXT_ENGINE_VENDORED_WASM_PACKAGE);
+  rmSync(targetDir, { force: true, recursive: true });
+  mkdirSync(targetDir, { recursive: true });
+  writeFileSync(
+    resolve(targetDir, "package.json"),
+    `${JSON.stringify({ name: CONTEXT_ENGINE_VENDORED_WASM_PACKAGE, private: true }, null, 2)}\n`,
+    "utf8",
+  );
+  let filesCopied = 0;
+  for (const fileName of CONTEXT_ENGINE_VENDORED_WASM_FILES) {
+    const sourcePath = resolve(sourceDir, fileName);
+    if (!existsSync(sourcePath)) {
+      continue;
+    }
+    copyFileSync(sourcePath, resolve(targetDir, fileName));
+    filesCopied += 1;
+  }
+  return { staged: filesCopied > 0, filesCopied };
+}
+
+/**
  * Resolve and stage the minimal whitelist runtime closure into a staging `node_modules`
  * folder ready to be copied directly into `app.asar` by electron-builder in a single pass.
  */
@@ -375,6 +454,19 @@ export function stageDesktopRuntimeNodeModules({
       stripSourcemaps: true,
     });
     packages.push({ moduleName: entry.moduleName, filesCopied });
+  }
+
+  // vendored grammar（dart/kotlin/swift/scala/lua）作为合成包一起进 asar；
+  // 缺失时仅告警不抛错——对应语言会降级成文本索引，但不能阻断打包。
+  const vendored = stageVendoredContextEngineWasm({
+    stagingNodeModulesDir,
+    moduleLookupRoots,
+  });
+  if (vendored.staged) {
+    packages.push({
+      moduleName: CONTEXT_ENGINE_VENDORED_WASM_PACKAGE,
+      filesCopied: vendored.filesCopied,
+    });
   }
 
   return packages;

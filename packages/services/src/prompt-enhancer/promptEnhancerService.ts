@@ -11,11 +11,13 @@ import {
   PROMPT_ENHANCE_MAX_AGENTIC_HOPS,
   PROMPT_ENHANCE_REPO_MAP_TOKENS,
   PROMPT_ENHANCE_UNCOMMITTED_DIFF_MAX_CHARS,
+  buildEnhanceCitationRecoveryInstruction,
   buildEnhanceInitialUserMessage,
   chooseEnhanceStrategy,
   clampEnhanceText,
   collectEnhanceFocusFiles,
   collectUsedExternalSources,
+  createEnhanceDeltaCoalescer,
   extractEnhanceToolQueryPreview,
   formatEnhanceAnchor,
   formatEnhanceLineage,
@@ -104,6 +106,10 @@ export interface PromptEnhancerService extends IPromptEnhancerService {
 interface ActiveEnhancement {
   controller: AbortController;
   settled: boolean;
+  /** 流式增量合并器：done 前必须 flush，否则最后一帧字符会丢在缓冲区里。 */
+  flushDeltas?: () => void;
+  /** 取消/失败路径丢弃未发出的增量（此时 UI 会恢复原稿，不该再收到残片）。 */
+  disposeDeltas?: () => void;
 }
 
 function normalizeModelResult(raw: string | PromptEnhancerModelResult): PromptEnhancerModelResult {
@@ -180,6 +186,7 @@ export function createPromptEnhancerService(
     if (state.settled) return;
     state.settled = true;
     active.delete(requestId);
+    state.disposeDeltas?.();
     emit({ requestId, type: "error", message });
   };
 
@@ -192,6 +199,8 @@ export function createPromptEnhancerService(
     if (state.settled) return;
     state.settled = true;
     active.delete(requestId);
+    // 先发出缓冲区的最后一帧，再发权威 done：允许 UI 靠 delta 累积的路径也不缺尾字符。
+    state.flushDeltas?.();
     emit({ requestId, type: "done", text, ...(metadata ? { metadata } : {}) });
   };
 
@@ -418,6 +427,12 @@ export function createPromptEnhancerService(
 
       const state: ActiveEnhancement = { controller: new AbortController(), settled: false };
       active.set(requestId, state);
+      // 逐 token 跨进程 emit 会让 renderer 每秒重渲染数百次；这里按 ~16ms 合并。
+      const deltas = createEnhanceDeltaCoalescer({
+        emit: (text) => emit({ requestId, type: "delta", text }),
+      });
+      state.flushDeltas = deltas.flush;
+      state.disposeDeltas = deltas.dispose;
       emit({ requestId, type: "started" });
 
       try {
@@ -443,7 +458,7 @@ export function createPromptEnhancerService(
           requestId,
           type: "progress",
           stage: "collecting_context",
-          message: "Collecting workspace anchors, git diff and lineage",
+          message: "Searching the workspace index for draft anchors",
         });
 
         const focusFiles = collectEnhanceFocusFiles(request);
@@ -532,28 +547,35 @@ export function createPromptEnhancerService(
         tracker.lineageCommits = lineageResult.indexedCommits;
         const anchors = anchorResult.items.slice(0, PROMPT_ENHANCE_ANCHOR_LIMIT);
         recordEnhanceAnchorEvidence(tracker, anchors);
+        if (anchors.length === 0 || anchorResult.indexMiss === true) {
+          // 冷启动可见性：索引未就绪/扫描盘命中时，这里原本会长时间停在 collecting_context。
+          // 现在明确告诉用户"索引还没内容，改用逐跳工具探索"，并让策略路由强制走 agentic。
+          emit({
+            requestId,
+            type: "progress",
+            stage: "collecting_context",
+            message:
+              "Workspace index has no anchors yet (cold start or still building); switching to multi-hop tool exploration",
+          });
+        }
         const topLineageScore = lineageResult.items[0]?.score ?? 0;
         const lineage = lineageResult.items
           .slice(0, PROMPT_ENHANCE_LINEAGE_LIMIT)
           .filter((item) => item.score >= Math.max(1, topLineageScore * 0.3));
 
         const strategy = chooseEnhanceStrategy(request, anchors);
-        let repoMapText: string | undefined;
-        if (strategy === "agentic" && options.contextService.getRepoSymbolMap) {
+        // 决策：agentic 路径不再内联 RepoMap 正文与锚点 snippet。
+        // M5 要求初始消息只发清单（path + 符号 + 一行理由），正文交给 read_symbol_slice；
+        // fast 路径没有工具，必须保留内联 snippet，否则模型无据可依。
+        const anchorMode = strategy === "agentic" ? "manifest" : "inline";
+        if (strategy === "agentic") {
           emit({
             requestId,
             type: "progress",
             stage: "retrieving",
-            message: "Loading repository symbol map",
+            message:
+              "Sending anchor manifest; function bodies load on demand via read_symbol_slice",
           });
-          const repoMap = await options.contextService
-            .getRepoSymbolMap({
-              workspacePath: request.workspacePath,
-              ...(focusFiles ? { focusFiles } : {}),
-              budgetTokens: PROMPT_ENHANCE_REPO_MAP_TOKENS,
-            })
-            .catch(() => null);
-          repoMapText = repoMap?.text;
         }
         if (state.settled || state.controller.signal.aborted) return;
 
@@ -561,10 +583,10 @@ export function createPromptEnhancerService(
           request,
           anchors,
           lineage,
-          repoMapText,
           resolvedDiff,
           externalSourceNonce,
           externalSources,
+          anchorMode,
         });
 
         let finalText = "";
@@ -590,7 +612,7 @@ export function createPromptEnhancerService(
               onDelta: (delta) => {
                 if (state.settled || state.controller.signal.aborted || !delta) return;
                 streamedChars += delta.length;
-                emit({ requestId, type: "delta", text: delta });
+                deltas.push(delta);
               },
               signal: state.controller.signal,
             }),
@@ -608,6 +630,8 @@ export function createPromptEnhancerService(
             { role: "user", content: userSeed },
           ];
           const explorationHops = PROMPT_ENHANCE_MAX_AGENTIC_HOPS - 1;
+          // 守卫当循环控制器：只在合成前用一次补充检索核实被守卫判死的引用。
+          let citationRecoveryUsed = false;
           for (let hop = 1; hop <= explorationHops; hop += 1) {
             if (state.settled || state.controller.signal.aborted) return;
             hopsUsed = hop;
@@ -638,7 +662,35 @@ export function createPromptEnhancerService(
               MAX_TOOL_CALLS_PER_HOP,
             );
             if (toolCalls.length === 0) {
-              finalText = hopResult.text.trim();
+              const candidate = hopResult.text.trim();
+              // 模型宣布"写完了"时先探测一次守卫：若有引用会被剥掉，就把这些精确路径
+              // 交回模型多花一跳去核实（而不是留到终稿里静默改写用户看到的锚点）。
+              if (!citationRecoveryUsed && hop < explorationHops && candidate) {
+                const probe = guardEnhanceCitations({
+                  text: candidate,
+                  tracker,
+                  request,
+                  externalSourceNonce,
+                });
+                if (probe.strippedCitationCount > 0 && probe.strippedCitations.length > 0) {
+                  citationRecoveryUsed = true;
+                  emit({
+                    requestId,
+                    type: "progress",
+                    stage: "agentic_hop",
+                    hop,
+                    maxHops: PROMPT_ENHANCE_MAX_AGENTIC_HOPS,
+                    message: `Verifying ${probe.strippedCitationCount} unconfirmed citation(s) before synthesis`,
+                  });
+                  messages.push({ role: "assistant", content: hopResult.text });
+                  messages.push({
+                    role: "user",
+                    content: buildEnhanceCitationRecoveryInstruction(probe.strippedCitations),
+                  });
+                  continue;
+                }
+              }
+              finalText = candidate;
               break;
             }
 
@@ -695,7 +747,7 @@ export function createPromptEnhancerService(
                 onDelta: (delta) => {
                   if (state.settled || state.controller.signal.aborted || !delta) return;
                   streamedChars += delta.length;
-                  emit({ requestId, type: "delta", text: delta });
+                  deltas.push(delta);
                 },
                 signal: state.controller.signal,
               }),
@@ -764,6 +816,7 @@ export function createPromptEnhancerService(
       state.settled = true;
       active.delete(requestId);
       state.controller.abort();
+      state.disposeDeltas?.();
       emit({ requestId, type: "error", message: "cancelled" });
     },
 
@@ -773,6 +826,7 @@ export function createPromptEnhancerService(
       for (const state of active.values()) {
         state.settled = true;
         state.controller.abort();
+        state.disposeDeltas?.();
       }
       active.clear();
       emitter.dispose();

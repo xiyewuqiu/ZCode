@@ -19,7 +19,12 @@ import {
   ZCODE_CONTEXT_INDEX_ROOT_ENV,
   resolveSharedContextIndexRootDir,
 } from "@zcode/shared/node";
-import { configureContextEngineRetrieval, disposeContextEngines, getContextEngine } from "../src/context-engine/index.js";
+import {
+  configureContextEngineRetrieval,
+  disposeContextEngines,
+  getContextEngine,
+  setContextIndexEnabledForWorkspace,
+} from "../src/context-engine/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -706,7 +711,10 @@ describe("Context Engine V2 core capabilities", () => {
     }
 
     // Verify configureContextEngineRetrieval updates both already-created and newly-created CLI engines
-    const existingCli = getContextEngine({ workspaceRoot: workspace, memoryRoot: cacheDir });
+    // 索引默认关闭（v3 M4）：CLI 引擎必须先显式启用，否则 getContextEngine 按设计拒绝创建。
+    const cliContext = { workspaceRoot: workspace, memoryRoot: cacheDir };
+    await setContextIndexEnabledForWorkspace(cliContext, true);
+    const existingCli = getContextEngine(cliContext);
     expect(existingCli.getStatus(workspace).vectorEnabled).toBe(false);
 
     configureContextEngineRetrieval({
@@ -723,7 +731,9 @@ describe("Context Engine V2 core capabilities", () => {
     expect(existingCli.getStatus(workspace).rerankEnabled).toBe(true);
 
     const workspace2 = await makeTempDir("ce-v2-fts-cli-2-");
-    const newCli = getContextEngine({ workspaceRoot: workspace2, memoryRoot: cacheDir });
+    const cliContext2 = { workspaceRoot: workspace2, memoryRoot: cacheDir };
+    await setContextIndexEnabledForWorkspace(cliContext2, true);
+    const newCli = getContextEngine(cliContext2);
     expect(newCli.getStatus(workspace2).vectorEnabled).toBe(true);
     expect(newCli.getStatus(workspace2).rerankEnabled).toBe(true);
 

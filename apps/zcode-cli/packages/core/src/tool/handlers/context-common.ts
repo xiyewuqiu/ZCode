@@ -31,6 +31,17 @@ export interface ResolvedWorkspaceFile {
   relativePath: string;
 }
 
+/**
+ * 索引未启用时的固定一行提示（v3 M4：默认关闭）。
+ *
+ * 刻意写成「跳过 + 去哪开 + 现在用什么」三段：模型不需要知道索引根/开关文件，
+ * 也不需要重试——重试只会再拿一次同样的错误。`fallbackTools` 由调用方给出，
+ * 保证提示里建议的工具确实是当前 turn 可用的那两个。
+ */
+export function contextIndexDisabledMessage(toolName: string, fallbackTools: string): string {
+  return `${toolName} skipped: the code index is OFF for this workspace. Enable it in Settings → Context Engine, or use ${fallbackTools} for this turn.`;
+}
+
 export function contextToolFailure(
   errorCode: number,
   code: string,

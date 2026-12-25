@@ -437,6 +437,34 @@ export const TID_SETTINGS_DATA_BASE_DIR_BROWSE = "settings-data-base-dir-browse"
 export const TID_SETTINGS_DATA_BASE_DIR_SAVE = "settings-data-base-dir-save";
 /** 常规设置中的数据存储路径复制/待重启/失败状态 */
 export const TID_SETTINGS_DATA_BASE_DIR_STATUS = "settings-data-base-dir-status";
+/** 全局索引管理页：工作区列表容器 */
+export const TID_SETTINGS_INDEX_LIST = "settings-index-list";
+/** 全局索引管理页：全局汇总条（含 data-workspace-count / data-building-count） */
+export const TID_SETTINGS_INDEX_SUMMARY = "settings-index-summary";
+/** 全局索引管理页：单个工作区行（带 data-workspace-path / data-index-state） */
+export const TID_SETTINGS_INDEX_ROW = "settings-index-row";
+/** 工作区行内「重建索引」按钮 */
+export const TID_SETTINGS_INDEX_ROW_REBUILD = "settings-index-row-rebuild";
+/** 工作区行内「暂停索引」按钮 */
+export const TID_SETTINGS_INDEX_ROW_PAUSE = "settings-index-row-pause";
+/** 工作区行内「继续索引」按钮 */
+export const TID_SETTINGS_INDEX_ROW_RESUME = "settings-index-row-resume";
+/** 工作区行内「取消构建」按钮 */
+export const TID_SETTINGS_INDEX_ROW_CANCEL = "settings-index-row-cancel";
+/** 工作区行内「导出诊断」按钮 */
+export const TID_SETTINGS_INDEX_ROW_EXPORT = "settings-index-row-export";
+/** 工作区行内「删除索引」按钮 */
+export const TID_SETTINGS_INDEX_ROW_DELETE = "settings-index-row-delete";
+/** 工作区行内「启用索引」按钮（默认关闭时的唯一主动作） */
+export const TID_SETTINGS_INDEX_ROW_ENABLE = "settings-index-row-enable";
+/** 工作区行内「关闭索引」按钮（保留磁盘索引库） */
+export const TID_SETTINGS_INDEX_ROW_DISABLE = "settings-index-row-disable";
+/** 删除索引二次确认对话框 */
+export const TID_SETTINGS_INDEX_DELETE_DIALOG = "settings-index-delete-dialog";
+/** 删除索引确认词输入框 */
+export const TID_SETTINGS_INDEX_DELETE_WORD = "settings-index-delete-word";
+/** 删除索引最终确认按钮 */
+export const TID_SETTINGS_INDEX_DELETE_CONFIRM = "settings-index-delete-confirm";
 /** 资源管理器顶部 tab（suffix=cpu|memory|storage） */
 export const TID_RESOURCE_MANAGER_TAB = "resource-manager-tab";
 /** 资源管理器「存储」tab：分区容器 */

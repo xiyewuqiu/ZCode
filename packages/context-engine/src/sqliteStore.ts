@@ -5,9 +5,10 @@ import type {
   ContextChunk,
   ContextEdge,
   ContextEngineLogger,
-  ContextLanguage,
   ContextSymbol,
 } from "./contract.js";
+import type { ContextLanguage } from "./languages.js";
+import type { QuantizedVectorRecord } from "./quantizedVectors.js";
 import { buildChunkFtsSearchText } from "./tokenizer.js";
 
 /**
@@ -289,6 +290,18 @@ export class ContextSqliteStore {
    * 他进程写会 bump），探测成本 0.006–0.012ms，正好用来做跨进程失效。
    */
   private statsDataVersion = 0;
+  /**
+   * 向量表常驻缓存（按表 + 模型键）。
+   *
+   * 为什么必须缓存：语义检索每轮都会 `SELECT ... FROM vectors WHERE model_key = ?`，
+   * 真实库 9 万条 1024 维向量约 128MB；每轮对话重新读一遍是纯同步 IO，
+   * 直接把 Host 主线程按住几十到上百毫秒。向量只在建库/增量时变化，
+   * 用 `data_version`（跨进程）+ 事务提交（本进程）双条件失效即可。
+   */
+  private vectorCache = new Map<
+    string,
+    { dataVersion: number; records: QuantizedVectorRecord[] }
+  >();
   private constructor(dbPath: string, db: DatabaseSync) {
     this.dbPath = dbPath;
     this.db = db;
@@ -308,6 +321,10 @@ export class ContextSqliteStore {
         deleteFile: ReturnType<DatabaseSync["prepare"]>;
         insertEdge: ReturnType<DatabaseSync["prepare"]>;
         deleteEdgesBySource: ReturnType<DatabaseSync["prepare"]>;
+        selectEdgeTargetSymbols: ReturnType<DatabaseSync["prepare"]>;
+        updateEdgeTargetBySymbol: ReturnType<DatabaseSync["prepare"]>;
+        clearEdgeTargetBySymbol: ReturnType<DatabaseSync["prepare"]>;
+        fillNullEdgeTargetBySymbol: ReturnType<DatabaseSync["prepare"]>;
       }
     | undefined;
 
@@ -346,6 +363,18 @@ export class ContextSqliteStore {
          VALUES(?, ?, ?, ?, ?, ?)`,
       ),
       deleteEdgesBySource: this.db.prepare("DELETE FROM edges WHERE source_file = ?"),
+      selectEdgeTargetSymbols: this.db.prepare(
+        "SELECT DISTINCT target_symbol FROM edges WHERE target_file = ?",
+      ),
+      updateEdgeTargetBySymbol: this.db.prepare(
+        "UPDATE edges SET target_file = ? WHERE target_file = ? AND target_symbol = ?",
+      ),
+      clearEdgeTargetBySymbol: this.db.prepare(
+        "UPDATE edges SET target_file = NULL WHERE target_file = ? AND target_symbol = ?",
+      ),
+      fillNullEdgeTargetBySymbol: this.db.prepare(
+        "UPDATE edges SET target_file = ? WHERE target_file IS NULL AND target_symbol = ?",
+      ),
     };
     return this.cachedStmts;
   }
@@ -440,6 +469,55 @@ export class ContextSqliteStore {
     return typeof row?.data_version === "number" ? row.data_version : 0;
   }
 
+  /** 语义检索用：切片向量，按 (表, 模型键) 常驻缓存，`data_version` 变化即失效。 */
+  getVectorsForModel(modelKey: string): QuantizedVectorRecord[] {
+    return this.readVectorsCached("vectors", "chunk_id", modelKey);
+  }
+
+  /** 语义检索用：文件摘要向量；与切片向量同一套缓存/失效规则。 */
+  getFileVectorsForModel(modelKey: string): QuantizedVectorRecord[] {
+    return this.readVectorsCached("file_vectors", "file_path", modelKey);
+  }
+
+  private readVectorsCached(
+    table: "vectors" | "file_vectors",
+    keyColumn: "chunk_id" | "file_path",
+    modelKey: string,
+  ): QuantizedVectorRecord[] {
+    if (this.closed) return [];
+    const cacheKey = `${table}:${modelKey}`;
+    const dataVersion = this.getDataVersion();
+    const cached = this.vectorCache.get(cacheKey);
+    if (cached && cached.dataVersion === dataVersion) {
+      return cached.records;
+    }
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT ${keyColumn} AS id, dims, scale, bin_sig, int8_vec FROM ${table} WHERE model_key = ?`,
+        )
+        .all(modelKey) as Array<{
+        id: string;
+        dims: number;
+        scale: number;
+        bin_sig: Uint8Array;
+        int8_vec: Uint8Array;
+      }>;
+      const records = rows.map((row) => ({
+        chunkId: row.id,
+        dims: row.dims,
+        scale: row.scale,
+        binary: row.bin_sig instanceof Uint8Array ? row.bin_sig : new Uint8Array(row.bin_sig),
+        int8: row.int8_vec instanceof Uint8Array ? row.int8_vec : new Uint8Array(row.int8_vec),
+      }));
+      this.vectorCache.set(cacheKey, { dataVersion, records });
+      return records;
+    } catch {
+      // 旧库/只读目录等异常：返回空，让上层退回词法+图，不阻断查询。
+      return [];
+    }
+  }
+
   /** 读 data_version（跨进程写入探测）。失败时返回上一次值，让缓存保守地继续失效。 */
   private readDataVersion(): number {
     try {
@@ -472,8 +550,9 @@ export class ContextSqliteStore {
     try {
       const out = fn();
       this.db.exec("COMMIT;");
-      // 事务提交后计数可能已变，下一次 getStats 必须重算。
+      // 事务提交后计数与向量表都可能已变：下一次 getStats / 语义检索必须重算。
       this.statsCache = null;
+      this.vectorCache.clear();
       return out;
     } catch (error) {
       try {
@@ -650,6 +729,42 @@ export class ContextSqliteStore {
       }
     }
     // 事务外写入：计数缓存必须显式失效，否则 edgeCount 会停在旧值。
+    this.statsCache = null;
+  }
+
+  /** 某文件当前所有 edge 的 target_symbol 去重集合（用于删除/重命名后反查重绑）。 */
+  listEdgeTargetSymbolsForFile(filePath: string): string[] {
+    const rows = this.stmts().selectEdgeTargetSymbols.all(filePath) as Array<{
+      target_symbol: string;
+    }>;
+    return rows.map((row) => row.target_symbol);
+  }
+
+  /**
+   * 按 `target_symbol` 重绑某个目标文件上的 edge.target_file。
+   *
+   * `mapping` 的值是新的 target_file；`null` 表示该符号已无唯一导出者，必须置空，
+   * 避免留下指向已删除文件的悬空边（`edges.target_file` 没有外键约束）。
+   */
+  reconcileEdgeTargetsInTransaction(
+    filePath: string,
+    mapping: ReadonlyMap<string, string | null>,
+  ): void {
+    const {
+      updateEdgeTargetBySymbol,
+      clearEdgeTargetBySymbol,
+      fillNullEdgeTargetBySymbol,
+    } = this.stmts();
+    for (const [targetSymbol, nextTarget] of mapping) {
+      if (nextTarget === null) {
+        clearEdgeTargetBySymbol.run(filePath, targetSymbol);
+      } else if (nextTarget === filePath) {
+        // 新绑定：只填悬空边，不动已经指向别处的边。
+        fillNullEdgeTargetBySymbol.run(nextTarget, targetSymbol);
+      } else {
+        updateEdgeTargetBySymbol.run(nextTarget, filePath, targetSymbol);
+      }
+    }
     this.statsCache = null;
   }
 
@@ -858,6 +973,7 @@ export class ContextSqliteStore {
     if (this.closed) return;
     this.closed = true;
     this.cachedStmts = undefined;
+    this.vectorCache.clear();
     try {
       this.db.close();
     } catch {

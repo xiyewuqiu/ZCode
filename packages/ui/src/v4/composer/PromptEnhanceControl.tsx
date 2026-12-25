@@ -1,11 +1,17 @@
 /**
- * Composer 提示词增强入口、多跳流式进度及引用证据/对比还原胶囊（V2）。
+ * Composer 提示词增强入口、多跳进度时间线、流式预览浮层及引用证据/对比还原胶囊（V3）。
+ *
+ * V3 与 V2 的差别（M6）：流式期间不再每 token 重写编辑器，进度也不再是"一个会变的标签"。
+ * - 入口胶囊只显示阶段摘要，点击展开完整时间线（hop / 工具名 / 查询 / 阶段）；
+ * - 流式正文只在只读预览浮层里滚动显示，编辑器在 `done` 之前逐字不变；
+ * - 增强结果胶囊补上此前算了却没人看的元数据（符号、被剥离引用、外部检索、历史提交）。
  */
 import { useEffect, useState, type RefObject } from "react";
 import {
   CheckIcon,
   CircleAlertIcon,
   GitCompareArrowsIcon,
+  ListTreeIcon,
   SparklesIcon,
   SquareIcon,
   Undo2Icon,
@@ -22,6 +28,7 @@ import { isAppleKeyboardPlatform } from "@/lib/keyboardShortcuts.js";
 import type {
   PromptEnhanceController,
   PromptEnhanceProgressState,
+  PromptEnhanceTimelineEntry,
 } from "@/v4/composer/usePromptEnhance.js";
 
 const SERVICE_UNAVAILABLE_ERROR = "prompt_enhance_service_unavailable";
@@ -66,6 +73,43 @@ function formatProgressLabel(
   }
 }
 
+/** 时间线一行：阶段/跳 + 工具名，查询预览另起一行等宽字体。 */
+function PromptEnhanceTimelineList({
+  entries,
+  fallback,
+}: {
+  entries: readonly PromptEnhanceTimelineEntry[];
+  fallback: string;
+}) {
+  const { intl } = useZCodeIntl();
+  return (
+    <ol
+      className="max-h-56 space-y-1 overflow-y-auto pr-1"
+      data-testid="prompt-enhance-timeline-list"
+    >
+      {entries.map((entry) => (
+        <li key={entry.id} className="flex items-start gap-1.5 text-ui-xs">
+          <span
+            aria-hidden
+            className="mt-1 size-1.5 shrink-0 rounded-full bg-foreground-subtle/60"
+          />
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-foreground">
+              {formatProgressLabel(entry, fallback, intl)}
+              {entry.toolName ? (
+                <span className="ml-1 font-mono text-foreground-subtle">{entry.toolName}</span>
+              ) : null}
+            </div>
+            {entry.query ? (
+              <div className="truncate font-mono text-foreground-subtle">{entry.query}</div>
+            ) : null}
+          </div>
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 export function PromptEnhanceControl({
   controller,
   composerRootRef,
@@ -83,6 +127,7 @@ export function PromptEnhanceControl({
   const { start, cancel, restoreLatest, dismissError } = controller;
   const { canEnhance, error, progress, snapshotCount, streaming } = controller;
   const canRestore = !streaming && snapshotCount > 0;
+  const [timelineOpen, setTimelineOpen] = useState(false);
 
   useEffect(() => {
     function handleWindowKeydown(event: KeyboardEvent) {
@@ -127,10 +172,38 @@ export function PromptEnhanceControl({
     return (
       <span
         data-prompt-enhance-state="streaming"
-        className="flex h-7 max-w-52 shrink-0 items-center gap-1 rounded-full pl-1.5 pr-0.5 text-ui-sm text-foreground-subtle"
+        className="flex h-7 max-w-56 shrink-0 items-center gap-1 rounded-full pl-1.5 pr-0.5 text-ui-sm text-foreground-subtle"
       >
         <Spinner className="size-3.5 shrink-0" />
         <span className="truncate whitespace-nowrap text-ui-xs">{liveStatus}</span>
+        <Popover open={timelineOpen} onOpenChange={setTimelineOpen}>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label={intl.formatMessage({ id: "chat.promptEnhance.timelineTitle" })}
+              data-testid="prompt-enhance-timeline"
+              className="shrink-0 rounded-full"
+            >
+              <ListTreeIcon className="size-3" />
+            </Button>
+          </PopoverTrigger>
+          <PopoverContent
+            side="top"
+            align="end"
+            className="w-[min(30rem,92vw)] space-y-2 rounded-xl border border-border bg-card p-3 shadow-lg"
+          >
+            <div className="text-ui-xs font-medium text-foreground">
+              {intl.formatMessage({ id: "chat.promptEnhance.timelineTitle" })}
+            </div>
+            {controller.timeline.length > 0 ? (
+              <PromptEnhanceTimelineList entries={controller.timeline} fallback={runningLabel} />
+            ) : (
+              <div className="text-ui-xs text-foreground-subtle">{runningLabel}</div>
+            )}
+          </PopoverContent>
+        </Popover>
         <ControlHintTooltip title={stopLabel} shortcut="Esc">
           <Button
             type="button"
@@ -187,6 +260,40 @@ export function PromptEnhanceControl({
         </Button>
       </ControlHintTooltip>
     </span>
+  );
+}
+
+/**
+ * 流式预览浮层：挂在 Composer 上方的锚点插槽里。
+ *
+ * 硬约束：不可编辑、不可聚焦、不吃选区——`pointer-events-none` + `select-none` +
+ * `aria-live="polite"`（只播报，不抢焦点）。用户在增强期间仍然可以 Ctrl+A / Esc 等操作，
+ * 但这些操作只作用于真实编辑器，不会打到预览上。
+ */
+export function PromptEnhancePreview({ controller }: { controller: PromptEnhanceController }) {
+  const { intl } = useZCodeIntl();
+  if (!controller.streaming) return null;
+  const runningLabel = intl.formatMessage({ id: "chat.promptEnhance.running" });
+  const liveStatus = formatProgressLabel(controller.progress, runningLabel, intl);
+  const preview = controller.previewText;
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="prompt-enhance-preview"
+      className="pointer-events-none mx-1 max-h-52 select-none overflow-hidden rounded-xl border border-border/70 bg-card/95 p-3 shadow-lg backdrop-blur-md"
+    >
+      <div className="flex items-center gap-1.5 text-ui-xs text-foreground-subtle">
+        <Spinner className="size-3 shrink-0" />
+        <span className="truncate">{liveStatus}</span>
+        <span className="ml-auto shrink-0 whitespace-nowrap text-ui-xs text-foreground-subtle/80">
+          {intl.formatMessage({ id: "chat.promptEnhance.previewHint" })}
+        </span>
+      </div>
+      <pre className="mt-2 max-h-36 overflow-hidden whitespace-pre-wrap break-words font-sans text-ui-xs text-foreground">
+        {preview}
+      </pre>
+    </div>
   );
 }
 
@@ -287,6 +394,48 @@ export function PromptEnhanceRestorePill({ controller }: { controller: PromptEnh
               </div>
             </div>
 
+            {/*
+              元数据此前只算不显：strippedCitationCount 是引用守卫是否真的跑过的证据，
+              lineageCommits/externalRetrievalStatus 决定"这次增强到底看没看历史/外部资料"。
+              没有这些，用户无法判断结果可信度，也无法反馈"为什么没锚到我的文件"。
+            */}
+            {meta ? (
+              <div className="flex flex-wrap items-center gap-1.5 text-ui-xs text-foreground-subtle">
+                {meta.lineageCommits > 0 ? (
+                  <Badge variant="outline" className="font-mono text-ui-xs">
+                    {intl.formatMessage(
+                      { id: "chat.promptEnhance.metadataLineageCommits" },
+                      { count: meta.lineageCommits },
+                    )}
+                  </Badge>
+                ) : null}
+                {meta.externalRetrievalStatus ? (
+                  <Badge variant="outline" className="text-ui-xs">
+                    {intl.formatMessage(
+                      { id: "chat.promptEnhance.metadataExternalRetrieval" },
+                      { status: meta.externalRetrievalStatus },
+                    )}
+                  </Badge>
+                ) : null}
+                {meta.strippedCitationCount ? (
+                  <Badge variant="destructive" className="text-ui-xs">
+                    {intl.formatMessage(
+                      { id: "chat.promptEnhance.metadataCitationsStripped" },
+                      { count: meta.strippedCitationCount },
+                    )}
+                  </Badge>
+                ) : null}
+                {meta.strippedExternalUrlCount ? (
+                  <Badge variant="destructive" className="text-ui-xs">
+                    {intl.formatMessage(
+                      { id: "chat.promptEnhance.metadataUrlsStripped" },
+                      { count: meta.strippedExternalUrlCount },
+                    )}
+                  </Badge>
+                ) : null}
+              </div>
+            ) : null}
+
             {meta && meta.groundedFiles.length > 0 ? (
               <div className="space-y-1">
                 <div className="text-ui-xs font-medium text-foreground-subtle">
@@ -296,6 +445,21 @@ export function PromptEnhanceRestorePill({ controller }: { controller: PromptEnh
                   {meta.groundedFiles.map((filePath) => (
                     <Badge key={filePath} variant="outline" className="font-mono text-ui-xs">
                       {filePath}
+                    </Badge>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {meta && meta.groundedSymbols.length > 0 ? (
+              <div className="space-y-1">
+                <div className="text-ui-xs font-medium text-foreground-subtle">
+                  {intl.formatMessage({ id: "chat.promptEnhance.groundedSymbolsTitle" })}
+                </div>
+                <div className="flex max-h-16 flex-wrap gap-1 overflow-y-auto">
+                  {meta.groundedSymbols.map((symbol) => (
+                    <Badge key={symbol} variant="outline" className="font-mono text-ui-xs">
+                      {symbol}
                     </Badge>
                   ))}
                 </div>

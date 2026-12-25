@@ -1966,6 +1966,15 @@ global:
     - packages/web/src/main.tsx
 
 exceptions:
+  # v3 全局索引管理页（docs/specs/code-index-v3.md §2）要求「列 N 个工作区不打开 N 个 SQLite」，
+  # 摘要读写、根目录统计、删除与迁移校验只能在 Host 侧 services 实现。packages/services 是
+  # managed:false 的未受管模块，新增实现文件必然命中 unmanaged-new-file；这条例外只豁免该文件，
+  # 不登记任何模块、不新增管理入口、不接管整个 services（contextService 因此保持在 800 行内）。
+  - id: context-index-v3-disk-read-surface
+    rule: unmanaged-new-file
+    paths: [packages/services/src/context/indexStorage.ts]
+    expires: 2027-06-30
+    reason: 索引摘要（index-summary.json）读写、索引根占用统计、工作区目录删除与迁移复制校验，以及引擎状态到 ContextStatusSnapshot 的单一投影；供 contextService 的 v3 只读列表/生命周期动作与诊断导出使用。后续若 services 收编为 managed 模块，由模块所有者统一 architecture:adopt 并删除本例外。
   - id: guarded-command-matchers-legacy
     rule: unmanaged-new-file
     paths: ["apps/zcode-cli/packages/core/src/tool/handlers/guarded/**"]

@@ -3,8 +3,13 @@ import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import ignoreModule from "ignore";
 import type { Ignore, Options } from "ignore";
-import type { ContextEngineLogger, ContextLanguage } from "./contract.js";
-import { detectFileKind, isBlacklistedDirectory, isBlacklistedFile } from "./languages.js";
+import type { ContextEngineLogger } from "./contract.js";
+import {
+  detectFileKind,
+  isBlacklistedDirectory,
+  isBlacklistedFile,
+  type ContextLanguage,
+} from "./languages.js";
 import { yieldToEventLoop } from "./async.js";
 
 // ignore 是 CJS 默认导出函数；NodeNext + verbatimModuleSyntax 下 TS 会把它降级成命名空间类型，

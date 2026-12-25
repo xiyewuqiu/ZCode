@@ -11,7 +11,11 @@
 import { stageCredentialKeyring } from "../../../scripts/stage-credential-keyring.mjs";
 import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { stagePrunedRuntimePackage } from "./desktop-runtime-manifest.mjs";
+import {
+  CONTEXT_ENGINE_VENDORED_WASM_FILES,
+  CONTEXT_ENGINE_VENDORED_WASM_PACKAGE,
+  stagePrunedRuntimePackage,
+} from "./desktop-runtime-manifest.mjs";
 
 export const AGENT_BUNDLE_SOURCE_RELATIVE = "apps/zcode-cli/packages/cli/dist/zcode.cjs";
 
@@ -92,7 +96,7 @@ export async function stageAgentBundle({ repoRoot, platformKey, log = console.lo
   });
   // Context Engine 的纯 WASM 语法包不在 zcode.cjs 里：agent 从 resources/glm 启动时
   // createRequire 必须能在同级 node_modules 找到运行时与 grammar wasm，否则符号索引静默降级。
-  // 仅裁剪并暂存 Context Engine 实际使用的 6 种语言 grammar 与最小 web-tree-sitter 运行时。
+  // 仅裁剪并暂存 Context Engine 实际使用的 grammar 与最小 web-tree-sitter 运行时。
   for (const packageName of ["web-tree-sitter", "@vscode/tree-sitter-wasm"]) {
     const sourcePath = resolve(repoRoot, "node_modules", packageName);
     if (!existsSync(sourcePath)) {
@@ -107,6 +111,33 @@ export async function stageAgentBundle({ repoRoot, platformKey, log = console.lo
       targetPlatformKey: platformKey,
       stripSourcemaps: true,
     });
+  }
+  // dart/kotlin/swift/scala/lua 的 grammar 不在 @vscode 包里，随包 vendored（v3 M3）。
+  // 暂存成合成的 @zcode/context-engine-wasm 包，与 @vscode grammar 同级 node_modules，
+  // 运行时 `resolveVendoredGrammarWasm` 用同一条定位规则；缺失只降级为文本索引。
+  const vendoredWasmSource = resolve(repoRoot, "packages", "context-engine", "wasm");
+  if (existsSync(vendoredWasmSource)) {
+    const vendoredWasmTarget = resolve(
+      glmDir,
+      "node_modules",
+      CONTEXT_ENGINE_VENDORED_WASM_PACKAGE,
+    );
+    mkdirSync(vendoredWasmTarget, { recursive: true });
+    writeFileSync(
+      resolve(vendoredWasmTarget, "package.json"),
+      `${JSON.stringify({ name: CONTEXT_ENGINE_VENDORED_WASM_PACKAGE, private: true }, null, 2)}\n`,
+      "utf8",
+    );
+    let vendoredCopied = 0;
+    for (const fileName of CONTEXT_ENGINE_VENDORED_WASM_FILES) {
+      const sourcePath = resolve(vendoredWasmSource, fileName);
+      if (!existsSync(sourcePath)) continue;
+      copyFileSync(sourcePath, resolve(vendoredWasmTarget, fileName));
+      vendoredCopied += 1;
+    }
+    log(`[stage:agent-bundle] staged ${vendoredCopied} vendored context-engine grammars`);
+  } else {
+    log(`[stage:agent-bundle] missing packages/context-engine/wasm; dart/kotlin/swift/scala/lua will be text-only`);
   }
   log(`[stage:agent-bundle] staged context-engine wasm runtime`);
   log(`[stage:agent-bundle] staged ${stagedBundlePath}`);

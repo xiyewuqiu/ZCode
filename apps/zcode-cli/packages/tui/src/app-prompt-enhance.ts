@@ -61,6 +61,9 @@ type ActiveEnhancement = {
   streamedText: string;
 };
 
+/** 草稿回填的合并窗口：逐 token setDraftValue 会让 TUI 每帧重排整段草稿。 */
+const DRAFT_FLUSH_INTERVAL_MS = 80;
+
 export type PromptEnhancementController = {
   cancel: () => void;
   enhancing: boolean;
@@ -99,12 +102,47 @@ export function usePromptEnhancement({
   const activeRef = useRef<ActiveEnhancement | undefined>(undefined);
   const [enhancing, setEnhancing] = useState(false);
   const [statusText, setStatusText] = useState<string | undefined>();
+  /**
+   * 待回填的草稿定时器。
+   *
+   * 为什么合并：流式期间每个 delta 都 setDraftValue 会让整段草稿每帧重排（长文本直接卡死）；
+   * 这里只把文本累积到 active.streamedText，按 ~80ms 一帧回填，done/cancel 时立即 flush。
+   */
+  const draftFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearDraftFlushTimer = useCallback(() => {
+    if (draftFlushTimerRef.current === null) return;
+    clearTimeout(draftFlushTimerRef.current);
+    draftFlushTimerRef.current = null;
+  }, []);
+
+  const flushDraft = useCallback(() => {
+    clearDraftFlushTimer();
+    const active = activeRef.current;
+    if (!active) return;
+    setDraftValue(active.streamedText);
+  }, [clearDraftFlushTimer, setDraftValue]);
+
+  /** 进度事件之前是被丢弃的；现在用它更新状态行（hop / 工具名 / 查询都进状态栏）。 */
+  const buildProgressStatus = useCallback(
+    (event: { hop?: number; maxHops?: number; toolName?: string; query?: string }) => {
+      const parts: string[] = [copy.status];
+      if (event.hop !== undefined && event.maxHops !== undefined) {
+        parts.push(`${event.hop}/${event.maxHops}`);
+      }
+      if (event.toolName) parts.push(event.toolName);
+      if (event.query) parts.push(event.query.slice(0, 40));
+      return parts.join(" · ");
+    },
+    [copy.status],
+  );
 
   const settle = useCallback(
     (outcome: "done" | "error" | "cancel", text?: string, message?: string) => {
       const active = activeRef.current;
       if (!active) return;
       activeRef.current = undefined;
+      clearDraftFlushTimer();
       setEnhancing(false);
       setStatusText(undefined);
       if (outcome === "done") {
@@ -116,13 +154,14 @@ export function usePromptEnhancement({
       setDraftValue(active.originalText);
       setStatus(outcome === "cancel" ? copy.cancelled : copy.failed(message ?? ""));
     },
-    [copy, setDraftValue, setStatus],
+    [clearDraftFlushTimer, copy, setDraftValue, setStatus],
   );
 
   const cancel = useCallback(() => {
     const active = activeRef.current;
     if (!active) return;
     activeRef.current = undefined;
+    clearDraftFlushTimer();
     setEnhancing(false);
     setStatusText(undefined);
     try {
@@ -132,7 +171,7 @@ export function usePromptEnhancement({
     }
     setDraftValue(active.originalText);
     setStatus(copy.cancelled);
-  }, [copy.cancelled, service, setDraftValue, setStatus]);
+  }, [clearDraftFlushTimer, copy.cancelled, service, setDraftValue, setStatus]);
 
   useEffect(() => {
     if (!service) return undefined;
@@ -144,10 +183,21 @@ export function usePromptEnhancement({
         switch (event.type) {
           case "started":
             break;
-          case "delta":
-            active.streamedText += event.text;
-            setDraftValue(active.streamedText);
+          case "progress":
+            // 之前这里被整段丢弃，用户只能看到一条不变的 "Enhancing prompt..."。
+            setStatusText(buildProgressStatus(event));
             break;
+          case "delta": {
+            active.streamedText += event.text;
+            if (draftFlushTimerRef.current !== null) break;
+            draftFlushTimerRef.current = setTimeout(() => {
+              draftFlushTimerRef.current = null;
+              const current = activeRef.current;
+              if (!current) return;
+              setDraftValue(current.streamedText);
+            }, DRAFT_FLUSH_INTERVAL_MS);
+            break;
+          }
           case "done":
             settle("done", event.text);
             break;
@@ -161,11 +211,12 @@ export function usePromptEnhancement({
       return undefined;
     }
     return () => {
+      clearDraftFlushTimer();
       if (!subscription) return;
       if (typeof subscription === "function") subscription();
       else subscription.dispose();
     };
-  }, [service, settle, setDraftValue]);
+  }, [buildProgressStatus, clearDraftFlushTimer, service, settle, setDraftValue]);
 
   const start = useCallback(
     async (draftOverride?: string) => {

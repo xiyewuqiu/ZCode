@@ -190,6 +190,28 @@ export function ProjectEditor({
   }, [suspended]);
   const current = (request: number) => alive.current && epoch.current === request;
   const selectedDevice = devices?.find((device) => device.id === selectedDeviceId);
+  // 选中第一个文件夹后自动带出项目名：原来名称一直是空的，用户只能看到占位符「新项目」，
+  // 保存后才发现项目叫“新项目”，非常反直觉。手改过名称后不再覆盖。
+  useEffect(() => {
+    if (project || nameEdited || fixedFolder) return;
+    const next = roots[0] ? getPathLeaf(roots[0]) : "";
+    setName((previous) => (previous === next ? previous : next));
+  }, [roots, project, nameEdited, fixedFolder]);
+  const duplicateName = Boolean(
+    name.trim() &&
+      projects.some(
+        (item) =>
+          !item.deleted &&
+          item.id !== project?.id &&
+          (item.hostId ?? "local") === (hostId ?? "local") &&
+          item.name.trim() === name.trim(),
+      ),
+  );
+  const summaryDevice =
+    fixedFolder?.deviceLabel ??
+    (selectedDeviceId === "local"
+      ? msg("thisComputer")
+      : (selectedDevice?.label ?? selectedDeviceId));
   const changeDevice = async (next: string) => {
     if (next === selectedDeviceId) return;
     const request = ++epoch.current;
@@ -414,7 +436,7 @@ export function ProjectEditor({
       }}
     >
       <DialogContent
-        className="max-w-lg gap-5"
+        className="max-w-xl gap-5"
         onKeyDown={fixedFolder ? (event) => event.stopPropagation() : undefined}
       >
         {existing && selectedDevice && remoteService ? (
@@ -440,7 +462,9 @@ export function ProjectEditor({
             <DialogTitle>
               {browsing ? msg("browse") : project ? msg("edit") : msg("create")}
             </DialogTitle>
-            <DialogDescription className="sr-only">{msg("description")}</DialogDescription>
+            <DialogDescription className="text-ui-sm text-foreground-subtle">
+              {msg("description")}
+            </DialogDescription>
             {browsing ? (
               <div
                 className="flex h-96 min-h-0 flex-col gap-2"
@@ -480,6 +504,11 @@ export function ProjectEditor({
                     }}
                     className="h-9 rounded-lg max-md:text-mobile-input-safe"
                   />
+                  {duplicateName ? (
+                    <p className="text-ui-sm text-warning" data-testid="virtual-project-duplicate-name">
+                      {msg("duplicateName")}
+                    </p>
+                  ) : null}
                   {fixedFolder ? (
                     <p className="break-all text-ui-sm text-foreground-subtle">
                       {fixedFolder.deviceLabel}
@@ -564,7 +593,12 @@ export function ProjectEditor({
                   </div>
                 ) : null}
                 <fieldset disabled={busy || Boolean(created)} className="min-w-0">
-                  <legend className={`mb-1.5 ${FIELD_LABEL}`}>{msg("folders")}</legend>
+                  <legend className={`mb-1.5 ${FIELD_LABEL}`}>
+                    {roots.length
+                      ? intl.formatMessage({ id: "project.foldersWithCount" }, { count: roots.length })
+                      : msg("folders")}
+                  </legend>
+                  <p className="mb-2 text-ui-sm text-foreground-subtle">{msg("primaryHint")}</p>
                   {/* 有目录时使用同一列表的末行添加，只有零目录才展示空态大卡片。 */}
                   <div
                     data-testid={roots.length ? "virtual-project-roots" : undefined}
@@ -581,16 +615,23 @@ export function ProjectEditor({
                         data-testid="virtual-project-root-row"
                       >
                         <Folder className="size-4 shrink-0 text-foreground-subtle" />
-                        <span
-                          className={
-                            fixedFolder
-                              ? "min-w-0 flex-1 break-all text-ui-base"
-                              : "min-w-0 flex-1 truncate text-ui-base"
-                          }
-                          title={root}
-                          data-testid="virtual-project-root-name"
-                        >
-                          {fixedFolder ? root : getPathLeaf(root)}
+                        <span className="min-w-0 flex-1">
+                          <span
+                            className="block truncate text-ui-base"
+                            title={root}
+                            data-testid="virtual-project-root-name"
+                          >
+                            {fixedFolder ? root : getPathLeaf(root)}
+                          </span>
+                          {fixedFolder ? null : (
+                            <span
+                              className="block truncate text-ui-sm text-foreground-subtle"
+                              title={root}
+                              data-testid="virtual-project-root-path"
+                            >
+                              {root}
+                            </span>
+                          )}
                         </span>
                         {root === primary ? (
                           <span
@@ -663,7 +704,7 @@ export function ProjectEditor({
                                       ),
                                     },
                                   )
-                                : msg("browseHint")}
+                                : msg("emptyFoldersHint")}
                             </span>
                           </>
                         )}
@@ -671,6 +712,11 @@ export function ProjectEditor({
                     ) : null}
                   </div>
                 </fieldset>
+                {remote && roots.length !== 1 ? (
+                  <p className="text-ui-sm text-foreground-subtle">
+                    {msg("remoteSingleRootHint")}
+                  </p>
+                ) : null}
                 {legacyDeviceId === hostId ? (
                   <p className="text-ui-sm text-foreground-subtle">
                     {msg("legacyUpgradeRequired")}
@@ -679,6 +725,21 @@ export function ProjectEditor({
                 {error ? (
                   <p role="alert" className="text-ui-sm text-destructive">
                     {error}
+                  </p>
+                ) : null}
+                {!project && roots.length > 0 ? (
+                  <p
+                    className="text-ui-sm text-foreground-subtle"
+                    data-testid="virtual-project-create-summary"
+                  >
+                    {intl.formatMessage(
+                      { id: "project.createSummary" },
+                      {
+                        name: name.trim() || msg("new"),
+                        device: summaryDevice,
+                        count: roots.length,
+                      },
+                    )}
                   </p>
                 ) : null}
                 <DialogFooter className="flex-row flex-wrap items-center justify-end">

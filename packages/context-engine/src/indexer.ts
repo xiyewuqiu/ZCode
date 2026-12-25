@@ -19,57 +19,40 @@ import type {
   RepoMapInput,
   RepoMapResult,
 } from "./contract.js";
-import { mapLimit, yieldToEventLoop } from "./async.js";
+import { commitFileWritesInBatches } from "./batchedWrites.js";
+import { reconcileEdgeTargets } from "./edgeReconcile.js";
+import { rebuildEdgesForSubset, rebuildWorkspaceEdges } from "./edgeGraph.js";
 import type { ExtractedReferenceDraft } from "./extract/index.js";
 import { ensureStructuralFileSummaries } from "./fileSummaryQueue.js";
+import { runFullIndexPass } from "./fullIndexRun.js";
 import {
   processWorkspaceFile,
-  readGoModulePath,
   type FileProcessOutcome,
 } from "./fileProcessor.js";
 import { executeHybridQuery } from "./hybridQuery.js";
-import { resolveAllWorkspaceEdges } from "./imports.js";
 import { detectFileKind } from "./languages.js";
+import type { ContextIndexLifecycle } from "./lifecycle.js";
 import { LineageIndexer } from "./lineage/indexer.js";
 import { toWorkspaceRelative } from "./paths.js";
 import { buildRepoMapFromStore } from "./repoMap.js";
-import { scanWorkspace, type ScannedFile, type ScanResult } from "./scanner.js";
 import { ContextSqliteStore, CONTEXT_SQLITE_FILE, type UpsertFilePayload } from "./sqliteStore.js";
 import {
   listFileStats,
-  loadAllFilesForGraph,
   loadAllSymbolsGroupedByFile,
 } from "./sqliteQueries.js";
+import {
+  buildContextStatusSnapshot,
+  computeIndexBytes,
+  type StatusStateView,
+} from "./statusSnapshot.js";
 import { traceReferencesFromStore } from "./traceReferences.js";
 import { processVectorQueue } from "./vectorQueue.js";
-import { buildWorkspaceConfigResolver } from "./workspaceConfigResolver.js";
 
 const DEFAULT_MAX_FILES = 20_000;
 const DEFAULT_MAX_FILE_BYTES = 1_572_864; // 1.5 MiB
 const DEFAULT_CONCURRENCY = 6;
 const DEFAULT_CACHE_TTL_MS = 5 * 60_000;
 const MAX_CONCURRENCY = 16;
-const STORE_WRITE_BATCH_SIZE = 40;
-/**
- * 增量写入的批次上限——按**内容量**而不是文件数切分。
- *
- * 为什么不能只看文件数：实测每文件 20 chunk × 100KB 时，
- * 40 文件一批的单事务要 9.2 秒，稳定超过 busy_timeout(5000)，
- * 而同一批里若换成 20 个 1KB 小文件只需几十毫秒。文件数不是成本，
- * chunk 数与正文字节才是。
- *
- * 实测（80 文件 × 20 chunk × 100KB）最大单事务耗时：
- *   文件数 batch=40 -> 9212ms  ❌ 超 busy_timeout
- *   文件数 batch=10 -> 4848ms  ✅
- *   文件数 batch= 4 -> 1436ms  ✅
- *   按 chunk 数封顶 80 -> 与 batch=4 同量级，且不受单文件大小影响
- *
- * 取 80：给 1KB 小文件保留足够批量（避免每文件一个事务的额外开销），
- * 同时把 100KB 大文件压到 4 个一批。让出事件循环的成本远低于一次 5s 卡死。
- */
-const STORE_WRITE_MAX_CHUNKS_PER_BATCH = 80;
-const EDGE_WRITE_BATCH_SIZE = 10_000;
-const WAL_CHECKPOINT_BATCH_INTERVAL = 25;
 
 const NOOP_LOGGER: ContextEngineLogger = {
   debug: () => undefined,
@@ -87,6 +70,15 @@ interface WorkspaceState {
   disposed: boolean;
   refsByFile: Map<string, ExtractedReferenceDraft[]>;
   pendingPaths: Set<string>;
+  /** 用户显式暂停：阻止自动开跑，并打断在跑构建。 */
+  paused: boolean;
+  /** cancel 后抑制自动开跑，直到 refresh/resume 再次显式要求。 */
+  autoStartSuppressed: boolean;
+  /** 单调递增的运行令牌：pause/cancel 递增即可让旧构建在下一个检查点退出。 */
+  runToken: number;
+  lastError: string | null;
+  /** `context-v2.sqlite` + 边车文件的字节数缓存（getStatus 不能每次 stat）。 */
+  indexBytes: number | null;
 }
 
 /**
@@ -94,9 +86,10 @@ interface WorkspaceState {
  * - 单库共享：每个 workspace 对应一份 `<cacheDir>/context-v2.sqlite`（WAL 并发安全）；
  * - 三级增量过滤：`mtimeMs + size` 未变跳过读盘；读盘后 `sha256` 未变跳过 AST 与切片；
  * - 实时增量：`applyFileChanges` 精准更新单个文件与关联图边，触发后台向量增量补算；
- * - 无向量降级：Embedding Provider 缺席/失败时不影响词法 FTS5 + Trigram + AST 图检索。
+ * - 无向量降级：Embedding Provider 缺席/失败时不影响词法 FTS5 + Trigram + AST 图检索；
+ * - v3：查询永不等首建——空库立即返回，索引在后台推进，`getStatus().indexState` 如实上报。
  */
-export class ContextIndexer implements ContextEngine {
+export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
   private readonly cacheDir: string | null;
   private readonly maxFiles: number;
   private readonly maxFileBytes: number;
@@ -113,6 +106,13 @@ export class ContextIndexer implements ContextEngine {
   private readonly fileSummaryEnricher: ContextFileSummaryEnricher | null;
   private contextualSummariesEnabled: boolean;
   private disposed = false;
+  /**
+   * 生命周期意图的种子集合：管理页可能在引擎还未加载该工作区时就点「暂停/取消」。
+   * 真正的事实仍在 `WorkspaceState.paused/autoStartSuppressed`，这里只负责把意图
+   * 传递给之后 `ensureState` 创建的状态，避免两份状态互相漂移。
+   */
+  private readonly pausedWorkspacePaths = new Set<string>();
+  private readonly suppressedWorkspacePaths = new Set<string>();
 
   constructor(options: ContextEngineOptions = {}) {
     this.cacheDir = options.cacheDir ? resolve(options.cacheDir) : null;
@@ -140,40 +140,41 @@ export class ContextIndexer implements ContextEngine {
   async queryContext(input: ContextQueryInput): Promise<ContextQueryResult> {
     const state = this.ensureState(input.workspacePath);
     this.syncExternalReadyFlag(state);
-    if (!state.ready && !state.running) {
-      await this.runFullIndex(state);
-    } else if (this.isStale(state) && !state.running) {
-      this.startBackgroundRefresh(state);
-    }
+    // v3 M2：查询不再 await 首建。空库立即返回空结果，索引在后台推进；
+    // 调用方通过 getStatus().indexState/indexing 判断「没找到」是否可信。
+    this.beforeQuery(state);
     return executeHybridQuery(state.store, input, {
       embeddingProvider: this.embeddingProvider,
       rerankProvider: this.rerankProvider,
       logger: this.logger,
+      // literal/regex 索引缺席时的有界扫盘上限与过滤器（与建库扫描完全一致）。
+      indexReady: state.ready,
+      maxScanFiles: this.maxFiles,
+      maxFileBytes: this.maxFileBytes,
+      extraIgnore: this.extraIgnore,
     });
   }
 
   async getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult> {
     const state = this.ensureState(input.workspacePath);
     this.syncExternalReadyFlag(state);
-    if (!state.ready && !state.running) {
-      await this.runFullIndex(state);
-    } else if (this.isStale(state) && !state.running) {
-      this.startBackgroundRefresh(state);
-    }
+    this.beforeQuery(state);
     return buildRepoMapFromStore(state.store, input, this.logger);
   }
 
   async traceReferences(input: ContextTraceReferencesInput): Promise<ContextTraceReferencesResult> {
     const state = this.ensureState(input.workspacePath);
     this.syncExternalReadyFlag(state);
-    if (!state.ready && !state.running) {
-      await this.runFullIndex(state);
-    } else if (this.isStale(state) && !state.running) {
-      this.startBackgroundRefresh(state);
-    }
+    this.beforeQuery(state);
     return traceReferencesFromStore(state.store, input);
   }
 
+  /**
+   * 只读状态快照（v3）。
+   *
+   * 约束：**无副作用**且禁止全库扫描。计数来自 store.getStats() 的进程内缓存，
+   * 其余字段来自 meta 单键读取与缓存字节数；具体拼装见 statusSnapshot.ts。
+   */
   getStatus(workspacePath: string): ContextIndexStatus {
     const resolvedPath = resolve(workspacePath);
     let state = this.states.get(resolvedPath);
@@ -186,28 +187,33 @@ export class ContextIndexer implements ContextEngine {
     const stats = state ? state.store.getStats() : null;
     if (state && !state.disposed) {
       this.syncExternalReadyFlag(state);
-      this.maybeResumePendingVectors(state);
     }
-    const lineage = this.lineage.getStatus(workspacePath);
-    const ready = Boolean(state && (state.ready || (stats && stats.fileCount > 0)));
-    return {
+    return buildContextStatusSnapshot({
       workspacePath,
-      ready,
-      indexing: state ? state.running !== null : false,
-      fileCount: stats?.fileCount ?? 0,
-      symbolCount: stats?.symbolCount ?? 0,
-      chunkCount: stats?.chunkCount ?? 0,
-      edgeCount: stats?.edgeCount ?? 0,
-      vectorCount: stats?.vectorCount ?? 0,
+      resolvedPath,
+      state: state ? this.toStatusStateView(state) : null,
+      stats,
+      lineage: this.lineage.getStatus(workspacePath),
       vectorEnabled: Boolean(this.embeddingProvider),
       rerankEnabled: Boolean(this.rerankProvider),
-      fileSummaryCount: stats?.fileSummaryCount ?? 0,
-      fileVectorCount: stats?.fileVectorCount ?? 0,
-      cochangeEdgeCount: stats?.cochangeEdgeCount ?? 0,
-      backend: "sqlite-v2",
-      lastIndexedAt: stats?.lastIndexedAt ?? state?.lastIndexedAt ?? null,
-      lineageCommits: lineage.indexedCommits,
-      lineageIndexing: lineage.indexing,
+    });
+  }
+
+  /** 把内部状态收敛成状态快照需要的只读视图（顺带缓存索引库字节数）。 */
+  private toStatusStateView(state: WorkspaceState): StatusStateView {
+    if (state.indexBytes === null) {
+      state.indexBytes = computeIndexBytes(state.store.dbPath);
+    }
+    return {
+      workspacePath: state.workspacePath,
+      store: state.store,
+      ready: state.ready,
+      building: state.running !== null,
+      vectorBuilding: state.vectorRunning !== null,
+      lastIndexedAt: state.lastIndexedAt,
+      lastError: state.lastError,
+      paused: state.paused,
+      indexBytes: state.indexBytes,
     };
   }
 
@@ -222,8 +228,78 @@ export class ContextIndexer implements ContextEngine {
     return this.lineage.queryLineage(input);
   }
 
+  /**
+   * 暂停后台索引（v3 生命周期）。
+   *
+   * 除了阻止自动开跑，还要打断在跑的构建：递增 `runToken`，构建在下一个批次边界退出，
+   * 已提交的 chunk 保留，未写盘的部分丢弃。`getStatus().indexState` 回到 `paused`。
+   */
+  pause(workspacePath?: string): void {
+    const states = this.targetStates(workspacePath);
+    if (states.length === 0 && workspacePath) {
+      // 工作区还没加载：只记录意图，绝不为了暂停去 open 数据库。
+      const resolvedPath = resolve(workspacePath);
+      this.pausedWorkspacePaths.add(resolvedPath);
+      this.suppressedWorkspacePaths.delete(resolvedPath);
+      return;
+    }
+    for (const state of states) {
+      state.paused = true;
+      state.runToken += 1;
+      this.pausedWorkspacePaths.add(state.workspacePath);
+      this.notifyStatus(state.workspacePath);
+    }
+  }
+
+  /** 继续被暂停/取消的工作区；未完成首建时立即补跑。 */
+  resume(workspacePath?: string): void {
+    const states = this.targetStates(workspacePath);
+    if (states.length === 0 && workspacePath) {
+      const resolvedPath = resolve(workspacePath);
+      this.pausedWorkspacePaths.delete(resolvedPath);
+      this.suppressedWorkspacePaths.delete(resolvedPath);
+      return;
+    }
+    for (const state of states) {
+      state.paused = false;
+      state.autoStartSuppressed = false;
+      this.pausedWorkspacePaths.delete(state.workspacePath);
+      this.suppressedWorkspacePaths.delete(state.workspacePath);
+      if (!state.ready) {
+        this.startBackgroundRefresh(state);
+      } else {
+        this.maybeResumePendingVectors(state);
+      }
+      this.notifyStatus(state.workspacePath);
+    }
+  }
+
+  /**
+   * 取消当前构建（v3 生命周期）：保留已落库数据，清空待处理路径，
+   * 并抑制自动重跑直到 `resume()` / `refresh()` 再次显式要求。
+   */
+  cancel(workspacePath?: string): void {
+    const states = this.targetStates(workspacePath);
+    if (states.length === 0 && workspacePath) {
+      this.suppressedWorkspacePaths.add(resolve(workspacePath));
+      return;
+    }
+    for (const state of states) {
+      state.autoStartSuppressed = true;
+      state.runToken += 1;
+      state.pendingPaths.clear();
+      this.suppressedWorkspacePaths.add(state.workspacePath);
+      this.notifyStatus(state.workspacePath);
+    }
+  }
+
   async refresh(workspacePath: string): Promise<void> {
     const state = this.ensureState(workspacePath);
+    // 显式刷新是最高优先级意图：清掉暂停/取消抑制，保证「重建」按钮永远能干活。
+    state.paused = false;
+    state.autoStartSuppressed = false;
+    this.pausedWorkspacePaths.delete(state.workspacePath);
+    this.suppressedWorkspacePaths.delete(state.workspacePath);
     void this.lineage.refresh(state.workspacePath).catch((error) => {
       this.logger.debug("context-engine: lineage refresh failed", error);
     });
@@ -244,24 +320,26 @@ export class ContextIndexer implements ContextEngine {
     // 但会占住 CPU 与 SQLite 写锁，用户感受到的就是
     // 「编辑完文件立刻发消息，界面卡住」。
     this.syncExternalReadyFlag(state);
-    if (!state.ready && !state.running) {
-      await this.runFullIndex(state);
-      return;
-    }
-    if (state.running) {
-      for (const raw of changedRelativePaths) {
-        const rel = toWorkspaceRelative(state.workspacePath, raw);
-        if (rel) state.pendingPaths.add(rel);
-      }
-      return;
-    }
-
     const targets = new Set<string>();
     for (const raw of changedRelativePaths) {
       const rel = toWorkspaceRelative(state.workspacePath, raw);
       if (rel) targets.add(rel);
     }
     if (targets.size === 0) return;
+
+    if (!state.ready) {
+      // v3 M2：未就绪时**绝不**在这里同步跑全量索引（旧实现 `await runFullIndex`，
+      // 把一次编辑变成分钟级阻塞）。路径先挂到运行中的构建上，构建收尾后再消费；
+      // 没有在跑就后台起一个，本次调用立即返回。
+      for (const rel of targets) state.pendingPaths.add(rel);
+      state.backgroundResumed = true;
+      this.kickIndexing(state);
+      return;
+    }
+    if (state.running) {
+      for (const rel of targets) state.pendingPaths.add(rel);
+      return;
+    }
 
     const existingStats = listFileStats(state.store);
     let mutated = false;
@@ -299,81 +377,62 @@ export class ContextIndexer implements ContextEngine {
     }
 
     if (touchedMtimes.length > 0 && !this.disposed && !state.disposed) {
-      // 同样分批：mtime 触碰也要写盘，大目录下同样会形成长事务。
-      for (let i = 0; i < touchedMtimes.length; i += STORE_WRITE_BATCH_SIZE * 5) {
-        if (this.disposed || state.disposed) return;
-        const slice = touchedMtimes.slice(i, i + STORE_WRITE_BATCH_SIZE * 5);
-        state.store.runTransaction(() => {
-          for (const item of slice) {
-            state.store.touchFileMtime(item.filePath, item.mtimeMs);
-          }
-        });
-        await yieldToEventLoop();
-      }
+      // mtime 触碰也要写盘；与删除/写入共用分批器，避免大目录形成长事务。
+      const committed = await commitFileWritesInBatches({
+        store: state.store,
+        touchedMtimes,
+        toDelete: [],
+        toUpsert: [],
+        existingPaths: new Set(existingStats.keys()),
+        shouldStop: () => this.disposed || state.disposed,
+      });
+      if (!committed) return;
     }
 
     if (!mutated || this.disposed || state.disposed) return;
 
-    // 分批提交并让出事件循环——与 performFullIndex 的做法保持一致。
-    //
-    // 为什么必须分批：DatabaseSync 是同步的，一个事务期间事件循环完全停摆。
-    // 实测一次工具触发的大改动（40 个大文件）单事务要 14.7s，期间定时器
-    // 实测最长停 1425ms，用户感受是「编辑完文件发消息界面卡住」。
-    //
-    // 另一个后果是写锁：单事务一旦超过 busy_timeout(5000)，共用同一个
-    // context-v2.sqlite 的另一端（Host 与 Agent 共用索引库）就会抛
-    // SQLITE_BUSY，而 CLI 侧的调用点把它 catch 成 undefined —— 索引更新
-    // 静默丢失。分批把单事务压到秒级以下，这个窗口基本消失。
     state.store.runTransaction(() => {
       state.store.setMeta("last_indexed_at", String(Date.now()));
     });
-    let writeBatchCount = 0;
-    for (let i = 0; i < toDelete.length; i += STORE_WRITE_BATCH_SIZE) {
-      if (this.disposed || state.disposed) return;
-      const slice = toDelete.slice(i, i + STORE_WRITE_BATCH_SIZE);
-      state.store.runTransaction(() => {
-        for (const del of slice) state.store.deleteFileFtsAndRows(del);
-      });
-      await yieldToEventLoop();
-    }
-    for (let i = 0; i < toUpsert.length; ) {
-      if (this.disposed || state.disposed) return;
-      // 按 chunk 数累加切批：单文件也可能一次带进上千 chunk，
-      // 只看文件数会让一个大文件独自顶穿 busy_timeout。
-      let chunkBudget = 0;
-      let end = i;
-      while (end < toUpsert.length && end - i < STORE_WRITE_BATCH_SIZE) {
-        const chunks = toUpsert[end]!.payload?.chunks.length ?? 1;
-        if (end > i && chunkBudget + chunks > STORE_WRITE_MAX_CHUNKS_PER_BATCH) break;
-        chunkBudget += chunks;
-        end += 1;
-      }
-      if (end === i) end = i + 1;
-      const slice = toUpsert.slice(i, end);
-      i = end;
-      state.store.runTransaction(() => {
-        for (const item of slice) {
-          if (!item.payload) continue;
-          state.store.upsertFileInTransaction(item.payload, {
-            skipDelete: !existingStats.has(item.payload.meta.filePath),
-          });
-        }
-      });
-      writeBatchCount += 1;
-      if (writeBatchCount % WAL_CHECKPOINT_BATCH_INTERVAL === 0) {
-        state.store.checkpointWal("PASSIVE");
-        this.notifyStatus(state.workspacePath);
-      }
-      await yieldToEventLoop();
-    }
+    const committed = await commitFileWritesInBatches({
+      store: state.store,
+      touchedMtimes: [],
+      toDelete,
+      toUpsert: toUpsert
+        .map((item) => item.payload)
+        .filter((payload): payload is UpsertFilePayload => Boolean(payload)),
+      existingPaths: new Set(existingStats.keys()),
+      shouldStop: () => this.disposed || state.disposed,
+      onCheckpoint: () => this.notifyStatus(state.workspacePath),
+    });
+    if (!committed) return;
 
     const changedSourceFiles = toUpsert
       .map((u) => u.payload?.meta.filePath)
       .filter((p): p is string => Boolean(p));
-    if (changedSourceFiles.length > 0) {
-      await this.rebuildEdgesForSubset(state, changedSourceFiles);
+    const changedFiles = [...changedSourceFiles, ...toDelete];
+    if (changedFiles.length > 0) {
+      // 符号表只加载一次：子集重建与 target_file 重解析共用同一份快照。
+      const symbolsByFile = loadAllSymbolsGroupedByFile(state.store);
+      if (changedSourceFiles.length > 0) {
+        await rebuildEdgesForSubset({
+          workspacePath: state.workspacePath,
+          store: state.store,
+          refsByFile: state.refsByFile,
+          logger: this.logger,
+          sourceFiles: changedSourceFiles,
+          symbolsByFile,
+        });
+      }
+      // 删除文件/改符号名后，别处 edges 的 target_file 可能悬空或缺失；
+      // 按 target_symbol 反查重绑（v3 M2 边丢失修复）。
+      reconcileEdgeTargets({ store: state.store, symbolsByFile, changedFiles });
     }
     state.lastIndexedAt = Date.now();
+    state.lastError = null;
+    // 同步清 meta：否则 getStatus 在 state 重建后会读到上一次失败留下的旧错误。
+    state.store.setMeta("last_error", "");
+    state.indexBytes = null;
     state.backgroundResumed = true;
     ensureStructuralFileSummaries(state.store, () => this.disposed || state.disposed);
     this.notifyStatus(state.workspacePath);
@@ -438,6 +497,40 @@ export class ContextIndexer implements ContextEngine {
     return Date.now() - state.lastIndexedAt > this.cacheTtlMs;
   }
 
+  /** 查询前的后台推进：不 await，只保证「要么在跑、要么刚踢起来」。 */
+  private beforeQuery(state: WorkspaceState): void {
+    this.kickIndexing(state);
+    this.maybeResumePendingVectors(state);
+  }
+
+  /**
+   * 后台索引的唯一入口。
+   *
+   * 所有自动触发都必须经过这里，才能同时尊重 pause/cancel：
+   * - `paused`：用户显式暂停，不自动开跑；
+   * - `autoStartSuppressed`：cancel 之后不自动重跑，等 refresh/resume。
+   */
+  private kickIndexing(state: WorkspaceState): void {
+    if (this.disposed || state.disposed) return;
+    if (state.paused || state.autoStartSuppressed) return;
+    if (state.running) return;
+    if (!state.ready || this.isStale(state)) {
+      this.startBackgroundRefresh(state);
+    }
+  }
+
+  /** 生命周期方法的目标状态集合；省略路径表示全部工作区。 */
+  private targetStates(workspacePath?: string): WorkspaceState[] {
+    if (!workspacePath) {
+      return [...this.states.values()].filter((state) => !state.disposed);
+    }
+    const resolvedPath = resolve(workspacePath);
+    const existing = this.states.get(resolvedPath);
+    if (existing) return [existing];
+    // 尚未加载的工作区只记录意图，等 ensureState 时生效（不在这里 open 数据库）。
+    return [];
+  }
+
   private ensureState(workspacePath: string): WorkspaceState {
     if (this.disposed) {
       throw new Error("context engine is disposed");
@@ -460,6 +553,11 @@ export class ContextIndexer implements ContextEngine {
       disposed: false,
       refsByFile: new Map(),
       pendingPaths: new Set(),
+      paused: this.pausedWorkspacePaths.has(resolvedPath),
+      autoStartSuppressed: this.suppressedWorkspacePaths.has(resolvedPath),
+      runToken: 0,
+      lastError: store.getMeta("last_error"),
+      indexBytes: null,
     };
     this.states.set(resolvedPath, state);
     if (state.ready && this.embeddingProvider) {
@@ -475,163 +573,98 @@ export class ContextIndexer implements ContextEngine {
     });
   }
 
+  /** 运行令牌是否已被 pause/cancel/dispose 作废。 */
+  private isRunInterrupted(state: WorkspaceState, token: number): boolean {
+    return (
+      this.disposed ||
+      state.disposed ||
+      state.runToken !== token ||
+      state.paused ||
+      state.autoStartSuppressed
+    );
+  }
+
   private runFullIndex(state: WorkspaceState): Promise<void> {
     if (this.disposed || state.disposed) return Promise.resolve();
     if (state.running) return state.running;
-    const run = this.performFullIndex(state)
-      .catch((error) => {
+    const token = (state.runToken += 1);
+    let run!: Promise<void>;
+    run = this.performFullIndex(state, token)
+      .then(() => {
+        // 只有「真正跑完且就绪」才清错误：扫描失败或被 pause/cancel 打断不算成功。
+        if (state.runToken === token && state.ready) {
+          state.lastError = null;
+          state.store.setMeta("last_error", "");
+        }
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        state.lastError = message;
+        try {
+          state.store.setMeta("last_error", message);
+        } catch {
+          // 库已关闭时忽略
+        }
         this.logger.warn("context-engine: index refresh failed", error);
       })
       .finally(async () => {
-        state.running = null;
-        if (state.pendingPaths.size > 0 && !this.disposed && !state.disposed) {
+        if (state.running === run) state.running = null;
+        // 只有在索引真正就绪且没有被暂停/取消时才消费排队路径：
+        // 否则会在扫描失败或用户暂停后无限重跑。
+        const shouldFlush =
+          state.ready &&
+          !state.paused &&
+          !state.autoStartSuppressed &&
+          !this.disposed &&
+          !state.disposed &&
+          state.pendingPaths.size > 0;
+        if (shouldFlush) {
           const queued = [...state.pendingPaths];
           state.pendingPaths.clear();
           await this.applyFileChanges(state.workspacePath, queued).catch(() => undefined);
+        }
+        // resume 可能在被打断的构建还没退出时就被调用；这里在构建真正结束后
+        // 按当前意图补跑一次，避免「继续」按钮点完却没人干活。
+        if (
+          !this.disposed &&
+          !state.disposed &&
+          !state.ready &&
+          !state.paused &&
+          !state.autoStartSuppressed &&
+          !state.lastError
+        ) {
+          this.kickIndexing(state);
         }
       });
     state.running = run;
     return run;
   }
 
-  private async performFullIndex(state: WorkspaceState): Promise<void> {
-    let scan: ScanResult;
-    try {
-      scan = await scanWorkspace({
-        workspacePath: state.workspacePath,
-        maxFiles: this.maxFiles,
-        extraIgnore: this.extraIgnore,
-        logger: this.logger,
-      });
-    } catch (error) {
-      this.logger.warn("context-engine: workspace scan failed", error);
-      return;
-    }
-    if (this.disposed || state.disposed) return;
-
-    if (scan.truncated) {
-      this.logger.warn(
-        `context-engine: scan truncated at ${this.maxFiles} files for ${state.workspacePath}`,
-      );
-    }
-
-    const existingStats = listFileStats(state.store);
-    const scannedSet = new Set(scan.files.map((f) => f.path));
-    const removedPaths: string[] = [];
-    for (const oldPath of existingStats.keys()) {
-      if (!scannedSet.has(oldPath)) {
-        removedPaths.push(oldPath);
-        state.refsByFile.delete(oldPath);
-      }
-    }
-
-    const outcomes = await mapLimit<ScannedFile, FileProcessOutcome>(
-      scan.files,
-      this.concurrency,
-      (entry) =>
-        processWorkspaceFile({
-          workspacePath: state.workspacePath,
-          entry,
-          prev: existingStats.get(entry.path),
-          maxFileBytes: this.maxFileBytes,
-          logger: this.logger,
-        }),
-    );
-    if (this.disposed || state.disposed) return;
-
-    const updatedPayloads: UpsertFilePayload[] = [];
-    const touchedMtimes: Array<{ filePath: string; mtimeMs: number }> = [];
-    for (const outcome of outcomes) {
-      if (!outcome) continue;
-      if (outcome.status === "updated" && outcome.payload) {
-        updatedPayloads.push(outcome.payload);
-        state.refsByFile.set(outcome.payload.meta.filePath, outcome.references);
-      } else if (outcome.status === "deleted") {
-        removedPaths.push(outcome.filePath);
-        state.refsByFile.delete(outcome.filePath);
-      } else if (outcome.status === "hash_matched_mtime" && outcome.mtimeMs !== undefined) {
-        touchedMtimes.push({ filePath: outcome.filePath, mtimeMs: outcome.mtimeMs });
-      }
-    }
-
-    const now = Date.now();
-    const goModulePath = await readGoModulePath(state.workspacePath);
-
-    if (
-      removedPaths.length > 0 ||
-      updatedPayloads.length > 0 ||
-      touchedMtimes.length > 0 ||
-      !state.ready
-    ) {
-      // 分批提交并让出事件循环，避免大型工作区首建单次同步事务长期锁死宿主 RPC 与 WAL 膨胀。
-      for (let i = 0; i < touchedMtimes.length; i += STORE_WRITE_BATCH_SIZE * 5) {
-        if (this.disposed || state.disposed) return;
-        const slice = touchedMtimes.slice(i, i + STORE_WRITE_BATCH_SIZE * 5);
-        state.store.runTransaction(() => {
-          for (const item of slice) state.store.touchFileMtime(item.filePath, item.mtimeMs);
-        });
-        await yieldToEventLoop();
-      }
-      for (let i = 0; i < removedPaths.length; i += STORE_WRITE_BATCH_SIZE) {
-        if (this.disposed || state.disposed) return;
-        const slice = removedPaths.slice(i, i + STORE_WRITE_BATCH_SIZE);
-        state.store.runTransaction(() => {
-          for (const delPath of slice) state.store.deleteFileFtsAndRows(delPath);
-        });
-        await yieldToEventLoop();
-      }
-      let writeBatchCount = 0;
-      for (let i = 0; i < updatedPayloads.length; i += STORE_WRITE_BATCH_SIZE) {
-        if (this.disposed || state.disposed) return;
-        const slice = updatedPayloads.slice(i, i + STORE_WRITE_BATCH_SIZE);
-        state.store.runTransaction(() => {
-          for (const payload of slice) {
-            state.store.upsertFileInTransaction(payload, {
-              skipDelete: !existingStats.has(payload.meta.filePath),
-            });
-          }
-        });
-        writeBatchCount += 1;
-        if (writeBatchCount % WAL_CHECKPOINT_BATCH_INTERVAL === 0) {
-          state.store.checkpointWal("PASSIVE");
-          this.notifyStatus(state.workspacePath);
-        }
-        await yieldToEventLoop();
-      }
-      if (this.disposed || state.disposed) return;
-      state.store.runTransaction(() => {
-        if (goModulePath) {
-          state.store.setMeta("go_module_path", goModulePath);
-        } else {
-          state.store.db.prepare("DELETE FROM meta WHERE key='go_module_path'").run();
-        }
-        state.store.setMeta("truncated", scan.truncated ? "1" : "0");
-        state.store.setMeta("last_indexed_at", String(now));
-      });
-    } else {
-      state.store.setMeta("last_indexed_at", String(now));
-    }
-
-    if (removedPaths.length > 0 || updatedPayloads.length > 0) {
-      const shouldRebuildAll =
-        allUpdatedOrFullThreshold(updatedPayloads.length, scan.files.length) &&
-        state.refsByFile.size >= scan.files.length * 0.5;
-      if (shouldRebuildAll) {
-        await this.rebuildWorkspaceEdges(state, goModulePath);
-      } else if (updatedPayloads.length > 0) {
-        await this.rebuildEdgesForSubset(
-          state,
-          updatedPayloads.map((p) => p.meta.filePath),
-          goModulePath,
-        );
-      }
-    } else if (state.store.getStats().edgeCount === 0) {
-      await this.rebuildWorkspaceEdges(state, goModulePath);
-    }
+  private async performFullIndex(state: WorkspaceState, token: number): Promise<void> {
+    const result = await runFullIndexPass({
+      workspacePath: state.workspacePath,
+      store: state.store,
+      ready: state.ready,
+      refsByFile: state.refsByFile,
+      maxFiles: this.maxFiles,
+      maxFileBytes: this.maxFileBytes,
+      concurrency: this.concurrency,
+      extraIgnore: this.extraIgnore,
+      logger: this.logger,
+      isInterrupted: () => this.isRunInterrupted(state, token),
+      onProgress: () => this.notifyStatus(state.workspacePath),
+      onScanError: (error) => {
+        state.lastError = error instanceof Error ? error.message : String(error);
+      },
+      rebuildEdges: (input) => this.rebuildEdgesAfterPass(state, input),
+    });
+    if (!result.completed) return;
 
     state.ready = true;
-    state.lastIndexedAt = now;
+    state.lastIndexedAt = result.lastIndexedAt ?? Date.now();
     state.backgroundResumed = true;
+    state.lastError = null;
+    state.indexBytes = null;
     ensureStructuralFileSummaries(state.store, () => this.disposed || state.disposed);
     state.store.checkpointWal("PASSIVE");
     // 全量索引会删掉大量旧 chunk（文件改名、内容变化），是碎片产生的主要时刻。
@@ -641,95 +674,37 @@ export class ContextIndexer implements ContextEngine {
     this.scheduleVectorIndexing(state);
   }
 
+  /** 扫描收尾后的边重建：子集/整体由本轮变更量决定，随后按 target_symbol 重绑。 */
+  private async rebuildEdgesAfterPass(
+    state: WorkspaceState,
+    input: { updatedFiles: readonly string[]; removedFiles: readonly string[]; shouldRebuildAll: boolean },
+  ): Promise<void> {
+    const changedFiles = [...input.updatedFiles, ...input.removedFiles];
+    if (changedFiles.length === 0 && !input.shouldRebuildAll) return;
+    const symbolsByFile = loadAllSymbolsGroupedByFile(state.store);
+    const edgeInput = {
+      workspacePath: state.workspacePath,
+      store: state.store,
+      refsByFile: state.refsByFile,
+      logger: this.logger,
+      knownGoModulePath: state.store.getMeta("go_module_path"),
+    };
+    if (input.shouldRebuildAll) {
+      await rebuildWorkspaceEdges(edgeInput);
+    } else if (input.updatedFiles.length > 0) {
+      await rebuildEdgesForSubset({ ...edgeInput, sourceFiles: input.updatedFiles, symbolsByFile });
+    }
+    if (changedFiles.length > 0) {
+      reconcileEdgeTargets({ store: state.store, symbolsByFile, changedFiles });
+    }
+  }
+
   private syncExternalReadyFlag(state: WorkspaceState): void {
     if (state.ready) return;
     const stats = state.store.getStats();
     if (stats.fileCount > 0) {
       state.ready = true;
       state.lastIndexedAt = stats.lastIndexedAt;
-    }
-  }
-
-  private async rebuildEdgesForSubset(
-    state: WorkspaceState,
-    sourceFiles: readonly string[],
-    knownGoModulePath?: string | null,
-  ): Promise<void> {
-    if (this.disposed || state.disposed || sourceFiles.length === 0) return;
-    const allFiles = loadAllFilesForGraph(state.store);
-    if (allFiles.length === 0) return;
-    const knownPaths = new Set(allFiles.map((f) => f.path));
-    const symbolsByFile = loadAllSymbolsGroupedByFile(state.store);
-    const configResolver = await buildWorkspaceConfigResolver(state.workspacePath, [...knownPaths]);
-    const goModulePath =
-      knownGoModulePath !== undefined ? knownGoModulePath : state.store.getMeta("go_module_path");
-
-    const fileMap = new Map(allFiles.map((f) => [f.path, f]));
-    const subsetInputs = sourceFiles
-      .map((path) => fileMap.get(path))
-      .filter((f): f is NonNullable<typeof f> => Boolean(f))
-      .map((file) => ({
-        filePath: file.path,
-        imports: file.imports,
-        references: state.refsByFile.get(file.path) ?? [],
-      }));
-    if (subsetInputs.length === 0) return;
-
-    const { edges } = resolveAllWorkspaceEdges({
-      files: subsetInputs,
-      symbolsByFile,
-      knownPaths,
-      goModulePath,
-      configResolver,
-    });
-
-    const grouped = new Map<string, import("./contract.js").ContextEdge[]>();
-    for (const s of sourceFiles) grouped.set(s, []);
-    for (const edge of edges) {
-      grouped.get(edge.sourceFile)?.push(edge);
-    }
-    state.store.runTransaction(() => {
-      state.store.replaceEdgesForFiles(grouped);
-    });
-  }
-
-  private async rebuildWorkspaceEdges(
-    state: WorkspaceState,
-    knownGoModulePath?: string | null,
-  ): Promise<void> {
-    if (this.disposed || state.disposed) return;
-    const allFiles = loadAllFilesForGraph(state.store);
-    if (allFiles.length === 0) return;
-
-    const knownPaths = new Set(allFiles.map((f) => f.path));
-    const symbolsByFile = loadAllSymbolsGroupedByFile(state.store);
-    const configResolver = await buildWorkspaceConfigResolver(state.workspacePath, [...knownPaths]);
-    const goModulePath =
-      knownGoModulePath !== undefined ? knownGoModulePath : state.store.getMeta("go_module_path");
-
-    const fileInputs = allFiles.map((file) => ({
-      filePath: file.path,
-      imports: file.imports,
-      references: state.refsByFile.get(file.path) ?? [],
-    }));
-    const { edges } = resolveAllWorkspaceEdges({
-      files: fileInputs,
-      symbolsByFile,
-      knownPaths,
-      goModulePath,
-      configResolver,
-    });
-
-    state.store.runTransaction(() => {
-      state.store.clearAllEdgesInTransaction();
-    });
-    for (let i = 0; i < edges.length; i += EDGE_WRITE_BATCH_SIZE) {
-      if (this.disposed || state.disposed) return;
-      const slice = edges.slice(i, i + EDGE_WRITE_BATCH_SIZE);
-      state.store.runTransaction(() => {
-        state.store.insertEdgesBatchInTransaction(slice);
-      });
-      await yieldToEventLoop();
     }
   }
 
@@ -766,9 +741,6 @@ export class ContextIndexer implements ContextEngine {
   }
 }
 
-function allUpdatedOrFullThreshold(updatedCount: number, totalScanned: number): boolean {
-  return updatedCount > Math.max(50, totalScanned * 0.5);
-}
 
 function resolveWorkspaceCacheDir(
   baseCacheDir: string | null | undefined,

@@ -11,11 +11,13 @@ import {
   PROMPT_ENHANCE_MAX_AGENTIC_HOPS,
   PROMPT_ENHANCE_REPO_MAP_TOKENS,
   PROMPT_ENHANCE_SNIPPET_MAX_CHARS,
+  buildEnhanceCitationRecoveryInstruction,
   buildEnhanceInitialUserMessage,
   chooseEnhanceStrategy,
   clampEnhanceText,
   collectEnhanceFocusFiles,
   collectUsedExternalSources,
+  createEnhanceDeltaCoalescer,
   extractEnhanceToolQueryPreview,
   formatEnhanceAnchor,
   formatEnhanceLineage,
@@ -77,13 +79,17 @@ export function createCliPromptEnhancerService(input: {
       const startedAt = Date.now();
       const controller = new AbortController();
       controllers.set(request.requestId, controller);
+      // 同 host 侧：逐 token emit 会让 TUI 每帧重排整段草稿，这里按 ~16ms 合并。
+      const deltas = createEnhanceDeltaCoalescer({
+        emit: (text) => emit({ requestId: request.requestId, type: "delta", text }),
+      });
       emit({ requestId: request.requestId, type: "started" });
       try {
         emit({
           requestId: request.requestId,
           type: "progress",
           stage: "collecting_context",
-          message: "Collecting workspace index anchors",
+          message: "Searching the workspace index for draft anchors",
         });
 
         const focusFiles = collectEnhanceFocusFiles(request);
@@ -174,39 +180,42 @@ export function createCliPromptEnhancerService(input: {
         tracker.lineageCommits = lineageRes.indexedCommits;
         const anchors = queryRes.items.slice(0, PROMPT_ENHANCE_ANCHOR_LIMIT);
         recordEnhanceAnchorEvidence(tracker, anchors);
+        if (anchors.length === 0 || queryRes.indexMiss === true) {
+          // 冷启动可见性：索引未就绪时不再静默停在 collecting_context。
+          emit({
+            requestId: request.requestId,
+            type: "progress",
+            stage: "collecting_context",
+            message:
+              "Workspace index has no anchors yet (cold start or still building); switching to multi-hop tool exploration",
+          });
+        }
         const topLineageScore = lineageRes.items[0]?.score ?? 0;
         const lineage = lineageRes.items
           .slice(0, PROMPT_ENHANCE_LINEAGE_LIMIT)
           .filter((c) => c.score >= Math.max(1, topLineageScore * 0.3));
 
         const strategy = chooseEnhanceStrategy(request, anchors);
-        let repoMapText: string | undefined;
-        if (strategy === "agentic" && engine) {
+        if (strategy === "agentic") {
           emit({
             requestId: request.requestId,
             type: "progress",
             stage: "retrieving",
-            message: "Loading repository symbol map",
+            message: "Sending anchor manifest; function bodies load on demand via read_symbol_slice",
           });
-          const map = await engine
-            .getRepoSymbolMap({
-              workspacePath: request.workspacePath,
-              ...(focusFiles ? { focusFiles } : {}),
-              budgetTokens: PROMPT_ENHANCE_REPO_MAP_TOKENS,
-            })
-            .catch(() => null);
-          repoMapText = map?.text;
         }
         if (controller.signal.aborted) return;
 
+        // 决策（M5）：agentic 初始消息只发锚点清单，RepoMap 正文交给 get_repo_map 按需拉取；
+        // fast 路径没有工具，仍保留内联 snippet。
         const userSeed = buildEnhanceInitialUserMessage({
           request,
           anchors,
           lineage,
-          repoMapText,
           resolvedDiff: request.uncommittedDiff?.trim() || undefined,
           externalSourceNonce,
           externalSources,
+          anchorMode: strategy === "agentic" ? "manifest" : "inline",
         });
 
         let finalText = "";
@@ -231,7 +240,7 @@ export function createCliPromptEnhancerService(input: {
               onTextDelta: (delta) => {
                 if (controller.signal.aborted || !delta) return;
                 streamedChars += delta.length;
-                emit({ requestId: request.requestId, type: "delta", text: delta });
+                deltas.push(delta);
               },
             }),
           );
@@ -250,7 +259,10 @@ export function createCliPromptEnhancerService(input: {
             description: t.description,
             inputSchema: t.inputSchema,
           }));
-          for (let hop = 1; hop <= PROMPT_ENHANCE_MAX_AGENTIC_HOPS - 1; hop += 1) {
+          const explorationHops = PROMPT_ENHANCE_MAX_AGENTIC_HOPS - 1;
+          // 守卫当循环控制器：合成前最多用一跳核实被守卫判死的引用（与 host 侧一致）。
+          let citationRecoveryUsed = false;
+          for (let hop = 1; hop <= explorationHops; hop += 1) {
             if (controller.signal.aborted) return;
             hopsUsed = hop;
             emit({
@@ -273,7 +285,33 @@ export function createCliPromptEnhancerService(input: {
             if (controller.signal.aborted) return;
             const calls = normalizeEnhanceToolCalls(hopRes.toolCalls);
             if (calls.length === 0) {
-              finalText = hopRes.text.trim();
+              const candidate = hopRes.text.trim();
+              if (!citationRecoveryUsed && hop < explorationHops && candidate) {
+                const probe = guardEnhanceCitations({
+                  text: candidate,
+                  tracker,
+                  request,
+                  externalSourceNonce,
+                });
+                if (probe.strippedCitationCount > 0 && probe.strippedCitations.length > 0) {
+                  citationRecoveryUsed = true;
+                  emit({
+                    requestId: request.requestId,
+                    type: "progress",
+                    stage: "agentic_hop",
+                    hop,
+                    maxHops: PROMPT_ENHANCE_MAX_AGENTIC_HOPS,
+                    message: `Verifying ${probe.strippedCitationCount} unconfirmed citation(s) before synthesis`,
+                  });
+                  messages.push({ role: "assistant", content: hopRes.text });
+                  messages.push({
+                    role: "user",
+                    content: buildEnhanceCitationRecoveryInstruction(probe.strippedCitations),
+                  });
+                  continue;
+                }
+              }
+              finalText = candidate;
               break;
             }
             messages.push({ role: "assistant", content: hopRes.text, toolCalls: calls });
@@ -323,7 +361,7 @@ export function createCliPromptEnhancerService(input: {
                 onTextDelta: (delta) => {
                   if (controller.signal.aborted || !delta) return;
                   streamedChars += delta.length;
-                  emit({ requestId: request.requestId, type: "delta", text: delta });
+                  deltas.push(delta);
                 },
               }),
             );
@@ -371,15 +409,19 @@ export function createCliPromptEnhancerService(input: {
           ...(externalRetrievalStatus ? { externalRetrievalStatus } : {}),
           durationMs: Date.now() - startedAt,
         };
+        // done 前先 flush：delta 合并窗口里可能还压着最后一帧字符。
+        deltas.flush();
         emit({ requestId: request.requestId, type: "done", text: finalText, metadata });
       } catch (error) {
         if (controller.signal.aborted) return;
+        deltas.dispose();
         emit({
           message: error instanceof Error ? error.message : String(error),
           requestId: request.requestId,
           type: "error",
         });
       } finally {
+        deltas.dispose();
         controllers.delete(request.requestId);
       }
     },
@@ -444,9 +486,15 @@ async function runCliToolCall(
       case "search_symbols": {
         const query = typeof args.query === "string" ? args.query.trim() : "";
         if (!query) return "Error: query required";
+        // 修复原因：CLI runner 之前只透传 query/limit，模型给的 focus_files 排序线索被静默丢弃，
+        // 同一跳 prompt 在 host 与 CLI 上召回排序不一致。这里与 host 侧同构。
+        const focusFiles = Array.isArray(args.focus_files)
+          ? args.focus_files.filter((x): x is string => typeof x === "string")
+          : undefined;
         const res = await engine!.queryContext({
           workspacePath,
           query,
+          ...(focusFiles && focusFiles.length > 0 ? { focusFiles } : {}),
           limit: typeof args.limit === "number" ? Math.min(20, Math.max(1, args.limit)) : 8,
         });
         if (res.usedVectors) tracker.usedVectors = true;
@@ -470,12 +518,16 @@ async function runCliToolCall(
           recordEnhanceRangeEvidence(tracker, s.filePath, s.line, s.line);
           recordEnhanceUrlEvidence(tracker, s.text);
         }
-        return (
-          [
-            ...res.definitions.map((d) => formatEnhanceAnchor(d)),
-            ...res.callSites.map((s) => `- \`${s.filePath}:${s.line}\` [${s.kind}] ${s.text}`),
-          ].join("\n") || "(none)"
-        );
+        // 修复原因：CLI 输出丢了 callerSymbol，模型看不出调用点属于哪个函数，
+        // 与 host 侧 `[kind in caller]` 注释格式不一致。这里对齐 host 输出结构。
+        const defsText = res.definitions.map((d) => formatEnhanceAnchor(d)).join("\n");
+        const sitesText = res.callSites
+          .map(
+            (s) =>
+              `- \`${s.filePath}:${s.line}\` [${s.kind}${s.callerSymbol ? ` in ${s.callerSymbol}` : ""}] ${s.text}`,
+          )
+          .join("\n");
+        return `Definitions:\n${defsText || "(none)"}\n\nReferences (${res.callSites.length}):\n${sitesText || "(none)"}`;
       }
       case "read_symbol_slice": {
         const fp = typeof args.file_path === "string" ? args.file_path.trim() : "";
@@ -486,6 +538,11 @@ async function runCliToolCall(
           return "Error: path outside workspace";
         }
         const raw = await readFile(abs, "utf8");
+        // 修复原因：CLI 侧只按 utf8 读，二进制文件会以替换字符(NUL/和乱码)进入模型上下文，
+        // 既污染证据又可能触发引用守卫。与 host 侧 readTextFile.isBinary 行为对齐。
+        if (looksLikeBinaryText(raw)) {
+          return `File is binary: ${rel.replace(/\\/g, "/")}`;
+        }
         const lines = raw.split(/\r?\n/u);
         const start = Math.max(
           1,
@@ -512,7 +569,11 @@ async function runCliToolCall(
       }
       case "search_git_lineage": {
         const query = typeof args.query === "string" ? args.query.trim() : "";
-        const res = await engine!.queryLineage({ workspacePath, query, limit: 3 });
+        if (!query) return "Error: query required";
+        // 修复原因：CLI 之前把 limit 硬编码成 3，忽略模型显式请求（host 侧默认 3、上限 6）。
+        const limit =
+          typeof args.limit === "number" ? Math.max(1, Math.min(6, Math.floor(args.limit))) : 3;
+        const res = await engine!.queryLineage({ workspacePath, query, limit });
         tracker.lineageCommits = Math.max(tracker.lineageCommits, res.indexedCommits);
         const formatted = formatEnhanceLineage(res.items);
         for (const commit of res.items) {
@@ -528,4 +589,22 @@ async function runCliToolCall(
   } catch (error) {
     return `Tool failed: ${error instanceof Error ? error.message : String(error)}`;
   }
+}
+
+/**
+ * 启发式二进制判定：出现 NUL 字节，或替换字符占比过高，就按二进制处理。
+ *
+ * 为什么不用 mimetype：CLI 侧只有 readFile，没有 file-service 的 isBinary 元信息；
+ * 这里的判定只需覆盖"绝不把乱码塞进模型上下文"这一个安全底线。
+ */
+function looksLikeBinaryText(raw: string): boolean {
+  if (raw.length === 0) return false;
+  let replacements = 0;
+  for (let index = 0; index < raw.length; index += 1) {
+    const code = raw.charCodeAt(index);
+    // NUL 字节是二进制文件最强的信号；U+FFFD 是 utf8 解码失败留下的替换字符。
+    if (code === 0x0000) return true;
+    if (code === 0xfffd) replacements += 1;
+  }
+  return replacements / raw.length > 0.02;
 }

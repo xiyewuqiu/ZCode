@@ -5,9 +5,12 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { PromptEnhanceStreamEvent } from "@zcode/shared";
 import {
+  buildEnhanceCitationRecoveryInstruction,
   buildEnhanceInitialUserMessage,
+  createEnhanceDeltaCoalescer,
   disposeContextEngines,
   guardEnhanceCitations,
+  normalizeEnhanceToolCalls,
   type EnhanceEvidenceTracker,
 } from "@zcode/core";
 
@@ -64,7 +67,10 @@ describe("Prompt Enhancer V2 (CLI / Multi-Hop & Streaming)", () => {
       const fastDone = fastEvents.find(
         (e): e is Extract<PromptEnhanceStreamEvent, { type: "done" }> => e.type === "done",
       );
-      assert.deepEqual(fastDeltas, ["Fix ", "@src/auth.ts:1-3"]);
+      // M6：delta 现在按 ~16ms 合并成帧，同一拍的 token 会并成一条；
+      // 契约从"逐 token 帧"变成"文本不丢 + 帧数远小于 token 数"。
+      assert.equal(fastDeltas.join(""), "Fix @src/auth.ts:1-3");
+      assert.ok(fastDeltas.length <= 2);
       assert.equal(fastDone?.metadata?.strategy, "fast");
       assert.ok(fastDone?.metadata?.groundedFiles.includes("src/auth.ts"));
 
@@ -730,6 +736,147 @@ describe("Prompt Enhancer V2 (CLI / Multi-Hop & Streaming)", () => {
       );
       assert.ok(!events.some((event) => event.type === "done"));
       assert.equal(providerSignal?.aborted, true);
+    } finally {
+      await disposeContextEngines();
+      if (prevCacheRoot === undefined) delete process.env.ZCODE_CONTEXT_INDEX_ROOT;
+      else process.env.ZCODE_CONTEXT_INDEX_ROOT = prevCacheRoot;
+      rmSync(workspace, { recursive: true, force: true });
+      rmSync(cacheRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("coalesces streaming deltas without losing the final characters", async () => {
+    const emitted: string[] = [];
+    const coalescer = createEnhanceDeltaCoalescer({ emit: (chunk) => emitted.push(chunk) });
+    const tokens = Array.from({ length: 3_000 }, (_, index) => `t${index % 10}`);
+    for (const token of tokens) coalescer.push(token);
+    assert.equal(emitted.length, 0, "合并窗口内的 token 不应立即逐条发出");
+    coalescer.flush();
+    assert.equal(emitted.join(""), tokens.join(""));
+    assert.equal(emitted.length, 1, "同一拍应合并成一帧");
+    coalescer.dispose();
+  });
+
+  it("drops invalid and duplicate enhancer tool calls before execution", () => {
+    const calls = normalizeEnhanceToolCalls(
+      [
+        { id: "a", name: "search_symbols", input: { query: "validateSessionCookie" } },
+        // 同一工具同一参数：并行 hop 里模型经常复读，只保留第一次。
+        { id: "b", name: "search_symbols", input: { query: "validateSessionCookie" } },
+        // 缺必备参数：空 query 会被丢弃，不再浪费一跳换回 "Error: query required"。
+        { id: "c", name: "search_symbols", input: { query: "   " } },
+        // read_symbol_slice 的行号必须是数字。
+        { id: "d", name: "read_symbol_slice", input: { file_path: "src/auth.ts", start_line: "1" } },
+        {
+          id: "e",
+          name: "read_symbol_slice",
+          input: { file_path: "src/auth.ts", start_line: 1, end_line: 6 },
+        },
+        { id: "f", name: "get_repo_map", input: {} },
+        { id: "g", name: "search_git_lineage", input: { query: "cookie" } },
+        { id: "h", name: "get_repo_map", input: { focus_files: ["src/auth.ts"] } },
+      ],
+      6,
+    );
+    assert.deepEqual(
+      calls.map((call) => call.id),
+      ["a", "e", "f", "g", "h"],
+    );
+  });
+
+  it("sends an anchor manifest (no snippet bodies) in agentic mode", () => {
+    const body = "export function validateSessionCookie(raw: string) { return raw.startsWith('sid_'); }";
+    const request = {
+      requestId: "req-manifest",
+      workspacePath: "C:/workspace",
+      draft: "refactor cookie validation",
+    };
+    const anchors = [
+      {
+        filePath: "src/auth.ts",
+        startLine: 1,
+        endLine: 6,
+        symbolName: "validateSessionCookie",
+        signature: "export function validateSessionCookie(raw: string): boolean",
+        snippet: body,
+        score: 0.9,
+        matchReasons: ["symbol" as const],
+      },
+    ];
+    const inline = buildEnhanceInitialUserMessage({ request, anchors, lineage: [] });
+    const manifest = buildEnhanceInitialUserMessage({
+      request,
+      anchors,
+      lineage: [],
+      anchorMode: "manifest",
+    });
+
+    assert.ok(inline.includes("sid_"), "inline 模式仍要带正文，给无工具的快速路径");
+    assert.ok(!manifest.includes("sid_"), "manifest 模式不能内联函数体");
+    assert.ok(manifest.includes("`src/auth.ts:1-6`"), "清单必须给可 read_symbol_slice 的行区间");
+    assert.ok(manifest.includes("validateSessionCookie"), "清单必须给符号名");
+    assert.ok(manifest.length < inline.length);
+  });
+
+  it("reports citation violations and builds a recovery instruction for those paths", () => {
+    const tracker: EnhanceEvidenceTracker = {
+      groundedFiles: new Set(["src/auth.ts"]),
+      groundedSymbols: new Set(),
+      groundedRanges: new Map([["src/auth.ts", [{ start: 1, end: 6 }]]]),
+      groundedUrls: new Set(),
+      externalSources: new Map(),
+      usedVectors: false,
+      usedLiveDiff: false,
+      lineageCommits: 0,
+    };
+    const guarded = guardEnhanceCitations({
+      text: "Fix @src/auth.ts:40-60 and @src/ghost.ts:3-9.",
+      tracker,
+      request: { requestId: "req-violation", workspacePath: "C:/workspace", draft: "fix" },
+    });
+    assert.equal(guarded.strippedCitationCount, 2);
+    assert.deepEqual(
+      guarded.strippedCitations.map((violation) => ({
+        path: violation.path,
+        start: violation.startLine,
+        end: violation.endLine,
+      })),
+      [
+        { path: "src/auth.ts", start: 40, end: 60 },
+        { path: "src/ghost.ts", start: 3, end: 9 },
+      ],
+    );
+
+    const instruction = buildEnhanceCitationRecoveryInstruction(guarded.strippedCitations);
+    assert.match(instruction, /src\/auth\.ts:40-60/u);
+    assert.match(instruction, /src\/ghost\.ts:3-9/u);
+  });
+
+  it("surfaces a distinct cold-start progress message when the index has no anchors", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "zcode-cli-pe-cold-"));
+    const prevCacheRoot = process.env.ZCODE_CONTEXT_INDEX_ROOT;
+    const cacheRoot = mkdtempSync(join(tmpdir(), "zcode-cli-pe-cold-cache-"));
+    process.env.ZCODE_CONTEXT_INDEX_ROOT = cacheRoot;
+    try {
+      const service = createCliPromptEnhancerService({
+        generateText: async () => ({ text: "Rewritten prompt without citations." }),
+      });
+      const events: PromptEnhanceStreamEvent[] = [];
+      const unsubscribe = service.onDidEnhanceEvent((event) => events.push(event));
+      await service.enhance({
+        requestId: "req-cold",
+        workspacePath: workspace,
+        draft: "为什么这个空仓库里检索不到任何东西",
+        mode: "deep",
+      });
+      unsubscribe();
+      const progressMessages = events
+        .filter((event): event is Extract<PromptEnhanceStreamEvent, { type: "progress" }> => event.type === "progress")
+        .map((event) => event.message);
+      assert.ok(
+        progressMessages.some((message) => /no anchors yet/u.test(message)),
+        `expected a cold-start progress message, got ${JSON.stringify(progressMessages)}`,
+      );
     } finally {
       await disposeContextEngines();
       if (prevCacheRoot === undefined) delete process.env.ZCODE_CONTEXT_INDEX_ROOT;

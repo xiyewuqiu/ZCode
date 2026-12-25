@@ -17,6 +17,24 @@
 - **真流式**：底层 `workspace/generateText` 支持真流式增量通知（`stream: true`），模型侧基于 `model.streamText` 实时下发 token 增量；不兼容旧服务端时平滑降级为单包完成，不再硬切分假切片。
 - **自适应输出结构与严格事实约束**：不再对所有长草稿强制套用僵化的固定四段中文大标题，而是依据任务类型（Bug 修复、特性开发、架构重构、调查问答）输出结构清晰、可直接执行的规范/提示词；系统指令严禁虚构任何未在现场输入或工具检索结果中出现的路径、符号或行号。
 
+## 增强期间的输入框行为（M6：单次透明改写）
+
+对齐 Augment 的交互模型：**增强期间输入框正文逐字不变，完成后一次性写入**。
+
+- 流式 `delta` 只累积在 UI 状态机里，服务侧按 ~16ms 合并成帧，UI 侧再按一帧节流后进入 Composer 上方的**只读预览浮层**（`pointer-events-none`，不抢焦点与选区），正文与进度时间线都在那里展示。
+- 旧实现每个 delta 都 `setText`，而 `setText` 会清空并重建整棵 Lexical 文档，20k 字时是 O(n²) 同步重排——这是长文本增强卡死的根因，已移除。
+- `done` 只做一次 `setTextWithPluginMentions` 写入（一次增强 = 一步撤销），保留 plugin mention 节点。
+- `Esc` / 停止按钮取消时用增强前的草稿快照恢复：优先 `editorStateJson`（`restorePersistedComposerDraftIntoInput`：setEditorStateJson -> setMention -> setText），mention 节点逐字还原。
+- 流式期间不再用"期望文本"比对判定用户接管：此时编辑器不会被程序写，任何 `onChange` 都是真实用户输入，直接停止增强、保留用户内容并丢弃这次增强的快照。
+- `progress` 事件进入可展开的时间线（阶段 / 跳数 / 工具名 / 查询），不再压缩成一个会变的标签；完成后的证据胶囊额外展示 `groundedSymbols`、`strippedCitationCount`、`strippedExternalUrlCount`、`externalRetrievalStatus` 与 `lineageCommits`。
+- TUI 同样按 ~80ms 合并草稿回填，并把 `progress` 写入状态行（此前被丢弃）。
+
+## 上下文注入与检索预算（M5/M6）
+
+- **初始消息只发清单**：agentic 路径的种子消息只给 `path:start-end` + 符号 + 一行理由，函数体交给 `read_symbol_slice` 按需拉取；RepoMap 正文交给 `get_repo_map`。Fast 路径没有工具，仍内联有界 snippet；既有 token/字符上限作为兜底保留。
+- **工具调用收敛**：`normalizeEnhanceToolCalls` 丢弃缺必备参数的调用、去重"同工具同参数"、每跳限流；CLI runner 与 host runner 行为对齐（`focus_files` 透传、`trace_references` 输出保留 caller、`read_symbol_slice` 二进制守卫、`search_git_lineage` 尊重 `limit`）。
+- **引用守卫当循环控制器**：模型宣布完成时先探测一次守卫；若终稿会被剥掉引用，就把这些精确路径交回模型多花一跳核实，最终守卫仍然执行。正常路径下 `strippedCitationCount` 应为 0。
+
 ## 引用证据守卫（确定性执行）
 
 - 最终文本在 `done` 前经过共享的 `guardEnhanceCitations`：只保留已验证的 `@path:start-end`；文件已验证但区间未记录时降级为 `@path`；未出现过的路径去掉 `@` 与行号，保留正文。

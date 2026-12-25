@@ -1,5 +1,6 @@
 import type { Node } from "web-tree-sitter";
-import type { ContextEdgeKind, ContextLanguage } from "../contract.js";
+import type { ContextEdgeKind } from "../contract.js";
+import type { ContextLanguage } from "../languages.js";
 import type { ExtractedReferenceDraft, ExtractedSymbolDraft } from "./shared.js";
 
 const MAX_VISITED_AST_NODES = 25_000;
@@ -256,7 +257,13 @@ export function extractAstReferences(
         parentType !== "type_spec" &&
         parentType !== "struct_item" &&
         parentType !== "enum_item" &&
-        parentType !== "trait_item"
+        parentType !== "trait_item" &&
+        // C/C++ 的类型定义节点：跳过声明本身，避免每个 struct/class 都产生自引用边。
+        parentType !== "struct_specifier" &&
+        parentType !== "class_specifier" &&
+        parentType !== "union_specifier" &&
+        parentType !== "enum_specifier" &&
+        parentType !== "type_definition"
       ) {
         pushRef(node.text, "type_ref", line);
       }

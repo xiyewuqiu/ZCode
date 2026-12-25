@@ -56,7 +56,15 @@ export function endLineOf(node: Node): number {
   return node.endPosition.row + 1;
 }
 
-const COMMENT_NODE_TYPES = new Set(["comment", "line_comment", "block_comment"]);
+const COMMENT_NODE_TYPES = new Set([
+  "comment",
+  "line_comment",
+  "block_comment",
+  // Dart 用 `documentation_comment`；Kotlin/Swift grammar 用 `multiline_comment`
+  // 表示块注释。漏掉它们会让新语言的文档注释无法并入切片与符号起始行。
+  "documentation_comment",
+  "multiline_comment",
+]);
 
 /**
  * 向上查找紧邻声明前方的文档注释首行（1-based）：
@@ -120,6 +128,27 @@ export function declarationSignature(source: string, node: Node): string {
 export function memberSignature(source: string, node: Node, nameNode: Node): string {
   const body = node.childForFieldName("body");
   return signatureSlice(source, nameNode.startIndex, body ? body.startIndex : node.endIndex);
+}
+
+/**
+ * 声明签名：截到首个指定类型的子节点之前。
+ *
+ * Kotlin/Swift/Dart 等 grammar 的 body 不是字段（或是签名节点的兄弟节点），
+ * `declarationSignature` 会退化成把整个函数体当签名；这里按节点类型找边界。
+ */
+export function signatureBeforeFirst(
+  source: string,
+  node: Node,
+  types: ReadonlySet<string>,
+): string {
+  let end = node.endIndex;
+  for (const child of node.namedChildren) {
+    if (child && types.has(child.type)) {
+      end = child.startIndex;
+      break;
+    }
+  }
+  return signatureSlice(source, node.startIndex, end);
 }
 
 export function readName(node: Node): string | null {

@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import type { Node } from "web-tree-sitter";
-import type { ContextChunk, ContextLanguage, ContextSymbol } from "./contract.js";
+import type { ContextChunk, ContextSymbol } from "./contract.js";
 import { findLeadingDocStartLine } from "./extract/shared.js";
+import { CONTEXT_CONTAINER_NODE_TYPES, type ContextLanguage } from "./languages.js";
 
 /**
  * cAST（AST 结构感知递归切片）：
@@ -17,24 +18,16 @@ const MAX_CHUNK_LINES = 88;
 const TEXT_OVERLAP_LINES = 4;
 const MAX_CHUNKS_PER_FILE = 320;
 
-const COMMENT_TYPES = new Set(["comment", "line_comment", "block_comment"]);
-const CONTAINER_NODE_TYPES = new Set([
-  "export_statement",
-  "decorated_definition",
-  "class_declaration",
-  "abstract_class_declaration",
-  "class_definition",
-  "internal_module",
-  "module",
-  "impl_item",
-  "trait_item",
-  "mod_item",
-  "function_declaration",
-  "function_definition",
-  "function_item",
-  "method_definition",
-  "method_declaration",
+const COMMENT_TYPES = new Set([
+  "comment",
+  "line_comment",
+  "block_comment",
+  "documentation_comment",
+  "multiline_comment",
 ]);
+// 容器节点类型由语言注册表统一派生：新增语言只需要改 languages.ts，
+// 不再在这里维护第二份硬编码集合（漏改会让大文件切分退化成一刀切）。
+const CONTAINER_NODE_TYPES = CONTEXT_CONTAINER_NODE_TYPES;
 
 interface Span {
   startLine: number;

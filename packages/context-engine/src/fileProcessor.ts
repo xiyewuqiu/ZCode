@@ -4,9 +4,9 @@ import { join } from "node:path";
 import type {
   ContextChunk,
   ContextEngineLogger,
-  ContextLanguage,
   ContextSymbol,
 } from "./contract.js";
+import type { ContextLanguage } from "./languages.js";
 import { buildFileChunks } from "./chunker.js";
 import {
   extractSymbols,
@@ -33,7 +33,15 @@ export interface FileProcessOutcome {
 export async function processWorkspaceFile(input: {
   workspacePath: string;
   entry: ScannedFile;
-  prev: { mtimeMs: number; size: number; sha256: string } | undefined;
+  prev:
+    | {
+        mtimeMs: number;
+        size: number;
+        sha256: string;
+        language?: ContextLanguage | null;
+        textOnly?: boolean;
+      }
+    | undefined;
   maxFileBytes: number;
   logger: ContextEngineLogger;
 }): Promise<FileProcessOutcome> {
@@ -41,6 +49,10 @@ export async function processWorkspaceFile(input: {
   const absolutePath = join(workspacePath, entry.path);
   let mtimeMs = 0;
   let size = 0;
+  // 降级文件（有 grammar 但上次 AST 解析失败）必须重新尝试：
+  // 首次解析失败会记 text_only=1，若此后一直按 mtime/hash 跳过，
+  // 这份文件就永远没有符号（历史库里实测有 146 个 TS 文件被这样“焊死”）。
+  const degraded = Boolean(prev && prev.textOnly === true && prev.language);
   try {
     const info = await stat(absolutePath);
     if (!info.isFile() || info.size === 0 || info.size > maxFileBytes) {
@@ -49,7 +61,7 @@ export async function processWorkspaceFile(input: {
     mtimeMs = info.mtimeMs;
     size = info.size;
     // 一级快筛：mtimeMs 与 size 均未变且已在库中有完整记录时，直接零读盘跳过。
-    if (prev && prev.size === size && Math.abs(prev.mtimeMs - mtimeMs) < 1) {
+    if (!degraded && prev && prev.size === size && Math.abs(prev.mtimeMs - mtimeMs) < 1) {
       return { status: "unchanged", filePath: entry.path, references: [] };
     }
   } catch {
@@ -67,7 +79,7 @@ export async function processWorkspaceFile(input: {
   }
 
   const sha256 = createHash("sha256").update(buffer).digest("hex");
-  if (prev && prev.sha256 === sha256) {
+  if (!degraded && prev && prev.sha256 === sha256) {
     return { status: "hash_matched_mtime", filePath: entry.path, references: [], mtimeMs };
   }
 

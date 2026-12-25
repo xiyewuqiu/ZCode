@@ -30,7 +30,11 @@ export type ContextQueryMatchReason =
   | "cochange"
   | "focus_proximity"
   | "dirty_overlay"
-  | "recency";
+  | "recency"
+  /** 索引缺席时的字面量扫盘命中（v3）。 */
+  | "literal"
+  /** 索引缺席时的正则扫盘命中（v3）。 */
+  | "regex";
 
 /** 未保存或已修改但尚未刷新进磁盘索引的工作区覆盖内容。 */
 export interface ContextDirtyFileOverlay {
@@ -85,8 +89,11 @@ export interface ContextQueryInput {
   /** 工作区相对路径；命中的文件与相邻调用链排在同分结果之前。 */
   focusFiles?: readonly string[];
   limit?: number;
-  /** 检索策略；默认 hybrid（词法 FTS5 + Trigram + 符号调用图 + 可选量化向量）。 */
-  mode?: "hybrid" | "lexical" | "semantic" | "symbol";
+  /**
+   * 检索策略；默认 hybrid（词法 FTS5 + Trigram + 符号调用图 + 可选量化向量）。
+   * `literal` / `regex` 是 v3 的精确检索路：优先走索引候选，索引缺席时退化为有界扫盘。
+   */
+  mode?: "hybrid" | "lexical" | "semantic" | "symbol" | "literal" | "regex";
   /** 显式跳过网络 Rerank 精排（默认不跳过；内部低延迟场景按需指定）。 */
   disableRerank?: boolean;
   /** 内存级覆盖文件内容（例如未提交修改、当前编辑草稿）。 */
@@ -116,6 +123,8 @@ export interface ContextQueryResult {
   usedRerank?: boolean;
   /** 本轮查询是否命中了文件级语义摘要向量。 */
   usedFileSummaries?: boolean;
+  /** v3：索引缺席时退回有界扫盘（结果来自磁盘实时读取，不是索引）。 */
+  indexMiss?: boolean;
 }
 
 export type ContextEdgeKind = "import" | "call" | "type_ref" | "jsx";
@@ -166,6 +175,10 @@ export interface RepoMapResult {
 /** 索引状态只读快照；UI 据此展示胶囊并决定是否触发刷新。 */
 export interface ContextStatusSnapshot {
   workspacePath: string;
+  /** v3：身份隔离键；旧 Host 缺省时按 workspacePath 处理。 */
+  workspaceIdentity?: string;
+  /** v3：产生该快照的 Host 标识（本机或远程 endpoint）；全局管理页用于区分同名路径。 */
+  hostKey?: string;
   ready: boolean;
   indexing: boolean;
   fileCount: number;
@@ -185,6 +198,43 @@ export interface ContextStatusSnapshot {
   lineageCommits?: number;
   /** Git 历史索引是否在后台运行；与代码索引解耦。 */
   lineageIndexing?: boolean;
+  /** v3：扫描是否因 maxFiles 截断；true 时「没找到」不可当作事实。 */
+  truncated?: boolean;
+  /** v3：无 grammar、按文本降级索引的文件数（不是失败）。 */
+  degradedFileCount?: number;
+  /** v3：读取/解析失败的文件数。 */
+  failedFileCount?: number;
+  /** v3：显式生命周期状态；旧 Host 缺省时由 indexing/ready 推导。 */
+  indexState?: "idle" | "building" | "paused" | "error";
+  /** v3：最近一次失败原因（可恢复错误也要可见）。 */
+  lastError?: string;
+  /** v3：该工作区索引库的磁盘占用（字节）。 */
+  indexBytes?: number;
+  /** v3：已注册 grammar 的语言 id 列表。 */
+  languages?: string[];
+  /** v3：worktree 级身份（同一仓库多 worktree 不串索引）。 */
+  worktreeKey?: string;
+  /** v3：各检索通道的就绪度；用于「没找到」的可信度判断。 */
+  readyChannels?: {
+    fts: boolean;
+    symbols: boolean;
+    vectors: boolean;
+    graph: boolean;
+  };
+  /**
+   * v3 M4：该工作区是否已在索引根注册表里显式启用。
+   *
+   * 默认 `false` 是产品事实（打开项目/读状态都不建库）；旧 Host 缺省该字段时，
+   * 调用方按 `true` 兼容旧行为——那时根本不存在「未启用」这个状态。
+   */
+  indexEnabled?: boolean;
+}
+
+/** v3：索引根目录信息，供管理页展示与迁移。 */
+export interface ContextIndexRootInfo {
+  root: string;
+  workspaceCount: number;
+  totalBytes: number;
 }
 
 /**

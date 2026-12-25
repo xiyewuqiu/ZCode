@@ -8,9 +8,9 @@ import type {
   ContextQueryResult,
   ContextRerankProvider,
   ContextSymbol,
-  ContextSymbolKind,
 } from "./contract.js";
 import { buildFileChunks } from "./chunker.js";
+import { executeExactQuery } from "./exactQuery.js";
 import { extractSymbols } from "./extract/index.js";
 import { detectFileKind } from "./languages.js";
 import { dirnamePosix, toWorkspaceRelative } from "./paths.js";
@@ -21,6 +21,12 @@ import {
   searchQuantizedVectors,
 } from "./quantizedVectors.js";
 import { expandQuery } from "./queryExpansion.js";
+import {
+  clampSnippet,
+  isContextSymbolKind,
+  MAX_ITEMS_PER_FILE,
+  MAX_SNIPPET_LINES,
+} from "./snippet.js";
 import type { ContextSqliteStore, StoredChunkRow } from "./sqliteStore.js";
 import {
   findChunksForRange,
@@ -58,9 +64,6 @@ import { withSyntaxTree } from "./treeSitter.js";
 const DEFAULT_LIMIT = 12;
 const MAX_LIMIT = 50;
 const RRF_K = 60;
-const MAX_SNIPPET_CHARS = 3_600;
-const MAX_SNIPPET_LINES = 85;
-const MAX_ITEMS_PER_FILE = 3;
 
 const WEIGHT_SYMBOL_EXACT = 3.2;
 const WEIGHT_FTS_BM25 = 2.1;
@@ -86,6 +89,19 @@ export interface HybridQueryOptions {
   embeddingProvider?: ContextEmbeddingProvider | null;
   rerankProvider?: ContextRerankProvider | null;
   logger: ContextEngineLogger;
+  /**
+   * 索引是否就绪（v3 literal/regex 用）。
+   *
+   * 未就绪时索引里可能是半成品，"没命中" 不可信——literal/regex 直接走有界扫盘。
+   * 缺省（undefined）视为按库内是否有 chunk 自行判断，兼容独立调用 hybridQuery 的场景。
+   */
+  indexReady?: boolean;
+  /** 扫盘文件上限（与建库 scanner 的 maxFiles 保持一致）。 */
+  maxScanFiles?: number;
+  /** 扫盘单文件字节上限。 */
+  maxFileBytes?: number;
+  /** 额外 ignore 规则（.zcodeignore 之外的调用方配置）。 */
+  extraIgnore?: readonly string[];
 }
 
 export async function executeHybridQuery(
@@ -115,6 +131,26 @@ export async function executeHybridQuery(
     if (rel && typeof overlay.content === "string") {
       overlayByPath.set(rel, overlay.content);
     }
+  }
+
+  // ---------- v3 M1：literal / regex 独立检索路 ----------
+  // 默认 hybrid 路径一个字节都不改；只有显式 mode 才进入这条更严格的「验证命中」路线。
+  if (mode === "literal" || mode === "regex") {
+    return executeExactQuery({
+      store,
+      queryInput: input,
+      mode,
+      rawQuery,
+      limit,
+      overlayByPath,
+      deps: {
+        logger: options.logger,
+        indexReady: options.indexReady,
+        maxScanFiles: options.maxScanFiles,
+        maxFileBytes: options.maxFileBytes,
+        extraIgnore: options.extraIgnore,
+      },
+    });
   }
 
   const candidates = new Map<string, CandidateAccumulator>();
@@ -474,7 +510,6 @@ export async function executeHybridQuery(
     ...(usedFileSummaries ? { usedFileSummaries: true } : {}),
   };
 }
-
 async function scoreDirtyOverlays(input: {
   overlayByPath: ReadonlyMap<string, string>;
   terms: readonly string[];
@@ -624,16 +659,6 @@ function fallbackFocusResult(
   };
 }
 
-function clampSnippet(text: string): string {
-  const lines = text.split(/\r?\n/u);
-  const sliced =
-    lines.length > MAX_SNIPPET_LINES
-      ? `${lines.slice(0, MAX_SNIPPET_LINES).join("\n")}\n...`
-      : text;
-  if (sliced.length <= MAX_SNIPPET_CHARS) return sliced;
-  return `${sliced.slice(0, MAX_SNIPPET_CHARS)}\n...`;
-}
-
 function buildProximity(workspacePath: string, focusFiles: readonly string[]): Map<string, number> {
   const proximity = new Map<string, number>();
   const bump = (key: string, weight: number): void => {
@@ -673,18 +698,6 @@ export function normalizeOverlayKey(
 ): string | null {
   return toWorkspaceRelative(workspacePath, overlay.filePath);
 }
-
-const CONTEXT_SYMBOL_KIND_SET: ReadonlySet<string> = new Set<ContextSymbolKind>([
-  "class",
-  "function",
-  "method",
-  "interface",
-  "type",
-  "enum",
-  "variable",
-  "import",
-  "export",
-]);
 
 function selectRerankPool(
   sorted: readonly CandidateAccumulator[],
@@ -766,8 +779,4 @@ function applyRerankScores(
     }
   }
   return true;
-}
-
-function isContextSymbolKind(value: string | undefined): value is ContextSymbolKind {
-  return typeof value === "string" && CONTEXT_SYMBOL_KIND_SET.has(value);
 }

@@ -62,6 +62,8 @@ export function ChatPromptEditor({
   isDraggingOver = false,
   dragAttachmentHint,
   topContent,
+  /** 输入框上方的只读浮层（如提示词增强的流式预览）；挂在 Slash/Mention 面板同一锚点插槽里。 */
+  aboveComposerPanel,
   inputLeadingContent,
   leadingActions,
   inputTopRightOverlay,
@@ -121,6 +123,8 @@ export function ChatPromptEditor({
   isDraggingOver?: boolean;
   dragAttachmentHint?: string;
   topContent?: ReactNode;
+  /** 输入框上方的只读浮层；与 Slash/Mention 面板共用 `bottom-full` 锚点，不参与正文布局。 */
+  aboveComposerPanel?: ReactNode;
   /** 与输入正文同一行的前置内容；Highspeed 使用紧凑 Fast 标签。 */
   inputLeadingContent?: ReactNode;
   /** 输入框右上角的浮层（如「还原原稿」）；只覆盖表面，不占正文布局。 */
@@ -418,6 +422,10 @@ export function ChatPromptEditor({
           className="absolute inset-x-0 bottom-full z-20"
         />
       )}
+      {aboveComposerPanel ? (
+        // 与 Slash/Mention 面板同一锚点：贴在输入框上方、不挤压正文、不参与 tab 顺序。
+        <div className="absolute inset-x-0 bottom-full z-10 pb-1">{aboveComposerPanel}</div>
+      ) : null}
       <div
         data-composer-layout={layout}
         onDragOver={handleDragOver}

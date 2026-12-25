@@ -101,9 +101,13 @@ import type { LexicalChatInputHandle } from "@/LexicalChatInput.js";
 import { ChatPromptEditor } from "@/prompt-editor/ChatPromptEditor.js";
 import {
   PromptEnhanceControl,
+  PromptEnhancePreview,
   PromptEnhanceRestorePill,
 } from "@/v4/composer/PromptEnhanceControl.js";
-import { usePromptEnhance } from "@/v4/composer/usePromptEnhance.js";
+import {
+  usePromptEnhance,
+  type PromptEnhanceDraftSnapshot,
+} from "@/v4/composer/usePromptEnhance.js";
 import {
   extractLiveComposerEnhanceContext,
   type LiveComposerEnhanceContext,
@@ -692,6 +696,12 @@ function ConversationComposerImpl({
     () => ({}),
   );
   // 增强只服务当前 composer 的草稿；编辑历史消息/被阻塞的 composer 不接入快捷键。
+  // 快照读写通过 ref 注入：`snapshotDraftOfEditor` / 恢复函数定义在下方（草稿持久化段），
+  // 但 hook 必须保持在当前渲染位置，所以这里先给稳定的间接层，稍后填实现。
+  const promptEnhanceSnapshotRef = useRef<(() => PromptEnhanceDraftSnapshot | null) | null>(null);
+  const promptEnhanceRestoreRef = useRef<((snapshot: PromptEnhanceDraftSnapshot) => void) | null>(
+    null,
+  );
   const promptEnhance = usePromptEnhance({
     enabled: !disabled && !isComposerEditScopeId(draftScopeId),
     draftAvailable: textPresence.trimmed,
@@ -702,6 +712,8 @@ function ConversationComposerImpl({
     enhancerModel: composerSettings?.promptEnhancerModelSelection ?? null,
     locale,
     getLiveContext: (draft) => getLiveEnhanceContextRef.current(draft),
+    getDraftSnapshot: () => promptEnhanceSnapshotRef.current?.() ?? null,
+    restoreDraftSnapshot: (snapshot) => promptEnhanceRestoreRef.current?.(snapshot),
   });
   const promptEnhanceHandleEditorTextChange = promptEnhance.handleEditorTextChange;
   const promptEnhanceClearSnapshots = promptEnhance.clearSnapshots;
@@ -1005,6 +1017,32 @@ function ConversationComposerImpl({
       persistDraftNow(draftScopeRef.current);
     }, 350);
   }, [persistDraftNow, stageComposerContent]);
+
+  // ── 提示词增强的草稿快照桥 ──
+  // 增强必须在"编辑器此刻的真实草稿"上取快照：editorStateJson 是逐字恢复（含 mention 节点）
+  // 的唯一权威来源；取消/失败时按 setEditorStateJson → setMention → setText 的顺序还原，
+  // 而不是把 markdown 重新 setText（那样 mention chip 会退化成普通文本）。
+  promptEnhanceSnapshotRef.current = () => {
+    const snapshot = snapshotDraftOfEditor();
+    const mention = composerDraft.mention;
+    return {
+      ...snapshot,
+      ...(mention ? { mention } : {}),
+    };
+  };
+  promptEnhanceRestoreRef.current = (snapshot) => {
+    const inputApi = inputApiRef.current;
+    if (!inputApi) return;
+    const restoredText = restorePersistedComposerDraftIntoInput({
+      draft: snapshot,
+      inputApi,
+      onEditorStateError: (error) => {
+        logger.warn(`[v4-composer] 增强还原 editorState 失败，回退文本: ${String(error)}`);
+      },
+    });
+    updateText(restoredText);
+    scheduleDraftPersist();
+  };
 
   // ── 自动聚焦（新建任务 / 切会话 / 挂载后把光标交还输入框）──
   // 触发源：startDraft 递增的 draftFocusVersion（覆盖 Cmd/Ctrl+N 与所有「新建任务」入口）、
@@ -1785,7 +1823,8 @@ function ConversationComposerImpl({
     (value: string) => {
       updateText(value);
       scheduleDraftPersist();
-      // 流式增强的程序化写入也走这里；hook 只把非预期文本变更识别为用户接管。
+      // 流式期间 hook 不写编辑器，所以这里的变更一律是用户输入：hook 据此停止增强并保留用户内容。
+      // 唯一例外是 done 的那一次程序化写入——此时 hook 已先落 streaming=false，不会误判。
       promptEnhanceHandleEditorTextChange(value);
     },
     [promptEnhanceHandleEditorTextChange, scheduleDraftPersist, updateText],
@@ -2814,6 +2853,10 @@ function ConversationComposerImpl({
           submitControl={submitControlNode}
           betweenCancelAndSubmitAction={
             <PromptEnhanceControl controller={promptEnhance} composerRootRef={composerRootRef} />
+          }
+          aboveComposerPanel={
+            // 流式预览是只读浮层：编辑器在 done 之前逐字不变，避免每 token 重建 Lexical 文档。
+            promptEnhance.streaming ? <PromptEnhancePreview controller={promptEnhance} /> : null
           }
           inputTopRightOverlay={
             promptEnhance.snapshotCount > 0 && !promptEnhance.streaming ? (

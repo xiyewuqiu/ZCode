@@ -311,6 +311,11 @@ export type TuiPromptEnhancerService = {
 export type TuiContextService = {
   getStatus(workspacePath: string): Promise<ContextStatusSnapshot>;
   refresh(workspacePath: string): Promise<ContextStatusSnapshot>;
+  /** v3：只读批量状态；底栏优先用它，避免首次 `getStatus` 触发建库。 */
+  listIndexStatuses?(
+    workspacePaths: readonly string[],
+    options?: { startIndexing?: boolean },
+  ): Promise<ContextStatusSnapshot[]>;
 };
 
 /** CLI 注入的唯一服务访问器；缺席时对应能力显示“不可用”，不另建容器。 */

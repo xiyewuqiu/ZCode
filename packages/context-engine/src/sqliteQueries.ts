@@ -1,4 +1,5 @@
-import type { ContextEdge, ContextLanguage, ContextSymbol } from "./contract.js";
+import type { ContextEdge, ContextSymbol } from "./contract.js";
+import type { ContextLanguage } from "./languages.js";
 import type { QuantizedVectorRecord } from "./quantizedVectors.js";
 import type { ContextSqliteStore, StoredChunkRow } from "./sqliteStore.js";
 
@@ -8,13 +9,44 @@ import type { ContextSqliteStore, StoredChunkRow } from "./sqliteStore.js";
 
 export function listFileStats(
   store: ContextSqliteStore,
-): Map<string, { mtimeMs: number; size: number; sha256: string }> {
-  const result = new Map<string, { mtimeMs: number; size: number; sha256: string }>();
+): Map<
+  string,
+  {
+    mtimeMs: number;
+    size: number;
+    sha256: string;
+    language: ContextLanguage | null;
+    textOnly: boolean;
+  }
+> {
+  const result = new Map<
+    string,
+    {
+      mtimeMs: number;
+      size: number;
+      sha256: string;
+      language: ContextLanguage | null;
+      textOnly: boolean;
+    }
+  >();
   const rows = store.db
-    .prepare("SELECT file_path, mtime_ms, size, sha256 FROM files")
-    .all() as Array<{ file_path: string; mtime_ms: number; size: number; sha256: string }>;
+    .prepare("SELECT file_path, mtime_ms, size, sha256, language, text_only FROM files")
+    .all() as Array<{
+    file_path: string;
+    mtime_ms: number;
+    size: number;
+    sha256: string;
+    language: ContextLanguage | null;
+    text_only: number;
+  }>;
   for (const row of rows) {
-    result.set(row.file_path, { mtimeMs: row.mtime_ms, size: row.size, sha256: row.sha256 });
+    result.set(row.file_path, {
+      mtimeMs: row.mtime_ms,
+      size: row.size,
+      sha256: row.sha256,
+      language: row.language,
+      textOnly: row.text_only === 1,
+    });
   }
   return result;
 }
@@ -299,22 +331,8 @@ export function loadVectorsForModel(
   store: ContextSqliteStore,
   modelKey: string,
 ): QuantizedVectorRecord[] {
-  const rows = store.db
-    .prepare(`SELECT chunk_id, dims, scale, bin_sig, int8_vec FROM vectors WHERE model_key = ?`)
-    .all(modelKey) as Array<{
-    chunk_id: string;
-    dims: number;
-    scale: number;
-    bin_sig: Uint8Array;
-    int8_vec: Uint8Array;
-  }>;
-  return rows.map((r) => ({
-    chunkId: r.chunk_id,
-    dims: r.dims,
-    scale: r.scale,
-    binary: r.bin_sig instanceof Uint8Array ? r.bin_sig : new Uint8Array(r.bin_sig),
-    int8: r.int8_vec instanceof Uint8Array ? r.int8_vec : new Uint8Array(r.int8_vec),
-  }));
+  // 向量表走 store 的常驻缓存：语义检索每轮都读全表会在 Host 主线程造成同步 IO 卡顿。
+  return store.getVectorsForModel(modelKey);
 }
 
 export function queryReferenceEdges(
@@ -560,24 +578,8 @@ export function loadFileVectorsForModel(
   store: ContextSqliteStore,
   modelKey: string,
 ): QuantizedVectorRecord[] {
-  const rows = store.db
-    .prepare(
-      `SELECT file_path, dims, scale, bin_sig, int8_vec FROM file_vectors WHERE model_key = ?`,
-    )
-    .all(modelKey) as Array<{
-    file_path: string;
-    dims: number;
-    scale: number;
-    bin_sig: Uint8Array;
-    int8_vec: Uint8Array;
-  }>;
-  return rows.map((r) => ({
-    chunkId: r.file_path,
-    dims: r.dims,
-    scale: r.scale,
-    binary: r.bin_sig instanceof Uint8Array ? r.bin_sig : new Uint8Array(r.bin_sig),
-    int8: r.int8_vec instanceof Uint8Array ? r.int8_vec : new Uint8Array(r.int8_vec),
-  }));
+  // 与切片向量同一套常驻缓存/失效规则。
+  return store.getFileVectorsForModel(modelKey);
 }
 
 export function loadFileSummariesMap(

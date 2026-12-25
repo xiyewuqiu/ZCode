@@ -2,7 +2,12 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { configureContextEngineRetrieval, disposeContextEngines, getContextEngine } from "@zcode/core";
+import {
+  configureContextEngineRetrieval,
+  disposeContextEngines,
+  getContextEngine,
+  setContextIndexEnabledForWorkspace,
+} from "@zcode/core";
 import { updateContextRetrievalConfig } from "../src/zcode-protocol/context-retrieval/index.js";
 import type { ZCodeProtocolAgentServerContext } from "../src/zcode-protocol/server-types.js";
 
@@ -47,6 +52,8 @@ describe("workspace/updateContextRetrievalConfig（Host -> CLI Context Engine �
         rerankEnabled: true,
       });
 
+      // 索引默认关闭（v3 M4）：先显式启用，getContextEngine 才会创建实例。
+      await setContextIndexEnabledForWorkspace({ workspaceRoot: wsPath, memoryRoot }, true);
       const engine = getContextEngine({ workspaceRoot: wsPath, memoryRoot });
       expect(engine.getStatus(wsPath).vectorEnabled).toBe(true);
       expect(engine.getStatus(wsPath).rerankEnabled).toBe(true);

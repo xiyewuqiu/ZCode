@@ -58,12 +58,22 @@
 
 字段只在计数大于 0 时写入；旧读取器忽略新字段。
 
+## 守卫同时作为循环控制器（M6）
+
+- `guardEnhanceCitations` 的返回值新增 `strippedCitations`（规范化路径 + 模型声称的行区间）；
+  守卫本身仍是确定性的最终裁决，既有计数语义不变。
+- 服务层（Host 与 CLI）在 agentic 探索阶段收到"模型宣布完成"的候选文本时先探测一次守卫：
+  若有引用会被剥掉，就用 `buildEnhanceCitationRecoveryInstruction` 把这些精确路径交回模型
+  多花一跳核实，再进入最终合成。最终守卫仍然执行，正常路径下 `strippedCitationCount` 为 0。
+- 预算：补充检索最多一次（`citationRecoveryUsed`），避免把"引用不实"变成无限重试。
+
 ## 流式语义
 
-- `delta` 仍是真流式增量；守卫只在 `done` 前执行。
+- `delta` 仍是真流式增量（服务侧按 ~16ms 合并成帧）；守卫在"候选完成文本"上探测一次，
+  并在最终合成后对 `done.text` 再执行一次。
 - `done.text` 是权威结果：Desktop 的 `usePromptEnhance` 与 CLI 的 `enhance-command`
-  都会用 `done.text` 覆盖/纠正已写出的流式文本。
-- 因此中间态可能短暂包含未验证引用，最终结果不会。
+  都用 `done.text` 作为最终正文；桌面端增强期间只更新只读预览，`done` 时才写编辑器。
+- 因此中间态（预览里）可能短暂包含未验证引用，最终结果不会。
 
 ## 验收
 

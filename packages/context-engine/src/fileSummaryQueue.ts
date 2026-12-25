@@ -3,9 +3,9 @@ import { mapLimit } from "./async.js";
 import type {
   ContextEngineLogger,
   ContextFileSummaryEnricher,
-  ContextLanguage,
   ContextSymbol,
 } from "./contract.js";
+import type { ContextLanguage } from "./languages.js";
 import { listFilesMissingSummary, listPendingFileSummaryEnrichments } from "./sqliteQueries.js";
 import type { ContextSqliteStore } from "./sqliteStore.js";
 
@@ -147,6 +147,7 @@ export async function processFileSummaryEnrichmentQueue(input: {
       const raw = await input.enricher!({
         workspacePath: input.workspacePath,
         filePath: row.filePath,
+        // v3：`ContextLanguage` 已在契约层统一转出（18 种），这里不再需要收窄。
         language: row.language,
         imports: row.imports,
         exports: row.exports,

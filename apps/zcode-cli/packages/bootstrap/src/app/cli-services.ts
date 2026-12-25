@@ -1,8 +1,29 @@
 import type { Logger } from "@zcode/contracts";
-import { getContextEngine } from "@zcode/core";
+import { getContextEngine, isContextIndexDisabledError } from "@zcode/core";
 import type { ContextStatusSnapshot, PromptEnhanceRequest, PromptEnhanceStreamEvent } from "@zcode/shared";
 
 type ContextEngineLike = ReturnType<typeof getContextEngine>;
+
+/**
+ * 索引未启用（v3 M4 默认关闭）时的零值快照。
+ *
+ * 为什么不抛错：TUI 底栏只是装饰，抛错会被静默吞掉，用户只看到状态条消失；
+ * 返回 `indexEnabled: false` 才能显示「索引：未启用」并解释为什么没有计数。
+ */
+function disabledContextIndexStatus(workspacePath: string): ContextStatusSnapshot {
+  return {
+    workspacePath,
+    indexEnabled: false,
+    ready: false,
+    indexing: false,
+    fileCount: 0,
+    symbolCount: 0,
+    lastIndexedAt: null,
+    lineageCommits: 0,
+    lineageIndexing: false,
+    indexState: "idle",
+  };
+}
 
 /**
  * `@zcode/rpc` 的 `Event<T>`（listener → IDisposable）与 services 里常见的
@@ -75,12 +96,28 @@ export function createCliServices(input: CreateCliServicesInput): CliServices {
       : {}),
     contextService: {
       async getStatus(workspacePath: string): Promise<ContextStatusSnapshot> {
-        return getEngine().getStatus(workspacePath);
+        try {
+          return getEngine().getStatus(workspacePath);
+        } catch (error) {
+          // 默认关闭是产品事实，不是故障：返回「未启用」快照，别让底栏静默消失。
+          if (isContextIndexDisabledError(error)) {
+            return disabledContextIndexStatus(workspacePath);
+          }
+          throw error;
+        }
       },
       async refresh(workspacePath: string): Promise<ContextStatusSnapshot> {
-        const engine = getEngine();
-        await engine.refresh(workspacePath);
-        return engine.getStatus(workspacePath);
+        try {
+          const engine = getEngine();
+          await engine.refresh(workspacePath);
+          return engine.getStatus(workspacePath);
+        } catch (error) {
+          // 未启用时 refresh 也不得建库：直接回未启用，调用方不会误以为重建成功。
+          if (isContextIndexDisabledError(error)) {
+            return disabledContextIndexStatus(workspacePath);
+          }
+          throw error;
+        }
       },
     },
   };

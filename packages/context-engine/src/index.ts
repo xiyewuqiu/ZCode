@@ -3,7 +3,29 @@ import { ContextIndexer } from "./indexer.js";
 
 export * from "./contract.js";
 export { ContextIndexer } from "./indexer.js";
+export { isContextIndexLifecycle, type ContextIndexLifecycle } from "./lifecycle.js";
+export {
+  CONTEXT_LANGUAGES,
+  GRAMMAR_WASM_FILES,
+  LANGUAGE_REGISTRY,
+  extractorForLanguage,
+  type ContextExtractorKey,
+  type ContextLanguageDefinition,
+  type ContextLanguageTier,
+} from "./languages.js";
 export { CONTEXT_SQLITE_FILE, CONTEXT_SQLITE_SCHEMA_VERSION } from "./sqliteStore.js";
+export {
+  INDEX_SETTINGS_FILE,
+  INDEX_SETTINGS_VERSION,
+  copyIndexSettings,
+  forgetIndexEntry,
+  isIndexEnabled,
+  readIndexSettings,
+  resolveWorkspaceIndexKey,
+  setIndexEnabled,
+  type IndexSettings,
+  type WorkspaceIndexEntry,
+} from "./indexRegistry.js";
 export {
   createHttpEmbeddingProvider,
   testEmbeddingProviderConnection,

@@ -1,10 +1,11 @@
 /**
- * 工作区索引状态胶囊（输入框底部状态条）。
+ * 工作区索引状态胶囊（输入框底部状态条）—— **只读**状态。
  *
- * 读取面只消费 `contextService.getStatus/refresh` 与 `onDidChangeStatus`：
- * - 12s 低频轮询，窗口重新聚焦/页面恢复可见时立即补读一次；
- * - 点击胶囊触发 refresh，不做隐藏的自动重建；
- * - workspacePath 变化时重新订阅并丢弃旧 workspace 快照。
+ * v3 契约（docs/specs/code-index-v3.md §2）：
+ * - 胶囊不再触发 refresh，也不再为了读状态去调 `getStatus`：后者首次读取会开始建库，
+ *   「打开工作区就在后台索引」必须消失。读面只走 `listIndexStatuses`（服务端保证零副作用）。
+ * - 点击胶囊只做导航：把设置页切到 `contextEngine` 分区（唯一的索引管理入口）。
+ * - 12s 低频轮询 + 窗口重新聚焦/恢复可见时补读；workspacePath 变化时重新订阅并丢弃旧快照。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DatabaseIcon, RefreshCwIcon } from "lucide-react";
@@ -13,7 +14,9 @@ import { Button } from "@/components/ui/button.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { setPendingSettingsSection } from "@/lib/settingsNavigation.js";
 import { logger } from "@/logger.js";
+import { useTabStoreApi } from "@/store/TabStoreProvider.js";
 
 /** 轮询下限 5s；12s 足以覆盖索引进度变化，又避免 composer 常驻造成额外压力。 */
 const INDEX_STATUS_POLL_INTERVAL_MS = 12_000;
@@ -25,9 +28,9 @@ interface StatusDisposable {
 export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: string }) {
   const services = useOptionalServices();
   const service = services?.contextService ?? null;
+  const tabStoreApi = useTabStoreApi();
   const { intl, locale } = useZCodeIntl();
   const [snapshot, setSnapshot] = useState<ContextStatusSnapshot | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
   const requestSequenceRef = useRef(0);
   const mountedRef = useRef(true);
@@ -41,9 +44,11 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
 
   const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
   const normalizedWorkspacePath = workspacePath.trim();
+  // 旧 Host 没有零副作用读面时宁可不显示胶囊，也不退回会触发建库的 getStatus。
+  const canReadStatus = typeof service?.listIndexStatuses === "function";
 
   useEffect(() => {
-    if (!normalizedWorkspacePath || !service) {
+    if (!normalizedWorkspacePath || !service || !canReadStatus) {
       setSnapshot(null);
       setLoading(false);
       return;
@@ -52,17 +57,13 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
     let subscription: StatusDisposable | null = null;
     setLoading(true);
 
-    const readStatus = async (mode: "get" | "refresh") => {
+    const readStatus = async () => {
       const sequence = ++requestSequenceRef.current;
-      if (mode === "refresh" && mountedRef.current) setRefreshing(true);
       try {
-        const next =
-          mode === "refresh"
-            ? await service.refresh(normalizedWorkspacePath)
-            : await service.getStatus(normalizedWorkspacePath);
+        const next = await service.listIndexStatuses!([normalizedWorkspacePath]);
         // 同一胶囊的并发请求只允许最新一次提交，避免旧 workspace/旧读取覆盖新状态。
         if (!disposed && sequence === requestSequenceRef.current && mountedRef.current) {
-          setSnapshot(next);
+          setSnapshot(next[0] ?? null);
           setLoading(false);
         }
       } catch (cause) {
@@ -71,8 +72,6 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
           error: cause instanceof Error ? cause.message : String(cause),
         });
         if (mountedRef.current) setLoading(false);
-      } finally {
-        if (mode === "refresh" && mountedRef.current) setRefreshing(false);
       }
     };
 
@@ -88,14 +87,14 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
         error: cause instanceof Error ? cause.message : String(cause),
       });
     }
-    void readStatus("get");
+    void readStatus();
 
     const interval = window.setInterval(() => {
-      void readStatus("get");
+      void readStatus();
     }, INDEX_STATUS_POLL_INTERVAL_MS);
-    const handleWindowFocus = () => void readStatus("get");
+    const handleWindowFocus = () => void readStatus();
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") void readStatus("get");
+      if (document.visibilityState === "visible") void readStatus();
     };
     window.addEventListener("focus", handleWindowFocus);
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -107,35 +106,25 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       subscription?.dispose();
     };
-  }, [normalizedWorkspacePath, service]);
+  }, [normalizedWorkspacePath, service, canReadStatus]);
 
-  const handleRefresh = useCallback(() => {
-    if (!service || !normalizedWorkspacePath || refreshing) return;
-    const sequence = ++requestSequenceRef.current;
-    setRefreshing(true);
-    void service
-      .refresh(normalizedWorkspacePath)
-      .then((next) => {
-        if (sequence === requestSequenceRef.current && mountedRef.current) setSnapshot(next);
-      })
-      .catch((cause) => {
-        logger.warn("[workspace-index] 刷新索引失败", {
-          workspacePath: normalizedWorkspacePath,
-          error: cause instanceof Error ? cause.message : String(cause),
-        });
-      })
-      .finally(() => {
-        if (mountedRef.current) setRefreshing(false);
-      });
-  }, [normalizedWorkspacePath, refreshing, service]);
+  const handleOpenSettings = useCallback(() => {
+    // 唯一管理入口是设置页的 contextEngine 分区：写入一次性意图后打开设置 tab。
+    setPendingSettingsSection("contextEngine");
+    tabStoreApi.getState().openSettingsTab();
+  }, [tabStoreApi]);
 
-  if (!normalizedWorkspacePath || !service) return null;
+  if (!normalizedWorkspacePath || !service || !canReadStatus) return null;
 
   const ready = snapshot?.ready === true;
   const indexing = snapshot?.indexing === true;
-  const busy = refreshing || (loading && !snapshot) || indexing;
-  const statusLabel =
-    (loading && !snapshot) || indexing
+  // 索引默认关闭（v3 M4）：未启用时即便磁盘上还有旧计数也不能显示「就绪」，
+  // 否则用户会以为索引仍在持续更新。旧 Host 缺省 indexEnabled 时按已启用兼容。
+  const indexEnabled = snapshot?.indexEnabled !== false;
+  const busy = (loading && !snapshot) || indexing;
+  const statusLabel = !indexEnabled
+    ? intl.formatMessage({ id: "status.index.disabled" })
+    : (loading && !snapshot) || indexing
       ? intl.formatMessage({ id: "status.index.indexing" })
       : ready
         ? intl.formatMessage(
@@ -216,7 +205,8 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
           },
         )
       : intl.formatMessage({ id: "status.index.neverIndexed" }),
-    intl.formatMessage({ id: "status.index.refreshHint" }),
+    // 从「点击刷新索引」改为「点击打开管理页」：胶囊不再改数据，只导航。
+    intl.formatMessage({ id: "status.index.openSettingsHint" }),
   ].join("\n");
 
   return (
@@ -227,10 +217,10 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
         size="sm"
         data-status-capsule="workspace-index"
         data-testid="workspace-index-status-capsule"
+        data-index-enabled={indexEnabled ? "true" : "false"}
         aria-label={tooltipTitle}
-        aria-disabled={refreshing}
-        onClick={handleRefresh}
-        className="relative grid h-8 min-w-min max-w-64 shrink grid-cols-[auto_minmax(0,1fr)] gap-1.5 rounded-full border-[0.5px] border-input-border bg-input bg-clip-border pl-2 pr-2.5 text-ui-base shadow-(--shadow-composer-soft) aria-disabled:opacity-60"
+        onClick={handleOpenSettings}
+        className="relative grid h-8 min-w-min max-w-64 shrink grid-cols-[auto_minmax(0,1fr)] gap-1.5 rounded-full border-[0.5px] border-input-border bg-input bg-clip-border pl-2 pr-2.5 text-ui-base shadow-(--shadow-composer-soft)"
       >
         <span className="flex h-4 w-4 shrink-0 items-center justify-center">
           {busy ? (
