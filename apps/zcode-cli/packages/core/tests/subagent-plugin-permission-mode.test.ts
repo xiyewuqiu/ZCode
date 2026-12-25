@@ -73,7 +73,7 @@ function runPluginChild(
               text: "",
               usage,
               toolCalls: [
-                { id: "plugin-child-rm", name: "Bash", input: { command: "rm -rf fixture" } },
+                { id: "plugin-child-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
               ],
             };
           if (!child && ++mainCalls === 1)

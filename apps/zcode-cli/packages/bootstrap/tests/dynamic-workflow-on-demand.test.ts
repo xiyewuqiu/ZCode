@@ -30,7 +30,7 @@ function scriptWorkflowSkillCall(script: unknown[], id: string): string {
     finishReason: "tool-calls",
     text: "",
     usage: USAGE,
-    toolCalls: [{ id, name: "Skill", input: { skill: DYNAMIC_WORKFLOW_SKILL_NAME } }],
+    toolCalls: [{ id, name: "Skill", input: { intent: "test call", skill: DYNAMIC_WORKFLOW_SKILL_NAME } }],
   });
   return id;
 }

@@ -373,7 +373,7 @@ describe("resumed subagent recomputes its mode from the parent", () => {
                 text: "",
                 usage,
                 toolCalls: [
-                  { id: "resumed-rm", name: "Bash", input: { command: "rm -rf fixture" } },
+                  { id: "resumed-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
                 ],
               };
             if (childCalls === 3) resumedRequests.push(JSON.stringify(request));
@@ -531,7 +531,7 @@ describe("resumed subagent recomputes its mode from the parent", () => {
                 text: "",
                 usage,
                 toolCalls: [
-                  { id: "resumed-rm", name: "Bash", input: { command: "rm -rf fixture" } },
+                  { id: "resumed-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
                 ],
               };
             if (childCalls === 3) resumedRequests.push(JSON.stringify(request));

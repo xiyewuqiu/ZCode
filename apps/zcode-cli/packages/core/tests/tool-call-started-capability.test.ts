@@ -103,7 +103,8 @@ async function run(
     workingDirectory: "/probe/cwd",
   });
   await executor.execute(
-    { id: createToolCallId(name), input, name: entry.metadata.name },
+    // Wave 0.1：写/执行类工具必须带 intent，探测入口统一补一句（只读探针会把它当可选字段忽略）。
+    { id: createToolCallId(name), input: { intent: "capability probe", ...input }, name: entry.metadata.name },
     { traceContext },
   );
   const started = events.find((event) => event.type === SessionEventType.ToolCallStarted);

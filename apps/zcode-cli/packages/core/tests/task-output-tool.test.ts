@@ -11,6 +11,7 @@ import {
   createSessionId,
   createToolCallId,
   createTurnId,
+  withToolIntentSchema,
   type BackgroundExecutionSnapshot,
   type ExecutionResult,
 } from "@zcode/contracts";
@@ -46,7 +47,8 @@ describe("TaskOutput tool", () => {
       expect.objectContaining({
         name: TASK_OUTPUT_TOOL_NAME,
         description: TASK_OUTPUT_PROVIDER_DESCRIPTION,
-        inputSchema: taskOutputToolEntry.inputSchema,
+        // Wave 0.1：provider 契约统一补 `intent`；只读工具补字段但不进 required。
+        inputSchema: withToolIntentSchema(taskOutputToolEntry.inputSchema, { required: false }),
         readOnly: true,
         concurrentSafe: true,
         needsApproval: false,
@@ -1349,7 +1351,7 @@ describe("TaskOutput tool", () => {
     expect(
       claimRuntimeBackgroundTaskNotification(
         { runtimeTaskRegistry: taskOutputFirst } as never,
-        { id: "tool_bash", input: {}, name: "Bash" },
+        { id: "tool_bash", input: { intent: "test call",}, name: "Bash" },
         "agent_1",
       ),
     ).toBe(false);
@@ -1358,7 +1360,7 @@ describe("TaskOutput tool", () => {
     expect(
       claimRuntimeBackgroundTaskNotification(
         { runtimeTaskRegistry: completionFirst } as never,
-        { id: "tool_bash", input: {}, name: "Bash" },
+        { id: "tool_bash", input: { intent: "test call",}, name: "Bash" },
         "agent_1",
       ),
     ).toBe(true);

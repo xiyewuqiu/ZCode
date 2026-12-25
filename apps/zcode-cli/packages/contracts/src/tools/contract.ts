@@ -138,6 +138,15 @@ export interface ToolResultBudget {
    */
   maxModelBytes: number;
   strategy: ToolResultBudgetStrategy;
+  /**
+   * 单条工具结果的 token 上限（Wave 0.4，docs/specs/desktop-agent-evolution.md §5）。
+   *
+   * 超过上限且只能截断（没有 artifact 落盘）时，executor 拒收这条结果并回一个带成本的错误，
+   * 而不是把开头一段塞进上下文。缺席时按 `maxModelBytes / ESTIMATED_TOKEN_CHAR_DIVISOR` 推导，
+   * 默认阈值与既有字节预算同源，不引入第二个魔法数字。`0` 显式关闭守卫（退回旧的截断行为，
+   * 只给确实需要前缀的工具用）。
+   */
+  maxModelTokens?: number;
   preview?: {
     maxBytes?: number;
     maxLines?: number;

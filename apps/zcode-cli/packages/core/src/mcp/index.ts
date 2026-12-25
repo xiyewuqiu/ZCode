@@ -264,6 +264,10 @@ export function createMcpToolEntry(
       riskLevel,
       sideEffectScope,
       timeoutMs,
+      // Wave 0.1（docs/specs/desktop-agent-evolution.md §5）：MCP 代理一律要 intent，除非 server
+      // 自己声明 readOnlyHint。这里只是一个字段；schema 注入与执行期校验都在公共路径上，
+      // 不改写任何 server 的 schema。
+      ...(readOnly ? {} : { requiresIntent: true }),
     },
     permission: {
       permission: "mcp",

@@ -423,7 +423,7 @@ describe("tool input validation provider content", () => {
     const result = createErrorResult(
       {
         id: "call_edit_validation",
-        input: {},
+        input: { intent: "test call",},
         name: "Edit",
       },
       error!,

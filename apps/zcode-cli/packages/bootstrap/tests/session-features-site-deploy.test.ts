@@ -118,7 +118,7 @@ async function runScenario(upstreamStatus: number) {
             finishReason: "tool-calls",
             text: "",
             usage: USAGE,
-            toolCalls: [{ id: "deploy", name: "Bash", input: { command: DEPLOY_COMMAND } }],
+            toolCalls: [{ id: "deploy", name: "Bash", input: { intent: "test call", command: DEPLOY_COMMAND } }],
           } as never;
         return { finishReason: "stop", text: "done", usage: USAGE } as never;
       },

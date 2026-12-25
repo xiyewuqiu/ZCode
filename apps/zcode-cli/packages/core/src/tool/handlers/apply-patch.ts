@@ -399,6 +399,8 @@ export const applyPatchToolEntry: ToolEntry = {
   capability: "Apply a structured patch through the file-system adapter",
   metadata: {
     name: "ApplyPatch",
+    // Wave 0.1：批量落盘的调用必须带 intent。
+    requiresIntent: true,
     description: "Apply structured file patches with verification before writing.",
     modelInstructions: APPLY_PATCH_MODEL_INSTRUCTIONS,
     readOnly: false,

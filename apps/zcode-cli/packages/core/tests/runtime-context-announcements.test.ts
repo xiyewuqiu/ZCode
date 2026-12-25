@@ -1311,7 +1311,7 @@ describe("runtime context announcements", () => {
       Object.assign(coldStore, { getProjectPermission: async () => null });
       const write = await cold.getToolExecutor().execute({
         id: createToolCallId("write-memory-index-after-resume"),
-        input: { content: `${newIndex}\n- [Added](added.md) — added`, file_path: indexPath },
+        input: { intent: "test call", content: `${newIndex}\n- [Added](added.md) — added`, file_path: indexPath },
         name: "Write",
       });
       expect(write.success).toBe(true);

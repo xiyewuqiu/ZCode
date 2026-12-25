@@ -51,7 +51,7 @@ describe("standalone session tools bootstrap", () => {
                 {
                   id: "rename-root",
                   name: "RenameSession",
-                  input: {
+                  input: { intent: "test call",
                     sessionId,
                     title: "Renamed through owner",
                   },
@@ -137,7 +137,7 @@ describe("standalone session tools bootstrap", () => {
                   {
                     id: "rename-unverified",
                     name: "RenameSession",
-                    input: {
+                    input: { intent: "test call",
                       sessionId,
                       title: "Must not rename",
                     },
@@ -223,7 +223,7 @@ describe("standalone session tools bootstrap", () => {
                 {
                   id: "create-root",
                   name: "CreateSession",
-                  input: { prompt: "run background work" },
+                  input: { intent: "test call", prompt: "run background work" },
                 },
               ],
             };
@@ -305,7 +305,7 @@ describe("standalone session tools bootstrap", () => {
                     {
                       id: "background-write",
                       name: "Write",
-                      input: { file_path: target, content: "written after approval" },
+                      input: { intent: "test call", file_path: target, content: "written after approval" },
                     },
                   ],
                 };
@@ -328,7 +328,7 @@ describe("standalone session tools bootstrap", () => {
                   {
                     id: "create-background",
                     name: "CreateSession",
-                    input: { prompt: "E2E_BACKGROUND_WRITE" },
+                    input: { intent: "test call", prompt: "E2E_BACKGROUND_WRITE" },
                   },
                 ],
               };
@@ -425,7 +425,7 @@ describe("standalone session tools bootstrap", () => {
                   {
                     id: "attention-write",
                     name: "Write",
-                    input: { file_path: target, content: "written after the user answered" },
+                    input: { intent: "test call", file_path: target, content: "written after the user answered" },
                   },
                 ],
               };
@@ -445,7 +445,7 @@ describe("standalone session tools bootstrap", () => {
                 {
                   id: "create-attention",
                   name: "CreateSession",
-                  input: { prompt: "E2E_ATTENTION_WRITE" },
+                  input: { intent: "test call", prompt: "E2E_ATTENTION_WRITE" },
                 },
               ],
             };
@@ -462,7 +462,7 @@ describe("standalone session tools bootstrap", () => {
                 {
                   id: "wait-attention",
                   name: "WaitSessions",
-                  input: {
+                  input: { intent: "test call",
                     operations: [
                       {
                         sessionId: created.operation.session.sessionId,
@@ -549,7 +549,7 @@ describe("standalone session tools bootstrap", () => {
               finishReason: "tool-calls",
               usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
               toolCalls: [
-                { id: "cancel-write", name: "Write", input: { file_path: target, content: "no" } },
+                { id: "cancel-write", name: "Write", input: { intent: "test call", file_path: target, content: "no" } },
               ],
             };
           if (actorCalls++ === 0)
@@ -561,7 +561,7 @@ describe("standalone session tools bootstrap", () => {
                 {
                   id: "create-cancel",
                   name: "CreateSession",
-                  input: { prompt: "E2E_CANCEL_WRITE" },
+                  input: { intent: "test call", prompt: "E2E_CANCEL_WRITE" },
                 },
               ],
             };
@@ -605,7 +605,7 @@ describe("standalone session tools bootstrap", () => {
                 {
                   id: "invalid-target-model",
                   name: "CreateSession",
-                  input: {
+                  input: { intent: "test call",
                     prompt: "unstarted",
                     model: "unavailable/model",
                   },

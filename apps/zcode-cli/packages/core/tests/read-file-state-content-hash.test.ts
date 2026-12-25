@@ -208,7 +208,7 @@ describe("读取状态快照只存正文哈希", () => {
         { id: "hash-edit-read", input: { file_path: file }, name: "Read" },
         {
           id: "hash-edit-edit",
-          input: { file_path: file, old_string: "alpha", new_string: "gamma" },
+          input: { intent: "test call", file_path: file, old_string: "alpha", new_string: "gamma" },
           name: "Edit",
         },
       ],
@@ -376,7 +376,7 @@ describe("读取状态快照只存正文哈希", () => {
     // 必须报 stale，不能改文件。
     const changed = await runtime.getToolExecutor().execute({
       id: createToolCallId("rewind-edit-after-change"),
-      input: { file_path: file, old_string: "delta", new_string: "epsilon" },
+      input: { intent: "test call", file_path: file, old_string: "delta", new_string: "epsilon" },
       name: "Edit",
     });
     expect(changed.success).toBe(false);
@@ -387,7 +387,7 @@ describe("读取状态快照只存正文哈希", () => {
     fileSystem.replace(file, "gamma\nbeta\n");
     const same = await runtime.getToolExecutor().execute({
       id: createToolCallId("rewind-edit-after-restore"),
-      input: { file_path: file, old_string: "gamma", new_string: "epsilon" },
+      input: { intent: "test call", file_path: file, old_string: "gamma", new_string: "epsilon" },
       name: "Edit",
     });
     expect(same.success).toBe(true);

@@ -639,7 +639,7 @@ describe("subagent provider-visible prompt assembly", () => {
                     {
                       id: "write_persistent_memory",
                       name: "Write",
-                      input: {
+                      input: { intent: "test call",
                         content: "Keep reviews concise.",
                         file_path: `${memoryRoot}/review-style.md`,
                       },

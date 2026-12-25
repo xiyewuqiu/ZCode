@@ -1841,7 +1841,7 @@ describe("session persistence", () => {
                   {
                     id: "large-bash-output",
                     name: "Bash",
-                    input: {
+                    input: { intent: "test call",
                       command: "generate large output",
                       description: "Generate large fixture output",
                     },
@@ -1929,7 +1929,7 @@ describe("session persistence", () => {
           {
             id: `case-${index + 1}-read`,
             name: "Read",
-            input: {
+            input: { intent: "test call",
               file_path: fixturePath,
               limit: 1,
             },
@@ -2442,7 +2442,7 @@ describe("session persistence", () => {
                 {
                   id: `write-${modelCallCount}-${content}`,
                   name: "Write",
-                  input: { file_path: filePath, content },
+                  input: { intent: "test call", file_path: filePath, content },
                 },
               ],
             };

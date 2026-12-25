@@ -3,6 +3,7 @@
 // ============================================================
 
 import { type ModelToolContract } from "@zcode/contracts";
+import { projectToolIntentSchema } from "./tool-intent.js";
 import type { ToolEntry, ToolMetadata } from "./types.js";
 
 // -----------------------------------------------
@@ -110,7 +111,13 @@ export class ToolRegistryImpl implements ToolRegistry {
         capability: entry.capability,
         executionMode: entry.executionMode,
         providerNative: entry.providerNative,
-        inputSchema: entry.inputSchema,
+        // Wave 0.1：provider 看到的每个工具都带 `intent`，这里统一补字段，内置工具与 MCP 代理
+        // 走同一条路径，不逐个改工具的 zod/JSON schema。是否必填只看工具契约的显式声明
+        // （`metadata.requiresIntent`），执行期的校验读同一个字段，两边不会漂移。
+        inputSchema: projectToolIntentSchema(entry.inputSchema, {
+          required: entry.metadata.requiresIntent === true,
+          strict: entry.strict,
+        }),
         outputSchema: entry.outputSchema,
         ...(entry.strict === undefined ? {} : { strict: entry.strict }),
         readOnly: entry.metadata.readOnly,

@@ -89,6 +89,8 @@ export function createMcpAppProvidedToolEntry(
       riskLevel,
       sideEffectScope: "network",
       timeoutMs: MCP_APP_PROVIDED_TOOL_ENTRY_TIMEOUT_MS,
+      // Wave 0.1：与普通 MCP 代理同一条规则——模型可调用的 app 工具除只读外都必须给 intent。
+      ...(readOnly ? {} : { requiresIntent: true }),
     },
     permission: {
       permission: "mcp",

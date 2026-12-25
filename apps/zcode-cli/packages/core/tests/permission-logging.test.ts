@@ -78,7 +78,7 @@ function harness(mode: CollaborationMode, hookFailure = false, options: { ask?: 
       executor.execute({
         id: toolCallId,
         name: "Bash",
-        input: { command: "rm -rf private-input" },
+        input: { intent: "test call", command: "rm -rf private-input" },
       }),
   };
 }

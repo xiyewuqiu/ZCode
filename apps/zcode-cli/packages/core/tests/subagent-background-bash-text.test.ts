@@ -159,7 +159,7 @@ async function runChildBackgroundBash(launch: Launch): Promise<{ childBashResult
                 {
                   id: childCalls === 1 ? "call_child_bg" : "call_child_bg_resumed",
                   name: "Bash",
-                  input: { command: "sleep 1", run_in_background: true },
+                  input: { intent: "test call", command: "sleep 1", run_in_background: true },
                 },
               ],
               usage: USAGE,
@@ -202,7 +202,7 @@ async function runMainBackgroundBash(): Promise<{ mainBashResult: string }> {
                 {
                   id: "call_main_bg",
                   name: "Bash",
-                  input: { command: "sleep 1", run_in_background: true },
+                  input: { intent: "test call", command: "sleep 1", run_in_background: true },
                 },
               ],
               usage: USAGE,

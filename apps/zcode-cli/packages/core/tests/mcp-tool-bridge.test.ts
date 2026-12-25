@@ -543,7 +543,12 @@ describe("MCP tool bridge", () => {
     });
 
     const result = await executor.execute(
-      { id: createToolCallId("mcp-union-call"), input, name: "mcp__files__open" },
+      // Wave 0.1：MCP 代理声明了 requiresIntent，调用必须带意图字段。
+      {
+        id: createToolCallId("mcp-union-call"),
+        input: { intent: "validate the union schema", ...input },
+        name: "mcp__files__open",
+      },
       { traceContext },
     );
 

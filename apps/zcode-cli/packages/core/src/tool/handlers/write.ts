@@ -252,6 +252,8 @@ export const writeToolEntry: ToolEntry = {
   capability: "Create or overwrite a file through the file-system adapter",
   metadata: {
     name: "Write",
+    // Wave 0.1：写工具必须带 intent（活动流/冲突告警的唯一可读副本）。
+    requiresIntent: true,
     description: WRITE_PROVIDER_DESCRIPTION,
     readOnly: false,
     destructive: false,

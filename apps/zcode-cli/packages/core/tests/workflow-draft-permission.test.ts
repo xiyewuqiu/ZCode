@@ -90,7 +90,7 @@ describe("workflow draft writes", () => {
     const result = await executor.execute({
       id: createToolCallId("workflow-draft-write"),
       name: "Write",
-      input: { file_path: DRAFT_RELATIVE_PATH, content: "draft" },
+      input: { intent: "test call", file_path: DRAFT_RELATIVE_PATH, content: "draft" },
     });
     expect(result.success).toBe(true);
     // 全量放行：决策来自 mode.fullAccess，broker 从未被调用，handler 真的执行了。

@@ -67,7 +67,7 @@ describe("guarded workflow runtime ingress", () => {
                   {
                     id: "guarded-workflow-rm",
                     name: "Bash",
-                    input: { command: "rm -rf fixture-only" },
+                    input: { intent: "test call", command: "rm -rf fixture-only" },
                   },
                 ],
               };

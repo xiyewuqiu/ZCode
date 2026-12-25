@@ -187,7 +187,13 @@ function session(cwd: string, port: DynamicWorkflowRunPort): Session {
 }
 
 function editInput(filePath: string): Record<string, unknown> {
-  return { file_path: filePath, old_string: '"not a number"', new_string: FIXED_LITERAL };
+  // Wave 0.1：Edit 声明了 requiresIntent，执行入口按契约拒收缺失调用。
+  return {
+    file_path: filePath,
+    intent: "fix the workflow draft",
+    new_string: FIXED_LITERAL,
+    old_string: '"not a number"',
+  };
 }
 
 describe("an inline draft counts as written by the model", () => {

@@ -658,6 +658,8 @@ export const bashToolEntry: ToolEntry = {
   capability: "Execute platform shell commands through the execution adapter",
   metadata: {
     name: "Bash",
+    // Wave 0.1：执行命令的调用必须带 intent（Bash 只读命令判定不能替代意图说明）。
+    requiresIntent: true,
     description: BASH_PROVIDER_DESCRIPTION,
     readOnly: false,
     destructive: false,

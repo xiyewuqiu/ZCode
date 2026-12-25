@@ -1030,7 +1030,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-bg",
                     name: "Bash",
-                    input: {
+                    input: { intent: "test call",
                       command: "node long-running.js",
                       description: "child long task",
                       run_in_background: true,
@@ -1157,7 +1157,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-bg-default-child",
                     name: "Bash",
-                    input: {
+                    input: { intent: "test call",
                       command: "node long-running.js",
                       description: "child default long task",
                       run_in_background: true,
@@ -1271,7 +1271,7 @@ describe("AgentRuntime tool loop", () => {
                     {
                       id: "bash-bg-timeout",
                       name: "Bash",
-                      input: {
+                      input: { intent: "test call",
                         command: "node long-running.js",
                         description: "child long task",
                         run_in_background: true,
@@ -1628,7 +1628,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-bg",
                     name: "Bash",
-                    input: {
+                    input: { intent: "test call",
                       command: "npm run dev",
                       description: "Start dev server",
                       run_in_background: true,
@@ -1821,7 +1821,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-bg-idle",
                     name: "Bash",
-                    input: {
+                    input: { intent: "test call",
                       command: "npm run dev",
                       description: "Start idle dev server",
                       run_in_background: true,
@@ -2671,7 +2671,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-cd",
                     name: "Bash",
-                    input: { command: `cd ${nextCwd}` },
+                    input: { intent: "test call", command: `cd ${nextCwd}` },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -2686,7 +2686,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-pwd",
                     name: "Bash",
-                    input: { command: "pwd" },
+                    input: { intent: "test call", command: "pwd" },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -2782,7 +2782,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-cd-outside",
                     name: "Bash",
-                    input: { command: `cd ${outsideCwd} && echo left` },
+                    input: { intent: "test call", command: `cd ${outsideCwd} && echo left` },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -2798,7 +2798,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-pwd-after-reset",
                     name: "Bash",
-                    input: { command: "pwd" },
+                    input: { intent: "test call", command: "pwd" },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -2876,7 +2876,7 @@ describe("AgentRuntime tool loop", () => {
                   {
                     id: "bash-cd",
                     name: "Bash",
-                    input: { command: `cd ${nextCwd}` },
+                    input: { intent: "test call", command: `cd ${nextCwd}` },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -16185,7 +16185,7 @@ describe("AgentRuntime tool loop", () => {
     ).toBeUndefined();
   });
 
-  it("injects budgeted tool model content instead of raw output", async () => {
+  it("injects the over-budget refusal instead of raw or truncated output", async () => {
     const sessionId = createSessionId("runtime-tool-result-budget");
     const eventStore = createTestSessionEventStore();
     const registry = createToolRegistry();
@@ -16258,9 +16258,12 @@ describe("AgentRuntime tool loop", () => {
     const toolMessage = secondRequest.messages.find((message: any) => message.role === "tool");
 
     expect(result.response).toBe("done");
-    expect(toolMessage.content).toContain("Tool output truncated by resultBudget");
+    // Wave 0.4：超预算不再注入截断前缀，模型拿到的是带成本与收窄建议的拒收说明。
+    expect(toolMessage.content).toContain("Tool result withheld");
+    expect(toolMessage.content).toContain("Narrow the call");
+    expect(toolMessage.content).not.toContain(rawOutput.slice(0, 20));
     expect(toolMessage.content).not.toBe(rawOutput);
-    expect(Buffer.byteLength(toolMessage.content, "utf8")).toBeLessThanOrEqual(64);
+    expect(Buffer.byteLength(toolMessage.content, "utf8")).toBeLessThanOrEqual(512);
   });
 
   it("preserves provider tool call ids when injecting tool results", async () => {

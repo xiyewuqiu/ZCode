@@ -1,10 +1,70 @@
 import { dropLeadingLowSurrogate, dropTrailingHighSurrogate } from "@zcode/contracts";
+import { ESTIMATED_TOKEN_CHAR_DIVISOR } from "@zcode/shared";
+import { estimateTokens } from "../context/utils.js";
 
 const PERSISTED_OUTPUT_OPEN_TAG = "<persisted-output>";
 const PERSISTED_OUTPUT_CLOSE_TAG = "</persisted-output>";
 // Artifact strategy uses resultBudget as the persistence trigger; once persisted, this independent
 // preview budget controls the provider-visible <persisted-output> snippet.
 const PERSISTED_OUTPUT_PREVIEW_CHARS = 2_000;
+
+/**
+ * 单条工具结果 token 预算的环境变量（Wave 0.4，docs/specs/desktop-agent-evolution.md §5）。
+ * 只给运维与回归用；工具自己的 `resultBudget.maxModelTokens` 优先。
+ */
+export const TOOL_RESULT_MAX_TOKENS_ENV = "ZCODE_TOOL_RESULT_MAX_TOKENS";
+
+/** 超预算拒收的错误码，随错误 context 回灌模型与日志。 */
+export const TOOL_RESULT_OVER_BUDGET_CODE = "tool_result_over_budget";
+
+export interface ToolResultTokenBudget {
+  maxModelBytes: number;
+  maxModelTokens?: number | undefined;
+}
+
+/**
+ * 解析一次工具结果的 token 预算：显式值 > 环境变量 > 由字节预算推导。
+ *
+ * 推导沿用仓库既有的估算除数（`ESTIMATED_TOKEN_CHAR_DIVISOR`），默认阈值因此与既有字节预算同源，
+ * 不再新增第二个阈值口径；`0` 表示显式关闭守卫（退回旧的截断行为）。
+ */
+export function resolveToolResultTokenBudget(budget: ToolResultTokenBudget): number {
+  if (budget.maxModelTokens !== undefined) {
+    return Number.isFinite(budget.maxModelTokens) ? Math.max(0, budget.maxModelTokens) : 0;
+  }
+  const configured = Number.parseInt(process.env[TOOL_RESULT_MAX_TOKENS_ENV] ?? "", 10);
+  if (Number.isFinite(configured) && configured > 0) return configured;
+  return Math.ceil(Math.max(0, budget.maxModelBytes) / ESTIMATED_TOKEN_CHAR_DIVISOR);
+}
+
+/** 结果文本的 token 估算；与上下文预估共用一个估算器，避免第二套口径。 */
+export function estimateToolResultTokens(text: string): number {
+  return estimateTokens(text);
+}
+
+/**
+ * 超预算拒收时给模型看的正文。
+ *
+ * 只做三件事，越短越好：说明结果没有进入上下文、给出成本、给出收窄方式。不回显正文，也不返回
+ * 「前 N 字符」——那正是要消灭的静默截断：调用方付了前缀的 token，答案通常不在里面。
+ */
+export function formatToolResultOverBudgetMessage(input: {
+  budgetTokens: number;
+  estimatedTokens: number;
+  originalBytes: number;
+}): string {
+  return (
+    `Tool result withheld: ~${formatThousands(input.estimatedTokens)}k tokens ` +
+    `(${formatDecimalBytes(input.originalBytes)}) exceeds the per-result budget of ` +
+    `~${formatThousands(input.budgetTokens)}k tokens. Nothing from this result was added to the context. ` +
+    "Narrow the call (add path/glob/type, request files-only output, or read a specific line range) and " +
+    "retry; a targeted query is cheaper than a truncated dump."
+  );
+}
+
+function formatThousands(tokens: number): string {
+  return (Math.max(0, tokens) / 1_000).toFixed(1).replace(/\.0$/, "");
+}
 
 export interface PersistedOutputEnvelopeInput {
   content: string;

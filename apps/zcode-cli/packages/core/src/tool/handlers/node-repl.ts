@@ -375,6 +375,8 @@ export const jsToolEntry: ToolEntry = {
     sideEffectScope: "system",
     riskLevel: "high",
     needsApproval: true,
+    // Wave 0.1：宿主 Node 执行等同运行命令，必须带 intent。
+    requiresIntent: true,
   },
   formatModelContent: formatJsModelContent,
   handler: jsHandler,

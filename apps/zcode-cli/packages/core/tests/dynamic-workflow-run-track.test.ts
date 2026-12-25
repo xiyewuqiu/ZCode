@@ -901,7 +901,7 @@ describe("终态通知的 manifest 载荷", () => {
     } as unknown as ToolExecutorDeps;
     const tracker = new BackgroundTaskTracker(deps);
     await tracker.trackBackgroundTask(
-      { id: "call-bash", name: "Bash", input: { command: "sleep 1", description: "wait" } },
+      { id: "call-bash", name: "Bash", input: { intent: "test call", command: "sleep 1", description: "wait" } },
       { status: "backgrounded", backgroundTaskId: "bash-bg" },
       createRootTraceContext({ sessionId: createSessionId("dwf-bash") }),
       undefined,

@@ -12,7 +12,7 @@ describe("folded reminders in a failed tool result", () => {
         message: {
           role: "assistant",
           content: "",
-          toolCalls: [{ id: "call-failed", name: "Bash", input: { command: "false" } }],
+          toolCalls: [{ id: "call-failed", name: "Bash", input: { intent: "test call", command: "false" } }],
         },
       },
       {

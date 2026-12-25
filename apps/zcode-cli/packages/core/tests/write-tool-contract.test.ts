@@ -675,7 +675,12 @@ async function executeWrite(input: unknown, fileSystemPort: FileSystemPort) {
   }).execute(
     {
       id: createToolCallId("write-contract"),
-      input,
+      // Wave 0.1：Write 声明了 requiresIntent，执行器入口按契约拒收缺失调用。
+      // 非对象入参原样传给 schema 校验，避免把非法形状伪装成合法对象。
+      input:
+        typeof input === "object" && input !== null && !Array.isArray(input)
+          ? { intent: "write contract probe", ...(input as Record<string, unknown>) }
+          : input,
       name: "Write",
     },
     { traceContext },

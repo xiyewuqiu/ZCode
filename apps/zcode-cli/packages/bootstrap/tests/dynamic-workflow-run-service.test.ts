@@ -205,7 +205,7 @@ function scriptedModelAdapter(
             {
               id: `submit-call-${index}`,
               name: SUBMIT_RESULT_TOOL_NAME,
-              input: { result: planned.result },
+              input: { intent: "test call", result: planned.result },
             },
           ],
           usage,
@@ -221,7 +221,7 @@ function scriptedModelAdapter(
             {
               id: `write-call-${index}`,
               name: "Write",
-              input: { file_path: planned.path, content: planned.content },
+              input: { intent: "test call", file_path: planned.path, content: planned.content },
             },
           ],
           usage,
@@ -237,7 +237,7 @@ function scriptedModelAdapter(
             {
               id: `escalate-call-${index}`,
               name: ESCALATE_TOOL_NAME,
-              input: {
+              input: { intent: "test call",
                 question: planned.question,
                 ...(planned.context === undefined ? {} : { context: planned.context }),
               },
@@ -1574,7 +1574,7 @@ describe("dynamic workflow run service — AmendWorkflow 就地 retune（端到�
       const result = await executor.execute(
         {
           id: createToolCallId(`retune-e2e-${String(maxConcurrency)}`),
-          input: { max_concurrency: maxConcurrency, run_id: runId },
+          input: { intent: "test call", max_concurrency: maxConcurrency, run_id: runId },
           name: "AmendWorkflow",
         },
         { traceContext },
@@ -6432,7 +6432,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
       const result = await executor.execute(
         {
           id: createToolCallId("amend-keep-tool"),
-          input: { run_id: runA, max_concurrency: 1 },
+          input: { intent: "test call", run_id: runA, max_concurrency: 1 },
           name: "AmendWorkflow",
         },
         { traceContext },

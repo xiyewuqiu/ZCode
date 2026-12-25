@@ -68,7 +68,7 @@ describe("Workflow 内显式 Subagent 的有效选择", () => {
                   {
                     id: "workflow-research",
                     name: "Agent",
-                    input: {
+                    input: { intent: "test call",
                       description: "Research",
                       prompt: "Research",
                       subagent_type: "researcher",

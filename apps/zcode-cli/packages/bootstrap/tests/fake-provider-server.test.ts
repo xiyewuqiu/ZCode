@@ -58,7 +58,7 @@ const AFTER_ONE_TOOL_RESULT: ModelInputMessage[] = [
   {
     role: "assistant",
     content: "",
-    toolCalls: [{ id: "call-glob-1", name: "Glob", input: { pattern: "**/*.md" } }],
+    toolCalls: [{ id: "call-glob-1", name: "Glob", input: { intent: "test call", pattern: "**/*.md" } }],
   },
   { role: "tool", content: "[]", toolCallId: "call-glob-1", toolName: "Glob" },
 ];

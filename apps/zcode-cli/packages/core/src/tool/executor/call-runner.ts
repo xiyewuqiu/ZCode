@@ -76,6 +76,7 @@ import {
 import type { ExecutableToolCall } from "../types.js";
 import { resolveEmbeddedSearchBranchCapability } from "../../embedded-search/capability.js";
 import { resolveToolEntryModelContract } from "../model-contract.js";
+import { checkToolIntent } from "../tool-intent.js";
 import { isEmptyToolName, lookupToolEntry, resolveLiveToolEntry } from "./live-entry-resolution.js";
 
 const UNDISCOVERED_TOOL_SCHEMA_EXPLANATION =
@@ -144,7 +145,7 @@ async function executeToolCallImpl(
     ? resolveToolEntryModelContract(lookup.entry, modelContractContext)
     : undefined;
   const pluginId = entry?.metadata.mcpPresentation?.pluginId;
-  const canonicalToolCall =
+  let canonicalToolCall =
     entry && toolCall.name !== entry.metadata.name
       ? { ...toolCall, name: entry.metadata.name }
       : toolCall;
@@ -203,6 +204,9 @@ async function executeToolCallImpl(
     return result;
   }
 
+  // Wave 0.1：模型给出的调用意图（归一化后）；在下面的执行段里读出，随后交给 ToolCallStarted 载荷。
+  let toolIntent: string | undefined;
+
   let lifetime: ReturnType<NonNullable<ToolEntry["retainExecution"]>> | undefined;
   try {
     lifetime = entry.retainExecution?.(canonicalToolCall.id);
@@ -242,6 +246,30 @@ async function executeToolCallImpl(
       );
       telemetry?.finishCancelled("abort_signal");
       return result;
+    }
+
+    // Wave 0.1（docs/specs/desktop-agent-evolution.md §5）：模型入参的 `intent` 在这里集中读出并从
+    // 执行入参里摘掉，之后 Hook、权限规则、确认窗与 handler 看到的是同一份归一化入参。缺字段是模型
+    // 可自修的可恢复错误，必须在 Hook 与权限之前结束——否则会先跑 hook、再弹一次注定失败的确认窗。
+    // 放在取消判定之后：已经取消的 turn 不该再被报成「缺 intent」。
+    const intentCheck = checkToolIntent(canonicalToolCall.input, entry, canonicalToolCall.id);
+    if (intentCheck.error) {
+      const result = createErrorResult(canonicalToolCall, intentCheck.error);
+      await emitToolCallError(
+        deps,
+        canonicalToolCall.id,
+        traceContext,
+        turnId,
+        result.error,
+        undefined,
+        pluginId,
+      );
+      telemetry?.finishFailed("validation", "parse", result.error);
+      return result;
+    }
+    toolIntent = intentCheck.intent;
+    if (intentCheck.input !== canonicalToolCall.input) {
+      canonicalToolCall = { ...canonicalToolCall, input: intentCheck.input };
     }
 
     if (entry.resolveForExecution) {
@@ -504,6 +532,8 @@ async function executeToolCallImpl(
       startTime,
       createMcpToolDisplay(entry.metadata.mcpPresentation),
       resolveToolCallCapabilityFlags(deps, entry, executionInput),
+      // 活动流读取的意图副本：executor 已把它从 executionInput 摘掉，事件是唯一的可读入口。
+      toolIntent,
     );
 
     deps.logger?.info("Tool call started", {

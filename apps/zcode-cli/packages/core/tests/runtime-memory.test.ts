@@ -113,7 +113,7 @@ describe("AgentRuntime project Memory context", () => {
             toolCalls: [
               {
                 id: "edit-memory-index",
-                input: {
+                input: { intent: "test call",
                   file_path: indexPath,
                   new_string: updatedContent,
                   old_string: indexContent,
@@ -159,7 +159,7 @@ describe("AgentRuntime project Memory context", () => {
             toolCalls: [
               {
                 id: "edit-transformed-memory-index",
-                input: {
+                input: { intent: "test call",
                   file_path: indexPath,
                   new_string: `${visibleContent}\n- [New pointer](new-pointer.md) — durable fact`,
                   old_string: visibleContent,

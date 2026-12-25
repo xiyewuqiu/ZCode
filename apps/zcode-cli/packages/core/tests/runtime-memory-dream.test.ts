@@ -211,12 +211,12 @@ describe("AgentRuntime Dream handler", () => {
                   {
                     id: "write-fact",
                     name: "Write",
-                    input: { file_path: factPath, content: "fact" },
+                    input: { intent: "test call", file_path: factPath, content: "fact" },
                   },
                   {
                     id: "write-index",
                     name: "Write",
-                    input: { file_path: indexPath, content: "- [Fact](release-tagging-policy.md)" },
+                    input: { intent: "test call", file_path: indexPath, content: "- [Fact](release-tagging-policy.md)" },
                   },
                 ],
               };

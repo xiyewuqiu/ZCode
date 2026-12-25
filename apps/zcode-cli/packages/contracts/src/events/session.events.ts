@@ -981,6 +981,12 @@ export interface ToolCallStartedPayload {
    */
   readOnly?: boolean;
   sideEffectScope?: ToolSideEffectScope;
+  /**
+   * 模型给出的调用意图（归一化后的 `intent`，Wave 0.1）。活动流与后续的并发编辑冲突告警读它；
+   * executor 在 handler 前把同一份 `intent` 从执行入参里摘掉，所以这里是唯一的可读副本。
+   * 可选：早于该字段的事件、以及不需要 intent 的只读/协议工具没有。
+   */
+  intent?: string;
 }
 
 export interface ToolCallProgressPayload {

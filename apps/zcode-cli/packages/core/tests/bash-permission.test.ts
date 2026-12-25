@@ -116,7 +116,7 @@ describe("bash runtime permission capability", () => {
     const result = await executor.execute({
       id: createToolCallId("cmd-plan"),
       name: "Bash",
-      input: { command: String.raw`type # & python G:\temp\hello.py` },
+      input: { intent: "test call", command: String.raw`type # & python G:\temp\hello.py` },
     });
     expect(result).toMatchObject({
       success: false,
@@ -152,7 +152,7 @@ describe("bash runtime permission capability", () => {
       await executor.execute({
         id: createToolCallId(`cmd-${mode}`),
         name: "Bash",
-        input: { command: String.raw`type # & python G:\temp\hello.py` },
+        input: { intent: "test call", command: String.raw`type # & python G:\temp\hello.py` },
       });
       expect(run, mode).toHaveBeenCalledTimes(1);
       // 全量放行不产生审批请求。
@@ -493,7 +493,7 @@ describe("bash runtime permission capability", () => {
     const result = await executor.execute({
       id: toolCallId,
       name: "Bash",
-      input: { command: "sed -n -e 'e printf sed-probe' README.md" },
+      input: { intent: "test call", command: "sed -n -e 'e printf sed-probe' README.md" },
     });
 
     expect(run).not.toHaveBeenCalled();
@@ -1321,7 +1321,7 @@ describe("bash runtime permission capability", () => {
       const result = await executor.execute({
         id: toolCallId,
         name: "Bash",
-        input: { command },
+        input: { intent: "test call", command },
       });
 
       if (mode === "plan") {
@@ -1386,7 +1386,7 @@ describe("bash runtime permission capability", () => {
       const result = await executor.execute({
         id: createToolCallId(`uniq-read-call-${mode}`),
         name: "Bash",
-        input: { command: "uniq -c README.md" },
+        input: { intent: "test call", command: "uniq -c README.md" },
       });
 
       expect(result.success, mode).toBe(true);
@@ -1425,7 +1425,7 @@ describe("bash runtime permission capability", () => {
           const result = await executor.execute({
             id: createToolCallId(`uniq-real-call-${mode}`),
             name: "Bash",
-            input: { command },
+            input: { intent: "test call", command },
           });
           return { requestPermission, result };
         };

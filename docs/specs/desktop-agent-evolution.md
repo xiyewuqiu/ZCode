@@ -79,6 +79,18 @@
 | 0.5 | 压缩安全边界 | `runtime/methods/compact*.ts` | 纯函数 `safeCutoff`；禁止切在 tool_use/tool_result 之间；单测覆盖 |
 | 0.6 | 取消 epoch 化 | `runtime/command-queue.ts` | 连按 Esc 不互相抵消；陈旧句柄不能中断新 turn |
 
+实现说明（0.1 / 0.4，2026-12-26）：
+
+- **0.1 `intent`**：强制与否由工具契约显式声明 `ToolMetadata.requiresIntent`（Write/Edit/ApplyPatch/
+  Bash/NodeRepl 与 MCP 代理为 true，只读与协议类不声明）。registry 据此把 `intent` 投影进 provider
+  schema 的 `required`，executor 在 Hook/权限之前集中读取、归一化并从执行入参摘掉（MCP server 与内置
+  zod schema 都看不到它），归一化后的值写进既有 `ToolCallStarted` 载荷的 `intent` 字段。能力判据
+  `isToolIntentRequired` 仍是新工具「该不该声明」的唯一依据，由契约测试守住。
+- **0.4 超预算拒收**：`ToolResultBudget.maxModelTokens`（缺席时按 `maxModelBytes / 3` 推导，环境变量
+  `ZCODE_TOOL_RESULT_MAX_TOKENS` 覆盖，`0` 显式关闭）是单条结果的 token 预算。artifact 落盘成功、
+  工具自定界投影与官方 CUA 帧照旧；只能截断且超预算时改为返回带成本与收窄建议的可恢复错误，
+  并记录 `tool.result.over_budget` 日志事件。
+
 ## 6. Wave 1（1–6 周，中等）
 
 | # | 改动 | 落点 | 验收 |

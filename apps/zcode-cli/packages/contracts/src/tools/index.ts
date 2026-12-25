@@ -4,6 +4,9 @@
 
 // Re-export all tool types
 export * from "./contract.js";
+// Wave 0.1（docs/specs/desktop-agent-evolution.md §5）：`intent` 的 schema 补全与归一化只有这一份规则，
+// registry 投影 provider 契约与 executor 的集中校验都读它。
+export * from "./intent.js";
 export * from "./json-schema.js";
 export * from "./read.js";
 export * from "./write.js";

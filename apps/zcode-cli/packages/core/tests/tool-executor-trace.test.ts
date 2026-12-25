@@ -2423,7 +2423,7 @@ describe("ToolExecutor trace propagation", () => {
     const result = await executor.execute(
       {
         id: createToolCallId("call-background-bash"),
-        input: {
+        input: { intent: "test call",
           command: "npm run dev",
           description: "Start dev server",
         },
@@ -2516,6 +2516,9 @@ describe("ToolExecutor trace propagation", () => {
         resultBudget: {
           maxInlineBytes: 64,
           maxModelBytes: 64,
+          // Wave 0.4：这条用例钉的是旧的截断机制本身（事件载荷/字节上限），
+          // 显式关闭 token 守卫；超预算拒收由 tool-result-over-budget.test.ts 覆盖。
+          maxModelTokens: 0,
           strategy: "truncate",
           preview: {
             direction: "head",
@@ -2582,6 +2585,8 @@ describe("ToolExecutor trace propagation", () => {
         resultBudget: {
           maxInlineBytes: 72,
           maxModelBytes: 72,
+          // Wave 0.4：同 BudgetTool，这里只钉结构化内容走同一套截断/事件机制。
+          maxModelTokens: 0,
           strategy: "truncate",
           preview: {
             direction: "head",
@@ -2833,11 +2838,14 @@ describe("ToolExecutor trace propagation", () => {
       { traceContext },
     );
 
-    expect(result.success).toBe(true);
-    expect(result.serialization?.truncated).toBe(true);
-    expect(result.serialization?.content).toContain("Tool output truncated by resultBudget");
-    expect(result.serialization?.content).not.toContain("refresh_required");
-    expect(result.serialization?.content).not.toContain("consumer_state_budget_exceeded");
+    // Wave 0.4：文本型 CUA 回执走通用预算，超预算时拒收而不是截断；
+    // CUA 专用标记（refresh_required 等）仍然不能出现在模型可见结果里。
+    expect(result.success).toBe(false);
+    expect(result.error?.message ?? "").toContain("Tool result withheld");
+    const modelText = String(result.modelContent ?? result.error?.message ?? "");
+    expect(modelText).not.toContain("receipt diagnostic");
+    expect(modelText).not.toContain("refresh_required");
+    expect(modelText).not.toContain("consumer_state_budget_exceeded");
   });
 
   it("applies the generic budget when official CUA protection is absent (SG-01)", async () => {
@@ -2894,17 +2902,14 @@ describe("ToolExecutor trace propagation", () => {
       { traceContext },
     );
 
-    expect(result.success).toBe(true);
     // 关键回归断言：protection 缺失时结构化数组不得原样进入模型内容——
     // 旧实现会直接返回 [text, image(2KB dataUrl)] 结构化块绕过预算。
     expect(Array.isArray(result.modelContent)).toBe(false);
-    // 序列化 content 的 image 块只渲染为短占位符；把字节压力放进 text 块，
-    // 验证超预算时通用截断分支确实接管（truncated + budget 提示注入）。
-    expect(result.serialization?.truncated).toBe(true);
-    expect(result.serialization?.content).toContain("Tool output truncated by resultBudget");
-    expect(Buffer.byteLength(result.serialization?.content ?? "", "utf8")).toBeLessThanOrEqual(
-      1024,
-    );
+    // Wave 0.4：字节压力放进 text 块后，通用预算分支接管并拒收（不再返回截断前缀）。
+    expect(result.success).toBe(false);
+    expect(result.error?.message ?? "").toContain("Tool result withheld");
+    const modelText = String(result.modelContent ?? result.error?.message ?? "");
+    expect(modelText).not.toContain("unprotected structured output");
   });
 
   it("fails closed when protected final model content cannot be attested", async () => {
@@ -3294,7 +3299,7 @@ describe("ToolExecutor trace propagation", () => {
     expect(payload.result.content).toBe("(EmptyTool completed with no output)");
   });
 
-  it("falls back to a truncated artifact-budget output when artifact storage is unavailable", async () => {
+  it("rejects an over-budget artifact output instead of truncating when artifact storage is unavailable", async () => {
     const sessionId = createSessionId("tool-artifact-budget-no-store");
     const turnId = createTurnId("tool-turn");
     const traceContext = createRootTraceContext({ sessionId, turnId });
@@ -3335,15 +3340,14 @@ describe("ToolExecutor trace propagation", () => {
       { traceContext },
     );
 
-    expect(result.success).toBe(true);
-    expect(result.modelContent).toContain("Tool output truncated by resultBudget");
-    expect(result.serialization?.content).toBe(result.modelContent);
-    expect(result.serialization?.truncated).toBe(true);
-    expect(Buffer.byteLength(result.modelContent ?? "", "utf8")).toBeLessThanOrEqual(64);
-    expect(result.serialization?.artifactPath).toBeUndefined();
+    // Wave 0.4：没有 artifact store 就没有「完整输出在文件里」这条路，超预算必须拒收。
+    expect(result.success).toBe(false);
+    expect(result.error?.message ?? "").toContain("Tool result withheld");
+    expect(String(result.modelContent ?? "")).not.toContain("oversized-output");
+    expect(result.serialization).toBeUndefined();
   });
 
-  it("falls back to a truncated artifact-budget output when artifact storage fails", async () => {
+  it("rejects an over-budget artifact output instead of truncating when artifact storage fails", async () => {
     const sessionId = createSessionId("tool-artifact-budget-store-fails");
     const turnId = createTurnId("tool-turn");
     const traceContext = createRootTraceContext({ sessionId, turnId });
@@ -3386,12 +3390,11 @@ describe("ToolExecutor trace propagation", () => {
       { traceContext },
     );
 
-    expect(result.success).toBe(true);
-    expect(result.modelContent).toContain("Tool output truncated by resultBudget");
-    expect(result.serialization?.content).toBe(result.modelContent);
-    expect(result.serialization?.truncated).toBe(true);
-    expect(Buffer.byteLength(result.modelContent ?? "", "utf8")).toBeLessThanOrEqual(64);
-    expect(result.serialization?.artifactPath).toBeUndefined();
+    // Wave 0.4：落盘失败不再退化成「静默截断」——完整输出没地方留，就不把前缀塞进上下文。
+    expect(result.success).toBe(false);
+    expect(result.error?.message ?? "").toContain("Tool result withheld");
+    expect(String(result.modelContent ?? "")).not.toContain("oversized-output");
+    expect(result.serialization).toBeUndefined();
   });
 
   it("fails closed when handler output violates outputSchema", async () => {

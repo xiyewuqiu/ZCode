@@ -299,6 +299,8 @@ export const editToolEntry: ToolEntry = {
   capability: "Replace exact text in a file through the file-system adapter",
   metadata: {
     name: "Edit",
+    // Wave 0.1：改文件的调用必须带 intent。
+    requiresIntent: true,
     description: EDIT_PROVIDER_DESCRIPTION,
     readOnly: false,
     destructive: false,

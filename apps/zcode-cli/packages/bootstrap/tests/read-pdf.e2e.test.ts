@@ -149,7 +149,7 @@ describe.skipIf(!popplerAvailable)("Read PDF Poppler E2E", () => {
         {
           id: createToolCallId("read-pdf-pages"),
           name: "Read",
-          input: { file_path: pdfPath, pages: "1-2" },
+          input: { intent: "test call", file_path: pdfPath, pages: "1-2" },
         },
         { model, traceContext },
       );

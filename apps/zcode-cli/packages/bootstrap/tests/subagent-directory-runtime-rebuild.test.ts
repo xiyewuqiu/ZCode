@@ -84,7 +84,7 @@ it.each([
             {
               id: CALL_ID,
               name: "Agent",
-              input: {
+              input: { intent: "test call",
                 description: "Review module",
                 prompt: "Review the module.",
                 subagent_type: "general-purpose",
@@ -203,7 +203,7 @@ it("does not count the snapshot written back by a failed SendMessage cold restor
               {
                 id: "call_wait",
                 name: "Bash",
-                input: { command: "sleep 30", description: "Wait" },
+                input: { intent: "test call", command: "sleep 30", description: "Wait" },
               },
             ],
             usage,
@@ -228,7 +228,7 @@ it("does not count the snapshot written back by a failed SendMessage cold restor
           {
             id: CALL_ID,
             name: "Agent",
-            input: {
+            input: { intent: "test call",
               description: "Review module",
               prompt: "Review the module.",
               subagent_type: "general-purpose",

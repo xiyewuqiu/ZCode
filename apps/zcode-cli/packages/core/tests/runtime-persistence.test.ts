@@ -701,7 +701,7 @@ describe("AgentRuntime session persistence", () => {
 
     const editResult = await runtime.getToolExecutor().execute({
       id: createToolCallId("edit-current-memory-index-after-resume"),
-      input: { file_path: indexPath, new_string: updatedIndex, old_string: currentIndex },
+      input: { intent: "test call", file_path: indexPath, new_string: updatedIndex, old_string: currentIndex },
       name: "Edit",
     });
 
@@ -1645,7 +1645,7 @@ describe("AgentRuntime session persistence", () => {
     const resumeResult = await runtime.resumeFromStore();
     const writeResult = await runtime.getToolExecutor().execute({
       id: createToolCallId("write-after-read-state-resume"),
-      input: { file_path: file, content: "after\n" },
+      input: { intent: "test call", file_path: file, content: "after\n" },
       name: "Write",
     });
 
@@ -1752,7 +1752,7 @@ describe("AgentRuntime session persistence", () => {
           },
           {
             id: "write-after-read-state-metadata",
-            input: { file_path: file, content: "after\n" },
+            input: { intent: "test call", file_path: file, content: "after\n" },
             name: "Write",
           },
         ],
@@ -1837,7 +1837,7 @@ describe("AgentRuntime session persistence", () => {
         toolCalls: [
           {
             id: "write-edit-metadata-write",
-            input: { file_path: file, content: "after write\n" },
+            input: { intent: "test call", file_path: file, content: "after write\n" },
             name: "Write",
           },
         ],
@@ -1849,7 +1849,7 @@ describe("AgentRuntime session persistence", () => {
         toolCalls: [
           {
             id: "write-edit-metadata-edit",
-            input: { file_path: file, old_string: "after write", new_string: "after edit" },
+            input: { intent: "test call", file_path: file, old_string: "after write", new_string: "after edit" },
             name: "Edit",
           },
         ],
@@ -2014,7 +2014,7 @@ describe("AgentRuntime session persistence", () => {
     const resumeResult = await runtime.resumeFromStore();
     const editResult = await runtime.getToolExecutor().execute({
       id: createToolCallId("edit-after-external-change"),
-      input: { file_path: file, old_string: "external change", new_string: "agent edit" },
+      input: { intent: "test call", file_path: file, old_string: "external change", new_string: "agent edit" },
       name: "Edit",
     });
 
@@ -3082,7 +3082,7 @@ describe("AgentRuntime session persistence", () => {
           {
             id: "edit-ok",
             name: "Edit",
-            input: {
+            input: { intent: "test call",
               file_path: "src/app.ts",
               old_string: "old",
               new_string: "new",

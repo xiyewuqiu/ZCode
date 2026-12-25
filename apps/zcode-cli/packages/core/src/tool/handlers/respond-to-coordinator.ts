@@ -92,6 +92,10 @@ export const respondToCoordinatorToolEntry: ToolEntry = {
   resultBudget: {
     maxInlineBytes: MAX_RESPOND_TO_COORDINATOR_MODEL_BYTES,
     maxModelBytes: MAX_RESPOND_TO_COORDINATOR_MODEL_BYTES,
+    // Wave 0.4（docs/specs/desktop-agent-evolution.md §5）：这里的正文刻意把 continuation 放在
+    // 无长度上限的失败详情之前（见 formatRespondToCoordinatorModelContent 的注释），head 截断是
+    // 有意设计的安全出口——拒收反而会吞掉「继续当前任务」这句关键指引，所以显式关闭 token 守卫。
+    maxModelTokens: 0,
     strategy: "truncate",
     preview: {
       maxBytes: MAX_RESPOND_TO_COORDINATOR_MODEL_BYTES,

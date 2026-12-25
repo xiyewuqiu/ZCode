@@ -524,7 +524,7 @@ async function runBashWithHooks(
     }).execute(
       {
         id: createToolCallId(`${sessionName}-call`),
-        input: { command: command(root), description: "Audit exit status", ...extraInput },
+        input: { intent: "test call", command: command(root), description: "Audit exit status", ...extraInput },
         name: "Bash",
       },
       { traceContext: fixture.traceContext },

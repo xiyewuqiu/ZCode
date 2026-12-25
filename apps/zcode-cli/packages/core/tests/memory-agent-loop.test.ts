@@ -60,7 +60,7 @@ describe("runMemoryAgentLoop", () => {
           {
             id: "write-last",
             name: "Write",
-            input: { file_path: `${memoryRoot}/fact.md`, content: "fact" },
+            input: { intent: "test call", file_path: `${memoryRoot}/fact.md`, content: "fact" },
           },
         ],
       });
@@ -197,7 +197,7 @@ describe("runMemoryAgentLoop", () => {
         return modelResult({
           toolCalls: [
             { id: "network", name: "WebFetch", input: { url: "https://example.com" } },
-            { id: "bash-write", name: "Bash", input: { command: "touch /workspace/file" } },
+            { id: "bash-write", name: "Bash", input: { intent: "test call", command: "touch /workspace/file" } },
           ],
         });
       }

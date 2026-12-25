@@ -1168,7 +1168,7 @@ function bashCall(id: string): ModelReply {
   return {
     finishReason: "tool-calls",
     text: "",
-    toolCalls: [{ id, name: "Bash", input: { command: "sleep 30", run_in_background: true } }],
+    toolCalls: [{ id, name: "Bash", input: { intent: "test call", command: "sleep 30", run_in_background: true } }],
     usage: USAGE,
   };
 }

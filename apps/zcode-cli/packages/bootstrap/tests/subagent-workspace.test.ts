@@ -57,7 +57,7 @@ it.each([false, true])(
                   {
                     id: "cd",
                     name: "Bash",
-                    input: { command: "cd src && pwd", dangerouslyDisableSandbox: true },
+                    input: { intent: "test call", command: "cd src && pwd", dangerouslyDisableSandbox: true },
                   },
                 ],
               };
@@ -70,7 +70,7 @@ it.each([false, true])(
                   {
                     id: "agent",
                     name: "Agent",
-                    input: {
+                    input: { intent: "test call",
                       description: "Read",
                       prompt: "Read and finish",
                       subagent_type: "general-purpose",

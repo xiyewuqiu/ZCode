@@ -230,7 +230,7 @@ describe("guarded real subagent ingress", () => {
                 text: "",
                 usage,
                 toolCalls: [
-                  { id: "guarded-child-rm", name: "Bash", input: { command: "rm -rf fixture" } },
+                  { id: "guarded-child-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
                 ],
               };
             if (!child && ++mainCalls === 1)

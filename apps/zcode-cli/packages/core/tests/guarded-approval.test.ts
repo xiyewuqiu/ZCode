@@ -181,7 +181,7 @@ function harness(
   });
   const execute = (command = "rm -rf build", signal?: AbortSignal) =>
     executor.execute(
-      { id: createToolCallId("guarded"), name: "Bash", input: { command } },
+      { id: createToolCallId("guarded"), name: "Bash", input: { intent: "test call", command } },
       { signal },
     );
   return {

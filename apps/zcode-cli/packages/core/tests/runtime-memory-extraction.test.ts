@@ -588,7 +588,7 @@ describe("AgentRuntime background Memory extraction", () => {
               {
                 id: "edit-memory",
                 name: "Edit",
-                input: {
+                input: { intent: "test call",
                   file_path: memoryPath,
                   old_string: "old fact",
                   new_string: "new fact",
@@ -693,12 +693,12 @@ describe("AgentRuntime background Memory extraction", () => {
               {
                 id: "edit-first",
                 name: "Edit",
-                input: { file_path: memoryPath, old_string: "first", new_string: "second" },
+                input: { intent: "test call", file_path: memoryPath, old_string: "first", new_string: "second" },
               },
               {
                 id: "edit-second",
                 name: "Edit",
-                input: { file_path: memoryPath, old_string: "second", new_string: "third" },
+                input: { intent: "test call", file_path: memoryPath, old_string: "second", new_string: "third" },
               },
             ],
           };
@@ -747,7 +747,7 @@ describe("AgentRuntime background Memory extraction", () => {
               {
                 id: "cmd-chain",
                 name: "Bash",
-                input: { command: String.raw`type # & python G:\temp\hello.py` },
+                input: { intent: "test call", command: String.raw`type # & python G:\temp\hello.py` },
               },
             ],
           };

@@ -123,7 +123,7 @@ it("answers a background session approval from the real TUI keyboard (SCT08)", a
             await actorTurnEnded[kind].promise;
             return response(
               request,
-              { name: "Write", input: { file_path: files[kind], content: CONTENT[kind] } },
+              { name: "Write", input: { intent: "test call", file_path: files[kind], content: CONTENT[kind] } },
               `sct08-write-${kind}`,
             );
           }
@@ -139,7 +139,7 @@ it("answers a background session approval from the real TUI keyboard (SCT08)", a
               request,
               {
                 name: "CreateSession",
-                input: { prompt: BACKGROUND[kind] },
+                input: { intent: "test call", prompt: BACKGROUND[kind] },
               },
               `sct08-create-${kind}`,
             );
@@ -386,7 +386,7 @@ it("denies a background session approval immediately in headless mode (SCT08)", 
           if (result === undefined)
             return response(
               request,
-              { name: "Write", input: { file_path: file, content: "must never be written" } },
+              { name: "Write", input: { intent: "test call", file_path: file, content: "must never be written" } },
               "sct08-write-headless",
             );
           backgroundResult.resolve(result);
@@ -397,7 +397,7 @@ it("denies a background session approval immediately in headless mode (SCT08)", 
             request,
             {
               name: "CreateSession",
-              input: {
+              input: { intent: "test call",
                 prompt: "E2E_SCT08_BG_HEADLESS",
               },
             },

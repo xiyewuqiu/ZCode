@@ -98,6 +98,15 @@ export interface ToolMetadata {
   needsApproval: boolean;
   providerVisible?: boolean;
   /**
+   * 模型调用必须给出 `intent`（Wave 0.1，docs/specs/desktop-agent-evolution.md §5）。
+   *
+   * 由工具契约显式声明，不在执行期按能力现算：写/执行类（Write/Edit/ApplyPatch/Bash/NodeRepl）
+   * 与 MCP 代理声明为 true；只读与协议类工具不声明，`intent` 对它们仍是可选字段。
+   * registry 据此把它投影进 provider schema 的 `required`，executor 据此拒收缺失调用——
+   * 两处读同一个字段，模型看到的契约与执行期条件一致。
+   */
+  requiresIntent?: boolean;
+  /**
    * 声明该工具是“成功即终止 turn”的终态工具：一旦返回成功结果，executor 就在该结果上挂
    * turnControl 终止当前 turn。这是工具的内在能力声明（像 concurrentSafe/destructive），
    * 由 executor 读取，而不是在调用点按工具名猜测。submit_result 用它实现 actor 的终态提交。

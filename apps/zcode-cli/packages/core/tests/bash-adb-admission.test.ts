@@ -178,7 +178,7 @@ describe("Bash adb workspace admission", () => {
         const result = await executor.execute({
           id: createToolCallId(`adb-${mode}-${run_in_background}`),
           name: "Bash",
-          input: { command: "@adb.exe devices", run_in_background },
+          input: { intent: "test call", command: "@adb.exe devices", run_in_background },
         });
         expect(result).toMatchObject({
           success: false,

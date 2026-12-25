@@ -457,7 +457,7 @@ describe("CMD read-only Bash policy through the tool executor", () => {
     const result = await executor.execute({
       id: createToolCallId(`cmd-readonly-${mode}`),
       name: "Bash",
-      input: { command },
+      input: { intent: "test call", command },
     });
     const started = events.find((event) => event.type === SessionEventType.ToolCallStarted);
     return {

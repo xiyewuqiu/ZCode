@@ -160,7 +160,7 @@ describe("subagent initialization source", () => {
                       {
                         id: "source_agent",
                         name: "Agent",
-                        input: {
+                        input: { intent: "test call",
                           description: "Review",
                           prompt: "Review",
                           subagent_type: "reviewer",

@@ -1306,11 +1306,13 @@ describe("tool contract declarations", () => {
     const agentInput = byName.get("Agent")?.inputSchema as any;
 
     // 字段排在最后，与开关出现前的 schema 相同，关闭开关时 tools 段字节不变。
+    // Wave 0.1：provider 契约统一在末尾补 `intent`（Agent 只读，故不进 required）。
     expect(Object.keys(agentInput.properties)).toEqual([
       "description",
       "prompt",
       "subagent_type",
       "run_in_background",
+      "intent",
     ]);
     expect(agentInput.properties.run_in_background.description).toBe(
       "Set to true to run this agent in the background. You will be notified when it completes.",

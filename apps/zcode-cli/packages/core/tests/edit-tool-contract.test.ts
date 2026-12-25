@@ -360,7 +360,7 @@ describe("Edit tool contract", () => {
     const result = createErrorResult(
       {
         id: "tool_edit_race",
-        input: {
+        input: { intent: "test call",
           file_path: "/work/race.txt",
           old_string: "before",
           new_string: "after",

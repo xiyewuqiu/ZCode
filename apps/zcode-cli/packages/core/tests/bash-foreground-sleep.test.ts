@@ -178,7 +178,7 @@ it("rejects a long foreground sleep before hooks, permission and execution", asy
 
   const result = await executor.execute({
     id: createToolCallId("bash-sleep"),
-    input: { command: "sleep 25" },
+    input: { intent: "test call", command: "sleep 25" },
     name: "Bash",
   });
 
@@ -222,7 +222,7 @@ async function runSleepCall(actor: "main session" | "subagent") {
   const sleepCall = {
     finishReason: "tool-calls",
     text: "",
-    toolCalls: [{ id: "call_sleep", name: "Bash", input: { command: "sleep 30" } }],
+    toolCalls: [{ id: "call_sleep", name: "Bash", input: { intent: "test call", command: "sleep 30" } }],
     usage: USAGE,
   };
   let childCalls = 0;

@@ -1584,7 +1584,8 @@ describe("AgentRuntime MCP integration", () => {
                   {
                     id: "mcp-lookup",
                     name: "mcp__local__lookup",
-                    input: { query: "plan context" },
+                    // Wave 0.1：MCP 代理要求 intent；这条用例验证的是 Plan 闸门，不是缺字段。
+                    input: { intent: "look up the plan context", query: "plan context" },
                   },
                 ],
                 usage: {
@@ -1890,7 +1891,8 @@ describe("AgentRuntime MCP integration", () => {
                   {
                     id: "mcp-reset",
                     name: "mcp__device__reset",
-                    input: {},
+                    // Wave 0.1：MCP 代理要求 intent；这里验证的是 Plan 闸门的破坏性拒绝。
+                    input: { intent: "reset the device in plan mode" },
                   },
                 ],
                 usage: {
@@ -1958,7 +1960,8 @@ function toolCallResult(request: any, id: string, name: string) {
     ...stopModelResult(request),
     finishReason: "tool-calls",
     text: "calling",
-    toolCalls: [{ id, name, input: {} }],
+    // Wave 0.1：MCP 代理声明了 requiresIntent；测试用的通用工具调用统一带上意图。
+    toolCalls: [{ id, name, input: { intent: `call ${name}` } }],
   };
 }
 

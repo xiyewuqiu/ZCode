@@ -9,7 +9,13 @@ import {
 } from "@zcode/contracts";
 import { OFFICIAL_CUA_FRAME_MODEL_CONTENT_PROTECTION } from "@zcode/zcode-cua/frame-contract";
 import type { ToolEntry, ToolResultSerialization } from "../types.js";
-import { formatGenericPersistedOutputContent } from "../result-persistence-format.js";
+import {
+  TOOL_RESULT_OVER_BUDGET_CODE,
+  estimateToolResultTokens,
+  formatGenericPersistedOutputContent,
+  formatToolResultOverBudgetMessage,
+  resolveToolResultTokenBudget,
+} from "../result-persistence-format.js";
 import {
   fitContentWithSuffix,
   isEmptyModelContent,
@@ -72,6 +78,56 @@ export async function serializeOutput(
     Math.min(effectiveBudget.maxModelBytes, effectiveBudget.maxInlineBytes),
   );
   const artifactPath = findArtifactPath(output);
+  // Wave 0.4（docs/specs/desktop-agent-evolution.md §5）：单条结果的 token 预算。预算只在「结果
+  // 要么整段、要么截断进上下文」时决定拒收；落盘成功（artifact 的 <persisted-output> 预览）与
+  // 工具自己已经定界的投影（isModelContentBounded / 工具引用 / 官方 CUA 帧）在此之前返回。
+  const resultTokenBudget = resolveToolResultTokenBudget({
+    // 与真正生效的字节阈值同源（maxModelBytes 会先被 maxInlineBytes 夹住），
+    // 否则两个上限会按不同基数推导出互相矛盾的阈值。
+    maxModelBytes,
+    maxModelTokens: effectiveBudget.maxModelTokens,
+  });
+  const estimatedResultTokens = estimateToolResultTokens(content);
+  const exceedsResultTokenBudget =
+    resultTokenBudget > 0 && estimatedResultTokens > resultTokenBudget;
+  // 修复原因：原来这里把超预算结果截成 maxModelBytes 的前缀，只加一行 suffix。调用方照样付了前缀的
+  // 上下文成本，答案通常不在里面，截断本身又不可逆。改为拒收（可恢复错误：模型补一个更窄的查询即可），
+  // 错误正文给出 token 成本、字节数与收窄方式，不回显正文。
+  const throwOverBudgetResult = (): never => {
+    deps.logger?.warn("Tool result rejected: over per-result token budget", {
+      ...traceContextToLogContext(traceContext),
+      budgetTokens: resultTokenBudget,
+      estimatedTokens: estimatedResultTokens,
+      event: "tool.result.over_budget",
+      maxModelBytes,
+      module: "core.tool.executor",
+      originalBytes,
+      status: "rejected",
+      strategy: effectiveBudget.strategy,
+      toolCallId,
+      toolName: entry.metadata.name,
+    });
+    throw createCoreError(
+      CoreErrorType.ToolExecutionFailed,
+      formatToolResultOverBudgetMessage({
+        budgetTokens: resultTokenBudget,
+        estimatedTokens: estimatedResultTokens,
+        originalBytes,
+      }),
+      {
+        context: {
+          budgetTokens: resultTokenBudget,
+          code: TOOL_RESULT_OVER_BUDGET_CODE,
+          estimatedTokens: estimatedResultTokens,
+          originalBytes,
+          toolCallId,
+          toolName: entry.metadata.name,
+        },
+        recoverable: true,
+        retryable: true,
+      },
+    );
+  };
   if (entry.isModelContentBounded?.(output) === true) {
     // 修复原因：Bash 失败结果已按字符保留采集段的头尾（约 1 万字符），中文等多字节文本仍会超过
     // 30000 字节预算，被再次落盘成只有 2KB 开头的预览，模型看不到头尾截断后保留的结尾部分。
@@ -182,6 +238,9 @@ export async function serializeOutput(
     // 不能再落入通用 resultBudget 截断并注入另一套提示。
     (exceedsCharacterBudget && shouldPersistArtifact && artifact === undefined)
   ) {
+    // 显式收紧的 token 预算（`resultBudget.maxModelTokens`）低于字节预算时，即使字节上限过得去，
+    // 这条结果也不该整段进入上下文——预算就是预算，不能因为字节上限更宽就失效。
+    if (exceedsResultTokenBudget) throwOverBudgetResult();
     return {
       content,
       modelContent,
@@ -214,6 +273,10 @@ export async function serializeOutput(
       };
     }
   }
+
+  // 走到这里说明完整结果既没落盘、也没被工具自己定界，只能截断或拒收。超预算一律拒收，
+  // 截断只留给显式关闭守卫（`maxModelTokens: 0`）或仍在校验预算内的旧调用。
+  if (exceedsResultTokenBudget) throwOverBudgetResult();
 
   const artifactHint = resolvedArtifactPath ? `artifactPath=${resolvedArtifactPath}, ` : "";
   const suffix = `\n\n[Tool output truncated by resultBudget: ${artifactHint}originalBytes=${originalBytes}, maxModelBytes=${maxModelBytes}, strategy=${effectiveBudget.strategy}]`;

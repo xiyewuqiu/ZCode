@@ -26,6 +26,8 @@ export async function emitToolCallStarted(
   display?: ToolResultDisplayPayload,
   // 解析后的副作用能力（与权限判定同源）：订阅者据此在工具动手前知道「要写了」。
   capability?: { readOnly?: boolean; sideEffectScope?: ToolSideEffectScope },
+  // Wave 0.1：模型给出的调用意图（已归一化）。写进既有的 ToolCallStarted 载荷，不另建事件。
+  intent?: string,
 ): Promise<void> {
   await deps.emitEvent({
     id: crypto.randomUUID() as any,
@@ -44,6 +46,7 @@ export async function emitToolCallStarted(
       ...(capability?.sideEffectScope === undefined
         ? {}
         : { sideEffectScope: capability.sideEffectScope }),
+      ...(intent === undefined ? {} : { intent }),
     },
   });
 }

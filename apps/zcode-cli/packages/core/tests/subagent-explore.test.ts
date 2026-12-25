@@ -2257,7 +2257,7 @@ describe("Explore subagent", () => {
                   {
                     id: "call_child_grep",
                     name: "Bash",
-                    input: { command: "grep needle file.txt" },
+                    input: { intent: "test call", command: "grep needle file.txt" },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },

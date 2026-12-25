@@ -49,7 +49,7 @@ describe("project Memory foreground permission", () => {
                   {
                     id: "write-memory-index",
                     name: "Write",
-                    input: { content: "- [Fact](fact.md) — hook\n", file_path: target },
+                    input: { intent: "test call", content: "- [Fact](fact.md) — hook\n", file_path: target },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -134,7 +134,7 @@ describe("project Memory foreground permission", () => {
                   {
                     id: "edit-memory-index",
                     name: "Edit",
-                    input: {
+                    input: { intent: "test call",
                       file_path: target,
                       new_string: "- [Updated fact](existing.md) — new hook\n",
                       old_string: initialIndex,
@@ -199,7 +199,7 @@ describe("project Memory foreground permission", () => {
                   {
                     id: "write-memory-plan",
                     name: "Write",
-                    input: { content: "should not write in plan mode", file_path: target },
+                    input: { intent: "test call", content: "should not write in plan mode", file_path: target },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -258,7 +258,7 @@ describe("project Memory foreground permission", () => {
                   {
                     id: "write-custom-memory",
                     name: "Write",
-                    input: { content: "prefers short answers\n", file_path: target },
+                    input: { intent: "test call", content: "prefers short answers\n", file_path: target },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
@@ -318,7 +318,7 @@ describe("project Memory foreground permission", () => {
                   {
                     id: "write-memory-metadata",
                     name: "Write",
-                    input: { content: "- [Note](note.md) — hook\n", file_path: target },
+                    input: { intent: "test call", content: "- [Note](note.md) — hook\n", file_path: target },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
