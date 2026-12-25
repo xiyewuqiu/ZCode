@@ -1975,6 +1975,18 @@ exceptions:
     paths: [packages/services/src/context/indexStorage.ts]
     expires: 2027-06-30
     reason: 索引摘要（index-summary.json）读写、索引根占用统计、工作区目录删除与迁移复制校验，以及引擎状态到 ContextStatusSnapshot 的单一投影；供 contextService 的 v3 只读列表/生命周期动作与诊断导出使用。后续若 services 收编为 managed 模块，由模块所有者统一 architecture:adopt 并删除本例外。
+  - id: wave0-agent-platform-new-files
+    rule: unmanaged-new-file
+    paths:
+      - apps/zcode-cli/packages/contracts/src/tools/intent.ts
+      - apps/zcode-cli/packages/core/src/tool/tool-intent.ts
+      - apps/zcode-cli/packages/core/src/mcp/app-tools.ts
+      - packages/desktop/src/main/startupStageMetrics.ts
+      - packages/ui/src/v4/composer/promptCacheColdWarningRules.ts
+      - packages/ui/src/v4/composer/usePromptCacheColdWarning.ts
+      - packages/ui/src/v4/composer/PromptCacheColdWarning.tsx
+    expires: 2027-06-30
+    reason: Wave 0（docs/specs/desktop-agent-evolution.md §5）的工具 intent、超预算拒收、冷缓存预警与启动五阶段埋点分别落在 zcode-cli/core、desktop/main、ui/v4/composer 三个 managed:false 包；app-tools.ts 因首次入库晚于 newFilesEnforcedSince 被存量陷阱持续判「新增」。这些文件不登记模块、不接管整包、不新增管理入口；后续对应包收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。
   - id: guarded-command-matchers-legacy
     rule: unmanaged-new-file
     paths: ["apps/zcode-cli/packages/core/src/tool/handlers/guarded/**"]
