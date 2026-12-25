@@ -1,7 +1,10 @@
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-import { isWorkflowDraftPath } from "../src/permission/workflow-draft-path.js";
+import {
+  isPreapprovedWorkflowDraftWrite,
+  isWorkflowDraftPath,
+} from "../src/permission/workflow-draft-path.js";
 
 const WORKING_DIRECTORY = "/ws/project";
 
@@ -168,5 +171,53 @@ describe("isWorkflowDraftPath", () => {
         }),
       ).toBe(false);
     });
+  });
+});
+
+describe("isPreapprovedWorkflowDraftWrite", () => {
+  const draftWrite = {
+    input: { file_path: ".zcode/workflow-drafts/report.dwf.ts" },
+    pathModule: path.posix,
+    workingDirectory: WORKING_DIRECTORY,
+  };
+
+  it("covers Edit and Write", () => {
+    expect(isPreapprovedWorkflowDraftWrite({ ...draftWrite, toolName: "Edit" })).toBe(true);
+    expect(isPreapprovedWorkflowDraftWrite({ ...draftWrite, toolName: "Write" })).toBe(true);
+  });
+
+  it("covers no other tool, including the patch tool that shares the edit permission", () => {
+    for (const toolName of ["ApplyPatch", "Bash", "Read", "NotebookEdit"]) {
+      expect(isPreapprovedWorkflowDraftWrite({ ...draftWrite, toolName }), toolName).toBe(false);
+    }
+  });
+
+  it("needs a working directory in the context", () => {
+    expect(
+      isPreapprovedWorkflowDraftWrite({
+        ...draftWrite,
+        toolName: "Edit",
+        workingDirectory: undefined,
+      }),
+    ).toBe(false);
+  });
+
+  it("needs a string file_path in the input", () => {
+    for (const input of [undefined, null, "a string input", {}, { file_path: 42 }]) {
+      expect(
+        isPreapprovedWorkflowDraftWrite({ ...draftWrite, input, toolName: "Edit" }),
+        JSON.stringify(input) ?? "undefined",
+      ).toBe(false);
+    }
+  });
+
+  it("rejects a target outside the drafts directory", () => {
+    expect(
+      isPreapprovedWorkflowDraftWrite({
+        ...draftWrite,
+        input: { file_path: "src/index.ts" },
+        toolName: "Edit",
+      }),
+    ).toBe(false);
   });
 });

@@ -10,7 +10,11 @@
 - `yolo`：普通工具跳过权限提示，适合已隔离的无人值守任务。
 - `guarded`：当前源码支持。普通调用采用宽松策略，危险命令仍需逐次批准；不适合作为无人值守任务的“自动批准”模式。旧构建可能不支持。
 
-`auto` 是内部保留值，不是可用的 CLI 自动模式。
+`auto` 是内部保留值，不是可用的 CLI 自动模式；权限服务对它显式拒绝（`mode.auto.unimplemented`），不会静默退化成 build。
+
+配置里的 `permission.allowedTools` 是工具级显式 allowlist：命中时在模式默认值之前放行
+（`rule.allowedTools`），但仍压不过 `permission.disallowedTools`、项目 deny、`alwaysAsk` 与 Plan。
+它无法绕过这些更强的限制。
 
 ## 为什么 yolo 仍可能拒绝
 

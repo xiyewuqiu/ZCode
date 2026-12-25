@@ -60,6 +60,32 @@ Tool 执行前的权限流程：
 
 `ask` 不是错误态。只有客户端拒绝、请求超时、执行被取消或 broker 自身失败时，才转换成 tool error。
 
+## 同步判定顺序（2026-12-26 核对）
+
+`PermissionService.checkPermission` 的顺序按下面的优先级执行；越靠前的分支越不可被后面的分支放宽：
+
+1. Plan 进入/退出转换（`resolvePlanModeTransitionPermission`）。
+2. `auto` 保留档位：显式 deny（`mode.auto.unimplemented`）。`auto` 是内部保留值，不是可用的
+   CLI 自动模式；它不再静默落到 build/edit 分级，也不产出确认窗。
+3. `disallowedTools` 硬禁用。
+4. 项目 `deny` 规则。
+5. 工具 `alwaysAsk`：仅会话 allow 规则与 workflow owner 归属可以放行，否则 ask。
+6. `requiresUserInteraction`：走交互通道（`tool.userInteraction`），不是审批。
+7. 独立 Plan 闸门与 yolo/guarded 的既有分支。
+8. 项目 `allow` 规则。
+9. WebFetch 预批 URL。
+10. workflow 草稿预批：`Edit` / `Write` 的目标在 `<cwd>/.zcode/workflow-drafts/` 内即 allow
+    （`tool.workflowDraft.preapproved`）；没有 `workingDirectory` 时判定不成立。
+11. `config.allowedTools` 显式 allowlist（`rule.allowedTools`）：只放宽模式默认值，压不过
+    第 2–7 步与 Plan。
+12. `confirmationHandledByTool`：工具 handler 自己收集专用确认（目前是
+    `SuggestPluginInstall` 的安装卡片），跳过重复的通用权限窗（`tool.explicitConfirmation`）；
+    项目 deny、硬禁用与 Plan 仍先判定，工具自身的卡片仍由 handler 强制，yolo 也照常要点。
+13. 模式默认值：edit 的文件编辑直通，其余回落到 build 的分级询问。
+
+`allowedTools` 与 `confirmationHandledByTool` 都不参与 `alwaysAsk` 判定——`alwaysAsk` 在第 5 步
+已经返回，确认窗不会被这两条放行理由打开。
+
 ## Broker 契约
 
 `PermissionBrokerPort` 属于客户端边界契约，输入必须包含可展示、可审计、可恢复的信息：

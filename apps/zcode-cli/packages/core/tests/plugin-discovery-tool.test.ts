@@ -42,11 +42,11 @@ describe("plugin discovery tools", () => {
       searchPluginsToolEntry.handler({ query: "email" }, { ...context, runtimeScope: "subagent" }),
     ).rejects.toThrow();
   });
-  // 注意（2026-12-26）：工具自报 confirmationHandledByTool，但该放行分支在 e38b89c4 被删除，
-  // e5a59f8e 只恢复了 build/edit 的模式分级，没有恢复这条分支——当前 build 会先弹权限窗，
-  // 工具的确认卡排在后面（疑似回归，已在报告中标注为未修复项）。这里如实锁定现行语义：
-  // build 询问、plan 拒绝、项目 deny 拒绝，退役的 ask 规则落到 build 的询问。
-  it("asks in build mode while retaining plan and explicit deny rules", () => {
+  // 恢复原因（2026-12-26）：工具自报 confirmationHandledByTool，e38b89c4 删掉读取点后
+  // build 会先弹通用权限窗，工具的安装卡片排在后面（重复确认）。恢复父版本语义：
+  // 工具内部显式确认绕过通用弹窗（tool.explicitConfirmation），但 project deny 与
+  // plan 限制仍在它之前判定，不能被绕过；yolo 也照样要点工具卡片（卡片在 handler 里）。
+  it("skips the generic prompt in build mode but retains plan and explicit deny rules", () => {
     const service = new PermissionService();
     const capability = {
       ...suggestPluginInstallToolEntry.metadata,
@@ -59,18 +59,27 @@ describe("plugin discovery tools", () => {
       mode: "build" as const,
     };
     expect(service.checkPermission(context, capability)).toMatchObject({
-      decision: "ask",
-      ruleId: "mode.build.sideEffect",
+      decision: "allow",
+      ruleId: "tool.explicitConfirmation",
     });
     expect(service.checkPermission({ ...context, mode: "plan" }, capability).decision).toBe("deny");
     expect(
       service.checkPermission(context, capability, { deny: [{ toolName: context.toolName }] })
         .decision,
     ).toBe("deny");
-    // 项目 ask 规则已退役（checkPermission 只读 deny / allow），落到 build 的常规询问。
+    // 硬禁用优先于工具自报的确认合同。
+    expect(
+      new PermissionService({
+        allowedTools: new Set(),
+        allowMediumRiskInAutoMode: false,
+        autoApproveHighRisk: false,
+        disallowedTools: new Set([context.toolName]),
+      }).checkPermission(context, capability),
+    ).toMatchObject({ decision: "deny", ruleId: "rule.disallowedTools" });
+    // 项目 ask 规则已退役（checkPermission 只读 deny / allow），不再改变判定。
     expect(
       service.checkPermission(context, capability, { ask: [{ toolName: context.toolName }] }),
-    ).toMatchObject({ decision: "ask", ruleId: "mode.build.sideEffect" });
+    ).toMatchObject({ decision: "allow", ruleId: "tool.explicitConfirmation" });
     expect(suggestPluginInstallToolEntry.timeout).toEqual({ kind: "none" });
   });
 });

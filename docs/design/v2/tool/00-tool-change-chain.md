@@ -265,4 +265,4 @@ automation 轮与普通轮不受影响。测试：`core/tests/off-peak-tool.test
 
 ## Agent 官方插件发现与确认安装
 
-`SearchPlugins` / `SuggestPluginInstall` 经 contracts -> Core handler -> 注入的 PluginDiscoveryPort -> Bootstrap 官方目录/安装适配器；V4 pluginInstall 专用交互由 CLI 发出，桌面/手机通过 resolveInteraction 回应。UI 仅提交选择，安装继续复用 storage lock、内置恢复和 User/Workspace 启用原语。工具内部显式确认合同绕过重复通用弹窗，但 project deny/ask 和 plan 限制保留；yolo 也必须点击卡片，绝不套用 AskUserQuestion 自动结束。能力刷新仅注入 PluginActivationPort，未接入返回 refreshRequired。两个工具均为 deferred（`shouldDefer`），经 ToolSearch 按需加载；Session-specific guidance 暂不注入插件推荐提示。详见 docs/plugins/agent-plugin-discovery.md。
+`SearchPlugins` / `SuggestPluginInstall` 经 contracts -> Core handler -> 注入的 PluginDiscoveryPort -> Bootstrap 官方目录/安装适配器；V4 pluginInstall 专用交互由 CLI 发出，桌面/手机通过 resolveInteraction 回应。UI 仅提交选择，安装继续复用 storage lock、内置恢复和 User/Workspace 启用原语。工具内部显式确认合同绕过重复通用弹窗，但 project deny 和 plan 限制保留；yolo 也必须点击卡片，绝不套用 AskUserQuestion 自动结束。能力刷新仅注入 PluginActivationPort，未接入返回 refreshRequired。两个工具均为 deferred（`shouldDefer`），经 ToolSearch 按需加载；Session-specific guidance 暂不注入插件推荐提示。详见 docs/plugins/agent-plugin-discovery.md。

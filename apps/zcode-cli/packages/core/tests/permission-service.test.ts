@@ -847,10 +847,10 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  // 注意：PermissionService 目前不读取 config.allowedTools（该分支在 e38b89c4 被删除，
-  // e5a59f8e 只恢复了 build/edit 的模式分级）。因此显式 allowlist 不会让 build 免询问；
-  // 与 apps/zcode-cli/docs/design/v2/permission-broker.md 的决策顺序存在偏差，已在报告中标注。
-  it("does not let the legacy allowedTools config bypass build mode asks", () => {
+  // 恢复原因（2026-12-26）：e38b89c4 删掉 allowedTools 分支后，config.allowedTools 只写不读，
+  // 与 bootstrap/src/app/create-app.ts:545-551 的注入和 permission-broker.md 的决策顺序冲突。
+  // 现在显式 allowlist 回到模式默认值之前放行（rule.allowedTools）。
+  it("lets the allowedTools config bypass build mode asks", () => {
     const service = new PermissionService({
       allowedTools: new Set(["Write"]),
       autoApproveHighRisk: true,
@@ -869,9 +869,43 @@ describe("PermissionService mode policy", () => {
     );
 
     expect(decision).toMatchObject({
-      decision: "ask",
-      ruleId: "mode.build.sideEffect",
+      allowed: true,
+      decision: "allow",
+      ruleId: "rule.allowedTools",
     });
+  });
+
+  // 显式 allowlist 只压模式默认值，压不过硬禁用与项目 deny（两者都在它之前判定）。
+  it("does not let allowedTools override a disallowed tool or a project deny rule", () => {
+    const context = {
+      input: { file_path: "demo.txt" },
+      mode: "build" as const,
+      riskLevel: "medium" as const,
+      toolName: "Write",
+    };
+    const disallowed = new PermissionService({
+      allowedTools: new Set(["Write"]),
+      autoApproveHighRisk: true,
+      disallowedTools: new Set(["Write"]),
+      allowMediumRiskInAutoMode: true,
+    });
+    expect(disallowed.checkPermission(context, writeCapability)).toMatchObject({
+      decision: "deny",
+      ruleId: "rule.disallowedTools",
+    });
+
+    const projectDenied = new PermissionService({
+      allowedTools: new Set(["Write"]),
+      autoApproveHighRisk: true,
+      disallowedTools: new Set(),
+      allowMediumRiskInAutoMode: true,
+    });
+    expect(
+      projectDenied.checkPermission(context, writeCapability, {
+        version: 1,
+        deny: [{ toolName: "Write" }],
+      }),
+    ).toMatchObject({ decision: "deny", ruleId: "rule.project.deny" });
   });
 
   it("allows side-effecting tools that match project permission rules", () => {
@@ -1194,42 +1228,36 @@ describe("PermissionService mode policy", () => {
     },
   );
 
-  // auto 仍是保留档位（不在用户可切换值域内，见 CollaborationMode 与 subagent 的继承处理）。
-  // 它当前没有任何专门分支：判定落到 build 的分级策略，因此只读放行、副作用询问。
-  // 关键契约是「保留档位绝不隐式全量放行」。
-  it("degrades the reserved auto mode to build-mode gating instead of full access", () => {
+  // 恢复原因（2026-12-26）：e38b89c4 删掉 auto 的显式拒绝后，保留档位静默落进 build 分级。
+  // 合同：auto 是未实现的内部保留值（docs/dynamic-workflow/launch.md:811、
+  // docs/usage/05-permissions.md:13），必须显式拒绝，不能伪装成 build 的放行/询问。
+  it("denies the reserved auto mode explicitly instead of degrading to build gating", () => {
     const service = new PermissionService();
 
-    const readDecision = service.checkPermission(
-      {
-        input: {},
-        mode: "auto",
-        riskLevel: "low",
-        toolName: "Read",
-      },
-      readCapability,
-    );
+    for (const [toolName, capability, input] of [
+      ["Read", readCapability, {}],
+      ["Write", writeCapability, {}],
+      ["CreateWorkflow", alwaysAskCapability, { script: "return 1;" }],
+    ] as const) {
+      const decision = service.checkPermission(
+        {
+          input,
+          mode: "auto",
+          riskLevel: capability.riskLevel ?? "medium",
+          toolName,
+        },
+        capability,
+      );
 
-    expect(readDecision).toMatchObject({
-      allowed: true,
-      decision: "allow",
-      ruleId: "mode.build.readOnly",
-    });
-
-    const writeDecision = service.checkPermission(
-      {
-        input: {},
-        mode: "auto",
-        riskLevel: "medium",
-        toolName: "Write",
-      },
-      writeCapability,
-    );
-
-    expect(writeDecision).toMatchObject({
-      decision: "ask",
-      ruleId: "mode.build.sideEffect",
-    });
+      expect(decision, toolName).toMatchObject({
+        allowed: false,
+        decision: "deny",
+        ruleId: "mode.auto.unimplemented",
+        reason: "Auto mode is reserved but not implemented yet",
+      });
+      // 保留档位不能产出确认窗：它没有可执行语义，开窗只会让用户误以为批准就能跑。
+      expect(decision.escalated, toolName).toBe(false);
+    }
   });
 });
 
@@ -1309,6 +1337,23 @@ describe("PermissionService alwaysAsk", () => {
       allowed: false,
       decision: "deny",
       ruleId: "rule.project.deny",
+    });
+  });
+
+  // 合同（docs/dynamic-workflow/launch.md:818）：allowedTools 从不参与 alwaysAsk 判定。
+  // allowedTools 分支在 alwaysAsk 之后，这里锁住「显式 allowlist 也打不开确认窗」。
+  it("never lets allowedTools bypass the confirmation window", () => {
+    const service = new PermissionService({
+      allowedTools: new Set(["CreateWorkflow"]),
+      allowMediumRiskInAutoMode: false,
+      autoApproveHighRisk: true,
+      disallowedTools: new Set(),
+    });
+
+    expect(check("build", service)).toMatchObject({
+      decision: "ask",
+      alwaysAsk: true,
+      ruleId: "mode.alwaysAsk",
     });
   });
 

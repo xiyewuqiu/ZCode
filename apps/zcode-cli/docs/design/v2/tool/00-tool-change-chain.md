@@ -2469,9 +2469,10 @@ display，读不懂的载荷被丢掉、帧照常交付，「退化成文本」�
 ```text
 executor（permission-flow / permission-input-recheck）
   -> PermissionContext{workingDirectory}
-  -> checkPermission：disallowed -> 项目 deny/ask -> plan -> 项目 allow
+  -> checkPermission：auto 保留档位拒绝 -> disallowed -> 项目 deny
+     -> alwaysAsk -> 需交互 -> plan -> 项目 allow
      -> WebFetch 预批 -> **草稿预批**（Edit / Write，isWorkflowDraftPath）
-     -> allowedTools -> 模式默认值
+     -> allowedTools -> confirmationHandledByTool -> 模式默认值
 ```
 
 Edit / Write 的 `file_path` 解析后落在 `<cwd>/.zcode/workflow-drafts/` 内即 allow，
@@ -2480,6 +2481,10 @@ ruleId `tool.workflowDraft.preapproved`；判定在 `permission/workflow-draft-p
 位次与 WebFetch 预批同处：压不过项目 deny/ask，也压不过 plan（plan 仍拦下一切写入）；
 上下文没有 `workingDirectory` 时不生效。工具 schema、输出、事件、UI 投影零改动。
 合并 Guarded 后，首次判权和 Hook 改写重判均使用既有执行上下文中的 cwd，保留草稿预批及 Guarded 快照语义。
+`allowedTools` 与 `confirmationHandledByTool` 同在模式默认值之前：前者是显式工具 allowlist，
+后者表示 handler 自己收集专用确认（插件安装卡片）；两者都在硬禁用、项目 deny、alwaysAsk 与
+Plan 之后判定，不能绕过它们。`auto` 是未实现的保留档位，显式拒绝为
+`mode.auto.unimplemented`，不再静默落进 build/edit 分级。
 决策记录见仓库根 `docs/dynamic-workflow/launch.md`「Script files」→「Editing a draft needs no approval」。
 
 ### 草稿写入的执行点符号链接防护（ZP-20261110-04，2026-11-16）
@@ -2879,7 +2884,7 @@ botGroupSource 仅表达单条输入来源，不是调用前提；Host 唯一绑
 
 ## Agent 官方插件发现与确认安装
 
-`SearchPlugins` / `SuggestPluginInstall` 经 contracts -> Core handler -> 注入的 PluginDiscoveryPort -> Bootstrap 官方目录/安装适配器；V4 pluginInstall 专用交互由 CLI 发出，桌面/手机通过 resolveInteraction 回应。UI 仅提交选择，安装继续复用 storage lock、内置恢复和 User/Workspace 启用原语。运行时是否向模型开放这两个工具取决于本次输入的可信 attachment；不从 SessionEntry 或其他订阅继承。旧订阅收到可解析的快照和增量；确认命令还要校验本连接能力。工具内部显式确认合同绕过重复通用弹窗，但 project deny/ask 和 plan 限制保留；yolo 也必须点击卡片，绝不套用 AskUserQuestion 自动结束。SearchPlugins 对官方候选使用 BM25，ToolSearch 保持原有排序。两个工具均为 deferred（`shouldDefer`），经 ToolSearch 按需加载；Session-specific guidance 暂不注入插件推荐提示。卡片实际写入后请求同一 session 安全重载：先落盘结果、排空已接纳工作，再通过现有生命周期控制器换代；旧工具结果不能把新实例标为插件 ready。连接能力逐轮校验，旧连接不会收到 pluginInstall 帧。详见 docs/plugins/agent-plugin-discovery.md。
+`SearchPlugins` / `SuggestPluginInstall` 经 contracts -> Core handler -> 注入的 PluginDiscoveryPort -> Bootstrap 官方目录/安装适配器；V4 pluginInstall 专用交互由 CLI 发出，桌面/手机通过 resolveInteraction 回应。UI 仅提交选择，安装继续复用 storage lock、内置恢复和 User/Workspace 启用原语。运行时是否向模型开放这两个工具取决于本次输入的可信 attachment；不从 SessionEntry 或其他订阅继承。旧订阅收到可解析的快照和增量；确认命令还要校验本连接能力。工具内部显式确认合同绕过重复通用弹窗，但 project deny 和 plan 限制保留；yolo 也必须点击卡片，绝不套用 AskUserQuestion 自动结束。SearchPlugins 对官方候选使用 BM25，ToolSearch 保持原有排序。两个工具均为 deferred（`shouldDefer`），经 ToolSearch 按需加载；Session-specific guidance 暂不注入插件推荐提示。卡片实际写入后请求同一 session 安全重载：先落盘结果、排空已接纳工作，再通过现有生命周期控制器换代；旧工具结果不能把新实例标为插件 ready。连接能力逐轮校验，旧连接不会收到 pluginInstall 帧。详见 docs/plugins/agent-plugin-discovery.md。
 
 ## 脚本为每个子代理点名模型（2026-09-26）
 

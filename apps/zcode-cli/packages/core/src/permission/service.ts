@@ -21,6 +21,7 @@ import {
 import { OFFICIAL_CUA_PERMISSION_RULE_TOOL_NAME } from "@zcode/shared";
 import { resolvePlanModeTransitionPermission } from "./plan-mode-policy.js";
 import { webFetchRuleSubjects, wildcardToRegExp } from "./rule-matching.js";
+import { isPreapprovedWorkflowDraftWrite } from "./workflow-draft-path.js";
 import { applyPermissionUpdates } from "../tool/executor/permission-rules.js";
 import { isWebFetchPreapprovedUrl } from "../tool/webfetch-preapproved.js";
 import type { ToolPermissionRulePolicy } from "../tool/types.js";
@@ -36,6 +37,9 @@ import type { ToolPermissionRulePolicy } from "../tool/types.js";
 function toolDeniedMessage(toolName: string): string {
   return `Permission to use ${toolName} has been denied.`;
 }
+
+/** 草稿免确认的投影 ruleId，与 docs/dynamic-workflow/launch.md 的合同一字不差。 */
+const WORKFLOW_DRAFT_PREAPPROVED_RULE_ID = "tool.workflowDraft.preapproved";
 
 export interface PermissionContext {
   toolName: string;
@@ -125,6 +129,21 @@ export class PermissionService {
       return planModeTransition.behavior === "allow"
         ? this.allow(context, capability, planModeTransition.ruleId, planModeTransition.reason)
         : this.deny(context, capability, planModeTransition.ruleId, planModeTransition.reason);
+    }
+
+    // 恢复原因（2026-12-26）：e38b89c4 删掉 auto 的显式拒绝后，保留档位静默落进 edit/build
+    // 分级，等于把「未实现」伪装成可用模式。合同见 docs/dynamic-workflow/launch.md:811
+    // （alwaysAsk 分支内把 auto 列在第一位）与 docs/usage/05-permissions.md:13：auto 是内部
+    // 保留值，不是可用的 CLI 自动模式，必须显式拒绝并给出可读原因，不能留下「看起来像
+    // build」的降级。位次与父版本一致：模式本身无效，先于 disallowedTools / 项目规则拒绝。
+    // 父版本实现：e38b89c4^:service.ts:160-167、:421-428。
+    if (context.mode === "auto") {
+      return this.deny(
+        context,
+        capability,
+        "mode.auto.unimplemented",
+        "Auto mode is reserved but not implemented yet",
+      );
     }
 
     // 阻断统一放在最前面：操作者自己写的 disallowedTools 与项目 deny 是硬禁用，
@@ -278,6 +297,56 @@ export class PermissionService {
         capability,
         "tool.automationPauseSelf.preapproved",
         "The current automation run may pause only its own automation",
+      );
+    }
+
+    // 恢复原因（2026-12-26）：e38b89c4 连同判定函数一起删掉了草稿免确认分支，但
+    // docs/dynamic-workflow/launch.md:1513-1521 仍把它当合同：Edit / Write 的目标解析后
+    // 落在 `<cwd>/.zcode/workflow-drafts/` 内时不开通用确认窗。位次与 WebFetch 预批相同：
+    // 项目 deny 与 Plan 限制已在上方判过，压不过它们；没有 workingDirectory 时判定不成立，
+    // 照常询问（见 permission/workflow-draft-path.ts）。父版本实现：
+    // e38b89c4^:service.ts:272-289、workflow-draft-path.ts:60-71。
+    if (
+      isPreapprovedWorkflowDraftWrite({
+        input: context.input,
+        toolName: context.toolName,
+        workingDirectory: context.workingDirectory,
+      })
+    ) {
+      return this.allow(
+        context,
+        capability,
+        WORKFLOW_DRAFT_PREAPPROVED_RULE_ID,
+        "Workflow draft file is preapproved",
+      );
+    }
+
+    // 恢复原因（2026-12-26）：e38b89c4 删掉 allowedTools 分支后，config.allowedTools 变成
+    // 只写不读——bootstrap/src/app/create-app.ts:545-551 仍在注入它，文档也仍把它列为
+    // 模式默认值之前的显式放行。这里恢复父版本语义：硬禁用、项目 deny、alwaysAsk、Plan
+    // 都已在上方处理，因此显式 allowlist 不能借这条绕过它们。父版本实现：
+    // e38b89c4^:service.ts:291-298。
+    if (this.config.allowedTools.has(context.toolName)) {
+      return this.allow(
+        context,
+        capability,
+        "rule.allowedTools",
+        `Tool ${context.toolName} is explicitly allowed`,
+      );
+    }
+
+    // 恢复原因（2026-12-26）：confirmationHandledByTool 在 contracts 里有定义、
+    // SuggestPluginInstall 也声明了，但 e38b89c4 删掉唯一读取点后成了纯写入字段。
+    // 该字段表示工具 handler 自己收集专用确认（安装卡片），通用权限窗不必再问一次；
+    // 项目 deny 与 Plan 限制已在上方判过，工具自身的卡片仍由 handler -> port.confirm
+    // 强制（yolo 也照常要点），所以这里只去掉重复的通用弹窗，不构成权限绕过。
+    // 父版本实现：e38b89c4^:service.ts:300-307。
+    if (capability.permission?.confirmationHandledByTool) {
+      return this.allow(
+        context,
+        capability,
+        "tool.explicitConfirmation",
+        "Tool collects explicit confirmation before mutations",
       );
     }
 
