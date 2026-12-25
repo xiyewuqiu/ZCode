@@ -1,16 +1,7 @@
 import { formatProjectError } from "@/project-sidebar/view.js";
 import { useOptionalProjectDirectory } from "@/project-sidebar/ProjectDirectoryProvider.js";
 import { useEffect, useRef, useState } from "react";
-import {
-  ChevronRight,
-  Folder,
-  FolderPlus,
-  LoaderCircle,
-  Monitor,
-  Plus,
-  Server,
-  X,
-} from "lucide-react";
+import { ChevronRight, Folder, FolderPlus, Plus, X } from "lucide-react";
 import type {
   IProjectService,
   VirtualProject,
@@ -22,7 +13,6 @@ import {
   DialogContent,
   DialogTitle,
   DialogDescription,
-  DialogFooter,
 } from "@/components/ui/dialog.js";
 import { Button } from "@/components/ui/button.js";
 import {
@@ -37,19 +27,25 @@ import { Input } from "@/components/ui/input.js";
 import { DirectoryBrowser } from "@/DirectoryBrowser.js";
 import { useRemoteBoundaryAcknowledgement } from "@/RemoteConnectionDialogContent.js";
 import { useProjectDirectoryServices } from "@/project-sidebar/useProjectDirectoryServices.js";
+import {
+  useCreateProjectInsights,
+  useProjectIndexOnCreate,
+} from "@/project-sidebar/useProjectCreationInsights.js";
+import {
+  ProjectIndexOnCreateToggle,
+  ProjectInsightsStrip,
+} from "@/project-sidebar/ProjectInsightsStrip.js";
 import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
 import { useOptionalPlatform } from "@/hooks/usePlatform.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { getPathLeaf } from "@/lib/path.js";
+import { DeviceOption } from "@/project-sidebar/ProjectDeviceOption.js";
+import { ProjectEditorFooter } from "@/project-sidebar/ProjectEditorFooter.js";
 import { RemoteProjectList } from "@/project-sidebar/RemoteProjectList.js";
 import type { IRemoteProjectService } from "@/project-sidebar/contract.js";
 import { logger } from "@/logger.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { remoteHostLabel } from "@/project-sidebar/RemoteHostSection.js";
-import {
-  resolveRemoteConnectionPresentation,
-  type RemoteConnectionStatus,
-} from "@/lib/remoteConnectionPresentation.js";
 import {
   ProjectFolderTrustDialog,
   type ProjectFolderTrustRequest,
@@ -58,37 +54,6 @@ import {
 const FIELD_LABEL = "text-ui-sm font-medium text-foreground";
 // SelectItem 的 ItemText 默认按内容收缩；撑满整行后状态才能靠右，长名称截断时不挤掉状态。
 const DEVICE_ITEM = "pr-8 *:[span]:last:min-w-0 *:[span]:last:flex-1";
-
-/** 设备行：图标 + 名称 + 状态；状态颜色只取远程连接展示模型，在线只留圆点。 */
-function DeviceOption({ label, status }: { label: string; status?: string }) {
-  const { intl } = useZCodeIntl();
-  const presentation = status
-    ? resolveRemoteConnectionPresentation({ state: status as RemoteConnectionStatus })
-    : undefined;
-  const Icon = status ? Server : Monitor;
-  return (
-    <span className="flex w-full min-w-0 items-center gap-2">
-      <Icon className="size-4 text-foreground-subtle" />
-      <span className="min-w-0 truncate">{label}</span>
-      {presentation ? (
-        <span
-          data-testid="virtual-project-device-status"
-          data-status={status}
-          className="ml-auto flex shrink-0 items-center gap-1.5 text-ui-sm text-foreground-subtle"
-        >
-          {presentation.icon === "spinner" ? (
-            <LoaderCircle className={`size-3 animate-spin ${presentation.foreground}`} />
-          ) : (
-            <span className={`size-2 rounded-full ${presentation.dot}`} />
-          )}
-          <span className={status === "online" ? "sr-only" : undefined}>
-            {intl.formatMessage({ id: `project.deviceStatus.${status}` })}
-          </span>
-        </span>
-      ) : null}
-    </span>
-  );
-}
 
 export function ProjectEditor({
   project,
@@ -141,6 +106,8 @@ export function ProjectEditor({
   const hostId =
     project?.hostId ?? fixedFolder?.hostId ?? host?.id ?? (devices ? selectedDeviceId : undefined);
   const remote = Boolean(hostId && hostId !== "local");
+  // 创建后启用代码索引：只对本机创建开放，默认不勾。
+  const indexOnCreate = useProjectIndexOnCreate({ enabled: !remote });
   const msg = (id: string) => intl.formatMessage({ id: `project.${id}` });
   const [name, setName] = useState(
     project?.name ?? (fixedFolder ? getPathLeaf(fixedFolder.path) : ""),
@@ -173,6 +140,14 @@ export function ProjectEditor({
   const acknowledgeBoundary = useRemoteBoundaryAcknowledgement();
   const epoch = useRef(0);
   const alive = useRef(true);
+  // 只读仓库画像：仅创建模式、不在目录浏览/已有项目页、且已选目录时读取；
+  // 防抖与请求失效都在 hook 内，迟到的结果不能覆盖新目录或新设备。
+  const insightView = useCreateProjectInsights({
+    service,
+    hostId,
+    roots,
+    enabled: !project && !browsing && !existing && !created,
+  });
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -374,6 +349,8 @@ export function ProjectEditor({
         ...(primary ? { primaryRoot: primary } : {}),
       });
       if (!alive.current) return;
+      // 勾选了「创建后启用代码索引」时在这里触发：fire-and-forget，不阻塞关闭、不改保存结果。
+      if (!project) indexOnCreate.requestEnable(saved);
       // 远端创建与本机入口登记分两步；登记失败重试必须复用已创建的项目，不能再生成一个 ID。
       if (!project) setCreated(saved);
       // 外层聊天可能已换代；保留已保存结果，但不继续登记、导航或关闭新流程。
@@ -712,6 +689,22 @@ export function ProjectEditor({
                     ) : null}
                   </div>
                 </fieldset>
+                {/*
+                只读仓库画像 + 创建后启用索引（Tier 2）：Host 说不知道就不显示——旧对端返回 null、
+                读取失败也只是少一行，不报错、不在客户端自己扫盘。
+              */}
+                {!project ? <ProjectInsightsStrip view={insightView} /> : null}
+                {/*
+                创建后启用索引：只对本机可见。远程项目的工作区归远端 Host，控制端不该代它写开关。
+                默认不勾，也不因为仓库大小自动勾——提示只改颜色，不改默认值。
+              */}
+                {!project && !remote && roots.length > 0 ? (
+                  <ProjectIndexOnCreateToggle
+                    checked={indexOnCreate.checked}
+                    disabled={busy || Boolean(created)}
+                    onChange={indexOnCreate.setChecked}
+                  />
+                ) : null}
                 {remote && roots.length !== 1 ? (
                   <p className="text-ui-sm text-foreground-subtle">
                     {msg("remoteSingleRootHint")}
@@ -742,34 +735,24 @@ export function ProjectEditor({
                     )}
                   </p>
                 ) : null}
-                <DialogFooter className="flex-row flex-wrap items-center justify-end">
-                  {project ? (
-                    <Button
-                      variant="ghost"
-                      data-testid="virtual-project-editor-delete"
-                      disabled={busy || Boolean(created)}
-                      onClick={() => {
-                        void remove();
-                      }}
-                      className="mr-auto bg-destructive-surface text-destructive-surface-foreground hover:bg-destructive-surface hover:text-destructive-surface-foreground"
-                    >
-                      {msg("delete")}
-                    </Button>
-                  ) : null}
-                  <Button variant="ghost" onClick={onClose} disabled={busy && !fixedFolder}>
-                    {msg("cancel")}
-                  </Button>
-                  <Button
-                    ref={saveButton}
-                    data-testid="virtual-project-save"
-                    onClick={() => {
-                      void save();
-                    }}
-                    disabled={busy || (remote && (roots.length !== 1 || legacyDeviceId === hostId))}
-                  >
-                    {project ? msg("save") : msg("create")}
-                  </Button>
-                </DialogFooter>
+                <ProjectEditorFooter
+                  project={project}
+                  busy={busy}
+                  created={created}
+                  fixedFolder={fixedFolder}
+                  saveDisabled={
+                    busy || (remote && (roots.length !== 1 || legacyDeviceId === hostId))
+                  }
+                  saveButtonRef={saveButton}
+                  msg={msg}
+                  onDelete={() => {
+                    void remove();
+                  }}
+                  onClose={onClose}
+                  onSave={() => {
+                    void save();
+                  }}
+                />
               </>
             )}
           </>

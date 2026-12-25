@@ -28,6 +28,20 @@ readDirectory 是项目选目录的 Host 路由入口：未指定 path 返回所
 
 显式本地打开目录使用 saveProject 的 reuseExistingRoot 选项：仅接受无 ID、无编辑字段的单 root 请求。目录异步校验与 normalize 后，由同一 Host 写事务复用包含该 root 的未删除项目或创建单 root 项目；主要目录匹配优先，其后按 position、ID 稳定选择。复用不改项目元数据，不恢复已删除项目。普通保存、全局新任务和远程入口不启用此选项。
 
+## 2026-12-26 创建项目的只读仓库画像
+
+`inspectProjectRoots({ hostId?, roots })` 是创建弹窗的一行画像：语言分布（按文件数）、可索引文件总数、
+是否截断、Git 仓库与分支、包管理器。它**只读**：不建索引、不打开 SQLite、不写设置/开关、不调用模型。
+
+- 文件枚举复用 `@zcode/context-engine` 的 `scanWorkspace`（黑名单目录/文件、`.gitignore`/`.zcodeignore`、
+  符号链接不跟随、深度上限），不另写第二套忽略规则；`languages` 只统计有 AST 语言的文件，
+  纯文本只计入 `fileCount`。
+- 有界：最多 5,000 个可索引文件或 1.5s 挂钟时间，先到者置 `truncated = true`；多 root 共享同一预算，
+  按 roots 顺序扫描。roots 为空返回 `git: null`，有 root 但不是仓库返回 `{ isRepo: false }`。
+- 旧对端（远端 Host、旧单 root 适配器）没有这个方法时返回 `null`，UI 只隐藏画像，不回退成别的探测、
+  报错或本地重建；远端仍经所属 Host 的既有 attachment 路由。
+- 规则见 `docs/specs/project-creation-repo-insights.md`。
+
 ## 2026-10-24 彻底删除数据
 
 `measureProjectData` / `deleteProjectData` 只在本机 Host 执行（远程与 Source Server 报 `project.data-local-only`，旧单 root 只读）。副作用经装配层注入的 `ProjectDataPort`：会话与记忆交给 CLI 的 `v4/storage/sessionData/*`（按 cwd 交给已有 Agent 进程，否则管理面进程），检查点目录由 Host 删除。`deleteProjectData` 只接受已软删除项目；目录在删任务索引行之前计算，保留（运行中 / 附件被引用）或失败会话的 cwd 不删记忆与检查点；目录全部删除成功后才删已删会话的任务索引行，项目不再被任务、自动化、闲时任务引用时删除项目行；有目录失败时只把这些行标为 CLI 已删除，项目保持软删除以便重试。目录 = roots ∪ 会话 cwd，扣除范围外项目（含已软删除、可恢复的项目）的 roots 与范围外未删除任务（`tasks.deleted=0`，含已软删除项目的任务：移除项目不改任务行）的 cwd。规则见 `docs/superpowers/specs/2026-10-24-project-management.md`「彻底删除数据」。

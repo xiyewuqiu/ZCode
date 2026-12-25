@@ -33,11 +33,19 @@ export interface ScanOptions {
   maxFiles: number;
   extraIgnore: readonly string[];
   logger: ContextEngineLogger;
+  /**
+   * 可选的挂钟预算（毫秒）。到时立即停止并置 `truncated = true`。
+   *
+   * 只给只读预览用（创建项目时的仓库画像）：索引构建不传它，仍以 `maxFiles` 为唯一边界，
+   * 避免慢盘上把一次构建切成「时间不够」的半成品。判定点只放在目录边界和已有的事件循环让步处，
+   * 不额外引入计时器——扫描本身不阻塞事件循环，超时最多多扫一个目录批次的条目。
+   */
+  maxMs?: number;
 }
 
 export interface ScanResult {
   files: ScannedFile[];
-  /** 是否因 maxFiles 上限提前停止。 */
+  /** 是否提前停止：`maxFiles` 上限或 `maxMs` 预算先到都算。 */
   truncated: boolean;
 }
 
@@ -61,8 +69,14 @@ export async function scanWorkspace(options: ScanOptions): Promise<ScanResult> {
   let head = 0;
   let truncated = false;
   let entryCount = 0;
+  const deadline = options.maxMs === undefined ? null : Date.now() + Math.max(0, options.maxMs);
+  const expired = () => deadline !== null && Date.now() >= deadline;
 
   while (head < queue.length && !truncated) {
+    if (expired()) {
+      truncated = true;
+      break;
+    }
     const directory = queue[head];
     head += 1;
     if (!directory) {
@@ -94,6 +108,11 @@ export async function scanWorkspace(options: ScanOptions): Promise<ScanResult> {
       entryCount += 1;
       if (entryCount % YIELD_EVERY_ENTRIES === 0) {
         await yieldToEventLoop();
+        // 已有让步点顺手检查预算：慢盘上一个超大目录也能在 256 条内收敛。
+        if (expired()) {
+          truncated = true;
+          break;
+        }
       }
       // 不跟随 symlink，避免循环目录和越界读取。
       if (entry.isSymbolicLink()) {

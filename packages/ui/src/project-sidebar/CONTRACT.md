@@ -44,6 +44,19 @@ UI 纠偏：分区复用 WorkspacePurposeSection 和原折叠/顺序偏好；项
 
 项目折叠复用共享 Collapsible 的 300ms 高度与淡入淡出，单一 open 值仍来自偏好 owner；不能条件卸载跳过收起动效。普通任务行不传递文件树回调；置顶区任务复用同一文件树 owner 和请求序号，手机沿用可信切换，晚到结果不得覆盖关闭或新选择。项目文件入口与原右键/归档/置顶保留。
 
+## 2026-12-26 创建项目 Tier 2：仓库画像与创建后启用索引
+
+创建模式（`project = null`）在 roots 落定 300ms 后调用 Host `inspectProjectRoots` 取只读画像，
+用 `projectInspectInsights.ts` 的纯函数投影成一行紧凑展示（语言前 3、文件数、Git 分支、包管理器、
+截断说明）与静态提示「大型仓库（> 1 万文件）建议启用索引」。请求按 roots 内容 + 设备 + 表单 epoch
+失效，迟到结果不得覆盖新目录；Host 返回 `null`（旧对端/不支持）时完全不显示画像，不报错、不降级探测。
+画像只读，不建索引、不写草稿或项目事实。
+
+「创建后启用代码索引」复选框只在创建模式且当前设备为本机时出现，默认不勾选；保存成功后
+fire-and-forget 调用既有 `contextService.enableIndex(主目录)`，不阻塞关闭、不改变 `onSaved` 与导航结果，
+失败只 `logger.warn`。关闭/删除索引仍只在全局索引管理页，不在这里复制状态面。
+见 `docs/specs/project-creation-repo-insights.md`。
+
 ## 当前任务与归档
 
 项目树读取 owner 接受新快照后，仅对同 Host + workspaceKey + taskId 的未归档到已归档转换调用既有 removeTaskState。归档后的当前详情退出到原工作区草稿，不自动选择下一条同名任务；首次已归档、离线缺行、不同 attachment、失败/迟到结果不触发清理；读取在途期间已有导航提交打开该任务时，以之后的导航为准，本轮不清理（快照可能已过期，清理不可撤回）。标题由 active-task hook 经已有 scoped TaskService.getTaskMeta 读取同一 Host 索引，正文冷恢复不参与标题 authority。

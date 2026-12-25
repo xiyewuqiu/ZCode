@@ -9,6 +9,7 @@ import { ServiceChannels } from "@zcode/shared";
 import type { FileEntry } from "@zcode/shared";
 import { createServiceDescriptor } from "#src/descriptors.js";
 import type { ProjectDataDeleteResult, ProjectDataMeasure } from "#src/project/data/contract.js";
+import type { ProjectInspectionContract } from "#src/project/contract.inspect.js";
 export type {
   ProjectDataDeleteResult,
   ProjectDataMeasure,
@@ -25,9 +26,18 @@ export type {
   VirtualProject,
   ProjectRoot,
 } from "#src/project-storage/contract.js";
+// 仓库画像的只读契约单独成文（`contract.inspect.ts`）：主契约用 extends 组合，
+// 调用方仍只看到 IProjectService，画像类型不挤进项目/任务写路径。
+export type {
+  InspectProjectRootsGit,
+  InspectProjectRootsInput,
+  InspectProjectRootsLanguage,
+  InspectProjectRootsResult,
+  ProjectInspectionContract,
+} from "#src/project/contract.inspect.js";
 
 /** 当前 Host 的权威项目服务；远端通过现有 attachment 的服务代理调用。 */
-export interface IProjectService {
+export interface IProjectService extends ProjectInspectionContract {
   /** 项目选目录只访问所属 Host 的文件服务；不建立 workspace 或启动 Agent。 */
   readDirectory(params?: {
     hostId?: string;

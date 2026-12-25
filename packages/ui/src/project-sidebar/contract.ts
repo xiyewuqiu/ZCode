@@ -60,6 +60,10 @@ export type {
   RemoteProjectDirectory,
   RemoteProjectEntry,
   RemoteProjectHost,
+  InspectProjectRootsInput,
+  InspectProjectRootsResult,
+  InspectProjectRootsLanguage,
+  InspectProjectRootsGit,
 } from "@zcode/services";
 export interface ProjectAvailability {
   entryId?: string;

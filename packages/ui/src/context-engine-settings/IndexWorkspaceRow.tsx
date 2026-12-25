@@ -35,6 +35,7 @@ import { Button } from "@/components/ui/button.js";
 import { Spinner } from "@/components/ui/spinner.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { resolveIndexRowActions } from "./indexRowActions.js";
 import type { IndexWorkspaceRowState } from "./useIndexOverview.js";
 
 /** 索引库占用展示；只在管理页使用，避免为了一个数字跨模块引依赖。 */
@@ -180,6 +181,14 @@ export function IndexWorkspaceRow({
       : (snapshot?.indexState ?? "idle");
   // 没有任何计数、也没有状态 = 这个工作区还没建过索引。
   const neverIndexed = !snapshot || (snapshot.lastIndexedAt === null && snapshot.fileCount === 0);
+  // 未启用行也必须能删除已落盘的索引库；规则集中在纯函数里，避免组件里两处分支各写一套。
+  const actions = resolveIndexRowActions({
+    supportsIndexToggle,
+    supportsDelete,
+    indexEnabled,
+    busy,
+    neverIndexed,
+  });
 
   const totalVectors = (snapshot?.vectorCount ?? 0) + (snapshot?.fileVectorCount ?? 0);
   const vectorPercent =
@@ -447,13 +456,13 @@ export function IndexWorkspaceRow({
                   <DownloadIcon className="size-3.5" aria-hidden="true" />
                 </Button>
               ) : null}
-              {supportsDelete ? (
+              {actions.delete ? (
                 <Button
                   type="button"
                   variant="ghost"
                   size="icon-sm"
                   onClick={onDelete}
-                  disabled={busy || neverIndexed}
+                  disabled={actions.deleteDisabled}
                   aria-label={intl.formatMessage({ id: "settings.contextEngine.index.delete" })}
                   data-testid={TID_SETTINGS_INDEX_ROW_DELETE}
                   className="text-destructive hover:bg-destructive/10 hover:text-destructive"
@@ -479,29 +488,52 @@ export function IndexWorkspaceRow({
                 </ControlHintTooltip>
               ) : null}
             </>
-          ) : supportsIndexToggle ? (
-            // 未启用：只留一个主动作。没有「重建/暂停/删除」可点，用户不会误以为索引正在跑。
-            <ControlHintTooltip
-              title={intl.formatMessage({ id: "settings.contextEngine.index.enableActionHint" })}
-            >
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-7 text-ui-xs"
-                onClick={onEnable}
-                disabled={busy}
-                data-testid={TID_SETTINGS_INDEX_ROW_ENABLE}
-              >
-                {enabling ? (
-                  <Spinner className="size-3.5" />
-                ) : (
-                  <PowerIcon className="size-3.5" aria-hidden="true" />
-                )}
-                {intl.formatMessage({ id: "settings.contextEngine.index.enable" })}
-              </Button>
-            </ControlHintTooltip>
-          ) : null}
+          ) : (
+            <>
+              {/* 未启用：主动作是「启用索引」；不变的状态面不渲染重建/暂停，避免用户以为索引正在跑。 */}
+              {actions.enable ? (
+                <ControlHintTooltip
+                  title={intl.formatMessage({ id: "settings.contextEngine.index.enableActionHint" })}
+                >
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-ui-xs"
+                    onClick={onEnable}
+                    disabled={busy}
+                    data-testid={TID_SETTINGS_INDEX_ROW_ENABLE}
+                  >
+                    {enabling ? (
+                      <Spinner className="size-3.5" />
+                    ) : (
+                      <PowerIcon className="size-3.5" aria-hidden="true" />
+                    )}
+                    {intl.formatMessage({ id: "settings.contextEngine.index.enable" })}
+                  </Button>
+                </ControlHintTooltip>
+              ) : null}
+              {/*
+              未启用行也必须有删除：关闭索引只停构建与监听、磁盘库还在，用户要清掉这份遗留库时
+              不该被迫「先启用再删除」（那会顺带又建一次库）。关闭态摘要可能缺计数，删除不按
+              neverIndexed 禁用——deleteIndex 对不存在的库是幂等 no-op，删完行仍是未启用。
+            */}
+              {actions.delete ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={onDelete}
+                  disabled={actions.deleteDisabled}
+                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.delete" })}
+                  data-testid={TID_SETTINGS_INDEX_ROW_DELETE}
+                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <Trash2Icon className="size-3.5" aria-hidden="true" />
+                </Button>
+              ) : null}
+            </>
+          )}
         </div>
       </div>
 

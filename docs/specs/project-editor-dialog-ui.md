@@ -67,3 +67,24 @@
 - E2E：`project-device-selection`、`existing-remote-project`、`virtual-project-mobile`、`background-connection` 中受影响的选择器同步更新。2026-10-15 桌面 3 个用例在本地 SSH 容器通过；手机用例未运行。
 - 视觉：深浅两种主题、中英文、1440 / 480 窗口宽度，取自桌面 E2E 截图。
 - 2026-10-16 字段对调：布局单测 6/6 通过；真实 `ProjectEditor` 浏览器挂载在 390 / 1200px、Zai Light / Dark、中英文共 8 组通过，检查本地与远程布局、已有项目入口随设备移动、Tab 顺序和名称保留。截图与几何数据位于 `packages/desktop/.e2e-artifacts/project-editor-order/`；桌面 SSH 与手机远控 E2E 断言已同步，本轮未重跑完整链路。
+
+## 8. 创建模式的仓库画像与索引开关（2026-12-26）
+
+仅创建模式（`project = null`），有源文件夹后：
+
+```
+源文件夹
+┌────────────────────────────────────┐
+│ 📁 项目名 / 完整路径      [主要目录] │
+│ ＋ 添加文件夹                        │
+└────────────────────────────────────┘
+语言：TypeScript 120 · TSX 40 · 等 2 种  ·  200 个文件  ·  Git main  ·  包管理器 pnpm
+大型仓库（> 1 万文件）建议启用索引                     ← 一行紧凑画像，不占新分区
+□ 创建后启用代码索引                 ← 只在本机、已有目录、创建模式时显示
+```
+
+- 画像来自 Host `inspectProjectRoots`（见 `docs/specs/project-creation-repo-insights.md`），roots 落定
+  300ms 后读取一次；Host 返回 `null`（旧对端）或读取失败时整行不显示，不报错、不在客户端扫盘。
+- 画像一行放不下时换行，不新增卡片、分区或滚动容器；`truncated` 追加「已扫描到上限」。
+- 「创建后启用代码索引」默认不勾，只在本地设备显示；保存成功后 fire-and-forget 启用，失败只记日志。
+- 编辑模式不显示这两块：编辑器只负责 roots/primary 与删除。

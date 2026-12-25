@@ -30,8 +30,11 @@
      ——不做仓库大小自动探测，不自动启用。
   2. **工作区列表**：每行回答四问——建没建（state）、建到哪（indexing/阶段）、全不全
      （file/chunk/symbol/vector/fileSummary/cochange/lineage + degraded/failed）、何时建（lastIndexedAt）。
-     行内动作：重建、暂停、继续、取消、删索引、导出诊断；未启用行只保留「启用索引」，
-     已启用行多一个「关闭索引」（保留磁盘索引库）。
+     行内动作：重建、暂停、继续、取消、删索引、导出诊断；未启用行只保留「启用索引」和
+     「删除索引」，已启用行多一个「关闭索引」（保留磁盘索引库）。
+     未启用行必须能删：关闭索引只停构建与监听、保留磁盘库，用户想清掉这份遗留库时不能被迫
+     「先启用再删除」。关闭态的只读摘要可能缺计数，无法据此判断磁盘上有没有库，所以删除不按
+     `neverIndexed` 禁用——`deleteIndex` 对不存在的库是幂等 no-op，删除成功后行仍停在未启用。
   3. **现有配置**：`PromptEnhancerCard`、`ContextEmbeddingCard`、`ContextRerankCard`、`.zcodeignore` 编辑，
      原样平移，不复制第二份。
 - 迁移映射（旧 → 新，不允许双份并存）：

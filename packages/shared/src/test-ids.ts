@@ -272,6 +272,10 @@ export const TID_CONVERSATION_SECTION = "conversation-section";
 export const TID_PROJECT_SECTION = "project-section";
 /** 项目分区新建项目按钮 */
 export const TID_VIRTUAL_PROJECT_ADD = "virtual-project-add";
+/** 创建项目弹窗的只读仓库画像（带 data-truncated / data-file-count） */
+export const TID_VIRTUAL_PROJECT_INSIGHTS = "virtual-project-insights";
+/** 创建项目弹窗的「创建后启用代码索引」复选框 */
+export const TID_VIRTUAL_PROJECT_INDEX_ON_CREATE = "virtual-project-index-on-create";
 /** 任务分区新建任务按钮（全局新建，cwd 为默认执行目录） */
 export const TID_VIRTUAL_PROJECT_NEW_TASK = "virtual-project-new-task";
 /** 项目行（父级 section 带 data-project-id / data-project-name） */

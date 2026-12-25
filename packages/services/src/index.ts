@@ -281,6 +281,10 @@ export type {
   ProjectRoot,
   SaveProjectInput,
   ProjectDirectories,
+  InspectProjectRootsInput,
+  InspectProjectRootsResult,
+  InspectProjectRootsLanguage,
+  InspectProjectRootsGit,
 } from "#src/project/contract.js";
 
 export { IRemoteProjectService } from "#src/remote-projects/contract.js";

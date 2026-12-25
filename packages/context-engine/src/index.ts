@@ -14,6 +14,14 @@ export {
   type ContextLanguageTier,
 } from "./languages.js";
 export { CONTEXT_SQLITE_FILE, CONTEXT_SQLITE_SCHEMA_VERSION } from "./sqliteStore.js";
+// 只读仓库画像（创建项目弹窗）复用同一套扫描约定：黑名单目录/文件、.gitignore/.zcodeignore、
+// 不跟随符号链接。导出扫描器，Host 侧预览因此不需要另写一套忽略规则。
+export {
+  scanWorkspace,
+  type ScanOptions,
+  type ScanResult,
+  type ScannedFile,
+} from "./scanner.js";
 export {
   INDEX_SETTINGS_FILE,
   INDEX_SETTINGS_VERSION,

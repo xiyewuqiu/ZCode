@@ -4,15 +4,18 @@ import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { isAbsolute, join, normalize } from "node:path";
+import { isProxyMethodNotFoundError } from "@zcode/rpc";
 import type { ProjectRepositoryContract } from "#src/project-storage/contract.js";
 import type { ProjectDataRepositoryContract } from "#src/project-storage/index.js";
 import type {
   IProjectService,
+  InspectProjectRootsResult,
   ProjectDataPort,
   ProjectDirectories,
   VirtualProject,
 } from "#src/project/contract.js";
 import { createProjectDataCommands } from "#src/project/data/project-data.js";
+import { inspectProjectRoots, normalizeInspectRoots } from "#src/project/inspectRoots.js";
 export {
   createProjectDataPort,
   type ProjectSessionDataAgent,
@@ -35,6 +38,10 @@ export type {
   ProjectDataSession,
   ProjectDataMeasure,
   ProjectDataDeleteResult,
+  InspectProjectRootsInput,
+  InspectProjectRootsResult,
+  InspectProjectRootsLanguage,
+  InspectProjectRootsGit,
 } from "#src/project/contract.js";
 
 interface ProjectDirectoryPort {
@@ -132,6 +139,8 @@ export function createProjectService(options: {
   afterChange?: () => Promise<void>;
   /** 彻底删除数据：副作用端口与同一 Host 的行操作；缺省时两条命令报 project.data-unavailable。 */
   data?: { port: ProjectDataPort; repository(): Promise<ProjectDataRepositoryContract> };
+  /** 只读仓库画像的扫描上限；生产用默认值，测试注入更小的上限验证截断。 */
+  inspectLimits?: { maxFiles?: number; maxMs?: number };
 }): IProjectService {
   const route = async (hostId?: string) => {
     if (!hostId || hostId === (options.ownerHostId ?? "local")) return null;
@@ -272,6 +281,29 @@ export function createProjectService(options: {
       if (remote) return remote.resolveSessionDirectories(task);
       return (await options.repository()).resolveSessionDirectories(task);
     },
+    async inspectProjectRoots(input) {
+      const parsed = z
+        .object({
+          hostId: z.string().min(1).optional(),
+          // 上限只防误用：正常创建弹窗只有 0..n 个 root，多到几十个时按单次预算顺序耗时，
+          // 这里拒绝异常大的批量，避免一次请求把 Host 拖住。
+          roots: z.array(z.string().min(1)).max(32),
+        })
+        .strict()
+        .parse(input);
+      const remote = await route(parsed.hostId);
+      if (remote) {
+        try {
+          return await remote.inspectProjectRoots({ roots: parsed.roots });
+        } catch (error) {
+          // 旧 Host / 旧 Source 不认识这个方法：如实返回「不支持」，UI 只隐藏画像。
+          // 其他错误照常抛出，不能把网络失败伪装成「这仓库没信息」。
+          if (isProxyMethodNotFoundError(error, "inspectProjectRoots")) return null;
+          throw error;
+        }
+      }
+      return inspectProjectRoots(normalizeInspectRoots(parsed.roots), options.inspectLimits);
+    },
     async prepareSession(params) {
       const draftId =
         params?.draftId === undefined ? undefined : z.string().uuid().parse(params.draftId);
@@ -387,6 +419,8 @@ export function bindRemoteProjectIdentities(
     reorderProjects: (ids, hostId) => service.reorderProjects(ids, hostId),
     measureProjectData: (ids, hostId) => service.measureProjectData(ids, hostId),
     deleteProjectData: (id, hostId) => service.deleteProjectData(id, hostId),
+    // 画像只读、不涉及导航身份：原样转发，不为它额外登记 workspace identity。
+    inspectProjectRoots: (input) => service.inspectProjectRoots(input),
     async prepareSession(params) {
       const directories = await service.prepareSession(params);
       return {

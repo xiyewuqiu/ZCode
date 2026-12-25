@@ -164,6 +164,8 @@ export function createLegacySingleRootProjectService(
     reorderProjects: readOnly,
     measureProjectData: readOnly,
     deleteProjectData: readOnly,
+    // 旧单 root 投影没有仓库画像能力：明确返回 null，UI 只隐藏画像，不退回本地猜目录内容。
+    inspectProjectRoots: async () => null,
   };
   return service;
 }
