@@ -2,7 +2,8 @@
 // Context Builder - System prompt assembly
 // ============================================================
 
-import type { ModelInputMessage } from "@zcode/contracts";
+import { createHash } from "node:crypto";
+import type { ModelInputMessage, ModelToolContract } from "@zcode/contracts";
 import type {
   ContextMetaUserAttachment,
   ContextSection,
@@ -375,4 +376,197 @@ function createSection(input: {
 
 export function createContextBuilder(config: ContextBuilderConfig): ContextBuilder {
   return new ContextBuilder(config);
+}
+
+// ============================================================
+// Prompt cache prefix fingerprint（Wave 1.5 KV 缓存监视器）
+// ============================================================
+//
+// 只为一个问题服务：这次请求「本应被缓存的前缀」到底有没有被 provider 命中。
+// 因此这里不哈希整个对话，只覆盖真正进入缓存前缀的部分：
+//
+//   1. stable system 段：CLI 前缀 + builder 标了 1h 的稳定主体
+//      （本文件的 STABLE_SYSTEM_CACHE_CONTROL）；
+//   2. tools：provider 实际收到的 name/description/inputSchema（外加 strict /
+//      providerNative 这类会改变序列化的声明）；
+//   3. 会话最早的少量非 system 消息（默认 2 条），用来区分「同 system/tools 的
+//      不同会话」，并在压缩替换历史后自然让指纹变化。
+//
+// 动态 system 段（日期/环境/memory）刻意不进指纹：它本来就是每轮可变的
+// ephemeral(5m) 缓存，把它算进来会让每天/每次环境变化的请求都被误报成冷前缀。
+// 指纹内嵌 provider/model 身份：换模型即换指纹，上一次的缓存统计不会错误归因。
+//
+// 纯函数：不读时钟、不读 runtime 状态，输出只由入参决定，方便单测和复算。
+
+/** 参与指纹的会话最早消息条数；调大会把「整个对话」拖进指纹，违背本模块边界。 */
+export const CACHE_PREFIX_HEAD_MESSAGE_LIMIT = 2;
+
+/** 指纹口径版本；改哈希内容/顺序时必须一起升，避免新旧值混比。 */
+const CACHE_PREFIX_FINGERPRINT_VERSION = "zcode-cache-prefix-v1";
+
+/** sha256 前 16 位足够做进程内比对，日志里也更短。 */
+const FINGERPRINT_HEX_LENGTH = 16;
+
+export interface CachePrefixModelIdentity {
+  providerId: string;
+  modelId: string;
+}
+
+export interface CachePrefixInput {
+  model: CachePrefixModelIdentity;
+  messages: readonly ModelInputMessage[];
+  tools: readonly ModelToolContract[];
+}
+
+export interface CachePrefixFingerprint {
+  providerId: string;
+  modelId: string;
+  /** 稳定指纹（sha256 前 16 位）；同一可缓存前缀恒等。 */
+  fingerprint: string;
+  /** 本应被缓存的前缀体量：stable system + tools + 最早消息的估算 token。 */
+  expectedCacheableTokens: number;
+  stableSystemTokens: number;
+  toolTokens: number;
+  prefixMessageTokens: number;
+  toolCount: number;
+  prefixMessageCount: number;
+}
+
+export function computeCachePrefixFingerprint(input: CachePrefixInput): CachePrefixFingerprint {
+  const hasher = createHash("sha256");
+  hasher.update(CACHE_PREFIX_FINGERPRINT_VERSION);
+  // 模型身份放在最前面：换 provider/model 直接换指纹。
+  hasher.update("\u0000model\u0000");
+  hasher.update(input.model.providerId);
+  hasher.update("\u0000");
+  hasher.update(input.model.modelId);
+
+  let stableSystemTokens = 0;
+  let stableSystemCount = 0;
+  for (let index = 0; index < input.messages.length; index += 1) {
+    const message = input.messages[index]!;
+    if (!isStableSystemMessage(input.messages, index)) continue;
+    const content = messageContentText(message.content);
+    stableSystemTokens += estimateTokens(content);
+    stableSystemCount += 1;
+    hasher.update("\u0000system\u0000");
+    hasher.update(content);
+  }
+  // 长度封口：避免「两段拼接 == 另一段」这类边界歧义。
+  hasher.update(`\u0000system-count:${stableSystemCount}`);
+
+  let toolTokens = 0;
+  for (const tool of input.tools) {
+    const serialized = stableStringify({
+      name: tool.name,
+      description: tool.description ?? "",
+      inputSchema: tool.inputSchema,
+      strict: tool.strict === true,
+      providerNative: tool.providerNative,
+    });
+    toolTokens += estimateTokens(serialized);
+    hasher.update("\u0000tool\u0000");
+    hasher.update(serialized);
+  }
+  hasher.update(`\u0000tool-count:${input.tools.length}`);
+
+  const headMessages = collectCachePrefixHeadMessages(input.messages);
+  let prefixMessageTokens = 0;
+  for (const message of headMessages) {
+    const content = messageContentText(message.content);
+    prefixMessageTokens += estimateTokens(content);
+    hasher.update("\u0000message\u0000");
+    hasher.update(message.role);
+    hasher.update("\u0000");
+    hasher.update(content);
+    if (message.toolCalls && message.toolCalls.length > 0) {
+      // 最早一条 assistant 可能只有工具调用、正文为空；调用本身也算前缀内容。
+      hasher.update("\u0000tool-calls\u0000");
+      hasher.update(
+        stableStringify(
+          message.toolCalls.map((call) => ({
+            name: call.name,
+            input: call.input,
+            toolCallId: call.id,
+          })),
+        ),
+      );
+    }
+  }
+  hasher.update(`\u0000message-count:${headMessages.length}`);
+
+  return {
+    providerId: input.model.providerId,
+    modelId: input.model.modelId,
+    fingerprint: hasher.digest("hex").slice(0, FINGERPRINT_HEX_LENGTH),
+    expectedCacheableTokens: stableSystemTokens + toolTokens + prefixMessageTokens,
+    stableSystemTokens,
+    toolTokens,
+    prefixMessageTokens,
+    toolCount: input.tools.length,
+    prefixMessageCount: headMessages.length,
+  };
+}
+
+/**
+ * 判定一条消息是否属于 stable system 前缀。口径与 builder 的装配顺序对齐：
+ * - `cacheControl.ttl === "1h"`：builder 的 stable body（identity / 自定义 prompt /
+ *   workflow persona 都在这里）；
+ * - 带 cacheControl 但没有 1h：dynamic system 段，不进稳定指纹；
+ * - 完全没有 marker：只有整条请求的第一条（CLI 前缀）按稳定段处理；对话中途注入的
+ *   无 marker system reminder 是动态内容，不能算进前缀。
+ */
+function isStableSystemMessage(messages: readonly ModelInputMessage[], index: number): boolean {
+  const message = messages[index];
+  if (!message || message.role !== "system") return false;
+  if (message.cacheControl?.ttl === "1h") return true;
+  if (message.cacheControl) return false;
+  return index === 0;
+}
+
+function collectCachePrefixHeadMessages(
+  messages: readonly ModelInputMessage[],
+): readonly ModelInputMessage[] {
+  const head: ModelInputMessage[] = [];
+  for (const message of messages) {
+    if (message.role === "system") continue;
+    head.push(message);
+    if (head.length >= CACHE_PREFIX_HEAD_MESSAGE_LIMIT) break;
+  }
+  return head;
+}
+
+function messageContentText(content: ModelInputMessage["content"]): string {
+  return typeof content === "string" ? content : stableStringify(content);
+}
+
+/**
+ * 确定性序列化：对象键排序后再输出，保证同一语义对象在不同构造顺序下哈希一致。
+ * 只用于指纹输入（schema / 消息块），不承担持久化职责。
+ */
+function stableStringify(value: unknown): string {
+  return JSON.stringify(sortForHashing(value));
+}
+
+function sortForHashing(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
+  if (value === null || typeof value !== "object") {
+    // undefined / function / symbol 在 JSON 里等价于缺席；统一成 null 以免结果依赖出现位置。
+    if (value === undefined || typeof value === "function" || typeof value === "symbol") {
+      return null;
+    }
+    return value;
+  }
+  if (seen.has(value)) return "[circular]";
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => sortForHashing(item, seen));
+  }
+  const record = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(record).sort()) {
+    const next = record[key];
+    if (next === undefined) continue;
+    sorted[key] = sortForHashing(next, seen);
+  }
+  return sorted;
 }

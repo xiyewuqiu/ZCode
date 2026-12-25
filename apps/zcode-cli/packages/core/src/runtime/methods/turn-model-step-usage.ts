@@ -1,10 +1,13 @@
-import { createModelUsageSummaryFromEvents } from "../deps.js";
+import { createModelUsageSummaryFromEvents, traceContextToLogContext } from "../deps.js";
 import type { MessageId, MessageWithParts, Model, ModelUsage, TraceContext } from "../deps.js";
 import type { MainTurnCacheHitAggregate, RuntimeModelTextResult } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import type { RegularTurnLoopState } from "./turn-loop-state.js";
+import type { CachePrefixFingerprint } from "../../context/builder.js";
+import type { ZCodeModelCacheObservation } from "@zcode/shared";
 import type { RuntimeMessageEntry } from "../../agent/message-history.js";
 import {
+  ModelCacheObservationTracker,
   persistedTokenUsageBaseline,
   type PersistedTokenUsageBaseline,
 } from "../../agent/message-history-usage.js";
@@ -21,6 +24,60 @@ interface RecordMainTurnModelUsageInput {
   startedAt: number;
   status: "completed" | "error" | "cancelled";
   toolCallCount?: number;
+}
+
+// 每个 runtime 的缓存前缀比对器；只挂在主 turn 的成功请求上，sidecar（compact/title 等）
+// 既不读写这份状态，避免不同 system prompt 的请求互相污染归因。
+const cacheObservationTrackers = new WeakMap<AgentRuntimeInternal, ModelCacheObservationTracker>();
+
+/** 最近一次主 turn 请求的缓存观测（只读）；provider 未上报 cache 字段时缺席。 */
+export function lastModelCacheObservation(
+  runtime: AgentRuntimeInternal,
+): Readonly<ZCodeModelCacheObservation> | undefined {
+  return cacheObservationTrackers.get(runtime)?.last;
+}
+
+/**
+ * 记录一次已完成主 turn 请求的缓存观测：一条结构化日志 + 一份只读状态，没有轮询。
+ * 返回 undefined 表示 provider 这次完全没上报 cache 字段（unknown，不是 0 命中）。
+ */
+export function recordModelCacheObservation(
+  runtime: AgentRuntimeInternal,
+  input: {
+    cachePrefix: CachePrefixFingerprint;
+    traceContext: TraceContext;
+    usage: ModelUsage | undefined;
+  },
+): Readonly<ZCodeModelCacheObservation> | undefined {
+  let tracker = cacheObservationTrackers.get(runtime);
+  if (!tracker) {
+    tracker = new ModelCacheObservationTracker();
+    cacheObservationTrackers.set(runtime, tracker);
+  }
+  const observation = tracker.observe(input.cachePrefix, input.usage);
+  if (!observation) return undefined;
+
+  runtime.logger?.info("Model prompt cache observed", {
+    ...traceContextToLogContext(input.traceContext),
+    cacheMiss: observation.cacheMiss,
+    cacheReadTokens: observation.cacheReadTokens,
+    cacheWriteTokens: observation.cacheWriteTokens,
+    coldSinceLastTurn: observation.coldSinceLastTurn,
+    event: "model.cache.observation",
+    expectedCacheableTokens: observation.expectedCacheableTokens,
+    fingerprint: observation.fingerprint,
+    fingerprintChanged: observation.fingerprintChanged,
+    modelId: observation.modelId,
+    module: "core.runtime",
+    prefixMessageCount: observation.prefixMessageCount,
+    prefixMessageTokens: observation.prefixMessageTokens,
+    previousFingerprint: observation.previousFingerprint,
+    providerId: observation.providerId,
+    stableSystemTokens: observation.stableSystemTokens,
+    toolCount: observation.toolCount,
+    toolTokens: observation.toolTokens,
+  });
+  return observation;
 }
 
 export async function recordMainTurnModelUsage(

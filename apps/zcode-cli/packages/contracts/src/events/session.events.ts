@@ -53,6 +53,8 @@ import type { ToolSideEffectScope } from "../tools/contract.js";
 import type { SavedWorkflowScope } from "../tools/saved-workflow.js";
 import type { GoalCompletionVerificationOutput, SessionGoal } from "../tools/target.js";
 import type { ToolResultDisplayPayload } from "../tools/tool-result-metadata.js";
+// Wave 1.5：缓存观测的内部契约放在 shared（不是 v4 协议字段）。
+import type { ZCodeModelCacheObservation } from "@zcode/shared";
 import type {
   StreamRecoveryAnchorPayload,
   StreamRecoveryAnchorSelectedPayload,
@@ -907,6 +909,11 @@ export interface ModelCompletePayload {
     totalCacheReadTokens: number;
     totalCacheWriteTokens: number;
   };
+  /**
+   * Wave 1.5：本次主 turn 请求的可缓存前缀观测（冷前缀 / cacheMiss / 前缀体量）。
+   * 内部事件字段，不进入 v4 `usage.contextWindow.cache`（那个 schema 是 strict 的）。
+   */
+  cacheObservation?: ZCodeModelCacheObservation;
   content: string;
   contextUsageBreakdown?: ContextUsageBreakdownItem[];
   contextWindow?: number;
