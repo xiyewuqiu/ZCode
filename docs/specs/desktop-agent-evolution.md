@@ -109,10 +109,10 @@
 | 1.1 | 窄文件冲突告警 | Host 文件触碰索引 + `steerTurn` | 仅 mod×mod；行区间 overlap + intent；无 diff；可折叠；首次编辑才报 |
 | 1.2 | 完成交接带车道快照 | `subagent/completion-notification.ts` | todo 未完成项 + 最终报告 ≤4000 字 |
 | 1.3 | `await_members` | 子 agent 工具 | 一次调用等 N 个目标状态，超时/可后台 |
-| 1.4 | 只读会话旁路 | `SessionDataLayer` + Host 协议 | 第二窗口只读 attach；写接管仍走 owner/lease |
+| 1.4 | 只读会话旁路 | **并入 Wave 2 会话常驻**（本 Wave 不做跨 Host 伪 attach） | 同一 Host 内多 pane 只读共享已由 `SessionDataLayer` lease 覆盖；跨窗口 attach 需共享会话传输 |
 | 1.5 | KV 缓存监视器 | `context/builder.ts` 指纹 | 冷缓存事件；误报率可测 |
 | 1.6 | 静态风险分级 + Reflect | 新 `tool/risk.ts` | 20 条启发式；高风险要求 justification |
-| 1.7 | TUI LaTeX/图片/resume 预览 | TUI + `render-core/math.rs`（MIT） | 终端探针失败降级；来源登记 |
+| 1.7 | TUI LaTeX/resume 预览（图片待 OpenTUI 能力） | TUI 纯函数预处理器 + 选择面板预览 | LaTeX 子集转换/整体回退；预览只读；图片需 renderable/协议 API，未实现 |
 
 ### 6.1 完成交接带车道快照（1.2 实现契约）
 
@@ -143,10 +143,26 @@
 - **已知边界**：索引是**进程内**的，覆盖父/子 agent 与并行子 agent；桌面两个窗口各自一个 CLI
   进程时看不到对方。跨进程需要 Host 侧注册表（本项未实现，见 §7 Wave 2 会话常驻）。
 
+### 6.3 TUI LaTeX/resume 预览（1.7 实现契约）
+
+- LaTeX→Unicode 是 TUI 侧纯函数预处理器（`app-math.ts`）：只覆盖可一维投影的子集，无法识别、
+  未闭合或代码块内的公式**整体回退原文**；不新增渲染 owner，不产出 ANSI/控制字符。
+- `/resume` 选择面板增加只读预览块；TUI 只接受调用方给的 `preview` 行，没有数据时退回既有
+  `secondary`/`meta`，不猜消息内容、不新增状态存储。
+- **图片未实现**：`@mbears/opentui-react@0.2.15` 没有 image renderable，也没有终端图片协议写入 API；
+  `TerminalCapabilities` 只有 sixel/kitty 标志。需要 OpenTUI 暴露 image renderable 或 core 提供
+  协议写入 + 能力探针后再做，不在本 Wave 用假占位符冒充。
+- 规格：`docs/specs/tui-math-resume.md`。
+
 ## 7. Wave 2（架构级，单独立项）
 
 - **会话常驻 server**：窗口只是 surface；需重做 Host/CLI 生命周期、附件/权限代理、
   owner/lease 与断线恢复。与 `docs/v4-refactor/08-phasing.md` 的 v4 协议不混用。
+- **只读会话旁路（原 1.4）**：合并到此项。当前每个桌面窗口各有自己的 window-scoped Host，
+  会话流只活在该 Host 与它启动的 CLI 之间；`main` 的 `BroadcastHub` 只转发广播消息与 opaque
+  claim，不承载会话事件。因此第二窗口无法在不伪造数据源的前提下只读 attach。必须先有
+  Wave 2 的共享会话传输/注册表，再让第二窗口以只读 lease 订阅；写接管仍走 owner/lease。
+  在共享传输落地前不做「第二窗口伪 attach」。
 - **journal 化持久化**：追加 journal + 周期快照；消除事件流/DB 双写。
 - **跨平台产物**：macOS/Linux 打包、签名、公证、双通道更新。
 - **稳定外部 API**：hello/能力协商、HTTP/stdio 双 transport，供第三方客户端。

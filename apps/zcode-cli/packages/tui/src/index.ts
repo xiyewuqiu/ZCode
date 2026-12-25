@@ -24,6 +24,7 @@ export type {
   TuiRequestPermission,
   TuiSelection,
   TuiSelectionItem,
+  TuiSelectionPreviewEntry,
   TuiSessionMetadata,
   TuiStartupOptions,
   TuiSetMode,

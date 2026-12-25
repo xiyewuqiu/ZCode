@@ -78,7 +78,13 @@ function harness(mode: CollaborationMode, hookFailure = false, options: { ask?: 
       executor.execute({
         id: toolCallId,
         name: "Bash",
-        input: { intent: "test call", command: "rm -rf private-input" },
+        input: {
+          intent: "test call",
+          // Wave 1.6：高风险命令先过 justification 门；这里验证 permission 日志，给具体理由继续原链路。
+          justification:
+            "Remove the private fixture directory inside the workspace so the permission lifecycle logging test can observe the deletion path.",
+          command: "rm -rf private-input",
+        },
       }),
   };
 }

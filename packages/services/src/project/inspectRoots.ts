@@ -186,7 +186,7 @@ async function detectPackageManagers(roots: readonly string[]): Promise<string[]
     }
   }
   const order = new Map<string, number>(
-    PACKAGE_MANAGER_ORDER.map((manager, index) => [manager, index]),
+    PACKAGE_MANAGER_ORDER.map((manager, index) => [manager, index] as const),
   );
   const fallback = PACKAGE_MANAGER_ORDER.length;
   return [...detected].sort(

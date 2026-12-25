@@ -1,5 +1,6 @@
 import {
   AMEND_WORKFLOW_TOOL_NAME,
+  AWAIT_MEMBERS_TOOL_NAME,
   CREATE_WORKFLOW_TOOL_NAME,
   FILL_WORKFLOW_HOLE_TOOL_NAME,
   GET_WORKFLOW_RUN_TOOL_NAME,
@@ -88,6 +89,17 @@ const TASK_OUTPUT_TASK_TYPES: ReadonlySet<SessionTaskType> = new Set<SessionTask
 ]);
 
 /**
+ * `await_members` 不注册的 runtime：只有 `subagent_child`（docs/specs/subagent-await-members.md）。
+ *
+ * 根因：子代理的 `subagents.enabled` 为 false，它自己不会再派发子代理；注册一个「等成员」的工具，
+ * 等于把嵌套等待当成能力开放出去（它能等到的只有本地后台 Bash），而主会话与需要在本轮内交出结果的
+ * actor（workflow_child / nested_workflow_child，与 TaskOutput 同一个理由）才真正需要它。按 taskType
+ * 判而不写进 main 的 toolDisallowlist：/expert 节点展开 main 的配置，会把禁令继承过去。
+ */
+const AWAIT_MEMBERS_DISALLOWED_TASK_TYPES: ReadonlySet<SessionTaskType> =
+  new Set<SessionTaskType>(["subagent_child"]);
+
+/**
  * 运行时最终的工具禁用名单：turn 级 `toolDisallowlist` 叠加按 taskType 推导出的结构性禁用。
  * 放在这里而不是各个 child runtime 的构造点，是因为构造点有两个
  * （`workflow-facade.ts` 与 `script-workflow-child-runtime.ts`），两份名单必然漂移。
@@ -98,6 +110,9 @@ export function resolveRuntimeDisallowedTools(config: AgentRuntimeConfig): reado
     ...(config.taskType !== undefined && TASK_OUTPUT_TASK_TYPES.has(config.taskType)
       ? []
       : [TASK_OUTPUT_TOOL_NAME]),
+    ...(config.taskType !== undefined && AWAIT_MEMBERS_DISALLOWED_TASK_TYPES.has(config.taskType)
+      ? [AWAIT_MEMBERS_TOOL_NAME]
+      : []),
     ...(config.taskType !== undefined && CHILD_TASK_TYPES_WITHOUT_RUN_PORT.has(config.taskType)
       ? RUN_INTROSPECTION_TOOLS
       : []),

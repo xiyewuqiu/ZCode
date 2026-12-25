@@ -32,6 +32,9 @@ export * from "./send-message.js";
 export * from "./respond-to-coordinator.js";
 export * from "./task-output.js";
 export * from "./task-stop.js";
+// Wave 1.3（docs/specs/subagent-await-members.md）：名字常量被 core 的工具注册、结构性禁用名单
+// （runtime/helpers/tool-allowlist.ts）与重复结果豁免名单读走；漏掉这行，注册与禁令都会静默失效。
+export * from "./await-members.js";
 export * from "./submit-result.js";
 export * from "./websearch.js";
 export * from "./workflow.js";

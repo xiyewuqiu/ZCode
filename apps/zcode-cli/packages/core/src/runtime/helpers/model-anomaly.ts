@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
-import { TASK_OUTPUT_ALIASES, TASK_OUTPUT_TOOL_NAME, TASK_STOP_TOOL_NAME } from "@zcode/contracts";
+import {
+  AWAIT_MEMBERS_TOOL_NAME,
+  TASK_OUTPUT_ALIASES,
+  TASK_OUTPUT_TOOL_NAME,
+  TASK_STOP_TOOL_NAME,
+} from "@zcode/contracts";
 import type { ModelAnomalyGuardConfig, ModelToolCall, ToolCallId } from "../deps.js";
 
 const DEFAULT_REPEATED_TOOL_RESULT_WARNING_THRESHOLD = 2;
@@ -13,6 +18,8 @@ const REPEATED_TOOL_RESULT_EXEMPT_TOOL_NAMES: ReadonlySet<string> = new Set([
   TASK_OUTPUT_TOOL_NAME,
   ...TASK_OUTPUT_ALIASES,
   TASK_STOP_TOOL_NAME,
+  // 一次调用就是一道状态屏障：同样的成员在同一状态上被重复等待，结果本来就相同。
+  AWAIT_MEMBERS_TOOL_NAME,
   "TodoRead",
   "TodoWrite",
   "CronList",

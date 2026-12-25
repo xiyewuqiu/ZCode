@@ -1,5 +1,6 @@
 import {
   AMEND_WORKFLOW_TOOL_NAME,
+  AWAIT_MEMBERS_TOOL_NAME,
   CREATE_WORKFLOW_TOOL_NAME,
   EVAL_WORKFLOW_SNIPPET_TOOL_NAME,
   GET_WORKFLOW_RUN_TOOL_NAME,
@@ -182,16 +183,22 @@ describe("resolveRuntimeDisallowedTools", () => {
   // workflow_introspection_unavailable（线上 10-20：workflow child 调用 155 次全部失败）。
   // subagent 另有 TaskOutput 一条（见下方「TaskOutput 只给 workflow actor」）。
   it.each([
-    { taskType: "subagent_child", taskOutput: [TASK_OUTPUT_TOOL_NAME] },
-    { taskType: "nested_workflow_child", taskOutput: [] },
+    {
+      taskType: "subagent_child",
+      taskOutput: [TASK_OUTPUT_TOOL_NAME],
+      // Wave 1.3：子代理不再派发子代理，嵌套等待也不开放（docs/specs/subagent-await-members.md）。
+      awaitMembers: [AWAIT_MEMBERS_TOOL_NAME],
+    },
+    { taskType: "nested_workflow_child", taskOutput: [], awaitMembers: [] },
   ] as const)(
     "removes the run introspection tools from a $taskType runtime, which holds no run port",
-    ({ taskType, taskOutput }) => {
+    ({ taskType, taskOutput, awaitMembers }) => {
       expect(
         resolveRuntimeDisallowedTools(config({ taskType, toolDisallowlist: ["CronCreate"] })),
       ).toEqual([
         "CronCreate",
         ...taskOutput,
+        ...awaitMembers,
         LIST_WORKFLOW_RUNS_TOOL_NAME,
         GET_WORKFLOW_RUN_TOOL_NAME,
       ]);

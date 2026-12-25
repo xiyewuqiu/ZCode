@@ -73,6 +73,8 @@ import { escalateToolEntry } from "./escalate.js";
 import { resolveWorkflowQuestionToolEntry } from "./resolve-workflow-question.js";
 import { fillWorkflowHoleToolEntry } from "./fill-workflow-hole.js";
 import { taskOutputToolEntry } from "./task-output.js";
+// Wave 1.3（docs/specs/subagent-await-members.md）：一次调用等 N 个后台成员到终态。
+import { awaitMembersToolEntry } from "./await-members.js";
 import { taskStopToolEntry } from "./task-stop.js";
 import { readTopicResourceToolEntry } from "./read-topic-resource.js";
 import { amendWorkflowToolEntry } from "./amend-workflow.js";
@@ -133,6 +135,7 @@ export const builtInTools: ToolEntry[] = [
   // 作者没标记的那一个。
   escalateToolEntry,
   taskOutputToolEntry,
+  awaitMembersToolEntry,
   taskStopToolEntry,
   readTopicResourceToolEntry,
   // 渠道回复等待插件入口接入；仅注释默认注册，保留完整实现。

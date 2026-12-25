@@ -181,7 +181,18 @@ function harness(
   });
   const execute = (command = "rm -rf build", signal?: AbortSignal) =>
     executor.execute(
-      { id: createToolCallId("guarded"), name: "Bash", input: { intent: "test call", command } },
+      {
+        id: createToolCallId("guarded"),
+        name: "Bash",
+        input: {
+          intent: "test call",
+          // Wave 1.6：高风险命令会在 permission 之前要求 justification；这些用例验证的是
+          // 现有 permission/handler 流程，给一段覆盖目标的具体理由即可继续走原链路。
+          justification:
+            "Remove the guarded test fixture directory under the workspace to verify the guarded deletion lifecycle end to end.",
+          command,
+        },
+      },
       { signal },
     );
   return {

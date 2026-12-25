@@ -7,6 +7,11 @@ import {
   selectionInputDisplayValue,
   visibleSelectionItemWindow,
 } from "./app-selection-keyboard.js";
+import {
+  buildSelectionPreview,
+  SELECTION_PREVIEW_GAP_ROWS,
+  type SelectionPreview,
+} from "./app-selection-preview.js";
 import { DEFAULT_TUI_COPY } from "./app-locale.js";
 import { displayWidth, truncateDisplay } from "./app-terminal-width.js";
 
@@ -49,18 +54,30 @@ export function SelectionPanel({
     SELECTION_VISIBLE_COUNT,
   );
   const rowContentWidth = normalizeSelectionContentWidth(contentWidth);
+  // 预览只读：只认当前选中项，input/pending 覆盖态不渲染（那时选项行已经不显示了）。
+  const preview =
+    selection.input || selection.pending
+      ? undefined
+      : buildSelectionPreview({
+          contentWidth: rowContentWidth,
+          items: visibleWindow.items,
+          selectedIndex: visibleWindow.selectedIndex,
+        });
+  const panelHeight =
+    CHOICE_PANEL_HEIGHT +
+    (preview ? preview.lines.length + SELECTION_PREVIEW_GAP_ROWS : 0);
 
   return h(
     "box",
     {
       title: selection.title,
-      style: panelStyle({ borderColor: palette.accent, height: CHOICE_PANEL_HEIGHT }),
+      style: panelStyle({ borderColor: palette.accent, height: panelHeight }),
     },
     ...(selection.input
       ? inputSelectionContent(selection.input, rowContentWidth)
       : selection.pending
         ? pendingSelectionContent(selection.pending)
-        : selectionContent(selection, copy, visibleWindow, rowContentWidth)),
+        : selectionContent(selection, copy, visibleWindow, rowContentWidth, preview)),
   );
 }
 
@@ -106,6 +123,7 @@ function selectionContent(
   copy: TuiCopy,
   visibleWindow: ReturnType<typeof visibleSelectionItemWindow>,
   rowContentWidth: number,
+  preview: SelectionPreview | undefined,
 ): React.ReactNode[] {
   return [
     h("text", { style: { fg: palette.text } }, selection.prompt),
@@ -126,6 +144,27 @@ function selectionContent(
             selected: index === visibleWindow.selectedIndex,
           }),
         )),
+    ...(preview ? selectionPreviewContent(preview) : []),
+  ];
+}
+
+/** 只读预览块：空行分隔 + 每行一个 text 节点，不挂按键、不参与选中态。 */
+function selectionPreviewContent(preview: SelectionPreview): React.ReactElement[] {
+  return [
+    h("box", {
+      key: "selection-preview-gap",
+      style: { height: SELECTION_PREVIEW_GAP_ROWS, width: "100%" },
+    }),
+    ...preview.lines.map((line, index) =>
+      h(
+        "text",
+        {
+          key: `selection-preview-${index}`,
+          style: { fg: palette.muted },
+        },
+        line,
+      ),
+    ),
   ];
 }
 

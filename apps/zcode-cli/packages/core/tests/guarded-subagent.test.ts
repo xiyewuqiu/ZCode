@@ -230,7 +230,17 @@ describe("guarded real subagent ingress", () => {
                 text: "",
                 usage,
                 toolCalls: [
-                  { id: "guarded-child-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
+                  {
+                    id: "guarded-child-rm",
+                    name: "Bash",
+                    input: {
+                      intent: "test call",
+                      // Wave 1.6：子代理的高风险命令同样先过 justification 门；本用例验证 guarded 确认路由。
+                      justification:
+                        "Remove the subagent fixture directory inside the workspace to verify guarded approval routing back to the parent session.",
+                      command: "rm -rf fixture",
+                    },
+                  },
                 ],
               };
             if (!child && ++mainCalls === 1)

@@ -2637,3 +2637,22 @@ exceptions:
       - packages/desktop/src/main/databaseStartupRelay.ts
       - packages/services/src/zcode-agent/zcodeStorageStartupGate.ts
     reason: 已准入的启动中继与协议门只透传结构化退出归因（process_spawn_failed / bootstrap_crash_before_handshake / silent_exit_without_verdict），共享归因逻辑仍在 @zcode/shared；不新增文件、状态 owner 或模块边界，接管整个 desktop/services 未受管目录不在本次重构范围内。
+  - id: wave1-3-await-members-new-files
+    rule: unmanaged-new-file
+    paths:
+      - apps/zcode-cli/packages/contracts/src/tools/await-members.ts
+      - apps/zcode-cli/packages/core/src/tool/handlers/await-members.ts
+    expires: 2027-06-30
+    reason: Wave 1.3（docs/specs/subagent-await-members.md）的 await_members 契约与 handler 落在 managed:false 的 zcode-cli 包；事实源仍是 RuntimeTaskRegistry，不登记模块、不接管整包、不新增管理入口。后续 zcode-cli 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。
+  - id: wave1-6-tool-risk-reflect
+    rule: unmanaged-new-file
+    paths: [apps/zcode-cli/packages/core/src/tool/risk.ts]
+    expires: 2027-06-30
+    reason: Wave 1.6（docs/specs/tool-risk-reflect.md）新增静态风险分级纯函数模块；core/tool 属于 managed:false 的 zcode-cli，不为单文件接管整包、不新增管理入口；后续 zcode-cli 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。
+  - id: wave1-7-tui-math-preview-new-files
+    rule: unmanaged-new-file
+    paths:
+      - apps/zcode-cli/packages/tui/src/app-math.ts
+      - apps/zcode-cli/packages/tui/src/app-selection-preview.ts
+    expires: 2027-06-30
+    reason: Wave 1.7（docs/specs/tui-math-resume.md）的 LaTeX→Unicode 与选择面板预览纯函数落在 managed:false 的 zcode-cli TUI 包；渲染 owner 仍是 MarkdownText/选择面板，不接管整包、不新增状态入口。后续 TUI 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。

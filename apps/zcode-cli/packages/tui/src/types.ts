@@ -99,7 +99,19 @@ export type TuiSelectionItem = {
   meta?: string;
   pending?: TuiSelectionPending;
   primary: string;
+  /**
+   * 只读预览行（`/resume` 用）：角色、时间、摘要由调用方给，TUI 只负责排版与截断。
+   * 不填时面板退回展示既有 `secondary` + `meta` 元数据；预览不参与筛选、选择和提交。
+   */
+  preview?: readonly TuiSelectionPreviewEntry[];
   secondary?: string;
+};
+
+/** 选择面板预览的一行：`role` / `time` 只用于排版前缀，`text` 是摘要正文。 */
+export type TuiSelectionPreviewEntry = {
+  role?: string;
+  text: string;
+  time?: string;
 };
 
 export type TuiSelectionInput = {

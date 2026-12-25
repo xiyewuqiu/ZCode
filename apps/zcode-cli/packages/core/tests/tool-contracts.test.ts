@@ -55,6 +55,9 @@ const DIRECT_BRANCH_EXPECTED_PROVIDER_TOOL_ORDER = [
   "read_symbol_slice",
   "get_repo_map",
   "search_git_lineage",
+  // Wave 1.3：await_members 不在 SORTED_PROVIDER_TOOL_NAMES，按注册顺序（TaskOutput 之后、
+  // ReadTopicResource 之前）落在本地工具段。
+  "await_members",
   "ReadTopicResource",
   // "ReplyToChannel",
   "CreateWorkflow",

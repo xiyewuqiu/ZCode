@@ -77,6 +77,13 @@ import type { ExecutableToolCall } from "../types.js";
 import { resolveEmbeddedSearchBranchCapability } from "../../embedded-search/capability.js";
 import { resolveToolEntryModelContract } from "../model-contract.js";
 import { checkToolIntent } from "../tool-intent.js";
+import {
+  assessToolRisk,
+  createJustificationRequiredMessage,
+  describeJustificationFailure,
+  extractToolJustification,
+  validateToolJustification,
+} from "../risk.js";
 import { isEmptyToolName, lookupToolEntry, resolveLiveToolEntry } from "./live-entry-resolution.js";
 
 const UNDISCOVERED_TOOL_SCHEMA_EXPLANATION =
@@ -206,6 +213,9 @@ async function executeToolCallImpl(
 
   // Wave 0.1：模型给出的调用意图（归一化后）；在下面的执行段里读出，随后交给 ToolCallStarted 载荷。
   let toolIntent: string | undefined;
+  // Wave 1.6：高风险调用的 justification。与 intent 同一层读出并从执行入参摘掉，只在静态风险门里消费；
+  // 不写进 ToolCallStarted（活动流仍只展示 intent）。
+  let toolJustification: string | undefined;
 
   let lifetime: ReturnType<NonNullable<ToolEntry["retainExecution"]>> | undefined;
   try {
@@ -270,6 +280,44 @@ async function executeToolCallImpl(
     toolIntent = intentCheck.intent;
     if (intentCheck.input !== canonicalToolCall.input) {
       canonicalToolCall = { ...canonicalToolCall, input: intentCheck.input };
+    }
+
+    // Wave 1.6（docs/specs/tool-risk-reflect.md §5）：`justification` 与 `intent` 在同一层读取并从执行
+    // 入参摘掉——hook、权限规则、确认窗与 handler 都不该看到这个 ZCode 保留字段，MCP server 的 strict
+    // schema 也不能因为它被拒。类型错误可恢复，理由有效性留到风险门判断（那时才知道是否 high）。
+    const justificationCheck = extractToolJustification(
+      canonicalToolCall.name,
+      canonicalToolCall.input,
+    );
+    if (justificationCheck.status === "invalid") {
+      const result = createErrorResult(
+        canonicalToolCall,
+        createCoreError(CoreErrorType.ToolExecutionFailed, justificationCheck.message, {
+          context: {
+            code: "invalid_justification",
+            field: "justification",
+            toolCallId: canonicalToolCall.id,
+            toolName: canonicalToolCall.name,
+          },
+          recoverable: true,
+          retryable: true,
+        }),
+      );
+      await emitToolCallError(
+        deps,
+        canonicalToolCall.id,
+        traceContext,
+        turnId,
+        result.error,
+        undefined,
+        pluginId,
+      );
+      telemetry?.finishFailed("validation", "parse", result.error);
+      return result;
+    }
+    toolJustification = justificationCheck.justification;
+    if (justificationCheck.input !== canonicalToolCall.input) {
+      canonicalToolCall = { ...canonicalToolCall, input: justificationCheck.input };
     }
 
     if (entry.resolveForExecution) {
@@ -466,6 +514,55 @@ async function executeToolCallImpl(
         const result = withHookAdditionalContexts(
           createErrorResult(canonicalToolCall, hookInputValidation),
           await formatPreToolHookContexts(),
+        );
+        telemetry?.finishFailed("validation", "parse", result.error);
+        return result;
+      }
+    }
+
+    // Wave 1.6（docs/specs/tool-risk-reflect.md §4）：静态风险门。
+    // 位置刻意在 PreToolUse hook 之后、permission 之前：
+    //   - hook 改写后的入参同样要被分级，hook 放行不能跳过静态风险；
+    //   - 高风险又会在 permission 被拒时，模型先拿到可自修的 justification 错误，不必先弹确认窗。
+    // 低/中风险在这里什么都不做，输入、事件与 permission 流程保持原样；分级不替代决策矩阵。
+    const riskAssessment = assessToolRisk({
+      toolName: canonicalToolCall.name,
+      input: executionInput,
+      workspaceDirectory: deps.getWorkspaceRoot(),
+    });
+    if (riskAssessment.requiresJustification) {
+      const justificationValidation = validateToolJustification(toolJustification);
+      if (!justificationValidation.valid) {
+        const result = createErrorResult(
+          canonicalToolCall,
+          createCoreError(
+            CoreErrorType.ToolExecutionFailed,
+            `${createJustificationRequiredMessage(riskAssessment)} ${describeJustificationFailure(
+              justificationValidation.failure,
+            )}`,
+            {
+              context: {
+                code: "high_risk_justification_required",
+                failure: justificationValidation.failure,
+                field: "justification",
+                reasons: riskAssessment.reasons,
+                riskLevel: riskAssessment.level,
+                toolCallId: canonicalToolCall.id,
+                toolName: canonicalToolCall.name,
+              },
+              recoverable: true,
+              retryable: true,
+            },
+          ),
+        );
+        await emitToolCallError(
+          deps,
+          canonicalToolCall.id,
+          traceContext,
+          turnId,
+          result.error,
+          undefined,
+          pluginId,
         );
         telemetry?.finishFailed("validation", "parse", result.error);
         return result;
