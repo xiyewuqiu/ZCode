@@ -2,6 +2,7 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { generateText } from "ai";
 import { expect, it } from "vitest";
 import type { McpConfigurationSnapshot, McpServerToolSnapshot } from "@zcode/contracts";
+import { withToolIntentSchema } from "@zcode/contracts";
 import { toAiSdkMessages } from "../src/model/transform.js";
 import { toAiSdkTools } from "../src/model/tool-transform.js";
 import { toolSearchHeaders } from "../src/model/tool-search.js";
@@ -98,7 +99,8 @@ it("preserves the complete native wire trajectory through ready, delivery, remov
     expect(loaded).toEqual({
       name,
       description: "Ping service",
-      input_schema: { type: "object", properties: {} },
+      // Wave 0.1：非只读 MCP 代理在 provider 契约里补必填 intent。
+      input_schema: withToolIntentSchema({ type: "object", properties: {} }, { required: true }),
       defer_loading: true,
     });
     const result = bodies[1]!.messages

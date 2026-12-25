@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createAnthropic } from "@ai-sdk/anthropic";
 import { generateText } from "ai";
 import { expect, it } from "vitest";
+import { withToolIntentSchema } from "@zcode/contracts";
 import { createMcpAdapter } from "../src/mcp/index.js";
 import { createNodePluginAdapter } from "../src/plugins/index.js";
 import { toAiSdkMessages } from "../src/model/transform.js";
@@ -145,7 +146,8 @@ it.each(["file", "manifest"] as const)(
           (enabled ? ["ToolSearch", resident] : names).sort(),
         );
         expect(wire?.tools.find((tool) => tool.name === resident)).toMatchObject({
-          input_schema: INPUT_SCHEMA,
+          // Wave 0.1：resident MCP 工具是非只读代理，provider 契约会补必填 intent。
+          input_schema: withToolIntentSchema(INPUT_SCHEMA, { required: true }),
         });
         expect(wire?.tools.every((tool) => tool.defer_loading === undefined)).toBe(true);
       }

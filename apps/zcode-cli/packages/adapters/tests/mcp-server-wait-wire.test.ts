@@ -11,6 +11,8 @@ import {
   type Model,
   type ModelRequest,
   toolSearchNameForMode,
+  WaitForMcpServersInputJsonSchema,
+  withToolIntentSchema,
 } from "@zcode/contracts";
 import { toAiSdkMessages } from "../src/model/transform.js";
 import { toAiSdkTools } from "../src/model/tool-transform.js";
@@ -97,8 +99,20 @@ async function runWaitThenReady(mode: "local" | "native") {
           input: { query: `select:${MCP_TOOL}`, max_results: 5 },
         },
         mode === "native"
-          ? { id: "ping-1", name: MCP_TOOL, input: {} }
-          : { id: "ping-1", name: "DeferredToolCall", input: { name: MCP_TOOL, input: {} } },
+          ? {
+              id: "ping-1",
+              name: MCP_TOOL,
+              // Wave 0.1：MCP 工具强制顶层 intent；缺了 executor 不会 callTool。
+              input: { intent: "Call the ready MCP ping tool" },
+            }
+          : {
+              id: "ping-1",
+              name: "DeferredToolCall",
+              input: {
+                name: MCP_TOOL,
+                input: { intent: "Call the deferred MCP ping tool" },
+              },
+            },
       ][requests.length - 1];
       return (
         call
@@ -199,7 +213,11 @@ it("offers WaitForMcpServers without ToolSearch and keeps it after the server co
       requests.push(request);
       const call = [
         { id: "wait-1", name: "WaitForMcpServers", input: {} },
-        { id: "ping-1", name: MCP_TOOL, input: {} },
+        {
+          id: "ping-1",
+          name: MCP_TOOL,
+          input: { intent: "Call the MCP ping tool after waiting" },
+        },
       ][requests.length - 1];
       return (
         call
@@ -232,7 +250,7 @@ it("offers WaitForMcpServers without ToolSearch and keeps it after the server co
     | (WireTool & { description?: string })
     | undefined;
   expect(JSON.stringify(wait?.input_schema)).toBe(
-    '{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"servers":{"description":"Server names to wait for (default: all pending)","type":"array","items":{"type":"string"}}},"additionalProperties":false}',
+    JSON.stringify(withToolIntentSchema(WaitForMcpServersInputJsonSchema, { required: false })),
   );
   expect(wait?.description).toMatch(/^Wait for MCP servers that are still connecting/);
   expect(JSON.stringify(first!.messages)).not.toContain(STATUS_REMINDER);
