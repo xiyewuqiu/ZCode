@@ -3708,6 +3708,10 @@ const enUS: Record<string, string> = {
   "chat.runtimeExit.generic":
     "The background runtime exited unexpectedly. Running tasks and subagents were interrupted.",
   "chat.runtimeExit.dismiss": "Dismiss",
+  // 冷缓存预警（Wave 0.2）：声明的前缀保留期已过，再问一句按全价重算。
+  "chat.promptCacheColdWarning.body":
+    "Prompt cache prefix expired — the next message recomputes it at full price (about {tokens} tokens were cached last turn).",
+  "chat.promptCacheColdWarning.dismiss": "Got it",
   // 软门禁（D4）：工作区 Hook 待审核时 composer 图标与浮层
   "chat.workspaceHookPending.label": "Workspace hooks pending review",
   "chat.workspaceHookPending.message":

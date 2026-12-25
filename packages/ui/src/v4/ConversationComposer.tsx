@@ -113,6 +113,8 @@ import {
   type LiveComposerEnhanceContext,
 } from "@/v4/composer/promptEnhanceLiveContext.js";
 import { WorkspaceIndexStatusCapsule } from "@/v4/composer/WorkspaceIndexStatusCapsule.js";
+import { PromptCacheColdWarning } from "@/v4/composer/PromptCacheColdWarning.js";
+import { usePromptCacheColdWarning } from "@/v4/composer/usePromptCacheColdWarning.js";
 import { usePromptEditorDragState } from "@/prompt-editor/usePromptEditorDragState.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useSettings } from "@/hooks/useSettingService.js";
@@ -638,6 +640,16 @@ function ConversationComposerImpl({
     (rootDraftScopeKey ? `${V4_DRAFT_SCOPE_ROOT}:${rootDraftScopeKey}` : V4_DRAFT_SCOPE_ROOT);
   const workspaceKey = workspaceIdentity?.trim() || workspacePath;
   const configPickerScopeKey = `${workspaceKey}\0${draftScopeId}`;
+  // 冷缓存预警（Wave 0.2）：只读快照里已有的 usage.cache + 完成态 turn 时间锚点，
+  // 不另建成本来源。草稿态没有会话身份与历史轮次，天然不提醒。
+  const promptCacheColdWarningSessionKey =
+    sessionId && !draftMode ? `${workspaceKey}\0${sessionId}` : null;
+  const promptCacheColdWarning = usePromptCacheColdWarning({
+    snapshot,
+    sessionKey: promptCacheColdWarningSessionKey,
+    provider: snapshot?.config.provider ?? null,
+    model: snapshot?.config.model ?? null,
+  });
   const [reloadText, setReloadText] = useState(false);
   const reloadTextRef = useRef(false);
   const [textPresence, setTextPresence] = useState({ raw: false, trimmed: false });
@@ -2759,6 +2771,14 @@ function ConversationComposerImpl({
             </Button>
           ) : null}
         </div>
+      ) : null}
+      {/* 冷缓存预警：前缀保留期已过（声明 1h），再问一句会全价重算。
+          只提示不拦发送，关闭后同一次缓存写入不再弹。 */}
+      {promptCacheColdWarning.banner ? (
+        <PromptCacheColdWarning
+          tokens={promptCacheColdWarning.banner.tokens}
+          onDismiss={promptCacheColdWarning.dismiss}
+        />
       ) : null}
       {/* 与横幅实际渲染条件一致，仅隐藏入口，不清除任务状态。 */}
       {statusContent && !visibleError && initialization?.status !== "failed" ? (

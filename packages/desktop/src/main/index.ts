@@ -78,6 +78,7 @@ import { logger, flushMainLogs } from "./logger.js";
 import { flushMainCompileCache } from "./mainCompileCache.js";
 import { flushMainShutdownStateSync } from "./mainShutdownFlush.js";
 import { markMainLaunchAppReady } from "./desktopLaunchMarks.js";
+import { markStartupStage } from "./startupStageMetrics.js";
 import { createCuaPipFocusRouter, resolveCuaPipWindowKey } from "./cuaPipFocusRouter.js";
 import { BroadcastHub } from "./broadcastHub.js";
 import { TaskRealtimeBus } from "./taskRealtimeBus.js";
@@ -1549,6 +1550,8 @@ app.on("second-instance", (_event, argv, _workingDirectory, additionalData) => {
 
 app.whenReady().then(async () => {
   markMainLaunchAppReady();
+  // 启动阶段埋点第 0 段（docs/performance/startup-stages.md）；后续四段由窗口/Host 侧触发。
+  markStartupStage("appReady");
   installLocalMediaPreviewProtocol(session.defaultSession.protocol, {
     isPathAuthorized: localMediaPreviewPathRegistry.isAuthorized,
   });

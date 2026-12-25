@@ -3443,6 +3443,10 @@ const zhCN: Record<string, string> = {
     "后台运行时异常退出：系统内存不足，可能是其他程序占用了大量内存。正在运行的任务和子代理已中断。",
   "chat.runtimeExit.generic": "后台运行时异常退出。正在运行的任务和子代理已中断。",
   "chat.runtimeExit.dismiss": "关闭",
+  // 冷缓存预警（Wave 0.2）：声明的前缀保留期已过，再问一句按全价重算。
+  "chat.promptCacheColdWarning.body":
+    "缓存前缀已过期，再问一句将全价重算（上一轮缓存约 {tokens} tokens）。",
+  "chat.promptCacheColdWarning.dismiss": "知道了",
   // 软门禁（D4）：工作区 Hook 待审核时 composer 图标与浮层
   "chat.workspaceHookPending.label": "待审核的工作区 Hook",
   "chat.workspaceHookPending.message": "{count} 个工作区 Hook 待审核，本会话暂未启用",

@@ -43,6 +43,7 @@ import { isAbsolute, join } from "node:path";
 import { BroadcastHub } from "./broadcastHub.js";
 import { bindDatabaseStartupRelay } from "./databaseStartupRelay.js";
 import { getMainLaunchPartialMarks } from "./desktopLaunchMarks.js";
+import { markStartupStage } from "./startupStageMetrics.js";
 import { resolveChildProcessCompileCacheDir } from "./mainCompileCache.js";
 import {
   buildHostProcessEnv,
@@ -351,6 +352,13 @@ export function spawnHostProcess(
 
     if (result.data.type === HostResponseTypes.DatabaseStartupState) {
       databaseStartupRelay.receive(result.data.state);
+      // 启动阶段埋点第 1 段：Host 完成本地数据库/服务初始化（此后才可能接受 attachment）。
+      if (result.data.state.phase === "ready") {
+        markStartupStage("hostReady", {
+          workspacePath: initMessage.workspacePath ?? null,
+          workspaceIdentity: initMessage.workspaceIdentity ?? null,
+        });
+      }
       return;
     }
 
@@ -526,6 +534,8 @@ export function spawnHostProcess(
     }
 
     if (result.data.type === HostResponseTypes.AgentProcessReady) {
+      // 启动阶段埋点第 2 段：Agent 首次通过模型执行门禁（此前 CLI 进程已在跑，但还不能发 prompt）。
+      markStartupStage("agentReady", { workspacePath: result.data.workspacePath });
       return;
     }
 

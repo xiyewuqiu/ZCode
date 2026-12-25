@@ -4,10 +4,12 @@ import { release as readPlatformRelease } from "node:os";
 import { app, BrowserWindow, Menu, MessageChannelMain, nativeImage } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { HostMessageTypes, InternalChannels, PlatformChannels, type Locale } from "@zcode/shared";
+import { TID_V4_COMPOSER_INPUT } from "@zcode/shared/test-ids";
 import { createBrowserWindow } from "./desktopWindowChrome.js";
 import type { HostInitMessage, WindowBootstrapOptions } from "./desktopHostProcess.js";
 import type { StartupWorkspaceWarmupTarget } from "./startupWorkspace.js";
 import type { RemoteAssetDirs } from "./desktopRuntimeEnv.js";
+import { markStartupStage } from "./startupStageMetrics.js";
 
 import { supportsNativeWindowsRoundedCorners } from "./desktopWindowChromeState.js";
 import {
@@ -24,6 +26,48 @@ import {
 } from "./resourceManagerWindow.js";
 
 const DEFAULT_RUNTIME_PROCESS_ENV_WAIT_TIMEOUT_MS = 4_500;
+
+/** 一次性 DOM 探针的最长等待；超时只丢一段指标，不影响窗口。 */
+const INPUT_READY_PROBE_TIMEOUT_MS = 15_000;
+
+/**
+ * 启动阶段埋点第 4 段（can-input）：主窗口 composer 输入框真正挂载。
+ *
+ * 为什么不从 renderer 上报：这个事实只有 DOM 知道，而 desktop renderer 归另一条改动线。
+ * 这里用一次性 MutationObserver 探针，命中即断开；探针失败/超时静默放弃，
+ * 不重试、不轮询、不产生常驻监听。
+ */
+async function probeComposerInputReady(win: BrowserWindow): Promise<void> {
+  if (win.isDestroyed() || win.webContents.isDestroyed()) {
+    return;
+  }
+  // 选择器直接用 shared test-ids，避免主进程和 UI 各写一份字符串后漂移。
+  const selector = JSON.stringify(`[data-testid="${TID_V4_COMPOSER_INPUT}"]`);
+  try {
+    const hit = await win.webContents.executeJavaScript(
+      `new Promise((resolve) => {
+        const selector = ${selector};
+        if (document.querySelector(selector)) { resolve(true); return; }
+        const timer = setTimeout(() => {
+          observer.disconnect();
+          resolve(false);
+        }, ${INPUT_READY_PROBE_TIMEOUT_MS});
+        const observer = new MutationObserver(() => {
+          if (!document.querySelector(selector)) return;
+          clearTimeout(timer);
+          observer.disconnect();
+          resolve(true);
+        });
+        observer.observe(document.documentElement, { childList: true, subtree: true });
+      })`,
+    );
+    if (hit === true) {
+      markStartupStage("inputReady");
+    }
+  } catch {
+    // 窗口在探针执行期间被销毁、或 renderer 处于不可执行状态：忽略，不做第二套兜底。
+  }
+}
 
 export function createWindow(options: {
   iconPath: string;
@@ -102,6 +146,16 @@ export function createWindow(options: {
 
   const wcId = win.webContents.id;
   const browserWindowId = win.id;
+  // 启动阶段埋点第 3 段（first frame）：首帧可显示，与“页面加载完”是两个不同的事实，
+  // 谁先到算谁；记录器只认首次，多窗口/reload 不会重复计数。
+  win.once("ready-to-show", () => {
+    markStartupStage("firstFrame");
+  });
+  win.webContents.once("did-finish-load", () => {
+    // ready-to-show 在个别平台/远程会话下可能不触发，加载完成时补一次；已被第 3 段占用时自动忽略。
+    markStartupStage("firstFrame");
+    void probeComposerInputReady(win);
+  });
   // 资源遥测据此把主窗口 renderer 归 renderer_main；辅助窗口与 DevTools 归 chromium_other。
   registerMainApplicationWindow(wcId);
   let domReadyGeneration = 0;

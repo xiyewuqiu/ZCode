@@ -22,6 +22,26 @@ Anthropic path, so the denominator must not add cache fields again.
 - Task stream emits the same value on `usage_update.cache`, so desktop `continuous` and mobile `/remote` `replayable` clients consume one shared payload.
 - UI displays `cache.hitRate` in the chat input context panel when the field is present. Production builds keep the aggregate `0.78` (78%) threshold so lower rates do not distract from context capacity; development builds always display every valid rate to make provider cache diagnostics observable. It does not invent a fallback when the provider omits cache usage, and it does not infer cache hit rate from task cumulative token usage.
 
+## Cold Prefix Warning
+
+The v4 composer warns when the prompt-cache prefix has almost certainly expired, so the next
+message would be recomputed at full price (`docs/specs/desktop-agent-evolution.md` §5 Wave 0.2).
+
+- Inputs are only facts the snapshot already carries: `usage.contextWindow.cache`
+  (`inputTokens` / `cacheReadTokens` / `cacheWriteTokens`) plus the `endedAt` of the last completed
+  `turnHeader` row in the row window. No second cost source and no inferred hit rate.
+- Retention comes from what ZCode itself declares on the wire: the stable system prefix uses
+  `cache_control.ttl: "1h"` (`apps/zcode-cli/packages/core/src/context/builder.ts`). Official
+  `zai` / `bigmodel` providers receive that declaration through the Anthropic-compatible gateway, so
+  their TTL is `declared`. Every other provider is `estimate` and never triggers the warning.
+- Rules: never warn on an estimated TTL, never warn while a main turn is running, never warn below
+  `1024` cacheable prefix tokens, warn at most once per cache write (anchor = `turnId:endedAt`, so
+  the next completed turn re-arms it), and the banner is dismissible and never blocks sending.
+- Estimated recompute size is `min(inputTokens, cacheReadTokens + cacheWriteTokens)` — `inputTokens`
+  already includes cache read/write, so the denominator is not added twice.
+- A missing completed `turnHeader` in the 60-row tail window means no warning; the UI does not
+  invent an anchor from the newest row's timestamp.
+
 ## Context Source Breakdown
 
 Main-session `model_complete` payloads may also carry `contextUsageBreakdown`, which estimates context source proportions by character count. The input toolbar uses that breakdown only for the context popover display; the progress meter's total `used` / `size` still comes from the token usage fields.
