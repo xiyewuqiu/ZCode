@@ -238,7 +238,8 @@ describe("读取状态快照只存正文哈希", () => {
       store,
       toolCall: {
         id: "hash-edit-after-touch",
-        input: { file_path: file, old_string: "gamma", new_string: "delta" },
+        // Wave 0.1：Edit 是写工具，执行入口强制顶层 intent；缺了会在读状态校验之前被拒。
+        input: { intent: "test call", file_path: file, old_string: "gamma", new_string: "delta" },
         name: "Edit",
       },
       workingDirectory,
@@ -255,7 +256,7 @@ describe("读取状态快照只存正文哈希", () => {
       store,
       toolCall: {
         id: "hash-edit-after-change",
-        input: { file_path: file, old_string: "delta", new_string: "epsilon" },
+        input: { intent: "test call", file_path: file, old_string: "delta", new_string: "epsilon" },
         name: "Edit",
       },
       workingDirectory,
@@ -287,7 +288,8 @@ describe("读取状态快照只存正文哈希", () => {
       store,
       toolCall: {
         id: "hash-write-after-read",
-        input: { file_path: file, content: "bravo\n" },
+        // Wave 0.1：Write 与 Edit 同档，必须带顶层 intent。
+        input: { intent: "test call", file_path: file, content: "bravo\n" },
         name: "Write",
       },
       workingDirectory,
@@ -309,7 +311,7 @@ describe("读取状态快照只存正文哈希", () => {
       store,
       toolCall: {
         id: "hash-write-after-change",
-        input: { file_path: file, content: "charlie\n" },
+        input: { intent: "test call", file_path: file, content: "charlie\n" },
         name: "Write",
       },
       workingDirectory,
@@ -340,12 +342,14 @@ describe("读取状态快照只存正文哈希", () => {
       modelResponses: [
         toolStep("rewind-read", "Read", { file_path: file }),
         toolStep("rewind-edit-kept", "Edit", {
+          intent: "test call",
           file_path: file,
           old_string: "alpha",
           new_string: "gamma",
         }),
         stop,
         toolStep("rewind-edit-removed", "Edit", {
+          intent: "test call",
           file_path: file,
           old_string: "gamma",
           new_string: "delta",
@@ -440,7 +444,7 @@ describe("读取状态快照只存正文哈希", () => {
       store,
       toolCall: {
         id: "legacy-edit-after-touch",
-        input: { file_path: file, old_string: "after", new_string: "later" },
+        input: { intent: "test call", file_path: file, old_string: "after", new_string: "later" },
         name: "Edit",
       },
       workingDirectory,

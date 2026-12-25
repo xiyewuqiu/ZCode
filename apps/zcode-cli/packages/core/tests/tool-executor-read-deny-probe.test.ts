@@ -130,9 +130,18 @@ describe("compaction restore under a Read deny rule written as a relative path",
       workingDirectory: workspace,
       workspaceRoot: workspace,
     });
+    // Wave 0.1：Write 是写工具，执行入口强制顶层 `intent`；缺了会被拒，后面的 compaction 补回就无从发生。
     const writes = [
-      { file_path: "secret.env", content: "TOKEN=1\n" },
-      { file_path: "plain.ts", content: "export const plain = 1;\n" },
+      {
+        file_path: "secret.env",
+        content: "TOKEN=1\n",
+        intent: "Write a fixture file for the read-deny probe",
+      },
+      {
+        file_path: "plain.ts",
+        content: "export const plain = 1;\n",
+        intent: "Write a fixture file for the read-deny probe",
+      },
     ];
     const results = [];
     for (const [index, input] of writes.entries()) {

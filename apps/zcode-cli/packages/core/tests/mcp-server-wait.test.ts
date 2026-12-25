@@ -2,6 +2,8 @@
 // 规格见 docs/mcp-async-tool-catalog-cache.md。等待用手动释放的 Promise，不用 sleep。
 import { describe, expect, it, vi } from "vitest";
 import {
+  WaitForMcpServersInputJsonSchema,
+  withToolIntentSchema,
   type McpPort,
   type McpConnectionSnapshot,
   type McpServerToolSnapshot,
@@ -603,8 +605,10 @@ describe("connecting MCP servers without ToolSearch", () => {
       const names = toolNames(requests[0]);
       const wait = requests[0]?.tools?.find((entry) => entry.name === "WaitForMcpServers");
       expect(wait?.description).toBe(WAIT_DESCRIPTION);
+      // 固定字节仍被锁住：期望值来自契约本身。Wave 0.1 之后每个 provider 契约都补 `intent`，
+      // 这个协议类工具不声明 requiresIntent，所以只补可选字段、不进 required。
       expect(JSON.stringify(wait?.inputSchema)).toBe(
-        '{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"servers":{"description":"Server names to wait for (default: all pending)","type":"array","items":{"type":"string"}}},"additionalProperties":false}',
+        JSON.stringify(withToolIntentSchema(WaitForMcpServersInputJsonSchema, { required: false })),
       );
       // 进入按名字排序的名单：排在 WebFetch 之前。
       expect(names.indexOf("WaitForMcpServers")).toBeLessThan(names.indexOf("WebFetch"));
@@ -717,7 +721,16 @@ describe("connecting MCP servers without ToolSearch", () => {
         },
       },
       respond: (_request, index) =>
-        index === 0 ? toolCallResponse([{ id: "early", name: "mcp__local__ping" }]) : undefined,
+        index === 0
+          ? toolCallResponse([
+              // Wave 0.1：MCP 工具也强制顶层 intent；缺了会在执行准入前被拒，callTool 永远不跑。
+              {
+                id: "early",
+                name: "mcp__local__ping",
+                input: { intent: "Call the fixture MCP ping tool" },
+              },
+            ])
+          : undefined,
     });
     try {
       await runtime.executeTurn("call early");
@@ -913,7 +926,14 @@ describe("connecting MCP servers without ToolSearch", () => {
           tools: [tool("local", "ping")],
           toolsVersion: "1",
         };
-        return toolCallResponse([{ id: "fresh", name: "mcp__local__ping" }]);
+        return toolCallResponse([
+          {
+            id: "fresh",
+            name: "mcp__local__ping",
+            // Wave 0.1：MCP 工具强制顶层 intent（见上一条用例）。
+            input: { intent: "Call the freshly connected fixture MCP tool" },
+          },
+        ]);
       },
     });
     try {

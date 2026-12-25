@@ -13376,7 +13376,12 @@ describe("AgentRuntime tool loop", () => {
                     {
                       id: `write-${calls}`,
                       name: "Write",
-                      input: { file_path: calls === 1 ? "/work/a" : "/work/b", content: "new\n" },
+                      // Wave 0.1：写工具必须带顶层 intent，否则执行入口直接拒收，写 IO 与 checkpoint 都不会发生。
+                      input: {
+                        file_path: calls === 1 ? "/work/a" : "/work/b",
+                        content: "new\n",
+                        intent: "Write a fixture file for the in-flight IO probe",
+                      },
                     },
                   ]
                 : [],
@@ -13507,15 +13512,18 @@ describe("AgentRuntime tool loop", () => {
               modelFactory: createTestModelFactory({
                 async generateText() {
                   calls++;
+                  // Wave 0.1：三种写工具都强制顶层 intent；缺了会在执行入口被拒，外部改动判定就测不到。
+                  const intent = "Edit a fixture file for the external-change probe";
                   const input =
                     tool === "ApplyPatch"
                       ? {
                           patch_text:
                             "*** Begin Patch\n*** Update File: a.txt\n@@\n-original\n+agent\n*** End Patch",
+                          intent,
                         }
                       : tool === "Edit"
-                        ? { file_path: path, old_string: "original", new_string: "agent" }
-                        : { file_path: path, content: "agent\n" };
+                        ? { file_path: path, old_string: "original", new_string: "agent", intent }
+                        : { file_path: path, content: "agent\n", intent };
                   return {
                     finishReason: calls <= 2 ? "tool-calls" : "stop",
                     text: calls <= 2 ? "" : "done",
@@ -13618,7 +13626,17 @@ describe("AgentRuntime tool loop", () => {
                       text: calls === 1 ? "" : "done",
                       toolCalls:
                         calls === 1
-                          ? [{ id: "patch-1", name: "ApplyPatch", input: { patch_text: patch } }]
+                          ? [
+                              {
+                                id: "patch-1",
+                                name: "ApplyPatch",
+                                // Wave 0.1：ApplyPatch 强制顶层 intent；缺了不会产生 checkpoint，rewind 断言全落空。
+                                input: {
+                                  patch_text: patch,
+                                  intent: "Apply the rewind fixture patch",
+                                },
+                              },
+                            ]
                           : [],
                       usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
                     };
@@ -14389,9 +14407,11 @@ describe("AgentRuntime tool loop", () => {
                           {
                             id: "patch-delete",
                             name: "ApplyPatch",
+                            // Wave 0.1：ApplyPatch 强制顶层 intent；缺了整批删除/移动都不会执行。
                             input: {
                               patch_text:
                                 "*** Begin Patch\n*** Delete File: b.txt\n*** Update File: c.txt\n*** Move to: d.txt\n@@\n-source\n+moved\n*** End Patch",
+                              intent: "Delete and move fixture files for the rewind check",
                             },
                           },
                         ]

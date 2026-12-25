@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import type { ModelToolContract } from "@zcode/contracts";
+import { withToolIntentSchema, type ModelToolContract } from "@zcode/contracts";
 import type { RuntimeMessageEntry } from "../../src/agent/message-history.js";
 import { createToolRegistry } from "../../src/tool/registry.js";
 import { toolSearchToolEntry } from "../../src/tool/handlers/tool-search.js";
@@ -19,6 +19,11 @@ function mcpTool(server: string, tool: string, resident: boolean, inputSchema: o
       ...webFetchToolEntry.metadata,
       name: `mcp__${server}__${tool}`,
       description: `${server} ${tool} tool`,
+      // 修复原因：MCP 代理按 server 的 readOnlyHint 决定要不要强制 intent（core/src/mcp/index.ts
+      // 对非只读工具写 requiresIntent: true）。夹具照抄 WebFetch 的只读元数据会投影出一个与真实 MCP
+      // 工具不同的 provider 契约，冻结断言锁住的就不是线上字节。
+      readOnly: false,
+      requiresIntent: true,
       ...(resident ? { alwaysLoad: true } : {}),
       mcpPresentation: { serverName: server, toolName: tool },
     },
@@ -74,7 +79,10 @@ it("freezes a resident MCP definition at its first delivery", () => {
   registry.register(mcpTool("res", "ping", true, SCHEMA_B));
   const next = send();
   // 修复前 schema 变化后发送 live 定义并重新记录，已发送的工具字节随之改变。
-  expect(next.tools.find((tool) => tool.name === "mcp__res__ping")?.inputSchema).toEqual(SCHEMA_A);
+  // Wave 0.1：MCP 工具也在 provider 契约里补 `intent`（且必填），冻结的字节是投影后的形状。
+  expect(next.tools.find((tool) => tool.name === "mcp__res__ping")?.inputSchema).toEqual(
+    withToolIntentSchema(SCHEMA_A, { required: true }),
+  );
   expect(next.delivery).toBeUndefined();
 });
 

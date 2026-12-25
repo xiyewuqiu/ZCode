@@ -2066,6 +2066,8 @@ describe("AgentRuntime manual compact", () => {
       type: "text",
     });
     const edit = await probe("Edit", {
+      // Wave 0.1：Edit 强制顶层 intent；缺了会被执行入口拒收，写后的读状态断言无从发生。
+      intent: "Edit the fixture file to check the post-compact read state",
       file_path: files.written,
       new_string: "'edited'",
       old_string: "'disk'",
