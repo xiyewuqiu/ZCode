@@ -40,6 +40,10 @@ describe("runtime plugin discovery wiring", () => {
         {
           eventStore: createTestSessionEventStore(),
           pluginDiscoveryPort: port,
+          // e5a59f8e 恢复 build 的分级询问后，SuggestPluginInstall（system 副作用）在 build 下
+          // 会先走权限层；本用例要验证的是「工具自己的确认卡等到用户点击」，所以这里注入
+          // 自动批准的 broker，让权限层不阻塞流程（yolo 下 broker 不会被调用）。
+          permissionBroker: { requestPermission: async () => ({ decision: "allow" as const }) },
           modelFactory: createTestModelFactory({
             async generateText(request) {
               requests.push(request);

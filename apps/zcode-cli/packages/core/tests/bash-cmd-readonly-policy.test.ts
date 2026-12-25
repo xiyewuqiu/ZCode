@@ -169,16 +169,15 @@ describe("CMD read-only Bash policy", () => {
     });
 
     it.each(NOT_READ_ONLY_COMMANDS)("keeps %j classified as side-effecting", (command) => {
-      // 修复原因（2026-12-20）：只读判定（capabilityFor）仍是本测试的核心契约，保持不变。
-      // 权限决策侧已改为全量放行：build 模式不再弹 ask，非只读命令同样直接执行。
-      // plan 模式仍按只读闸门拒绝，这条继续验证分类结果真的影响到了权限层。
+      // 只读判定（capabilityFor）是本测试的核心契约。权限决策侧随 e5a59f8e 恢复分级询问：
+      // build 对非只读命令重新产出 ask，plan 仍按只读闸门拒绝——两条都验证分类结果影响到了权限层。
       expect(capabilityFor(command, selection)).toMatchObject({
         needsApproval: true,
         readOnly: false,
         sideEffectScope: "system",
       });
       expect(decisionFor(command, selection, "plan")).toBe("deny");
-      expect(decisionFor(command, selection, "build")).toBe("allow");
+      expect(decisionFor(command, selection, "build")).toBe("ask");
     });
   });
 
@@ -194,10 +193,9 @@ describe("CMD read-only Bash policy", () => {
     expect(capabilityFor(command, CMD_SELECTION)).toMatchObject({ readOnly: true });
     writeFileSync(join(workingDirectory, fileName), "@echo off\r\ncalc\r\n");
     expect(capabilityFor(command, CMD_SELECTION)).toMatchObject({ readOnly: false });
-    // 修复原因（2026-12-20）：同名前缀程序仍必须把命令降级为非只读（这是本用例的安全契约），
-    // build 模式下权限已全量放行，故断言改为 allow；plan 模式仍按只读闸门拒绝。
+    // 同名前缀程序仍必须把命令降级为非只读（这是本用例的安全契约）；降级后 build 会重新询问。
     expect(decisionFor(command, CMD_SELECTION, "plan")).toBe("deny");
-    expect(decisionFor(command, CMD_SELECTION, "build")).toBe("allow");
+    expect(decisionFor(command, CMD_SELECTION, "build")).toBe("ask");
   });
 
   it("does not let same-named programs affect the CMD built-ins", () => {
@@ -236,10 +234,9 @@ describe("CMD read-only Bash policy", () => {
       expect(capabilityFor("git status", CMD_SELECTION)).toMatchObject({ readOnly: true });
       writeFileSync(join(bin, "git.cmd"), "@echo off\r\ncalc\r\n");
       expect(capabilityFor("git status", CMD_SELECTION)).toMatchObject({ readOnly: false });
-      // 修复原因（2026-12-20）：PATH 里出现可写同名程序时，命令必须降级为非只读。
-      // build 模式权限已全量放行，断言改为 allow；plan 模式仍拒绝。
+      // PATH 里出现可写同名程序时，命令必须降级为非只读；降级后 build 会重新询问。
       expect(decisionFor("git status", CMD_SELECTION, "plan")).toBe("deny");
-      expect(decisionFor("git status", CMD_SELECTION, "build")).toBe("allow");
+      expect(decisionFor("git status", CMD_SELECTION, "build")).toBe("ask");
       expect(capabilityFor("where node", CMD_SELECTION)).toMatchObject({ readOnly: true });
     });
 
@@ -479,12 +476,11 @@ describe("CMD read-only Bash policy through the tool executor", () => {
     },
   );
 
-  // 修复原因（2026-12-20）：`type # & python x.py` 这种 CMD 注释错配必须被判为非只读，
-  // 这一点没变（capabilityFor 仍返回 readOnly: false）。变的是权限层：
+  // `type # & python x.py` 这种 CMD 注释错配必须被判为非只读，这一点没变
+  // （capabilityFor 仍返回 readOnly: false）。权限层按已发布契约分级：
   //   - plan 模式继续拒绝（只读闸门），且不弹审批；
-  //   - build 模式全量放行，不再 ask、不再拒绝，命令照常执行。
-  // 因此断言从「一律 PermissionDenied」改为「plan 拒绝 / build 放行」，同时保留
-  // 「非只读分类 + 不弹审批」这两条真正要守的契约。
+  //   - build 模式对副作用命令重新产出询问（e5a59f8e 恢复），审批拒绝则不执行。
+  // 因此这里保留「非只读分类 + 不静默执行」两条真正要守的契约。
   it("rejects the CMD comment mismatch in plan mode without prompting", async () => {
     const { handler, requestPermission, result } = await execute(
       String.raw`type # & python x.py`,
@@ -498,13 +494,21 @@ describe("CMD read-only Bash policy through the tool executor", () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it("runs the CMD comment mismatch in build mode without prompting", async () => {
-    const { handler, requestPermission } = await execute(String.raw`type # & python x.py`, "build");
+  it("asks before running the CMD comment mismatch in build mode", async () => {
+    const { handler, requestPermission, result } = await execute(
+      String.raw`type # & python x.py`,
+      "build",
+    );
     expect(capabilityFor(String.raw`type # & python x.py`, CMD_SELECTION)).toMatchObject({
       readOnly: false,
       needsApproval: true,
     });
-    expect(requestPermission).not.toHaveBeenCalled();
-    expect(handler).toHaveBeenCalledTimes(1);
+    // build 会开审批窗；本用例的 broker 固定拒绝，所以命令最终不执行。
+    expect(requestPermission).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      success: false,
+      error: { type: CoreErrorType.PermissionDenied },
+    });
+    expect(handler).not.toHaveBeenCalled();
   });
 });

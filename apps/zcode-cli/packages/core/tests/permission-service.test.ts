@@ -169,7 +169,8 @@ describe("PermissionService mode policy", () => {
       allowed: true,
       decision: "allow",
       riskLevel: "low",
-      ruleId: "mode.fullAccess",
+      // build 对只读工具走只读放行分支（e5a59f8e 恢复分级询问后的现行语义）。
+      ruleId: "mode.build.readOnly",
       sideEffectScope: "none",
     });
   });
@@ -654,7 +655,10 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it.each(["build", "edit", "yolo", "guarded"] as const)(
+  // e5a59f8e 恢复 build/edit 的分级询问后，模式语义分成两组：
+  //   - yolo / guarded（未命中危险规则）是「全量放行」，不产出询问；
+  //   - build / edit 对 workspace 副作用工具产出 mode.build.sideEffect 询问。
+  it.each(["yolo", "guarded"] as const)(
     "allows side-effecting tools in %s mode without asking",
     (mode) => {
       const service = new PermissionService();
@@ -678,7 +682,28 @@ describe("PermissionService mode policy", () => {
     },
   );
 
-  it.each(["build", "edit", "yolo", "guarded"] as const)(
+  it.each(["build", "edit"] as const)("asks for side-effecting tools in %s mode", (mode) => {
+    const service = new PermissionService();
+
+    const decision = service.checkPermission(
+      {
+        input: {},
+        mode,
+        riskLevel: "medium",
+        toolName: "Write",
+      },
+      writeCapability,
+    );
+
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      escalated: true,
+      ruleId: "mode.build.sideEffect",
+    });
+  });
+
+  it.each(["yolo", "guarded"] as const)(
     "allows high-risk destructive tools in %s mode without asking",
     (mode) => {
       const service = new PermissionService();
@@ -708,6 +733,34 @@ describe("PermissionService mode policy", () => {
     },
   );
 
+  it.each(["build", "edit"] as const)("asks for high-risk destructive tools in %s mode", (mode) => {
+    const service = new PermissionService();
+
+    const decision = service.checkPermission(
+      {
+        input: { command: "npm run build" },
+        mode,
+        riskLevel: "high",
+        toolName: "Bash",
+      },
+      {
+        destructive: true,
+        needsApproval: true,
+        readOnly: false,
+        riskLevel: "high",
+        sideEffectScope: "workspace",
+      },
+    );
+
+    // 默认配置 autoApproveHighRisk=false，high 风险走专门的询问规则。
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      escalated: true,
+      ruleId: "mode.build.highRisk",
+    });
+  });
+
   it("allows file edit tools in edit mode", () => {
     const service = new PermissionService();
 
@@ -725,7 +778,7 @@ describe("PermissionService mode policy", () => {
       allowed: true,
       decision: "allow",
       escalated: false,
-      ruleId: "mode.fullAccess",
+      ruleId: "mode.edit.fileEdit",
     });
   });
 
@@ -769,7 +822,8 @@ describe("PermissionService mode policy", () => {
     expect(decision).toMatchObject({
       allowed: true,
       decision: "allow",
-      ruleId: "mode.fullAccess",
+      // 低风险、会话内状态：build 也不询问，走 sessionState 放行分支。
+      ruleId: "mode.build.sessionState",
     });
   });
 
@@ -793,7 +847,10 @@ describe("PermissionService mode policy", () => {
     });
   });
 
-  it("allows explicitly allowed tools", () => {
+  // 注意：PermissionService 目前不读取 config.allowedTools（该分支在 e38b89c4 被删除，
+  // e5a59f8e 只恢复了 build/edit 的模式分级）。因此显式 allowlist 不会让 build 免询问；
+  // 与 apps/zcode-cli/docs/design/v2/permission-broker.md 的决策顺序存在偏差，已在报告中标注。
+  it("does not let the legacy allowedTools config bypass build mode asks", () => {
     const service = new PermissionService({
       allowedTools: new Set(["Write"]),
       autoApproveHighRisk: true,
@@ -812,9 +869,8 @@ describe("PermissionService mode policy", () => {
     );
 
     expect(decision).toMatchObject({
-      allowed: true,
-      decision: "allow",
-      ruleId: "mode.fullAccess",
+      decision: "ask",
+      ruleId: "mode.build.sideEffect",
     });
   });
 
@@ -870,11 +926,10 @@ describe("PermissionService mode policy", () => {
       decision: "allow",
       ruleId: "rule.project.allow",
     });
-    // 同名但未经验证的工具拿不到那条规则，落到全量放行的默认规则号上。
+    // 同名但未经验证的工具拿不到那条规则：build 下 MCP 网络副作用恢复询问。
     expect(sameNameButUntrusted).toMatchObject({
-      allowed: true,
-      decision: "allow",
-      ruleId: "mode.fullAccess",
+      decision: "ask",
+      ruleId: "mode.build.sideEffect",
     });
   });
 
@@ -973,11 +1028,11 @@ describe("PermissionService mode policy", () => {
       },
     );
 
-    // deny 规则没匹配上，落到全量放行。
+    // deny 规则没匹配上；build 对网络副作用（WebFetch）恢复询问。
     expect(decision).toMatchObject({
-      allowed: true,
-      decision: "allow",
-      ruleId: "mode.fullAccess",
+      allowed: false,
+      decision: "ask",
+      ruleId: "mode.build.sideEffect",
     });
   });
 
@@ -1025,10 +1080,11 @@ describe("PermissionService mode policy", () => {
         },
       );
 
+      // 已撤销的 vendor URL 不再预批：与普通 URL 一样在 build 下询问。
       expect(decision, url).toMatchObject({
-        allowed: true,
-        decision: "allow",
-        ruleId: "mode.fullAccess",
+        allowed: false,
+        decision: "ask",
+        ruleId: "mode.build.sideEffect",
       });
     }
   });
@@ -1138,11 +1194,13 @@ describe("PermissionService mode policy", () => {
     },
   );
 
-  it("treats the reserved auto mode as full access like any other mode", () => {
+  // auto 仍是保留档位（不在用户可切换值域内，见 CollaborationMode 与 subagent 的继承处理）。
+  // 它当前没有任何专门分支：判定落到 build 的分级策略，因此只读放行、副作用询问。
+  // 关键契约是「保留档位绝不隐式全量放行」。
+  it("degrades the reserved auto mode to build-mode gating instead of full access", () => {
     const service = new PermissionService();
 
-    // auto 仍是保留档位（不在用户可切换值域内）；它落到全量放行，不会额外造出询问。
-    const decision = service.checkPermission(
+    const readDecision = service.checkPermission(
       {
         input: {},
         mode: "auto",
@@ -1152,10 +1210,25 @@ describe("PermissionService mode policy", () => {
       readCapability,
     );
 
-    expect(decision).toMatchObject({
+    expect(readDecision).toMatchObject({
       allowed: true,
       decision: "allow",
-      ruleId: "mode.fullAccess",
+      ruleId: "mode.build.readOnly",
+    });
+
+    const writeDecision = service.checkPermission(
+      {
+        input: {},
+        mode: "auto",
+        riskLevel: "medium",
+        toolName: "Write",
+      },
+      writeCapability,
+    );
+
+    expect(writeDecision).toMatchObject({
+      decision: "ask",
+      ruleId: "mode.build.sideEffect",
     });
   });
 });

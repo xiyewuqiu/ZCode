@@ -112,7 +112,9 @@ describe("Bash command permission rule policy", () => {
       ruleId: "mode.fullAccess",
     });
     // uniq 带输出参数或未引用通配符时不能作为只读段省略，必须单独授权。
-    expect(check("sort a.txt | uniq -c && npm run test", rules)).toMatchObject({
+    // 规则匹配必须在 build 下验证：yolo 的放行短路排在项目 allow 之前，
+    // 在 yolo 背景里永远只能看到 mode.fullAccess，观察不到 rule.project.allow。
+    expect(check("sort a.txt | uniq -c && npm run test", rules, "build")).toMatchObject({
       decision: "allow",
       ruleId: "rule.project.allow",
     });
@@ -147,11 +149,11 @@ describe("Bash command permission rule policy", () => {
       allow: [{ ruleContent: "npm run test:*", toolName: "Bash" }],
       version: 1,
     };
-    // 修复原因（2026-12-20）：项目 allow 规则只覆盖部分调用时，不再产出 ask。
-    // 全权授权版本落到 mode.fullAccess；上面 ruleContents 已锁住「rm -rf 仍需独立授权」的分类。
-    expect(check(command, partialRules)).toMatchObject({
-      decision: "allow",
-      ruleId: "mode.fullAccess",
+    // 项目 allow 只覆盖部分调用时，整条命令不算被授权。yolo 的短路会掩盖这一点，
+    // 因此在 build 下验证：规则不命中就回到分级询问（不再静默放行）。
+    expect(check(command, partialRules, "build")).toMatchObject({
+      decision: "ask",
+      ruleId: "mode.build.highRisk",
     });
 
     const fullRules: PermissionRuleset = {
@@ -161,8 +163,8 @@ describe("Bash command permission rule policy", () => {
       ],
       version: 1,
     };
-    // 两条调用都被规则覆盖时仍由项目规则命中，ruleId 保持不变。
-    expect(check(command, fullRules)).toMatchObject({
+    // 两条调用都被规则覆盖时命中项目 allow；同样用 build 观察规则匹配结果。
+    expect(check(command, fullRules, "build")).toMatchObject({
       decision: "allow",
       ruleId: "rule.project.allow",
     });
@@ -251,16 +253,16 @@ describe("Bash command permission rule policy", () => {
       ],
       version: 1,
     };
-    // 命中了精确授权的那条命令走项目 allow。
-    expect(check("pnpm run lint > lint.txt", rules)).toMatchObject({
+    // 命中了精确授权的那条命令走项目 allow（build 下规则先于分级询问判定）。
+    expect(check("pnpm run lint > lint.txt", rules, "build")).toMatchObject({
       decision: "allow",
       ruleId: "rule.project.allow",
     });
-    // 修复原因（2026-12-20）：不安全命令不能被 `pnpm run:*` 前缀覆盖，旧语义在这里产出 ask；
-    // 全权授权版本落到 mode.fullAccess。ruleId 反过来证明它确实没被前缀规则匹配上。
-    expect(check("pnpm run lint > other.txt", rules)).toMatchObject({
-      decision: "allow",
-      ruleId: "mode.fullAccess",
+    // 不安全命令不能被 `pnpm run:*` 前缀覆盖：build 下没有 allow 规则命中就回到询问，
+    // 反过来说明它确实没被前缀规则匹配上（yolo 短路会把这个差异抹平）。
+    expect(check("pnpm run lint > other.txt", rules, "build")).toMatchObject({
+      decision: "ask",
+      ruleId: "mode.build.highRisk",
     });
   });
 });
@@ -272,19 +274,17 @@ function ruleContents(command: string): Array<string | undefined> {
   );
 }
 
-function check(command: string, ruleset: PermissionRuleset) {
+function check(command: string, ruleset: PermissionRuleset, mode: "build" | "yolo" = "yolo") {
   const service = new PermissionService();
   return service.checkPermission(
     {
       input: { command },
       // 本文件测的是 **Bash rule policy**（规则怎么生成、怎么匹配），不是模式语义。
-      // 修复原因（2026-12-22）：e38b89c4 删掉 checkBuildMode 后，build 与 yolo 不可区分，
-      // 这里写 "build" 也能拿到 mode.fullAccess；恢复 build 的分级询问后（见
-      // permission/service.ts 的 checkBuildMode），build 下有副作用的命令会变成
-      // mode.build.sideEffect 询问，本文件 20 处「期望 allow」的断言会全部失真。
-      // 改用 yolo：它才是「规则匹配通过就放行」的等价背景，也与下面断言里的
-      // ruleId "mode.fullAccess" 保持同一语义来源。
-      mode: "yolo",
+      // 默认背景用 yolo：它才是「规则没问题就放行」的等价环境，与下方断言里的
+      // ruleId "mode.fullAccess" 同源。yolo 的放行短路排在项目 allow 之前，
+      // 所以凡是需要观察 rule.project.allow / 规则未覆盖时回到询问的用例，
+      // 显式传 "build" 作为背景（build 会先判项目规则，再对未授权命令分级询问）。
+      mode,
       riskLevel: bashToolEntry.metadata.riskLevel,
       toolName: "Bash",
     },

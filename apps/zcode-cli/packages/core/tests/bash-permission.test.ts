@@ -52,13 +52,13 @@ describe("bash runtime permission capability", () => {
             { input, mode, riskLevel: capability.riskLevel, toolName: "Bash" },
             capability,
           );
-          // 修复原因（2026-12-20）：e38b89c4 之后 build/edit 未命中 deny 即全量放行
-          // （mode.fullAccess），不再产出 ask；plan 闸门仍按只读拒绝这些异构 shell 命令。
-          // 断言保留 ruleId，避免退化成只比对 decision 字面量而丢掉判定来源。
+          // build/edit 对非只读命令按已发布契约分级询问（e5a59f8e 恢复）；异构 shell 的
+          // 命令不能证明只读，Bash 属 high 风险，默认配置下命中 mode.build.highRisk。
+          // plan 闸门仍直接拒绝这些命令。断言保留 ruleId，避免退化成只比对 decision 字面量。
           expect(decision).toMatchObject(
             mode === "plan"
               ? { decision: "deny", ruleId: "mode.plan.nonReadOnly" }
-              : { decision: "allow", ruleId: "mode.fullAccess" },
+              : { decision: "ask", ruleId: "mode.build.highRisk" },
           );
         }
         expect(
@@ -90,11 +90,41 @@ describe("bash runtime permission capability", () => {
     ).toMatchObject({ readOnly: true, needsApproval: false });
   });
 
-  // 修复原因（2026-12-20）：e38b89c4 之后 build/edit 全量放行，这条 CMD 注释错配命令
-  // 在 build/edit 下不再产生拒绝（而是直接执行）。原来的 it.each 把三个模式混在一个用例里，
-  // 断言「build/edit 也 PermissionDenied」必然失败，且 CI 标题已变成三条独立用例。
-  // 这里按模式语义拆开：plan 仍是「拦下且不问」，build/edit 验证「真的下到执行层」，
-  // 安全分类本身由上面 resolveRuntimePermissionCapability 的 readOnly:false 断言守住。
+  // build/edit 对 CMD 注释错配命令（capabilityFor 判非只读）恢复分级询问（e5a59f8e）：
+  // 审批通过后才下到执行层。旧用例「全量放行不弹审批」依赖的语义已被撤回。
+  it.each(["build", "edit"] as const)(
+    "asks before reaching the execution layer for the CMD comment mismatch in %s",
+    async (mode) => {
+      const registry = createToolRegistry();
+      registry.register(bashToolEntry);
+      // 用哨兵错误证明命令确实下到了执行层；preserveReasonFormatting 豁免不适用于此，
+      // 因此这里只断言「被调用」，不依赖错误文本。
+      const run = vi.fn<ExecutionPort["run"]>(async () => {
+        throw new Error("reached-execution-layer");
+      });
+      const requestPermission = vi.fn(async () => ({ decision: "allow" as const }));
+      const executor = createToolExecutor({
+        registry,
+        permissionService: new PermissionService(),
+        permissionBroker: { requestPermission },
+        executionPort: { run },
+        mode,
+        emitEvent: async () => {},
+        bashShellSelection: { dialect: "cmd", source: "user-config", display: { name: "CMD" } },
+        workingDirectory: process.cwd(),
+        sessionId: createSessionId(`cmd-${mode}`),
+      });
+      await executor.execute({
+        id: createToolCallId(`cmd-${mode}`),
+        name: "Bash",
+        input: { intent: "test call", command: String.raw`type # & python G:\temp\hello.py` },
+      });
+      // 先询问，用户批准后才执行。
+      expect(requestPermission, mode).toHaveBeenCalledTimes(1);
+      expect(run, mode).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it("never executes the CMD comment mismatch when denied in plan", async () => {
     const registry = createToolRegistry();
     registry.register(bashToolEntry);
@@ -126,39 +156,6 @@ describe("bash runtime permission capability", () => {
     expect(requestPermission).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
   });
-
-  it.each(["build", "edit"] as const)(
-    "reaches the execution layer for the CMD comment mismatch under full access in %s",
-    async (mode) => {
-      const registry = createToolRegistry();
-      registry.register(bashToolEntry);
-      // 用哨兵错误证明命令确实下到了执行层；preserveReasonFormatting 豁免不适用于此，
-      // 因此这里只断言「被调用」，不依赖错误文本。
-      const run = vi.fn<ExecutionPort["run"]>(async () => {
-        throw new Error("reached-execution-layer");
-      });
-      const requestPermission = vi.fn(async () => ({ decision: "allow" as const }));
-      const executor = createToolExecutor({
-        registry,
-        permissionService: new PermissionService(),
-        permissionBroker: { requestPermission },
-        executionPort: { run },
-        mode,
-        emitEvent: async () => {},
-        bashShellSelection: { dialect: "cmd", source: "user-config", display: { name: "CMD" } },
-        workingDirectory: process.cwd(),
-        sessionId: createSessionId(`cmd-${mode}`),
-      });
-      await executor.execute({
-        id: createToolCallId(`cmd-${mode}`),
-        name: "Bash",
-        input: { intent: "test call", command: String.raw`type # & python G:\temp\hello.py` },
-      });
-      expect(run, mode).toHaveBeenCalledTimes(1);
-      // 全量放行不产生审批请求。
-      expect(requestPermission, mode).not.toHaveBeenCalled();
-    },
-  );
 
   it("keeps display classification separate from read-only and concurrency helpers", () => {
     expect(isBashInputReadOnly({ command: "ls" })).toBe(true);
@@ -252,7 +249,8 @@ describe("bash runtime permission capability", () => {
         withRuntimeCapability({ command }),
       );
       expect(decision.decision, command).toBe("allow");
-      expect(decision.ruleId, command).toBe("mode.fullAccess");
+      // 只读命令在 build 下走只读放行分支，不再借用全量放行的 ruleId。
+      expect(decision.ruleId, command).toBe("mode.build.readOnly");
     }
   });
 
@@ -413,14 +411,14 @@ describe("bash runtime permission capability", () => {
       ).toMatchObject({ allowed: false, decision: "deny", ruleId: "mode.plan.nonReadOnly" });
     }
 
-    // 修复原因（2026-12-20）：build 模式已全量放行，非只读输入不再弹 ask。
-    // 该输入的安全契约由上面的 plan 断言与 capability 分类共同守住。
+    // build 对非只读命令恢复分级询问（e5a59f8e）。Bash 是 high 风险，默认配置下走
+    // mode.build.highRisk；安全契约仍由 plan 拒绝 + capability 分类共同守住。
     expect(
       service.checkPermission(
         { input, mode: "build", riskLevel: bashToolEntry.metadata.riskLevel, toolName: "Bash" },
         capability,
       ),
-    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
+    ).toMatchObject({ decision: "ask", ruleId: "mode.build.highRisk" });
   });
 
   it("keeps sed authorizations subject to Plan while preserving normal execution permissions", () => {
@@ -886,13 +884,9 @@ describe("bash runtime permission capability", () => {
     }
   });
 
-  // 修复原因（2026-12-20）：全量放行后 build 不再为「不安全形态」产出 ask，原标题
-  // 「still asks for unsafe forms」与代码不符（下面那段断言本来就是 allow）。
-  // 现在把标题改成真实契约：只读新名单与不安全形态在 build 下都走 mode.fullAccess，
-  // 区别由能力分类（readOnly）与 plan 闸门体现，不在 build 的 decision 上。
-  it("routes both allowlisted read-only and unsafe forms to mode.fullAccess in build mode", () => {
-    // 修复原因（2026-12-20）：全量放行后 build 不再区分「只读名单」与「不安全形态」的 decision——
-    // 两者都走 mode.fullAccess。区别落在 readOnly 能力分类与 plan 闸门上（见下方 deny 路径）。
+  // build 对只读名单继续放行，对不安全形态重新分级询问（e5a59f8e 恢复）：
+  // 区别同时体现在 decision（allow vs ask）与 ruleId 上。
+  it("allows allowlisted read-only forms and asks for unsafe forms in build mode", () => {
     const service = new PermissionService();
     const decide = (command: string) =>
       service.checkPermission(
@@ -918,7 +912,7 @@ describe("bash runtime permission capability", () => {
     ]) {
       const decision = decide(command);
       expect(decision.decision, command).toBe("allow");
-      expect(decision.ruleId, command).toBe("mode.fullAccess");
+      expect(decision.ruleId, command).toBe("mode.build.readOnly");
     }
 
     for (const command of [
@@ -933,7 +927,11 @@ describe("bash runtime permission capability", () => {
       "unzip -l -- -l a.zip",
       "unzip -:-l a.zip",
     ]) {
-      expect(decide(command).decision, command).toBe("allow");
+      // 非只读形态：Bash 为 high 风险，build 默认配置下按 highRisk 询问。
+      expect(decide(command), command).toMatchObject({
+        decision: "ask",
+        ruleId: "mode.build.highRisk",
+      });
     }
   });
 
@@ -1013,98 +1011,49 @@ describe("bash runtime permission capability", () => {
     }
   });
 
-  it("allows read-only Bash commands through the real permission policy", () => {
+  it("applies build-mode gating to the real Bash capability", () => {
     const service = new PermissionService();
 
-    const lsDecision = service.checkPermission(
-      {
-        input: { command: "ls" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "ls" }),
-    );
-    expect(lsDecision.decision).toBe("allow");
-    expect(lsDecision.ruleId).toBe("mode.fullAccess");
+    // 只读命令：build 走只读放行分支。
+    for (const command of ["ls", "tree -L 2"]) {
+      const decision = service.checkPermission(
+        {
+          input: { command },
+          mode: "build",
+          riskLevel: bashToolEntry.metadata.riskLevel,
+          toolName: "Bash",
+        },
+        withRuntimeCapability({ command }),
+      );
+      expect(decision, command).toMatchObject({
+        decision: "allow",
+        ruleId: "mode.build.readOnly",
+      });
+    }
 
-    const redirectDecision = service.checkPermission(
-      {
-        input: { command: "ls > out.txt" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "ls > out.txt" }),
-    );
-    expect(redirectDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
-
-    const sedDecision = service.checkPermission(
-      {
-        input: { command: "sed -i 's/a/b/' file.txt" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "sed -i 's/a/b/' file.txt" }),
-    );
-    expect(sedDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
-
-    const findExecDecision = service.checkPermission(
-      {
-        input: { command: "find . -exec rm {} \\;" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "find . -exec rm {} \\;" }),
-    );
-    expect(findExecDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
-
-    const treeOutputDecision = service.checkPermission(
-      {
-        input: { command: "tree -o out.txt" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "tree -o out.txt" }),
-    );
-    expect(treeOutputDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
-
-    const treeSafeFlagDecision = service.checkPermission(
-      {
-        input: { command: "tree -L 2" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "tree -L 2" }),
-    );
-    expect(treeSafeFlagDecision.decision).toBe("allow");
-    expect(treeSafeFlagDecision.ruleId).toBe("mode.fullAccess");
-
-    const multilineDecision = service.checkPermission(
-      {
-        input: { command: "ls\nrm file.txt" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "ls\nrm file.txt" }),
-    );
-    expect(multilineDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
-
-    const commandSubstitutionDecision = service.checkPermission(
-      {
-        input: { command: "ls $(touch out.txt)" },
-        mode: "build",
-        riskLevel: bashToolEntry.metadata.riskLevel,
-        toolName: "Bash",
-      },
-      withRuntimeCapability({ command: "ls $(touch out.txt)" }),
-    );
-    expect(commandSubstitutionDecision).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
+    // 非只读形态：build 重新分级询问（Bash 为 high 风险，默认配置命中 mode.build.highRisk）。
+    for (const command of [
+      "ls > out.txt",
+      "sed -i 's/a/b/' file.txt",
+      "find . -exec rm {} \\;",
+      "tree -o out.txt",
+      "ls\nrm file.txt",
+      "ls $(touch out.txt)",
+    ]) {
+      const decision = service.checkPermission(
+        {
+          input: { command },
+          mode: "build",
+          riskLevel: bashToolEntry.metadata.riskLevel,
+          toolName: "Bash",
+        },
+        withRuntimeCapability({ command }),
+      );
+      expect(decision, command).toMatchObject({
+        decision: "ask",
+        ruleId: "mode.build.highRisk",
+      });
+    }
   });
 
   it("prepares a conservative matcher when Bash security parsing is unavailable", () => {
@@ -1182,7 +1131,7 @@ describe("bash runtime permission capability", () => {
       expect(isBashInputConcurrencySafe({ command }), command).toBe(true);
       expect(check(command, "build"), command).toMatchObject({
         decision: "allow",
-        ruleId: "mode.fullAccess",
+        ruleId: "mode.build.readOnly",
       });
       expect(check(command, "plan"), command).toMatchObject({
         decision: "allow",
@@ -1253,7 +1202,11 @@ describe("bash runtime permission capability", () => {
     for (const command of unsafeCommands) {
       expect(isBashInputReadOnly({ command }), command).toBe(false);
       expect(isBashInputConcurrencySafe({ command }), command).toBe(false);
-      expect(check(command, "build").decision, command).toBe("allow");
+      // 写输出形态在 build 下恢复分级询问；plan 仍由只读闸门直接拒绝。
+      expect(check(command, "build"), command).toMatchObject({
+        decision: "ask",
+        ruleId: "mode.build.highRisk",
+      });
       expect(check(command, "plan"), command).toMatchObject({
         decision: "deny",
         ruleId: "mode.plan.nonReadOnly",
@@ -1287,10 +1240,9 @@ describe("bash runtime permission capability", () => {
     expect(hasBestEffortWritePattern("uniq *.txt")).toBe(true);
   });
 
-  // 修复原因（2026-12-20）：uniq 的写输出形态必须被判为非只读（已有 hasBestEffortWritePattern
-  // 与 isBashInputReadOnly 断言守住）；权限层面 plan 继续拒绝，build 已全量放行，
-  // 故不再对两种模式统一期望 PermissionDenied。
-  it("blocks uniq output-file writes in plan and lets build run them", async () => {
+  // uniq 的写输出形态必须被判为非只读（由 hasBestEffortWritePattern 与 isBashInputReadOnly 守住）。
+  // 权限层面 plan 直接拒绝且不弹窗；build 恢复向用户询问（e5a59f8e），批准前不得执行。
+  it("blocks uniq output-file writes in plan and asks in build", async () => {
     const command = "uniq src.txt dst.txt";
     for (const mode of ["plan", "build"] as const) {
       const registry = createToolRegistry();
@@ -1338,15 +1290,17 @@ describe("bash runtime permission capability", () => {
           false,
         );
       } else {
-        // build 全量放行：不弹审批、不产生 PermissionRequested/Resolved，命令直接下到执行层。
-        expect(requestPermission).not.toHaveBeenCalled();
+        // build 恢复分级询问：先产生 PermissionRequested，用户批准前命令不得执行。
+        // 本用例的 broker 固定拒绝，因此最终以 PermissionDenied 收场且执行层未被调用。
+        expect(requestPermission, mode).toHaveBeenCalledTimes(1);
         expect(events.some((event) => event.type === SessionEventType.PermissionRequested)).toBe(
-          false,
+          true,
         );
-        expect(events.some((event) => event.type === SessionEventType.PermissionDenied)).toBe(
-          false,
-        );
-        expect(run, mode).toHaveBeenCalledTimes(1);
+        expect(run, mode).not.toHaveBeenCalled();
+        expect(result, mode).toMatchObject({
+          success: false,
+          error: { type: CoreErrorType.PermissionDenied },
+        });
       }
     }
   });
@@ -1430,9 +1384,8 @@ describe("bash runtime permission capability", () => {
           return { requestPermission, result };
         };
 
-        // 修复原因（2026-12-20）：plan 模式仍按只读闸门拒绝这些写形态且不弹审批——
-        // 这是本用例真正要守住的安全契约。build 模式已全量放行会真的执行，
-        // 因此不再断言 PermissionDenied，安全面由下面的「plan 不写盘」断言覆盖。
+        // plan 模式按只读闸门直接拒绝这些写形态且不弹审批——这是本用例真正要守住的安全契约。
+        // build 模式恢复分级询问（e5a59f8e），broker 拒绝后同样不得写盘。
         for (const command of [
           "uniq src.txt dst.txt",
           "uniq -c src.txt dst.txt",
@@ -1452,10 +1405,14 @@ describe("bash runtime permission capability", () => {
         expect((await readdir(testRoot)).sort()).toEqual(["second.txt", "src.txt"]);
         expect(await readFile(join(testRoot, "second.txt"), "utf8")).toBe("keep-me\n");
 
-        // build 全量放行：同一条写形态会真的下到执行层，且不再产生审批请求。
+        // build 恢复分级询问：broker 拒绝后同一条写形态不得下到执行层，也不得写盘。
         const buildRun = await runWithMode("build", "uniq src.txt dst.txt");
-        expect(buildRun.requestPermission, "build:uniq").not.toHaveBeenCalled();
-        expect(buildRun.result.success, "build:uniq").toBe(true);
+        expect(buildRun.requestPermission, "build:uniq").toHaveBeenCalledTimes(1);
+        expect(buildRun.result, "build:uniq").toMatchObject({
+          success: false,
+          error: { type: CoreErrorType.PermissionDenied },
+        });
+        expect((await readdir(testRoot)).sort()).toEqual(["second.txt", "src.txt"]);
 
         // 纯读形态在 Plan 与 Build 下直接执行成功并返回去重输出。
         for (const [mode, command] of [
@@ -1471,10 +1428,7 @@ describe("bash runtime permission capability", () => {
         }
 
         // 输入重定向加单位置参数（uniq < src.txt nonexistent.txt）不会写入目标文件。
-        // 修复原因（2026-12-20）：上面的 build 用例「uniq src.txt dst.txt」在全量放行下
-        // 真的创建了 dst.txt，所以这里不能再拿「plan 阶段后的固定文件清单」做快照比较——
-        // 那是把前面 build 的写入当成本次用例的副作用。改为在 redirect 执行前取快照，
-        // 断言的就是本用例真正要守的契约：这条读形态不新增/覆写任何文件。
+        // 这是只读形态，build 下直接执行（不产生审批）；仍按「执行前后文件清单不变」验证。
         const beforeRedirect = (await readdir(testRoot)).sort();
         const redirectReadRun = await runWithMode("build", "uniq < src.txt nonexistent.txt");
         expect(redirectReadRun.requestPermission).not.toHaveBeenCalled();

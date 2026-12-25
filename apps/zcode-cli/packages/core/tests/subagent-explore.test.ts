@@ -1745,6 +1745,9 @@ describe("Explore subagent", () => {
         mode: "build",
         workingDirectory: "/workspace/project",
         subagents: {
+          // 本用例在 executeTurn 返回后立即断言子会话的工具调用，必须前台执行；
+          // 与文件里其余「按前台 Agent 写成」的用例保持一致（07-subagent.md「ZCode 当前实现」）。
+          alwaysBackground: false,
           profiles: [
             {
               name: "Explore",
@@ -1764,6 +1767,11 @@ describe("Explore subagent", () => {
         eventStore,
         mcpPort,
         permissionService: parentPermissionService,
+        // e5a59f8e 恢复 build 的分级询问后，MCP 工具（network 副作用）在 build 下会先问权限层；
+        // 本用例要验证的是「自定义 Explore 用父会话权限、工具真的被调到」，所以注入自动批准的
+        // broker。注意：PermissionService 目前不读取 config.allowedTools（删除后未恢复），
+        // 上面那行 allowedTools 配置不会免掉这次询问——已在报告中标注为未修复的生产缺口。
+        permissionBroker: { requestPermission: async () => ({ decision: "allow" as const }) },
         modelFactory: createTestModelFactory({
           async generateText(request: any) {
             const toolNames = (request.tools ?? []).map((tool: any) => tool.name);
@@ -1807,7 +1815,8 @@ describe("Explore subagent", () => {
                   {
                     id: "call_custom_explore_mcp",
                     name: mcpToolName,
-                    input: {},
+                    // Wave 0.1：非只读 MCP 工具要求 intent，缺失会在 executor 入口被拒。
+                    input: { intent: "look up the indexed item" },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },

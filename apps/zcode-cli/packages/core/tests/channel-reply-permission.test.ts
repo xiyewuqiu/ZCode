@@ -12,10 +12,9 @@ const context = {
   mode: "build" as const,
 };
 describe("channel reply permission", () => {
-  // 修复原因（2026-12-20）：断言补上 ruleId。全量放行下「allow」本身不再区分分支，
-  // 只有 tool.channelReply.preapproved 能证明这次放行走的是「原会话已授权」的预批，
-  // 而不是兜底的 mode.fullAccess。
-  it.each(["build", "edit", "plan", "yolo"] as const)("does not ask again in %s", (mode) => {
+  // 断言必须带 ruleId：只有 tool.channelReply.preapproved 能证明这次放行走的是
+  // 「原会话已授权」的预批，而不是模式兜底。
+  it.each(["build", "edit", "plan"] as const)("does not ask again in %s", (mode) => {
     expect(new PermissionService().checkPermission({ ...context, mode }, capability)).toMatchObject(
       {
         decision: "allow",
@@ -24,17 +23,27 @@ describe("channel reply permission", () => {
       },
     );
   });
-  // 修复原因（2026-12-20）：全权授权版本里没有「不放行」这个结论，原断言（ask）不再成立。
-  // 但预批的范围仍然可断言：别的网络工具、以及没声明 permission 的同名能力都拿不到
-  // tool.channelReply.preapproved，只会落到兜底的 mode.fullAccess。
+  // yolo 的放行短路排在预批之前（e5a59f8e 恢复），结果同样是「不问」，
+  // 但规则来源是全量放行；这里单独钉住，避免把两种放行混为一谈。
+  it("does not ask again in yolo, via the full-access short circuit", () => {
+    expect(
+      new PermissionService().checkPermission({ ...context, mode: "yolo" }, capability),
+    ).toMatchObject({
+      decision: "allow",
+      ruleId: "mode.fullAccess",
+      sideEffectScope: "network",
+    });
+  });
+  // 预批的范围仍然可断言：别的网络工具、以及没声明 permission 的同名能力都拿不到
+  // tool.channelReply.preapproved。e5a59f8e 之后 build 对这些副作用工具恢复询问。
   it("does not extend the preapproval to other network tools or an undeclared capability", () => {
     const service = new PermissionService();
     expect(
       service.checkPermission({ ...context, toolName: "OtherSender" }, capability),
-    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
-    expect(
-      service.checkPermission(context, { ...capability, permission: undefined }),
-    ).toMatchObject({ decision: "allow", ruleId: "mode.fullAccess" });
+    ).toMatchObject({ decision: "ask", ruleId: "mode.build.sideEffect" });
+    expect(service.checkPermission(context, { ...capability, permission: undefined })).toMatchObject(
+      { decision: "ask", ruleId: "mode.build.sideEffect" },
+    );
   });
   it("still yields to a project deny rule", () => {
     expect(

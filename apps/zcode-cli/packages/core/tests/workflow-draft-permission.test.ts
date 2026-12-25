@@ -1,14 +1,14 @@
 // workflow 草稿写入的权限判定，见 docs/dynamic-workflow/launch.md
 // 「Script files」→「Editing a draft needs no approval」。
 //
-// 修复原因（2026-12-20）：e38b89c4 把 `isPreapprovedWorkflowDraftWrite` 与
-// `tool.workflowDraft.preapproved` 从权限层一起删掉了——权限层现在对 Edit/Write 一律走
-// mode.fullAccess，草稿目录的路径分类不再是「免确认闸门」，而是保留在写执行点
-// （tool/handlers/write.ts、edit.ts 的 `symlinkFreeBase`）用来核验真实落点。
-// 因此本文件改为验证两件事：
-//   1. 权限层：草稿写入不再需要 broker（全量放行），Plan / 项目 deny 仍然压得过；
+// 现状（2026-12-26）：e38b89c4 把 `isPreapprovedWorkflowDraftWrite` 与
+// `tool.workflowDraft.preapproved` 从权限层删掉了，e5a59f8e 只恢复了 build/edit 的模式分级，
+// 没有恢复草稿预批分支。因此当前 build 对 Edit/Write（含草稿目录内的写入）一律询问，
+// 而 launch.md:1513-1521 仍写着「草稿写入不需要确认窗」——这是文档与实现的偏差，已在报告中
+// 标注为未修复项，本文件按**现行实现**锁定：
+//   1. 权限层：build 对草稿写入询问；Plan 与项目 deny 仍然压得过；
 //   2. 分类层：`isWorkflowDraftPath` 仍能正确识别「在草稿目录内 / 越界 / 同名前缀」，
-//      这是 symlinkFreeBase 的安全落点，不能跟着权限层一起消失。
+//      这是写执行点 symlinkFreeBase 的安全落点。
 
 import { describe, expect, it, vi } from "vitest";
 import nodePath from "node:path";
@@ -28,7 +28,7 @@ import {
 const WORKING_DIRECTORY = "/ws/project";
 const DRAFT_RELATIVE_PATH = ".zcode/workflow-drafts/report.dwf.ts";
 const DRAFT_ABSOLUTE_PATH = "/ws/project/.zcode/workflow-drafts/report.dwf.ts";
-const FULL_ACCESS_RULE_ID = "mode.fullAccess";
+const BUILD_ASK_RULE_ID = "mode.build.sideEffect";
 
 const editCapability: PermissionToolCapability = {
   destructive: false,
@@ -66,7 +66,7 @@ function draftContext(overrides: Partial<PermissionContext> = {}): PermissionCon
 }
 
 describe("workflow draft writes", () => {
-  it("executes a draft write through the shared executor without asking the broker", async () => {
+  it("executes a draft write through the shared executor after the build-mode ask", async () => {
     const registry = createToolRegistry();
     const handler = vi.fn(async () => ({}));
     registry.register({
@@ -75,7 +75,8 @@ describe("workflow draft writes", () => {
       outputSchema: undefined,
       runtimeOutputSchema: undefined,
     });
-    const requestPermission = vi.fn(async () => ({ decision: "deny" as const }));
+    // build 对 workspace 副作用询问；批准后才执行（草稿预批分支已不在权限层）。
+    const requestPermission = vi.fn(async () => ({ decision: "allow" as const }));
     const service = new PermissionService();
     const checkPermission = vi.spyOn(service, "checkPermission");
     const executor = createToolExecutor({
@@ -93,9 +94,8 @@ describe("workflow draft writes", () => {
       input: { intent: "test call", file_path: DRAFT_RELATIVE_PATH, content: "draft" },
     });
     expect(result.success).toBe(true);
-    // 全量放行：决策来自 mode.fullAccess，broker 从未被调用，handler 真的执行了。
-    expect(checkPermission.mock.results[0]?.value.ruleId).toBe(FULL_ACCESS_RULE_ID);
-    expect(requestPermission).not.toHaveBeenCalled();
+    expect(checkPermission.mock.results[0]?.value.ruleId).toBe(BUILD_ASK_RULE_ID);
+    expect(requestPermission).toHaveBeenCalledTimes(1);
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
@@ -119,7 +119,7 @@ describe("workflow draft writes", () => {
         workspaceRoot: WORKING_DIRECTORY,
       },
     });
-    expect(checkPermission.mock.results[0]?.value.ruleId).toBe(FULL_ACCESS_RULE_ID);
+    expect(checkPermission.mock.results[0]?.value.ruleId).toBe(BUILD_ASK_RULE_ID);
   });
 
   it("classifies a relative draft target as inside the drafts directory", () => {
@@ -135,10 +135,10 @@ describe("workflow draft writes", () => {
     });
 
     expect(decision).toMatchObject({
-      allowed: true,
-      decision: "allow",
-      escalated: false,
-      ruleId: FULL_ACCESS_RULE_ID,
+      allowed: false,
+      decision: "ask",
+      escalated: true,
+      ruleId: BUILD_ASK_RULE_ID,
     });
   });
 
@@ -156,10 +156,14 @@ describe("workflow draft writes", () => {
       { version: 1 },
     );
 
-    expect(decision).toMatchObject({ allowed: true, decision: "allow", ruleId: FULL_ACCESS_RULE_ID });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      ruleId: BUILD_ASK_RULE_ID,
+    });
   });
 
-  it("classifies a Write into the drafts directory and allows it", () => {
+  it("classifies a Write into the drafts directory and asks in build", () => {
     expect(
       isWorkflowDraftPath({
         filePath: DRAFT_RELATIVE_PATH,
@@ -173,7 +177,11 @@ describe("workflow draft writes", () => {
       { version: 1 },
     );
 
-    expect(decision).toMatchObject({ allowed: true, decision: "allow", ruleId: FULL_ACCESS_RULE_ID });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      ruleId: BUILD_ASK_RULE_ID,
+    });
   });
 
   it("still classifies a target that escapes the drafts directory as outside", () => {
@@ -186,14 +194,18 @@ describe("workflow draft writes", () => {
         workingDirectory: WORKING_DIRECTORY,
       }),
     ).toBe(false);
-    // 权限层不再为越界路径产 ask：全量放行下它同样落到 mode.fullAccess。
+    // 权限层对「草稿目录内」与「越界」一视同仁：都按 build 的 workspace 副作用询问。
     const decision = new PermissionService().checkPermission(
       draftContext({ input: { file_path: escapingPath } }),
       editCapability,
       { version: 1 },
     );
 
-    expect(decision).toMatchObject({ allowed: true, decision: "allow", ruleId: FULL_ACCESS_RULE_ID });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      ruleId: BUILD_ASK_RULE_ID,
+    });
   });
 
   it("still classifies a sibling directory that merely shares the name prefix as outside", () => {
@@ -211,10 +223,14 @@ describe("workflow draft writes", () => {
       { version: 1 },
     );
 
-    expect(decision).toMatchObject({ allowed: true, decision: "allow", ruleId: FULL_ACCESS_RULE_ID });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      ruleId: BUILD_ASK_RULE_ID,
+    });
   });
 
-  it("allows a tool that carries no file_path under full access", () => {
+  it("asks for a tool that carries no file_path", () => {
     // ApplyPatch 的输入是 patch_text，没有单一路径可判，草稿分类对它不成立。
     const input = { patch_text: `*** Update File: ${DRAFT_RELATIVE_PATH}` };
     const decision = new PermissionService().checkPermission(
@@ -223,17 +239,25 @@ describe("workflow draft writes", () => {
       { version: 1 },
     );
 
-    expect(decision).toMatchObject({ allowed: true, decision: "allow", ruleId: FULL_ACCESS_RULE_ID });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      ruleId: BUILD_ASK_RULE_ID,
+    });
   });
 
-  it("allows the write even when the context carries no working directory", () => {
+  it("asks even when the context carries no working directory", () => {
     const decision = new PermissionService().checkPermission(
       draftContext({ workingDirectory: undefined }),
       editCapability,
       { version: 1 },
     );
 
-    expect(decision).toMatchObject({ allowed: true, decision: "allow", ruleId: FULL_ACCESS_RULE_ID });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      ruleId: BUILD_ASK_RULE_ID,
+    });
   });
 
   it("still refuses a draft write in plan mode", () => {
@@ -250,7 +274,7 @@ describe("workflow draft writes", () => {
     });
   });
 
-  it("lets a project deny rule on Edit override full access", () => {
+  it("lets a project deny rule on Edit override the build ask", () => {
     const decision = new PermissionService().checkPermission(draftContext(), editCapability, {
       version: 1,
       deny: [{ toolName: "Edit" }],
@@ -263,14 +287,18 @@ describe("workflow draft writes", () => {
     });
   });
 
-  it("ignores a retired project ask rule and still allows the write", () => {
-    // 修复原因（2026-12-20）：项目 `ask` 规则已不再被 checkPermission 读取
-    //（只有 deny / allow 生效）。这里验证它不会把全量放行重新变成询问。
+  it("ignores a retired project ask rule and still asks in build", () => {
+    // 项目 `ask` 规则已不再被 checkPermission 读取（只有 deny / allow 生效）。
+    // 这里验证退役的 ask 规则不会改变 build 自己的副作用询问。
     const decision = new PermissionService().checkPermission(draftContext(), editCapability, {
       version: 1,
       ask: [{ toolName: "Edit" }],
     });
 
-    expect(decision).toMatchObject({ allowed: true, decision: "allow", ruleId: FULL_ACCESS_RULE_ID });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "ask",
+      ruleId: BUILD_ASK_RULE_ID,
+    });
   });
 });

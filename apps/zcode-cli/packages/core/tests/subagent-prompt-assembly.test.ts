@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { join } from "node:path";
 import { createTestModelSelection } from "./test-model-selection.js";
 import {
   createModelId,
@@ -551,7 +552,9 @@ describe("subagent provider-visible prompt assembly", () => {
         workspaceRoot: "/repo",
       });
       const fileSystemPort = new MemoryFileSystem({
-        [`${memoryRoot}/MEMORY.md`]: "- [Review style](review-style.md) — keep reviews concise",
+        // 用 path.join 构造键：runtime 侧同样是 join(rootDir, "MEMORY.md")；
+        // 手写 `${memoryRoot}/MEMORY.md` 在 Windows 上会因分隔符混用读不到（本地假阴性）。
+        [join(memoryRoot, "MEMORY.md")]: "- [Review style](review-style.md) — keep reviews concise",
       });
       const parentRequests: any[] = [];
       const childRequests: any[] = [];
@@ -677,14 +680,16 @@ describe("subagent provider-visible prompt assembly", () => {
       expect(childToolNames).toContain("Write");
       expect(childToolNames).not.toContain("Edit");
       expect(childToolNames).not.toContain("Read");
-      // 修复原因（2026-12-20）：e38b89c4 起子会话 mode=build 在权限层等价于全量放行
-      // （permission/service.ts 删掉 checkBuildMode 的 sideEffect 分支，末尾直接落
-      // mode.fullAccess），memory 目录写入也不再走 applyMemoryFilePermission 豁免，
-      // 因此这次 Write 不再产生审批请求。真正的契约是「工具面里有 Write、并且真的写下去了」，
-      // 由下面两行与 permissionRequests 为空共同钉住。
-      expect(permissionRequests).toHaveLength(0);
+      // 记忆路径不再有「按路径豁免」：memory 目录内的 .md 写入统一走 PermissionService
+      // （permission-flow.ts 已移除 applyMemoryFilePermission 豁免）。build 子会话对 workspace
+      // 副作用会询问，本用例的 broker 自动批准，所以恰好一次审批请求。真正的契约是
+      // 「工具面里有 Write、批准后真的写下去」。
+      expect(permissionRequests).toHaveLength(1);
       expect(fileSystemPort.createdDirectories).toContain(memoryRoot);
-      expect(fileSystemPort.files[`${memoryRoot}/review-style.md`]).toBe("Keep reviews concise.");
+      // 写执行点按 path.join 规范化落点（与上面的 MEMORY.md 键同理，避免 Windows 分隔符差异）。
+      expect(fileSystemPort.files[join(memoryRoot, "review-style.md")]).toBe(
+        "Keep reviews concise.",
+      );
       expect(
         parentRequests[0].messages
           .map((message: any) => modelMessageContentToText(message.content))
