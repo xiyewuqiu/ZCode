@@ -802,7 +802,7 @@ modules:
       - apps/zcode-cli/packages/core/src/runtime/methods/tool-result-settlement.ts
       - apps/zcode-cli/packages/core/tests/tool-result-settlement
     managed: true
-    requires: [zcode-cli, session-features]
+    requires: [zcode-cli, session-features, cli-file-touch]
     publicEntrypoints:
       - apps/zcode-cli/packages/core/src/runtime/methods/tool-result-settlement.ts
       - apps/zcode-cli/packages/core/src/runtime/tool-result-settlement/contract.ts
@@ -1951,20 +1951,6 @@ modules:
     layers:
       app: index.ts
       contract: contract.ts
-    owner: agent
-
-  # cli-subagent-handoff：子代理终态通知的车道快照（Wave 1.2）。
-  # 规格：docs/specs/desktop-agent-evolution.md §6.1。
-  - id: cli-subagent-handoff
-    roots:
-      - apps/zcode-cli/packages/core/src/runtime-task/todo-progress.ts
-    managed: true
-    requires:
-      - zcode-cli
-    publicEntrypoints:
-      - apps/zcode-cli/packages/core/src/runtime-task/todo-progress.ts
-    layers:
-      app: .
     owner: agent
 
 global:

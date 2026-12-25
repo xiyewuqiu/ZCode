@@ -108,6 +108,9 @@ export function createDefaultSubagentPort(
     outputRootDir: this.config.subagents?.outputRootDir,
     readChildSessionUpdatedAt: async (childSessionId) =>
       (await this.sessionStore?.getSession(childSessionId))?.time.updated,
+    // 完成交接（Wave 1.2）读 child 会话自己的 todo 列表：session store 是唯一事实源，不另建车道存储。
+    readChildSessionTodos: async (childSessionId) =>
+      this.sessionStore?.readTodos({ sessionID: childSessionId }),
     findTranscriptAgentOutputFile: (agentId) => this.transcriptAgentOutputFiles.get(agentId),
     getAgentDefinitions: this.getAgentDefinitions,
     builtInModelSelectionOverrides: this.config.subagents?.builtInModelSelectionOverrides,

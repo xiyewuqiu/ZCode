@@ -3,6 +3,7 @@ import type {
   DynamicWorkflowRunLifecycleStatus,
   DynamicWorkflowRunStopReason,
   ModelUsage,
+  TodoItem,
 } from "@zcode/contracts";
 import type { RuntimeTaskType } from "./registry.js";
 import { formatWorkflowProviderStopError } from "./workflow-notification-copy.js";
@@ -76,6 +77,11 @@ export interface TaskNotificationInput {
   stderrFile?: string;
   stdoutFile?: string;
   subagentType?: string;
+  /**
+   * 子代理终态时的车道快照（docs/specs/desktop-agent-evolution.md §6.1）。只在 local_agent
+   * 通知里渲染成 `<todo-progress>`；缺席即整节不出现（没有 todo 数据时不发空节）。
+   */
+  todoSnapshot?: SubagentTodoSnapshot;
   summary: string;
   taskId: string;
   taskType: RuntimeTaskType;
@@ -162,6 +168,8 @@ function formatLocalAgentTaskNotification(input: TaskNotificationInput): string 
       ? LOCAL_AGENT_INTERIM_NOTIFICATION_NOTE
       : LOCAL_AGENT_NOTIFICATION_NOTE;
   lines.push(`<note>${note}</note>`);
+  // 车道快照排在报告前：先看还剩什么，再看这一轮交出的正文（Wave 1.2 的交接顺序）。
+  if (input.todoSnapshot) lines.push(formatTodoProgress(input.todoSnapshot));
   if (input.result !== undefined) lines.push(`<result>${escapeXmlText(input.result)}</result>`);
 
   const usage = formatLocalAgentUsage(input.usage);
@@ -443,4 +451,65 @@ function escapeXmlText(value: string): string {
         return char;
     }
   });
+}
+
+// ============================================================
+// 子代理完成交接的车道快照（Wave 1.2，docs/specs/desktop-agent-evolution.md §6.1）
+// ============================================================
+// 事实源是 child 会话自己的 todo 列表（SessionStorePort.readTodos）。这里只做投影：
+// 已完成/总数 + 未完成项（有上限），不给子代理另建任务存储。
+
+/** 子代理终态通知里的车道快照。 */
+export interface SubagentTodoSnapshot {
+  completed: number;
+  total: number;
+  remaining: { content: string; status: "pending" | "in_progress" }[];
+  /** 被条数上限挡掉的未完成项数量。 */
+  omitted: number;
+}
+
+/** 快照最多列出的未完成项条数与单条长度。 */
+const TODO_REMAINING_MAX_ITEMS = 10;
+const TODO_ITEM_MAX_CHARS = 120;
+
+/**
+ * 把 child 会话的 todo 列表压成交接快照。空列表返回 undefined：没有车道就没有
+ * `<todo-progress>` 节，不发空节。未完成项按原顺序取前 N 条。
+ */
+export function summarizeSubagentTodos(
+  todos: readonly TodoItem[] | undefined,
+): SubagentTodoSnapshot | undefined {
+  if (!todos || todos.length === 0) return undefined;
+  const remaining = todos.filter(
+    (todo): todo is TodoItem & { status: "pending" | "in_progress" } =>
+      todo.status !== "completed",
+  );
+  const shown = remaining.slice(0, TODO_REMAINING_MAX_ITEMS).map((todo) => ({
+    content: boundTodoContent(todo.content),
+    status: todo.status,
+  }));
+  return {
+    completed: todos.length - remaining.length,
+    total: todos.length,
+    remaining: shown,
+    omitted: remaining.length - shown.length,
+  };
+}
+
+/** 车道快照的模型面文本；只在快照非空时调用。 */
+function formatTodoProgress(snapshot: SubagentTodoSnapshot): string {
+  const lines = [`<todo-progress completed="${snapshot.completed}" total="${snapshot.total}">`];
+  for (const item of snapshot.remaining) {
+    lines.push(`- [${item.status}] ${escapeXmlText(item.content)}`);
+  }
+  if (snapshot.omitted > 0) lines.push(`<omitted>${snapshot.omitted}</omitted>`);
+  lines.push("</todo-progress>");
+  return lines.join("\n");
+}
+
+// 单条 todo 可能是一整段多行描述；快照只留一行，够模型认出是哪一项即可。
+function boundTodoContent(content: string): string {
+  const singleLine = content.replace(/\s+/gu, " ").trim();
+  if (singleLine.length <= TODO_ITEM_MAX_CHARS) return singleLine;
+  return `${singleLine.slice(0, TODO_ITEM_MAX_CHARS - 1)}…`;
 }

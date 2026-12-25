@@ -86,6 +86,7 @@ import type {
 } from "./methods/dynamic-workflow-run-settings.js";
 import { createRuntimeCommandQueue } from "./command-queue.js";
 import type { RuntimeCommandQueue } from "./command-queue.js";
+import { registerFileTouchSession } from "./file-touch/contract.js";
 import type {
   ModelConnectivityTestInput,
   WorkspaceGenerateTextInput,
@@ -261,6 +262,10 @@ export class AgentRuntime {
   private skillLoadOutcome?: SkillLoadOutcome;
   private workingDirectory: string;
   private workspaceRoot: string;
+  /**
+   * 本会话在进程内文件触碰索引里的登记（Wave 1.1）。注销函数在 closeOwnedWork 里调用一次。
+   */
+  private fileTouchRegistration?: () => void;
   private sessionStore?: SessionStorePort;
   private sessionPersisted = false;
   private needsPlanModeExitReminder = false;
@@ -386,6 +391,21 @@ export class AgentRuntime {
     this.memoryRecallState = createMemoryRecallState();
     this.runtimeCommandQueue = createRuntimeCommandQueue();
     this.workingDirectory = config.workingDirectory ?? ".";
+    // Wave 1.1：把本会话登记进按工作目录隔离的文件触碰索引。别人的写/改落在本会话改过的文件上时，
+    // 索引经这条 steer 通道把窄告警送进来（不新增会话事件，不排队等下一轮）。
+    this.fileTouchRegistration = registerFileTouchSession({
+      handle: {
+        ...(config.parentSessionId === undefined ? {} : { parentSessionId: config.parentSessionId }),
+        sessionId,
+        steer: (input) =>
+          runtime.steerTurn({
+            delivery: "guide",
+            inputPresentation: "task_notification_steer",
+            input,
+          }),
+      },
+      workspaceDirectory: this.workingDirectory,
+    });
     this.contextSourcePort = deps.contextSourcePort;
     this.skillPort = deps.skillPort;
     this.mcpPort = deps.mcpPort;
@@ -500,6 +520,9 @@ export class AgentRuntime {
 
   closeOwnedWork(): Promise<void> {
     this.beginShutdown();
+    // 会话要关了，就不该再被别的会话的文件改动 @ 到（注销是幂等的）。
+    this.fileTouchRegistration?.();
+    this.fileTouchRegistration = undefined;
     this.stopActiveForegroundExecution({ reason: "session_closed" });
     this.ownedWorkClose ??= (async () => {
       const results = await Promise.allSettled([

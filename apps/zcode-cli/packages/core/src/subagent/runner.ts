@@ -44,6 +44,7 @@ import {
   type SubagentStopOptions,
   type SubagentTaskSnapshot,
   type SubagentWaitOptions,
+  type TodoItem,
   type TraceContext,
 } from "@zcode/contracts";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
@@ -58,6 +59,7 @@ import { EXPLORE_AGENT_ALLOWED_TOOLS } from "./explore-tools.js";
 import {
   formatLocalAgentTaskNotification,
   localAgentSubagentResult,
+  summarizeSubagentTodos,
   type LocalAgentTaskNotificationInput,
 } from "./completion-notification.js";
 import { filterSubagentChildToolNames } from "./tool-policy.js";
@@ -161,6 +163,11 @@ export interface ExploreSubagentPortOptions {
    * 用它判断 child 还在不在、上一次运行是否已被进程退出中断；缺省时只恢复已写下终态的子代理。
    */
   readChildSessionUpdatedAt?: (childSessionId: SessionId) => Promise<number | undefined>;
+  /**
+   * child 会话当前的 todo 列表（session store 里的唯一一份，Wave 1.2 的完成交接读它）。
+   * 没有 todo 模型数据或读库失败时返回 undefined：通知里就不出现 `<todo-progress>` 节。
+   */
+  readChildSessionTodos?: (childSessionId: SessionId) => Promise<readonly TodoItem[] | undefined>;
   /**
    * 父 transcript 的 Agent part 记下的子代理输出文件（父会话 resume 时建的内存索引）。冷恢复后 SendMessage 只按它
    * 找 metadata.json，不按当前存储配置推算；没有记录（旧 transcript、to 写错）时返回 undefined。
@@ -2323,6 +2330,31 @@ function withoutRunningState(task: RuntimeTaskSnapshot): RuntimeTaskSnapshot {
   return snapshot;
 }
 
+/**
+ * 完成交接的车道快照（docs/specs/desktop-agent-evolution.md §6.1）：读 child 会话已有的 todo 列表，
+ * 压成 bounded 快照。没有端口、没有 todo、读库失败都只是「这一节缺席」，不影响终态结算与通知入队。
+ */
+async function readChildSessionTodoSnapshot(
+  options: ExploreSubagentPortOptions,
+  lifecycle: SubagentLifecycle,
+): Promise<ReturnType<typeof summarizeSubagentTodos>> {
+  const read = options.readChildSessionTodos;
+  if (!read) return undefined;
+  try {
+    return summarizeSubagentTodos(await read(lifecycle.childSessionId));
+  } catch (error) {
+    options.logger?.warn("Failed to read subagent todos for completion handoff", {
+      ...traceContextToLogContext(lifecycle.runTraceContext),
+      agentId: lifecycle.agentId,
+      childSessionId: lifecycle.childSessionId,
+      errorMessage: error instanceof Error ? error.message : String(error),
+      event: "subagent.handoff.todos.failed",
+      module: "core.subagent",
+    });
+    return undefined;
+  }
+}
+
 function createAgentBackgroundedOutput(
   request: SubagentRunRequest,
   lifecycle: SubagentLifecycle,
@@ -2355,6 +2387,9 @@ async function finalizeBackgroundCompletion(
   registry: RuntimeTaskRegistry,
   completed: { output: AgentCompletedOutput },
 ): Promise<void> {
+  // 车道快照先读：读库可能失败，失败只退回「无快照」；它必须在认领终态**之前**完成，
+  // 认领与通知入队仍留在同一段同步代码里（见上面的顺序要求）。
+  const todoSnapshot = await readChildSessionTodoSnapshot(options, lifecycle);
   const notification: LocalAgentTaskNotificationInput = {
     agentId: completed.output.agentId,
     description: completed.output.description,
@@ -2362,6 +2397,7 @@ async function finalizeBackgroundCompletion(
     parentToolCallId: String(request.parentToolCallId),
     result: completed.output.content.map((block) => block.text).join("\n\n"),
     status: "completed",
+    todoSnapshot,
     totalDurationMs: completed.output.totalDurationMs,
     totalTokens: completed.output.totalTokens,
     totalToolUseCount: completed.output.totalToolUseCount,
@@ -2452,6 +2488,8 @@ async function finalizeBackgroundFailure(
   const errorMessage = error instanceof Error ? selectExecutionErrorMessage(error) : String(error);
   const completedAt = new Date();
   const totalDurationMs = Date.now() - lifecycle.startedAt;
+  // 失败终态同样是交接：todo 未完成项让父模型知道这次跑到哪，部分报告在格式器里截到 4000 字。
+  const todoSnapshot = await readChildSessionTodoSnapshot(options, lifecycle);
   const notification: LocalAgentTaskNotificationInput = {
     agentId: lifecycle.agentId,
     description: request.description,
@@ -2462,6 +2500,7 @@ async function finalizeBackgroundFailure(
     // 已写出的正文，只能从头重跑。与同步失败取同一段部分报告；没有正文时不带。
     result: findLatestSubagentStepText(runModelEvents),
     status: "failed",
+    todoSnapshot,
     totalDurationMs,
   };
   let claimed = false;

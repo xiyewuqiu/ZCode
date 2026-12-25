@@ -31,6 +31,7 @@ import { commitTurnRequestEntries } from "./turn-output-token-continuation.js";
 import { persistAnnouncements } from "./context-refresh.js";
 import { recordToolUsageFromResult } from "./turn-tool-usage.js";
 import { recordSessionFeaturesFromToolResults } from "../session-features/contract.js";
+import { noteFileTouchConflicts } from "../file-touch/contract.js";
 
 export interface ToolResultPart {
   partID: PartId;
@@ -119,6 +120,9 @@ export async function settleToolResults(
     results,
     options.registeredCheckpoints,
   );
+  // Wave 1.1：把这批写/改登记进工作目录的文件触碰索引，命中别的会话先前改过的同一区域时投递窄告警。
+  // 只有 fileMutations 参与（只读工具不登记）；内部异常只记 warn，不打断结算。
+  noteFileTouchConflicts(this, results, toolCallById);
   try {
     const batchEntries = toolBatchModelEntries(results, {
       registry: this.registry,

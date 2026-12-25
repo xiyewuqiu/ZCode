@@ -29,6 +29,7 @@ import { InMemoryRuntimeTaskRegistry } from "../src/runtime-task/registry.js";
 import {
   formatLocalAgentTaskNotification,
   localAgentSubagentResult,
+  summarizeSubagentTodos,
 } from "../src/subagent/completion-notification.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createRuntimeCommandId } from "../src/runtime/command-queue.js";
@@ -2226,6 +2227,153 @@ describe("subagent background notifications", () => {
       expect(calls).toEqual([expect.objectContaining({ modelOverride })]);
     },
   );
+});
+
+// Wave 1.2（docs/specs/desktop-agent-evolution.md §6.1）：终态通知 = todo 未完成项 + ≤4000 字的最终报告。
+describe("subagent completion handoff", () => {
+  it("renders the lane snapshot and bounds the final report", () => {
+    const todos: TodoItem[] = [
+      { content: "read the spec", priority: "high", status: "completed" },
+      { content: "port the runner", priority: "high", status: "in_progress" },
+      { content: "write the tests", priority: "medium", status: "pending" },
+    ];
+    const text = formatLocalAgentTaskNotification({
+      agentId: "agent_handoff",
+      description: "Port wave 1.2",
+      outputFile: "/tmp/agent_handoff/output.txt",
+      parentToolCallId: "toolu_handoff",
+      result: "r".repeat(6000),
+      status: "completed",
+      todoSnapshot: summarizeSubagentTodos(todos),
+    });
+
+    expect(text).toContain('<todo-progress completed="1" total="3">');
+    expect(text).toContain("- [in_progress] port the runner");
+    expect(text).toContain("- [pending] write the tests");
+    expect(text).not.toContain("[completed]");
+
+    const resultStart = text.indexOf("<result>") + "<result>".length;
+    const resultEnd = text.indexOf("</result>", resultStart);
+    const body = text.slice(resultStart, resultEnd);
+    // 上限是「整段 <result>」：正文 + 截断说明不超过 4000 字。
+    expect(body.length).toBeLessThanOrEqual(4000);
+    expect(body.endsWith("[truncated: read the full report from /tmp/agent_handoff/output.txt]")).toBe(
+      true,
+    );
+    expect(body).not.toContain("</result>");
+  });
+
+  it("caps the remaining list and counts what it dropped", () => {
+    const todos: TodoItem[] = Array.from({ length: 12 }, (_value, index) => ({
+      content: `task ${index + 1}\nwith a second line`,
+      priority: "low" as const,
+      status: index === 0 ? ("completed" as const) : ("pending" as const),
+    }));
+    const snapshot = summarizeSubagentTodos(todos);
+    expect(snapshot).toEqual(
+      expect.objectContaining({ completed: 1, omitted: 1, total: 12 }),
+    );
+    expect(snapshot?.remaining).toHaveLength(10);
+    // 单条压成一行，模型仍认得出是哪一项。
+    expect(snapshot?.remaining[0]?.content).toBe("task 2 with a second line");
+    expect(
+      formatLocalAgentTaskNotification({
+        agentId: "agent_many",
+        description: "many todos",
+        outputFile: "/tmp/agent_many/output.txt",
+        parentToolCallId: "toolu_many",
+        status: "completed",
+        todoSnapshot: snapshot,
+      }),
+    ).toContain("<omitted>1</omitted>");
+  });
+
+  it("omits the section entirely when the child has no todo model data", () => {
+    expect(summarizeSubagentTodos([])).toBeUndefined();
+    expect(summarizeSubagentTodos(undefined)).toBeUndefined();
+    const text = formatLocalAgentTaskNotification({
+      agentId: "agent_no_todos",
+      description: "no todos",
+      outputFile: "/tmp/agent_no_todos/output.txt",
+      parentToolCallId: "toolu_no_todos",
+      result: "short",
+      status: "completed",
+    });
+    expect(text).not.toContain("<todo-progress");
+    expect(text).toContain("<result>short</result>");
+  });
+
+  it("reads the child todo list for the background completion notification", async () => {
+    const sessionId = createSessionId("subagent-handoff-read");
+    const turnId = createTurnId("subagent-handoff-read-turn");
+    const notifications: string[] = [];
+    const readSessionIds: SessionId[] = [];
+    const port = createExploreSubagentPort({
+      createAgentId: () => "agent_handoff_read",
+      emitParentEvent: async () => {},
+      enqueueParentTaskNotification: ({ text }) => {
+        notifications.push(text);
+      },
+      readChildSessionTodos: async (childSessionId) => {
+        readSessionIds.push(childSessionId);
+        return [
+          { content: "scan the repo", priority: "high", status: "completed" },
+          { content: "port the handoff", priority: "high", status: "in_progress" },
+        ];
+      },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        return {
+          events: [],
+          response: "handoff report",
+          traceId: "trace_subagent_handoff_read",
+        };
+      },
+    });
+
+    await port.start?.(createSubagentRunRequest({ sessionId, turnId }));
+    await waitForCondition(() => notifications.length === 1);
+
+    const notification = notifications[0]!;
+    expect(readSessionIds).toHaveLength(1);
+    expect(notification).toContain('<todo-progress completed="1" total="2">');
+    expect(notification).toContain("- [in_progress] port the handoff");
+    expect(notification).toContain("<result>handoff report</result>");
+    // 单一事件路径：等一个宏任务确认没有第二条通知。
+    await waitForMacrotask();
+    expect(notifications).toHaveLength(1);
+  });
+
+  it("still notifies when the todo read fails", async () => {
+    const sessionId = createSessionId("subagent-handoff-read-fails");
+    const turnId = createTurnId("subagent-handoff-read-fails-turn");
+    const notifications: string[] = [];
+    const port = createExploreSubagentPort({
+      createAgentId: () => "agent_handoff_read_fails",
+      emitParentEvent: async () => {},
+      enqueueParentTaskNotification: ({ text }) => {
+        notifications.push(text);
+      },
+      readChildSessionTodos: async () => {
+        throw new Error("session store unavailable");
+      },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        return {
+          events: [],
+          response: "report without lane",
+          traceId: "trace_subagent_handoff_read_fails",
+        };
+      },
+    });
+
+    await port.start?.(createSubagentRunRequest({ sessionId, turnId }));
+    await waitForCondition(() => notifications.length === 1);
+
+    const notification = notifications[0]!;
+    expect(notification).not.toContain("<todo-progress");
+    expect(notification).toContain("<result>report without lane</result>");
+  });
 });
 
 function createDeferred<T>(): {

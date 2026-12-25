@@ -91,6 +91,17 @@
   工具自定界投影与官方 CUA 帧照旧；只能截断且超预算时改为返回带成本与收窄建议的可恢复错误，
   并记录 `tool.result.over_budget` 日志事件。
 
+### 5.1 创建项目 Tier 2（2026-12-26）
+
+创建弹窗单页补齐两件事，不新增页面/导航/状态面：
+
+- **只读仓库画像**：`IProjectService.inspectProjectRoots({ hostId?, roots })` 复用索引扫描约定
+  （`scanWorkspace` 的黑名单与 ignore），有界 5,000 文件 / 1.5s，返回语言、文件数、截断、Git 分支、
+  包管理器；不建索引、不开 SQLite、不调用模型。旧对端返回 `null`，UI 只隐藏画像。
+- **创建后启用索引**：本机创建可勾选，保存成功后 fire-and-forget 调用既有 `contextService.enableIndex`；
+  失败不影响创建结果与关闭。索引管理页仍是唯一开关/删除入口。
+- 规格：`docs/specs/project-creation-repo-insights.md`。
+
 ## 6. Wave 1（1–6 周，中等）
 
 | # | 改动 | 落点 | 验收 |
@@ -102,6 +113,35 @@
 | 1.5 | KV 缓存监视器 | `context/builder.ts` 指纹 | 冷缓存事件；误报率可测 |
 | 1.6 | 静态风险分级 + Reflect | 新 `tool/risk.ts` | 20 条启发式；高风险要求 justification |
 | 1.7 | TUI LaTeX/图片/resume 预览 | TUI + `render-core/math.rs`（MIT） | 终端探针失败降级；来源登记 |
+
+### 6.1 完成交接带车道快照（1.2 实现契约）
+
+- **唯一事实源**：child 会话自己的 todo 列表，即 `SessionStorePort.readTodos({ sessionID })`；
+  不新增第二套任务/车道存储。runner 通过新端口 `readChildSessionTodos` 读取，装配方
+  （`runtime/methods/subagent.ts`）把它接到父 runtime 的 `sessionStore`。
+- **时机**：`finalizeBackgroundCompletion` / `finalizeBackgroundFailure` 认领终态之前读取，
+  失败只记 `warn` 并退回「无车道快照」；读取不阻塞认领与通知入队的同步顺序。
+- **通知形状**：`<task-notification>` 内新增 `<todo-progress completed="N" total="M">`，
+  未完成项按 `- [in_progress|pending] 内容` 列出（最多 10 条、单条 120 字，超出记
+  `<omitted>` 条数）。终态报告 `<result>` 统一截到 4000 字并追加
+  `[truncated: read the full report from <output-file>]`，上限在格式器里施加，调用方绕不过去。
+- **边界**：`killed`/`stopped`（停止入口）必须在提交 killed 的同一段同步代码里入队，
+  不能等待异步读库，因此不带车道快照；`parked` 是中间通知，也不带。
+
+### 6.2 窄文件冲突告警（1.1 实现契约）
+
+- **索引**：`runtime/file-touch/` 维护进程内、按工作目录隔离的 `FileTouchIndex`。
+  只有 `ToolExecutionResult.fileMutations`（写/改）会登记，读操作永不登记。
+  登记项：路径（相对工作目录）、本次改动的行区间（来自 `structuredPatch` 的 hunk 新区间）、
+  工具名、`intent`（Wave 0.1 的调用意图）、时间戳。
+- **告警条件**：另一会话在同一工作目录**改**了一个本会话此前**改过**的文件，且两侧行区间相交
+  （任一侧无区间即视为整文件，按相交处理）；同一 `(目标会话, 路径, 修改方会话)` 只报一次，
+  目标会话自己再次编辑该路径时重置。不做 diff 传输。
+- **投递**：复用 `steerTurn`（`delivery: "guide"`、`inputPresentation: "task_notification_steer"`），
+  不新增事件类型；目标会话没有可 steer 的活跃轮时丢弃并记 `debug`（不排队、不新起一轮）。
+  一批结算内的多条冲突按目标会话合并成一条，跨结算用 200ms 窗口合并（`flush()` 可立即冲刷）。
+- **已知边界**：索引是**进程内**的，覆盖父/子 agent 与并行子 agent；桌面两个窗口各自一个 CLI
+  进程时看不到对方。跨进程需要 Host 侧注册表（本项未实现，见 §7 Wave 2 会话常驻）。
 
 ## 7. Wave 2（架构级，单独立项）
 
