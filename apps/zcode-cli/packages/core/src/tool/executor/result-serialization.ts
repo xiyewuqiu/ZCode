@@ -102,7 +102,7 @@ export async function serializeOutput(
       maxModelBytes,
       module: "core.tool.executor",
       originalBytes,
-      status: "rejected",
+      status: "failed",
       strategy: effectiveBudget.strategy,
       toolCallId,
       toolName: entry.metadata.name,
