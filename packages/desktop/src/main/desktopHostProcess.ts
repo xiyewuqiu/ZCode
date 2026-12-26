@@ -115,6 +115,23 @@ export interface SpawnHostProcessOptions {
 
 const exitedHostProcesses = new WeakSet<ElectronUtilityProcess>();
 const disposingHostProcesses = new Set<ElectronUtilityProcess>();
+/** 保留/重新 attach 的 Host 需要把窗口绑定切到新窗口（数据库启动 relay、导航、消息归属）。 */
+const hostWindowBindings = new WeakMap<
+  ElectronUtilityProcess,
+  { rebind: (win: BrowserWindow) => void }
+>();
+
+/** 新窗口显式 attach 到仍存活的 owner Host：只换窗口绑定，不重建 Host/CLI、不复制会话状态。 */
+export function adoptHostProcessWindow(
+  child: ElectronUtilityProcess,
+  win: BrowserWindow,
+): boolean {
+  if (exitedHostProcesses.has(child)) return false;
+  const binding = hostWindowBindings.get(child);
+  if (!binding) return false;
+  binding.rebind(win);
+  return true;
+}
 
 export function listDisposingHostProcesses(): ElectronUtilityProcess[] {
   return Array.from(disposingHostProcesses);
@@ -208,6 +225,8 @@ export function spawnHostProcess(
     }) => void;
     /** host 中 manual run 落库后请求 main 立即唤醒 scheduler。 */
     onCronSchedulerWakeRequested?: (automationId: string) => void;
+    /** Host 进程退出后清理 main 侧的保留 Host 登记（窗口已关闭时不再可 attach）。 */
+    onHostProcessExited?: (child: ElectronUtilityProcess) => void;
     // browser-use：main 用 WebContentsView+CDP 执行一条命令。实现由宿主注入；缺省则 backend_unavailable。
     handleBrowserExecuteRequest?: (params: {
       win: BrowserWindow;
@@ -292,11 +311,28 @@ export function spawnHostProcess(
     hostLogRelay.onStdout(data.toString());
   });
 
-  const databaseStartupRelay = bindDatabaseStartupRelay(win, child, hostId);
-  const unbindAppNavigation = bindAppControlNavigationHost(win, child, (id) =>
+  let hostWindow = win;
+  let databaseStartupRelay = bindDatabaseStartupRelay(win, child, hostId);
+  let unbindAppNavigation = bindAppControlNavigationHost(win, child, (id) =>
     BrowserWindow.fromId(id),
   );
-  child.once("exit", unbindAppNavigation);
+  const unbindNavigationOnWindowClose = (boundWindow: BrowserWindow) => {
+    boundWindow.once("closed", () => {
+      if (hostWindow === boundWindow) unbindAppNavigation();
+    });
+  };
+  unbindNavigationOnWindowClose(win);
+  hostWindowBindings.set(child, {
+    rebind: (nextWindow: BrowserWindow) => {
+      hostWindow = nextWindow;
+      databaseStartupRelay = bindDatabaseStartupRelay(nextWindow, child, hostId);
+      unbindAppNavigation = bindAppControlNavigationHost(nextWindow, child, (id) =>
+        BrowserWindow.fromId(id),
+      );
+      unbindNavigationOnWindowClose(nextWindow);
+    },
+  });
+  child.once("exit", () => unbindAppNavigation());
   child.on("message", (message: unknown) => {
     const result = hostResponseMessageSchema.safeParse(message);
     if (!result.success) {
@@ -417,7 +453,7 @@ export function spawnHostProcess(
       const register = dependencies.registerPluginSandbox;
       const reply = (payload: PluginSandboxRegisterResultPayload) =>
         child.postMessage({ type: HostMessageTypes.PluginSandboxRegisterResult, ...payload });
-      if (!register || win.isDestroyed() || request.ownerWebContentsId !== win.webContents.id) {
+      if (!register || hostWindow.isDestroyed() || request.ownerWebContentsId !== hostWindow.webContents.id) {
         reply({
           requestId: request.requestId,
           ok: false,
@@ -491,7 +527,7 @@ export function spawnHostProcess(
       void (
         handler
           ? handler({
-              win,
+              hostWindow,
               requestId,
               controlScopeId: result.data.controlScopeId,
               browserId: result.data.browserId,
@@ -664,6 +700,7 @@ export function spawnHostProcess(
       dependencies.broadcastHub.unregister(windowId);
     }
     unregisterHostProcess(label);
+    dependencies.onHostProcessExited?.(child);
     for (const [wcId, process] of dependencies.windowHostProcessMap) {
       if (process === child) {
         dependencies.windowHostProcessMap.delete(wcId);

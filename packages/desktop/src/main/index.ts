@@ -139,7 +139,9 @@ import {
   disposeHostProcessAndWait,
   listDisposingHostProcesses,
   spawnHostProcess,
+  adoptHostProcessWindow,
 } from "./desktopHostProcess.js";
+import { getDatabaseStartupPortPayload } from "./databaseStartupRelay.js";
 import { spawnCronScheduler, type CronSchedulerHandle } from "./desktopCronScheduler.js";
 import { createExtensionHostSupervisor } from "#src/main/extensionHostSupervisor.js";
 import {
@@ -554,7 +556,10 @@ let activeAppShutdownPolicy = resolveAppShutdownPolicy("normal", process.platfor
 let activeAppShutdownKind: AppShutdownKind | null = null;
 
 const broadcastHub = new BroadcastHub();
-const sessionResidentHub = new SessionResidentHub({ logger });
+const sessionResidentHub = new SessionResidentHub({
+  logger,
+  onRetainedHostIdle: (hostId) => disposeRetainedOwnerHost(hostId),
+});
 const taskRealtimeBus = new TaskRealtimeBus({ logger });
 const hostProcessLocalEnv = loadHostProcessEnvFromLocalFiles();
 interface RuntimeProcessEnvPreparation {
@@ -627,6 +632,16 @@ const windowWorkspaceMap = new Map<number, Set<string>>();
 const windowTaskRealtimeHostIdMap = new Map<number, string>();
 const windowUnreadCountMap = new Map<number, number>();
 const windowHostProcessMap = new Map<number, ElectronUtilityProcess>();
+/** 窗口关闭但仍有只读订阅者时保留的 owner Host；新窗口显式重新 attach 时复用同一 Host。 */
+const retainedOwnerHosts = new Map<
+  string,
+  {
+    child: ElectronUtilityProcess;
+    label: string;
+    windowId: number;
+    startupPayload: { databaseStartupId: string };
+  }
+>();
 const closingWindows = new WeakSet<BrowserWindow>();
 let quitConfirmationOpen = false;
 let activeDataBaseDirMigration: {
@@ -988,7 +1003,11 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
   extensionHostSupervisor = null;
 
   const hostProcesses = [
-    ...new Set([...windowHostProcessMap.values(), ...listDisposingHostProcesses()]),
+    ...new Set([
+      ...windowHostProcessMap.values(),
+      ...listDisposingHostProcesses(),
+      ...[...retainedOwnerHosts.values()].map((entry) => entry.child),
+    ]),
   ];
   logger.info(
     `[app-quit] waiting for host process cleanup (${reason}), kind=${activeAppShutdownKind}, hosts=${hostProcesses.length}, forceKillDelayMs=${activeAppShutdownPolicy.forceKillDelayMs}, waitTimeoutMs=${activeAppShutdownPolicy.waitTimeoutMs}`,
@@ -1337,6 +1356,98 @@ function getMainApplicationWindows(): BrowserWindow[] {
   return getApplicationWindowsExcludingCuaIndicator();
 }
 
+/** 保留 Host 已无只读 lease（或应用退出）时显式回收，不靠 timeout。 */
+function disposeRetainedOwnerHost(hostId: string): void {
+  const entry = retainedOwnerHosts.get(hostId);
+  if (!entry) return;
+  retainedOwnerHosts.delete(hostId);
+  logger.info(
+    `[session-resident] disposing retained owner host (${entry.label}), pid=${entry.child.pid ?? "unknown"}`,
+  );
+  disposeHostProcess(
+    entry.child,
+    `${entry.label}:retained-idle`,
+    disposingHostProcessTimers,
+    logger,
+    activeAppShutdownPolicy.forceKillDelayMs,
+  );
+}
+
+function retainOwnerHostForWindowClose(
+  child: ElectronUtilityProcess,
+  windowId: number,
+  label: string,
+): boolean {
+  // 应用退出/强制退出/迁移中不保留 Host：走既有 disposeHostProcess → exit → readonly-unavailable。
+  if (forceQuitRef.current || hasPreparedAppQuit || appQuitPreparationInFlight !== null) {
+    return false;
+  }
+  const hostId = sessionResidentHub.getHostIdByWindowId(windowId);
+  const startupPayload = getDatabaseStartupPortPayload(child);
+  if (!hostId || !startupPayload) return false;
+  const retained = sessionResidentHub.detachHostWindowIfRetained(windowId);
+  if (!retained) return false;
+  retainedOwnerHosts.set(retained.hostId, { child, label, windowId, startupPayload });
+  return true;
+}
+
+function tryAdoptRetainedHostForWindow(
+  win: BrowserWindow,
+  windowId: number,
+  label: string,
+): boolean {
+  for (const [hostId, entry] of retainedOwnerHosts) {
+    if (win.isDestroyed() || win.webContents.isDestroyed()) return false;
+    if (!sessionResidentHub.rebindHostWindow(hostId, windowId)) continue;
+    try {
+      if (!adoptHostProcessWindow(entry.child, win)) {
+        throw new Error("Retained host process is no longer live");
+      }
+      const { port1, port2 } = new MessageChannelMain();
+      entry.child.postMessage(
+        {
+          type: HostMessageTypes.AttachServicePort,
+          requestId: randomUUID(),
+          attachmentId: randomUUID(),
+          clientMode: "desktop-continuous",
+          scope: { kind: "local" },
+        },
+        [port2],
+      );
+      win.webContents.postMessage(InternalChannels.ServicePort, entry.startupPayload, [port1]);
+      windowHostProcessMap.set(windowId, entry.child);
+      retainedOwnerHosts.delete(hostId);
+      // 任务实时订阅的窗口归属跟随新窗口（同一 hostId，重新绑定监听前先移除旧登记）。
+      taskRealtimeBus.registerHost({
+        hostId,
+        windowId: win.id,
+        child: entry.child,
+        workspaceKeys: windowWorkspaceMap.get(win.id) ?? [],
+      });
+      windowTaskRealtimeHostIdMap.set(win.id, hostId);
+      logger.info(
+        `[session-resident] adopted retained owner host (${entry.label}) into window (${label}), hostId=${hostId}`,
+      );
+      return true;
+    } catch (error) {
+      logger.warn(
+        `[session-resident] failed to adopt retained owner host (${entry.label}), disposing it:`,
+        error,
+      );
+      retainedOwnerHosts.delete(hostId);
+      disposeHostProcess(
+        entry.child,
+        `${entry.label}:adopt-failed`,
+        disposingHostProcessTimers,
+        logger,
+        activeAppShutdownPolicy.forceKillDelayMs,
+      );
+      return false;
+    }
+  }
+  return false;
+}
+
 function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
   const runtimeProcessEnvPreparation = takeRuntimeProcessEnvPreparation();
   const win = createWindow({
@@ -1364,6 +1475,8 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
         hideWindow: () => win.hide(),
       }),
     windowHostProcessMap,
+    shouldRetainHostOnWindowClose: retainOwnerHostForWindowClose,
+    tryAdoptRetainedHostForWindow,
     onHostProcessReady: (windowKey) => {
       cuaPipFocusRouter.refreshWindow(windowKey);
       // 登记新 Window Host；它的服务就绪（window-ready）后监管器再牵线扩展进程。
@@ -1396,6 +1509,11 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
             windowsCuaOperationIndicator.clearSource(source),
           onCronRunResult: forwardCronRunResult,
           onCronSchedulerWakeRequested: wakeCronScheduler,
+          onHostProcessExited: (exitedChild) => {
+            for (const [retainedHostId, retained] of retainedOwnerHosts) {
+              if (retained.child === exitedChild) retainedOwnerHosts.delete(retainedHostId);
+            }
+          },
           authorizeLocalMediaPreviewPath: localMediaPreviewPathRegistry.authorize,
           registerPluginSandbox: (input) => {
             const host = getPluginSandboxHost();

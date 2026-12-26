@@ -1,3 +1,4 @@
+/* eslint-disable max-lines -- 唯一注册表集中 owner/lease 生命周期、保留 Host 与 pending 请求收口；拆分需保证 hostId 唯一所有权不漂移。 */
 // SessionResidentHub —— main 进程里唯一的会话常驻注册表。
 //
 // 所有权：
@@ -37,6 +38,7 @@ import type {
   PendingOwnerUnsubscribe,
   ReadonlyLease,
   RegisteredHost,
+  RetainedHostWindowDetachResult,
   SessionResidentHubLogger,
   SessionResidentHubOptions,
   SessionResidentHostProcess,
@@ -45,6 +47,7 @@ import type {
 } from "./sessionResidentHubTypes.js";
 
 export type {
+  RetainedHostWindowDetachResult,
   SessionResidentHubLogger,
   SessionResidentHubOptions,
   SessionResidentHostProcess,
@@ -58,6 +61,7 @@ const NOOP_LOGGER: SessionResidentHubLogger = {
 
 export class SessionResidentHub {
   private readonly logger: SessionResidentHubLogger;
+  private readonly onRetainedHostIdle?: (hostId: string) => void;
   private readonly hostsById = new Map<string, RegisteredHost>();
   private readonly hostIdByWindowId = new Map<number, string>();
   private readonly sessions = new Map<string, SessionResidentRecord>();
@@ -71,6 +75,7 @@ export class SessionResidentHub {
 
   constructor(options: SessionResidentHubOptions = {}) {
     this.logger = options.logger ?? NOOP_LOGGER;
+    this.onRetainedHostIdle = options.onRetainedHostIdle;
   }
 
   registerHost(params: {
@@ -85,8 +90,10 @@ export class SessionResidentHub {
     const onMessage = (message: unknown) => {
       this.handleHostMessage(params.hostId, message);
     };
+    // 修复：exit 必须按 hostId 注销。Host 可能已被重新绑定到新窗口（windowId 已变化），
+    // 捕获旧 windowId 会在退出时找不到映射，导致 owner 记录与只读 lease 泄漏。
     const onExit = () => {
-      this.unregisterHost(params.windowId);
+      this.unregisterHostById(params.hostId);
     };
     params.child.on("message", onMessage);
     params.child.once("exit", onExit);
@@ -96,6 +103,8 @@ export class SessionResidentHub {
       child: params.child,
       onMessage,
       onExit,
+      detached: false,
+      retentionIdleNotified: false,
     });
     this.hostIdByWindowId.set(params.windowId, params.hostId);
     this.logger.info("[session-resident] registered host", {
@@ -107,14 +116,120 @@ export class SessionResidentHub {
   unregisterHost(windowId: number): void {
     const hostId = this.hostIdByWindowId.get(windowId);
     if (!hostId) return;
+    this.unregisterHostById(hostId);
+  }
+
+  /** 按 hostId 注销（含已 detached 的保留 Host）；窗口映射已移除时仍可收口。 */
+  unregisterHostById(hostId: string): void {
     const host = this.hostsById.get(hostId);
-    this.hostIdByWindowId.delete(windowId);
-    this.hostsById.delete(hostId);
-    if (host) {
-      host.child.off?.("message", host.onMessage);
-      this.handleHostGone(hostId);
-      this.logger.info("[session-resident] unregistered host", { hostId, windowId });
+    if (!host) return;
+    if (host.windowId !== 0 && this.hostIdByWindowId.get(host.windowId) === hostId) {
+      this.hostIdByWindowId.delete(host.windowId);
     }
+    this.hostsById.delete(hostId);
+    host.child.off?.("message", host.onMessage);
+    host.child.off?.("exit", host.onExit);
+    this.handleHostGone(hostId);
+    this.logger.info("[session-resident] unregistered host", {
+      hostId,
+      windowId: host.windowId,
+      detached: host.detached,
+    });
+  }
+
+  getHostIdByWindowId(windowId: number): string | undefined {
+    return this.hostIdByWindowId.get(windowId);
+  }
+
+  getHostProcess(hostId: string): SessionResidentHostProcess | undefined {
+    return this.hostsById.get(hostId)?.child;
+  }
+
+  isHostDetached(hostId: string): boolean {
+    return this.hostsById.get(hostId)?.detached ?? false;
+  }
+
+  /**
+   * 新窗口显式重新 attach 到仍存活的 owner Host（不复制会话状态）：
+   * 只更新 Host→window 绑定、owner 记录的 ownerWindowId 与只读 lease 的 owner 路由元数据；
+   * pending 请求以 hostId 为键继续有效，不因 windowId 变化重挂/丢失。
+   */
+  rebindHostWindow(hostId: string, windowId: number): boolean {
+    const host = this.hostsById.get(hostId);
+    if (!host) return false;
+    const mappedHostId = this.hostIdByWindowId.get(windowId);
+    if (mappedHostId && mappedHostId !== hostId) return false;
+    if (host.windowId !== 0 && host.windowId !== windowId) {
+      if (this.hostIdByWindowId.get(host.windowId) === hostId) {
+        this.hostIdByWindowId.delete(host.windowId);
+      }
+    }
+    host.windowId = windowId;
+    host.detached = false;
+    host.retentionIdleNotified = false;
+    this.hostIdByWindowId.set(windowId, hostId);
+    for (const record of this.sessions.values()) {
+      if (record.ownerHostId !== hostId) continue;
+      record.ownerWindowId = windowId;
+      record.ownerWindowDetached = false;
+    }
+    for (const lease of this.leasesById.values()) {
+      if (lease.ownerHostId === hostId) {
+        lease.ownerWindowId = windowId;
+        lease.ownerWindowDetached = false;
+      }
+      if (lease.subscriberHostId === hostId) {
+        lease.subscriberWindowId = windowId;
+      }
+    }
+    this.logger.info("[session-resident] rebound host to window", { hostId, windowId });
+    return true;
+  }
+
+  /**
+   * owner 窗口关闭时的显式生命周期边界：
+   * - 仅当该 Host 仍拥有至少一个带只读 lease 的会话时返回保留结果并摘除窗口映射；
+   * - 无只读订阅者时不保留，调用方按既有路径 dispose Host，退出后由 cleanup 通知 unavailable；
+   * - 保留期间不写任何会话投影/第二份状态，只读帧和查询继续路由到同一 ownerHostId。
+   */
+  detachHostWindowIfRetained(windowId: number): RetainedHostWindowDetachResult | null {
+    const hostId = this.hostIdByWindowId.get(windowId);
+    if (!hostId) return null;
+    const host = this.hostsById.get(hostId);
+    if (!host) return null;
+    const retainedSessions = [...this.sessions.values()].filter(
+      (record) => record.ownerHostId === hostId && record.readonlyLeaseIds.size > 0,
+    );
+    if (retainedSessions.length === 0) return null;
+    this.hostIdByWindowId.delete(windowId);
+    host.windowId = 0;
+    host.detached = true;
+    host.retentionIdleNotified = false;
+    for (const record of retainedSessions) {
+      record.ownerWindowDetached = true;
+      for (const leaseId of record.readonlyLeaseIds) {
+        const lease = this.leasesById.get(leaseId);
+        if (lease) lease.ownerWindowDetached = true;
+      }
+    }
+    // 该 Host 作为只读订阅者持有的 lease 属于已关闭窗口的 renderer；保留 Host 只保 owner 会话，
+    // 因此显式退订这些 lease 并通知仍存活的 owner Host，避免无消费者的后台订阅泄漏。
+    const detachHostId = hostId;
+    for (const lease of this.leasesById.values()) {
+      if (lease.subscriberHostId !== detachHostId) continue;
+      this.cancelPendingSubscriberRequestsForHost(detachHostId);
+      this.removeLease(lease.leaseId);
+      this.sendOwnerUnsubscribeFireAndForget(lease.ownerHostId, lease.leaseId);
+    }
+    this.logger.info("[session-resident] owner host retained after window close", {
+      hostId,
+      windowId,
+      sessionIds: retainedSessions.map((record) => record.sessionId),
+    });
+    return {
+      hostId,
+      sessionIds: retainedSessions.map((record) => record.sessionId),
+    };
   }
 
   /** 仅诊断/测试：当前注册表快照，不包含消息投影。 */
@@ -127,6 +242,7 @@ export class SessionResidentHub {
       ...(record.workspaceIdentity ? { workspaceIdentity: record.workspaceIdentity } : {}),
       ownerHostId: record.ownerHostId,
       ownerWindowId: record.ownerWindowId,
+      ownerWindowDetached: record.ownerWindowDetached,
       writeLeaseId: record.writeOwner.leaseId,
       acquiredAt: record.writeOwner.acquiredAt,
       readonlyLeaseIds: [...record.readonlyLeaseIds],
@@ -271,6 +387,7 @@ export class SessionResidentHub {
         ...(message.workspaceIdentity ? { workspaceIdentity: message.workspaceIdentity } : {}),
         ownerHostId: originHostId,
         ownerWindowId: origin.windowId,
+        ownerWindowDetached: false,
         writeOwner: {
           leaseId: this.nextId("write"),
           ownerHostId: originHostId,
@@ -318,6 +435,7 @@ export class SessionResidentHub {
       const pending = ownerRequestId ? this.pendingOwnerSubscribes.get(ownerRequestId) : undefined;
       if (pending) pending.canceled = true;
       else if (stale.state === "active") {
+        this.settlePendingRequestsForLease(staleLeaseId, "Readonly lease was released");
         this.sendOwnerUnsubscribeFireAndForget(stale.ownerHostId, staleLeaseId);
       }
       this.removeLease(staleLeaseId);
@@ -330,6 +448,8 @@ export class SessionResidentHub {
       workspacePath: message.workspacePath,
       ...(message.workspaceIdentity ? { workspaceIdentity: message.workspaceIdentity } : {}),
       ownerHostId: existing.ownerHostId,
+      ownerWindowId: existing.ownerWindowId,
+      ownerWindowDetached: existing.ownerWindowDetached,
       subscriberHostId: originHostId,
       subscriberWindowId: origin.windowId,
       state: "pending-owner-subscribe",
@@ -447,7 +567,10 @@ export class SessionResidentHub {
       const pending = this.pendingOwnerSubscribes.get(pendingOwnerRequestId);
       if (pending) pending.canceled = true;
     }
+    // 显式 release 后该 lease 的 pending resync/release 明确收口，不等待 owner 回包。
+    this.settlePendingRequestsForLease(lease.leaseId, "Readonly lease was released");
     this.removeLease(lease.leaseId);
+    this.maybeNotifyRetainedHostIdle(lease.ownerHostId);
     if (!this.hostsById.has(lease.ownerHostId)) {
       this.postToHost(sourceHostId, {
         type: SessionResidentMessageTypes.ReleaseResult,
@@ -460,6 +583,7 @@ export class SessionResidentHub {
     this.pendingOwnerUnsubscribes.set(ownerRequestId, {
       ownerHostId: lease.ownerHostId,
       leaseId: lease.leaseId,
+      sessionId: lease.sessionId,
       subscriberHostId: sourceHostId,
       subscriberRequestId: message.requestId,
     });
@@ -746,6 +870,8 @@ export class SessionResidentHub {
       const pending = pendingOwnerRequestId
         ? this.pendingOwnerSubscribes.get(pendingOwnerRequestId)
         : undefined;
+      // lease 因 owner 不可用被摘除时，以该 lease 为目标的 pending resync/release 明确收口。
+      this.settlePendingRequestsForLease(leaseId, "Session owner became unavailable");
       if (lease.state === "pending-owner-subscribe") {
         if (pendingOwnerRequestId) this.pendingOwnerSubscribes.delete(pendingOwnerRequestId);
         this.ownerRequestByLeaseId.delete(leaseId);
@@ -779,7 +905,25 @@ export class SessionResidentHub {
         SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
       );
     }
+    // 该会话已经发起的 release 在 owner 不可用时明确成功收口（lease 已摘除，无需等待退订回执）。
+    for (const [requestId, pending] of this.pendingOwnerUnsubscribes) {
+      if (
+        pending.ownerHostId !== sourceHostId ||
+        pending.sessionId !== message.sessionId ||
+        !pending.subscriberHostId ||
+        !pending.subscriberRequestId
+      ) {
+        continue;
+      }
+      this.pendingOwnerUnsubscribes.delete(requestId);
+      this.postToHost(pending.subscriberHostId, {
+        type: SessionResidentMessageTypes.ReleaseResult,
+        requestId: pending.subscriberRequestId,
+        ok: true,
+      });
+    }
     this.sessions.delete(message.sessionId);
+    this.maybeNotifyRetainedHostIdle(sourceHostId);
     this.logger.info("[session-resident] owner unavailable", {
       sessionId: message.sessionId,
       ownerHostId: sourceHostId,
@@ -796,6 +940,7 @@ export class SessionResidentHub {
     if (record.workspaceKey !== sessionResidentWorkspaceKey(message)) return;
     if (record.readonlyLeaseIds.size > 0) return;
     this.sessions.delete(message.sessionId);
+    this.maybeNotifyRetainedHostIdle(sourceHostId);
   }
 
   private removeLease(leaseId: string): void {
@@ -804,6 +949,93 @@ export class SessionResidentHub {
     this.leasesById.delete(leaseId);
     const record = this.sessions.get(lease.sessionId);
     record?.readonlyLeaseIds.delete(leaseId);
+  }
+
+  private settlePendingRequestsForLease(leaseId: string, error: string): void {
+    for (const [requestId, pending] of this.pendingOwnerResyncs) {
+      if (pending.leaseId !== leaseId) continue;
+      this.pendingOwnerResyncs.delete(requestId);
+      this.replyResyncError(
+        pending.subscriberRequestId,
+        pending.subscriberHostId,
+        error,
+        SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+      );
+    }
+    for (const [requestId, pending] of this.pendingOwnerUnsubscribes) {
+      if (pending.leaseId !== leaseId || !pending.subscriberHostId || !pending.subscriberRequestId) {
+        continue;
+      }
+      this.pendingOwnerUnsubscribes.delete(requestId);
+      this.postToHost(pending.subscriberHostId, {
+        type: SessionResidentMessageTypes.ReleaseResult,
+        requestId: pending.subscriberRequestId,
+        ok: true,
+      });
+    }
+  }
+
+  /**
+   * 窗口关闭后保留的 Host 只在其 owner 会话还有只读 lease 时有意义；
+   * 最后一个 lease 消失时回调 main 回收 Host，不靠 timeout 猜测。
+   */
+  private maybeNotifyRetainedHostIdle(hostId: string): void {
+    const host = this.hostsById.get(hostId);
+    if (!host || !host.detached || host.retentionIdleNotified) return;
+    const hasRetainedSession = [...this.sessions.values()].some(
+      (record) => record.ownerHostId === hostId && record.readonlyLeaseIds.size > 0,
+    );
+    if (hasRetainedSession) return;
+    host.retentionIdleNotified = true;
+    this.logger.info("[session-resident] retained owner host is idle", { hostId });
+    this.onRetainedHostIdle?.(hostId);
+  }
+
+  /** 已关闭窗口留给 retained Host 的订阅者侧 pending 请求全部明确失败/完成，不悬挂。 */
+  private cancelPendingSubscriberRequestsForHost(hostId: string): void {
+    for (const [requestId, pending] of this.pendingOwnerReads) {
+      if (pending.originHostId !== hostId) continue;
+      this.pendingOwnerReads.delete(requestId);
+      this.replyReadError(
+        pending.originRequestId,
+        pending.originHostId,
+        "Subscriber window closed",
+        SESSION_RESIDENT_ERROR_CODES.hostUnavailable,
+      );
+    }
+    for (const [requestId, pending] of this.pendingOwnerResyncs) {
+      if (pending.subscriberHostId !== hostId) continue;
+      this.pendingOwnerResyncs.delete(requestId);
+      this.replyResyncError(
+        pending.subscriberRequestId,
+        pending.subscriberHostId,
+        "Subscriber window closed",
+        SESSION_RESIDENT_ERROR_CODES.hostUnavailable,
+      );
+    }
+    for (const [requestId, pending] of this.pendingOwnerSubscribes) {
+      if (pending.originHostId !== hostId) continue;
+      this.pendingOwnerSubscribes.delete(requestId);
+      this.ownerRequestByLeaseId.delete(pending.leaseId);
+      this.removeLease(pending.leaseId);
+      if (!pending.canceled) {
+        this.replyAcquireError(
+          pending.acquireRequestId,
+          pending.originHostId,
+          "Subscriber window closed",
+          SESSION_RESIDENT_ERROR_CODES.hostUnavailable,
+        );
+      }
+    }
+    for (const [requestId, pending] of this.pendingOwnerUnsubscribes) {
+      if (pending.subscriberHostId !== hostId || !pending.subscriberRequestId) continue;
+      this.pendingOwnerUnsubscribes.delete(requestId);
+      this.postToHost(hostId, {
+        type: SessionResidentMessageTypes.ReleaseResult,
+        requestId: pending.subscriberRequestId,
+        ok: true,
+      });
+    }
   }
 
   private sendOwnerUnsubscribeFireAndForget(ownerHostId: string, leaseId: string): void {
@@ -832,5 +1064,9 @@ export class SessionResidentHub {
       replyAcquireError: (requestId, originHostId, error, code) =>
         this.replyAcquireError(requestId, originHostId, error, code),
     });
+    // 订阅者 Host 退出可能摘掉 detached owner Host 的最后一个只读 lease，此时明确回调回收。
+    for (const hostId of this.hostsById.keys()) {
+      this.maybeNotifyRetainedHostIdle(hostId);
+    }
   }
 }

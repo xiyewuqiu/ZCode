@@ -109,6 +109,24 @@ export function createWindow(options: {
   runtimeProcessEnvWaitTimeoutMs?: number;
   /** Local Host map insertion completed; presentation facts can now be replayed safely. */
   onHostProcessReady?: (windowKey: number) => void;
+  /**
+   * 窗口关闭时 main 的最后生命周期决定：返回 true 表示 owner Host 因仍有只读订阅者被保留，
+   * 调用方不得 disposeHostProcess；返回 false/缺省走原路径退出 Host 并触发 readonly-unavailable。
+   */
+  shouldRetainHostOnWindowClose?: (
+    child: ElectronUtilityProcess,
+    windowId: number,
+    label: string,
+  ) => boolean;
+  /**
+   * 显式新窗口 re-attach：若存在保留的 owner Host，main 通过既有 AttachServicePort 复用同一
+   * Host/CLI 并把 hub 的 ownerWindowId/lease 路由更新到新窗口；返回 true 时本窗口不再 spawn Host。
+   */
+  tryAdoptRetainedHostForWindow?: (
+    win: BrowserWindow,
+    windowId: number,
+    label: string,
+  ) => boolean;
   resolveBrowserViewOwner?: Parameters<typeof createBrowserWindow>[0]["resolveBrowserViewOwner"];
 }) {
   const win = createBrowserWindow({
@@ -213,6 +231,15 @@ export function createWindow(options: {
       options.disposeHostProcess(oldChild, `${label}:reload`, 150);
     }
 
+    if (options.tryAdoptRetainedHostForWindow?.(win, wcId, label)) {
+      options.logger.info(
+        `[createWindow] adopted retained owner host for (${label}); no new host spawned`,
+      );
+      options.onHostProcessReady?.(wcId);
+      options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:adopted-owner-host`);
+      return;
+    }
+
     const spawnLocalHost = (runtimeProcessEnvPatch: Record<string, string>) => {
       if (currentDomReadyGeneration !== domReadyGeneration || win.isDestroyed()) {
         return;
@@ -293,10 +320,17 @@ export function createWindow(options: {
     unregisterMainApplicationWindow(wcId);
     cancelRuntimeProcessEnvWait?.();
     cancelRuntimeProcessEnvWait = null;
-    options.logger.info(`[createWindow] window closed, killing host process (${label})`);
+    options.logger.info(`[createWindow] window closed, deciding host process lifecycle (${label})`);
     const child = options.windowHostProcessMap.get(wcId);
     if (child) {
-      options.disposeHostProcess(child, `${label}:window-closed`);
+      const retained = options.shouldRetainHostOnWindowClose?.(child, wcId, label) ?? false;
+      if (retained) {
+        options.logger.info(
+          `[createWindow] owner host retained after window close (${label}), pid=${child.pid ?? "unknown"}`,
+        );
+      } else {
+        options.disposeHostProcess(child, `${label}:window-closed`);
+      }
       options.windowHostProcessMap.delete(wcId);
     }
     options.disposeRemoteWorkspaceSessionsForWindow(wcId, `${label}:window-closed`);

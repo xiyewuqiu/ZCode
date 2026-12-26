@@ -461,3 +461,256 @@ test("stale lease operations from a non-owner host are rejected", async () => {
   assert.equal(releaseReply.code, "sessionResidentLeaseNotOwned");
   assert.equal(hub.describeSession(SESSION)?.readonlyLeaseIds.length, 1);
 });
+
+test("explicit re-subscribe after owner exit re-acquires ownership and clears readonly state", async () => {
+  const hub = new SessionResidentHub();
+  const hostA = createHostNode(hub, "host-a", 101);
+  const hostB = createHostNode(hub, "host-b", 202);
+  await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a") as never);
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-b") as never);
+
+  const lifecycles: Array<{ state?: string }> = [];
+  hostB.wrapped.onDynamicSessionLifecycle({ workspacePath: WORKSPACE } as never)((snapshot) => {
+    lifecycles.push(snapshot as { state?: string });
+  });
+  hostA.child.emit("exit");
+  assert.equal(lifecycles.at(-1)?.state, "faulted");
+  await assert.rejects(
+    () =>
+      hostB.wrapped.setModel({
+        workspacePath: WORKSPACE,
+        sessionId: SESSION,
+        model: { provider: "p", model: "m" },
+      } as never),
+    /fault\.sessionResident\.readonly/,
+  );
+
+  // 用户显式重新打开会话：显式 subscribe 触发重新 acquire，Host B 成为 owner 并清理旧 readonly 状态。
+  const ack = await hostB.wrapped.subscribeConversationV4(
+    trustedSubscribeParams(SESSION, "conn-b2") as never,
+  );
+  assert.ok(ack.ack.subscriptionId);
+  assert.equal(hostB.agent.subscribeCalls.length, 1);
+  assert.equal(hub.describeSession(SESSION)?.ownerHostId, "host-b");
+
+  const lifecycle = await hostB.wrapped.getSessionLifecycle({
+    workspacePath: WORKSPACE,
+    sessionId: SESSION,
+  } as never);
+  assert.equal((lifecycle as { state?: string })?.state, "ready");
+  assert.equal(hostB.agent.calls.some((call) => call.method === "getSessionLifecycle"), true);
+
+  await hostB.wrapped.setModel({
+    workspacePath: WORKSPACE,
+    sessionId: SESSION,
+    model: { provider: "p", model: "m" },
+  } as never);
+  assert.equal(hostB.agent.calls.some((call) => call.method === "setModel"), true);
+  // 重开是显式 subscribe 触发的，不伪造额外订阅。
+  assert.equal(hostB.agent.subscribeCalls.length, 1);
+});
+
+test("owner window close retains host for readonly leases; rebind updates owner window without copying state", async () => {
+  const idleHosts: string[] = [];
+  const hub = new SessionResidentHub({
+    onRetainedHostIdle: (hostId) => idleHosts.push(hostId),
+  });
+  const hostA = createHostNode(hub, "host-a", 101);
+  const hostB = createHostNode(hub, "host-b", 202);
+  await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a") as never);
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-b") as never);
+
+  const framesAtB: unknown[] = [];
+  hostB.wrapped.onDynamicConversationFrame({ workspacePath: WORKSPACE } as never)((frame) => {
+    framesAtB.push(frame);
+  });
+
+  const retained = hub.detachHostWindowIfRetained(101);
+  assert.equal(retained?.hostId, "host-a");
+  assert.deepEqual(retained?.sessionIds, [SESSION]);
+  assert.equal(hub.getHostIdByWindowId(101), undefined);
+  assert.equal(hub.isHostDetached("host-a"), true);
+  const detachedDescriptor = hub.describeSession(SESSION);
+  assert.equal(detachedDescriptor?.ownerHostId, "host-a");
+  assert.equal(detachedDescriptor?.ownerWindowDetached, true);
+  assert.equal(detachedDescriptor?.readonlyLeaseIds.length, 1);
+
+  // 保留 Host 的只读帧继续路由；会话状态没有复制到第二份记录。
+  const frame = makeWireFrame("sub-2");
+  hostA.agent.emitFrame(WORKSPACE, frame);
+  assert.deepEqual(framesAtB, [frame]);
+
+  // 新窗口显式重新 attach 到同一 owner Host：只更新 ownerWindowId 与 lease 路由元数据。
+  assert.equal(hub.rebindHostWindow("host-a", 303), true);
+  const rebound = hub.describeSession(SESSION);
+  assert.equal(rebound?.ownerHostId, "host-a");
+  assert.equal(rebound?.ownerWindowId, 303);
+  assert.equal(rebound?.ownerWindowDetached, false);
+  assert.equal(rebound?.readonlyLeaseIds.length, 1);
+  assert.equal(hub.getHostIdByWindowId(303), "host-a");
+  hostA.agent.emitFrame(WORKSPACE, makeWireFrame("sub-2", `conversation/${SESSION}#2`));
+  assert.equal(framesAtB.length, 2);
+  assert.equal(hostB.agent.subscribeCalls.length, 0);
+
+  // 重绑后 Host 退出仍按 hostId 正确注销（旧 windowId 捕获会漏清理）。
+  hostA.child.emit("exit");
+  assert.equal(hub.describeSession(SESSION), undefined);
+  assert.equal(idleHosts.length, 0);
+});
+
+test("detach does not retain host without readonly leases; retained host reports idle on last release", async () => {
+  const idleHosts: string[] = [];
+  const hub = new SessionResidentHub({
+    onRetainedHostIdle: (hostId) => idleHosts.push(hostId),
+  });
+  const hostA = createHostNode(hub, "host-a", 101);
+  const hostB = createHostNode(hub, "host-b", 202);
+  await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a") as never);
+  assert.equal(hub.detachHostWindowIfRetained(101), null);
+  assert.equal(hub.isHostDetached("host-a"), false);
+  assert.equal(hub.describeSession(SESSION)?.ownerHostId, "host-a");
+
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-b") as never);
+  assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
+  await hostB.wrapped.unsubscribeConversationV4({
+    workspacePath: WORKSPACE,
+    subscriptionId: "sub-2",
+  } as never);
+  assert.deepEqual(idleHosts, ["host-a"]);
+});
+
+test("pending acquire/read/resync/release settle when owner reports unavailable", () => {
+  const hub = new SessionResidentHub();
+  const childA = new FakeHostProcess();
+  const childB = new FakeHostProcess();
+  hub.registerHost({ hostId: "host-a", windowId: 101, child: childA });
+  hub.registerHost({ hostId: "host-b", windowId: 202, child: childB });
+  const lastMessageOf = (child: FakeHostProcess, type: string) =>
+    [...child.mainToHost].reverse().find((message) => (message as { type?: string }).type === type);
+
+  const acquire = (child: FakeHostProcess, requestId: string, sessionId = SESSION) =>
+    child.hostPostMessage({
+      type: SessionResidentMessageTypes.Acquire,
+      requestId,
+      sessionId,
+      workspacePath: WORKSPACE,
+      options: {},
+    });
+
+  // A 成为 owner，B 建立只读 lease。
+  acquire(childA, "a-1");
+  acquire(childB, "b-1");
+  const ownerSubscribe = lastMessageOf(childA, SessionResidentMessageTypes.OwnerSubscribe) as {
+    requestId: string;
+  };
+  childA.hostPostMessage({
+    type: SessionResidentMessageTypes.OwnerSubscribeResult,
+    requestId: ownerSubscribe.requestId,
+    ok: true,
+    result: { ack: { subscriptionId: "sub-owner-1", mode: "snapshot", logEpoch: "epoch-1" } },
+  });
+  const leaseId = hub.describeSession(SESSION)?.readonlyLeaseIds[0];
+  assert.ok(leaseId);
+  assert.equal(
+    (lastMessageOf(childB, SessionResidentMessageTypes.AcquireResult) as { mode?: string }).mode,
+    "readonly",
+  );
+
+  // 三个 pending 请求都不回包，owner 上报不可用后必须全部明确收口。
+  childB.hostPostMessage({
+    type: SessionResidentMessageTypes.Resync,
+    requestId: "resync-pending",
+    leaseId,
+    base: null,
+  });
+  childB.hostPostMessage({
+    type: SessionResidentMessageTypes.Read,
+    requestId: "read-pending",
+    leaseId,
+    sessionId: SESSION,
+    workspacePath: WORKSPACE,
+    method: "conversationRowsRangeV4",
+    params: {},
+  });
+  childA.hostPostMessage({
+    type: SessionResidentMessageTypes.OwnerUnavailable,
+    sessionId: SESSION,
+    workspacePath: WORKSPACE,
+    reason: "stopping",
+  });
+
+  const resyncResult = lastMessageOf(childB, SessionResidentMessageTypes.ResyncResult) as {
+    requestId?: string;
+    ok?: boolean;
+    code?: string;
+  };
+  assert.equal(resyncResult.requestId, "resync-pending");
+  assert.equal(resyncResult.ok, false);
+  assert.equal(resyncResult.code, "sessionResidentOwnerUnavailable");
+  const readResult = lastMessageOf(childB, SessionResidentMessageTypes.ReadResult) as {
+    requestId?: string;
+    ok?: boolean;
+    code?: string;
+  };
+  assert.equal(readResult.requestId, "read-pending");
+  assert.equal(readResult.ok, false);
+  assert.equal(readResult.code, "sessionResidentOwnerUnavailable");
+  assert.equal(
+    lastMessageOf(childB, SessionResidentMessageTypes.ReadonlyUnavailable) !== undefined,
+    true,
+  );
+
+  // 未完成的 release 在 owner 不可用时也明确成功收口。
+  const SESSION_RELEASE = "session-release";
+  acquire(childA, "a-rel", SESSION_RELEASE);
+  acquire(childB, "b-rel", SESSION_RELEASE);
+  const releaseOwnerSubscribe = lastMessageOf(
+    childA,
+    SessionResidentMessageTypes.OwnerSubscribe,
+  ) as { requestId: string };
+  childA.hostPostMessage({
+    type: SessionResidentMessageTypes.OwnerSubscribeResult,
+    requestId: releaseOwnerSubscribe.requestId,
+    ok: true,
+    result: { ack: { subscriptionId: "sub-owner-rel", mode: "snapshot", logEpoch: "epoch-rel" } },
+  });
+  const releaseLeaseId = hub.describeSession(SESSION_RELEASE)?.readonlyLeaseIds[0];
+  assert.ok(releaseLeaseId);
+  childB.hostPostMessage({
+    type: SessionResidentMessageTypes.Release,
+    requestId: "release-pending",
+    leaseId: releaseLeaseId,
+  });
+  childA.hostPostMessage({
+    type: SessionResidentMessageTypes.OwnerUnavailable,
+    sessionId: SESSION_RELEASE,
+    workspacePath: WORKSPACE,
+    reason: "stopping",
+  });
+  const releaseResult = lastMessageOf(childB, SessionResidentMessageTypes.ReleaseResult) as {
+    requestId?: string;
+    ok?: boolean;
+  };
+  assert.equal(releaseResult.requestId, "release-pending");
+  assert.equal(releaseResult.ok, true);
+
+  // 未完成的只读 acquire 也明确失败，不悬挂。
+  const SESSION_TWO = "session-2";
+  acquire(childA, "a-2", SESSION_TWO);
+  acquire(childB, "b-2", SESSION_TWO);
+  childA.hostPostMessage({
+    type: SessionResidentMessageTypes.OwnerUnavailable,
+    sessionId: SESSION_TWO,
+    workspacePath: WORKSPACE,
+    reason: "stopping",
+  });
+  const acquireResult = lastMessageOf(childB, SessionResidentMessageTypes.AcquireResult) as {
+    requestId?: string;
+    ok?: boolean;
+    code?: string;
+  };
+  assert.equal(acquireResult.requestId, "b-2");
+  assert.equal(acquireResult.ok, false);
+  assert.equal(acquireResult.code, "sessionResidentOwnerUnavailable");
+  assert.equal(hub.describeSession(SESSION_TWO), undefined);
+});

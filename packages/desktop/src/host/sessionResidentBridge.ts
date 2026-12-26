@@ -295,6 +295,20 @@ export function createSessionResidentBridge(
       return;
     }
     if (message.mode === "owner") {
+      // 显式重新 subscribe 拿到写 owner（旧 owner 已退出/释放）：清掉本 Host 残留的只读映射与
+      // unavailable 缓存，否则之前只读 attach 的会话会继续被写边界拒绝、lifecycle 仍返回 faulted。
+      const target: SessionResidentWorkspaceTarget = {
+        workspacePath: pending.input.workspacePath,
+        ...(pending.input.workspaceIdentity
+          ? { workspaceIdentity: pending.input.workspaceIdentity }
+          : {}),
+      };
+      const key = sessionResidentSessionKeyOf(target, pending.input.sessionId);
+      const previousLeaseId = readonlyLeaseBySessionKey.get(key);
+      if (previousLeaseId) removeSubscriberLease(previousLeaseId);
+      readonlySessionKeys.delete(key);
+      unavailableLifecycleBySessionKey.delete(key);
+      lifecycleRevisionBySessionKey.delete(key);
       pending.resolve({ mode: "owner" });
       return;
     }

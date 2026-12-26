@@ -282,8 +282,9 @@ UI v4（`packages/ui/src/v4/**`）本切片**无需新增投影/事件类型**�
 
 ## 9. 明确未完成项（本切片不假装完成）
 
-- **完整常驻 daemon**：Host/CLI 仍随窗口生命周期；owner 窗口关闭后会话随 owner Host 退出，
-  不提供脱离窗口的常驻 server。
+- **完整常驻 daemon**：Host/CLI 仍随窗口生命周期；owner 窗口关闭且**没有**只读订阅者时
+  会话随 owner Host 退出，不提供无条件脱离窗口的常驻 server（窗口关闭保留仅覆盖仍有只读
+  lease 的 owner Host，见 §10）。
 - **断线自动恢复**：owner 短暂不可用后不自动重连/重放；订阅者停留在不可用错误，需显式重开。
 - **跨窗口写接管 / lease 转移**：不实现只读→写升级、owner 迁移或显式 take-over；写 owner
   仅由首次 acquire 建立。
@@ -296,3 +297,123 @@ UI v4（`packages/ui/src/v4/**`）本切片**无需新增投影/事件类型**�
 - **持久化/多窗口恢复**：注册表不落盘；应用重启后重新 first-wins。
 - **架构策略登记**：新目录 `packages/shared/src/session-resident` 落在未受管 `shared` 模块下，
   需由 `architecture:adopt` 或 policy 条目登记（本次按要求不改 `architecture-policy.yaml`）。
+
+## 10. 后续切片：owner 窗口关闭/重开与显式重新 attach
+
+本切片在既有最小切片上补齐 **owner 窗口关闭后的生命周期边界、显式新窗口 re-attach、
+owner windowId 更新与 pending 请求收口**，不扩大成完整 daemon。
+
+### 10.1 唯一所有者与边界
+
+- `SessionResidentHub` 仍是唯一权威所有者；保留 Host 不产生第二份 record、lease 或会话投影，
+  Host 侧 bridge 仍只是传输适配器。
+- main 是窗口关闭/保留/回收的唯一决策者：
+  - **不保留**：应用退出、强制退出、数据目录迁移中，或 owner Host 没有任何带只读 lease 的
+    owner 会话 → 按既有路径 `disposeHostProcess`；Host exit 后 `cleanupSessionResidentHostGone`
+    发送 `readonly-unavailable` 并删除 record（不转移写 owner）。
+  - **保留**：非应用退出且 owner Host 仍拥有至少一个 `readonlyLeaseIds.size > 0` 的会话 →
+    `detachHostWindowIfRetained(windowId)` 摘除窗口映射，Host 进程继续存活；record/lease 的
+    `ownerHostId` 不变，仅标记 `ownerWindowDetached=true`。保留期间只读帧与只读查询继续路由到
+    同一 `ownerHostId`，不复制/伪造任何会话状态。
+- 保留 Host 只是“仍有只读消费者的 owner Host 暂不被窗口销毁”，不是无主常驻：
+  最后一个只读 lease 消失（显式 release / owner unavailable / owner release / 订阅者 Host 退出）时，
+  `onRetainedHostIdle(hostId)` 回调 main 回收该 Host；不靠 timeout 猜测。
+- 显式新窗口 re-attach：新窗口 `dom-ready` 时 main 通过既有 `AttachServicePort` 复用保留的
+  owner Host，并把 hub 中的 Host→window 绑定、owner 记录 `ownerWindowId` 与只读 lease 路由元数据
+  更新到新窗口；不 spawn 第二个 Host/CLI，不把会话状态从旧 Host 复制到新 Host。
+- 保留 Host 被回收失败或新窗口绑定冲突时 fail closed：回收该 Host，新窗口回落正常 spawn 新 Host。
+
+### 10.2 状态与事件顺序
+
+```text
+[owner 窗口关闭]
+win "closed"
+  → main retainOwnerHostForWindowClose(child, windowId, label)
+    ├─ forceQuit / 应用退出 / 迁移中 → false → disposeHostProcess → Host exit
+    │    → hub cleanup：readonly-unavailable + 删除 record/lease + pending 全部收口
+    └─ hub.detachHostWindowIfRetained(windowId)
+         ├─ 无只读 lease → null → 走上面退出路径
+         └─ 有只读 lease → { hostId, sessionIds }
+              ├─ hostIdByWindowId 删除；host.windowId=0、detached=true
+              ├─ record.ownerWindowDetached=true；lease.ownerWindowDetached=true
+              ├─ 该 Host 作为订阅者的 lease 全部释放，并收口其订阅者侧 pending
+              └─ main 记录 retainedOwnerHosts(hostId → child/label/startupPayload)；
+                 Host 不 dispose，只读帧/查询继续按原 ownerHostId 路由
+
+[保留 Host 的显式新窗口 re-attach]
+新窗口 dom-ready（未 spawn 新 Host 前）
+  → main tryAdoptRetainedHostForWindow(win, newWindowId, label)
+     → hub.rebindHostWindow(hostId, newWindowId)
+          host.windowId=newWindowId、detached=false、hostIdByWindowId 更新
+          owner record.ownerWindowId=newWindowId、ownerWindowDetached=false
+          lease.ownerWindowId/ownerHostId 路由保持同一 ownerHostId；订阅者窗口若为该 Host 则更新
+          pending 请求以 hostId 为键继续有效，不重挂、不丢弃
+     → adoptHostProcessWindow(child, win)：切换数据库启动 relay / 导航绑定 / 消息归属窗口
+     → child.postMessage(AttachServicePort) + new renderer postMessage(ServicePort)
+     → windowHostProcessMap 新 windowId → 同一 child；taskRealtime 重新绑定同一 hostId
+     → 不复制会话状态、不发送第二次 owner acquire
+
+[保留 Host 空闲回收]
+最后一个只读 lease 被 release / owner unavailable / owner release / 订阅者 Host 退出
+  → maybeNotifyRetainedHostIdle(hostId)（detached 且无带 lease 的 owner 会话）
+  → onRetainedHostIdle(hostId) → main disposeHostProcess → Host exit → cleanup（无 lease 时静默删 record）
+
+[owner Host 已退出后的显式重开]
+owner 窗口关闭（无只读 lease）→ Host exit → subscriber 收到 readonly-unavailable + faulted
+  → 不自动 acquire / 不自动升级写
+用户显式重新 subscribe（Host B wrapper → bridge.acquire）
+  → main 无 record → first-wins 授予 Host B owner
+  → Host B bridge 清掉该 session 残留 readonly lease 映射/unavailable 缓存
+  → 本地 base.subscribeConversationV4 成功；后续写/读/lifecycle 走本地 owner 路径
+  → 不补造旧帧/快照；若本地订阅失败仍按既有 OwnerRelease 撤销 owner record
+```
+
+### 10.3 pending 请求收口
+
+- owner 窗口关闭但 Host 保留：
+  - 被关闭窗口作为**订阅者**留下的 pending acquire/resync/read/release 明确收口：
+    acquire/read/resync 回对应错误（`sessionResidentHostUnavailable` / `ownerUnavailable`），
+    release 回成功；对应 pending owner-subscribe 取消并清理 lease。
+  - 其他存活订阅者发往保留 owner Host 的 pending 请求继续按 `hostId` 有效；Host 退出时由
+    `cleanupSessionResidentHostGone` 统一失败/完成，不悬挂。
+- owner 上报 `owner-unavailable`：
+  - 该 session 的 pending acquire（pending-owner-subscribe）回 `ownerUnavailable`；
+  - 受影响 lease 的 pending resync 回 `ownerUnavailable`；pending read 按 sessionId 回错误；
+  - 该 session 已发起的 pending release 回成功（lease 已摘除）；随后发送 `readonly-unavailable`。
+- 显式 release：该 lease 的 pending resync/release 立即收口，不等待 owner 回包。
+- 重绑 windowId 不改变 hostId：listener 只注册一次（message/exit 绑定按 hostId），
+  Host exit 按 hostId 注销（修复捕获旧 windowId 在重绑后漏清理 owner/lease 的 bug）；
+  重绑/回收不创建新 timer。
+
+### 10.4 文件与验收（本切片）
+
+| 文件 | 本切片职责 |
+| --- | --- |
+| `packages/desktop/src/main/sessionResidentHubTypes.ts` | `detached`/`ownerWindowDetached`/lease ownerWindowId/保留回收 option 类型 |
+| `packages/desktop/src/main/sessionResidentHub.ts` | `detachHostWindowIfRetained`、`rebindHostWindow`、按 hostId 注销、pending 收口与 idle 回调 |
+| `packages/desktop/src/main/desktopHostProcess.ts` | `adoptHostProcessWindow` 切换保留 Host 的窗口绑定（启动 relay/导航/消息归属） |
+| `packages/desktop/src/main/desktopWindowLifecycle.ts` | 窗口关闭保留决策回调、新窗口 `dom-ready` 显式 re-attach 回调 |
+| `packages/desktop/src/main/index.ts` | retainedOwnerHosts 登记/回收、应用退出纳入清理、显式 adopt 与 hub rebind |
+| `packages/desktop/src/host/sessionResidentBridge.ts` | 显式 re-acquire 为 owner 时清理旧 readonly 映射与 unavailable 缓存 |
+| `packages/desktop/test/sessionResidentAttach.test.ts` | 定向回归：显式重开、保留/重绑/无状态复制、无 lease 不保留、idle 回收、pending 收口 |
+
+验收场景（已加入定向测试，10/10 通过）：
+
+1. owner 退出后不自动转移写；显式重新 subscribe 后 Host B 获得 owner，写/读/lifecycle 走本地，
+   旧 readonly 映射与 unavailable 缓存被清理。
+2. owner 窗口关闭且存在只读 lease：`detachHostWindowIfRetained` 保留 Host，帧继续路由；
+   `rebindHostWindow` 更新 `ownerWindowId`/lease 路由，record 数不增加；重绑后 Host exit 正常注销。
+3. 无只读 lease 不保留；最后一个只读 lease 释放触发 `onRetainedHostIdle`。
+4. owner unavailable 时 pending acquire/read/resync/release 全部明确收口并下发 unavailable。
+
+### 10.5 本切片未完成项
+
+- **完整 daemon 化**：保留 Host 仅在有只读 lease 时存活；没有后台无消费者常驻、跨应用重启
+  恢复或窗口全部关闭后的后台 Session Server。
+- **保留 Host 的完整窗口级服务重绑**：仅重绑数据库启动 relay、导航与 agent attachment；
+  浏览器/插件沙箱/终端/设置等窗口级能力在旧窗口销毁后不承诺跨窗口接管（业务会话读取仍可用）。
+- **远程 workspace 会话**：保留/重绑只覆盖本地 owner 会话；窗口关闭仍按既有逻辑释放该窗口
+  的远程 workspace 会话。
+- **跨窗口写接管**：不把写 owner 转给只读订阅者；新窗口获得写能力的前提是显式 attach 回同一
+  owner Host，或旧 owner 退出后用户显式重新 subscribe 触发 first-wins。
+- **自动重连/重放与完整流控**：订阅不可用仍需用户显式重开；只读流控/背压透传仍未实现。
