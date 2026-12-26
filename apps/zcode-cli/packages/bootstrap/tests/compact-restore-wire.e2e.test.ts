@@ -99,6 +99,8 @@ describe.skipIf(process.platform === "win32")("compaction restore over the wire"
           return toolCall("toolu_bg", "Bash", {
             command: "sleep 30",
             description: "wire sleep",
+            // Wave 0.1：Bash 模型调用必须带顶层字符串 intent。
+            intent: "start the background sleep fixture for compaction restore",
             run_in_background: true,
           });
         }

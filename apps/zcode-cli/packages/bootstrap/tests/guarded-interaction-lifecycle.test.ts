@@ -37,6 +37,13 @@ const questionInput = {
     },
   ],
 };
+// Wave 0.1：Bash 模型调用必须带 intent；Wave 1.6：rm -rf 命中静态高风险门，需要具体 justification。
+const guardedRmInput = {
+  command: "rm -rf fixture",
+  intent: "exercise the guarded permission lifecycle with a high-risk command",
+  justification:
+    "Remove the throwaway fixture directory to verify guarded permission lifecycle behavior.",
+};
 
 function harness(
   options: {
@@ -127,7 +134,7 @@ function harness(
     });
   const run = (
     name = "Bash",
-    input: unknown = { command: "rm -rf fixture" },
+    input: unknown = guardedRmInput,
     signal?: AbortSignal,
   ) => executor.execute({ id: createToolCallId("guarded-wire-tool"), name, input }, { signal });
   return {
@@ -182,7 +189,7 @@ describe("Guarded real executor → protocol broker → V4 command → result", 
         return { decision: "modify", modifiedInput: { command: "git reset --hard" } };
       },
     });
-    const result = await h.run("Bash", { command: "rm -rf fixture" }, controller.signal);
+    const result = await h.run("Bash", guardedRmInput, controller.signal);
     expect(result.error?.type).toBe(CoreErrorType.ToolCancelled);
     expect(h.requests).toHaveLength(1);
     expect(h.execution).not.toHaveBeenCalled();
@@ -274,7 +281,7 @@ describe("Guarded real executor → protocol broker → V4 command → result", 
   it("cancellation racing with approval still prevents execution", async () => {
     const h = harness();
     const controller = new AbortController();
-    const pending = h.run("Bash", { command: "rm -rf fixture" }, controller.signal);
+    const pending = h.run("Bash", guardedRmInput, controller.signal);
     await vi.waitFor(() => expect(h.requests).toHaveLength(1));
     const id = h.requests[0]!.requestId;
     const response = h.answer(id, { optionId: "allowOnce" });

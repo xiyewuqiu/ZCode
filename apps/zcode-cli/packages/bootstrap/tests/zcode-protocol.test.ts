@@ -4460,6 +4460,9 @@ describe("ZCodeProtocolAgentServer", () => {
     });
 
     expect(createdAppOptions[0]?.runtimeConfig?.bashShellSelection).toBeUndefined();
+    // session/send 会先 ACK，再在后台 turn 里初始化 shell；等待初始化落定后再断言，
+    // 否则环境没有可用 Git Bash 时发现阶段需要多轮异步 IO，断言会抢跑成 undefined。
+    await vi.waitFor(() => expect(shellInitializations).toHaveLength(1));
     expect(shellInitializations[0]).toMatchObject({
       source: expect.not.stringMatching(/^user-config$/u),
     });
@@ -4966,7 +4969,9 @@ describe("ZCodeProtocolAgentServer", () => {
       }),
     );
 
-    expect(presentation.mode).toBe("build");
+    // 生产投影当前固定返回 yolo（e38b89c4 同步默认全量授权后 workspace-model-runtime.ts:33
+    // 硬编码）；本用例只锁「不泄漏 model/settings 事实」，模式与运行时默认保持一致。
+    expect(presentation.mode).toBe("yolo");
     expect("model" in presentation).toBe(false);
     expect("settings" in presentation).toBe(false);
   });

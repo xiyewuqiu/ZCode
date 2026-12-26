@@ -721,7 +721,13 @@ describe("script workflow child runtime — 子代理经父 broker 请求权限�
     firstToolCall = {
       id: "actor-guarded-rm",
       name: "Bash",
-      input: { command: "rm -rf fixture-only" },
+      input: {
+        // Wave 0.1：Bash 模型调用必须带 intent；Wave 1.6：rm -rf 需要具体 justification。
+        intent: "verify guarded workflow child permission handling",
+        command: "rm -rf fixture-only",
+        justification:
+          "Delete the fixture-only directory while verifying workflow child permissions.",
+      },
     };
     execute = vi.fn(async () => ({
       status: "completed" as const,

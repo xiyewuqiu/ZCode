@@ -570,7 +570,15 @@ function providerRegistry(baseUrl: string): ProviderRegistry {
 
 function bashCall(id: string, input: Record<string, unknown>): Reply {
   return {
-    content: [{ type: "tool_use", id, name: "Bash", input: { description: id, ...input } }],
+    content: [
+      {
+        type: "tool_use",
+        id,
+        name: "Bash",
+        // Wave 0.1：Bash 是写/执行类工具，模型调用必须带顶层字符串 intent；executor 会摘掉它。
+        input: { description: id, intent: `Run the Bash wire fixture call ${id}`, ...input },
+      },
+    ],
     stop: "tool_use",
   };
 }

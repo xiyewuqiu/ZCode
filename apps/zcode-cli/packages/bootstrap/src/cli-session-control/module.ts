@@ -620,13 +620,13 @@ export function createCliSessionControlRuntime(
             return rejected("Fork requires an idle owner to validate independent permissions");
           try {
             const stored = await options.sessionStore.getSession(source.app.sessionId);
-            // 现有 stable fork 原子 bundle 会复制 permission；yolo 不会清掉 allow/deny/ask。
-            // 无安全清除参数前只允许无持久权限规则、无后台写者的 idle 来源，绝不在 adapter 改库。
+            // stable fork 会复制 permission；只允许无持久规则/无后台写者的 idle 来源（build/yolo）。
             if (
               !stored ||
               source.app.runtime.hasRunningBackgroundTasks() ||
               Object.keys(stored.permission ?? {}).some((key) => key !== "mode") ||
-              (stored.permission?.mode && stored.permission.mode !== "yolo")
+              (stored.permission?.mode &&
+                !["build", "yolo"].includes(stored.permission.mode))
             )
               return rejected(
                 "Stable fork cannot copy session permission rules into an independent root",
@@ -642,7 +642,7 @@ export function createCliSessionControlRuntime(
               !boundary.info.anchor?.turnId
             )
               return rejected("Message has no verifiable stable assistant boundary");
-            if (boundary.info.mode !== "yolo")
+            if (boundary.info.mode !== "build" && boundary.info.mode !== "yolo")
               return rejected(
                 "Stable fork cannot copy historical permission mode into an independent root",
               );

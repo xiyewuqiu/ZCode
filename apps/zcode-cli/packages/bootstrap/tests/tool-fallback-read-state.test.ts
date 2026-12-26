@@ -73,7 +73,14 @@ describe("fallback Read snapshots through SQLite", () => {
               toolCall: {
                 id: "edit",
                 name: "Edit",
-                input: { file_path: file, old_string: "new content", new_string: "edited content" },
+                // Wave 0.1：写/执行工具必须带顶层 intent；缺字段会在 executor 入口被拒收，
+                // 后续 stale guard 与文件写入都不会发生。
+                input: {
+                  intent: "replace old content with the reviewed text in target.txt",
+                  file_path: file,
+                  old_string: "new content",
+                  new_string: "edited content",
+                },
               },
             };
             yield { type: "finish", finishReason: "tool-calls", usage: {} };

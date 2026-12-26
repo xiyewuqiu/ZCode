@@ -67,7 +67,13 @@ describe("guarded workflow runtime ingress", () => {
                   {
                     id: "guarded-workflow-rm",
                     name: "Bash",
-                    input: { intent: "test call", command: "rm -rf fixture-only" },
+                    input: {
+                      intent: "test call",
+                      command: "rm -rf fixture-only",
+                      // Wave 1.6：rm -rf 命中静态高风险门，需要具体的 justification（≥25 字）。
+                      justification:
+                        "Delete the fixture-only directory while verifying guarded workflow child permissions.",
+                    },
                   },
                 ],
               };

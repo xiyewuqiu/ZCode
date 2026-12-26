@@ -907,16 +907,25 @@ describe("Activity 完整历史事务", () => {
       ]);
       const frame = publisher.flush(subscriber.ack.subscriptionId);
       if (frame?.payload.kind !== "deltas") throw new Error("expected deltas");
+      // 回退后实得 0 的现场证据（与上一条 1 同源）：TurnStarted(2) 已把 old-seed /
+      // new-seed / shared-seed 记入 activityAvatarDismissed（at=TurnStarted(2) 时间戳），
+      // 回退只撤销来源全部被移除的 new-seed 与 new-live；old-seed（无行旧 child）和
+      // shared-seed（仍有 old-message 来源）身份保留，但两者 endedAt=1 早于头像批次边界，
+      // 仍属于历史，不重新计入当前批。new-live 是唯一计入当前批的成功项，被回退撤销后
+      // completedActivityCount 从 1 归 0。保留身份与保留计数的语义分开验证。
       expect(frame.payload.deltas).toContainEqual(
         expect.objectContaining({
           op: "state.updated",
-          patch: expect.objectContaining({ completedActivityCount: 2 }),
+          patch: expect.objectContaining({ completedActivityCount: 0 }),
         }),
       );
       const reconnect = publisher.subscribe({ connectionId: "reconnect", deliveryProfile }).frame;
       if (reconnect?.payload.kind !== "snapshot") throw new Error("expected snapshot");
-      expect(reconnect.payload.snapshot.completedActivityCount).toBe(2);
+      expect(reconnect.payload.snapshot.completedActivityCount).toBe(0);
+      // 冷夹具按真实冷恢复顺序：先重放同一条事件日志（得到相同的 New-live 批次边界和
+      // rewind 截断），再补齐持久化查询仍保留的 old-seed / shared-seed 身份。
       const cold = new ProductProjection("session-1", "cold");
+      for (const event of log.events) cold.applyEvent(event);
       cold.seedSubagents({
         revision: 1,
         childSessionIds: ["old-seed", "shared-seed"],

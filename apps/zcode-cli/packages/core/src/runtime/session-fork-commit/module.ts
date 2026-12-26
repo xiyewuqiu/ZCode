@@ -33,6 +33,11 @@ import {
 
 const MODEL_SELECTION_ENTRY_SUFFIX = ":runtime-model-selection";
 
+/** App-control fork 可安全复制的模式：无持久规则的 build/yolo（默认模式恢复 build 后不再只认 yolo）。 */
+function isForkCopyableMode(mode: unknown): boolean {
+  return mode === "build" || mode === "yolo";
+}
+
 function modelSelectionFromMessage(message: MessageWithParts): ModelSelection | undefined {
   // 隐藏提醒（如停止后的中断标记）只记 provider/model，不带 options，不是这一点的选型事实。
   if (isHiddenReminderMessage(message)) return undefined;
@@ -292,8 +297,8 @@ export function buildAtomicConversationForkBundle(
   if (
     options.sourceCommandId.startsWith("app-control-") &&
     (Object.keys(child.permission ?? {}).some((key) => key !== "mode") ||
-      (child.permission?.mode !== undefined && child.permission.mode !== "yolo") ||
-      executionState.mode !== "yolo" ||
+      (child.permission?.mode !== undefined && !isForkCopyableMode(child.permission.mode)) ||
+      !isForkCopyableMode(executionState.mode) ||
       executionState.planEnabled)
   ) {
     throw Object.assign(stableForkError("guard.appControlForkPermissionUnsafe"), {

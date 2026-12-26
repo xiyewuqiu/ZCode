@@ -2399,7 +2399,10 @@ describe("session persistence", () => {
           runtimeConfig: { workingDirectory: tempRoot },
           sessionId: createSessionId("project-mode-first"),
         });
-        await firstApp.setMode("yolo");
+        // 默认配置现在是 yolo（contracts/src/config/index.ts:297），写入方改用非默认的 build，
+        // 才能验证项目作用域隔离：same-project 读回 build，other-project 不继承、落回默认 yolo；
+        // cli-override 显式 mode=plan 时 planEnabled=true，旧格式读入的权限模式按 build 判定。
+        await firstApp.setMode("build");
         await firstApp.close?.();
 
         const restoredApp = await createZCodeApp({
@@ -2411,7 +2414,7 @@ describe("session persistence", () => {
           },
           sessionId: createSessionId(`project-mode-${scenario}`),
         });
-        expect(restoredApp.getMode()).toBe(scenario === "same-project" ? "yolo" : "build");
+        expect(restoredApp.getMode()).toBe(scenario === "other-project" ? "yolo" : "build");
         expect(restoredApp.runtime.getPlanEnabled()).toBe(scenario === "cli-override");
         await restoredApp.close?.();
       } finally {
