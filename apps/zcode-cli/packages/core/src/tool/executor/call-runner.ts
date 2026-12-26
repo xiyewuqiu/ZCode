@@ -525,10 +525,14 @@ async function executeToolCallImpl(
     //   - hook 改写后的入参同样要被分级，hook 放行不能跳过静态风险；
     //   - 高风险又会在 permission 被拒时，模型先拿到可自修的 justification 错误，不必先弹确认窗。
     // 低/中风险在这里什么都不做，输入、事件与 permission 流程保持原样；分级不替代决策矩阵。
+    // 项目 Memory 根是 ZCode 自己的受信写目录：Memory extraction 的内部 Write/Edit 没有模型
+    // justification，不能因为落在 workspace 外就被越界写门拦下。
+    const memoryRoot = deps.getMemoryRoot?.();
     const riskAssessment = assessToolRisk({
       toolName: canonicalToolCall.name,
       input: executionInput,
       workspaceDirectory: deps.getWorkspaceRoot(),
+      ...(memoryRoot ? { allowedWriteRoots: [memoryRoot] } : {}),
     });
     if (riskAssessment.requiresJustification) {
       const justificationValidation = validateToolJustification(toolJustification);

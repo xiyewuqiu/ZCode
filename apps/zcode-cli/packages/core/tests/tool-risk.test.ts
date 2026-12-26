@@ -260,6 +260,25 @@ describe("path boundaries", () => {
     expect(write("/etc/hosts").reasons).toContain("system-directory-write");
   });
 
+  it("exempts trusted allowed write roots but still flags system writes", () => {
+    const memoryRoot = "/storage/memories/projects/project-abc/memory";
+    const assessment = assessToolRisk({
+      toolName: "Write",
+      input: { file_path: `${memoryRoot}/MEMORY.md`, content: "x" },
+      workspaceDirectory: "/workspace",
+      allowedWriteRoots: [memoryRoot],
+    });
+    expect(assessment).toEqual({ level: "low", reasons: [], requiresJustification: false });
+
+    const system = assessToolRisk({
+      toolName: "Write",
+      input: { file_path: "/etc/hosts", content: "x" },
+      workspaceDirectory: "/workspace",
+      allowedWriteRoots: ["/etc"],
+    });
+    expect(system.reasons).toContain("system-directory-write");
+  });
+
   it("detects ApplyPatch headers for system and outside writes", () => {
     const patch = (path: string): string =>
       `*** Begin Patch\n*** Update File: ${path}\n@@\n-old\n+new\n*** End Patch`;

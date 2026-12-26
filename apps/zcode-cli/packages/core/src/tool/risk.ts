@@ -16,6 +16,11 @@ export interface ToolRiskInput {
   input: unknown;
   /** 工作区根；只有提供时才能判断「写到工作区外」。 */
   workspaceDirectory?: string | undefined;
+  /**
+   * 受信的额外写根（如项目 Memory 根）：落在这些根内的写入不算越界写，
+   * 但系统目录规则仍优先。用于 Memory extraction 等内部执行器的 Write/Edit。
+   */
+  allowedWriteRoots?: readonly string[] | undefined;
 }
 
 export interface ToolRiskAssessment {
@@ -162,6 +167,7 @@ export function assessToolRisk(request: ToolRiskInput): ToolRiskAssessment {
   const toolName = request.toolName.trim().toLowerCase();
   const record = asInputRecord(request.input);
   const workspace = normalizeWorkspace(request.workspaceDirectory);
+  const allowedWriteRoots = normalizeAllowedWriteRoots(request.allowedWriteRoots, workspace);
   const command = toolName === "bash" ? readStringField(record, "command") : undefined;
   const code = toolName === "noderepl" || toolName === "js" ? readStringField(record, "code") : undefined;
   // 嵌套 shell（bash -c / cmd /c / powershell -Command）的 payload 也要过同一组规则；
@@ -187,8 +193,8 @@ export function assessToolRisk(request: ToolRiskInput): ToolRiskAssessment {
   ) hit("system-directory-write");
   if (
     workspace &&
-    (hasOutsideWorkspaceWrite(writePaths, undefined, workspace) ||
-      anyFacts((facts) => hasOutsideWorkspaceWrite([], facts, workspace)))
+    (hasOutsideWorkspaceWrite(writePaths, undefined, workspace, allowedWriteRoots) ||
+      anyFacts((facts) => hasOutsideWorkspaceWrite([], facts, workspace, allowedWriteRoots)))
   ) hit("outside-workspace-write");
 
   // 6–7. 凭据读取与外传
@@ -282,6 +288,19 @@ function normalizeWorkspace(workspaceDirectory: string | undefined): ResolvedPat
   if (typeof workspaceDirectory !== "string" || workspaceDirectory.trim().length === 0) return undefined;
   const resolved = resolvePath(workspaceDirectory, undefined);
   return resolved.absolute ? resolved : undefined;
+}
+
+function normalizeAllowedWriteRoots(
+  rawRoots: readonly string[] | undefined,
+  workspace: ResolvedPath | undefined,
+): ResolvedPath[] {
+  const roots: ResolvedPath[] = [];
+  for (const raw of rawRoots ?? []) {
+    if (typeof raw !== "string" || raw.trim().length === 0) continue;
+    const resolved = resolvePath(raw, workspace);
+    if (resolved.absolute) roots.push(resolved);
+  }
+  return roots;
 }
 
 /**
@@ -789,12 +808,15 @@ function hasOutsideWorkspaceWrite(
   writePaths: string[],
   facts: CommandFacts | undefined,
   workspace: ResolvedPath,
+  allowedWriteRoots: readonly ResolvedPath[],
 ): boolean {
   const outside = (raw: string, resolvedPath?: ResolvedPath): boolean => {
     const resolved = resolvedPath ?? resolvePath(raw, workspace);
     // `cd /tmp && echo x > f`：目标本身是相对名，必须按解析后的 cwd 判断临时目录豁免。
     if (isTempPath(raw) || isDevicePath(raw) || isTempPath(resolved.text) || isDevicePath(resolved.text)) return false;
     if (!resolved.absolute) return false;
+    // 受信写根（项目 Memory）：内部记忆读写不是模型越界写，不要求 justification。
+    if (allowedWriteRoots.some((root) => isWithinRoot(resolved, root))) return false;
     // 系统目录即使落在工作区外也由 system-directory-write 负责；这里只补齐其余越界写入。
     return isSystemPath(resolved.text) || !isWithinRoot(resolved, workspace);
   };

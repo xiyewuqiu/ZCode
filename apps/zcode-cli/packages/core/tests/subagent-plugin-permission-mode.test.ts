@@ -73,7 +73,15 @@ function runPluginChild(
               text: "",
               usage,
               toolCalls: [
-                { id: "plugin-child-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
+                {
+                  id: "plugin-child-rm",
+                  name: "Bash",
+                  input: {
+                    intent: "test call",
+                    command: "rm -rf fixture",
+                    justification: "Clean the fixture directory for the plugin permission-mode test",
+                  },
+                },
               ],
             };
           if (!child && ++mainCalls === 1)

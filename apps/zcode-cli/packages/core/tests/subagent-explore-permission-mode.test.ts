@@ -137,7 +137,14 @@ async function runExploreChild(input: {
 
 // Wave 0.1 起 Bash 是 requiresIntent 工具：不带 intent 的调用在 executor 入口就以
 // missing_intent 被拒，根本走不到权限判定。这里补齐 intent，才能测到本文件关心的权限继承。
-const WRITE = { name: "Bash", input: { command: "rm -rf fixture", intent: "clean fixture" } } as const;
+const WRITE = {
+  name: "Bash",
+  input: {
+    command: "rm -rf fixture",
+    intent: "clean fixture",
+    justification: "Clean the fixture directory for the subagent permission-mode test",
+  },
+} as const;
 const READ = {
   name: "Bash",
   input: { command: "grep -n needle file.txt", intent: "inspect file" },
@@ -379,7 +386,15 @@ describe("resumed subagent recomputes its mode from the parent", () => {
                 text: "",
                 usage,
                 toolCalls: [
-                  { id: "resumed-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
+                  {
+                    id: "resumed-rm",
+                    name: "Bash",
+                    input: {
+                      intent: "test call",
+                      command: "rm -rf fixture",
+                      justification: "Clean the fixture directory for the subagent permission-mode test",
+                    },
+                  },
                 ],
               };
             if (childCalls === 3) resumedRequests.push(JSON.stringify(request));
@@ -534,7 +549,15 @@ describe("resumed subagent recomputes its mode from the parent", () => {
                 text: "",
                 usage,
                 toolCalls: [
-                  { id: "resumed-rm", name: "Bash", input: { intent: "test call", command: "rm -rf fixture" } },
+                  {
+                    id: "resumed-rm",
+                    name: "Bash",
+                    input: {
+                      intent: "test call",
+                      command: "rm -rf fixture",
+                      justification: "Clean the fixture directory for the subagent permission-mode test",
+                    },
+                  },
                 ],
               };
             if (childCalls === 3) resumedRequests.push(JSON.stringify(request));
