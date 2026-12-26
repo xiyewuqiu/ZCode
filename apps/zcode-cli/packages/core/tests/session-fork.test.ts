@@ -646,9 +646,8 @@ describe("session fork history", () => {
       permission: { mode: "yolo" },
       rejected: true,
     },
-    // 修复原因（2026-12-20）：e38b89c4 把 session-fork-commit/module.ts:292-299 的 app-control
-    // 安全基线从 build 改成 yolo（默认权限模式随之改为 yolo）。原来这条 "safe" 用例是
-    // build+build，现在会被 guard 拒绝；基线的正例必须是 yolo 两端一致。
+    // 默认模式恢复 build 后，正例同时锁 build+build 与 yolo+yolo 两端一致；不一致仍拒。
+    { command: "app-control-safe-build", mode: "build", permission: { mode: "build" }, rejected: false },
     { command: "app-control-safe", mode: "yolo", permission: { mode: "yolo" }, rejected: false },
   ])(
     "stable fork owner checks the exact permission bundle for $command",

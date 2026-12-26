@@ -297,7 +297,9 @@ export function buildAtomicConversationForkBundle(
   if (
     options.sourceCommandId.startsWith("app-control-") &&
     (Object.keys(child.permission ?? {}).some((key) => key !== "mode") ||
-      (child.permission?.mode !== undefined && !isForkCopyableMode(child.permission.mode)) ||
+      (child.permission?.mode !== undefined &&
+        (child.permission.mode !== executionState.mode ||
+          !isForkCopyableMode(child.permission.mode))) ||
       !isForkCopyableMode(executionState.mode) ||
       executionState.planEnabled)
   ) {

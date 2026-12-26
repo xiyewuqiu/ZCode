@@ -642,7 +642,7 @@ export function createCliSessionControlRuntime(
               !boundary.info.anchor?.turnId
             )
               return rejected("Message has no verifiable stable assistant boundary");
-            if (boundary.info.mode !== "build" && boundary.info.mode !== "yolo")
+            if ((boundary.info.mode !== "build" && boundary.info.mode !== "yolo") || (stored.permission?.mode && stored.permission.mode !== boundary.info.mode))
               return rejected(
                 "Stable fork cannot copy historical permission mode into an independent root",
               );

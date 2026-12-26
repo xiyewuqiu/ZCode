@@ -422,6 +422,8 @@ describe("Context Engine v3 kernel (M1 literal/regex, M2 lifecycle, M3 language 
     await rm(cacheDir, { recursive: true, force: true });
 
     const second = createContextEngine({ cacheDir });
+    // 查询会 kick 后台重建；暂停才能把「索引缺席」固定住，否则两次查询之间索引可能又长回来。
+    if (isContextIndexLifecycle(second)) second.pause(workspace);
     try {
       const literal = await second.queryContext({
         workspacePath: workspace,
