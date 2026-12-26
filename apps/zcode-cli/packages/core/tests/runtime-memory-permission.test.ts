@@ -258,7 +258,14 @@ describe("project Memory foreground permission", () => {
                   {
                     id: "write-custom-memory",
                     name: "Write",
-                    input: { intent: "test call", content: "prefers short answers\n", file_path: target },
+                    input: {
+                      intent: "test call",
+                      content: "prefers short answers\n",
+                      file_path: target,
+                      // 该自定义根不在项目 Memory 根下，属于高风险越界写；补 justification
+                      // 以走到本用例要验证的「无权限提示直接写」路径。
+                      justification: "Write the reviewer preference into the explicit custom memory root",
+                    },
                   },
                 ],
                 usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
