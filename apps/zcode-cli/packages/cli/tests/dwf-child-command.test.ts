@@ -89,7 +89,7 @@ test("runs the sandbox child from the entry file and writes the NDJSON completio
 
     const exitCode = await run(ctx);
 
-    assert.equal(exitCode, 0);
+    assert.equal(exitCode, 0, stderr());
     assert.equal(stderr(), "");
     const lines = stdout()
       .split("\n")
@@ -111,7 +111,7 @@ test("reports a lowered-body syntax error as an error completion, not a crash", 
 
     const exitCode = await run(ctx);
 
-    assert.equal(exitCode, 0);
+    assert.equal(exitCode, 0, stderr());
     assert.equal(stderr(), "");
     const message = JSON.parse(stdout().trim());
     assert.equal(message.kind, "complete");

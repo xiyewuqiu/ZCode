@@ -527,7 +527,7 @@ export function spawnHostProcess(
       void (
         handler
           ? handler({
-              hostWindow,
+              win: hostWindow,
               requestId,
               controlScopeId: result.data.controlScopeId,
               browserId: result.data.browserId,

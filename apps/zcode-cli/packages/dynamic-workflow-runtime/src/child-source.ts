@@ -374,7 +374,7 @@ Math.random = function () {
     __checkStalled: () => boolean;
   };
   sandbox.__argsJson = JSON.stringify(payload.args ?? {});
-  sandbox.__runJson = JSON.stringify(payload.run);
+  sandbox.__runJson = JSON.stringify(payload.run ?? {});
   sandbox.__send = (line) => {
     if (typeof line === "string") deps.stdout.write(line + "\n");
   };
