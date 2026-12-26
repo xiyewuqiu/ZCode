@@ -20,6 +20,13 @@ import {
 import { cleanupPackagedSourcemaps } from "./scripts/packaged-sourcemap-cleanup.mjs";
 import { pruneIncompatiblePlatformPackages } from "./scripts/packaged-platform-dependency-prune.mjs";
 import { getTargetPlatform } from "./scripts/target-platform.mjs";
+import {
+  DEFAULT_LINUX_PACKAGE_FORMATS,
+  DEFAULT_MAC_PACKAGE_FORMATS,
+  resolveElectronBuilderTargetsForFormats,
+  resolvePackageFormats,
+} from "./scripts/platform-package-formats.mjs";
+import { resolvePlatformSigningPlan } from "./scripts/platform-signing.mjs";
 import { buildAttachmentFileAssociations, ATTACHMENT_FILE_ASSOCIATION_GROUPS } from "./scripts/attachment-file-associations.mjs";
 import {
   assertMacPackagedInfoPlist,
@@ -57,6 +64,16 @@ import { replaceAppAsarFromStaging } from "./scripts/app-asar-repack.mjs";
 
 const buildMetadata = getBuildMetadata();
 const targetPlatform = getTargetPlatform();
+// 非 Windows 目标按 ZCODE_PACKAGE_FORMATS 选择产物格式；Windows 保持既有 dir + Inno 流程。
+const selectedPlatformFormats = resolvePackageFormats({ os: targetPlatform.os });
+const macPackageTargets = resolveElectronBuilderTargetsForFormats(
+  targetPlatform.os === "darwin" ? selectedPlatformFormats : DEFAULT_MAC_PACKAGE_FORMATS,
+);
+const linuxPackageTargets = resolveElectronBuilderTargetsForFormats(
+  targetPlatform.os === "linux" ? selectedPlatformFormats : DEFAULT_LINUX_PACKAGE_FORMATS,
+);
+// 只按环境变量是否存在决定是否签名/公证；空凭据产未签名产物，绝不输出凭据值。
+const macSigningPlan = resolvePlatformSigningPlan({ os: "darwin", env: process.env });
 // 修复原因：Windows Chrome 导入入口已暂时隐藏，默认安装包不应继续携带、签名或校验原生 helper。
 // 代码和完整供应链保留在显式 opt-in 后，便于未来恢复而不影响当前发布流程。
 const shouldPackageWindowsBrowserImportHelper =
@@ -700,23 +717,23 @@ export default {
         }
       : {}),
   },
-  // macOS 最小切片刻意只产未签名 dir 包：dmg/zip 与签名/公证留待后续切片。
-  // 顶层 protocols / fileAssociations 决定 Info.plist 内容，afterPack 会断言它们确实写入。
+  // macOS 默认产 dmg + zip（可选 dir）；仅在显式环境变量凭据齐全时启用签名/公证，
+  // 缺省明确产未签名产物。顶层 protocols / fileAssociations 决定 Info.plist 内容，afterPack 会断言写入。
   mac: {
-    target: ["dir"],
+    target: macPackageTargets,
     artifactName: buildDesktopArtifactName("mac"),
-    identity: null,
-    hardenedRuntime: false,
+    ...(macSigningPlan.signingEnabled ? {} : { identity: null }),
+    hardenedRuntime: macSigningPlan.signingEnabled,
     gatekeeperAssess: false,
-    notarize: false,
+    notarize: macSigningPlan.notarizationEnabled,
     icon: "build/icon.png",
     category: MAC_APP_CATEGORY,
     minimumSystemVersion: MAC_APP_MINIMUM_SYSTEM_VERSION,
   },
-  // Linux 最小切片只产 dir 包（AppImage/deb 留待后续切片）；图标、桌面入口与可执行名
-  // 统一由 platform-package-assets.mjs 提供，afterPack 再校验并写入解包目录的 .desktop。
+  // Linux 默认产 AppImage + deb（可选 dir）；明确不做 GPG/仓库签名。
+  // 图标、桌面入口与可执行名统一由 platform-package-assets.mjs 提供，afterPack 再校验并写入解包目录的 .desktop。
   linux: {
-    target: ["dir"],
+    target: linuxPackageTargets,
     artifactName: buildDesktopArtifactName("linux"),
     executableName: desktopProductIdentity.linuxExecutableName,
     icon: "build/icon.png",

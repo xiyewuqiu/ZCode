@@ -23,9 +23,22 @@ import {
   runCommandAndReadStdout,
 } from "../../../scripts/spawn-command.mjs";
 import { resolveIntranetDepsBaseUrl } from "../../../scripts/intranetDefaults.mjs";
+import { loadBuiltinProviderConfig } from "../../../scripts/builtin-provider-config.mjs";
 import { buildInnoInstaller } from "./build-inno-installer.mjs";
 import { runPlatformPackagePreflight } from "./platform-package-assets.mjs";
 import { resolveTargetPlatform } from "./target-platform.mjs";
+import {
+  resolvePackageFormats,
+  resolveExpectedPackageArtifactFileNames,
+  resolvePackageArtifactExtension,
+} from "./platform-package-formats.mjs";
+import { formatPlatformSigningStatus, resolvePlatformSigningPlan } from "./platform-signing.mjs";
+import { writePlatformUpdateMetadata } from "./platform-update-metadata.mjs";
+import { getBuildMetadata } from "./build-metadata.mjs";
+import {
+  resolveDesktopArtifactSuffix,
+  resolveDesktopProductIdentity,
+} from "./desktop-product-identity.mjs";
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const workspaceRoot = resolve(desktopRoot, "../..");
@@ -79,7 +92,6 @@ const archBuilderFlagMap = {
 
 const artifactExtensionsByOs = {
   win: [".exe"],
-  // 当前最小切片 mac/linux 只产 dir；保留扩展名表给后续 dmg/zip/AppImage/deb 目标。
   mac: [".dmg", ".zip"],
   linux: [".appimage", ".deb", ".tar.gz", ".zip"],
 };
@@ -182,10 +194,17 @@ export function createElectronBuilderBinariesMirrorEnv(mirror) {
   };
 }
 
-export function createBundleProcessEnvs({ os, arch, electronMirror, electronBuilderMirror }) {
+export function createBundleProcessEnvs({
+  os,
+  arch,
+  electronMirror,
+  electronBuilderMirror,
+  formats = [],
+}) {
   const commonEnv = {
     ZCODE_TARGET_OS: os,
     ZCODE_TARGET_ARCH: arch,
+    ...(formats.length > 0 ? { ZCODE_PACKAGE_FORMATS: formats.join(",") } : {}),
     ...createElectronRuntimeMirrorEnv(electronMirror),
   };
   const clearedElectronBuilderEnv = createElectronBuilderBinariesMirrorEnv("");
@@ -259,12 +278,16 @@ function printHelp() {
   pnpm bundle:desktop
   pnpm bundle:desktop -- --os win --arch x64
   pnpm bundle:desktop -- --os mac --arch arm64
+  pnpm bundle:desktop -- --os mac --arch arm64 --formats dmg,zip
   pnpm bundle:desktop -- --os linux --arch x64
+  pnpm bundle:desktop -- --os linux --arch x64 --formats AppImage,deb
+  pnpm bundle:desktop -- --os linux --arch x64 --formats dir
   pnpm bundle:desktop -- win arm64
 
 参数:
   --os, -o <win|mac|linux>     目标操作系统（默认 win）
   --arch, -a <x64|arm64>       目标 CPU 架构，默认 x64
+  --formats, -f <format,...>   mac/linux 产物格式；默认 mac=dmg,zip、linux=AppImage,deb；可选 dir 降级
   --skip-prepare               跳过 prepare:runtime-assets
   --skip-build                 跳过 pnpm build
   --dry-run                    只打印最终命令，不执行打包
@@ -272,13 +295,17 @@ function printHelp() {
 
 说明:
   - win：electron-builder 产出 dir，再由 Inno Setup 6 编译安装包。
-  - mac/linux：当前最小切片只产出未签名 dir 包；macOS 需在 macOS 宿主构建，Linux 需在 Linux 宿主构建。
-  - mac/linux 产物：dist/mac(-arm64)/*.app、dist/linux(-arm64)-unpacked/。
+  - mac：默认产出未签名/可选签名公证的 dmg + zip；需在 macOS 宿主构建。
+  - linux：默认产出 AppImage + deb（不签名）；需在 Linux 宿主构建；缺工具时可显式 --formats dir。
+  - mac/linux 产物：dist/mac(-arm64)/、dist/linux(-arm64)-unpacked/，以及所选安装包与 latest-mac.yml / latest-linux.yml。
 
 环境变量:
-  ZCODE_TARGET_OS              与 --os 等价
-  ZCODE_TARGET_ARCH            与 --arch 等价
-  INNO_SETUP_ISCC              指定 Inno Setup 6 ISCC.exe 路径
+  ZCODE_TARGET_OS             与 --os 等价
+  ZCODE_TARGET_ARCH           与 --arch 等价
+  ZCODE_PACKAGE_FORMATS       与 --formats 等价
+  CSC_LINK / CSC_KEY_PASSWORD 同时存在才启用 macOS 签名（不输出凭据值）
+  APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID 齐全才启用 macOS 公证
+  INNO_SETUP_ISCC             指定 Inno Setup 6 ISCC.exe 路径
 `);
 }
 
@@ -302,6 +329,7 @@ function parseArgs(argv) {
   const options = {
     os: process.env.ZCODE_TARGET_OS ?? null,
     arch: process.env.ZCODE_TARGET_ARCH ?? null,
+    formats: process.env.ZCODE_PACKAGE_FORMATS ?? null,
     skipPrepare: process.env.ZCODE_SKIP_PREPARE === "1",
     skipBuild: process.env.ZCODE_SKIP_BUILD === "1",
     dryRun: false,
@@ -357,6 +385,17 @@ function parseArgs(argv) {
       continue;
     }
 
+    if (arg === "-f" || arg === "--formats") {
+      options.formats = argv[index + 1] ?? "";
+      index += 1;
+      continue;
+    }
+
+    if (arg.startsWith("--formats=")) {
+      options.formats = arg.slice("--formats=".length);
+      continue;
+    }
+
     if (arg.startsWith("-")) {
       throw new Error(`不支持的参数: ${arg}`);
     }
@@ -373,10 +412,12 @@ function parseArgs(argv) {
 
   const resolvedOs = normalizeOs(options.os ?? positionalOs ?? DEFAULT_TARGET_OS);
   const resolvedArch = normalizeArch(options.arch ?? positionalArch ?? DEFAULT_TARGET_ARCH);
+  const formats = resolvePackageFormats({ os: resolvedOs, raw: options.formats ?? "" });
 
   return {
     os: resolvedOs,
     arch: resolvedArch,
+    formats,
     skipPrepare: options.skipPrepare,
     skipBuild: options.skipBuild,
     dryRun: options.dryRun,
@@ -727,8 +768,47 @@ function verifyPackagedRuntimeDependencies(os, arch) {
   verifyPackagedAsarModuleGraph({ appAsarPath });
 }
 
+function verifySelectedPackageArtifacts({
+  os,
+  arch,
+  formats,
+  productName,
+  version,
+  envSuffix,
+}) {
+  const expectedFiles = resolveExpectedPackageArtifactFileNames({
+    os,
+    arch,
+    formats,
+    productName,
+    version,
+    envSuffix,
+  });
+  if (expectedFiles.length === 0) {
+    return [];
+  }
+  const missing = expectedFiles.filter(
+    (fileName) => !existsSync(resolve(desktopDistRoot, fileName)),
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `[bundle] 所选格式的打包产物缺失 (formats=${formats.join(",")}): ${missing.join(", ")}`,
+    );
+  }
+  console.log(`[bundle] verified package artifacts: ${expectedFiles.join(", ")}`);
+  return expectedFiles;
+}
+
+async function resolveBundleProductIdentity() {
+  const builtinProviderConfig = await loadBuiltinProviderConfig();
+  return resolveDesktopProductIdentity({
+    ...process.env,
+    ZCODE_ENV: builtinProviderConfig.environment,
+  });
+}
+
 async function main() {
-  const { os, arch, skipPrepare, skipBuild, dryRun } = parseArgs(process.argv.slice(2));
+  const { os, arch, formats, skipPrepare, skipBuild, dryRun } = parseArgs(process.argv.slice(2));
   const buildArgs = [
     "exec",
     "electron-builder",
@@ -739,16 +819,24 @@ async function main() {
   ];
 
   console.log(`[bundle] target=${os}/${arch}`);
+  console.log(`[bundle] formats=${formats.length > 0 ? formats.join(",") : "win-default"}`);
   console.log(`[bundle] skipPrepare=${skipPrepare} skipBuild=${skipBuild}`);
 
   const { buildEnv, electronBuilderEnv } = createBundleProcessEnvs({
     os,
     arch,
+    formats,
     electronMirror: resolveElectronMirror(),
     electronBuilderMirror: resolveElectronBuilderBinariesMirror(),
   });
 
   if (dryRun) {
+    const signingStatus = formatPlatformSigningStatus(
+      resolvePlatformSigningPlan({ os: targetPlatformOsAliasByOs[os], env: process.env }),
+    );
+    if (signingStatus) {
+      console.log(signingStatus);
+    }
     console.log(`[bundle] dry-run: ${pnpmCommand} ${buildArgs.join(" ")}`);
     if (os === "win") {
       buildInnoInstaller({ arch, distDir: desktopDistDir, dryRun: true });
@@ -774,6 +862,7 @@ async function main() {
         arch,
       }),
       desktopPackageRoot: desktopRoot,
+      formats,
     }),
   );
 
@@ -787,13 +876,50 @@ async function main() {
     );
   }
 
+  let productIdentity = null;
+  let buildMetadata = null;
+  if (os !== "win") {
+    buildMetadata = getBuildMetadata();
+    productIdentity = await resolveBundleProductIdentity();
+    const envSuffix = resolveDesktopArtifactSuffix(process.env);
+    runTimedSync("bundle:verify-package-artifacts", () =>
+      verifySelectedPackageArtifacts({
+        os,
+        arch,
+        formats,
+        productName: productIdentity.productName,
+        version: buildMetadata.appVersion,
+        envSuffix,
+      }),
+    );
+    runTimedSync("bundle:write-update-metadata", () => {
+      const result = writePlatformUpdateMetadata({
+        os,
+        arch,
+        formats,
+        distDir: desktopDistRoot,
+        productName: productIdentity.productName,
+        version: buildMetadata.appVersion,
+        envSuffix,
+      });
+      if (result.metadataPath) {
+        console.log(`[bundle] update metadata written: ${result.metadataPath}`);
+      } else {
+        console.log(`[bundle] update metadata skipped: ${result.skippedReason}`);
+      }
+    });
+  }
+
   runTimedSync("bundle:verify-runtime-dependencies", () =>
     verifyPackagedRuntimeDependencies(os, arch),
   );
 
-  // dir 目标没有安装包文件，体积审计使用 app.asar；win 仍审计 Inno 安装包。
-  const artifactPath =
-    os === "win" ? findBuiltArtifact(os, arch) : resolveAppAsarPath(os, arch);
+  // 有安装包格式时审计首个安装包；dir 目标没有安装包文件时回退审计 app.asar。
+  const hasPackageArtifacts =
+    os === "win" || formats.some((format) => resolvePackageArtifactExtension(os, format));
+  const artifactPath = hasPackageArtifacts
+    ? findBuiltArtifact(os, arch)
+    : resolveAppAsarPath(os, arch);
   runTimedSync("bundle:audit-bundle-size", () =>
     run(process.execPath, [
       resolve(desktopRoot, "scripts", "audit-bundle-size.mjs"),

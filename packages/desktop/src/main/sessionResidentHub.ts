@@ -31,6 +31,11 @@ import {
 } from "@zcode/shared/session-resident";
 
 import { cleanupSessionResidentHostGone } from "./sessionResidentHubCleanup.js";
+import {
+  createSessionResidentRegistryStore,
+  type SessionResidentRegistryEntry,
+  type SessionResidentRegistryStore,
+} from "./sessionResidentRegistryStore.js";
 import type {
   PendingOwnerRead,
   PendingOwnerResync,
@@ -59,9 +64,19 @@ const NOOP_LOGGER: SessionResidentHubLogger = {
   warn: () => {},
 };
 
+/** 从 `write-12` 这类本地序号 id 反推已用序号，避免重启恢复后新 id 与持久化记录冲突。 */
+function sequenceOfLocalId(id: string | undefined): number {
+  if (!id) return 0;
+  const index = id.lastIndexOf("-");
+  if (index < 0) return 0;
+  const parsed = Number(id.slice(index + 1));
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
 export class SessionResidentHub {
   private readonly logger: SessionResidentHubLogger;
   private readonly onRetainedHostIdle?: (hostId: string) => void;
+  private readonly registryStore?: SessionResidentRegistryStore;
   private readonly hostsById = new Map<string, RegisteredHost>();
   private readonly hostIdByWindowId = new Map<number, string>();
   private readonly sessions = new Map<string, SessionResidentRecord>();
@@ -72,10 +87,93 @@ export class SessionResidentHub {
   private readonly pendingOwnerReads = new Map<string, PendingOwnerRead>();
   private readonly ownerRequestByLeaseId = new Map<string, string>();
   private sequence = 0;
+  /** 应用正常退出前冻结：Host 退出清理不得再删除盘上的可恢复条目。 */
+  private registryFrozenForShutdown = false;
+  private lastPersistedRegistryJson: string | undefined;
 
   constructor(options: SessionResidentHubOptions = {}) {
     this.logger = options.logger ?? NOOP_LOGGER;
     this.onRetainedHostIdle = options.onRetainedHostIdle;
+    this.registryStore =
+      options.registryStore ??
+      (options.registryFilePath || options.registryRootDir
+        ? createSessionResidentRegistryStore({
+            ...(options.registryFilePath ? { filePath: options.registryFilePath } : {}),
+            ...(options.registryRootDir ? { rootDir: options.registryRootDir } : {}),
+            logger: this.logger,
+          })
+        : undefined);
+    this.restorePersistedRegistry();
+  }
+
+  /**
+   * 启动时加载磁盘注册表：上次进程的 owner 记录转为 recoverable（无 live owner Host）。
+   * 这里不伪造任何投影/帧/lease；真正的会话内容仍由 Host/CLI/session-store 在显式 acquire 时重新打开。
+   */
+  private restorePersistedRegistry(): void {
+    const entries = this.registryStore?.load() ?? [];
+    for (const entry of entries) {
+      this.sessions.set(entry.sessionId, {
+        sessionId: entry.sessionId,
+        workspaceKey: sessionResidentWorkspaceKey(entry),
+        workspacePath: entry.workspacePath,
+        ...(entry.workspaceIdentity ? { workspaceIdentity: entry.workspaceIdentity } : {}),
+        ownerHostId: entry.ownerHostId,
+        ownerWindowId: entry.ownerWindowId,
+        ownerWindowDetached: false,
+        recoverable: true,
+        writeOwner: {
+          leaseId: entry.writeLeaseId,
+          ownerHostId: entry.ownerHostId,
+          acquiredAt: entry.acquiredAt,
+        },
+        readonlyLeaseIds: new Set(),
+      });
+      this.sequence = Math.max(this.sequence, sequenceOfLocalId(entry.writeLeaseId));
+    }
+    if (entries.length > 0) {
+      this.logger.info("[session-resident] restored persisted sessions as recoverable", {
+        count: entries.length,
+      });
+    }
+  }
+
+  /**
+   * 应用正常退出前调用：先把当前 owner 归属快照落盘并冻结，
+   * 后续 Host 退出触发的 cleanup 只清内存、不再把盘上可恢复条目删掉。
+   */
+  freezeRegistryForShutdown(): void {
+    if (this.registryFrozenForShutdown) return;
+    this.registryFrozenForShutdown = true;
+    this.persistRegistry({ force: true });
+  }
+
+  /** 清除全部数据（clear-all-data）时清空盘上注册表，避免已清除的会话重启后复活。 */
+  clearPersistedRegistryForDataClear(): void {
+    this.registryFrozenForShutdown = true;
+    this.registryStore?.clear();
+    this.lastPersistedRegistryJson = "[]";
+  }
+
+  private persistRegistry(options: { force?: boolean } = {}): void {
+    const store = this.registryStore;
+    if (!store) return;
+    if (this.registryFrozenForShutdown && !options.force) return;
+    const entries: SessionResidentRegistryEntry[] = [...this.sessions.values()]
+      .map((record) => ({
+        sessionId: record.sessionId,
+        workspacePath: record.workspacePath,
+        ...(record.workspaceIdentity ? { workspaceIdentity: record.workspaceIdentity } : {}),
+        ownerHostId: record.ownerHostId,
+        ownerWindowId: record.ownerWindowId,
+        writeLeaseId: record.writeOwner.leaseId,
+        acquiredAt: record.writeOwner.acquiredAt,
+      }))
+      .sort((left, right) => left.sessionId.localeCompare(right.sessionId));
+    const serialized = JSON.stringify(entries);
+    if (!options.force && serialized === this.lastPersistedRegistryJson) return;
+    this.lastPersistedRegistryJson = serialized;
+    store.save(entries);
   }
 
   registerHost(params: {
@@ -182,6 +280,7 @@ export class SessionResidentHub {
         lease.subscriberWindowId = windowId;
       }
     }
+    this.persistRegistry();
     this.logger.info("[session-resident] rebound host to window", { hostId, windowId });
     return true;
   }
@@ -243,6 +342,7 @@ export class SessionResidentHub {
       ownerHostId: record.ownerHostId,
       ownerWindowId: record.ownerWindowId,
       ownerWindowDetached: record.ownerWindowDetached,
+      recoverable: record.recoverable,
       writeLeaseId: record.writeOwner.leaseId,
       acquiredAt: record.writeOwner.acquiredAt,
       readonlyLeaseIds: [...record.readonlyLeaseIds],
@@ -388,6 +488,7 @@ export class SessionResidentHub {
         ownerHostId: originHostId,
         ownerWindowId: origin.windowId,
         ownerWindowDetached: false,
+        recoverable: false,
         writeOwner: {
           leaseId: this.nextId("write"),
           ownerHostId: originHostId,
@@ -396,6 +497,7 @@ export class SessionResidentHub {
         readonlyLeaseIds: new Set(),
       };
       this.sessions.set(message.sessionId, record);
+      this.persistRegistry();
       this.logger.info("[session-resident] owner acquired", {
         sessionId: message.sessionId,
         ownerHostId: originHostId,
@@ -411,6 +513,29 @@ export class SessionResidentHub {
         `Session workspace mismatch for ${message.sessionId}`,
         SESSION_RESIDENT_ERROR_CODES.workspaceMismatch,
       );
+      return;
+    }
+    if (existing.recoverable) {
+      // 应用重启后的可恢复条目没有 live owner Host：显式 acquire 按 first-wins 接管为新 owner。
+      // 不重放旧订阅/旧帧，Host 侧照常走本地 subscribeConversationV4 经 CLI/session-store 打开会话。
+      const previousOwnerHostId = existing.ownerHostId;
+      existing.recoverable = false;
+      existing.ownerHostId = originHostId;
+      existing.ownerWindowId = origin.windowId;
+      existing.ownerWindowDetached = false;
+      existing.writeOwner = {
+        leaseId: this.nextId("write"),
+        ownerHostId: originHostId,
+        acquiredAt: Date.now(),
+      };
+      this.persistRegistry();
+      this.logger.info("[session-resident] recovered session owner acquired", {
+        sessionId: message.sessionId,
+        previousOwnerHostId,
+        ownerHostId: originHostId,
+        workspaceKey,
+      });
+      this.replyAcquireOwner(message.requestId, originHostId, originHostId);
       return;
     }
     if (existing.ownerHostId === originHostId) {
@@ -768,7 +893,9 @@ export class SessionResidentHub {
         );
         return;
       }
-      if (record.ownerHostId === sourceHostId) {
+      // 可恢复条目没有 live owner Host：不把查询路由到已退出的旧 host，也不伪造结果；
+      // 回落 local 让 Host 走自己的 CLI/session-store 重新读取/打开，显式 subscribe 时才接管 owner。
+      if (record.recoverable || record.ownerHostId === sourceHostId) {
         this.postToHost(sourceHostId, {
           type: SessionResidentMessageTypes.ReadResult,
           requestId: message.requestId,
@@ -923,6 +1050,7 @@ export class SessionResidentHub {
       });
     }
     this.sessions.delete(message.sessionId);
+    this.persistRegistry();
     this.maybeNotifyRetainedHostIdle(sourceHostId);
     this.logger.info("[session-resident] owner unavailable", {
       sessionId: message.sessionId,
@@ -940,6 +1068,7 @@ export class SessionResidentHub {
     if (record.workspaceKey !== sessionResidentWorkspaceKey(message)) return;
     if (record.readonlyLeaseIds.size > 0) return;
     this.sessions.delete(message.sessionId);
+    this.persistRegistry();
     this.maybeNotifyRetainedHostIdle(sourceHostId);
   }
 
@@ -1064,6 +1193,7 @@ export class SessionResidentHub {
       replyAcquireError: (requestId, originHostId, error, code) =>
         this.replyAcquireError(requestId, originHostId, error, code),
     });
+    this.persistRegistry();
     // 订阅者 Host 退出可能摘掉 detached owner Host 的最后一个只读 lease，此时明确回调回收。
     for (const hostId of this.hostsById.keys()) {
       this.maybeNotifyRetainedHostIdle(hostId);

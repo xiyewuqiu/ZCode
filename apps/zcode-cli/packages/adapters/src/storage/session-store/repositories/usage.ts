@@ -15,7 +15,7 @@ import type {
 import { encodeJson } from "../json.js";
 
 // 用量事实永久保留；查询时间范围只负责筛选，写入时不能清理历史统计。
-export async function recordModelUsage(db: DatabaseSync, input: ModelUsageRecord): Promise<void> {
+export function recordModelUsage(db: DatabaseSync, input: ModelUsageRecord): void {
   const computedTotalTokens =
     input.computedTotalTokens ??
     inputSideTokensFromNormalizedUsage(
@@ -160,7 +160,7 @@ export async function recordModelUsage(db: DatabaseSync, input: ModelUsageRecord
   );
 }
 
-export async function upsertTurnUsage(db: DatabaseSync, input: TurnUsageRecord): Promise<void> {
+export function upsertTurnUsage(db: DatabaseSync, input: TurnUsageRecord): void {
   db.prepare(
     `
       insert into turn_usage (
@@ -252,7 +252,7 @@ export async function upsertTurnUsage(db: DatabaseSync, input: TurnUsageRecord):
   );
 }
 
-export async function upsertToolUsage(db: DatabaseSync, input: ToolUsageRecord): Promise<void> {
+export function upsertToolUsage(db: DatabaseSync, input: ToolUsageRecord): void {
   db.prepare(
     `
       insert into tool_usage (

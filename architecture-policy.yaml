@@ -2694,6 +2694,7 @@ exceptions:
       - packages/desktop/src/main/sessionResidentHub.ts
       - packages/desktop/src/main/sessionResidentHubCleanup.ts
       - packages/desktop/src/main/sessionResidentHubTypes.ts
+      - packages/desktop/src/main/sessionResidentRegistryStore.ts
       - packages/shared/src/session-resident/index.ts
     expires: 2027-06-30
     reason: Wave 2 会话常驻最小切片（docs/specs/session-resident-attach.md）的 main 注册表、Host 只读转发 bridge 与共享协议落在 managed:false 的 desktop/shared 包；不登记模块、不接管整包，会话/任务事实仍由既有 AgentService/runtime 持有。后续 desktop/shared 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。

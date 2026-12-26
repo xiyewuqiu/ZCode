@@ -294,7 +294,8 @@ UI v4（`packages/ui/src/v4/**`）本切片**无需新增投影/事件类型**�
 - **跨窗口设置/审批/终端/附件上传**：仍完全留在 owner 窗口；第二窗口只读视图不能代写。
 - **远程 workspace 会话**：本切片只处理本地 window-scoped Host 的本地会话；远程/手机
   replayable attachment 不接入该注册表。
-- **持久化/多窗口恢复**：注册表不落盘；应用重启后重新 first-wins。
+- **持久化/多窗口恢复（§11 已补最小切片）**：归属元数据落盘并在应用重启后加载为可恢复条目，
+  新窗口显式 acquire 时按 first-wins 接管；仍不是完整 daemon，不自动重开/不恢复运行中任务，见 §11.5。
 - **架构策略登记**：新目录 `packages/shared/src/session-resident` 落在未受管 `shared` 模块下，
   需由 `architecture:adopt` 或 policy 条目登记（本次按要求不改 `architecture-policy.yaml`）。
 
@@ -408,8 +409,8 @@ owner 窗口关闭（无只读 lease）→ Host exit → subscriber 收到 reado
 
 ### 10.5 本切片未完成项
 
-- **完整 daemon 化**：保留 Host 仅在有只读 lease 时存活；没有后台无消费者常驻、跨应用重启
-  恢复或窗口全部关闭后的后台 Session Server。
+- **完整 daemon 化**：保留 Host 仅在有只读 lease 时存活；没有后台无消费者常驻、窗口全部关闭后的
+  后台 Session Server。应用重启恢复仅覆盖 §11 的注册表元数据持久化 + 显式 acquire 懒接管。
 - **保留 Host 的完整窗口级服务重绑**：仅重绑数据库启动 relay、导航与 agent attachment；
   浏览器/插件沙箱/终端/设置等窗口级能力在旧窗口销毁后不承诺跨窗口接管（业务会话读取仍可用）。
 - **远程 workspace 会话**：保留/重绑只覆盖本地 owner 会话；窗口关闭仍按既有逻辑释放该窗口
@@ -417,3 +418,156 @@ owner 窗口关闭（无只读 lease）→ Host exit → subscriber 收到 reado
 - **跨窗口写接管**：不把写 owner 转给只读订阅者；新窗口获得写能力的前提是显式 attach 回同一
   owner Host，或旧 owner 退出后用户显式重新 subscribe 触发 first-wins。
 - **自动重连/重放与完整流控**：订阅不可用仍需用户显式重开；只读流控/背压透传仍未实现。
+
+## 11. 应用重启会话恢复与持久化注册表（最小切片）
+
+本切片补齐「完整 daemon / 应用重启会话恢复」的最小正确切片：**归属元数据落盘 + 启动加载为
+可恢复条目 + 新窗口显式 acquire 时 first-wins 懒接管**。它不是独立常驻 daemon，见 §11.5。
+
+### 11.1 边界与不变量
+
+- 只持久化**归属元数据**：`sessionId`、`workspacePath`、`workspaceIdentity?`、`ownerHostId`、
+  `ownerWindowId`、`writeLeaseId`、`acquiredAt`。绝不持久化消息投影、rows/deltas、任务事实、
+  只读 lease 或第二份会话状态；会话事实唯一持久源仍是 CLI/session-store。
+- 应用启动时 `SessionResidentHub` 加载注册表，把上次进程的 owner 记录标记为
+  `recoverable=true`（无 live owner Host，`readonlyLeaseIds` 为空）；不伪造旧投影、旧帧、
+  旧订阅或旧 lease。
+- 同一 `sessionId` 的**显式 acquire** 遇到 `recoverable` 记录时，可按 first-wins 接管为新 owner；
+  不因旧 `ownerHostId` 不在 `hostsById` 直接拒绝。接管后 Host 照常调用本地
+  `subscribeConversationV4`，经既有 Host/CLI/session-store 路径重新打开会话；订阅失败仍走
+  `owner-release` 撤销记录。
+- 只读订阅者不自动升级为写 owner：可恢复期间无 lease 的 `read` 只回落 `route=local` 让 Host 用
+  本地 CLI 探测，不改变归属；只有显式 `acquire`（用户重新订阅/打开）才接管。已有 live owner
+  时的只读 lease、帧校验、unavailable 语义保持不变。
+- 应用正常退出前先冻结快照；之后 Host 退出清理只清内存，不删除盘上可恢复条目。
+- 注册表路径由 main 注入：`join(app.getPath("userData"), "session-resident-registry.json")`；
+  测试/装配可通过 `SessionResidentHubOptions.registryRootDir`、`registryFilePath` 或
+  `registryStore` 注入根目录/路径/store。
+
+### 11.2 文件格式与原子写入
+
+```json
+{
+  "version": 1,
+  "updatedAt": 1780000000000,
+  "checksum": "<sha256 hex>",
+  "entries": [
+    {
+      "sessionId": "session-1",
+      "workspacePath": "/workspace/demo",
+      "workspaceIdentity": "/workspace/demo",
+      "ownerHostId": "host-uuid",
+      "ownerWindowId": 101,
+      "writeLeaseId": "write-1",
+      "acquiredAt": 1780000000000
+    }
+  ]
+}
+```
+
+- `checksum = sha256(JSON.stringify({ version, entries }))`，`entries` 先按 `sessionId` 排序；
+  `updatedAt` 不参与校验。`entries` 严格 schema 校验，未知字段直接拒绝。
+- 写入：`mkdir` → 写 `<file>.<pid>.<uuid>.tmp` → `renameSync` 原子替换；写失败只记 warn，
+  不影响主流程。
+- 读取：文件不存在（ENOENT）返回空；JSON 非法、schema 不符、版本不符、checksum 不匹配均记 warn
+  并返回空注册表（fail-safe，不崩溃）；同 `sessionId` 重复条目按排序后首条去重。
+- 注册表大致仅包含正在存活/上次正常退出时的 owner 归属，不限制条数但上限 10,000 条。
+
+### 11.3 启动恢复顺序与生命周期
+
+```text
+[应用启动]
+main 构造 SessionResidentHub(registryRootDir=userData)
+  → store.load() 校验 version/checksum
+  → 每条记录写入内存 sessions：recoverable=true、无 live host、readonlyLeaseIds 空
+  → 不重放任何帧/快照/lease
+
+[新窗口 Host 显式 acquire]
+acquire(sessionId, workspaceKey)
+  ├─ record 不存在 → 常规 first-wins 成为 owner → 落盘
+  ├─ record.recoverable（无 live owner）
+  │    → workspaceKey 不一致：workspaceMismatch 失败关闭，条目保持 recoverable
+  │    → 一致：first-wins 接管 owner，ownerHostId/ownerWindowId 更新、新 writeOwner leaseId
+  │            → 落盘条目（recoverable=false 仅内存字段，新 owner 元数据写盘）
+  │            → 回 acquire-result mode=owner
+  │            → Host 调本地 base.subscribeConversationV4：
+  │                 ├─ 成功：noteLocalOwner；后续帧/查询走本地 owner 路径
+  │                 └─ 失败（会话缺失等）：host 发 owner-release → hub 删除记录 + 删盘上条目
+  └─ record 为 live owner 且非本 Host → 只读 lease（保持既有语义；不升级写）
+
+[可恢复期间只读探测 read 无 lease]
+record.recoverable → hub 回 route=local（不转发给已退出的旧 ownerHostId，不伪造结果）
+  → Host 回落本地 base 走 CLI/session-store（如 getSessionLifecycle）；不改变归属
+
+[应用正常退出 / relaunch / clear-all-data]
+prepareAppQuit 起点：
+  ├─ 普通退出：hub.freezeRegistryForShutdown() → 当前 owner 元数据快照强制落盘并冻结
+  │    → 之后 Host 退出 cleanup 只清内存，盘上条目保留到下次启动
+  └─ clear-all-data：hub.clearPersistedRegistryForDataClear() → 清空盘上注册表并冻结
+       （后续 hints 不再写回），避免已清除会话重启后复活
+```
+
+生命周期与落盘规则：
+
+| 事件 | 内存注册表 | 磁盘注册表 |
+| --- | --- | --- |
+| owner 建立 / recoverable 接管 | 新建或覆盖 record（live） | upsert 条目 |
+| `rebindHostWindow` | 更新 Host→window 与 owner/lease 路由元数据 | upsert（ownerWindowId 更新） |
+| owner 窗口关闭且 Host 保留（仍有只读 lease） | record 保留，`ownerWindowDetached=true`，ownerHostId 不变 | 保留（owner 仍 live） |
+| owner 窗口关闭且无只读 lease / Host 退出 | cleanup 删除 owner record 并通知只读订阅者 | 删除条目（正常退出冻结期间除外） |
+| owner 上报 unavailable（stopping/faulted） | 删除 record + lease，不转移写 owner | 删除条目 |
+| `owner-release`（本地首次订阅失败） | 无 lease 时删除 record | 删除条目 |
+| 显式 `deleteSession` 命令成功 | Host 发 `owner-unavailable(reason=session-deleted)` → 删除 record | 删除条目 |
+| 显式 `closeSession` 成功关闭 | Host 发 `owner-unavailable(reason=session-closed)` → 删除 record | 删除条目 |
+| 应用正常退出 / relaunch | 冻结后 Host 退出只清内存 | 保留快照条目供下次启动恢复 |
+| 应用崩溃 / 被强制结束 | 进程内存丢失 | 保留最后一次变更落盘的条目，下次加载为 recoverable |
+| 恢复条目的会话已不存在 | 显式 acquire 后本地 subscribe 失败 → owner-release 删除 | 删除条目，不复活 |
+
+Fail-safe 与防复活说明：
+
+- 缺会话（CLI/session-store 已无该 session）：启动时不读会话库、不崩溃；条目只在用户显式打开时
+  经 Host 本地 subscribe 校验，失败即清理，不伪造任何历史帧或任务事实。
+- 损坏注册表（非法 JSON / 未知字段 / 版本不符 / checksum 不匹配）：整文件丢弃并记 warn，
+  以空注册表继续启动。
+- 已删除会话：`deleteSession` / `closeSession` 成功立即删条目；clear-all-data 直接清空注册表；
+  即使崩溃前残留条目，也只会停在 recoverable，不会凭元数据重建会话或写归属。
+
+### 11.4 文件与验收
+
+| 文件 | 本切片职责 |
+| --- | --- |
+| `packages/desktop/src/main/sessionResidentRegistryStore.ts` | 注册表文件 schema、version/checksum、原子写、损坏 fail-safe 读取 |
+| `packages/desktop/src/main/sessionResidentHubTypes.ts` | `recoverable` 字段、registry 注入 option 类型 |
+| `packages/desktop/src/main/sessionResidentHub.ts` | 启动加载可恢复条目、recoverable acquire 接管、read 回落 local、生命周期落盘、退出冻结与 clear-all-data |
+| `packages/desktop/src/main/index.ts` | main 注入 userData 注册表根目录；`prepareAppQuit` 冻结快照；clear-all-data 清空注册表 |
+| `packages/desktop/src/host/sessionResidentOwnerBridge.ts` | 显式关闭/删除上报 `owner-unavailable`，清理本地 owner 映射 |
+| `packages/desktop/src/host/sessionResidentBridge.ts` | 暴露 `reportOwnerUnavailable` 传输方法 |
+| `packages/desktop/src/host/sessionResidentAgentService.ts` | `deleteSession` 成功与 `closeSession` 关闭后上报清理 |
+| `packages/desktop/test/sessionResidentPersistence.test.ts` | 持久化格式/校验、重启恢复 first-wins、损坏/缺会话 fail-safe、删除/关闭清理 |
+
+验收场景（定向测试 `sessionResidentPersistence.test.ts` 3/3 通过，旧 attach 回归 10/10 通过）：
+
+1. 首窗口 acquire 落盘仅含归属元数据；冻结后 Host 退出不删盘；新进程加载为 recoverable；
+   只读探测回落 local 不升级 owner；显式 subscribe 由新 Host first-wins 接管并清理旧状态；
+   后续 Host 仍只能只读。
+2. 可恢复条目 workspace 不一致失败关闭且条目保留；非法 JSON / checksum 不匹配 / 版本不符均返回
+   空注册表且不崩溃。
+3. `deleteSession` 与 `closeSession` 成功清理内存与磁盘条目；将会话删除后模拟缺失会话订阅失败，
+   `owner-release` 清理恢复条目，新进程加载为空。
+
+### 11.5 本切片未完成项
+
+- **独立常驻 OS 进程 / 系统服务**：不启动脱离 Electron main 的 daemon；会话仍随窗口 Host/CLI
+  存活，应用退出后没有后台进程继续运行会话或任务。
+- **启动自动恢复 / 自动后台重开**：重启后只把归属元数据转为 recoverable；不自动恢复运行中的
+  turn、队列、流式帧、订阅或自动为所有条目拉起 Host/CLI；必须由用户/UI 显式打开会话触发 acquire。
+- **断线自动重连 / 重放**：与 §9 一致，不自动重连或重放，恢复后订阅从新 base 订阅开始。
+- **只读 lease 跨重启**：只持久化 owner 归属元数据，不持久化只读订阅者 lease；重启后只读端需
+  重新 acquire。
+- **启动时存在性校验**：main 不直接读 CLI session-store；启动加载不做存在性预检，只在显式
+  acquire 后由本地订阅失败清理。
+- **跨应用实例 / 远程 workspace**：注册表只服务本机 desktop main 的本地会话；多实例并发写同一
+  userData、远程 workspace、手机 replayable attachment 不接入。注册表随 `userData` 存放，不随
+  `dataBaseDir` 迁移自动搬迁（clear-all-data 会清空）。
+- **完整 daemon 化的其余能力**：跨窗口写接管、保留 Host 后台无消费者常驻、只读流控透传等仍未实现
+  （见 §9/§10.5）。

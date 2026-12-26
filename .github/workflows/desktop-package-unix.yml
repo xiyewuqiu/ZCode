@@ -1,8 +1,10 @@
-name: Desktop Package (macOS/Linux unsigned dir)
+name: Desktop Package (macOS/Linux unsigned)
 
 # 触发契约：仅手动 workflow_dispatch，不是 push 的副作用。
-# 最小切片入口：只产未签名 dir 包，不发布 Release、不注入签名/公证凭据、不生成更新清单。
-# 真正的正式分发（dmg/zip/AppImage/deb + 签名/公证/双通道更新）留待后续切片。
+# 入口：按所选格式产出 macOS/Linux 产物并上传 workflow artifact。
+# 边界：不发布 Release、不注入签名/公证凭据、不联网上传更新元数据；生成的是本地
+#       latest-mac.yml / latest-linux.yml，自动更新客户端与服务端发布链路不在本工作流。
+#       默认 mac=dmg,zip、linux=AppImage,deb；缺工具时可显式选择 formats=dir 降级解包目录。
 on:
   workflow_dispatch:
     inputs:
@@ -20,9 +22,13 @@ on:
         options:
           - x64
           - arm64
+      formats:
+        description: "产物格式（留空=mac dmg,zip / linux AppImage,deb；可选逗号分隔或 dir）"
+        type: string
+        default: ""
 
 concurrency:
-  group: desktop-package-unix-${{ inputs.os }}-${{ inputs.arch }}
+  group: desktop-package-unix-${{ inputs.os }}-${{ inputs.arch }}-${{ inputs.formats || 'default' }}
   cancel-in-progress: true
 
 permissions:
@@ -30,13 +36,13 @@ permissions:
 
 jobs:
   package-unix:
-    name: Package ${{ inputs.os }} ${{ inputs.arch }} (unsigned dir)
+    name: Package ${{ inputs.os }} ${{ inputs.arch }} (${{ inputs.formats || 'default' }}, unsigned)
     runs-on: ${{ (inputs.os == 'macos' && (inputs.arch == 'arm64' && 'macos-15' || 'macos-15-intel')) || (inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04') }}
     timeout-minutes: 180
     env:
       ZCODE_ENV: production
       ZCODE_PREVIEW_IDENTITY: "0"
-      # 未签名平台：禁止 electron-builder 自动发现本机签名身份，凭据只能来自环境变量且本工作流不注入。
+      # 未签名工作流：禁止 electron-builder 自动发现本机签名身份；凭据只可能来自环境变量且本工作流不注入。
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - name: Checkout (shallow)
@@ -72,33 +78,66 @@ jobs:
       - name: Install workspace dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Package unsigned dir artifact
-        run: pnpm bundle:desktop -- --os ${{ inputs.os }} --arch ${{ inputs.arch }}
+      - name: Package unsigned platform artifact
+        env:
+          PACKAGE_FORMATS: ${{ inputs.formats }}
+        run: |
+          set -euo pipefail
+          args=(--os "${{ inputs.os }}" --arch "${{ inputs.arch }}")
+          if [ -n "$PACKAGE_FORMATS" ]; then
+            args+=(--formats "$PACKAGE_FORMATS")
+          fi
+          pnpm bundle:desktop -- "${args[@]}"
 
-      - name: Verify unpacked artifacts
+      - name: Verify unpacked and selected artifacts
         shell: bash
         env:
+          TARGET_OS: ${{ inputs.os }}
           TARGET_ARCH: ${{ inputs.arch }}
+          PACKAGE_FORMATS: ${{ inputs.formats }}
         run: |
           set -euo pipefail
           dist="packages/desktop/dist"
-          if [ "${{ inputs.os }}" = "macos" ]; then
+          formats="$(printf '%s' "${PACKAGE_FORMATS:-}" | tr '[:upper:]' '[:lower:]')"
+          if [ "$TARGET_OS" = "macos" ]; then
             dir="mac"
             [ "$TARGET_ARCH" = "arm64" ] && dir="mac-arm64"
             test -d "$dist/$dir"
             ls -1 "$dist/$dir"/*.app >/dev/null
+            [ -z "$formats" ] && formats="dmg,zip"
           else
             dir="linux-unpacked"
             [ "$TARGET_ARCH" = "arm64" ] && dir="linux-arm64-unpacked"
             test -x "$dist/$dir/zcode"
             test -f "$dist/$dir/zcode.desktop"
+            [ -z "$formats" ] && formats="appimage,deb"
           fi
-          echo "verified: $dist/$dir"
+
+          has_package=0
+          IFS=',' read -ra selected <<< "$formats"
+          for format in "${selected[@]}"; do
+            case "$(printf '%s' "$format" | xargs)" in
+              dmg) ls -1 "$dist"/*-mac-"$TARGET_ARCH".dmg >/dev/null; has_package=1 ;;
+              zip) ls -1 "$dist"/*-mac-"$TARGET_ARCH".zip >/dev/null; has_package=1 ;;
+              appimage) ls -1 "$dist"/*-linux-"$TARGET_ARCH".AppImage >/dev/null; has_package=1 ;;
+              deb) ls -1 "$dist"/*-linux-"$TARGET_ARCH".deb >/dev/null; has_package=1 ;;
+              dir) ;;
+              *) echo "unsupported format: $format" >&2; exit 1 ;;
+            esac
+          done
+          if [ "$has_package" = "1" ]; then
+            if [ "$TARGET_OS" = "macos" ]; then
+              test -f "$dist/latest-mac.yml"
+            else
+              test -f "$dist/latest-linux.yml"
+            fi
+          fi
+          echo "verified: $dist/$dir formats=$formats"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: desktop-${{ inputs.os }}-${{ inputs.arch }}-dir-${{ github.run_id }}
+          name: desktop-${{ inputs.os }}-${{ inputs.arch }}-${{ inputs.formats || 'default' }}-${{ github.run_id }}
           path: packages/desktop/dist/**
           if-no-files-found: error
           compression-level: 0

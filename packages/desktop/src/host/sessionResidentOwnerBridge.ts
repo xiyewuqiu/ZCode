@@ -50,6 +50,12 @@ export interface SessionResidentOwnerBridge {
     target: SessionResidentWorkspaceTarget,
     sessionId: string,
   ): void;
+  /** 会话显式关闭/删除或本地不可用：上报 main 移除注册表条目并通知只读订阅者。 */
+  reportOwnerUnavailable(
+    target: SessionResidentWorkspaceTarget,
+    sessionId: string,
+    reason: string,
+  ): void;
   dispose(): void;
 }
 
@@ -91,6 +97,27 @@ export function createSessionResidentOwnerBridge(
     }
   }
 
+  function notifySessionUnavailable(
+    workspaceKey: string,
+    target: SessionResidentWorkspaceTarget,
+    sessionId: string,
+    reason: string,
+  ): void {
+    ownerWorkspaceBindings.get(workspaceKey)?.ownerSessions.delete(sessionId);
+    localOwnerSessions.delete(`${workspaceKey}\0${sessionId}`);
+    for (const [leaseId, lease] of ownerLeases) {
+      if (lease.workspaceKey === workspaceKey && lease.sessionId === sessionId) {
+        ownerLeases.delete(leaseId);
+      }
+    }
+    options.postMessage({
+      type: SessionResidentMessageTypes.OwnerUnavailable,
+      sessionId,
+      ...workspaceFieldsOf(target),
+      reason,
+    } satisfies SessionResidentOwnerUnavailableMessage);
+  }
+
   function handleOwnerLifecycle(
     workspaceKey: string,
     target: SessionResidentWorkspaceTarget,
@@ -99,19 +126,7 @@ export function createSessionResidentOwnerBridge(
     if (snapshot.state !== "stopping" && snapshot.state !== "faulted") return;
     const binding = ownerWorkspaceBindings.get(workspaceKey);
     if (!binding || !binding.ownerSessions.has(snapshot.sessionId)) return;
-    binding.ownerSessions.delete(snapshot.sessionId);
-    localOwnerSessions.delete(`${workspaceKey}\0${snapshot.sessionId}`);
-    for (const [leaseId, lease] of ownerLeases) {
-      if (lease.workspaceKey === workspaceKey && lease.sessionId === snapshot.sessionId) {
-        ownerLeases.delete(leaseId);
-      }
-    }
-    options.postMessage({
-      type: SessionResidentMessageTypes.OwnerUnavailable,
-      sessionId: snapshot.sessionId,
-      ...workspaceFieldsOf(target),
-      reason: snapshot.state,
-    } satisfies SessionResidentOwnerUnavailableMessage);
+    notifySessionUnavailable(workspaceKey, target, snapshot.sessionId, snapshot.state);
   }
 
   function ensureOwnerWorkspaceBinding(
@@ -439,6 +454,14 @@ export function createSessionResidentOwnerBridge(
     });
   };
 
+  const reportOwnerUnavailable = (
+    target: SessionResidentWorkspaceTarget,
+    sessionId: string,
+    reason: string,
+  ): void => {
+    notifySessionUnavailable(sessionResidentWorkspaceKey(target), target, sessionId, reason);
+  };
+
   const dispose = (): void => {
     for (const [workspaceKey, binding] of ownerWorkspaceBindings) {
       const target = workspaceFieldsOf(binding.target);
@@ -466,6 +489,7 @@ export function createSessionResidentOwnerBridge(
     handleOwnerRead,
     noteLocalOwner,
     releaseLocalOwnerIfNotAnnounced,
+    reportOwnerUnavailable,
     dispose,
   };
 }

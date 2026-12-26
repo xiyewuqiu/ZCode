@@ -1,4 +1,6 @@
 // SessionResidentHub 的状态类型定义（main 进程唯一会话常驻注册表）。
+import type { SessionResidentRegistryStore } from "./sessionResidentRegistryStore.js";
+
 export interface SessionResidentHubLogger {
   info: (...args: unknown[]) => void;
   warn: (...args: unknown[]) => void;
@@ -36,6 +38,11 @@ export interface SessionResidentRecord {
   ownerWindowId: number;
   /** owner 窗口关闭但 Host 仍保留时为 true；新窗口 rebind 后恢复 false。 */
   ownerWindowDetached: boolean;
+  /**
+   * true：从上次进程持久化注册表加载的 owner 归属元数据，当前没有 live owner Host。
+   * 仅显式 acquire 可按 first-wins 接管为新 owner；不自动把只读订阅者升级为写。
+   */
+  recoverable: boolean;
   writeOwner: {
     leaseId: string;
     ownerHostId: string;
@@ -99,6 +106,8 @@ export interface SessionResidentSessionDescriptor {
   ownerHostId: string;
   ownerWindowId: number;
   ownerWindowDetached: boolean;
+  /** true：上次进程遗留在持久化注册表中的可恢复条目，尚未被新 Host 接管。 */
+  recoverable: boolean;
   writeLeaseId: string;
   acquiredAt: number;
   readonlyLeaseIds: string[];
@@ -113,4 +122,10 @@ export interface SessionResidentHubOptions {
   logger?: SessionResidentHubLogger;
   /** detached 的保留 Host 已无任何只读 lease 时回调 main 回收该 Host（不转移写所有权）。 */
   onRetainedHostIdle?: (hostId: string) => void;
+  /** 持久化注册表存储；main 注入 userData/state 路径，测试可注入根目录或显式 store。 */
+  registryStore?: SessionResidentRegistryStore;
+  /** 测试/装配便利入口：注册表根目录，默认文件 `session-resident-registry.json`。 */
+  registryRootDir?: string;
+  /** 测试/装配便利入口：注册表完整文件路径（优先于 registryRootDir）。 */
+  registryFilePath?: string;
 }

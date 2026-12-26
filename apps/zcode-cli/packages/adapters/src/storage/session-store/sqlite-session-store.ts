@@ -110,13 +110,22 @@ import * as usageRepository from "./repositories/usage.js";
 import {
   captureFullSessionJournalOps,
   captureMessageWriteOps,
+  captureModelUsagePutOps,
   capturePartWriteOps,
+  captureSessionEntryPutOps,
+  captureSessionEntryWriteOps,
+  captureSessionInputPutOps,
   captureSessionJournalState,
   captureSessionPutOps,
+  captureSessionTargetRow,
   captureSessionTouchOps,
+  captureTodoReplaceOps,
   captureTouchedJournalOps,
+  captureToolUsagePutOps,
+  captureTurnUsagePutOps,
   createSessionJournal,
   recoverSessionJournal,
+  stableStringify,
   type JournalTouchedRow,
   type SessionJournal,
   type SessionJournalEntry,
@@ -523,6 +532,71 @@ export class SqliteSessionStore
     return this.withJournaledWrite(sessionID, apply, captureOps);
   }
 
+  /**
+   * 全局主键表（session_entry / model_usage / tool_usage）在 on conflict(id) 时可能把行改绑到新会话：
+   * 先为新会话追加 put，再给仍持有旧 journal 的旧会话追加同事务 remove。崩溃在两条之间时
+   * 最多留下旧会话的陈旧事实（快照只补缺失行、remove 带 session_id 条件，不会误删新归属）。
+   */
+  private withJournaledOwnedRowWrite(
+    sessionID: SessionId,
+    table: "session_entry" | "model_usage" | "tool_usage",
+    rowID: string,
+    apply: () => void,
+    captureOps: (sessionId: string) => SessionJournalOp[],
+    buildRemoveOp: () => SessionJournalOp,
+  ): void {
+    const sessionId = String(sessionID);
+    this.ensureJournalBaseline(sessionID);
+    const appends: JournalWriteMarker[] = [];
+    this.db.exec("begin immediate");
+    try {
+      const existing = this.db
+        .prepare(`select session_id from ${table} where id = ?`)
+        .get(rowID) as { session_id: string } | undefined;
+      apply();
+      const ops = captureOps(sessionId);
+      if (ops.length > 0) {
+        appends.push({ sessionId, entry: this.journal.appendEntry(sessionId, ops) });
+      }
+      const previousOwner = existing?.session_id;
+      if (previousOwner && previousOwner !== sessionId && this.journal.hasSession(previousOwner)) {
+        appends.push({
+          sessionId: previousOwner,
+          entry: this.journal.appendEntry(previousOwner, [buildRemoveOp()]),
+        });
+      }
+      this.db.exec("commit");
+    } catch (error) {
+      this.abortJournaledTransaction(error, appends);
+    }
+    this.completeJournalWrites(appends);
+  }
+
+  /** 目标表写方法统一走 journal：先捕获 before，再执行仓库写入，最后按行差异追加 put/remove + touch。 */
+  private withJournaledTargetMutation<T>(sessionID: SessionId, apply: () => T): T {
+    const sessionId = String(sessionID);
+    const outcome = this.withJournaledWrite(
+      sessionID,
+      () => {
+        const before = captureSessionTargetRow(this.db, sessionId) ?? null;
+        const result = apply();
+        return { before, result };
+      },
+      ({ before }) => {
+        const after = captureSessionTargetRow(this.db, sessionId) ?? null;
+        if (stableStringify(before) === stableStringify(after)) return [];
+        const ops: SessionJournalOp[] = [
+          after
+            ? { kind: "session_target.put", row: after }
+            : { kind: "session_target.remove" },
+          ...captureSessionTouchOps(this.db, sessionId),
+        ];
+        return ops;
+      },
+    );
+    return outcome.result;
+  }
+
   async createSession(input: CreateSessionInput): Promise<SessionInfo> {
     this.throwBeforeWrite();
     return this.withJournaledWrite(
@@ -600,9 +674,9 @@ export class SqliteSessionStore
           metadata,
         },
       });
-      // 顺序：parent 的 command fact touch 先入日志，child 创建条目作为 fork 生效标记最后入日志。
+      // 顺序：parent 的 command fact 行及 touch 先入日志，child 创建条目作为 fork 生效标记最后入日志。
       if (parentJournaled) {
-        const parentOps = captureSessionTouchOps(this.db, String(parentId));
+        const parentOps = captureSessionEntryWriteOps(this.db, String(parentId), entryId, true);
         if (parentOps.length > 0) {
           appends.push({
             sessionId: String(parentId),
@@ -756,9 +830,9 @@ export class SqliteSessionStore
     this.maybeThrowForkCommitFault("afterCommandFact");
     this.maybeThrowForkCommitFault("beforeCommit");
 
-    // 顺序：parent 的 command fact touch 先入日志，child 全量状态作为 fork 生效标记最后入日志。
+    // 顺序：parent 的 command fact 行/touch 先入日志，child 全量状态作为 fork 生效标记最后入日志。
     if (parentJournaled) {
-      const parentOps = captureSessionTouchOps(this.db, parentId);
+      const parentOps = captureSessionEntryWriteOps(this.db, parentId, entryId, true);
       if (parentOps.length > 0) {
         journalAppends.push({
           sessionId: parentId,
@@ -865,6 +939,7 @@ export class SqliteSessionStore
               partID: String(part.id),
             }),
           ),
+          { kind: "session_entry", entryID: provenance.id },
         ];
         return [
           ...captureSessionPutOps(this.db, sessionId),
@@ -892,13 +967,13 @@ export class SqliteSessionStore
               (data as Record<string, unknown>).contextId === input.contextId,
             );
           });
-        if (!entry) return { applied: false, messageID: undefined as string | undefined };
+        if (!entry) return { applied: false, entryID: undefined, messageID: undefined };
         const data = entry.data as Record<string, unknown>;
         const expected = Array.isArray(input.expectedStatus)
           ? input.expectedStatus
           : [input.expectedStatus];
         if (!expected.includes(data.status as SharedContextImportTransition["status"])) {
-          return { applied: false, messageID: undefined as string | undefined };
+          return { applied: false, entryID: undefined, messageID: undefined };
         }
         sessionEntryRepository.saveSessionEntry(this.db, {
           ...entry,
@@ -930,16 +1005,22 @@ export class SqliteSessionStore
         }
         return {
           applied: true,
+          entryID: entry.id,
           messageID: contextMessage ? String(contextMessage.info.id) : undefined,
         };
       },
       (result) => {
         if (!result.applied) return [];
+        const ops = [
+          ...captureSessionEntryPutOps(this.db, sessionId, result.entryID ?? ""),
+        ];
         if (result.messageID) {
-          return captureMessageWriteOps(this.db, sessionId, result.messageID);
+          ops.push(...captureMessageWriteOps(this.db, sessionId, result.messageID));
+        } else {
+          // session_entry 更新仍会 touch session 行；没有 context message 时也要同步 session.touch。
+          ops.push(...captureSessionTouchOps(this.db, sessionId));
         }
-        // session_entry 更新仍会 touch session 行；没有 context message 时也要同步 session.touch。
-        return captureSessionTouchOps(this.db, sessionId);
+        return ops;
       },
     );
     return outcome.applied;
@@ -1112,13 +1193,14 @@ export class SqliteSessionStore
 
   async saveSessionEntry(input: SessionEntryInfo): Promise<void> {
     this.throwBeforeWrite();
-    return this.withJournalIfPresent(
+    this.withJournaledOwnedRowWrite(
       input.sessionID,
+      "session_entry",
+      input.id,
       () => sessionEntryRepository.saveSessionEntry(this.db, input),
-      () =>
-        input.touchSession === false
-          ? []
-          : captureSessionTouchOps(this.db, String(input.sessionID)),
+      (sessionId) =>
+        captureSessionEntryWriteOps(this.db, sessionId, input.id, input.touchSession !== false),
+      () => ({ kind: "session_entry.remove", entryID: input.id }),
     );
   }
 
@@ -1139,23 +1221,36 @@ export class SqliteSessionStore
     payload: { text: string; [key: string]: unknown };
   }): Promise<void> {
     this.throwBeforeWrite();
-    return sessionInputRepository.saveSessionInput(this.db, input);
+    // session_input 的 on conflict(id) 保留原 session_id：实际受影响的是既有行的归属会话。
+    const existing = this.db
+      .prepare("select session_id from session_input where id = ?")
+      .get(input.id) as { session_id: string } | undefined;
+    const sessionId = existing?.session_id ?? String(input.sessionID);
+    this.withJournaledWrite(
+      sessionId as SessionId,
+      () => sessionInputRepository.saveSessionInput(this.db, input),
+      () => captureSessionInputPutOps(this.db, sessionId, input.id),
+    );
   }
 
   async commitPermissionFullAccess(
     input: Parameters<NonNullable<SessionStorePort["commitPermissionFullAccess"]>>[0],
   ): Promise<void> {
     this.throwBeforeWrite();
-    if (!this.journal.hasSession(String(input.sessionID))) {
-      return permissionFullAccessRepository.commitPermissionFullAccess(this.db, input);
-    }
     this.ensureJournalBaseline(input.sessionID);
+    const sessionId = String(input.sessionID);
     const appends: JournalWriteMarker[] = [];
     try {
       await permissionFullAccessRepository.commitPermissionFullAccess(this.db, input, {
         onBeforeCommit: (db, sessionID) => {
-          const sessionId = String(sessionID);
-          const ops = captureSessionTouchOps(db, sessionId);
+          const touched: JournalTouchedRow[] = [
+            ...input.queueItemIds.map(
+              (id): JournalTouchedRow => ({ kind: "session_input", inputID: id }),
+            ),
+            { kind: "session_entry", entryID: input.execution.id },
+            { kind: "session_entry", entryID: input.receipt.id },
+          ];
+          const ops = captureTouchedJournalOps(db, String(sessionID), touched);
           if (ops.length > 0) {
             appends.push({
               sessionId,
@@ -1174,7 +1269,25 @@ export class SqliteSessionStore
     input: Parameters<NonNullable<SessionStorePort["updateSessionInputs"]>>[0],
   ): Promise<void> {
     this.throwBeforeWrite();
-    return sessionInputRepository.updateSessionInputs(this.db, input);
+    if (input.updates.length === 0) return;
+    const sessionId = String(input.sessionID);
+    this.ensureJournalBaseline(input.sessionID);
+    const appends: JournalWriteMarker[] = [];
+    try {
+      sessionInputRepository.updateSessionInputs(this.db, input, {
+        onBeforeCommit: (db, _sessionID, updatedInputIDs) => {
+          const ops = updatedInputIDs.flatMap((id) =>
+            captureSessionInputPutOps(db, sessionId, id),
+          );
+          if (ops.length > 0) {
+            appends.push({ sessionId, entry: this.journal.appendEntry(sessionId, ops) });
+          }
+        },
+      });
+    } catch (error) {
+      this.abortJournaledTransaction(error, appends);
+    }
+    this.completeJournalWrites(appends);
   }
 
   async promoteSessionInput(input: {
@@ -1211,7 +1324,13 @@ export class SqliteSessionStore
     promotedMessageID: MessageId;
   }): Promise<void> {
     this.throwBeforeWrite();
-    return sessionInputRepository.markSessionInputPromoted(this.db, input);
+    const sessionId = String(input.sessionID);
+    this.withJournaledWrite(
+      input.sessionID,
+      () => sessionInputRepository.markSessionInputPromoted(this.db, input),
+      (changed) =>
+        changed ? captureSessionInputPutOps(this.db, sessionId, input.id) : [],
+    );
   }
 
   async settleSessionInput(input: {
@@ -1221,7 +1340,13 @@ export class SqliteSessionStore
     reason?: string;
   }): Promise<void> {
     this.throwBeforeWrite();
-    return sessionInputRepository.settleSessionInput(this.db, input);
+    const sessionId = String(input.sessionID);
+    this.withJournaledWrite(
+      input.sessionID,
+      () => sessionInputRepository.settleSessionInput(this.db, input),
+      (changed) =>
+        changed ? captureSessionInputPutOps(this.db, sessionId, input.id) : [],
+    );
   }
 
   async listSessionInputs(input: {
@@ -1241,20 +1366,17 @@ export class SqliteSessionStore
 
   async updateTodos(input: { sessionID: SessionId; todos: TodoItem[] }): Promise<void> {
     this.throwBeforeWrite();
-    if (!this.journal.hasSession(String(input.sessionID))) {
-      return todoRepository.updateTodos(this.db, input);
-    }
     this.ensureJournalBaseline(input.sessionID);
     const appends: JournalWriteMarker[] = [];
     try {
-      await todoRepository.updateTodos(this.db, input, {
+      todoRepository.updateTodos(this.db, input, {
         onBeforeCommit: (db, sessionID) => {
-          const sessionId = String(sessionID);
-          const ops = captureSessionTouchOps(db, sessionId);
+          const toSessionId = String(sessionID);
+          const ops = captureTodoReplaceOps(db, toSessionId);
           if (ops.length > 0) {
             appends.push({
-              sessionId,
-              entry: this.journal.appendEntry(sessionId, ops),
+              sessionId: toSessionId,
+              entry: this.journal.appendEntry(toSessionId, ops),
             });
           }
         },
@@ -1275,12 +1397,14 @@ export class SqliteSessionStore
     status?: GoalStatus;
     tokenBudget?: number | null;
   }): Promise<SessionGoal> {
-    return setSessionTarget(this.db, {
-      objective: input.objective,
-      sessionID: input.sessionID,
-      status: input.status ?? "active",
-      tokenBudget: input.tokenBudget,
-    });
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      setSessionTarget(this.db, {
+        objective: input.objective,
+        sessionID: input.sessionID,
+        status: input.status ?? "active",
+        tokenBudget: input.tokenBudget,
+      }),
+    );
   }
 
   async cloneTargetForFork(input: {
@@ -1289,11 +1413,13 @@ export class SqliteSessionStore
     status?: GoalStatus;
   }): Promise<SessionGoal> {
     this.throwBeforeWrite();
-    return cloneSessionTargetForFork(this.db, {
-      source: input.source,
-      sessionID: input.sessionID,
-      status: input.status ?? input.source.status,
-    });
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      cloneSessionTargetForFork(this.db, {
+        source: input.source,
+        sessionID: input.sessionID,
+        status: input.status ?? input.source.status,
+      }),
+    );
   }
 
   async createTarget(input: {
@@ -1301,14 +1427,18 @@ export class SqliteSessionStore
     sessionID: SessionId;
     tokenBudget?: number | null;
   }): Promise<SessionGoal | null> {
-    return createSessionTarget(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      createSessionTarget(this.db, input),
+    );
   }
 
   async updateTargetStatus(input: {
     sessionID: SessionId;
     status: GoalStatus;
   }): Promise<SessionGoal | null> {
-    return updateSessionTargetStatus(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      updateSessionTargetStatus(this.db, input),
+    );
   }
 
   async startTargetRun(input: {
@@ -1317,7 +1447,9 @@ export class SqliteSessionStore
     inputID: string;
     startedAtMs: number;
   }): Promise<SessionGoal | null> {
-    return startSessionTargetRun(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      startSessionTargetRun(this.db, input),
+    );
   }
 
   async heartbeatTargetRun(input: {
@@ -1326,7 +1458,9 @@ export class SqliteSessionStore
     inputID: string;
     seenAtMs: number;
   }): Promise<SessionGoal | null> {
-    return heartbeatSessionTargetRun(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      heartbeatSessionTargetRun(this.db, input),
+    );
   }
 
   async finishTargetRun(input: {
@@ -1337,11 +1471,15 @@ export class SqliteSessionStore
     status?: GoalStatus;
     tokensUsedDelta?: number;
   }): Promise<SessionGoal | null> {
-    return finishSessionTargetRun(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      finishSessionTargetRun(this.db, input),
+    );
   }
 
   async recoverInterruptedTargetRun(input: { sessionID: SessionId }): Promise<SessionGoal | null> {
-    return recoverInterruptedSessionTargetRun(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      recoverInterruptedSessionTargetRun(this.db, input),
+    );
   }
 
   async accountTargetUsage(input: {
@@ -1350,7 +1488,9 @@ export class SqliteSessionStore
     tokensUsedDelta?: number;
     timeUsedSecondsDelta?: number;
   }): Promise<SessionGoal | null> {
-    return accountSessionTargetUsage(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      accountSessionTargetUsage(this.db, input),
+    );
   }
 
   async updateTargetSummaryTitle(input: {
@@ -1358,23 +1498,48 @@ export class SqliteSessionStore
     targetID: string;
     summaryTitle: string;
   }): Promise<SessionGoal | null> {
-    return updateSessionTargetSummaryTitle(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      updateSessionTargetSummaryTitle(this.db, input),
+    );
   }
 
   async clearTarget(input: { sessionID: SessionId }): Promise<boolean> {
-    return clearSessionTarget(this.db, input);
+    return this.withJournaledTargetMutation(input.sessionID, () =>
+      clearSessionTarget(this.db, input),
+    );
   }
 
   async recordModelUsage(input: ModelUsageRecord): Promise<void> {
-    return usageRepository.recordModelUsage(this.db, input);
+    this.throwBeforeWrite();
+    this.withJournaledOwnedRowWrite(
+      input.sessionID,
+      "model_usage",
+      input.id,
+      () => usageRepository.recordModelUsage(this.db, input),
+      (sessionId) => captureModelUsagePutOps(this.db, sessionId, input.id),
+      () => ({ kind: "model_usage.remove", usageID: input.id }),
+    );
   }
 
   async upsertTurnUsage(input: TurnUsageRecord): Promise<void> {
-    return usageRepository.upsertTurnUsage(this.db, input);
+    this.throwBeforeWrite();
+    this.withJournaledWrite(
+      input.sessionID,
+      () => usageRepository.upsertTurnUsage(this.db, input),
+      () => captureTurnUsagePutOps(this.db, String(input.sessionID), input.turnID),
+    );
   }
 
   async upsertToolUsage(input: ToolUsageRecord): Promise<void> {
-    return usageRepository.upsertToolUsage(this.db, input);
+    this.throwBeforeWrite();
+    this.withJournaledOwnedRowWrite(
+      input.sessionID,
+      "tool_usage",
+      input.id,
+      () => usageRepository.upsertToolUsage(this.db, input),
+      (sessionId) => captureToolUsagePutOps(this.db, sessionId, input.id),
+      () => ({ kind: "tool_usage.remove", usageID: input.id }),
+    );
   }
 
   async queryAppUsage(input: AppUsageQueryInput): Promise<AppUsageQueryResult> {
@@ -1467,7 +1632,18 @@ export class SqliteSessionStore
         if (!source) clearSessionTarget(this.db, { sessionID: input.sessionID });
         return target;
       },
-      () => captureSessionPutOps(this.db, String(input.sessionID)),
+      () => {
+        const sessionId = String(input.sessionID);
+        const ops = [...captureSessionPutOps(this.db, sessionId)];
+        const target = captureSessionTargetRow(this.db, sessionId) ?? null;
+        ops.push(
+          target
+            ? { kind: "session_target.put", row: target }
+            : { kind: "session_target.remove" },
+        );
+        ops.push(...captureSessionTouchOps(this.db, sessionId));
+        return ops;
+      },
     );
   }
 

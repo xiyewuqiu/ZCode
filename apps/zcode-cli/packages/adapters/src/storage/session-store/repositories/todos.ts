@@ -26,11 +26,11 @@ export interface UpdateTodosJournalHook {
   onBeforeCommit(db: DatabaseSync, sessionID: SessionId): void;
 }
 
-export async function updateTodos(
+export function updateTodos(
   db: DatabaseSync,
   input: { sessionID: SessionId; todos: TodoItem[] },
   journalHook?: UpdateTodosJournalHook,
-): Promise<void> {
+): void {
   const now = Date.now();
 
   db.exec("begin immediate");

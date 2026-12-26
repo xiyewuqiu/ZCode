@@ -1,6 +1,6 @@
 import { executionStateSchema } from "@zcode/shared";
 import type { DatabaseSync } from "node:sqlite";
-import type { SessionStorePort } from "@zcode/contracts";
+import type { SessionId, SessionStorePort } from "@zcode/contracts";
 import { saveSessionEntry } from "./session-entries.js";
 
 export interface PermissionFullAccessJournalHook {

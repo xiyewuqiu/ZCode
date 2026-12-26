@@ -1,4 +1,15 @@
-import type { MessageRow, PartRow, SessionRow } from "../rows.js";
+import type {
+  MessageRow,
+  ModelUsageRow,
+  PartRow,
+  SessionEntryRow,
+  SessionInputRow,
+  SessionRow,
+  SessionTargetRow,
+  TodoRow,
+  ToolUsageRow,
+  TurnUsageRow,
+} from "../rows.js";
 
 /** journal 文件格式版本；任何不兼容变更必须递增并在读取端显式拒绝旧/新版本。 */
 export const SESSION_JOURNAL_FORMAT_VERSION = 1 as const;
@@ -9,12 +20,32 @@ export type SessionJournalOp =
   | { kind: "message.put"; row: MessageRow }
   | { kind: "message.remove"; messageID: string }
   | { kind: "part.put"; row: PartRow }
-  | { kind: "part.remove"; messageID: string; partID: string };
+  | { kind: "part.remove"; messageID: string; partID: string }
+  | { kind: "session_entry.put"; row: SessionEntryRow }
+  | { kind: "session_entry.remove"; entryID: string }
+  | { kind: "session_input.put"; row: SessionInputRow }
+  | { kind: "session_input.remove"; inputID: string }
+  | { kind: "todo.replace"; rows: TodoRow[] }
+  | { kind: "session_target.put"; row: SessionTargetRow }
+  | { kind: "session_target.remove" }
+  | { kind: "model_usage.put"; row: ModelUsageRow }
+  | { kind: "model_usage.remove"; usageID: string }
+  | { kind: "tool_usage.put"; row: ToolUsageRow }
+  | { kind: "tool_usage.remove"; usageID: string }
+  | { kind: "turn_usage.put"; row: TurnUsageRow }
+  | { kind: "turn_usage.remove"; turnID: string };
 
 export interface SessionJournalState {
   session: SessionRow | null;
   messages: MessageRow[];
   parts: PartRow[];
+  sessionEntries: SessionEntryRow[];
+  sessionInputs: SessionInputRow[];
+  todos: TodoRow[];
+  sessionTarget: SessionTargetRow | null;
+  modelUsages: ModelUsageRow[];
+  toolUsages: ToolUsageRow[];
+  turnUsages: TurnUsageRow[];
 }
 
 export interface SessionJournalRecord {
@@ -93,5 +124,16 @@ export const DEFAULT_SESSION_JOURNAL_MAX_BYTES = 1024 * 1024;
 export const DEFAULT_SESSION_JOURNAL_MAX_ENTRIES = 256;
 
 export function emptyJournalState(): SessionJournalState {
-  return { session: null, messages: [], parts: [] };
+  return {
+    session: null,
+    messages: [],
+    parts: [],
+    sessionEntries: [],
+    sessionInputs: [],
+    todos: [],
+    sessionTarget: null,
+    modelUsages: [],
+    toolUsages: [],
+    turnUsages: [],
+  };
 }

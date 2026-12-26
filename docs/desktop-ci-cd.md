@@ -1,11 +1,11 @@
 # Desktop CI/CD（GitHub Actions 显式打包）
 
-本仓库的个人构建只使用 GitHub Actions 做**显式正式打包**。打包不是 push 的副作用：`.github/workflows/desktop-release.yml` 是唯一的打包工作流，只有 `workflow_dispatch` 一个触发入口。本仓库没有 `.gitlab-ci.yml`，也不使用上游 GitLab 流水线。
+本仓库的个人构建只使用 GitHub Actions 做**显式打包**。打包不是 push 的副作用：`.github/workflows/desktop-release.yml` 是唯一的 Windows 正式发布/Release 工作流，只有 `workflow_dispatch` 一个触发入口；`.github/workflows/desktop-package-unix.yml` 是独立的 macOS/Linux 未签名手动打包入口（只上传 workflow artifact，不发布 Release）。本仓库没有 `.gitlab-ci.yml`，也不使用上游 GitLab 流水线。
 
 ## 触发契约
 
 - `push` / `pull_request` / `pull_request_target` / `tag` / `schedule` / `repository_dispatch` 一律不触发打包。
-- 唯一入口是手动 `workflow_dispatch`：GitHub Actions 页面 **Run workflow**，或命令行：
+- 两个工作流的唯一触发入口都是手动 `workflow_dispatch`：GitHub Actions 页面 **Run workflow**，或命令行：
 
   ```bash
   # 只打包，产物留在 workflow artifact
@@ -15,9 +15,9 @@
   gh workflow run desktop-release.yml --ref main -f publish_release=true
   ```
 
-- 工作流只构建 **Windows x64 正式（production）** 安装包。macOS / Linux 不在本工作流内。
+- 本工作流只构建 **Windows x64 正式（production）** 安装包。macOS / Linux 改由独立手动工作流 `desktop-package-unix.yml` 产出未签名 artifact 与本地更新元数据，不进入本工作流的 Release 流程。
 - 打包命令沿用仓库内命令：`pnpm bundle:desktop -- --os win --arch x64`（即 `prepare:runtime-assets` + 生产构建 + electron-builder）。
-- 回归判断：Actions 账单里只应出现手动触发的 `Desktop Package (Windows production)` 运行；出现任何 push 触发的运行即视为触发契约被破坏。
+- 回归判断：Actions 账单里只应出现手动触发的 `Desktop Package (Windows production)` / `Desktop Package (macOS/Linux unsigned)` 运行；出现任何 push 触发的运行即视为触发契约被破坏。
 
 ### 为什么不在 push 时打包
 
@@ -43,12 +43,24 @@
 - workflow artifact：`desktop-windows-production-<version>`，只含 `*-win-x64.exe`，保留 **3 天**，不做二次压缩。
 - `publish_release=true` 时：Release `v<version>` 根目录下的同名 `.exe`。Release 已存在用 `gh release upload --clobber` 覆盖 Windows 资产；不存在用 `gh release create --latest` 创建（tag 不存在时在当前 commit 创建 tag）。
 
-> 2026-12-21 核实：本工作流**不产出** `latest.yml`、`*.exe.blockmap`、`app-update.yml`，
+> 2026-12-21 核实：本 Windows 工作流**不产出** `latest.yml`、`*.exe.blockmap`、`app-update.yml`，
 > 也不上传它们。三样东西都随 54939391（改用 Inno Setup、删除 macOS 打包）与
 > d7b01e79（删除上游专属依赖，`electron-updater` 一并移除）从构建链路消失：
-> `electron-builder.config.js` 只有 `win.target: ["dir"]`、没有 `publish` 段，
-> `build-inno-installer.mjs` 只调 ISCC 产出一个 `.exe`。仓库内已无 `electron-updater`
-> 依赖（`pnpm-lock.yaml` 中零命中）。旧文档把这三样写成产物，属于工具链迁移后的残留。
+> `packages/desktop/scripts/build-inno-installer.mjs` 只调 ISCC 产出一个 `.exe`。仓库内已无
+> `electron-updater` 依赖（`pnpm-lock.yaml` 中零命中）。旧文档把这三样写成产物，属于工具链迁移后的残留。
+> 2026-12-26 补充：`desktop-package-unix.yml` 只生成 macOS/Linux 的本地 `latest-mac.yml` /
+> `latest-linux.yml`，不上传 Release，也不代表自动更新客户端已恢复。
+
+## macOS / Linux 手动打包（未签名 artifact）
+
+`.github/workflows/desktop-package-unix.yml` 同样是 `workflow_dispatch` 手动入口，支持：
+
+- 输入 `os`（`macos` / `linux`）、`arch`（`x64` / `arm64`）、`formats`（留空 = mac `dmg,zip` /
+  linux `AppImage,deb`；可逗号分隔；缺工具时可选 `dir` 降级）。
+- 执行 `pnpm bundle:desktop -- --os <os> --arch <arch> --formats <formats>`，校验解包目录与所选安装包后
+  上传 workflow artifact（保留 3 天）。
+- 固定 `CSC_IDENTITY_AUTO_DISCOVERY=false`，不注入签名/公证凭据、不发布 Release；
+  `latest-mac.yml` / `latest-linux.yml` 仅作为本地元数据随 artifact 保存。
 
 ## 只产出正式版
 
@@ -73,20 +85,24 @@
 
 - 打包版 `autoUpdater` 固定使用 generic provider，feed 根地址为 `https://github.com/xiyewuqiu/ZCode/releases/latest/download`（当时在 `packages/shared/src/personalUpdate.ts`；`packages/desktop/electron-builder.config.js` 的 `publish.url` 使用同一地址——该 `publish` 段今已不存在）。
 - Windows 客户端请求 `<feed>/latest.yml`；因此**最新的已发布 Release 必须包含 `latest.yml` 和它引用的安装包**，否则更新检查 404。
-- macOS / Linux 客户端分别请求 `latest-mac.yml` / `latest-linux.yml`；本工作流不产出这两个文件。
+- macOS / Linux 客户端分别请求 `latest-mac.yml` / `latest-linux.yml`；Windows 工作流不产出这两个文件，
+  `desktop-package-unix.yml` 仅生成本地元数据并随 workflow artifact 保存，不发布到 feed。
 
 ## 仍需手工完成的部分
 
-> 2026-12-21 核实：`packages/desktop/scripts/bundle.mjs` 的 `--os` 只接受 `win`
-> （54939391 起删除 macOS 打包链路），所以下面第 1 条提到的 mac/linux 打包入口
-> 当前**不存在**；要恢复需先恢复对应平台的构建与清单链路。
+> 2026-12-26 核实：`packages/desktop/scripts/bundle.mjs` 的 `--os` 已支持 `win` / `mac` / `linux`，
+> `--formats` 支持 mac `dmg,zip,dir` 与 linux `AppImage,deb,dir`；macOS/Linux 仍只由独立手动工作流
+> 产出未签名 artifact，不进入 Windows 正式 Release 流程。
 
-1. **macOS / Linux 打包与更新清单（⛔ 当前无入口）**：54939391 删除了 macOS 签名/公证、
-   `latest-mac.yml` 生成与 dmg 资源；`bundle:desktop -- --os mac|linux` 会直接拒绝。
-   恢复自动更新链路前，本工作流只交付 Windows x64 安装包。
+1. **macOS / Linux 签名、公证与 Release 更新清单**：`desktop-package-unix.yml` 不注入签名/公证凭据，
+   只产出未签名产物和本地 `latest-mac.yml` / `latest-linux.yml`；正式签名/公证与 Release 发布链路仍需
+   单独配置凭据并接线（`CSC_LINK` / `CSC_KEY_PASSWORD` 与 `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` /
+   `APPLE_TEAM_ID` 仅在环境变量显式齐全时由构建配置启用，工作流当前未注入）。
 2. **Release 说明**：仓库当前不生成 `latest.yml`，因此没有可编辑的 `releaseNotesByLocale` 载体。
    Release 说明由 `gh release create --notes` 的固定文案给出；需要完整更新说明时恢复清单生成链路后再处理。
-3. **Windows 代码签名**：工作流不注入证书。仓库的 `writeWindowsUpdatePublisher` 只在 `ZCODE_ENABLE_WINDOWS_SIGN=1` 的自建签名路径执行；正式分发前应配置签名证书（electron-builder 读取 `CSC_LINK` / `CSC_KEY_PASSWORD`），并补充对应的 workflow 环境变量。
+3. **Windows / macOS 代码签名**：两个工作流都不注入证书。仓库的 `writeWindowsUpdatePublisher` 只在
+   `ZCODE_ENABLE_WINDOWS_SIGN=1` 的自建签名路径执行；macOS 签名/公证只读取显式环境变量并在 preflight
+   打印状态（不输出凭据值）。正式分发前应配置对应签名证书/凭据，并补充 workflow 环境变量。
 4. **版本与 tag**：`pnpm release`（release-it）只负责版本号、CHANGELOG、tag 与 push，不打包。打包在 tag 之后手动触发；`publish_release=true` 复用已存在的 `v<version>`，不存在时创建。
 
 ## Secrets 与权限
@@ -94,9 +110,10 @@
 | Secret / 权限                | 必需 | 用途                                                                                   |
 | ---------------------------- | ---- | -------------------------------------------------------------------------------------- |
 | `GITHUB_TOKEN`（`github.token`） | 自动 | 仅 `publish_release=true` 的 `gh release` 使用，对应 job 级 `contents: write`；无需手工配置 |
-| `CSC_LINK` / `CSC_KEY_PASSWORD`  | 否   | Windows 代码签名证书；当前工作流未接线，需要签名时再补充                               |
+| `CSC_LINK` / `CSC_KEY_PASSWORD`  | 否   | 代码签名证书；两个工作流均未接线，需要签名时再补充（macOS 仅在二者同时存在时启用） |
+| `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` / `APPLE_TEAM_ID` | 否 | macOS 公证凭据；工作流未接线，三项齐全才启用公证 |
 
-只打包不发布时不需要任何自定义 secret。
+只打包不发布时不需要任何自定义 secret；`desktop-package-unix.yml` 也固定不注入任何签名凭据。
 
 ## 配额与缓存选择
 
@@ -108,7 +125,7 @@
   - `actions/cache` 缓存 `%LOCALAPPDATA%\electron\Cache` 与 `%LOCALAPPDATA%\electron-builder\Cache`，key 来自 `packages/desktop/package.json`。
 - `actions/checkout` 浅克隆（`fetch-depth: 1`）；workflow artifact `retention-days: 3`、`compression-level: 0`。
 - 默认 `permissions: contents: read`，只在 job 内为 Release 上传声明 `contents: write`。
-- 不使用 macOS runner（分钟乘以 10）；不使用第三方 release action，`gh` CLI 由 runner 自带。
+- 不使用第三方 release action，`gh` CLI 由 runner 自带；macOS runner 只在 `desktop-package-unix.yml` 中按手动输入使用，Windows 正式工作流不占用 macOS runner。
 
 `docs/ci-cache-strategy.md`、`docs/ci-build-platform-selection.md` 和 `docs/desktop-ci-artifact-layout.md` 描述的是上游 GitLab runner 的共享目录与缓存策略，不适用于本工作流；GitHub Actions 使用上面的独立缓存。
 
@@ -119,14 +136,14 @@
 - 只用 GitHub 托管 runner 打 Windows x64；ARM64 Windows 安装包需要另加 `--arch arm64` 的显式入口，当前不提供。
 - 取消正在进行 Release 上传的运行可能留下不完整资产；上传阶段不要重复触发。
 - `publish_release=true` 会创建不存在的 tag，发布前确认 dispatch 的 ref 就是期望的发布 commit。
-- Release 只含 Windows 资产时，macOS / Linux 客户端的更新检查会失败（`latest-mac.yml` / `latest-linux.yml` 404），不影响已安装应用启动。
+- Release 只含 Windows 资产（`latest-mac.yml` / `latest-linux.yml` 仅存在于 unix workflow artifact）；仓库当前没有 `electron-updater` 客户端/自动更新服务，因此不会发生 macOS / Linux 客户端更新检查，后续接入时需另行发布平台清单。
 
 ## 静态校验
 
 修改工作流后至少执行：
 
 ```bash
-actionlint .github/workflows/desktop-release.yml
+actionlint .github/workflows/desktop-release.yml .github/workflows/desktop-package-unix.yml
 ```
 
 该检查只验证 YAML / 表达式 / action 输入的静态一致性，不代替真实打包验证。

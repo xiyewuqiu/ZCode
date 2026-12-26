@@ -125,6 +125,11 @@ export interface SessionResidentBridge {
   ): SessionLifecycleSnapshot;
   noteLocalOwner(target: SessionResidentWorkspaceTarget, sessionId: string): void;
   releaseLocalOwnerIfNotAnnounced(target: SessionResidentWorkspaceTarget, sessionId: string): void;
+  reportOwnerUnavailable(
+    target: SessionResidentWorkspaceTarget,
+    sessionId: string,
+    reason: string,
+  ): void;
   onReadonlyFrame(target: SessionResidentWorkspaceTarget): Event<ConversationTopicWireCandidate>;
   onReadonlyLifecycle(target: SessionResidentWorkspaceTarget): Event<SessionLifecycleSnapshot>;
   dispose(): void;
@@ -589,6 +594,8 @@ export function createSessionResidentBridge(
     noteLocalOwner: (target, sessionId) => ownerBridge.noteLocalOwner(target, sessionId),
     releaseLocalOwnerIfNotAnnounced: (target, sessionId) =>
       ownerBridge.releaseLocalOwnerIfNotAnnounced(target, sessionId),
+    reportOwnerUnavailable: (target, sessionId, reason) =>
+      ownerBridge.reportOwnerUnavailable(target, sessionId, reason),
     onReadonlyFrame: (target) =>
       getScopedEmitter(readonlyFrameEmitters, sessionResidentWorkspaceKey(target)).event,
     onReadonlyLifecycle: (target) =>

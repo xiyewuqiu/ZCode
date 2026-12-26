@@ -14,23 +14,9 @@ import type {
 } from "@zcode/contracts";
 import { encodeJson } from "../json.js";
 import type { JournalTouchedRow } from "../journal/recovery.js";
+import type { SessionInputRow } from "../rows.js";
 import { messages as readMessages, saveMessage, savePart } from "./messages.js";
 import * as sessionEntryRepository from "./session-entries.js";
-
-interface SessionInputRow {
-  id: string;
-  session_id: string;
-  kind: string;
-  delivery: string;
-  payload: string;
-  admitted_sequence: number;
-  promoted_sequence: number | null;
-  promoted_message_id: string | null;
-  status: string;
-  status_reason: string | null;
-  time_created: number;
-  time_updated: number;
-}
 
 export function saveSessionInput(
   db: DatabaseSync,
@@ -134,14 +120,20 @@ function patchObject(value: unknown, patch: SessionInputPatch): unknown {
   };
 }
 
+export interface UpdateSessionInputsJournalHook {
+  /** 事务提交前在锁内调用：调用方据此追加同事务的 session_input.put + session.touch。 */
+  onBeforeCommit(db: DatabaseSync, sessionID: SessionId, updatedInputIDs: string[]): void;
+}
+
 /** queue edit/reorder 必须同步更新 durable intent，避免 CLI restart 后恢复旧 payload。 */
-export async function updateSessionInputs(
+export function updateSessionInputs(
   db: DatabaseSync,
   input: {
     sessionID: SessionId;
     updates: SessionInputPatch[];
   },
-): Promise<void> {
+  journalHook?: UpdateSessionInputsJournalHook,
+): void {
   if (input.updates.length === 0) return;
   const read = db.prepare(
     "select delivery, payload from session_input where id = ? and session_id = ? and status = 'admitted'",
@@ -152,6 +144,7 @@ export async function updateSessionInputs(
   db.exec("begin immediate");
   try {
     const now = Date.now();
+    const updatedInputIDs: string[] = [];
     for (const update of input.updates) {
       const row = read.get(update.id, input.sessionID) as
         | { delivery: SessionInputDelivery; payload: string }
@@ -181,7 +174,9 @@ export async function updateSessionInputs(
         update.id,
         input.sessionID,
       );
+      updatedInputIDs.push(update.id);
     }
+    journalHook?.onBeforeCommit(db, input.sessionID, updatedInputIDs);
     db.exec("commit");
   } catch (error) {
     db.exec("rollback");
@@ -265,6 +260,7 @@ export function promoteSessionInput(
           time: { ...entry.time, updated: now },
           data: { ...data, status: "attached", attachedMessageId: String(input.message.id) },
         });
+        touched.push({ kind: "session_entry", entryID: entry.id });
         const contextMessage = readMessages(db, {
           sessionID: input.sessionID,
         }).find((candidate) => {
@@ -301,6 +297,7 @@ export function promoteSessionInput(
         where id = ? and session_id = ?
         `,
     ).run(String(input.message.id), input.sessionID, now, input.id, input.sessionID);
+    touched.push({ kind: "session_input", inputID: input.id });
     journalHook?.onBeforeCommit(db, touched);
     db.exec("commit");
   } catch (error) {
@@ -315,11 +312,12 @@ export function promoteSessionInput(
   }
 }
 
-export async function markSessionInputPromoted(
+export function markSessionInputPromoted(
   db: DatabaseSync,
   input: { id: string; sessionID: SessionId; promotedMessageID: string },
-): Promise<void> {
-  db.prepare(
+): boolean {
+  const result = db
+    .prepare(
     `
       update session_input
       set status = 'promoted',
@@ -333,9 +331,10 @@ export async function markSessionInputPromoted(
       where id = ? and session_id = ? and status = 'admitted'
       `,
   ).run(input.promotedMessageID, input.sessionID, Date.now(), input.id, input.sessionID);
+  return Number(result.changes) > 0;
 }
 
-export async function settleSessionInput(
+export function settleSessionInput(
   db: DatabaseSync,
   input: {
     id: string;
@@ -343,15 +342,17 @@ export async function settleSessionInput(
     status: "cancelled" | "discarded" | "failed";
     reason?: string;
   },
-): Promise<void> {
+): boolean {
   // 只收口未终态的记录：promoted 后到达的迟到 discard 不得回退状态。
-  db.prepare(
+  const result = db
+    .prepare(
     `
       update session_input
       set status = ?, status_reason = ?, time_updated = ?
       where id = ? and session_id = ? and status = 'admitted'
       `,
   ).run(input.status, input.reason ?? null, Date.now(), input.id, input.sessionID);
+  return Number(result.changes) > 0;
 }
 
 export async function listSessionInputs(

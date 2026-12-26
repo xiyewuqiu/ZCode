@@ -558,6 +558,8 @@ let activeAppShutdownKind: AppShutdownKind | null = null;
 const broadcastHub = new BroadcastHub();
 const sessionResidentHub = new SessionResidentHub({
   logger,
+  // 常驻注册表元数据存放在应用 userData 状态目录；只保存归属信息，不保存会话投影。
+  registryRootDir: app.getPath("userData"),
   onRetainedHostIdle: (hostId) => disposeRetainedOwnerHost(hostId),
 });
 const taskRealtimeBus = new TaskRealtimeBus({ logger });
@@ -992,6 +994,8 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
   }
 
   markForceQuit(reason);
+  // 正常退出前冻结常驻注册表快照；后续 Host 退出清理只清内存，不删除盘上可恢复条目。
+  sessionResidentHub.freezeRegistryForShutdown();
   windowsCuaOperationIndicator.dispose();
   browserScreenshotSurfaceCoordinator.dispose();
   // 编译缓存是同步小文件写入；放在屏障最前，后面即便超时被带走也已经落盘。
@@ -1284,6 +1288,8 @@ async function executeDesktopCommandForApp(
       if (activeDataBaseDirMigration || quitConfirmationOpen || forceQuitRef.current) {
         throw new Error("Cannot clear data during data directory migration or shutdown");
       }
+      // 清空全部数据时必须同时清掉常驻注册表，避免被清除的会话在重启后以 recoverable 复活。
+      sessionResidentHub.clearPersistedRegistryForDataClear();
       return prepareAppQuit("desktop-command-clear-all-data");
     },
     credentialsDir: getCredentialsDir(),

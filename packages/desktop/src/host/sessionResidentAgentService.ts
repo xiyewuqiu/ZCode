@@ -217,8 +217,31 @@ export function createSessionResidentAgentService(
       typeof (envelope.payload as { sessionId?: unknown } | null)?.sessionId === "string"
         ? ((envelope.payload as { sessionId: string }).sessionId ?? null)
         : null;
-    assertWritable(params, envelope.sessionId ?? payloadSessionId);
-    return base.sendConversationCommandV4(params);
+    const sessionId = envelope.sessionId ?? payloadSessionId;
+    assertWritable(params, sessionId);
+    const ack = await base.sendConversationCommandV4(params);
+    // 会话被显式删除后立即上报 main 清理常驻归属与持久化条目，避免已删除会话在重启后复活。
+    if (
+      envelope.type === "deleteSession" &&
+      sessionId &&
+      ack.status !== "rejected" &&
+      ack.status !== "failed" &&
+      ack.status !== "stale"
+    ) {
+      const target = targetOf(params) ?? targetOf(envelope.workspace);
+      if (target) bridge.reportOwnerUnavailable(target, sessionId, "session-deleted");
+    }
+    return ack;
+  };
+
+  const closeSession: IZCodeAgentService["closeSession"] = async (params) => {
+    assertWritable(params, params.sessionId);
+    const closed = await base.closeSession(params);
+    if (closed) {
+      const target = targetOf(params);
+      if (target) bridge.reportOwnerUnavailable(target, params.sessionId, "session-closed");
+    }
+    return closed;
   };
 
   const queryConversationCommandsV4: IZCodeAgentService["queryConversationCommandsV4"] = async (
@@ -285,7 +308,7 @@ export function createSessionResidentAgentService(
     sendPrompt: guardSessionWrite(base.sendPrompt.bind(base)),
     compactSession: guardSessionWrite(base.compactSession.bind(base)),
     goalSession: guardSessionWrite(base.goalSession.bind(base)),
-    closeSession: guardSessionWrite(base.closeSession.bind(base)),
+    closeSession,
     setModel: guardSessionWrite(base.setModel.bind(base)),
     setThoughtLevel: guardSessionWrite(base.setThoughtLevel.bind(base)),
     setMode: guardSessionWrite(base.setMode.bind(base)),

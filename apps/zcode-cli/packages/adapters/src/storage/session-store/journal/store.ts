@@ -175,6 +175,39 @@ function assertStateOwnership(sessionId: string, state: SessionJournalState, sou
       throw new Error(`Session journal ${source} part owner mismatch: ${row.id}`);
     }
   }
+  for (const row of state.sessionEntries) {
+    if (row.session_id !== sessionId) {
+      throw new Error(`Session journal ${source} session_entry owner mismatch: ${row.id}`);
+    }
+  }
+  for (const row of state.sessionInputs) {
+    if (row.session_id !== sessionId) {
+      throw new Error(`Session journal ${source} session_input owner mismatch: ${row.id}`);
+    }
+  }
+  for (const row of state.todos) {
+    if (row.session_id !== sessionId) {
+      throw new Error(`Session journal ${source} todo owner mismatch: ${row.position}`);
+    }
+  }
+  if (state.sessionTarget && state.sessionTarget.session_id !== sessionId) {
+    throw new Error(`Session journal ${source} session_target owner mismatch: ${sessionId}`);
+  }
+  for (const row of state.modelUsages) {
+    if (row.session_id !== sessionId) {
+      throw new Error(`Session journal ${source} model_usage owner mismatch: ${row.id}`);
+    }
+  }
+  for (const row of state.toolUsages) {
+    if (row.session_id !== sessionId) {
+      throw new Error(`Session journal ${source} tool_usage owner mismatch: ${row.id}`);
+    }
+  }
+  for (const row of state.turnUsages) {
+    if (row.session_id !== sessionId) {
+      throw new Error(`Session journal ${source} turn_usage owner mismatch: ${row.turn_id}`);
+    }
+  }
 }
 
 function validateJournalBytes(
@@ -643,6 +676,13 @@ export class SessionJournal {
       snapshotState.session = snapshot.state.session;
       snapshotState.messages = snapshot.state.messages;
       snapshotState.parts = snapshot.state.parts;
+      snapshotState.sessionEntries = snapshot.state.sessionEntries;
+      snapshotState.sessionInputs = snapshot.state.sessionInputs;
+      snapshotState.todos = snapshot.state.todos;
+      snapshotState.sessionTarget = snapshot.state.sessionTarget;
+      snapshotState.modelUsages = snapshot.state.modelUsages;
+      snapshotState.toolUsages = snapshot.state.toolUsages;
+      snapshotState.turnUsages = snapshot.state.turnUsages;
     }
     let state: SessionJournalState = snapshotState;
     let lastSeq = snapshotSeq;

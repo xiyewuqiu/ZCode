@@ -22,6 +22,11 @@ import {
 import { isSharpRequiredByComputerUse, verifyStagedSharp } from "./sharp-package-assets.mjs";
 import { resolveTargetNodePtyPrebuildSource } from "./node-pty-package-assets.mjs";
 import { resolveTargetPlatform } from "./target-platform.mjs";
+import {
+  collectPackageToolProblems,
+  parsePackageFormatsForOs,
+} from "./platform-package-formats.mjs";
+import { formatPlatformSigningStatus, resolvePlatformSigningPlan } from "./platform-signing.mjs";
 
 export const LINUX_DESKTOP_CATEGORY = "Development";
 export const LINUX_DESKTOP_SYNOPSIS = "ZCode Desktop Agent";
@@ -227,11 +232,30 @@ export function collectPlatformPreflightProblems({
   targetPlatform,
   desktopPackageRoot,
   hostPlatform = process.platform,
+  hostArch = process.arch,
+  formats,
+  env = process.env,
+  commandExists,
+  signingPlan,
 }) {
   const problems = [];
   if (targetPlatform.os === "win32") {
     return problems;
   }
+
+  let resolvedFormats = [];
+  try {
+    resolvedFormats = parsePackageFormatsForOs({
+      os: targetPlatform.os,
+      raw: formats ?? env.ZCODE_PACKAGE_FORMATS ?? "",
+    });
+  } catch (error) {
+    problems.push(error instanceof Error ? error.message : String(error));
+  }
+
+  const effectiveSigningPlan =
+    signingPlan ?? resolvePlatformSigningPlan({ os: targetPlatform.os, env });
+  problems.push(...effectiveSigningPlan.problems);
 
   if (targetPlatform.os === "darwin" && hostPlatform !== "darwin") {
     problems.push(
@@ -342,6 +366,17 @@ export function collectPlatformPreflightProblems({
     }
   }
 
+  problems.push(
+    ...collectPackageToolProblems({
+      os: targetPlatform.os,
+      formats: resolvedFormats,
+      env,
+      hostPlatform,
+      hostArch,
+      ...(commandExists ? { commandExists } : {}),
+    }),
+  );
+
   return problems;
 }
 
@@ -349,23 +384,52 @@ export function runPlatformPackagePreflight({
   targetPlatform = resolveTargetPlatform(),
   desktopPackageRoot = resolve(import.meta.dirname, ".."),
   hostPlatform = process.platform,
+  hostArch = process.arch,
+  formats,
+  env = process.env,
+  commandExists,
+  signingPlan,
 } = {}) {
+  let resolvedFormats = [];
+  try {
+    resolvedFormats = parsePackageFormatsForOs({
+      os: targetPlatform.os,
+      raw: formats ?? env.ZCODE_PACKAGE_FORMATS ?? "",
+    });
+  } catch {
+    // 格式错误由 collectPlatformPreflightProblems 聚合进统一错误信息。
+  }
+  const effectiveSigningPlan =
+    signingPlan ?? resolvePlatformSigningPlan({ os: targetPlatform.os, env });
+  const signingStatus = formatPlatformSigningStatus(effectiveSigningPlan);
+  if (signingStatus && targetPlatform.os !== "win32") {
+    console.log(signingStatus);
+  }
+
   const problems = collectPlatformPreflightProblems({
     targetPlatform,
     desktopPackageRoot,
     hostPlatform,
+    hostArch,
+    formats,
+    env,
+    commandExists,
+    signingPlan: effectiveSigningPlan,
   });
   if (problems.length > 0) {
+    const formatsLabel = resolvedFormats.length > 0 ? resolvedFormats.join(",") : "unknown";
     throw new Error(
       [
-        `[platform-preflight] 目标平台 ${targetPlatform.key} 缺少打包前置资产:`,
+        `[platform-preflight] 目标平台 ${targetPlatform.key} 缺少打包前置资产/工具 (formats=${formatsLabel}):`,
         ...problems.map((problem) => `- ${problem}`),
-        "修复：运行 pnpm prepare:runtime-assets 与 pnpm build 后重试，或确认目标平台依赖已安装。",
+        "修复：运行 pnpm prepare:runtime-assets 与 pnpm build 后重试，或确认目标平台依赖/工具已安装；可改用 --formats dir 产出解包目录。",
       ].join("\n"),
     );
   }
   if (targetPlatform.os !== "win32") {
-    console.log(`[platform-preflight] ${targetPlatform.key} 前置资产检查通过`);
+    console.log(
+      `[platform-preflight] ${targetPlatform.key} 前置资产/工具检查通过 formats=${resolvedFormats.join(",")}`,
+    );
   }
-  return { targetPlatform, problems: [] };
+  return { targetPlatform, problems: [], formats: resolvedFormats, signingPlan: effectiveSigningPlan };
 }

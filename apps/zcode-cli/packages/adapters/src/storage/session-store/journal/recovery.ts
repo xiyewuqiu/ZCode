@@ -1,5 +1,23 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { MessageRow, PartRow, SessionRow } from "../rows.js";
+import {
+  MODEL_USAGE_COLUMNS,
+  SESSION_ENTRY_COLUMNS,
+  SESSION_INPUT_COLUMNS,
+  SESSION_TARGET_COLUMNS,
+  TODO_COLUMNS,
+  TOOL_USAGE_COLUMNS,
+  TURN_USAGE_COLUMNS,
+  type MessageRow,
+  type ModelUsageRow,
+  type PartRow,
+  type SessionEntryRow,
+  type SessionInputRow,
+  type SessionRow,
+  type SessionTargetRow,
+  type TodoRow,
+  type ToolUsageRow,
+  type TurnUsageRow,
+} from "../rows.js";
 import type {
   SessionJournalEntry,
   SessionJournalOp,
@@ -55,6 +73,15 @@ function spreadRow<T>(value: unknown): T | undefined {
   return { ...(value as Record<string, unknown>) } as T;
 }
 
+function spreadRows<T>(values: readonly unknown[]): T[] {
+  const rows: T[] = [];
+  for (const value of values) {
+    const captured = spreadRow<T>(value);
+    if (captured) rows.push(captured);
+  }
+  return rows;
+}
+
 export function captureSessionRow(db: DatabaseSync, sessionId: string): SessionRow | undefined {
   return spreadRow<SessionRow>(
     db.prepare("select * from session where id = ?").get(sessionId),
@@ -84,6 +111,83 @@ export function capturePartRow(
   );
 }
 
+export function captureSessionEntryRow(
+  db: DatabaseSync,
+  sessionId: string,
+  entryID: string,
+): SessionEntryRow | undefined {
+  return spreadRow<SessionEntryRow>(
+    db
+      .prepare("select * from session_entry where id = ? and session_id = ?")
+      .get(entryID, sessionId),
+  );
+}
+
+export function captureSessionInputRow(
+  db: DatabaseSync,
+  sessionId: string,
+  inputID: string,
+): SessionInputRow | undefined {
+  return spreadRow<SessionInputRow>(
+    db
+      .prepare("select * from session_input where id = ? and session_id = ?")
+      .get(inputID, sessionId),
+  );
+}
+
+export function captureTodoRows(db: DatabaseSync, sessionId: string): TodoRow[] {
+  return spreadRows<TodoRow>(
+    db
+      .prepare("select * from todo where session_id = ? order by position asc")
+      .all(sessionId) as readonly unknown[],
+  );
+}
+
+export function captureSessionTargetRow(
+  db: DatabaseSync,
+  sessionId: string,
+): SessionTargetRow | undefined {
+  return spreadRow<SessionTargetRow>(
+    db.prepare("select * from session_target where session_id = ?").get(sessionId),
+  );
+}
+
+export function captureModelUsageRow(
+  db: DatabaseSync,
+  sessionId: string,
+  usageID: string,
+): ModelUsageRow | undefined {
+  return spreadRow<ModelUsageRow>(
+    db
+      .prepare("select * from model_usage where id = ? and session_id = ?")
+      .get(usageID, sessionId),
+  );
+}
+
+export function captureToolUsageRow(
+  db: DatabaseSync,
+  sessionId: string,
+  usageID: string,
+): ToolUsageRow | undefined {
+  return spreadRow<ToolUsageRow>(
+    db
+      .prepare("select * from tool_usage where id = ? and session_id = ?")
+      .get(usageID, sessionId),
+  );
+}
+
+export function captureTurnUsageRow(
+  db: DatabaseSync,
+  sessionId: string,
+  turnID: string,
+): TurnUsageRow | undefined {
+  return spreadRow<TurnUsageRow>(
+    db
+      .prepare("select * from turn_usage where session_id = ? and turn_id = ?")
+      .get(sessionId, turnID),
+  );
+}
+
 export function captureSessionTouchTime(
   db: DatabaseSync,
   sessionId: string,
@@ -99,29 +203,76 @@ export function captureSessionJournalState(
   sessionId: string,
 ): SessionJournalState {
   const session = captureSessionRow(db, sessionId) ?? null;
-  const messageRows = db
-    .prepare(
-      `select * from message where session_id = ?
-       order by sequence is null, sequence, time_created, rowid`,
-    )
-    .all(sessionId);
-  const partRows = db
-    .prepare(
-      `select * from part where session_id = ?
-       order by message_id, sequence is null, sequence, time_created, id`,
-    )
-    .all(sessionId);
-  const messages: MessageRow[] = [];
-  for (const row of messageRows) {
-    const captured = spreadRow<MessageRow>(row);
-    if (captured) messages.push(captured);
-  }
-  const parts: PartRow[] = [];
-  for (const row of partRows) {
-    const captured = spreadRow<PartRow>(row);
-    if (captured) parts.push(captured);
-  }
-  return { session, messages, parts };
+  const messages = spreadRows<MessageRow>(
+    db
+      .prepare(
+        `select * from message where session_id = ?
+         order by sequence is null, sequence, time_created, rowid`,
+      )
+      .all(sessionId) as readonly unknown[],
+  );
+  const parts = spreadRows<PartRow>(
+    db
+      .prepare(
+        `select * from part where session_id = ?
+         order by message_id, sequence is null, sequence, time_created, id`,
+      )
+      .all(sessionId) as readonly unknown[],
+  );
+  const sessionEntries = spreadRows<SessionEntryRow>(
+    db
+      .prepare(
+        `select * from session_entry where session_id = ?
+         order by time_created, rowid`,
+      )
+      .all(sessionId) as readonly unknown[],
+  );
+  const sessionInputs = spreadRows<SessionInputRow>(
+    db
+      .prepare(
+        `select * from session_input where session_id = ?
+         order by admitted_sequence, rowid`,
+      )
+      .all(sessionId) as readonly unknown[],
+  );
+  const todos = captureTodoRows(db, sessionId);
+  const sessionTarget = captureSessionTargetRow(db, sessionId) ?? null;
+  const modelUsages = spreadRows<ModelUsageRow>(
+    db
+      .prepare(
+        `select * from model_usage where session_id = ?
+         order by started_at, id`,
+      )
+      .all(sessionId) as readonly unknown[],
+  );
+  const toolUsages = spreadRows<ToolUsageRow>(
+    db
+      .prepare(
+        `select * from tool_usage where session_id = ?
+         order by started_at, id`,
+      )
+      .all(sessionId) as readonly unknown[],
+  );
+  const turnUsages = spreadRows<TurnUsageRow>(
+    db
+      .prepare(
+        `select * from turn_usage where session_id = ?
+         order by started_at, turn_id`,
+      )
+      .all(sessionId) as readonly unknown[],
+  );
+  return {
+    session,
+    messages,
+    parts,
+    sessionEntries,
+    sessionInputs,
+    todos,
+    sessionTarget,
+    modelUsages,
+    toolUsages,
+    turnUsages,
+  };
 }
 
 export function captureSessionPutOps(db: DatabaseSync, sessionId: string): SessionJournalOp[] {
@@ -129,13 +280,77 @@ export function captureSessionPutOps(db: DatabaseSync, sessionId: string): Sessi
   return row ? [{ kind: "session.put", row }] : [];
 }
 
-/** 只记录 session 行被未迁移表副作用 touch 的时间；不替未迁移表生成整行事实。 */
+/** 只记录 session 行的 touch 时间；不替已迁移表生成整行事实。 */
 export function captureSessionTouchOps(db: DatabaseSync, sessionId: string): SessionJournalOp[] {
   const touch = captureSessionTouchTime(db, sessionId);
   return touch !== undefined ? [{ kind: "session.touch", timeUpdated: touch }] : [];
 }
 
-/** 捕获会话当前完整投影行（session + 有序 message + 有序 part），用于 fork 等批量创建一条原子条目。 */
+export function captureSessionEntryPutOps(
+  db: DatabaseSync,
+  sessionId: string,
+  entryID: string,
+): SessionJournalOp[] {
+  const row = captureSessionEntryRow(db, sessionId, entryID);
+  return row ? [{ kind: "session_entry.put", row }] : [];
+}
+
+/** session_entry 写入的完整 ops：整行 put 必填，touchSession 决定是否附带 session.touch。 */
+export function captureSessionEntryWriteOps(
+  db: DatabaseSync,
+  sessionId: string,
+  entryID: string,
+  touchSession: boolean,
+): SessionJournalOp[] {
+  const ops = captureSessionEntryPutOps(db, sessionId, entryID);
+  if (touchSession) ops.push(...captureSessionTouchOps(db, sessionId));
+  return ops;
+}
+
+export function captureSessionInputPutOps(
+  db: DatabaseSync,
+  sessionId: string,
+  inputID: string,
+): SessionJournalOp[] {
+  const row = captureSessionInputRow(db, sessionId, inputID);
+  return row ? [{ kind: "session_input.put", row }] : [];
+}
+
+export function captureTodoReplaceOps(db: DatabaseSync, sessionId: string): SessionJournalOp[] {
+  return [
+    { kind: "todo.replace", rows: captureTodoRows(db, sessionId) },
+    ...captureSessionTouchOps(db, sessionId),
+  ];
+}
+
+export function captureModelUsagePutOps(
+  db: DatabaseSync,
+  sessionId: string,
+  usageID: string,
+): SessionJournalOp[] {
+  const row = captureModelUsageRow(db, sessionId, usageID);
+  return row ? [{ kind: "model_usage.put", row }] : [];
+}
+
+export function captureToolUsagePutOps(
+  db: DatabaseSync,
+  sessionId: string,
+  usageID: string,
+): SessionJournalOp[] {
+  const row = captureToolUsageRow(db, sessionId, usageID);
+  return row ? [{ kind: "tool_usage.put", row }] : [];
+}
+
+export function captureTurnUsagePutOps(
+  db: DatabaseSync,
+  sessionId: string,
+  turnID: string,
+): SessionJournalOp[] {
+  const row = captureTurnUsageRow(db, sessionId, turnID);
+  return row ? [{ kind: "turn_usage.put", row }] : [];
+}
+
+/** 捕获会话当前完整投影行（session + 消息 + part + 会话自有表），用于 fork 等批量创建一条原子条目。 */
 export function captureFullSessionJournalOps(
   db: DatabaseSync,
   sessionId: string,
@@ -145,6 +360,13 @@ export function captureFullSessionJournalOps(
   if (state.session) ops.push({ kind: "session.put", row: state.session });
   for (const row of state.messages) ops.push({ kind: "message.put", row });
   for (const row of state.parts) ops.push({ kind: "part.put", row });
+  for (const row of state.sessionEntries) ops.push({ kind: "session_entry.put", row });
+  for (const row of state.sessionInputs) ops.push({ kind: "session_input.put", row });
+  if (state.todos.length > 0) ops.push({ kind: "todo.replace", rows: state.todos });
+  if (state.sessionTarget) ops.push({ kind: "session_target.put", row: state.sessionTarget });
+  for (const row of state.modelUsages) ops.push({ kind: "model_usage.put", row });
+  for (const row of state.toolUsages) ops.push({ kind: "tool_usage.put", row });
+  for (const row of state.turnUsages) ops.push({ kind: "turn_usage.put", row });
   return ops;
 }
 
@@ -177,9 +399,11 @@ export function capturePartWriteOps(
 
 export type JournalTouchedRow =
   | { kind: "message"; messageID: string }
-  | { kind: "part"; messageID: string; partID: string };
+  | { kind: "part"; messageID: string; partID: string }
+  | { kind: "session_entry"; entryID: string }
+  | { kind: "session_input"; inputID: string };
 
-/** 批量入口（promote/bundle）在一次事务里写入多行后统一捕获，末尾补一条 session.touch。 */
+/** 批量入口（promote/bundle/permission）在一次事务里写入多行后统一捕获，末尾补一条 session.touch。 */
 export function captureTouchedJournalOps(
   db: DatabaseSync,
   sessionId: string,
@@ -194,12 +418,24 @@ export function captureTouchedJournalOps(
       seen.add(key);
       const row = captureMessageRow(db, sessionId, item.messageID);
       if (row) ops.push({ kind: "message.put", row });
-    } else {
+    } else if (item.kind === "part") {
       const key = `part:${item.messageID}:${item.partID}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const row = capturePartRow(db, sessionId, item.messageID, item.partID);
       if (row) ops.push({ kind: "part.put", row });
+    } else if (item.kind === "session_entry") {
+      const key = `session_entry:${item.entryID}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = captureSessionEntryRow(db, sessionId, item.entryID);
+      if (row) ops.push({ kind: "session_entry.put", row });
+    } else {
+      const key = `session_input:${item.inputID}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = captureSessionInputRow(db, sessionId, item.inputID);
+      if (row) ops.push({ kind: "session_input.put", row });
     }
   }
   const touch = captureSessionTouchTime(db, sessionId);
@@ -301,6 +537,46 @@ export function upsertPartRow(db: DatabaseSync, row: PartRow): void {
   );
 }
 
+function insertColumnRow(
+  db: DatabaseSync,
+  table: string,
+  columns: readonly string[],
+  row: Record<string, unknown>,
+): void {
+  db.prepare(
+    `insert into ${table} (${columns.join(",")})
+     values (${columns.map(() => "?").join(",")})`,
+  ).run(...columnValues(row, columns));
+}
+
+function upsertColumnRow(
+  db: DatabaseSync,
+  table: string,
+  columns: readonly string[],
+  conflictColumns: readonly string[],
+  row: Record<string, unknown>,
+): void {
+  const updateColumns = columns.filter((column) => !conflictColumns.includes(column));
+  db.prepare(
+    `insert into ${table} (${columns.join(",")})
+     values (${columns.map(() => "?").join(",")})
+     on conflict(${conflictColumns.join(",")}) do update set
+       ${updateColumns.map((column) => `${column} = excluded.${column}`).join(", ")}`,
+  ).run(...columnValues(row, columns));
+}
+
+function insertIfMissing(
+  db: DatabaseSync,
+  existsSql: string,
+  existsArgs: readonly SqlValue[],
+  table: string,
+  columns: readonly string[],
+  row: Record<string, unknown>,
+): void {
+  if (db.prepare(existsSql).get(...existsArgs)) return;
+  insertColumnRow(db, table, columns, row);
+}
+
 /** 快照只补缺失行，不覆盖 SQLite 中已经更新的行（未迁移写入面可能领先于快照）。 */
 export function applyJournalSnapshotState(db: DatabaseSync, state: SessionJournalState): void {
   if (state.session && !sessionRowExists(db, state.session.id)) {
@@ -311,6 +587,77 @@ export function applyJournalSnapshotState(db: DatabaseSync, state: SessionJourna
   }
   for (const part of state.parts) {
     if (!partRowExists(db, part.id)) insertPartRow(db, part);
+  }
+  for (const row of state.sessionEntries) {
+    insertIfMissing(
+      db,
+      "select 1 from session_entry where id = ?",
+      [row.id],
+      "session_entry",
+      SESSION_ENTRY_COLUMNS,
+      row as unknown as Record<string, unknown>,
+    );
+  }
+  for (const row of state.sessionInputs) {
+    insertIfMissing(
+      db,
+      "select 1 from session_input where id = ?",
+      [row.id],
+      "session_input",
+      SESSION_INPUT_COLUMNS,
+      row as unknown as Record<string, unknown>,
+    );
+  }
+  for (const row of state.todos) {
+    insertIfMissing(
+      db,
+      "select 1 from todo where session_id = ? and position = ?",
+      [row.session_id, row.position],
+      "todo",
+      TODO_COLUMNS,
+      row as unknown as Record<string, unknown>,
+    );
+  }
+  if (state.sessionTarget) {
+    const row = state.sessionTarget;
+    insertIfMissing(
+      db,
+      "select 1 from session_target where session_id = ?",
+      [row.session_id],
+      "session_target",
+      SESSION_TARGET_COLUMNS,
+      row as unknown as Record<string, unknown>,
+    );
+  }
+  for (const row of state.modelUsages) {
+    insertIfMissing(
+      db,
+      "select 1 from model_usage where id = ?",
+      [row.id],
+      "model_usage",
+      MODEL_USAGE_COLUMNS,
+      row as unknown as Record<string, unknown>,
+    );
+  }
+  for (const row of state.toolUsages) {
+    insertIfMissing(
+      db,
+      "select 1 from tool_usage where id = ?",
+      [row.id],
+      "tool_usage",
+      TOOL_USAGE_COLUMNS,
+      row as unknown as Record<string, unknown>,
+    );
+  }
+  for (const row of state.turnUsages) {
+    insertIfMissing(
+      db,
+      "select 1 from turn_usage where session_id = ? and turn_id = ?",
+      [row.session_id, row.turn_id],
+      "turn_usage",
+      TURN_USAGE_COLUMNS,
+      row as unknown as Record<string, unknown>,
+    );
   }
 }
 
@@ -346,6 +693,99 @@ export function applyJournalEntryToDatabase(db: DatabaseSync, entry: SessionJour
         db.prepare(
           "delete from part where id = ? and message_id = ? and session_id = ?",
         ).run(op.partID, op.messageID, sessionId);
+        break;
+      case "session_entry.put":
+        upsertColumnRow(
+          db,
+          "session_entry",
+          SESSION_ENTRY_COLUMNS,
+          ["id"],
+          op.row as unknown as Record<string, unknown>,
+        );
+        break;
+      case "session_entry.remove":
+        db.prepare("delete from session_entry where id = ? and session_id = ?").run(
+          op.entryID,
+          sessionId,
+        );
+        break;
+      case "session_input.put":
+        upsertColumnRow(
+          db,
+          "session_input",
+          SESSION_INPUT_COLUMNS,
+          ["id"],
+          op.row as unknown as Record<string, unknown>,
+        );
+        break;
+      case "session_input.remove":
+        db.prepare("delete from session_input where id = ? and session_id = ?").run(
+          op.inputID,
+          sessionId,
+        );
+        break;
+      case "todo.replace":
+        db.prepare("delete from todo where session_id = ?").run(sessionId);
+        for (const row of op.rows) {
+          insertColumnRow(db, "todo", TODO_COLUMNS, row as unknown as Record<string, unknown>);
+        }
+        break;
+      case "session_target.put":
+        upsertColumnRow(
+          db,
+          "session_target",
+          SESSION_TARGET_COLUMNS,
+          ["session_id"],
+          op.row as unknown as Record<string, unknown>,
+        );
+        break;
+      case "session_target.remove":
+        db.prepare("delete from session_target where session_id = ?").run(sessionId);
+        break;
+      case "model_usage.put":
+        upsertColumnRow(
+          db,
+          "model_usage",
+          MODEL_USAGE_COLUMNS,
+          ["id"],
+          op.row as unknown as Record<string, unknown>,
+        );
+        break;
+      case "model_usage.remove":
+        db.prepare("delete from model_usage where id = ? and session_id = ?").run(
+          op.usageID,
+          sessionId,
+        );
+        break;
+      case "tool_usage.put":
+        upsertColumnRow(
+          db,
+          "tool_usage",
+          TOOL_USAGE_COLUMNS,
+          ["id"],
+          op.row as unknown as Record<string, unknown>,
+        );
+        break;
+      case "tool_usage.remove":
+        db.prepare("delete from tool_usage where id = ? and session_id = ?").run(
+          op.usageID,
+          sessionId,
+        );
+        break;
+      case "turn_usage.put":
+        upsertColumnRow(
+          db,
+          "turn_usage",
+          TURN_USAGE_COLUMNS,
+          ["session_id", "turn_id"],
+          op.row as unknown as Record<string, unknown>,
+        );
+        break;
+      case "turn_usage.remove":
+        db.prepare("delete from turn_usage where session_id = ? and turn_id = ?").run(
+          sessionId,
+          op.turnID,
+        );
         break;
     }
   }
