@@ -9,6 +9,7 @@ import type {
   PendingOwnerResync,
   PendingOwnerSubscribe,
   PendingOwnerUnsubscribe,
+  PendingTakeover,
   ReadonlyLease,
   SessionResidentRecord,
 } from "./sessionResidentHubTypes.js";
@@ -21,9 +22,11 @@ export interface SessionResidentHostGoneContext {
   pendingOwnerUnsubscribes: Map<string, PendingOwnerUnsubscribe>;
   pendingOwnerResyncs: Map<string, PendingOwnerResync>;
   pendingOwnerReads: Map<string, PendingOwnerRead>;
+  pendingTakeovers: Map<string, PendingTakeover>;
   ownerRequestByLeaseId: Map<string, string>;
   postToHost(hostId: string, message: unknown): boolean;
   replyAcquireError(requestId: string, originHostId: string, error: string, code?: string): void;
+  replyTakeoverError(requestId: string, originHostId: string, error: string, code?: string): void;
 }
 
 function removeLease(context: SessionResidentHostGoneContext, leaseId: string): void {
@@ -89,6 +92,26 @@ function workspaceTargetOf(record: {
  */
 export function cleanupSessionResidentHostGone(context: SessionResidentHostGoneContext): void {
   const { hostId } = context;
+
+  // 0. 接管握手：目标 owner 退出时明确失败；requester 退出时保留 pending 等 owner 结果收口，
+  //    避免旧 owner 已撤销后记录悬空。
+  for (const [requestId, pending] of context.pendingTakeovers) {
+    if (pending.ownerHostId === hostId) {
+      context.pendingTakeovers.delete(requestId);
+      if (!pending.originGone && pending.originHostId !== hostId) {
+        context.replyTakeoverError(
+          pending.originRequestId,
+          pending.originHostId,
+          "Session owner host exited",
+          SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+        );
+      }
+      continue;
+    }
+    if (pending.originHostId === hostId) {
+      pending.originGone = true;
+    }
+  }
 
   // 1. Pending owner-side requests targeted to this host: fail closed to subscribers/origins.
   for (const [requestId, pending] of context.pendingOwnerSubscribes) {

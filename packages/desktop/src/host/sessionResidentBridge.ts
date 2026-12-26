@@ -17,6 +17,7 @@ import {
   type SessionResidentOwnerReadMessage,
   type SessionResidentOwnerResyncMessage,
   type SessionResidentOwnerSubscribeMessage,
+  type SessionResidentOwnerTakeoverRequestMessage,
   type SessionResidentOwnerUnsubscribeMessage,
   type SessionResidentReadMessage,
   type SessionResidentReadResultMessage,
@@ -27,6 +28,8 @@ import {
   type SessionResidentResyncMessage,
   type SessionResidentResyncResultMessage,
   type SessionResidentSubscribeOptions,
+  type SessionResidentTakeoverMessage,
+  type SessionResidentTakeoverResultMessage,
   type SessionResidentWorkspaceTarget,
 } from "@zcode/shared/session-resident";
 import type {
@@ -103,9 +106,20 @@ export interface SessionResidentBridgeReadInput extends SessionResidentWorkspace
   params: Record<string, unknown>;
 }
 
+export interface SessionResidentBridgeTakeoverInput extends SessionResidentWorkspaceTarget {
+  sessionId: string;
+}
+
+export type SessionResidentBridgeTakeoverOutcome = {
+  mode: "owner";
+  ownerHostId: string;
+  previousOwnerHostId?: string;
+};
+
 export interface SessionResidentBridge {
   handleMessage(raw: unknown): boolean;
   acquire(input: SessionResidentBridgeAcquireInput): Promise<SessionResidentBridgeAcquireOutcome>;
+  takeover(input: SessionResidentBridgeTakeoverInput): Promise<SessionResidentBridgeTakeoverOutcome>;
   release(subscriptionId: string): Promise<void>;
   resync(
     subscriptionId: string,
@@ -113,6 +127,7 @@ export interface SessionResidentBridge {
   ): Promise<V4ConversationResyncResult>;
   read(input: SessionResidentBridgeReadInput): Promise<SessionResidentBridgeReadOutcome>;
   isReadonlySession(target: SessionResidentWorkspaceTarget, sessionId: string): boolean;
+  isOwnerRevoked(target: SessionResidentWorkspaceTarget, sessionId: string): boolean;
   hasReadonlyLeaseForWorkspace(target: SessionResidentWorkspaceTarget): boolean;
   getUnavailableLifecycle(
     target: SessionResidentWorkspaceTarget,
@@ -166,6 +181,12 @@ interface PendingRead {
   reject: (error: Error) => void;
 }
 
+interface PendingTakeover {
+  resolve: (outcome: SessionResidentBridgeTakeoverOutcome) => void;
+  reject: (error: Error) => void;
+  input: SessionResidentBridgeTakeoverInput;
+}
+
 function unavailableSnapshot(sessionId: string, revision: number): SessionLifecycleSnapshot {
   return {
     sessionId,
@@ -203,6 +224,7 @@ export function createSessionResidentBridge(
   const pendingRelease = new Map<string, PendingRelease>();
   const pendingResync = new Map<string, PendingResync>();
   const pendingRead = new Map<string, PendingRead>();
+  const pendingTakeover = new Map<string, PendingTakeover>();
 
   const readonlyLeases = new Map<string, SubscriberLeaseRecord>();
   const readonlyLeaseBySubscriptionId = new Map<string, string>();
@@ -258,10 +280,26 @@ export function createSessionResidentBridge(
     for (const pending of pendingRelease.values()) pending.reject(error);
     for (const pending of pendingResync.values()) pending.reject(error);
     for (const pending of pendingRead.values()) pending.reject(error);
+    for (const pending of pendingTakeover.values()) pending.reject(error);
     pendingAcquire.clear();
     pendingRelease.clear();
     pendingResync.clear();
     pendingRead.clear();
+    pendingTakeover.clear();
+  };
+
+  /** 本地会话转为 owner（显式 re-acquire 或跨窗口接管成功）：清理只读映射与不可用缓存。 */
+  const clearReadonlySessionState = (
+    target: SessionResidentWorkspaceTarget,
+    sessionId: string,
+  ): void => {
+    const key = sessionResidentSessionKeyOf(target, sessionId);
+    const previousLeaseId = readonlyLeaseBySessionKey.get(key);
+    if (previousLeaseId) removeSubscriberLease(previousLeaseId);
+    readonlySessionKeys.delete(key);
+    unavailableLifecycleBySessionKey.delete(key);
+    lifecycleRevisionBySessionKey.delete(key);
+    ownerBridge.clearOwnerRevocation(target, sessionId);
   };
 
   const recordOwnerUnavailable = (
@@ -308,12 +346,7 @@ export function createSessionResidentBridge(
           ? { workspaceIdentity: pending.input.workspaceIdentity }
           : {}),
       };
-      const key = sessionResidentSessionKeyOf(target, pending.input.sessionId);
-      const previousLeaseId = readonlyLeaseBySessionKey.get(key);
-      if (previousLeaseId) removeSubscriberLease(previousLeaseId);
-      readonlySessionKeys.delete(key);
-      unavailableLifecycleBySessionKey.delete(key);
-      lifecycleRevisionBySessionKey.delete(key);
+      clearReadonlySessionState(target, pending.input.sessionId);
       pending.resolve({ mode: "owner" });
       return;
     }
@@ -348,6 +381,33 @@ export function createSessionResidentBridge(
       leaseId: lease.leaseId,
       ownerHostId: lease.ownerHostId,
       result: message.result,
+    });
+  };
+
+  const handleTakeoverResult = (message: SessionResidentTakeoverResultMessage): void => {
+    const pending = pendingTakeover.get(message.requestId);
+    if (!pending) return;
+    pendingTakeover.delete(message.requestId);
+    if (!message.ok) {
+      pending.reject(
+        createSessionResidentError(message.code ?? "sessionResidentTakeoverRejected", message.error),
+      );
+      return;
+    }
+    const target: SessionResidentWorkspaceTarget = {
+      workspacePath: pending.input.workspacePath,
+      ...(pending.input.workspaceIdentity
+        ? { workspaceIdentity: pending.input.workspaceIdentity }
+        : {}),
+    };
+    // main 已原子转移 writeOwner；本 Host 包装器立即退出只读态并允许写命令走本地 base。
+    clearReadonlySessionState(target, pending.input.sessionId);
+    pending.resolve({
+      mode: "owner",
+      ownerHostId: message.ownerHostId,
+      ...(message.previousOwnerHostId
+        ? { previousOwnerHostId: message.previousOwnerHostId }
+        : {}),
     });
   };
 
@@ -436,8 +496,16 @@ export function createSessionResidentBridge(
       case SessionResidentMessageTypes.OwnerRead:
         void ownerBridge.handleOwnerRead(message as SessionResidentOwnerReadMessage);
         return true;
+      case SessionResidentMessageTypes.OwnerTakeoverRequest:
+        void ownerBridge.handleOwnerTakeoverRequest(
+          message as SessionResidentOwnerTakeoverRequestMessage,
+        );
+        return true;
       case SessionResidentMessageTypes.AcquireResult:
         handleAcquireResult(message);
+        return true;
+      case SessionResidentMessageTypes.TakeoverResult:
+        handleTakeoverResult(message);
         return true;
       case SessionResidentMessageTypes.ReleaseResult:
         handleReleaseResult(message);
@@ -480,8 +548,27 @@ export function createSessionResidentBridge(
     });
   };
 
-  const releaseByLeaseId = (leaseId: string): Promise<void> => {
-    const lease = readonlyLeases.get(leaseId);
+  const takeover = (
+    input: SessionResidentBridgeTakeoverInput,
+  ): Promise<SessionResidentBridgeTakeoverOutcome> => {
+    if (disposed) {
+      return Promise.reject(
+        createSessionResidentError("sessionResidentBridgeDisposed", "Bridge is disposed"),
+      );
+    }
+    const requestId = nextRequestId("takeover");
+    return new Promise((resolve, reject) => {
+      pendingTakeover.set(requestId, { resolve, reject, input });
+      postMessage({
+        type: SessionResidentMessageTypes.Takeover,
+        requestId,
+        sessionId: input.sessionId,
+        ...workspaceFieldsOf(input),
+      } satisfies SessionResidentTakeoverMessage);
+    });
+  };
+
+  const releaseByLeaseId = (leaseId: string): Promise<void> => {    const lease = readonlyLeases.get(leaseId);
     if (!lease) return Promise.resolve();
     removeSubscriberLease(leaseId);
     const key = sessionResidentSessionKeyOf(lease.target, lease.sessionId);
@@ -583,10 +670,12 @@ export function createSessionResidentBridge(
   return {
     handleMessage,
     acquire,
+    takeover,
     release,
     resync,
     read,
     isReadonlySession,
+    isOwnerRevoked: (target, sessionId) => ownerBridge.isOwnerRevoked(target, sessionId),
     hasReadonlyLeaseForWorkspace,
     getUnavailableLifecycle: (target, sessionId) =>
       unavailableLifecycleBySessionKey.get(sessionResidentSessionKeyOf(target, sessionId)) ?? null,

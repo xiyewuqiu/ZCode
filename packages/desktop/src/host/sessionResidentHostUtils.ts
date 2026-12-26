@@ -1,5 +1,6 @@
 // Host 侧 session-resident 共享小工具（纯函数/错误构造），避开 bridge 与 owner 模块循环依赖。
 import {
+  SESSION_RESIDENT_OWNER_REVOKED_FAULT,
   SESSION_RESIDENT_READONLY_FAULT,
   sessionResidentWorkspaceKey,
   type SessionResidentWorkspaceTarget,
@@ -74,6 +75,16 @@ export function createSessionResidentReadonlyError(
   return createSessionResidentError(
     "sessionResidentReadonly",
     `${SESSION_RESIDENT_READONLY_FAULT}: session ${sessionId} is attached read-only`,
+  );
+}
+
+/** 旧 owner 在写所有权被接管/撤销后继续写必须失败，防止双写。 */
+export function createSessionResidentOwnerRevokedError(
+  sessionId: string,
+): Error & { code?: string } {
+  return createSessionResidentError(
+    "sessionResidentOwnerRevoked",
+    `${SESSION_RESIDENT_OWNER_REVOKED_FAULT}: session ${sessionId} write ownership was revoked`,
   );
 }
 

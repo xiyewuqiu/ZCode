@@ -1,8 +1,9 @@
 # 会话常驻注册表与第二窗口只读 attach（Wave 2 最小正确切片）
 
 关联：`docs/specs/desktop-agent-evolution.md` §7「会话常驻 server / 只读会话旁路（原 1.4）」。
-本规格只交付最小正确切片：**main 会话常驻注册表 + 第二窗口只读 lease 的协议与路由 + owner Host
-转发 + 订阅生命周期/清理**。完整 daemon 常驻、跨窗口写接管与断线自动恢复不在本切片内，见 §9。
+本规格交付最小正确切片：**main 会话常驻注册表 + 第二窗口只读 lease 的协议与路由 + owner Host
+转发 + 订阅生命周期/清理**；完整 daemon 常驻与断线自动恢复不在本切片内，见 §9。
+显式跨窗口写接管见 §12（不自动升级只读订阅者）。
 
 ## 1. 问题与目标
 
@@ -62,7 +63,7 @@ ReadonlyLease
 ```
 
 - 写 owner/lease 在首个 Host 对 `sessionId` 执行 `acquire` 时建立（main 单线程 first-wins）。
-- `writeOwner.leaseId` 仅标识 owner 身份；本切片**不实现**跨 Host 写接管/lease 转移。
+- `writeOwner.leaseId` 在显式跨窗口写接管（§12）成功时原子更换为新 owner 的 leaseId。
 - 只读 lease 每个订阅请求独立一条，owner Host 为每条 lease 建立一条**独立 base 订阅**
   （独立 `connectionId = session-resident:<leaseId>`），因此某个只读订阅断开/重连不会替换
   owner 窗口自己的订阅，也不会影响其他只读订阅者。
@@ -100,10 +101,18 @@ ReadonlyLease
 | owner Host → main | `session-resident/owner-unavailable` | owner 会话 stopping/faulted 或 owner Host 即将释放 |
 | main → subscriber Host | `session-resident/readonly-unavailable` | 明确通知只读订阅不可用（附 reason） |
 | owner Host → main | `session-resident/owner-release` | owner Host 本地首次订阅失败且无只读订阅者时撤销 owner 记录 |
+| Host → main | `session-resident/takeover` | 显式请求接管写所有权（只读订阅者或新窗口，用户显式动作） |
+| main → Host | `session-resident/takeover-result` | 接管成功（`mode: "owner"`、新 owner/旧 owner id）或结构化错误 |
+| main → owner Host | `session-resident/owner-takeover-request` | 仅在 main 判定 owner 已 detach 后征询显式释放同意 |
+| owner Host → main | `session-resident/owner-takeover-result` | owner 校验无活跃执行后同意并撤销本地写/转发，或拒绝 |
 
 错误码：`sessionResidentReadonly`（只读订阅写请求被拒）、
 `sessionResidentOwnerUnavailable`、`sessionResidentWorkspaceMismatch`、
-`sessionResidentHostUnavailable`、`sessionResidentLeaseNotOwned`。
+`sessionResidentHostUnavailable`、`sessionResidentLeaseNotOwned`、
+`sessionResidentTakeoverRejected`（owner 仍活跃/安全条件不满足）、
+`sessionResidentTakeoverInProgress`、`sessionResidentAlreadyOwner`、
+`sessionResidentOwnerBusy`（owner 仍有活跃执行）、
+`sessionResidentOwnerRevoked`（旧 owner 写所有权已被接管撤销）。
 
 ## 4. 事件顺序与状态转换
 
@@ -286,8 +295,9 @@ UI v4（`packages/ui/src/v4/**`）本切片**无需新增投影/事件类型**�
   会话随 owner Host 退出，不提供无条件脱离窗口的常驻 server（窗口关闭保留仅覆盖仍有只读
   lease 的 owner Host，见 §10）。
 - **断线自动恢复**：owner 短暂不可用后不自动重连/重放；订阅者停留在不可用错误，需显式重开。
-- **跨窗口写接管 / lease 转移**：不实现只读→写升级、owner 迁移或显式 take-over；写 owner
-  仅由首次 acquire 建立。
+- **跨窗口写接管 / lease 转移**：由 §12 的显式 `session-resident/takeover` 承接；只在 owner Host
+  已不可用、已 detach（窗口关闭/保留）且 owner 同意无活跃执行，或 recoverable/无 live owner 时
+  原子转移；不自动把只读订阅者升级为写。
 - **完整读面覆盖**：只读白名单覆盖会话展示所需的主要只读查询；`onDynamicContextCompositionChanged`
   等 live 通知（非投影帧）不在转发范围。
 - **只读订阅的流控/背压透传**：不向 owner Host 转发 saturation/closed 流控。
@@ -415,8 +425,9 @@ owner 窗口关闭（无只读 lease）→ Host exit → subscriber 收到 reado
   浏览器/插件沙箱/终端/设置等窗口级能力在旧窗口销毁后不承诺跨窗口接管（业务会话读取仍可用）。
 - **远程 workspace 会话**：保留/重绑只覆盖本地 owner 会话；窗口关闭仍按既有逻辑释放该窗口
   的远程 workspace 会话。
-- **跨窗口写接管**：不把写 owner 转给只读订阅者；新窗口获得写能力的前提是显式 attach 回同一
-  owner Host，或旧 owner 退出后用户显式重新 subscribe 触发 first-wins。
+- **跨窗口写接管**：由 §12 的显式 `session-resident/takeover` 承接（detached owner 显式同意或
+  无 live owner 时原子转移 writeOwner）；仍不把写能力自动转给只读订阅者，新窗口在 owner 正常
+  活跃时只能走显式 attach 回同一 owner Host 或只读 lease。
 - **自动重连/重放与完整流控**：订阅不可用仍需用户显式重开；只读流控/背压透传仍未实现。
 
 ## 11. 应用重启会话恢复与持久化注册表（最小切片）
@@ -569,5 +580,144 @@ Fail-safe 与防复活说明：
 - **跨应用实例 / 远程 workspace**：注册表只服务本机 desktop main 的本地会话；多实例并发写同一
   userData、远程 workspace、手机 replayable attachment 不接入。注册表随 `userData` 存放，不随
   `dataBaseDir` 迁移自动搬迁（clear-all-data 会清空）。
-- **完整 daemon 化的其余能力**：跨窗口写接管、保留 Host 后台无消费者常驻、只读流控透传等仍未实现
-  （见 §9/§10.5）。
+- **完整 daemon 化的其余能力**：保留 Host 后台无消费者常驻、只读流控透传等仍未实现
+  （见 §9/§10.5）；跨窗口写接管见 §12。
+
+## 12. 跨窗口写接管（显式 `session-resident/takeover`）
+
+本切片在既有注册表/只读 attach/保留 Host/持久化恢复上补齐**显式跨窗口写接管**：
+只读窗口或新窗口通过显式协议请求接管写所有权，main 在满足安全条件时原子转移
+`writeOwner`；默认不自动升级、不在 owner 正常活跃时抢走写权限，不复制任何会话状态/投影。
+
+### 12.1 安全条件与边界
+
+`session-resident/takeover` 只由 Host 侧 bridge 发起（用户显式动作），main 单线程按以下顺序判定：
+
+1. requester Host 已注册；`sessionId` 有注册表记录（否则 `sessionResidentSessionNotFound`）；
+   workspace key 与记录一致（否则 `sessionResidentWorkspaceMismatch`）；同一会话已有接管握手
+   进行中则 `sessionResidentTakeoverInProgress`；requester 已是当前 owner 且非 recoverable 则
+   `sessionResidentAlreadyOwner`。
+2. **无 live owner**：`record.recoverable`（应用重启可恢复条目）或记录指向的 `ownerHostId`
+   不在 `hostsById`（owner Host 已不可用）→ 允许直接接管，无需握手。
+3. **live owner 已 detach**：`host.detached` 或 `record.ownerWindowDetached`（owner 窗口关闭且
+   Host 因只读订阅被保留，见 §10）→ main 向 owner Host 发 `owner-takeover-request`，由 owner
+   Host 显式校验并同意（见 12.2），收到 `owner-takeover-result ok` 后才转移。
+4. **live owner 正常活跃**（非 detach）：直接以 `sessionResidentTakeoverRejected` 拒绝，
+   **不向 owner 发握手、不撤销旧 owner、不把只读升级为写**。
+5. **owner 忙/无法确认**：owner Host 收到握手后检查 `getSessionLifecycle`，`state` 为
+   `starting`/`stopping` 或查询失败时拒绝（`sessionResidentOwnerBusy`）；失败保持原 owner
+   与全部 lease/pending 不变。
+6. 接管边界与既有 first-wins acquire 不冲突：握手期间新的 acquire 被
+   `sessionResidentTakeoverInProgress` 拒绝；recoverable 显式 acquire 仍按 §11 first-wins 接管；
+   owner Host 退出后记录仍按 §10 cleanup 删除，显式 takeover 返回 `sessionResidentSessionNotFound`
+   或在握手期间明确失败 `sessionResidentOwnerUnavailable`。
+
+> 活跃执行判定的已知边界：`IZCodeAgentService` 没有暴露 per-session 活跃 turn 查询，owner Host
+> 以 `getSessionLifecycle` 的 `starting`/`stopping` 以及 owner 窗口已 detach（main 验证）作为
+> 可释放条件；完整 turn 级 busy 查询与 owner 主动提前释放写能力的独立 UI 入口不在本切片。
+
+### 12.2 状态与事件顺序
+
+```text
+[detached owner 显式同意接管]
+Host B bridge: session-resident/takeover { requestId, sessionId, workspace }
+  → main：校验 workspace、无 pending、requester != owner
+          ownerHost 存活但 detached → pendingTakeovers[ownerRequestId]
+  → owner Host A: session-resident/owner-takeover-request { reason:"owner-window-detached" }
+       ownerBridge: getSessionLifecycle
+         ├─ starting/stopping/查询失败 → owner-takeover-result { ok:false, code:ownerBusy }
+         │    → main 回 takeover-result error；原 record/writeOwner/lease/pending 全部不变
+         └─ 无活跃执行 → revokeOwnerSession:
+               旧 owner 标记 revoked（写命令/写方法拒绝）、清 localOwnerSessions/
+               ownerLeases/binding.ownerSessions、退订只读 base 订阅、停止转发帧
+            → owner-takeover-result { ok:true }
+  → main handleOwnerTakeoverResult:
+       1) 清理该会话所有只读 lease：
+          - requester 自己的旧 lease 静默摘除；
+          - 其他订阅者 lease 摘除并收到 readonly-unavailable(reason="owner-takeover")；
+       2) 收口全部 pending：
+          - pending owner-subscribe → acquire-error(ownerUnavailable)
+          - pending resync/read → 对应 error(ownerUnavailable)
+          - pending release → release-result ok
+       3) 原子更新 record：ownerHostId/ownerWindowId=origin、ownerWindowDetached=false、
+          recoverable=false、writeOwner={ 新 leaseId, origin, acquiredAt } → 落盘
+       4) 回 takeover-result { ok:true, mode:"owner", ownerHostId=origin,
+          previousOwnerHostId=oldOwner }
+       5) 旧 owner 若为 retained Host 且已无带只读 lease 的 owner 会话 → onRetainedHostIdle 回收
+  → Host B bridge: 清理该会话 readonly 映射/只读订阅映射/unavailable/lifecycle revision/
+       revoked 标记；包装器退出只读态，后续写命令/写方法/查询直接走本地 base
+  → 不复制任何会话状态、消息投影或第二套订阅；旧 owner 后续帧被 main 丢弃
+```
+
+```text
+[recoverable / 无 live owner]
+Host B bridge: session-resident/takeover
+  → main：无 live owner → 直接执行上述 2)~4) 原子转移 → takeover-result owner
+```
+
+```text
+[握手期间 Host 退出]
+- owner Host 退出：cleanup 失败 pending takeover（requester 收到 ownerUnavailable），
+  随后按既有 §10 cleanup 删除 record/lease。
+- requester Host 退出：pending 标记 originGone；owner 稍后 ok 时旧 owner 已撤销，
+  main 清理全部只读 lease（readonly-unavailable reason="owner-takeover"）并删除 record，
+  不留半撤销状态；owner 拒绝则无副作用。
+```
+
+### 12.3 双写与双转发防护
+
+- 旧 owner Host 在 `owner-takeover-request` 同意时即被本地 `revokedSessions` 标记：
+  `sendConversationCommandV4`、`attachment*`、`sendPrompt`、`compactSession`、`goalSession`、
+  `closeSession`、`setModel`、`setThoughtLevel`、`setMode`、`ensureSessionReady`、
+  `stopSessionRuntime`、`restartSessionRuntime` 命中被撤销会话时以
+  `fault.sessionResident.ownerRevoked`（code `sessionResidentOwnerRevoked`）拒绝，不进入本地 base。
+- 旧 owner 的 `ownerLeases`/`localOwnerSessions`/binding `ownerSessions` 清空并退订其只读
+  base 订阅，`forwardOwnerFrame` 不再转发该会话帧；main 校验 `lease.ownerHostId === sourceHostId`
+  且 lease 已被摘除/重建，迟到/旧 owner 帧直接丢弃。
+- 是否被撤销仅由 main 的显式转移结果与 owner 握手决定；只有后续再次显式 acquire 成为 owner
+  （新 writeOwner）才清除 revoked 标记，不会自动恢复写能力。
+- 新 owner Host 在 `takeover-result ok` 后清除 `readonlySessionKeys`、`readonlyLeases` 映射、
+  `unavailableLifecycleBySessionKey` 与 `lifecycleRevisionBySessionKey`；写边界不再拦截，
+  查询/写走本地 base，不复制 owner 旧投影。
+
+### 12.4 文件与验收
+
+| 文件 | 本切片职责 |
+| --- | --- |
+| `packages/shared/src/session-resident/index.ts` | takeover / takeover-result / owner-takeover-request / owner-takeover-result schema、错误码、revoked fault |
+| `packages/desktop/src/main/sessionResidentHubTypes.ts` | `PendingTakeover` 类型（含 `originGone`） |
+| `packages/desktop/src/main/sessionResidentHub.ts` | 显式 takeover 安全门、owner 握手、原子 writeOwner 转移、lease/pending 清理、`describeSession` 可观测 |
+| `packages/desktop/src/main/sessionResidentHubCleanup.ts` | 握手期间 owner/requester 退出的 pending takeover 收口 |
+| `packages/desktop/src/host/sessionResidentOwnerBridge.ts` | owner 握手校验（lifecycle 非 starting/stopping）、撤销写/停止转发、退订只读 base |
+| `packages/desktop/src/host/sessionResidentBridge.ts` | `takeover()` API、takeover-result 清理只读态/revoked 标记、owner 握手消息分派 |
+| `packages/desktop/src/host/sessionResidentAgentService.ts` | 撤销会话写命令/写方法拒绝（`fault.sessionResident.ownerRevoked`） |
+| `packages/desktop/src/host/sessionResidentHostUtils.ts` | revoked 错误构造 |
+| `packages/desktop/test/sessionResidentTakeover.test.ts` | 定向回归 6 项 |
+
+验收场景（定向测试 `sessionResidentTakeover.test.ts` 6/6 通过，旧 attach 10/10 + persistence 3/3 通过）：
+
+1. detached owner 接管成功：writeOwner/ownerHostId/ownerWindowId 原子更新并落盘；旧 owner 写
+   命令/写方法 `ownerRevoked` 拒绝且停止转发帧；新 owner 写命令/查询本地 base、重新 subscribe
+   走 owner 路径。
+2. 正常活跃 owner 接管被 `sessionResidentTakeoverRejected` 拒绝；detached 但 lifecycle
+   `starting` 时 owner 握手以 `sessionResidentOwnerBusy` 拒绝；失败保持原 owner/writeLease/lease/
+   帧转发不变。
+3. 其他只读订阅者在接管后收到 `readonly-unavailable(reason="owner-takeover")`，其 pending
+   resync/read/acquire 明确收口；旧 owner base 只读订阅被退订；可显式重新 attach 到新 owner。
+4. 握手期间 owner Host 退出 → takeover 失败 `ownerUnavailable` 且 record 清理；requester 退出
+   后 owner ok → 删除 record 并通知其他订阅者，不留半撤销状态。
+5. recoverable 条目显式 takeover 立即接管并落盘，后续其他 Host 显式 acquire 仍只能只读，
+   不与 first-wins 冲突。
+
+### 12.5 本切片未完成项
+
+- **自动升级/自动接管**：owner 退出或 detach 不会自动把写 owner 转给任何只读订阅者，必须显式
+  `session-resident/takeover` 或显式重新 acquire。
+- **owner 主动提前释放写能力的 UI/协议入口**：目前仅支持 detached owner 的握手同意与无 live
+  owner 接管；owner 正常活跃时没有 “主动释放但不关闭窗口” 的独立消息。
+- **turn 级活跃执行判定**：仅检查 lifecycle `starting`/`stopping` 与窗口 detach，未查询正在进行的
+  turn/队列；完整 busy 判定需 services/CLI 暴露只读能力，不在本切片。
+- **无缝订阅过渡**：接管本身不把 requester 现有只读 UI 订阅原地改造成本地 owner 订阅；新 owner
+  后续显式 subscribe/写命令走本地 base，其他只读订阅者需显式重新 acquire。
+- **完整 daemon / 流控透传 / 远程 workspace**：见 §9/§10.5/§11.5，仍不在本切片。
+

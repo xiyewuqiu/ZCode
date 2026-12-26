@@ -22,12 +22,16 @@ import {
   type SessionResidentOwnerResyncResultMessage,
   type SessionResidentOwnerSubscribeMessage,
   type SessionResidentOwnerSubscribeResultMessage,
+  type SessionResidentOwnerTakeoverRequestMessage,
+  type SessionResidentOwnerTakeoverResultMessage,
   type SessionResidentOwnerUnavailableMessage,
   type SessionResidentOwnerUnsubscribeMessage,
   type SessionResidentOwnerUnsubscribeResultMessage,
   type SessionResidentReadMessage,
   type SessionResidentReleaseMessage,
   type SessionResidentResyncMessage,
+  type SessionResidentTakeoverMessage,
+  type SessionResidentTakeoverResultMessage,
 } from "@zcode/shared/session-resident";
 
 import { cleanupSessionResidentHostGone } from "./sessionResidentHubCleanup.js";
@@ -41,6 +45,7 @@ import type {
   PendingOwnerResync,
   PendingOwnerSubscribe,
   PendingOwnerUnsubscribe,
+  PendingTakeover,
   ReadonlyLease,
   RegisteredHost,
   RetainedHostWindowDetachResult,
@@ -85,6 +90,7 @@ export class SessionResidentHub {
   private readonly pendingOwnerUnsubscribes = new Map<string, PendingOwnerUnsubscribe>();
   private readonly pendingOwnerResyncs = new Map<string, PendingOwnerResync>();
   private readonly pendingOwnerReads = new Map<string, PendingOwnerRead>();
+  private readonly pendingTakeovers = new Map<string, PendingTakeover>();
   private readonly ownerRequestByLeaseId = new Map<string, string>();
   private sequence = 0;
   /** 应用正常退出前冻结：Host 退出清理不得再删除盘上的可恢复条目。 */
@@ -397,6 +403,20 @@ export class SessionResidentHub {
       ...(code ? { code } : {}),
     });
   }
+  private replyTakeoverError(
+    requestId: string,
+    originHostId: string,
+    error: string,
+    code?: string,
+  ): void {
+    this.postToHost(originHostId, {
+      type: SessionResidentMessageTypes.TakeoverResult,
+      requestId,
+      ok: false,
+      error,
+      ...(code ? { code } : {}),
+    });
+  }
   private replyError(
     type:
       | typeof SessionResidentMessageTypes.ReleaseResult
@@ -467,6 +487,12 @@ export class SessionResidentHub {
       case SessionResidentMessageTypes.OwnerRelease:
         this.handleOwnerRelease(sourceHostId, message);
         return;
+      case SessionResidentMessageTypes.Takeover:
+        this.handleTakeover(sourceHostId, message);
+        return;
+      case SessionResidentMessageTypes.OwnerTakeoverResult:
+        this.handleOwnerTakeoverResult(sourceHostId, message);
+        return;
       default:
         // main → host 方向的消息被 Host 误发回来时忽略，不做二次转发。
         return;
@@ -512,6 +538,16 @@ export class SessionResidentHub {
         originHostId,
         `Session workspace mismatch for ${message.sessionId}`,
         SESSION_RESIDENT_ERROR_CODES.workspaceMismatch,
+      );
+      return;
+    }
+    // 接管握手期间拒绝新的 acquire，避免旧 owner 尚未撤销时建立新的只读订阅或并发升级。
+    if (this.findPendingTakeoverForSession(message.sessionId)) {
+      this.replyAcquireError(
+        message.requestId,
+        originHostId,
+        "Session takeover is in progress",
+        SESSION_RESIDENT_ERROR_CODES.takeoverInProgress,
       );
       return;
     }
@@ -989,6 +1025,9 @@ export class SessionResidentHub {
     const record = this.sessions.get(message.sessionId);
     if (!record || record.ownerHostId !== sourceHostId) return;
     if (record.workspaceKey !== sessionResidentWorkspaceKey(message)) return;
+    this.failPendingTakeoversForSession(message.sessionId, "Session owner became unavailable", {
+      ownerHostId: sourceHostId,
+    });
     const target = this.workspaceTargetOf(message);
     for (const leaseId of record.readonlyLeaseIds) {
       const lease = this.leasesById.get(leaseId);
@@ -1067,9 +1106,321 @@ export class SessionResidentHub {
     if (!record || record.ownerHostId !== sourceHostId) return;
     if (record.workspaceKey !== sessionResidentWorkspaceKey(message)) return;
     if (record.readonlyLeaseIds.size > 0) return;
+    this.failPendingTakeoversForSession(message.sessionId, "Session ownership was released");
     this.sessions.delete(message.sessionId);
     this.persistRegistry();
     this.maybeNotifyRetainedHostIdle(sourceHostId);
+  }
+
+  private findPendingTakeoverForSession(sessionId: string): PendingTakeover | undefined {
+    for (const pending of this.pendingTakeovers.values()) {
+      if (pending.sessionId === sessionId) return pending;
+    }
+    return undefined;
+  }
+
+  private failPendingTakeoversForSession(
+    sessionId: string,
+    error: string,
+    options: { ownerHostId?: string } = {},
+  ): void {
+    for (const [requestId, pending] of [...this.pendingTakeovers]) {
+      if (pending.sessionId !== sessionId) continue;
+      if (options.ownerHostId && pending.ownerHostId !== options.ownerHostId) continue;
+      this.pendingTakeovers.delete(requestId);
+      if (!pending.originGone) {
+        this.replyTakeoverError(
+          pending.originRequestId,
+          pending.originHostId,
+          error,
+          SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+        );
+      }
+    }
+  }
+
+  /**
+   * 接管前后统一清理该会话的只读 lease 与 pending 请求：
+   * - requester 自己的旧只读 lease 静默摘除（它成为新 owner）；
+   * - 其他只读订阅者收到明确 readonly-unavailable(reason=owner-takeover)，需显式重新 acquire；
+   * - pending 的 owner-subscribe/read/resync/release 全部明确失败或成功，不悬挂。
+   */
+  private cleanupTakeoverSessionLeases(
+    record: SessionResidentRecord,
+    options: { requesterHostId?: string } = {},
+  ): void {
+    const sessionId = record.sessionId;
+    const target = this.workspaceTargetOf(record);
+    for (const leaseId of [...record.readonlyLeaseIds]) {
+      const lease = this.leasesById.get(leaseId);
+      this.settlePendingRequestsForLease(leaseId, "Session ownership was taken over");
+      this.removeLease(leaseId);
+      if (!lease) continue;
+      if (options.requesterHostId && lease.subscriberHostId === options.requesterHostId) continue;
+      if (!this.hostsById.has(lease.subscriberHostId)) continue;
+      this.postToHost(lease.subscriberHostId, {
+        type: SessionResidentMessageTypes.ReadonlyUnavailable,
+        leaseId,
+        sessionId,
+        ...target,
+        reason: "owner-takeover",
+      });
+    }
+    for (const [requestId, pending] of [...this.pendingOwnerSubscribes]) {
+      if (pending.sessionId !== sessionId) continue;
+      this.pendingOwnerSubscribes.delete(requestId);
+      this.ownerRequestByLeaseId.delete(pending.leaseId);
+      this.removeLease(pending.leaseId);
+      if (!pending.canceled) {
+        this.replyAcquireError(
+          pending.acquireRequestId,
+          pending.originHostId,
+          "Session ownership was taken over",
+          SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+        );
+      }
+    }
+    for (const [requestId, pending] of [...this.pendingOwnerReads]) {
+      if (pending.sessionId !== sessionId) continue;
+      this.pendingOwnerReads.delete(requestId);
+      this.replyReadError(
+        pending.originRequestId,
+        pending.originHostId,
+        "Session ownership was taken over",
+        SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+      );
+    }
+    for (const [requestId, pending] of [...this.pendingOwnerUnsubscribes]) {
+      if (pending.sessionId !== sessionId) continue;
+      this.pendingOwnerUnsubscribes.delete(requestId);
+      if (pending.subscriberHostId && pending.subscriberRequestId) {
+        this.postToHost(pending.subscriberHostId, {
+          type: SessionResidentMessageTypes.ReleaseResult,
+          requestId: pending.subscriberRequestId,
+          ok: true,
+        });
+      }
+    }
+  }
+
+  /** 原子转移 writeOwner（main 单线程，中间无 await）；返回旧归属用于回包与日志。 */
+  private applySessionTakeover(
+    record: SessionResidentRecord,
+    originHostId: string,
+    originWindowId: number,
+  ): { previousOwnerHostId: string; previousOwnerWindowId: number } {
+    const previousOwnerHostId = record.ownerHostId;
+    const previousOwnerWindowId = record.ownerWindowId;
+    this.cleanupTakeoverSessionLeases(record, { requesterHostId: originHostId });
+    record.recoverable = false;
+    record.ownerHostId = originHostId;
+    record.ownerWindowId = originWindowId;
+    record.ownerWindowDetached = false;
+    record.writeOwner = {
+      leaseId: this.nextId("write"),
+      ownerHostId: originHostId,
+      acquiredAt: Date.now(),
+    };
+    this.persistRegistry();
+    return { previousOwnerHostId, previousOwnerWindowId };
+  }
+
+  private handleTakeover(originHostId: string, message: SessionResidentTakeoverMessage): void {
+    const origin = this.hostsById.get(originHostId);
+    if (!origin) return;
+    const record = this.sessions.get(message.sessionId);
+    if (!record) {
+      this.replyTakeoverError(
+        message.requestId,
+        originHostId,
+        `Session ${message.sessionId} has no resident owner to take over`,
+        SESSION_RESIDENT_ERROR_CODES.sessionNotFound,
+      );
+      return;
+    }
+    const workspaceKey = sessionResidentWorkspaceKey(message);
+    if (record.workspaceKey !== workspaceKey) {
+      this.replyTakeoverError(
+        message.requestId,
+        originHostId,
+        `Session workspace mismatch for ${message.sessionId}`,
+        SESSION_RESIDENT_ERROR_CODES.workspaceMismatch,
+      );
+      return;
+    }
+    if (this.findPendingTakeoverForSession(message.sessionId)) {
+      this.replyTakeoverError(
+        message.requestId,
+        originHostId,
+        "Session takeover is already in progress",
+        SESSION_RESIDENT_ERROR_CODES.takeoverInProgress,
+      );
+      return;
+    }
+    if (!record.recoverable && record.ownerHostId === originHostId) {
+      this.replyTakeoverError(
+        message.requestId,
+        originHostId,
+        "Session is already owned by this host",
+        SESSION_RESIDENT_ERROR_CODES.alreadyOwner,
+      );
+      return;
+    }
+    const ownerHost = this.hostsById.get(record.ownerHostId);
+    if (record.recoverable || !ownerHost) {
+      // 无 live owner（重启可恢复条目或 owner Host 已不可用）：显式接管无需握手。
+      const { previousOwnerHostId } = this.applySessionTakeover(
+        record,
+        originHostId,
+        origin.windowId,
+      );
+      this.replyTakeoverOwner(
+        message.requestId,
+        originHostId,
+        originHostId,
+        previousOwnerHostId,
+      );
+      this.logger.info("[session-resident] session ownership taken over without live owner", {
+        sessionId: message.sessionId,
+        previousOwnerHostId,
+        ownerHostId: originHostId,
+      });
+      return;
+    }
+    if (!ownerHost.detached && !record.ownerWindowDetached) {
+      // 默认不自动升级，也不在 owner 正常活跃时抢走写权限。
+      this.replyTakeoverError(
+        message.requestId,
+        originHostId,
+        "Session owner host is still active",
+        SESSION_RESIDENT_ERROR_CODES.takeoverRejected,
+      );
+      return;
+    }
+    const ownerRequestId = this.nextId("owner-takeover");
+    this.pendingTakeovers.set(ownerRequestId, {
+      ownerHostId: record.ownerHostId,
+      originHostId,
+      originRequestId: message.requestId,
+      sessionId: message.sessionId,
+      workspaceKey,
+      originGone: false,
+    });
+    const sent = this.postToHost(record.ownerHostId, {
+      type: SessionResidentMessageTypes.OwnerTakeoverRequest,
+      requestId: ownerRequestId,
+      sessionId: message.sessionId,
+      ...this.workspaceTargetOf(message),
+      reason: "owner-window-detached",
+    } satisfies SessionResidentOwnerTakeoverRequestMessage);
+    if (!sent) {
+      this.pendingTakeovers.delete(ownerRequestId);
+      this.replyTakeoverError(
+        message.requestId,
+        originHostId,
+        "Session owner host is unavailable",
+        SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+      );
+      return;
+    }
+    this.logger.info("[session-resident] takeover requested from detached owner host", {
+      sessionId: message.sessionId,
+      ownerHostId: record.ownerHostId,
+      originHostId,
+      ownerRequestId,
+    });
+  }
+
+  private replyTakeoverOwner(
+    requestId: string,
+    originHostId: string,
+    ownerHostId: string,
+    previousOwnerHostId?: string,
+  ): void {
+    this.postToHost(originHostId, {
+      type: SessionResidentMessageTypes.TakeoverResult,
+      requestId,
+      ok: true,
+      mode: "owner",
+      ownerHostId,
+      ...(previousOwnerHostId ? { previousOwnerHostId } : {}),
+    } satisfies SessionResidentTakeoverResultMessage);
+  }
+
+  private handleOwnerTakeoverResult(
+    sourceHostId: string,
+    message: SessionResidentOwnerTakeoverResultMessage,
+  ): void {
+    const pending = this.pendingTakeovers.get(message.requestId);
+    if (!pending || pending.ownerHostId !== sourceHostId) return;
+    this.pendingTakeovers.delete(message.requestId);
+    const origin = pending.originGone ? undefined : this.hostsById.get(pending.originHostId);
+    if (!message.ok) {
+      if (origin) {
+        this.replyTakeoverError(
+          pending.originRequestId,
+          pending.originHostId,
+          message.error,
+          message.code,
+        );
+      }
+      this.logger.info("[session-resident] takeover rejected by owner host", {
+        sessionId: pending.sessionId,
+        ownerHostId: pending.ownerHostId,
+        error: message.error,
+      });
+      return;
+    }
+    const record = this.sessions.get(pending.sessionId);
+    if (
+      !record ||
+      record.ownerHostId !== pending.ownerHostId ||
+      record.workspaceKey !== pending.workspaceKey
+    ) {
+      // 握手期间归属已变：owner 已撤销本地写能力（ok），失败关闭不制造重复 owner。
+      if (origin) {
+        this.replyTakeoverError(
+          pending.originRequestId,
+          pending.originHostId,
+          "Session ownership changed during takeover",
+          SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+        );
+      }
+      this.maybeNotifyRetainedHostIdle(sourceHostId);
+      return;
+    }
+    if (!origin) {
+      // requester 在握手期间退出：旧 owner 已撤销写能力，删除记录并通知只读订阅者，不留半撤销状态。
+      const target = this.workspaceTargetOf(record);
+      this.cleanupTakeoverSessionLeases(record);
+      // cleanupTakeoverSessionLeases 已移除全部 lease，这里补齐无 lease 的 pending 收口。
+      this.sessions.delete(pending.sessionId);
+      this.persistRegistry();
+      this.maybeNotifyRetainedHostIdle(sourceHostId);
+      this.logger.warn("[session-resident] takeover origin exited during handshake; session released", {
+        sessionId: pending.sessionId,
+        ownerHostId: pending.ownerHostId,
+        workspacePath: target.workspacePath,
+      });
+      return;
+    }
+    const { previousOwnerHostId } = this.applySessionTakeover(
+      record,
+      pending.originHostId,
+      origin.windowId,
+    );
+    this.replyTakeoverOwner(
+      pending.originRequestId,
+      pending.originHostId,
+      pending.originHostId,
+      previousOwnerHostId,
+    );
+    this.maybeNotifyRetainedHostIdle(sourceHostId);
+    this.logger.info("[session-resident] session ownership taken over", {
+      sessionId: pending.sessionId,
+      previousOwnerHostId,
+      ownerHostId: pending.originHostId,
+    });
   }
 
   private removeLease(leaseId: string): void {
@@ -1188,10 +1539,13 @@ export class SessionResidentHub {
       pendingOwnerUnsubscribes: this.pendingOwnerUnsubscribes,
       pendingOwnerResyncs: this.pendingOwnerResyncs,
       pendingOwnerReads: this.pendingOwnerReads,
+      pendingTakeovers: this.pendingTakeovers,
       ownerRequestByLeaseId: this.ownerRequestByLeaseId,
       postToHost: (targetHostId, message) => this.postToHost(targetHostId, message),
       replyAcquireError: (requestId, originHostId, error, code) =>
         this.replyAcquireError(requestId, originHostId, error, code),
+      replyTakeoverError: (requestId, originHostId, error, code) =>
+        this.replyTakeoverError(requestId, originHostId, error, code),
     });
     this.persistRegistry();
     // 订阅者 Host 退出可能摘掉 detached owner Host 的最后一个只读 lease，此时明确回调回收。

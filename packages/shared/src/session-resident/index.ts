@@ -77,6 +77,11 @@ export const SESSION_RESIDENT_ERROR_CODES = {
   leaseNotOwned: "sessionResidentLeaseNotOwned",
   sessionNotFound: "sessionResidentSessionNotFound",
   invalidMessage: "sessionResidentInvalidMessage",
+  takeoverRejected: "sessionResidentTakeoverRejected",
+  takeoverInProgress: "sessionResidentTakeoverInProgress",
+  alreadyOwner: "sessionResidentAlreadyOwner",
+  ownerBusy: "sessionResidentOwnerBusy",
+  ownerRevoked: "sessionResidentOwnerRevoked",
 } as const;
 export type SessionResidentErrorCode =
   (typeof SESSION_RESIDENT_ERROR_CODES)[keyof typeof SESSION_RESIDENT_ERROR_CODES];
@@ -84,6 +89,7 @@ export type SessionResidentErrorCode =
 export const SESSION_RESIDENT_READONLY_FAULT = "fault.sessionResident.readonly";
 export const SESSION_RESIDENT_OWNER_UNAVAILABLE_FAULT =
   "fault.sessionResident.ownerUnavailable";
+export const SESSION_RESIDENT_OWNER_REVOKED_FAULT = "fault.sessionResident.ownerRevoked";
 
 export const SessionResidentMessageTypes = {
   Acquire: "session-resident/acquire",
@@ -107,6 +113,10 @@ export const SessionResidentMessageTypes = {
   OwnerUnavailable: "session-resident/owner-unavailable",
   ReadonlyUnavailable: "session-resident/readonly-unavailable",
   OwnerRelease: "session-resident/owner-release",
+  Takeover: "session-resident/takeover",
+  TakeoverResult: "session-resident/takeover-result",
+  OwnerTakeoverRequest: "session-resident/owner-takeover-request",
+  OwnerTakeoverResult: "session-resident/owner-takeover-result",
 } as const;
 export type SessionResidentMessageType =
   (typeof SessionResidentMessageTypes)[keyof typeof SessionResidentMessageTypes];
@@ -422,6 +432,69 @@ export type SessionResidentOwnerReleaseMessage = z.infer<
   typeof sessionResidentOwnerReleaseMessageSchema
 >;
 
+/**
+ * 显式跨窗口写接管请求。仅由 Host 侧 bridge 发起（用户显式动作），main 必须校验安全条件：
+ * - 无 live owner（recoverable/owner Host 缺失）可直接接管；
+ * - live owner 仅在其窗口已关闭并保留（detached）时向 owner Host 发起显式同意握手；
+ * - 正常活跃 owner 一律结构化拒绝，不自动把只读订阅者升级为写。
+ */
+export const sessionResidentTakeoverMessageSchema = z
+  .object({
+    type: z.literal(SessionResidentMessageTypes.Takeover),
+    requestId: nonEmptyStringSchema,
+    sessionId: nonEmptyStringSchema,
+    ...workspaceFields,
+  })
+  .strict();
+export type SessionResidentTakeoverMessage = z.infer<
+  typeof sessionResidentTakeoverMessageSchema
+>;
+
+export const sessionResidentTakeoverResultMessageSchema = z.union([
+  z
+    .object({
+      type: z.literal(SessionResidentMessageTypes.TakeoverResult),
+      requestId: nonEmptyStringSchema,
+      ok: z.literal(true),
+      mode: z.literal("owner"),
+      ownerHostId: nonEmptyStringSchema,
+      previousOwnerHostId: nonEmptyStringSchema.optional(),
+    })
+    .strict(),
+  errorResultSchema(SessionResidentMessageTypes.TakeoverResult),
+]);
+export type SessionResidentTakeoverResultMessage = z.infer<
+  typeof sessionResidentTakeoverResultMessageSchema
+>;
+
+/** main → 当前 owner Host：显式征询写所有权释放/撤销同意（仅在 main 判定安全条件后发送）。 */
+export const sessionResidentOwnerTakeoverRequestMessageSchema = z
+  .object({
+    type: z.literal(SessionResidentMessageTypes.OwnerTakeoverRequest),
+    requestId: nonEmptyStringSchema,
+    sessionId: nonEmptyStringSchema,
+    ...workspaceFields,
+    reason: nonEmptyStringSchema,
+  })
+  .strict();
+export type SessionResidentOwnerTakeoverRequestMessage = z.infer<
+  typeof sessionResidentOwnerTakeoverRequestMessageSchema
+>;
+
+export const sessionResidentOwnerTakeoverResultMessageSchema = z.union([
+  z
+    .object({
+      type: z.literal(SessionResidentMessageTypes.OwnerTakeoverResult),
+      requestId: nonEmptyStringSchema,
+      ok: z.literal(true),
+    })
+    .strict(),
+  errorResultSchema(SessionResidentMessageTypes.OwnerTakeoverResult),
+]);
+export type SessionResidentOwnerTakeoverResultMessage = z.infer<
+  typeof sessionResidentOwnerTakeoverResultMessageSchema
+>;
+
 export const sessionResidentMessageSchema = z.union([
   sessionResidentAcquireMessageSchema,
   sessionResidentAcquireResultMessageSchema,
@@ -444,6 +517,10 @@ export const sessionResidentMessageSchema = z.union([
   sessionResidentOwnerUnavailableMessageSchema,
   sessionResidentReadonlyUnavailableMessageSchema,
   sessionResidentOwnerReleaseMessageSchema,
+  sessionResidentTakeoverMessageSchema,
+  sessionResidentTakeoverResultMessageSchema,
+  sessionResidentOwnerTakeoverRequestMessageSchema,
+  sessionResidentOwnerTakeoverResultMessageSchema,
 ]);
 export type SessionResidentMessage = z.infer<typeof sessionResidentMessageSchema>;
 

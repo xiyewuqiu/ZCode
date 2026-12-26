@@ -99,6 +99,20 @@ export interface PendingOwnerRead {
   sessionId: string;
 }
 
+/**
+ * 等待当前（已 detach 的）owner Host 显式同意释放写所有权的接管请求。
+ * main 在收到 owner-takeover-result 前保持原 owner 记录不变；失败不留痕。
+ */
+export interface PendingTakeover {
+  ownerHostId: string;
+  originHostId: string;
+  originRequestId: string;
+  sessionId: string;
+  workspaceKey: string;
+  /** requester Host 在握手期间退出：等待 owner 结果后用一致路径收口，避免旧 owner 已撤销但记录悬空。 */
+  originGone: boolean;
+}
+
 export interface SessionResidentSessionDescriptor {
   sessionId: string;
   workspacePath: string;

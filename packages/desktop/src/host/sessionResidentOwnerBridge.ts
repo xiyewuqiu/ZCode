@@ -7,6 +7,7 @@ import type { IDisposable } from "@zcode/rpc";
 import type { IZCodeAgentService } from "@zcode/services";
 import type { SessionLifecycleSnapshot } from "@zcode/shared";
 import {
+  SESSION_RESIDENT_ERROR_CODES,
   SessionResidentMessageTypes,
   sessionResidentWorkspaceKey,
   type SessionResidentOwnerReadMessage,
@@ -15,6 +16,8 @@ import {
   type SessionResidentOwnerResyncResultMessage,
   type SessionResidentOwnerSubscribeMessage,
   type SessionResidentOwnerSubscribeResultMessage,
+  type SessionResidentOwnerTakeoverRequestMessage,
+  type SessionResidentOwnerTakeoverResultMessage,
   type SessionResidentOwnerUnavailableMessage,
   type SessionResidentOwnerUnsubscribeMessage,
   type SessionResidentOwnerUnsubscribeResultMessage,
@@ -45,6 +48,7 @@ export interface SessionResidentOwnerBridge {
   handleOwnerUnsubscribe(message: SessionResidentOwnerUnsubscribeMessage): Promise<void>;
   handleOwnerResync(message: SessionResidentOwnerResyncMessage): Promise<void>;
   handleOwnerRead(message: SessionResidentOwnerReadMessage): Promise<void>;
+  handleOwnerTakeoverRequest(message: SessionResidentOwnerTakeoverRequestMessage): Promise<void>;
   noteLocalOwner(target: SessionResidentWorkspaceTarget, sessionId: string): void;
   releaseLocalOwnerIfNotAnnounced(
     target: SessionResidentWorkspaceTarget,
@@ -56,6 +60,9 @@ export interface SessionResidentOwnerBridge {
     sessionId: string,
     reason: string,
   ): void;
+  /** 写所有权已被接管/撤销：旧 owner 的写命令与本地订阅必须失败关闭，防止双写。 */
+  isOwnerRevoked(target: SessionResidentWorkspaceTarget, sessionId: string): boolean;
+  clearOwnerRevocation(target: SessionResidentWorkspaceTarget, sessionId: string): void;
   dispose(): void;
 }
 
@@ -83,6 +90,8 @@ export function createSessionResidentOwnerBridge(
   const ownerLeases = new Map<string, OwnerLeaseRecord>();
   const ownerWorkspaceBindings = new Map<string, OwnerWorkspaceBinding>();
   const localOwnerSessions = new Set<string>();
+  // 取管成功后旧 owner 仍可能持有 renderer/连接：必须按 session 撤销写能力并停止转发帧。
+  const revokedOwnerSessions = new Set<string>();
 
   function forwardOwnerFrame(workspaceKey: string, frame: ConversationTopicWireCandidate): void {
     for (const lease of ownerLeases.values()) {
@@ -438,8 +447,98 @@ export function createSessionResidentOwnerBridge(
   const noteLocalOwner = (target: SessionResidentWorkspaceTarget, sessionId: string): void => {
     const base = options.getAgentService();
     const workspaceKey = sessionResidentWorkspaceKey(target);
+    revokedOwnerSessions.delete(sessionResidentSessionKeyOf(target, sessionId));
     localOwnerSessions.add(`${workspaceKey}\0${sessionId}`);
     if (base) ensureOwnerWorkspaceBinding(base, target, sessionId);
+  };
+
+  /**
+   * 显式接管握手：main 仅在确认当前 owner Host 已 detach（窗口关闭/保留）后发起；
+   * owner 侧再校验无活跃执行（lifecycle 非 starting/stopping）才同意，随后撤销本地 owner
+   * 写权限、清空只读转发订阅，避免旧 owner 与新 owner 双写/双转发。
+   */
+  const revokeOwnerSession = async (
+    base: IZCodeAgentService | null,
+    target: SessionResidentWorkspaceTarget,
+    sessionId: string,
+  ): Promise<void> => {
+    const workspaceKey = sessionResidentWorkspaceKey(target);
+    revokedOwnerSessions.add(sessionResidentSessionKeyOf(target, sessionId));
+    localOwnerSessions.delete(`${workspaceKey}\0${sessionId}`);
+    ownerWorkspaceBindings.get(workspaceKey)?.ownerSessions.delete(sessionId);
+    const leases: OwnerLeaseRecord[] = [];
+    for (const [leaseId, lease] of ownerLeases) {
+      if (lease.workspaceKey === workspaceKey && lease.sessionId === sessionId) {
+        leases.push(lease);
+        ownerLeases.delete(leaseId);
+      }
+    }
+    if (!base) return;
+    for (const lease of leases) {
+      try {
+        await base.unsubscribeConversationV4({
+          ...workspaceFieldsOf(target),
+          subscriptionId: lease.subscriptionId,
+        });
+      } catch (error) {
+        logger.warn("[session-resident] failed to unsubscribe revoked readonly lease", {
+          sessionId,
+          leaseId: lease.leaseId,
+          error: sessionResidentErrorMessage(error),
+        });
+      }
+    }
+  };
+
+  const handleOwnerTakeoverRequest = async (
+    message: SessionResidentOwnerTakeoverRequestMessage,
+  ): Promise<void> => {
+    const replyError = (error: unknown, code?: string): void => {
+      const resolvedCode = code ?? sessionResidentErrorCode(error);
+      options.postMessage({
+        type: SessionResidentMessageTypes.OwnerTakeoverResult,
+        requestId: message.requestId,
+        ok: false,
+        error: sessionResidentErrorMessage(error),
+        ...(resolvedCode ? { code: resolvedCode } : {}),
+      } satisfies SessionResidentOwnerTakeoverResultMessage);
+    };
+    const base = options.getAgentService();
+    if (!base) {
+      replyError(
+        "Window Host services are not initialized",
+        SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+      );
+      return;
+    }
+    const target = workspaceFieldsOf(message);
+    // 有活跃执行（starting/stopping）时拒绝释放；无法确认执行状态时失败关闭。
+    try {
+      const lifecycle = await base.getSessionLifecycle({
+        ...target,
+        sessionId: message.sessionId,
+      } as Parameters<IZCodeAgentService["getSessionLifecycle"]>[0]);
+      if (lifecycle && (lifecycle.state === "starting" || lifecycle.state === "stopping")) {
+        replyError("Session has active execution", SESSION_RESIDENT_ERROR_CODES.ownerBusy);
+        return;
+      }
+    } catch (error) {
+      replyError(
+        `Session execution state is unavailable: ${sessionResidentErrorMessage(error)}`,
+        SESSION_RESIDENT_ERROR_CODES.ownerBusy,
+      );
+      return;
+    }
+    await revokeOwnerSession(base, target, message.sessionId);
+    options.postMessage({
+      type: SessionResidentMessageTypes.OwnerTakeoverResult,
+      requestId: message.requestId,
+      ok: true,
+    } satisfies SessionResidentOwnerTakeoverResultMessage);
+    logger.info("[session-resident] owner released write ownership for takeover", {
+      sessionId: message.sessionId,
+      reason: message.reason,
+    });
   };
 
   const releaseLocalOwnerIfNotAnnounced = (
@@ -479,6 +578,7 @@ export function createSessionResidentOwnerBridge(
     }
     ownerLeases.clear();
     localOwnerSessions.clear();
+    revokedOwnerSessions.clear();
     logger.info("[session-resident] owner bridge disposed");
   };
 
@@ -487,9 +587,15 @@ export function createSessionResidentOwnerBridge(
     handleOwnerUnsubscribe,
     handleOwnerResync,
     handleOwnerRead,
+    handleOwnerTakeoverRequest,
     noteLocalOwner,
     releaseLocalOwnerIfNotAnnounced,
     reportOwnerUnavailable,
+    isOwnerRevoked: (target, sessionId) =>
+      revokedOwnerSessions.has(sessionResidentSessionKeyOf(target, sessionId)),
+    clearOwnerRevocation: (target, sessionId) => {
+      revokedOwnerSessions.delete(sessionResidentSessionKeyOf(target, sessionId));
+    },
     dispose,
   };
 }

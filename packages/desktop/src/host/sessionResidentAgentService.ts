@@ -16,6 +16,7 @@ import type {
   SessionResidentBridgeReadMethod,
 } from "./sessionResidentBridge.js";
 import {
+  createSessionResidentOwnerRevokedError,
   createSessionResidentReadonlyError,
   isSessionResidentOwnerUnavailableError,
   stripTrustedCarrier,
@@ -89,8 +90,13 @@ export function createSessionResidentAgentService(
 
   const assertWritable = (params: unknown, sessionId: string | null | undefined): void => {
     const target = targetOf(params);
-    if (target && sessionId && bridge.isReadonlySession(target, sessionId)) {
+    if (!target || !sessionId) return;
+    if (bridge.isReadonlySession(target, sessionId)) {
       throw createSessionResidentReadonlyError(sessionId);
+    }
+    // 写所有权被新 owner 接管后，旧 owner 必须失败关闭，避免双写/旧视图继续提交。
+    if (bridge.isOwnerRevoked(target, sessionId)) {
+      throw createSessionResidentOwnerRevokedError(sessionId);
     }
   };
 
