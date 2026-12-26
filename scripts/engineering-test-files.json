@@ -149,6 +149,7 @@
   "packages/desktop/test/viteRendererConfig.test.ts",
   "packages/desktop/test/windows-e2e-shards.test.ts",
   "packages/plugin-api/test/version.test.ts",
+  "packages/server/test/externalApi.test.ts",
   "packages/server/test/remoteOfficialPluginAssets.test.ts",
   "packages/server/test/tsupConfig.test.ts",
   "packages/services/test/atomicFileUtils.concurrency.test.ts",

@@ -55,7 +55,12 @@ export default defineConfig({
   onSuccess: async () => {
     await stageThirdPartyNotices(resolve(import.meta.dirname, "dist"));
   },
-  entry: { "entry-http": "src/entry-http.ts" },
+  // 外部 API 双 transport 独立入口；与内部 HTTP/stdio 共享 workspace 包但不混用内部 wire。
+  entry: {
+    "entry-http": "src/entry-http.ts",
+    "entry-external-http": "src/entry-external-http.ts",
+    "entry-external-stdio": "src/entry-external-stdio.ts",
+  },
   outDir: "dist",
   format: "esm",
   platform: "node",

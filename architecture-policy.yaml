@@ -2656,3 +2656,43 @@ exceptions:
       - apps/zcode-cli/packages/tui/src/app-selection-preview.ts
     expires: 2027-06-30
     reason: Wave 1.7（docs/specs/tui-math-resume.md）的 LaTeX→Unicode 与选择面板预览纯函数落在 managed:false 的 zcode-cli TUI 包；渲染 owner 仍是 MarkdownText/选择面板，不接管整包、不新增状态入口。后续 TUI 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。
+  - id: wave2-session-journal-new-files
+    rule: unmanaged-new-file
+    paths:
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/journal/contract.ts
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/journal/codecs.ts
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/journal/store.ts
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/journal/recovery.ts
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/journal/index.ts
+    expires: 2027-06-30
+    reason: Wave 2 session journal（docs/specs/session-journal-persistence.md）的追加日志/快照/恢复实现落在 managed:false 的 zcode-cli adapters；不登记模块、不接管整包、不搬动既有 session-store 公开入口。后续 adapters 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。
+  - id: wave2-stable-external-api-new-files
+    rule: unmanaged-new-file
+    paths:
+      - packages/server/src/entry-external-http.ts
+      - packages/server/src/entry-external-stdio.ts
+      - packages/server/src/external-api/auth.ts
+      - packages/server/src/external-api/connections.ts
+      - packages/server/src/external-api/dispatcher.ts
+      - packages/server/src/external-api/errors.ts
+      - packages/server/src/external-api/handlers.ts
+      - packages/server/src/external-api/http.ts
+      - packages/server/src/external-api/index.ts
+      - packages/server/src/external-api/stdio.ts
+      - packages/server/src/external-api/types.ts
+      - packages/shared/src/zcode-protocol/external-api.ts
+    expires: 2027-06-30
+    reason: Wave 2 稳定外部 API（docs/specs/stable-external-api.md）的 hello/能力协商与 HTTP/stdio transport 落在 managed:false 的 server/shared 包；不登记模块、不接管整包，业务事实仍由既有 AgentService/runtime 持有。后续 server/shared 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。
+  - id: wave2-session-resident-attach-new-files
+    rule: unmanaged-new-file
+    paths:
+      - packages/desktop/src/host/sessionResidentAgentService.ts
+      - packages/desktop/src/host/sessionResidentBridge.ts
+      - packages/desktop/src/host/sessionResidentHostUtils.ts
+      - packages/desktop/src/host/sessionResidentOwnerBridge.ts
+      - packages/desktop/src/main/sessionResidentHub.ts
+      - packages/desktop/src/main/sessionResidentHubCleanup.ts
+      - packages/desktop/src/main/sessionResidentHubTypes.ts
+      - packages/shared/src/session-resident/index.ts
+    expires: 2027-06-30
+    reason: Wave 2 会话常驻最小切片（docs/specs/session-resident-attach.md）的 main 注册表、Host 只读转发 bridge 与共享协议落在 managed:false 的 desktop/shared 包；不登记模块、不接管整包，会话/任务事实仍由既有 AgentService/runtime 持有。后续 desktop/shared 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。

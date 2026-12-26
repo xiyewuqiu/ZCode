@@ -82,6 +82,7 @@ import { markStartupStage } from "./startupStageMetrics.js";
 import { createCuaPipFocusRouter, resolveCuaPipWindowKey } from "./cuaPipFocusRouter.js";
 import { BroadcastHub } from "./broadcastHub.js";
 import { TaskRealtimeBus } from "./taskRealtimeBus.js";
+import { SessionResidentHub } from "./sessionResidentHub.js";
 import {
   resolveAppShutdownPolicy,
   selectAppShutdownPolicy,
@@ -553,6 +554,7 @@ let activeAppShutdownPolicy = resolveAppShutdownPolicy("normal", process.platfor
 let activeAppShutdownKind: AppShutdownKind | null = null;
 
 const broadcastHub = new BroadcastHub();
+const sessionResidentHub = new SessionResidentHub({ logger });
 const taskRealtimeBus = new TaskRealtimeBus({ logger });
 const hostProcessLocalEnv = loadHostProcessEnvFromLocalFiles();
 interface RuntimeProcessEnvPreparation {
@@ -1382,6 +1384,7 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
           hostProcessLocalEnv,
           logger,
           broadcastHub,
+          sessionResidentHub,
           taskRealtimeBus,
           windowHostProcessMap,
           hostRunningTaskCountMap,

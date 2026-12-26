@@ -1,0 +1,443 @@
+/* eslint-disable max-lines -- 外部 API 信封、握手协商、错误与全部操作 schema 是客户端共享的单一契约来源，拆分会造成形状分叉。 */
+// 稳定外部 API 契约（docs/specs/stable-external-api.md）。
+// 单一事实源：第三方客户端与服务端（stdio/HTTP 双 transport）共享同一份 schema / 能力 / 协商规则。
+// 注意：这里刻意不复用旧 zcode-hello 或 v4 hello/clientHello 信封，避免内部协议演进污染外部契约。
+import { z } from "zod";
+
+export const EXTERNAL_API_PROTOCOL_VERSION = 1 as const;
+export const EXTERNAL_API_MIN_PROTOCOL_VERSION = 1 as const;
+export const EXTERNAL_API_MAX_PROTOCOL_VERSION = 1 as const;
+
+export const EXTERNAL_API_METHODS = {
+  serverInfo: "server/info",
+  sessionsList: "sessions/list",
+  sessionsRead: "sessions/read",
+  eventsRead: "events/read",
+  inputSend: "input/send",
+  approvalsRespond: "approvals/respond",
+} as const;
+export type ExternalApiMethod = (typeof EXTERNAL_API_METHODS)[keyof typeof EXTERNAL_API_METHODS];
+
+/** 已实现并通过握手公布的能力名；未实现的域不得提前声明（见规格 §5）。 */
+export const EXTERNAL_API_CAPABILITIES = {
+  sessionsRead: "sessions.read",
+  eventsRead: "events.read",
+  inputWrite: "input.write",
+  approvalsRespond: "approvals.respond",
+} as const;
+export type ExternalApiCapability =
+  (typeof EXTERNAL_API_CAPABILITIES)[keyof typeof EXTERNAL_API_CAPABILITIES];
+
+export const EXTERNAL_API_SUPPORTED_CAPABILITIES = [
+  EXTERNAL_API_CAPABILITIES.sessionsRead,
+  EXTERNAL_API_CAPABILITIES.eventsRead,
+  EXTERNAL_API_CAPABILITIES.inputWrite,
+  EXTERNAL_API_CAPABILITIES.approvalsRespond,
+] as const;
+
+export const EXTERNAL_API_ERROR_CODES = {
+  incompatibleProtocol: "incompatible_protocol",
+  invalidRequest: "invalid_request",
+  methodNotFound: "method_not_found",
+  capabilityUnavailable: "capability_unavailable",
+  unauthorized: "unauthorized",
+  connectionNotFound: "connection_not_found",
+  connectionExpired: "connection_expired",
+  workspaceForbidden: "workspace_forbidden",
+  payloadTooLarge: "payload_too_large",
+  handlerFailed: "handler_failed",
+  invalidResponse: "invalid_response",
+  internalError: "internal_error",
+} as const;
+export type ExternalApiErrorCode =
+  (typeof EXTERNAL_API_ERROR_CODES)[keyof typeof EXTERNAL_API_ERROR_CODES];
+
+export const externalApiErrorSchema = z
+  .object({
+    code: z.string().trim().min(1).max(128),
+    message: z.string().min(1).max(4096),
+    details: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+export type ExternalApiError = z.infer<typeof externalApiErrorSchema>;
+
+export const externalApiRequestIdSchema = z.union([
+  z.string().min(1).max(128),
+  z.number().int(),
+]);
+export type ExternalApiRequestId = z.infer<typeof externalApiRequestIdSchema>;
+
+const externalApiCapabilityNameSchema = z.string().trim().min(1).max(128);
+
+export const externalApiHelloMessageSchema = z
+  .object({
+    type: z.literal("external-hello"),
+    // 客户端支持的最高协议版本；服务端按 min/max 区间做协商。
+    protocolVersion: z.number().int().positive().max(1_000_000),
+    // 缺省 = protocolVersion；仅当客户端允许降级时显式给小值。
+    minProtocolVersion: z.number().int().positive().max(1_000_000).optional(),
+    clientId: z.string().trim().min(1).max(256),
+    clientVersion: z.string().trim().min(1).max(256).optional(),
+    // 可选能力声明的未知名字必须被忽略而不是解析失败（前向兼容）。
+    capabilities: z.array(externalApiCapabilityNameSchema).max(64).optional(),
+  })
+  .strict();
+export type ExternalApiHelloMessage = z.infer<typeof externalApiHelloMessageSchema>;
+
+export const externalApiHelloAckMessageSchema = z
+  .object({
+    type: z.literal("external-hello-ack"),
+    connectionId: z.string().min(1).max(256),
+    protocolVersion: z.number().int().positive(),
+    serverVersion: z.string().min(1),
+    capabilities: z.array(externalApiCapabilityNameSchema),
+    enabledCapabilities: z.array(externalApiCapabilityNameSchema),
+    unsupportedCapabilities: z.array(externalApiCapabilityNameSchema),
+  })
+  .strict();
+export type ExternalApiHelloAckMessage = z.infer<typeof externalApiHelloAckMessageSchema>;
+
+export const externalApiRequestMessageSchema = z
+  .object({
+    type: z.literal("external-request"),
+    id: externalApiRequestIdSchema,
+    method: z.string().trim().min(1).max(128),
+    params: z.unknown().optional(),
+  })
+  .strict();
+export type ExternalApiRequestMessage = z.infer<typeof externalApiRequestMessageSchema>;
+
+export const externalApiResponseMessageSchema = z
+  .object({
+    type: z.literal("external-response"),
+    id: externalApiRequestIdSchema,
+    result: z.unknown(),
+  })
+  .strict();
+export type ExternalApiResponseMessage = z.infer<typeof externalApiResponseMessageSchema>;
+
+export const externalApiErrorMessageSchema = z
+  .object({
+    type: z.literal("external-error"),
+    id: externalApiRequestIdSchema.optional(),
+    error: externalApiErrorSchema,
+  })
+  .strict();
+export type ExternalApiErrorMessage = z.infer<typeof externalApiErrorMessageSchema>;
+
+export const externalApiMessageSchema = z.discriminatedUnion("type", [
+  externalApiHelloMessageSchema,
+  externalApiHelloAckMessageSchema,
+  externalApiRequestMessageSchema,
+  externalApiResponseMessageSchema,
+  externalApiErrorMessageSchema,
+]);
+export type ExternalApiMessage = z.infer<typeof externalApiMessageSchema>;
+
+export function externalApiZodIssues(error: z.ZodError, limit = 20): string[] {
+  return error.issues
+    .slice(0, limit)
+    .map((issue) => (issue.path.length > 0 ? `${issue.path.join(".")}: ${issue.message}` : issue.message));
+}
+
+function uniqueSortedCapabilityNames(values: readonly string[]): string[] {
+  return [...new Set(values.map((value) => value.trim()).filter((value) => value.length > 0))].sort();
+}
+
+export interface NegotiateExternalApiHelloOptions {
+  serverVersion: string;
+  connectionId: string;
+  minProtocolVersion?: number;
+  maxProtocolVersion?: number;
+  supportedCapabilities?: readonly string[];
+}
+
+export type NegotiateExternalApiHelloResult =
+  | { ok: true; ack: ExternalApiHelloAckMessage }
+  | { ok: false; error: ExternalApiError };
+
+/**
+ * 握手协商纯函数：版本区间协商 + 能力交集。
+ * 语义：
+ * - 客户端 protocolVersion = 最高支持版本，minProtocolVersion = 可接受最低版本；
+ * - 服务端取 [min, max]，协商结果 = min(client.max, server.max)，低于双方下限则结构化不兼容；
+ * - 未知能力只进入 unsupportedCapabilities，不报错、不崩溃；
+ * - 未声明的能力不启用（最小客户端只拿核心方法）。
+ */
+export function negotiateExternalApiHello(
+  hello: ExternalApiHelloMessage,
+  options: NegotiateExternalApiHelloOptions,
+): NegotiateExternalApiHelloResult {
+  const clientMin = hello.minProtocolVersion ?? hello.protocolVersion;
+  if (clientMin > hello.protocolVersion) {
+    return {
+      ok: false,
+      error: {
+        code: EXTERNAL_API_ERROR_CODES.invalidRequest,
+        message: "minProtocolVersion must not exceed protocolVersion",
+        details: {
+          clientProtocolVersion: hello.protocolVersion,
+          clientMinProtocolVersion: clientMin,
+        },
+      },
+    };
+  }
+
+  const serverMin = options.minProtocolVersion ?? EXTERNAL_API_MIN_PROTOCOL_VERSION;
+  const serverMax = options.maxProtocolVersion ?? EXTERNAL_API_MAX_PROTOCOL_VERSION;
+  const negotiatedProtocolVersion = Math.min(hello.protocolVersion, serverMax);
+  if (negotiatedProtocolVersion < Math.max(clientMin, serverMin)) {
+    const reason = hello.protocolVersion < serverMin ? "client_too_old" : "client_too_new";
+    return {
+      ok: false,
+      error: {
+        code: EXTERNAL_API_ERROR_CODES.incompatibleProtocol,
+        message:
+          reason === "client_too_old"
+            ? `External API requires protocol version >= ${serverMin}; client highest is ${hello.protocolVersion}`
+            : `External API supports protocol version <= ${serverMax}; client requires >= ${clientMin}`,
+        details: {
+          reason,
+          clientProtocolVersion: hello.protocolVersion,
+          clientMinProtocolVersion: clientMin,
+          serverMinProtocolVersion: serverMin,
+          serverMaxProtocolVersion: serverMax,
+        },
+      },
+    };
+  }
+
+  const supported = uniqueSortedCapabilityNames(
+    options.supportedCapabilities ?? EXTERNAL_API_SUPPORTED_CAPABILITIES,
+  );
+  const supportedSet = new Set(supported);
+  const declared = uniqueSortedCapabilityNames(hello.capabilities ?? []);
+  const declaredSet = new Set(declared);
+  const enabledCapabilities = supported.filter((capability) => declaredSet.has(capability));
+  const unsupportedCapabilities = declared.filter((capability) => !supportedSet.has(capability));
+
+  return {
+    ok: true,
+    ack: {
+      type: "external-hello-ack",
+      connectionId: options.connectionId,
+      protocolVersion: negotiatedProtocolVersion,
+      serverVersion: options.serverVersion,
+      capabilities: supported,
+      enabledCapabilities,
+      unsupportedCapabilities,
+    },
+  };
+}
+
+// ── 稳定操作 schema（对外投影，不直接透传内部快照字段）──
+
+export const externalApiWorkspaceTargetSchema = z
+  .object({
+    workspacePath: z.string().trim().min(1).max(4096),
+    workspaceIdentity: z.string().trim().min(1).max(4096).optional(),
+    remoteSessionId: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict();
+export type ExternalApiWorkspaceTarget = z.infer<typeof externalApiWorkspaceTargetSchema>;
+
+export const externalApiServerInfoParamsSchema = z.object({}).strict();
+export type ExternalApiServerInfoParams = z.infer<typeof externalApiServerInfoParamsSchema>;
+
+export const externalApiServerInfoResultSchema = z
+  .object({
+    serverVersion: z.string().min(1),
+    protocolVersion: z.number().int().positive(),
+    connectionId: z.string().min(1),
+    capabilities: z.array(externalApiCapabilityNameSchema),
+    enabledCapabilities: z.array(externalApiCapabilityNameSchema),
+  })
+  .strict();
+export type ExternalApiServerInfoResult = z.infer<typeof externalApiServerInfoResultSchema>;
+
+export const externalApiSessionSummarySchema = z
+  .object({
+    sessionId: z.string().trim().min(1),
+    title: z.string(),
+    sessionKind: z.string().trim().min(1),
+    mode: z.string().trim().min(1),
+    status: z.string().trim().min(1),
+    parentSessionId: z.string().trim().min(1).optional(),
+    createdAt: z.number().int().nonnegative(),
+    updatedAt: z.number().int().nonnegative(),
+  })
+  .strict();
+export type ExternalApiSessionSummary = z.infer<typeof externalApiSessionSummarySchema>;
+
+export const externalApiSessionsListParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    limit: z.number().int().positive().max(200).optional(),
+    sessionIds: z.array(z.string().trim().min(1).max(256)).max(64).optional(),
+  })
+  .strict();
+export type ExternalApiSessionsListParams = z.infer<typeof externalApiSessionsListParamsSchema>;
+
+export const externalApiSessionsListResultSchema = z
+  .object({
+    sessions: z.array(externalApiSessionSummarySchema),
+  })
+  .strict();
+export type ExternalApiSessionsListResult = z.infer<typeof externalApiSessionsListResultSchema>;
+
+export const externalApiApprovalOptionSchema = z
+  .object({
+    optionId: z.string().trim().min(1),
+    kind: z.string().trim().min(1),
+    name: z.string().trim().min(1),
+    description: z.string().optional(),
+  })
+  .strict();
+export type ExternalApiApprovalOption = z.infer<typeof externalApiApprovalOptionSchema>;
+
+export const externalApiPendingApprovalSchema = z
+  .object({
+    interactionId: z.string().trim().min(1),
+    toolCallId: z.string().trim().min(1),
+    toolName: z.string().trim().min(1),
+    reason: z.string(),
+    riskLevel: z.string().trim().min(1),
+    options: z.array(externalApiApprovalOptionSchema).min(1),
+  })
+  .strict();
+export type ExternalApiPendingApproval = z.infer<typeof externalApiPendingApprovalSchema>;
+
+export const externalApiSessionsReadParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    sessionId: z.string().trim().min(1).max(256),
+    messageLimit: z.number().int().positive().max(200).optional(),
+  })
+  .strict();
+export type ExternalApiSessionsReadParams = z.infer<typeof externalApiSessionsReadParamsSchema>;
+
+export const externalApiSessionsReadResultSchema = z
+  .object({
+    session: externalApiSessionSummarySchema,
+    projection: z
+      .object({
+        status: z.string().trim().min(1),
+        mode: z.string().trim().min(1),
+        turnCount: z.number().int().nonnegative(),
+        totalTokenCount: z.number().int().nonnegative(),
+        contextUsed: z.number().int().nonnegative(),
+        contextWindow: z.number().int().nonnegative(),
+        pendingApprovals: z.array(externalApiPendingApprovalSchema),
+      })
+      .strict(),
+  })
+  .strict();
+export type ExternalApiSessionsReadResult = z.infer<typeof externalApiSessionsReadResultSchema>;
+
+export const externalApiEventsReadParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    sessionId: z.string().trim().min(1).max(256),
+    afterSeq: z.number().int().nonnegative().optional(),
+    limit: z.number().int().positive().max(500).optional(),
+  })
+  .strict();
+export type ExternalApiEventsReadParams = z.infer<typeof externalApiEventsReadParamsSchema>;
+
+export const externalApiEventSchema = z
+  .object({
+    eventId: z.string().trim().min(1),
+    sessionId: z.string().trim().min(1),
+    seq: z.number().int().nonnegative(),
+    type: z.string().trim().min(1),
+    timestamp: z.number().int().nonnegative(),
+    turnId: z.string().trim().min(1).optional(),
+    payload: z.unknown().optional(),
+  })
+  .strict();
+export type ExternalApiEvent = z.infer<typeof externalApiEventSchema>;
+
+export const externalApiEventsReadResultSchema = z
+  .object({
+    events: z.array(externalApiEventSchema),
+  })
+  .strict();
+export type ExternalApiEventsReadResult = z.infer<typeof externalApiEventsReadResultSchema>;
+
+export const externalApiCommandAckStatusSchema = z.enum([
+  "accepted",
+  "duplicate",
+  "noop",
+  "rejected",
+  "stale",
+  "failed",
+]);
+export type ExternalApiCommandAckStatus = z.infer<typeof externalApiCommandAckStatusSchema>;
+
+export const externalApiInputSendParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    sessionId: z.string().trim().min(1).max(256),
+    text: z.string().min(1).max(1_000_000),
+    inputId: z.string().trim().min(1).max(256).optional(),
+    requestedDelivery: z.enum(["startNow", "queue", "guide"]).optional(),
+  })
+  .strict();
+export type ExternalApiInputSendParams = z.infer<typeof externalApiInputSendParamsSchema>;
+
+export const externalApiInputSendResultSchema = z
+  .object({
+    sessionId: z.string().trim().min(1),
+    inputId: z.string().trim().min(1),
+    status: externalApiCommandAckStatusSchema,
+    reasonCode: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .strict();
+export type ExternalApiInputSendResult = z.infer<typeof externalApiInputSendResultSchema>;
+
+export const externalApiApprovalAnswerSchema = z
+  .object({
+    optionId: z.string().trim().min(1).max(256).optional(),
+    freeText: z.string().max(100_000).optional(),
+    action: z.enum(["accept", "decline", "cancel"]).optional(),
+    content: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+export type ExternalApiApprovalAnswer = z.infer<typeof externalApiApprovalAnswerSchema>;
+
+export const externalApiApprovalsRespondParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    sessionId: z.string().trim().min(1).max(256),
+    interactionId: z.string().trim().min(1).max(256),
+    answer: externalApiApprovalAnswerSchema,
+    commandId: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict()
+  .refine(
+    (value) =>
+      value.answer.optionId !== undefined ||
+      (value.answer.freeText !== undefined && value.answer.freeText.length > 0) ||
+      value.answer.action !== undefined,
+    {
+      message: "answer requires optionId, freeText, or action",
+      path: ["answer"],
+    },
+  );
+export type ExternalApiApprovalsRespondParams = z.infer<
+  typeof externalApiApprovalsRespondParamsSchema
+>;
+
+export const externalApiApprovalsRespondResultSchema = z
+  .object({
+    sessionId: z.string().trim().min(1),
+    interactionId: z.string().trim().min(1),
+    status: externalApiCommandAckStatusSchema,
+    reasonCode: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .strict();
+export type ExternalApiApprovalsRespondResult = z.infer<
+  typeof externalApiApprovalsRespondResultSchema
+>;

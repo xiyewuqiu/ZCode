@@ -66,10 +66,10 @@ export function saveMessage(
   touchSession(db, sessionID, timeUpdated);
 }
 
-export async function removeMessage(
+export function removeMessage(
   db: DatabaseSync,
   input: { sessionID: SessionId; messageID: MessageId },
-): Promise<void> {
+): void {
   db.prepare("delete from message where id = ? and session_id = ?").run(
     input.messageID,
     input.sessionID,
@@ -150,14 +150,14 @@ function validateCopySource(
   return data;
 }
 
-export async function removePart(
+export function removePart(
   db: DatabaseSync,
   input: {
     sessionID: SessionId;
     messageID: MessageId;
     partID: PartId;
   },
-): Promise<void> {
+): void {
   db.prepare("delete from part where id = ? and message_id = ? and session_id = ?").run(
     input.partID,
     input.messageID,

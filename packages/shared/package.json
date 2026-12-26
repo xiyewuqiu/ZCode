@@ -30,6 +30,7 @@
     "./workspaceFileSearch": "./src/workspaceFileSearch.ts",
     "./workspaceFileEntriesCodec": "./src/workspaceFileEntriesCodec.ts",
     "./zcode-protocol-v4": "./src/zcode-protocol-v4/index.ts",
+    "./session-resident": "./src/session-resident/index.ts",
     "./mcp-apps": "./src/mcp-apps/index.ts",
     "./extension-host": "./src/extension-host/index.ts",
     "./workspace-hook-discovery": "./src/workspace-hook-discovery.ts",

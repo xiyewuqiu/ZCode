@@ -62,6 +62,7 @@ import {
 } from "./resourceManagerWindow.js";
 import type { RemoteAssetDirs } from "./desktopRuntimeEnv.js";
 import type { TaskRealtimeBus } from "./taskRealtimeBus.js";
+import type { SessionResidentHub } from "./sessionResidentHub.js";
 
 export interface WindowBootstrapOptions {
   restoreSession?: boolean;
@@ -172,6 +173,8 @@ export function spawnHostProcess(
       warn: (...args: unknown[]) => void;
     };
     broadcastHub: BroadcastHub;
+    /** main 唯一的会话常驻注册表；提供后该 window Host 参与跨窗口只读 attach。 */
+    sessionResidentHub?: SessionResidentHub;
     taskRealtimeBus?: TaskRealtimeBus;
     windowHostProcessMap: Map<number, ElectronUtilityProcess>;
     hostRunningTaskCountMap: Map<ElectronUtilityProcess, number>;
@@ -634,6 +637,7 @@ export function spawnHostProcess(
   if (shouldRegisterBroadcast) {
     dependencies.broadcastHub.register(windowId, child);
   }
+  dependencies.sessionResidentHub?.registerHost({ hostId, windowId, child });
 
   if (shouldAttachRealtimeHost && dependencies.taskRealtimeBus && options?.taskRealtime) {
     dependencies.taskRealtimeBus.registerHost({

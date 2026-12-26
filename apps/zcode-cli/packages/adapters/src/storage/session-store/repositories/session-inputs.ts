@@ -13,6 +13,7 @@ import type {
   TurnInputIntentMetadata,
 } from "@zcode/contracts";
 import { encodeJson } from "../json.js";
+import type { JournalTouchedRow } from "../journal/recovery.js";
 import { messages as readMessages, saveMessage, savePart } from "./messages.js";
 import * as sessionEntryRepository from "./session-entries.js";
 
@@ -188,6 +189,11 @@ export async function updateSessionInputs(
   }
 }
 
+export interface PromoteSessionInputJournalHook {
+  /** 事务提交前在锁内调用：调用方据此追加同事务 journal 条目。 */
+  onBeforeCommit(db: DatabaseSync, touched: JournalTouchedRow[]): void;
+}
+
 export function promoteSessionInput(
   db: DatabaseSync,
   input: {
@@ -196,11 +202,22 @@ export function promoteSessionInput(
     message: MessageInfo;
     parts: MessagePart[];
   },
+  journalHook?: PromoteSessionInputJournalHook,
 ): void {
   const now = Date.now();
   // 事务属于共享连接，必须同步完成；中途 await 会把其他会话已成功的写入一起回滚。
   db.exec("begin immediate");
   try {
+    const touched: JournalTouchedRow[] = [
+      { kind: "message", messageID: String(input.message.id) },
+      ...input.parts.map(
+        (part): JournalTouchedRow => ({
+          kind: "part",
+          messageID: String(part.messageID),
+          partID: String(part.id),
+        }),
+      ),
+    ];
     saveMessage(db, input.message);
     for (const part of input.parts) {
       savePart(db, part);
@@ -266,6 +283,7 @@ export function promoteSessionInput(
               sharedContextStatus: "attached",
             },
           });
+          touched.push({ kind: "message", messageID: String(contextMessage.info.id) });
         }
       }
     }
@@ -283,6 +301,7 @@ export function promoteSessionInput(
         where id = ? and session_id = ?
         `,
     ).run(String(input.message.id), input.sessionID, now, input.id, input.sessionID);
+    journalHook?.onBeforeCommit(db, touched);
     db.exec("commit");
   } catch (error) {
     db.exec("rollback");

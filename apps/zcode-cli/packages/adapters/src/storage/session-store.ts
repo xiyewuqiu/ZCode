@@ -32,6 +32,7 @@ export type {
 } from "./session-store/errors.js";
 export type {
   SessionStoreDebugCounts,
+  SqliteSessionJournalOptions,
   SqliteSessionStoreOptions,
 } from "./session-store/options.js";
 

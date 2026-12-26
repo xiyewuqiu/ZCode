@@ -148,6 +148,8 @@ import type { IRemoteBackend } from "@zcode/server/remote";
 import type { BrowserBackendDescriptor, Locale, RemoteTarget } from "@zcode/shared";
 import { wrapElectronPort } from "./electronPort.js";
 import { createTaskRealtimeBridgeForHostInit } from "./taskRealtimeBridge.js";
+import { createSessionResidentBridge } from "./sessionResidentBridge.js";
+import { createSessionResidentAgentService } from "./sessionResidentAgentService.js";
 import { resolveRpcLogLevel } from "./rpcLogLevel.js";
 import { createHostWorkspaceTaskTracker } from "./hostWorkspaceTaskTracker.js";
 import {
@@ -1372,6 +1374,15 @@ console.error = (...args: unknown[]) => {
 let databaseStartup: ReturnType<typeof createHostDatabaseStartup> | undefined;
 const pendingStartupAttachments = new Map<string, () => void>();
 let activeServices: ServiceCollection | null = null;
+// 会话常驻注册表的 Host 侧适配器：owner 转发 / 第二窗口只读 attach；不保存第二份会话状态。
+const sessionResidentBridge = createSessionResidentBridge({
+  postMessage: (message) => {
+    if (!parentPort) throw new Error("parentPort unavailable");
+    parentPort.postMessage(message);
+  },
+  getAgentService: () => activeServices?.getOptional(IZCodeAgentService) ?? null,
+  logger,
+});
 // 只供 Main 的私有 parentPort 调用，不注册到 renderer/远控可访问的服务集合。
 let desktopDataBaseDirMigration:
   | ReturnType<typeof createSettingServiceWithMigrations>["migrateDesktopDataBaseDir"]
@@ -2306,7 +2317,13 @@ function exposeServicesOnMessagePort(
   logger.info(`creating ChannelServer (deferInit=${deferInit})`);
   const rawServer = new ChannelServer(protocol, "host", 1000, deferInit);
   const server = new LoggingChannelServer(rawServer, logRpc);
-  const agentService = services.getOptional(IZCodeAgentService);
+  const rawAgentService = services.getOptional(IZCodeAgentService);
+  const agentService =
+    rawAgentService &&
+    attachmentScope.kind === "local" &&
+    clientMode === "desktop-continuous"
+      ? createSessionResidentAgentService(rawAgentService, sessionResidentBridge)
+      : rawAgentService;
   const connectionContext = { connectionId: `host-rpc-${randomUUID()}`, clientMode };
   const connectionScope = agentService
     ? createZCodeAgentConnectionScope(agentService, connectionContext)
@@ -2541,6 +2558,7 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
       activeSessionRealtimePort.dispose();
       activeSessionRealtimePort = null;
     }
+    sessionResidentBridge.dispose();
     // worktree router 先于远端连接释放：之后的连接变化不再订阅设备。
     managedWorktreeRouter?.dispose();
     managedWorktreeRouter = null;
@@ -2646,6 +2664,7 @@ function disposeHostResourcesBestEffort(reason: string): void {
     activeSessionRealtimePort.dispose();
     activeSessionRealtimePort = null;
   }
+  sessionResidentBridge.dispose();
 }
 
 process.once("SIGTERM", () => {
@@ -2706,6 +2725,11 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
   if (e.data?.type === HostMessageTypes.CredentialCipherResult) {
     const { type: _type, ...reply } = e.data;
     credentialCipherBridge.receive(reply);
+    return;
+  }
+  // session-resident 消息使用独立协议子路径，必须在旧通用 schema 之前分流，
+  // 避免新协议被旧 union 当作非法 parentPort 消息记录错误。
+  if (sessionResidentBridge.handleMessage(e.data)) {
     return;
   }
   const navigation = appNavigationResultMessageSchema.safeParse(e.data);

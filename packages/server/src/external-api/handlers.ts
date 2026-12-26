@@ -1,0 +1,331 @@
+import { randomBytes } from "node:crypto";
+import { resolve } from "node:path";
+import {
+  EXTERNAL_API_CAPABILITIES,
+  EXTERNAL_API_METHODS,
+  ZCODE_VERSION,
+  externalApiApprovalsRespondParamsSchema,
+  externalApiApprovalsRespondResultSchema,
+  externalApiEventsReadParamsSchema,
+  externalApiEventsReadResultSchema,
+  externalApiInputSendParamsSchema,
+  externalApiInputSendResultSchema,
+  externalApiServerInfoParamsSchema,
+  externalApiServerInfoResultSchema,
+  externalApiSessionsListParamsSchema,
+  externalApiSessionsListResultSchema,
+  externalApiSessionsReadParamsSchema,
+  externalApiSessionsReadResultSchema,
+  type ExternalApiApprovalsRespondParams,
+  type ExternalApiApprovalsRespondResult,
+  type ExternalApiEvent,
+  type ExternalApiEventsReadParams,
+  type ExternalApiEventsReadResult,
+  type ExternalApiInputSendParams,
+  type ExternalApiInputSendResult,
+  type ExternalApiPendingApproval,
+  type ExternalApiServerInfoResult,
+  type ExternalApiSessionSummary,
+  type ExternalApiSessionsListParams,
+  type ExternalApiSessionsListResult,
+  type ExternalApiSessionsReadParams,
+  type ExternalApiSessionsReadResult,
+  type ExternalApiWorkspaceTarget,
+  type ZCodePendingPermission,
+  type ZCodeSessionEvent,
+  type ZCodeSessionInfo,
+  type ZCodeSessionStateSnapshot,
+} from "@zcode/shared";
+import type { CommandAck, CommandEnvelope } from "@zcode/shared/zcode-protocol-v4";
+import type { IZCodeAgentService } from "@zcode/services";
+import { ExternalApiRequestError } from "./errors.js";
+import type { ExternalApiHandlerContext, ExternalApiHandlers } from "./types.js";
+
+/** 外部 API 只依赖既有服务能力，不复制会话/权限/队列实现。 */
+export type ExternalApiServicePort = Pick<
+  IZCodeAgentService,
+  "listSessions" | "readSession" | "readSessionEvents" | "sendConversationCommandV4"
+>;
+
+export interface CreateExternalApiServiceHandlersOptions {
+  service: ExternalApiServicePort;
+  /** 缺省不限制（仅用于嵌入/测试）；独立入口默认传入当前服务器允许的 workspace。 */
+  allowedWorkspaces?: readonly string[];
+  serverVersion?: string;
+  now?: () => number;
+  createCommandId?: () => string;
+}
+
+export function resolveExternalApiAllowedWorkspaces(
+  env: Record<string, string | undefined> = process.env,
+  fallback: string = process.cwd(),
+): string[] {
+  const configured = env["ZCODE_SERVER_WORKSPACE"]?.trim();
+  return [configured || fallback];
+}
+
+function normalizeWorkspacePath(value: string): string {
+  const normalized = resolve(value);
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+function assertWorkspaceAllowed(
+  workspace: ExternalApiWorkspaceTarget,
+  allowedWorkspaces: ReadonlySet<string>,
+): void {
+  if (allowedWorkspaces.size === 0) return;
+  if (!allowedWorkspaces.has(normalizeWorkspacePath(workspace.workspacePath))) {
+    throw ExternalApiRequestError.workspaceForbidden(workspace.workspacePath);
+  }
+}
+
+function toServiceWorkspaceTarget(workspace: ExternalApiWorkspaceTarget) {
+  return {
+    workspacePath: workspace.workspacePath,
+    ...(workspace.workspaceIdentity !== undefined
+      ? { workspaceIdentity: workspace.workspaceIdentity }
+      : {}),
+    ...(workspace.remoteSessionId !== undefined
+      ? { remoteSessionId: workspace.remoteSessionId }
+      : {}),
+  };
+}
+
+function mapSessionSummary(info: ZCodeSessionInfo): ExternalApiSessionSummary {
+  return {
+    sessionId: info.sessionId,
+    title: info.title,
+    sessionKind: info.sessionKind,
+    mode: info.mode,
+    status: info.status,
+    ...(info.parentSessionId !== undefined ? { parentSessionId: info.parentSessionId } : {}),
+    createdAt: info.createdAt,
+    updatedAt: info.updatedAt,
+  };
+}
+
+function mapPendingApproval(permission: ZCodePendingPermission): ExternalApiPendingApproval {
+  return {
+    // 既有权限 requestId 与 v4 resolveInteraction.interactionId 同源。
+    interactionId: permission.requestId,
+    toolCallId: permission.toolCallId,
+    toolName: permission.toolName,
+    reason: permission.reason,
+    riskLevel: permission.riskLevel,
+    options: permission.options.map((option) => ({
+      optionId: option.optionId,
+      kind: option.kind,
+      name: option.name,
+      ...(option.description !== undefined ? { description: option.description } : {}),
+    })),
+  };
+}
+
+function mapSnapshotToReadResult(snapshot: ZCodeSessionStateSnapshot): ExternalApiSessionsReadResult {
+  return {
+    session: mapSessionSummary(snapshot.session),
+    projection: {
+      status: snapshot.projection.status,
+      mode: snapshot.projection.mode,
+      turnCount: snapshot.projection.turnCount,
+      totalTokenCount: snapshot.projection.totalTokenCount,
+      contextUsed: snapshot.projection.contextUsed,
+      contextWindow: snapshot.projection.contextWindow,
+      pendingApprovals: snapshot.projection.pendingPermissions.map(mapPendingApproval),
+    },
+  };
+}
+
+function mapEvent(event: ZCodeSessionEvent): ExternalApiEvent {
+  return {
+    eventId: event.eventId,
+    sessionId: event.sessionId,
+    seq: event.seq,
+    type: event.type,
+    timestamp: event.timestamp,
+    ...(event.turnId !== undefined ? { turnId: event.turnId } : {}),
+    ...(event.payload !== undefined ? { payload: event.payload } : {}),
+  };
+}
+
+function mapAckExtra(ack: CommandAck): {
+  status: CommandAck["status"];
+  reasonCode?: string;
+  message?: string;
+} {
+  return {
+    status: ack.status,
+    ...(ack.reasonCode !== undefined ? { reasonCode: ack.reasonCode } : {}),
+    ...(ack.message !== undefined ? { message: ack.message } : {}),
+  };
+}
+
+function createUuidV7(now: number): string {
+  const bytes = randomBytes(16);
+  const timestamp = BigInt(now);
+  bytes[0] = Number((timestamp >> 40n) & 0xffn);
+  bytes[1] = Number((timestamp >> 32n) & 0xffn);
+  bytes[2] = Number((timestamp >> 24n) & 0xffn);
+  bytes[3] = Number((timestamp >> 16n) & 0xffn);
+  bytes[4] = Number((timestamp >> 8n) & 0xffn);
+  bytes[5] = Number(timestamp & 0xffn);
+  bytes[6] = 0x70 | (bytes[6]! & 0x0f);
+  bytes[8] = 0x80 | (bytes[8]! & 0x3f);
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function externalClientId(context: ExternalApiHandlerContext): string {
+  return `external:${context.connection.clientId}`;
+}
+
+export function createExternalApiServiceHandlers(
+  options: CreateExternalApiServiceHandlersOptions,
+): ExternalApiHandlers {
+  const { service } = options;
+  const serverVersion = options.serverVersion ?? ZCODE_VERSION;
+  const now = options.now ?? Date.now;
+  const createCommandId = options.createCommandId ?? (() => createUuidV7(now()));
+  const allowedWorkspaces = new Set(
+    (options.allowedWorkspaces ?? []).map(normalizeWorkspacePath).filter((path) => path.length > 0),
+  );
+
+  return {
+    [EXTERNAL_API_METHODS.serverInfo]: {
+      paramsSchema: externalApiServerInfoParamsSchema,
+      resultSchema: externalApiServerInfoResultSchema,
+      handle(_params, context) {
+        const result: ExternalApiServerInfoResult = {
+          serverVersion,
+          protocolVersion: context.connection.protocolVersion,
+          connectionId: context.connection.connectionId,
+          capabilities: [...context.connection.capabilities],
+          enabledCapabilities: [...context.connection.enabledCapabilities],
+        };
+        return result;
+      },
+    },
+
+    [EXTERNAL_API_METHODS.sessionsList]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsRead,
+      paramsSchema: externalApiSessionsListParamsSchema,
+      resultSchema: externalApiSessionsListResultSchema,
+      async handle(rawParams): Promise<ExternalApiSessionsListResult> {
+        const params = rawParams as ExternalApiSessionsListParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const sessions = await service.listSessions({
+          ...toServiceWorkspaceTarget(params.workspace),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+          ...(params.sessionIds !== undefined ? { sessionIds: params.sessionIds } : {}),
+        });
+        return { sessions: sessions.map(mapSessionSummary) };
+      },
+    },
+
+    [EXTERNAL_API_METHODS.sessionsRead]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsRead,
+      paramsSchema: externalApiSessionsReadParamsSchema,
+      resultSchema: externalApiSessionsReadResultSchema,
+      async handle(rawParams): Promise<ExternalApiSessionsReadResult> {
+        const params = rawParams as ExternalApiSessionsReadParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const snapshot = await service.readSession({
+          ...toServiceWorkspaceTarget(params.workspace),
+          sessionId: params.sessionId,
+          ...(params.messageLimit !== undefined ? { messageLimit: params.messageLimit } : {}),
+        });
+        return mapSnapshotToReadResult(snapshot);
+      },
+    },
+
+    [EXTERNAL_API_METHODS.eventsRead]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.eventsRead,
+      paramsSchema: externalApiEventsReadParamsSchema,
+      resultSchema: externalApiEventsReadResultSchema,
+      async handle(rawParams): Promise<ExternalApiEventsReadResult> {
+        const params = rawParams as ExternalApiEventsReadParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const events = await service.readSessionEvents({
+          ...toServiceWorkspaceTarget(params.workspace),
+          sessionId: params.sessionId,
+          ...(params.afterSeq !== undefined ? { afterSeq: params.afterSeq } : {}),
+          ...(params.limit !== undefined ? { limit: params.limit } : {}),
+        });
+        return { events: events.map(mapEvent) };
+      },
+    },
+
+    [EXTERNAL_API_METHODS.inputSend]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.inputWrite,
+      paramsSchema: externalApiInputSendParamsSchema,
+      resultSchema: externalApiInputSendResultSchema,
+      async handle(rawParams, context): Promise<ExternalApiInputSendResult> {
+        const params = rawParams as ExternalApiInputSendParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const commandId = params.inputId ?? createCommandId();
+        const envelope: CommandEnvelope = {
+          commandId,
+          clientId: externalClientId(context),
+          sessionId: params.sessionId,
+          type: "sendText",
+          payload: {
+            text: params.text,
+            ...(params.requestedDelivery !== undefined
+              ? { requestedDelivery: params.requestedDelivery }
+              : {}),
+          },
+          issuedAt: now(),
+        };
+        const ack = await service.sendConversationCommandV4({
+          ...toServiceWorkspaceTarget(params.workspace),
+          envelope,
+        });
+        return {
+          sessionId: params.sessionId,
+          inputId: ack.commandId || commandId,
+          ...mapAckExtra(ack),
+        };
+      },
+    },
+
+    [EXTERNAL_API_METHODS.approvalsRespond]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.approvalsRespond,
+      paramsSchema: externalApiApprovalsRespondParamsSchema,
+      resultSchema: externalApiApprovalsRespondResultSchema,
+      async handle(rawParams, context): Promise<ExternalApiApprovalsRespondResult> {
+        const params = rawParams as ExternalApiApprovalsRespondParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const commandId = params.commandId ?? createCommandId();
+        const envelope: CommandEnvelope = {
+          commandId,
+          clientId: externalClientId(context),
+          sessionId: params.sessionId,
+          type: "resolveInteraction",
+          payload: {
+            interactionId: params.interactionId,
+            answer: {
+              ...(params.answer.optionId !== undefined
+                ? { optionId: params.answer.optionId }
+                : {}),
+              ...(params.answer.freeText !== undefined
+                ? { freeText: params.answer.freeText }
+                : {}),
+              ...(params.answer.action !== undefined ? { action: params.answer.action } : {}),
+              ...(params.answer.content !== undefined ? { content: params.answer.content } : {}),
+            },
+          },
+          issuedAt: now(),
+        };
+        const ack = await service.sendConversationCommandV4({
+          ...toServiceWorkspaceTarget(params.workspace),
+          envelope,
+        });
+        return {
+          sessionId: params.sessionId,
+          interactionId: params.interactionId,
+          ...mapAckExtra(ack),
+        };
+      },
+    },
+  };
+}

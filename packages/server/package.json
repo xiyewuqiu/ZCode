@@ -5,6 +5,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./stdio": "./src/stdio.ts",
+    "./external-api": "./src/external-api/index.ts",
     "./remote": "./src/remote/index.ts",
     "./remote/*.js": "./src/remote/*.ts",
     "./source-server": "./src/source-server/index.ts",
