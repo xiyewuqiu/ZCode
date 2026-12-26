@@ -75,6 +75,8 @@ export interface SessionJournalFaultHooks {
   afterSnapshotWrite?: (sessionId: string) => void;
   beforeJournalReplace?: (sessionId: string) => void;
   afterJournalReplace?: (sessionId: string) => void;
+  /** ack/baseline/compaction 写 meta 前调用；抛错模拟 meta 持久化失败。 */
+  beforeMetaWrite?: (sessionId: string, meta: SessionJournalMeta) => void;
 }
 
 export interface SessionJournalOptions {

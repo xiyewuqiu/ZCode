@@ -12,6 +12,9 @@ export const EXTERNAL_API_METHODS = {
   serverInfo: "server/info",
   sessionsList: "sessions/list",
   sessionsRead: "sessions/read",
+  sessionsCreate: "sessions/create",
+  sessionsStop: "sessions/stop",
+  sessionsCompact: "sessions/compact",
   eventsRead: "events/read",
   eventsSubscribe: "events/subscribe",
   eventsUnsubscribe: "events/unsubscribe",
@@ -23,6 +26,7 @@ export type ExternalApiMethod = (typeof EXTERNAL_API_METHODS)[keyof typeof EXTER
 /** 已实现并通过握手公布的能力名；未实现的域不得提前声明（见规格 §5）。 */
 export const EXTERNAL_API_CAPABILITIES = {
   sessionsRead: "sessions.read",
+  sessionsWrite: "sessions.write",
   eventsRead: "events.read",
   eventsSubscribe: "events.subscribe",
   inputWrite: "input.write",
@@ -33,6 +37,7 @@ export type ExternalApiCapability =
 
 export const EXTERNAL_API_SUPPORTED_CAPABILITIES = [
   EXTERNAL_API_CAPABILITIES.sessionsRead,
+  EXTERNAL_API_CAPABILITIES.sessionsWrite,
   EXTERNAL_API_CAPABILITIES.eventsRead,
   EXTERNAL_API_CAPABILITIES.eventsSubscribe,
   EXTERNAL_API_CAPABILITIES.inputWrite,
@@ -551,6 +556,101 @@ export const externalApiApprovalsRespondResultSchema = z
   .strict();
 export type ExternalApiApprovalsRespondResult = z.infer<
   typeof externalApiApprovalsRespondResultSchema
+>;
+
+// ── 会话生命周期写面（仅 v4 命令面可安全映射的最小集合：create / stop / compact）──
+// 所有写操作由 handler 构造既有 v4 CommandEnvelope 并交给 sendConversationCommandV4，
+// 继续经过 owner/lease 路由、CommandInbox 串行 admission、权限代理与 workspace 允许列表。
+// close/fork 等无法在不暴露内部 CAS/旧协议细节的前提下安全映射，见规格 §5，明确不提供。
+
+export const externalApiSessionsCreateParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    /** 可选预分配 sessionId；缺省由 CLI 分配。 */
+    sessionId: z.string().trim().min(1).max(256).optional(),
+    /** 可选首条输入；仅稳定文本面，不暴露附件/模型选择/配置切换。 */
+    firstInput: z
+      .object({
+        text: z.string().min(1).max(1_000_000),
+      })
+      .strict()
+      .optional(),
+    /** 幂等键；映射为 v4 createSession 的 commandId。 */
+    commandId: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict();
+export type ExternalApiSessionsCreateParams = z.infer<
+  typeof externalApiSessionsCreateParamsSchema
+>;
+
+export const externalApiSessionsCreateResultSchema = z
+  .object({
+    sessionId: z.string().trim().min(1).optional(),
+    inputId: z.string().trim().min(1).optional(),
+    status: externalApiCommandAckStatusSchema,
+    reasonCode: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .strict()
+  .superRefine((value, context) => {
+    // accepted/duplicate 必须带出实际创建的 sessionId，不能把无结果 ACK 伪装成创建成功。
+    if (
+      (value.status === "accepted" || value.status === "duplicate") &&
+      value.sessionId === undefined
+    ) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["sessionId"],
+        message: "sessionId is required when create is accepted or duplicate",
+      });
+    }
+  });
+export type ExternalApiSessionsCreateResult = z.infer<
+  typeof externalApiSessionsCreateResultSchema
+>;
+
+export const externalApiSessionsStopParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    sessionId: z.string().trim().min(1).max(256),
+    /** 可选 stale-stop 保护：与当前 foreground execution 不匹配时由 CLI 判 noop。 */
+    expectedForegroundExecutionId: z.string().trim().min(1).max(256).optional(),
+    commandId: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict();
+export type ExternalApiSessionsStopParams = z.infer<typeof externalApiSessionsStopParamsSchema>;
+
+export const externalApiSessionsStopResultSchema = z
+  .object({
+    sessionId: z.string().trim().min(1),
+    status: externalApiCommandAckStatusSchema,
+    reasonCode: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .strict();
+export type ExternalApiSessionsStopResult = z.infer<typeof externalApiSessionsStopResultSchema>;
+
+export const externalApiSessionsCompactParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    sessionId: z.string().trim().min(1).max(256),
+    commandId: z.string().trim().min(1).max(256).optional(),
+  })
+  .strict();
+export type ExternalApiSessionsCompactParams = z.infer<
+  typeof externalApiSessionsCompactParamsSchema
+>;
+
+export const externalApiSessionsCompactResultSchema = z
+  .object({
+    sessionId: z.string().trim().min(1),
+    status: externalApiCommandAckStatusSchema,
+    reasonCode: z.string().optional(),
+    message: z.string().optional(),
+  })
+  .strict();
+export type ExternalApiSessionsCompactResult = z.infer<
+  typeof externalApiSessionsCompactResultSchema
 >;
 
 export const externalApiMessageSchema = z.discriminatedUnion("type", [

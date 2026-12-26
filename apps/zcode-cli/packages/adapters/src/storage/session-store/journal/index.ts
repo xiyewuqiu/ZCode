@@ -40,6 +40,7 @@ export {
 export {
   applyJournalEntryToDatabase,
   applyJournalSnapshotState,
+  captureFullSessionJournalOps,
   captureMessageRow,
   captureMessageWriteOps,
   capturePartRow,
@@ -47,6 +48,7 @@ export {
   captureSessionJournalState,
   captureSessionPutOps,
   captureSessionRow,
+  captureSessionTouchOps,
   captureSessionTouchTime,
   captureTouchedJournalOps,
   recoverSessionJournal,

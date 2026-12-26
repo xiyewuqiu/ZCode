@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   fsyncSync,
+  ftruncateSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -52,6 +54,8 @@ interface SessionJournalCache {
   journalBytes: number;
   physicalEntryCount: number;
   truncatedInvalidTail: boolean;
+  /** 最近一次 append 的物理信息，用于 SQLite commit 失败时精确回滚该条未 ack 追加。 */
+  lastAppend?: { seq: number; previousJournalBytes: number; lineBytes: number };
 }
 
 interface MemorySession {
@@ -114,15 +118,26 @@ function atomicWriteFileSync(path: string, content: string): void {
   }
 }
 
-function appendLineSync(path: string, line: string): void {
+function appendLineSync(path: string, line: string): { previousBytes: number } {
   mkdirSync(dirname(path), { recursive: true });
   const handle = openSync(path, "a");
+  const previousBytes = fstatSync(handle).size;
   try {
     writeSync(handle, `${line}\n`, null, "utf8");
     fsyncSync(handle);
+  } catch (error) {
+    // 半行会让后续有效追加跟在校验失败行之后被读取端丢弃；同进程必须尝试截回旧长度。
+    try {
+      ftruncateSync(handle, previousBytes);
+      fsyncSync(handle);
+    } catch {
+      /* 截断失败时保留原始写入错误；下次 load 会按损坏尾部截断。 */
+    }
+    throw error;
   } finally {
     closeSync(handle);
   }
+  return { previousBytes };
 }
 
 function readMetaFile(path: string, sessionId: string): SessionJournalMeta | null {
@@ -330,14 +345,14 @@ export class SessionJournal {
 
   appendEntry(sessionId: string, ops: SessionJournalOp[], time?: number): SessionJournalEntry {
     if (ops.length === 0) throw new Error("Session journal entry requires at least one op");
-    if (!this.hasSession(sessionId)) {
-      this.initializeBaseline(sessionId, emptyJournalState());
-    }
-    const cache = this.loadCache(sessionId);
     for (const op of ops) {
       const error = journalOpOwnershipError(sessionId, op);
       if (error) throw new Error(`Session journal op ownership error: ${error}`);
     }
+    if (!this.hasSession(sessionId)) {
+      this.initializeBaseline(sessionId, emptyJournalState());
+    }
+    const cache = this.loadCache(sessionId);
     const seq = cache.lastSeq + 1;
     const entry = createJournalRecord({
       sessionId,
@@ -346,26 +361,75 @@ export class SessionJournal {
       ops,
     });
     const line = encodeJournalEntry(entry);
+    const lineBytes = Buffer.byteLength(`${line}\n`, "utf8");
+    let previousJournalBytes: number;
     if (this.inMemory) {
+      previousJournalBytes = cache.journalBytes;
       const memory = this.memorySessions.get(sessionId)!;
       memory.entries.push(entry);
     } else {
       const paths = getSessionJournalPaths(this.rootDir, sessionId);
-      appendLineSync(paths.journal, line);
+      previousJournalBytes = appendLineSync(paths.journal, line).previousBytes;
     }
     cache.state = applyJournalOps(cache.state, ops);
     cache.entries.push(entry);
     cache.lastSeq = seq;
     cache.physicalEntryCount += 1;
-    cache.journalBytes += Buffer.byteLength(`${line}\n`, "utf8");
+    cache.journalBytes += lineBytes;
+    cache.lastAppend = { seq, previousJournalBytes, lineBytes };
     return entry;
+  }
+
+  /**
+   * SQLite 明确提交失败且事务已回滚后，撤销刚追加的最后一条未 ack 条目。
+   * 只处理同进程内刚 append 的尾部；覆盖不了/已 ack 时显式失败，保留前滚语义。
+   */
+  rollbackAppend(sessionId: string, seq: number): void {
+    const cache = this.loadCache(sessionId);
+    if (cache.ackedSeq >= seq) {
+      throw new Error(`Cannot roll back acknowledged session journal entry ${sessionId}#${seq}`);
+    }
+    if (cache.lastSeq !== seq) {
+      throw new Error(
+        `Cannot roll back session journal entry ${sessionId}#${seq}: latest is ${cache.lastSeq}`,
+      );
+    }
+    const lastAppend = cache.lastAppend;
+    if (!lastAppend || lastAppend.seq !== seq) {
+      throw new Error(`Cannot roll back session journal entry ${sessionId}#${seq}: append metadata missing`);
+    }
+    if (this.inMemory) {
+      const memory = this.memorySessions.get(sessionId);
+      if (!memory || memory.entries.at(-1)?.seq !== seq) {
+        throw new Error(`Cannot roll back in-memory session journal entry ${sessionId}#${seq}`);
+      }
+      memory.entries.pop();
+    } else {
+      const paths = getSessionJournalPaths(this.rootDir, sessionId);
+      truncateSync(paths.journal, lastAppend.previousJournalBytes);
+      let handle: number | undefined;
+      try {
+        handle = openSync(paths.journal, "r+");
+        fsyncSync(handle);
+      } finally {
+        if (handle !== undefined) closeSync(handle);
+      }
+    }
+    const entries = cache.entries.filter((entry) => entry.seq !== seq);
+    let state = cache.snapshotState;
+    for (const entry of entries) state = applyJournalOps(state, entry.ops);
+    cache.entries = entries;
+    cache.state = state;
+    cache.lastSeq = seq - 1;
+    cache.journalBytes = lastAppend.previousJournalBytes;
+    cache.physicalEntryCount = Math.max(0, cache.physicalEntryCount - 1);
+    delete cache.lastAppend;
   }
 
   acknowledge(sessionId: string, seq: number): void {
     const cache = this.loadCache(sessionId);
     const next = Math.min(cache.lastSeq, Math.max(cache.ackedSeq, seq));
     if (next === cache.ackedSeq) return;
-    cache.ackedSeq = next;
     const meta: SessionJournalMeta = {
       version: SESSION_JOURNAL_FORMAT_VERSION,
       sessionId,
@@ -374,10 +438,13 @@ export class SessionJournal {
     };
     if (this.inMemory) {
       this.memorySessions.get(sessionId)!.meta = meta;
+      cache.ackedSeq = next;
       return;
     }
     const paths = getSessionJournalPaths(this.rootDir, sessionId);
+    // ack 是恢复游标：只有 meta 持久化成功后才更新内存，避免内存领先磁盘。
     this.writeMetaFile(meta, paths.meta);
+    cache.ackedSeq = next;
   }
 
   maybeCompact(sessionId: string): boolean {
@@ -637,6 +704,7 @@ export class SessionJournal {
   }
 
   private writeMetaFile(meta: SessionJournalMeta, path: string): void {
+    this.hooks.beforeMetaWrite?.(meta.sessionId, meta);
     atomicWriteFileSync(path, `${JSON.stringify(meta, null, 2)}\n`);
   }
 }

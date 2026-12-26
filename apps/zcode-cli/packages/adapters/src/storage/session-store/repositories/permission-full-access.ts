@@ -3,10 +3,16 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SessionStorePort } from "@zcode/contracts";
 import { saveSessionEntry } from "./session-entries.js";
 
+export interface PermissionFullAccessJournalHook {
+  /** 事务提交前在锁内调用：store 据此追加同事务的 session.touch。 */
+  onBeforeCommit(db: DatabaseSync, sessionID: SessionId): void;
+}
+
 /** SQLite adapter 的同步事务中不 await，取消检查和提交之间没有异步重入窗口。 */
 export async function commitPermissionFullAccess(
   db: DatabaseSync,
   input: Parameters<NonNullable<SessionStorePort["commitPermissionFullAccess"]>>[0],
+  journalHook?: PermissionFullAccessJournalHook,
 ): Promise<void> {
   input.signal?.throwIfAborted();
   const { mode } = executionStateSchema.parse(input.execution.data);
@@ -49,9 +55,16 @@ export async function commitPermissionFullAccess(
     }
     saveSessionEntry(db, input.execution);
     saveSessionEntry(db, input.receipt);
+    journalHook?.onBeforeCommit(db, input.sessionID);
     db.exec("commit");
   } catch (error) {
-    db.exec("rollback");
+    try {
+      if (db.isTransaction) db.exec("rollback");
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "Permission commit rollback failed", {
+        cause: error,
+      });
+    }
     throw error;
   }
 }

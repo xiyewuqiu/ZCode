@@ -316,6 +316,23 @@ export async function listSessions(
   return rows.map(decodeSessionRow);
 }
 
+export function legacySessionWorkspaceClaimTargets(
+  db: DatabaseSync,
+  input: ClaimLegacySessionWorkspaceInput,
+): SessionId[] {
+  const sessionIDs = [...new Set(input.sessionIDs)];
+  if (sessionIDs.length === 0) return [];
+  const rows = db
+    .prepare(
+      `select id from session
+       where workspace_id is null
+         and directory = ?
+         and id in (${sessionIDs.map(() => "?").join(", ")})`,
+    )
+    .all(input.directory, ...sessionIDs) as Array<{ id: SessionId }>;
+  return rows.map((row) => row.id);
+}
+
 export function claimLegacySessionWorkspace(
   db: DatabaseSync,
   input: ClaimLegacySessionWorkspaceInput,

@@ -304,7 +304,13 @@ export function promoteSessionInput(
     journalHook?.onBeforeCommit(db, touched);
     db.exec("commit");
   } catch (error) {
-    db.exec("rollback");
+    try {
+      if (db.isTransaction) db.exec("rollback");
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "Session input promote rollback failed", {
+        cause: error,
+      });
+    }
     throw error;
   }
 }

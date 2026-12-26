@@ -21,9 +21,15 @@ export async function readTodos(
   return rows.map(decodeTodoRow);
 }
 
+export interface UpdateTodosJournalHook {
+  /** 事务提交前在锁内调用：store 据此追加同事务的 session.touch。 */
+  onBeforeCommit(db: DatabaseSync, sessionID: SessionId): void;
+}
+
 export async function updateTodos(
   db: DatabaseSync,
   input: { sessionID: SessionId; todos: TodoItem[] },
+  journalHook?: UpdateTodosJournalHook,
 ): Promise<void> {
   const now = Date.now();
 
@@ -44,9 +50,16 @@ export async function updateTodos(
       }
     }
     touchSession(db, input.sessionID, now);
+    journalHook?.onBeforeCommit(db, input.sessionID);
     db.exec("commit");
   } catch (error) {
-    db.exec("rollback");
+    try {
+      if (db.isTransaction) db.exec("rollback");
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "Todo update rollback failed", {
+        cause: error,
+      });
+    }
     throw error;
   }
 }

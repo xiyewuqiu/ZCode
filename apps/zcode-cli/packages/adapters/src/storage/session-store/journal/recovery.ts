@@ -129,6 +129,25 @@ export function captureSessionPutOps(db: DatabaseSync, sessionId: string): Sessi
   return row ? [{ kind: "session.put", row }] : [];
 }
 
+/** 只记录 session 行被未迁移表副作用 touch 的时间；不替未迁移表生成整行事实。 */
+export function captureSessionTouchOps(db: DatabaseSync, sessionId: string): SessionJournalOp[] {
+  const touch = captureSessionTouchTime(db, sessionId);
+  return touch !== undefined ? [{ kind: "session.touch", timeUpdated: touch }] : [];
+}
+
+/** 捕获会话当前完整投影行（session + 有序 message + 有序 part），用于 fork 等批量创建一条原子条目。 */
+export function captureFullSessionJournalOps(
+  db: DatabaseSync,
+  sessionId: string,
+): SessionJournalOp[] {
+  const state = captureSessionJournalState(db, sessionId);
+  const ops: SessionJournalOp[] = [];
+  if (state.session) ops.push({ kind: "session.put", row: state.session });
+  for (const row of state.messages) ops.push({ kind: "message.put", row });
+  for (const row of state.parts) ops.push({ kind: "part.put", row });
+  return ops;
+}
+
 export function captureMessageWriteOps(
   db: DatabaseSync,
   sessionId: string,
@@ -371,7 +390,12 @@ export function recoverSessionJournal(
       }
       throw error;
     }
-    journal.acknowledge(sessionId, loaded.lastSeq);
+    // ack 只加速下次恢复，不产生事实；meta 写失败不能让已完成的 DB 前滚导致打开失败。
+    try {
+      journal.acknowledge(sessionId, loaded.lastSeq);
+    } catch {
+      /* 下次打开按旧 ack 幂等重放。 */
+    }
     journal.maybeCompact(sessionId);
     recoveredSessions += 1;
     replayedEntries += pending.length;

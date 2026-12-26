@@ -108,10 +108,12 @@ import * as sessionRepository from "./repositories/sessions.js";
 import * as todoRepository from "./repositories/todos.js";
 import * as usageRepository from "./repositories/usage.js";
 import {
+  captureFullSessionJournalOps,
   captureMessageWriteOps,
   capturePartWriteOps,
   captureSessionJournalState,
   captureSessionPutOps,
+  captureSessionTouchOps,
   captureTouchedJournalOps,
   createSessionJournal,
   recoverSessionJournal,
@@ -120,6 +122,11 @@ import {
   type SessionJournalEntry,
   type SessionJournalOp,
 } from "./journal/index.js";
+
+interface JournalWriteMarker {
+  sessionId: string;
+  entry: SessionJournalEntry;
+}
 
 function forkChildSessionId(entry: SessionEntryInfo): SessionId | null {
   if (!entry.data || typeof entry.data !== "object" || Array.isArray(entry.data)) return null;
@@ -426,43 +433,94 @@ export class SqliteSessionStore
     this.journal.initializeBaseline(sessionId, captureSessionJournalState(this.db, sessionId));
   }
 
-  private completeJournalWrite(sessionID: SessionId, seq: number): void {
-    const sessionId = String(sessionID);
-    this.journal.acknowledge(sessionId, seq);
-    this.journal.maybeCompact(sessionId);
+  private acknowledgeJournalWrite(sessionId: string, seq: number): void {
+    // ack 只是恢复游标：meta 写失败不能让已过 commit 点的写入向调用方报失败；
+    // cache 在持久化成功后才前进，下次写入或恢复会按旧 ack 幂等重放。
+    try {
+      this.journal.acknowledge(sessionId, seq);
+    } catch {
+      /* 保留旧 ack，交由下次写入/恢复重试。 */
+    }
+  }
+
+  /** 多会话事务（fork/legacy 认领）：先全部推进 ack，再逐会话压缩。 */
+  private completeJournalWrites(appends: readonly JournalWriteMarker[]): void {
+    for (const { sessionId, entry } of appends) {
+      this.acknowledgeJournalWrite(sessionId, entry.seq);
+    }
+    for (const { sessionId } of appends) this.journal.maybeCompact(sessionId);
+  }
+
+  /**
+   * 统一回滚：先回滚 SQLite 事务；只有 DB 确认未提交（回滚成功或已不在事务中）时才撤销
+   * 本次追加的 journal 条目。DB 回滚失败时保留条目走下次打开前滚，并汇总两类错误。
+   */
+  private abortJournaledTransaction(
+    error: unknown,
+    appends: readonly JournalWriteMarker[],
+  ): never {
+    let sqliteRollbackError: unknown;
+    try {
+      if (this.db.isTransaction) this.db.exec("rollback");
+    } catch (rollbackError) {
+      sqliteRollbackError = rollbackError;
+    }
+    const journalRollbackErrors: unknown[] = [];
+    if (!sqliteRollbackError) {
+      for (const { sessionId, entry } of [...appends].reverse()) {
+        try {
+          this.journal.rollbackAppend(sessionId, entry.seq);
+        } catch (rollbackError) {
+          journalRollbackErrors.push(rollbackError);
+        }
+      }
+    }
+    if (sqliteRollbackError || journalRollbackErrors.length > 0) {
+      throw new AggregateError(
+        [error, sqliteRollbackError, ...journalRollbackErrors].filter(
+          (candidate): candidate is unknown => candidate !== undefined,
+        ),
+        "Session journal write rollback failed",
+        { cause: error },
+      );
+    }
+    throw error;
   }
 
   /**
    * 唯一 journal 写入顺序：SQLite 写入（约束校验）→ 捕获物化行 → journal 追加（提交点）→ COMMIT → ack/压缩。
-   * 任一同步函数抛错都会回滚尚未提交的 SQLite 事务。
+   * 任一同步函数抛错都会回滚尚未提交的 SQLite 事务；DB 回滚成功时同时撤销本次 journal 追加。
    */
   private withJournaledWrite<T>(
     sessionID: SessionId,
     apply: () => T,
-    captureOps: () => SessionJournalOp[],
+    captureOps: (result: T) => SessionJournalOp[],
   ): T {
     const sessionId = String(sessionID);
     this.ensureJournalBaseline(sessionID);
     this.db.exec("begin immediate");
-    let result: T;
-    let journalEntry: SessionJournalEntry | undefined;
+    const appends: JournalWriteMarker[] = [];
+    let result!: T;
     try {
       result = apply();
-      const ops = captureOps();
-      if (ops.length > 0) journalEntry = this.journal.appendEntry(sessionId, ops);
+      const ops = captureOps(result);
+      if (ops.length > 0) appends.push({ sessionId, entry: this.journal.appendEntry(sessionId, ops) });
       this.db.exec("commit");
     } catch (error) {
-      try {
-        if (this.db.isTransaction) this.db.exec("rollback");
-      } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], "Session journal write rollback failed", {
-          cause: error,
-        });
-      }
-      throw error;
+      this.abortJournaledTransaction(error, appends);
     }
-    if (journalEntry) this.completeJournalWrite(sessionID, journalEntry.seq);
+    this.completeJournalWrites(appends);
     return result;
+  }
+
+  /** 只对已进入 journal 的会话补写 session 投影；旧库/未迁移会话继续走 SQLite 懒基线。 */
+  private withJournalIfPresent<T>(
+    sessionID: SessionId,
+    apply: () => T,
+    captureOps: (result: T) => SessionJournalOp[],
+  ): T {
+    if (!this.journal.hasSession(String(sessionID))) return apply();
+    return this.withJournaledWrite(sessionID, apply, captureOps);
   }
 
   async createSession(input: CreateSessionInput): Promise<SessionInfo> {
@@ -496,6 +554,11 @@ export class SqliteSessionStore
     // command key 是 (parentSessionId, sourceCommandId)；session_entry.id 是全库主键，
     // 必须把 parent 纳入 id，避免两个 session 恰好复用 commandId 时互相覆盖事实。
     const entryId = `v4_command_fact:child:${metadata.parentSessionId}:${metadata.sourceCommandId}`;
+    const childId = String(input.id);
+    const parentId = input.parentID;
+    const parentJournaled = this.journal.hasSession(String(parentId));
+    const appends: JournalWriteMarker[] = [];
+    let child!: SessionInfo;
     this.db.exec("begin immediate");
     try {
       const existing = sessionEntryRepository
@@ -509,15 +572,17 @@ export class SqliteSessionStore
         if (!childSessionId) {
           throw new Error(`Fork child command fact is corrupt: ${entryId}`);
         }
-        const child = sessionRepository.getSession(this.db, childSessionId);
-        if (!child) {
+        const existingChild = sessionRepository.getSession(this.db, childSessionId);
+        if (!existingChild) {
           throw new Error(`Fork child session is missing: ${childSessionId}`);
         }
         this.db.exec("commit");
-        return child;
+        return existingChild;
       }
 
-      const child = sessionRepository.createSession(this.db, input);
+      // 确认不是幂等重放后才为 child 建空基线；且在建基线/写 DB 前记录是否给 parent 追加 touch。
+      this.ensureJournalBaseline(input.id);
+      child = sessionRepository.createSession(this.db, input);
       const now = Date.now();
       sessionEntryRepository.saveSessionEntry(this.db, {
         id: entryId,
@@ -535,16 +600,35 @@ export class SqliteSessionStore
           metadata,
         },
       });
+      // 顺序：parent 的 command fact touch 先入日志，child 创建条目作为 fork 生效标记最后入日志。
+      if (parentJournaled) {
+        const parentOps = captureSessionTouchOps(this.db, String(parentId));
+        if (parentOps.length > 0) {
+          appends.push({
+            sessionId: String(parentId),
+            entry: this.journal.appendEntry(String(parentId), parentOps),
+          });
+        }
+      }
+      const childOps = captureSessionPutOps(this.db, childId);
+      if (childOps.length > 0) {
+        appends.push({
+          sessionId: childId,
+          entry: this.journal.appendEntry(childId, childOps),
+        });
+      }
       this.db.exec("commit");
-      return child;
     } catch (error) {
-      this.db.exec("rollback");
-      throw error;
+      this.abortJournaledTransaction(error, appends);
     }
+    this.completeJournalWrites(appends);
+    return child;
   }
 
   async commitForkFromSource(input: ForkFromSourceInput): Promise<SessionInfo> {
     this.throwBeforeWrite();
+    const appends: JournalWriteMarker[] = [];
+    let child!: SessionInfo;
     this.db.exec("begin immediate");
     try {
       const session = sessionRepository.getSession(this.db, input.sessionID);
@@ -556,31 +640,37 @@ export class SqliteSessionStore
         throw new Error("Fork source builder must be synchronous");
       }
       if (bundle.child.parentID !== input.sessionID) throw new Error("Fork source parent mismatch");
-      const child = this.writeForkBundle(bundle, source);
+      child = this.writeForkBundle(bundle, appends, source);
       this.db.exec("commit");
-      return child;
     } catch (error) {
-      this.db.exec("rollback");
-      throw error;
+      this.abortJournaledTransaction(error, appends);
     }
+    this.completeJournalWrites(appends);
+    return child;
   }
 
   async commitForkBundle(bundle: ForkCommitBundle): Promise<SessionInfo> {
     // DatabaseSync 事务属于整个连接：BEGIN 到提交/回滚之间不能 await，
     // 否则其他会话的成功写入会被 fork 回滚误删，重启后无法再打开。
     this.throwBeforeWrite();
+    const appends: JournalWriteMarker[] = [];
+    let child!: SessionInfo;
     this.db.exec("begin immediate");
     try {
-      const child = this.writeForkBundle(bundle);
+      child = this.writeForkBundle(bundle, appends);
       this.db.exec("commit");
-      return child;
     } catch (error) {
-      this.db.exec("rollback");
-      throw error;
+      this.abortJournaledTransaction(error, appends);
     }
+    this.completeJournalWrites(appends);
+    return child;
   }
 
-  private writeForkBundle(bundle: ForkCommitBundle, source?: MessageWithParts[]): SessionInfo {
+  private writeForkBundle(
+    bundle: ForkCommitBundle,
+    journalAppends: JournalWriteMarker[],
+    source?: MessageWithParts[],
+  ): SessionInfo {
     const { child, commandFact, initialInput } = bundle;
     if (
       !child.parentID ||
@@ -607,6 +697,11 @@ export class SqliteSessionStore
     }
 
     assertForkBundleChildLocal(bundle);
+    const childId = String(child.id);
+    const parentId = String(child.parentID);
+    const parentJournaled = this.journal.hasSession(parentId);
+    // 确认不是幂等重放后，在写 DB 前为 child 建空基线；parent 若已在 journal 中，随后只补 touch。
+    this.ensureJournalBaseline(child.id);
     const persistedChild = sessionRepository.createSession(this.db, child);
     this.maybeThrowForkCommitFault("afterChild");
     if (source) {
@@ -660,6 +755,24 @@ export class SqliteSessionStore
     });
     this.maybeThrowForkCommitFault("afterCommandFact");
     this.maybeThrowForkCommitFault("beforeCommit");
+
+    // 顺序：parent 的 command fact touch 先入日志，child 全量状态作为 fork 生效标记最后入日志。
+    if (parentJournaled) {
+      const parentOps = captureSessionTouchOps(this.db, parentId);
+      if (parentOps.length > 0) {
+        journalAppends.push({
+          sessionId: parentId,
+          entry: this.journal.appendEntry(parentId, parentOps),
+        });
+      }
+    }
+    const childOps = captureFullSessionJournalOps(this.db, childId);
+    if (childOps.length > 0) {
+      journalAppends.push({
+        sessionId: childId,
+        entry: this.journal.appendEntry(childId, childOps),
+      });
+    }
     return persistedChild;
   }
 
@@ -721,130 +834,115 @@ export class SqliteSessionStore
     ) {
       throw new Error("Shared context import bundle identity is invalid");
     }
-    this.ensureJournalBaseline(session.id);
-    this.db.exec("begin immediate");
-    let journalEntry: SessionJournalEntry | undefined;
-    try {
-      const existing = sessionRepository.getSession(this.db, session.id);
-      if (existing) {
-        const entry = sessionEntryRepository
-          .sessionEntries(this.db, { sessionID: session.id, type: provenance.type })
-          .find((candidate) => candidate.id === provenance.id);
-        if (!entry) throw new Error("Shared context import session is incomplete");
-        this.db.exec("commit");
-        return existing;
-      }
-      const persisted = sessionRepository.createSession(this.db, session);
-      messageRepository.saveMessage(this.db, contextMessage.info);
-      for (const part of contextMessage.parts) {
-        messageRepository.savePart(this.db, part);
-      }
-      sessionEntryRepository.saveSessionEntry(this.db, provenance);
-      const sessionId = String(session.id);
-      const touched: JournalTouchedRow[] = [
-        { kind: "message", messageID: String(contextMessage.info.id) },
-        ...contextMessage.parts.map(
-          (part): JournalTouchedRow => ({
-            kind: "part",
-            messageID: String(part.messageID),
-            partID: String(part.id),
-          }),
-        ),
-      ];
-      const ops: SessionJournalOp[] = [...captureSessionPutOps(this.db, sessionId), ...captureTouchedJournalOps(this.db, sessionId, touched)];
-      if (ops.length > 0) journalEntry = this.journal.appendEntry(sessionId, ops);
-      this.db.exec("commit");
-      if (journalEntry) this.completeJournalWrite(session.id, journalEntry.seq);
-      return persisted;
-    } catch (error) {
-      try {
-        if (this.db.isTransaction) this.db.exec("rollback");
-      } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], "Shared context import rollback failed", {
-          cause: error,
-        });
-      }
-      throw error;
-    }
+    const outcome = this.withJournaledWrite(
+      session.id,
+      () => {
+        const existing = sessionRepository.getSession(this.db, session.id);
+        if (existing) {
+          const entry = sessionEntryRepository
+            .sessionEntries(this.db, { sessionID: session.id, type: provenance.type })
+            .find((candidate) => candidate.id === provenance.id);
+          if (!entry) throw new Error("Shared context import session is incomplete");
+          return { persisted: existing, created: false };
+        }
+        const persisted = sessionRepository.createSession(this.db, session);
+        messageRepository.saveMessage(this.db, contextMessage.info);
+        for (const part of contextMessage.parts) {
+          messageRepository.savePart(this.db, part);
+        }
+        sessionEntryRepository.saveSessionEntry(this.db, provenance);
+        return { persisted, created: true };
+      },
+      (result) => {
+        if (!result.created) return [];
+        const sessionId = String(session.id);
+        const touched: JournalTouchedRow[] = [
+          { kind: "message", messageID: String(contextMessage.info.id) },
+          ...contextMessage.parts.map(
+            (part): JournalTouchedRow => ({
+              kind: "part",
+              messageID: String(part.messageID),
+              partID: String(part.id),
+            }),
+          ),
+        ];
+        return [
+          ...captureSessionPutOps(this.db, sessionId),
+          ...captureTouchedJournalOps(this.db, sessionId, touched),
+        ];
+      },
+    );
+    return outcome.persisted;
   }
 
   async transitionSharedContextImport(input: SharedContextImportTransition): Promise<boolean> {
     this.throwBeforeWrite();
     const sessionId = String(input.sessionID);
-    this.ensureJournalBaseline(input.sessionID);
-    this.db.exec("begin immediate");
-    let journalEntry: SessionJournalEntry | undefined;
-    try {
-      const entry = sessionEntryRepository
-        .sessionEntries(this.db, { sessionID: input.sessionID, type: "v4/shared_context_import" })
-        .find((candidate) => {
-          const data = candidate.data;
-          return Boolean(
-            data &&
-            typeof data === "object" &&
-            !Array.isArray(data) &&
-            (data as Record<string, unknown>).contextId === input.contextId,
-          );
-        });
-      if (!entry) {
-        this.db.exec("rollback");
-        return false;
-      }
-      const data = entry.data as Record<string, unknown>;
-      const expected = Array.isArray(input.expectedStatus)
-        ? input.expectedStatus
-        : [input.expectedStatus];
-      if (!expected.includes(data.status as SharedContextImportTransition["status"])) {
-        this.db.exec("rollback");
-        return false;
-      }
-      sessionEntryRepository.saveSessionEntry(this.db, {
-        ...entry,
-        time: { ...entry.time, updated: Date.now() },
-        data: {
-          ...data,
-          status: input.status,
-          ...(input.sourceId ? { sourceId: input.sourceId } : {}),
-        },
-      });
-      const contextMessage = messageRepository
-        .messages(this.db, { sessionID: input.sessionID })
-        .find((message) => {
-          const metadata = message.info.metadata;
-          return Boolean(
-            metadata &&
-            typeof metadata === "object" &&
-            (metadata as Record<string, unknown>).contextId === input.contextId,
-          );
-        });
-      if (contextMessage) {
-        messageRepository.saveMessage(this.db, {
-          ...contextMessage.info,
-          metadata: {
-            ...(contextMessage.info.metadata ?? {}),
-            sharedContextStatus: input.status,
+    const outcome = this.withJournaledWrite(
+      input.sessionID,
+      () => {
+        const entry = sessionEntryRepository
+          .sessionEntries(this.db, { sessionID: input.sessionID, type: "v4/shared_context_import" })
+          .find((candidate) => {
+            const data = candidate.data;
+            return Boolean(
+              data &&
+              typeof data === "object" &&
+              !Array.isArray(data) &&
+              (data as Record<string, unknown>).contextId === input.contextId,
+            );
+          });
+        if (!entry) return { applied: false, messageID: undefined as string | undefined };
+        const data = entry.data as Record<string, unknown>;
+        const expected = Array.isArray(input.expectedStatus)
+          ? input.expectedStatus
+          : [input.expectedStatus];
+        if (!expected.includes(data.status as SharedContextImportTransition["status"])) {
+          return { applied: false, messageID: undefined as string | undefined };
+        }
+        sessionEntryRepository.saveSessionEntry(this.db, {
+          ...entry,
+          time: { ...entry.time, updated: Date.now() },
+          data: {
+            ...data,
+            status: input.status,
+            ...(input.sourceId ? { sourceId: input.sourceId } : {}),
           },
         });
-        const ops = captureMessageWriteOps(
-          this.db,
-          sessionId,
-          String(contextMessage.info.id),
-        );
-        if (ops.length > 0) journalEntry = this.journal.appendEntry(sessionId, ops);
-      }
-      this.db.exec("commit");
-      if (journalEntry) this.completeJournalWrite(input.sessionID, journalEntry.seq);
-      return true;
-    } catch (error) {
-      try {
-        if (this.db.isTransaction) this.db.exec("rollback");
-      } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], "Shared context transition rollback failed", {
-          cause: error,
-        });
-      }
-      throw error;
-    }
+        const contextMessage = messageRepository
+          .messages(this.db, { sessionID: input.sessionID })
+          .find((message) => {
+            const metadata = message.info.metadata;
+            return Boolean(
+              metadata &&
+              typeof metadata === "object" &&
+              (metadata as Record<string, unknown>).contextId === input.contextId,
+            );
+          });
+        if (contextMessage) {
+          messageRepository.saveMessage(this.db, {
+            ...contextMessage.info,
+            metadata: {
+              ...(contextMessage.info.metadata ?? {}),
+              sharedContextStatus: input.status,
+            },
+          });
+        }
+        return {
+          applied: true,
+          messageID: contextMessage ? String(contextMessage.info.id) : undefined,
+        };
+      },
+      (result) => {
+        if (!result.applied) return [];
+        if (result.messageID) {
+          return captureMessageWriteOps(this.db, sessionId, result.messageID);
+        }
+        // session_entry 更新仍会 touch session 行；没有 context message 时也要同步 session.touch。
+        return captureSessionTouchOps(this.db, sessionId);
+      },
+    );
+    return outcome.applied;
   }
 
   async updateSession(input: UpdateSessionInput): Promise<SessionInfo> {
@@ -897,19 +995,50 @@ export class SqliteSessionStore
 
   async claimLegacySessionWorkspace(input: ClaimLegacySessionWorkspaceInput): Promise<number> {
     this.throwBeforeWrite();
-    return sessionRepository.claimLegacySessionWorkspace(this.db, input);
+    const appends: JournalWriteMarker[] = [];
+    let changed = 0;
+    this.db.exec("begin immediate");
+    try {
+      // 认领条件是 workspace_id is null：必须在 UPDATE 前确定受影响集合，且只为已入 journal 的会话补日志。
+      const targets = sessionRepository
+        .legacySessionWorkspaceClaimTargets(this.db, input)
+        .filter((id) => this.journal.hasSession(String(id)));
+      changed = sessionRepository.claimLegacySessionWorkspace(this.db, input);
+      for (const sessionId of targets) {
+        const ops = captureSessionPutOps(this.db, String(sessionId));
+        if (ops.length > 0) {
+          appends.push({
+            sessionId: String(sessionId),
+            entry: this.journal.appendEntry(String(sessionId), ops),
+          });
+        }
+      }
+      this.db.exec("commit");
+    } catch (error) {
+      this.abortJournaledTransaction(error, appends);
+    }
+    this.completeJournalWrites(appends);
+    return changed;
   }
 
   async repairLegacyRemoteSessionWorkspace(
     input: RepairLegacyRemoteSessionWorkspaceInput,
   ): Promise<boolean> {
     this.throwBeforeWrite();
-    return sessionRepository.repairLegacyRemoteSessionWorkspace(this.db, input);
+    return this.withJournalIfPresent(
+      input.sessionID,
+      () => sessionRepository.repairLegacyRemoteSessionWorkspace(this.db, input),
+      (changed) => (changed ? captureSessionPutOps(this.db, String(input.sessionID)) : []),
+    );
   }
 
   async repairRemoteSessionPaths(input: RepairRemoteSessionPathsInput): Promise<boolean> {
     this.throwBeforeWrite();
-    return sessionRepository.repairRemoteSessionPaths(this.db, input);
+    return this.withJournalIfPresent(
+      input.sessionID,
+      () => sessionRepository.repairRemoteSessionPaths(this.db, input),
+      (changed) => (changed ? captureSessionPutOps(this.db, String(input.sessionID)) : []),
+    );
   }
 
   async saveMessage(
@@ -983,7 +1112,14 @@ export class SqliteSessionStore
 
   async saveSessionEntry(input: SessionEntryInfo): Promise<void> {
     this.throwBeforeWrite();
-    return sessionEntryRepository.saveSessionEntry(this.db, input);
+    return this.withJournalIfPresent(
+      input.sessionID,
+      () => sessionEntryRepository.saveSessionEntry(this.db, input),
+      () =>
+        input.touchSession === false
+          ? []
+          : captureSessionTouchOps(this.db, String(input.sessionID)),
+    );
   }
 
   async sessionEntries(input: {
@@ -1010,7 +1146,28 @@ export class SqliteSessionStore
     input: Parameters<NonNullable<SessionStorePort["commitPermissionFullAccess"]>>[0],
   ): Promise<void> {
     this.throwBeforeWrite();
-    return permissionFullAccessRepository.commitPermissionFullAccess(this.db, input);
+    if (!this.journal.hasSession(String(input.sessionID))) {
+      return permissionFullAccessRepository.commitPermissionFullAccess(this.db, input);
+    }
+    this.ensureJournalBaseline(input.sessionID);
+    const appends: JournalWriteMarker[] = [];
+    try {
+      await permissionFullAccessRepository.commitPermissionFullAccess(this.db, input, {
+        onBeforeCommit: (db, sessionID) => {
+          const sessionId = String(sessionID);
+          const ops = captureSessionTouchOps(db, sessionId);
+          if (ops.length > 0) {
+            appends.push({
+              sessionId,
+              entry: this.journal.appendEntry(sessionId, ops),
+            });
+          }
+        },
+      });
+    } catch (error) {
+      this.abortJournaledTransaction(error, appends);
+    }
+    this.completeJournalWrites(appends);
   }
 
   async updateSessionInputs(
@@ -1029,14 +1186,23 @@ export class SqliteSessionStore
     this.throwBeforeWrite();
     const sessionId = String(input.sessionID);
     this.ensureJournalBaseline(input.sessionID);
-    let journalEntry: SessionJournalEntry | undefined;
-    sessionInputRepository.promoteSessionInput(this.db, input, {
-      onBeforeCommit: (db, touched) => {
-        const ops = captureTouchedJournalOps(db, sessionId, touched);
-        if (ops.length > 0) journalEntry = this.journal.appendEntry(sessionId, ops);
-      },
-    });
-    if (journalEntry) this.completeJournalWrite(input.sessionID, journalEntry.seq);
+    const appends: JournalWriteMarker[] = [];
+    try {
+      sessionInputRepository.promoteSessionInput(this.db, input, {
+        onBeforeCommit: (db, touched) => {
+          const ops = captureTouchedJournalOps(db, sessionId, touched);
+          if (ops.length > 0) {
+            appends.push({
+              sessionId,
+              entry: this.journal.appendEntry(sessionId, ops),
+            });
+          }
+        },
+      });
+    } catch (error) {
+      this.abortJournaledTransaction(error, appends);
+    }
+    this.completeJournalWrites(appends);
   }
 
   async markSessionInputPromoted(input: {
@@ -1075,7 +1241,28 @@ export class SqliteSessionStore
 
   async updateTodos(input: { sessionID: SessionId; todos: TodoItem[] }): Promise<void> {
     this.throwBeforeWrite();
-    return todoRepository.updateTodos(this.db, input);
+    if (!this.journal.hasSession(String(input.sessionID))) {
+      return todoRepository.updateTodos(this.db, input);
+    }
+    this.ensureJournalBaseline(input.sessionID);
+    const appends: JournalWriteMarker[] = [];
+    try {
+      await todoRepository.updateTodos(this.db, input, {
+        onBeforeCommit: (db, sessionID) => {
+          const sessionId = String(sessionID);
+          const ops = captureSessionTouchOps(db, sessionId);
+          if (ops.length > 0) {
+            appends.push({
+              sessionId,
+              entry: this.journal.appendEntry(sessionId, ops),
+            });
+          }
+        },
+      });
+    } catch (error) {
+      this.abortJournaledTransaction(error, appends);
+    }
+    this.completeJournalWrites(appends);
   }
 
   async readTarget(input: { sessionID: SessionId }): Promise<SessionGoal | null> {

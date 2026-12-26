@@ -434,6 +434,193 @@ describe("external API shared dispatcher and service handlers", () => {
     );
   });
 
+  it("maps session lifecycle writes to v4 commands and keeps close/fork unexposed", async () => {
+    const sendConversationCommandV4 = vi.fn(
+      async (params: { envelope: { commandId: string; type: string; payload: unknown } }) => {
+        if (params.envelope.type === "createSession") {
+          return {
+            commandId: params.envelope.commandId,
+            status: "accepted",
+            revisionAtDecision: 3,
+            result: {
+              type: "createSession",
+              sessionId: "sess_new",
+              input: { delivery: "startNow", inputId: params.envelope.commandId },
+            },
+          };
+        }
+        return {
+          commandId: params.envelope.commandId,
+          status: "accepted",
+          revisionAtDecision: 8,
+        };
+      },
+    );
+    const handlers = createExternalApiServiceHandlers({
+      service: {
+        listSessions: vi.fn(),
+        readSession: vi.fn(),
+        readSessionEvents: vi.fn(),
+        sendConversationCommandV4,
+      } as unknown as ExternalApiServicePort,
+      allowedWorkspaces: [WORKSPACE],
+      serverVersion: "9.9.9",
+      now: () => 555,
+      createCommandId: () => "cmd-fixed",
+    });
+
+    // 未声明 sessions.write 的旧客户端不启用新能力。
+    const legacy = establishExternalApiConnection(
+      helloMessage({ capabilities: ["sessions.read"] }),
+      { serverVersion: "9.9.9", connectionId: "conn_legacy" },
+    );
+    expect(legacy.ok).toBe(true);
+    if (!legacy.ok) return;
+    const blockedCreate = await dispatchExternalApiRequest(
+      legacy.connection,
+      {
+        type: "external-request",
+        id: 1,
+        method: EXTERNAL_API_METHODS.sessionsCreate,
+        params: { workspace: { workspacePath: WORKSPACE } },
+      },
+      handlers,
+    );
+    expect(errorFrom(blockedCreate)).toMatchObject({
+      code: EXTERNAL_API_ERROR_CODES.capabilityUnavailable,
+      details: { requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsWrite },
+    });
+
+    const established = establishExternalApiConnection(
+      helloMessage({ capabilities: ["sessions.write"] }),
+      { serverVersion: "9.9.9", connectionId: "conn_lifecycle" },
+    );
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+    const connection = established.connection;
+
+    const created = await dispatchExternalApiRequest(
+      connection,
+      {
+        type: "external-request",
+        id: 2,
+        method: EXTERNAL_API_METHODS.sessionsCreate,
+        params: {
+          workspace: { workspacePath: WORKSPACE, workspaceIdentity: "remote:ssh:box" },
+          sessionId: "sess_hint",
+          firstInput: { text: "hello" },
+          commandId: "cmd-create",
+        },
+      },
+      handlers,
+    );
+    expect(created).toMatchObject({
+      type: "external-response",
+      result: {
+        sessionId: "sess_new",
+        inputId: "cmd-create",
+        status: "accepted",
+      },
+    });
+    expect(sendConversationCommandV4).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        workspacePath: WORKSPACE,
+        envelope: expect.objectContaining({
+          commandId: "cmd-create",
+          clientId: "external:client-a",
+          sessionId: null,
+          type: "createSession",
+          payload: {
+            workspaceId: "remote:ssh:box",
+            sessionId: "sess_hint",
+            firstInput: { text: "hello" },
+          },
+          issuedAt: 555,
+        }),
+      }),
+    );
+
+    const stopped = await dispatchExternalApiRequest(
+      connection,
+      {
+        type: "external-request",
+        id: 3,
+        method: EXTERNAL_API_METHODS.sessionsStop,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          expectedForegroundExecutionId: "exec_1",
+        },
+      },
+      handlers,
+    );
+    expect(stopped).toMatchObject({
+      type: "external-response",
+      result: { sessionId: "sess_1", status: "accepted" },
+    });
+    expect(sendConversationCommandV4).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        envelope: expect.objectContaining({
+          commandId: "cmd-fixed",
+          clientId: "external:client-a",
+          sessionId: "sess_1",
+          type: "stop",
+          payload: { expectedForegroundExecutionId: "exec_1" },
+          issuedAt: 555,
+        }),
+      }),
+    );
+
+    const compacted = await dispatchExternalApiRequest(
+      connection,
+      {
+        type: "external-request",
+        id: 4,
+        method: EXTERNAL_API_METHODS.sessionsCompact,
+        params: { workspace: { workspacePath: WORKSPACE }, sessionId: "sess_1" },
+      },
+      handlers,
+    );
+    expect(compacted).toMatchObject({
+      type: "external-response",
+      result: { sessionId: "sess_1", status: "accepted" },
+    });
+    expect(sendConversationCommandV4).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        envelope: expect.objectContaining({
+          commandId: "cmd-fixed",
+          clientId: "external:client-a",
+          sessionId: "sess_1",
+          type: "compact",
+          payload: {},
+        }),
+      }),
+    );
+
+    // 参数严格校验：多余字段拒绝，不静默剥落后执行部分语义。
+    const invalidCreate = await dispatchExternalApiRequest(
+      connection,
+      {
+        type: "external-request",
+        id: 5,
+        method: EXTERNAL_API_METHODS.sessionsCreate,
+        params: { workspace: { workspacePath: WORKSPACE }, config: { mode: "yolo" } },
+      },
+      handlers,
+    );
+    expect(errorFrom(invalidCreate).code).toBe(EXTERNAL_API_ERROR_CODES.invalidRequest);
+
+    // 无法安全映射的命令明确不做：未知方法返回 method_not_found。
+    for (const method of ["sessions/close", "sessions/fork"]) {
+      const missing = await dispatchExternalApiRequest(
+        connection,
+        { type: "external-request", id: method, method },
+        handlers,
+      );
+      expect(errorFrom(missing).code).toBe(EXTERNAL_API_ERROR_CODES.methodNotFound);
+    }
+  });
+
   it("rejects forbidden workspaces, invalid params, unknown methods, and maps handler failures", async () => {
     const { handlers } = createHandlers();
     const established = establishExternalApiConnection(helloMessage(), {

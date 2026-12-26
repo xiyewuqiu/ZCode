@@ -17,10 +17,16 @@ import {
   externalApiInputSendResultSchema,
   externalApiServerInfoParamsSchema,
   externalApiServerInfoResultSchema,
+  externalApiSessionsCompactParamsSchema,
+  externalApiSessionsCompactResultSchema,
+  externalApiSessionsCreateParamsSchema,
+  externalApiSessionsCreateResultSchema,
   externalApiSessionsListParamsSchema,
   externalApiSessionsListResultSchema,
   externalApiSessionsReadParamsSchema,
   externalApiSessionsReadResultSchema,
+  externalApiSessionsStopParamsSchema,
+  externalApiSessionsStopResultSchema,
   type ExternalApiApprovalsRespondParams,
   type ExternalApiApprovalsRespondResult,
   type ExternalApiEvent,
@@ -35,10 +41,16 @@ import {
   type ExternalApiPendingApproval,
   type ExternalApiServerInfoResult,
   type ExternalApiSessionSummary,
+  type ExternalApiSessionsCompactParams,
+  type ExternalApiSessionsCompactResult,
+  type ExternalApiSessionsCreateParams,
+  type ExternalApiSessionsCreateResult,
   type ExternalApiSessionsListParams,
   type ExternalApiSessionsListResult,
   type ExternalApiSessionsReadParams,
   type ExternalApiSessionsReadResult,
+  type ExternalApiSessionsStopParams,
+  type ExternalApiSessionsStopResult,
   type ExternalApiWorkspaceTarget,
   type ZCodePendingPermission,
   type ZCodeSessionEvent,
@@ -251,6 +263,103 @@ export function createExternalApiServiceHandlers(
           ...(params.messageLimit !== undefined ? { messageLimit: params.messageLimit } : {}),
         });
         return mapSnapshotToReadResult(snapshot);
+      },
+    },
+
+    [EXTERNAL_API_METHODS.sessionsCreate]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsWrite,
+      paramsSchema: externalApiSessionsCreateParamsSchema,
+      resultSchema: externalApiSessionsCreateResultSchema,
+      async handle(rawParams, context): Promise<ExternalApiSessionsCreateResult> {
+        const params = rawParams as ExternalApiSessionsCreateParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const commandId = params.commandId ?? createCommandId();
+        const envelope: CommandEnvelope = {
+          commandId,
+          clientId: externalClientId(context),
+          // createSession 信封固定 sessionId=null；目标会话 id 在 payload 内由 CLI/Host 分配或校验。
+          sessionId: null,
+          type: "createSession",
+          payload: {
+            // v4 createSession 的 workspaceId 复用 Workspace Identity 规则：identity 优先，本地路径 fallback。
+            workspaceId:
+              params.workspace.workspaceIdentity?.trim() || params.workspace.workspacePath,
+            ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+            ...(params.firstInput !== undefined
+              ? { firstInput: { text: params.firstInput.text } }
+              : {}),
+          },
+          issuedAt: now(),
+        };
+        const ack = await service.sendConversationCommandV4({
+          ...toServiceWorkspaceTarget(params.workspace),
+          envelope,
+        });
+        const created = ack.result?.type === "createSession" ? ack.result : undefined;
+        return {
+          ...(created?.sessionId !== undefined ? { sessionId: created.sessionId } : {}),
+          ...(created?.input?.inputId !== undefined ? { inputId: created.input.inputId } : {}),
+          ...mapAckExtra(ack),
+        };
+      },
+    },
+
+    [EXTERNAL_API_METHODS.sessionsStop]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsWrite,
+      paramsSchema: externalApiSessionsStopParamsSchema,
+      resultSchema: externalApiSessionsStopResultSchema,
+      async handle(rawParams, context): Promise<ExternalApiSessionsStopResult> {
+        const params = rawParams as ExternalApiSessionsStopParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const commandId = params.commandId ?? createCommandId();
+        const envelope: CommandEnvelope = {
+          commandId,
+          clientId: externalClientId(context),
+          sessionId: params.sessionId,
+          type: "stop",
+          payload: {
+            ...(params.expectedForegroundExecutionId !== undefined
+              ? { expectedForegroundExecutionId: params.expectedForegroundExecutionId }
+              : {}),
+          },
+          issuedAt: now(),
+        };
+        const ack = await service.sendConversationCommandV4({
+          ...toServiceWorkspaceTarget(params.workspace),
+          envelope,
+        });
+        return {
+          sessionId: params.sessionId,
+          ...mapAckExtra(ack),
+        };
+      },
+    },
+
+    [EXTERNAL_API_METHODS.sessionsCompact]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsWrite,
+      paramsSchema: externalApiSessionsCompactParamsSchema,
+      resultSchema: externalApiSessionsCompactResultSchema,
+      async handle(rawParams, context): Promise<ExternalApiSessionsCompactResult> {
+        const params = rawParams as ExternalApiSessionsCompactParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const commandId = params.commandId ?? createCommandId();
+        const envelope: CommandEnvelope = {
+          commandId,
+          clientId: externalClientId(context),
+          sessionId: params.sessionId,
+          type: "compact",
+          // 不暴露模型/配置面：省略 modelSelection，由 CLI 在接收边界固定当前 Session Selection。
+          payload: {},
+          issuedAt: now(),
+        };
+        const ack = await service.sendConversationCommandV4({
+          ...toServiceWorkspaceTarget(params.workspace),
+          envelope,
+        });
+        return {
+          sessionId: params.sessionId,
+          ...mapAckExtra(ack),
+        };
       },
     },
 

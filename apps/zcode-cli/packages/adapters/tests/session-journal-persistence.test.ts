@@ -1,4 +1,4 @@
-import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -8,8 +8,10 @@ import {
   createPartId,
   createProjectId,
   createSessionId,
+  type ForkCommitBundle,
   type MessageId,
   type SessionId,
+  type WorkspaceId,
 } from "@zcode/contracts";
 import { SqliteSessionStore } from "../src/storage/session-store/sqlite-session-store.js";
 import { prepareSessionDatabase } from "../src/storage/session-store/schema/index.js";
@@ -458,5 +460,439 @@ describe("session journal persistence", () => {
     } finally {
       reopened.close();
     }
+  });
+
+  it("journals fork child state and replays it into every public query after a crash before commit", async () => {
+    const root = await createTempRoot("journal-fork-recovery");
+    const dbPath = join(root, "db.sqlite");
+    const rootDir = join(root, "session-journal");
+    const parentId = createSessionId("fork-journal-parent");
+    const childId = createSessionId("fork-journal-child");
+    const childItem = messageInput(childId, "fork-child-message", 2_000, "fork body");
+    const bundle: ForkCommitBundle = {
+      child: {
+        id: childId,
+        parentID: parentId,
+        projectID: createProjectId("fork-journal-project"),
+        slug: "fork-journal-child",
+        directory: root,
+        title: "fork child",
+        version: "0.1.0",
+      },
+      messages: [{ info: childItem.info, parts: [childItem.part] }],
+      entries: [],
+      commandFact: {
+        parentSessionId: String(parentId),
+        sourceCommandId: "fork-journal-command",
+        ack: {
+          commandId: "fork-journal-command",
+          status: "accepted",
+          revisionAtDecision: 1,
+          result: { type: "forkAssistant", sessionId: childId },
+        },
+        metadata: {},
+      },
+    };
+
+    {
+      const store = await SqliteSessionStore.open({ dbPath });
+      try {
+        const parentId2 = await createSession(store, root, "fork-journal-parent");
+        expect(parentId2).toBe(parentId);
+        const parentItem = messageInput(parentId, "fork-parent-message", 1_000);
+        await store.saveMessage(parentItem.info);
+        await store.savePart(parentItem.part);
+        await store.commitForkBundle!(bundle);
+      } finally {
+        store.close();
+      }
+    }
+
+    const childJournal = createSessionJournal({ rootDir }).loadSessionState(childId);
+    expect(childJournal?.state.session?.id).toBe(childId);
+    expect(childJournal?.state.messages.map((row) => row.id)).toEqual([childItem.info.id]);
+    expect(childJournal?.state.parts.map((row) => row.id)).toEqual([childItem.part.id]);
+    const parentJournal = createSessionJournal({ rootDir }).loadSessionState(parentId);
+    const rawBefore = new DatabaseSync(dbPath, { readOnly: true });
+    const parentTimeBefore = (
+      rawBefore.prepare("select time_updated from session where id = ?").get(parentId) as {
+        time_updated: number;
+      }
+    ).time_updated;
+    rawBefore.close();
+    expect(parentJournal?.state.session?.time_updated).toBe(parentTimeBefore);
+
+    // 模拟「journal 已提交、SQLite 事务未提交/ack 未推进」：删掉 child 的 SQLite 投影并回退 ack。
+    const raw = new DatabaseSync(dbPath);
+    raw.exec("pragma foreign_keys = on");
+    raw.prepare("delete from session where id = ?").run(childId);
+    raw.close();
+    const childPaths = getSessionJournalPaths(rootDir, childId);
+    const meta = JSON.parse(await readFile(childPaths.meta, "utf8")) as {
+      version: number;
+      sessionId: string;
+      ackedSeq: number;
+      snapshotSeq: number;
+    };
+    expect(meta.ackedSeq).toBeGreaterThan(0);
+    await writeFile(
+      childPaths.meta,
+      `${JSON.stringify({ ...meta, ackedSeq: 0, snapshotSeq: 0 }, null, 2)}\n`,
+      "utf8",
+    );
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      const reopened = await SqliteSessionStore.open({ dbPath });
+      try {
+        expect((await reopened.getSession(childId))?.parentID).toBe(parentId);
+        expect((await reopened.listSessions({ directory: root })).map((row) => row.id)).toEqual(
+          expect.arrayContaining([parentId, childId]),
+        );
+        const messages = await reopened.messages({ sessionID: childId });
+        expect(messages.map((message) => message.info.id)).toEqual([childItem.info.id]);
+        expect(messages[0]?.parts.map((part) => part.id)).toEqual([childItem.part.id]);
+        expect(messages[0]?.parts[0]).toMatchObject({ type: "text", text: "fork body" });
+        const single = await reopened.messageWithParts({
+          sessionID: childId,
+          messageID: childItem.info.id,
+        });
+        expect(single?.info.id).toBe(childItem.info.id);
+        expect(single?.parts[0]).toMatchObject({ type: "text", text: "fork body" });
+      } finally {
+        reopened.close();
+      }
+    }
+    const recoveredJournal = createSessionJournal({ rootDir }).loadSessionState(childId);
+    expect(recoveredJournal?.ackedSeq).toBe(recoveredJournal?.lastSeq);
+    expect(recoveredJournal?.state.session?.id).toBe(childId);
+    expect(recoveredJournal?.state.messages.map((row) => row.id)).toEqual([childItem.info.id]);
+    expect(recoveredJournal?.state.parts.map((row) => row.id)).toEqual([childItem.part.id]);
+  });
+
+  it("rolls back appended journal entries when SQLite COMMIT fails for writes, promote, and fork", async () => {
+    const root = await createTempRoot("journal-commit-failure");
+    const dbPath = join(root, "db.sqlite");
+    const rootDir = join(root, "session-journal");
+    const store = await SqliteSessionStore.open({ dbPath });
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const originalExec = db.exec.bind(db);
+    let failNextCommit = false;
+    db.exec = ((sql: string) => {
+      if (failNextCommit && sql.trim().toLowerCase() === "commit") {
+        failNextCommit = false;
+        throw new Error("injected commit failure");
+      }
+      return originalExec(sql);
+    }) as typeof db.exec;
+    let sessionID: SessionId | undefined;
+    try {
+      sessionID = await createSession(store, root, "journal-commit-failure-session");
+      const paths = getSessionJournalPaths(rootDir, sessionID);
+      const journalBefore = await readFile(paths.journal, "utf8");
+
+      failNextCommit = true;
+      const message = messageInput(sessionID, "commit-fail-message", 2_000);
+      await expect(store.saveMessage(message.info)).rejects.toThrow("injected commit failure");
+      expect(await store.messages({ sessionID })).toEqual([]);
+      expect(await readFile(paths.journal, "utf8")).toBe(journalBefore);
+      const afterFailure = createSessionJournal({ rootDir }).loadSessionState(sessionID);
+      expect(afterFailure?.ackedSeq).toBe(afterFailure?.lastSeq);
+      expect(afterFailure?.state.messages).toEqual([]);
+
+      await store.saveMessage(message.info);
+      expect((await store.messages({ sessionID })).map((row) => row.info.id)).toEqual([
+        message.info.id,
+      ]);
+
+      // promoteSessionInput 内部自己持有事务：commit 失败时同样撤销刚追加的 message/part 条目。
+      await store.saveSessionInput({
+        id: "commit-failure-input",
+        sessionID,
+        kind: "sendText",
+        delivery: "queue",
+        payload: { text: "queued" },
+      });
+      const beforePromote = await readFile(paths.journal, "utf8");
+      failNextCommit = true;
+      const promoted = messageInput(sessionID, "commit-fail-promoted", 3_000);
+      await expect(
+        store.promoteSessionInput({
+          id: "commit-failure-input",
+          sessionID,
+          message: promoted.info,
+          parts: [promoted.part],
+        }),
+      ).rejects.toThrow("injected commit failure");
+      expect(await store.messages({ sessionID })).toHaveLength(1);
+      expect(await store.getSessionInputById("commit-failure-input")).toMatchObject({
+        status: "admitted",
+      });
+      expect(await readFile(paths.journal, "utf8")).toBe(beforePromote);
+
+      // fork 事务有 parent touch + child 全量两条 journal 条目：commit 失败必须逆序全部撤销。
+      const parentId = sessionID;
+      const childId = createSessionId("commit-fail-fork-child");
+      const childMessage = messageInput(childId, "commit-fail-fork-message", 4_000);
+      const bundle: ForkCommitBundle = {
+        child: {
+          id: childId,
+          parentID: parentId,
+          projectID: createProjectId("fork-commit-failure"),
+          slug: "commit-fail-fork-child",
+          directory: root,
+          title: "failed child",
+          version: "0.1.0",
+        },
+        messages: [{ info: childMessage.info, parts: [childMessage.part] }],
+        entries: [],
+        commandFact: {
+          parentSessionId: String(parentId),
+          sourceCommandId: "commit-fail-fork-command",
+          ack: {
+            commandId: "commit-fail-fork-command",
+            status: "accepted",
+            revisionAtDecision: 1,
+            result: { type: "forkAssistant", sessionId: childId },
+          },
+          metadata: {},
+        },
+      };
+      const parentBefore = createSessionJournal({ rootDir }).loadSessionState(parentId);
+      const parentJournalTextBefore = await readFile(paths.journal, "utf8");
+      failNextCommit = true;
+      await expect(store.commitForkBundle!(bundle)).rejects.toThrow("injected commit failure");
+      expect(await store.getSession(childId)).toBeNull();
+      expect(await store.messages({ sessionID: childId })).toEqual([]);
+      expect(await readFile(paths.journal, "utf8")).toBe(parentJournalTextBefore);
+      const parentAfterFailure = createSessionJournal({ rootDir }).loadSessionState(parentId);
+      expect(parentAfterFailure?.lastSeq).toBe(parentBefore?.lastSeq);
+      expect(parentAfterFailure?.state.session?.time_updated).toBe(
+        parentBefore?.state.session?.time_updated,
+      );
+      const childAfterFailure = createSessionJournal({ rootDir }).loadSessionState(childId);
+      expect(childAfterFailure?.lastSeq).toBe(0);
+      expect(childAfterFailure?.state.session).toBeNull();
+
+      await store.commitForkBundle!(bundle);
+      expect((await store.messages({ sessionID: childId })).map((row) => row.info.id)).toEqual([
+        childMessage.info.id,
+      ]);
+    } finally {
+      db.exec = originalExec;
+      store.close();
+    }
+    const reopened = await SqliteSessionStore.open({ dbPath });
+    try {
+      expect((await reopened.listSessions({ directory: root })).map((row) => row.id)).toEqual(
+        expect.arrayContaining([sessionID!, createSessionId("commit-fail-fork-child")]),
+      );
+      expect(
+        (await reopened.messages({ sessionID: createSessionId("commit-fail-fork-child") })).map(
+          (row) => row.info.id,
+        ),
+      ).toEqual([createMessageId("commit-fail-fork-message")]);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("keeps committed writes successful when ack metadata fails and replays idempotently", async () => {
+    const root = await createTempRoot("journal-ack-failure");
+    const dbPath = join(root, "db.sqlite");
+    const rootDir = join(root, "session-journal");
+    const store = await SqliteSessionStore.open({
+      dbPath,
+      journal: {
+        hooks: {
+          beforeMetaWrite: (_sessionId, meta) => {
+            if (meta.ackedSeq === 2) throw new Error("injected ack meta failure");
+          },
+        },
+      },
+    });
+    const sessionID = createSessionId("journal-ack-failure-session");
+    const message = messageInput(sessionID, "ack-failure-message", 2_500);
+    try {
+      await store.createSession({
+        id: sessionID,
+        projectID: createProjectId("journal-ack-failure-session-project"),
+        slug: "journal-ack-failure-session",
+        directory: root,
+        title: "ack failure",
+        version: "0.1.0",
+      });
+      // ack meta 写失败发生在 commit 之后：写入必须成功，disk ack 保持旧值。
+      await expect(store.saveMessage(message.info)).resolves.toBeUndefined();
+      expect((await store.messages({ sessionID })).map((row) => row.info.id)).toEqual([
+        message.info.id,
+      ]);
+      const paths = getSessionJournalPaths(rootDir, sessionID);
+      const meta = JSON.parse(await readFile(paths.meta, "utf8")) as { ackedSeq: number };
+      expect(meta.ackedSeq).toBe(1);
+    } finally {
+      store.close();
+    }
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      const reopened = await SqliteSessionStore.open({ dbPath });
+      try {
+        expect((await reopened.messages({ sessionID })).map((row) => row.info.id)).toEqual([
+          message.info.id,
+        ]);
+      } finally {
+        reopened.close();
+      }
+    }
+    const journal = createSessionJournal({ rootDir }).loadSessionState(sessionID);
+    expect(journal?.ackedSeq).toBe(journal?.lastSeq);
+    expect(journal?.state.messages.map((row) => row.id)).toEqual([message.info.id]);
+  });
+
+  it("journals maintenance session updates and session_entry touch side effects without creating duplicate rows", async () => {
+    const root = await createTempRoot("journal-maintenance");
+    const dbPath = join(root, "db.sqlite");
+    const rootDir = join(root, "session-journal");
+    const workspaceID = "remote:wsl:Debian:dev:/home/dev/project" as WorkspaceId;
+    const store = await SqliteSessionStore.open({ dbPath });
+    const sessionID = createSessionId("journal-maintenance-session");
+    const claimID = createSessionId("journal-maintenance-claim");
+    let repairSeq = 0;
+    try {
+      await store.createSession({
+        id: sessionID,
+        projectID: createProjectId("journal-maintenance"),
+        workspaceID,
+        slug: "journal-maintenance-session",
+        directory: workspaceID,
+        path: workspaceID,
+        title: "维护会话",
+        permission: { mode: "build" },
+        version: "3.4.2",
+        time: { created: 1, updated: 2 },
+      });
+      await expect(
+        store.repairRemoteSessionPaths!({
+          sessionID,
+          workspaceID,
+          expectedDirectory: workspaceID,
+          expectedPath: workspaceID,
+          directory: "/home/dev/project",
+          path: "/home/dev/project",
+          timeUpdated: 2,
+        }),
+      ).resolves.toBe(true);
+      const afterRepair = createSessionJournal({ rootDir }).loadSessionState(sessionID);
+      expect(afterRepair?.state.session).toMatchObject({
+        directory: "/home/dev/project",
+        path: "/home/dev/project",
+        project_id: createProjectId("journal-maintenance"),
+      });
+      repairSeq = afterRepair!.lastSeq;
+
+      await expect(
+        store.repairRemoteSessionPaths!({
+          sessionID,
+          workspaceID,
+          expectedDirectory: workspaceID,
+          expectedPath: workspaceID,
+          directory: "/home/dev/project",
+          path: "/home/dev/project",
+          timeUpdated: 2,
+        }),
+      ).resolves.toBe(false);
+      expect(createSessionJournal({ rootDir }).loadSessionState(sessionID)?.lastSeq).toBe(repairSeq);
+
+      await store.saveSessionEntry({
+        id: "maintenance-touch-entry",
+        sessionID,
+        type: "test/maintenance",
+        time: { created: 1, updated: 5_000 },
+        data: { ok: true },
+      });
+      const dbTimeAfterEntry = (await store.getSession(sessionID))?.time.updated;
+      expect(dbTimeAfterEntry).toBe(5_000);
+      const afterEntry = createSessionJournal({ rootDir }).loadSessionState(sessionID);
+      expect(afterEntry?.lastSeq).toBeGreaterThan(repairSeq);
+      expect(afterEntry?.state.session?.time_updated).toBe(dbTimeAfterEntry);
+      const entrySeq = afterEntry!.lastSeq;
+
+      await store.saveSessionEntry({
+        id: "maintenance-no-touch-entry",
+        sessionID,
+        type: "test/maintenance",
+        time: { created: 1, updated: 9_999 },
+        data: { ok: true },
+        touchSession: false,
+      });
+      expect(createSessionJournal({ rootDir }).loadSessionState(sessionID)?.lastSeq).toBe(entrySeq);
+
+      await store.createSession({
+        id: claimID,
+        projectID: createProjectId("journal-maintenance-claim"),
+        slug: "journal-maintenance-claim",
+        directory: root,
+        title: "待认领",
+        version: "3.3.6",
+        time: { created: 1, updated: 2 },
+      });
+      await expect(
+        store.claimLegacySessionWorkspace!({
+          sessionIDs: [claimID],
+          directory: root,
+          workspaceID,
+        }),
+      ).resolves.toBe(1);
+      expect(createSessionJournal({ rootDir }).loadSessionState(claimID)?.state.session?.workspace_id).toBe(
+        workspaceID,
+      );
+      const claimSeq = createSessionJournal({ rootDir }).loadSessionState(claimID)!.lastSeq;
+      await expect(
+        store.claimLegacySessionWorkspace!({
+          sessionIDs: [claimID],
+          directory: root,
+          workspaceID,
+        }),
+      ).resolves.toBe(0);
+      expect(createSessionJournal({ rootDir }).loadSessionState(claimID)?.lastSeq).toBe(claimSeq);
+    } finally {
+      store.close();
+    }
+
+    // 模拟崩溃前滚：SQLite 回到旧值、ack 回退；恢复必须把维修后的 session 投影写回且不产生半状态。
+    const raw = new DatabaseSync(dbPath);
+    raw
+      .prepare("update session set directory = ?, path = ?, time_updated = ? where id = ?")
+      .run(workspaceID, workspaceID, 2, sessionID);
+    raw.close();
+    const paths = getSessionJournalPaths(rootDir, sessionID);
+    const meta = JSON.parse(await readFile(paths.meta, "utf8")) as {
+      version: number;
+      sessionId: string;
+      ackedSeq: number;
+      snapshotSeq: number;
+    };
+    await writeFile(
+      paths.meta,
+      `${JSON.stringify({ ...meta, ackedSeq: repairSeq - 1, snapshotSeq: 0 }, null, 2)}\n`,
+      "utf8",
+    );
+    const reopened = await SqliteSessionStore.open({ dbPath });
+    try {
+      expect(await reopened.getSession(sessionID)).toMatchObject({
+        directory: "/home/dev/project",
+        path: "/home/dev/project",
+        time: { created: 1, updated: 5_000 },
+      });
+      expect((await reopened.messages({ sessionID }))).toEqual([]);
+    } finally {
+      reopened.close();
+    }
+    const recovered = createSessionJournal({ rootDir }).loadSessionState(sessionID);
+    expect(recovered?.ackedSeq).toBe(recovered?.lastSeq);
+    expect(recovered?.state.session).toMatchObject({
+      directory: "/home/dev/project",
+      path: "/home/dev/project",
+      time_updated: 5_000,
+    });
   });
 });
