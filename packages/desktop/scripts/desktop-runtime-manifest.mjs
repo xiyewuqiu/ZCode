@@ -117,6 +117,9 @@ export function isExpectedUnpackedRuntimeFile(normalizedAsarRelativePath, target
   if (/\.(?:node|dll|dylib|exe|wasm)$/i.test(normalizedAsarRelativePath)) {
     return true;
   }
+  if (/\.so(?:\.\d+)*$/i.test(normalizedAsarRelativePath)) {
+    return true;
+  }
   return (
     normalizedAsarRelativePath ===
     `node_modules/node-pty/prebuilds/${targetPlatformKey}/spawn-helper`

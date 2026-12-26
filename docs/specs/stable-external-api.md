@@ -68,6 +68,20 @@ type ExternalErrorMessage = {
     details?: Record<string, unknown>;
   };
 };
+
+// 服务端推送帧（仅 events.subscribe 订阅产生；HTTP 走 SSE data，stdio 走 NDJSON 行）
+type ExternalEventNotificationMessage = {
+  type: "external-event";
+  subscriptionId: string;       // 订阅创建结果返回的 id，用于多订阅隔离
+  event: ExternalApiEvent;      // 与 events/read 相同的事件稳定投影
+};
+
+type ExternalSubscriptionClosedMessage = {
+  type: "external-subscription-closed";
+  subscriptionId: string;
+  reason: "max_events" | "max_duration" | "connection_closed" | "cancelled" | "poll_failed";
+  message?: string;             // 仅 poll_failed 等诊断信息，有界截断
+};
 ```
 
 ### 2.2 版本协商与降级
@@ -111,6 +125,7 @@ type ExternalErrorMessage = {
 | --- | --- | --- |
 | `sessions.read` | `sessions/list`、`sessions/read` | 会话摘要与会话投影只读 |
 | `events.read` | `events/read` | 会话事件追加日志的只读分页 |
+| `events.subscribe` | `events/subscribe`、`events/unsubscribe` | 基于既有事件源的有界轮询订阅与推送（见 §4.1） |
 | `input.write` | `input/send` | 向既有会话发送文本输入 |
 | `approvals.respond` | `approvals/respond` | 应答既有待审批交互 |
 
@@ -142,10 +157,11 @@ packages/server/src/external-api/
   errors.ts      ExternalApiRequestError（handler → 结构化错误）
   connections.ts HTTP 连接注册表（内存、TTL、固定握手快照）
   dispatcher.ts  establishExternalApiConnection + dispatchExternalApiRequest
+  subscriptions.ts 有界轮询订阅管理器（游标/上限/背压/生命周期，与 transport 无关）
   handlers.ts    createExternalApiServiceHandlers（薄适配 IZCodeAgentService）
   auth.ts        HTTP bearer token 解析与常量时间校验
-  http.ts        node:http 服务器：/v1/hello + /v1/rpc
-  stdio.ts       NDJSON stdio 服务器：必须先 hello，再顺序处理请求
+  http.ts        node:http 服务器：/v1/hello + /v1/rpc + /v1/events（SSE）
+  stdio.ts       NDJSON stdio 服务器：必须先 hello，再顺序处理请求并推送订阅帧
 ```
 
 - 两个 transport 复用同一个 `establishExternalApiConnection`、`dispatchExternalApiRequest`
@@ -168,6 +184,19 @@ packages/server/src/external-api/
     版本不兼容返回 HTTP 400 + `external-error`（`incompatible_protocol`）。
   - `POST /v1/rpc`：必须带 `x-zcode-external-connection-id` 头，请求体为
     `ExternalRequestMessage`；返回 `external-response` 或 `external-error`。
+    该路由是一次性请求，不提供事件推送出口；提交 `events/subscribe` 返回
+    `capability_unavailable`（必须改走 `/v1/events`）。
+  - `POST /v1/events`：必须带 bearer token 与 `x-zcode-external-connection-id` 头，请求体为
+    `ExternalRequestMessage` 且 `method` 必须是 `events/subscribe`（其他方法 400
+    `invalid_request`）。校验/能力/参数/workspace 失败时仍返回普通 JSON 错误 + 对应 HTTP
+    状态码；成功后返回 `200 text/event-stream`（SSE）长连接：
+    - 每条帧为 `event: <type>\ndata: <JSON>\n\n`，依次写出 `external-response`
+      （订阅创建结果）、若干 `external-event`，最后可跟 `external-subscription-closed`；
+    - 一次 SSE 流只承载一个订阅；连接断开/客户端取消/响应关闭时 abort 该流作用域并清理订阅；
+    - 写回遵守 `res.write` 背压（等待 drain），响应头写出前最多暂存 16 帧，超限中止流，
+      不建立无限内存队列；
+    - 订阅达到 `maxEvents`/`maxDurationMs` 或轮询失败时写 `external-subscription-closed`
+      并结束 SSE 流；`events/unsubscribe` 仍可经 `/v1/rpc` 提前取消。
   - 其他路径/方法：404 + 结构化错误；不挂载静态资源、WebSocket、内部 `/ws` 或 `/api`。
 - 连接注册表只存在进程内存：握手成功登记连接与固定能力快照，默认绝对 TTL 1 小时；
   过期/不存在返回结构化 `connection_not_found` / `connection_expired`。
@@ -187,9 +216,12 @@ packages/server/src/external-api/
   `payload_too_large` 并关闭协议连接。
 - 首条消息必须是 `external-hello`；成功回 `external-hello-ack`，失败回 `external-error`
   后停止处理（非 0 退出由入口负责）。握手前出现其他消息一律 `invalid_request`。
-- 握手后按行顺序串行处理 `external-request`；写回顺序与请求到达顺序一致（本切片没有
-  并发乱序写，也没有服务端推送）。stdin EOF/错误或进程信号走
-  `registerStdioProcessLifecycle` 清理。
+- 握手后按行顺序串行处理 `external-request`；写回顺序与请求到达顺序一致。
+- 握手成功后为连接创建唯一事件出口：`events/subscribe` 的订阅帧以普通 NDJSON 行
+  （`external-event` / `external-subscription-closed`）插入响应帧之间推送，帧内携带
+  `subscriptionId` 区分多个订阅；所有输出（响应 + 推送）经同一条串行写队列，避免并发
+  写坏 NDJSON，`write` 背压时等待 `drain`。stdin EOF/错误、`dispose` 或进程信号时
+  abort 连接作用域清理全部订阅，不尝试写关闭帧。
 - stdio 不额外要求 bearer token：stdin/stdout 管道由父进程独占创建，继承现有
   `zcode-server` stdio 入口的进程边界；不监听网络。
 
@@ -201,6 +233,8 @@ packages/server/src/external-api/
 | `sessions/list` | `sessions.read` | `workspace`、`limit?`、`sessionIds?` | `sessions[]` 稳定摘要 | `IZCodeAgentService.listSessions` |
 | `sessions/read` | `sessions.read` | `workspace`、`sessionId`、`messageLimit?` | 会话摘要 + 投影（含 `pendingApprovals`） | `IZCodeAgentService.readSession` |
 | `events/read` | `events.read` | `workspace`、`sessionId`、`afterSeq?`、`limit?` | 事件列表稳定投影 | `IZCodeAgentService.readSessionEvents` |
+| `events/subscribe` | `events.subscribe` | `workspace`、`sessionId`、`afterSeq?`、`limit?`、`pollIntervalMs?`、`maxEvents?`、`maxDurationMs?` | 订阅创建结果（`subscriptionId` + 生效上限） | 同上，按窗口轮询 `readSessionEvents` |
+| `events/unsubscribe` | `events.subscribe` | `subscriptionId` | `{ subscriptionId, closed }` | 订阅管理器取消（按连接归属校验） |
 | `input/send` | `input.write` | `workspace`、`sessionId`、`text`、`inputId?`、`requestedDelivery?` | `inputId` + command ACK 状态 | `sendConversationCommandV4`（`sendText` 信封） |
 | `approvals/respond` | `approvals.respond` | `workspace`、`sessionId`、`interactionId`、`answer`、`commandId?` | command ACK 状态 | `sendConversationCommandV4`（`resolveInteraction` 信封） |
 
@@ -219,6 +253,31 @@ packages/server/src/external-api/
   与可选 `reasonCode/message`；`rejected/stale/failed` 不隐藏，保留给调用方决策。
 - 外部 API 不声明 trusted-host-relay，不暴露附件上传、文件系统、终端、插件/工作流写入口。
 
+### 4.1 事件订阅语义（轮询式有界推送，不宣称实时）
+
+事件源现状：`IZCodeAgentService.readSessionEvents` 是对 CLI/runtime 事件日志的请求-响应读取，
+没有可用于外部 API 的现成推送流。因此 `events.subscribe` **复用它做轮询**，不复制会话/事件
+状态，也不宣称“实时”：
+
+- 一个订阅只绑定一个 `workspace` + `sessionId`；同连接可创建多个订阅，帧用
+  `subscriptionId` 隔离。`afterSeq` 缺省为 0，只推送 `seq > cursor` 的事件，游标随推送
+  单调推进（乱序由 seq 排序 + 水位去重）；客户端断线后可用最后收到的 seq 作为
+  `afterSeq` 新建订阅续读，但服务端不持久化订阅状态、不提供自动重连。
+- 显式有界参数（`.strict()`，多余字段拒绝）：
+  - `limit`：单次轮询最多读取条数，`1..500`，缺省 100；
+  - `pollIntervalMs`：轮询间隔，`10..60000`，缺省 1000；首次轮询延迟一个间隔，保证
+    `external-response` 先于任何 `external-event` 写回；
+  - `maxEvents`：订阅累计推送上限，`1..1000`，缺省 1000；达到后发
+    `external-subscription-closed(max_events)`；
+  - `maxDurationMs`：绝对存活上限，`10..3600000`，缺省 300000（5 分钟）；到期发
+    `external-subscription-closed(max_duration)`。
+- 背压：每个订阅只有一个顺序循环，`await sink.emit(frame)` 完成后才安排下一轮轮询；不积攒
+  事件内存队列。轮询异常结束订阅并发 `closed(poll_failed)`（message 截断 1024）；传输写回
+  失败或连接关闭时静默清理（不写关闭帧）。`events/unsubscribe` 只按同一 `connectionId`
+  归属取消，跨连接返回 `closed: false`；取消不额外发关闭帧。
+- 延迟上限约等于 `pollIntervalMs`；若未来 runtime 提供真正事件流，可在保持
+  `external-event` 帧形状与订阅参数不变的前提下替换 `readEvents` 实现，无需改契约版本。
+
 ## 5. 尚未暴露的 API 与 transport 能力（明确不假装完成）
 
 以下能力**没有**在 ack 中声明，也没有对应方法；调用未知方法返回 `method_not_found`，
@@ -228,15 +287,18 @@ packages/server/src/external-api/
   goal 操作、生命周期 stop/restart/ensureReady。
 - 队列面：查看/编辑/重排/删除队列项、`sendQueuedNow`、`setAutoDrain`、steer/guide 控制。
 - 配置面：模型/思考深度/协作模式/权限模式切换、provider/账号配置、MCP/插件设置。
-- 事件面：服务端推送订阅（HTTP SSE/WebSocket 与 stdio notification）、断线重连/水位续传；
-  当前只有 `events/read` 分页读取，没有 `events.subscribe`。
+- 事件面：真实事件源推送/WebSocket、跨会话 fan-in 单订阅、事件类型过滤、服务端订阅持久化与
+  自动重连（当前 `events.subscribe` 是基于 `readSessionEvents` 的轮询 + `afterSeq` 客户端
+  续读，见 §4.1）；无推送时的降级仍是 `events/read` 分页。
 - 附件面：附件上传 begin/chunk/commit/abort、附件读取/预览、视频预览源。
 - 其他域：workspace 文件/终端/git、插件与技能管理/安装、已保存工作流、自动化任务、
   browser-use、MCP UI / app tools、bot 回调。
 - Transport 限制：HTTP 无 TLS 终止（仅本机回环）、无多用户/账号认证、无 CORS/浏览器
-  客户端支持承诺、无远程（非回环）绑定；stdio 无请求并发乱序执行与推送。
-- 构建入口：`packages/server/tsup.config.ts` 与远程单文件 bundle 仍未把外部 API 入口接入
-  发布产物（本轮只提供源码入口与测试；构建接线另开改动）。
+  `EventSource` 支持承诺（`/v1/events` 是 POST + Authorization 头，不是浏览器 EventSource
+  的 GET cookie/bearer 模式）、无远程（非回环）绑定；stdio 仍按行串行处理请求，无请求并发
+  乱序执行（订阅帧是在顺序处理响应之间穿插推送的）。
+- 构建入口：`packages/server/tsup.config.ts` 已声明 `entry-external-http` / `entry-external-stdio`
+  入口；远程单文件 bundle 是否纳入另行接线（本轮不构建、不改构建流程）。
 
 ## 6. 兼容与版本规则
 
@@ -254,11 +316,12 @@ packages/server/src/external-api/
   `negotiateExternalApiHello` 纯函数与错误详情格式化。
 - `packages/shared/src/zcode-protocol/index.ts`：导出上述契约。
 - `packages/server/src/external-api/types.ts` / `errors.ts` / `connections.ts` /
-  `dispatcher.ts` / `handlers.ts` / `auth.ts` / `http.ts` / `stdio.ts` / `index.ts`。
+  `dispatcher.ts` / `subscriptions.ts` / `handlers.ts` / `auth.ts` / `http.ts` / `stdio.ts` /
+  `index.ts`。
 - `packages/server/src/entry-external-http.ts`、`packages/server/src/entry-external-stdio.ts`：
   独立入口。
-- 测试：`packages/server/test/externalApi.test.ts`（共享契约、dispatcher、HTTP/stdio 端到端与
-  能力冻结/不兼容错误）。
+- 测试：`packages/server/test/externalApi.test.ts`（共享契约、dispatcher、订阅轮询/上限/背压/
+  取消/清理、HTTP SSE 与 stdio 推送端到端、能力冻结/不兼容错误）。
 
 ### 门禁与已知缺口
 
@@ -278,6 +341,10 @@ packages/server/src/external-api/
   连接不存在/过期、请求体超限、版本不兼容 400 结构化错误。
 - stdio：首条必须是 hello、NDJSON 帧、无能力方法拒绝、未知能力不崩溃、握手成功后
   `server/info` 与业务方法返回。
+- 订阅：游标分页/水位、`maxEvents` 与 `maxDurationMs` 关闭帧、轮询失败关闭帧、背压等待上一帧
+  写回完成才继续轮询、多订阅按 sessionId 隔离、跨连接 unsubscribe 拒绝、sink abort/stdio
+  dispose/HTTP SSE 断开清理订阅；HTTP `/v1/events` 强制鉴权、拒绝非 subscribe 请求、SSE
+  帧顺序（response → event → closed）且流在 closed 后结束；stdio 推送帧与响应共用串行写队列。
 - 定向命令：工程测试运行器只执行新增测试文件（见最终报告实际结果）；
   `node scripts/architecture/architecture-check.mjs check --changed` 静态确认新文件
   policy 缺口（预期仅 `unmanaged-new-file`，由 §7 说明）。

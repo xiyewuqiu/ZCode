@@ -2,12 +2,17 @@ import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import {
   EXTERNAL_API_CAPABILITIES,
+  EXTERNAL_API_ERROR_CODES,
   EXTERNAL_API_METHODS,
   ZCODE_VERSION,
   externalApiApprovalsRespondParamsSchema,
   externalApiApprovalsRespondResultSchema,
   externalApiEventsReadParamsSchema,
   externalApiEventsReadResultSchema,
+  externalApiEventsSubscribeParamsSchema,
+  externalApiEventsSubscribeResultSchema,
+  externalApiEventsUnsubscribeParamsSchema,
+  externalApiEventsUnsubscribeResultSchema,
   externalApiInputSendParamsSchema,
   externalApiInputSendResultSchema,
   externalApiServerInfoParamsSchema,
@@ -21,6 +26,10 @@ import {
   type ExternalApiEvent,
   type ExternalApiEventsReadParams,
   type ExternalApiEventsReadResult,
+  type ExternalApiEventsSubscribeParams,
+  type ExternalApiEventsSubscribeResult,
+  type ExternalApiEventsUnsubscribeParams,
+  type ExternalApiEventsUnsubscribeResult,
   type ExternalApiInputSendParams,
   type ExternalApiInputSendResult,
   type ExternalApiPendingApproval,
@@ -39,6 +48,10 @@ import {
 import type { CommandAck, CommandEnvelope } from "@zcode/shared/zcode-protocol-v4";
 import type { IZCodeAgentService } from "@zcode/services";
 import { ExternalApiRequestError } from "./errors.js";
+import {
+  createExternalApiSubscriptionManager,
+  type ExternalApiSubscriptionManager,
+} from "./subscriptions.js";
 import type { ExternalApiHandlerContext, ExternalApiHandlers } from "./types.js";
 
 /** 外部 API 只依赖既有服务能力，不复制会话/权限/队列实现。 */
@@ -54,6 +67,8 @@ export interface CreateExternalApiServiceHandlersOptions {
   serverVersion?: string;
   now?: () => number;
   createCommandId?: () => string;
+  /** 缺省由本工厂创建；测试/入口可注入以检查订阅生命周期或在关闭时 dispose。 */
+  subscriptions?: ExternalApiSubscriptionManager;
 }
 
 export function resolveExternalApiAllowedWorkspaces(
@@ -186,6 +201,7 @@ export function createExternalApiServiceHandlers(
   const serverVersion = options.serverVersion ?? ZCODE_VERSION;
   const now = options.now ?? Date.now;
   const createCommandId = options.createCommandId ?? (() => createUuidV7(now()));
+  const subscriptions = options.subscriptions ?? createExternalApiSubscriptionManager();
   const allowedWorkspaces = new Set(
     (options.allowedWorkspaces ?? []).map(normalizeWorkspacePath).filter((path) => path.length > 0),
   );
@@ -252,6 +268,57 @@ export function createExternalApiServiceHandlers(
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
         });
         return { events: events.map(mapEvent) };
+      },
+    },
+
+    [EXTERNAL_API_METHODS.eventsSubscribe]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.eventsSubscribe,
+      paramsSchema: externalApiEventsSubscribeParamsSchema,
+      resultSchema: externalApiEventsSubscribeResultSchema,
+      handle(rawParams, context): ExternalApiEventsSubscribeResult {
+        const params = rawParams as ExternalApiEventsSubscribeParams;
+        assertWorkspaceAllowed(params.workspace, allowedWorkspaces);
+        const eventSink = context.eventSink;
+        if (!eventSink) {
+          throw new ExternalApiRequestError(
+            EXTERNAL_API_ERROR_CODES.capabilityUnavailable,
+            "Transport does not support server-pushed event frames",
+            {
+              method: EXTERNAL_API_METHODS.eventsSubscribe,
+              requiredCapability: EXTERNAL_API_CAPABILITIES.eventsSubscribe,
+            },
+          );
+        }
+        const workspaceTarget = toServiceWorkspaceTarget(params.workspace);
+        // 订阅复用 events/read 同一事件源（readSessionEvents），不复制会话/事件状态。
+        return subscriptions.subscribe({
+          connectionId: context.connection.connectionId,
+          params,
+          sink: eventSink,
+          readEvents: async (request) => {
+            const events = await service.readSessionEvents({
+              ...workspaceTarget,
+              sessionId: params.sessionId,
+              afterSeq: request.afterSeq,
+              limit: request.limit,
+            });
+            return events.map(mapEvent);
+          },
+        });
+      },
+    },
+
+    [EXTERNAL_API_METHODS.eventsUnsubscribe]: {
+      requiredCapability: EXTERNAL_API_CAPABILITIES.eventsSubscribe,
+      paramsSchema: externalApiEventsUnsubscribeParamsSchema,
+      resultSchema: externalApiEventsUnsubscribeResultSchema,
+      handle(rawParams, context): ExternalApiEventsUnsubscribeResult {
+        const params = rawParams as ExternalApiEventsUnsubscribeParams;
+        const closed = subscriptions.unsubscribe({
+          connectionId: context.connection.connectionId,
+          subscriptionId: params.subscriptionId,
+        });
+        return { subscriptionId: params.subscriptionId, closed };
       },
     },
 

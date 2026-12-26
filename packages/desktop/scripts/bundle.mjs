@@ -24,6 +24,8 @@ import {
 } from "../../../scripts/spawn-command.mjs";
 import { resolveIntranetDepsBaseUrl } from "../../../scripts/intranetDefaults.mjs";
 import { buildInnoInstaller } from "./build-inno-installer.mjs";
+import { runPlatformPackagePreflight } from "./platform-package-assets.mjs";
+import { resolveTargetPlatform } from "./target-platform.mjs";
 
 const desktopRoot = resolve(import.meta.dirname, "..");
 const workspaceRoot = resolve(desktopRoot, "../..");
@@ -49,6 +51,11 @@ const osAliasMap = new Map([
   ["win", "win"],
   ["windows", "win"],
   ["win32", "win"],
+  ["mac", "mac"],
+  ["macos", "mac"],
+  ["darwin", "mac"],
+  ["osx", "mac"],
+  ["linux", "linux"],
 ]);
 
 const archAliasMap = new Map([
@@ -61,6 +68,8 @@ const archAliasMap = new Map([
 
 const osBuilderFlagMap = {
   win: "--win",
+  mac: "--mac",
+  linux: "--linux",
 };
 
 const archBuilderFlagMap = {
@@ -70,6 +79,14 @@ const archBuilderFlagMap = {
 
 const artifactExtensionsByOs = {
   win: [".exe"],
+  // 当前最小切片 mac/linux 只产 dir；保留扩展名表给后续 dmg/zip/AppImage/deb 目标。
+  mac: [".dmg", ".zip"],
+  linux: [".appimage", ".deb", ".tar.gz", ".zip"],
+};
+const targetPlatformOsAliasByOs = {
+  win: "win32",
+  mac: "darwin",
+  linux: "linux",
 };
 const artifactArchHintsByArch = {
   x64: ["x64", "x86_64", "amd64"],
@@ -236,20 +253,27 @@ export function artifactNameMatchesArch(fileName, archHint) {
 }
 
 function printHelp() {
-  console.log(`桌面端打包脚本 (Windows + Inno Setup 6)
+  console.log(`桌面端打包脚本 (Windows / macOS / Linux)
 
 用法:
   pnpm bundle:desktop
-  pnpm bundle:desktop -- --arch x64
+  pnpm bundle:desktop -- --os win --arch x64
+  pnpm bundle:desktop -- --os mac --arch arm64
+  pnpm bundle:desktop -- --os linux --arch x64
   pnpm bundle:desktop -- win arm64
 
 参数:
-  --os, -o <win>               目标操作系统，仅支持 win（默认 win）
+  --os, -o <win|mac|linux>     目标操作系统（默认 win）
   --arch, -a <x64|arm64>       目标 CPU 架构，默认 x64
   --skip-prepare               跳过 prepare:runtime-assets
   --skip-build                 跳过 pnpm build
   --dry-run                    只打印最终命令，不执行打包
   -h, --help                   查看帮助
+
+说明:
+  - win：electron-builder 产出 dir，再由 Inno Setup 6 编译安装包。
+  - mac/linux：当前最小切片只产出未签名 dir 包；macOS 需在 macOS 宿主构建，Linux 需在 Linux 宿主构建。
+  - mac/linux 产物：dist/mac(-arm64)/*.app、dist/linux(-arm64)-unpacked/。
 
 环境变量:
   ZCODE_TARGET_OS              与 --os 等价
@@ -595,14 +619,48 @@ async function runElectronBuilderWithRetry(args, envPatch) {
   }
 }
 
-function resolveAppAsarPath(_os, arch) {
-  return resolve(
-    desktopRoot,
-    desktopDistDir,
-    arch === "arm64" ? "win-arm64-unpacked" : "win-unpacked",
-    "resources",
-    "app.asar",
+function resolveUnpackedAppDir(os, arch) {
+  const folder =
+    os === "win"
+      ? arch === "arm64"
+        ? "win-arm64-unpacked"
+        : "win-unpacked"
+      : os === "mac"
+        ? arch === "arm64"
+          ? "mac-arm64"
+          : "mac"
+        : arch === "arm64"
+          ? "linux-arm64-unpacked"
+          : "linux-unpacked";
+  return resolve(desktopDistRoot, folder);
+}
+
+function findMacAppBundleDir(unpackedAppDir) {
+  const appEntries = readdirSync(unpackedAppDir, { withFileTypes: true }).filter(
+    (entry) => entry.isDirectory() && entry.name.endsWith(".app"),
   );
+  if (appEntries.length !== 1) {
+    throw new Error(
+      `预期 ${unpackedAppDir} 下只有一个 .app，实际找到 ${appEntries.length} 个（macOS 解包产物不完整）`,
+    );
+  }
+  return resolve(unpackedAppDir, appEntries[0].name);
+}
+
+function resolvePackagedResourcesDir(os, arch) {
+  const unpackedAppDir = resolveUnpackedAppDir(os, arch);
+  if (os === "mac") {
+    return resolve(findMacAppBundleDir(unpackedAppDir), "Contents", "Resources");
+  }
+  return resolve(unpackedAppDir, "resources");
+}
+
+function resolveAppAsarPath(os, arch) {
+  return resolve(resolvePackagedResourcesDir(os, arch), "app.asar");
+}
+
+function resolveTargetPlatformKeyForBundle(os, arch) {
+  return `${targetPlatformOsAliasByOs[os]}-${arch}`;
 }
 
 function verifyPackagedRuntimeDependencies(os, arch) {
@@ -623,7 +681,7 @@ function verifyPackagedRuntimeDependencies(os, arch) {
   );
   const asarEntries = asarEntriesWithPackState.map((entry) => entry.path);
 
-  const targetPlatformKey = `win32-${arch}`;
+  const targetPlatformKey = resolveTargetPlatformKeyForBundle(os, arch);
   const nativePackageViolations = findDesktopNativePackageViolations(
     asarEntriesWithPackState,
     targetPlatformKey,
@@ -694,6 +752,9 @@ async function main() {
     console.log(`[bundle] dry-run: ${pnpmCommand} ${buildArgs.join(" ")}`);
     if (os === "win") {
       buildInnoInstaller({ arch, distDir: desktopDistDir, dryRun: true });
+    } else {
+      // dry-run 不要求 dist 已存在，只打印预期解包目录，不去扫描 .app 目录。
+      console.log(`[bundle] dry-run: expected unpacked dir ${resolveUnpackedAppDir(os, arch)}`);
     }
     process.exit(0);
   }
@@ -705,6 +766,16 @@ async function main() {
   if (!skipBuild) {
     run(pnpmCommand, ["build"], buildEnv);
   }
+
+  runTimedSync("bundle:platform-preflight", () =>
+    runPlatformPackagePreflight({
+      targetPlatform: resolveTargetPlatform({
+        os: targetPlatformOsAliasByOs[os],
+        arch,
+      }),
+      desktopPackageRoot: desktopRoot,
+    }),
+  );
 
   await runTimedAsync("bundle:electron-builder", () =>
     runElectronBuilderWithRetry(buildArgs, electronBuilderEnv),
@@ -720,7 +791,9 @@ async function main() {
     verifyPackagedRuntimeDependencies(os, arch),
   );
 
-  const artifactPath = findBuiltArtifact(os, arch);
+  // dir 目标没有安装包文件，体积审计使用 app.asar；win 仍审计 Inno 安装包。
+  const artifactPath =
+    os === "win" ? findBuiltArtifact(os, arch) : resolveAppAsarPath(os, arch);
   runTimedSync("bundle:audit-bundle-size", () =>
     run(process.execPath, [
       resolve(desktopRoot, "scripts", "audit-bundle-size.mjs"),

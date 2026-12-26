@@ -7,8 +7,11 @@ import {
   EXTERNAL_API_METHODS,
   EXTERNAL_API_SUPPORTED_CAPABILITIES,
   externalApiHelloMessageSchema,
+  externalApiMessageSchema,
   negotiateExternalApiHello,
   type ExternalApiError,
+  type ExternalApiEvent,
+  type ExternalApiEventsSubscribeResult,
   type ExternalApiHelloMessage,
 } from "@zcode/shared";
 import {
@@ -16,12 +19,15 @@ import {
   createExternalApiHttpServer,
   createExternalApiServiceHandlers,
   createExternalApiStdioServer,
+  createExternalApiSubscriptionManager,
   dispatchExternalApiRequest,
   establishExternalApiConnection,
   ExternalApiRequestError,
+  type ExternalApiEventSink,
   type ExternalApiHttpServer,
   type ExternalApiServicePort,
   type ExternalApiStdioServer,
+  type ExternalApiSubscriptionFrame,
 } from "../src/external-api/index.js";
 
 const WORKSPACE = resolve("/tmp/external-api-workspace");
@@ -834,5 +840,881 @@ describe("external API stdio transport", () => {
     const response = await reader.next();
     expect(errorFrom(response).code).toBe(EXTERNAL_API_ERROR_CODES.payloadTooLarge);
     await server.closed;
+  });
+});
+
+function makeEvent(seq: number, sessionId = "sess_1", type = "turn.started"): ExternalApiEvent {
+  return {
+    eventId: `evt_${sessionId}_${seq}`,
+    sessionId,
+    seq,
+    type,
+    timestamp: 1000 + seq,
+    payload: { seq },
+  };
+}
+
+function createEventService(initialEvents: ExternalApiEvent[] = []) {
+  let events = [...initialEvents];
+  const readSessionEvents = vi.fn(
+    async (params: { sessionId?: string; afterSeq?: number; limit?: number }) => {
+      const afterSeq = params.afterSeq ?? 0;
+      const limit = params.limit ?? 100;
+      return events
+        .filter((event) => event.sessionId === params.sessionId && event.seq > afterSeq)
+        .sort((left, right) => left.seq - right.seq)
+        .slice(0, limit);
+    },
+  );
+  const service = {
+    listSessions: vi.fn(),
+    readSession: vi.fn(),
+    readSessionEvents,
+    sendConversationCommandV4: vi.fn(),
+  } as unknown as ExternalApiServicePort;
+  return {
+    service,
+    readSessionEvents,
+    addEvent(event: ExternalApiEvent) {
+      events.push(event);
+    },
+    setEvents(next: ExternalApiEvent[]) {
+      events = [...next];
+    },
+  };
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 2000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("waitFor timed out");
+    await new Promise((resolveWait) => setTimeout(resolveWait, 5));
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs = 3000, label = "operation"): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+interface SseFrame {
+  event: string;
+  data: { type: string; [key: string]: unknown };
+}
+
+function parseSseFrames(text: string): SseFrame[] {
+  const frames: SseFrame[] = [];
+  for (const raw of text.split("\n\n")) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let event = "message";
+    const dataLines: string[] = [];
+    for (const line of trimmed.split("\n")) {
+      if (line.startsWith("event:")) event = line.slice(6).trim();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+    }
+    if (dataLines.length === 0) continue;
+    frames.push({ event, data: JSON.parse(dataLines.join("\n")) as SseFrame["data"] });
+  }
+  return frames;
+}
+
+/** 读取 SSE 流的第一帧后返回 reader；用于流未结束时验证清理。 */
+async function readFirstSseFrame(response: Response): Promise<{
+  frame: SseFrame;
+  cancel(): void;
+}> {
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let parsed: SseFrame | undefined;
+  while (!parsed) {
+    const result = await withTimeout(reader.read(), 3000, "first SSE frame");
+    if (result.done) throw new Error("SSE stream ended before first frame");
+    buffer += decoder.decode(result.value, { stream: true });
+    const frames = parseSseFrames(buffer);
+    if (frames.length > 0) {
+      parsed = frames[0]!;
+      break;
+    }
+  }
+  return {
+    frame: parsed,
+    cancel() {
+      void reader.cancel().catch(() => undefined);
+    },
+  };
+}
+
+describe("external API events subscription contract", () => {
+  it("publishes events.subscribe and accepts external-event/closed frames", () => {
+    expect(EXTERNAL_API_SUPPORTED_CAPABILITIES).toContain(EXTERNAL_API_CAPABILITIES.eventsSubscribe);
+    const event = makeEvent(3);
+    const eventFrame = {
+      type: "external-event",
+      subscriptionId: "sub_1",
+      event,
+    };
+    const closedFrame = {
+      type: "external-subscription-closed",
+      subscriptionId: "sub_1",
+      reason: "max_events",
+    };
+    expect(externalApiMessageSchema.parse(eventFrame)).toMatchObject({ type: "external-event" });
+    expect(externalApiMessageSchema.parse(closedFrame)).toMatchObject({
+      type: "external-subscription-closed",
+      reason: "max_events",
+    });
+  });
+
+  it("keeps unknown capabilities ignored while enabling events.subscribe", async () => {
+    const established = establishExternalApiConnection(
+      helloMessage({ capabilities: ["events.subscribe", "future.subscribe", "sessions.read"] }),
+      { serverVersion: "9.9.9", connectionId: "conn_sub" },
+    );
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+    expect(established.ack.enabledCapabilities).toEqual(["events.subscribe", "sessions.read"]);
+    expect(established.ack.unsupportedCapabilities).toEqual(["future.subscribe"]);
+  });
+});
+
+describe("external API subscription manager and handlers", () => {
+  it("polls readSessionEvents with bounded cursor, maxEvents, and emits closed frame", async () => {
+    const fake = createEventService([makeEvent(3), makeEvent(4), makeEvent(5)]);
+    const manager = createExternalApiSubscriptionManager({
+      createSubscriptionId: () => "sub_fixed",
+    });
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+      serverVersion: "9.9.9",
+      subscriptions: manager,
+    });
+    const established = establishExternalApiConnection(helloMessage(), {
+      serverVersion: "9.9.9",
+      connectionId: "conn_poll",
+    });
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+
+    const frames: ExternalApiSubscriptionFrame[] = [];
+    const sink: ExternalApiEventSink = {
+      ownerId: "owner_poll",
+      emit(frame) {
+        frames.push(frame);
+      },
+    };
+    const response = await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: 1,
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          afterSeq: 2,
+          limit: 1,
+          pollIntervalMs: 10,
+          maxEvents: 2,
+          maxDurationMs: 3000,
+        },
+      },
+      handlers,
+      { eventSink: sink },
+    );
+    expect(response).toMatchObject({
+      type: "external-response",
+      id: 1,
+      result: {
+        subscriptionId: "sub_fixed",
+        sessionId: "sess_1",
+        afterSeq: 2,
+        pollIntervalMs: 10,
+        maxEvents: 2,
+        maxDurationMs: 3000,
+      },
+    });
+
+    await waitFor(() => frames.length >= 3);
+    expect(frames).toHaveLength(3);
+    expect(frames[0]).toMatchObject({
+      type: "external-event",
+      subscriptionId: "sub_fixed",
+      event: { seq: 3 },
+    });
+    expect(frames[1]).toMatchObject({
+      type: "external-event",
+      subscriptionId: "sub_fixed",
+      event: { seq: 4 },
+    });
+    expect(frames[2]).toMatchObject({
+      type: "external-subscription-closed",
+      subscriptionId: "sub_fixed",
+      reason: "max_events",
+    });
+    expect(fake.readSessionEvents).toHaveBeenCalledTimes(2);
+    expect(fake.readSessionEvents).toHaveBeenNthCalledWith(
+      1,
+      expect.objectContaining({ workspacePath: WORKSPACE, sessionId: "sess_1", afterSeq: 2, limit: 1 }),
+    );
+    expect(fake.readSessionEvents).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ afterSeq: 3, limit: 1 }),
+    );
+    expect(manager.size()).toBe(0);
+    // 不改写既有的 afterSeq/limit 语义：seq 5 留在日志中未被消费。
+    expect(frames.some((frame) => frame.type === "external-event" && frame.event.seq === 5)).toBe(false);
+  });
+
+  it("fails dispatch when transport provides no event sink", async () => {
+    const fake = createEventService([makeEvent(1)]);
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+    });
+    const established = establishExternalApiConnection(helloMessage(), {
+      serverVersion: "9.9.9",
+      connectionId: "conn_nosink",
+    });
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+
+    const response = await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: 1,
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: { workspace: { workspacePath: WORKSPACE }, sessionId: "sess_1" },
+      },
+      handlers,
+    );
+    expect(response).toMatchObject({
+      type: "external-error",
+      error: { code: EXTERNAL_API_ERROR_CODES.capabilityUnavailable },
+    });
+  });
+
+  it("applies backpressure: next poll waits until the previous frame write settles", async () => {
+    const fake = createEventService([makeEvent(3), makeEvent(4)]);
+    const manager = createExternalApiSubscriptionManager({
+      createSubscriptionId: () => "sub_backpressure",
+    });
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+      subscriptions: manager,
+    });
+    const established = establishExternalApiConnection(helloMessage(), {
+      serverVersion: "9.9.9",
+      connectionId: "conn_bp",
+    });
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+
+    const abortController = new AbortController();
+    const frames: ExternalApiSubscriptionFrame[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolveGate) => {
+      releaseFirst = resolveGate;
+    });
+    let heldFirst = false;
+    const sink: ExternalApiEventSink = {
+      ownerId: "owner_bp",
+      signal: abortController.signal,
+      emit(frame) {
+        frames.push(frame);
+        if (frame.type === "external-event" && !heldFirst) {
+          heldFirst = true;
+          return firstGate;
+        }
+      },
+    };
+    await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: 1,
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          limit: 1,
+          pollIntervalMs: 10,
+          maxEvents: 2,
+          maxDurationMs: 3000,
+        },
+      },
+      handlers,
+      { eventSink: sink },
+    );
+
+    await waitFor(() => frames.length === 1);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 60));
+    // 第一帧写回未完成：不安排下一轮轮询，也不在内存里攒事件。
+    expect(fake.readSessionEvents).toHaveBeenCalledTimes(1);
+    expect(frames).toHaveLength(1);
+
+    releaseFirst();
+    await waitFor(() => fake.readSessionEvents.mock.calls.length >= 2 && frames.length >= 3);
+    expect(frames.map((frame) => frame.type)).toEqual([
+      "external-event",
+      "external-event",
+      "external-subscription-closed",
+    ]);
+    expect(manager.size()).toBe(0);
+  });
+
+  it("isolates subscriptions by session and lets unsubscribe stop polling", async () => {
+    const fake = createEventService([makeEvent(1, "sess_a")]);
+    const manager = createExternalApiSubscriptionManager();
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+      subscriptions: manager,
+    });
+    const established = establishExternalApiConnection(helloMessage(), {
+      serverVersion: "9.9.9",
+      connectionId: "conn_iso",
+    });
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+
+    const framesA: ExternalApiSubscriptionFrame[] = [];
+    const framesB: ExternalApiSubscriptionFrame[] = [];
+    const sinkA: ExternalApiEventSink = { ownerId: "owner_a", emit: (frame) => void framesA.push(frame) };
+    const sinkB: ExternalApiEventSink = { ownerId: "owner_b", emit: (frame) => void framesB.push(frame) };
+
+    const subscribeA = await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: "a",
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_a",
+          pollIntervalMs: 10,
+          maxEvents: 10,
+          maxDurationMs: 3000,
+        },
+      },
+      handlers,
+      { eventSink: sinkA },
+    );
+    expect(subscribeA.type).toBe("external-response");
+    if (subscribeA.type !== "external-response") return;
+    const subscriptionA = subscribeA.result as ExternalApiEventsSubscribeResult;
+
+    const subscribeB = await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: "b",
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_b",
+          pollIntervalMs: 10,
+          maxEvents: 10,
+          maxDurationMs: 3000,
+        },
+      },
+      handlers,
+      { eventSink: sinkB },
+    );
+    expect(subscribeB.type).toBe("external-response");
+    if (subscribeB.type !== "external-response") return;
+    const subscriptionB = subscribeB.result as ExternalApiEventsSubscribeResult;
+
+    await waitFor(() => framesA.length === 1);
+    fake.addEvent(makeEvent(2, "sess_a"));
+    fake.addEvent(makeEvent(1, "sess_b"));
+    await waitFor(() => framesA.length >= 2 && framesB.length >= 1);
+    expect(framesA.every((frame) => frame.type === "external-subscription-closed" || frame.event.sessionId === "sess_a")).toBe(true);
+    expect(framesB.every((frame) => frame.type === "external-subscription-closed" || frame.event.sessionId === "sess_b")).toBe(true);
+
+    // 另一条连接的 unsubscribe 不能关闭别人的订阅。
+    const otherConnection = establishExternalApiConnection(helloMessage(), {
+      serverVersion: "9.9.9",
+      connectionId: "conn_other",
+    });
+    expect(otherConnection.ok).toBe(true);
+    if (!otherConnection.ok) return;
+    const wrongConnectionUnsubscribe = await dispatchExternalApiRequest(
+      otherConnection.connection,
+      {
+        type: "external-request",
+        id: "u0",
+        method: EXTERNAL_API_METHODS.eventsUnsubscribe,
+        params: { subscriptionId: subscriptionA.subscriptionId },
+      },
+      handlers,
+    );
+    expect(wrongConnectionUnsubscribe).toMatchObject({
+      type: "external-response",
+      result: { subscriptionId: subscriptionA.subscriptionId, closed: false },
+    });
+    expect(manager.size()).toBe(2);
+
+    for (const [id, subscriptionId] of [
+      ["u1", subscriptionB.subscriptionId],
+      ["u2", subscriptionA.subscriptionId],
+    ] as const) {
+      const unsubscribed = await dispatchExternalApiRequest(
+        established.connection,
+        {
+          type: "external-request",
+          id,
+          method: EXTERNAL_API_METHODS.eventsUnsubscribe,
+          params: { subscriptionId },
+        },
+        handlers,
+      );
+      expect(unsubscribed).toMatchObject({
+        type: "external-response",
+        result: { subscriptionId, closed: true },
+      });
+    }
+    expect(manager.size()).toBe(0);
+    const callsAtUnsubscribe = fake.readSessionEvents.mock.calls.length;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 60));
+    expect(fake.readSessionEvents.mock.calls.length).toBe(callsAtUnsubscribe);
+  });
+
+  it("emits closed frames for poll failure and maxDuration", async () => {
+    const failing = createEventService();
+    failing.readSessionEvents.mockRejectedValueOnce(new Error("log unavailable"));
+    const failureManager = createExternalApiSubscriptionManager({
+      createSubscriptionId: () => "sub_fail",
+    });
+    const failureHandlers = createExternalApiServiceHandlers({
+      service: failing.service,
+      allowedWorkspaces: [WORKSPACE],
+      subscriptions: failureManager,
+    });
+    const established = establishExternalApiConnection(helloMessage(), {
+      serverVersion: "9.9.9",
+      connectionId: "conn_fail",
+    });
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+
+    const failureFrames: ExternalApiSubscriptionFrame[] = [];
+    await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: 1,
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          pollIntervalMs: 10,
+          maxEvents: 5,
+          maxDurationMs: 3000,
+        },
+      },
+      failureHandlers,
+      { eventSink: { ownerId: "owner_fail", emit: (frame) => void failureFrames.push(frame) } },
+    );
+    await waitFor(() => failureFrames.length === 1);
+    expect(failureFrames[0]).toMatchObject({
+      type: "external-subscription-closed",
+      subscriptionId: "sub_fail",
+      reason: "poll_failed",
+      message: "log unavailable",
+    });
+    expect(failureManager.size()).toBe(0);
+
+    const idle = createEventService();
+    const durationManager = createExternalApiSubscriptionManager({
+      createSubscriptionId: () => "sub_duration",
+    });
+    const durationHandlers = createExternalApiServiceHandlers({
+      service: idle.service,
+      allowedWorkspaces: [WORKSPACE],
+      subscriptions: durationManager,
+    });
+    const durationFrames: ExternalApiSubscriptionFrame[] = [];
+    await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: 2,
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          pollIntervalMs: 1000,
+          maxEvents: 5,
+          maxDurationMs: 30,
+        },
+      },
+      durationHandlers,
+      { eventSink: { ownerId: "owner_duration", emit: (frame) => void durationFrames.push(frame) } },
+    );
+    await waitFor(() => durationFrames.length === 1);
+    expect(durationFrames[0]).toMatchObject({
+      type: "external-subscription-closed",
+      subscriptionId: "sub_duration",
+      reason: "max_duration",
+    });
+    expect(idle.readSessionEvents).not.toHaveBeenCalled();
+    expect(durationManager.size()).toBe(0);
+  });
+
+  it("cancels active subscriptions when the event sink signal aborts", async () => {
+    const fake = createEventService();
+    const manager = createExternalApiSubscriptionManager();
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+      subscriptions: manager,
+    });
+    const established = establishExternalApiConnection(helloMessage(), {
+      serverVersion: "9.9.9",
+      connectionId: "conn_abort",
+    });
+    expect(established.ok).toBe(true);
+    if (!established.ok) return;
+
+    const abortController = new AbortController();
+    const frames: ExternalApiSubscriptionFrame[] = [];
+    await dispatchExternalApiRequest(
+      established.connection,
+      {
+        type: "external-request",
+        id: 1,
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          pollIntervalMs: 1000,
+          maxDurationMs: 5000,
+        },
+      },
+      handlers,
+      {
+        eventSink: {
+          ownerId: "owner_abort",
+          signal: abortController.signal,
+          emit: (frame) => void frames.push(frame),
+        },
+      },
+    );
+    expect(manager.size()).toBe(1);
+    abortController.abort();
+    expect(manager.size()).toBe(0);
+    await new Promise((resolveWait) => setTimeout(resolveWait, 30));
+    expect(frames).toHaveLength(0);
+  });
+});
+
+describe("external API stdio event subscription push", () => {
+  const servers: ExternalApiStdioServer[] = [];
+  afterEach(() => {
+    for (const server of servers.splice(0)) server.dispose();
+  });
+
+  function startStdio(
+    handlers: ReturnType<typeof createExternalApiServiceHandlers>,
+    extra = {},
+  ) {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const reader = createLineReader(output);
+    const server = createExternalApiStdioServer({
+      input,
+      output,
+      handlers,
+      serverVersion: "9.9.9",
+      connectionId: "conn_stdio_sub",
+      ...extra,
+    });
+    servers.push(server);
+    return { input, output, reader, server };
+  }
+
+  it("pushes external-event frames after the response and cleans up on unsubscribe/dispose", async () => {
+    const fake = createEventService();
+    const manager = createExternalApiSubscriptionManager();
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+      subscriptions: manager,
+    });
+    const { input, reader, server } = startStdio(handlers);
+
+    input.write(JSON.stringify(helloMessage({ capabilities: ["events.subscribe"] })) + "\n");
+    await reader.next();
+    expect(server.getConnection()?.enabledCapabilities).toEqual(["events.subscribe"]);
+
+    input.write(
+      JSON.stringify({
+        type: "external-request",
+        id: "sub-1",
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          pollIntervalMs: 15,
+          maxEvents: 10,
+          maxDurationMs: 3000,
+        },
+      }) + "\n",
+    );
+    const subscribeResponse = (await reader.next()) as {
+      type: string;
+      id: string;
+      result: ExternalApiEventsSubscribeResult;
+    };
+    expect(subscribeResponse).toMatchObject({
+      type: "external-response",
+      id: "sub-1",
+      result: { sessionId: "sess_1", pollIntervalMs: 15, maxEvents: 10, maxDurationMs: 3000 },
+    });
+    const subscriptionId = subscribeResponse.result.subscriptionId;
+    expect(manager.size()).toBe(1);
+
+    fake.addEvent(makeEvent(7));
+    const eventFrame = (await reader.next()) as ExternalApiSubscriptionFrame;
+    expect(eventFrame).toMatchObject({
+      type: "external-event",
+      subscriptionId,
+      event: { eventId: "evt_sess_1_7", seq: 7 },
+    });
+
+    input.write(
+      JSON.stringify({
+        type: "external-request",
+        id: "unsub-1",
+        method: EXTERNAL_API_METHODS.eventsUnsubscribe,
+        params: { subscriptionId },
+      }) + "\n",
+    );
+    const unsubscribeResponse = await reader.next();
+    expect(unsubscribeResponse).toMatchObject({
+      type: "external-response",
+      id: "unsub-1",
+      result: { subscriptionId, closed: true },
+    });
+    expect(manager.size()).toBe(0);
+
+    // 新订阅在 stdio 关闭时也要清理，不留悬挂轮询定时器。
+    input.write(
+      JSON.stringify({
+        type: "external-request",
+        id: "sub-2",
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: {
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: "sess_1",
+          pollIntervalMs: 1000,
+          maxDurationMs: 5000,
+        },
+      }) + "\n",
+    );
+    const secondSubscribe = await reader.next();
+    expect(secondSubscribe).toMatchObject({ type: "external-response", id: "sub-2" });
+    expect(manager.size()).toBe(1);
+    server.dispose();
+    expect(manager.size()).toBe(0);
+  });
+});
+
+describe("external API HTTP event subscription SSE", () => {
+  let httpServer: ExternalApiHttpServer | undefined;
+
+  afterEach(async () => {
+    await httpServer?.close();
+    httpServer = undefined;
+  });
+
+  it("requires auth, rejects non-subscribe requests, and streams frames over SSE", async () => {
+    const fake = createEventService([makeEvent(3), makeEvent(4)]);
+    const manager = createExternalApiSubscriptionManager();
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+      serverVersion: "9.9.9",
+      subscriptions: manager,
+    });
+    httpServer = createExternalApiHttpServer({
+      handlers,
+      authToken: "secret-token",
+      host: "127.0.0.1",
+      port: 0,
+      serverVersion: "9.9.9",
+    });
+    const address = await httpServer.listen();
+    const base = `http://${address.host}:${address.port}`;
+
+    const noAuth = await postJson(
+      `${base}/v1/events`,
+      undefined,
+      { type: "external-request", id: 1, method: EXTERNAL_API_METHODS.eventsSubscribe, params: {} },
+    );
+    expect(noAuth.status).toBe(401);
+    expect(errorFrom(noAuth.body).code).toBe(EXTERNAL_API_ERROR_CODES.unauthorized);
+
+    const hello = await postJson(
+      `${base}/v1/hello`,
+      "secret-token",
+      helloMessage({ capabilities: ["events.subscribe"] }),
+    );
+    expect(hello.status).toBe(200);
+    const connectionId = (hello.body as { connectionId: string }).connectionId;
+    const rpcHeaders = { "x-zcode-external-connection-id": connectionId };
+
+    const wrongMethod = await postJson(
+      `${base}/v1/events`,
+      "secret-token",
+      { type: "external-request", id: 1, method: EXTERNAL_API_METHODS.serverInfo, params: {} },
+      rpcHeaders,
+    );
+    expect(wrongMethod.status).toBe(400);
+    expect(errorFrom(wrongMethod.body).code).toBe(EXTERNAL_API_ERROR_CODES.invalidRequest);
+
+    const missingCapability = await postJson(
+      `${base}/v1/rpc`,
+      "secret-token",
+      {
+        type: "external-request",
+        id: 2,
+        method: EXTERNAL_API_METHODS.eventsSubscribe,
+        params: { workspace: { workspacePath: WORKSPACE }, sessionId: "sess_1" },
+      },
+      rpcHeaders,
+    );
+    // /v1/rpc 是一次性请求，不提供事件推送出口：不能静默建立无出口订阅。
+    expect(missingCapability.status).toBe(403);
+    expect(errorFrom(missingCapability.body).code).toBe(
+      EXTERNAL_API_ERROR_CODES.capabilityUnavailable,
+    );
+
+    const abortController = new AbortController();
+    const response = await withTimeout(
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret-token",
+          ...rpcHeaders,
+        },
+        body: JSON.stringify({
+          type: "external-request",
+          id: "sse-1",
+          method: EXTERNAL_API_METHODS.eventsSubscribe,
+          params: {
+            workspace: { workspacePath: WORKSPACE },
+            sessionId: "sess_1",
+            afterSeq: 2,
+            limit: 1,
+            pollIntervalMs: 10,
+            maxEvents: 2,
+            maxDurationMs: 3000,
+          },
+        }),
+        signal: abortController.signal,
+      }),
+      3000,
+      "SSE connect",
+    );
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    const text = await withTimeout(response.text(), 3000, "SSE body");
+    const frames = parseSseFrames(text);
+    expect(frames.map((frame) => frame.event)).toEqual([
+      "external-response",
+      "external-event",
+      "external-event",
+      "external-subscription-closed",
+    ]);
+    expect(frames[0]!.data).toMatchObject({
+      type: "external-response",
+      id: "sse-1",
+      result: { sessionId: "sess_1", afterSeq: 2, maxEvents: 2 },
+    });
+    expect(frames[1]!.data).toMatchObject({ type: "external-event", event: { seq: 3 } });
+    expect(frames[2]!.data).toMatchObject({ type: "external-event", event: { seq: 4 } });
+    expect(frames[3]!.data).toMatchObject({
+      type: "external-subscription-closed",
+      reason: "max_events",
+    });
+    expect(manager.size()).toBe(0);
+  });
+
+  it("cleans up subscriptions when the SSE client disconnects", async () => {
+    const fake = createEventService();
+    const manager = createExternalApiSubscriptionManager();
+    const handlers = createExternalApiServiceHandlers({
+      service: fake.service,
+      allowedWorkspaces: [WORKSPACE],
+      serverVersion: "9.9.9",
+      subscriptions: manager,
+    });
+    httpServer = createExternalApiHttpServer({
+      handlers,
+      authToken: "secret-token",
+      host: "127.0.0.1",
+      port: 0,
+      serverVersion: "9.9.9",
+    });
+    const address = await httpServer.listen();
+    const base = `http://${address.host}:${address.port}`;
+
+    const hello = await postJson(
+      `${base}/v1/hello`,
+      "secret-token",
+      helloMessage({ capabilities: ["events.subscribe"] }),
+    );
+    const connectionId = (hello.body as { connectionId: string }).connectionId;
+    const abortController = new AbortController();
+    const response = await withTimeout(
+      fetch(`${base}/v1/events`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: "Bearer secret-token",
+          "x-zcode-external-connection-id": connectionId,
+        },
+        body: JSON.stringify({
+          type: "external-request",
+          id: "sse-close",
+          method: EXTERNAL_API_METHODS.eventsSubscribe,
+          params: {
+            workspace: { workspacePath: WORKSPACE },
+            sessionId: "sess_1",
+            pollIntervalMs: 1000,
+            maxEvents: 10,
+            maxDurationMs: 5000,
+          },
+        }),
+        signal: abortController.signal,
+      }),
+      3000,
+      "SSE connect cleanup",
+    );
+    expect(response.status).toBe(200);
+    const { frame, cancel } = await readFirstSseFrame(response);
+    expect(frame.event).toBe("external-response");
+    expect(manager.size()).toBe(1);
+
+    cancel();
+    abortController.abort();
+    await waitFor(() => manager.size() === 0);
+    expect(manager.size()).toBe(0);
   });
 });

@@ -12,7 +12,11 @@ import {
   type ExternalApiResponseMessage,
 } from "@zcode/shared";
 import { ExternalApiRequestError } from "./errors.js";
-import type { ExternalApiConnection, ExternalApiHandlers } from "./types.js";
+import type {
+  ExternalApiConnection,
+  ExternalApiEventSink,
+  ExternalApiHandlers,
+} from "./types.js";
 
 export interface EstablishExternalApiConnectionOptions {
   serverVersion: string;
@@ -100,14 +104,20 @@ export function establishExternalApiConnection(
   return { ok: true, connection, ack };
 }
 
+export interface DispatchExternalApiRequestOptions {
+  /** 可推送 transport 提供的事件帧出口；events/subscribe 依赖它，不复制 dispatcher。 */
+  eventSink?: ExternalApiEventSink;
+}
+
 /**
  * 传输无关请求分派：参数/能力/结果校验与结构化错误只在这里实现一次。
- * 传输层只负责传入已经握手固定的 connection。
+ * 传输层只负责传入已经握手固定的 connection 与可选的推送出口。
  */
 export async function dispatchExternalApiRequest(
   connection: ExternalApiConnection,
   rawRequest: unknown,
   handlers: ExternalApiHandlers,
+  options: DispatchExternalApiRequestOptions = {},
 ): Promise<ExternalApiResponseMessage | ExternalApiErrorMessage> {
   const parsedRequest = externalApiRequestMessageSchema.safeParse(rawRequest);
   if (!parsedRequest.success) {
@@ -168,7 +178,10 @@ export async function dispatchExternalApiRequest(
   }
 
   try {
-    const result = await handler.handle(parsedParams, { connection });
+    const result = await handler.handle(parsedParams, {
+      connection,
+      ...(options.eventSink !== undefined ? { eventSink: options.eventSink } : {}),
+    });
     if (!handler.resultSchema) {
       return { type: "external-response", id, result };
     }

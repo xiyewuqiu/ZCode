@@ -25,6 +25,7 @@
     "prepare:browser-import-helper": "node scripts/build-windows-browser-import-helper.mjs",
     "build:no-runtime-assets": "pnpm prepare:build-meta && node scripts/run-production-build.mjs",
     "build": "pnpm prepare:runtime-assets && pnpm run build:no-runtime-assets",
+    "preflight:platform": "node scripts/platform-package-preflight.mjs",
     "package:inno": "node scripts/build-inno-installer.mjs",
     "test:browser-background-activity-smoke": "electron scripts/browser-background-activity-smoke.mjs",
     "test:browser-hidden-guest-screenshot-smoke": "electron scripts/browser-hidden-guest-screenshot-smoke.mjs",

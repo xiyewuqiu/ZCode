@@ -2679,6 +2679,7 @@ exceptions:
       - packages/server/src/external-api/http.ts
       - packages/server/src/external-api/index.ts
       - packages/server/src/external-api/stdio.ts
+      - packages/server/src/external-api/subscriptions.ts
       - packages/server/src/external-api/types.ts
       - packages/shared/src/zcode-protocol/external-api.ts
     expires: 2027-06-30

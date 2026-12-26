@@ -1,5 +1,9 @@
 import { keyringPlatformPackage } from "../../../scripts/stage-credential-keyring.mjs";
 const SUPPORTED_DESKTOP_PLATFORM_KEYS = [
+  "darwin-arm64",
+  "darwin-x64",
+  "linux-arm64",
+  "linux-x64",
   "win32-arm64",
   "win32-x64",
 ];
@@ -39,8 +43,12 @@ const SHARP_VARIANT_PACKAGES = [
 ];
 
 const SHARP_VARIANTS_BY_PLATFORM = {
-  "win32-x64": ["sharp-win32-x64"],
+  "darwin-arm64": ["sharp-darwin-arm64", "sharp-libvips-darwin-arm64"],
+  "darwin-x64": ["sharp-darwin-x64", "sharp-libvips-darwin-x64"],
+  "linux-arm64": ["sharp-linux-arm64", "sharp-libvips-linux-arm64"],
+  "linux-x64": ["sharp-linux-x64", "sharp-libvips-linux-x64"],
   "win32-arm64": ["sharp-win32-arm64"],
+  "win32-x64": ["sharp-win32-x64"],
 };
 
 function assertSupportedTargetPlatformKey(targetPlatformKey) {
@@ -112,6 +120,7 @@ export function parseAsarListWithPackState(output) {
 
 function isNativeRuntimeFile(path, targetPlatformKey) {
   if (/\.(?:node|dll|dylib|exe|wasm)$/i.test(path)) return true;
+  if (/\.so(?:\.\d+)*$/i.test(path)) return true;
   return path === `/node_modules/node-pty/prebuilds/${targetPlatformKey}/spawn-helper`;
 }
 

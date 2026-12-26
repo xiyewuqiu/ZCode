@@ -12,7 +12,11 @@ import {
   dispatchExternalApiRequest,
   establishExternalApiConnection,
 } from "./dispatcher.js";
-import type { ExternalApiConnection, ExternalApiHandlers } from "./types.js";
+import type {
+  ExternalApiConnection,
+  ExternalApiEventSink,
+  ExternalApiHandlers,
+} from "./types.js";
 
 export const EXTERNAL_API_STDIO_MAX_LINE_BYTES = 1024 * 1024;
 
@@ -56,32 +60,44 @@ export function createExternalApiStdioServer(
   let stopped = false;
   let outputEnded = false;
   let queue: Promise<void> = Promise.resolve();
+  /** 所有协议帧（响应 + 订阅推送）串行写回，避免并发写坏 NDJSON。 */
+  let writeChain: Promise<void> = Promise.resolve();
+  let subscriptionAbort: AbortController | undefined;
+  let eventSink: ExternalApiEventSink | undefined;
   let resolveClosed!: () => void;
   const closed = new Promise<void>((resolve) => {
     resolveClosed = resolve;
   });
 
   const writeLine = (message: unknown): Promise<void> => {
-    if (stopped || outputEnded || output.destroyed || output.writableEnded) return Promise.resolve();
     const line = JSON.stringify(message) + "\n";
-    if (output.write(line)) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      const onDrain = () => {
-        output.off("close", onClose);
-        resolve();
-      };
-      const onClose = () => {
-        output.off("drain", onDrain);
-        resolve();
-      };
-      output.once("drain", onDrain);
-      output.once("close", onClose);
+    const task = writeChain.then(() => {
+      if (stopped || outputEnded || output.destroyed || output.writableEnded) return;
+      if (output.write(line)) return;
+      return new Promise<void>((resolve) => {
+        const onDrain = () => {
+          output.off("close", onClose);
+          resolve();
+        };
+        const onClose = () => {
+          output.off("drain", onDrain);
+          resolve();
+        };
+        output.once("drain", onDrain);
+        output.once("close", onClose);
+      });
     });
+    writeChain = task.catch(() => undefined);
+    return task;
   };
 
   const stop = (endOutput: boolean): void => {
     if (stopped) return;
     stopped = true;
+    // 先 abort 订阅作用域：管理器静默清理轮询，不尝试往已关闭的 stdout 写引用帧。
+    subscriptionAbort?.abort();
+    subscriptionAbort = undefined;
+    eventSink = undefined;
     accepting = false;
     input.off("data", onData);
     input.off("end", onInputEnd);
@@ -136,6 +152,12 @@ export function createExternalApiStdioServer(
       }
       connection = established.connection;
       phase = "connected";
+      subscriptionAbort = new AbortController();
+      eventSink = {
+        ownerId: `stdio:${connection.connectionId}`,
+        signal: subscriptionAbort.signal,
+        emit: (frame) => writeLine(frame),
+      };
       await writeLine(established.ack);
       return;
     }
@@ -155,7 +177,12 @@ export function createExternalApiStdioServer(
       );
       return;
     }
-    const response = await dispatchExternalApiRequest(connection, raw, handlers);
+    const response = await dispatchExternalApiRequest(
+      connection,
+      raw,
+      handlers,
+      eventSink !== undefined ? { eventSink } : {},
+    );
     await writeLine(response);
   };
 

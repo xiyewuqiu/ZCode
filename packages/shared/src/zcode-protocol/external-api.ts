@@ -13,6 +13,8 @@ export const EXTERNAL_API_METHODS = {
   sessionsList: "sessions/list",
   sessionsRead: "sessions/read",
   eventsRead: "events/read",
+  eventsSubscribe: "events/subscribe",
+  eventsUnsubscribe: "events/unsubscribe",
   inputSend: "input/send",
   approvalsRespond: "approvals/respond",
 } as const;
@@ -22,6 +24,7 @@ export type ExternalApiMethod = (typeof EXTERNAL_API_METHODS)[keyof typeof EXTER
 export const EXTERNAL_API_CAPABILITIES = {
   sessionsRead: "sessions.read",
   eventsRead: "events.read",
+  eventsSubscribe: "events.subscribe",
   inputWrite: "input.write",
   approvalsRespond: "approvals.respond",
 } as const;
@@ -31,6 +34,7 @@ export type ExternalApiCapability =
 export const EXTERNAL_API_SUPPORTED_CAPABILITIES = [
   EXTERNAL_API_CAPABILITIES.sessionsRead,
   EXTERNAL_API_CAPABILITIES.eventsRead,
+  EXTERNAL_API_CAPABILITIES.eventsSubscribe,
   EXTERNAL_API_CAPABILITIES.inputWrite,
   EXTERNAL_API_CAPABILITIES.approvalsRespond,
 ] as const;
@@ -124,15 +128,6 @@ export const externalApiErrorMessageSchema = z
   })
   .strict();
 export type ExternalApiErrorMessage = z.infer<typeof externalApiErrorMessageSchema>;
-
-export const externalApiMessageSchema = z.discriminatedUnion("type", [
-  externalApiHelloMessageSchema,
-  externalApiHelloAckMessageSchema,
-  externalApiRequestMessageSchema,
-  externalApiResponseMessageSchema,
-  externalApiErrorMessageSchema,
-]);
-export type ExternalApiMessage = z.infer<typeof externalApiMessageSchema>;
 
 export function externalApiZodIssues(error: z.ZodError, limit = 20): string[] {
   return error.issues
@@ -364,6 +359,122 @@ export const externalApiEventsReadResultSchema = z
   .strict();
 export type ExternalApiEventsReadResult = z.infer<typeof externalApiEventsReadResultSchema>;
 
+// ── 事件订阅（轮询式有界推送，复用 events/read 的既有事件源）──
+// 订阅不是内核级实时推送：当前依赖 IZCodeAgentService.readSessionEvents 按 pollIntervalMs
+// 轮询既有事件日志并推进 afterSeq 水位；不存在第二套事件状态与无限内存队列。
+
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_DEFAULT_POLL_INTERVAL_MS = 1000 as const;
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_POLL_INTERVAL_MS = 10 as const;
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_POLL_INTERVAL_MS = 60_000 as const;
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_DEFAULT_MAX_EVENTS = 1000 as const;
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_EVENTS = 1000 as const;
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_DEFAULT_MAX_DURATION_MS = 5 * 60 * 1000;
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_MAX_DURATION_MS = 10 as const;
+export const EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_DURATION_MS = 60 * 60 * 1000;
+
+export const externalApiEventsSubscribeParamsSchema = z
+  .object({
+    workspace: externalApiWorkspaceTargetSchema,
+    sessionId: z.string().trim().min(1).max(256),
+    afterSeq: z.number().int().nonnegative().optional(),
+    // 单次轮询最多读取的事件条数，沿用 events/read 上限。
+    limit: z.number().int().positive().max(500).optional(),
+    pollIntervalMs: z
+      .number()
+      .int()
+      .min(EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_POLL_INTERVAL_MS)
+      .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_POLL_INTERVAL_MS)
+      .optional(),
+    // 订阅生命周期内累计推送的事件上限；达到后发 external-subscription-closed(max_events)。
+    maxEvents: z
+      .number()
+      .int()
+      .positive()
+      .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_EVENTS)
+      .optional(),
+    // 绝对时长上限，避免长连接/订阅无限存活；达到后发 closed(max_duration)。
+    maxDurationMs: z
+      .number()
+      .int()
+      .min(EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_MAX_DURATION_MS)
+      .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_DURATION_MS)
+      .optional(),
+  })
+  .strict();
+export type ExternalApiEventsSubscribeParams = z.infer<
+  typeof externalApiEventsSubscribeParamsSchema
+>;
+
+export const externalApiEventsSubscribeResultSchema = z
+  .object({
+    subscriptionId: z.string().trim().min(1).max(256),
+    sessionId: z.string().trim().min(1),
+    afterSeq: z.number().int().nonnegative(),
+    pollIntervalMs: z.number().int().positive(),
+    maxEvents: z.number().int().positive(),
+    maxDurationMs: z.number().int().positive(),
+  })
+  .strict();
+export type ExternalApiEventsSubscribeResult = z.infer<
+  typeof externalApiEventsSubscribeResultSchema
+>;
+
+export const externalApiEventsUnsubscribeParamsSchema = z
+  .object({
+    subscriptionId: z.string().trim().min(1).max(256),
+  })
+  .strict();
+export type ExternalApiEventsUnsubscribeParams = z.infer<
+  typeof externalApiEventsUnsubscribeParamsSchema
+>;
+
+export const externalApiEventsUnsubscribeResultSchema = z
+  .object({
+    subscriptionId: z.string().trim().min(1).max(256),
+    closed: z.boolean(),
+  })
+  .strict();
+export type ExternalApiEventsUnsubscribeResult = z.infer<
+  typeof externalApiEventsUnsubscribeResultSchema
+>;
+
+export const externalApiEventNotificationMessageSchema = z
+  .object({
+    type: z.literal("external-event"),
+    subscriptionId: z.string().trim().min(1).max(256),
+    event: externalApiEventSchema,
+  })
+  .strict();
+export type ExternalApiEventNotificationMessage = z.infer<
+  typeof externalApiEventNotificationMessageSchema
+>;
+
+export const EXTERNAL_API_SUBSCRIPTION_CLOSE_REASONS = [
+  "max_events",
+  "max_duration",
+  "connection_closed",
+  "cancelled",
+  "poll_failed",
+] as const;
+export const externalApiSubscriptionCloseReasonSchema = z.enum(
+  EXTERNAL_API_SUBSCRIPTION_CLOSE_REASONS,
+);
+export type ExternalApiSubscriptionCloseReason = z.infer<
+  typeof externalApiSubscriptionCloseReasonSchema
+>;
+
+export const externalApiSubscriptionClosedMessageSchema = z
+  .object({
+    type: z.literal("external-subscription-closed"),
+    subscriptionId: z.string().trim().min(1).max(256),
+    reason: externalApiSubscriptionCloseReasonSchema,
+    message: z.string().min(1).max(1024).optional(),
+  })
+  .strict();
+export type ExternalApiSubscriptionClosedMessage = z.infer<
+  typeof externalApiSubscriptionClosedMessageSchema
+>;
+
 export const externalApiCommandAckStatusSchema = z.enum([
   "accepted",
   "duplicate",
@@ -441,3 +552,14 @@ export const externalApiApprovalsRespondResultSchema = z
 export type ExternalApiApprovalsRespondResult = z.infer<
   typeof externalApiApprovalsRespondResultSchema
 >;
+
+export const externalApiMessageSchema = z.discriminatedUnion("type", [
+  externalApiHelloMessageSchema,
+  externalApiHelloAckMessageSchema,
+  externalApiRequestMessageSchema,
+  externalApiResponseMessageSchema,
+  externalApiErrorMessageSchema,
+  externalApiEventNotificationMessageSchema,
+  externalApiSubscriptionClosedMessageSchema,
+]);
+export type ExternalApiMessage = z.infer<typeof externalApiMessageSchema>;

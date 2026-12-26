@@ -4,21 +4,46 @@ import { dirname, resolve } from "node:path";
 
 const require = createRequire(import.meta.url);
 
+export function resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetPlatform }) {
+  const platformKey = targetPlatform.key;
+  if (targetPlatform.os === "linux") {
+    const sourcePackageName = `@lydell/node-pty-${platformKey}`;
+    try {
+      return resolveSourceNodePtyPrebuildPath({ sourcePackageName, platformKey });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`缺少 ${sourcePackageName}，无法为 ${platformKey} 打包 node-pty: ${message}`);
+    }
+  }
+
+  // macOS 的 node-pty 包自带 prebuilds/darwin-*；Windows 也直接使用自身 prebuild。
+  // 打包前必须确认目标架构存在，避免生成缺少终端运行时的坏包。
+  const nodePtyPackageRoot = dirname(
+    require.resolve("node-pty/package.json", { paths: [desktopPackageRoot] }),
+  );
+  const binaryPath = resolve(nodePtyPackageRoot, "prebuilds", platformKey, "pty.node");
+  if (!existsSync(binaryPath)) {
+    throw new Error(`缺少 node-pty 预编译产物: ${binaryPath}`);
+  }
+  return binaryPath;
+}
+
 export function restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }) {
   if (targetPlatform.os !== "linux") {
+    // macOS/Windows 的 node-pty 包自带对应 prebuild；仍然校验存在性，缺失时立即失败。
+    resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetPlatform });
     console.log(`[beforePack] node-pty prebuild restore skipped for ${targetPlatform.key}`);
     return;
   }
 
   const platformKey = targetPlatform.key;
-  const sourcePackageName = `@lydell/node-pty-${platformKey}`;
   let sourceBinaryPath;
 
   try {
-    sourceBinaryPath = resolveSourceNodePtyPrebuildPath({ sourcePackageName, platformKey });
+    sourceBinaryPath = resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetPlatform });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`缺少 ${sourcePackageName}，无法为 ${platformKey} 打包 node-pty: ${message}`);
+    throw new Error(`缺少 @lydell/node-pty-${platformKey}，无法为 ${platformKey} 打包 node-pty: ${message}`);
   }
 
   const nodePtyPackageRoot = dirname(

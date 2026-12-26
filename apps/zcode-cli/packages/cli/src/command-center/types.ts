@@ -106,10 +106,19 @@ export type CommandCenterCheckpoint = {
   scope: string;
 };
 
+/** `/resume` 只读预览行，与 TUI `TuiSelectionPreviewEntry` 结构一致。 */
+export type CommandCenterSessionPreviewEntry = {
+  role?: string;
+  text: string;
+  time?: string;
+};
+
 export type CommandCenterSession = {
   directory: string;
   id: string;
   parentId?: string;
+  /** 可选：最近消息只读预览；老 Host / 读取失败时缺省，TUI 退回 secondary + meta。 */
+  preview?: readonly CommandCenterSessionPreviewEntry[];
   title: string;
   updatedAt: Date | number | string;
 };

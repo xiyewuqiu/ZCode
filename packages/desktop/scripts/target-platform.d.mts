@@ -10,5 +10,11 @@ export interface TargetPlatform {
   npmLibc?: "glibc";
 }
 
+export interface ResolveTargetPlatformOptions {
+  os?: string;
+  arch?: string;
+}
+
+export function resolveTargetPlatform(options?: ResolveTargetPlatformOptions): TargetPlatform;
 export function getTargetPlatform(): TargetPlatform;
 export function resolvePlatformKeyForPackagedApp(): string;

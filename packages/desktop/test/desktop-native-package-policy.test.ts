@@ -30,12 +30,30 @@ describe("desktop native package policy", () => {
     expect(patterns).not.toContain("!node_modules/node-pty/prebuilds/win32-x64/**");
   });
 
-  it("非 Windows 目标平台应显式拒绝", () => {
-    expect(() => createDesktopNativePackagePrunePatterns("darwin-arm64")).toThrow(
+  it("应为 macOS/Linux 目标平台生成裁剪策略并拒绝未知平台", () => {
+    for (const targetPlatformKey of ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]) {
+      const patterns = createDesktopNativePackagePrunePatterns(targetPlatformKey);
+      expect(patterns).toContain("!node_modules/@napi-rs/canvas/**");
+      expect(patterns).toContain("!node_modules/node-pty/build/**");
+      expect(patterns).not.toContain(`!node_modules/node-pty/prebuilds/${targetPlatformKey}/**`);
+    }
+    expect(() => createDesktopNativePackagePrunePatterns("freebsd-x64")).toThrow(
       "不支持的桌面目标平台",
     );
-    expect(() => createDesktopNativePackagePrunePatterns("linux-x64")).toThrow(
-      "不支持的桌面目标平台",
+  });
+
+  it("应只保留目标 macOS/Linux 架构的 @img/sharp 变体", () => {
+    expect(createDesktopNativePackagePrunePatterns("darwin-arm64")).not.toContain(
+      "!node_modules/@img/sharp-darwin-arm64/**",
+    );
+    expect(createDesktopNativePackagePrunePatterns("darwin-arm64")).toContain(
+      "!node_modules/@img/sharp-darwin-x64/**",
+    );
+    expect(createDesktopNativePackagePrunePatterns("linux-x64")).not.toContain(
+      "!node_modules/@img/sharp-linux-x64/**",
+    );
+    expect(createDesktopNativePackagePrunePatterns("linux-x64")).toContain(
+      "!node_modules/@img/sharp-linux-arm64/**",
     );
   });
 

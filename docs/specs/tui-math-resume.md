@@ -2,7 +2,9 @@
 
 > 状态：执行中（2026-12-26）。Wave 1.7（`docs/specs/desktop-agent-evolution.md` §6）在 TUI 侧的
 > 落地切片：LaTeX→Unicode 展示、`/resume` 只读预览、图片能力探测结论。
-> 实现范围只有 `apps/zcode-cli/packages/tui`。
+> 展示实现位于 `apps/zcode-cli/packages/tui`；`/resume` 预览数据源位于
+> `apps/zcode-cli/packages/bootstrap/src/sessions.ts` 与
+> `apps/zcode-cli/packages/cli/src/tui-command-data.ts` / `command-center/`。
 
 ## 行为
 
@@ -100,13 +102,30 @@ selection.items ──► filterSelectionItems（既有筛选，不变）
 - 空历史（`items` 为空或被筛选清空）：只显示既有 `emptyMessage`，不渲染预览块。
 - 长文本：单行按面板内容宽度 `truncateDisplay` 截断，最多 4 行，超出部分丢弃（不折行、不撑高）。
 
-缺口（本项未闭合，需要 CLI 侧配合，不在 TUI 改动范围内）：
+### CLI/bootstrap 预览数据源（实现契约）
 
-- 最近 N 条消息的角色/摘要/时间需要由 CLI 在 `sessionToSelectionItem` 里填
-  `preview: TuiSelectionPreviewEntry[]`（角色、时间、摘要各字段已就绪）。数据源是
-  `SessionStorePort` 的既有历史读取，TUI 不建第二份会话存储。
-- 在 CLI 未填 `preview` 之前，预览区显示的是既有 session 元数据（完整 id/目录/时间/分叉来源），
-  不是模型编造的内容，也不冒充消息预览。
+- 数据源：`listZCodeSessions`（`packages/bootstrap/src/sessions.ts`）在 `listSessions` 之后复用同一个
+  `SessionStorePort`，按会话调用 `messages({ sessionID, contentProfile: "index" })`，从尾部反推最多
+  `SESSION_PREVIEW_MESSAGE_LIMIT = 4` 条可见消息，投影为
+  `SessionPreviewEntry { role?, time?, text }`（role 为 `user` / `agent`）。不新增状态存储。
+- 摘要规则：文本 part 用空格合并、空白折叠；整条摘要最多 `SESSION_PREVIEW_TEXT_MAX_CHARS = 120`
+  字符，超出截断并补 `...`；时间取消息 `time.created` 的 UTC `HH:MM`（与既有 `formatTime` 的
+  UTC ISO 口径一致）；输出保持时间正序。
+- 可见性过滤：只取真实用户输入（`getConversationMessageProjectionPolicy === "realUserInput"`）和
+  可见 assistant 输出（`"visibleAssistant"`）；compact summary、goal 续跑、后台通知等模型上下文
+  不进入预览；没有文本正文的消息（仅工具/推理）跳过。用户消息附件按既有 transcript 口径显示为
+  `[Attached file: …]` / `[Selected agent: …]`。
+- 性能边界：`SessionStorePort.messages` 没有 limit 参数，因此只为最近更新的前
+  `SESSION_PREVIEW_MAX_SESSIONS = 10` 个会话读取预览；其余会话保留 `secondary + meta` 回退，
+  避免为 50 个会话读全量历史造成启动卡顿。读取使用既有的 `contentProfile: "index"` 轻量投影
+  （SQL 侧裁掉 reasoning / tool 大正文），只读不写、不用于恢复模型上下文。
+- 透传：`listSessionsForTui` 对 bootstrap 返回的可选 `preview`（或注入的 `deps.listSessions` 结果）
+  做运行时形状校验，挂到 `CommandCenterSession.preview`；`sessionToSelectionItem` 仅在预览非空时
+  写入 `TuiSelectionItem.preview`。
+- 兼容与回退：`preview` 是 additive optional 字段，不改变 `listZCodeSessions` 既有字段与顺序；
+  旧 Host / 注入的 `listSessions` 不返回预览、字段形状不完整或单个会话 `messages()` 抛错时，
+  不报错、不猜内容，该会话交给 TUI 走既有 `secondary + meta` 展示，空预览不渲染预览块。
+  筛选、排序、`selectedIndex` 与 Enter 恢复语义均不受影响。
 
 ## 图片：探测结论（未实现）
 

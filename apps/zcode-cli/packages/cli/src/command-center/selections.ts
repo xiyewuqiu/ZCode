@@ -21,14 +21,30 @@ export function buildSessionSelection(sessions: CommandCenterSession[]): TuiSele
 
 function sessionToSelectionItem(session: CommandCenterSession): TuiSelectionItem {
   const forkMeta = session.parentId ? `fork of ${shortId(session.parentId)}` : "root";
+  const preview = sessionPreviewEntries(session);
   return {
     command: `/resume ${session.id}`,
     id: session.id,
     keywords: [session.directory, session.title, session.parentId ?? ""],
     meta: `${formatTime(session.updatedAt)} | ${forkMeta}`,
+    ...(preview ? { preview } : {}),
     primary: session.title || session.id,
     secondary: `${shortId(session.id)} | ${session.directory}`,
   };
+}
+
+/**
+ * 只读消息预览：只接受调用方给出的非空摘要；没有预览（旧 Host / 读取失败）时不填 `preview`，
+ * 让 TUI 继续展示 `secondary + meta` 元数据，不猜内容也不报错。
+ */
+function sessionPreviewEntries(
+  session: CommandCenterSession,
+): readonly { role?: string; text: string; time?: string }[] | undefined {
+  if (!Array.isArray(session.preview)) return undefined;
+  const entries = session.preview.filter(
+    (entry) => entry && typeof entry.text === "string" && entry.text.trim().length > 0,
+  );
+  return entries.length > 0 ? entries : undefined;
 }
 
 export function buildCheckpointSelection(

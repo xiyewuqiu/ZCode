@@ -1,0 +1,105 @@
+name: Desktop Package (macOS/Linux unsigned dir)
+
+# 触发契约：仅手动 workflow_dispatch，不是 push 的副作用。
+# 最小切片入口：只产未签名 dir 包，不发布 Release、不注入签名/公证凭据、不生成更新清单。
+# 真正的正式分发（dmg/zip/AppImage/deb + 签名/公证/双通道更新）留待后续切片。
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "目标系统"
+        type: choice
+        default: linux
+        options:
+          - macos
+          - linux
+      arch:
+        description: "目标架构"
+        type: choice
+        default: x64
+        options:
+          - x64
+          - arm64
+
+concurrency:
+  group: desktop-package-unix-${{ inputs.os }}-${{ inputs.arch }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  package-unix:
+    name: Package ${{ inputs.os }} ${{ inputs.arch }} (unsigned dir)
+    runs-on: ${{ (inputs.os == 'macos' && (inputs.arch == 'arm64' && 'macos-15' || 'macos-15-intel')) || (inputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-22.04') }}
+    timeout-minutes: 180
+    env:
+      ZCODE_ENV: production
+      ZCODE_PREVIEW_IDENTITY: "0"
+      # 未签名平台：禁止 electron-builder 自动发现本机签名身份，凭据只能来自环境变量且本工作流不注入。
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - name: Checkout (shallow)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Restore Electron download caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+            ~/.cache/electron
+            ~/.cache/electron-builder
+          key: electron-${{ runner.os }}-${{ inputs.os }}-${{ inputs.arch }}-${{ hashFiles('packages/desktop/package.json') }}
+          restore-keys: |
+            electron-${{ runner.os }}-
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Package unsigned dir artifact
+        run: pnpm bundle:desktop -- --os ${{ inputs.os }} --arch ${{ inputs.arch }}
+
+      - name: Verify unpacked artifacts
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          dist="packages/desktop/dist"
+          if [ "${{ inputs.os }}" = "macos" ]; then
+            dir="mac"
+            [ "$TARGET_ARCH" = "arm64" ] && dir="mac-arm64"
+            test -d "$dist/$dir"
+            ls -1 "$dist/$dir"/*.app >/dev/null
+          else
+            dir="linux-unpacked"
+            [ "$TARGET_ARCH" = "arm64" ] && dir="linux-arm64-unpacked"
+            test -x "$dist/$dir/zcode"
+            test -f "$dist/$dir/zcode.desktop"
+          fi
+          echo "verified: $dist/$dir"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ inputs.os }}-${{ inputs.arch }}-dir-${{ github.run_id }}
+          path: packages/desktop/dist/**
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

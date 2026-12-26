@@ -34,9 +34,9 @@ function normalizeTargetArch(rawArch) {
   }
 }
 
-export function getTargetPlatform() {
-  const targetOs = process.env.ZCODE_TARGET_OS ?? process.platform;
-  const targetArch = process.env.ZCODE_TARGET_ARCH ?? process.arch;
+export function resolveTargetPlatform(options = {}) {
+  const targetOs = options.os ?? process.env.ZCODE_TARGET_OS ?? process.platform;
+  const targetArch = options.arch ?? process.env.ZCODE_TARGET_ARCH ?? process.arch;
   const os = normalizeTargetOs(targetOs);
   const arch = normalizeTargetArch(targetArch);
 
@@ -50,6 +50,10 @@ export function getTargetPlatform() {
     // 跨平台 prepare 时如果只传 --os/--cpu，npm 仍会按宿主机 libc 判定为不匹配，导致补装失败。
     npmLibc: os === "linux" ? "glibc" : undefined,
   };
+}
+
+export function getTargetPlatform() {
+  return resolveTargetPlatform();
 }
 
 export function resolvePlatformKeyForPackagedApp() {

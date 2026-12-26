@@ -20,7 +20,19 @@ import {
 import { cleanupPackagedSourcemaps } from "./scripts/packaged-sourcemap-cleanup.mjs";
 import { pruneIncompatiblePlatformPackages } from "./scripts/packaged-platform-dependency-prune.mjs";
 import { getTargetPlatform } from "./scripts/target-platform.mjs";
-import { buildAttachmentFileAssociations } from "./scripts/attachment-file-associations.mjs";
+import { buildAttachmentFileAssociations, ATTACHMENT_FILE_ASSOCIATION_GROUPS } from "./scripts/attachment-file-associations.mjs";
+import {
+  assertMacPackagedInfoPlist,
+  assertMacPackagedNodePtyHelper,
+  buildLinuxDesktopEntryFields,
+  finalizeLinuxPackagedAssets,
+  LINUX_DESKTOP_CATEGORY,
+  LINUX_DESKTOP_DESCRIPTION,
+  LINUX_DESKTOP_SYNOPSIS,
+  MAC_APP_CATEGORY,
+  MAC_APP_MINIMUM_SYSTEM_VERSION,
+  runPlatformPackagePreflight,
+} from "./scripts/platform-package-assets.mjs";
 import {
   resolveDesktopArtifactSuffix,
   resolveDesktopProductIdentity,
@@ -401,6 +413,8 @@ export default {
       name: "ZCode",
       email: "dev@zcode.z.ai",
     },
+    // Linux desktop entry 文件名与 Electron 的 app_id/WM_CLASS 对齐，Preview 身份不共用 zcode.desktop。
+    desktopName: `${desktopProductIdentity.linuxExecutableName}.desktop`,
   },
   // macOS 签名阶段会对 Electron Framework 下每个语言包逐个 codesign。
   // 默认全量语言会产生大量 locale.pak 签名调用，显著拉长打包时长。
@@ -444,6 +458,13 @@ export default {
   // 运行时 node_modules 由 beforePack 阶段的白名单闭包一次性组装并随主包直接压入 app.asar。
   beforeBuild: async () => false,
   beforePack: async () => {
+    // 非 Windows 目标先做平台资产与宿主校验：缺 agent bundle/搜索工具/node-pty/icon 时
+    // 在打包前聚合报错，不静默产出坏包（Windows 既有流程保持不变）。
+    if (targetPlatform.os !== "win32") {
+      runTimedSync("beforePack:platformPreflight", () =>
+        runPlatformPackagePreflight({ targetPlatform, desktopPackageRoot }),
+      );
+    }
     runTimedSync("beforePack:restoreTargetNodePtyPrebuild", () =>
       restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }),
     );
@@ -508,6 +529,32 @@ export default {
             resourcesDir: resolvePackagedResourcesDir(context),
             targetPlatform: actualWindowsTarget,
             electronVersion: desktopElectronVersion,
+          }),
+        );
+      }
+      if (context.electronPlatformName === "darwin") {
+        runTimedSync("afterPack:assertMacInfoPlistAssociations", () =>
+          assertMacPackagedInfoPlist({
+            appOutDir: context.appOutDir,
+            schemes: ["zcode"],
+            fileAssociationExtensions: ATTACHMENT_FILE_ASSOCIATION_GROUPS.flatMap(
+              (group) => group.extensions,
+            ),
+          }),
+        );
+        runTimedSync("afterPack:assertMacNodePtyHelper", () =>
+          assertMacPackagedNodePtyHelper({
+            appOutDir: context.appOutDir,
+            targetPlatform,
+          }),
+        );
+      }
+      if (context.electronPlatformName === "linux") {
+        runTimedSync("afterPack:finalizeLinuxPackagedAssets", () =>
+          finalizeLinuxPackagedAssets({
+            appOutDir: context.appOutDir,
+            productIdentity: desktopProductIdentity,
+            targetPlatform,
           }),
         );
       }
@@ -652,6 +699,37 @@ export default {
           },
         }
       : {}),
+  },
+  // macOS 最小切片刻意只产未签名 dir 包：dmg/zip 与签名/公证留待后续切片。
+  // 顶层 protocols / fileAssociations 决定 Info.plist 内容，afterPack 会断言它们确实写入。
+  mac: {
+    target: ["dir"],
+    artifactName: buildDesktopArtifactName("mac"),
+    identity: null,
+    hardenedRuntime: false,
+    gatekeeperAssess: false,
+    notarize: false,
+    icon: "build/icon.png",
+    category: MAC_APP_CATEGORY,
+    minimumSystemVersion: MAC_APP_MINIMUM_SYSTEM_VERSION,
+  },
+  // Linux 最小切片只产 dir 包（AppImage/deb 留待后续切片）；图标、桌面入口与可执行名
+  // 统一由 platform-package-assets.mjs 提供，afterPack 再校验并写入解包目录的 .desktop。
+  linux: {
+    target: ["dir"],
+    artifactName: buildDesktopArtifactName("linux"),
+    executableName: desktopProductIdentity.linuxExecutableName,
+    icon: "build/icon.png",
+    category: LINUX_DESKTOP_CATEGORY,
+    synopsis: LINUX_DESKTOP_SYNOPSIS,
+    description: LINUX_DESKTOP_DESCRIPTION,
+    syncDesktopName: true,
+    desktop: {
+      entry: buildLinuxDesktopEntryFields({
+        productName: desktopProductIdentity.productName,
+        executableName: desktopProductIdentity.linuxExecutableName,
+      }),
+    },
   },
   detectUpdateChannel: false,
 };

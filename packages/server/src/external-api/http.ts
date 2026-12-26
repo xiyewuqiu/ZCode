@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import {
   EXTERNAL_API_ERROR_CODES,
+  EXTERNAL_API_METHODS,
   ZCODE_VERSION,
   type ExternalApiError,
   type ExternalApiErrorMessage,
@@ -16,9 +18,15 @@ import {
   dispatchExternalApiRequest,
   establishExternalApiConnection,
 } from "./dispatcher.js";
-import type { ExternalApiHandlers } from "./types.js";
+import type {
+  ExternalApiConnection,
+  ExternalApiEventSink,
+  ExternalApiHandlers,
+  ExternalApiSubscriptionFrame,
+} from "./types.js";
 
 export const EXTERNAL_API_HTTP_DEFAULT_PORT = 3031;
+export const EXTERNAL_API_HTTP_EVENTS_PATH = "/v1/events";
 export const EXTERNAL_API_HTTP_PORT_ENV = "ZCODE_EXTERNAL_API_PORT";
 export const EXTERNAL_API_HTTP_HOST_ENV = "ZCODE_EXTERNAL_API_HOST";
 export const EXTERNAL_API_CONNECTION_HEADER = "x-zcode-external-connection-id";
@@ -186,6 +194,23 @@ function readConnectionHeader(req: IncomingMessage): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+/** SSE 写回遇到背压时等待 drain/close；不积攒无限待写队列。 */
+function waitDrainOrClose(res: ServerResponse): Promise<void> {
+  if (res.destroyed || res.writableEnded) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      resolve();
+    };
+    res.once("drain", done);
+    res.once("close", done);
+  });
+}
+
+/** 订阅帧先于 SSE 响应初始化时的有界暂存上限（正常时序下用不到，防异常竞态）。 */
+const EXTERNAL_API_SSE_MAX_PENDING_FRAMES = 16;
+
 /**
  * 独立外部 HTTP 入口（node:http，不挂载 Web/内部 RPC/静态资源）。
  * 与 stdio transport 复用同一 dispatcher/handlers/握手协商；这里只做鉴权、连接头、帧读写。
@@ -227,7 +252,12 @@ export function createExternalApiHttpServer(
 
     const method = req.method ?? "GET";
     const pathname = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
-    if (method !== "POST" || (pathname !== "/v1/hello" && pathname !== "/v1/rpc")) {
+    if (
+      method !== "POST" ||
+      (pathname !== "/v1/hello" &&
+        pathname !== "/v1/rpc" &&
+        pathname !== EXTERNAL_API_HTTP_EVENTS_PATH)
+    ) {
       setJsonResponse(
         res,
         404,
@@ -274,52 +304,179 @@ export function createExternalApiHttpServer(
       return;
     }
 
-    const connectionId = readConnectionHeader(req);
-    if (!connectionId) {
-      setJsonResponse(
-        res,
-        400,
-        createExternalApiErrorResponse(
-          createExternalApiError(
-            EXTERNAL_API_ERROR_CODES.connectionNotFound,
-            `Missing ${EXTERNAL_API_CONNECTION_HEADER} header`,
+    const resolveConnection = (): ExternalApiConnection | undefined => {
+      const connectionId = readConnectionHeader(req);
+      if (!connectionId) {
+        setJsonResponse(
+          res,
+          400,
+          createExternalApiErrorResponse(
+            createExternalApiError(
+              EXTERNAL_API_ERROR_CODES.connectionNotFound,
+              `Missing ${EXTERNAL_API_CONNECTION_HEADER} header`,
+            ),
           ),
-        ),
-      );
-      return;
-    }
-    const found = registry.get(connectionId);
-    if (found.expired) {
-      setJsonResponse(
-        res,
-        400,
-        createExternalApiErrorResponse(
-          createExternalApiError(
-            EXTERNAL_API_ERROR_CODES.connectionExpired,
-            "External API connection has expired; handshake again",
-            { connectionId },
+        );
+        return undefined;
+      }
+      const found = registry.get(connectionId);
+      if (found.expired) {
+        setJsonResponse(
+          res,
+          400,
+          createExternalApiErrorResponse(
+            createExternalApiError(
+              EXTERNAL_API_ERROR_CODES.connectionExpired,
+              "External API connection has expired; handshake again",
+              { connectionId },
+            ),
           ),
-        ),
-      );
-      return;
-    }
-    if (!found.connection) {
-      setJsonResponse(
-        res,
-        400,
-        createExternalApiErrorResponse(
-          createExternalApiError(
-            EXTERNAL_API_ERROR_CODES.connectionNotFound,
-            "External API connection not found; handshake first",
-            { connectionId },
+        );
+        return undefined;
+      }
+      if (!found.connection) {
+        setJsonResponse(
+          res,
+          400,
+          createExternalApiErrorResponse(
+            createExternalApiError(
+              EXTERNAL_API_ERROR_CODES.connectionNotFound,
+              "External API connection not found; handshake first",
+              { connectionId },
+            ),
           ),
-        ),
+        );
+        return undefined;
+      }
+      return found.connection;
+    };
+
+    const connection = resolveConnection();
+    if (!connection) return;
+
+    if (pathname === EXTERNAL_API_HTTP_EVENTS_PATH) {
+      const candidate = body.value;
+      const isSubscribeRequest =
+        typeof candidate === "object" &&
+        candidate !== null &&
+        (candidate as { type?: unknown }).type === "external-request" &&
+        (candidate as { method?: unknown }).method === EXTERNAL_API_METHODS.eventsSubscribe;
+      if (!isSubscribeRequest) {
+        setJsonResponse(
+          res,
+          400,
+          createExternalApiErrorResponse(
+            createExternalApiError(
+              EXTERNAL_API_ERROR_CODES.invalidRequest,
+              `POST ${EXTERNAL_API_HTTP_EVENTS_PATH} requires an external-request with method ${EXTERNAL_API_METHODS.eventsSubscribe}`,
+              { method: EXTERNAL_API_METHODS.eventsSubscribe },
+            ),
+          ),
+        );
+        return;
+      }
+
+      // 一次 SSE 流 = 一个订阅推送作用域；流关闭/连接断开时 abort 清理该作用域。
+      const abortController = new AbortController();
+      const ownerId = `http-sse:${connection.connectionId}:${randomUUID()}`;
+      let streamOpen = false;
+      let streamClosed = false;
+      let pendingFrames: ExternalApiSubscriptionFrame[] = [];
+      let writeChain: Promise<void> = Promise.resolve();
+
+      const enqueueWrite = (task: () => Promise<void> | void): Promise<void> => {
+        const next = writeChain.then(task);
+        writeChain = next.catch(() => undefined);
+        return next;
+      };
+      const endStream = (): void => {
+        if (streamClosed) return;
+        streamClosed = true;
+        pendingFrames = [];
+        if (!res.destroyed && !res.writableEnded) res.end();
+      };
+      const abortStream = (): void => {
+        if (streamClosed) return;
+        streamClosed = true;
+        pendingFrames = [];
+        abortController.abort();
+      };
+      const onResponseClose = (): void => abortStream();
+      res.on("close", onResponseClose);
+
+      const writeSseFrame = async (frame: ExternalApiSubscriptionFrame): Promise<void> => {
+        if (streamClosed || res.destroyed || res.writableEnded) return;
+        const chunk = `event: ${frame.type}
+data: ${JSON.stringify(frame)}
+
+`;
+        if (!res.write(chunk)) await waitDrainOrClose(res);
+        if (frame.type === "external-subscription-closed") {
+          // 订阅已自行清理；关闭帧写完后流水线自然结束，避免连接悬挂。
+          endStream();
+        }
+      };
+      const eventSink: ExternalApiEventSink = {
+        ownerId,
+        signal: abortController.signal,
+        emit(frame) {
+          return enqueueWrite(async () => {
+            if (streamClosed) return;
+            if (!streamOpen) {
+              if (pendingFrames.length >= EXTERNAL_API_SSE_MAX_PENDING_FRAMES) {
+                // 极端背压：响应头尚未写出就塞满暂存，直接中止流与订阅，不扩张队列。
+                abortStream();
+                res.destroy();
+                return;
+              }
+              pendingFrames.push(frame);
+              return;
+            }
+            await writeSseFrame(frame);
+          });
+        },
+      };
+
+      const response = await dispatchExternalApiRequest(
+        connection,
+        body.value,
+        options.handlers,
+        { eventSink },
       );
+      if (response.type === "external-error") {
+        res.off("close", onResponseClose);
+        // 客户端在订阅创建期间已断开：清理已完成，不再往已关闭响应写错误体。
+        if (streamClosed || res.destroyed || res.writableEnded) return;
+        abortStream();
+        setJsonResponse(res, responseStatusForError(response.error), response);
+        return;
+      }
+
+      await enqueueWrite(async () => {
+        if (streamClosed) return;
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-store",
+          connection: "keep-alive",
+          "x-accel-buffering": "no",
+        });
+        streamOpen = true;
+        const initial = `event: ${response.type}
+data: ${JSON.stringify(response)}
+
+`;
+        if (!res.write(initial)) await waitDrainOrClose(res);
+        const queued = pendingFrames.splice(0);
+        for (const frame of queued) {
+          if (streamClosed) return;
+          await writeSseFrame(frame);
+        }
+      });
       return;
     }
 
     const response = await dispatchExternalApiRequest(
-      found.connection,
+      connection,
       body.value,
       options.handlers,
     );
