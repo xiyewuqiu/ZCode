@@ -24,6 +24,7 @@ import {
 import { now, readState } from "./browserCommandState.js";
 import type { ControlledView } from "./browserCommandTypes.js";
 import { handlePlaywrightAction } from "./browserPlaywrightExecutor.js";
+import { BROWSER_COMMAND_ERROR_CODES, buildBrowserCommandError } from "./browserCommandResult.js";
 
 export { isAllowedBrowserUrl } from "./browserCommandState.js";
 export type {
@@ -102,13 +103,12 @@ export async function executeBrowserCommandOnView(
       default:
         // fill/waitFor/capabilities/getDialog/handleDialog/close/list/playwrightWaitForTimeout
         // 未在本 executor 实现（由 manager 层或后续增量处理）。
-        return done({
-          ok: false,
-          error: {
-            code: "capability_unsupported",
-            message: `command ${command.method} is not supported by executor (available: navigate/getState/back/forward/reload/screenshot/snapshot/click/type/press/scroll/hover/select/check/drag/elementInfo/evaluate)`,
-          },
-        });
+        return done(
+          buildBrowserCommandError(
+            BROWSER_COMMAND_ERROR_CODES.capabilityUnsupported,
+            `command ${command.method} is not supported by executor (available: navigate/getState/back/forward/reload/screenshot/snapshot/click/type/press/scroll/hover/select/check/drag/elementInfo/evaluate)`,
+          ),
+        );
     }
   } catch (error) {
     // AbortError 表示调用方主动终止当前 generation。过去统一包装成 execution_error，
@@ -119,16 +119,19 @@ export async function executeBrowserCommandOnView(
       !cancelled &&
       error instanceof Error &&
       (error.name === "TimeoutError" || /\b(?:timed out|timeout exceeded)\b/iu.test(error.message));
-    return done({
-      ok: false,
-      error: {
-        code: cancelled ? "cancelled" : timedOut ? "timeout" : "execution_error",
-        message: cancelled
+    return done(
+      buildBrowserCommandError(
+        cancelled
+          ? BROWSER_COMMAND_ERROR_CODES.cancelled
+          : timedOut
+            ? BROWSER_COMMAND_ERROR_CODES.timeout
+            : BROWSER_COMMAND_ERROR_CODES.executionError,
+        cancelled
           ? "Browser command cancelled"
           : error instanceof Error
             ? error.message
             : String(error),
-      },
-    });
+      ),
+    );
   }
 }

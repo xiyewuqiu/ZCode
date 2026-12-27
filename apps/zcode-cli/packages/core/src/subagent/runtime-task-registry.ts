@@ -86,8 +86,19 @@ export interface RuntimeAgentTeamSnapshot extends AgentTeamSnapshot {
 
 function planFile(path: string): string {
   const file = posix.normalize(path.replaceAll("\\", "/"));
-  if (!path.trim() || path.includes("\0") || win32.parse(path).root || win32.parse(file).root ||
-      file === "." || file === ".." || file.startsWith("../") || file.endsWith("/")) {
+  // 修复原因（2026-12-27）：`C:foo` 是 Windows drive-relative 路径，虽没有 root 仍会绕过 workspace-relative 校验。
+  const hasDrivePrefix = /^[A-Za-z]:/u.test(path);
+  if (
+    !path.trim() ||
+    path.includes("\0") ||
+    hasDrivePrefix ||
+    win32.parse(path).root ||
+    win32.parse(file).root ||
+    file === "." ||
+    file === ".." ||
+    file.startsWith("../") ||
+    file.endsWith("/")
+  ) {
     throw new Error("Expected a workspace-relative file");
   }
   return file;

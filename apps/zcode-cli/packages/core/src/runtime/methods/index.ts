@@ -14,30 +14,35 @@ import { activateDynamicWorkflowTools } from "./dynamic-workflow-activation.js";
 import { recordSessionFeature } from "../session-features/contract.js";
 import { startSavedWorkflowRun } from "./dynamic-workflow-run-start.js";
 import { amendWorkflowRunSettings } from "./dynamic-workflow-run-settings.js";
-import * as steering from "./steering.js";
+import * as steering from "./steering/index.js";
 import {
   enqueueBackgroundTaskNotification,
   sealBackgroundTaskNotifications,
 } from "./background-notifications.js";
 import { drainPendingRuntimeCommandsForActiveLoop } from "./runtime-command-active-loop.js";
 import { enqueueSubagentMessage } from "./subagent-messages.js";
-import * as commands from "./runtime-command-queue.js";
+import * as commands from "./queue/index.js";
 import { hasResidencyBlockingWork, trackResidencyBlockingWork } from "./residency.js";
 import { createDefaultSubagentPort } from "./subagent.js";
 import * as context from "./context.js";
 import { injectPluginReferenceReminderFromTurn } from "./plugin-reference.js";
 import { initializeMcp, startMcpStartup } from "./mcp.js";
-import { runModelTextRequest } from "./model.js";
-import { emitModelStreamingEvent } from "./model/streaming-event.js";
-import { createModelStatusSink, logModelNetworkStatus } from "./model-status.js";
-import * as contextUsage from "./context-usage.js";
-import { toScheduleState } from "../helpers/turn/schedule.js";
-import { resumeFromStore } from "./recovery/resume.js";
 import {
+  createModelStatusSink,
+  emitModelSelected,
+  emitModelStreamingEvent,
+  logModelNetworkStatus,
+  runModelTextRequest,
+} from "./model/index.js";
+import * as contextUsage from "./context-usage.js";
+import { toScheduleState } from "../helpers/turn/index.js";
+import {
+  discardPersistedPendingSteerInputs,
   injectTargetStateIntoMessageHistory,
   readSessionTargetForContext,
   readSessionTodosForContext,
-} from "./recovery/context.js";
+  resumeFromStore,
+} from "./recovery/index.js";
 import * as target from "./target.js";
 import { recordGoalStateChangeReminder } from "./goal-state-reminder.js";
 import { continueActiveTargetLoop } from "./target-continuation-loop.js";
@@ -48,12 +53,10 @@ import {
   shouldContinueAfterStopHooks,
 } from "./hooks.js";
 import { executeTurn } from "./queue/prompt.js";
-import { executeTurnCommand } from "./turn/command.js";
-import * as activeTurn from "./turn/active.js";
-import { emitModelSelected } from "./model/selection-event.js";
-import { discardPersistedPendingSteerInputs } from "./recovery/steer-inputs.js";
+import { executeTurnCommand } from "./turn/index.js";
+import * as activeTurn from "./turn/index.js";
 import { admitPrompt } from "./queue/admission.js";
-import { installCompactExecution, installCompactPersistence } from "./compact/bindings.js";
+import { installCompactExecution, installCompactPersistence } from "./compact/index.js";
 import * as rewind from "./rewind.js";
 import * as rewindMessage from "./rewind-message.js";
 import * as checkpoints from "./workspace-checkpoints.js";

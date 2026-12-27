@@ -87,3 +87,7 @@ packages/desktop/build/generated/
 
 # 本地排查日志，不入库（曾误提交 .fail.log）
 *.log
+
+# Wave 交接单与本地计划产物（不入库）
+/HANDOFF.md
+/.zcode/

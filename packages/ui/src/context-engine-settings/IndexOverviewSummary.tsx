@@ -14,12 +14,10 @@ export function IndexOverviewSummary({
   totals,
   rootInfo,
   supportsList,
-  readError,
 }: {
   totals: IndexOverviewTotals;
   rootInfo: ContextIndexRootInfo | null;
   supportsList: boolean;
-  readError?: string;
 }) {
   const { intl, locale } = useZCodeIntl();
   const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
@@ -133,14 +131,14 @@ export function IndexOverviewSummary({
         ))}
       </div>
 
-      {!supportsList || readError || unreadCount > 0 ? (
+      {!supportsList || unreadCount > 0 ? (
         <p role="status" className="text-ui-sm text-foreground-subtle" data-role="read-notice">
-          {readError ?? (supportsList
+          {supportsList
             ? intl.formatMessage(
                 { id: "settings.contextEngine.index.summary.unread" },
                 { count: formatCount(unreadCount) },
               )
-            : intl.formatMessage({ id: "settings.contextEngine.index.readUnsupported" }))}
+            : intl.formatMessage({ id: "settings.contextEngine.index.readUnsupported" })}
         </p>
       ) : null}
     </div>

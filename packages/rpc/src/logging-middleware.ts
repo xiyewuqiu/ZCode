@@ -10,7 +10,7 @@
  *   services.exposeOnChannelServer(logged);
  */
 
-import type { IChannelServer, IChannelClient, IChannel, IServerChannel } from "./channels.js";
+import type { IChannelServer, IChannelClient, IChannel, IServerChannel } from "./channels.shared.js";
 import type { CancellationToken } from "./foundation.js";
 import type { RPCLogger } from "./logger.js";
 import { Event } from "./foundation.js";

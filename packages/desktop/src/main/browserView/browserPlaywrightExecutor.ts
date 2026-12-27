@@ -6,6 +6,7 @@ import { captureScreenshotWithCssPixelCorrection } from "./browserScreenshotCapt
 import { captureBrowserDomSnapshot } from "./browserPlaywrightDomSnapshot.js";
 import { executeIabPlaywrightLocator } from "./browserPlaywrightLocatorExecutor.js";
 import { normalizePlaywrightTimeout } from "./browserPlaywrightTimeout.js";
+import { buildBrowserCommandError, BROWSER_COMMAND_ERROR_CODES } from "./browserCommandResult.js";
 
 type Done = (partial: Omit<BrowserCommandResult, "elapsedMs">) => BrowserCommandResult;
 
@@ -134,23 +135,23 @@ async function poll(
 }
 
 function timeoutResult(done: Done, description: string): BrowserCommandResult {
-  return done({
-    ok: false,
-    error: { code: "timeout", message: `Timeout waiting for ${description}` },
-  });
+  return done(
+    buildBrowserCommandError(
+      BROWSER_COMMAND_ERROR_CODES.timeout,
+      `Timeout waiting for ${description}`,
+    ),
+  );
 }
 
 function locatorTimeoutResult(done: Done, description: string): BrowserCommandResult {
-  return done({
-    ok: false,
-    error: {
-      code: "timeout",
-      message:
-        `Timeout waiting for ${description}. ` +
+  return done(
+    buildBrowserCommandError(
+      BROWSER_COMMAND_ERROR_CODES.timeout,
+      `Timeout waiting for ${description}. ` +
         "Do not retry the same locator. Take a fresh domSnapshot(), rebuild from snapshot-proven facts, " +
         "and check count()/isVisible() before the next action.",
-    },
-  });
+    ),
+  );
 }
 
 function urlMatches(pattern: string, url: string): boolean {
@@ -281,10 +282,13 @@ export async function handlePlaywrightAction(
       signal,
     );
     if (status === "cancelled")
-      return done({
-        ok: false,
-        error: { code: "cancelled", message: "browser request cancelled", sideEffect: "none" },
-      });
+      return done(
+        buildBrowserCommandError(
+          BROWSER_COMMAND_ERROR_CODES.cancelled,
+          "browser request cancelled",
+          "none",
+        ),
+      );
     if (status !== "matched") return timeoutResult(done, `URL ${pattern}`);
     const waitUntil = action.waitUntil ?? "load";
     if (waitUntil !== "commit") {
@@ -295,10 +299,13 @@ export async function handlePlaywrightAction(
         signal,
       );
       if (loadStatus === "cancelled") {
-        return done({
-          ok: false,
-          error: { code: "cancelled", message: "browser request cancelled", sideEffect: "none" },
-        });
+        return done(
+          buildBrowserCommandError(
+            BROWSER_COMMAND_ERROR_CODES.cancelled,
+            "browser request cancelled",
+            "none",
+          ),
+        );
       }
       if (loadStatus === "timeout")
         return timeoutResult(done, `URL ${pattern} to reach ${waitUntil}`);
@@ -314,10 +321,13 @@ export async function handlePlaywrightAction(
       signal,
     );
     if (status === "cancelled")
-      return done({
-        ok: false,
-        error: { code: "cancelled", message: "browser request cancelled", sideEffect: "none" },
-      });
+      return done(
+        buildBrowserCommandError(
+          BROWSER_COMMAND_ERROR_CODES.cancelled,
+          "browser request cancelled",
+          "none",
+        ),
+      );
     return status === "matched" ? done({ ok: true }) : timeoutResult(done, `load state ${state}`);
   }
   if (action.name === "locator") {
@@ -330,17 +340,20 @@ export async function handlePlaywrightAction(
     if (execution.kind === "cancelled") {
       return done({
         ok: false,
-        error: { code: "cancelled", message: "browser request cancelled", sideEffect: "none" },
+        buildBrowserCommandError(
+          BROWSER_COMMAND_ERROR_CODES.cancelled,
+          "browser request cancelled",
+          "none",
+        ),
       });
     }
     if (execution.kind === "timeout") return locatorTimeoutResult(done, execution.reason);
     return done({ ok: true, value: execution.value });
   }
-  return done({
-    ok: false,
-    error: {
-      code: "capability_unsupported",
-      message: `playwright.${action.name} is handled by the IAB manager`,
-    },
-  });
+  return done(
+    buildBrowserCommandError(
+      BROWSER_COMMAND_ERROR_CODES.capabilityUnsupported,
+      `playwright.${action.name} is handled by the IAB manager`,
+    ),
+  );
 }

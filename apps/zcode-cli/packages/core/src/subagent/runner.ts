@@ -2622,7 +2622,7 @@ function withoutRunningState(task: RunnerTaskSnapshot): RuntimeTaskSnapshot {
  * 提到认领前，又会和 Stop 同写一份产物。只先在原登记表抢占本次写权，终态留给回读之后。
  */
 function reserveReportWrite(registry: RuntimeTaskRegistry, lifecycle: SubagentLifecycle): boolean {
-  // todo 等待或前台取消期间即使 executionId 被复用，也不能向后继认领写权。
+  // 修复原因（2026-12-27）：等待或前台取消期间即使 executionId 被复用，旧收尾也不能向后继认领写权。
   if (!isLiveSubagentExecution(registry, lifecycle)) return false;
   const registration = lifecycle.registration;
   let reserved = false;

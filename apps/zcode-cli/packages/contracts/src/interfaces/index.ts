@@ -10,8 +10,10 @@ export * from "./permission.port.js";
 export * from "./session.port.js";
 export * from "./session-mailbox.port.js";
 export * from "./session-store.port.js";
+export * from "./input-history.port.js";
 export * from "./tool-artifact-store.port.js";
 export * from "./subagent.port.js";
+export * from "./coordinator-response.port.js";
 export * from "./workflow.port.js";
 export * from "./workflow-submit.port.js";
 export * from "./workflow-escalate.port.js";
@@ -22,8 +24,12 @@ export * from "./dynamic-workflow-snippet.port.js";
 // `subagent_model` 解析都从这里拿「有哪些模型」。
 export * from "./model-catalog.port.js";
 export * from "./automation.port.js";
+export * from "./off-peak.port.js";
+export * from "./topic-resource.port.js";
+export * from "./plugin-discovery.port.js";
 export * from "./mcp.port.js";
 export * from "./browser-control.port.js";
+export * from "./runtime-input-presentation.js";
 export * from "./shared.js";
 
 export * from "./permission-full-access.js";

@@ -8,6 +8,10 @@ import type {
   BrowserViewportSize,
 } from "@zcode/shared";
 import { executeBrowserCommandOnView } from "../browserCommandExecutor.js";
+import {
+  BROWSER_COMMAND_ERROR_CODES,
+  buildBrowserCommandError,
+} from "../browserCommandResult.js";
 import { isAllowedBrowserUrl, sanitizeBrowserMetaUrl } from "../browserCommandState.js";
 import type { ControlledView } from "../browserCommandTypes.js";
 import {
@@ -213,16 +217,15 @@ export class ChromeExtensionBrowserBackend {
     });
     const browser = this.#browsers.get(context.browserId);
     if (!browser || browser.generation !== context.browserGeneration) {
-      return finish({
-        ok: false,
-        error: {
-          code: "backend_unavailable",
-          message: browser
+      return finish(
+        buildBrowserCommandError(
+          BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+          browser
             ? `Chrome backend '${context.browserId}' generation ${context.browserGeneration} is stale; list browsers again`
             : "The ZCode Chrome extension is not connected. Ask the user to open Chrome with the ZCode extension enabled.",
-          sideEffect: "none",
-        },
-      });
+          "none",
+        ),
+      );
     }
     const sessionKey = this.#sessionKey(context);
     if (command.method === "cancelRequest") {
@@ -231,14 +234,13 @@ export class ChromeExtensionBrowserBackend {
       return finish({ ok: true });
     }
     if (this.#pending.has(context.requestId)) {
-      return finish({
-        ok: false,
-        error: {
-          code: "duplicate_request_id",
-          message: `browser requestId '${context.requestId}' is already running`,
-          sideEffect: "none",
-        },
-      });
+      return finish(
+        buildBrowserCommandError(
+          BROWSER_COMMAND_ERROR_CODES.duplicateRequestId,
+          `browser requestId '${context.requestId}' is already running`,
+          "none",
+        ),
+      );
     }
     const controller = new AbortController();
     const pending: PendingRequest = { controller, sessionKey, turnId: context.turnId };
@@ -266,18 +268,17 @@ export class ChromeExtensionBrowserBackend {
         dispatched &&
         chromeExtensionCommandHasSideEffects(command) &&
         (cancelled || code === "timeout" || code === "backend_unavailable");
-      return finish({
-        ok: false,
-        error: {
+      return finish(
+        buildBrowserCommandError(
           code,
-          message: cancelled
+          cancelled
             ? "Browser command cancelled"
             : error instanceof Error
               ? error.message
               : String(error),
-          ...(uncertain ? { sideEffect: "uncertain" as const } : {}),
-        },
-      });
+          uncertain ? "uncertain" : undefined,
+        ),
+      );
     } finally {
       if (this.#pending.get(context.requestId) === pending) this.#pending.delete(context.requestId);
     }
@@ -473,20 +474,17 @@ export class ChromeExtensionBrowserBackend {
       case "recordingCancel":
       case "openScope":
       case "releaseScope":
-        return {
-          ok: false,
-          error: {
-            code: "capability_unsupported",
-            message: `Browser command '${command.method}' is not available for Chrome`,
-            sideEffect: "none",
-          },
-        };
+        return buildBrowserCommandError(
+          BROWSER_COMMAND_ERROR_CODES.capabilityUnsupported,
+          `Browser command '${command.method}' is not available for Chrome`,
+          "none",
+        );
       default: {
         if (command.method === "navigate" && !isAllowedBrowserUrl(command.url)) {
-          return {
-            ok: false,
-            error: { code: "navigation_blocked", message: `Blocked URL: ${command.url}` },
-          };
+          return buildBrowserCommandError(
+            BROWSER_COMMAND_ERROR_CODES.navigationBlocked,
+            `Blocked URL: ${command.url}`,
+          );
         }
         const tab = await this.#tabForCommand(
           browser,

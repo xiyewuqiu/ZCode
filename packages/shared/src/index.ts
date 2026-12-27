@@ -48,11 +48,6 @@ export type {
 export { ZCODE_VERSION, ZCODE_COMMIT, ZCODE_BUILD_TIME, compareSemverVersions } from "./version.js";
 export type { HelloMessage, HelloAckMessage } from "./handshake.js";
 export type { ZCodeEnv, ZCodeProductFlavor } from "./env.js";
-export type { RemoteAssetInstallMode } from "./remoteAssetInstallMode.js";
-export type {
-  RemoteResourcePackageId,
-  RemoteResourcePackageSelection,
-} from "./remoteResourcePackages.js";
 export type {
   DockerConnectOptions,
   RemoteTarget,

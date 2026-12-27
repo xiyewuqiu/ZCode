@@ -1,8 +1,6 @@
-import { loadBootstrapModule } from "../bootstrap-loader.js";
-import type { RunDependencies } from "../cli-types.js";
+import type { CommandDependencies } from "../cli-types.js";
 
-type DiscoveryDependencies = Pick<
-  RunDependencies,
+type DiscoveryDependencies = CommandDependencies<
   "cwd" | "env" | "logger" | "listCustomCommands" | "loadCustomCommand"
 >;
 
@@ -10,19 +8,16 @@ type DiscoveryDependencies = Pick<
 export async function listWorkspaceCommands(deps: DiscoveryDependencies) {
   const env = deps.env ?? process.env;
   const workingDirectory = (deps.cwd ?? process.cwd)();
-  if (deps.listCustomCommands) {
-    return await deps.listCustomCommands({ env, logger: deps.logger, workingDirectory });
-  }
-  const bootstrap = await loadBootstrapModule();
-  return await bootstrap.listZCodeCustomCommands({ env, logger: deps.logger, workingDirectory });
+  const bootstrap = deps.loadBootstrapModule ?? (() => import("@zcode/bootstrap"));
+  const listCustomCommands =
+    deps.listCustomCommands ?? (await bootstrap()).listZCodeCustomCommands;
+  return await listCustomCommands({ env, logger: deps.logger, workingDirectory });
 }
 
 export async function loadWorkspaceCommand(deps: DiscoveryDependencies, name: string) {
   const env = deps.env ?? process.env;
   const workingDirectory = (deps.cwd ?? process.cwd)();
-  if (deps.loadCustomCommand) {
-    return await deps.loadCustomCommand({ env, logger: deps.logger, name, workingDirectory });
-  }
-  const bootstrap = await loadBootstrapModule();
-  return await bootstrap.loadZCodeCustomCommand({ env, logger: deps.logger, name, workingDirectory });
+  const bootstrap = deps.loadBootstrapModule ?? (() => import("@zcode/bootstrap"));
+  const loadCustomCommand = deps.loadCustomCommand ?? (await bootstrap()).loadZCodeCustomCommand;
+  return await loadCustomCommand({ env, logger: deps.logger, name, workingDirectory });
 }

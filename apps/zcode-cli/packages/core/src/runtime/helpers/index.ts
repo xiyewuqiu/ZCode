@@ -34,7 +34,7 @@ export {
   MAX_TURN_STEER_INPUT_BYTES,
   previewInput,
 } from "./steering.js";
-export { cloneMessageForFork, clonePartForFork } from "./turn/fork-messages.js";
+export { cloneMessageForFork, clonePartForFork } from "./turn/index.js";
 export { isRuntimeDiffHunk, isPlainRecord, objectKeys, stringProperty } from "./data.js";
 export {
   isHiddenReminderMessage,

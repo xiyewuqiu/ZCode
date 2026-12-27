@@ -92,15 +92,15 @@ export {
 export { PersistentProtocol, type PersistentProtocolOptions } from "./persistent-protocol.js";
 
 // Layer 3: Channel RPC
-export {
-  type IChannel,
-  type IServerChannel,
-  type IChannelServer,
-  type IChannelClient,
-  ChannelServer,
-  ChannelClient,
-  getDelayedChannel,
-} from "./channels.js";
+export type {
+  IChannel,
+  IServerChannel,
+  IChannelServer,
+  IChannelClient,
+} from "./channels.shared.js";
+export { ChannelServer } from "./channelServer.js";
+export { ChannelClient } from "./channelClient.js";
+export { getDelayedChannel } from "./delayedChannel.js";
 
 // Layer 4: 连接管理
 export {

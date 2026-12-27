@@ -1,6 +1,6 @@
 # V4 conversation attach/recovery contract
 
-本模块负责 V4 对话的展示、输入草稿和接管/恢复交互；会话事实、写租约、只读 lease、命令准入与协议帧仍由 Host/Main/CLI 所有。本模块不新增或修改协议字段。`v4/index.ts` 只转出既有 composer owner 的公开命令与类型；草稿事实仍唯一归 `composerDraftStore.ts`，barrel 不创建缓存或第二份状态。
+本模块负责 V4 对话的展示、输入草稿和接管/恢复交互；会话事实、写租约、只读 lease、命令准入与协议帧仍由 Host/Main/CLI 所有。本模块不新增或修改协议字段。Composer 的草稿 owner、JSX 后缀和公开 barrel 约束见 `composer/CONTRACT.md`。`v4/index.ts` 只转出既有 composer owner 的公开命令与类型；草稿事实仍唯一归 `composerDraftStore.ts`，barrel 不创建缓存或第二份状态。
 
 ## 接管与写入边界
 

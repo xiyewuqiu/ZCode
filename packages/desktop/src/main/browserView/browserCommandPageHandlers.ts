@@ -10,7 +10,11 @@ import {
 } from "./browserCommandState.js";
 import type { ControlledView } from "./browserCommandTypes.js";
 import type { BrowserCommandDone } from "./browserCommandResult.js";
-import { BROWSER_COMMAND_ERROR_CODES, buildBrowserCommandError, buildExecutionErrorResult } from "./browserCommandResult.js";
+import {
+  BROWSER_COMMAND_ERROR_CODES,
+  buildBrowserCommandError,
+  buildExecutionErrorResult,
+} from "./browserCommandResult.js";
 import { captureScreenshotWithCssPixelCorrection } from "./browserScreenshotCapture.js";
 
 const ABORTED_NAVIGATION_CONFIRM_TIMEOUT_MS = 500;
@@ -197,14 +201,15 @@ export async function handleNavigate(
     ) {
       return done({ ok: true, state: readState(view.webContents) });
     }
-    return done({
-      ok: false,
-      error: {
-        code: error instanceof BrowserNavigationTimeoutError ? "timeout" : "execution_error",
-        message: error instanceof Error ? error.message : String(error),
-        sideEffect: "uncertain",
-      },
-    });
+    return done(
+      buildBrowserCommandError(
+        error instanceof BrowserNavigationTimeoutError
+          ? BROWSER_COMMAND_ERROR_CODES.timeout
+          : BROWSER_COMMAND_ERROR_CODES.executionError,
+        error instanceof Error ? error.message : String(error),
+        "uncertain",
+      ),
+    );
   }
   return done({ ok: true, state: readState(view.webContents) });
 }
@@ -242,10 +247,7 @@ export async function handleScreenshot(
   if (command.clip === undefined && command.fullPage !== true && view.captureViewportScreenshot) {
     const data = await view.captureViewportScreenshot();
     if (!data) {
-      return done({
-        ok: false,
-        error: { code: "execution_error", message: "screenshot returned empty data" },
-      });
+      return done(buildExecutionErrorResult("screenshot returned empty data"));
     }
     return done({
       ok: true,
@@ -293,10 +295,7 @@ export async function handleScreenshot(
 
   const res = await captureScreenshotWithCssPixelCorrection(view, params);
   if (!res?.data) {
-    return done({
-      ok: false,
-      error: { code: "execution_error", message: "screenshot returned empty data" },
-    });
+    return done(buildExecutionErrorResult("screenshot returned empty data"));
   }
   return done({
     ok: true,
@@ -318,13 +317,11 @@ export async function handleSnapshot(
   // 转成明确的 execution_error（而非把畸形对象透传到下游让 strict zod 报笼统失败）。
   const parsed = browserSnapshotSchema.safeParse(raw);
   if (!parsed.success) {
-    return done({
-      ok: false,
-      error: {
-        code: "execution_error",
-        message: `invalid snapshot result shape: ${parsed.error.issues[0]?.message ?? "unknown"}`,
-      },
-    });
+    return done(
+      buildExecutionErrorResult(
+        `invalid snapshot result shape: ${parsed.error.issues[0]?.message ?? "unknown"}`,
+      ),
+    );
   }
   return done({ ok: true, snapshot: parsed.data });
 }

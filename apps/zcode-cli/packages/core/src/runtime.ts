@@ -8,7 +8,7 @@ export {
 // 转录截断（bootstrap 的 workflow-actor-transcript.ts）：同一个动作——新会话用本地 id 续写，
 // parentID / part 内嵌锚点随之重映射。导出而不是让它再写一份，是因为漏掉任何一处重映射的症状
 // （悬空 parentID、指向父会话的锚点）离成因都很远。
-export { cloneMessageForFork, clonePartForFork } from "./runtime/helpers/turn/fork-messages.js";
+export { cloneMessageForFork, clonePartForFork } from "./runtime/helpers/turn/index.js";
 // context 组成：bootstrap 的 v4 contextComposition 处理器消费查询结果类型。
 export type {
   ContextCompositionChangeListener,

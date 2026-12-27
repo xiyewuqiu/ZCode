@@ -4,6 +4,15 @@
 `AgentRuntimeInternal`。`executeTurnCommand` 仍由 `trackResidencyBlockingWork` 包住。
 子目录组织实现，不创建第二个 runtime、输入队列、租约表或会话模型选择。
 
+`turn/index.ts`、`queue/index.ts`、`recovery/index.ts`、`compact/index.ts`、
+`steering/index.ts` 和 `model/index.ts` 是方法安装器的域入口桶：它们只转发现有实现，
+不持有运行状态、不复制算法，也不改变根级兼容入口。`helpers/turn/index.ts` 同样只转发
+纯轮次转换 helper。`file-touch/index.ts` 继续是内存索引的实现 owner，`file-touch/runtime.ts`
+继续是生命周期和 Runtime 注册入口。
+
+工具并发的唯一实现仍在 `tool/executor/concurrency.ts` 与其 `concurrency/` 子目录，
+由 `tool-result-settlement` 契约登记；不创建 `runtime/tool/concurrency` 平行实现或第二份协调器。
+
 ```text
 桌面 continuous / 手机 replayable → 同一 CLI admission → runtimeCommandQueue
   → 前台执行（取消代、promotion lease）→ 预留 turn → 启动并冻结执行选择

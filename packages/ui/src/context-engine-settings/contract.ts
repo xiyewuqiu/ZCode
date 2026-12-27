@@ -3,7 +3,6 @@ import type {
   ContextEmbeddingTestResult,
   ContextRerankSettings,
   ContextRerankTestResult,
-  ContextStatusSnapshot,
   TabId,
 } from "@zcode/shared";
 import type { useModelSelectionServiceView } from "@/hooks/useModelSelectionView.js";
@@ -33,16 +32,10 @@ export interface ContextEngineSettingsSectionProps {
 /**
  * UI 只消费 Context Engine 的读面（v3 管理动作见 `contract.index.ts`）。
  *
- * 新版 getStatus 只读，refresh 只刷新已启用的工作区；两者都不是启用入口。
- * 管理页和胶囊只用 ContextIndexAdminPort.listIndexStatuses 读状态。旧 Host 缺少批读时
- * 必须显示不支持，不能回退到可能创建引擎的旧版 getStatus。
+ * `ContextIndexAdminPort` 单独承载索引批读与管理动作；基础服务只保留端点连通性测试能力。
+ * 管理页和胶囊只用批读状态，不回退到可能触发建库的旧版 `getStatus`。
  */
 export interface ContextServicePort {
-  getStatus(workspacePath: string): Promise<ContextStatusSnapshot>;
-  refresh(workspacePath: string): Promise<ContextStatusSnapshot>;
-  onDidChangeStatus?: (listener: (status: ContextStatusSnapshot) => void) => {
-    dispose(): void;
-  };
   testEmbeddingConnection?(
     settings: ContextEmbeddingSettings,
     apiKey?: string,

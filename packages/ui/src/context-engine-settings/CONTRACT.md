@@ -7,8 +7,8 @@
 - 所有非敏感配置（Base URL、模型名、维度、Top N、开关）仅经 `ISettingService` 写入 `AppSettings`，不维护平行 store。
 - 所有 API Key 仅经 `ICredentialService` 读写安全凭据库，绝不写入 settings 或日志。
 - 全局只有一个索引管理页（`docs/specs/code-index-v3.md` §2）：不新增分区、侧栏项或第二套状态面。
-- 列表状态只经 `IContextService.listIndexStatuses`（默认零副作用）读取；旧 Host 缺少批读时提示「不支持」，
-  不回退到可能触发建库的旧版 `getStatus`。新版单读和批读都不创建引擎。
+- 列表状态只经 `ContextIndexAdminPort.listIndexStatuses`（默认零副作用）读取；旧 Host 缺少批读时提示「不支持」，
+  不回退到可能触发建库的旧版 `getStatus`。新版单读和批读都不创建引擎。`refresh` 只作为已启用工作区的管理动作，不能代替批读或启用入口；`onDidChangeStatus` 只接收已有路由的推送。
 - 汇总只按 Host 的代码构建状态计数，不把待受理命令、`vectorIndexing` 或 `lineageIndexing` 算成代码建库。
   向量补算单独展示；只有缺少 `vectorIndexing` 的旧 Host 才用 `idle` 加 `indexing` 兼容判断。
 - `useIndexOverview` 是唯一索引列表 owner，按实际 `contextService` 分组，每组一次只读批查、一个

@@ -4,7 +4,7 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
 
 type DesktopLogLevel = Exclude<LogLevel, "debug">;
 
-type DesktopLogBridgeWindow = Window & {
+type RendererLogBridgeWindow = Window & {
   zcode?: {
     log?: (level: DesktopLogLevel, args: unknown[]) => void;
   };
@@ -39,7 +39,12 @@ const consoleFns: Record<LogLevel, (...args: unknown[]) => void> = {
 
 /** 只需识别失败类型时不要把原始异常、调用参数或用户内容传给桌面日志桥。 */
 export function getLogErrorName(error: unknown): string {
-  return error instanceof Error ? error.name : "UnknownError";
+  if (error instanceof Error) return error.name;
+  if (typeof error === "object" && error !== null && "name" in error) {
+    const name = error.name;
+    if (typeof name === "string" && name.trim().length > 0) return name;
+  }
+  return "UnknownError";
 }
 
 export function isLoggerLevelEnabled(_level: LogLevel): boolean {
@@ -50,7 +55,7 @@ export function isLoggerLevelEnabled(_level: LogLevel): boolean {
 /** 仅此处适配 preload。Web 和无窗口环境没有桌面桥；debug 不属于 IPC 日志级别。 */
 function writeDesktopLog(level: DesktopLogLevel, args: unknown[]): boolean {
   if (typeof window === "undefined") return false;
-  const bridge = (window as DesktopLogBridgeWindow).zcode;
+  const bridge = (window as RendererLogBridgeWindow).zcode;
   if (!bridge?.log) return false;
   bridge.log(level, args);
   return true;

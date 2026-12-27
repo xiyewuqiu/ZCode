@@ -29,14 +29,14 @@ import {
 import { BufferReader, BufferWriter, serialize, deserialize } from "./serialization.js";
 import { IMessagePassingProtocol } from "./protocol.js";
 // 修复原因（2026-12-27）：路由不再使用延迟频道，但双向握手仍需创建两端的通道实例。
-import {
-  ChannelClient,
-  ChannelServer,
-  type IChannel,
-  type IChannelClient,
-  type IChannelServer,
-  type IServerChannel,
-} from "./channels.js";
+import { ChannelClient } from "./channelClient.js";
+import { ChannelServer } from "./channelServer.js";
+import type {
+  IChannel,
+  IChannelClient,
+  IChannelServer,
+  IServerChannel,
+} from "./channels.shared.js";
 import {
   RPCErrorCode,
   RPCErrorMessage,

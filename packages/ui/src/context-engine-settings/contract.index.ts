@@ -18,6 +18,12 @@ export interface ContextIndexAdminPort {
     workspacePaths: readonly string[],
     options?: { startIndexing?: boolean },
   ): Promise<ContextStatusSnapshot[]>;
+  /** v3：仅刷新已启用工作区；不是启用索引的入口。 */
+  refresh?(workspacePath: string): Promise<ContextStatusSnapshot>;
+  /** v3：状态推送只用于更新已有路由，不替代批读，也不创建引擎。 */
+  onDidChangeStatus?: (listener: (status: ContextStatusSnapshot) => void) => {
+    dispose(): void;
+  };
   /** v3：删除某工作区索引库并释放引擎；幂等，路径不存在视为成功。 */
   deleteIndex?(workspacePath: string): Promise<void>;
   pauseIndexing?(workspacePath: string): Promise<ContextStatusSnapshot>;

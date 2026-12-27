@@ -27,6 +27,10 @@ import {
   type BrowserViewportSize,
 } from "@zcode/shared";
 import { executeBrowserCommandOnView, type ControlledView } from "./browserCommandExecutor.js";
+import {
+  BROWSER_COMMAND_ERROR_CODES,
+  buildBrowserCommandError,
+} from "./browserCommandResult.js";
 import { sanitizeBrowserMetaUrl } from "./browserCommandState.js";
 import type { ControlledViewKeyInputEvent } from "./browserCommandTypes.js";
 import { executeIabPlaywrightLocator } from "./browserPlaywrightLocatorExecutor.js";
@@ -485,11 +489,11 @@ export class BrowserGuestManager {
       return {
         ok: false,
         elapsedMs: 0,
-        error: {
-          code: "execution_error",
-          message: "Browser scope identity mismatch",
-          sideEffect: "none",
-        },
+        ...buildBrowserCommandError(
+          BROWSER_COMMAND_ERROR_CODES.executionError,
+          "Browser scope identity mismatch",
+          "none",
+        ),
       };
     if (scope.released) return result("released");
     scope.closed = true;
@@ -1140,7 +1144,7 @@ export class BrowserGuestManager {
         ...(command.method === "openScope" && id
           ? { scope: { id, state: "rejected" as const } }
           : {}),
-        error: { code: "backend_unavailable", message, sideEffect: "none" },
+        ...buildBrowserCommandError(BROWSER_COMMAND_ERROR_CODES.backendUnavailable, message, "none"),
       });
       if (!id) return reject("Browser control scope is required");
       if (command.method === "releaseScope")
@@ -1168,11 +1172,11 @@ export class BrowserGuestManager {
         return {
           ok: false,
           elapsedMs: 0,
-          error: {
-            code: "backend_unavailable",
-            message: "Browser resource owner is no longer available",
-            sideEffect: "none",
-          },
+          ...buildBrowserCommandError(
+            BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+            "Browser resource owner is no longer available",
+            "none",
+          ),
         };
     }
 
@@ -1182,11 +1186,11 @@ export class BrowserGuestManager {
       return this.withMeta(
         {
           ok: false,
-          error: {
-            code: "duplicate_request_id",
-            message: `browser requestId '${context.requestId}' is already running`,
-            sideEffect: "none",
-          },
+          ...buildBrowserCommandError(
+            BROWSER_COMMAND_ERROR_CODES.duplicateRequestId,
+            `browser requestId '${context.requestId}' is already running`,
+            "none",
+          ),
           elapsedMs: 0,
         },
         context,
@@ -1302,11 +1306,11 @@ export class BrowserGuestManager {
         return this.withMeta(
           {
             ok: false,
-            error: {
-              code: "backend_unavailable",
-              message: `browser recording '${command.recordingId}' is unavailable in this context`,
-              sideEffect: "none",
-            },
+            ...buildBrowserCommandError(
+              BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+              `browser recording '${command.recordingId}' is unavailable in this context`,
+              "none",
+            ),
             elapsedMs: Date.now() - startedAt,
           },
           context,
@@ -1316,11 +1320,11 @@ export class BrowserGuestManager {
         return this.withMeta(
           {
             ok: false,
-            error: {
-              code: "backend_unavailable",
-              message: `browser recording '${command.recordingId}' does not belong to tab '${command.tabId}'`,
-              sideEffect: "none",
-            },
+            ...buildBrowserCommandError(
+              BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+              `browser recording '${command.recordingId}' does not belong to tab '${command.tabId}'`,
+              "none",
+            ),
             elapsedMs: Date.now() - startedAt,
           },
           context,
@@ -1347,10 +1351,11 @@ export class BrowserGuestManager {
         return this.withMeta(
           {
             ok: false,
-            error: {
-              code: "backend_unavailable",
-              message: `browser tab '${command.tabId}' is unavailable for activation. ${TAB_CONTEXT_RECOVERY_HINT}`,
-            },
+              ...buildBrowserCommandError(
+                BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+                `browser tab '${command.tabId}' is unavailable for activation. ${TAB_CONTEXT_RECOVERY_HINT}`,
+              ),
+
             elapsedMs: Date.now() - startedAt,
           },
           context,
@@ -1363,10 +1368,11 @@ export class BrowserGuestManager {
         return this.withMeta(
           {
             ok: false,
-            error: {
-              code: "backend_unavailable",
-              message: `browser tab '${command.tabId}' could not be restored for activation`,
-            },
+              ...buildBrowserCommandError(
+                BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+                `browser tab '${command.tabId}' could not be restored for activation`,
+              ),
+
             elapsedMs: Date.now() - startedAt,
           },
           context,
@@ -1394,10 +1400,11 @@ export class BrowserGuestManager {
         return this.withMeta(
           {
             ok: false,
-            error: {
-              code: "backend_unavailable",
-              message: `user browser tab '${command.tabId}' is unavailable or already claimed`,
-            },
+              ...buildBrowserCommandError(
+                BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+                `user browser tab '${command.tabId}' is unavailable or already claimed`,
+              ),
+
             elapsedMs: Date.now() - startedAt,
           },
           context,
@@ -1424,10 +1431,11 @@ export class BrowserGuestManager {
         return this.withMeta(
           {
             ok: false,
-            error: {
-              code: "backend_unavailable",
-              message: `cannot finalize unknown tab(s): ${unknown.join(", ")}`,
-            },
+              ...buildBrowserCommandError(
+                BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
+                `cannot finalize unknown tab(s): ${unknown.join(", ")}`,
+              ),
+
             elapsedMs: Date.now() - startedAt,
           },
           context,
@@ -1465,13 +1473,13 @@ export class BrowserGuestManager {
       return this.withMeta(
         {
           ok: false,
-          error: {
-            code: "backend_unavailable",
-            message:
+            ...buildBrowserCommandError(
+              BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
               "tabId" in command && command.tabId
                 ? `browser tab '${command.tabId}' is not visible in the current context. ${TAB_CONTEXT_RECOVERY_HINT}`
                 : "browser tab is unavailable",
-          },
+            ),
+
           elapsedMs: Date.now() - startedAt,
         },
         context,
@@ -1488,11 +1496,11 @@ export class BrowserGuestManager {
         return this.withMeta(
           {
             ok: false,
-            error: {
-              code: "execution_error",
-              message: `browser tab '${tab.tabId}' already has active recording '${active.id}'`,
-              sideEffect: "none",
-            },
+            ...buildBrowserCommandError(
+              BROWSER_COMMAND_ERROR_CODES.executionError,
+              `browser tab '${tab.tabId}' already has active recording '${active.id}'`,
+              "none",
+            ),
             elapsedMs: Date.now() - startedAt,
           },
           context,

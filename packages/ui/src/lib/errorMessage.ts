@@ -1,6 +1,12 @@
 /** 原样提取消息，供诊断和需要保留原文的调用方使用。 */
 export function getRawErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  if (typeof error === "object" && error !== null && "message" in error) {
+    const message = error.message;
+    if (typeof message === "string") return message;
+  }
+  return String(error);
 }
 
 export function getErrorMessage(error: unknown): string {

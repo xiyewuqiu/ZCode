@@ -1,6 +1,6 @@
 # zcode-protocol 共享入口
 
-`@zcode/shared` 通过此处保留旧协议、能力探测与稳定 External API 的既有导出；不增设跨包深导入。v4 走 `@zcode/shared/zcode-protocol-v4`，本机只读挂接走 `@zcode/shared/session-resident`。验收见 [共享线协议](../../../../docs/specs/shared-wire-validation.md)。
+`@zcode/shared` 通过此处保留旧协议、能力探测与稳定 External API 的既有导出；根入口只通过本 barrel 暴露这组旧协议，不为同一 schema 再维护 leaf re-export。不要增设跨包深导入。v4 走 `@zcode/shared/zcode-protocol-v4`，本机只读挂接走 `@zcode/shared/session-resident`。验收见 [共享线协议](../../../../docs/specs/shared-wire-validation.md)。
 
 - 旧主协议版本与 v4 物理帧版本相互独立。共同的显示载荷、版本常量直接复用叶子定义；只有线形状相同才允许别名，不能反向导入依赖旧入口的 v4 命令模块。
 - `external-api.ts` 是六组核心能力、版本交集、请求与响应 schema 的定义处。未知声明可协商，不自动授权；可选扩展与实际端口裁剪由 server 负责。业务 ID 原样往返，文本与 workspace 身份按各自规则校验；请求 id 不是命令幂等键。

@@ -29,7 +29,7 @@
 
 import { Event, Emitter, IDisposable, DisposableStore } from "./foundation.js";
 import { RPCErrorCode, RPCErrorMessage, createRPCError } from "./errors.js";
-import { IChannel, IServerChannel } from "./channels.js";
+import type { IChannel, IServerChannel } from "./channels.shared.js";
 
 // ============================================================================
 // ProxyChannel

@@ -40,43 +40,28 @@
 //      接线错误，不该让 contracts 的拒绝枚举为它变宽（同不变式 1 的论证）。
 
 import type {
-  DynamicWorkflowResolveQuestionResult,
   DynamicWorkflowRunPort,
-  DynamicWorkflowRunResumeResult,
-  DynamicWorkflowRunRetuneRequest,
-  DynamicWorkflowRunRetuneResult,
-  DynamicWorkflowRunSnapshot,
-  DynamicWorkflowRunAmendRequest,
-  DynamicWorkflowRunAmendResult,
-  DynamicWorkflowRunCancelInitiator,
-  DynamicWorkflowRunFillHoleRequest,
-  DynamicWorkflowRunSubmitRequest,
-  DynamicWorkflowRunSubmitResult,
-  FillWorkflowHoleResult,
+  DynamicWorkflowRunProgressPayload,
 } from "@zcode/contracts";
 import type { Caps } from "@zcode/dynamic-workflow";
 import { supportsRunIntrospection } from "./dynamic-workflow-run-journal.js";
 import { createRunIntrospectionMethods } from "./dynamic-workflow-run-introspection.js";
 import { reconcileOrphanRuns } from "./dynamic-workflow-run-reconcile.js";
 import { replayRunProgress } from "./dynamic-workflow-run-replay.js";
+import type { DynamicWorkflowRunEntryContext } from "./dynamic-workflow-run-submit.js";
 import {
-  resumeDynamicWorkflowRun,
-  amendDynamicWorkflowRun,
-  submitDynamicWorkflowRun,
-  type DynamicWorkflowRunEntryContext,
-} from "./dynamic-workflow-run-submit.js";
-import {
-  settleOrAbort,
-  snapshotOf,
-  type RunRegistryEntry,
-} from "./dynamic-workflow-run-observation.js";
+  createRunControlMethods,
+  createJournalReads,
+  createRunLaunchMethods,
+  createRunObservationMethods,
+  createSessionReads,
+  type DynamicWorkflowRunServiceDeps,
+} from "./dynamic-workflow-run-service/index.js";
+import { type RunRegistryEntry } from "./dynamic-workflow-run-observation.js";
 import {
   createRunServiceLifecycle,
   type DynamicWorkflowRunSettledNotice,
 } from "./dynamic-workflow-run-lifecycle.js";
-import { retuneRunConcurrency } from "./dynamic-workflow-run-retune.js";
-import { fillDynamicWorkflowHole } from "./dynamic-workflow-run-fill.js";
-import { runHolesOf } from "./dynamic-workflow-run-holes.js";
 import {
   normalizeRunConcurrency,
   resolveWorkflowDefaultConcurrency,
@@ -85,11 +70,6 @@ import {
   createWorkflowEscalationRegistry,
   type WorkflowEscalationRegistry,
 } from "./workflow-escalation-registry.js";
-import {
-  createJournalReads,
-  createSessionReads,
-  type DynamicWorkflowRunServiceDeps,
-} from "./dynamic-workflow-run-service/index.js";
 
 export type {
   DynamicWorkflowActorRuntimeInput,
@@ -209,19 +189,7 @@ export function createDynamicWorkflowRunService(
     subscribeRunSettled,
     close,
 
-    // 三条入口的关闭门。`async` 只为把这个接线错误变成 rejection 而不是同步抛；门与随后的
-    // 委托之间没有 await，所以不变式 6 的「登记与 launch 同一同步片」不受影响。
-    async submit(
-      request: DynamicWorkflowRunSubmitRequest,
-    ): Promise<DynamicWorkflowRunSubmitResult> {
-      assertOpen();
-      return trackOperation(() => submitDynamicWorkflowRun(entryContext, request));
-    },
-
-    async amend(request: DynamicWorkflowRunAmendRequest): Promise<DynamicWorkflowRunAmendResult> {
-      assertOpen();
-      return trackOperation(() => amendDynamicWorkflowRun(entryContext, request));
-    },
+    ...createRunLaunchMethods(entryContext),
 
     /**
      * 本进程的默认并发（端口契约见 {@link DynamicWorkflowRunPort.defaultConcurrency}）。
@@ -230,124 +198,19 @@ export function createDynamicWorkflowRunService(
      */
     defaultConcurrency,
 
-    /**
-     * 就地改一个在飞 run 自己的并发上界（端口契约见
-     * {@link DynamicWorkflowRunPort.retuneConcurrency}；实现体在 dynamic-workflow-run-retune.ts）。
-     *
-     * 刻意**不过关闭门**：三条启动入口要 `assertOpen` 是因为它们会起引擎，而这一条什么都不起——
-     * 关闭中的 service 里每个条目都在结算，存活判定自己会把它报成 `not_live`。
-     */
-    async retuneConcurrency(
-      request: DynamicWorkflowRunRetuneRequest,
-    ): Promise<DynamicWorkflowRunRetuneResult> {
-      return retuneRunConcurrency({ runs, journal: deps.journal, defaultConcurrency }, request);
-    },
-
-    async resume(runId: string): Promise<DynamicWorkflowRunResumeResult> {
-      assertOpen();
-      return trackOperation(() => resumeDynamicWorkflowRun(entryContext, runId));
-    },
+    ...createRunControlMethods({ deps, runs, escalations, fillQueues, defaultConcurrency }),
 
     ...createSessionReads(deps, runs, (row) =>
       replayRunProgress(row, deps.journal, defaultConcurrency()),
     ),
 
-    async getTask(taskId: string): Promise<DynamicWorkflowRunSnapshot | undefined> {
-      noteForeignTerminalRow(taskId);
-      return snapshotOf(
-        taskId,
-        runs,
-        deps.journal,
-        escalations.pendingFor(taskId),
-        defaultConcurrency(),
-        // 留白与停驻问题同规由这里投影好递进去：`waiting` 读的是引擎的停驻表（经条目的控制面）。
-        runHolesOf(taskId, runs.get(taskId), deps.journal),
-      );
-    },
-
-    /**
-     * 给一处正在等的留白补上函数体（端口契约见 {@link DynamicWorkflowRunPort.fillHole}；实现体在
-     * dynamic-workflow-run-fill.ts）。与 `retuneConcurrency` 同规地**不过关闭门**：它什么都不起，
-     * 关闭中的 service 里引擎自己会以 `settled` 拒绝。
-     */
-    async fillHole(request: DynamicWorkflowRunFillHoleRequest): Promise<FillWorkflowHoleResult> {
-      return fillDynamicWorkflowHole({ deps, runs, fillQueues }, request);
-    },
-
-    /**
-     * run 存档的脚本（端口契约见 {@link DynamicWorkflowRunPort.getScript}）。注册表条目在前：
-     * submit → createRun 的间隙里 journal 还没有行，条目上的就是同一份字节。journal 那一份也是
-     * resume 的哈希校验读的字节，所以 `AmendWorkflow` 的沿用、`script_unchanged` 预检与 resume
-     * 对「这个 run 在跑什么」不会有两个答案。
-     */
-    async getScript(runId: string): Promise<string | undefined> {
-      return runs.get(runId)?.scriptText ?? deps.journal.getRun(runId)?.scriptText;
-    },
-
-    async waitForTask(
-      taskId: string,
-      options?: { signal?: AbortSignal },
-    ): Promise<DynamicWorkflowRunSnapshot | undefined> {
-      const entry = runs.get(taskId);
-      // 不在注册表里：可能是本进程之前的 run（journal 有记录）或全然未知。两种都不可等待。
-      if (entry === undefined) {
-        return snapshotOf(
-          taskId,
-          runs,
-          deps.journal,
-          escalations.pendingFor(taskId),
-          defaultConcurrency(),
-          runHolesOf(taskId, undefined, deps.journal),
-        );
-      }
-      if (entry.terminal === undefined) await settleOrAbort(entry.settlement, options?.signal);
-      // 结算监听器可在等待者醒来前同步 resume 同一 runId。等待绑定的是旧条目的 promise，
-      // 不能用新条目把本次停止投影成 running，也不能捎上新一轮刚停驻的问题。
-      const replaced = runs.get(taskId) !== entry;
-      return snapshotOf(
-        taskId,
-        replaced ? new Map([[taskId, entry]]) : runs,
-        deps.journal,
-        replaced ? [] : escalations.pendingFor(taskId),
-        defaultConcurrency(),
-        runHolesOf(taskId, entry, deps.journal),
-      );
-    },
-
-    /**
-     * 回答一个 actor 升级上来的阻塞问题。查表 → driver 结算 → `escalate` 的工具结果变成这段
-     * 答案，actor 的轮次就地继续。**run 状态全程不动**：升级是 ask 内部的一次慢工具调用，
-     * 不是 run 生命周期事件（按设计 escalate 不终结/冻结 run）。
-     *
-     * 三类结构化拒绝的判别与文案都在注册表里（它才知道一个 qid 是从没存在过、已被回答，
-     * 还是随 ask 一起撤下了）。本方法刻意不加二次判断——两处各判一次，同一个 qid 迟早会在
-     * 两个层上得到不同的解释。
-     */
-    async resolveQuestion(
-      qid: string,
-      answer: string,
-    ): Promise<DynamicWorkflowResolveQuestionResult> {
-      return escalations.resolve(qid, answer);
-    },
-
-    async cancel(
-      runId: string,
-      initiator: DynamicWorkflowRunCancelInitiator = "user",
-    ): Promise<boolean> {
-      const entry = runs.get(runId);
-      // 未知 run（或已结算）没有可中止的东西。返回 false 让上层归一成结构化的 not_found，
-      // 而不是报告一次没发生的取消。
-      // abort 先于结算 promise 同步生效；同一轮的第二个发起方不能再认领取消。
-      if (entry === undefined || entry.terminal !== undefined || entry.controller.signal.aborted) {
-        return false;
-      }
-      // abort 是 harness 里唯一的「真停止」：中止在飞 ask、kill 子进程，引擎经 stop(initiator)
-      // 结算 stopped（已完结 journal 条目保留 → 可 resume）。abort 的 reason 就是 initiator——
-      // harness 读 `signal.reason` 决定 stopped(user) 还是 stopped(model)，从此原因落库，
-      // 不再只活在后台任务注册表里。
-      entry.controller.abort(initiator);
-      return true;
-    },
+    ...createRunObservationMethods({
+      deps,
+      runs,
+      escalations,
+      defaultConcurrency,
+      noteForeignTerminalRow,
+    }),
 
     ...createJournalReads(deps),
 

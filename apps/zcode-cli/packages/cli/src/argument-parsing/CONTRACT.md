@@ -1,7 +1,6 @@
 # CLI 参数、进程命令与 Terminal Attachment
 
-`run.ts` 负责选路，`arguments.ts` 是唯一的全局解析器。`cli-types.ts` 组合运行时、命令依赖和会话类型，
-保持 `RunDependencies` 的注入方式；`commands/index.ts` 提供诊断、协议、工作区信任与发现命令。
+`run.ts` 负责选路，`arguments.ts` 是唯一的全局解析器。`cli-types.ts` 组合运行时、命令依赖和会话类型；`commands/index.ts` 聚合普通 CLI 命令与工作区命令 discovery，分组内部实现共用 `RunDependencies` 的可注入 Bootstrap loader。
 `workflow-plan/index.ts` 是计划命令、计划类型和存储能力的唯一对外入口，`FilePlanStore` 仍是计划唯一写入者。
 `terminal-attachment/client.ts` 对接稳定外部 API，不依赖 Bootstrap/session-execution 内部实现。
 
@@ -12,6 +11,7 @@ argv → 私有入口 / hooks 专用解析，或全局解析 → 帮助 / 选路
 ```
 
 - 全局帮助只展示公开的进程命令、参数和当前独立 TUI 的内置 slash 命令；不加载工作区、发现服务、创建会话或列举用户命令。TUI 和 `/help` 继续按原来源追加自定义命令。
+- `commands/custom.ts`、`commands/skills.ts` 与 `commands/discovery.ts` 都优先消费 `CommandDependencies.loadBootstrapModule` 和专用注入函数；缺省时才惰性加载 `@zcode/bootstrap`，不能让 discovery 绕过命令依赖的注入边界。
 - `help` 作为首个位置参数与 `--help` 共用提前返回点。两者都读取语言和工作流模式，不做执行入口的模式作用域检查，不解析工作目录，也不准备 Provider。`--cwd help` 和 `--prompt help` 中的值不是位置命令。
 - 进程准备与命令分派按全局解析后的位置参数识别 `plan run`。只有此计划操作复用独立 prompt 的 Provider 环境；全局选项在前或穿插其间不影响识别。`plan show run`、`plan validate`、其他计划操作和 `plan run --help` 均不读取 Provider 资源。
 - 中英文 `--help` 的 slash 名称、顺序与用法必须与相同模式的 TUI 内置候选一致。别名只参与解析与命令详情，不单列；缺省不列 `/workflow`，开启后列出，`/dwf` 仍可见。`plan` 是进程子命令，不注册 `/plan`。
@@ -32,5 +32,4 @@ argv → 私有入口 / hooks 专用解析，或全局解析 → 帮助 / 选路
 - 只读 attach 不发送写命令；写入必须保留原 commandId/inputId。HTTP 在途过期（有请求 ID）不能当作派发前拒绝；服务模式的 `attach`、`--resume` 参数与绑定读取、回执、查询和发现结果都按原会话 ID 校验，不修剪后改投。网络中断或匹配不到回执统一报告 unknown outcome，不能从草稿重建或自动重试；服务端拒绝则保留明确 admission denial。
 - `断线封写 → 显式 /reconnect → 新 hello → 原 workspace/会话重新绑定并补齐新快照 → 单路追读`。旧观察者先撤销；不复用旧游标、不再选最近、不创建、不重投。原只读、拒写或结果未知不升级；重连失败、已切换失败或恢复能力降级仍封写。
 
-模块还覆盖 `sea-keyring-runtime.ts` 的 CLI 启动准备。终端控制器只在选中挂接路由后动态加载；
-计划和命令分组内部实现不作为跨模块入口。
+模块还覆盖 `sea-keyring-runtime.ts` 的 CLI 启动准备。`help.ts` 和 `tui-command.ts` 都通过 `command-center/slash-commands.ts` 的同一可见注册表生成 slash 列表；`workflowMode` 只负责过滤 `/workflow`，不改变 `parseSlashCommand` 的内置命令识别。`run.ts` 与 TUI 入口是路由/组合消费者，不因此扩大 `cli-arguments` 的模块边界。终端控制器只在选中挂接路由后动态加载；计划和命令分组内部实现不作为跨模块入口。
