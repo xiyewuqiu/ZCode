@@ -244,7 +244,7 @@ packages/server/src/external-api/
 | `sessions/list` | `sessions.read` | `workspace`、`limit?`、`sessionIds?` | `sessions[]` 稳定摘要 | `IZCodeAgentService.listSessions` |
 | `sessions/read` | `sessions.read` | `workspace`、`sessionId`、`messageLimit?` | 会话摘要 + 投影（含 `pendingApprovals`） | `IZCodeAgentService.readSession` |
 | `sessions/create` | `sessions.write` | `workspace`、`sessionId?`、`firstInput?`（仅 `text`）、`commandId?` | `sessionId?` + `inputId?` + command ACK 状态 | `sendConversationCommandV4`（`createSession` 信封） |
-| `sessions/stop` | `sessions.write` | `workspace`、`sessionId`、`expectedForegroundExecutionId?`、`commandId?` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`stop` 信封，停当前 turn） |
+| `sessions/stop` | `sessions.write` | `workspace`、`sessionId`、`expectedForegroundExecutionId`（必填）、`commandId?` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`stop` 信封，仅停指定前台执行） |
 | `sessions/compact` | `sessions.write` | `workspace`、`sessionId`、`commandId?` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`compact` 信封） |
 | `sessions/resume` | `sessions.resume` | 同 `sessions/read` | `sessions/read` 结果 + `eventSeq`、`stateRevision`、`activeTurnId?` | `subscribeConversationV4` 后 `readSession`，结束释放作用域 |
 | `sessions/rename` | `sessions.rename` | `workspace`、`sessionId`、`title`（去空后 1..256）、`commandId` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`renameSession`） |
@@ -292,8 +292,15 @@ HTTP / stdio → 外部 hello 固定能力 → 公开方法 + 严格 schema + �
   `workspace.workspaceIdentity?.trim() || workspace.workspacePath`（本地路径 fallback），
   不手写远程 identity 格式；`sessionId` 可选预分配，`firstInput` 只暴露文本面
   （不暴露附件/模型选择/配置切换），`commandId` 作为 `createSession` 幂等键。
-- `sessions/stop` 只映射 v4 `stop` 命令（停止当前 turn），`expectedForegroundExecutionId`
-  可选传递 CLI 的 stale-stop 保护；不暴露运行时生命周期 stop/restart/ensureReady。
+- `sessions/stop` 在 HTTP/stdio 入口比内部兼容协议更严格：调用方必须带上原执行的 `expectedForegroundExecutionId`，例如同会话 `events/read` 或订阅所见 `turn.started.payload.foregroundExecutionId`。执行 ID 缺失、空白、含 NUL、带首尾空白或超过 256 字符时返回 `invalid_request`，不打开作用域。没有执行 ID 的工作不支持外部停止。不得以 turn ID、命令键或请求到达时的前台执行补位；不暴露运行时生命周期 stop/restart/ensureReady。
+
+```text
+调用方保留原执行 ID → sessions/stop → existing-only 归属核验 → CommandInbox → runtime 比对原 ID
+  同号重投即使已淘汰去重记录，仍只指向原 ID；换轮 → noop/guard.stopTargetChanged，不改目标
+  裁决未知 → 仅按原 sessionId + commandId 查询；不自动重发，不重新取当前轮
+```
+
+- 会话命令与查询的 `sessionId`、`commandId`、`inputId` 按 V4 原串校验，禁止经 trim 合并两个不同键。`fault.command.outcomeUnknown` 与 `fault.command.queryUnavailable` 都不能证明副作用失败：直接回执转 `command_outcome_unknown`，原键查询返回 `unknown`；明确的 `noop`、`stale`、`rejected` 与已确认失败仍保留原裁决。
 - `sessions/compact` 映射 v4 `compact` 命令且省略 `modelSelection`，由 CLI 在接收边界
   固定当前 Session Selection，不借此暴露配置面。
 - `sessions/create` 的 `accepted`/`duplicate` 结果必须带实际 `sessionId`。原请求带 `firstInput` 时还必须收到 `result.input.inputId === commandId`；缺失或不匹配一律返回 `command_outcome_unknown`，保留原键且不重发。未带 `firstInput` 的空会话允许成功回执省略 `input`，不补造 `inputId`。其余状态仍透传 `reasonCode/message`。
@@ -435,6 +442,7 @@ HTTP 注册表握手 / stdio 管道寿命 ────────────�
   accepted/duplicate 必须带 `sessionId`；`sessions/stop`/`sessions/compact` 生成 `stop`/
   `compact` 信封并透传 ACK 状态；参数 `.strict()` 拒绝多余字段；未声明 `sessions.write`
   返回 `capability_unavailable`；`sessions/close`/`sessions/fork` 返回 `method_not_found`。
+- 停轮：无执行 ID 或被规范化的标识在 Host 调用前拒绝；复用原事件的执行 ID，模拟换轮后同号重投且去重记录已淘汰，仍只送原目标并透传 `noop`。丢 ACK、未决回执或查询无记录不得改停后继轮，明确失败不误报未知。
 - 双端同声明与裁剪后的 handler：握手、`server/info` 一致；未接线能力、内部方法和原型名不可调用。相同路径不同远端、旧连接和冒充本机身份在调用服务前拒绝。
 - 回归覆盖：裁剪服务端口不宣告能力、错绑握手和错误 ACK 不旁路、队列版本与权限/用户应答隔离、早到初始帧、换代续读拒绝、SSE 取消/过期、stdio 断流及迟到 ACK 回收。
 - 冷恢复不发命令；改名与输入只走绑定的命令面，丢失 ACK 只查原键；覆盖尾窗截断、重复/错序、不可修复缺口、真实通知唤醒和取消释放。以上为验收目标，不代表已执行通过。

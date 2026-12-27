@@ -95,6 +95,8 @@ function matchesOwner(
 }
 
 type RegistrySnapshot = { entries: SessionResidentRegistryEntry[]; force: boolean; clear: boolean };
+type OwnerRoute = SessionResidentOwnerSubscribeMessage | SessionResidentOwnerUnsubscribeMessage |
+  SessionResidentOwnerReadMessage | SessionResidentOwnerResyncMessage | SessionResidentOwnerTakeoverRequestMessage;
 
 export class SessionResidentHub {
   // 只记已经收口的 child ID，防止历史登记重放或 Cron 在显式冷开前另投；不保存归属或 Runtime。

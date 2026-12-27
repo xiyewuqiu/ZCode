@@ -2506,15 +2506,83 @@ interface ServerHostServicesOptions {
   worktreeActivityReporter?: NonNullable<
     Parameters<typeof createLocalServices>[0]
   >["worktreeActivityReporter"];
-}) {
+}
+
+interface ServerHostServices {
+  services: ServiceCollection;
+  workspaceIdentityMapper: SourceServerWorkspaceIdentityMapper;
+}
+
+interface ServerHostStart {
+  options: ServerHostServicesOptions;
+  credentialsPath: string;
+  promise: Promise<ServerHostServices>;
+  services?: ServiceCollection;
+}
+
+// 仅合并同一独立 Server 进程内的重复装配，不接收 Desktop 窗口，也不裁决跨进程执行权。
+const serverStarts = new Map<string, ServerHostStart>();
+
+export function createServerHostServices(options: ServerHostServicesOptions): Promise<ServerHostServices> {
+  let projectStorageHostId: string | null;
+  try {
+    projectStorageHostId = remoteHostIdFromWorkspaceIdentity(
+      buildServerRemoteWorkspaceIdentity({ serverId: options.sourceServerId, workspacePath: "/" }),
+    );
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  if (!projectStorageHostId) return Promise.reject(new Error("Invalid Source Server storage identity"));
+  const databasePath = getTasksDatabasePath();
+  const credentialsPath = getCredentialsFilePath();
+  const key = JSON.stringify([databasePath, projectStorageHostId]);
+  const current = serverStarts.get(key);
+  if (current) {
+    if (current.services && current.services.lifecycle !== "open") {
+      return Promise.reject(new Error("fault.host.draining"));
+    }
+    // 同一持库端不能因配置冲突另起 Worker，也不能把既有回查线路借给不同的入口。
+    const previous = current.options;
+    if (
+      current.credentialsPath !== credentialsPath ||
+      previous.zcodeBuiltinProviderConfigFilePath !== options.zcodeBuiltinProviderConfigFilePath ||
+      (previous.providerProvisioningTargetEnabled ?? false) !== (options.providerProvisioningTargetEnabled ?? false) ||
+      previous.credentialCipherProvider !== options.credentialCipherProvider ||
+      previous.topicResourceRelayChannel !== options.topicResourceRelayChannel ||
+      previous.worktreeActivityReporter !== options.worktreeActivityReporter
+    ) {
+      return Promise.reject(new Error("Conflicting Source Server execution bindings"));
+    }
+    return current.promise;
+  }
+
+  // 在凭据、设备标识和迁移的第一个 await 前占位，重入也只能拿到同一个 Promise。
+  const flight = Promise.withResolvers<ServerHostServices>();
+  const start: ServerHostStart = { options: { ...options }, credentialsPath, promise: flight.promise };
+  serverStarts.set(key, start);
+  const forget = () => {
+    if (serverStarts.get(key) === start) serverStarts.delete(key);
+  };
+  void assembleServerHostServices(start, projectStorageHostId, databasePath, forget).then(
+    flight.resolve,
+    (error: unknown) => {
+      forget();
+      flight.reject(error);
+    },
+  );
+  return flight.promise;
+}
+
+async function assembleServerHostServices(
+  start: ServerHostStart,
+  projectStorageHostId: string,
+  databasePath: string,
+  forget: () => void,
+): Promise<ServerHostServices> {
+  const { options, credentialsPath } = start;
   // 无桌面环境不能等到首次登录或 Provisioning 才发现系统库缺失。
   const credentialCipherProvider =
-    options.credentialCipherProvider ??
-    (await createServerCredentialCipher({ filePath: getCredentialsFilePath() }));
-  const projectStorageHostId = remoteHostIdFromWorkspaceIdentity(
-    buildServerRemoteWorkspaceIdentity({ serverId: options.sourceServerId, workspacePath: "/" }),
-  );
-  if (!projectStorageHostId) throw new Error("Invalid Source Server storage identity");
+    options.credentialCipherProvider ?? (await createServerCredentialCipher({ filePath: credentialsPath }));
   // Bug 原因：billing/balance 把 X-Device-Mid 当必填，而独立 Server 主机没有 Desktop main 写设备身份，
   // buildZCodeSourceHeaders() 又只读不生成。原修复只放在旧 stdio entry，SSH/WSL/Docker 的 Core 与
   // Ensure local deviceMid is persisted before registering services.
@@ -2526,7 +2594,15 @@ interface ServerHostServicesOptions {
       error instanceof Error ? error.message : String(error),
     );
   });
+  // 异步准备期间数据根若已换代，不允许旧启动把服务挂到新的持库端。
+  const assertCurrentEnvironment = () => {
+    if (databasePath !== getTasksDatabasePath() || credentialsPath !== getCredentialsFilePath()) {
+      throw new Error("Source Server environment changed during initialization");
+    }
+  };
+  assertCurrentEnvironment();
   await initializeApplicationStorage();
+  assertCurrentEnvironment();
   const workspaceIdentityMapper = new SourceServerWorkspaceIdentityMapper();
   const sourceServerWorkspaceService = createSourceServerWorkspaceService({
     defaultWorkspaceIdentity: (workspacePath) =>
@@ -2554,6 +2630,8 @@ interface ServerHostServicesOptions {
         ? { worktreeActivityReporter: options.worktreeActivityReporter }
         : {}),
     });
+    start.services = services;
+    hostExecutions.get(services)!.releaseServerStart = forget;
     return { services, workspaceIdentityMapper };
   } catch (error) {
     // 独立 Server 没有窗口组合根；同样等工厂排空后再把初始化失败交给入口。

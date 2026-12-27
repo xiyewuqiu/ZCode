@@ -25,36 +25,48 @@ export async function cleanupProtocolRuntime(options: {
   pluginPreparation?: { dispose(): unknown };
 }): Promise<void> {
   const deadline = options.deadlineAt ?? Date.now() + DEFAULT_CLEANUP_BUDGET_MS;
-  const step = async (resource: string, cleanup: () => unknown | Promise<unknown>) => {
+  const warn = (resource: string, error: unknown) => {
+    options.logger.warn(`ZCode Protocol ${resource} shutdown failed`, {
+      errorType: error instanceof Error ? error.name : typeof error,
+      event: `zcode_protocol.${resource}.shutdown.failed`,
+      module: "bootstrap.zcode_protocol",
+    });
+  };
+  // 真实结果和有界等待分开。计时器先到时仍需观察原任务的失败，不能把超时当成释放回执。
+  const attempt = (resource: string, cleanup: () => unknown) =>
+    Promise.resolve().then(cleanup).then(
+      () => true,
+      (error: unknown) => {
+        warn(resource, error);
+        return false;
+      },
+    );
+  const wait = async (resource: string, result: Promise<boolean>) => {
     let timeout: NodeJS.Timeout | undefined;
     try {
-      // 共用绝对 deadline；某项失败/挂起不阻止其余资源被尝试，也不逐项续时。
-      await Promise.race([
-        Promise.resolve().then(cleanup),
-        new Promise<never>((_, reject) => {
-          timeout = setTimeout(
-            () => reject(new Error("Protocol cleanup timed out")),
-            Math.max(0, Math.min(CLEANUP_STEP_BUDGET_MS, deadline - Date.now())),
-          );
+      return await Promise.race([
+        result,
+        new Promise<undefined>((resolve) => {
+          timeout = setTimeout(() => {
+            warn(resource, new Error("Protocol cleanup timed out"));
+            resolve(undefined);
+          }, Math.max(0, Math.min(CLEANUP_STEP_BUDGET_MS, deadline - Date.now())));
         }),
       ]);
-    } catch (error) {
-      options.logger.warn(`ZCode Protocol ${resource} shutdown failed`, {
-        errorType: error instanceof Error ? error.name : typeof error,
-        event: `zcode_protocol.${resource}.shutdown.failed`,
-        module: "bootstrap.zcode_protocol",
-      });
     } finally {
       if (timeout) clearTimeout(timeout);
     }
   };
+  const step = (resource: string, cleanup: () => unknown) => wait(resource, attempt(resource, cleanup));
   await Promise.all([
     step("sampler", () => options.processResourceSampler?.stop()),
     step("plugin_preparation", () => options.pluginPreparation?.dispose()),
     step("mcp_telemetry", () => options.mcpTelemetryTracker?.stop()),
   ]);
-  await step("sessions", () => options.server?.shutdown());
-  await step("projections", () => options.server?.disposeProjections());
+  const sessions = attempt("sessions", () => options.server?.shutdown());
+  const sessionResult = await wait("sessions", sessions);
+  const projections = attempt("projections", () => options.server?.disposeProjections());
+  const projectionResult = await wait("projections", projections);
   await Promise.all([
     step("node_repl_browser_broker", () => options.nodeReplBrowserBroker?.close()),
     // 不能在同一个 finally 内 await：port 挂起时 pool 仍必须得到 close。

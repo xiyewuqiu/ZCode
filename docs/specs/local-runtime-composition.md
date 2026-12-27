@@ -51,7 +51,8 @@ Window Host 本地执行组合根（唯一 owner）
 - 只有组合根成功返回服务集合后，Host 才发布可用的本地 attachment；端口可以先到达并等待启动屏障，但不能触发第二次组合。
 - renderer reload 只执行既有 attach；不得再次发送会造成本地组合初始化的路径。
 - 初始化期间若收到关闭，组合进入 closing，未完成的启动不得在关闭后晚到创建 Worker、监听或服务资源。
-- Desktop 的共享边界是 Host 注入的组合实例，不按路径、窗口或进程缓存 `createLocalServices`。只有独立 Server 的 `createServerHostServices` 按本进程的任务库路径和规范 Source 身份合并启动，首次异步准备前占位；同一配置及同一组私有依赖复用服务和身份映射器的 Promise，配置、凭据来源、回查或活动上报口冲突时拒绝，不覆盖原注入。是否可用只看原集合生命周期，关闭中拒绝重开，启动失败完成回收或集合关闭后仅撤销本代。此屏障不持有窗口能力、不判定会话写权。
+- Desktop 的共享边界是 Host 注入的组合实例，不按路径、窗口或进程缓存 `createLocalServices`。`desktopWindowLifecycle.ts` 的 `resolveLocalService` 命中当前窗口或接回保留进程时，只经 `connectRenderer` 挂接端口；两个同时存活的窗口若分别走 `spawnHostProcess → InitLocal`，各自的 Host 仍会初始化一套服务。要实现跨进程只装配一次，需要 Main 按执行环境路由到同一服务宿主，并将各窗平台端口与其分离；组合实例和进程内启动表均不能提供该保证。
+- 只有独立 Server 的 `createServerHostServices` 按本进程的任务库路径和规范 Source 身份合并启动，首次异步准备前占位；同一配置及同一组私有依赖复用服务和身份映射器的 Promise，配置、凭据来源、回查或活动上报口冲突时拒绝，不覆盖原注入。是否可用只看原集合生命周期，关闭中拒绝重开，启动失败完成回收或集合关闭后仅撤销本代。此屏障不持有窗口能力、不判定会话写权。
 
 ### 3.2 关闭
 

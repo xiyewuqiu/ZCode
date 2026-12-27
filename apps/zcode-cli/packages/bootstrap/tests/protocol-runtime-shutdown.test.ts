@@ -4,7 +4,7 @@ import { cleanupProtocolRuntime } from "../src/zcode-protocol/runtime-cleanup.js
 import { acquireProtocolStartupResource } from "../src/zcode-protocol/startup-resource.js";
 import { createFakeApp } from "./helpers/fake-zcode-app.js";
 import type { Logger } from "@zcode/contracts";
-import { createInMemorySessionEventStore } from "@zcode/adapters/storage";
+import { createInMemorySessionEventStore, type SqliteSessionStore } from "@zcode/adapters/storage";
 import { ZCodeProtocolAgentServer } from "../src/zcode-protocol/server.js";
 
 const telemetry = vi.hoisted(() => ({ shutdown: vi.fn(async () => {}) }));
@@ -140,6 +140,74 @@ describe("protocol runtime resource ownership", () => {
     await resources.close();
     expect(close).toHaveBeenCalledOnce();
     expect(app.runtime.beginShutdown).not.toHaveBeenCalled();
+  });
+
+  it.each(["sessions", "projections"])("keeps the store until a late %s drain actually succeeds", async (pending) => {
+    vi.useFakeTimers();
+    const drain = Promise.withResolvers<void>();
+    const close = vi.fn();
+    const stopPool = vi.fn(async () => {});
+    const cleanup = cleanupProtocolRuntime({
+      logger: { warn: vi.fn() } as unknown as Logger,
+      deadlineAt: Date.now() + 450,
+      server: {
+        shutdown: () => pending === "sessions" ? drain.promise : Promise.resolve(),
+        disposeProjections: () => pending === "projections" ? drain.promise : undefined,
+      },
+      sessionStore: { close } as unknown as SqliteSessionStore,
+      mcpConnectionPool: { close: stopPool },
+    });
+    await vi.advanceTimersByTimeAsync(451);
+    await cleanup;
+    expect(stopPool).toHaveBeenCalledOnce();
+    expect(close).not.toHaveBeenCalled();
+    drain.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it.each(["sessions", "projections", "late"])("does not revoke presence after %s failure", async (failure) => {
+    vi.useFakeTimers();
+    const drain = Promise.withResolvers<void>();
+    const close = vi.fn();
+    const warn = vi.fn();
+    const cleanup = cleanupProtocolRuntime({
+      logger: { warn } as unknown as Logger,
+      server: {
+        shutdown: () => {
+          if (failure === "sessions") throw new Error("shutdown failed");
+          return failure === "late" ? drain.promise : Promise.resolve();
+        },
+        disposeProjections: () => {
+          if (failure === "projections") throw new Error("projection failed");
+        },
+      },
+      sessionStore: { close } as unknown as SqliteSessionStore,
+    });
+    await vi.advanceTimersByTimeAsync(1_201);
+    await cleanup;
+    if (failure === "late") {
+      warn.mockClear();
+      drain.reject(new Error("late failure"));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+      event: `zcode_protocol.${failure === "projections" ? "projections" : "sessions"}.shutdown.failed`,
+    }));
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("closes the store once on a successful drain or startup failure before server creation", async () => {
+    for (const server of [undefined, { shutdown: async () => {}, disposeProjections: vi.fn() }]) {
+      const close = vi.fn();
+      await cleanupProtocolRuntime({
+        logger: { warn: vi.fn() } as unknown as Logger,
+        server,
+        sessionStore: { close } as unknown as SqliteSessionStore,
+      });
+      expect(close).toHaveBeenCalledOnce();
+      if (server) expect(server.disposeProjections).toHaveBeenCalledBefore(close);
+    }
   });
 
   it("shares one deadline and still attempts later owners when an earlier close hangs", async () => {

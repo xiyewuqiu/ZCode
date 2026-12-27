@@ -61,10 +61,18 @@ export function createWindowHostAttachmentRegistry<
 }) {
   type Tracked = TrackedAttachment<TServices, TPort, TCapabilities>;
   const attachments = new Map<string, Tracked>();
-  // expose 会同步启动 MessagePort。只比较已发布的旧值无法区分「从未挂过」和「重入后又摘掉」。
-  // Main 每代页面先投递 base，再投递该页的远端和设置端口。手机不从属于桌面页面。
-  let renderer: Tracked | undefined;
+  // 一个执行者可有多个独立 base。旧协议的子端口和原生回调没有窗口号，只有唯一页面时才能关联。
+  function currentRenderer(): Tracked | undefined {
+    let found: Tracked | undefined;
+    for (const entry of attachments.values()) {
+      if (entry.params.clientMode !== "desktop-continuous" || entry.params.scope.kind !== "local") continue;
+      if (found) return undefined;
+      found = entry;
+    }
+    return found;
+  }
   const boundPorts = new WeakSet<TPort>();
+  // expose 会同步启动 MessagePort。只比较已发布的旧值无法区分「从未挂过」和「重入后又摘掉」。
   type Publishing = { scope: WindowHostAttachmentScope; generation?: number; renderer?: Tracked };
   const publishing = new Map<string, Publishing>();
   let disposed = false;
@@ -92,7 +100,6 @@ export function createWindowHostAttachmentRegistry<
     if (attachments.get(tracked.params.attachmentId) === tracked) {
       attachments.delete(tracked.params.attachmentId);
     }
-    if (renderer === tracked) renderer = undefined;
     // 先封住整个旧页面，再运行任何外部回调；不能靠 Electron GC 回收未显式 detach 的设置端口。
     for (const [id, attempt] of publishing) {
       if (attempt.renderer === tracked) publishing.delete(id);
@@ -124,8 +131,7 @@ export function createWindowHostAttachmentRegistry<
     if (boundPorts.has(port)) throw new Error("Window Host attachment port is already bound");
     const desktop = params.clientMode === "desktop-continuous";
     const isBase = desktop && scope.kind === "local";
-    const page = renderer;
-    const parent = desktop && !isBase ? page : undefined;
+    const parent = desktop && !isBase ? currentRenderer() : undefined;
     if (desktop && !isBase && !parent) throw new Error("Window Host renderer is unavailable");
     const existing = attachments.get(attachmentId)?.params;
     if (existing && (existing.clientMode !== params.clientMode || existing.scope.kind !== scope.kind)) {
@@ -162,7 +168,7 @@ export function createWindowHostAttachmentRegistry<
         generation: resolved.generation,
         // 不能按 attachmentId、requestId 或远端 generation 判活：同名重挂可复用这些值。
         isCurrent: () => !disposed && attachments.get(attachmentId)?.onClose === onClose &&
-          (!parent || renderer === parent),
+          (!parent || parent.params.isCurrent()),
         ...(resolved.capabilities !== undefined ? { capabilities: resolved.capabilities } : {}),
       };
       const handle = options.expose(exposedParams);

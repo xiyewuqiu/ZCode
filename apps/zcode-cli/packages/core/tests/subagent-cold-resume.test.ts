@@ -8,7 +8,10 @@ import {
   createTurnId,
   type Logger,
   type SessionId,
+  type SubagentPort,
 } from "@zcode/contracts";
+import { AgentRuntime } from "../src/runtime.js";
+import { getRuntimeAgentTeam } from "../src/subagent/runtime-task-registry.js";
 import {
   createExploreSubagentPort,
   readSubagentRunMetadata,
