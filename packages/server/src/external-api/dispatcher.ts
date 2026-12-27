@@ -156,6 +156,32 @@ export interface DispatchExternalApiRequestOptions {
   eventSink?: ExternalApiEventSink;
 }
 
+// shared workspace schema 会 trim identity；这里必须在 schema parse 前先拒绝被改写的原始目标。
+// 修复原因（2026-12-27）：适配层若先 safeParse 再比较，会把带首尾空白的目标改投到另一条有效 route。
+function hasInvalidRawWorkspaceTarget(params: unknown): boolean {
+  if (typeof params !== "object" || params === null || !("workspace" in params)) return false;
+  const workspace = (params as { workspace?: unknown }).workspace;
+  if (typeof workspace !== "object" || workspace === null || Array.isArray(workspace)) return true;
+  const target = workspace as Record<string, unknown>;
+  const path = target.workspacePath;
+  if (typeof path !== "string" || !path || path !== path.trim() || path.includes("\0") || path.length > 4096) {
+    return true;
+  }
+  const identity = target.workspaceIdentity;
+  if (identity !== undefined &&
+      (typeof identity !== "string" || !identity || identity !== identity.trim() ||
+        identity.includes("\0") || identity.length > 4096)) {
+    return true;
+  }
+  const remoteSessionId = target.remoteSessionId;
+  if (remoteSessionId !== undefined &&
+      (typeof remoteSessionId !== "string" || !remoteSessionId || remoteSessionId !== remoteSessionId.trim() ||
+        remoteSessionId.includes("\0") || remoteSessionId.length > 256 || identity === undefined)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * 传输无关请求分派：参数/能力/结果校验与结构化错误只在这里实现一次。
  * 传输层只负责传入已经握手固定的 connection 与可选的推送出口。
@@ -226,6 +252,16 @@ export async function dispatchExternalApiRequest(
   if (denied) return denied;
 
   let parsedParams: unknown = params === undefined ? {} : params;
+  if (hasInvalidRawWorkspaceTarget(parsedParams)) {
+    return createExternalApiErrorResponse(
+      createExternalApiError(
+        EXTERNAL_API_ERROR_CODES.invalidRequest,
+        `Invalid params for ${method}`,
+        { method, issues: ["workspace: target values must preserve their original form"] },
+      ),
+      id,
+    );
+  }
   if (handler.paramsSchema) {
     const result = handler.paramsSchema.safeParse(parsedParams);
     if (!result.success) {

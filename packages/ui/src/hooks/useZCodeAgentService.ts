@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { IZCodeAgentService } from "@zcode/services";
 import { isRemoteWorkspaceIdentity } from "@zcode/shared";
 import { SESSION_RESIDENT_ERROR_CODES } from "@zcode/shared/session-resident";
+import type { SessionResidentNoticeState } from "@/session-resident/contract.js";
 import { logger } from "@/logger.js";
 import type { ConversationStoreState } from "@/v4/conversationProjectionStore.js";
 import type { SessionLease } from "@/v4/sessionDataLayer.js";
@@ -19,14 +20,7 @@ export function useZCodeAgentService(
   return (workspacePath ? scoped : context).zcodeAgentService;
 }
 
-export type SessionAccessNoticeState =
-  | "checking"
-  | "readonly"
-  | "taking-over"
-  | "failed"
-  | "reconnecting"
-  | "disconnected"
-  | "unavailable";
+export type SessionAccessNoticeState = SessionResidentNoticeState;
 
 type SessionAccessState = "owner" | SessionAccessNoticeState;
 
@@ -112,11 +106,15 @@ export function useDesktopSessionAccess({
     let active = true;
     let request = 0;
     let state: SessionAccessState = "checking";
+    let ownerBusy = false;
     const current = () => active && sameSubscription();
     const canWrite = () => state === "owner" && current();
-    const publish = (next: SessionAccessState, ownerBusy = false) => {
-      if (state === next) return;
+    const publish = (next: SessionAccessState, nextOwnerBusy = false) => {
+      // 修复原因（2026-12-27）：忙拒绝只是上一次接管的结果；若只比较 state，后续
+      // getSessionAccess 仍为 readonly 时会永久保留过期 ownerBusy 文案。
+      if (state === next && ownerBusy === nextOwnerBusy) return;
       state = next;
+      ownerBusy = nextOwnerBusy;
       setView({
         binding,
         state,
@@ -133,10 +131,15 @@ export function useDesktopSessionAccess({
       try {
         const role = await service.getSessionAccess?.(target);
         if (!current() || id !== request) return;
-        if (role === "readonly" && state === "failed") return;
         // 另一视图刚接管时，聚焦查询可能早于重订阅。旧只读流不能仅凭查询结果解锁。
         if (role === "owner" && state !== "checking" && state !== "owner") {
           publish("unavailable");
+          return;
+        }
+        // 修复原因（2026-12-27）：failed 只保留上次接管结果，不代表本轮仍忙。
+        // 重新取证仍为 readonly 时保留重试入口，但清掉过期 ownerBusy 投影。
+        if (role === "readonly" && state === "failed") {
+          publish("failed", false);
           return;
         }
         publish(role === "owner" || role === "readonly" ? role : "unavailable");

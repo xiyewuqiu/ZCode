@@ -104,6 +104,7 @@ export const RETIRED_SCRIPTS = new Map([
   ["build:cua-helper", "Computer Use 已下线，packages/zcode-cua 为 placeholder 包，无 Helper 构建"],
   ["build:cua-helper:dev", "同上，无 Helper 构建"],
   ["rebuild:native", "packages/zcode-cua 不再编译 native addon"],
+  ["smoke:windows:frame-composite", "Computer Use 已下线，packages/zcode-cua 为 placeholder 包，无 Windows frame composite smoke"],
   ["dev:web-remote-control", "web-remote-control 包已移除，无替代入口"],
   ["dev:web-share:mock", "会话分享已移除（1077fd1c），无替代入口"],
   ["dev:web-share:test", "会话分享已移除（1077fd1c），无替代入口"],
@@ -127,6 +128,8 @@ export const RETIRED_SCRIPTS = new Map([
   ["test:project-token-retry-after", "回归脚本已随 e34422e4 删除，无替代入口（恢复需先恢复 token 客户端）"],
   // desktop 包内的 smoke 变体也一并登记，避免文档改写成 --filter 形式后再次漏检。
   ["test:auto-update-source-security-smoke", "同上，脚本已随 54939391 删除"],
+  ["test:auto-update-rollback-pending-smoke", "当前树未提供回滚 pending smoke 脚本，无替代入口（2026-12-27 核对）"],
+  ["bump:producer", "CUA producer pin 更新脚本未在当前仓库提供，无替代入口（2026-12-27 核对）"],
 ]);
 
 /**

@@ -145,7 +145,9 @@ R3A-REC-04 按[当前冷启动合同](../remote/desktop-remote-session-renderer-
 [2026-10-12 最终复验](../issues/remote-e2e-stability/15-cold-start-open-workspace-siblings.md)中
 `coldreconnect` 已通过；对应 E2E 仍为 pending，待人工复核，不改变转正或 CI 准入状态。
 
-R3A-REC-08 的证据分两层：桌面 E2E 扣留真实 SSH 回包，让 Source 完成受控回合，确认旧桌面尚未收到最终回复；自动换代后恢复最终回复和 idle，再释放代理，并分别核对实际写入与旧 socket 退役丢弃的字节数。退役丢弃不能算作迟到回调已送达。应用层乱序由 `packages/desktop/test/sourceServerConnectionManager.test.ts` 调用真实连接管理器验证：新 owner 发布后，旧 close 及旧恢复成功回调不能删除或替换新 owner，旧结果必须释放。代理自身另以真实 TCP 测试验证转发、退役丢弃和延迟 EOF。
+R3A-REC-08 的证据分两层：桌面 E2E 扣留真实 SSH 回包，让 Source 完成受控回合，确认旧桌面尚未收到最终回复；自动换代后恢复最终回复和 idle，再释放代理，并分别核对实际写入与旧 socket 退役丢弃的字节数。释放后及下一回合完成后，当前项目的 identity、路径与新 `remoteSessionId` 必须保持一致；原任务不得回到运行态或重新排队，慢回合的最终回复只能出现一次。上述补充断言待回放（2026-12-27）。
+
+退役丢弃不能算作迟到回调已送达。原连接管理器业务单测已退役，应用层强制乱序仍缺独立运行证据：新 owner 发布后，旧 close 及旧恢复成功回调不能删除或替换新 owner，旧结果必须释放。代理自身的 TCP 转发、退役丢弃和延迟 EOF 不能替代这项验收。
 
 ## G. 版本与迁移
 

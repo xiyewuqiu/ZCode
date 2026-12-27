@@ -56,10 +56,14 @@ function sessionKey(id: string): string {
 }
 
 function resolveTarget({ deps, parsed: { values } }: AttachmentInvocation): ExternalApiWorkspaceTarget {
-  const identity = values["workspace-identity"]?.trim();
-  // 修复原因（2026-12-27）：端点号不是可归一化的显示名，不能把错误参数改投到另一个连接。
+  const rawIdentity = values["workspace-identity"];
+  // 修复原因（2026-12-27）：workspace identity 是路由原值，trim 会把错误参数改投到另一个授权目标。
+  if (rawIdentity !== undefined && (!rawIdentity || rawIdentity.trim() !== rawIdentity)) {
+    throw new ServiceFailure("--workspace-identity must not have leading or trailing whitespace.");
+  }
+  const identity = rawIdentity;
   const remoteSessionId = values["remote-session-id"];
-  if (values["workspace-identity"] !== undefined || remoteSessionId !== undefined) {
+  if (rawIdentity !== undefined || remoteSessionId !== undefined) {
     const remote = identity && parseRemoteWorkspaceIdentity(identity);
     if (!remote || !remoteSessionId || /[\s\p{Cc}]/u.test(remoteSessionId)) {
       throw new ServiceFailure("A remote attachment requires both --workspace-identity and --remote-session-id.");

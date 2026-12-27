@@ -19,14 +19,18 @@ Main 负责进程接线、归属裁决和消息转发，不持有任务、会话
 
 ## 无窗执行与窗口路由
 
-沿用[本地执行组合根 §2–3](../../../../docs/specs/local-runtime-composition.md)的进程与连接边界：
+沿用[本地执行组合根 §2–3](../../../../docs/specs/local-runtime-composition.md)和[本地中央执行服务](../../../../docs/specs/local-central-service.md)的进程与连接边界。Main 在 fork 时指定 `execution-root` 或 `execution-surface`，不接受 renderer 或 `InitLocal` 指定角色。
 
 ```text
-Main → Hub 按执行环境发现 / 登记原物理 child（含启动中）
-     ├─ 无窗 execution-root → 本地服务组合 → Agent / Worker → CommandInbox
-     └─ 各 Window Host → 各自的私有连接 → 根上对应 route 的驻留桥 → Hub 裁决该窗口的归属
+localExecutionProcess.ts → ensureLocalExecutionProcess → Hub 按环境发现 / 登记原根 child（含启动中）
+窗口登记 → connectLocalExecutionProcess → Hub.bindLocalExecution 核对双方原 child 与环境
+         → 每窗独立 MessageChannelMain，同一 routeId
+           ├─ execution/serve   → 无窗根 → 对应 route 的驻留桥 → Hub 裁决窗口归属
+           └─ execution/connect → Window Host → 仅经私有连接接入根
 关窗 → 摘窗口、撤该窗口观察范围 → 等原路由和在途工作排空 → 仅回收已证明空闲的窗口 Host
 ```
+
+- 验收：同环境两窗复用启动中的根，端口交付不代表 RPC、内部连接就绪或已获写权。窗口登记、绑定或配对失败只撤销本窗接入与对应 route；单窗失败不能作为杀根依据。根自身启动、登记、接线或 `InitLocal` 失败时，才沿原 `dispose` 屏障回收本次新建根，不误杀复用中的根。退出中的根仍占用环境，真实 exit 后才允许替换。
 
 - 无窗根不是摘窗后的 Window Host。不得将根加入窗口表、重挂候选、后台目标或窗口空闲回收；最后一窗关闭不是根退出。重挂不迁移执行者，不给根投递 renderer 端口或窗口能力。
 - 根的发现、进程创建、私有连接、窗口绑定和退出由原装配及 Hub 负责，不在 Bus 或磁盘注册表维护另一份进程目录。`routeId` 只用于原物理连接寻址，不是授权。断链不降级为窗口本地执行，也不重发已提交命令。

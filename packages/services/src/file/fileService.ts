@@ -127,7 +127,7 @@ interface FileExistenceCacheEntry {
   expiresAt: number;
 }
 
-export class FileExistenceCache {
+class FileExistenceCache {
   private readonly entries = new Map<string, FileExistenceCacheEntry>();
 
   get size(): number {
@@ -554,30 +554,21 @@ export function createFileService(options: CreateFileServiceOptions = {}): IFile
       offset?: number;
       length?: number;
     }): Promise<FileTextSlice> {
-      const fileStat = await stat(params.path);
-      if (!fileStat.isFile()) {
-        throw new Error(`Path is not a file: ${params.path}`);
-      }
       const offset = Math.max(0, Math.trunc(params.offset ?? 0));
-      if (offset >= fileStat.size) {
-        return {
-          path: params.path,
-          content: "",
-          offset,
-          bytesRead: 0,
-          totalBytes: fileStat.size,
-          truncated: false,
-          isBinary: false,
-        };
-      }
       const targetLength = clampReadLength(params.length);
-      const remainingBytes = fileStat.size - offset;
-      const readLength = Math.min(targetLength, remainingBytes);
       const handle = await open(params.path, "r");
       try {
-        const buffer = Buffer.allocUnsafe(readLength);
-        const { bytesRead } = await handle.read(buffer, 0, readLength, offset);
+        const initialStat = await handle.stat();
+        if (!initialStat.isFile()) {
+          throw new Error(`Path is not a file: ${params.path}`);
+        }
+        // 修复原因（2026-12-27）：先 stat 再 open 会把增长、截断或替换文件的边界事实拼成假 EOF；同一句柄做有界读并探读 1 字节，才能让 bytesRead、totalBytes 与 truncated 属于同一打开文件。
+        const buffer = Buffer.allocUnsafe(targetLength + 1);
+        const { bytesRead: observedBytes } = await handle.read(buffer, 0, buffer.length, offset);
+        const bytesRead = Math.min(observedBytes, targetLength);
         const chunk = buffer.subarray(0, bytesRead);
+        const finalStat = await handle.stat();
+        const totalBytes = finalStat.size;
         const isBinary = isProbablyBinary(chunk);
         // 性能说明：文本读取始终受 MAX_TEXT_READ_BYTES（512KB）硬上限约束，调用方可据 truncated 决定如何展示，
         // 避免大文件或远程文件一次性 readFile 把 utility process 和 renderer 一起拖慢。
@@ -586,8 +577,8 @@ export function createFileService(options: CreateFileServiceOptions = {}): IFile
           content: isBinary ? "" : chunk.toString("utf-8"),
           offset,
           bytesRead,
-          totalBytes: fileStat.size,
-          truncated: offset + bytesRead < fileStat.size,
+          totalBytes,
+          truncated: observedBytes > targetLength || offset + bytesRead < totalBytes,
           isBinary,
         };
       } finally {

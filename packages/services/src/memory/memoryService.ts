@@ -15,7 +15,9 @@ import {
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { readProjectMemoryFileFromStableHandle } from "#src/memory/projectMemoryStableRead.js";
+import { createServiceLogger, getLogErrorName } from "#src/logger/serviceLogger.js";
 
+const logger = createServiceLogger("memory-service");
 const PROJECT_MEMORY_INDEX_FILE_NAME = "MEMORY.md";
 const PROJECT_MEMORY_DIRECTORY_NAME = "memory";
 const PROJECT_KEY_SUFFIX_PATTERN = /^(.*)-[a-f0-9]{16}$/i;
@@ -143,10 +145,10 @@ function getUserMemoryDir(): string {
 }
 
 /**
- * 获取 agent 对应的 memory 文件名
+ * 获取 agent 对应的 memory 文件名。
+ * RPC 仍携带 agentId 以兼容现有调用；当前用户级存储只有一个 MEMORY.md。
  */
-function getMemoryFileName(_agentId: string): string {
-  // 目前只支持 MEMORY.md，后续可以根据 agent 类型扩展
+function getMemoryFileName(): string {
   return "MEMORY.md";
 }
 
@@ -154,14 +156,12 @@ function getMemoryFileName(_agentId: string): string {
  * 创建 Memory 服务实例
  */
 export function createMemoryService(): IMemoryService {
-  async function loadMemory(params: {
+  async function loadMemory(_params: {
     workspacePath: string;
     agentId: string;
   }): Promise<{ memory: Memory | null }> {
-    const { agentId } = params;
-
     try {
-      const fileName = getMemoryFileName(agentId);
+      const fileName = getMemoryFileName();
       const memoryDir = getUserMemoryDir();
 
       // 直接从用户级 ~/.claude/memory 目录读取
@@ -174,12 +174,17 @@ export function createMemoryService(): IMemoryService {
             enabled: true,
           },
         };
-      } catch {
-        // 文件不存在，返回 null
+      } catch (error) {
+        if (!isNotFoundError(error)) {
+          // 修复原因（2026-12-27）：读取失败原先静默回退，无法区分缺失文件和权限/IO 故障；仍回退为空记忆，但补统一告警。
+          logger.warn(undefined, "Failed to read memory file:", getLogErrorName(error));
+        }
+        // 文件不存在或暂时不可读时沿用旧行为，返回 null。
         return { memory: null };
       }
     } catch (error) {
-      console.error("Failed to load memory:", error);
+      // 修复原因（2026-12-27）：读取失败仍可回退为空记忆，统一带服务来源记录告警。
+      logger.warn(undefined, "Failed to load memory:", getLogErrorName(error));
       return { memory: null };
     }
   }
@@ -189,40 +194,42 @@ export function createMemoryService(): IMemoryService {
     agentId: string;
     config: MemoryConfig;
   }): Promise<void> {
-    const { agentId, config } = params;
+    const { config } = params;
 
     try {
       // 直接保存到用户级 ~/.claude/memory 目录
       const memoryDir = getUserMemoryDir();
       await mkdir(memoryDir, { recursive: true });
 
-      const fileName = getMemoryFileName(agentId);
+      const fileName = getMemoryFileName();
       const filePath = join(memoryDir, fileName);
       await writeFile(filePath, config.content, "utf-8");
     } catch (error) {
-      console.error("Failed to save memory:", error);
+      logger.error(undefined, "Failed to save memory:", getLogErrorName(error));
       throw error;
     }
   }
 
-  async function clearMemory(params: {
+  async function clearMemory(_params: {
     workspacePath: string;
     agentId: string;
   }): Promise<void> {
-    const { agentId } = params;
-
     try {
-      const fileName = getMemoryFileName(agentId);
+      const fileName = getMemoryFileName();
       const memoryDir = getUserMemoryDir();
       const filePath = join(memoryDir, fileName);
 
       try {
         await writeFile(filePath, "", "utf-8");
-      } catch {
-        // 文件不存在，忽略错误
+      } catch (error) {
+        if (!isNotFoundError(error)) {
+          // 修复原因（2026-12-27）：清理失败原先静默忽略，补告警但继续保持清理接口的兼容行为。
+          logger.warn(undefined, "Failed to clear memory file:", getLogErrorName(error));
+        }
+        // 文件不存在或不可用时沿用旧行为，清理请求保持幂等。
       }
     } catch (error) {
-      console.error("Failed to clear memory:", error);
+      logger.error(undefined, "Failed to clear memory:", getLogErrorName(error));
       throw error;
     }
   }

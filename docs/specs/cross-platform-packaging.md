@@ -166,8 +166,8 @@ pnpm bundle:desktop -- --os linux --arch x64 --formats AppImage,deb --dry-run
 | 签名/公证凭据 | 半配置凭据、无签名却配置公证 | 列出缺失环境变量名（不输出值） |
 | 宿主匹配 | macOS 需 `darwin`，Linux 需 `linux` | 明确当前 `process.platform` 与目标平台 |
 | 生产构建产物 | `desktop-runtime-manifest.mjs` 的中央 runtime/worker 清单（main bootstrap/index/browserWebmRecorder/storageScanWorker、host、scheduler、extension-host 与全部 preload 入口）以及 `out/renderer/index.html` | 逐项指出缺失路径，提示先 `pnpm build` |
-| Agent 运行时 | `bundled-agents/<key>/glm/zcode.cjs` + `.node-bundle-meta.json` | 提示 `pnpm prepare:runtime-assets` |
-| 内置搜索工具 | `resolveNativeSearchReleasePlan` 目标平台启用；`bundled-tools/<key>/{ripgrep,bfs,ugrep}/<binary>` 存在 | 提示 `pnpm prepare:native-search` |
+| Agent 运行时 | `bundled-agents/<key>/glm/zcode.cjs` + `.node-bundle-meta.json` | 提示 `pnpm --filter @zcode/desktop prepare:runtime-assets` |
+| 内置搜索工具 | `resolveNativeSearchReleasePlan` 目标平台启用；`bundled-tools/<key>/{ripgrep,bfs,ugrep}/<binary>` 存在 | 提示 `pnpm --filter @zcode/desktop prepare:native-search` |
 | node-pty prebuild | macOS 读 `node-pty/prebuilds/<key>/pty.node`；Linux 解析 `@lydell/node-pty-<key>` 的 prebuild | 指出缺失包/路径 |
 | keyring 平台包 | `@napi-rs/keyring-<os>-<arch>[-gnu\|-msvc]` 可解析 | 指出缺失平台包 |
 | 图标 | `build/icon.png` 存在且非空 | 指出缺失资源 |
@@ -189,7 +189,7 @@ pnpm bundle:desktop -- --os linux --arch x64 --formats AppImage,deb --dry-run
 ```
 [platform-preflight] 目标平台 <key> 缺少打包前置资产/工具 (formats=<...>):
 - ...
-修复：运行 pnpm prepare:runtime-assets 与 pnpm build 后重试，或确认目标平台依赖/工具已安装；可改用 --formats dir 产出解包目录。
+修复：运行 `pnpm --filter @zcode/desktop prepare:runtime-assets` 与 `pnpm build` 后重试，或确认目标平台依赖/工具已安装；可改用 --formats dir 产出解包目录。
 ```
 
 ## 6. 平台差异与验收

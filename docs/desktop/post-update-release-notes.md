@@ -1,5 +1,7 @@
 # Post-Update Release Notes
 
+> ⛔ 当前树已移除桌面自动更新实现（移除提交 `71357ab6`）；`packages/desktop/src/main/autoUpdater.ts`、对应更新测试、`packages/desktop/scripts/auto-update-source-security-smoke.mjs` 及本页所述回滚 smoke 入口均不存在（截至 2026-12-27 核对）。本文仅作历史记录，不是当前实现或可执行验收。
+
 发布日志由 infra 通过 API 直接编辑 runner 共享目录中的 `latest.yml`，并保留 electron-updater 兼容的 `releaseName` / `releaseNotes`。z-code CI 不再生成单版本 `changelogs/vX.Y.Z*.md`、不读取根目录 `CHANGELOG.md` 注入日志，也不生成独立的 `latest-en.yml`；approve 放行后先校验共享目录中的清单，校验通过后才上传。
 
 自动更新下载完成后，main 进程会把当前版本说明持久化到 `pendingPostUpdateReleaseNotes`，并把同一份 payload 随 `update-downloaded` 状态广播给 renderer。左上角更新按钮 hover 时按当前 UI 语言选择 `releaseNotesByLocale` 中的 Markdown 展示；若旧 feed 没有多语言字段，则回退到默认 `releaseNotes`。如果用户尚未安装就重启应用，且 pending 版本仍高于当前应用版本，main 会用这份 payload 恢复待安装状态，但不会提前把它作为安装后的说明发给 renderer 确认。
@@ -14,7 +16,7 @@ pending 只证明「曾经下载完成」，安装所需的更新器上下文（
 
 本进程内真实下载完成（非恢复）的待安装状态不因远端回滚清除：包完整可装，仍按既有规则等待显式安装。
 
-回滚场景的运行时验证：`pnpm --filter @zcode/desktop test:auto-update-rollback-pending-smoke`。它打包真实 `autoUpdater.ts` 与 `AppImageUpdater`，用本机 HTTP 服务作为更新源，分两个进程模拟「下载完成后重启」，安装走 renderer 使用的同一 IPC 入口。四个场景 = {远端仍提供, 远端已回滚} × {启动检查收口后点安装, 检查在途时点安装}，并断言重启后不会重新下载安装包。它不等于真实 Linux AppImage 文件替换验收。
+⛔ 历史运行时验证入口（当前树未提供该脚本，截至 2026-12-27 核对，无替代入口）：回滚场景曾使用 `pnpm --filter @zcode/desktop test:auto-update-rollback-pending-smoke`。它打包真实 `autoUpdater.ts` 与 `AppImageUpdater`，用本机 HTTP 服务作为更新源，分两个进程模拟「下载完成后重启」，安装走 renderer 使用的同一 IPC 入口。四个场景 = {远端仍提供, 远端已回滚} × {启动检查收口后点安装, 检查在途时点安装}，并断言重启后不会重新下载安装包。它不等于真实 Linux AppImage 文件替换验收。
 
 若用户未通过本次自动更新链路安装（例如官网安装包跳级升级），磁盘里可能仍残留**更低版本**的待展示说明；启动时若 semver 判定该版本低于当前 `app.getVersion()`，会丢弃该 pending，避免弹出旧版更新日志。「低于当前版本」与「远端已回滚」是两种不同的失效：前者只看本地版本号，后者必须由 manifest 确认。
 

@@ -12,12 +12,6 @@ export function getSettingsWriteQueueTimeoutMs(): number {
     : SETTINGS_WRITE_QUEUE_TIMEOUT_MS;
 }
 
-export function buildSettingsTempFile(settingsFile: string): string {
-  return `${settingsFile}.tmp-${process.pid}-${Date.now()}-${Math.random()
-    .toString(16)
-    .slice(2)}`;
-}
-
 export function withSettingsWriteQueueTimeout(
   runUpdate: (enterCommitPhase: () => void) => Promise<void>,
   expireCurrentWrite: () => void,

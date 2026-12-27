@@ -20,7 +20,19 @@
 Host 服务 → taskRealtimeBridge → Main TaskRealtimeBus → 原物理目标 / 工作区观察者
 ```
 
-无窗执行根按执行环境复用服务，不合并不同窗口的授权。重挂只更新当前页面的连接资源，不向根移交 renderer、终端、原生操作或远端 registry。原 route 失效时禁止借其他窗口或管理面执行，不能重放已接纳输入。
+## Window Host 接入中央服务
+
+按[本地中央执行服务](../../../../docs/specs/local-central-service.md)区分物理角色与连接身份。只有无窗 `execution-root` 装配 `executionOnly: true`、持有本地会话 Agent 和 Worker。`execution-surface` 只接 Main 配对的私有端口；`executionBackgroundRoute` 只供根的后台驻留桥使用。
+
+```text
+Main → execution/serve → 根读库并就绪后发布 resident-execution
+     → execution/connect → 窗口以同一条线路装配根资源代理、管理面和 Agent 装饰器
+窗口 → $open(internal) → 同连接 getStorageStartupState → 复核原集合与代理 → 允许接入
+```
+
+- `localExecutionSurface.ts` 的管理代理只按名单惰性开放插件、MCP 状态和自动化管理；释放、进程取证和空闲探测只看已有实例。不得暴露工作区初始化、会话创建、会话命令或会话订阅，也不得用管理面证明执行根空闲。受管 worktree、清单与 Bot 通过根资源代理访问。
+- `decorateLocalAgentService` 在服务注册前装饰一次。调用时按原 attachment scope 或宿主内部身份选连接，事件注册保持同步。旧 scope 失效不能改用内部连接。握手只读现有状态，`null` 是有效回包，不证明存储就绪或授予写权。
+- 验收：缺少任一装配项、角色不符或首个只读回包前断链时不发布窗口服务。两窗共享根但不共享连接权限；一窗重挂后旧调用不能借新页面、另一窗口或本地管理面执行，已接纳输入不重放。终端、原生操作与远端 registry 留在原窗口。
 
 ## 写准入不变量
 

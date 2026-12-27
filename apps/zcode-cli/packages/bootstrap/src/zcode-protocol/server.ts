@@ -259,6 +259,16 @@ export async function notifyWorkspaceHookTrustGrantSessions(input: {
   );
 }
 
+// 修复原因（2026-12-27）：旧 RPC 的 nonEmptyString 会 trim；租约、删除屏障和原执行捕获
+// 必须与 handler 命中同一实例，否则带空白的旧 stop/close 能绕过换代检查。V4 原键不转换。
+function requestSessionId(method: string | undefined, id: unknown): string | undefined {
+  if (typeof id !== "string") return undefined;
+  if (method && (isLegacySessionWrite(method) || method === zcodeProtocolMethods.sessionResume ||
+      method === zcodeProtocolMethods.sessionStop || method === zcodeProtocolMethods.sessionClose ||
+      method === zcodeProtocolMethods.sessionCancelBackgroundTask)) return id.trim();
+  return id;
+}
+
 function collectResidencySessionIds(params: unknown, method?: string): string[] {
   if (!params || typeof params !== "object" || method === zcodeProtocolMethods.workspaceCheckIdle) return [];
   const candidate = params as {
@@ -281,10 +291,8 @@ function collectResidencySessionIds(params: unknown, method?: string): string[] 
       sessionIds.add(candidate.type === "forkAssistant" ? target.trim() : target);
     }
   }
-  if (typeof candidate.sessionId === "string") {
-    const id = method && isLegacySessionWrite(method) ? candidate.sessionId.trim() : candidate.sessionId;
-    if (id) sessionIds.add(id);
-  }
+  const id = requestSessionId(method, candidate.sessionId);
+  if (id) sessionIds.add(id);
   if (typeof candidate.topic === "string") {
     const topicSessionId = parseConversationTopic(candidate.topic);
     if (topicSessionId) sessionIds.add(topicSessionId);
@@ -718,8 +726,8 @@ export class ZCodeProtocolAgentServer {
       const pause = request.method === zcodeProtocolMethods.sessionGoal && command?.action === "pause";
       const close = request.method === zcodeProtocolMethods.sessionClose;
       const interrupt = stop || pause || (request.method === V4_METHODS.command && !!command && mayInterruptForeground(command));
-      const targetId = (interrupt || close) && typeof command?.sessionId === "string"
-        ? (pause ? command.sessionId.trim() : command.sessionId) : undefined;
+      const targetId = interrupt || close || request.method === zcodeProtocolMethods.sessionCancelBackgroundTask
+        ? requestSessionId(request.method, command?.sessionId) : undefined;
       const original = targetId ? this.context.sessions.get(targetId) : undefined;
       const execution = interrupt && original && targetId
         ? captureSessionExecutionTarget(original, () => this.context.sessions.get(targetId) === original)

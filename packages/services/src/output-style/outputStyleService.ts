@@ -4,7 +4,9 @@ import { access, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promise
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { createServiceLogger, getLogErrorName } from "#src/logger/serviceLogger.js";
 
+const logger = createServiceLogger("output-style-service");
 const DEFAULT_OUTPUT_STYLE = "default";
 const SETTINGS_FILE = "settings.json";
 
@@ -68,7 +70,8 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
     const content = await readFile(filePath, "utf-8");
     return JSON.parse(content) as T;
   } catch (error) {
-    console.error(`Failed to read JSON file ${filePath}:`, error);
+    // 修复原因（2026-12-27）：读取失败仍可使用默认样式，按可恢复异常记录，避免输出配置正文。
+    logger.warn(undefined, "Failed to read output style settings:", getLogErrorName(error));
     return null;
   }
 }
@@ -80,7 +83,7 @@ async function writeJsonFile<T>(filePath: string, data: T): Promise<void> {
   try {
     await writeFile(filePath, JSON.stringify(data, null, 2), "utf-8");
   } catch (error) {
-    console.error(`Failed to write JSON file ${filePath}:`, error);
+    logger.error(undefined, "Failed to write JSON file:", getLogErrorName(error));
     throw error;
   }
 }
@@ -146,9 +149,8 @@ export function createOutputStyleService(): IOutputStyleService {
     const stylesDir = getUserOutputStylesDir();
     const customStyles: OutputStyle[] = [];
 
-    // Get active style from settings.local.json, default to "default"
     const { styleId } = await getActiveStyle();
-    const activeStyleId = styleId ?? "default";
+    const activeStyleId = styleId ?? DEFAULT_OUTPUT_STYLE;
 
     try {
       await access(stylesDir);
@@ -172,12 +174,13 @@ export function createOutputStyleService(): IOutputStyleService {
               filePath,
             });
           } catch (error) {
-            console.error(`Failed to read output style file ${entry.name}:`, error);
+            logger.warn(undefined, "Failed to read output style file:", getLogErrorName(error));
           }
         }
       }
-    } catch {
-      // 目录不存在或无法访问，返回内置 styles
+    } catch (error) {
+      // 修复原因（2026-12-27）：样式目录不可访问时仍回退内置样式，但不能静默丢失权限/IO 诊断。
+      logger.warn(undefined, "Failed to read output styles directory:", getLogErrorName(error));
     }
 
     // 按名称排序

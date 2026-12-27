@@ -38,6 +38,28 @@ describe("ManualPermissionBroker", () => {
     expect(broker.listPendingRequests()).toEqual([]);
   });
 
+  it.each(["throw", "reject"])("cleans up after onRequest fails via %s and permits retry", async (mode) => {
+    const request = createRequest();
+    const error = new Error("Approval client unavailable");
+    let retry = false;
+    const broker = createManualPermissionBroker({
+      onRequest: () => {
+        if (retry) return;
+        if (mode === "throw") throw error;
+        return Promise.reject(error);
+      },
+    });
+
+    await expect(broker.requestPermission(request)).rejects.toBe(error);
+    expect(broker.listPendingRequests()).toEqual([]);
+    expect(broker.resolvePermission(request.requestId, { decision: "allow" })).toBe(false);
+
+    retry = true;
+    const pending = broker.requestPermission(request);
+    expect(broker.resolvePermission(request.requestId, { decision: "deny" })).toBe(true);
+    await expect(pending).resolves.toMatchObject({ decision: "deny" });
+  });
+
   it("cleans up pending requests on timeout", async () => {
     const request = createRequest();
     const broker = createManualPermissionBroker();

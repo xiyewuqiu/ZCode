@@ -45,6 +45,10 @@ export function createExternalApiStdioServer(
   const { input, output, handlers } = options;
   const decoder = new StringDecoder("utf8");
   const maxLineBytes = options.maxLineBytes ?? EXTERNAL_API_STDIO_MAX_LINE_BYTES;
+  // 修复原因（2026-12-27）：无效行上限会破坏 NDJSON 边界判定；入口必须拒绝非正安全整数配置。
+  if (!Number.isSafeInteger(maxLineBytes) || maxLineBytes <= 0) {
+    throw new RangeError("Invalid external API stdio max line bytes");
+  }
   const serverVersion = options.serverVersion ?? ZCODE_VERSION;
   // 管道只握手一次。重新赋值不仅会抛错，也会令旧订阅逃逸连接级取消。
   const lifetime = new AbortController();

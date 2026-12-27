@@ -152,10 +152,16 @@ checkpoint boundary 只有在下列条件都成立时才是 `verified`：
 9. stale、invalid、missing checkpoint 不会制造新的执行凭据；
 10. `session_resumed` 发布失败时 checkpoint、journal 和 outcome-unknown 证据仍保留；
 11. warm/history-only resume 不扫旧输入、不修改旧队列、不判定仍在运行的 tool 为中断；
-12. 任何未知副作用都会让 `requiresConfirmation` 为真，并阻止 `retryableSteps` 生成。
+12. 任何未知副作用都会让 `requiresConfirmation` 为真，并阻止 `retryableSteps` 生成；
+13. `historyFirst` 恢复失败后发送新 rename/delete：保留可读历史，返回 `guard.runtimeInitializationFailed`，不重跑恢复或执行写操作；原键已有回执仍按原裁决回放。恢复中到达的同类命令只等待原 READY，不因旧 opening 结束另启一次恢复。
 
-## 7. 实现与验证边界
+## 7. 与 C5 写准入的交接
 
-本次实现只修改当前 runtime recovery 物理路径和本文件；不修改 `apps/zcode-cli/packages/contracts/**`、`packages/shared/**`、A1/C1/C5/C10 其他 runtime，也不创建 `packages/services/src/session/resume-recovery/**`。adapter 中现有 checkpoint 事务投影作为事实来源保留不动。
+```text
+server 固定真实目标 → CommandInbox 原键查账 ── 命中 → 回放，不激活
+                                      └─ 未命中 → 冷 rename/delete 复用原 opening 和 READY
+                                                    ├─ failed → 保留历史，拒绝新写
+                                                    └─ ready → 原 Inbox 裁决 → 执行与结算
+```
 
-由于本任务明确禁止测试、构建、typecheck、lint、架构检查、freshness、任何脚本和依赖安装，完成后只做静态自审：导入和类型闭合、optional opening 分支、条件写读回、幂等、失败保留、无未完成占位、冲突标记或临时文件，并如实报告未执行的动态验证。
+历史首帧、运行实例入册都不是执行就绪凭据。桌面连续流和远端可回放流共用同一次激活；只有显式生命周期操作或携带匹配失败 `attemptId` 的订阅重试可重启失败尝试。普通写不能借用失败编号。详情见[冷恢复与运行时激活](../v4-refactor/17-cold-resume-runtime-activation.md)与[命令准入](./command-admission.md)。

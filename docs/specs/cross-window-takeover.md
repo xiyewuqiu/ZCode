@@ -143,6 +143,12 @@ owner lease 变化 / owner unavailable / takeover
 7. 后台 run 在窗口关闭后继续：任务路由命中原 Host/中央 run lease，不能因无窗口另起执行者；只有真实终态结算后才可回收。
 8. 清理所有目标文件中的临时占位、TODO/FIXME、冲突标记；静态复核 owner 唯一性、lease 代际、stale-run、事件顺序和 import/export 闭合。
 
+## 8. 已确认的 UI 取证缺口（2026-12-27）
+
+- 忙接管拒绝是上一次请求的结果，不是永久运行事实。当前窗口下一次显式 `getSessionAccess` 必须重新取证；若仍是只读，保留“接管会话”入口并清除旧的 `ownerBusy` 展示标记。不能因 access 状态仍为 `failed` 而跳过这次更新，也不能自动升级写权限。
+- UI 状态更新必须同时比较 notice state 与 `ownerBusy`，避免同一 state 的 refresh 被短路后永久显示“原窗口仍在执行”。`backgroundWorks` 仍只来自当前 live projection，不能用该提示替代 Hub/TaskRealtimeBus 的忙裁决。
+- 该修复只更新产品提示投影，不新增 lease、队列、缓存或权限事实；写操作仍须在调用时再次经当前 attachment、subscription generation 和 `canWriteSession` 校验。
+
 ## 7. 非目标
 
 - 不实现独立 daemon、跨应用实例共享 registry、远程 workspace 的本机写接管或自动后台重开。

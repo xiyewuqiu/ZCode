@@ -2076,10 +2076,10 @@ global:
   # 基于领先 staging 很多的分支开工时，merge-base 之前的"新增"文件不应被追溯。
   newFilesEnforcedSince: "2026-09-10"
   # expires 字段策略（2026-12-21 定案，规则实现见 scripts/architecture/index.mjs:48-56）：
-  # expires 是可选字段，缺失表示永不过期。当前 111 条存量 exception 全部没有 expires，
-  # 因此 expired-exception 规则在现实中永不触发——这不是"过期检查坏了"，而是这些例外
-  # 本来就是长期存在的结构债登记，不是限时豁免。
-  # 决定：不回填 111 条历史 exception（那是一次没有信息量的大规模改写，还会让
+  # expires 是可选字段，缺失表示永不过期。当前 115 条历史 exception 没有 expires，另有 10 条临时
+  # exception 带 expires；expired-exception 只对后者生效。无 expires 的历史结构债不会因为日期
+  # 自动变红——这不是"过期检查坏了"，而是这些例外本来就是长期存在的结构债登记。
+  # 决定：不回填 115 条历史 exception（那是一次没有信息量的大规模改写，还会让
   # "到期"变成批量噪音）；新增 exception 建议带 expires（YYYY-MM-DD），
   # 尤其是"先放行、后面再收口"的临时例外。到期未清理时检查器会报 expired-exception。
   acceptedUpstreamCommits: []

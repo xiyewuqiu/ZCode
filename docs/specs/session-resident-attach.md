@@ -1067,3 +1067,8 @@ sequenceDiagram
 4. owner 失联、接管回执丢失或新订阅失败时，保留最后一次真实投影并显示重新连接；不伪造停止、不重放旧命令、不把旧 running 后台条目永久显示为运行中。
 5. 远程、手机、独立 Web、只读详情和父会话依附侧聊均没有接管按钮；同一会话的其他只读窗口在 owner 接管后收到不可用提示，显式重连后仍只能只读。
 
+#### C10.1 已确认的 access refresh 取证缺口（2026-12-27）
+
+- `ownerBusy` 只表示最近一次接管被忙条件拒绝。当前窗口再次显式查询 `getSessionAccess` 时，即使角色仍为 `readonly`，也必须清除旧的 `ownerBusy` 展示标记；状态可以继续保持 `failed` 以保留重试入口，但不得继续把上次拒绝显示成当前运行事实。
+- access notice 的更新比较必须覆盖 `notice state` 和 `ownerBusy` 两个字段。禁止以“状态未改变”为由跳过这次投影更新；禁止由该刷新自动获得 owner、重发接管或绕过当前 attachment/subscription generation。
+- 该修复属于 UI 对既有 Host bridge 结果的投影修正，不新增第二份 session/lease/queue/运行状态。后台运行提示仍只读取当前 live projection 的 `backgroundWorks.status === "running"`。

@@ -417,6 +417,30 @@ describe("executor result budget guard", () => {
     expect(resultEvent).toBeUndefined();
   });
 
+  it("rejects bounded model content when its shared token budget is exceeded", async () => {
+    const payload = `BOUNDED-${"x".repeat(2_000)}`;
+    const { result, resultEvent } = await runBudgetTool(
+      budgetProbeEntry({
+        handler: async () => payload,
+        formatModelContent: (output) => String(output),
+        // 该标记只表示工具已做 head/tail 定界，不能成为 token guard 的旁路。
+        isModelContentBounded: () => true,
+        resultBudget: {
+          maxInlineBytes: 10_000,
+          maxModelBytes: 10_000,
+          maxModelTokens: 40,
+          strategy: "truncate",
+        },
+      }),
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toContain("Tool result withheld");
+    expect(result.error?.message).toContain("per-result budget of ~0.04k tokens");
+    expect(result.error?.message).not.toContain("BOUNDED-");
+    expect(resultEvent).toBeUndefined();
+  });
+
   it("keeps the persisted-output path instead of rejecting (no silent loss)", async () => {
     const artifactStore = new RecordingArtifactStore();
     const payload = `ART-${"y".repeat(4_000)}`;

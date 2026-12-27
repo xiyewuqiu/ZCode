@@ -99,6 +99,10 @@ Agent Team 不：
 
 Team plan 只描述真实登记关系和阻塞事实；实际执行是否获得模型槽位仍由 Workflow/Runtime 既有 owner 决定。
 
+### 5.1 S2-2 复核边界
+
+本轮只复核并维护上述单一所有者边界：Agent Team 不新增 scheduler、accepted queue、lease、成员表、缓存或跨进程冲突表；版本化计划、await waiter、Workflow 并发和 FileTouch 观测继续分别由现有 registry、Workflow owner 与 FileTouch owner 持有。若 Team 需要展示这些事实，只能在同一次现有 owner 读取中派生只读投影，不得把投影回灌为控制状态。
+
 ## 6. await 与终态通知时序
 
 `await_members` 只观察调用开始时首次绑定的 registry 登记代：未知 ID 不创建任务；重复 ID 去重；`background` 只返回当前快照，不注册 waiter、不修改 `notified`、不创建通知。

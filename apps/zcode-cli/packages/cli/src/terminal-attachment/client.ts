@@ -145,10 +145,11 @@ function observationOnly(session: ExternalApiSessionSummary): boolean {
 
 export async function connectTerminal(options: ConnectionOptions) {
   const { signal, fetcher = fetch } = options;
-  // 修复原因（2026-12-27）：不能让握手期间被改写的参数把已读会话的下一条输入送往同名任务。
-  // schema 复制工作区；identity 按合同去首尾空格，实际 cwd 和连接号必须原样匹配。
+  // 修复原因（2026-12-27）：schema 会复制并 trim identity；接受被改写的结果会把已读会话的下一条输入送往同名任务。
+  // 握手前必须逐字校验 workspace path、identity 和逻辑端点，不能用存在性判断代替原值匹配。
   const target = externalApiWorkspaceTargetSchema.safeParse(options.workspace);
   if (!target.success || target.data.workspacePath !== options.workspace.workspacePath ||
+      target.data.workspaceIdentity !== options.workspace.workspaceIdentity ||
       target.data.remoteSessionId !== options.workspace.remoteSessionId ||
       Boolean(target.data.workspaceIdentity) !== Boolean(target.data.remoteSessionId)) {
     throw new ServiceFailure("Invalid service workspace binding.");
@@ -423,7 +424,7 @@ export async function connectTerminal(options: ConnectionOptions) {
     if (!params.success) throw new ServiceFailure("Invalid service input.");
     if (abort?.aborted || signal.aborted) throw new ServiceFailure("Input not submitted.");
     pendingCommand = commandId;
-    let failed = false;
+    let knownFailure = false;
     try {
       const result = await rpc(sessionId ? method.inputSend : method.sessionsCreate, params.data, abort);
       const receipt = sessionId
@@ -431,6 +432,7 @@ export async function connectTerminal(options: ConnectionOptions) {
         : externalApiSessionsCreateResultSchema.parse(result);
       const admitted = receipt.status === "accepted" || receipt.status === "duplicate";
       if ((sessionId && receipt.sessionId !== sessionId) ||
+          (receipt.inputId !== undefined && receipt.inputId !== commandId) ||
           ((sessionId !== undefined || admitted) && !matchesInputReceipt(result, commandId, receipt.sessionId))) {
         throw new ServiceFailure("Service receipt mismatch.");
       }
@@ -439,7 +441,12 @@ export async function connectTerminal(options: ConnectionOptions) {
         if (receipt.reasonCode === "fault.sessionResident.readonly") writeDenied = true;
         throw new AdmissionDenied(`Service input ${receipt.status} (${commandId}).`);
       }
-      failed = receipt.status === "failed";
+      if (receipt.status === "failed") {
+        // 修复原因（2026-12-27）：failed 是 runtime 已确认的业务失败，不是传输未知；不能查账或重投。
+        knownFailure = true;
+        if (receipt.reasonCode === "fault.sessionResident.readonly") writeDenied = true;
+        throw new ServiceFailure(`Service input failed (${commandId}).`);
+      }
       if (!admitted || !receipt.sessionId || !sessionIdSchema.safeParse(receipt.sessionId).success) {
         throw new ServiceFailure("Missing admission receipt.");
       }
@@ -448,6 +455,7 @@ export async function connectTerminal(options: ConnectionOptions) {
     } catch (error) {
       if (error instanceof AdmissionDenied) throw error;
       if (error instanceof RequestDenied) throw seal(error);
+      if (knownFailure) throw error;
       // 只有原连接可按原键查证。查到回执也不隐式重连或把这条失效连接重新开放给下一次写。
       const recovered = await lookup(sessionId, commandId, abort);
       if (recovered) {
@@ -456,7 +464,7 @@ export async function connectTerminal(options: ConnectionOptions) {
       }
       // 网络中断、无效 ACK 和执行失败都不能证明未执行。只保留标识，不保存或重投草稿。
       unconfirmedCommand = commandId;
-      sealed = (failed ? "Service input failed. " : "") + unknownOutcome(commandId);
+      sealed = unknownOutcome(commandId);
       throw new ServiceFailure(sealed, { cause: error });
     } finally {
       pendingCommand = undefined;

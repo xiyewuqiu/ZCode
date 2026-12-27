@@ -1575,6 +1575,9 @@ export class SourceServerConnectionManager {
         }
         throw new SourceServerExplicitDisconnectError(sourceServerId);
       }
+      // 修复原因（2026-12-27）：Adapter 已提供 ingress 级 Source identity/generation CAS，但握手成功后未提交 server-info.serverId 绑定，导致后续文件能力只能依赖 target/当前 ingress，旧 Source 可能借用后继代。
+      // 认证后的 server-info 是唯一 Source 身份来源；先绑定当前 ingress，再进入目录/成员提交和 online 发布。
+      adapter.bindAuthenticatedSourceServer?.(target, ingress, sourceServerId);
       flight.sourceServerId = sourceServerId;
       const compatibility = connection.serverInfo.compatibility;
       if (!compatibility) {

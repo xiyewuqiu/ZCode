@@ -1,7 +1,6 @@
 import { MessagePortProtocol, type IMessagePassingProtocol } from "@zcode/rpc";
 import type { IServiceAccessor } from "@zcode/services";
 import { ServiceConnectionError, type ServiceAccessOptions } from "./remoteServiceAccess.js";
-import { isRendererProductionBuild } from "./rendererLoggingEnv.js";
 import {
   ServiceConnectionScope,
   aborted,
@@ -14,14 +13,6 @@ import {
   type SurfaceAccessOptions,
   type WebSocketConnectionOptions,
 } from "./websocket.js";
-
-function logMessagePortDebug(message: string): void {
-  // 生产构建下 renderer 连接日志不输出，避免窗口启动和重连路径产生同步 console 成本。
-  if (isRendererProductionBuild()) {
-    return;
-  }
-  console.log(message);
-}
 
 export type MessagePortServiceConnection = ServiceConnection;
 
@@ -78,7 +69,6 @@ function bindMessagePort(
   if (existing) return existing;
   portBindings.set(port, null);
   const attempt = surface ?? beginAttempt(options);
-  logMessagePortDebug("[messageport] creating protocol and client...");
   const closeAwarePort = port as CloseAwareMessagePort;
   let protocol: MessagePortProtocol | undefined;
   let connection: ServiceConnection | undefined;
@@ -109,12 +99,6 @@ function bindMessagePort(
     if (released) return connection;
     port.addEventListener("messageerror", disconnect);
     if (released) return connection;
-    connection.onDidChangeState(({ state }) => {
-      if (state === "ready") {
-        logMessagePortDebug("[messageport] ChannelClient received Initialize from server");
-      }
-    });
-    logMessagePortDebug("[messageport] client created, waiting for Initialize...");
     port.start();
     if (!surface && !released) portBindings.set(port, { connection, options });
     return connection;

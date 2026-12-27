@@ -31,9 +31,9 @@ export function parseWebSessionAttachUrl(input: URL | string): import("./contrac
   if (params.has("remote") || /^\/remote(?:\/|$)/u.test(url.pathname)) {
     return { kind: "invalid", reason: "retiredRemoteUrl" };
   }
-  if (!params.has("attach") && !params.has("mode") && !params.has("workspace")) {
-    return { kind: "workbench" };
-  }
+  if (url.pathname !== "/") return { kind: "invalid", reason: "invalidAttachUrl" };
+  // 修复原因（2026-12-27）：未知 query 不能借“没有 attach/mode/workspace”分支打开完整工作台，避免非法链接创建 Root 草稿或连接。
+  if (params.size === 0) return { kind: "workbench" };
   const sessionId = params.get("attach");
   const workspace = params.get("workspace");
   const mode = params.get("mode");

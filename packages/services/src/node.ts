@@ -95,7 +95,6 @@ import {
   DEFAULT_APP_TOOL_SEARCH_MODE,
   DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
   DYNAMIC_WORKFLOW_MODE_ON_FETCH_FAILURE,
-  formatLogPrefix,
   isServiceAuthorityMode,
   isZCodeCuaInternalFeatureEnabled,
   isZCodeCuaMcpCommand,
@@ -532,7 +531,7 @@ import { buildAgentRuntimeEnv } from "./runtime-tools/agentProxyEnv.js";
 import { createCuaLocalRuntime } from "./node-bootstrap/index.js";
 import { ensureAppCaCert } from "./runtime-tools/appCaCert.js";
 import { createCuaHelperInstaller } from "@zcode/zcode-cua/broker/server";
-import { createServiceLogger, type ServiceLogger } from "#src/logger/serviceLogger.js";
+import { createServiceLogger, getLogErrorName, type ServiceLogger } from "#src/logger/serviceLogger.js";
 import { ensureTelemetryDeviceMid } from "#src/telemetry/telemetryCore.js";
 import {
   BROKER_SOCKET_ENV,
@@ -1403,7 +1402,12 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
   try {
     ensureAppCaCert();
   } catch (error) {
-    console.error(formatLogPrefix("appCaCert", process.pid), "ensure app CA cert failed:", error);
+    // 修复原因（2026-12-27）：证书初始化失败不阻断启动，沿用原日志来源并按可恢复异常记录。
+    createServiceLogger("appCaCert").warn(
+      undefined,
+      "ensure app CA cert failed:",
+      getLogErrorName(error),
+    );
   }
 
   const localSettings = options?.settingService ? null : createSettingServiceWithMigrations();

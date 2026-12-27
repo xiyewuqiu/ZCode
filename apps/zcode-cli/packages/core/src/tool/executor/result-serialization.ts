@@ -79,8 +79,8 @@ export async function serializeOutput(
   );
   const artifactPath = findArtifactPath(output);
   // Wave 0.4（docs/specs/desktop-agent-evolution.md §5）：单条结果的 token 预算。预算只在「结果
-  // 要么整段、要么截断进上下文」时决定拒收；落盘成功（artifact 的 <persisted-output> 预览）与
-  // 工具自己已经定界的投影（isModelContentBounded / 工具引用 / 官方 CUA 帧）在此之前返回。
+  // 要么整段、要么截断进上下文」时决定拒收；落盘成功（artifact 的 <persisted-output> 预览）与工具自己已经定界的投影
+  //（isModelContentBounded / 工具引用 / 官方 CUA 帧）仍可保留各自投影，但不能跳过统一 token guard。
   const resultTokenBudget = resolveToolResultTokenBudget({
     // 与真正生效的字节阈值同源（maxModelBytes 会先被 maxInlineBytes 夹住），
     // 否则两个上限会按不同基数推导出互相矛盾的阈值。
@@ -129,6 +129,9 @@ export async function serializeOutput(
     );
   };
   if (entry.isModelContentBounded?.(output) === true) {
+    // 修复原因（2026-12-27）：工具的 head/tail 定界只证明内容已经做过有意投影，不能把
+    // `isModelContentBounded` 当成 token 预算豁免；否则同一条结果会绕过统一 guard，留下成功但超预算的历史。
+    if (exceedsResultTokenBudget) throwOverBudgetResult();
     // 修复原因：Bash 失败结果已按字符保留采集段的头尾（约 1 万字符），中文等多字节文本仍会超过
     // 30000 字节预算，被再次落盘成只有 2KB 开头的预览，模型看不到头尾截断后保留的结尾部分。
     return {

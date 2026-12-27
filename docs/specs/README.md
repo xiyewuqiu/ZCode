@@ -16,16 +16,23 @@
 | 要回答的问题 | 规格 |
 | --- | --- |
 | 本地执行根怎样装配、登记和退出？ | [本地服务组合与无窗进程](./local-runtime-composition.md) |
+| 本地中央执行服务怎样发现、接入和关闭？ | [本地中央执行服务](./local-central-service.md) |
 | 谁持有会话，第二个窗口如何只读挂接、交接和恢复？ | [会话驻留与挂接](./session-resident-attach.md) |
+| 同一会话跨窗口如何显式接管写权？ | [跨窗口接管](./cross-window-takeover.md) |
 | Desktop、Web 与其他客户端怎样观察同一执行，断线后怎样恢复？ | [多端挂接](./multi-surface-attach.md) |
 | 同一 Source 上的不同连接如何竞争写权？ | [Source 会话写归属](./source-session-write-ownership.md) |
 | 远端断开、换代与未知结果由谁裁决？ | [远端 Source 权威与重连](./remote-source-authority-reconnect.md) |
+| Source transport seam 如何绑定身份并拒绝旧代 ingress？ | [Source Authority 与断线重连](./source-authority-reconnect.md) |
 | 哪些事实进入日志、何时投影、恢复为何不能重做副作用？ | [Session Journal 持久化](./session-journal-persistence.md) |
+| 活跃任务崩溃后如何分级恢复并保留未知副作用证据？ | [Session 执行恢复](./session-execution-recovery.md) |
 | 共享消息在哪里校验，旧数据如何兼容？ | [共享线协议校验](./shared-wire-validation.md) |
 | 外部 HTTP / stdio 入口如何协商能力，哪些操作不受支持？ | [稳定外部 API](./stable-external-api.md) |
+| External API 适配层如何复用统一命令入口和事件事实？ | [External API Control Plane](./external-api-control-plane.md) |
 
 ## CLI、协作与交互
 
+- [Agent Team Runtime](./agent-team-runtime.md)：成员、计划、等待与文件冲突只读投影的唯一事实源。
+- [命令准入](./command-admission.md)：V4 命令统一进入 CommandInbox，服务写门、owner/lease 和 stale-run 边界。
 - [工具并发与流式准入](./cli-tool-concurrency.md)：静态分组、在飞预算、取消和按序配对。
 - [多成员等待](./subagent-await-members.md)：等待对象、部分结果与退出条件；不在这里定义工具预算。
 - [版本化共享计划](./dynamic-workflow-plan.md)：依赖、认领、调度与完成证据。
@@ -40,6 +47,7 @@
 ## 上下文与模型经济学
 
 - [Context Economics](./context-economics.md)：provider measured usage、本地估算、cache observation、compact 安全、工具结果预算与 prompt 前缀稳定性的唯一跨模块规则入口。
+- [索引与提示词增强边界 v3](./indexing-enhancer-v3.md)：增强器只读索引状态、冻结授权代、文件切片事实与降级可见性。
 
 ## 工作区 Hook 信任
 

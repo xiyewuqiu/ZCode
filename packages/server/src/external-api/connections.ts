@@ -9,9 +9,9 @@ export function assertSessionTarget(workspace: ExternalApiWorkspaceTarget, info:
   // 修复原因（2026-12-27）：工作树 cwd 可不同，但显式返回的项目身份不能指向另一个项目。
   const key = workspace.workspaceIdentity?.trim() || workspace.workspacePath;
   const identityMismatch = workspace.workspaceIdentity !== undefined &&
-    (info.workspace.workspaceIdentity === undefined ||
-      info.workspace.workspaceIdentity.trim() !== workspace.workspaceIdentity.trim());
-  if (info.workspace.workspaceKey !== key ||
+    info.workspace.workspaceIdentity !== workspace.workspaceIdentity;
+  if (info.workspace.workspacePath !== workspace.workspacePath ||
+      info.workspace.workspaceKey !== key ||
       identityMismatch ||
       info.workspace.remoteSessionId !== workspace.remoteSessionId ||
       (sessionId !== undefined && info.sessionId !== sessionId)) {

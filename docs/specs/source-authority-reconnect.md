@@ -38,6 +38,7 @@ ensureDaemon(B) on same lease
 
 - 新 `ensureDaemon` 在读取凭据、打开 channel 或交付新 ingress 前撤销旧 opening。
 - `openChannel` 必须同时满足：ingress 仍归属于当前 target lease、ingress 是 lease 的 active ingress、generation 仍为当前 opening、opening signal 未撤销、可选 Source identity/generation 约束一致。
+- Manager 完成认证握手后，必须把 `server-info.serverId` 绑定到本次 ingress，再进入目录/成员提交与 online 发布；绑定失败按 stale/identity mismatch fail-closed，不能发布或改投后继 owner。
 - 旧 ingress、旧 binding、旧等待者和迟到 stream 只能拒绝或回收，不能重新打开 channel、投递结果或拆除后继 owner。
 - 已交付 channel 不属于某次 opening 的 ACK；它只跟随物理 backend lease lifetime。正常 HTTP/WS close 不主动重启 daemon，物理 disconnect 才撤销 lease owner。
 - 同一 target 的后继 lease 与旧 lease 互不共享取消信号；不同 target 更不能连坐。

@@ -35,6 +35,7 @@
 - 根目录 `architecture-policy.yaml` 是组织级政策：模块路径、层级、允许边、全局阈值和例外。
 - 模块 `module.ts` 是局部依赖声明：`id`、`requires`、`provides` 和公开入口。
 - 实际 import graph 从源码生成，不能手工维护。
+- 根目录 `dependency-graph.mmd` 是脚本生成的文件级图快照，不是门禁或模块边界的权威来源；提交该快照时必须与当前源码重新生成的结果一致。
 - feature graph 只描述产品能力和影响面，不承担架构门禁职责。
 
 策略文件和模块声明必须互相校验（规则 `manifest-policy-mismatch`），禁止出现未被策略覆盖的模块或模块声明中的未知依赖。
@@ -44,9 +45,8 @@
 `architecture-policy.yaml` 的 exception 支持可选字段 `expires: YYYY-MM-DD`。检查器
 （`scripts/architecture/index.mjs` 的 `expired-exception` 规则）只在字段存在且已过当天时阻断。
 
-现状：**存量 exception 全部不带 `expires`**，因此 `expired-exception` 在真实仓库里从不触发。
-这不是检查器坏了，而是这些条目本来就是结构债的长期登记（例如某个单一声明式数据文件
-超行数上限），不是"限时豁免"。
+现状：**115 条历史 exception 不带 `expires`，另有 10 条临时 exception 带 `expires`**。因此
+`expired-exception` 只对带日期的条目生效；无日期的历史结构债不会自动触发过期检查。
 
 决定：
 
@@ -84,7 +84,7 @@ pnpm architecture:adopt <module-id> --root <dir> [--layer domain|app|adapters|ui
 
 `architecture:adopt` 把一个目录登记为 managed 模块：从真实 import 反推 `requires`、生成缺失的四件套骨架（`module.ts`、`contract.ts`、`contract.example.ts`、`CONTRACT.md`），不再要求或生成 App 单测、在策略文件登记并保留注释。它存在的理由是让"登记模块"比"绕过规则"更便宜。
 
-本地与 CI 使用同一检查器。`--changed` 解析完整依赖图，但只对本次变更及其必要影响闭包阻断；全局策略、循环依赖和 baseline 增长始终检查。CI 不得自动刷新 baseline；`baseline:update -- --changed` 只替换变更闭包内的条目，不会丢弃闭包之外的记录。违规与 baseline 中的文件路径都是相对仓库根的 posix 路径，跨机器稳定。检查器自身的回归测试是 `pnpm test:architecture`，与 `architecture:check --changed` 一起由 CI `Verify` 工作流的 Static checks 任务执行（本地 pre-push 不跑，见 [验证门禁规格](../ci/verify-gate.md)）。
+本地与 CI 使用同一检查器。`--changed` 解析完整依赖图，但只对本次变更及其必要影响闭包阻断；全局策略、**受管模块范围内的循环依赖**和 baseline 增长始终检查。`managedOnly: true` 时，检查器会跳过未受管模块，因此未受管存量中的环不会被这条门禁报告，必须在架构复核中单独登记。CI 不得自动刷新 baseline；`baseline:update -- --changed` 只替换变更闭包内的条目，不会丢弃闭包之外的记录。违规与 baseline 中的文件路径都是相对仓库根的 posix 路径，跨机器稳定。检查器自身的回归测试是 `pnpm test:architecture`，与 `architecture:check --changed` 一起由 CI `Verify` 工作流的 Static checks 任务执行（本地 pre-push 不跑，见 [验证门禁规格](../ci/verify-gate.md)）。
 
 ### Git 文件枚举与 CI 缓存
 

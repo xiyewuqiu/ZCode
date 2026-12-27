@@ -74,3 +74,24 @@ CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read �
 - 写操作区分发送前 `not-started` 与已投递但换代后的 `unknown`；operation identity 只从原请求提取一次，旧代成功/失败/关闭回调不能改写后继 attachment。所有 Surface 都不创建、续租、释放或迁移既有 lease。
 
 可重复验收继续使用 C3-W1/W2/W3、C3-A、C3-T：非法和歧义目标不发布工作台或草稿；默认 attach 的业务写 RPC 为零；交互页被 Source 明确拒写后仍可读历史和补帧；重连只接受新 generation；旧 ACK、事件、权限响应和未确认写回执不影响新页。
+
+## C3 定向核验补充合同（2026-12-27）
+
+本节只闭合当前实现中已确认的边界缺口，不增加入口、协议、权限或控制能力：
+
+- 定向 Web/Android Debug 页在发布前必须对 `workspacePath`、`workspaceIdentity?.trim() || workspacePath`、`remoteSessionId` 和 `sessionId` 做逐字目标核验；响应缺少已请求的 identity 或 remoteSessionId、路径不一致、会话 ID 重复或回包夹带未请求会话时整代拒绝。显式目标查询固定使用 `runtimePolicy: "existing-only"`，不得因挂接冷启动会话。
+- 根页面解析器只把同源 `/` 视为工作台或 attach 入口；任何非根路径即使没有查询参数也不能回落到 Root。attach 的 `workspace`、`mode` 和 `attach` 仍按既有精确语法校验，非法请求不发布工作台或草稿。
+- Terminal attach 固定原始 workspace identity/path/remoteSessionId；客户端不得通过 trim 或存在性判断改写目标。服务端明确返回 `failed` 的输入回执是已知失败，不得被终端重连或命令查询改写成 `unknown`；只有传输结果未知才进入原键查证。
+
+对应验收在 C3-W1/C3-W2/C3-T 中补充：缺失或错位 route 字段、非根无参数 URL、带首尾空白 identity、以及明确 `failed` 回执均不得换目标、创建草稿、重投输入或报告为传输未知。
+
+## C3 原值与入口收口补充合同（2026-12-27）
+
+本节只补齐已确认的适配层缺口，不改变共享协议字段、既有 owner/lease、命令准入或能力集合：
+
+- 根路径解析只有 `params.size === 0` 才能返回完整工作台。`/?foo=bar`、未知 query、重复或混合未知参数均为非法定向入口；任何非法入口都必须阻止 Root、草稿和业务连接，不能借“没有 attach/mode/workspace”分支回落工作台。
+- 目标的 canonical workspace key 仍按 `workspaceIdentity?.trim() || workspacePath` 计算，但定向请求与服务回包在适配层必须先做原值核验：显式 `workspaceIdentity` 不能为空、不能带首尾空白，响应不能缺失、改写或以 trim 后相等替代逐字匹配。`workspacePath`、`workspaceIdentity`、`remoteSessionId`、`sessionId` 不得因 schema 解析、route 绑定或重连而被归一化后继续路由。
+- Web 的 route 绑定、当前代判定和 `listSessions({ sessionIds: [id], runtimePolicy: "existing-only" })` 回包复核必须共享上述原值拒绝规则；异常只撤销当前代，不创建替代 route，不回退到本地裸路径或另一 identity。
+- Android Debug attach 继续只接受根地址中唯一的 `attach=<id>` 查询，正式包继续拒绝独立 attach；未知参数、workspace、mode、fragment、重复键和同源导航剥离 attach 都不得放行或改变只读观察边界。
+
+验收补充：`/?foo=bar` 不得渲染 Root；请求及回包带首尾空白 identity、缺失 identity、改写 identity 或错误 endpoint 均拒绝整代；有效 attach 仍只使用既有 runtime 与现有 `CommandInbox`，不产生第二状态、队列、租约或成员表。

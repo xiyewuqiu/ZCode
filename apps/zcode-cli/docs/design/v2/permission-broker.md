@@ -107,6 +107,8 @@ Tool 执行前的权限流程：
 
 Broker 必须支持 `AbortSignal`。如果 turn 被取消，pending permission 也必须被清理，避免后台悬挂 promise。超时由调用方显式传入；没有配置超时时，broker 可以一直等待客户端。
 
+`ManualPermissionBroker` 同步登记请求后立即调用 `onRequest`，允许客户端在回调中当场应答。回调同步抛错与异步拒绝走同一失败清理路径：移除 pending、定时器和取消监听，原错误返回调用方；迟到应答不再生效，同一 requestId 可重新登记。若已应答，则后续回调错误不改变首次结算结果。
+
 ## 事件与状态
 
 事件语义：

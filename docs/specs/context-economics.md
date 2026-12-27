@@ -128,6 +128,12 @@ raw runtime entries
 - 超预算结果拒收，不静默截断；错误正文只说明未进入上下文、估算成本、原始大小和收窄查询建议，不回显大结果。
 - 拒收必须保持失败/可恢复生命周期，不产生“成功但被截断”的历史、usage 或 checkpoint 事实。
 
+### 6.1 S2-2 边界复核
+
+`isModelContentBounded` 只表示工具已经为模型做过有意的内容定界，不是 token 预算豁免。序列化器仍必须先用同一个 `estimateToolResultTokens` 与解析后的 token 上限检查该结果；只有未超 token guard 时才可以保留工具的 head/tail 定界内容。超预算必须沿用可恢复拒收路径，不能因为结果已经定界就制造“成功但绕过预算”的历史。
+
+工具结果字节上限、artifact preview 和官方 CUA 媒体保护仍按各自既有所有者执行；本条不新增第二个 estimator、预算状态或媒体队列，也不把媒体载荷字节伪装成普通文本 token。
+
 ## 7. Prompt prefix stability
 
 Context builder 负责 prompt section 组装，model request 负责最终 provider-visible projection 和执行模型绑定：

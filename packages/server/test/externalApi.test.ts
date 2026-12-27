@@ -1624,6 +1624,28 @@ describe("external API scoped owner", () => {
     expect(mocks.sendConversationCommandV4).not.toHaveBeenCalled();
   });
 
+  it("rejects an owner reply with the right remote identity but a different workspace path", async () => {
+    const { options, fake, base, dispose } = scopedFixture();
+    const workspace = { workspacePath: WORKSPACE, workspaceIdentity: "box", remoteSessionId: "new" };
+    const handlers = createExternalApiServiceHandlers({ ...options, allowedWorkspaces: [workspace] });
+    const result = establishExternalApiConnection(helloMessage({ capabilities: ["input.write"] }), {
+      serverVersion: "1", handlers,
+    });
+    if (!result.ok) throw new Error(result.error.code);
+    // 修复原因（2026-12-27）：只改变回包路径，防止请求本身被 allowlist 拒绝而掩盖 owner 核验缺口。
+    const foreignWorkspace = { ...workspace, workspaceKey: workspace.workspaceIdentity, workspacePath: resolve(WORKSPACE, "other") };
+    fake.mocks.listSessions.mockResolvedValueOnce([{ ...sampleSessionInfo, workspace: foreignWorkspace }]);
+    const response = await dispatchExternalApiRequest(result.connection, {
+      type: "external-request", id: 1, method: "input/send",
+      params: { workspace, sessionId: "sess_1", text: "go" },
+    }, handlers);
+    expect(fake.mocks.listSessions).toHaveBeenCalledWith({ ...workspace, sessionIds: ["sess_1"], runtimePolicy: "existing-only" });
+    expect(errorFrom(response).code).toBe("invalid_response");
+    expect(fake.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
+    expect(base.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
+    expect(dispose).toHaveBeenCalledOnce();
+  });
+
   it("resumes without writing, binds control to terminal scope and queries unknown ACK without resending", async () => {
     const { handlers, base, fake, scoped, createScope, dispose } = scopedFixture();
     const result = establishExternalApiConnection(helloMessage({
@@ -2105,6 +2127,14 @@ describe("external API stdio transport", () => {
     servers.push(server);
     return { input, output, reader, server };
   }
+
+  it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1])(
+    "rejects invalid maxLineBytes %s before reading any stdio frames",
+    (maxLineBytes) => {
+      const { handlers } = createHandlers();
+      expect(() => startStdio(handlers, { maxLineBytes })).toThrow(RangeError);
+    },
+  );
 
   it("requires hello first, ignores unknown capabilities, and reuses shared handlers", async () => {
     const { handlers, mocks } = createHandlers();

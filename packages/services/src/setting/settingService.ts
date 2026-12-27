@@ -8,7 +8,6 @@ import {
   DATA_BASE_DIR_MIGRATION_CORRUPT_ERROR_CODE,
   DATA_BASE_DIR_MIGRATION_SYMLINK_ERROR_CODE,
   DATA_BASE_DIR_MIGRATION_UNVERIFIED_ERROR_CODE,
-  formatLogPrefix,
   formatZodError,
   toPersistedSettingsLocaleFields,
   USER_INSTRUCTIONS_MAX_BYTES,
@@ -25,7 +24,7 @@ import {
   validateDataBaseDirTarget,
   verifyDataDirectoryMigrationOnStartup,
 } from "#src/paths.js";
-import { isEffectiveDevelopmentNodeEnv } from "../runtime-tools/nodeEnv.js";
+import { createServiceLogger, getLogErrorName } from "#src/logger/serviceLogger.js";
 import { maybeThrowInjectedFsFault } from "../fs/fsFaultInjection.js";
 import {
   atomicWriteText,
@@ -37,15 +36,7 @@ const MAX_RECENT_PROJECTS = 10;
 const SETTINGS_PARSE_RETRY_DELAY_MS = 300;
 const SETTINGS_PARSE_RETRY_COUNT = 3;
 
-const log = (...args: unknown[]) =>
-  console.log(formatLogPrefix("settingService", process.pid), ...args);
-const debugLog = (...args: unknown[]) => {
-  // NODE_ENV 来自用户 shell 时会误导服务层 debug 开关；统一使用 ZCODE_RUNTIME_ENV。
-  if (!isEffectiveDevelopmentNodeEnv()) {
-    return;
-  }
-  console.debug(formatLogPrefix("settingService", process.pid), ...args);
-};
+const logger = createServiceLogger("settingService");
 
 function resolveUserHomeDir() {
   // 独立桌面 Dev 实例已设置自己的 home，设置服务却仍写真实 HOME，
@@ -89,7 +80,7 @@ async function quarantineCorruptSettingsFile(settingsFile: string, error: unknow
     // 如果只返回默认值不隔离坏文件，每次启动都会重复解析失败；这里保留备份后让后续 update 重建合法配置。
     maybeThrowInjectedFsFault({ operation: "rename", path: settingsFile });
     await rename(settingsFile, backupPath);
-    log("invalid settings json backed up:", backupPath, "error:", error);
+    logger.warn(undefined, "invalid settings json backed up:", getLogErrorName(error));
   } catch (renameError) {
     if (
       renameError &&
@@ -99,10 +90,10 @@ async function quarantineCorruptSettingsFile(settingsFile: string, error: unknow
     ) {
       // 启动时多个服务可能同时读取同一个坏 setting.json。
       // 第一个读取已经完成隔离后，后续读取再 rename 会遇到 ENOENT；这是并发下的预期结果，不应当按备份失败刷错误日志。
-      log("invalid settings json already quarantined by another reader, returning defaults");
+      logger.debug(undefined, "invalid settings json already quarantined by another reader");
       return;
     }
-    log("invalid settings json backup failed, returning defaults. error:", renameError);
+    logger.warn(undefined, "invalid settings json backup failed, returning defaults", getLogErrorName(renameError));
   }
 }
 
@@ -114,7 +105,7 @@ async function readSettingsAt(settingsFile: string): Promise<AppSettings> {
   try {
     // settingService.get() 会被 UI 和远程会话高频调用。
     // 之前每次读取都把完整配置写入生产日志，导致日志暴涨且暴露路径/配置细节；普通读取只保留开发态 debug。
-    debugLog("reading settings from:", settingsFile);
+    logger.debug(undefined, "reading settings from:", settingsFile);
     const raw = await readFile(settingsFile, "utf-8");
     let rawValue: unknown;
     try {
@@ -139,7 +130,8 @@ async function readSettingsAt(settingsFile: string): Promise<AppSettings> {
     }
     const result = appSettingsSchema.safeParse(rawValue);
     if (!result.success) {
-      log(
+      logger.warn(
+        undefined,
         "read failed schema validation, returning defaults. error:",
         formatZodError(result.error),
       );
@@ -153,12 +145,12 @@ async function readSettingsAt(settingsFile: string): Promise<AppSettings> {
       "code" in err &&
       (err as { code?: string }).code === "ENOENT"
     ) {
-      debugLog("settings file missing, using defaults");
+      logger.debug(undefined, "settings file missing, using defaults");
       return defaultSettings();
     }
 
     // 文件解析失败等异常兜底返回默认值
-    log("read failed, returning defaults. error:", err);
+    logger.warn(undefined, "read failed, returning defaults. error:", getLogErrorName(err));
     return defaultSettings();
   }
 }
@@ -183,7 +175,8 @@ async function writeSettingsAt(
   migration?: { selectionId?: string; runRename?: AtomicWriteTextOptions["runRename"] },
 ): Promise<void> {
   const settingsDir = dirname(settingsFile);
-  log("writing settings to:", settingsFile, JSON.stringify(settings));
+  // 修复原因（2026-12-27）：完整设置可能含敏感配置，日志只记录写入目标，不序列化设置内容。
+  logger.debug(undefined, "writing settings to:", settingsFile);
   maybeThrowInjectedFsFault({ operation: "mkdir", path: settingsDir });
   await mkdir(settingsDir, { recursive: true });
   if (!shouldCommit()) return;
@@ -213,7 +206,7 @@ async function writeSettingsAt(
       enterCommitPhase();
     },
   });
-  log("write done");
+  logger.debug(undefined, "write done");
 }
 
 export function createSettingService(): ISettingService {

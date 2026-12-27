@@ -69,7 +69,7 @@ C5 约束所有会改变会话、执行、交互、队列、设置或删除事�
 
 ### 4.1 命令键
 
-- 持久查账键是原 workspace route 下的 `(sessionId, commandId)`；`createSession` 先取得真实 `payload.sessionId`，再使用普通 session bucket 进行后续 admission。
+- `createSession` 的 wire key 始终是 `(null, commandId)`，包括显式指定 ID 的创建。真实 `payload.sessionId` 用于首写租约、封写检查和会话 FIFO，不改变创建查账键。普通命令按原 workspace route 下的 `(sessionId, commandId)` 查账。
 - `requestIdentity` 由命令类型和规范化 payload 计算，用来判断同 commandId 是否为同一意图；`source.title`、Host 派生字段、`issuedAt`、CAS 水位和 `requestAuth` 不得把同一业务请求变成不同意图。
 - 同一 `(sessionId, commandId)` 的相同意图只能复用原 in-flight/settled 结果。相同 commandId 但意图不同必须返回 command conflict，不得执行新正文。
 - `commandId`、`clientId`、sessionId、workspace identity、真实 workspace path、remoteSessionId 和命令类型在服务异步准备前固定。服务不能 trim、替换、猜测或从另一个连接借用这些值。
@@ -128,7 +128,7 @@ Host CAS 明确 stale     → 仅当 ACK commandId/type 匹配时，用 revision
 ```
 
 - ALS 创建回调只能被发起调用消费一次；第二次消费、异步后代复用、错工作区、换代、route 不一致、结果缺失或 sessionId 不一致都拒绝。
-- 显式 sessionId 创建不使用无 ID 预留回调；payload 与 envelope 的 sessionId 必须一致。
+- 显式 sessionId 创建不使用无 ID 预留回调；真实 ID 只进 `payload.sessionId`，创建信封保持 `sessionId: null`。
 - 不从历史 ACK 猜测 owner 或重新建立创建路由；ACK 丢失只能按原键对账，不能预测或生成另一个 ID。
 
 ### 6.3 fork 与 selection side-chat
@@ -184,7 +184,7 @@ Host CAS 明确 stale     → 仅当 ACK commandId/type 匹配时，用 revision
 
 1. **同 owner 竞争**：同 Agent 的两个 Source connection 同时首写，同步 first-wins；失败首写不持权，A 关闭/删除后 B 才可写；不同 Agent 实例互不影响。
 2. **单入口**：Extension、App Control、Task Index、Task/Bot、Source 和 Desktop 都从注入 Agent 的 `sendConversationCommandV4` 或 `sendSessionCommand` 进入同一 `admitSessionCommand`，CLI 只出现一条 admission 事实。
-3. **幂等冲突**：同 commandId 同意图并发只产生一个 accepted；同 commandId 改正文、类型、session 或 workspace 返回 conflict，不执行第二次。
+3. **幂等冲突**：同键同意图并发只产生一个 accepted；原键改正文、类型或 client 返回 conflict。不同 session 的同号命令按各自键隔离，不得挪用原回执或跨工作区借权。
 4. **未知结果**：已投递的 `sendText` 丢 ACK 后只按原三元组查询一次；查询 unknown、错 commandId 或跨 route 时保持 unknown/原错误，不重投。
 5. **创建一次性授权**：无 ID 创建预留、重复回调、异步后代调用、换代、断线、错 ID ACK 均不能留下新 owner 或新 route；正常创建只投递一次。
 6. **child 绑定**：fork 和精确 selection side-chat 只允许同物理 client 的一次 nonce 反向绑定；换 client、换父代、第二 child、伪造 nonce、未确认 binding 和历史 duplicate 都不能登记 child。
@@ -192,8 +192,15 @@ Host CAS 明确 stale     → 仅当 ACK commandId/type 匹配时，用 revision
 8. **stale-run**：worktree gate、Worker 重启、runtime epoch 变化、连接关闭和父路由替换期间的旧命令不得投递；迟到 ACK 不清理后继 route。
 9. **CAS 边界**：只有匹配 commandId 的 stale ACK 使用 `revisionAtDecision` 做有限 CAS 重试；未知结果、失权或错 ACK 不重试。
 10. **不建第二事实源**：服务 busy、task index、projection、RuntimeCommandQueue 和历史 ACK 均不能单独报告 accepted、授权写入或 session 终态。
+11. **旧 RPC 屏障**：旧写、resume、stop、close 和后台取消按旧 schema 的同一规范化 sessionId 登记请求、检查交接与删除。带首尾空白的旧 stop/close 在等待期间换代，不停止或关闭后继实例。V4 opaque ID 不作此转换。
+   - 旧写是会产生 accepted/执行事实的命令，必须通过 `handleLegacyCommand` 复用原 `CommandInbox` gate、in-flight 和 settled；不得另建旧 RPC 队列。
+   - `resume`、`stop`、`close` 和后台取消是生命周期/运行时控制，不伪造 V4 accepted，不排到待解除的普通写后面，也不把控制请求塞进普通写的 Inbox gate。它们先由 server 固定规范化目标并登记同一请求/交接屏障，再分别交给生命周期 owner 或当前 runtime owner：resume 由生命周期 owner 负责激活与恢复；stop 使用收包时捕获的前台执行目标，只解除该原代；close 由生命周期 owner 先封新准入、再按原代收尾并排空投影；后台取消只调用原 record 的后台任务 owner。
+   - 控制请求可以等待 owner 的安全收尾结果，但不能等待普通写先完成后才取得控制权；收尾期间的新普通写由生命周期/InBox stopping guard 拒绝，旧控制回执也不得清理或复活后继代。上述差异是优先级屏障，不是第二个 accepted authority、队列或状态表。
+12. **阻止编辑与未决输入**：普通 edit 已落父输入后回滚被阻止，handler 取消原输入，gateway 只解该输入的 live pin，保留父 `blocked` 回执，不重复取消；改发侧聊被阻止时不碰父账本。非空准入回执必须匹配原命令、队列项、客户端和准入序号；错配或执行端明确 `fault.command.outcomeUnknown` 时不得代为取消或重投。网关关闭或会话封写后迟到的 pending 不重建投影。
 
 ## 9. 实现入口索引
+
+- CLI 协议屏障与执行交接：`apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server.ts`、`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts`
 
 - CLI admission：`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/inbox.ts`
 - CLI compatibility barrel：`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/command-inbox.ts`

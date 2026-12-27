@@ -106,7 +106,7 @@ export class ManualPermissionBroker implements PermissionBrokerPort {
         });
       };
 
-      const fail = (error: Error) => {
+      const fail = (error: unknown) => {
         if (settled) return;
         settled = true;
         cleanup();
@@ -150,7 +150,13 @@ export class ManualPermissionBroker implements PermissionBrokerPort {
       options?.signal?.addEventListener("abort", abortHandler);
       this.pending.set(key, { request, resolve: settle, reject: fail });
 
-      Promise.resolve(this.options.onRequest?.(request)).catch(fail);
+      // 修复原因（2026-12-27）：onRequest 同步抛错会绕过 Promise.catch，残留审批并阻塞同 ID 重试。
+      // 保持同步通知，让当场应答与两种失败都经过同一套单次结算和清理。
+      try {
+        Promise.resolve(this.options.onRequest?.(request)).catch(fail);
+      } catch (error) {
+        fail(error);
+      }
     });
   }
 

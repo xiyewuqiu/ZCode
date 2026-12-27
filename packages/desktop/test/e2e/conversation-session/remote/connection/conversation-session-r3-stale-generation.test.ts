@@ -169,8 +169,24 @@ describe(`${CASE_MARKER}: 旧连接代际的回包/close 迟到不得覆盖新 s
     };
     facts.completedReplyRestored = true;
 
+    // 修复原因（2026-12-27）：代理丢弃旧字节不等于应用收到迟到回调；只断言真实可见的新绑定与会话投影。
+    const assertCurrentGeneration = async () => {
+      const tab = await readRemoteTabSnapshot(taskA.identity);
+      expect(tab.workspaceIdentity).toBe(taskA.identity);
+      expect(tab.workspacePath).toBe(taskA.workspacePath);
+      expect(tab.activeWorkspaceIdentity).toBe(taskA.identity);
+      expect(tab.activeWorkspacePath).toBe(taskA.workspacePath);
+      expect(tab.remoteSessionId).toBe(regenerated);
+      const current = await getV4ConversationState();
+      expect(current.taskId).toBe(taskA.taskId);
+      expect(current.state).toBe("idle");
+      expect(current.queueCount).toBe(0);
+      const replies = await getV4Messages("assistant");
+      expect(replies.filter((reply) => reply.text.includes("R3_STALE_COMPLETE"))).toHaveLength(1);
+      return tab;
+    };
+
     // 真实 client 可在换代时主动关闭旧 TCP；这时只能对账丢弃，不能伪称已送达。
-    // 应用层迟到 close/成功回调由 sourceServerConnectionManager.test.ts 强制乱序覆盖。
     const beforeRelease = proxy.stats();
     const released = await proxy.release();
     facts.beforeRelease = beforeRelease;
@@ -181,6 +197,7 @@ describe(`${CASE_MARKER}: 旧连接代际的回包/close 迟到不得覆盖新 s
       beforeRelease.heldBytes + beforeRelease.retiredBytes,
     );
     await browser.pause(8_000);
+    await assertCurrentGeneration();
     const afterRelease = await readRemoteTabSnapshot(taskA.identity);
     facts.afterRelease = {
       remoteSessionId: afterRelease.remoteSessionId,

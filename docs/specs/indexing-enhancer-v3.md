@@ -54,7 +54,7 @@ Host IContextService（索引开关/授权代/只读状态事实）
 
 - `PromptEnhancerService` 只调用 `listIndexStatuses([workspacePath], { startIndexing: false })` 读取现状；缺少该只读批查能力时直接暴露 `unavailable`，不回退到可能懒建引擎的 `getStatus`，不启动、不等待、不轮询索引。
 - 请求创建时同步冻结 `readIndexEnablementId` 的结果。后续状态复核若发现原代被删除、关闭、重新启用或服务已换代，必须以终态错误结束；不得把代失配伪装成 `unavailable`，也不得把新代快照、旧索引清单或旧引用继续交给模型。删除动作本身仍由 `IContextService` 的删除所有者负责，本目录不新增删除实现。
-- `read_symbol_slice` 在 Host 层只进行一次有界 `readTextFile`；`content`、`bytesRead`、`totalBytes` 与 `truncated` 必须来自同一次读取。读到上限或确认仍有剩余字节时，输出 `…（截断）` 事实；该标记和 EOF/错误文本不写入 `range.body` 证据。
+- `read_symbol_slice` 在 Host 层只进行一次有界 `readTextFile`；`content`、`bytesRead`、`totalBytes` 与 `truncated` 必须来自同一次读取。读到上限或确认仍有剩余字节时，输出 `…（截断）` 事实；该标记和 EOF/错误文本不写入 `range.body` 证据。文件服务必须先打开句柄，再在该句柄内完成有界读取与边界探测，不能用打开前的 `stat` 拼接截断事实。
 - 共享 runner 继续负责生成前、工具执行后的下一跳和终稿守卫前的逐跳复核；本目录只提供冻结代、只读状态和真实文件切片，不复制 runner 的证据缓存或调度队列。
 
 ## 6. 注释与验证约束

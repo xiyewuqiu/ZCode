@@ -19,13 +19,11 @@ import type { ServiceLogger } from "../logger/serviceLogger.js";
 export const WORKSPACE_FILE_SEARCH_IGNORE_FILE_NAME = ".zcodeignore";
 const GITIGNORE_FILE_NAME = ".gitignore";
 
-type WorkspaceFileIgnoreLogger = Pick<ServiceLogger, "info" | "warn">;
+type WorkspaceFileIgnoreLogger = Pick<ServiceLogger, "warn">;
 
 export type WorkspaceFileSearchIgnoreRulesSource =
   | "file"
   | "template"
-  | "created-from-gitignore"
-  | "created-from-template"
   | "fallback-gitignore"
   | "fallback-builtin";
 
@@ -277,7 +275,7 @@ async function atomicWriteIgnoreFile(path: string, content: string): Promise<voi
 }
 
 /**
- * 扫描前加载 `.zcodeignore` 规则；自动创建暂时注释停用：
+ * 扫描前加载 `.zcodeignore` 规则：
  * 文件不存在 → 内存使用 .gitignore + 默认排除规则，不落盘；
  * 读取失败（权限等）→ 内存使用 .gitignore 内容 → 再失败用内置默认规则。
  * 任何降级只 warn 一次，绝不让 @ 面板因规则文件不可用而扫描失败。
@@ -332,36 +330,9 @@ export async function loadWorkspaceFileSearchIgnoreRules(
     resolve(rootPath, GITIGNORE_FILE_NAME),
   ).catch(() => null);
   const initialContent = buildWorkspaceFileSearchIgnoreTemplate(gitignoreContent);
-  // 管理入口已临时隐藏，但自动创建逻辑仍会往用户项目写文件，因此先注释停用。
-  // 保留原创建和日志逻辑，后续恢复入口时可重新启用；当前只在内存中使用规则。
-  /*
-  try {
-    await atomicWriteIgnoreFile(ignorePath, initialContent);
-  } catch (error) {
-    // 创建失败不影响扫描：初始内容确定性已知，内存中直接按初始内容执行，
-    // 来源标记沿用初始内容来源（.gitignore 拷贝 / 内置模板）表达 fail-open 降级。
-    logger?.warn(
-      undefined,
-      `[workspace-file-ignore] 自动创建 ${WORKSPACE_FILE_SEARCH_IGNORE_FILE_NAME} 失败，降级为运行时使用${
-        gitignoreContent !== null ? ".gitignore" : "内置默认"
-      }规则`,
-      error,
-    );
-    return {
-      matcher: buildIgnoreMatcher(initialContent),
-      source: gitignoreContent !== null ? "fallback-gitignore" : "fallback-builtin",
-    };
-  }
-  logger?.info(
-    undefined,
-    `[workspace-file-ignore] 已自动创建 ${WORKSPACE_FILE_SEARCH_IGNORE_FILE_NAME}（来源：${
-      gitignoreContent !== null ? ".gitignore 拷贝" : "默认模板"
-    }）`,
-  );
-  */
+  // 缺少 .zcodeignore 时只在内存中使用模板，避免扫描产生项目文件副作用；显式保存仍走原子写入。
   return {
     matcher: buildIgnoreMatcher(initialContent),
-    // source: gitignoreContent !== null ? "created-from-gitignore" : "created-from-template",
     source: "template",
   };
 }

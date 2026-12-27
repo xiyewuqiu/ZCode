@@ -150,6 +150,7 @@ import {
   type ColdSessionResumeOutcome,
 } from "./cold-session-resume.js";
 import { CommandInbox, isCommandTargetCurrent, type CommandInboxHost } from "./command-inbox.js";
+import { OUTCOME_UNKNOWN } from "./persistent-command-index.js";
 import {
   ConversationTopicPublisher,
   ProjectionPayloadTooLargeError,
@@ -734,6 +735,8 @@ export class ConversationV4Gateway {
 
   /** durable session_input 已提交后、Core 启动前发布；仍由原 owner 控制生命周期。 */
   admitPendingInput(sessionId: string, envelope: CommandEnvelope, admittedAt: number): void {
+    // 修复原因（2026-12-27）：持久写完成时网关或会话可能已封写；迟到投影不能重建原 publisher。
+    if (this.disposed || this.host.isSessionStopping?.(sessionId)) return;
     const publisher = this.ensurePublisher(sessionId);
     const snapshot = publisher.getSnapshot();
     if (
@@ -791,16 +794,28 @@ export class ConversationV4Gateway {
         if (
           envelope.sessionId &&
           (envelope.type === "renameSession" || envelope.type === "deleteSession") &&
-          !this.host.sessionExists(envelope.sessionId)
+          (this.readyFlights.has(envelope.sessionId) || !this.host.sessionExists(envelope.sessionId))
         ) {
           // 历史行的重命名 / 删除仍由 CLI 原命令写持久事实；只在真实命令 admission 后冷恢复。
           // 身份取 Host 注入的 workspace（docs/git/worktree.md §9.3），否则 worktree 会话的 key
           // 会按存储 cwd 重建为 worktree 路径。
-          // 旧标题交接可能先于订阅启动恢复。复用两阶段 opening，让后到的历史订阅
-          // 可读首帧；迁移命令仍等待同一个 READY，不另建 publisher 或执行实例。
-          if (this.host.loadPersistedMessages)
-            await this.prepareSessionHistory(envelope.sessionId, envelope.workspace);
-          await this.ensureColdReadyPublisher(envelope.sessionId, undefined, envelope.workspace);
+          // 修复原因（2026-12-27）：生命周期的 prepareSessionHistory 可显式重试失败尝试，
+          // 普通写不能借用该权限。只等本次 opening 的 READY，不能在它结束后再按 ID 启动一次。
+          const sessionId = envelope.sessionId;
+          const workspace = envelope.workspace;
+          if (this.publishers.get(sessionId)?.getSnapshot().runtimeInitialization?.status === "failed") return;
+          if (!this.host.loadPersistedMessages ||
+              (this.readyFlights.has(sessionId) && !this.historyOpenings.has(sessionId))) {
+            await this.ensureColdReadyPublisher(sessionId, undefined, workspace);
+            return;
+          }
+          const history = this.ensureHistoryReadyPublisher(sessionId, undefined, workspace);
+          const opening = this.historyOpenings.get(sessionId);
+          const ready = this.readyFlights.get(sessionId);
+          await history;
+          if (!opening || !ready) throw new Error("cold opening disposed");
+          if (this.historyOpenings.get(sessionId) === opening) opening.start();
+          await ready;
         }
       },
       getRevision: (sessionId) => {
@@ -2801,7 +2816,8 @@ export class ConversationV4Gateway {
       return settledAck;
     };
     const cancelDurableInput = async (reason: string): Promise<void> => {
-      if (!durableInputIntent) return;
+      // 修复原因（2026-12-27）：未决结果不是明确拒绝，不能把恢复需要核实的原账本改成 cancelled。
+      if (!durableInputIntent || reason === OUTCOME_UNKNOWN) return;
       try {
         await this.host.cancelCommandInput?.(outcome.envelope, outcome.queueItemId, reason);
       } catch (cancelError) {
@@ -2865,10 +2881,16 @@ export class ConversationV4Gateway {
       }
       const sessionId = outcome.envelope.sessionId;
       if (closing()) return settleOnce({ status: "rejected", reasonCode: "fault.sessionLifecycle.stopping" });
-      durableInputIntent =
-        (await this.host.admitCommandInput?.(outcome.envelope, admission)) ?? null;
-      if (durableInputIntent && sessionId !== null) {
-        this.inbox.pinLiveInput(sessionId, durableInputIntent);
+      const intent = await this.host.admitCommandInput?.(outcome.envelope, admission);
+      if (intent) {
+        // 修复原因（2026-12-27）：错键回执不能替原命令执行，也不能用它 pin 或撤销另一次输入。
+        if (sessionId === null || intent.sourceCommandId !== outcome.envelope.commandId ||
+            intent.queueItemId !== outcome.queueItemId || intent.clientId !== outcome.envelope.clientId ||
+            intent.order.admissionSeq !== outcome.admissionSeq || intent.dispatch.state !== "admitted") {
+          return settleOnce({ status: "failed", reasonCode: OUTCOME_UNKNOWN });
+        }
+        durableInputIntent = intent;
+        this.inbox.pinLiveInput(sessionId, intent);
       }
       if (closing()) {
         const final = { status: "failed" as const, reasonCode: "fault.sessionLifecycle.stopping" };
@@ -2909,6 +2931,12 @@ export class ConversationV4Gateway {
         ...(sideInputReason ? { reasonCode: sideInputReason } : {}),
         ...(memoryEnabled !== undefined ? { memoryEnabled } : {}),
       };
+      // 修复原因（2026-12-27）：普通编辑被阻止时 handler 已取消父输入，不再有 promotion 解 pin。
+      // 保留原 blocked 回执；改发侧聊没有父输入，releaseDurableInput 不会碰任何 child。
+      if (outcome.envelope.type === "editUserQuery" && result?.type === "editUserQuery" &&
+          result.disposition === "blocked" && result.sessionId === sessionId) {
+        releaseDurableInput(final);
+      }
       return settleOnce(final);
     } catch (error) {
       // noop 不是失败（同值切换收口）：不进 onError，noop ACK 返回。

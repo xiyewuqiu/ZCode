@@ -29,6 +29,14 @@ import { sessionAgent, sessionServices } from "#src/platform/webAttachmentSessio
 
 export class WebTargetChangedError extends Error {}
 
+function exactWorkspaceIdentity(value: string | undefined): string | undefined {
+  // 修复原因（2026-12-27）：route 绑定不能把带首尾空白的 identity trim 后继续路由到另一项目。
+  if (value !== undefined && (!value || value.trim() !== value)) {
+    throw new WebTargetChangedError("remote.error.bindSessionMissing");
+  }
+  return value;
+}
+
 /** 重连可以换物理 socket，但不能用另一台设备或另一条工作区线路接管当前页面。 */
 export function webTarget(info: ServerRemoteInfo, previous?: WebTarget, link?: WebSessionLink): WebTarget {
   const namespace = JSON.stringify([
@@ -38,6 +46,7 @@ export function webTarget(info: ServerRemoteInfo, previous?: WebTarget, link?: W
     info.identity?.osUser,
   ]);
   const virtualProjects = info.capabilities.virtualProjects === true;
+  for (const { workspaceIdentity } of info.workspaces) exactWorkspaceIdentity(workspaceIdentity);
   // 生产 Source 默认只返回目录。只校验首项后丢弃身份会让 V4 走 __base__，
   // 既拆开同一会话的写归属，又在重连时丢掉可续传的 layer。候选必须在 WS 上逐项核实。
   const sourceDirectories = virtualProjects && info.workspaces.every((item) => !item.workspaceIdentity);
@@ -45,7 +54,7 @@ export function webTarget(info: ServerRemoteInfo, previous?: WebTarget, link?: W
     path,
     workspaceIdentity: sourceDirectories
       ? buildServerRemoteWorkspaceIdentity({ serverId: info.serverId, workspacePath: path })
-      : workspaceIdentity?.trim(),
+      : exactWorkspaceIdentity(workspaceIdentity),
   }));
   // 路由判等会折叠尾斜线和 Windows 分隔符，清单也必须按同一规则排歧；不改写 cwd。
   const keys = new Set(
@@ -85,7 +94,7 @@ export function webTarget(info: ServerRemoteInfo, previous?: WebTarget, link?: W
   if (!link) return target;
   // 修复原因（2026-12-27）：定向链接不能借首项或同路径另一身份打开会话。
   const matches = link.workspace === undefined ? routes : routes.filter(
-    (route) => (route.workspaceIdentity?.trim() || route.path) === link.workspace,
+    (route) => (route.workspaceIdentity || route.path) === link.workspace,
   );
   const route = matches[0];
   if (matches.length !== 1 || !route) throw new WebTargetChangedError("remote.error.bindSessionMissing");
@@ -111,7 +120,8 @@ function webAgent(
   // 不读取活动 tab。退订也用这个映射，即使该 identity 已经换绑到另一代理。
   function boundRoute<T extends Workspace>(request: T): T | undefined {
     if (!request.workspacePath.trim()) return undefined;
-    const identity = request.workspaceIdentity?.trim();
+    const identity = request.workspaceIdentity;
+    if (identity !== undefined && (!identity || identity.trim() !== identity)) return undefined;
     const selected = target.session;
     if (selected && (
       !sameWorkspaceRoutePath(selected.route.path, request.workspacePath) ||
@@ -140,7 +150,7 @@ function webAgent(
 
   function isCurrent(bound: Workspace): boolean {
     if (signal.aborted) return false;
-    const identity = bound.workspaceIdentity?.trim();
+    const identity = bound.workspaceIdentity;
     const registry = useRemoteWorkspaceSessionStore.getState();
     if (identity && registry.sessionIdByWorkspaceIdentity[identity] !== bound.remoteSessionId) {
       return false;
@@ -399,15 +409,16 @@ export async function prepareWebAttachment(
     // 仅按 ID 读持久归属，不用 resumeSession 激活任务，也不将未注册的候选代理提前交给 UI。
     const { path, workspaceIdentity, remoteSessionId } = session.route;
     const rows = await services.zcodeAgentService.listSessions({
-      workspacePath: path, workspaceIdentity, remoteSessionId, sessionIds: [session.sessionId],
+      workspacePath: path, workspaceIdentity, remoteSessionId, runtimePolicy: "existing-only", sessionIds: [session.sessionId],
     });
     signal.throwIfAborted();
     const row = rows[0];
     const key = workspaceIdentity?.trim() || path;
     if (rows.length !== 1 || !row || !zcodeSessionInfoSchema.safeParse(row).success ||
-        row.sessionId !== session.sessionId || row.workspace.workspaceKey !== key ||
-        (row.workspace.workspaceIdentity !== undefined && row.workspace.workspaceIdentity.trim() !== key) ||
-        (row.workspace.remoteSessionId !== undefined && row.workspace.remoteSessionId !== remoteSessionId)) {
+        row.sessionId !== session.sessionId || row.workspace.workspacePath !== path ||
+        row.workspace.workspaceKey !== key ||
+        row.workspace.workspaceIdentity !== workspaceIdentity ||
+        row.workspace.remoteSessionId !== remoteSessionId) {
       throw new WebTargetChangedError("remote.error.bindSessionMissing");
     }
     if (isReadonlyAgentSessionKind(row.sessionKind) && !session.readOnly) {

@@ -1,6 +1,8 @@
 # Windows App Frame Surface：观察 / 派发 / 回执修复 spec
 
-> 状态：**已裁决（2026-10-24，见 §0）/ 第 1–6 步实现及所列 fixture 验收完成；WPS 图像语义证明等待后续裁决（§9.6.1）；用户明确本轮不执行 Edge、多屏及其他 OS 验证（§9.6.2）**。2026-10-25 的通过范围见 §9.1–9.6；环境缺口和未执行项不计通过。历史独立探针不构成产品验收。
+> ⛔ 当前树的 `@zcode/zcode-cua` 是 placeholder，Windows App Frame Surface 实现与 smoke 入口不存在（截至 2026-12-27 核对）。本文仅作历史记录，不是当前实现或可执行验收。
+
+> 历史状态（截至 2026-10-28）：**已裁决（2026-10-24，见 §0）/ 第 1–6 步实现及所列 fixture 验收完成；WPS 图像语义证明等待后续裁决（§9.6.1）；用户明确本轮不执行 Edge、多屏及其他 OS 验证（§9.6.2）**。2026-10-25 的通过范围见 §9.1–9.6；环境缺口和未执行项不计通过。历史独立探针不构成产品验收。
 > 2026-10-23 初稿；2026-10-24 完成四轮真机取证后整体重构：按「决策记录 → 分类骨架 → 合同 → 事实账本 → 验收与实施」分层，证据统一编号为 E01–E31（§7，附原 P/R/§8.6 编号对照）。重构前的过程叙述已压缩进 §7.7 轮次记录。2026-10-25 补 E32（链③起点自返 bug 与修复复测）。
 > 2026-10-28 补 D8（§0.1）：显式主窗观察帧纳入已证明面板像素的裁决，§0.2/§1/§2.3/§4.2/§4.3 随裁决回改，§9.8 登记。
 > 2026-10-24 二轮走查：六个应用（Zotero/Notion/资源管理器/Shotcut/WPS/记事本）约 40 个真机场景代入观察/派发链对照，零骨架级矛盾；新增裁决 D3–D7（§0.1），修订分布于 §2.1/§2.3/§3.1/§4.1/§4.5/§4.6/§5.0/§5.1/§5.2/§5.4/§7.8/§8.1/§9。同日独立评审修复三处硬矛盾（§5.0 流程图旧前台判据、cloak 档位语义、E27 宿主 app 名）及多处软不一致。
@@ -8,7 +10,7 @@
 > 初始调研：飞书《win-cua菜单气泡/文件面板修复调研》（wiki `GNrFwMZQEiRDtEkvVyjcqgHCnMe`，docx `DsHGdGFaZovUbSxzgemcmIQcnSg` rev 470）。其中 Chromium 文件选择器跨 pid 为调研**实测**事实；2026-10-23 网盘真机取证（§2.4）补充了同 pid 模态与跨 pid child 样本。两者并存，逐窗断言实际 pid，不互相推翻。
 > 姊妹规约：[macos-app-frame-surface-provenance.md](./producer/macos-app-frame-surface-provenance.md)。
 > 隶属：[Windows 输入派发总纲](./2026-10-13-windows-input-delivery-spec.md)。本文扩展目标解析与观察合同，保留既有升级链、物理 lane 和禁止不确定重放的规则。
-> 验收入口：[Windows harness 矩阵规范](./2026-10-13-windows-harness-fixture-matrix.md)。
+> 验收入口：当前树未提供 Windows harness 矩阵规范（截至 2026-12-27 核对）；本文仅保留历史验收矩阵与证据索引，不提供可执行入口。
 > 实现载体：`packages/zcode-cua/src/native/ax_win.cc`、`src/native/screen_capture_win.cc`、`src/native/win.ts`、`src/broker/server/`、共享 surface 合同 `src/lib/app-frame-surfaces.ts` 与既有 targeting/frame 合同。
 
 ## 0. 决策记录（2026-10-24）
@@ -634,7 +636,7 @@ WSF 编号是本 spec 的需求 ID；实施时先登记到 harness 矩阵与 `pa
 5. **§3.2 操作关联（D2）**：实现与 WSF-13/14 正反例验证；救 WPS 类样本。落地前该类菜单保持 unknown/独立候选（D3 清单通道可用，独立观察与元素派发不受阻）。
 6. **回执扩展与全量回归**：dispatch_surface、确认/取消/不确定结果测试；WSF-01/09、全屏/shell、跨平台回归；将实际 case ID、结果及未覆盖项同步回本文与矩阵。
 
-每步完成后先过 `pnpm test:unit:affected` 与对应 harness 矩阵登记，必要验证通过后再提交实现。
+每步完成后先过 `pnpm test:engineering:affected --scope push` 与对应 harness 矩阵登记，必要验证通过后再提交实现。
 
 ### 9.1 第 1/2 步验收补齐（2026-10-25）
 

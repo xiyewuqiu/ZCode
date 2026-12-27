@@ -69,6 +69,11 @@ import { WORKSPACE_FILE_DRAG_MIME } from "@/lib/workspaceFileDrag.js";
 import { buildChatSessionScrollMemoryKey } from "@/lib/chatSessionScrollMemory.js";
 import type { MessageFileLinkTarget } from "@/components/ai-elements/message.js";
 import { useDesktopSessionAccess } from "@/hooks/useZCodeAgentService.js";
+import {
+  SessionResidentAccessNotice,
+  type SessionResidentAccessView,
+  type SessionResidentAccessNoticeCopy,
+} from "@/session-resident/index.js";
 import { useServices } from "@/hooks/useServices.js";
 import { useDynamicWorkflowAvailability } from "@/hooks/useDynamicWorkflowAvailability.js";
 import { resolveWorkflowResumeHandler } from "@/v4/workflowResumeGate.js";
@@ -113,7 +118,6 @@ import { useZCodeStoreWithDefault } from "@/store/StoreProvider.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import {
   ConversationComposer,
-  SessionAccessNotice,
   type ConversationComposerSendOptions,
   type ConversationComposerSendResult,
 } from "@/v4/ConversationComposer.js";
@@ -4862,6 +4866,46 @@ export function SessionPane({
       onDropTargetControllerChange={handleDropTargetControllerChange}
     />
   );
+  const sessionResidentNoticeCopy = useMemo<SessionResidentAccessNoticeCopy>(() => ({
+    checking: intl.formatMessage({ id: "chat.sessionAccess.checking" }),
+    readonly: intl.formatMessage({ id: "chat.sessionAccess.readonly" }),
+    takingOver: intl.formatMessage({ id: "chat.sessionAccess.takingOver" }),
+    failed: intl.formatMessage({ id: "chat.sessionAccess.failed" }),
+    reconnecting: intl.formatMessage({ id: "chat.sessionAccess.reconnecting" }),
+    disconnected: intl.formatMessage({ id: "chat.sessionAccess.disconnected" }),
+    unavailable: intl.formatMessage({ id: "chat.sessionAccess.unavailable" }),
+    viewOnly: intl.formatMessage({ id: "chat.sessionAccess.viewOnly" }),
+    ownerBusy: intl.formatMessage({ id: "chat.sessionAccess.ownerBusy" }),
+    backgroundRunning: intl.formatMessage({ id: "chat.sessionAccess.backgroundRunning" }),
+    takeover: intl.formatMessage({ id: "chat.sessionAccess.takeover" }),
+    reconnect: intl.formatMessage({ id: "workspaceSidebar.reconnect" }),
+  }), [intl]);
+  const sessionResidentAccessView = useMemo<SessionResidentAccessView>(() => ({
+    visible: sessionId !== null && accessNotice !== null,
+    state: accessNotice ?? "checking",
+    ownerBusy,
+    canWrite: hasWriteAccess(),
+    canTakeover: Boolean(
+      accessNotice && takeoverSession && !selectionSideChat && !workspaceReadOnly && remoteAvailable &&
+      lease && sessionId && lease.sessionId === sessionId && currentProjection,
+    ),
+    // 修复原因（2026-12-27）：后台提示只读取当前 live projection，断线旧画面不能证明仍在运行。
+    backgroundRunning: Boolean(
+      currentProjection && snapshot?.backgroundWorks.some((work) => work.status === "running"),
+    ),
+  }), [
+    accessNotice,
+    currentProjection,
+    hasWriteAccess,
+    lease,
+    ownerBusy,
+    remoteAvailable,
+    selectionSideChat,
+    sessionId,
+    snapshot?.backgroundWorks,
+    takeoverSession,
+    workspaceReadOnly,
+  ]);
   // 目录失效仍禁止输入；将宿主已有原因放回原输入区，不在 pane 内探测或恢复目录。
   const conversationBottomDockContent = readOnly ? (
     <>
@@ -4882,17 +4926,14 @@ export function SessionPane({
       {accessNotice && worktreeAvailable && (
         !workspaceReadOnly || accessNotice === "disconnected" || accessNotice === "reconnecting"
       ) ? (
-        <SessionAccessNotice
-          state={accessNotice}
-          ownerBusy={ownerBusy}
-          // 修复原因（2026-12-27）：父轮收尾不代表后台已结束，断线旧画面也不能证明它仍在执行。
-          backgroundRunning={Boolean(currentProjection && snapshot?.backgroundWorks.some((work) => work.status === "running"))}
+        <SessionResidentAccessNotice
+          view={sessionResidentAccessView}
+          copy={sessionResidentNoticeCopy}
           onTakeover={
-            !selectionSideChat && !workspaceReadOnly && remoteAvailable && takeoverSession && lease && sessionId &&
-            lease.sessionId === sessionId && currentProjection
+            sessionResidentAccessView.canTakeover
               ? async () => {
                   // 同一订阅可以留在其他分屏或 keep-warm 中。旧按钮不能替已切走的 pane 申请写权。
-                  if (!isCurrentPane()) return;
+                  if (!isCurrentPane() || !takeoverSession || !lease || !sessionId) return;
                   const live = lease.store.getState();
                   if (live.status !== "live" || !live.projectionReady ||
                       live.subscriptionId !== state.subscriptionId || live.snapshot?.sessionId !== sessionId ||

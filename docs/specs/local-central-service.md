@@ -14,7 +14,7 @@ Main / SessionResidentHub.hostsById（唯一地址簿、窗口路由与 resident
   └─ Window Host B（surface）← 原 MessageChannel B → 中央服务
 ```
 
-- `ensureLocalExecutionProcess` 以数据根、Home、设备、启动目录和内置配置来源定位本次 Main 驻留期的根。启动中复用原 child；退出中拒绝，只有真实 exit 后可重建。窗口、项目、首屏、PID 和页面代都不是环境键。不增设常驻系统 daemon、监听端口、发现文件或第二张进程表。
+- `ensureLocalExecutionProcess` 以数据根、Home、设备、启动目录和内置配置来源定位本次 Main 驻留期的根。启动中复用原 child；退出中拒绝，只有真实 exit 后可重建。窗口、项目、首屏、PID 和页面代都不是环境键。不增设常驻系统 daemon、监听端口、发现文件或第二张进程表。根自身登记、进程接线或 `InitLocal` 投递失败时，沿原 `launch.dispose` 屏障回收本次 fork 的 child。已登记的失败根在真实 exit 前仍占用环境。窗口登记、`bindLocalExecution` 或端口交付失败只撤本窗接入；首窗失败也不能证明根未被其他窗口复用或未开始后台工作。
 - `connectLocalExecutionProcess` 由 Hub 核对原 child 和窗口身份后绑定一次，以 `execution/serve`、`execution/connect` 交付配对端口。只接既有 `resident-execution` 协议；发现地址、传递端口、RPC Initialize、内部连接可用、取得会话写权是不同事实。窗口不接收原始 Agent 或中央集合。
 - `@zcode/services/node` 的 `createLocalServices` 在组装前固定本地 Desktop 进程的集合身份和角色。C1 收紧旧规格中无 Hub 的普通 Desktop Host 入口：`desktop-local` 非根必须提供完整 surface，不再允许两个注入点同时缺失时自建执行者。一个进程不能借另一个组合实例重开根、混装窗口或在排空时换主。只引用原集合和组合，不复制 `starting/ready/closing`。`discoverLocalCentralService` 只在无窗进程内发现已发布的原根，提供进程号、已有 Worker 身份查询及原 Agent 的空闲取证；不是跨进程地址簿，不暴露写接口。窗口只能通过 Main 的私有线路接入。
 
@@ -53,3 +53,4 @@ Main / SessionResidentHub.hostsById（唯一地址簿、窗口路由与 resident
 3. 在 `$open` 后、首个只读回包前断开，或读库中退出：启动失败且不发布，不留下后台扫描、Worker 或传输。根身份查询期间关闭，旧引用拒绝返回结果；空闲探测期间进出一次工作应判非空闲。
 4. 挂起项目库读取或 worktree 闸门后显式关闭：不能迟到提交预留或向 CLI 发送。若已进入 CLI，关闭等原请求结束，不能重写回执或二次派发。
 5. 排队、审批或收尾期间关最后一窗，重新开窗连接原根；原命令不重发。显式退出等待原关闭屏障；恢复时只能在原 child 真实退出后使用新根。独立 Server 和远端同路径目标不受本机进程角色影响。
+6. 分别让根进程接线或 `InitLocal` 投递抛错，延迟真实 exit：原 child 进入既有清理屏障，同一环境不能再 fork。另让 A 窗登记、绑定或交付 `execution/connect` 失败（含 `execution/serve` 已送达），B 窗同时接入：A 的端口关闭、原窗口 Host 退出后撤销对应 route；B 仍可使用同一根，不重放输入。

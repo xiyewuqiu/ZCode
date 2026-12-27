@@ -180,3 +180,26 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 ## 9. 非目标
 
 本适配层不提供跨进程锁、独立任务队列、外部 session store、公开单键命令账本、整库/目录维护、进程销毁、第二套 permission broker 或新的共享协议版本。任何新增能力必须先扩展共享契约与本规格，再在 handler availability 和既有 admission 中接线。
+
+## 10. 当前实现闭合合同（2026-12-27）
+
+本节只落实已有合同中已确认的安全缺口，不增加新的方法、能力组、传输或权限：
+
+- 外部目标回包必须逐字匹配请求的 `workspacePath`、`workspaceIdentity?.trim() || workspacePath`、`remoteSessionId` 和 `sessionId`。服务端不能因 identity 相同而接受不同 cwd，也不能接受缺失的远端 endpoint；定向 `listSessions`/scope 查询统一带 `runtimePolicy: "existing-only"`，不会为查账冷启动 Agent。
+- 请求方的 workspace identity/path/remoteSessionId 在适配层只校验、不归一化；首尾空白、改写后的身份和错误端点均拒绝。共享 schema 的兼容投影不能成为把目标改投另一工作区的理由。
+- stdio 行大小上限必须在入口校验为正的安全整数；无效配置启动即拒绝，避免 NaN/零值改变 NDJSON 边界。
+- 订阅和队列/审批仍沿原有 handler、能力组、scope、`sendConversationCommandV4`、`CommandInbox` 和 `readSessionEvents` 路径；上述目标核验与脱敏收窄不能绕过既有 owner/lease、CAS、背压、cursor 或一次性查账规则。
+- runtime 明确返回 `failed` 的写 ACK 是已知业务失败，客户端不得将其包装成传输未知、自动查询或重投；只有超时、断线、无 ACK、错键或无法确认的结果才保持 `unknown`。
+
+验收矩阵第 2、3、6、8、10、12 项补充检查：错 cwd/缺 remoteSessionId、空白 identity、无效 stdio 上限、明确 failed ACK 和 existing-only 目标均被拒绝或保留已知失败，且不新增 queue/lease/settled/cache 状态。
+
+## 11. 适配层原值校验补充合同（2026-12-27）
+
+本节只闭合共享 schema 会改写原值所暴露的适配层缺口，不修改 `packages/shared/**`，不增加方法、能力、状态或传输：
+
+- `externalApiWorkspaceTargetSchema` 的兼容解析不能证明调用方提交的 workspace target 原值未被改写。dispatcher 必须在调用 `handler.paramsSchema.safeParse` 之前，对原始 `params.workspace` 做 fail-closed 检查：对象形状、`workspacePath`、显式 `workspaceIdentity`、`remoteSessionId` 必须保持协议允许的原串；显式 identity 不得为空或带首尾空白，远端 identity 与 endpoint 的存在性必须一致。失败返回 `invalid_request`，不得创建 scope、读取会话或写入命令。
+- 原值预检只负责拒绝被 schema trim 或其他适配逻辑改写的目标；通过后仍须执行 handler 的 schema、workspace allowlist、existing-only、能力 gate、session response 和 runtime generation 校验。预检不能替代 `assertSessionTarget`，也不能放宽任何既有 capability 或 owner/lease 边界。
+- session response 与 Web attachment route 的 identity 比较必须逐字进行。canonical key 仍可按 `workspaceIdentity?.trim() || workspacePath` 计算用于稳定索引，但请求/回包目标不可先 trim 后接受；缺失显式 identity、改写 identity、错误 path、错误 remoteSessionId 或错 sessionId 均为 `invalid_response`/目标变更。
+- HTTP 与 stdio 共用同一 dispatcher 预检和 handler，不能在 transport 层另实现一套目标归一化；`failed` ACK、unknown 对账、脱敏、existing-only、能力快照和订阅背压规则保持不变。
+
+验收补充：原始 `workspaceIdentity` 带首尾空白、schema 解析后才暴露的改写 identity、缺失远端 endpoint 或 identity/endpoint 不一致的请求都在进入 handler 前失败，服务调用次数为零；合法原值仍按同一命令入口和同一观察事实源处理。
