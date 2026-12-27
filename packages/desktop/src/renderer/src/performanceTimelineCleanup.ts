@@ -13,6 +13,7 @@ const PERFORMANCE_TIMELINE_CLEANUP_INTERVAL_MS = 10_000;
 const STARTUP_OBSERVATION_MS = 30_000;
 const MAX_ATTACH_SAMPLES = 64;
 const MAX_PENDING_ATTACHES = 64;
+const MAX_RUNTIME_BOUNDARIES = 64;
 // 只限制旁路保留时间，给慢速冷恢复留出空间；绝不据此伪造一次 RPC 失败。
 const ATTACH_OBSERVATION_MS = 5 * 60_000;
 
@@ -39,7 +40,9 @@ type StartupTimes = Partial<Record<
   number
 >>;
 
-function recordLaunchSegments(startup: StartupTimes, marks: LaunchMarks | null, rendererAt: number) {
+type WindowLaunchMarks = LaunchMarks & { initialWindow?: boolean };
+
+function recordLaunchSegments(startup: StartupTimes, marks: WindowLaunchMarks | null, rendererAt: number) {
   if (!marks) return;
   const { createdAt, mainStart, appReady, loadUrl } = marks;
   if (
@@ -47,11 +50,13 @@ function recordLaunchSegments(startup: StartupTimes, marks: LaunchMarks | null, 
     createdAt <= 0 || createdAt > mainStart || mainStart > appReady ||
     appReady > loadUrl || loadUrl > rendererAt
   ) return;
+  // 窗口重挂也会产生一次正常导航。只有 T3→T4 属于该窗口，不能把进程已运行时间算作冷启。
+  startup.loadUrlToRendererMs = Math.round(rendererAt - loadUrl);
+  if (marks.initialWindow !== true) return;
   // T0 不可用时 Main 复用 T1；相等时无法区分退化锚点和真实零耗时，宁可缺项。
   if (createdAt < mainStart) startup.processToMainMs = Math.round(mainStart - createdAt);
   startup.mainToAppReadyMs = Math.round(appReady - mainStart);
   startup.appReadyToLoadUrlMs = Math.round(loadUrl - appReady);
-  startup.loadUrlToRendererMs = Math.round(rendererAt - loadUrl);
   return rendererAt - appReady;
 }
 
@@ -86,23 +91,39 @@ function findStartupNodes(root: HTMLElement) {
 }
 
 function isVisibleSurface(node: HTMLElement): boolean {
-  if (!node.checkVisibility(visibility)) return false;
+  if (!node.isConnected || node.closest('[hidden],[inert],[aria-hidden="true"]') || !node.checkVisibility(visibility)) {
+    return false;
+  }
+  // 有布局框不等于露出了业务面；被全屏弹层挡住、被祖先裁掉时不能提前报首帧。
   const box = node.getBoundingClientRect();
-  return box.width > 0 && box.height > 0 && box.bottom > 0 && box.right > 0 &&
-    box.top < window.innerHeight && box.left < window.innerWidth;
+  const left = Math.max(0, box.left);
+  const right = Math.min(window.innerWidth, box.right);
+  const top = Math.max(0, box.top);
+  const bottom = Math.min(window.innerHeight, box.bottom);
+  if (right <= left || bottom <= top) return false;
+  return node.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
 }
 
-function isActiveComposer(input: HTMLElement): boolean {
-  return input.isContentEditable && !input.closest(BLOCKED_COMPOSER) && !!input.closest(BUSINESS_SURFACE);
+function activeComposerSurface(input: HTMLElement): HTMLElement | null {
+  if (!input.isContentEditable || input.closest(BLOCKED_COMPOSER)) return null;
+  return input.closest<HTMLElement>(BUSINESS_SURFACE);
 }
 
-function isEditableComposer(input: HTMLElement): boolean {
+function isEditableComposer(input: HTMLElement, verifiedSurface?: HTMLElement): boolean {
   // 缓存 pane 仍有 Lexical DOM，且启动弹层可能完全遮住可编辑节点。只读几何及状态，不读输入值。
-  if (!isActiveComposer(input) || !input.checkVisibility(visibility)) return false;
+  const surface = activeComposerSurface(input);
+  if (!surface || !input.checkVisibility(visibility)) return false;
   const box = input.getBoundingClientRect();
   if (box.width <= 0 || box.height <= 0) return false;
   const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
-  return hit !== null && input.contains(hit);
+  return input.contains(hit) && (surface === verifiedSurface || isVisibleSurface(surface));
+}
+
+function includesElement(nodes: NodeList): boolean {
+  for (const node of nodes) {
+    if (node.nodeType === Node.ELEMENT_NODE) return true;
+  }
+  return false;
 }
 
 function observeStartup(startup: StartupTimes, rendererStart: number, sinceAppReady?: number) {
@@ -115,11 +136,28 @@ function observeStartup(startup: StartupTimes, rendererStart: number, sinceAppRe
   let nodes: ReturnType<typeof findStartupNodes> | undefined;
   let observingTree = false;
   const observer = new MutationObserver((changes) => {
-    // 只缓存候选节点，不缓存布局、焦点或可编辑性。遮罩、样式变化和第二帧不必重复扫描业务树。
-    if (nodes && changes.some(({ type, attributeName, target }) =>
-      (type === "childList" || attributeName === "data-testid" || attributeName === "data-workspace-shell") &&
-      root.contains(target)
-    )) nodes = undefined;
+    if (!active(performance.now())) return;
+    // 同一节点摘下又挂回时引用未变，但两帧之间已不再连续，不能沿用旧候选。
+    for (const change of changes) {
+      if (!candidate && !nodes) break;
+      if (change.type === "childList") {
+        if (candidate) {
+          for (const removed of change.removedNodes) {
+            if (removed.contains(candidate)) {
+              candidate = undefined;
+              break;
+            }
+          }
+        }
+        // 文本替换不改变候选集合，仍调度一帧复核布局和遮挡。
+        if (nodes && root.contains(change.target) && (
+          includesElement(change.addedNodes) || includesElement(change.removedNodes)
+        )) nodes = undefined;
+      } else if (change.attributeName === "data-testid" || change.attributeName === "data-workspace-shell") {
+        if (change.target === candidate) candidate = undefined;
+        if (nodes && root.contains(change.target)) nodes = undefined;
+      }
+    }
     schedule();
   });
   const deadline = window.setTimeout(stop, Math.max(0, Math.ceil(expiresAt - performance.now())));
@@ -174,8 +212,9 @@ function observeStartup(startup: StartupTimes, rendererStart: number, sinceAppRe
       candidate = undefined;
       return;
     }
+    let surface: HTMLElement | undefined;
     if (startup.firstFrameMs === undefined) {
-      const surface = surfaces.find(isVisibleSurface);
+      surface = surfaces.find(isVisibleSurface);
       if (!surface || surface !== candidate) {
         candidate = surface;
         if (!surface) return;
@@ -191,7 +230,11 @@ function observeStartup(startup: StartupTimes, rendererStart: number, sinceAppRe
       }
     }
     // 跨帧复核仅证明业务内容有绘制机会；已经能命中的编辑器不能被人为推迟一帧。
-    if (startup.inputReadyMs === undefined && composers.some(isEditableComposer)) {
+    // Electron 后开的未聚焦窗口也可能 visible；不能把后台挂载当成用户已能输入。
+    if (
+      startup.inputReadyMs === undefined && document.hasFocus() &&
+      composers.some((input) => isEditableComposer(input, surface))
+    ) {
       const now = performance.now();
       if (!active(now)) return;
       startup.inputReadyMs = Math.round(now);
@@ -233,12 +276,12 @@ function observeStartup(startup: StartupTimes, rendererStart: number, sinceAppRe
   }
 
   function onInput(event: Event) {
-    if (!event.isTrusted || document.hidden || !(event.target instanceof HTMLElement)) return;
+    if (!event.isTrusted || document.hidden || !document.hasFocus() || !(event.target instanceof HTMLElement)) return;
     const now = performance.now();
     if (!active(now) || !document.body.classList.contains("zcode-startup-ready")) return;
     // 真实输入路径不查布局、不读 event.data 或编辑器内容；其他输入框的事件不消耗这次机会。
     const composer = event.target.closest<HTMLElement>(COMPOSER);
-    if (!composer || !isActiveComposer(composer)) return;
+    if (!composer || !composer.contains(document.activeElement) || !activeComposerSurface(composer)) return;
     startup.firstComposerInputMs = Math.round(now);
     root.removeEventListener("input", onInput, true);
     stopIfComplete();
@@ -262,7 +305,6 @@ function observeStartup(startup: StartupTimes, rendererStart: number, sinceAppRe
         }
       });
       lifetime.signal.addEventListener("abort", () => stateListener.dispose(), { once: true });
-      root.addEventListener("input", onInput, { capture: true, passive: true, signal: lifetime.signal });
     },
     reactCommitted(business: boolean) {
       const now = performance.now();
@@ -270,7 +312,11 @@ function observeStartup(startup: StartupTimes, rendererStart: number, sinceAppRe
       startup.reactCommitMs ??= Math.round(now);
       if (!business || startup.hostAttachedMs === undefined || startup.businessCommitMs !== undefined) return;
       startup.businessCommitMs = Math.round(now);
+      root.addEventListener("input", onInput, { capture: true, passive: true, signal: lifetime.signal });
       const options = { signal: layout.signal };
+      // 焦点返回和滚动解除裁剪时不一定发生 DOM 变更，沿用同一帧调度器复核。
+      window.addEventListener("focus", schedule, options);
+      document.addEventListener("scroll", schedule, { ...options, capture: true, passive: true });
       document.addEventListener("visibilitychange", resumeLayout, options);
       root.addEventListener("transitionstart", schedule, options);
       document.addEventListener("transitionend", schedule, options);
@@ -289,8 +335,13 @@ interface PendingAttach extends AttachTarget {
   startedAt: number;
 }
 
+type RuntimeEvent = { workspaceKey: string; runtimeIdentity?: { generation: number } };
+type RuntimePhase = "available" | "unavailable" | "restarted";
+type RuntimeBoundary = { generation: number | undefined; phase: RuntimePhase; recovering: boolean };
+
 /** 只在文档级有界表内保留在途身份。即使底层 Promise 永不结算，回调也只持有匿名令牌。 */
 function createAttachTracker(record: (sample: Omit<AttachSample, "sequence">) => void) {
+  let boundaries = new WeakMap<MessagePortServiceConnection, Map<string, RuntimeBoundary>>();
   const pending = new Map<symbol, PendingAttach>();
   const groups = new Map<MessagePortServiceConnection, {
     tokens: Set<symbol>;
@@ -340,7 +391,7 @@ function createAttachTracker(record: (sample: Omit<AttachSample, "sequence">) =>
     if (!group) {
       group = {
         tokens: new Set(),
-        closeListener: connection.onDidClose(() => invalidate(connection)),
+        closeListener: connection.onDidClose(() => detach(connection)),
       };
       groups.set(connection, group);
     }
@@ -364,6 +415,42 @@ function createAttachTracker(record: (sample: Omit<AttachSample, "sequence">) =>
     }
   }
 
+  function runtimeChanged(connection: MessagePortServiceConnection, event: RuntimeEvent, phase: RuntimePhase) {
+    if (stopped || !isOpen(connection)) return;
+    let recent = boundaries.get(connection);
+    if (!recent) {
+      recent = new Map();
+      boundaries.set(connection, recent);
+    }
+    const key = event.workspaceKey;
+    const previous = recent.get(key);
+    const generation = event.runtimeIdentity?.generation;
+    // 同一底层事件会经过多个 UI 监听。旧代、同代重复或已失联代的迟到可用通知不能再推进边界。
+    if (generation !== undefined && previous?.generation !== undefined) {
+      if (generation < previous.generation) return;
+      if (generation === previous.generation && (
+        phase === previous.phase || previous.phase === "unavailable" || phase === "available"
+      )) return;
+    }
+    // 与 agentConversationTransport 一致：失联已撤掉旧代，下一次订阅本身就能拉起新进程。
+    // available 在 restarted 之前到达；保留一次配对资格，不为这两个回调再丢掉新订阅。
+    const recovering = previous?.recovering === true && (
+      generation === undefined || previous.generation === undefined ||
+      generation === previous.generation + (previous.phase === "unavailable" ? 1 : 0)
+    );
+    if (phase === "unavailable" || (phase === "restarted" && !recovering)) invalidate(connection, key);
+    recent.delete(key);
+    if (recent.size >= MAX_RUNTIME_BOUNDARIES) {
+      const oldest = recent.keys().next();
+      if (!oldest.done) recent.delete(oldest.value);
+    }
+    recent.set(key, {
+      generation: generation ?? previous?.generation,
+      phase,
+      recovering: phase === "unavailable" || (phase === "available" && recovering),
+    });
+  }
+
   function finish(token: symbol, ack?: ConversationSubscribeAck) {
     const now = performance.now();
     const attempt = take(token);
@@ -381,6 +468,8 @@ function createAttachTracker(record: (sample: Omit<AttachSample, "sequence">) =>
     const timing = ack?.openTiming === undefined
       ? undefined
       : conversationOpenTimingSchema.safeParse(ack.openTiming);
+    // Host 只在本次新建进程时测引导。session 冷恢复不等于启动 CLI；仅修改校验产生的副本。
+    if (timing?.success && timing.data.cliProcessState !== "spawned") delete timing.data.cliBootstrapMs;
     record({
       scope,
       status: "ack",
@@ -430,11 +519,19 @@ function createAttachTracker(record: (sample: Omit<AttachSample, "sequence">) =>
     return request;
   }
 
+  function detach(connection: MessagePortServiceConnection) {
+    boundaries.delete(connection);
+    invalidate(connection);
+  }
+
   return {
     subscribe,
     invalidate,
+    runtimeChanged,
+    detach,
     stop() {
       stopped = true;
+      boundaries = new WeakMap();
       for (const token of pending.keys()) take(token);
     },
   };
@@ -455,13 +552,13 @@ function observeAttach(
 
   const restarted: IZCodeAgentService["onAgentRuntimeRestarted"] = (listener) =>
     agent.onAgentRuntimeRestarted((event) => {
-      tracker.invalidate(connection, event.workspaceKey);
+      if (!disposed) tracker.runtimeChanged(connection, event, "restarted");
       listener(event);
     });
   type ListenLifecycle = NonNullable<IZCodeAgentService["onAgentRuntimeLifecycle"]>;
   function observeLifecycle(listen: ListenLifecycle): ListenLifecycle {
     return (listener) => listen((event) => {
-      if (event.state === "unavailable") tracker.invalidate(connection, event.workspaceKey);
+      if (!disposed) tracker.runtimeChanged(connection, event, event.state);
       listener(event);
     });
   }
@@ -470,7 +567,7 @@ function observeAttach(
     const workspaceKey = resolveWorkspaceKey(target);
     const sessionConnection = remoteSessionId ?? target.remoteSessionId;
     return (listener) => event((snapshot) => {
-      if (snapshot.state === "stopping") {
+      if (!disposed && (snapshot.state === "stopping" || snapshot.state === "faulted")) {
         tracker.invalidate(connection, workspaceKey, {
           remoteSessionId: sessionConnection,
           sessionId: snapshot.sessionId,
@@ -499,12 +596,12 @@ function observeAttach(
     }),
     dispose() {
       disposed = true;
-      tracker.invalidate(connection);
+      tracker.detach(connection);
     },
   };
 }
 
-function createRendererPerformance(marks: LaunchMarks | null, rendererAt: number, rendererStart: number) {
+function createRendererPerformance(marks: WindowLaunchMarks | null, rendererAt: number, rendererStart: number) {
   const startup: StartupTimes = { rendererStartMs: Math.round(rendererStart) };
   const sinceAppReady = recordLaunchSegments(startup, marks, rendererAt);
   const observation = observeStartup(startup, rendererStart, sinceAppReady);
@@ -565,7 +662,7 @@ const lifetime: PerformanceLifetime =
   (import.meta as ImportMeta & { hot?: { data: PerformanceLifetime } }).hot?.data ?? {};
 
 export function startRendererPerformance(
-  marks: LaunchMarks | null,
+  marks: WindowLaunchMarks | null,
   rendererAt: number,
   rendererStart: number,
   query = new URLSearchParams(location.search),

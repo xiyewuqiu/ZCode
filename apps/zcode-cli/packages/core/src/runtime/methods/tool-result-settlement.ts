@@ -29,7 +29,7 @@ import { commitTurnRequestEntries } from "./turn-output-token-continuation.js";
 import { persistAnnouncements } from "./context-refresh.js";
 import { recordToolUsageFromResult } from "./turn-tool-usage.js";
 import { recordSessionFeaturesFromToolResults } from "../session-features/contract.js";
-import { noteFileTouchConflicts } from "../file-touch/contract.js";
+import { noteFileTouchConflicts } from "../file-touch/runtime.js";
 
 export interface ToolResultPart {
   partID: PartId;
@@ -111,18 +111,17 @@ export async function settleToolResults(
     streamedResultsById: ReadonlyMap<ToolCallId, StreamedToolExecutionResult>;
   },
 ): Promise<void> {
-  const { results, toolParts, toolCallById, streamedResultsById } = options;
+  const { toolParts, toolCallById, streamedResultsById } = options;
+  // 已执行的文件变更不因回执损坏而消失；未完成结算的 checkpoint 在 finally 标为缺失。
   const pendingCheckpoints = registerToolFileChanges(
     this,
     String(state.userMessageId),
-    results,
+    options.results,
     options.registeredCheckpoints,
   );
   try {
-    const batchEntries = toolBatchModelEntries(results, {
-      registry: this.registry,
-      modelCallWrapperOf: (toolCallId) => toolCallById.get(toolCallId)?.modelCallWrapper,
-    });
+    const batchEntries = toolBatchModelEntries(options.results, { registry: this.registry, toolCallById });
+    const results = batchEntries.acceptedResults;
     // 根因：工具调用已进入历史，但旧逻辑在异步保存之后逐项加入结果；中途失败会
     // 留下缺失结果的调用。整批真实结果必须在任何异步收尾之前同步进入两份模型历史。
     // 这只保证当前进程历史完整，恢复锚点仍以各项持久化成功为前提。
@@ -147,18 +146,17 @@ export async function settleToolResults(
     });
     // 批次投影已经按注册工具预算生成唯一回执。重新从 output 序列化会绕过该预算，
     // 导致 live 拒收的正文在冷恢复时重新进入上下文；执行事实和 UI 错误仍取原结果。
-    const modelContentById = new Map(
-      batchEntries.toolResults.map(({ message }) => [message.toolCallId!, message.content] as const),
-    );
-    for (const toolResult of results) {
+    // acceptedResults 与 toolResults 在同一入口逐项产生，状态机和持久化不再遍历原始重复投递。
+    for (const [index, toolResult] of results.entries()) {
       state.turnMachine = new TurnMachineImpl(
         state.turnMachine.completeTool(toolResult.toolCallId as ToolCallId, {
           success: toolResult.success,
-          content: modelContentById.get(toolResult.toolCallId)!,
+          content: batchEntries.toolResults[index]!.message.content,
         }),
       );
     }
-    state.turnMachine = new TurnMachineImpl(state.turnMachine.aggregateResults());
+    const completeBatch = results.length === toolCallById.size;
+    if (completeBatch) state.turnMachine = new TurnMachineImpl(state.turnMachine.aggregateResults());
     this.logger?.debug("Tools executed", {
       resultCount: results.length,
       results: results.map((r) => ({ toolName: r.toolName, success: r.success })),
@@ -166,9 +164,9 @@ export async function settleToolResults(
 
     this.logger?.debug("Injecting tool results", { resultCount: results.length });
     let deferredCheckpointCancellation: unknown;
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
       await recordToolUsageFromResult(this, result, options.modelTraceContext);
-      const modelContent = modelContentById.get(result.toolCallId)!;
+      const modelContent = batchEntries.toolResults[index]!.message.content;
       const content = typeof modelContent === "string" ? modelContent : modelMessageContentToText(modelContent);
       const projectedResultToolName = projectToolNameForNonEmptyBoundary(result.toolName);
       const persisted = toolParts.get(result.toolCallId);
@@ -236,8 +234,9 @@ export async function settleToolResults(
                     ...mcpToolPartMetadata(
                       this.registry.getMetadata(result.toolName)?.mcpPresentation,
                     ),
-                    ...(typeof result.modelContent === "string"
-                      ? { modelContent: result.modelContent }
+                    ...(typeof modelContent === "string" &&
+                    (result.modelContent !== undefined || modelContent !== result.error?.message)
+                      ? { modelContent }
                       : {}),
                   },
                   time: {
@@ -322,6 +321,10 @@ export async function settleToolResults(
     );
     if (deferredCheckpointCancellation) {
       throw deferredCheckpointCancellation;
+    }
+    // 不能提前抛错丢掉其他真实回执，也不能让未闭合的声明进入下一次模型请求。
+    if (!completeBatch) {
+      throw new Error(`Incomplete tool result batch: matched ${results.length} of ${toolCallById.size} calls`);
     }
   } finally {
     markPendingFileCheckpointsMissing(this, String(state.userMessageId), pendingCheckpoints);

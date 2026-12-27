@@ -20,22 +20,15 @@ export const OFF_PEAK_CREATE_BOUND_SESSION_CHECK_ERROR =
 const OFF_PEAK_TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled"]);
 
 /**
- * Off-Peak 协议端口。与 automation-port 的取舍：
- * - 只防「闲时轮递归创建」（activeOffPeakTaskId）；不查 activeAutomationId——cron 自动轮
- *   放行 OffPeakCreate（定时派生闲时任务）。
- * - 会话内创建绑定当前会话（对齐 CronCreate targetTaskId），派发时 resume 本会话执行。
- *   绑定守卫只拒「本会话已有未终态闲时任务」（两个无人值守 prompt 抢同一会话）；任务终结后可再建，
- *   与 cron 的一会话一任务永久拒绝不同。判定复用 offPeak/list 最小快照（含 sessionId/status），
- *   查询失败 fail-closed。放大防护的权威仍是服务端取号额度（POST /ticket 3103）。
- * - 不注入 runtimeModel/mode/thoughtLevel：缺省在 host 端解析
- *   （yolo / allowed_models 末位 / 最高推理档），会话运行态与闲时白名单无关。
- * - 不冻结会话标题：绑定的是用户的工作会话，标题不该被任务改写。
+ * 按会话绑定闲时任务。闲时派发轮不能递归创建，定时派发轮不受这一限制。
+ * 有目标会话时先查现有闲时任务；有未终态绑定或无法核实时拒绝创建。
+ * 只转发输入显式指定的权限、模型和思考等级，不复制当前会话的运行配置或改写标题。
  */
 export function createProtocolOffPeakPort(
   context: ZCodeProtocolAgentServerContext,
   resolveOwnSession?: () => ZCodeProtocolSessionRecord | undefined,
 ): OffPeakPort {
-  // 共享连接不能借用首个工作区；包括只有 automationId 或空参数的列表请求。
+  // 共享连接的创建和列表请求都取归属会话的工作区，不借用首个工作区。
   const requestClient: typeof context.requestClient = (...args) => {
     if (!context.sessionWorkspaceRoutingEnabled) return context.requestClient(...args);
     const workspace = resolveOwnSession?.()?.workspace;
@@ -49,8 +42,6 @@ export function createProtocolOffPeakPort(
         resolveOwnSession?.() ??
         (createContext?.sessionId ? context.sessions.get(createContext.sessionId) : undefined);
       if (activeSession?.activeOffPeakTaskId?.trim()) {
-        // 本 turn 已由闲时任务派发；闲时轮内再创建闲时任务 = 递归自我派生，直接拒绝。
-        // 该判断是 turn denylist 与 handler offPeakTurn 之外的第三层纵深。
         throw new Error(OFF_PEAK_CREATE_FROM_OFF_PEAK_RUN_ERROR);
       }
       const boundSessionId = createContext?.sessionId ?? activeSession?.app.sessionId;
@@ -85,7 +76,7 @@ export function createProtocolOffPeakPort(
           ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
           ...(input.model ? { model: input.model } : {}),
           ...(input.thoughtLevel ? { thoughtLevel: input.thoughtLevel } : {}),
-          // 绑定当前会话；workspace 仍由 host 端从当前 session 注入（对称 automation/create）。
+          // 绑定目标会话；共享连接的工作区由上面的 requestClient 注入。
           ...(boundSessionId ? { boundSessionId } : {}),
         },
         zcodeOffPeakCreateResultSchema,

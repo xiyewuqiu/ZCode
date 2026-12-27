@@ -10,7 +10,7 @@ import {
   type ModelStreamEvent,
 } from "@zcode/contracts";
 import type { AiSdkModelRuntime } from "../src/model/runner-runtime.js";
-import { readAdmissionRetryCooldownMs } from "../src/model/request-admission.js";
+import { admitAttempt, readAdmissionRetryCooldownMs } from "../src/model/request-admission.js";
 import {
   applyAdmissionRetryCooldown,
   retryDelayWithAdmissionCooldown,
@@ -286,6 +286,35 @@ describe("runner request admission (generate)", () => {
 });
 
 describe("runner request admission (stream)", () => {
+  it.each([true, false])("keeps finish and admission on one valid usage sample (totalUsage=%s)", async (hasTotal) => {
+    const admission = fakeAdmission();
+    const reported = {
+      ...usage(100, 3),
+      inputTokenDetails: { cacheReadTokens: 0.5, cacheWriteTokens: 0 },
+      outputTokenDetails: { reasoningTokens: -1 },
+    };
+    const finish = {
+      type: "finish", finishReason: "stop",
+      ...(hasTotal ? { totalUsage: reported, usage: usage(50, 2) } : { usage: reported }),
+    };
+    const adapter = new AiSdkModelAdapter({
+      registry: registry(),
+      runtime: {
+        async generateText() { throw new Error("unexpected generate"); },
+        streamText: () => ({ fullStream: stream([...okChunks().slice(0, -1), finish]) }) as never,
+      },
+    });
+    const events: ModelStreamEvent[] = [];
+    for await (const event of executeAdapterStreamText(adapter, {
+      providerId: "test" as never, modelId: "model-a" as never,
+      messages: [{ role: "user", content: "Ping" }], modelRequestAdmission: admission,
+    })) events.push(event);
+    const expected = { inputTokens: 100, outputTokens: 3, totalTokens: 103, cacheWriteTokens: 0 };
+    const completed = admission.tickets[0]?.events.find((event) => event.type === "model_request_completed");
+    expect(events.find((event) => event.type === "finish")?.usage).toEqual(expected);
+    expect(completed?.usage).toEqual(expected);
+    expect(admission.tickets.map((ticket) => ticket.releases)).toEqual([1]);
+  });
   it("acquires once per attempt, forwards that attempt's events, releases before the backoff sleep", async () => {
     const admission = fakeAdmission();
     let attempts = 0;
@@ -456,6 +485,89 @@ function okRuntime(): AiSdkModelRuntime {
     },
   };
 }
+
+describe("runner request admission — 票据交接", () => {
+  const model = { providerId: "test", modelId: "model-a" };
+
+  it("进入准入前已取消，不抢快路径槽位", async () => {
+    const admission = queueingAdmission({ fastHits: 1 });
+    const signal = AbortSignal.abort(new Error("cancel before admission"));
+    await expect(admitAttempt({ admission, model, signal })).rejects.toBe(signal.reason);
+    expect(admission.tryAcquires).toBe(0);
+  });
+
+  it("acquire 已兑现而 await 尚未恢复时取消，收回已发出的票据", async () => {
+    const admission = fakeAdmission();
+    const controller = new AbortController();
+    const pending = admitAttempt({ admission, model, signal: controller.signal });
+    expect(admission.tickets).toHaveLength(1);
+    controller.abort(new Error("cancel after grant"));
+    await expect(pending).rejects.toBe(controller.signal.reason);
+    expect(admission.log).toEqual(["acquire#1", "release#1"]);
+  });
+
+  it("admitted 通知失败时归还票据并保留原错误", async () => {
+    const admission = fakeAdmission();
+    admission.tryAcquire = () => undefined;
+    const failure = new Error("admitted notification failed");
+    await expect(
+      admitAttempt({ admission, model, onAdmitted: () => Promise.reject(failure) }),
+    ).rejects.toBe(failure);
+    expect(admission.log).toEqual(["acquire#1", "release#1"]);
+  });
+
+  it.each(["model_request_queued", "model_request_admitted"] as const)(
+    "stream：%s 投递阻塞时取消，不等通知、不发请求、迟到通知不重复归还",
+    async (blockedEvent) => {
+      const admission = fakeAdmission();
+      admission.tryAcquire = () => undefined;
+      const runtime = okRuntime();
+      const send = vi.spyOn(runtime, "streamText");
+      const adapter = new AiSdkModelAdapter({ registry: registry(), runtime });
+      const controller = new AbortController();
+      const notified = Promise.withResolvers<void>();
+      const delivery = Promise.withResolvers<void>();
+      const events: ModelNetworkStatusEvent[] = [];
+      const pending = iterateAdapterStream(adapter, {
+        abortSignal: controller.signal,
+        providerId: "test" as never,
+        modelId: "model-a" as never,
+        messages: [{ role: "user", content: "Ping" }],
+        modelRequestAdmission: admission,
+        statusSink: {
+          publish(event) {
+            events.push(event);
+            if (event.type !== blockedEvent) return;
+            notified.resolve();
+            return delivery.promise;
+          },
+        },
+      }).next();
+      await notified.promise;
+      controller.abort();
+      const granted = blockedEvent === "model_request_admitted";
+      const expectedLog = granted ? ["acquire#1", "release#1"] : [];
+      try {
+        await expect(pending).rejects.toMatchObject({
+          code: ModelErrorCode.ModelRequestCancelled,
+          context: { errorPhase: "connect", reason: ModelFailureReason.Cancelled },
+        });
+        expect(admission.log).toEqual(expectedLog);
+      } finally {
+        delivery.resolve();
+      }
+      // 让状态汇的 allSettled 和通知的后续微任务完成后，再查是否重复归还或误发请求。
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(admission.log).toEqual(expectedLog);
+      expect(send).not.toHaveBeenCalled();
+      expect(events.map((event) => event.type)).toEqual([
+        "model_request_queued",
+        ...(granted ? ["model_request_admitted"] : []),
+        "model_request_failed",
+      ]);
+    },
+  );
+});
 
 describe("runner request admission — queued / admitted 状态事件（v3 决策 44）", () => {
   it("generate：快路径未命中 → queued → 拿到票 admitted(queuedMs) → started → completed", async () => {

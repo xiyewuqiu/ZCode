@@ -8,20 +8,19 @@ import {
   type SessionSummary,
 } from "@zcode/session-control/contracts";
 import type { ProjectTask } from "#src/project/contract.js";
-import type {
-  AppControlBinding,
-  AppControlService,
-  AppControlServiceDependencies,
-} from "#src/app-control/contract.js";
+import type { AppControlService, AppControlServiceDependencies } from "#src/app-control/contract.js";
 import { createAppExecutionPorts } from "#src/app-control/execution.js";
 import {
   appScopeContains,
   bindAppDiscoverySources,
   createAppDiscoveryPorts,
 } from "#src/app-control/discovery.js";
-import { zcodeProtocolErrorCodes } from "@zcode/shared";
-import { ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "#src/zcode-agent/zcodeAgent.js";
-import { observeAppOperation, readAppLiveSummary } from "#src/app-control/observation.js";
+import { resolveWorkspaceKey } from "@zcode/shared";
+import {
+  isAppSessionUnavailableError,
+  observeAppOperation,
+  readAppLiveSummary,
+} from "#src/app-control/observation.js";
 export type {
   AppControlBinding,
   AppControlCallerConnection,
@@ -42,8 +41,6 @@ import {
   type BoundAppContext,
 } from "#src/app-control/context.js";
 export { createAppControlReverseRpc } from "#src/app-control/reverseRpc.js";
-const workspaceKey = (value: { workspacePath: string; workspaceIdentity?: string }) =>
-  value.workspaceIdentity?.trim() || value.workspacePath;
 
 /**
  * 把 owner 侧已知的协议错误映射成稳定的 SessionControlError。
@@ -54,14 +51,18 @@ async function readOwnerMessages<T>(read: () => Promise<T>): Promise<T> {
   try {
     return await read();
   } catch (error) {
-    const code = (error as { code?: unknown } | null)?.code;
-    if (
-      code === ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE ||
-      code === zcodeProtocolErrorCodes.sessionUnavailable
-    )
+    if (isAppSessionUnavailableError(error))
       throw new SessionControlError("unavailable", "Session transcript is not available to read");
     throw error;
   }
+}
+
+function taskTarget(task: ProjectTask) {
+  return {
+    workspacePath: task.workspacePath,
+    workspaceIdentity: task.workspaceIdentity,
+    taskId: task.taskId,
+  };
 }
 
 export function createAppControlService(deps: AppControlServiceDependencies): AppControlService {
@@ -81,7 +82,7 @@ export function createAppControlService(deps: AppControlServiceDependencies): Ap
     const task = tasks.find(
       (item) =>
         item.taskId === session.sessionId &&
-        workspaceKey(item) === workspaceKey(session) &&
+        resolveWorkspaceKey(item) === resolveWorkspaceKey(session) &&
         item.workspacePath === session.workspacePath,
     );
     if (!task || task.hostId !== deps.sourceServerId)
@@ -228,12 +229,7 @@ export function createAppControlService(deps: AppControlServiceDependencies): Ap
     execution: createAppExecutionPorts(deps, requireTarget, ref),
     organization: {
       async setSessionArchived(context, input, grant) {
-        const task = await requireTarget(context, input.session, grant);
-        const target = {
-          workspacePath: task.workspacePath,
-          workspaceIdentity: task.workspaceIdentity,
-          taskId: task.taskId,
-        };
+        const target = taskTarget(await requireTarget(context, input.session, grant));
         if (deps.controller)
           await deps.controller.mutateTask({
             address: { ...target, sourceServerId: deps.sourceServerId },
@@ -244,12 +240,7 @@ export function createAppControlService(deps: AppControlServiceDependencies): Ap
         return { requestId: input.requestId, status: "applied" };
       },
       async setSessionPinned(context, input, grant) {
-        const task = await requireTarget(context, input.session, grant);
-        const target = {
-          workspacePath: task.workspacePath,
-          workspaceIdentity: task.workspaceIdentity,
-          taskId: task.taskId,
-        };
+        const target = taskTarget(await requireTarget(context, input.session, grant));
         if (deps.controller)
           await deps.controller.mutateTask({
             address: { ...target, sourceServerId: deps.sourceServerId },
@@ -321,7 +312,7 @@ export function createAppControlService(deps: AppControlServiceDependencies): Ap
       const discovery = await bindAppDiscoverySources(deps, binding);
       return {
         caller: "session",
-        callerId: `${deps.sourceServerId}:${workspaceKey(binding)}:${task.taskId}`,
+        callerId: `${deps.sourceServerId}:${resolveWorkspaceKey(binding)}:${task.taskId}`,
         rootSession,
         allowedScopes: [scope],
         discoveryScopes: discovery.sources.flatMap((source) => source.scopes),

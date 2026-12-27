@@ -2085,6 +2085,18 @@ describe("v4 原生 stop", () => {
     });
   });
 
+  it("无目标的旧 stop 不得从当前前台补令牌或取消外层 controller", async () => {
+    const controller = new AbortController();
+    const stopActiveForegroundExecution = vi.fn();
+    const app = makeApp({ runtime: { getActiveForegroundExecutionId: () => "replacement", stopActiveForegroundExecution } });
+    const record = makeRecord({ app, activeAbortController: controller });
+    await expect(new V4CommandExecutor(makeHost(record)).execute(envelope("stop", {})))
+      .rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(stopActiveForegroundExecution).not.toHaveBeenCalled();
+    expect(controller.signal.aborted).toBe(false);
+    expect(app.readTarget).not.toHaveBeenCalled();
+  });
+
   it("已取消的外层执行不因第二条 Stop 再次暂停目标", async () => {
     const controller = new AbortController();
     controller.abort();

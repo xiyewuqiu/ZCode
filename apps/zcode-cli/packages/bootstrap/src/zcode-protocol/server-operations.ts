@@ -2235,7 +2235,7 @@ export async function readSessionContextUsage(
 
 export async function readMessages(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionMessagesParamsSchema, rawParams);
-  // Bug 根因：forward 只服务会话控制的 ReadSession，但这里一律 requireSession，冷会话（例如用户
+  // 修复原因：forward 只服务会话控制的 ReadSession，但这里一律 requireSession，冷会话（例如用户
   // 只用 #sess 引用、从未打开过）没有活跃 record 就抛 sessionUnavailable，被 Host 压成
   // "App control failed"；同一引用的 summary 视图不需要 runtime，所以能读、正文读不了。
   // 规格 0.9：forward 在 record 缺失时从会话库冷读，与独立 CLI 的读取口径一致；
@@ -2634,7 +2634,7 @@ export async function goalSession(context: ZCodeProtocolAgentServerContext, rawP
         startedTurn: false,
       };
     }
-    // Bug 根因：模型准入曾放在续跑阶段，目标状态已先改成 active，请求却以 modelUnavailable 失败，
+    // 修复原因：模型准入曾放在续跑阶段，目标状态已先改成 active，请求却以 modelUnavailable 失败，
     // 调用方按失败处理而目标已变化、也不再广播。准入必须先于任何目标写入（与 V4 resumeGoal 同序）。
     const continuation = resolveLegacyGoalContinuation(record);
     assertLegacyGoalModelAvailable(record, continuation);
@@ -2971,7 +2971,7 @@ function resolveSessionToolDenylist(
 ): readonly string[] | undefined {
   const tools = new Set(params.toolDenylist ?? []);
   if (workspace.workspaceIdentity && isRemoteWorkspaceIdentity(workspace.workspaceIdentity)) {
-    // Bug 原因：SSH/WSL/Docker/Server 等远程会话仍注入 automationPort，导致 Cron 工具在远端被注册；
+    // 修复原因：SSH/WSL/Docker/Server 等远程会话仍注入 automationPort，导致 Cron 工具在远端被注册；
     // 远程 workspace 没有本地调度器的可靠触发边界，所以必须在 session 初始化时统一禁用，
     // 不能只依赖 UI 或 prompt 文本约束。
     for (const toolName of REMOTE_AUTOMATION_TOOL_NAMES) {
@@ -3003,7 +3003,7 @@ function buildPromptTurnToolDisallowlist(
 }
 
 function resolvePromptTurnAutomationId(params: { automationId?: string }): string | undefined {
-  // Bug 原因：inputId 可由 session/send 调用方指定，不能把追踪字段提升为授权身份。
+  // 修复原因：inputId 可由 session/send 调用方指定，不能把追踪字段提升为授权身份。
   return params.automationId?.trim() || undefined;
 }
 
@@ -4105,7 +4105,7 @@ async function createRecord(
       ? { offPeakPort: createProtocolOffPeakPort(context, () => ownSessionRecord) }
       : {}),
     resolveInitialBashShellSelection: startupPreferences.resolveInitialBashShellSelection,
-    // 修复：这里曾按 workspace 身份排除远程，远端 Host 有快照也接不上，推送的子智能体要新建 task 才能用。
+    // 修复原因：这里曾按 workspace 身份排除远程，远端 Host 有快照也接不上，推送的子智能体要新建 task 才能用。
     // 是否接入只看持有本 stdio 的 Host 声明的能力。
     ...(startupPreferences.subagentRuntimeConfigEnabled
       ? {

@@ -56,8 +56,11 @@ consumers see stream order.
 
 ### Tool part identity across execution failure
 
-End-of-stream fallback and synthetic recovery retain the existing behavior of
-allocating a new part ID. The call ID and `blockIndex` (`declarationIndex` on older
+修复原因（2026-12-27）：[工具链约定](../tool/00-tool-change-chain.md#client-side-tool)中的新建 part 只适用于尚未交付结果的回退或合成回执；`onBatchResults` 已交付真实结果后，批次事件写入失败不等于工具执行失败。
+
+A delivered result keeps its original part ID. Only an end-of-stream fallback
+or synthetic recovery **without a delivered result** allocates a new part ID.
+The call ID and `blockIndex` (`declarationIndex` on older
 parts) still identify the same model declaration. File-state hydration replays snapshots within one
 assistant in live write order (`snapshotIndex` in the snapshot metadata, assigned
 by the executor when the tool records the snapshot), so a fallback Read that
@@ -119,20 +122,24 @@ results as recovery anchors.
 
 ## Tool Result Settlement
 
-Once execution has returned a batch of real results (including errors and
-cancellations), runtime records all results in declaration order in canonical
-history and turn request history through one synchronous commit, before any
-asynchronous settlement work. This is an in-memory integrity boundary, not a
-durable commit or permission to retry tools.
+修复原因（2026-12-27）：单项持久化锚点不证明整批已闭合。[批量回填规则](../compact/README.md)要求保留其他调用的真实回执，不能用同 ID 异名结果或重复投递补齐缺口。
+
+For each declaration, accept only the first result matching its ID and resolved
+tool name. Commit those results in declaration order to canonical history and
+turn request history synchronously, before asynchronous settlement. Persist
+matched siblings even when a result is missing. An incomplete batch ends the
+turn without another provider request. This in-memory commit does not make
+results durable or authorize a retry.
 
 ```mermaid
 flowchart TD
-    A[Batch execution results] --> B[Synchronously close both model histories]
+    A[Batch execution results] --> B[Commit matched pairs to both model histories]
     B --> C[Usage, media, ToolPart and checkpoint persistence]
-    C -->|Success| D[Existing durable anchor and ledger publication]
+    C -->|Per-result success| D[Durable anchor and ledger publication]
     C -->|Failure| E[End turn with original error]
+    D -->|Missing sibling after settlement| H[End turn without retry]
     E --> F[User continues after storage recovers]
-    F --> G[Existing runtime retains paired calls and results]
+    F --> G[Existing runtime retains the matched pairs]
 ```
 
 - Completed media persistence does not inherit the cancelled turn signal; Stop
@@ -272,6 +279,32 @@ Model stream handling:
 Scheduling rules:
 
 - Concurrency-safe and read-only tools may run in parallel with each other.
+- A closed local call declared destructive, non-concurrent or terminal fences
+  subsequent early execution for this attempt. Leave the fence and its suffix
+  to the regular scheduler. A concurrent-safe deferred tool on another resource
+  is not a fence. This applies to the resolved target, not its wrapper.
+- A single-call executor result handed to `onBatchResults` belongs to that call
+  even while `ToolBatchComplete` is being saved. A late or failed batch-event
+  write must not trigger a second handler invocation or replace a real result
+  with an interrupted placeholder. Keep the original part ID. Observe the write
+  failure and continue tracking outstanding work until it actually returns.
+- The coordinator orders collected batch events in the turn result and local
+  call/result pairs by complete `blockIndex` (otherwise admission order). Live
+  executor progress and the event store keep their actual publication order.
+
+```text
+closed local call -> coordinator (one handle per ID) -> existing schedule + lease
+  -> onBatchResults (capture real result) -> batch event write -> ordered drain
+  -> Stop during stream: abort, bounded drain, real or interrupted per closed ID
+  -> existing tool result settlement -> terminal parts + paired history; no retry
+```
+
+A user Stop with accepted local tools closes those pairs before the caller saves
+its cancelled text/provider snapshot. This does not merge the snapshot into the
+local tool block. Only unaccepted, uncommitted fragments may be abandoned on
+provider failure. Execution completion alone does not create a recovery anchor.
+Regressions use a blocked first read, a fast sibling, a non-concurrent fence,
+and Stop during a delayed batch write with a queued sibling.
 - Non-concurrent, destructive, or broad side-effect tools run exclusively.
 - Permission prompts remain serialized by the permission broker even if multiple
   tool calls arrive quickly.
@@ -328,17 +361,29 @@ started:
 - Mark ledger state as `tool_abandoned`.
 - Retry from the previous recovery anchor if the failure is retryable.
 
-### Provider Failure After Tool Start
+### Provider Failure With Accepted Calls
 
-If a tool is running when the stream fails:
+修复原因（2026-12-27）：[工具链约定](../tool/00-tool-change-chain.md#client-side-tool)要求保留已交付的真实回执。接纳工具只决定必须结算哪些调用，不能把不可重试的模型错误变成可重试错误。
+
+```text
+provider failure → coordinator freezes accepted calls and drains in-flight work
+  → settle each accepted call once → paired history and terminal ToolParts
+  → same-model recovery only if retryable, within budget and not cancelled
+  → otherwise end stream recovery; no resend or re-execution of settled calls
+```
+
+When no execution-selection fallback applies, a non-retryable failure or an
+exhausted retry budget ends the attempt with the original provider error after
+successful settlement. Do not emit retry events or mark settled calls abandoned.
+A subsequent user turn or cold resume must retain each delivered result once.
+A Start Plan busy code after tool acceptance is not a pre-output admission
+failure. Do not discard that step or advance its turn state a second time.
 
 Freeze the stream, stop scheduling new tools, and ask running tools to settle
-through their abort signals. If a tool safely cancels before side effects, commit
-a cancellation result or abandon it depending on provider visibility. If it
-completes, commit the real result and use it as the latest anchor. If state is
-unknown or side effects may have occurred without a result, commit a synthetic
-failed tool result that warns side effects may be unknown, then retry from that
-`tool_error` anchor.
+through their abort signals. Preserve delivered results and their original part
+IDs. For an accepted call without a result, record `not_executed` if it was
+never scheduled, or `unknown_execution_state` if effects cannot be ruled out.
+Neither an interrupted result nor a committed anchor authorizes a retry.
 
 This is the main safety boundary. Conversation rollback cannot undo filesystem,
 process, network, MCP, or external service side effects.
@@ -364,7 +409,8 @@ If one or more tool results were committed before the stream failed:
 
 - Keep committed tool calls and results.
 - Discard later partial assistant tail.
-- Start a new SSE request from the latest committed tool result anchor.
+- Start a new SSE request from the latest committed anchor only for a retryable
+  failure with budget remaining, after the whole batch settles and absent Stop.
 - Never execute those committed tools again.
 
 Example:
@@ -470,7 +516,8 @@ detection.
 
 First implementation should not require every tool to support rollback. Instead:
 
-- Read-only/no-side-effect tools can be abandoned or retried more freely.
+- Read-only calls may start early, but acceptance still requires settlement.
+  A delivered result is never a reason to run the handler again.
 - Workspace mutation tools can use existing checkpoint artifacts when available.
 - Unresolved side-effect tools default to synthetic failed tool results that
   warn side effects may be unknown; user cancellation still stays terminal.
@@ -508,11 +555,11 @@ First implementation should not require every tool to support rollback. Instead:
 
 ### Phase 4: Stream Failure Recovery
 
-- On retryable provider failure, freeze stream and settle ledger.
-- Select the latest committed recovery anchor.
-- Discard uncommitted assistant tail.
-- Start a new SSE request from rebuilt active history.
+- On provider failure, freeze the stream and settle all accepted calls.
 - Commit synthetic failed results for unresolved provider-visible tool calls.
+- Discard uncommitted assistant tail.
+- Only if retryable, within budget and not cancelled, select the latest
+  committed recovery anchor and start a new SSE request from rebuilt history.
 - First implementation may handle partial-text-only failures before full
   streaming tool recovery coverage: if a retryable provider failure happens
   after visible text and before any accepted tool call, discard that text,
@@ -542,6 +589,10 @@ First implementation should not require every tool to support rollback. Instead:
 - TUI/ZCode app-server/Debug: interleaved model/tool progress, recovery events that clear or
   mark partial text, stable ZCode app-server statuses, and trace visibility for attempt,
   tool lifecycle, anchor selection, and retry.
+- Regression: fail the stream after `onBatchResults` but before `ToolBatchComplete`
+  with a non-retryable error, then repeat with exhausted retry budget. With no
+  model fallback, expect one request, one handler call, the original error, no
+  retry event and one real result in both live history and cold resume.
 - Regression: no duplicate tool execution, orphan tool result, missing tool
   result after cancellation, or provider-visible invalid message ordering.
 

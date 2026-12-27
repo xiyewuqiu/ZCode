@@ -503,10 +503,12 @@ export function applyJournalEntry(
   return applyJournalOps(state, entry.ops);
 }
 
+const MIN_BATCH_SIZE = 2;
+
 function validBatch(batch: unknown): batch is SessionJournalBatch {
   return isRecord(batch) && typeof batch.id === "string" && batch.id.length > 0 &&
     typeof batch.index === "number" && Number.isSafeInteger(batch.index) && batch.index >= 0 &&
-    typeof batch.size === "number" && Number.isSafeInteger(batch.size) && batch.size >= 2 && batch.index < batch.size;
+    typeof batch.size === "number" && Number.isSafeInteger(batch.size) && batch.size >= MIN_BATCH_SIZE && batch.index < batch.size;
 }
 
 export function createJournalRecord(input: Omit<SessionJournalRecord, "version">): SessionJournalEntry {
@@ -573,9 +575,13 @@ export function isInterruptedRecord(tail: Buffer, sessionId: string, seq: number
       if (offset >= tail.length) {
         // stream 只容忍末尾未写完的 UTF-8 码点；中间坏字节、控制字符和非法转义不能被吞掉。
         const part = new TextDecoder("utf-8", { fatal: true }).decode(tail.subarray(start), { stream: true });
-        const escape = /\\u[\da-f]{0,3}$/.exec(part);
-        const suffix = offset > tail.length ? 'n"' : escape ? '0'.repeat(6 - escape[0].length) + '"' : '"';
-        JSON.parse(part + suffix);
+        // JSON.parse 也接受写入器不会生成的转义。补齐末尾再回编码；\\ud 只能补成孤立代理项。
+        const escape = /\\u[\da-f]{0,3}$/.exec(part)?.[0];
+        let suffix = offset > tail.length ? 'n"' : '"';
+        if (escape && Buffer.byteLength(part) === tail.length - start) {
+          suffix = (escape === "\\ud" ? "800" : "0".repeat(6 - escape.length)) + '"';
+        }
+        if (JSON.stringify(JSON.parse(part + suffix)) !== part + suffix) throw invalid;
         throw incomplete;
       }
       offset++;
@@ -609,19 +615,39 @@ export function isInterruptedRecord(tail: Buffer, sessionId: string, seq: number
     if (typeof value !== "number") throw invalid;
     return value;
   }
+  // 不能等下一个字段或右括号才校验：take 在 EOF 会直接判为中断，scalar 还允许行列中的 null。
+  function identifier(): void {
+    if (offset === tail.length) throw incomplete;
+    if (tail[offset] !== 0x22 || scalar() === "") throw invalid;
+  }
+  function batchInteger(min: number, max = Number.MAX_SAFE_INTEGER): number {
+    if (offset === tail.length) throw incomplete;
+    const start = offset;
+    while (offset < tail.length && tail[offset]! >= 0x30 && tail[offset]! <= 0x39) offset++;
+    const raw = tail.toString("utf8", start, offset);
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || String(value) !== raw || value > max) throw invalid;
+    if (value >= min) return value;
+    // 仅 EOF 处的非零数字还能延长。逐位检查所有补全区间，不能把 size:1 和 size:1} 混为一谈。
+    if (offset === tail.length && value > 0) {
+      for (let length = raw.length + 1; length <= String(max).length; length++) {
+        if (Number(raw.padEnd(length, "0")) <= max && Number(raw.padEnd(length, "9")) >= min) throw incomplete;
+      }
+    }
+    throw invalid;
+  }
   try {
     const header = JSON.stringify({ version: SESSION_JOURNAL_FORMAT_VERSION, sessionId, seq });
     take(`${header.slice(0, -1)},"time":`);
     numberValue();
     if (tail.subarray(offset, offset + 3).toString() === ',"b') {
       take(',"batch":{"id":');
-      const id = scalar();
+      identifier();
       take(',"index":');
-      const index = numberValue();
+      const index = batchInteger(0, Number.MAX_SAFE_INTEGER - 1);
       take(',"size":');
-      const size = numberValue();
+      batchInteger(Math.max(MIN_BATCH_SIZE, index + 1));
       take("}");
-      if (!validBatch({ id, index, size })) return false;
     }
     take(',"ops":[');
     do {
@@ -641,8 +667,7 @@ export function isInterruptedRecord(tail: Buffer, sessionId: string, seq: number
       } else if (keys) {
         for (const key of keys) {
           take(`,"${key}":`);
-          const id = scalar();
-          if (typeof id !== "string" || !id) return false;
+          identifier();
         }
       } else if (kind === "session.touch") {
         take(',"timeUpdated":');

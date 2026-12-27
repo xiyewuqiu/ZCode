@@ -1,41 +1,17 @@
 import type { AiSdkModelAdapter } from "@zcode/adapters/model";
 import type { Model } from "@zcode/contracts";
 import type { AgentRuntimeDeps } from "@zcode/core";
-import {
-  type ModelSelection,
-  type ModelSelectionValidation,
-  type Provider,
-  type ProviderConfig,
-  type ProviderModel,
-  type ProviderRegistryView,
-} from "@zcode/provider";
+import type {
+  ProviderRegistryModelSource,
+  ResolvedRegistrySelection,
+} from "./provider-registry/index.js";
 import {
   createRegistrySelectionProtocolError,
   resolveRegistryExecutionSelection,
-  type ResolvedRegistrySelection,
 } from "./provider-registry-selection.js";
 
+export type { ProviderRegistryModelSource };
 export type RuntimeModelFactory = NonNullable<AgentRuntimeDeps["modelFactory"]>;
-
-export interface ProviderRegistryModelSource {
-  getView(): ProviderRegistryView;
-  getProvider(providerId: string): Provider | undefined;
-  /**
-   * 读取供应商的**生效连接配置**，不要求它当前有可执行模型。
-   *
-   * 为什么必须单独一个访问器：Registry 只发布可执行供应商，而「拉取模型」需要的是
-   * 连接事实（Base URL / 凭据 / 出口策略）。成员为空的供应商不进入 Registry，
-   * 若发现入口用 `getProvider()` 判断存在性就会形成死锁——
-   * 无成员 → 不可执行 → 查不到 → 报「供应商不存在」→ 永远加不进成员。
-   *
-   * 该访问器只回答连接事实，不参与模型选择、执行门禁或成员判断。
-   * 返回 undefined 表示该 providerId 在配置中确实不存在。
-   */
-  getProviderConfig?(providerId: string): ProviderConfig | undefined;
-  getModel(providerId: string, modelId: string): ProviderModel | undefined;
-  validateSelection(selection: ModelSelection): ModelSelectionValidation;
-  onDidChange(listener: () => void): () => void;
-}
 
 type ApiProviderModelAdapter = Pick<AiSdkModelAdapter, "createModel">;
 
@@ -77,15 +53,15 @@ export class ApiProviderModelRuntime {
     { provider, model: registryModel, selection }: ResolvedRegistrySelection,
     requestDependencies: Parameters<RuntimeModelFactory>[0]["requestDependencies"],
   ): Model {
-    const config = registryModel.config;
+    const modelConfig = registryModel.config;
     // 输出预算属于单次请求，由 Agent 执行链显式决定，不能在 ModelFactory 中静默绑定。
     // Selection 已在上面的 Registry 边界完成校验，Factory 不再承担任何缺省修复。
-    const normalReasoningLevel = selection.options!.reasoningLevel!;
+    const reasoningLevel = selection.options!.reasoningLevel!;
     return this.#modelAdapter.createModel({
       providerId: provider.providerId,
       modelId: registryModel.modelId,
       providerConfig: provider.config,
-      modelConfig: config,
+      modelConfig,
       // Off-Peak 与 Highspeed 都靠执行作用域的动态 requestAuth（JWT / 计划 Key / 卡 ID header）
       // 发送，必须把承载它的 source 透传给 adapter。此门禁与 runner.ts 的 requestAuthRequired
       // 门禁一一对应：漏掉 highspeed 会在这里丢掉 source，导致 runner 端 requestAuth 缺失、
@@ -101,9 +77,7 @@ export class ApiProviderModelRuntime {
             },
           }
         : {}),
-      options: {
-        reasoningLevel: normalReasoningLevel,
-      },
+      options: { reasoningLevel },
     });
   }
 }

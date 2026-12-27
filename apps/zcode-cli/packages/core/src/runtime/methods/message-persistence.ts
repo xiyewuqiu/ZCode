@@ -22,11 +22,8 @@ import type {
   TurnInputIntentMetadata,
   TurnExecutionKind,
 } from "../deps.js";
-import {
-  emptyTokenUsageInfo,
-  isHiddenReminderMessage,
-  toTokenUsageInfo,
-} from "../helpers/index.js";
+import { isHiddenReminderMessage } from "../helpers/conversation.js";
+import { emptyTokenUsageInfo, toTokenUsageInfo } from "../helpers/tool-result.js";
 import type { ResolvedTurnAttachment } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import {

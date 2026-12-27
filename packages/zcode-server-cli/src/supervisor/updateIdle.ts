@@ -1,14 +1,15 @@
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { CORE_STOP_GRACE_TIMEOUT_MS } from "../contracts.js";
-import { updateIdleResult } from "../server-core/updateIdle.js";
+import { updateIdleResult } from "../server-core/index.js";
 
 interface UpdateStopOptions {
   core: ChildProcess | undefined;
   generation: number;
   force: boolean;
   canStop: () => boolean;
-  stop: (requestId?: string) => Promise<void | boolean>;
+  // 启动停止操作不等于原 child 已退出；调用方必须明确交回终态结论。
+  stop: (requestId?: string) => Promise<boolean>;
   timeoutMs?: number;
 }
 
@@ -19,14 +20,19 @@ function requestIdle(
   timeoutMs: number,
 ): Promise<boolean> {
   return new Promise((resolve) => {
+    const deadline = performance.now() + timeoutMs;
+    let settled = false;
     const finish = (idle: boolean) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(timer);
       child.off("message", onMessage);
       child.off("disconnect", rejectProof);
       child.off("error", rejectProof);
       child.off("exit", rejectProof);
       child.off("close", rejectProof);
-      resolve(idle);
+      // 事件循环被占用时 IPC 可能赶在已经到期的定时器之前到达。
+      resolve(idle && performance.now() < deadline);
     };
     const rejectProof = () => finish(false);
     const onMessage = (raw: unknown) => {
@@ -55,16 +61,16 @@ function requestIdle(
 export async function stopForUpdate(options: UpdateStopOptions): Promise<boolean> {
   const { core, generation, canStop, stop } = options;
   // force 只豁免忙闲证明，不能授权停止读 release 期间换代的新 child。
-  if (!canStop()) return false;
-  if (options.force) return (await stop()) !== false;
-  if (!core?.connected) return false;
+  if (!core || !canStop()) return false;
+  if (options.force) return (await stop()) === true;
+  if (!core.connected) return false;
   const requestId = randomUUID();
   let stopped = false;
   try {
     const idle = await requestIdle(core, generation, requestId, options.timeoutMs ?? CORE_STOP_GRACE_TIMEOUT_MS);
     if (!idle || !core.connected || !canStop()) return false;
     // 最终复核和 stopCore 同步切入 stopping 之间不能有 await。
-    stopped = (await stop(requestId)) !== false;
+    stopped = (await stop(requestId)) === true;
     return stopped;
   } finally {
     // 包括 stop 自身异常；撤销只能发给被询问的 child，不能经 Supervisor 当前指针转发。

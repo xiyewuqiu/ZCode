@@ -61,7 +61,11 @@ export type {
   AiSdkStreamTextOptions,
   AiSdkStreamTextResult,
 } from "./runner-runtime.js";
-export { normalizeUsage, toModelStreamEvent } from "./runner-normalization.js";
+export {
+  normalizeFinishUsage,
+  normalizeUsage,
+  toModelStreamEvent,
+} from "./runner-normalization.js";
 
 export interface AiSdkModelAdapterOptions {
   /** 注入请求观测或测试传输，仍经过现有代理、协议及参数映射链。 */

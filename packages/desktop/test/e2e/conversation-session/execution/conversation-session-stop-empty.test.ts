@@ -3,12 +3,14 @@ import {
   waitForUpstreamNetworkCapture,
   waitForUpstreamNetworkRequestStarted,
 } from "#e2e/helpers/upstream-capture";
+import { countUpstreamRequestsContaining } from "#e2e/helpers/conversation-session-network";
 import { ensureToolCrossProductFullAccessMode } from "#e2e/helpers/conversation-session-tool-cross-product";
 import {
   E2E_REPLY_TOKEN,
   clickV4Stop,
   prepareV4ConversationE2E,
   sendV4Prompt,
+  waitForV4AssistantMessageContaining,
   waitForV4ConversationState,
   waitForV4ComposerText,
 } from "#e2e/helpers/v4-conversation";
@@ -47,12 +49,18 @@ describe("会话区 Stop Empty Queue E2E", () => {
     const nextPrompt = `E2E_STOP_EMPTY_NEXT_${runId}: Reply with exactly "${E2E_REPLY_TOKEN}" and no other text.`;
     await sendV4Prompt(nextPrompt);
     await waitForV4ComposerText("", "空队列 stop 后下一轮发送没有清空输入框");
-    await waitForUpstreamNetworkCapture(`E2E_STOP_EMPTY_NEXT_${runId}`);
+    // 回归依据：旧目标 Stop 的迟到回执不能影响新一轮；只有 2xx、唯一 request 和助手完成同时成立，
+    // 才能证明下一轮没有被旧停止误杀或重复准入。
+    const nextRecord = await waitForUpstreamNetworkCapture(`E2E_STOP_EMPTY_NEXT_${runId}`);
+    expect(nextRecord.statusCode).toBeGreaterThanOrEqual(200);
+    expect(nextRecord.statusCode).toBeLessThan(300);
+    await waitForV4AssistantMessageContaining(E2E_REPLY_TOKEN);
     await waitForV4ConversationState(
       (snapshot) => snapshot.state === "idle" && snapshot.queueCount === 0,
       "空队列 stop 后下一轮没有完成并保持 queue=0",
       90000,
     );
+    expect(await countUpstreamRequestsContaining(`E2E_STOP_EMPTY_NEXT_${runId}`)).toBe(1);
   });
 
   it("tool call 运行中 stop 后 queue=0，之后普通文本应立即开始下一轮", async function () {
@@ -83,11 +91,16 @@ describe("会话区 Stop Empty Queue E2E", () => {
     const nextPrompt = `E2E_STOP_EMPTY_TOOLCALL_NEXT_${runId}: Reply with exactly "${E2E_REPLY_TOKEN}" and no other text.`;
     await sendV4Prompt(nextPrompt);
     await waitForV4ComposerText("", "toolcall stop 后下一轮发送没有清空输入框");
-    await waitForUpstreamNetworkCapture(`E2E_STOP_EMPTY_TOOLCALL_NEXT_${runId}`);
+    // 工具 turn 也必须经过同一条旧目标停止屏障；回执不能让下一轮重复或提前终止。
+    const nextRecord = await waitForUpstreamNetworkCapture(`E2E_STOP_EMPTY_TOOLCALL_NEXT_${runId}`);
+    expect(nextRecord.statusCode).toBeGreaterThanOrEqual(200);
+    expect(nextRecord.statusCode).toBeLessThan(300);
+    await waitForV4AssistantMessageContaining(E2E_REPLY_TOKEN);
     await waitForV4ConversationState(
       (snapshot) => snapshot.state === "idle" && snapshot.queueCount === 0,
       "toolcall stop 后下一轮没有完成并保持 queue=0",
       90000,
     );
+    expect(await countUpstreamRequestsContaining(`E2E_STOP_EMPTY_TOOLCALL_NEXT_${runId}`)).toBe(1);
   });
 });

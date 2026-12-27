@@ -19,7 +19,8 @@ type AgentActivitySource = Pick<
 
 interface WorkspaceActivity {
   target: ZCodeAgentWorkspaceTarget;
-  activeSessionIds: Set<string>;
+  activeTurns: Map<string, string | undefined>;
+  generation: number;
   runtimeIdentity: string;
   telemetry: IDisposable;
 }
@@ -38,7 +39,7 @@ export function createTaskActivityTracker(
 
   const publishCount = (): void => {
     const next = [...workspaces.values()].reduce(
-      (total, workspace) => total + workspace.activeSessionIds.size,
+      (total, workspace) => total + workspace.activeTurns.size,
       0,
     );
     if (next === runningTaskCount) return;
@@ -49,18 +50,20 @@ export function createTaskActivityTracker(
   const removeWorkspace = (key: string, runtimeIdentity?: string): void => {
     const current = workspaces.get(key);
     if (!current || (runtimeIdentity && current.runtimeIdentity !== runtimeIdentity)) return;
-    current.telemetry.dispose();
     workspaces.delete(key);
+    current.telemetry.dispose();
     publishCount();
   };
 
-  const acceptFact = (key: string, fact: ConversationTelemetryInput): void => {
-    const workspace = workspaces.get(key);
-    if (!workspace) return;
+  const acceptFact = (key: string, turns: WorkspaceActivity["activeTurns"], fact: ConversationTelemetryInput): void => {
+    // 取消订阅前已派发的回调仍能到达。同路径新 Worker 或同会话新 turn 的活动不能被旧终态抹掉。
+    if (disposed || workspaces.get(key)?.activeTurns !== turns) return;
     if (fact.kind === "turn.started") {
-      workspace.activeSessionIds.add(fact.sessionId);
+      turns.set(fact.sessionId, fact.turnId);
     } else if (fact.kind === "turn.terminal") {
-      workspace.activeSessionIds.delete(fact.sessionId);
+      const current = turns.get(fact.sessionId);
+      if (current && fact.turnId && current !== fact.turnId) return;
+      turns.delete(fact.sessionId);
     } else {
       return;
     }
@@ -74,14 +77,17 @@ export function createTaskActivityTracker(
       removeWorkspace(key, event.runtimeIdentity.identity);
       return;
     }
+    const current = workspaces.get(key);
+    if (current && current.generation >= event.runtimeIdentity.generation) return;
     removeWorkspace(key);
-    const activeSessionIds = new Set<string>();
+    const activeTurns = new Map<string, string | undefined>();
     const telemetry = source?.onDynamicConversationTelemetryFact(event)((fact) =>
-      acceptFact(key, fact),
+      acceptFact(key, activeTurns, fact),
     );
     if (!telemetry) return;
     workspaces.set(key, {
-      activeSessionIds,
+      activeTurns,
+      generation: event.runtimeIdentity.generation,
       target: {
         workspacePath: event.workspacePath,
         ...(event.workspaceIdentity ? { workspaceIdentity: event.workspaceIdentity } : {}),
@@ -96,7 +102,7 @@ export function createTaskActivityTracker(
     onDidChangeRunningTaskCount: changed.event,
     readRunningTasks: () =>
       [...workspaces.values()].flatMap((workspace) =>
-        [...workspace.activeSessionIds].map((sessionId) => ({ ...workspace.target, sessionId })),
+        [...workspace.activeTurns.keys()].map((sessionId) => ({ ...workspace.target, sessionId })),
       ),
     dispose: () => {
       if (disposed) return;

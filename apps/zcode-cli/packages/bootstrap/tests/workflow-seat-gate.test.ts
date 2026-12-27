@@ -83,6 +83,38 @@ function seatWorkers(gate: WorkflowRunSeatGate, count: number) {
 }
 
 describe("workflow seat gate", () => {
+  it.each(["settle", "abort", "replace", "cut"])("放行后再发生 %s 不能借旧座位请求治理器", async (action) => {
+    const gate = createWorkflowRunSeatGate({ limit: 2 });
+    const workers = seatWorkers(gate, 2);
+    const first = workers[0]!;
+    const controller = new AbortController();
+    gate.setLimit(1);
+    const pending = first.admission.acquire({ model: MODEL, signal: controller.signal });
+    expect(first.admission.tryAcquire?.({ model: MODEL })).toBeUndefined();
+    await expect(first.admission.acquire({ model: MODEL })).rejects.toThrow(/already waiting/);
+    expect(gate.stats()).toEqual({ limit: 1, working: 1, parked: 1 });
+    gate.setLimit(2);
+    if (action === "abort") controller.abort(new Error("cancelled"));
+    if (action === "settle") gate.askSettled(first.instance);
+    if (action === "replace") {
+      gate.askStarted(first.key, instanceOf(3));
+      gate.askSettled(first.instance);
+      expect(gate.stats().working).toBe(2);
+    }
+    if (action === "cut") {
+      gate.setLimit(1);
+      await flush();
+      expect(first.governor.acquireCalls).toBe(0);
+      expect(gate.stats().parked).toBe(1);
+      gate.askSettled(workers[1]!.instance);
+      await pending;
+      expect(first.governor.acquireCalls).toBe(1);
+    } else {
+      await expect(pending).rejects.toThrow(/cancelled|concurrency seat/);
+      expect(first.governor.acquireCalls).toBe(0);
+    }
+    expect(first.governor.tryAcquireCalls).toBe(0);
+  });
   it("从未被压低过的 run 是纯直通：tryAcquire 逐次命中，治理器照常收到每一次调用", async () => {
     const gate = createWorkflowRunSeatGate({ limit: 4 });
     const workers = seatWorkers(gate, 4);

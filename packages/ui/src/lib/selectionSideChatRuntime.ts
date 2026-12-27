@@ -1,6 +1,12 @@
 import type { ConversationSelectionReference } from "@/lib/conversationSelectionReference.js";
 
-const pendingCreations = new Map<string, Promise<string>>();
+// 创建 child 与接纳首条输入是两次独立裁决；合并点击也必须拿到同一份接纳证据。
+interface SelectionSideChatCreation {
+  sessionId: string;
+  inputAccepted: boolean;
+}
+
+const pendingCreations = new Map<string, Promise<SelectionSideChatCreation>>();
 const blockedChildSessionIds = new Set<string>();
 const listeners = new Set<() => void>();
 type SelectionSideChatOpener = (reference?: ConversationSelectionReference) => Promise<void>;
@@ -21,8 +27,8 @@ export function buildSelectionSideChatKey(workspaceKey: string, parentSessionId:
  */
 export async function createSelectionSideChat(
   key: string,
-  create: () => Promise<string>,
-): Promise<string> {
+  create: () => Promise<SelectionSideChatCreation>,
+): Promise<SelectionSideChatCreation> {
   const current = pendingCreations.get(key);
   if (current) return current;
   const pending = create().finally(() => {

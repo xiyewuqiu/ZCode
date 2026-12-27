@@ -30,6 +30,7 @@ const RELEVANT_EVENTS = new Set<string>([
   SessionEventType.ToolCallResult,
 ]);
 
+/** 单次输入的当前投影。needs_attention 可结束一次等待，但不表示执行已结束。 */
 export interface ObservedInput {
   snapshot: OperationSnapshot<CliSessionRef>;
   turnId?: string;
@@ -190,7 +191,7 @@ export class CliOperationObservations {
     const onAbort = () => {
       void close();
     };
-    // 同一同步片先订阅再取水位；中间没有 await，因此不会丢终态。
+    // 先读 initial，再同步登记监听；两者之间不能插入 await，否则会漏掉期间到达的终态。
     input?.listeners.add(listener);
     signal.addEventListener("abort", onAbort, { once: true });
     if (signal.aborted) void close();

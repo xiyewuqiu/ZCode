@@ -6,9 +6,14 @@ import { ExternalApiRequestError } from "./errors.js";
 import type { ExternalApiConnection } from "./types.js";
 
 export function assertSessionTarget(workspace: ExternalApiWorkspaceTarget, info: ZCodeSessionInfo, sessionId?: string): void {
-  // worktree cwd 可不同；不能用路径替代项目键，也不能接受另一个远端连接的事实。
-  if (info.workspace.workspaceKey !== (workspace.workspaceIdentity?.trim() || workspace.workspacePath) ||
-      (info.workspace.remoteSessionId !== undefined && info.workspace.remoteSessionId !== workspace.remoteSessionId) ||
+  // 修复原因（2026-12-27）：工作树 cwd 可不同，但显式返回的项目身份不能指向另一个项目。
+  const key = workspace.workspaceIdentity?.trim() || workspace.workspacePath;
+  const identityMismatch = workspace.workspaceIdentity !== undefined &&
+    (info.workspace.workspaceIdentity === undefined ||
+      info.workspace.workspaceIdentity.trim() !== workspace.workspaceIdentity.trim());
+  if (info.workspace.workspaceKey !== key ||
+      identityMismatch ||
+      info.workspace.remoteSessionId !== workspace.remoteSessionId ||
       (sessionId !== undefined && info.sessionId !== sessionId)) {
     throw new ExternalApiRequestError("invalid_response", "Session target mismatch");
   }
@@ -83,9 +88,14 @@ export async function openExternalApiScope(
     }), signal);
     if (target) {
       signal?.throwIfAborted();
-      const { sessionId, ...workspace } = target;
-      // 只按 ID 查询既有 owner 的归属，不让冷订阅或命令把未知 ID 当成本项目会话。
-      const rows = await waitForExternalResult(scope.service.listSessions({ ...workspace, sessionIds: [sessionId] }), signal);
+      const { sessionId, runtimePolicy: _runtimePolicy, ...workspace } = target;
+      // 修复原因（2026-12-27）：写 scope 过去只在 stop 显式带 existing-only，普通命令会让未知 session
+      // 触发 runtime 冷启动，绕过“既有目标先核对”的准入边界。所有显式目标统一只查现存会话。
+      const rows = await waitForExternalResult(scope.service.listSessions({
+        ...workspace,
+        runtimePolicy: "existing-only",
+        sessionIds: [sessionId],
+      }), signal);
       if (rows.length !== 1 || !rows[0]) throw ExternalApiRequestError.workspaceForbidden(workspace.workspacePath);
       assertSessionTarget(workspace, rows[0], sessionId);
     }
@@ -152,9 +162,9 @@ export function createExternalApiConnectionRegistry(
       const at = now();
       purgeExpired(at);
       remove(connection.connectionId);
-      // SSE 不一定有下一次 get；绝对 TTL 必须主动打断打开中及已建立的订阅。
+      // SSE 不一定有下一次 get；绝对 TTL 必须主动打断打开中及已建立的订阅，并立即摘掉过期表项。
       const lifetime = new AbortController();
-      const timer = setTimeout(() => lifetime.abort(), ttlMs);
+      const timer = setTimeout(() => remove(connection.connectionId), ttlMs);
       timer.unref?.();
       const registered = bindExternalApiConnectionLifetime(connection, lifetime.signal);
       entries.set(connection.connectionId, { connection: registered, lifetime, timer, expiresAt: at + ttlMs });

@@ -6,6 +6,7 @@
  * v4 composer 不做本地持久化。这里仅保留删除 task 时清理历史版本残留草稿键的
  * janitor 逻辑，避免旧安装升级后 localStorage 里的已删任务草稿永久残留。
  */
+import { getRawErrorMessage } from "@/lib/errorMessage.js";
 import { logger } from "@/logger.js";
 
 interface StorageLike {
@@ -48,7 +49,7 @@ function readPersistedDraftFile(
     rawValue = storage?.getItem(key) ?? null;
   } catch (error) {
     logger.warn("[chatComposerDraftStorage] 读取 composer 草稿持久化失败", {
-      error: error instanceof Error ? error.message : String(error),
+      error: getRawErrorMessage(error),
       key,
     });
   }
@@ -87,7 +88,7 @@ export function clearPersistedComposerDraft(
     }
   } catch (error) {
     logger.warn("[chatComposerDraftStorage] 清理 composer 草稿持久化失败", {
-      error: error instanceof Error ? error.message : String(error),
+      error: getRawErrorMessage(error),
       key,
     });
   }

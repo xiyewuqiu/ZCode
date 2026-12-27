@@ -1,6 +1,9 @@
 /* eslint-disable max-lines -- workspace 的 task、自动化与插件市场共享浏览器式历史，集中处理才能保证前进/后退目标一致。 */
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { ensureTaskNavigationWorkspace } from "@/app-shell/taskNavigationWorkspace.js";
+import { toast } from "@/components/ui/toast.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { getRawErrorMessage } from "@/lib/errorMessage.js";
 import {
   canGoBack as navCanGoBack,
   canGoForward as navCanGoForward,
@@ -10,11 +13,12 @@ import {
   isPluginStoreNavEntry,
   type AutomationsNavigationTab,
 } from "@/lib/taskNavigationHistory.js";
-import { shouldBlockTaskSelectionDuringModelRestart } from "@/lib/taskSwitchGuard.js";
-import { logger } from "@/logger.js";
-import { toast } from "@/components/ui/toast.js";
-import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import { buildTaskEntityKey, buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
+import { shouldBlockTaskSelectionDuringModelRestart } from "@/lib/taskSwitchGuard.js";
+import { getLogErrorName, logger } from "@/logger.js";
+import { getRemoteWorkspaceSession } from "@/store/remoteWorkspaceSessionStore.js";
+import { useTabStoreApi } from "@/store/TabStoreProvider.js";
+import { isWorkspaceTab } from "@/store/tabStore.js";
 import {
   markTaskQueryCacheScopesStale,
   reconcileTaskQueryCacheUnread,
@@ -22,16 +26,15 @@ import {
   setTaskQueryCacheUnreadOverlay,
   useTaskQueryCacheStore,
 } from "@/store/taskQueryCacheStore.js";
-import { getRemoteWorkspaceSession } from "@/store/remoteWorkspaceSessionStore.js";
-import { useTabStoreApi } from "@/store/TabStoreProvider.js";
-import { isWorkspaceTab } from "@/store/tabStore.js";
-import { bumpTaskListMembershipVersion } from "@/v4/taskListMembershipVersion.js";
+import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 import {
   onTaskNavigationCommitted,
   onTaskNavigationRequested,
 } from "@/store/zcodeSessionStoreNavigation.js";
-import { ensureTaskNavigationWorkspace } from "@/app-shell/taskNavigationWorkspace.js";
+import { bumpTaskListMembershipVersion } from "@/v4/taskListMembershipVersion.js";
 import { selectWorkbenchSession } from "@/v4/workbenchSessionPlacement.js";
+
+const NAVIGATION_DISCONNECTED_MESSAGE = "Navigation target is disconnected";
 
 export interface AutomationsNavigationTarget {
   workspacePath: string;
@@ -96,9 +99,10 @@ export function useWorkspaceTaskNavigation({
         // 模型供应商切换触发 runtime 重建时，当前 provider-workspace 的 task handle 会被短暂回收。
         // 若此时切到其他 task，会并发触发 resumeTask 与重建流程，容易把切换失败误判成任务恢复失败。
         // 这里在 task 切换入口统一拦截，等重建完成后再允许切换，避免 UI 进入 notReady/error 的假失败态。
-        logger.info(
-          `[App] 模型运行时重建中，忽略 task 切换 workspace=${targetWorkspacePath} taskId=${taskId} stage=${targetWorkspaceState.modelSwitchStage}`,
-        );
+        logger.debug("[task-navigation] 模型运行时重建中，忽略任务切换", {
+          taskId,
+          stage: targetWorkspaceState.modelSwitchStage,
+        });
         toast(intl.formatMessage({ id: "taskList.switchBlockedByModelRestart" }));
         return;
       }
@@ -182,9 +186,7 @@ export function useWorkspaceTaskNavigation({
           // 远程 workspace 断开时不能按相同 workspacePath 回退到
           // 其他 remote session 或本地 base services，否则会把另一个工作区的未读状态清掉。
           rollbackTaskQueryCacheUnread(targetTask, previousUnreadAt);
-          logger.warn(
-            `[App] 选择 task 时跳过未读持久化，远程 workspace 未连接 workspace=${targetWorkspacePath} taskId=${taskId}`,
-          );
+          logger.warn("[task-navigation] 远程工作区未连接，跳过未读状态持久化", { taskId });
         } else {
           void targetServices.zcodeTaskService
             .setTaskUnread({
@@ -200,10 +202,10 @@ export function useWorkspaceTaskNavigation({
               rollbackTaskQueryCacheUnread(targetTask, previousUnreadAt);
               markTaskQueryCacheScopesStale([targetTask]);
               bumpTaskListMembershipVersion();
-              logger.warn(
-                `[App] 选择 task 时清除未读状态失败 workspace=${targetWorkspacePath} taskId=${taskId}:`,
-                error instanceof Error ? error.message : String(error),
-              );
+              logger.warn("[task-navigation] 清除任务未读状态失败", {
+                taskId,
+                error: getRawErrorMessage(error),
+              });
             });
         }
       }
@@ -304,7 +306,7 @@ export function useWorkspaceTaskNavigation({
             : remote
               ? undefined
               : baseServices;
-          if (!services) throw new Error("Navigation target is disconnected");
+          if (!services) throw new Error(NAVIGATION_DISCONNECTED_MESSAGE);
           // 侧栏已迁到项目树，旧缓存未命中不代表删除；只信 Host 索引的明确空结果。
           // 查询期间不移动真实游标，新选择、草稿或连接换代会使迟到结果失效。
           const meta = await services.zcodeTaskService.getTaskMeta({
@@ -345,7 +347,7 @@ export function useWorkspaceTaskNavigation({
               tabStoreApi.getState().addTab(path);
             },
           });
-          if (!workspace.accepted) throw new Error("Navigation target is disconnected");
+          if (!workspace.accepted) throw new Error(NAVIGATION_DISCONNECTED_MESSAGE);
           // 与侧栏选择共用工作台 owner，避免只改 shell activeTaskId 而分屏仍显示原会话。
           selectWorkbenchSession(
             origin.activeTaskId
@@ -382,7 +384,7 @@ export function useWorkspaceTaskNavigation({
         if (!isCurrent()) return;
         logger.warn("[task-navigation] 历史目标查询或打开失败，保留当前选择和历史", {
           direction,
-          error,
+          errorName: getLogErrorName(error),
         });
         toast(intl.formatMessage({ id: "automations.runs.openSessionFailed" }));
       }

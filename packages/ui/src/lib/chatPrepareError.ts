@@ -1,8 +1,9 @@
 import {
   normalizeUnknownError,
+  stringifyUnknownValue,
   ZCODE_AGENT_PROVIDER_NOT_READY_CODE,
-  type ZCodeProvider,
   type ZCodeError,
+  type ZCodeProvider,
 } from "@zcode/shared";
 import { normalizeZCodeUiError } from "@/lib/zcodeUiError.js";
 
@@ -54,69 +55,38 @@ function buildWorkspacePrepareDetail(
   );
 }
 
-function stringifyUnknownValue(value: unknown): string {
-  if (typeof value === "string") {
-    return value;
-  }
-  if (value === null) {
-    return "null";
-  }
-  if (value === undefined) {
-    return "undefined";
-  }
-  if (
-    typeof value === "number" ||
-    typeof value === "boolean" ||
-    typeof value === "bigint"
-  ) {
-    return String(value);
+export function getChatErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message || error.name || String(error);
   }
 
-  try {
-    const serialized = JSON.stringify(value);
-    if (serialized !== undefined) {
-      return serialized;
-    }
-  } catch {
-    // 部分错误对象会带循环引用，序列化失败时回退到 String，避免二次抛错覆盖原始错误。
-  }
-
-  return String(value);
-}
-
-export function getChatErrorMessage(err: unknown): string {
-  if (err instanceof Error) {
-    return err.message || err.name || String(err);
-  }
-
-  if (typeof err === "object" && err !== null && "message" in err) {
-    const message = (err as { message?: unknown }).message;
-    const normalizedMessage = stringifyUnknownValue(message);
+  if (typeof error === "object" && error !== null && "message" in error) {
+    const normalizedMessage = stringifyUnknownValue(error.message);
     if (normalizedMessage !== "undefined" && normalizedMessage.length > 0) {
       return normalizedMessage;
     }
   }
 
-  return stringifyUnknownValue(err);
+  return stringifyUnknownValue(error);
 }
 
 function buildDisplayErrorInput(
-  err: unknown,
+  error: unknown,
   displayMessage: string | undefined,
 ): unknown {
   if (!displayMessage) {
-    return err;
+    return error;
   }
 
   const displayError = new Error(displayMessage) as Error &
     Record<string, unknown>;
-  if (err instanceof Error) {
-    displayError.name = err.name;
-    displayError.stack = err.stack;
+  if (error instanceof Error) {
+    displayError.name = error.name;
+    displayError.stack = error.stack;
   }
 
-  if (typeof err === "object" && err !== null) {
-    const errorRecord = err as Record<string, unknown>;
+  if (typeof error === "object" && error !== null) {
+    const errorRecord = error as Record<string, unknown>;
     for (const key of [
       "code",
       "data",
@@ -138,11 +108,11 @@ function buildDisplayErrorInput(
 }
 
 export function buildWorkspacePrepareUiError(
-  err: unknown,
+  error: unknown,
   context: WorkspacePrepareErrorContext,
 ): ZCodeError & { detail?: string } {
   const normalizedError = normalizeZCodeUiError(
-    buildDisplayErrorInput(err, context.displayMessage),
+    buildDisplayErrorInput(error, context.displayMessage),
     {
       fallbackCode: "WORKSPACE_PREPARE_FAILED",
       taskId: context.taskId,

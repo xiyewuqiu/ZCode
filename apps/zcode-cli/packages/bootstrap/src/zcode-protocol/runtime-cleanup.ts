@@ -11,6 +11,10 @@ import type { ZCodeProtocolAgentServer } from "./server.js";
 const DEFAULT_CLEANUP_BUDGET_MS = 1_200;
 const CLEANUP_STEP_BUDGET_MS = 400;
 
+/**
+ * 按绝对毫秒截止时间限制各步骤的等待，不以超时替代释放成功。
+ * 只有会话关闭和投影释放都真正成功才关存储；任一等待超时时，迟到的清理仍可继续。
+ */
 export async function cleanupProtocolRuntime(options: {
   logger: Logger;
   deadlineAt?: number;
@@ -73,10 +77,16 @@ export async function cleanupProtocolRuntime(options: {
     step("mcp", () => options.mcpPort?.close()),
     step("mcp_pool", () => options.mcpConnectionPool?.close()),
   ]);
+  // 关闭存储会撤销运行预留。收尾失败时保留预留，待进程退出后按存活事实回收。
+  const closeStore = async () => {
+    const store = options.sessionStore;
+    if (!store) return;
+    const [stopped, disposed] = await Promise.all([sessions, projections]);
+    if (stopped && disposed) await attempt("session_store", () => closeSessionStore(store));
+  };
+  const closing = closeStore();
   await Promise.all([
-    step("session_store", () => {
-      if (options.sessionStore) closeSessionStore(options.sessionStore);
-    }),
+    sessionResult === undefined || projectionResult === undefined ? undefined : closing,
     step("provider_registry", () => options.providerRegistryRuntime?.dispose()),
     step("telemetry", () => shutdownPreparedModelTelemetry()),
   ]);

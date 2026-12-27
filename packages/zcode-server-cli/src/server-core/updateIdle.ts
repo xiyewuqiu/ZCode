@@ -12,6 +12,7 @@ const updateCommand = updateRequest.extend({
   // 旧版只认识一次探测，严格解析会拒绝新请求，不能误把旧证明当成条件停机支持。
   conditional: z.literal(true).optional(),
 }).strict();
+export const updateShutdownAck = updateRequest.extend({ type: z.literal("shutdown-ack") }).strict();
 export const updateIdleResult = updateRequest.extend({
   type: z.literal("update-idle-result"),
   idle: z.boolean(),
@@ -24,6 +25,8 @@ export class CoreUpdateGate {
   private reservation?: {
     requestId: string;
     revision: number;
+    serviceRevision: number;
+    deadline: number;
     expires: NodeJS.Timeout;
     phase: "probing" | "held" | "committing";
   };
@@ -34,6 +37,7 @@ export class CoreUpdateGate {
   constructor(
     private readonly probeWorker: () => Promise<boolean>,
     private readonly busy: () => boolean,
+    private readonly readServiceRevision: () => number | undefined = () => 0,
   ) {}
 
   activityChanged(): void {
@@ -90,25 +94,30 @@ export class CoreUpdateGate {
     };
   }
 
-  private canProbe(revision: number): boolean {
-    return !this.closing && !this.cleanupFailure && !this.activeCalls &&
-      this.revision === revision && !this.busy();
+  private canProbe(held: NonNullable<CoreUpdateGate["reservation"]>): boolean {
+    // Worker 两次回查只覆盖各自的请求窗口。两次之间进出过的服务调用或已过期但
+    // 尚未执行 timer 的预约，也必须让本次证明作废，不能借后一轮的零计数放行。
+    return this.reservation === held && !this.closing && !this.cleanupFailure && !this.activeCalls &&
+      this.revision === held.revision && this.readServiceRevision() === held.serviceRevision &&
+      !this.busy() && performance.now() < held.deadline;
   }
 
   async acquire(requestId: string): Promise<boolean> {
     if (this.reservation || this.closing || this.activeCalls) return false;
+    const serviceRevision = this.readServiceRevision();
+    if (serviceRevision === undefined) return false;
     // 撤销帧也可能发不出去。过期只撤销准入预约，绝不据此认定 Worker 空闲或停止进程。
+    const deadline = performance.now() + CORE_STOP_GRACE_TIMEOUT_MS;
     const expires = setTimeout(() => {
       if (this.reservation === held) this.cancel(requestId);
     }, CORE_STOP_GRACE_TIMEOUT_MS);
     expires.unref();
     const held: NonNullable<CoreUpdateGate["reservation"]> = {
-      requestId, revision: this.revision, expires, phase: "probing",
+      requestId, revision: this.revision, serviceRevision, deadline, expires, phase: "probing",
     };
     this.reservation = held;
     try {
-      if (!this.canProbe(held.revision) || (await this.probeWorker()) !== true ||
-          this.reservation !== held || !this.canProbe(held.revision)) return false;
+      if (!this.canProbe(held) || (await this.probeWorker()) !== true || !this.canProbe(held)) return false;
       held.phase = "held";
       return true;
     } catch {
@@ -128,7 +137,7 @@ export class CoreUpdateGate {
     raw: unknown,
     generation: number,
     send: (message: unknown) => Promise<void>,
-    shutdown?: () => void,
+    shutdown?: (requestId: string) => void,
   ): Promise<void> {
     const parsed = updateCommand.safeParse(raw);
     if (!parsed.success || parsed.data.generation !== generation || this.closing) return;
@@ -137,16 +146,19 @@ export class CoreUpdateGate {
       this.cancel(requestId);
       return;
     }
+    // 重复探测/提交不能抢在同一请求的异步复核前回拒绝，否则 Supervisor 已恢复 ready，
+    // 原复核却仍可能封写退出。取消帧不受去重限制。
+    const held = this.reservation;
+    if (held?.requestId === requestId && (command === "probe-update-idle" || held.phase !== "held")) return;
     let idle = false;
     if (command === "shutdown-if-idle") {
-      const held = this.reservation;
-      if (held?.requestId === requestId && held.phase === "held" && shutdown) {
+      if (held?.requestId === requestId && shutdown) {
         held.phase = "committing";
         // 第一次肯定回执到停机之间，后台任务不必经过 WS 就能启动。只由本代 Worker 再次裁决。
-        const confirmed = this.canProbe(held.revision) && await this.probeWorker().catch(() => false);
-        if (confirmed === true && this.reservation === held && this.canProbe(held.revision)) {
+        const confirmed = this.canProbe(held) && await this.probeWorker().catch(() => false);
+        if (confirmed === true && this.canProbe(held)) {
           this.beginClosing();
-          shutdown();
+          shutdown(requestId);
           return;
         }
         if (this.reservation === held) this.cancel(requestId);

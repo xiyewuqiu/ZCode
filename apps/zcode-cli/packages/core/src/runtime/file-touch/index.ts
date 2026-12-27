@@ -1,49 +1,22 @@
-import type { SessionId, TurnId, TurnSteerResult } from "@zcode/contracts";
+import type { SessionId, TurnId } from "@zcode/contracts";
+import type {
+  FileTouchConflict,
+  FileTouchIndex as FileTouchIndexContract,
+  FileTouchIndexOptions,
+  FileTouchInput as TouchInput,
+  FileTouchLineRange,
+  FileTouchMutation,
+  FileTouchTarget,
+  FileTouchWorkspace,
+} from "./contract.js";
 import {
-  authorizePath,
   FILE_TOUCH_TTL_MS,
   FileTouchExchange,
-  pathKey,
   type FileTouchSignal,
-  type FileTouchWorkspace,
 } from "./exchange.js";
-
-export interface FileTouchLineRange {
-  end: number;
-  start: number;
-}
-
-export interface FileTouchMutation {
-  path: string;
-  /** 新文件侧的闭区间；空数组代表范围未知。 */
-  ranges: FileTouchLineRange[];
-  toolName: string;
-  intent?: string;
-}
-
-export interface FileTouchTarget {
-  parentSessionId?: SessionId;
-  sessionId: SessionId;
-  /** 附加边界归本地会话自己，不得由第一个注册到工作区的会话决定。 */
-  executionRoot?: string;
-  canRead?(paths: readonly string[]): Promise<boolean>;
-  /** 只读模式能订阅本地快照失效，但不得发信号或接收写告警。 */
-  canEdit?(): boolean;
-  /** 只捕获本地条目的代；索引既不读取正文，也不负责生成或恢复读取状态。 */
-  captureReadEvidence?(path: string): (() => void) | undefined;
-  currentTurn?(): TurnId | undefined;
-  isCurrent?(): boolean;
-  steer(input: string, expectedTurnId?: TurnId): Promise<TurnSteerResult>;
-  onFailure?(error: unknown): void;
-}
-
-export interface FileTouchConflict {
-  intent?: string;
-  overlaps: FileTouchLineRange[];
-  path: string;
-  sessionId: SessionId;
-  toolName: string;
-}
+import { formatFileConflictNotice, MAX_CONFLICTS_PER_NOTICE } from "./notice.js";
+import { intersectRanges, mergeRanges, validRanges } from "./ranges.js";
+import { authorizePath, pathKey } from "./workspace.js";
 
 /** 编辑代由对象身份区分。重写直接换代，不允许旧 steer 的迟到回执写入新代。 */
 interface Touch {
@@ -98,28 +71,14 @@ interface BatchItem {
   touch: Touch;
 }
 
-interface TouchInput {
-  mutations: readonly FileTouchMutation[];
-  readPaths?: readonly string[];
-  sessionId: SessionId;
-}
-
-const MAX_CONFLICTS_PER_NOTICE = 8;
 const MAX_TOUCHES_PER_SESSION = 2_048;
 const MAX_SOURCES_PER_TOUCH = 256;
 const MAX_ALIASES_PER_FILE = 32;
 const MAX_CONCURRENT_CHANGES = 4_096;
 const DEFAULT_COALESCE_MS = 200;
 
-export interface FileTouchIndexOptions {
-  workspace?: FileTouchWorkspace;
-  now?: () => number;
-  coalesceMs?: number;
-  onDeliveryError?: (error: unknown, targetSessionId: SessionId) => void;
-}
-
 /** 只持有本 CLI 的入口；远端信号只能与目标自己登记的摘要相交，不能创建会话或本地触碰。 */
-export class FileTouchIndex {
+export class FileTouchIndex implements FileTouchIndexContract {
   private readonly sessions = new Map<SessionId, Session>();
   private exchange?: FileTouchExchange;
   private readonly now: () => number;
@@ -196,6 +155,29 @@ export class FileTouchIndex {
     }
   }
 
+  /** 在发起任何路径授权之前捕获本批已有的快照代，不复制文件内容。 */
+  private captureReadCandidates(
+    source: Session,
+    input: TouchInput,
+    mutations: ReadonlyMap<string, FileTouchMutation[]>,
+    at: number,
+    order: number,
+  ): Map<string, ReadEvidence | undefined> {
+    const candidates = new Map<string, ReadEvidence | undefined>();
+    for (const path of new Set([...mutations.keys(), ...(input.readPaths ?? [])])) {
+      let invalidate: (() => void) | undefined;
+      try {
+        invalidate = source.handle.captureReadEvidence?.(path);
+      } catch (error) {
+        this.failure(source, error);
+      }
+      if (invalidate || mutations.has(path)) {
+        candidates.set(path, invalidate ? { at, order, invalidate } : undefined);
+      }
+    }
+    return candidates;
+  }
+
   /** 结算入口。权限/IO 失败只降级当前路径，不能把其余已落盘的真实修改一起丢掉。 */
   async record(input: TouchInput, expectedTarget?: FileTouchTarget): Promise<void> {
     const workspace = this.options.workspace;
@@ -226,16 +208,7 @@ export class FileTouchIndex {
       }
     }
     // 所有路径先取代，再让出执行权。上一条文件的权限或磁盘等待期间，下一条可能已被重读。
-    const candidates = new Map<string, ReadEvidence | undefined>();
-    for (const path of new Set([...mutations.keys(), ...(input.readPaths ?? [])])) {
-      let invalidate: (() => void) | undefined;
-      try {
-        invalidate = source.handle.captureReadEvidence?.(path);
-      } catch (error) {
-        this.failure(source, error);
-      }
-      if (invalidate || mutations.has(path)) candidates.set(path, invalidate ? { at, order, invalidate } : undefined);
-    }
+    const candidates = this.captureReadCandidates(source, input, mutations, at, order);
     if (!candidates.size) return;
     this.admitting.set(order, { session: source, at });
     let subscribed = false;
@@ -337,26 +310,54 @@ export class FileTouchIndex {
     return conflicts;
   }
 
-  private compare(key: string, change: Change): FileTouchConflict[] {
+  private receive(key: string, change: Change): FileTouchConflict[] {
+    // 只在存在更早、尚未授权完成的结算时短暂保留已准入的元数据，不重放给新加入者。
+    for (const [order, { session }] of this.admitting) {
+      if (change.sessionId === session.handle.sessionId || (change.order !== undefined && change.order <= order)) continue;
+      if (this.concurrent.length >= MAX_CONCURRENT_CHANGES) this.concurrent.shift();
+      this.concurrent.push({ key, change });
+      break;
+    }
+    return this.compare(key, change);
+  }
+
+  private invalidateReads(
+    target: Session,
+    key: string,
+    change: Change,
+    cutoff: number,
+    replayOrder?: number,
+  ): void {
+    const aliases = target.reads.get(key);
+    if (!aliases || !this.current(target)) return;
+    for (const [path, read] of aliases) {
+      if (replayOrder !== undefined && read.order !== replayOrder) continue;
+      if (read.at <= cutoff || !follows(change, target, read)) continue;
+      aliases.delete(path);
+      try {
+        read.invalidate();
+      } catch (error) {
+        this.failure(target, error);
+      }
+    }
+    if (!aliases.size) target.reads.delete(key);
+  }
+
+  private compare(key: string, change: Change, replay?: { session: Session; order: number }): FileTouchConflict[] {
     const conflicts: FileTouchConflict[] = [];
+    const cutoff = this.now() - FILE_TOUCH_TTL_MS;
+    if (change.at <= cutoff) return conflicts;
     // 兼容同一个老版本 CLI 的多个会话共用 origin，不能只按进程号或会话名确认。
     const source = `${change.origin}:${change.sessionId}`;
-    for (const target of this.sessions.values()) {
+    for (const target of replay ? [replay.session] : this.sessions.values()) {
       const { sessionId, parentSessionId } = target.handle;
       if (change.sessionId === sessionId) continue;
       // 读取是文件级事实，和行交集、亲缘免提示、投递成功与否无关；只撤销本地已登记的那一代。
-      const read = target.reads.get(key);
-      if (read && read.at > this.now() - FILE_TOUCH_TTL_MS && follows(change, target, read.at) && this.current(target)) {
-        target.reads.delete(key);
-        try {
-          read.invalidate();
-        } catch (error) {
-          this.failure(target, error);
-        }
-      }
+      this.invalidateReads(target, key, change, cutoff, replay?.order);
       if (change.parentSessionId === sessionId || change.sessionId === parentSessionId) continue;
       const touch = target.touches.get(key);
-      if (!touch || !this.valid(target, key, touch) || touch.warned.has(source) || !follows(change, target, touch.at)) continue;
+      if (!touch || (replay && touch.order !== replay.order) || !this.valid(target, key, touch) ||
+          touch.warned.has(source) || !follows(change, target, touch)) continue;
       const overlaps = intersectRanges(change.ranges, touch.ranges);
       if (!overlaps) continue;
       const conflict: FileTouchConflict = {
@@ -381,14 +382,25 @@ export class FileTouchIndex {
 
   async synchronize(): Promise<void> {
     this.expire();
-    await this.exchange?.synchronize();
+    try {
+      await this.exchange?.synchronize();
+    } finally {
+      this.releaseIdleExchange();
+    }
   }
 
   private expire(): void {
     const cutoff = this.now() - FILE_TOUCH_TTL_MS;
+    for (const [order, { session, at }] of this.admitting) {
+      if (at <= cutoff || this.sessions.get(session.handle.sessionId) !== session) this.admitting.delete(order);
+    }
+    if (!this.admitting.size) this.concurrent.length = 0;
     for (const session of this.sessions.values()) {
       for (const [key, touch] of session.touches) if (touch.at <= cutoff) session.touches.delete(key);
-      for (const [key, read] of session.reads) if (read.at <= cutoff) session.reads.delete(key);
+      for (const [key, aliases] of session.reads) {
+        for (const [path, read] of aliases) if (read.at <= cutoff) aliases.delete(path);
+        if (!aliases.size) session.reads.delete(key);
+      }
     }
   }
 
@@ -397,7 +409,7 @@ export class FileTouchIndex {
   }
 
   private valid(session: Session, key: string, touch: Touch): boolean {
-    return this.current(session) && session.touches.get(key) === touch &&
+    return this.current(session) && session.handle.canEdit?.() !== false && session.touches.get(key) === touch &&
       touch.at > this.now() - FILE_TOUCH_TTL_MS &&
       (!session.handle.currentTurn || (touch.turnId !== undefined && touch.turnId === session.handle.currentTurn()));
   }
@@ -423,36 +435,43 @@ export class FileTouchIndex {
     return counts.reduce((sum, count) => sum + count, 0);
   }
 
+  /** 发送前和同轮回执后共用；异步授权完成后调用方仍需核对编辑代。 */
+  private async eligibleForDelivery(session: Session, items: BatchItem[]): Promise<BatchItem[]> {
+    const allowed = await Promise.all(
+      items.map(async (item) => {
+        if (!this.valid(session, item.key, item.touch)) return false;
+        if (!this.options.workspace) return true;
+        const canRead = session.handle.canRead;
+        if (!canRead) return false;
+        try {
+          const location = await authorizePath(
+            this.options.workspace, item.touch.requestedPath, canRead, session.handle.executionRoot,
+          );
+          return location?.key === item.key && location.path === item.touch.path;
+        } catch (error) {
+          this.failure(session, error);
+          return false;
+        }
+      }),
+    );
+    return items.filter((_, i) => allowed[i]);
+  }
+
   private async deliver(session: Session, items: BatchItem[]): Promise<number> {
     let delivered = 0;
     const current = (item: BatchItem) => this.valid(session, item.key, item.touch);
     for (let offset = 0; offset < items.length; offset += MAX_CONFLICTS_PER_NOTICE) {
       const batch = items.slice(offset, offset + MAX_CONFLICTS_PER_NOTICE);
       try {
-        const allowed = await Promise.all(batch.map(async (item) => {
-          if (!current(item)) return false;
-          if (!this.options.workspace) return true;
-          const canRead = session.handle.canRead;
-          if (!canRead) return false;
-          try {
-            const location = await authorizePath(
-              this.options.workspace, item.touch.requestedPath, canRead, session.handle.executionRoot,
-            );
-            return location?.key === item.key && location.path === item.touch.path;
-          } catch (error) {
-            this.failure(session, error);
-            return false;
-          }
-        }));
-        const ready = batch.filter((item, i) => allowed[i] && current(item));
+        const ready = (await this.eligibleForDelivery(session, batch)).filter(current);
         if (!ready.length) continue;
         const text = formatFileConflictNotice(ready.map((item) => item.conflict));
         const expectedTurnId = ready[0]!.touch.turnId;
         const result = await session.handle.steer(text, expectedTurnId);
         // 发现冲突、在途或错轮 queued 都不是确认，否则下一次真实修改再也报不出来。
         if (result.kind !== "queued" || (expectedTurnId !== undefined && result.turnId !== expectedTurnId)) continue;
-        // steer 在途时可能换轮、换绑或只重写了部分路径。仅对仍有效的项确认，整批过时代不计数。
-        const confirmed = ready.filter(current);
+        // steer 等待事件写入时可能撤权、链接改指或只重写部分路径；同一轮也须逐项复核，不能整批占用确认。
+        const confirmed = (await this.eligibleForDelivery(session, ready)).filter(current);
         if (!confirmed.length) continue;
         delivered++;
         for (const item of confirmed) {
@@ -488,79 +507,12 @@ export class FileTouchIndex {
     this.timer = undefined;
     this.exchange?.dispose();
     this.exchange = undefined;
+    this.admitting.clear();
+    this.concurrent.length = 0;
     this.sessions.clear();
   }
 
   sessionCount(): number {
     return this.sessions.size;
   }
-}
-
-export function formatFileConflictNotice(conflicts: readonly FileTouchConflict[]): string {
-  const shown = conflicts.slice(0, MAX_CONFLICTS_PER_NOTICE);
-  const lines = [
-    "<file-conflict-notice>",
-    "<note>Another session modified a file you edited earlier in this workspace. Re-read it before your next write; no diff is included.</note>",
-  ];
-  for (const conflict of shown) {
-    const attributes = [
-      `path="${escapeXmlText(conflict.path)}"`,
-      `tool="${escapeXmlText(conflict.toolName)}"`,
-      `session="${escapeXmlText(String(conflict.sessionId))}"`,
-    ];
-    const range = formatRanges(conflict.overlaps);
-    if (range) attributes.push(`overlap="${range}"`);
-    if (conflict.intent) attributes.push(`intent="${escapeXmlText(conflict.intent)}"`);
-    lines.push(`<conflict ${attributes.join(" ")} />`);
-  }
-  if (conflicts.length > shown.length) {
-    lines.push(`<omitted count="${conflicts.length - shown.length}" />`);
-  }
-  lines.push("</file-conflict-notice>");
-  return lines.join("\n");
-}
-
-export function mergeRanges(ranges: readonly FileTouchLineRange[]): FileTouchLineRange[] {
-  const sorted = [...ranges].sort((left, right) => left.start - right.start);
-  const merged: FileTouchLineRange[] = [];
-  for (const range of sorted) {
-    const last = merged.at(-1);
-    if (last && range.start <= last.end + 1) {
-      last.end = Math.max(last.end, range.end);
-      continue;
-    }
-    merged.push({ ...range });
-  }
-  return merged;
-}
-
-/** 任一侧整文件即相交；两侧有范围但不相交返回 undefined。 */
-export function intersectRanges(
-  left: readonly FileTouchLineRange[],
-  right: readonly FileTouchLineRange[],
-): FileTouchLineRange[] | undefined {
-  if (left.length === 0 || right.length === 0) return [];
-  const overlaps: FileTouchLineRange[] = [];
-  const a = mergeRanges(left);
-  const b = mergeRanges(right);
-  for (let i = 0, j = 0; i < a.length && j < b.length;) {
-    const start = Math.max(a[i]!.start, b[j]!.start);
-    const end = Math.min(a[i]!.end, b[j]!.end);
-    if (start <= end) overlaps.push({ end, start });
-    if (a[i]!.end < b[j]!.end) i++;
-    else j++;
-  }
-  return overlaps.length === 0 ? undefined : overlaps;
-}
-
-function formatRanges(ranges: readonly FileTouchLineRange[]): string | undefined {
-  if (ranges.length === 0) return undefined;
-  return ranges
-    .map((range) => (range.start === range.end ? `${range.start}` : `${range.start}-${range.end}`))
-    .join(",");
-}
-
-function escapeXmlText(value: string): string {
-  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;").replace(/[\r\n\t]/gu, " ");
 }

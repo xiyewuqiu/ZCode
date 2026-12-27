@@ -21,10 +21,16 @@ export class LocalServiceAssemblyError extends Error {
   }
 }
 
-export function createLocalRuntimeComposition<TServices extends ServiceCollection>(options: {
+export interface LocalRuntimeCompositionOptions<TServices extends ServiceCollection> {
   dispose: (services: TServices) => void | Promise<void>;
   disposeAndWait: (services: TServices) => Promise<void>;
-}): LocalRuntimeComposition<TServices> {
+}
+
+export function createLocalRuntimeComposition<TServices extends ServiceCollection>(
+  options: LocalRuntimeCompositionOptions<TServices>,
+  // Node 装配层持有真实依赖。异步检查只返回同步激活动作，不能自行发布端口或改变组合状态。
+  prepare?: (services: TServices) => Promise<() => void> | undefined,
+): LocalRuntimeComposition<TServices> {
   let state: LocalRuntimeCompositionState = "new";
   let services: TServices | undefined;
   let startFlight: Promise<TServices> | undefined;
@@ -67,9 +73,13 @@ export function createLocalRuntimeComposition<TServices extends ServiceCollectio
     if (cleanupErrors.length) throw new AggregateError(cleanupErrors, "Local service cleanup failed");
   }
 
+  function canPublish(created: TServices): boolean {
+    return state === "starting" && created === services && created.lifecycle === "open";
+  }
+
   function adopt(created: TServices): void {
     const replacement = services && services !== created;
-    if (state !== "starting" || replacement || created.lifecycle !== "open" || released.has(created)) {
+    if (!factoryPending || state !== "starting" || replacement || created.lifecycle !== "open" || released.has(created)) {
       // 迟到/替换不能覆盖 owner，也不能因抛错把新集合遗留给已结束的工厂。
       if (created !== services) release(created, !factoryPending);
       throw new Error(replacement
@@ -96,6 +106,15 @@ export function createLocalRuntimeComposition<TServices extends ServiceCollectio
         const created = await factory(adopt);
         adopt(created);
         factoryPending = false;
+        const preparing = prepare?.(created);
+        if (preparing) {
+          const activate = await preparing;
+          // 修复原因（2026-12-27）：持库检查期间可以收到关闭，启动后台时也会同步回调宿主。
+          // 两处都必须核对原集合，不能用晚到的启动结果覆盖 closing 或发布已释放的服务。
+          if (!canPublish(created)) throw new Error("Local execution closed before activation");
+          activate();
+        }
+        if (!canPublish(created)) throw new Error("Local execution closed before publication");
         state = "ready";
         flight.resolve(created);
       } catch (error) {

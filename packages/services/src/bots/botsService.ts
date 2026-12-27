@@ -1,4 +1,4 @@
-import { isZCodeAgentModelSelectionBasisUnsupportedError } from "#src/zcode-agent/zcodeAgentErrors.js";
+import { isZCodeAgentModelSelectionBasisUnsupportedError } from "#src/zcode-agent/index.js";
 import { replyToBotChannel } from "#src/bots/channelReply.js";
 import {
   BotAdminRequiredError,
@@ -103,7 +103,7 @@ import {
 // 修复原因（安全 SSRF）：公网出口 CIDR 判定的唯一实现在 @zcode/shared/node。
 // Bot 附件下载在 Host 侧，不能依赖 CLI 树的 adapters/contracts，因此从共享层取同一份策略。
 import { getPublicEgressIpBlockReason, getIpAddressVersion, normalizeIpAddressLiteral } from "@zcode/shared/node";
-import type { IZCodeTaskService } from "../session/zcodeTaskService.js";
+import type { IZCodeTaskService } from "../session/index.js";
 import { resolveProviderModeIdFromConfigOptions } from "#src/session/sessionModeOptions.js";
 import { deriveSessionTitle as deriveTaskTitle } from "#src/session/sessionTitle.js";
 import type { IBroadcastService } from "../broadcast/broadcast.js";
@@ -773,9 +773,18 @@ export function createBotsService(
   const repo = deps.repo ?? new BotsRepo();
   const bindCodes = new Map<string, BindCodeRecord>();
   const automationDeliveryWarningAtByKey = new Map<string, number>();
+  type ObservedStopTarget = {
+    conversationKey: string;
+    executionId: string;
+    service: IZCodeTaskService;
+  };
   const streamSubscriptions = new Map<
     string,
-    IDisposable & { automation(runId?: string): void; imInput(): void }
+    IDisposable & {
+      automation(runId?: string): void;
+      imInput(): () => boolean;
+      readonly stopTarget: ObservedStopTarget | undefined;
+    }
   >();
   const taskStreamHub = createBotTaskStreamHub<ZCodeStreamEvent | TaskStreamMirrorableEvent>();
   const failedPrivateDeliveries = new Map<
@@ -3269,17 +3278,65 @@ export function createBotsService(
     }
   }
 
-  function buildInboundDeliveryKey(message: BotInboundMessage): string | null {
-    const providerMessageId = message.actor.providerMessageId?.trim();
-    if (!providerMessageId) {
-      return null;
+  // 渠道事件可标识一次投递，但不是消息 ID，不能拿去下载飞书资源或添加表情。
+  // 仅在本次回调的消息副本间传递，不扩展共享协议或持久化原始事件。
+  const attachmentEventId = Symbol("privateAttachmentEventId");
+  type PrivateAttachmentMessage = BotInboundMessage & { [attachmentEventId]?: string };
+
+  function identifyPrivateAttachment(message: PrivateAttachmentMessage, payload: unknown): void {
+    const { actor } = message;
+    if (actor.chatType !== "private" || !message.attachments?.length || !isRecord(payload)) return;
+    if (actor.provider === "telegram") {
+      const update = isRecord(payload.update) ? payload.update : payload;
+      // Telegram 的临时 message_id=0 尚未分配，不能让不同消息共用这个占位值。
+      if (actor.providerMessageId?.trim() && actor.providerMessageId.trim() !== "0") return;
+      if (actor.providerMessageId) message.actor = { ...actor, providerMessageId: undefined };
+      if (Number.isSafeInteger(update.update_id)) {
+        message[attachmentEventId] = String(update.update_id);
+      }
+      return;
     }
-    return [
+    if (actor.providerMessageId?.trim()) return;
+    if (isFeishuBotProvider(actor.provider)) {
+      const event = isRecord(payload.event) ? payload.event : undefined;
+      const header = isRecord(payload.header) ? payload.header : undefined;
+      const id = [event?.event_id, header?.event_id, payload.event_id].find(
+        (value): value is string => typeof value === "string" && !!value.trim(),
+      );
+      if (id) message[attachmentEventId] = id.trim();
+    } else if (actor.provider === "webhook") {
+      // webhook 原解析器只保留字符串；整数与其十进制字符串是同一个渠道 ID。
+      const id = [payload.messageId, payload.id].find(
+        (value) => Number.isSafeInteger(value) || (typeof value === "string" && !!value.trim()),
+      );
+      if (id !== undefined) message.actor = { ...actor, providerMessageId: String(id).trim() };
+    }
+  }
+
+  function buildInboundDeliveryKey(message: PrivateAttachmentMessage): string | null {
+    const providerMessageId = message.actor.providerMessageId?.trim();
+    const scope = [
       message.actor.botId,
       message.actor.provider,
       message.actor.chatId ?? message.actor.providerUserId,
-      providerMessageId,
-    ].join("::");
+    ];
+    if (providerMessageId) return [...scope, providerMessageId].join("::");
+    const eventId = message[attachmentEventId];
+    return eventId ? JSON.stringify(["private-attachment-event", ...scope, eventId]) : null;
+  }
+
+  const attachmentInputPrefix = "bot-attachment-";
+  function privateAttachmentInputId(message: BotInboundMessage): string | undefined {
+    if (message.actor.chatType !== "private" || !message.attachments?.length) return undefined;
+    const key = buildInboundDeliveryKey(message);
+    return key ? attachmentInputPrefix + createHash("sha256").update(key).digest("hex") : undefined;
+  }
+
+  function reservePrivateAttachment(context: BotContextState, traceId: string): Promise<boolean> {
+    // 固定 inputId 本身不能使旧 session/send 幂等。先持久化占位；响应丢失也不能释放重发。
+    return traceId.startsWith(attachmentInputPrefix)
+      ? repo.recordPrivateAttachment(context, traceId, "reserve")
+      : Promise.resolve(true);
   }
 
   function createInputTraceId(
@@ -3287,8 +3344,8 @@ export function createBotsService(
     taskId: string,
     hasAttachments: boolean,
   ): string {
-    // 附件输入走旧 session/send，不按 inputId 去重：固定 ID 没有保护，还会让两轮共用一个 inputId。
-    const deliveryKey = hasAttachments ? null : buildInboundDeliveryKey(message);
+    if (hasAttachments) return privateAttachmentInputId(message) ?? generateTraceId(taskId);
+    const deliveryKey = buildInboundDeliveryKey(message);
     // Bugfix：私聊 traceId 即 v4 sendText 的 commandId，原来每次随机生成。微信游标未提交时，
     // getupdates 会重投同一条消息，内存去重 2 分钟后过期，每次重投都以新 commandId 入队，
     // 线上同一句话每 2 分钟入队一次、持续约 23 小时。按 provider 消息身份固定 commandId，
@@ -4068,6 +4125,7 @@ export function createBotsService(
           );
         }
       }
+      identifyPrivateAttachment(inboundMessage, parsePayload);
       if (!markInboundDelivery(inboundMessage)) {
         botsLogger.debug(
           undefined,
@@ -5221,6 +5279,33 @@ export function createBotsService(
       ? (await repo.readState()).bots[automationGroupKey]?.group?.authorizationId
       : undefined;
     let disposed = false;
+    let feedbackGeneration = 0;
+    let observedRun = 0;
+    let stopTarget: ObservedStopTarget | undefined;
+    // 兼容流只有 inputId，不能拿它冒充执行 ID。开始时观察一次 CLI 的对应执行，
+    // 不阻塞流；异步返回若已换轮、换订阅，或来源不符，就没有可靠的停止目标。
+    const observeStopTarget = async (taskId: string, inputId: string, run: number) => {
+      const service = context.workspaceIdentity
+        ? await resolveZCodeTaskServiceForContext(context)
+        : zcodeTaskService;
+      const execution = await service.readBotTopicExecution?.({
+        taskId,
+        workspacePath: context.workspacePath,
+        workspaceIdentity: context.workspaceIdentity,
+      });
+      if (
+        !disposed &&
+        run === observedRun &&
+        execution?.sourceCommandId === inputId &&
+        execution.executionId.trim()
+      ) {
+        stopTarget = {
+          conversationKey: getBotStateKey(context),
+          executionId: execution.executionId,
+          service,
+        };
+      }
+    };
     let resultRunId = "";
     let resultSourceCommandId: string | undefined;
     let resultInputOrigin: "desktop" | "mobile" = "desktop";
@@ -5759,6 +5844,35 @@ export function createBotsService(
         resultRunId = event.inputId ?? event.traceId;
         resultSourceCommandId = event.inputId;
       }
+      if (
+        !context.group?.threadId &&
+        (event.type === "task_run_started" || event.type === "task_complete" || event.type === "task_error")
+      ) {
+        feedbackGeneration++;
+        observedRun++;
+        stopTarget = undefined;
+        if (event.type === "task_run_started" && event.inputId) {
+          // 旧附件 sendPrompt 返回 void，只有原订阅上同任务、同 inputId 的启动事件能证明已执行。
+          // 写回失败仍保留占位；不能阻塞停止目标观察或把未确认的请求重新派发。
+          if (
+            !context.group && !automation && !disposed &&
+            event.taskId === context.activeTaskId &&
+            event.inputId.startsWith(attachmentInputPrefix)
+          ) {
+            void repo.recordPrivateAttachment(
+              { ...context, privateBindingId: bindingId }, event.inputId, "started",
+            ).catch((error: unknown) => {
+              botsLogger.warn(event.traceId, `Private attachment start receipt failed: ${String(error)}`);
+            });
+          }
+          void observeStopTarget(event.taskId, event.inputId, observedRun).catch((error: unknown) => {
+            botsLogger.warn(
+              event.traceId,
+              `Bot stop target unavailable task=${event.taskId}: ${error instanceof Error ? error.message : String(error)}`,
+            );
+          });
+        }
+      }
       if (shouldBroadcast) {
         await broadcastTaskStreamEvent(context, event);
       }
@@ -6189,8 +6303,14 @@ export function createBotsService(
       enqueueStreamEvent,
     );
     streamSubscriptions.set(streamSubscriptionKey, {
+      get stopTarget() {
+        return disposed ? undefined : stopTarget;
+      },
       imInput() {
         if (!resultRunId) imInteractionRun = true;
+        // 同号重投会复用 traceId，不能靠它判定迟到的回执还属于当前发送。
+        const generation = ++feedbackGeneration;
+        return () => !disposed && generation === feedbackGeneration;
       },
       automation(runId) {
         if (runId) automationRuns.add(runId);
@@ -7344,18 +7464,25 @@ export function createBotsService(
     botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget,
     modelSelection?: ModelSelection,
     modelSelectionBasis?: ModelSelection,
+    attachmentService?: IZCodeTaskService,
   ): void {
-    privateImTraces.add(JSON.stringify([taskStreamKey(context, actor), traceId]));
-    streamSubscriptions.get(taskStreamKey(context, actor))?.imInput();
+    const key = taskStreamKey(context, actor);
+    const traceKey = JSON.stringify([key, traceId]);
+    const isCurrent = streamSubscriptions.get(key)?.imInput();
+    privateImTraces.add(traceKey);
     // 私聊常驻订阅不再随每轮建立；必须在本次输入派发前接管 Typing，
     // 否则回调收尾会将它当作短命令表情立即删除。终态/交互等待沿用原清理路径。
     if (!context.group) startTyping(bot, actor, taskId);
     // Bugfix: Telegram polling 是单循环顺序处理 update。如果这里 await session/prompt，
     // 权限按钮 callback 会一直排队到整轮任务结束，导致用户点 inline keyboard 没反应。
     // 因此 prompt 必须后台跑，polling loop 才能继续接收 /permission 回调。
-    void resolveZCodeTaskServiceForContext(context)
-      .then((zcodeTaskService) =>
-        zcodeTaskService.sendPrompt({
+    // 附件已在原任务服务上创建或恢复，派发时不能重新选到替换后的远端 owner。
+    const service = attachmentService
+      ? Promise.resolve(attachmentService)
+      : resolveZCodeTaskServiceForContext(context);
+    void service
+      .then(async (zcodeTaskService) => {
+        const ack = await zcodeTaskService.sendPrompt({
           taskId,
           traceId,
           content,
@@ -7371,55 +7498,63 @@ export function createBotsService(
           }),
           modelSelection,
           modelSelectionBasis,
-        }),
-      )
-      .then(async (ack) => {
-        if (ack?.status !== "duplicate") return;
-        await settleDuplicatePrivateInput(context, actor, taskId, traceId).catch((error) => {
+        });
+        if (ack?.status !== "duplicate" || !isCurrent?.()) return;
+        // 断连时允许切换任务不等于 CLI 已空闲。只用发送时的服务读快照，
+        // 不能在重连后换 owner 查旧回执，也不能用迟到的空闲结果结束新输入。
+        try {
+          if (!(await isPrivateTaskIdle(zcodeTaskService, context, taskId)) || !isCurrent()) return;
+          privateImTraces.delete(traceKey);
+          runningTasks.delete(taskId);
+          stopTyping(taskId);
+          await broadcastTaskListChange(context, taskId, "completed");
+        } catch (error) {
           // 收口失败只影响 Typing/运行标记的展示，不能当作输入失败回复给 IM 用户。
           botsLogger.warn(
             traceId,
             `settle duplicate private input failed task=${taskId}: ${error instanceof Error ? error.message : String(error)}`,
           );
-        });
+        }
       })
       .catch(async (error) => {
         const message = error instanceof Error ? error.message : String(error);
         const locale = await readMessageLocale();
+        if (!isCurrent?.()) return;
         const userFacingMessage = formatUserFacingBotError(error, locale);
+        privateImTraces.delete(traceKey);
         runningTasks.delete(taskId);
         stopTyping(taskId);
         await broadcastTaskListChange(context, taskId, "error", {
           error: message,
         });
-        await sendOutbound(
-          bot,
-          createOutbound(
-            actor,
-            isSessionExpiredError(error)
-              ? userFacingMessage
-              : msg(locale, "taskFailed", { message: userFacingMessage }),
-          ),
-        ).catch(() => undefined);
+        if (!isCurrent()) return;
+        // 旧附件通道断开时，报错可能发生在 CLI 接收之后；不要把未知结果说成未执行。
+        const unknownAttachment =
+          attachments.length > 0 &&
+          !isSessionExpiredError(error) &&
+          !isZCodeAgentModelSelectionBasisUnsupportedError(error);
+        const reply = unknownAttachment
+          ? locale === "en-US"
+            ? "Attachment delivery is unconfirmed. Check the original task before sending again."
+            : "附件是否已执行尚未确认，请先核对原任务再决定是否重发。"
+          : isSessionExpiredError(error)
+            ? userFacingMessage
+            : msg(locale, "taskFailed", { message: userFacingMessage });
+        await sendOutbound(bot, createOutbound(actor, reply)).catch(() => undefined);
       });
   }
 
-  async function settleDuplicatePrivateInput(
+  async function isPrivateTaskIdle(
+    service: IZCodeTaskService,
     context: BotContextState,
-    actor: BotActor,
     taskId: string,
-    traceId: string,
-  ): Promise<void> {
-    // Bugfix：固定 commandId 后，重投得到 duplicate ACK，CLI 不开新一轮，也不会有终态事件。
-    // 发送前建立的运行标记、IM trace、Typing 和桌面 streaming 广播原本靠终态收口，
-    // 重投后会一直残留（Telegram/微信每 4 秒调一次 typing 接口）。这里按 CLI 快照收口：
-    // 与切换任务的空闲判定共用 getContextTaskBlockReason；任务仍在运行或排队时不动，
-    // 由那一轮的终态清理，避免误停仍有效的反馈。
-    if (await getContextTaskBlockReason({ ...context, activeTaskId: taskId })) return;
-    privateImTraces.delete(JSON.stringify([taskStreamKey(context, actor), traceId]));
-    runningTasks.delete(taskId);
-    stopTyping(taskId);
-    await broadcastTaskListChange(context, taskId, "completed");
+  ): Promise<boolean> {
+    const snapshot = await service.getTaskSnapshot({
+      taskId,
+      workspacePath: context.workspacePath,
+      workspaceIdentity: context.workspaceIdentity,
+    });
+    return snapshot?.meta.status === "completed" || snapshot?.meta.status === "error";
   }
 
   async function stopTopicRun(
@@ -7771,6 +7906,22 @@ export function createBotsService(
     if (!auth.ok) {
       return auth.reply;
     }
+    // 游标未提交时，旧附件重投不能在新任务中再次执行，也不能被当成新问题的答案。
+    const attachmentInputId = privateAttachmentInputId(message);
+    if (attachmentInputId && !auth.context.group) {
+      const receipt = await repo.readPrivateAttachmentReceipt(auth.bot.id, attachmentInputId);
+      if (receipt?.started) return [];
+      if (receipt) {
+        return [
+          createOutbound(
+            message.actor,
+            auth.locale === "en-US"
+              ? "Attachment delivery is unconfirmed. Check the original task. It will not be sent again automatically."
+              : "附件是否已执行尚未确认，请核对原任务。不会自动重复提交。",
+          ),
+        ];
+      }
+    }
     const priorInput =
       auth.context.group && message.actor.providerMessageId
         ? Object.values(auth.context.group.inputs ?? {}).find(
@@ -8051,6 +8202,7 @@ export function createBotsService(
           topicBatch,
           isCurrent,
         );
+      if (attachmentInputId && !(await reservePrivateAttachment(context, traceId))) return [];
       runningTasks.add(task.taskId);
       await watchTaskStream(auth.bot, message.actor, context, auth.user);
       await broadcastTaskListChange(context, task.taskId, "prompt_sent", {
@@ -8075,6 +8227,8 @@ export function createBotsService(
         preparedMessage.zcodeAttachments,
         resolveAutomationBotDeliveryTarget(message.actor),
         submissionDraftOptions.modelSelection,
+        undefined,
+        preparedMessage.zcodeAttachments.length ? zcodeTaskService : undefined,
       );
       return [];
     }
@@ -8107,14 +8261,15 @@ export function createBotsService(
     if (!effectiveSelection || selectionView?.selectionIssue) {
       throw new Error(msg(auth.locale, "sessionModelUnavailable"));
     }
-    await broadcastTaskListChange(auth.context, auth.context.activeTaskId, "resumed");
-    runningTasks.add(auth.context.activeTaskId);
-    await watchTaskStream(auth.bot, message.actor, auth.context, auth.user);
     const traceId = createInputTraceId(
       message,
       auth.context.activeTaskId,
       preparedMessage.zcodeAttachments.length > 0,
     );
+    if (attachmentInputId && !(await reservePrivateAttachment(auth.context, traceId))) return [];
+    await broadcastTaskListChange(auth.context, auth.context.activeTaskId, "resumed");
+    runningTasks.add(auth.context.activeTaskId);
+    await watchTaskStream(auth.bot, message.actor, auth.context, auth.user);
     await broadcastTaskListChange(auth.context, auth.context.activeTaskId, "prompt_sent", {
       prompt: {
         content: preparedMessage.content,
@@ -8137,6 +8292,7 @@ export function createBotsService(
       resolveAutomationBotDeliveryTarget(message.actor),
       effectiveSelection,
       originalSelection ?? undefined,
+      preparedMessage.zcodeAttachments.length ? zcodeTaskService : undefined,
     );
     return [];
   }
@@ -8258,17 +8414,10 @@ export function createBotsService(
       return null;
     }
     const zcodeTaskService = await resolveZCodeTaskServiceForContext(context);
-    const activeTaskSnapshot = await zcodeTaskService
-      .getTaskSnapshot({
-        taskId: context.activeTaskId,
-        workspacePath: context.workspacePath,
-        workspaceIdentity: context.workspaceIdentity,
-      })
-      .catch(() => null);
-    if (
-      activeTaskSnapshot?.meta.status === "completed" ||
-      activeTaskSnapshot?.meta.status === "error"
-    ) {
+    const idle = await isPrivateTaskIdle(zcodeTaskService, context, context.activeTaskId).catch(
+      () => false,
+    );
+    if (idle) {
       // Bugfix: Bots 进程内 runningTasks 可能因重启/流式终态事件丢失而和持久化状态不一致。
       // ZCode Agent 历史任务的 status 为空也可能只是旧数据，不代表 UI 仍在运行；只有本进程确实发起
       // 且尚未观察到终态的 task 才阻止 /task、/new 等上下文切换。
@@ -8954,6 +9103,23 @@ export function createBotsService(
     watchAutomationRun,
     async handleInboundMessage(message: BotInboundMessage) {
       if (shutdownPromise) return [];
+      // 机器人生成的 slash/审批文字只能作为输入材料，不能进入控制分支。
+      const commandType =
+        message.senderType === "app"
+          ? "message"
+          : parseBotCommand(message.commandText ?? message.text).type;
+      // /stop 在授权、路由和入站串行等待期间可能已经换轮。入口只冻结已观察到的
+      // 目标，授权后再按完整工作区、任务及订阅复核；绝不在等待后补读新一轮。
+      let requestedStop: ObservedStopTarget | undefined;
+      if (commandType === "stop" && !message.actor.threadId) {
+        const conversationKey = getBotConversationKey(message.actor);
+        for (const subscription of streamSubscriptions.values()) {
+          if (subscription.stopTarget?.conversationKey === conversationKey) {
+            requestedStop = subscription.stopTarget;
+            break;
+          }
+        }
+      }
       if (message.senderType === "app") {
         // 机器人只能使用真人已启用的群/话题；原生 @ 可触发普通群输入，不能获取控制权限。
         if (
@@ -9071,11 +9237,6 @@ export function createBotsService(
           });
         return [];
       }
-      // 机器人生成的 slash/审批文字只能作为输入材料，不能进入控制分支。
-      const commandType =
-        message.senderType === "app"
-          ? "message"
-          : parseBotCommand(message.commandText ?? message.text).type;
       const isGroupControl =
         message.actor.chatType === "group" &&
         (Boolean(message.elicitationResponse) ||
@@ -9872,8 +10033,8 @@ export function createBotsService(
               return [createOutbound(message.actor, msg(auth.locale, "noActiveTask"))];
             }
             try {
-              const zcodeTaskService = await resolveZCodeTaskServiceForContext(auth.context);
               if (auth.context.group?.threadId) {
+                const zcodeTaskService = await resolveZCodeTaskServiceForContext(auth.context);
                 if (!zcodeTaskService.readBotTopicExecution)
                   throw new Error("Topic runtime control is unavailable");
                 const executionId = await zcodeTaskService.readBotTopicExecution({
@@ -9882,7 +10043,24 @@ export function createBotsService(
                   workspaceIdentity: auth.context.workspaceIdentity,
                 });
                 if (executionId) await stopTopicRun(auth.context, executionId.executionId);
-              } else await zcodeTaskService.stopGeneration({ taskId: auth.context.activeTaskId });
+              } else {
+                const current = streamSubscriptions.get(taskStreamKey(auth.context, message.actor));
+                if (!requestedStop || current?.stopTarget !== requestedStop) {
+                  return [
+                    createOutbound(
+                      message.actor,
+                      auth.locale === "en-US"
+                        ? "Stop not sent: the original execution could not be confirmed. Check the task status."
+                        : "未执行停止：无法确认原来的执行轮次，请查看任务状态。",
+                    ),
+                  ];
+                }
+                // 保留观察时的连接租约和执行 ID。即使 CLI 收到时刚好换轮，也只能拒绝旧目标。
+                await requestedStop.service.stopGeneration({
+                  taskId: auth.context.activeTaskId,
+                  expectedForegroundExecutionId: requestedStop.executionId,
+                });
+              }
             } catch (error) {
               const messageText = error instanceof Error ? error.message : String(error);
               return [
@@ -9892,8 +10070,12 @@ export function createBotsService(
                 ),
               ];
             }
-            runningTasks.delete(auth.context.activeTaskId);
-            stopTyping(auth.context.activeTaskId);
+            // 普通 stop 的 void 回执也可能是换轮后的 noop，不能据此清理新一轮；
+            // 只有话题的 stopAndWait 路径等待了目标终态。普通任务由流终态收口。
+            if (auth.context.group?.threadId) {
+              runningTasks.delete(auth.context.activeTaskId);
+              stopTyping(auth.context.activeTaskId);
+            }
             await broadcastTaskListChange(auth.context, auth.context.activeTaskId, "updated");
             // 群聊成功停止只更新状态，避免状态卡再次触发机器人互答。
             return auth.context.group

@@ -116,7 +116,16 @@ function lookupFact(facts: SessionIndex["facts"], source: PersistentCommandFactS
   if (!fact && source !== "discarded") return undefined;
   const committed = facts.transcript.get(id) ?? facts.timeline.get(id) ?? facts.child.get(id);
   const candidate = source === "discarded" ? committed ?? fact : fact;
-  if (!candidate || candidate.status !== "accepted" || candidate.result) return candidate;
+  if (!candidate || candidate.status !== "accepted") return candidate;
+  const ledger = facts.discarded.get(id);
+  // 只有 transcript 增量能作为用户输入已消费的证据，迟到的接纳 ACK 不能冲销账本。
+  if (ledger?.status === "failed" && (!candidate.result || candidate.result.type === "inputAccepted")) {
+    const promotion = facts.transcript.get(id);
+    if (ledger.reasonCode === OUTCOME_UNKNOWN && promotion?.status === "accepted" &&
+        promotion.result?.type === "inputAccepted") return promotion;
+    return ledger;
+  }
+  if (candidate.result) return candidate;
   // 落盘后桥接还会送精简 marker；不能盖过原始结果、失败、取消或未决账本。
   for (const other of SOURCES) {
     const receipt = facts[other].get(id);

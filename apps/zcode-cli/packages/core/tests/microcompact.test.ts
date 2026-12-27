@@ -81,6 +81,7 @@ describe("local microcompact", () => {
     const last = round("b", "newest result");
     const grouped = { ...first[0]!, compactGroupKey: "one" };
     const invalid: RuntimeMessageEntry[][] = [
+      [grouped, first[1]!, grouped, first[1]!, ...last],
       [grouped, first[1]!, ...last, { ...grouped, message: { role: "assistant", content: "split" } }],
       [...first, ...last, round("pending", "missing")[0]!],
       [...first, ...last, { message: { role: "user", toolName: "Read", content: "no ID" } }],
@@ -91,6 +92,48 @@ describe("local microcompact", () => {
     const input = { message: { role: "user" as const, content: "actual prompt" } };
     const legacy = { message: { ...first[1]!.message, role: "user" as const } };
     expect(getTrailingRuntimeUserEntries([first[0]!, legacy, input])).toEqual([input]);
+  });
+
+  it("reads each projected source once and skips malformed raw histories before rendering", () => {
+    const entries = [...round("old", "long result ".repeat(200)), ...round("new", "kept")];
+    const messages = entries.map((entry) => entry.message);
+    const reads: number[] = [];
+    const result = maybeLocalMicrocompactMessages({
+      config, messages, resolvePairMessage: (index) => {
+        reads.push(index);
+        return entries[index]!.message;
+      },
+    });
+    expect(result.payload?.clearedToolCallIds).toEqual(["old"]);
+    expect(reads).toEqual([0, 1, 2, 3]);
+    for (const toolCalls of [{}, [null], [{ id: "missing-name", input: {} }]]) {
+      const broken: RuntimeMessageEntry[] = [
+        ...entries, { message: { role: "assistant", content: "", toolCalls: toolCalls as never } },
+        { message: { role: "tool", content: "done", toolCallId: "missing-name" } },
+      ];
+      expect(maybeLocalMicrocompactRuntimeEntries({ config, entries: broken }).entries).toBe(broken);
+    }
+  });
+
+  it("does not mistake a caption next to a tool reference for a preserved Read body", async () => {
+    const path = resolve("mixed.txt");
+    const state: ReadFileStateMap = new Map();
+    state.set(createReadFileStatePathKey(path), { path, sourceTool: "Read", isPartialView: false, readAt: new Date(0) });
+    const restored: string[] = [];
+    await buildPostCompactFileRestore({
+      readFileState: state,
+      preservedEntries: [
+        createRuntimeAssistantEntry("", [{ id: "a", name: "Read", input: { file_path: path } }]),
+        createRuntimeToolResultEntry("a", "Read", [
+          { type: "text", text: "see referenced tool" }, { type: "tool_reference", toolName: "Read" },
+        ], false),
+      ],
+      readFiles: async (paths) => {
+        restored.push(...paths);
+        return paths.map(() => ({ type: "skipped" as const }));
+      },
+    });
+    expect(restored).toEqual([path]);
   });
 
   it("does not let identical provider wrappers hide a mismatched target in the retained tail", () => {
@@ -181,6 +224,30 @@ describe("local microcompact", () => {
     expect(restored).toEqual(["failed", "empty", "ref", "pending"].map((name) => resolve(workingDirectory, name)));
   });
 
+  it("does not suppress a restore using a Read from noncontiguous response fragments", async () => {
+    const path = resolve("invalid-fragments.txt");
+    const state: ReadFileStateMap = new Map();
+    state.set(createReadFileStatePathKey(path), {
+      path, sourceTool: "Read", isPartialView: false, readAt: new Date(0),
+    });
+    const first = createRuntimeAssistantEntry("", [{ id: "read", name: "Read", input: { file_path: path } }]);
+    const restored: string[] = [];
+    await buildPostCompactFileRestore({
+      preservedEntries: [
+        { ...first, compactGroupKey: "split" },
+        createRuntimeToolResultEntry("read", "Read", "previous body", false),
+        createRuntimeAssistantEntry("another response", []),
+        { ...createRuntimeAssistantEntry("late fragment", []), compactGroupKey: "split" },
+      ],
+      readFileState: state,
+      readFiles: async (paths) => {
+        restored.push(...paths);
+        return paths.map(() => ({ type: "skipped" as const }));
+      },
+    });
+    expect(restored).toEqual([path]);
+  });
+
   it("keeps the actual artifact reference, size and no preview after pressure", () => {
     const content = formatGenericPersistedOutputContent({
       content: "large preview".repeat(800),
@@ -214,6 +281,23 @@ describe("local microcompact", () => {
     const result = maybeLocalMicrocompactRuntimeEntries({ config: { ...config, minTokenSavings: 0 }, entries });
     expect(result.payload).toBeUndefined();
     expect(result.entries).toBe(entries);
+  });
+
+  it("estimates long mixed blocks without materializing joined history or rounding per block", () => {
+    const chunk = "长正文".repeat(100);
+    const repeats = 2_000;
+    const content = Array.from({ length: repeats }, () => [
+      { type: "reasoning" as const, text: "r" },
+      { type: "text" as const, text: "" },
+      { type: "text" as const, text: chunk },
+    ]).flat();
+    // 估算只需要长度；避免 map/filter/join 产生与多块正文同大的临时字符串。
+    Object.defineProperty(content, "map", { value: () => { throw new Error("copied all blocks"); } });
+    const chars = (chunk.length + 1) * repeats + (repeats * 2 - 1) * 2;
+    expect(estimateMessageTokens([
+      { role: "assistant", content, toolCalls: [{ name: "Read", input: {} }] },
+      { role: "user", content: "x" },
+    ])).toBe(Math.ceil((chars + "Read{}".length) / 3) + 1);
   });
 
   it("counts reasoning consistently in runtime-entry estimates", () => {

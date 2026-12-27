@@ -240,7 +240,7 @@ function CacheObservationDetails({
                 {prefixEstimates.map(([label, tokens]) => (
                   <span key={label}>
                     {intl.formatMessage({ id: label })}{" "}
-                    <span className="font-mono tabular-nums">{numberFormatter.format(tokens)}</span>
+                    <span className="font-mono tabular-nums">≈{numberFormatter.format(tokens)}</span>
                   </span>
                 ))}
               </dd>

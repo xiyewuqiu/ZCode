@@ -1,5 +1,6 @@
 import type { WorkflowRunProgressEnvelope } from "@zcode/shared/zcode-protocol-v4";
 import type {
+  BuiltinZCodeSlashCommandHelpEntry,
   ContextStatusSnapshot,
   ModelSelection,
   PromptEnhanceRequest,
@@ -336,12 +337,10 @@ export type TuiServices = {
   contextService?: TuiContextService;
 };
 
-export type TuiSlashCommandSuggestion = {
-  aliases?: readonly string[];
-  name: string;
-  summary: string;
-  usage: string;
-};
+export type TuiSlashCommandSuggestion = Pick<
+  BuiltinZCodeSlashCommandHelpEntry,
+  "aliases" | "name" | "summary" | "usage"
+>;
 
 export type TuiModelOption = ZCodeModelOption;
 

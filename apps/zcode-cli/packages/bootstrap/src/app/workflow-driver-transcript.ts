@@ -66,6 +66,8 @@ export async function seedActorSession(
     targetSessionId: sessionId,
   });
   if (copied === undefined && journaledSessionId !== undefined) return;
+  // 种子复制期间兄弟可能已触发 ProviderStop，旧会话不能再发起重挂。
+  input.assertOpen();
   await runtime.resumeFromStore();
 }
 

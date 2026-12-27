@@ -1,5 +1,12 @@
 import { SOURCE_SERVER_STOP_FAILED_ERROR_CODE } from "@zcode/shared";
-import { SERVER_STOP_WAIT_TIMEOUT_MS, type ServerStatus } from "../contracts.js";
+import {
+  CORE_STOP_GRACE_TIMEOUT_MS,
+  SERVER_STOP_WAIT_TIMEOUT_MS,
+  serverStatusSchema,
+  updateStopResultSchema,
+  type ReleaseManifest,
+  type ServerStatus,
+} from "../contracts.js";
 import { isControlEndpointUnavailable, requestControl } from "../ipc/controlClient.js";
 import { DataRootLock } from "./lock.js";
 import type { ServerLayout } from "./paths.js";
@@ -29,6 +36,7 @@ export async function waitForServerStopped(
   layout: ServerLayout,
   minUpdatedAt = 0,
   requireFreshSnapshot = false,
+  handoff?: { generation: number; supervisorPid: number; version: string },
 ): Promise<void> {
   // Bug 原因：旧的 6 秒上限短于 Supervisor 的 5 秒宽限 + 强杀等待；Core 走 SIGKILL 路径时
   // Supervisor 仍会正常 stopped，等待方却先超时，update handoff 因此误报失败。
@@ -45,6 +53,15 @@ export async function waitForServerStopped(
     const lockReleased = lockInspection.state === "missing" || lockInspection.state === "stale";
     const stopped = isStoppedServerStatus(persisted.status);
     const freshSnapshot = persisted.status !== null && persisted.status.updatedAt > minUpdatedAt;
+    // 新 owner 即使也写出了 stopped，也不能替先前请求确认交接；普通 stop 仍允许重复收尾。
+    if (handoff && (
+      (lockInspection.state === "active" && lockInspection.pid !== handoff.supervisorPid) ||
+      (freshSnapshot && stopped && (persisted.status?.state !== "stopped" ||
+        persisted.status.generation !== handoff.generation || persisted.status.version !== handoff.version ||
+        persisted.status.pid !== null))
+    )) {
+      throw new Error("Server ownership changed while waiting for update handoff");
+    }
     // 本次 stop 之后写出的 stop-failed 是终态：Supervisor 继续持锁且不会再自行停止，
     // 继续轮询只会把明确的失败拖成 20 秒超时。
     if (requireFreshSnapshot && freshSnapshot && persisted.status?.state === "stop-failed") {
@@ -84,12 +101,12 @@ export async function readStatusForStopWithoutControl(
 /**
  * 停止现有 Supervisor 并等待停止完成，是 CLI 内唯一的“停止并等待”实现。
  *
- * 读取停止前 status 作为基线 → 锁缺失或 stale 视为已停止 → 向 control 发 stop →
- * 等到 data-root 锁释放且 status 为比基线新的 stopped。`operation` 只用于错误文案。
+ * 普通停止允许离线和重复停止；自动交接必须由仍然持锁的目标代确认，不能走普通 stop 的兜底。
  */
 export async function stopSupervisorAndWait(
   layout: ServerLayout,
   operation: string,
+  updateTarget?: ReleaseManifest,
 ): Promise<void> {
   const persisted = await readPersistedStatusDetailed(layout);
   if (persisted.state === "invalid" || persisted.state === "unreadable") {
@@ -101,6 +118,28 @@ export async function stopSupervisorAndWait(
     throw new Error(
       `Cannot verify Server lock before ${operation} (${describeLockInspection(lockInspection)})`,
     );
+  }
+  if (updateTarget) {
+    if (lockInspection.state !== "active") throw new Error(`No confirmed Server owner for ${operation}`);
+    // status 只定位本次要停的代，不能以零任务代替 Core 的条件停机。旧端拒绝、超时、
+    // 断连或错代都必须原地失败，不能落入下方的普通 stop / 已停止推断。
+    const status = serverStatusSchema.parse(await requestControl(layout.controlEndpoint, { command: "status" }));
+    if (status.state !== "ready" || status.pid === null || status.version !== updateTarget.version) {
+      throw new Error(`Server is not running the expected candidate for ${operation}`);
+    }
+    const owner = {
+      supervisorPid: lockInspection.pid,
+      generation: status.generation,
+      version: updateTarget.version,
+    };
+    const result = updateStopResultSchema.parse(await requestControl(
+      layout.controlEndpoint,
+      { command: "stop-for-update", ...owner, releaseId: updateTarget.releaseId },
+      CORE_STOP_GRACE_TIMEOUT_MS + SERVER_STOP_WAIT_TIMEOUT_MS,
+    ));
+    if (result.generation !== owner.generation) throw new Error(`Wrong Server generation for ${operation}`);
+    await waitForServerStopped(layout, baselineUpdatedAt, true, owner);
+    return;
   }
   // 没有存活的锁持有者就没有可停止的 Supervisor；残留的 control socket 会被下一任 Supervisor 清理。
   if (lockInspection.state === "missing" || lockInspection.state === "stale") return;

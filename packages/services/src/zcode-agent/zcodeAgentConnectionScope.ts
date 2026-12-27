@@ -1,6 +1,5 @@
 /* eslint-disable max-lines -- 三类 V4 topic 的同构 connection ownership 生命周期集中在单一 facade。 */
-// V4 connection-scoped service facade：每个 RPC attachment 独立持有 subscription
-// ownership；base service 仍只转发 CLI 事实，不在 host/main/relay 复制业务状态。
+// 每个 RPC attachment 独立持有握手事实、订阅路由与流控状态，不复制 CLI 的会话投影或命令队列。
 import { Emitter, Event as RpcEvent, type Event, type IDisposable } from "@zcode/rpc";
 import { workspaceRoutePathKey } from "@zcode/shared";
 import {
@@ -28,15 +27,12 @@ import { createSourceSessionWrites } from "./sourceSessionWrites.js";
 
 export type ZCodeAgentV4ClientMode = "desktop-continuous" | "web-remote-replayable";
 
+/** Host 选择连接身份和模式；终端能力取自握手，可信中继转发下游声明。 */
 export interface ZCodeAgentV4ConnectionContext {
   connectionId: string;
   clientMode: ZCodeAgentV4ClientMode;
   role?: "terminal-client" | "trusted-host-relay";
-  /**
-   * 这条连接的 clientHello 声明了认得 `workflowRun.*` 键级增量。与 `clientMode` 同族：
-   * 由本 facade 从握手事实写出，订阅入参里的同名字段一律被清掉——一个客户端认不认得增量
-   * 是**连接**的事实，不是某一次订阅可以自选的口味。缺席 = 按旧消费者处理。
-   */
+  /** 仅明确声明支持时才下发 workflowRun.* 键级增量，否则使用兼容编码。 */
   workflowRunDeltas?: boolean;
   pluginDiscoveryUi?: boolean;
   historyFirst?: boolean;
@@ -49,6 +45,7 @@ type TrustedConnectionCarrier = {
   [TRUSTED_CONNECTION_FIELD]?: ZCodeAgentV4ConnectionContext;
 };
 
+/** 中继退订时用于区分同名 subscriptionId 的下游路由。 */
 export interface TrustedZCodeAgentV4UnsubscribeRoute {
   topic: string;
   connectionId: string;
@@ -58,6 +55,7 @@ type TrustedUnsubscribeRouteCarrier = {
   [TRUSTED_UNSUBSCRIBE_ROUTE_FIELD]?: TrustedZCodeAgentV4UnsubscribeRoute;
 };
 
+/** 只提取内部路由字段，订阅归属仍由当前连接的路由表校验。 */
 export function readTrustedZCodeAgentV4UnsubscribeRoute(
   value: unknown,
 ): TrustedZCodeAgentV4UnsubscribeRoute | null {
@@ -102,8 +100,7 @@ function withTrustedConnection<T extends object>(
   const forwarded: Record<string, unknown> = {
     ...(value as unknown as Record<string, unknown>),
   };
-  // 共享 service 暴露在多个 RPC port 上时，调用方曾能传 profile，且所有
-  // port 共用 workspace fan-out。facade 必须先清掉所有可伪造字段，再写 host 真值。
+  // 修复原因：不同端口共用服务，不能让调用参数选择投递模式或冒用其他连接。先清理再写入可信值。
   delete forwarded[TRUSTED_CONNECTION_FIELD];
   delete forwarded["connectionId"];
   delete forwarded["clientMode"];
@@ -155,7 +152,7 @@ function workspaceRouteKey(target: ZCodeAgentWorkspaceTarget): string {
 }
 
 function workspaceTarget(target: ZCodeAgentWorkspaceTarget): ZCodeAgentWorkspaceTarget {
-  // 原先重建退订和背压参数时丢了连接句柄，导致清理请求脱离订阅时的远端路由。
+  // 修复原因：重建退订和流控参数时丢失远端连接句柄，会让清理脱离原订阅的路由。
   const workspaceIdentity = target.workspaceIdentity?.trim();
   const remoteSessionId = target.remoteSessionId?.trim();
   return {
@@ -272,16 +269,18 @@ function createHello(context: ZCodeAgentV4ConnectionContext): HelloMessage {
   };
 }
 
+/** 单个 attachment 的对外服务及其私有控制面，不可在多条连接间复用。 */
 export interface ZCodeAgentConnectionScope {
   readonly service: IZCodeAgentService;
   /** 仅 Source HTTP 装配：业务 RPC 通过同一连接的写门，不把连接保存在共享服务中。 */
   readonly bindSourceChannels?: ReturnType<typeof createSourceSessionWrites>["bindSourceChannels"];
   /** MessagePort/transport sideband only；不是 UI-facing RPC。 */
   setTransportFlowState(state: V4ConnectionFlowState): Promise<void>;
+  /** 先封闭准入和帧投递，再按序排空流控、关闭连接路由并清理订阅。 */
   dispose(): Promise<void>;
 }
 
-/** 为单个 host/server RPC attachment 建立可信 V4 facade。 */
+/** 为单个 RPC attachment 建立可信服务；只有显式注入 sourceAgent 才装配 Source 写入通道。 */
 export function createZCodeAgentConnectionScope(
   base: IZCodeAgentService,
   context: ZCodeAgentV4ConnectionContext,
@@ -541,8 +540,7 @@ export function createZCodeAgentConnectionScope(
       pending.frames.length + 1 > MAX_PENDING_OWNERSHIP_FRAMES ||
       pending.stagedBytes + bytes > MAX_PENDING_OWNERSHIP_BYTES
     ) {
-      // 旧 ACK staging 超限时 shift 最旧帧，会把一个
-      // logical frame 变成永久缺片。溢出必须清空整批并显式失败。
+      // 修复原因：逐帧淘汰会让逻辑帧永久缺片。ACK 前暂存超限时整批作废并明确失败。
       pending.frames.length = 0;
       pending.stagedBytes = 0;
       pending.overflowReason = "fault.subscription.initialFrameStagingOverflow";
@@ -710,9 +708,7 @@ export function createZCodeAgentConnectionScope(
     }
     const route = routedFrameEvents.get(routedEventKey(entry.kind, entry.target));
     if (!route) return;
-    // CLI notification 可能先于 RPC subscribe response 抵达 host。旧实现
-    // 直到 await 返回才登记 owner，早帧会被永久丢弃；同 topic 双端 pending 时也不能
-    // 猜 owner。ACK 后只释放 ACK subscriptionId 对应帧，保留原到达顺序。
+    // 修复原因：CLI 帧可能先于订阅应答抵达。不能按 topic 猜归属，ACK 后只按到达顺序释放匹配的帧。
     for (const frame of pending.frames) {
       if (frame.subscriptionId === subscriptionId && ownsFrame(entry.kind, entry.target, frame)) {
         route.emitter.fire(frame);
@@ -728,6 +724,9 @@ export function createZCodeAgentConnectionScope(
     // runtime 内 subscription 已全部消失；本地 owner 直接 forget，不向新 runtime 清理。
     for (const entry of owned.values()) {
       if (workspaceKey(entry.target) === invalidatedWorkspaceKey) forget(entry);
+    }
+    for (const [key, route] of attachmentFlowRoutes) {
+      if (workspaceKey(route.target) === invalidatedWorkspaceKey) attachmentFlowRoutes.delete(key);
     }
     for (const key of forwardedFlowStateByRoute.keys()) {
       if (key.startsWith(`${invalidatedWorkspaceKey}\0`)) {
@@ -748,26 +747,20 @@ export function createZCodeAgentConnectionScope(
   };
 
   const hasRuntimeLifecycle = Boolean(base.onAgentRuntimeLifecycle);
-  const hasPendingRuntime = (invalidatedWorkspaceKey: string): boolean =>
-    [...pendingByOwnership.values()].some((group) =>
-      [...group].some((pending) => workspaceKey(pending.target) === invalidatedWorkspaceKey),
-    );
+  // pending 与写入比较的是 invalidationEpochs，不是发布代号。即使冷启动仍在等待 ACK，也必须
+  // 记录新代水位，否则旧 unavailable 或同代重复通知会误撤新的路由与授权。
+  const unavailableGeneration = new Map<string, number>();
   const runtimeLifecycleDisposable = base.onAgentRuntimeLifecycle?.((event) => {
     const currentGeneration = runtimeGenerationByWorkspaceKey.get(event.workspaceKey) ?? 0;
     const eventGeneration = event.runtimeIdentity.generation;
+    if (eventGeneration < currentGeneration) return;
     if (event.state === "available") {
-      // 冷启动 subscribe 会先建立 pending，再由同一次 getClient 发布 available；这时
-      // pending 的 0 代是合法的，不能提前写入 1 代，否则 ACK 会被自己判成 stale。
-      // 没有 pending 时才接纳 available 作为当前基线，并保持代次单调递增。
-      if (eventGeneration > currentGeneration && !hasPendingRuntime(event.workspaceKey)) {
-        runtimeGenerationByWorkspaceKey.set(event.workspaceKey, eventGeneration);
-      }
+      runtimeGenerationByWorkspaceKey.set(event.workspaceKey, eventGeneration);
       return;
     }
-    // 旧 runtime 的 unavailable 可能在新一代通知后才抵达；它不能清掉新 owner。
-    if (eventGeneration < currentGeneration) return;
-    // attachment facade 若只监听 restart，runtime 退出但未重启时就会保留旧 owner，
-    // 后续 UI cleanup 会重建 unsubscribe 参数并误走启动型 client；因此 unavailable 直接失效本地 owner。
+    if (unavailableGeneration.get(event.workspaceKey) === eventGeneration) return;
+    unavailableGeneration.set(event.workspaceKey, eventGeneration);
+    // 修复原因：只监听重启会在退出后残留 owner，迟到退订甚至会启动新进程。unavailable 即撤销本地归属。
     invalidateWorkspaceRuntime(event.workspaceKey, eventGeneration);
   });
   const runtimeRestartDisposable = hasRuntimeLifecycle
@@ -797,6 +790,15 @@ export function createZCodeAgentConnectionScope(
     };
     verify();
     return verify;
+  };
+
+  // worktree 也是由外部提交原始信封；在异步检出前和直送使用同一套来源与握手检查。
+  const assertExternalCommand = (envelope: { type: string; payload: unknown; clientId: string }) => {
+    assertReady();
+    if (carriesExtensionInputSource(envelope)) throw new Error("fault.command.extensionSourceUntrusted");
+    if (role === "terminal-client" && envelope.clientId !== boundClientId) {
+      throw new Error("fault.command.clientMismatch");
+    }
   };
 
   const overrides: Partial<IZCodeAgentService> = {
@@ -860,23 +862,9 @@ export function createZCodeAgentConnectionScope(
       await base.setConnectionFlowStateV4(withTrustedConnection(params, forwarded));
     },
     async sendConversationCommandV4(params) {
-      assertOpen();
-      // extension 来源只由扩展网关经 app-control 注入（docs/plugins/extension-host.md §17.8）；app-control 直接调
-      // 基础 agent 服务，不经任何连接作用域。渲染进程、手机与 relay 的命令都从这里进入，带这个来源就是伪造。
-      if (carriesExtensionInputSource(params.envelope)) {
-        throw new Error("fault.command.extensionSourceUntrusted");
-      }
-      if (role === "terminal-client") {
-        assertReady();
-        if (params.envelope.clientId !== boundClientId) {
-          // 旧 facade 未覆盖 command 入口，未握手调用与伪造 clientId 都会
-          // 直达 CLI；静默覆盖又会破坏 command 幂等归属，因此明确拒绝不一致。
-          throw new Error("fault.command.clientMismatch");
-        }
-      }
-      // command 过去只校验 envelope.clientId，却没有像订阅、附件一样注入
-      // host 真值，导致 mobile 可伪造顶层 clientMode，且 relay 下游身份在 command 链路丢失。
-      // envelope 仍原样透传；可信连接上下文只通过 host 内部 carrier 传给 base service。
+      assertExternalCommand(params.envelope);
+      // 修复原因：只校验信封 clientId 仍允许伪造顶层模式，也会丢失中继的下游身份。
+      // 不改命令信封，另由内部字段携带可信连接。
       return (sourceWrites ?? base).sendConversationCommandV4(
         withTrustedConnection(params, forwardedConnection(params)),
       );
@@ -1172,7 +1160,7 @@ export function createZCodeAgentConnectionScope(
   const sourceWrites = sourceAgent
     ? createSourceSessionWrites(
         base, sourceAgent, ownerLifetime, assertReady, overrides,
-        (params) => withTrustedConnection(params, forwardedConnection(undefined)), runtimeEpoch,
+        (params) => withTrustedConnection(params, forwardedConnection(undefined)), runtimeEpoch, assertExternalCommand,
       )
     : undefined;
   if (sourceWrites) Object.assign(overrides, sourceWrites.overrides);
@@ -1223,6 +1211,7 @@ export function createZCodeAgentConnectionScope(
     runtimeLifecycleDisposable?.dispose();
     runtimeRestartDisposable?.dispose();
     runtimeGenerationByWorkspaceKey.clear();
+    unavailableGeneration.clear();
     attachmentFlowRoutes.clear();
     forwardedFlowStateByRoute.clear();
     await Promise.allSettled([
@@ -1244,5 +1233,5 @@ export function createZCodeAgentConnectionScope(
   return scope;
 }
 
-// Share RPC 复用同一内部 carrier 写入规则，不能复制一套连接身份拼装。
+/** App 控制与扩展会话控制等 Host 内部调用复用同一套可信连接注入规则。 */
 export { withTrustedConnection as withTrustedZCodeAgentV4Connection };

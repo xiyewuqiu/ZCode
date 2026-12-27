@@ -7,7 +7,7 @@ export const enUS: ZCodeCopy = {
       localeUnsupported: (value) =>
         `Unsupported --locale value: ${value}. Supported locales: en-US, zh-CN, auto.`,
     },
-    help: (version) => `zcode ${version}
+    help: (version, slashCommands = "  Use /help in the TUI to list available commands.") => `zcode ${version}
 
 Usage:
   zcode [command] [options]
@@ -15,13 +15,18 @@ Usage:
 With no command, zcode opens the full-screen TUI.
 
 Commands:
-  app-server Run the ZCode Protocol stdio app server
-  commands   List custom slash commands (\`commands list\`)
+  app-server  Run the ZCode Protocol stdio server (alias: agent-server)
+    --stdio  Use stdio transport; --prepare-storage  Prepare storage only
+  commands [list|inspect <name>]  List or inspect custom slash commands
   doctor     Inspect runtime and packaging assumptions
+  help       Show command-line help
+  hooks trust [status|review|grant|revoke]  Manage workspace hook trust; see hooks trust --help
   login [zai|bigmodel]  Sign in through browser authorization
   logout     Remove the shared Z.AI login credentials
+  plan       Manage a workspace plan: create|validate|show|claim|checkpoint|fail|recover|complete|amend
+  plan run <planId> [<taskId> <actorId> <expectedVersion>] --workflow-mode onDemand
   plugins    Manage plugins and marketplaces (\`plugins list|install|uninstall|enable|disable|update|validate|marketplace ...\`; alias: plugin)
-  skills     List local skills (\`skills list\`)
+  skills [list|inspect <name>]  List or inspect local skills
   tui        Open the terminal UI
   version    Print the CLI version
 
@@ -29,6 +34,7 @@ Options:
   -h, --help       Show help
   -v, --version    Show version
   -p, --prompt <text>  Run a single prompt without opening the TUI
+  --enhance <text>  Enhance a prompt and print the result without starting a session
   --memory-bench   With --prompt, enable automatic Memory extraction and wait before exiting (requires Memory enabled)
   --browser-use <mode> Enable Browser Use backend (supported: headless)
   --surface <surface>  Presentation surface for headless prompts/app-server: terminal or desktop
@@ -50,29 +56,29 @@ Options:
   --resume <sessionId>  Resume a persisted session by sessionId (sess_...)
   --target <text>  Run or set the session goal in headless mode
   --target-replace Replace any existing session goal set by --target
-  --workflow-mode <mode>  Dynamic workflows for prompts/TUI: disabled, onDemand, or alwaysOn (default: disabled)
+  --workflow-mode <mode>  Dynamic workflows for --prompt, --target, TUI and plan run: disabled, onDemand, or alwaysOn (default: disabled)
   -c, --continue        Resume the latest session for the current directory
   --json           Print machine-readable JSON where supported
+  --output-format <text|json|stream-json>  Standalone prompt output; overrides --json
   --no-browser     Print the OAuth URL without opening a browser
   --no-color       Disable ANSI colors
   --verbose        Print extra diagnostic detail
 
+Plugin options:
+  -s, --scope <user|project>  Select plugin scope
+  --available  Include the marketplace catalog in lists; -a, --all  Disable all plugins
+  --keep-data  Keep data on uninstall; -f, --force  Skip uninstall confirmation
+  --sparse <path>  Check out a path when adding a marketplace; repeat for multiple paths
+
+Service sessions:
+  zcode attach <sessionId> [--read-only]  Attach to a service session; exit detaches only
+  --service --list-sessions [--json]  List service tasks read-only; use /reconnect after disconnecting in TUI
+  --service | --standalone  Require the service or run locally; service -p returns admission only
+  --workspace-identity <identity> --remote-session-id <id>  Remote binding (both required)
+  Discovery: ZCODE_EXTERNAL_API_TOKEN, optional ZCODE_EXTERNAL_API_HOST / ZCODE_EXTERNAL_API_PORT
+
 Slash Commands:
-  /help [command]       Show slash command help
-  /login                Choose Z.AI or BigModel browser login
-  /logout               Remove the shared Z.AI login credentials
-  /compact [instructions]  Compact the current conversation
-  /expert [status|resume|stop|<task>]  Run or manage the expert workflow
-  /dwf [list|cancel|resume]  List, cancel, or resume dynamic workflow runs
-  /fork [latest|checkpointId]  Fork a new session from a workspace checkpoint
-  /mcp [list|status|connect|disconnect]  Show or manage MCP servers
-  /mode [mode]          Show or switch permission mode: build, edit, plan, yolo, or guarded
-  /model [id]           Show or switch the current session model
-  /new                  Start a fresh session in the TUI
-  /resume [sessionId]   Resume a session by sessionId; omit it for latest in cwd
-  /rewind [latest|checkpointId]  Show latest checkpoint or restore workspace files
-  /skill [name] [task]  List skills, or force the next prompt to load one
-  /goal [action]        Show or set the current session goal
+${slashCommands}
 `,
   },
   tui: {

@@ -1,11 +1,5 @@
-import { createAgentStderrTail } from "#src/zcode-agent/agentStderrCollector.js";
-import { spawnWindowsRuntimeHost } from "#src/windows-runtime-host/index.js";
-import { localRuntimeNetworkCapture } from "#src/zcode-agent/localRuntimeNetworkCapture.js";
-import { resolveZCodeAgentSpawnCwd } from "#src/zcode-agent/zcodeAgentSpawnCwd.js";
-import type { ZCodeAgentStorageStartupSnapshot } from "#src/zcode-agent/zcodeAgent.js";
 /* eslint-disable max-lines -- zcodeAgentProcessManager 集中维护 agent 子进程启动、复用、空闲探测和 runtime identity，拆分会扩大进程生命周期状态同步面 */
-import { spawn } from "node:child_process";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -16,7 +10,6 @@ import {
   ZCODE_CONTEXT_INDEX_ROOT_ENV,
   resolveSharedContextIndexRootDir,
 } from "@zcode/shared/node";
-import { getAppConfigDir, getDataBaseDir, getZCodeDataRootDir } from "#src/paths.js";
 import {
   parseZCodeProcessDiagnostic,
   ZCODE_AGENT_LIFECYCLE_LOG_MARKER,
@@ -36,22 +29,28 @@ import {
   resolveWorkspaceKey,
   resolveZCodeRuntimeEnv,
   sanitizeZCodeRuntimeEnv,
+  sameWorkspaceRoutePath,
   workspaceCheckIdleResultSchema,
   zcodeProtocolMethods,
 } from "@zcode/shared";
+import { createServiceLogger, getLogErrorName } from "#src/logger/serviceLogger.js";
+import { getAppConfigDir, getDataBaseDir, getZCodeDataRootDir } from "#src/paths.js";
+import { shouldSpawnInDetachedProcessGroup } from "#src/process/processTreeTerminator.js";
+import type { RuntimeProcessLifecycleReporter } from "#src/process/runtimeProcessLifecycle.js";
+import { buildAgentWorkspaceIdentityEnv } from "#src/runtime-tools/agentProxyEnv.js";
 import {
   findZCodeAgentRuntimeBinary,
   findZCodeAgentRuntimeNodeBundle,
-} from "../runtime-tools/providerRuntimeResolver.js";
-import { isEffectiveDevelopmentNodeEnv } from "#src/runtime-tools/nodeEnv.js";
-import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import { ZCodeProtocolClient } from "./zcodeProtocolClient.js";
-import { ZCodeStdioTransport } from "./zcodeStdioTransport.js";
-import { readZCodeStdioTapDevState } from "./zcodeStdioTapDevConfig.js";
+} from "#src/runtime-tools/providerRuntimeResolver.js";
+import { spawnWindowsRuntimeHost } from "#src/windows-runtime-host/index.js";
+import { createAgentStderrTail } from "./agentStderrCollector.js";
+import { localRuntimeNetworkCapture } from "./localRuntimeNetworkCapture.js";
+import type { ZCodeAgentStorageStartupSnapshot } from "./zcodeAgent.js";
 import type { ZCodeAgentPresentationSurface } from "./zcodeAgentPresentationSurface.js";
-import { shouldSpawnInDetachedProcessGroup } from "../process/processTreeTerminator.js";
-import type { RuntimeProcessLifecycleReporter } from "../process/runtimeProcessLifecycle.js";
-import { buildAgentWorkspaceIdentityEnv } from "../runtime-tools/agentProxyEnv.js";
+import { resolveZCodeAgentSpawnCwd } from "./zcodeAgentSpawnCwd.js";
+import { ZCodeProtocolClient } from "./zcodeProtocolClient.js";
+import { readZCodeStdioTapDevState } from "./zcodeStdioTapDevConfig.js";
+import { ZCodeStdioTransport } from "./zcodeStdioTransport.js";
 
 export interface ZCodeAgentCommand {
   /** 本地配套 CLI bundle 的存储专用 Worker 入口；远端/自定义命令不推断能力。 */
@@ -76,6 +75,13 @@ export type ZCodeAgentCommandResolver = (
 ) => Promise<ZCodeAgentCommand | null> | ZCodeAgentCommand | null;
 
 type RuntimeWorkspace = { workspacePath: string; workspaceIdentity?: string; remoteSessionId?: string };
+
+/** 复用 Worker 前同时核对已选执行目录和远端连接代；不能只凭 workspace identity/path 猜测同一执行环境。 */
+function sameRuntimeWorkspace(left: RuntimeWorkspace, right: RuntimeWorkspace): boolean {
+  return sameWorkspaceRoutePath(left.workspacePath, right.workspacePath) &&
+    (left.remoteSessionId?.trim() || null) === (right.remoteSessionId?.trim() || null);
+}
+
 const SHARED_TASK_RUNTIME_KEY = "shared-local-tasks";
 interface RuntimeBinding {
   workspace: RuntimeWorkspace;
@@ -88,6 +94,10 @@ interface RuntimeBinding {
 interface AllocationFlight<T> {
   controller: AbortController;
   promise: Promise<T>;
+}
+
+interface WorkspaceAllocation extends AllocationFlight<RuntimeBinding> {
+  workspace: RuntimeWorkspace;
 }
 
 interface RuntimeStart extends AllocationFlight<ManagedZCodeAgentProcess> {
@@ -251,9 +261,7 @@ export interface ZCodeAgentRuntimeRestartedEvent {
   runtimeIdentity: ZCodeAgentRuntimeIdentity;
 }
 
-export interface ZCodeAgentRuntimeLifecycleEvent {
-  workspacePath: string;
-  workspaceIdentity?: string;
+export interface ZCodeAgentRuntimeLifecycleEvent extends RuntimeWorkspace {
   workspaceKey: string;
   runtimeIdentity: ZCodeAgentRuntimeIdentity;
   state: "available" | "unavailable";
@@ -295,25 +303,14 @@ interface ZCodeAgentSpawnPreflight {
   cwdExists: boolean;
 }
 
-const serviceLog = createServiceLogger("zcode-agent");
+const logger = createServiceLogger("zcode-agent");
 
-const log = (...args: unknown[]) => serviceLog.info(undefined, ...args);
-const warnLog = (...args: unknown[]) => serviceLog.warn(undefined, ...args);
-const errorLog = (...args: unknown[]) => serviceLog.error(undefined, ...args);
-
-// 裸 key 和凭据必须在跨进程诊断和生产日志之前遮盖。规则与 desktop main 上报前共用一份：
-// 这里曾自带一套、先做赋值替换，把 `Authorization: Bearer <token>` 的 `Bearer` 换掉后，
-// main 再也认不出 token，token 随 errorStack 上报到 ARMS。
-function redactAgentDiagnostic(value: string): string {
-  return redactAgentDiagnosticSecrets(value);
-}
-
-const debugLog = (...args: unknown[]) => {
-  if (!isEffectiveDevelopmentNodeEnv()) {
-    return;
-  }
-  serviceLog.debug(undefined, ...args);
-};
+// 仅复用文案；每个失败点仍独立创建 Error，保留原调用栈与取消原因。
+const ALLOCATION_CANCELLED_MESSAGE = "ZCode agent workspace allocation was cancelled.";
+const CONNECTION_UNAVAILABLE_MESSAGE = "ZCode agent workspace connection is unavailable.";
+const START_CANCELLED_MESSAGE = "ZCode agent process start was cancelled.";
+const MANAGER_DISPOSED_MESSAGE = "ZCode agent process manager is disposed.";
+const STARTUP_CLEANUP_INCOMPLETE_MESSAGE = "ZCode agent startup cleanup is incomplete.";
 
 function parseArgsJson(raw: string | undefined): string[] | undefined {
   const trimmed = raw?.trim();
@@ -530,7 +527,7 @@ export function wrapZCodeAgentCommandWithStdioTapDevProxy(
 
   const tapScript = findUpward("scripts/dev/zcode-stdio-tap.mjs");
   if (!tapScript) {
-    debugLog("ZCode stdio tap proxy enabled but script not found");
+    logger.debug(undefined, "ZCode stdio tap proxy enabled but script not found");
     return command;
   }
 
@@ -640,8 +637,8 @@ export async function checkWorkerIdle(client: ZCodeProtocolClient): Promise<bool
       canProbeWorker(client)
     );
   } catch (error) {
-    warnLog("ZCode agent idle probe failed; retaining worker", {
-      errorName: error instanceof Error ? error.name : "UnknownError",
+    logger.warn(undefined, "ZCode agent idle probe failed; retaining worker", {
+      errorName: getLogErrorName(error),
     });
     return false;
   } finally {
@@ -652,7 +649,7 @@ export async function checkWorkerIdle(client: ZCodeProtocolClient): Promise<bool
 
 export class ZCodeAgentProcessManager {
   private readonly bindings = new Map<string, RuntimeBinding>();
-  private readonly bindingFlights = new Map<string, AllocationFlight<RuntimeBinding>>();
+  private readonly bindingFlights = new Map<string, WorkspaceAllocation>();
   private readonly closing = new Map<string, Promise<void>>();
   private readonly useSharedTaskRuntime: ZCodeAgentProcessManagerOptions["useSharedTaskRuntime"];
   private readonly processesByWorkspaceKey = new Map<string, ManagedZCodeAgentProcess>();
@@ -675,9 +672,7 @@ export class ZCodeAgentProcessManager {
   }): ZCodeAgentStorageStartupSnapshot | null {
     const binding = this.bindings.get(resolveWorkspaceKey(params));
     if (!binding?.runtimeIdentity || binding.unavailable) return null;
-    if ((binding.workspace.remoteSessionId?.trim() || null) !== (params.remoteSessionId?.trim() || null)) {
-      return null;
-    }
+    if (!sameRuntimeWorkspace(binding.workspace, params)) return null;
     const managed = this.processesByWorkspaceKey.get(binding.processKey);
     return managed?.runtimeIdentity.identity === binding.runtimeIdentity.identity && this.isCurrent(managed)
       ? {
@@ -780,7 +775,7 @@ export class ZCodeAgentProcessManager {
     const flight = this.bindingFlights.get(key);
     if (!flight) return;
     this.bindingFlights.delete(key);
-    flight.controller.abort(new Error("ZCode agent workspace allocation was cancelled."));
+    flight.controller.abort(new Error(ALLOCATION_CANCELLED_MESSAGE));
   }
 
   private async bind(params: RuntimeWorkspace): Promise<RuntimeBinding> {
@@ -791,7 +786,7 @@ export class ZCodeAgentProcessManager {
     const assertCurrent = () => {
       controller.signal.throwIfAborted();
       if (this.disposed || this.bindingFlights.get(key) !== flight) {
-        throw new Error("ZCode agent workspace allocation was cancelled.");
+        throw new Error(ALLOCATION_CANCELLED_MESSAGE);
       }
     };
     // 等旧树清理后必须重读项目归属。等待取消中的启动和旧树核验共用一次恢复预算，
@@ -834,7 +829,8 @@ export class ZCodeAgentProcessManager {
         return binding;
       }
     });
-    const flight: AllocationFlight<RuntimeBinding> = {
+    const flight: WorkspaceAllocation = {
+      workspace: params,
       controller,
       promise: waitForAllocation(controller.signal, allocation),
     };
@@ -852,16 +848,23 @@ export class ZCodeAgentProcessManager {
     return this.processKey(params) === SHARED_TASK_RUNTIME_KEY;
   }
 
-  private assertDisposalRoute(params: RuntimeWorkspace): void {
-    const binding = this.bindings.get(resolveWorkspaceKey(params));
-    // 旧端口的释放不能先让 Service 清掉新注册的订阅，再发现目标早已换代。
-    if (binding && (binding.workspace.remoteSessionId?.trim() || null) !== (params.remoteSessionId?.trim() || null)) {
-      throw new Error("ZCode agent workspace connection is unavailable.");
+  private assertWorkspaceRoute(params: RuntimeWorkspace): void {
+    const key = resolveWorkspaceKey(params);
+    // 未分配完成时也有明确的发起路由；旧端口不能按逻辑键中断新端的分配。
+    const route = this.bindings.get(key)?.workspace ?? this.bindingFlights.get(key)?.workspace;
+    if (route && !sameRuntimeWorkspace(route, params)) {
+      throw new Error(CONNECTION_UNAVAILABLE_MESSAGE);
     }
   }
 
+  /** 未发布或尚在收尾的工作区也不能交给管理进程代删；不触发分配和进程启动。 */
+  hasWorkspaceAllocation(params: RuntimeWorkspace): boolean {
+    const key = resolveWorkspaceKey(params);
+    return this.bindings.has(key) || this.bindingFlights.has(key);
+  }
+
   getRuntimeWorkspaces(params: RuntimeWorkspace): RuntimeWorkspace[] {
-    this.assertDisposalRoute(params);
+    this.assertWorkspaceRoute(params);
     const key = this.processKey(params);
     return [...this.bindings.values()]
       .filter((entry) => entry.processKey === key)
@@ -879,8 +882,8 @@ export class ZCodeAgentProcessManager {
           deliver();
         } catch (error) {
           // 不能从 child 的 exit 监听器抛出，否则后面的诊断回调永远收不到事件。
-          warnLog("ZCode agent runtime event listener failed", {
-            errorName: error instanceof Error ? error.name : "UnknownError",
+          logger.warn(undefined, "ZCode agent runtime event listener failed", {
+            errorName: getLogErrorName(error),
           });
         }
       }
@@ -922,7 +925,9 @@ export class ZCodeAgentProcessManager {
       callback(reporter);
     } catch (error) {
       // 进程生命周期上报是旁路观测，临时失败不得阻断 agent 启动或回收。
-      warnLog("ZCode agent process lifecycle reporter failed", error);
+      logger.warn(undefined, "ZCode agent process lifecycle reporter failed", {
+        errorName: getLogErrorName(error),
+      });
     }
   }
 
@@ -941,7 +946,10 @@ export class ZCodeAgentProcessManager {
       if (managed.idleTimer !== timer) return;
       delete managed.idleTimer;
       void this.reclaimIfIdle(workspaceKey, managed).catch((error) => {
-        warnLog("ZCode agent idle reclamation did not complete", { workspaceKey, error });
+        logger.warn(undefined, "ZCode agent idle reclamation did not complete", {
+          workspaceKey,
+          errorName: getLogErrorName(error),
+        });
       });
     }, this.idleTimeoutMs);
     timer.unref?.();
@@ -1060,7 +1068,7 @@ export class ZCodeAgentProcessManager {
     });
     const drained = managed.treeCleanup.then(() => managed.exitDiagnosticsCompleted);
     await waitForCleanup(drained, deadlineAtMs);
-    log("ZCode agent process cleanup completed", {
+    logger.info(undefined, "ZCode agent process cleanup completed", {
       workspaceKey: managed.runtimeIdentity.workspaceKey,
       pid: managed.runtimePid,
       runtimeIdentity: managed.runtimeIdentity.identity,
@@ -1121,7 +1129,9 @@ export class ZCodeAgentProcessManager {
     try {
       managed.unregisterNetworkCapture?.();
     } catch (error) {
-      warnLog("ZCode agent capture cleanup failed", { errorName: error instanceof Error ? error.name : "UnknownError" });
+      logger.warn(undefined, "ZCode agent capture cleanup failed", {
+        errorName: getLogErrorName(error),
+      });
     }
     delete managed.unregisterNetworkCapture;
     this.reportRuntimeUnavailable(managed);
@@ -1172,16 +1182,20 @@ export class ZCodeAgentProcessManager {
           error,
         };
         if (attempt > 0 || Date.now() >= deadlineAtMs) {
-          errorLog("ZCode agent process cleanup failed", details);
+          logger.error(undefined, "ZCode agent process cleanup failed", details);
           throw error;
         }
-        warnLog(`ZCode agent process cleanup retrying during ${retryScope}`, details);
+        logger.warn(undefined, `ZCode agent process cleanup retrying during ${retryScope}`, details);
       }
     }
   }
 
-  async getClient(params: RuntimeWorkspace): Promise<ZCodeProtocolClient> {
-    if (this.disposed) throw new Error("ZCode agent process manager is disposed.");
+  async getClient(input: RuntimeWorkspace): Promise<ZCodeProtocolClient> {
+    if (this.disposed) throw new Error(MANAGER_DISPOSED_MESSAGE);
+    // 分配只保存路由快照；既不能保留调用载荷，也不能在等待项目判定后被改指到另一个连接。
+    const { workspacePath, workspaceIdentity, remoteSessionId } = input;
+    const params = { workspacePath, workspaceIdentity, remoteSessionId };
+    this.assertWorkspaceRoute(params);
     this.activityRevision += 1;
     this.acquisitionCount += 1;
     try {
@@ -1189,11 +1203,11 @@ export class ZCodeAgentProcessManager {
       const binding = await this.bind(params);
       const processKey = binding.processKey;
       // 同身份并发打开可以合并分配，但不能把先到者的远端连接借给旧端口或本地请求。
-      if ((binding.workspace.remoteSessionId?.trim() || null) !== (params.remoteSessionId?.trim() || null)) {
-        throw new Error("ZCode agent workspace connection is unavailable.");
+      if (!sameRuntimeWorkspace(binding.workspace, params)) {
+        throw new Error(CONNECTION_UNAVAILABLE_MESSAGE);
       }
       if (this.disposed || this.bindings.get(key) !== binding || this.closing.has(processKey)) {
-        throw new Error("ZCode agent workspace allocation was cancelled.");
+        throw new Error(ALLOCATION_CANCELLED_MESSAGE);
       }
       // Windows 的 Job ready/start 之间已经登记了受管子进程，但还不能发命令。
       // 先复用完整的启动 flight，绝不能把仅用于监管的半启动 client 提前借出。
@@ -1214,7 +1228,7 @@ export class ZCodeAgentProcessManager {
         !managed.spawned || !this.isCurrent(managed) || this.bindings.get(key) !== binding ||
         binding.runtimeIdentity?.identity !== managed.runtimeIdentity.identity || binding.unavailable
       ) {
-        throw new Error("ZCode agent process start was cancelled.");
+        throw new Error(START_CANCELLED_MESSAGE);
       }
       return managed.client;
     } finally {
@@ -1267,7 +1281,7 @@ export class ZCodeAgentProcessManager {
     if (!binding?.runtimeIdentity || binding.unavailable) return undefined;
     // 同一 identity 下也可能存在不同远端连接；旧连接不能借给新连接，避免迟到回包
     // 继续落到后继 attachment。调用方未携带 remoteSessionId 时只匹配本地 Worker。
-    if ((binding.workspace.remoteSessionId?.trim() || null) !== (params.remoteSessionId?.trim() || null)) {
+    if (!sameRuntimeWorkspace(binding.workspace, params)) {
       return undefined;
     }
     const managed = this.processesByWorkspaceKey.get(binding.processKey);
@@ -1310,7 +1324,7 @@ export class ZCodeAgentProcessManager {
 
   /** Agent service 首次通过 provider/model 门禁后调用；同一 runtime 只上报一次。 */
   markReady(
-    params: { workspacePath: string; workspaceIdentity?: string },
+    params: RuntimeWorkspace,
     client: ZCodeProtocolClient,
   ): void {
     const managed = this.processesByWorkspaceKey.get(this.processKey(params));
@@ -1336,7 +1350,7 @@ export class ZCodeAgentProcessManager {
       if (this.disposed || this.startingByWorkspaceKey.get(workspaceKey) !== start ||
         (managed && (!this.ownedProcesses.has(managed) || !isWorkerHealthy(managed) ||
           (managed.spawned && !this.isCurrent(managed))))) {
-        throw new Error("ZCode agent process start was cancelled.");
+        throw new Error(START_CANCELLED_MESSAGE);
       }
     };
     assertAdmission();
@@ -1355,7 +1369,7 @@ export class ZCodeAgentProcessManager {
     }
     assertAdmission();
     const effectiveCommand = wrapZCodeAgentCommandWithStdioTapDevProxy(command, workspaceKey);
-    log("ZCode agent command resolved", {
+    logger.info(undefined, "ZCode agent command resolved", {
       workspaceKey,
       command: command.command,
       effectiveCommand: effectiveCommand.command,
@@ -1393,7 +1407,7 @@ export class ZCodeAgentProcessManager {
     // app 以本地开发方式启动时，让 agent 子进程也带上 ZCODE_RUNTIME_ENV=development；
     // 不再传 NODE_ENV，避免用户 shell/runtime 变量影响 ZCode 运行模式或泄漏到 Bash 工具。
     const runtimeEnv = resolveZCodeRuntimeEnv(process.env);
-    log("ZCode agent spawn preflight", {
+    logger.info(undefined, "ZCode agent spawn preflight", {
       workspaceKey,
       spawnPreflight,
     });
@@ -1492,7 +1506,7 @@ export class ZCodeAgentProcessManager {
                 ].includes(fields.stage as string)
               ) {
                 // 原因：helper 与 CLI 共用 stderr，不能透传 JSON 正文；身份只取创建时的 runtime，避开迟到事件与未初始化的代际字段。
-                serviceLog.info(undefined, "Windows runtime host native exit", {
+                logger.info(undefined, "Windows runtime host native exit", {
                   hostPid: process.pid,
                   helperPid: child.pid,
                   runtimePid: windowsRuntime.runtimePid,
@@ -1527,18 +1541,19 @@ export class ZCodeAgentProcessManager {
               runtimeInstanceId,
               diagnostic: {
                 ...diagnostic,
-                // 脱敏占位符可能比原文长，必须再次限长，避免 IPC schema 拒绝合法异常。
-                name: redactAgentDiagnostic(diagnostic.name).slice(
+                // 与 Main 共用脱敏规则，先遮盖裸密钥和凭据，再按 IPC schema 限长。
+                // 自行替换 Authorization 的认证方案会让下游无法识别剩余凭据。
+                name: redactAgentDiagnosticSecrets(diagnostic.name).slice(
                   0,
                   ZCODE_PROCESS_DIAGNOSTIC_NAME_MAX_CHARS,
                 ),
-                message: redactAgentDiagnostic(diagnostic.message).slice(
+                message: redactAgentDiagnosticSecrets(diagnostic.message).slice(
                   0,
                   ZCODE_PROCESS_DIAGNOSTIC_MESSAGE_MAX_CHARS,
                 ),
                 ...(diagnostic.stack !== undefined
                   ? {
-                      stack: redactAgentDiagnostic(diagnostic.stack).slice(
+                      stack: redactAgentDiagnosticSecrets(diagnostic.stack).slice(
                         0,
                         ZCODE_PROCESS_DIAGNOSTIC_STACK_MAX_CHARS,
                       ),
@@ -1550,7 +1565,7 @@ export class ZCodeAgentProcessManager {
           return;
         }
         stderrTail.append(line);
-        debugLog(line);
+        logger.debug(undefined, line);
       },
       ownedProcessStartedAtMs: spawnRequestedAt,
       // POSIX 下 child 由本 manager 以 detached=true 启动，pid 同时就是 Host
@@ -1637,7 +1652,7 @@ export class ZCodeAgentProcessManager {
         if (binding.processKey === workspaceKey) this.publishAvailable(managed, binding);
       }
       publishStorage();
-      log("ZCode agent process started", {
+      logger.info(undefined, "ZCode agent process started", {
         workspaceKey,
         command: effectiveCommand.command,
         cwd: spawnPreflight.cwd,
@@ -1651,7 +1666,8 @@ export class ZCodeAgentProcessManager {
     if (posixSpawn) child.once("spawn", () => posixSpawn.resolve());
     child.once("error", (error) => {
       posixSpawn?.reject(error);
-      errorLog(
+      logger.error(
+        undefined,
         `ZCode agent process error${this.processLifecycleReporter?.onError ? ` ${ZCODE_AGENT_LIFECYCLE_LOG_MARKER}` : ""}`,
         {
           workspaceKey,
@@ -1723,13 +1739,14 @@ export class ZCodeAgentProcessManager {
         };
         // 之前日志只有新的 "process started"，缺少旧 pid 的退出轨迹。
         // agent native crash 后 UI 只会看到 protocol close/Session is not active，无法判断是崩溃还是主动重启。
-        log("ZCode agent process exited", exitContext);
+        logger.info(undefined, "ZCode agent process exited", exitContext);
         if (terminationKind === "unexpected") {
           // Agent 顶层异常只写 stderr 并以非零 code 退出；stderr 过去仅走开发态
           // debug，生产日志只剩 code=1，无法还原异常。不能只按非零 code 判断：signal crash
           // 和长期运行的 Agent 自行 exit 0 同样是非预期退出。
           // 已有独立生命周期事件，显式标记包装日志，避免 Electron 将其再计为 JS 异常。
-          errorLog(
+          logger.error(
+            undefined,
             `ZCode agent process exited unexpectedly${this.processLifecycleReporter ? ` ${ZCODE_AGENT_LIFECYCLE_LOG_MARKER}` : ""}`,
             {
               ...exitContext,
@@ -1775,7 +1792,7 @@ export class ZCodeAgentProcessManager {
       }
       // 超时不代表 CLI 停止执行，也不证明其他会话已排空；只结算当前等待。
       // 禁止为一条慢 RPC 回收共享 Worker 或自动重发可能已经生效的命令。
-      warnLog("ZCode agent request timed out; retaining worker", {
+      logger.warn(undefined, "ZCode agent request timed out; retaining worker", {
         workspaceKey,
         method: event.method,
         requestId: event.requestId,
@@ -1785,7 +1802,7 @@ export class ZCodeAgentProcessManager {
     });
     client.onClose(() => {
       const wasActiveClient = this.processesByWorkspaceKey.get(workspaceKey) === managed;
-      log("ZCode agent protocol client closed", {
+      logger.info(undefined, "ZCode agent protocol client closed", {
         workspaceKey,
         pid: runtimePid,
         runtimeIdentity: runtimeIdentity.identity,
@@ -1825,7 +1842,7 @@ export class ZCodeAgentProcessManager {
               managed, startupFailureReason, startupFailureReason, "startup failure",
             );
           } else {
-            throw new Error("ZCode agent startup cleanup is incomplete.");
+            throw new Error(STARTUP_CLEANUP_INCOMPLETE_MESSAGE);
           }
         } catch (cleanupError) {
           throw new AggregateError([error, cleanupError], "ZCode agent startup and cleanup failed.");
@@ -1835,10 +1852,7 @@ export class ZCodeAgentProcessManager {
     }
   }
 
-  async getRuntimeIdentity(params: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-  }): Promise<ZCodeAgentRuntimeIdentity> {
+  async getRuntimeIdentity(params: RuntimeWorkspace): Promise<ZCodeAgentRuntimeIdentity> {
     const identity = this.bindings.get(resolveWorkspaceKey(params))?.runtimeIdentity;
     // 身份查询既不启动进程，也不返回尚未确认 spawn / 已经封写的半实例。
     if (!identity || !this.getExistingClient(params)) {
@@ -1876,7 +1890,7 @@ export class ZCodeAgentProcessManager {
 
   async disposeWorkspace(params: RuntimeWorkspace): Promise<void> {
     // 这里只接受显式物理进程重建。普通观察者摘除和草稿释放不能取消共享启动。
-    this.assertDisposalRoute(params);
+    this.assertWorkspaceRoute(params);
     const processKey = this.processKey(params);
     const deadlineAtMs = Date.now() + CLEANUP_BUDGET_MS;
     this.activityRevision += 1;
@@ -1892,7 +1906,7 @@ export class ZCodeAgentProcessManager {
           managed, "workspace-dispose", "workspace-dispose-retry", "workspace dispose", deadlineAtMs,
         )
       : this.closing.get(processKey);
-    start?.controller.abort(new Error("ZCode agent process start was cancelled."));
+    start?.controller.abort(new Error(START_CANCELLED_MESSAGE));
     this.releaseUnusedBindings(processKey);
     const [cleanup, startup] = await Promise.allSettled([
       closing,
@@ -1904,13 +1918,13 @@ export class ZCodeAgentProcessManager {
     if (start?.managed && this.ownedProcesses.has(start.managed)) {
       const result = startup.value?.[0];
       if (result?.status === "rejected") throw result.reason;
-      throw new Error("ZCode agent startup cleanup is incomplete.");
+      throw new Error(STARTUP_CLEANUP_INCOMPLETE_MESSAGE);
     }
   }
 
   disposeAll(): void {
     void this.disposeAllAndWait().catch((error) => {
-      errorLog("ZCode agent shutdown did not complete", { error });
+      logger.error(undefined, "ZCode agent shutdown did not complete", { error });
     });
   }
 
@@ -1934,7 +1948,7 @@ export class ZCodeAgentProcessManager {
         this.cleanupManagedProcessForShutdown(managed),
       );
       for (const { controller } of starts) {
-        controller.abort(new Error("ZCode agent process manager is disposed."));
+        controller.abort(new Error(MANAGER_DISPOSED_MESSAGE));
       }
       // 取消启动本身是预期结果，但仍须等待尚未登记的 helper 被接管并清理。
       // 单棵树失败不能提前解除其他 Worker 的退出屏障。

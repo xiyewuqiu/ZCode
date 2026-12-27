@@ -4,11 +4,23 @@
  */
 export const cliSessionExecutionModule = {
   id: "cli-session-execution",
-  requires: ["shared", "zcode-cli"],
+  requires: [
+    "conversation-quote-context",
+    "provider",
+    "provider-tool-rounds",
+    "session-features",
+    "shared",
+    "tool-discovery",
+    "zcode-cli",
+  ],
   provides: ["cli-session-execution"],
   publicEntrypoints: [
     "index.ts",
     "contract.ts",
+    "../app/index.ts",
+    "../app/provider-registry/contract.ts",
+    "../app/dynamic-workflow-run-service/index.ts",
     "../../../core/src/runtime/permission-full-access.ts",
+    "../../../core/src/runtime/methods/resume-recovery.ts",
   ],
 } as const;

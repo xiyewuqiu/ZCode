@@ -3,8 +3,8 @@ import type { McpUiPluginScope, McpUiSessionAccess } from "./contract.js";
 import { mcpUiInstances } from "./instances.js";
 
 /**
- * 把 session record 收窄成处理器需要的最小视图。归属真相是本 session 的 MCP server 表
- * （插件 server 与普通 MCP server 同一张表），任何已配置的 server 都能渲染 MCP App。
+ * 将会话记录收窄为绑定实例的访问端口。调用前和成功返回前均校验凭证及连接代际，
+ * 合并实例撤销与调用取消信号，拒绝失效连接的迟到结果。
  */
 export function createMcpUiSessionAccess(
   record: ZCodeProtocolSessionRecord,

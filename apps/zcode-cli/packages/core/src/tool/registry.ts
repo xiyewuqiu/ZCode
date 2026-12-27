@@ -289,9 +289,13 @@ export class ToolRegistryImpl implements ToolRegistry {
     registryOwners.get(this)?.discardProjection();
   }
 
-  get(name: string): ToolEntry | undefined {
+  #lookup(name: string): ToolEntry | undefined {
     const { tools, aliases } = this.#index;
-    const entry = tools.get(aliases?.get(name) ?? name);
+    return tools.get(aliases?.get(name) ?? name);
+  }
+
+  get(name: string): ToolEntry | undefined {
+    const entry = this.#lookup(name);
     return entry && registryOwners.has(this) ? runtimeToolView(entry) : entry;
   }
 
@@ -304,7 +308,8 @@ export class ToolRegistryImpl implements ToolRegistry {
   }
 
   getMetadata(name: string): ToolMetadata | undefined {
-    return this.get(name)?.metadata;
+    // 每次调用前都会枚举可见工具名；这里只读原声明元数据，不为整份目录构造校验器视图。
+    return this.#lookup(name)?.metadata;
   }
 
   toContracts(): ModelToolContract[] {

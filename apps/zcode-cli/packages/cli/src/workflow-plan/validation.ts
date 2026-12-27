@@ -1,4 +1,4 @@
-import { buildPlanGraph, dependenciesResolved } from "./graph.js";
+import { buildPlanGraph, completionVersion } from "./graph.js";
 import {
   PLAN_EVIDENCE_KINDS,
   PLAN_SCHEMA,
@@ -42,7 +42,7 @@ function checkEvidence(value: unknown, path: string, issues: PlanValidationIssue
   const before = issues.length;
   for (const [index, item] of value.entries()) {
     if (!isRecord(item) || !only(item, ["id", "kind", "value", "verified", "recordedAt", "summary"]) ||
-        !text(item.id) || ids.has(item.id) || !text(item.value) || !timestamp(item.recordedAt) ||
+        !text(item.id) || item.id !== item.id.trim() || ids.has(item.id) || !text(item.value) || !timestamp(item.recordedAt) ||
         !PLAN_EVIDENCE_KINDS.some((kind) => kind === item.kind) || typeof item.verified !== "boolean" ||
         (item.summary !== undefined && typeof item.summary !== "string") ||
         (item.verified && item.kind !== "file" && item.kind !== "workflow")) {
@@ -58,9 +58,14 @@ export function parsePlanEvidence(value: unknown): PlanEvidence[] {
   return value;
 }
 
-function validProgress(value: unknown, key: "summary" | "reason", version: number): boolean {
-  return isRecord(value) && only(value, [key, "recordedAt", "version"]) && text(value[key]) &&
-    timestamp(value.recordedAt) && positive(value.version) && value.version <= version;
+function validProgress(value: unknown, key: "summary" | "reason", version: number, claim?: unknown): boolean {
+  if (!isRecord(value) || !text(value[key]) || !timestamp(value.recordedAt) ||
+      !positive(value.version) || value.version > version) return false;
+  if (key === "reason") return only(value, [key, "recordedAt", "version"]);
+  const previous = value.fromActorId;
+  return only(value, [key, "recordedAt", "version", "fromActorId"]) &&
+    (previous === undefined || (text(previous) && previous === previous.trim() && isRecord(claim) &&
+      previous !== claim.actorId && claim.claimedAt === value.recordedAt));
 }
 
 /**
@@ -92,8 +97,8 @@ function validDispatch(task: Fields, evidence: PlanEvidence[], version: number):
 
 function validateTask(value: unknown, index: number, version: number, issues: PlanValidationIssue[]): value is PlanTask {
   const path = `/tasks[${index}]`;
-  if (!isRecord(value) || !only(value, ["id", "title", "description", "dependsOn", "status", "evidenceRequired",
-      "claim", "checkpoint", "failure", "dispatch", "evidence"]) || !text(value.id) || !text(value.title) ||
+  if (!isRecord(value) || !only(value, ["id", "title", "description", "dependsOn", "lane", "status", "evidenceRequired",
+      "claim", "checkpoint", "failure", "dispatch", "evidence", "completedVersion"]) || !text(value.id) || !text(value.title) ||
       (value.description !== undefined && typeof value.description !== "string") ||
       (value.evidenceRequired !== undefined && typeof value.evidenceRequired !== "boolean") ||
       !Array.isArray(value.dependsOn) || !value.dependsOn.every(text) ||
@@ -108,9 +113,14 @@ function validateTask(value: unknown, index: number, version: number, issues: Pl
       claim.actorId !== claim.actorId.trim() || !timestamp(claim.claimedAt) : claim !== undefined) {
     issues.push({ code: "invalid_claim", path: `${path}.claim`, message: "Claim does not match task status." });
   }
-  if ((checkpoint !== undefined && (!started || !validProgress(checkpoint, "summary", version))) ||
+  if ((checkpoint !== undefined && (!started || !validProgress(checkpoint, "summary", version, claim))) ||
       (failed ? !validProgress(failure, "reason", version) : failure !== undefined)) {
     issues.push({ code: "invalid_field", path, message: "Invalid checkpoint or failure for this task version." });
+  }
+  const completed = value.completedVersion;
+  if (completed !== undefined && (status !== "completed" || !positive(completed) || completed > version ||
+      (isRecord(value.dispatch) && (!positive(value.dispatch.version) || completed !== value.dispatch.version + 1)))) {
+    issues.push({ code: "invalid_version", path: `${path}.completedVersion`, message: "Invalid completion version." });
   }
   if (!checkEvidence(evidence, `${path}.evidence`, issues)) return false;
   if ((status === "completed" && (evidence.length === 0 || (value.evidenceRequired && !evidence.some((e) => e.verified)))) ||
@@ -156,7 +166,7 @@ export function validatePlan(input: unknown): PlanValidationResult {
       dispatchIds.add(task.dispatch.id);
     }
     // 只有空闲认领能写检查点；派发、失败或完成之后的同版/高版检查点会污染恢复输入。
-    const closedAt = task.dispatch?.version ?? task.failure?.version ?? (task.status === "completed" ? version : undefined);
+    const closedAt = task.dispatch?.version ?? task.failure?.version ?? (task.status === "completed" ? completionVersion(task) ?? version : undefined);
     if (task.checkpoint && closedAt !== undefined && task.checkpoint.version >= closedAt) {
       issues.push({ code: "invalid_field", path: `${path}.checkpoint`, message: "Checkpoint must precede dispatch or settlement." });
     }
@@ -164,12 +174,7 @@ export function validatePlan(input: unknown): PlanValidationResult {
   if (issues.length) return { ok: false, issues };
   const plan = input as unknown as PlanDocument;
   try {
-    const graph = buildPlanGraph(plan);
-    for (const [index, task] of plan.tasks.entries()) {
-      if (task.status !== "pending" && !dependenciesResolved(graph, task.id)) {
-        issues.push({ code: "unresolved_dependency", path: `/tasks[${index}].dependsOn`, message: "Task started before its dependencies completed." });
-      }
-    }
+    buildPlanGraph(plan);
   } catch (error) {
     if (!(error instanceof PlanValidationError)) throw error;
     return { ok: false, issues: [...error.issues] };

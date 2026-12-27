@@ -11,6 +11,8 @@ export interface PendingSessionChildBindingInput {
   commandId: string;
   kind: SessionChildBindingKind;
   bind: (childSessionId: string) => Promise<void>;
+  /** 已完成的 flight 也必须复核原 child 路由，不能把同 ID 重建当作旧绑定。 */
+  isCurrent?: () => boolean;
 }
 
 /**
@@ -35,6 +37,7 @@ class PendingSessionChildBindingRecord implements PendingSessionChildBinding {
   readonly commandId: string;
   readonly kind: SessionChildBindingKind;
   private readonly admit: PendingSessionChildBindingInput["bind"];
+  readonly isCurrent?: () => boolean;
   private revoked = false;
   private _childSessionId?: string;
   private _bindPromise?: Promise<void>;
@@ -47,6 +50,7 @@ class PendingSessionChildBindingRecord implements PendingSessionChildBinding {
     this.commandId = input.commandId;
     this.kind = input.kind;
     this.admit = input.bind;
+    this.isCurrent = input.isCurrent;
   }
 
   // Map.delete 不会撤销已取出的记录或已排入微任务的回调。撤销后旧引用不能响应成功。
@@ -69,7 +73,7 @@ class PendingSessionChildBindingRecord implements PendingSessionChildBinding {
   }
 
   get confirmed(): boolean {
-    return !this.revoked && this.bindingConfirmed;
+    return !this.revoked && this.bindingConfirmed && (this.isCurrent?.() ?? true);
   }
 
   private bindingConfirmed = false;
@@ -125,12 +129,14 @@ export class SessionChildBindingRegistry {
     expected?: PendingSessionChildBinding,
   ): void {
     const pending = this.pendingByClient.get(client);
-    if (!pending) return;
-    if (expected && pending.get(bindingId) !== expected) return;
+    const record = pending?.get(bindingId);
+    if (!pending || !record || (expected && record !== expected)) return;
+    record.revoke();
     pending.delete(bindingId);
   }
 
   clearClient(client: ZCodeProtocolClient): void {
+    for (const record of this.pendingByClient.get(client)?.values() ?? []) record.revoke();
     this.pendingByClient.delete(client);
   }
 }

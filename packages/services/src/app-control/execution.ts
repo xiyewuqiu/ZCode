@@ -4,7 +4,7 @@ import {
   validateModelSelectionOptions,
   type ModelSelectionView,
 } from "@zcode/provider";
-import { ZCODE_MODEL_REASONING_SEPARATOR } from "@zcode/shared";
+import { resolveWorkspaceKey, ZCODE_MODEL_REASONING_SEPARATOR } from "@zcode/shared";
 import {
   SessionControlError,
   type AccessGrant,
@@ -23,7 +23,7 @@ import {
 import type { ProjectDirectories, ProjectTask } from "#src/project/contract.js";
 import type { AppControlServiceDependencies } from "#src/app-control/contract.js";
 import { getAppControlBinding } from "#src/app-control/context.js";
-import { observeAppConversation } from "#src/app-control/observation.js";
+import { isAppCommandOutcomeUnknown, observeAppConversation } from "#src/app-control/observation.js";
 import { withTrustedZCodeAgentV4Connection } from "#src/zcode-agent/zcodeAgentConnectionScope.js";
 
 export function appControlCommandId(context: AppTrustedContext, requestId: string): string {
@@ -38,6 +38,12 @@ function delivery(value: "startNow" | "queue" | "guide" | undefined) {
       ? ("queued" as const)
       : ("unknown" as const);
 }
+// 派发前的授权/取消错误必须原样拒绝；Agent 丢回包则无法证明 owner 未执行。
+function missingCommandAck(error: unknown): undefined {
+  if (error instanceof SessionControlError) throw error;
+  return undefined;
+}
+
 function mutation(ack: CommandAck, requestId: string): MutationResult {
   return {
     requestId,
@@ -396,7 +402,7 @@ export function createAppExecutionPorts(
       const source =
         context.caller === "client" ? await clientInputSource(context, directories) : undefined;
       const request = envelope(context, input.requestId, null, "createSession", {
-        workspaceId: directories.workspaceIdentity?.trim() || directories.workspacePath,
+        workspaceId: resolveWorkspaceKey(directories),
         config: submission,
         firstInput: { text: input.prompt, ...submission, ...(source ? { source } : {}) },
       } satisfies CommandPayloadMap["createSession"]);
@@ -414,15 +420,21 @@ export function createAppExecutionPorts(
       // 原先在此派生 session_app_ 哈希，会与该唯一分配点重复。ACK 丢失时只读回执，不再预测 ID。
       const createdSession = async () => {
         const [created, ...others] = await receipts();
-        return created && !others.length ? sessionRef(created.sessionId) : undefined;
+        // 查账与派发之间可能有并发预留，不能把其他目录的 sessionId 拼到本次路由。
+        if (!created || others.length) return undefined;
+        const actual = created.directories;
+        if (
+          actual.projectId !== directories.projectId ||
+          actual.workspacePath !== directories.workspacePath ||
+          resolveWorkspaceKey(actual) !== resolveWorkspaceKey(directories)
+        ) return undefined;
+        return sessionRef(created.sessionId);
       };
       // 所有准备 IO 完成后重新读取同一 owner 快照；本次授权在 Host dispatch 固定，后续移动不撤回已派发命令。
       await assertDispatchable(context, grant);
-      let ack: CommandAck;
-      try {
-        ack = await command(context, directories, request, input.project.projectId);
-      } catch (error) {
-        if (error instanceof SessionControlError) throw error;
+      const ack = await command(context, directories, request, input.project.projectId)
+        .catch(missingCommandAck);
+      if (!ack || isAppCommandOutcomeUnknown(ack)) {
         const session = await createdSession().catch(() => undefined);
         return {
           requestId: input.requestId,
@@ -435,7 +447,7 @@ export function createAppExecutionPorts(
                 operation: { session, sessionId: session.sessionId, commandId: request.commandId },
               }
             : {}),
-          reason: "Creation result unavailable",
+          reason: ack?.reasonCode ?? "Creation result unavailable",
         };
       }
       const result = ack.result?.type === "createSession" ? ack.result : undefined;
@@ -447,7 +459,12 @@ export function createAppExecutionPorts(
           creation: rejected ? "rejected" : "unknown",
           firstInput: rejected ? "rejected" : "unknown",
           delivery: rejected ? "none" : "unknown",
-          ...(session ? { session } : {}),
+          ...(session
+            ? {
+                session,
+                operation: { session, sessionId: session.sessionId, commandId: request.commandId },
+              }
+            : {}),
           reason: ack.reasonCode,
         };
       }
@@ -490,30 +507,20 @@ export function createAppExecutionPorts(
       } satisfies CommandPayloadMap["sendText"]);
       // 不覆盖目标的 mode/plan；不带 model 时也不覆盖 model，CLI admission 在唯一 owner 内固定现有配置与 FIFO。
       const session = ref(task);
-      try {
-        const ack = await command(context, task, request);
-        const accepted = ack.result?.type === "inputAccepted" ? ack.result : undefined;
-        const rejected =
-          ack.status === "failed" || ack.status === "rejected" || ack.status === "stale";
-        return {
-          requestId: input.requestId,
-          session,
-          operation: { session, sessionId: session.sessionId, commandId: request.commandId },
-          admission: accepted ? "accepted" : rejected ? "rejected" : "unknown",
-          delivery: accepted ? delivery(accepted.delivery) : rejected ? "none" : "unknown",
-          ...(ack.reasonCode ? { reason: ack.reasonCode } : {}),
-        };
-      } catch (error) {
-        if (error instanceof SessionControlError) throw error;
-        return {
-          requestId: input.requestId,
-          session,
-          operation: { session, sessionId: session.sessionId, commandId: request.commandId },
-          admission: "unknown",
-          delivery: "unknown",
-          reason: "Admission result unavailable",
-        };
-      }
+      const ack = await command(context, task, request).catch(missingCommandAck);
+      const accepted = ack?.result?.type === "inputAccepted" ? ack.result : undefined;
+      const rejected =
+        (ack?.status === "failed" && !isAppCommandOutcomeUnknown(ack)) ||
+        ack?.status === "rejected" || ack?.status === "stale";
+      const reason = ack ? ack.reasonCode : "Admission result unavailable";
+      return {
+        requestId: input.requestId,
+        session,
+        operation: { session, sessionId: session.sessionId, commandId: request.commandId },
+        admission: accepted ? "accepted" : rejected ? "rejected" : "unknown",
+        delivery: accepted ? delivery(accepted.delivery) : rejected ? "none" : "unknown",
+        ...(reason ? { reason } : {}),
+      };
     },
     async interruptSession(context, input, grant) {
       const task = await requireTarget(context, input.session, grant);
@@ -523,7 +530,13 @@ export function createAppExecutionPorts(
         envelope(context, input.requestId, task.taskId, "stop", {
           expectedForegroundExecutionId: input.expectedExecutionId,
         } satisfies CommandPayloadMap["stop"]),
-      );
+      ).catch(missingCommandAck);
+      if (!ack || isAppCommandOutcomeUnknown(ack))
+        return {
+          requestId: input.requestId,
+          status: "unknown",
+          reason: ack?.reasonCode ?? "Interrupt result unavailable",
+        };
       // 目标执行已变化时 owner 未执行停止；noop 及其 duplicate 回放都不能报告已应用。
       return ack.reasonCode === "guard.stopTargetChanged"
         ? { requestId: input.requestId, status: "rejected", reason: ack.reasonCode }
@@ -571,7 +584,13 @@ export function createAppExecutionPorts(
         baseLogEpoch: boundary.baseLogEpoch,
       };
       await requireTarget(context, input.session, grant);
-      const ack = await command(context, task, request);
+      const ack = await command(context, task, request).catch(missingCommandAck);
+      if (!ack || isAppCommandOutcomeUnknown(ack))
+        return {
+          requestId: input.requestId,
+          status: "unknown",
+          reason: ack?.reasonCode ?? "Fork result unavailable",
+        };
       if (ack.result?.type !== "forkAssistant")
         return {
           requestId: input.requestId,

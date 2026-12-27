@@ -37,7 +37,12 @@ import type {
   ReactiveCompactLoopContext,
 } from "./turn-loop-state.js";
 import { recordTurnUsageFact } from "./usage-observability.js";
-import { findLatestCommittedAssistantUsage, latestContextTokens } from "./turn-model-step-usage.js";
+import {
+  findLatestCommittedAssistantUsage,
+  lastModelCacheObservation,
+  latestContextTokens,
+} from "./turn-model-step-usage.js";
+import { isSafeRuntimeCompactHistory } from "../helpers/compact-selection.js";
 import { rollOverTotalTokensBudget } from "../helpers/total-tokens-budget.js";
 
 export async function executeManualCompact(
@@ -190,6 +195,9 @@ export async function autoCompactIfNeeded(
 
   const config = resolveAutoCompactPolicyConfig(this, context.model);
   const activeEntries = context.turnRequestState.entries;
+  // 修复原因（2026-12-27）：决策投影早于选组，会先解引用损坏的声明；在原始条目上
+  // 共用切点校验，仍允许合法在途调用整组留在尾部。
+  if (!isSafeRuntimeCompactHistory(activeEntries, false)) return "skipped";
   const activeProjection = buildRuntimeProviderRequestMessages(this, {
     entries: activeEntries,
     applyCacheControl: false,
@@ -250,6 +258,8 @@ export async function autoCompactIfNeeded(
   this.logger?.info("Auto compact started", {
     ...traceContextToLogContext(turnTraceContext),
     event: "compact.auto.started",
+    // 修复原因（2026-12-27）：最近主请求与窗口锚点未必同一条，仅用指纹关联诊断，不挪用读写数。
+    lastMainCacheFingerprint: lastModelCacheObservation(this)?.fingerprint,
     compactReason: context.compactReason,
     modelStepIndex: context.modelStepIndex,
     module: "core.runtime",
@@ -366,7 +376,7 @@ export function estimateCurrentModelInputTokens(
    * 工具定义占用的 token。
    *
    * 修复原因（2026-12-20）：此前估算只看 messages，而真实请求还带 tools
-   *（turn-loop.ts 的 prepareRuntimeProviderRequest 会把 exposure.tools 一起送出）。
+   *（turn/loop.ts 调用 prepareRuntimeProviderRequest，随消息一起发送 exposure.tools）。
    * 内置工具 + MCP 工具的定义可达数万 token，压缩阈值却对此完全失明：
    * 本地以为「还有余量」→ provider 侧 400/413 → 才走昂贵的 reactive compact。
    *
@@ -431,6 +441,8 @@ export async function reactiveCompactAfterContextExceeded(
   }
 
   const activeEntries = context.activeEntries ?? context.turnRequestState.entries;
+  // 修复原因（2026-12-27）：超窗恢复也不能先渲染坏历史，再等摘要选组拒绝它。
+  if (!isSafeRuntimeCompactHistory(activeEntries, false)) return "skipped";
   const activeProjection = buildRuntimeProviderRequestMessages(this, {
     entries: activeEntries,
     applyCacheControl: false,
@@ -456,6 +468,11 @@ export async function reactiveCompactAfterContextExceeded(
 
   const tokenOverride = buildProviderUsageTokenOverride(activeMessages, sourceEntries);
   const contextWindow = context.model.properties.contextWindow;
+  // 修复原因（2026-12-27）：超窗日志原本只估算消息，和 span 不同源且漏掉工具面。
+  // 只有无有效锚点时才取工具，摘要复用本次目录，避免第二次取值与估算漂移。
+  const tools = tokenOverride ? undefined : (context.getContinuationTools?.() ?? this.getTools(context.model));
+  const tokenCount = tokenOverride?.tokenCount ?? (estimateMessageTokens(activeMessages) + estimateRequestToolsTokens(tools));
+  const tokenSource = tokenOverride?.source ?? "estimate";
 
   this.logger?.warn("Reactive compact started after model context overflow", {
     ...traceContextToLogContext(turnTraceContext),
@@ -465,7 +482,10 @@ export async function reactiveCompactAfterContextExceeded(
     modelStepIndex: context?.modelStepIndex,
     module: "core.runtime",
     rapidRefillCount: context?.rapidRefillCount,
-    tokenCount: estimateMessageTokens(activeMessages),
+    tokenCount,
+    tokenSource,
+    estimatedIncrementalTokenCount: tokenOverride?.incrementalTokenCount,
+    lastMainCacheFingerprint: lastModelCacheObservation(this)?.fingerprint,
   });
 
   try {
@@ -476,12 +496,12 @@ export async function reactiveCompactAfterContextExceeded(
       {
         abortSignal,
         compactContextTelemetry: {
-          inputTokens: tokenOverride?.tokenCount ?? estimateMessageTokens(activeMessages),
+          inputTokens: tokenCount,
           policyContextWindowTokens:
             contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0
               ? Math.floor(contextWindow)
               : DEFAULT_COMPACT_CONTEXT_WINDOW,
-          tokenSource: tokenOverride?.source ?? "estimate",
+          tokenSource,
         },
         compactReason: CompactReason.ProviderOverflow,
         initialPromptTooLongCause: originalError,
@@ -489,7 +509,7 @@ export async function reactiveCompactAfterContextExceeded(
         trigger: CompactTrigger.Reactive,
         agentListingTools: context.agentListingTools,
         activeEntries,
-        getContinuationTools: context.getContinuationTools,
+        getContinuationTools: tools ? () => tools : context.getContinuationTools,
         model: context.model,
       },
     );

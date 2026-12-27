@@ -17,10 +17,7 @@ import { stableStringify } from "../journal/codecs.js";
 import type { JournalTouchedRow } from "../journal/recovery.js";
 import type { SessionInputRow } from "../rows.js";
 import { messages as readMessages, saveMessage, savePart } from "./messages.js";
-import {
-  assertSessionWritable,
-  isSessionPermanentlyDeleted,
-} from "./sessions.js";
+import { assertSessionWritable } from "./sessions.js";
 import * as sessionEntryRepository from "./session-entries.js";
 
 export function saveSessionInput(
@@ -408,26 +405,11 @@ export async function listSessionInputs(
   db: DatabaseSync,
   input: { sessionID: SessionId; status?: SessionInputStatus },
 ): Promise<SessionInputRecord[]> {
-  if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
-  const rows = (input.status
-    ? db
-        .prepare(
-          `
-            select * from session_input
-            where session_id = ? and status = ?
-            order by admitted_sequence
-            `,
-        )
-        .all(input.sessionID, input.status)
-    : db
-        .prepare(
-          `
-            select * from session_input
-            where session_id = ?
-            order by admitted_sequence
-            `,
-        )
-        .all(input.sessionID)) as unknown as SessionInputRow[];
+  const rows = db.prepare(`select * from session_input
+    where session_id = ? ${input.status ? "and status = ?" : ""}
+      and not exists(select 1 from session_purge where session_id=session_input.session_id)
+    order by admitted_sequence`)
+    .all(input.sessionID, ...(input.status ? [input.status] : [])) as unknown as SessionInputRow[];
   return rows.map(decodeSessionInputRow);
 }
 
@@ -435,12 +417,10 @@ export async function getSessionInputById(
   db: DatabaseSync,
   id: string,
 ): Promise<SessionInputRecord | null> {
-  const row = db.prepare("select * from session_input where id = ?").get(id) as
-    | SessionInputRow
-    | undefined;
-  return row && !isSessionPermanentlyDeleted(db, row.session_id as SessionId)
-    ? decodeSessionInputRow(row)
-    : null;
+  const row = db.prepare(`select * from session_input where id = ?
+    and not exists(select 1 from session_purge where session_id=session_input.session_id)`)
+    .get(id) as SessionInputRow | undefined;
+  return row ? decodeSessionInputRow(row) : null;
 }
 
 function decodeSessionInputRow(row: SessionInputRow): SessionInputRecord {

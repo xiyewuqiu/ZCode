@@ -24,10 +24,31 @@ internal enum class PageFailure(val message: Int, val retryable: Boolean = true)
     Load(R.string.remote_load_error),
     AccessDenied(R.string.remote_access_denied, false),
     Unavailable(R.string.remote_link_unavailable, false),
-    Renderer(R.string.remote_renderer_gone),
+    Renderer(R.string.remote_renderer_gone);
+
+    companion object {
+        fun fromHttp(status: Int) = when (status) {
+            401, 403 -> AccessDenied
+            404, 410 -> Unavailable
+            else -> Load
+        }
+    }
 }
 
-internal enum class PageNetwork { Available, Offline, Review }
+internal sealed class PageNetwork(val name: String) {
+    object Available : PageNetwork("Available")
+    object Offline : PageNetwork("Offline")
+    // 同一页面能连续断网；每次恢复独立持有提示，不能用枚举单例代表不同轮次。
+    class Review : PageNetwork("Review")
+
+    companion object {
+        fun restore(name: String?): PageNetwork = when (name) {
+            Offline.name -> Offline
+            "Review" -> Review()
+            else -> Available
+        }
+    }
+}
 
 /** 只管本 Activity 的页面代，不持有 socket、会话或审批状态。所有变更都在主线程。 */
 internal class RemoteAttachment {
@@ -36,39 +57,57 @@ internal class RemoteAttachment {
 
     fun open(raw: String): Page? {
         val entry = RemoteControlUrlPolicy.resolve(raw) ?: return null
-        // 保活通知再次唤起同一入口，不应打断页面内的重连或重新提交配对参数。
-        current?.takeIf { it.entryUrl == entry }?.let { return it }
+        // 同一入口的重复 Intent 不应打断页面内的重连或重新提交配对参数。
+        current?.takeIf { RemoteControlUrlPolicy.sameEntry(it.entryUrl, entry) }?.let { return it }
         return Page(entry).also { current = it }
     }
 
-    inner class Page(val entryUrl: String, val url: String = entryUrl) {
+    fun restore(state: Bundle): Page? {
+        if (current != null) return null
+        val url = RemoteControlUrlPolicy.resolve(state.getString(KEY_REMOTE_URL)) ?: return null
+        return Page(url, state = state).also { current = it }
+    }
+
+    inner class Page(val entryUrl: String, val url: String = entryUrl, state: Bundle? = null) {
         var location by mutableStateOf<String?>(url)
             private set
-        var failure by mutableStateOf<PageFailure?>(null)
+        var failure by mutableStateOf(PageFailure.entries.find { it.name == state?.getString(KEY_FAILURE) })
             private set
-        var network by mutableStateOf(PageNetwork.Available)
+        var network by mutableStateOf(PageNetwork.restore(state?.getString(KEY_NETWORK)))
             private set
+
+        fun save(state: Bundle) {
+            if (current !== this) return
+            // 旋转不能跳过错误页重新提交已拒绝的请求，也不能恢复已清除的配对参数。
+            state.putString(KEY_REMOTE_URL, location)
+            state.putString(KEY_FAILURE, failure?.name)
+            state.putString(KEY_NETWORK, network.name)
+        }
 
         // 同址重试及 A → B → A 都不能只比 URL。先撤旧代，再由 Compose 释放对应视图。
         val isLive get() = current === this && failure == null
         val canInteract get() = isLive && network == PageNetwork.Available
         val canRetry get() = current === this && location != null && failure?.retryable != false &&
-            (network == PageNetwork.Available || (network == PageNetwork.Review && failure != null))
+            (network == PageNetwork.Available || (network is PageNetwork.Review && failure != null))
 
         fun recordLocation(raw: String) {
             if (!isLive) return
             // 配对后页面可通过 replaceState 清除参数；失去合法当前位置时不能回退原链接。
             location = RemoteControlUrlPolicy.resolveNavigation(entryUrl, Uri.parse(raw))
+            // 曾经仅把重试地址清空，导致越界文档仍能获得输入；失去当前位置后本代永久失效。
+            if (location == null) fail(PageFailure.Unavailable)
         }
 
         fun networkChanged(available: Boolean) {
             if (current !== this) return
             if (!available) network = PageNetwork.Offline
-            else if (network == PageNetwork.Offline) network = PageNetwork.Review
+            else if (network == PageNetwork.Offline) network = PageNetwork.Review()
         }
 
-        fun returnToPage() {
-            if (isLive && network == PageNetwork.Review) network = PageNetwork.Available
+        fun returnToPage(expected: PageNetwork) {
+            if (isLive && expected is PageNetwork.Review && network === expected) {
+                network = PageNetwork.Available
+            }
         }
 
         fun fail(reason: PageFailure) {
@@ -87,6 +126,12 @@ internal class RemoteAttachment {
             return true
         }
     }
+
+    private companion object {
+        const val KEY_REMOTE_URL = "remoteUrl"
+        const val KEY_FAILURE = "remotePageFailure"
+        const val KEY_NETWORK = "remotePageNetwork"
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -102,12 +147,14 @@ class MainActivity : ComponentActivity() {
         recentLinks = RemoteControlRecentLinksStore.read(this)
 
         // 关闭后保存的是“无页面”，不能再从最初的深链启动一次。
-        val launchRemoteUrl = if (savedInstanceState == null) {
-            resolveRemoteUrlFromIntent(intent)
+        if (savedInstanceState == null) {
+            resolveRemoteUrlFromIntent(intent)?.let { openRemoteUrl(it) }
+        } else if (attachment.restore(savedInstanceState) != null) {
+            activatePage()
         } else {
-            savedInstanceState.getString(KEY_REMOTE_URL)
+            // 当前位置已失效，不留下能唤回旧页面的保活通知。
+            RemoteControlKeepAliveService.stop(this)
         }
-        launchRemoteUrl?.let { openRemoteUrl(it) }
 
         setContent {
             ZcodemobileTheme {
@@ -131,7 +178,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        attachment.current?.location?.let { outState.putString(KEY_REMOTE_URL, it) }
+        attachment.current?.save(outState)
     }
 
     override fun onDestroy() {
@@ -144,10 +191,14 @@ class MainActivity : ComponentActivity() {
         val page = attachment.open(rawUrl) ?: return false
         if (page === previous) return true
         recentLinks = RemoteControlRecentLinksStore.record(this, page.entryUrl)
+        activatePage()
+        return true
+    }
+
+    private fun activatePage() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestNotificationPermissionIfNeeded()
-        RemoteControlKeepAliveService.start(this, page.entryUrl)
-        return true
+        RemoteControlKeepAliveService.start(this)
     }
 
     private fun closeRemote(page: RemoteAttachment.Page) {
@@ -165,9 +216,7 @@ class MainActivity : ComponentActivity() {
             return null
         }
 
-        intent.getStringExtra(RemoteControlKeepAliveService.EXTRA_REMOTE_URL)?.let { raw ->
-            RemoteControlUrlPolicy.resolve(raw)?.let { return it }
-        }
+        // 通知只负责唤回；旧版本通知里残留的入口参数不得替换当前页面。
         intent.data?.let { uri ->
             RemoteControlUrlPolicy.resolve(uri)?.let { return it }
         }
@@ -189,7 +238,6 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val KEY_REMOTE_URL = "remoteUrl"
         private const val REQUEST_NOTIFICATIONS = 4001
     }
 }

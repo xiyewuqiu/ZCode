@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { CommandEnvelope } from "@zcode/shared/zcode-protocol-v4";
+import { createTurnId } from "@zcode/contracts";
+import type { CommandAck, CommandEnvelope, ConversationInputIntent } from "@zcode/shared/zcode-protocol-v4";
+import { ConversationV4Gateway } from "../src/zcode-protocol-v4/v4-gateway.js";
 import { startPromptTurn } from "../src/zcode-protocol-v4/commands/prompt-turn.js";
 import {
   V4CommandExecutor,
@@ -39,6 +41,167 @@ function envelope(
   } as CommandEnvelope;
 }
 
+function admittedFirstInput(text: string): ConversationInputIntent {
+  return {
+    sourceCommandId: "cmd-createSelectionSideSession",
+    queueItemId: "queue_cmd-createSelectionSideSession",
+    clientId: "client-1",
+    kind: "sendText",
+    text,
+    attachments: [],
+    delivery: { requested: "startNow", admitted: "startNow" },
+    order: { admissionSeq: 1 },
+    steer: { state: "notRequested" },
+    dispatch: { state: "admitted" },
+    admittedAt: 1,
+  };
+}
+
+const childOnly = { type: "createSelectionSideSession", sessionId: "child-1" } as const;
+
+function selectionGateway(host: V4CommandCoreHost, childFact: CommandAck | null = null) {
+  const executor = new V4CommandExecutor(host);
+  return new ConversationV4Gateway({
+    emitWireFrame: () => {},
+    sessionExists: (id) => id === "parent-1",
+    lookupChildCommand: (key) =>
+      key.sessionId === "parent-1" && key.commandId === childFact?.commandId ? childFact : null,
+    executeCommand: (command, admission) => executor.execute(command, admission),
+  });
+}
+
+describe("selection side child 创建回执与首输入分开对账", () => {
+  const command = envelope("createSelectionSideSession", { firstInput: { text: "你好" } });
+  const key = { sessionId: command.sessionId, commandId: command.commandId };
+  const childFact: CommandAck = {
+    commandId: command.commandId, revisionAtDecision: 0, status: "accepted", result: childOnly,
+  };
+
+  it.each(["bindingFailed", "registrationFailed"] as const)(
+    "%s：在途查账、热重试和冷恢复只认同一个 child，不补投输入",
+    async (residentChildBindingStatus) => {
+      vi.clearAllMocks();
+      const parent = record();
+      const createSelectionSideSession = vi.fn(async () => ({ sessionId: "child-1", residentChildBindingStatus }));
+      const admitInputCommand = vi.fn();
+      const host = { getRecord: () => parent, createSelectionSideSession, admitInputCommand };
+      const hot = selectionGateway(host);
+      const request = { ...command, residentChildBindingId: "binding-1" };
+      const first = hot.handleCommand(request);
+      const query = hot.queryCommands({ commands: [key] });
+      const ack = await first;
+      expect(ack).toEqual({ ...childFact, reasonCode: "fault.command.childBindingFailed" });
+      expect((await query).results).toEqual([{ key, result: ack }]);
+      expect(await hot.handleCommand(request)).toEqual({ ...ack, status: "duplicate" });
+      expect((await hot.queryCommands({ commands: [key] })).results[0]?.result).toEqual(ack);
+      hot.dispose();
+
+      const cold = selectionGateway(host, childFact);
+      expect((await cold.queryCommands({ commands: [key] })).results[0]?.result).toEqual(childFact);
+      expect(await cold.handleCommand(request)).toEqual({ ...childFact, status: "duplicate" });
+      cold.dispose();
+      expect(createSelectionSideSession).toHaveBeenCalledTimes(1);
+      expect(admitInputCommand).not.toHaveBeenCalled();
+      expect(startPromptTurn).not.toHaveBeenCalled();
+    },
+  );
+
+  function inputGateway(admitInputCommand: NonNullable<V4CommandCoreHost["admitInputCommand"]>) {
+    vi.clearAllMocks();
+    const parent = record();
+    const child = record("selection_side_chat");
+    child.app.sessionId = "child-1";
+    const cancelInputCommand = vi.fn();
+    const gateway = selectionGateway({
+      getRecord: (id) => id === "child-1" ? child : parent,
+      createSelectionSideSession: async () => ({ sessionId: "child-1" }),
+      admitInputCommand,
+      cancelInputCommand,
+    });
+    return { gateway, cancelInputCommand };
+  }
+
+  it("首输入落账抛错不覆盖已提交的 child，也不猜测账本写入结果", async () => {
+    const { gateway, cancelInputCommand } = inputGateway(async () => { throw new Error("ledger unavailable"); });
+    const ack = await gateway.handleCommand(command);
+    expect(ack).toEqual({ ...childFact, reasonCode: "fault.command.outcomeUnknown" });
+    expect(startPromptTurn).not.toHaveBeenCalled();
+    expect(cancelInputCommand).not.toHaveBeenCalled();
+    gateway.dispose();
+  });
+
+  it.each([
+    ["无准入", null],
+    ["错命令", { ...admittedFirstInput("你好"), sourceCommandId: "another" }],
+    ["错队列", { ...admittedFirstInput("你好"), queueItemId: "queue_another" }],
+    ["错客户端", { ...admittedFirstInput("你好"), clientId: "other-client" }],
+    ["错类型", { ...admittedFirstInput("你好"), kind: "compact" }],
+    ["错正文", admittedFirstInput("另一条输入")],
+    ["已消费", { ...admittedFirstInput("你好"), dispatch: { state: "drained" } }],
+  ] as const)("%s：不启动、不取消别人的输入，只回创建事实", async (_label, fact) => {
+    const { gateway, cancelInputCommand } = inputGateway(async () => fact);
+    const ack = await gateway.handleCommand(command);
+    expect(ack.status).toBe("accepted");
+    expect(ack.result).toEqual(childOnly);
+    expect(startPromptTurn).not.toHaveBeenCalled();
+    expect(cancelInputCommand).not.toHaveBeenCalled();
+    gateway.dispose();
+  });
+
+  it.each(["modelUnavailable", "fault.command.outcomeUnknown", "fault.command.inputCancelled"])(
+    "首输入 %s：只取消明确失败的原准入，重试不再执行",
+    async (reasonCode) => {
+      const { gateway, cancelInputCommand } = inputGateway(async () => admittedFirstInput("你好"));
+      vi.mocked(startPromptTurn).mockRejectedValueOnce(Object.assign(new Error(reasonCode), { reasonCode }));
+      const ack = await gateway.handleCommand(command);
+      expect(ack).toEqual({ ...childFact, reasonCode });
+      expect((await gateway.queryCommands({ commands: [key] })).results[0]?.result).toEqual(ack);
+      expect(await gateway.handleCommand(command)).toEqual({ ...ack, status: "duplicate" });
+      expect(startPromptTurn).toHaveBeenCalledTimes(1);
+      if (reasonCode === "modelUnavailable") {
+        expect(cancelInputCommand).toHaveBeenCalledExactlyOnceWith(
+          "child-1", `queue_${command.commandId}`, "fault.command.inputRejected",
+        );
+      } else {
+        expect(cancelInputCommand).not.toHaveBeenCalled();
+      }
+      gateway.dispose();
+    },
+  );
+
+  it.each([true, false])("Core 队列键匹配=%s：热回放仅在匹配时带原命令号", async (matches) => {
+    const { gateway, cancelInputCommand } = inputGateway(async () => admittedFirstInput("你好"));
+    vi.mocked(startPromptTurn).mockResolvedValueOnce({
+      turnStarted: Promise.resolve(),
+      admission: {
+        kind: "queued", pendingInputId: matches ? `queue_${command.commandId}` : "queue_other",
+        queueLength: 1, turnId: createTurnId("turn-1"),
+      },
+    });
+    const ack = await gateway.handleCommand(command);
+    expect(ack.status).toBe("accepted");
+    expect(ack.result).toEqual(matches
+      ? { ...childOnly, input: { delivery: "queue", inputId: command.commandId } }
+      : childOnly);
+    expect(await gateway.handleCommand(command)).toEqual({ ...ack, status: "duplicate" });
+    expect(startPromptTurn).toHaveBeenCalledTimes(1);
+    expect(cancelInputCommand).not.toHaveBeenCalled();
+    gateway.dispose();
+  });
+
+  it("无事实只查出 unknown；创建本身失败不能伪造 child", async () => {
+    const parent = record();
+    const createSelectionSideSession = vi.fn().mockRejectedValue(new Error("not committed"));
+    const gateway = selectionGateway({ getRecord: () => parent, createSelectionSideSession });
+    expect((await gateway.queryCommands({ commands: [key] })).results).toEqual([{ key, result: "unknown" }]);
+    expect(createSelectionSideSession).not.toHaveBeenCalled();
+    const ack = await gateway.handleCommand(command);
+    expect(ack.status).toBe("failed");
+    expect(ack).not.toHaveProperty("result");
+    gateway.dispose();
+  });
+});
+
 describe("v4 native selection side chat", () => {
   it("child 首输入落账时换绑，只按原准入键取消，不启动新实例", async () => {
     vi.clearAllMocks();
@@ -51,7 +214,7 @@ describe("v4 native selection side chat", () => {
       createSelectionSideSession: async () => ({ sessionId: "child-1" }),
       admitInputCommand: async () => {
         child.app = { ...child.app };
-        return { sourceCommandId: "cmd-createSelectionSideSession" } as never;
+        return admittedFirstInput("old");
       },
       cancelInputCommand,
     };
@@ -96,13 +259,13 @@ describe("v4 native selection side chat", () => {
       sessionId: "child-1",
       residentChildBindingStatus: "bound",
     });
-    const admitInputCommand = vi.fn(async () => null);
+    const admitInputCommand = vi.fn(async () => admittedFirstInput("你好"));
     vi.mocked(startPromptTurn).mockResolvedValue({
       turnStarted: Promise.resolve(),
       admission: {
         completion: Promise.resolve({}),
         kind: "started_turn",
-        turnId: "turn-1",
+        turnId: createTurnId("turn-1"),
       },
       messageId: "message-1",
     });
@@ -154,13 +317,13 @@ describe("v4 native selection side chat", () => {
     const child = record();
     child.app.sessionId = "child-1";
     const createSelectionSideSession = vi.fn().mockResolvedValue({ sessionId: "child-1" });
-    const admitInputCommand = vi.fn(async () => null);
+    const admitInputCommand = vi.fn(async () => admittedFirstInput("你好"));
     vi.mocked(startPromptTurn).mockResolvedValue({
       turnStarted: Promise.resolve(),
       admission: {
         completion: Promise.resolve({}),
         kind: "started_turn",
-        turnId: "turn-1",
+        turnId: createTurnId("turn-1"),
       },
       messageId: "message-1",
     });
@@ -212,13 +375,13 @@ describe("v4 native selection side chat", () => {
     const child = record();
     child.app.sessionId = "child-1";
     const createSelectionSideSession = vi.fn().mockResolvedValue({ sessionId: "child-1" });
-    const admitInputCommand = vi.fn(async () => null);
+    const admitInputCommand = vi.fn(async () => admittedFirstInput("你好"));
     vi.mocked(startPromptTurn).mockResolvedValue({
       turnStarted: Promise.resolve(),
       admission: {
         completion: Promise.resolve({}),
         kind: "started_turn",
-        turnId: "turn-1",
+        turnId: createTurnId("turn-1"),
       },
       messageId: "message-1",
     });

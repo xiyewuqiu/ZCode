@@ -27,6 +27,7 @@ import {
 import { isOperationSettled, isWaitSatisfied } from "#session-control/domain/operation-outcome";
 import { authorize } from "#session-control/application/common/boundary";
 
+/** 先验证所有已解析目标，再并行观察；一次等待只管理自己的快照、水位和释放责任。 */
 export async function waitForOperations<R extends SessionRef, S extends Scope>(
   ctx: TrustedContext<R, S>,
   input: { operations: OperationRef<R>[]; mode: "any" | "all"; timeoutMs: number },
@@ -54,7 +55,7 @@ export async function waitForOperations<R extends SessionRef, S extends Scope>(
   const snapshots = () => targets.map((target) => target.snapshot);
   if (ctx.signal?.aborted) return { status: "cancelled", operations: snapshots() };
 
-  // timeout=0 不订阅未来变化，但授权和快照获取仍需有界；先建 deadline，失败时不留下监听器。
+  // 零等待仍需打开 feed 获取 initial，只是不消费后续更新；授权和取快照共用默认期限。
   const deadline = ports.deadlines.create(timeoutMs || DEFAULT_WAIT_TIMEOUT_MS);
   const controller = new AbortController();
   const callContext = { ...ctx, signal: controller.signal };
@@ -72,7 +73,7 @@ export async function waitForOperations<R extends SessionRef, S extends Scope>(
     let result = closed.get(feed);
     if (!result) {
       result = Promise.resolve().then(() => feed.close());
-      // 迟到 open 的清理没有调用方可再等待；保留有界结果并避免未处理拒绝。
+      // 迟到的 open 可能在调用结束后才返回；提前接住拒绝，常规清理仍等待原 Promise。
       void result.catch(() => undefined);
       closed.set(feed, result);
     }
@@ -140,7 +141,7 @@ export async function waitForOperations<R extends SessionRef, S extends Scope>(
     opened += 1;
     check();
     if (finished) return;
-    // 单个 operation 已进入终态后不再消费其流；正常关闭不能撤销已确认结果。
+    // 单项已满足等待条件（含 needs_attention）就保留快照，不让后续流关闭撤销结果。
     if (timeoutMs === 0 || isOperationSettled(target.snapshot.status)) {
       await close(feed);
       return;

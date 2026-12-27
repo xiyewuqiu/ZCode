@@ -65,6 +65,7 @@ function assertSearchScope(search: AppSearchScope, grants: readonly AccessGrant<
     throw new SessionControlError("invalid_output", "Owner returned an unauthorized search scope");
 }
 
+/** 装配 App 用例；列表发现、会话操作与导航分别交给已授权的 Host 端口。 */
 export function createAppSessionControl(ports: AppSessionControlDependencies): AppSessionControl {
   const accessSession = (
     ctx: AppTrustedContext,
@@ -79,7 +80,7 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
     async listProjects(ctx, raw) {
       const input = parseInput(appListProjectsInputSchema, raw);
       assertActive(ctx);
-      // 规格 0.14：host 过滤已从工具面删除，发现范围恒为可信上下文授予的全部来源。
+      // 仅 workspace 范围不能用于发现项目。
       const scopes = (ctx.discoveryScopes ?? ctx.allowedScopes).filter(
         (scope) => scope.scope === "host" || scope.scope === "project",
       );
@@ -103,7 +104,7 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
     async listSessions(ctx, raw) {
       const input = parseInput(appListSessionsInputSchema, raw);
       assertActive(ctx);
-      // 默认补 caller 条件会在标题匹配前漏掉其他项目；仅显式过滤可收窄 Host 发现范围。
+      // 修复原因：默认补调用者项目会在标题匹配前漏掉其他项目；只按显式项目收窄发现范围。
       const scopes: readonly AppScope[] = input.project
         ? [projectScope(input.project)]
         : (ctx.discoveryScopes ?? ctx.allowedScopes);
@@ -191,7 +192,6 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
     },
     async waitSessions(ctx, raw) {
       const parsed = parseInput(appWaitSessionsInputSchema, raw);
-      // 解析后补回 sessionId：OperationRef 同时携带完整引用（路由用）与裸 id（回执给模型用）。
       const operations = await Promise.all(
         parsed.operations.map(async (operation) => {
           const resolved = await target(ctx, operation);
@@ -218,8 +218,7 @@ export function createAppSessionControl(ports: AppSessionControlDependencies): A
     },
     async openSession(ctx, raw) {
       const parsed = await target(ctx, parseInput(appOpenSessionInputSchema, raw));
-      // 规格 0.14：uiTarget 已从工具面删除。目标 UI 只由可信上下文绑定决定——模型无从得知
-      // window:<id> 这种内部标识，而绑定窗口本来就是正确答案。
+      // 导航只使用可信上下文绑定的窗口，模型输入不提供 uiTarget。
       const input = { ...parsed, ...(ctx.uiTarget ? { uiTarget: ctx.uiTarget } : {}) };
       const grant = await accessSession(ctx, "openSession", input.session);
       if (!ports.navigation) return { status: "unavailable", reason: "navigation_unavailable" };

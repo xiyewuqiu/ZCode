@@ -1,10 +1,7 @@
 import type { McpAppsAppToolCallResult, McpAppsAppToolDescriptor } from "@zcode/shared/mcp-apps";
 import type { McpUiPluginScope } from "./resourceContract.js";
 
-/**
- * App-Provided Tools 的 renderer → agent 参数形状（与 `@zcode/shared` 的 `zcodeMcpUi*AppTool*` schema 同构）。
- * 实例身份 = 沙箱作用域 + 代际，与资源订阅同一三元组；信箱投递也按它寻址。
- */
+/** 会话内的页面工具地址：scopeId 和 generation 分别匹配实例凭证的 token 和代际。 */
 export interface McpUiAppToolInstance {
   scopeId: string;
   generation: number;
@@ -12,6 +9,7 @@ export interface McpUiAppToolInstance {
 export interface McpUiRegisterAppToolsParams extends McpUiPluginScope, McpUiAppToolInstance {
   tools: McpAppsAppToolDescriptor[];
 }
+/** 仅列出本实例最终被运行时接纳并暴露给模型的工具。 */
 export interface McpUiRegisterAppToolsResult {
   tools: Array<{ name: string; modelName: string }>;
 }

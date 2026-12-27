@@ -12,7 +12,7 @@ import {
   type IndexWorkspaceTarget,
 } from "@/context-engine-settings/contract.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
-import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { useZCodeIntl, type IntlInstance } from "@/i18n/IntlProvider.js";
 import { setPendingSettingsSection } from "@/lib/settingsNavigation.js";
 import { logger } from "@/logger.js";
 import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
@@ -171,20 +171,13 @@ function useWorkspaceIndexStatus({
   return result?.target === target ? result.value : "loading";
 }
 
-export function WorkspaceIndexStatusCapsule(props: WorkspaceIndexStatusCapsuleProps) {
-  const status = useWorkspaceIndexStatus(props);
-  const tabStoreApi = useTabStoreApi();
-  const { intl, locale } = useZCodeIntl();
-  const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
-
-  const handleOpenSettings = useCallback(() => {
-    // 唯一管理入口是设置页的 contextEngine 分区：写入一次性意图后打开设置 tab。
-    setPendingSettingsSection("contextEngine");
-    tabStoreApi.getState().openSettingsTab();
-  }, [tabStoreApi]);
-
-  if (!props.workspacePath.trim()) return null;
-
+/** 展示只读本次投影。旧 Host 没有的计数不显示，明确返回 0 的计数仍需保留。 */
+function describeIndexStatus(
+  status: ReturnType<typeof useWorkspaceIndexStatus>,
+  intl: IntlInstance,
+  locale: string,
+  numberFormatter: Intl.NumberFormat,
+) {
   const snapshot = typeof status === "string" ? null : status;
   // 关闭后可能保留旧计数和运行标记；离线、能力缺失或仍在读也不是「未启用」。
   const indexEnabled = snapshot ? snapshot.indexEnabled !== false : undefined;
@@ -202,86 +195,62 @@ export function WorkspaceIndexStatusCapsule(props: WorkspaceIndexStatusCapsulePr
               { count: numberFormatter.format(status.symbolCount) },
             )
           : intl.formatMessage({ id: "settings.contextEngine.index.state.idle" });
-  const lastIndexedAt = snapshot?.lastIndexedAt ?? null;
-  const details = !snapshot || !indexEnabled ? [statusLabel] : [
-    ...(state !== "idle" || !snapshot.ready ? [statusLabel] : []),
-    ...(isContextVectorIndexing(snapshot)
-      ? [intl.formatMessage({ id: "settings.contextEngine.dashboard.vectorBackfilling" })]
-      : []),
-    intl.formatMessage(
-      { id: "status.index.files" },
-      { count: numberFormatter.format(snapshot?.fileCount ?? 0) },
-    ),
-    intl.formatMessage(
-      { id: "status.index.symbols" },
-      { count: numberFormatter.format(snapshot?.symbolCount ?? 0) },
-    ),
-    ...(snapshot?.chunkCount !== undefined
-      ? [
-          intl.formatMessage(
-            { id: "status.index.chunks" },
-            { count: numberFormatter.format(snapshot.chunkCount) },
-          ),
-        ]
-      : []),
-    ...(snapshot?.edgeCount !== undefined
-      ? [
-          intl.formatMessage(
-            { id: "status.index.edges" },
-            { count: numberFormatter.format(snapshot.edgeCount) },
-          ),
-        ]
-      : []),
-    ...(snapshot.cochangeEdgeCount !== undefined
-      ? [
-          intl.formatMessage(
-            { id: "status.index.cochange" },
-            { count: numberFormatter.format(snapshot.cochangeEdgeCount) },
-          ),
-        ]
-      : []),
-    ...(snapshot.vectorCount !== undefined
-      ? [
-          intl.formatMessage(
-            { id: "status.index.vectors" },
-            { count: numberFormatter.format(snapshot.vectorCount) },
-          ),
-        ]
-      : []),
-    ...(snapshot.fileVectorCount !== undefined
-      ? [
-          intl.formatMessage(
-            { id: "status.index.fileVectors" },
-            { count: numberFormatter.format(snapshot.fileVectorCount) },
-          ),
-        ]
-      : []),
-    ...(snapshot.fileSummaryCount !== undefined
-      ? [
-          intl.formatMessage(
-            { id: "status.index.fileSummaries" },
-            { count: numberFormatter.format(snapshot.fileSummaryCount) },
-          ),
-        ]
-      : []),
-    ...(snapshot?.rerankEnabled ? [intl.formatMessage({ id: "status.index.rerankActive" })] : []),
-    ...(snapshot?.watching ? [intl.formatMessage({ id: "status.index.watching" })] : []),
-    lastIndexedAt
-      ? intl.formatMessage(
-          { id: "status.index.lastIndexed" },
-          {
-            time: new Date(lastIndexedAt).toLocaleString(locale, {
-              month: "short",
-              day: "numeric",
-              hour: "2-digit",
-              minute: "2-digit",
-            }),
-          },
-        )
-      : intl.formatMessage({ id: "status.index.neverIndexed" }),
-  ];
-  const tooltipTitle = [...details, intl.formatMessage({ id: "status.index.openSettingsHint" })].join("\n");
+  const details: string[] = [];
+  if (!snapshot || !indexEnabled || state !== "idle" || !snapshot.ready) details.push(statusLabel);
+  if (snapshot && indexEnabled) {
+    if (isContextVectorIndexing(snapshot)) {
+      details.push(intl.formatMessage({ id: "settings.contextEngine.dashboard.vectorBackfilling" }));
+    }
+    const counts = [
+      ["status.index.files", snapshot.fileCount ?? 0],
+      ["status.index.symbols", snapshot.symbolCount ?? 0],
+      ["status.index.chunks", snapshot.chunkCount],
+      ["status.index.edges", snapshot.edgeCount],
+      ["status.index.cochange", snapshot.cochangeEdgeCount],
+      ["status.index.vectors", snapshot.vectorCount],
+      ["status.index.fileVectors", snapshot.fileVectorCount],
+      ["status.index.fileSummaries", snapshot.fileSummaryCount],
+    ] as const;
+    for (const [id, count] of counts) {
+      if (count !== undefined) details.push(intl.formatMessage({ id }, { count: numberFormatter.format(count) }));
+    }
+    if (snapshot.rerankEnabled) details.push(intl.formatMessage({ id: "status.index.rerankActive" }));
+    if (snapshot.watching) details.push(intl.formatMessage({ id: "status.index.watching" }));
+    details.push(
+      snapshot.lastIndexedAt
+        ? intl.formatMessage(
+            { id: "status.index.lastIndexed" },
+            {
+              time: new Date(snapshot.lastIndexedAt).toLocaleString(locale, {
+                month: "short",
+                day: "numeric",
+                hour: "2-digit",
+                minute: "2-digit",
+              }),
+            },
+          )
+        : intl.formatMessage({ id: "status.index.neverIndexed" }),
+    );
+  }
+  details.push(intl.formatMessage({ id: "status.index.openSettingsHint" }));
+  return { busy, indexEnabled, statusLabel, tooltipTitle: details.join("\n") };
+}
 
+export function WorkspaceIndexStatusCapsule(props: WorkspaceIndexStatusCapsuleProps) {
+  const status = useWorkspaceIndexStatus(props);
+  const tabStoreApi = useTabStoreApi();
+  const { intl, locale } = useZCodeIntl();
+  const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
+
+  const handleOpenSettings = useCallback(() => {
+    // 唯一管理入口是设置页的 contextEngine 分区：写入一次性意图后打开设置 tab。
+    setPendingSettingsSection("contextEngine");
+    tabStoreApi.getState().openSettingsTab();
+  }, [tabStoreApi]);
+
+  if (!props.workspacePath.trim()) return null;
+
+  const { busy, indexEnabled, statusLabel, tooltipTitle } = describeIndexStatus(status, intl, locale, numberFormatter);
   return (
     <ControlHintTooltip title={tooltipTitle} collisionPadding={12} triggerClassName="shrink">
       <Button

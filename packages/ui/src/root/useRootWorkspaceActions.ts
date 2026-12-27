@@ -1,5 +1,11 @@
 import { stageV4ComposerDraftAttachments } from "@/v4/composer/composerDraftWorkspaceTransfer.js";
 import { readProjectSidebarView } from "@/project-sidebar/index.js";
+import {
+  captureProjectMembership,
+  prepareNavigationTarget,
+  useProjectWorkspaceNavigation,
+} from "@/project-sidebar/useProjectWorkspaceNavigation.js";
+import { getWorkspaceKey } from "@/lib/workspaceKey.js";
 /* eslint-disable max-lines -- Root workspace action hook 集中编排项目、远程和 conversation 入口；合并期保持动作边界完整，后续按领域拆分。 */
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
@@ -120,7 +126,7 @@ export function useRootWorkspaceActions({
   }) => Promise<void>;
   workbenchGroupClientMode?: ZCodeTaskClientMode;
 }) {
-  const navigationSequence = useRef(0);
+  const beginNavigation = useProjectWorkspaceNavigation(tabStoreApi);
   const requestConfirmation = useConfirmDialog();
   const [workspaceActionError, setWorkspaceActionError] = useState<string | null>(null);
   // Root 的远端装配依赖本 hook 返回的动作，函数引用每轮都会变化；它只用于点击执行，
@@ -234,80 +240,58 @@ export function useRootWorkspaceActions({
   const startNewTaskFromActiveWorkspace = useCallback(
     async (source: string, request?: CreateTaskRequest) => {
       const openRemoteProjectWorkspace = remoteProjectOpener.current;
-      const sequence = ++navigationSequence.current;
-      const originTab = tabStoreApi.getState().activeTabId;
-      const originWorkspace = activeWorkspacePath
-        ? useZCodeSessionStore
-            .getState()
-            .getWorkspaceState(activeWorkspacePath, activeWorkspaceIdentity ?? undefined)
-        : null;
-      const isCurrent = () =>
-        (typeof request !== "object" || request.isCurrent?.() !== false) &&
-        sequence === navigationSequence.current &&
-        tabStoreApi.getState().activeTabId === originTab &&
-        (!activeWorkspacePath ||
-          (() => {
-            const state = useZCodeSessionStore
-              .getState()
-              .getWorkspaceState(activeWorkspacePath, activeWorkspaceIdentity ?? undefined);
-            return (
-              state.activeTaskId === originWorkspace?.activeTaskId &&
-              state.draftFocusVersion === originWorkspace?.draftFocusVersion
-            );
-          })());
+      const requestOptions: CreateTaskOptions =
+        typeof request === "string" ? { provider: request } : { ...request };
+      if (requestOptions.isCurrent?.() === false) return;
+      const intent = beginNavigation();
+      const isLatest = () => intent.isLatest() && requestOptions.isCurrent?.() !== false;
+      const isCurrent = () => isLatest() && intent.isCurrent();
       try {
-        // 在第一次 await 前捕获活动任务/草稿；快捷键和侧栏新建共用同一组织意图。
-        const requestOptions = typeof request === "string" ? { provider: request } : { ...request };
+        // 分组、项目归属都可能异步返回；先冻结本次点击的目标和发起方，不能中途跟随活动 pane。
+        const newTaskTarget = resolveNewTaskTargetFromRequest(requestOptions, () => {
+          const { activeGroupId, groups } = useWorkbenchGroupStore.getState();
+          return resolveWorkbenchNewTaskTarget({
+            activeWorkspacePath,
+            activeWorkspaceIdentity,
+            activeGroup: activeGroupId ? (groups[activeGroupId] ?? null) : null,
+            paneLayout: usePaneLayoutStore.getState(),
+          });
+        });
+        let projectId = requestOptions.projectId ?? requestOptions.targetWorkspace?.projectId;
+        let hostId = requestOptions.hostId ?? requestOptions.targetWorkspace?.hostId;
+        const hasExplicitProject = "projectId" in requestOptions || Boolean(requestOptions.targetWorkspace?.projectId);
+        if (!hasExplicitProject && newTaskTarget?.workspaceIdentity) {
+          hostId = remoteHostIdFromWorkspaceIdentity(newTaskTarget.workspaceIdentity) ?? undefined;
+          if (!hostId) throw new Error("project.host-identity-required");
+        }
+        const remote = Boolean(hostId && hostId !== "local");
+        const membership = platform.prepareProjectWorkspace && hostId && remote
+          ? await captureProjectMembership(
+              services.remoteProjectService, hostId, requestOptions.remoteProjectMembershipId,
+            )
+          : undefined;
+        if (!isCurrent()) return;
         if (
           requestOptions.taskGroupId === undefined &&
           requestOptions.projectId === undefined &&
           readProjectSidebarView() === "grouped" &&
           activeWorkspacePath
         ) {
-          const taskId = originWorkspace?.activeTaskId;
-          const draftGroupId = originWorkspace?.draftTaskGroupId;
+          const originWorkspace = useZCodeSessionStore.getState().getWorkspaceState(
+            activeWorkspacePath, activeWorkspaceIdentity ?? undefined,
+          );
+          const taskId = originWorkspace.activeTaskId;
           const structure = taskId ? await services.taskGroupService?.read() : undefined;
           if (!isCurrent()) return;
           requestOptions.taskGroupId = taskId
             ? (structure?.members.find(
-                (member) =>
-                  member.taskId === taskId &&
-                  member.workspaceKey === (activeWorkspaceIdentity?.trim() || activeWorkspacePath),
+                (member) => member.taskId === taskId &&
+                  member.workspaceKey === getWorkspaceKey(activeWorkspacePath, activeWorkspaceIdentity),
               )?.groupId ?? null)
-            : (draftGroupId ?? null);
+            : (originWorkspace.draftTaskGroupId ?? null);
         }
-        request = requestOptions;
-        let projectId =
-          typeof request === "string"
-            ? undefined
-            : (request?.projectId ?? request?.targetWorkspace?.projectId);
-        let hostId =
-          typeof request === "string"
-            ? undefined
-            : (request?.hostId ?? request?.targetWorkspace?.hostId);
-        const hasExplicitProject =
-          typeof request === "object" &&
-          request !== null &&
-          ("projectId" in request || Boolean(request.targetWorkspace?.projectId));
-        const newTaskTarget = resolveNewTaskTargetFromRequest(request, () =>
-          resolveWorkbenchNewTaskTarget({
-            activeWorkspacePath,
-            activeWorkspaceIdentity,
-            activeGroup: useWorkbenchGroupStore.getState().activeGroupId
-              ? (useWorkbenchGroupStore.getState().groups[
-                  useWorkbenchGroupStore.getState().activeGroupId!
-                ] ?? null)
-              : null,
-            paneLayout: usePaneLayoutStore.getState(),
-          }),
-        );
         if (!hasExplicitProject && newTaskTarget) {
-          // 原因：仅远程继承项目会让本地快捷键落入未归类。按任务完整身份读取归属，不能由 cwd 猜项目。
-          if (newTaskTarget.workspaceIdentity) {
-            hostId =
-              remoteHostIdFromWorkspaceIdentity(newTaskTarget.workspaceIdentity) ?? undefined;
-            if (!hostId) throw new Error("project.host-identity-required");
-          }
+          // 只按完整任务身份继承项目，不从 worktree 的执行目录推导项目。
           const workspace = useZCodeSessionStore
             .getState()
             .getWorkspaceState(
@@ -317,19 +301,21 @@ export function useRootWorkspaceActions({
           const tree = workspace.activeTaskId
             ? await services.projectService?.readTree(hostId ? { hostId } : undefined)
             : undefined;
+          if (!isCurrent()) return;
           if (workspace.activeTaskId && !tree) throw new Error("project.service-unavailable");
           projectId = workspace.activeTaskId
             ? (tree?.tasks.find(
                 (task) =>
-                  task.taskId === workspace.activeTaskId &&
-                  (task.workspaceIdentity?.trim() || task.workspacePath) ===
-                    (newTaskTarget.workspaceIdentity?.trim() || newTaskTarget.workspacePath),
+                  task.hostId === (hostId ?? "local") && task.taskId === workspace.activeTaskId &&
+                  getWorkspaceKey(task.workspacePath, task.workspaceIdentity) ===
+                    getWorkspaceKey(newTaskTarget.workspacePath, newTaskTarget.workspaceIdentity),
               )?.projectId ?? undefined)
             : (workspace.draftProjectId ?? undefined);
-          if (projectId && (!hostId || hostId === "local")) {
+          if (projectId && !remote) {
             // 软删除保留历史 project_id；把它直接继承给新任务会报 not-found 并停在旧页。
             // 只继承同 Host 的有效项目，草稿也复验；读取失败仍报错，不冒充项目已删除。
             const projects = tree?.projects ?? (await services.projectService?.readProjects());
+            if (!isCurrent()) return;
             if (!projects) throw new Error("project.service-unavailable");
             if (
               !projects.some(
@@ -341,48 +327,69 @@ export function useRootWorkspaceActions({
               projectId = undefined;
             }
           }
-          if (hostId && hostId !== "local" && !projectId)
-            throw new Error("project.remote-project-required");
+          if (remote && !projectId) throw new Error("project.remote-project-required");
+          if (membership) {
+            await membership.check(projectId ?? null);
+            if (!isCurrent()) return;
+          }
         }
-        if (!isCurrent()) return;
-        if (!services.projectService) throw new Error("project.service-unavailable");
-        const pendingDraft =
-          !projectId && (!hostId || hostId === "local")
-            ? ensurePendingTaskDraft(resolveComposerScope(null, undefined, composerClientNamespace))
-            : null;
-        const target = await services.projectService.prepareSession({
-          ...(projectId ? { projectId } : {}),
+        const pendingDraft = !projectId && !remote
+          ? ensurePendingTaskDraft(resolveComposerScope(null, undefined, composerClientNamespace))
+          : null;
+        const params = {
           ...(hostId ? { hostId } : {}),
           // 显式 local 与省略 Host 是同一入口，不能漏掉待发送身份而另建目录。
           ...(pendingDraft
             ? { draftId: pendingDraft.draftId, reuseDraft: Boolean(pendingDraft.workspacePath) }
             : {}),
-        });
-        if (!isCurrent()) return;
-        if (hostId && hostId !== "local") {
-          if (!target.workspaceIdentity || !openRemoteProjectWorkspace)
-            throw new Error("project.remote-navigation-unavailable");
-          await openRemoteProjectWorkspace({
-            ...target,
-            hostId,
-            isCurrent,
-            ...(typeof request === "object" && request.remoteProjectMembershipId
-              ? { expectedMembershipId: request.remoteProjectMembershipId }
-              : {}),
-          });
-        }
-        // 目录准备成功才提交导航；失败保留当前会话和分屏。
-        if (!hostId || hostId === "local")
-          addTab(target.workspacePath, {
+        };
+        let target;
+        if (platform.prepareProjectWorkspace) {
+          // 未归类必须显式发 null；Host 拒绝时不允许再调用 prepareSession 重试或改走旧绑定。
+          const prepared = await prepareNavigationTarget(
+            platform, { ...params, projectId: projectId ?? null }, projectId ?? null, membership, isCurrent,
+          );
+          if (!prepared || !isCurrent()) return;
+          target = prepared.target;
+          if (requestOptions.expectedWorkspaceKey &&
+              getWorkspaceKey(target.workspacePath, target.workspaceIdentity) !== requestOptions.expectedWorkspaceKey)
+            return;
+          addTab(target.workspacePath, prepared.remoteOptions?.() ?? {
             workspacePurpose: target.projectId ? "project" : "conversation",
-            ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
           });
+        } else {
+          if (!services.projectService) throw new Error("project.service-unavailable");
+          target = await services.projectService.prepareSession({
+            ...params,
+            ...(projectId ? { projectId } : {}),
+          });
+          if (!isCurrent()) return;
+          if (hostId && remote) {
+            if (!target.workspaceIdentity || !openRemoteProjectWorkspace)
+              throw new Error("project.remote-navigation-unavailable");
+            await openRemoteProjectWorkspace({
+              ...target,
+              hostId,
+              isCurrent,
+              expectedMembershipId: requestOptions.remoteProjectMembershipId,
+            });
+            // 旧 opener 自身激活目标并初始化草稿，不能再用原 tab 判断；只向同一目标交接预填。
+            const active = tabStoreApi.getState();
+            if (!isLatest() || active.activeWorkspaceIdentity !== target.workspaceIdentity ||
+                active.activeWorkspacePath !== target.workspacePath) return;
+          } else {
+            addTab(target.workspacePath, {
+              workspacePurpose: target.projectId ? "project" : "conversation",
+              ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
+            });
+          }
+        }
         startDraftInWorkspace(target.workspacePath, target.workspaceIdentity, {
-          ...(typeof request === "string" ? { provider: request } : request),
+          ...requestOptions,
           ...(pendingDraft ? { draftId: pendingDraft.draftId } : {}),
           projectId: target.projectId,
         });
-        if (typeof request === "object") request.onComplete?.();
+        requestOptions.onComplete?.();
         setWorkspaceActionError(null);
         logger.info(`[Root] ${source}`, {
           workspacePath: target.workspacePath,
@@ -413,14 +420,17 @@ export function useRootWorkspaceActions({
       }
     },
     [
+      beginNavigation,
+      platform,
       services.projectService,
+      services.remoteProjectService,
+      services.taskGroupService,
       intl,
       composerClientNamespace,
       activeWorkspacePath,
       activeWorkspaceIdentity,
       tabStoreApi,
       addTab,
-      workbenchGroupClientMode,
       startDraftInWorkspace,
     ],
   );
@@ -440,27 +450,7 @@ export function useRootWorkspaceActions({
   const handleSelectProject = useCallback(
     async (path: string, activateOtherWindow = true) => {
       logger.info("[Root] handleSelectProject called with path:", path);
-      const sequence = ++navigationSequence.current;
-      const origin = tabStoreApi.getState();
-      const readOriginDraft = () =>
-        origin.activeWorkspacePath
-          ? useZCodeSessionStore
-              .getState()
-              .getWorkspaceState(
-                origin.activeWorkspacePath,
-                origin.activeWorkspaceIdentity ?? undefined,
-              )
-          : undefined;
-      const originDraft = readOriginDraft();
-      const isCurrent = () => {
-        const current = readOriginDraft();
-        return (
-          sequence === navigationSequence.current &&
-          tabStoreApi.getState().activeTabId === origin.activeTabId &&
-          current?.activeTaskId === originDraft?.activeTaskId &&
-          current?.draftFocusVersion === originDraft?.draftFocusVersion
-        );
-      };
+      const { isCurrent } = beginNavigation();
       try {
         const wslUncWorkspace = parseWslUncWorkspacePath(path);
         if (wslUncWorkspace && onOpenRemoteConnection) {
@@ -475,6 +465,7 @@ export function useRootWorkspaceActions({
             confirmLabel: intl.formatMessage({ id: "workspace.wslUncPrompt.openWsl" }),
             cancelLabel: intl.formatMessage({ id: "workspace.wslUncPrompt.continuePath" }),
           });
+          if (!isCurrent()) return;
           if (shouldOpenWslConnection) {
             logger.info("[Root] 用户选择通过 WSL 远程连接打开 UNC 工作区", {
               distro: wslUncWorkspace.distro,
@@ -523,6 +514,7 @@ export function useRootWorkspaceActions({
       }
     },
     [
+      beginNavigation,
       addTab,
       intl,
       onOpenRemoteConnection,
@@ -531,7 +523,6 @@ export function useRootWorkspaceActions({
       services.projectService,
       isDesktop,
       startDraftInWorkspace,
-      tabStoreApi,
     ],
   );
 

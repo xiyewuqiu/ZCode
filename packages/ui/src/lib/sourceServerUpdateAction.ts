@@ -1,27 +1,25 @@
+import type { ISourceServerManagementService } from "@zcode/services";
 import {
   compareSemverVersions,
   SOURCE_SERVER_LIFECYCLE_CONTROL_MIN_VERSION,
   SOURCE_SERVER_UPDATE_RUNNING_TASKS_ERROR_CODE,
+  type SourceServerConnectionStateSnapshot,
+  type SourceServerManagementSnapshot,
+  type SourceServerRunningTask,
+  type SourceServerRunningTasksResult,
+  type SourceServerUpdateTarget,
 } from "@zcode/shared";
-import type {
-  SourceServerConnectionStateSnapshot,
-  SourceServerManagementSnapshot,
-  SourceServerRunningTask,
-  SourceServerRunningTasksResult,
-  SourceServerUpdateTarget,
-} from "@zcode/shared";
-import type { ISourceServerManagementService } from "@zcode/services";
+import { getRawErrorMessage } from "@/lib/errorMessage.js";
 import type { RemoteConnectionStatus } from "@/lib/remoteConnectionPresentation.js";
+import {
+  readRemoteErrorCode,
+  REMOTE_CREDENTIALS_REQUIRED_ERROR_CODE,
+} from "@/lib/remoteWorkspaceServiceError.js";
 import { logger } from "@/logger.js";
-
-function getErrorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== "object" || !("code" in error)) return undefined;
-  return typeof error.code === "string" ? error.code : undefined;
-}
 
 /** Host 无法静默取得连接凭据（例如 SSH 密码未保存且设备离线）时的管理错误码。 */
 export function isSourceServerCredentialsRequiredError(error: unknown): boolean {
-  return getErrorCode(error) === "credentials-required";
+  return readRemoteErrorCode(error) === REMOTE_CREDENTIALS_REQUIRED_ERROR_CODE;
 }
 
 export type SourceServerLifecycleActionAvailability =
@@ -109,7 +107,7 @@ export async function runSourceServerUpdate(options: {
   try {
     return await options.management.updateSource({ ...request, force: false, ...intent });
   } catch (error) {
-    if (getErrorCode(error) !== SOURCE_SERVER_UPDATE_RUNNING_TASKS_ERROR_CODE) {
+    if (readRemoteErrorCode(error) !== SOURCE_SERVER_UPDATE_RUNNING_TASKS_ERROR_CODE) {
       throw error;
     }
     // Bug 原因：版本 required 过去直接等价为 force update，会绕过运行中 Task guard。
@@ -207,7 +205,7 @@ export async function readSourceServerRunningTasksForConfirmation(
       "[SourceServerLifecycle] running tasks read failed; showing the list as unavailable",
       {
         sourceServerId,
-        error: error instanceof Error ? error.message : String(error),
+        error: getRawErrorMessage(error),
       },
     );
     return { available: false };

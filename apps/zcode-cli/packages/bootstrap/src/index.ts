@@ -1,54 +1,22 @@
 // Bootstrap public API surface.
 
-export * from "./app/create-app.js";
-// CLI/TUI 的唯一共享服务访问器（懒建 ContextEngine + Prompt Enhancer 注入面）。
-export {
-  createCliServices,
-  type CliContextService,
-  type CliPromptEnhancerService,
-  type CliServices,
-  type CreateCliServicesInput,
-  type PromptEnhanceEventSource,
-} from "./app/cli-services.js";
-export type {
-  ListZCodeSessionsOptions,
-  PromptInput,
-  ResolveLatestSessionOptions,
-  ResumeOptions,
-  RunZCodeProtocolAgentOptions,
-  SendInputOptions,
-  SendInputResult,
-  SetLocaleResult,
-  SteerTurnOptions,
-  SubmitPromptOptions,
-  UserPromptInput,
-  ZCodeApp,
-  ZCodeAppOptions,
-  ZCodeModelOption,
-} from "./app/types.js";
+export * from "./app/index.js";
 export * from "./auth-login.js";
 export {
   inspectZCodeCustomCommand,
   listZCodeCustomCommands,
   loadZCodeCustomCommand,
+  type InspectZCodeCustomCommandOptions,
+  type ListZCodeCustomCommandsOptions,
+  type ZCodeCustomCommandInspection,
 } from "./custom-commands.js";
-export type {
-  InspectZCodeCustomCommandOptions,
-  ListZCodeCustomCommandsOptions,
-  ZCodeCustomCommandInspection,
-} from "./custom-commands.js";
-export { createModelAdapter } from "./model-factory.js";
-export type { CreateModelAdapterOptions } from "./model-factory.js";
+export { createModelAdapter, type CreateModelAdapterOptions } from "./model-factory.js";
 export {
   createDefaultProviderEndpointRoutingPort,
   resolveProcessProviderEndpointRoutingPort,
+  type CreateDefaultProviderEndpointRoutingPortOptions,
+  type ResolveProcessProviderEndpointRoutingPortOptions,
 } from "./provider-endpoint-routing.js";
-export type {
-  CreateDefaultProviderEndpointRoutingPortOptions,
-  ResolveProcessProviderEndpointRoutingPortOptions,
-} from "./provider-endpoint-routing.js";
-export { startProcessProviderRegistryRuntime } from "./app/process-provider-registry-runtime.js";
-export type { ProcessProviderRegistryRuntimeOptions } from "./app/process-provider-registry-runtime.js";
 export {
   addZCodePluginMarketplace,
   getZCodePluginsOverview,
@@ -61,26 +29,24 @@ export {
   updateZCodeMarketplacePlugin,
   updateZCodePluginMarketplace,
   validateZCodePluginPath,
-} from "./plugins.js";
-export type {
-  AddZCodeMarketplaceOptions,
-  InstallZCodeMarketplacePluginOptions,
-  ListZCodePluginsOptions,
-  RemoveZCodeMarketplaceOptions,
-  ResolveZCodePluginsOptions,
-  SetZCodePluginEnabledOptions,
-  SetZCodePluginEnabledResult,
-  UninstallZCodeMarketplacePluginOptions,
-  UpdateZCodeMarketplaceOptions,
-  UpdateZCodeMarketplacePluginOptions,
-  ValidateZCodePluginPathOptions,
-  ZCodeAvailablePluginData,
-  ZCodeInstalledPluginData,
-  ZCodeMarketplaceSummaryData,
-  ZCodeMarketplaceUpdateData,
-  ZCodePluginInstallData,
-  ZCodePluginUpdateData,
-  ZCodePluginsOverviewData,
+  type AddZCodeMarketplaceOptions,
+  type InstallZCodeMarketplacePluginOptions,
+  type ListZCodePluginsOptions,
+  type RemoveZCodeMarketplaceOptions,
+  type ResolveZCodePluginsOptions,
+  type SetZCodePluginEnabledOptions,
+  type SetZCodePluginEnabledResult,
+  type UninstallZCodeMarketplacePluginOptions,
+  type UpdateZCodeMarketplaceOptions,
+  type UpdateZCodeMarketplacePluginOptions,
+  type ValidateZCodePluginPathOptions,
+  type ZCodeAvailablePluginData,
+  type ZCodeInstalledPluginData,
+  type ZCodeMarketplaceSummaryData,
+  type ZCodeMarketplaceUpdateData,
+  type ZCodePluginInstallData,
+  type ZCodePluginUpdateData,
+  type ZCodePluginsOverviewData,
 } from "./plugins.js";
 export { runZCodeProtocolAgent } from "./zcode-protocol-entrypoint.js";
 // Exposed for the CLI's --output-format stream-json: it needs the same event
@@ -89,11 +55,12 @@ export { mapSessionEvent } from "./zcode-protocol/session-mapper.js";
 export { prepareZCodeTelemetryEnv, shutdownZCodeTelemetry } from "./telemetry-bootstrap.js";
 export type { SessionTranscriptMessage, SessionTranscriptPart } from "./session-transcript.js";
 export { listZCodeSessions, resolveLatestSession } from "./sessions.js";
-export { inspectZCodeSkill, listZCodeSkills } from "./skills.js";
-export type {
-  InspectZCodeSkillOptions,
-  ListZCodeSkillsOptions,
-  ZCodeSkillInspection,
+export {
+  inspectZCodeSkill,
+  listZCodeSkills,
+  type InspectZCodeSkillOptions,
+  type ListZCodeSkillsOptions,
+  type ZCodeSkillInspection,
 } from "./skills.js";
 // Exposed for the CLI's headless slash routing: it must decide "is this a real
 // custom command?" with the *same* reserved-name gate the app facade's
@@ -104,16 +71,10 @@ export {
   grantWorkspaceHookTrust,
   inspectWorkspaceHookTrust,
   revokeWorkspaceHookTrustCli,
-} from "./workspace-hook-trust-cli.js";
-export type {
-  WorkspaceHookTrustCliItem,
-  WorkspaceHookTrustCliStatus,
-  WorkspaceHookTrustCliTarget,
+  type WorkspaceHookTrustCliItem,
+  type WorkspaceHookTrustCliStatus,
+  type WorkspaceHookTrustCliTarget,
 } from "./workspace-hook-trust-cli.js";
 
-export {
-  createOfficialPluginPreparation,
-  type OfficialPluginPreparation,
-} from "./app/bundled-plugins.js";
 // 嵌入式调用复用产品请求装配，避免来源头与网络配置漂移。
 export { createRuntimeAiSdkModelExecutionConfig } from "./model-config.js";

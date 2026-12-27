@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import * as streamingTools from "../src/runtime/methods/streaming-tool-coordinator.js";
 import {
+  createPartId,
   createSessionId,
+  createToolCallId,
   SessionEventType,
   type MessagePart,
   type ModelInputMessage,
@@ -257,6 +260,124 @@ describe("runtime tool result settlement", () => {
       }
     },
   );
+
+  it.each([true, false])("does not re-execute streamed calls (matching receipt: %s)", async (matched) => {
+    const fixture = createFixture();
+    const owner = fixture.runtime as unknown as AgentRuntimeInternal;
+    const toolCallId = createToolCallId(CALL_IDS[0]);
+    const first = {
+      toolCallId, partID: createPartId(), input: { source: "first" },
+      result: {
+        toolCallId, toolName: "Read0", success: true, output: OUTPUTS[0],
+        durationMs: 0, startedAt: new Date(), completedAt: new Date(),
+      },
+    };
+    const wrong = { ...first, partID: createPartId(), result: { ...first.result, toolName: "Read1" } };
+    const late = { ...first, partID: createPartId(), input: {}, result: { ...first.result, output: "late" } };
+    const create = streamingTools.createStreamingToolCoordinator;
+    const spy = vi.spyOn(streamingTools, "createStreamingToolCoordinator").mockImplementationOnce((...args) => {
+      const coordinator = create(...args);
+      return { ...coordinator, async drain(calls) {
+        await coordinator.drain(calls);
+        return matched ? [wrong, first, late] : [wrong];
+      } };
+    });
+    const execute = owner.executeTools.bind(owner);
+    vi.spyOn(owner, "executeTools").mockImplementationOnce(async (...args) => {
+      const batch = await execute(...args);
+      if (matched) batch.results.push({ ...first.result, output: "late batch" });
+      return batch;
+    });
+    try {
+      const turn = fixture.runtime.executeTurn("run tools");
+      if (matched) {
+        await turn;
+        expect(pairedResults(fixture.requests[1]!).map((item) => item.content)).toEqual(OUTPUTS);
+        const parts = (await fixture.store.messages()).flatMap((message) => message.parts);
+        expect(parts.find((part) => part.type === "tool" && part.callID === toolCallId))
+          .toMatchObject({ id: first.partID, state: { input: first.input, output: OUTPUTS[0] } });
+      } else {
+        await expect(turn).rejects.toMatchObject({
+          cause: expect.objectContaining({ message: expect.stringContaining("Incomplete tool result batch") }),
+        });
+        expect(fixture.requests).toHaveLength(1);
+      }
+      const ids = matched ? CALL_IDS : CALL_IDS.slice(1);
+      expect(await fixture.durableCallIds()).toEqual({ anchors: ids, committed: ids });
+      expect(fixture.handlers[0]).not.toHaveBeenCalled();
+      for (const handler of fixture.handlers.slice(1)) expect(handler).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      await fixture.runtime.close();
+    }
+  });
+
+  it("keeps the first matching receipt despite early mismatches and late duplicates", async () => {
+    const fixture = createFixture();
+    const owner = fixture.runtime as unknown as AgentRuntimeInternal;
+    const execute = owner.executeTools.bind(owner);
+    vi.spyOn(owner, "executeTools").mockImplementationOnce(async (...args) => {
+      const batch = await execute(...args);
+      const receipt = batch.results.find((item) => item.toolCallId === CALL_IDS[1])!;
+      batch.results.unshift({ ...receipt, toolName: "Read0", modelContent: "wrong before" });
+      batch.results.push({ ...receipt, modelContent: "same name after" });
+      const sibling = batch.results.find((item) => item.toolCallId === CALL_IDS[2])!;
+      batch.results.push({ ...sibling, toolName: "Read0", modelContent: "wrong after" });
+      return batch;
+    });
+    await fixture.runtime.executeTurn("run tools");
+    expect(pairedResults(fixture.requests[1]!).map((item) => item.content)).toEqual(OUTPUTS);
+    expect(await fixture.durableCallIds()).toEqual({ anchors: CALL_IDS, committed: CALL_IDS });
+    expect(pairedResults(await fixture.coldResume()).map((item) => item.content)).toEqual(OUTPUTS);
+    for (const handler of fixture.handlers) expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["missing", "mismatch"])("stops after saving only real siblings for a %s receipt", async (fault) => {
+    const fixture = createFixture();
+    const owner = fixture.runtime as unknown as AgentRuntimeInternal;
+    const execute = owner.executeTools.bind(owner);
+    vi.spyOn(owner, "executeTools").mockImplementationOnce(async (...args) => {
+      const batch = await execute(...args);
+      const index = batch.results.findIndex((result) => result.toolCallId === CALL_IDS[1]);
+      if (fault === "missing") batch.results.splice(index, 1);
+      else batch.results[index]!.toolName = "Read0";
+      return batch;
+    });
+    await expect(fixture.runtime.executeTurn("run tools")).rejects.toMatchObject({
+      cause: expect.objectContaining({ message: expect.stringContaining("Incomplete tool result batch") }),
+    });
+    expect(fixture.requests).toHaveLength(1);
+    const matched = [CALL_IDS[0], CALL_IDS[2]];
+    expect(await fixture.durableCallIds()).toEqual({ anchors: matched, committed: matched });
+    const cold = pairedResults(await fixture.coldResume());
+    expect(cold.map((result) => result.content)).toEqual([OUTPUTS[0], INTERRUPTED_RESULT, OUTPUTS[2]]);
+    for (const handler of fixture.handlers) expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("replays only the bounded fallback error while retaining the original tool card error", async () => {
+    const fixture = createFixture();
+    const owner = fixture.runtime as unknown as AgentRuntimeInternal;
+    const execute = owner.executeTools.bind(owner);
+    const raw = `start-${"x".repeat(6000)}hidden-middle${"x".repeat(6000)}-end`;
+    vi.spyOn(owner, "executeTools").mockImplementationOnce(async (...args) => {
+      const batch = await execute(...args);
+      const first = batch.results[0]!;
+      delete first.modelContent;
+      delete first.serialization;
+      first.success = false;
+      first.error = { type: "tool_error", message: raw };
+      return batch;
+    });
+    await fixture.runtime.executeTurn("run tools");
+    const live = pairedResults(fixture.requests[1]!)[0]!;
+    expect(live.isError).toBe(true);
+    expect(live.content).toContain("characters truncated");
+    expect(live.content).not.toContain("hidden-middle");
+    const part = (await fixture.store.messages()).flatMap((message) => message.parts)
+      .find((item) => item.type === "tool" && item.callID === CALL_IDS[0]);
+    expect(part).toMatchObject({ state: { status: "error", error: raw } });
+    expect(pairedResults(await fixture.coldResume())[0]?.content).toBe(live.content);
+  });
 
   it("persists the same budgeted receipt on cold resume for an unprojected executor result", async () => {
     const fixture = createFixture({ rawBudget: true });

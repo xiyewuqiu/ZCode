@@ -16,9 +16,11 @@ import {
   validatePlan,
   type PlanDocument,
   type PlanEvidence,
+  runPlanCommand,
+  type PlanCommandDependencies,
+  type PlanWorkflowInput,
   type PlanTask,
 } from "../src/workflow-plan/index.js";
-import { runPlanCommand, type PlanCommandDependencies, type PlanWorkflowInput } from "../src/plan-command.js";
 
 const now = "2026-12-26T00:00:00.000Z";
 const owner = { actorId: "agent-a", planId: "release", taskId: "prepare" };
@@ -250,6 +252,8 @@ test("lane admission uses the same DAG as validate and holds through failure and
   const blocked = claims[1 - winner]!;
   assert.deepEqual(await ready(), ["docs"]);
   await assert.rejects(second.claim({ ...blocked, expectedVersion: 2 }), conflict("not_claimable", 2, 2));
+  assert.equal((await second.claim({ ...active, expectedVersion: 2 })).plan.version, 2);
+  assert.equal((await second.read("release")).tasks.find((entry) => entry.id === blocked.taskId)?.status, "pending");
   await store.claim({ ...owner, taskId: "docs", expectedVersion: 2 });
   await second.fail({ ...active, expectedVersion: 3, reason: "interrupted" });
   assert.equal(await command(["validate", "release"]), 0);
@@ -308,7 +312,12 @@ test("checkpoint handoff is one CAS; only the recipient can publish evidence and
   assert.equal(moved.checkpoint?.fromActorId, owner.actorId);
   assert.equal(moved.checkpoint?.version, 3);
   await assert.rejects(peer.fail({ ...owner, expectedVersion: 3, reason: "stale" }), conflict("task_conflict", 3, 3));
-  await assert.rejects(peer.complete({ ...next, expectedVersion: 3, evidence: [{ ...file, value: path }] }), PlanValidationError);
+  const temp = join(store.plansRoot, ".pending.tmp");
+  await writeFile(temp, "not a deliverable");
+  for (const value of [path, `${path}.lock`, temp, join(".zcode", "plans", "release.json")]) {
+    await assert.rejects(peer.complete({ ...next, expectedVersion: 3, evidence: [{ ...file, value }] }), PlanValidationError);
+  }
+  assert.equal((await store.read("release")).version, 3);
   await writeFile(join(cwd, file.value), "proof");
   const race = await Promise.allSettled([
     peer.complete({ ...next, expectedVersion: 3, evidence: [file] }),
@@ -323,9 +332,10 @@ test("checkpoint handoff is one CAS; only the recipient can publish evidence and
   const done = await store.read("release");
   assert.equal(done.tasks[0]!.completedVersion, done.version);
   const result = await store.runWorkflow({ ...owner, taskId: "verify", expectedVersion: done.version }, async (input) => {
-    assert.ok(input.prompt.includes(file.value));
-    assert.ok(input.prompt.includes(done.tasks[0]!.checkpoint!.summary));
-    assert.ok(input.prompt.includes('"lane":"review"'));
+    const pinned = JSON.parse(input.prompt.slice(input.prompt.lastIndexOf("\n") + 1).replace(/^[^{]+/, ""));
+    assert.equal(pinned.lane, "review");
+    assert.deepEqual(pinned.predecessors, [{ id: "prepare", status: "completed", completedVersion: done.version,
+      checkpoint: done.tasks[0]!.checkpoint, evidence: [file] }]);
     assert.ok(!input.prompt.includes("private-sibling"));
     const run = progress(input);
     run.start();
@@ -492,6 +502,37 @@ test("in-flight retries cannot steal the claim, replace its checkpoint or settle
   assert.deepEqual(readyTaskIds(buildPlanGraph(final)), ["verify"]);
 });
 
+test("interruption preserves the last handed-off checkpoint through reopen, stale CAS and explicit recovery", async (t) => {
+  const { store, cwd } = await fixture(t);
+  await store.create(plan({ tasks: [{ ...task("prepare"), lane: "build" }, { ...task("same"), lane: "build" }] }));
+  await store.claim({ ...owner, expectedVersion: 1 });
+  const next = { ...owner, actorId: "agent-b" };
+  const transfer = { ...owner, expectedVersion: 2, summary: "saved prefix", nextActorId: next.actorId };
+  const moving = store.checkpoint(transfer);
+  transfer.nextActorId = "mutated";
+  const checkpoint = (await moving).plan.tasks[0]!.checkpoint;
+  const interrupted = await store.runWorkflow({ ...next, expectedVersion: 3 }, async (input) => {
+    progress(input, "original").start();
+    throw new Error("lost progress stream");
+  });
+  assert.equal(interrupted.plan.tasks[0]?.status, "unknown");
+  assert.equal(interrupted.plan.tasks[0]?.dispatch?.runId, "original");
+  const other = createFilePlanStore(cwd);
+  const saved = await other.read("release");
+  assert.equal(saved.version, 5);
+  assert.deepEqual(readyTaskIds(buildPlanGraph(saved)), []);
+  assert.deepEqual(saved.tasks[0]?.checkpoint, checkpoint);
+  await assert.rejects(other.recover({ ...next, expectedVersion: 4, confirmation: "confirmed-safe" }), conflict("version_conflict", 4, 5));
+  await assert.rejects(other.recover({ ...owner, expectedVersion: 5, confirmation: "confirmed-safe" }), conflict("task_conflict", 5, 5));
+  const recovered = await other.recover({ ...next, expectedVersion: 5, confirmation: "confirmed-safe" });
+  assert.deepEqual(recovered.plan.tasks[0]?.checkpoint, checkpoint);
+  assert.equal(recovered.plan.tasks[0]?.dispatch, undefined);
+  assert.equal(recovered.plan.tasks[0]?.claim?.actorId, next.actorId);
+  await assert.rejects(store.checkpoint({ ...transfer, expectedVersion: 3 }), conflict("version_conflict", 3, 6));
+  const resumed = await store.checkpoint({ ...next, expectedVersion: 6, summary: "new prefix" });
+  assert.equal(resumed.plan.tasks[0]?.checkpoint?.fromActorId, undefined);
+});
+
 test("a dispatch needs version space for its receipt before the runner receives control", async (t) => {
   const { store } = await fixture(t);
   const { path } = await store.create(plan());
@@ -622,6 +663,8 @@ test("dispatch commits before synchronous submission; waiting releases the lock 
     const committed = await peer.read("release");
     assert.equal(committed.tasks[0]?.dispatch?.id, dispatchId);
     assert.equal(committed.tasks[0]?.title, "prepare");
+    assert.equal(existsSync(`${path}.lock`), false);
+    assert.equal(committed.version, 2);
     await assert.rejects(peer.checkpoint({ ...owner, actorId: "workflow", expectedVersion: 2,
       nextActorId: "other", summary: "steal" }), conflict("task_conflict", 2, 2));
     const run = progress(input);
@@ -668,7 +711,8 @@ for (const mode of ["changed", "damaged", "busy"] as const) {
   });
 }
 
-for (const mode of ["restarted", "foreign item", "changed call", "superseded", "two runs", "late"] as const) {
+for (const mode of ["restarted", "reused", "foreign item", "changed call", "superseded", "two runs", "late",
+  "errored success", "resumable success", "stopped success", "second binding"] as const) {
   test(`a ${mode} workflow report cannot unlock dependents`, async (t) => {
     const { store } = await fixture(t);
     await store.create(plan());
@@ -679,13 +723,19 @@ for (const mode of ["restarted", "foreign item", "changed call", "superseded", "
       const emit = (sequence: number, eventType: string, payload: Record<string, unknown>, toolCallId = "call") =>
         onProgress({ runId, sequence, eventType, payload, toolCallId });
       emit(0, "run-started", { runId });
-      if (mode === "restarted") emit(1, "run-started", { runId });
-      emit(2, "report", { item: { phase: "started", dispatchId } });
+      if (mode === "reused") emit(1, "run-settled", { status: "stopped" });
+      if (mode === "restarted" || mode === "reused") emit(2, "run-started", { runId });
+      emit(3, "report", { item: { phase: "started", dispatchId } });
       if (mode === "two runs") progress(input, "other").start();
       const finish = () => {
-        emit(3, "report", { item: { phase: "completed", dispatchId, runId: mode === "foreign item" ? "other" : runId } },
+        emit(4, "report", { item: { phase: "completed", dispatchId, runId: mode === "foreign item" ? "other" : runId } },
           mode === "changed call" ? "other-call" : "call");
-        emit(4, "run-settled", { status: "completed", ...(mode === "superseded" ? { supersededBy: "other" } : {}) });
+        emit(5, "run-settled", { status: "completed",
+          ...(mode === "superseded" ? { supersededBy: "other" } : {}),
+          ...(mode === "errored success" ? { error: { message: "failed" } } : {}),
+          ...(mode === "resumable success" ? { resumable: true } : {}),
+          ...(mode === "stopped success" ? { stopReason: "user" } : {}) });
+        if (mode === "second binding") progress(input, "other").start();
       };
       if (mode === "late") delayed = finish;
       else finish();

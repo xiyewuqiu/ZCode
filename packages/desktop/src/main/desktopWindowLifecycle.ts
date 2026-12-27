@@ -162,14 +162,17 @@ export function createWindow(options: {
   /** Main 持有的 Agent 回复语言（null 为未设置）；spawn 时随 InitLocal 下发。必填：漏接会让冷恢复误发清除公告。 */
   currentReplyLanguage: () => string | null;
   persistWindowSize?: (state: DesktopWindowSize) => Promise<void>;
-  /** Main 模块初始化期已开始的异步环境采集；通常在 renderer dom-ready 前完成。 */
-  runtimeProcessEnvPatchPromise?: Promise<Record<string, string>>;
-  /** 不执行 shell 即可计算的完整降级 patch；预热失败/超时时仍要注入 Local Host。 */
-  runtimeProcessEnvFallbackPatch: Record<string, string>;
+  /** 只有冷建才需要环境采集。重绑不启动第二份登录 shell，也不重新预热原 Agent。 */
+  prepareRuntimeProcessEnv: () => {
+    patchPromise: Promise<Record<string, string>>;
+    fallbackPatch: Record<string, string>;
+  };
   /** 仅供启动门禁和测试注入；超过该时间必须 fail-open 创建 Local Host。 */
   runtimeProcessEnvWaitTimeoutMs?: number;
   /** Local Host map insertion completed; presentation facts can now be replayed safely. */
   onHostProcessReady?: (windowKey: number) => void;
+  onRendererReady?: (windowKey: number) => void;
+  onRendererDetached?: (windowKey: number) => void;
   /** Main 同步提交物理窗口绑定与 owner/lease 路由；成功返回后这里只发布窗口映射、补挂端口。 */
   tryAdoptRetainedHostForWindow: (
     win: BrowserWindow,
@@ -269,6 +272,12 @@ export function createWindow(options: {
     const previous = renderer;
     renderer = undefined;
     previous?.detachPort?.();
+    if (!previous || closed || renderer || windowInstances.get(wcId) !== win) return;
+    try {
+      options.onRendererDetached?.(wcId);
+    } catch (error) {
+      options.logger.warn(`[createWindow] renderer focus release failed (${label})`, error);
+    }
   }
 
   async function reportConnectionFailure(error: unknown): Promise<void> {
@@ -321,6 +330,12 @@ export function createWindow(options: {
     }
     options.logger.info(`[createWindow] attached to local service (${label}), pid=${child.pid}`);
     try {
+      options.onRendererReady?.(wcId);
+    } catch (error) {
+      options.logger.warn(`[createWindow] renderer focus refresh failed (${label})`, error);
+    }
+    if (!isCurrent()) return;
+    try {
       options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:renderer-ready`);
     } catch (error) {
       // 远端观察者有自己的重挂路径，不能因此回滚已连通的本地端口或重建执行者。
@@ -370,8 +385,8 @@ export function createWindow(options: {
           queueMicrotask(prepareLocalService);
           return;
         }
-        if (!runtimeProcessEnvPatch && options.runtimeProcessEnvPatchPromise) {
-          waitForRuntimeProcessEnv(options.runtimeProcessEnvPatchPromise);
+        if (!runtimeProcessEnvPatch) {
+          waitForRuntimeProcessEnv();
           return;
         }
         const target = options.agentWarmupTargets?.[0];
@@ -383,7 +398,7 @@ export function createWindow(options: {
           ...(options.agentWarmupTargets?.length
             ? { agentWarmupTargets: [...options.agentWarmupTargets] }
             : {}),
-          runtimeProcessEnvPatch: runtimeProcessEnvPatch ?? options.runtimeProcessEnvFallbackPatch,
+          runtimeProcessEnvPatch,
           agentSpawnFallbackCwd: options.agentSpawnFallbackCwd,
           remoteAssets: options.remoteAssets,
           ...(options.currentApplicationLocale ? { locale: options.currentApplicationLocale() } : {}),
@@ -415,9 +430,10 @@ export function createWindow(options: {
     connectRenderer(child);
   }
 
-  function waitForRuntimeProcessEnv(preparation: Promise<Record<string, string>>): void {
+  function waitForRuntimeProcessEnv(): void {
     // 同一窗口连续 reload 共享同一次准备；完成时只连接届时已经 ready 的页面。
     if (cancelRuntimeProcessEnvWait) return;
+    const { patchPromise, fallbackPatch } = options.prepareRuntimeProcessEnv();
     const waitTimeoutMs =
       options.runtimeProcessEnvWaitTimeoutMs ?? DEFAULT_RUNTIME_PROCESS_ENV_WAIT_TIMEOUT_MS;
     const cancel = () => {
@@ -431,13 +447,13 @@ export function createWindow(options: {
     };
     const timeout = setTimeout(() => {
       options.logger.warn(`[createWindow] runtime env prewarm exceeded ${waitTimeoutMs}ms (${label})`);
-      finish(options.runtimeProcessEnvFallbackPatch);
+      finish(fallbackPatch);
     }, waitTimeoutMs);
     cancelRuntimeProcessEnvWait = cancel;
-    void preparation.then(finish, (error) => {
+    void patchPromise.then(finish, (error) => {
       if (cancelRuntimeProcessEnvWait !== cancel) return;
       options.logger.warn(`[createWindow] runtime env prewarm failed (${label})`, error);
-      finish(options.runtimeProcessEnvFallbackPatch);
+      finish(fallbackPatch);
     });
   }
 
@@ -477,7 +493,8 @@ export function createWindow(options: {
     } catch (error) {
       options.logger.warn(`[createWindow] remote renderer cleanup failed (${label})`, error);
     }
-    if (!child || windowInstances.has(wcId) || options.windowHostProcessMap.get(wcId) !== child) return;
+    // 即使投递表已被先行摘掉，已登记的进程仍须结算。Main/Hub 用 child 比对实际归属。
+    if (!child || windowInstances.has(wcId)) return;
     try {
       options.onHostWindowClosed(child, wcId, label);
     } finally {

@@ -9,6 +9,7 @@ import {
   ZCodeIntlProvider,
   getRemoteWorkspaceSession,
   registerBaseWorkspaceServices,
+  useRemoteWorkspaceSessionStore,
   registerRemoteWorkspaceSession,
   unregisterRemoteWorkspaceSession,
   createRemoteWorkspaceDisconnectedError,
@@ -20,6 +21,7 @@ import { createMessagePortServiceConnection } from "@zcode/client";
 import {
   InternalChannels,
   DesktopCommandIds,
+  databaseStartupPortPayloadSchema,
   databaseStartupStateSchema,
   type DatabaseStartupControl,
   parseLaunchMarks,
@@ -147,6 +149,22 @@ const initialLocale: Locale = isLocale(initialLocaleFlag) ? initialLocaleFlag : 
 let baseServicesForRemoteSessions: IServiceAccessor | null = null;
 // Main 同一 session 只有最后一代候选可被确认；本地准入前不为已替换的端口创建 SDK 和代理。
 const pendingRemoteWorkspaceServicePorts = new Map<string, RemoteWorkspaceServicePortRegistration>();
+function forgetPendingRemote(entry: RemoteWorkspaceServicePortRegistration): void {
+  if (pendingRemoteWorkspaceServicePorts.get(entry.sessionId) !== entry) return;
+  pendingRemoteWorkspaceServicePorts.delete(entry.sessionId);
+  entry.port.removeEventListener("close", onPendingRemoteClosed);
+}
+
+function onPendingRemoteClosed(event: Event): void {
+  // 候选尚未交给 SDK，Main 换绑或关闭时没有 connection 替它回收。只摘实际关闭的端口。
+  for (const entry of pendingRemoteWorkspaceServicePorts.values()) {
+    if (entry.port === event.currentTarget) {
+      forgetPendingRemote(entry);
+      return;
+    }
+  }
+}
+
 const remoteSessionAttachments = new WeakMap<object, { attachmentId: string; port: MessagePort }>();
 
 const desktopPlatform = createDesktopPlatform({ isLocalDevelopmentRuntime });
@@ -154,7 +172,11 @@ const restartAfterCrash = () =>
   desktopPlatform.executeDesktopCommand(DesktopCommandIds.RestartAfterCrash);
 
 /** preload 通过 window.postMessage 转移原生 MessagePort；本地服务必须先通过同代准入。 */
-let appInitialized = false;
+// SDK 构造与 store 通知都可同步重入。占槽不是成功；只有已提交的 base 才放行远端。
+let initializingBusinessRoot = false;
+let pageHidden = false;
+const receivedLocalPorts = new WeakSet<MessagePort>();
+let pendingLocalServicePort: MessagePort | undefined;
 let firstStartupStateTimer: number | undefined;
 const databaseStartupAdmission = new DatabaseStartupAdmission();
 const sendStartupControl = (control: DatabaseStartupControl) =>
@@ -189,10 +211,37 @@ function renderDatabaseStartup(): void {
     </AppErrorBoundary>,
   );
 }
-function enterAppIfPrepared(): void {
-  if (appInitialized) return;
-  const port = databaseStartupAdmission.takeReadyPort();
-  if (port) initializeBusinessRoot(port);
+
+function closePendingLocalPort(): void {
+  const port = pendingLocalServicePort;
+  pendingLocalServicePort = undefined;
+  port?.close();
+}
+
+function enterAppIfPrepared(renderStartup = false): void {
+  if (initializingBusinessRoot) return;
+  while (!pageHidden && !baseServicesForRemoteSessions) {
+    const port = databaseStartupAdmission.takeReadyPort();
+    if (!port) {
+      if (renderStartup) renderDatabaseStartup();
+      return;
+    }
+    pendingLocalServicePort = undefined;
+    initializingBusinessRoot = true;
+    try {
+      initializeBusinessRoot(port);
+    } catch (error) {
+      // 失败端口已经消费；下一轮只可能取到重入期间另行投递的同代新端口。
+      renderStartup = true;
+      window.reportError(error);
+    } finally {
+      initializingBusinessRoot = false;
+    }
+  }
+  if (pageHidden) return;
+  closePendingLocalPort();
+  // 远端挂接独立于本地提交，不能因其失败再初始化一次业务根。
+  flushPendingRemoteWorkspaceServicePorts();
 }
 function handleStartupStateTimeout(): void {
   if (databaseStartupAdmission.state) return;
@@ -226,8 +275,12 @@ function registerRemoteWorkspaceServicePort(params: RemoteWorkspaceServicePortRe
       params.port.close();
       return;
     }
-    previous?.port.close();
+    if (previous) {
+      forgetPendingRemote(previous);
+      previous.port.close();
+    }
     pendingRemoteWorkspaceServicePorts.set(params.sessionId, params);
+    params.port.addEventListener("close", onPendingRemoteClosed, { once: true });
     return;
   }
 
@@ -264,7 +317,7 @@ function registerRemoteWorkspaceServicePort(params: RemoteWorkspaceServicePortRe
 function releaseRemoteWorkspaceServicePort(params: { attachmentId: string; sessionId: string }) {
   const pending = pendingRemoteWorkspaceServicePorts.get(params.sessionId);
   if (pending?.attachmentId === params.attachmentId) {
-    pendingRemoteWorkspaceServicePorts.delete(params.sessionId);
+    forgetPendingRemote(pending);
     pending.port.close();
     return;
   }
@@ -276,8 +329,8 @@ function releaseRemoteWorkspaceServicePort(params: { attachmentId: string; sessi
 }
 
 function flushPendingRemoteWorkspaceServicePorts(): void {
-  for (const [id, entry] of pendingRemoteWorkspaceServicePorts) {
-    pendingRemoteWorkspaceServicePorts.delete(id);
+  for (const entry of pendingRemoteWorkspaceServicePorts.values()) {
+    forgetPendingRemote(entry);
     registerRemoteWorkspaceServicePort(entry);
   }
 }
@@ -296,6 +349,7 @@ function StartupReadyNotifier({ business = false }: { business?: boolean }) {
 }
 
 function handleServicePortMessage(event: MessageEvent): void {
+  if (event.source !== window) return;
   const data = event.data;
   if (data === InternalChannels.TaskNotificationSound) {
     void playTaskNotificationSound();
@@ -310,6 +364,7 @@ function handleServicePortMessage(event: MessageEvent): void {
     case InternalChannels.ScopedServicePort: {
       const port = parseRemoteWorkspaceServicePortMessage(event);
       if (port) registerRemoteWorkspaceServicePort(port);
+      else event.ports[0]?.close();
       return;
     }
     case InternalChannels.ScopedServicePortReleased: {
@@ -318,7 +373,7 @@ function handleServicePortMessage(event: MessageEvent): void {
       return;
     }
     case InternalChannels.DatabaseStartupState: {
-      if (event.source !== window || appInitialized) return;
+      if (baseServicesForRemoteSessions || pageHidden) return;
       const result = databaseStartupStateSchema.safeParse(data.state);
       if (!result.success || !databaseStartupAdmission.acceptState(result.data)) return;
       if (firstStartupStateTimer !== undefined) {
@@ -326,15 +381,20 @@ function handleServicePortMessage(event: MessageEvent): void {
         firstStartupStateTimer = undefined;
       }
       // 端口先到时这一轮就能挂业务根，不再为即将被覆盖的数据库页排一次 render。
-      enterAppIfPrepared();
-      if (!appInitialized) renderDatabaseStartup();
+      enterAppIfPrepared(true);
       return;
     }
     case InternalChannels.ServicePort: {
-      if (event.source !== window || appInitialized) return;
       const port = event.ports[0];
-      if (!port) return;
-      databaseStartupAdmission.acceptPort({ databaseStartupId: data.databaseStartupId }, port);
+      if (!port || receivedLocalPorts.has(port)) return;
+      receivedLocalPorts.add(port);
+      const payload = { databaseStartupId: data.databaseStartupId };
+      if (baseServicesForRemoteSessions || pageHidden || !databaseStartupPortPayloadSchema.safeParse(payload).success) {
+        port.close();
+        return;
+      }
+      pendingLocalServicePort = port;
+      databaseStartupAdmission.acceptPort(payload, port);
       enterAppIfPrepared();
       return;
     }
@@ -342,25 +402,64 @@ function handleServicePortMessage(event: MessageEvent): void {
 }
 
 function initializeBusinessRoot(port: MessagePort): void {
-  appInitialized = true;
-  // 与 connectViaMessagePort 使用同一路径，保留连接实例供观测器识别关闭后迟到的回执。
-  const localConnection = createMessagePortServiceConnection(port, {
-    sourceServerManagementService: true,
-    deviceSyncStateService: true,
-    managedWorktreeService: true,
-    managedWorktreeInventoryService: true,
-    // 扩展门面只在桌面本机 Host 注册（docs/plugins/extension-host.md）。
-    extensionsService: true,
-  });
-  rendererPerformance?.hostAttached(localConnection);
-  const services = rendererPerformance?.observeConnection(localConnection).services ?? localConnection.services;
-  baseServicesForRemoteSessions = services;
-  registerBaseWorkspaceServices(services);
-  flushPendingRemoteWorkspaceServicePorts();
-  const settingService = supportsSettings ? services.settingService : undefined;
+  const startupId = databaseStartupAdmission.state?.startupId;
+  let localConnection: ReturnType<typeof createMessagePortServiceConnection> | undefined;
+  let observation: { services: IServiceAccessor; dispose(): void } | undefined;
+  const assertCurrent = () => {
+    const state = databaseStartupAdmission.state;
+    if (pageHidden || state?.phase !== "ready" || state.startupId !== startupId) {
+      throw new Error("Local service startup was superseded");
+    }
+    // port.start() 可同步触发 messageerror，SDK 此时返回的是已终结的连接。
+    if (localConnection?.state === "closing" || localConnection?.state === "closed") {
+      throw new Error("Local service connection closed during renderer startup");
+    }
+  };
 
-  // 初始化稳定的设备 ID，确保所有 hook 在首次渲染前就使用正确的值
-  setStreamClientId(desktopPlatform.getDeviceId());
+  try {
+    localConnection = createMessagePortServiceConnection(port, {
+      sourceServerManagementService: true,
+      deviceSyncStateService: true,
+      managedWorktreeService: true,
+      managedWorktreeInventoryService: true,
+      // 扩展门面只在桌面本机 Host 注册（docs/plugins/extension-host.md）。
+      extensionsService: true,
+    });
+    assertCurrent();
+    observation = rendererPerformance?.observeConnection(localConnection);
+    const services = observation?.services ?? localConnection.services;
+    // 初始化稳定的设备 ID，确保所有 hook 在首次渲染前就使用正确的值。
+    setStreamClientId(desktopPlatform.getDeviceId());
+    assertCurrent();
+    const previousBase = useRemoteWorkspaceSessionStore.getState().baseServices;
+    try {
+      registerBaseWorkspaceServices(services);
+      assertCurrent();
+      renderBusinessRoot(services);
+      assertCurrent();
+      // 失败连接关闭会终止整个文档的启动观测。只在 render 同步返回后、首次 effect 前绑定。
+      rendererPerformance?.hostAttached(localConnection);
+      baseServicesForRemoteSessions = services;
+    } catch (error) {
+      // Zustand 先写入再同步通知；即使登记调用抛错也要按代理身份撤回，不能清空后继。
+      if (useRemoteWorkspaceSessionStore.getState().baseServices === services) {
+        useRemoteWorkspaceSessionStore.setState({ baseServices: previousBase });
+      }
+      throw error;
+    }
+  } catch (error) {
+    try {
+      observation?.dispose();
+    } finally {
+      if (localConnection) localConnection.dispose();
+      else port.close();
+    }
+    throw error;
+  }
+}
+
+function renderBusinessRoot(services: IServiceAccessor): void {
+  const settingService = supportsSettings ? services.settingService : undefined;
 
   appRoot?.render(
     <AppErrorBoundary
@@ -402,10 +501,14 @@ if (appRoot) {
   firstStartupStateTimer = window.setTimeout(handleStartupStateTimeout, 30_000);
   window.addEventListener("message", handleServicePortMessage);
   window.addEventListener("pagehide", () => {
+    pageHidden = true;
     window.removeEventListener("message", handleServicePortMessage);
     window.clearTimeout(firstStartupStateTimer);
-    for (const entry of pendingRemoteWorkspaceServicePorts.values()) entry.port.close();
-    pendingRemoteWorkspaceServicePorts.clear();
+    closePendingLocalPort();
+    for (const entry of pendingRemoteWorkspaceServicePorts.values()) {
+      forgetPendingRemote(entry);
+      entry.port.close();
+    }
   }, { once: true });
   renderDatabaseStartup();
   sendStartupControl({ action: "snapshot" });

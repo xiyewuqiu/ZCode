@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ZCodeWorkspaceRef } from "@zcode/shared";
+import { OFF_PEAK_PROVIDER_IDS, type ZCodeWorkspaceRef } from "@zcode/shared";
 import type { ZCodeAppOptions } from "../src/app/types.js";
 import type { ZCodeProtocolAgentServerContext } from "../src/zcode-protocol/server-types.js";
 import {
   createWorkspaceZCodeApp,
+  hasSessionModelProvider,
   listProviderRemoteModels,
   resolveSessionModelContextWindow,
   testProviderModelConnectivity,
@@ -147,6 +148,38 @@ describe("工作区模型探测", () => {
     expect(temporary.close).toHaveBeenCalledTimes(2);
   });
 
+  it("两窗口共享旧目录，停用和临时执行成员不构成常驻候选或窗口来源", () => {
+    const { context, resident } = setup(workspace);
+    const temporary = { ...selection, providerId: OFF_PEAK_PROVIDER_IDS.zai };
+    const other = { ...selection, providerId: "personal", options: { reasoningLevel: "low" } };
+    const listModels = () => [
+      { ref: selection, disabledReason: "retired", contextWindow: 128_000 },
+      { ref: temporary, contextWindow: 256_000 },
+      { ref: other, contextWindow: 64_000 },
+    ];
+    let current = selection;
+    Object.assign(resident, {
+      getModelOption: undefined, listModels, runtime: { getSessionModelSelection: () => current },
+    });
+    const a = context.sessions.get("session")!;
+    const second = setup(workspace);
+    Object.assign(second.resident, {
+      getModelOption: undefined, listModels, runtime: { getSessionModelSelection: () => other },
+    });
+    const b = second.context.sessions.get("session")!;
+    context.sessions.set("second", b);
+    for (const target of [selection, temporary]) {
+      current = target;
+      expect(hasSessionModelProvider(context, a, current.providerId)).toBe(false);
+      expect(resolveSessionModelContextWindow(context, a)).toBeUndefined();
+      expect(hasSessionModelProvider(context, b, other.providerId)).toBe(true);
+      expect(resolveSessionModelContextWindow(context, b)).toBe(64_000);
+      expect(other.options.reasoningLevel).toBe("low");
+    }
+    Object.assign(resident, { getModelOption: () => ({ ref: temporary, contextWindow: 256_000 }) });
+    expect(resolveSessionModelContextWindow(context, a)).toBeUndefined();
+  });
+
   it("失效点查不得用另一供应商的能力，也不回退旧列表", async () => {
     const { context, resident } = setup(workspace);
     const listModels = vi.fn(() => []);
@@ -219,6 +252,25 @@ describe("工作区模型探测", () => {
     expect(resident.getModelOption).not.toHaveBeenCalled();
     expect(record.residencyFinalizationCount).toBe(0);
     expect(resident.close).not.toHaveBeenCalled();
+  });
+
+  it("原 App 内的 Runtime 换绑或发现响应迟到取消，均不再读取目录并释放原引用", async () => {
+    for (const cancelled of [false, true]) {
+      const { context, resident } = setup(workspace);
+      const record = context.sessions.get("session")!;
+      const controller = new AbortController();
+      const list = resident.listRemoteModels.getMockImplementation()!;
+      resident.listRemoteModels.mockImplementationOnce(async () => {
+        if (cancelled) controller.abort();
+        else Object.assign(resident, { runtime: {} });
+        return list();
+      });
+      await expect(listProviderRemoteModels(context, request, controller.signal)).rejects.toMatchObject(
+        cancelled ? { name: "AbortError" } : { code: -32010 },
+      );
+      expect(resident.getModelOption).not.toHaveBeenCalled();
+      expect(record.residencyFinalizationCount).toBe(0);
+    }
   });
 
   it("刷新期间取消不创建 App，借用期间替换同名会话不发布旧结果", async () => {

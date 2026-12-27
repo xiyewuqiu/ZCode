@@ -19,8 +19,17 @@
     <string name="remote_close_button">Close</string>
     <string name="remote_retry_button">Retry</string>
     <string name="remote_load_failed_title">Could not load remote control</string>
-    <string name="remote_keep_alive_title">ZCode remote control is active</string>
-    <string name="remote_keep_alive_text">Keeping the remote session ready while this phone is in use.</string>
+    <string name="remote_load_error">Check your network and make sure the remote page is available, then retry.</string>
+    <string name="remote_access_denied">Access denied. Close this page and request a new link from the desktop.</string>
+    <string name="remote_link_unavailable">This link is no longer available. Close the page and get a new link from the desktop.</string>
+    <string name="remote_renderer_gone">The page stopped responding. Reopen it to check the current status before sending anything again.</string>
+    <string name="remote_offline">No network connection</string>
+    <string name="remote_offline_hint">The page may be out of date. Sending messages and responding to requests are paused. Wait for the network or close the page.</string>
+    <string name="remote_network_back">Network available</string>
+    <string name="remote_review_hint">Check the connection and pending requests on the page. If it is read-only, respond on the desktop. Nothing is resent automatically.</string>
+    <string name="remote_return_button">Return to page</string>
+    <string name="remote_keep_alive_title">ZCode remote page is open</string>
+    <string name="remote_keep_alive_text">Tap to return and check the connection.</string>
     <string name="remote_keep_alive_channel">Remote control</string>
     <string name="remote_keep_alive_channel_description">Connection status for ZCode remote control sessions.</string>
 </resources>

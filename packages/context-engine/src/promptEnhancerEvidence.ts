@@ -113,9 +113,24 @@ export function snapshotEnhanceRequest(input: PromptEnhanceRequest): PromptEnhan
 
 type Status = PromptEnhanceIndexStatus | undefined;
 
-function mergeStatus(...states: Status[]): Status {
-  // 同跳空扫盘与有线索的扫盘可并存；不能让第一个空结果遮住 partial，更不能把普通零命中降级。
-  return (["index_disabled", "unavailable", "partial", "building", "empty"] as const).find((s) => states.includes(s));
+// 修复原因（2026-12-27）：冷读、热读和逐跳复核都可能拒绝；只降级索引故障，取消和身份/连接失效仍终止请求。
+export async function probeEnhanceIndex(ports: EnhanceEvidencePorts, signal: AbortSignal): Promise<Status> {
+  signal.throwIfAborted();
+  try {
+    const status = await ports.readIndexStatus();
+    signal.throwIfAborted();
+    return status;
+  } catch (error) {
+    signal.throwIfAborted();
+    return ports.indexFailure(error);
+  }
+}
+
+function batchStatus(snapshot: Status, ...results: Status[]): Status {
+  // 修复原因（2026-12-27）：只有同批查询结果之间才让有线索的 indexMiss 胜过空结果；热快照无行时不发旧清单。
+  if (snapshot === "index_disabled" || results.includes("index_disabled")) return "index_disabled";
+  if (results.includes("unavailable")) return "unavailable";
+  return snapshot ?? (results.includes("partial") ? "partial" : results.find(Boolean));
 }
 
 function queryStatus(result?: ContextQueryResult): Status {
@@ -125,7 +140,8 @@ function queryStatus(result?: ContextQueryResult): Status {
 function recordQuery(tracker: EnhanceEvidenceTracker, result: ContextQueryResult, items: ContextQueryItem[]) {
   if (tracker.indexStatus) return;
   if (result.usedVectors) tracker.usedVectors = true;
-  if (result.usedRerank) tracker.usedRerank = true;
+  // 修复原因（2026-12-27）：未观测不等于明确未使用，且后续 false 不能抹掉同轮已发生的精排。
+  if (result.usedRerank !== undefined) tracker.usedRerank = tracker.usedRerank === true || result.usedRerank;
   recordEnhanceAnchorEvidence(tracker, items);
 }
 
@@ -287,7 +303,7 @@ export async function compileEnhanceEvidence(
   // 冷摘要不能证明实际可用性，也不能覆盖本次拒借、关停或扫盘。历史服务单独失败不影响代码索引。
   let status = initial;
   if (index && canQuery) {
-    status = mergeStatus(await ports.readIndexStatus(), anchor?.failure, queryStatus(anchor?.result),
+    status = batchStatus(await probeEnhanceIndex(ports, signal), anchor?.failure, queryStatus(anchor?.result),
       history?.failure === "index_disabled" ? "index_disabled" : undefined);
     signal.throwIfAborted();
   }
@@ -299,7 +315,7 @@ export async function compileEnhanceEvidence(
   if (getMap && strategy === "fast" && !status) {
     const map = await collect<RepoMapResult>(() => getMap({ workspacePath, focusFiles, budgetTokens: PROMPT_ENHANCE_REPO_MAP_TOKENS }, signal));
     signal.throwIfAborted();
-    status = mergeStatus(await ports.readIndexStatus(), map.failure);
+    status = batchStatus(await probeEnhanceIndex(ports, signal), map.failure);
     signal.throwIfAborted();
     if (status) strategy = chooseEnhanceStrategy(request, []);
     else repoMapText = map.result?.text;
@@ -322,9 +338,9 @@ export async function compileEnhanceEvidence(
     recordEnhanceUrlEvidence(tracker, range.body);
   }
   function degrade(next: Status) {
-    // partial 还携带路径和符号清单，撤权或失去原代后连这些线索也必须移除。
-    // 反向变化不重新借用更完整的库：当前请求已丢弃的引用权不能靠后续 ready 恢复。
-    const status = mergeStatus(tracker.indexStatus, next);
+    // 修复原因（2026-12-27）：跨跳只能继续收紧。无行时连 partial 清单都要撤回，之后 ready 也不恢复旧证据。
+    const status = (["index_disabled", "unavailable", "building", "empty", "partial"] as const)
+      .find((value) => value === tracker.indexStatus || value === next);
     if (!status || status === tracker.indexStatus) return;
     tracker = liveEvidence(request, status);
     for (const slice of direct.values()) recordSlice(slice);
@@ -353,10 +369,7 @@ export async function compileEnhanceEvidence(
       return !canRead && strategy === "agentic" ? `${text}\n\n${NO_FILE_READER}` : text;
     },
     async revalidate() {
-      signal.throwIfAborted();
-      const current = await ports.readIndexStatus();
-      signal.throwIfAborted();
-      degrade(current);
+      degrade(await probeEnhanceIndex(ports, signal));
     },
     async tools(calls: ZCodeWorkspaceModelToolCall[]) {
       const indexed = !tracker.indexStatus && calls.some((call) => call.name !== "read_symbol_slice");
@@ -367,17 +380,22 @@ export async function compileEnhanceEvidence(
       signal.throwIfAborted();
       if (indexed && !tracker.indexStatus) {
         const states = outputs.map((output) => output.status);
-        if (!states.includes("index_disabled")) states.push(await ports.readIndexStatus());
+        const snapshot = states.includes("index_disabled") ? "index_disabled" : await probeEnhanceIndex(ports, signal);
         signal.throwIfAborted();
-        degrade(mergeStatus(...states));
+        degrade(batchStatus(snapshot, ...states));
       }
       const fallback = tracker.indexStatus && formatPromptEnhanceIndexFallback(tracker.indexStatus);
       return outputs.map((output, i) => {
         const call = calls[i]!;
         if (call.name === "read_symbol_slice") {
-          if (output.record) direct.set(call, output.record);
-          // 并行查询在本跳触发降级时，当前工具结果尚未进入待清理的消息历史。
-          else if (indexed && fallback) return fallback;
+          // 直读与索引证据分开登记；撤权重建 tracker 时只能回放实际读到的切片。
+          if (output.slice) {
+            direct.set(call, output.slice);
+            recordSlice(output.slice);
+          } else if (indexed && fallback) {
+            // 并行查询在本跳触发降级时，当前工具结果尚未进入待清理的消息历史。
+            return fallback;
+          }
         } else if (fallback) {
           const leads = tracker.indexStatus === "partial" ? output.leads ?? [] : [];
           return [fallback, ...leads.map(formatEnhanceAnchorManifest), canRead ? "" : NO_FILE_READER].filter(Boolean).join("\n");

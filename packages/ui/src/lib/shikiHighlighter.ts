@@ -1,7 +1,14 @@
-import type { BundledLanguage, BundledTheme, HighlighterGeneric, ThemedToken } from "shiki";
-import { bundledLanguages, bundledLanguagesInfo, createHighlighter } from "shiki";
-import { logger } from "@/logger.js";
+import {
+  bundledLanguages,
+  bundledLanguagesInfo,
+  createHighlighter,
+  type BundledLanguage,
+  type BundledTheme,
+  type HighlighterGeneric,
+  type ThemedToken,
+} from "shiki";
 import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
+import { getLogErrorName, logger } from "@/logger.js";
 
 export interface TokenizedCode {
   tokens: ThemedToken[][];
@@ -253,10 +260,11 @@ export const highlightCode = (
     // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-then), eslint-plugin-promise(prefer-await-to-callbacks)
     .catch((error) => {
       // Shiki 加载或 tokenize 失败，组件会停留在无高亮的 rawTokens 状态。
-      logger.error(
-        `[ShikiHighlighter] 代码高亮失败: language=${resolvedLanguage}, theme=${resolvedTheme}`,
-        error,
-      );
+      logger.warn("[ShikiHighlighter] 代码高亮失败，保留纯文本", {
+        language: resolvedLanguage,
+        theme: resolvedTheme,
+        errorName: getLogErrorName(error),
+      });
       subscribers.delete(tokensCacheKey);
     });
 

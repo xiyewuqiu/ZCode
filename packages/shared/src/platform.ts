@@ -17,7 +17,11 @@ import type {
   ExtensionNotificationPayload,
   NotificationsShowResult,
 } from "#src/extension-host/notifications.js";
-import type { RendererHeapSample } from "./validation.js";
+import type {
+  HostPreparedProjectWorkspace,
+  ProjectWorkspaceNavigationRequest,
+  RendererHeapSample,
+} from "./validation.js";
 import type {
   CuaAccessibilitySettingsResult,
   OpenCuaPermissionOnboardingOptions,
@@ -915,6 +919,16 @@ export interface IPlatformService {
 
   /** 取消当前窗口尚未建立完成的远程连接（可选：Web 平台可忽略） */
   cancelPendingRemoteConnection?(requestId?: string): Promise<void>;
+
+  /**
+   * Desktop trusted project navigation admission. Renderer submits only project intent;
+   * Main derives the window and chooses `desktop-continuous` before forwarding to Host.
+   * Missing on older preload versions; a provided bridge must propagate admission rejection.
+   */
+  prepareProjectWorkspace?(
+    request: ProjectWorkspaceNavigationRequest,
+    requestId?: string,
+  ): Promise<HostPreparedProjectWorkspace>;
 
   /** 将 canonical workspace 身份绑定到已创建的远程 logical session。 */
   bindRemoteWorkspaceSessionContext?(

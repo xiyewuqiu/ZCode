@@ -16,6 +16,7 @@ import {
   TASK_STOP_TOOL_NAME,
   HookEventName,
   createSessionId,
+  createToolCallId,
   createWorkspaceId,
   type SessionMailboxEnvelope,
 } from "@zcode/contracts";
@@ -610,7 +611,7 @@ describe("常驻 Runtime 工具资源", () => {
     const create = (id: string, toolDisallowlist: string[] = []) => createTestAgentRuntime(
       createSessionId(id),
       {
-        taskType: "subagent_child", workingDirectory: "/project", workspaceIdentity: createWorkspaceId(id),
+        taskType: "subagent_child", workingDirectory: "/project", workspaceIdentity: createWorkspaceId("shared"),
         toolAllowlist: ["Read", "TaskStop", "Write"], toolDisallowlist,
       },
       { eventStore: createTestSessionEventStore() },
@@ -628,8 +629,18 @@ describe("常驻 Runtime 工具资源", () => {
       const peer = third.getToolRegistry();
       const stop = left.get("TaskStop")!;
       expect(stop).toBeDefined();
+      const fullLookup = vi.spyOn(peer, "get");
+      try {
+        for (const name of peer.list()) expect(peer.getMetadata(name)?.name).toBe(name);
+        expect(peer.getMetadata("KillShell")).toBe(stop.metadata);
+        expect(fullLookup).not.toHaveBeenCalled();
+      } finally {
+        fullLookup.mockRestore();
+      }
       const before = third.getTools();
       left.unregister("KillShell");
+      expect(left.getMetadata("KillShell")).toBeUndefined();
+      expect(peer.getMetadata("KillShell")).toBe(stop.metadata);
       expect(left.has("KillShell")).toBe(false);
       expect(right.get("KillShell")).toBe(stop);
       left.register(stop);
@@ -677,6 +688,37 @@ describe("常驻 Runtime 工具资源", () => {
     } finally {
       register.mockRestore();
       await Promise.all(runtimes.map((runtime) => runtime.close()));
+    }
+  });
+
+  it("宿主复用依赖对象时，执行器保留本次装配的工作区和记忆根", async () => {
+    const deps = { eventStore: createTestSessionEventStore(), memoryRoot: "/memory/left" };
+    const create = (id: string) => new AgentRuntime(createSessionId(id), {
+      mode: "yolo", workingDirectory: "/project", workspaceIdentity: createWorkspaceId(id),
+      toolAllowlist: ["Read"],
+    }, deps);
+    const left = create("left");
+    deps.memoryRoot = "/memory/right";
+    const right = create("right");
+    try {
+      for (const [id, runtime] of [["left", left], ["right", right]] as const) {
+        const registry = runtime.getToolRegistry();
+        const read = registry.get("Read")!;
+        registry.register({
+          ...read,
+          metadata: { ...read.metadata, name: "Probe" },
+          inputSchema: { type: "object" }, outputSchema: { type: "object" },
+          runtimeInputSchema: undefined, runtimeOutputSchema: undefined,
+          resolveModelContract: undefined, validateInput: undefined, formatModelContent: undefined,
+          handler: async (_, context) => ({ identity: context.workspaceIdentity, root: context.memoryRoot }),
+        });
+        const result = await runtime.getToolExecutor().execute({
+          id: createToolCallId(`probe-${id}`), name: "Probe", input: {},
+        });
+        expect(result.output).toEqual({ identity: createWorkspaceId(id), root: `/memory/${id}` });
+      }
+    } finally {
+      await Promise.all([left.close(), right.close()]);
     }
   });
 

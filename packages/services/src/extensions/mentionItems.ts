@@ -13,7 +13,7 @@ import type { ServiceLogger } from "#src/logger/serviceLogger.js";
 import {
   ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE,
   type IZCodeAgentService,
-} from "#src/zcode-agent/zcodeAgent.js";
+} from "#src/zcode-agent/index.js";
 
 // composer.mention 的候选项路由（docs/plugins/extension-host.md §16.6）：
 // - command 条目 → 扩展进程的命令（参数 { query }），返回值按插槽的 commandResult 校验；

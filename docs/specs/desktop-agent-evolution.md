@@ -1,15 +1,17 @@
 # ZCode 桌面 Agent 平台演进规格（jcode 对照 + 可执行路线）
 
-> 状态：执行中（2026-12-26）。本文是唯一路线图；实现细节以各模块 spec 为准。
+> 状态：分项实施中（2026-12-27）。本文维护跨模块目标、里程碑与验收边界；[分项规格](./README.md)维护各自的接口和实现进度。
+> §1–3 是立项时的对照与问题，§4 是目标，§5–7 区分已接入的源码和待验收项；不据此宣称运行通过或已发布。
+> 状态标记：`已接入` 只表示当前检出源码已有入口或接线；`目标` 表示合同仍待验收；`⛔ 已退役` 只表示旧路径不再是当前实现。源码入口、历史记录和场景表都不能替代 Verify 或实机验收。
 > 目标：把二开 ZCode 做成**最统一的桌面 Agent 开发环境**——单一会话权威、单一管理入口、
 > 可解释的成本与状态、可组合的多智能体协作。允许全部回滚：每次里程碑独立提交与 tag。
 
 ## 1. 基线与边界
 
-- 基线提交：本文件同批提交（index v3 + 默认关闭 + 增强器预览流式 + 单一管理页 + 创建项目 Tier 1）。
-- 许可：jcode 为 MIT（`_research/jcode/LICENSE`）；例外是 `vendor/form-mermaid` 的
+- 立项基线：`v4.2.0-agent-baseline.1`（index v3 + 默认关闭 + 增强器预览流式 + 单一管理页 + 创建项目 Tier 1）。后续变化见 §5–7。
+- 许可：外部对照项目 jcode 为 MIT；例外是该项目 `vendor/form-mermaid` 的
   FormLang Community License，**禁止生产复用**。ZCode 为 Apache-2.0，MIT 思想/代码可吸收，
-  需登记 `THIRD-PARTY-NOTICES`。
+  如引入代码需按文件登记来源与许可。
 - 不设“风险大于收益”门槛；但每个改动必须有回滚点、独立门禁、可测证据。
 - 不做的事：不引入 Rust 运行时、不照搬 jcode 的 TUI/daemon 实现、不删除我们更强的代码索引。
 
@@ -18,7 +20,7 @@
 ### 2.1 它真正强的三件事
 
 1. **会话归服务**：daemon 持有会话，客户端 attach/detach；`/reload` 原地 exec 不丢会话。
-   这是 19ms warm launch、0.67MiB 边际内存、多端 attach 的唯一真实来源。
+   19ms warm launch、0.67MiB 边际内存是外部项目的对照值，不是本仓库的测量或验收阈值。
 2. **每轮为缓存前缀服务**：prompt 拆 static/dynamic；memory 作为末尾 user 消息注入；
    KV cache 指纹与冷缓存事件；压缩时重置 cache tracker；工具结果超预算**拒收**并告知成本。
 3. **协作状态归服务**：Swarm 成员/车道/计划/告警是 daemon 对象，可快照恢复；消息以软中断
@@ -35,6 +37,8 @@
 
 ### 2.3 关键证据路径
 
+`J/` 代表[外部 jcode 仓库](https://github.com/1jehuang/jcode)立项时的源码树；以下路径和行号只用于追溯对照，不要求本仓库检出或打包这些文件。
+
 - 会话归属：`J/docs/SERVER_ARCHITECTURE.md`、`J/docs/SESSION_RUNTIME_OWNERSHIP.md`
 - 一轮对话：`J/crates/jcode-app-core/src/agent/turn_execution.rs`、`turn_streaming_mpsc.rs`
 - 压缩安全：`J/crates/jcode-compaction-core/src/lib.rs:277`
@@ -46,13 +50,14 @@
 - 记忆：`J/docs/MEMORY_ARCHITECTURE.md:5-30,78-120`
 - 测试/形式化：`J/verification/README.md`、`J/tests/e2e`
 
-## 3. 我们的根因（按影响排序）
+## 3. 立项时的问题与现行入口
 
-1. **会话归属**：每窗口一个 window-scoped Host、每 workspace 一个 CLI；会话 ≈ 进程。
-   证据：`Z/docs/performance/session-open-workspace-catalog.md:40-41`（中位 2704ms / 预热 796ms）。
-2. **成本不可观测**：cache hit 只在输入框事后展示，生产 <78% 不显示；无冷缓存事件。
-3. **协作状态散在提示词**：子 agent 关系靠消息约定，缺共享车道对象与窄冲突告警。
-4. **质量基线不足**：`verify.yml` 五 job、733 e2e，但 e2e 不在 verify；无渲染/协议属性测试。
+| 原始问题 | 现行入口 |
+| --- | --- |
+| 窗口与执行进程生命周期耦合，冷开成本高 | [历史打开耗时口径](../performance/session-open-workspace-catalog.md)与 §7 驻留、交接；不再用窗口数推断 Worker 数 |
+| 命中率汇总无法解释单次冷缓存 | [请求级观测与提醒](../context-cache-hit-rate.md)，见 0.2、1.5 |
+| 仅靠提示词描述成员协作，无法判断等待与冲突 | §6 交接、等待与文件触碰；计划状态见[动态工作流](./dynamic-workflow-plan.md)，CLI 入口为 [`runPlanCommand`](../../apps/zcode-cli/packages/cli/src/workflow-plan/command.ts) |
+| 代码检查、场景与实机证据混淆 | [验证门禁](../ci/verify-gate.md)与[会话覆盖矩阵](../testing/conversation-session-e2e-coverage-matrix.md)分开记录，不按用例数量推断通过 |
 
 ## 4. 目标架构原则（长期不变量）
 
@@ -61,7 +66,7 @@
 - **缓存前缀纪律**：static（system/tools）在前，dynamic（memory/环境/日期）在后；
   每轮记录前缀指纹与 cache_read；冷缓存可见、可归因、但不阻塞。
 - **工具契约**：每个工具默认值、预算、截断/拒收、empty vs error、权威分层写清；
-  高风险工具需 `intent` + 可选 Reflect 理由。
+  `intent` 按工具契约声明；[静态风险门](./tool-risk-reflect.md)判为 high 时另需有效 `justification`，两者均不代替权限审批。
 - **索引可说“不知道”**：默认关闭，按工作区身份显式启用。未启用、未就绪、被截断、
   语言降级、读取失败与确实无命中要能区分。`ready` 只认代码索引完成代，不按文件数猜。
 - **单一管理入口**：索引、模型、增强器、插件都只有一个页面/一个状态源；
@@ -115,6 +120,7 @@ NDJSON 连接 → server 捕获本代 → lifecycle 独占预留 → 恢复并�
 child 持久提交 → 驻留注册 → 原父子与本代 Host 确认绑定 → 允许要求绑定的首发
 ```
 
+- Host 的 `session/list` 是只读查询，不能排在等待 Host 回答的请求之后。显式 ID 只查持久身份，沿既有父链确认目录来源，不激活 child；普通列表与 V4 工作区索引不得合入同路径的其他来源、其他远端连接的驻留项或未发布的实例。指定数量上限时合并后仍须遵守；旧连接协商的目录字段不传给新 Host。
 - 冷读不能发布错号或已删除记录。历史先行的首帧不是写权；加入既有恢复时重读独占恢复后的历史，不另起恢复或重发输入。
 - 首发来源与执行意图一致；落盘或绑定期间撤销资格，不得向替身发布或启动。已落账但尚未提交 Core 的输入按原命令结算；绑定失败保留已提交 child 和可重试事实。父或子停止应中断等待，不得靠超时释放预留。
 - 换接撤销旧反向请求、逻辑订阅和未提交首帧；复用请求号时旧读写、关闭和迟到回调不能消费新批次或取消新任务。投影故障只停止捕获的前台执行。退出先封住入口，单个释放观察器或外围资源失败不得漏记请求归还或跳过运行时清理。
@@ -140,16 +146,18 @@ child 持久提交 → 驻留注册 → 原父子与本代 Host 确认绑定 →
 - 取消后的 ask journal 行保持 `running`，provider stop 的快照、会话枚举和 `run-settled` 使用同一停止原因与失败信息。resume 复用 runId 和 actor 会话，重新执行这些节点，不复制任务链接或沿用旧取消信号。
 - 规格场景需要覆盖：两个真实 actor 并行运行、一个 actor 永久模型失败、兄弟收到取消、失败后 resume、以及迟到终态不污染恢复前后的输出。源码中的场景不是已运行通过的验证记录。
 
-## 5. Wave 0（立即执行，1–5 天/项，全部可单测）
+## 5. Wave 0（基础能力已接入，验收按项取证）
 
-| # | 改动 | 落点 | 验收 |
-|---|---|---|---|
-| 0.1 | 工具调用强制 `intent`（含 MCP） | `packages/contracts/src/tools/*`、`core/src/tool/*` | 缺 intent 校验失败；活动流/冲突告警可读 |
-| 0.2 | 冷缓存预警 | `ConversationComposer` + usage/cache 状态 | TTL 将尽/过期提示；每次 write 只提醒一次；估算 TTL 不提示 |
-| 0.3 | 启动阶段埋点 | `local-ttft` / desktop host | App→Host→Agent→首帧→可输入五段进 CI 基线 |
-| 0.4 | 超预算工具结果拒收 | `core/src/tool/result-persistence-format.ts` | 超预算返回“成本 + 请收窄”；不再静默截断 |
-| 0.5 | 压缩安全边界 | `runtime/methods/compact*.ts` | 纯函数 `safeCutoff`；禁止切在 tool_use/tool_result 之间；单测覆盖 |
-| 0.6 | 取消 epoch 化 | `runtime/command-queue.ts` | 连按 Esc 不互相抵消；陈旧句柄不能中断新 turn |
+CLI 路径相对 `apps/zcode-cli/packages/core/src/`。以下描述已有实现入口，不表示所有交错、性能目标或 CI 基线已验证。
+
+| # | 已接入 | 关键入口 | 验收边界 |
+| --- | --- | --- | --- |
+| 0.1 | 按声明校验 `intent` | `tool/tool-intent.ts`、`tool/executor/call-runner.ts` | 需声明的工具缺失时拒绝；意图随 started 事件投影，不透传给 handler |
+| 0.2 | 冷缓存预警 | [提醒规则](../../packages/ui/src/v4/composer/promptCacheColdWarningRules.ts) | 保留期将尽/已过期，按锚点去重；估算 TTL 不提示，不阻断发送 |
+| 0.3 | 启动阶段埋点 | [阶段定义与基线格式](../performance/startup-stages.md) | App → Host → Agent → 首帧 → 可输入；仅有采样点不等于 CI 已采到全平台基线 |
+| 0.4 | 超预算工具结果拒收 | `tool/result-persistence-format.ts`、`tool/executor/result-serialization.ts` | 见下方预算与例外，不把拒收解释为工具未执行 |
+| 0.5 | 压缩安全边界 | `runtime/helpers/compact-selection.ts` 的 `safeCutoff` | 不拆声明与结果；重试、截断与配对见[压缩合同](../../apps/zcode-cli/docs/design/v2/compact/README.md) |
+| 0.6 | 取消 epoch | `runtime/command-queue.ts` | 同代重复取消幂等，旧句柄不打断新 turn |
 
 实现说明（0.1 / 0.4，2026-12-26）：
 
@@ -165,15 +173,8 @@ child 持久提交 → 驻留注册 → 原父子与本代 Host 确认绑定 →
 
 ### 5.1 创建项目 Tier 2（2026-12-26）
 
-创建弹窗单页补齐两件事，不新增页面/导航/状态面：
-
-- **只读仓库画像**：`IProjectService.inspectProjectRoots({ hostId?, roots })` 复用索引扫描约定
-  （`scanWorkspace` 的黑名单与 ignore），有界 5,000 文件 / 1.5s，返回语言、文件数、截断、Git 分支、
-  包管理器；不建索引、不开 SQLite、不调用模型。旧对端返回 `null`，UI 只隐藏画像。
-- **创建后启用索引**：仅本机创建可勾选，默认不勾选。保存成功后取已创建项目的主目录（缺省取首个 root），
-  经本机 base services 异步调用 `contextService.enableIndex`；即使当前页签是远端也不能借用它的 Host。
-  保存失败不启用，启用失败不回滚创建、不阻塞关闭或导航。关闭、删除仍只在索引管理页操作。
-- 规格：[创建项目 Tier 2](./project-creation-repo-insights.md)。
+已接入创建页的只读画像和本机新建成功后的显式启用。画像不等于创建授权；恢复、编辑、登记重试均不重放启用。只由所属 Host 写索引状态，不借当前远端页签的服务。
+详见[仓库画像与创建后启用](./project-creation-repo-insights.md)、[目录确认](./project-creation-folder-confirmation.md)和[弹窗布局](./project-editor-dialog-ui.md)。
 
 ### 5.2 代码索引 v3 的交付边界
 
@@ -193,17 +194,17 @@ child 持久提交 → 驻留注册 → 原父子与本代 Host 确认绑定 →
 - **grammar 资产**：Desktop Host、内置 Agent、远端和独立 CLI SEA 都要从交付资产实际提取符号。
   发布时缺件或哈希不符不能通过验收；运行时加载失败保留文本检索并显示降级。
 
-## 6. Wave 1（1–6 周，中等）
+## 6. Wave 1（协作与展示）
 
-| # | 改动 | 落点 | 验收 |
-|---|---|---|---|
-| 1.1 | 窄文件冲突告警 | Host 文件触碰索引 + `steerTurn` | 仅 mod×mod；行区间 overlap + intent；无 diff；可折叠；首次编辑才报 |
-| 1.2 | 完成交接带车道快照 | `subagent/completion-notification.ts` | todo 未完成项 + 最终报告 ≤4000 字 |
-| 1.3 | `await_members` | 子 agent 工具 | 一次调用等 N 个目标状态，超时/可后台 |
-| 1.4 | 只读会话旁路 | **并入 Wave 2 会话常驻**（本 Wave 不做跨 Host 伪 attach） | 同一 Host 内多 pane 只读共享已由 `SessionDataLayer` lease 覆盖；跨窗口 attach 需共享会话传输 |
-| 1.5 | KV 缓存监视器 | `context/builder.ts` 指纹 | 冷缓存事件；误报率可测 |
-| 1.6 | 静态风险分级 + Reflect | 新 `tool/risk.ts` | 20 条启发式；高风险要求 justification |
-| 1.7 | TUI LaTeX/resume 预览（图片待 OpenTUI 能力） | TUI 纯函数预处理器 + 选择面板预览 | LaTeX 子集转换/整体回退；预览只读；图片需 renderable/协议 API，未实现 |
+| # | 进度与归属 | 验收边界 |
+| --- | --- | --- |
+| 1.1 | CLI Runtime 已有文件触碰索引与跨进程交换，非 Host 写锁（§6.2） | 两侧均修改且范围交叠才提示；无正文或 diff |
+| 1.2 | 完成通知已接入子会话 Todo 快照与有界报告（§6.1） | 区分 parked、停止与真实终态；无可读文件不发指针 |
+| 1.3 | 已有 [`await_members`](./subagent-await-members.md) 工具与 registry 读取路径 | 按调用限定成员，超时返回部分状态；等待不占成员所需的[共享叶子预算](./cli-tool-concurrency.md) |
+| 1.4 | `⛔ 已退役`：旧的“只能等共享传输”判断不再适用；现行行为并入 Wave 2 的会话驻留专用路由 | 同一 Host 内 pane 复用不代替跨窗口 lease；接管另行裁决 |
+| 1.5 | [请求级前缀指纹及 cacheObservation](../context-cache-hit-rate.md) 已接入 | 估算、未上报和实测零分开；压缩成功重置比较基线，不用汇总命中率推断本次 miss |
+| 1.6 | [静态风险门](./tool-risk-reflect.md)已接入 | 高风险理由在 Hook 改写后、权限决策前检查，不增加第二次模型调用 |
+| 1.7 | [数学转写与 `/resume` 预览](./tui-math-resume.md)已接入（§6.3） | 不支持的公式整体回退，预览只读；终端图片未实现 |
 
 ### 6.1 完成交接带车道快照（1.2 实现契约）
 
@@ -214,8 +215,8 @@ child 持久提交 → 驻留注册 → 原父子与本代 Host 确认绑定 →
   失败只记 `warn` 并退回「无车道快照」；读取不阻塞认领与通知入队的同步顺序。
 - **通知形状**：`<task-notification>` 内新增 `<todo-progress completed="N" total="M">`，
   未完成项按 `- [in_progress|pending] 内容` 列出（最多 10 条、单条 120 字，超出记
-  `<omitted>` 条数）。终态报告 `<result>` 统一截到 4000 字并追加
-  `[truncated: read the full report from <output-file>]`，上限在格式器里施加，调用方绕不过去。
+  `<omitted>` 条数）。`completion-notification.ts` 把 `<result>` 正文连同截断提示限制在 4000 个字符内。
+  仅 completed/failed 且有本次已验证、可用的报告路径时才允许文件指针；无路径或提示本身超长时只标记截断。
 - **边界**：`killed`/`stopped`（停止入口）必须在提交 killed 的同一段同步代码里入队，
   不能等待异步读库，因此不带车道快照；`parked` 是中间通知，也不带。
 
@@ -235,27 +236,20 @@ child 持久提交 → 驻留注册 → 原父子与本代 Host 确认绑定 →
 
 ### 6.3 TUI LaTeX/resume 预览（1.7 实现契约）
 
-- LaTeX→Unicode 是 TUI 侧纯函数预处理器（`app-math.ts`）：只覆盖可一维投影的子集，无法识别、
-  未闭合或代码块内的公式**整体回退原文**；不新增渲染 owner，不产出 ANSI/控制字符。
-- `/resume` 选择面板增加只读预览块；TUI 只接受调用方给的 `preview` 行，没有数据时退回既有
-  `secondary`/`meta`，不猜消息内容、不新增状态存储。
-- **图片未实现**：`@mbears/opentui-react@0.2.15` 没有 image renderable，也没有终端图片协议写入 API；
-  `TerminalCapabilities` 只有 sixel/kitty 标志。需要 OpenTUI 暴露 image renderable 或 core 提供
-  协议写入 + 能力探针后再做，不在本 Wave 用假占位符冒充。
-- 规格：`docs/specs/tui-math-resume.md`。
+`MarkdownText` 只转写非代码区的完整公式；bootstrap 读取有限历史，CLI 透传预览，选择面板不访问会话库。没有可用的图片渲染入口时不画假图。转换子集、回退及验收统一见 [TUI 规格](./tui-math-resume.md)。
 
-## 7. Wave 2（架构级，单独立项）
+## 7. Wave 2（分项接入，中央执行与多端验收仍按 §4.1）
 
-- **会话常驻 server**：窗口只是 surface；需重做 Host/CLI 生命周期、附件/权限代理、
-  owner/lease 与断线恢复。与 `docs/v4-refactor/08-phasing.md` 的 v4 协议不混用。
-- **只读会话旁路（原 1.4）**：合并到此项。当前每个桌面窗口各有自己的 window-scoped Host，
-  会话流只活在该 Host 与它启动的 CLI 之间；`main` 的 `BroadcastHub` 只转发广播消息与 opaque
-  claim，不承载会话事件。因此第二窗口无法在不伪造数据源的前提下只读 attach。必须先有
-  Wave 2 的共享会话传输/注册表，再让第二窗口以只读 lease 订阅；写接管仍走 owner/lease。
-  在共享传输落地前不做「第二窗口伪 attach」。
-- **journal 化持久化**：追加 journal + 周期快照；消除事件流/DB 双写。
-- **跨平台产物**：macOS/Linux 打包、签名、公证、双通道更新。
-- **稳定外部 API**：hello/能力协商、HTTP/stdio 双 transport，供第三方客户端。
+以下区分现有接线与各切片目标；不能据此认定后台保活、跨来源互斥或全部端到端场景已通过。跨端行为按[多端挂接](./multi-surface-attach.md)验收，兼容与校验见[共享线协议](./shared-wire-validation.md)。
+
+| 里程碑 | 当前实现入口 | 验收目标与未交付边界 | 状态 |
+| --- | --- | --- | --- |
+| 会话驻留与只读挂接（含 1.4） | Main 的 `sessionResidentHub.ts` / `sessionResidentRegistryStore.ts` 与 Host 的 [`session-resident/bridge.ts`](../../packages/desktop/src/host/session-resident/bridge.ts)、[`session-resident/owner-bridge.ts`](../../packages/desktop/src/host/session-resident/owner-bridge.ts) 已路由第二窗口读租约 | [会话驻留与挂接](./session-resident-attach.md)裁决读写交接和最后观察者离开；Main 不持有任务副本。旧“只能等共享传输”的判断不再适用 | 已接入；交错与实机验收仍是目标 |
+| 本地执行根（Wave 3.1） | [本地服务组合](./local-runtime-composition.md)已有独立无窗 `UtilityProcess`，沿用 Main 的 `SessionResidentHub` 按执行环境登记，窗口 Host 经私有路由连接；不增第二份会话表 | 以本次 Main 驻留期为界：关闭最后一窗只断开窗口，正常排空由显式退出应用触发，更新及故障另走清理流程。不是跨应用存活的后台 daemon；并发冷开、全部关窗后重挂与退出排空仍须分项验收 | 已接入；边界场景仍是目标 |
+| 执行环境与写权 | [`sourceSessionWrites.ts`](../../packages/services/src/zcode-agent/sourceSessionWrites.ts)已有独立写权裁决，连接到执行根不授予写权 | [Source 写权](./source-session-write-ownership.md)、[远端重连](./remote-source-authority-reconnect.md)分管来源、连接换代与未知结果；同路径不证明同来源 | 已接入；远端交错仍是目标 |
+| Journal 与恢复 | CLI adapters 的 [`storage/session-store/journal/index.ts`](../../apps/zcode-cli/packages/adapters/src/storage/session-store/journal/index.ts) 与 [`recovery-checkpoint.ts`](../../apps/zcode-cli/packages/adapters/src/storage/session-store/recovery-checkpoint.ts)已有日志与恢复入口 | [事务投影与恢复水位](./session-journal-persistence.md)：查询读 SQLite 投影，恢复不重发输入、不重做外部副作用；日志序号不是协议水位 | 已接入；恢复验收仍是目标 |
+| 跨平台产物 | [打包规格](./cross-platform-packaging.md)已有 macOS / Linux 格式、条件签名和本地更新元数据入口 | 手动工作流不签名、不发布；真机签名、公证与双通道自动更新不是已交付结论 | 部分实现；发布验收是目标 |
+| 稳定外部 API | `packages/server/src/external-api/`已有 HTTP、stdio、dispatcher 和订阅入口 | [API 专项合同](./stable-external-api.md)限定能力、权限与未接入范围；传输可用不等于新建独立会话权威 | 入口已接入；完整兼容验收是目标 |
 
 ## 8. 明确不做
 
@@ -268,15 +262,12 @@ child 持久提交 → 驻留注册 → 原父子与本代 Host 确认绑定 →
 
 ## 9. 执行与回滚
 
-- 每个 Wave 项 = 独立提交 + 独立门禁；Wave 0 可并行，Wave 1 按依赖串行。
-- 本地只跑零依赖守卫（`node scripts/verify-local.mjs`、`architecture-check`）；
-  类型/Lint/测试以 CI `Verify` 为准。
-- 基线 tag：`v4.2.0-agent-baseline.1`（本文件同批提交）。任何 Wave 合并前先确认该 tag 可回滚。
+- 回滚以独立变更和可定位的提交为单位；立项 tag 不等于每个后续里程碑均已打标。涉及持久化、写权与重放时，先核对专项兼容和回滚条件，不能把回退代码当作恢复用户数据。
+- 本地仅零依赖静态守卫；类型、Lint、架构、测试与构建以 [Verify 分工](../ci/verify-gate.md) 为准。未执行的多端、真机与签名验收单列，不由源码、历史数据或静态结果替代。
 
 ## 10. 参考
 
-- jcode：[README](https://github.com/1jehuang/jcode)、`docs/HARNESS.md`、
-  `docs/SERVER_ARCHITECTURE.md`、`docs/SWARM_ARCHITECTURE.md`、`docs/MEMORY_ARCHITECTURE.md`
+- jcode：[上游 README](https://github.com/1jehuang/jcode)，外部对照材料见 §2.3。
 - Prompt caching：[Claude docs](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)、
   [Earendil](https://earendil.com/posts/prompt-caching/)、[arXiv 2601.06007](https://arxiv.org/html/2601.06007v2)
 - Compaction：[Pydantic](https://pydantic.dev/docs/ai/harness/compaction/)、

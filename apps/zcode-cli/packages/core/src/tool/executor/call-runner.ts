@@ -164,7 +164,7 @@ function createContextIndexNotification(
   };
 }
 
-type ToolCallAdmission = import("./batch-runner.js").ToolCallAdmission;
+type ToolCallAdmission = import("./concurrency.js").ToolCallAdmission;
 
 export async function executeToolCall(
   deps: ToolExecutorDeps,

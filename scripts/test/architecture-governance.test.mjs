@@ -18,6 +18,7 @@ import {
   discoverFiles,
   importDeclarationsOf,
   layerForFile,
+  manifestRequires,
   moduleForFile,
   publicEntrypointMatches,
   resolveImport,
@@ -170,13 +171,13 @@ test("execution adapters have real managed owners and directed public imports", 
   const cli = "apps/zcode-cli/packages/cli/src";
   const core = "apps/zcode-cli/packages/core/src";
   const services = "packages/services/src";
+  const desktop = "packages/desktop/src";
   const groups = {
     "cli-arguments": [
       `${cli}/terminal-attachment/client.ts`,
       `${cli}/terminal-attachment/controller.ts`,
-      `${cli}/plan-command.ts`,
       `${cli}/sea-keyring-runtime.ts`,
-      ...["amendment", "graph", "index", "store", "types", "validation", "workflow"].map(
+      ...["amendment", "command", "graph", "index", "store", "types", "validation", "workflow"].map(
         (name) => `${cli}/workflow-plan/${name}.ts`,
       ),
     ],
@@ -184,19 +185,41 @@ test("execution adapters have real managed owners and directed public imports", 
       "apps/zcode-cli/packages/bootstrap/src/session-execution/turn-lease.ts",
       `${core}/runtime/methods/resume-recovery.ts`,
     ],
-    "cli-file-touch": [`${core}/runtime/file-touch/exchange.ts`, `${core}/runtime/file-touch/runtime.ts`],
+    "cli-file-touch": ["contract", "exchange", "index", "runtime"].map(
+      (name) => `${core}/runtime/file-touch/${name}.ts`,
+    ),
     "tool-result-settlement": [`${core}/tool/concurrency-policy.ts`, `${core}/tool/executor/concurrency.ts`],
     "node-bootstrap": [
       `${services}/localRuntimeComposition.ts`,
       `${services}/prompt-enhancer/promptEnhancerChannel.ts`,
       `${services}/zcode-agent/sessionChildBinding.ts`,
       `${services}/zcode-agent/sessionCreationAdmission.ts`,
+      `${services}/zcode-agent/sessionWriteAdmission.ts`,
       `${services}/zcode-agent/sourceSessionWrites.ts`,
+    ],
+    "project-workspace-navigation": [`${desktop}/main/desktopProjectWorkspaceNavigationIpc.ts`],
+    "desktop-local-execution": [
+      `${desktop}/main/localExecutionProcess.ts`,
+      `${desktop}/host/localExecutionSurface.ts`,
     ],
     "web-platform": ["packages/web/src/platform/webAttachment.ts"],
     "context-engine-settings": ["packages/ui/src/context-engine-settings/indexWorkspaceRouting.ts"],
     "context-engine": ["packages/context-engine/src/promptEnhancerEvidence.ts", "packages/context-engine/src/promptEnhancerRun.ts"],
   };
+  // 真实检查优先读取模块清单；只断言 policy 会漏掉生产依赖在清单中缺失的情况。
+  for (const [id, manifest] of [
+    ["cli-session-execution", "apps/zcode-cli/packages/bootstrap/src/session-execution/module.ts"],
+    ["cli-file-touch", `${core}/runtime/file-touch/module.ts`],
+    ["node-bootstrap", `${services}/node-bootstrap/module.ts`],
+    ["project-workspace-navigation", `${services}/project-workspace-navigation/module.ts`],
+    ["desktop-local-execution", `${desktop}/local-execution/module.ts`],
+  ]) {
+    const owner = policy.modules.find((item) => item.id === id);
+    assert.ok(owner, id);
+    const declared = manifestRequires(await readFile(join(root, manifest), "utf8"));
+    assert.ok(declared, manifest);
+    assert.deepEqual([...declared].sort(), [...owner.requires].sort(), manifest);
+  }
   for (const [id, paths] of Object.entries(groups)) {
     for (const path of paths) {
       const file = join(root, path);
@@ -204,8 +227,18 @@ test("execution adapters have real managed owners and directed public imports", 
       assert.ok(known.has(file), path);
       const owner = moduleForFile(file, policy);
       assert.equal(owner?.id, id, path);
-      assert.ok(owner.managed && layerForFile(file, owner), path);
+      const layer = layerForFile(file, owner);
+      assert.ok(owner.managed && layer, path);
+      // 修复原因（2026-12-27）：导航 IPC 也能匹配服务的 app 兜底层，入口必须显式归入 adapters 并对外公开。
+      if (["project-workspace-navigation", "node-bootstrap", "desktop-local-execution"].includes(id)) {
+        assert.equal(layer, "adapters", path);
+        assert.ok(publicEntrypointMatches(file, owner, root), path);
+      }
       const imports = importDeclarationsOf(file, await readFile(file, "utf8"));
+      if (path === `${core}/runtime/file-touch/contract.ts`) {
+        // 修复原因（2026-12-27）：契约只能引用类型，重导出运行时实现同样会引入依赖边。
+        for (const { specifier, typeOnly } of imports) assert.ok(typeOnly, `${path} -> ${specifier}`);
+      }
       for (const { specifier } of imports) {
         const target = resolveImport(file, specifier, known, workspace);
         const dependency = target && moduleForFile(target, policy);
@@ -218,9 +251,20 @@ test("execution adapters have real managed owners and directed public imports", 
       }
     }
   }
+  // 修复原因（2026-12-27）：计划命令并入 workflow-plan 后，跨模块只能从 index 进入，不能直连实现。
   for (const path of [
+    `${cli}/workflow-plan/index.ts`,
+    `${core}/runtime/file-touch/contract.ts`,
+    `${core}/runtime/file-touch/runtime.ts`,
+  ]) {
+    const file = join(root, path);
+    assert.ok(publicEntrypointMatches(file, moduleForFile(file, policy), root), path);
+  }
+  for (const path of [
+    `${cli}/workflow-plan/command.ts`,
     `${cli}/workflow-plan/store.ts`,
     `${core}/runtime/file-touch/exchange.ts`,
+    `${core}/runtime/file-touch/index.ts`,
     "apps/zcode-cli/packages/bootstrap/src/session-execution/turn-lease.ts",
     "packages/web/src/platform/webAttachment.ts",
   ]) {

@@ -2,7 +2,10 @@
 
 import type { SessionId } from "@zcode/contracts";
 import { zcodeProtocolMethods } from "@zcode/shared";
-import { waitForSessionResidencyFinalization } from "../session-execution/index.js";
+import {
+  captureSessionExecutionTarget,
+  waitForSessionResidencyFinalization,
+} from "../session-execution/index.js";
 import type {
   SessionDeactivationDecision,
   SessionResidentPoolHost,
@@ -80,6 +83,7 @@ function disposeSessionResidencyObservation(record: ZCodeProtocolSessionRecord):
   observation.removeRuntimeListener();
 }
 
+/** 每个协议上下文复用一套生命周期控制器，串行处理同会话的启动、停止和释放。 */
 export function getSessionLifecycle(
   context: ZCodeProtocolAgentServerContext,
 ): SessionLifecycleController {
@@ -143,6 +147,7 @@ export function closeSessionRuntime(
   );
 }
 
+/** 丢弃未成功初始化的实例，复用生命周期控制器收尾，不表示删除了持久会话。 */
 export function discardSessionRuntime(
   context: ZCodeProtocolAgentServerContext,
   sessionId: string,
@@ -167,25 +172,34 @@ export {
 } from "../session-execution/index.js";
 
 /**
- * 只释放 resident runtime，不删除任何持久 session/task 事实。
- *
- * 同步摘除与异步关闭由 session lifecycle owner 组合成一个事务；pool 只决定何时回收。
- * registry 缺席不代表已经释放，只有 owner 确认关闭成功后才能恢复新实例。
+ * 只释放驻留运行态，不删除持久事实。登记表缺项不能证明异步关闭已结束。
+ * 批量释放传入 stillEligible 时，预检撤退必须报错，不能误报目录已可删除。
  */
 export async function deactivateSessionRecord(
   context: ZCodeProtocolAgentServerContext,
   sessionId: string,
+  stillEligible?: () => boolean,
 ): Promise<void> {
+  const closing = startDeactivation(context, sessionId, stillEligible);
+  if (!closing && stillEligible) throw new Error("Session changed during directory release");
+  await closing;
+}
+
+function startDeactivation(
+  context: ZCodeProtocolAgentServerContext,
+  sessionId: string,
+  stillEligible?: () => boolean,
+): Promise<void> | undefined {
   const record = context.sessions.get(sessionId);
   if (!record) return;
-  // CommandInbox pin 的拒绝曾发生在 unsubscribe 之后，异常会留下仍在 registry
-  // 但收不到 runtime event 的半清 record。所有可预检拒绝必须早于第一个副作用。
+  // 修复原因：退订后才发现 CommandInbox 仍占用会留下收不到事件的半关闭记录。先预检再拆监听。
   context.v4Gateway?.assertSessionRuntimeDeactivatable(sessionId);
-  // 首次 dispose 会认领已有实例；预检重入换代时不能让它认领并关闭另一条 record。
+  // 预检可以同步重入。最后一次复核与占位之间不能 await 或通知外部观察者。
+  if (stillEligible && !stillEligible()) return;
   if (context.sessions.get(sessionId) !== record) {
     throw new Error("Session registration changed during deactivation preflight");
   }
-  await getSessionLifecycle(context).dispose(sessionId, () =>
+  return getSessionLifecycle(context).dispose(sessionId, () =>
     releaseSessionRecord(context, sessionId, "deactivate"),
   );
 }
@@ -209,7 +223,10 @@ async function releaseSessionRecord(
     } else if (mode !== "discard") context.v4Gateway?.disposeSession(sessionId);
     return;
   }
-  const ownsRegistration = () => context.sessions.get(sessionId) === record;
+  const { app, releaseRuntimeReservation } = record;
+  const runtime = app.runtime;
+  const ownsRegistration = () => context.sessions.get(sessionId) === record &&
+    record.app === app && app.runtime === runtime;
   const errors: Error[] = [];
   const failed = (stage: string, cause: unknown) => {
     const error = new Error(`${stage}: ${cause instanceof Error ? cause.message : String(cause)}`, {
@@ -239,21 +256,21 @@ async function releaseSessionRecord(
   if (mode === "close" || mode === "deactivate" || mode === "handoff") {
     // 在任何异步清理前阻止 runtime 新唤醒；deactivate 不暂停目标，只关闭旧实例准入。
     try {
-      record.app.runtime?.beginShutdown?.();
+      runtime?.beginShutdown?.();
     } catch (error) {
       failed("close_admission", error);
     }
   }
   if (mode === "close") {
     try {
-      const target = await record.app.readTarget?.();
-      if (ownsRegistration() && target?.status === "active") await record.app.updateTargetStatus?.("paused");
+      const target = await app.readTarget?.();
+      if (ownsRegistration() && target?.status === "active") await app.updateTargetStatus?.("paused");
     } catch (error) {
       failed("goal_pause", error);
     }
     try {
-      record.app.runtime?.stopActiveForegroundExecution?.({ reason: "session runtime restarting" });
-      record.activeAbortController?.abort(new Error("Session runtime restarting"));
+      runtime?.stopActiveForegroundExecution?.({ reason: "session runtime restarting" });
+      if (ownsRegistration()) record.activeAbortController?.abort(new Error("Session runtime restarting"));
     } catch (error) {
       failed("cancel_execution", error);
     }
@@ -287,8 +304,8 @@ async function releaseSessionRecord(
       // 共享 MCP 连接可跨会话、跨卸载存活；实例凭证与反向工具只能归旧 record 所有。
       abortMcpUiToolCallsForSession(sessionId);
       clearMcpUiAppToolsForSession(context, sessionId);
-      if (mode !== "shutdown" && record.app.unsubscribeMcpResourcesForUi) {
-        await record.app.unsubscribeMcpResourcesForUi(`${sessionId}|`);
+      if (mode !== "shutdown" && app.unsubscribeMcpResourcesForUi) {
+        await app.unsubscribeMcpResourcesForUi(`${sessionId}|`);
       }
     } catch (error) {
       failed("mcp_ui_release", error);
@@ -299,7 +316,8 @@ async function releaseSessionRecord(
   // 一个清理步骤失败不能跳过 app.close；最终错误仍由生命周期 owner 隔离。
   let runtimeClosed = false;
   try {
-    await record.app.close?.();
+    if (app.runtime !== runtime) throw new Error("Session runtime changed before close");
+    await app.close?.();
     runtimeClosed = true;
   } catch (error) {
     failed("runtime_close", error);
@@ -331,11 +349,17 @@ async function releaseSessionRecord(
       errors,
       `Session runtime release failed: ${errors.map((error) => error.message).join("; ")}`,
     );
-  await record.releaseRuntimeReservation?.();
+  // close、投影与内存事件清理都跨越 await。不能临时重读同名实例的预留，或在新收尾
+  // 已经进场时把旧释放签成成功；无法确认的句柄交给 lifecycle 隔离，不盲目重试。
+  if (context.sessions.has(sessionId) || record.releaseRuntimeReservation !== releaseRuntimeReservation ||
+      (record.residencyFinalizationCount ?? 0) !== 0 ||
+      (mode === "handoff" && !protocolIsIdle(readProtocolWork(context, sessionId)))) {
+    throw new Error("Session ownership changed during release");
+  }
+  await releaseRuntimeReservation?.();
 }
 
-// 发布排空、队列和 Inbox pin 由 gateway 汇总。只有明确返回 false 才能放行，
-// 否则旧的 `!undefined` 会让交接、自动重载与常驻池对同一会话得出相反结论。
+// 修复原因：把未知队列状态当作空闲会让交接、重载和容量回收得出相反结论；只接受明确的空闲事实。
 function readProtocolWork(context: ZCodeProtocolAgentServerContext, id: string) {
   return {
     hasPendingInteractions: context.v4Interactions?.hasPendingForSession?.(id) !== false,
@@ -349,16 +373,22 @@ function readExecutionWork(
   record: ZCodeProtocolSessionRecord,
 ) {
   const lifecycle = context.sessionLifecycle;
+  const runtime = record.app.runtime;
   const protocol = readProtocolWork(context, id);
+  // 不从订阅数或 UI 的 ready 倒推空闲。Core 聚合还包含 sidecar；旧适配器单独暴露的
+  // 执行轮、准入队列、子任务或 broker 审批也能否决，不能用聚合 false 覆盖它们。
+  const retiring = lifecycle !== undefined && (!lifecycle.isReady(id) || lifecycle.hasPendingWork(id));
+  const runtimeBusy = retiring || runtime?.hasResidencyBlockingWork?.() !== false ||
+    runtime.getActiveForegroundExecutionId?.() !== undefined || runtime.getActiveTurnInfo?.() !== undefined ||
+    runtime.hasActiveOrQueuedTurnWork?.() === true || runtime.hasRunningBackgroundTasks?.() === true;
   return {
-    ...protocol,
+    hasPendingInteractions: protocol.hasPendingInteractions ||
+      (!runtimeBusy && (runtime.getPendingPermissionRequests?.()?.length ?? 0) > 0),
+    hasQueuedCommands: protocol.hasQueuedCommands,
     hasResidencyBlockingWork:
-      (lifecycle !== undefined && (!lifecycle.isReady(id) || lifecycle.hasPendingWork(id))) ||
-      context.sessionCreationIds?.has(id) === true ||
-      record.activeAbortController !== undefined ||
-      (record.residencyFinalizationCount ?? 0) !== 0 ||
-      record.app.runtime?.hasResidencyBlockingWork?.() !== false ||
-      context.sessions.get(id) !== record,
+      runtimeBusy || context.sessionCreationIds?.has(id) === true ||
+      record.activeAbortController !== undefined || (record.residencyFinalizationCount ?? 0) !== 0 ||
+      record.app.runtime !== runtime || context.sessions.get(id) !== record,
   };
 }
 
@@ -379,20 +409,21 @@ export function readSessionBusyState(
 
 /** 观察者不等于工作。反过来，即使 registry 已摘除，释放和冷启动也可能仍在途。 */
 export function isWorkspaceExecutionIdle(context: ZCodeProtocolAgentServerContext): boolean {
-  if (
-    context.sessionResidentPool?.hasPendingOperations() !== false ||
-    context.v4Gateway?.hasPendingWorkspaceWork?.() !== false ||
-    context.sessionLifecycle?.hasPendingWork() ||
-    context.sessionCreationIds?.size ||
-    context.sessionRequestCounts?.size
-  ) return false;
-  for (const id of context.sessions.keys()) {
+  const pending = () => context.sessionResidentPool?.hasPendingOperations() !== false ||
+    context.sessionLifecycle?.hasPendingWork() === true ||
+    Boolean(context.sessionCreationIds?.size || context.sessionRequestCounts?.size);
+  if (pending()) return false;
+  // 用原批次复核，避免遍历 live Map 时漏掉换代，或在事实读取重入后沿用旧的零租约。
+  const residents = [...context.sessions];
+  for (const [id] of residents) {
     if (readSessionBusyState(context, id) !== "idle") return false;
   }
-  return true;
+  return context.v4Gateway?.hasPendingWorkspaceWork?.() === false && !pending() &&
+    context.sessions.size === residents.length &&
+    residents.every(([id, record]) => context.sessions.get(id) === record);
 }
 
-/** 只由 session/releaseIdle 调用。server 已封住同 ID 的后续请求，自己只占一个请求计数。 */
+/** 只交接原请求独占且已空闲的持久会话；等待后复核原实例和预留，不以强制停止替代交接。 */
 export async function releaseIdleSession(
   context: ZCodeProtocolAgentServerContext,
   sessionId: string,
@@ -403,30 +434,39 @@ export async function releaseIdleSession(
   if (!pool || !gateway || !sessionId.trim()) return false;
   const lifecycle = getSessionLifecycle(context);
   const record = context.sessions.get(sessionId);
-  const eligible = () =>
-    isCurrent() &&
-    context.sessions.get(sessionId) === record &&
-    context.sessionRequestCounts?.get(sessionId) === 1 &&
-    pool.operationCount(sessionId) === 0 &&
-    !context.sessionCreationIds?.has(sessionId) &&
-    !lifecycle.hasPendingWork(sessionId) &&
-    (record
-      ? record.persistence === "immediate" && readSessionBusyState(context, sessionId) === "idle"
-      : protocolIsIdle(readProtocolWork(context, sessionId)));
+  const reservation = record?.releaseRuntimeReservation;
+  const store = context.deps.sessionStore;
+  const ownsRequest = () => isCurrent() && context.sessionResidentPool === pool &&
+    context.v4Gateway === gateway && context.sessionLifecycle === lifecycle && context.deps.sessionStore === store &&
+    context.sessionRequestCounts?.get(sessionId) === 1 && !pool.hasPendingOperations(sessionId) &&
+    !context.sessionCreationIds?.has(sessionId) && !lifecycle.hasPendingWork(sessionId);
+  const registered = () => context.sessions.get(sessionId) === record &&
+    record?.releaseRuntimeReservation === reservation;
+  const eligible = () => registered() && ownsRequest() && (record
+    ? record.persistence === "immediate" && readSessionBusyState(context, sessionId) === "idle"
+    : protocolIsIdle(readProtocolWork(context, sessionId)));
   if (!eligible()) return false;
-
-  // 进程租约只防 sampler，不 touch 目标。存储屏障期间仍可断线、换代或产生后台工作。
-  const release = await pool.acquireOperation([]);
+  // 同一 record 也可能换绑 runtime 或完整跑过新一轮；仅比较 ID 和瞬时 busy 会误关后继。
+  const execution = record && captureSessionExecutionTarget(record, registered);
+  const observation = record && residencyObservations.get(record);
+  const revision = observation?.revision;
+  const capturedRuntimeIsCurrent = () => !record || (
+    execution?.isCurrent() === true &&
+    residencyObservations.get(record) === observation &&
+    observation?.revision === revision
+  );
+  const release = await pool.acquireOperation([], { rebalanceOnRelease: false });
   try {
-    const store = context.deps.sessionStore;
+    if (!registered() || !ownsRequest()) return false;
     await store?.assertSessionNotDeleting?.(sessionId as SessionId);
+    if (!capturedRuntimeIsCurrent() || !eligible()) return false;
     if (!record && !lifecycle.hasReleasedRuntime(sessionId)) {
       // history-only 没有 record；必须有可信持久事实，不能把任意陌生 ID 当成已释放。
       const stored = await store?.getSession(sessionId as SessionId);
       if (!stored || stored.id !== sessionId || stored.time.deleted !== undefined) return false;
     }
     // 最终预检和 lifecycle 占位属于同一同步片。即使只有旧投影也通过同一个 owner 排空。
-    if (!eligible()) return false;
+    if (!capturedRuntimeIsCurrent() || !eligible()) return false;
     await lifecycle.dispose(sessionId, () => releaseSessionRecord(context, sessionId, "handoff"));
     return isCurrent() && !context.sessions.has(sessionId) && !lifecycle.hasPendingWork(sessionId) &&
       protocolIsIdle(readProtocolWork(context, sessionId));
@@ -435,6 +475,7 @@ export async function releaseIdleSession(
   }
 }
 
+/** 将当前上下文的会话记录、生命周期和运行工作映射为驻留池可读取的事实。 */
 export function createSessionResidentPoolHost(
   context: ZCodeProtocolAgentServerContext,
 ): SessionResidentPoolHost {

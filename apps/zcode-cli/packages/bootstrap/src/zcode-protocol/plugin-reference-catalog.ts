@@ -1,6 +1,5 @@
 // Plugin 对话引用 catalog 的协议 handler。
-// 与 plugins.ts（安装/市场/启停等管理面）分文件：本查询是会话/草稿 Picker 的只读投影，
-// 且 plugins.ts 已接近 max-lines 门禁。
+// 与 plugins.ts（安装/市场/启停等管理面）分开：本查询是会话/草稿 Picker 的只读投影。
 import {
   ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID,
   zcodeProtocolNotifications,
@@ -251,7 +250,7 @@ export async function resolveSuggestedPluginReference(
 
 /**
  * icon/displayName(I18n) 是目标 Host Marketplace listing 的可变展示投影，不属于冻结
- * Session 身份。根因：商店 listing 才是原始图标/本地化显示名的事实源，plugin
+ * Session 身份。修复原因：商店 listing 才是原始图标/本地化显示名的事实源，plugin
  * manifest/runtime metadata 不携带它们。workingDirectory 只用于沿既有 Host/config
  * 边界定位数据；这里按 stable ID join，只用于 Picker/chip 展示与搜索，
  * reminder 仍只消费 core identity catalog。

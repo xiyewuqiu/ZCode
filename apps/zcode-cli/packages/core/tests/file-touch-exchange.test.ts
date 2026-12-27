@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSessionId, createTurnId, type SessionId, type TurnSteerResult } from "@zcode/contracts";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FileTouchIndex, type FileTouchTarget } from "../src/runtime/file-touch/contract.js";
+import type { FileTouchTarget } from "../src/runtime/file-touch/contract.js";
+import { FileTouchIndex } from "../src/runtime/file-touch/runtime.js";
 
 const path = "src/never-share-this-name.ts";
 const edit = (start = 4, end = 6) => ({
@@ -237,9 +238,9 @@ describe("independent CLI file-touch indexes sharing only a private exchange dir
     const a = target("a");
     const earlier = cli(a, { coalesceMs: 0 });
     await earlier.touch();
-    const contract = new URL("../src/runtime/file-touch/contract.ts", import.meta.url).href;
+    const runtimeEntry = new URL("../src/runtime/file-touch/runtime.ts", import.meta.url).href;
     const script = `
-      import { FileTouchIndex } from ${JSON.stringify(contract)};
+      import { FileTouchIndex } from ${JSON.stringify(runtimeEntry)};
       const input = JSON.parse(process.argv[1]);
       const index = new FileTouchIndex({ workspace: input.workspace, now: () => input.at });
       index.registerSession({ sessionId: "sess_other_cli", canRead: async () => true,
@@ -315,6 +316,31 @@ describe("independent CLI file-touch indexes sharing only a private exchange dir
     await second.touch({ ...edit(), ranges });
     await first.drain();
     expect(a.steer.mock.calls[0]![0]).toContain('overlap="448"');
+  });
+
+  it("keeps a committed fragment if the next fragment loses permission", async () => {
+    // 入批、note、发布前、交换入口、首片开始与原子提交均获准；第二片开始撤权。
+    let grants = 6;
+    const writer = cli({ ...target("fragments"), canEdit: () => grants-- > 0 });
+    const ranges = Array.from({ length: 129 }, (_, i) => ({ start: i * 3 + 1, end: i * 3 + 1 }));
+    await writer.touch({ ...edit(), ranges });
+    const files = (await readdir(exchangeRoot, { recursive: true })).filter((name) => name.endsWith(".json"));
+    expect(files).toHaveLength(1);
+    expect(JSON.parse(await readFile(join(exchangeRoot, files[0]!), "utf8")).ranges).toEqual(ranges.slice(0, 128));
+  });
+
+  it("checks fractional signal time rather than trusting the rounded file name", async () => {
+    const a = target("clock");
+    const reader = cli(a);
+    await reader.touch();
+    const name = (await readdir(exchangeRoot, { recursive: true })).find((file) => file.endsWith(".json"))!;
+    const signal = JSON.parse(await readFile(join(exchangeRoot, name), "utf8"));
+    const future = name.replace(`${now}-`, `${now + 1000}-`);
+    await writeFile(join(exchangeRoot, future), JSON.stringify({
+      ...signal, at: now + 1000.75, sessionId: "future", origin: crypto.randomUUID(),
+    }), { mode: 0o600 });
+    await reader.drain();
+    expect(a.steer).not.toHaveBeenCalled();
   });
 
   it("combines overlapping fragments without widening their ranges", async () => {

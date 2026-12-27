@@ -1,6 +1,6 @@
 export { runServerCli, readPersistedStatus, type CliIO } from "./cli.js";
 export * from "./contracts.js";
-export { CrashBudget } from "./supervisor/crashBudget.js";
+export * from "./supervisor/index.js";
 export {
   resolveCanonicalServerLayout,
   resolveServerLayout,

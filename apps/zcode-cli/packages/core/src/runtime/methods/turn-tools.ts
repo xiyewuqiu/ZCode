@@ -23,10 +23,10 @@ import {
   persistPendingToolPart,
   projectToolNameForNonEmptyBoundary,
 } from "./tool-part-persistence.js";
-import { persistToolModelStepFinish } from "./turn-step-finish.js";
+import { persistToolModelStepFinish } from "./turn/step-finish.js";
 import { mcpToolPartMetadata } from "./tool-part-metadata.js";
 import { drainInlineGuideForNextRequest } from "./turn-guide-drain.js";
-import { handleToolCallAnomalyWarnings } from "./turn-tool-warnings.js";
+import { handleToolCallAnomalyWarnings } from "./turn/tool-warnings.js";
 import type { RegularTurnLoopState } from "./turn-loop-state.js";
 import {
   isAutomationMutationRestrictedTurn,
@@ -79,10 +79,18 @@ export async function executeToolCallsForModelStep(
     // Gemini 签名必须随调用保存；tool part 每次写入都整体替换，各写入点都要带上。
     ...(tc.providerReplay ? { providerReplay: tc.providerReplay } : {}),
   }));
-  const streamedResultsById = new Map(
-    (options.streamedToolResults ?? []).map((entry) => [entry.toolCallId, entry]),
-  );
   const toolCallById = new Map(coreToolCalls.map((toolCall) => [toolCall.id, toolCall]));
+  const resultById = new Map<string, ToolExecutionResult>();
+  const streamedResultsById = new Map<ToolCallId, StreamedToolExecutionResult>();
+  // 修复原因（2026-12-27）：流式条目证明执行已尝试，异名也不能退回批量重跑。
+  // 首条匹配的真实回执和 part 元数据一起选定；后到的重复项不能覆盖其中任何一半。
+  for (const entry of options.streamedToolResults ?? []) {
+    const call = toolCallById.get(entry.toolCallId);
+    if (!call || resultById.has(call.id)) continue;
+    const matches = entry.result.toolCallId === call.id && entry.result.toolName === call.name;
+    if (matches || !streamedResultsById.has(entry.toolCallId)) streamedResultsById.set(entry.toolCallId, entry);
+    if (matches) resultById.set(call.id, entry.result);
+  }
   const toolParts = new Map<string, ToolResultPart>();
   for (const toolCall of coreToolCalls) {
     const streamed = streamedResultsById.get(toolCall.id as ToolCallId);
@@ -262,12 +270,13 @@ export async function executeToolCallsForModelStep(
     pendingExecutionResults = execution.results;
     state.events.push(...execution.events);
   }
-  const resultById = new Map<string, ToolExecutionResult>();
-  for (const streamed of streamedResultsById.values()) {
-    resultById.set(streamed.result.toolCallId, streamed.result);
-  }
-  for (const pending of pendingExecutionResults) {
-    resultById.set(pending.toolCallId, pending);
+  // 修复原因（2026-12-27）：先按 ID 覆盖再交给结算去重，会丢掉真实回执。
+  // 批量结果只能填本次待执行项，先核对原名，不能改变流式项的停止条件和恢复锚点。
+  for (const result of pendingExecutionResults) {
+    const id = result.toolCallId as ToolCallId;
+    const call = toolCallById.get(id);
+    if (!call || call.name !== result.toolName || streamedResultsById.has(id) || resultById.has(id)) continue;
+    resultById.set(id, result);
   }
   const results = withUserStoppedToolResultContent(
     this,

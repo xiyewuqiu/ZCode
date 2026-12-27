@@ -1,22 +1,27 @@
 # mcp-ui
 
-Agent 侧 MCP Apps 身份、授权、调用和通知入口；通过 McpUiSessionAccess 窄接口使用 session。
+Agent 通过 `McpUiSessionAccess` 将 MCP App 操作限制在当前会话、页面凭证和服务器连接内。已建立的草稿会话也走同一入口。页面调用不新建对话回合，也不接管普通输入队列、Host 租约或页面状态持久化。
 
-- deferred 草稿可使用相同 MCP App 能力。V4 删除会话须在关闭 app 和移除 session 注册前取消 UI 调用并撤销该 session 的实例与 App tools，并等待 session 级资源退订完成；共享连接的其他 session 不受影响。
+## 打开与撤销
 
-- server 必须存在于当前会话的可信 MCP 配置，不猜测名称。连接 port 提供规范化来源身份与现有连接 generation；资源读取前后、请求执行前和审批后均验证。
-- 首次 open 先经 SessionLifecycleController.ensureReady 恢复已有 session 或共享在途恢复，再等待目标 server 已有连接任务，核对原 session、lease 和连接身份；不等待全部 MCP、不主动重连。恢复失败不签发凭证。同步凭证校验仍立即拒绝失效来源，等待完成不能复活已释放 owner。
-- McpUiInstances 是运行凭证唯一 owner：Agent runtimeId、单调 generation、不可猜 token、稳定 appIdentity。绑定 workspace identity/session/plugin/server/resource/scope/owner 和 Host 提供的已知账号上下文。同逻辑页面同连接的并发 open 幂等。
-- 页面只能选择工具名称与参数，不能选择连接、会话或实例。callTool 检查 app visibility，并复用已有 ToolExecutor 的校验、hooks、拒绝规则、会话授权与审批；app-only 工具可直接建立授权 entry，不要求暴露给模型。原始 MCP 结果直接返回，不产生自动对话或 transcript row。
-- 执行固定已验证的连接代际，不触发连接重建、OAuth 自动恢复或工具重放。取消到达底层 signal；取消不回滚外部已发生操作。
-- NDJSON 对完整凭证绑定的 MCP App 请求允许独立执行；长调用不得阻塞取消、关闭、审批及其他页面。普通会话请求保留串行队列，Agent 实例与调用登记负责并发终态。
-- 调用接纳时占用 callId；重复接纳、取消和回包幂等，终态之后拒绝迟到结果。close 先移除凭证，再 abort、取消调用、注销工具和资源订阅。onlyIfIdle 与调用 pin 在同一 owner 原子裁决。
-- App-provided tools 的现有同 server 最近登记策略保留；模型 entry 在审批前固定并 pin 对应实例。live-only 调用与取消携带完整凭证，不入持久化/replay。保留 5 秒认领、30 秒执行期限；执行只发生一次。
-- 资源订阅通知携带完整凭证，断连/来源变化/会话退出时撤销；不向旧实例或替代页面投递。模型和页面两方向的取消均使用官方 MCP/SDK signal。
-- resources/read 面向 UI 的结果移除 \_meta；总大小 8 MiB、MIME 白名单、blob MIME 必填，违反时返回明确错误而非截断。
+```text
+open → ensureReady → 等目标服务器连接 → 必要时尝试一次重连 → 复核会话及来源 → 签发或复用凭证
+操作 → 校验凭证和连接代际 → 调用会话端口 → 再次校验 → 返回
+撤销 → 移除凭证 → abort → 取消调用、注销工具、清理资源订阅
+```
 
-页面生命周期不新增 SQLite 表、不持久化 widgetState，不改变普通会话 CommandInbox、Host owner/lease、continuous 或 replayable 通道。
+- `open` 复用会话恢复结果，不等待其他服务器。等待后无可用来源且原会话记录仍在时，尝试重连目标服务器一次。记录、连接身份或代际不符时不签发。已有凭证的校验不会等待或重连，不能把旧调用重放到新连接。
+- `McpUiInstances` 持有运行凭证。同一工作区、会话、插件、服务器、页面作用域、资源和窗口 owner 在账号及连接不变时复用凭证。`appIdentity` 用于区分存储身份，不是调用凭据；共享存储的页面也须各自持有有效实例。
+- `onlyIfIdle` 检查实例的执行占用；有占用返回 `closed: false`。真正关闭时先撤销再通知监听器。会话删除时取消该会话的调用并清除其登记，不撤销共享连接上其他会话的实例。
 
-- Sampling 操作表是采样接纳/取消/终态的唯一 owner，绑定完整实例和连接代际；先 pin 后执行，同代 operationId 不重放，失效立即终结、清账本。每实例/任务/Agent 并发上限 1/4/8，60 秒绝对期限，单实例账本最多 4096 项。采样沿用任务模型/权限，无新审批/会话/历史；只保留用量及诊断。
+## 两个调用方向
 
-- Sampling 的 runtime 执行入口 `core/src/runtime/methods/sample-model.ts` 属于此模块；调用结束（包括失败与取消）释放 status sink 捕获的事件和 runtime，迟到网络状态不再写入。
+- 页面调服务器：按 `sessionId + instance.token + callId` 登记，先占号再异步检查服务器和工具的 `app` 可见性；执行沿用会话授权和审批。重复调用被拒绝，不回放结果。取消先到也保留终态标记，`cancelled: false` 仅表示未找到在途调用。取消不回滚已发生的外部操作。
+- 模型调页面：`McpUiAppToolRegistry` 按会话维护登记。同一服务器取首次登记序号最大的在册实例，同实例更新工具不改变优先级。只向目标实例发送实时通知，5 秒未认领则结束调用并注销该实例的工具。认领后执行期限为 30 秒；重复认领不延长，只有已认领的匹配实例能提交一次结果。
+- NDJSON 的 MCP App 请求等待前序普通请求进入处理器，不等它完成。工具调用与取消、关闭可并行，终态由各自的登记表裁决，不依赖到达顺序。
+
+## 资源与采样
+
+- `mcp/readResource` 读取凭证绑定的页面 URI。`mcp/uiReadResource` 是页面发起的资源读取，移除 `_meta`，按 UTF-8 文本和解码后的 blob 合计最多 8 MiB；声明的 MIME 必须在白名单中，blob 必须声明 MIME。违规整次拒绝，不截断。资源目录描述符可保留 `_meta`。
+- 资源订阅及页面工具以会话、凭证 token 和 generation 寻址。通知只发给仍在原连接代际的有效实例，按会话进入实时投影，不写入历史。
+- `McpUiSamplingCalls` 按实例和 `operationId` 管理采样，单实例、单会话、单 Agent 并发上限分别为 1、4、8，期限 60 秒。每实例最多记录 4096 个操作，提前取消也占号；凭证失效清账。执行占用实例，超时或取消不等底层迟到结果，返回前再次校验凭证。

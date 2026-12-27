@@ -30,6 +30,7 @@ import type {
   MessageWithParts,
   SessionEvent,
   TargetChangedPayload,
+  TurnSteerDiscardedPayload,
   TurnId,
   FileSystemErrorCode,
 } from "@zcode/contracts";
@@ -148,7 +149,7 @@ import {
   V4SubscribeSessionUnavailableError,
   type ColdSessionResumeOutcome,
 } from "./cold-session-resume.js";
-import { CommandInbox, type CommandInboxHost } from "./command-inbox.js";
+import { CommandInbox, isCommandTargetCurrent, type CommandInboxHost } from "./command-inbox.js";
 import {
   ConversationTopicPublisher,
   ProjectionPayloadTooLargeError,
@@ -235,7 +236,7 @@ export interface V4GatewayHost {
   /** 正在拆旧实例时，不允许订阅抢先重建 publisher。 */
   isSessionStopping?(sessionId: string): boolean;
   /** 在 Inbox 首次异步等待前绑定原执行；重连和查账不能把旧停止命令改投新一轮。 */
-  captureExecutionTarget?(sessionId: string): { isCurrent(): boolean } | undefined;
+  captureExecutionTarget?: CommandInboxHost["captureExecutionTarget"];
   cliVersion?: string;
   /** 会话是否在宿主注册表中活跃（inbox 的 sessionNotFound 裁决依据）。 */
   sessionExists(sessionId: string): boolean;
@@ -783,7 +784,8 @@ export class ConversationV4Gateway {
     this.createLogEpoch = options.createLogEpoch ?? defaultLogEpoch;
     this.coldResume = new ColdSessionResumeCoordinator(host);
     this.inbox = new CommandInbox({
-      isSessionStopping: (sessionId) => this.disposed || this.host.isSessionStopping?.(sessionId) === true,
+      isClosed: () => this.disposed,
+      isSessionStopping: (sessionId) => this.host.isSessionStopping?.(sessionId) === true,
       captureExecutionTarget: (id) => this.host.captureExecutionTarget?.(id),
       prepareDecision: async (envelope) => {
         if (
@@ -1136,9 +1138,8 @@ export class ConversationV4Gateway {
 
   private ingestNormalizedEvent(sessionId: string, event: SessionEvent): void {
     const publisher = this.ensurePublisher(sessionId);
-    const promotedQueueRemoval =
-      event.type === SessionEventType.TurnSteerDiscarded &&
-      (event.payload as { reason?: string }).reason === "promoted";
+    const discardReason = event.type === SessionEventType.TurnSteerDiscarded
+      ? (event.payload as TurnSteerDiscardedPayload).reason : undefined;
     const removedQueueItems =
       event.type === SessionEventType.TurnSteerDrained ||
       event.type === SessionEventType.TurnSteerDiscarded
@@ -1250,18 +1251,14 @@ export class ConversationV4Gateway {
         : undefined;
       if (item) this.inbox.pinLiveInput(sessionId, item);
     }
-    if (!promotedQueueRemoval) {
-      if (removedQueueItems.length > 0) {
-        // delete/clear 已先把 durable session_input 写成 cancelled，但本 session
-        // 的 persistent command index 可能缓存过旧空结果。必须先失效再解除 live pin，
-        // 否则 LRU 淘汰后同 commandId 查询仍可能 unknown 并被重复执行。
-        this.host.invalidatePersistentCommandFacts?.(sessionId);
-      }
+    if (discardReason !== "promoted" && removedQueueItems.length > 0) {
+      // Core 已裁决的取消必须覆盖旧的入队 ACK；以往仅解 pin，导致淘汰前后查询结果相反。
+      // drain / 恢复摘投影不是取消。先失效旧索引，淘汰后再从原账本回源，不在这里二次写账。
+      this.host.invalidatePersistentCommandFacts?.(sessionId);
+      const cancelled = discardReason === "user_removed" || discardReason === "turn_cancelled" || discardReason === "turn_failed";
       for (const item of removedQueueItems) {
-        this.inbox.releaseLiveInput({
-          sessionId,
-          commandId: item.sourceCommandId,
-        });
+        if (cancelled) this.inbox.cancelLiveInput(sessionId, item);
+        else this.inbox.releaseLiveInput({ sessionId, commandId: item.sourceCommandId });
       }
     }
     if (event.type === SessionEventType.SessionInputPromoted) {
@@ -2798,14 +2795,10 @@ export class ConversationV4Gateway {
     };
     const settleOnce = (final: CommandFinal): CommandAck => {
       if (settledAck) return settledAck;
-      const ack = {
-        ...outcome.ack,
-        ...final,
-        ...(ttftCapacityRejected ? { ttftExcluded: "capacity" as const } : {}),
-      };
-      outcome.settle(final);
-      settledAck = ack;
-      return ack;
+      // 控制消息可在 execute 返回前取消队列项。首个调用方不能自行组装另一份 accepted。
+      const ack = outcome.settle(final);
+      settledAck = ttftCapacityRejected ? { ...ack, ttftExcluded: "capacity" } : ack;
+      return settledAck;
     };
     const cancelDurableInput = async (reason: string): Promise<void> => {
       if (!durableInputIntent) return;
@@ -2833,6 +2826,9 @@ export class ConversationV4Gateway {
       }
     };
     try {
+      // Inbox 返回与这里恢复执行之间也会换代；先复核，不能在关闭后重建旧 publisher。
+      const closing = outcome.isStopping;
+      if (closing()) return settleOnce({ status: "rejected", reasonCode: "fault.sessionLifecycle.stopping" });
       try {
         this.localTtft.admitted(outcome.envelope.commandId);
       } catch (error) {
@@ -2868,7 +2864,6 @@ export class ConversationV4Gateway {
         });
       }
       const sessionId = outcome.envelope.sessionId;
-      const closing = () => this.disposed || (sessionId !== null && this.host.isSessionStopping?.(sessionId));
       if (closing()) return settleOnce({ status: "rejected", reasonCode: "fault.sessionLifecycle.stopping" });
       durableInputIntent =
         (await this.host.admitCommandInput?.(outcome.envelope, admission)) ?? null;
@@ -2881,8 +2876,24 @@ export class ConversationV4Gateway {
         releaseDurableInput(final);
         return settleOnce(final);
       }
-      const result = await this.host.executeCommand(outcome.envelope, admission);
-      // Core 已经接纳。索引或遥测收尾异常不得反向取消持久输入、伪造失败或再执行。
+      // 宿主可替换执行器。异步落账期间可能已换轮，即使 executionId 被复用也不能转发旧控制。
+      if (!isCommandTargetCurrent(outcome.envelope)) throw new V4CommandNoopError("guard.stopTargetChanged");
+      let result: CommandResult | undefined;
+      let sideInputReason: string | undefined;
+      try {
+        result = await this.host.executeCommand(outcome.envelope, admission);
+      } catch (error) {
+        // 编辑转副屏也走同一 handler。提交后的首输入异常不能让热 Inbox 用 failed/noop
+        // 遮住冷查可见的 child；仅接收该 handler 的提交凭据，不从一般异常推断创建成功。
+        if (!(error instanceof V4SelectionSideInputError) ||
+            (outcome.envelope.type !== "createSelectionSideSession" && outcome.envelope.type !== "editUserQuery")) {
+          throw error;
+        }
+        result = { type: "createSelectionSideSession", sessionId: error.childSessionId };
+        sideInputReason = error.reasonCode;
+        reportError("v4.command.selectionSide.firstInput", error);
+      }
+      // Core 或 child 创建已经接纳。索引或遥测收尾异常不得反向取消持久输入、伪造失败或再执行。
       let memoryEnabled: boolean | undefined;
       try {
         const admittedSessionId = result?.type === "createSession" ? result.sessionId : sessionId;
@@ -2895,6 +2906,7 @@ export class ConversationV4Gateway {
       const final = {
         status: "accepted" as const,
         ...(result ? { result } : {}),
+        ...(sideInputReason ? { reasonCode: sideInputReason } : {}),
         ...(memoryEnabled !== undefined ? { memoryEnabled } : {}),
       };
       return settleOnce(final);
@@ -3049,6 +3061,12 @@ export class ConversationV4Gateway {
     for (const [routeKey, state] of this.flushStates) {
       if (state.sessionId === sessionId) this.flushRoute(routeKey, state, publisher);
     }
+  }
+
+  handleLegacyCommand(
+    ...args: Parameters<CommandInbox["handleLegacyCommand"]>
+  ): ReturnType<CommandInbox["handleLegacyCommand"]> {
+    return this.inbox.handleLegacyCommand(...args);
   }
 
   promoteQueuedInput(sessionId: string, promote: () => Promise<void>): Promise<void> {
@@ -4182,6 +4200,18 @@ export class ConversationV4Gateway {
         return committed;
       },
     };
+  }
+}
+
+/** 仅用于副屏已持久提交、后续首输入未确认；不能把普通执行异常升级成创建成功。 */
+export class V4SelectionSideInputError extends Error {
+  constructor(
+    readonly childSessionId: string,
+    readonly reasonCode: string,
+    cause: unknown,
+  ) {
+    super("selection side first input unconfirmed after child commit", { cause });
+    this.name = "V4SelectionSideInputError";
   }
 }
 

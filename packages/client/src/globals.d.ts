@@ -77,6 +77,11 @@ declare global {
       requestSourceSettingsAttachment?(sourceServerId: string): Promise<{ attachmentId: string }>;
       /** 取消当前窗口尚未建立完成的远程连接 */
       cancelPendingRemoteConnection?(requestId?: string): Promise<void>;
+      /** Desktop trusted project navigation admission；旧 preload 缺失时保持 undefined。 */
+      prepareProjectWorkspace?(
+        request: import("@zcode/shared").ProjectWorkspaceNavigationRequest,
+        requestId?: string,
+      ): Promise<import("@zcode/shared").HostPreparedProjectWorkspace>;
       /**
        * 绑定远程 logical session 的 canonical workspace context。
        * 失败时不 reject，而是返回 `{ success: false, reasonCode }`：preload 抛出的 Error 跨

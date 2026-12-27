@@ -5,28 +5,21 @@
 // task-realtime.ts 保留旧协议兼容接口；本文件集中定义对应的运行时 schema。
 
 import { z } from "zod";
-import type { ZCodeTaskMigrationSource, ZCodeTaskMode } from "./zcode-task-types-core.js";
+import type { ZCodeTaskMigrationSource } from "./zcode-task-types-core.js";
+import { zcodeTaskModeSchema } from "./zcode-task-mode-schema.js";
 import { legacyZCodeProviderSchema } from "./zcode-agent-policy.js";
 import { zcodePermissionResponseSchema } from "./zcode-protocol-legacy-types.js";
-// merge 冲突解决：两侧分别在相邻行新增独立 import（本分支 hook trust review
-// 决策 schema、staging telemetry error attribution schema），二者无语义交集，均保留。
+import { opaqueProtocolIdSchema as routeId } from "./zcode-protocol-v4/core.js";
 import { workspaceHookReviewDecisionSchema } from "./zcode-protocol-v4/workspace-hook-review.js";
 import { errorAttributionSchema } from "./zcode-protocol-v4/snapshot.js";
 
 const nonEmptyString = z.string().trim().min(1);
-const zcodeTaskModeRealtimeValues = [
-  "default",
-  "yolo",
-  "guarded",
-  "plan",
-  "edit",
-  "acceptEdits",
-  "auto",
-  "dontAsk",
-  "bypassPermissions",
-  "autoEdit",
-  "build",
-] as const satisfies readonly ZCodeTaskMode[];
+// 修复原因（2026-12-27）：若先 trim 再比对，错误 run/trace 也能命中旧租约。只规范化身份和标签。
+const workspaceRoute = {
+  workspacePath: routeId,
+  workspaceIdentity: nonEmptyString.refine((value) => !value.includes("\0")).optional(),
+  workspaceKey: routeId,
+};
 const zcodeTaskMigrationSourceRealtimeValues = [
   "claudeCode",
 ] as const satisfies readonly ZCodeTaskMigrationSource[];
@@ -49,31 +42,31 @@ const zcodeTaskChangeSummaryRealtimeSchema = z
   })
   .strict();
 const taskMetaRealtimeSchema = z.object({
-  taskId: nonEmptyString,
-  traceId: nonEmptyString,
+  taskId: routeId,
+  traceId: routeId,
   title: z.string(),
   titleOverridden: z.boolean().optional(),
-  workspacePath: nonEmptyString,
-  workspaceIdentity: nonEmptyString.optional(),
+  workspacePath: workspaceRoute.workspacePath,
+  workspaceIdentity: workspaceRoute.workspaceIdentity,
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
   // realtime deliver 的运行时 schema 之前把 mode 放宽成 string，
   // schema 推导类型因此无法回到 ZCodeTaskMeta，host typecheck 也就无法覆盖这条链路。
-  mode: z.enum(zcodeTaskModeRealtimeValues),
+  mode: zcodeTaskModeSchema,
   model: z.string().optional(),
   runtimeEpoch: z.number().int().nonnegative().optional(),
   // relay payload 可能由旧版本桌面投影；历史 provider 值在此归一为 glm。
   provider: legacyZCodeProviderSchema.optional(),
   migrationSource: z.enum(zcodeTaskMigrationSourceRealtimeValues).optional(),
-  forkedFromTaskId: nonEmptyString.optional(),
+  forkedFromTaskId: routeId.optional(),
   unreadAt: z.number().int().nonnegative().optional(),
   status: z.enum(["running", "completed", "error"]).optional(),
   lastError: z
     .object({
       code: z.string().optional(),
       message: z.string().min(1),
-      traceId: nonEmptyString.optional(),
-      taskId: nonEmptyString.optional(),
+      traceId: routeId.optional(),
+      taskId: routeId.optional(),
       // 旧 realtime schema 会静默剥离 lastError.attribution，导致手机 replayable
       // task meta 与桌面 snapshot 的归因不一致；这里沿用共享 schema 保持 wire 约束一致。
       attribution: errorAttributionSchema.optional(),
@@ -109,17 +102,15 @@ export const taskRealtimeDeliveryPurposeSchema = z.enum(["observer", "relay_owne
 export const taskRealtimeHostDeliveryKindSchema = z.enum(["desktop_window", "relay_bridge"]);
 const taskRealtimeEnvelopeSchema = z
   .object({
-    eventId: nonEmptyString,
-    workspacePath: nonEmptyString,
-    workspaceIdentity: nonEmptyString.optional(),
-    workspaceKey: nonEmptyString,
-    traceId: nonEmptyString,
+    eventId: routeId,
+    ...workspaceRoute,
+    traceId: routeId,
     createdAt: z.number().int().nonnegative(),
   })
   .strict();
 const taskStreamWatermarkSchema = z
   .object({
-    runId: nonEmptyString,
+    runId: routeId,
     opSeq: z.number().int().nonnegative(),
   })
   .strict();
@@ -129,10 +120,10 @@ const taskRealtimeInvalidationBaseEventSchema = taskRealtimeEnvelopeSchema
     streamWatermark: taskStreamWatermarkSchema.optional(),
   })
   .strict();
-const addWorkspaceKeyIssue = (
-  ctx: z.RefinementCtx,
+function checkWorkspaceKey(
   event: { workspacePath: string; workspaceIdentity?: string; workspaceKey: string },
-) => {
+  ctx: z.RefinementCtx,
+) {
   const expectedWorkspaceKey = resolveWorkspaceKey(event);
   if (event.workspaceKey !== expectedWorkspaceKey) {
     ctx.addIssue({
@@ -141,93 +132,53 @@ const addWorkspaceKeyIssue = (
       message: "workspaceKey must match workspaceIdentity fallback rule",
     });
   }
-};
-const addRunIdTraceIdIssue = (ctx: z.RefinementCtx, target: { runId: string; traceId: string }) => {
-  if (target.runId !== target.traceId) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ["runId"],
-      message: "runId must match traceId",
-    });
-  }
-};
+}
+// 修复原因（2026-12-27）：失效事件没有顶层 runId。按变体在发布前验键，投递扩展沿用同一校验。
 export const taskSnapshotInvalidatedEventSchema = taskRealtimeInvalidationBaseEventSchema
   .extend({
     type: z.literal("task_snapshot_invalidated"),
-    taskId: nonEmptyString,
+    taskId: routeId,
   })
-  .strict();
+  .superRefine(checkWorkspaceKey);
 export const workspaceTaskListInvalidatedEventSchema = taskRealtimeInvalidationBaseEventSchema
   .extend({
     type: z.literal("workspace_task_list_invalidated"),
-    taskId: nonEmptyString.optional(),
+    taskId: routeId.optional(),
     taskMeta: taskMetaRealtimeSchema.optional(),
   })
-  .strict();
+  .superRefine(checkWorkspaceKey);
+// 旧镜像只传输这一组属性；audio 没有大小字段，普通文件必须带大小。
+const attachmentFields = {
+  filename: z.string(),
+  mimeType: z.string(),
+  dataBase64: z.string().optional(),
+  localPath: z.string().optional(),
+};
+const attachmentSize = z.number().int().nonnegative();
+const mediaFields = { ...attachmentFields, sizeBytes: attachmentSize.optional() };
 const zcodePromptAttachmentSchema = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("image"),
-      filename: z.string(),
-      mimeType: z.string(),
-      sizeBytes: z.number().int().nonnegative().optional(),
-      dataBase64: z.string().optional(),
-      localPath: z.string().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("audio"),
-      filename: z.string(),
-      mimeType: z.string(),
-      dataBase64: z.string().optional(),
-      localPath: z.string().optional(),
-    })
-    .strict(),
-  // 附件类型新增 video 后，replayable schema 未同步，手机远控会拒绝合法附件。
-  z
-    .object({
-      kind: z.literal("video"),
-      filename: z.string(),
-      mimeType: z.string(),
-      sizeBytes: z.number().int().nonnegative().optional(),
-      dataBase64: z.string().optional(),
-      localPath: z.string().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("pdf"),
-      filename: z.string(),
-      mimeType: z.string(),
-      sizeBytes: z.number().int().nonnegative().optional(),
-      dataBase64: z.string().optional(),
-      localPath: z.string().optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("file"),
-      filename: z.string(),
-      mimeType: z.string(),
-      sizeBytes: z.number().int().nonnegative(),
-      dataBase64: z.string().optional(),
-      textContent: z.string().optional(),
-      localPath: z.string().optional(),
-    })
-    .strict(),
+  z.strictObject({ kind: z.literal("image"), ...mediaFields }),
+  z.strictObject({ kind: z.literal("audio"), ...attachmentFields }),
+  z.strictObject({ kind: z.literal("video"), ...mediaFields }),
+  z.strictObject({ kind: z.literal("pdf"), ...mediaFields }),
+  z.strictObject({
+    kind: z.literal("file"),
+    ...attachmentFields,
+    sizeBytes: attachmentSize,
+    textContent: z.string().optional(),
+  }),
 ]);
 const taskStreamMirrorableEventSchema = z
   .object({
     type: nonEmptyString,
-    taskId: nonEmptyString,
-    traceId: nonEmptyString,
+    taskId: routeId,
+    traceId: routeId,
   })
   .passthrough();
 const taskStreamMirrorUserMessagePublishOpSchema = z
   .object({
     kind: z.literal("user_message"),
-    messageId: nonEmptyString,
+    messageId: routeId,
     content: z.string(),
     attachments: z.array(zcodePromptAttachmentSchema).optional(),
     timestamp: z.number().finite(),
@@ -257,28 +208,31 @@ export const taskStreamMirrorOpSchema = z.discriminatedUnion("kind", [
 ]);
 const taskStreamMirrorTargetRawSchema = z
   .object({
-    workspacePath: nonEmptyString,
-    workspaceIdentity: nonEmptyString.optional(),
-    workspaceKey: nonEmptyString,
-    taskId: nonEmptyString,
-    runId: nonEmptyString,
-    traceId: nonEmptyString,
-    ownerClientId: nonEmptyString.optional(),
+    ...workspaceRoute,
+    taskId: routeId,
+    runId: routeId,
+    traceId: routeId,
+    ownerClientId: routeId.optional(),
     ownerDeviceLabel: nonEmptyString.optional(),
   })
   .strict();
-export const taskStreamMirrorTargetSchema = taskStreamMirrorTargetRawSchema.superRefine(
-  (target, ctx) => {
-    addWorkspaceKeyIssue(ctx, target);
-    addRunIdTraceIdIssue(ctx, target);
-  },
-);
-const taskStreamMirrorBatchEventRawSchema = taskRealtimeEnvelopeSchema
+function checkRealtimeRoute(target: z.infer<typeof taskStreamMirrorTargetRawSchema>, ctx: z.RefinementCtx) {
+  checkWorkspaceKey(target, ctx);
+  if (target.runId !== target.traceId) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["runId"],
+      message: "runId must match traceId",
+    });
+  }
+}
+export const taskStreamMirrorTargetSchema = taskStreamMirrorTargetRawSchema.superRefine(checkRealtimeRoute);
+const taskStreamMirrorBatchEventSchema = taskRealtimeEnvelopeSchema
   .extend({
     type: z.literal("task_stream_mirror_batch"),
-    taskId: nonEmptyString,
-    runId: nonEmptyString,
-    ownerClientId: nonEmptyString.optional(),
+    taskId: routeId,
+    runId: routeId,
+    ownerClientId: routeId.optional(),
     ownerDeviceLabel: nonEmptyString.optional(),
     batchSeq: z.number().int().positive(),
     fromSeq: z.number().int().positive(),
@@ -286,42 +240,34 @@ const taskStreamMirrorBatchEventRawSchema = taskRealtimeEnvelopeSchema
     ops: z.array(taskStreamMirrorOpSchema),
     terminal: z.boolean(),
   })
-  .strict();
+  .superRefine(checkRealtimeRoute);
 export const taskRunLeaseTargetSchema = taskStreamMirrorTargetSchema;
-export const taskRunLeaseAcquireRequestSchema = taskStreamMirrorTargetRawSchema
-  .extend({
-    leaseRequestId: nonEmptyString,
-  })
-  .strict()
-  .superRefine((request, ctx) => {
-    addWorkspaceKeyIssue(ctx, request);
-    addRunIdTraceIdIssue(ctx, request);
-  });
+export const taskRunLeaseAcquireRequestSchema = taskRunLeaseTargetSchema.safeExtend({
+  leaseRequestId: routeId,
+});
 export const taskRunLeaseResultSchema = z.discriminatedUnion("acquired", [
   z
     .object({
-      leaseRequestId: nonEmptyString,
+      leaseRequestId: routeId,
       acquired: z.literal(true),
-      ownerHostId: nonEmptyString,
+      ownerHostId: routeId,
     })
     .strict(),
   z
     .object({
-      leaseRequestId: nonEmptyString,
+      leaseRequestId: routeId,
       acquired: z.literal(false),
-      ownerHostId: nonEmptyString,
+      ownerHostId: routeId,
       reason: z.literal("owned_by_other_host"),
     })
     .strict(),
 ]);
 const taskOwnerCommandBaseSchema = z
   .object({
-    commandRequestId: nonEmptyString,
-    workspacePath: nonEmptyString,
-    workspaceIdentity: nonEmptyString.optional(),
-    workspaceKey: nonEmptyString,
-    taskId: nonEmptyString,
-    runId: nonEmptyString,
+    commandRequestId: routeId,
+    ...workspaceRoute,
+    taskId: routeId,
+    runId: routeId,
   })
   .strict();
 const taskStopGenerationOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
@@ -332,15 +278,15 @@ const taskStopGenerationOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
 const taskRespondPermissionOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
   .extend({
     type: z.literal("respond_permission"),
-    permissionRequestId: nonEmptyString,
-    optionId: nonEmptyString,
+    permissionRequestId: routeId,
+    optionId: routeId,
     response: zcodePermissionResponseSchema,
   })
   .strict();
 const taskRespondElicitationOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
   .extend({
     type: z.literal("respond_elicitation"),
-    elicitationRequestId: nonEmptyString,
+    elicitationRequestId: routeId,
     action: z.enum(["accept", "decline", "cancel"]),
     content: z.record(z.string(), z.unknown()).optional(),
   })
@@ -348,12 +294,12 @@ const taskRespondElicitationOwnerCommandRequestSchema = taskOwnerCommandBaseSche
 const taskRespondWorkspaceHookReviewOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
   .extend({
     type: z.literal("respond_workspace_hook_review"),
-    remoteSessionId: nonEmptyString.optional(),
-    sessionId: nonEmptyString,
+    remoteSessionId: routeId.optional(),
+    sessionId: routeId,
     bundleDigest: z.string().regex(/^[a-f0-9]{64}$/u),
-    reviewFlowId: nonEmptyString,
+    reviewFlowId: routeId,
     generation: z.number().int().positive(),
-    interactionId: nonEmptyString,
+    interactionId: routeId,
     decision: workspaceHookReviewDecisionSchema,
   })
   .strict()
@@ -368,16 +314,14 @@ const taskRespondWorkspaceHookReviewOwnerCommandRequestSchema = taskOwnerCommand
   });
 const zcodeTaskRuntimeCommandBaseSchema = z
   .object({
-    commandId: nonEmptyString,
-    taskId: nonEmptyString,
-    traceId: nonEmptyString,
-    workspacePath: nonEmptyString,
-    workspaceIdentity: nonEmptyString.optional(),
-    workspaceKey: nonEmptyString,
+    commandId: routeId,
+    taskId: routeId,
+    traceId: routeId,
+    ...workspaceRoute,
     status: z.enum(["accepted", "running", "failed"]),
     createdAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
-    clientId: nonEmptyString.optional(),
+    clientId: routeId.optional(),
     clientLabel: nonEmptyString.optional(),
     error: z.string().optional(),
   })
@@ -388,9 +332,10 @@ const zcodeTaskRuntimeCommandSchema = z.discriminatedUnion("type", [
       type: z.literal("send_prompt"),
       content: z.string(),
       attachments: z.array(zcodePromptAttachmentSchema).optional(),
-      automationId: nonEmptyString.optional(),
+      automationId: routeId.optional(),
     })
-    .strict(),
+    // 修复原因（2026-12-27）：入队和回执均携带独立的命令路由，只验外层会漏掉错误的内层键。
+    .superRefine(checkWorkspaceKey),
 ]);
 const taskEnqueueCommandOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
   .extend({
@@ -401,14 +346,14 @@ const taskEnqueueCommandOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
 const taskPromoteCommandOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
   .extend({
     type: z.literal("promote_task_command"),
-    commandId: nonEmptyString,
+    commandId: routeId,
     clientMode: z.literal("web-remote-replayable"),
   })
   .strict();
 const taskCancelCommandOwnerCommandRequestSchema = taskOwnerCommandBaseSchema
   .extend({
     type: z.literal("cancel_task_command"),
-    commandId: nonEmptyString,
+    commandId: routeId,
     clientMode: z.literal("web-remote-replayable"),
   })
   .strict();
@@ -422,50 +367,21 @@ export const taskOwnerCommandRequestSchema = z
     taskPromoteCommandOwnerCommandRequestSchema,
     taskCancelCommandOwnerCommandRequestSchema,
   ])
-  .superRefine((command, ctx) => {
-    addWorkspaceKeyIssue(ctx, command);
-  });
+  .superRefine(checkWorkspaceKey);
+// 修复原因（2026-12-27）：Zod 4 的普通 extend 不能保留已细化的 Hook 约束，
+// 请求和投递共用同一组严格对象，增加来源 Host 时仍校验远端身份。
+const ownerDeliveryFields = { requesterHostId: routeId };
 export const taskOwnerCommandDeliverySchema = z
   .discriminatedUnion("type", [
-    taskStopGenerationOwnerCommandRequestSchema
-      .extend({
-        requesterHostId: nonEmptyString,
-      })
-      .strict(),
-    taskRespondPermissionOwnerCommandRequestSchema
-      .extend({
-        requesterHostId: nonEmptyString,
-      })
-      .strict(),
-    taskRespondElicitationOwnerCommandRequestSchema
-      .extend({
-        requesterHostId: nonEmptyString,
-      })
-      .strict(),
-    taskRespondWorkspaceHookReviewOwnerCommandRequestSchema
-      .extend({
-        requesterHostId: nonEmptyString,
-      })
-      .strict(),
-    taskEnqueueCommandOwnerCommandRequestSchema
-      .extend({
-        requesterHostId: nonEmptyString,
-      })
-      .strict(),
-    taskPromoteCommandOwnerCommandRequestSchema
-      .extend({
-        requesterHostId: nonEmptyString,
-      })
-      .strict(),
-    taskCancelCommandOwnerCommandRequestSchema
-      .extend({
-        requesterHostId: nonEmptyString,
-      })
-      .strict(),
+    taskStopGenerationOwnerCommandRequestSchema.safeExtend(ownerDeliveryFields),
+    taskRespondPermissionOwnerCommandRequestSchema.safeExtend(ownerDeliveryFields),
+    taskRespondElicitationOwnerCommandRequestSchema.safeExtend(ownerDeliveryFields),
+    taskRespondWorkspaceHookReviewOwnerCommandRequestSchema.safeExtend(ownerDeliveryFields),
+    taskEnqueueCommandOwnerCommandRequestSchema.safeExtend(ownerDeliveryFields),
+    taskPromoteCommandOwnerCommandRequestSchema.safeExtend(ownerDeliveryFields),
+    taskCancelCommandOwnerCommandRequestSchema.safeExtend(ownerDeliveryFields),
   ])
-  .superRefine((command, ctx) => {
-    addWorkspaceKeyIssue(ctx, command);
-  });
+  .superRefine(checkWorkspaceKey);
 export const taskOwnerCommandErrorCodeSchema = z.enum([
   "NO_ACTIVE_TASK_OWNER",
   "STALE_TASK_OWNER_COMMAND",
@@ -474,56 +390,31 @@ export const taskOwnerCommandErrorCodeSchema = z.enum([
 export const taskOwnerCommandResultSchema = z.discriminatedUnion("success", [
   z
     .object({
-      commandRequestId: nonEmptyString,
+      commandRequestId: routeId,
       success: z.literal(true),
       taskCommand: zcodeTaskRuntimeCommandSchema.optional(),
     })
     .strict(),
   z
     .object({
-      commandRequestId: nonEmptyString,
+      commandRequestId: routeId,
       success: z.literal(false),
       error: z.string(),
       code: taskOwnerCommandErrorCodeSchema.optional(),
     })
     .strict(),
 ]);
-export const taskRealtimeEventSchema = z
-  .discriminatedUnion("type", [
-    taskSnapshotInvalidatedEventSchema,
-    workspaceTaskListInvalidatedEventSchema,
-    taskStreamMirrorBatchEventRawSchema,
-  ])
-  .superRefine((event, ctx) => {
-    addWorkspaceKeyIssue(ctx, event);
-    if (event.type === "task_stream_mirror_batch") {
-      addRunIdTraceIdIssue(ctx, event);
-    }
-  });
-export const taskRealtimeDeliveredEventSchema = z
-  .discriminatedUnion("type", [
-    taskSnapshotInvalidatedEventSchema
-      .extend({
-        originHostId: nonEmptyString,
-        deliveryPurpose: taskRealtimeDeliveryPurposeSchema.optional(),
-      })
-      .strict(),
-    workspaceTaskListInvalidatedEventSchema
-      .extend({
-        originHostId: nonEmptyString,
-        deliveryPurpose: taskRealtimeDeliveryPurposeSchema.optional(),
-      })
-      .strict(),
-    taskStreamMirrorBatchEventRawSchema
-      .extend({
-        originHostId: nonEmptyString,
-        deliveryPurpose: taskRealtimeDeliveryPurposeSchema.optional(),
-      })
-      .strict(),
-  ])
-  .superRefine((event, ctx) => {
-    addWorkspaceKeyIssue(ctx, event);
-    if (event.type === "task_stream_mirror_batch") {
-      addRunIdTraceIdIssue(ctx, event);
-    }
-  });
+export const taskRealtimeEventSchema = z.discriminatedUnion("type", [
+  taskSnapshotInvalidatedEventSchema,
+  workspaceTaskListInvalidatedEventSchema,
+  taskStreamMirrorBatchEventSchema,
+]);
+const eventDeliveryFields = {
+  originHostId: routeId,
+  deliveryPurpose: taskRealtimeDeliveryPurposeSchema.optional(),
+};
+export const taskRealtimeDeliveredEventSchema = z.discriminatedUnion("type", [
+  taskSnapshotInvalidatedEventSchema.safeExtend(eventDeliveryFields),
+  workspaceTaskListInvalidatedEventSchema.safeExtend(eventDeliveryFields),
+  taskStreamMirrorBatchEventSchema.safeExtend(eventDeliveryFields),
+]);

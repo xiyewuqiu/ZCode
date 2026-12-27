@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { CompactTrigger, createRootTraceContext, createSessionId } from "@zcode/contracts";
+import { CompactPhase, CompactReason, CompactTrigger, createRootTraceContext, createSessionId } from "@zcode/contracts";
+import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
+import { createTestAgentRuntime } from "./test-agent-runtime.js";
+import { createTestSessionEventStore } from "./test-event-store.js";
+import { createTestRuntimeModel } from "./test-runtime-model.js";
 import { COMPACT_PROMPT_TOO_LONG_RETRY_MARKER, getMessagesToSummarize } from "../src/compact/index.js";
 import {
   getRuntimeEntriesToSummarize,
@@ -8,6 +12,7 @@ import {
   safeCutoff,
   selectCompactEntries,
   selectCompactEntriesAfterPromptTooLong,
+  selectCompactEntriesForInitialPromptTooLong,
   truncateCompactSummaryRequestEntriesAfterPromptTooLong,
   type CompactCutoffMessage,
 } from "../src/runtime/helpers/compact-selection.js";
@@ -23,6 +28,33 @@ const assistant = (...toolCallIds: string[]): CompactCutoffMessage => ({
 const toolResult = (toolCallId: string): CompactCutoffMessage => ({ role: "tool", toolCallId });
 
 describe("safeCutoff", () => {
+  it("skips malformed history before auto and reactive budget projections", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const runtime = createTestAgentRuntime(sessionId, {}, { eventStore: createTestSessionEventStore() });
+    onTestFinished(() => runtime.close());
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const entries: RuntimeMessageEntry[] = [
+      { message: { role: "user", content: "begin" } },
+      { message: { role: "assistant", content: "answer" } },
+      { message: { role: "assistant", content: "", toolCalls: [null] as never } },
+    ];
+    const trace = createRootTraceContext({ sessionId });
+    const context = {
+      model: createTestRuntimeModel({ generateText: async () => { throw new Error("unexpected summary"); } }),
+      modelStepIndex: 1,
+      turnRequestState: { entries, outputTokenContinuationCount: 0 },
+      getContinuationTools: () => { throw new Error("should not calculate exposure"); },
+    };
+    expect(await owner.autoCompactIfNeeded(trace, [], undefined, {
+      ...context, phase: CompactPhase.PreRequest, compactReason: CompactReason.ContextLimit,
+      rapidRefill: { shouldBlock: false, toolTurnsSinceCompact: 0, consecutiveRapidRefills: 0 },
+    })).toBe("skipped");
+    expect(await owner.reactiveCompactAfterContextExceeded(new Error("overflow"), trace, [], undefined, {
+      ...context, rapidRefillCount: 0,
+    })).toBe("skipped");
+    expect(context.turnRequestState.entries).toBe(entries);
+  });
+
   it("returns 0 for empty history", () => {
     expect(safeCutoff([], 10)).toBe(UNSAFE_COMPACT_CUTOFF);
     expect(safeCutoff([], Number.POSITIVE_INFINITY)).toBe(UNSAFE_COMPACT_CUTOFF);
@@ -120,6 +152,22 @@ describe("safeCutoff", () => {
     ]) {
       expect(safeCutoff([user(), ...tail], 1)).toBe(UNSAFE_COMPACT_CUTOFF);
     }
+  });
+
+  it("rejects unknown roles and matching but unsupported wrappers even inside a retained tail", () => {
+    const modelCallWrapper = "unknown-wrapper";
+    const start = { role: "assistant", toolCalls: [{ id: "a", name: "Read", modelCallWrapper }] };
+    const end = { ...toolResult("a"), toolName: "Read", modelCallWrapper };
+    expect(safeCutoff([user(), { role: "unexpected" }], 1)).toBe(UNSAFE_COMPACT_CUTOFF);
+    expect(safeCutoff([user(), start, end], 1)).toBe(UNSAFE_COMPACT_CUTOFF);
+  });
+
+  it("allows closed IDs across distinct responses but not across fragments of one response", () => {
+    const first = { ...assistant("a"), compactGroupKey: "response" };
+    const entries = [user(), first, toolResult("a"), user()];
+    expect(safeCutoff([...entries, first, toolResult("a")], 1)).toBe(UNSAFE_COMPACT_CUTOFF);
+    const next = { ...first, compactGroupKey: "next" };
+    expect(safeCutoff([...entries, next, toolResult("a")], Infinity)).toBe(6);
   });
 
   it("only exposes complete keyed responses, including a pending final fragment", () => {
@@ -335,6 +383,77 @@ describe("selectCompactEntries tool-pair safety", () => {
       traceContext: createRootTraceContext({ sessionId: createSessionId("retry-open") }),
       entriesForSummary: [...first, ...batch.slice(0, -1)],
     })).toBeNull();
+  });
+
+  it("validates the entire batch before estimating any overflow candidate", () => {
+    let estimates = 0;
+    const first: RuntimeMessageEntry = {
+      message: {
+        role: "assistant", content: "old",
+        toolCalls: [{ id: "old", name: "Read", input: { toJSON() { estimates++; return {}; } } }],
+      },
+    };
+    const head = [first, toolEntry("old"), assistantEntry("second")];
+    const batch = [assistantEntry("large".repeat(100), ["a", "b"]), toolEntry("b")];
+    const tail = [assistantEntry("end"), toolEntry("a")];
+    const trigger = CompactTrigger.Partial;
+    const promptTooLongCause = "120 tokens > 100";
+    const options = { trigger, promptTooLongCause, entries: [...head, ...batch, ...tail] };
+    // 末组和跨组并行调用足以覆盖缺口。估算不应遍历更早的巨大入参，提交仍须保留它们。
+    expect(selectCompactEntriesForInitialPromptTooLong(options)?.entriesForSummary).toEqual(head);
+    expect(selectCompactEntriesAfterPromptTooLong({ ...options, currentGroupsPreserved: 1 })?.preservedEntries)
+      .toEqual([...batch, ...tail]);
+    expect(estimates).toBe(0);
+
+    const malformed: RuntimeMessageEntry = {
+      message: { role: "assistant", content: "", toolCalls: {} as never },
+    };
+    for (const broken of [malformed, toolEntry("orphan")]) {
+      const entries = [...head, ...batch, broken, ...tail];
+      const overflow = { ...options, entries, promptTooLongCause: "99999 tokens > 100" };
+      expect(selectCompactEntriesForInitialPromptTooLong(overflow)).toBeNull();
+      expect(selectCompactEntriesAfterPromptTooLong({ ...overflow, currentGroupsPreserved: 1 })).toBeNull();
+      expect(truncateCompactSummaryRequestEntriesAfterPromptTooLong({
+        attempt: 0, cause: overflow.promptTooLongCause, entriesForSummary: entries,
+        traceContext: createRootTraceContext({ sessionId: createSessionId("invalid-parallel-retry") }),
+      })).toBeNull();
+    }
+    expect(estimates).toBe(0);
+  });
+
+  it("never estimates the mandatory remainder or an already-preserved group on overflow", () => {
+    let serialized = 0;
+    const watched = (id: string): RuntimeMessageEntry[] => [
+      { message: { role: "assistant", content: "", toolCalls: [
+        { id, name: "Read", input: { toJSON() { serialized++; return {}; } } },
+      ] } },
+      toolEntry(id),
+    ];
+    const head = [...watched("first"), assistantEntry("second")];
+    const tail = watched("last");
+    const entries = [...head, assistantEntry("can move"), ...tail];
+    const promptTooLongCause = "999999 tokens > 100";
+    const retry = selectCompactEntriesAfterPromptTooLong({
+      entries, currentGroupsPreserved: 1, promptTooLongCause, trigger: CompactTrigger.Auto,
+    });
+    expect(retry?.entriesForSummary).toEqual(head);
+    expect(serialized).toBe(0);
+    expect(truncateCompactSummaryRequestEntriesAfterPromptTooLong({
+      attempt: 0, cause: promptTooLongCause, entriesForSummary: [assistantEntry("drop"), ...tail],
+      traceContext: createRootTraceContext({ sessionId: createSessionId("required-tail") }),
+    })?.slice(1)).toEqual(tail);
+    expect(serialized).toBe(0);
+  });
+
+  it("rejects missing runtime names and invalid wrappers before rendering a request", () => {
+    for (const call of [{ id: "a", input: {} }, { id: "a", name: "Read", modelCallWrapper: null, input: {} }]) {
+      const entries: RuntimeMessageEntry[] = [
+        assistantEntry("first"), assistantEntry("second"),
+        { message: { role: "assistant", content: "", toolCalls: [call as never] } },
+        { message: { role: "tool", content: "result", toolCallId: "a", modelCallWrapper: call.modelCallWrapper as never } },
+      ];
+      expect(selectCompactEntries({ entries, trigger: CompactTrigger.Auto }).entriesForSummary).toEqual([]);
+    }
   });
 
   it("skips an incomplete manual summary rather than committing an unpaired call", () => {

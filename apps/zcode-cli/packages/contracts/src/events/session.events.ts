@@ -15,6 +15,7 @@ import type { HttpClientEgressInfo } from "../interfaces/http-client.port.js";
 import type { PermissionOptionsPolicy, PermissionUpdate } from "../interfaces/permission.port.js";
 import type {
   MessageVisibility,
+  SessionInputDelivery,
   SessionTitleSource,
   SyntheticUserMessageSource,
 } from "../interfaces/session-store.port.js";
@@ -206,7 +207,82 @@ export interface SessionCreatedPayload {
   contextWindow: number;
 }
 
+/** 仅供 CLI 内部恢复事件使用。候选步骤是历史证据，不代表已重试或已获准执行。 */
+export interface RecoveryCheckpointProjection {
+  checkpoint:
+    | { status: "notRead" | "missing" | "invalid" | "stale" }
+    | {
+        status: "verified";
+        version: 1;
+        journalSeq: number;
+        turnId: string;
+        userMessageId: string;
+        assistantMessageId?: string;
+      };
+  state: {
+    branchGeneration: number;
+    executionConfig: "persisted" | "override" | "fallback" | "invalid";
+    todos: "loaded" | "unavailable";
+    target: "loaded" | "unavailable";
+  };
+  execution: {
+    status: "notEvaluated" | "unverified" | "interrupted" | "completed" | "failed" | "cancelled";
+    requiresExplicitConfirmation: boolean;
+  };
+  retryableSteps: Array<{
+    turnId: string;
+    messageId: string;
+    partId: string;
+    toolCallId: string;
+    inputId: string;
+    admittedSequence: number;
+  }>;
+}
+
+interface RecoveryCall {
+  messageId: MessageId;
+  partId: PartId;
+  toolCallId: string;
+  turnId?: TurnId;
+}
+
+interface SessionRecovery extends RecoveryCheckpointProjection {
+  mode: "coldRecovery" | "historyOnly";
+  executionResumed: false;
+  requiresConfirmation: boolean;
+  history: { messageCount: number; appliedMessageCount: number };
+  incompleteSteps: Array<{
+    messageId: MessageId;
+    turnId?: TurnId;
+    status: "partial" | "interrupted" | "failed";
+    completedToolCount: number;
+    failedToolCount: number;
+    interruptedToolCount: number;
+  }>;
+  safeToContinue: RecoveryCall[];
+  acceptedIntents: Array<{
+    inputId: string;
+    sourceCommandId?: string;
+    queueItemId?: string;
+    clientId?: string;
+    kind?: string;
+    delivery: SessionInputDelivery;
+    admittedSequence: number;
+    requiresConfirmation: true;
+  }>;
+  unknownEffects: Array<
+    | (RecoveryCall & { requiresConfirmation: true })
+    | { turnId: string; toolCallId: string; requiresConfirmation: true }
+  >;
+  pendingApprovals: Array<{ requestId?: string; toolCallId: string; requiresConfirmation: true }>;
+  unconfirmedQueue: Array<{ inputId: string; targetTurnId: TurnId; requiresConfirmation: true }>;
+  retiredSteerInputCount: number;
+  reconciledInputCount: number;
+}
+
 export interface SessionResumedPayload {
+  // 修复原因（2026-12-27）：内部事件已记录恢复事实，旧事件可缺省；不能据此扩展旧协议投影。
+  recovery?: SessionRecovery;
   directory: string;
   interruptedToolCount: number;
   messageCount: number;
@@ -214,6 +290,7 @@ export interface SessionResumedPayload {
   recoveredCompactTimelineCount?: number;
   recoveredSteerInputCount?: number;
   resumedTodoCount?: number;
+  resumedTarget?: SessionGoal["status"];
 }
 
 export interface SessionForkedPayload {

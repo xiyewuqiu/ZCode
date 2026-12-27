@@ -18,11 +18,7 @@ import type {
   McpUiResolveAppToolCallParams,
 } from "./appToolsContract.js";
 
-/**
- * App-Provided Tools 登记表：会话内页面实例的工具、暴露给模型的集合与待执行调用的唯一 owner。
- * 只在内存；会话关闭清空，不持久化。模型调用经"实例信箱"（`publishCall` → live-only 投影增量）投递给
- * 唯一实例，渲染端认领（claim）后页面 tools/call，结果经 resolve 回传。
- */
+/** 登记表与会话运行时之间的端口：替换工具集合，并向目标页面发送实时调用。 */
 export interface McpUiAppToolsHost {
   /** 把暴露集合同步到会话 runtime（整体替换）；会话不在时返回 null。 */
   applyTools(
@@ -71,11 +67,12 @@ interface SessionState {
   pending: Map<string, PendingCall>;
 }
 
-/** 实例键 = 沙箱作用域 + 代际；同作用域的新代际替换旧代际。 */
+/** 会话内的实例键，scopeId 必须是凭证 token。 */
 export const buildMcpUiAppToolInstanceKey = (instance: McpUiAppToolInstance) =>
   `${instance.scopeId}|${instance.generation}`;
 const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
 
+/** 按会话管理页面工具和在途调用；登记仅驻留内存，页面认领后才能提交结果。 */
 export class McpUiAppToolRegistry {
   private readonly sessions = new Map<string, SessionState>();
   private readonly now: () => number;
@@ -97,7 +94,7 @@ export class McpUiAppToolRegistry {
   register(params: McpUiRegisterAppToolsParams): McpUiRegisterAppToolsResult {
     const session = this.sessionOf(params.sessionId);
     const key = buildMcpUiAppToolInstanceKey(params);
-    // 同一沙箱作用域的新代际（页面重载 / 重挂载）替换旧代际。
+    // 同一 scopeId 的不同代际不能共存，移除旧登记时一并结束其待处理调用。
     for (const [existingKey, record] of Array.from(session.instances)) {
       if (existingKey !== key && record.instance.scopeId === params.scopeId) {
         this.dropInstance(params.sessionId, session, existingKey, "App page was reloaded");
@@ -141,7 +138,7 @@ export class McpUiAppToolRegistry {
     const pending = session?.pending.get(params.callId);
     const key = buildMcpUiAppToolInstanceKey(params);
     if (!session || !pending || pending.instanceKey !== key) return false;
-    // callId 幂等：同一实例重放认领仍回 true，不重置执行计时；渲染端按 callId 去重，不会执行两次。
+    // 同一实例重复认领仍成功，但不延长执行期限。页面端须按 callId 去重。
     if (pending.claimed) return true;
     pending.cancelTimer();
     pending.claimed = true;
@@ -288,7 +285,7 @@ export class McpUiAppToolRegistry {
     });
   }
 
-  /** 计算暴露集合（同 server 只暴露最近登记的实例）并同步到 runtime；返回暴露的定义。 */
+  /** 每个服务器选择首次登记序号最大的在册实例，返回运行时实际接纳的定义。 */
   private sync(sessionId: string, session: SessionState): McpAppProvidedToolDefinition[] {
     const latestByServer = new Map<string, InstanceRecord>();
     for (const record of session.instances.values()) {

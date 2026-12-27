@@ -1,12 +1,12 @@
 import { spawn, execFile } from "node:child_process";
-import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import type { DockerConnectOptions, PublicZCodeErrorCode } from "@zcode/shared";
-import type {
-  IRemoteBackend,
-  RemoteEnvironment,
-  RemoteUploadOptions,
-  StdioStream,
+import {
+  pipeRemoteUpload,
+  type IRemoteBackend,
+  type RemoteEnvironment,
+  type RemoteUploadOptions,
+  type StdioStream,
 } from "@zcode/server/remote/backend.js";
 import {
   createCloseEventController,
@@ -30,7 +30,6 @@ interface ResolvedDockerInfo {
 }
 
 const DOCKER_EXEC_MAX_BUFFER = 8 * 1024 * 1024;
-const DOCKER_UPLOAD_MAX_STDERR_LENGTH = 2_048;
 
 function quotePosixShellArg(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
@@ -86,95 +85,28 @@ export class DockerBackend implements IRemoteBackend {
     remotePath: string,
     options?: RemoteUploadOptions,
   ): Promise<void> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     await this.ensureAvailable();
+    signal?.throwIfAborted();
     const resolvedInfo = await this.resolveInfo();
+    signal?.throwIfAborted();
     const resolvedRemotePath = this.resolveLinuxPath(remotePath, resolvedInfo.homeDir);
     const parentDir = this.dirname(resolvedRemotePath);
-
-    // 上传流不会帮我们创建父目录。
-    // 如果直接写入 `~/.zcode/server/...` 这类首次连接路径，上传会因为目录不存在而失败。
-    // 先显式 `mkdir -p`，再由容器当前用户写入目标文件，和 SSH/WSL 保持一致。
-    await this.execSimple(`mkdir -p ${quotePosixShellArg(parentDir)}`);
-
-    // `docker cp` 复制到容器后的文件可能保留宿主 UID/GID，
-    // 非 root 容器用户随后无法 chmod。统一由容器当前用户通过 stdin 写入，
-    // 保证文件 owner 与后续部署命令的执行用户一致。
-    await this.uploadViaExec(localPath, resolvedRemotePath, options ?? {});
-  }
-
-  private async uploadViaExec(
-    localPath: string,
-    resolvedRemotePath: string,
-    options: RemoteUploadOptions,
-  ): Promise<void> {
-    const totalBytes = await stat(localPath).then((value) => value.size);
-    if (options.signal?.aborted) {
-      const error = new Error("Remote upload canceled");
-      error.name = "AbortError";
-      throw error;
-    }
-    const stream = await this.exec(`cat > ${quotePosixShellArg(resolvedRemotePath)}`);
-    await new Promise<void>((resolve, reject) => {
-      const readStream = createReadStream(localPath);
-      const stdin = stream.stdin;
-      let stderrText = "";
-      let uploadedBytes = 0;
-      let settled = false;
-      const onStderr = (chunk: Buffer | string) => {
-        stderrText = `${stderrText}${chunk.toString()}`.slice(-DOCKER_UPLOAD_MAX_STDERR_LENGTH);
-      };
-      stream.stderr.on("data", onStderr);
-      const removeStderrListener = () => {
-        stream.stderr.removeListener("data", onStderr);
-      };
-      const finishError = (error: Error) => {
-        if (settled) return;
-        settled = true;
-        options.signal?.removeEventListener("abort", abort);
-        removeStderrListener();
-        readStream.destroy();
-        const destroyable = stdin as NodeJS.WritableStream & {
-          destroy?: (reason?: Error) => void;
-        };
-        destroyable.destroy?.(error);
-        reject(error);
-      };
-      const abort = () => {
-        const error = new Error("Remote upload canceled");
-        error.name = "AbortError";
-        finishError(error);
-      };
-      options.signal?.addEventListener("abort", abort, { once: true });
-      readStream.on("data", (chunk: Buffer) => {
-        uploadedBytes += chunk.length;
-        options.onProgress?.({ uploadedBytes, totalBytes });
-      });
-      readStream.on("error", finishError);
-      stdin.on("error", finishError);
-      stream.onClose((code) => {
-        if (settled) return;
-        settled = true;
-        options.signal?.removeEventListener("abort", abort);
-        removeStderrListener();
-        if (code !== 0) {
-          const stderrSummary = normalizeDockerOutput(stderrText).trim();
-          reject(
-            new Error(
-              stderrSummary
-                ? `Docker upload failed with exit code ${code}: ${stderrSummary}`
-                : `Docker upload failed with exit code ${code}`,
-            ),
-          );
-          return;
-        }
-        options.onProgress?.({ uploadedBytes: totalBytes, totalBytes });
-        resolve();
-      });
-      readStream.pipe(stdin);
+    const { size: totalBytes } = await stat(localPath);
+    // 修复原因（2026-12-27）：查容器、HOME 或文件期间可换代。把 mkdir 与写入放在同一条受控命令，
+    // 不让早已撤销的调用在回查容器后再单独创建目录。仍使用容器用户，避免 docker cp 保留宿主 UID。
+    const stream = await this.exec(
+      `mkdir -p ${quotePosixShellArg(parentDir)} && cat > ${quotePosixShellArg(resolvedRemotePath)}`,
+      signal,
+    );
+    await pipeRemoteUpload(stream, localPath, "Docker", signal, (uploadedBytes) => {
+      options?.onProgress?.({ uploadedBytes, totalBytes });
     });
   }
 
-  async exec(command: string): Promise<StdioStream> {
+  async exec(command: string, signal?: AbortSignal): Promise<StdioStream> {
+    signal?.throwIfAborted();
     // Bug 原因：`docker exec` 本身接受名称、完整 ID 和 ID 前缀，也会权威报告 daemon/
     // container 状态。旧实现却在每条命令前先跑 `docker version`，首次再跑两次 `docker ps`
     // 和一次 home 探测；冷启动 Source 的单 round-trip probe 因而被放大成五条 CLI 命令。
@@ -314,7 +246,11 @@ export class DockerBackend implements IRemoteBackend {
         containerName: container.name,
         homeDir,
       };
-    })();
+    })().catch((error: unknown) => {
+      // 修复原因（2026-12-27）：断线期间的容器或 HOME 查询失败不能毒化下一代复用的 backend。
+      this.resolvedInfoPromise = null;
+      throw error;
+    });
 
     return this.resolvedInfoPromise;
   }

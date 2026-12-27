@@ -3263,15 +3263,9 @@ describe("dynamic workflow run service — cancellation", () => {
  * service 一个字都不补——绕过引擎写就会造出 dwf_run 的第二个写入者。
  */
 describe("dynamic workflow run service — close（Engine ownership 规则二）", () => {
-  /** journal 里该 run 目前的最大事件 sequence；用来证明「关闭之后不再有事件」。 */
-  function maxSequence(harness: Harness, runId: string): number {
-    return harness.journal
-      .listEvents(runId, { types: "all", reportItems: "all" })
-      .reduce((max, entry) => Math.max(max, entry.sequence), 0);
-  }
-
   it("close 停下在飞 run：行为 stopped(interrupted) + Interrupted，且由引擎写下", async () => {
-    const harness = makeHarness({ hangActors: true });
+    const releases: Promise<unknown>[] = [];
+    const harness = makeHarness({ hangActors: true, registerResidencyBlockingWork: (work) => releases.push(work) });
     const runId = await submitRun(harness, {
       cwd: TEST_CWD,
       parentSessionId: HARNESS_PARENT_SESSION,
@@ -3301,15 +3295,19 @@ describe("dynamic workflow run service — close（Engine ownership 规则二）
     expect(snapshot?.stopReason).toBe("interrupted");
 
     // 引擎自己那一笔：journal 里有 run-settled，而不是 service 补写的一行裸状态。
-    const settled = harness.journal
-      .listEvents(runId, { types: "all", reportItems: "all" })
-      .filter(({ event }) => event.type === "run-settled");
-    expect(settled).toHaveLength(1);
+    const events = () => harness.journal.listEvents(runId, { types: "all", reportItems: "all" });
+    const atClose = events();
+    expect(atClose.filter(({ event }) => event.type === "run-settled")).toHaveLength(1);
+    expect(atClose.at(-1)?.event.type).toBe("run-settled");
 
-    // 关闭之后 journal 不再长：结算写在 close 解析之前，之后没有任何落后的事件。
-    const sequenceAtClose = maxSequence(harness, runId);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(maxSequence(harness, runId)).toBe(sequenceAtClose);
+    // 修复原因（2026-12-27）：睡 50ms 不能证明旧 actor 已排空。用原端口真实迟交，再等常驻释放核对完整日志。
+    const late = await harness.actorRuntimeInputs[0]!.submitPort.respond({
+      toolCallId: createToolCallId("after-close"), trace: traceFor("after-close"), result: { text: "late" },
+    });
+    expect(late.accept).toBe(false);
+    expect(releases).toHaveLength(1);
+    await Promise.all(releases);
+    expect(events()).toEqual(atClose);
   });
 
   it("close 等结算：在飞 run 未结算前 close 不解析", async () => {
@@ -3324,21 +3322,17 @@ describe("dynamic workflow run service — close（Engine ownership 规则二）
       expect(harness.actorRuntimeInputs.length).toBeGreaterThan(0);
     });
 
-    let settledFirst: string | undefined;
+    // 修复原因（2026-12-27）：await 之后两个标记都有值，不能证明结算通知先到；按实际回调顺序核对。
+    const order: string[] = [];
     const unsubscribe = harness.service.subscribeRunSettled((notice) => {
-      settledFirst ??= `settled:${notice.runId}`;
+      order.push(`settled:${notice.runId}`);
     });
-    let resolved = false;
-    const closing = harness.service.close().then(() => {
-      resolved = true;
-    });
-    // 结算靠真实的 abort → 引擎 stop → finishRun 链路，不是一个微任务就能走完。
-    expect(resolved).toBe(false);
-    await closing;
-    expect(resolved).toBe(true);
-    // 结算通知先于 close 解析：close 等的正是那条链路的末端。
-    expect(settledFirst).toBe(`settled:${runId}`);
-    unsubscribe();
+    try {
+      await harness.service.close().then(() => order.push("closed"));
+      expect(order).toEqual([`settled:${runId}`, "closed"]);
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("关闭之后 submit / amend / resume 抛接线错误（而不是结构化拒绝）", async () => {
@@ -8342,6 +8336,7 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
     const betaEvents: string[] = [];
     let lateSubmit: Promise<{ accept: boolean }> | undefined;
     let reentrantSubmit: Promise<{ accept: boolean }> | undefined;
+    let reentrantQuestion: ReturnType<WorkflowEscalatePort["escalate"]> | undefined;
     const releases: Promise<unknown>[] = [];
     const options: HarnessOptions = {
       registerResidencyBlockingWork: (work) => releases.push(work),
@@ -8352,6 +8347,11 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
           // 引擎按准入顺序逐个取消。首个事件的同步观察者仍能拿到尚未 abort 的 beta 端口；
           // 这时不能把 beta 从 live 集抢走，否则会得到 cancelled + ok，并漏掉 beta 的 abort。
           betaEvents.push("alpha-settled");
+          reentrantQuestion = beta?.escalatePort.escalate({
+            toolCallId: createToolCallId("reentrant-question"),
+            trace: traceFor("reentrant-question"),
+            question: "停止时还能停驻问题吗？",
+          });
           reentrantSubmit = beta?.submitPort.respond({
             toolCallId: createToolCallId("reentrant-submit"),
             trace: traceFor("reentrant-submit"),
@@ -8419,6 +8419,8 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
     }
     // 只在 dispose 时才 abort 也不合格：必须在自己的取消事件之前传播到请求。
     expect(betaEvents).toEqual(["alpha-settled", "abort", "settled"]);
+    expect(await reentrantQuestion).toMatchObject({ kind: "refused", reason: "no_active_ask" });
+    expect(harness.runEvents.filter((event) => event.eventType === "escalation-raised")).toEqual([]);
     expect(await reentrantSubmit).toMatchObject({ accept: false });
     expect(await lateSubmit).toMatchObject({ accept: false });
     expectParallelLife(harness.runEvents, "cancelled");
@@ -8794,12 +8796,75 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
     expect(harness.taskLinks.map(({ path }) => path)).toEqual([`dwf/${runId}/actor#1@1`]);
   });
 
+  it("恢复轮进入终态保留队列后，淘汰旧轮不能移除恢复轮，关闭仍等旧轮排空", async () => {
+    const { createRunServiceLifecycle } = await import("../src/app/dynamic-workflow-run-lifecycle.js");
+    type Registry = Parameters<typeof createRunServiceLifecycle>[0]["runs"];
+    const runs: Registry = new Map();
+    const owner = createRunServiceLifecycle({
+      runs,
+      journal: { getRun: () => undefined },
+      parentSessionId: HARNESS_PARENT_SESSION,
+    });
+    const old = defer<void>();
+    const settleEntry = async (id: string, drain: () => Promise<void>) => {
+      const entry = {
+        controller: new AbortController(),
+        startedAt: new Date(),
+        cwd: TEST_CWD,
+        scriptText: PARALLEL_SCRIPT,
+        settlement: Promise.resolve({ status: "stopped", reason: "user" } as const),
+        quiescence: { drain, quietSessions: async () => new Set<string>() },
+      };
+      runs.set(id, entry);
+      await owner.trackSettlement(id, entry, entry.settlement);
+      return entry;
+    };
+    const ready = async () => {};
+    const terminalLimit = 32;
+    await settleEntry("same", () => old.promise);
+    await settleEntry("between", ready);
+    const current = await settleEntry("same", ready);
+    // 修复原因（2026-12-27）：两代紧邻时无法区分首次、最近结算顺序；夹在中间的另一个 run 应先淘汰。
+    for (let i = 2; i < terminalLimit; i++) await settleEntry(`other-${i}`, ready);
+    expect(runs.get("same")).toBe(current);
+    expect(runs.size).toBe(terminalLimit);
+    await settleEntry("overflow", ready);
+    expect(runs.has("between")).toBe(false);
+    expect(runs.get("same")).toBe(current);
+    await settleEntry("overflow-again", ready);
+    expect(runs.has("same")).toBe(false);
+    expect(runs.size).toBe(terminalLimit);
+    const order: string[] = [];
+    const closing = owner.close().then(() => order.push("closed"));
+    try {
+      // close 自身也有多次 await。先放完所有就绪的微任务，只保留已淘汰旧轮的 drain。
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(order).toEqual([]);
+    } finally {
+      order.push("release-old");
+      old.resolve();
+      await closing;
+    }
+    expect(order).toEqual(["release-old", "closed"]);
+  });
+
   it("两请求在飞时取消，结算监听器立即 resume，旧等待者仍读到本轮停止", async () => {
     const entered = [defer<void>(), defer<void>()] as const;
     const pending = defer<string>();
     const releases: Promise<unknown>[] = [];
+    let reentrant: ReturnType<WorkflowEscalatePort["escalate"]> | undefined;
     const options: HarnessOptions = {
       registerResidencyBlockingWork: (work) => releases.push(work),
+      onRunEvent(event) {
+        if (event.eventType !== "node-settled" || event.payload.outcome !== "cancelled") return;
+        if ((event.payload.instance as { siteId: string }).siteId !== "ask#1") return;
+        const beta = harness.actorRuntimeInputs.find(({ actor }) => actor.siteId === "actor#2");
+        reentrant = beta?.escalatePort.escalate({
+          toolCallId: createToolCallId("cancel-question"),
+          trace: traceFor("cancel-question"),
+          question: "外部取消时不应再登记问题",
+        });
+      },
       actorScripts: {
         "actor#1@1": [{ kind: "controlled", reply: () => { entered[0].resolve(); return pending.promise; } }],
         "actor#2@1": [{ kind: "controlled", reply: () => { entered[1].resolve(); return pending.promise; } }],
@@ -8836,6 +8901,8 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
       expect(stopped).not.toHaveProperty("failure");
       expect(stopped).not.toHaveProperty("output");
       expect(oldSignals.map((signal) => signal.aborted)).toEqual([true, true]);
+      expect(await reentrant).toMatchObject({ kind: "refused", reason: "no_active_ask" });
+      expect(harness.runEvents.filter((event) => event.eventType === "escalation-raised")).toEqual([]);
       expect(await resumed).toMatchObject({ ok: true, runId });
       expect(await harness.service.waitForTask(runId)).toMatchObject({ status: "completed", output: "AB" });
       expect(releases).toHaveLength(2);

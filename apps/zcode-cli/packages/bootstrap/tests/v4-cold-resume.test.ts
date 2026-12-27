@@ -76,6 +76,8 @@ import {
 import { resolveSessionContextUsage } from "../src/zcode-protocol/session-mapper.js";
 import { getRegistryBackedModel } from "../src/app/provider-registry-selection.js";
 import { ZCodeProtocolAgentServer } from "../src/zcode-protocol/server.js";
+import type { ZCodeProtocolAgentServerContext } from "../src/zcode-protocol/server-types.js";
+import { bindResidentChildBestEffort, resolveInputCommandForAdmission } from "../src/zcode-protocol/v4-bridge.js";
 import { ZCodeProtocolNdjsonConnection } from "../src/zcode-protocol/transport.js";
 import type { SessionUsageSeed } from "../src/zcode-protocol-v4/product-projection.js";
 import type { ZCodeApp, ZCodeAppOptions } from "../src/app/types.js";
@@ -943,7 +945,73 @@ async function saveAssistantTextMessage(
 }
 
 /** 冷恢复集成用最小 fake app（子集自 zcode-protocol.test.ts createFakeApp）。 */
+function serverContext(server: ZCodeProtocolAgentServer) {
+  return (server as unknown as { context: ZCodeProtocolAgentServerContext }).context;
+}
+
+describe("CLI 连接与驻留边界", () => {
+  it("createSession 首发来源与 Core intent 一致", () => {
+    const source = { kind: "session", sessionId: "parent" } as const;
+    expect(resolveInputCommandForAdmission({
+      type: "createSession", sessionId: null, commandId: "first", clientId: "desktop", issuedAt: 1,
+      payload: { workspaceId: WORKSPACE_PATH, firstInput: { text: "first", source } },
+    }, SESSION_ID, () => null)).toMatchObject({ text: "first", source });
+  });
+
+  it.each(["parent", "child"])("%s 停止同步撤销在途绑定，并归还 child 收尾引用", async (stopping) => {
+    const server = new ZCodeProtocolAgentServer({ createZCodeApp: () => { throw new Error("unused"); } });
+    const context = serverContext(server);
+    const sink = vi.fn();
+    server.setNotificationSink(sink);
+    const shutdown = new AbortController();
+    for (const id of ["parent", "child"]) {
+      context.sessions.set(id, {
+        app: { sessionId: id, runtime: { shutdownSignal: id === stopping ? shutdown.signal : undefined } },
+      } as never);
+    }
+    const child = context.sessions.get("child")!;
+    try {
+      const pending = bindResidentChildBestEffort(
+        context, context.sessions.get("parent")!, "child", "command", "binding", "selection_side_chat",
+      );
+      expect(sink).toHaveBeenCalledOnce();
+      expect(child.residencyFinalizationCount).toBe(1);
+      shutdown.abort();
+      // 故意让 Host 随后确认；旧握手不能穿过 runtime 退出窗口。
+      await server.handleMessage({ id: sink.mock.calls[0]![0].id, result: { bound: true } });
+      await expect(pending).resolves.toBe(false);
+      expect(child.residencyFinalizationCount).toBe(0);
+    } finally {
+      context.sessions.clear();
+      await server.shutdown();
+      server.disposeProjections();
+    }
+  });
+
+  it("operation 释放观察器抛错也要归还请求计数", async () => {
+    const server = new ZCodeProtocolAgentServer({ createZCodeApp: () => { throw new Error("unused"); } });
+    const context = serverContext(server);
+    const pool = context.sessionResidentPool!;
+    const acquire = pool.acquireOperation.bind(pool);
+    vi.spyOn(pool, "acquireOperation").mockImplementationOnce(async (ids) => {
+      const release = await acquire(ids);
+      return () => { release(); throw new Error("release observer"); };
+    });
+    try {
+      await expect(server.handleMessage({
+        id: "query", method: V4_METHODS.conversationSubscribe, params: subscribeParams(SESSION_ID),
+      })).rejects.toThrow("release observer");
+      expect(context.sessionRequestCounts?.size).toBe(0);
+      expect(pool.operationCount(SESSION_ID)).toBe(0);
+    } finally {
+      await server.shutdown();
+      server.disposeProjections();
+    }
+  });
+});
+
 interface ColdFakeAppProbe {
+  turnCompletion?: Promise<void>;
   getWorkflowActivityHistory?: ZCodeApp["getWorkflowActivityHistory"];
   pluginDiscoveryInputs?: boolean[];
   resumeGate?: Promise<void>;
@@ -1144,6 +1212,9 @@ function createColdFakeApp(
       } as SessionEvent;
       await runtimeSink?.onSessionEvent(turnStarted);
       sendOptions?.onTurnStartedObserved?.(turnStarted);
+      if (probe?.turnCompletion) {
+        return { kind: "started_turn", turnId: turnStarted.turnId, completion: probe.turnCompletion } as never;
+      }
       return { kind: "accepted" } as never;
     },
     sessionId,
@@ -1383,6 +1454,171 @@ describe("v4 冷恢复（集成：真 sqlite + server + binder）", () => {
     });
     return { server, store };
   }
+
+  it.each(["deleted", "different-id"])("historyFirst 不向首帧泄露 %s 历史", async (mode) => {
+    const dbPath = join(tempRoot, "invalid-snapshot.db");
+    await seedPersistedSession(dbPath);
+    const { server, store } = await bootRestartedServer(dbPath, []);
+    try {
+      const session = (await store.getSession(SESSION_ID))!;
+      vi.spyOn(store, "getSession").mockResolvedValue(mode === "deleted"
+        ? { ...session, time: { ...session.time, deleted: 1 } }
+        : { ...session, id: PARENT_SESSION_ID });
+      const messages = vi.spyOn(store, "messages");
+      const response = await server.handleMessage({
+        id: "invalid", method: V4_METHODS.conversationSubscribe,
+        params: { ...subscribeParams(SESSION_ID), historyFirst: true },
+      });
+      expect(response).toMatchObject({ error: { message: expect.stringContaining("sessionNotFound") } });
+      expect(server.takePostResponseBatch("invalid")).toBeNull();
+      expect(messages).not.toHaveBeenCalled();
+    } finally {
+      await server.shutdown();
+      server.disposeProjections();
+      store.close();
+    }
+  });
+
+  it("旧 NDJSON 迟到失败和 EOF 不得取走新连接的同号首帧或断开新 Host", async () => {
+    const dbPath = join(tempRoot, "connection-epoch.db");
+    await seedPersistedSession(dbPath);
+    const { server, store } = await bootRestartedServer(dbPath, []);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const entered = deferred();
+    const finish = deferred();
+    const gateway = serverContext(server).v4Gateway!;
+    const subscribe = gateway.subscribeReserved.bind(gateway);
+    vi.spyOn(gateway, "subscribeReserved").mockImplementationOnce(async (params) => {
+      await subscribe(params);
+      entered.resolve();
+      await finish.promise;
+      throw new Error("old transport failed");
+    });
+    const connection = new ZCodeProtocolNdjsonConnection({
+      input, output, isCurrentConnection: () => isCurrent(),
+      handleMessage: (message) => server.handleMessage(message),
+      onTransportClosed: (error) => server.disconnectClient(error),
+      takePostResponseBatch: (id) => server.takePostResponseBatch(id),
+      clearPostResponseMessages: () => server.clearPostResponseMessages(),
+    });
+    const isCurrent: () => boolean = server.setNotificationSink((message) => connection.send(message));
+    const request = {
+      id: "same-id", method: V4_METHODS.conversationSubscribe,
+      params: { ...subscribeParams(SESSION_ID), historyFirst: true },
+    };
+    try {
+      connection.start();
+      input.write(`${JSON.stringify(request)}\n`);
+      await entered.promise;
+      const context = serverContext(server);
+      const pending = context.requestClient(zcodeProtocolMethods.sessionRequestRuntimePreferences, {}, {
+        parse: (value: unknown) => value,
+      });
+      const revoked = expect(pending).rejects.toThrow();
+      server.setNotificationSink(vi.fn());
+      await revoked;
+      expect(gateway.hasConversationSubscribers(SESSION_ID)).toBe(false);
+      await requestResult(server, request);
+      finish.resolve();
+      input.end();
+      await connection.waitForClose();
+      expect(context.v4Interactions.bindOwnerSignal()?.aborted).toBe(false);
+      expect(server.takePostResponseBatch(request.id)?.messages).toHaveLength(1);
+    } finally {
+      finish.resolve();
+      input.end();
+      await server.shutdown();
+      server.disposeProjections();
+      store.close();
+    }
+  });
+
+  it("首写已落账后换代，原命令结算且不向 Core 投递", async () => {
+    const dbPath = join(tempRoot, "input-replaced.db");
+    await seedPersistedSession(dbPath);
+    const sent: Array<{ text: string }> = [];
+    const { server, store } = await bootRestartedServer(dbPath, sent);
+    const saved = deferred();
+    const resume = deferred();
+    try {
+      await requestResult(server, { id: "open", method: V4_METHODS.conversationSubscribe, params: subscribeParams(SESSION_ID) });
+      takeInitialFrameParams(server, "open");
+      const record = serverContext(server).sessions.get(SESSION_ID)!;
+      const save = store.saveSessionInput.bind(store);
+      vi.spyOn(store, "saveSessionInput").mockImplementationOnce(async (input) => {
+        await save(input);
+        saved.resolve();
+        await resume.promise;
+      });
+      const pending = requestResult(server, {
+        id: "send", method: V4_METHODS.command,
+        params: { commandId: "replaced", clientId: "cli", type: "sendText", sessionId: SESSION_ID,
+          payload: { text: "old" }, issuedAt: 1 },
+      });
+      await saved.promise;
+      expect(record.residencyFinalizationCount).toBeGreaterThan(0);
+      server.setNotificationSink(vi.fn());
+      resume.resolve();
+      expect(commandAckSchema.parse(await pending).status).not.toBe("accepted");
+      expect(sent).toEqual([]);
+      expect(await store.getSessionInputById("queue_replaced")).toMatchObject({ status: "cancelled" });
+      expect(record.residencyFinalizationCount).toBe(0);
+    } finally {
+      resume.resolve();
+      await server.shutdown();
+      server.disposeProjections();
+      store.close();
+    }
+  });
+
+  it("started_turn 的 ACK 不等 completion，退出归还独占预留必须等原发布排空", async () => {
+    const dbPath = join(tempRoot, "turn-drain.db");
+    await seedPersistedSession(dbPath);
+    const turn = deferred();
+    const draining = deferred();
+    const drained = deferred();
+    const { server, store } = await bootRestartedServer(dbPath, [], {
+      readTodosCalls: 0, resumeCalls: 0, turnCompletion: turn.promise,
+    });
+    try {
+      await requestResult(server, { id: "open", method: V4_METHODS.conversationSubscribe, params: subscribeParams(SESSION_ID) });
+      takeInitialFrameParams(server, "open");
+      const context = serverContext(server);
+      const record = context.sessions.get(SESSION_ID)!;
+      const release = vi.fn(record.releaseRuntimeReservation!);
+      record.releaseRuntimeReservation = release;
+      const result = await requestResult(server, {
+        id: "send", method: V4_METHODS.command,
+        params: { commandId: "lease", clientId: "cli", type: "sendText", sessionId: SESSION_ID,
+          payload: { text: "turn" }, issuedAt: 1 },
+      });
+      expect(result).toMatchObject({ status: "accepted" });
+      expect(record.residencyFinalizationCount).toBeGreaterThan(0);
+      const gateway = context.v4Gateway!;
+      const drain = gateway.drainSessionExecution.bind(gateway);
+      vi.spyOn(gateway, "drainSessionExecution").mockImplementationOnce(async (id) => {
+        await drain(id);
+        draining.resolve();
+        await drained.promise;
+      });
+      turn.resolve();
+      await draining.promise;
+      const shutdown = server.shutdown();
+      await nextMacrotask();
+      expect(release).not.toHaveBeenCalled();
+      drained.resolve();
+      await shutdown;
+      expect(record.residencyFinalizationCount).toBe(0);
+      expect(release).toHaveBeenCalledOnce();
+    } finally {
+      turn.resolve();
+      drained.resolve();
+      await server.shutdown();
+      server.disposeProjections();
+      store.close();
+    }
+  });
 
   it.each(["restart", "ensureReady"] as const)(
     "冷打开的启动读取未返回时 %s 共享生命周期并最终完成",
@@ -2827,6 +3063,66 @@ describe("v4 冷恢复（集成：真 sqlite + server + binder）", () => {
       }
     },
   );
+
+  it("NDJSON 的 session/list 越过等待 Host 的请求，不合并同路径的异源驻留项", async () => {
+    const dbPath = join(tempRoot, "list-lanes.db");
+    await seedPersistedSession(dbPath);
+    const { server, store } = await bootRestartedServer(dbPath, []);
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const entered = deferred();
+    const release = deferred();
+    const responses: unknown[] = [];
+    output.on("data", (chunk: Buffer) => responses.push(JSON.parse(chunk.toString())));
+    const connection = new ZCodeProtocolNdjsonConnection({
+      input, output,
+      handleMessage: async (message) => {
+        if ("id" in message && message.id === "waiting") {
+          entered.resolve();
+          await release.promise;
+          return { id: message.id, result: {} };
+        }
+        return server.handleMessage(message);
+      },
+    });
+    const context = serverContext(server);
+    try {
+      for (const [id, ref] of [
+        ["foreign", { ...remoteWorkspace, workspaceKey: workspace.workspaceKey }],
+        ["other-link", { ...workspace, remoteSessionId: "other" }],
+        ["local", workspace],
+      ] as const) {
+        context.sessions.set(id, {
+          app: { sessionId: id, getModel: () => "glm/glm-4.6" },
+          persistence: "immediate", taskType: "interactive", workspace: ref,
+        } as never);
+      }
+      connection.start();
+      input.write([{
+        id: "waiting", method: zcodeProtocolMethods.sessionResume, params: { sessionId: SESSION_ID },
+      }, {
+        id: "list", method: zcodeProtocolMethods.sessionList, params: { workspace, limit: 2 },
+      }, {
+        id: "limited", method: zcodeProtocolMethods.sessionList, params: { workspace, limit: 1 },
+      }].map((request) => JSON.stringify(request)).join("\n") + "\n");
+      await entered.promise;
+      await vi.waitFor(() => expect(responses).toHaveLength(2));
+      expect(responses).toEqual(expect.arrayContaining([
+        expect.objectContaining({ id: "list", result: { sessions: [
+          expect.objectContaining({ sessionId: SESSION_ID }), expect.objectContaining({ sessionId: "local" }),
+        ] } }),
+        expect.objectContaining({ id: "limited", result: { sessions: [expect.objectContaining({ sessionId: SESSION_ID })] } }),
+      ]));
+    } finally {
+      release.resolve();
+      input.end();
+      await connection.waitForClose();
+      context.sessions.clear();
+      await server.shutdown();
+      server.disposeProjections();
+      store.close();
+    }
+  });
 
   it("SAT29: 显式 session/list 按 workspace 查询隐藏身份，不激活 child；普通列表保留 fork", async () => {
     const dbPath = join(tempRoot, "sessions.db");

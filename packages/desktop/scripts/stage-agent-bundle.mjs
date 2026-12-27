@@ -49,6 +49,12 @@ export async function verifyAgentRuntimeAssets(glmDir, platformKey) {
   if (meta.entry !== "zcode.cjs" || meta.platform !== platformKey || meta.runtime !== "electron-node") {
     throw new Error(`Agent bundle 与目标 ${platformKey} 不匹配: ${glmDir}`);
   }
+  // 只在目录存在时校验会放过整包漏拷；独立 Agent 的 seed 不能借用旧用户缓存。
+  for (const relativePath of ["package.json", ".zcode-plugin/plugin.json", "dist/mcp/server.js"]) {
+    const file = resolve(glmDir, "packages/node-repl-host", relativePath);
+    const info = await stat(file);
+    if (!info.isFile() || !info.size) throw new Error(`Agent node-repl-host 运行时文件无效: ${file}`);
+  }
   // 不允许从 checkout 的上层 node_modules 借到同名依赖而误报通过。
   const required = [meta.entry, "provider/zcode-builtin.json"];
   for (const name of ["@napi-rs/keyring", keyringPlatformPackage(platformKey)]) {
@@ -66,15 +72,6 @@ export async function verifyAgentRuntimeAssets(glmDir, platformKey) {
   await verifyContextEngineAssets(resolve(glmDir, "node_modules"), {
     entryFile: resolve(glmDir, "zcode.cjs"),
   });
-  const stagedNodeReplHostRoot = resolve(glmDir, "packages", "node-repl-host");
-  if (existsSync(stagedNodeReplHostRoot)) {
-    for (const relativePath of ["package.json", "dist/mcp/server.js"]) {
-      const info = await stat(resolve(stagedNodeReplHostRoot, relativePath));
-      if (!info.isFile() || !info.size) {
-        throw new Error(`Agent node-repl-host 运行时文件无效: ${relativePath}`);
-      }
-    }
-  }
 }
 
 export function resolveAgentBundlePaths({ repoRoot, platformKey }) {
@@ -126,23 +123,21 @@ export async function stageAgentBundle({ repoRoot, platformKey, log = console.lo
     };
     writeFileSync(stagedMetaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
     // node-repl-host 是独立 Agent runtime 的动态 MCP 入口；不能把缺失 dist 留给发布链路，
-    // 否则 dev staging 会成功但首启只消费旧 cache。源码包存在时，本轮必须有完整入口。
+    // 否则 dev staging 会成功但首启只消费旧 cache。源码和本轮完整入口都是必需项。
     const nodeReplHostSource = resolve(repoRoot, "apps", "zcode-cli", "packages", "node-repl-host");
     const nodeReplHostSourceEntry = resolve(nodeReplHostSource, "dist", "mcp", "server.js");
     const nodeReplHostTarget = resolve(glmDir, "packages", "node-repl-host");
-    if (existsSync(nodeReplHostSource)) {
-      if (!existsSync(nodeReplHostSourceEntry)) {
-        throw new Error(`[stage:agent-bundle] node-repl-host runtime 源产物不存在：${nodeReplHostSourceEntry}`);
-      }
-      mkdirSync(nodeReplHostTarget, { recursive: true });
-      for (const entry of STAGED_NODE_REPL_HOST_ENTRIES) {
-        const sourcePath = resolve(nodeReplHostSource, entry);
-        if (existsSync(sourcePath)) {
-          cpSync(sourcePath, resolve(nodeReplHostTarget, entry), { recursive: true });
-        }
-      }
-      log(`[stage:agent-bundle] staged node-repl-host runtime for dev self-seed`);
+    if (!existsSync(nodeReplHostSourceEntry)) {
+      throw new Error(`[stage:agent-bundle] node-repl-host runtime 源产物不存在：${nodeReplHostSourceEntry}`);
     }
+    mkdirSync(nodeReplHostTarget, { recursive: true });
+    for (const entry of STAGED_NODE_REPL_HOST_ENTRIES) {
+      const sourcePath = resolve(nodeReplHostSource, entry);
+      if (existsSync(sourcePath)) {
+        cpSync(sourcePath, resolve(nodeReplHostTarget, entry), { recursive: true });
+      }
+    }
+    log(`[stage:agent-bundle] staged node-repl-host runtime for dev self-seed`);
     await stageCredentialKeyring({
       sourceRoot: resolve(repoRoot, "packages/shared"),
       targetRoot: glmDir,

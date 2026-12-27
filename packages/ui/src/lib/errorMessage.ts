@@ -1,6 +1,10 @@
+/** 原样提取消息，供诊断和需要保留原文的调用方使用。 */
+export function getRawErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export function getErrorMessage(error: unknown): string {
-  const rawMessage =
-    error instanceof Error ? error.message : typeof error === "string" ? error : String(error);
+  const rawMessage = getRawErrorMessage(error);
 
   // 远程连接链路里有的错误已经带了 "Error: ..." 前缀，
   // 上层再包装成 Error 或直接 String(error) 展示时，会叠成 "Error: Error: ..."。

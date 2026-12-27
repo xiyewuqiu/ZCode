@@ -65,6 +65,11 @@ describe("Activity Subagent retention candidate", () => {
     const completedId = await $(`${panel} [data-activity-result="completed"]`)
       .parentElement()
       .getAttribute("data-activity-id");
+    const childId = completedId!.slice("agent:".length);
+    const teamTaskId = await $(`${panel} [data-activity-id="${completedId}"] [data-testid="v4-subagent-team"]`)
+      .getAttribute("data-team-task-id");
+    expect(teamTaskId).toBeTruthy();
+    const directoryRow = `[data-testid="subagent-directory-row"][data-child-session-id="${childId}"]`;
     const sessionId = (await getV4PaneSnapshot()).sessionId!;
     await browser.saveScreenshot(
       join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "activity-subagents-ended.png"),
@@ -72,9 +77,13 @@ describe("Activity Subagent retention candidate", () => {
     await browser.keys("Escape");
     await $(trigger).click();
     await $(`${panel} [data-activity-id="${completedId}"] button`).click();
-    await $(`[data-session-id="${completedId!.slice("agent:".length)}"]`).waitForDisplayed({
-      timeout: 30000,
-    });
+    await $(`[data-session-id="${childId}"]`).waitForDisplayed({ timeout: 30000 });
+    const detail = await $(
+      `[data-testid="subagent-session-progress"][data-child-session-id="${childId}"][data-subagent-status="success"]`,
+    );
+    await detail.waitForDisplayed({ timeout: 30000 });
+    expect(await detail.getAttribute("data-team-task-id")).toBe(teamTaskId);
+    expect(await detail.getText()).toContain(teamTaskId!);
     await browser.keys("Escape");
     await selectTaskById(sessionId);
     const next = "E2E_ACTIVITY_SUBAGENT_CLEAR";
@@ -85,7 +94,13 @@ describe("Activity Subagent retention candidate", () => {
     expect((await $$(`${panel} [data-activity-result]`)).length).toBe(0);
     expect(await $(trigger).getAttribute("aria-label")).toMatch(/Finished|已结束/);
     expect(await $(`${trigger} [data-activity-summary-state="completed"]`).getText()).toBe("1");
-    await browser.keys("Escape");
+    await $('[data-testid="activity-subagent-directory"]').click();
+    const assigned = await $(`${directoryRow}[data-subagent-status="success"] [data-team-source="spawned"]`);
+    await assigned.waitForDisplayed({ timeout: 30000 });
+    expect(await assigned.getText()).toContain(teamTaskId!);
+    await $('[data-testid="subagent-directory-row"][data-subagent-status="cancelled"]').waitForDisplayed({
+      timeout: 30000,
+    });
     await waitForV4AssistantMessageContaining("E2E_ACTIVITY_SUBAGENT_CLEARED", 60000);
     const clearedCount = (await getV4Messages()).filter(
       (row) => row.role === "assistant" && row.text.includes("E2E_ACTIVITY_SUBAGENT_CLEARED"),
@@ -118,8 +133,15 @@ describe("Activity Subagent retention candidate", () => {
     await $(
       `${panel} [data-activity-id="${completedId}"] [data-testid="v4-running-subagent-stop"]`,
     ).waitForDisplayed({ timeout: 60000 });
+    // 同一 child 再登记，旧分页即使尚未刷新也不得与新的运行项同时出现。
+    await $(`${directoryRow}[data-subagent-status="running"] [data-team-source="resumed"]`)
+      .waitForDisplayed({ timeout: 30000 });
+    expect(await $$(directoryRow).length).toBe(1);
     await releaseControlledReplay("activity-resume-child");
     await resumed.waitForDisplayed({ timeout: 60000 });
+    await $(`${directoryRow}[data-subagent-status="success"] [data-team-source="resumed"]`)
+      .waitForDisplayed({ timeout: 30000 });
+    expect(await $$(directoryRow).length).toBe(1);
     await waitForUpstreamRequest(
       { includes: ["E2E_ACTIVITY_RESUME_NEW_RESULT", "<task-notification>"] },
       "同一 child 新执行没有交付真实结果",

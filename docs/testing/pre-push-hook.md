@@ -8,7 +8,7 @@ GitHub Actions 的 `Verify` 工作流承担，分工与不变量见 [验证门�
 
 ```text
 Git push ref 输入 → 清理 Git local env → 工作区与推送目标
-                                      → 包导出映射 → 远程目标清单
+                                      → 包导出映射 → 文档脚本引用 → 远程目标清单
                                       → 过时文档措辞 → 文档 Python 调用
                                       → 文档 LibreOffice launcher 一致性
                                       → 通过（重活交给 Actions Verify）
@@ -16,18 +16,19 @@ Git push ref 输入 → 清理 Git local env → 工作区与推送目标
 
 ## 本地检查清单
 
-清单的唯一事实来源是 `scripts/verify-local.mjs` 的 `LOCAL_CHECKS`。当前六项：
+清单的唯一事实来源是 `scripts/verify-local.mjs` 的 `LOCAL_CHECKS`。当前七项：
 
 | 检查                      | 脚本                                     | 说明                                                                 |
 | ------------------------- | ---------------------------------------- | -------------------------------------------------------------------- |
 | 推送工作区                | `scripts/check-push-worktree.mjs`        | 已暂存、未暂存、未跟踪改动均阻止 push；忽略 Git 已忽略的文件          |
 | 包导出映射                | `scripts/check-package-exports.mjs`      | 删除源文件必须同步删除或改写 `package.json` 的 `exports`              |
+| 文档脚本引用              | `scripts/check-doc-scripts.mjs`          | 对照脚本名与退役登记；带包选择器的调用仍须核对目标包                   |
 | 远程目标清单              | `scripts/check-e2e-remote-targets.mjs`   | 比较内部队列声明与公开 JSON；私有 harness 缺失时跳过                  |
 | 过时文档措辞              | `scripts/check-stale-doc-phrases.mjs`    | 登记已作废说法，扫描 `docs/` 与 `apps/zcode-cli/docs/`                  |
 | 文档 Python 调用          | `scripts/check-document-python.mjs`      | 必须使用选定解释器，不直接调用系统 `python3` / `pip`                   |
 | 文档 LibreOffice 启动器   | `scripts/check-document-libreoffice.mjs` | 三份文档插件的 launcher 与 profile 必须与 documents 插件逐字节一致     |
 
-- 任一检查非零退出都阻止 push；子进程被信号杀死或无法启动同样按失败处理。
+- 按清单顺序执行并汇总失败。任一检查非零退出、被信号杀死或无法启动都阻止 push。
 - hook 每个非删除目标先解析为 commit，再与当前 HEAD 比较；附注标签可以指向 HEAD；
   删除 ref 可通过目标检查，多 ref 逐项校验。
 - Git local env 必须先清理，避免检查脚本里的临时 Git 仓库误操作当前仓库。
@@ -51,8 +52,8 @@ Git push ref 输入 → 清理 Git local env → 工作区与推送目标
 App 单测已按 [测试规格](unit-test-quality.md) 退役；不再提供根 test、test:unit、
 test:unit:affected、test:coverage 或 lint-staged 测试入口。
 
-重活全部在 Actions `Verify` 工作流执行。需要在本地复现 CI 结论时，用
-`pnpm verify:ci`（要求已安装依赖的环境），它不是常规入口。
+需要排查 CI 失败时，`pnpm verify:ci` 串联检查命令，不包含工作流的安装、基线解析和递归工作区构建。
+所需前提见[验证门禁规格](../ci/verify-gate.md#actions-入口)。下列是各项独立入口，不是本地守卫的执行清单。
 
 - 工程 Vitest：`pnpm test:engineering <文件>`，精确清单见 `scripts/engineering-test-files.json`。
 - 工程增量：`pnpm test:engineering:affected --base <任务起点>`；`--dry-run` 可预览官方依赖图选中清单。
@@ -61,7 +62,8 @@ test:unit:affected、test:coverage 或 lint-staged 测试入口。
 - 工程执行工具回归：`pnpm test:engineering-tools`。
 - 架构及推送工具：`pnpm test:architecture`；schema：`pnpm db:schema:check`。
 - 本地守卫回归：`pnpm test:verify-local`。
-- CUA：`pnpm --filter @zcode/zcode-cua test`；Agent CLI 按 `apps/zcode-cli/AGENTS.md` 执行。
+- CUA 占位包没有 `test` 脚本，使用根 Vitest 已注册的 `pnpm exec vitest run --project cua-placeholder`。
+  Agent CLI 全量入口为 `pnpm test:cli`，具体规则见 `apps/zcode-cli/AGENTS.md`。
 - 桌面与浏览器验收保留既有入口及生命周期，不由工程检查代替。
 
 工程 Vitest 使用独立进程串行执行真实 IO 测试，避免并发 Git、构建和原生模块互相干扰。

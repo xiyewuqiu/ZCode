@@ -1,7 +1,6 @@
 import {
   normalizeBotReplyGranularity,
   type BotActor,
-  type BotCommandPolicy,
   type BotConfig,
   type BotProvider,
   type BotsConfigFile,
@@ -11,10 +10,6 @@ import { normalizeAllowedWorkspaces } from "./workspaceHelpers.js";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
-}
-
-export function getContextKey(bot: Pick<BotConfig, "id">): string {
-  return bot.id;
 }
 
 export function findBot(config: BotsConfigFile, botId: string): BotConfig | null {
@@ -83,10 +78,6 @@ export function normalizeBotConfig(bot: BotConfig): BotConfig {
   return normalized;
 }
 
-function getUserCommandPolicy(bot: BotConfig): BotCommandPolicy {
-  return normalizeBotCommandPolicy(bot.allowedCommands);
-}
-
 export function isUserCommandAllowed(
   bot: BotConfig,
   requestedCommand:
@@ -113,10 +104,8 @@ export function isUserCommandAllowed(
   ) {
     return true;
   }
-  if (requestedCommand === "reconnect") {
-    return getUserCommandPolicy(bot).workspace !== false;
-  }
-  return getUserCommandPolicy(bot)[requestedCommand] !== false;
+  const policyKey = requestedCommand === "reconnect" ? "workspace" : requestedCommand;
+  return normalizeBotCommandPolicy(bot.allowedCommands)[policyKey] !== false;
 }
 
 export function normalizeConfigBots(config: BotsConfigFile): BotsConfigFile {

@@ -50,7 +50,7 @@ import type { IPluginManagementService } from "#src/plugins/pluginManagement.js"
 import type { IModelSelectionService } from "#src/model-provider/providerFacadeServices.js";
 import type { PluginMutationSucceededEvent } from "#src/plugins/pluginManagementService.js";
 import type { PluginUserOptionsReader } from "#src/zcode-agent/pluginHostQueriesClient.js";
-import type { IZCodeAgentService } from "#src/zcode-agent/zcodeAgent.js";
+import type { IZCodeAgentService } from "#src/zcode-agent/index.js";
 import type { AppControlServiceHandle } from "#src/app-control/contract.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import {

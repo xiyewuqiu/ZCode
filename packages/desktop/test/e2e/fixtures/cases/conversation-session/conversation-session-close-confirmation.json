@@ -33,7 +33,7 @@
       "kind": "main",
       "source": "synthetic",
       "timingPolicy": "fast-text",
-      "syntheticReason": "新写端须携带原轮尾文续发，独立回复区分真实提交与仅恢复输入框。"
+      "syntheticReason": "新写端携带原轮尾文续发；C 手动重连及接管被拒均不能发消息，仍应看到同一条新回复。"
     },
     {
       "id": "sra-head",
@@ -69,6 +69,48 @@
       "source": "synthetic",
       "timingPolicy": "fast-text",
       "syntheticReason": "仅匹配原工具的 killed 通知，区分用户取消、自然结束和重复派发。"
+    },
+    {
+      "id": "sra-root-a-start",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "A 以独立工具启动 SRA05A，文件屏障保持真实进程存活直到双窗取证。"
+    },
+    {
+      "id": "sra-root-a-parent",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "只在 A 收到原工具启动结果后收尾父轮，允许 B 独立首发。"
+    },
+    {
+      "id": "sra-root-a-killed",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "B 退场后仅确认 A 自己的原工具取消通知。"
+    },
+    {
+      "id": "sra-root-b-start",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "B 以不同工具启动 SRA05B，在 A 的进程仍阻塞时比对两条实际祖先链。"
+    },
+    {
+      "id": "sra-root-b-parent",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "只在 B 收到原工具启动结果后结束父轮，区分两个会话的回执。"
+    },
+    {
+      "id": "sra-root-b-killed",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "仅匹配 B 的原工具取消通知，确认 A 仍在运行时 B 独立收尾。"
     },
     {
       "id": "sac-title",

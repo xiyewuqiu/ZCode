@@ -33,7 +33,7 @@ import { clearMcpUiInstanceCalls, createMcpUiHandlers } from "./handlers.js";
 import { mcpUiInstances } from "./instances.js";
 import { createMcpUiSessionAccess } from "./sessionAccess.js";
 
-/** `mcp/readResource`：插件 UI 的 `ui://` 资源读取，走 session 自己的 mcpPort。 */
+/** 宿主读取页面入口资源，URI 必须与实例绑定的资源完全一致。 */
 export async function readMcpUiResource(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -57,7 +57,7 @@ export async function readMcpUiResource(
   );
 }
 
-/** `mcp/uiCallTool`：插件 UI 回调本插件工具；复用工具授权路径，不产生 transcript row。 */
+/** 页面调用绑定服务器上对 App 可见的工具，沿用会话授权，不创建对话回合。 */
 export async function callMcpUiTool(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -74,7 +74,7 @@ export async function callMcpUiTool(
   );
 }
 
-/** `mcp/uiCancelCall`（）：取消 `mcp/uiCallTool` 带 callId 的进行中调用；同样 fail closed 校验归属。 */
+/** 按实例和 callId 取消页面工具调用；先到的取消也阻止后续同号执行。 */
 export async function cancelMcpUiToolCall(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -89,7 +89,7 @@ export async function cancelMcpUiToolCall(
   );
 }
 
-/** `mcp/uiListResources` / `mcp/uiListResourceTemplates`（同插件服务器，分页游标透传）。 */
+/** 列出绑定服务器的资源，透传分页游标。 */
 export async function listMcpUiResources(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -106,6 +106,7 @@ export async function listMcpUiResources(
   );
 }
 
+/** 列出绑定服务器的资源模板；不读取资源正文。 */
 export async function listMcpUiResourceTemplates(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -124,7 +125,7 @@ export async function listMcpUiResourceTemplates(
   );
 }
 
-/** `mcp/uiSubscribeResource` / `mcp/uiUnsubscribeResource`；订阅者 = sessionId + scopeId + generation。 */
+/** 订阅者按会话、实例 token 和代际区分，不能借用另一页面的订阅。 */
 export async function subscribeMcpUiResource(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -163,7 +164,7 @@ export async function unsubscribeMcpUiResource(
   return {};
 }
 
-/** `mcp/uiReadResource`：插件页面发起的 resources/read（A7）；限同插件服务器、8 MiB、mimeType 白名单。 */
+/** 页面读取绑定服务器的资源，执行 MIME 和 8 MiB 总量检查，并去掉 `_meta`。 */
 export async function readMcpUiResourceForUi(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -214,21 +215,19 @@ async function translateScopeError<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+/** 恢复会话并核验目标服务器，只有原会话和有效连接仍匹配时才签发实例。 */
 export async function openMcpUiInstance(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
 ) {
   const params = parseParams(zcodeMcpUiOpenInstanceParamsSchema, rawParams);
-  // 冷打开时历史订阅已建立，但 session 可能仍在恢复；直接 requireSession 会让面板停在错误页。
-  // 复用生命周期 owner 的恢复 Promise，等 ready 后再签发实例，不靠延时或重复初始化。
+  // 修复原因：历史订阅先于冷恢复完成时，直接取会话会误报不存在。复用生命周期控制器的恢复请求。
   await getSessionLifecycle(context).ensureReady(params.sessionId);
   const record = requireSession(context, params.sessionId, { operation: "mcp/uiOpenInstance" });
-  // session ready 不代表目标 MCP ready；首次签发等待连接，已有凭证校验仍保持同步拒绝失效来源。
+  // 会话就绪不保证目标 MCP 已连接；这里仅等待目标服务器。
   let source = await record.app.waitForMcpAppConnection(params.serverName);
   if (!source && context.sessions.get(params.sessionId) === record) {
-    // 订阅恢复由宿主负责：换代时关闭实例，用户重试时重开。stdio 崩溃后的连接停在 failed，
-    // 不会自行恢复；等待已有连接后仍不可用时重连一次，预算内仍不可用才报错。打开请求没有取消通道（协议无
-    // operationId），等待只受重连预算约束。
+    // 修复原因：等待结束时目标连接仍可能处于失败态。仅在打开时尝试重连一次，不能借此重放旧调用。
     await record.app.reconnectMcpAppConnection(params.serverName);
     source = record.app.getMcpAppConnectionSnapshot(params.serverName);
   }
@@ -307,6 +306,7 @@ export async function openMcpUiInstance(
   );
   return lease;
 }
+/** 仅空闲回收时检查执行占用；显式关闭先撤销实例，再等待对应资源退订。 */
 export async function closeMcpUiInstance(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -328,6 +328,7 @@ export async function closeMcpUiInstance(
   return { closed: true };
 }
 
+/** 校验当前凭证和连接快照，不触发会话恢复或服务器重连。 */
 export async function validateMcpUiInstance(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,

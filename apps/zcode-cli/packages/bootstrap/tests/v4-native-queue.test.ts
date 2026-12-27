@@ -977,6 +977,25 @@ describe("v4 原生 sendQueuedNow", () => {
     );
   });
 
+  it("compact 提升移除原项时换绑，不向替代实例发送 ready 或归还租约", async () => {
+    const done = deferred<void>();
+    const app = makeApp({ submitPrompt: () => done.promise });
+    const next = makeApp();
+    const record = makeRecord({ app });
+    app.removeQueueItem.mockImplementationOnce(async () => {
+      record.app = next as never;
+      return true;
+    });
+    const host = makeHost(record, { getQueueItem: () => queueItem({ kind: "compact", text: "/compact" }) });
+    await new V4CommandExecutor(host).execute(envelope("sendQueuedNow", { queueItemId: "q-1" }));
+    done.resolve();
+    await flushDetachedWork();
+    expect(host.legacyMutations).toEqual([]);
+    expect(app.releaseQueueItemReservation).not.toHaveBeenCalled();
+    expect(app.runtime.releaseForegroundPromotionLease).toHaveBeenCalledExactlyOnceWith("queue-promotion:cmd-q1");
+    expect(next.runtime.releaseForegroundPromotionLease).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])(
     "compact queue item：提升保留原选择，autoDrain=%s",
     async (autoDrainPromotion) => {

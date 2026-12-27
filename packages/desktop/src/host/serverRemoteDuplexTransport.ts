@@ -16,6 +16,11 @@ function asSocketCompatibleDuplex(stream: Duplex): SocketCompatibleDuplex {
   // 原因：ssh2 ClientChannel 与 child stdio 都满足 Duplex，但 ws 在 upgrade 完成时会调用
   // net.Socket 的可选调优方法。隧道已经建立，这些 TCP 调优不属于上层 HTTP/WS 合同，
   // 因而在普通 Duplex 上提供链式 no-op，避免把 transport 具体类型泄漏到握手层。
+  // openChannel 到 HTTP 接管之间也可能撤销；已经结束的流不会再为新请求补发 close。
+  if (stream.destroyed || stream.readableEnded || stream.writableEnded) {
+    stream.destroy();
+    throw new Error("Source Server channel closed before handshake");
+  }
   const socket = stream as SocketCompatibleDuplex;
   // keep-alive Agent 释放 HTTP socket 时会调用 unref；opaque Duplex 没有事件循环引用语义，
   // 链式 no-op 与上面的 TCP 调优方法相同，只补 Node Agent 所需的结构合同。
@@ -45,6 +50,9 @@ export async function createReusableDuplexHttpAgent(
   });
   let connectionCreated = false;
   agent.createConnection = (() => {
+    if (stream.destroyed || stream.readableEnded || stream.writableEnded) {
+      throw new Error("Source Server channel closed during handshake");
+    }
     if (connectionCreated) {
       throw new Error("Reusable Duplex HTTP agent attempted to create a second connection");
     }
@@ -119,6 +127,8 @@ export async function requestJsonOverDuplex<T>(
         response.on("data", (chunk: Buffer | Uint8Array | string) => {
           chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         });
+        // 代理在响应中途退出时不一定有 end；不能把半包当 JSON 或留下永不结算的握手。
+        response.once("aborted", () => fail(new Error("Source Server response interrupted")));
         response.once("error", fail);
         response.once("end", () => {
           try {
@@ -189,6 +199,8 @@ export async function connectWebSocketOverDuplex(
       fail(error);
       return;
     }
+    // 协议初始化抛错时 terminate 也会异步发 error，必须提前有接收者。
+    webSocket.once("error", fail);
     // 原因：隧道 Duplex 可能比普通 TCP 更快交付 upgrade 后首帧。ChannelServer 会在
     // open 回调中同步发送 Initialize；若等 open Promise resolve 后才订阅 message，首帧会丢失，
     // 所有 RPC 永久停在 whenInitialized。必须在等待 open 前建立协议监听。
@@ -204,7 +216,6 @@ export async function connectWebSocketOverDuplex(
       settled = true;
       resolve(webSocket);
     });
-    webSocket.once("error", fail);
     webSocket.once("close", (code, reason) => {
       if (settled) return;
       fail(

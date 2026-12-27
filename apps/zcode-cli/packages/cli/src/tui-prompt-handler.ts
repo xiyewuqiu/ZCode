@@ -28,12 +28,8 @@ import {
   loginForTui,
   logoutForTui,
 } from "./tui-auth.js";
-import {
-  listCustomCommandsForTui,
-  listSessionsForTui,
-  listSkillsForTui,
-  loadCustomCommandForTui,
-} from "./tui-command-data.js";
+import { listWorkspaceCommands, loadWorkspaceCommand } from "./commands/index.js";
+import { listSessionsForTui, listSkillsForTui } from "./tui-command-data.js";
 import {
   currentCliMode,
   readTuiMode,
@@ -337,13 +333,13 @@ export function createTuiSubmitPrompt(
     getLocale: () =>
       app?.getLocale?.() ?? resolveDisplayLocale(activeUiLocale, uiDetectedLocale) ?? startupLocale,
     hasSelectableModels: createTuiModelAvailabilityChecker(getApp),
-    listCustomCommands: () => listCustomCommandsForTui(deps),
+    listCustomCommands: () => listWorkspaceCommands(deps),
     listSessions: () => listSessionsForTui(deps),
     listSkills: () => listSkillsForTui(deps),
     configureApiKey: (options) => configureApiKeyForTui(deps, options),
     login: (options) => loginForTui(deps, options),
     loginBigmodel: (options) => loginBigmodelForTui(deps, options),
-    loadCustomCommand: (name) => loadCustomCommandForTui(deps, name),
+    loadCustomCommand: (name) => loadWorkspaceCommand(deps, name),
     newApp,
     recordInputHistory: async (input, kind) => {
       await app?.recordInputHistory?.(input, kind);

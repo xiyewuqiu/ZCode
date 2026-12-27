@@ -4,8 +4,7 @@ import { resolveServerOsUser } from "@zcode/shared/node";
 import { serve } from "@hono/node-server";
 import { createNodeWebSocket } from "@hono/node-ws";
 import { Hono } from "hono";
-import type { WebSocket } from "ws";
-import type { WebSocketServer } from "ws";
+import type { WebSocket, WebSocketServer } from "ws";
 import {
   Emitter,
   Event,
@@ -23,7 +22,8 @@ import {
   IManagedWorktreeService,
   IProviderProvisioningTargetService,
   IZCodeAgentService,
-  ServiceCollection,
+  type ServiceCollection,
+  type ZCodeAgentV4ClientMode,
 } from "@zcode/services";
 import {
   createServiceLogger,
@@ -48,6 +48,17 @@ export interface CoreHttpServer {
   host: string;
   port: number;
   close: () => Promise<void>;
+}
+
+interface CoreHttpServerOptions {
+  host?: string;
+  port?: number;
+  serverId?: string;
+  ingressToken?: string;
+  hostCapabilityStore?: HostCapabilityStore;
+  workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
+  topicResourcePeers?: TopicResourcePeers;
+  updateGate?: CoreUpdateGate;
 }
 
 const WEBSOCKET_DRAIN_TIMEOUT_MS = 250;
@@ -106,11 +117,62 @@ function wrapWebSocket(ws: WebSocket): ISocket {
   };
 }
 
+// Source 内部 route 已 canonicalize；反向请求必须还原 Desktop 的 stable identity，
+// 否则同一 attachment 会被 registry 判成跨工作区请求。
+function mapResourceChannel(
+  channel: IChannel | undefined,
+  mapper: SourceServerWorkspaceIdentityMapper | undefined,
+): IChannel | undefined {
+  if (!channel || !mapper) return channel;
+  return {
+    async call<T>(command: string, args?: unknown, token?: CancellationToken) {
+      const result = await channel.call<T>(command, mapper.mapOutgoing(args), token);
+      return mapper.mapIncoming(result);
+    },
+    listen<T>(event: string, args?: unknown) {
+      return Event.map(channel.listen<T>(event, mapper.mapOutgoing(args)), (value) =>
+        mapper.mapIncoming(value),
+      );
+    },
+  };
+}
+
+function restrictTerminalChannels(services: ServiceCollection, overrides: Map<string, unknown>): void {
+  // Provisioning envelope 携带跨 Environment 的 Personal 配置与凭据，只允许受信 Desktop Host
+  // 通过 /ws/host 下发；/ws 上的 Web / 手机 replayable 客户端即使知道频道名，也只能拿到抛错 stub，
+  // 不能把凭据写进本 Source Server。
+  if (services.getOptional(IProviderProvisioningTargetService)) {
+    overrides.set(IProviderProvisioningTargetService.channelName, {
+      apply: async () => {
+        throw new Error("Provider Provisioning 仅支持受信 Desktop Host");
+      },
+    });
+  }
+  // 受管 worktree 的创建与设备级管理只给受信 Desktop Host（docs/git/worktree.md §6.1）：/ws 上的
+  // Web / 手机 replayable 客户端没有对应界面，知道频道名也只能拿到抛错 stub，不能创建或删除 worktree。
+  const rejectWorktree = async () => {
+    throw new Error("worktree.desktop-only");
+  };
+  // ProxyChannel 按 RPC 约定把 on + 大写字母开头的属性当作事件订阅：事件给空事件，方法一律拒绝。
+  const noEvent = () => ({ dispose() {} });
+  const stub = new Proxy(
+    {},
+    {
+      get: (_target, key) =>
+        typeof key !== "string" ? undefined : /^on[A-Z]/.test(key) ? noEvent : rejectWorktree,
+    },
+  );
+  if (services.getOptional(IManagedWorktreeService))
+    overrides.set(IManagedWorktreeService.channelName, stub);
+  if (services.getOptional(IManagedWorktreeInventoryService))
+    overrides.set(IManagedWorktreeInventoryService.channelName, stub);
+}
+
 function exposeWebSocket(
   ws: WebSocket,
   services: ServiceCollection,
   updateGate: CoreUpdateGate,
-  clientMode: "desktop-continuous" | "web-remote-replayable",
+  clientMode: ZCodeAgentV4ClientMode,
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper,
   resourcePeers?: TopicResourcePeers,
 ): void {
@@ -127,27 +189,7 @@ function exposeWebSocket(
   const reverseClient =
     clientMode === "desktop-continuous" && resourcePeers ? new ChannelClient(protocol) : undefined;
   const rawResourceChannel = reverseClient?.getChannel(TOPIC_RESOURCE_RELAY_CHANNEL);
-  // Source 内部 route 已 canonicalize；反向请求必须还原 Desktop 的 stable identity，
-  // 否则同一 attachment 会被 registry 判成跨工作区请求。
-  const resourceChannel: IChannel | undefined =
-    rawResourceChannel && workspaceIdentityMapper
-      ? {
-          async call<T>(command: string, args?: unknown, token?: CancellationToken) {
-            const result = await rawResourceChannel.call<T>(
-              command,
-              workspaceIdentityMapper.mapOutgoing(args),
-              token,
-            );
-            return workspaceIdentityMapper.mapIncoming(result);
-          },
-          listen<T>(event: string, args?: unknown) {
-            return Event.map(
-              rawResourceChannel.listen<T>(event, workspaceIdentityMapper.mapOutgoing(args)),
-              (value) => workspaceIdentityMapper.mapIncoming(value),
-            );
-          },
-        }
-      : rawResourceChannel;
+  const resourceChannel = mapResourceChannel(rawResourceChannel, workspaceIdentityMapper);
   const peer = resourceChannel ? resourcePeers?.attach(resourceChannel) : undefined;
   const connectionContext = {
     connectionId: `server-core-ws-${randomUUID()}`,
@@ -169,46 +211,23 @@ function exposeWebSocket(
   if (scope) {
     overrides.set(IZCodeAgentService.channelName, scope.service);
   }
-  // Provisioning envelope 携带跨 Environment 的 Personal 配置与凭据，只允许受信 Desktop Host
-  // 通过 /ws/host 下发；/ws 上的 Web / 手机 replayable 客户端即使知道频道名，也只能拿到抛错 stub，
-  // 不能把凭据写进本 Source Server。
-  if (
-    clientMode !== "desktop-continuous" &&
-    services.getOptional(IProviderProvisioningTargetService)
-  ) {
-    overrides.set(IProviderProvisioningTargetService.channelName, {
-      apply: async () => {
-        throw new Error("Provider Provisioning 仅支持受信 Desktop Host");
-      },
-    });
-  }
-  // 受管 worktree 的创建与设备级管理只给受信 Desktop Host（docs/git/worktree.md §6.1）：/ws 上的
-  // Web / 手机 replayable 客户端没有对应界面，知道频道名也只能拿到抛错 stub，不能创建或删除 worktree。
-  if (clientMode !== "desktop-continuous") {
-    const rejectWorktree = async () => {
-      throw new Error("worktree.desktop-only");
-    };
-    // ProxyChannel 按 RPC 约定把 on + 大写字母开头的属性当作事件订阅：事件给空事件，方法一律拒绝。
-    const noEvent = () => ({ dispose() {} });
-    const stub = new Proxy(
-      {},
-      {
-        get: (_target, key) =>
-          typeof key !== "string" ? undefined : /^on[A-Z]/.test(key) ? noEvent : rejectWorktree,
-      },
-    );
-    if (services.getOptional(IManagedWorktreeService))
-      overrides.set(IManagedWorktreeService.channelName, stub);
-    if (services.getOptional(IManagedWorktreeInventoryService))
-      overrides.set(IManagedWorktreeInventoryService.channelName, stub);
-  }
+  if (clientMode !== "desktop-continuous") restrictTerminalChannels(services, overrides);
+
   const detach = () => {
     if (detachBySocket.get(ws) !== detach) return;
     detachBySocket.delete(ws);
-    if (scope) updateGate.detach(() => scope.dispose());
-    peer?.dispose();
-    reverseClient?.dispose();
-    rawServer.dispose();
+    // scope.dispose 在首个 await 前撤销写权。其余注销也要交给同一排空屏障，
+    // 否则其中一项同步抛错会跳过后面的连接，甚至让已失败的清理收到成功 ACK。
+    updateGate.detach(async () => {
+      const releases = [
+        () => scope?.dispose(),
+        () => peer?.dispose(),
+        () => reverseClient?.dispose(),
+        () => rawServer.dispose(),
+      ];
+      const results = await Promise.allSettled(releases.map(async (release) => release()));
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    });
   };
   detachBySocket.set(ws, detach);
   socket.onClose(detach);
@@ -226,24 +245,16 @@ function exposeWebSocket(
 
 export async function createCoreHttpServer(
   services: ServiceCollection,
-  options: {
-    host?: string;
-    port?: number;
-    serverId?: string;
-    ingressToken?: string;
-    hostCapabilityStore?: HostCapabilityStore;
-    workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
-    topicResourcePeers?: TopicResourcePeers;
-    updateGate?: CoreUpdateGate;
-  } = {},
+  options: CoreHttpServerOptions = {},
 ): Promise<CoreHttpServer> {
   const app = new Hono();
   // 嵌入入口也等待连接注销，但没有实际 Agent 探测器时绝不提供空闲证明。
   const updateGate = options.updateGate ?? new CoreUpdateGate(async () => false, () => true);
   let closing: Promise<void> | undefined;
-  const open = (ws: WebSocket, mode: "desktop-continuous" | "web-remote-replayable") => {
+  const isClosing = () => !!closing || services.lifecycle !== "open";
+  const open = (ws: WebSocket, mode: ZCodeAgentV4ClientMode) => {
     // 请求通过中间件之后、升级完成之前也可能发起停止。
-    if (closing || services.lifecycle !== "open") {
+    if (isClosing()) {
       ws.close(1001, "Server shutting down");
       return;
     }
@@ -251,14 +262,15 @@ export async function createCoreHttpServer(
       exposeWebSocket(ws, services, updateGate, mode, options.workspaceIdentityMapper,
         mode === "desktop-continuous" ? options.topicResourcePeers : undefined);
     } catch (error) {
-      log.error("failed to attach Source Server RPC connection", error);
+      // 修复原因（2026-12-27）：RPC 连接装配没有请求 traceId，错误文案应放在正文而非 trace 前缀。
+      log.error(undefined, "failed to attach Source Server RPC connection", error);
       ws.close(1011, "RPC setup failed");
     }
   };
   const { injectWebSocket, upgradeWebSocket, wss } = createNodeWebSocket({ app });
   const host = options.host ?? "127.0.0.1";
   if (!isLoopbackHost(host)) {
-    // R2 当前只有本机/SSH 隧道入口，Core 尚未接入 token middleware；对外监听必须 fail-closed。
+    // Core 只允许本机或隧道入口；配置 ingress token 也不允许直接对外监听。
     throw new Error(
       `Non-loopback host ${host} requires authentication before the server can listen`,
     );
@@ -283,7 +295,9 @@ export async function createCoreHttpServer(
   // 使用与 packages/server 兼容的 TTL 一次性 store，使有效期和消费语义与返回信息一致。
   const capabilities = options.hostCapabilityStore ?? createHostCapabilityStore();
   app.use("*", async (context, next) => {
-    if (closing) return context.json({ error: "Server shutting down" }, 503);
+    if (isClosing()) {
+      return context.json({ error: "Server shutting down" }, 503);
+    }
     if (!ingressToken) {
       await next();
       return;
@@ -361,10 +375,20 @@ export async function createCoreHttpServer(
       const httpClosed = new Promise<void>((resolve, reject) => {
         server.close((error?: Error) => (error ? reject(error) : resolve()));
       });
-      const outcomes = await Promise.allSettled([httpClosed, closeWebSocketServer(wss), updateGate.drain()]);
+      // WS close 期间仍可能收到最后一次断连。不能让并发启动的 drain 在这次注销登记前就返回。
+      const outcomes = await Promise.allSettled([httpClosed, closeWebSocketServer(wss)]);
+      await updateGate.drain();
       for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
     };
-    return { host, port: address.port, close: () => (closing ??= close()) };
+    return {
+      host,
+      port: address.port,
+      close: () => {
+        updateGate.beginClosing();
+        // 注销可能同步重入；先发布唯一关闭 Promise，再进入 socket 回调。
+        return (closing ??= Promise.resolve().then(close));
+      },
+    };
   } catch (error) {
     server.close();
     throw error;

@@ -5345,6 +5345,68 @@ describe("ZCodeProtocolAgentServer", () => {
     expect(receivedToolDisallowlist).toBeUndefined();
   });
 
+  it("旧写经过同一个 Inbox：配置挡住发送但不挡 stop，重试原样返回旧回执", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const sendInput = vi.fn<ZCodeApp["sendInput"]>().mockResolvedValue({ kind: "rejected", reason: "no_active_turn" });
+    const server = new ZCodeProtocolAgentServer({
+      cwd: workspace.workspacePath,
+      createZCodeApp: (options) => {
+        const app = createFakeApp(options, { sendInput });
+        return { ...app, setMode: async (mode) => {
+          entered.resolve();
+          await release.promise;
+          return app.setMode(mode);
+        } };
+      },
+    });
+    const sessionId = "legacy-admission";
+    const gateway = (server as unknown as { context: ZCodeProtocolAgentServerContext }).context.v4Gateway!;
+    const admission = vi.spyOn(gateway, "handleLegacyCommand");
+    await requestResult(server, { id: 1, method: zcodeProtocolMethods.sessionCreate, params: { workspace, sessionId } });
+    const config = requestResult(server, { id: 2, method: zcodeProtocolMethods.sessionSetMode, params: { sessionId, mode: "plan" } });
+    await entered.promise;
+    const params = { sessionId, inputId: "legacy-1", content: "hello" };
+    const send = { id: 3, method: zcodeProtocolMethods.sessionSend, params };
+    const pending = requestResult(server, send);
+    try {
+      expect(await requestResult(server, { id: 4, method: zcodeProtocolMethods.sessionStop, params: { sessionId } })).toEqual({});
+      expect(admission.mock.calls.map(([command]) => command.method)).toEqual([
+        zcodeProtocolMethods.sessionCreate, zcodeProtocolMethods.sessionSetMode, zcodeProtocolMethods.sessionSend,
+      ]);
+      expect(sendInput).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+    }
+    zcodeSessionStateSnapshotSchema.parse(await config);
+    const receipt = await pending;
+    expect(receipt).toEqual({ accepted: true, sessionId, stateRevision: expect.any(Number) });
+    expect(await requestResult(server, { ...send, id: 5 })).toEqual(receipt);
+    expect(await server.handleMessage({ ...send, id: 6, params: { ...params, content: "changed" } }))
+      .toMatchObject({ error: { code: -32009, data: { reasonCode: "proto.commandConflict" } } });
+    expect(sendInput).toHaveBeenCalledTimes(1);
+  });
+
+  it("旧 compact 与 goal 按 inputId 重放结构化回执，RPC id 可复用", async () => {
+    const submitPrompt = vi.fn<ZCodeApp["submitPrompt"]>().mockResolvedValue({} as never);
+    const clearTarget = vi.fn(async () => true);
+    const server = new ZCodeProtocolAgentServer({
+      cwd: workspace.workspacePath,
+      createZCodeApp: (options) => createFakeApp(options, { submitPrompt, clearTarget }),
+    });
+    const sessionId = "legacy-receipts";
+    await requestResult(server, { id: 1, method: zcodeProtocolMethods.sessionCreate, params: { workspace, sessionId } });
+    const goal = { id: 2, method: zcodeProtocolMethods.sessionGoal, params: { sessionId, inputId: "clear", action: "clear" } };
+    const cleared = zcodeSessionGoalResultSchema.parse(await requestResult(server, goal));
+    expect(await requestResult(server, { ...goal, id: 3 })).toEqual(cleared);
+    expect(clearTarget).toHaveBeenCalledTimes(1);
+    const compact = { id: 2, method: zcodeProtocolMethods.sessionCompact, params: { sessionId, inputId: "compact" } };
+    const accepted = zcodeSessionCompactResultSchema.parse(await requestResult(server, compact));
+    expect(accepted.compact?.state).toBe("accepted");
+    expect(await requestResult(server, { ...compact, id: 4 })).toEqual(accepted);
+    expect(submitPrompt).toHaveBeenCalledTimes(1);
+  });
+
   it("emits prompt_completed after the active prompt lock is released", async () => {
     let sessionId = "";
     let secondSendDuringCompleted: Promise<unknown> | undefined;

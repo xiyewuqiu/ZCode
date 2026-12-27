@@ -4,7 +4,7 @@ import {
   ZCODE_AGENT_PROVIDER,
   type ZCodeTaskMeta,
 } from "@zcode/shared";
-import type { SessionsIndexReconcileResult } from "@zcode/shared/zcode-protocol-v4";
+import type { SessionSummary, SessionsIndexReconcileResult } from "@zcode/shared/zcode-protocol-v4";
 import type {
   TaskFactChange,
   TaskFactSource,
@@ -20,6 +20,26 @@ export type {
   TaskFactTarget,
   TaskFactMutation,
 } from "#src/task-facts/contract.js";
+
+// 对账和摘要都可能先触发首次入库。共用 CLI 身份与父子关系，活动时间由各自协议字段提供。
+function projectTaskMeta(
+  workspace: TaskWorkspace,
+  fact: Pick<SessionSummary, "sessionId" | "parentSessionId" | "title" | "createdAt">,
+  updatedAt: number,
+): ZCodeTaskMeta {
+  return {
+    workspacePath: workspace.workspacePath,
+    workspaceIdentity: workspace.workspaceIdentity,
+    taskId: fact.sessionId,
+    traceId: generateTraceId(fact.sessionId),
+    title: fact.title,
+    createdAt: fact.createdAt,
+    updatedAt,
+    mode: "default",
+    provider: ZCODE_AGENT_PROVIDER,
+    ...(fact.parentSessionId ? { forkedFromTaskId: fact.parentSessionId } : {}),
+  };
+}
 
 export function createTaskFacts(options: {
   store: TaskFactStore;
@@ -50,17 +70,7 @@ export function createTaskFacts(options: {
       const before = publish ? await store.getTaskMeta(task) : null;
       if (!current()) return;
       const meta = await store.applyCliFacts({
-        meta: {
-          ...task,
-          traceId: generateTraceId(fact.sessionId),
-          title: fact.title,
-          createdAt: fact.createdAt,
-          updatedAt: fact.updatedAt,
-          mode: "default",
-          provider: ZCODE_AGENT_PROVIDER,
-          // 对账可能先于摘要完成首次入库；两条路径必须保留相同的父子关系。
-          ...(fact.parentSessionId ? { forkedFromTaskId: fact.parentSessionId } : {}),
-        },
+        meta: projectTaskMeta(task, fact, fact.updatedAt),
         titleSource: fact.titleSource,
         lastOutcome: fact.lastOutcome,
         deleted: fact.deleted,
@@ -85,19 +95,8 @@ export function createTaskFacts(options: {
     async ingest(target, summary) {
       refreshes.delete(key({ ...target, taskId: summary.sessionId }));
       const lastOutcome = summary.lastOutcome;
-      const meta: ZCodeTaskMeta = {
-        taskId: summary.sessionId,
-        traceId: generateTraceId(summary.sessionId),
-        title: summary.title,
-        workspacePath: target.workspacePath,
-        workspaceIdentity: target.workspaceIdentity,
-        createdAt: summary.createdAt,
-        updatedAt: summary.lastActivityAt,
-        mode: "default",
-        provider: ZCODE_AGENT_PROVIDER,
-        ...(summary.parentSessionId ? { forkedFromTaskId: summary.parentSessionId } : {}),
-        ...(lastOutcome ? { status: lastOutcome === "error" ? "error" : "completed" } : {}),
-      };
+      const meta = projectTaskMeta(target, summary, summary.lastActivityAt);
+      if (lastOutcome) meta.status = lastOutcome === "error" ? "error" : "completed";
       return store.applyCliFacts({ meta, titleSource: summary.titleSource, lastOutcome });
     },
     async removed(target) {

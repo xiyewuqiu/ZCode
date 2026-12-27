@@ -33,7 +33,7 @@ export function createProtocolTopicResourcePort(
     async read(request, options) {
       options.signal.throwIfAborted();
       const requestId = randomUUID();
-      // 原因：Core trace 含 sessionId 等额外字段，原样发送会让 Host 严格校验失败并断开整个 CLI。
+      // 修复原因：Core trace 含 sessionId 等额外字段，原样发送会让 Host 严格校验失败并断开整个 CLI。
       const trace = options.trace ? protocolTraceFromTraceContext(options.trace) : undefined;
       const cancel = async () => {
         try {
@@ -44,7 +44,7 @@ export function createProtocolTopicResourcePort(
             { timeoutMs: RESOURCE_TIMEOUT_MS, trace },
           );
         } catch {
-          // 原因：断连时 requestClient 会同步抛错，不能从 abort listener 冒泡并终止 CLI。
+          // 修复原因：断连时 requestClient 会同步抛错，不能从 abort listener 冒泡并终止 CLI。
           // 取消是尽力通知；原读取请求仍保留取消／断连错误，不重连或重新执行。
         }
       };

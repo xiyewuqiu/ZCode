@@ -19,7 +19,7 @@ import {
   normalizeReasoning,
   normalizeSources,
   normalizeToolResults,
-  normalizeUsage,
+  normalizeFinishUsage,
 } from "./runner-normalization.js";
 import { stringMetadata } from "./runner-record.js";
 import type {
@@ -143,7 +143,7 @@ export function recordGenerateTextDebug(input: {
             toolCalls: input.normalizedToolCalls,
             toolResults: normalizeToolResults(input.result, input.normalizedToolCalls),
             sources: normalizeSources(input.result),
-            usage: normalizeUsage(input.result.totalUsage ?? input.result.usage),
+            usage: normalizeFinishUsage(input.result),
           }
         : undefined,
       sessionId: stringMetadata(metadata.sessionId),
@@ -252,7 +252,7 @@ export async function recordStreamTextDebug(input: {
               toolCalls: input.normalizedToolCalls,
               toolResults: normalizeToolResults(syntheticResult, input.normalizedToolCalls),
               sources: normalizeSources(syntheticResult),
-              usage: normalizeUsage(aggregate.usage),
+              usage: normalizeFinishUsage(aggregate),
             }
           : undefined,
         sessionId: stringMetadata(metadata.sessionId),
@@ -311,7 +311,8 @@ interface StreamModelIOAggregate {
   sources?: unknown;
   text?: unknown;
   toolResults?: unknown;
-  usage?: Parameters<typeof normalizeUsage>[0];
+  totalUsage?: unknown;
+  usage?: unknown;
 }
 
 // StreamTextResult 的聚合字段都是 promise，逐个 best-effort 解析(失败回退 undefined)。
@@ -364,7 +365,8 @@ async function resolveStreamModelIOAggregate(
     text,
     reasoning,
     finishReason,
-    usage: (totalUsage ?? usage) as StreamModelIOAggregate["usage"],
+    totalUsage,
+    usage,
     toolResults,
     sources,
     providerMetadata,

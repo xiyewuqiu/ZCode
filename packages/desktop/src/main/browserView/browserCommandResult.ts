@@ -1,21 +1,49 @@
-import type { BrowserCommandResult } from "@zcode/shared";
+import type { BrowserCommandResult, BrowserErrorCode } from "@zcode/shared";
+
+export const BROWSER_COMMAND_ERROR_CODES = {
+  backendUnavailable: "backend_unavailable",
+  capabilityUnsupported: "capability_unsupported",
+  duplicateRequestId: "duplicate_request_id",
+  referenceNotFound: "ref_not_found",
+  navigationBlocked: "navigation_blocked",
+  timeout: "timeout",
+  rendererUnreachable: "renderer_unreachable",
+  cancelled: "cancelled",
+  executionError: "execution_error",
+} as const satisfies Record<string, BrowserErrorCode>;
+
+type BrowserCommandError = NonNullable<BrowserCommandResult["error"]>;
 
 export type BrowserCommandDone = (
   partial: Omit<BrowserCommandResult, "elapsedMs">,
 ) => BrowserCommandResult;
 
-/** 构造 ref 未找到的结构化错误（提示先 snapshot）。 */
-export function refNotFound(ref: string): Omit<BrowserCommandResult, "elapsedMs"> {
+export function buildBrowserCommandError(
+  code: BrowserErrorCode,
+  message: string,
+  sideEffect?: BrowserCommandError["sideEffect"],
+): Omit<BrowserCommandResult, "elapsedMs"> {
   return {
     ok: false,
     error: {
-      code: "ref_not_found",
-      message: `ref ${ref} not found (take a fresh snapshot() first)`,
+      code,
+      message,
+      ...(sideEffect ? { sideEffect } : {}),
     },
   };
 }
 
+/** 构造 ref 未找到的结构化错误（提示先 snapshot）。 */
+export function buildReferenceNotFoundResult(ref: string): Omit<BrowserCommandResult, "elapsedMs"> {
+  return buildBrowserCommandError(
+    BROWSER_COMMAND_ERROR_CODES.referenceNotFound,
+    `ref ${ref} not found (take a fresh snapshot() first)`,
+  );
+}
+
 /** 构造 execution_error 结构化结果的便捷函数。 */
-export function executionError(message: string): Omit<BrowserCommandResult, "elapsedMs"> {
-  return { ok: false, error: { code: "execution_error", message } };
+export function buildExecutionErrorResult(
+  message: string,
+): Omit<BrowserCommandResult, "elapsedMs"> {
+  return buildBrowserCommandError(BROWSER_COMMAND_ERROR_CODES.executionError, message);
 }

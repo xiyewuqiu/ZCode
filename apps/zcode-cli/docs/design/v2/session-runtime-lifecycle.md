@@ -2,6 +2,17 @@
 
 本规格统一 app-server 内单个 session 的运行实例管理。持久会话、消息、执行状态、goal、CommandInbox 和订阅投影继续由各自 owner 管理。释放实例不删除会话；会取消实例拥有的执行，但不替代“停止生成”接口及其产品语义。
 
+## 重启的成功回执
+
+```text
+原 flight（含排队接管）→ 物化并绑定原 record → 独占恢复、核对在册与存在性
+  → ready → 为本 flight 的挂接者固定 generation → 同一个 Promise 成功
+  → 连接各自复核 workspace 与原代 → 仅仍在册的 ready 原代可收 settled
+释放 / discard → 摘除、排空执行引用、归还原 presence → 弱标记原对象 → unloaded
+```
+
+`ready` 只代表新实例可用，不代表旧执行续跑。已有历史首帧、持久执行检查点、模型提示都不能签发准入或用户确认。验收覆盖先登记的成功观察者重入、已排队物化期间同连接加入、失败预留共享拒绝、旧对象被重新入册和空实例不得触发重载。
+
 ## 状态与唯一写者
 
 CLI 的 SessionLifecycleController 是每个 session 生命周期的唯一写者。Host/UI 只能查询和发起操作，不持久化生命周期，不用超时或 registry 是否存在猜测 ready。状态保存在当前 Agent 进程内。
@@ -117,9 +128,13 @@ flowchart LR
 - 关键资源错误与超时可观察；所有独立资源仍执行关闭。
 - 原有冷恢复、桌面 continuous、手机 replayable、工作/队列/订阅保护用例继续通过。
 
-## 终端挂接 External API v1
+## 终端挂接 External API v1 / v2
 
 适用入口与路由优先级见[命令行参考](../../usage/02-cli-reference.md#接入已运行的执行服务)。不创建第二套发现文件、执行服务或权限代理。
+
+- 终端向 `/v1/hello` 声明共享协议区间 `[1, 2]`，路径不决定版本。v1 不公布或授予整组 `sessions.write`，已有会话仍按 `input.write` 提交；v2 创建首输入需这两项能力。终端不发 stop，不用 turn ID 推导原执行号。
+- `--service --list-sessions` 只协商 `sessions.read`，与 TUI 选择器、`--continue` 复用独立任务筛选；显式服务、远端、只读或挂接与 `--standalone` 互斥。服务 `attach` / `--resume` 的原始会话号含空白时在 hello 前拒绝，直接绑定读取也不得修剪后请求其他目标。
+- 断线封写 → 用户 `/reconnect` → 新握手、原工作区与原会话重新绑定、补齐快照 → 替换旧观察者。失败保留封写视图，允许用户再次明确重连，不自动重试、重选最近任务或补发输入；拒写、只读或结果未知不得借重连升级。
 
 ```text
 启动环境 → 选定 standalone 或已配置的回环 External API（握手前固定）

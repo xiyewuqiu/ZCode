@@ -7,6 +7,8 @@
  * 这些是整个 IPC 框架的地基，所有上层模块都依赖它们。
  */
 
+import { emitRPCLog } from "./logger.js";
+
 // ============================================================================
 // Disposable - 资源释放模式
 // ============================================================================
@@ -24,17 +26,17 @@ export function disposeSafely(item: IDisposable | undefined | null): void {
   try {
     item?.dispose();
   } catch (error) {
-    console.error("RPC cleanup failed", error);
+    emitRPCLog("error", "RPC cleanup failed", error);
   }
 }
 
 function once(fn: () => void): () => void {
-  let called = false;
+  // 长寿命 Store 可能仍持有已退订的句柄；执行前断开闭包，既防重入也释放旧连接和监听器。
+  let pending: (() => void) | undefined = fn;
   return () => {
-    if (!called) {
-      called = true;
-      fn();
-    }
+    const run = pending;
+    pending = undefined;
+    run?.();
   };
 }
 
@@ -48,7 +50,7 @@ export class DisposableStore implements IDisposable {
 
   add<T extends IDisposable>(item: T): T {
     if (this.isDisposed) {
-      console.warn("Adding to a disposed DisposableStore");
+      emitRPCLog("warn", "Adding to a disposed DisposableStore");
       item.dispose();
       return item;
     }
@@ -251,7 +253,7 @@ export class Relay<T> implements IDisposable {
 
 /**
  * EventMultiplexer 聚合多个事件源为一个事件。
- * IPCServer 的 getMulticastEvent 用它来聚合所有客户端的同名事件。
+ * IPCServer 的事件过滤路由用它合并所有匹配客户端的事件流。
  */
 export class EventMultiplexer<T> implements IDisposable {
   private readonly emitter = new Emitter<T>();

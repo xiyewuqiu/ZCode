@@ -26,14 +26,12 @@ export function wrapStdio(): ISocket {
   process.stdin.on("data", (chunk: Buffer) => {
     onData.fire(VSBuffer.wrap(new Uint8Array(chunk)));
   });
-  process.stdin.on("end", () => {
+  const notifyClosed = (): void => {
     onClose.fire();
     onEnd.fire();
-  });
-  process.stdin.on("error", () => {
-    onClose.fire();
-    onEnd.fire();
-  });
+  };
+  process.stdin.on("end", notifyClosed);
+  process.stdin.on("error", notifyClosed);
 
   return {
     onData: onData.event,

@@ -262,7 +262,7 @@ active context 的裁剪、summary 生成、boundary 持久化和 resume/replay 
 - `time_based`：main/root session 中，距离最近 assistant 完成超过默认 60 分钟时，清理旧 compactable tool result，至少保留最近 1 个，默认保留最近 5 个。
 - `token_pressure`：active context 超过 local microcompact 阈值时，清理旧 compactable tool result；阈值应低于 full auto compact 阈值，避免 summary 过早触发。
 - `microcompact_boundary` 事件记录 trigger、strategy、pre/post token estimate、tokensSaved、clearedToolCallIds、keptToolCallIds、traceId 和 turnId。
-- local microcompact 成功后替换内存 `messageHistory` 的 provider-visible messages，但保留最近 assistant 的 provider usage baseline（按反向扫描找最近 usage），属于有意接受的近似计算。session store 保留原始 tool part，resume 后再次按 policy 投影。
+- local microcompact 只改写内存 `messageHistory` 的模型可见投影。首次改写位置之后的 assistant 用量不再覆盖新前缀，仅在活跃副本中失效；回溯此前仍有效的窗口锚点并估算增量，没有锚点就完整估算。session store 保留原始 tool part 和用量，resume 后再次按 policy 投影。见 [当前计量和安全边界](./README.md)。
 
 再后置做 provider cache edit/reference：
 

@@ -12,6 +12,27 @@ export interface ProviderSource<TSnapshot> {
   onDidChange(listener: (reason: string) => void): () => void;
 }
 
+export interface RefreshWaiter<TSnapshot> {
+  readonly generation: number;
+  readonly resolve: (snapshot: TSnapshot) => void;
+  readonly reject: (error: unknown) => void;
+}
+
+// Account 与 Registry 各自持有等待者和刷新代际。只结算本轮覆盖的请求，不接管刷新调度。
+export function settleRefreshWaiters<TSnapshot>(
+  waiters: RefreshWaiter<TSnapshot>[],
+  generation: number,
+  outcome: { snapshot: TSnapshot } | { error: unknown },
+): void {
+  const remaining: RefreshWaiter<TSnapshot>[] = [];
+  for (const waiter of waiters) {
+    if (waiter.generation > generation) remaining.push(waiter);
+    else if ("snapshot" in outcome) waiter.resolve(outcome.snapshot);
+    else waiter.reject(outcome.error);
+  }
+  waiters.splice(0, waiters.length, ...remaining);
+}
+
 export interface ProviderConfigSnapshot {
   readonly revision: string;
   readonly zcodeBuiltinRevision: string;
@@ -98,7 +119,7 @@ export class MutableAccountProviderConfigSource implements ProviderSource<Accoun
   }
 }
 
-function freezeAccountProviderConfigSnapshot(
+export function freezeAccountProviderConfigSnapshot(
   snapshot: AccountProviderConfigSnapshot,
 ): AccountProviderConfigSnapshot {
   return Object.freeze({

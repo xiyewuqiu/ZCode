@@ -24,8 +24,15 @@ import { isWorkspaceTab } from "@/store/tabStore.js";
 
 const REMOTE_WORKSPACE_SESSION_LIMIT = 20;
 
+export type CommitRemoteWorkspaceSessionMutation = (
+  mutation: RemoteWorkspaceSessionMutation,
+  isCurrent?: () => boolean | Promise<boolean>,
+) => Promise<RemoteWorkspaceSessionEntry | undefined>;
+
 interface RemoteWorkspaceSessionMutation {
   entry: RemoteWorkspaceSessionEntry;
+  previousEntry: RemoteWorkspaceSessionEntry | null;
+  baseRemoteSessions: readonly RemoteWorkspaceSessionEntry[];
   nextRemoteSessions: RemoteWorkspaceSessionEntry[];
   credentialsToSave: {
     key: string;
@@ -354,8 +361,21 @@ export function removeRemoteWorkspaceSessionEntries(
 
   return {
     nextRemoteSessions,
-    credentialKeysToDelete: [...credentialKeysToDelete],
+    credentialKeysToDelete: unreferencedCredentialKeys(credentialKeysToDelete, nextRemoteSessions),
   };
+}
+
+// 旧线路与已识别身份可能仍引用同一个历史凭据。移除其中一个入口不等于最后引用消失。
+export function unreferencedCredentialKeys(
+  candidates: Iterable<string>,
+  retained: readonly RemoteWorkspaceSessionEntry[],
+): string[] {
+  const keys = new Set(candidates);
+  if (keys.size === 0) return [];
+  for (const session of retained) {
+    for (const key of collectOwnedRemoteWorkspaceCredentialKeys(session.target)) keys.delete(key);
+  }
+  return [...keys];
 }
 
 export function buildRemoteWorkspaceSessionMutation(params: {
@@ -416,56 +436,6 @@ export function buildRemoteWorkspaceSessionMutation(params: {
         : undefined,
     ...(lastConnectionErrorCode ? { lastConnectionErrorCode } : {}),
   };
-  // Bug 原因：Host 绑定 stable identity 后，旧 route entry 与新 entry 的 key 不同，
-  // 通用 upsert 会把两条都保留。已经通过 target/alias 证明的 currentEntry 就是被换代对象，
-  // 必须先移除再按 stable key 插入。
-  const nextRemoteSessions = upsertRemoteWorkspaceSessionEntries(
-    currentEntry
-      ? params.remoteSessions.filter((entry) => entry !== currentEntry)
-      : params.remoteSessions,
-    nextEntry,
-  );
-  const nextRemoteWorkspaceKeys = new Set(
-    nextRemoteSessions.map((entry) => buildWorkspaceSessionKey(entry)),
-  );
-  const credentialKeysToDelete = new Set<string>();
-  const previousCredentialKeys = new Set(
-    currentEntry ? collectOwnedRemoteWorkspaceCredentialKeys(currentEntry.target) : [],
-  );
-  const nextCredentialKeys = new Set(collectOwnedRemoteWorkspaceCredentialKeys(nextSnapshot));
-  const sourceServerOwnedCredentials =
-    parseRemoteWorkspaceIdentity(workspaceKey)?.kind === "server";
-  const preservesRollbackCredential = (credentialKey: string): boolean =>
-    sourceServerOwnedCredentials &&
-    credentialKey.startsWith("remote-workspace:remote:") &&
-    !credentialKey.includes(":remote:server:");
-
-  for (const previousCredentialKey of previousCredentialKeys) {
-    if (
-      !nextCredentialKeys.has(previousCredentialKey) &&
-      !preservesRollbackCredential(previousCredentialKey)
-    ) {
-      credentialKeysToDelete.add(previousCredentialKey);
-    }
-  }
-
-  for (const removedEntry of params.remoteSessions) {
-    if (removedEntry === currentEntry) {
-      // currentEntry 的凭据差异已在 previousCredentialKeys 分支处理；
-      // 无显式 identity 的旧 entry 不能再被当成「被容量裁剪」重复删除凭据。
-      continue;
-    }
-    if (nextRemoteWorkspaceKeys.has(buildWorkspaceSessionKey(removedEntry))) {
-      continue;
-    }
-
-    for (const credentialKey of collectOwnedRemoteWorkspaceCredentialKeys(removedEntry.target)) {
-      if (!preservesRollbackCredential(credentialKey)) {
-        credentialKeysToDelete.add(credentialKey);
-      }
-    }
-  }
-
   const credentialsToSave: { key: string; value: string }[] = [];
 
   if (
@@ -506,9 +476,56 @@ export function buildRemoteWorkspaceSessionMutation(params: {
 
   return {
     entry: nextEntry,
+    previousEntry: currentEntry,
+    baseRemoteSessions: params.remoteSessions,
+    // 修复原因（2026-12-27）：失败项沿用旧快照，不能把本次尝试的授权写入旧快照引用的存储位置。
+    credentialsToSave: params.lastConnectionStatus === "failed" ? [] : credentialsToSave,
+    ...projectRemoteWorkspaceSessionChange(params.remoteSessions, currentEntry, nextEntry),
+  };
+}
+
+export function rebaseRemoteWorkspaceSessionMutation(
+  mutation: RemoteWorkspaceSessionMutation,
+  remoteSessions: RemoteWorkspaceSessionEntry[],
+) {
+  // 修复原因（2026-12-27）：异步保存时另一条记录可先提交，整份写回会丢失更新或复活已删除项。
+  // 原条目被替换/移除，或换键目标已被别人占用时，本请求失效；否则只合并这一次变更。
+  if (mutation.baseRemoteSessions === remoteSessions) return mutation;
+  const { previousEntry, entry } = mutation;
+  const key = buildWorkspaceSessionKey(entry);
+  const ownerOfKey = (entries: readonly RemoteWorkspaceSessionEntry[]) =>
+    entries.find((candidate) => buildWorkspaceSessionKey(candidate) === key);
+  if ((previousEntry && !remoteSessions.includes(previousEntry)) ||
+      ownerOfKey(remoteSessions) !== ownerOfKey(mutation.baseRemoteSessions)) {
+    return undefined;
+  }
+  return projectRemoteWorkspaceSessionChange(remoteSessions, previousEntry, entry);
+}
+
+function projectRemoteWorkspaceSessionChange(
+  remoteSessions: RemoteWorkspaceSessionEntry[],
+  previousEntry: RemoteWorkspaceSessionEntry | null,
+  entry: RemoteWorkspaceSessionEntry,
+) {
+  // Host 确认换键后只替换已核对过的旧对象；保留排序、容量和仍被其它快照引用的自有项。
+  const nextRemoteSessions = upsertRemoteWorkspaceSessionEntries(
+    previousEntry ? remoteSessions.filter((candidate) => candidate !== previousEntry) : remoteSessions,
+    entry,
+  );
+  const retained = new Set(nextRemoteSessions);
+  const sourceOwned = parseRemoteWorkspaceIdentity(buildWorkspaceSessionKey(entry))?.kind === "server";
+  const removedKeys = new Set<string>();
+  for (const previous of remoteSessions) {
+    if (retained.has(previous)) continue;
+    for (const key of collectOwnedRemoteWorkspaceCredentialKeys(previous.target)) {
+      // 稳定身份接管后，旧版仍需使用旧线路的回滚引用。
+      if (sourceOwned && key.startsWith("remote-workspace:remote:") && !key.includes(":remote:server:")) continue;
+      removedKeys.add(key);
+    }
+  }
+  return {
     nextRemoteSessions,
-    credentialsToSave,
-    credentialKeysToDelete: [...credentialKeysToDelete],
+    credentialKeysToDelete: unreferencedCredentialKeys(removedKeys, nextRemoteSessions),
   };
 }
 

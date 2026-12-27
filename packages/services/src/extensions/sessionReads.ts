@@ -29,7 +29,7 @@ import {
   type ConversationTopicWireCandidate,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { ServiceLogger } from "#src/logger/serviceLogger.js";
-import type { IZCodeAgentService, ZCodeAgentWorkspaceTarget } from "#src/zcode-agent/zcodeAgent.js";
+import type { IZCodeAgentService, ZCodeAgentWorkspaceTarget } from "#src/zcode-agent/index.js";
 import {
   createZCodeAgentConnectionScope,
   type ZCodeAgentConnectionScope,

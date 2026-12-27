@@ -31,7 +31,8 @@ import { createPopplerPdfDocumentAdapter } from "@zcode/adapters/pdf";
 import { createNodeSessionMailboxAdapter } from "@zcode/adapters/mailbox";
 import { createNodeContextSourceAdapter } from "@zcode/adapters/context";
 import { createMcpAdapter } from "@zcode/adapters/mcp";
-import { createNodePluginAdapter } from "@zcode/adapters/plugins";
+import { createNodePluginAdapter, discoverNodePlugins } from "@zcode/adapters/plugins";
+import { createNodeSkillAdapter } from "@zcode/adapters/skills";
 import {
   AgentRuntime,
   normalizeAgentProfiles,
@@ -107,6 +108,9 @@ import {
 } from "./runtime-config.js";
 import { createOfficialPluginPreparation } from "./bundled-plugins.js";
 import { resolveBundledSkillRoots } from "./bundled-skills.js";
+import { collectDynamicWorkflowDisabledSkillPaths } from "./dynamic-workflow-gate.js";
+import { collectDisabledPaths } from "../skill-command-overrides.js";
+import { resolveEffectiveMcpConfiguration } from "../mcp-config.js";
 import { resolveMcpNodeFallbackProvider } from "./mcp-node-fallback.js";
 import { createWorkspaceHookRuntimeSecurity } from "./workspace-hook-trust.js";
 import { createScriptWorkflowBridge } from "./script-workflow-methods.js";
@@ -276,10 +280,11 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
   let standaloneSessionControl: CliSessionControlRuntime | undefined;
   let ownedSessionStore: Awaited<ReturnType<typeof openStartupSessionStore>> | undefined;
   let releaseAppReservation: (() => Promise<void>) | undefined;
-  let mcpConfigurationSource:
-    | Awaited<ReturnType<typeof createAppMcpConfigurationSource>>
-    | undefined;
+  const startup = new AbortController();
+  let mcpSourcePending: ReturnType<typeof createAppMcpConfigurationSource> | undefined;
   let skillCatalogPending: ReturnType<typeof createAppSkillPort> | undefined;
+  let ownedMcpPort: ZCodeAppOptions["mcpPort"];
+  let ownedExecutionPort: ZCodeAppOptions["executionPort"];
   // 协议入口注入进程 owner；独立 CLI 只补齐缺少的资源。未注入端口时 discoverNodePlugins
   // 会在每次发现时新建并销毁 adapter，导致后台根和管理查询无法复用只读解析材料。
   const standalone = options.standaloneSessionControl || options.sessionControl?.kind === "cli";
@@ -305,29 +310,49 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       cliStorageRoot,
       resolveZCodeRuntimeEnv(options.env ?? process.env) === "development",
     );
-    // 初始化与父轮必须使用同一 Host 来源，避免 CLI storage.dir 的另一份定义在首轮消失。
-    const hostSubagentSnapshot = await options.readSubagentRuntimeConfig?.({
-      signal: new AbortController().signal,
-      traceContext,
-    });
-    const zcodeSubagentProfileOutcome = hostSubagentSnapshot
-      ? subagentProfilesFromSnapshot(hostSubagentSnapshot)
-      : await loadZCodeAgentProfiles({
+    // Host/本地定义与本会话发现互不依赖。只在合并模板时会合，不能让慢 Host 拖过预热的准入窗口。
+    const readProfiles = async () => {
+      const snapshot = await options.readSubagentRuntimeConfig?.({ signal: startup.signal, traceContext });
+      startup.signal.throwIfAborted();
+      const profiles = snapshot
+        ? subagentProfilesFromSnapshot(snapshot)
+        : await loadZCodeAgentProfiles({
+            logger,
+            storageRoot,
+            workingDirectory,
+            additionalDirectories: options.additionalDirectories,
+          });
+      return { profiles, snapshot };
+    };
+    const [{ profiles: zcodeSubagentProfileOutcome, snapshot: hostSubagentSnapshot }, pluginOutcome] =
+      await Promise.all([
+        readProfiles(),
+        resolveStartupPlugins({
+          cliStorageRoot,
+          configResult,
+          env: options.env,
           logger,
-          storageRoot,
+          options: {
+            ...pluginOptions,
+            pluginDiscovery: {
+              async discoverPlugins(request, operation) {
+                // 项目信任读取期间也可能降级或启动失败。借用端口不能替当前 App 做准入，
+                // 且启动入口会改写 skillRoots，不能直接把共享只读快照交给它。
+                startup.signal.throwIfAborted();
+                operation?.signal?.throwIfAborted();
+                const outcome = pluginOptions.pluginDiscovery
+                  ? await pluginOptions.pluginDiscovery.discoverPlugins(request, operation)
+                  : await discoverNodePlugins(request, operation);
+                return { ...outcome };
+              },
+            },
+          },
+          startupTimer,
           workingDirectory,
-          additionalDirectories: options.additionalDirectories,
-        });
+        }),
+      ]);
     const zcodeSubagentProfiles = zcodeSubagentProfileOutcome.profiles;
-    const pluginOutcome = await resolveStartupPlugins({
-      cliStorageRoot,
-      configResult,
-      env: options.env,
-      logger,
-      options: pluginOptions,
-      startupTimer,
-      workingDirectory,
-    });
+    const degraded = pluginOutcome.diagnostics.some(({ code }) => code === "plugin_startup_timeout");
     // 随 CLI 内置的技能包（dynamic-workflows 等）：不属于任何插件，用户无法停用或卸载。
     const bundledSkillRoots = resolveBundledSkillRoots({ cliStorageRoot, logger });
     const pluginTemplates = loadPluginAgentTemplates({ logger, plugins: pluginOutcome.plugins });
@@ -460,9 +485,23 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       ? undefined
       : readProjectPermissionMode(localSettingStore, projectID);
     const browserControlPort = options.browserControlPort;
-    // 与 MCP 配置源并发获取：两者各自读盘，互不等待。注入 skillPort（测试）时不建实时目录。
+    // 超时后实时源会绕过已降级的发现流程，重新读取插件清单。仅使用本会话非插件快照。
+    const skillsEnabled = configResult.config.features.skill && configResult.config.skills.enabled;
+    const fallbackSkillPort = degraded && skillsEnabled && !options.skillPort
+      ? createNodeSkillAdapter({
+          homeDirectory: resolvePath("~/"),
+          additionalDirectories: options.additionalDirectories,
+          extraRoots: configResult.config.skills.roots,
+          extraResolvedRoots: [...bundledSkillRoots],
+          disabledPaths: [
+            ...collectDisabledPaths(configResult.config.skillOverrides),
+            ...(options.runtimeConfig?.dynamicWorkflowEnabled === false
+              ? collectDynamicWorkflowDisabledSkillPaths(bundledSkillRoots) : []),
+          ],
+        })
+      : undefined;
     skillCatalogPending =
-      configResult.config.features.skill && configResult.config.skills.enabled && !options.skillPort
+      !degraded && skillsEnabled && !options.skillPort
         ? createAppSkillPort({
             options,
             configResult,
@@ -473,9 +512,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
             logger,
           })
         : undefined;
-    // 先挂上处理，MCP 获取失败时 skill 目录的拒绝不成为未处理的 rejection。
-    skillCatalogPending?.catch(() => undefined);
-    mcpConfigurationSource = await createAppMcpConfigurationSource({
+    mcpSourcePending = degraded ? undefined : createAppMcpConfigurationSource({
       options,
       configResult,
       runtimeFeatures: pluginRuntimeFeatures,
@@ -495,9 +532,16 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
           })));
       },
     });
-    const catalogSkillPort = await skillCatalogPending;
-    const configuredMcpServers =
-      mcpConfigurationSource?.getSnapshot().servers ?? options.runtimeConfig?.mcp?.servers ?? {};
+    // 先失败的一侧必须立即触发收尾；两个原始 promise 均保留给 catch 排空迟到的视图。
+    const [catalogSkillPort, mcpConfigurationSource] = await Promise.all([skillCatalogPending, mcpSourcePending]);
+    const mcpConfiguration = mcpConfigurationSource?.getSnapshot() ?? resolveEffectiveMcpConfiguration({
+      enabled: configResult.config.features.mcp,
+      servers: configResult.config.mcp.servers,
+      explicit: options.runtimeConfig?.mcp,
+      builtInServers: builtInMcpServers,
+      computerUse: pluginRuntimeFeatures.computerUse === true,
+    }).mcp;
+    const configuredMcpServers = mcpConfiguration.servers;
     const { runtimeConfig, untrustedProjectMcpServers } = resolveAppRuntimeConfig({
       cliStorageRoot,
       contextIndexRoot,
@@ -505,8 +549,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       options,
       persistedMode,
       pluginHooks: pluginOutcome.hooks,
-      mcpConfiguration: mcpConfigurationSource?.getSnapshot() ??
-        options.runtimeConfig?.mcp ?? { enabled: false, servers: {} },
+      mcpConfiguration,
       pluginRuntimeFeatures,
       builtInSubagentModelSelectionOverrides:
         zcodeSubagentProfileOutcome.builtInModelSelectionOverrides,
@@ -643,6 +686,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         nodeFallback: resolveMcpNodeFallbackProvider({ cliStorageRoot, logger }),
         workingDirectory,
       });
+    if (!options.mcpPort) ownedMcpPort = rawMcpPort;
     const mcpPort = createWorkspaceMcpTrust({
       workingDirectory,
       workspaceIdentity: options.runtimeConfig?.memory?.workspaceIdentity,
@@ -674,6 +718,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         bashOutputTempDir: tmpdir(),
         processEnv: options.env ?? process.env,
       });
+    if (!options.executionPort) ownedExecutionPort = baseExecutionPort;
     // 本 app 只服务一个 session：它的子进程统一带上这个 session 的官方命令端点 env。
     const officialCommandEnv = options.officialCommandEnv;
     const officialCommandIdentity = options.runtimeConfig?.memory?.workspaceIdentity;
@@ -737,9 +782,13 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       ).selection;
     let initialShellSelectionPromise: Promise<ExecutionShellSelection> | undefined;
     const resolveInitialShellSelection = (): Promise<ExecutionShellSelection> => {
+      // 只缓存成功的首次选择。失败交给本批调用方，下一次查询或执行可重试。
       initialShellSelectionPromise ??= (async () =>
         (await options.resolveInitialBashShellSelection?.()) ??
-        (await resolveDefaultShellSelection()))();
+        (await resolveDefaultShellSelection()))().catch((error: unknown) => {
+          initialShellSelectionPromise = undefined;
+          throw error;
+        });
       return initialShellSelectionPromise;
     };
     const initializeSessionShellEnvironment = async (): Promise<void> => {
@@ -1150,11 +1199,8 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       artifactStore,
       contextSourcePort:
         options.contextSourcePort ?? createNodeContextSourceAdapter({ env: options.env }),
-      // 会话的 skill 端口读进程级实时目录：插件启停、新建删除 skill 在下一次普通请求生效。
-      skillPort:
-        configResult.config.features.skill && configResult.config.skills.enabled
-          ? (options.skillPort ?? catalogSkillPort)
-          : undefined,
+      // 降级时不通过实时目录重新发现插件；显式端口保留原优先级。
+      skillPort: skillsEnabled ? options.skillPort ?? catalogSkillPort ?? fallbackSkillPort : undefined,
       mcpPort,
       mcpToolCatalogPort: options.mcpToolCatalogPort,
       mcpStartupPolicy: options.mcpStartupPolicy,
@@ -1800,16 +1846,22 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         }
       }
     };
+    // 撤销本次并行读取，不取消借用的共享 prepare，也不让迟到发现继续进入装配。
+    startup.abort(error);
     await release("standalone_session_control", () => standaloneSessionControl?.close());
+    await release("execution_port", () => ownedExecutionPort?.close?.());
+    await release("mcp_port", () => ownedMcpPort?.close());
+    await release("plugin_discovery", () => ownedPluginDiscovery?.dispose());
+    await release("plugin_preparation", () => ownedPluginPreparation?.dispose());
+    // 失败分支可以先于另一条 acquire 返回。分别等到各自落定并释放，只关视图，不关借入的 registry。
+    await Promise.all([
+      release("mcp_configuration", async () => (await mcpSourcePending)?.close()),
+      release("skill_catalog", async () => (await skillCatalogPending)?.close()),
+    ]);
     await release("session_reservation", () => {
       if (ownedSessionStore) return ownedSessionStore.close();
       return releaseAppReservation?.();
     });
-    await release("plugin_discovery", () => ownedPluginDiscovery?.dispose());
-    await release("plugin_preparation", () => ownedPluginPreparation?.dispose());
-    await release("mcp_configuration", () => mcpConfigurationSource?.close());
-    // MCP 先失败时，另一条并发获取仍可能返回目录引用。必须等它落定并释放后再交还调用方。
-    await release("skill_catalog", async () => (await skillCatalogPending)?.close());
     await release("provider_runtime", () => providerModelRuntime?.dispose());
     await release("model_telemetry", () => modelTelemetry.shutdown());
     await release("browser_broker", () => ownedNodeReplBrowserBroker?.close());

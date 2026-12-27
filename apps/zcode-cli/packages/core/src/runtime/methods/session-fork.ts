@@ -63,6 +63,8 @@ export async function createSelectionSideConversation(
   }
   let copiedMessageCount = 0;
   let targetMessageId = createMessageId();
+  // 副屏直接进入源事务，不经过 commitAtomicConversationFork；只检查父 owner，不能借用父轮的停止信号。
+  this.shutdownSignal?.throwIfAborted();
   const child = await this.sessionStore.commitForkFromSource({
     sessionID: this.sessionId,
     build: ({ session: parentSession, messages }) => {

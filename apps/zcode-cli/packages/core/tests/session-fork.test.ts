@@ -224,6 +224,27 @@ describe("session fork history", () => {
     ).toEqual([stableUser.info.id, stableAssistant.info.id, activeUser.info.id]);
   });
 
+  it("selection side chat 的父 owner 已取消时不进入源事务", async () => {
+    const cancelled = new Error("selection fork cancelled");
+    const owner = new AbortController();
+    owner.abort(cancelled);
+    let commits = 0;
+    const runtime = {
+      sessionId: SESSION_ID,
+      shutdownSignal: owner.signal,
+      sessionStore: {
+        async commitForkFromSource() {
+          commits++;
+          throw new Error("unexpected fork transaction");
+        },
+      },
+    };
+    await expect(
+      createSelectionSideConversation.call(runtime as never, { sourceCommandId: "cmd-side-cancel" }),
+    ).rejects.toBe(cancelled);
+    expect(commits).toBe(0);
+  });
+
   it("selection side chat 原子创建隐藏 child，不复制 goal 或 fork notice", async () => {
     const user = userMessage("msg_side_user" as MessageId, "解释这里", 1);
     const assistant = assistantMessage(
@@ -305,6 +326,7 @@ describe("session fork history", () => {
         data: { mode: "build", planEnabled: false },
       }),
     ]);
+    expect(committedBundle!.initialInput).toBeUndefined();
     expect(committedBundle!.commandFact.ack.result).toEqual({
       type: "createSelectionSideSession",
       sessionId: result.forkedSessionId,

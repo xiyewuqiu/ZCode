@@ -8,15 +8,26 @@ export type RemoteWorkspaceServicePortRegistration = ScopedServicePortPayload & 
   port: MessagePort;
 };
 
+function isWorkspaceBridgeMessage(event: MessageEvent): boolean {
+  // 只接受本窗口 postMessage 的浏览器投递，合成事件不能登记或摘除 attachment。
+  return event.isTrusted && event.source === window;
+}
+
 export function parseRemoteWorkspaceServicePortMessage(
   event: MessageEvent,
 ): RemoteWorkspaceServicePortRegistration | null {
   if (
+    !isWorkspaceBridgeMessage(event) ||
     typeof event.data !== "object" ||
     event.data === null ||
     !("type" in event.data) ||
     event.data.type !== InternalChannels.ScopedServicePort
   ) {
+    return null;
+  }
+  if (event.ports.length !== 1) {
+    // 解析失败时入口负责关闭首端口；其余没有接管方。
+    for (const extra of event.ports.slice(1)) extra.close();
     return null;
   }
   const port = event.ports[0];
@@ -32,7 +43,7 @@ export function parseRemoteWorkspaceServicePortMessage(
 export function parseRemoteWorkspaceServicePortReleasedMessage(
   event: MessageEvent,
 ): Pick<RemoteWorkspaceServicePortRegistration, "attachmentId" | "sessionId"> | null {
-  if (event.source !== window) return null;
+  if (!isWorkspaceBridgeMessage(event)) return null;
   const data = event.data as {
     type?: unknown;
     attachmentId?: unknown;

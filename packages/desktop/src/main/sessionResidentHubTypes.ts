@@ -19,7 +19,8 @@ export interface SessionResidentHostProcess {
 
 export interface RegisteredHost {
   hostId: string;
-  /** 0 表示窗口已关闭，Host 因工作或跨 Host 路由被保留。 */
+  readonly role: "window" | "execution-root";
+  /** 0 表示没有窗口地址；仅 window 角色允许摘窗后重新绑定。 */
   windowId: number;
   child: SessionResidentHostProcess;
   onMessage: (message: unknown) => void;
@@ -33,6 +34,11 @@ export interface RegisteredHost {
   /** 原生绑定准备和摘窗清理期间不允许嵌套重绑。 */
   changingWindow: boolean;
   windowGeneration: number;
+  /** 仅标记本进程已认领的启动预热，不代表 Agent ready，更不是会话写权。 */
+  startupWarmupKey?: string;
+  /** 仅执行根持有环境键；路由引用真实登记对象，不能按字符串命中同名后继进程。 */
+  executionEnvironment?: string;
+  executionRoute?: { root: RegisteredHost; routeId: string };
   /** 只保护同步投递栈，异步在途由原路由关联表持有。 */
   routeDepth: number;
   cancellingProbe: boolean;

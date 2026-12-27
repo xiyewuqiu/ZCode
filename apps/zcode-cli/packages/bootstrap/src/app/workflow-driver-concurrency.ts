@@ -183,6 +183,8 @@ export function createActorModelActivity(input: {
       : {
           tryAcquire: ({ model }) => port.tryAdmit(runId, workflowConcurrencyKey(model)),
           acquire: async ({ model, signal }) => {
+            // 修复原因（2026-12-27）：快路径不经过 admit 的取消检查，已撤请求不能占用 provider 票。
+            signal?.throwIfAborted();
             const key = workflowConcurrencyKey(model);
             return (
               port.tryAdmit(runId, key) ??

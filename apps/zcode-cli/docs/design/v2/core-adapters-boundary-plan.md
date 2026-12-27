@@ -282,7 +282,7 @@ packages/core          packages/adapters
 - 明确 shell mode 和 command mode，shell mode 必须显式声明风险。
 - 支持 Windows `.cmd` / `.exe` 查找、空格路径、env key 大小写、cwd 校验。
 - 支持 timeout、cancel、输出截断、流式 stdout/stderr。
-- 支持 sandbox policy 占位。
+- 通过注入的 sandbox policy 约束执行，ExecutionPort 只消费已解析策略并保留策略拒绝原因。
 
 验收：
 

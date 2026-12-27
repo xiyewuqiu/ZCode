@@ -3,7 +3,9 @@ import {
   EXTERNAL_API_CAPABILITIES as capability,
   EXTERNAL_API_ERROR_CODES,
   EXTERNAL_API_METHODS as method,
-  EXTERNAL_API_PROTOCOL_VERSION,
+  EXTERNAL_API_MAX_PROTOCOL_VERSION,
+  EXTERNAL_API_MIN_PROTOCOL_VERSION,
+  EXTERNAL_API_SESSIONS_WRITE_MIN_VERSION,
   externalApiErrorMessageSchema,
   externalApiEventsReadResultSchema,
   externalApiHelloAckMessageSchema,
@@ -17,9 +19,11 @@ import {
   externalApiSessionsListResultSchema,
   externalApiSessionsReadParamsSchema,
   externalApiSessionsReadResultSchema,
+  externalApiWorkspaceTargetSchema,
   isAuxiliarySessionKind,
   isReadonlyAgentSessionKind,
   uuidv7,
+  zcodeSessionKindSchema,
   type ExternalApiMethod,
   type ExternalApiSessionSummary,
   type ExternalApiSessionsReadResult,
@@ -77,6 +81,8 @@ interface ConnectionOptions {
   readOnly: boolean;
   canCreate: boolean;
   interactive: boolean;
+  listOnly?: boolean;
+  handshakeSignal?: AbortSignal;
   version: string;
   signal: AbortSignal;
   fetcher?: typeof fetch;
@@ -114,8 +120,10 @@ function endpoint({ token, host, port }: TerminalServiceEnvironment) {
 function rejectedBeforeDispatch(code: string, status: number, matched: boolean) {
   switch (code) {
     case EXTERNAL_API_ERROR_CODES.unauthorized: return status === 401;
+    // HTTP 注册表查不到连接时尚无请求 ID；已派发的请求也可能在等待 ACK 时到期，
+    // 此时 expire 会带回原请求 ID，不能误报为未提交，更不能由终端补投。
     case EXTERNAL_API_ERROR_CODES.connectionNotFound:
-    case EXTERNAL_API_ERROR_CODES.connectionExpired: return status === 400;
+    case EXTERNAL_API_ERROR_CODES.connectionExpired: return !matched && status === 400;
     case EXTERNAL_API_ERROR_CODES.payloadTooLarge: return status === 413;
     case EXTERNAL_API_ERROR_CODES.workspaceForbidden:
     case EXTERNAL_API_ERROR_CODES.capabilityUnavailable: return matched && status === 403;
@@ -125,12 +133,32 @@ function rejectedBeforeDispatch(code: string, status: number, matched: boolean) 
   }
 }
 
+// 修复原因（2026-12-27）：External API 的种类是开放字符串，不能把未来的 Agent 类型当作用户任务。
+// 老服务的 user 对应交互会话；现有种类仍按共享判断区分辅助对话和只读 child。
+function knownSessionKind(kind: string): boolean {
+  return kind === "user" || zcodeSessionKindSchema.safeParse(kind).success;
+}
+
+function observationOnly(session: ExternalApiSessionSummary): boolean {
+  return !knownSessionKind(session.sessionKind) || isReadonlyAgentSessionKind(session.sessionKind);
+}
+
 export async function connectTerminal(options: ConnectionOptions) {
-  const { workspace, signal, fetcher = fetch } = options;
+  const { signal, fetcher = fetch } = options;
+  // 修复原因（2026-12-27）：不能让握手期间被改写的参数把已读会话的下一条输入送往同名任务。
+  // schema 复制工作区；identity 按合同去首尾空格，实际 cwd 和连接号必须原样匹配。
+  const target = externalApiWorkspaceTargetSchema.safeParse(options.workspace);
+  if (!target.success || target.data.workspacePath !== options.workspace.workspacePath ||
+      target.data.remoteSessionId !== options.workspace.remoteSessionId ||
+      Boolean(target.data.workspaceIdentity) !== Boolean(target.data.remoteSessionId)) {
+    throw new ServiceFailure("Invalid service workspace binding.");
+  }
+  const workspace = target.data;
   const { origin, authorization } = endpoint(options.service);
-  const requested: string[] = [capability.sessionsRead, RESUME_CAPABILITY];
+  const requested: string[] = [capability.sessionsRead];
+  if (!options.listOnly) requested.push(RESUME_CAPABILITY);
   if (options.interactive) requested.push(capability.eventsRead);
-  if (!options.readOnly) {
+  if (!options.readOnly && !options.listOnly) {
     requested.push(capability.inputWrite, COMMAND_READ_CAPABILITY);
     if (options.canCreate) requested.push(capability.sessionsWrite);
   }
@@ -172,14 +200,20 @@ export async function connectTerminal(options: ConnectionOptions) {
   }
 
   const hello = externalApiHelloMessageSchema.parse({
-    type: "external-hello", protocolVersion: EXTERNAL_API_PROTOCOL_VERSION,
+    type: "external-hello", protocolVersion: EXTERNAL_API_MAX_PROTOCOL_VERSION,
+    minProtocolVersion: EXTERNAL_API_MIN_PROTOCOL_VERSION,
     clientId: `terminal-${randomUUID()}`, clientVersion: options.version, capabilities: requested,
   });
-  const handshake = await post(hello).catch((error: unknown) => {
+  const handshake = await post(hello, undefined, options.handshakeSignal).catch((error: unknown) => {
     throw new ServiceFailure(terminalError(error), { cause: error });
   });
   const parsed = externalApiHelloAckMessageSchema.safeParse(handshake);
-  if (!parsed.success || parsed.data.protocolVersion !== hello.protocolVersion ||
+  // /v1 是 HTTP 路由，不是协商版本。v1 可观察和向已绑定会话输入，但整组
+  // sessions.write（包含需原执行 ID 的 stop）不可用，不能采信自相矛盾的授权。
+  if (!parsed.success || parsed.data.protocolVersion < EXTERNAL_API_MIN_PROTOCOL_VERSION ||
+      parsed.data.protocolVersion > hello.protocolVersion ||
+      (parsed.data.protocolVersion < EXTERNAL_API_SESSIONS_WRITE_MIN_VERSION &&
+        parsed.data.capabilities.includes(capability.sessionsWrite)) ||
       !parsed.data.connectionId.trim() || /[\s\p{Cc}]/u.test(parsed.data.connectionId) ||
       parsed.data.enabledCapabilities.some((name) => !requested.includes(name) ||
         !parsed.data.capabilities.includes(name) || parsed.data.unsupportedCapabilities.includes(name))) {
@@ -196,15 +230,18 @@ export async function connectTerminal(options: ConnectionOptions) {
   const canLookup = !readOnly && enabledCapabilities.includes(COMMAND_READ_CAPABILITY);
   let sealed: string | undefined;
   let pendingCommand: string | undefined;
+  let unconfirmedCommand: string | undefined;
   let writeDenied = false;
   // 只认本连接最后一次绑定读出的摘要对象。相同 sessionId 的另一个观察者不共享写入资格。
   let bindingGeneration = 0;
   let boundSession: ExternalApiSessionSummary | undefined;
-  signal.addEventListener("abort", () => {
+  function close() {
+    signal.removeEventListener("abort", close);
     bindingGeneration++;
     boundSession = undefined;
     sealed ??= "Service attachment closed.";
-  }, { once: true });
+  }
+  signal.addEventListener("abort", close, { once: true });
 
   function seal(error: unknown) {
     sealed ??= terminalError(error);
@@ -236,14 +273,20 @@ export async function connectTerminal(options: ConnectionOptions) {
 
   async function list(abort?: AbortSignal) {
     return observe(async () => {
-      const result = externalApiSessionsListResultSchema.parse(
-        await rpc(method.sessionsList, { workspace, limit: PAGE_SIZE }, abort),
-      );
-      // fork / workflow_parent 的 parent 只记录来源；反过来，旧数据里缺 parent 的辅助会话也不是根。
-      if (result.sessions.some((item) => !sessionIdSchema.safeParse(item.sessionId).success)) {
-        throw new ServiceFailure("Invalid service session ID.");
+      const raw = await rpc(method.sessionsList, { workspace, limit: PAGE_SIZE }, abort);
+      const result = externalApiSessionsListResultSchema.parse(raw);
+      // 列表也是 /continue 的写入目标来源。shared schema 会 trim，必须核对未经转换的身份。
+      const original = (raw as typeof result).sessions;
+      const ids = new Set<string>();
+      for (const [index, item] of result.sessions.entries()) {
+        if (original[index]?.sessionId !== item.sessionId || original[index]?.sessionKind !== item.sessionKind ||
+            !sessionIdSchema.safeParse(item.sessionId).success || ids.has(item.sessionId)) {
+          throw new ServiceFailure("Invalid service session ID or kind.");
+        }
+        ids.add(item.sessionId);
       }
-      return result.sessions.filter((item) => !isAuxiliarySessionKind(item.sessionKind) &&
+      // fork / workflow_parent 的 parent 只记录来源；反过来，旧数据里缺 parent 的辅助会话也不是根。
+      return result.sessions.filter((item) => knownSessionKind(item.sessionKind) && !isAuxiliarySessionKind(item.sessionKind) &&
         (!item.parentSessionId || item.sessionKind === "fork" || item.sessionKind === "workflow_parent"))
         .sort((left, right) => right.updatedAt - left.updatedAt);
     }, abort);
@@ -260,12 +303,17 @@ export async function connectTerminal(options: ConnectionOptions) {
     const generation = bindingGeneration;
     const previous = boundSession;
     const params = externalApiSessionsReadParamsSchema.safeParse({ workspace, sessionId });
-    if (!params.success || !sessionIdSchema.safeParse(sessionId).success) throw new ServiceFailure("Invalid service session ID.");
+    // 共享参数 schema 会 trim。必须在发起恢复前比对原串，等响应回来才拒绝已经读错了会话。
+    if (!params.success || params.data.sessionId !== sessionId || !sessionIdSchema.safeParse(sessionId).success) {
+      throw new ServiceFailure("Invalid service session ID.");
+    }
     const snapshot = await observe(async () => {
       const raw = await rpc(bind && canResume ? RESUME : method.sessionsRead, params.data, abort);
       const result = bind && canResume ? resumeSchema.parse(raw) : externalApiSessionsReadResultSchema.parse(raw);
       // shared 的 trim 不能把错目标修成正确目标；刷新只接受原绑定，不从另一次读推导新的权限。
-      if (result.session.sessionId !== sessionId || (raw as ExternalApiSessionsReadResult).session.sessionId !== sessionId) {
+      const original = (raw as ExternalApiSessionsReadResult).session;
+      if (result.session.sessionId !== sessionId || original.sessionId !== sessionId ||
+          original.sessionKind !== result.session.sessionKind) {
         throw new ServiceFailure("Service session mismatch.");
       }
       return result;
@@ -274,8 +322,7 @@ export async function connectTerminal(options: ConnectionOptions) {
       throw new ServiceFailure("Service session binding changed.");
     }
     if (bind || previous?.sessionId === sessionId) {
-      if (!bind && previous && isReadonlyAgentSessionKind(previous.sessionKind) &&
-          !isReadonlyAgentSessionKind(snapshot.session.sessionKind)) {
+      if (!bind && previous && observationOnly(previous) && !observationOnly(snapshot.session)) {
         throw seal(new ServiceFailure("Session access changed; attach again before sending."));
       }
       boundSession = Object.freeze(snapshot.session);
@@ -285,14 +332,19 @@ export async function connectTerminal(options: ConnectionOptions) {
 
   async function events(view: Readonly<TerminalEventCursor>, abort: AbortSignal) {
     const { sessionId, afterSeq, eventEpoch, recent, watermark } = view;
+    if (!boundSession || boundSession.sessionId !== sessionId ||
+        !sessionIdSchema.safeParse(sessionId).success) {
+      throw new ServiceFailure("No matching service session binding.");
+    }
     if (!enabledCapabilities.includes(capability.eventsRead) || (eventEpoch !== undefined && !canResume)) {
       throw new ServiceFailure("Service event observation is not enabled.");
     }
     return observe(async () => {
-      const page = externalApiEventsReadResultSchema.parse(await rpc(method.eventsRead, {
-        workspace, sessionId, afterSeq, eventEpoch, limit: PAGE_SIZE,
-      }, abort));
-      if (page.events.length > PAGE_SIZE || page.events.some((event) =>
+      const raw = await rpc(method.eventsRead, { workspace, sessionId, afterSeq, eventEpoch, limit: PAGE_SIZE }, abort);
+      const page = externalApiEventsReadResultSchema.parse(raw);
+      const original = (raw as typeof page).events;
+      if (page.events.length > PAGE_SIZE || page.events.some((event, index) =>
+        original[index]?.sessionId !== sessionId || original[index]?.eventId !== event.eventId ||
         event.sessionId !== sessionId || !Number.isSafeInteger(event.seq))) {
         throw new ServiceFailure("Invalid service event binding.");
       }
@@ -320,9 +372,10 @@ export async function connectTerminal(options: ConnectionOptions) {
 
   // 终端创建一定携带 firstInput，只有 sessionId 不能证明首输入被接纳。
   // shared 的字符串 schema 会 trim，故直接回执与查证都要比对响应原串，不能把错键归一成原键。
-  function matchesInputReceipt(result: unknown, commandId: string): boolean {
+  function matchesInputReceipt(result: unknown, commandId: string, sessionId: string | undefined): boolean {
     return result !== null && typeof result === "object" &&
       "inputId" in result && result.inputId === commandId &&
+      (!("sessionId" in result) || result.sessionId === sessionId) &&
       (!("commandId" in result) || result.commandId === commandId);
   }
 
@@ -333,7 +386,8 @@ export async function connectTerminal(options: ConnectionOptions) {
       const parsed = lookupSchema.safeParse(result);
       if (!parsed.success) return; // 包括显式 unknown，不当成可重新递交。
       const record = parsed.data;
-      if (!matchesInputReceipt(result, commandId) || (record.status !== "accepted" && record.status !== "duplicate")) return;
+      if (!matchesInputReceipt(result, commandId, record.sessionId) ||
+          (record.status !== "accepted" && record.status !== "duplicate")) return;
       if (sessionId && record.sessionId && record.sessionId !== sessionId) return;
       const target = sessionId ?? record.sessionId;
       if (target && sessionIdSchema.safeParse(target).success) {
@@ -347,7 +401,7 @@ export async function connectTerminal(options: ConnectionOptions) {
 
   // 连接的 input.write 不是任意会话的写许可；两种终端入口都以本次服务端返回的种类为准。
   function isReadOnly(session?: ExternalApiSessionSummary) {
-    return Boolean(sealed) || signal.aborted || readOnly || writeDenied || isReadonlyAgentSessionKind(session?.sessionKind);
+    return Boolean(sealed) || signal.aborted || readOnly || writeDenied || (session !== undefined && observationOnly(session));
   }
 
   async function send(session: ExternalApiSessionSummary | undefined, text: string, abort?: AbortSignal) {
@@ -377,7 +431,7 @@ export async function connectTerminal(options: ConnectionOptions) {
         : externalApiSessionsCreateResultSchema.parse(result);
       const admitted = receipt.status === "accepted" || receipt.status === "duplicate";
       if ((sessionId && receipt.sessionId !== sessionId) ||
-          ((sessionId !== undefined || admitted) && !matchesInputReceipt(result, commandId))) {
+          ((sessionId !== undefined || admitted) && !matchesInputReceipt(result, commandId, receipt.sessionId))) {
         throw new ServiceFailure("Service receipt mismatch.");
       }
       if (receipt.status === "rejected" || receipt.status === "stale" || receipt.status === "noop") {
@@ -401,6 +455,7 @@ export async function connectTerminal(options: ConnectionOptions) {
         return recovered;
       }
       // 网络中断、无效 ACK 和执行失败都不能证明未执行。只保留标识，不保存或重投草稿。
+      unconfirmedCommand = commandId;
       sealed = (failed ? "Service input failed. " : "") + unknownOutcome(commandId);
       throw new ServiceFailure(sealed, { cause: error });
     } finally {
@@ -408,6 +463,15 @@ export async function connectTerminal(options: ConnectionOptions) {
     }
   }
 
-  return { readOnly, isReadOnly, canCreate, canResume, read, list, send, events, seal,
-    pending: () => pendingCommand, failure: () => sealed };
+  // 断线封写与业务只读是两种不同的状态。显式重挂可重建观察，但不能借新连接
+  // 绕开原拒写或结果未知的屏障；只保留查证所需的编号，不保存输入。
+  function reconnectPolicy(session: ExternalApiSessionSummary) {
+    return {
+      readOnly: readOnly || writeDenied || !!unconfirmedCommand || observationOnly(session),
+      unconfirmedCommand,
+    };
+  }
+
+  return { connectionId, readOnly, isReadOnly, canCreate, canResume, read, list, send, events, seal,
+    close, reconnectPolicy, pending: () => pendingCommand, failure: () => sealed };
 }

@@ -234,6 +234,10 @@ export function createExternalApiHttpServer(
   }
   const serverVersion = options.serverVersion ?? ZCODE_VERSION;
   const maxBodyBytes = options.maxBodyBytes ?? EXTERNAL_API_HTTP_DEFAULT_MAX_BODY_BYTES;
+  // 修复原因（2026-12-27）：NaN 或非正 body 上限会让读取边界失效或把所有请求误判超限，必须启动时拒绝。
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) {
+    throw new RangeError("Invalid external API HTTP body limit");
+  }
   const registry = createExternalApiConnectionRegistry({
     ...(options.connectionTtlMs !== undefined ? { ttlMs: options.connectionTtlMs } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
@@ -388,13 +392,9 @@ export function createExternalApiHttpServer(
     });
 
     if (pathname === EXTERNAL_API_HTTP_EVENTS_PATH) {
-      const candidate = body.value;
-      const isSubscribeRequest =
-        typeof candidate === "object" &&
-        candidate !== null &&
-        (candidate as { type?: unknown }).type === "external-request" &&
-        (candidate as { method?: unknown }).method === EXTERNAL_API_METHODS.eventsSubscribe;
-      if (!isSubscribeRequest) {
+      // 修复原因（2026-12-27）：SSE 不能用手写 method 检查替代 shared 的信封解析；坏信封由 dispatcher 统一报错。
+      const candidate = externalApiRequestMessageSchema.safeParse(body.value);
+      if (candidate.success && candidate.data.method !== EXTERNAL_API_METHODS.eventsSubscribe) {
         setJsonResponse(
           res,
           400,
@@ -404,6 +404,7 @@ export function createExternalApiHttpServer(
               `POST ${EXTERNAL_API_HTTP_EVENTS_PATH} requires an external-request with method ${EXTERNAL_API_METHODS.eventsSubscribe}`,
               { method: EXTERNAL_API_METHODS.eventsSubscribe },
             ),
+            candidate.data.id,
           ),
         );
         return;

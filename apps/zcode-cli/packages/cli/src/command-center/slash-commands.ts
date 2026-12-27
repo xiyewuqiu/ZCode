@@ -12,25 +12,6 @@ import type { SlashCommand } from "./slash-command-types.js";
 import { splitArgs } from "./utils.js";
 import { isWorkflowModeEnabled } from "../workflow-mode.js";
 
-const WORKFLOW_COMMAND_NAME = "workflow";
-
-/**
- * CLI/TUI 本地新增、尚未进入 shared 帮助表的 slash 命令。
- * 放在命令面这里而不是 shared：它依赖 CLI/TUI 的草稿增强入口，不是服务端协议能力。
- */
-const CLI_LOCAL_HELP_ENTRIES: readonly SlashCommandHelpEntry[] = [
-  {
-    details: [
-      "Enhances the current composer draft with the shared prompt enhancer.",
-      "In the TUI, use /enhance <draft> or press Ctrl+P; the result stays editable and is never submitted automatically.",
-      "Headless mode uses `zcode --enhance \"<prompt>\"` instead.",
-    ],
-    name: "enhance",
-    summary: "Enhance the current prompt draft.",
-    usage: "/enhance [draft]",
-  },
-];
-
 export type SlashCommandSurfaceOptions = {
   /** 缺席不设门（单测、嵌入方）；CLI 入口总会传入解析后的 `--workflow-mode`。 */
   workflowMode?: DynamicWorkflowMode;
@@ -43,15 +24,9 @@ export type SlashCommandSurfaceOptions = {
 function visibleHelpEntries(
   options?: SlashCommandSurfaceOptions,
 ): readonly SlashCommandHelpEntry[] {
-  const sharedEntries = isWorkflowModeEnabled(options?.workflowMode)
+  return isWorkflowModeEnabled(options?.workflowMode)
     ? SLASH_COMMAND_HELP_ENTRIES
-    : SLASH_COMMAND_HELP_ENTRIES.filter((entry) => entry.name !== WORKFLOW_COMMAND_NAME);
-  return [
-    ...sharedEntries,
-    ...CLI_LOCAL_HELP_ENTRIES.filter(
-      (local) => !sharedEntries.some((entry) => entry.name === local.name),
-    ),
-  ];
+    : SLASH_COMMAND_HELP_ENTRIES.filter((entry) => entry.name !== "workflow");
 }
 
 export function listAvailableCommandNames(options?: SlashCommandSurfaceOptions): string[] {
@@ -72,215 +47,23 @@ export function parseSlashCommand(input: string): SlashCommand | null {
   if (rawName !== "enhance" && !input.startsWith("/")) return null;
   const args = commandEnd === -1 ? "" : trimmed.slice(commandEnd + 1).trim();
 
-  if (rawName === "compact") {
+  // 解析和 /help 共用名称与别名，但解析不按可见性过滤。禁用的 /workflow
+  // 仍须识别为内置命令，由执行入口本地拒绝，不得作为普通输入提交。
+  const entry = findSlashCommandHelpEntry(SLASH_COMMAND_HELP_ENTRIES, rawName);
+  if (!entry) return { args, rawName, type: "unknown" };
+  const { name } = entry;
+  if (name === "skill") {
+    const skill = parseSkillCommandArgs(args);
     return {
       args,
-      name: "compact",
+      name,
       rawName,
+      skillName: skill?.skillName ?? "",
+      task: skill?.task ?? "",
       type: "known",
     };
   }
-
-  if (rawName === "expert") {
-    return {
-      args,
-      name: "expert",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "effort" || rawName === "variant") {
-    return {
-      args,
-      name: "effort",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "dwf") {
-    return {
-      args,
-      name: "dwf",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "enhance") {
-    return {
-      args,
-      name: "enhance",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "fork") {
-    return {
-      args,
-      name: "fork",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "help") {
-    return {
-      args,
-      name: "help",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "init") {
-    return {
-      args,
-      name: "init",
-      rawName,
-      type: "known",
-    };
-  }
-
-  // `/workflow` 与 `/init` 同为 bootstrap 展开的内置 prompt 命令：这里只识别名字，
-  // 正文由 builtin-prompt-command.ts 生成；headless 下按 known 且非 expert/goal 走普通 prompt 路径。
-  if (rawName === "workflow") {
-    return {
-      args,
-      name: "workflow",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "login") {
-    return {
-      args,
-      name: "login",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "logout") {
-    return {
-      args,
-      name: "logout",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "locale" || rawName === "language") {
-    return {
-      args,
-      name: "locale",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "resume" || rawName === "continue") {
-    return {
-      args,
-      name: "resume",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "new" || rawName === "clear") {
-    return {
-      args,
-      name: "new",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "rewind") {
-    return {
-      args,
-      name: "rewind",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "mode") {
-    return {
-      args,
-      name: "mode",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "mcp") {
-    return {
-      args,
-      name: "mcp",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "plugins" || rawName === "plugin") {
-    return {
-      args,
-      name: "plugins",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "model") {
-    return {
-      args,
-      name: "model",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "goal" || rawName === "target") {
-    return {
-      args,
-      name: "goal",
-      rawName,
-      type: "known",
-    };
-  }
-
-  if (rawName === "skill") {
-    const parsed = parseSkillCommandArgs(args);
-    if (!parsed) {
-      return {
-        args,
-        name: "skill",
-        rawName,
-        skillName: "",
-        task: "",
-        type: "known",
-      };
-    }
-    return {
-      args,
-      name: "skill",
-      rawName,
-      skillName: parsed.skillName,
-      task: parsed.task,
-      type: "known",
-    };
-  }
-
-  return {
-    args,
-    rawName,
-    type: "unknown",
-  };
+  return { args, name, rawName, type: "known" };
 }
 
 export function buildManualSkillPrompt(skillName: string, task: string): string {

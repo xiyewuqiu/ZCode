@@ -211,7 +211,7 @@ function candidateFromToolPart(
   // 修复原因（2026-11-10）：原来按启动回执前缀判断后台启动、用正则从回执文本里取 agentId 与 output_file；
   // 文本格式会变、超长会被截断，父代理没有 Read / Bash 时回执不带 output_file 行。现在结算把身份与后台
   // 启动事实写进 part.metadata（agentId / childSessionId / outputFile 一起写，后台再加 background），先读它们。
-  // 修复原因（2026-11-11，!3624 评审 CR-01）：升级前写下的旧 part 没有这些字段，只读结构化字段时旧 Agent
+  // 修复原因（2026-11-11）：升级前写下的旧 part 没有这些字段，只读结构化字段时旧 Agent
   // 在子会话目录里不再列出；没有这些字段时按原来的逻辑读回执文本，与之前一模一样。
   const legacyReceipt = !hasStructuredSubagentFacts(part.metadata);
   const agentId = legacyReceipt
@@ -347,7 +347,7 @@ function lastChildOutcome(messages: readonly MessageWithParts[] | undefined): {
     ...(text || errorSummary ? { summary: text || errorSummary } : {}),
     ...(errorName
       ? { status: CANCELLATION_PATTERN.test(errorName) ? "cancelled" : "failed" }
-      : // Bug 根因：assistant 发出 tool call 后，该 model step 也会写 completed/finish；
+      : // 修复原因：assistant 发出 tool call 后，该 model step 也会写 completed/finish；
         // 但 child session 仍在执行 Bash 等工具，不能把“本轮结束”当成“子会话终态”。
         // 只有不含 tool part 的最终 assistant message 才能提供成功 outcome。
         !hasToolRound && (last.info.time.completed || last.info.finish)
@@ -616,7 +616,7 @@ export interface SubagentRuntimeTaskRegistryReader {
  *   本次查询在协议服务端的会话表里取不到父会话 record 时登记表按空处理；runtime 没有登记表查询
  *   （旧测试桩）时退回时间判据。
  * - 前台 Agent 不看登记表，只按进程启动时间判断遗留，所以这里的每个分支都带上 `runtimeStartedAt`。
- *   修复原因（2026-11-24，终审 P1）：原来只返回登记表判据，前台 Agent 的时间判据在生产入口整个失效，
+ *   修复原因（2026-11-24）：原来只返回登记表判据，前台 Agent 的时间判据在生产入口整个失效，
  *   进程崩溃时还在运行的前台 Agent 又一直显示 running（!3562 的回退）。
  */
 export function resolveSubagentLeftoverInput(

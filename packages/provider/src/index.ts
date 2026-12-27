@@ -13,4 +13,12 @@ export * from "./owned-order.js";
 export * from "./resolver.js";
 export * from "./registry.js";
 export * from "./registry-service.js";
-export * from "./sources.js";
+// 刷新结算与快照复制仅在包内共享，不扩展 Source 的公开 API。
+export {
+  createAccountProviderConfigSnapshot,
+  createFailClosedAccountProviderConfigSnapshot,
+  MutableAccountProviderConfigSource,
+  type AccountProviderConfigSnapshot,
+  type ProviderConfigSnapshot,
+  type ProviderSource,
+} from "./sources.js";

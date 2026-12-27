@@ -305,14 +305,10 @@ async function sendQueuedNow(
   const autoDrainPromotion = commandExecutionContextOf(envelope)?.autoDrainPromotion === true;
   // reserve 和解析附件都可能让出执行权。手动提升不能到抢占时才去挑选新的取消目标。
   const preemption = autoDrainPromotion ? undefined : captureExecutionTarget(host, record);
-  const { app } = record;
-  const { runtime } = app;
+  const owner = captureRecordOwner(host, record);
+  const { app, runtime } = owner;
   const foregroundPromotionLeaseId = `queue-promotion:${reservationId}`;
-  const assertOwner = () => {
-    if (host.getRecord(app.sessionId) !== record || record.app !== app || app.runtime !== runtime) {
-      throw new V4CommandNoopError("guard.stopTargetChanged");
-    }
-  };
+  const assertOwner = owner.assertCurrent;
   const traceOptions = { traceContext: record.traceContext };
   let queueItemReserved = false;
   let startAdmitted = false;
@@ -340,6 +336,8 @@ async function sendQueuedNow(
     if (record.app.runtime.getPendingInputEditLock?.(payload.queueItemId)) {
       throw new V4QueueItemEditLockedError(payload.queueItemId);
     }
+    // 自动提升不会中断任何工作，也必须在 reserve 之前锁定同一空闲代。
+    let idle = autoDrainPromotion ? captureIdleExecution(host, record) : undefined;
     if (autoDrainPromotion) acquirePromotionLease("idle-only");
     if (!(await record.app.reserveQueueItem(payload.queueItemId, reservationId, traceOptions))) {
       // reserve 与加锁之间有 await 窗口；被锁抢先时仍报可判别的锁错误。
@@ -364,18 +362,19 @@ async function sendQueuedNow(
     if (preemption) {
       if (!preemption.isCurrent()) throw new V4CommandNoopError("guard.stopTargetChanged");
       acquirePromotionLease("after-current");
-      await preemptActiveTurnAndWait(host, record, {
+      idle = await preemptActiveTurnAndWait(host, record, {
         execution: preemption,
         abortMessage: "v4 sendQueuedNow preempts active turn",
         goalPausedMutationReason: "send_queued_now_goal_paused",
         preserveQueueAutoDrainOnCancel: true,
       });
     }
-    assertOwner();
+    if (!idle) throw new V4QueuePromotionLeaseUnavailableError();
+    assertCurrent(idle);
     if (!(await app.markQueueItemPromoting(payload.queueItemId, reservationId, traceOptions))) {
       throw new V4QueueItemReservedError(payload.queueItemId);
     }
-    assertOwner();
+    assertCurrent(idle);
     if (queueItem.kind === "compact") {
       // 旧提升只传 commandId，丢失入队时的 B；与普通输入一样恢复完整意图，禁止重读 Composer。
       const intent = inputIntentMetadataFromQueueItem(queueItem, queueItem.text);
@@ -388,19 +387,14 @@ async function sendQueuedNow(
       leaseReleaseOwnedByBackground = true;
     } else if (queueItem.kind === "sendGoalCommand") {
       const intent = inputIntentMetadataFromQueueItem(queueItem, objective ?? queueItem.text);
-      const goalContinuationWillStart = !(
-        intent.planEnabled ??
-        record.app.runtime?.getPlanEnabled?.() ??
-        record.app.getMode?.() === "plan"
-      );
-      await applyGoalCommand(host, record, {
+      // 目标提交完成后只能由实际接管续跑的一方归还原租约，不能按提交前的模式猜测。
+      leaseReleaseOwnedByBackground = await applyGoalCommand(host, record, {
         displayText: queueItem.text,
         foregroundPromotionLeaseId,
         inputId: queueItem.sourceCommandId,
         intent,
         objective: objective!,
       });
-      leaseReleaseOwnedByBackground = goalContinuationWillStart;
     } else {
       const intent = inputIntentMetadataFromQueueItem(queueItem, queueItem.text);
       // 手动提升允许 Renderer 为同一张卡补一份新执行材料；卡不同一律忽略，避免跨卡换凭据。
@@ -470,6 +464,8 @@ async function sendQueuedNow(
         // 手动提升即使抢占了旧执行，被点文本也是普通用户消息，与自动 drain 相同（原因见 sendText）。
         intent,
         requireIdle: true,
+        executionTarget: idle,
+        ...(intent.sharedContextRefs ? { sharedContextRefs: intent.sharedContextRefs } : {}),
         // Bug 根因：提升曾只回放 inputId 和 denylist，导致可信 automation attribution 丢失。
         ...turnBackgroundAttributionOf({ automationId: queueItem.automationId }),
         toolDisallowlist: queueItem.toolDisallowlist,
@@ -494,7 +490,8 @@ async function sendQueuedNow(
       ...traceOptions,
     });
     if (!removed) throw new V4QueuePromotionCommitError(payload.queueItemId);
-    if (queueItem.kind === "compact") {
+    if (queueItem.kind === "compact" && owner.isCurrent()) {
+      // 移除原项可能跨过换绑，不能让旧压缩的 ready 触发替代实例的自动提升。
       // no-op compact 可能在 promoting 项删除前就完成；它的 ready hook 此时看见的
       // 仍是 dispatch=promoting，无法继续消费下一条 typed intent。删除后再过一次 mutation
       // 边界可关闭这个竞态；正常慢 compact 因 active controller 存在不会重复 drain。

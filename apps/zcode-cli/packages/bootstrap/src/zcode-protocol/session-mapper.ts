@@ -393,9 +393,54 @@ export function shouldExposeSessionEventToProtocol(event: SessionEvent): boolean
   );
 }
 
+function resumeFields(value: unknown, keys: string[]): Record<string, unknown> {
+  const record = asRecord(value);
+  return Object.fromEntries(keys.filter((key) => record[key] !== undefined).map((key) => [key, record[key]]));
+}
+
+function mapSessionResumedPayload(payload: unknown): Record<string, unknown> {
+  // 修复原因（2026-12-27）：内部恢复分级不是旧协议字段。直传会让 strict 校验拒绝整页事件。
+  const result = resumeFields(payload, [
+    "directory", "interruptedToolCount", "messageCount", "partCount", "recoveredCompactTimelineCount",
+    "recoveredSteerInputCount", "resumedTodoCount", "resumedTarget",
+  ]);
+  const source = asRecord(payload).recovery;
+  if (source === undefined) return result;
+  const recovery = asRecord(source);
+  const rows = (value: unknown) => Array.isArray(value) ? value.map(asRecord) : [];
+  const unknownEffects = rows(recovery.unknownEffects).map((effect) => {
+    // 用量先于分片落盘时没有消息或分片标识；旧协议用空串表示缺损，不丢风险、不虚构 ID。
+    const turnId = stringValue(effect.turnId);
+    return {
+      messageId: stringValue(effect.messageId) ?? "",
+      partId: stringValue(effect.partId) ?? "",
+      toolCallId: stringValue(effect.toolCallId) ?? "",
+      ...(turnId?.trim() ? { turnId } : {}),
+      requiresConfirmation: true,
+    };
+  });
+  const acceptedIntents = rows(recovery.acceptedIntents).map((intent) => resumeFields(intent, [
+    "inputId", "sourceCommandId", "queueItemId", "clientId", "kind", "delivery", "admittedSequence", "requiresConfirmation",
+  ]));
+  const requiresConfirmation = recovery.requiresConfirmation === true || unknownEffects.length > 0 ||
+    acceptedIntents.length > 0 || rows(recovery.pendingApprovals).length > 0 || rows(recovery.unconfirmedQueue).length > 0;
+  result.recovery = {
+    history: resumeFields(recovery.history, ["messageCount", "appliedMessageCount"]),
+    safeToContinue: requiresConfirmation ? [] : rows(recovery.safeToContinue)
+      .filter(({ messageId, partId, toolCallId }) => [messageId, partId, toolCallId].every((id) => stringValue(id)?.trim()))
+      .map((call) => resumeFields(call, ["messageId", "partId", "toolCallId", "turnId"])),
+    acceptedIntents,
+    unknownEffects,
+    reconciledInputCount: recovery.reconciledInputCount,
+  };
+  return result;
+}
+
 function mapSessionEventPayload(event: SessionEvent): unknown {
   const payload = event.payload;
   switch (event.type) {
+    case SessionEventType.SessionResumed:
+      return mapSessionResumedPayload(payload);
     case SessionEventType.TurnStarted: {
       // 首条归因只走独立 V4 遥测；透传到旧协议会让 App 的 strict schema 拒绝整页事件。
       // 只改映射副本，保留内部事件，避免影响持久化与 V4 admission。

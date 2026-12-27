@@ -17,11 +17,12 @@
    门禁从此形同虚设。把重活交给远程，本地守卫才能保持"快到你愿意让它跑"。
 
 同时修正一个真实缺口：改动前 CI 只跑一个 `bootstrap` 测试文件，其余验证全靠本地自觉。
-远程权威、本地宽松，才能保证"推送即验证"。
+`Verify` 由面向 `main` 的 PR、命中工作流 `paths` 的 `main` 推送或手动触发；
+仅推送到其他分支不保证创建 run。未触发、未跑完或已取消都不能当作验证通过。
 
 ## 职责划分
 
-本表以 `.github/workflows/verify.yml` 的**实际 job 归属**为准（2026-12-21 逐条核对）。
+本表以 `.github/workflows/verify.yml` 的**实际 job 归属**为准（2026-12-27 核对）。
 "在哪个 job"一列不是装饰：同一命令放在不同 job 会改变失败暴露顺序和是否具备构建产物。
 
 | 检查                                              | 本地 pre-push | Actions `Verify` | 所属 job            | 依赖 `node_modules` |
@@ -31,16 +32,16 @@
 | 文档脚本引用（`check:doc-scripts`）               | ✅            | ✅               | `static`            | 否                  |
 | 远程 E2E 目标清单漂移                             | ✅            | ✅               | `static`            | 否                  |
 | 过时文档措辞                                      | ✅            | ✅               | `static`            | 否                  |
-| 文档 Python 解释器调用                            | ✅            | —                | —                   | 否                  |
-| 文档 LibreOffice launcher 一致性                  | ✅            | —                | —                   | 否                  |
-| 零依赖守卫自身回归（`test:verify-local`）         | —             | ✅               | `static`            | 是（工作流已装依赖） |
+| 文档 Python 解释器调用                            | ✅            | ✅               | `static`（经 `lint`）| 否                  |
+| 文档 LibreOffice launcher 一致性                  | ✅            | ✅               | `static`（经 `lint`）| 否                  |
+| 零依赖守卫自身回归（`test:verify-local`）         | —             | ✅               | `static`            | 否                  |
 | Lint（`oxlint` + Hooks + 文档检查）               | —             | ✅               | `static`            | 是                  |
 | SQLite schema 契约（`db:schema:check`）           | —             | ✅               | `static`            | 是                  |
 | 架构工具回归（`test:architecture`）               | —             | ✅               | `static`            | 是                  |
 | 工程工具回归（`test:engineering-tools`）          | —             | ✅               | `static`            | 是                  |
 | 架构检查（`architecture:check --changed`）        | —             | ✅               | `static`            | 是                  |
 | 类型检查（`pnpm typecheck`）                      | —             | ✅               | `typecheck`         | 是                  |
-| UI 夹具类型检查（`check-ui-test-types --force`）  | —             | ✅               | `typecheck`         | 是                  |
+| UI 夹具类型检查（`pnpm check:ui-test-types --force`）| —             | ✅               | `typecheck`         | 是                  |
 | 受影响工程测试                                    | —             | ✅               | `engineering-tests` | 是                  |
 | 工作区包构建（CLI 测试前置）                      | —             | ✅               | `cli-tests`         | 是                  |
 | `knip --include unresolved`（`knip:unresolved`）  | —             | ✅               | `cli-tests`         | 是 + 构建产物       |
@@ -71,13 +72,14 @@ node scripts/verify-local.mjs   # 同一入口，不需要 pnpm
 
 - `scripts/verify-local.mjs` 是唯一实现；`.husky/pre-push` 只做 Git 环境清理后转调它。
 - 清单 `LOCAL_CHECKS` 是本地守卫的唯一事实来源。新增本地检查改这里，不复制到 hook。
-- 任一检查非零退出（含被信号杀死）都阻止推送；`spawn` 失败按失败处理，不静默通过。
+- 守卫按序收集所有失败，任一检查非零退出（含被信号杀死）或 `spawn` 失败都阻止推送。
+- 成功提示只列 `Verify` 实际执行的检查，不把未接入的格式检查算作 CI 任务。
 - 本地通过**不代表**代码可用，只代表静态一致性没问题。远程结论才是结论。
 
 ## Actions 入口
 
 `Verify` 工作流分五个 job。下图与 `.github/workflows/verify.yml` 的 `needs` 关系一致
-（2026-12-21 核对）：
+（2026-12-27 核对）：
 
 ```text
 base（Resolve diff base，解析比较基线）
@@ -111,10 +113,10 @@ cli-tests（CLI tests：装依赖 → 构建工作区包 → knip:unresolved →
   3. `pnpm run knip:unresolved` —— knip 会加载 `packages/desktop/wdio.conf.ts`，
      它 import `@zcode/e2e-report`（`exports` 指向构建产物）。放在构建前必然报
      `No exports main defined`；本地能提前跑通只是因为曾经构建过。
-- 复现整套命令：`pnpm verify:ci`。它按上面的 job 顺序串起同样步骤（含
-  `build:sea:prepare`、工作区构建与构建后的 `knip:unresolved`）；`pnpm -r --filter` 工作区构建被
-  drift 检测视为 setup 前置，不在比对范围。它需要已安装依赖，用途是排查 CI 失败，
-  不是本地常规入口。**格式检查不在 `verify:ci` 里**，与工作流保持一致。
+- `pnpm verify:ci` 串行复现工作流的检查命令，包含 `build:sea:prepare`，但**不含**依赖安装、
+  `base` job 的基线解析与第二步 `pnpm -r --filter "!@zcode/desktop" build`。排查失败时要先核实
+  相同比较基线、干净工作区和工作区包构建产物；缺少这些前提时不能把结果与 Actions 等同。
+  该入口不是本地常规验证。格式检查既不在 `verify:ci` 里，也不在 `Verify` 工作流中。
 
 ### TUI 渲染用例的能力跳过
 
@@ -135,19 +137,17 @@ cli-tests（CLI tests：装依赖 → 构建工作区包 → knip:unresolved →
 3. 任何检查从本地迁到 CI 或反之，必须同时更新本文件的职责表与 `LOCAL_CHECKS`。
 4. 根 `prepare` 只安装 Git hooks，不构建任何包；依赖安装不产生构建副作用。
 5. CI 失败时不刷新架构 baseline，也不跳过测试；失败要么修复，要么明确记录未通过。
-6. `verify:ci` 与工作流步骤集合必须一致；改一处必须改另一处。
+6. 除工作流前置步骤外，`verify:ci` 与工作流的检查命令和次序必须一致；改一处必须改另一处。
 
 ## 验收
 
+`Verify` 的 `static` job 分别执行这两个入口，不把守卫回归重复算入工程工具回归：
+
 ```sh
-node --test scripts/test/verify-local.test.mjs          # 本地守卫结构与零依赖约束
-node --test scripts/test/e2e-remote-targets-check.test.mjs
-node --test scripts/test/affected-engineering-test-cli.test.mjs
-pnpm test:engineering-tools                             # 上述三项 + worktree/退役证据回归
+pnpm test:verify-local       # 守卫清单、零依赖、失败汇总、提示及 CI 命令漂移
+pnpm test:engineering-tools  # 选测、工作区、退役证据、远程目标清单、文档命令
 ```
 
-`verify:ci` 与 `Verify` 工作流的一致性由评审保证：两者命令逐条对应。
-`scripts/test/verify-local.test.mjs` 覆盖 `LOCAL_CHECKS` 的完整性、零依赖约束与失败传播，
-`scripts/test/e2e-remote-targets-check.test.mjs` 与
-`scripts/test/affected-engineering-test-cli.test.mjs` 覆盖 `verify:pre-push` / `verify:ci`
-的脚本绑定关系。三条都进入 `test:engineering-tools`，由 CI 强制执行。
+`scripts/test/verify-local.test.mjs` 对照根 `verify:ci` 与工作流的单行检查命令，不覆盖基线脚本、
+依赖安装和递归工作区构建；这些前置步骤由评审核对。`scripts/test/e2e-remote-targets-check.test.mjs`
+与 `scripts/test/affected-engineering-test-cli.test.mjs` 另行检查 `verify:pre-push` / `verify:ci` 的入口绑定。

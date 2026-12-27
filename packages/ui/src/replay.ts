@@ -13,6 +13,7 @@
 export { SessionPane, type SessionPaneProps } from "./v4/SessionPane.js";
 export {
   V4ConversationContext,
+  V4PaneConversationProvider,
   type V4ConversationContextValue,
 } from "./v4/V4ConversationContext.js";
 export { SessionDataLayer, type SessionLease } from "./v4/sessionDataLayer.js";

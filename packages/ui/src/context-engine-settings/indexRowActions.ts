@@ -1,4 +1,4 @@
-import type { IndexWorkspaceRowState } from "./useIndexOverview.js";
+import type { IndexWorkspaceRowState } from "./indexOverviewProjection.js";
 
 /**
  * 索引管理页行内动作的可见/可用判定（纯函数，便于钉死产品规则）。

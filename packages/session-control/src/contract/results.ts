@@ -8,6 +8,7 @@ import {
 } from "#session-control/contract/common";
 import { operationRefSchema } from "#session-control/contract/observation";
 
+/** availableActions 表示可请求的动作，不替代操作时的授权和执行状态检查。 */
 export const sessionSummarySchema = z.strictObject({
   session: sessionRefSchema,
   title: z.string(),
@@ -49,9 +50,9 @@ export type ReadSessionResult<R extends SessionRef = SessionRef> =
     };
 export const admissionSchema = z.enum(["accepted", "rejected", "unknown"]);
 export const deliverySchema = z.enum(["start_now", "queued", "none", "unknown"]);
+/** admission 表示是否接纳，delivery 表示交付方式；两者都不能证明执行完成。 */
 export const sendToSessionResultSchema = z
   .strictObject({
-    // 规格 0.14：重试身份由回执给出，模型不发明 id。
     requestId: identifierSchema.describe(
       "This request's identity. Pass it as `retryOf` only if you must retry this exact request.",
     ),
@@ -78,9 +79,9 @@ export type SendToSessionResult<R extends SessionRef = SessionRef> = Omit<
   z.infer<typeof sendToSessionResultSchema>,
   "session" | "operation"
 > & { session: R; operation: { session: R; sessionId: string; commandId: string } };
+/** 根创建与首发独立裁决；即使首次输入结果不明，也必须保留已创建的会话引用。 */
 export const createSessionResultSchema = z
   .strictObject({
-    // 规格 0.14：重试身份由回执给出，模型不发明 id。
     requestId: identifierSchema.describe(
       "This request's identity. Pass it as `retryOf` only if you must retry this exact request.",
     ),
@@ -104,17 +105,16 @@ export const createSessionResultSchema = z
     if (value.operation && !value.session)
       ctx.addIssue({ code: "custom", message: "Operation requires session" });
   });
-// operation 与 schema（operationRefSchema）一致带 sessionId：facade 按 schema 解析输出，类型曾少写这一项，
-// 扩展的能力表按 schema 推导返回类型时对不上（P3c）。
+// 修复原因：operation 曾漏声明 sessionId，导致公开类型与按 schema 推导的扩展回执不一致。
 export type CreateSessionResult<R extends SessionRef = SessionRef> = Omit<
   z.infer<typeof createSessionResultSchema>,
   "session" | "operation"
 > & { session?: R; operation?: { session: R; sessionId: string; commandId: string } };
+/** 分叉不提交输入，没有可等待的 operation；按 requestId 对账。 */
 export const forkSessionResultSchema = z
   .strictObject({
     status: z.enum(["created", "rejected", "unknown"]),
     session: sessionRefSchema.optional(),
-    // 规格 0.14：重试身份由回执给出；fork 没有 operation，所以直接挂在结果上。
     requestId: identifierSchema.describe(
       "This request's identity. Pass it as `retryOf` only if you must retry this exact request.",
     ),

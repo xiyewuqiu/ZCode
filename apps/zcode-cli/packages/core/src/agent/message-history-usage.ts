@@ -85,17 +85,17 @@ export function persistedTokenUsageBaseline(
   const inputTokens = persistedInputWindowTokens(tokens);
   if (inputTokens === undefined || inputTokens <= 0) return undefined;
 
-  const outputTokens = positiveInteger(tokens.output) ?? 0;
-  const cacheReadTokens = nonNegativeInteger(tokens.cache.read) ?? 0;
-  const cacheWriteTokens = nonNegativeInteger(tokens.cache.write) ?? 0;
-  const totalTokens = positiveInteger(tokens.total);
-  // 历史 TokenUsageInfo 会把缺失的 provider outputTokens 归一化成 0。
-  // 没有可用 total 时，0 无法证明 usage 已覆盖 assistant，必须把 assistant 留给本地估算。
+  const outputTokens = reportedTokenCount(tokens.output) ?? 0;
+  const cacheReadTokens = reportedTokenCount(tokens.cache.read) ?? 0;
+  const cacheWriteTokens = reportedTokenCount(tokens.cache.write) ?? 0;
+  const totalTokens = reportedTokenCount(tokens.total);
+  // 修复原因（2026-12-27）：缺失 total 时只有完整 input + output 才能形成实测总量；缓存读写是
+  // input 的子集，不能用来拼接窗口，也不能把历史兼容补零误当成 provider 事实。
   const contextUsageTokens =
-    outputTokens > 0
-      ? inputTokens + outputTokens
-      : totalTokens !== undefined && totalTokens >= inputTokens
-        ? totalTokens
+    totalTokens !== undefined
+      ? totalTokens
+      : reportedTokenCount(tokens.input) !== undefined && reportedTokenCount(tokens.output) !== undefined
+        ? inputTokens + outputTokens
         : undefined;
 
   return {
@@ -108,27 +108,25 @@ export function persistedTokenUsageBaseline(
 }
 
 function persistedInputWindowTokens(tokens: TokenUsageInfo): number | undefined {
-  const inputTokens = positiveInteger(tokens.input);
-  if (inputTokens !== undefined) return inputTokens;
+  const inputTokens = reportedTokenCount(tokens.input);
+  if (inputTokens !== undefined && inputTokens > 0) return inputTokens;
 
-  const totalTokens = positiveInteger(tokens.total);
+  const totalTokens = reportedTokenCount(tokens.total);
   if (totalTokens !== undefined) {
-    return Math.max(0, totalTokens - (nonNegativeInteger(tokens.output) ?? 0));
+    const outputTokens = reportedTokenCount(tokens.output);
+    return Math.max(0, totalTokens - (outputTokens ?? 0));
   }
 
-  const cacheTokens =
-    (nonNegativeInteger(tokens.cache.read) ?? 0) + (nonNegativeInteger(tokens.cache.write) ?? 0);
-  return cacheTokens > 0 ? cacheTokens : undefined;
+  // 修复原因（2026-12-27）：cache read/write 只是 input 子集，缺少 input 或 total 时不能反推
+  // 上下文窗口；否则缓存命中会伪装成可用于 compact admission 的 measured anchor。
+  return undefined;
 }
 
 function positiveInteger(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
-  const integer = Math.floor(value);
-  return integer > 0 ? integer : undefined;
+  const integer = reportedTokenCount(value);
+  return integer !== undefined && integer > 0 ? integer : undefined;
 }
 
 function nonNegativeInteger(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
-  const integer = Math.floor(value);
-  return integer >= 0 ? integer : undefined;
+  return reportedTokenCount(value);
 }

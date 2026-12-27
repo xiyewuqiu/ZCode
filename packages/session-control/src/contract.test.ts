@@ -150,27 +150,23 @@ describe("session-control public wire contracts", () => {
     ).toBe(true);
   });
   it("preserves request identity exactly, rejects whitespace IDs and contradictory admission delivery", () => {
-    expect(
-      cliCreateSessionInputSchema.safeParse({ cwd: "/workspace", prompt: "run", requestId: " r " })
-        .success,
-    ).toBe(false);
+    // 修复原因（2026-12-27）：规格 0.14 已移除 cwd，发送回执必带 requestId 和 operation.sessionId。
+    // 先验证合法基线，避免 strictObject 因无关字段拒绝，掩盖空白 ID 或准入与交付矛盾。
+    const input = { prompt: "run", requestId: "r" };
+    expect(cliCreateSessionInputSchema.parse(input)).toEqual(input);
+    expect(cliCreateSessionInputSchema.safeParse({ ...input, requestId: " r " }).success).toBe(false);
     const session = { kind: "cli", workspacePath: "/workspace", sessionId: "sess_session" };
-    const operation = { session, commandId: "command" };
-    expect(
-      sendToSessionResultSchema.safeParse({
-        session,
-        operation,
-        admission: "rejected",
-        delivery: "queued",
-      }).success,
-    ).toBe(false);
-    expect(
-      sendToSessionResultSchema.safeParse({
-        session,
-        operation,
-        admission: "accepted",
-        delivery: "none",
-      }).success,
-    ).toBe(false);
+    const receipt = {
+      requestId: input.requestId,
+      session,
+      operation: { session, sessionId: session.sessionId, commandId: "command" },
+      admission: "accepted",
+      delivery: "queued",
+    };
+    expect(sendToSessionResultSchema.safeParse(receipt).success).toBe(true);
+    expect(sendToSessionResultSchema.safeParse({ ...receipt, admission: "rejected" }).success).toBe(
+      false,
+    );
+    expect(sendToSessionResultSchema.safeParse({ ...receipt, delivery: "none" }).success).toBe(false);
   });
 });

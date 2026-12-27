@@ -1,5 +1,8 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { BufferReader, deserialize, VSBuffer } from "@zcode/rpc";
+import { commandAckSchema, commandsQueryResultSchema } from "@zcode/shared/zcode-protocol-v4";
+import { countUpstreamRequests, waitForUpstreamRequest } from "#e2e/helpers/conversation-session-network";
 import { startDraftFromProject } from "#e2e/helpers/project-sidebar";
 import {
   clickSelectionAction,
@@ -15,6 +18,7 @@ import {
 } from "@zcode/shared/test-ids";
 import { clearAppData, DEFAULT_WORKSPACE, pinE2ELocale } from "#e2e/helpers/desktop-app";
 import {
+  getV4ConversationState,
   getV4PaneSnapshot,
   prepareV4ConversationE2E,
   sendV4Prompt,
@@ -245,6 +249,39 @@ describe("框选文字副屏会话 manual review", () => {
     await expectSlashPanelWithoutSideCommands();
     await dismissSlashPanel(activeSideAfterBtw.paneTestId);
 
+    // SSC31：父任务不切换，只变更当前辅助目标。旧命令即使成功，也不能抢回 tab。
+    const running = await getV4ConversationState();
+    expect(running.state).toBe("streaming");
+    expect(running.sessionId).toBe(parent.sessionId);
+    if (!running.sessionId) throw new Error("SSC31 缺少运行中的父会话");
+    const beforeLate = await readSelectionSideTabIds();
+    const lateText = "E2E_SSC_SIDE_ARGUMENT_RUNNING_LATE";
+    const siblingDraft = "E2E_SSC_KEEP_NEW_TARGET";
+    try {
+      const late = await submitWithHeldSideAck(mainPaneTestId, running.sessionId, "btw", lateText);
+      expect(runningArgumentChildren.map((side) => side.childSessionId)).not.toContain(late.childId);
+      expect((await waitForActiveSelectionSidePane()).childSessionId).toBe(activeSideAfterBtw.childSessionId);
+      await activateSidePaneTab(idleArgumentChild.tabId);
+      await waitForActiveSidePaneTab(idleArgumentChild.tabId);
+      await setComposerText(idleArgumentChild.paneTestId, siblingDraft);
+      await browser.execute(() => window.__sscWire!.release());
+      await waitForSideSettlement(late.commandId);
+      await expectComposerPlainText(mainPaneTestId, "");
+      await waitForUpstreamRequest({ lastUserMessageIncludes: [lateText] }, "SSC31 迟到首输入未到达上游");
+      expect(await readSelectionSideTabIds()).toEqual(beforeLate);
+      expect((await waitForActiveSelectionSidePane()).childSessionId).toBe(idleArgumentChild.childSessionId);
+      await expectComposerPlainText(idleArgumentChild.paneTestId, siblingDraft);
+      expect(await getV4ConversationState()).toMatchObject({
+        sessionId: running.sessionId,
+        state: "streaming",
+        queueCount: running.queueCount,
+      });
+      expect(await browser.execute(() => window.__sscWire!.sends)).toBe(1);
+      expect(await countUpstreamRequests({ lastUserMessageIncludes: [lateText] })).toBe(1);
+    } finally {
+      await browser.execute(() => window.__sscWire?.restore());
+    }
+
     // SSC29：草稿态（未创建 session）不提供 /side、/btw。
     await openNewTaskDraft();
     await typeIntoComposerByKeyboard(mainPaneTestId, "/");
@@ -373,7 +410,257 @@ describe("框选文字副屏会话 manual review", () => {
     await closeSelectionSideTab(sideA.tabId);
     await expectNoSelectionOverlay();
   });
+
+  it("SSC30: 首输入 ACK 丢失后只查原父命令，显式重提只打开原 child", async function () {
+    this.timeout(180000);
+    await prepareV4ConversationE2E({ resetDraftBeforeProvider: true });
+    const main = testId(TID_V4_SESSION_PANE, "workspace-main");
+    await setComposerText(main, `Reply with exactly ${PARENT_MARKER}`);
+    await clickComposerSend(main);
+    await waitForV4AssistantMessageContaining(PARENT_MARKER, 60000);
+    const { sessionId } = await waitForV4Pane(
+      (pane) => Boolean(pane.sessionId && pane.sessionId !== "draft" && !pane.canStop),
+      "SSC30 对账父任务未就绪",
+    );
+    if (!sessionId) throw new Error("SSC30 缺少父会话");
+    // 专属 fixture 以 lastUserMessageIncludes 匹配；后缀隔离同文件前一条成功路径的 capture。
+    const text = "E2E_SSC_SIDE_ARGUMENT_IDLE_RECOVERY";
+    const request = { lastUserMessageIncludes: [text] };
+    let preload: { identifier: string; attachedHere: boolean } | undefined;
+    try {
+      const { commandId, childId } = await submitWithHeldSideAck(main, sessionId, "side", text);
+      expect(await readSelectionSideTabIds()).toEqual([]);
+      await waitForUpstreamRequest(request, "SSC30 未捕获原 child 首输入");
+      // 在新文档启动前装观察器，避免漏掉首个 live 订阅触发的查询；旧端口随刷新销毁，不放行旧 ACK。
+      preload = await browser.electron.execute(async (electron, source) => {
+        const target = electron.BrowserWindow.getAllWindows().find((win) =>
+          win.webContents.getURL().includes("/renderer/index.html"),
+        );
+        if (!target) throw new Error("SSC30 找不到 renderer");
+        const debug = target.webContents.debugger;
+        const attachedHere = !debug.isAttached();
+        if (attachedHere) debug.attach("1.3");
+        try {
+          await debug.sendCommand("Page.enable");
+          const { identifier } = await debug.sendCommand("Page.addScriptToEvaluateOnNewDocument", { source });
+          return { identifier: identifier as string, attachedHere };
+        } catch (error) {
+          if (attachedHere) debug.detach();
+          throw error;
+        }
+      }, sideWireSource(text, commandId));
+      await browser.refresh();
+      await waitForV4Pane(
+        (pane) => pane.sessionId === sessionId && pane.timelineText.includes(PARENT_MARKER),
+        "SSC30 刷新后没有恢复原父会话",
+        60000,
+      );
+      const autoQueries = await expectSideQuery(sessionId, commandId, childId, 0);
+      expect(await readSelectionSideTabIds()).toEqual([]);
+      expect(await readPendingSide(commandId)).toBeDefined();
+
+      await setComposerText(main, `/side ${text}`);
+      await clickComposerSend(main);
+      await expectSideQuery(sessionId, commandId, childId, autoQueries);
+      const restored = await waitForActiveSelectionSidePane();
+      expect(restored.childSessionId).toBe(childId);
+      await waitForV4Pane(
+        (pane) => pane.sessionId === childId && !pane.canStop && pane.timelineText.includes("E2E_SSC_IDLE_CHILD_DONE"),
+        "SSC30 没有恢复原 child 的已完成回答",
+        30000,
+        restored.tabId,
+      );
+      const userRows = await browser.execute((id) => {
+        const pane = document.querySelector(`[data-testid="${id}"]`);
+        return Array.from(pane?.querySelectorAll<HTMLElement>("[data-row-id]") ?? [])
+          .filter((row) => row.classList.contains("group/user-row"))
+          .map((row) => row.innerText.trim());
+      }, restored.paneTestId);
+      expect(userRows).toEqual([text]);
+      await waitForSideSettlement(commandId);
+      await expectComposerPlainText(main, "");
+      expect((await getV4PaneSnapshot()).timelineText).not.toContain(text);
+      expect(await readSelectionSideTabIds()).toEqual([restored.tabId]);
+      expect(await browser.execute(() => window.__sscWire!.sends)).toBe(0);
+      expect(await countUpstreamRequests(request)).toBe(1);
+    } finally {
+      if (preload) {
+        await browser.electron.execute(async (electron, { identifier, attachedHere }) => {
+          const target = electron.BrowserWindow.getAllWindows().find((win) =>
+            win.webContents.getURL().includes("/renderer/index.html"),
+          );
+          const debug = target?.webContents.debugger;
+          if (!debug?.isAttached()) return;
+          try {
+            await debug.sendCommand("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+          } finally {
+            if (attachedHere) debug.detach();
+          }
+        }, preload);
+      }
+      await browser.execute(() => window.__sscWire?.restore());
+    }
+  });
 });
+
+declare global {
+  interface Window {
+    __sscWire?: {
+      sends: number;
+      commandId: string;
+      ack?: number[];
+      queries: number[][];
+      replies: number[][];
+      release(): void;
+      restore(): void;
+    };
+  }
+}
+
+// 与 PV4-25U 一样在新文档加载前观察 MessagePort。首发仅暂扣目标命令的真实回执，
+// 重连模式只读；不替换 Host 返回值，不写 registry，也不把模型流延时当成 admission 故障。
+function sideWireSource(text: string, recoveryId?: string): string {
+  return String.raw`(() => {
+    const marker = ${JSON.stringify(text)};
+    const recover = ${JSON.stringify(recoveryId ?? "")};
+    const original = MessagePort.prototype.postMessage;
+    const ports = new Set();
+    const decoder = new TextDecoder();
+    const bytes = data => data instanceof ArrayBuffer ? new Uint8Array(data)
+      : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+    let held;
+    const probe = window.__sscWire = {
+      sends: 0, commandId: recover, queries: [], replies: [],
+      release() {
+        if (!held) throw new Error("SSC: missing held ACK");
+        const { port, event } = held;
+        held = undefined;
+        port.dispatchEvent(event);
+      },
+      restore() {
+        MessagePort.prototype.postMessage = original;
+        for (const port of ports) port.removeEventListener("message", receive, true);
+        if (held) probe.release();
+        delete window.__sscWire;
+      }
+    };
+    function receive(event) {
+      const data = bytes(event.data);
+      if (!data || !probe.commandId) return;
+      const wire = decoder.decode(data);
+      if (!wire.includes('"commandId":"' + probe.commandId + '"')) return;
+      if (recover) {
+        if (wire.includes('"results":[')) probe.replies.push(Array.from(data));
+      } else if (!probe.ack && wire.includes('"type":"createSelectionSideSession"') && wire.includes('"status":"accepted"')) {
+        event.stopImmediatePropagation();
+        probe.ack = Array.from(data);
+        held = { port: this, event };
+      }
+    }
+    MessagePort.prototype.postMessage = function (...args) {
+      const data = bytes(args[0]);
+      if (data) {
+        const wire = decoder.decode(data);
+        const side = wire.includes('"type":"createSelectionSideSession"');
+        const send = wire.includes("sendConversationCommandV4") && (side || wire.includes(marker));
+        const query = recover && wire.includes("queryConversationCommandsV4") && wire.includes(recover);
+        if (send) {
+          probe.sends++;
+          if (side && !probe.commandId && wire.includes(marker)) probe.commandId = wire.match(/"commandId":"([^"]+)"/)?.[1];
+        }
+        if (query) probe.queries.push(Array.from(data));
+        if ((send || query) && !ports.has(this)) {
+          ports.add(this);
+          this.addEventListener("message", receive, true);
+        }
+      }
+      return Reflect.apply(original, this, args);
+    };
+  })()`;
+}
+
+function readSideFrame(bytes: number[], type: number) {
+  const reader = new BufferReader(VSBuffer.wrap(Uint8Array.from(bytes)));
+  const header = deserialize(reader) as [number, number, string?, string?];
+  expect(header[0]).toBe(type);
+  return { header, body: deserialize(reader) as unknown };
+}
+
+async function readPendingSide(commandId: string) {
+  const entries = await browser.execute((id) => {
+    const raw = localStorage.getItem("zcode-v4-pending-commands:v1");
+    const ledger = JSON.parse(raw ?? "[]") as Array<{ commandId: string; sessionId: string }>;
+    return ledger.filter((entry) => entry.commandId === id);
+  }, commandId);
+  expect(entries.length).toBeLessThanOrEqual(1);
+  return entries[0];
+}
+
+async function waitForSideSettlement(commandId: string) {
+  await browser.waitUntil(async () => !(await readPendingSide(commandId)), {
+    timeout: 15000,
+    timeoutMsg: "SSC 同号首输入确证后未结算原命令",
+  });
+}
+
+async function submitWithHeldSideAck(main: string, sessionId: string, alias: "side" | "btw", text: string) {
+  await setComposerText(main, `/${alias} ${text}`);
+  await browser.execute(sideWireSource(text));
+  await clickComposerSend(main);
+  await browser.waitUntil(() => browser.execute(() => Boolean(window.__sscWire?.ack)), {
+    timeout: 30000,
+    timeoutMsg: "SSC 没有截获包含真实 child 的首次接纳 ACK",
+  });
+  const { commandId, ack, sends } = await browser.execute(() => {
+    const { commandId, ack, sends } = window.__sscWire!;
+    return { commandId, ack, sends };
+  });
+  expect(sends).toBe(1);
+  const receipt = commandAckSchema.parse(readSideFrame(ack!, 201).body);
+  expect(receipt).toMatchObject({
+    commandId,
+    status: "accepted",
+    result: { type: "createSelectionSideSession", input: { inputId: commandId, delivery: "startNow" } },
+  });
+  if (receipt.result?.type !== "createSelectionSideSession" || !receipt.result.sessionId) {
+    throw new Error("SSC 首发缺少真实 child 身份");
+  }
+  expect(receipt.result.sessionId).not.toBe(sessionId);
+  expect(await readPendingSide(commandId)).toMatchObject({
+    sessionId,
+    replay: { type: "createSelectionSideSession", payload: { firstInput: { text } } },
+  });
+  return { commandId, childId: receipt.result.sessionId };
+}
+
+async function expectSideQuery(sessionId: string, commandId: string, childId: string, after: number) {
+  await browser.waitUntil(() => browser.execute((previous) =>
+    (window.__sscWire?.replies.length ?? 0) > previous, after), {
+    timeout: 30000,
+    timeoutMsg: "SSC30 未观察到原父命令的新对账回包",
+  });
+  const { queries, replies, sends } = await browser.execute(() => {
+    const { queries, replies, sends } = window.__sscWire!;
+    return { queries, replies, sends };
+  });
+  expect(sends).toBe(0);
+  const key = { sessionId, commandId };
+  const response = readSideFrame(replies[after]!, 201);
+  const sent = queries.map((frame) => readSideFrame(frame, 100))
+    .find(({ header }) => header[1] === response.header[1]);
+  expect(sent?.header[3]).toBe("queryConversationCommandsV4");
+  expect(sent?.body).toMatchObject([{ commands: expect.arrayContaining([key]) }]);
+  const { results } = commandsQueryResultSchema.parse(response.body);
+  expect(results.filter((item) => item.key.commandId === commandId)).toMatchObject([{
+    key,
+    result: {
+      commandId,
+      status: expect.stringMatching(/^(accepted|duplicate)$/),
+      result: { type: "createSelectionSideSession", sessionId: childId, input: { inputId: commandId } },
+    },
+  }]);
+  return replies.length;
+}
 
 async function selectMainTimelineText(
   text: string,

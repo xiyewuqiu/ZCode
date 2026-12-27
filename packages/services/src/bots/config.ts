@@ -4,7 +4,6 @@ import {
   modelSelectionSchema,
   normalizeBotReplyGranularity,
   type BotCurrentOptions,
-  type BotDraftOptions,
   type BotCommandPolicy,
   type BotsConfigFile,
   type BotProvider,
@@ -13,7 +12,6 @@ export { BOT_BIND_CODE_TTL_MS } from "@zcode/shared";
 
 export const BOTS_CONFIG_FILE = "bot-config.v3.json";
 export const BOTS_STATE_FILE = "bot-state.v3.json";
-export const BOTS_MODEL_CACHE_FILE = "bots-model-cache.v2.json";
 const BOT_CREDENTIAL_PREFIX = "bot";
 
 export function createDefaultBotsConfig(): BotsConfigFile {
@@ -23,12 +21,8 @@ export function createDefaultBotsConfig(): BotsConfigFile {
   };
 }
 
-export function createDefaultBotCommands(): BotCommandPolicy {
-  return { ...DEFAULT_BOT_COMMANDS };
-}
-
 export function normalizeBotCommandPolicy(
-  commands: Partial<BotCommandPolicy> & { cli?: unknown } = {},
+  commands: Partial<BotCommandPolicy> = {},
 ): BotCommandPolicy {
   // Bugfix: /cli 命令已经移除，历史 bot-config.json 里残留的 cli 字段不能继续被保存回新配置。
   return {
@@ -46,31 +40,16 @@ export function normalizeBotCommandPolicy(
 }
 
 export function normalizeBotCurrentOptions(
-  options: Partial<BotCurrentOptions> & {
-    cli?: unknown;
-    model?: unknown;
-    thoughtLevel?: unknown;
-  } = {},
+  options: Partial<BotCurrentOptions> = {},
 ): BotCurrentOptions {
   const parsedSelection = modelSelectionSchema.safeParse(options.modelSelection);
   const modelSelection = parsedSelection.success ? parsedSelection.data : undefined;
-  // 旧 model/thoughtLevel 只在 Repository 的一次性导入读取，普通保存只认新字段。
-  // Bugfix: /cli 命令移除后，历史 currentOptions.cli 只作为旧配置兼容读取，不再保存。
+  // 只保存当前字段，不能把旧的 cli、model 和 thoughtLevel 写回配置。
   return {
     ...(modelSelection ? { modelSelection } : {}),
     ...(options.mode ? { mode: options.mode } : {}),
     ...(options.sandboxMode ? { sandboxMode: options.sandboxMode } : {}),
     ...(options.approvalPolicy ? { approvalPolicy: options.approvalPolicy } : {}),
-  };
-}
-
-export function normalizeBotDraftOptions(options: BotDraftOptions): BotDraftOptions {
-  const parsedSelection = modelSelectionSchema.safeParse(options.modelSelection);
-  const modelSelection = parsedSelection.success ? parsedSelection.data : undefined;
-  return {
-    provider: options.provider,
-    ...(modelSelection ? { modelSelection } : {}),
-    ...(options.mode ? { mode: options.mode } : {}),
   };
 }
 

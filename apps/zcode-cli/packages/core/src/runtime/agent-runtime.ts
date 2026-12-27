@@ -86,7 +86,7 @@ import type {
 } from "./methods/dynamic-workflow-run-settings.js";
 import { createRuntimeCommandQueue } from "./command-queue.js";
 import type { RuntimeCommandQueue } from "./command-queue.js";
-import { registerRuntimeFileTouchSession } from "./file-touch/contract.js";
+import { registerRuntimeFileTouchSession } from "./file-touch/runtime.js";
 import type {
   ModelConnectivityTestInput,
   WorkspaceGenerateTextInput,

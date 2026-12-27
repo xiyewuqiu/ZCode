@@ -114,9 +114,9 @@ interface Bucket {
   readonly controller: ConcurrencyController;
   /** 每个 run 在飞（已准入未结算）的请求数（扇出的依据：有在飞或排队请求的 run 才收 cap 变化）。 */
   readonly inFlightByRun: Map<string, number>;
-  /** 等待者按 run 分队列（run 间轮转，大 fan-out 不能饿死后来的小 run）。 */
+  /** 每个 run 一条非空 FIFO；Map 的迭代顺序就是轮转顺序。 */
   readonly queues: Map<string, Waiter[]>;
-  /** 轮转游标：上一次放行的 run，下一次从它之后开始找。 */
+  /** 上次放行的非 observer run；若仍居队首，有其他等待者时让出下一轮。 */
   lastGrantedRun?: string;
   /**
    * 在这个 key 上请求过准入的 run（observer 与 subagent 池除外）。增长上限只看它们登记的上界：一个跑在别的
@@ -381,17 +381,21 @@ export function createWorkflowConcurrencyGovernor(
     fanOut(bucket, bucket.controller.observe(now()));
     const epoch = bucket.controller.admitted(now());
     bumpInFlight(bucket, runId, 1);
-    bucket.lastGrantedRun = runId;
+    // 主代理虽计入在飞，但不参加轮转。若用 observer 覆盖游标，每次插队后都会从队首重来。
+    if (runId !== OBSERVER_RUN_ID) bucket.lastGrantedRun = runId;
     return mintTicket(bucket, runId, epoch);
   };
 
   /** 按轮转挑下一个有等待者的 run。 */
-  const nextRunWithWaiters = (bucket: Bucket): string | undefined => {
-    const runs = [...bucket.queues.keys()].filter((runId) => (bucket.queues.get(runId)?.length ?? 0) > 0);
-    if (runs.length === 0) return undefined;
-    const last = bucket.lastGrantedRun;
-    const lastIndex = last === undefined ? -1 : runs.indexOf(last);
-    return runs[(lastIndex + 1) % runs.length];
+  const nextRunWithWaiters = ({ queues, lastGrantedRun }: Bucket): string | undefined => {
+    const first = queues.keys().next().value;
+    if (first === undefined || first !== lastGrantedRun || queues.size === 1) return first;
+    // 等到下一次实际放行再把刚服务过的队首移到队尾，让期间到达的 run 也能轮到。
+    // 用 Map 顺序保留后继：队首耗尽或取消直接删除即可，重排也不会挤到后继前面。
+    const queue = queues.get(first)!;
+    queues.delete(first);
+    queues.set(first, queue);
+    return queues.keys().next().value;
   };
 
   const armCooldownWake = (bucket: Bucket): void => {

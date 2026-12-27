@@ -1,5 +1,11 @@
 import { VSBuffer } from "./buffer.js";
 import {
+  RPCErrorCode,
+  RPCErrorMessage,
+  createRPCError,
+} from "./errors.js";
+import { emitRPCLog } from "./logger.js";
+import {
   type IDisposable,
   CancellationTokenSource,
   disposeSafely,
@@ -8,9 +14,11 @@ import {
 import { BufferReader, BufferWriter, deserialize, serialize } from "./serialization.js";
 import type { IMessagePassingProtocol } from "./protocol.js";
 import {
+  copyPromiseErrorFields,
   type IChannelServer,
   type IRawResponse,
   type IServerChannel,
+  type PromiseErrorData,
   RequestType,
   ResponseType,
 } from "./channels.shared.js";
@@ -20,8 +28,16 @@ interface ActiveRequest {
   disposable: IDisposable;
 }
 
+interface ChannelRequest {
+  type: RequestType.Promise | RequestType.EventListen;
+  id: number;
+  channelName: string;
+  name: string;
+  arg: unknown;
+}
+
 interface PendingRequest {
-  request: any;
+  request: ChannelRequest;
   timer: ReturnType<typeof setTimeout>;
 }
 
@@ -29,7 +45,7 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
   private channels = new Map<string, IServerChannel<TContext>>();
   /** 当前连接上每个 request id 的唯一 owner；迟到回调必须先通过 identity 检查。 */
   private activeRequests = new Map<number, ActiveRequest>();
-  private pendingRequests = new Map<string, PendingRequest[]>();
+  private pendingRequests = new Map<string, Set<PendingRequest>>();
   private pendingById = new Map<number, PendingRequest>();
   private pendingFlushTimers = new Set<ReturnType<typeof setTimeout>>();
   private protocolListener: IDisposable | null;
@@ -41,10 +57,11 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
     private timeoutDelay = 1000,
     private deferInit = false,
   ) {
-    this.protocolListener = this.protocol.onMessage((msg) => this.onRawMessage(msg));
-    if (!this.deferInit) {
-      this.sendResponse({ type: ResponseType.Initialize });
-    }
+    const listener = this.protocol.onMessage((msg) => this.onRawMessage(msg));
+    // 注册时可能同步回放请求并因拒写关闭，此时 dispose 还拿不到源句柄。
+    this.protocolListener = this.disposed ? null : listener;
+    if (this.disposed) disposeSafely(listener);
+    else if (!this.deferInit) this.sendResponse({ type: ResponseType.Initialize });
   }
 
   ready(): void {
@@ -56,6 +73,8 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
   registerChannel(channelName: string, channel: IServerChannel<TContext>): void {
     if (this.disposed) return;
     this.channels.set(channelName, channel);
+    // 正常握手时还没有等待者，避免每端为每个已注册频道空挂一个定时器。
+    if (!this.pendingRequests.has(channelName)) return;
     const timer = setTimeout(() => {
       this.pendingFlushTimers.delete(timer);
       if (!this.disposed) this.flushPendingRequests(channelName);
@@ -84,7 +103,12 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       // 循环引用、BigInt 等在入队前就会失败。只终结这一笔，不能让对端无限等回包，
       // 更不能把本连接其他订阅一起拆掉。错误帧不再携带无法编码的原值。
       if (response.type === ResponseType.Initialize) throw error;
-      const data = { name: "Error", message: "RPC response serialization failed", stack: undefined };
+      const data = {
+        name: "Error",
+        message: RPCErrorMessage.ResponseSerializationFailed,
+        code: RPCErrorCode.ResponseSerializationFailed,
+        stack: undefined,
+      };
       const { id, type } = response;
       response = type === ResponseType.EventFire || type === ResponseType.EventError
         ? { id, type: ResponseType.EventError, data }
@@ -94,16 +118,19 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
 
     // 序列化能执行用户 getter，期间可能已退订、换代或关闭。拒写则不能猜测是否交付并重发。
     if (this.disposed) return;
-    if (owner && response.type !== ResponseType.Initialize && !this.isCurrentRequest(response.id, owner)) return;
+    if (owner && response.type !== ResponseType.Initialize) {
+      if (!this.isCurrentRequest(response.id, owner)) return;
+      // 终态写出时对端可能同步回入取消或重用 id。先摘除旧 owner，不能让迟到取消
+      // 再触发已完成调用的 token，也不能等发送返回后按 id 清掉新订阅。
+      if (response.type !== ResponseType.EventFire) this.activeRequests.delete(response.id);
+    }
     try {
       this.protocol.send(buffer);
     } catch (error) {
       this.dispose();
-      console.error("RPC response send failed", error);
-      return;
-    }
-    if (owner && response.type === ResponseType.EventError && this.isCurrentRequest(response.id, owner)) {
-      this.disposeActiveRequest(response.id);
+      emitRPCLog("error", "RPC response send failed", error);
+    } finally {
+      if (owner && response.type === ResponseType.EventError) disposeSafely(owner.disposable);
     }
   }
 
@@ -118,16 +145,8 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
 
     switch (type) {
       case RequestType.Promise:
-        this.onPromise({
-          type,
-          id: header[1],
-          channelName: header[2],
-          name: header[3],
-          arg: deserialize(reader),
-        });
-        return;
       case RequestType.EventListen:
-        this.onEventListen({
+        this.dispatchRequest({
           type,
           id: header[1],
           channelName: header[2],
@@ -156,21 +175,20 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
     return this.isCurrentRequest(id, active);
   }
 
-  private onPromise(request: {
-    type: RequestType.Promise;
-    id: number;
-    channelName: string;
-    name: string;
-    arg: any;
-  }): void {
+  private dispatchRequest(request: ChannelRequest): void {
     if (this.disposed) return;
-
+    // 首次接收与延迟注册后的重放都按当前连接的频道表分派。
     const channel = this.channels.get(request.channelName);
     if (!channel) {
       this.collectPendingRequest(request);
-      return;
+    } else if (request.type === RequestType.Promise) {
+      this.onPromise(request, channel);
+    } else {
+      this.onEventListen(request, channel);
     }
+  }
 
+  private onPromise(request: ChannelRequest, channel: IServerChannel<TContext>): void {
     const cts = new CancellationTokenSource();
     const active: ActiveRequest = {
       cancelled: false,
@@ -201,47 +219,12 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
         (error) => {
           if (!this.isCurrentRequest(request.id, active)) return;
           if (error instanceof Error) {
-            const rpcErrorPayload: {
-              message: string;
-              name: string;
-              stack: string[] | undefined;
-              code?: unknown;
-              kind?: unknown;
-              status?: unknown;
-              retryAfterMs?: unknown;
-              data?: unknown;
-              detail?: unknown;
-              details?: unknown;
-              taskId?: unknown;
-              traceId?: unknown;
-              retryable?: unknown;
-              profileId?: unknown;
-            } = {
+            const rpcErrorPayload: PromiseErrorData = {
               message: error.message,
               name: error.name,
               stack: error.stack ? error.stack.split("\n") : undefined,
             };
-            const errorRecord = error as Error & Record<string, unknown>;
-            const passthroughKeys = [
-              "code",
-              "kind",
-              "status",
-              "retryAfterMs",
-              "data",
-              "detail",
-              "details",
-              "taskId",
-              "traceId",
-              "retryable",
-              // Host 的远程等待点用 profileId 指明实际操作线路，必须继续透传。
-              "profileId",
-            ] as const;
-            for (const key of passthroughKeys) {
-              const value = errorRecord[key];
-              if (value !== undefined) {
-                rpcErrorPayload[key] = value;
-              }
-            }
+            copyPromiseErrorFields(error, rpcErrorPayload);
             this.sendResponse(
               { id: request.id, data: rpcErrorPayload, type: ResponseType.PromiseError },
               active,
@@ -258,32 +241,22 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
         this.sendResponse({
           id: request.id,
           type: ResponseType.PromiseError,
-          data: { name: "Error", message: "RPC error serialization failed", stack: undefined },
+          data: {
+            name: "Error",
+            message: RPCErrorMessage.ErrorSerializationFailed,
+            code: RPCErrorCode.ErrorSerializationFailed,
+            stack: undefined,
+          },
         }, active);
       })
       .finally(() => {
-        if (this.activeRequests.get(request.id) !== active) return;
-        this.activeRequests.delete(request.id);
+        if (this.activeRequests.get(request.id) === active) this.activeRequests.delete(request.id);
         // 已交付的正常终态只释放监听，不能把完成误报成用户取消。
         cts.dispose();
       });
   }
 
-  private onEventListen(request: {
-    type: RequestType.EventListen;
-    id: number;
-    channelName: string;
-    name: string;
-    arg: any;
-  }): void {
-    if (this.disposed) return;
-
-    const channel = this.channels.get(request.channelName);
-    if (!channel) {
-      this.collectPendingRequest(request);
-      return;
-    }
-
+  private onEventListen(request: ChannelRequest, channel: IServerChannel<TContext>): void {
     let listenerDisposable: IDisposable | undefined;
     const active: ActiveRequest = {
       cancelled: false,
@@ -308,15 +281,24 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
     } catch (error) {
       if (!this.isCurrentRequest(request.id, active)) return;
       // 已结束的终端等资源会拒绝迟到订阅；独立失败帧不会被旧客户端当作业务事件。
-      let data: { name: string; message: string; stack?: string[] };
+      // 修复原因（2026-12-27）：事件帧的 code 限定为字符串，不能沿用通用异常的 unknown 声明。
+      let data: Extract<IRawResponse, { type: ResponseType.EventError }>["data"];
       try {
+        const rpcError = error instanceof Error
+          ? error
+          : createRPCError(RPCErrorCode.EventSubscriptionFailed, String(error));
         data = {
-          name: error instanceof Error ? error.name : "Error",
-          message: error instanceof Error ? error.message : String(error),
-          ...(error instanceof Error && error.stack ? { stack: error.stack.split("\n") } : {}),
+          name: rpcError.name,
+          message: rpcError.message,
+          ...(rpcError.stack ? { stack: rpcError.stack.split("\n") } : {}),
         };
+        copyPromiseErrorFields(rpcError, data);
       } catch {
-        data = { name: "Error", message: "RPC event subscription failed" };
+        data = {
+          name: "Error",
+          message: RPCErrorMessage.EventSubscriptionFailed,
+          code: RPCErrorCode.EventSubscriptionFailed,
+        };
       }
       this.sendResponse({ id: request.id, type: ResponseType.EventError, data }, active);
     }
@@ -332,15 +314,16 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
     disposeSafely(active.disposable);
   }
 
-  private collectPendingRequest(request: any): void {
+  private collectPendingRequest(request: ChannelRequest): void {
     // 与 activate 一样，先换好占位再释放旧监听，保证重入取消能找到新请求。
     const previous = this.activeRequests.get(request.id);
     this.activeRequests.delete(request.id);
     const oldPending = this.pendingById.get(request.id);
     if (oldPending) this.removePendingRequest(oldPending);
 
-    const pendingRequests = this.pendingRequests.get(request.channelName) ?? [];
-    if (pendingRequests.length === 0) {
+    // 慢端集中取消或超时时按句柄直接摘除，避免每笔都扫描并搬移整条队列。
+    const pendingRequests = this.pendingRequests.get(request.channelName) ?? new Set<PendingRequest>();
+    if (pendingRequests.size === 0) {
       this.pendingRequests.set(request.channelName, pendingRequests);
     }
 
@@ -348,7 +331,7 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       request,
       timer: setTimeout(() => this.onPendingRequestTimeout(pending), this.timeoutDelay),
     };
-    pendingRequests.push(pending);
+    pendingRequests.add(pending);
     this.pendingById.set(request.id, pending);
     disposeSafely(previous?.disposable);
   }
@@ -358,13 +341,14 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
     this.removePendingRequest(pending);
 
     const request = pending.request;
-    console.error(`Unknown channel: ${request.channelName}`);
+    emitRPCLog("warn", `Unknown channel: ${request.channelName}`);
     if (request.type === RequestType.Promise) {
       this.sendResponse({
         id: request.id,
         data: {
           name: "Unknown channel",
-          message: `Channel name '${request.channelName}' timed out after ${this.timeoutDelay}ms`,
+          message: RPCErrorMessage.UnknownChannel(request.channelName, this.timeoutDelay),
+          code: RPCErrorCode.UnknownChannel,
           stack: undefined,
         },
         type: ResponseType.PromiseError,
@@ -379,7 +363,8 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       type: ResponseType.EventError,
       data: {
         name: "Unknown channel",
-        message: `Channel name '${request.channelName}' timed out after ${this.timeoutDelay}ms`,
+        message: RPCErrorMessage.UnknownChannel(request.channelName, this.timeoutDelay),
+        code: RPCErrorCode.UnknownChannel,
       },
     });
   }
@@ -392,9 +377,8 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
 
     const requests = this.pendingRequests.get(pending.request.channelName);
     if (!requests) return;
-    const index = requests.indexOf(pending);
-    if (index >= 0) requests.splice(index, 1);
-    if (requests.length === 0) this.pendingRequests.delete(pending.request.channelName);
+    requests.delete(pending);
+    if (requests.size === 0) this.pendingRequests.delete(pending.request.channelName);
   }
 
   private flushPendingRequests(channelName: string): void {
@@ -406,22 +390,14 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
       clearTimeout(pending.timer);
       if (this.pendingById.get(pending.request.id) !== pending) continue;
       this.pendingById.delete(pending.request.id);
-      if (this.disposed) continue;
-      switch (pending.request.type) {
-        case RequestType.Promise:
-          this.onPromise(pending.request);
-          break;
-        case RequestType.EventListen:
-          this.onEventListen(pending.request);
-          break;
-      }
+      this.dispatchRequest(pending.request);
     }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.protocolListener?.dispose();
+    disposeSafely(this.protocolListener);
     this.protocolListener = null;
 
     for (const timer of this.pendingFlushTimers) clearTimeout(timer);
@@ -433,7 +409,7 @@ export class ChannelServer<TContext = string> implements IChannelServer<TContext
 
     const activeRequests = [...this.activeRequests.values()];
     this.activeRequests.clear();
-    for (const active of activeRequests) active.disposable.dispose();
+    for (const active of activeRequests) disposeSafely(active.disposable);
 
     // ChannelServer 是单连接 owner；断连后释放 channel 引用，不能让服务对象被旧连接长期保活。
     this.channels.clear();

@@ -1,5 +1,7 @@
 # Visualize 技能的 CLI 加载边界
 
+> 状态：默认关闭、配置迁移与技能根过滤已有实现（2026-12-27）。[Catalog 可见性](./builtin-plugin-catalog-runtime-separation.md)不等于启用；[固定输出目录](./gen-ui-output-directory.md)和[上下文](./gen-ui-model-context.md)不赋予加载权。
+
 ## 行为
 
 内置 `visualize@zcode-plugins-official` 提供对话内交互视图，普通终端没有对应宿主。
@@ -54,14 +56,15 @@ Desktop 本地和附着的 SSH/WSL/Docker workspace 继续走 stdio 协议；手
 复用同一个 shared host。此变更不改 workspace identity、owner/lease、队列、事件流、
 snapshot 或恢复逻辑；桌面 continuous 与手机 replayable 边界保持不变。
 
-## 验证
+[正式技能过滤](../../apps/zcode-cli/packages/bootstrap/src/app/visualize-skill-gate.ts)、[草稿技能目录](../../apps/zcode-cli/packages/bootstrap/src/zcode-protocol/skill-reference-catalog.ts)与[配置迁移](../../apps/zcode-cli/packages/adapters/src/config/file-config.adapter.ts)分别负责装配和持久化，不能用 stdio 模式替代配置开关。
+
+## 验收要求（非通过记录）
 
 - 默认/显式关闭时，正式技能目录没有内置 visualize，按名称和限定名加载均报不存在。
 - 插件默认关闭时，协议入口也不发现技能、不注入 Gen UI 上下文；显式启用时可发现并读取完整技能。
 - 主会话启动和 workflow child 共享过滤后的根，其他内置技能保持可用。
 - 插件启用时协议 App 装配与草稿目录都保留 visualize；普通项目同名技能不受影响。
-- 构建实际 CLI，验证非 stdio 的 list/inspect 和 stdio 的技能目录请求。
-- 没有修改 Renderer 交互和协议 schema；用 CLI/协议集成验证加载边界，无新增 UI E2E。
+- 在 CLI/协议验收环境分别核对非 stdio 的 list/inspect 与 stdio 的技能目录请求；本专题不定义 Renderer 交互或新协议字段。
 - 升级前的用户级、项目级 `true` 均关闭一次；重新开启后重复加载及并发启动不会再次关闭。
 - 缺失配置不创建文件，迁移保留其他插件及未知字段；写入失败不产生完成标记。
 

@@ -1,10 +1,6 @@
 # TUI LaTeX 展示与 resume 预览
 
-> 状态：执行中（2026-12-26）。Wave 1.7（`docs/specs/desktop-agent-evolution.md` §6）在 TUI 侧的
-> 落地切片：LaTeX→Unicode 展示、`/resume` 只读预览、图片能力探测结论。
-> 展示实现位于 `apps/zcode-cli/packages/tui`；`/resume` 预览数据源位于
-> `apps/zcode-cli/packages/bootstrap/src/sessions.ts` 与
-> `apps/zcode-cli/packages/cli/src/tui-command-data.ts` / `command-center/`。
+> 状态：数学转写与 `/resume` 只读预览已实现；终端图片未实现（[路线图 Wave 1.7](./desktop-agent-evolution.md)）。展示归 `apps/zcode-cli/packages/tui`，数据归 bootstrap 与 CLI；下文包内路径相对 `apps/zcode-cli/`，验收场景不代表实际运行。
 
 ## 行为
 
@@ -21,7 +17,7 @@ TUI 的转写文本由 `MarkdownText`（`src/app-markdown.tsx`）单一 owner �
                                 ──► h("markdown" | "code" | "text")
 ```
 
-预处理是幂等的纯字符串映射，因此流式增量渲染每帧重算也不引入额外状态；同一段内容在
+预处理每帧从原始内容重算，不累积转换结果或引入额外状态；同一段内容在
 `markdown` / `code` / 纯文本降级模式下得到同样的可读文本。OpenTUI 后端不可用时
 `MarkdownText` 降到 `h("text")`，公式已经是 Unicode，纯文本模式照常可读。
 
@@ -75,18 +71,13 @@ TUI 的转写文本由 `MarkdownText`（`src/app-markdown.tsx`）单一 owner �
 
 - 公式转换结果只允许 Unicode 可见字符与常规空白：转换后剥离 ANSI 序列
   （`ESC [ … m` 等 CSI）与 C0 控制字符，NUL/ESC 不可能从公式进入终端。
-- 不生成 HTML、不生成 markdown 强调标记（`*`、`_`、`^`、`~` 都不会出现在转换结果里），
-  因此不会让原生 markdown 解析器把公式内容误判成结构。
+- 不生成 HTML 或终端样式指令。普通运算符与上、下标回退文本可含 `*`、`^`、`_` 等字符，
+  不承诺转义全部 Markdown 语法。
 - 非公式文本（包括无法识别的公式）保持原样，不改写在数学之外的内容。
 
 ## `/resume` 只读预览
 
-现状：`/resume` 面板由 CLI 侧 `buildSessionSelection`（`packages/cli/src/command-center/selections.ts`）
-构造 `TuiSelection`，每行只显示标题 + 一行被压缩的元信息（时间/分叉来源、短 id/目录），
-没有独立预览区。TUI 侧无会话库访问权，`/resume` 之外的历史消息不在 TUI 内存里。
-
-本项在 `SelectionPanel`（`src/app-selection-panel.tsx`）增加只读预览区，投影规则在纯函数
-`src/app-selection-preview.ts` 里：
+CLI 的 [`buildSessionSelection`](../../apps/zcode-cli/packages/cli/src/command-center/selections.ts) 组装 `TuiSelection`；行内仍展示标题与压缩元信息。`SelectionPanel` 用 [`buildSelectionPreview`](../../apps/zcode-cli/packages/tui/src/app-selection-preview.ts) 在列表下方展示选中项，输入或 pending 覆盖列表时不显示预览。TUI 不读会话库。
 
 ```text
 selection.items ──► filterSelectionItems（既有筛选，不变）
@@ -104,7 +95,7 @@ selection.items ──► filterSelectionItems（既有筛选，不变）
 
 ### CLI/bootstrap 预览数据源（实现契约）
 
-- 数据源：`listZCodeSessions`（`packages/bootstrap/src/sessions.ts`）在 `listSessions` 之后复用同一个
+- 数据源：`listZCodeSessions`（[bootstrap 会话列表](../../apps/zcode-cli/packages/bootstrap/src/sessions.ts)）在 `listSessions` 之后复用同一个
   `SessionStorePort`，按会话调用 `messages({ sessionID, contentProfile: "index" })`，从尾部反推最多
   `SESSION_PREVIEW_MESSAGE_LIMIT = 4` 条可见消息，投影为
   `SessionPreviewEntry { role?, time?, text }`（role 为 `user` / `agent`）。不新增状态存储。
@@ -124,14 +115,14 @@ selection.items ──► filterSelectionItems（既有筛选，不变）
   写入 `TuiSelectionItem.preview`。
 - 兼容与回退：`preview` 是 additive optional 字段，不改变 `listZCodeSessions` 既有字段与顺序；
   旧 Host / 注入的 `listSessions` 不返回预览、字段形状不完整或单个会话 `messages()` 抛错时，
-  不报错、不猜内容，该会话交给 TUI 走既有 `secondary + meta` 展示，空预览不渲染预览块。
+  不报错、不猜内容，该会话交给 TUI 走既有 `secondary + meta` 展示；回退也没有有效行才不渲染预览块。
   筛选、排序、`selectedIndex` 与 Enter 恢复语义均不受影响。
 
 ## 图片：探测结论（未实现）
 
 结论：**OpenTUI 0.2.15 没有可用于终端图片的渲染入口，本项不做图片渲染。**
 
-探测依据（`node_modules/@mbears/opentui-react@0.2.15`、`@mbears/opentui-core@0.2.15`）：
+原探测记录（[TUI 依赖](../../apps/zcode-cli/packages/tui/package.json)固定的 `@mbears/opentui-react` / `@mbears/opentui-core` 0.2.15；非对其他版本的结论）：
 
 - `baseComponents` 只有 `box/text/code/diff/markdown/input/select/textarea/scrollbox/ascii-font/tab-select/line-number` 与文本 span，
   **没有 image 组件**；`renderables/` 目录同样没有 Image renderable。
@@ -144,7 +135,7 @@ selection.items ──► filterSelectionItems（既有筛选，不变）
 因此：图片不渲染、不降级成假占位符、不把图片转成无意义文本。附件仍按今天的既有行为处理
 （草稿里的图片附件走模型输入，不在转写里画图）。
 
-后续需要的能力（达到任一条件才重开本项）：
+重开条件：以下 1、2 至少满足一项，并同时满足 3。
 
 1. `@mbears/opentui-react` 提供 image renderable（内部封装 sixel / kitty graphics / iTerm2 inline image）；
 2. 或 core 暴露可用的图片协议写入 API（编码 + 放置 + 与 scrollbox 滚动联动），
@@ -153,31 +144,10 @@ selection.items ──► filterSelectionItems（既有筛选，不变）
 
 ## 来源登记
 
-- 本项**没有复制任何第三方代码**。`docs/specs/desktop-agent-evolution.md` §6 提到的
-  `render-core/math.rs`（jcode，MIT）在本工作区不可得（无 `_research/jcode` 检出），
-  未参考其实现；转换子集为按 Unicode 数学字符标准自行编写的安全子集。
-- 因此 `THIRD-PARTY-NOTICES.md` 无需变更；若将来移植 jcode 的 `math.rs`，同批登记
-  MIT 来源与文件级出处。
+本项是自行编写的 Unicode 子集，未移植外部 jcode 的数学渲染代码。将来引入第三方代码时另行登记文件级出处与许可。
 
-## 验证
+## 验收与工程边界
 
-- 纯函数（`tests/tui-math.test.ts`）：四种定界符；希腊字母/运算符/分数/根号/上下标/求和积分/箭头/集合；
-  未闭合公式原样；围栏与行内代码内不转换；未识别命令、未配对花括号、`\begin` 环境原样保留；
-  ANSI/控制字符不会进入转换结果；纯文本模式仍可读。
-- 面板投影（`tests/tui-selection-preview.test.ts`）：预览行内容与顺序；空历史不渲染；长文本按宽度截断、
-  行数上限；预览存在与否不改变筛选结果、`selectedIndex` 和 Enter 提交的 command。
-- 门禁：`apps/zcode-cli/packages/tui` 的 `pnpm test`（Node test runner），
-  以及 `node scripts/architecture/architecture-check.mjs check --changed`。
-
-## 已知门禁缺口
-
-`apps/zcode-cli` 在 `architecture-policy.yaml` 里是 `managed: false`，`unmanaged-new-file`
-规则因此把本项两个新文件判为违规：
-
-- `apps/zcode-cli/packages/tui/src/app-math.ts`
-- `apps/zcode-cli/packages/tui/src/app-selection-preview.ts`
-
-按 Wave 0 的既有做法（例外 `wave0-agent-platform-new-files`），这里要的不是登记新模块，而是
-在 `architecture-policy.yaml` 的 `exceptions` 里补一条同形状的 `unmanaged-new-file` 例外
-（`paths` 列上述两个文件、`expires` 到期日、`reason` 写明"不登记模块、不接管整包、tui 收编
-managed 时删除"）。这个文件是共享收口，本项不改；需要模块所有者加例外后门禁才会转绿。
+- [数学转写用例](../../apps/zcode-cli/packages/tui/tests/tui-math.test.ts)：定界符、运算符、分数和上下标；代码、未闭合或未知公式原样保留；转换结果剥离控制字符。
+- [选择面板用例](../../apps/zcode-cli/packages/tui/tests/tui-selection-preview.test.ts)：选中项、回退、空列表、宽度与行数上限；筛选、索引和 Enter 提交不受预览影响。数据源还须核对历史可见性、前十个会话预算、单项失败及旧端兼容。
+- [架构策略](../../architecture-policy.yaml) 已以 `wave1-7-tui-math-preview-new-files` 登记两个纯函数文件的限期例外（到期 2027-06-30）；无需重复申请。例外不代表门禁通过，检查结论以 [Verify](../ci/verify-gate.md) 为准。

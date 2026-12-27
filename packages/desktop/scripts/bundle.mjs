@@ -5,11 +5,10 @@
 // 先保留集中实现，后续再按“参数解析/构建执行/产物校验”拆分模块。
 
 import { spawn } from "node:child_process";
-import { readdirSync, statSync } from "node:fs";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import process from "node:process";
-import { dirname, join, resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   resolveExpectedAsarRuntimeClosureEntries,
@@ -30,15 +29,14 @@ import {
 import { resolveIntranetDepsBaseUrl } from "../../../scripts/intranetDefaults.mjs";
 import { loadBuiltinProviderConfig } from "../../../scripts/builtin-provider-config.mjs";
 import { buildInnoInstaller } from "./build-inno-installer.mjs";
-import { runPlatformPackagePreflight } from "./platform-package-assets.mjs";
+import { runPlatformPackagePreflight, verifyDesktopNativeTools } from "./platform-package-assets.mjs";
 import { resolveTargetPlatform } from "./target-platform.mjs";
 import {
   resolvePackageFormats,
   resolveExpectedPackageArtifactFileNames,
-  resolvePackageArtifactExtension,
 } from "./platform-package-formats.mjs";
 import { formatPlatformSigningStatus, resolvePlatformSigningPlan } from "./platform-signing.mjs";
-import { writePlatformUpdateMetadata } from "./platform-update-metadata.mjs";
+import { clearPlatformUpdateMetadata, writePlatformUpdateMetadata } from "./platform-update-metadata.mjs";
 import { getBuildMetadata } from "./build-metadata.mjs";
 import {
   resolveDesktopArtifactSuffix,
@@ -95,19 +93,10 @@ const archBuilderFlagMap = {
   arm64: "--arm64",
 };
 
-const artifactExtensionsByOs = {
-  win: [".exe"],
-  mac: [".dmg", ".zip"],
-  linux: [".appimage", ".deb", ".tar.gz", ".zip"],
-};
 const targetPlatformOsAliasByOs = {
   win: "win32",
   mac: "darwin",
   linux: "linux",
-};
-const artifactArchHintsByArch = {
-  x64: ["x64", "x86_64", "amd64"],
-  arm64: ["arm64", "aarch64"],
 };
 const commandStdoutMaxBuffer = 64 * 1024 * 1024;
 const electronBuilderRetryCount = 3;
@@ -441,42 +430,6 @@ function run(command, args, envPatch = {}) {
   });
 }
 
-function findBuiltArtifact(os, arch) {
-  const distRoot = desktopDistRoot;
-  const extensions = artifactExtensionsByOs[os] ?? [];
-  const candidates = [];
-
-  const archHints = artifactArchHintsByArch[arch] ?? [arch];
-
-  for (const entry of readdirSync(distRoot, { withFileTypes: true })) {
-    if (!entry.isFile()) {
-      continue;
-    }
-
-    const fullPath = join(distRoot, entry.name);
-    const lowerName = entry.name.toLowerCase();
-    const matchesExtension = extensions.some((extension) =>
-      lowerName.endsWith(extension.toLowerCase()),
-    );
-    const matchesArch = archHints.some((archHint) => artifactNameMatchesArch(lowerName, archHint));
-
-    if (!matchesExtension || !matchesArch) {
-      continue;
-    }
-
-    candidates.push({
-      path: fullPath,
-      mtimeMs: statSync(fullPath).mtimeMs,
-    });
-  }
-
-  if (candidates.length === 0) {
-    throw new Error(`未找到 ${os}/${arch} 的打包产物文件，无法执行体积审计`);
-  }
-
-  candidates.sort((left, right) => right.mtimeMs - left.mtimeMs);
-  return candidates[0].path;
-}
 function runAndReadStdout(command, args) {
   return runCommandAndReadStdout(command, args, {
     cwd: desktopRoot,
@@ -727,7 +680,8 @@ async function verifyPackagedRuntimeDependencies(os, arch) {
   );
   const asarEntries = asarEntriesWithPackState.map((entry) => entry.path);
 
-  const targetPlatformKey = resolveTargetPlatformKeyForBundle(os, arch);
+  const targetPlatform = resolveTargetPlatform({ os, arch });
+  const targetPlatformKey = targetPlatform.key;
   const nativePackageViolations = findDesktopNativePackageViolations(
     asarEntriesWithPackState,
     targetPlatformKey,
@@ -773,6 +727,8 @@ async function verifyPackagedRuntimeDependencies(os, arch) {
   // afterPack 之后仍有签名和平台钩子。模块目录存在不代表 Host 与独立 Agent 都保留了动态资产。
   await verifyDesktopRuntimeEntries(asarEntriesWithPackState, `${appAsarPath}.unpacked`, targetPlatformKey);
   await verifyAsarContextEngineAssets(asarEntriesWithPackState, `${appAsarPath}.unpacked`);
+  // 签名及平台钩子结束后复核交付目录，不以 bundled-tools 或开发机 PATH 代答。
+  await verifyDesktopNativeTools(resolve(dirname(appAsarPath), "tools"), targetPlatform);
   await verifyAgentRuntimeAssets(resolve(dirname(appAsarPath), "glm"), targetPlatformKey);
   verifyPackagedAsarModuleGraph({ appAsarPath, targetPlatformKey });
 }
@@ -856,6 +812,8 @@ async function main() {
     process.exit(0);
   }
 
+  // 失败重试或仅构建 dir 时，旧 latest 不能冒充本次成功；dry-run 必须保持只读。
+  await clearPlatformUpdateMetadata(os, desktopDistRoot);
   if (!skipPrepare) {
     run(pnpmCommand, ["prepare:runtime-assets"], buildEnv);
   }
@@ -889,59 +847,41 @@ async function main() {
     verifyPackagedRuntimeDependencies(os, arch),
   );
 
-  if (os === "win") {
-    runTimedSync("bundle:inno-setup", () =>
-      buildInnoInstaller({ arch, distDir: desktopDistDir }),
-    );
-  }
-
-  let productIdentity = null;
-  let buildMetadata = null;
-  if (os !== "win") {
-    buildMetadata = getBuildMetadata();
-    productIdentity = await resolveBundleProductIdentity();
-    const envSuffix = resolveDesktopArtifactSuffix(process.env);
-    runTimedSync("bundle:verify-package-artifacts", () =>
-      verifySelectedPackageArtifacts({
-        os,
-        arch,
-        formats,
-        productName: productIdentity.productName,
-        version: buildMetadata.appVersion,
-        envSuffix,
-      }),
-    );
-    runTimedSync("bundle:write-update-metadata", () => {
-      const result = writePlatformUpdateMetadata({
-        os,
-        arch,
-        formats,
-        distDir: desktopDistRoot,
-        productName: productIdentity.productName,
-        version: buildMetadata.appVersion,
-        envSuffix,
-      });
-      if (result.metadataPath) {
-        console.log(`[bundle] update metadata written: ${result.metadataPath}`);
-      } else {
-        console.log(`[bundle] update metadata skipped: ${result.skippedReason}`);
-      }
-    });
-  }
-
-  // 有安装包格式时审计首个安装包；dir 目标没有安装包文件时回退审计 app.asar。
-  const hasPackageArtifacts =
-    os === "win" || formats.some((format) => resolvePackageArtifactExtension(os, format));
-  const artifactPath = hasPackageArtifacts
-    ? findBuiltArtifact(os, arch)
-    : resolveAppAsarPath(os, arch);
-  runTimedSync("bundle:audit-bundle-size", () =>
+  const auditArtifact = (artifactPath) => runTimedSync("bundle:audit-bundle-size", () =>
     run(process.execPath, [
       resolve(desktopRoot, "scripts", "audit-bundle-size.mjs"),
       "--artifact-path",
       artifactPath,
     ]),
   );
+  if (os === "win") {
+    const installer = runTimedSync("bundle:inno-setup", () =>
+      buildInnoInstaller({ arch, distDir: desktopDistDir }),
+    );
+    auditArtifact(installer);
+    return;
+  }
+
+  // 同目录可能有旧版、Preview 或其他格式，不再按 mtime 猜包。全部审计成功才写本地清单。
+  const options = {
+    os, arch, formats,
+    productName: (await resolveBundleProductIdentity()).productName,
+    version: getBuildMetadata().appVersion,
+    envSuffix: resolveDesktopArtifactSuffix(process.env),
+  };
+  const artifacts = runTimedSync("bundle:verify-package-artifacts", () =>
+    verifySelectedPackageArtifacts(options),
+  );
+  if (!artifacts.length) auditArtifact(resolveAppAsarPath(os, arch));
+  for (const name of artifacts) auditArtifact(resolve(desktopDistRoot, name));
+  const result = await runTimedAsync("bundle:write-update-metadata", () =>
+    writePlatformUpdateMetadata({ ...options, distDir: desktopDistRoot }),
+  );
+  if (result.metadataPath) {
+    console.log(`[bundle] update metadata written: ${result.metadataPath}`);
+  } else {
+    console.log(`[bundle] update metadata skipped: ${result.skippedReason}`);
+  }
 }
 
 const entryHref = process.argv[1] ? pathToFileURL(process.argv[1]).href : null;

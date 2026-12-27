@@ -20,6 +20,7 @@ import { runCommand } from "../../../scripts/spawn-command.mjs";
 import { stageAgentBundle } from "./stage-agent-bundle.mjs";
 import {
   isSharpRequiredByComputerUse,
+  SHARP_RUNTIME_ROOTS,
   stageSharpIntoBundledAgents,
 } from "./sharp-package-assets.mjs";
 import { stageKoffiIntoBundledAgents } from "./koffi-package-assets.mjs";
@@ -36,9 +37,6 @@ const pnpmRunEnv = {
   // 子 workspace 不能解析根 workspace 的 @zcode/shared，Docker/web app 打包会因此卡在插件 runtime 构建。
   PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: "false",
 };
-const BROWSER_USE_PLUGIN_PACKAGE_NAME = "@zcode/browser-use-plugin";
-const NODE_REPL_HOST_PACKAGE_NAME = "@zcode/node-repl-host";
-const CUA_PLUGIN_PACKAGE_NAME = "@zcode/zcode-cua-plugin";
 
 // 平台目录命名：darwin/win32/linux + x64/arm64，
 // 支持 ZCODE_TARGET_OS / ZCODE_TARGET_ARCH 覆盖（交叉打包时由 CI 注入）。
@@ -509,15 +507,10 @@ function stageSharpForNodeReplPlugin() {
   // CUA screenshot / get_app_state 的 native 依赖仍要放进 CUA plugin 自己的 node_modules；
   // Browser Use 目录保留一份兼容 staging。三份 staging 都位于 plugin 子目录下，避免
   // electron-builder 过滤 extraResources 根目录的 node_modules。
-  const pluginStagedDirs = [
-    [NODE_REPL_HOST_PACKAGE_NAME, resolve(glmDir, "packages", "node-repl-host")],
-    [BROWSER_USE_PLUGIN_PACKAGE_NAME, resolve(glmDir, "packages", "browser-use-plugin")],
-    [CUA_PLUGIN_PACKAGE_NAME, resolve(glmDir, "packages", "zcode-cua-plugin")],
-  ];
-  for (const [packageName, pluginStagedDir] of pluginStagedDirs) {
+  for (const pluginRelativePath of SHARP_RUNTIME_ROOTS) {
+    const pluginStagedDir = resolve(glmDir, pluginRelativePath);
     if (!existsSync(resolve(pluginStagedDir, ".zcode-plugin", "plugin.json"))) {
-      console.log(`[prepare:agent-bundle] ${packageName} not staged, skip sharp staging`);
-      continue;
+      throw new Error(`[prepare:agent-bundle] missing sharp runtime owner: ${pluginRelativePath}`);
     }
     stageSharpIntoBundledAgents({
       desktopPackageRoot: desktopRoot,

@@ -36,7 +36,7 @@ import {
 import { Emitter, type Event, type IDisposable } from "@zcode/rpc";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import { TaskIndexRepo } from "#src/session/taskIndexRepo.js";
-import type { ZCodeWorkspaceEventSubscriptionParams } from "#src/session/zcodeTaskListTypes.js";
+import type { ZCodeWorkspaceEventSubscriptionParams } from "#src/session/index.js";
 import type {
   IZCodeAgentService,
   ZCodeAgentSessionTarget,

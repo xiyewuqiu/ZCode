@@ -105,7 +105,6 @@ async function sendText(
       ...submittedExecutionState,
       genUiContext: payload.genUiContext,
     });
-  const routingMode = host.getInputRoutingMode?.(envelope.sessionId ?? "") ?? null;
   // 队首被 composer 编辑态冻结时 Core 可能完全空闲；不强制入队会 startNow 越过冻结项。
   const queueHeadEditLocked =
     !forceStartNow &&
@@ -207,6 +206,7 @@ async function sendText(
     promotionRuntime.releaseForegroundPromotionLease(foregroundPromotionLeaseId);
     foregroundPromotionLeaseAcquired = false;
   };
+  let executionTarget = guide;
   if (preemption) {
     // Bug 根因：Highspeed prepare 让“立即发送”更容易落入 Core busy admission；先持有
     // 前台租约并抢占当前轮，才能保证 requestedDelivery=startNow 不被静默改成 queue。
@@ -230,7 +230,7 @@ async function sendText(
         payload.heldQueueDisposition,
         payload.expectedHeldQueueItemIds,
       );
-      await preemptActiveTurnAndWait(host, record, {
+      executionTarget = await preemptActiveTurnAndWait(host, record, {
         execution: preemption,
         abortMessage: "v4 sendText startNow preempts active turn",
         goalPausedMutationReason: "send_now_goal_paused",
@@ -252,6 +252,7 @@ async function sendText(
   let started;
   // 附件命令面：AttachmentRef → TurnAttachment 在闸门后映射（active turn 已排除）。
   try {
+    assertCurrent(executionTarget ?? owner);
     const intent = submissionIntent({
       text: payload.text,
       inputOrigin: payload.inputOrigin,
@@ -287,14 +288,15 @@ async function sendText(
       ...(attachments ? { attachments } : {}),
       // promotion lease 本身属于 Core busy authority；若不声明 requireIdle，
       // 抢占完成后的 startNow 会先落 deferred queue，待 lease 释放后再被自动 drain。
+      ...(executionTarget ? { executionTarget } : {}),
+      ...(expectedTurnId ? { expectedTurnId } : {}),
       ...(forceStartNow ? { requireIdle: true } : {}),
       ...(queueHeadEditLocked ? { requireQueue: true } : {}),
     });
   } catch (error) {
     if (
-      highspeedExecution &&
-      error instanceof V4PromptRejectedError &&
-      error.reasonCode === "activePrompt"
+      highspeedExecution && !forceStartNow && owner.isCurrent() &&
+      error instanceof V4PromptRejectedError && error.busy
     ) {
       // Bug 根因：Bootstrap 读取空闲后到 Core admission 之间可能新建 reservation。
       // 此时 Highspeed 不能降级丢失，也不能把加速凭据插进当前 turn，改由 Core 强制入队。
@@ -324,10 +326,25 @@ async function stop(
   envelope: CommandEnvelope,
 ): Promise<CommandResult | undefined> {
   const record = requireRecord(host, envelope.sessionId);
-  const payload = envelope.payload as CommandPayloadMap["stop"];
+  const { expectedForegroundExecutionId } = envelope.payload as CommandPayloadMap["stop"];
   const execution = captureExecutionTarget(host, record);
-  if (!execution.isCurrent()) throw new V4CommandNoopError("guard.stopTargetChanged");
-  const expectedForegroundExecutionId = payload.expectedForegroundExecutionId ?? execution.foregroundExecutionId;
+  assertCurrent(execution);
+  // 空目标不能用接收时的前台补齐：重试到达时原 LRU 条目和原执行都可能已消失。
+  // 仅直接调用旧本机 controller 的兼容路径无 Core 令牌；wire 已在 Inbox 拦截。
+  if (expectedForegroundExecutionId === undefined) {
+    if (hasRuntimeForeground(record) || execution.controller?.signal.aborted) {
+      throw new V4CommandNoopError("guard.stopTargetChanged");
+    }
+    if (!execution.controller) return undefined;
+    const pausedGoal = await pauseActiveGoal(host, record, execution);
+    if (execution.abort(new Error("v4 session stopped")) && pausedGoal && execution.isCurrent()) {
+      await host.afterLegacyStateMutation?.(record, "session_stop_goal_paused");
+    }
+    return undefined;
+  }
+  if (execution.foregroundExecutionId !== undefined && execution.foregroundExecutionId !== expectedForegroundExecutionId) {
+    throw new V4CommandNoopError("guard.stopTargetChanged");
+  }
   const runtimeStop = record.app.runtime?.stopActiveForegroundExecution?.({
     expectedForegroundExecutionId,
     reason: "v4 session stopped",
@@ -340,51 +357,37 @@ async function stop(
           ? runtimeStop.foregroundExecutionId
           : undefined,
     event: "v4.stop.foreground_execution_inspected",
-    expectedForegroundExecutionId: payload.expectedForegroundExecutionId,
+    expectedForegroundExecutionId,
     module: "bootstrap.zcode_protocol_v4.commands",
     runtimeStopKind: runtimeStop?.kind ?? "unsupported",
     sessionId: record.app.sessionId,
   });
-  if (
-    runtimeStop?.kind === "mismatch" ||
-    (expectedForegroundExecutionId !== undefined && runtimeStop?.kind !== "stopped")
-  ) {
-    // Stop 从 renderer 到 host 有异步窗口；若 verifier 已结束且下一轮已启动，
-    // 继续 abort 外层 controller 会误杀用户没看到的新执行。execution id 不匹配只能 noop。
+  if (runtimeStop?.kind !== "stopped" || runtimeStop.foregroundExecutionId !== expectedForegroundExecutionId) {
+    // Core 未确认原执行时不能退化成中断当前 controller。
     throw new V4CommandNoopError("guard.stopTargetChanged");
   }
-  if (runtimeStop?.kind === "stopped") {
-    // 先打断 runtime-owned verifier/continuation，再等待 goal pause；否则 verifier 可能在
-    // pause RPC 完成前通过并接入下一次 continuation。
-    execution.abort(new Error("v4 session stopped"));
-    if (execution.isCurrent() && (host.getQueueLength?.(record.app.sessionId) ?? 0) > 0) {
-      try {
-        // verifier 已越过普通 turn catch，不能依赖 TurnComplete(cancelled)
-        // 翻转 runtime queue gate；显式写入 false，确保 future queue 原位 held。
-        await record.app.setQueueAutoDrain(false);
-      } catch (error) {
-        host.logger?.warn?.("v4 stop failed to hold following queue", {
-          error: error instanceof Error ? error.message : String(error),
-          sessionId: record.app.sessionId,
-        });
-      }
-    }
-    const pausedGoal = await pauseActiveGoal(host, record, execution);
-    if (pausedGoal && execution.isCurrent()) {
-      await host.afterLegacyStateMutation?.(record, "session_stop_goal_paused");
-    }
-    return undefined;
-  }
-
-  // 兼容 compact 与旧客户端：它们没有 runtime foreground execution token，仍由
-  // bootstrap 外层 controller 提供取消窗口。
-  // 同一个 record 在 readTarget 等待期间也能换轮；不能重新读取并取消后一轮的 controller。
-  const pausedGoal = execution.controller && await pauseActiveGoal(host, record, execution);
   execution.abort(new Error("v4 session stopped"));
+  if ((host.getQueueLength?.(record.app.sessionId) ?? 0) > 0 && execution.isCurrent()) {
+    try {
+      // verifier 已越过普通 turn catch，需要显式保留旧轮后续队列。
+      await record.app.setQueueAutoDrain(false);
+    } catch (error) {
+      host.logger?.warn?.("v4 stop failed to hold following queue", {
+        error: error instanceof Error ? error.message : String(error),
+        sessionId: record.app.sessionId,
+      });
+    }
+  }
+  const pausedGoal = await pauseActiveGoal(host, record, execution);
   if (pausedGoal && execution.isCurrent()) {
     await host.afterLegacyStateMutation?.(record, "session_stop_goal_paused");
   }
   return undefined;
+}
+
+function hasRuntimeForeground(record: V4SessionRecordView): boolean {
+  return record.app.runtime?.getActiveForegroundExecutionId?.() !== undefined ||
+    record.app.runtime?.getActiveTurnInfo?.() !== undefined;
 }
 
 /** goal-pause barrier 共用件：stop 与 sendQueuedNow（抢占重发）复用，不复制。 */
@@ -443,9 +446,9 @@ export async function preemptActiveTurnAndWait(
     goalPausedMutationReason: string;
     preserveQueueAutoDrainOnCancel?: boolean;
   },
-): Promise<void> {
+): Promise<SessionExecutionTarget> {
   const { execution } = options;
-  if (!execution.isCurrent()) throw new V4CommandNoopError("guard.stopTargetChanged");
+  assertCurrent(execution);
   const { app } = record;
   const { runtime } = app;
   const owner = readSessionExecution(record);
@@ -478,6 +481,8 @@ export async function preemptActiveTurnAndWait(
   }
   await waitForSessionIdle(record, stillOwned);
   if (!stillOwned()) throw new V4CommandNoopError("guard.stopTargetChanged");
+  // 抢占已结束，旧执行句柄自然失效。把此刻的空闲代交给调用者跨后续 await 复核。
+  return captureIdleExecution(host, record);
 }
 
 export const sessionFlowHandlers = { sendText, stop };

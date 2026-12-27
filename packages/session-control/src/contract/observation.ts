@@ -74,13 +74,16 @@ export type OperationUpdate<R extends SessionRef = SessionRef> =
   | { type: "snapshot"; snapshot: OperationSnapshot<R> }
   | { type: "invalidated"; operation: OperationRef<R>; reason: string };
 
-// initial 与 updates 必须来自同一水位；adapter 去重后只交付同 epoch 且严格递增 revision。
-// 断连、换代或丢失事件必须显式 invalidated。close 必须幂等、及时释放，并使待取更新结束。
+/**
+ * 初始快照与后续更新必须无缝衔接。适配器去重后只交付同一 epoch 且 revision 严格递增的更新。
+ * 断连、换代或漏事件须发出 invalidated；close 必须幂等并结束待取更新。
+ */
 export interface OperationFeed<R extends SessionRef = SessionRef> {
   initial: OperationSnapshot<R>;
   updates: AsyncIterable<OperationUpdate<R>>;
   close(): Promise<void>;
 }
+/** 打开已授权操作的观察流；signal 只取消观察，不中断执行。 */
 export interface OperationObservationPort<R extends SessionRef, S extends Scope> {
   open(
     context: TrustedContext<R, S>,
@@ -95,13 +98,7 @@ export const waitOptionsShape = {
   mode: z.enum(["any", "all"]),
   timeoutMs: z.number().int().min(0).max(MAX_WAIT_TIMEOUT_MS).default(DEFAULT_WAIT_TIMEOUT_MS),
 };
-/**
- * wait 的每个 operation：工具层只收 sessionId（规格 0.11）。
- *
- * 端口这边不能再用「二选一」：规格 0.14 之后回执里的 operation 同时带完整 `session`（跨层路由用）
- * 与裸 `sessionId`（模型用），而原样回放这个对象正是我们要支持的用法。改为「至少给一个，两个都
- * 给则必须指向同一会话」——既接受回放，也挡住自相矛盾的输入。
- */
+/** 用例允许回放完整回执：session 与 sessionId 至少提供一个，同时提供时 ID 必须一致。 */
 function waitTarget<R extends z.ZodType>(ref: R) {
   return z
     .strictObject({
@@ -120,10 +117,7 @@ function waitTarget<R extends z.ZodType>(ref: R) {
       { message: "session and sessionId must point at the same session" },
     );
 }
-/**
- * 规格 0.14：刻意不用 strictObject——回执里的 operation 还带着一个完整 `session`（跨层路由用），
- * 这里把它剥掉即可，好让模型能把整个 operation 原样放回来。能被忽略的只有我们自己回执里的字段。
- */
+// 工具只提取两个 ID。z.object 会剥离所有未声明字段，包括回执内用于路由的 session。
 const waitToolTarget = z.object({
   sessionId: sessionIdSchema.describe(
     "The id of the session that returned this operation, as given in its result.",
@@ -156,6 +150,7 @@ export const waitSessionsResultSchema = z.strictObject({
   status: z.enum(["completed", "timed_out", "cancelled", "unknown"]),
   operations: z.array(operationSnapshotSchema),
 });
+/** completed 表示 any/all 等待条件已满足，不等于所有目标执行成功。 */
 export type WaitSessionsResult<R extends SessionRef = SessionRef> = Omit<
   z.infer<typeof waitSessionsResultSchema>,
   "operations"

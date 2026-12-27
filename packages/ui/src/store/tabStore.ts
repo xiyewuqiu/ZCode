@@ -10,6 +10,7 @@ import type { FileManagerTarget } from "@/lib/workspaceSidePane.js";
 import {
   createUuid,
   resolveWorkspaceKey,
+  sameWorkspaceRoutePath,
   type RemoteTarget,
   type TabId,
   type TabState,
@@ -21,7 +22,7 @@ import {
   resolveExpandedWorkspacePaths,
   type WorkspaceExpansionState,
 } from "@/lib/workspaceExpansionPreference.js";
-import { isSameWorkspaceTab } from "@/store/tabWorkspaceIdentity.js";
+import { isSameWorkspaceTab, remoteWorkspaceTabKey } from "@/store/tabWorkspaceIdentity.js";
 
 export const SETTINGS_TAB_ID = "__settings__" satisfies TabId;
 
@@ -426,13 +427,15 @@ export function createTabStore(storage: StorageLike | null | undefined = undefin
 
       const closingTab = tabs[index] ?? null;
       const newTabs = tabs.filter((t) => t.id !== tabId);
-      const closedWorkspaceKey =
-        closingTab && isWorkspaceTab(closingTab)
-          ? closingTab.workspaceIdentity?.trim() ||
-            (closingTab.remoteSessionId || closingTab.remoteTarget
-              ? closingTab.workspacePath
-              : null)
-          : null;
+      const closedWorkspaceKey = closingTab && isWorkspaceTab(closingTab)
+        ? remoteWorkspaceTabKey(closingTab)
+        : undefined;
+      // 同一项目可有不同执行目录。关掉一个视图不能移除其余视图的展开态或发出项目级关闭。
+      const workspaceStillOpen = closingTab && isWorkspaceTab(closingTab) && newTabs.some(
+        (tab) => isWorkspaceTab(tab) && (closedWorkspaceKey
+          ? remoteWorkspaceTabKey(tab) === closedWorkspaceKey
+          : resolveWorkspaceKey(tab) === resolveWorkspaceKey(closingTab)),
+      );
 
       // 如果关闭的是当前激活的 tab，需要切换到相邻 tab
       let newActiveTabId = activeTabId;
@@ -447,30 +450,15 @@ export function createTabStore(storage: StorageLike | null | undefined = undefin
       }
 
       const nextWorkspaceTab = newTabs.find((tab) => tab.id === newActiveTabId);
-      const fallbackWorkspacePath = (() => {
-        if (nextWorkspaceTab && isWorkspaceTab(nextWorkspaceTab)) {
-          return nextWorkspaceTab.workspacePath;
-        }
-
-        if (closingTab && isWorkspaceTab(closingTab)) {
-          const replacementWorkspace = newTabs.find(isWorkspaceTab);
-          return replacementWorkspace?.workspacePath ?? null;
-        }
-
-        return stateBefore.activeWorkspacePath;
-      })();
-      const fallbackWorkspaceIdentity = (() => {
-        if (nextWorkspaceTab && isWorkspaceTab(nextWorkspaceTab)) {
-          return nextWorkspaceTab.workspaceIdentity ?? null;
-        }
-
-        if (closingTab && isWorkspaceTab(closingTab)) {
-          const replacementWorkspace = newTabs.find(isWorkspaceTab);
-          return replacementWorkspace?.workspaceIdentity ?? null;
-        }
-
-        return stateBefore.activeWorkspaceIdentity;
-      })();
+      // 设置页覆盖时，关闭无关标签不能把最近工作区切到列表首项（尤其是同路径异远端）。
+      const fallback = nextWorkspaceTab && isWorkspaceTab(nextWorkspaceTab)
+        ? nextWorkspaceTab
+        : newTabs.find((tab): tab is WorkspaceTabState =>
+            isWorkspaceTab(tab) && tab.workspacePath === stateBefore.activeWorkspacePath &&
+            (tab.workspaceIdentity ?? null) === stateBefore.activeWorkspaceIdentity,
+          ) ?? newTabs.find(isWorkspaceTab);
+      const fallbackWorkspacePath = fallback?.workspacePath ?? null;
+      const fallbackWorkspaceIdentity = fallback?.workspaceIdentity ?? null;
 
       const nextState = {
         tabs: newTabs,
@@ -479,7 +467,7 @@ export function createTabStore(storage: StorageLike | null | undefined = undefin
         activeWorkspaceIdentity: fallbackWorkspaceIdentity,
         expandedWorkspacePaths: (() => {
           const prunedExpandedWorkspacePaths =
-            closingTab && isWorkspaceTab(closingTab)
+            closingTab && isWorkspaceTab(closingTab) && !workspaceStillOpen
               ? pruneExpandedWorkspace(
                   stateBefore.expandedWorkspacePaths,
                   resolveWorkspaceKey(closingTab),
@@ -506,16 +494,17 @@ export function createTabStore(storage: StorageLike | null | undefined = undefin
         );
       }
 
-      set(nextState);
-      if (closedWorkspaceKey) {
-        set((state) => ({
-          lastClosedWorkspaceEvent: {
-            sequence: (state.lastClosedWorkspaceEvent?.sequence ?? 0) + 1,
-            workspaceKey: closedWorkspaceKey,
-            origin,
-          },
-        }));
-      }
+      // 同一快照交付关闭意图和幸存视图，避免订阅者在两次 set 之间重开后收到旧关闭。
+      set({
+        ...nextState,
+        lastClosedWorkspaceEvent: closedWorkspaceKey && !workspaceStillOpen
+          ? {
+              sequence: (stateBefore.lastClosedWorkspaceEvent?.sequence ?? 0) + 1,
+              workspaceKey: closedWorkspaceKey,
+              origin,
+            }
+          : stateBefore.lastClosedWorkspaceEvent,
+      });
     },
 
     activateTab: (tabId: TabId) => {
@@ -675,13 +664,7 @@ export function createTabStore(storage: StorageLike | null | undefined = undefin
       if (tabsInput.length === 0) return;
       const tabs = tabsInput.map((tab) => {
         const normalized = normalizeRestorableWorkspaceTab(tab);
-        return createWorkspaceTab(normalized.workspacePath, {
-          remoteSessionId: normalized.remoteSessionId,
-          remoteTarget: normalized.remoteTarget,
-          workspaceIdentity: normalized.workspaceIdentity,
-          workspacePurpose: normalized.workspacePurpose,
-          availability: normalized.availability,
-        });
+        return createWorkspaceTab(normalized.workspacePath, normalized);
       });
       const safeIndex = Math.min(Math.max(activeIndex, 0), tabs.length - 1);
       const activeWorkspaceTab = tabs[safeIndex];
@@ -720,11 +703,20 @@ export function createTabStore(storage: StorageLike | null | undefined = undefin
             (tab): tab is WorkspaceTabState =>
               isWorkspaceTab(tab) &&
               !consumedTabIds.has(tab.id) &&
-              isSameWorkspaceTab(tab, normalized.workspacePath, options),
+              (isSameWorkspaceTab(tab, normalized.workspacePath, options) ||
+                // 首帧后若已由 Host 原地 rekey，旧 route 快照不能再补出一个断连副本。
+                (Boolean(normalized.workspaceIdentity?.trim()) &&
+                  tab.previousWorkspaceIdentity === normalized.workspaceIdentity?.trim() &&
+                  sameWorkspaceRoutePath(tab.workspacePath, normalized.workspacePath))),
           );
           if (existing) {
             consumedTabIds.add(existing.id);
-            return mergeWorkspaceTabOptions(existing, options);
+            // 补齐来自较旧的启动快照；此时用户可能已经手动换线，不能用旧 target/id 覆盖现用绑定。
+            return mergeWorkspaceTabOptions(existing, {
+              availability: existing.availability ?? options.availability,
+              localWorkspacePath: existing.localWorkspacePath ?? options.localWorkspacePath,
+              workspacePurpose: existing.workspacePurpose ?? options.workspacePurpose,
+            });
           }
           return createWorkspaceTab(normalized.workspacePath, options);
         });

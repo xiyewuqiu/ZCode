@@ -27,9 +27,8 @@
 //   这样 `file:line`、`http://x`、`user:pass`、`foo:bar`、`注意:事项` 天然不触发。
 // - 只扫行内代码（反引号跨度），不扫围栏代码块：YAML/JSON 里的 `test:` 一类键名
 //   不是命令，扫进来只会制造噪声。
-// - 只有 CURRENT_DOCS 里的未知裸名算失败。其它文档整体视为历史记录
-//   （GitLab 流水线文档、重构记录等），逐条改成本高、收益低，改为打印提示行
-//   并提供 `--all-bare` 全量输出，供有人在时排查。
+// - 默认只把 CURRENT_DOCS 里的未知裸名算作失败。其他文档的未知裸名在 --all-bare 下
+//   也算失败；其中已登记的退役裸名仍只提示。
 import { readdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -46,6 +45,43 @@ const PNPM_SUBCOMMANDS = new Set([
   "vitest", "tsc", "tsx", "oxlint", "oxfmt", "knip",
 ]);
 
+/** pnpm 选项中会吃掉下一个 token 的参数。 */
+const PNPM_OPTIONS_WITH_VALUE = new Set([
+  "--filter",
+  "--dir",
+  "--workspace-concurrency",
+  "--child-concurrency",
+  "--reporter",
+  "--config",
+  "--aggregate-output",
+  "--virtual-store-dir",
+  "--store-dir",
+  "-C",
+]);
+
+/**
+ * 从 `pnpm` 后面的 token 中取真正的脚本/子命令。
+ *
+ * 文档里的 `pnpm --filter <包> build`、`pnpm --dir <目录> exec ...` 不能把
+ * `--filter` / `--dir` 当成脚本名；旧解析器直接跳过整行，反而让后面的错误命令漏检。
+ */
+export function parsePnpmScriptName(afterPnpm) {
+  const tokens = afterPnpm.trim().split(/\s+/u).filter(Boolean);
+  let index = 0;
+  while (index < tokens.length && tokens[index].startsWith("-")) {
+    const option = tokens[index];
+    if (option === "--") {
+      index += 1;
+      break;
+    }
+    if (!option.includes("=") && PNPM_OPTIONS_WITH_VALUE.has(option)) index += 1;
+    index += 1;
+  }
+  if (tokens[index] === "run") index += 1;
+  const command = tokens[index];
+  return command && /^[a-z][\w:-]*$/u.test(command) ? command : null;
+}
+
 /**
  * 已退役脚本及其现行替代入口。
  *
@@ -55,8 +91,16 @@ const PNPM_SUBCOMMANDS = new Set([
  */
 export const RETIRED_SCRIPTS = new Map([
   ["test:unit", "pnpm test:engineering（工程 Vitest 全量）/ pnpm test:cli（CLI 全量）"],
-  ["test:unit:affected", "pnpm test:engineering:affected --scope push"],
-  ["test:unit:affected --files-manifest", "pnpm test:engineering:affected --files <路径>"],
+  // 修复原因（2026-12-27）：解析只返回脚本名，带参数的独立登记无法命中。--files 接受路径列表而非清单文件。
+  [
+    "test:unit:affected",
+    "推送范围：pnpm test:engineering:affected --scope push；指定改动文件：pnpm test:engineering:affected --files <路径...>（先展开旧清单）",
+  ],
+  // 修复原因（2026-12-27）：包命令先于归并器和字段合同删除，残留回放夹具不能替代审计。
+  [
+    "e2e:telemetry:fields",
+    "@zcode/desktop 埋点字段审计命令随 d7b01e79 删除，归并器与字段合同分别随 5e226d56、8bb47222 删除，无替代入口",
+  ],
   ["build:cua-helper", "Computer Use 已下线，packages/zcode-cua 为 placeholder 包，无 Helper 构建"],
   ["build:cua-helper:dev", "同上，无 Helper 构建"],
   ["rebuild:native", "packages/zcode-cua 不再编译 native addon"],
@@ -158,7 +202,8 @@ export const CURRENT_DOCS = [
 ];
 
 const SCAN_ROOTS = ["docs", ".agents", "apps/zcode-cli"];
-const EXTRA_FILES = ["AGENTS.md", "CONTEXT.md", "DESIGN.md"];
+// 根 README 也是仓库入口，不能因为不在 SCAN_ROOTS 下就跳过命令校验。
+export const EXTRA_FILES = ["AGENTS.md", "CONTEXT.md", "DESIGN.md", "README.md", "README.en.md"];
 const SKIP_DIRECTORIES = new Set(["node_modules", ".git", "dist", ".turbo", "build"]);
 
 /** 递归列出 Markdown 文件。 */
@@ -198,7 +243,6 @@ async function findWorkspaceManifests(root) {
   const patterns = [
     "packages/*/package.json",
     "apps/*/package.json",
-    "apps/zcode-cli/package.json",
     "apps/zcode-cli/packages/*/package.json",
     "apps/zcode-cli/tools/*/package.json",
   ];
@@ -242,10 +286,8 @@ function isPlaceholder(raw, segmentAfter) {
 
 /**
  * 找出文档里引用的脚本名及其分类。
- * 返回 { missing, retired, bareMissing }：
- * - missing 是 `pnpm ...` 前缀里完全没登记的错名；
- * - retired 是 `pnpm ...` 前缀里的已登记退役脚本；
- * - bareMissing 是不带 pnpm 前缀、直接写在行内代码里的未知脚本名。
+ * - missing / retired 分别是 `pnpm ...` 引用的未知脚本和已登记退役脚本；
+ * - bareMissing / bareRetired 对应行内代码中没有 pnpm 前缀的裸脚本名。
  */
 export function analyzeDocument(text, scriptNames, options = {}) {
   const subcommands = options.pnpmSubcommands ?? PNPM_SUBCOMMANDS;
@@ -256,14 +298,16 @@ export function analyzeDocument(text, scriptNames, options = {}) {
   const bareRetired = new Set();
 
   for (const segment of extractCommandSegments(text)) {
-    for (const match of segment.matchAll(/\bpnpm(?:\s+run)?\s+([a-z][\w:-]*)(.*)/gu)) {
-      const raw = match[1];
-      const rest = match[2] ?? "";
-      if (isPlaceholder(raw, rest)) continue;
-      if (subcommands.has(raw)) continue;
-      if (scriptNames.has(raw)) continue;
-      if (retired.has(raw)) usedRetired.add(raw);
-      else missing.add(raw);
+    // 按行解析，保留同一代码块中多个 pnpm 调用的边界。
+    for (const line of segment.split(/\r?\n/u)) {
+      for (const match of line.matchAll(/\bpnpm\b([^\n;&|]*)/gu)) {
+        const raw = parsePnpmScriptName(match[1]);
+        if (!raw || isPlaceholder(raw, match[1])) continue;
+        if (subcommands.has(raw)) continue;
+        if (scriptNames.has(raw)) continue;
+        if (retired.has(raw)) usedRetired.add(raw);
+        else missing.add(raw);
+      }
     }
   }
 
@@ -283,11 +327,6 @@ export function analyzeDocument(text, scriptNames, options = {}) {
     bareMissing: [...bareMissing],
     bareRetired: [...bareRetired],
   };
-}
-
-/** 兼容旧调用点：只返回完全未登记的脚本名。 */
-export function findMissingScripts(text, scriptNames, options = {}) {
-  return analyzeDocument(text, scriptNames, options).missing;
 }
 
 /**
@@ -377,17 +416,16 @@ async function main() {
         "  - 拼错或已删除的脚本：改文档，或删掉对应操作指令。",
         "  - 确实退役但出现在验证记录里：加进 scripts/check-doc-scripts.mjs 的 RETIRED_SCRIPTS。",
         "  - 声明为当前有效的文档（CURRENT_DOCS）：必须改成现行入口，不能只登记。",
-        "  - 历史文档里的裸脚本名不算失败；用 --all-bare 可全量列出后再决定是否清理。",
+        "  - 其他文档中的未知裸脚本名默认仅提示；--all-bare 将其视为错误，已登记退役项仍只提示。",
       ].join("\n"),
     );
     return 1;
   }
-  console.log(`✓ ${files.length} 份现行文档的 pnpm 命令与裸脚本名全部可解析。`);
+  // 修复原因（2026-12-27）：扫描也包含历史文档，存在非阻断提示时不能声称所有命令都可解析。
+  console.log(`✓ 已检查 ${files.length} 份文档的脚本引用，未发现阻断项。`);
   if (bareAdvisory.length > 0) {
-    // 历史文档（GitLab 流水线文档、重构记录）里仍有大量当时的脚本名。
-    // 逐条改成本高、收益低；这里只给数量，避免噪声淹没真问题。
     console.log(
-      `  · 另有 ${bareAdvisory.length} 处历史文档裸脚本名未校验（含已退役项），用 --all-bare 查看明细。`,
+      `  · 另有 ${bareAdvisory.length} 处非阻断裸脚本名提示。${reportAllBare ? "" : "使用 --all-bare 严格检查未知裸名。"}`,
     );
     if (reportAllBare) for (const line of bareAdvisory) console.log(`    - ${line}`);
   }

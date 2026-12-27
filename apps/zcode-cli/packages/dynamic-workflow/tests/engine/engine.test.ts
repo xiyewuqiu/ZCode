@@ -574,6 +574,119 @@ describe("WorkflowEngine — mid-run crash + resume", () => {
 });
 
 describe("WorkflowEngine — cancellation", () => {
+  it("settles a throwing start once, ignores queued feedback and reuses the single slot", async () => {
+    const { engine, driver, journal } = setup({ caps: { maxConcurrency: 1 }, askSpecs: typedSpecs() });
+    const start = driver.startAsk.bind(driver);
+    driver.startAsk = (session, instance, message) => {
+      start(session, instance, message);
+      if (instance.ordinal === 1) throw new Error("start failed");
+      engine.askSubmitAttempted(instance, { x: "real" });
+      throw new Error("after settlement");
+    };
+    const actor = engine.createActor("actor#1");
+    const pending = Promise.allSettled([engine.ask("ask#1", actor, "A"), engine.ask("ask#1", actor, "B")]);
+    const second = inst("ask#1", 2);
+    engine.askTurnEnded(second, "early");
+    engine.askSubmitAttempted(second, { x: "early" });
+    engine.askFailed(second, new WorkflowError("DriverError", "early"));
+    expect(driver.eventsOfType("node-settled")).toEqual([]);
+    expect(await pending).toMatchObject([
+      { status: "rejected", reason: { code: "DriverError", message: expect.stringContaining("start failed") } },
+      { status: "fulfilled", value: { x: "real" } },
+    ]);
+    expect(driver.startAskCount()).toBe(2);
+    expect(driver.eventsOfType("node-settled").map((event) => event.outcome)).toEqual(["failed", "ok"]);
+    expect(journal.getNode(RUN, "ask#1", 1)?.status).toBe("failed");
+    engine.complete("done");
+  });
+
+  it("surfaces cancellation and observer failures only after every node and the run settle", async () => {
+    const { engine, driver } = setup({ caps: { maxConcurrency: 2 } });
+    const pending = Promise.allSettled([1, 2, 3].map((n) => engine.ask("ask#1", engine.createActor(`actor#${n}`), "A")));
+    await flush();
+    const cancel = driver.cancelAsk.bind(driver);
+    driver.cancelAsk = (instance) => {
+      cancel(instance);
+      if (instance.ordinal === 1) throw new Error("cancel failed");
+    };
+    const emit = driver.emit.bind(driver);
+    driver.emit = (event) => {
+      emit(event);
+      if (event.type === "node-settled" && event.instance.ordinal === 2) throw new Error("observer failed");
+    };
+    expect(() => engine.stop("user")).toThrow(AggregateError);
+    expect(await pending).toMatchObject([1, 2, 3].map(() => ({ status: "rejected", reason: { code: "Cancelled" } })));
+    expect(driver.cancels).toEqual([inst("ask#1"), inst("ask#1", 2)]);
+    expect(driver.eventsOfType("node-settled")).toHaveLength(3);
+    expect(driver.events.at(-1)).toMatchObject({ type: "run-settled", status: "stopped" });
+    expect(await engine.settled).toEqual({ status: "stopped", reason: "user" });
+  });
+  it("freezes the admitted pair before a cancel callback can settle its sibling", async () => {
+    const { engine, driver, journal } = setup({ askSpecs: typedSpecs() });
+    const one = inst("ask#1", 1);
+    const two = inst("ask#1", 2);
+    const pending = Promise.allSettled([
+      engine.ask("ask#1", engine.createActor("actor#1"), "A"),
+      engine.ask("ask#1", engine.createActor("actor#2"), "B"),
+    ]);
+    await flush();
+    expect(driver.startAskCount()).toBe(2);
+    const cancel = driver.cancelAsk.bind(driver);
+    driver.cancelAsk = (instance) => {
+      cancel(instance);
+      if (instance.ordinal !== 1) return;
+      engine.askSubmitAttempted(two, { x: "late" });
+      engine.askTurnEnded(two, "late");
+      engine.askFailed(two, new WorkflowError("DriverError", "late"));
+    };
+    engine.stopRun(new WorkflowError("ProviderStop", "auth"));
+    expect(driver.cancels).toEqual([one, two]);
+    expect(await pending).toMatchObject([
+      { status: "rejected", reason: { code: "Cancelled" } },
+      { status: "rejected", reason: { code: "Cancelled" } },
+    ]);
+    expect(driver.eventsOfType("node-settled")).toEqual([
+      { type: "node-settled", instance: one, outcome: "cancelled" },
+      { type: "node-settled", instance: two, outcome: "cancelled" },
+    ]);
+    expect(driver.events.at(-1)).toMatchObject({ type: "run-settled", stopReason: "provider" });
+    expect(journal.getNode(RUN, two.siteId, two.ordinal)?.status).toBe("running");
+  });
+
+  it("does not start work when a dispatch observer synchronously stops the run", async () => {
+    const { engine, driver } = setup();
+    const emit = driver.emit.bind(driver);
+    driver.emit = (event) => {
+      emit(event);
+      if (event.type === "node-dispatched") engine.stop("user");
+    };
+    await expect(engine.ask("ask#1", engine.createActor("actor#1"), "A"))
+      .rejects.toMatchObject({ code: "Cancelled" });
+    expect(driver.startAsks).toEqual([]);
+    expect(driver.eventsOfType("node-settled")).toEqual([
+      { type: "node-settled", instance: inst("ask#1"), outcome: "cancelled" },
+    ]);
+    expect(driver.events.at(-1)).toMatchObject({ type: "run-settled", stopReason: "user" });
+  });
+
+  it("never publishes a late session over the same run's resumed actor", async () => {
+    const { engine, driver, journal } = setup({ deferSessions: true });
+    const pending = engine.ask("ask#1", engine.createActor("actor#1"), "A");
+    engine.stop("user");
+    await expect(pending).rejects.toMatchObject({ code: "Cancelled" });
+    const resumed = setup({ journal });
+    const current = resumed.engine.ask("ask#1", resumed.engine.createActor("actor#1"), "A");
+    await flush();
+    const actor = journal.getActor(RUN, "actor#1", 1);
+    expect(actor?.sessionId).toBeDefined();
+    driver.sessionDeferrals[0]!.resolve({ id: "stale" });
+    await flush();
+    expect(driver.startAsks).toEqual([]);
+    expect(journal.getActor(RUN, "actor#1", 1)).toEqual(actor);
+    resumed.engine.askTurnEnded(inst("ask#1"), "new");
+    await expect(current).resolves.toBe("new");
+    resumed.engine.complete("new");
+  });
   it("cancels in-flight asks, settles cancelled, and keeps finished journal entries", async () => {
     const { engine, driver, journal } = setup();
     const actor = engine.createActor("actor#1");
@@ -800,6 +913,31 @@ describe("WorkflowEngine — fail() (harness-driven run failure)", () => {
     engine.fail(new WorkflowError("Cancelled", "ignored"));
     engine.stop("interrupted", new WorkflowError("Interrupted", "late"));
     await expect(engine.settled).resolves.toEqual({ status: "errored", error: boom });
+  });
+
+  it("settles every in-flight ask exactly once when a run fails", async () => {
+    const { engine, driver } = setup();
+    const firstActor = engine.createActor("actor#1");
+    const secondActor = engine.createActor("actor#2");
+    const first = engine.ask("ask#1", firstActor, "A");
+    const second = engine.ask("ask#1", secondActor, "B");
+    await flush();
+
+    const boom = new WorkflowError("DriverError", "two children crashed");
+    engine.fail(boom);
+
+    await expect(first).rejects.toBe(boom);
+    await expect(second).rejects.toBe(boom);
+    const cancelled = driver.events.filter(
+      (event): event is Extract<RunEvent, { type: "node-settled" }> =>
+        event.type === "node-settled" && event.outcome === "cancelled",
+    );
+    expect(cancelled.map((event) => event.instance)).toEqual([
+      inst("ask#1", 1),
+      inst("ask#1", 2),
+    ]);
+    expect(driver.events.filter((event) => event.type === "node-settled")).toHaveLength(2);
+    expect(driver.events.at(-1)).toMatchObject({ type: "run-settled", status: "errored" });
   });
 
   it("createActorSession rejection surfaces the cause text in the DriverError (journal + reject)", async () => {

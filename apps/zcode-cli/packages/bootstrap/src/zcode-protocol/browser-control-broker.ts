@@ -12,16 +12,7 @@ import {
   type ZCodeProtocolClientRequestOptions,
 } from "./server-types.js";
 
-/**
- * 一个 server context 的 broker 状态。同一 context 里 broker 被造两次——进程级 node_repl broker 用的
- * 那个（server.ts）与每个 app 的 runtime 端口（server-operations.ts）——状态必须共享。
- *
- * Bug 根因（2026-09-30）：连接记忆原来存在各自的闭包里。node_repl 的 execute 记在进程级实例，
- * runtime 的 turnEnded / closeSession 走 app 实例，那里只见过 app 实例自己发的命令（轮尾截图），
- * 于是生命周期只在恰好截过图的轮次才到达桌面（桌面日志 2026-09-30：会话 sess_fc6b0f61 用了
- * Browser，一条 turnEnded 都没有）。子会话登记同理：actor runtime 在 app 实例上登记，actor 的浏览器
- * 请求却经进程级实例到达。
- */
+/** 同一标签页的生命周期沿用初次登记的路由，后续请求标识和轮次另行传入。 */
 type BrowserRoute = Omit<ReturnType<typeof buildBrowserRequestContext>, "requestId" | "turnId">;
 interface BrowserConnection {
   browserId: string;
@@ -32,6 +23,10 @@ interface BrowserConnection {
   closing?: boolean;
 }
 
+/**
+ * 修复原因（2026-09-30）：node_repl 经进程端口执行，而轮次和会话从各 App 端口结束。
+ * 若各存一份连接，未截图的轮次会漏发结束通知，子会话登记也不可见。按 server context 共享状态。
+ */
 interface ProtocolBrowserBrokerState {
   scopedBackends: Set<string>;
   connectionsBySession: Map<string, Map<string, BrowserConnection>>;
@@ -60,13 +55,7 @@ function brokerState(context: ZCodeProtocolAgentServerContext): ProtocolBrowserB
   return state;
 }
 
-/**
- * ProtocolBrowserControlBroker —— agent 侧 BrowserControlPort 实现。
- *
- * browser-client 的 agent.browsers.* 每个调用经此把一条 BrowserCommand 变成
- * ZCode Protocol 的 interaction/browserExecute 反向请求，由 app（host→main webview/CDP）
- * 执行并返回结果。与 permission broker 并列注入（server-operations 的 createWorkspaceZCodeApp options）。
- */
+/** 将浏览器命令转成反向请求；按客户端路由和标签页归属登记连接，供轮次与会话结束时清理。 */
 export function createProtocolBrowserControlBroker(
   context: ZCodeProtocolAgentServerContext,
 ): BrowserControlPort {
@@ -236,9 +225,8 @@ export function createProtocolBrowserControlBroker(
         ? { controlScopeId: connection.controlScopeId }
         : {};
       const cancelBackendRequest = () => {
-        // 只取消 agent 侧 requestClient 会让 host/main 的 CDP 动作继续执行。
-        // 这里用同一 backend/generation 发送内部 cancelRequest，main 再按原 requestId 中断 waiter；
-        // 已下发动作无法证明无副作用时由 manager 返回 uncertain 标记。
+      // 修复原因：取消本地等待不能中断已派发的桌面动作。用原请求和连接代际通知 Main，
+      // 不能证明无副作用时由管理器返回 uncertain。
         void context
           .requestClient(
             zcodeProtocolMethods.interactionBrowserExecute,
@@ -351,11 +339,8 @@ function buildBrowserRequestContext(
     ...((input.turnId ?? input.traceContext?.turnId)
       ? { turnId: String(input.turnId ?? input.traceContext?.turnId) }
       : {}),
-    // worktree 任务的 workspacePath 是 worktree 目录（会话 cwd），workspace key 仍属于原项目
-    // （docs/git/worktree.md §1.1）。此前这里用 identity ?? path，worktree 任务下得到 worktree 路径，
-    // Host 与 clientSessions 登记的项目 key 对不上，报 "Request workspace is not owned by this CLI"。
-    // 所以在没有 workspaceIdentity 时取会话记录里的 workspaceKey（与其他协议请求一致），旧数据缺省才用
-    // workspacePath；remote 同路径不同工作区仍优先靠 identity 隔离，避免 tab ownership 串线。
+    // 修复原因：worktree 的 cwd 不等于项目键，直接按路径路由会被 Host 拒绝。
+    // 优先使用远端身份，再取会话记录的项目键；只有旧记录缺键时才退回 cwd。
     workspaceKey:
       workspaceIdentity ?? (record.workspace.workspaceKey?.trim() || workspacePath),
     workspacePath,

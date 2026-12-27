@@ -40,6 +40,27 @@ afterEach(async () => {
 });
 
 describe("connection-wide transaction isolation", () => {
+  it("预留提交成功但回执丢失，不能留下未交付句柄的孤儿登记", async () => {
+    const { store, directory } = await openStore();
+    await store.createSession(sessionInput(PARENT_ID, directory));
+    const db = (store as unknown as { db: DatabaseSync }).db;
+    const exec = db.exec.bind(db);
+    db.exec = (sql: string) => {
+      exec(sql);
+      if (sql.trim().toLowerCase() === "commit") {
+        db.exec = exec;
+        throw new Error("lost reservation receipt");
+      }
+    };
+    try {
+      await expect(store.registerSessionRuntime(PARENT_ID)).rejects.toThrow("lost reservation receipt");
+    } finally {
+      db.exec = exec;
+    }
+    const release = await store.registerSessionRuntime(PARENT_ID);
+    await release();
+  });
+
   it("低层 purge 提交失败不丢原日志，提交后清理中断可按终态回执续办", async () => {
     const { store, directory, dbPath } = await openStore();
     await store.createSession(sessionInput(PARENT_ID, directory));

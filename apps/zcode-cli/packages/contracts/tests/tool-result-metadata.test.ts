@@ -1,3 +1,5 @@
+import { zcodeCreateWorkflowToolResultDisplaySchema, zcodeToolUpdatedEventPayloadSchema } from "@zcode/shared";
+import { toolCallCreateWorkflowDisplaySchema } from "@zcode/shared/zcode-protocol-v4";
 import {
   createWorkflowToolResultDisplayPayloadSchema,
   parseCompletedToolPartMetadata,
@@ -179,6 +181,36 @@ describe("tool result display metadata", () => {
 
     expect(createWorkflowToolResultDisplayPayloadSchema.parse(display)).toEqual(display);
     expect(parseToolResultDisplayPayload(display)).toEqual(display);
+  });
+
+  it("preserves CLI name patterns and holes on both wire projections", () => {
+    const display = createWorkflowToolResultDisplayPayloadSchema.parse({
+      kind: "create_workflow", ok: true, errorCount: 0, diagnostics: [],
+      causalityGraph: {
+        steps: [
+          { id: "plan", kind: "ask", label: "planner", labelPattern: { head: "plan" }, lane: "agent" },
+          { id: "hole#12345678", kind: "hole", label: "review", lane: "main" },
+        ],
+        lanes: [{ id: "main" }, { id: "agent", namePattern: { tail: "planner" } }],
+        participants: [], handoffs: [],
+        holes: [{ siteId: "hole#12345678", name: "review", type: "Verdict", tail: true }],
+      },
+    });
+    expect(zcodeCreateWorkflowToolResultDisplaySchema.parse(display)).toEqual(display);
+    expect(toolCallCreateWorkflowDisplaySchema.parse(display)).toEqual(display);
+  });
+
+  it("keeps unknown legacy result kinds opaque without bypassing known display checks", () => {
+    const event = (display: unknown) => ({
+      kind: "result", toolCallId: "tool-1", duration: 0, result: { display },
+    });
+    for (const kind of ["constructor", "toString", "__proto__", "future_display"]) {
+      const payload = event({ kind, value: 1 });
+      expect(zcodeToolUpdatedEventPayloadSchema.parse(payload)).toEqual(payload);
+    }
+    for (const kind of ["create_workflow", "node_repl_images", "bash_output"]) {
+      expect(zcodeToolUpdatedEventPayloadSchema.safeParse(event({ kind })).success).toBe(false);
+    }
   });
 
   // docs/dynamic-workflow/presentation.md：模型精炼撤回后，四层 schema
@@ -487,8 +519,7 @@ describe("tool result display metadata", () => {
  * 的键不是「旧客户端少读一个字段」，而是整块 display 校验不过：`packages/ui` 的
  * create-workflow renderer 用 safeParse，legacy v3 按 kind 查表，两处都是 strict。
  * 可复用工作流的 saved 来源因此把全部新内容放进了**工具入参**通道——那一侧对所有版本
- * 都是无 schema 的透传。要加字段先回去读那一节，然后连同 packages/shared 的两份镜像
- * 一起改。
+ * 都是无 schema 的透传。要加字段先回去读那一节，再核对 shared 中旧协议和 v4 共用的显示契约。
  */
 describe("create_workflow display field set (skew tripwire)", () => {
   it("carries exactly the frozen field set", () => {

@@ -93,6 +93,7 @@ export {
   USER_INSTRUCTIONS_MAX_BYTES,
   USER_INSTRUCTIONS_TOO_LARGE_ERROR_CODE,
 } from "./userInstructions.js";
+// 修复原因（2026-12-27）：项目导航请求与准备结果由 validation 导出，platform 仅导入它们。
 export * from "./validation.js";
 export * from "./api.js";
 export * from "./zcode-protocol/index.js";

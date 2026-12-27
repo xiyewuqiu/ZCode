@@ -4,7 +4,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { ToolScheduler } from "../src/tool/scheduler.js";
 import type { ToolDependency } from "../src/tool/scheduler.js";
-import type { ToolCallId } from "@zcode/contracts";
+import { CoreErrorType, type ToolCallId } from "@zcode/contracts";
+import { executeToolBatch, executeToolSchedule } from "../src/tool/executor/batch-runner.js";
+import type { ToolExecutorDeps } from "../src/tool/executor/types.js";
+import type { ExecutableToolCall, ToolExecutionResult } from "../src/tool/types.js";
 
 // -----------------------------------------------
 // Tool Scheduler Tests
@@ -127,6 +130,71 @@ describe("ToolScheduler", () => {
 
       expect(explicitlySerializedSchedule.parallelGroups).toEqual([["agent_1"], ["task_1"]]);
       expect(enabledSchedule.parallelGroups).toEqual([["agent_1", "task_1"]]);
+    });
+  });
+
+  describe("ordered settlement of independent parallelGroups", () => {
+    it.each([false, true])("overlaps disjoint groups without crossing a serial fence (cancel=%s)", async (cancel) => {
+      const calls: ExecutableToolCall[] = ["slow", "fast", "net", "fence", "last"].map((id) => ({
+        id, name: id, input: {},
+      }));
+      const metadata = (name: string) => ({
+        name, readOnly: true, concurrentSafe: name !== "fence", destructive: false,
+        needsApproval: false, riskLevel: "low" as const,
+        sideEffectScope: name === "net" ? "network" as const : "none" as const,
+      });
+      const deps = {
+        maxConcurrency: 2, sessionId: "overlapping-groups", workspaceKey: "ordered-groups",
+        registry: { get: (name: string) => ({ metadata: metadata(name) }) },
+        emitEvent: async () => {},
+      } as unknown as ToolExecutorDeps;
+      const plan = new ToolScheduler({ maxConcurrency: deps.maxConcurrency }).schedule(
+        calls.map(({ id }) => ({ ...metadata(id), toolName: id, toolCallId: id as ToolCallId, dependsOn: [] })),
+      );
+      expect(plan.parallelGroups).toEqual([["slow", "fast"], ["net"], ["fence"], ["last"]]);
+      const controller = new AbortController();
+      const release = Promise.withResolvers<void>();
+      const networkDone = Promise.withResolvers<void>();
+      const started: string[] = [];
+      const completed: string[][] = [];
+      const execute = async (call: ExecutableToolCall): Promise<ToolExecutionResult> => {
+        started.push(call.id);
+        if (call.id === "slow") await release.promise;
+        if (call.id === "net") networkDone.resolve();
+        return {
+          toolCallId: call.id, toolName: call.name, success: true, output: call.id,
+          startedAt: new Date(), completedAt: new Date(), durationMs: 0,
+        };
+      };
+      const generator = executeToolSchedule(deps,
+        (batch, options) => executeToolBatch(deps, execute, batch, options),
+        calls, plan, { signal: controller.signal },
+      );
+      const run = (async () => {
+        for (;;) {
+          const next = await generator.next();
+          if (next.done) return next.value;
+          if (next.value.type === "batch_complete") {
+            completed.push(next.value.results.map((result) => result.toolCallId));
+          }
+        }
+      })();
+      try {
+        await networkDone.promise;
+        expect(started).toEqual(["slow", "fast", "net"]);
+        expect(completed).toEqual([]);
+        if (cancel) controller.abort();
+      } finally {
+        release.resolve();
+      }
+      const results = await run;
+      expect(completed).toEqual(plan.parallelGroups);
+      expect(results.map((result) => result.toolCallId)).toEqual(calls.map((call) => call.id));
+      expect(results.slice(0, 3).map((result) => result.output)).toEqual(["slow", "fast", "net"]);
+      expect(started).toEqual(cancel ? ["slow", "fast", "net"] : plan.executionOrder);
+      if (cancel) expect(results.slice(3).map((result) => result.error?.type)).toEqual([
+        CoreErrorType.ToolCancelled, CoreErrorType.ToolCancelled,
+      ]);
     });
   });
 

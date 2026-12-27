@@ -285,6 +285,8 @@ B11 的三个状态所有者必须保持单一路径，不引入协议字段或�
 - **历史与去重**：`rows/range` 读取固定发起时水位，尾部流式增长不抬高回包 `atSeq` 的验收下界；每页及跨页按 `rowId` 升序去重，游标不前进即停止，查询结果不能推进订阅 `seq`。旧历史请求的 `finally` 不得清掉更新代的请求或 `loadingOlder`。
 - **输入显示与释放**：已发命令只存在 `optimisticCommands` overlay，按 `commandId` 去重，并由权威 queue/row/marker 对账收口；不得在 UI store 再建一份可执行 queue。`SessionDataLayer` 与 workspace registry 的 lease/release 必须幂等；`forget/dispose` 立即撤销路由、监听、timer 和 subscription，keep-warm timer 只能释放它创建的原 entry；换代移出的旧 registry entry 在最后一个 lease 释放后清场，不得影响新 entry。
 
+- **并发验收**：换绑期间让旧 service 的 lifecycle 回调及 ACK 在同号新订阅后抵达，旧清理不能通过复用代理调用新端口。只读 owner 失联后投递 `ready` 或 runtime 重建均不得触发接管；显式重挂只订阅，不附带旧初始化操作。两窗并发加载目录共享同一批次，预算耗尽但仍有历史返回非终态 `stale`，相同计划目录 revision 不排第二次读取。同一增量先追加后裁剪的行不是输入确证。
+
 上述验收只约束 renderer 的状态、时序和资源所有权；wire schema、RPC 参数/结果及 `CommandInbox` 不在 B11 修改范围内。
 
 ## 3. 自动恢复触发矩阵
@@ -371,10 +373,13 @@ desktop-continuous 直流 / web-remote-replayable 快照与补缺
 | 编号 | 前置与操作 | 预期 |
 | --- | --- | --- |
 | G51-1 | 发送后扣 ACK，重连分批查 65 项；交错 `unknown`、`queryUnavailable`、查询异常、重复或错键结果和已提交行 | 每批至多 64；无结论不清账、不续 TTL、不显示新错误。已命中本端 queue/真实用户行/对应 marker 的条目不复活；查询不发送命令。 |
-| G51-2 | `failed/fault.command.outcomeUnknown` 后刷新、只读打开、关闭提示，再投旧失败或丢弃 | 使用已有未知文案；不能重发或按失败释放首发，关闭后仍可对账。明确接纳或权威投影消除未知。 |
+| G51-2 | `failed/fault.command.outcomeUnknown` 后刷新、只读打开、关闭提示，再投旧失败或丢弃 | 使用已有未知文案；不能重发、诱导重试审批或按失败释放首发。刷新后原首发查账仍无结论时，只结束当前视图等待，不解锁草稿；同一次查账不重复通知。关闭只隐藏提示，不作废正在查询的确证；明确接纳或权威投影消除未知。 |
 | G51-3 | 新连接、同名会话或同号订阅已生效，再释放旧连接 ACK、查询、生命周期回调及清理 | 旧连接不改新代状态、不发下一批、不经换绑后的代理退订；同一 live 代的流式更新不重复查账。 |
 | G51-4 | 从 A 切 B、切只读或换同号请求，触发旧权限/问答/插件/Hook 回调及迟到响应 | 按当前订阅代、交互身份及 Hook 的工作区、会话、flow、generation 和原目标验证。旧回调不审批、不暂停、不清后继表单、不写后继错误；重复提交只发一次，敏感内容只记摘要。 |
 | G51-5 | 对已丢弃输入分别注入 queue、guide、缺 disposition 和明确 startNow；更换工作区、关闭提示、过期、连点重发 | 仅 `failed/inputDiscardedOnRestart` 且 `inputDisposition.delivery=startNow` 的有效输入可由原工作区可写入口确认一次。缺证明的旧记录等重新查证；首发以 null 桶、新会话号和新命令号提交，保留原正文、附件与归属。其余不重发。 |
+| G51-6 | 两个 pane 同时观察同一会话；撤下 A，B 仍在；再重挂复用相同 subscriptionId，迟到返回旧查询和旧审批 | 同代共享查询，A 清理不影响 B；新代独立查账，旧结果不推进下一批、不回写。并行首发查询不因另一个视图退出丢失。 |
+| G51-7 | 执行已变，旧按钮或快捷键发起停止；模拟缺 session、空白执行号及握手期间换代 | 无目标命令不得上 wire；有目标也只能按原执行号发送，不能自动重定向到下一轮。 |
+| G51-8 | 父会话裸创建、带首输入创建、`editUserQuery` 换成副屏后断线；刷新后再次发起同一动作，注入原号查询不可用、仅 child、child 与同号输入、异号输入、另一工作区同名父会话 | 仅查原父会话和 commandId。编辑还需同一原始行、实体和新正文，不复投分支裁剪。裸创建凭 child 确证；有首输入还须 `input.inputId` 命中原命令。只有 child 时可查看，保留线索和正文，不新增 child、不合成 ACK。 |
 
 最终不变量：每条已提交输入必须且只能处于 `queue / guided row / transcript / explicit rejected|failed|discarded` 之一。ACK 丢失、gap、重连或 restart 都不能造成“UI 已清空、权威层无记录”。
 

@@ -18,7 +18,8 @@ export function createAppAsarPackArgs({ sourceDir, destinationPath, targetPlatfo
     sourceDir,
     destinationPath,
     "--unpack",
-    ASAR_UNPACK_NATIVE_GLOB,
+    // Linux 的动态库可以带多段 ABI 版本。asar 用 matchBase 匹配，避免隐藏 TMPDIR 影响命中。
+    targetPlatformKey.startsWith("linux-") ? `{${ASAR_UNPACK_NATIVE_GLOB},*.so,*.so.*}` : ASAR_UNPACK_NATIVE_GLOB,
     "--unpack-dir",
     // @electron/asar 按宿主 path.relative 的前缀匹配。Windows 目标还要解包输出 Worker 和枚举脚本。
     targetPlatformKey.startsWith("win32-")

@@ -4,17 +4,16 @@ import { SessionLifecycleError } from "../session-lifecycle/index.js";
 import { closeSessionRuntime, getSessionLifecycle } from "./session-residency.js";
 import { isReadonlyAgentSessionKind } from "@zcode/shared";
 import { readBackgroundBashOutputFromOwner } from "./background-work-owner.js";
-// v4 网关 binder。
-// 定位：ConversationV4Gateway 是域无关的通道运行时，本文件把它绑到协议服务器上下文：
+// v4 网关绑定器。
+// 定位：ConversationV4Gateway 是域无关的通道运行时，本文件把它绑定到协议服务器上下文：
 // - 帧出口 = context.notify（stdio NDJSON notification，与旧 session/event 同一条管道并存）；
 // - 命令执行 = V4CommandExecutor（zcode-protocol-v4/commands/，原生直驱 core）；
-//   20 命令全部原生，supports() 未命中（未知命令）→ notImplemented。
-// - 过渡钩子（afterLegacyStateMutation / deleteSession /
-//   createSessionRecord / child record registration / resumePersistedSession）在此注入旧实现，
-//   死期 = M5 波次 2（随旧协议一同删除）。
+//   当前支持的命令由 executor 的 supports() 决定，未知命令返回 notImplemented。
+// - 生命周期、持久化和协议服务器依赖通过 V4CommandCoreHost 注入；具体实现仍可复用
+//   server-operations 等现有 owner，但本文件不复制命令语义或另建状态。
 //
-// 不做桥接：依赖方向只允许 旧目录 → v4 目录。
-// 本文件在旧目录，import v4 executor 合法；v4 目录禁止反向 import 本目录任何模块。
+// 依赖方向只允许旧目录 → v4 目录。这个文件位于旧目录，import v4 executor 合法；
+// v4 目录禁止反向 import 本目录任何模块。
 import {
   isConversationRealUserTurnStarter,
   parseRemoteWorkspaceIdentity,
@@ -733,7 +732,7 @@ export interface HighspeedTurnTerminalPersistenceContext {
 
 /**
  * turn 终态钩子：把投影累计的真实耗时拆分落到 transcript 的 metadata.highspeed。
- * Bug 根因（2026-08-31 审计 #1）：该钩子由 gateway 对所有 TurnComplete/TurnError 触发，
+ * 修复原因（2026-08-31）：该钩子由 gateway 对所有 TurnComplete/TurnError 触发，
  * 且投影对普通 turn 也写入 modelDurationMs/toolDurationMs，原“双 undefined 才返回”的
  * 守卫永不生效——每个普通 turn 终态都会先做一次全量 sessionStore.messages() 扫描，
  * 最后才因 metadata.highspeed 缺失返回，长会话热路径白白承担 O(N) I/O。
@@ -945,13 +944,13 @@ export function createConversationV4Gateway(
       }
     },
     // 同一登记表实例：broker（旧目录）注册反向请求 deferred，
-    // v4 resolveInteraction handler 经此投递应答（v4 原生基础设施，非过渡钩子）。
+    // v4 resolveInteraction handler 经此投递应答；两条路径共享同一份可信登记。
     interactions: context.v4Interactions,
     logger: {
       info: (message, fields) => context.logger?.info(message, fields),
       warn: (message, fields) => context.logger?.warn(message, fields),
     },
-    // v4 原生能力（非过渡钩子）：sendQueuedNow 必须读取 v4 投影里的完整 intent。
+    // sendQueuedNow 是 v4 的队列执行能力，必须读取 v4 投影里的完整 intent。
     // 命令执行时 context.v4Gateway 已由 server 注入（createConversationV4Gateway
     // 返回值回填），这里惰性取用避免构造期自引用。
     getQueueItem: (sessionId, queueItemId) =>
@@ -1356,7 +1355,7 @@ export function createConversationV4Gateway(
       const record = context.sessions.get(sessionId);
       const sessionStore = context.deps.sessionStore;
       if (!record || !sessionStore) throw new Error("proto.sessionNotFound");
-      // 原因：反馈必须先落 transcript，CLI 重启后才能从 cold hydration 恢复；
+      // 修复原因：反馈必须先落 transcript，CLI 重启后才能从 cold hydration 恢复；
       // eventStore/投影随后推进，失败重试仍可从同一持久事实幂等补齐。
       await persistAssistantFeedback({
         sessionStore,
@@ -1398,9 +1397,8 @@ export function createConversationV4Gateway(
           }),
       });
     },
-    // ── 过渡钩子（死期 = M5 波次 2）──────────────────────────────
-    // 切模型前确认目标 Provider 已存在于当前 Environment Registry。普通模型命令只提交
-    // Selection；Provider 事实始终由 Worker 自己的 Registry 解释。
+    // Provider 可用性是模型选择命令的前置检查：这里只读取当前 Environment Registry，
+    // 不把 Selection 变成 Provider 事实，也不替代 Worker 自己的 Registry 校验。
     ensureProviderAvailable: async (sessionId, providerId) => {
       const record = context.sessions.get(sessionId);
       if (!record) return { available: false, reason: "session_not_found" };
@@ -1422,8 +1420,8 @@ export function createConversationV4Gateway(
         });
       });
     },
-    // deleteSession 的执行面：先由 CLI 持久化软删除事实，再内联旧 closeSession op 的
-    // 4 步释放运行实例（不 import 旧 op；随波次 2 会话注册表归 v4 后收编）。
+    // deleteSession 的执行面：先由 CLI 持久化软删除事实，再释放运行实例；
+    // 命令 handler 只负责协议语义，本回调复用同一个 lifecycle owner，避免重复维护清理顺序。
     deleteSession: async (sessionId) => {
       if (!context.deps.sessionStore?.softDeleteSession)
         throw new Error("Session soft deletion is unavailable");
@@ -1436,9 +1434,8 @@ export function createConversationV4Gateway(
       await closeSessionRuntime(context, sessionId, true);
       queuedTurnExecutions.delete(sessionId);
     },
-    // createSession 的执行面：record 建立/事件接线/catalog 同步/失败自清理全在旧
-    // createSession op 内（半初始化 record 的回收顺序修过 bug，不重复实现）。
-    // 语义决策（draft persistence / firstInput 走原生 prompt turn）在原生 handler。
+    // createSessionRecord 的执行面由 createSessionRecordForV4 负责：它建立 record、接通事件、
+    // 同步 catalog 并在初始化失败时清理半成品；原生 handler 负责 draft persistence 与首轮输入语义。
     createSessionRecord: async ({
       sessionId,
       additionalDirectories,
@@ -2184,7 +2181,7 @@ export function createConversationV4Gateway(
       parseRemoteWorkspaceIdentity(workspaceId)
         ? loadStoredSessionSummaries(workspaceId, legacyTaskIds)
         : null,
-    // 回落面已清零（20 命令全部原生）：supports 未命中（未知命令类型）→
+    // 命令执行保持单一入口：supports 未命中（未知命令类型）→
     // notImplemented → ACK failed fault.command.notImplemented。
     executeCommand: (envelope, admission) =>
       nativeExecutor.supports(envelope.type)

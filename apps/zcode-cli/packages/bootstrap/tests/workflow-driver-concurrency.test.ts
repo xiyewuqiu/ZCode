@@ -371,6 +371,9 @@ describe("workflow driver — per-actor 准入（§4，决策 34/36）", () => {
     expect(admission).toBeDefined();
     driver.startAsk(session, INSTANCE, { instructions: "go", typed: false });
 
+    const cancelled = new Error("cancelled before admission");
+    await expect(admission!.acquire({ model: MODEL, signal: AbortSignal.abort(cancelled) })).rejects.toBe(cancelled);
+    expect(state.tryAdmits).toEqual([]);
     const ticket = await admission!.acquire({ model: MODEL });
     expect(ticket).toBeDefined();
     expect(state.tryAdmits).toEqual([{ runId: RUN, key: "prov/alpha" }]);

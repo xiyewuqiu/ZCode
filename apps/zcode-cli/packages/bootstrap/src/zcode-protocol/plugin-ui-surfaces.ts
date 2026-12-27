@@ -1,5 +1,4 @@
-// `plugins/listUiSurfaces`：工作区级只读投影，
-// 返回已启用插件清单 `ui.surfaces[]` 的合法条目。与 plugin-reference-catalog.ts 同因分文件：plugins.ts 已近门禁。
+// `plugins/listUiSurfaces`：工作区级只读投影，返回已启用插件清单 `ui.surfaces[]` 的合法条目。
 import {
   zcodePluginsListUiSurfacesParamsSchema,
   type ZCodePluginUiSurface,

@@ -152,7 +152,7 @@ type SettingsUpdate = (
 const cleanupScope = new AsyncLocalStorage<{ active: boolean }>();
 
 /** 同一根的所有写入都必须先拿共享文件锁，再重读整份 JSON。 */
-async function updateSettings(target: string, update: SettingsUpdate): Promise<void> {
+async function updateSettings(target: string, update: SettingsUpdate, onCommitted?: () => void): Promise<void> {
   await withSettingsLocks([target], async (assertOwned) => {
     const current = await readSettingsForUpdate(target);
     // update 可能执行不可逆的清盘。读取完成后与真正发布 JSON 前都必须仍持有原锁。
@@ -160,9 +160,11 @@ async function updateSettings(target: string, update: SettingsUpdate): Promise<v
     const next = await update(current);
     if (next) {
       await atomicWritePrivateTextFile(target, `${JSON.stringify(next, null, 2)}\n`, undefined, assertOwned);
-    } else {
-      await assertOwned();
     }
+    // 修复原因（2026-12-27）：解锁后新代可先启用再关闭，事后读 enabled 无法判定原代是否还能发布。
+    // 原锁内确认提交（或已清盘），同步投递，不在锁内等待订阅者或再次选择清盘目标。
+    if (!next || onCommitted) await assertOwned();
+    onCommitted?.();
   });
 }
 
@@ -250,6 +252,7 @@ export async function forgetIndexEntry(
   workspacePath: string,
   beforeForget?: () => Promise<void>,
   deletionTarget?: DeletionTarget,
+  onCommitted?: () => void,
 ): Promise<void> {
   if (!workspacePath.trim()) return;
   const key = resolveWorkspaceIndexKey(workspacePath);
@@ -288,7 +291,7 @@ export async function forgetIndexEntry(
     if (!entry || !settings) return undefined;
     delete settings.workspaces[key];
     return settings;
-  });
+  }, onCommitted);
 }
 
 /** 调用方须在迁移时冻结源根；本函数再锁住源/目标设置文件并拒绝覆盖。 */

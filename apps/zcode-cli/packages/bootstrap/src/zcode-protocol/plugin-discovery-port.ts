@@ -183,7 +183,7 @@ export function createProtocolPluginDiscoveryPort(
             invalidate();
           }
           try {
-            // 旧流程只写用户安装，工作区残留 false 会压过它；确认现在同时授权当前工作区启用。
+            // 启用时同时授权当前 workspace，避免 workspace 的残留 false 覆盖用户安装状态。
             await setZCodePluginEnabled({
               ...options,
               pluginStorageRoot: lock.root,

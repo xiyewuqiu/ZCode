@@ -361,34 +361,40 @@ export async function commitAtomicConversationFork(
   if (referencedEntryIds.size && !entries) {
     throw stableForkError("Stable fork verifier boundary cannot be loaded");
   }
-  const committedChild = await store.commitForkBundle(
-    buildAtomicConversationForkBundle(runtime, options, entries),
-  );
+  const bundle = buildAtomicConversationForkBundle(runtime, options, entries);
+  // 父历史和 verifier 读取期间 owner 可能已取消。只在提交前拦截；调用后必须等待 store 的真实结果。
+  runtime.shutdownSignal?.throwIfAborted();
+  const committedChild = await store.commitForkBundle(bundle);
   const forkedSessionId = committedChild.id;
   if (kind !== "selection_side_chat") {
-    const forkedEvent = runtime.createEvent(
-      SessionEventType.SessionForked,
-      {
-        originalSessionId: runtime.sessionId,
-        forkedSessionId,
-        forkPoint: options.messages.length,
-        targetMessageId: options.targetMessageId,
-        restoredFileCount: 0,
-        strategy: RewindStrategy.ForkRequired,
-      },
-      options.traceContext,
-    );
+    // child 和父命令回执已提交。事件构造、追加及其告警失败都不能让上层跳过已持久化 child 的绑定。
     try {
+      const forkedEvent = runtime.createEvent(
+        SessionEventType.SessionForked,
+        {
+          originalSessionId: runtime.sessionId,
+          forkedSessionId,
+          forkPoint: options.messages.length,
+          targetMessageId: options.targetMessageId,
+          restoredFileCount: 0,
+          strategy: RewindStrategy.ForkRequired,
+        },
+        options.traceContext,
+      );
       await runtime.appendEvent(forkedEvent, options.traceContext);
     } catch (error) {
-      runtime.logger?.warn("Parent fork event append failed after durable fork commit", {
-        ...traceContextToLogContext(options.traceContext),
-        error: error instanceof Error ? error.message : String(error),
-        event: "session.fork.parent_event.failed_after_commit",
-        forkedSessionId,
-        module: "core.runtime",
-        parentSessionId: runtime.sessionId,
-      });
+      try {
+        runtime.logger?.warn("Parent fork event append failed after durable fork commit", {
+          ...traceContextToLogContext(options.traceContext),
+          error: error instanceof Error ? error.message : String(error),
+          event: "session.fork.parent_event.failed_after_commit",
+          forkedSessionId,
+          module: "core.runtime",
+          parentSessionId: runtime.sessionId,
+        });
+      } catch {
+        // 日志 sink 自身失败也不改变 store 的成功结果。
+      }
     }
   }
   return {

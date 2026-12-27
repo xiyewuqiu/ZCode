@@ -55,7 +55,7 @@ import {
   unregisterInstalledService,
   unregisterLegacyServiceForRoot,
 } from "./runtime/serviceInstallation.js";
-import { ProxyStdioError, runProxyStdio } from "./server-core/proxyStdio.js";
+import { ProxyStdioError, runProxyStdio } from "./server-core/index.js";
 
 export interface CliIO {
   stdout?: { write(value: string): void };
@@ -461,7 +461,7 @@ async function runServe(
     return 0;
   }
   const daemon = supervisorProcess;
-  const { Supervisor } = await import("./supervisor/supervisor.js");
+  const { Supervisor } = await import("./supervisor/index.js");
   const serviceRegistered = supervisorProcess && isRegisteredServiceEntry(args);
   // 写出第一份状态前的失败（读取 current、安装归属、取 data-root 锁）留下诊断记录，供发起 serve --daemon 的 CLI
   // 带进错误详情；前台 serve 直接把错误输出给用户，不需要记录。

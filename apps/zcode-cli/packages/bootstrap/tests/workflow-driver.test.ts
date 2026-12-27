@@ -444,6 +444,7 @@ describe("workflow driver — resume 会话身份互证", () => {
       journal,
       emit: () => {},
       escalationRegistry: createWorkflowEscalationRegistry(),
+      executionPort: unsupportedExecutionPort(),
       fileSystemPort: fakeFileSystemPort({}),
       cwd: process.cwd(),
       runId: RUN,
@@ -1154,6 +1155,7 @@ describe("workflow driver — 结算后释放 actor runtime", () => {
       journal,
       emit: () => {},
       escalationRegistry: createWorkflowEscalationRegistry(),
+      executionPort: unsupportedExecutionPort(),
       fileSystemPort: fakeFileSystemPort({}),
       cwd: process.cwd(),
       runId: RUN,
@@ -1182,6 +1184,7 @@ describe("workflow driver — 结算后释放 actor runtime", () => {
       journal: new InMemoryJournalStore(),
       emit: () => {},
       escalationRegistry: createWorkflowEscalationRegistry(),
+      executionPort: unsupportedExecutionPort(),
       fileSystemPort: fakeFileSystemPort({}),
       cwd: process.cwd(),
       runId: RUN,
@@ -1226,6 +1229,41 @@ describe("workflow driver — 结算后释放 actor runtime", () => {
     await flushMicrotasks();
     expect(idle.closeBrowserSession).toHaveBeenCalledTimes(1);
     expect(busy.closeBrowserSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("executeTurn 尚未返回就同步取消，关闭账本仍须等待本轮真实收尾", async () => {
+    const turn = Promise.withResolvers<unknown>();
+    const instance = { siteId: "ask#1", ordinal: 1 };
+    let probe!: { drain(): Promise<void> };
+    const close = vi.fn(async () => {});
+    const driver = createAgentRuntimeWorkflowDriver({
+      journal: new InMemoryJournalStore(),
+      emit: () => {},
+      escalationRegistry: createWorkflowEscalationRegistry(),
+      executionPort: unsupportedExecutionPort(),
+      fileSystemPort: fakeFileSystemPort({}),
+      cwd: process.cwd(),
+      runId: RUN,
+      onQuiescenceProbe: (value) => { probe = value; },
+      runtimeFactory: () => ({
+        close,
+        executeTurn() {
+          driver.cancelAsk(instance);
+          driver.dispose?.();
+          return turn.promise;
+        },
+      }) as never,
+    })(NOOP_SINK);
+    const session = await driver.createActorSession(A1, {});
+    driver.startAsk(session, instance, { instructions: "stop inline", typed: false });
+    let released = false;
+    const draining = probe.drain().then(() => { released = true; });
+    await flushMicrotasks();
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(released).toBe(false);
+    turn.resolve({ response: "late" });
+    await draining;
+    expect(released).toBe(true);
   });
 
   it("首次 ProviderStop 同步封住新派发；已取消的第二个 turn 真正 resolve 也不能再上报", async () => {
@@ -1321,6 +1359,7 @@ describe("workflow driver — 结算后释放 actor runtime", () => {
       journal,
       emit: () => {},
       escalationRegistry: createWorkflowEscalationRegistry(),
+      executionPort: unsupportedExecutionPort(),
       fileSystemPort: fakeFileSystemPort({}),
       cwd: process.cwd(),
       runId: RUN,

@@ -107,8 +107,12 @@ function disposeEntry(entry: RegistryEntry): void {
     clearTimeout(entry.keepWarmTimer);
     entry.keepWarmTimer = null;
   }
-  entry.lifetime.abort();
-  entry.layer.dispose();
+  // 正常释放时先让原 layer 同步摘路由并退订；换代时旧 lifetime 已封闭，只清本地资源。
+  try {
+    entry.layer.dispose();
+  } finally {
+    entry.lifetime.abort();
+  }
 }
 
 function releaseEntry(entry: RegistryEntry): void {
@@ -186,7 +190,9 @@ export function acquireWorkspaceConnection(
   const registered = registry.get(key);
   const incomingServiceGeneration = remoteAgentServiceGeneration(agentService);
   const isRemote = Boolean(workspace.remoteSessionId || workspace.workspaceIdentity);
-  const current = binding.isCurrent() && (!isRemote || !registered ||
+  // service 对象的首次登记顺序不是 attachment 顺序。若原 attachment 已撤销，
+  // 当前权威绑定即使重新使用较早的代理也必须能激活；旧租约本身仍要通过 binding.isCurrent。
+  const current = binding.isCurrent() && (!isRemote || !registered || !registered.isCurrent() ||
     incomingServiceGeneration >= remoteAgentServiceGeneration(registered.agentService));
   const existing = current ? registered : undefined;
   let entry: RegistryEntry;
@@ -268,8 +274,8 @@ export function acquireWorkspaceConnection(
         entry.disposed ||
         registry.get(key) !== entry ||
         !binding.isCurrent() ||
-        (entry.agentService === agentService && entry.isCurrent()) ||
-        incomingServiceGeneration < remoteAgentServiceGeneration(entry.agentService)
+        (entry.isCurrent() && (entry.agentService === agentService ||
+          incomingServiceGeneration < remoteAgentServiceGeneration(entry.agentService)))
       ) {
         return;
       }

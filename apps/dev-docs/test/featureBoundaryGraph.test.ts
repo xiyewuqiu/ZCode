@@ -100,7 +100,7 @@ describe("feature boundary graph helpers", () => {
     });
   });
 
-  it("解析当前 feature boundary YAML 并保留未声明端点", async () => {
+  it("当前 feature boundary YAML 显式声明全部端点并隔离 Web 与桌面端口", async () => {
     const source = await readFile(
       resolve(
         process.cwd(),
@@ -111,16 +111,40 @@ describe("feature boundary graph helpers", () => {
     const graph = normalizeFeatureBoundaryGraph(parseYaml(source));
     const stats = getFeatureBoundaryGraphStats(graph);
 
+    // 规范化会补出 unresolved 占位节点，不能只靠总数判断生产图谱完整。
     expect(stats).toMatchObject({
-      nodeCount: 440,
-      edgeCount: 857,
-      unresolvedEndpointCount: 2,
+      nodeCount: 444,
+      edgeCount: 867,
+      unresolvedEndpointCount: 0,
     });
-    expect(graph.nodes.filter((node) => node.kind === "unresolved").map((node) => node.id)).toEqual(
-      ["capability.mcp-oauth-authorization", "persistence.desktop-user-data-root"],
+    expect(new Set(graph.nodes.map((node) => node.id)).size).toBe(stats.nodeCount);
+    expect(graph.edges).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: "boundary.web-remote-replayable",
+          to: "service.web-remote-attachment",
+          type: "attaches-through",
+        }),
+        expect.objectContaining({
+          from: "service.zcode-agent-connection-scope",
+          to: "state.source-session-write-ownership",
+          type: "checks-writes-against",
+        }),
+      ]),
     );
+    expect(graph.edges.some((edge) =>
+      edge.to === "service.shared-host-attachment" &&
+      (edge.from === "boundary.web-remote-replayable" || edge.from === "capability.remote-delivery") &&
+      edge.rank !== "invariant-only",
+    )).toBe(false);
     expect(graph.nodes.map((node) => node.id)).toEqual(
       expect.arrayContaining([
+        "capability.mcp-oauth-authorization",
+        "persistence.desktop-user-data-root",
+        "service.local-runtime-composition",
+        "state.source-session-write-ownership",
+        "state.cli-file-touch",
+        "surface.context-index-overview",
         "capability.central-session-execution",
         "state.session-execution-authority",
         "persistence.session-journal",
@@ -143,6 +167,31 @@ describe("feature boundary graph helpers", () => {
       ]),
     );
     expect(
+      graph.nodes.find((node) => node.id === "service.desktop-local-host-startup")?.codeSeeds,
+    ).toEqual(
+      expect.arrayContaining([
+        "packages/desktop/src/main/localExecutionProcess.ts",
+        "packages/desktop/src/host/localExecutionSurface.ts",
+        "createSessionResidentOwnerBridge · packages/desktop/src/host/session-resident/owner-bridge.ts",
+      ]),
+    );
+    expect(
+      graph.nodes.find((node) => node.id === "state.tool-concurrency-coordinator")?.codeSeeds,
+    ).toContain(
+      "ToolConcurrencyCoordinator · apps/zcode-cli/packages/core/src/tool/executor/concurrency/coordinator.ts",
+    );
+    expect(
+      graph.nodes.find((node) => node.id === "service.cold-resume-recovery")?.codeSeeds,
+    ).toEqual(
+      expect.arrayContaining([
+        "stageRecoveryCheckpoint · apps/zcode-cli/packages/adapters/src/storage/session-store/recovery-checkpoint.ts",
+        "projectRecoveryCheckpoint · apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery-checkpoint.ts",
+      ]),
+    );
+    expect(
+      graph.nodes.find((node) => node.id === "state.source-session-write-ownership")?.codeSeeds,
+    ).toContain("packages/services/src/zcode-agent/sessionWriteAdmission.ts");
+    expect(
       graph.nodes.find((node) => node.id === "service.cli-terminal-attachment")?.codeSeeds,
     ).toEqual(
       expect.arrayContaining([
@@ -152,19 +201,30 @@ describe("feature boundary graph helpers", () => {
     );
     expect(
       graph.nodes.find((node) => node.id === "service.cli-plan-command")?.codeSeeds,
-    ).toContain("runPlanCommand · apps/zcode-cli/packages/cli/src/plan-command.ts");
+    ).toContain("runPlanCommand · apps/zcode-cli/packages/cli/src/workflow-plan/command.ts");
     expect(
       graph.nodes.find((node) => node.id === "state.workflow-plan-store")?.codeSeeds,
     ).toContain("createFilePlanStore · apps/zcode-cli/packages/cli/src/workflow-plan/store.ts");
     expect(
-      graph.nodes.find((node) => node.id === "state.tool-concurrency-coordinator")?.codeSeeds,
-    ).toContain("ToolConcurrencyCoordinator · apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts");
+      graph.nodes.find((node) => node.id === "state.session-execution-authority")?.codeSeeds,
+    ).toEqual(
+      expect.arrayContaining([
+        "captureSessionExecutionTarget · apps/zcode-cli/packages/bootstrap/src/session-execution/execution-target.ts",
+        "observeSessionTurnStart · apps/zcode-cli/packages/bootstrap/src/session-execution/execution-state.ts",
+      ]),
+    );
     expect(
       graph.nodes.find((node) => node.id === "capability.cold-resume-reconciliation")?.codeSeeds,
     ).toContain("reconcileColdInputs · apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts");
     expect(
       graph.nodes.find((node) => node.id === "service.web-remote-attachment")?.codeSeeds,
-    ).toContain("bindWebAttachment · packages/web/src/platform/webAttachment.ts");
+    ).toEqual(
+      expect.arrayContaining([
+        "resolveSessionLink · packages/web/src/main.tsx",
+        "AttachedSession · packages/web/src/main.tsx",
+        "bindWebAttachment · packages/web/src/platform/webAttachment.ts",
+      ]),
+    );
     expect(
       graph.nodes.find((node) => node.id === "service.sea-keyring-runtime")?.codeSeeds,
     ).toContain("prepareSeaKeyring · apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts");

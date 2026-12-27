@@ -75,10 +75,11 @@ async function createSession(
   // 模式）在首发之前应用并补发事件，首条 turn 即用所选配置。必须在 firstInput 之前。
   // 普通配置保留既有 warn 降级；Guarded 是明确的授权选择，失败不得用缺省模式执行。
   if (payload.config) {
-    const record = requireRecord(host, sessionId);
     try {
       await applyRequestedSessionConfig(host, record, payload.config);
     } catch (error) {
+      // 配置失败只允许清理本次创建的草稿；按 ID 删除会误删已接替的新实例。
+      owner.assertCurrent();
       if (payload.config.mode === "guarded" || payload.firstInput?.mode === "guarded") {
         // 根因：旧 catch 吞掉模式应用失败后仍提交首轮，Guarded 会静默退化。
         try {
@@ -103,15 +104,17 @@ async function createSession(
     | undefined;
   if (payload.firstInput) {
     // 附件命令面：firstInput.attachments（AttachmentRef → TurnAttachment）随首条发送。
-    const record = requireRecord(host, sessionId);
+    owner.assertCurrent();
     const admission = commandAdmissionOf(envelope);
     const durableAdmission =
       (await host.admitInputCommand?.(envelope, sessionId, admission)) ?? null;
     try {
+      owner.assertCurrent();
       const attachments = await mapAttachmentRefsToTurnAttachments(
-        record.app,
+        owner.app,
         payload.firstInput.attachments,
       );
+      owner.assertCurrent();
       const intent = inputIntentMetadata(envelope, {
         text: payload.firstInput.text,
         requestedDelivery: "startNow",

@@ -27,7 +27,7 @@ export interface BashShellProvider {
   shell: boolean | string;
 }
 
-export interface EffectiveBashShellResolution {
+interface EffectiveBashShellResolution {
   selection: ExecutionShellSelection;
   provider?: BashShellProvider;
 }
@@ -45,7 +45,7 @@ export async function resolveEffectiveBashShellSelection(
     : resolveEffectivePosixBashShellSelection(options);
 }
 
-export function resolvePosixBashShell(
+function resolvePosixBashShell(
   env: NodeJS.ProcessEnv,
   exists?: ExecutableCheck,
 ): string | undefined {
@@ -71,23 +71,6 @@ export function resolvePosixBashShell(
   }
 
   return undefined;
-}
-
-export async function resolveWindowsBashShellProvider(options: {
-  env: NodeJS.ProcessEnv;
-  exists?: ExecutableCheck;
-  gitBashDiscovery?: Omit<WindowsGitBashDiscoveryOptions, "env" | "platform" | "isExecutable">;
-  override?: ExecutionShellSelection;
-}): Promise<BashShellProvider | undefined> {
-  return (
-    await resolveEffectiveWindowsBashShellSelection({
-      env: options.env,
-      exists: options.exists,
-      gitBashDiscovery: options.gitBashDiscovery,
-      override: options.override,
-      platform: "win32",
-    })
-  ).provider;
 }
 
 export async function resolveWindowsGitBashShell(
@@ -348,7 +331,7 @@ function posixShellKind(path: string): PosixShellKind | undefined {
   return undefined;
 }
 
-export function isExecutableCandidate(path: string, exists?: ExecutableCheck): boolean {
+function isExecutableCandidate(path: string, exists?: ExecutableCheck): boolean {
   if (exists) {
     return exists(path);
   }

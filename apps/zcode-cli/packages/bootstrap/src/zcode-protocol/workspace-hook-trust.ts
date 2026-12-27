@@ -86,7 +86,7 @@ function getPolicyRejectionReason(
       ? "workspace_hooks_policy_requires_pretrust"
       : "workspace_hooks_blocked_by_policy";
   } catch {
-    // Settings 无 session 路径曾在重新发现后直接写 Trust store，绕过受信
+    // 修复原因：Settings 无 session 路径曾在重新发现后直接写 Trust store，绕过受信
     // embedder policy。policy provider 异常时也必须 fail closed，不能退回默认可授权。
     return "workspace_hooks_blocked_by_policy";
   }
@@ -97,7 +97,7 @@ function toPublicReasonCode(error: unknown): ZCodeWorkspaceHookTrustGrantReasonC
   const parsed = zcodeWorkspaceHookTrustGrantReasonCodeSchema.safeParse(candidate);
   if (parsed.success) return parsed.data;
 
-  // 这里曾把底层 Error.message 直接放进 reasonCode，导致配置绝对路径和
+  // 修复原因：这里曾把底层 Error.message 直接放进 reasonCode，导致配置绝对路径和
   // 用户名越过 Agent/Host/UI 协议边界。未知异常只能收敛到公开稳定码，不能透传文本。
   return "workspace_hooks_config_unreadable";
 }

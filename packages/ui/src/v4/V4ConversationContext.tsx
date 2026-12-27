@@ -139,7 +139,7 @@ function useRetainedReadyResolution(
   if (
     retain &&
     resolution.rpcReady &&
-    retained?.resolution !== resolution
+    (retained?.key !== workspaceKey || retained.resolution !== resolution)
   ) {
     setRetained({ key: workspaceKey, resolution });
   } else if (retained && (!retain || (!resolution.rpcReady && retained.key !== workspaceKey))) {
@@ -178,12 +178,11 @@ function ReadyV4ConversationProvider({
   workspacePath,
   workspaceIdentity,
   children,
-  services,
-  remoteSessionId,
+  resolution,
 }: V4ConversationProviderProps & {
-  services: IServiceAccessor;
-  remoteSessionId: string | null;
+  resolution: WorkspaceServicesResolution;
 }) {
+  const { services, remoteSessionId } = resolution;
   const { zcodeAgentService } = services;
   const platform = usePlatform();
   const bundle = useMemo(() => {
@@ -198,13 +197,27 @@ function ReadyV4ConversationProvider({
         ? { createLocalMediaPreviewUrl: platform.createLocalMediaPreviewUrl }
         : {}),
     }, lifetime.signal);
-    const layer = new SessionDataLayer({ transport });
+    const isConnectionCurrent = () =>
+      !lifetime.signal.aborted &&
+      resolution.services.zcodeAgentService === zcodeAgentService &&
+      isCurrentWorkspaceResolution(
+        { workspacePath, workspaceIdentity, remoteSessionId: remoteSessionId ?? undefined },
+        resolution,
+      );
+    // 直连与分屏的查账都必须绑定物理连接，不能在旧 Provider 清理前用新代回执结算。
+    const layer = new SessionDataLayer({
+      transport,
+      currentConnection: () => isConnectionCurrent() ? lifetime.signal : null,
+    });
     return {
       lifetime,
       remoteSessionId,
+      isConnectionCurrent,
       layer,
       sendCommand: (envelope: CommandEnvelope, context?: { projectId?: string | null }) =>
-        transport.sendCommand(envelope, context),
+        isConnectionCurrent()
+          ? transport.sendCommand(envelope, context)
+          : Promise.reject(new Error("session.access.unavailable")),
       fileChanges: (params: V4ConversationFileChangesParams) => transport.fileChanges(params),
       fileRewindPreview: (params: V4ConversationFileRewindPreviewParams) =>
         transport.fileRewindPreview(params),
@@ -222,7 +235,9 @@ function ReadyV4ConversationProvider({
         transport.workflowRunNodeResult(params),
       workflowRuns: (params: V4ConversationWorkflowRunsParams) => transport.workflowRuns(params),
       attachmentPut: (params: V4AttachmentPutParams, options?: AttachmentUploadOptions) =>
-        transport.attachmentPut(params, options),
+        isConnectionCurrent()
+          ? transport.attachmentPut(params, options)
+          : Promise.reject(new Error("session.access.unavailable")),
       attachmentRead: (params) => transport.attachmentRead(params),
       attachmentReadRange: (params) => transport.attachmentReadRange(params),
       onRuntimeRestart: (listener: () => void) => transport.onRuntimeRestart(listener),
@@ -236,6 +251,7 @@ function ReadyV4ConversationProvider({
   }, [
     platform.createLocalMediaPreviewUrl,
     remoteSessionId,
+    resolution,
     workspacePath,
     workspaceIdentity,
     zcodeAgentService,
@@ -280,8 +296,7 @@ export function V4ConversationProvider({
     <ReadyV4ConversationProvider
       workspacePath={workspacePath}
       workspaceIdentity={workspaceIdentity}
-      services={ready.services}
-      remoteSessionId={ready.remoteSessionId}
+      resolution={ready}
     >
       <RemoteConversationAvailability available={resolution.rpcReady} banner={disconnectedBanner}>
       {children}
@@ -373,7 +388,7 @@ export function V4PaneConversationProvider({
   // remoteSessionId 后若仍把原 scope 传给 registry，会以 __base__ 和远端 endpoint
   // 各建一份数据层，终态可能落到非可见 store。ready 后统一使用解析后的 scope。
   return (
-    <ReadyV4PaneConversationProvider scope={resolvedScope} services={ready.services}>
+    <ReadyV4PaneConversationProvider scope={resolvedScope} resolution={ready}>
       <RemoteConversationAvailability
         available={targetResolution.rpcReady}
         banner={disconnectedBanner}
@@ -386,11 +401,12 @@ export function V4PaneConversationProvider({
 
 function ReadyV4PaneConversationProvider({
   scope,
-  services,
+  resolution,
   children,
 }: Pick<V4PaneConversationProviderProps, "scope" | "children"> & {
-  services: IServiceAccessor;
+  resolution: WorkspaceServicesResolution;
 }) {
+  const { services } = resolution;
   const agentService = services.zcodeAgentService;
   const platform = usePlatform();
 
@@ -409,6 +425,9 @@ function ReadyV4PaneConversationProvider({
     );
     // 共享 transport 会跨 pane 保温并切换远端代理。只撤销旧视图的入口，不销毁其他 pane 的连接，
     // 也不拦截已经上行的 ACK。预热草稿卸载后的 deleteSession 仍由原控制器按目标收尾。
+    // 登记表可先于 React 提交换代。旧视图即使尚未卸载，也不能借稳定 transport 写到新连接。
+    const isConnectionCurrent = () => resolution.services.zcodeAgentService === agentService &&
+      isCurrentWorkspaceResolution(scope, resolution);
     let detached = false;
     return {
       lease,
@@ -419,9 +438,10 @@ function ReadyV4PaneConversationProvider({
       },
       value: {
         remoteSessionId: scope.remoteSessionId ?? null,
+        isConnectionCurrent,
         layer: lease.layer,
         sendCommand: (envelope: CommandEnvelope, context?: { projectId?: string | null }) =>
-          detached && envelope.type !== "deleteSession"
+          !isConnectionCurrent() || (detached && envelope.type !== "deleteSession")
             ? Promise.reject(new Error("session.access.unavailable"))
             : lease.transport.sendCommand(envelope, context),
         fileChanges: (params: V4ConversationFileChangesParams) =>
@@ -443,7 +463,7 @@ function ReadyV4PaneConversationProvider({
         workflowRuns: (params: V4ConversationWorkflowRunsParams) =>
           lease.transport.workflowRuns(params),
         attachmentPut: (params: V4AttachmentPutParams, options?: AttachmentUploadOptions) =>
-          detached
+          detached || !isConnectionCurrent()
             ? Promise.reject(new Error("session.access.unavailable"))
             : lease.transport.attachmentPut(params, options),
         attachmentRead: (params) => lease.transport.attachmentRead(params),
@@ -457,13 +477,7 @@ function ReadyV4PaneConversationProvider({
           : {}),
       } satisfies V4ConversationContextValue,
     };
-  }, [
-    agentService,
-    platform.createLocalMediaPreviewUrl,
-    scope.workspacePath,
-    scope.workspaceIdentity,
-    scope.remoteSessionId,
-  ]);
+  }, [agentService, platform.createLocalMediaPreviewUrl, resolution, scope]);
 
   useLayoutEffect(() => {
     // acquire 发生在 render，只负责稳定租约；远端 proxy 换代引发的 store 更新和

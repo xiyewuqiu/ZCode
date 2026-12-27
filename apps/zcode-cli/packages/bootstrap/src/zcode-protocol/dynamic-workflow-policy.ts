@@ -4,14 +4,7 @@ import {
 } from "@zcode/shared";
 import { parseParams, type ZCodeProtocolAgentServerContext } from "./server-types.js";
 
-/**
- * 动态工作流灰度门。判定权在 Host：
- * 它读 `/client/configs` 的 `dynamicWorkflow.mode`，CLI 只缓存结论，从不读 feature key
- * 或本地覆盖环境变量。与 off-peak-tool-policy.ts 同构：CLI 进程按 workspace 隔离，
- * 缓存一份即可；createRecord 对 legacy create/resume、v4 createSession 与 v4 冷恢复
- * （subscribe → resumePersistedSession，没有 host 参数通道）统一读取。
- * 只影响之后创建/恢复的 record；已活跃 record 的工具面不回收（灰度中途翻转策略一致）。
- */
+/** 接收 Host 的动态工作流开关和模式，供后续新建或恢复会话使用，不改已活动会话的工具集。 */
 export async function updateDynamicWorkflowPolicy(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -30,10 +23,8 @@ export interface DynamicWorkflowRuntimeGate {
 }
 
 /**
- * 本次 create / resume 参数优先，缺席时读 Host 同步到进程的 workspace 级结论；两者都没有就是关闭
- * （fail-closed）。mode 同序取值，都缺席时按 alwaysOn——只发布尔的旧 Host 配对成今天的行为。
- * 两个字段**必须写出显式布尔**：core 把「缺席」定义为「不参与灰度、立刻注册全部工具」
- * （TUI / headless / workflow_child 的语义），受信 Host 创建的会话不能落进那条豁免。
+ * 请求显式开启或 Host 缓存开启即启用；请求的 false 不覆盖已开启的缓存。
+ * 启用后模式依次取请求、缓存和 alwaysOn。两个布尔值都要显式写出，避免触发 Core 的缺省注册行为。
  */
 export function resolveDynamicWorkflowRuntimeGate(
   params: { dynamicWorkflowEnabled?: boolean; dynamicWorkflowMode?: DynamicWorkflowMode },

@@ -157,7 +157,8 @@ export const serverConnectOptionsSchema = z.object({
   name: nonEmptyStringSchema.optional(),
   token: z.string().optional(),
   workspacePath: z.string().optional(),
-  serverId: nonEmptyStringSchema.optional(),
+  // 修复原因（2026-12-27）：serverId 参与 Source 身份匹配，修剪后会把不同目标归为同一连接。
+  serverId: opaqueProtocolIdSchema.optional(),
 });
 
 export const remoteTargetSchema = z.discriminatedUnion("kind", [
@@ -245,15 +246,25 @@ export const hostInitLocalMessageSchema = z.object({
     .optional(),
 });
 
+// 修复原因（2026-12-27）：Source、逻辑句柄、端口及请求号须按原键关联，不能 trim 后命中另一代。
+// 只有 workspaceIdentity 规范化；未绑定的连接仍可省略工作区，绑定及端口使用完整目标。
+const remoteWorkspaceIdentitySchema = nonEmptyStringSchema.refine((value) => !value.includes("\0"));
+const remoteWorkspaceFields = {
+  workspacePath: opaqueProtocolIdSchema,
+  workspaceIdentity: remoteWorkspaceIdentitySchema,
+};
+const remoteConnectionWorkspaceFields = {
+  workspacePath: remoteWorkspaceFields.workspacePath.optional(),
+  workspaceIdentity: remoteWorkspaceFields.workspaceIdentity.optional(),
+};
 export const windowHostRemoteWorkspaceDescriptorSchema = z
   .object({
     /** 本次请求直接复用的在线连接；只包含脱敏目标，不是 session 持久状态。 */
     reusedConnectionTarget: remoteTargetSchema.optional(),
-    sourceServerId: nonEmptyStringSchema.optional(),
-    remoteSessionId: nonEmptyStringSchema,
+    sourceServerId: opaqueProtocolIdSchema.optional(),
+    remoteSessionId: opaqueProtocolIdSchema,
     target: remoteTargetSchema,
-    workspacePath: nonEmptyStringSchema.optional(),
-    workspaceIdentity: nonEmptyStringSchema.optional(),
+    ...remoteConnectionWorkspaceFields,
     workspacePurpose: z.enum(["project", "conversation"]).optional(),
     generation: z.number().int().positive(),
   })
@@ -270,10 +281,9 @@ export const scopedServicePortPayloadSchema = windowHostRemoteWorkspaceDescripto
     workspacePurpose: true,
   })
   .extend({
-    attachmentId: nonEmptyStringSchema,
-    sessionId: nonEmptyStringSchema,
-    workspacePath: nonEmptyStringSchema,
-    workspaceIdentity: nonEmptyStringSchema,
+    attachmentId: opaqueProtocolIdSchema,
+    sessionId: opaqueProtocolIdSchema,
+    ...remoteWorkspaceFields,
   })
   .strict();
 export type ScopedServicePortPayload = z.infer<typeof scopedServicePortPayloadSchema>;
@@ -283,16 +293,15 @@ export const windowHostAttachmentScopeSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("source-settings"),
-      sourceServerId: nonEmptyStringSchema,
+      sourceServerId: opaqueProtocolIdSchema,
     })
     .strict(),
   z
     .object({
       kind: z.literal("remote"),
-      sourceServerId: nonEmptyStringSchema.optional(),
-      remoteSessionId: nonEmptyStringSchema,
-      workspacePath: nonEmptyStringSchema,
-      workspaceIdentity: nonEmptyStringSchema,
+      sourceServerId: opaqueProtocolIdSchema.optional(),
+      remoteSessionId: opaqueProtocolIdSchema,
+      ...remoteWorkspaceFields,
     })
     .strict(),
 ]);
@@ -301,11 +310,10 @@ export type WindowHostAttachmentScope = z.infer<typeof windowHostAttachmentScope
 export const hostConnectRemoteWorkspaceMessageSchema = z
   .object({
     type: z.literal("connect-remote-workspace"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     target: remoteTargetSchema,
     remoteAssets: remoteAssetDirsSchema,
-    workspacePath: nonEmptyStringSchema.optional(),
-    workspaceIdentity: nonEmptyStringSchema.optional(),
+    ...remoteConnectionWorkspaceFields,
     confirmSourceServerInstall: z.boolean().optional(),
   })
   .strict();
@@ -313,35 +321,34 @@ export const hostConnectRemoteWorkspaceMessageSchema = z
 export const hostCancelRemoteWorkspaceConnectMessageSchema = z
   .object({
     type: z.literal("cancel-remote-workspace-connect"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
   })
   .strict();
 
 export const hostBindRemoteWorkspaceContextMessageSchema = z
   .object({
     type: z.literal("bind-remote-workspace-context"),
-    requestId: nonEmptyStringSchema,
-    remoteSessionId: nonEmptyStringSchema,
-    workspacePath: nonEmptyStringSchema,
-    workspaceIdentity: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
+    remoteSessionId: opaqueProtocolIdSchema,
+    ...remoteWorkspaceFields,
     workspacePurpose: z.enum(["project", "conversation"]).optional(),
-    routeWorkspaceIdentity: nonEmptyStringSchema.optional(),
+    routeWorkspaceIdentity: remoteWorkspaceIdentitySchema.optional(),
   })
   .strict();
 
 export const hostCancelRemoteWorkspaceBindMessageSchema = z
   .object({
     type: z.literal("cancel-remote-workspace-bind"),
-    requestId: nonEmptyStringSchema,
-    remoteSessionId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
+    remoteSessionId: opaqueProtocolIdSchema,
   })
   .strict();
 
 export const hostDisposeRemoteWorkspaceSessionMessageSchema = z
   .object({
     type: z.literal("dispose-remote-workspace-session"),
-    requestId: nonEmptyStringSchema,
-    remoteSessionId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
+    remoteSessionId: opaqueProtocolIdSchema,
   })
   .strict();
 
@@ -619,12 +626,14 @@ export const hostReplyLanguageChangedMessageSchema = z
   })
   .strict();
 
+// 修复原因（2026-12-27）：Provisioning 仍按本次请求和逻辑句柄匹配，旧回执不能修剪后换代。
+// environmentKey 是另一种复合键，WSL 等使用 NUL 分隔，不套用单个标识的规则。
 export const hostProviderProvisioningExecuteMessageSchema = z
   .object({
     type: z.literal("provider-provisioning-execute"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     environmentKey: nonEmptyStringSchema,
-    remoteSessionId: nonEmptyStringSchema,
+    remoteSessionId: opaqueProtocolIdSchema,
     trigger: providerProvisioningTriggerSchema,
   })
   .strict();
@@ -633,41 +642,81 @@ export const hostProviderProvisioningExecuteMessageSchema = z
 export const hostProviderProvisioningLaneResultMessageSchema = z
   .object({
     type: z.literal("provider-provisioning-lane-result"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     status: providerProvisioningLaneStatusSchema,
   })
   .strict();
 
-/** 手机只提交项目意图；实际目录和远端 scope 必须由窗口 Host 准备。 */
-export const hostPrepareProjectWorkspaceMessageSchema = z
-  .object({
-    type: z.literal("prepare-project-workspace"),
-    requestId: nonEmptyStringSchema,
-    clientMode: z.literal("web-remote-replayable"),
-    projectId: nonEmptyStringSchema.nullable().optional(),
-    hostId: nonEmptyStringSchema.optional(),
-    draftId: z.string().uuid().optional(),
-    reuseDraft: z.boolean().optional(),
-    task: z
-      .object({ taskId: nonEmptyStringSchema, workspaceKey: nonEmptyStringSchema })
-      .strict()
-      .optional(),
-  })
+const projectWorkspaceNavigationInputShape = {
+  projectId: nonEmptyStringSchema.nullable().optional(),
+  hostId: nonEmptyStringSchema.optional(),
+  draftId: z.string().uuid().optional(),
+  reuseDraft: z.boolean().optional(),
+  task: z
+    .object({ taskId: nonEmptyStringSchema, workspaceKey: nonEmptyStringSchema })
+    .strict()
+    .optional(),
+};
+
+function hasValidProjectWorkspaceNavigationIntent(request: {
+  projectId?: string | null;
+  draftId?: string;
+  reuseDraft?: boolean;
+  task?: unknown;
+}): boolean {
+  return request.task ? request.projectId === undefined : request.projectId !== undefined;
+}
+
+/** renderer / Host 共用的项目意图；不包含路径、连接或窗口路由键。 */
+export const projectWorkspaceNavigationInputSchema = z
+  .object(projectWorkspaceNavigationInputShape)
   .strict()
-  .refine(
-    (request) => (request.task ? request.projectId === undefined : request.projectId !== undefined),
-    "Exactly one task or draft intent is required",
-  )
+  .refine(hasValidProjectWorkspaceNavigationIntent, "Exactly one task or draft intent is required")
   .refine(
     (request) =>
       (!request.draftId || request.projectId === null) &&
       (!request.reuseDraft || Boolean(request.draftId)),
     "Only an unclassified draft can reuse its directory",
   );
-export type HostProjectWorkspaceNavigationInput = Pick<
-  z.infer<typeof hostPrepareProjectWorkspaceMessageSchema>,
-  "projectId" | "hostId" | "task" | "draftId" | "reuseDraft"
+export type ProjectWorkspaceNavigationRequest = z.infer<
+  typeof projectWorkspaceNavigationInputSchema
 >;
+
+/** Host prepare 的交付模式由可信 Main 选择；renderer 只能提交项目意图。 */
+export const hostProjectWorkspaceClientModeSchema = z.enum([
+  "web-remote-replayable",
+  "desktop-continuous",
+]);
+export type HostProjectWorkspaceClientMode = z.infer<typeof hostProjectWorkspaceClientModeSchema>;
+
+/** renderer → main：严格的 Desktop 项目导航 IPC envelope；不接受 clientMode 或任意路径。 */
+export const desktopPrepareProjectWorkspaceIpcRequestSchema = z
+  .object({
+    request: projectWorkspaceNavigationInputSchema,
+    requestId: nonEmptyStringSchema.optional(),
+  })
+  .strict();
+export type DesktopPrepareProjectWorkspaceIpcRequest = z.infer<
+  typeof desktopPrepareProjectWorkspaceIpcRequestSchema
+>;
+
+/** main → host：准备项目目录；交付模式由可信调用入口固定。 */
+export const hostPrepareProjectWorkspaceMessageSchema = z
+  .object({
+    type: z.literal("prepare-project-workspace"),
+    requestId: nonEmptyStringSchema,
+    clientMode: hostProjectWorkspaceClientModeSchema,
+    ...projectWorkspaceNavigationInputShape,
+  })
+  .strict()
+  .refine(hasValidProjectWorkspaceNavigationIntent, "Exactly one task or draft intent is required")
+  .refine(
+    (request) =>
+      (!request.draftId || request.projectId === null) &&
+      (!request.reuseDraft || Boolean(request.draftId)),
+    "Only an unclassified draft can reuse its directory",
+  );
+export type HostProjectWorkspaceNavigationInput = ProjectWorkspaceNavigationRequest;
 export const hostProjectWorkspacePreparedValueSchema = z
   .object({
     hostId: nonEmptyStringSchema,
@@ -764,7 +813,7 @@ export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
 export const hostRemoteWorkspaceConnectedResponseSchema = z
   .object({
     type: z.literal("remote-workspace-connected"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     descriptor: windowHostRemoteWorkspaceDescriptorSchema,
   })
   .strict();
@@ -772,34 +821,41 @@ export const hostRemoteWorkspaceConnectedResponseSchema = z
 export const hostRemoteWorkspaceContextBoundResponseSchema = z
   .object({
     type: z.literal("remote-workspace-context-bound"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     // Desktop tab rekey only；手机 replayable attachment 不消费该提示。
-    previousWorkspaceIdentity: nonEmptyStringSchema.optional(),
+    previousWorkspaceIdentity: remoteWorkspaceIdentitySchema.optional(),
   })
   .strict();
 
 export const hostRemoteWorkspaceContextBindFailedResponseSchema = z
   .object({
     type: z.literal("remote-workspace-context-bind-failed"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     error: nonEmptyStringSchema,
     reasonCode: nonEmptyStringSchema.optional(),
     retryable: z.boolean().optional(),
   })
   .strict();
 
+// 修复原因（2026-12-27）：换代必须更换句柄且不能声称首代。仅校验单帧，
+// 原 Host、Source、工作区和上一代 + 1 由 Main 对照当前路由复核；首连可复用已有代。
 export const hostRemoteWorkspaceReconnectedResponseSchema = z
-  .object({
+  .strictObject({
     type: z.literal("remote-workspace-reconnected"),
-    previousRemoteSessionId: nonEmptyStringSchema,
-    descriptor: windowHostRemoteWorkspaceDescriptorSchema,
+    previousRemoteSessionId: opaqueProtocolIdSchema,
+    descriptor: windowHostRemoteWorkspaceDescriptorSchema.extend({
+      generation: windowHostRemoteWorkspaceDescriptorSchema.shape.generation.gt(1),
+    }),
   })
-  .strict();
+  .refine(({ previousRemoteSessionId, descriptor }) => previousRemoteSessionId !== descriptor.remoteSessionId, {
+    path: ["descriptor", "remoteSessionId"],
+    message: "Reconnect requires a new remote session ID",
+  });
 
 export const hostRemoteWorkspaceConnectionLogResponseSchema = z
   .object({
     type: z.literal("remote-workspace-connection-log"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     level: z.enum(["info", "warn", "error"]),
     message: nonEmptyStringSchema,
   })
@@ -808,7 +864,7 @@ export const hostRemoteWorkspaceConnectionLogResponseSchema = z
 export const hostRemoteWorkspaceConnectFailedResponseSchema = z
   .object({
     type: z.literal("remote-workspace-connect-failed"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     error: nonEmptyStringSchema,
     reasonCode: nonEmptyStringSchema.optional(),
     retryable: z.boolean().optional(),
@@ -827,7 +883,7 @@ export const hostRemoteWorkspaceConnectFailedResponseSchema = z
 export const hostRemoteWorkspaceClosedResponseSchema = z
   .object({
     type: z.literal("remote-workspace-closed"),
-    remoteSessionId: nonEmptyStringSchema,
+    remoteSessionId: opaqueProtocolIdSchema,
     reason: z.enum(["connection-closed", "disposed", "connect-cancelled"]),
     exitCode: z.number().int().nullable().optional(),
     signal: z.string().nullable().optional(),
@@ -1254,8 +1310,8 @@ export const hostProviderProvisioningSourceChangedResponseSchema = z
 export const hostProviderProvisioningLaneRequestResponseSchema = z
   .object({
     type: z.literal("provider-provisioning-lane-request"),
-    requestId: nonEmptyStringSchema,
-    sourceServerId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
+    sourceServerId: opaqueProtocolIdSchema,
     action: z.enum(["read", "wait", "retry"]),
   })
   .strict();
@@ -1263,7 +1319,7 @@ export const hostProviderProvisioningLaneRequestResponseSchema = z
 export const hostProviderProvisioningExecutionResultResponseSchema = z
   .object({
     type: z.literal("provider-provisioning-execution-result"),
-    requestId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
     environmentKey: nonEmptyStringSchema,
     status: z.enum(["applied", "already-applied", "unsupported", "failed", "rollback_failed"]),
     error: z.string().optional(),

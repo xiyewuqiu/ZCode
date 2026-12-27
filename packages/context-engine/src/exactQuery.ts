@@ -17,7 +17,7 @@ import {
   selectNonOverlappingItems,
 } from "./snippet.js";
 import { queryFtsChunks, queryTrigramChunks } from "./sqliteQueries.js";
-import type { ContextSqliteStore } from "./sqliteStore.js";
+import { parseTruncatedMarker, type ContextSqliteStore } from "./sqliteStore.js";
 import { buildFtsOrMatchQuery, tokenizeQuery } from "./tokenizer.js";
 /** v3 literal/regex 精确检索：索引只收窄候选，实时原文负责最终命中。 */
 const MAX_EXACT_SCAN_FILES = 20_000;
@@ -141,14 +141,12 @@ function captureExactIndex({ store, deps }: ExactQueryInput) {
   const version = marker.generation === null ? store.getDataVersion() : null;
   const truncated = store.getMeta("truncated");
   const failed = store.getMeta("failed_file_count");
-  if (truncated !== null && truncated !== "0" && truncated !== "1") {
-    throw new Error("context-engine: invalid truncated marker");
-  }
+  const coverageTruncated = parseTruncatedMarker(truncated);
   if (failed !== null && (!failed.trim() || !Number.isSafeInteger(Number(failed)) || Number(failed) < 0)) {
     throw new Error("context-engine: invalid failed_file_count");
   }
   return {
-    truncated: truncated === "1",
+    truncated: coverageTruncated,
     failed: Number(failed) > 0,
     isCurrent() {
       deps.signal?.throwIfAborted();

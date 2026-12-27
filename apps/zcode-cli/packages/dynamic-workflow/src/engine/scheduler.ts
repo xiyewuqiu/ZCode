@@ -63,7 +63,7 @@ export class AskScheduler {
   constructor(private readonly host: SchedulerHost) {
     this.submitSeam = {
       host,
-      liveNode: (instance) => this.liveNodes.get(refToString(instance)),
+      liveNode: (instance) => this.dispatchedNode(instance),
       settleOk: (node, artifact) => this.settleOk(node, artifact),
       settleFailed: (node, error) => this.settleFailed(node, error),
     };
@@ -319,10 +319,15 @@ export class AskScheduler {
     return rest;
   }
 
-  failed(instance: InstanceRef, error: WorkflowError): void {
+  // 修复原因（2026-12-27）：liveNodes 也含排队和建会话中的节点，提前结算会留下永不归还的派发槽。
+  private dispatchedNode(instance: InstanceRef): AskNode | undefined {
     const node = this.liveNodes.get(refToString(instance));
-    if (node === undefined || node.settled) return;
-    this.settleFailed(node, error);
+    return node?.dispatched && !node.settled && !this.host.isRunSettled() ? node : undefined;
+  }
+
+  failed(instance: InstanceRef, error: WorkflowError): void {
+    const node = this.dispatchedNode(instance);
+    if (node) this.settleFailed(node, error);
   }
 
   /** 该实例是否仍是在飞（已准入、未结算）的 live ask——限流观察事件只对这样的节点有意义。 */
@@ -339,17 +344,29 @@ export class AskScheduler {
 
   /** 中止所有在飞 ask：run 取消/失败时用。emitCancelled 为真时补发 node-settled(cancelled)。 */
   abortInFlight(error: WorkflowError, emitCancelled: boolean): void {
-    for (const node of this.liveNodes.values()) {
+    // cancelAsk 和 record 都会同步调回宿主。先一次性摘下本轮 live 集，再按准入顺序
+    // 逐个中止；否则首个 abort 的重入上报能抢走尚未遍历到的兄弟，漏掉真实取消。
+    const pending = [...this.liveNodes.values()];
+    this.liveNodes.clear();
+    this.activeAsks = 0;
+    const failures: unknown[] = [];
+    for (const node of pending) {
       if (node.settled) continue;
       node.settled = true;
-      if (node.dispatched) this.host.driver.cancelAsk(node.instance);
-      if (emitCancelled) {
-        this.host.record({ type: "node-settled", instance: node.instance, outcome: "cancelled" });
+      // 修复原因（2026-12-27）：单个取消或通知抛错不能截断其余成员的终态及 Promise 交接。
+      try {
+        if (node.dispatched) this.host.driver.cancelAsk(node.instance);
+      } catch (cause) {
+        failures.push(cause);
+      }
+      try {
+        if (emitCancelled) this.host.record({ type: "node-settled", instance: node.instance, outcome: "cancelled" });
+      } catch (cause) {
+        failures.push(cause);
       }
       node.deferred.reject(error);
     }
-    this.liveNodes.clear();
-    this.activeAsks = 0;
+    if (failures.length) throw new AggregateError(failures, "Workflow node cleanup failed");
   }
 
   // ——————————————————————————————— 内部：准入 / 派发 ———————————————————————————————
@@ -413,7 +430,18 @@ export class AskScheduler {
     const node = actor.liveQueue.shift()!;
     actor.current = node;
     this.activeAsks++;
-    void this.dispatch(node);
+    // 修复原因（2026-12-27）：dispatch 是异步 fire-and-forget，任何观察回调或会话写入异常都必须回到同一结算路径，不能留下未处理 rejection 和占用中的槽位。
+    void this.dispatch(node).catch((cause: unknown) => {
+      if (node.settled || this.host.isRunSettled()) return;
+      const error = cause instanceof WorkflowError
+        ? cause
+        : new WorkflowError("DriverError", `Failed to dispatch ask: ${describeCause(cause)}`, { cause });
+      try {
+        this.settleFailed(node, error);
+      } catch {
+        // settleFailed 已经先标记并释放节点；这里只吞掉二次观察异常，避免异步回调再次形成未处理 rejection。
+      }
+    });
   }
 
   private async dispatch(node: AskNode): Promise<void> {
@@ -441,24 +469,43 @@ export class AskScheduler {
     // per-run 的 ask 级上界（决策 17）。
     // 这一条重复该实例的出生事实（types.ts 的 `node-dispatched`）：调度器手上现成的那几样
     // 与它的 `node-queued` 同源，两个出生阶段名由引擎在 record 里按同一张铸造表补。
-    this.host.record({
-      type: "node-dispatched",
-      instance: node.instance,
-      kind: "ask",
-      actor: node.actor.ref,
-      ...(node.actor.name === undefined ? {} : { actorName: node.actor.name }),
-      ...(node.actor.persona.model === undefined
-        ? {}
-        : { actorPersonaModel: node.actor.persona.model }),
-      ...(node.instructionsHead === undefined ? {} : { instructionsHead: node.instructionsHead }),
-    });
+    try {
+      this.host.record({
+        type: "node-dispatched",
+        instance: node.instance,
+        kind: "ask",
+        actor: node.actor.ref,
+        ...(node.actor.name === undefined ? {} : { actorName: node.actor.name }),
+        ...(node.actor.persona.model === undefined
+          ? {}
+          : { actorPersonaModel: node.actor.persona.model }),
+        ...(node.instructionsHead === undefined ? {} : { instructionsHead: node.instructionsHead }),
+      });
+    } catch (cause) {
+      if (node.settled || this.host.isRunSettled()) return;
+      // 修复原因（2026-12-27）：node-dispatched 事实先于 startAsk；观察者失败时必须结算节点，不能让 driver 收到无 journal 依据的 turn。
+      this.settleFailed(node, new WorkflowError(
+        "DriverError",
+        `Failed to publish ask dispatch: ${describeCause(cause)}`,
+        { cause },
+      ));
+      return;
+    }
+    // 派发事件可同步触发停止；此时尚未把 ask 交给 driver，不能在 dispose 后启动 turn。
+    if (this.host.isRunSettled() || node.settled) return;
     node.dispatched = true;
     const message: AskMessage = {
       instructions: node.instructions,
       typed: node.spec.typed,
       schema: node.spec.schema,
     };
-    this.host.driver.startAsk(session, node.instance, message);
+    // 修复原因（2026-12-27）：派发是 fire-and-forget，驱动同步抛错也要走唯一结算路径归还额度。
+    try {
+      this.host.driver.startAsk(session, node.instance, message);
+    } catch (cause) {
+      if (node.settled || this.host.isRunSettled()) return;
+      this.settleFailed(node, new WorkflowError("DriverError", `Failed to start ask: ${describeCause(cause)}`, { cause }));
+    }
   }
 
   private ensureSession(actor: Actor): Promise<SessionRef> {
@@ -467,6 +514,8 @@ export class AskScheduler {
     // 导入态，driver 持有会话 store，这个签名是两者的最小汇合点。
     const seed = actor.imported?.seed();
     const promise = this.host.driver.createActorSession(actor.ref, actor.persona, seed).then((session) => {
+      // driver 返回到本回调之间仍有微任务窗口。同一 runId 已能恢复，旧轮不得覆盖新 actor 行。
+      if (this.host.isRunSettled()) return session;
       actor.session = session;
       // resolvedModel 由宿主侧的 runtime 工厂在 createActorSession **内部**写下（它才知道
       // "lite" 落到哪个模型）。putActor 是整条记录的替换，所以这条写入必须把刚写下的值读回来
@@ -496,31 +545,56 @@ export class AskScheduler {
   private settleOk(node: AskNode, artifact: unknown): void {
     if (node.settled) return;
     node.settled = true;
-    this.journal.putNode(this.nodeRecordFor(node, { status: "completed", result: artifact }));
-    this.host.record({ type: "node-settled", instance: node.instance, outcome: "ok" });
-    this.finishLiveNode(node);
+    let failure: unknown;
+    try {
+      this.journal.putNode(this.nodeRecordFor(node, { status: "completed", result: artifact }));
+      this.host.record({ type: "node-settled", instance: node.instance, outcome: "ok" });
+    } catch (cause) {
+      failure = cause;
+    }
+    // 修复原因（2026-12-27）：journal 或事件观察失败也不能让 actor.current / activeAsks 永久占位。
+    try {
+      this.finishLiveNode(node);
+    } catch (cause) {
+      failure ??= cause;
+    }
+    if (failure !== undefined) {
+      node.deferred.reject(failure);
+      throw failure;
+    }
     node.deferred.resolve(artifact);
   }
 
   private settleFailed(node: AskNode, error: WorkflowError): void {
     if (node.settled) return;
     node.settled = true;
-    // 结算失败必须落 journal（覆盖准入时的 running）：失败是"完结"，且脚本可能已观察到该 rejection
-    // 并据此分支，replay 必须复现它——journal 化失败是重放正确性的硬性要求，而非可选。
-    this.journal.putNode(this.nodeRecordFor(node, { status: "failed", error: error.toJSON() }));
-    this.host.record({ type: "node-settled", instance: node.instance, outcome: "failed", error: error.toJSON() });
-    this.finishLiveNode(node);
+    let failure: unknown;
+    try {
+      // 结算失败必须落 journal（覆盖准入时的 running）：失败是"完结"，且脚本可能已观察到该 rejection
+      // 并据此分支，replay 必须复现它——journal 化失败是重放正确性的硬性要求，而非可选。
+      this.journal.putNode(this.nodeRecordFor(node, { status: "failed", error: error.toJSON() }));
+      this.host.record({ type: "node-settled", instance: node.instance, outcome: "failed", error: error.toJSON() });
+    } catch (cause) {
+      failure = cause;
+    }
+    try {
+      this.finishLiveNode(node);
+    } catch (cause) {
+      failure ??= cause;
+    }
     // 节点失败只 reject 该 ask，不失败整个 run（脚本可 try/catch）。
-    node.deferred.reject(error);
+    node.deferred.reject(failure ?? error);
+    if (failure !== undefined) throw failure;
   }
 
   private finishLiveNode(node: AskNode): void {
     this.liveNodes.delete(refToString(node.instance));
     if (node.actor.current === node) {
       node.actor.current = undefined;
-      this.activeAsks--;
+      // 终态观察者可同步停止整轮；abortInFlight 已清零时不能再次扣减。
+      if (!this.host.isRunSettled()) this.activeAsks--;
     }
-    this.pumpAll();
+    if (!this.host.isRunSettled()) this.pumpAll();
   }
 
   private nodeRecordFor(

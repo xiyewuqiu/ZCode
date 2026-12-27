@@ -17,6 +17,10 @@ import {
 } from "@zcode/contracts";
 import { runPrompt } from "../src/prompt-command.js";
 import {
+  EXTERNAL_API_MAX_PROTOCOL_VERSION,
+  EXTERNAL_API_MIN_PROTOCOL_VERSION,
+  externalApiHelloAckMessageSchema,
+  negotiateExternalApiHello,
   ZCODE_CUA_OFFICIAL_PLUGIN_ID,
   ZCODE_CUA_NODE_REPL_HOST_ENV_KEY,
   ZCODE_CUA_PLUGIN_AUTHORITY_ENV_KEY,
@@ -56,6 +60,7 @@ import { resolveWorkspaceGitBranch } from "../src/tui-workspace-git.js";
 import { createWorkspacePathSuggestionProvider } from "../src/tui-workspace-paths.js";
 import type { RunDependencies } from "../src/run.js";
 import { scheduleCliExitWatchdog, type CliShutdownProcess } from "../src/shutdown.js";
+import "./argument-parsing/terminal-attachment.cases.js";
 
 type CapturedWriteStream = NodeJS.WriteStream & {
   output: () => string;
@@ -256,6 +261,8 @@ function terminalService() {
     calls, env,
     localStarts: () => localStarts,
     connectionId: "terminal-a",
+    maxProtocolVersion: EXTERNAL_API_MAX_PROTOCOL_VERSION as number,
+    helloAcks: [] as Array<ReturnType<typeof externalApiHelloAckMessageSchema.parse>>,
     extensions: false,
     readOnly: false,
     sessions: [session] as ExternalApiSessionSummary[],
@@ -292,11 +299,16 @@ function terminalService() {
       if (body.type === "external-hello") {
         assert.equal(String(url), "http://127.0.0.1:3037/v1/hello");
         calls.push({ method: "hello", params: body });
-        const enabled = service.readOnly ? ["sessions.read", "events.read"] :
-          body.capabilities.filter((name: string) => service.extensions || !["sessions.resume", "commands.read"].includes(name));
-        return Response.json({ type: "external-hello-ack", connectionId: service.connectionId,
-          protocolVersion: 1, serverVersion: "test", capabilities: enabled,
-          enabledCapabilities: enabled, unsupportedCapabilities: [] });
+        const supportedCapabilities = ["sessions.read", "events.read"];
+        if (!service.readOnly) supportedCapabilities.push("input.write", "sessions.write");
+        if (service.extensions) supportedCapabilities.push("sessions.resume", "commands.read");
+        const negotiated = negotiateExternalApiHello(body, {
+          connectionId: service.connectionId, serverVersion: "test", supportedCapabilities,
+          maxProtocolVersion: service.maxProtocolVersion,
+        });
+        if (negotiated.ok) service.helloAcks.push(negotiated.ack);
+        return negotiated.ok ? Response.json(negotiated.ack) :
+          Response.json({ type: "external-error", error: negotiated.error }, { status: 400 });
       }
       assert.equal(String(url), "http://127.0.0.1:3037/v1/rpc");
       assert.equal(headers.get("x-zcode-external-connection-id"), service.connectionId);
@@ -337,6 +349,10 @@ function terminalService() {
 test("terminal entry rejects competing commands and ambiguous destinations before touching either owner", async () => {
   for (const argv of [
     ["--service", "--standalone", "-p", "never"], ["tui", "extra", "--standalone"],
+    ["--standalone", "--service", "--list-sessions"], ["--standalone", "--read-only", "-c"],
+    ["--standalone", "--workspace-identity", "remote", "--remote-session-id", "r"],
+    ["attach", " s-a", "-p", "never"], ["--resume", "s-a ", "-p", "never"],
+    ["--service", "--resume=\ts-a", "-p", "never"],
     ["tui", "-p", "never"], ["tui", "--target", "never"], ["--list-sessions"],
     ["--service", "--list-sessions", "-p", "never"], ["--service", "--list-sessions", "-c"],
     ["--service", "--list-sessions", "--resume", "s-a"], ["--service", "--list-sessions", "tui"],
@@ -385,6 +401,54 @@ test("discovered service failure never enters local setup, including a captured 
       assert.equal(ctx.stdout.output(), "");
       assert.doesNotMatch(ctx.stderr.output(), /fixture-only|private|never/);
     }
+  }
+});
+
+test("terminal negotiates the shared range; v1 can observe and send to an existing task but cannot create", async () => {
+  for (const argv of [["--service", "-p", "first"], ["--resume", "s-a", "-p", "once"], ["tui"],
+    ["--service", "--list-sessions"]]) {
+    const { service, deps } = terminalService();
+    service.maxProtocolVersion = 1;
+    const ctx = createContext(argv);
+    const code = await run(ctx, { ...deps, runTui: async (options) => {
+      assert.equal(options.initialResult?.selection?.items[0]?.id, "s-a");
+      await assert.rejects(options.submitPrompt("never", { abortSignal: new AbortController().signal }), /creation/i);
+      return 0;
+    } });
+    const methods = service.calls.map(({ method }) => method);
+    assert.equal(code, argv.includes("first") ? 1 : 0, ctx.stderr.output());
+    assert.equal(service.calls[0]!.params.minProtocolVersion, EXTERNAL_API_MIN_PROTOCOL_VERSION);
+    assert.equal(service.calls[0]!.params.protocolVersion, EXTERNAL_API_MAX_PROTOCOL_VERSION);
+    const ack = service.helloAcks[0]!;
+    assert.equal(ack.protocolVersion, 1);
+    assert.equal(ack.capabilities.includes("sessions.write"), false);
+    assert.equal(ack.enabledCapabilities.includes("sessions.write"), false);
+    assert.equal(ack.unsupportedCapabilities.includes("sessions.write"), argv.includes("first") || argv.includes("tui"));
+    assert.deepEqual(methods, argv.includes("first") ? ["hello"] : argv.includes("once") ?
+      ["hello", "sessions/read", "input/send"] : ["hello", "sessions/list"]);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("out-of-range ACK, v1 write grants and missing v2 capabilities never dispatch a create", async () => {
+  for (const variant of ["future", "legacy-grant", "missing-input", "missing-create"]) {
+    const { service, deps } = terminalService();
+    const ctx = createContext(["--service", "-p", "never"]);
+    const code = await run(ctx, { ...deps, terminalFetch: async (url, init) => {
+      const response = await deps.terminalFetch!(url, init);
+      const ack = externalApiHelloAckMessageSchema.parse(await response.json());
+      if (variant === "future") ack.protocolVersion = EXTERNAL_API_MAX_PROTOCOL_VERSION + 1;
+      if (variant === "legacy-grant") ack.protocolVersion = 1;
+      if (variant.startsWith("missing-")) {
+        const missing = variant === "missing-input" ? "input.write" : "sessions.write";
+        ack.enabledCapabilities = ack.enabledCapabilities.filter((name: string) => name !== missing);
+      }
+      return Response.json(ack);
+    } });
+    assert.equal(code, 1);
+    assert.equal(ctx.stdout.output(), "");
+    assert.deepEqual(service.calls.map(({ method }) => method), ["hello"]);
+    assert.equal(service.localStarts(), 0);
   }
 });
 
@@ -724,6 +788,51 @@ test("only explicit reconnect can rebind the same service fork after a gap, with
   }
 });
 
+test("a disconnected terminal retries only on explicit reconnect, including after a failed rebind", async () => {
+  const { service, deps } = terminalService();
+  service.extensions = true;
+  service.eventEpoch = "a".repeat(64);
+  const ctx = createContext(["--continue"]);
+  const code = await run(ctx, { ...deps, runTui: async (options) => {
+    const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+    const page = service.events;
+    service.events = async () => { throw new Error("private network failure"); };
+    const disconnected = Promise.withResolvers<void>();
+    const detach = options.subscribeAttachment!((frame) => {
+      if (frame.restoredMessages?.at(-1)?.content.includes("disconnected")) disconnected.resolve();
+    });
+    await withTimeout(disconnected.promise, 5000, "missing disconnect notification");
+    detach();
+    await assert.rejects(submit("not sent"), /disconnected/i);
+    service.connectionId = "terminal-b";
+    service.resumeFailure = true;
+    await assert.rejects(submit("/reconnect"), /handler_failed/);
+    assert.equal(options.getMainSessionId?.(), "s-a");
+    await assert.rejects(submit("still not sent"), /disconnected/i);
+    service.connectionId = "terminal-c";
+    service.resumeFailure = false;
+    service.events = page;
+    service.eventEpoch = "c".repeat(64);
+    service.maxProtocolVersion = 1;
+    service.sessions.unshift({ ...service.sessions[0]!, sessionId: "newest", updatedAt: 9 });
+    const frame = await submit("/reconnect");
+    assert.equal(frame.sessionId, "s-a");
+    assert.equal(frame.resetSessionProjection, true);
+    await submit("explicit new input");
+    return 0;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.deepEqual(service.calls.map(({ method }) => method), [
+    "hello", "sessions/list", "sessions/resume", "events/read", "events/read",
+    "hello", "sessions/resume", "hello", "sessions/resume", "events/read", "input/send",
+  ]);
+  const rebound = service.calls.at(-2)!.params;
+  assert.deepEqual([rebound.sessionId, rebound.afterSeq, rebound.eventEpoch], ["s-a", 0, service.eventEpoch]);
+  assert.equal(service.calls.at(-1)!.params.sessionId, "s-a");
+  assert.equal(service.calls.at(-1)!.params.text, "explicit new input");
+  assert.equal(service.localStarts(), 0);
+});
+
 test("manual reconnect after an unknown outcome is observation only and retains the command ID", async () => {
   const { service, deps } = terminalService();
   service.send = async () => { throw new Error("no receipt"); };
@@ -970,6 +1079,24 @@ test("standalone and service session commands never become prompts on a fresh or
   }
 });
 
+test("explicit standalone keeps TUI local even with a captured central endpoint", async () => {
+  const { service, deps } = terminalService();
+  const ctx = createContext(["tui", "--standalone"]);
+  let opened = false;
+  const code = await run(ctx, { ...deps, ...createPromptDeps(),
+    terminalService: { host: undefined, token: service.env.ZCODE_EXTERNAL_API_TOKEN, port: "3037" },
+    runTui: async (options) => {
+      opened = true;
+      assert.equal(options.subscribeAttachment, undefined);
+      assert.ok(options.loadStartupOptions);
+      return 0;
+    },
+  });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.equal(opened, true);
+  assert.deepEqual(service.calls, []);
+});
+
 test("standalone one-shot prompts do not discover or forward terminal credentials", async () => {
   for (const argv of [["-p", "one"], ["--standalone", "--resume", "s-a", "-p", "two"]]) {
     const { service, deps } = terminalService();
@@ -1016,6 +1143,8 @@ test("service send cannot borrow a snapshot from another connection or an obsole
   });
   const first = await open();
   const second = await open();
+  await assert.rejects(first.read(" s-a ", lifetime.signal, true), /invalid service session ID/i);
+  assert.deepEqual(service.calls.map(({ method }) => method), ["hello", "hello"]);
   const own = await first.read("s-a", lifetime.signal, true);
   const other = await second.read("s-a", lifetime.signal, true);
   await assert.rejects(first.send(other.session, "foreign"), /binding/i);
@@ -5157,23 +5286,15 @@ test("prints help with help flag", async () => {
   assert.equal(ctx.stderr.output(), "");
 });
 
-test("prints version with version flag", async () => {
-  const ctx = createContext(["--version"]);
-  const exitCode = await run(ctx);
-
-  assert.equal(exitCode, 0);
-  assert.match(ctx.stdout.output().trim(), /^\d+\.\d+\.\d+|0\.0\.0$/);
-  assert.equal(ctx.stderr.output(), "");
-});
-
-test("prints version with version command", async () => {
-  const ctx = createContext(["version"]);
-  const exitCode = await run(ctx);
-
-  assert.equal(exitCode, 0);
-  assert.match(ctx.stdout.output().trim(), /^\d+\.\d+\.\d+|0\.0\.0$/);
-  assert.equal(ctx.stderr.output(), "");
-});
+for (const [entry, arg] of [["flag", "--version"], ["command", "version"]] as const) {
+  test(`prints version with version ${entry}`, async () => {
+    const ctx = createContext([arg]);
+    assert.equal(await run(ctx), 0);
+    // 修复原因（2026-12-27）：原正则的两个分支各缺一个锚点，混入日志仍会通过；两个入口都只输出一行版本号。
+    assert.match(ctx.stdout.output(), /^\d+\.\d+\.\d+(?:-[\w-]+(?:\.[\w-]+)*)?(?:\+[\w-]+(?:\.[\w-]+)*)?\n$/);
+    assert.equal(ctx.stderr.output(), "");
+  });
+}
 
 test("rejects removed hello command", async () => {
   const ctx = createContext(["hello"]);
@@ -7405,85 +7526,59 @@ test("injects and closes the managed CDP port for headless prompt", async () => 
   assert.equal(ctx.stdout.output(), "browser smoke\n");
 });
 
-test("continues managed browser cleanup when app close never settles", async () => {
-  const ctx = createContext(["--browser-use=headless", "--prompt", "browser shutdown"]);
-  let appCloseCount = 0;
-  let browserCloseCount = 0;
-  const startedAt = Date.now();
-
-  const exitCode = await run(ctx, {
-    ...createPromptDeps(),
-    createManagedCdpBrowserRuntime: () => ({
-      browserControlPort: {} as never,
-      close: async () => {
-        browserCloseCount += 1;
-      },
-    }),
-    createZCodeApp: () =>
-      ({
-        close: async () => {
-          appCloseCount += 1;
-          await new Promise<void>(() => undefined);
-        },
-        runtime: {} as never,
-        sessionId: "session-browser-close-timeout",
-        submitPrompt: async (prompt: string) => ({
-          events: [],
-          projection: fakeProjection as never,
-          response: prompt,
-          traceId: "trace-browser-close-timeout" as never,
-          turnId: "turn-browser-close-timeout" as never,
-        }),
-        traceId: "trace-browser-close-timeout",
-      }) as never,
-    shutdownCleanupTimeoutMs: 20,
-  });
-
-  assert.equal(exitCode, 0);
-  assert.equal(appCloseCount, 1);
-  assert.equal(browserCloseCount, 1);
-  assert.ok(Date.now() - startedAt < 200);
-});
-
-test("returns from a headless prompt when managed browser close never settles", async () => {
-  const ctx = createContext(["--browser-use=headless", "--prompt", "browser shutdown"]);
-  let appCloseCount = 0;
-  let browserCloseCount = 0;
-  const startedAt = Date.now();
-
-  const exitCode = await run(ctx, {
-    ...createPromptDeps(),
-    createManagedCdpBrowserRuntime: () => ({
-      browserControlPort: {} as never,
-      close: async () => {
-        browserCloseCount += 1;
+for (const [blocked, name] of [
+  ["app", "continues managed browser cleanup when app close never settles"],
+  ["browser", "returns from a headless prompt when managed browser close never settles"],
+] as const) {
+  test(name, async (t) => {
+    const ctx = createContext(["--browser-use=headless", "--prompt", "browser shutdown"]);
+    const deadline = 20;
+    const started = createDeferred<void>();
+    const order: string[] = [];
+    const close = async (target: "app" | "browser") => {
+      order.push(target);
+      if (target === blocked) {
+        started.resolve();
         await new Promise<void>(() => undefined);
-      },
-    }),
-    createZCodeApp: () =>
-      ({
-        close: async () => {
-          appCloseCount += 1;
-        },
-        runtime: {} as never,
-        sessionId: "session-browser-runtime-close-timeout",
-        submitPrompt: async (prompt: string) => ({
-          events: [],
-          projection: fakeProjection as never,
-          response: prompt,
-          traceId: "trace-browser-runtime-close-timeout" as never,
-          turnId: "turn-browser-runtime-close-timeout" as never,
-        }),
-        traceId: "trace-browser-runtime-close-timeout",
-      }) as never,
-    shutdownCleanupTimeoutMs: 20,
-  });
+      }
+    };
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const pending = run(ctx, {
+      ...createPromptDeps(),
+      createManagedCdpBrowserRuntime: () => ({
+        browserControlPort: {} as never,
+        close: () => close("browser"),
+      }),
+      createZCodeApp: () =>
+        ({
+          close: () => close("app"),
+          runtime: {} as never,
+          sessionId: "session-browser-close-timeout",
+          submitPrompt: async (prompt: string) => ({
+            events: [],
+            projection: fakeProjection as never,
+            response: prompt,
+            traceId: "trace-browser-close-timeout" as never,
+            turnId: "turn-browser-close-timeout" as never,
+          }),
+          traceId: "trace-browser-close-timeout",
+        }) as never,
+      shutdownCleanupTimeoutMs: deadline,
+    }).then((code) => {
+      order.push("exit");
+      return code;
+    });
 
-  assert.equal(exitCode, 0);
-  assert.equal(appCloseCount, 1);
-  assert.equal(browserCloseCount, 1);
-  assert.ok(Date.now() - startedAt < 200);
-});
+    // 修复原因（2026-12-27）：进程总耗时混入启动和调度；以实际卡住的 close 为起点核对独立清理期限。
+    await Promise.race([started.promise, pending]);
+    t.mock.timers.tick(deadline - 1);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(order, blocked === "app" ? ["app"] : ["app", "browser"]);
+    t.mock.timers.tick(1);
+    assert.equal(await pending, 0);
+    assert.deepEqual(order, ["app", "browser", "exit"]);
+  });
+}
 
 test("forces the existing exit code when the CLI watchdog deadline is reached", async () => {
   const exitDeferred = createDeferred<number>();

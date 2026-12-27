@@ -114,7 +114,9 @@ import {
 } from "@zcode/shared";
 
 export { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV } from "@zcode/provider-node";
-import type { IChannel } from "@zcode/rpc";
+import type { Event, IChannel } from "@zcode/rpc";
+import { HostMessageTypes } from "@zcode/shared";
+import type { ProjectTaskRef } from "#src/project/index.js";
 import {
   readTopicResourceFromRelay,
   validateTopicResourceFromRelay,
@@ -299,10 +301,9 @@ export {
 } from "./plugin-ui-bridge/index.js";
 // Storage：service 与 adapters 工厂；desktop host 负责组装（Worker runner 在 desktop 包内）
 export { createStorageService } from "./storage/app/storageService.js";
-export {
-  createLocalRuntimeComposition,
-  type LocalRuntimeComposition,
-  type LocalRuntimeCompositionState,
+export type {
+  LocalRuntimeComposition,
+  LocalRuntimeCompositionState,
 } from "./localRuntimeComposition.js";
 // 组装方与工厂在同一入口取类型，避免 desktop main 为服务接口再引 browser 入口。
 export type { IStorageService } from "./storage/contract.js";
@@ -371,8 +372,22 @@ export {
 
 import { SourceServerWorkspaceIdentityMapper } from "./source-server-workspace/sourceServerWorkspaceIdentityChannelServer.js";
 import { ServiceCollection } from "./collection.js";
-import { LocalServiceAssemblyError } from "./localRuntimeComposition.js";
-import { getSourceConnectionAgent } from "./zcode-agent/sourceSessionWrites.js";
+import {
+  createLocalRuntimeComposition as createComposition,
+  LocalServiceAssemblyError,
+  type LocalRuntimeComposition,
+  type LocalRuntimeCompositionOptions,
+} from "./localRuntimeComposition.js";
+import {
+  assertLocalWorkerSpawn,
+  bindLocalExecutionProcess,
+  prepareLocalCentralService,
+  releaseLocalExecutionProcess,
+  runLocalCentralOperation,
+} from "./localRuntimeComposition/centralService.js";
+import { assertWindowManagementSurface, connectLocalCentralService } from "./localRuntimeComposition/windowSurface.js";
+export { discoverLocalCentralService, type LocalCentralService } from "./localRuntimeComposition/centralService.js";
+import { getSourceConnectionAgent, sendSourceWorktreeCommand } from "./zcode-agent/sourceSessionWrites.js";
 import { IFileService } from "./file/file.js";
 import { IMediaPreviewService } from "./media-preview/mediaPreview.js";
 import { IGitService } from "./git/git.js";
@@ -429,7 +444,7 @@ import { GitCommitMessageGenerator } from "./git/gitCommitMessageGenerator.js";
 import { createGitCheckpointService } from "./git/gitCheckpointService.js";
 import { getWorkspaceCheckpointDirectory } from "./git/repo/gitCheckpointStore.js";
 import { createSystemService } from "./system/systemService.js";
-import { createTerminalService } from "./terminal/terminalService.js";
+import { createTerminalService, resolveTerminalCwd } from "./terminal/terminalService.js";
 import {
   createSettingService,
   createSettingServiceWithMigrations,
@@ -441,6 +456,7 @@ import { createBroadcastService } from "./broadcast/broadcastService.js";
 import {
   createZCodeAgentService,
   getInProcessPluginUserOptionsReader,
+  probeAgentHostIdle,
 } from "./zcode-agent/zcodeAgentService.js";
 import type { PluginUserOptionsReader } from "./zcode-agent/pluginHostQueriesClient.js";
 import type { ZCodeAgentCommandResolver } from "./zcode-agent/zcodeAgentProcessManager.js";
@@ -456,6 +472,11 @@ import {
   type BotProjectConnection,
 } from "#src/bot-project-runtime/index.js";
 export type { BotProjectConnection } from "#src/bot-project-runtime/contract.js";
+export type DesktopBotRemoteRuntime = import("#src/bot-project-runtime/contract.js").BotRemoteRuntimeService & {
+  resolveWorkspace?: (target: { workspacePath: string; workspaceIdentity: string }) => Promise<{
+    workspacePath: string; workspaceIdentity: string;
+  } | null>;
+};
 import type { SessionMessageSendRequested } from "#src/session/sessionMailbox.js";
 import { createFileWatcherService } from "./fileWatcher/fileWatcherService.js";
 import { createProviderConfigRuntime } from "./model-provider/providerConfigRuntime.js";
@@ -597,6 +618,10 @@ const providerProvisioningSources = new WeakMap<ServiceCollection, ProviderProvi
 // RPC 发布时 Host 还会给 Task 套统计代理。清理必须绑定真实构造的对象，不能从发布的频道反查 owner。
 interface HostExecution {
   taskIndexRepo: TaskIndexRepo;
+  /** 仅无窗执行根延迟开放后台输入；不以是否存在窗口、路由或会话推断角色。 */
+  activateRoot?: () => void;
+  connectSurface?: () => Promise<() => void>;
+  openingRootDatabase?: ReturnType<TaskIndexRepo["getOrganizationDatabase"]>;
   // 构造成功就登记，不能等所有服务装配完成才登记一个打包的 disposer。
   stopInputs: (() => void | Promise<void>)[];
   releaseProviders: (() => void)[];
@@ -610,6 +635,40 @@ interface HostExecution {
 }
 const hostExecutions = new WeakMap<ServiceCollection, HostExecution>();
 const serviceClosings = new WeakMap<ServiceCollection, Promise<void>>();
+
+/** 根等持库和后台提交，窗口等原内部连接的回包；独立 Server 仍使用自己的启动条件。 */
+export function createLocalRuntimeComposition<TServices extends ServiceCollection>(
+  options: LocalRuntimeCompositionOptions<TServices>,
+): LocalRuntimeComposition<TServices> {
+  const runtime: LocalRuntimeComposition<TServices> = createComposition<TServices>(options, (services) => {
+    const execution = hostExecutions.get(services);
+    if (!execution) return;
+    if (execution.connectSurface) return execution.connectSurface();
+    const activate = execution.activateRoot;
+    if (!activate) return;
+
+    return prepareLocalCentralService(services, runtime, {
+      // 修复原因（2026-12-27）：启动迁移使用短连接，不能证明实际持库的 Task 可读。
+      // 复用 Task 的索引和集合排空屏障；空库也是成功，不启动 Worker 或等待外部模型目录。
+      async readTaskIndex() {
+        execution.openingRootDatabase = execution.taskIndexRepo.getOrganizationDatabase();
+        try {
+          await execution.openingRootDatabase;
+        } finally {
+          execution.openingRootDatabase = undefined;
+        }
+        if (services.lifecycle !== "open") throw new Error("fault.host.draining");
+        await execution.taskIndexRepo.hasAnyTask({ includeDeleted: true });
+      },
+      isCurrent: () => hostExecutions.get(services) === execution && execution.activateRoot === activate &&
+        !!execution.syncer && !!execution.appControl && services.get(IZCodeAgentService) === execution.agent &&
+        services.get(IZCodeTaskService) === execution.tasks,
+      activate,
+      probeIdle: probeAgentHostIdle,
+    });
+  });
+  return runtime;
+}
 
 /** Local Host 进程内的 Provisioning Source；不会把凭据通过通用 RPC 暴露给 Renderer。 */
 export function getProviderProvisioningSource(
@@ -1082,6 +1141,44 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 type ExecutionAuthority =
   | {
       serviceAuthorityMode: "desktop-local";
+      executionOnly: true;
+      windowResources?: never;
+      windowAgentSurface?: never;
+      executionRootPorts: {
+        protect: (raw: IZCodeAgentService) => IZCodeAgentService;
+        appControl: AppControlService;
+        remoteBots: DesktopBotRemoteRuntime;
+        onArchived: (task: ProjectTaskRef) => void;
+        activeWindowTasks: () => Promise<ProjectTaskRef[]>;
+        exposeArchiveScan: (scan: () => Promise<void>) => void;
+        hasTerminalsUnder: (path: string) => Promise<boolean>;
+        exposeTerminalCheck: (blocked: (cwd: string) => boolean) => void;
+      };
+      decorateLocalAgentService?: never;
+      onAutomationManualRunRequested?: never;
+      onAppControlServiceCreated?: never;
+    }
+  | {
+      serviceAuthorityMode: "desktop-local";
+      executionOnly?: false;
+      executionRootPorts?: never;
+      windowResources?: {
+        worktrees: IManagedWorktreeService;
+        inventory: IManagedWorktreeInventoryService;
+        bots: IBotsService;
+        bindRemoteBots(runtime: DesktopBotRemoteRuntime): void;
+        onArchived: Event<ProjectTaskRef>;
+        exposeActiveTasks(read: () => ProjectTaskRef[]): void;
+        onBroadcast: IBroadcastService["onMessage"];
+        scanArchive(): Promise<void>;
+        createTerminal<T>(cwd: string, create: () => Promise<T>): Promise<T>;
+        terminalApproved(cwd: string): boolean;
+      };
+      /** 生产窗口只接管惰性私有管理面；不把管理实例交给 Task、syncer 或后台。 */
+      windowAgentSurface?: (
+        open: () => ReturnType<typeof createZCodeAgentService>,
+        current: () => ReturnType<typeof createZCodeAgentService> | undefined,
+      ) => IZCodeAgentService;
       decorateLocalAgentService: (agent: IZCodeAgentService) => IZCodeAgentService;
       onAutomationManualRunRequested: (params: {
         automation: ZCodeAutomation;
@@ -1092,6 +1189,10 @@ type ExecutionAuthority =
     }
   | {
       serviceAuthorityMode: Exclude<ServiceAuthorityMode, "desktop-local">;
+      executionOnly?: never;
+      executionRootPorts?: never;
+      windowResources?: never;
+      windowAgentSurface?: never;
       decorateLocalAgentService?: never;
       onAutomationManualRunRequested?: never;
       onAppControlServiceCreated?: never;
@@ -1234,20 +1335,61 @@ export function createLocalServices(options: LocalServicesOptions): ServiceColle
   }
 }
 
+function assertExecutionBindings(options: LocalServicesOptions): void {
+  // 修复原因（2026-12-27）：JS 调用不受判别联合保护。错误角色或缺失的端口会触发本机
+  // AppControl/Bot 默认工厂，不能到首个任务或首个窗口接入后才发现执行权已经旁路。
+  const { executionOnly, executionRootPorts: root, windowResources: surface, windowAgentSurface } = options;
+  if (options.serviceAuthorityMode !== "desktop-local") {
+    if (executionOnly !== undefined || root || surface || windowAgentSurface) {
+      throw new Error("Only desktop-local can bind a local execution root or window surface");
+    }
+    return;
+  }
+  if (executionOnly === true) {
+    if (surface || windowAgentSurface || options.parentPort || options.decorateLocalAgentService ||
+        options.onAppControlServiceCreated || options.onAutomationManualRunRequested || options.registerPluginSandbox ||
+        options.remoteProjectConnection || options.resolveBotProjectConnection || options.resolveBotRemoteWorkspace ||
+        options.resolveProjectHostService || options.resolveAppControlDiscoverySource || options.appControlNavigation) {
+      throw new Error("Execution root must not own a window surface");
+    }
+    if (!root || !root.appControl?.control || [
+      root.protect, root.appControl.bind, root.appControl.bindClient,
+      root.remoteBots?.isConnected, root.remoteBots?.ensureConnected, root.remoteBots?.getZCodeTaskService,
+      root.remoteBots?.getModelSelectionService, root.remoteBots?.syncAppRuntimePreferences,
+      root.onArchived, root.activeWindowTasks, root.exposeArchiveScan, root.hasTerminalsUnder, root.exposeTerminalCheck,
+    ].some((port) => typeof port !== "function")) {
+      throw new Error("Execution root requires resident, AppControl, Bot, archive and terminal bindings");
+    }
+    return;
+  }
+  if (root !== undefined || (executionOnly !== undefined && executionOnly !== false)) {
+    throw new Error("Invalid desktop execution role");
+  }
+  // 修复原因（2026-12-27）：两个注入点都缺失时旧分支会直接 buildAgent，在窗口复制
+  // Worker、Bot 和归档器。即使启动时断链，也只能拒绝本次窗口装配。
+  if (!surface?.worktrees || !surface.inventory || !surface.bots || [
+    windowAgentSurface, surface.bindRemoteBots, surface.exposeActiveTasks, surface.onArchived,
+    surface.onBroadcast, surface.scanArchive, surface.createTerminal, surface.terminalApproved,
+  ].some((port) => typeof port !== "function")) {
+    throw new Error("Window execution requires an isolated management and resource surface");
+  }
+  if (typeof options.decorateLocalAgentService !== "function" ||
+      typeof options.onAutomationManualRunRequested !== "function" ||
+      typeof options.onAppControlServiceCreated !== "function") {
+    throw new Error("Desktop execution requires owner, automation and AppControl bindings");
+  }
+}
+
 function assembleLocalServices(services: ServiceCollection, options: LocalServicesOptions): void {
   if (!isServiceAuthorityMode(options.serviceAuthorityMode)) {
     throw new Error("Execution Host requires an explicit service authority mode");
   }
-  const desktop = options.serviceAuthorityMode === "desktop-local" ? options : undefined;
-  // JS 入口也要在创建 Worker、设置监听和存储句柄之前拒绝不完整的桌面装配。
-  if (
-    desktop &&
-    (typeof desktop.decorateLocalAgentService !== "function" ||
-      typeof desktop.onAutomationManualRunRequested !== "function" ||
-      typeof desktop.onAppControlServiceCreated !== "function")
-  ) {
-    throw new Error("Desktop execution requires owner, automation and AppControl bindings");
-  }
+  assertExecutionBindings(options);
+  const desktop = options.serviceAuthorityMode === "desktop-local" && !options.executionOnly ? options : undefined;
+  const root = options.executionRootPorts;
+  const surface = desktop?.windowResources;
+  const localRole = root ? "central" : surface ? "surface" : undefined;
+  if (localRole) bindLocalExecutionProcess(services, localRole);
   const isDesktopAttachedRemote = options.serviceAuthorityMode === "desktop-attached-remote";
   // host / remote server 以前直接沿用当前进程环境启动后续服务。
   // GUI 启动的 desktop、SSH/WSL/Docker 拉起的 remote server 往往拿不到用户 login shell 里的 PATH，
@@ -1286,7 +1428,6 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       }
     },
   });
-  const broadcastService = createBroadcastService(options?.parentPort ?? null);
   const gitCheckpointService = createGitCheckpointService();
   const hostApiNetworkTransport =
     options?.hostApiNetworkTransport ??
@@ -1362,6 +1503,21 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
   const taskIndexRepo = new TaskIndexRepo({ hostId: options?.projectStorageHostId });
   const execution: HostExecution = { taskIndexRepo, stopInputs: [], releaseProviders: [] };
   hostExecutions.set(services, execution);
+  // 广播工厂不返回退订句柄。只撤销本次装配挂到父端口的监听，不能摘掉同进程的其它桥。
+  const parentPort = desktop?.parentPort;
+  let receiveRootBroadcast: ((event: { data: unknown }) => void) | undefined;
+  const broadcastService = createBroadcastService(parentPort ? {
+    postMessage: (message) => parentPort.postMessage(message),
+    on(event, listener) {
+      execution.stopInputs.push(() => {
+        if ("removeListener" in parentPort && typeof parentPort.removeListener === "function") {
+          parentPort.removeListener(event, listener);
+        }
+      });
+      parentPort.on(event, listener);
+      if (surface) receiveRootBroadcast = listener;
+    },
+  } : null);
   const onboardingEvidenceLogger = createServiceLogger("onboardingRecordService");
   const onboardingRecordService = createOnboardingRecordService({
     loadUserId: async () => null,
@@ -1433,7 +1589,7 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       }
     }),
   );
-  // 连通性和模型发现都在调用时取该执行端唯一注册的 Agent，不能另存未装饰的 Worker 引用。
+  // 测试与发现和 Task 一样在调用时取当前连接；直接读注册表在 Source 会绕过连接门面。
   // 能力事实来自 models.dev。这里与 CLI 侧共用同一个抓取器：7MB 目录只抓一次，
   // TTL 缓存，失败保留旧值。Registry 与设置页预览读的是同一份目录，
   // 避免「设置里说支持图片、实际请求被本地校验拒绝」。
@@ -1445,10 +1601,10 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
     disposeModelSelectionConfiguredDefaultSource: () =>
       modelSelectionConfiguredDefaultSource.dispose(),
     testConnectivity: createProviderSettingsConnectivityTester({
-      testModelConnectivity: (input) => services.get(IZCodeAgentService).testModelConnectivity(input),
+      testModelConnectivity: (input) => zcodeAgentService.testModelConnectivity(input),
     }),
     discoverRemoteModels: createProviderSettingsRemoteModelDiscovery({
-      listRemoteModels: (input) => services.get(IZCodeAgentService).listRemoteModels(input),
+      listRemoteModels: (input) => zcodeAgentService.listRemoteModels(input),
     }),
   });
   // Runtime 已接管配置与模型仓库；构造失败才由上面的临时释放链逆序回收。
@@ -1538,7 +1694,8 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
     : async () => (await settingService.get()).dynamicWorkflowMode;
   const setWorkspaceProjection =
     options?.setWorkspaceProjection ?? localSettings?.setWorkspaceProjection;
-  setWorkspaceProjection?.(async (settings) => {
+  // 注入的设置服务可能比组合活得更久；迟到的读取不能在 Task 关库后重新打开旧索引。
+  setWorkspaceProjection?.((settings) => services.runWhileOpen(async () => {
     const db = await taskIndexRepo.getOrganizationDatabase();
     const repository = await taskIndexRepo.getProjectRepository();
     db.exec("BEGIN");
@@ -1558,7 +1715,7 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       if (db.isTransaction) db.exec("ROLLBACK");
       throw error;
     }
-  });
+  }));
   const publishProjectChange = async () => {
     // SQLite 已提交；旧字段只能在设置 owner 的锁内从最新目录派生。
     if (setWorkspaceProjection) await settingService.update({});
@@ -1570,6 +1727,8 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
     database: () => taskIndexRepo.getOrganizationDatabase(),
     afterChange: publishProjectChange,
   });
+  // prepareSession 也在无窗根内读取目录；不能让闭包依赖窗口分支才初始化的变量。
+  const fileService = createFileService({ workspaceFileSearchFilter: options?.workspaceFileSearchFilter });
   const projectService = createProjectService({
     directories: {
       home: async () => (await systemService.info()).homedir,
@@ -1640,50 +1799,80 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       workspaceIdentity: await resolveWorkspaceIdentity?.(directories.workspacePath),
     };
   };
-  // 受管 worktree 的删除租约：worktree 服务取得，Agent 服务与终端服务据此拒绝新操作（§8.3）。
-  // 租约只在本 Host 内生效，前提是一台机器只有一个本地 Host：应用持有单实例锁，主窗口只经
-  // primaryWindowCoordinator 创建并复用已有窗口，renderer 刷新复用原 Host。以后支持多个主窗口时，
-  // 删除需要改由 main 跨 Host 协调（docs/git/worktree.md §8.3）。
-  const worktreeRemovalGate = createWorktreeRemovalGate();
-  const rawAgentService = createZCodeAgentService({
+  // 修复原因（2026-12-27）：租约、创建记录、会话/冷恢复准入只能在执行端有一份。
+  // 窗口的管理实例即使被误调用也不能绕过闸门，终端则在登记在途后向同一闸门申请。
+  const removalGate = surface ? undefined : createWorktreeRemovalGate();
+  const gate = () => {
+    if (!removalGate) throw new Error("Session execution unavailable on window surface");
+    return removalGate;
+  };
+  if (root) {
+    // 装配期间只登记动作。持库检查成功才交出门禁和启动后台，旧回调不能在关停后放行终端。
+    execution.activateRoot = () => {
+      root.exposeTerminalCheck((cwd) => {
+        if (services.lifecycle !== "open") throw new Error("fault.host.draining");
+        return gate().isRemoving(cwd);
+      });
+      if (services.lifecycle !== "open") throw new Error("fault.host.draining");
+      registerBots();
+      startAutoArchive();
+    };
+  }
+  const buildAgent = () => createZCodeAgentService({
     credentialCipherProvider,
-    runSessionOperation: (target, operation) =>
-      worktreeRemovalGate.runSessionOperation(
-        target.sessionId,
-        async () => {
-          // cwd 只经 tasks-index 同一行得到（§2.1）；本地与远程任务都可能运行在受管 worktree 中（§3.13）。
-          // 没有任务行时返回 null（未知），由闸门在删除检查期间拒绝，不回退为 workspace 目录。
-          return (await taskIndexRepo.getProjectRepository()).readTaskCwd({
-            workspacePath: target.workspacePath,
-            ...(target.workspaceIdentity?.trim()
-              ? { workspaceIdentity: target.workspaceIdentity.trim() }
-              : {}),
-            taskId: target.sessionId,
-          });
-        },
-        operation,
-      ),
+    serviceIdleRevision: () => services.idleRevision,
+    waitForSpawnAdmission: localRole ? (target) => assertLocalWorkerSpawn(services, localRole, target) : undefined,
+    runSessionOperation: (target, operation) => {
+      const resolveCwd = async () => {
+        // cwd 只经 tasks-index 同一行得到（§2.1）；本地与远程任务都可能运行在受管 worktree 中（§3.13）。
+        // 没有任务行时返回 null（未知），由闸门在删除检查期间拒绝，不回退为 workspace 目录。
+        return (await taskIndexRepo.getProjectRepository()).readTaskCwd({
+          workspacePath: target.workspacePath,
+          ...(target.workspaceIdentity?.trim() ? { workspaceIdentity: target.workspaceIdentity.trim() } : {}),
+          taskId: target.sessionId,
+        });
+      };
+      if (!root) return gate().runSessionOperation(target.sessionId, resolveCwd, operation);
+      return runLocalCentralOperation(services, target, (assertCurrent) =>
+        gate().runSessionOperation(target.sessionId, resolveCwd, () => {
+          assertCurrent();
+          return operation();
+        }));
+    },
     resolveAppControlService: () => execution.appControl,
     appControlSourceServerId: sourceServerId,
     useSharedTaskRuntime: async (target) => {
+      // 修复原因（2026-12-27）：只有 chat manager 参与无身份工作区的项目分配，返回 false
+      // 仍会创建专用 Worker。窗口必须拒绝；跳过本判定的显式身份由 spawn admission 拦截。
+      if (surface) throw new Error("Window surface cannot allocate a workspace Worker");
       if (sourceServerId !== "local") return false;
       return !(await taskIndexRepo.getProjectRepository()).hasProjectWorkspace(target);
     },
     prepareProjectExecution,
-    prepareForkCreation: async (target) => {
-      (await taskIndexRepo.getProjectRepository()).reserveCreatedTask({
+    prepareForkCreation: async (target, assertCurrent) => {
+      if (surface) throw new Error("Window surface cannot reserve a session");
+      const repository = await taskIndexRepo.getProjectRepository();
+      // 等待仓库期间同 ID 的父子可能已重开，旧回执不能给新会话重写归属。
+      assertCurrent();
+      repository.reserveCreatedTask({
         task: { ...target, taskId: target.sessionId },
         parentTaskId: target.parentSessionId,
       });
     },
     prepareSessionCreation: async (target) => {
-      const prepared = (await taskIndexRepo.getProjectRepository()).reserveCreatedTask({
-        task: { ...target, taskId: target.sessionId },
-        projectId: target.projectId,
-        creationCommand: target.creationCommand,
-        additionalDirectories: target.additionalDirectories,
-      });
-      return { sessionId: prepared.taskId, additionalDirectories: prepared.additionalDirectories };
+      if (surface) throw new Error("Window surface cannot reserve a session");
+      const reserve = async (assertCurrent?: () => void) => {
+        const repository = await taskIndexRepo.getProjectRepository();
+        assertCurrent?.();
+        const prepared = repository.reserveCreatedTask({
+          task: { ...target, taskId: target.sessionId },
+          projectId: target.projectId,
+          creationCommand: target.creationCommand,
+          additionalDirectories: target.additionalDirectories,
+        });
+        return { sessionId: prepared.taskId, additionalDirectories: prepared.additionalDirectories };
+      };
+      return root ? runLocalCentralOperation(services, target, reserve) : reserve();
     },
     resolveSessionDirectories: async (target) =>
       (await projectService.resolveSessionDirectories({ ...target, taskId: target.sessionId }))
@@ -1867,7 +2056,16 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
           },
         }),
   });
+  let privateAgent: ReturnType<typeof buildAgent> | undefined;
+  const openPrivateAgent = () => {
+    if (services.lifecycle !== "open") throw new Error("Window management is closing");
+    return privateAgent ??= buildAgent();
+  };
+  const rawAgentService = desktop?.windowAgentSurface
+    ? desktop.windowAgentSurface(openPrivateAgent, () => privateAgent)
+    : buildAgent();
   execution.agent = rawAgentService;
+  if (surface) assertWindowManagementSurface(rawAgentService);
   // 只覆盖 RPC 频道会漏掉 Task、Session、worktree、Bot 和扩展已捕获的原始引用。
   // 只装饰一次；同一 Host 的事件订阅、后台任务和端口转调都复用这个入口。
   const registeredAgent = desktop
@@ -1877,13 +2075,32 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
     throw new Error("Desktop owner binding must return a protected Agent service");
   }
   services.register(IZCodeAgentService, registeredAgent);
+  if (surface) {
+    const startupDirectory = options.zcodeAgentSpawnFallbackCwd;
+    execution.connectSurface = () => connectLocalCentralService(services, registeredAgent, startupDirectory);
+  }
   // Source 的连接 scope 以注册的原对象判定 authority。Task、syncer、Session 和 AppControl
   // 在连接建立前就会捕获 Agent，必须到实际调用时才取当前连接；不能污染桌面 owner 或后台任务。
-  const zcodeAgentService: IZCodeAgentService = desktop ? registeredAgent : new Proxy(registeredAgent, {
+  // 原 Agent 只供私有执行连接建立独立 scope；后台和受管首写不能直达原对象。
+  const businessAgent = root ? root.protect(registeredAgent) : registeredAgent;
+  // 修复原因（2026-12-27）：原始 Agent 仅给私有连接建立作用域。若保护器原样返回，
+  // Task、Bot 与受管首写都会绕开 resident 准入；必须在它们捕获引用之前中止装配。
+  if (root && (!businessAgent || businessAgent === rawAgentService ||
+      typeof businessAgent.sendConversationCommandV4 !== "function" || typeof businessAgent.disposeAll !== "function")) {
+    throw new Error("Execution root requires a protected business Agent");
+  }
+  const zcodeAgentService: IZCodeAgentService = new Proxy(businessAgent, {
     get(authority, key) {
       const original = Reflect.get(authority, key, authority);
       if (typeof original !== "function") return original;
-      if (key === "disposeAll" || key === "disposeAllAndWait") return original.bind(authority);
+      if (key === "disposeAll" || key === "disposeAllAndWait") {
+        return () => {
+          // Task 先退订再关 Agent。只有真正进入释放调用才移交，不能因读过方法就丢掉清理责任。
+          execution.agent = undefined;
+          return Reflect.apply(original, authority, []);
+        };
+      }
+      if (desktop) return original.bind(authority);
       // 不能用 async 包装，否则事件订阅的同步 IDisposable 会变成 Promise。
       return (...args: unknown[]) => {
         const current = getSourceConnectionAgent(authority) ?? authority;
@@ -1894,6 +2111,8 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
   // Helper health probe 短暂超时不应在 Computer Use turn 中途回收 Agent。resolver 会把 restart
   // 推迟到下一个 request/turn 边界；若 broker 确实已失效，当前 turn 会自然失败并由下一次请求恢复。
   hasActiveTurnRef = () => zcodeAgentService.hasActiveCuaOperationTurn();
+  // 修复原因（2026-12-27）：这里提前返回会切断 Worker AppControl、唯一 Bot 和归档扫描。
+  // 无窗根继续装配本机执行依赖，但绝不向窗口发布整个集合。
   // desktop-continuous UI 直接订阅 zcodeSessionService，绕开 ZCode task adapter 的
   // mapServiceEvent 路径，导致 task_complete 永远不会写回 sqlite，侧边栏 spinner 不停。
   // 在 services 层装配一个共享的 taskIndexRepo + syncer，session 任意入口都会唤醒
@@ -1908,6 +2127,7 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       : undefined,
   });
   execution.syncer = zcodeTaskIndexSyncer;
+  surface?.exposeActiveTasks(() => zcodeTaskIndexSyncer.activeTaskRefs());
   // 自动归档只由这里的定时扫描触发（启动首轮 + 每小时 + 设置变更补扫）；readTree 与任务点击
   // 都不再执行 archiveInactive。判据仍排除 syncer 观察到的非终态会话，不为扫描启动 CLI。
   const taskAutoArchiveScheduler = createTaskAutoArchiveScheduler({
@@ -1917,7 +2137,8 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       const days = Math.max(1, Math.floor(settings.taskAutoArchiveOlderThanDays ?? 30));
       return {
         cutoff: Date.now() - days * 86_400_000,
-        activeTasks: zcodeTaskIndexSyncer.activeTaskRefs(),
+        // 只在扫描时读取现有 syncer 的活跃引用。任一原窗未完成取证，本轮不写库。
+        activeTasks: [...(root ? await root.activeWindowTasks() : []), ...zcodeTaskIndexSyncer.activeTaskRefs()],
       };
     },
     repository: () => taskIndexRepo.getProjectRepository(),
@@ -1926,6 +2147,7 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       // Controller 依赖任务事实流关闭已归档任务的 tab，缺事件会让出声的 Browser guest 留在后台。
       for (const task of archived) {
         zcodeTaskIndexSyncer.emitWorkspaceTaskListChanged(task, undefined, "task_archived");
+        root?.onArchived(task);
       }
       await publishProjectChange();
     },
@@ -1962,21 +2184,33 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
     commitMessageGenerator: gitCommitMessageGenerator,
   });
   // 终端实例需要同时注册给 renderer 与供 worktree 删除前的占用检查使用，必须是同一个实例。
-  const terminalService = createTerminalService({
+  const terminalService = root ? undefined : createTerminalService({
     settingService,
-    isCwdBlocked: (cwd) => worktreeRemovalGate.isRemoving(cwd),
+    isCwdBlocked: (cwd) => surface ? !surface.terminalApproved(cwd) : gate().isRemoving(cwd),
   });
-  services.register(ITerminalService, terminalService);
-  const managedWorktrees = createManagedWorktreeServices({
+  if (terminalService) {
+    if (surface) {
+      const create = terminalService.create.bind(terminalService);
+      terminalService.create = (params) => {
+        const cwd = resolveTerminalCwd(params.cwd);
+        return surface.createTerminal(cwd, () => create({ ...params, cwd }));
+      };
+    }
+    services.register(ITerminalService, terminalService);
+  }
+  const managedWorktrees = surface ?? createManagedWorktreeServices({
     repository: () => taskIndexRepo.getProjectRepository(),
     git: createGitWorktreeRepo({
       commandProvider: createGitCommandProvider(),
       dataBaseDir: getDataBaseDir,
     }),
-    removalGate: worktreeRemovalGate,
+    removalGate: gate(),
     runtime: {
-      hasTerminalsUnder: async (path) =>
-        (await terminalService.listTerminalIdsUnderPath({ path })).length > 0,
+      hasTerminalsUnder: async (path) => {
+        if (root) return root.hasTerminalsUnder(path);
+        if (!terminalService) throw new Error("Terminal inventory unavailable");
+        return (await terminalService.listTerminalIdsUnderPath({ path })).length > 0;
+      },
       releaseSessionsUnder: async (directory) => {
         if (!zcodeAgentService.releaseSessionsUnderDirectory)
           throw new Error("worktree.release-unsupported");
@@ -2002,8 +2236,10 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
       supportsWorktreeCwd: async (target) =>
         (await zcodeAgentService.supportsWorktreeCwd?.(target)) ?? false,
       // HOST_WORKTREE_COMMAND 只有本服务能设置，渲染进程经 RPC 无法携带（§5.1）。
-      sendCommand: (command) =>
-        zcodeAgentService.sendConversationCommandV4({ ...command, [HOST_WORKTREE_COMMAND]: true }),
+      // 检出可能晚于启动 RPC 返回。只在该受管入口消费原连接的一次性首写，关闭前计入排空。
+      sendCommand: (command) => services.runWhileOpen(() =>
+        sendSourceWorktreeCommand(businessAgent, { ...command, [HOST_WORKTREE_COMMAND]: true }),
+      ),
       queryCommandResult: async (target) => {
         if (!zcodeAgentService.queryCommandResult) throw new Error("worktree.query-unsupported");
         return await zcodeAgentService.queryCommandResult(target);
@@ -2023,7 +2259,7 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
   });
   execution.tasks = zcodeTaskService;
   services.register(IZCodeTaskService, zcodeTaskService);
-  const appControlService = createAppControlService({
+  const appControlService = root?.appControl ?? createAppControlService({
     sourceServerId,
     projects: projectService,
     discovery: createAppControlDiscoveryDirectory({
@@ -2084,9 +2320,10 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
         warn: (message) => botLog.warn(message),
       })
     : undefined;
-  const fileService = createFileService({
-    workspaceFileSearchFilter: options?.workspaceFileSearchFilter,
-  });
+  const remoteBots = root?.remoteBots ?? (botRemoteWorkspaceService
+    ? { ...botRemoteWorkspaceService, resolveWorkspace: options.resolveBotRemoteWorkspace }
+    : undefined);
+  if (surface && remoteBots) surface.bindRemoteBots(remoteBots);
   const mediaPreviewService = createMediaPreviewService({
     fileService,
     authorizeLocalMediaPreviewPath: options?.authorizeLocalMediaPreviewPath,
@@ -2204,10 +2441,11 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
     .register(ITaskGroupService, taskGroupService)
     .register(IRemoteProjectService, remoteProjectService)
     .register(ICuaPermissionService, cuaPermissionService)
-    .register(ICuaPipSessionService, cuaPipSessionService)
-    .register(
+    .register(ICuaPipSessionService, cuaPipSessionService);
+  function registerBots(): void {
+    services.register(
       IBotsService,
-      createBotsService({
+      surface ? surface.bots : createBotsService({
         repo: botsRepo,
         projectService,
         remoteProjectService,
@@ -2217,12 +2455,13 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
         broadcastService,
         settingService,
         modelSelectionService: providerRuntime.modelSelection,
-        remoteWorkspaceService: botRemoteWorkspaceService
-          ? { ...botRemoteWorkspaceService, resolveWorkspace: options?.resolveBotRemoteWorkspace }
-          : undefined,
+        remoteWorkspaceService: remoteBots,
         runStartupBackgroundTasks: !isDesktopAttachedRemote,
       }),
-    )
+    );
+  }
+  if (!root) registerBots();
+  services
     .register(ISourceServerWorkspaceService, sourceServerWorkspaceService)
     .register(IUsageStatsService, createUsageStatsService({ zcodeAgentService }))
     .register(ISkillsService, skillsService)
@@ -2318,20 +2557,51 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
   syncContextRetrievalProviders(true);
 
   // 进程内私有读取器以工厂返回的原对象作 WeakMap 键，不能用权限代理查找。
-  const pluginUserOptionsReader = getInProcessPluginUserOptionsReader(rawAgentService);
+  const pluginUserOptionsReader: PluginUserOptionsReader | undefined = desktop?.windowAgentSurface
+    ? {
+        async readPluginUserOptions(params) {
+          const reader = getInProcessPluginUserOptionsReader(openPrivateAgent());
+          if (!reader) throw new Error("Plugin user options reader unavailable");
+          return reader.readPluginUserOptions(params);
+        },
+      }
+    : getInProcessPluginUserOptionsReader(rawAgentService);
   if (pluginUserOptionsReader) pluginUserOptionsReaders.set(services, pluginUserOptionsReader);
 
   // desktop-attached-remote 的组织态在远端 Host 库里，由远端自己的扫描器归档；本机不扫。
-  if (!isDesktopAttachedRemote) {
+  if (surface) {
+    // 修复原因（2026-12-27）：迁移扫描器时不能丢掉窗口的归档事实、设置变更补扫和 Bot 通知。
+    // 只投到本窗 emitter；再次调用 send 会让 Main 重复扇出。
+    const broadcast = surface.onBroadcast((message) =>
+      receiveRootBroadcast?.({ data: { type: HostMessageTypes.Broadcast, message } }));
+    execution.stopInputs.push(() => broadcast.dispose());
+    const archived = surface.onArchived((task) =>
+      zcodeTaskIndexSyncer.emitWorkspaceTaskListChanged(task, undefined, "task_archived"));
+    execution.stopInputs.push(() => archived.dispose());
+    execution.stopInputs.push(settingService.onDidUpdate(({ keys }) => {
+      if (shouldRescanTaskAutoArchive(keys)) {
+        void surface.scanArchive().catch((error) => createServiceLogger("task-auto-archive").warn(
+          undefined, "自动归档补扫请求失败", { error: String(error) },
+        ));
+      }
+    }));
+  }
+  function startAutoArchive(): void {
     execution.stopInputs.push(() => taskAutoArchiveScheduler.dispose());
     const stopSettingsRescan = settingService.onDidUpdate((event) => {
       if (shouldRescanTaskAutoArchive(event.keys)) {
-        void taskAutoArchiveScheduler.scan().catch(() => {});
+        void taskAutoArchiveScheduler.scan().catch((error: unknown) => {
+          createServiceLogger("task-auto-archive").warn(undefined, "自动归档补扫失败", error);
+        });
       }
     });
     execution.stopInputs.push(stopSettingsRescan);
+    // 先登记清理再交出回调；宿主同步关闭时，不得再启动定时器或接受迟到的补扫。
+    root?.exposeArchiveScan(() => services.runWhileOpen(async () => { await taskAutoArchiveScheduler.scan(); }));
+    if (services.lifecycle !== "open") throw new Error("fault.host.draining");
     taskAutoArchiveScheduler.start();
   }
+  if (!root && !isDesktopAttachedRemote && !surface) startAutoArchive();
   services
     .register(IProviderSettingsService, providerRuntime.providerSettings)
     .register(IModelSelectionService, providerRuntime.modelSelection);
@@ -2350,10 +2620,8 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
   if (desktop) {
     // 扩展网关和 Worker 反向请求共享同一控制面。已认领的 run 跨过关停也不能改投后继 Host。
     desktop.onAppControlServiceCreated({ service: appControlService, sourceServerId });
-    execution.dispatchManualRun = async (params) => {
-      if (!execution.dispatchManualRun) throw new Error("fault.host.draining");
-      await desktop.onAutomationManualRunRequested(params);
-    };
+    execution.dispatchManualRun = (params) =>
+      services.runWhileOpen(() => desktop.onAutomationManualRunRequested(params));
   }
   const log = createServiceLogger("provider-runtime");
   execution.providerStartup = providerRuntime.start().then(
@@ -2403,23 +2671,23 @@ function beginServiceClosing(services: ServiceCollection, wait: boolean): Promis
   const existing = serviceClosings.get(services);
   if (existing) return existing;
   // 退订会同步回调，先登记本集合的关闭屏障，再撤销后台入口和关闭 Worker。
-  services.beginClosing();
   const closing = Promise.withResolvers<void>();
   serviceClosings.set(services, closing.promise);
-  void closeServices(services, wait).then(
-    () => {
-      services.markClosed();
-      closing.resolve();
-    },
-    (error: unknown) => {
-      services.markClosed();
-      closing.reject(error);
-    },
-  );
+  const forget = hostExecutions.get(services)?.releaseServerStart;
+  void closeServices(services, wait).finally(() => {
+    services.markClosed();
+    forget?.();
+  }).then(() => {
+    // 修复原因（2026-12-27）：集合封闭不代表旧 Worker 已释放。回收失败要保留
+    // 本进程占位，不能让另一个组合在残留资源上重新装配。
+    releaseLocalExecutionProcess(services);
+    closing.resolve();
+  }, closing.reject);
   return closing.promise;
 }
 
 async function closeServices(services: ServiceCollection, wait: boolean): Promise<void> {
+  const pending = [services.beginClosing()];
   const execution = hostExecutions.get(services);
   if (execution) {
     execution.appControl = undefined;
@@ -2429,7 +2697,6 @@ async function closeServices(services: ServiceCollection, wait: boolean): Promis
   pluginUserOptionsReaders.delete(services);
   providerProvisioningSources.delete(services);
   const errors: unknown[] = [];
-  const pending: Promise<void>[] = [];
   // 一项失败不能使其它 Worker、数据库和网络资源失去回收机会，最终仍向 Host 报告失败。
   function close(action: () => void | Promise<void>, onFailure?: () => void): void {
     const failed = (error: unknown) => {
@@ -2452,11 +2719,16 @@ async function closeServices(services: ServiceCollection, wait: boolean): Promis
     if (hasDisposeAllAndWait(service)) return service.disposeAllAndWait();
   }, onFailure);
   closeService(services.getOptional(IBotsService));
+  // Bot 取消上传会异步回调 Task；频道调用也可能刚进服务尚未登记资源。先封入口并等它们收尾。
+  if (wait) await Promise.all(pending.splice(0));
   let taskFailed = false;
   if (execution?.tasks) {
     // Task adapter 已按 syncer → Bot scope → Agent → TaskIndexRepo 的顺序释放。
     // 不能再从 RPC 集合先关一次 Agent，否则会抢在订阅释放前杀掉 Worker。
     closeService(execution.tasks, () => { taskFailed = true; });
+    if (wait) await Promise.all(pending.splice(0));
+    // syncer 或 Bot scope 退订抛错会中断 Task 的释放链；已经交到 Agent 的失败则不可重试。
+    if (taskFailed && execution.agent) closeService(execution.agent);
   } else {
     // 装配失败尚未移交给 Task，或调用方只注册了独立服务。
     close(() => execution?.syncer?.disposeAll());
@@ -2471,6 +2743,14 @@ async function closeServices(services: ServiceCollection, wait: boolean): Promis
   closeService(services.getOptional(ISubagentsService));
   // 其它服务失败不表示 Task 未归还共享句柄，不能据此重复关库。
   if (execution && (!execution.tasks || taskFailed)) close(() => execution.taskIndexRepo.close());
+  const opening = execution?.openingRootDatabase;
+  if (!wait && execution && opening) {
+    // 修复原因（2026-12-27）：exit 不能等 mkdir，Task 同步关库时句柄可能尚未创建。
+    // 只接回原请求晚开的句柄；开库错误由 start 报告，不能为清理再调用一次开库入口。
+    close(() => opening.then((database) => {
+      if (database.isOpen) execution.taskIndexRepo.close({ throwOnError: true });
+    }, () => undefined));
+  }
   close(() => managedCuaHelperHosts.get(services)?.stop());
   managedCuaHelperHosts.delete(services);
   close(() => execution?.providerStartup);
@@ -2558,7 +2838,19 @@ export function createServerHostServices(options: ServerHostServicesOptions): Pr
 
   // 在凭据、设备标识和迁移的第一个 await 前占位，重入也只能拿到同一个 Promise。
   const flight = Promise.withResolvers<ServerHostServices>();
-  const start: ServerHostStart = { options: { ...options }, credentialsPath, promise: flight.promise };
+  const start: ServerHostStart = {
+    // 仅保留 Server 合同内的字段，不能把调用方对象附带的可变窗口能力一起缓存。
+    options: {
+      sourceServerId: options.sourceServerId,
+      zcodeBuiltinProviderConfigFilePath: options.zcodeBuiltinProviderConfigFilePath,
+      providerProvisioningTargetEnabled: options.providerProvisioningTargetEnabled,
+      credentialCipherProvider: options.credentialCipherProvider,
+      topicResourceRelayChannel: options.topicResourceRelayChannel,
+      worktreeActivityReporter: options.worktreeActivityReporter,
+    },
+    credentialsPath,
+    promise: flight.promise,
+  };
   serverStarts.set(key, start);
   const forget = () => {
     if (serverStarts.get(key) === start) serverStarts.delete(key);
@@ -2643,6 +2935,7 @@ async function assembleServerHostServices(
     }
     throw error.cause;
   }
+}
 
 export { localRuntimeNetworkCapture } from "./zcode-agent/localRuntimeNetworkCapture.js";
 

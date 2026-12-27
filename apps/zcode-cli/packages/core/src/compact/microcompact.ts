@@ -138,12 +138,11 @@ export function maybeLocalMicrocompactMessages<T extends LocalMicrocompactMessag
   // DeferredToolCall 的不同目标在 provider 上都叫同一个名字；只在触发后按来源校验，
   // 不改投影顺序，也不把包装里的目标参数误当成工具结果正文。
   const candidateGroups = collectCompactableToolResultGroups(
-    input.resolvePairMessage
-      ? messages.map((message, index) => input.resolvePairMessage?.(index) ?? message)
-      : messages,
+    messages,
     config,
     input.resolveToolResultName,
     input.resolveAssistantGroupKey,
+    input.resolvePairMessage,
   );
   if (candidateGroups.length === 0) {
     return {
@@ -241,6 +240,7 @@ function collectCompactableToolResultGroups<T extends LocalMicrocompactMessage>(
   config: LocalMicrocompactPolicyConfig,
   resolveToolResultName?: (message: T, index: number) => string | undefined,
   resolveAssistantGroupKey?: (index: number) => string | undefined,
+  resolvePairMessage?: (index: number) => T | undefined,
 ): ToolResultCandidate[][] {
   const compactableTools = new Set(
     config.compactableToolNames ?? DEFAULT_MICROCOMPACT_COMPACTABLE_TOOLS,
@@ -249,24 +249,28 @@ function collectCompactableToolResultGroups<T extends LocalMicrocompactMessage>(
   const groups: ToolResultCandidate[][] = [];
   const batchByAssistant = new Map<number, ToolResultCandidate[]>();
   let batch: ToolResultCandidate[] | undefined;
-  const state = scanToolPairs(messages, {
+  // 来源与投影按位置对齐。原声明只读一次，避免为长历史额外分配全量来源数组。
+  const source = resolvePairMessage
+    ? { length: messages.length, at: (index: number) => resolvePairMessage(index) ?? messages[index] }
+    : messages;
+  const state = scanToolPairs<T>(source, {
+    requireCallNames: true,
     assistantGroupKey: resolveAssistantGroupKey,
-    assistant: (index, startsRound) => {
+    assistant: (index, startsRound, message) => {
       if (startsRound) batch = undefined;
-      if (!messages[index]!.toolCalls?.length) return;
+      if (!message.toolCalls?.length) return;
       if (!batch) {
         batch = [];
         groups.push(batch);
       }
       batchByAssistant.set(index, batch);
     },
-    pair: (assistantIndex, index, callIndex) => {
-      const message = messages[index]!;
+    pair: (assistantIndex, index, callIndex, assistant, message) => {
       // scanToolPairs 只回调已闭合的回执，包括带 ID 的旧 user。缺名时只回看配对的那条声明。
       if (!message.toolCallId) return;
       const toolName = resolveToolResultName
         ? resolveToolResultName(message, index)
-        : message.toolName ?? messages[assistantIndex]!.toolCalls![callIndex]!.name;
+        : message.toolName ?? assistant.toolCalls![callIndex]!.name;
       if (!toolName || (!compactableTools.has(toolName) && !isMcpToolName(toolName))) return;
       if (message.isError && !config.clearErrorResults) return;
       // 工具引用、媒体、带 provider 元数据的结构化块不能退化成文本占位。

@@ -1,7 +1,7 @@
 # CLI 工具并发与流式准入规格
 
-状态：C15 修订（2026-12-27）。本规格适用于 `apps/zcode-cli/packages/core` 的普通工具执行和
-模型流中提前执行的只读工具；跨进程协议、shared 类型和 Agent 生命周期不在本项范围。
+> 状态：C15 资源准入与 R6 流式收集、相邻只读组派发已有实现（2026-12-27）。下文场景是验收要求，不是测试通过记录。组开始投影与实际拿票的差异见文末。
+> 适用 `apps/zcode-cli/packages/core`。跨进程协议、shared 类型、Agent 生命周期及模型请求限流不在本项范围。上位：[平台并行执行合同](./desktop-agent-evolution.md)；等待语义：[await_members](./subagent-await-members.md)。
 
 ## C15：进程内工作区与模型在飞预算
 
@@ -25,7 +25,7 @@
   单批显式收窄只约束自己的派发，不预占其它批次预算。任何等待者都不持有部分资源。
 - Agent/Task 只占本 executor 的调用槽；`session`、`userInteraction` 控制工具与等待其它执行
   的 `TaskOutput`、`await_members`、`WaitSessions` 使用本地工具槽，不占被等待方所需的共享
-  预算、批次额度或读槽。显式写入、network 契约仍优先。父任务可等待任意数量的成员，成员
+  预算、批次额度或读槽。显式写入、network 契约仍优先。准入器不限制成员总数（单次等待仍有工具入参上限），成员
   真正使用资源时才排队；等待工具本身仍有本地容量，且不越过串行组和依赖边界。
 - 显式窄批次仍按资源分别提交有限 worker。工作区写锁被占时，同组可用的读工具不必等写；
   已满的批次暂不参与资源竞争，不能挡住其他批次或流式单项。额度归还后恢复原排位，
@@ -36,7 +36,9 @@
 - 预算归还、窄队首撤销须重新考虑所有受影响的资源，两层同资源 FIFO，资源轮转，跳过暂时
   无法发票的队首；不同模型、工作区及控制操作不等热资源排空。只保存活动或等待中的工作区，
   不缓存 registry、handler 或 session 状态。取消返回不是 handler 已退出的证据。
-- 验收：不同 executor 的流式与批次跨 read/network 竞争；模型覆盖、远程隔离、路径回退、
+- 验收：30 个 Agent/Task 和三个等待调用先全部进入，独立子 executor 的读、网络操作并发峰值仍为
+  配置宽度 1；宽度收窄的批次即使被写锁挡住也可派发读工具，排队中的其他资源可被流式调用复用。
+  不同 executor 的流式与批次跨 read/network 竞争；模型覆盖、远程隔离、路径回退、
   跨模型写互斥、溢出队列取消与轮转、在飞取消晚退出、换槽和宽度 1 父子互等回归，见
   `apps/zcode-cli/packages/core/tests/tool-concurrency.test.ts`。
 
@@ -68,8 +70,10 @@
 | workspace/git/system 副作用 | `scope:<scope>` | 1 | 是 |
 | network | `scope:network` | `maxConcurrency` | 是 |
 | 只读或 `none` | `scope:read` | `maxConcurrency` | 是 |
+| 控制与等待（见 C15） | `tool:<toolName>`，executor 本地 | `maxConcurrency`，独占声明为 1 | 是 |
 | 未声明/其它工具 | `tool:<toolName>` | 安全工具为 `maxConcurrency`，破坏性或明确不可并发为 1 | 是 |
 
+[`concurrency-policy.ts`](../../apps/zcode-cli/packages/core/src/tool/concurrency-policy.ts) 定义逻辑 key 与组计数；[实际准入](../../apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts)再按工作区、模型或 executor 隔离。组计数为“是”不等于消耗模型预算。
 资源 key 是 CLI 内部策略，不进入 shared 协议；工具契约元数据（`readOnly`、`destructive`、
 `concurrentSafe`、`sideEffectScope`）优先于工具名推断。`permission.sideEffectScope` 优先于
 metadata；有明确副作用范围的工具不能因同名或 `readOnly` 标记借用只读槽。Agent/Task 的
@@ -89,11 +93,46 @@ model stream / end-of-stream tool calls
   -> 所有在飞调用结算 -> 按输入顺序返回 / 传播原异常
 ```
 
-`ToolConcurrencyCoordinator` 是唯一在飞状态所有者；Scheduler 只产生静态计划，不保存执行中计数。
+资源在飞计数只归 `ToolConcurrencyCoordinator`；流式调用配对归 `streaming-tool-coordinator`，不拥有资源票。Scheduler 只产生静态计划，不保存执行中计数。
 `ToolScheduleItem` 的 `resourceKey`、`resourceCapacity`、`countsTowardParallelGroupLimit` 为
 可选诊断字段，调度器产出时填充，旧计划可省略；实际准入读当前注册表，不信任外部计划扩容。
 普通工具与 `streaming-tool-coordinator` 都走 `runtime.executeTools`，因此流式提前执行和普通
-批次共享同一 lease 表、取消边界和背压高水位。
+批次在同一资源域共享 lease 表和背压规则。
+
+## 流式提前执行的提交边界（R6）
+
+流式工具不另建一套 executor 或 scheduler；符合提前执行条件的已闭合调用仍经 `Runtime.scheduleTools`、现有
+`parallelGroups` 和 `runtime.executeTools`，再由工作区 coordinator 发放 lease。这样同一工作区的冲突资源
+仍按容量竞争同一资源；独立 executor 不代表独立工作区预算。同一段流中的其他合格调用可并发申请剩余容量。
+
+```text
+model tool_call 到达（按 provider block/declaration 顺序）
+  -> acceptedToolCalls 去重；只为允许提前执行的 callId 建一个 handle
+  -> Runtime.scheduleTools([call]) / executeTools -> 现有 parallelGroups + 共享 lease
+  -> handle.execution 暂存已交付结果与返回事件（可乱序完成）
+  -> collectResults 按完整 blockIndex 排序后的调用序取回；索引不完整时沿用输入序
+     ├─ 正常 drain：只返回已有真实结果；未提前执行的工具交原调度链
+     └─ 取消 / 恢复 / 模型切换结算：按已接纳声明补齐缺失配对，不重复执行
+```
+
+- `toolCallId` 是流式 handle、结果和恢复配对的唯一键；重复 provider call 不得创建第二个执行或第二个
+  tool result。执行完成顺序不代表提交顺序，`drain`、fallback 和 recovery 必须按模型调用顺序收集，事件
+  指 `executeTools` 返回的事件，按同序并入 turn event 列表，不回排已经发布的准入和调度事件。
+- Stop 先 abort admission/execution，再按既有有界回收规则取回已交付的真实结果。`onBatchResults`
+  已交给协调器的结果即使还在写批次事件，也不得重跑或被 synthetic 覆盖；对其余未交付的调用以
+  `unknown_execution_state` 或 `not_executed` 闭合。无重试记录的模型失败仍按原规则记 abandoned。
+  取消返回不等于不可取消 handler 已退出，lease 仍由 executor finally 归还。
+- 缺少注册项、未声明并发安全、破坏性或成功即停轮的工具一旦到达，后续工具不得通过流式单项计划越过该栅栏。由原 scheduler
+  安排后续执行；显式允许并发且没有上述限制的不同资源仍可在模型流内提前执行。
+- 仍按 `parallelGroups` 的组序开始和交付。[批次执行器](../../apps/zcode-cli/packages/core/src/tool/executor/batch-runner.ts)仅允许相邻的无依赖、显式安全只读、跨组资源不相交的组（scope 为 `none` 或 `network`）
+  可重叠使用共享预算；旧计划缺少声明、动态换代、实际注册信息不符、交互、审批、终态、写入或
+  同资源均保留原组间屏障。组内仍由同一 `executeToolBatch` 发放有限 worker 和可取消 lease，
+  组号、完成事件与返回顺序不按完成快慢重排。已取消的后续组不得产生 started。
+- [流式协调器](../../apps/zcode-cli/packages/core/src/runtime/methods/streaming-tool-coordinator.ts) 的单项条件更窄：模型流开启且未关闭提前执行，工具显式只读、scope 为 `none`、无需审批或交互，并通过前述栅栏。网络只读组可重叠不等于网络工具可提前执行。provider 已执行的调用不再本地执行。本项不修改模型 schema、权限决定或总工具契约。
+
+验收覆盖：相同只读资源的冲突调用不超过 coordinator 容量；不同资源/独立 schedule 可同时在飞；第二个
+调用先完成时，下一次模型请求和 turn event 列表仍按第一个、第二个的调用顺序且各自只出现一个配对；
+取消后已完成调用不出现矛盾的 abandoned，排队调用生成 cancelled 结果且不调用 handler。
 
 ## 取消与背压边界
 
@@ -149,12 +188,12 @@ execute / executeSchedule 的每个 parallelGroup / executeBatch
   混合容量的 FIFO 和高水位补位，以及共享 shutdown 时的取消清理。沿用 CLI 工具变更链路，
   不改模型 schema、协议、权限决定和 UI。
 
-## 范围外与文件缺口
+## 现有边界与未闭合项
 
-本项仅改 CLI 工具执行层，不改 runtime 或 shared。`batch_start` 是组边界，不是 lease；已取消的组不发开始通知。当前
+本项仅改 CLI 工具调度执行层和流式协调器，不改 shared。`batch_start` 是组边界，不是 lease；已取消的组不发开始通知。当前
 `runtime/methods/tools.ts` 在消费组边界时就回调 `onBatchStart`，因此排队中才取消的调用仍
 可能被 runtime 提前投影 running。要让该投影与真实开始严格一致，需由 runtime 把回调传到
 准入之后；不能跨生成器 `yield` 持有 lease（回调抛错时消费方不会继续拉取或关闭生成器）。
 `streaming-tool-coordinator.accept` 同步登记所有 handle，executor 仅约束进入本层的执行和
 等待区，无法单方面限制上游 handle 数。流式参数预览仍遵守
-`docs/performance/streaming-tool-input-backpressure.md`。不跨进程协调，不改变 provider 的模型请求限流。
+[流式工具输入背压](../performance/streaming-tool-input-backpressure.md)。不跨进程协调，不改变 provider 的模型请求限流。

@@ -1,5 +1,10 @@
 # 对话埋点新旧版本差分与回归测试计划
 
+> ⛔ **历史记录，非当前独立版执行入口。** 修复原因（2026-12-27）：`d7b01e79` 删除了桌面包的字段审计命令，
+> `5e226d56` 移除了上游埋点脚本，`8bb47222` 删除了双轮用例、字段合同、差分辅助与相关测试。
+> 本文保留原版合同与当时的运行证据；残留的 case/upstream fixture 不代表存在可运行的差分或归并入口，
+> 也不计入当前回归覆盖。当前验证分工见[验证门禁规格](../ci/verify-gate.md)。
+
 本文定义 `z-code-2` 与 V4 conversation 主链路的运行时埋点差分方法，以及差分确认后必须保留的
 自动化回归合同。目标不是只做一次人工抓包，而是把旧版兼容口径转成可重复执行的 golden、integration
 和 Electron E2E，防止后续再次因 conversation 重构删除埋点或业务触发入口。
@@ -236,17 +241,8 @@ payload。这里的“已验证”不等于 formal E2E 晋升：新差分 spec �
 
 合同文件是唯一字段清单；归并器是唯一写入入口，测试报告只保存本轮结果，不作为第二份清单。
 
-也可使用已保存的本轮 capture 独立执行维护：
-
-```bash
-pnpm --filter @zcode/desktop e2e:telemetry:fields --capture <capture.json> --artifact-dir <report-directory>
-# 只查看依据和建议，不更新合同
-pnpm --filter @zcode/desktop e2e:telemetry:fields --capture <capture.json> --artifact-dir <report-directory> --no-sync
-```
-
-独立命令的输入使用本例 `ZCODE_TELEMETRY_PARITY_CAPTURE_PATH` 生成的
-`{ "eventReport": [...] }`。调用者只应提供已经通过消息关系断言的本轮 capture；
-命令检查字段合同，不替代真实 E2E。读取未知事件或非法 detail 会报错，不能据此归并。
+原独立审计工具曾读取本例 `ZCODE_TELEMETRY_PARITY_CAPTURE_PATH` 生成的
+`{ "eventReport": [...] }`，只检查字段合同，不能替代真实 E2E；当前独立版无对应命令。
 
 本例只验证普通 generation step；离线回放可用现有
 `ZCODE_DYNAMIC_WORKFLOW_MODE=disabled` 固定关闭动态工作流灰度。2026-10-27 的默认回放

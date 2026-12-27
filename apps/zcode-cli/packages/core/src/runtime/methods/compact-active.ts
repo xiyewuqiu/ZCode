@@ -20,6 +20,7 @@ import {
   CompactTimelineStatus,
   MAX_COMPACT_PROMPT_TOO_LONG_RETRIES,
   SessionEventType,
+  countContextPrefixMessages,
   createChildTraceContext,
   isCoreError,
   createMessageId,
@@ -40,7 +41,6 @@ import {
   buildPostCompactRuntimeEntries,
   compactFailureReasonFromError,
   estimateRuntimeEntryTokens,
-  getRuntimeEntriesToSummarize,
   hasEnoughRuntimeEntriesToCompact,
   selectCompactEntries,
   selectCompactEntriesAfterPromptTooLong,
@@ -77,7 +77,9 @@ import {
   systemReminderAttachmentEntry,
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
+import { reportedTokenCount } from "../../agent/message-history-usage.js";
 import { selectPersistedCompactTail } from "../helpers/compact-preservation.js";
+import { isSafeRuntimeCompactHistory, preservesCompactTail } from "../helpers/compact-selection.js";
 import {
   createCompactContextExceededFinishError,
   createCompactPromptTooLongError,
@@ -153,14 +155,15 @@ export async function compactActiveConversation(
   }
   return compactTelemetry.run(async () => {
     try {
-      const result = await compactActiveConversationImpl.call(
+      const { providerOutputTokens, ...result } = await compactActiveConversationImpl.call(
         this,
         customInstructions,
         turnTraceContext,
         events,
         options,
       );
-      compactTelemetry.setOutputTokens(result.tokenCount);
+      // 修复原因（2026-12-27）：回合总量包含摘要输入，跳过时还是占位零；span 只收实测输出。
+      if (providerOutputTokens !== undefined) compactTelemetry.setOutputTokens(providerOutputTokens);
       compactTelemetry.finishCompleted();
       return result;
     } catch (error) {
@@ -203,6 +206,7 @@ async function compactActiveConversationImpl(
   entries: readonly RuntimeMessageEntry[];
   outcome: Extract<CompactAttemptOutcome, "compacted" | "skipped">;
   tokenCount: number;
+  providerOutputTokens?: number;
 }> {
   throwIfTurnAborted(options.abortSignal);
   const trigger = options.trigger ?? CompactTrigger.Manual;
@@ -220,18 +224,19 @@ async function compactActiveConversationImpl(
     ...(options.activeEntries ?? this.messageHistory.borrowReadOnlyRuntimeEntries()),
   ];
   const useMidConversationSystem = shouldUseMidConversationSystem(this.config, compactModel);
-  let currentSelection = selectInitialCompactEntriesForActiveConversation({
-    activeEntries,
-    initialPromptTooLongCause: options.initialPromptTooLongCause,
-    trigger,
-    useMidConversationSystem,
-  });
-  let preservedEntries = currentSelection.preservedEntries;
-  let entriesForSummary = currentSelection.entriesForSummary;
-  let entriesToSummarize = getRuntimeEntriesToSummarize(entriesForSummary);
-  const preCompactTokenCount = estimateRuntimeEntryTokens(activeEntries, {
-    useMidConversationSystem,
-  });
+  // 只持有当前一份候选。旧 selection 会在手动截断后继续引用整段原始克隆，直到提交才释放。
+  let { groupsPreserved, preservedEntries, entriesForSummary } =
+    selectInitialCompactEntriesForActiveConversation({
+      activeEntries,
+      initialPromptTooLongCause: options.initialPromptTooLongCause,
+      trigger,
+      useMidConversationSystem,
+    });
+  // 选组因坏回执或声明放弃时，不能再为 skipped 时间线渲染同一份坏历史。正常历史不足仍按原口径计量。
+  const invalidHistory = entriesForSummary.length === 0 && !isSafeRuntimeCompactHistory(activeEntries, false);
+  const preCompactTokenCount = invalidHistory
+    ? (options.compactContextTelemetry?.inputTokens ?? 0)
+    : estimateRuntimeEntryTokens(activeEntries, { useMidConversationSystem });
   const maxAttempts = trigger === CompactTrigger.Auto ? AUTO_COMPACT_MAX_ATTEMPTS : 1;
   let attempt = 1;
   const compactTimeline: CompactTimelineContext = {
@@ -265,7 +270,8 @@ async function compactActiveConversationImpl(
       displayText: "Context is up to date; no compression needed",
       entries: activeEntries,
       outcome: "skipped",
-      tokenCount: preCompactTokenCount,
+      // 修复原因（2026-12-27）：没有发出摘要请求，窗口估算只能留在时间线，不能记为回合消耗。
+      tokenCount: 0,
     };
   }
 
@@ -305,10 +311,10 @@ async function compactActiveConversationImpl(
       const compactPrompt = buildCompactPrompt(customInstructions);
       let result: RuntimeModelTextResult;
       const reselectEntriesAfterPromptTooLong = (cause: unknown): boolean => {
-        if (canUseCompactSummaryTruncationFallback(trigger)) return false;
+        if (!preservesCompactTail(trigger)) return false;
         if (compactPromptTooLongAttempts >= MAX_COMPACT_PROMPT_TOO_LONG_RETRIES) return false;
         const reselected = selectCompactEntriesAfterPromptTooLong({
-          currentGroupsPreserved: currentSelection.groupsPreserved,
+          currentGroupsPreserved: groupsPreserved,
           entries: activeEntries,
           promptTooLongCause: cause,
           trigger,
@@ -326,14 +332,11 @@ async function compactActiveConversationImpl(
           movedToPreserved: entriesForSummary.length - reselected.entriesForSummary.length,
           remainingMessages: reselected.entriesForSummary.length,
         });
-        currentSelection = reselected;
-        preservedEntries = reselected.preservedEntries;
-        entriesForSummary = reselected.entriesForSummary;
-        entriesToSummarize = getRuntimeEntriesToSummarize(entriesForSummary);
+        ({ groupsPreserved, preservedEntries, entriesForSummary } = reselected);
         return true;
       };
       const truncateEntriesAfterPromptTooLong = (cause: unknown): boolean => {
-        if (!canUseCompactSummaryTruncationFallback(trigger)) return false;
+        if (preservesCompactTail(trigger)) return false;
 
         const truncated = truncateCompactSummaryRequestEntriesAfterPromptTooLong({
           attempt: compactPromptTooLongAttempts,
@@ -347,7 +350,6 @@ async function compactActiveConversationImpl(
 
         compactPromptTooLongAttempts += 1;
         entriesForSummary = truncated;
-        entriesToSummarize = getRuntimeEntriesToSummarize(entriesForSummary);
         return true;
       };
 
@@ -639,17 +641,27 @@ async function compactActiveConversationImpl(
       // compaction 附件顺序：文件恢复 → 任务状态 → plan 文件 → plan 提醒 → ToolSearch 公告
       // → agent listing → skill 列表 → 环境 → 模型 → 输出风格 → 回复语言 → compact SessionStart 上下文。
       // 修复原因：agent listing 排在文件恢复之前，顺序错误。
+      // 只省掉本次新增的同源同文条目。计划 A → B → A 必须补回最后的 A；重跑的 SessionStart
+      // 与治理重述相同则保留尾部的新结果，不能按来源吞掉不同的旧约束。计量、落库和 live 共用此列表。
+      const keptPlan = preservedEntries.findLast(
+        (entry) => entry.kind === "attachment" && entry.metadata.source === "plan_file_reference",
+      );
+      const repeatPlan = planFileReferenceEntry?.kind === "attachment" &&
+        keptPlan?.kind === "attachment" && keptPlan.content === planFileReferenceEntry.content;
+      const restated = restateContextAfterCompact(this, activeEntries, preservedEntries).filter(
+        (entry) => entry.metadata.source !== "hook_context" || entry.content !== compactSessionStart.entry?.content,
+      );
       const postCompactReminderEntries = [
         ...fileRestore.entries,
         ...taskStatusEntries,
-        ...(planFileReferenceEntry ? [planFileReferenceEntry] : []),
+        ...(planFileReferenceEntry && !repeatPlan ? [planFileReferenceEntry] : []),
         ...(planModeReminderBody
           ? [systemReminderAttachmentEntry("runtime_mode", planModeReminderBody)]
           : []),
         ...(toolAnnouncement ? [toolAnnouncement] : []),
         ...(agentListingEntry ? [agentListingEntry] : []),
         ...(skillsListingEntry ? [skillsListingEntry] : []),
-        ...restateContextAfterCompact(this, activeEntries, preservedEntries),
+        ...restated,
         ...(compactSessionStart.entry ? [compactSessionStart.entry] : []),
       ];
 
@@ -677,7 +689,7 @@ async function compactActiveConversationImpl(
         ? await selectPersistedCompactTail({
             sessionStore: this.sessionStore,
             sessionId: this.sessionId,
-            groupsPreserved: currentSelection.groupsPreserved,
+            groupsPreserved,
             summaryMessageId,
           })
         : { keptMessageCount: countCompactPreservedRuntimeMessages(preservedEntries) };
@@ -712,11 +724,11 @@ async function compactActiveConversationImpl(
         phase,
         postCompactTokenCount: providerPostCompactTokenCount,
         preCompactTokenCount,
-        summarizedMessageCount: entriesToSummarize.length,
+        summarizedMessageCount: entriesForSummary.length - countContextPrefixMessages(entriesForSummary),
         summaryMessageId,
         traceContext: turnTraceContext,
         trigger,
-        ...(currentSelection.groupsPreserved > 0
+        ...(groupsPreserved > 0
           ? {
               keptMessageCount: preservation.keptMessageCount,
             }
@@ -812,7 +824,8 @@ async function compactActiveConversationImpl(
         displayText: "Compacted",
         entries,
         outcome: "compacted",
-        tokenCount: providerPostCompactTokenCount,
+        tokenCount: providerPostCompactTokenCount ?? 0,
+        providerOutputTokens: reportedTokenCount(result.usage?.outputTokens),
       };
     } catch (error) {
       if (
@@ -867,32 +880,23 @@ function isAutoCompactRetryableError(error: unknown): boolean {
   return isCoreError(error) ? error.retryable : true;
 }
 
-function canUseCompactSummaryTruncationFallback(trigger: CompactTrigger): boolean {
-  return trigger !== CompactTrigger.Auto && trigger !== CompactTrigger.Reactive;
-}
-
 function selectInitialCompactEntriesForActiveConversation(input: {
   activeEntries: readonly RuntimeMessageEntry[];
   initialPromptTooLongCause?: unknown;
   trigger: CompactTrigger;
   useMidConversationSystem?: boolean;
 }) {
-  const baseSelection = selectCompactEntries({
-    entries: input.activeEntries,
-    trigger: input.trigger,
-  });
-  if (input.initialPromptTooLongCause === undefined) {
-    return baseSelection;
-  }
-
-  return (
-    selectCompactEntriesForInitialPromptTooLong({
-      entries: input.activeEntries,
+  const selection = { entries: input.activeEntries, trigger: input.trigger };
+  if (input.initialPromptTooLongCause !== undefined) {
+    // 已知超窗时优先按缺口选组，不能同时持有两套完整的长历史副本。
+    const reduced = selectCompactEntriesForInitialPromptTooLong({
+      ...selection,
       promptTooLongCause: input.initialPromptTooLongCause,
-      trigger: input.trigger,
       useMidConversationSystem: input.useMidConversationSystem,
-    }) ?? baseSelection
-  );
+    });
+    if (reduced) return reduced;
+  }
+  return selectCompactEntries(selection);
 }
 
 function capCompactSummaryMaxOutputTokens(runtime: AgentRuntimeInternal, model: Model): number {

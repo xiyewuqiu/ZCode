@@ -9,7 +9,8 @@ import { listSlashCommandSuggestions } from "./command-center.js";
 import { registerCliShutdownHandlers } from "./shutdown.js";
 import { loadBootstrapModule } from "./bootstrap-loader.js";
 import { createCliPromptEnhancerService } from "./prompt-enhancer-service.js";
-import { listCustomCommandsForTui, loadInitialTuiSessionMetadata } from "./tui-command-data.js";
+import { listWorkspaceCommands } from "./commands/index.js";
+import { loadInitialTuiSessionMetadata } from "./tui-command-data.js";
 import { createTuiSubmitPrompt } from "./tui-prompt-handler.js";
 import { loadTuiRuntime } from "./tui-runtime-loader.js";
 import { resolveTuiStartupLocale } from "./tui-startup-locale.js";
@@ -111,7 +112,7 @@ export const runTuiCommand = async (
           const initialResult = await promptHandler.restoreInitialSession?.();
           const [metadata, customCommands, workspaceGitBranch] = await Promise.all([
             loadInitialTuiSessionMetadata(promptHandler),
-            listCustomCommandsForTui(deps).catch(() => undefined),
+            listWorkspaceCommands(deps).catch(() => undefined),
             (deps.resolveWorkspaceGitBranch ?? resolveWorkspaceGitBranch)({
               workspaceDirectory,
             }).catch(() => undefined),

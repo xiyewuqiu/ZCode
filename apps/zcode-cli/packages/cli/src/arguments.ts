@@ -142,14 +142,43 @@ export const parseGlobalArgs = (argv: string[]) => {
   return parsed;
 };
 
+export type ParsedGlobalArgs = ReturnType<typeof parseGlobalArgs>;
+
+/** 进程准备、Provider 和命令分派只认全局解析后的位置参数，不能把选项值当作子命令。 */
+export function parseCliInvocation(argv: readonly string[]) {
+  const { args, toolDisallowlist } = extractDisallowedToolsArgs(argv);
+  const parsed = parseGlobalArgs(args);
+  const [command, action] = parsed.positionals;
+  return {
+    ...parsed,
+    toolDisallowlist,
+    helpInvocation: parsed.values.help === true || command === "help",
+    planRun: command === "plan" && action === "run",
+  };
+}
+
+export function explicitlyRequestsTerminalService({ values, positionals }: ParsedGlobalArgs): boolean {
+  return positionals[0] === "attach" || values.service === true || values["read-only"] === true ||
+    values["workspace-identity"] !== undefined || values["remote-session-id"] !== undefined;
+}
+
 /** 在 main 准备本地资源、run 分派任一执行入口前使用同一互斥规则。 */
-export function terminalInvocationError({ values, positionals }: ReturnType<typeof parseGlobalArgs>) {
+export function terminalInvocationError(parsed: ParsedGlobalArgs) {
+  const { values, positionals } = parsed;
   const [command] = positionals;
   const protocol = command === "app-server" || command === "agent-server";
-  const explicit = command === "attach" || values.service || values["read-only"] ||
-    values["workspace-identity"] !== undefined || values["remote-session-id"] !== undefined;
+  const explicit = explicitlyRequestsTerminalService(parsed);
   if (explicit && values.standalone) return "--standalone cannot be combined with service attachment.";
+  if (values["list-sessions"] && (!values.service || command !== undefined || values.continue ||
+      values.resume !== undefined || values.prompt !== undefined || values.target !== undefined ||
+      values.enhance !== undefined)) {
+    return "Use --service --list-sessions without a subcommand, resume option or input.";
+  }
   if (command === "tui" && positionals.length > 1) return "tui does not accept positional arguments.";
+  // 带 tui 的一次性参数曾先命中本地 prompt 分支，绕过普通交互入口的服务发现。
+  if (command === "tui" && (values.prompt !== undefined || values.target !== undefined)) {
+    return "tui cannot be combined with --prompt or --target.";
+  }
   if ((values.stdio || values["prepare-storage"]) && !protocol) {
     return "--stdio and --prepare-storage require app-server or agent-server.";
   }

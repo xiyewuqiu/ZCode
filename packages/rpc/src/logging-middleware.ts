@@ -12,13 +12,10 @@
 
 import type { IChannelServer, IChannelClient, IChannel, IServerChannel } from "./channels.js";
 import type { CancellationToken } from "./foundation.js";
+import type { RPCLogger } from "./logger.js";
 import { Event } from "./foundation.js";
 
-// ============================================================================
-// 日志函数类型
-// ============================================================================
-
-export type RPCLogger = (message: string, ...args: unknown[]) => void;
+export type { RPCLogger } from "./logger.js";
 
 // ============================================================================
 // LoggingServerChannel —— 装饰单个 IServerChannel，记录 call/listen
@@ -72,7 +69,7 @@ class LoggingServerChannel<TContext> implements IServerChannel<TContext> {
  * 在 host process 或 server 中使用：
  * ```ts
  * const server = new ChannelServer(protocol, ctx);
- * const logged = new LoggingChannelServer(server, console.error);
+ * const logged = new LoggingChannelServer(server, rpcLogger);
  * services.exposeOnChannelServer(logged);
  * ```
  */
@@ -136,7 +133,7 @@ class LoggingChannel implements IChannel {
  * 在 renderer 或 client 中使用：
  * ```ts
  * const client = new ChannelClient(protocol);
- * const logged = new LoggingChannelClient(client, console.info);
+ * const logged = new LoggingChannelClient(client, rpcLogger);
  * const services = new RemoteServiceAccess(logged);
  * ```
  */

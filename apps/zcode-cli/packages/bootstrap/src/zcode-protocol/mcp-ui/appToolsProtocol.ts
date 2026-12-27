@@ -25,12 +25,9 @@ import { assertMcpUiServerScope } from "./handlers.js";
 import { mcpUiInstances } from "./instances.js";
 import { createMcpUiSessionAccess } from "./sessionAccess.js";
 
-/**
- * App-Provided Tools 的四个协议方法。登记表按 agent 进程（context）唯一；信箱投递用 v4Gateway.ingest 的
- * live-only 事件（seq 0），与资源通知同一条路。
- */
 const registries = new WeakMap<ZCodeProtocolAgentServerContext, McpUiAppToolRegistry>();
 
+/** 每个协议上下文一份登记表；投递只进入实时投影，不持久化调用或取消通知。 */
 export function getMcpUiAppToolRegistry(
   context: ZCodeProtocolAgentServerContext,
 ): McpUiAppToolRegistry {
@@ -123,6 +120,7 @@ export async function unregisterMcpUiAppTools(
   return { removed: getMcpUiAppToolRegistry(context).unregister(params.sessionId, params) };
 }
 
+/** 校验页面凭证后认领目标调用；重复认领不会刷新计时。 */
 export async function claimMcpUiAppToolCall(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -139,6 +137,7 @@ export async function claimMcpUiAppToolCall(
   return { accepted: getMcpUiAppToolRegistry(context).claim(params) };
 }
 
+/** 仅匹配的已认领实例可结算，迟到或重复的结果返回未接纳。 */
 export async function resolveMcpUiAppToolCall(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,

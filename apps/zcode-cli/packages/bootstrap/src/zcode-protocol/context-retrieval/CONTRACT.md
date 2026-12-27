@@ -1,8 +1,11 @@
 # cli-context-retrieval-config
 
-Agent CLI 侧接收 Host 下发的语义向量（Embedding）、Cross-Encoder Rerank 与代理网络配置的协议适配器模块。
+受信 Host 在连接就绪或设置变更时发送 `workspace/updateContextRetrievalConfig`。入口 `updateContextRetrievalConfig` 用共享 schema 校验整份配置，在 CLI 内存中创建向量和精排提供方；不把凭据写入启动参数或子进程环境变量。
 
-不变量：
+```text
+Host 配置 → 协议校验 → 构造提供方 → configureContextEngineRetrieval → 当前进程已有及后续的 ContextEngine
+```
 
-- API Key 由受信 Host 在连接就绪及设置变更时经 `workspace/updateContextRetrievalConfig` 通道下发至内存，不写入命令行参数或子进程环境变量。
-- 通过 `configureContextEngineRetrieval` 同步生效到当前及后续所有 `getContextEngine()` 工作区实例。
+- 更新不是按工作区合并的补丁。缺少 `embedding` 或 `rerank` 时相应提供方传 `null`，上下文摘要开关仅在 `contextualSummaries` 明确为 `false` 时关闭。
+- 有代理、绕过规则或 CA 路径时，两类提供方共用按该网络配置创建的请求实现。
+- 应答回显 `workspace`；`vectorEnabled`、`rerankEnabled` 反映是否构造出相应提供方，不是网络连通性或鉴权测试结果。

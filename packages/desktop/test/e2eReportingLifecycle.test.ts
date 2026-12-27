@@ -5,9 +5,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createE2EReporter } from "./e2e/reporting/e2e-reporting";
+import { readRendererPerformance, summarizeRendererPerformance } from "./e2e/reporting/e2e-reporting-stats.js";
 import type {
   E2ELifecycleEvent,
   E2ELifecycleSummary,
+  ProcessMetricSample,
 } from "./e2e/reporting/e2e-reporting-types.js";
 
 const createdDirs: string[] = [];
@@ -223,6 +225,46 @@ describe("desktop e2e reporting lifecycle", () => {
       error: "original assertion failed",
       passed: false,
     });
+  });
+
+  it("keeps renderer input evidence scoped to one window and document across sampling boundaries", () => {
+    function sample(id: number, timeOrigin: number, times: Record<string, unknown>): ProcessMetricSample {
+      const rendererPerformance = readRendererPerformance({
+        version: 1,
+        timeOrigin,
+        startup: { rendererStartMs: 10, hostAttachedMs: 20, ...times, inputText: "excluded" },
+        sessionAttach: [],
+      });
+      expect(rendererPerformance?.startup).not.toHaveProperty("inputText");
+      return {
+        workerId: "0-0", mainPid: 42, capturedAt: "", specs: [], metrics: [],
+        windows: [{ id, pid: 51, visible: true, rendererPerformance }],
+      };
+    }
+
+    const initial = sample(1, 1000, {
+      mainToAppReadyMs: 100, appReadyToLoadUrlMs: 0, loadUrlToRendererMs: 15,
+      firstFrameMs: 50, inputReadyMs: 40, firstComposerInputMs: "60",
+    });
+    const reattached = sample(1, 2000, { firstFrameMs: 65, inputReadyMs: 43, firstComposerInputMs: 39 });
+    const otherWindow = sample(2, 1000, { loadUrlToRendererMs: 10, firstComposerInputMs: 31 });
+    // 逆序读入、重复读同代、进程或 worker 换代，都不能把别的文档的输入借给首窗。
+    const summary = summarizeRendererPerformance([
+      reattached, initial, otherWindow, sample(1, 2000, { inputReadyMs: 43 }),
+      { ...reattached, mainPid: 43 }, { ...reattached, workerId: "0-1" },
+    ]);
+    expect(summary?.documentCount).toBe(5);
+    expect(summary?.startup.firstComposerInputMs).toEqual({ count: 4, missing: 1, p50Ms: 39, p90Ms: 39 });
+    expect(summary?.startupByLoad.initialWindow.firstComposerInputMs).toEqual({ count: 0, missing: 1 });
+    expect(summary?.startupByLoad.initialWindow.allThreeCount).toBe(0);
+    expect(summary?.startupByLoad.sameWindowReattach).toMatchObject({
+      documentCount: 1, allThreeCount: 1,
+      firstFrameMs: { p50Ms: 65 }, inputReadyMs: { p50Ms: 43 }, firstComposerInputMs: { p50Ms: 39 },
+    });
+    expect(summary?.startupByLoad.unclassified).toMatchObject({
+      documentCount: 3, allThreeCount: 2, inputReadyMs: { missing: 1 },
+    });
+    expect(summarizeRendererPerformance([])).toBeUndefined();
   });
 
   // 回归（2026-11-18 mac E2E triage-rebased1）：App 重启/退出瞬间 electron.execute 返回 undefined 而不抛错，

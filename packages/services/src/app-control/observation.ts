@@ -8,6 +8,7 @@ import {
   type OperationUpdate,
 } from "@zcode/session-control/contracts";
 import {
+  COMMAND_QUERY_UNAVAILABLE_REASON,
   TopicWireFrameAssembler,
   conversationTopic,
   conversationTopicFrameSchema,
@@ -17,12 +18,23 @@ import {
   type ConversationTopicFrame,
   type ConversationTopicWireCandidate,
 } from "@zcode/shared/zcode-protocol-v4";
-import { zcodeProtocolErrorCodes, zcodeTurnStartedEventPayloadSchema } from "@zcode/shared";
+import {
+  resolveWorkspaceKey,
+  zcodeProtocolErrorCodes,
+  zcodeTurnStartedEventPayloadSchema,
+} from "@zcode/shared";
 import {
   ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE,
   type IZCodeAgentService,
-} from "#src/zcode-agent/zcodeAgent.js";
+} from "#src/zcode-agent/index.js";
 import { withTrustedZCodeAgentV4Connection } from "#src/zcode-agent/zcodeAgentConnectionScope.js";
+
+export function isAppSessionUnavailableError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    code === ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE || code === zcodeProtocolErrorCodes.sessionUnavailable
+  );
+}
 
 /** 只读已活跃 session；缺 runtime 是明确未知，不订阅/恢复历史。 */
 export async function readAppLiveSummary(
@@ -74,16 +86,20 @@ export async function readAppLiveSummary(
     }
     return { status };
   } catch (error) {
-    const code = (error as { code?: unknown })?.code;
-    if (
-      code === ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE ||
-      code === zcodeProtocolErrorCodes.sessionUnavailable
-    )
-      return undefined;
+    if (isAppSessionUnavailableError(error)) return undefined;
     throw error;
   }
 }
 
+// Inbox 查账失败和持久输入结局不明都用 failed 传输，但都不能证明命令未执行。
+// 保留原原因码供对账，不把它们与明确的取消、重启丢弃或执行失败混为一谈。
+export function isAppCommandOutcomeUnknown(ack: CommandAck): boolean {
+  return (
+    ack.status === "failed" &&
+    (ack.reasonCode === COMMAND_QUERY_UNAVAILABLE_REASON ||
+      ack.reasonCode === "fault.command.outcomeUnknown")
+  );
+}
 export function operationSnapshotFromFacts(
   operation: AppOperationRef,
   snapshot: ConversationSnapshot,
@@ -141,6 +157,8 @@ export function operationSnapshotFromFacts(
   if (snapshot.pendingCommands.some((item) => item.commandId === operation.commandId))
     return { ...base, status: "accepted" };
   if (ack && ack !== "unknown") {
+    if (isAppCommandOutcomeUnknown(ack))
+      return { ...base, status: "unknown", reason: ack.reasonCode };
     if (ack.status === "failed" || ack.status === "rejected" || ack.status === "stale")
       return { ...base, status: "failed", reason: ack.reasonCode };
     if (
@@ -278,14 +296,10 @@ export async function observeAppConversation(
   };
   const frames = agent.onDynamicConversationFrame(target)(accept);
   const restarted = agent.onAgentRuntimeRestarted((event) => {
-    if (event.workspaceKey === (target.workspaceIdentity?.trim() || target.workspacePath))
-      invalidate("Owner restarted");
+    if (event.workspaceKey === resolveWorkspaceKey(target)) invalidate("Owner restarted");
   });
   const lifecycle = agent.onAgentRuntimeLifecycle?.((event) => {
-    if (
-      event.workspaceKey === (target.workspaceIdentity?.trim() || target.workspacePath) &&
-      event.state === "unavailable"
-    )
+    if (event.workspaceKey === resolveWorkspaceKey(target) && event.state === "unavailable")
       invalidate("Owner disconnected");
   });
   let closePromise: Promise<void> | undefined;
@@ -314,12 +328,7 @@ export async function observeAppConversation(
           .catch((error: unknown) => {
             // owner 断连后 existing-only 取消会报 unavailable；本地监听与缓冲已释放，
             // 不能让该清理错误覆盖 wait 的 unknown 和已完成结果。其他清理失败仍须传播。
-            const code = (error as { code?: unknown } | null)?.code;
-            if (
-              code !== ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE &&
-              code !== zcodeProtocolErrorCodes.sessionUnavailable
-            )
-              throw error;
+            if (!isAppSessionUnavailableError(error)) throw error;
           })
       : Promise.resolve();
     return closePromise;

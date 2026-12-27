@@ -11,6 +11,7 @@ import {
   createModelProviderId,
   createSessionEvent,
   createSessionId,
+  createTraceId,
   createTurnId,
   type Logger,
   type SessionEvent,
@@ -336,7 +337,7 @@ describe("foreground subagent stopped during startup", () => {
     const run = harness.port.run(harness.request());
     await childStarted.promise;
     // 同一 agentId 的记录已属于另一次执行：本次执行不再拥有它，既不能写 Spawned，也不能把它移除。
-    registry.update(harness.agentId, (task) => ({ ...task, executionId: "another-execution" }));
+    registry.register({ ...registry.get(harness.agentId)!, executionId: "another-execution" });
     childPersisted.resolve();
     await expect(run).rejects.toThrow();
 
@@ -720,10 +721,10 @@ describe("subagent startup when the record belongs to another execution", () => 
 
     const outcome = settle(harness.port.start(harness.request()));
     // start 同步登记任务后在写启动元数据处等待：记录在这时换成另一次执行。
-    harness.registry.update(harness.agentId, (task) => ({
-      ...task,
+    harness.registry.register({
+      ...harness.registry.get(harness.agentId)!,
       executionId: "another-execution",
-    }));
+    });
 
     expect(await outcome).toBeInstanceOf(Error);
     expect(childCalls).toBe(0);
@@ -1218,10 +1219,10 @@ describe("SendMessage resume stopped during startup", () => {
 
     const sending = harness.port.sendMessage!(harness.sendRequest());
     // 恢复同步登记新的执行后在写元数据处等待：记录在这时换成另一次执行。
-    harness.registry.update(harness.agentId, (task) => ({
-      ...task,
+    harness.registry.register({
+      ...harness.registry.get(harness.agentId)!,
       executionId: "another-execution",
-    }));
+    });
 
     expect(await sending).toMatchObject({
       status: "failed",
@@ -1235,6 +1236,38 @@ describe("SendMessage resume stopped during startup", () => {
       status: "running",
     });
     await harness.port.close?.();
+  });
+
+  it("does not overwrite a replacement installed while resolving a hot resume directory", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const agentId = "agent_hot_reentry";
+    const sessionId = createSessionId();
+    const original = {
+      taskId: agentId, agentId, agentType: "general-purpose", childSessionId: createSessionId(),
+      parentSessionId: sessionId, description: "previous", isBackgrounded: true,
+      executionId: "original", type: "local_agent" as const, status: "completed" as const, startedAt: new Date(),
+    };
+    registry.register(original);
+    const runExploreAgent = vi.fn(async () => { throw new Error("obsolete resume"); });
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry,
+      runExploreAgent,
+      emitParentEvent: async () => {},
+      findTranscriptAgentOutputFile: () => {
+        registry.register({ ...original, executionId: "replacement" });
+        return undefined;
+      },
+    });
+    try {
+      await expect(port.sendMessage!({
+        sessionId, turnId: createTurnId(), parentToolCallId: "resume", message: "continue", to: agentId,
+        workingDirectory: tmpdir(), workspaceRoot: tmpdir(), trace: { traceId: createTraceId() },
+      })).resolves.toMatchObject({ status: "failed" });
+      expect(registry.get(agentId)?.executionId).toBe("replacement");
+      expect(runExploreAgent).not.toHaveBeenCalled();
+    } finally {
+      await port.close?.();
+    }
   });
 
   it("a startup failure that is not a stop puts the previous result back", async () => {
@@ -1459,14 +1492,16 @@ describe("subagent finalization fences report publication", () => {
     try {
       await harness.port.start(harness.request());
       await started.promise;
-      harness.registry.update(harness.agentId, (task) => ({
-        ...task, executionId: "replacement", status: "completed",
-      }));
+      harness.registry.register({
+        ...harness.registry.get(harness.agentId)!, executionId: "replacement", status: "completed",
+      });
     } finally {
       fileWrites.hold = undefined;
       release.resolve();
       await harness.port.close?.();
     }
+    // 主文件已在飞，不能撤回；副本和终态 metadata 都不应再由旧执行启动。
+    expect(await harness.readMetadata()).toMatchObject({ status: "running" });
     expect(harness.notifications).toEqual([]);
     expect(harness.registry.get(harness.agentId)?.notified).not.toBe(true);
     expect(harness.calls.some((call) => call.startsWith(`${SessionEventType.SubagentStopped}:`))).toBe(false);

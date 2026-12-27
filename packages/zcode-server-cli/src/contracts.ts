@@ -115,8 +115,21 @@ export function createStoppedServerStatus(
   });
 }
 
+// 独立命令而不是 stop 的可选字段：旧 Supervisor 会剥掉不认识的字段并执行无条件停机。
+export const updateStopResultSchema = z.object({
+  stoppedForUpdate: z.literal(true),
+  generation: z.number().int().positive(),
+}).strict();
+
 const requestBase = z.object({ id: z.string().trim().min(1).max(128) });
 export const controlRequestSchema = z.discriminatedUnion("command", [
+  requestBase.extend({
+    command: z.literal("stop-for-update"),
+    supervisorPid: z.number().int().positive(),
+    generation: z.number().int().positive(),
+    version: z.string().min(1),
+    releaseId: z.string().min(1).optional(),
+  }).strict(),
   requestBase.extend({ command: z.literal("ping") }),
   requestBase.extend({ command: z.literal("status") }),
   requestBase.extend({ command: z.literal("running-tasks") }),

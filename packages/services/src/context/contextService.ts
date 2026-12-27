@@ -1,5 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import {
   INDEX_SETTINGS_FILE,
   createContextEngine,
@@ -39,10 +39,14 @@ import type {
 } from "@zcode/shared";
 import { isRemoteWorkspaceIdentity } from "@zcode/shared";
 import { resolveSharedContextIndexRootDir } from "@zcode/shared/node";
-import { Emitter, Event, type IDisposable } from "@zcode/rpc";
+import { Emitter, type IDisposable } from "@zcode/rpc";
 import { getDataBaseDir } from "#src/paths.js";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import type { IFileWatcherService } from "#src/fileWatcher/fileWatcher.js";
+import {
+  startContextWorkspaceWatch,
+  type WorkspaceWatchState,
+} from "./contextServiceWatch.js";
 import type { IContextService } from "./context.js";
 import {
   CONTEXT_DB_FILE,
@@ -76,17 +80,6 @@ const IGNORED_WATCH_SEGMENTS = new Set([
   "__pycache__",
   ".venv",
 ]);
-
-interface WorkspaceWatchState {
-  watcherId: string | null;
-  subscription: IDisposable | null;
-  debounceTimer: ReturnType<typeof setTimeout> | null;
-  pendingRelPaths: Set<string>;
-  needsFullRefresh: boolean;
-  disposed: boolean;
-  /** watch() 尚未完成时，退休必须等待它解析并主动 unwatch，避免幽灵监听。 */
-  setupPromise: Promise<void>;
-}
 
 interface EngineEntry {
   engine: ContextEngine;
@@ -442,114 +435,6 @@ export function createContextService(options: CreateContextServiceOptions = {}):
     }
   };
 
-  const startWatchForWorkspace = (workspaceKey: string, entry: EngineEntry): void => {
-    const watcherService = options.fileWatcherService;
-    // 上次订阅失败后也必须先等旧 id 真正归还，再允许重试挂监听。
-    if (!watcherService || entry.watchState || entry.watchCleanupPromise || !isCurrentEntry(workspaceKey, entry)) return;
-
-    // watch 本身可以同步重入关停。必须先公布屏障，再把控制权交给外部服务。
-    const setup = Promise.withResolvers<void>();
-    const watchState: WorkspaceWatchState = {
-      watcherId: null,
-      subscription: null,
-      debounceTimer: null,
-      pendingRelPaths: new Set(),
-      needsFullRefresh: false,
-      disposed: false,
-      setupPromise: setup.promise,
-    };
-    entry.watchState = watchState;
-    const isWatching = () => entry.watchState === watchState && !watchState.disposed &&
-      isCurrentEntry(workspaceKey, entry);
-    const releaseWatch = (): void => {
-      if (entry.watchState !== watchState) return;
-      const cleanup = stopWatchState(entry);
-      void cleanup.then(
-        () => {
-          if (!entry.retired && entry.watchCleanupPromise === cleanup) entry.watchCleanupPromise = null;
-        },
-        (error: unknown) => log.warn(undefined, "工作区索引监听清理失败", error),
-      );
-    };
-
-    const flushWatchChanges = (): void => {
-      watchState.debounceTimer = null;
-      if (!isWatching()) return;
-      // 同批只要有一次根目录变化，具体文件列表就不再完整。只发一个根通知，
-      // 交给内核按自动任务排队；显式 refresh 会错误解除用户的暂停或取消。
-      const relPaths = watchState.needsFullRefresh ? ["."] : [...watchState.pendingRelPaths];
-      clearWatchChanges(watchState);
-      if (relPaths.length === 0) return;
-      // Host 底层 watcher 失效也会发最后一条根通知再释放 id。保留这次刷新，但不能
-      // 永远把这个空订阅报告为 watching 或挡住下一次显式使用时重新挂监听。
-      if (relPaths[0] === "." && watchState.watcherId !== null) {
-        try {
-          if (watcherService.onDynamicChange(watchState.watcherId) === Event.None) releaseWatch();
-        } catch (error) {
-          releaseWatch();
-          log.warn(undefined, "工作区索引监听已失效", error);
-        }
-      }
-      void applyChanges(entry, relPaths).catch((error: unknown) => {
-        log.debug(undefined, "增量更新工作区索引失败", {
-          workspacePath: workspaceKey,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      });
-    };
-
-    const subscribe = async (): Promise<void> => {
-      try {
-        // 跨窗口快速关开不会经过本窗口的命令链。只等旧监听归还，不等旧查询结束。
-        const key = resolveWorkspaceIndexKey(workspaceKey);
-        const previous = [...retiredEntries].flatMap((old) =>
-          old.watchCleanupPromise && resolveWorkspaceIndexKey(old.workspaceKey) === key
-            ? [old.watchCleanupPromise] : [],
-        );
-        if (previous.length) await waitForCleanup(previous);
-        if (!isWatching()) return;
-        const { id } = await watcherService.watch({ path: workspaceKey, recursive: true });
-        // 即使已在等待 watch 的过程中退休，id 也必须交还给 stopWatchState。
-        watchState.watcherId = id;
-        if (!isWatching()) return;
-        const changes = watcherService.onDynamicChange(id);
-        if (changes === Event.None) throw new Error("workspace watcher closed before subscription");
-        if (!isWatching()) return;
-        watchState.subscription = changes((event) => {
-          if (!isWatching() || entry.lifecyclePinned === "cancel") return;
-          if (event.dirPath && entryFor(event.dirPath) !== entry) return;
-          // changedPath 缺失和明确指向工作区根（relative 返回空串）都不是无效事件。
-          const rel = event.changedPath && event.changedPath !== "."
-            ? relative(workspaceKey, resolve(workspaceKey, event.changedPath)).split(sep).join("/")
-            : "";
-          if (!rel) {
-            watchState.needsFullRefresh = true;
-            watchState.pendingRelPaths.clear();
-          } else {
-            // 只拒绝真正越界的段或不同盘符；..foo 仍是合法的工作区内文件。
-            if (isAbsolute(rel) || rel === ".." || rel.startsWith("../") || shouldIgnoreChangedPath(rel)) return;
-            if (!watchState.needsFullRefresh) watchState.pendingRelPaths.add(rel);
-          }
-          if (watchState.debounceTimer) clearTimeout(watchState.debounceTimer);
-          watchState.debounceTimer = setTimeout(flushWatchChanges, WATCH_DEBOUNCE_MS);
-        });
-        if (isWatching()) emitStatus(workspaceKey, entry);
-      } catch (error: unknown) {
-        if (!watchState.disposed) {
-          // 清理会等待 setupPromise，此处不能反向等待它。
-          releaseWatch();
-          log.warn(undefined, "开启工作区索引监听失败，退回手动与查询刷新", {
-            workspacePath: workspaceKey,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      } finally {
-        setup.resolve();
-      }
-    };
-    void subscribe();
-  };
-
   const currentEnablement = (key: string): string | undefined => {
     const enablementId = getIndexEnablementId(indexRootDir, key);
     const entry = entryFor(key);
@@ -685,7 +570,21 @@ export function createContextService(options: CreateContextServiceOptions = {}):
 
   const activateEntry = (entry: EngineEntry): void => {
     // 先借用再执行可重入的 watch；返回时若已退休，不得再向旧引擎提交请求。
-    startWatchForWorkspace(entry.workspaceKey, entry);
+    startContextWorkspaceWatch(entry.workspaceKey, entry, {
+      watcherService: options.fileWatcherService,
+      retiredEntries,
+      isCurrentEntry,
+      entryFor,
+      clearWatchChanges,
+      stopWatchState: (watchEntry) => stopWatchState(watchEntry as EngineEntry),
+      applyChanges: (watchEntry, paths) => applyChanges(watchEntry as EngineEntry, paths),
+      emitStatus: (workspacePath, watchEntry) => emitStatus(workspacePath, watchEntry as EngineEntry),
+      waitForCleanup,
+      shouldIgnoreChangedPath,
+      warn: (message, error) => log.warn(undefined, message, error),
+      debug: (message, details) => log.debug(undefined, message, details),
+      debounceMs: WATCH_DEBOUNCE_MS,
+    });
     if (!isCurrentEntry(entry.workspaceKey, entry)) throw new Error("workspace index authorization changed");
     entry.activated = true;
   };
@@ -764,12 +663,24 @@ export function createContextService(options: CreateContextServiceOptions = {}):
    * 摘要缺失（哪怕磁盘上有库）返回 idle 零值——判断「有没有建过库」不是这里的职责，
    * 列表页只负责如实展示「当前可读到的信息」。
    */
-  const readWorkspaceSnapshot = async (
-    workspacePath: string,
-  ): Promise<ContextStatusSnapshot> => {
+  const readWorkspaceSnapshot = async (workspacePath: string): Promise<ContextStatusSnapshot> => {
     assertServiceActive();
     if (!isWorkspacePath(workspacePath)) throw new Error("workspacePath is required");
     const key = resolve(workspacePath);
+    // 修复原因（2026-12-27）：跨代冷读和借用都须先归还再重采一次；反复切换不能递归拖住整组状态和增强请求。
+    const first = await sampleWorkspaceSnapshot(workspacePath, key);
+    if (first) return first;
+    assertServiceActive();
+    const second = await sampleWorkspaceSnapshot(workspacePath, key);
+    if (second) return second;
+    assertServiceActive();
+    return readSummaryFailureSnapshot(workspacePath, currentEnablement(key) !== undefined,
+      new Error("Workspace index changed while reading status"));
+  };
+
+  const sampleWorkspaceSnapshot = async (
+    workspacePath: string, key: string,
+  ): Promise<ContextStatusSnapshot | undefined> => {
     const enablementId = currentEnablement(key);
     const indexEnabled = enablementId !== undefined;
     const entry = entryFor(key);
@@ -780,12 +691,12 @@ export function createContextService(options: CreateContextServiceOptions = {}):
         // 统计期间另一个窗口既能撤权也能提交新完成代；最后再读实时状态，
         // 成功和失败都只能返回本次借用所属的实例，不能把旧错误标成新代已启用。
         const indexBytes = await storage.readIndexBytes(key);
-        if (!isCurrentEntry(key, entry)) return readWorkspaceSnapshot(workspacePath);
+        if (!isCurrentEntry(key, entry)) return undefined;
         const snapshot = liveSnapshot(workspacePath, entry);
-        if (!isCurrentEntry(key, entry)) return readWorkspaceSnapshot(workspacePath);
+        if (!isCurrentEntry(key, entry)) return undefined;
         return { ...snapshot, indexBytes };
       } catch (error) {
-        if (!isCurrentEntry(key, entry)) return readWorkspaceSnapshot(workspacePath);
+        if (!isCurrentEntry(key, entry)) return undefined;
         return readSummaryFailureSnapshot(workspacePath, true, error);
       } finally {
         finishEntryUse(entry, "status");
@@ -798,12 +709,12 @@ export function createContextService(options: CreateContextServiceOptions = {}):
     };
     try {
       const summary = await storage.readSummary(key);
-      if (stale()) return readWorkspaceSnapshot(workspacePath);
+      if (stale()) return undefined;
       if (!summary) return markSnapshotEnabled(idleSnapshot(workspacePath), indexEnabled);
       // 关闭保库。老摘要没有占用时只 stat 文件，不借开关推断磁盘统计。
       const indexBytes = summary.indexBytes ?? (await storage.readIndexBytes(key));
       // 异步读摘要期间可能发生删除、关开或同代首查；不能用冷摘要覆盖刚驻留的实例。
-      if (stale()) return readWorkspaceSnapshot(workspacePath);
+      if (stale()) return undefined;
       return markSnapshotEnabled(
         {
           ...summary.snapshot,
@@ -815,7 +726,7 @@ export function createContextService(options: CreateContextServiceOptions = {}):
       );
     } catch (error) {
       // 一行摘要不可读不能中断整组，也不能把迟到错误投影到新授权代。
-      if (stale()) return readWorkspaceSnapshot(workspacePath);
+      if (stale()) return undefined;
       return readSummaryFailureSnapshot(workspacePath, indexEnabled, error);
     }
   };
@@ -1021,11 +932,10 @@ export function createContextService(options: CreateContextServiceOptions = {}):
           }
           await storage.deleteWorkspaceDir(key);
           deletionRevision += 1;
-        }, target);
-        // 解锁后另一个窗口可以立即重新启用，不能再推送旧删除命令的零值。
-        if (!disposed && currentEnablement(key) === undefined) {
-          fireStatus(markSnapshotEnabled(idleSnapshot(workspacePath), false));
-        }
+        }, target, () => {
+          // 修复原因（2026-12-27）：摘条目提交后在原注册表锁内投递零值，避免迟到覆盖关开再关闭的新代保库统计。
+          if (!disposed) fireStatus(markSnapshotEnabled(idleSnapshot(workspacePath), false));
+        });
       });
     },
 

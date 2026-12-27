@@ -9,6 +9,7 @@ export class ProtocolRuntimeResources {
 
   constructor(private readonly factory: ZCodeProtocolAgentDependencies["createZCodeApp"]) {}
 
+  /** 每个 App 只关闭一次；工厂在停机后才返回时，先释放该 App 再拒绝交付。 */
   readonly create: ZCodeProtocolAgentDependencies["createZCodeApp"] = async (options) => {
     this.assertServing();
     const app = await this.factory(options);
@@ -26,7 +27,6 @@ export class ProtocolRuntimeResources {
     };
     this.apps.add(app);
     if (this.stopping) {
-      // create 在 EOF 前开始、EOF 后返回时不能重新成为可用 session，也不能遗失资源。
       await this.stopApp(app);
       this.assertServing();
     }
@@ -37,6 +37,7 @@ export class ProtocolRuntimeResources {
     if (this.stopping) throw new Error("ZCode Protocol runtime is stopping");
   }
 
+  /** 同步停止准入，共享已登记 App 的关闭结果。尚未返回的工厂由 create 自行清理。 */
   close(): Promise<void> {
     this.stopping = true;
     this.closePromise ??= Promise.resolve().then(async () => {

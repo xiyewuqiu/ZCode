@@ -9,6 +9,7 @@
  */
 
 import { VSBuffer } from "./buffer.js";
+import { RPCErrorCode, RPCErrorMessage, createRPCError } from "./errors.js";
 import { Event, Emitter, IDisposable, DisposableStore } from "./foundation.js";
 
 // ============================================================================
@@ -133,7 +134,10 @@ export class ChunkStream {
   skip(byteCount: number): void {
     const discarded = this.read(byteCount);
     if (!discarded) {
-      throw new Error(`ChunkStream.skip(${byteCount}) 超出可读范围`);
+      throw createRPCError(
+        RPCErrorCode.ProtocolFrameInvalid,
+        RPCErrorMessage.ChunkStreamOutOfRange(byteCount),
+      );
     }
   }
 
@@ -288,7 +292,10 @@ export class SocketProtocol implements IMessagePassingProtocol {
 
       const body = this.chunkStream.read(length);
       if (!body) {
-        throw new Error("SocketProtocol 读取到完整帧长度后 body 不应为空");
+        throw createRPCError(
+          RPCErrorCode.ProtocolFrameInvalid,
+          RPCErrorMessage.ProtocolFrameInvalid("SocketProtocol"),
+        );
       }
 
       if (type === ProtocolMessageType.Regular) {

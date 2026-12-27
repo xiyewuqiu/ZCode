@@ -14,7 +14,7 @@ import {
 } from "@zcode/shared/zcode-protocol-v4";
 import type { AppSessionRef } from "@zcode/session-control/contracts";
 import type { ServiceLogger } from "#src/logger/serviceLogger.js";
-import type { IZCodeAgentService } from "#src/zcode-agent/zcodeAgent.js";
+import type { IZCodeAgentService } from "#src/zcode-agent/index.js";
 import { withTrustedZCodeAgentV4Connection } from "#src/zcode-agent/zcodeAgentConnectionScope.js";
 import {
   assertV4CommandAckOk,

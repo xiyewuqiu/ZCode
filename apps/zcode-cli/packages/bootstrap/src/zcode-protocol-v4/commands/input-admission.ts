@@ -106,8 +106,11 @@ export async function applyHeldQueueDisposition(
     }
   }
   if (disposition === "clearQueueAndSend") {
-    await record.app.clearQueueItems();
-    host.clearQueuedTurnExecutions?.(record.app.sessionId);
+    const owner = captureRecordOwner(host, record);
+    await owner.app.clearQueueItems();
+    // 清队列跨过重启时不能按同名 Session 删除新实例暂存的加速凭据。
+    owner.assertCurrent();
+    host.clearQueuedTurnExecutions?.(owner.sessionId);
   }
 }
 

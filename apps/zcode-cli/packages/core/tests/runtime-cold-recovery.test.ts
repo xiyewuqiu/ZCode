@@ -236,42 +236,23 @@ describe("cold recovery uses receipts, never transcript replay", () => {
     expect(f.handler).not.toHaveBeenCalled();
   });
 
-  it("does not let a provider receipt mask a local effect with the same call ID", async () => {
-    const providerResult = tool("shared-call", "SafeRead", "completed");
-    providerResult.metadata = { providerExecuted: true };
-    const f = fixture([], [
-      tool("shared-call", "ChangeState", "running"),
-      providerResult,
-      tool("   ", "SafeRead", "pending"),
-    ]);
+  it.each([
+    { source: "provider", callId: "shared-call", blank: "   " },
+    { source: "different local tool", callId: "reused", blank: " " },
+  ])("does not accept a $source receipt or an empty call ID as proof of a completed write", async ({ source, callId, blank }) => {
+    const result = tool(callId, "SafeRead", "completed");
+    if (source === "provider") result.metadata = { providerExecuted: true };
+    const blankCalls = source === "provider"
+      ? [tool(blank, "SafeRead", "pending")]
+      : [tool(blank, "ChangeState", "pending"), tool(blank, "ChangeState", "completed")];
+    const f = fixture([], [tool(callId, "ChangeState", "running"), result, ...blankCalls]);
     await f.runtime.resumeFromStore({ coldRecoveryOwner: true });
     expect(await f.resumed()).toMatchObject({
       recovery: {
         safeToContinue: [],
         unknownEffects: [
-          { toolCallId: "shared-call", requiresConfirmation: true },
-          { toolCallId: "   ", requiresConfirmation: true },
-        ],
-      },
-    });
-    expect(f.handler).not.toHaveBeenCalled();
-    expect(f.generateText).not.toHaveBeenCalled();
-  });
-
-  it("does not use a different tool or an empty call ID as proof of a completed write", async () => {
-    const f = fixture([], [
-      tool("reused", "ChangeState", "running"),
-      tool("reused", "SafeRead", "completed"),
-      tool(" ", "ChangeState", "pending"),
-      tool(" ", "ChangeState", "completed"),
-    ]);
-    await f.runtime.resumeFromStore({ coldRecoveryOwner: true });
-    expect(await f.resumed()).toMatchObject({
-      recovery: {
-        safeToContinue: [],
-        unknownEffects: [
-          { toolCallId: "reused", requiresConfirmation: true },
-          { toolCallId: " ", requiresConfirmation: true },
+          { toolCallId: callId, requiresConfirmation: true },
+          { toolCallId: blank, requiresConfirmation: true },
         ],
       },
     });
@@ -548,13 +529,15 @@ describe("cold recovery uses receipts, never transcript replay", () => {
     },
   );
 
-  it("does not retire a live projection or change compact state on a non-owner history load", async () => {
+  it.each(["interactive", "subagent_child"] as const)("keeps %s preloaded history read-only without cold ownership", async (taskType) => {
     const f = fixture([admitted("held")], [{
       type: "compaction", operationId: "ongoing", id: createPartId("step"),
       sessionID, messageID: assistantID, auto: false, timelineStatus: "started",
     }]);
+    f.session.taskType = taskType;
     await f.runtime.enqueueDeferredInput({ input: "new", pendingInputId: "held" });
     await f.runtime.resumeFromStore({ persistedMessages: f.messages });
+    expect(await f.resumed()).toMatchObject({ recovery: { mode: "historyOnly", executionResumed: false } });
     expect(f.store.listSessionInputs).not.toHaveBeenCalled();
     expect(f.store.settleSessionInput).not.toHaveBeenCalled();
     expect(f.store.savePart).not.toHaveBeenCalled();

@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { RewindStrategy, SessionEventType } from "@zcode/contracts";
 import type { CommandEnvelope } from "@zcode/shared/zcode-protocol-v4";
+import { CommandInbox } from "../src/zcode-protocol-v4/command-inbox.js";
 import { V4CommandExecutor } from "../src/zcode-protocol-v4/commands/executor.js";
 import {
   V4EditTargetNotLatestError,
@@ -317,25 +318,63 @@ describe("v4 原生 editUserQuery", () => {
     );
   });
 
-  it("side replacement creates the child only after rewind and sends the input in the child", async () => {
+  it.each([undefined, "edit-binding"])("side replacement keeps the original command and binding %s after rewind", async (binding) => {
     const app = makeApp();
     const child = makeApp({ sessionId: "s-child" });
     const record = makeRecord({ app });
     const childRecord = makeRecord({ app: child });
-    const createSide = vi.fn().mockResolvedValue({ sessionId: "s-child" });
+    const createSide = vi.fn().mockResolvedValue({
+      sessionId: "s-child",
+      ...(binding ? { residentChildBindingStatus: "bound" } : {}),
+    });
     const host = makeHost(record, {
       getRecord: (id) => (id === "s-child" ? childRecord : record),
       getTurnRewindAnchor: () => "msg-user",
       createSelectionSideSession: createSide,
+      admitInputCommand: async (command, sessionId, admission) => {
+        expect(sessionId).toBe("s-child");
+        return {
+          sourceCommandId: command.commandId,
+          queueItemId: admission.queueItemId,
+          clientId: command.clientId,
+          kind: "sendText",
+          text: "question",
+          attachments: [],
+          order: { admissionSeq: admission.admissionSeq },
+          delivery: { requested: "startNow", admitted: "startNow" },
+          steer: { state: "notRequested" },
+          dispatch: { state: "admitted" },
+          admittedAt: admission.admittedAt,
+        };
+      },
     });
-    const result = await new V4CommandExecutor(host).execute(
-      envelope("editUserQuery", {
+    const inbox = new CommandInbox({ getRevision: () => 0, getLogEpoch: () => "epoch-1" });
+    const request = {
+      ...envelope("editUserQuery", {
         target: { rowId: 7, entityId: "entity-7" },
         newText: "/btw question",
         replacementKind: "createSelectionSideSession",
-      }),
-    );
-    expect(result).toMatchObject({ type: "createSelectionSideSession", sessionId: "s-child" });
+      }, binding),
+      issuedAt: 1,
+    };
+    const admitted = await inbox.handle(request);
+    if (admitted.kind !== "execute") throw new Error("Expected edit admission");
+    const result = await new V4CommandExecutor(host).execute(admitted.envelope, admitted);
+    admitted.settle({ status: "accepted", result });
+    expect(admitted.envelope.type).toBe("editUserQuery");
+    expect(createSide).toHaveBeenCalledWith("s1", {
+      sourceCommandId: request.commandId,
+      requestIdentity: admitted.requestIdentity,
+      revisionAtDecision: 0,
+      ...(binding ? { residentChildBindingId: binding } : {}),
+    });
+    expect(await inbox.handle({ ...request, residentChildBindingId: "retry-binding" })).toMatchObject({
+      kind: "ack", ack: { status: "duplicate", result },
+    });
+    expect(createSide).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({
+      type: "createSelectionSideSession", sessionId: "s-child", input: { inputId: "cmd-1" },
+    });
     expect(app.runtime.rewindConversationToMessage.mock.invocationCallOrder[0]).toBeLessThan(
       createSide.mock.invocationCallOrder[0],
     );
@@ -344,6 +383,41 @@ describe("v4 原生 editUserQuery", () => {
       { text: "question" },
       expect.objectContaining({ inputId: "cmd-1" }),
     );
+  });
+
+  it("编辑正文中的 /btw 不是 child 绑定授权", async () => {
+    const inbox = new CommandInbox({ getRevision: () => 0, getLogEpoch: () => "epoch-1" });
+    const result = await inbox.handle({
+      ...envelope("editUserQuery", {
+        target: { rowId: 7, entityId: "entity-7" }, newText: "/btw question",
+      }, "unexpected-binding"),
+      issuedAt: 1,
+    });
+    expect(result).toMatchObject({ kind: "ack", ack: { status: "rejected", reasonCode: "proto.invalidPayload" } });
+  });
+
+  it("Goal 编辑只提交目标而未启动后台续跑时，由编辑命令归还原租约", async () => {
+    const releaseForegroundPromotionLease = vi.fn();
+    const continueActiveTarget = vi.fn();
+    const setTarget = vi.fn();
+    const app = makeApp({
+      getMode: () => "plan",
+      setTarget,
+      continueActiveTarget,
+      runtime: {
+        acquireForegroundPromotionLease: () => ({ kind: "acquired", leaseId: "edit:cmd-1" }),
+        releaseForegroundPromotionLease,
+      },
+    });
+    const host = makeHost(makeRecord({ app }), { getTurnRewindAnchor: () => "msg-user" });
+    await new V4CommandExecutor(host).execute(envelope("editUserQuery", {
+      target: { rowId: 7, entityId: "entity-7" },
+      newText: "/goal new goal",
+      replacementKind: "sendGoalCommand",
+    }));
+    expect(setTarget).toHaveBeenCalledOnce();
+    expect(continueActiveTarget).not.toHaveBeenCalled();
+    expect(releaseForegroundPromotionLease).toHaveBeenCalledExactlyOnceWith("edit:cmd-1");
   });
 
   it("resumeGoal replacement has a command receipt rather than a user-row dependency", async () => {
@@ -924,7 +998,7 @@ describe("v4 原生 editUserQuery", () => {
     expect(result).toEqual({ type: "editUserQuery", disposition: "rewind", sessionId: "s1" });
   });
 
-  it("workspaceMode=rewind：unsafe/ignored 结构化 blocked，不裁对话也不发模型请求", async () => {
+  it.each([false, true])("workspaceMode=rewind：blocked 不裁对话、不建 child、不发输入（转副屏=%s）", async (side) => {
     const preview = {
       canApply: false,
       safeFiles: [],
@@ -959,14 +1033,19 @@ describe("v4 原生 editUserQuery", () => {
       }),
     });
 
-    const result = await new V4CommandExecutor(host).execute(
+    const createSelectionSideSession = vi.fn();
+    const admitInputCommand = vi.fn();
+    const result = await new V4CommandExecutor({ ...host, createSelectionSideSession, admitInputCommand }).execute(
       envelope("editUserQuery", {
         target: { rowId: 7, entityId: "entity-7" },
-        newText: "edited",
+        newText: side ? "/btw question" : "edited",
+        ...(side ? { replacementKind: "createSelectionSideSession" } : {}),
         workspaceMode: "rewind",
-      }),
+      }, side ? "blocked-binding" : undefined),
     );
 
+    expect(createSelectionSideSession).not.toHaveBeenCalled();
+    expect(admitInputCommand).not.toHaveBeenCalled();
     expect(result).toEqual({
       type: "editUserQuery",
       disposition: "blocked",
@@ -974,7 +1053,8 @@ describe("v4 原生 editUserQuery", () => {
       reasonCode: "guard.workspaceRewindUnsafeFiles",
       preview,
     });
-    expect(cancelInputCommand).toHaveBeenCalledWith(
+    if (side) expect(cancelInputCommand).not.toHaveBeenCalled();
+    else expect(cancelInputCommand).toHaveBeenCalledWith(
       "s1",
       "queue_cmd-1",
       "guard.workspaceRewindUnsafeFiles",
@@ -1123,6 +1203,22 @@ describe("v4 原生 retryTurn", () => {
     await expect(pending).rejects.toMatchObject({ reasonCode: "guard.latestAssistantRetryOnly" });
     expect(controller.signal.aborted).toBe(false);
     expect(app.runtime.rewindConversationToMessage).not.toHaveBeenCalled();
+  });
+
+  it("附件解析期间换绑，不向新实例发起模型预检或裁剪", async () => {
+    const record = makeRecord();
+    const next = makeApp();
+    const hasUsableRuntimeModelTarget = vi.fn(() => true);
+    const host = makeHost(record, { getMessageIdForRow: () => "msg-b", hasUsableRuntimeModelTarget });
+    const pending = new V4CommandExecutor(host).execute(
+      envelope("retryTurn", { target: { rowId: 5, entityId: "entity-5" } }),
+    );
+    record.app = next as never;
+    record.restoreWarning = { type: "ZCODE_RUNTIME_MODEL_UNAVAILABLE", message: "new instance" };
+    await expect(pending).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(hasUsableRuntimeModelTarget).not.toHaveBeenCalled();
+    expect(record.restoreWarning?.message).toBe("new instance");
+    expect(next.runtime.rewindConversationToMessage).not.toHaveBeenCalled();
   });
 
   it("branch cut 返回前换绑，不广播旧 ready、不重发且只归还原租约", async () => {

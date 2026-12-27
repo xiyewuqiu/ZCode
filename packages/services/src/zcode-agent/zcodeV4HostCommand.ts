@@ -4,8 +4,10 @@
 // localStorage 持久化 clientId；host 进程用进程内稳定 clientId（host 重启 = 新提交端，
 // 幂等表以 commandId 为键不受影响）。不合并成一个实现的原因：ui 包不能被 services 反向依赖。
 import { randomBytes, randomUUID } from "node:crypto";
+import { assertSessionWriteAck } from "./sessionWriteAdmission.js";
 import {
   COMMANDS_REQUIRING_BASE_REVISION,
+  opaqueProtocolIdSchema,
   ROW_TARGETING_COMMANDS,
   type CommandAck,
   type CommandEnvelope,
@@ -55,6 +57,14 @@ export interface CreateHostCommandEnvelopeInput<T extends CommandType> {
   clientId?: string;
   baseRevision?: number;
   baseLogEpoch?: string;
+}
+
+/** wire stop 只能指向操作发起时观察到的执行；不能在异步准备后读取“当前轮”替换它。 */
+export function requireStopExecutionId(value: unknown): string {
+  if (typeof value !== "string" || !opaqueProtocolIdSchema.safeParse(value).success) {
+    throw new Error("fault.command.stopTargetUnavailable");
+  }
+  return value;
 }
 
 /** 构造 host 侧命令信封；CAS 命令缺 baseRevision 就地抛出。 */
@@ -146,32 +156,22 @@ export async function sendHostCasCommandV4<T extends CommandType>(input: {
   clientId?: string;
 }): Promise<CommandAck> {
   const maxAttempts = input.maxAttempts ?? 4;
+  if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw new RangeError("Invalid CAS attempt limit");
   let baseRevision = 0;
-  let lastAck: CommandAck | null = null;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const ack = await input.send(
-      createHostCommandEnvelope({
-        type: input.type,
-        payload: input.payload,
-        sessionId: input.sessionId,
-        baseRevision,
-        ...(input.clientId ? { clientId: input.clientId } : {}),
-      }),
-    );
-    if (ack.status === "stale") {
-      lastAck = ack;
-      baseRevision = ack.revisionAtDecision;
-      continue;
+  for (let attempt = 1; ; attempt++) {
+    const envelope = createHostCommandEnvelope({
+      type: input.type,
+      payload: input.payload,
+      sessionId: input.sessionId,
+      baseRevision,
+      ...(input.clientId ? { clientId: input.clientId } : {}),
+    });
+    // 修复原因（2026-12-27）：只有本次命令的显式 stale 才能提供下次 CAS 的 revision，失权或丢包不重发。
+    const ack = assertSessionWriteAck(envelope, await input.send(envelope));
+    if (ack.status !== "stale") return assertV4CommandAckOk(input.type, ack, input.contextMessage);
+    if (attempt >= maxAttempts) {
+      throw new ZCodeV4CommandRejectedError(input.type, ack, `${input.contextMessage}（连续 stale，放弃重试）`);
     }
-    return assertV4CommandAckOk(input.type, ack, input.contextMessage);
+    baseRevision = ack.revisionAtDecision;
   }
-  throw new ZCodeV4CommandRejectedError(
-    input.type,
-    lastAck ?? {
-      commandId: "",
-      status: "stale",
-      revisionAtDecision: baseRevision,
-    },
-    `${input.contextMessage}（连续 stale，放弃重试）`,
-  );
 }

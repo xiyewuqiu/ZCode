@@ -97,6 +97,7 @@ describe("审批完全访问 broker 编排", () => {
     f.commit.resolve();
     await f.registry.resolvePermissionMode("p", "s", "yolo");
     expect(await f.pending).toMatchObject({ decision: "allow" });
+    expect(f.claimResponse).toHaveBeenCalledOnce();
   });
   it("Hook 已赢或请求被取消时不能提交权限", async () => {
     const f = fixture();
@@ -131,10 +132,10 @@ describe("审批登记代与驻留收尾", () => {
       },
     } as unknown as ZCodeProtocolAgentServerContext;
     const broker = createProtocolInteractionBroker(context);
-    const ask = (signal?: AbortSignal) => broker.requestPermission({
+    const ask = (signal?: AbortSignal, claimResponse = () => true) => broker.requestPermission({
       requestId: "p", sessionId: "s", turnId: "turn", toolName: "Bash", toolCallId: "t",
       input: {}, reason: "approval", requestedAt: new Date(),
-    } as never, { signal, claimResponse: () => true });
+    } as never, { signal, claimResponse });
     const question = (turnId = "turn") => broker.requestPermission({
       requestId: "p", sessionId: "s", turnId, toolCallId: "t", toolName: "AskUserQuestion",
       input: { questions: [{
@@ -142,8 +143,60 @@ describe("审批登记代与驻留收尾", () => {
         options: [{ label: "A", description: "First" }, { label: "B", description: "Second" }],
       }] },
     } as never);
-    return { context, broker, registry, rpc, commit, grantPermissionMode, waitForPermissionGrantCommit, ask, question };
+    return { context, broker, registry, rpc, commit, grantPermissionMode, waitForPermissionGrantCommit,
+      recordUserInputAutoResolutionUpdate, ask, question };
   }
+
+  it("恢复完成通知导致实例失效时不再发布登记或启动旧 RPC", async () => {
+    const { context, registry, question, rpc, recordUserInputAutoResolutionUpdate } = connection();
+    recordUserInputAutoResolutionUpdate.mockImplementationOnce(async () => { context.sessions.delete("s"); });
+    const pending = question();
+    await expect(pending).rejects.toMatchObject({ code: -32021 });
+    await expect(pending.registered).rejects.toMatchObject({ code: -32021 });
+    expect(rpc).toHaveLength(0);
+    expect(registry.hasPendingForSession("s")).toBe(false);
+  });
+
+  it.each(["v4", "rpc", "failure", "disconnect", "replace", "cancel"] as const)(
+    "%s：原登记裁决立即封住 Hook，重复回复和旧回包不能再抢新代的闩",
+    async (path) => {
+      const { registry, ask, rpc, context } = connection();
+      const transport = vi.spyOn(context, "requestClient");
+      const firstClaim = vi.fn(() => true);
+      const nextClaim = vi.fn(() => true);
+      const old = ask(undefined, firstClaim);
+      const failure = new Error("RPC failed");
+      const oldResult = old.catch((error: unknown) => error);
+      const sent = transport.mock.calls[0]![3];
+      expect(sent).not.toHaveProperty("claimResponse");
+      expect(sent).not.toHaveProperty("onRegistered");
+      if (path === "v4") {
+        expect(registry.resolveWithContext("p", { optionId: "deny" }, owner)).toEqual({ status: "resolved" });
+        expect(registry.resolveWithContext("p", allow, owner)).toEqual({ status: "alreadyResolved" });
+      } else if (path === "rpc" || path === "failure") {
+        if (path === "rpc") rpc[0]!.resolve({ decision: "deny" });
+        else rpc[0]!.reject(failure);
+        await Promise.resolve(); // 只放行传输回调，不等 broker 的多层 Promise 返回。
+      } else if (path === "disconnect") {
+        registry.disconnectConnection(new Error("detached"));
+        registry.attachConnection();
+      } else if (path === "cancel") {
+        expect(registry.cancel("p", "s", "turn")).toBe(true);
+      }
+      const current = ask(undefined, nextClaim);
+      expect(firstClaim).toHaveBeenCalledOnce();
+      expect(nextClaim).not.toHaveBeenCalled();
+      rpc[0]!.resolve({ decision: "allow" });
+      if (path === "v4" || path === "rpc") await expect(oldResult).resolves.toMatchObject({ decision: "deny" });
+      else if (path === "failure") await expect(oldResult).resolves.toBe(failure);
+      else await expect(oldResult).resolves.toMatchObject({ code: -32021 });
+      expect(nextClaim).not.toHaveBeenCalled();
+      expect(registry.resolveWithContext("p", { optionId: "deny" }, owner)).toEqual({ status: "resolved" });
+      await expect(current).resolves.toMatchObject({ decision: "deny" });
+      expect(firstClaim).toHaveBeenCalledOnce();
+      expect(nextClaim).toHaveBeenCalledOnce();
+    },
+  );
 
   it("工具取消传播到独立授权信号；迟到提交失败只结束本次资源占用", async () => {
     const { registry, rpc, ask, commit, grantPermissionMode } = connection();
@@ -244,10 +297,13 @@ describe("审批登记代与驻留收尾", () => {
     const { registry, ask, rpc } = connection();
     const old = ask();
     const replay = vi.fn(() => registry.resolveWithContext("p", allow, owner));
+    const revoke = vi.fn(() => registry.cancel("p", "s", "turn"));
     rpc[0]!.signal.addEventListener("abort", replay, { once: true });
+    rpc[0]!.signal.addEventListener("abort", revoke, { once: true });
     const current = ask();
     await expect(old).rejects.toMatchObject({ code: -32021 });
     expect(replay).toHaveReturnedWith(cancelled);
+    expect(revoke).toHaveReturnedWith(false);
     expect(registry.resolveWithContext("p", { optionId: "deny" }, owner)).toEqual({ status: "resolved" });
     await expect(current).resolves.toMatchObject({ decision: "deny" });
   });
@@ -276,6 +332,54 @@ describe("审批登记代与驻留收尾", () => {
     await expect(pending).rejects.toMatchObject({ code: -32021 });
     expect(grantPermissionMode).not.toHaveBeenCalled();
     expect(replacement).not.toHaveBeenCalled();
+  });
+
+  it("没有投影提交能力时保留普通审批，不授予完全访问", async () => {
+    const { registry, ask, context, grantPermissionMode } = connection();
+    delete context.v4Gateway;
+    const pending = ask();
+    await expect(registry.resolvePermissionModeWithContext("p", owner, "yolo")).rejects.toThrow("not supported");
+    expect(grantPermissionMode).not.toHaveBeenCalled();
+    expect(registry.resolveWithContext("p", { optionId: "deny" }, owner)).toEqual({ status: "resolved" });
+    await expect(pending).resolves.toMatchObject({ decision: "deny" });
+  });
+
+  it("授权提交后换实例：不向新实例投影，已到达的旧 RPC 不能放行", async () => {
+    const { registry, ask, context, rpc, commit, waitForPermissionGrantCommit } = connection();
+    const pending = ask();
+    const response = registry.resolvePermissionModeWithContext("p", owner, "yolo");
+    rpc[0]!.resolve({ decision: "allow" });
+    await nextTurn();
+    context.sessions.delete("s");
+    commit.resolve("event");
+    await expect(response).resolves.toEqual(cancelled);
+    await expect(pending).rejects.toMatchObject({ code: -32021 });
+    expect(waitForPermissionGrantCommit).not.toHaveBeenCalled();
+    expect(registry.hasPendingForSession("s")).toBe(false);
+  });
+
+  it("入站授权夹带取消不提交；旧命令不能认领换代后的终态", async () => {
+    const { registry, ask, grantPermissionMode } = connection();
+    const pending = ask();
+    const command = {
+      type: "resolveInteraction",
+      payload: { interactionId: "p", answer: { optionId: "fullAccess", action: "cancel" } },
+    };
+    await registry.runWithInteractionOwner(command, async () => {
+      await expect(registry.resolvePermissionModeWithContext("p", owner, "yolo")).resolves.toEqual(cancelled);
+      expect(grantPermissionMode).not.toHaveBeenCalled();
+    });
+    const gate = deferred<void>();
+    const delayed = registry.runWithInteractionOwner({ ...command, payload: { interactionId: "p" } }, async () => {
+      await gate.promise;
+      return registry.commandBinding("p");
+    });
+    const current = ask();
+    await expect(pending).rejects.toMatchObject({ code: -32021 });
+    registry.resolveWithContext("p", { optionId: "deny" }, owner);
+    await expect(current).resolves.toMatchObject({ decision: "deny" });
+    gate.resolve();
+    await expect(delayed).resolves.toEqual({ rejection: cancelled.reasonCode });
   });
 
   it.each(["cancel", "decline"] as const)("显式 %s 不能被同时携带的允许选项覆盖", async (action) => {
@@ -408,6 +512,23 @@ describe("无反向 RPC 的安装确认与 MCP 发布", () => {
     expect(registry.has(installId)).toBe(false);
     expect(events.at(-1)?.payload).toMatchObject({ decision: "cancel" });
     publishing.reject(new Error("late publish failure"));
+    await nextTurn();
+    expect(events).toHaveLength(2);
+  });
+
+  it("安装选择先于发布完成，此时断线也必须退出且不安装", async () => {
+    const { registry, events, confirm } = setup();
+    const publishing = deferred<void>();
+    const pending = confirm(async (event) => {
+      events.push(event);
+      if (event.type === SessionEventType.PluginInstallRequested) await publishing.promise;
+    });
+    expect(registry.resolve(installId, { optionId: "install" }, "s", true, "turn")).toBe(true);
+    await nextTurn();
+    registry.disconnectConnection(new Error("disconnected"));
+    await expect(pending).rejects.toThrow("disconnected");
+    expect(events.at(-1)?.payload).toMatchObject({ decision: "cancel" });
+    publishing.resolve();
     await nextTurn();
     expect(events).toHaveLength(2);
   });

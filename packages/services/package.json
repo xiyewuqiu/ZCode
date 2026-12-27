@@ -11,6 +11,12 @@
       "default": "./src/project-storage/startup-entry.ts"
     },
     ".": "./src/index.ts",
+    "./context": {
+      "browser": "./src/context/context.ts",
+      "default": "./src/context/index.ts"
+    },
+    "./session": "./src/session/index.ts",
+    "./zcode-agent": "./src/zcode-agent/index.ts",
     "./cua-permission-broker": {
       "browser": null,
       "default": "./src/cua-permission-broker/index.ts"

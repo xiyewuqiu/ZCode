@@ -21,11 +21,15 @@ import {
   WORKSPACE_SESSION_GENERATION_CHANGED_ERROR_CODE,
   WORKSPACE_TASK_IDENTITY_CONFLICT_ERROR_CODE,
   type PublicZCodeErrorCode,
+  type RemoteTarget,
 } from "@zcode/shared";
-
-import type { RemoteTarget } from "@zcode/shared";
-import type { RemoteConnectionAction } from "@/lib/remoteConnectionPresentationTypes.js";
 import { getErrorMessage } from "@/lib/errorMessage.js";
+import type { RemoteConnectionAction } from "@/lib/remoteConnectionPresentationTypes.js";
+import {
+  readRemoteErrorCode,
+  REMOTE_CREDENTIALS_REQUIRED_ERROR_CODE,
+  REMOTE_WORKSPACE_DISCONNECTED_ERROR_CODE,
+} from "@/lib/remoteWorkspaceServiceError.js";
 
 export interface RemoteConnectionErrorPresentation {
   category: string;
@@ -100,18 +104,18 @@ export function classifyRemoteConnectionError(input: {
       category = "authentication";
       primaryAction = "edit-auth";
       break;
-    case "ZCODE_REMOTE_WORKSPACE_DISCONNECTED":
+    case REMOTE_WORKSPACE_DISCONNECTED_ERROR_CODE:
       category = "disconnected";
       titleId = "remote.conversation.sendUnavailable";
       primaryAction = "connect";
       break;
-    case "source-server-install-required":
+    case SOURCE_SERVER_INSTALL_REQUIRED_ERROR_CODE:
       primaryAction = "install";
       break;
-    case "source-server-upgrade-required":
+    case SOURCE_SERVER_UPGRADE_REQUIRED_ERROR_CODE:
       primaryAction = input.upgradeTarget === "controller" ? "update-desktop" : "update-server";
       break;
-    case "source-server-identity-change-pending":
+    case SOURCE_SERVER_IDENTITY_CHANGE_PENDING_ERROR_CODE:
       primaryAction = "confirm-identity";
       break;
     case "remote-host-not-found":
@@ -126,12 +130,12 @@ export function classifyRemoteConnectionError(input: {
     case "remote-permission-denied":
       primaryAction = "details";
       break;
-    case "remote-bind-canceled":
+    case REMOTE_BIND_CANCELED_ERROR_CODE:
     case "remote-connection-canceled":
       category = "canceled";
       primaryAction = "connect";
       break;
-    case "credentials-required":
+    case REMOTE_CREDENTIALS_REQUIRED_ERROR_CODE:
       category = "credentials";
       titleId = "remote.error.credentialsRequired";
       primaryAction = "credentials";
@@ -219,10 +223,7 @@ export function formatRemoteWorkspaceActionError(
   const fallback = getErrorMessage(
     error && typeof error === "object" && "message" in error ? error.message : error,
   );
-  const code =
-    error && typeof error === "object" && "code" in error && typeof error.code === "string"
-      ? error.code
-      : undefined;
+  const code = readRemoteErrorCode(error);
   // remote-connection-unknown 是兜底码：翻成「连接失败」会丢掉 message 里唯一有用的原因
   // （如 spawn wsl.exe ENOENT），这些出口又没有「详情」可看，所以保留原文。
   if (!code || !isPublicZCodeErrorCode(code) || code === "remote-connection-unknown") {
@@ -235,5 +236,5 @@ export function formatRemoteWorkspaceActionError(
 export function shouldShowStandaloneRemoteErrorToast(reasonCode: string | undefined): boolean {
   // 版本阻断由 Source management 权威状态生成带「立即更新」的操作 Toast。
   // 重连路径再弹一个无动作错误会变成重复且不可恢复的噪音。
-  return reasonCode !== "source-server-upgrade-required";
+  return reasonCode !== SOURCE_SERVER_UPGRADE_REQUIRED_ERROR_CODE;
 }

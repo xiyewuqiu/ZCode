@@ -61,7 +61,7 @@ export type {
 } from "./broadcast/broadcast.js";
 
 // ZCode task wrapper service — task 列表/置顶/归档等 app 侧包装状态入口。
-export { IZCodeTaskService } from "./session/zcodeTaskService.js";
+export { IZCodeTaskService } from "./session/index.js";
 export type {
   ZCodeArchivedTaskDeletionResult,
   ZCodeModelTrajectory,
@@ -77,8 +77,8 @@ export type {
   ZCodeTaskListSortBy,
   ZCodeTaskListWorkspaceScope,
   ZCodeTaskReadyOutcome,
-} from "./session/zcodeTaskService.js";
-export type { ZCodeTaskListItem } from "./session/zcodeTaskListTypes.js";
+} from "./session/index.js";
+export type { ZCodeTaskListItem, SessionRealtimePort } from "./session/index.js";
 
 export {
   IWindowControllerService,
@@ -102,30 +102,25 @@ export type {
 } from "./window-controller/windowController.js";
 
 // ZCode agent service — IZCodeAgentService is both a type (interface) and value (descriptor)
-export {
-  IZCodeAgentService,
-  type ZCodeAgentLocalRuntimeChildProcesses,
-  ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE,
-} from "./zcode-agent/zcodeAgent.js";
+export { IZCodeAgentService, ZCODE_AGENT_RUNTIME_UNAVAILABLE_CODE } from "./zcode-agent/index.js";
 export {
   isZCodeAgentModelSelectionBasisUnsupportedError,
   ZCodeAgentModelSelectionBasisUnsupportedError,
   isZCodeAgentMcpStatusModeUnsupportedError,
   ZCODE_AGENT_MCP_STATUS_MODE_UNSUPPORTED_ERROR_CODE,
   ZCodeAgentMcpStatusModeUnsupportedError,
-} from "./zcode-agent/zcodeAgentErrors.js";
+} from "./zcode-agent/index.js";
 export type {
   ZCodeAgentConnectionScope,
   ZCodeAgentV4ClientMode,
   ZCodeAgentV4ConnectionContext,
-} from "./zcode-agent/zcodeAgentConnectionScope.js";
-export type {
   ZCodeAgentAttachmentBeginParams,
   ZCodeAgentAttachmentChunkParams,
   ZCodeAgentAttachmentTerminalParams,
   ZCodeAgentCreateSessionParams,
   ZCodeAgentCuaPermissionObservation,
   ZCodeAgentInitializeResult,
+  ZCodeAgentLocalRuntimeChildProcesses,
   ZCodeAgentStorageStartupSnapshot,
   ZCodeAgentRuntimeExitedEvent,
   ZCodeAgentRuntimeLifecycleEvent,
@@ -142,7 +137,7 @@ export type {
   ZCodeAgentSetModelParams,
   ZCodeAgentSetThoughtLevelParams,
   ZCodeAgentWorkspaceTarget,
-} from "./zcode-agent/zcodeAgent.js";
+} from "./zcode-agent/index.js";
 
 // ZCode session service — app-facing session facade without ZCode Agent naming.
 export { IZCodeSessionService } from "./zcode-session/zcodeSession.js";
@@ -189,19 +184,16 @@ export type { ProjectMemoryFileSummary, ProjectMemoryWorkspaceSummary } from "./
 
 // OutputStyle service — IOutputStyleService is both a type (interface) and value (descriptor).
 export { IOutputStyleService } from "./output-style/outputStyle.js";
-export type { SessionRealtimePort } from "./session/sessionRealtimePort.js";
 
-// Context Engine service — 根入口只导出 browser-safe descriptor 与类型；工厂留在 @zcode/services/node。
+// 两个 index 都导出 Node 工厂。这里只通过它们收口类型，描述符必须走浏览器安全入口。
 export { IContextService } from "./context/context.js";
-export type { ContextService, CreateContextServiceOptions } from "./context/contextService.js";
-
-// Prompt Enhancer service — 根入口只导出 browser-safe descriptor 与类型；工厂留在 @zcode/services/node。
+export type { ContextService, CreateContextServiceOptions } from "./context/index.js";
 export { IPromptEnhancerService } from "./prompt-enhancer/promptEnhancer.js";
 export type {
   CreatePromptEnhancerServiceOptions,
   PromptEnhancerService,
   PromptEnhancerTextGenerator,
-} from "./prompt-enhancer/promptEnhancerService.js";
+} from "./prompt-enhancer/index.js";
 
 // FileWatcher service — IFileWatcherService is both a type (interface) and value (descriptor)
 export { IFileWatcherService } from "./fileWatcher/fileWatcher.js";
@@ -213,7 +205,7 @@ export { IUsageStatsService } from "./usage-stats/usageStats.js";
 // StorageRootSpec 随契约再导出：desktop 的 Worker 协议按 contract.ts 的口径只从 services 入口取类型。
 export type { IStorageService, StorageRootSpec } from "./storage/contract.js";
 
-export { isValidCronExpr } from "./session/automationCronValidation.js";
+export { isValidCronExpr } from "./session/index.js";
 
 // Skills service — ISkillsService is both a type (interface) and value (descriptor)
 export { ISkillsService } from "./skills/skills.js";

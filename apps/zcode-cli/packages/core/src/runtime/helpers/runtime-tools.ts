@@ -24,10 +24,10 @@ import {
   resolveRuntimeDisallowedTools,
   resolveRuntimeDynamicWorkflowToolsIncluded,
 } from "./tool-allowlist.js";
-import { isStaleBranchRuntimeTaskEvent } from "../methods/runtime-command-generation.js";
+import { isStaleBranchRuntimeTaskEvent } from "../methods/queue/generation.js";
 import { resolveEnabledProjectMemoryRoot } from "./project-memory.js";
 import { sessionHasLoadedSkill } from "../../agent/loaded-skills.js";
-import { claimToolRegistry } from "../../tool/index.js";
+import { claimToolRegistry, ToolRegistryImpl, type ToolEntry } from "../../tool/index.js";
 import { sessionControlForRuntime } from "../../tool/session-control/contract.js";
 import {
   createMcpServerWaitPort,
@@ -102,29 +102,7 @@ function registerRuntimeBuiltInTools(runtime: AgentRuntimeInternal, deps: AgentR
   );
   runtime.sessionControlKind = sessionControl?.kind;
   const browserUseEnabled = resolveRuntimeBrowserUseEnabled(runtime, deps);
-  // 首次注入的目录也可能预装了全量内置工具。注册只会追加或覆盖，过滤掉的旧能力
-  // 不会自行消失。以实际通过全部门的注册为准，只撤掉剩余内置名，不清空自定义项。
-  const preloaded = deps.toolRegistry ? new Set<string>() : undefined;
-  if (preloaded) {
-    for (const { metadata } of builtInTools) {
-      if (runtime.registry.has(metadata.name)) preloaded.add(metadata.name);
-    }
-  }
-  const target: Pick<AgentRuntimeInternal["registry"], "register"> = preloaded?.size
-    ? {
-        register(entry, options) {
-          const name = entry.metadata.name;
-          // 先过本实例全部门，再按只读定义身份去重。不同变体或已撤销的别名仍交给 registry。
-          if (
-            preloaded.delete(name) &&
-            runtime.registry.get(name) === entry &&
-            !entry.aliases?.some((alias) => !runtime.registry.has(alias))
-          ) return;
-          runtime.registry.register(entry, options);
-        },
-      }
-    : runtime.registry;
-  registerBuiltInTools(target, {
+  const options = {
     bashTimeoutPolicy: runtime.config.bashTimeoutPolicy,
     includeSkill: Boolean(runtime.skillPort),
     includeAgent: Boolean(runtime.subagentPort),
@@ -167,9 +145,35 @@ function registerRuntimeBuiltInTools(runtime: AgentRuntimeInternal, deps: AgentR
     // ResumeWorkflowRun 已免确认但因「child 内不得再编排」仍在列）在 helper
     // 里与 turn 级名单合并，见 tool-allowlist.ts 的根因注释。
     disallowedTools: resolveRuntimeDisallowedTools(runtime.config),
-  });
-  if (preloaded) {
-    for (const name of preloaded) runtime.registry.unregister(name);
+  };
+  const registry = runtime.registry;
+  if (!deps.toolRegistry && deps.workflowSubmitSchema === undefined && registry instanceof ToolRegistryImpl) {
+    // 先按本次端口和权限筛选，再复用索引。只收集声明，不把 deps、回调或 actor schema 交给缓存。
+    const entries: ToolEntry[] = [];
+    registerBuiltInTools({ register: (entry) => entries.push(entry) }, options);
+    registry.initializeBuiltIns(entries);
+  } else if (deps.toolRegistry) {
+    // 注入目录可能预装了全量内置工具。只撤销未通过门的旧能力，保留自定义工具和注册顺序。
+    const preloaded = new Set<string>();
+    for (const { metadata } of builtInTools) {
+      if (registry.has(metadata.name)) preloaded.add(metadata.name);
+    }
+    registerBuiltInTools({
+      register(entry, flags) {
+        const name = entry.metadata.name;
+        // 默认目录的 get 返回只读视图，定义身份与别名恢复由 register 自己核对。
+        if (
+          preloaded.delete(name) &&
+          !(registry instanceof ToolRegistryImpl) &&
+          registry.get(name) === entry &&
+          !entry.aliases?.some((alias) => !registry.has(alias))
+        ) return;
+        registry.register(entry, flags);
+      },
+    }, options);
+    for (const name of preloaded) registry.unregister(name);
+  } else {
+    registerBuiltInTools(registry, options);
   }
   return { browserUseEnabled, sessionControl };
 }
@@ -298,6 +302,9 @@ function createRuntimeToolExecutor(
   hookRunner: HookRunner | undefined,
   { browserUseEnabled, sessionControl }: ReturnType<typeof registerRuntimeBuiltInTools>,
 ): ToolExecutor {
+  // 宿主可能复用 deps 创建下一个 Agent。执行期不能再从原对象读取另一实例的写入根，
+  // 也不应为这一个字段让回调持有整份启动依赖；未指定时仍使用本实例冷恢复后的配置。
+  const { memoryRoot } = deps;
   return createToolExecutor({
     agentTelemetry: runtime.agentTelemetry.port,
     agentTelemetryActorKind: runtime.agentTelemetry.actorKind,
@@ -392,8 +399,7 @@ function createRuntimeToolExecutor(
     contextIndexRoot: runtime.config.contextIndexRoot,
     indexWorkspaceRoot: runtime.config.subagentContext?.indexWorkspaceRoot,
     runtimeShutdownSignal: runtime.shutdownSignal,
-    getMemoryRoot: () =>
-      deps.memoryRoot ?? resolveEnabledProjectMemoryRoot(runtime.config, runtime.workspaceRoot),
+    getMemoryRoot: () => memoryRoot ?? resolveEnabledProjectMemoryRoot(runtime.config, runtime.workspaceRoot),
     runtimeScope: runtime.config.taskType === "subagent_child" ? "subagent" : "main",
     syncSubagent:
       runtime.config.taskType === "subagent_child" &&

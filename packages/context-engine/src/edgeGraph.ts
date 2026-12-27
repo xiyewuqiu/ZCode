@@ -1,5 +1,6 @@
 import type { ContextEdge, ContextEngineLogger, ContextSymbol } from "./contract.js";
 import { yieldToEventLoop } from "./async.js";
+import { reconcileEdgeTargets } from "./edgeReconcile.js";
 import type { ExtractedReferenceDraft } from "./extract/index.js";
 import { createWorkspaceEdgeResolver, type FileReferenceInput, type WorkspaceEdgeResolver } from "./imports.js";
 import { loadAllFilesForGraph, loadAllSymbolsGroupedByFile } from "./sqliteQueries.js";
@@ -19,6 +20,38 @@ export interface EdgeRebuildInput {
   logger: ContextEngineLogger;
   /** true 表示本代已被 pause/cancel 或持久 generation 作废。 */
   isInterrupted?: () => boolean;
+}
+
+export interface EdgePassChanges {
+  updatedFiles: readonly string[];
+  removedFiles: readonly string[];
+  shouldRebuildAll: boolean;
+  /** 本轮全扫的覆盖事实；增量批次不能推断整仓是否截断。 */
+  fullScanTruncated?: boolean;
+  /** 来自本批写入者，同时复核运行令牌、授权和持久构建代。 */
+  isInterrupted: () => boolean;
+}
+
+/** 文件事务已提交，完成代尚未签发。先替换已解析的源边，再重绑受影响的未变调用方。 */
+export async function rebuildEdgesAfterPass(input: EdgeRebuildInput & EdgePassChanges): Promise<void> {
+  const { store, refsByFile, updatedFiles, removedFiles, shouldRebuildAll, isInterrupted } = input;
+  const changedFiles = [...updatedFiles, ...removedFiles];
+  if (isInterrupted() || (!changedFiles.length && !shouldRebuildAll)) return;
+  const edgeInput = { ...input, knownGoModulePath: store.getMeta("go_module_path") };
+  if (shouldRebuildAll) {
+    await rebuildWorkspaceEdges(edgeInput);
+    if (isInterrupted() || changedFiles.length === 0) return;
+    // 大批量更新也走整图分支，但只替换 refs 已知的源。只有全部文件均已解析，才可跳过重绑，
+    // 避免用同名导出的推断覆盖显式 import。完成前的持久标记仍可能属于上次截断，只认本轮覆盖。
+    if (input.fullScanTruncated === false && store.getMeta("failed_file_count") === "0" &&
+        refsByFile.size === store.getFileCount()) return;
+  }
+  const symbolsByFile = loadAllSymbolsGroupedByFile(store);
+  if (!shouldRebuildAll && updatedFiles.length) {
+    await rebuildEdgesForSubset({ ...edgeInput, sourceFiles: updatedFiles, symbolsByFile });
+  }
+  // 配置解析会让出执行权；暂停或外部抢代可能恰好发生在子集写入和重绑之间。
+  if (!isInterrupted()) reconcileEdgeTargets({ store, symbolsByFile, changedFiles, isInterrupted });
 }
 
 // 解析窗口与写锁预算分开：解析要摊薄目录/导出表的构造成本，写入则要及时让出事件循环。

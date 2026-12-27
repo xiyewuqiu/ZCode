@@ -24,9 +24,8 @@ import {
   noteFileTouchConflicts,
   registerFileTouchSession,
   registerRuntimeFileTouchSession,
-  type FileTouchConflict,
-  type FileTouchTarget,
-} from "../src/runtime/file-touch/contract.js";
+} from "../src/runtime/file-touch/runtime.js";
+import type { FileTouchConflict, FileTouchTarget } from "../src/runtime/file-touch/contract.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 import { createTestModelFactory } from "./test-runtime-model.js";

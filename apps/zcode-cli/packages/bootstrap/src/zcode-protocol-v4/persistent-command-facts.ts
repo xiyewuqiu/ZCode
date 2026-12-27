@@ -202,7 +202,16 @@ export async function loadPersistentCommandFacts(
     child: new Map(),
     discarded: new Map(),
   };
-  const identities = new Map<string, string>();
+  const byCommand = new Map<string, SessionInputRecord>();
+  const consumed: Consumption = new Map();
+  for (const record of inputs) {
+    if (record.sessionID !== sessionId) continue;
+    const commandId = inputSourceCommandId(record);
+    if (!commandId) continue;
+    // session_input 是按主键更新的当前态，不是可按时间取最后一项的事件流。
+    if (byCommand.has(commandId)) throw new Error(COMMAND_QUERY_UNAVAILABLE_REASON);
+    byCommand.set(commandId, record);
+  }
 
   for (const entry of entries) {
     if (entry.sessionID !== sessionId || entry.type !== V4_COMMAND_FACT_SESSION_ENTRY) continue;
@@ -213,8 +222,13 @@ export async function loadPersistentCommandFacts(
       throw new Error(COMMAND_QUERY_UNAVAILABLE_REASON);
     }
     const ack = commandAck(data?.ack, metadata);
-    if (!matchesReceiptKey(metadata, sessionId, ack.commandId)) throw new Error(COMMAND_QUERY_UNAVAILABLE_REASON);
-    mergeLoadedFact(facts, identities, source, ack);
+    const expectedId = `${ENTRY_PREFIX}${source}:${sessionId}:${ack.commandId}`;
+    // 老版本主键未带 session；仍要求行归属和回执命令精确一致，不能把半写的键转借给另一条命令。
+    if (!matchesReceiptKey(metadata, sessionId, ack.commandId) ||
+        (entry.id.startsWith(ENTRY_PREFIX) && entry.id !== expectedId && entry.id !== `${ENTRY_PREFIX}${source}:${ack.commandId}`)) {
+      throw new Error(COMMAND_QUERY_UNAVAILABLE_REASON);
+    }
+    mergePersistentFact(facts, source, ack);
   }
 
   // 历史 entry 也可能是裸 marker。先复核所有摘要，再按证据强度去重，不受 entry 顺序影响。
@@ -229,54 +243,66 @@ export async function loadPersistentCommandFacts(
     for (const part of parts) {
       const commandId = timelineCommandId(sessionId, info, part);
       if (!commandId) continue;
-      // 同次操作的展示 marker 只能补缺，不能把 child 的 sessionId 或终态 ACK 降成裸 accepted。
-      if (facts.timeline.has(commandId) || facts.child.has(commandId)) continue;
-      mergeLoadedFact(facts, identities, "timeline", {
-        commandId,
-        status: "accepted",
-        revisionAtDecision: 0,
-      });
+      const record = byCommand.get(commandId);
+      if (part.type === "timeline" && part.timelineType === "context_compaction" && (!record || record.kind === "compact")) {
+        noteCompactConsumption(consumed, sessionId, info, part);
+        if (!record && !consumed.has(commandId)) consumed.set(commandId, null);
+      }
+      // 有账本的输入统一等全部消费候选收齐后裁决。展示分片不证明用户输入已进入 transcript。
+      if (record || facts.timeline.has(commandId) || facts.child.has(commandId)) continue;
+      mergePersistentFact(facts, "timeline", { commandId, status: "accepted", revisionAtDecision: 0 });
     }
     const commandId = info.anchor?.sourceCommandId;
-    if (!commandId) continue;
+    if (!commandId || !realUser(info)) continue;
+    const record = byCommand.get(commandId);
+    if (record && matchesConsumption(record, info, commandId)) noteConsumption(consumed, commandId, info.id);
+    if (record && (record.status !== "promoted" || record.kind === "compact")) continue;
     const receipt = facts.timeline.get(commandId) ?? facts.child.get(commandId);
-    mergeLoadedFact(
-      facts,
-      identities,
-      "transcript",
-      receipt ?? { commandId, status: "accepted", revisionAtDecision: 0 },
-    );
+    mergePersistentFact(facts, "transcript", receipt ?? { commandId, status: "accepted", revisionAtDecision: 0 });
   }
 
-  for (const record of inputs) {
-    if (record.sessionID !== sessionId) continue;
-    const commandId = inputSourceCommandId(record);
-    if (!commandId) continue;
-    const input = inputCommandFact(record, commandId);
+  for (const [commandId, messageId] of consumed) {
+    if (messageId || byCommand.has(commandId)) continue;
     const marker = facts.timeline.get(commandId);
-    if (marker?.status === "accepted" && !marker.result && record.status !== "admitted" && input.status === "failed") {
-      // 展示分片不能把账本中明确失败、取消或重启丢弃的输入改判为成功。
-      facts.timeline.delete(commandId);
+    if (marker && admissionOnly(marker)) {
+      facts.timeline.set(commandId, {
+        commandId, status: "failed", reasonCode: OUTCOME_UNKNOWN, revisionAtDecision: marker.revisionAtDecision,
+        ...(marker.requestIdentity ? { requestIdentity: marker.requestIdentity } : {}),
+      });
     }
-    // 已提交的行、marker 和 child 优先。只合并原始接纳摘要，不根据已编辑的队列内容重算请求。
-    const committedSource = (Object.keys(facts) as PersistentCommandFactSource[]).find(
-      (source) => facts[source].has(commandId) && source !== "discarded",
-    );
-    const committed = committedSource ? facts[committedSource].get(commandId) : undefined;
-    if (committed && committedSource) {
-      // 合并摘要会替换 Map 中的对象，不能随后再向旧引用补写 promotion 结果。
-      const result = committed.status === "accepted" && !committed.result && input.status === "accepted"
-        ? input.result : undefined;
-      if (input.requestIdentity || result) {
-        mergeLoadedFact(facts, identities, committedSource, {
-          ...committed,
-          ...(input.requestIdentity ? { requestIdentity: input.requestIdentity } : {}),
-          ...(result ? { result } : {}),
-        });
+  }
+  for (const [commandId, record] of byCommand) {
+    const ledger = inputCommandFact(record, commandId);
+    const messageId = consumed.get(commandId);
+    // 只补读已提交的唯一消费目标；显式 failed/outcomeUnknown 是终态，不能再靠历史消息翻案。
+    const input = record.status === "admitted" && messageId
+      ? consumedInputFact(record, {
+          commandId, revisionAtDecision: 0,
+          ...(ledger.requestIdentity ? { requestIdentity: ledger.requestIdentity } : {}),
+        }, messageId)
+      : ledger;
+    // 即使随后要移除旧接纳投影，也要先核对并保留它携带的原始摘要。
+    mergePersistentFact(facts, "discarded", input);
+    if (input.status === "failed") {
+      for (const source of ["transcript", "timeline", "child"] as const) {
+        const old = facts[source].get(commandId);
+        if (old && admissionOnly(old)) facts[source].delete(commandId);
       }
+    }
+    const source = facts.transcript.has(commandId) ? "transcript"
+      : facts.timeline.has(commandId) ? "timeline"
+      : facts.child.has(commandId) ? "child" : undefined;
+    const receipt = source && facts[source].get(commandId);
+    if (receipt && !admissionOnly(receipt)) {
+      facts.discarded.delete(commandId);
       continue;
     }
-    mergeLoadedFact(facts, identities, "discarded", input);
+    if (input.status !== "accepted") continue;
+    const target = messageId ? (record.kind === "compact" ? "timeline" : "transcript") : source;
+    if (!target) continue;
+    if (receipt) mergePersistentFact(facts, target, receipt);
+    mergePersistentFact(facts, target, input);
+    facts.discarded.delete(commandId);
   }
 
   return Object.fromEntries(
@@ -301,17 +327,21 @@ export async function settleCompactCommandInput(
     inputSourceCommandId(input) !== commandId
   )
     return;
-  const messages = await store.messages({ sessionID: sessionId });
-  const marker = messages.findLast(({ info, parts }) =>
-    parts.some((part) => timelineCommandId(sessionId, info, part) === commandId),
-  );
+  const messages = await store.messages({ sessionID: sessionId, contentProfile: "index" });
+  const receipts: Consumption = new Map();
+  for (const { info, parts } of messages) {
+    for (const part of parts) {
+      if (timelineCommandId(sessionId, info, part) === commandId) noteCompactConsumption(receipts, sessionId, info, part);
+    }
+  }
+  const messageId = receipts.get(commandId);
   // 已命中待结算账本时，缺少写能力不能用可选链伪装成已提交；真实写错直接向上传播。
-  if (marker) {
+  if (messageId) {
     if (!store.markSessionInputPromoted) throw new Error(FACT_STORE_UNAVAILABLE);
     await store.markSessionInputPromoted({
       id: inputId,
       sessionID: sessionId,
-      promotedMessageID: marker.info.id,
+      promotedMessageID: messageId,
     });
   } else {
     if (!store.settleSessionInput) throw new Error(FACT_STORE_UNAVAILABLE);
@@ -319,7 +349,7 @@ export async function settleCompactCommandInput(
       id: inputId,
       sessionID: sessionId,
       status: "failed",
-      reason: "compact_terminal_without_marker",
+      reason: OUTCOME_UNKNOWN,
     });
   }
 }
@@ -341,7 +371,7 @@ export async function savePersistentCommandFact(
   const now = Date.now();
   await store.saveSessionEntry({
     // session_entry.id 是全库主键；与 fork 原子提交一致，不能让别的会话同名命令覆盖回执。
-    id: `v4_command_fact:${source}:${sessionId}:${wireAck.commandId}`,
+    id: `${ENTRY_PREFIX}${source}:${sessionId}:${wireAck.commandId}`,
     sessionID: sessionId,
     type: V4_COMMAND_FACT_SESSION_ENTRY,
     time: { created: now, updated: now },

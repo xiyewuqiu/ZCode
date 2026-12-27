@@ -2,24 +2,32 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SessionId, TodoItem } from "@zcode/contracts";
 import { decodeTodoRow } from "../codecs.js";
 import type { TodoRow } from "../rows.js";
-import { assertSessionWritable, isSessionPermanentlyDeleted, touchSession } from "./sessions.js";
+import {
+  assertSessionWritable,
+  isSessionPermanentlyDeleted,
+  readInSnapshot,
+  touchSession,
+} from "./sessions.js";
 
 export async function readTodos(
   db: DatabaseSync,
   input: { sessionID: SessionId },
 ): Promise<TodoItem[]> {
-  if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
-  const rows = db
-    .prepare(
-      `
-      select * from todo
-      where session_id = ?
-      order by position asc
-      `,
-    )
-    .all(input.sessionID) as unknown as TodoRow[];
+  // 删除屏障与正文必须来自同一 SQLite snapshot，避免墓碑提交夹在两次读取之间。
+  return readInSnapshot(db, () => {
+    if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
+    const rows = db
+      .prepare(
+        `
+        select * from todo
+        where session_id = ?
+        order by position asc
+        `,
+      )
+      .all(input.sessionID) as unknown as TodoRow[];
 
-  return rows.map(decodeTodoRow);
+    return rows.map(decodeTodoRow);
+  });
 }
 
 export interface UpdateTodosJournalHook {

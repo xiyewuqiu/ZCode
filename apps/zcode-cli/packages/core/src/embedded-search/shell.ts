@@ -1,11 +1,9 @@
 import type { ExecutionShellSelection } from "@zcode/contracts";
+import { isEmbeddedSearchBranchEnabled } from "./capability.js";
 
-// provider-visible embedded branch 已默认开启；执行层仅在明确支持 POSIX
-// shell function 的 session shell 中注入 find()/grep() alias。
-const ENABLE_EMBEDDED_SEARCH_BASH_PRELUDE = true;
-
+// provider-visible embedded branch 与执行层共享同一个门禁；shell selection 只决定是否支持 function 注入。
 export function shouldInjectEmbeddedSearchBashPrelude(): boolean {
-  return ENABLE_EMBEDDED_SEARCH_BASH_PRELUDE;
+  return isEmbeddedSearchBranchEnabled();
 }
 
 export function supportsEmbeddedSearchShellSelection(

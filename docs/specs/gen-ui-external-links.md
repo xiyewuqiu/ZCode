@@ -1,5 +1,7 @@
 # Gen UI 外部链接
 
+> 状态：Desktop 沙箱与页面宿主已接入（2026-12-27）。[guest bridge](../../packages/desktop/src/renderer/src/plugin-sandbox/genUi.ts) 转发手势，[页面宿主](../../packages/ui/src/gen-ui/adapters/page.ts)裁决当前可见实例；与[读取 HTML](./gen-ui-output-directory.md)是两种能力。
+
 ## 目标与范围
 
 Gen UI 中的普通 `<a href="https://example.com/subscribe">` 可直接跳转；需要脚本控制时，提供 `window.zcode.openExternal({ href })`，返回 `Promise<void>`。两个入口复用同一条宿主链路，不增加其他页面 API。
@@ -35,4 +37,4 @@ sequenceDiagram
 
 夹具通过 Electron 原生键盘输入登记手势，再用 CDP 可信点击/Enter 命中嵌套 iframe（CDP 本身不触发 Electron `input-event`）。最终平台 opener 被记录器替换，验证请求路由与失败传播，不启动系统浏览器。自动化覆盖不等同于实际浏览器启动或各操作系统的人工输入验收。
 
-执行 `pnpm typecheck`、`pnpm lint`、架构门禁与 `node packages/desktop/scripts/gen-ui-e2e.mjs`。实际平台覆盖与无法运行的检查记录在提交说明中。
+[Electron 外链夹具](../../packages/desktop/scripts/gen-ui-fixture/external-links-checks.ts)是路由验收入口。类型、Lint 与架构检查归 [Verify](../ci/verify-gate.md)，不替代系统浏览器实机验证。

@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES } from "@zcode/shared";
 import type { RunContext } from "@zcode/shared-types";
 import { run } from "../src/run.js";
 import type { RunDependencies } from "../src/run.js";
-import { createCommandCenter, listSlashCommandSuggestions } from "../src/command-center.js";
+import {
+  createCommandCenter,
+  formatSlashCommandHelp,
+  listSlashCommandSuggestions,
+  parseSlashCommand,
+} from "../src/command-center.js";
 import type { CommandCenterApp, CommandCenterDeps } from "../src/command-center.js";
 import { createTuiSubmitPrompt } from "../src/tui-prompt-handler.js";
 import { WORKFLOW_DISABLED_NOTICE, WORKFLOW_MODE_SCOPE_ERROR } from "../src/workflow-mode.js";
@@ -295,6 +301,129 @@ for (const mode of ["onDemand", "alwaysOn"] as const) {
     assert.ok(names.includes("workflow"));
   });
 }
+
+for (const locale of ["en-US", "zh-CN"] as const) {
+  for (const workflowMode of ["disabled", "onDemand", "alwaysOn"] as const) {
+    test(`${locale} --help follows the ${workflowMode} TUI registry without workspace discovery`, async () => {
+      const ctx = createContext([
+        "--help",
+        "--locale",
+        locale,
+        ...(workflowMode === "disabled" ? [] : ["--workflow-mode", workflowMode]),
+      ]);
+      const { deps, seen } = createRecordingDeps();
+      let discoveries = 0;
+      deps.listCustomCommands = async () => {
+        discoveries++;
+        throw new Error("Global help must not load custom commands");
+      };
+      assert.equal(await run(ctx, deps), 0);
+      assert.equal(discoveries, 0);
+      assert.deepEqual(seen, []);
+      const help = ctx.stdout.output();
+      const rows = help
+        .split("\n")
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith("/"));
+      const suggestions = listSlashCommandSuggestions(undefined, { workflowMode });
+      const names = suggestions.map((entry) => entry.name);
+      assert.deepEqual(rows.map((line) => line.slice(1).split(/\s/)[0]), names);
+      assert.equal(names.includes("workflow"), workflowMode !== "disabled");
+      assert.ok(names.includes("enhance") && names.includes("dwf") && !names.includes("plan"));
+      const slashHelp = formatSlashCommandHelp("", undefined, { workflowMode });
+      for (const [index, entry] of suggestions.entries()) {
+        assert.ok(rows[index]?.startsWith(`${entry.usage}  `), entry.usage);
+        assert.ok(slashHelp.includes(`- ${entry.usage}: ${entry.summary}`));
+      }
+      assert.match(help, /\bplan run\b/);
+      assert.match(help, /\bhooks trust\b/);
+      assert.match(help, /--service --list-sessions/);
+      assert.match(help, /--output-format/);
+      assert.match(help, locale === "zh-CN" ? /增强草稿/ : /Enhance the current prompt draft/);
+      assert.equal(ctx.stderr.output(), "");
+    });
+  }
+}
+
+test("positional help matches --help and bypasses cwd resolution", async () => {
+  const { deps, seen } = createRecordingDeps();
+  const flag = createContext(["--help", "--locale", "zh-CN", "--workflow-mode", "onDemand"]);
+  const command = createContext([
+    "--locale",
+    "zh-CN",
+    "--workflow-mode",
+    "onDemand",
+    "--cwd",
+    "ZCODE_MISSING_HELP_CWD",
+    "help",
+  ]);
+  assert.equal(await run(flag, deps), 0);
+  assert.equal(await run(command, deps), 0);
+  assert.equal(command.stdout.output(), flag.stdout.output());
+  assert.equal(command.stderr.output(), "");
+  assert.deepEqual(seen, []);
+});
+
+test("only /help appends workspace commands, not help or --help", async () => {
+  const { deps, seen } = createRecordingDeps();
+  let discoveries = 0;
+  deps.env = {};
+  deps.listCustomCommands = async () => {
+    discoveries++;
+    return {
+      commands: [{
+        allowedTools: [],
+        argumentHint: "[scope]",
+        description: "Review changes",
+        disableNonInteractive: false,
+        frontmatterKeys: [],
+        name: "review-changes",
+        path: "/workspace/.zcode/commands/review-changes.md",
+        rootPath: "/workspace/.zcode/commands",
+        scope: "project",
+        skills: [],
+        source: "zcode",
+      }],
+      diagnostics: [],
+      totalDiscovered: 1,
+    };
+  };
+  const flag = createContext(["--help"]);
+  const command = createContext(["help"]);
+  assert.equal(await run(flag, deps), 0);
+  assert.equal(await run(command, deps), 0);
+  assert.equal(command.stdout.output(), flag.stdout.output());
+  assert.doesNotMatch(flag.stdout.output(), /\/review-changes/);
+  assert.equal(discoveries, 0);
+
+  const prompt = createContext(["-p", "/help"]);
+  assert.equal(await run(prompt, deps), 0);
+  assert.equal(discoveries, 1);
+  assert.match(prompt.stdout.output(), /- \/review-changes \[scope\]: Review changes/);
+  assert.deepEqual(seen, []);
+});
+
+test("the registered names and aliases parse to the corresponding help entry", () => {
+  const suggestions = listSlashCommandSuggestions();
+  assert.deepEqual(
+    suggestions.map(({ name }) => name),
+    [...new Set([...BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES.map(({ name }) => name), "enhance"])],
+  );
+  for (const { aliases, name, usage } of suggestions) {
+    for (const rawName of [name, ...(aliases ?? [])]) {
+      const parsed = parseSlashCommand(`/${rawName.toUpperCase()}  arg`);
+      assert.ok(parsed?.type === "known", rawName);
+      assert.equal(parsed.name, name);
+      assert.equal(parsed.rawName, rawName);
+      assert.equal(parsed.args, "arg");
+      assert.equal(formatSlashCommandHelp(`/${rawName}`).split("\n")[0], usage);
+    }
+  }
+  assert.equal(parseSlashCommand("  /resume one"), null);
+  assert.equal(parseSlashCommand("  /enhance draft")?.type, "known");
+  assert.equal(parseSlashCommand("/plan")?.type, "unknown");
+  assert.equal(parseSlashCommand("/constructor")?.type, "unknown");
+});
 
 test("disabled: the suggestion list drops only /workflow", () => {
   const all = listSlashCommandSuggestions().map((entry) => entry.name);

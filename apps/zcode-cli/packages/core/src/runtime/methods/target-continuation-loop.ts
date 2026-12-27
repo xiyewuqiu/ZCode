@@ -7,7 +7,7 @@ import type { ContinueActiveTargetLoopOptions, TurnResult } from "../types.js";
 import { createRuntimeCommandId } from "../command-queue.js";
 import type { TargetContinuationLoopRuntimeCommand } from "../command-queue.js";
 import { executeTargetContinuationCommand } from "./target.js";
-import { enqueueCancellableRuntimeCommand } from "./runtime-command-submit.js";
+import { enqueueCancellableRuntimeCommand } from "./queue/submit.js";
 
 interface RunActiveTargetContinuationLoopOptions extends ContinueActiveTargetLoopOptions {
   yieldBeforeFirstContinue?: boolean;

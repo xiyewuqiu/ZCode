@@ -115,7 +115,17 @@ export function createExternalApiStdioServer(
 
   async function processLine(line: string): Promise<void> {
     // 握手失败或 dispose 后，同一数据块已排队的行也不能再调用服务。
-    if (signal.aborted || !line.trim()) return;
+    if (signal.aborted) return;
+    if (!line.trim()) {
+      // 修复原因（2026-12-27）：空行也是首帧边界的一部分，跳过它会让非 hello 数据绕过握手门禁。
+      if (!connection) {
+        return failAndStop(createExternalApiError(
+          EXTERNAL_API_ERROR_CODES.invalidRequest,
+          "First line must be a valid external-hello JSON message",
+        ));
+      }
+      return;
+    }
     let raw: unknown;
     try {
       raw = JSON.parse(line) as unknown;

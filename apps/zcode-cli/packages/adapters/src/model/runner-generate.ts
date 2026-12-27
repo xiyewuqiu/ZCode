@@ -20,7 +20,7 @@ import {
   normalizeSources,
   normalizeToolCalls,
   normalizeToolResults,
-  normalizeUsage,
+  normalizeFinishUsage,
 } from "./runner-normalization.js";
 import {
   isDevelopmentModelIOEnv,
@@ -227,7 +227,7 @@ export async function runGenerateText(input: {
       if (providerBusinessFinishError) {
         throw providerBusinessFinishError;
       }
-      const usage = normalizeUsage(result.totalUsage ?? result.usage);
+      const usage = normalizeFinishUsage(result);
       const toolCalls = normalizeToolCalls(result, input.logger);
       const toolResults = normalizeToolResults(result, toolCalls);
       const sources = normalizeSources(result);
@@ -627,15 +627,37 @@ export async function runGenerateText(input: {
 }
 
 function serializeStructuredOutput(result: unknown): string {
-  const output = (result as { output?: unknown }).output;
+  let output: unknown;
+  try {
+    output = (result as { output?: unknown }).output;
+  } catch (cause) {
+    throw invalidStructuredOutput(cause);
+  }
   if (output === undefined) {
-    throw new Error("Structured output is unavailable");
+    throw invalidStructuredOutput();
   }
-  const serialized = JSON.stringify(output);
-  if (serialized === undefined) {
-    throw new Error("Structured output is unavailable");
+
+  try {
+    const serialized = JSON.stringify(output);
+    if (serialized === undefined) {
+      throw invalidStructuredOutput();
+    }
+    return serialized;
+  } catch (cause) {
+    if (cause instanceof AiSdkModelAdapterError) throw cause;
+    throw invalidStructuredOutput(cause);
   }
-  return serialized;
+}
+
+function invalidStructuredOutput(cause?: unknown): AiSdkModelAdapterError {
+  return new AiSdkModelAdapterError(
+    ModelErrorCode.InvalidModelResponse,
+    "Model returned invalid structured output.",
+    {
+      ...(cause === undefined ? {} : { cause }),
+      context: { responseShape: "structured_output" },
+    },
+  );
 }
 
 function waitForGenerateTextOrAbort<T>(

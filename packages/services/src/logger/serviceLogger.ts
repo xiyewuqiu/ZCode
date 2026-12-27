@@ -15,6 +15,11 @@ export interface ServiceLogger {
   error: (traceId: TraceId | undefined, ...args: unknown[]) => void;
 }
 
+/** 协议回调和观察者只记录异常类型，不展开可能带有业务载荷的异常对象。 */
+export function getLogErrorName(error: unknown): string {
+  return error instanceof Error ? error.name : "UnknownError";
+}
+
 export function createServiceLogger(
   scope: string,
   options?: {
@@ -27,33 +32,24 @@ export function createServiceLogger(
   const pid = options?.pid ?? process.pid;
   const sink = options?.sink ?? console;
   const debugOption = options?.isDebugEnabled;
-  const resolveDebugEnabled: () => boolean =
+  const isDebugEnabled =
     typeof debugOption === "function"
       ? debugOption
-      : typeof debugOption === "boolean"
-        ? () => debugOption
-        : () => isEffectiveDevelopmentNodeEnv();
+      : () => debugOption ?? isEffectiveDevelopmentNodeEnv();
 
   function write(
-    level: "debug" | "info" | "warn" | "error",
+    level: keyof ServiceLogger,
     traceId: TraceId | undefined,
     ...args: unknown[]
   ): void {
-    // 服务层日志过去常被复用到 ZCode Agent 命名 logger，导致新 ZCode 路径继续依赖 ZCode Agent 目录。
-    // 这里把通用分级日志抽到独立模块，后续删除 ZCode Agent runtime 时不会牵连非 ZCode Agent 服务。
-    if (level === "debug" && !resolveDebugEnabled()) {
+    // 所有服务共用这一处开发环境判断；关闭 debug 时不构造前缀，也不访问输出方法。
+    if (level === "debug" && !isDebugEnabled()) {
       return;
     }
     const source = traceId ? `${scope}][trace:${traceId}` : scope;
-    const consoleFn =
-      level === "error"
-        ? sink.error
-        : level === "warn"
-          ? sink.warn
-          : level === "debug"
-            ? (sink.debug ?? sink.log)
-            : sink.log;
-    consoleFn(formatLogPrefix(source, pid), ...args);
+    const writeToSink =
+      level === "info" ? sink.log : level === "debug" ? (sink.debug ?? sink.log) : sink[level];
+    writeToSink(formatLogPrefix(source, pid), ...args);
   }
 
   return {

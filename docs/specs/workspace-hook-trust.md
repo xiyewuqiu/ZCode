@@ -1,52 +1,21 @@
 # Workspace Hook 手动 Trust 机制规格（Settings-centered）
 
-> **2026-08-13 持久信任简化修订：** 最新产品语义见
-> [`workspace-hook-trust-persistent-only.md`](./workspace-hook-trust-persistent-only.md)。
-> Workspace Hook 只保留精确声明的逐条持久 Trust。本文各规范章节已按当前 schema
-> 收敛；已废弃的授权状态机不再作为可执行的 NL→Code 输入。
+> 状态：持久信任、软门禁、受管 worktree 和直接入口绑定均有源码入口（2026-12-27）。§24、§29 是验收要求，§25 是旧版本记录，不代表本轮验收。通用 App 工厂与协议 Host 的 rollout 不同，见 §26。
+> 本文负责身份、摘要、执行与协议；[持久授权](./workspace-hook-trust-persistent-only.md)负责 Settings 行、提交与重验，[软门禁](./workspace-hook-trust-soft-gate.md)负责 turn 和会话图标。只允许精确声明的持久 Trust；临时放行、用户拒绝状态、停轮审核和补跑均已退役。
 
-> **交互模型（2026-08 当前事实）：** 发送 prompt 时若存在未信任 Hook，turn 不等待人工审核；
-> pending Hook 本轮产生 `HookRunBlocked` 并跳过，聊天底部显示提示条。用户主动进入 Hooks
-> 设置后只能逐条建立持久 Trust；已跳过的 SessionStart 不补跑。详细时序见
-> [`workspace-hook-trust-soft-gate.md`](./workspace-hook-trust-soft-gate.md)。
-
-| 字段      | 值                                                                                                                                                                                                                  |
-| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 状态      | 已实施；当前交互为 persistent-only + soft-gate，静态与自动化检查完成，最终真实 Desktop 人工验收由产品方执行                                                                                                         |
-| 日期      | 2026-08-07                                                                                                                                                                                                          |
-| 适用范围  | ZCode CLI Runtime、ZCode Protocol v4、Desktop/Web UI、Remote Workspace、Headless CLI                                                                                                                                |
-| 主要对象  | workspace/project 级 `zcode.json` 与 `.zcode/config.json` Hooks                                                                                                                                                     |
-| 安全基线  | 默认拒绝、显式授权、声明变化按条失效、策略拒绝优先                                                                                                                                                                  |
-| 关联文档  | `docs/security/deep-link-project-trust-boundary.md`；`docs/web-remote-control/web-remote-control-architecture.md`；`docs/web-remote-control/task-realtime-sync.md`；`docs/web-remote-control-task-command-queue.md` |
-| 交互方案  | `设置 → 钩子 → 工作区` 内完成审核；不使用任务页独立 Trust Dialog                                                                                                                                                    |
-| 交互 Demo | `docs/specs/workspace-hook-trust-demo.html`（历史原型，已由 persistent-only 规格取代）                                                                                                                              |
-| 人工验收  | `docs/testing/workspace-hook-trust-manual-acceptance.md`；fixture 由 `scripts/create-workspace-hook-trust-uat-fixture.mjs` 生成                                                                                     |
+适用 CLI、协议 V4、Desktop/Web、远程工作区及无交互入口。关联：[深链边界](../security/deep-link-project-trust-boundary.md)、[创建目录确认](./project-creation-folder-confirmation.md)、[人工验收](../testing/workspace-hook-trust-manual-acceptance.md)。[早期交互原型](./workspace-hook-trust-demo.html)仅作历史资料。
 
 ## 1. 摘要
 
-本节摘要描述当前实现；交互和状态以
-[`workspace-hook-trust-persistent-only.md`](./workspace-hook-trust-persistent-only.md) 与
-[`workspace-hook-trust-soft-gate.md`](./workspace-hook-trust-soft-gate.md) 为准。本文只描述当前
-持久 Trust 与 soft-gate 契约，不保留旧交互模型的规范性细节。
-
-安全基线、隔离 discovery、Trust domain、Runtime admission、Desktop/Mobile Review、Remote
-route、CLI/Headless、rollout 与 telemetry 已完成，并由 persistent-only 与 soft-gate 收敛为：
-
-- workspace/project Hook 声明由 Runtime discovery 规范化为 immutable snapshot，未 admission 前不能进入可执行路径；
-- Desktop 在 `设置 → 钩子 → 工作区` 展示 Hook 配置；未信任行只提供逐条持久“信任”，并将有效运行开关显示为关闭且不可操作；已信任行不显示额外 Trust 状态徽章；
-- 无 capable Host、旧客户端、stale generation、snapshot mismatch、Trust store 失败与配置 rebuild 失败均 fail closed；
-- Desktop continuous 与 Web/Mobile replayable 共享同一 Runtime review projection；response 绑定 task/run/remoteSession/runtime epoch，敏感命令只做 ACK query、不自动重放；
-- Headless 提供 exact status/review/grant/revoke 与 pretrust diagnostics；trusted rollout gate、脱敏 telemetry、安全/远控/用户文档和旧诊断迁移由 Phase 6 完成。
-
-本规格引入独立于普通 Hook 启用状态的 **Workspace Hook Trust Admission**，并明确采用 **Settings-centered** 交互：
+授权、配置和执行是三个独立问题。Settings 只展示静态持久记录；Runtime 按实际执行目录、声明、策略与 revision 决定本次能否运行。未获准的项目 Hook 不执行，普通任务不等待人工选择。
 
 1. 从项目配置中发现 Hook，但先不把它转换为可执行 callback；
 2. 对当前项目 Hook 声明形成不可变 `HookBundleSnapshot`；
 3. 为 bundle 计算 `bundleDigest`，同时为每条 Hook 声明计算 `hookDeclarationDigest`；
-4. 持久 Trust 以 `workspace identity + hook declaration digest` 为权限 key，支持逐条审核；
-5. 用户可在 `设置 → 钩子 → 工作区` 主动信任；若任一真实 project Hook dispatch 入口发现未审核声明，Runtime **不再停住 turn 或强制跳转设置页**——pending hook 本轮直接跳过（`HookRunBlocked`），turn 立即执行，聊天底部出现常驻提示条（N 个 Hook 待审核 + 去审核/忽略），用户主动点击才打开 Hooks 设置（详见软门禁 spec）；
-6. 设置界面对每条未信任声明只提供持久 `Trust`，信任与配置开关保持正交；
-7. 关闭设置界面或客户端 attachment 暂时断开不产生安全决定；提示条 dismiss 只是本地隐藏，不落盘；pending admission 可通过 continuous event 或 replayable snapshot 恢复。信任落盘只影响后续自然 Hook 事件，已经跳过的 SessionStart **不补跑**，最早在下一次真实 SessionStart 生效；
+4. 持久 Trust 以 `Trust identity + hookDeclarationDigest` 为权限 key，支持逐条审核；
+5. 真实 dispatch 遇到 pending 声明只产生 `HookRunBlocked`，不阻塞 turn、不跳转。可写会话在 composer 权限按钮右侧显示 Hook 图标；展开浮层后可选择「去审核」或「忽略」，也可直接进入 `设置 → 钩子 → 工作区`；
+6. 设置界面对可授权的未信任声明只提供持久 `Trust`，信任与配置开关保持正交；入口缺失或不可核验时不提供信任；
+7. 关闭设置界面或客户端 attachment 暂时断开不产生安全决定；Hook 图标 dismiss 只是本地隐藏，不落盘；pending admission 可通过 continuous event 或 replayable snapshot 恢复。信任落盘只影响后续自然 Hook 事件，已经跳过的 SessionStart **不补跑**，最早在下一次真实 SessionStart 生效；
 8. Hook 声明变化只使受影响的 declaration digest 失效；snapshot/bundle digest 仍用于保证 review 与 execution 一致；
 9. 无交互环境默认 fail closed，必须通过显式 CLI 命令预先建立精确 Trust；
 10. 企业/托管策略 deny 优先于任何用户授权；
@@ -82,11 +51,11 @@ Project hooks are pending workspace trust and remain blocked
   -> SessionStart Hook 在 startup 或 resume 路径执行 shell/process
 ```
 
-因此，新的 Trust 机制不能只在 renderer 设置页增加开关，也不能只在某一个 `turn.ts` 调用点临时判断。安全边界必须位于 **项目 Hook 从配置声明进入可执行 Runtime 之前，并覆盖所有 Hook dispatch 入口**。
+因此，新的 Trust 机制不能只在 renderer 设置页增加开关，也不能只在某一个 turn 调用点临时判断。安全边界必须位于 **项目 Hook 从配置声明进入可执行 Runtime 之前，并覆盖所有 Hook dispatch 入口**。
 
-### 2.2 设置页与 Runtime 语义不一致
+### 2.2 设置页与 Runtime 的不同职责
 
-Phase 1 的 Settings Service 与 Runtime Adapter 已复用同一 discovery/canonical resolver，能够展示项目 Hook snapshot、真实 configured gates、source provenance 与 `editable`。Runtime 的 executable patch 仍始终剥离项目 Hook，因此当前 UI 展示的是“已配置但未 admission”的状态，而不是可执行状态。
+Settings Service 与 Runtime Adapter 复用 discovery/canonical resolver。Settings 展示配置和精确持久记录，不持有执行权；Runtime 在可执行配置中剥离项目 Hook，并单独评估候选声明。
 
 新模型必须明确区分：
 
@@ -117,12 +86,7 @@ effectiveRunnable  本次上下文中是否实际允许执行
 
 V4 composer 会提前创建 draft session，但 draft prewarm 不执行 Hook。
 
-`SessionStart` 当前至少有两条真实执行路径：
-
-- `turn.ts` 调用 `runSessionStartHooks("startup", ...)`；
-- `resume.ts` 调用 `runSessionStartHooks("resume", ...)`。
-
-`runSessionStartHooks()` 的 matcher source 类型还预留了 `clear` 和 `compact`。虽然当前没有对应独立调用点，未来新增时必须自动继承 admission，不得成为旁路。
+`startup`、恢复时的 `resume` / `fork` 和压缩后的 `compact` 经过同一执行边界。`clear` 是预留 source；仅有类型不证明有独立调用点，见 §14.5。
 
 本规格不在 draft prewarm 阶段自动打开审核界面。用户可以提前在设置页主动审核；当任何可能 dispatch workspace Hook 的真实入口到达时，Runtime 必须先完成 admission，再允许匹配该 source/event 的项目 Hook 运行。
 
@@ -174,7 +138,7 @@ review binding、command 路由、Security Revision 载体和远控仍按 `works
 Workspace Hook 的授权只来自 user-owned Trust store 中的精确持久记录。`sessionId`、`taskId`、
 `runId`、`reviewFlowId` 与 `interactionId` 只用于把一次审核命令绑定到当前可信 Runtime 快照，
 不能扩大 Trust 的作用域。授权是否成立只取决于
-`workspace identity + hook declaration digest` 精确记录以及当前 policy/snapshot gate。
+`Trust identity + hookDeclarationDigest` 精确记录以及当前 policy/snapshot gate。
 
 compact、resume、fork、new task 与 subagent 均不得生成或继承额外授权；它们只能重新使用同一
 workspace identity 下仍匹配当前 declaration digest 的持久记录。受管 worktree 使用源仓库的
@@ -184,7 +148,7 @@ store bootstrap，并在读取完成前 fail closed。
 
 ### 3.6 Trust Record
 
-用户域安全存储中的持久记录，表示某个 `workspace identity + hook declaration digest` 已被用户选择信任。当前产品每次从 Hook 行建立一条精确记录。
+用户域安全存储中的持久记录，表示某个 `Trust identity + hookDeclarationDigest` 已被用户选择信任。当前产品每次从 Hook 行建立一条精确记录。
 
 ### 3.7 Admission
 
@@ -272,13 +236,13 @@ flowchart TD
     H -- "是" --> Q["产生 HookRunBlocked；跳过 pending Hook；turn 继续"]
     Q --> K["投影 pendingCount；会话提示可按需进入 Hooks 设置"]
     K --> L{"用户是否逐条点击 Trust?"}
-    L -- "是" --> J["创建/复用 immutable review generation，或走无 session pretrust RPC"]
+  L -- "是" --> J["创建/复用 immutable review generation，或按 §16.2 走 workspace grant"]
     J --> M["重验 identity + bundle + declaration，写 persistent record"]
     L -- "否/关闭/断连/超时" --> V["不写 Trust；pending admission 保持"]
     L -- "修改 editable toggle" --> U["原子写配置；generation n superseded"]
     U --> C2["重新 discovery，构建 Bn+1 与 generation n+1"]
     C2 --> F
-    M --> G
+  M --> R2["提升 revision；只影响下一次自然事件"]
     R --> Z["与 user/plugin/internal Hook 按 provenance 顺序执行"]
     P --> Z
     Q --> Z
@@ -301,7 +265,7 @@ flowchart TD
 - configured toggle mutation 成功提交后，旧 generation 被 `superseded` 并由新 generation 替换；
 - `WORKSPACE_HOOK_REVIEW_TIMEOUT_MS` 到期，仅使 immutable request 过期，不写任何用户决定；
 - session 明确取消/删除；
-- Runtime/Host 进程终止。进程终止不伪造用户决定；后续 resume 必须重新 discovery/evaluate，并创建新的 interactionId。
+- Runtime/Host 进程终止。后续 resume 重新 discovery/evaluate，用户再次请求审核时才生成新的 interactionId。
 
 ### 7.2 审核中 Toggle 的原子替换
 
@@ -334,7 +298,7 @@ acquire workspace review mutation lock
 
 ### D1. Trust 粒度
 
-**采纳：** `workspace identity + hook declaration digest`，只支持逐条持久 Trust。
+**采纳：** `Trust identity + hookDeclarationDigest`，只支持逐条持久 Trust。
 
 辅助标识：`bundleDigest` 用于冻结完整快照、关联 pending request、校验 response 和执行一致性，但不是允许未来 bundle 整体变化的永久授权。
 
@@ -350,16 +314,9 @@ acquire workspace review mutation lock
 
 **采纳：** 信任操作统一发生在 `设置 → 钩子 → 工作区`。任何真实 workspace Hook dispatch
 入口发现 pending 声明时，本轮只产生 `HookRunBlocked` 并继续 turn；Host 不阻塞 turn、
-不强制打开设置。会话提示条允许用户主动进入同一 Hooks 设置。
+不强制打开设置。用户从 composer Hook 图标浮层选择「去审核」后才导航。
 
-当前必须覆盖：
-
-- startup：`turn.ts -> runSessionStartHooks("startup")`；
-- resume：`resume.ts -> runSessionStartHooks("resume")`；
-- 其他 Hook events 的每次 dispatch；
-- 未来接入的 `clear` / `compact` SessionStart source。
-
-推荐把 SessionStart admission 下沉到共享的 `runSessionStartHooks(source, ...)` 前置路径，而不是只在 `turn.ts` 打补丁，从结构上避免 resume/未来 source 绕过。
+实际调用点与预留 source 见 §14.5；其他 Hook event 的每次 dispatch 也要过 §14.6。
 
 不采用任务聊天页的独立 Trust Dialog。
 
@@ -387,9 +344,9 @@ V1 不提供 `Always trust this workspace`，也不提供对未来新增 Hook �
 - configured toggle 与 Trust 分离，避免“开关一开就执行未知代码”；
 - 所有动作都映射到清晰、可测试、可撤销的状态。
 
-### D4. 拒绝后的任务行为
+### D4. 未获准时的任务行为
 
-**采纳：** 任务继续，只跳过 project Hook。
+**采纳：** 未授权只跳过对应项目 Hook，任务继续；不产生“用户拒绝”的持久记录。已获准后的执行错误另按 §14.6 处理。
 
 理由：
 
@@ -423,7 +380,7 @@ V1 不提供 `Always trust this workspace`，也不提供对未来新增 Hook �
 
 逐条 revoke：
 
-- 删除目标 `workspace identity + hook declaration digest` 持久 Record；
+- 删除目标 `Trust identity + hookDeclarationDigest` 持久 Record；
 - 后续尚未开始的目标 Hook execution 立即 blocked。
 
 批量 revoke：
@@ -467,13 +424,7 @@ V1 不提供 `Always trust this workspace`，也不提供对未来新增 Hook �
 
 **采纳：** 独立用户域安全存储，不写 workspace，不随普通设置同步。
 
-建议逻辑位置：
-
-```text
-~/.zcode/security/workspace-hook-trust.json
-```
-
-实际路径必须通过现有用户数据目录/CLI storage root resolver 生成，不能在业务代码中直接硬编码 `$HOME`。
+默认文件为受信 CLI storage root 下的 `security/workspace-hook-trust-v1.json`。必须走用户数据目录解析器，不硬编码 `$HOME`，不允许项目覆盖。
 
 理由：
 
@@ -519,7 +470,7 @@ session/task 生命周期不会创建或继承授权。
 
 **采纳：** Desktop 与手机 Web 连接同一个 Host/Runtime，均实现响应式 `设置 → 钩子 → 工作区` 审核 UI；delivery 与恢复语义按可信 attachment 区分。
 
-- Desktop：`clientMode=desktop-continuous`，通过 direct continuous projection 更新提示条与 Settings store；
+- Desktop：`clientMode=desktop-continuous`，通过 direct continuous projection 更新 Hook 图标与 Settings store；
 - Mobile Web：`clientMode=web-remote-replayable`，从 conversation snapshot/resume 恢复 pending review；
 - pending review 对同 task 的 capable 在线客户端可见，但不阻塞 turn；
 - 任一经过认证且声明 UI capability 的 attachment 可提交决定；
@@ -527,28 +478,28 @@ session/task 生命周期不会创建或继承授权。
 - relay 与 desktop main 只透传/路由，不持有 Trust、snapshot 或 pending review 业务状态；
 - 多端并发 decision 只接受当前 generation 的第一次有效提交。
 
-旧或不支持该 UI 的客户端只能展示兼容提示，不能自动回答；若没有 capable client，request 等待到安全 deadline 后 blocked。
+旧或不支持该 UI 的客户端只能展示兼容提示，不能自动回答；若没有 capable client，request 等待到安全 deadline 后过期，不写负向决定。
 
 ### D14. Execution Gate 与 Security Revision
 
-**采纳：** 新增宿主级、workspace-scoped 的 security revision，gate 只走内存快路径。
+**采纳：** 宿主级 security revision 的比对与授权索引只走内存；它不替代 D24 要求的直接入口复核。
 
 - 每个宿主进程创建随机 `coordinatorEpoch`；
 - 每个 workspace identity 维护单调 `counter`；
 - persistent Trust grant/revoke、policy revision 变化时递增；
 - Runtime admitted cache 保存最近验证 revision；
-- revision 相同且 declaration 在 admitted set 内时 O(1) 放行；
-- revision 不同则用内存中的 Trust/policy index 重新 evaluate，禁止在 dispatch 热路径读取磁盘、网络或重新 discovery；
+- revision 相同且 declaration 在 admitted set 内时，O(1) 完成该层检查；
+- revision 不同则用内存中的 Trust/policy index 重新评估，不重读 Trust store、不访问网络或重新 discovery；绑定入口者另按 §14.6 复核文件，异步返回后再过 revision gate；
 - 未通过时在 `HookRunStarted` 与 background dispatch 前产生 blocked lifecycle。
 
 ### D15. Soft-gate Activation 契约
 
 > turn 永不停等审核；pending hook 本轮跳过（`HookRunBlocked`），turn 立即
-> 执行；review flow 由用户主动点击提示条中的「去审核」经 `requestWorkspaceHookReview` 命令按需打开。
+> 执行；用户从图标浮层选择「去审核」或在 Settings 发起逐条信任时，才按需请求或复用 review flow（workspace grant 例外见 §16.2）。
 >
 > **当前 `activate()` 契约：** 只等待 Trust store bootstrap 与内存评估完成；发现 pending
 > declaration 时不创建或等待人工 review，本轮在执行边界产生 `HookRunBlocked` 后跳过。
-> 用户随后可通过提示条主动开启 review flow，该操作不恢复或补跑已经跳过的 Hook 事件。
+> 用户随后可通过 Hook 图标浮层主动开启 review flow，该操作不恢复或补跑已经跳过的 Hook 事件。
 
 ### D16. Review 单调性单一裁决函数（收敛漂移）
 
@@ -557,7 +508,7 @@ replay/corrupt 拒收；跨 flow 属于 Runtime 换代，需要 epoch 边界裁�
 当前镜像消费方只有 bootstrap product projection（事件回放）与 renderer review store（binding
 展示）；prompt-turn observer 已随软门禁删除。
 
-**采纳：** 裁决与应用分层，单一裁决函数放 shared（`workspace-hook-review-monotonicity`），三个镜像消费方共用：
+**采纳：** 裁决与应用分层，两个镜像消费者共用 shared 的 `workspace-hook-review-monotonicity`：
 
 ```text
 裁决（纯函数，单一来源）：输入 current {reviewFlowId, generation, interactionId}
@@ -578,19 +529,15 @@ core flow registry 是 mutation 契约 owner（supersede/validate 语义），�
 镜像消费方时必须消费本函数。事件 order（sequenceNumber）由 product projection 保持，store
 的连接生命周期仍归 store。
 
-**暴露路径约束（2026-08-07 修订，2026-08-10 扩列）：** 直连 subpath 白名单：`@zcode/shared/workspace-hook-review-monotonicity`（裁决函数）、`@zcode/shared/workspace-hook-mutation`（`WorkspaceHookMutationError`/原子写 API，2026-08-10 起 review controller 直连）。全部消费方必须直连声明的 subpath；`workspace-hook-discovery` barrel **禁止 re-export 上述模块**。根因：D16 首版经 discovery barrel 的 `export *` 暴露，packages/ui 的 Desktop 构建链解析该 re-export 边失败，App 重启后无法打开；且 barrel 会形成“同一 API 双暴露路径”，漂移回潮无法被 import 处发现。cli SEA/esbuild 打包侧（`packages/cli/scripts/build.mjs`）必须为**每个** subpath 声明精确 alias——esbuild 按前缀改写，漏声明会被通用 `@zcode/shared` 改写为 `src/index.ts/<subpath>`（文件当目录）导致 pack 失败；alias 顺序由 `build.test.mjs` 锁定。**新增 subpath 三处同步清单：package.json exports / 消费方 import / build.mjs 精确 alias。**
+**暴露路径约束：** `@zcode/shared/workspace-hook-review-monotonicity` 与 `@zcode/shared/workspace-hook-mutation` 使用各自的公开子路径，不经 discovery barrel 二次导出。曾因通用 alias 先匹配而出现子路径解析失败；现行 [CLI build](../../apps/zcode-cli/packages/cli/scripts/build.mjs) 通过 `workspaceAliases` 从 [shared exports](../../packages/shared/package.json) 派生子路径，再加入根别名，不维护第二份手写清单。
 
-**toggle 错误归属约束（2026-08-10，TR27）：** controller.toggle 的 catch 必须按 `WorkspaceHookMutationError.code` 透传（`snapshot_mismatch` ≠ `config_write_failed`）——mismatch 发生在写盘之前，报成“写入失败”会诱导无效重试并掩盖真实原因（UAT 实测：配置写入路径无故障，用户看到的全是误报）。telemetry 的 toggle_failure 必须携带 errorMessage 原文。
+**toggle 错误归属（TR27）：** controller 透传 `WorkspaceHookMutationError.code`。写盘前的 `snapshot_mismatch` 不得误报 `config_write_failed`。内部 telemetry 区分 mismatch 和其他 toggle 失败，`errorMessage` 为可选诊断，受 §23.3 限制；不向客户端透传底层异常。
 
-### D17. Hook 配置 schema 单一来源（2026-08-07 修订：re-export 受双 zod 实例阻断）
+### D17. Hook 配置 schema 与适配层
 
-`adapters/config/schema.ts` 的 hooksSchema 副本与 `shared/workspace-hook-config.ts` 逐字段等价。曾尝试三项收敛，均被依赖现实阻断：
+[适配层 schema](../../apps/zcode-cli/packages/adapters/src/config/schema.ts)保留配置装载诊断所需的 `hooksSchema`；[项目配置入口](../../apps/zcode-cli/packages/adapters/src/config/project-config.adapter.ts)通过共享 `workspaceHooksConfigSchema` 解析候选。两边的执行字段与默认值须一致，不允许由适配层独立扩展授权范围。
 
-- re-export shared schema：两个 pnpm workspace 解析出**物理不同的 zod 实例**（adapters 4.4.3 / shared 4.3.6，lockfile 分区），shared schema 嵌入本包 `ZCodeConfigFileSchema` 组合后，dts 引用 foreign zod 内部类型触发 TS2742（"not portable"）；
-- 显式 `typeof` 注解：可命名 re-export 的四个 const，但组合 schema（ZCodeConfigFileSchema）的推断类型仍携带 foreign 引用，注解传染到输出类型循环（TS2502/2456）；
-- 统一 zod 版本（^4.4.3）：需要滚动根 pnpm-lock 且 shared 的全部 protocol schema 依赖 zod strict/passthrough 语义，minor 升级存在行为漂移风险与合并成本——**否决，除非产品级决策**。
-
-**采纳（当前落地）：** 副本保留，但位置降级为“配置文件装载诊断专用”——运行时权威校验一律走 shared schema（discovery / trust 装配 / settings service 入口全部 import shared）；`project-config.adapter` 的 `workspaceHooksConfigSchema.parse(hooks)` 保留为**类型桥**（`HooksRuntimeConfigPatch` 与 `WorkspaceHooksConfig` 是两个领域类型，禁止改成 as 断言）；双 builder digest parity 哨兵（services 侧）锁定装配一致。**重审条件：统一 zod 实例后删除副本改 re-export。**
+2026-08-07 的跨实例 Zod 声明生成问题是当时保留副本的原因，不是当前版本差异的证据。现行 adapters 与 shared 均声明 `zod` 4.6.5；版本一致也不证明已去掉本地诊断副本。
 
 ### D18. Runtime Admission 权威
 
@@ -611,11 +558,11 @@ Trust store 呈现事实。
 
 ### D20. Runtime / Settings digest parity 测试职责
 
-services 侧 `workspaceHookDigestParity.test.ts` 实为“Settings builder 自一致”校验（两侧都是 hooksService 装配公式的镜像），不覆盖 Runtime；Runtime 入口的 parity 由 adapters 侧 `tests/workspace-hook-digest-parity.test.ts` 以真实 `createConfig` 产物（Runtime 层级含 Default/user/project/env/cli）对比 Settings 装配公式。当前两 builder 收敛（Default/env/cli 层对 hooks 为 no-op 幂等项），任何一侧层级或 merge 语义变动由 adapters 侧转红。
+[Adapters parity 用例](../../apps/zcode-cli/packages/adapters/tests/workspace-hook-digest-parity.test.ts)以真实 Runtime 配置产物对比 Settings 装配公式；单独比较 Settings builder 的两个镜像不能证明跨端一致。绑定入口脚本的异步路径另见 §12.9、CFG37。
 
 ### D21. Dismiss 不改变 Trust
 
-提示条 dismiss 只是 renderer 本地隐藏，key 为 `sessionId + bundleDigest`；关闭设置、超时或
+Hook 图标 dismiss 只是 renderer 本地隐藏，key 为 `sessionId + bundleDigest`；关闭设置、超时或
 断连也不写 Trust。撤销只删除精确持久记录并回到 pending admission。产品若未来需要
 workspace 级“不要再提示”能力，应作为可见、可撤销的用户偏好另行设计，不得扩展 Trust
 状态机或使用模糊 source/event 权限键。managed 组织级黑名单继续由 `blocked_policy` 表达。
@@ -746,8 +693,7 @@ workspace 级“不要再提示”能力，应作为可见、可撤销的用户�
 
 ### 10.1 独立维度
 
-Contracts、服务层和 renderer 对每条 workspace Hook 统一暴露下列七态；其中用户授权只存在
-`pending_trust -> trusted_persistent` 一条路径：
+下表是有效状态的领域视图，不是每个端必须复制的 wire 接口。用户授权只存在 `pending_trust -> trusted_persistent` 一条路径：
 
 ```ts
 interface WorkspaceHookEffectiveState {
@@ -784,7 +730,7 @@ runtimeHooksEnabled   = merged hooks.enabled === true
 configuredEnabled     = declaration 是否按上述真实语义进入 callback construction
 ```
 
-Settings 当前使用的 `hooksConfig?.enabled ?? false` 与 Runtime 的 `enabled !== false` 语义不一致，V1 必须消除这条双轨：Trust/UI 展示读取 Runtime discovery evaluation；`hooksService` 只承担受控 mutation 与 compatibility rows，不再自行定义安全状态。
+Settings 与 Runtime 必须使用同一 discovery/configured resolver，不另设默认 enabled 规则。`hooksService` 提供静态配置、精确持久记录及受控 mutation；按钮不依赖活跃 review，实际准入只看 Runtime。
 
 ### 10.2 State、Admission 与 Reason 映射
 
@@ -793,14 +739,14 @@ Settings 当前使用的 `hooksConfig?.enabled ?? false` 与 Runtime 的 `enable
 | `not_applicable`     | `not_applicable` | false                         | `workspace_hooks_not_applicable`     |
 | `pending_trust`      | `pending`        | false                         | `workspace_hooks_pending_trust`      |
 | `trusted_persistent` | `admitted`       | 按 configured/policy/snapshot | `workspace_hooks_trusted_persistent` |
-| `blocked_untrusted`  | `blocked`        | false                         | `workspace_hooks_blocked_untrusted`  |
+| `blocked_untrusted` | `blocked` | false | `workspace_hooks_blocked_untrusted`；已识别入口缺失或不可核验时为 `workspace_hook_script_unavailable`（不计 pending，见 §12.9） |
 | `blocked_policy`     | `blocked`        | false                         | `workspace_hooks_blocked_by_policy`  |
 | `revoked`            | `pending`        | false                         | `workspace_hooks_revoked`            |
 | `stale_digest`       | `pending`        | false                         | `workspace_hook_declaration_changed` |
 
 `revoked` 与 `stale_digest` 是用户可读诊断状态，不是第三种可执行授权。Coordinator 必须把它们归一为未 admitted；后续显式 review 可回到 `pending_trust`。
 
-Transient renderer/mobile disconnect、关闭设置、提示条 dismiss 与 review timeout 都不产生新的
+Transient renderer/mobile disconnect、关闭设置、Hook 图标 dismiss 与 review timeout 都不产生新的
 Trust state。`blocked_untrusted` 表示 Runtime/Host capability 不可用等 fail-closed 评估结果，不是
 用户选择；review timeout 只让 immutable request 过期，pending admission 仍保持。
 
@@ -837,6 +783,8 @@ stateDiagram-v2
 ```
 
 ## 11. 数据模型
+
+以下列举领域字段与约束，不是另一份可复制的接口。字段、可选性与运行时校验以 [CLI contracts](../../apps/zcode-cli/packages/contracts/src/hooks/workspace-hook-trust.ts) 和 §15 的 V4 schema 为准。
 
 ### 11.1 HookBundleSnapshot
 
@@ -887,6 +835,7 @@ interface CanonicalWorkspaceHookEntry {
   args?: string[]; // process only
   async?: boolean; // command only
   shell?: true | string; // command only
+  onError?: "deny"; // 改变执行失败语义，进入 declaration digest
 
   // 使用与 configured-runner 相同的归一结果，而不是同时保存 timeout/timeoutMs 权限语义。
   resolvedTimeoutMs: number;
@@ -1025,8 +974,9 @@ V1 使用两层 digest：
 11. command 的 `shell`（`undefined`、`true`、具体 shell string 必须区分）；
 12. 复用 `resolveHookTimeoutMs()` 得到的 `resolvedTimeoutMs`；
 13. 真实 runner 使用的 `resolvedMaxOutputBytes`；
-14. 未来新增的任何已被 Runtime 消费的执行字段；
-15. 识别到直接入口脚本时，追加 `scriptEntry` 的路径和内容状态（§12.9）。识别不到时不追加，digest 与修订前逐字节相同。
+14. 显式 `onError: "deny"`，缺省时不追加；
+15. 识别到直接入口脚本时，追加 `scriptEntry` 的路径和内容状态（§12.9）；识别不到时不追加；
+16. 未来新增的任何已被 Runtime 消费的执行字段，兼容规则见 §12.7。
 
 明确不存在于当前 Hook declaration schema、不得写入 canonical 模型的字段：
 
@@ -1273,42 +1223,13 @@ Project Config Discovery
 
 ### 14.2 安全边界
 
-`normalizeProjectConfig()` 不再无条件删除项目 Hook，但也不能直接把它放回普通 merged runtime config。
-
-建议拆分返回值：
-
-```ts
-interface ProjectConfigDiscovery {
-  // 既有字段
-  projectHookCandidates?: WorkspaceHookCandidateBundle;
-}
-```
-
-项目 Hook 在 admission 前保存在独立通道。普通 `configResult.config.hooks` 只包含已可按既有规则处理的 user/internal Hook；或者 contracts 明确携带 source/admission state，确保 merge 后仍不可执行。推荐前者，因为“候选声明”和“可执行配置”的类型边界更强。
+`normalizeProjectConfig()` 始终从普通可执行 patch 剥离项目 Hooks；独立 discovery 通道保留候选声明及来源。发现、预热或 Settings 能展示候选，都不表示这些声明已获准进入 runner。
 
 ### 14.3 Trust Service Port
 
-```ts
-interface WorkspaceHookTrustPort {
-  evaluate(input: {
-    workspaceIdentity: string;
-    bundleDigest: string;
-    declarations: Array<{
-      reviewItemId: string;
-      hookDeclarationDigest: string;
-      configuredEnabled: boolean;
-    }>;
-    policy: WorkspaceHookPolicy;
-  }): Promise<WorkspaceHookTrustEvaluation>;
-
-  grantPersistent(input: GrantWorkspaceHookDeclarationsPersistentInput): Promise<void>;
-  revoke(input: RevokeWorkspaceHookTrustInput): Promise<void>;
-  list(input?: ListWorkspaceHookTrustInput): Promise<WorkspaceHookTrustRecord[]>;
-}
-```
-
-`evaluate()` 必须是无 UI 的领域判定，并逐条返回 trust/effective state。`stale_digest` 与 `revoked` 必须归一为 `admissionClass=pending`。是否创建 pending review request、是否导航 UI，由 admission coordinator 和 Host 决定。
-
+- 宿主在受信用户域装配 Trust store、policy provider 和 revision 协调器；项目配置不能注入替代实现。
+- Runtime 消费只读的精确记录和 policy 评估，执行前复核 revision；UI、Main 与 relay 不直接写 store 或决定 admission。
+- review controller 串行处理 generation 变更。无会话或受限回退走 workspace 级 Agent authority（§16.2）；CLI 管理命令单独校验当前快照（§17）。三者共用身份与摘要规则。
 ### 14.4 Admission Coordinator
 
 Coordinator 负责：
@@ -1317,7 +1238,7 @@ Coordinator 负责：
 2. 读取 managed policy；
 3. 逐条查询 persistent record；
 4. 通过 `WorkspaceHookAdmissionUpdated` 事件上报 pendingCount；仅在用户主动请求时创建专用 immutable review request；
-5. pending hook 本轮直接跳过（`HookRunBlocked`），turn 立即执行；用户主动点击提示条中的「去审核」时通过 `requestWorkspaceHookReview` 命令打开 Hooks 设置；
+5. pending hook 本轮直接跳过（`HookRunBlocked`），turn 立即执行；用户主动点击 Hook 图标浮层中的「去审核」时通过 `requestWorkspaceHookReview` 命令打开 Hooks 设置；
 6. 只接收 `trust_selected` 持久 Trust；
 7. 校验 response 与 request snapshot；
 8. 原子记录 persistent grant；关闭、超时或断连不记录任何用户安全决定；
@@ -1327,38 +1248,22 @@ Coordinator 负责：
 
 ### 14.5 所有 SessionStart 入口的前置条件
 
-Admission 不能只接在 `turn.ts`。当前共享入口 `runSessionStartHooks(source, ...)` 接受：
+Admission 不能只接在单一 turn 调用点。当前共享入口 [`runSessionStartHooks`](../../apps/zcode-cli/packages/core/src/runtime/methods/hooks.ts) 接受：
 
 ```ts
 type SessionStartSource = "startup" | "resume" | "fork" | "clear" | "compact";
 ```
 
-当前真实调用点至少包括：
+实际共享实现与恢复入口（[SessionStart hook implementation](../../apps/zcode-cli/packages/core/src/runtime/methods/hooks.ts)、[resume hydration](../../apps/zcode-cli/packages/core/src/runtime/methods/recovery/resume.ts)）：
 
 ```text
-turn.ts
-  -> ensureContextInitialized
-  -> runSessionStartHooks("startup")
-
-resume.ts
-  -> restore/append resumed state
-  -> runSessionStartHooks("resume" | "fork")   // 分叉会话在第一条输入之前打开用 fork
-
-compact-active.ts
-  -> runSessionStartHooks("compact")           // 每次 compaction 后
+turn → startup ───────────────────────────┐
+resume → sessionStartSourceForResume      ├→ runSessionStartHooks(source)
+         → resume / fork ─────────────────┤   → admission → 匹配同一 snapshot
+压缩完成 → compact ───────────────────────┘   → 逐条 gate → 执行或 blocked
 ```
 
-推荐把 project Hook admission guard 下沉到 `runSessionStartHooks()` 内部，并位于任何 matcher/runner dispatch 之前：
-
-```text
-runSessionStartHooks(source)
-  -> ensureWorkspaceHookAdmission(snapshot, source)
-  -> resolve admitted/blocked declarations
-  -> mark SessionStart decision as consumed for this runtime
-  -> dispatch only admitted matching callbacks from the same snapshot
-```
-
-这样未来新增 `clear` / `compact` 调用点时会自动继承 gate。禁止只修改 `turn.ts`，否则 `matcher: "resume"` 可以从 `resume.ts` 绕过 admission。
+`clear` 若接入也必须经过相同 guard。这里只消费自然事件；一次事件被跳过后不能由授权动作补发。
 
 如果 Runtime 在 materialization 时已构造 Hook executor，则 executor 只能接收不可执行 candidate wrapper；在 shared admission guard 完成前不能让任何 SessionStart callback 进入 runner。
 
@@ -1432,28 +1337,7 @@ user/project/plugin/internal Hook 合并后，必须保留既有事件、matcher
 ### 14.8 Soft-gate Turn Boundary
 
 turn 永不停等审核。`activate()` 发现 pending 声明时不创建 review flow，也不等待；pending hook
-逐条发 `HookRunBlocked`，turn 照常执行。review flow 只在用户主动点击提示条中的「去审核」时
-经 `requestWorkspaceHookReview` 命令按需打开。
-
-软门禁下的 activate 时序：
-
-```text
-sendText / createSession(firstInput)
-  -> durable input admission
-  -> background sendInput starts
-  -> activate(): pending → skip (HookRunBlocked)
-  -> WorkspaceHookAdmissionUpdated { pendingCount }
-  -> snapshot.workspaceHookAdmission 投影
-  -> TurnStarted committed
-  -> command accepted
-
-用户点击提示条 [去审核]
-  -> requestWorkspaceHookReview 命令
-  -> controller openReviewFlowForNewPendingItems + supervise
-  -> Settings/Hooks 行内逐条信任
-  -> trust 落盘, revision bump
-  -> 只影响后续自然 Hook event；已跳过的 SessionStart 不补跑
-```
+逐条发 `HookRunBlocked`，turn 照常执行。用户从 Hook 图标浮层或 Settings 发起审核时才按需创建 flow，不把用户操作纳入 prompt ACK。完整交互时序见[软门禁](./workspace-hook-trust-soft-gate.md)；会话和审核的投影分工见 §15。
 
 `SessionResumed` epoch 边界仍然清除旧 canonical Workspace Hook review；旧 generation/interaction、不同 flow 的迟到事件不能续期或结束当前 monitor——这些 review 单调性规则在软门禁下继续适用。
 
@@ -1461,169 +1345,39 @@ sendText / createSession(firstInput)
 
 ## 15. Protocol 与多端 Delivery 设计
 
-### 15.1 新增协议能力
+### 15.1 V4 中的两类状态
 
-可复用 interaction registry 的 pending/queue/resolve/reject 基础设施，但必须新增独立领域与多端路由：
+```text
+Runtime 评估 → WorkspaceHookAdmissionUpdated → snapshot.workspaceHookAdmission → composer 图标
+用户按需请求 → review controller / supervisor → WorkspaceHookReviewRequested → immutable request
+合法提交或到期 → Settled；受控替换 → Superseded → 新 generation
+持久记录或配置改变 → 重新评估 admission → continuous 推送 / replayable 恢复
+```
 
-1. `hostCapabilities.workspaceHookReview: boolean`：Host 是否理解 review domain、projection 与 secure response route；
-2. `clientHello.capabilities.workspaceHookReviewUi: boolean`：当前 attachment 是否能呈现并回答响应式 Hooks Settings 审核；
-3. `workspaceHookReview` pending interaction kind；
-4. `workspaceHookReviewState` conversation projection/snapshot row；
-5. desktop continuous banner/store 与 mobile replayable snapshot/resume；
-6. owner/stale-run response command；
-7. reviewFlow/generation/supersede 语义；
-8. `conversationSnapshotSchema` 新增 additive 字段 `workspaceHookAdmission`（`pendingCount`、`bundleDigest`、`workspaceIdentity`，`default: null`）；
-9. 新事件 `WorkspaceHookAdmissionUpdated`（与 `WorkspaceHookReviewRequested/Settled/Superseded` 同族）；
-10. 新命令 `requestWorkspaceHookReview`（用户主动点击提示条中的「去审核」时发送，handler 开 review flow 并受 supervisor 监管）。
-
-`clientMode` 与 `deliveryProfile` 来自可信 connection context，不能由 UI decision body 伪造。
+[会话快照](../../packages/shared/src/zcode-protocol-v4/snapshot.ts)的 `workspaceHookAdmission` 独立于 `pendingInteractions`：默认 `null`，有提醒时含 `pendingCount`、`bundleDigest` 和可选的 `workspaceIdentity`。只有已启用且 admission 为 pending 的声明计数；没有图标也可以在 Settings 预信任已关闭的声明。按需创建的 `workspaceHookReview` 才是专用 interaction，不阻塞 turn。
 
 ### 15.2 Host / Client Capability
 
-建议扩展 Zod contracts。为兼容已部署的旧 Host/Client，V4 wire 字段采用 additive optional；所有消费方必须通过 capability helper 将缺失解释为 `false`，不能直接依赖字段存在：
-
-```ts
-const hostCapabilitiesSchema = z.object({
-  nativeDialogs: z.boolean(),
-  localTerminal: z.boolean(),
-  binaryFrames: z.boolean(),
-  compression: z.enum(["none", "permessage-deflate"]),
-  workspaceHookReview: z.boolean().optional(),
-});
-
-const clientHelloSchema = z.object({
-  // existing fields
-  capabilities: z
-    .object({
-      workspaceHookReviewUi: z.boolean().optional(),
-    })
-    .optional(),
-});
-```
-
-语义：
-
-- wire 上 optional 只用于协议兼容，不表示默认开启；`workspaceHookReview !== true` 与 `workspaceHookReviewUi !== true` 均视为 capability false；
-- Host domain capability 缺失：Runtime 立即 fail closed，不发送未知 method 探测；
-- Host 支持但当前没有 capable attachment：request 保持 pending 到 deadline；
-- capable desktop/mobile attachment 加入后，从 continuous projection 或 replayable snapshot 得到同一 request；
-- 旧客户端不显示虚假 trusted，也不能提交通用 permission answer。
+[握手](../../packages/shared/src/zcode-protocol-v4/transport.ts)中的 `hostCapabilities.workspaceHookReview` 与 `clientHello.capabilities.workspaceHookReviewUi` 缺省均按 false。前者缺失不探测未知 method，后者缺失不能代表用户回答。已经存在的有效 request 可由其他 capable attachment 处理，或等到 deadline 过期。`clientMode` 和 `deliveryProfile` 由可信连接提供。
 
 ### 15.3 Review Request / Projection Schema
 
-```ts
-interface WorkspaceHookReviewRequest {
-  kind: "workspaceHookReview";
-  reviewFlowId: string;
-  generation: number;
-  interactionId: string;
-  sessionId: string;
-  taskId: string;
-  runId: string;
-  workspaceIdentity: string;
-  workspaceLabel: string;
-  remoteSessionId?: string;
-  bundleDigest: string;
-  createdAt: number;
-  deadlineAt: number;
-  sourceFiles: Array<{
-    path: string;
-    displayPath: string;
-    editable: boolean;
-  }>;
-  summary: {
-    eventCount: number;
-    hookCount: number;
-    pendingCount: number;
-  };
-  items: Array<{
-    reviewItemId: string;
-    event: string;
-    matcher?: string;
-    type: "command" | "process";
-    displayName: string;
-    displayCommand: string;
-    sourcePath: string;
-    resolvedTimeoutMs: number;
-    resolvedMaxOutputBytes: number;
-    executionMode: "foreground" | "background";
-    configuredEnabled: boolean;
-    editable: boolean;
-    trustState: WorkspaceHookEffectiveState["trustState"];
-  }>;
-  warningCode: "workspace_hooks_execute_code";
-}
-
-type WorkspaceHookReviewDecision = { action: "trust_selected"; reviewItemIds: string[] };
-```
-
-所有类型必须进入 `packages/shared` 的 Zod runtime schema，并同步扩展 pending interaction snapshot、conversation projection/delta 与独立的 owner-command answer union。`workspaceHookReview` 不得复用或扩展通用 `resolveInteraction` answer；只有 `respond_workspace_hook_review` secure owner route 可以提交 Trust decision。
+[审核 schema](../../packages/shared/src/zcode-protocol-v4/workspace-hook-review.ts)定义 request、target 与 decision。请求绑定当前执行身份、bundle、flow、generation、interaction 和不可变条目；只在同 flow 内比较 generation，迟到投影按 D16 处理。恢复 snapshot 不能创建第二个 flow。交互 ID 必须与 payload 相符，禁止进入通用 AskUserQuestion 自动处理。
 
 ### 15.4 Navigation 与 Decision 分离
 
-Desktop 点击提示条后由 renderer 设置 Hooks navigation intent 并打开设置页；这个导航动作不提交
-Trust decision。关闭设置页也不调用 registry `resolve()`，不发送通用 `cancel`。Mobile replayable
-从 snapshot/delta 恢复 pending state，用户点击提示后导航到响应式
-`设置 → 钩子 → 工作区`；relay/main 不保存导航或 Trust 业务状态。
+「去审核」只按需请求审核并导航到 `设置 → 钩子 → 工作区`。打开、关闭、已读、忽略、断连和重连均不提交 Trust，不调用通用 cancel。浮层与导航归 renderer；relay/Main 不保存审核业务状态。
 
 ### 15.5 Auto-resolution 安全隔离与 Timeout
 
-turn 不停等审核；review flow 超时只使 immutable request 过期，不产生 Trust 或负向用户决定。
-
-硬约束：
-
-- registry kind 必须是 `workspaceHookReview`，不是 `askUserQuestion`/`other` 通用安全语义；
-- `autoResolutionEligible=false`；
-- 不进入 AskUserQuestion 60s/300s auto-accept；
-- 显式传 `WORKSPACE_HOOK_REVIEW_TIMEOUT_MS`，建议 V1 为 10 分钟；
-- deadline 到期固定为 `timed_out` settlement；Trust store 与 pending admission 均不变；
-- transient attachment disconnect、renderer reload、mobile replayable gap 不重置 deadline，也不触发 blocked；
-- Runtime/Host process termination 使旧 request 失效，resume 新建 request，不伪造 decision。
-
-在 prompt command 路径上，软门禁后只有一个 timeout 概念：
-
-| 层级                              | 标准值     | 职责                                                                                              |
-| --------------------------------- | ---------- | ------------------------------------------------------------------------------------------------- |
-| Prompt request authority watchdog | 25 秒      | 等待 committed `TurnStarted`；未出现则 fail closed（普通 turn 语义，不再有 ReviewRequested 分支） |
-| Workspace Hook review deadline    | 10 分钟    | immutable 操作快照有效期；到期关闭该 generation，但不写授权或拒绝                                 |
-| Host protocol request watchdog    | 普通默认值 | review 不占用 RPC；用于发现真正无 authority/stale Runtime                                         |
-
-Host timeout 不得被解释为 Trust decision；一旦触发，只能回收 Runtime、使旧 interaction 失效并 fail closed。不得通过放宽 Host timeout 掩盖 serialized request deadlock。
+`WORKSPACE_HOOK_REVIEW_TIMEOUT_MS` 为 10 分钟，由独立审核流程监管。断连、刷新及重放不重置 deadline；过期只终结本次 immutable request，不写负向决定、不清空 pending admission。再次操作须取得有效 generation。进程终止后旧 request 失效。普通 prompt 的 ACK、超时与未知结果按原命令语义处理，不等待审核，也不从 review deadline 推导普通请求的时限。
 
 ### 15.6 Response / Owner Route
 
-来自 capable attachment 的 response 通过可信 route envelope 进入 Runtime owner：
-
-```ts
-interface RespondWorkspaceHookReviewCommand {
-  type: "respond_workspace_hook_review";
-  commandRequestId: string;
-  workspacePath: string;
-  workspaceIdentity: string;
-  workspaceKey: string;
-  remoteSessionId?: string;
-  taskId: string;
-  runId: string;
-  sessionId: string;
-  reviewFlowId: string;
-  generation: number;
-  interactionId: string;
-  decision: WorkspaceHookReviewDecision;
-}
-```
-
-要求：
-
-- command 复用 task realtime owner envelope：`commandRequestId` 用于 command 幂等/跟踪，`workspaceKey` 参与 owner 定位，不能用 `workspaceIdentity` 替代现有 owner key；
-- `clientMode`/delivery profile 由 attachment context 注入，不接受 body 自报；
-- owner/lease 按 workspaceKey + taskId + runId 拒绝 stale run；
-- `reviewItemIds` 必须是当前 request 子集；
-- `reviewItemIds` 必须非空、无重复且全部属于当前 immutable request；
-- Host 不回传 declaration digest；Runtime 从 request 映射；
-- superseded/expired/cancelled/unknown generation 返回稳定错误且不写 record；
-- 多端重复 response 只接受第一次；
-- ACK 不明时可 query command status，敏感 decision 不跨 runtime epoch 自动重放。
-
+- Settings 的 [review 命令](../../packages/ui/src/settings/workspaceHookReviewCommands.ts)经当前连接的 `sendConversationCommandV4` 发送，正式写入口见 [V4 command](../../packages/shared/src/zcode-protocol-v4/command.ts)。旧 task-realtime 的 `respond_workspace_hook_review` 仅是兼容边界，不是并行写路径。
+- `requestWorkspaceHookReview` 按 session、workspace identity 和 bundle 请求快照，不带旧 interaction；`respondWorkspaceHookReview` 还绑定当前 task/run、flow、generation 和 interaction。`toggleWorkspaceHookReviewItem` 与 `revokeWorkspaceHookTrust` 是独立 mutation，不是第二种审核决定。
+- 连接和 owner/lease 校验工作区、session、run 及远端连接代，拒绝 stale run。唯一 decision 为 `trust_selected`：`reviewItemIds` 非空、无重复且全部属于当前 request；Runtime 负责映射精确 digest，不接受 UI 自报的授权范围。已替换、过期、取消或未知 generation 不写入。
+- 多端竞争仅首次有效提交生效。ACK 不明先核对原命令状态与权威快照；不跨 epoch 自动重放敏感决定。无会话写入的独立重验规则见 §16.2。
 ### 15.7 Toggle Mutation Protocol
 
 Toggle 是独立的 settings mutation command，不是 Trust decision。它必须携带 current review generation，并由 Host/Service：
@@ -1646,7 +1400,7 @@ Toggle 是独立的 settings mutation command，不是 Trust decision。它必�
 
 ### 16.1 唯一审核入口
 
-Runtime 不自动导航到设置页；聊天底部提示条只在用户主动点击「去审核」后打开 Hooks 设置。
+Runtime 不自动导航。仅在用户从 Hook 图标浮层选择「去审核」时由会话页打开 Hooks 设置。
 
 用户级交互统一放在：
 
@@ -1660,13 +1414,13 @@ Runtime 不自动导航到设置页；聊天底部提示条只在用户主动点
 
 - 左侧设置导航选中”钩子”；
 - 主区域保留”用户 / 工作区”Tab、搜索和现有 Hook 配置样式；
-- 聊天底部常驻提示条（`WorkspaceHookPendingBanner`）显示「N 个工作区 Hook 待审核，本会话暂未启用」+ [去审核] + [忽略]，用户主动点击才打开 Hooks 设置；
+- [composer 图标](../../packages/ui/src/v4/WorkspaceHookPendingBanner.tsx)实际组件为 `WorkspaceHookPendingIndicator`，图标、未读、忽略及可见性以[软门禁 D4](./workspace-hook-trust-soft-gate.md)为准；旧常驻横幅已退役；
 - 受管 worktree 任务的 [去审核] 把设置页范围固定到当前任务的项目，并带上会话 cwd，设置页按 cwd 发现声明（D23）；普通任务的 [去审核] 行为不变；
 - Hooks 列表只保留逐行配置与 Trust 操作，不增加第二套审核区域。
 
 ### 16.2 Hooks 行内信任
 
-- 未信任行只在最右侧有效运行开关左边显示 outline `信任` 按钮；
+- 可授权的未信任行在有效运行开关左侧显示 outline `信任` 按钮；已识别入口缺失或不可核验时不提供信任，也不计入提醒；
 - 按钮可见性来自 Settings 静态 persistent Trust 快照，不依赖 live review flow 是否已存在；
 - 有 session command binding 时先请求/复用包含该条目的 immutable generation，再提交该行；
 - session command binding 存在，但 Runtime 以 `workspace_hooks_require_trust_capable_host`、
@@ -1716,10 +1470,9 @@ V1 UI 必须遵循：
 
 soft-gate 下 turn 立即执行，pending hook 跳过；以下语义描述用户在 Hooks 行内提交持久 Trust 的效果。
 
-- 单条 Trust 后，该行立即更新；提示条在 pendingCount 降为 0 后消失；
-- 所有 enabled 行已 admitted 后，提示条消失；已经跳过的 SessionStart 不补跑；
+- 单条 Trust 后刷新该行；pendingCount 归零移除图标和浮层，已跳过的 SessionStart 不补跑；
 - 关闭窗口、切换页面或 transient reconnect 不解析 request；
-- 提示条「忽略」只是 renderer 本地 dismiss（key 为 `sessionId + bundleDigest`），不落盘；bundle 变化后提示条重新出现；
+- 「忽略」只在 renderer 内存按 `sessionId + bundleDigest` 隐藏；bundle 改变后重新判断是否显示；
 - editable toggle 通过受控 mutation 触发 `superseded -> rebuild -> generation+1`；UI 保持打开并显示”配置已更新”；
 - disabled declaration 在新 generation 中不得执行；enabled 且未 Trust declaration 进入 pending；
 - 收到旧 generation response 时显示”审核内容已更新”，不能静默无响应；
@@ -1773,23 +1526,23 @@ status: skipped_untrusted | skipped_policy | skipped_revoked | executed | failed
 
 ## 17. CLI / Headless
 
-### 17.1 命令建议
+### 17.1 现有 CLI 命令
 
 ```text
 zcode hooks trust status [--workspace <path-or-identity>] [--json]
 zcode hooks trust review [--workspace <path-or-identity>] [--json]
 zcode hooks trust grant --workspace <path-or-identity> --hook-digest <sha256> [--hook-digest <sha256> ...]
 zcode hooks trust grant --workspace <path-or-identity> --all-current --bundle-digest <sha256>
-zcode hooks trust revoke --workspace <path-or-identity> [--hook-digest <sha256>|--all]
+zcode hooks trust revoke --workspace <path-or-identity> [--hook-digest <sha256> ... | --all]
 ```
 
-最终命令形状遵循现有 CLI conventions，但必须满足：
+[CLI 解析](../../apps/zcode-cli/packages/cli/src/commands/hooks-trust.ts)与[管理入口](../../apps/zcode-cli/packages/bootstrap/src/workspace-hook-trust-cli.ts)的边界：
 
 - `review/status` 只读，并同时输出 bundle digest 和逐条 declaration digest/state；
 - 精确 `grant` 必须显式指明 workspace 和一个或多个 `--hook-digest`；
 - `--all-current` 是 headless 预信任命令，必须绑定当前 `bundleDigest`，并只为当前 configured
   declarations 分别建立精确 persistent records；它不是 review decision action，UI 也不暴露该操作；
-- TTY 可以展示稳定于当前 output 的临时 index 并交互选择；index 仅作 UX selector，提交时仍绑定当前 bundleDigest 并校验对应 declaration digest；
+- 不以列表序号代替 digest；本地受管 worktree 的命令提示传当前执行路径，不传归一后的源仓库目录；
 - non-TTY 不得用模糊 `--yes` 信任未知或变化后的声明；
 - `revoke` 支持精确 declaration digest 和 workspace 全部 records；
 - `--json` 输出稳定 reason code，供 CI 使用。
@@ -1835,9 +1588,9 @@ ZCODE_ALWAYS_ALLOW_PROJECT_HOOKS=1
 CLI Runtime
   -> continuous conversation projection
   -> desktop attachment (desktop-continuous)
-  -> pending banner (user opens Hooks Settings)
-  -> requestWorkspaceHookReview
-  -> respond_workspace_hook_review
+  -> composer Hook icon / popover → user opens Hooks Settings
+  -> requestWorkspaceHookReview → immutable request
+  -> respondWorkspaceHookReview (V4)
   -> owner/stale-run validation
   -> same CLI Runtime
 ```
@@ -1935,27 +1688,27 @@ Admission 不是“只在首个 turn 执行一次”的 UI 前置步骤，而是
 1. **Activation admission**：在 project candidate 首次进入 admitted immutable snapshot 前完成；
 2. **Execution gate**：在每次 project Hook dispatch 前检查 declaration、policy 与 workspace security revision。
 
-任何能触发 project Hook 的入口都必须经过这两层边界。当前 SessionStart 至少包括 `startup` 与 `resume`；未来新增 `clear`、`compact` 调用点或其他 event dispatch 时，必须复用共享 guard，不得各自复制一份容易遗漏的判断。
+所有能 dispatch project Hook 的入口都必须经过这两层边界。真实 SessionStart 调用点见 §14.5。
 
 ### 20.3 Startup
 
 soft-gate 下 `activate()` 不等待 review；pending 声明直接跳过，turn 立即执行。
 
-`turn.ts -> runSessionStartHooks("startup")` 的顺序：
+`runSessionStartHooks("startup")` 由 Runtime turn 启动路径调用，顺序：
 
 - 获取/确认当前 immutable snapshot；
 - 逐条 evaluate admission；
 - 若存在 pending declarations，**不再创建 review request 或等待**——pending hook 逐条发 `HookRunBlocked`，turn 照常执行；
-- 通过 `WorkspaceHookAdmissionUpdated` 事件上报 pendingCount，snapshot 投影 `workspaceHookAdmission` 字段，聊天底部出现提示条；
+- `WorkspaceHookAdmissionUpdated` 更新 snapshot 的 `workspaceHookAdmission`；图标按软门禁 D4 决定是否显示；
 - 仅从同一 snapshot 激活 admitted project Hook；
 - 通过 execution gate 后执行匹配 `startup` 的 `SessionStart` Hook；
 - 已跳过的 SessionStart 事件立即结束；信任落盘只影响后续真实事件，不补跑。
 
 ### 20.4 Resume
 
-`resume.ts -> runSessionStartHooks("resume")` 必须与 startup 使用同一共享 admission guard：
+`resumeFromStore`（[resume.ts](../../apps/zcode-cli/packages/core/src/runtime/methods/recovery/resume.ts)）调用 `runSessionStartHooks("resume")`，必须与 startup 使用同一共享 admission guard：
 
-- resume 不得因绕过 `turn.ts` 而执行未 Trust Hook；
+- resume 不得因绕过 startup 调用路径而执行未 Trust Hook；
 - `matcher: "resume"` 及其他能匹配 resume source 的 project Hook 均受 gate 约束；
 - persistent Trust 只按 identity + declaration digest 命中；
 - 应用/宿主进程重启后重新从 user-owned Trust store bootstrap；读取完成前 fail closed。
@@ -1971,22 +1724,12 @@ soft-gate 下 `activate()` 不等待 review；pending 声明直接跳过，turn 
 
 ### 20.6 Clear / Compact
 
-当前代码事实：
-
-- compact 是当前 session 内的原地操作，不创建新的 session id；
-- 当前没有独立 clear protocol/runtime 调用点；
-- `SessionStartSource` 类型预留了 `clear`、`compact`。
-
-因此 V1 不为不存在的调用链造特殊旁路。未来接入对应 `runSessionStartHooks(source)` 时：
-
-- 自动复用共享 admission guard；
-- 新增或变化 digest 不命中；
-- persistent Trust 按逐条规则命中。
+`compact` 是原 session 内操作，压缩后的自然 `SessionStart` 经过 §14.5；不是补跑。`clear` 仅预留 source，若接入也要按当前声明重新评估，不能继承旧 snapshot 的执行结果。
 
 ### 20.7 Fork / New Task
 
 - 可逐条命中 persistent Trust；
-- 剩余未命中 declarations 重新进入审核。
+- 其余未命中声明按准入结果跳过，不自动开审核。
 
 ### 20.8 Subagent
 
@@ -2001,199 +1744,23 @@ soft-gate 下 `activate()` 不等待 review；pending 声明直接跳过，turn 
 - Runtime/Host 进程重启：旧 interaction、generation 和 coordinator epoch 失效；
 - Process Manager 发布当前 Runtime `unavailable` 时，Service 同步清除对应 active protocol client、Provider Registry readiness 状态、interaction preference sync 与 session model cache；下一次命令必须获取/启动新 Runtime，不能复用 disposed client；这里的 Registry 状态属于当前 Environment，不表示 Desktop 向远端同步 Registry；
 - 清理必须比较 client identity；旧 Runtime 的迟到 close/unavailable 事件不得删除同 workspace 已登记的新 client；
-- resume 使用新进程 discovery snapshot，persistent Trust 重新 evaluate；如仍有 pending declarations，创建新 reviewFlow/interaction；
+- resume 对新 discovery snapshot 重新评估持久记录；有 pending 时只恢复提醒，用户按需请求新 flow；
 - 不把 runtime restart 前的敏感 decision 自动重放到新 epoch。
 
 ---
 
-## 21. 改动范围
+## 21. 实现入口与所有者
 
-### 21.1 Config Discovery / Adapters
+| 边界 | 检出源码 | 不可越界的职责 |
+| --- | --- | --- |
+| 来源与摘要 | [共享摘要](../../packages/shared/src/workspace-hook-digest.ts)、§11–12 | discovery、配置开关及入口状态使用同一规则，候选不混入可执行 patch |
+| 持久层 | [用户域存储](../../apps/zcode-cli/packages/adapters/src/storage/workspace-hook-trust-store.ts) | 精确记录与原子写，不按窗口保存授权 |
+| 运行时 | [评估](../../apps/zcode-cli/packages/core/src/hooks/workspace-hook-trust-evaluation.ts)、[协调器](../../apps/zcode-cli/packages/core/src/hooks/workspace-hook-trust-coordinator.ts) | 校验 policy、revision 与候选，执行边界见 §14 |
+| 审核 | [controller](../../apps/zcode-cli/packages/bootstrap/src/app/workspace-hook-review-controller.ts)、[supervisor](../../apps/zcode-cli/packages/bootstrap/src/app/workspace-hook-review-supervisor.ts) | 串行 mutation、按需生成和终结快照，不接管 prompt |
+| 无会话授权 | [协议入口](../../apps/zcode-cli/packages/bootstrap/src/zcode-protocol/workspace-hook-trust.ts)、[行内操作](../../packages/ui/src/settings/useWorkspaceHookInlineTrust.ts) | 受限路径按 §16.2 重验，不创建隐藏任务 |
+| UI 与多端 | [静态状态](../../packages/ui/src/settings/workspaceHookTrustState.ts)、§15–18 | Session admission 与 Settings 展示分离，禁止用旧投影直接授权 |
 
-主要位置：
-
-- `apps/zcode-cli/packages/adapters/src/config/project-config.adapter.ts`
-- `apps/zcode-cli/packages/adapters/src/config/config-factory.ts`
-- `apps/zcode-cli/packages/adapters/src/config/config-merger.ts`
-- `apps/zcode-cli/packages/adapters/src/config/schema.ts`
-- `apps/zcode-cli/packages/adapters/tests/config.test.ts`
-
-改动：
-
-- 取消“解析后直接删除 project hooks”的最终形态；
-- 保留 candidate 声明、source path、baseDir、发现顺序和 diagnostics；
-- 新增 immutable snapshot、declaration digest 和 bundle digest builder；
-- canonical builder 逐项映射真实 schema：`command`、process `args`、command `async`/`shell`、归一 timeout/max output；
-- `.passthrough()` 未知字段不进入 digest，且 Runtime 不得消费；
-- `configuredEnabled` 与 declaration digest 分离，并保留 source-root / declaration / merged-runtime 三层 gate；
-- 防止 candidate 在 admission 前混入 executable runtime hooks；
-- 在产生当前诊断的 `loadProjectConfigFile()` 路径中，将 `config_project_hooks_ignored` 迁移为 pending/blocked diagnostics；`normalizeProjectConfig()` 继续只负责隔离 executable patch。
-
-### 21.2 Contracts / Provenance
-
-主要位置：
-
-- `apps/zcode-cli/packages/contracts/src/hooks/index.ts`
-- `apps/zcode-cli/packages/core/src/hooks/display-metadata.ts`
-- Hook lifecycle / product projection contracts
-
-改动：
-
-- `HookSourceKind` 增加 `project`，`HookConfigSource.kind` 同步增加 `project`，并修改 `buildHookExecutionDescriptor()` 的 source 推导与 `clientVisible`；
-- 增加 `reviewItemId`、declaration digest、bundle digest、workspace identity、trust/admission state、skip reason；
-- 增加 Settings-centered review request/result schema；
-- 扩展 lifecycle/projection，使 project Hook 对客户端可见；
-- 复用现有 `HookRunStarted`、`HookRunCompleted`、`HookRunFailed`、`HookRunBlocked`，并为 untrusted/policy/revoked 建立稳定映射。
-
-### 21.3 Trust Domain / Persistence
-
-建议模块：
-
-```text
-apps/zcode-cli/packages/contracts/src/interfaces/workspace-hook-trust.port.ts
-apps/zcode-cli/packages/adapters/src/security/workspace-hook-trust.adapter.ts
-apps/zcode-cli/packages/core/src/hooks/workspace-hook-admission.ts
-```
-
-改动：
-
-- per-declaration evaluate/grant persistent/revoke/list；
-- 用户域原子 JSON store；
-- schema version、损坏恢复、record migration 和有界 GC；
-- workspace security revision `{coordinatorEpoch,counter}` 与内存 Trust/policy indexes；
-- 宿主进程级 `WorkspaceHookTrustCoordinator`，持有 persistent index、policy snapshot 和 security revision；
-- 接入 Phase 2 选定的 managed policy provider。
-
-### 21.4 Runtime
-
-主要位置：
-
-- `apps/zcode-cli/packages/core/src/runtime/methods/hooks.ts`
-- `apps/zcode-cli/packages/core/src/runtime/methods/turn.ts`
-- `apps/zcode-cli/packages/core/src/runtime/methods/resume.ts`
-- `apps/zcode-cli/packages/core/src/hooks/configured-runner-input.ts`
-- `apps/zcode-cli/packages/core/src/hooks/runner.ts`
-- Hook registry/executor/session runtime 构建链路
-
-改动：
-
-- 在共享 `runSessionStartHooks(source, ...)` 前置路径接入 activation admission，覆盖 startup、resume 及未来 clear/compact；
-- `turn.ts` 与 `resume.ts` 不再各自承担唯一安全边界；
-- 从 immutable snapshot 中逐条激活 admitted callbacks；
-- 每次 project Hook execution 前走 O(1) security revision fast path；revision mismatch 时只用内存 index 重新 evaluate；
-- async/background runner 必须在创建 fire-and-forget dispatch 之前通过 gate，未 admitted 时不能创建 Promise、进程或后台生命周期；
-- blocked project Hook 产生明确 lifecycle/status；
-- 活跃 snapshot、partial admission 与 reload 语义；
-- 已启动 async/background Hook 与 revoke 的“不强杀”边界；
-- admission activation 只等待 Trust store bootstrap；turn `AbortSignal` 不参与人工 review，review flow 按显式命令、deadline 与 Runtime lifecycle 独立收敛。
-
-### 21.5 Protocol / Bootstrap
-
-主要位置：
-
-- `packages/shared/src/zcode-protocol-v4/transport.ts`
-- `packages/shared/src/zcode-protocol-v4/snapshot.ts`
-- `apps/zcode-cli/packages/bootstrap/src/zcode-protocol/interaction-broker.ts`
-- `apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/interaction-registry.ts`
-- `apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts`
-- `packages/shared/src/zcode-protocol-v4/command.ts` 或实际 owner-command schema
-- conversation projection/delta/snapshot contracts
-- 对应 protocol contracts/method registry
-
-改动：
-
-- 在 V4 `hostCapabilities` 增加 `workspaceHookReview: boolean`，在 `clientHello` 增加 `capabilities.workspaceHookReviewUi`；
-- 增加独立 `workspaceHookReview` pending interaction kind/payload，不复用 permission/userInput/askUserQuestion；
-- registry 对该 kind 永久禁用 AskUserQuestion auto-resolution；
-- 调用 broker 时显式传 `WORKSPACE_HOOK_REVIEW_TIMEOUT_MS`；timeout 只使当前 immutable request 过期；
-- conversation continuous snapshot/delta 与 replayable snapshot 都投影 review/admission 状态；
-- renderer 本地导航与 Trust decision 分离；dismiss 不调用 resolve/cancel；
-- workspace/bundle/reviewItem 关联与响应校验；
-- Host domain capability 缺失或安全 timeout 时 fail closed；transient attachment disconnect 通过 reannounce/snapshot 恢复；
-- owner/lease/stale-run review response command 与 remote/headless 结果传播；
-- `prompt-turn.ts` 不观察 review 事件；committed `TurnStarted` 继续作为普通 prompt request authority；review flow 由用户主动通过 `requestWorkspaceHookReview` 命令按需打开；
-- `conversationSnapshotSchema` 新增 additive 字段 `workspaceHookAdmission`（`default: null`），以及新事件 `WorkspaceHookAdmissionUpdated`。
-
-### 21.6 Services / Desktop Host
-
-主要位置：
-
-- `packages/services/src/zcode-agent/zcodeAgentService.ts`
-- `packages/services/src/hooks/hooksService.ts`
-- Desktop main ↔ renderer request/event bridge
-- task realtime owner/lease/stale-run route
-- mobile replayable attachment / projection bridge
-- `packages/ui/src/lib/settingsNavigation.ts`
-- tab/settings store navigation integration
-
-改动：
-
-- renderer 的提示条通过现有 settings intent 本地导航到 `设置 → 钩子 → 工作区`；
-- 页面打开、关闭与提示条 dismiss 都不作为 Trust decision；
-- 提供逐条 effective trust state；
-- 提供 `trust_selected`、revoke、toggle 与无 session workspace pretrust API；
-- settings 操作与等待中的 Runtime request 同步；
-- 多窗口 request 去重与状态广播；
-- 对不可安全回写的 source 返回 `editable=false`；
-- Settings mutation 使用原子写，并在 review mutation lock 内触发 generation supersede/rebuild；
-- 对齐 `hooks.enabled` 默认语义，删除 Settings 与 Runtime 的双重解释；
-- prompt-capable v4 command 的 request authority 只有 committed `TurnStarted`；prompt 不阻塞等待审核，继续使用默认 protocol timeout；
-- 监听 Process Manager 的 current-runtime `unavailable` 生命周期，立即 identity-guarded invalidation service active client 和 runtime-scoped sync/cache。
-
-### 21.7 UI
-
-主要位置：
-
-- `packages/ui/src/store/hooksStore.ts`
-- `packages/ui/src/settings/HooksSection.tsx`
-- `packages/ui/src/settings/HooksList.tsx`
-- `packages/ui/src/settings/useWorkspaceHookInlineTrust.ts`
-- `packages/ui/src/v4/composer/useDraftSessionPrewarm.ts`
-
-改动：
-
-- 不新增任务页独立 Trust Dialog；
-- 在 `SessionPane` 的 `conversationBottomDock` 新增 `WorkspaceHookPendingBanner` 常驻提示条（`role="status"`、border/bg-surface、主操作[去审核]+次操作[忽略]），显示条件为 `snapshot.workspaceHookAdmission?.pendingCount > 0` 且未被忽略；
-- [去审核] = `setPendingSettingsSectionIntent("hooks")` + `openSettingsTab()` + 经 `findWorkspaceHookCommandBinding` 发送 `requestWorkspaceHookReview` 命令；
-- [忽略] = renderer 本地 dismiss，key 为 `sessionId + bundleDigest`；bundle 变化后提示条重新出现；
-- 删除 `V4InteractionDialogs.tsx` 的强制跳转（`presentedWorkspaceHookReviewInteractions` Set + `setPendingSettingsSectionIntent/openSettingsTab`）；保留 store connect/upsert/clear；
-- `chatLoadingVisibility.ts`：`workspaceHookReview` 不再是 chat-loading blocker；
-- `SessionPane` 的 `blockingInteractionId` 推导必须排除 `workspaceHookReview`；
-- 删除独立 settings review panel、批量选择与状态徽章；
-- 未信任行只在有效运行开关左侧显示逐条 `信任`；无 session 时走 workspace Agent pretrust RPC；
-- 未信任开关显示关闭且锁定，不改写原始配置；信任成功后按真实 configured 状态恢复；
-- 祖先 `zcode.json`、上游 `.zcode/config.json`、显式 projectConfigPath 等不可安全回写来源显示只读 toggle 与 `Open source config`；
-- `.agents/.claude` compatibility rows 保持 disabled/read-only，且不进入 Trust snapshot；
-- draft pending/invalidation、policy deny、execution status 和 provenance；
-- Desktop 与手机 Web 均实现响应式审核 UI，复用现有设置页 design tokens，避免独立视觉系统。
-
-### 21.8 CLI
-
-主要位置：
-
-- `apps/zcode-cli/packages/cli/src/*`
-
-改动：
-
-- status/review/grant/revoke 命令；
-- declaration digest 与 guarded `--all-current`；该 CLI 能力不扩展 review decision schema；
-- TTY 与 non-TTY 行为；
-- structured diagnostics/JSON output；
-- 无 Trust 时 fail-closed skip；
-- 明确显示 startup/resume 等 source 与 blocked reason。
-
-### 21.9 Docs / Security
-
-改动：
-
-- 更新 `docs/security/deep-link-project-trust-boundary.md`、`docs/web-remote-control/web-remote-control-architecture.md`、`docs/web-remote-control/task-realtime-sync.md` 与 task command queue 文档；
-- 用户文档解释 configured、Trust、effective 的区别；
-- 说明唯一 UI 入口是 `设置 → 钩子 → 工作区`；
-- CLI automation 示例；
-- 安全限制、脚本内容不进入 digest、unknown extension fields 不被 Runtime 消费的说明。
-
----
-
+原分层施工清单已合并到本表和对应规则。覆盖范围以 §24 的稳定案例编号为准，不恢复已退役的 App 业务单测。
 ## 22. 兼容性与迁移
 
 ### 22.1 默认行为
@@ -2202,14 +1769,7 @@ apps/zcode-cli/packages/core/src/hooks/workspace-hook-admission.ts
 
 ### 22.2 Project Hook diagnostic migration
 
-Phase 1 已在 `loadProjectConfigFile()` 检测到合法 project hooks 时生成 `config_project_hooks_pending_trust`，同时保留 candidate side-channel；`normalizeProjectConfig()` 仍只负责从 executable patch 中剥离 hooks。后续 admission 阶段继续在前者/Trust evaluation 中细分 blocked diagnostics，不把安全归因放进 normalize 阶段。
-
-迁移状态与后续建议：
-
-- discovery 成功且尚未判定：`config_project_hooks_pending_trust`（Phase 1 已启用）；
-- 用户/无 Host block：`config_project_hooks_blocked_untrusted`；
-- policy block：`config_project_hooks_blocked_policy`；
-- 旧 code 可以短期保留 alias，日志/telemetry 逐步迁移。
+发现合法候选时的配置诊断只有 `config_project_hooks_pending_trust`，见 §2.1。它表示发现时仍未授权，不是运行结果。是否命中 Trust、策略拒绝或 capability 缺失使用 §23.1 的 admission reason，不能把早期拟议的配置诊断当作现行枚举。
 
 ### 22.3 Trust store 首次创建与保留
 
@@ -2234,7 +1794,7 @@ Phase 1 已在 `loadProjectConfigFile()` 检测到合法 project hooks 时生成
 
 ### 23.1 Reason codes
 
-权威稳定 code（必须与 contracts schema 同步）：
+稳定 code 以 [contracts](../../apps/zcode-cli/packages/contracts/src/hooks/workspace-hook-trust.ts) 为准：
 
 ```text
 workspace_hooks_no_enabled_hooks
@@ -2309,6 +1869,8 @@ HookRunBlocked
 
 ## 24. 测试矩阵
 
+以下为验收场景，不表示已全部执行。涉及图标的用例默认真实可写会话、有效 pending 且未忽略，其他组合见软门禁 D4。
+
 ### 24.1 Config / Digest / Settings Alignment
 
 | ID    | 场景                                                                                                                           | 预期                                                                                                                                                     |
@@ -2358,7 +1920,7 @@ HookRunBlocked
 
 | ID   | 场景                                                            | 预期                                                                                                                                     |
 | ---- | --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| TR01 | 无记录、capable Host                                            | 创建 reviewFlow generation 1，并投影 Settings review                                                                                     |
+| TR01 | 无记录、capable Host | 启用且可审核的项先投影 pending；用户请求后才创建或复用 review flow |
 | TR02 | 单条 Trust                                                      | 仅目标 declaration 写 record；其他行 pending                                                                                             |
 | TR03 | 多条 pending，信任其中一条                                      | 只提交显式 `reviewItemIds`；不得隐式授权其他行                                                                                           |
 | TR04 | 应用重启后 resume                                               | persistent record 可命中；旧 interaction 无效                                                                                            |
@@ -2384,7 +1946,7 @@ HookRunBlocked
 | TR24 | stale/orphan record GC                                          | 不删除 current/active record；store 有界                                                                                                 |
 | TR25 | response 的 bundle digest 与当前 admission snapshot 不一致      | `workspace_hooks_snapshot_mismatch`，不写 record（授权不得经 replaceSnapshot 落到新 bundle；D5 watcher 前置防线）                        |
 | TR26 | review pending 期间 policy 收紧为 deny/allow_trusted_only       | grant 显式拒绝 `workspace_hooks_blocked_by_policy`，不得误报 trust_store_corrupt                                                         |
-| TR27 | toggle 时 mutation 前置校验失败（bundle 已变/discovery 读败）   | 透传 `workspace_hooks_snapshot_mismatch`，不得误报 `config_write_failed`；telemetry 带 errorMessage                                      |
+| TR27 | toggle 前置校验失败 | 透传 `workspace_hooks_snapshot_mismatch`，不误报 `config_write_failed`；内部诊断见 D16 |
 | TR28 | 活跃 session 的 immutable snapshot 无法审核当前 Settings bundle | 仅对 require-capable-host/snapshot-mismatch/bundle-changed 转入 workspace pretrust；Agent 重验 exact digest，当前 session 不热加载新声明 |
 
 ### 24.3 Runtime / Security Revision / TOCTOU
@@ -2393,7 +1955,7 @@ HookRunBlocked
 | ---- | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | RT01 | startup SessionStart project Hook                 | admission 完成前绝不执行                                                                                           |
 | RT02 | resume SessionStart，含 matcher resume            | 共享 guard；未 Trust 不执行                                                                                        |
-| RT03 | future clear/compact 接入共享方法                 | 自动继承 guard                                                                                                     |
+| RT03 | fork、compact 及预留 clear | 真实调用继承共享 guard；预留类型不等于独立调用链 |
 | RT04 | review 后普通磁盘变化                             | 只执行已 admitted immutable snapshot，不重读 B                                                                     |
 | RT05 | 审核中受控 toggle                                 | 只能等待/执行新 generation snapshot                                                                                |
 | RT06 | partial Trust                                     | 只激活 admitted project Hook；其余逐条产生 HookRunBlocked                                                          |
@@ -2401,7 +1963,7 @@ HookRunBlocked
 | RT08 | project source descriptor                         | `HookConfigSource.kind=project`，clientVisible=true                                                                |
 | RT09 | revoke 后下一 event                               | security revision 变化，目标 `skipped_revoked`                                                                     |
 | RT10 | policy revision 变化                              | security revision 变化，下一 gate 重新 evaluate                                                                    |
-| RT11 | revision fast path                                | 不读文件/网络、不 discovery、不重算 bundle；O(1) membership check                                                  |
+| RT11 | revision fast path | O(1) 核对内存，不读 store、不 discovery；已绑定入口另做文件复核和第二次 gate |
 | RT12 | revision mismatch                                 | 只查询宿主内存 Trust/policy index                                                                                  |
 | RT13 | async 未通过 gate                                 | 不创建 background Promise/进程，只产生 HookRunBlocked                                                              |
 | RT14 | async 通过后 revoke                               | 已启动进程不强杀；后续 dispatch blocked                                                                            |
@@ -2409,15 +1971,15 @@ HookRunBlocked
 | RT16 | snapshot/request mapping 不一致                   | fail closed，禁止批准 A 执行 B                                                                                     |
 | RT17 | child 使用不同 workspace identity                 | 不复用父 Runtime evaluation cache，重新判定                                                                        |
 | RT18 | Coordinator process epoch 变化                    | 所有旧 runtime evaluation cache 无效                                                                               |
-| RT19 | 25 秒内无 committed `TurnStarted`                 | 单一 latch 进入 timeout/uncertain、请求 abort、RPC 立即 fail closed（普通 turn 语义，不再有 ReviewRequested 分支） |
+| RT19 | 普通 prompt 未取得提交回执 | 依原命令协议处理失败或未知结果，review 不替代回执、不延长等待 |
 | RT20 | dispatch 遇到 pending declaration                 | 发出 `HookRunBlocked`，turn 继续，不创建 review flow                                                               |
 | RT21 | review deadline 到期                              | immutable request 过期；pending admission 与 Trust store 均不变                                                    |
 | RT22 | 当前行 Trust 成功                                 | record 只影响后续自然 Hook event                                                                                   |
 | RT23 | turn 收到 abort                                   | 结束当前 turn，不生成任何 Trust decision                                                                           |
 | RT24 | 新 generation + 旧 settled 迟到                   | 旧 interaction 不结束、缩短或延长新 generation                                                                     |
-| RT25 | Runtime 在 pending 时重启                         | 提示条/review 清除，新 flow 可从 generation 1 接管；旧 input 正常执行完毕或 discarded                              |
+| RT25 | Runtime 在 pending 时重启 | 旧 review 失效，重评后恢复提醒；用户请求的新 flow 可从 generation 1 开始，不重放旧决定 |
 | RT26 | queued input 在 pending 时                        | turn 立即执行，queue item 在 `TurnStarted` commit 后正常移除                                                       |
-| RT27 | cold resume 发送 prompt                           | turn 立即执行，pending hook 跳过，提示条出现                                                                       |
+| RT27 | cold resume 发送 prompt                           | turn 立即执行，pending hook 跳过，Hook 图标出现                                                                       |
 | RT28 | timeout 与迟到 TurnStarted projection commit 竞态 | 共用单一不可逆 latch；首个终态胜出，迟到 commit/timeout 都是 no-op                                                 |
 | RT29 | queue authority timeout / commit 状态不确定       | reservation 保持 promoting；禁止 release、自动重放或生成第二次 promotion                                           |
 | RT30 | 同 flow、同 generation、不同 interaction          | projection 与 renderer store 都忽略冲突事件，不替换当前 authority                                                  |
@@ -2435,19 +1997,19 @@ HookRunBlocked
 | ---- | ---------------------------------------------- | -------------------------------------------------------------------------------- |
 | PD01 | Host domain capability true                    | 可创建 domain request 与 projection                                              |
 | PD02 | Host domain capability false/缺失              | 不发未知 method；project Hook blocked                                            |
-| PD03 | desktop capable attachment                     | continuous projection 更新提示条；只有用户点击才打开 Hooks Settings              |
+| PD03 | desktop capable attachment                     | continuous projection 更新 Hook 图标；只有用户点击才打开 Hooks Settings              |
 | PD04 | desktop renderer reload                        | Runtime request 保持；重连后恢复同一 generation                                  |
 | PD05 | `workspaceHookReview` kind                     | 不伪装 permission/userInput/askUserQuestion                                      |
 | PD06 | 超过 AskUserQuestion 300 秒                    | 不 auto-accept；直到独立 deadline                                                |
 | PD07 | 离开 Hooks Settings                            | 不 resolve Trust；pending admission 保持                                         |
-| PD08 | 提示条 dismiss                                 | 只更新 renderer 本地隐藏状态，不调用 decision API                                |
+| PD08 | Hook 图标 dismiss                                 | 只更新 renderer 本地隐藏状态，不调用 decision API                                |
 | PD09 | client body 伪造 clientMode                    | 忽略/拒绝；使用 connection context                                               |
 | PD10 | Zod schema                                     | request/projection/decision/command runtime validation 全覆盖                    |
 | PD11 | prompt 触发 pending Hook                       | turn 立即执行；review flow 仍需用户显式请求                                      |
 | PD12 | current Runtime unavailable                    | service active client 立即失效；下一命令不得命中 disposed client                 |
 | PD13 | 任意普通 RPC 卡死                              | 使用默认 protocol watchdog；不因 Workspace Hook review 全局放宽                  |
 | PD14 | Runtime 重启后旧 review + 新 flow generation 1 | SessionResumed 清旧 projection；新 flow 接管 renderer store                      |
-| PD15 | cold-resume 首条 prompt 遇到 pending Hook      | prompt 立即执行，pending hook 跳过，提示条出现                                   |
+| PD15 | cold-resume 首条 prompt 遇到 pending Hook      | prompt 立即执行，pending hook 跳过，Hook 图标出现                                   |
 | PD16 | request watchdog 先于 projection commit 结束   | command 保持 failed/uncertain；迟到 commit 不得把终态翻回 accepted               |
 | PD17 | 不同 flow Requested 未经过 SessionResumed      | 视为 stale/error event；不能覆盖当前 canonical review authority                  |
 | PD18 | renderer command client 换代                   | 旧 disconnect/effect 不得清除或覆盖新 binding；Settings 不得复用 disposed client |
@@ -2463,10 +2025,10 @@ HookRunBlocked
 | PR05 | stale runId / wrong task/workspace | owner/lease 拒绝                                              |
 | PR06 | remote workspace route             | 全程携带 workspaceIdentity + remoteSessionId                  |
 | PR07 | mobile decision ACK 不明           | query command status；不自动重发敏感 payload                  |
-| PR08 | Runtime logEpoch/进程更换          | 旧 decision 不重放；resume 创建新 review                      |
+| PR08 | Runtime logEpoch/进程更换 | 旧 decision 不重放；resume 重新评估，按需请求新 review |
 | PR09 | old mobile client                  | 不回答 review；其他 capable client 或 deadline 处理           |
 | PR10 | mobile gap                         | 不暂停 desktop continuous sibling                             |
-| PR11 | blocking projection                | 不被普通 owner-only 内容过滤吞掉                              |
+| PR11 | 非阻塞 admission 与按需 review | 提醒不进入阻塞队列，当前 request 对有资格的在线端可见 |
 | PR12 | relay/main inspection              | 不持有 Trust/review snapshot 业务状态                         |
 
 ### 24.6 CLI / Headless
@@ -2476,7 +2038,7 @@ HookRunBlocked
 | CLI01 | non-TTY 首次运行                    | pending Hook skipped，输出 bundle/declaration digest 指引 |
 | CLI02 | status --json                       | 输出 identity、bundle、items、state、reason code          |
 | CLI03 | grant 精确 digest                   | 后续仅该 declaration 命中                                 |
-| CLI04 | TTY index 选择 + digest 校验        | index 仅作选择器，最终校验 digest                         |
+| CLI04 | 本地受管 worktree 的授权命令提示 | `--workspace` 使用执行路径，不能错误审核源仓库的 bundle |
 | CLI05 | all-current + 正确 bundle           | 为当前 configured items 分别写精确 persistent records     |
 | CLI06 | all-current + stale bundle          | 拒绝，不写 record                                         |
 | CLI07 | revoke exact/all                    | 删除目标 records并提升 security revision                  |
@@ -2495,357 +2057,9 @@ HookRunBlocked
 | SEC06 | deep link 后 resume              | 仍经过 shared admission guard           |
 | SEC07 | deep link + mobile remote attach | 不绕过 identity/replayable/owner route  |
 
-## 25. 分阶段实施计划
+## 25. 阶段记录（历史，非当前实施计划）
 
-### Phase 0：Contracts 与安全测试先行
-
-- 固化 source kind、snapshot、两层 digest、state/admission/reason 映射；
-- 固化 reviewFlow/generation/supersede、Host/Client capability、continuous/replayable projection 与 owner response schema；
-- 真实 Hook schema exhaustive lock；
-- 增加 startup/resume/async/auto-resolution/replayable/toggle race 的先红安全测试；
-- 为当前 hard block 建立 golden tests。
-
-**退出条件：** schema exhaustive、startup+resume、AskUserQuestion 隔离、旧 generation 不写 Trust、mobile replayable 不绕过 owner route 的测试均存在；project candidate 仍不可执行。
-
-#### Phase 0 实现记录（2026-08-06）
-
-已完成：
-
-- 新增 `workspace-hook-trust` contracts，固化 trust state、admission class、reason code、两层 digest 输入与 immutable bundle snapshot；
-- 以当前 Adapter 的真实 Hook Zod schema 建立 exhaustive field manifest/golden test，新增执行字段时必须显式更新 Trust canonicalization；
-- V4 protocol 新增独立 `workspaceHookReview` request/decision/response target contracts，并固化 reviewFlow、generation、interaction、workspace/session/run 与 review item 子集校验；
-- V4 Host/Client capability 采用“wire optional，missing = false”的向后兼容策略；当前 Host/UI 不宣告 `true`，避免 production admission/UI 尚未接通时产生虚假支持；
-- Desktop continuous delta 与 Mobile replayable snapshot 使用同一 pending interaction schema；该 kind 禁止携带 AskUserQuestion `autoResolution`；
-- interaction registry 新增 `workspaceHookReview` kind，禁止继承或注入 AskUserQuestion 60/300 秒倒计时；
-- task realtime owner command 新增 `respond_workspace_hook_review`，复用 `commandRequestId + workspaceKey + taskId + runId` 的既有 owner/lease/stale-run envelope；本阶段只固化 schema，实际 handler 留到 Phase 5；
-- Hook lifecycle provenance 接受 `sourceKind=project` 且保持 client-visible；Settings 审核 UI 尚未接通，因此现有通用 Dialog、通知与 session permission/userInput 徽标均不得降级呈现该 request；
-- startup、resume、async project Hook hard-block golden tests 已建立；Phase 0 当时的实现仍由 `normalizeProjectConfig()` 剥离 project hooks，尚未保留 candidate，也未生成 executable callback。Phase 1 已在不改变 executable hard block 的前提下补充隔离 candidate/snapshot side-channel。
-
-Phase 0 安全结论：
-
-- project Hook 继续 default deny，当前行为与修复前基线相比没有扩大执行面；
-- 旧 Host/Client、缺失 capability、未知 generation、remote identity 不完整均 fail closed；
-- 本阶段不得被解释为“用户已经可以 Trust workspace Hook”；真实 discovery candidate、Trust store、Settings UI、Runtime admission 与 response handler 仍分别属于后续 Phase。
-
-### Phase 1：Discovery Snapshot、Digest 与 Settings 对齐
-
-- 保留 project Hook candidates；
-- 实现 versioned digests 与 immutable provenance；
-- 复用 timeout/max-output resolver；
-- 将 Runtime discovery resolver 作为 Settings configured state 权威来源；
-- `.agents/.claude` compatibility rows 与 Trust snapshot 隔离；
-- `.zcode/config.json` 原子 mutation primitive。
-
-**退出条件：** Settings 与 Runtime 对 `hooks.enabled` 默认值、source、editable、configured gates 完全一致；unknown passthrough 不被 Runtime 消费；项目 Hook 仍不执行。
-
-#### Phase 1 实现记录（2026-08-06）
-
-已完成：
-
-- 新增 Node-only `@zcode/shared/workspace-hook-discovery` subpath，CLI Adapter 与 Settings Service 共用配置路径发现、Hook schema、configured gate、timeout/max-output 归一与 digest/snapshot builder；主 `@zcode/shared` browser-safe 入口不导出 Node-only 实现；
-- 自动发现继续遵循现有 root-to-cwd 语义，支持 `zcode.json`、`.zcode/config.json` 与末尾追加的显式 `projectConfigPath`；非 Git workspace 只扫描 cwd，不自行扩大父目录发现范围；
-- `loadProjectConfigFile()` 将合法 project Hook 声明保存在独立 `hookCandidate` 通道，并产生 `config_project_hooks_pending_trust`；`normalizeProjectConfig()` 继续从 executable patch 剥离 `hooks`，candidate 不进入 `mergeConfigs()`、configured runner 或 callback construction；
-- 实现 versioned `hookDeclarationDigest` 与 `bundleDigest`：declaration digest 覆盖 source identity/order、event、matcher/order、command/process args、command async/shell、resolved timeout 与 max output；`statusMessage`、unknown passthrough 和 configured gates 不进入 declaration digest；configured gates 与 source root 原始值进入 bundle digest；
-- snapshot 通过 contracts schema 二次校验并深冻结；JSON 空白与 key 排列不影响 digest，`timeout`/`timeoutMs` 经相同 resolver 归一后语义等价；
-- configured gate 固化为 `sourceRootEnabled = source.enabled !== false`、`declarationEnabled = hook.enabled !== false`、`runtimeHooksEnabled = merged hooks.enabled === true`，三者共同决定 `configuredEnabled`；仅 gate 变化保持 declaration digest 不变并改变 bundle digest；
-- Core configured runner 复用同一 `resolveWorkspaceHookTimeoutMs()` 与 `resolveWorkspaceHookMaxOutputBytes()`，避免 Trust canonicalization 和真实 runner 的数值边界分叉；
-- Settings `loadHooks()` 返回同一 canonical `workspaceHookSnapshot`，Hook row 暴露 `configuredState`、`workspaceHook` 与 `editable`；只有当前 workspace 的 `.zcode/config.json` 可编辑，ancestor config、`zcode.json` 和显式配置只读；
-- `.agents/.claude` compatibility rows 保持 disabled/read-only，不进入 Trust snapshot、bundle digest 或 pending 数量；保存设置时只写 user config 与当前 workspace `.zcode/config.json`，不会把只读 ancestor/project 声明复制到当前文件；
-- 新增 `.zcode/config.json` 原子 mutation primitive：同目录 temp file 写入、`fsync`、`close` 后 atomic rename；rename 前失败时保留原文件并清理 temp file；
-- 本地 Phase 1 identity 暂沿用现有 `workspaceIdentity?.trim() || workspacePath` 语义，并明确不调用 `realpath`。
-
-Phase 1 安全结论：
-
-- project Hook 仍为 default deny；Phase 1 只让声明可发现、可比较、可展示，没有扩大 executable surface；
-- candidate snapshot 与 executable Runtime config 是两条隔离通道；当前 `result.config.hooks.events` 不包含 project Hook，startup/resume/async hard block 继续成立；
-- unknown passthrough 只可被解析保留，不进入 digest 且不得被 Runtime 消费；新增任何 Runtime 执行字段仍必须先更新 contracts、canonicalization、schema version 与 exhaustive tests；
-- 当前 Host/UI capability 继续保持 false；Trust store、managed policy、security revision、Runtime admission、review flow 和 response handler 尚未实现；
-- 因此 Phase 1 不得被解释为 production workspace Hook Trust 已启用，进入 Phase 2/3 前仍保持 hard block。
-
-### Phase 2：Trust Domain、Policy 与 Security Revision
-
-#### Phase 2 实施决策（2026-08-06 冻结）
-
-- **分层**：纯 Trust evaluation、Policy 与 security revision 位于 `@zcode/core`，dispatch fast path 只读内存；文件路径、锁、原子 JSON 与损坏恢复位于 `@zcode/adapters`；contracts 只承载 versioned data schema。
-- **Trust store 路径**：使用受信任的 user CLI storage root 下 `security/workspace-hook-trust-v1.json`。只读取 user config 的 `storage.dir`；不得使用 project config、workspace 文件、环境变量或 `resolveWorkspaceStorageDir()` 覆盖安全记录位置。
-- **并发与原子性**：单进程 mutation 串行化；跨进程使用同目录 `wx` lock file，持锁后重新读取 current store，再以 temp file `write -> fsync -> close -> rename` 提交精确 persistent grant 或 revoke，避免 lost update 和部分写入。
-- **权限**：security 目录使用 user-only mode，store/temp/lock 文件使用 `0600`；权限设置失败不得退化为宽松写入。
-- **损坏恢复**：schema/JSON 损坏时把原文件原子移动为 `.corrupt-<timestamp>`，当前加载返回空索引与 `workspace_hooks_trust_store_corrupt`，所有 admission fail closed；只有后续新的显式 Trust mutation 才创建干净 store。
-- **GC**：保留当前 discovery digest、近期使用/授权记录，并同时施加 max-record 上限；GC 与 mutation 同一原子事务，不删除 current 或刚建立记录。
-- **Policy**：仓库当前没有满足 Runtime/Remote 所有权要求的通用 managed-settings provider，因此 V1 采用专用只读 `WorkspaceHookPolicyProvider`。默认内建 policy 为 `user_decides`；provider 读取/校验失败转为 fail-closed deny snapshot，workspace 文件不能成为 policy 来源。
-- **Security revision**：宿主级 coordinator 为每个 workspace identity 持有 `{coordinatorEpoch,counter}`；persistent Trust mutation、revoke 与 policy revision 变化都提升 counter。dispatch gate 只比较内存 revision，不进行文件、网络、discovery 或 digest 重算。
-- **Revoke**：persistent Trust 可按精确 declaration 撤销；revoke 不强杀已启动进程，但立即提升 revision 并阻止后续 dispatch。
-
-- per-entry persistent grants 与 exact revoke；
-- workspace security revision 与内存 Trust/policy indexes；
-- managed-settings policy provider，完整实现三种 mode；
-- 原子 Trust store、损坏恢复、GC、并发写测试。
-
-**退出条件：** persistent Trust、policy hot update、revoke cache invalidation 均可在无 UI 情况下稳定工作，dispatch gate 不需要 I/O。
-
-#### Phase 2 实现记录（2026-08-06）
-
-已完成：
-
-- contracts 新增 versioned Trust store、record、managed policy 与 security revision schema；store schema 拒绝重复 `workspaceIdentity + hookDeclarationDigest` key；
-- Trust record 只从 immutable snapshot 与 opaque `reviewItemId` 构造，renderer 不能提交 digest、command 或 provenance；record 保存 source/order/matcher slot 仅用于诊断和精确 `stale_digest` 识别，不改变权限 key；
-- Core 新增宿主级 `WorkspaceHookTrustCoordinator`，内存维护 persistent index、revoke markers、policy snapshot 和 per-workspace security revision；
-- 实现 `deny > allow_trusted_only > user_decides(persistent > pending)` 的同步 evaluation；policy provider 读取/校验失败转换为 fail-closed deny；`allow_trusted_only` 禁止新建 persistent Trust；
-- policy hot update、persistent record replacement 和 revoke 都提升 workspace revision；`validateSecurityRevision()` 为纯内存 O(1) fast path，不进行文件、网络、discovery 或 digest 计算；
-- revoke 可清除内存 persistent index并立即使旧 revision 失效；revoke marker 显示 `revoked`，精确同 slot 旧 record 显示 `stale_digest`；
-- Adapters 新增 user-only `FileWorkspaceHookTrustStore`，默认路径为可信 user CLI storage root 下 `security/workspace-hook-trust-v1.json`；相对 `storage.dir` 绑定 user home，不能随 workspace cwd 漂移；
-- store mutation 使用进程内队列与跨实例 `wx` lock，持锁后重读 current store，再以 temp `write -> fsync -> close -> rename` 原子提交；persistent grant、revoke、touch 与 compact 不会产生部分记录或 lost update；
-- security 目录强制 `0700`、store/temp/lock 强制 `0600`；rename 前失败保留原 store 并清理 temp/lock；
-- JSON/schema 损坏时原子备份为 `.corrupt-<timestamp>`，加载返回空记录与 corrupt 状态，evaluation fail closed；只有后续显式 Trust mutation 才创建干净 store；
-- GC 保留 current digests 和近期记录，并在不删除 current records 的前提下应用 max-age/max-record 上限。
-
-Phase 2 安全结论：
-
-- Phase 2 建立了可供多个 Runtime 共用的内存安全域和持久化 adapter，但尚未把 project candidate 插入 executable Hook runner；
-- 当前 Runtime admission、review response handler 与 Host/UI capability 仍未启用，因此 project Hook 继续 hard block；
-- 后续 Phase 3 必须只从当前 immutable snapshot 构造 admitted callbacks，并在每次 dispatch 前校验 coordinator revision。
-
-### Phase 3：Runtime Admission 与 Hook Lifecycle
-
-- shared `runSessionStartHooks(source)` activation admission；
-- per-dispatch security revision gate；
-- provenance-preserving mixed-source insertion；
-- async/background dispatch 前 gate；
-- project source client-visible lifecycle/projection。
-
-#### Phase 3 冻结实施决策（2026-08-06）
-
-1. **异步 Trust store bootstrap 不改变同步 App 构造契约**
-   - `createZCodeApp()` 继续同步返回；Bootstrap 创建一次 `workspaceHookTrustReady` Promise，异步完成 user-only Trust store 路径解析与 `load()`；
-   - Promise 只在首次 activation admission 前等待。加载成功后 persistent records 与 store status 一次性灌入宿主级 coordinator；加载失败转换为 `corrupt/fail-closed` 内存状态，不阻断 user/plugin/internal Hook 和主任务；
-   - 每次 Hook dispatch 禁止等待该 Promise、读取文件、访问网络、重新 discovery 或重新计算 digest。
-
-2. **Core 使用显式 Runtime admission port，不依赖 Adapter**
-   - `AgentRuntimeDeps` 只接收 Core 定义的 `WorkspaceHookRuntimeAdmissionPort`；
-   - Bootstrap 负责把 immutable snapshot、Trust coordinator 与 readiness Promise 组合成 port；
-   - Core Hook runner 只消费 admission port 的同步 per-entry decision，不直接读取 Trust store 或 project config。
-
-3. **Callback 只从 immutable snapshot materialize**
-   - Phase 3 不把 project config 重新并回 `RuntimeConfigPatch`，也不在批准后重读磁盘；
-   - snapshot entry 被逐字段转换为现有 configured Hook callback 所需的受支持字段，使用 snapshot 内已经归一的 `resolvedTimeoutMs`、`resolvedMaxOutputBytes`、command/process args、async/shell 与 provenance；
-   - `reviewItemId -> hookDeclarationDigest` 映射只存在于 Runtime admission 实例，renderer/Host 仍不能构造可执行 callback。
-
-4. **Shared activation 与 per-dispatch gate 分工**
-
-```text
-createZCodeApp (sync)
-  -> create coordinator
-  -> start workspaceHookTrustReady (async store load)
-  -> construct Runtime with immutable snapshot + admission port
-
-runSessionStartHooks(startup|resume|fork|clear|compact)
-  -> await admission.activate(source)
-  -> evaluate current snapshot from in-memory indexes
-  -> cache {admittedSet, securityRevision}
-  -> dispatch matching registrations
-
-for each project registration
-  -> gate before HookRunStarted
-  -> revision equal + digest admitted: O(1) allow
-  -> revision changed: synchronous in-memory snapshot re-evaluation
-  -> denied/pending/revoked/policy: emit HookRunBlocked only
-  -> allowed: create foreground callback or async/background Promise
-```
-
-5. **Blocked lifecycle 不伪装失败，也不阻断主任务**
-   - 未 Trust、policy deny、revoke、corrupt store 与 stale snapshot 的 enabled project Hook 产生 client-visible `HookRunBlocked`；
-   - `descriptor.sourceKind=project`，`errorCode` 使用稳定 `WorkspaceHookReasonCode`，`outcome=blocked`；
-   - admission block 不设置 Hook 输出层的 `preventContinuation`，因此只跳过 project Hook，user/plugin/internal Hook 与主任务继续；
-   - gate 必须位于 `HookRunStarted`、stdin temp file、ExecutionPort 调用和 async Promise 创建之前。
-
-6. **Mixed-source ordering**
-   - 现有 executable registrations 的相对顺序保持不变；
-   - 对每个 event，project registrations 按 snapshot 的 source discovery / matcher / hook 顺序插入到最后一个 user registration 之后、首个 internal/plugin registration 之前；
-   - mailbox 等 Runtime 后注册 internal Hook 继续位于 configured registrations 之后；
-   - blocked project registration 只贡献自己的 `HookRunBlocked`，不会重排或吞掉相邻来源。
-
-7. **Phase 3 暂不创建交互 request**
-   - 本阶段只接通 pre-trusted persistent records 与 Runtime enforcement；pending 项默认 blocked-and-continue；
-   - review flow 只提供带外持久 Trust mutation，不得让 `activate()` 等待人工 decision；该扩展不得改变 per-dispatch gate 与 snapshot materialization 边界。
-
-**退出条件：** startup/resume/async 无法绕过；fast path 无文件/网络/discovery；blocked project source 可见且不影响其他 Hook 顺序。
-
-#### Phase 3 实现记录（2026-08-06）
-
-已完成：
-
-- Core 新增 `WorkspaceHookRuntimeAdmissionPort` 与 snapshot-bound admission 实例；首次 `activate(startup|resume|clear|compact)` 等待一次 Bootstrap readiness，之后 per-dispatch 只比较内存 security revision 和 exact digest set；
-- `runSessionStartHooks()` 在 runner/null-runner 判断之前调用 admission，startup/resume 共用同一 guard，未来 clear/compact 调用点自动继承；
-- configured runner 只从 immutable `WorkspaceHookBundleSnapshot` materialize project callback，使用 snapshot 内归一后的 timeout/max-output、command/process args、async/shell 和 source path，批准后不重读磁盘；
-- project-only workspace 即使普通 merged `runtimeConfig.hooks.enabled=false` 仍会创建 gated runner；未 Trust 项不进入 ExecutionPort；
-- `InMemoryHookRunner` 在 `HookRunStarted`、stdin temp file、ExecutionPort 和 background Promise 之前执行同步 admission gate；blocked async Hook 不产生后台任务；
-- pending/revoked/policy/corrupt/mismatch 使用稳定 reason code 产生 `HookRunBlocked`，descriptor 保持 `sourceKind=project` 与 client-visible；只跳过 project entry，不阻断主任务；
-- mixed-source registrations 按 user → project → internal/plugin 插入，原有来源相对顺序与 mailbox 后注册顺序不变；
-- Bootstrap 新增异步 user-only Trust store bootstrap：`createZCodeApp()` 保持同步，首次 SessionStart activation 等待 store load；失败转为内存 fail-closed，不影响其他来源 Hook；
-- 单元与 Bootstrap 集成测试覆盖 pending startup、exact persistent、revoke revision、policy hot deny、snapshot mismatch、blocked async、mixed-source 顺序、startup/resume shared guard，以及真实 Trust store pretrust 后执行。
-
-Phase 3 安全结论：
-
-- production Runtime 已不能从 project config executable merge、resume 或 async 分支绕过 Trust；
-- 每次 project dispatch 都经过 snapshot identity + security revision gate，fast path 无外部 I/O；
-- Phase 3 独立交付时 pending 项采用 blocked-and-continue；Phase 4 已在 capable Desktop Host 上接入专用 Review Flow，旧/无能力 Host 仍保持该 fail-closed 行为。
-
-### Phase 4：Review Flow、Atomic Toggle 与 Desktop UI
-
-#### Phase 4 冻结实施决策（2026-08-06）
-
-1. **Review 权威状态归 Runtime security handle，不归 renderer / Settings Service**
-   - Core 新增纯领域 `WorkspaceHookReviewFlowRegistry`，只管理 `reviewFlowId + generation + interactionId`、deadline、current immutable snapshot 和 first-valid-decision；
-   - Bootstrap 的 `WorkspaceHookRuntimeSecurity` 组合 registry、Trust coordinator、user-only Trust store 与受限 review/toggle/revoke controller；
-   - UI、Host、`IHooksService` 均不能直接获得 coordinator/store，只能提交 opaque `reviewItemId` 与当前 generation target。
-
-2. **Activation 不等待 review，旧/无能力 Host 继续 fail closed**
-   - `WorkspaceHookRuntimeAdmission.activate()` 只完成 store readiness 与内存 evaluate；enabled pending declarations 本轮直接跳过；
-   - review generation 只在用户主动请求时创建/复用；deadline 到期不写 Trust 或负向决定；
-   - Host capability 缺失时不探测未知 method，保持 blocked-and-continue。
-
-3. **Desktop continuous 使用专用 SessionEvent / projection，不复用通用 Dialog**
-   - 新增 workspace Hook review requested/resolved/superseded/config-error lifecycle event，由 conversation projection 映射为 `pendingInteractions[kind=workspaceHookReview]`；
-   - Desktop renderer 从 continuous snapshot 得到当前 generation；软门禁下不再自动导航，改为聊天底部常驻提示条，用户主动点击「去审核」才打开 `设置 → 钩子 → 工作区`；关闭设置、切 tab 或 renderer reload 均不发送 decision；
-   - `V4InteractionDialogs` 继续明确跳过该 kind，Settings 面板通过小型 workspace review store 消费 projection，不复制 Runtime 权威状态。
-
-4. **Decision 使用独立 v4 command，不走 `resolveInteraction`**
-   - 新增 `respondWorkspaceHookReview` command，payload 必须包含 `workspaceIdentity + bundleDigest + reviewFlowId + generation + interactionId` 与 decision；
-   - handler 只调用 `ZCodeApp.respondWorkspaceHookReview()` 受限 API；Runtime registry 校验 session/workspace/bundle/current generation 后才提交；
-   - unknown、resolved、superseded、expired 或 snapshot mismatch 返回稳定 reason，绝不写 store；同 generation 多端并发只有第一份 commit 成功。
-
-5. **Toggle 只允许改变当前 snapshot 中 editable declaration 的 configured gate**
-   - 当前 Runtime runner 为 snapshot 中所有 declaration 预注册 callback；是否 configured/trusted 由 dispatch gate 从 admission 当前 snapshot 判定；
-   - callback 的可执行字段仍绑定 declaration digest。toggle 不改变 declaration digest，因此可安全复用；手工编辑 command/args 导致 digest 变化时旧 callback 立即 mismatch 并 blocked；
-   - V1 review controller 不借 toggle API 新增、删除或改写 declaration 内容，这些变化由下一次 Runtime materialization 处理。
-
-6. **Atomic toggle 与 generation swap 顺序固定**
-
-```text
-generation n + bundle Bn
-  -> acquire workspace mutation lock
-  -> rebuild disk snapshot and require digest == Bn
-  -> validate editable reviewItemId and mutate only enabled gate
-  -> temp write -> fsync -> close -> atomic rename
-  -> invalidate Bn admission + mark generation n superseded
-  -> rebuild immutable snapshot Bn+1
-  -> admission.replaceSnapshot(Bn+1)
-  -> atomically publish generation n+1
-```
-
-- rename 前失败保留 generation n；rename 成功后 generation n 永不恢复；
-- rename 成功但 rebuild 失败时 admission 进入 fail-closed invalidated 状态并发布 configuration-error，旧 response 和旧 callback 都不能执行。
-
-7. **Trust/revoke 的提交顺序与回滚边界**
-   - persistent Trust：先由 store 原子 grant，成功后把 store 返回 records 应用到 coordinator 并提升 revision；store 失败不改变内存 admission；
-   - revoke persistent：先由 store 原子 revoke，成功后更新 coordinator revoked state；
-   - 每次 mutation 后重新 evaluate current snapshot，并只从同一 snapshot 的 exact digest set 激活。
-
-8. **Capability 与 Settings 状态合并**
-   - Phase 4 只有在 dedicated command handler、continuous projection 与 Settings UI 同时可用时，Desktop Host 才宣告 `workspaceHookReview=true`，Desktop renderer 才宣告 `workspaceHookReviewUi=true`；missing 始终解释为 false；
-   - Settings 主动打开时仍通过现有 discovery snapshot 展示 configured 三层 gate，并叠加 exact persistent record；若当前 Runtime 有 pending generation，以 Runtime projection 的 trust/effective state 覆盖静态结果。
-
-- 专用 pending interaction 与独立 timeout；
-- reviewFlow/generation registry；
-- Desktop continuous admission/review projection 与行内 Trust；
-- workspace mutation lock、atomic toggle、supersede/rebuild；
-- Desktop Hooks Settings 逐条 persistent Trust 与配置开关流程；
-- old Host/client fail-closed。
-
-**退出条件：** toggle 后旧 response 永不写 Trust、disabled Hook 不从旧 snapshot 执行，关闭窗口/reload 保持 pending。
-
-#### Phase 4 实现记录（2026-08-06）
-
-已完成：
-
-- Core 新增 Runtime-owned `WorkspaceHookReviewFlowRegistry`，实现 pending generation 复用、独立 deadline、first-valid-decision、superseded/stale response 拒绝、dismiss/close 无决定与 timeout fail-closed；
-- `WorkspaceHookRuntimeAdmission` 支持按需 review port 与动态 snapshot replacement/invalidation；activation 不等待 review，无 review port 时继续 blocked-and-continue；
-- Bootstrap 组合单例 Trust store、coordinator、admission、review controller 与 mutation port；Review lifecycle 先落 `SessionEventStore` 再进入 projection；
-- persistent Trust 采用 store-first、memory-second 顺序；关闭、超时或断连不创建授权记录；
-- 共享层新增 exact declaration digest helper 与原子 `.zcode/config.json` toggle primitive，只允许修改 reviewed snapshot 中 editable declaration 的 `enabled` gate，并执行 temp write → fsync/close → atomic rename；
-- Bootstrap 新增 process-global workspace mutation lock，在锁内执行 disk rebuild、`Bn` exact compare、原子写与 `Bn+1` rebuild；并发旧 bundle mutation 在首个 commit 后被拒绝；
-- toggle write commit 后旧 admission 立即 invalidated，旧 generation superseded；rebuild 失败发布 configuration-error，旧 callback 和旧 response 均不能恢复执行；
-- Contracts/Protocol v4 新增 `WorkspaceHookReviewRequested/Settled/Superseded` SessionEvent、专用 pending projection，以及 `respondWorkspaceHookReview`、`toggleWorkspaceHookReviewItem`、`revokeWorkspaceHookTrust` 三条独立命令；不复用通用 Dialog 或 `resolveInteraction`；
-- Desktop continuous Host 与 renderer 分别声明 `workspaceHookReview` / `workspaceHookReviewUi` capability；missing capability 始终按 false 处理；
-- Renderer 通过 continuous conversation snapshot 注册 review request；软门禁下不再自动导航，改为常驻提示条，用户主动点击「去审核」才打开 `设置 → 钩子 → 工作区`；关闭设置、切页和 renderer reload 不产生 Trust decision；
-- Settings 列表实现行内逐条 persistent Trust 与 editable toggle；删除独立面板、批量操作、状态徽章与当前 UI 的 revoke 入口；
-- 普通 Hooks Settings discovery 只读叠加 exact persistent Trust record；未信任行显示“信任”与锁定关闭的有效运行开关；
-- Settings 主动打开且没有 pending generation 时，可通过独立 session command channel 提交 `workspaceIdentity + current bundleDigest + hookDeclarationDigest` exact revoke；Runtime 只接受当前 immutable snapshot 中存在的 digest，stale bundle 或 snapshot 外 digest 均 fail closed；若 revoke 发生在 pending review 中，Runtime supersede 旧 generation 并发布更新后的 `revoked` projection；
-- UI 保持原有 Settings 风格，只使用 `text-ui-*` 与语义 token，不创建独立 Trust Dialog；相关 controller/renderer 文件保持单文件不超过 400 行。
-
-验证覆盖：
-
-- Core review/admission：pending 复用、timeout、first-valid、stale/superseded、snapshot replacement、command/args change、disabled/enabled callback 复用与 fail-closed；
-- Bootstrap：selected Trust、无 pending exact revoke、revoke generation refresh、atomic toggle、process-global lock、rebuild failure、Desktop capable request → decision → settled event；
-- Protocol/projection：dedicated command schema、session/target mismatch、stable rejection reason、requested/settled/superseded pending interaction；
-- Shared/Services/UI：原子写完整性、approve-A/mutate-B 拒绝、persistent Trust discovery alignment、renderer generation store、command channel stale cleanup 与 Settings revoke action。
-
-Phase 4 安全结论：
-
-- renderer/Settings Service 仍不持有 Trust store 或 coordinator；所有 Trust/revoke/toggle mutation 最终由当前 Runtime security handle 校验并提交；
-- review decision、toggle 与 revoke 都绑定 immutable snapshot identity；旧 generation、旧 bundle 与未知 digest 无法改变 Trust；
-- configured gate 与 Trust gate 继续独立，disabled declaration 即使已 Trust 也不会执行；revoke 提升 security revision，只影响后续 dispatch，不强杀已经启动的进程；
-- Desktop capable 路径支持带外行内 Trust；old Host/client、UI capability 缺失与 transient disconnect 不会自动授权或阻塞 turn。
-
-### Phase 5：Mobile Replayable / Remote / CLI
-
-- conversation snapshot/delta 中的 review projection；
-- responsive mobile Hooks Settings；
-- client capability、owner/lease/stale-run response route；
-- replayable gap/resync、ACK query、runtime epoch change；
-- CLI status/review/grant/revoke；
-- remote workspaceIdentity + remoteSessionId。
-
-**退出条件：** desktop-continuous 与 mobile-replayable 使用同一 Runtime 权威状态；手机刷新不改变 admission；多端并发只接受一个 decision；CI 可预审精确 declarations。
-
-#### Phase 5 实现记录（2026-08-06）
-
-已完成：
-
-- `workspaceHookReview` active command target 扩展为 `sessionId + taskId + runId + remoteSessionId? + workspaceIdentity + bundleDigest + reviewFlowId + generation + interactionId`；Runtime registry 对 task/run/remote/snapshot/generation 做同一处 fail-closed 校验，wrong task、stale run、wrong remote session 与 runtime restart 前的旧 command 均不能写 Trust；
-- protocol session 的 `runId` 改为每次 Runtime 创建生成的新 epoch token；restart/resume 后旧 interaction 不会因相同 sessionId 被误接纳；task realtime owner-command 兼容 schema 同步携带 bundle digest，但 relay/main 仍不复制 Trust store、snapshot 或 review registry；
-- `web-remote-replayable` Host 与 Desktop 一样显式宣告 review domain capability；ClientHello 继续以 `workspaceHookReviewUi=true` 独立宣告 UI 能力，旧 Client omission 仍等价于 false；body 中的 clientMode/delivery profile 仍会由 trusted connection facade 清除并覆盖；
-- Mobile/Web 从现有 conversation snapshot/delta 的 `pendingInteractions[kind=workspaceHookReview]` 恢复同一 request；gap/resync、refresh 与 attachment 重建只重建 renderer subscription，不 settle Runtime request；first-valid-decision 仍由 Runtime registry 保证；
-- Hooks Settings 行内 Trust 支持窄屏布局；Desktop/Web 仍共享同一组件、i18n 与语义 token；
-- static exact revoke 在 remote workspace 上携带并校验 `remoteSessionId`；同 path、不同 identity 或 remote session 不共享 Trust；
-- renderer pending-command registry 将 review/toggle/revoke 作为 sensitive digest 记录：网络 ACK 不明时可通过 `commands/query` 对账，但 localStorage 不保存原始 Trust decision，也不会跨 runtime epoch自动重发；
-- 新增 `zcode hooks trust status|review|grant|revoke`：输出 bundle/declaration digest 与稳定 reason code；exact grant 校验当前 digest；`--all-current` 强制 exact bundle digest 并写入逐条 records；revoke 支持 exact/all；没有 `--yes` 或环境变量旁路；
-- Headless project Hook 未 Trust 时保持 Hook skipped、任务继续，并在 stderr（JSON 模式为 structured `workspaceHookTrust` 字段）输出 workspace identity、bundle、pending declaration digests 与 pretrust 命令；
-- Trusted embedder 在独立 App 路径可通过 `ZCodeAppOptions.workspaceHookPolicy` 注入静态 managed policy；Protocol Host 必须持有 `WorkspaceHookPolicyProvider`，并将同一实例注入 session Runtime 与无 session Settings pretrust。两者均不从 workspace/project 文件解析，`deny`/`allow_trusted_only` 仍高于 user persistent Trust；
-- Workspace Hook CLI/discovery 新路径使用 async read/access/stat；Trust store mutation 继续复用锁、temp write、fsync 与 atomic rename。
-
-Phase 5 路由决策说明：
-
-- 规格早期建议所有 response 强制绕行旧 task-realtime owner bus。当前 V4 架构已把 Desktop/Web/Mobile 写路径统一到 connection-scoped `sendConversationCommandV4 -> CLI CommandInbox`，旧 bus 只保留兼容 schema；因此正式实现不在 main/relay 再建一份 Trust owner state，而是由 trusted connection 选择唯一 CLI Runtime，再由 immutable request 的 task/run/remote/generation target 做最终 owner/stale-run admission。
-- 保留 task-realtime owner-command schema 是为了旧 relay 兼容与 wire contract 完整性；安全权威始终只有 CLI Runtime registry。这避免在 main、relay 和 Runtime 之间复制 lease/review 状态，同时仍满足 stale owner response fail closed。
-
-Phase 5 安全结论：
-
-- Desktop 与 Mobile/Web 只拥有同一 Runtime request 的两个 presentation/command attachment；刷新、gap 与多端并发不会创建第二份 Trust authority；
-- remote route、runtime epoch、bundle/generation 与 decision item subset 任一不匹配均拒绝，且拒绝发生在 store mutation 之前；
-- CLI/Headless 只能精确信任当前 declaration 或 exact bundle，不能用路径 wildcard、`--yes`、环境变量或 repository 内容自我授权；
-- managed policy 来源仍是 trusted bootstrap/embedder port；项目文件无法改变 policy mode 或 policy revision。
-
-### Phase 6：Docs、Telemetry 与 Rollout
-
-- 更新安全、远控架构和用户文档；
-- metrics/reason codes/generation diagnostics；
-- feature flag、灰度、回滚演练；
-- 删除或迁移旧 `config_project_hooks_ignored` 文案。
-
-**退出条件：** 默认行为、回滚路径、Desktop/Mobile 回归与用户诊断可验证。
-
-#### Phase 6 实现记录（2026-08-06）
-
-- `ZCodeAppOptions.workspaceHookTrustEnabled` 成为 trusted bootstrap rollout gate；通用 App 缺省为 false，ZCode Protocol 的 Desktop/Web/Mobile workspace Host 在受信边界显式传 true；workspace/project 配置和环境变量不能设置该值。
-- flag 关闭时 Runtime 仍保留 project Hook snapshot/blocked lifecycle，但不创建 Trust store adapter、不读取已有 records、不创建 review request，所有 dispatch 返回 `workspace_hooks_feature_disabled`；Trust 文件原样保留。
-- flag 开启时沿用 Phase 3-5 admission；managed `deny` 继续高于 persistent Trust，并通过 security revision 在下一次 dispatch gate 生效。
-- 使用现有 `Logger` Port 增加稳定 `workspace_hook.*` 结构化 telemetry：review created、selected persistent Trust、timeout、stale/superseded、snapshot mismatch、policy blocked、Trust store failure、toggle/write/rebuild failure 与 feature disabled。
-- telemetry 只记录 reason/action/generation、workspace identity 的 SHA-256 短摘要，以及 bundle/declaration digest 短摘要；不记录 command、脚本内容、source path、Trust payload 或 response body。Runtime admission 对可重复的 policy/store/mismatch 事件做有界去重，避免按 Hook 高频刷生产日志。
-- Headless diagnostics 保留真实 Runtime block reason；rollout-off 输出 `workspace_hooks_feature_disabled`，而不是被 CLI 静态 status 覆盖成 pending。
-- 删除运行时代码中的旧 `config_project_hooks_ignored` code/i18n mapping；discovery 统一使用 `config_project_hooks_pending_trust`，Runtime lifecycle 再给出具体 blocked reason。
-- 更新 `docs/security/deep-link-project-trust-boundary.md`、`docs/web-remote-control/web-remote-control-architecture.md`、`docs/hooks-runtime-contract.md`，新增 `docs/workspace-hook-trust-user-guide.md`。
-
+2026-08-06 的 Phase 0–6 依次涉及契约、发现与摘要、授权持久化、执行准入、审核交互、多端与 CLI、发布控制。原施工任务已并入 §21，安全与回归约束以 §8、§12–20、§24 为准。后续 persistent-only、软门禁、D23、D24 和图标交互取代当时的流程；以下记录只说明当时的检查对象和局限，不为这些后续变更背书。
 #### Phase 6 最终验收记录（2026-08-06）
 
 - Bootstrap 聚焦回归：5 个测试文件、19 个测试通过；覆盖 review registry/controller/mutation、Runtime admission 与 Trust CLI domain。
@@ -2927,23 +2141,13 @@ Trust store schema 升级失败时：
 | Runtime 重启留下 zombie review      | 新 flow decision 永远 stale      | SessionResumed 清旧 review；projection 单一权威；generation 仅同 flow 比较 |
 | Runtime 崩溃后静默 replay input     | 重复执行或跨 epoch 继承 decision | 旧 input 不自动 replay，用户显式重发                                       |
 
-## 28. 开放问题
+## 28. 未决边界与已确定参数
 
-以下问题不改变已经确定的安全语义，但实现前需固化工程参数：
+CLI 命名见 §17，身份与默认存储见 D8、D9、D23，审核时限见 §15.5。这些不再是待选方案。以下作为后续工作边界，不视为已有能力：
 
-1. **CLI 最终命名**：`zcode hooks trust ...` 或更短命名；TTY 可以使用 index 选择，但最终必须校验 digest。
-2. **本地 workspace identity 的长期规范化**：Phase 1 暂沿用现有 `workspaceIdentity?.trim() || workspacePath`，且不调用 `realpath`；在 Trust store 落地前仍需决定是否引入 versioned identity resolver 与可验证 migration。
-3. **Trust store 跨 Desktop/CLI storage root 的最终统一**：Phase 2 已实现 user CLI storage root 下 `security/workspace-hook-trust-v1.json`，且 project 不能覆盖；Desktop Host 接入时需确认是否复用同一路径或通过受信任 storage provider 映射到同一设备域。
-4. **审核 timeout 最终值**：当前建议 10 分钟；数值可调整，但到期只让 immutable request 过期，不写用户决定，reconnect 不重置。
-5. **Trust Record GC 参数**：last-used 阈值、审计保留期、最大记录数与手动清理命令。
-6. **command/args 脱敏规则**：token、URL query、header、credential 等 sanitizer 的黄金用例。
-7. **Managed policy 外部来源接线**：Phase 2 已冻结并实现专用只读 provider 接口与 fail-closed 语义；Phase 5 前仍需将组织策略来源接入该 provider。
-8. **Security revision 后续优化**：Phase 2 已采用 per-workspace global counter；完成 Runtime 基准后再评估 per-declaration revision，V1 不因此削弱 gate。
-9. **无 capable client 的提示**：Desktop 系统通知、mobile banner 或仅 task pending row 的具体产品文案。
-10. **配置写成功但 snapshot rebuild 失败的恢复入口**：提供“打开源文件/重试解析”还是自动 watcher retry；无论选择哪种都保持 fail closed。
-11. **是否提供 `--require-workspace-hooks`**：automation 在任一 required Hook skipped 时是否主动失败。
-12. **设计稿归档**：将用户提供的设计截图或内部设计链接纳入可复核的设计附件。
-13. **无 session pretrust 生命周期**：只读 Agent control plane 的空闲回收时间与失败反馈可以优化，但不得创建隐藏 task 或绕过 Agent canonical snapshot 重验。
+- 核对跨宿主 storage root 映射、记录 GC 阈值与审计保留期，不可删除正在使用的记录。
+- 外部组织策略接线、命令参数脱敏覆盖与 revision 性能评估须单独提供证据；不因此放松执行 gate。
+- 配置重建失败的恢复交互、无可用审核端时的额外提示和自动化严格失败模式不影响默认拒绝规则。
 
 ## 29. 验收标准
 
@@ -2965,10 +2169,10 @@ Trust store schema 升级失败时：
 14. transient attachment disconnect 不解析 request，不重置 deadline；Runtime restart 使旧 interaction 失效；
 15. Desktop 与手机 Web 都能在响应式 `设置 → 钩子 → 工作区` 完成逐条持久 Trust；旧客户端不能自动回答；
 16. 多端并发只接受当前 generation 的首次有效 decision；
-17. persistent Trust 只命中 workspace identity + declaration digest；每次 UI 操作只信任当前行；
+17. 持久记录只命中解析后的 Trust identity + declaration digest；每次 UI 操作只信任当前行；
 18. `WorkspaceHookReviewDecision` 只接受非空、无重复的 `trust_selected.reviewItemIds`；
 19. `deny/user_decides/allow_trusted_only` 三种 policy mode 行为符合 §19.1；
-20. security revision fast path 无文件、网络、discovery 或 bundle 重算；
+20. revision 快路径只查内存；已绑定入口仍须按实际 cwd 复核内容并再验 revision；
 21. async 未过 gate 不创建后台 dispatch；revoke 不强杀已启动进程但阻止后续 dispatch；
 22. `stale_digest`、`revoked` 均归一为 pending admission；关闭、超时、dismiss 不产生用户决定；
 23. project Hook lifecycle 对客户端可见，blocked reason 映射稳定且 pretrust 协议不透传底层错误文本；
@@ -2983,7 +2187,7 @@ Trust store schema 升级失败时：
 
 ## 30. 结论
 
-本规格选择的是 **逐条声明绑定、workspace 绑定、默认拒绝、Settings-centered 持久信任、immutable review generation、Runtime 双层 admission，以及 Desktop continuous / Mobile replayable 共用同一 Runtime 权威状态** 的模型。软门禁下 turn 不等待审核，pending Hook 本轮跳过、提示条常驻、用户主动逐条信任，授权只影响未来自然事件。
+持久授权绑定解析后的 Trust identity 与精确声明；Desktop continuous 和 Mobile replayable 消费同一 Runtime 事实。未获准的 Hook 跳过、不阻塞 turn；用户从 composer 图标浮层或 Settings 主动审核，授权只影响未来自然事件。
 
 它在不撤销现有 deep-link 安全修复的前提下，让 Desktop 与手机 Web 用户在响应式 `设置 → 钩子 → 工作区` 中审核 workspace Hook。Runtime 冻结 snapshot、校验 generation/digests、持有 pending request 和 security revision；Host/relay 只负责 capability、projection、presentation 与 owner route。审核中的 toggle 通过原子写和 supersede/rebuild 保证用户 Disable 后不会继续执行旧 snapshot。
 

@@ -26,7 +26,13 @@ function fixture() {
     record = { residencyFinalizationCount: 0 };
     lifecycle.bindRuntime(id, record);
   }
-  return { host, lifecycle, bind, current: () => record, detach: () => { record = undefined; } };
+  return {
+    host, lifecycle, bind, current: () => record, detach: () => { record = undefined; },
+    reinsert(previous: NonNullable<typeof record>) {
+      record = previous;
+      lifecycle.bindRuntime(id, previous);
+    },
+  };
 }
 
 describe("cold runtime reservation and attachment", () => {
@@ -82,6 +88,40 @@ describe("cold runtime reservation and attachment", () => {
     expect(lifecycle.hasPendingWork()).toBe(false);
   });
 
+  it("shares the pending attachment with an earlier startup observer before validation begins", async () => {
+    const { lifecycle, host } = fixture();
+    const cold = lifecycle.initialize(id, host.activate);
+    let reentered: Promise<void> | undefined;
+    const observed = cold.then(() => { reentered = lifecycle.ensureReady(id, { ...workspace }); });
+    const joined = lifecycle.ensureReady(id, workspace);
+    await observed;
+    await Promise.all([reentered, joined]);
+    expect(reentered).toBe(joined);
+    expect(host.validateActivation).toHaveBeenCalledTimes(1);
+    expect(host.activate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["restore", "restart"] as const)("preserves one reservation when queued %s starts materializing", async (action) => {
+    const { lifecycle, host, bind } = fixture();
+    await lifecycle.ensureReady(id);
+    const predecessor = action === "restore" ? lifecycle.stop(id) : lifecycle.initialize(id, host.activate);
+    const queued = action === "restore" ? lifecycle.ensureReady(id) : lifecycle.restart(id);
+    const joined = lifecycle.ensureReady(id, workspace);
+    let reentered: Promise<void> | undefined;
+    let duplicate: Promise<void> | undefined;
+    host.activate.mockImplementationOnce(async () => {
+      reentered = lifecycle.initialize(id, host.activate, { ...workspace });
+      duplicate = lifecycle.ensureReady(id);
+      bind();
+    });
+    await Promise.all([predecessor, queued, joined]);
+    expect(duplicate).toBe(queued);
+    expect(reentered).toBe(joined);
+    expect(host.activate).toHaveBeenCalledTimes(2);
+    expect(host.release).toHaveBeenCalledTimes(1);
+    expect(lifecycle.hasPendingWork()).toBe(false);
+  });
+
   it("settles a failed unbound reservation once, without blind discard or a queued second acquisition", async () => {
     const { lifecycle, host } = fixture();
     const rollback = Promise.withResolvers<void>();
@@ -106,6 +146,28 @@ describe("cold runtime reservation and attachment", () => {
     expect(host.activate).toHaveBeenCalledTimes(1);
   });
 
+  it("shares rejection across the queued owner and an attachment without waking an unloaded runtime", async () => {
+    const { lifecycle, host } = fixture();
+    await lifecycle.ensureReady(id);
+    host.onOperationSettled.mockClear();
+    const failure = new Error("cold recovery failed");
+    host.activate.mockRejectedValueOnce(failure);
+    const stop = lifecycle.stop(id);
+    const restore = lifecycle.ensureReady(id);
+    const joined = lifecycle.ensureReady(id, workspace);
+    const results = await Promise.allSettled([stop, restore, joined]);
+    expect(results).toEqual([
+      { status: "fulfilled", value: undefined },
+      { status: "rejected", reason: failure },
+      { status: "rejected", reason: failure },
+    ]);
+    expect(host.release).toHaveBeenCalledTimes(1);
+    expect(host.onOperationSettled).not.toHaveBeenCalled();
+    expect(lifecycle.hasPendingWork(id)).toBe(false);
+    await lifecycle.ensureReady(id, workspace);
+    expect(host.onOperationSettled).toHaveBeenCalledExactlyOnceWith(id);
+  });
+
   it("discards a bound restore once if deletion wins before publication", async () => {
     const { host, lifecycle, bind, current } = fixture();
     const gate = Promise.withResolvers<void>();
@@ -125,7 +187,7 @@ describe("cold runtime reservation and attachment", () => {
     expect(lifecycle.hasPendingWork(id)).toBe(false);
   });
 
-  it.each(["ready", "joining"]) ("does not admit a deleted record after %s workspace validation", async (phase) => {
+  it.each(["ready", "joining"])("does not admit a deleted record after %s workspace validation", async (phase) => {
     const { host, lifecycle } = fixture();
     await lifecycle.ensureReady(id);
     host.validateActivation.mockImplementationOnce(async () => { host.exists.mockResolvedValue(false); });
@@ -139,6 +201,32 @@ describe("cold runtime reservation and attachment", () => {
 });
 
 describe("retirement and deletion interleavings", () => {
+  it.each(["stop", "discard"] as const)("never rebinds a retired record after %s, even across another generation", async (mode) => {
+    const { lifecycle, host, current, bind, reinsert } = fixture();
+    let retired: ReturnType<typeof current>;
+    const first = lifecycle.initialize(id, async () => {
+      bind();
+      retired = current();
+      if (mode === "discard") throw new Error("failed after binding");
+    });
+    if (mode === "stop") {
+      await first;
+      host.onOperationSettled.mockClear();
+      await lifecycle.stop(id);
+    } else {
+      await expect(first).rejects.toThrow("failed after binding");
+    }
+    expect(host.onOperationSettled).not.toHaveBeenCalled();
+    await lifecycle.ensureReady(id);
+    await lifecycle.stop(id);
+    const replay = lifecycle.initialize(id, async () => { reinsert(retired!); });
+    expect(lifecycle.ensureReady(id)).toBe(replay);
+    await expect(replay).rejects.toMatchObject({ code: "resourceReleaseFailed" });
+    expect(lifecycle.isReady(id)).toBe(false);
+    expect(host.release).toHaveBeenCalledTimes(2);
+    expect(host.onChange.mock.calls.filter(([state]) => state.state === "ready")).toHaveLength(mode === "stop" ? 2 : 1);
+  });
+
   it("rejects idle replacement both before and during preflight while execution still holds a reference", async () => {
     const { host, lifecycle, current } = fixture();
     await lifecycle.ensureReady(id);

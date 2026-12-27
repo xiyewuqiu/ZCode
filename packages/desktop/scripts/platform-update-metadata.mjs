@@ -4,8 +4,9 @@
 // 供后续 Release Candidate / 服务端 manifest 上传流程消费。
 // 本切片不引入 electron-updater 依赖，也不伪造自动更新客户端或服务端发布链路：
 // 生成逻辑只读产物文件、写本地元数据文件，不联网、不上传、不改 Windows 流程。
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { lstat, rename, rm, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
 import {
@@ -37,8 +38,16 @@ export function resolvePlatformUpdateMetadataFileName(os) {
   return null;
 }
 
-function computeSha512(filePath) {
-  return createHash("sha512").update(readFileSync(filePath)).digest("base64");
+// 仅作废本输出目录中本平台的派生清单，不碰其他平台、旧安装包或用户配置。
+export async function clearPlatformUpdateMetadata(os, distDir) {
+  const name = resolvePlatformUpdateMetadataFileName(os);
+  if (name) await rm(resolve(distDir, name), { force: true });
+}
+
+async function computeSha512(filePath) {
+  const hash = createHash("sha512");
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest("base64");
 }
 
 function yamlSafeScalar(value) {
@@ -80,7 +89,7 @@ export function renderPlatformUpdateMetadataYaml({
   return lines.join("\n");
 }
 
-export function selectPlatformUpdateArtifacts({
+export async function selectPlatformUpdateArtifacts({
   os,
   arch,
   formats,
@@ -102,31 +111,20 @@ export function selectPlatformUpdateArtifacts({
     version,
     envSuffix,
   });
-  const missing = expectedFiles.filter((fileName) => !existsSync(resolve(distDir, fileName)));
-  if (missing.length > 0) {
-    throw new Error(
-      `生成 ${resolvePlatformUpdateMetadataFileName(targetOs)} 失败，缺少产物文件: ${missing.join(", ")}`,
-    );
-  }
-
+  // existsSync 会把目录、空包和指向旧包的链接也当作成功产物，不能给它们生成更新清单。
   const primaryOrder = PRIMARY_FORMAT_BY_OS[targetOs] ?? [];
-  const artifacts = packageFormats.map((format) => {
-    const fileName = resolveExpectedPackageArtifactFileNames({
-      os: targetOs,
-      arch,
-      formats: [format],
-      productName,
-      version,
-      envSuffix,
-    })[0];
+  const artifacts = [];
+  for (const [index, fileName] of expectedFiles.entries()) {
     const filePath = resolve(distDir, fileName);
-    return {
-      format,
+    const info = await lstat(filePath);
+    if (!info.isFile() || !info.size) throw new Error(`无效的平台安装包: ${filePath}`);
+    artifacts.push({
+      format: packageFormats[index],
       fileName,
-      size: statSync(filePath).size,
-      sha512: computeSha512(filePath),
-    };
-  });
+      size: info.size,
+      sha512: await computeSha512(filePath),
+    });
+  }
   artifacts.sort(
     (left, right) =>
       primaryOrder.indexOf(left.format) - primaryOrder.indexOf(right.format),
@@ -134,7 +132,7 @@ export function selectPlatformUpdateArtifacts({
   return artifacts;
 }
 
-export function writePlatformUpdateMetadata({
+export async function writePlatformUpdateMetadata({
   os,
   arch,
   formats,
@@ -146,6 +144,7 @@ export function writePlatformUpdateMetadata({
 }) {
   const targetOs = normalizeTargetOs(os);
   const metadataFileName = resolvePlatformUpdateMetadataFileName(targetOs);
+  await clearPlatformUpdateMetadata(targetOs, distDir);
   const selectedPackageFormats = formats.filter((format) =>
     resolvePackageArtifactExtension(targetOs, format),
   );
@@ -159,7 +158,7 @@ export function writePlatformUpdateMetadata({
     };
   }
 
-  const artifacts = selectPlatformUpdateArtifacts({
+  const artifacts = await selectPlatformUpdateArtifacts({
     os: targetOs,
     formats: selectedPackageFormats,
     arch,
@@ -173,16 +172,15 @@ export function writePlatformUpdateMetadata({
     artifacts.find((artifact) => artifact.format === primaryOrder[0])?.fileName ??
     artifacts[0].fileName;
   const metadataPath = resolve(distDir, metadataFileName);
-  writeFileSync(
-    metadataPath,
-    renderPlatformUpdateMetadataYaml({
-      version,
-      artifacts,
-      releaseDate,
-      primaryFileName,
-    }),
-    "utf8",
-  );
+  // 只有完整清单才能占用 latest 文件名，失败时只清理本次临时文件。
+  const temporaryPath = `${metadataPath}.${randomUUID()}.tmp`;
+  try {
+    const yaml = renderPlatformUpdateMetadataYaml({ version, artifacts, releaseDate, primaryFileName });
+    await writeFile(temporaryPath, yaml, { flag: "wx" });
+    await rename(temporaryPath, metadataPath);
+  } finally {
+    await rm(temporaryPath, { force: true });
+  }
   return {
     metadataFileName,
     metadataPath,

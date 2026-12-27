@@ -150,7 +150,8 @@ function validateCopySource(
   source: Parameters<SessionStorePort["saveMessage"]>[1],
 ): Record<string, unknown> {
   if (!source) return data;
-  // 来源仍须存在；正文由当前输入提供，不读取和解析整份源 JSON。
+  // 已准入删除的来源尚有物理行，不能据此为另一个会话确认复制。
+  assertSessionWritable(db, source.sessionID);
   const row = db
     .prepare(`SELECT 1 FROM ${table} WHERE id=? AND session_id=?`)
     .get(source.id, source.sessionID);
@@ -190,8 +191,9 @@ export function messages(
   db: DatabaseSync,
   input: Parameters<SessionStorePort["messages"]>[0],
 ): MessageWithParts[] {
-  if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
   return readInSnapshot(db, () => {
+    // 读墓碑也是快照的一部分，不能拼接准入前的可见性和准入后的正文。
+    if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
     const messageRows = db
       .prepare(
         `
@@ -234,8 +236,8 @@ export async function messageWithParts(
   db: DatabaseSync,
   input: { sessionID: SessionId; messageID: MessageId },
 ): Promise<MessageWithParts | null> {
-  if (isSessionPermanentlyDeleted(db, input.sessionID)) return null;
   return readInSnapshot(db, () => {
+    if (isSessionPermanentlyDeleted(db, input.sessionID)) return null;
     const messageRow = db
       .prepare("select * from message where id = ? and session_id = ?")
       .get(input.messageID, input.sessionID) as unknown as MessageRow | undefined;
@@ -275,47 +277,50 @@ const JSON_EDIT_BATCH_SIZE = 128;
 
 /** 正文留在 SQLite；仅将既有 fork 规则需要的元数据交给同步规划器。 */
 export function forkSourceMetadata(db: DatabaseSync, sessionID: SessionId): MessageWithParts[] {
-  if (isSessionPermanentlyDeleted(db, sessionID)) return [];
-  const messages = db
-    .prepare(`
-    select id, session_id, json_remove(data, '$.summary.body', '$.summary.diffs', '$.system') as data
-    from message where session_id = ?
-    order by sequence is null, sequence, time_created, rowid
-  `)
-    .all(sessionID) as unknown as MessageRow[];
-  // 旧版隐藏提醒的选型判定仍读文本，不能用截断前缀改变既有语义。
-  const parts = db
-    .prepare(`
-    select p.id, p.message_id, p.session_id,
-      case when json_type(p.data, '$.state.attachments') = 'array' then
-        json_set(projected.data, '$.state.attachments', json((
-          select json_group_array(json_remove(value, '$.url'))
-          from json_each(p.data, '$.state.attachments')
-        ))) else projected.data end as data
-    from part p join (
-      select p0.id, json_remove(case when json_extract(m0.data, '$.role') = 'user'
-          and json_extract(m0.data, '$.semantics.kind') = 'system_reminder'
-          and json_extract(m0.data, '$.semantics.uiVisibility') = 'hidden'
-          then p0.data else json_remove(p0.data, '$.text') end,
-        '$.url', '$.state.input', '$.state.output', '$.state.raw', '$.state.error',
-        '$.prompt', '$.description', '$.files', '$.snapshot'
-      ) as data from part p0 join message m0 on m0.id = p0.message_id and m0.session_id = p0.session_id where p0.session_id = ?
-    ) projected on projected.id = p.id
-    where p.session_id = ?
-    order by p.message_id, p.sequence is null, p.sequence, p.time_created, p.id
-  `)
-    .all(sessionID, sessionID) as unknown as PartRow[];
-  const partsByMessage = new Map<string, MessagePart[]>();
-  for (const row of parts) {
-    const part = decodePartRow(row);
-    const list = partsByMessage.get(row.message_id) ?? [];
-    list.push(part);
-    partsByMessage.set(row.message_id, list);
-  }
-  return messages.map((row) => ({
-    info: decodeMessageRow(row),
-    parts: partsByMessage.get(row.id) ?? [],
-  }));
+  // 墓碑与消息/part 必须在同一 snapshot 内读取，避免删除提交夹在可见性检查和正文查询之间。
+  return readInSnapshot(db, () => {
+    if (isSessionPermanentlyDeleted(db, sessionID)) return [];
+    const messages = db
+      .prepare(`
+      select id, session_id, json_remove(data, '$.summary.body', '$.summary.diffs', '$.system') as data
+      from message where session_id = ?
+      order by sequence is null, sequence, time_created, rowid
+    `)
+      .all(sessionID) as unknown as MessageRow[];
+    // 旧版隐藏提醒的选型判定仍读文本，不能用截断前缀改变既有语义。
+    const parts = db
+      .prepare(`
+      select p.id, p.message_id, p.session_id,
+        case when json_type(p.data, '$.state.attachments') = 'array' then
+          json_set(projected.data, '$.state.attachments', json((
+            select json_group_array(json_remove(value, '$.url'))
+            from json_each(p.data, '$.state.attachments')
+          ))) else projected.data end as data
+      from part p join (
+        select p0.id, json_remove(case when json_extract(m0.data, '$.role') = 'user'
+            and json_extract(m0.data, '$.semantics.kind') = 'system_reminder'
+            and json_extract(m0.data, '$.semantics.uiVisibility') = 'hidden'
+            then p0.data else json_remove(p0.data, '$.text') end,
+          '$.url', '$.state.input', '$.state.output', '$.state.raw', '$.state.error',
+          '$.prompt', '$.description', '$.files', '$.snapshot'
+        ) as data from part p0 join message m0 on m0.id = p0.message_id and m0.session_id = p0.session_id where p0.session_id = ?
+      ) projected on projected.id = p.id
+      where p.session_id = ?
+      order by p.message_id, p.sequence is null, p.sequence, p.time_created, p.id
+    `)
+      .all(sessionID, sessionID) as unknown as PartRow[];
+    const partsByMessage = new Map<string, MessagePart[]>();
+    for (const row of parts) {
+      const part = decodePartRow(row);
+      const list = partsByMessage.get(row.message_id) ?? [];
+      list.push(part);
+      partsByMessage.set(row.message_id, list);
+    }
+    return messages.map((row) => ({
+      info: decodeMessageRow(row),
+      parts: partsByMessage.get(row.id) ?? [],
+    }));
+  });
 }
 
 type JsonObject = Record<string, unknown>;

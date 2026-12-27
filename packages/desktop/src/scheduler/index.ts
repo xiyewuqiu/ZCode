@@ -1,11 +1,7 @@
-// 常驻 cron scheduler 进程：由 desktop main 通过 electronUtilityProcess.fork 拉起。
-// 职责（tasks-index 属主方案）：
-//   - 轮询 tasks-index 的 automations，事务认领到期任务（AutomationRepo.claimDue：BEGIN IMMEDIATE + running 0→1）
-//   - 轮询 automation_runs 里的 manual run，手动触发累计 run_count，但不推进 next_run_at / max_runs / lifecycle
-//   - 维护派发状态机：misfire 跳过、single-flight 认领、成功结算、失败退避重试
-//   - 把到期任务的派发请求发回 main（main 再翻译成 CronRun 转给 workspace host 执行 createTask+sendPrompt）
-//   - 收到 main 回报后结算 automation + automation_runs
-// 本进程只读写 tasks-index，不碰 UI / agent runtime；createTask 由 host 域执行。
+// Desktop Main 拉起的常驻调度进程。AutomationRepo 以事务认领到期计划和待派发的手动运行，
+// 本进程只跟踪在途投递；Main 路由到 Host，由 Host 发起会话输入。手动立即运行也可由 Host 直派。
+// 计划按准入结果结算；手动运行被接纳后仍由 Host 续租，直至真实终态或过期回收。
+// 已经发出却无法确认结果的输入不能自动重放。
 import {
   AutomationRepo,
   computeAutomationNextRunAt,
@@ -18,14 +14,12 @@ import {
   type ZCodeAutomationTrigger,
   type ZCodeAutomationRun,
 } from "@zcode/shared";
+import { settleManualDispatchFailure } from "./manualClaimRelease.js";
 import type { MainToSchedulerMessage, SchedulerToMainMessage } from "./schedulerProtocol.js";
 
-/** 轮询间隔：cron 最小粒度是分钟，20s 轮询足以按时命中且开销低。 */
+/** 常规扫描间隔；手动唤醒可提前请求扫描，不保证准点执行。 */
 const POLL_INTERVAL_MS = 20_000;
-/**
- * misfire 宽限：next_run_at 早于 now 超过该值，视为「关机/休眠/退出期间错过的窗口」→ 记 skipped 不补跑。
- * 取值需明显大于一次正常轮询延迟（避免把正常到点误判成 misfire），又能覆盖短暂卡顿。
- */
+/** 首轮计划迟到达到此阈值即跳过，不补发；退避重试不按原计划时间判定错过。 */
 const MISFIRE_GRACE_MS = 5 * 60_000;
 
 const { parentPort } = process;
@@ -34,8 +28,10 @@ type InFlight = {
   automationId: string;
   workspaceKey: string;
   trigger: ZCodeAutomationTrigger;
-  /** schedule run 的理论触发点；只用于退出/异常收口的诊断，不从回执猜身份。 */
+  /** 认领时的计划时间，参与台账身份匹配及条件结算，不能用回执时间替代。 */
   scheduledAt: number | null;
+  /** schedule 重试不换 runId；必须核对本次认领的台账尝试号。 */
+  attempts: number;
   /** 同一 run 的第一份回执正在落库时，后续重复回执必须丢弃。 */
   settling: boolean;
   /** 只在实际发送时分配；重试复用 runId，但不能继承旧回执。 */
@@ -46,7 +42,7 @@ type DispatchResult = Extract<MainToSchedulerMessage, { type: "cron-dispatch-res
 let nextRequestSeq = 1;
 
 const repo = new AutomationRepo();
-/** runId → 在途派发上下文；等 main 回报后结算。scheduler 重启丢失时靠 claimDue 的僵尸回收兜底。 */
+/** 仅保存本进程的在途路由；重启后以 Repo 的持久认领和过期回收结果为准。 */
 const inFlight = new Map<string, InFlight>();
 
 let ticking = false;
@@ -78,12 +74,7 @@ function buildRunId(automationId: string, scheduledAt: number): string {
   return `${automationId}:${scheduledAt}`;
 }
 
-/**
- * 只允许本进程为一个 run 建立一个派发上下文。
- *
- * 根因：SQLite 的 running single-flight 防住了正常认领竞争，但 wake、轮询和重复回执
- * 可以在本进程内交错；没有这道闸门就会把同一 run 再次送到 Main/Host。
- */
+/** 修复原因：数据库防止重复认领，但同一认领的唤醒、轮询与回执仍会交错。每个 run 只登记一次。 */
 function beginInFlight(runId: string, context: Omit<InFlight, "settling">): InFlight | null {
   // 认领事务返回前可能已收到 dispose。仍需登记整批 claim，统一交给退出屏障收口，
   // 不能误判成重复请求留下无人处理的 running，也不能再发送。
@@ -102,11 +93,40 @@ function releaseInFlight(runId: string, context: InFlight): void {
 }
 
 async function releaseClaimForContext(context: InFlight, runId: string): Promise<void> {
-  if (context.trigger === "manual") {
-    await repo.releaseManualClaim(context.automationId, context.workspaceKey, runId);
+  const { automationId, workspaceKey, attempts } = context;
+  if (context.requestSeq !== undefined) {
+    // 调用 postMessage 后抛错也不能证明未送达。manual 的心跳和终态仍归原 Host。
+    if (context.trigger === "schedule") {
+      await repo.releaseClaim(automationId, runId, workspaceKey, attempts);
+    }
     return;
   }
-  await repo.releaseClaim(context.automationId, runId);
+  const error = "Cron dispatch cancelled before sending";
+  if (context.trigger === "manual") {
+    await settleManualDispatchFailure(repo, runId, context, error);
+    return;
+  }
+  const automation = await repo.get(automationId, workspaceKey);
+  if (!automation) return;
+  const now = Date.now();
+  await repo.markDispatchFailed(automationId, {
+    runId, workspaceKey, expectedAttempt: attempts, failedAt: now, kind: "transient", error,
+    nextRunAt: computeAutomationNextRunAt(automation, now),
+  });
+}
+
+async function discardSettledRoutes(): Promise<void> {
+  // 仅按 Repo 的回收/删除事实摘路由；时间流逝本身不等于 Host 拒绝了输入。
+  for (const [runId, context] of [...inFlight]) {
+    if (context.requestSeq === undefined || context.settling) continue;
+    const run = await repo.getDispatchClaim(runId);
+    if (context.settling || inFlight.get(runId) !== context || (run && matchesClaim(context, run))) continue;
+    releaseInFlight(runId, context);
+    const cancel: SchedulerToMainMessage = {
+      type: "cron-dispatch-cancel", runId, requestSeq: context.requestSeq, expectedAttempt: context.attempts,
+    };
+    parentPort?.postMessage(cancel);
+  }
 }
 
 async function tick(): Promise<void> {
@@ -119,18 +139,23 @@ async function tick(): Promise<void> {
         const now = Date.now();
         const claimed = await repo.claimDue(now);
         for (const automation of claimed) {
-          await handleClaimed(automation, now);
+          // 整批锁已提交；单项异常不能中断后续认领的登记与退出清理。
+          await handleClaimed(automation, now).catch((error) => {
+            log("error", `schedule dispatch failed automation=${automation.automationId}: ${String(error)}`);
+          });
         }
         if (disposed) return;
         const manualRuns = await repo.claimManualRuns(now);
         for (const manualRun of manualRuns) {
-          await handleClaimedManual(manualRun.automation, manualRun.run);
+          await handleClaimedManual(manualRun.automation, manualRun.run).catch((error) => {
+            log("error", `manual dispatch failed runId=${manualRun.run.runId}: ${String(error)}`);
+          });
         }
+        if (!disposed) await discardSettledRoutes();
       } catch (error) {
         log("error", `tick failed: ${error instanceof Error ? error.message : String(error)}`);
       }
-      // manual run 的唤醒可能与当前 tick 重叠；因 ticking=true 直接丢弃会让
-      // 用户仍需等待下一轮 20 秒轮询。记录 pending，并在本轮完成后立即补跑。
+      // 修复原因：扫描中直接忽略 wake 会多等一轮。合并期间的唤醒，结束后立即再扫一次。
     } while (tickRequested && !disposed);
   } finally {
     ticking = false;
@@ -162,13 +187,10 @@ async function handleClaimed(automation: ZCodeAutomation, now: number): Promise<
   const isRetry = automation.dispatchAttempts > 0;
   if (inFlight.has(runId)) return;
 
-  // misfire：首轮（非重试）且计划触发时间已远早于 now → 认定错过窗口，跳过不补跑。
   const missed =
     !isRetry && automation.nextRunAt != null && automation.nextRunAt <= now - MISFIRE_GRACE_MS;
   if (missed) {
-    // 纯一次性任务（如 delayMinutes 落成的 minute scheduleRule）错过窗口后，
-    // 通用重算会给出 anchorAt + k*interval 的下一周期，让“只跑一次”的提醒在后续周期
-    // 继续执行。一次性语义是确定的目标时刻，错过即终态，不得再排程新的执行承诺。
+    // 修复原因：用周期规则重算一次性提醒会排出第二次执行。错过目标时刻后直接结束。
     const finalize = isOneShotAutomation(automation);
     const nextRunAt = finalize ? null : computeAutomationNextRunAt(automation, now);
     await repo.skipAndReschedule({
@@ -176,6 +198,7 @@ async function handleClaimed(automation: ZCodeAutomation, now: number): Promise<
       runId,
       workspaceKey,
       scheduledAt,
+      expectedAttempt: automation.dispatchAttempts,
       reason: "computer_asleep_or_app_not_running",
       nextRunAt,
       finalize,
@@ -191,33 +214,20 @@ async function handleClaimed(automation: ZCodeAutomation, now: number): Promise<
     automationId: automation.automationId,
     workspaceKey,
     trigger: "schedule",
+    attempts: automation.dispatchAttempts,
     scheduledAt,
   });
   if (!context) {
-    // 认领层已经提供了 DB single-flight；这里再挡一次是为了防止本进程内的 wake/回执
-    // 交错把同一 run 送两次。不要释放现有上下文的 claim，也不要另建等待队列。
+    // 重复登记不能释放原上下文的 claim。
     log("warn", `duplicate in-flight schedule dispatch suppressed runId=${runId}`);
     return;
   }
 
   try {
-    // upsert 会重置结果，不能用它把已收口或副作用未知的 run 复活。只有原计划的
-    // 明确未投递失败才允许按既有退避重试，且仍须命中同一 workspace。
-    const prior = await repo.getRun(runId);
+    // 修复原因：claimDue 已在认领事务生成 claimed 台账，按记录是否存在查重会误拒首发和重试。
     if (disposed) return;
-    if (prior && (!isRetry || !matchesClaim(context, prior) ||
-        prior.dispatchStatus !== "failed_to_dispatch" || prior.outcome || prior.sessionId)) {
-      throw new Error(`unsafe schedule replay suppressed runId=${runId}`);
-    }
-    await repo.upsertRunClaimed({
-      runId,
-      automationId: automation.automationId,
-      workspaceKey,
-      scheduledAt,
-      trigger: "schedule",
-    });
+    const run = await repo.getDispatchClaim(runId);
     if (disposed) return;
-    const run = await repo.getRun(runId);
     if (!run) throw new Error(`schedule claim missing runId=${runId}`);
     postDispatchRequest(automation, context, run);
   } catch (error) {
@@ -237,7 +247,8 @@ async function handleClaimed(automation: ZCodeAutomation, now: number): Promise<
 
 function matchesClaim(context: InFlight, run: ZCodeAutomationRun): boolean {
   return run.automationId === context.automationId && run.workspaceKey === context.workspaceKey &&
-    run.trigger === context.trigger && (run.scheduledAt ?? null) === context.scheduledAt;
+    run.trigger === context.trigger && run.attempts === context.attempts &&
+    (run.scheduledAt ?? null) === context.scheduledAt;
 }
 
 function postDispatchRequest(
@@ -260,6 +271,7 @@ function postDispatchRequest(
   const request: SchedulerToMainMessage = {
     type: "cron-dispatch-request",
     requestSeq: context.requestSeq,
+    expectedAttempt: context.attempts,
     automationId: automation.automationId,
     runId,
     prompt: automation.prompt,
@@ -290,6 +302,7 @@ async function handleClaimedManual(
     workspaceKey,
     trigger: "manual",
     scheduledAt: run.scheduledAt ?? null,
+    attempts: run.attempts,
   });
   if (!context) {
     // manual claim 已由 Repo 保护；本地重复只丢弃，不创建第二个 dispatch request。
@@ -297,7 +310,11 @@ async function handleClaimedManual(
     return;
   }
   try {
-    postDispatchRequest(automation, context, run);
+    if (disposed) return;
+    const current = await repo.getDispatchClaim(run.runId);
+    if (disposed) return;
+    if (!current) throw new Error(`manual claim missing runId=${run.runId}`);
+    postDispatchRequest(automation, context, current);
   } catch (error) {
     if (context.settling || inFlight.get(run.runId) !== context) return;
     releaseInFlight(run.runId, context);
@@ -318,7 +335,7 @@ async function settleUnknownScheduleFailure(
   msg: DispatchResult,
   now: number,
 ): Promise<void> {
-  const automation = await repo.get(context.automationId);
+  const automation = await repo.get(context.automationId, context.workspaceKey);
   if (!automation) {
     log(
       "warn",
@@ -326,15 +343,14 @@ async function settleUnknownScheduleFailure(
     );
     return;
   }
-  // failureKind 缺失/非法时无法证明 Host 没有副作用。不能把它当 transient 重发；
-  // 但也不能用 permanent 把整条 recurring automation 永久打死。跳过这一轮并推进
-  // 原计划，下一轮仍由同一个 scheduler owner 负责，不引入第二条补偿队列。
+  // 未知结果不能重发，也不能据此永久停用周期任务。由 Repo 校验原认领后跳过本轮；一次性任务结束。
   const finalize = isOneShotAutomation(automation);
   await repo.skipAndReschedule({
     automationId: context.automationId,
     runId: msg.runId,
     workspaceKey: context.workspaceKey,
     scheduledAt: context.scheduledAt,
+    expectedAttempt: context.attempts,
     reason: msg.error ?? "unknown dispatch result; automatic replay suppressed",
     nextRunAt: finalize ? null : computeAutomationNextRunAt(automation, now),
     finalize,
@@ -346,14 +362,16 @@ async function settleDispatchResult(msg: DispatchResult): Promise<boolean> {
   const context = inFlight.get(msg.runId);
   // 未发出、已收口和同 runId 上一轮的 ACK 都没有本次物理路由，不能按 runId 猜测归属。
   if (!context || context.requestSeq === undefined || context.requestSeq !== msg.requestSeq ||
-      context.settling) {
+      context.attempts !== msg.expectedAttempt || context.settling) {
     log("warn", `stale or duplicate dispatch result ignored runId=${msg.runId}`);
     return false;
   }
   context.settling = true;
   try {
     const currentRun = await repo.getRun(msg.runId);
-    if (!currentRun || currentRun.dispatchStatus !== "claimed" || !matchesClaim(context, currentRun)) {
+    if (!currentRun || !matchesClaim(context, currentRun) ||
+        (currentRun.dispatchStatus !== "claimed" &&
+          !(msg.ok && context.trigger === "manual" && currentRun.dispatchStatus === "dispatched"))) {
       log("warn", `dispatch claim already settled or replaced runId=${msg.runId}`);
       return false;
     }
@@ -361,28 +379,29 @@ async function settleDispatchResult(msg: DispatchResult): Promise<boolean> {
     const now = Date.now();
     const { automationId, workspaceKey } = context;
     const { runId } = msg;
+    const receipt = { runId, workspaceKey, expectedAttempt: context.attempts };
     if (msg.ok) {
       if (context.trigger === "manual") {
         // ACK 只证明已准入/排队；manual 租约继续由原 Host 续租至真实终态。
         await repo.markManualRunDispatched({
-          runId,
+          ...receipt,
           sessionId: msg.sessionId ?? null,
           dispatchedAt: now,
         });
         return true;
       }
-      await repo.markRunDispatch({
-        runId,
-        dispatchStatus: "dispatched",
+      const automation = await repo.get(automationId, workspaceKey);
+      if (!automation) return false;
+      await repo.markDispatched(automationId, {
+        ...receipt,
+        dispatchedAt: now,
         sessionId: msg.sessionId ?? null,
+        nextRunAt: computeAutomationNextRunAt(automation, now),
       });
-      const automation = await repo.get(automationId);
-      const nextRunAt = automation ? computeAutomationNextRunAt(automation, now) : null;
-      await repo.markDispatched(automationId, { runId, dispatchedAt: now, nextRunAt });
       return true;
     }
 
-    // 先分流未知结果。若先写 failed_to_dispatch 再写 skipped，中途退出会留下可重试的假失败。
+    // 修复原因：失败分类不明或已有执行证据时，先落失败再跳过会在崩溃后留下可重发的假失败。
     if ((msg.failureKind !== "transient" && msg.failureKind !== "permanent") ||
         currentRun.outcome || currentRun.sessionId) {
       if (context.trigger === "manual") {
@@ -395,25 +414,19 @@ async function settleDispatchResult(msg: DispatchResult): Promise<boolean> {
       return true;
     }
 
-    await repo.markRunDispatch({
-      runId,
-      dispatchStatus: "failed_to_dispatch",
-      error: msg.error ?? "dispatch failed",
-    });
     if (context.trigger === "manual") {
-      await repo.releaseManualClaim(automationId, workspaceKey, runId);
+      await settleManualDispatchFailure(repo, runId, context, msg.error ?? "dispatch failed");
       return true;
     }
 
+    const automation = await repo.get(automationId, workspaceKey);
+    if (!automation) return false;
     await repo.markDispatchFailed(automationId, {
-      runId,
+      ...receipt,
       failedAt: now,
       error: msg.error ?? "dispatch failed",
       kind: msg.failureKind,
-      // transient 达上限后循环任务跳下一个正常 next_run_at。
-      nextRunAt: await repo
-        .get(automationId)
-        .then((automation) => (automation ? computeAutomationNextRunAt(automation, now) : null)),
+      nextRunAt: computeAutomationNextRunAt(automation, now),
     });
     return true;
   } finally {
@@ -448,7 +461,7 @@ async function disposeOnce(): Promise<void> {
     await Promise.allSettled(settlementsAtDispose);
   }
 
-  // 释放本进程仍在途的认领，避免下次启动等到 CLAIM_STALE 才回收。
+  // 逐项区分未发出和投递结果未知；已发送的手动输入仍可能在执行，退出不能替 Host 解锁。
   for (const [runId, context] of inFlight) {
     try {
       await releaseClaimForContext(context, runId);
@@ -486,6 +499,7 @@ parentPort?.on("message", (event: Electron.MessageEvent) => {
   if (msg.type === "cron-dispatch-result") {
     if (
       typeof msg.runId !== "string" || !msg.runId || typeof msg.ok !== "boolean" ||
+      !Number.isSafeInteger(msg.expectedAttempt) || msg.expectedAttempt < 0 ||
       !Number.isSafeInteger(msg.requestSeq) || msg.requestSeq < 1
     ) {
       log("warn", "invalid cron-dispatch-result ignored");

@@ -1,30 +1,28 @@
+import { Emitter, type IDisposable } from "@zcode/rpc";
 import {
-  zcodeProtocolMethods,
-  sessionLifecycleParamsSchema,
   sessionLifecycleActivationParamsSchema,
-  zcodeRuntimeCapabilitiesSchema,
-  type ZCodeWorkspaceRef,
-  sessionLifecycleSnapshotSchema,
+  sessionLifecycleParamsSchema,
   sessionLifecycleResultSchema,
+  sessionLifecycleSnapshotSchema,
+  zcodePluginStartupDegradedSchema,
+  zcodeProtocolMethods,
+  zcodeProtocolNotifications,
+  zcodeRuntimeCapabilitiesSchema,
+  type ZCodeProtocolMessage,
+  type ZCodeProtocolMethod,
+  type ZCodeProtocolNotification,
+  type ZCodeProtocolRequest,
+  type ZCodeProtocolRequestId,
+  type ZCodeProtocolTrace,
+  type ZCodeWorkspaceRef,
 } from "@zcode/shared";
-import { ZCodeStorageStartupGate } from "#src/zcode-agent/zcodeStorageStartupGate.js";
-import { Emitter } from "@zcode/rpc";
-import { zcodePluginStartupDegradedSchema, zcodeProtocolNotifications } from "@zcode/shared";
-import type { IDisposable } from "@zcode/rpc";
-import type {
-  ZCodeProtocolMessage,
-  ZCodeProtocolMethod,
-  ZCodeProtocolNotification,
-  ZCodeProtocolRequest,
-  ZCodeProtocolRequestId,
-  ZCodeProtocolTrace,
-} from "@zcode/shared";
-import type { V4Method } from "@zcode/shared/zcode-protocol-v4";
+import { V4_METHODS, type V4Method } from "@zcode/shared/zcode-protocol-v4";
 import type { z } from "zod";
-import { createServiceLogger } from "#src/logger/serviceLogger.js";
+import { createServiceLogger, getLogErrorName } from "#src/logger/serviceLogger.js";
 import type { ZCodeProtocolTransport } from "./zcodeProtocolTransport.js";
+import { ZCodeStorageStartupGate } from "./zcodeStorageStartupGate.js";
 
-const protocolLog = createServiceLogger("zcode-agent-protocol");
+const logger = createServiceLogger("zcode-agent-protocol");
 
 // Emitter 同步分发，单个观察者抛错不能让剩余等待者永远不结算，或被 stdio 误判为坏帧而杀进程。
 function observe<T>(emitter: Emitter<T>, name: string): Emitter<T>["event"] {
@@ -32,9 +30,9 @@ function observe<T>(emitter: Emitter<T>, name: string): Emitter<T>["event"] {
     try {
       listener(event);
     } catch (error) {
-      protocolLog.warn(undefined, "ZCode protocol observer failed", {
+      logger.warn(undefined, "ZCode protocol observer failed", {
         name,
-        errorName: error instanceof Error ? error.name : "UnknownError",
+        errorName: getLogErrorName(error),
       });
     }
   });
@@ -115,6 +113,18 @@ export class ZCodeProtocolRequestTimeoutError extends Error {
     super(`ZCode Protocol request timed out: ${method}`);
     this.name = "ZCodeProtocolRequestTimeoutError";
   }
+}
+
+// 只给已进入命令传输且未取得答复的请求打标。失权、准备失败和 CLI 明确拒绝都不能查旧 ACK。
+class CommandTransportError extends Error {
+  constructor(cause: Error) {
+    super(cause.message, { cause });
+  }
+}
+
+export function isCommandDeliveryUnknown(error: unknown): boolean {
+  return error instanceof CommandTransportError ||
+    (error instanceof ZCodeProtocolRequestTimeoutError && error.method === V4_METHODS.command);
 }
 
 export class ZCodeProtocolClient implements IDisposable {
@@ -393,7 +403,8 @@ export class ZCodeProtocolClient implements IDisposable {
       { id, method, params, ...(options?.trace ? { trace: options.trace } : {}) },
       observation,
     ).catch((error: unknown) => {
-      this.rejectResponse(id, error instanceof Error ? error : new Error(String(error)));
+      const cause = error instanceof Error ? error : new Error(String(error));
+      this.rejectResponse(id, method === V4_METHODS.command ? new CommandTransportError(cause) : cause);
     });
     const result = await resultPromise;
     // 应答与 close 可在同一批 stdio 数据内到达；只有仍在服役的连接能提交成功结果。
@@ -513,8 +524,8 @@ export class ZCodeProtocolClient implements IDisposable {
         this.requestEmitter.fire(request);
       } catch (error) {
         // Host 处理异常不是传输故障。只结算尚未开始回写的反向请求，不能向已应答的请求再发一帧。
-        protocolLog.warn(undefined, "ZCode reverse request handler failed", {
-          errorName: error instanceof Error ? error.name : "UnknownError",
+        logger.warn(undefined, "ZCode reverse request handler failed", {
+          errorName: getLogErrorName(error),
         });
         if (this.reverseRequests.has(request.id)) {
           void this.respondError(request.id, { code: -32603, message: "Host request handler failed" });
@@ -597,7 +608,8 @@ export class ZCodeProtocolClient implements IDisposable {
       // 等价未处理拒绝崩溃）。dispose 引发的拒绝语义是"取消"，这里先挂 no-op catch；
       // 真实 awaiter 仍照常收到该 rejection，超时/abort 路径不受影响、照常上报。
       void pending.promise?.catch(() => undefined);
-      pending.reject(error);
+      pending.reject(this.transportClosed && pending.method === V4_METHODS.command
+        ? new CommandTransportError(error) : error);
     }
     this.pending.clear();
     if (hadPending && !this.isDisposed && !this.hasPendingOperations) {

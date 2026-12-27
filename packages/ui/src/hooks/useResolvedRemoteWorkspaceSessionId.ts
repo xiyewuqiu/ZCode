@@ -1,5 +1,6 @@
 import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
 import {
+  isRemoteWorkspaceTarget,
   resolveRemoteBinding,
   type WorkspaceServiceResolverState,
   type WorkspaceServiceTarget,
@@ -32,6 +33,23 @@ export function workspaceServiceTargetForHook(params: WorkspaceHookTarget): Part
     sourceServerId: params.sourceServerId?.trim() || undefined,
     remoteHistoryId: params.remoteHistoryId?.trim() || undefined,
   };
+}
+
+interface WorkspaceServiceTargetTab {
+  workspacePath: string;
+  workspaceIdentity?: string | null;
+  remoteSessionId?: string | null;
+  remoteTarget?: unknown;
+}
+
+export function resolveWorkspaceServiceIsRemoteTarget(params: WorkspaceHookTarget & {
+  /** 仅兼容旧调用，不再按活动位置、页签数量或相同路径推断连接。 */
+  activeWorkspacePath?: string | null;
+  activeWorkspaceIdentity?: string | null;
+  activeTab?: WorkspaceServiceTargetTab | null;
+  workspaceTabs?: readonly WorkspaceServiceTargetTab[];
+}): boolean {
+  return isRemoteWorkspaceTarget(workspaceServiceTargetForHook(params));
 }
 
 export function resolveRemoteWorkspaceSessionIdForTarget<TServices>(

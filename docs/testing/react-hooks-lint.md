@@ -63,7 +63,7 @@ cat > "$audit_dir/hooks.json" <<'JSON'
 JSON
 pnpm exec oxlint -c "$audit_dir/hooks.json" \
   --no-ignore --disable-nested-config --format json \
-  packages/ui/src packages/desktop/src packages/web/src packages/web-share/src \
+  packages/ui/src packages/desktop/src packages/web/src \
   packages/stream-animate/src packages/e2e-report/src apps/dev-docs/src \
   apps/zcode-cli/packages/tui/src apps/zcode-cli/packages/debug/src \
   apps/zcode-cli/packages/office-runtime/ui \
@@ -75,7 +75,7 @@ cleanup ref 和调用顺序问题分开计数；人工复核结论单列，未�
 
 ## 首轮扫描记录
 
-2026-11-04，基于 `01100ad2c9`，Oxlint 1.60.0。上面的专项扫描覆盖 2,662 个源码目录下的
+2026-11-04，基于 `01100ad2c9`，Oxlint 1.60.0。当时的专项扫描（含后续移除的分享包）覆盖 2,662 个源码目录下的
 文件，发现 141 个文件中的 446 条 deps 诊断，另有 18 条 Hook 调用规则诊断。根 lint 的
 Hooks 检查不覆盖 CLI React 源码与基础组件目录，但包含辅助脚本与测试，得到 425 条 deps、
 20 条调用规则诊断。启用前后同范围比较，原有非 Hooks 诊断没有新增或减少。

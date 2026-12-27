@@ -3,7 +3,7 @@ import type { CommandEnvelope } from "@zcode/shared/zcode-protocol-v4";
 export type PendingCommandReplay =
   | {
       kind: "input";
-      type: "sendText" | "sendGoalCommand" | "compact" | "createSession";
+      type: "sendText" | "sendGoalCommand" | "compact" | "createSession" | "createSelectionSideSession" | "editUserQuery";
       payload: Record<string, unknown>;
       baseRevision?: number;
     }
@@ -21,6 +21,8 @@ export function pendingCommandReplayFor(envelope: CommandEnvelope): PendingComma
   if (
     envelope.type === "sendText" ||
     envelope.type === "sendGoalCommand" ||
+    // 裸创建与带提示的副屏都必须能按父会话原号查询，不能交给普通输入重发路径。
+    envelope.type === "createSelectionSideSession" ||
     envelope.type === "compact"
   ) {
     return {
@@ -29,6 +31,12 @@ export function pendingCommandReplayFor(envelope: CommandEnvelope): PendingComma
       payload: clonePayload(envelope.payload),
       ...(envelope.baseRevision !== undefined ? { baseRevision: envelope.baseRevision } : {}),
     };
+  }
+  if (envelope.type === "editUserQuery") {
+    const { target, newText, replacementKind } = envelope.payload as Record<string, unknown>;
+    // 编辑派生副屏沿用父命令号。只保留核对原动作所需的字段，不保存模型凭据或文件回退材料。
+    if (replacementKind !== "createSelectionSideSession") return null;
+    return { kind: "input", type: envelope.type, payload: clonePayload({ target, newText, replacementKind }) };
   }
   if (envelope.type === "createSession") {
     const payload = envelope.payload as Record<string, unknown>;

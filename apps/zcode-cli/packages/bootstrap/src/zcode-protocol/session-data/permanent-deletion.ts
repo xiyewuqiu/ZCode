@@ -18,6 +18,7 @@ import {
 import { createSessionResidentPoolHost, deactivateSessionRecord } from "../session-residency.js";
 import { parseParams, type ZCodeProtocolAgentServerContext } from "../server-types.js";
 
+/** 归档永久删除的宿主端口。存储持有删除凭据，宿主提供本进程的忙闲检查、释放和索引清理。 */
 export interface SessionDeletionHost {
   env?: Record<string, string | undefined>;
   store: Required<
@@ -40,7 +41,7 @@ type InspectOutcome =
   | { snapshot: SessionDeletionSnapshot; preview: V4SessionDeletionPreview; scan: boolean }
   | { error: unknown };
 
-// Only a known pre-admission rejection may release the Host's pending reservation.
+// 只有确认未准入时才允许 Host 撤销预留；已有删除凭据时，身份不符不能证明没有发生删除。
 class DeletionIdentityMismatch extends Error {
   constructor(readonly hasReceipt: boolean) {
     super("session-data.identity-mismatch");
@@ -125,10 +126,8 @@ function buildPreview(
 /**
  * 一批根的预检，结果按入参顺序；单项失败只记在该项。
  *
- * 修复原因：逐项预检让每个根各跑一遍 13 条引用全表扫描（见 inspectSessionDeletions）。
- * 修法：整批交给存储层一次扫描。引用只可能指向存在的产物，所以先按“无产物”检查拿到
- * owned tree，再按 artifact 文件判定；有产物的根整批再查一轮引用。执行阶段走同一函数，
- * 把同一判定传进写锁内复检，revision 才与预检一致。
+ * 修复原因：逐根预检会反复扫描引用表。先批量取会话树，再仅为含产物的根批量查引用。
+ * 执行时沿用相同的扫描判定，传给写锁内的复检，避免前后修订号口径不一致。
  */
 async function inspectMany(
   host: SessionDeletionHost,
@@ -217,12 +216,14 @@ function errorCode(error: unknown): string {
     return error.code || "session-data.unavailable";
   return (error instanceof Error && error.message) || "session-data.unavailable";
 }
+/** 只读预览一个根，归属或存储异常直接抛出。 */
 export async function previewSessionDeletionWith(
   host: SessionDeletionHost,
   params: V4SessionDeletionParams,
 ): Promise<V4SessionDeletionPreview> {
   return (await inspect(host, params)).preview;
 }
+/** 按输入顺序返回预览，单项检查失败转换为该项的错误码。 */
 export async function previewSessionDeletionsWith(
   host: SessionDeletionHost,
   params: V4SessionDeletionPreviewBatchParams,
@@ -235,6 +236,7 @@ export async function previewSessionDeletionsWith(
     ),
   };
 }
+/** 首次删除核对预览，重试沿用持久凭据；不能把准入后的清理失败当作未执行。 */
 export async function executeSessionDeletionWith(
   host: SessionDeletionHost,
   params: V4SessionDeletionExecuteParams,

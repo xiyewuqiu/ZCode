@@ -53,6 +53,9 @@ export function createDesktopPlatform(options: {
       Promise.reject(new Error("Source settings attachment bridge unavailable")),
     cancelPendingRemoteConnection: (requestId) =>
       window.zcode.cancelPendingRemoteConnection?.(requestId) ?? Promise.resolve(),
+    prepareProjectWorkspace: window.zcode.prepareProjectWorkspace
+      ? (request, requestId) => window.zcode.prepareProjectWorkspace!(request, requestId)
+      : undefined,
     bindRemoteWorkspaceSessionContext: async (context) => {
       if (!window.zcode.bindRemoteWorkspaceSessionContext) {
         throw new Error("Desktop bindRemoteWorkspaceSessionContext bridge unavailable");

@@ -81,7 +81,7 @@
         "kind": "main",
         "source": "synthetic",
         "timingPolicy": "fast-text",
-        "syntheticReason": "新写端须携带原轮尾文续发，独立回复区分真实提交与仅恢复输入框。"
+        "syntheticReason": "新写端携带原轮尾文续发；C 手动重连及接管被拒均不能发消息，仍应看到同一条新回复。"
       },
       "maxMatches": 1,
       "match": {
@@ -149,7 +149,7 @@
         "kind": "main",
         "source": "synthetic",
         "timingPolicy": "controlled-stream",
-        "syntheticReason": "无人时带首轮尾文推进队首；重开和刷新后各放行一段新正文，最后单独放行尾文。"
+        "syntheticReason": "队首先发长正文让时间线实际溢出；重开和刷新后各放行一段新正文，最后单独放行尾文。"
       },
       "maxMatches": 1,
       "match": {
@@ -171,13 +171,13 @@
             "text": "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
           },
           {
-            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"SRA_QUEUED_STREAMING\"}}\n\n"
+            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"SRA_QUEUED_TOP\\n\\nRow 01\\n\\nRow 02\\n\\nRow 03\\n\\nRow 04\\n\\nRow 05\\n\\nRow 06\\n\\nRow 07\\n\\nRow 08\\n\\nRow 09\\n\\nRow 10\\n\\nRow 11\\n\\nRow 12\\n\\nRow 13\\n\\nRow 14\\n\\nRow 15\\n\\nRow 16\\n\\nRow 17\\n\\nRow 18\\n\\nRow 19\\n\\nRow 20\\n\\nRow 21\\n\\nRow 22\\n\\nRow 23\\n\\nRow 24\\n\\nRow 25\\n\\nRow 26\\n\\nRow 27\\n\\nRow 28\\n\\nRow 29\\n\\nRow 30\\n\\nRow 31\\n\\nRow 32\\n\\nRow 33\\n\\nRow 34\\n\\nRow 35\\n\\nRow 36\\n\\nRow 37\\n\\nRow 38\\n\\nRow 39\\n\\nRow 40\\n\\nSRA_QUEUED_STREAMING\"}}\n\n"
           },
           {
-            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" SRA_REOPEN_LIVE\"}}\n\n"
+            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\n\\nSRA_REOPEN_LIVE\"}}\n\n"
           },
           {
-            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" SRA_RELOAD_LIVE\"}}\n\n"
+            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\n\\nSRA_RELOAD_LIVE\"}}\n\n"
           },
           {
             "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" SRA_QUEUED_DONE\"}}\n\n"
@@ -188,6 +188,222 @@
           },
           { "text": "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n" }
         ]
+      }
+    },
+    {
+      "id": "sra-bg-start",
+      "description": "SRA04 启动真实后台 writer，测试端只写入分段放行文件。",
+      "metadata": {
+        "kind": "main",
+        "source": "synthetic",
+        "timingPolicy": "fast-text",
+        "syntheticReason": "固定一次后台 Bash 工具调用，真实进程只随测试文件屏障推进。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST",
+        "pathIncludes": "/messages",
+        "lastUserMessageIncludes": ["E2E_SRA_BG"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "toolu_sra_bg"]
+      },
+      "response": {
+        "statusCode": 200,
+        "toolUses": [
+          {
+            "id": "toolu_sra_bg",
+            "name": "Bash",
+            "input": {
+              "command": "node .zcode-e2e/close-confirmation/writer.cjs SRA04",
+              "description": "SRA04 background output",
+              "timeout": 300000,
+              "run_in_background": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "sra-bg-parent",
+      "description": "SRA04 父轮收到后台工具结果并收尾。",
+      "metadata": {
+        "kind": "main",
+        "source": "synthetic",
+        "timingPolicy": "fast-text",
+        "syntheticReason": "后台工具启动回执后结束父轮，以后台工作单独阻止接管和回收。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST",
+        "pathIncludes": "/messages",
+        "bodyIncludes": ["E2E_SRA_BG", "toolu_sra_bg", "Command running in background"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "<tool-use-id>toolu_sra_bg</tool-use-id>"]
+      },
+      "response": {
+        "statusCode": 200,
+        "text": { "id": "sra-bg-parent", "inputTokens": 160, "outputTokens": 8, "text": "SRA_BG_PARENT_DONE" }
+      }
+    },
+    {
+      "id": "sra-bg-killed",
+      "description": "SRA04 重挂后原工作被取消，原会话处理终态通知。",
+      "metadata": {
+        "kind": "main",
+        "source": "synthetic",
+        "timingPolicy": "fast-text",
+        "syntheticReason": "仅匹配原工具的 killed 通知，区分用户取消、自然结束和重复派发。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST",
+        "pathIncludes": "/messages",
+        "bodyIncludes": ["E2E_SRA_BG", "SRA_BG_PARENT_DONE"],
+        "lastUserMessageIncludes": ["<task-notification>", "<tool-use-id>toolu_sra_bg</tool-use-id>", "<status>killed</status>"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY"]
+      },
+      "response": {
+        "statusCode": 200,
+        "text": { "id": "sra-bg-killed", "inputTokens": 192, "outputTokens": 8, "text": "SRA_BG_CANCEL_NOTED" }
+      }
+    },
+    {
+      "id": "sra-root-a-start",
+      "description": "SRA05 A 从项目首发启动真实后台 writer。",
+      "metadata": {
+        "kind": "main", "source": "synthetic", "timingPolicy": "fast-text",
+        "syntheticReason": "A 以独立工具启动 SRA05A，文件屏障保持真实进程存活直到双窗取证。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST", "pathIncludes": "/messages",
+        "lastUserMessageIncludes": ["E2E_SRA_ROOT_A"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "toolu_sra_root_a", "E2E_SRA_ROOT_B"]
+      },
+      "response": {
+        "statusCode": 200,
+        "toolUses": [{
+          "id": "toolu_sra_root_a", "name": "Bash",
+          "input": {
+            "command": "node .zcode-e2e/close-confirmation/writer.cjs SRA05A",
+            "description": "SRA05 A background output", "timeout": 300000, "run_in_background": true
+          }
+        }]
+      }
+    },
+    {
+      "id": "sra-root-a-parent",
+      "description": "SRA05 A 取得后台工作回执。",
+      "metadata": {
+        "kind": "main", "source": "synthetic", "timingPolicy": "fast-text",
+        "syntheticReason": "只在 A 收到原工具启动结果后收尾父轮，允许 B 独立首发。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST", "pathIncludes": "/messages",
+        "bodyIncludes": ["E2E_SRA_ROOT_A", "toolu_sra_root_a", "Command running in background"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "<tool-use-id>toolu_sra_root_", "E2E_SRA_ROOT_B"]
+      },
+      "response": {
+        "statusCode": 200,
+        "text": { "id": "sra-root-a-parent", "inputTokens": 160, "outputTokens": 8, "text": "SRA05A_PARENT_DONE" }
+      }
+    },
+    {
+      "id": "sra-root-a-killed",
+      "description": "SRA05 B 退场后 A 原工作被取消。",
+      "metadata": {
+        "kind": "main", "source": "synthetic", "timingPolicy": "fast-text",
+        "syntheticReason": "B 退场后仅确认 A 自己的原工具取消通知。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST", "pathIncludes": "/messages",
+        "bodyIncludes": ["E2E_SRA_ROOT_A", "SRA05A_PARENT_DONE"],
+        "lastUserMessageIncludes": ["<task-notification>", "<tool-use-id>toolu_sra_root_a</tool-use-id>", "<status>killed</status>"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "E2E_SRA_ROOT_B"]
+      },
+      "response": {
+        "statusCode": 200,
+        "text": { "id": "sra-root-a-killed", "inputTokens": 192, "outputTokens": 8, "text": "SRA05A_CANCEL_NOTED" }
+      }
+    },
+    {
+      "id": "sra-root-b-start",
+      "description": "SRA05 B 独立首发启动第二条真实后台 writer。",
+      "metadata": {
+        "kind": "main", "source": "synthetic", "timingPolicy": "fast-text",
+        "syntheticReason": "B 以不同工具启动 SRA05B，在 A 的进程仍阻塞时比对两条实际祖先链。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST", "pathIncludes": "/messages",
+        "lastUserMessageIncludes": ["E2E_SRA_ROOT_B"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "toolu_sra_root_b", "E2E_SRA_ROOT_A"]
+      },
+      "response": {
+        "statusCode": 200,
+        "toolUses": [{
+          "id": "toolu_sra_root_b", "name": "Bash",
+          "input": {
+            "command": "node .zcode-e2e/close-confirmation/writer.cjs SRA05B",
+            "description": "SRA05 B background output", "timeout": 300000, "run_in_background": true
+          }
+        }]
+      }
+    },
+    {
+      "id": "sra-root-b-parent",
+      "description": "SRA05 B 取得自己的启动回执。",
+      "metadata": {
+        "kind": "main", "source": "synthetic", "timingPolicy": "fast-text",
+        "syntheticReason": "只在 B 收到原工具启动结果后结束父轮，区分两个会话的回执。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST", "pathIncludes": "/messages",
+        "bodyIncludes": ["E2E_SRA_ROOT_B", "toolu_sra_root_b", "Command running in background"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "<tool-use-id>toolu_sra_root_", "E2E_SRA_ROOT_A"]
+      },
+      "response": {
+        "statusCode": 200,
+        "text": { "id": "sra-root-b-parent", "inputTokens": 160, "outputTokens": 8, "text": "SRA05B_PARENT_DONE" }
+      }
+    },
+    {
+      "id": "sra-root-b-killed",
+      "description": "SRA05 B 先取消自己的原工作。",
+      "metadata": {
+        "kind": "main", "source": "synthetic", "timingPolicy": "fast-text",
+        "syntheticReason": "仅匹配 B 的原工具取消通知，确认 A 仍在运行时 B 独立收尾。"
+      },
+      "maxMatches": 1,
+      "match": {
+        "method": "POST", "pathIncludes": "/messages",
+        "bodyIncludes": ["E2E_SRA_ROOT_B", "SRA05B_PARENT_DONE"],
+        "lastUserMessageIncludes": ["<task-notification>", "<tool-use-id>toolu_sra_root_b</tool-use-id>", "<status>killed</status>"],
+        "bodyExcludes": ["Generate a concise title", "CRITICAL: Respond with TEXT ONLY", "E2E_SRA_ROOT_A"]
+      },
+      "response": {
+        "statusCode": 200,
+        "text": { "id": "sra-root-b-killed", "inputTokens": 192, "outputTokens": 8, "text": "SRA05B_CANCEL_NOTED" }
+      }
+    },
+    {
+      "id": "sac-title",
+      "description": "SAC 标题请求单独匹配。",
+      "metadata": {
+        "kind": "common",
+        "source": "synthetic",
+        "timingPolicy": "fast-text",
+        "syntheticReason": "将 SAC 标题请求与活动会话的受控流分开。"
+      },
+      "match": {
+        "method": "POST",
+        "pathIncludes": "/messages",
+        "bodyIncludes": ["Generate a concise title", "E2E_SAC_"]
+      },
+      "response": {
+        "statusCode": 200,
+        "text": { "id": "sac-title", "inputTokens": 64, "outputTokens": 8, "text": "{\"title\":\"Session activity\"}" }
       }
     },
     {
@@ -288,7 +504,7 @@
         "kind": "main",
         "timingPolicy": "controlled-stream",
         "source": "synthetic",
-        "syntheticReason": "仅 production 打包用例触发原生退出确认；受控流保证取消后能断言原 session 未被停止。"
+        "syntheticReason": "生产包两次取消退出之间只放行一个新片段，再放行尾文证明原请求自然完成。"
       },
       "maxMatches": 1,
       "match": {
@@ -304,7 +520,7 @@
           "cache-control": "no-cache",
           "content-type": "text/event-stream; charset=utf-8"
         },
-        "releaseAfterChunks": 3,
+        "releaseAfterChunks": [3, 4],
         "chunks": [
           {
             "text": "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"upstream-sacc-quit\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"deepseek-v4-flash\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":40,\"output_tokens\":0}}}\n\n"
@@ -314,6 +530,12 @@
           },
           {
             "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"E2E_SAC_QUIT_STREAMING\"}}\n\n"
+          },
+          {
+            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" SAC_QUIT_LIVE\"}}\n\n"
+          },
+          {
+            "text": "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" SAC_QUIT_DONE\"}}\n\n"
           },
           {
             "text": "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"

@@ -261,7 +261,7 @@ describe("CommandInbox 全命令准入合同（§4.1.0）", () => {
     createSession: { workspaceId: "workspace", sessionId: "s-1" },
     createSelectionSideSession: { firstInput: { text: "side" } },
     sendText: { text: "hello" }, sendGoalCommand: { text: "finish" },
-    stop: {}, stopSubagent: { taskId: "work", executionId: "execution" }, compact: {},
+    stop: { expectedForegroundExecutionId: "foreground" }, stopSubagent: { taskId: "work", executionId: "execution" }, compact: {},
     forkAssistant: { target }, applyFileRewind: { target }, editUserQuery: { target, newText: "edit" },
     retryTurn: { target }, setAssistantFeedback: { target, feedback: "like" },
     setHighspeedMetrics: { target, regularTps: 1, outputTokens: 2, durationMs: 2, highspeedTps: 2, savedDurationMs: 1 },
@@ -360,7 +360,7 @@ describe("CommandInbox 幂等（§6.2/§6.3）", () => {
     if (first.kind !== "execute") return;
     first.settle({
       status: "accepted",
-      result: { type: "inputAccepted", delivery: "startNow", queueItemId: "input-original" },
+      result: { type: "inputAccepted", delivery: "startNow", inputId: "input-original" },
     });
 
     const conflict = await inbox.handle({ ...request, payload: { text: "different prompt" } });
@@ -371,7 +371,7 @@ describe("CommandInbox 幂等（§6.2/§6.3）", () => {
     const retry = await inbox.handle({ ...request, issuedAt: 2 });
     expect(retry.ack).toMatchObject({
       status: "duplicate",
-      result: { type: "inputAccepted", queueItemId: "input-original" },
+      result: { type: "inputAccepted", inputId: "input-original" },
     });
     expect(
       (await inbox.query([{ sessionId: request.sessionId, commandId: request.commandId }]))[0]
@@ -709,8 +709,9 @@ describe("CommandInbox 幂等（§6.2/§6.3）", () => {
       if (outcome.kind === "execute") outcome.settle({ status: "accepted" });
     }
     const resent = await inbox.handle(envelope({ commandId: "cmd-0" }));
-    // cmd-0 已被淘汰 → 视为新命令重新受理（transcript 兜底属后续片）。
+    // cmd-0 已淘汰，且该内存宿主无持久事实，不能凭空推断旧 ACK。
     expect(resent.kind).toBe("execute");
+    if (resent.kind === "execute") resent.settle({ status: "accepted" });
   });
 
   it("幂等表按 session 隔离：不同 session 同 commandId 互不影响", async () => {
@@ -1079,7 +1080,7 @@ describe("CommandInbox 控制与执行边界", () => {
       bundleDigest: "a".repeat(64), reviewFlowId: "review", generation: 1, interactionId: "hook",
     };
     for (const [type, payload] of [
-      ["stop", {}],
+      ["stop", { expectedForegroundExecutionId: "run" }],
       ["stopSubagent", { taskId: "child", executionId: "execution" }],
       ["cancelBackgroundWork", { workId: "work" }],
       ["toggleWorkspaceHookReviewItem", { ...review, reviewItemId: "item", enabled: true }],
@@ -1103,16 +1104,125 @@ describe("CommandInbox 控制与执行边界", () => {
     expect(inbox.hasPendingWork()).toBe(false);
   });
 
-  it("无令牌 Stop 在查账前固定原轮，查账或执行前换轮都不得碰下一轮", async () => {
+  it("停止捕获期间同号重入只跟随原 final，改目标冲突，淘汰后旧令牌不改投", async () => {
+    const key = { sessionId: "s-1", commandId: "stop-retry" };
+    const request = envelope({ ...key, type: "stop", payload: { expectedForegroundExecutionId: "old" } });
+    const changed = { ...request, payload: { expectedForegroundExecutionId: "new" } };
+    let foregroundExecutionId = "old";
+    let captures = 0;
+    let retry!: ReturnType<CommandInbox["handle"]>;
+    let conflict!: ReturnType<CommandInbox["handle"]>;
+    const inbox: CommandInbox = new CommandInbox(makeHost({
+      captureExecutionTarget: () => {
+        if (++captures === 1) {
+          retry = inbox.handle({ ...request, issuedAt: 2 });
+          conflict = inbox.handle(changed);
+        }
+        return { foregroundExecutionId, isCurrent: () => true };
+      },
+    }));
+    const first = inbox.handle(request);
+    const query = inbox.query([key]);
+    expect((await conflict).ack.reasonCode).toBe("proto.commandConflict");
+    const admitted = await first;
+    if (admitted.kind !== "execute") throw new Error("expected original stop");
+    // 控制命令在途时不占普通写 gate，也不随其他写的 LRU 淘汰。
+    for (let i = 0; i <= PROTOCOL_V4_LIMITS.idempotencyTablePerSession; i++) {
+      await settleAccepted(inbox, `during-stop-${i}`);
+    }
+    const another = inbox.handle(request);
+    const final = admitted.settle({ status: "accepted" });
+    expect(admitted.settle({ status: "failed" })).toEqual(final);
+    foregroundExecutionId = "new";
+    expect((await query)[0]?.result).toEqual(final);
+    for (const result of await Promise.all([retry, another, inbox.handle(request)])) {
+      expect(result).toEqual({ kind: "ack", ack: { ...final, status: "duplicate" } });
+    }
+    expect((await inbox.handle(changed)).ack.reasonCode).toBe("proto.commandConflict");
+    expect(captures).toBe(1);
+    for (let i = 0; i < PROTOCOL_V4_LIMITS.idempotencyTablePerSession; i++) {
+      await settleAccepted(inbox, `after-stop-${i}`);
+    }
+    expect((await inbox.query([key]))[0]?.result).toBe("unknown");
+    expect(await inbox.handle(request)).toMatchObject({
+      kind: "ack", ack: { status: "noop", reasonCode: "guard.stopTargetChanged" },
+    });
+    expect(captures).toBe(2);
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("同号删目标不能冒领旧 ACK，淘汰后缺目标也不能停新轮或 controller", async () => {
+    const key = { commandId: "lost-stop", sessionId: "s-1" };
+    const captureExecutionTarget = vi.fn(() => ({ foregroundExecutionId: "old", isCurrent: () => true }));
+    const inbox = new CommandInbox(makeHost({ captureExecutionTarget }));
+    const stop = envelope({ ...key, type: "stop", payload: { expectedForegroundExecutionId: "old" } });
+    const missing = { ...stop, payload: {} };
+    const original = await inbox.handle(stop);
+    if (original.kind !== "execute") throw new Error("expected original stop");
+    expect((await inbox.handle(missing)).ack.reasonCode).toBe("proto.commandConflict");
+    original.settle({ status: "accepted" });
+    expect((await inbox.handle(missing)).ack.reasonCode).toBe("proto.commandConflict");
+    for (let i = 0; i < PROTOCOL_V4_LIMITS.idempotencyTablePerSession; i++) await settleAccepted(inbox, `evict-${i}`);
+    expect((await inbox.query([key]))[0]?.result).toBe("unknown");
+    captureExecutionTarget.mockReturnValue({ foregroundExecutionId: "replacement", isCurrent: () => true });
+    expect(await inbox.handle(missing)).toMatchObject({ kind: "ack", ack: { status: "noop", reasonCode: "guard.stopTargetChanged" } });
+    expect(captureExecutionTarget).toHaveBeenCalledOnce();
+    expect((await inbox.query([key]))[0]?.result).toBe("unknown");
+    for (const expectedForegroundExecutionId of [" ", " old", "old\0"]) {
+      expect((await inbox.handle({ ...stop, commandId: "invalid", payload: { expectedForegroundExecutionId } })).ack.reasonCode)
+        .toBe("proto.invalidPayload");
+    }
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("同一前台不同号在捕获回调里重入，后到的不能插队", async () => {
+    const stop = envelope({ type: "stop", payload: { expectedForegroundExecutionId: "run" } });
+    let nested: Promise<void> | undefined;
+    const order: string[] = [];
+    const submit = async (command: CommandEnvelope) => {
+      const result = await inbox.handle(command);
+      if (result.kind !== "execute") throw new Error("expected stop");
+      order.push(command.commandId);
+      result.settle({ status: "accepted" });
+    };
+    const inbox: CommandInbox = new CommandInbox(makeHost({ captureExecutionTarget: () => {
+      if (!nested) {
+        nested = Promise.resolve();
+        nested = submit({ ...stop, commandId: "second" });
+      }
+      return { foregroundExecutionId: "run", isCurrent: () => true };
+    } }));
+    await submit(stop);
+    await nested;
+    expect(order).toEqual([stop.commandId, "second"]);
+  });
+
+  it("内部提升在可重入封写探测之前已占普通 FIFO", async () => {
+    const order: string[] = [];
+    let reentered = false;
+    let nested!: Promise<void>;
+    const inbox: CommandInbox = new CommandInbox(makeHost({ isSessionStopping: () => {
+      if (!reentered) {
+        reentered = true;
+        nested = settleAccepted(inbox, "later").then(() => { order.push("later"); });
+      }
+      return false;
+    }, guard: () => { order.push("guard"); return { verdict: "allow" }; } }));
+    await inbox.promoteQueuedInput("s-1", async () => { order.push("promotion"); });
+    await nested;
+    expect(order).toEqual(["promotion", "guard", "later"]);
+  });
+
+  it("带原目标 Stop 在查账前固定原轮，查账或执行前换轮都不得碰下一轮", async () => {
     const stop = vi.fn();
     const record = {
-      app: { sessionId: "s-1", runtime: { stopActiveForegroundExecution: stop } },
+      app: { sessionId: "s-1", runtime: { getActiveForegroundExecutionId: () => "old", stopActiveForegroundExecution: stop } },
       activeAbortController: new AbortController(),
     } as unknown as V4SessionRecordView;
     const host = makeHost({ captureExecutionTarget: () => captureSessionExecutionTarget(record, () => true) });
     const inbox = new CommandInbox(host);
     const executor = new V4CommandExecutor({ getRecord: () => record });
-    const request = envelope({ type: "stop", payload: {} });
+    const request = envelope({ type: "stop", payload: { expectedForegroundExecutionId: "old" } });
     const early = inbox.handle(request);
     record.activeAbortController = new AbortController();
     expect(await early).toMatchObject({ kind: "ack", ack: { status: "noop", reasonCode: "guard.stopTargetChanged" } });
@@ -1184,6 +1294,10 @@ describe("CommandInbox 控制与执行边界", () => {
     for (const payload of [undefined, null, "text", {}, { requestedDelivery: "queue" }]) {
       expect(mayInterruptForeground({ type: "sendText", payload })).toBe(false);
     }
+    for (const expectedForegroundExecutionId of [undefined, null, "", " ", " old", "old\0"]) {
+      expect(mayInterruptForeground({ type: "stop", payload: { expectedForegroundExecutionId } })).toBe(false);
+    }
+    expect(mayInterruptForeground({ type: "stop", payload: { expectedForegroundExecutionId: "old" } })).toBe(true);
     expect(mayInterruptForeground({ type: "retryTurn" })).toBe(true);
     expect(mayInterruptForeground({ type: "sendText", payload: { requestedDelivery: "startNow" } })).toBe(true);
   });
@@ -1272,6 +1386,88 @@ describe("CommandInbox 控制与执行边界", () => {
     await expect(pending).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
     expect(stop).not.toHaveBeenCalled();
     expect(release).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("CommandInbox legacy admission", () => {
+  const params = { sessionId: "s-1", inputId: "input", content: "legacy" };
+  const send = { method: "session/send", params } as const;
+
+  it("旧写与 V4、队首提升共享 FIFO；同号合流，不拦独立会话、停止、审批和目标暂停", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const first = await inbox.handle(envelope({ commandId: "input" }));
+    if (first.kind !== "execute") throw new Error("Expected V4 execution");
+    const order: string[] = [];
+    const receipt = { accepted: true, sessionId: "s-1", stateRevision: 8 };
+    const run = vi.fn(async () => { order.push("send"); return receipt; });
+    const legacy = inbox.handleLegacyCommand(send, run);
+    const retry = inbox.handleLegacyCommand({ ...send, params: { ...params, expectedRevision: 8 } }, run);
+    const promoted = inbox.promoteQueuedInput("s-1", async () => { order.push("promote"); });
+    const last = inbox.handle(envelope({ commandId: "last" }));
+    expect(await inbox.handleLegacyCommand({ ...send, params: { ...params, content: "changed" } }, run))
+      .toEqual({ kind: "rejected", reasonCode: "proto.commandConflict" });
+    for (const command of [
+      envelope({ commandId: "other", sessionId: "s-2" }),
+      envelope({ commandId: "stop", type: "stop", payload: { expectedForegroundExecutionId: "run" } }),
+      envelope({ commandId: "answer", type: "resolveInteraction", payload: { interactionId: "ask", answer: { freeText: "yes" } } }),
+    ]) {
+      const control = await inbox.handle(command);
+      if (control.kind !== "execute") throw new Error(`Missing admission: ${command.commandId}`);
+      control.settle({ status: "accepted" });
+    }
+    const pause = { method: "session/goal", params: { sessionId: "s-1", action: "pause" } } as const;
+    expect(await inbox.handleLegacyCommand({
+      ...pause, pauseTarget: { foregroundExecutionId: "run", isCurrent: () => true },
+    }, async () => "paused")).toEqual({ kind: "executed", result: "paused" });
+    expect(await inbox.handleLegacyCommand({
+      ...pause, pauseTarget: { foregroundExecutionId: "old", isCurrent: () => false },
+    }, run)).toEqual({ kind: "rejected", reasonCode: "guard.stopTargetChanged" });
+    expect(order).toEqual([]);
+    first.settle({ status: "accepted" });
+    await promoted;
+    const final = await last;
+    if (final.kind !== "execute") throw new Error("Expected trailing V4 execution");
+    final.settle({ status: "accepted" });
+    expect(order).toEqual(["send", "promote"]);
+    for (const result of await Promise.all([legacy, retry, inbox.handleLegacyCommand(send, run)])) {
+      expect(result).toEqual({ kind: "executed", result: receipt });
+    }
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("无预留创建阻塞同一全局位；异常不泄漏排位，无输入号不缓存", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const first = await inbox.handle(envelope({ type: "createSession", sessionId: null, payload: { workspaceId: "w" } }));
+    if (first.kind !== "execute") throw new Error("Expected global create");
+    const create = { method: "session/create", params: {} } as const;
+    const error = new Error("creation failed");
+    const run = vi.fn(async () => { throw error; });
+    const pending = inbox.handleLegacyCommand(create, run);
+    await inbox.promoteQueuedInput("s-2", async () => {});
+    expect(run).not.toHaveBeenCalled();
+    first.settle({ status: "accepted" });
+    expect(await pending).toEqual({ kind: "error", error });
+    expect(await inbox.handleLegacyCommand(create, run)).toEqual({ kind: "error", error });
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("换代中等待的旧写不执行，原失败回放到换代为止", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const error = new Error("send failed");
+    const run = vi.fn(async () => { throw error; });
+    expect(await inbox.handleLegacyCommand(send, run)).toEqual({ kind: "error", error });
+    expect(await inbox.handleLegacyCommand(send, run)).toEqual({ kind: "error", error });
+    const first = await inbox.handle(envelope());
+    if (first.kind !== "execute") throw new Error("Expected V4 execution");
+    const waiting = inbox.handleLegacyCommand({ ...send, params: { ...params, inputId: "next" } }, run);
+    const reset = inbox.resetReleasedSession("s-1");
+    first.settle({ status: "accepted" });
+    expect(await waiting).toEqual({ kind: "rejected", reasonCode: "fault.sessionLifecycle.stopping" });
+    await reset;
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(await inbox.handleLegacyCommand(send, async () => "new")).toEqual({ kind: "executed", result: "new" });
   });
 });
 

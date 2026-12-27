@@ -1,6 +1,6 @@
 # Workspace Hook 持久信任简化规格
 
-> 状态：2026-08-13 产品语义已确认，作为 Workspace Hook Trust 交互与状态模型的最新事实来源。旧文档中 `Allow once`、`Keep blocked`、`trust_all`、SessionStart 补跑及多状态徽章均由本文取代。
+> 状态：精确声明的持久授权与 Settings 行内操作已有实现（2026-12-27）。本文裁决用户能授予什么、何时显示按钮及如何提交。身份与脚本绑定见[主规格 D8、D23、D24](./workspace-hook-trust.md)，turn 与图标见[软门禁](./workspace-hook-trust-soft-gate.md)。旧临时授权、拒绝状态、全选、独立面板与补跑已退役。
 
 ## 1. 目标
 
@@ -20,10 +20,10 @@ Workspace Hook 只保留一种用户授权：对当前工作区中某一条精�
 
 | 层 | 本次变化 |
 | --- | --- |
-| presentation | 删除独立审核面板和行内状态徽章；未信任行在有效运行开关左侧始终显示“信任”按钮 |
+| presentation | 可授权的未信任行显示“信任”；无独立审核面板或运行状态徽章 |
 | validation | 继续校验 workspace identity、bundle digest、review flow generation、interaction、review item，并在所有 Settings Trust mutation 前校验同一受信 managed policy provider |
 | commit-effect | 用户只可提交单条或明确选中条目的 persistent Trust mutation |
-| persistence | 仍使用 user-owned Trust store，以 `workspaceIdentity + hookDeclarationDigest` 为键 |
+| persistence | 用户域 Trust store 以解析后的 Trust identity 与 `hookDeclarationDigest` 为键，见 §7 |
 | recovery | continuous/replayable 继续投影 pending admission；超时、断连和页面关闭均不写 Trust |
 
 ### 2.2 UI Surface Matrix
@@ -60,6 +60,8 @@ Workspace Hook 只保留一种用户授权：对当前工作区中某一条精�
 
 配置状态与信任状态正交：
 
+下表假设声明可审核。按[入口脚本绑定规则](./workspace-hook-trust.md#129-直接入口脚本绑定d24)，已识别入口缺失或不可核验时阻止执行、不提供“信任”、不计 pending；未能识别直接入口则提示未绑定，不等于入口已失效。策略与存储拒绝不能通过按钮绕过。
+
 | configured | trusted | 行内操作 | Runtime 结果 |
 | --- | --- | --- | --- |
 | off | no | 显示“信任”与锁定关闭的有效运行开关 | 不执行 |
@@ -79,28 +81,25 @@ Settings、显示锁定开关或发起 Trust 都不得为了界面效果静默�
 ```text
 会话发现 enabled + untrusted Hook，或 Settings 静态发现任意 untrusted Hook
   -> Runtime 自然事件仍跳过 Hook，turn 继续
-  -> 用户通过 Hook 图标浮层 或自行进入 Hooks 设置
-  -> 静态 Trust 状态立即显示“信任”与锁定关闭的有效运行开关
-  -> 点击后优先复用当前 session review flow
-  -> 当前没有 task/session 时，经 workspace 级只读 Agent RPC 重新发现 canonical snapshot
-  -> 使用与 session Runtime 相同的受信 managed policy provider 校验 mutation authority
-  -> 仅 user_decides 可继续；deny / allow_trusted_only 返回稳定 reason code 且不写 store
-  -> 同时匹配 workspaceIdentity + bundleDigest + hookDeclarationDigest 后提交该行
-  -> Runtime 校验 immutable generation 与当前 bundle
+  -> 用户通过 Hook 图标浮层或自行进入 Hooks 设置
+  -> 静态快照显示可授权行的“信任”与锁定关闭的有效运行开关
+  -> 点击后选择与当前 workspace 匹配的通道
+     ├─ 有 session binding：请求/复用含目标行的同 bundle、同身份 immutable generation
+     └─ 无 binding 或下述明确拒绝：可信 workspace Agent 重新发现并精确匹配快照
+  -> 共用受信 managed policy provider，只有 user_decides 可继续
+  -> 分别复核操作目标；由 Agent 确认当前声明的精确 digest
   -> Trust store 原子落盘，security revision 递增
   -> 列表刷新；该行“信任”按钮消失
-  -> 其他未信任行保持按钮可用
+  -> 其他可授权的未信任行保持按钮可用
 ```
 
 按钮在 mutation 进行中必须禁用，防止双击重复提交；失败时保留按钮并显示本地化错误。行本身仍可进入编辑，按钮点击必须阻止冒泡，不能误打开编辑表单。
-没有活动 session command binding 时，按钮仍须显示且可操作；Hooks service 只能把请求转发给
-workspace 级 Agent Trust authority，不能自行写 Trust Store。该入口不得创建隐藏 task，也不得
-把静态 Settings 快照直接当成授权依据；Agent 必须在提交前重新发现并精确比较 canonical bundle。
+无匹配 session binding 时仍可操作。另仅当 Runtime 明确返回 `workspace_hooks_require_trust_capable_host`、`workspace_hooks_snapshot_mismatch` 或 `workspace_hooks_bundle_changed` 且存在受信 workspace grant 入口时，才可转入同一 workspace 级重验。超时、断连、policy 或 store 失败不换通道。重新发现的 identity、bundle 和 declaration 必须与用户看到的静态快照一致；不热替换活跃会话快照，不创建隐藏任务，不由 Hooks service 自行写库。实现见[行内授权](../../packages/ui/src/settings/useWorkspaceHookInlineTrust.ts)。
 
 ## 5. 时间与生命周期
 
 - 信任只作用于未来自然发生的 Hook event，不追溯执行已经跳过的事件。
-- 被跳过的 `SessionStart` 不在当前 task 的第二、第三个 prompt 补跑；它最早在下一次真实 SessionStart（新 task/session）运行。
+- 后续 prompt 不补跑已跳过的 `SessionStart`；下次自然 `SessionStart`（包括符合条件的 resume、fork、compact）按其 source 重新匹配。
 - review deadline 只使 immutable request 过期并关闭当前操作快照，不写负向决定、不清除 pending admission。
 - 页面关闭、离开 Settings、attachment 断连、图标忽略均不改变 Trust。
 - partial trust 后，已成功项按钮消失；若仍有 pending 项，Runtime 发布新的 generation，其他按钮继续可用。
@@ -108,17 +107,13 @@ workspace 级 Agent Trust authority，不能自行写 Trust Store。该入口不
 时序：
 
 ```text
-Renderer              V4/Bootstrap                 Core / Trust Store
-   │ 未信任行点击“信任”      │                              │
-   ├─ session 存在: request review ─> open/reuse flow      │
-   ├─ 无 session: workspace grant ─> rediscover snapshot   │
-   ├─ exact item decision ─>│ validate identity/bundle/flow│
-   │                        ├─────────────────────────────>│ atomic grant
-   │                        │<─────────────────────────────┤ revision + evaluation
-   │<─ settled old flow ────┤                              │
-   │<─ requested next flow ─┤ (仅仍有 pending 时)          │
-   │ refresh Hooks list     │                              │
-   │ 按钮按 persistent Trust 消失                           │
+Renderer 选择可授权行
+  ├─ session review → V4 请求/复用 flow → 校验精确条目与 generation
+  └─ workspace grant（§4）→ Agent 独立重验声明与 bundle，不伪造 interaction
+两条路径 → 受信策略与快照校验通过 → Trust store 原子提交 → revision 与评估更新
+  ├─ session review → 终结旧 flow；有剩余待审项才发布下一 generation
+  └─ workspace grant → 刷新持久事实，不替换活跃会话的声明快照
+Renderer 刷新 Hooks 列表 → 按静态持久记录移除对应按钮
 ```
 
 ## 6. 协议与领域收敛
@@ -146,7 +141,7 @@ Renderer              V4/Bootstrap                 Core / Trust Store
 ## 7. 不变量
 
 1. 未持久信任的声明在任何 dispatch 入口都不执行。
-2. Trust mutation 必须绑定 `workspaceKey = workspaceIdentity?.trim() || workspacePath` 与精确 declaration digest。review binding 与路由按 `workspaceKey` 匹配；Trust record 的读写键是共享 resolver 计算出的 Trust identity。受管 worktree 的 Trust identity 归一为源仓库，其余 workspace 的 Trust identity 等于 `workspaceKey`（见 `workspace-hook-trust.md` D23）。
+2. review binding 与命令路由使用 `workspaceKey = workspaceIdentity?.trim() || workspacePath`；存储使用共享 `resolveWorkspaceHookTrustIdentity` 的结果与精确声明 digest。本地按执行目录，仅校验通过的受管 worktree 归一到源仓库对应目录；远程保留主机命名空间并按执行目录解析，不走本地继承。详见[主规格](./workspace-hook-trust.md) D8、D23。
 3. 远程 workspace 不得退化为仅按 `workspacePath` 判断。
 4. stale generation、bundle 变化、snapshot 外 item 和 policy 拒绝全部 fail closed。
    Settings 无 session pretrust 与 session review 必须读取同一个由 Host 注入的
@@ -166,7 +161,7 @@ Renderer              V4/Bootstrap                 Core / Trust Store
 | WHT01 | enabled + untrusted | 打开 Hooks 设置 | 只显示“信任”与开关，无状态徽章 | UI + Runtime request item |
 | WHT02 | disabled + untrusted，且存在当前 immutable review | 点击“信任” | 可预先持久信任；配置仍关闭；按钮消失 | UI + Trust store |
 | WHT03 | 多条 untrusted | 信任其中一条 | 仅该条落盘/消失；其余通过下一 generation 保持可操作 | Protocol + store + UI |
-| WHT04 | 已信任 SessionStart 曾被跳过 | 当前 task 再发 prompt | 不补跑；下一新 task 的自然 SessionStart 才可运行 | Runtime lifecycle |
+| WHT04 | SessionStart 被跳过后建立 Trust | 当前 task 再发 prompt | 不补跑；下次真实 SessionStart 按该次 source 匹配 | Runtime lifecycle |
 | WHT05 | pending review | 超时/关闭/断连 | Trust 不变，pending admission 不变，可重新请求 review | Protocol projection + store |
 | WHT06 | 已信任声明发生语义变化 | 刷新/下次评估 | 新 digest 未信任，按钮重新出现，旧记录不授权新声明 | Digest + UI + runtime gate |
 | WHT07 | 本地与远程 tab 使用相同 `workspacePath`，远程具有独立 identity | 本地 Settings 查找 review/command binding | 只命中本地 binding；远程 identity 不能通过 path fallback 成为本地提交通道 | UI store |
@@ -186,17 +181,15 @@ Renderer              V4/Bootstrap                 Core / Trust Store
 - `keep blocked × timeout × dismiss`：三者都归一为“无 Trust mutation”，不做负向决策排列。
 - `trust all × configured enabled`：删除独立动作；批量选择不属于当前最小 UI。
 - `trusted badge × will run badge × configured badge`：删除推导展示，避免组合爆炸和错误承诺。
-- theme/locale/client mode 不与安全状态做全笛卡尔积；UI 单测覆盖中英和主题 token，共享 projection 测试覆盖 continuous/replayable 边界。
+- 中英文与主题使用代表场景，浏览器与 Desktop 验收行内展示；continuous/replayable 分别检查各自的投影与重连。
 
-## 9. 验证
+## 9. 验收要求（非本轮通过记录）
 
 - Shared/contracts：decision schema 只接受 `trust_selected`；旧 action 拒绝。
 - Core：只按 persistent Trust admission；无 once/user-block/catch-up 状态。
 - Bootstrap：单条 trust 后 old flow settle，并为剩余 pending 发布 next generation；timeout 不写状态。
-- UI：按钮由静态未信任状态决定可见；有 session 时按需请求并等待精确 immutable request，
-  无 session 时通过 workspace Agent RPC 重新校验并持久信任；
-  未信任开关按有效运行状态关闭且锁定；成功后刷新消失；状态徽章与旧 panel 不渲染。
-- 回归：真实 CLI desktop-agent build、`pnpm typecheck`、`pnpm lint`、Trust 定向测试、provider 重构测试。
+- UI：静态快照决定可授权行的按钮展示；按 §4 分别核验 generation 或 workspace grant。开关锁定不改写配置；成功后按钮消失，无旧面板或徽章。
+- 回归：类型、Lint、CLI 检查与构建按[验证门禁](../ci/verify-gate.md)执行。真实桌面授权、断连与远端身份隔离需独立验收。
 
 ## 10. Review 修复不变量
 
@@ -217,12 +210,8 @@ Renderer              V4/Bootstrap                 Core / Trust Store
    表示撤销精确 digest；空数组是调用错误，必须在任何 IO 前拒绝。原子 rename 对 Windows
    `EPERM` / `EBUSY` / `EACCES` 短暂占用进行有界异步重试，其他错误立即返回。
 6. Workspace Hook review 不再接入通用 interaction broker 或 parked-turn dual-ACK 失败链。
-   共享协议仅保留仍被 command envelope、core flow 与 task realtime 实际消费的 schema/类型。
-7. Settings 静态 Trust 状态只决定展示，不能充当 mutation authority。有 session binding 时，
-   行内 Trust 必须等待同 workspace identity、同 bundle digest、包含目标 reviewItemId 的
-   immutable request；没有 session binding 时必须经 workspace Agent RPC 重新发现 canonical
-   snapshot，并匹配同 workspace identity、bundle digest 与 declaration digest。两条路径的
-   超时、断连或 bundle 变化均 fail closed。
+   会话写入走连接范围的 V4 command，兼容类型不提供第二条写入口。
+7. 静态快照只决定展示。session review 提交必须匹配当前身份、bundle、generation 及目标 reviewItemId；workspace grant 的适用条件和独立重验以 §4 为准。两者都不能用旧快照完成授权。
 8. `requestReview` 的“是否有待审项”不得按 `configuredEnabled` 过滤。配置开关与 Trust 正交：
    disabled declaration 允许预先信任，但仍不会运行；未信任开关的锁定展示不得改写配置文件。
 9. Workspace pretrust 协议的 `reasonCode` 是明确枚举，不得承载底层 `Error.message`。已知公开

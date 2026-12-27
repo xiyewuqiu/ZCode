@@ -4,7 +4,7 @@
  */
 export const cliFileTouchModule = {
   id: "cli-file-touch",
-  requires: ["zcode-cli"],
+  requires: ["shared", "zcode-cli"],
   provides: ["cli-file-touch"],
-  publicEntrypoints: ["contract.ts"],
+  publicEntrypoints: ["contract.ts", "runtime.ts"],
 } as const;

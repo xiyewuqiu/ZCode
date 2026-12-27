@@ -1,5 +1,15 @@
 # Tool Change Chain Spec
 
+## 2026-12-27：执行边界（工具协议不变）
+
+- A1：`tool/executor/concurrency` 仅等价拆分并发解析；准入资源、契约与行为不变。C7：仅更新 Runtime 压缩与工具结果预算投影，不改工具本身。
+- C6：`RuntimeTaskRegistry` 持有 Agent 登记与声明，`await_members` 只读原代，不代领通知。Workflow 沿用 scheduler 的在飞额度、actor FIFO 和 provider 请求票；失败须收齐已启动节点。文件交换只发经双方本地授权的范围信号。
+
+```text
+工具组 → 原准入 → 实际执行 → 结算后核验文件范围 → 本机索引 / 跨进程交换
+后台 Agent → 报告写入并回读 → 原登记提交终态 → 原父队列同步尝试入队 → waiter 恢复
+```
+
 工具 schema、顺序与描述是固定字节（tools 段字节进入缓存前缀）：`@zcode/contracts` 里的工具 JSON Schema 都由
 `toToolJsonSchema` 生成，规则见下面「工具 JSON Schema 生成」；core 里的会话控制工具与 ReadTopicResource 直接调用
 zod 的 `toJSONSchema`，ReplyToChannel 的输入 schema 是手写的。属性声明顺序不变；ToolSearch 输入 schema 走同一入口。
@@ -65,6 +75,7 @@ Agent 卡片的“执行失败”hover 仍只显示原文；只影响新产生�
 
 - `registerBuiltInTools` 在过滤之后才解析变体。只共享无会话引用的只读定义（包括嵌套 JSON、权限**声明**、预算与校验入口）及其只读查找索引，不共享执行上下文、授权结果、可变注册表、端口或模型可见工具列表。一个可变 registry 只能交给一个 Runtime；拒绝重复注入，不能靠覆盖同名项清理上一实例的额外能力。
 - 批量 Agent 首次装配（2026-12-27）：每个 Runtime 重新过名单、结构性禁用、端口与配置门 → 按通过的内置定义**身份和顺序**精确匹配至多 4 份弱引用索引 → 本实例首次实际写入时分离 canonical 和 alias 两表，再按原规则失效本实例投影。配置变体、增删或顺序改变不能误命中；注入目录、typed actor、MCP 和自定义项不进索引。淘汰或回收只影响复用，不改变现有路由。模型能力、权限、工作区身份和执行端口仍在本实例解析。
+- 仅 Runtime 自建的空目录在首次注册时调用 `initializeBuiltIns`；同工作区不同会话和子代理也分别执行准入，不复用宿主依赖。执行前枚举工具可见性时 `getMetadata` 按本实例别名直接读声明，不为每个名字构造完整校验视图。执行器固定装配时显式注入的 `memoryRoot`，不通过回调保留和重读整个 `deps`；未注入时仍按当前实例恢复后的配置计算。回归以同一宿主参数对象先后创建两个会话，核对工具执行时的工作区与记忆根。
 - Runtime 目录只向调用方暴露内置校验器的只读解析入口，不能改写另一实例的解析方法，也不递归冻结 Zod 内部缓存。默认 registry 对预装和后续注册的同一外部可变条目拒绝跨 Runtime 复用；同实例原对象重注册仍刷新投影。回归覆盖同配置子代理免逐项重登、名单/变体切换、索引淘汰、别名和自定义覆盖隔离及校验入口防改写。
 - CLI / App 同名会话工具按可信 kind 分开；Agent / Task 区分后台策略与工作流开关，EnterPlanMode 区分搜索分支，js 区分浏览器能力。Bash 复制两个超时数值并区分搜索分支；任意配置不能撑大进程缓存，变体缓存最多 32 项，按最近使用淘汰，只移除缓存引用，不影响在用定义。typed `submit_result` 隔离调用方 schema，不进跨实例变体缓存。
 - registry 只为上述只读定义按对象身份弱关联基础 provider 投影，按需生成描述和 `intent`，不按名字复用。外部工具、同名重注册、模型能力与授权判断不得命中其他定义的投影。工具顺序、schema 字节、执行、权限、协议和 UI 规则不变。
@@ -94,7 +105,7 @@ Agent 卡片的“执行失败”hover 仍只显示原文；只影响新产生�
   终态取 `metadata.json`（completed / failed / stopped → success / failed / cancelled），没有终态标 `lost`。
 - 占位快照不算本实例的任务：SendMessage 冷恢复失败后，runner 把按 `metadata.json` 重建的终态快照写回登记表。
   这个快照带 `restoredFromRunMetadata` 标记（core `RuntimeTaskSnapshot`），`hasRuntimeTask` 不把它算作有记录。
-  修复原因（2026-11-24，终审）：没有标记时它被当作「有记录」，恢复失败、停在工具调用上的 Agent 又显示成
+  修复原因（2026-11-24）：终审：没有标记时它被当作「有记录」，恢复失败、停在工具调用上的 Agent 又显示成
   running。
 - 登记表里有记录的 Agent 行为不变，仍按本实例内的事实取终态，`metadata.json` 不参与：收尾先认领终态、后写
   文件，文件可能落后于登记表。前台 Agent 不走这条规则，仍按进程启动时间判断。runtime 没有这个方法、或调用方
@@ -392,7 +403,7 @@ tools 段的变化（只影响新请求，升级后第一个请求的缓存失�
 - 其他工具的输入 schema 字节不变。输出 schema 不发给 provider，也随 zod 4 变化（anyOf、int 上界、带默认值的字段
   算必填，例如 AskUserQuestion 输出的 `multiSelect`），只影响本地的输出校验。
 
-修复原因：工具契约原来使用 zod 3，由 zod-to-json-schema 生成后再整理 key 顺序，模仿 zod 4 的输出；union 被改成
+修复原因（2026-12-27）：工具契约原来使用 zod 3，由 zod-to-json-schema 生成后再整理 key 顺序，模仿 zod 4 的输出；union 被改成
 `oneOf`，默认值字段的必填规则也不同，只能逐个工具手动改写 `required`。迁到 zod 4 后直接使用 zod 的生成结果，
 只保留上面 3 条整理。
 
@@ -595,7 +606,7 @@ Agent 工具再记一次，结算写 `part.metadata.background: true`（与启�
 `Read` / `Bash` 时回执不带 `output_file:` 行，只能按当前配置找 `metadata.json`，用户改过存储配置就找不到。子会话目录查询与崩溃对账要 `part.metadata` 上 `agentId`、`childSessionId`、`outputFile` 三项都在才按新 part 读
 （判据是 core 的 `hasStructuredSubagentFacts`，两处共用），否则是旧 part，保留原来的逻辑（回执前缀、`agentId:` 与 `output_file:` 正则，
 没有 `output_file:` 时按当前存储配置推算的目录：V4 sessions 查询与 TUI 观察用 `resolveOutputRootDir`，对账用 runtime 配置的 `outputRootDir`；对账的 child session 没有记录时按 `sess_subagent_<agentId>`），读文件用 core 的 `readLegacySubagentRunMetadata`（原来的读取逻辑改名后
-原样保留；同名的 `readSubagentRunMetadata` 现在只按记录的 `outputFile` 读，只给新 part 用）；续接时 task 快照没有 `outputFile` 也照旧按配置推算目录。修复原因（2026-11-11，!3624 评审 CR-01）：只读结构化字段时升级前的 Agent 行
+原样保留；同名的 `readSubagentRunMetadata` 现在只按记录的 `outputFile` 读，只给新 part 用）；续接时 task 快照没有 `outputFile` 也照旧按配置推算目录。修复原因（2026-11-11）：!3624 评审 CR-01：只读结构化字段时升级前的 Agent 行
 冷加载后没有子会话入口、子会话目录不列出它们；崩溃对账跳过旧 part，升级前崩溃遗留的后台 Agent 收不到「被中断」提醒，界面却已按旧逻辑显示它结束（staging 原有的 15 个对账用例在只认结构化字段时 7 个失败）。App 侧 Agent 卡片的输出文件、legacy 任务流的后台启动判断仍读回执文本，没有改。回归覆盖：同步与后台的 part 都带 `outputFile`，后台启动与前台转后台的 part 还带
 `background`，同步的不带；staging 上原有的冷加载、目录查询与崩溃对账旧夹具用例原样保留并通过，结构化字段的用例另外新增。
 
@@ -683,7 +694,7 @@ Agent 工具 → runner → `resolveSubagentPermissionMode`：内置 Explore 不
 会话内授权随之生效），不再新建默认配置的实例。Explore 的 Bash 由 shell AST 判定只读：只读命令放行，
 非只读命令在父会话 build/edit 下请求审批并代理回父会话，在 Plan 下拒绝，在 yolo 下放行，在 guarded 下
 命中危险命令规则时单次确认、其余放行；WebFetch
-同样按父会话模式判定。修复原因：Explore 只靠 prompt 约束只读，提示注入后模型可经 `Agent(Explore)`
+同样按父会话模式判定。修复原因（2026-10-31）：Explore 只靠 prompt 约束只读，提示注入后模型可经 `Agent(Explore)`
 在 build 或 Plan 父会话下免审批执行任意 Bash。工具名单、schema、描述与 App 协议不变。回归覆盖父会话
 build、build + Plan、yolo 下 Explore 的 Bash/WebFetch 判定与是否执行，以及父会话审批卡片的 E2E。
 
@@ -803,9 +814,9 @@ runner 注册判断函数。这个原因到达时 executor（前台等待中还�
 - 读 registry 与发起写入、`stopTask` 改 registry、catch 读与移除 registry 各在一段同步代码里，event store 在
   发起写入时分配序号，所以不需要计时，也不会出现 Spawned 排在终态之后。
 
-修复原因：2026-10-29，child 的持久化照样做完并写出 Spawned，却没有终态，投影留下一个一直运行的子代理。
-2026-10-30，`stopTask` 先收口时 catch 又补写 failed，同一个子代理有两条终态。2026-11-12，`stopTask` 要等
-`SubagentStopped(stopped)` 写完才取消前台 child，这期间 child 就绪仍写出排在终态之后的 Spawned；catch 读到
+修复原因（2026-10-29）：child 的持久化照样做完并写出 Spawned，却没有终态，投影留下一个一直运行的子代理。
+修复原因（2026-10-30）：`stopTask` 先收口时 catch 又补写 failed，同一个子代理有两条终态。
+修复原因（2026-11-12）：`stopTask` 要等 `SubagentStopped(stopped)` 写完才取消前台 child，这期间 child 就绪仍写出排在终态之后的 Spawned；catch 读到
 killed 后仍移除记录，owner close 时 `stopTask` 写完产物读不到记录就不写终态；`onSessionReady` 拒绝用的普通
 Error 原样成为 Agent 结果，单项停止的子代理显示成失败。Agent 工具 schema、tools 段字节和 V4 投影规则都不变；
 就绪之后的停止与转后台路径不经过这里。规则与已知限制见 [07-subagent.md](07-subagent.md) 执行流程第 11 步。
@@ -1997,7 +2008,7 @@ Browser use 虽由 `js` REPL 驱动，但其 capability manifest、模型文档�
 - Anthropic-compatible 不等于 Anthropic-native；WebSearch 只能对已确认支持服务端搜索的 Anthropic baseURL host 单独 allowlist。
 - provider 不支持的 schema 关键字、字段名、blocked/allowed 规则是否在 adapter 层归一化或报错。
 - Anthropic-compatible JSON 响应可能返回缺少 `signature` / `redactedData`
-  的 `thinking` block。修复原因：AI SDK 会按 Anthropic 原生 schema
+  的 `thinking` block。修复原因（2026-12-27）：AI SDK 会按 Anthropic 原生 schema
   校验 thinking 完整性，缺签名会让 WebFetch 这类内部非流式
   `generateText` 调用整体失败；adapter 必须删除这类不可校验的
   thinking block，保留 text、usage 和 stop reason，不要伪造空签名。
@@ -2166,7 +2177,7 @@ Tool Agent Trace 统一在单调用 Executor 外层建立，handler 不单独埋
 - 当前已登记的非文件 display variant 必须保持以下契约：
   - `local_agent_message` 只包含 `status`、可选 `error` / `message`，两个文本字段分别限制为 4 KiB UTF-8。
   - `task_stop` 只包含 `taskId`、`taskType`、`message`、可选 `command` / `truncated`，`command` 和 `message` 分别限制为 16 KiB UTF-8。
-- **TODO(TUI display parity)**：TUI 的 live `ToolCallResult` 和 persisted transcript adapter 当前仍只 materialize `file_diff`。后续恢复 TUI 维护时，必须让两条路径复用同一个 exhaustive display adapter，为 `local_agent_message` / `task_stop` 生成 bounded semantic output；识别到结构化 display 后不得重复渲染 legacy raw output，并分别补充 live event 与 restored transcript 测试。
+- **TUI display parity boundary**：TUI 的 live `ToolCallResult` 和 persisted transcript adapter 当前仍只 materialize `file_diff`。恢复 TUI 维护时，两条路径必须复用同一个 exhaustive display adapter，为 `local_agent_message` / `task_stop` 生成 bounded semantic output；识别到结构化 display 后不得重复渲染 legacy raw output，并分别覆盖 live event 与 restored transcript。
 - 文件 mutation tool 生成 checkpoint 时，事件必须同时保留用户消息锚点和 tool/assistant 消息锚点；compact、resume、rewind、fork 后续只能通过这些稳定锚点重建 active chain 与 workspace snapshot 关系，不能反向解析 tool 文本或临时 runtime 状态。
 - event reducer 和 usage summary 是否消费新增字段，且不重复计数。
 - 持久事件携带的用户可见一次性提示来源必须投影为稳定事实，但只能由客户端在实时
@@ -2961,7 +2972,7 @@ persona 可以点名子代理跑在哪个模型上：`agent(name, { model: "GLM-
   -> 编译：站点 id 是留白**名字**的键 `hole#<8 位十六进制>`（FNV-1a，analysis/hole-id.ts；与嵌套深度
      无关，两名撞哈希报 9012）；留白体内铸造的站点加**一层**前缀 `<该留白 id>/…`（外层计数器看不见体内，
      体内再留的留白用自己的名字键、嵌套关系记在站点表 `fill` 上），所以补全**不改动任何既有 site id**，
-     id 也不随接龙深度增长（修复原因：曾逐层拼接 `hole#1/hole#1/…`，八九步就过协议 64 字符上界）；9012（analysis/hole-sites.ts）：显式类型实参、字面量唯一名字
+     id 也不随接龙深度增长；修复原因（2026-12-27）：曾逐层拼接 `hole#1/hole#1/…`，八九步就过协议 64 字符上界；9012（analysis/hole-sites.ts）：显式类型实参、字面量唯一名字
      （与 phase 标记同一命名空间，≤128）、必须 await、不在数组方法回调里、体是内联函数字面量且不引用
      留白之后声明的绑定；留白本身即一个阶段（id = site id，名字 = 留白名）
   -> lowering：`__host.hole("hole#21b40fca", name, prompt, __src => eval(__src)[, async () => {…}])`；

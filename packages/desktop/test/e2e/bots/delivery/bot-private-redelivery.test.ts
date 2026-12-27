@@ -87,28 +87,31 @@ function setupProvider(provider: BotProvider) {
     };
   };
   let taskStatus = "running";
-  h.zcodeTaskService.getTaskSnapshot = async () => ({ meta: { status: taskStatus } });
+  h.zcodeTaskService.getTaskSnapshot = async () => ({
+    meta: { taskId: TASK_ID, title: "E2E Bot Task", status: taskStatus },
+    messages: [],
+  });
   const replies: unknown[] = [];
   const send = async (
     providerMessageId: string,
     text: string,
     attachments?: InboundAttachments,
   ) => {
-    replies.push(
-      await h.service.handleInboundMessage({
+    const reply = await h.service.handleInboundMessage({
+      botId: bot.id,
+      actor: {
         botId: bot.id,
-        actor: {
-          botId: bot.id,
-          provider,
-          providerUserId: bot.providerUserId!,
-          chatType: "private",
-          providerContextToken: "e2e-context",
-          providerMessageId,
-        },
-        text,
-        ...(attachments ? { attachments } : {}),
-      }),
-    );
+        provider,
+        providerUserId: bot.providerUserId!,
+        chatType: "private",
+        providerContextToken: "e2e-context",
+        providerMessageId,
+      },
+      text,
+      ...(attachments ? { attachments } : {}),
+    });
+    replies.push(reply);
+    return reply;
   };
   const waitForPrompts = (count: number) =>
     browser.waitUntil(async () => h.sendPromptCalls.length >= count, {
@@ -116,17 +119,29 @@ function setupProvider(provider: BotProvider) {
       timeoutMsg: `${provider} 私聊输入没有提交第 ${count} 次，回复：${JSON.stringify(replies)}`,
     });
   const traceIdAt = (index: number) => (h.sendPromptCalls[index] as Prompt).traceId;
-  // Bot 自己发起的一轮未结束时，私聊新消息会被“任务运行中”拒绝；线上重投发生在该轮结束之后。
-  const completeTurn = async (traceId: string) => {
-    const emit = h.subscriptions[0]!.listener;
-    const base = { taskId: TASK_ID, traceId, inputId: traceId };
-    await emit({
-      ...base,
+  const startTurn = async (traceId: string, inputId = traceId) => {
+    await h.subscriptions[0]!.listener({
+      taskId: TASK_ID,
+      traceId,
+      inputId,
       type: "task_run_started",
       startedAt: Date.now(),
       inputOrigin: "desktop",
     } as ZCodeStreamEvent);
-    await emit({ ...base, type: "task_complete", stopReason: "end_turn" } as ZCodeStreamEvent);
+  };
+  const finishTurn = async (traceId: string, inputId = traceId) => {
+    await h.subscriptions[0]!.listener({
+      taskId: TASK_ID,
+      traceId,
+      inputId,
+      type: "task_complete",
+      stopReason: "end_turn",
+    } as ZCodeStreamEvent);
+  };
+  // Bot 自己发起的一轮未结束时，私聊新消息会被“任务运行中”拒绝；线上重投发生在该轮结束之后。
+  const completeTurn = async (traceId: string) => {
+    await startTurn(traceId);
+    await finishTurn(traceId);
   };
   return {
     h,
@@ -135,6 +150,8 @@ function setupProvider(provider: BotProvider) {
     send,
     waitForPrompts,
     traceIdAt,
+    startTurn,
+    finishTurn,
     completeTurn,
     setTaskStatus: (status: string) => {
       taskStatus = status;
@@ -238,6 +255,232 @@ describe("BOT-E2E-RD-01 private redelivery keeps one command id", () => {
           `${provider} 终态后仍在续发 Typing`,
         );
       }
+    });
+  }
+
+  it("feishu: /stop never discovers a target on demand or revives a late observation", async () => {
+    const fixture = await readBotSyntheticFixture("private-redelivery.json");
+    const s = setupProvider("feishu");
+    harness = s.h;
+    const stops: unknown[] = [];
+    const reads: string[] = [];
+    const late = Promise.withResolvers<{ sourceCommandId: string; executionId: string }>();
+    const observations = [
+      { executionId: "missing-source" },
+      { executionId: "wrong-source", sourceCommandId: "trace-b" },
+      late.promise,
+    ];
+    s.h.zcodeTaskService.readBotTopicExecution = async ({ taskId }: { taskId: string }) => {
+      reads.push(taskId);
+      return observations.shift();
+    };
+    s.h.zcodeTaskService.stopGeneration = async (params: unknown) => {
+      stops.push(params);
+    };
+    await s.send("e2e-message-a", `${fixture.promptMarker} A`);
+    await s.waitForPrompts(1);
+    const refuse = async (id: string, expectedReads: number) => {
+      const reply = await s.send(id, "/stop");
+      assert.equal(reply.length, 1);
+      assert.equal(reply[0]!.text, "未执行停止：无法确认原来的执行轮次，请查看任务状态。");
+      assert.deepEqual(reads, Array(expectedReads).fill(TASK_ID));
+      assert.deepEqual(stops, []);
+    };
+    await refuse("stop-before-start", 0);
+    await s.startTurn(s.traceIdAt(0), "input-a");
+    await refuse("stop-no-source", 1);
+    await s.finishTurn(s.traceIdAt(0), "input-a");
+    // traceId 恰好匹配也不算命中：只有 sourceCommandId 与 inputId 对应才可信。
+    await s.startTurn("trace-b", "input-b");
+    await refuse("stop-wrong-source", 2);
+    await s.finishTurn("trace-b", "input-b");
+    await s.startTurn("trace-c", "input-c");
+    await refuse("stop-observation-pending", 3);
+    await s.finishTurn("trace-c", "input-c");
+    late.resolve({ sourceCommandId: "input-c", executionId: "expired-execution" });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await refuse("stop-after-terminal", 3);
+  });
+
+  it("feishu: a stop receipt alone cannot clear the running turn or its Typing", async () => {
+    const fixture = await readBotSyntheticFixture("private-redelivery.json");
+    const s = setupProvider("feishu");
+    harness = s.h;
+    const stops: unknown[] = [];
+    s.h.zcodeTaskService.stopGeneration = async (params: unknown) => {
+      stops.push(params);
+    };
+    await s.send("e2e-stop-active", `${fixture.promptMarker} A`);
+    await s.waitForPrompts(1);
+    const inputId = s.traceIdAt(0);
+    s.h.zcodeTaskService.readBotTopicExecution = async () => ({
+      sourceCommandId: inputId,
+      executionId: "active-execution",
+    });
+    await s.startTurn(inputId);
+    const reactions = () =>
+      s.requests
+        .filter((request) => request.url.includes("/e2e-stop-active/reactions"))
+        .map((request) => request.method);
+    assert.deepEqual(reactions(), ["POST"]);
+    s.broadcastEvents.length = 0;
+    await s.send("e2e-stop-ack", "/stop");
+    assert.deepEqual(stops, [{ taskId: TASK_ID, expectedForegroundExecutionId: "active-execution" }]);
+    const blocked = await s.send("e2e-stop-busy", `${fixture.promptMarker} B`);
+    assert.deepEqual(blocked.map((reply) => reply.text), [
+      "当前任务正在运行，稍后再试，或使用 **/停止** 停止当前任务。",
+    ]);
+    assert.equal(s.h.sendPromptCalls.length, 1);
+    assert.deepEqual(reactions(), ["POST"]);
+    assert.deepEqual(s.broadcastEvents, ["updated"]);
+    await s.finishTurn(inputId);
+    assert.deepEqual(reactions(), ["POST", "DELETE"]);
+    assert.deepEqual(s.broadcastEvents, ["updated", "completed"]);
+  });
+
+  it("feishu: a queued /stop cannot retarget E2 after E1 ends", async () => {
+    const fixture = await readBotSyntheticFixture("private-redelivery.json");
+    const s = setupProvider("feishu");
+    harness = s.h;
+    const stops: unknown[] = [];
+    const release = Promise.withResolvers<void>();
+    let reads = 0;
+    let foreground = { sourceCommandId: "input-a", executionId: "execution-1" };
+    s.h.zcodeTaskService.readBotTopicExecution = async () => {
+      reads++;
+      return foreground;
+    };
+    s.h.zcodeTaskService.stopGeneration = async (params: unknown) => {
+      stops.push(params);
+      await release.promise;
+    };
+    await s.send("e2e-message-a", `${fixture.promptMarker} A`);
+    await s.waitForPrompts(1);
+    await s.startTurn(s.traceIdAt(0), "input-a");
+    const firstTarget = { taskId: TASK_ID, expectedForegroundExecutionId: "execution-1" };
+    const first = s.send("stop-first", "/stop");
+    // 首次停止占住同一私聊的入站队列，第二次命令到达时仍是 E1。用回执屏障而非延时换轮。
+    const queued = s.send("stop-queued", "/stop");
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(stops, [firstTarget]);
+      await s.finishTurn(s.traceIdAt(0), "input-a");
+      foreground = { sourceCommandId: "input-b", executionId: "execution-2" };
+      await s.startTurn("trace-b", "input-b");
+      assert.equal(reads, 2);
+      s.broadcastEvents.length = 0;
+    } finally {
+      release.resolve();
+    }
+    const [status, stale] = await Promise.all([first, queued]);
+    assert.equal(status.length, 1);
+    assert.match(status[0]!.text, /运行中/u);
+    assert.deepEqual(stale.map((reply) => reply.text), [
+      "未执行停止：无法确认原来的执行轮次，请查看任务状态。",
+    ]);
+    assert.deepEqual(stops, [firstTarget]);
+    assert.deepEqual(s.broadcastEvents, ["updated"]);
+    // 新下达的命令仍能命中 E2；旧回执没有伪造终态或清除新目标。
+    await s.send("stop-second", "/stop");
+    assert.deepEqual(stops, [
+      firstTarget,
+      { taskId: TASK_ID, expectedForegroundExecutionId: "execution-2" },
+    ]);
+    assert.equal(reads, 2);
+    assert.deepEqual(s.broadcastEvents, ["updated", "updated"]);
+  });
+
+  for (const outcome of ["idle snapshot", "send failure"] as const) {
+    it(`feishu: A's late ${outcome} cannot settle B`, async () => {
+      const fixture = await readBotSyntheticFixture("private-redelivery.json");
+      const s = setupProvider("feishu");
+      harness = s.h;
+      const task = s.h.zcodeTaskService;
+      const text = `${fixture.promptMarker} A`;
+      await s.send("e2e-late-a", text);
+      await s.waitForPrompts(1);
+      await s.completeTurn(s.traceIdAt(0));
+
+      // 只挂起 A 的回执。B 的忙碌检查要独立读到空闲，不能靠伪造 A 的第二次终态放行。
+      const release = Promise.withResolvers<void>();
+      const { sendPrompt, getTaskSnapshot } = task;
+      let waiting = false;
+      if (outcome === "idle snapshot") {
+        task.getTaskSnapshot = async () => {
+          waiting = true;
+          await release.promise;
+          return { meta: { status: "completed" } };
+        };
+      } else {
+        task.sendPrompt = async (params: Prompt) => {
+          s.h.sendPromptCalls.push(params);
+          waiting = true;
+          await release.promise;
+          throw new Error("E2E_LATE_A_FAILURE");
+        };
+      }
+      try {
+        await s.send("e2e-late-a", text);
+        await s.waitForPrompts(2);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        assert.equal(waiting, true);
+        assert.equal(s.traceIdAt(1), s.traceIdAt(0));
+        task.sendPrompt = sendPrompt;
+        task.getTaskSnapshot = getTaskSnapshot;
+        s.setTaskStatus("completed");
+        await s.send("e2e-late-b", `${fixture.promptMarker} B`);
+        await s.waitForPrompts(3);
+        assert.notEqual(s.traceIdAt(2), s.traceIdAt(0));
+        s.setTaskStatus("running");
+        await s.startTurn(s.traceIdAt(2));
+        assert.ok(s.requests.some((r) => r.method === "POST" && r.url.includes("/e2e-late-b/reactions")));
+        s.broadcastEvents.length = 0;
+        s.requests.length = 0;
+      } finally {
+        release.resolve();
+      }
+      // 屏障释放后排空内存替身的微任务，旧回执不得触发任何终态、错误投递或 Typing 删除。
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.deepEqual(s.broadcastEvents, []);
+      assert.deepEqual(s.requests.filter((r) => r.method === "POST" || r.method === "DELETE"), []);
+      const blocked = await s.send("e2e-late-c", `${fixture.promptMarker} C`);
+      assert.deepEqual(blocked.map((reply) => reply.text), [
+        "当前任务正在运行，稍后再试，或使用 **/停止** 停止当前任务。",
+      ]);
+      assert.equal(s.h.sendPromptCalls.length, 3);
+      await s.finishTurn(s.traceIdAt(2));
+      assert.deepEqual(s.broadcastEvents, ["completed"]);
+      assert.equal(
+        s.requests.filter((r) => r.method === "DELETE" && r.url.includes("/e2e-late-b/reactions/")).length,
+        1,
+      );
+    });
+  }
+
+  for (const outcome of ["missing", "failed"] as const) {
+    it(`feishu: a ${outcome} duplicate snapshot is not proof of idle`, async () => {
+      const fixture = await readBotSyntheticFixture("private-redelivery.json");
+      const s = setupProvider("feishu");
+      harness = s.h;
+      const text = `${fixture.promptMarker} A`;
+      await s.send("e2e-unknown-a", text);
+      await s.waitForPrompts(1);
+      await s.completeTurn(s.traceIdAt(0));
+      let reads = 0;
+      s.h.zcodeTaskService.getTaskSnapshot = async () => {
+        reads++;
+        if (outcome === "failed") throw new Error("E2E_SNAPSHOT_UNAVAILABLE");
+        return null;
+      };
+      const before = s.broadcastEvents.length;
+      const deletes = feishuReactionDeletes(s.requests);
+      await s.send("e2e-unknown-a", text);
+      await s.waitForPrompts(2);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(s.traceIdAt(1), s.traceIdAt(0));
+      assert.equal(reads, 1);
+      assert.deepEqual(s.broadcastEvents.slice(before), ["resumed", "prompt_sent"]);
+      assert.equal(feishuReactionDeletes(s.requests), deletes);
     });
   }
 

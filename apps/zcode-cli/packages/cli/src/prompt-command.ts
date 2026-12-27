@@ -28,7 +28,12 @@ import {
   registerCliShutdownHandlers,
   runCliCleanupWithTimeout,
 } from "./shutdown.js";
-import { runSkillsCommand } from "./skills-command.js";
+import {
+  listWorkspaceCommands,
+  loadWorkspaceCommand,
+  runSkillsCommand,
+  workspaceTrustCommandArgument,
+} from "./commands/index.js";
 import {
   DEFAULT_CLI_WORKFLOW_MODE,
   isWorkflowModeEnabled,
@@ -43,7 +48,6 @@ import type {
   ModeCapableApp,
   RunDependencies,
 } from "./cli-types.js";
-import { workspaceTrustCommandArgument } from "./hooks-trust-command.js";
 
 /**
  * Does this run print a JSON summary at the end?
@@ -96,19 +100,26 @@ export const runPrompt = async (
   }
 
   const slashCommand = parseSlashCommand(prompt);
-  // 恢复是启动路由，不是给模型的指令。裸 fork 也不能先新建空会话，再把它冒充父任务。
-  if (slashCommand?.type === "known" && slashCommand.name === "resume") {
+  // Core 在识别 /fork 和旧 /rewind fork 前会 trim，CLI 不能因为缩进漏掉父会话检查。
+  // 只收紧会话控制命令，其他带缩进的斜杠文本仍按原规则处理。
+  const control = slashCommand ?? parseSlashCommand(prompt.trimStart());
+  if (control?.type === "known" && control.name === "resume") {
     ctx.stderr.write("Use --resume <sessionId> or --continue with --prompt instead of a session switch.\n");
     return 1;
   }
-  if (slashCommand?.type === "known" && slashCommand.name === "fork" &&
-      !resumeRequest.resumeSessionId && !resumeRequest.continueSession) {
+  const fork = control?.type === "known" && (control.name === "fork" ||
+    (control.name === "rewind" && /^fork(?:\s|$)/iu.test(control.args)));
+  if (fork && !resumeRequest.resumeSessionId && !resumeRequest.continueSession) {
     ctx.stderr.write("/fork requires an existing parent: specify --resume <sessionId> or --continue.\n");
+    return 1;
+  }
+  if (fork && attachmentPaths.length) {
+    ctx.stderr.write("/fork does not accept --attach.\n");
     return 1;
   }
   if (slashCommand?.type === "known" && slashCommand.name === "help") {
     ctx.stdout.write(
-      `${formatSlashCommandHelp(slashCommand.args, await listCustomCommandsForPrompt(deps), {
+      `${formatSlashCommandHelp(slashCommand.args, await listWorkspaceCommands(deps), {
         workflowMode,
       })}\n`,
     );
@@ -148,8 +159,10 @@ export const runPrompt = async (
     return await runLogoutCommand(ctx, options, deps);
   }
 
-  const runtimePrompt =
-    slashCommand?.type === "known" && slashCommand.name === "skill"
+  // Core 只解析小写命令和空格分隔符；不能让已识别的分叉经大小写或换行变成模型输入。
+  const runtimePrompt = fork
+    ? prompt.trim().replace(/^\/(?:rewind\s+)?fork(?:\s+|$)/iu, "/fork ").trimEnd()
+    : slashCommand?.type === "known" && slashCommand.name === "skill"
       ? buildManualSkillPrompt(slashCommand.skillName, slashCommand.task)
       : prompt;
 
@@ -546,7 +559,7 @@ async function isResolvableCustomCommand(deps: RunDependencies, name: string): P
   // 探测只用「保留名检查 + load」这一对（load 只读文件），完整展开留给 facade 做一次。
   if (await isReservedSlashCommandName(deps, name)) return false;
   try {
-    await loadCustomCommandForPrompt(deps, name);
+    await loadWorkspaceCommand(deps, name);
     return true;
   } catch (error) {
     // 只有"不存在"算不可解析（与 buildCustomCommandPrompt 同一判据）。读盘失败、
@@ -579,8 +592,8 @@ async function runPromptCommandCenterCommand(
   const commandCenter = createCommandCenter({
     getApp: async () => app as unknown as CommandCenterApp,
     getMode: () => app.getMode?.() ?? mode ?? "yolo",
-    listCustomCommands: () => listCustomCommandsForPrompt(deps),
-    loadCustomCommand: (name) => loadCustomCommandForPrompt(deps, name),
+    listCustomCommands: () => listWorkspaceCommands(deps),
+    loadCustomCommand: (name) => loadWorkspaceCommand(deps, name),
     recordInputHistory: async (input, kind) => {
       await app.recordInputHistory?.(input, kind);
     },
@@ -640,31 +653,6 @@ async function runPromptCommandCenterCommand(
 
   ctx.stdout.write(`${result.response}\n`);
   return 0;
-}
-
-async function listCustomCommandsForPrompt(deps: RunDependencies) {
-  const env = deps.env ?? process.env;
-  const workingDirectory = (deps.cwd ?? process.cwd)();
-  if (deps.listCustomCommands) {
-    return await deps.listCustomCommands({ env, logger: deps.logger, workingDirectory });
-  }
-  const bootstrap = await loadBootstrapModule();
-  return await bootstrap.listZCodeCustomCommands({ env, logger: deps.logger, workingDirectory });
-}
-
-async function loadCustomCommandForPrompt(deps: RunDependencies, name: string) {
-  const env = deps.env ?? process.env;
-  const workingDirectory = (deps.cwd ?? process.cwd)();
-  if (deps.loadCustomCommand) {
-    return await deps.loadCustomCommand({ env, logger: deps.logger, name, workingDirectory });
-  }
-  const bootstrap = await loadBootstrapModule();
-  return await bootstrap.loadZCodeCustomCommand({
-    env,
-    logger: deps.logger,
-    name,
-    workingDirectory,
-  });
 }
 
 const HEADLESS_WORKSPACE_HOOK_BLOCK_REASONS = [

@@ -10,7 +10,7 @@ import {
   type ISocket,
 } from "@zcode/rpc";
 import type { IServiceAccessor } from "@zcode/services";
-import type { HostCapabilities } from "@zcode/shared/zcode-protocol-v4";
+import type { HelloMessage, HostCapabilities } from "@zcode/shared/zcode-protocol-v4";
 import {
   RemoteServiceAccess,
   ServiceConnectionError,
@@ -131,17 +131,24 @@ function guardChannels(
   assertCurrent: (beforeSend: boolean) => void,
   isCurrent: () => boolean,
   subscriptions: Set<() => void>,
+  originalError: (error: unknown) => unknown,
 ): IChannelClient {
   return {
     getChannel<T extends IChannel>(name: string): T {
       const channel = client.getChannel(name);
       const guarded: IChannel = {
         async call<R>(command: string, args?: unknown, token?: Parameters<IChannel["call"]>[2]) {
-          assertCurrent(true);
-          const result = await channel.call<R>(command, args, token);
-          // 成功响应可能已从 pending 表移除，换代时仅 dispose 无法再拦截它。
-          assertCurrent(false);
-          return result;
+          try {
+            assertCurrent(true);
+            const result = await channel.call<R>(command, args, token);
+            // 成功响应可能已从 pending 表移除，换代时仅 dispose 无法再拦截它。
+            assertCurrent(false);
+            return result;
+          } catch (error) {
+            // 只有会话命令需要把 RPC 的实际投递结果带到逐条绑定 operation 的入口。
+            if (command === "sendConversationCommandV4") throw error;
+            throw originalError(error);
+          }
         },
         listen<R>(event: string, args?: unknown): Event<R> {
           const subscribe = channel.listen<R>(event, args);
@@ -170,6 +177,53 @@ function guardChannels(
   };
 }
 
+/** 每代只认首次握手确认的主体和投递档。RPC ready 不会自动发布能力。 */
+function createConnectionHandshake(
+  generation: number,
+  requiredCapabilities: SurfaceAccessOptions["requiredCapabilities"],
+) {
+  const required = [...(requiredCapabilities ?? [])];
+  let capabilities: ServiceConnectionCapabilities | undefined;
+  let principal: string | undefined;
+
+  function requireCapabilities(available: HostCapabilities | undefined): void {
+    for (const capability of required) {
+      if (available?.[capability] !== true) {
+        throw new ServiceConnectionError("capability_unavailable", generation, "not-started", { capability });
+      }
+    }
+  }
+
+  return {
+    get current() {
+      return capabilities;
+    },
+    assertRequired() {
+      requireCapabilities(capabilities);
+    },
+    acceptHello(hello: HelloMessage) {
+      const { connectionId, clientMode, deliveryProfile } = hello;
+      if (
+        capabilities &&
+        (capabilities.connectionId !== connectionId ||
+          capabilities.clientMode !== clientMode ||
+          capabilities.deliveryProfile !== deliveryProfile ||
+          principal !== hello.auth.userId)
+      ) {
+        throw new ServiceConnectionError("invalid_hello", generation, "not-started");
+      }
+      requireCapabilities(hello.capabilities);
+      // 同代不能在已绑定的连接上切换账号；不要把认证主体复制给能力消费者。
+      principal = hello.auth.userId;
+      capabilities = Object.freeze({ ...hello.capabilities, connectionId, clientMode, deliveryProfile });
+    },
+    clear() {
+      capabilities = undefined;
+      principal = undefined;
+    },
+  };
+}
+
 /** 三种 transport 共用同一 ChannelClient 生命周期；借用协议时不隐式销毁调用方的传输。 */
 export function bindProtocol(
   protocol: IMessagePassingProtocol,
@@ -179,12 +233,17 @@ export function bindProtocol(
   checkTransport?: () => void,
 ): ServiceConnection {
   const { generation, signal } = attempt;
-  const required = [...(options.requiredCapabilities ?? [])];
+  // Web 离线时会保留旧投影及其 services。ChannelClient 仍持有适配器，关闭时必须断开传输引用。
+  let transport: IMessagePassingProtocol | undefined = protocol;
+  const handshake = createConnectionHandshake(generation, options.requiredCapabilities);
   const changes = new Emitter<ServiceConnectionStateChange>();
-  let capabilities: ServiceConnectionCapabilities | undefined;
-  let principal: string | undefined;
-  let closeReason: Error | undefined;
-  let notStartedReason: Error | undefined;
+  let closeReason: ServiceConnectionError | undefined;
+  let notStartedReason: ServiceConnectionError | undefined;
+  let ownerReason: Error | undefined;
+  function originalError(error: unknown): unknown {
+    // 只还原本地 dispose 的两个对象；远端业务错误即使同码、同文案也不能覆盖。
+    return ownerReason && (error === closeReason || error === notStartedReason) ? ownerReason : error;
+  }
   const isCurrent = () => {
     if (!closeReason && !signal?.aborted) checkTransport?.();
     return !closeReason && !signal?.aborted;
@@ -194,9 +253,9 @@ export function bindProtocol(
   let bound = false;
   const client = new ChannelClient({
     onMessage(listener) {
-      if (signal?.aborted) return Event.None(listener);
+      if (!transport || signal?.aborted) return Event.None(listener);
       try {
-        const subscription = protocol.onMessage((message) => {
+        const subscription = transport.onMessage((message) => {
           if (!isCurrent()) return;
           try {
             listener(message);
@@ -225,9 +284,9 @@ export function bindProtocol(
       }
     },
     send(buffer) {
-      if (!releasingEvents && !isCurrent()) return;
+      if (!transport || (!releasingEvents && !isCurrent())) return;
       try {
-        protocol.send(buffer);
+        transport.send(buffer);
       } catch (error) {
         // 传输同步拒绝（例如 socket 已 CLOSING）也必须结算该代所有在途 RPC。
         dispose(new ServiceConnectionError("connection_closed", generation, "unknown", { cause: error }));
@@ -244,50 +303,30 @@ export function bindProtocol(
     throw beforeSend ? notStartedReason : closeReason;
   }
 
-  function requireCapabilities(available: HostCapabilities | undefined, extra?: keyof HostCapabilities): void {
-    for (const capability of extra ? [...required, extra] : required) {
-      if (available?.[capability] !== true) {
-        throw new ServiceConnectionError("capability_unavailable", generation, "not-started", { capability });
-      }
-    }
-  }
-
-  const channels = guardChannels(client, assertCurrent, isCurrent, subscriptions);
+  const channels = guardChannels(client, assertCurrent, isCurrent, subscriptions, originalError);
   const services = new RemoteServiceAccess(channels, options, {
     generation,
-    assertCurrent,
+    assertCurrent(beforeSend) {
+      if (ownerReason) throw ownerReason;
+      assertCurrent(beforeSend);
+    },
     onClosed(cleanup) {
       changes.event(({ state }) => {
         if (state === "closed") cleanup();
       });
     },
-    assertCanSend(capability) {
-      assertCurrent(true);
-      requireCapabilities(capabilities, capability);
+    assertCommandCurrent(beforeSend) {
+      assertCurrent(beforeSend);
+      if (beforeSend) handshake.assertRequired();
     },
     dispose,
-    acceptHello(hello) {
-      const { connectionId, clientMode, deliveryProfile } = hello;
-      if (
-        capabilities &&
-        (capabilities.connectionId !== connectionId ||
-          capabilities.clientMode !== clientMode ||
-          capabilities.deliveryProfile !== deliveryProfile ||
-          principal !== hello.auth.userId)
-      ) {
-        throw new ServiceConnectionError("invalid_hello", generation, "not-started");
-      }
-      requireCapabilities(hello.capabilities);
-      // 同代不能在已绑定的连接上切换账号；不要把认证主体复制给能力消费者。
-      principal = hello.auth.userId;
-      capabilities = Object.freeze({ ...hello.capabilities, connectionId, clientMode, deliveryProfile });
-    },
+    acceptHello: handshake.acceptHello,
   });
 
   function transition(next: ServiceConnectionState): void {
     const previous = state;
     state = next;
-    changes.fire({ generation, previous, state, reason: closeReason });
+    changes.fire({ generation, previous, state, reason: ownerReason ?? closeReason });
   }
 
   const onDidChangeState: Event<ServiceConnectionStateChange> = (listener) => {
@@ -308,20 +347,19 @@ export function bindProtocol(
     reason: Error = new ServiceConnectionError("connection_closed", generation, "unknown"),
   ): void {
     if (closeReason) return;
-    // 同一个终止原因有两种投递结果，不能把旧代理的新调用也算作已发送。保留 Desktop 业务错误。
-    function rejection(outcome: ServiceConnectionError["outcome"]): Error {
-      if (!(reason instanceof ServiceConnectionError)) return reason;
-      return new ServiceConnectionError(reason.code, generation, outcome, {
-        capability: reason.capability, cause: reason,
+    // Desktop 换绑传入的是业务 Error。若把同一个对象给 RPC 的两类等待者，
+    // 命令层将无法区分已投递和 Initialize 前被撤回，不能靠断线时的 ready 状态反推。
+    const failure = reason instanceof ServiceConnectionError ? reason : undefined;
+    if (!failure) ownerReason = reason;
+    const rejection = (outcome: ServiceConnectionError["outcome"]) =>
+      new ServiceConnectionError(failure?.code ?? "connection_closed", generation, outcome, {
+        capability: failure?.capability, cause: reason,
       });
-    }
     closeReason = rejection("unknown");
     notStartedReason = rejection("not-started");
-    capabilities = undefined;
-    principal = undefined;
+    handshake.clear();
     signal?.removeEventListener("abort", abort);
     attempt.retire?.();
-    transition("closing");
     // 带原因的 ChannelClient.dispose 只清本地表，借用的协议对端仍会继续推送。先封写、
     // 停收，再逐个退订：由 RPC 仅对已发送的最后一个 listener 发 EventDispose，绝不取消命令。
     releasingEvents = true;
@@ -331,8 +369,14 @@ export function bindProtocol(
       releasingEvents = false;
       client.dispose(closeReason, notStartedReason);
     }
+    const releaseTransport = release;
+    transport = undefined;
+    checkTransport = undefined;
+    release = undefined;
+    // 若先广播 closing，用户同步退订会在封写窗口吞掉 EventDispose，并从集合中移除该项。
+    transition("closing");
     try {
-      release?.();
+      releaseTransport?.();
     } finally {
       transition("closed");
       changes.dispose();
@@ -351,10 +395,13 @@ export function bindProtocol(
     services,
     generation,
     get state() {
-      return state;
+      // close 可能还在浏览器事件队列中。发布或复用前也要经过与 RPC 相同的存活判定。
+      if (!isCurrent() && !closeReason) abort();
+      // 借用的协议可在发送最后一次退订时同步重入。已封写但尚未广播 closing，也不可复用。
+      return closeReason && state !== "closed" ? "closing" : state;
     },
     get capabilities() {
-      return capabilities;
+      return isCurrent() ? handshake.current : undefined;
     },
     onDidChangeState,
     onDidClose: (listener) => onDidChangeState(({ state, reason }) => {
@@ -466,6 +513,10 @@ export function openWebSocket(
       }
       protocol?.dispose();
       socket?.dispose();
+      // error 后只需等原生关闭信息，不能通过这个回调继续挂住整代代理和未读帧缓存。
+      connection = undefined;
+      protocol = undefined;
+      socket = undefined;
       if (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) ws.close();
     }
     function fail(error: Error): void {
@@ -477,20 +528,20 @@ export function openWebSocket(
     function abort(): void {
       fail(aborted(attempt));
     }
+    function closeConnection(): void {
+      if (connection) connection.dispose();
+      else fail(signal?.aborted ? aborted(attempt) : failed());
+    }
     function disconnect(): void {
       if (released) return;
       awaitingNativeClose = true;
-      if (connection) connection.dispose();
-      else fail(signal?.aborted ? aborted(attempt) : failed());
+      closeConnection();
     }
     function close({ code, reason, wasClean }: CloseEvent): void {
       if (released && !awaitingNativeClose) return;
       // 原生 close 已到，不能在 release 中再次等待 close，或在回调重入时重复通知。
       forgetClose();
-      if (!released) {
-        if (connection) connection.dispose();
-        else fail(signal?.aborted ? aborted(attempt) : failed());
-      }
+      if (!released) closeConnection();
       if (!signal?.aborted) onClose?.({ code, reason, wasClean });
     }
     function open(): void {

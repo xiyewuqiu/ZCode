@@ -121,7 +121,7 @@ interface ContextComposition {
 
 「作废」：这些事件之后下一个请求的组成必然不同，再返回旧请求的组成会误导，所以查询改为预演，直到下一次主轮请求算好分解。轮开始时也会重建前缀，因此每轮首个请求之前的查询都是预演。
 
-事实：MCP 的 `list_changed` 在回合之间不会主动产生事件，只在回合开始时检查（`mcp.ts:222-266`、`turn-loop.ts:94`）。所以回合之间 MCP 工具变化要到下一轮才反映。本版不改。
+事实：MCP 的 `list_changed` 在回合之间不会主动产生事件，只在回合开始时检查（`mcp.ts`、`turn/loop.ts` 中的 `initializeMcp` 调用）。所以回合之间 MCP 工具变化要到下一轮才反映。本版不改。
 
 ### 3.5 草稿预演
 
@@ -130,7 +130,7 @@ runtime 方法 `getContextComposition({ modelSelection?, traceContext? })` 在�
 1. `ensureContextInitialized(trace, model)`（`context.ts:43-100`）
 2. `initializeMcp`
 3. 按所查模型新建 context builder 并 `build()`，`persistEnvInfo: false`，不写回 `contextBuilder`/`latestContextBuildResult`/历史（不调 `rebuildContextPrefix`）。前缀换成新结果，其后接历史的对话部分。
-4. 用纯函数模拟输入附件与请求前公告，顺序同 `turn-loop.ts`：环境、模型、output style 指令 → ToolSearch 公告（`buildToolSearchAnnouncement`）→ 子代理列表（`collectRuntimeAgentListing`）→ 技能列表（`collectSkillsListing`）→ 计划模式提醒（`buildRuntimeModeReminderBody`）→ output style 提醒 → 指令、Git、日期（`buildRequestAnnouncements`）。
+4. 用纯函数模拟输入附件与请求前公告，顺序同 `turn/loop.ts`（`turn/input-attachments.ts` 收集附件，`context-refresh.ts` 追加请求公告）：环境、模型、output style 指令 → ToolSearch 公告（`buildToolSearchAnnouncement`）→ 子代理列表（`collectRuntimeAgentListing`）→ 技能列表（`collectSkillsListing`）→ 计划模式提醒（`buildRuntimeModeReminderBody`）→ output style 提醒 → 指令、Git、日期（`buildRequestAnnouncements`）。
 5. `prepareRuntimeProviderRequest`（内含 `buildToolExposure`）
 6. 用 §3.1 的同一分类函数出结果
 

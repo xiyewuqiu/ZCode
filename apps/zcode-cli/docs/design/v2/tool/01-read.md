@@ -23,7 +23,7 @@
 - 只有当前 turn 的模型明确 `supportsPdf=true` 时，provider-visible schema 和 executor schema 才同时包含 `pages`；`false` / `undefined` 保持既有 Read shape，不接受该字段。
 - PDF `pages` 支持单页 `N`、闭区间 `N-M` 和开放尾区间语法 `N-`。页码从 1 开始；单次最多 20 页，因此开放尾区间会按“超过 20 页”拒绝，而不是在本地扩成任意上限。
 - 模型提示必须明确：当用户提供图片、截图或支持的图片路径时，必须优先使用 `Read`，不要用 `Bash` 读 base64、调用 `file`/`identify` 或写临时脚本来代替视觉读取。`Bash` 只用于列目录、查找路径或处理当前 `Read` 不支持的文件类型。
-- 当前实现支持文本、常见图片（`.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`）、视频（`.mp4`、`.m4v`、`.mov`、`.webm`、`.mkv`、`.avi`）和按模型能力条件开放的 PDF。Jupyter Notebook、SVG 和 device path 仍是后续实现项；未实现的能力不得写入 provider-visible prompt。
+- 当前实现支持文本、常见图片（`.png`、`.jpg`、`.jpeg`、`.gif`、`.webp`）、视频（`.mp4`、`.m4v`、`.mov`、`.webm`、`.mkv`、`.avi`）和按模型能力条件开放的 PDF。Jupyter Notebook 与 SVG 仍未实现；device path 会在预检阶段稳定拒绝。未实现的能力不得写入 provider-visible prompt。
 - provider-visible 描述：范围读取一行写作 "When you already know which part of the file you need, only read that part…"；支持 PDF 时，PDF 句接在图片行末尾（同一行）。不提 Jupyter Notebook（未实现）；视频单独成行，放在图片行之后。
 
 ### 输入修正
@@ -41,7 +41,7 @@
 修正后的输入同时用于 JSON Schema 校验、hook、权限和 handler；provider-visible schema 不变。删除 `offset` 后从第 1 行读，
 删除 `limit` 后按默认行数读。
 
-修复原因：`limit: -1`、`limit: 0` 原来通过 JSON Schema（它不检查 `exclusiveMinimum`），然后在 handler 内被 runtime schema
+修复原因（2026-12-27）：`limit: -1`、`limit: 0` 原来通过 JSON Schema（它不检查 `exclusiveMinimum`），然后在 handler 内被 runtime schema
 拒绝，模型收到原始 ZodError JSON；`offset: -5`、`limit: [50]`、`limit: "50"` 收到参数错误；`length` 被静默丢弃。这些输入的
 意图都清楚，修正后直接读取，不让模型多花一轮重试。
 
@@ -255,7 +255,7 @@ ZCode 应将路径权限做成统一 filesystem permission adapter，`Read` 只�
 
 ## 校验与错误
 
-失败路径包括（部分待补齐，见实现状态）：
+失败路径包括：
 
 - 无效 PDF 页码范围。
 - PDF 页码范围超过单次最大页数。
@@ -289,7 +289,7 @@ Cannot read '<path>': this path names a device or process file that this tool do
 handler 分页提取时的同类检查使用同一句。原来的文字分别是 `Use formats like "1-5", "3", or "10-20".`、
 `Please use appropriate tools for binary file analysis.` 与 `this device file would block or produce infinite output.`。
 
-修复原因：二进制和设备文件的检查原来在 runtime schema 的 superRefine 里，由 handler 抛出带 `<tool_use_error>` 标签的
+修复原因（2026-12-27）：二进制和设备文件的检查原来在 runtime schema 的 superRefine 里，由 handler 抛出带 `<tool_use_error>` 标签的
 `error.message`，hook 与权限先跑一遍，UI 显示的错误也带着标签。
 
 ## ZCode 设计结论
@@ -304,10 +304,10 @@ handler 分页提取时的同类检查使用同一句。原来的文字分别是
 | 图片读取                           | implemented | 已支持常见图片格式和 resize adapter。                                                                                                                                      |
 | PDF 原生读取与分页提取             | implemented | `supportsPdf` 条件 shape；原生 PDF 或 PATH Poppler JPEG 页面提取，单次最多 20 页；与图片、视频共用 `40MiB` 编码后请求媒体预算。                                       |
 | 视频读取                           | implemented | 支持 MP4、M4V、MOV、WEBM、MKV、AVI；最多 `30MiB`，无转码/压缩，结果按 provider-neutral video block 投影。                                                                  |
-| 模型可见行号格式                   | implemented | 当前文本输出通过 `formatModelContent` 转成 cat-n 风格 `<lineNumber>: <content>`，避免 JSON 转义污染 `Edit.old_string`；`Edit` 仍兼容旧的 `<lineNumber>\t<content>` 输入。  |
-| readFileState                      | missing     | 当前 `Read` 尚未记录完整 read cache，后续 `Edit` / `Write` 不能判断未读、partial read 或 stale mutation。                                                                  |
-| 重复读取 dedup                     | missing     | 尚未返回 `file_unchanged` stub。                                                                                                                                           |
-| 文件类型、device path 和大文件保护 | partial     | 当前已实现文本大文件 `256KB` 总大小保护、真实范围读取和 `25_000` token 输出保护；二进制和 device path 失败路径仍待补齐。                                                     |
+| 模型可见行号格式                   | implemented | 当前文本输出通过 `formatReadTextToolResult` 转成 cat-n 风格 `<lineNumber>\t<content>`；`Edit` 仍兼容旧的 `<lineNumber>: <content>` 输入。              |
+| readFileState                      | implemented | 当前 `Read` 记录最新成功文本视图的内容、范围、partial 标记、revision/mtime/size 和来源；冷恢复与后续 mutation 复用该状态。                                  |
+| 重复读取 dedup                     | implemented | 当前 `Read` 比较同文件最近一次成功 Read 视图的范围和 freshness，命中时返回固定 `file_unchanged` stub；Edit/Write 记录不参与 Read dedup。                 |
+| 文件类型、device path 和大文件保护 | implemented | 文本、图片、PDF、视频路径及目录、缺失、非普通文件、device path、编码、文件大小和 token 预算失败均走稳定错误或 system reminder。                         |
 
 后续优先级：保留文本大文件与 read cache 既有语义；PDF 不在 Read handler 内叠加媒体
 预算特殊兜底，共享请求媒体策略继续由 runtime provider-request 投影边界统一维护。

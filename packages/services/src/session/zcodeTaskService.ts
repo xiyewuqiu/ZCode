@@ -211,6 +211,7 @@ export interface IZCodeTaskService {
     additionalDirectories?: string[];
     workspacePath: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     provider?: ZCodeProvider;
     mode?: ZCodeTaskMode;
     /** 正式模型选择；产品提交边界固定后不再拆成 model/thoughtLevel。 */
@@ -327,10 +328,11 @@ export interface IZCodeTaskService {
 
   sendSessionMessageDeliveryResult(result: SessionMessageDeliveryResult): Promise<void>;
 
-  /** 把 task runtime command 提交给 host；返回后代表 owner host 已接收。 */
+  /** 仅投递给 CLI CommandInbox；accepted 是原 commandId 的准入回执投影，不是 Host 另行排队。 */
   enqueueTaskCommand(params: {
     workspacePath: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     taskId: string;
     commandId: string;
     traceId: TraceId;
@@ -340,7 +342,7 @@ export interface IZCodeTaskService {
     attachments?: ZCodePromptAttachment[];
     clientId?: string;
     clientLabel?: string;
-    /** 定时任务派发经 host command queue 延后执行时也必须保留 automation 上下文。 */
+    /** CLI 忙时由 CommandInbox 保留本次自动化归因，Host 不维护接受队列。 */
     automationId?: string;
     ownerRunId?: TraceId;
   }): Promise<ZCodeEnqueueTaskCommandResult>;
@@ -363,13 +365,14 @@ export interface IZCodeTaskService {
     clientMode: ZCodeTaskClientMode;
   }): Promise<ZCodeCancelTaskCommandResult>;
 
-  /** 停止当前正在进行的生成 */
+  /** 仅停止发起请求时观察到的执行，不能用 runId 或后续轮次补目标。 */
   stopGeneration(params: {
     taskId: string;
     workspacePath?: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     runId?: TraceId;
-    /** CLI activeWorks 中观察到的执行身份，防止迟到停止误杀新轮。 */
+    /** 旧调用签名允许缺省；向 CLI 投递时必须提供，否则明确拒绝。 */
     expectedForegroundExecutionId?: string;
   }): Promise<void>;
 
@@ -378,6 +381,7 @@ export interface IZCodeTaskService {
     taskId: string;
     workspacePath?: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     inputId?: string;
     instructions?: string;
     expectedRevision?: number;
@@ -388,6 +392,7 @@ export interface IZCodeTaskService {
     taskId: string;
     workspacePath?: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     inputId?: string;
     action: ZCodeSessionGoalAction;
     objective?: string;
@@ -399,6 +404,7 @@ export interface IZCodeTaskService {
     taskId: string;
     workspacePath?: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     runId?: TraceId;
     requestId: string;
     optionId: string;
@@ -410,6 +416,7 @@ export interface IZCodeTaskService {
     taskId: string;
     workspacePath?: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     runId?: TraceId;
     requestId: string;
     action: "accept" | "decline" | "cancel";
@@ -422,6 +429,7 @@ export interface IZCodeTaskService {
     taskId: string;
     workspacePath: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     additionalDirectories?: string[];
     mode?: ZCodeTaskMode;
     model?: string;
@@ -487,6 +495,7 @@ export interface IZCodeTaskService {
     taskId: string;
     workspacePath: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     messageLimit?: number;
     byteBudget?: number;
     toolLimit?: number;
@@ -501,6 +510,7 @@ export interface IZCodeTaskService {
     taskId: string;
     workspacePath: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     messageLimit?: number;
     ifNoneMatch?: string;
     byteBudget?: number;
@@ -793,6 +803,7 @@ export interface IZCodeTaskService {
   onDynamicTaskEvent(params: {
     workspacePath: string;
     workspaceIdentity?: string;
+    remoteSessionId?: string;
     taskId: string;
     clientId?: string;
     deliveryKind?: "continuous" | "bot-channel-continuous" | "replayable" | "mixed";

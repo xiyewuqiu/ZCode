@@ -1,5 +1,4 @@
-import type { ModelId, ProviderId } from "./config/index.js";
-import type { ProviderConfig } from "./config/index.js";
+import type { ModelId, ProviderConfig, ProviderId } from "./config/index.js";
 import {
   ProviderRegistry,
   type ModelSelection,
@@ -12,12 +11,16 @@ import {
   type Provider,
   type ProviderModel,
 } from "./resolver.js";
-import type {
-  AccountProviderConfigSnapshot,
-  ProviderConfigSnapshot,
-  ProviderSource,
+import {
+  freezeAccountProviderConfigSnapshot,
+  settleRefreshWaiters,
+  type AccountProviderConfigSnapshot,
+  type ProviderConfigSnapshot,
+  type ProviderSource,
+  type RefreshWaiter,
 } from "./sources.js";
 import type { ExternalModelCapabilityLookup } from "./external-model-capability.js";
+
 export interface ProviderRegistryServiceSnapshot {
   readonly sourceRevisions: {
     readonly config: string;
@@ -53,12 +56,6 @@ export interface ProviderRegistryServiceDependencies {
   readonly externalModelCapabilities?: () => ExternalModelCapabilityLookup | null;
 }
 
-interface RefreshWaiter {
-  readonly generation: number;
-  readonly resolve: (snapshot: ProviderRegistryServiceSnapshot) => void;
-  readonly reject: (error: unknown) => void;
-}
-
 export class ProviderRegistryService {
   readonly #configSource: ProviderSource<ProviderConfigSnapshot>;
   readonly #accountSource: ProviderSource<AccountProviderConfigSnapshot>;
@@ -76,7 +73,7 @@ export class ProviderRegistryService {
   readonly #errorListeners = new Set<(event: ProviderRegistryServiceRefreshErrorEvent) => void>();
   readonly #sourceDisposers: Array<() => void> = [];
   readonly #pendingReasons = new Set<string>();
-  readonly #refreshWaiters: RefreshWaiter[] = [];
+  readonly #refreshWaiters: RefreshWaiter<ProviderRegistryServiceSnapshot>[] = [];
   #snapshot: ProviderRegistryServiceSnapshot | null = null;
   #requestedGeneration = 0;
   #completedGeneration = 0;
@@ -198,7 +195,7 @@ export class ProviderRegistryService {
     void refresh.then(
       () => this.#finishRefresh(refresh),
       (error: unknown) => {
-        this.#rejectRefreshWaiters(this.#requestedGeneration, error);
+        settleRefreshWaiters(this.#refreshWaiters, this.#requestedGeneration, { error });
         this.#finishRefresh(refresh);
       },
     );
@@ -228,7 +225,7 @@ export class ProviderRegistryService {
         if (generation < this.#requestedGeneration) continue;
         this.#completedGeneration = generation;
         this.#emitRefreshError(error, reasons);
-        this.#rejectRefreshWaiters(generation, error);
+        settleRefreshWaiters(this.#refreshWaiters, generation, { error });
         return;
       }
 
@@ -239,14 +236,16 @@ export class ProviderRegistryService {
         // Built-in 已变化但 Account 仍基于旧事实时，继续服务上一份完整 Registry。
         // 当前 generation 结束；等待 Account Source 的后续 change 再一次性发布最终组合。
         this.#completedGeneration = generation;
-        if (this.#snapshot) this.#resolveRefreshWaiters(generation, this.#snapshot);
+        if (this.#snapshot) {
+          settleRefreshWaiters(this.#refreshWaiters, generation, { snapshot: this.#snapshot });
+        }
         reasons.clear();
         continue;
       }
 
       if (this.#hasSameSourceRevisions(config, account)) {
         this.#completedGeneration = generation;
-        this.#resolveRefreshWaiters(generation, this.#snapshot!);
+        settleRefreshWaiters(this.#refreshWaiters, generation, { snapshot: this.#snapshot! });
         reasons.clear();
         continue;
       }
@@ -271,40 +270,22 @@ export class ProviderRegistryService {
             account: account.revision,
           }),
           config: Object.freeze({ ...config }),
-          account: freezeAccountSnapshot(account),
+          account: freezeAccountProviderConfigSnapshot(account),
           resolution,
           registry: this.#registry.getView(),
         });
         this.#snapshot = snapshot;
         this.#completedGeneration = generation;
-        this.#resolveRefreshWaiters(generation, snapshot);
+        settleRefreshWaiters(this.#refreshWaiters, generation, { snapshot });
         this.#emitChanged(snapshot, reasons);
         reasons.clear();
       } catch (error) {
         this.#completedGeneration = generation;
         this.#emitRefreshError(error, reasons);
-        this.#rejectRefreshWaiters(generation, error);
+        settleRefreshWaiters(this.#refreshWaiters, generation, { error });
         return;
       }
     }
-  }
-
-  #resolveRefreshWaiters(generation: number, snapshot: ProviderRegistryServiceSnapshot): void {
-    const remaining: RefreshWaiter[] = [];
-    for (const waiter of this.#refreshWaiters) {
-      if (waiter.generation <= generation) waiter.resolve(snapshot);
-      else remaining.push(waiter);
-    }
-    this.#refreshWaiters.splice(0, this.#refreshWaiters.length, ...remaining);
-  }
-
-  #rejectRefreshWaiters(generation: number, error: unknown): void {
-    const remaining: RefreshWaiter[] = [];
-    for (const waiter of this.#refreshWaiters) {
-      if (waiter.generation <= generation) waiter.reject(error);
-      else remaining.push(waiter);
-    }
-    this.#refreshWaiters.splice(0, this.#refreshWaiters.length, ...remaining);
   }
 
   #hasSameSourceRevisions(
@@ -336,15 +317,4 @@ export class ProviderRegistryService {
   #assertNotDisposed(): void {
     if (this.#disposed) throw new Error("ProviderRegistryService 已 dispose");
   }
-}
-
-function freezeAccountSnapshot(
-  snapshot: AccountProviderConfigSnapshot,
-): AccountProviderConfigSnapshot {
-  return Object.freeze({
-    revision: snapshot.revision,
-    basedOnZCodeBuiltinRevision: snapshot.basedOnZCodeBuiltinRevision,
-    providers: snapshot.providers,
-    ...(snapshot.states ? { states: snapshot.states } : {}),
-  });
 }

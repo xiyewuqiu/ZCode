@@ -1,6 +1,6 @@
 # 稳定外部 API：hello/能力协商与 stdio/HTTP 双 transport
 
-> 状态：执行中（2026-12-26）。上位规格：`docs/specs/desktop-agent-evolution.md` §4.1、§7「稳定外部 API」。
+> 状态：执行中（2026-12-27）。上位规格：`docs/specs/desktop-agent-evolution.md` §4.1、§7「稳定外部 API」。
 > 本文是该里程碑的契约与当前最小正确切片说明；未实现项在 §5 明确列出，不假装完成。
 
 ## 1. 目标与边界
@@ -19,9 +19,9 @@
 
 ## 2. 传输无关契约
 
-基础信封和 v1 操作 schema 来自 `packages/shared/src/zcode-protocol/external-api.ts`，
+基础信封和版本化操作 schema 来自 `packages/shared/src/zcode-protocol/external-api.ts`，
 通过 `@zcode/shared` 导出。服务端实现及下文明确标注的可选扩展位于 `packages/server/src/external-api/**`。
-扩展复用 v1 通用信封和既有字段 schema，只经显式能力交集启用；未改 shared 常量、客户端或内部协议。
+扩展复用通用信封和既有字段 schema，只经显式能力交集启用；v2 的停止参数和版本协商以 shared 为准，内部 V4 协议不变。
 
 ### 2.1 消息信封
 
@@ -87,7 +87,10 @@ type ExternalSubscriptionClosedMessage = {
 
 ### 2.2 版本协商与降级
 
-服务端维护支持的协议版本区间 `[min, max]`，当前为 `[1, 1]`。
+服务端维护支持的协议版本区间 `[min, max]`，当前为 `[1, 2]`。`/v1/hello`、`/v1/rpc`、`/v1/events` 是传输路由，不表示协商结果。v2 将 `sessions/stop` 的原执行 ID 从可选变为必需，且该方法的会话、命令和执行 ID 均按原串校验。只有双方版本区间都包含 v2 才可选 v2。
+
+- `sessions.write` 是 `create/stop/compact` 不可拆分的能力组。协商为 v1 时不公布、不启用整组，显式声明进入 `unsupportedCapabilities`；dispatcher 对组内方法统一返回 `capability_unavailable`，不进入 Host。其余组不变。v2 仍需三项 handler 均可用并经双方显式能力交集授权；带首输入仍另需 `input.write`。
+- 两种传输按同一顺序验收：v1 降级不授予该组 → v2 握手与 `server/info` 一致 → 缺目标返回 `invalid_request` 且不创建 scope → 真实事件读取或订阅提供原令牌 → 指定原目标提交一次。丢 ACK 只查原键；同号异意图命中原摘要返回 `rejected/proto.commandConflict`，不把冲突或 `unknown` 当成可重试许可。
 
 1. 客户端 hello 必须先通过 schema 校验；`minProtocolVersion > protocolVersion` 视为
    `invalid_request`（结构化错误，附字段名）。
@@ -125,7 +128,7 @@ type ExternalSubscriptionClosedMessage = {
 | 能力 | 方法 | 说明 |
 | --- | --- | --- |
 | `sessions.read` | `sessions/list`、`sessions/read` | 会话摘要与会话投影只读 |
-| `sessions.write` | `sessions/create`、`sessions/stop`、`sessions/compact` | 经既有 v4 命令面执行的最小会话生命周期写操作（见 §4） |
+| `sessions.write` | `sessions/create`、`sessions/stop`、`sessions/compact` | 仅 v2，按整组授权，经既有内部 V4 命令面执行（见 §4） |
 | `events.read` | `events/read` | 会话事件追加日志的只读分页 |
 | `sessions.resume` | `sessions/resume` | 服务端可选扩展，临时只读挂接、恢复当前投影与事件水位 |
 | `sessions.rename` | `sessions/rename` | 服务端可选扩展，显式改名；`sessions.write` 不自动获得 |
@@ -175,8 +178,8 @@ packages/server/src/external-api/
   stdio.ts       NDJSON stdio 服务器：必须先 hello，再顺序处理请求并推送订阅帧
 ```
 
-- 两个 transport 复用同一个 `establishExternalApiConnection`、`dispatchExternalApiRequest`
-  和 `ExternalApiHandlers`；transport 只负责鉴权/绑定/帧解析/写回，不解析业务参数、
+- 两个 transport 复用同一个 `establishExternalApiConnection`、`dispatchExternalApiRequest`。v1 请求 `sessions.write` 组方法时，错误附 `requiredCapability: "sessions.write"` 和 `minProtocolVersion: 2`；升级需以支持 v2 的 hello 和原执行 ID 重新发起明确操作，不能自动重试。
+- 两端共享 `ExternalApiHandlers`；transport 只负责鉴权/绑定/帧解析/写回，不解析业务参数、
   不复制业务 handler。
 - 业务 handler 是 `IZCodeAgentService` 的薄适配：只做参数校验、workspace 允许列表检查、
   稳定投影与 v4 command 信封构造，不实现会话/权限/队列逻辑。
@@ -246,7 +249,7 @@ packages/server/src/external-api/
 | `sessions/create` | `sessions.write` | `workspace`、`sessionId?`、`firstInput?`（仅 `text`）、`commandId?` | `sessionId?` + `inputId?` + command ACK 状态 | `sendConversationCommandV4`（`createSession` 信封） |
 | `sessions/stop` | `sessions.write` | `workspace`、`sessionId`、`expectedForegroundExecutionId`（必填）、`commandId?` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`stop` 信封，仅停指定前台执行） |
 | `sessions/compact` | `sessions.write` | `workspace`、`sessionId`、`commandId?` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`compact` 信封） |
-| `sessions/resume` | `sessions.resume` | 同 `sessions/read` | `sessions/read` 结果 + `eventSeq`、`stateRevision`、`activeTurnId?` | `subscribeConversationV4` 后 `readSession`，结束释放作用域 |
+| `sessions/resume` | `sessions.resume` | 同 `sessions/read` | `sessions/read` 结果 + `eventEpoch`、`eventSeq`、`stateRevision`、`activeTurnId?` | `subscribeConversationV4` 后 `readSession`，结束释放作用域 |
 | `sessions/rename` | `sessions.rename` | `workspace`、`sessionId`、`title`（去空后 1..256）、`commandId` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`renameSession`） |
 | `commands/read` | `commands.read` | `workspace`、`sessionId`（创建用 null）、`commandId` | `commandId`、`status`（含 `unknown`）、可选 `reasonCode`、`sessionId`、`inputId` | `queryConversationCommandsV4` 单键查询 |
 | `events/read` | `events.read` | `workspace`、`sessionId`、`afterSeq?`、`limit?` | 事件列表稳定投影 | `IZCodeAgentService.readSessionEvents` |
@@ -254,7 +257,6 @@ packages/server/src/external-api/
 | `events/unsubscribe` | `events.subscribe` | `subscriptionId` | `{ subscriptionId, closed }` | 订阅管理器取消（按连接归属校验） |
 | `input/send` | `input.write` | `workspace`、`sessionId`、`text`、`inputId?`、`requestedDelivery?` | `inputId` + command ACK 状态 | `sendConversationCommandV4`（`sendText` 信封） |
 | `approvals/respond` | `approvals.respond` | `workspace`、`sessionId`、`interactionId`、`answer`、`commandId?` | command ACK 状态 | `sendConversationCommandV4`（`resolveInteraction` 信封） |
-
 | `queue/read` | `queue.read` | `workspace`、`sessionId` | `sessionId`、`revision`、`autoDrain`、`pauseReason?`、`items[]`（`queueItemId`、`kind`、`text`、`state`、`locked`） | 一次性只读 V4 snapshot.queue |
 | `queue/edit` | `queue.write` | `workspace`、`sessionId`、`commandId`、`queueItemId`、`newText` | `sessionId` + ACK | `editQueueItem`，只改正文，不提交 editorId、不解他人锁 |
 | `queue/reorder`、`queue/delete`、`queue/sendNow`、`queue/setAutoDrain` | `queue.write` | `workspace`、`sessionId`、`commandId`、`baseRevision`；前三者带 `queueItemId`，重排另带 `beforeQueueItemId`（null 为末尾）；自动续跑只带 `autoDrain` | `sessionId` + ACK | `reorderQueueItem`、`deleteQueueItem`、`sendQueuedNow`、`setAutoDrain` |
@@ -347,6 +349,10 @@ stdio 管道结束 / 出错 / 信号 ─┴→ 终止连接或流 → 取消该�
 - stdio 只持有一个连接级取消源，输入结束、输出关闭/失败或 dispose 立即停止准入并解除背压等待，不等待悬挂的 Host 应答。协议致命错误与输出失败走入口既有退出清理。HTTP 关闭与监听并发时也须收口；握手到期而尚未发出响应头的请求返回结构化 `connection_expired`，不返回空的成功响应。
 - 未配置任何有效工作区时只提供核心方法。订阅和取消必须同时接线，订阅管理器释放后新握手不再宣告推送；存量连接的握手快照不改写，但不再准入新订阅。能力只依赖该方法组实际需要的端口：队列写经绑定命令面和调用方版本，不要求快照读取；审批与交互应答必须可读 owner 快照。禁止将未接线的能力退回基础写端口。
 - `sessions/read`、恢复和交互投影都排除权限模式切换选项；无可选项的权限不作为可应答审批展示。拒绝歧义选项、不允许普通提问能力代答 `plan_approval` 或敏感输入。事件分页和推送保留交互事件的序号、类型与关联标识，裁掉权限原始输入、选项响应、问题正文和用户回答，不以事件读取旁路交互权限。
+- `events/read` 与 `events/subscribe` 在同一分页出口按单条事件投影，不修改 owner 事件，不按工具名、是否见过前序事件或调用方的其他能力放宽。真实 `AskUserQuestion` 的问题可见于调度与模型工具输入，答案、备注和预览可见于通常不带工具名的结果。即使只读取结果所在的一页，也必须应用同一规则：
+  - `permission.requested/resolved`、`userInput.requested/resolved` 仅保留 `requestId`、`toolCallId`。`tool.updated` 仅保留已知阶段 `kind`、`toolName`、`toolCallId`、`assistantMessageId`、`parentToolCallId`、`childToolCallId`；批次另可带 `toolCallIds`、`successCount`、`errorCount`。不转发 `input`、`result`、`display`、进度文本、错误详情、原始载荷或未知扩展。
+  - `model.streaming` 只保留已知 `kind`、`assistantMessageId`、`partId`、`toolCallId`、`toolName`、`done`、`providerExecuted`；仅 `text_delta` 和 `reasoning_delta` 保留字符串 `delta`。`tool_input_start/delta/end`、`tool_call` 及未知阶段均不透出参数或片段。`message.upserted.toolCalls` 中的调用只保留 `id/name`，工具类型的 `part.started/upserted` 只保留分片与调用标识、工具名和类型，`part.delta` 的 `input/output` 不保留增量正文。
+  - 不吞事件、不重排或重编号，保留顶层 `turnId`、`eventId`、`seq` 等原关联字段。普通消息正文、非工具应答和 `turn.started.payload.foregroundExecutionId` 不因裁剪而改变。
 - 回归场景：受限端口/空授权集合的握手、模式选项与计划审批隔离、创建回执错键、交互事件双出口脱敏、背压期间取消和重复清理、stdio 在挂接或输出等待期间断开、HTTP 监听期间关闭及挂接期间过期。
 
 ### 4.3 生产入口与准入边界（2026-12-27）
@@ -365,12 +371,39 @@ HTTP 注册表握手 / stdio 管道寿命 ────────────�
 - 生产读取、恢复、订阅都必须收到并校验所属 initial 快照；不能凭 subscribe ACK 发布成功。每次事件读取后再核对原 runtime 身份和代际；运行时更换、失效或空洞即中止，不换源续读。通知仍只唤醒，不转发原始帧。
 - 验收：两个同名客户端竞争同一会话时只允许原握手写；原握手只读挂接/释放后再写仍可用，竞争者收到 403 且底层命令计数不变。裁掉输入能力后禁止借创建执行文本。错误首帧、换代中的迟到事件不得发出成功；丢 ACK 只允许按原键查询，拒绝与未知均只调用一次。核实 HTTP 实际传递解析后的项目键、stdio 关闭时释放写权。
 
+### 4.4 同源校验与可复验场景（2026-12-27）
+
+```text
+HTTP 连接头 / stdio 管道 → 固定 hello（版本 ∩ 已接线整组 ∩ 配置 ∩ 声明）
+  ├─ 读 → 授权项目 + 会话原键 → terminal-client 观察者 → 初始快照（queue / pendingInteractions）
+  │                                       └→ 同代 readSession → eventEpoch + eventSeq
+  │                                           └→ 通知唤醒 / 定时补读 → 校验代际 → 写回 → 推进游标
+  ├─ 写 → 严格参数 → 同一握手的 sourceSessionWrites → CommandInbox → CLI 队列 / 会话 / broker
+  │                      ↑ 交互另验同一观察者的当前选项                     └→ 单次 ACK
+  └─ 对账 → 原 workspace + (sessionId | null, commandId) → commands/query → 已确认裁决或 unknown
+```
+
+- shared 的六组核心能力和参数 schema 是双端共同契约；可选扩展只组合这些原串字段与已有 V4 标识，不另做 trim。握手只冻结上限，分派时整组仍须可用，不能替换或撤掉一个 handler 后继续部分写入。已建连接不会因补接端口自动扩权。`server/info` 不随服务端口变化而改写。HTTP SSE 的路由预检使用同一请求信封；错误保留合法请求 id。
+- 会话列表只认请求的授权项目与所选 ID，不发布额外、重复或冲突身份的行。筛选键 `sessionIds[]` 受请求侧 256 字符上限约束；无筛选列表按共享响应契约原样返回合法历史 ID，不截断、不套用请求上限。工作树可有不同 cwd；明确返回的项目身份、远端句柄不得与绑定冲突。一次队列快照内每个 `queueItemId` 只能寻址一项，不对损坏快照去重或生成替代 ID。只读响应不持有写权。
+- 交互列表与应答共用一份可选项过滤规则：同 ID 的多条交互全部不可应答（含与隐藏项重号）；旧名与规范名同时出现、保留选项与其种类不符、非法原串或模式切换均不可选。`approval` 的应答不能走 `userInput`；`userInput` 的 action、文本、单选不得混用。多题内容仍由 broker 按原问题解释。禁止在适配层推导授权结果。
+- 直接 ACK 和单键查询均校验键、版本水位和结果归属。创建成功仅认全局桶中合法的实际会话 ID；普通输入成功仅认会话桶的同键 `inputAccepted`；`inputDisposition` 只表达输入处置失败，不能当成功。无结果的普通控制裁决按原状态返回。不相容的结果（包括派生、模式切换等未开放命令）、未决原因和查询不可用不构成成功证据。查询无原始请求正文，不能证明首发意图或据此补发；调用方仍须比对自己保存的预分配 ID 和首输入键。
+- 观察者必须收齐与 ACK 匹配的首帧。生产端在开始订阅前固定已存在的 runtime 身份，首帧、会话读取和事件读取返回后复核同代；不同实例、已知水位内的短页缺尾、换代或取消都不能发布新成功。`eventSeq` 与 V4 `seq`、`revision`、`stateRevision` 互不代用。订阅时长包括等待响应、轮询和背压；截止后不再开始下一帧事件写入，已在写的帧结算后才写末帧。
+
+复验步骤（同一组调用分别走 HTTP 和 stdio，记录结构化响应、底层命令次数及观察者释放次数）：
+
+1. v2 同时声明全部能力；取 `server/info`，撤掉 `queue/sendNow` 或禁用其 handler，旧连接的 `queue/delete` 应为 `capability_unavailable` 且不进 Host，新连接不再公布 `queue.write`。原连接的 info 不变。v1 对 `sessions.write` 三项均拒绝，不能经带首输入的创建获得 `input.write`。
+2. `sessions/list` 仅选 A，注入额外 B、同号两行或冲突的项目键，均为 `invalid_response`。不筛选时完整返回 257 字符的合法历史 ID，带首尾空白的响应键仍为 `invalid_response`；用同一长 ID 作筛选键则为 `invalid_request`。将任一会话、队列、选项、订阅或命令键改成前后空白或含 NUL，确认 `invalid_request` 且无作用域或写入。用 v2 创建带首输入会话、恢复、改名、发送、按原执行 ID 停轮、压缩；逐项检查信封、原键与单次 ACK，不调用 legacy 写面。
+3. 令 `queue/read` 返回 revision 17，随后将 owner 推进到 18，再用 17 重排、删除、立即发送或切换自动续跑，透传 `stale` 而非补版本重试。编辑只送 `queueItemId/newText`，锁冲突透传。重复项的快照返回 `invalid_response`。交互中同时给出 `allow_once` 和 `allowOnce`，或让敏感输入与权限重号；两个别名及重号项均不展示、不发送。
+4. 模拟 ACK 丢失、创建结果含非法 ID、查询错桶、查询端口抛错、成功结果带失败处置或越权类型。直写为 `command_outcome_unknown`，无可确认事实的查询为 `unknown`，查询不得增加写次数。明确的 `rejected/proto.commandConflict` 和 `failed/fault.command.inputDiscardedOnRestart` 保持不变。
+5. 让首帧早于 ACK，分别在等待 ACK、恢复读取和事件补读时替换 runtime；旧结果不得出站，返回 `event_gap` 或订阅 `poll_failed`。已固定实例、读取后复核身份时原实例已不可查，也按缺口处理，不把内部异常转发给调用方。已知水位 3、游标 0、limit 3 时只返回 1、2，不能宣告追平。阻塞轮询或首个事件的写回直到截止，解除后只允许末帧；期间退订或断流则静默结束，观察者只释放一次。
+6. 只声明事件读取与订阅，按 CLI 实际形状放入含问题的 `tool.updated/scheduled.input`、无工具名的 `result.content`（含答案、备注、预览）、`progress/error/raw` 及四种模型工具片段；同时覆盖工具消息副本和分片。分别从头读、从结果前一条 `afterSeq` 续读和从同游标订阅；JSON 整帧均不得含原始标记，关联键、顺序和数量一致，订阅仍按实际条数结束。混入普通文本、思考增量与 `turn.started`，确认正文与原执行 ID 完整，另一个合法授权连接仍可用该 ID 定向停轮。核对读取没有改写原事件或影响 owner 后续应答。
+
 ## 5. 尚未暴露的 API 与 transport 能力（明确不假装完成）
 
 以下能力**没有**在 ack 中声明，也没有对应方法；调用未知方法返回 `method_not_found`，
 调用未声明能力的方法返回 `capability_unavailable`：
 
-- 会话写面：已提供的最小集合是 `sessions/create`、`sessions/stop`（仅停当前 turn）、
+- 会话写面：v2 提供的最小集合是 `sessions/create`、`sessions/stop`（仅停调用方指定的原前台执行）、
   `sessions/compact` 和独立授权的 `sessions/rename`（见 §4）。仍未暴露：写接管、fork/关闭/归档/置顶/删除项目数据、
   goal 操作、运行时生命周期 stop/restart/ensureReady。其中：
   - `sessions/fork` 明确不做：v4 `forkAssistant` 需要 CAS `baseRevision`/`baseLogEpoch`

@@ -152,6 +152,35 @@ describe("V4 conversation authority and bounded delivery", () => {
     expect(publisher.hasPendingDelivery()).toBe(false);
   });
 
+  it("初订时重物化只让旧端修复，新端已对齐不重发快照，终态仍可排空", () => {
+    let rebuild = false;
+    const publisher = new ConversationTopicPublisher("session-reservation", "epoch", {
+      now: () => {
+        if (rebuild) {
+          rebuild = false;
+          publisher.rehydrate([title(1)]);
+        }
+        return 1;
+      },
+    });
+    const old = publisher.subscribeReserved({ connectionId: "old" });
+    rebuild = true;
+    const aligned = publisher.subscribeReserved({ connectionId: "new", base: { logEpoch: "epoch", seq: 1 } });
+    expect(aligned.ack.mode).toBe("resume");
+    expect(aligned.reservation).toBeNull();
+    expect(publisher.reserveFlush(aligned.ack.subscriptionId)).toBeNull();
+    expect(old.reservation!.commit()).toBe(false);
+    const replacement = publisher.reserveFlush(old.ack.subscriptionId)!;
+    expect(replacement.frame).toMatchObject({ toSeq: 1, payload: { kind: "snapshot" } });
+    publisher.ingest(title(2));
+    expect(replacement.commit()).toBe(true);
+    for (const { ack } of [old, aligned]) {
+      expect(publisher.flush(ack.subscriptionId)).toMatchObject({ fromSeq: 1, toSeq: 2, payload: { kind: "deltas" } });
+    }
+    expect(publisher.hasPendingAdmission()).toBe(false);
+    expect(publisher.hasPendingDelivery()).toBe(false);
+  });
+
   it("跳号不伪造连续区间；跨缺口只回快照，之后能从该水位继续", () => {
     const publisher = new ConversationTopicPublisher("session-reservation", "epoch");
     publisher.ingest(title(1));
@@ -271,6 +300,26 @@ describe("V4 conversation authority and bounded delivery", () => {
     expect(publisher.hasPendingDelivery()).toBe(false);
     publisher.ingest(title(4));
     expect(publisher.flush(fast)).toMatchObject({ fromSeq: 3, toSeq: 4, payload: { kind: "deltas" } });
+  });
+
+  it("关闭同时释放未提交的初始帧引用和其后积压，不等待外部句柄释放", () => {
+    class ObservedPublisher extends ConversationTopicPublisher {
+      current(id: string) {
+        return this.subscriptions.get(id)!;
+      }
+    }
+    const publisher = new ObservedPublisher("session-reservation", "epoch");
+    const initial = publisher.subscribeReserved({ connectionId: "phone" });
+    const pending = publisher.current(initial.ack.subscriptionId);
+    publisher.ingest(title(1));
+    expect(pending.buffer.length).toBeGreaterThan(0);
+    publisher.dispose();
+    expect(pending.buffer).toHaveLength(0);
+    expect(pending.inFlight).toBeNull();
+    expect(initial.reservation!.commit()).toBe(false);
+    expect(initial.rollback()).toBe(false);
+    expect(publisher.hasPendingAdmission()).toBe(false);
+    expect(publisher.hasPendingDelivery()).toBe(false);
   });
 
   it("快照已 reserve 时继续积压有界后继，不因一条新事件再次整份快照", () => {

@@ -4,7 +4,16 @@
  */
 export const nodeBootstrapModule = {
   id: "node-bootstrap",
-  requires: ["services", "shared"],
+  requires: ["rpc", "services", "shared"],
   provides: ["node-bootstrap"],
-  publicEntrypoints: ["index.ts", "contract.ts"],
+  publicEntrypoints: [
+    "index.ts",
+    "contract.ts",
+    "../localRuntimeComposition.ts",
+    "../prompt-enhancer/promptEnhancerChannel.ts",
+    "../zcode-agent/sessionChildBinding.ts",
+    "../zcode-agent/sessionCreationAdmission.ts",
+    "../zcode-agent/sessionWriteAdmission.ts",
+    "../zcode-agent/sourceSessionWrites.ts",
+  ],
 } as const;

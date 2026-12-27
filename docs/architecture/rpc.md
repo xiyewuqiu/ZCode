@@ -281,6 +281,64 @@ const title = await windowChannel.call<string>("getTitle");
 const allEvents = server.getChannel("notifications", () => true).listen("onNotification");
 ```
 
+#### 全局频道与握手时序
+
+`IPCServer` 按频道名持有最新处理器。`registerChannel` 返回时，已发布的连接和正在发送
+`Initialize` 的连接都必须能用新处理器分派下一次调用或订阅。新连接只复制一次已有频道，
+后续每次注册只向每个接收端推送一次；发布时不重放，不替换已经执行的调用或已绑定的订阅。
+
+```text
+收到 ctx → 安装双向读端 → 复制全局频道 → 开始接收频道更新 → ready() 发送 Initialize
+  同步回入 registerChannel → 更新全局表和各接收端 → 同一调用栈即可使用新处理器
+  ready 返回且连接仍有效 → 加入 connections → onDidAddConnection
+  ready 抛错、拒写、断连或服务端销毁 → 先停止接收更新，再释放本连接；未发布则不发增删事件
+```
+
+**同步复现**：用 `Emitter.fire` 直连两端。`createQueuePair()` 异步投递，会错过这个窗口。
+在客户端收到 `Initialize` 时新增 `extra`、替换 `config`，不等握手返回就调用两者：
+
+```typescript
+import { deepStrictEqual } from "node:assert";
+import {
+  BufferWriter, ChannelClient, type ClientConnectionEvent, Emitter, IPCServer,
+  ProxyChannel, serialize, type VSBuffer,
+} from "@zcode/rpc";
+
+const connect = new Emitter<ClientConnectionEvent>();
+const disconnect = new Emitter<void>();
+const requests = new Emitter<VSBuffer>();
+const responses = new Emitter<VSBuffer>();
+const server = new IPCServer(connect.event);
+const client = new ChannelClient({ onMessage: responses.event, send: (b) => requests.fire(b) });
+const trace: string[] = [];
+const channel = (value: string) => ProxyChannel.fromService<string>({ read: () => trace.push(value) });
+const calls: Promise<number>[] = [];
+server.onDidAddConnection(() => trace.push("add"));
+server.onDidRemoveConnection(() => trace.push("remove"));
+server.registerChannel("config", channel("old"));
+client.onDidInitialize(() => {
+  server.registerChannel("extra", channel("extra"));
+  server.registerChannel("config", channel("new"));
+  for (const name of ["extra", "config"]) calls.push(client.getChannel(name).call<number>("read"));
+});
+connect.fire({
+  protocol: { onMessage: requests.event, send: (b) => responses.fire(b) },
+  onDidClientDisconnect: disconnect.event,
+});
+const ctx = new BufferWriter();
+serialize(ctx, "window-1");
+requests.fire(ctx.buffer);
+await Promise.all(calls);
+disconnect.fire();
+deepStrictEqual(trace, ["extra", "new", "add", "remove"]);
+client.dispose();
+server.dispose();
+```
+
+旧实现会调用 `old`，且 `extra` 等到未知频道超时。另将 `onDidInitialize` 回调改为注册后立即
+抛错、`disconnect.fire()` 或 `server.dispose()`，不发请求：`connections` 应为空，`trace` 应为空。
+此时重复断连或在监听器的释放回调中再次注册频道，都不得向已关闭端推送或重复释放句柄。
+
 ### IPCClient — 一对一双向
 
 既是 client 又是 server，适合对等通信：

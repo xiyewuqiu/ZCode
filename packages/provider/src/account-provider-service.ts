@@ -3,9 +3,11 @@ import type { AccountProviderStates } from "./account-provider-state.js";
 import {
   createFailClosedAccountProviderConfigSnapshot,
   createAccountProviderConfigSnapshot,
+  settleRefreshWaiters,
   type AccountProviderConfigSnapshot,
   type ProviderConfigSnapshot,
   type ProviderSource,
+  type RefreshWaiter,
 } from "./sources.js";
 
 export interface AccountProviderResolveInput {
@@ -30,12 +32,6 @@ export interface AccountProviderServiceRefreshErrorEvent {
   readonly reasons: readonly string[];
 }
 
-interface RefreshWaiter {
-  readonly generation: number;
-  readonly resolve: (snapshot: AccountProviderConfigSnapshot) => void;
-  readonly reject: (error: unknown) => void;
-}
-
 /**
  * 维护当前账号状态投影出的第三层 Provider Config Overlay。
  *
@@ -52,7 +48,7 @@ export class AccountProviderService implements ProviderSource<AccountProviderCon
   #snapshot: AccountProviderConfigSnapshot | null = null;
   #refreshInFlight: Promise<AccountProviderConfigSnapshot> | null = null;
   #requestedGeneration = 0;
-  readonly #refreshWaiters: RefreshWaiter[] = [];
+  readonly #refreshWaiters: RefreshWaiter<AccountProviderConfigSnapshot>[] = [];
   #started = false;
   #disposed = false;
 
@@ -185,13 +181,13 @@ export class AccountProviderService implements ProviderSource<AccountProviderCon
         );
         const revision = next.revision;
         if (latest?.revision === revision) {
-          this.#resolveRefreshWaiters(generation, latest);
+          settleRefreshWaiters(this.#refreshWaiters, generation, { snapshot: latest });
           continue;
         }
         const hadSnapshot = latest !== null;
         latest = next;
         this.#snapshot = latest;
-        this.#resolveRefreshWaiters(generation, latest);
+        settleRefreshWaiters(this.#refreshWaiters, generation, { snapshot: latest });
         if (hadSnapshot) {
           const changeReason = reasons.join(",");
           for (const listener of this.#changeListeners) listener(changeReason);
@@ -204,34 +200,16 @@ export class AccountProviderService implements ProviderSource<AccountProviderCon
           // 连不依赖账号的 API/Personal Provider 也无法启动。账号未知只应显式 fail-closed。
           latest = createFailClosedAccountProviderConfigSnapshot(config);
           this.#snapshot = latest;
-          this.#resolveRefreshWaiters(generation, latest);
+          settleRefreshWaiters(this.#refreshWaiters, generation, { snapshot: latest });
           continue;
         }
         // 只回绝本轮开始前的请求；之后到达的请求仍在 pending 中，由 #finishRefresh 启动下一轮回应。
-        this.#rejectRefreshWaiters(generation, error);
+        settleRefreshWaiters(this.#refreshWaiters, generation, { error });
         throw error;
       }
     }
     if (!latest) throw new Error("Account Provider Service 尚未产生快照");
     return latest;
-  }
-
-  #resolveRefreshWaiters(generation: number, snapshot: AccountProviderConfigSnapshot): void {
-    const remaining: RefreshWaiter[] = [];
-    for (const waiter of this.#refreshWaiters) {
-      if (waiter.generation <= generation) waiter.resolve(snapshot);
-      else remaining.push(waiter);
-    }
-    this.#refreshWaiters.splice(0, this.#refreshWaiters.length, ...remaining);
-  }
-
-  #rejectRefreshWaiters(generation: number, error: unknown): void {
-    const remaining: RefreshWaiter[] = [];
-    for (const waiter of this.#refreshWaiters) {
-      if (waiter.generation <= generation) waiter.reject(error);
-      else remaining.push(waiter);
-    }
-    this.#refreshWaiters.splice(0, this.#refreshWaiters.length, ...remaining);
   }
 
   #assertNotDisposed(): void {

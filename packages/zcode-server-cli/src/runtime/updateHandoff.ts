@@ -20,10 +20,11 @@ interface ProcessResult {
 }
 
 export interface UpdateHandoffProcessBoundary {
-  stopDaemon(layout: ServerLayout): Promise<void>;
   startDaemon(layout: ServerLayout, release: ReleaseManifest): Promise<void>;
   readRuntimeIdentity(layout: ServerLayout): Promise<RuntimeIdentity>;
 }
+
+class DaemonLaunchUnconfirmedError extends Error {}
 
 function appendDiagnostic(current: string, chunk: unknown): string {
   return `${current}${String(chunk)}`.slice(-MAX_DIAGNOSTIC_CHARS);
@@ -63,7 +64,7 @@ async function runDaemonLauncher(
       settled = true;
       child.kill("SIGTERM");
       reject(
-        new Error(
+        new DaemonLaunchUnconfirmedError(
           `Timed out starting ZCode Server daemon from ${release.releaseId ?? release.version}`,
         ),
       );
@@ -72,12 +73,16 @@ async function runDaemonLauncher(
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
-      reject(error);
+      reject(new DaemonLaunchUnconfirmedError(error.message, { cause: error }));
     });
     child.once("exit", (exitCode, signal) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      if (signal || exitCode === null) {
+        reject(new DaemonLaunchUnconfirmedError(`Daemon launcher terminated by ${signal ?? "unknown signal"}`));
+        return;
+      }
       resolve({ exitCode, signal, stdout, stderr });
     });
   });
@@ -133,6 +138,7 @@ async function rollbackHandoff(
   input: {
     layout: ServerLayout;
     previous: ReleaseManifest | null;
+    target: ReleaseManifest;
   },
   cause: unknown,
 ): Promise<never> {
@@ -142,10 +148,11 @@ async function rollbackHandoff(
     });
   }
   try {
+    // 身份校验失败时新 Supervisor 已经能接单。先取得它自己这一代的停机确认，再动指针。
+    await stopSupervisorAndWait(input.layout, "update rollback", input.target);
     log.warn("target daemon handoff failed, restoring previous release", {
       previousReleaseId: input.previous.releaseId,
     });
-    await boundary.stopDaemon(input.layout);
     await new ReleaseManager(input.layout).restoreCurrent(input.previous);
     await boundary.startDaemon(input.layout, input.previous);
   } catch (rollbackError) {
@@ -158,11 +165,7 @@ async function rollbackHandoff(
 }
 
 export function createUpdateDaemonHandoff(
-  boundary: UpdateHandoffProcessBoundary = {
-    stopDaemon: (layout) => stopSupervisorAndWait(layout, "update handoff"),
-    startDaemon,
-    readRuntimeIdentity,
-  },
+  boundary: UpdateHandoffProcessBoundary = { startDaemon, readRuntimeIdentity },
 ): UpdateDaemonHandoff {
   return {
     async converge(input): Promise<void> {
@@ -173,7 +176,8 @@ export function createUpdateDaemonHandoff(
         previousReleaseId: input.previous?.releaseId,
         targetReleaseId: input.target.releaseId,
       });
-      await boundary.stopDaemon(input.layout);
+      // 首次停机失败不能进入回滚，否则会把同一活跃实例当成启动失败的目标再停一次。
+      await stopSupervisorAndWait(input.layout, "update handoff", input.target);
       try {
         await boundary.startDaemon(input.layout, input.target);
         assertTargetRuntimeIdentity(input.target, await boundary.readRuntimeIdentity(input.layout));
@@ -182,6 +186,8 @@ export function createUpdateDaemonHandoff(
           version: input.target.version,
         });
       } catch (error) {
+        // 启动器收到信号不代表其派生的 daemon 已退出；不能与尚未结束的启动竞争 owner。
+        if (error instanceof DaemonLaunchUnconfirmedError) throw error;
         await rollbackHandoff(boundary, input, error);
       }
     },

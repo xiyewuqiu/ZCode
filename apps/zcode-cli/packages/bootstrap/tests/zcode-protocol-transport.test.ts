@@ -1125,4 +1125,29 @@ describe("workspace presentation admission", () => {
     expect(clearPostResponseMessages).toHaveBeenCalledTimes(1);
     input.destroy();
   });
+
+  it("ignores stale connection input and EOF after the server advances its epoch", async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const onTransportClosed = vi.fn();
+    const handled: unknown[] = [];
+    let current = true;
+    const connection = new ZCodeProtocolNdjsonConnection({
+      input,
+      output,
+      isCurrentConnection: () => current,
+      onTransportClosed,
+      handleMessage: async (message) => {
+        handled.push(message);
+        return "id" in message ? { id: message.id, result: {} } : undefined;
+      },
+    });
+    connection.start();
+    current = false;
+    input.write(frame({ id: "stale", method: zcodeProtocolMethods.sessionList, params: {} }));
+    input.end();
+    await connection.waitForClose();
+    expect(handled).toEqual([]);
+    expect(onTransportClosed).not.toHaveBeenCalled();
+  });
 });

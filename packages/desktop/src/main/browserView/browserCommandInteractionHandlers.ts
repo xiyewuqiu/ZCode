@@ -14,7 +14,7 @@ import { CHECK_SCRIPT, ELEMENT_AT_POINT_SCRIPT, SELECT_SCRIPT } from "./browserC
 import { readState } from "./browserCommandState.js";
 import type { BrowserPoint, ControlledView } from "./browserCommandTypes.js";
 import type { BrowserCommandDone } from "./browserCommandResult.js";
-import { executionError, refNotFound } from "./browserCommandResult.js";
+import { buildExecutionErrorResult, buildReferenceNotFoundResult } from "./browserCommandResult.js";
 import { pasteTextIntoFocusedTarget } from "./browserVirtualClipboard.js";
 
 export async function handleClick(
@@ -44,7 +44,7 @@ export async function handleType(
   // embedder 的 composer autofocus 在 click/type 间隙抢回 app focus 后接收到网页文本。
   if (command.ref) {
     const center = await resolveRefCenter(view, command.ref);
-    if (!center) return done(refNotFound(command.ref));
+    if (!center) return done(buildReferenceNotFoundResult(command.ref));
     await dispatchClickAt(view, center, "left", false);
   }
   await pasteTextIntoFocusedTarget(view, command.text);
@@ -59,7 +59,7 @@ export async function handlePress(
   // 带 ref 先点击聚焦；再按 KEY_MAP 发 keyDown+keyUp（modifiers 位掩码透传）。
   if (command.ref) {
     const center = await resolveRefCenter(view, command.ref);
-    if (!center) return done(refNotFound(command.ref));
+    if (!center) return done(buildReferenceNotFoundResult(command.ref));
     await dispatchClickAt(view, center, "left", false);
   }
   await dispatchKey(view, command.key, modifiersBitmask(command.modifiers));
@@ -84,7 +84,7 @@ export async function handleScroll(
   // 否则用 x/y 作为滚轮增量，position 固定 (0,0)，deltaX/deltaY 生效。
   if (command.ref) {
     const center = await resolveRefCenter(view, command.ref);
-    if (!center) return done(refNotFound(command.ref));
+    if (!center) return done(buildReferenceNotFoundResult(command.ref));
     return done({ ok: true, state: readState(view.webContents) });
   }
   await view.cdp.send("Input.dispatchMouseEvent", {
@@ -120,7 +120,7 @@ export async function handleDomCuaScroll(
   let point: BrowserPoint | null;
   if (command.nodeId) {
     point = await resolveRefCenter(view, command.nodeId);
-    if (!point) return done(refNotFound(command.nodeId));
+    if (!point) return done(buildReferenceNotFoundResult(command.nodeId));
   } else {
     const metrics = (await view.cdp.send("Page.getLayoutMetrics")) as {
       cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
@@ -128,7 +128,7 @@ export async function handleDomCuaScroll(
     const width = metrics.cssVisualViewport?.clientWidth;
     const height = metrics.cssVisualViewport?.clientHeight;
     if (typeof width !== "number" || typeof height !== "number") {
-      return done(executionError("Page.getLayoutMetrics returned no cssVisualViewport"));
+      return done(buildExecutionErrorResult("Page.getLayoutMetrics returned no cssVisualViewport"));
     }
     point = { cx: width / 2, cy: height / 2 };
   }
@@ -165,15 +165,15 @@ export async function handleSelect(
     SELECT_SCRIPT(command.ref, command.values),
   )) as { ok?: boolean; error?: string } | null;
   if (!raw || typeof raw !== "object")
-    return done(executionError("select returned invalid result"));
-  if (raw.error === "ref_not_found") return done(refNotFound(command.ref));
+    return done(buildExecutionErrorResult("select returned invalid result"));
+  if (raw.error === "ref_not_found") return done(buildReferenceNotFoundResult(command.ref));
   if (raw.error === "not_select") {
-    return done(executionError(`element ${command.ref} is not a <select>`));
+    return done(buildExecutionErrorResult(`element ${command.ref} is not a <select>`));
   }
   if (raw.error === "no_match") {
-    return done(executionError(`no <option> matched values ${JSON.stringify(command.values)}`));
+    return done(buildExecutionErrorResult(`no <option> matched values ${JSON.stringify(command.values)}`));
   }
-  if (raw.error) return done(executionError(`select failed: ${raw.error}`));
+  if (raw.error) return done(buildExecutionErrorResult(`select failed: ${raw.error}`));
   return done({ ok: true, state: readState(view.webContents) });
 }
 
@@ -186,12 +186,12 @@ export async function handleCheck(
   const raw = (await view.webContents.executeJavaScript(
     CHECK_SCRIPT(command.ref, command.checked ?? true),
   )) as { ok?: boolean; error?: string } | null;
-  if (!raw || typeof raw !== "object") return done(executionError("check returned invalid result"));
-  if (raw.error === "ref_not_found") return done(refNotFound(command.ref));
+  if (!raw || typeof raw !== "object") return done(buildExecutionErrorResult("check returned invalid result"));
+  if (raw.error === "ref_not_found") return done(buildReferenceNotFoundResult(command.ref));
   if (raw.error === "not_checkable") {
-    return done(executionError(`element ${command.ref} is not a checkbox/radio`));
+    return done(buildExecutionErrorResult(`element ${command.ref} is not a checkbox/radio`));
   }
-  if (raw.error) return done(executionError(`check failed: ${raw.error}`));
+  if (raw.error) return done(buildExecutionErrorResult(`check failed: ${raw.error}`));
   return done({ ok: true, state: readState(view.webContents) });
 }
 
@@ -234,7 +234,7 @@ export async function handleElementInfo(
   const parsed = browserSnapshotElementSchema.safeParse(raw);
   if (!parsed.success) {
     return done(
-      executionError(
+      buildExecutionErrorResult(
         `invalid element result shape: ${parsed.error.issues[0]?.message ?? "unknown"}`,
       ),
     );
@@ -252,13 +252,13 @@ async function resolveCommandPoint(
 > {
   if (command.ref) {
     const point = await resolveRefCenter(view, command.ref);
-    if (!point) return { kind: "error", error: refNotFound(command.ref) };
+    if (!point) return { kind: "error", error: buildReferenceNotFoundResult(command.ref) };
     return { kind: "ok", point };
   }
   if (typeof command.x === "number" && typeof command.y === "number") {
     return { kind: "ok", point: { cx: command.x, cy: command.y } };
   }
-  return { kind: "error", error: executionError(`${label} requires ref or (x,y)`) };
+  return { kind: "error", error: buildExecutionErrorResult(`${label} requires ref or (x,y)`) };
 }
 
 async function resolveDragPoint(
@@ -272,9 +272,9 @@ async function resolveDragPoint(
 > {
   if (ref) {
     const center = await resolveRefCenter(view, ref);
-    if (!center) return { kind: "error", error: refNotFound(ref) };
+    if (!center) return { kind: "error", error: buildReferenceNotFoundResult(ref) };
     return { kind: "ok", point: center };
   }
   if (point) return { kind: "ok", point: { cx: point.x, cy: point.y } };
-  return { kind: "error", error: executionError(`drag requires ${label}Ref or ${label}{x,y}`) };
+  return { kind: "error", error: buildExecutionErrorResult(`drag requires ${label}Ref or ${label}{x,y}`) };
 }

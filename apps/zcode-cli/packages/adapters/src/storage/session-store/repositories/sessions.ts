@@ -312,8 +312,9 @@ function withSessionWriteTransaction(db: DatabaseSync, write: () => void): void 
 }
 
 export function getSession(db: DatabaseSync, sessionID: SessionId): SessionInfo | null {
-  if (isSessionPermanentlyDeleted(db, sessionID)) return null;
-  const row = db.prepare("select * from session where id = ?").get(sessionID) as
+  // 分开读墓碑和正文会在两个语句之间漏过并发删除准入。
+  const row = db.prepare(`select * from session where id = ?
+    and not exists(select 1 from session_purge where session_id=session.id)`).get(sessionID) as
     | SessionRow
     | undefined;
   return row ? decodeSessionRow(row) : null;
@@ -659,10 +660,14 @@ function inspectDeletionSnapshot(
   for (const state of roots)
     for (const id of state.ids) owners.set(id, [...(owners.get(id) ?? []), state]);
 
+  // 独立 fork 可先于父会话单独准入删除；只过滤保留分叉，不影响按冻结凭据续删。
   if (owners.size)
     for (const row of db
       .prepare(
-        "select id as sessionId,title,parent_id from session where time_deleted is null order by id",
+        `select id as sessionId,title,parent_id from session
+         where time_deleted is null and parent_id is not null
+           and not exists(select 1 from session_purge p where p.session_id = session.id)
+         order by id`,
       )
       .iterate() as Iterable<{ sessionId: SessionId; title: string; parent_id: string | null }>) {
       if (!row.parent_id) continue;

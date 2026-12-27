@@ -11,4 +11,8 @@
 - 持久化失败不能留下仅有调用、没有结果的进程内历史；取消沿用现有整批收尾规则。
 - 本次登记不改变桌面 continuous 或手机 replayable 投递。
 
+## 执行器并发边界
+
+准入规则见 `docs/specs/cli-tool-concurrency.md`。`tool/concurrency-policy.ts` 从工具声明解析逻辑资源，`tool/executor/concurrency.ts` 是执行器的准入入口。内部实现与不变量见 [并发契约](../../tool/executor/concurrency/CONTRACT.md)。调度计划、拿票和历史提交是三个不同的时点，不能由计划或返回顺序反推调用已执行。
+
 运行时回归位于 `tests/runtime-tool-result-settlement.test.ts` 和 `tests/runtime-streaming-tool-part-identity.test.ts`。

@@ -35,6 +35,24 @@ export function readAdmissionRetryCooldownMs(
   return value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+/** 只中断通知等待，不能对 acquire 做同样的竞速：迟到的放行仍携带一张必须归还的票。 */
+async function waitForAdmissionStatus(
+  publication: Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) return publication;
+  const cancelled = Promise.withResolvers<never>();
+  const onAbort = () => cancelled.reject(signal.reason);
+  // 通知可能同步触发取消；即使此时已取消也要接住通知的迟到拒绝。
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([cancelled.promise, publication]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 /**
  * 等待准入。先试同步快路径 `tryAcquire`；未命中才排队 `acquire`，并在两端回调 `onQueued` / `onAdmitted`
  * （runner 据此发 `model_request_queued` / `model_request_admitted`）。没有快路径的端口分不清
@@ -48,17 +66,31 @@ export async function admitAttempt(input: {
   onQueued?: () => Promise<void>;
   onAdmitted?: (queuedMs: number) => Promise<void>;
 }): Promise<AttemptAdmission> {
-  if (input.admission === undefined) return NO_ADMISSION;
-  const hasFastPath = typeof input.admission.tryAcquire === "function";
-  let ticket = hasFastPath ? input.admission.tryAcquire!({ model: input.model }) : undefined;
+  const { admission, model, signal, onQueued, onAdmitted } = input;
+  if (admission === undefined) return NO_ADMISSION;
+  signal?.throwIfAborted();
+  let ticket = admission.tryAcquire?.({ model });
+  let queuedAt: number | undefined;
   if (ticket === undefined) {
-    const queuedAt = Date.now();
-    if (hasFastPath) await input.onQueued?.();
-    ticket = await input.admission.acquire({
-      model: input.model,
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    });
-    if (hasFastPath) await input.onAdmitted?.(Date.now() - queuedAt);
+    if (admission.tryAcquire !== undefined) {
+      queuedAt = Date.now();
+      if (onQueued) await waitForAdmissionStatus(onQueued(), signal);
+    }
+    signal?.throwIfAborted();
+    ticket = await admission.acquire({ model, ...(signal === undefined ? {} : { signal }) });
+  }
+
+  // 放行时治理器已移除排队取消监听，但 runner 要等本函数返回才进入自己的 finally。
+  // 交接期间若取消或 admitted 通知失败，只有这里能归还票据，不能让空请求一直占槽。
+  try {
+    signal?.throwIfAborted();
+    if (queuedAt !== undefined && onAdmitted) {
+      await waitForAdmissionStatus(onAdmitted(Date.now() - queuedAt), signal);
+      signal?.throwIfAborted();
+    }
+  } catch (error) {
+    ticket.release();
+    throw error;
   }
   let released = false;
   return {

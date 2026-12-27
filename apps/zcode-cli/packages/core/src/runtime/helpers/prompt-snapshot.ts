@@ -82,6 +82,7 @@ export async function recordPromptSnapshot(
     model: { providerId: input.model.providerId, modelId: input.model.modelId },
     system: leadingSystemMessages(input.entries),
   };
+  if (!snapshot.system.length || !snapshot.system.every(isSnapshotSystem)) return;
   runtime.promptSnapshot = snapshot;
   await savePromptSnapshotEntry(runtime, snapshot, input.traceContext);
 }
@@ -190,25 +191,33 @@ export function parsePromptSnapshot(data: unknown): PromptSnapshot | null | unde
   if (!isRecord(data)) return undefined;
   if (data.cleared === true) return null;
   const { model, system } = data;
+  // 修复原因（2026-12-27）：空前缀、伪装成 system 的回执或损坏的缓存标记会覆盖
+  // builder 生成的有效前缀。整份拒绝，不裁掉坏段后重新拼接，也不 trim 合法原文。
   if (
     !isRecord(model) ||
-    typeof model.providerId !== "string" ||
-    typeof model.modelId !== "string" ||
-    !Array.isArray(system)
-  )
-    return undefined;
-  const systemValid = system.every(
-    (message) =>
-      isRecord(message) &&
-      message.role === "system" &&
-      (typeof message.content === "string" || Array.isArray(message.content)) &&
-      (message.cacheControl === undefined || isRecord(message.cacheControl)),
-  );
-  if (!systemValid) return undefined;
-  return {
-    model: { providerId: model.providerId, modelId: model.modelId },
-    system: system as ModelInputMessage[],
-  };
+    typeof model.providerId !== "string" || !model.providerId.trim() ||
+    typeof model.modelId !== "string" || !model.modelId.trim() ||
+    !Array.isArray(system) || system.length === 0 || !system.every(isSnapshotSystem)
+  ) return undefined;
+  return { model: { providerId: model.providerId, modelId: model.modelId }, system };
+}
+
+function isSnapshotSystem(message: unknown): message is ModelInputMessage {
+  if (!isRecord(message) || message.role !== "system") return false;
+  if (Object.keys(message).some((key) => key !== "role" && key !== "content" && key !== "cacheControl")) {
+    return false;
+  }
+  const { content, cacheControl } = message;
+  if (cacheControl !== undefined && (
+    !isRecord(cacheControl) || cacheControl.type !== "ephemeral" ||
+    (cacheControl.ttl !== undefined && cacheControl.ttl !== "1h" && cacheControl.ttl !== "5m") ||
+    (cacheControl.scope !== undefined && cacheControl.scope !== "global" && cacheControl.scope !== "org")
+  )) return false;
+  if (typeof content === "string") return content.trim().length > 0;
+  return Array.isArray(content) && content.length > 0 && content.every((block) =>
+    isRecord(block) && block.type === "text" && typeof block.text === "string" &&
+    Object.keys(block).every((key) => key === "type" || key === "text"),
+  ) && content.some((block) => block.text.trim().length > 0);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

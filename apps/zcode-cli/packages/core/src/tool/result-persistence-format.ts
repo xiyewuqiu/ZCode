@@ -22,6 +22,11 @@ export interface ToolResultTokenBudget {
   maxModelTokens?: number | undefined;
 }
 
+/** 只接受可序列化的非负安全整数；非法值必须回退到下一级预算来源，不能放开 guard。 */
+export function normalizeToolResultBudgetValue(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 /**
  * 解析一次工具结果的 token 预算：显式值 > 环境变量 > 由字节预算推导。
  *
@@ -29,11 +34,15 @@ export interface ToolResultTokenBudget {
  * 不再新增第二个阈值口径；`0` 表示显式关闭守卫（退回旧的截断行为）。
  */
 export function resolveToolResultTokenBudget(budget: ToolResultTokenBudget): number {
-  if (budget.maxModelTokens !== undefined) {
-    return Number.isFinite(budget.maxModelTokens) ? Math.max(0, budget.maxModelTokens) : 0;
-  }
-  const configured = Number.parseInt(process.env[TOOL_RESULT_MAX_TOKENS_ENV] ?? "", 10);
-  if (Number.isFinite(configured) && configured > 0) return configured;
+  const explicit = normalizeToolResultBudgetValue(budget.maxModelTokens);
+  if (explicit !== undefined) return explicit;
+
+  const configuredRaw = process.env[TOOL_RESULT_MAX_TOKENS_ENV]?.trim();
+  const configured = configuredRaw && /^\d+$/.test(configuredRaw)
+    ? normalizeToolResultBudgetValue(Number(configuredRaw))
+    : undefined;
+  if (configured !== undefined) return configured;
+
   return Math.ceil(Math.max(0, budget.maxModelBytes) / ESTIMATED_TOKEN_CHAR_DIVISOR);
 }
 

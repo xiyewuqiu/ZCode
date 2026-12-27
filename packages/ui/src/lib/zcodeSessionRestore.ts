@@ -30,12 +30,14 @@ function isSessionMissingError(error: unknown): boolean {
   return /\bSession (not found|is not active):/i.test(message);
 }
 
+const RUNTIME_MODEL_UNAVAILABLE_CODE = "ZCODE_RUNTIME_MODEL_UNAVAILABLE";
+
 function isRuntimeModelUnavailableError(error: unknown): boolean {
   return (
     typeof error === "object" &&
     error !== null &&
     "code" in error &&
-    error.code === "ZCODE_RUNTIME_MODEL_UNAVAILABLE"
+    error.code === RUNTIME_MODEL_UNAVAILABLE_CODE
   );
 }
 
@@ -116,15 +118,14 @@ export async function readDesktopContinuousSessionRestoreSnapshot(params: {
 
     const runtimeModelUnavailable = isRuntimeModelUnavailableError(error);
     if (runtimeModelUnavailable) {
-      logger.info(
+      logger.warn(
         "[zcodeSessionRestore][diag:model-unavailable] desktop resumeSession 模型不可用",
         {
+          code: RUNTIME_MODEL_UNAVAILABLE_CODE,
           messageLimit: params.messageLimit ?? null,
           requestedModelId: params.model?.modelId ?? null,
           requestedProviderId: params.model?.providerId ?? null,
           sessionId: params.sessionId,
-          workspaceIdentity: params.workspaceIdentity ?? null,
-          workspacePath: params.workspacePath,
           ...getRuntimeModelUnavailableDiagnostics(error),
         },
       );
@@ -157,7 +158,7 @@ export async function readDesktopContinuousSessionRestoreSnapshot(params: {
       ...(runtimeModelUnavailable
         ? {
             restoreWarning: normalizeZCodeUiError(error, {
-              fallbackCode: "ZCODE_RUNTIME_MODEL_UNAVAILABLE",
+              fallbackCode: RUNTIME_MODEL_UNAVAILABLE_CODE,
               taskId: params.sessionId,
             }),
           }

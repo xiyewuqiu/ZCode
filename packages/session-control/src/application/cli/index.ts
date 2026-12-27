@@ -50,6 +50,7 @@ export type {
   CliSessionControlDependencies,
 } from "#session-control/contract/cli";
 
+/** 装配 CLI 用例；核心校验引用和回执，执行与请求去重留给注入的 owner。 */
 export function createCliSessionControl(ports: CliSessionControlDependencies): CliSessionControl {
   const accessSession = (
     ctx: CliTrustedContext,
@@ -63,8 +64,7 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
   return {
     async listSessions(ctx, raw) {
       const parsed = parseInput(cliListSessionsInputSchema, raw);
-      // 规格 0.14：workspace 过滤器已从工具面删除（发现链循环）。范围恒为调用者绑定的 workspace；
-      // 可读本机会话库时不收窄，否则跨目录的历史会话在标题匹配前就被排除。
+      // 授权请求仍以根工作区为基准；可读本机库时不向查询端口附加目录过滤。
       const input = { ...parsed, workspace: defaultCliScope(ctx.rootSession) };
       const listInput = ctx.readAnyLocalSession ? { ...parsed } : input;
       const grant = await authorize(ports.access, ctx, "listSessions", input.workspace);
@@ -99,8 +99,7 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
     },
     async createSession(ctx, raw) {
       const input = parseInput(cliCreateSessionInputSchema, raw);
-      // 规格 0.14：cwd 已从工具面删除——唯一合法值就是调用者绑定的 workspace，实现侧还会按
-      // realpath 复验。这里直接取绑定 workspace，并保留「必须唯一」的 fail-closed 判定。
+      // 创建不接收 cwd。根路径相同的授权范围必须恰好一个，不能按路径猜测身份。
       const bound = defaultCliScope(ctx.rootSession);
       const scopes = ctx.allowedScopes.filter(
         (scope) => scope.workspacePath === bound.workspacePath,
@@ -148,7 +147,6 @@ export function createCliSessionControl(ports: CliSessionControlDependencies): C
     },
     async waitSessions(ctx, raw) {
       const parsed = parseInput(cliWaitSessionsInputSchema, raw);
-      // 解析后补回 sessionId：OperationRef 同时携带完整引用（路由用）与裸 id（回执给模型用）。
       const operations = await Promise.all(
         parsed.operations.map(async (operation) => {
           const resolved = await target(ctx, operation);

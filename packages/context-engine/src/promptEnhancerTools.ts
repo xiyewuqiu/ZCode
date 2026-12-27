@@ -74,15 +74,15 @@ export function classifyPromptEnhanceIndexStatus(
     (snapshot.readyChannels.fts && snapshot.readyChannels.symbols && snapshot.readyChannels.graph);
   // 删除最后一条已索引行不代表预算外的文件也已消失。首建无行仍优先说明正在构建。
   if (!hasIndexedData && building) return "building";
-  if (snapshot.truncated) return "partial";
+  // 修复原因（2026-12-27）：首读失败的路径没有 files 行，不能以零行掩盖已知的覆盖缺口。
+  if (snapshot.truncated || (snapshot.failedFileCount ?? 0) > 0) return "partial";
   if (!hasIndexedData) return "empty";
   if (
     !snapshot.ready ||
     building ||
     snapshot.indexState === "paused" ||
     !requiredChannelsReady ||
-    (snapshot.degradedFileCount ?? 0) > 0 ||
-    (snapshot.failedFileCount ?? 0) > 0
+    (snapshot.degradedFileCount ?? 0) > 0
   ) {
     return "partial";
   }

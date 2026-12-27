@@ -6,6 +6,7 @@ import { sendWithConversationDelayE2E } from "@/v4/conversationTransportDelayE2E
 // web 直连 ws relay 时换一个实现即可）。
 import type { IZCodeAgentService } from "@zcode/services";
 import {
+  commandPayloadSchemas,
   conversationTopicFrameSchema,
   PROTOCOL_V4_LIMITS,
   parseConversationTopic,
@@ -253,6 +254,8 @@ export function createAgentConversationTransport(
   // 只有已收到 ACK 的原连接需要退订，握手在 subscribe 前已经完成。此处不能再次
   // await 握手后再投递，否则新 runtime 可能已经复用了同名 subscriptionId。
   const releaseRemote = async (subscriptionId: string) => {
+    // 代理可被下一 attachment 复用。旧代只清本地路由，绝不能拿旧 subId 去退新端口。
+    if (!isCurrent()) return;
     await agentService.unsubscribeConversationV4({ ...workspace, subscriptionId });
   };
   const releaseDetached = (subscriptionId: string) => {
@@ -285,9 +288,11 @@ export function createAgentConversationTransport(
   // Bug 原因：上游回调若创建在 onX(listener) 内，会与退订闭包共享作用域，
   // Set.delete 后仍保留首个 listener 及其已关闭 store。上游创建只捕获 transport 本身。
   const attachSessionLifecycleUpstream = () => {
-    if (!isCurrent()) return;
-    sessionLifecycleUpstream ??= agentService.onDynamicSessionLifecycle(workspace)((snapshot) => {
-      if (!isCurrent() || !sessionLifecycleUpstream) return;
+    if (!isCurrent() || sessionLifecycleUpstream) return;
+    // 先建立本次监听的存续标志：上游注册时可以同步回放，不能在回调里引用尚未返回的 disposable。
+    let attached = true;
+    const source = agentService.onDynamicSessionLifecycle(workspace)((snapshot) => {
+      if (!attached || !isCurrent()) return;
       if (snapshot.state === "stopping" || snapshot.state === "faulted") {
         const topic = `conversation/${snapshot.sessionId}`;
         const stops = sessionGenerations.get(topic)?.stops ?? 0;
@@ -310,6 +315,7 @@ export function createAgentConversationTransport(
       }
       for (const callback of sessionLifecycleListeners) callback(snapshot);
     });
+    sessionLifecycleUpstream = { dispose() { attached = false; source.dispose(); } };
   };
   const attachFrameUpstream = () => {
     if (!upstream && isCurrent()) {
@@ -328,29 +334,30 @@ export function createAgentConversationTransport(
     }
   };
   const attachRuntimeRestartUpstream = () => {
-    if (!isCurrent()) return;
-    runtimeRestartUpstream ??= agentService.onAgentRuntimeRestarted((event) => {
-      if (!isCurrent() || !runtimeRestartUpstream || event.workspaceKey !== targetWorkspaceKey) return;
+    if (!isCurrent() || runtimeRestartUpstream) return;
+    let attached = true;
+    const source = agentService.onAgentRuntimeRestarted((event) => {
+      if (!attached || !isCurrent() || event.workspaceKey !== targetWorkspaceKey) return;
       // unavailable 后的首个订阅可能亲自拉起新进程；restart 不能再次作废这份新请求。
       if (!invalidatedOnUnavailable) clearRuntime();
       invalidatedOnUnavailable = false;
       for (const restartListener of runtimeRestartListeners) restartListener("runtimeRestart");
     });
+    runtimeRestartUpstream = { dispose() { attached = false; source.dispose(); } };
   };
   const attachRuntimeLifecycleUpstream = () => {
-    if (!isCurrent()) return;
-    runtimeLifecycleUpstream ??=
-      agentService.onAgentRuntimeLifecycle?.((event) => {
-        if (!isCurrent() || !runtimeLifecycleUpstream || event.workspaceKey !== targetWorkspaceKey) return;
-        // unavailable 当场撤销旧代，不能等到懒启动；首次冷启的 available 则仍属在途订阅。
-        if (event.state === "unavailable") {
-          clearRuntime();
-          invalidatedOnUnavailable = true;
-        }
-        for (const lifecycleListener of runtimeLifecycleListeners) {
-          lifecycleListener(event.state);
-        }
-      }) ?? null;
+    if (!isCurrent() || runtimeLifecycleUpstream || !agentService.onAgentRuntimeLifecycle) return;
+    let attached = true;
+    const source = agentService.onAgentRuntimeLifecycle((event) => {
+      if (!attached || !isCurrent() || event.workspaceKey !== targetWorkspaceKey) return;
+      // unavailable 当场撤销旧代，不能等到懒启动；首次冷启的 available 则仍属在途订阅。
+      if (event.state === "unavailable") {
+        clearRuntime();
+        invalidatedOnUnavailable = true;
+      }
+      for (const lifecycleListener of runtimeLifecycleListeners) lifecycleListener(event.state);
+    });
+    runtimeLifecycleUpstream = { dispose() { attached = false; source.dispose(); } };
   };
 
   const decodeBase64Chunk = (value: string): Uint8Array => {
@@ -553,7 +560,27 @@ export function createAgentConversationTransport(
       envelope: CommandEnvelope,
       context?: { projectId?: string | null },
     ): Promise<CommandAck> {
+      // 旧 SDK 仍允许空 stop；换代或切轮后把它送上 wire 会误停后继执行。只认原目标，
+      // 不从当前 activeWorks 补填。冻结小型目标，避免等待握手或延迟投递时被调用者修改。
+      if (envelope.type === "stop") {
+        const target = commandPayloadSchemas.stop.safeParse(envelope.payload);
+        if (!envelope.sessionId?.trim() || !target.success ||
+            !target.data.expectedForegroundExecutionId?.trim()) {
+          return Promise.reject(new Error("fault.command.stopTargetMissing"));
+        }
+        envelope = { ...envelope, payload: target.data };
+      }
+      // 手动重挂可能既不重启 runtime 也不发 stopping。原订阅已撤销时，即使重用了同号
+      // subId，也不能把等待握手的写请求送给后继 owner。草稿/首发允许尚无订阅。
+      const topic = envelope.sessionId ? `conversation/${envelope.sessionId}` : null;
+      const subscribed = topic && [...subscriptions].find(([, owner]) => owner.topic === topic);
+      const checkSubscription = () => {
+        if (subscribed && subscriptions.get(subscribed[0]) !== subscribed[1]) {
+          throw new Error("fault.subscription.notOwned");
+        }
+      };
       return request(envelope.sessionId, async (hello, check) => {
+        checkSubscription();
         const payload = envelope.payload as {
           planEnabled?: boolean;
           config?: { planEnabled?: boolean };
@@ -577,6 +604,7 @@ export function createAgentConversationTransport(
         const ack = await sendWithConversationDelayE2E(envelope, () => {
           // 即使发送本身被延迟，也只允许在原连接上行一次，绝不借换代重发。
           check();
+          checkSubscription();
           return agentService.sendConversationCommandV4({ ...workspace, ...context, envelope });
         });
         if (ack.commandId !== envelope.commandId) throw new Error("fault.command.ackMismatch");

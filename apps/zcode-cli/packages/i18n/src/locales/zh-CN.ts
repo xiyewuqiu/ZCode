@@ -7,7 +7,30 @@ export const zhCN: ZCodeCopy = {
       localeUnsupported: (value) =>
         `不支持的 --locale 值：${value}。支持的语言：en-US、zh-CN、auto。`,
     },
-    help: (version) => `zcode ${version}
+    slashCommandSummaries: {
+      help: "显示斜杠命令帮助",
+      login: "配置 Coding Plan 登录方式",
+      logout: "删除共享的 Z.AI 登录凭据",
+      compact: "压缩当前对话，可附加说明",
+      init: "创建或更新工作区 AGENTS.md 指令",
+      expert: "运行或管理专家工作流",
+      effort: "查看或切换当前会话的推理强度",
+      dwf: "列出或取消动态工作流；启用工作流后可恢复运行",
+      fork: "从工作区检查点派生新会话",
+      locale: "查看或切换界面语言",
+      mcp: "查看或管理 MCP 服务器",
+      plugins: "打开插件管理器",
+      mode: "查看或切换权限模式",
+      model: "查看或切换当前会话模型",
+      new: "在 TUI 中开始新会话",
+      resume: "选择或恢复已保存的会话",
+      rewind: "查看或恢复工作区检查点",
+      skill: "列出技能或指定下一条请求加载的技能",
+      goal: "查看或设置当前会话目标",
+      workflow: "为任务设计并启动动态工作流",
+      enhance: "增强草稿并放回编辑框，不自动提交",
+    },
+    help: (version, slashCommands = "  在 TUI 中输入 /help 查看可用命令。") => `zcode ${version}
 
 用法:
   zcode [command] [options]
@@ -15,13 +38,18 @@ export const zhCN: ZCodeCopy = {
 不传 command 时，zcode 会打开全屏 TUI。
 
 命令:
-  app-server 运行 ZCode Protocol stdio app server
-  commands   列出自定义 slash commands（\`commands list\`）
+  app-server  运行 ZCode Protocol 标准输入输出服务（别名 agent-server）
+    --stdio  使用标准输入输出；--prepare-storage  仅准备存储
+  commands [list|inspect <name>]  列出或查看自定义斜杠命令
   doctor     检查运行时和打包假设
+  help       显示命令行帮助
+  hooks trust [status|review|grant|revoke]  管理工作区钩子信任；详见 hooks trust --help
   login [zai|bigmodel]  通过浏览器授权登录
   logout     删除共享的 Z.AI 登录凭据
+  plan       管理工作区计划：create|validate|show|claim|checkpoint|fail|recover|complete|amend
+  plan run <planId> [<taskId> <actorId> <expectedVersion>] --workflow-mode onDemand
   plugins    管理插件与市场（\`plugins list|install|uninstall|enable|disable|update|validate|marketplace ...\`；别名 plugin）
-  skills     列出本地 skills（\`skills list\`）
+  skills [list|inspect <name>]  列出或查看本地技能
   tui        打开终端 UI
   version    打印 CLI 版本
 
@@ -29,6 +57,7 @@ export const zhCN: ZCodeCopy = {
   -h, --help       显示帮助
   -v, --version    显示版本
   -p, --prompt <text>  单次运行 prompt，不打开 TUI
+  --enhance <text>  增强草稿并输出结果，不启动会话
   --memory-bench   配合 --prompt 开启自动 Memory 提取并等待后退出（需已开启 Memory）
   --browser-use <mode> 启用 Browser Use backend（当前支持：headless）
   --surface <surface>  设置无头 prompt/app-server 的呈现面：terminal 或 desktop
@@ -50,29 +79,29 @@ export const zhCN: ZCodeCopy = {
   --resume <sessionId>  按 sessionId 恢复持久化 session（sess_...）
   --target <text>  在 headless 模式运行或设置 session goal
   --target-replace 替换 --target 已存在的 goal
-  --workflow-mode <mode>  prompt/TUI 的动态工作流：disabled、onDemand 或 alwaysOn（默认 disabled）
+  --workflow-mode <mode>  --prompt、--target、TUI 和 plan run 的动态工作流：disabled、onDemand 或 alwaysOn（默认 disabled）
   -c, --continue        恢复当前目录最近的 session
   --json           在支持的命令中输出机器可读 JSON
+  --output-format <text|json|stream-json>  独立 prompt 的输出格式，优先于 --json
   --no-browser     不打开浏览器，只打印 OAuth URL
   --no-color       禁用 ANSI 颜色
   --verbose        打印更多诊断信息
 
+插件选项:
+  -s, --scope <user|project>  指定插件范围
+  --available  列举插件时包含市场目录；-a, --all  禁用所有插件
+  --keep-data  卸载时保留数据；-f, --force  跳过卸载确认
+  --sparse <path>  添加市场时只检出指定路径，可重复传入
+
+接入服务:
+  zcode attach <sessionId> [--read-only]  挂接现有服务会话，退出不停止任务
+  --service --list-sessions [--json]  只读列出服务任务；挂接断线后用 /reconnect 重新观察
+  --service | --standalone  强制连接服务或独立执行；服务 -p 仅返回准入回执
+  --workspace-identity <identity> --remote-session-id <id>  远端连接（须成对）
+  服务发现：启动环境 ZCODE_EXTERNAL_API_TOKEN，可选 ZCODE_EXTERNAL_API_HOST / ZCODE_EXTERNAL_API_PORT
+
 Slash Commands:
-  /help [command]       显示 slash command 帮助
-  /login                使用 Z.AI OAuth 登录
-  /logout               删除共享的 Z.AI 登录凭据
-  /compact [instructions]  压缩当前对话
-  /expert [status|resume|stop|<task>]  运行或管理 expert workflow
-  /dwf [list|cancel|resume]  列出、取消或恢复 dynamic workflow run
-  /fork [latest|checkpointId]  从 workspace checkpoint 派生新 session
-  /mcp [list|status|connect|disconnect]  查看或管理 MCP servers
-  /mode [mode]          查看或切换权限模式：build、edit、plan、yolo 或 guarded
-  /model [id]           查看或切换当前 session 模型
-  /new                  在 TUI 中开始新 session
-  /resume [sessionId]   按 sessionId 恢复 session；省略时恢复当前 cwd 最新 session
-  /rewind [latest|checkpointId]  查看最新 checkpoint 或恢复 workspace 文件
-  /skill [name] [task]  列出 skills，或强制下一次 prompt 加载某个 skill
-  /goal [action]        查看或设置当前 session goal
+${slashCommands}
 `,
   },
   tui: {

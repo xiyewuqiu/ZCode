@@ -7,35 +7,29 @@ import type {
   ModelUsage,
   ToolCallId,
 } from "../deps.js";
+import { projectMessagesWithMediaAttachmentPaths } from "../helpers/media-attachment-path.js";
+import { logMediaBudgetProjection, projectMessagesForMediaBudget } from "../helpers/media-budget.js";
 import {
-  buildSuspiciousEmptyDiagnostics,
-  createContentFilteredModelResultError,
-  finalizeSuspiciousEmptyModelResult,
-  isContentFilteredEmptyModelResult,
-  isContextExceededFinishReason,
-  isSuspiciousEmptyModelResult,
-  logModelRequestMediaSummary,
-  logMediaBudgetProjection,
   isPdfPageLimitReference,
   logMediaCapabilityProjection,
-  normalizeStreamError,
-  normalizeModelToolCallsForRuntime,
-  projectMessagesWithMediaAttachmentPaths,
   projectMessagesForInputFormat,
-  projectMessagesForMediaBudget,
-  readRawFinishReason,
-} from "../helpers/index.js";
+} from "../helpers/media-capability.js";
+import { logModelRequestMediaSummary } from "../helpers/media-observability.js";
+import { normalizeStreamError } from "../helpers/model-errors.js";
+import { normalizeModelToolCallsForRuntime } from "../helpers/model-tool-call-validation.js";
+import { computeCachePrefixFingerprint, type CachePrefixFingerprint } from "../../context/builder.js";
 import type { RunModelTextRequestOptions, RuntimeModelTextResult } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { modelRequestTokenLimitLogContext } from "./model-token-limits.js";
-import { createModelStreamingEventQueue } from "./model-streaming-event-queue.js";
+import { createModelStreamingEventQueue } from "./model/streaming-event-queue.js";
 import {
   createTextBlock,
   getOrCreateReasoningBlock,
   getOrCreateTextBlock,
-} from "./reasoning-stream.js";
+} from "./model/stream-blocks.js";
 import { createRefreshRuntimeHeadersBeforeModelAttempt } from "./model-runtime-headers.js";
-import { isOutputTokenLimitFinishReason } from "./turn-output-token-continuation.js";
+import { validateStreamFinish } from "./model/stream-finish.js";
+import { createToolInputBuffer } from "./model/tool-input-buffer.js";
 import {
   recordRequestContextComposition,
   recordRequestContextCompositionUsage,
@@ -49,18 +43,15 @@ import {
   type ProviderToolRound,
 } from "../provider-tool-rounds/contract.js";
 
-const TOOL_INPUT_STREAM_DELTA_FALLBACK_FLUSH_CHARS = 4096;
-
-function hasToolInputLineBreak(value: string): boolean {
-  return (
-    value.includes("\n") || value.includes("\r") || value.includes("\\n") || value.includes("\\r")
-  );
+/** 只随当前请求返回，不写模型协议、历史或会话选型。 */
+export interface ModelStepTextResult extends RuntimeModelTextResult {
+  cachePrefix?: CachePrefixFingerprint;
 }
 
 export async function runModelTextRequest(
   this: AgentRuntimeInternal,
   options: RunModelTextRequestOptions,
-): Promise<RuntimeModelTextResult> {
+): Promise<ModelStepTextResult> {
   const finishAssembly = beginLocalTurnPreparation(options.traceContext, "request_assembly");
   const model = options.model;
   const executionModelSelection = {
@@ -171,6 +162,15 @@ export async function runModelTextRequest(
       traceContext: projectedOptions.traceContext,
     }),
   );
+  // 修复原因（2026-12-27）：历史中的媒体会被路径、能力和大小预算改写。两个传输分支
+  // 都在发送前对同一份最终投影取指纹，使用本次请求的执行身份，不回读当前选型。
+  const cachePrefix = projectedOptions.traceContext.attributes?.querySource === "main_turn"
+    ? computeCachePrefixFingerprint({
+        model: executionModelSelection,
+        messages: modelRequest.messages,
+        tools: modelRequest.tools,
+      })
+    : undefined;
   const contextUsageSnapshot = this.buildContextUsageSnapshot(projectedOptions);
   const contextUsageBreakdown = this.buildContextUsageBreakdownFromSnapshot(contextUsageSnapshot);
   this.logContextUsageSnapshot(projectedOptions, contextUsageSnapshot);
@@ -193,6 +193,7 @@ export async function runModelTextRequest(
     recordRequestContextCompositionUsage(this, contextUsageSnapshot.composition, result.usage);
     return {
       ...result,
+      cachePrefix,
       ...(contextUsageBreakdown.length > 0 ? { contextUsageBreakdown } : {}),
       toolCalls: normalizedToolCalls,
     };
@@ -218,10 +219,6 @@ export async function runModelTextRequest(
   const reasoningById = new Map<string, ModelReasoningContentBlock>();
   const toolCalls: ModelToolCall[] = [];
   const toolCallIds = new Set<string>();
-  const toolInputDeltaBuffers = new Map<ToolCallId, string>();
-  // 与 toolInputDeltaBuffers 同步的累积长度。用于避免每帧重新读取拼接结果的长度，
-  // 见 appendToolInputDelta 里的实测说明。
-  const toolInputDeltaBufferLengths = new Map<ToolCallId, number>();
   const providerToolRounds: ProviderToolRound[] = [];
   const providerToolStartedAt = new Map<string, number>();
   let roundStartedAt = Date.now();
@@ -254,56 +251,12 @@ export async function runModelTextRequest(
     streamingEventQueue.enqueue(payload);
     await streamingEventQueue.drain();
   };
-  const flushToolInputDelta = async (toolCallId: ToolCallId) => {
-    const delta = toolInputDeltaBuffers.get(toolCallId);
-    if (!delta) {
-      return;
-    }
-    toolInputDeltaBuffers.delete(toolCallId);
-    toolInputDeltaBufferLengths.delete(toolCallId);
-    this.logger?.debug("Model streaming tool input delta flushed", {
-      ...traceContextToLogContext(options.traceContext),
-      deltaLength: delta.length,
-      event: "model.streaming.tool_input_delta.flush",
-      module: "core.runtime",
-      toolCallId,
-    });
-    await enqueueStreamingEvent({
-      assistantMessageId: options.assistantMessageId,
-      delta,
-      done: false,
-      kind: "tool_input_delta",
-      toolCallId,
-    });
-  };
-  const flushAllToolInputDeltas = async () => {
-    for (const toolCallId of Array.from(toolInputDeltaBuffers.keys())) {
-      await flushToolInputDelta(toolCallId);
-    }
-  };
-  const appendToolInputDelta = async (toolCallId: ToolCallId, delta: string) => {
-    if (!delta) {
-      return;
-    }
-    const prefixLength = toolInputDeltaBufferLengths.get(toolCallId) ?? 0;
-    const nextLength = prefixLength + delta.length;
-    toolInputDeltaBuffers.set(toolCallId, `${toolInputDeltaBuffers.get(toolCallId) ?? ""}${delta}`);
-    toolInputDeltaBufferLengths.set(toolCallId, nextLength);
-    // 修复原因（实测）：改前对「已累积全文 + 新 delta」做四次全串扫描，整个工具参数流是
-    // O(总长度²)。但缓冲区一旦出现换行就会立刻 flush，所以进入本轮时 prefix 必然不含换行，
-    // 「prefix + delta 含换行」等价于「delta 含换行」——只扫新 delta 即可，语义完全等价。
-    // 长度判定原来靠 next.length，这里用累加的长度省掉一次拼接结果的读取。
-    // 实测（Write 工具参数流，4 字符/token）：4KB 485→62µs、20KB 2288→309µs、59KB 6835→851µs。
-    if (
-      hasToolInputLineBreak(delta) ||
-      nextLength >= TOOL_INPUT_STREAM_DELTA_FALLBACK_FLUSH_CHARS
-    ) {
-      // 实验原因：Write/Edit 的行数体验依赖 content 换行尽快到 UI。
-      // 这里遇到真实/JSON 转义换行就 flush，同时保留超长单行兜底，
-      // 避免没有换行的参数一直缓冲到 tool_input_end。
-      await flushToolInputDelta(toolCallId);
-    }
-  };
+  const {
+    appendToolInputDelta,
+    flushAllToolInputDeltas,
+    flushToolInputDelta,
+    resetToolInputDelta,
+  } = createToolInputBuffer(this, options, enqueueStreamingEvent);
 
   const modelStream = runWithModelInvocationContext(modelInvocationContext, () =>
     model.streamText(modelRequest),
@@ -444,8 +397,7 @@ export async function runModelTextRequest(
         // 不从参数 delta 推测执行目标，也不为展示身份调整模型流或工具调度时序。
         case "tool_input_start": {
           const toolCallId = event.id as ToolCallId;
-          toolInputDeltaBuffers.delete(toolCallId);
-          toolInputDeltaBufferLengths.delete(toolCallId);
+          resetToolInputDelta(toolCallId);
           if (!toolBlockIndexById.has(event.id)) {
             toolBlockIndexById.set(event.id, allocateBlockIndex());
           }
@@ -647,82 +599,19 @@ export async function runModelTextRequest(
     publishStreamSnapshot();
   }
 
-  const rawFinishReason = readRawFinishReason(providerMetadata);
-  const outputTokenLimit = isOutputTokenLimitFinishReason(finishReason, rawFinishReason);
-  // 与 turn 层同一口径：已切成前序轮次的服务端内置工具不算本 step 的调用，超窗仍要交给 Reactive Compact。
-  const contextExceeded =
-    toolCalls.every((toolCall) =>
-      providerToolRounds.some((round) => round.toolCall.id === toolCall.id),
-    ) &&
-    !outputTokenLimit &&
-    isContextExceededFinishReason(finishReason, rawFinishReason);
-  if (contextExceeded) {
-    // 这里若把 HTTP 200 + finish metadata 提前抛成流异常，会先被通用断流恢复接管，
-    // 从而绕过 turn 层的 Reactive Compact。保留原始结果，由 turn 层统一处理超窗语义。
-    this.logger?.warn("Model stream ended with provider context overflow", {
-      ...traceContextToLogContext(options.traceContext),
-      event: "model.runtime.stream.context_exceeded",
-      finishReason,
-      module: "core.runtime",
-      modelProviderId: executionModelSelection.providerId,
-      modelId: executionModelSelection.modelId,
-      rawFinishReason,
-      textLength: text.length,
-      toolCallCount: toolCalls.length,
-    });
-  }
-
-  if (
-    isContentFilteredEmptyModelResult(finishReason, rawFinishReason, text.length, toolCalls.length)
-  ) {
-    this.logger?.warn("Model stream was blocked by provider content filter", {
-      ...traceContextToLogContext(options.traceContext),
-      event: "model.runtime.stream.content_filtered",
-      finishReason,
-      module: "core.runtime",
-      modelProviderId: executionModelSelection.providerId,
-      modelId: executionModelSelection.modelId,
-      rawFinishReason,
-    });
-    throw createContentFilteredModelResultError({
-      finishReason,
-      model: executionModelSelection,
-      rawFinishReason,
-    });
-  }
-
-  // 流在只发出 start/prelude 后以 finishReason=unknown 结束时，会被记到 turn-model-step
-  // 的 suspicious empty。这里在返回 result 前再扫一遍 providerMetadata/空 completion。
-  if (
-    !contextExceeded &&
-    !outputTokenLimit &&
-    isSuspiciousEmptyModelResult(finishReason, text.length, toolCalls.length, usage)
-  ) {
-    // zcode-plan 常返回 HTTP 200 空 SSE，需在抛错前打出 finish/providerMetadata 摘要，避免只能看到 UI 泛化文案。
-    this.logger?.warn("Model stream ended with suspicious empty completion", {
-      ...traceContextToLogContext(options.traceContext),
-      event: "model.runtime.stream.suspicious_empty",
-      module: "core.runtime",
-      modelProviderId: executionModelSelection.providerId,
-      modelId: executionModelSelection.modelId,
-      textLength: text.length,
-      toolCallCount: toolCalls.length,
-      ...buildSuspiciousEmptyDiagnostics({
-        finishReason,
-        providerMetadata,
-        rawFinishReason,
-      }),
-    });
-    finalizeSuspiciousEmptyModelResult({
-      finishReason,
-      model: executionModelSelection,
-      providerMetadata,
-      rawFinishReason,
-    });
-  }
-
+  validateStreamFinish(this, {
+    executionModelSelection,
+    finishReason,
+    providerMetadata,
+    providerToolRounds,
+    text,
+    toolCalls,
+    traceContext: options.traceContext,
+    usage,
+  });
   recordRequestContextCompositionUsage(this, contextUsageSnapshot.composition, usage);
   return {
+    cachePrefix,
     ...(contextUsageBreakdown.length > 0 ? { contextUsageBreakdown } : {}),
     finishReason,
     providerMetadata,

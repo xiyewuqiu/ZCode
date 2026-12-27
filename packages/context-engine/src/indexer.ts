@@ -19,11 +19,10 @@ import type {
 } from "./contract.js";
 import { yieldToEventLoop } from "./async.js";
 import { commitFileWritesInBatches } from "./batchedWrites.js";
-import { reconcileEdgeTargets } from "./edgeReconcile.js";
-import { rebuildEdgesForSubset, rebuildWorkspaceEdges } from "./edgeGraph.js";
+import { rebuildEdgesAfterPass } from "./edgeGraph.js";
 import type { ExtractedReferenceDraft } from "./extract/index.js";
 import { ensureStructuralFileSummaries } from "./fileSummaryQueue.js";
-import { runFullIndexPass, type FullIndexRunDeps } from "./fullIndexRun.js";
+import { runFullIndexPass } from "./fullIndexRun.js";
 import { processWorkspaceFile } from "./fileProcessor.js";
 import { executeHybridQuery } from "./hybridQuery.js";
 import { resolveWorkspaceIndexKey } from "./indexRegistry.js";
@@ -33,7 +32,7 @@ import { LineageIndexer } from "./lineage/indexer.js";
 import { toWorkspaceRelative } from "./paths.js";
 import { buildRepoMapFromStore } from "./repoMap.js";
 import { CONTEXT_BUILD_STATE_META_KEY, ContextSqliteStore, type UpsertFilePayload } from "./sqliteStore.js";
-import { loadAllSymbolsGroupedByFile, readIndexRecoverySnapshot } from "./sqliteQueries.js";
+import { readIndexRecoverySnapshot } from "./sqliteQueries.js";
 import { buildContextStatusSnapshot, computeIndexBytes, countDegradedFiles } from "./statusSnapshot.js";
 import { traceReferencesFromStore } from "./traceReferences.js";
 import { processVectorQueue } from "./vectorQueue.js";
@@ -51,7 +50,6 @@ const NOOP_LOGGER: ContextEngineLogger = {
 
 type IndexMarker = ReturnType<ContextSqliteStore["getIndexMarker"]>;
 type References = Map<string, ExtractedReferenceDraft[]>;
-type EdgeChanges = Parameters<FullIndexRunDeps["rebuildEdges"]>[0];
 
 class WorkspaceState extends WorkspaceIndexRuns {
   store?: ContextSqliteStore;
@@ -173,11 +171,8 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
 
   queryContext(input: ContextQueryInput): Promise<ContextQueryResult> {
     const exact = input.mode === "literal" || input.mode === "regex";
-    return this.read(input.workspacePath, (state, ready) => executeHybridQuery(state.store, input, {
-      // 暂停/取消只撤销写入代；此时新发起的精确读取仍可扫盘，并且必须能在 dispose 时终止。
-      signal: exact
-        ? (state.suppressed ? state.disposalSignal : state.signal)
-        : AbortSignal.any([state.signal, this.vectorConfig.signal, this.rerankConfig.signal]),
+    return this.read(input.workspacePath, (state, ready, activeSignal) => executeHybridQuery(state.store, input, {
+      signal: exact ? activeSignal : AbortSignal.any([state.signal, this.vectorConfig.signal, this.rerankConfig.signal]),
       // 半库只读已有词法/图数据，不能为了失去完成凭据的向量阻塞首查。
       embeddingProvider: ready ? this.embeddingProvider : null,
       rerankProvider: ready ? this.rerankProvider : null,
@@ -192,31 +187,17 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
   }
 
   getRepoSymbolMap(input: RepoMapInput, signal?: AbortSignal): Promise<RepoMapResult> {
-    const requestSignal = combineSignals(input.signal, signal);
-    return this.read(
-      input.workspacePath,
-      (_state, _ready, activeSignal) => buildRepoMapFromStore(
-        _state.store,
-        input,
-        this.logger,
-        activeSignal,
-      ),
-      "code",
-      requestSignal,
-    );
+    // 修复原因（2026-12-27）：共享 DTO 不承载 AbortSignal，单次地图与引用查询只认内核第二参数。
+    return this.read(input.workspacePath, (state, _ready, activeSignal) =>
+      buildRepoMapFromStore(state.store, input, this.logger, activeSignal), "code", signal);
   }
 
   traceReferences(
     input: ContextTraceReferencesInput,
     signal?: AbortSignal,
   ): Promise<ContextTraceReferencesResult> {
-    const requestSignal = combineSignals(input.signal, signal);
-    return this.read(
-      input.workspacePath,
-      (_state, _ready, activeSignal) => traceReferencesFromStore(_state.store, input, activeSignal),
-      "code",
-      requestSignal,
-    );
+    return this.read(input.workspacePath, (state, _ready, activeSignal) =>
+      traceReferencesFromStore(state.store, input, activeSignal), "code", signal);
   }
 
   private async read<T>(
@@ -237,7 +218,9 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
       const marker = source === "code" ? this.readMarker(state) : null;
       if (marker) this.beforeQuery(state, marker);
       // beforeQuery 可能同步准入了新的全量并轮换运行令牌；查询必须绑定准入后的当前令牌。
-      const activeSignal = requestSignal ? AbortSignal.any([state.signal, requestSignal]) : state.signal;
+      // 修复原因（2026-12-27）：抑制写入时旧令牌已撤销，新只读请求仍须可查已提交行，dispose 才终止它们。
+      const lifetime = state.suppressed ? state.disposalSignal : state.signal;
+      const activeSignal = requestSignal ? AbortSignal.any([lifetime, requestSignal]) : lifetime;
       return await query(state, marker?.complete === true, activeSignal);
     } finally {
       this.readers.delete(reader.promise);
@@ -313,7 +296,9 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
       const interrupted = state.suppressed;
       const marker = this.readMarker(state);
       state.allow();
-      if (!marker.complete || (state.failure && !state.hasPending)) state.requestFull();
+      // 修复原因（2026-12-27）：取消会丢掉失败批次归还的路径，诊断不能让空队列再次全扫。
+      // 真正被打断的批次由 allow 还原意图；仅未完成代还需显式接管。
+      if (!marker.complete) state.requestFull();
       // 代码已就绪时没有下一次全量替我们重启被暂停的 Git 任务；普通保存不打断它。
       if (interrupted && !state.fullPending) this.refreshLineage(state, state.signal);
       if (state.hasPending) this.startBackground(state);
@@ -571,7 +556,13 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
       onScanError: (error) => {
         if (!signal.aborted) this.logger.warn("context-engine: workspace scan failed", error);
       },
-      rebuildEdges: (input) => this.rebuildEdgesAfterPass(state, refs, signal, input),
+      rebuildEdges: (changes) => rebuildEdgesAfterPass({
+        workspacePath: state.workspacePath,
+        store: state.store,
+        refsByFile: refs,
+        logger: this.logger,
+        ...changes,
+      }),
     });
     return result.completed ? result.generation : undefined;
   }
@@ -671,7 +662,11 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
         if (recovered.length) store.runTransaction(() => updateFailedPaths(store, recovered, false), isCurrent);
         return marker.generation;
       }
-      await this.rebuildEdgesAfterPass(state, refs, signal, {
+      await rebuildEdgesAfterPass({
+        workspacePath,
+        store,
+        refsByFile: refs,
+        logger: this.logger,
         updatedFiles: toUpsert.map((payload) => payload.meta.filePath),
         removedFiles: toDelete,
         shouldRebuildAll: false,
@@ -697,43 +692,6 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
         this.logger.warn("context-engine: cannot persist incremental index error", persistError);
       }
       throw error;
-    }
-  }
-
-  private async rebuildEdgesAfterPass(
-    state: LoadedWorkspace,
-    refsByFile: References,
-    signal: AbortSignal,
-    input: EdgeChanges,
-  ): Promise<void> {
-    const isInterrupted = () => signal.aborted || Boolean(input.isInterrupted?.());
-    const changedFiles = [...input.updatedFiles, ...input.removedFiles];
-    if (isInterrupted() || (!changedFiles.length && !input.shouldRebuildAll)) return;
-    const { workspacePath, store } = state;
-    const edgeInput = {
-      workspacePath,
-      store,
-      refsByFile,
-      logger: this.logger,
-      knownGoModulePath: store.getMeta("go_module_path"),
-      isInterrupted,
-    };
-    if (input.shouldRebuildAll) {
-      await rebuildWorkspaceEdges(edgeInput);
-      if (isInterrupted() || changedFiles.length === 0) return;
-      // 大批量修改也会走整图分支，但它只替换 refs 已知的源文件。仅当全部文件均已解析，
-      // 才能跳过未变调用方的目标重绑，避免用同名导出的推断覆盖显式 import。
-      // complete 前的持久标记仍可能属于上次截断，或在首建时尚不存在；沿用本次全扫的覆盖结论。
-      if (input.fullScanTruncated === false && store.getMeta("failed_file_count") === "0" &&
-          refsByFile.size === store.getStats().fileCount) return;
-    }
-    const symbolsByFile = loadAllSymbolsGroupedByFile(store);
-    if (!input.shouldRebuildAll && input.updatedFiles.length > 0) {
-      await rebuildEdgesForSubset({ ...edgeInput, sourceFiles: input.updatedFiles, symbolsByFile });
-    }
-    // 配置解析会让出执行权；暂停或外部抢代可能恰好发生在子集写入和重绑之间。
-    if (!isInterrupted() && changedFiles.length > 0) {
-      reconcileEdgeTargets({ store, symbolsByFile, changedFiles, isInterrupted });
     }
   }
 
@@ -815,13 +773,6 @@ export class ContextIndexer implements ContextEngine, ContextIndexLifecycle {
       this.logger.warn("context-engine: status listener failed", error);
     }
   }
-}
-
-function combineSignals(...signals: Array<AbortSignal | undefined>): AbortSignal | undefined {
-  const active = signals.filter((signal): signal is AbortSignal => signal !== undefined);
-  if (active.length === 0) return undefined;
-  if (active.length === 1) return active[0];
-  return AbortSignal.any(active);
 }
 
 function errorMessage(error: unknown): string {

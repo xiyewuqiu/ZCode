@@ -607,9 +607,10 @@ V4 `forkAssistant` 可带 `targetCwd: { cwd, childSessionId, worktreeCreation }`
 
 ```text
 生命周期独占登记（禁止并发准入）→ 新 Runtime.resumeFromStore({ coldRecoveryOwner: true })
-  → 固定本 session 已接纳输入与旧排队、待审批快照 → 重建历史、按原身份查回执
+  → 固定本 session 已接纳输入与旧排队、待审批快照及持久执行边界 → 重建历史、按原身份查回执
   → 仅对 admitted 做条件结算并核对终态 → 退役旧队列投影 → session_resumed.recovery → 开放新准入
 非独占恢复 / fork 初始化 / 已打开的 Runtime → historyOnly，不扫账本、不裁决在途执行
+子代理预留 → 传入已物化历史和本次执行配置（未传 coldRecoveryOwner）→ historyOnly，不由预留推断冷恢复权
 ```
 
 `coldRecoveryOwner` 仅是 CLI 内部调用参数，不能从命令正文、trace、时钟、旧事件缺席或目录相同推断。执行归属由上层生命周期保障；Core 不转让 lease，不重建 runner、审批、编辑锁、预留或自动执行队列。只有独占冷恢复才读取并结算 `session_input`，普通重读、fork 初始化、已打开 Runtime 都不得退役队列投影或写账本。存储读取或必要结算失败时不宣布成功。`session_resumed` 保留原字段，附加 `recovery`，不增加共享协议事件：
@@ -622,7 +623,13 @@ V4 `forkAssistant` 可带 `targetCwd: { cwd, childSessionId, worktreeCreation }`
 - `retiredSteerInputCount` 只计实际摘除的旧队列项。仅有排队事件、查无账本行时列为 `unconfirmedQueue`（输入与目标轮 ID），不造接纳或可重发凭据。旧 `pendingApprovals` 只留请求和调用身份，不代替用户决定或重建审批；待审批调用不能判为安全。暖恢复和新准入不参与清扫。
 - `unknownEffects`：无终态回执的 `pending` / `running` 调用和服务端中断占位，除明确安全的只读调用外，按原消息、part、调用与轮次标记外部效果未知。同号但工具、声明位置或参数冲突的回执不得覆盖未决调用。未知副作用、未决输入、孤立排队或旧审批令冷恢复 `requiresConfirmation: true`。不改写历史结果；在模型上下文中明确要求先核实、征得确认再重试。没有 `time.completed` 的 assistant 不作为成功证据。
 
-回归验收：混合成功、报错与中断工具，同号不同参数、服务端占位、旧审批、纯事件队列、回退及 fork 回执隔离、部分结算后重开、暖恢复不查账、并发替换与无主键查询时条件写落空。验证原投递身份与正文隔离，打开时模型、工具和新准入调用均为零。
+- `checkpoint` 仅在独占开局读取 `runtime/recovery_checkpoint` v1。不读取为 `notRead`，旧库无行为 `missing`；格式、归属或唯一性错误为 `invalid`；分支代号、最后真实输入、所属 assistant 或其工具身份和持久状态不符为 `stale`；全部核对为 `verified`。无有效证据仍恢复历史，不以时间或显示文本补凭据，不把旧轮终态归给新轮。
+- `state` 单独说明分支代号、执行配置来源（持久值、调用方覆盖、回退、无效）及 todo/target 是否实际读到。读取失败与持久空列表或无目标不同；仍可恢复 transcript。`execution.status` 从不裁决的 `notEvaluated`、无可信边界的 `unverified` 到有证据的 `interrupted`、`completed`、`failed`、`cancelled`，指旧轮情况，不代表原 runner 复活；工具回执缺失时不能凭用量宣布成功。`running`、`completed`、`error`、`cancelled` 用量都要按同会话、同轮、同真实用户父消息、调用 ID 和工具名核对本地分片，接受本轮较早 assistant 的真实回执；其他轮、其他父消息、fork 或 provider 同号结果不能代签。终态用量没有对应终态回执时，整轮不得判为完成，未知效果须显式确认且不得重试；没有对应分片时只留原轮次与调用 ID，不造消息或分片 ID。
+- `retryableSteps` 只是人工重新发起的只读步骤候选，不是整轮重试许可。除 `safeToContinue` 外，还须核对本轮检查点、同一唯一声明、落库时只读无副作用且无审批的工具用量、原 `promoted` 输入与唯一真实回执、命令类型、原请求身份和接纳序号。缺失、歧义、旧分支、已终结、取消或有待确认风险均不给出候选。`execution.requiresExplicitConfirmation` 与 `requiresConfirmation` 一致；模型提示不能替用户确认，打开不调用 `retryTurn`，需要重复动作时由用户核实后明确发起。
+
+- 旧协议 `session.resumed` 只白名单映射原 schema 的计数、目录、目标及 `recovery` 内 `history`、`safeToContinue`、`acceptedIntents`、`unknownEffects`、`reconciledInputCount`。无消息或分片身份的未知效果按旧协议缺标识规则以空串保留并带 `requiresConfirmation: true`，不造 ID、不列为安全；存在待确认风险时不推荐续跑。验收：扩展内部事件和旧版无恢复字段事件都能通过整条旧事件严格解析，原事件不变，检查点及内部候选不外泄。
+
+回归验收：清空旧事件后恢复持久审批和孤立工具；有无原命令凭据、同号冲突、分支切换、失效检查点、状态读取降级和暖重读；混合成功、报错与中断工具，同号不同参数、服务端占位、旧审批、纯事件队列、回退及 fork 回执隔离、部分结算后重开、暖恢复不查账、并发替换与无主键查询时条件写落空。验证原投递身份与正文隔离，打开时模型、工具和新准入调用均为零。
 
 - session 有 `time_compacting`：清掉并重新判断是否需要 compact。
 - session 有 `revert`：展示可 cleanup / unrevert 的状态。

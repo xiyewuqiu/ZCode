@@ -109,3 +109,43 @@ export {
   pendingUserInputToViewModel,
   type V4UserInputViewModel,
 } from "@/v4/pendingInteractionAdapter.js";
+
+// Composer 的公开入口只转出既有 owner 的命令与投影，不在 barrel 中创建第二份草稿状态。
+export {
+  V4_DRAFT_SCOPE_ROOT,
+  bindPendingTaskDraft,
+  clearV4ComposerDraft,
+  clearV4ComposerDraftTaskGroup,
+  completePendingTaskDraft,
+  composerScopeKey,
+  ensurePendingTaskDraft,
+  getV4ComposerDraftStorageKey,
+  markPendingTaskDraftCommand,
+  persistV4ComposerDraft,
+  readComposerWorkspaceScope,
+  readPendingTaskDraft,
+  readV4ComposerDraft,
+  releasePendingTaskDraftCommand,
+  rememberComposerWorkspaceScope,
+  resolveComposerScope,
+} from "./composer/composerDraftStore.js";
+export type {
+  ComposerScope,
+  PendingTaskDraft,
+  V4ComposerDraft,
+} from "./composer/composerDraftStore.js";
+export {
+  SESSION_MODEL_UNAVAILABLE_ERROR_CODE,
+  createComposerSubmissionConfig,
+  resolveSessionModelUnavailable,
+} from "./composer/composerSubmissionConfig.js";
+export type {
+  ComposerSubmissionConfig,
+  SessionModelUnavailable,
+} from "./composer/composerSubmissionConfig.js";
+export {
+  countComposerPromptContexts,
+  parseComposerPromptContexts,
+  serializeComposerPromptContexts,
+} from "./composer/composerPromptContexts.js";
+export type { ComposerPromptContexts } from "./composer/composerPromptContexts.js";

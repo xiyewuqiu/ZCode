@@ -28,6 +28,7 @@
  */
 
 import { Event, Emitter, IDisposable, DisposableStore } from "./foundation.js";
+import { RPCErrorCode, RPCErrorMessage, createRPCError } from "./errors.js";
 import { IChannel, IServerChannel } from "./channels.js";
 
 // ============================================================================
@@ -79,7 +80,10 @@ export namespace ProxyChannel {
           }
         }
 
-        throw new Error(`Event not found: ${event}`);
+        throw createRPCError(
+          RPCErrorCode.ProxyEventNotFound,
+          RPCErrorMessage.ProxyEventNotFound(event),
+        );
       },
 
       call<T>(_ctx: TContext, command: string, args?: any[]): Promise<T> {
@@ -91,7 +95,10 @@ export namespace ProxyChannel {
           }
           return result;
         }
-        throw new Error(proxyMethodNotFoundMessage(command));
+        throw createRPCError(
+          RPCErrorCode.ProxyMethodNotFound,
+          proxyMethodNotFoundMessage(command),
+        );
       },
     };
   }

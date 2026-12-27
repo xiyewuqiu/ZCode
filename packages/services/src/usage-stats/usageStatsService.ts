@@ -1,5 +1,5 @@
 import type { AppUsageRequest, AppUsageSnapshot } from "@zcode/shared";
-import type { IZCodeAgentService } from "../zcode-agent/zcodeAgent.js";
+import type { IZCodeAgentService } from "../zcode-agent/index.js";
 import type { IUsageStatsService } from "./usageStats.js";
 
 interface UsageStatsServiceDependencies {

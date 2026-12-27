@@ -1,5 +1,7 @@
 # Visualize 源文件的会话展示
 
+> 状态：[源路径识别](../../packages/ui/src/gen-ui/domain/sourceFiles.ts)与[摘要投影](../../packages/ui/src/v4/ConversationFileSummaryPanel.tsx)已有实现（2026-12-27）。本文只管展示去重，不改变真实文件变更、撤销范围或[文件读取授权](./gen-ui-output-directory.md)。
+
 ## 行为
 
 有效 visualize 引用的 HTML 是内联可视化的源文件。会话轮尾不再为同一文件显示
@@ -43,6 +45,4 @@ CLI 原始变更轨迹、持久化数据、撤销预检和 apply 不修改。混
 | 异步详情、旧请求晚到、终态/撤销状态变化、读取失败 | 不闪回源文件统计，不使用旧详情；失败保留原入口 |
 | 390px / 桌面、深浅主题、手机 compact 模式         | 过滤语义一致，普通文件仍可展开查看             |
 
-单测覆盖卡片候选、摘要异步投影及轮尾接线；现有
-`node packages/desktop/scripts/gen-ui-e2e.mjs` 使用真实 Electron、Gen UI 沙箱与文件摘要
-组件验证显示和展开行为。夹具不代表真实 SSH 或手机网络恢复验证。
+[Electron 文件摘要夹具](../../packages/desktop/scripts/gen-ui-fixture/file-summary-checks.ts)用于验证卡片去重、异步投影、轮尾显示与展开；另须确认撤销仍使用原始变更。夹具不能代表真实 SSH 或手机网络恢复。

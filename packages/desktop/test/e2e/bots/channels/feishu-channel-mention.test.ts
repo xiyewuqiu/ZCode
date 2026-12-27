@@ -126,7 +126,25 @@ describe("BOT-E2E-MN-01 native channel mentions", () => {
           return record(input, init);
         };
         const botId = `${provider}-native-${topic}`;
-        const h = createBotsServiceHarness({ config: createFeishuConfig(provider, botId) });
+        const config = createFeishuConfig(provider, botId);
+        const taskChanges: string[] = [];
+        const h = createBotsServiceHarness({
+          config,
+          broadcastService: {
+            send: async (message) => {
+              const event = (message as { payload?: { event?: unknown } }).payload?.event;
+              if (typeof event === "string") taskChanges.push(event);
+            },
+          },
+        });
+        const stops: unknown[] = [];
+        const topicStops: unknown[] = [];
+        h.zcodeTaskService.stopGeneration = async (params: unknown) => {
+          stops.push(params);
+        };
+        h.zcodeTaskService.stopBotTopicExecution = async (params: unknown) => {
+          topicStops.push(params);
+        };
         h.zcodeTaskService.readBotTopicExecution = async () => undefined;
         h.zcodeTaskService.invalidateBotTopicInputs = async () => undefined;
         h.zcodeTaskService.submitBotGroupInput = async (params: { commandId: string }) => ({
@@ -514,23 +532,101 @@ describe("BOT-E2E-MN-01 native channel mentions", () => {
               (await readInputs()).some((entry) => entry.source.messageId === "om_bot_resumed"),
             ).toBe(true);
           }
-          // 停止仍更新执行状态，但群主聊天和话题都不能再发送停止通知或状态卡。
-          const stopActor = {
-            ...actor,
-            providerMessageId: "om_stop",
-            ...(topic ? { threadId: "omt_native", rootMessageId: "om_root" } : {}),
+          const target = {
+            taskId: state.activeTaskId!,
+            workspacePath: state.workspacePath,
+            workspaceIdentity: state.workspaceIdentity,
+          };
+          const stop = (providerMessageId: string, mentionedBot = true) =>
+            h.service.handleInboundMessage({
+              botId,
+              actor: {
+                ...actor,
+                providerMessageId,
+                ...(topic ? { threadId: "omt_native", rootMessageId: "om_root" } : {}),
+              },
+              mentionedBot,
+              text: "/stop",
+            });
+          const notExecuted = (replyToMessageId: string) => [
+            {
+              botId,
+              provider,
+              providerUserId: actor.chatId,
+              replyToMessageId,
+              mentionedUserIds: [actor.providerUserId],
+              text: "未执行停止：无法确认原来的执行轮次，请查看任务状态。",
+            },
+          ];
+          const reads: unknown[] = [];
+          const invalidations: unknown[] = [];
+          const execution = { sourceCommandId: inputId, executionId: "e2e-execution-1" };
+          let foreground = topic ? undefined : execution;
+          h.zcodeTaskService.readBotTopicExecution = async (params: unknown) => {
+            reads.push(params);
+            return foreground;
+          };
+          h.zcodeTaskService.invalidateBotTopicInputs = async (params: unknown) => {
+            invalidations.push(params);
           };
           requests.length = 0;
-          expect(
-            await h.service.handleInboundMessage({ botId, actor: stopActor, text: "/stop" }),
-          ).toEqual([]);
-          for (const { listener } of h.subscriptions) {
-            await listener({
-              type: "task_complete",
-              taskId: state.activeTaskId!,
-              inputId,
-              stopReason: "cancelled",
-            } as Parameters<typeof listener>[0]);
+          taskChanges.length = 0;
+          if (topic) {
+            // 话题没有前台执行时仍要取消准备中的输入，不能套用主聊天的拒绝规则。
+            expect(await stop("om_stop_preparation")).toEqual([]);
+            expect(invalidations).toEqual([target]);
+            expect(reads).toEqual([target]);
+            foreground = execution;
+          } else {
+            // admission 不等于已观察到执行。即使此刻查询能拿到 E1，命令也不能补查。
+            expect(await stop("om_stop_unmentioned", false)).toEqual([]);
+            expect(await stop("om_stop_no_run")).toEqual(notExecuted("om_stop_no_run"));
+            expect(reads).toEqual([]);
+            expect(taskChanges).toEqual([]);
+          }
+          expect(stops).toEqual([]);
+          expect(topicStops).toEqual([]);
+          expect(h.subscriptions).toHaveLength(1);
+          const { listener } = h.subscriptions[0]!;
+          const run = { taskId: target.taskId, inputId, traceId: "e2e-stop-trace" };
+          await listener({
+            ...run,
+            type: "task_run_started",
+            startedAt: Date.now(),
+          } as Parameters<typeof listener>[0]);
+          expect(reads).toEqual([target]);
+          if (!topic) {
+            // 旧群仍记录原 owner，但机器人已经换绑：入站应静默，不能泄露目标或执行控制。
+            config.bots[0]!.providerUserId = "ou_rebound_owner";
+            try {
+              expect(await stop("om_stop_revoked")).toEqual([]);
+            } finally {
+              config.bots[0]!.providerUserId = actor.providerUserId;
+            }
+            expect(stops).toEqual([]);
+            foreground = { sourceCommandId: "new-input", executionId: "e2e-execution-2" };
+          }
+          taskChanges.length = 0;
+          expect(await stop("om_stop")).toEqual([]);
+          expect(reads).toEqual(topic ? [target, target] : [target]);
+          expect(invalidations).toEqual(topic ? [target, target] : []);
+          expect(topicStops).toEqual(topic ? [{ ...target, executionId: execution.executionId }] : []);
+          expect(stops).toEqual(
+            topic ? [] : [{ taskId: target.taskId, expectedForegroundExecutionId: execution.executionId }],
+          );
+          expect(taskChanges).toEqual(["updated"]);
+          await listener({
+            ...run,
+            type: "task_complete",
+            stopReason: "cancelled",
+          } as Parameters<typeof listener>[0]);
+          expect(taskChanges).toEqual(["updated", "completed"]);
+          if (!topic) {
+            expect(await stop("om_stop_finished")).toEqual(notExecuted("om_stop_finished"));
+            expect(reads).toEqual([target]);
+            expect(stops).toEqual([
+              { taskId: target.taskId, expectedForegroundExecutionId: execution.executionId },
+            ]);
           }
           expect(
             requests.filter(

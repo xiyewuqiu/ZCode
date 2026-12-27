@@ -1,22 +1,7 @@
 "use client";
 
 import { useControllableState } from "@radix-ui/react-use-controllable-state";
-import { Button } from "../ui/button.js";
-import {
-  Command,
-  CommandEmpty,
-  CommandInput,
-  CommandItem,
-  CommandList,
-} from "../ui/command.js";
-import {
-  Popover,
-  PopoverContent,
-  PopoverTrigger,
-} from "../ui/popover.js";
-import { cn } from "../lib/utils.js";
 import { ChevronsUpDownIcon } from "lucide-react";
-import type { ComponentProps, ReactNode } from "react";
 import {
   createContext,
   useCallback,
@@ -25,8 +10,20 @@ import {
   useMemo,
   useRef,
   useState,
+  type ComponentProps,
+  type ReactNode,
 } from "react";
-import { logger } from "@/logger.js";
+import { cn } from "@/components/lib/utils.js";
+import { Button } from "@/components/ui/button.js";
+import {
+  Command,
+  CommandEmpty,
+  CommandInput,
+  CommandItem,
+  CommandList,
+} from "@/components/ui/command.js";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover.js";
+import { getLogErrorName, logger } from "@/logger.js";
 
 const deviceIdRegex = /\(([\da-fA-F]{4}:[\da-fA-F]{4})\)$/;
 
@@ -50,6 +47,12 @@ const MicSelectorContext = createContext<MicSelectorContextType>({
   width: 200,
 });
 
+function reportDeviceLoadError(error: unknown, setError: (message: string) => void): void {
+  const message = error instanceof Error ? error.message : "Failed to get audio devices";
+  setError(message);
+  logger.warn("[MicSelector] 获取音频设备失败", { errorName: getLogErrorName(error) });
+}
+
 export const useAudioDevices = () => {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
   const [loading, setLoading] = useState(true);
@@ -67,14 +70,8 @@ export const useAudioDevices = () => {
       );
 
       setDevices(audioInputs);
-    } catch (caughtError) {
-      const message =
-        caughtError instanceof Error
-          ? caughtError.message
-          : "Failed to get audio devices";
-
-      setError(message);
-      logger.error("Error getting audio devices:", message);
+    } catch (error) {
+      reportDeviceLoadError(error, setError);
     } finally {
       setLoading(false);
     }
@@ -104,14 +101,8 @@ export const useAudioDevices = () => {
 
       setDevices(audioInputs);
       setHasPermission(true);
-    } catch (caughtError) {
-      const message =
-        caughtError instanceof Error
-          ? caughtError.message
-          : "Failed to get audio devices";
-
-      setError(message);
-      logger.error("Error getting audio devices:", message);
+    } catch (error) {
+      reportDeviceLoadError(error, setError);
     } finally {
       setLoading(false);
     }

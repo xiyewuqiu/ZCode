@@ -3,10 +3,13 @@
 // 单一事实源：第三方客户端与服务端（stdio/HTTP 双 transport）共享同一份 schema / 能力 / 协商规则。
 // 注意：这里刻意不复用旧 zcode-hello 或 v4 hello/clientHello 信封，避免内部协议演进污染外部契约。
 import { z } from "zod";
+import { opaqueProtocolIdSchema } from "../zcode-protocol-v4/core.js";
 
-export const EXTERNAL_API_PROTOCOL_VERSION = 1 as const;
+export const EXTERNAL_API_PROTOCOL_VERSION = 2 as const;
 export const EXTERNAL_API_MIN_PROTOCOL_VERSION = 1 as const;
-export const EXTERNAL_API_MAX_PROTOCOL_VERSION = 1 as const;
+export const EXTERNAL_API_MAX_PROTOCOL_VERSION = EXTERNAL_API_PROTOCOL_VERSION;
+/** v1 的 sessions.write 包含无目标 stop；不可拆分授权，更不能把旧请求改投当前轮。 */
+export const EXTERNAL_API_SESSIONS_WRITE_MIN_VERSION = 2 as const;
 
 export const EXTERNAL_API_METHODS = {
   serverInfo: "server/info",
@@ -70,8 +73,11 @@ export const externalApiErrorSchema = z
   .strict();
 export type ExternalApiError = z.infer<typeof externalApiErrorSchema>;
 
+// 修复原因（2026-12-27）：trim 会把旧目标或幂等键改写成另一条有效操作。请求保留原上限，
+// 响应里原本无长度上限的历史标识只校验原串，不能用新请求的限制截断旧记录。
+const externalId = opaqueProtocolIdSchema.max(256);
 export const externalApiRequestIdSchema = z.union([
-  z.string().min(1).max(128),
+  opaqueProtocolIdSchema.max(128),
   z.number().int(),
 ]);
 export type ExternalApiRequestId = z.infer<typeof externalApiRequestIdSchema>;
@@ -85,7 +91,7 @@ export const externalApiHelloMessageSchema = z
     protocolVersion: z.number().int().positive().max(1_000_000),
     // 缺省 = protocolVersion；仅当客户端允许降级时显式给小值。
     minProtocolVersion: z.number().int().positive().max(1_000_000).optional(),
-    clientId: z.string().trim().min(1).max(256),
+    clientId: externalId,
     clientVersion: z.string().trim().min(1).max(256).optional(),
     // 可选能力声明的未知名字必须被忽略而不是解析失败（前向兼容）。
     capabilities: z.array(externalApiCapabilityNameSchema).max(64).optional(),
@@ -93,17 +99,41 @@ export const externalApiHelloMessageSchema = z
   .strict();
 export type ExternalApiHelloMessage = z.infer<typeof externalApiHelloMessageSchema>;
 
-export const externalApiHelloAckMessageSchema = z
-  .object({
-    type: z.literal("external-hello-ack"),
-    connectionId: z.string().min(1).max(256),
-    protocolVersion: z.number().int().positive(),
-    serverVersion: z.string().min(1),
-    capabilities: z.array(externalApiCapabilityNameSchema),
-    enabledCapabilities: z.array(externalApiCapabilityNameSchema),
-    unsupportedCapabilities: z.array(externalApiCapabilityNameSchema),
-  })
-  .strict();
+const capabilityList = z.array(externalApiCapabilityNameSchema);
+const capabilitySnapshot = z.strictObject({
+  connectionId: externalId,
+  protocolVersion: z.number().int().positive(),
+  serverVersion: z.string().min(1),
+  capabilities: capabilityList,
+  enabledCapabilities: capabilityList,
+});
+
+function availableInVersion(name: string, version: number): boolean {
+  return name !== EXTERNAL_API_CAPABILITIES.sessionsWrite ||
+    version >= EXTERNAL_API_SESSIONS_WRITE_MIN_VERSION;
+}
+
+// 修复原因（2026-12-27）：只验数组会接受 v1 写能力或启用未公布的能力。这里只核对单帧，
+// 服务端扩展名不设静态白名单，客户端仍须结合原 hello 复核协商交集。
+function checkCapabilitySnapshot(
+  value: z.infer<typeof capabilitySnapshot> & { unsupportedCapabilities?: string[] },
+  ctx: z.RefinementCtx,
+): void {
+  const advertised = new Set(value.capabilities);
+  if (value.capabilities.some((name) => !availableInVersion(name, value.protocolVersion))) {
+    ctx.addIssue({ code: "custom", path: ["capabilities"], message: "Capability unavailable in this version" });
+  }
+  if (value.enabledCapabilities.some((name) => !advertised.has(name))) {
+    ctx.addIssue({ code: "custom", path: ["enabledCapabilities"], message: "Capability not advertised" });
+  }
+  if (value.unsupportedCapabilities?.some((name) => advertised.has(name))) {
+    ctx.addIssue({ code: "custom", path: ["unsupportedCapabilities"], message: "Capability already advertised" });
+  }
+}
+
+export const externalApiHelloAckMessageSchema = capabilitySnapshot
+  .extend({ type: z.literal("external-hello-ack"), unsupportedCapabilities: capabilityList })
+  .superRefine(checkCapabilitySnapshot);
 export type ExternalApiHelloAckMessage = z.infer<typeof externalApiHelloAckMessageSchema>;
 
 export const externalApiRequestMessageSchema = z
@@ -183,8 +213,12 @@ export function negotiateExternalApiHello(
     };
   }
 
-  const serverMin = options.minProtocolVersion ?? EXTERNAL_API_MIN_PROTOCOL_VERSION;
-  const serverMax = options.maxProtocolVersion ?? EXTERNAL_API_MAX_PROTOCOL_VERSION;
+  // 宿主配置只能收窄实际实现的区间，不得把未来协议伪装成已支持。
+  const serverMin = Math.max(EXTERNAL_API_MIN_PROTOCOL_VERSION, options.minProtocolVersion ?? EXTERNAL_API_MIN_PROTOCOL_VERSION);
+  const serverMax = Math.min(EXTERNAL_API_MAX_PROTOCOL_VERSION, options.maxProtocolVersion ?? EXTERNAL_API_MAX_PROTOCOL_VERSION);
+  if (!Number.isSafeInteger(serverMin) || !Number.isSafeInteger(serverMax) || serverMin > serverMax) {
+    return { ok: false, error: { code: EXTERNAL_API_ERROR_CODES.invalidRequest, message: "Invalid server protocol range" } };
+  }
   const negotiatedProtocolVersion = Math.min(hello.protocolVersion, serverMax);
   if (negotiatedProtocolVersion < Math.max(clientMin, serverMin)) {
     const reason = hello.protocolVersion < serverMin ? "client_too_old" : "client_too_new";
@@ -209,7 +243,7 @@ export function negotiateExternalApiHello(
 
   const supported = uniqueSortedCapabilityNames(
     options.supportedCapabilities ?? EXTERNAL_API_SUPPORTED_CAPABILITIES,
-  );
+  ).filter((name) => availableInVersion(name, negotiatedProtocolVersion));
   const supportedSet = new Set(supported);
   const declared = uniqueSortedCapabilityNames(hello.capabilities ?? []);
   const declaredSet = new Set(declared);
@@ -234,35 +268,30 @@ export function negotiateExternalApiHello(
 
 export const externalApiWorkspaceTargetSchema = z
   .object({
-    workspacePath: z.string().trim().min(1).max(4096),
-    workspaceIdentity: z.string().trim().min(1).max(4096).optional(),
-    remoteSessionId: z.string().trim().min(1).max(256).optional(),
+    // 修复原因（2026-12-27）：路径也是本地身份回落键，不能先 trim 再匹配其他工作区。
+    workspacePath: opaqueProtocolIdSchema.max(4096),
+    workspaceIdentity: z.string().trim().min(1).max(4096).refine((value) => !value.includes("\0")).optional(),
+    remoteSessionId: externalId.optional(),
   })
   .strict();
 export type ExternalApiWorkspaceTarget = z.infer<typeof externalApiWorkspaceTargetSchema>;
 
+const sessionTarget = { workspace: externalApiWorkspaceTargetSchema, sessionId: externalId };
+
 export const externalApiServerInfoParamsSchema = z.object({}).strict();
 export type ExternalApiServerInfoParams = z.infer<typeof externalApiServerInfoParamsSchema>;
 
-export const externalApiServerInfoResultSchema = z
-  .object({
-    serverVersion: z.string().min(1),
-    protocolVersion: z.number().int().positive(),
-    connectionId: z.string().min(1),
-    capabilities: z.array(externalApiCapabilityNameSchema),
-    enabledCapabilities: z.array(externalApiCapabilityNameSchema),
-  })
-  .strict();
+export const externalApiServerInfoResultSchema = capabilitySnapshot.superRefine(checkCapabilitySnapshot);
 export type ExternalApiServerInfoResult = z.infer<typeof externalApiServerInfoResultSchema>;
 
 export const externalApiSessionSummarySchema = z
   .object({
-    sessionId: z.string().trim().min(1),
+    sessionId: opaqueProtocolIdSchema,
     title: z.string(),
     sessionKind: z.string().trim().min(1),
     mode: z.string().trim().min(1),
     status: z.string().trim().min(1),
-    parentSessionId: z.string().trim().min(1).optional(),
+    parentSessionId: opaqueProtocolIdSchema.optional(),
     createdAt: z.number().int().nonnegative(),
     updatedAt: z.number().int().nonnegative(),
   })
@@ -273,7 +302,7 @@ export const externalApiSessionsListParamsSchema = z
   .object({
     workspace: externalApiWorkspaceTargetSchema,
     limit: z.number().int().positive().max(200).optional(),
-    sessionIds: z.array(z.string().trim().min(1).max(256)).max(64).optional(),
+    sessionIds: z.array(externalId).max(64).optional(),
   })
   .strict();
 export type ExternalApiSessionsListParams = z.infer<typeof externalApiSessionsListParamsSchema>;
@@ -287,7 +316,7 @@ export type ExternalApiSessionsListResult = z.infer<typeof externalApiSessionsLi
 
 export const externalApiApprovalOptionSchema = z
   .object({
-    optionId: z.string().trim().min(1),
+    optionId: opaqueProtocolIdSchema,
     kind: z.string().trim().min(1),
     name: z.string().trim().min(1),
     description: z.string().optional(),
@@ -297,8 +326,8 @@ export type ExternalApiApprovalOption = z.infer<typeof externalApiApprovalOption
 
 export const externalApiPendingApprovalSchema = z
   .object({
-    interactionId: z.string().trim().min(1),
-    toolCallId: z.string().trim().min(1),
+    interactionId: opaqueProtocolIdSchema,
+    toolCallId: opaqueProtocolIdSchema,
     toolName: z.string().trim().min(1),
     reason: z.string(),
     riskLevel: z.string().trim().min(1),
@@ -309,8 +338,7 @@ export type ExternalApiPendingApproval = z.infer<typeof externalApiPendingApprov
 
 export const externalApiSessionsReadParamsSchema = z
   .object({
-    workspace: externalApiWorkspaceTargetSchema,
-    sessionId: z.string().trim().min(1).max(256),
+    ...sessionTarget,
     messageLimit: z.number().int().positive().max(200).optional(),
   })
   .strict();
@@ -336,8 +364,7 @@ export type ExternalApiSessionsReadResult = z.infer<typeof externalApiSessionsRe
 
 export const externalApiEventsReadParamsSchema = z
   .object({
-    workspace: externalApiWorkspaceTargetSchema,
-    sessionId: z.string().trim().min(1).max(256),
+    ...sessionTarget,
     afterSeq: z.number().int().nonnegative().optional(),
     limit: z.number().int().positive().max(500).optional(),
   })
@@ -346,12 +373,12 @@ export type ExternalApiEventsReadParams = z.infer<typeof externalApiEventsReadPa
 
 export const externalApiEventSchema = z
   .object({
-    eventId: z.string().trim().min(1),
-    sessionId: z.string().trim().min(1),
+    eventId: opaqueProtocolIdSchema,
+    sessionId: opaqueProtocolIdSchema,
     seq: z.number().int().nonnegative(),
     type: z.string().trim().min(1),
     timestamp: z.number().int().nonnegative(),
-    turnId: z.string().trim().min(1).optional(),
+    turnId: opaqueProtocolIdSchema.optional(),
     payload: z.unknown().optional(),
   })
   .strict();
@@ -377,56 +404,35 @@ export const EXTERNAL_API_EVENTS_SUBSCRIBE_DEFAULT_MAX_DURATION_MS = 5 * 60 * 10
 export const EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_MAX_DURATION_MS = 10 as const;
 export const EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_DURATION_MS = 60 * 60 * 1000;
 
-export const externalApiEventsSubscribeParamsSchema = z
-  .object({
-    workspace: externalApiWorkspaceTargetSchema,
-    sessionId: z.string().trim().min(1).max(256),
-    afterSeq: z.number().int().nonnegative().optional(),
-    // 单次轮询最多读取的事件条数，沿用 events/read 上限。
-    limit: z.number().int().positive().max(500).optional(),
-    pollIntervalMs: z
-      .number()
-      .int()
-      .min(EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_POLL_INTERVAL_MS)
-      .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_POLL_INTERVAL_MS)
-      .optional(),
-    // 订阅生命周期内累计推送的事件上限；达到后发 external-subscription-closed(max_events)。
-    maxEvents: z
-      .number()
-      .int()
-      .positive()
-      .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_EVENTS)
-      .optional(),
-    // 绝对时长上限，避免长连接/订阅无限存活；达到后发 closed(max_duration)。
-    maxDurationMs: z
-      .number()
-      .int()
-      .min(EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_MAX_DURATION_MS)
-      .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_DURATION_MS)
-      .optional(),
-  })
-  .strict();
+// 修复原因（2026-12-27）：订阅回执不能以任意正数绕开请求上限，生效值与请求共用边界。
+const subscriptionBounds = z.strictObject({
+  pollIntervalMs: z.number().int()
+    .min(EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_POLL_INTERVAL_MS)
+    .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_POLL_INTERVAL_MS),
+  maxEvents: z.number().int().positive().max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_EVENTS),
+  maxDurationMs: z.number().int()
+    .min(EXTERNAL_API_EVENTS_SUBSCRIBE_MIN_MAX_DURATION_MS)
+    .max(EXTERNAL_API_EVENTS_SUBSCRIBE_MAX_MAX_DURATION_MS),
+});
+export const externalApiEventsSubscribeParamsSchema = externalApiEventsReadParamsSchema.extend(
+  subscriptionBounds.partial().shape,
+);
 export type ExternalApiEventsSubscribeParams = z.infer<
   typeof externalApiEventsSubscribeParamsSchema
 >;
 
-export const externalApiEventsSubscribeResultSchema = z
-  .object({
-    subscriptionId: z.string().trim().min(1).max(256),
-    sessionId: z.string().trim().min(1),
-    afterSeq: z.number().int().nonnegative(),
-    pollIntervalMs: z.number().int().positive(),
-    maxEvents: z.number().int().positive(),
-    maxDurationMs: z.number().int().positive(),
-  })
-  .strict();
+export const externalApiEventsSubscribeResultSchema = subscriptionBounds.extend({
+  subscriptionId: externalId,
+  sessionId: opaqueProtocolIdSchema,
+  afterSeq: externalApiEventsReadParamsSchema.shape.afterSeq.unwrap(),
+});
 export type ExternalApiEventsSubscribeResult = z.infer<
   typeof externalApiEventsSubscribeResultSchema
 >;
 
 export const externalApiEventsUnsubscribeParamsSchema = z
   .object({
-    subscriptionId: z.string().trim().min(1).max(256),
+    subscriptionId: externalId,
   })
   .strict();
 export type ExternalApiEventsUnsubscribeParams = z.infer<
@@ -435,7 +441,7 @@ export type ExternalApiEventsUnsubscribeParams = z.infer<
 
 export const externalApiEventsUnsubscribeResultSchema = z
   .object({
-    subscriptionId: z.string().trim().min(1).max(256),
+    subscriptionId: externalId,
     closed: z.boolean(),
   })
   .strict();
@@ -446,7 +452,7 @@ export type ExternalApiEventsUnsubscribeResult = z.infer<
 export const externalApiEventNotificationMessageSchema = z
   .object({
     type: z.literal("external-event"),
-    subscriptionId: z.string().trim().min(1).max(256),
+    subscriptionId: externalId,
     event: externalApiEventSchema,
   })
   .strict();
@@ -471,7 +477,7 @@ export type ExternalApiSubscriptionCloseReason = z.infer<
 export const externalApiSubscriptionClosedMessageSchema = z
   .object({
     type: z.literal("external-subscription-closed"),
-    subscriptionId: z.string().trim().min(1).max(256),
+    subscriptionId: externalId,
     reason: externalApiSubscriptionCloseReasonSchema,
     message: z.string().min(1).max(1024).optional(),
   })
@@ -490,12 +496,17 @@ export const externalApiCommandAckStatusSchema = z.enum([
 ]);
 export type ExternalApiCommandAckStatus = z.infer<typeof externalApiCommandAckStatusSchema>;
 
+const commandOutcome = {
+  status: externalApiCommandAckStatusSchema,
+  reasonCode: z.string().optional(),
+  message: z.string().optional(),
+};
+
 export const externalApiInputSendParamsSchema = z
   .object({
-    workspace: externalApiWorkspaceTargetSchema,
-    sessionId: z.string().trim().min(1).max(256),
+    ...sessionTarget,
     text: z.string().min(1).max(1_000_000),
-    inputId: z.string().trim().min(1).max(256).optional(),
+    inputId: externalId.optional(),
     requestedDelivery: z.enum(["startNow", "queue", "guide"]).optional(),
   })
   .strict();
@@ -503,18 +514,16 @@ export type ExternalApiInputSendParams = z.infer<typeof externalApiInputSendPara
 
 export const externalApiInputSendResultSchema = z
   .object({
-    sessionId: z.string().trim().min(1),
-    inputId: z.string().trim().min(1),
-    status: externalApiCommandAckStatusSchema,
-    reasonCode: z.string().optional(),
-    message: z.string().optional(),
+    sessionId: opaqueProtocolIdSchema,
+    inputId: opaqueProtocolIdSchema,
+    ...commandOutcome,
   })
   .strict();
 export type ExternalApiInputSendResult = z.infer<typeof externalApiInputSendResultSchema>;
 
 export const externalApiApprovalAnswerSchema = z
   .object({
-    optionId: z.string().trim().min(1).max(256).optional(),
+    optionId: externalId.optional(),
     freeText: z.string().max(100_000).optional(),
     action: z.enum(["accept", "decline", "cancel"]).optional(),
     content: z.record(z.string(), z.unknown()).optional(),
@@ -524,11 +533,10 @@ export type ExternalApiApprovalAnswer = z.infer<typeof externalApiApprovalAnswer
 
 export const externalApiApprovalsRespondParamsSchema = z
   .object({
-    workspace: externalApiWorkspaceTargetSchema,
-    sessionId: z.string().trim().min(1).max(256),
-    interactionId: z.string().trim().min(1).max(256),
+    ...sessionTarget,
+    interactionId: externalId,
     answer: externalApiApprovalAnswerSchema,
-    commandId: z.string().trim().min(1).max(256).optional(),
+    commandId: externalId.optional(),
   })
   .strict()
   .refine(
@@ -547,11 +555,9 @@ export type ExternalApiApprovalsRespondParams = z.infer<
 
 export const externalApiApprovalsRespondResultSchema = z
   .object({
-    sessionId: z.string().trim().min(1),
-    interactionId: z.string().trim().min(1),
-    status: externalApiCommandAckStatusSchema,
-    reasonCode: z.string().optional(),
-    message: z.string().optional(),
+    sessionId: opaqueProtocolIdSchema,
+    interactionId: opaqueProtocolIdSchema,
+    ...commandOutcome,
   })
   .strict();
 export type ExternalApiApprovalsRespondResult = z.infer<
@@ -567,7 +573,7 @@ export const externalApiSessionsCreateParamsSchema = z
   .object({
     workspace: externalApiWorkspaceTargetSchema,
     /** 可选预分配 sessionId；缺省由 CLI 分配。 */
-    sessionId: z.string().trim().min(1).max(256).optional(),
+    sessionId: externalId.optional(),
     /** 可选首条输入；仅稳定文本面，不暴露附件/模型选择/配置切换。 */
     firstInput: z
       .object({
@@ -576,7 +582,7 @@ export const externalApiSessionsCreateParamsSchema = z
       .strict()
       .optional(),
     /** 幂等键；映射为 v4 createSession 的 commandId。 */
-    commandId: z.string().trim().min(1).max(256).optional(),
+    commandId: externalId.optional(),
   })
   .strict();
 export type ExternalApiSessionsCreateParams = z.infer<
@@ -585,11 +591,9 @@ export type ExternalApiSessionsCreateParams = z.infer<
 
 export const externalApiSessionsCreateResultSchema = z
   .object({
-    sessionId: z.string().trim().min(1).optional(),
-    inputId: z.string().trim().min(1).optional(),
-    status: externalApiCommandAckStatusSchema,
-    reasonCode: z.string().optional(),
-    message: z.string().optional(),
+    sessionId: opaqueProtocolIdSchema.optional(),
+    inputId: opaqueProtocolIdSchema.optional(),
+    ...commandOutcome,
   })
   .strict()
   .superRefine((value, context) => {
@@ -611,44 +615,33 @@ export type ExternalApiSessionsCreateResult = z.infer<
 
 export const externalApiSessionsStopParamsSchema = z
   .object({
-    workspace: externalApiWorkspaceTargetSchema,
-    sessionId: z.string().trim().min(1).max(256),
-    /** 可选 stale-stop 保护：与当前 foreground execution 不匹配时由 CLI 判 noop。 */
-    expectedForegroundExecutionId: z.string().trim().min(1).max(256).optional(),
-    commandId: z.string().trim().min(1).max(256).optional(),
+    ...sessionTarget,
+    /** 必须是调用方观察到的原执行；换轮时 CLI 返回 noop。 */
+    expectedForegroundExecutionId: externalId,
+    commandId: externalId.optional(),
   })
   .strict();
 export type ExternalApiSessionsStopParams = z.infer<typeof externalApiSessionsStopParamsSchema>;
 
 export const externalApiSessionsStopResultSchema = z
   .object({
-    sessionId: z.string().trim().min(1),
-    status: externalApiCommandAckStatusSchema,
-    reasonCode: z.string().optional(),
-    message: z.string().optional(),
+    sessionId: opaqueProtocolIdSchema,
+    ...commandOutcome,
   })
   .strict();
 export type ExternalApiSessionsStopResult = z.infer<typeof externalApiSessionsStopResultSchema>;
 
 export const externalApiSessionsCompactParamsSchema = z
   .object({
-    workspace: externalApiWorkspaceTargetSchema,
-    sessionId: z.string().trim().min(1).max(256),
-    commandId: z.string().trim().min(1).max(256).optional(),
+    ...sessionTarget,
+    commandId: externalId.optional(),
   })
   .strict();
 export type ExternalApiSessionsCompactParams = z.infer<
   typeof externalApiSessionsCompactParamsSchema
 >;
 
-export const externalApiSessionsCompactResultSchema = z
-  .object({
-    sessionId: z.string().trim().min(1),
-    status: externalApiCommandAckStatusSchema,
-    reasonCode: z.string().optional(),
-    message: z.string().optional(),
-  })
-  .strict();
+export const externalApiSessionsCompactResultSchema = externalApiSessionsStopResultSchema;
 export type ExternalApiSessionsCompactResult = z.infer<
   typeof externalApiSessionsCompactResultSchema
 >;

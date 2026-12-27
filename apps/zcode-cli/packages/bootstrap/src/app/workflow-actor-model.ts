@@ -162,15 +162,16 @@ export function workflowActorModelPolicy(
   host: WorkflowActorModelHost,
   pinnedModel?: string,
 ): WorkflowActorModelPolicy {
-  // 只取最具体的一整条选择。进入异步 child 装配之前复制 options，不能和 run 或其他
-  // actor 共享可变引用；没有显式覆盖时才允许读取 pin 或继承父模型。
-  const explicit = host.actorSelection ?? host.runSelection;
-  // 独立 actor 没有原执行的动态凭据。只校验获胜的选择，避免旧 pin 阻止显式 amend。
+  // 先取胜出项再解析：不能让损坏的显式绑定静默降级，也不能因无关的旧值阻止 amend。
+  // 共享 schema 同时复制嵌套 options；缺档位的历史身份不会被补成最高档。
+  const override = host.actorSelection ?? host.runSelection;
+  const explicit = override === undefined ? undefined : modelSelectionSchema.parse(override);
+  // 独立 actor 没有原执行的动态凭据。
   const selected = explicit ?? (pinnedModel === undefined ? host.parentSelection : undefined);
   if (selected && isExecutionOnlyProvider(selected.providerId)) {
     throw new Error(`Workflow actors cannot persist an execution-only provider: ${selected.providerId}`);
   }
-  if (explicit) return { configOverrides: { modelSelection: structuredClone(explicit) } };
+  if (explicit) return { configOverrides: { modelSelection: explicit } };
   if (pinnedModel === undefined) return { configOverrides: {} };
   const pinned = parsePinnedModel(pinnedModel);
   // Pin 与父会话当前选择同身份时仍要在此刻复制整条选择。若返回空覆盖，异步 child 装配

@@ -27,7 +27,7 @@ type Registry = Pick<
   | "sessionsById"
   | "sessionIdByWorkspaceIdentity"
   | "connectionOverlayByWorkspaceKey"
->;
+> & { baseServices?: BaseServices | null };
 type Session = Registry["sessionsById"][string];
 type IndexTab = Partial<WorkspaceTabState> & WorkspaceServiceTarget;
 
@@ -78,6 +78,7 @@ export function resolveIndexTarget(
       ...common,
       workspaceKey: resolved?.workspaceKey ?? resolveWorkspaceKey(tab),
       hostKey: "local",
+      accessor: resolved?.services,
       service: resolved?.services.contextService ?? null,
     };
   }
@@ -86,13 +87,16 @@ export function resolveIndexTarget(
   // 无身份的 tab ID 仅占位，不能用裸路径遮蔽本机 recent，也不能发布成 workspace 身份。
   const workspaceIdentity = resolved?.workspaceIdentity || tab.workspaceIdentity?.trim() ||
     workspaceIdentityForRemoteTarget(tab.workspacePath, tab.sourceServerId, tab.remoteTarget);
-  const workspaceKey = resolved?.workspaceKey ?? workspaceIdentity ?? tab.id ?? tab.workspacePath;
-  const hostKey = remoteHostIdFromWorkspaceIdentity(workspaceKey) ?? workspaceIdentity ?? "remote";
+  const workspaceKey = resolved?.workspaceKey ?? (workspaceIdentity || tab.id || resolveWorkspaceKey(tab));
+  const hostKey = (workspaceIdentity && remoteHostIdFromWorkspaceIdentity(workspaceIdentity)) || "remote";
   const remoteSessionId = resolved?.remoteSessionId;
   const attachment = remoteSessionId ? registry.sessionsById[remoteSessionId] : undefined;
   const remoteTarget = attachment?.target ?? tab.remoteTarget;
-  const sourceId = resolved?.sourceServerId || tab.sourceServerId?.trim() ||
-    parseRemoteWorkspaceIdentity(workspaceKey)?.sourceServerId;
+  // 直连名称也能构成 server 类型的键，但不是 Source 身份。在线行只采纳准入结果。
+  const sourceId = resolved ? resolved.sourceServerId : tab.sourceServerId?.trim() ||
+    (workspaceIdentity && remoteTarget?.kind !== "server"
+      ? parseRemoteWorkspaceIdentity(workspaceIdentity)?.sourceServerId
+      : undefined);
   // Web 在同一个 accessor 上登记明确的远端绑定；Desktop 混合 accessor 若遗漏
   // contextService 覆盖则会命中本机索引，不能把这条线路交给批查或删除动作。
   const services = resolved?.services;
@@ -112,7 +116,8 @@ export function resolveIndexTarget(
     remoteSessionId,
     sourceServerId: sourceId,
     attachment,
-    agent: attachment?.services.zcodeAgentService,
+    accessor: services,
+    agent: services?.zcodeAgentService,
     service: service ?? null,
   };
 }
@@ -140,7 +145,32 @@ export function collectIndexTargets(
     const key = resolveWorkspaceKey({ workspacePath });
     if (!byKey.has(key)) byKey.set(key, resolveIndexTarget({ workspacePath }, base, registry));
   }
-  return [...byKey.values()];
+  const targets = [...byKey.values()];
+  excludeAmbiguousIndexServices(targets);
+  return targets;
+}
+
+/** 只处理本轮新建的行，不改 Registry 的 attachment 或服务对象。 */
+function excludeAmbiguousIndexServices(targets: readonly IndexWorkspaceTarget[]): void {
+  // 索引 RPC 只带路径。若不同远端错误共用同一代理，同目录的请求发出后无法区分 Host；
+  // 保留各自的行与身份，但不批查或提交动作。正常的独立代理及同 Host 的 Web 复用不受影响。
+  const routes = new Map<IndexService, Map<string, IndexWorkspaceTarget[]>>();
+  for (const target of targets) {
+    if (!target.service || target.hostKey === "local") continue;
+    const paths = routes.get(target.service) ?? new Map<string, IndexWorkspaceTarget[]>();
+    routes.set(target.service, paths);
+    const path = workspaceRoutePathKey(target.path);
+    const group = paths.get(path) ?? [];
+    group.push(target);
+    paths.set(path, group);
+  }
+  for (const paths of routes.values()) {
+    for (const group of paths.values()) {
+      if (group.some((row) => row.hostKey !== group[0]?.hostKey)) {
+        for (const row of group) row.service = null;
+      }
+    }
+  }
 }
 
 export function sameIndexRoute(a: IndexWorkspaceTarget, b: IndexWorkspaceTarget): boolean {
@@ -154,6 +184,7 @@ export function sameIndexRoute(a: IndexWorkspaceTarget, b: IndexWorkspaceTarget)
     a.remoteSessionId === b.remoteSessionId &&
     a.sourceServerId === b.sourceServerId &&
     a.attachment === b.attachment &&
+    a.accessor === b.accessor &&
     a.agent === b.agent &&
     a.service === b.service &&
     // 旧 attachment 可能只在 tab 上保留线路；同一 Source 改线后不能沿用旧推送或删除确认。
@@ -168,7 +199,12 @@ export function isLiveIndexRoute(
   base: BaseServices,
   registry: Registry,
 ): boolean {
-  if (!target.tabId) return target.hostKey === "local" && target.service === base.contextService;
+  // 断开后调用方可能仍持有上次 render 的 base。完整 Registry 中的 null 表示撤销，
+  // 和仅投影身份索引、没有 baseServices 字段的只读快照不同。
+  if (target.hostKey === "local" && registry.baseServices !== undefined && registry.baseServices !== base) return false;
+  if (!target.tabId) {
+    return target.hostKey === "local" && target.accessor === base && target.service === base.contextService;
+  }
   const tab = tabs.find((candidate) => candidate.id === target.tabId);
   return Boolean(tab && isWorkspaceTab(tab) && sameIndexRoute(target, resolveIndexTarget(tab, base, registry)));
 }

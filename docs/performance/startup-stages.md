@@ -105,7 +105,7 @@ grep "\[startup-stage\]" ~/.zcode/v2/logs/2026-12-26.log | grep -E '"stage":"(ag
 
 ## 6. Desktop Renderer 本地采样
 
-`main.tsx` 每个文档只安装一次 React 根、消息入口、首状态定时器与启动快照请求。热更新不重建准入器或重复消费转移的端口。`DatabaseStartupAdmission` 仍是唯一准入者；同一轮收到 ready 且能取出同代端口时直接渲染业务根，不再先提交一次数据库页。失败、重试、缺端口或错代仍走原来的数据库页。
+`main.tsx` 每个文档只安装一次 React 根、消息入口、首状态定时器与启动快照请求。热更新不重复消费转移的端口。`DatabaseStartupAdmission` 仍是唯一准入者；同一轮收到 ready 且能取出同代端口时直接渲染业务根，不再先提交一次数据库页。失败、重试、缺端口或错代仍走原来的数据库页。仅接收本窗口 preload 转移的端口；卸载时关闭未交付的本地和远端端口，已接管连接由 SDK 回收。业务根不接收第二个本地端口，重复通知不能关闭已接管的那一只。
 
 `performanceTimelineCleanup.ts` 按业务文档持有一个观测器，提供只读快照 `window.__ZCODE_RENDERER_PERFORMANCE__`（版本 1）。重复初始化和开发热更新复用同一时钟、监听、样本序号与开发态 timeline 清理计时器；`pagehide` 终止本代，保留已完成的记录，不再启动观测。reload 产生新 `timeOrigin`。更新提示窗、Web 和手机不参与。读取不发 RPC，不依赖 React marks/measures；未发生的阶段缺项，不补 0。
 
@@ -127,7 +127,9 @@ Main T0–T3 → Renderer T4 → 首次 React effect 通知（T5，可早于或�
 - 业务首帧与可编辑性都命中即释放 DOM 观察、布局监听和待执行帧；首次输入命中即移除其监听。未完成的启动观测在本地连接关闭、文档卸载或 T4 起满 30 秒时终止，回调也按单调时钟判期。启动截止不停止后续挂接观测。开发态只启用一个周期清理，卸载时撤销并做末次清理；该清理影响文档的 User Timing marks/measures，不清资源、导航或 paint 条目，生产态不清理。
 - `sessionAttach` 只旁观已注册连接的前台 `subscribeConversationV4`、现有生命周期事件和 ACK，不额外订阅 RPC，不触碰帧流、重试、授权或业务错误。最近 64 个实际终态以文档内递增 `sequence` 区分，读取不消费、不重编号。观测失效、容量与字段规则见[挂接生命周期](../monitoring/session-open-telemetry.md#desktop-renderer-本地挂接生命周期)。
 - 启动时刻由通知组件在 effect 入口直接交给观测器，先记时再通知启动壳；重复派发壳事件不产生样本。业务节点与编辑器候选仅在结构或标识变化时重新查询；每帧仍复核可见性、编辑状态和命中结果。真实输入须来自已放行的业务界面，不用脚本事件、焦点或输入内容推断。启动观测结束时读取最后一次有效 paint 并冻结启动字段，后续快照不能补入迟到的 paint。
-- 快照不含 workspace、会话/订阅标识、地址、提示词、内容、凭据或原始错误。只在本地按需读取。`businessCommitMs`、`serviceReadyMs`、`firstComposerInputMs` 为本地增量字段，不假设 [Desktop E2E Reporting](../testing/desktop-e2e-reporting.md) 的白名单已收录。
+- 快照不含 workspace、会话/订阅标识、地址、提示词、内容、凭据或原始错误。只在本地按需读取，不代表已有 ARMS 上报。
+
+**读取出口**：桌面文档内读取 `window.__ZCODE_RENDERER_PERFORMANCE__`，其中 `startup` 只表示该文档，`sessionAttach` 只表示实际 RPC。开启 [Desktop E2E Reporting](../testing/desktop-e2e-reporting.md) 进程采样后，`e2e-reporting.ts` 只在采样开始和结束读取已加载的业务页，经过 `e2e-reporting-stats.ts` 白名单写入 `perf/process-samples-*.ndjson` 的 `windows[].rendererPerformance`，再按 worker、Main pid、窗口和 `timeOrigin` 去重，汇入 `summary.json` 的 `performance.processSamples.renderer`。`businessCommitMs`、`serviceReadyMs`、`firstComposerInputMs` 目前仅见于本地快照。`firstFrameMs`、`inputReadyMs` 统计所有已采到的文档；对比进程首载应使用 `appReadyToFirstFrameMs`、`appReadyToInputReadyMs`，不能用 Main 同名窗口事件或全部文档的分位数替代。后开窗口和 reload 的首载段缺项是预期行为。
 
 ## 7. Host 磁盘采样生命周期
 
@@ -139,6 +141,8 @@ Host 单次准备 → 按路径登记 → 异步探测 → 封存前才可建立
 沿用[数据库启动门禁](../desktop/database-migration-startup-gate-plan.md#磁盘观测和-arms)的单查询和最多 8 个 scope 限制。每次准备最多接受 8 条不同路径，即使合卷也不腾出路径名额。重复登记不重置基线。占用中跳过 tick；按登记路径串行复核目录设备，目录晚建或挂载变化后同卷可合并、异卷可分离。新卷首次读数晚于封存就只记余量，不沿用旧卷峰值。非法读数按探测失败处理，未知不补零。对外 `scopeId` 仅为本轮不透明标识，不从路径推导。
 
 周期计时器不保活进程，启动后最多观察 60 分钟（与外部写锁等待预算同量级，只是观测上限）；到期将完整观测降为部分并停止，不取消数据库准备。停止即释放路径、回调和周期计时器，仅留终态摘要，迟到成功或失败不改写、不通知。通知异常不能打断启动。不读数据库内容。
+
+**摘要出口**：`hostDatabaseStartup.ts` 将初次、周期和停止后的摘要交给 `DatabaseStartupCoordinator.updateDisk`，经既有 `DatabaseStartupState.disk` 快照透传；不并入 Renderer 性能快照，也不为采样单独写盘或上报。
 
 ## 8. 手工验收（待执行）
 

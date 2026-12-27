@@ -88,7 +88,7 @@ export function buildManualCompactBoundary(
     compactReason: input.compactReason,
     summarySource: "model",
     preCompactTokenCount: input.preCompactTokenCount,
-    postCompactTokenCount: input.postCompactTokenCount,
+    ...(input.postCompactTokenCount !== undefined ? { postCompactTokenCount: input.postCompactTokenCount } : {}),
     truePostCompactTokenCount: input.truePostCompactTokenCount,
     autoCompactThreshold: input.autoCompactThreshold,
     willRetriggerNextTurn: input.willRetriggerNextTurn,
@@ -105,13 +105,11 @@ export function buildManualCompactBoundary(
 
 export function estimateMessageTokens(messages: readonly CompactModelMessage[]): number {
   return messages.reduce((total, message) => {
-    let estimatedCharacterCount = modelMessageContentToTokenEstimateText(message.content).length;
+    let estimatedCharacterCount = modelMessageContentEstimateLength(message.content);
     // assistant toolCalls 独立保存在 content 之外，旧估算只读取 content，
     // 大型工具入参会被完整发给 provider，却在 auto compact 和 preflight 中计为 0。
     for (const toolCall of message.toolCalls ?? []) {
-      estimatedCharacterCount += (
-        toolCall.name + stringifyToolCallInputForTokenEstimate(toolCall.input)
-      ).length;
+      estimatedCharacterCount += toolCall.name.length + stringifyToolCallInputForTokenEstimate(toolCall.input).length;
     }
     return total + Math.ceil(estimatedCharacterCount / ESTIMATED_TOKEN_CHAR_DIVISOR);
   }, 0);
@@ -127,18 +125,18 @@ function stringifyToolCallInputForTokenEstimate(input: unknown): string {
   }
 }
 
-function modelMessageContentToTokenEstimateText(content: ModelMessageContent): string {
-  if (typeof content === "string") return content;
+function modelMessageContentEstimateLength(content: ModelMessageContent): number {
+  if (typeof content === "string") return content.length;
 
-  // modelMessageContentToText 是“可见正文”投影，会有意隐藏 reasoning；
-  // compact fallback 却把它当作 provider 上下文体积，导致无 usage anchor 时 reasoning 全部计 0。
-  // token 估算使用独立投影，避免改变正文、memory、错误文案等既有消费者的语义。
-  return content
-    .map((block) =>
-      block.type === "reasoning" ? block.text : modelMessageContentBlockToText(block),
-    )
-    .filter(Boolean)
-    .join("\n\n");
+  // 仅估长度，不拼长正文；与原来过滤空块后用双换行连接的字节投影同口径，reasoning 也计入。
+  let length = 0;
+  for (const block of content) {
+    const text = block.type === "reasoning" ? block.text : modelMessageContentBlockToText(block);
+    if (!text) continue;
+    if (length > 0) length += "\n\n".length;
+    length += text.length;
+  }
+  return length;
 }
 
 function isContextPrefixMessage<T extends CompactModelMessage>(message: T): boolean {
@@ -153,10 +151,19 @@ function groupMessagesByCompactRound<T extends CompactModelMessage>(messages: re
   return groupByAssistantStartedRounds(messages, (message) => message.role);
 }
 
-export function getUsageTotalTokens(usage?: TokenUsageLike): number {
-  const inputTokens =
-    usage?.inputTokens ?? (usage?.cacheReadTokens ?? 0) + (usage?.cacheWriteTokens ?? 0);
-  return usage?.totalTokens ?? inputTokens + (usage?.outputTokens ?? 0);
+export function getUsageTotalTokens(usage?: TokenUsageLike): number | undefined {
+  // 修复原因（2026-12-27）：缓存只是输入的子集，单侧缺报也不能补零凑出摘要总量。
+  // 没有完整证据时边界保留缺报；只有必填的回合计数才在调用处回退到 0。
+  const { totalTokens, inputTokens, outputTokens } = usage ?? {};
+  if (totalTokens !== undefined && Number.isSafeInteger(totalTokens) && totalTokens >= 0) {
+    return totalTokens;
+  }
+  if (inputTokens === undefined || !Number.isSafeInteger(inputTokens) || inputTokens < 0 ||
+      outputTokens === undefined || !Number.isSafeInteger(outputTokens) || outputTokens < 0) {
+    return undefined;
+  }
+  const sum = inputTokens + outputTokens;
+  return Number.isSafeInteger(sum) ? sum : undefined;
 }
 
 export function createCompactBoundaryId(

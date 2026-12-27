@@ -17,6 +17,7 @@ export type { AppSessionControlBinding, AppSessionControlBindingOptions } from "
 const CONTROL_REQUEST_TIMEOUT_MS = 60_000;
 const CONTROL_WAIT_TIMEOUT_MS = 310_000;
 
+/** 将根工具绑定到 Host 反向 RPC；调用时校验根身份和 toolCallId，不在本地执行 App 用例。 */
 export function createAppSessionControlBinding(
   options: AppSessionControlBindingOptions,
 ): AppSessionControlBinding {
@@ -74,8 +75,9 @@ export function createAppSessionControlBinding(
         .catch(() => undefined);
     };
     trusted.signal?.addEventListener("abort", cancel, { once: true });
+    let result;
     try {
-      const result = endpoint.result.parse(
+      result = endpoint.result.parse(
         await options.requestClient<unknown>(endpoint.method, params, endpoint.result, {
           signal: trusted.signal,
           trace,
@@ -83,13 +85,23 @@ export function createAppSessionControlBinding(
             action === "waitSessions" ? CONTROL_WAIT_TIMEOUT_MS : CONTROL_REQUEST_TIMEOUT_MS,
         }),
       );
-      if (!result.ok) throw new SessionControlError(result.error.code, result.error.message);
-      return result.result;
+    } catch (error) {
+      // 修复原因：反向 RPC 先于工具超时断开时，执行器不会追加对账说明。
+      // 重试的 callId 已变化，必须保留原 requestId；取消和 Host 明确拒绝不在这里改写。
+      const submitted = params.input;
+      if (!trusted.signal?.aborted && "requestId" in submitted) {
+        throw new SessionControlError(
+          "unavailable",
+          `App control result unknown. Keep requestId=${submitted.requestId} as \`retryOf\` only for this exact request. Do not start a new request.`,
+        );
+      }
+      throw error;
     } finally {
       trusted.signal?.removeEventListener("abort", cancel);
     }
+    if (!result.ok) throw new SessionControlError(result.error.code, result.error.message);
+    return result.result;
   }
-  // 有限方法映射与 shared endpoint 一一对应；只做传输，不在 CLI 重跑 App 用例或创建 runtime。
   const control: AppSessionControl = {
     listProjects: (ctx, input) =>
       call("listProjects", ctx, input) as ReturnType<AppSessionControl["listProjects"]>,

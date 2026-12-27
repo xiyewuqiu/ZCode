@@ -34,27 +34,31 @@ export async function lookupGlobalCreateSessionCommand(
     // 首发 ACK 丢失时，账本可能尚未补 promotion。只读原会话的精确用户锚点；
     // 无凭据或多个候选都不能认作成功，更不能在这里替冷恢复 owner 结算。
     const original = record.payload.conversationInputIntent ?? record.payload.intent;
-    if (!original || typeof original !== "object" ||
-        !("clientId" in original) || typeof original.clientId !== "string" || !original.clientId ||
-        !("queueItemId" in original) || original.queueItemId !== inputId ||
-        !("kind" in original) || original.kind !== record.kind) return fact;
+    if (!original || typeof original !== "object" || !("clientId" in original) ||
+        typeof original.clientId !== "string" || !original.clientId.trim()) return fact;
+    // 与冷恢复使用同一归属条件：两种 intent 共存时不能只挑对得上的一份，也不能用合成用户行补证。
+    const matchesIntent = (intent: unknown) => Boolean(
+      intent && typeof intent === "object" &&
+      "sourceCommandId" in intent && intent.sourceCommandId === commandId &&
+      "queueItemId" in intent && intent.queueItemId === inputId &&
+      "kind" in intent && intent.kind === record.kind &&
+      "clientId" in intent && intent.clientId === original.clientId,
+    );
+    if (!matchesIntent(original) || (record.payload.intent !== undefined && !matchesIntent(record.payload.intent))) {
+      return fact;
+    }
     const messages = await store.messages({ sessionID: record.sessionID, contentProfile: "index" });
     const matches = messages.filter(({ info }) => {
       if (info.sessionID !== record.sessionID || info.role !== "user" || info.synthetic || info.summary ||
-          info.anchor?.sourceCommandId !== commandId) return false;
-      const canonical = info.metadata?.conversationInputIntent;
-      const intent = canonical ?? info.metadata?.inputIntent;
-      if (!intent || typeof intent !== "object") return false;
-      if (canonical) {
-        const dispatch = "dispatch" in intent ? intent.dispatch : undefined;
-        if (!dispatch || typeof dispatch !== "object" || !("state" in dispatch) || dispatch.state !== "drained") {
-          return false;
-        }
-      }
-      return "sourceCommandId" in intent && intent.sourceCommandId === commandId &&
-        "queueItemId" in intent && intent.queueItemId === record.id &&
-        "kind" in intent && intent.kind === record.kind &&
-        "clientId" in intent && intent.clientId === original.clientId;
+          !info.id?.trim() || info.anchor?.sourceCommandId !== commandId ||
+          (info.anchor.origin !== undefined && info.anchor.origin !== "realUser") ||
+          (info.semantics && info.semantics.origin !== "real_user")) return false;
+      const { conversationInputIntent: canonical, inputIntent: legacy, inputClientId } = info.metadata ?? {};
+      if (inputClientId !== undefined && inputClientId !== original.clientId) return false;
+      if (canonical === undefined) return matchesIntent(legacy);
+      if (!matchesIntent(canonical) || (legacy !== undefined && !matchesIntent(legacy))) return false;
+      const dispatch = canonical && typeof canonical === "object" && "dispatch" in canonical ? canonical.dispatch : undefined;
+      return dispatch && typeof dispatch === "object" && "state" in dispatch && dispatch.state === "drained";
     });
     if (matches.length !== 1) return fact;
     messageId = matches[0]!.info.id;

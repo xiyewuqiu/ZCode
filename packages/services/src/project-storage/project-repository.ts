@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, isAbsolute, relative } from "node:path";
+import { basename } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { pauseAutomationsForArchivedTask } from "#src/session/automationRepo.js";
 import {
@@ -29,6 +29,7 @@ import type { ProjectDataRepositoryContract } from "#src/project-storage/purge/c
 import {
   assertRemoteProjectRoots,
   assertRemoteTaskDirectories,
+  resolveWorktreePlacement,
 } from "#src/project-storage/remote-policy.js";
 
 const executionDirectoriesSchema = z.array(z.string().min(1)).max(256);
@@ -82,25 +83,6 @@ function requireProject(db: DatabaseSync, id: string): VirtualProject {
   return project;
 }
 
-/**
- * worktree 任务的放置：workspace 是项目，cwd 位于受管 worktree 内（docs/git/worktree.md §6.6.1）。
- * 只允许有项目归属、cwd 在 worktree 根内的组合；其他组合说明调用方装配错误，直接拒绝。
- * 本地与远程相同（§3.13）：远程项目的 Host 是 Source Server Core，worktree 在它所在的机器上。
- */
-function resolveWorktreePlacement(input: {
-  projectId: string | null;
-  cwd?: string;
-  worktreeRoot?: string;
-}): { cwd: string; worktreeRoot: string } | null {
-  if (input.cwd === undefined && input.worktreeRoot === undefined) return null;
-  if (!input.cwd || !input.worktreeRoot) throw new Error("project.worktree-placement-incomplete");
-  if (!input.projectId) throw new Error("project.worktree-requires-project");
-  const relativeCwd = relative(input.worktreeRoot, input.cwd);
-  if (relativeCwd.startsWith("..") || isAbsolute(relativeCwd))
-    throw new Error("project.worktree-cwd-outside-root");
-  return { cwd: input.cwd, worktreeRoot: input.worktreeRoot };
-}
-
 function readTask(db: DatabaseSync, task: ProjectTaskRef) {
   return db
     .prepare("SELECT * FROM tasks WHERE workspace_key=? AND task_id=?")
@@ -133,13 +115,16 @@ function resolveDirectories(
       projectId: project.id,
       projectHostId: project.hostId,
     });
+  // 已固化的空列表也有含义；只有未固化时才从项目 roots 推导附加目录。
+  const executionDirectories =
+    typeof row?.execution_directories === "string"
+      ? executionDirectoriesSchema.parse(JSON.parse(row.execution_directories))
+      : undefined;
   assertRemoteTaskDirectories(
     ownerHostId,
     project,
     cwd,
-    typeof row?.execution_directories === "string"
-      ? executionDirectoriesSchema.parse(JSON.parse(row.execution_directories))
-      : [],
+    executionDirectories,
     typeof row?.worktree_root === "string" ? row.worktree_root : null,
   );
   return {
@@ -152,10 +137,16 @@ function resolveDirectories(
         : {}),
     projectId: project?.id ?? null,
     additionalDirectories:
-      typeof row?.execution_directories === "string"
-        ? executionDirectoriesSchema.parse(JSON.parse(row.execution_directories))
-        : (project?.roots.map((root) => root.rootPath).filter((path) => path !== cwd) ?? []),
+      executionDirectories ??
+      project?.roots.map((root) => root.rootPath).filter((path) => path !== cwd) ??
+      [],
   };
+}
+
+function taskWorkspaceIdentity(row: Record<string, unknown>): string | undefined {
+  if (row.workspace_identity === row.workspace_key) return String(row.workspace_identity);
+  const key = String(row.workspace_key);
+  return isRemoteWorkspaceIdentity(key) ? key : undefined;
 }
 
 function readTasks(db: DatabaseSync): ProjectTask[] {
@@ -178,12 +169,7 @@ function readTasks(db: DatabaseSync): ProjectTask[] {
         ...(row.root_path && row.root_path !== row.workspace_path
           ? { cwd: String(row.root_path) }
           : {}),
-        workspaceIdentity:
-          row.workspace_identity === row.workspace_key
-            ? String(row.workspace_identity)
-            : isRemoteWorkspaceIdentity(String(row.workspace_key))
-              ? String(row.workspace_key)
-              : undefined,
+        workspaceIdentity: taskWorkspaceIdentity(row),
         title: String(row.title_overridden === 1 ? row.title : (row.cli_title ?? "")),
         titleOverridden: row.title_overridden === 1 || row.cli_title_source === "custom",
         createdAt: Number(row.cli_created_at),
@@ -233,12 +219,7 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
         result.push({
           workspacePath: String(row.workspace_path),
           taskId: String(row.task_id),
-          workspaceIdentity:
-            row.workspace_identity === row.workspace_key
-              ? String(row.workspace_identity)
-              : isRemoteWorkspaceIdentity(String(row.workspace_key))
-                ? String(row.workspace_key)
-                : undefined,
+          workspaceIdentity: taskWorkspaceIdentity(row),
         });
       }
       return result;
@@ -396,16 +377,17 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
       .run(Date.now(), Date.now(), id, this.ownerHostId ?? "local");
   }
 
-  readProjectTaskRefs(id: string): Array<ProjectTaskRef & { cwd: string }> {
+  readProjectTaskRefs(id: string): ReturnType<ProjectDataRepositoryContract["readProjectTaskRefs"]> {
     return this.db
       .prepare("SELECT * FROM tasks WHERE project_id=? AND host_id=? ORDER BY task_id")
       .all(id, this.ownerHostId ?? "local")
       .map((row) => ({
+        projectId: id,
         taskId: String(row.task_id),
         workspacePath: String(row.workspace_path),
-        ...(row.workspace_identity == null
+        ...(row.workspace_key === row.workspace_path
           ? {}
-          : { workspaceIdentity: String(row.workspace_identity) }),
+          : { workspaceIdentity: String(row.workspace_key) }),
         cwd: String(row.root_path ?? row.workspace_path),
       }));
   }
@@ -422,35 +404,45 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
       }));
   }
 
-  purgeTasks(tasks: readonly ProjectTaskRef[]): void {
+  private forEachRemovedProjectTask(
+    tasks: Parameters<ProjectDataRepositoryContract["purgeTasks"]>[0],
+    apply: (workspaceKey: string, taskId: string) => void,
+  ): void {
     const host = this.ownerHostId ?? "local";
+    if (host !== "local") throw new Error("project.data-local-only");
     transaction(this.db, () => {
+      // 等待 CLI 和目录清理期间可能已恢复项目或移走任务。只复核原清单，不能重扫项目
+      // 带上后继任务，也不能在行已消失时仅凭旧引用清分组或写永久删除凭据。
+      const current = this.db.prepare(`SELECT 1 FROM tasks t JOIN projects p
+        ON p.project_id=t.project_id AND p.host_id=t.host_id
+        WHERE t.workspace_key=? AND t.task_id=? AND t.host_id=? AND t.project_id=? AND p.deleted=1`);
       for (const task of tasks) {
         const key = resolveWorkspaceKey(task);
-        const row = readTask(this.db, task);
-        if (row && row.host_id !== host) continue;
-        this.db
-          .prepare("DELETE FROM tasks WHERE workspace_key=? AND task_id=?")
-          .run(key, task.taskId);
-        this.db
-          .prepare("DELETE FROM task_group_members WHERE workspace_key=? AND task_id=?")
-          .run(key, task.taskId);
-        this.db
-          .prepare("DELETE FROM task_group_admissions WHERE workspace_key=? AND task_id=?")
-          .run(key, task.taskId);
+        if (current.get(key, task.taskId, host, task.projectId)) apply(key, task.taskId);
       }
     });
   }
 
-  markTasksDeleted(tasks: readonly ProjectTaskRef[]): void {
-    const host = this.ownerHostId ?? "local";
-    transaction(this.db, () => {
-      for (const task of tasks)
-        this.db
-          .prepare(
-            "UPDATE tasks SET deleted=1,cli_deleted=1,pending_delete=0 WHERE workspace_key=? AND task_id=? AND host_id=?",
-          )
-          .run(resolveWorkspaceKey(task), task.taskId, host);
+  purgeTasks(tasks: Parameters<ProjectDataRepositoryContract["purgeTasks"]>[0]): void {
+    this.forEachRemovedProjectTask(tasks, (key, taskId) => {
+      // 仅删索引会让迟到的摘要或 removed 重建任务。与 TaskIndex 完成永久删除共用
+      // 同一终态，先写屏障再清行，现有 INSERT 触发器和事实同步都会识别它。
+      this.db
+        .prepare(`INSERT INTO task_purge(workspace_key,task_id,state) VALUES(?,?,'deleted')
+          ON CONFLICT(workspace_key,task_id) DO UPDATE SET state='deleted'`)
+        .run(key, taskId);
+      for (const table of ["tasks", "task_group_members", "task_group_admissions"])
+        this.db.prepare(`DELETE FROM ${table} WHERE workspace_key=? AND task_id=?`).run(key, taskId);
+    });
+  }
+
+  markTasksDeleted(tasks: Parameters<ProjectDataRepositoryContract["markTasksDeleted"]>[0]): void {
+    this.forEachRemovedProjectTask(tasks, (key, taskId) => {
+      this.db
+        .prepare(
+          "UPDATE tasks SET deleted=1,cli_deleted=1,pending_delete=0 WHERE workspace_key=? AND task_id=?",
+        )
+        .run(key, taskId);
     });
   }
 
@@ -689,15 +681,17 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
             })
           : null;
       if (!readTask(this.db, task)) {
+        const project = input.projectId ? requireProject(this.db, input.projectId) : null;
+        const cwd = placement?.cwd ?? inherited?.rootPath ?? task.workspacePath;
+        const worktreeRoot = placement?.worktreeRoot ?? inherited?.worktreeRoot ?? null;
         assertRemoteTaskDirectories(
           this.ownerHostId,
-          input.projectId ? requireProject(this.db, input.projectId) : null,
-          placement?.cwd ?? inherited?.rootPath ?? task.workspacePath,
+          project,
+          cwd,
           input.additionalDirectories,
-          placement?.worktreeRoot ?? inherited?.worktreeRoot ?? null,
+          worktreeRoot,
         );
-        if (input.projectId) {
-          const project = requireProject(this.db, input.projectId);
+        if (project) {
           if (project.deleted && input.additionalDirectories === undefined)
             throw new Error("project.deleted");
           if (project.hostId !== host) throw new Error("project.cross-host-move");
@@ -717,13 +711,13 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
             task.workspaceIdentity ?? null,
             task.taskId,
             host,
-            placement?.cwd ?? inherited?.rootPath ?? task.workspacePath,
+            cwd,
             input.projectId,
             OWNERSHIP_DECIDED,
             input.additionalDirectories === undefined
               ? (inherited?.executionDirectories ?? null)
               : JSON.stringify(executionDirectoriesSchema.parse(input.additionalDirectories)),
-            placement?.worktreeRoot ?? inherited?.worktreeRoot ?? null,
+            worktreeRoot,
           );
       }
       const directories = resolveDirectories(this.db, task, this.ownerHostId);
@@ -747,22 +741,32 @@ export class ProjectRepository implements ProjectRepositoryContract, ProjectData
   releaseReservedTask(
     input: Parameters<ProjectRepositoryContract["releaseReservedTask"]>[0],
   ): "released" | "absent" | "kept" {
-    // 修复原因：曾只返回"是否删除了行"，行不存在（从未预留或已撤销过）与"行已有 CLI 事实"都返回
-    // false，调用方把前者误判为会话已存在。三种结果分开返回，只有 kept 表示真实任务。
     return transaction(this.db, () => {
       const key = resolveWorkspaceKey(input.task);
       const row = readTask(this.db, input.task);
-      if (row && (row.host_id !== (this.ownerHostId ?? "local") || row.cli_created_at != null))
-        return "kept";
-      if (row)
+      if (!row) return "absent";
+      // removed 可先于首次摘要落库，墓碑也没有 cli_created_at。撤销创建不能抹掉
+      // 删除事实、已接受的删除命令或其回执，否则迟到摘要会把任务重新写活。
+      if (
+        row.host_id !== (this.ownerHostId ?? "local") ||
+        row.cli_created_at != null ||
+        row.created_at !== 0 ||
+        row.deleted === 1 ||
+        row.cli_deleted === 1 ||
+        row.pending_delete === 1 ||
         this.db
-          .prepare("DELETE FROM tasks WHERE workspace_key=? AND task_id=?")
-          .run(key, input.task.taskId);
-      // 创建回执随预留一起撤销，避免回执指向不存在的行，让同一命令以后报 creation-task-missing。
+          .prepare("SELECT 1 FROM task_purge WHERE workspace_key=? AND task_id=?")
+          .get(key, input.task.taskId)
+      )
+        return "kept";
+      this.db
+        .prepare("DELETE FROM tasks WHERE workspace_key=? AND task_id=?")
+        .run(key, input.task.taskId);
+      // 只随实际撤销的预留清理同一会话的回执，不按命令或目录波及后继。
       this.db
         .prepare("DELETE FROM session_creation_commands WHERE workspace_key=? AND session_id=?")
         .run(key, input.task.taskId);
-      return row ? "released" : "absent";
+      return "released";
     });
   }
 

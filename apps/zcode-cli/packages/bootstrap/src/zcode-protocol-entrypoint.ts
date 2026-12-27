@@ -474,17 +474,19 @@ export async function runZCodeProtocolAgent(
         create: () => broker.ready,
       });
     }
+    let isCurrentConnection: () => boolean = () => false;
     const connection = new ZCodeProtocolNdjsonConnection({
       signal: options.lifecycle?.signal,
       clearPostResponseMessages: () => server.clearPostResponseMessages(),
       handleMessage: (message) => server.handleMessage(message),
       input,
+      isCurrentConnection: () => isCurrentConnection(),
       logger,
       onTransportClosed: (error) => server.disconnectClient(error),
       output,
       takePostResponseBatch: (requestId) => server.takePostResponseBatch(requestId),
     });
-    server.setNotificationSink((notification) => connection.send(notification));
+    isCurrentConnection = server.setNotificationSink((notification) => connection.send(notification));
     mcpResourceSink = (samples) =>
       connection.send({
         method: zcodeProtocolNotifications.mcpResourceSamples,

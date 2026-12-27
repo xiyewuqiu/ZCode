@@ -83,6 +83,12 @@ function parseIndexedAt(value: string | null): number | null {
   return Number.isFinite(time) && time > 0 ? time : null;
 }
 
+// 修复原因（2026-12-27）：状态和精确检索必须认同一个覆盖事实；只有旧库缺键可兼容，坏值不能默认为完整。
+export function parseTruncatedMarker(raw: string | null): boolean {
+  if (raw !== null && raw !== "0" && raw !== "1") throw new Error("context-engine: invalid truncated marker");
+  return raw === "1";
+}
+
 function parseMetaCount(key: string, raw: string): number {
   // 旧库缺键与写坏了计数不是一回事，后者不能把一次不完整的扫描展示成零失败。
   const value = Number(raw);
@@ -1103,6 +1109,15 @@ export class ContextSqliteStore {
     }, isCurrent);
   }
 
+  // 修复原因（2026-12-27）：重建校验只需实际行数，不能因旧覆盖标记损坏而挡住整扫自修复。
+  getFileCount(): number {
+    const count = this.db.prepare("SELECT COUNT(*) AS n FROM files").get()?.n;
+    if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+      throw new Error("context-engine: invalid file count");
+    }
+    return count;
+  }
+
   getStats(modelKey?: string): ContextDbStats {
     // 保留原计数接口的字段集合；管理页另取与共变边同一提交的历史条数。
     const { lineageCommits: _lineageCommits, ...stats } = this.getStatusStats(modelKey);
@@ -1155,7 +1170,7 @@ export class ContextSqliteStore {
     const totals = {
       ...counts,
       ...toIndexMarker({ build_state, generation, last_indexed_at, last_error }),
-      truncated: truncated === "1",
+      truncated: parseTruncatedMarker(truncated),
       ...(degraded !== null ? { degradedFileCount: Math.min(counts.fileCount, parseMetaCount("degraded_file_count", degraded)) } : {}),
       ...(failed !== null ? { failedFileCount: parseMetaCount("failed_file_count", failed) } : {}),
     };

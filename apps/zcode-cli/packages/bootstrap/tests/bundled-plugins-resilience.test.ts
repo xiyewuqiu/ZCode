@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
 import { createConfig } from "@zcode/adapters/config";
 import { createNodePluginAdapter, inspectWorkspacePluginRoot, NodePluginAdapter } from "@zcode/adapters/plugins";
-import { createInMemorySessionEventStore } from "@zcode/adapters/storage";
+import { createInMemorySessionEventStore, SqliteSessionStore } from "@zcode/adapters/storage";
 import {
   createSessionId,
   createWorkspaceId,
@@ -657,6 +657,7 @@ describe("bundled official plugin cache resilience", () => {
       const injected = borrowed ? createNodePluginAdapter({ storageRoot }) : undefined;
       const discover = vi.spyOn(NodePluginAdapter.prototype, "discoverPlugins");
       const dispose = vi.spyOn(NodePluginAdapter.prototype, "dispose");
+      const reserve = vi.spyOn(SqliteSessionStore.prototype, "registerSessionRuntime");
       try {
         const app = await createZCodeApp({
           env: { ZCODE_STORAGE_DIR: workingDirectory },
@@ -675,6 +676,8 @@ describe("bundled official plugin cache resilience", () => {
           await app.listPlugins();
           await app.listPlugins();
           expect(discover).toHaveBeenCalledTimes(3);
+          // 构造默认子代理端口、读插件都不物化子会话；只有独立根本身取得一次预留。
+          expect(reserve).toHaveBeenCalledExactlyOnceWith(app.sessionId);
           for (const adapter of discover.mock.contexts) expect(adapter).toBe(owner);
           expect(dispose).not.toHaveBeenCalled();
         } finally {
@@ -683,6 +686,7 @@ describe("bundled official plugin cache resilience", () => {
         expect(dispose).toHaveBeenCalledTimes(borrowed ? 0 : 1);
         if (!borrowed) expect(dispose.mock.contexts[0]).toBe(discover.mock.contexts[0]);
       } finally {
+        reserve.mockRestore();
         discover.mockRestore();
         dispose.mockRestore();
         injected?.dispose();
@@ -888,6 +892,9 @@ describe("bundled official plugin cache resilience", () => {
         skipUserConfig: true,
       });
       try {
+        // 降级启动不能顺带预热 Shell；首次查询共用失败，重试也只创建一次。
+        expect(select).not.toHaveBeenCalled();
+        expect(acquire).not.toHaveBeenCalled();
         await Promise.all([app.getSkillCatalog(), app.getSkillCatalog()].map((pending) =>
           expect(pending).rejects.toBe(failure),
         ));

@@ -61,12 +61,7 @@ export type AppSessionRef = z.infer<typeof appSessionRefSchema>;
 export type SessionRef = CliSessionRef | AppSessionRef;
 export type Scope = CliScope | AppScope;
 
-// 模型可只传会话 ID；可信一侧解析为完整引用后，才进入原有授权与 owner 校验。
-// 会话 ID 有两种历史格式，都必须接受：当前的 `sess_<UUID v4>`，以及 3.16 Host 持久化的
-// `session_<32hex>` / `session_<UUID>`。读取必须按原身份精确查找，不能改写前缀后查另一个会话
-// （docs/session-context-tool.md「Session identity compatibility」）。
-// 校验格式的目的不只是挡住错值：模型曾传入 "dummy" 这类占位值，无格式约束时一路走到授权才被拒，
-// 错误信息只说越权，看不出是 ID 本身不对。
+// 裸 ID 接受 sess_ 和 session_ 前缀，后缀不限于 UUID。按原值解析，不能改写前缀查另一个会话。
 const SESSION_ID_PATTERN = /^(?:sess|session)_[A-Za-z0-9._-]+$/;
 export const sessionIdSchema = identifierSchema.regex(
   SESSION_ID_PATTERN,
@@ -74,34 +69,19 @@ export const sessionIdSchema = identifierSchema.regex(
 );
 const targetMessage = "Provide exactly one of session or sessionId";
 
-/**
- * 重试同一请求时回放的请求身份（规格 0.14）。
- *
- * 幂等保护的价值只在重试时体现，代价却压在每一次调用上：原先 `requestId` 必填，正常路径模型必须
- * 凭空造一个 id——重复用会撞 conflict，重试时换新的会重复建会话、重复发消息。现在请求身份由工具层
- * 从执行上下文注入并在回执里返回，模型只在对账时把那个值原样放进 `retryOf`。
- */
+/** 只在同一意图的结果不明时回放原 requestId；另造身份会重复提交。 */
 export const retryOfSchema = identifierSchema.describe(
   "Only when retrying a request whose result was inconclusive: pass the requestId from that call's result. Leave it out otherwise, and never invent one.",
 );
 
-/**
- * 把端口字段集翻译成工具面字段集：去掉 `requestId`，换成可选的 `retryOf`。
- *
- * 端口与用例层的 `requestId` 不变（它仍是幂等键），变的只是「谁提供它」。
- */
+/** 写操作只在工具输入中将 requestId 换成可选的 retryOf。 */
 function toolShape<T extends z.ZodRawShape>(shape: T) {
   if (!("requestId" in shape)) return shape;
   const { requestId: _requestId, ...rest } = shape as T & { requestId: unknown };
   return { ...rest, retryOf: retryOfSchema.optional() };
 }
 
-/**
- * 不指向已有会话、但需要幂等身份的写操作（当前只有 `CreateSession`）的两份 schema。
- * 与 withSessionTarget 同一套规则：端口收 `requestId`，工具面只给 `retryOf`。
- * `portOnly` 只进端口、不进工具面（同 withSessionTarget）：扩展新建会话时的权限模式
- * （docs/plugins/extension-host.md §17.12），模型看到的工具 schema 不变。
- */
+/** 创建操作的用例 schema 保留 requestId 和 portOnly 字段；.tool 只公开模型可填写的字段。 */
 export function withRequestIdentity<
   T extends z.ZodRawShape,
   P extends z.ZodRawShape = Record<never, never>,
@@ -111,15 +91,8 @@ export function withRequestIdentity<
   return Object.assign(port, { tool });
 }
 /**
- * 目标会话字段的两份 schema，共用同一组业务字段定义：
- * - `port`：端口与用例层用，`session` 与 `sessionId` 二选一（完整引用仍是内部路由与展示的载体）。
- * - `tool`：工具层暴露给模型的，只有必填 `sessionId`。
- *
- * 规格 0.11：模型把两个字段都当必填，用 "dummy" 之类占位值补齐 `session`，一整轮调用全部失败。
- * 它无法可靠构造这个嵌套引用，所以不再让它看见；strictObject 会直接拒绝多传的 `session`，不静默忽略。
- *
- * `portOnly` 只进端口、不进工具面：给可信的非会话客户端用的字段（docs/plugins/extension-host.md §18.1 H10，
- * 扩展的 sendToSession 可带 model），模型看到的工具 schema 不变。
+ * 普通目标在用例入口接受完整 session 或 sessionId，且只能提供一个。
+ * .tool 只接受裸 ID 和公开字段，防止模型拼造来源、工作区或客户端专属参数。
  */
 export function withSessionTarget<
   R extends z.ZodType,
@@ -207,11 +180,10 @@ type ClientCallerFor<S extends Scope> = [Extract<S, AppScope>] extends [never]
 export type TrustedContext<R extends SessionRef = SessionRef, S extends Scope = Scope> =
   | SessionCallerContext<R, S>
   | ClientCallerFor<S>;
-/** CLI 只有会话类调用方（模型工具），上下文形状不变。 */
+/** 独立 CLI 只接受有根会话的调用方。 */
 export type CliTrustedContext = SessionCallerContext<CliSessionRef, CliScope> & {
   /**
-   * 启动装配注入的只读范围：在场时 list/read 可访问本机 CLI 会话库中的任意会话。
-   * 不能复用为 create/fork/send/interrupt/rename 的授权；写操作仍只看 allowedScopes。
+   * 仅为 true 时列表、读取可跨工作区访问本机库。写入和观察仍受 allowedScopes 与 owner 约束。
    */
   readAnyLocalSession?: boolean;
 };
@@ -224,23 +196,27 @@ export type AppSessionTrustedContext = SessionCallerContext<AppSessionRef, AppSc
 export type AppClientTrustedContext = ClientCallerContext<AppScope> & AppContextFields;
 export type AppTrustedContext = AppSessionTrustedContext | AppClientTrustedContext;
 
-// fence 是 owner 可校验的授权/代际凭据。最终提交必须再次原子校验，不把预检当成许可证。
+/** 单次授权的作用域与代际凭据，由对应 owner 复核；不代表 Host 授权和 CLI 准入是同一事务。 */
 export interface AccessGrant<S extends Scope = Scope> {
   scope: S;
   fence: string;
 }
+/** scope 表示本次请求范围，已有会话的操作另附解析后的目标供 owner 核验。 */
 export interface AccessRequest<R extends SessionRef, S extends Scope> {
   action: SessionControlAction;
   scope: S;
   session?: R;
 }
+/** 依据可信调用方和实际目标授权，返回与申请范围一致且具备非空 fence 的凭据。 */
 export interface AccessPort<R extends SessionRef, S extends Scope> {
   authorize(context: TrustedContext<R, S>, request: AccessRequest<R, S>): Promise<AccessGrant<S>>;
 }
+/** 单次等待的截止信号。close 释放计时资源，不取消被观察的执行。 */
 export interface Deadline {
   expired: Promise<void>;
   close(): void;
 }
+/** 由运行环境提供计时能力，核心不根据经过的时间推断操作状态。 */
 export interface DeadlinePort {
   create(timeoutMs: number): Deadline;
 }
@@ -256,6 +232,7 @@ export const sessionControlErrorCodeSchema = z.enum([
   "observation_invalid",
 ]);
 export type SessionControlErrorCode = z.infer<typeof sessionControlErrorCodeSchema>;
+/** 用例边界错误；调用方按 code 分流，不依赖展示文案。 */
 export class SessionControlError extends Error {
   readonly code: SessionControlErrorCode;
   constructor(code: SessionControlErrorCode, message: string) {
@@ -288,10 +265,7 @@ export const atMessageSchema = identifierSchema.describe(
   "A message id from ReadSession with view=messages — the `id` of the entry to fork at. Never invent one.",
 );
 
-/**
- * 中断的目标执行（规格 0.14）：来源是 ListSessions / WaitSessions 回执里的 executionId，名字不同。
- * 源字段是可选的——会话 idle 时不返回，那说明没有可中断的执行，不该去猜一个值。
- */
+/** 只使用目标报告的前台 executionId 进行条件中断，不以会话 ID 或 Host lease 代替。 */
 export const executionIdSchema = identifierSchema.describe(
   "The executionId reported by ListSessions or WaitSessions for this session. If neither reports one the session is not executing, so there is nothing to interrupt.",
 );
@@ -303,7 +277,6 @@ export const messageSchema = z.strictObject({
 });
 export const mutationResultSchema = z.strictObject({
   status: z.enum(["applied", "rejected", "unknown"]),
-  // 规格 0.14：重试要用的身份必须由回执给出，不能让模型编。
   requestId: identifierSchema.describe(
     "This request's identity. Pass it as `retryOf` only if you must retry this exact request.",
   ),

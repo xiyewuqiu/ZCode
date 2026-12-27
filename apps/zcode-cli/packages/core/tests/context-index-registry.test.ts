@@ -2,10 +2,12 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   CONTEXT_SQLITE_FILE,
   ContextIndexer,
+  classifyPromptEnhanceIndexStatus,
   createPromptEnhanceRunner,
   INDEX_SETTINGS_FILE,
   forgetIndexEntry,
@@ -17,7 +19,7 @@ import {
   type ContextQueryResult,
 } from "@zcode/context-engine";
 import { SearchSymbolsOutputSchema, createSessionId, createTraceId } from "@zcode/contracts";
-import type { PromptEnhanceStreamEvent, ZCodeWorkspaceModelMessage } from "@zcode/shared";
+import type { PromptEnhanceIndexStatus, PromptEnhanceStreamEvent, ZCodeWorkspaceModelMessage } from "@zcode/shared";
 import { ZCODE_CONTEXT_INDEX_ROOT_ENV } from "@zcode/shared/node";
 import {
   ContextIndexDisabledError,
@@ -143,6 +145,51 @@ describe("工作区索引开关注册表（index-settings.json）", () => {
     });
   }
 
+  it("清盘后发布零值前，能区分条目缺席和新代已再次关闭", async () => {
+    const root = await makeTempDir("zcode-idx-publish-root-");
+    const workspace = await makeTempDir("zcode-idx-publish-ws-");
+    await setIndexEnabled(root, workspace, true);
+    const target = await readIndexDeletionTarget(root, workspace);
+    await setIndexEnabled(root, workspace, false, target);
+    await forgetIndexEntry(root, workspace, async () => {}, target);
+    expect(await readIndexDeletionTarget(root, workspace)).toBeNull();
+
+    // 两次读 enabled 都是 false；只有严格读到条目缺席，才能发布上一条删除的零值。
+    await setIndexEnabled(root, workspace, true);
+    await setIndexEnabled(root, workspace, false);
+    expect(isIndexEnabled(root, workspace)).toBe(false);
+    const replacement = await readIndexDeletionTarget(root, workspace);
+    expect(replacement).toMatchObject({ enabled: false, enablementId: expect.any(String) });
+    expect(replacement?.enablementId).not.toBe(target?.enablementId);
+  });
+
+  it("清盘和条目提交都成功才通知，排队的新代不得先于旧零值生效", async () => {
+    const root = await makeTempDir("zcode-idx-order-root-");
+    const workspace = await makeTempDir("zcode-idx-order-ws-");
+    await setIndexEnabled(root, workspace, true);
+    const target = await readIndexDeletionTarget(root, workspace);
+    await setIndexEnabled(root, workspace, false, target);
+    const order: string[] = [];
+    const notify = () => { order.push("removed"); };
+    await expect(forgetIndexEntry(root, workspace, async () => {
+      throw new Error("cleanup rejected");
+    }, target, notify)).rejects.toThrow("cleanup rejected");
+    expect(order).toEqual([]);
+    const cleaning = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const deletion = forgetIndexEntry(root, workspace, async () => {
+      cleaning.resolve();
+      await release.promise;
+    }, target, notify);
+    await cleaning.promise;
+    const enable = setIndexEnabled(root, workspace, true).then(() => order.push("enabled"));
+    release.resolve();
+    await Promise.all([deletion, enable]);
+    await setIndexEnabled(root, workspace, false);
+    await expect(forgetIndexEntry(root, workspace, async () => {}, target, notify)).rejects.toThrow(/authorization changed/u);
+    expect(order).toEqual(["removed", "enabled"]);
+  });
+
   it("损坏或未知版本一律按未启用处理，且已有 context-v2.sqlite 不代表启用", async () => {
     const indexRoot = await makeTempDir("zcode-idx-reg-root-");
     const workspace = await makeTempDir("zcode-idx-reg-ws-");
@@ -165,6 +212,98 @@ describe("工作区索引开关注册表（index-settings.json）", () => {
     await mkdir(join(indexRoot, key), { recursive: true });
     await writeFile(join(indexRoot, key, CONTEXT_SQLITE_FILE), "");
     expect(isIndexEnabled(indexRoot, workspace)).toBe(false);
+  });
+});
+
+describe("索引调度和覆盖事实", () => {
+  it("暂停仍可读完成代，取消已失败的普通通知后继续不重扫", async () => {
+    const workspacePath = await makeTempDir("zcode-idx-change-ws-");
+    const cacheDir = await makeTempDir("zcode-idx-change-root-");
+    const engine = new ContextIndexer({ cacheDir });
+    try {
+      await writeFile(join(workspacePath, "entry.ts"), "export function storedTarget() {}\n");
+      await engine.refresh(workspacePath);
+      engine.pause(workspacePath);
+      const input = { workspacePath, symbol: "storedTarget" };
+      const reason = new Error("cancel read only");
+      await expect(engine.traceReferences(input, AbortSignal.abort(reason))).rejects.toBe(reason);
+      expect((await engine.traceReferences(input)).definitions).toHaveLength(1);
+      expect((await engine.getRepoSymbolMap({ workspacePath, budgetTokens: 500 })).text).toContain(input.symbol);
+      expect(engine.getStatus(workspacePath)).toMatchObject({ ready: true, indexState: "paused" });
+      engine.resume(workspacePath);
+      // 只破坏增量准入时的恢复快照，避免删除尚有后台 Git 读者的工作区。
+      const db = new DatabaseSync(join(cacheDir, resolveWorkspaceIndexKey(workspacePath), CONTEXT_SQLITE_FILE));
+      try {
+        db.exec("UPDATE meta SET value='bad' WHERE key='failed_file_paths'");
+        await expect(engine.applyFileChanges(workspacePath, ["entry.ts"])).rejects.toThrow(/failed_file_paths/u);
+        db.exec("UPDATE meta SET value='[]' WHERE key='failed_file_paths'");
+      } finally {
+        db.close();
+      }
+      const { lastError, lastIndexedAt } = engine.getStatus(workspacePath);
+      expect(lastError).toContain("failed_file_paths");
+      engine.cancel(workspacePath);
+      await writeFile(join(workspacePath, "unannounced.ts"), "export const unrelated = 1;\n");
+      engine.resume(workspacePath);
+      engine.resume(workspacePath);
+      expect(engine.getStatus(workspacePath)).toMatchObject({ ready: true, indexing: false, lastError, lastIndexedAt });
+      expect((await engine.traceReferences(input)).definitions).toHaveLength(1);
+    } finally {
+      await engine.dispose();
+    }
+  });
+
+  it("中断写边后逐次扩大预算，仍截断时也补回刚纳入的未变调用方", async () => {
+    const workspace = await makeTempDir("zcode-idx-budget-ws-");
+    const cacheDir = await makeTempDir("zcode-idx-budget-root-");
+    await writeFile(join(workspace, "a.ts"), "export function targetFn() {}\n");
+    await writeFile(join(workspace, "b.ts"), 'import { targetFn } from "./a";\ntargetFn();\n');
+    await writeFile(join(workspace, "c.ts"), "export const extra = 1;\n");
+    const scan = async (maxFiles: number) => {
+      const engine = new ContextIndexer({ cacheDir, maxFiles });
+      try {
+        await engine.refresh(workspace);
+        return engine.getStatus(workspace);
+      } finally {
+        await engine.dispose();
+      }
+    };
+    expect((await scan(3)).edgeCount).toBeGreaterThan(0);
+    const db = new DatabaseSync(join(cacheDir, resolveWorkspaceIndexKey(workspace), CONTEXT_SQLITE_FILE));
+    try {
+      db.exec("DELETE FROM edges; UPDATE meta SET value='building' WHERE key='index_build_state'");
+      expect(await scan(1)).toMatchObject({ ready: true, truncated: true, edgeCount: 0 });
+      expect(await scan(2)).toMatchObject({ ready: true, truncated: true });
+      expect(db.prepare(`SELECT target_file FROM edges WHERE source_file='b.ts'
+        AND target_symbol='targetFn' AND kind='call'`).get()?.target_file).toBe("a.ts");
+      expect(await scan(3)).toMatchObject({ ready: true, truncated: false });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("损坏的截断标记不能发布为完整覆盖；删除后不统计已移除的降级行", async () => {
+    const workspace = await makeTempDir("zcode-idx-count-ws-");
+    const cacheDir = await makeTempDir("zcode-idx-count-root-");
+    const engine = new ContextIndexer({ cacheDir });
+    try {
+      await writeFile(join(workspace, "a.ts"), "export const keep = 1;\n");
+      await writeFile(join(workspace, "b.ts"), "export const drop = 2;\n");
+      await engine.refresh(workspace);
+      const db = new DatabaseSync(join(cacheDir, resolveWorkspaceIndexKey(workspace), CONTEXT_SQLITE_FILE));
+      try {
+        db.exec("UPDATE files SET text_only=1 WHERE file_path='b.ts'");
+        await rm(join(workspace, "b.ts"));
+        await engine.refresh(workspace);
+        expect(engine.getStatus(workspace)).toMatchObject({ ready: true, fileCount: 1, degradedFileCount: 0 });
+        db.exec("UPDATE meta SET value='unknown' WHERE key='truncated'");
+        expect(() => engine.getStatus(workspace)).toThrow(/invalid truncated/u);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await engine.dispose();
+    }
   });
 });
 
@@ -347,6 +486,133 @@ describe("CLI 索引准入与只读入口", () => {
       runner.dispose();
     }
   });
+
+  it("无行但仍有失败路径不是空库，禁用、错误和首建状态优先", () => {
+    const snapshot = { ready: true, indexing: false, fileCount: 0, symbolCount: 0, failedFileCount: 1 };
+    expect(classifyPromptEnhanceIndexStatus(snapshot)).toBe("partial");
+    expect(classifyPromptEnhanceIndexStatus({ ...snapshot, failedFileCount: 0 })).toBe("empty");
+    expect(classifyPromptEnhanceIndexStatus({ ...snapshot, ready: false, indexing: true })).toBe("building");
+    expect(classifyPromptEnhanceIndexStatus({ ...snapshot, lastError: "failed" })).toBe("unavailable");
+    expect(classifyPromptEnhanceIndexStatus({ ...snapshot, indexEnabled: false })).toBe("index_disabled");
+  });
+
+  const seedIndex = {
+    query: async () => ({ usedVectors: true, usedRerank: false, total: 1, items: [{
+      filePath: "old.ts", symbolName: "oldFn", startLine: 1, endLine: 2, score: 1, snippet: "https://example.org/old",
+    }] }),
+    queryLineage: async () => ({ total: 0, items: [], indexedCommits: 0 }),
+  };
+
+  it.each(["building", "empty"] as const)("partial 清单在变为 %s 时清除，后续不复活", async (next) => {
+    let status: typeof next | "partial" | undefined = "partial";
+    const prompts: string[] = [];
+    const events: PromptEnhanceStreamEvent[] = [];
+    const runner = createPromptEnhanceRunner({
+      formatError: String,
+      prepare: () => ({
+        index: seedIndex,
+        readIndexStatus: () => status,
+        indexFailure: () => "unavailable",
+        async generate({ messages }) {
+          prompts.push(JSON.stringify(messages));
+          if (prompts.length === 3) return "Check @old.ts:1.";
+          status = prompts.length === 1 ? next : "partial";
+          return { text: prompts.length === 1 ? "oldRestatement" : "", toolCalls: [{ id: "map", name: "get_repo_map", input: {} }] };
+        },
+      }),
+    });
+    runner.subscribe((event) => events.push(event));
+    try {
+      await runner.enhance({ requestId: next, workspacePath: tmpdir(), draft: "check", mode: "deep" });
+      expect(prompts).toHaveLength(3);
+      expect(prompts[0]).toContain("old.ts");
+      for (const prompt of prompts.slice(1)) {
+        expect(prompt).toContain(`Index fallback status: ${next}.`);
+        expect(prompt).not.toMatch(/old\.ts|oldFn|example\.org|oldRestatement/u);
+      }
+      for (const state of ["partial", next]) {
+        expect(events.filter((event) => event.type === "progress" &&
+          event.message?.includes(`Index fallback status: ${state}.`))).toHaveLength(1);
+      }
+      expect(events.at(-1)).toMatchObject({ type: "done", text: "Check old.ts.", metadata: { indexStatus: next } });
+    } finally {
+      runner.dispose();
+    }
+  });
+
+  it("等待外部资料期间原代失效或状态读取失败，不向新代发送种子查询", async () => {
+    const index = { query: vi.fn(seedIndex.query), queryLineage: vi.fn(seedIndex.queryLineage) };
+    let changed = false;
+    const events: PromptEnhanceStreamEvent[] = [];
+    const prompts: string[] = [];
+    const runner = createPromptEnhanceRunner({
+      formatError: String,
+      externalEvidenceProvider: { async retrieve() {
+        changed = true;
+        return [{ url: "https://example.org/docs", retrievedAt: "2026-12-27", excerpt: "provided fact" }];
+      } },
+      prepare: () => ({
+        index,
+        async readIndexStatus() {
+          if (changed) throw new Error("status unavailable");
+          return undefined;
+        },
+        indexFailure: () => "unavailable",
+        async generate({ messages }) { prompts.push(JSON.stringify(messages)); return "Revised"; },
+      }),
+    });
+    runner.subscribe((event) => events.push(event));
+    try {
+      await runner.enhance({ requestId: "external", workspacePath: tmpdir(), draft: "check", mode: "fast",
+        externalRetrieval: { enabled: true } });
+      expect(index.query).not.toHaveBeenCalled();
+      expect(index.queryLineage).not.toHaveBeenCalled();
+      expect(prompts).toEqual([expect.stringContaining("provided fact")]);
+      expect(events.at(-1)).toMatchObject({ type: "done", metadata: { indexStatus: "unavailable" } });
+    } finally {
+      runner.dispose();
+    }
+  });
+
+  it.each(["ready", "index_disabled", "partial", "empty", "building", "unavailable"] as const)(
+    "末帧状态为 %s，监听器同步撤权后按原候选重算引用与模型使用事实且不重新生成",
+    async (observed) => {
+      let status: PromptEnhanceIndexStatus | undefined;
+      const events: PromptEnhanceStreamEvent[] = [];
+      const fallbacks: string[] = [];
+      const generate = vi.fn(async () => "Check @old.ts:1 and https://example.org/old");
+      const runner = createPromptEnhanceRunner({
+        formatError: String,
+        prepare: () => ({ index: seedIndex, generate, indexFailure: () => "unavailable", readIndexStatus: () => status }),
+      });
+      onTestFinished(runner.dispose);
+      runner.subscribe((event) => {
+        events.push(event);
+        if (event.type === "delta" && observed !== "ready") status = observed;
+        if (event.type !== "progress") return;
+        const fallback = /^Index fallback status: (\w+)\./u.exec(event.message)?.[1];
+        if (!fallback) return;
+        fallbacks.push(fallback);
+        // 修复原因（2026-12-27）：降级进度也是同步交付边界，末帧先丢失覆盖、再被监听器撤权时不能漏报最后状态。
+        status = "index_disabled";
+      });
+      await runner.enhance({ requestId: "last", workspacePath: tmpdir(), draft: "check", mode: "fast" });
+      expect(generate).toHaveBeenCalledTimes(1);
+      const done = events.at(-1);
+      if (done?.type !== "done") throw new Error("missing done");
+      if (observed !== "ready") {
+        expect(fallbacks).toEqual(observed === "index_disabled" ? [observed] : [observed, "index_disabled"]);
+        expect(done.text).not.toMatch(/@old|old\.ts:1|example\.org/u);
+        expect(done.metadata).toMatchObject({ indexStatus: "index_disabled", usedVectors: false,
+          groundedFiles: [], groundedSymbols: [], strippedCitationCount: 1, strippedExternalUrlCount: 1 });
+        expect(done.metadata).not.toHaveProperty("usedRerank");
+      } else {
+        expect(fallbacks).toEqual([]);
+        expect(done.text).toContain("@old.ts:1");
+        expect(done.metadata).toMatchObject({ usedVectors: true, usedRerank: false, strippedExternalUrlCount: 0 });
+      }
+    },
+  );
 
   it("精排等待中切换 A → B → A，旧查询只能向工具交付原词法命中", async () => {
     const workspace = await makeTempDir("zcode-idx-model-ws-");

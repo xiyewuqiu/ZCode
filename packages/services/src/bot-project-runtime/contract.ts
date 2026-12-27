@@ -3,7 +3,7 @@ import type { IModelSelectionService } from "#src/model-provider/providerFacadeS
 import type {
   IZCodeAgentService,
   ZCodeAgentAppRuntimePreferences,
-} from "#src/zcode-agent/zcodeAgent.js";
+} from "#src/zcode-agent/index.js";
 import type { IRemoteProjectService } from "#src/remote-projects/contract.js";
 export type { IZCodeTaskService, ZCodeAgentAppRuntimePreferences };
 export type BotRemoteTarget = { workspacePath: string; workspaceIdentity: string; hostId?: string };

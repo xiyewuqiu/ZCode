@@ -380,10 +380,19 @@ export function createHttpServer(
     const resources = new DisposableStore();
     let scope: ReturnType<typeof createZCodeAgentConnectionScope> | undefined;
     const drain = (current: NonNullable<typeof scope>) => {
-      // dispose 在当前栈撤销写权；退订等待期间先释放通道，不阻塞同 Agent 的其它连接。
-      const cleanup = current.dispose().catch((error) => log("RPC scope cleanup failed", error));
+      // RPC 由 ServiceCollection 计数，但断线退订不走频道。它仍在碰 Agent，必须对同一
+      // 集合的空闲探测可见；宿主已封新调用时也必须在当前栈撤权，不能被准入拒绝挡住。
+      const cleanup = services.lifecycle === "open"
+        ? services.runWhileOpen(() => current.dispose())
+        : current.dispose();
       draining.add(cleanup);
-      void cleanup.then(() => draining.delete(cleanup));
+      void cleanup.then(
+        () => draining.delete(cleanup),
+        (error) => {
+          draining.delete(cleanup);
+          log("RPC scope cleanup failed", error);
+        },
+      );
     };
     attachments.add(socket);
     socket.onClose(() => {
@@ -464,12 +473,14 @@ export function createHttpServer(
     }
     const webhookSecret = c.req.header("x-zcode-bot-secret");
     const botId = c.req.param("botId");
-    const result = await botsService.handleProviderCallbackResponse(provider, {
+    // 请求体读取期间可能已经停服。Webhook 不经过 RPC 频道，业务执行仍须加入共享排空屏障。
+    if (closing || services.lifecycle !== "open") return c.json({ error: "fault.host.draining" }, 503);
+    const result = await services.runWhileOpen(() => botsService.handleProviderCallbackResponse(provider, {
       ...(typeof rawBody === "object" && rawBody !== null ? rawBody : { payload: rawBody }),
       rawBody: rawBodyText,
       ...(botId ? { botId } : {}),
       ...(webhookSecret ? { webhookSecret } : {}),
-    });
+    }));
     const responseBody = result.responseBody ?? { ok: result.ok, replies: result.replies };
     if (result.status === 400) {
       return c.json(responseBody, 400);
@@ -522,19 +533,25 @@ export function createHttpServer(
   const stopListening = listener.close.bind(listener);
   listener.close = (callback?: (error?: Error) => void) => {
     if (!closing) {
+      // 撤权可能同步重入 close；先公布同一个屏障，再逐个关闭本发布点拥有的连接。
+      const flight = Promise.withResolvers<void>();
+      closing = flight.promise;
+      void closing.catch((error) => log("HTTP shutdown failed", error));
       const stopped = new Promise<void>((resolve, reject) => {
         stopListening((error?: Error) => error ? reject(error) : resolve());
       });
       const socketsClosed = new Promise<void>((resolve, reject) => {
         wss.close((error) => error ? reject(error) : resolve());
       });
-      closing = Promise.all([stopped, socketsClosed]).then(async () => {
-        await Promise.all(draining);
-      });
-      void closing.catch((error) => log("HTTP shutdown failed", error));
       for (const socket of attachments) socket.dispose();
       // 握手已升级但尚未进入 onOpen 的连接也必须收回。
       for (const ws of wss.clients) if (ws.readyState === ws.OPEN) ws.terminate();
+      // 同一轮收集退订，避免它先于 socket 关闭失败、从 draining 摘除后被误报成功。
+      void Promise.allSettled([stopped, socketsClosed, ...draining]).then((results) => {
+        const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+        if (errors.length) flight.reject(new AggregateError(errors, "HTTP shutdown failed"));
+        else flight.resolve();
+      });
     }
     if (callback) void closing.then(() => callback(), callback);
     return listener;

@@ -1,3 +1,10 @@
+/**
+ * Host-owned attachment lifecycle registry.
+ *
+ * It tracks only trusted port/scope generations and instance cleanup. Service,
+ * session and task facts remain owned by the injected Host services and resident
+ * bridge; this registry never becomes a second business-state owner.
+ */
 import type { WindowHostAttachmentScope } from "@zcode/shared";
 import type { ZCodeAgentV4ClientMode } from "@zcode/services";
 import { createServiceLogger } from "@zcode/services/node";
@@ -172,16 +179,14 @@ export function createWindowHostAttachmentRegistry<
         ...(resolved.capabilities !== undefined ? { capabilities: resolved.capabilities } : {}),
       };
       const handle = options.expose(exposedParams);
-      if (publishing.get(attachmentId) !== attempt || (desktop && renderer !== page)) {
+      if (publishing.get(attachmentId) !== attempt || (parent && currentRenderer() !== parent)) {
         handle.dispose();
         throw new Error("Window Host attachment changed while exposing services");
       }
       publishing.delete(attachmentId);
       const next = { params: exposedParams, handle, onClose, disposed: false, renderer: parent };
       attachments.set(attachmentId, next);
-      if (isBase) renderer = next;
-      const replaced = isBase ? page : previous;
-      if (replaced) revoke(replaced);
+      if (previous) revoke(previous);
     } finally {
       if (publishing.get(attachmentId) === attempt) publishing.delete(attachmentId);
       if (attachments.get(attachmentId)?.onClose !== onClose) removeCloseListener(port, onClose);
@@ -240,7 +245,7 @@ export function createWindowHostAttachmentRegistry<
     detachRemoteSessionAttachments,
     detachSourceSettingsAttachments,
     detachStaleRemoteSessionAttachments,
-    currentRenderer: (): (() => boolean) | undefined => renderer?.params.isCurrent,
+    currentRenderer: (): (() => boolean) | undefined => currentRenderer()?.params.isCurrent,
     size: () => attachments.size + publishing.size,
     list: () =>
       Array.from(attachments.values(), (tracked) => ({
@@ -253,7 +258,6 @@ export function createWindowHostAttachmentRegistry<
     dispose(): void {
       if (disposed) return;
       disposed = true;
-      renderer = undefined;
       detachMatching(() => true);
     },
   };

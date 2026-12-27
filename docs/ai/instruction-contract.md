@@ -24,21 +24,32 @@
 
 ### 1. 命令必须可执行
 
-任何文档的代码块或行内代码里出现 `pnpm <script>`，该脚本必须存在于某个包的
-`package.json`。检查器：`scripts/check-doc-scripts.mjs`。
+文档示例必须能在写明的工作目录、目标包中解析。`scripts/check-doc-scripts.mjs` 对扫描范围内
+代码块和行内代码的 `pnpm <script>`、`pnpm run <script>` 按全仓脚本名并集检查；
+同名脚本存在不等于根包或指定包支持它。带 `--filter`、`--dir` 的调用、同一行串联的命令、
+直接执行的文件与命令参数仍须逐项核对目标包 `package.json` 和实际路径。
+`CURRENT_DOCS` 还检查行内代码中命名空间白名单内的裸脚本名；其他文档中的未知裸名
+默认只提示，`--all-bare` 将它们列为错误，已登记的退役裸名仍只提示。检查通过只表示
+未发现阻断项，不等于所有命令都能在当前工作目录执行。
 
 ### 2. 退役命令必须登记替代入口
 
-确实退役的脚本登记在 `RETIRED_SCRIPTS`，并写明现行入口。
-出现在验证记录里是允许的（改掉等于伪造历史），但：
+退役脚本在 `RETIRED_SCRIPTS` 中按**脚本名**登记，不把参数拼进键；同一脚本不同用法的
+替代命令写在同一条说明里。没有替代入口时写明原因。已标明退役的历史说明和验证记录保留原文，但：
 
-- 登记项没有替代说明 → 检查失败。
-- 声明为「当前有效」的文档（`CURRENT_DOCS`）引用退役脚本 → 检查失败。
+- 登记项没有替代说明 → 工程回归失败。
+- 声明为「当前有效」的文档（`CURRENT_DOCS`）仍把退役脚本当作执行入口 → 检查失败。
+
+没有包脚本名的一次性工具不虚构命令登记。移除前核对调用方、维护说明与迁移结果：
+内置模型模板名单已在 `56ea3baf`、`851887ef` 完成压缩与目录迁移，不能再从空名单重建并覆盖
+`catalogModelExceptions`。现行配置约束见 `scripts/test/builtin-capability-strip.test.mjs`；
+CLI 版本预览使用 `pnpm release:cli:dry patch --ci`，不通过静默加载 release-it 的旧包装器。
 
 ### 3. 历史文档必须自报身份
 
 已移除功能的 spec 在标题后第一个块引用里用 `⛔` 标明：功能已移除、移除提交、
-相关文件与脚本不存在、本文仅作历史记录。当前实例：
+相关文件与脚本不存在、本文仅作历史记录。查不到移除提交时注明当前树缺失和核对日期，
+不猜测提交；只退役部分流程时列清仍然可用的入口。当前实例：
 
 - `docs/conversation-share-v1.md`
 - `docs/web-app-docker-image.md`
@@ -46,6 +57,8 @@
 - `docs/cua/windows-source-development.md`
 - `docs/cua-permission-broker/local-dev-helper-runbook.md`
 - `docs/cua/producer/local-dev-helper-runbook.md`
+- `docs/testing/conversation-session-automatic-e2e-ci.md`（GitLab 流水线）
+- `docs/testing/e2e-failure-artifact-report-upload.md`（仅旧上传流程，本地采集仍有效）
 
 ### 4. 验证结论只有一个来源
 
@@ -98,9 +111,6 @@ agent 报告验证结果时必须引用 `Verify` 的 run，不能把本地静态
 
 ## 验收
 
-```sh
-node --test scripts/test/check-doc-scripts.test.mjs   # 指令契约自检
-node --test scripts/test/verify-local.test.mjs        # 守卫一致性与漂移
-pnpm check:doc-scripts                                 # 全仓文档命令
-node scripts/verify-local.mjs                          # 本地守卫整体
-```
+本地守卫执行 `pnpm verify:pre-push`（包含 `pnpm check:doc-scripts`）。
+`Verify` 的 `static` job 分别通过 `pnpm test:engineering-tools` 和 `pnpm test:verify-local`
+执行指令契约与守卫回归；本地静态检查不代替这些回归。

@@ -15,7 +15,7 @@ import { createTestSessionEventStore } from "./test-event-store.js";
 
 type ReasoningFailureKind = "idle-timeout" | "network-reset";
 
-function createReasoningFailure(kind: ReasoningFailureKind): Error {
+function createReasoningFailure(kind: ReasoningFailureKind, retryable = true) {
   const error = new Error(
     kind === "idle-timeout"
       ? "Model stream stalled: no event received before the idle timeout."
@@ -24,7 +24,7 @@ function createReasoningFailure(kind: ReasoningFailureKind): Error {
   error.code = kind === "idle-timeout" ? "model_request_timeout" : "model_network_error";
   error.context = {
     reason: kind === "idle-timeout" ? "stream_idle_timeout" : "network_error",
-    retryable: true,
+    retryable,
   };
   return error;
 }
@@ -49,6 +49,37 @@ async function publishModelNetworkStatus(
 }
 
 describe("AgentRuntime reasoning-only stream recovery", () => {
+  it.each([
+    Object.assign(new Error("Provider timed out"), { code: "model_network_error", retryable: false }),
+    new Error("Provider ECONNRESET", { cause: createReasoningFailure("network-reset", false) }),
+  ])("does not infer a retry from a transient wrapper over an explicit refusal: %s", async (error) => {
+    const sessionId = createSessionId("reasoning-terminal-failure");
+    const eventStore = createTestSessionEventStore();
+    let requests = 0;
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { mode: "yolo", modelStreaming: "on", titleGeneration: { enabled: false } },
+      {
+        eventStore,
+        modelFactory: createTestModelFactory({
+          async *streamText() {
+            requests += 1;
+            yield { type: "reasoning_delta", id: "partial", text: "unfinished" };
+            throw error;
+          },
+        }),
+      },
+    );
+    try {
+      await expect(runtime.executeTurn("do not resend")).rejects.toMatchObject({ cause: error });
+      expect(requests).toBe(1);
+      const events = await eventStore.getEvents(sessionId);
+      expect(events.map((event) => event.type)).not.toContain(SessionEventType.StreamRecoveryRetryStarted);
+    } finally {
+      await runtime.close();
+    }
+  });
+
   it.each<ReasoningFailureKind>(["idle-timeout", "network-reset"])(
     "recovers from a retryable %s after visible reasoning without text or tools",
     async (failureKind) => {

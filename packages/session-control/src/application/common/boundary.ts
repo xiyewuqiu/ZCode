@@ -22,24 +22,17 @@ export function parseOutput<T>(schema: z.ZodType<T>, output: unknown): T {
   if (!result.success) throw new SessionControlError("invalid_output", result.error.message);
   return result.data;
 }
-/**
- * 把工具层的二选一目标解析为完整引用。只给 sessionId 时由可信端口在本 Host 或本机会话库查找；
- * 解析结果与模型直接传完整引用等价，随后仍走原有授权与 owner 校验，不新增权限路径。
- */
-/**
- * 记下哪些引用是调用方自己给的完整引用（而不是由 sessionId 解析出来的）。
- * 规格 0.10：模型只有裸 ID 时常自造引用，猜错字段后被授权拒绝却不知道下一步；
- * 据此在拒绝消息后追加固定引导。用 WeakSet 不改签名也不污染业务数据，引用回收后自动清理。
- */
+// 按对象身份区分调用方直接传入的完整引用与端口解析结果，不向跨层 DTO 增加标记。
 const callerProvidedRefs = new WeakSet<object>();
 const SESSION_ID_HINT =
   "If you only have the session id, pass it as sessionId instead of building a session reference.";
 
-/** 目标被拒时，只有调用方自造引用才追加引导；不看目标是否存在，因此不泄露它在别处是否可见。 */
+/** 只依据引用来源追加裸 ID 提示，不泄露目标在其他范围是否存在。 */
 export function targetRejection(session: SessionRef | undefined, message: string): string {
   return session && callerProvidedRefs.has(session) ? `${message} ${SESSION_ID_HINT}` : message;
 }
 
+/** 将用例输入归一化为完整引用；ID 解析成功仍须经过授权和目标 owner 校验。 */
 export async function resolveTarget<
   R extends SessionRef,
   T extends { session?: R; sessionId?: string },
@@ -77,13 +70,12 @@ export async function authorize<R extends SessionRef, S extends Scope>(
   // 调用方所在的 facade 由判别字段决定：客户端类只存在于 App 上下文，它没有根会话；
   // 会话类看根会话的 kind（docs/plugins/extension-host.md §17.2）。
   const surface = ctx.caller === "client" ? "app" : ctx.rootSession.kind;
-  // 列表发现曾误用操作权限而漏掉其他项目。仅此两种意图选择 discovery，owner 仍接收原 ctx。
+  // 修复原因：列表误用操作权限会漏掉其他项目。只对两种列表操作采用发现范围，owner 仍接收原 ctx。
   const discoveryScopes =
     surface === "app" && (action === "listProjects" || action === "listSessions")
       ? (ctx as AppTrustedContext).discoveryScopes
       : undefined;
-  // 独立 CLI 的读不要求 owner：装配声明可读本机会话库时，list/read 跳过 workspace 收窄。
-  // 写操作不进入此分支，仍由 allowedScopes 与 owner 校验。
+  // 只读全库授权免除目标的工作区收窄，不绕过调用者身份和代际校验。
   const readsLocalStore =
     surface === "cli" &&
     (action === "listSessions" || action === "readSession") &&
@@ -97,7 +89,6 @@ export async function authorize<R extends SessionRef, S extends Scope>(
         session,
       );
     } catch (error) {
-      // 自造引用被拒时补一句怎么改；错误码与原文案不变，仍不透露目标在别处是否存在。
       if (error instanceof SessionControlError && error.code === "forbidden")
         throw new SessionControlError("forbidden", targetRejection(session, error.message));
       throw error;

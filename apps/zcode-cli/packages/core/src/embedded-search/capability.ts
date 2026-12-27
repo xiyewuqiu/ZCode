@@ -1,7 +1,11 @@
 // 默认进入 provider-visible embedded search branch。Bash 的 find/grep prelude
 // 注入由执行层单独控制，不能因为当前 shell 不支持 function 注入就改变模型看到的
 // tool/prompt surface。
-const ENABLE_EMBEDDED_SEARCH_BRANCH = true;
+export const EMBEDDED_SEARCH_BRANCH_ENABLED = true;
+
+export function isEmbeddedSearchBranchEnabled(): boolean {
+  return EMBEDDED_SEARCH_BRANCH_ENABLED;
+}
 
 export interface EmbeddedSearchBranchCapabilityContext {
   bashAvailable: boolean;
@@ -21,7 +25,7 @@ export interface EmbeddedSearchBranchCapabilityDecision {
 export function evaluateEmbeddedSearchBranchCapability(
   context: EmbeddedSearchBranchCapabilityContext,
 ): EmbeddedSearchBranchCapabilityDecision {
-  const branchEnabled = context.embeddedSearchBranchEnabled ?? ENABLE_EMBEDDED_SEARCH_BRANCH;
+  const branchEnabled = context.embeddedSearchBranchEnabled ?? isEmbeddedSearchBranchEnabled();
 
   if (!branchEnabled) {
     return {

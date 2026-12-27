@@ -1,4 +1,4 @@
-import type { LanguageModelUsage, TextStreamPart, ToolSet } from "ai";
+import type { TextStreamPart, ToolSet } from "ai";
 import type {
   Logger,
   ModelReasoningContentBlock,
@@ -11,24 +11,53 @@ import type {
 } from "@zcode/contracts";
 import { normalizeModelToolInput } from "./tool-input-normalization.js";
 import type { AiSdkGenerateTextResult } from "./runner-runtime.js";
-import { asRecord, isRecord, numberProperty, stringProperty } from "./runner-record.js";
+import {
+  asRecord,
+  isRecord,
+  nonNegativeSafeIntegerProperty,
+  stringProperty,
+} from "./runner-record.js";
 import { normalizeModelToolName } from "./tool-call-validation.js";
 
-export function normalizeUsage(usage?: Partial<LanguageModelUsage>): ModelUsage {
-  const rawUsage = isRecord(usage?.raw) ? usage.raw : undefined;
+// 修复原因（2026-12-27）：流式完成事件只读 totalUsage 时会丢失兼容响应，导致票据和
+// Runtime 看见不同读数。整份选择同一次 finish 的报告，不能逐字段拼接不同统计窗口。
+export function normalizeFinishUsage(chunk: unknown): ModelUsage {
+  const record = asRecord(chunk);
+  return normalizeUsage(record.totalUsage ?? record.usage);
+}
+
+/**
+ * Provider usage 的唯一运行时归一化边界。
+ *
+ * AI SDK 的类型只约束编译期，兼容 provider 的 response / fullStream 仍可能在运行时给出
+ * null、字符串、小数或超出安全整数范围的计数。非法字段被丢弃，合法字段独立保留；这样
+ * usage 不会把错误数据序列化到 status、transcript 或 model-io，也不会因一个坏字段抹掉整份报告。
+ */
+export function normalizeUsage(usage?: unknown): ModelUsage {
+  const record = isRecord(usage) ? usage : undefined;
+  const inputTokenDetails = isRecord(record?.inputTokenDetails)
+    ? record.inputTokenDetails
+    : undefined;
+  const outputTokenDetails = isRecord(record?.outputTokenDetails)
+    ? record.outputTokenDetails
+    : undefined;
+  const rawUsage = isRecord(record?.raw) ? record.raw : undefined;
   const rawServerToolUse = isRecord(rawUsage?.server_tool_use)
     ? rawUsage.server_tool_use
     : undefined;
-  const webSearchRequests = numberProperty(rawServerToolUse, "web_search_requests");
-  const webFetchRequests = numberProperty(rawServerToolUse, "web_fetch_requests");
+  const webSearchRequests = nonNegativeSafeIntegerProperty(
+    rawServerToolUse,
+    "web_search_requests",
+  );
+  const webFetchRequests = nonNegativeSafeIntegerProperty(rawServerToolUse, "web_fetch_requests");
 
   return {
-    inputTokens: usage?.inputTokens,
-    outputTokens: usage?.outputTokens,
-    totalTokens: usage?.totalTokens,
-    cacheReadTokens: usage?.inputTokenDetails?.cacheReadTokens,
-    cacheWriteTokens: usage?.inputTokenDetails?.cacheWriteTokens,
-    reasoningTokens: usage?.outputTokenDetails?.reasoningTokens,
+    inputTokens: nonNegativeSafeIntegerProperty(record, "inputTokens"),
+    outputTokens: nonNegativeSafeIntegerProperty(record, "outputTokens"),
+    totalTokens: nonNegativeSafeIntegerProperty(record, "totalTokens"),
+    cacheReadTokens: nonNegativeSafeIntegerProperty(inputTokenDetails, "cacheReadTokens"),
+    cacheWriteTokens: nonNegativeSafeIntegerProperty(inputTokenDetails, "cacheWriteTokens"),
+    reasoningTokens: nonNegativeSafeIntegerProperty(outputTokenDetails, "reasoningTokens"),
     ...(webSearchRequests !== undefined || webFetchRequests !== undefined
       ? {
           serverToolUse: {
@@ -250,7 +279,7 @@ export function toModelStreamEvent(chunk: TextStreamPart<ToolSet>): ModelStreamE
         type: "finish",
         finishReason: chunk.finishReason,
         providerMetadata: buildFinishProviderMetadata(chunk),
-        usage: normalizeUsage(chunk.totalUsage),
+        usage: normalizeFinishUsage(chunk),
       };
 
     case "error":

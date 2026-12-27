@@ -26,10 +26,7 @@
 - `groundedUrls: Set<string>`
   - 记录已验证检索片段/切片/引用点中出现过的 URL，只存 URL，不存正文。
 
-两个消费点都必须初始化并记录：
-
-- `packages/services/src/prompt-enhancer/promptEnhancerService.ts`
-- `apps/zcode-cli/packages/cli/src/prompt-enhancer-service.ts`
+两端适配器提供原工作区的能力；`packages/context-engine/src/promptEnhancerEvidence.ts` 统一登记证据，`promptEnhancerRun.ts` 在生成和终稿交付边界复核。
 
 ## 守卫规则
 
@@ -56,7 +53,7 @@
 - `strippedCitationCount`：被降级/移除的未验证引用数量。
 - `strippedExternalUrlCount`：被移除的未验证外部链接数量。
 
-字段只在计数大于 0 时写入；旧读取器忽略新字段。
+当前 Host/CLI 在 `done` 中写入真实计数（包括 0）；旧端缺省时为未知。修复原因（2026-12-27）：末帧预览监听器也可撤权，必须按复核后的 tracker 对原始候选重新裁决，不能沿用预览阶段的计数或对已剥离文本二次计数。
 
 ## 守卫同时作为循环控制器（M6）
 

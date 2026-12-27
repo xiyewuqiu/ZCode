@@ -19,29 +19,18 @@ import type {
  */
 export const HYDRATION_TRACE_ID = "hydrate-trace";
 
+type AvailabilitySnapshot = Pick<
+  ConversationSnapshot,
+  "control" | "goal" | "queue" | "pendingInteractions"
+>;
+
 export function createInitialConversationSnapshot(
   sessionId: string,
   logEpoch: string,
 ): ConversationSnapshot {
-  // draft 初值：availability 与 inputRouting 共用同一份派生输入。
-  const draftContext: SessionAvailabilityContext = {
-    phase: "draft",
-    goalStatus: null,
-    compacting: false,
-    goalVerifying: false,
-    queueLength: 0,
-    autoDrain: true,
-    activeWorkCount: 0,
-    pendingInteractionCount: 0,
-  };
-  return {
-    protocolVersion: 1,
-    sessionId,
-    logEpoch,
-    seq: 0,
-    revision: 0,
+  // 初始态和后续事件使用同一套派生规则，不另外维护 draft 的计数与开关。
+  const draft: AvailabilitySnapshot = {
     control: {
-      // draft 裁决：会话实体已存在但尚无输入。
       phase: "draft",
       sessionEnded: false,
       canStop: false,
@@ -51,18 +40,29 @@ export function createInitialConversationSnapshot(
       lastError: null,
       apiRetry: null,
     },
-    availability: computeAvailability(draftContext),
-    inputRouting: computeInputRouting(draftContext, "queue"),
+    queue: { items: [], autoDrain: true },
+    pendingInteractions: [],
+    goal: null,
+  };
+  const context = availabilityContextOf(draft);
+  const followupMode = "queue";
+  return {
+    protocolVersion: 1,
+    sessionId,
+    logEpoch,
+    seq: 0,
+    revision: 0,
+    control: draft.control,
+    availability: computeAvailability(context),
+    inputRouting: computeInputRouting(context, followupMode),
     meta: { title: "", titleSource: "default" },
-    // mode 初值 = core 默认协作模式（session-mode-port getMode 的 "yolo" 回落）。
-    // SessionCreated 事件虽带 mode，但 draft 语义要求无可见 delta（不 bump revision）；
-    // 持久化偏好非 yolo 时以首条 SessionModeChanged 为准（TODO：draft 期免 revision 种子通道）。
+    // 初始模式沿用 Core 的默认值；SessionCreated 本身不为 draft 推进 revision。
     config: {
       provider: "",
       model: "",
       thought: "",
       thoughtLevels: [],
-      followupMode: "queue",
+      followupMode,
       mode: "yolo",
     },
     modelTransition: null,
@@ -75,12 +75,12 @@ export function createInitialConversationSnapshot(
         cacheWriteTokens: 0,
       },
     },
-    queue: { items: [], autoDrain: true },
-    pendingInteractions: [],
+    queue: draft.queue,
+    pendingInteractions: draft.pendingInteractions,
     pendingCommands: [],
     backgroundWorks: [],
     subagents: { revision: 0, childSessionIds: [], running: [], endedTotal: 0 },
-    goal: null,
+    goal: draft.goal,
     plan: null,
     // 软门禁：初始无待审核状态;activate() 上报后由投影写入。
     workspaceHookAdmission: null,
@@ -121,9 +121,7 @@ export interface SessionAvailabilityContext extends AvailabilityContext {
  * patch 改写（例如带待处理权限请求时取消的 TurnComplete），各自基于事件前的状态计算，最后写入的
  * 那份会读到另一半的旧值。
  */
-export function availabilityContextOf(
-  snapshot: Pick<ConversationSnapshot, "control" | "goal" | "queue" | "pendingInteractions">,
-): SessionAvailabilityContext {
+export function availabilityContextOf(snapshot: AvailabilitySnapshot): SessionAvailabilityContext {
   const { activeWorks } = snapshot.control;
   return {
     phase: snapshot.control.phase,
@@ -139,6 +137,10 @@ export function availabilityContextOf(
   };
 }
 
+function isRunningPhase(phase: SessionControl["phase"]): boolean {
+  return phase === "running" || phase === "prewarming";
+}
+
 // 裁决表与 packages/formal-proof/src/model.ts 的 evaluate 逐条对齐
 // （黄金测试 formal-proof-consistency 背书）；reasonCode = product-protocol guard id。
 // fork / rewindFiles 只表达 session 锁，目标行资格在行 actions（02-projection「会话锁与行级资格」）。
@@ -146,7 +148,7 @@ export function computeAvailability(
   context: SessionAvailabilityContext,
 ): SessionActionAvailability {
   const { phase, goalStatus, compacting } = context;
-  const running = phase === "running" || phase === "prewarming";
+  const running = isRunningPhase(phase);
   const compact = compacting
     ? // formal-proof: duplicateCompactRejected —— running/queued compact 操作锁去重。
       denied("compactOperationLock")
@@ -204,7 +206,7 @@ export function computeInputRouting(
   if (context.goalVerifying) {
     return { mode: "enqueue", reasonCode: "goalVerifierAcceptsFutureInput" };
   }
-  if (context.phase === "running" || context.phase === "prewarming") {
+  if (isRunningPhase(context.phase)) {
     return { mode: followupMode === "guide" ? "guide" : "enqueue" };
   }
   // 队首冻结且自动续跑开启时，空闲态的队列只是在等编辑结束；新输入排到队尾保持 FIFO，

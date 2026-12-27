@@ -12,7 +12,7 @@
 
 - `createSurfaceServiceAccess(target, options)` 为一个可信执行目标创建一个访问槽。`target.kind` 选 `message-port`（按代 `acquirePort(signal)`）、`websocket`（固定 `url`）或 `protocol`（按代 `acquireProtocol(signal)` 借用协议，可提供 `release`）。仅本地端口/协议可声明可选服务。目标、远端身份、授权或频道集合变化时销毁旧槽再创建；不全局按路径、URL 或 session 去重。
 - `connect()` 复用当前 ready 连接；`reconnect()` 显式替换它。两者在申请传输、等待 open 或 RPC Initialize 时共享同一 Promise、同一代和同一个 ChannelClient。`current` 仅发布本代 ready 连接，不跨代改绑 services。失败不缓存；无自动重试、自动握手、自动重放或隐式接管。单次申请必须返回新传输，不能复用已释放的端口。
-- 槽是共享尝试的唯一取消者。`disconnect()` 允许稍后重新连接；`dispose()` 或创建时的 `signal` 取消永久封闭该槽。取消必须立即结算所有等待者，即使获取端忽略 signal；迟到端口直接关闭，迟到协议只调用其 release。旧代清理不能删除新槽。低层 `create*` 继续逐次换代，`connectVia*` 和不带连接的 Host relay 保留原行为。
+- 槽是共享尝试的唯一取消者。`disconnect()` 允许稍后重新连接；`dispose()` 或创建时的 `signal` 取消永久封闭该槽。取消必须立即结算所有等待者，即使获取端忽略 signal；迟到的无主端口直接关闭，迟到协议只调用其 release。旧代清理不能删除新槽。低层 `create*` 对新传输逐次换代；直连同一个 MessagePort 的兼容重复请求复用原代。`connectVia*` 仍返回 services，不带连接的 Host relay 保留原行为。
 
 ```text
 Surface.connect / reconnect → 发布共享尝试 → 旧代封写、拒绝 pending、释放
@@ -47,6 +47,14 @@ Desktop 本机、远端和设置端口经 `createMessagePortServiceConnection`�
 - 在获取、open、Initialize、ready 各阶段取消或断线；在关闭、释放或原生 close 回调里立刻再次连接。旧等待必须拒绝，重入者共享新尝试，旧回调、旧帧、旧清理及已退订的同轮监听均不能影响新代。WS 已离开 OPEN 时新调用不发送；无效二进制 RPC 报文不能让初始化或在途调用永久等待。取消和换代不通知旧原生 close。
 - 在两种入口用缺位、false、非布尔值和 true 对照：仅严格 true 创建显式可选频道。未确认所需能力时，受保护写入、启用独立 Plan、非空 Gen UI 上下文、Hook 审核、输入预测及只读热分页不得发送或静默降级；普通分页不受影响。握手认证主体不得在同代漂移。已交付的写入即使断线也不自动重试。
 - 以同一身份的空白变体、空身份回退、同目录不同远端、同项目不同 worktree 做对照。命令身份、拒写和实际 RPC 使用同一规范化目标；不改写真实目录，不以远端连接号代替工作区。NUL、非法标识在本地拒绝。逻辑会话拒写不能靠换目录绕过；权限查询合并、重绑确认和退订还须匹配实际目录及端点。畸形 ACK、旧权限查询或旧接管回包不得解除或覆盖新屏障。
+
+### D19 续：断线回收与命令结果（验收要求，未执行）
+
+- Desktop 远端换绑调用 `dispose(业务错误)` 时，同时挂起普通 RPC 与两条 V4 写入。普通 RPC 与关闭通知保留原业务错误；每条写入单独返回 `connection_closed`，携带原因为 `cause`、本代与原操作身份。Initialize 前或旧代理新调用为 `not-started`，已投递或成功响应尚未交付为 `unknown`，均不自动重试。已收到的服务端业务拒绝原样返回，不用错误文案推断断线。
+- 关闭时先摘槽、封写、结算本代 RPC 与订阅，再通知 `closing`、释放、通知 `closed`。在 `closing` 中退订或重连不能漏发已登记订阅的最后一次 `EventDispose`，也不能取消在途命令。WebSocket 已退出 OPEN 但尚未分发 close 时不能继续发布或复用该代；原生回调只归原代。
+
+- 直连 Desktop：`createMessagePortServiceConnection` 与 `connectViaMessagePort` 重复收到同一物理端口、相同频道/约束、同一 signal/scope，复用唯一连接和 services，`start` 一次；不是独立租约，任一显式关闭都终结该端口。不同约束、跨槽借用、构造中重入或复用关闭端口均拒绝，不启动第二个 client，不撤销现任。不同端口、不同 WS 槽仍各自隔离，不按 URL、路径或用户全局共享。
+- 先取消 A、再让 B 拿到端口并发布、最后 A 返回同一端口：丢弃 A 但不关闭 B；若 A 返回的是无人绑定的新端口，关闭一次。WS 复用前已进入 CLOSING，且关闭监听同步 `connect()` 时只创建一代。旧 services 可继续拒绝请求，但关闭后不再保留传输、释放回调与 Surface 登记引用。
 
 ## 错误与验收场景（不是通过记录）
 

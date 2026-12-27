@@ -101,7 +101,7 @@ export function resolveRemoteBinding<TServices>(
   target: Partial<WorkspaceServiceTarget>,
   state: WorkspaceServiceResolverState<TServices>,
 ): (RemoteBinding & { services: TServices }) | undefined {
-  const preferred = target.remoteSessionId?.trim();
+  const requiredSessionId = target.remoteSessionId?.trim();
   const source = target.sourceServerId?.trim();
   const explicit = target.workspaceIdentity?.trim();
   // 旧调用用 true 表示远端标记；这既不是线路，也不授予任何连接。
@@ -110,20 +110,21 @@ export function resolveRemoteBinding<TServices>(
     : undefined;
   if (route && !route.success) return undefined;
   // 仅有 session 时先取它登记的项目身份；用 cwd 拼 Source 身份可能恰好选中另一个项目。
-  const requested = explicit || (!preferred && target.workspacePath
+  const requested = explicit || (!requiredSessionId && target.workspacePath
     ? workspaceIdentityForRemoteTarget(target.workspacePath, source, route?.data)
     : undefined);
   const bindings = state.sessionIdByWorkspaceIdentity;
-  // 显式身份解绑即失效，不能再用 tab 残留的 session 绕过 Registry。
-  const sessionId = requested ? bindings[requested] : preferred;
-  if (!sessionId) return undefined;
+  // 修复原因（2026-12-27）：身份索引换到 B 后，显式 A 仍是调用约束，不能把 A 的操作改派给 B。
+  const sessionId = requested ? bindings[requested] : requiredSessionId;
+  if (!sessionId || (requiredSessionId && sessionId !== requiredSessionId)) return undefined;
   const session = state.sessionsById[sessionId];
   if (!session?.services || (session.sessionId !== undefined && session.sessionId !== sessionId)) {
     return undefined;
   }
-  const attached = session.workspaceIdentity?.trim();
-  const identity = requested || attached || registeredIdentityForSession(bindings, sessionId);
-  if (!identity || (attached && attached !== identity) || bindings[identity] !== sessionId) return undefined;
+  // 旧端口未发布身份时，正向索引命中也不能免去排歧：重绑途中两个 Host 的键
+  // 可能暂指同一个 session。只有 attachment 明示归属，或反向唯一，才可交付服务。
+  const identity = session.workspaceIdentity?.trim() || registeredIdentityForSession(bindings, sessionId);
+  if (!identity || (requested && identity !== requested) || bindings[identity] !== sessionId) return undefined;
 
   const boundPath = session.workspacePath;
   const path = target.workspacePath ?? boundPath;
@@ -132,8 +133,8 @@ export function resolveRemoteBinding<TServices>(
   if (overlays?.[identity] || (!explicit && overlays?.[path])) return undefined;
   // 项目身份和当前 session 已经确定了归属。旧端口可能登记的是 worktree，不能再用
   // 该目录重建项目键。仅由 Source / 线路和目录补出的身份仍须核对登记目录。
-  if (!explicit && !preferred) {
-    if (!boundPath && !attached) return undefined;
+  if (!explicit && !requiredSessionId) {
+    if (!boundPath && !session.workspaceIdentity?.trim()) return undefined;
     if (boundPath && !sameWorkspaceRoutePath(boundPath, path) &&
       !sameWorkspaceRoutePath(boundPath, resolveWorkspaceCwd({ ...target, workspacePath: path }))) return undefined;
   }
@@ -164,8 +165,9 @@ export function resolveRemoteBinding<TServices>(
     return Boolean(physical && remoteHostIdFromWorkspaceIdentity(physical) === host);
   };
   if (!stableSource && session.target && !routeMatchesHost(session.target)) return undefined;
-  // 只有请求本身声明了稳定 Source 才能换线路；不能先从旧 session 借身份、再跳过目标核对。
-  if (route && !(sourceServerId && (explicit || source))) {
+  // 只有请求本身声明了稳定 Source 才能换线路；直连 Server 两端均已给出实际线路时仍需核对端点。
+  const canChangeRoute = sourceServerId && (explicit || source) && !(directServer && session.target);
+  if (route && !canChangeRoute) {
     // 名称相同的直连端点不是同一线路；缺登记端点时，不能只用名称生成的 authority 放行。
     const matches = session.target
       ? sameRemoteRoute(route.data, session.target)

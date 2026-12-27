@@ -32,11 +32,10 @@ export const AUTOMATION_CREATE_IN_BOUND_SESSION_ERROR =
 export const AUTOMATION_CREATE_BOUND_SESSION_CHECK_ERROR =
   "Cannot verify whether this session belongs to a scheduled task. Try again later.";
 
+/** 为当前会话创建反向自动化端口。共享连接的每个请求都须携带归属会话的工作区。 */
 export function createProtocolAutomationPort(
   context: ZCodeProtocolAgentServerContext,
-  // 归属会话解析器：automation-port 是按 session 构造的，直接绑定「自己所服务的 session
-  // record」。避免依赖 context.sessions 查找——V4/desktop 会话未必登记在该 legacy map 里，
-  // 之前会导致 activeSession 命中失败、权限/思考等级丢失（模型有 createContext 兜底才幸存）。
+  // 修复原因：仅凭工具上下文查表会漏掉归属记录，导致创建时丢失会话权限或思考等级。
   resolveOwnSession?: () => ZCodeProtocolSessionRecord | undefined,
 ): AutomationPort {
   // 共享连接不能借用首个工作区；包括只有 automationId 或空参数的列表请求。
@@ -49,21 +48,15 @@ export function createProtocolAutomationPort(
   };
   return {
     async create(input, createContext) {
-      // 优先用归属 session（本工具运行所在会话）；退回按 createContext.sessionId 查 legacy map。
       const activeSession =
         resolveOwnSession?.() ??
         (createContext?.sessionId ? context.sessions.get(createContext.sessionId) : undefined);
       if (activeSession?.activeAutomationId?.trim()) {
-        // 当前 turn 已经由 automationId 派发；继续 CronCreate 会形成递归定时任务链。
-        // 这个判断发生在 automation-port 内，命中时不会调用 protocol automation/create。
+        // 当前输入已由自动化派发，禁止递归创建任务。
         throw new Error(AUTOMATION_CREATE_FROM_AUTOMATION_RUN_ERROR);
       }
-      // 桌面交互输入直连 CLI（绕过 host adapter 的 toolDenylist 注入），普通用户在
-      // 一个已归属定时任务的会话里继续输入时，CronCreate 仍被注册且没有 per-turn 过滤，会绕过
-      // 前面所有守卫再次创建定时任务。这里在创建入口按 targetTaskId 做与入口路径无关的兜底：
-      // 只要当前会话已经是某个 automation 的绑定会话（= 定时任务会话），就拒绝再次创建；普通会话
-      // 首次创建时还没有绑定，正常放行。归属判断必须走专用 EXISTS 协议，不能读取完整列表；否则
-      // 任意历史任务的展示字段损坏都会让当前会话误报“无法验证”。
+      // 修复原因：绑定会话里的普通交互输入不一定带 automationId，仍须在入口核验任务归属。
+      // 优先查询绑定是否存在，避免无关历史任务的展示字段异常阻断当前检查。
       const ownSessionId = createContext?.sessionId ?? activeSession?.app.sessionId;
       if (ownSessionId) {
         let bound: boolean;
@@ -79,9 +72,7 @@ export function createProtocolAutomationPort(
             if (!(error instanceof ProtocolRequestError && error.code === -32601)) {
               throw error;
             }
-            // 协议版本仍为 1，新 CLI 连接升级前仍存活或远端的旧 Host 时，专用归属
-            // 方法会返回 -32601。只有“方法不存在”能证明是能力差异，此时回退旧版列表筛选；
-            // 数据库、传输和协议错误仍交给外层 fail-closed，不能误判为未绑定。
+          // 只有旧 Host 明确返回方法不存在时才改查列表。传输或数据库故障不能视为未绑定。
             const legacyResult = await requestClient(
               zcodeProtocolMethods.automationList,
               {},
@@ -97,19 +88,14 @@ export function createProtocolAutomationPort(
             event: "automation.create.bound_session_check.failed",
             sessionId: ownSessionId,
           });
-          // 会话归属查询是阻止递归 CronCreate 的授权边界；未知不能等同于未绑定，
-          // 否则 host / 数据库短暂故障会重新开放创建能力。查询失败必须 fail-closed。
+          // 无法核验归属时拒绝创建。
           throw new Error(AUTOMATION_CREATE_BOUND_SESSION_CHECK_ERROR);
         }
         if (bound) {
           throw new Error(AUTOMATION_CREATE_IN_BOUND_SESSION_ERROR);
         }
       }
-      // CronCreate 的工具上下文只携带了部分配置，导致权限或思考等级在跨层时丢失。
-      // 协议边界按 sessionId 读取活跃 runtime，确保保存的是用户触发工具当下看到的配置。
-      // 定时任务只继承会话稳定 Selection：加速卡等单轮执行走 modelExecution
-      // （selectionScope=execution），从不改写 Session Selection，因此这里读到的一定不是
-      // turn-only 模型，不需要再区分持久/临时两套读取路径。
+      // 优先读取会话模型选择和权限；没有会话选型时才尝试解析工具上下文里的模型。
       const runtimeModelSelection =
         activeSession?.app.runtime.getSessionModelSelection() ??
         (() => {
@@ -126,9 +112,8 @@ export function createProtocolAutomationPort(
         result = await requestClient(
           zcodeProtocolMethods.automationCreate,
           {
-            // 相对时间不由模型换算绝对时刻；兼容协议仍要求 cronExpr，服务层会用真实时钟覆盖占位值。
-            // `!== null` 判定会把省略 delayMinutes 的普通 cron 调用误走相对分支，
-            // 强制 recurring=false；相对任务的唯一口径是 hasRelativeDelayMinutes（显式数字）。
+            // 修复原因：省略 delayMinutes 不等于相对任务，否则普通 cron 会误变为一次性任务。
+            // 相对时间由服务端按真实时钟换算，cronExpr 仅满足兼容协议。
             cronExpr: input.cron ?? "* * * * *",
             ...(hasRelativeDelayMinutes(input) ? { relativeDelayMinutes: input.delayMinutes } : {}),
             prompt: input.prompt,
@@ -138,7 +123,6 @@ export function createProtocolAutomationPort(
               : hasIntervalCarrier
                 ? true
                 : (input.recurring ?? true),
-            // workspace 仍由 protocol server 从当前 session 注入。
             ...(runtimeModelSelection ? { modelSelection: runtimeModelSelection } : {}),
             ...(runtimeMode ? { mode: runtimeMode } : {}),
             ...(createContext?.sessionId ? { targetTaskId: createContext.sessionId } : {}),
@@ -159,9 +143,7 @@ export function createProtocolAutomationPort(
         );
       } catch (error) {
         if (!isAutomationCreateLimitError(error)) throw error;
-        // 协议错误过去以普通 Error 进入工具循环，模型会把错误里的删除建议当成
-        // 可执行恢复步骤，继而反复 CronList/CronDelete/CronCreate。映射成稳定领域错误，
-        // 让 core 能在不依赖 shared 实现的情况下关闭当前 turn 的工具恢复边界。
+        // 修复原因：普通错误中的删除建议曾触发反复删建。转换为领域错误，让 Core 终止本轮恢复。
         throw new AutomationCreateLimitError(
           error instanceof Error ? error.message : String(error),
           error,
@@ -171,9 +153,7 @@ export function createProtocolAutomationPort(
       const title = automation.title.trim();
       if (activeSession && title.length > 0) {
         try {
-          // 会话内 CronCreate 会在首轮回复中创建 automation，但首条消息触发的
-          // session_title sidecar 可能迟到并根据助手解释生成标题，导致标题变成“我无法...”。
-          // CronCreate 成功后把当前会话标题固定为 automation 标题，阻止 generated 标题覆盖。
+          // 修复原因：迟到的自动标题会覆盖任务名。创建成功后尽力设为自定义标题，失败不回滚任务。
           await activeSession.app.setCustomSessionTitle({
             title,
             traceContext: activeSession.traceContext,
@@ -199,8 +179,7 @@ export function createProtocolAutomationPort(
           ...(input.prompt !== undefined ? { prompt: input.prompt } : {}),
           ...(hasIntervalCarrier
             ? {
-                // 历史一次性任务只透传 carrier 会保留 recurring=false，首次派发后
-                // 被 repository 标记 completed。carrier 必须在协议边界原子切换为无限循环。
+                // 修复原因：只更新间隔会保留一次性标记；同时改为循环并清除旧次数上限。
                 recurring: true,
                 maxRuns: null,
                 intervalUnit: input.intervalUnit,
@@ -259,13 +238,8 @@ function normalizeCronAutomationMode(
     case "dontAsk":
     case "bypassPermissions":
       return "yolo";
-    // 修复原因（2026-12-21）：这四个是 Claude Code 兼容枚举，语义都不是「全量放行」。
-    // e38b89c4 把它们一律归到 yolo，等于让历史/扩展配置在无人值守轮里直接全量放行。
-    // 同文件既有测试 automation-port.test.ts:561-566 断言这四个 → "build"，
-    // 代码与该断言直接冲突。按测试与 spec（architecture.md:556 / automation-edit-status.md:450）
-    // 统一收敛到保守默认：
-    //   default / auto / acceptEdits / autoEdit → build
-    // 其中 auto 是 spec 明确拒绝的保留模式，退化到 build（而非 yolo）已是最保守的可执行选择。
+    // 修复原因（2026-12-21）：以下兼容模式不代表全量放行。映射为 yolo 会扩大无人值守执行权限，
+    // 因此按 build 处理，区别于显式绕过权限的模式。
     case "default":
     case "auto":
     case "acceptEdits":

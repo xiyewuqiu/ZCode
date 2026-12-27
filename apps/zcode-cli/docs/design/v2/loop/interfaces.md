@@ -901,8 +901,8 @@ interface ContextBuilderConfig {
   envInfo: EnvInfo;
   currentDate?: string;                 // YYYY-MM-DD，由 adapter 解析；只用于日期段的用量统计，模型看到的日期取运行时时钟
   userInstructions?: UserInstructionsOptions;  // L2
-  projectContext?: ProjectContext;             // TODO - P2
-  sessionContext?: SessionContextOptions;      // TODO - P3
+  projectContext?: ProjectContext;             // optional project context section
+  sessionContext?: SessionContextOptions;      // optional session context section
 }
 ```
 

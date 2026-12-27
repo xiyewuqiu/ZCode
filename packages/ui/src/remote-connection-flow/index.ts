@@ -83,7 +83,11 @@ import {
   normalizeRemoteConnectionOptions,
   type RemoteConnectionFlowOptions,
 } from "@/remote-connection-flow/contract.js";
-export type { RemoteConnectionFlowOptions } from "@/remote-connection-flow/contract.js";
+export {
+  isRemoteSessionResidentTakeoverTarget,
+  type RemoteConnectionFlowOptions,
+  type RemoteSessionResidentTakeoverBoundaryInput,
+} from "@/remote-connection-flow/contract.js";
 
 interface RemoteConnectionCompletionIntent {
   preferredDirectoryPath?: string;

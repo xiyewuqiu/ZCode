@@ -2,8 +2,26 @@ import type {
   RemoteConnectionFeedbackOptions,
   RemoteConnectionOpenPreference,
 } from "@/app-shell/types.js";
+import { isRemoteWorkspaceIdentity, type RemoteTarget, type RemoteWorkspaceSessionEntry } from "@zcode/shared";
 export { requestRemoteProjectConnection } from "@/remote-connection-flow/requestRemoteProjectConnection.js";
-import { type RemoteTarget, type RemoteWorkspaceSessionEntry } from "@zcode/shared";
+
+/** 远端连接边界只提供事实判定；不保存会话角色、lease 或 takeover 状态。 */
+export interface RemoteSessionResidentTakeoverBoundaryInput {
+  remoteSessionId?: string | null;
+  workspaceIdentity?: string | null;
+  remoteTarget?: RemoteTarget | null;
+}
+
+export function isRemoteSessionResidentTakeoverTarget(
+  input: RemoteSessionResidentTakeoverBoundaryInput,
+): boolean {
+  const identity = input.workspaceIdentity?.trim();
+  return Boolean(
+    input.remoteSessionId?.trim() ||
+      input.remoteTarget ||
+      (identity && isRemoteWorkspaceIdentity(identity)),
+  );
+}
 
 export interface RemoteConnectionFlowOptions {
   /** 新的显式入口；卡片恢复不改变该标识。 */

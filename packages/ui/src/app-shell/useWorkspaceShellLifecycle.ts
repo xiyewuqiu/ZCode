@@ -1,8 +1,8 @@
 import { useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 import type { IServiceAccessor } from "@zcode/services";
-import type { TaskChatMessage as TestChatMessage } from "@/lib/taskChatMessageTypes.js";
 import type { BrowserNavigationRequest } from "@/hooks/useAppPanels.js";
-import { logger } from "@/logger.js";
+import type { TaskChatMessage as TestChatMessage } from "@/lib/taskChatMessageTypes.js";
+import { getLogErrorName, logger } from "@/logger.js";
 import {
   getWorkspaceDisplayedTaskState,
   getWorkspaceInitState,
@@ -66,9 +66,7 @@ export function useWorkspaceShellLifecycle({
       }
 
       const provider = currentWorkspaceState.selectedProvider;
-      logger.info(
-        `[App] 回退 workspace 预热状态 workspace=${workspaceAbsPath} provider=${provider}`,
-      );
+      logger.info("[session-lifecycle] 回退工作区预热状态", { provider });
       useZCodeSessionStore
         .getState()
         .setWorkspaceInitAttempts(workspaceAbsPath, 0, workspaceIdentity);
@@ -83,10 +81,10 @@ export function useWorkspaceShellLifecycle({
           provider,
         })
         .catch((error: unknown) => {
-          logger.error(
-            `[App] 释放 workspace 预热态失败 workspace=${workspaceAbsPath} provider=${provider}:`,
-            error,
-          );
+          logger.warn("[session-lifecycle] 释放工作区预热状态失败", {
+            provider,
+            errorName: getLogErrorName(error),
+          });
         });
     };
   }, [services.zcodeTaskService, workspaceIdentity, workspaceAbsPath]);

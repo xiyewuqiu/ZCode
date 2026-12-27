@@ -389,7 +389,8 @@ describe("await_members tool", () => {
     }));
     registry.register(runtimeTask({ taskId: "first", executionId: "new" }));
     registry.register(runtimeTask({ taskId: "second", executionId: "new", status: "completed" }));
-    // 登记表拒绝通过 update 原地改分支；用无执行号的旧式重登记模拟同名异代终态。
+    // 修复原因（2026-12-27）：跨分支必须先撤原登记；直接覆盖会被 registry 拒绝，根本没模拟换代。
+    registry.remove("third");
     registry.register(runtimeTask({ taskId: "third", branchGeneration: 1, status: "completed" }));
     expect((await result).members).toEqual([
       { member: "first", status: "completed", title: "Audit tests", summary: "old findings" },
@@ -397,6 +398,31 @@ describe("await_members tool", () => {
       { member: "third", status: "unknown" },
     ]);
     expect(abortListenerCount(ctx.abortSignal)).toBe(0);
+  });
+
+  it("detaches only branch-scoped observers and never publishes the inactive report", async () => {
+    const registry = registryWith(runtimeTask());
+    const owner = registry.waitForTerminal("agent_1");
+    const observation = runAwait({ members: ["agent_1"], timeoutMs: 100 }, toolContext(registry));
+    registry.setActiveBranchGeneration(1);
+    const expected = [{ member: "agent_1", status: "unknown" }];
+    expect(await observation).toMatchObject({ timedOut: false, members: expected });
+    expect(registry.get("agent_1")?.status).toBe("running");
+    registry.update("agent_1", (entry) => ({ ...entry, status: "completed", resultText: "old branch" }));
+    expect((await owner)?.status).toBe("completed");
+    expect((await runAwait({ members: ["agent_1"], mode: "background" }, toolContext(registry))).members).toEqual(expected);
+    expect(registry.get("agent_1")?.notified).toBeUndefined();
+  });
+
+  it("rejects a terminal receipt from a new registration with identical scalar identity", async () => {
+    const registry = registryWith(runtimeTask({ executionId: "same" }));
+    registry.waitForTerminal = async (id) => {
+      registry.remove(id);
+      registry.register(runtimeTask({ executionId: "same", status: "completed", resultText: "other" }));
+      return registry.get(id);
+    };
+    const result = await runAwait({ members: ["agent_1"] }, toolContext(registry));
+    expect(result.members).toEqual([{ member: "agent_1", status: "unknown" }]);
   });
 
   it("never attaches a later waiter to a different execution or another parent", async () => {
@@ -573,6 +599,32 @@ describe("await_members tool", () => {
       expect(text).toContain(`id="${member.member}"`);
       expect(text).toContain(`status="${member.status}"`);
     }
+  });
+
+  it("keeps settled text but drops a path reused by a fresh registration with the same ids", async () => {
+    const original = runtimeTask({ status: "completed", executionId: "same", resultText: "first report" });
+    const registry = registryWith(original, runtimeTask({ taskId: "pending" }));
+    const waiting = runAwait({ members: ["agent_1", "pending"] }, toolContext(registry));
+    registry.remove("agent_1");
+    registry.register({ ...original, resultText: "other report" });
+    registry.update("pending", (task) => ({ ...task, status: "completed" }));
+    const { members } = await waiting;
+    expect(members[0]).toMatchObject({ summary: "first report", status: "completed" });
+    expect(members[0]).not.toHaveProperty("outputFile");
+  });
+
+  it("honors cancellation during the final file check even in background mode", async () => {
+    const registry = registryWith(runtimeTask({ status: "completed" }));
+    const caller = new AbortController();
+    const get = registry.get.bind(registry);
+    let reads = 0;
+    registry.get = (id) => {
+      if (++reads === 2) caller.abort();
+      return get(id);
+    };
+    await expect(runAwait({ members: ["agent_1"], mode: "background" }, toolContext(registry, {
+      abortSignal: caller.signal,
+    }))).rejects.toMatchObject({ name: "AbortError" });
   });
 
   it("does not publish a withdrawn pointer while finishing a mixed batch", async () => {

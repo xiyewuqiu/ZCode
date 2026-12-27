@@ -102,12 +102,18 @@ modules:
     layers: { app: . }
     owner: conversation
   - id: cli-conversation-materialization
-    roots: [apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/materialization]
+    roots:
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/materialization
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/projection-support
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/topic-frame-reservation.ts
     managed: true
     requires: [shared, zcode-cli]
     publicEntrypoints:
       - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/materialization/index.ts
       - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/materialization/contract.ts
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/index.ts
+      - apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/topic-frame-reservation.ts
     layers: { adapters: . }
     owner: conversation
   - id: app-control-navigation
@@ -147,10 +153,19 @@ modules:
   - id: services
     roots: [packages/services/src]
     managed: false
+  - id: session-automation-storage
+    roots: [packages/services/src/session/automation]
+    managed: true
+    requires: [shared]
+    publicEntrypoints:
+      - packages/services/src/session/automation/contract.ts
+      - packages/services/src/session/automation/index.ts
+    layers: { adapters: . }
+    owner: conversation
   - id: session
     roots: [packages/services/src/session]
     managed: false
-    requires: [shared]
+    requires: [shared, session-automation-storage]
     # 2026-12-21 核实：原 entrypoints 里有两个指向不存在文件——
     #   - contract.ts：全仓历史中从未存在（872ad960 起就是幽灵条目）；
     #   - tasksDatabase/migrations.ts：随 1c19fb6f（replace upstream migration chains
@@ -158,6 +173,7 @@ modules:
     #     且该目录归属 project-storage（更长的 root 优先），已在那边登记。
     # 幽灵 entrypoint 让 deep-import 白名单指向空气，报告里也查不到对应文件。
     publicEntrypoints:
+      - packages/services/src/session/index.ts
       - packages/services/src/session/taskIndexRepo.ts
       - packages/services/src/session/automationRepo.ts
     owner: conversation
@@ -178,6 +194,40 @@ modules:
   - id: zcode-server-cli
     roots: [packages/zcode-server-cli/src]
     managed: false
+  - id: server-core-supervision
+    roots:
+      - packages/zcode-server-cli/src/server-core/core
+      - packages/zcode-server-cli/src/server-core/index.ts
+    managed: true
+    requires: [services, shared, zcode-server-cli]
+    publicEntrypoints:
+      - packages/zcode-server-cli/src/server-core/index.ts
+      - packages/zcode-server-cli/src/server-core/core/contract.ts
+      - packages/zcode-server-cli/src/server-core/core/index.ts
+    layers: { adapters: . }
+    owner: runtime
+  # 专用进程只托管本地执行；窗口桥接端口和 Main 进程调度不互相持有业务状态。
+  - id: desktop-local-execution
+    roots:
+      - packages/desktop/src/local-execution
+      - packages/desktop/src/main/localExecutionProcess.ts
+      - packages/desktop/src/main/taskRealtimeBus.ts
+      - packages/desktop/src/main/taskRealtimeBus
+      - packages/desktop/src/host/localExecutionSurface.ts
+      - packages/desktop/src/host/sessionResidentBridge.ts
+      - packages/desktop/src/host/session-resident
+    managed: true
+    requires: [desktop, rpc, services, shared]
+    publicEntrypoints:
+      - packages/desktop/src/local-execution/contract.ts
+      - packages/desktop/src/main/localExecutionProcess.ts
+      - packages/desktop/src/main/taskRealtimeBus.ts
+      - packages/desktop/src/main/taskRealtimeBus/index.ts
+      - packages/desktop/src/host/localExecutionSurface.ts
+      - packages/desktop/src/host/sessionResidentBridge.ts
+      - packages/desktop/src/host/session-resident/index.ts
+    layers: { adapters: . }
+    owner: runtime
   - id: ui
     roots: [packages/ui/src]
     managed: false
@@ -403,18 +453,22 @@ modules:
       contract: contract.ts
       app: .
     owner: conversation
-  # project-workspace-navigation：由 architecture:adopt 登记
+  # Main 只校验导航请求和可信窗口，项目目录与远端作用域仍由 Host 的既有服务裁决。
   - id: project-workspace-navigation
     roots:
       - packages/services/src/project-workspace-navigation
+      - packages/desktop/src/main/desktopProjectWorkspaceNavigationIpc.ts
     managed: true
     requires: [project, project-catalog, remote-projects, shared]
     publicEntrypoints:
       - packages/services/src/project-workspace-navigation/index.ts
       - packages/services/src/project-workspace-navigation/contract.ts
+      - packages/desktop/src/main/desktopProjectWorkspaceNavigationIpc.ts
     layers:
       contract: contract.ts
+      adapters: ../../../desktop/src/main/desktopProjectWorkspaceNavigationIpc.ts
       app: .
+    layerOrder: [contract, app, adapters]
     owner: conversation
   # conversation-workspace-target：由 architecture:adopt 登记
   - id: conversation-workspace-target
@@ -629,25 +683,46 @@ modules:
     layers:
       domain: .
     owner: agent
-  # cli-session-execution：由 architecture:adopt 登记；冷恢复与执行租约共享同一 CLI 会话事实边界。
+  # 执行方法与工作流组合只消费既有会话事实。未纳入的旧方法仍由 zcode-cli 管理。
   - id: cli-session-execution
     roots:
       - apps/zcode-cli/packages/bootstrap/src/session-execution
+      - apps/zcode-cli/packages/bootstrap/src/app/index.ts
+      - apps/zcode-cli/packages/bootstrap/src/app/provider-registry
+      - apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-service
       - apps/zcode-cli/packages/bootstrap/src/zcode-protocol/interaction-response-race.ts
       - apps/zcode-cli/packages/bootstrap/tests/session-execution
       - apps/zcode-cli/packages/core/src/runtime/permission-full-access.ts
+      - apps/zcode-cli/packages/core/src/runtime/helpers/turn
+      - apps/zcode-cli/packages/core/src/runtime/methods/turn
+      - apps/zcode-cli/packages/core/src/runtime/methods/queue
+      - apps/zcode-cli/packages/core/src/runtime/methods/recovery
+      - apps/zcode-cli/packages/core/src/runtime/methods/compact
+      - apps/zcode-cli/packages/core/src/runtime/methods/steering
+      - apps/zcode-cli/packages/core/src/runtime/methods/model
       - apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts
+      - apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery-checkpoint.ts
+      - apps/zcode-cli/packages/adapters/src/storage/session-store/recovery-checkpoint.ts
+      - apps/zcode-cli/packages/adapters/tests/session-store-recovery-checkpoint.test.ts
       - apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/permission-full-access.ts
       - apps/zcode-cli/packages/contracts/src/interfaces/permission-full-access.ts
       - apps/zcode-cli/packages/core/tests/permission-full-access.test.ts
       - apps/zcode-cli/packages/core/tests/runtime-cold-recovery.test.ts
+      - apps/zcode-cli/packages/core/tests/runtime-cold-recovery-checkpoint.test.ts
       - apps/zcode-cli/packages/bootstrap/tests/draft-permission-full-access.test.ts
     managed: true
     requires:
+      - conversation-quote-context
+      - provider
       - provider-tool-rounds
+      - session-features
       - shared
+      - tool-discovery
       - zcode-cli
     publicEntrypoints:
+      - apps/zcode-cli/packages/bootstrap/src/app/index.ts
+      - apps/zcode-cli/packages/bootstrap/src/app/provider-registry/contract.ts
+      - apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-service/index.ts
       - apps/zcode-cli/packages/bootstrap/src/session-execution/index.ts
       - apps/zcode-cli/packages/bootstrap/src/session-execution/contract.ts
       - apps/zcode-cli/packages/core/src/runtime/permission-full-access.ts
@@ -684,9 +759,11 @@ modules:
     roots:
       - apps/zcode-cli/packages/cli/src/argument-parsing
       - apps/zcode-cli/packages/cli/src/arguments.ts
+      - apps/zcode-cli/packages/cli/src/cli-types.ts
+      - apps/zcode-cli/packages/cli/src/cli-types
+      - apps/zcode-cli/packages/cli/src/commands
       - apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts
       - apps/zcode-cli/packages/cli/src/terminal-attachment/controller.ts
-      - apps/zcode-cli/packages/cli/src/plan-command.ts
       - apps/zcode-cli/packages/cli/src/workflow-plan
       - apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts
       - apps/zcode-cli/packages/cli/tests/argument-parsing
@@ -696,11 +773,12 @@ modules:
       - zcode-cli
     publicEntrypoints:
       - apps/zcode-cli/packages/cli/src/arguments.ts
+      - apps/zcode-cli/packages/cli/src/cli-types.ts
       - apps/zcode-cli/packages/cli/src/argument-parsing/contract.ts
+      - apps/zcode-cli/packages/cli/src/commands/index.ts
       - apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts
       # run.ts 在选择 attachment 路由后动态导入 controller；client 不是调度入口。
       - apps/zcode-cli/packages/cli/src/terminal-attachment/controller.ts
-      - apps/zcode-cli/packages/cli/src/plan-command.ts
       - apps/zcode-cli/packages/cli/src/workflow-plan/index.ts
       - apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts
     layers: { adapters: . }
@@ -820,6 +898,7 @@ modules:
       - apps/zcode-cli/packages/core/src/runtime/methods/tool-result-settlement.ts
       - apps/zcode-cli/packages/core/src/tool/concurrency-policy.ts
       - apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts
+      - apps/zcode-cli/packages/core/src/tool/executor/concurrency
       - apps/zcode-cli/packages/core/tests/tool-result-settlement
       - apps/zcode-cli/packages/core/tests/tool-concurrency.test.ts
     managed: true
@@ -1364,13 +1443,12 @@ modules:
       ui: .
     owner: file-preview
 
-  # web-platform：由 architecture:adopt 登记
+  # 页面 main.tsx 持有 SDK 连接；platform 仅接收 WebAttachmentSource，不创建或重连 client。
   - id: web-platform
     roots:
       - packages/web/src/platform
     managed: true
     requires:
-      - client
       - shared
       - ui
       - web
@@ -1917,17 +1995,30 @@ modules:
       - packages/ui/src/GitPane/contract.ts
     layers:
       ui: .
-  # node-bootstrap：由 architecture:adopt 登记
+  # Host 的服务组合与连接适配器；不接管整个 services 或 zcode-agent，也不承载 CLI 准入。
   - id: node-bootstrap
     roots:
       - packages/services/src/node-bootstrap
+      - packages/services/src/localRuntimeComposition.ts
+      - packages/services/src/prompt-enhancer/promptEnhancerChannel.ts
+      - packages/services/src/zcode-agent/sessionChildBinding.ts
+      - packages/services/src/zcode-agent/sessionCreationAdmission.ts
+      - packages/services/src/zcode-agent/sessionWriteAdmission.ts
+      - packages/services/src/zcode-agent/sourceSessionWrites.ts
     managed: true
     requires:
+      - rpc
       - services
       - shared
     publicEntrypoints:
       - packages/services/src/node-bootstrap/index.ts
       - packages/services/src/node-bootstrap/contract.ts
+      - packages/services/src/localRuntimeComposition.ts
+      - packages/services/src/prompt-enhancer/promptEnhancerChannel.ts
+      - packages/services/src/zcode-agent/sessionChildBinding.ts
+      - packages/services/src/zcode-agent/sessionCreationAdmission.ts
+      - packages/services/src/zcode-agent/sessionWriteAdmission.ts
+      - packages/services/src/zcode-agent/sourceSessionWrites.ts
     layers:
       adapters: .
     owner: runtime
@@ -1963,18 +2054,20 @@ modules:
       ui: .
     owner: settings
 
-  # cli-file-touch：窄文件冲突告警的进程内索引与投递（Wave 1.1）。
-  # 规格：docs/specs/desktop-agent-evolution.md §6.2。
+  # cli-file-touch：类型与运行时入口分离，内部索引及跨进程交换不直接开放。
+  # 规格：apps/zcode-cli/docs/design/v2/tool/file-touch-conflicts.md。
   - id: cli-file-touch
     roots:
       - apps/zcode-cli/packages/core/src/runtime/file-touch
     managed: true
     requires:
+      - shared
       - zcode-cli
     publicEntrypoints:
       - apps/zcode-cli/packages/core/src/runtime/file-touch/contract.ts
+      - apps/zcode-cli/packages/core/src/runtime/file-touch/runtime.ts
     layers:
-      app: index.ts
+      app: .
       contract: contract.ts
     owner: agent
 
@@ -2709,13 +2802,26 @@ exceptions:
       - packages/shared/src/zcode-protocol/external-api.ts
     expires: 2027-06-30
     reason: Wave 2 稳定外部 API（docs/specs/stable-external-api.md）的 hello/能力协商与 HTTP/stdio transport 落在 managed:false 的 server/shared 包；不登记模块、不接管整包，业务事实仍由既有 AgentService/runtime 持有。后续 server/shared 收编为 managed 时由模块所有者 architecture:adopt 并删除本例外。
+  - id: wave3-host-boundary-entrypoints-new-files
+    rule: unmanaged-new-file
+    paths:
+      - packages/server/src/CONTRACT.md
+      - packages/services/src/context/CONTRACT.md
+      - packages/services/src/context/contextServiceWatch.ts
+      - packages/services/src/session/CONTRACT.md
+      - packages/services/src/session/index.ts
+      - packages/services/src/zcode-agent/index.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceCompatibility.ts
+      - packages/zcode-server-cli/src/server-core/CONTRACT.md
+      - packages/zcode-server-cli/src/server-core/core-runtime.ts
+      - packages/zcode-server-cli/src/supervisor/CONTRACT.md
+      - packages/zcode-server-cli/src/supervisor/index.ts
+    expires: 2027-06-30
+    reason: Wave 3 Host 边界收口只补目录公开入口、契约说明和既有实现的兼容转发；services、server 与 server-cli 仍保持 managed:false，不新增状态 owner、不接管整包。跨包入口分别由 @zcode/services 的 context/session/zcode-agent、@zcode/server-cli 的 server-core/supervisor exports 提供；后续对应包收编为 managed 模块时由模块所有者删除本例外。
   - id: wave2-session-resident-attach-new-files
     rule: unmanaged-new-file
     paths:
       - packages/desktop/src/host/sessionResidentAgentService.ts
-      - packages/desktop/src/host/sessionResidentBridge.ts
-      - packages/desktop/src/host/sessionResidentHostUtils.ts
-      - packages/desktop/src/host/sessionResidentOwnerBridge.ts
       - packages/desktop/src/main/sessionResidentHub.ts
       - packages/desktop/src/main/sessionResidentHubCleanup.ts
       - packages/desktop/src/main/sessionResidentHubTypes.ts

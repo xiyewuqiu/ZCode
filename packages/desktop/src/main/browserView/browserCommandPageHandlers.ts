@@ -10,7 +10,7 @@ import {
 } from "./browserCommandState.js";
 import type { ControlledView } from "./browserCommandTypes.js";
 import type { BrowserCommandDone } from "./browserCommandResult.js";
-import { executionError } from "./browserCommandResult.js";
+import { BROWSER_COMMAND_ERROR_CODES, buildBrowserCommandError, buildExecutionErrorResult } from "./browserCommandResult.js";
 import { captureScreenshotWithCssPixelCorrection } from "./browserScreenshotCapture.js";
 
 const ABORTED_NAVIGATION_CONFIRM_TIMEOUT_MS = 500;
@@ -172,10 +172,12 @@ export async function handleNavigate(
   opts?: { navigateSettleMs?: number; signal?: AbortSignal },
 ): Promise<BrowserCommandResult> {
   if (!isAllowedBrowserUrl(command.url)) {
-    return done({
-      ok: false,
-      error: { code: "navigation_blocked", message: `Blocked URL: ${command.url}` },
-    });
+    return done(
+      buildBrowserCommandError(
+        BROWSER_COMMAND_ERROR_CODES.navigationBlocked,
+        `Blocked URL: ${command.url}`,
+      ),
+    );
   }
   const previousUrl = view.webContents.getURL();
   try {
@@ -340,8 +342,8 @@ export async function handleEvaluate(
     message?: string;
   } | null;
   if (!raw || typeof raw !== "object")
-    return done(executionError("evaluate returned invalid result"));
-  if (raw.ok === false) return done(executionError(raw.message ?? "evaluate error"));
+    return done(buildExecutionErrorResult("evaluate returned invalid result"));
+  if (raw.ok === false) return done(buildExecutionErrorResult(raw.message ?? "evaluate error"));
 
   let value: unknown;
   if (raw.kind === "json" && typeof raw.data === "string") {

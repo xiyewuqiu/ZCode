@@ -30,7 +30,7 @@ import {
   type DiagramViewportBounds,
   type DiagramViewportTransform,
 } from "@/lib/diagramViewport.js";
-import { logger } from "@/logger.js";
+import { isLoggerLevelEnabled, logger } from "@/logger.js";
 
 type DiagramPreviewDialogProps = {
   open: boolean;
@@ -350,53 +350,51 @@ export function DiagramPreviewDialog({
       viewportWidth: viewportRect.width,
     });
 
-    const viewBox = svgElement.viewBox.baseVal;
-    const computedStyle = getComputedStyle(svgElement);
-    logger.info("[DiagramPreviewDialog] preview layout measured", {
-      content: {
-        rect: readRect(content),
-        transform: content.style.transform,
-      },
-      dialog: {
-        rect: readRect(dialogContentRef.current),
-      },
-      fit: {
-        bounds: diagramBounds,
-        rootBounds,
+    // resize 会反复触发适配；关闭诊断时不额外读取布局、样式和 SVG 边界。
+    if (isLoggerLevelEnabled("debug")) {
+      const viewBox = svgElement.viewBox.baseVal;
+      const computedStyle = getComputedStyle(svgElement);
+      logger.debug("[DiagramPreviewDialog] preview layout measured", {
+        content: {
+          rect: readRect(content),
+          transform: content.style.transform,
+        },
+        dialog: { rect: readRect(dialogContentRef.current) },
+        fit: {
+          bounds: diagramBounds,
+          rootBounds,
+          transform: nextTransform,
+        },
+        svg: {
+          attributes: {
+            height: svgElement.getAttribute("height"),
+            viewBox: svgElement.getAttribute("viewBox"),
+            width: svgElement.getAttribute("width"),
+          },
+          bbox: readSvgBBox(svgElement),
+          client: {
+            height: svgElement.clientHeight,
+            width: svgElement.clientWidth,
+          },
+          computedStyle: {
+            height: computedStyle.height,
+            maxHeight: computedStyle.maxHeight,
+            maxWidth: computedStyle.maxWidth,
+            width: computedStyle.width,
+          },
+          rect: readRect(svgElement),
+          rootBounds: readRootSvgBounds(svgElement),
+          viewBox: {
+            height: viewBox.height,
+            width: viewBox.width,
+            x: viewBox.x,
+            y: viewBox.y,
+          },
+        },
         transform: nextTransform,
-      },
-      svg: {
-        attributes: {
-          height: svgElement.getAttribute("height"),
-          style: svgElement.getAttribute("style"),
-          viewBox: svgElement.getAttribute("viewBox"),
-          width: svgElement.getAttribute("width"),
-        },
-        bbox: readSvgBBox(svgElement),
-        client: {
-          height: svgElement.clientHeight,
-          width: svgElement.clientWidth,
-        },
-        computedStyle: {
-          height: computedStyle.height,
-          maxHeight: computedStyle.maxHeight,
-          maxWidth: computedStyle.maxWidth,
-          width: computedStyle.width,
-        },
-        rect: readRect(svgElement),
-        rootBounds: readRootSvgBounds(svgElement),
-        viewBox: {
-          height: viewBox.height,
-          width: viewBox.width,
-          x: viewBox.x,
-          y: viewBox.y,
-        },
-      },
-      transform: nextTransform,
-      viewport: {
-        rect: readRect(viewport),
-      },
-    });
+        viewport: { rect: readRect(viewport) },
+      });
+    }
     setTransform(nextTransform);
   }, []);
 

@@ -7,7 +7,7 @@ import type {
 import type { ConversationInputSource } from "@zcode/shared/zcode-protocol-v4";
 import type { IProjectService, ProjectTree } from "#src/project/contract.js";
 import type { IZCodeTaskService } from "#src/index.js";
-import type { IZCodeAgentService, ZCodeAgentWorkspaceTarget } from "#src/zcode-agent/zcodeAgent.js";
+import type { IZCodeAgentService, ZCodeAgentWorkspaceTarget } from "#src/zcode-agent/index.js";
 import type { IModelSelectionService } from "#src/model-provider/providerFacadeServices.js";
 import type { IWindowControllerService } from "#src/window-controller/windowController.js";
 

@@ -1,0 +1,76 @@
+# 多端挂接同一执行会话
+
+依据 [中央执行 §4.1.0](desktop-agent-evolution.md)、[驻留会话 §13](session-resident-attach.md)、[稳定 External API](stable-external-api.md)。挂接是查看已有任务，不是恢复一次执行，更不是接管。下文是产品约束与待运行验收，不是运行记录。
+
+## 入口与权限
+
+- 独立 Web 的 `/` 仍是完整工作台。根路径 `/?attach=sess_example` 打开单会话观察页；浏览器可显式追加 `&mode=interactive` 请求交互。`attach` 必须是 1–256 个 ASCII 字母、数字、下划线或连字符；不能夹带重复键、配对参数、凭据、片段或任意目标地址。多目录须用 `workspace` 指定 URL 编码的完整工作区键，单目录可省略。它只在当前 Source 已声明的清单内精确选择，不传逻辑端点、不按裸路径猜远端。无匹配、歧义、非法请求或不存在的会话不能打开工作台或创建草稿。
+- 每代经 `/ws` 的同一 Surface 完成握手及项目核实，再用 `listSessions({sessionIds:[id]})` 定向读取持久身份。只接受唯一同 ID、同工作区键、无冲突端点的结果。工作区键是 `workspaceIdentity?.trim() || workspacePath`；`workspacePath` 保留已核实的执行目录。交互是上限而非授予，Agent 驱动的子会话只能观察。定向页只发布选中线路，复用共享 `V4PaneConversationProvider` 和 `SessionPane`，不启动 Root、工作区初始化、后台草稿、自动已读或审批代理。
+- 观察页无输入、附件上传、停止、审批、编辑、工作区回退或接管。服务边界默认拒绝，包括未识别 RPC、间接任务写、设置同步、重试初始化及旧回调；只放行握手、观察所需的事件、订阅、补帧、历史和只读查询。定向交互页也只允许对原会话提交 V4 命令；页面不代发，不提供新建或跨会话写。订阅、首帧、UA 和 URL 都不能证明持有写权。无桌面查权或接管调用。
+- [Android](../mobile-remote-control-android.md) 正式包仍只承载历史远控。Debug 的独立根入口另接受精确 `/?attach=<id>`，仅限单目录只读。扫码、粘贴、恢复、主文档重定向与历史项共用原生白名单；不能借同源导航去掉参数、切换会话或进入交互模式。原生不保留会话事实或在最近链接中记录定向地址。
+- CLI `zcode attach sess_example --read-only`、`zcode attach sess_example`、`zcode --service --list-sessions` 使用启动环境指定的回环 External API（默认 3031），不连接 Web 端口、不另起 App。终端只允许显式文本；审批在授权端操作。`input.write` 不等于 owner；首输入创建还需 v2 `sessions.write`。已知可交互种类（包括兼容摘要 `user`）按本连接最后一次成功绑定判断；未知种类只能定向观察，不参与最近任务选择。拒绝被归一化的错误目标、错键回执和变更后的工作区指针。
+
+## 所有者与恢复顺序
+
+```text
+Android Page / 浏览器 → 同源 server-info → SDK Surface 物理代 → Host hello / clientHello
+  → 核验项目、会话 → 注册本代代理 → workspaceConnectionRegistry → SessionDataLayer.acquire
+  → subscribe → ACK 激活 → 已应用 base 续传 / snapshot → 原 SessionLease 下展示
+CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read → events/read 补至水位
+  两端显式操作 → 原连接、原目标复核 → Source 既有写门 → CLI CommandInbox → 原键回执
+  失联 → 封旧代 → Web 前台恢复或手动重连 / TUI 手动 /reconnect → 重新核实、只补读
+  关闭 → 撤观察者、释放连接资源；不调用 stop，不替服务释放 owner
+```
+
+1. SDK 管物理代，页面只持既有连接槽和逻辑目标；共享 V4 管订阅、水位、缺口与命令对账。只有当前订阅已应用的投影能参与写判断。当前定向连接的明确 `fault.sessionResident.readonly` 立即将原入口收窄成观察；拒写不等于掉线，不重试、不自动升级。旧代拒绝、回执与帧不能改变新页；认证、来源或身份变更卸下旧内容。断网只保留最后真实画面，撤销所有交互（包括 portal）。
+2. 终端 HTTP 握手持有自己的连接 lifetime，不以取消 HTTP 请求模拟注销。只从原工作区、新握手、新快照、新游标开始恢复；旧代 `afterSeq`、去重表、输入和指令不随重连迁移。只读、明确拒写和未确认的输入跨重连不得升级；查询仅用原命令号，不把超时当作失败。无 `eventEpoch` 的旧服务不伪造代号，已提供的代际校验不能消失。
+3. 执行、审批与排队事实归原服务和 CLI；桌面归属仍由 SessionResidentHub 裁决，独立 Source 仍按原 Agent 与连接 lifetime 裁决。不新增权限查询、消息队列、状态仓库、租约、协议字段或 SDK 方法。
+
+## 验收矩阵
+
+| 场景 | 观察点与预期 |
+| --- | --- |
+| C3-W1 冷挂接 | 两个同路径不同身份的工作区；不选、错选、重复参数、空 ID、回包错键均不发布。选中后只有原端点一个 topic，换序不改投，任务不存在不启动草稿。 |
+| C3-W2 只读与拒写 | 同任务开工作台、观察和定向交互页。观察页等到历史、待审批、附件及工具卡完整呈现，尝试 Escape、回车、拖放、重试初始化及旧对话框；核对所有业务写 RPC 为零。交互页被另一端明确拒写后仍能补帧，后续操作及重连均不重送。 |
+| C3-W3 断线 | 扣住旧 ACK、首帧和写回执，交错前后台、BFCache、网络恢复与取消。只发布新代理；无 base 取快照，缺口只做同订阅修复。旧拒写不能降级后继，旧按钮不能答复。更换主体、项目或会话身份不保留旧投影。 |
+| C3-A 原生 | Debug 扫码打开单目录观察页，换 ID、去参数、改端口、追加模式、换旧远控都不放行；重试只开原地址，旋转和通知不重发。正式包全部拒绝独立地址。 |
+| C3-T 终端 | 校验 workspace 被调用方改写、未知种类、显式只读、写拒绝、未知回执及重连。记录 hello、读取与写次数，拒绝后只读、原键只查一次、重连无输入或停止；快照含新代时不拼旧历史。 |
+
+## C3 当前实现合同
+
+本节把上面的产品约束落到当前源码真实入口，避免把历史远控、桌面 Host 或猜测中的协议当成挂接实现。
+
+### 真实 attach 入口
+
+- Web 与 Android Debug 入口是 `packages/web/src/main.tsx` 的根页面 `/?attach=<sessionId>`。入口只接受 `attach`、可选 `workspace` 和可选 `mode=interactive`；普通根路径仍进入 `Root`。`packages/web/src/platform/webAttachment.ts` 负责目标清单核验、`listSessions({ sessionIds: [id] })` 定向读取、共享服务注册和物理代重连；`webAttachmentSession.ts` 是定向会话的服务收窄层。可复用的无 UI 入口位于 `packages/web/src/session-attach/index.ts` 与 `controller.ts`：它只解析同源根 URL，并把同一套 server-info、Surface SDK、目标核验和 `bindWebAttachment` 暴露成显式 `connect/reconnect/disconnect/dispose`，供 Web 与 Android Debug 壳调用。
+- Web 的 `/ws` 连接由 `@zcode/client` 的 `createSurfaceServiceAccess({ kind: "websocket", url })` 持有。页面每次连接都取得新的 generation 和 hello `connectionId`，不会把物理代当成 `remoteSessionId`，也不会缓存或迁移旧 lease。Android Debug 复用同一页面和同源 `/ws`；正式历史远控不经过此入口。`packages/client/src/session-attach/controller.ts` 仅编排这个既有 SDK 槽的单次绑定、代际检查和错误状态，不创建第二个连接协议、租约、快照或命令队列。
+- Terminal 的真实入口是 `run.ts` 动态调用 `terminal-attachment/controller.ts` 的 `runAttachedTerminal`：`zcode attach <sessionId>`、`zcode attach <sessionId> --read-only`、`zcode --service --list-sessions`，以及带 `--service` 的既有 `--resume`/`--continue`/`--prompt` 路径。`terminal-attachment/client.ts` 只连接启动环境的 loopback External API（默认端口 3031），不连接 Web `/ws`，不启动本地 App。
+
+### 权限边界与只读/写权判定
+
+- 会话事实的唯一 owner 是原 Source/CLI runtime；Web、Android 和 Terminal 只持有当前物理代的观察投影。`workspaceIdentity?.trim() || workspacePath` 是身份 key，`remoteSessionId` 只标识已核实的逻辑 route；任何 Surface 都不能用裸路径、URL、UA、订阅 ACK、ready 或 `input.write` 推导 owner/lease。
+- Web 定向页默认 `readOnly=true`。`mode=interactive` 只表达请求交互，不授予写权；会话种类为只读 child、Source 回传 `fault.sessionResident.readonly` 或当前 route 失效时，代理立即收窄为只读。观察页没有输入、附件上传、停止、审批、设置同步、初始化重试、自动已读或接管入口；交互页仅能送原会话 `sendText`、`resolveInteraction` 或 `stop`，且仍由既有 Source 写门裁决。
+- Terminal 先用 hello 能力交集决定是否可请求 `input.write`，再用本次连接 `sessions/read`/`sessions/resume` 返回的原始 `sessionKind` 判断。未知种类和 `isReadonlyAgentSessionKind` 结果只能观察；`sessions.write` 只决定未绑定会话是否可创建，不能替代 `sessions.write` v2 的首输入 admission。每条输入必须带新 `inputId`，只接受同 ID、同 sessionId 的 accepted/duplicate 回执；超时、无 ACK、错误回执和连接断开一律保留 unknown 状态，不重投草稿、不把拒写当掉线。
+- 既有 lease 不由 Surface 创建、续租、释放或迁移。拒写是权限状态，不是断线；重连仅重新握手、重新读取原 workspace/会话和补事件水位。若写结果未知，重连保持只读封锁，必须用户重新 attach 后再决定下一次输入。
+
+### 验收场景（可重复观察）
+
+1. **C3-W1 冷挂接**：准备同路径不同 `workspaceIdentity` 的 Source，打开无效、重复参数、错 workspace、空/错 ID 的 Web URL 和 `zcode attach`；预期不发布工作台或草稿，服务端没有写 RPC。有效链接只发布选中的 route/topic，`listSessions` 只出现一次且回包 session/workspace/route 全匹配。
+2. **C3-W2 只读/拒写**：同时打开完整工作台、Web 观察页、Web `mode=interactive` 和 Terminal `--read-only`。观察页触发回车、Escape、拖放、重试初始化、审批/停止快捷键；预期所有业务写 RPC 为零。交互页或 Terminal 被 Source 明确拒写后仍可读历史和补帧，后续输入、附件、停止与自动重试均为零。
+3. **C3-W3 断线/重连**：在首帧、事件 gap 和输入回执等待时断网或关闭旧 ACK；恢复后只接受新 generation/新 External API connection 的 snapshot 与游标，旧代 frame、ACK、拒写不得影响新页。新代无 epoch 不能伪造 epoch；写回执 unknown 不携带旧输入重送。
+4. **C3-A 原生**：Android Debug 只能从同源根 URL 打开单目录只读挂接；去掉 `attach`、换 ID、换端口、追加未知参数或切到旧 `/remote` 全部拒绝。正式历史远控不因同源导航获得独立 attach。
+5. **C3-T 终端**：在握手前改写 workspace path、identity 或 remoteSessionId，服务端不得收到请求；未知/只读种类只能 `sessions/read`、`events/read`；明确拒写后仅保留原 commandId 查证一次；`/reconnect` 使用固定原 workspace 和新 connection，不发送旧输入、`stop` 或原 lease 操作。
+
+## C3 实现闭合合同（2026-12-27）
+
+本节是当前 C3 实现的唯一补充合同，先于代码变更生效；它不新增传输、租约、消息队列或权限查询协议。
+
+- `@zcode/client` 顶层入口同时导出 `createSurfaceServiceAccess` 和 `createSessionAttachController`。前者只拥有单个 Surface 的物理连接槽、generation、hello/clientHello 能力交集和 stale connection 防护；后者只编排连接前目标准备、单飞绑定、closing/closed、取消及重连，不持有 session、snapshot、订阅、命令或 lease 状态。
+- Web/Mobile attach 的固定顺序是：同源 `/api/server-info` → `webTarget` 精确选择 workspace route → 新的 Surface `/ws` 物理代 → Host hello 校验 `web-remote-replayable`/`replayable` 与声明能力 → clientHello 回报客户端认识且 Host 已声明的能力 → 当前代 `listSessions({ sessionIds: [id] })` 核验 session/workspace/route → 注册当前代代理。任何一步换代或身份冲突都撤销当前代，不发布半成品。
+- `workspaceIdentity?.trim() || workspacePath` 是稳定 workspace key；`workspacePath` 继续作为真实执行 cwd；`remoteSessionId` 是已核实逻辑 endpoint，不能当作 connectionId、授权凭据或 owner 标识。请求、回执、事件和退订必须同时匹配当前 generation、workspace path、workspace key、remoteSessionId 与 sessionId。
+- 根路径 `/?attach=<id>` 默认 `readOnly=true`；`mode=interactive` 只表达原会话交互请求，不授予写权。最终权限必须是入口限制、`sessionKind`、Source 写门和 Session Resident fault 的交集：入口只可收窄，`fault.sessionResident.readonly`/`ownerUnavailable` 到达后立即收窄并保留观察，不自动 takeover、不重试、不跨代升级。
+- 定向代理只允许原会话观察所需的握手、历史、补帧、订阅、附件读取与查询；交互请求最多是原会话 `sendText`、`resolveInteraction`、`stop`。创建/恢复/关闭其他会话、附件写、设置同步、初始化重试、审批接管、未知动态 RPC 和任意旁路 service 均在服务边界拒绝；隐藏 UI 不能替代服务层拒绝。
+- Terminal 继续使用既有 loopback External API 和 `sessionKind`/`sessions.write` 判定，Web/Client 不复制 Terminal 协议。`input.write` 不等于 owner；超时、断线、无 ACK 或跨代回执保持 `unknown`，重连不得重发旧输入、停止、审批、附件或草稿。
+- 写操作区分发送前 `not-started` 与已投递但换代后的 `unknown`；operation identity 只从原请求提取一次，旧代成功/失败/关闭回调不能改写后继 attachment。所有 Surface 都不创建、续租、释放或迁移既有 lease。
+
+可重复验收继续使用 C3-W1/W2/W3、C3-A、C3-T：非法和歧义目标不发布工作台或草稿；默认 attach 的业务写 RPC 为零；交互页被 Source 明确拒写后仍可读历史和补帧；重连只接受新 generation；旧 ACK、事件、权限响应和未确认写回执不影响新页。

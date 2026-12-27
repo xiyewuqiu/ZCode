@@ -15,7 +15,9 @@
 - atomic stable、compact-edit 继续使用 `commitForkBundle`；selection-side 使用 `commitForkFromSource`，在同一事务内读取轻量元数据并调用同步规划器，正文通过 SQLite 批量复制；三者共享同一 bundle 校验与提交实现；legacy child-only 持久化仍留在旧入口，不经过原子模块。
 - stable fork 继承原固定边界的模型、权限模式和 Goal 快照；selection side chat 不复制 Goal 运行态。Highspeed 临时模型不变成 child 常驻选型。
 - App control 命令前缀只施加额外限制：同一待提交 bundle 含会话权限规则、非 build 权限模式或 Plan 状态时抛出带 `guard.appControlForkPermissionUnsafe` 的错误，不提交 child。它不提供身份或权限，也不改变普通 UI fork 合同。检查到提交之间无额外 await，不先检查再从另一份历史复制权限。
-- `commitForkBundle` 成功是不可逆提交点：父事件失败不反转成功，去重返回的 child ID 是后续事件及结果的身份来源。原错误与日志语义保持。
+- stable fork 在读取父历史及 verifier 后、调用 `commitForkBundle` 前检查父 runtime 的 `shutdownSignal`；副屏在进入 `commitForkFromSource` 前检查同一信号。取消则不提交，不把父会话当前轮的停止视为取消派生命令。store 调用一旦发出，以其结果为准，拒绝时原样上抛，不推断已回滚、不自动重试。
+- store 成功是不可逆提交点：迟到的取消、父事件构造或追加失败、告警日志失败均不反转成功。以 `(parentSessionId, sourceCommandId)` 去重后，事件和结果使用 store 返回的 child ID，不使用本轮预分配 ID。
+- 副屏顺序：父命令 → `commitForkFromSource`（child 与父命令创建回执，无 `initialInput`）→ bootstrap 注册 → 按需绑定 → 首输入准入。创建回执只证明 child 已持久化，不能证明绑定或首输入成功；core 不重发输入。显式 worktree 的 `directory` / `path` 取 `targetCwd.directory`，不以父路径覆盖。
 - 完整 bundle 另带两项：父会话 prompt 快照的副本（session entry，见 [prompt 快照](../../../../../docs/design/v2/loop/prompt-snapshot.md)）；父会话最近一次环境公告带 Gen UI 目录、或 fork 到另一个 cwd（受管 worktree）时，在复制的消息之后、fork 提示之前写入一条子会话的环境更新：目录换成子会话的（按子会话的 cwd 计算），Desktop 段按当前运行面重新取，cwd 变化时写出新的工作目录（见 [Gen UI 输出目录](../../../../../../../docs/specs/gen-ui-output-directory.md)）。两项都由同步规划器生成，随同一次 `commitForkBundle` 或 `commitForkFromSource` 提交。
 - `builders.ts` 集中原 child metadata、身份映射、notice、结构化错误与 JSON record 解析，供 atomic 与 legacy 两条原有入口复用，不建立另一套业务规则。
 

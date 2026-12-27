@@ -1,4 +1,10 @@
-import { SessionEventType } from "@zcode/contracts";
+import {
+  createEventId,
+  createTraceId,
+  createTurnId,
+  type SessionEvent,
+  SessionEventType,
+} from "@zcode/contracts";
 import { describe, expect, it, vi } from "vitest";
 import {
   acquireSessionResidencyFinalization,
@@ -9,6 +15,9 @@ import {
   runWithSessionResidencyFinalization,
   type SessionExecutionOwner,
 } from "../../src/session-execution/index.js";
+import { startPromptTurn } from "../../src/zcode-protocol-v4/commands/prompt-turn.js";
+import type { V4SessionRecordView } from "../../src/zcode-protocol-v4/commands/types.js";
+import { ConversationV4Gateway } from "../../src/zcode-protocol-v4/index.js";
 
 function fixture() {
   const runtime = {
@@ -120,6 +129,25 @@ describe("同一 record 的执行交接", () => {
     expect(drain).toHaveBeenCalledOnce();
   });
 
+  it.each(["compact", "goal"])("旧 completion 迟于独立的 %s 接替，旧 Stop 失效但新目标仍有效", async (kind) => {
+    const { owner, runtime, capture, prepare } = fixture();
+    const old = prepare("old");
+    const done = Promise.withResolvers<void>();
+    old.started("old", done.promise);
+    const stop = capture();
+    const publish = vi.fn(drained);
+    const settling = old.finalize(publish, drained);
+    if (kind === "compact") owner.activeAbortController = new AbortController();
+    else runtime.getActiveForegroundExecutionId.mockReturnValue("goal");
+    const next = capture();
+    expect(stop.isCurrent()).toBe(false);
+    done.resolve();
+    await settling;
+    expect(publish).not.toHaveBeenCalled();
+    expect(next.isCurrent()).toBe(true);
+    if (kind === "compact") expect(next.abort(new Error("stop"))).toBe(true);
+  });
+
   it.each(["compact", "goal"])("排空期间独立启动的 %s 不因旧轮放权丢失取消权", async (kind) => {
     const { owner, runtime, capture, prepare } = fixture();
     const old = prepare("old");
@@ -133,6 +161,74 @@ describe("同一 record 的执行交接", () => {
     await settling;
     expect(stop.isCurrent()).toBe(true);
     if (kind === "compact") expect(stop.abort(new Error("stop"))).toBe(true);
+  });
+
+  it.each(["committed", "failed"])("V4 乱序终态补齐后再等真实投影派生写入：%s", async (result) => {
+    const { owner } = fixture();
+    const record = owner as V4SessionRecordView;
+    const { sessionId } = record.app;
+    const turnId = createTurnId();
+    const traceId = createTraceId();
+    const done = Promise.withResolvers<void>();
+    const draining = Promise.withResolvers<void>();
+    const persisted = Promise.withResolvers<void>();
+    const terminal = vi.fn(() => persisted.promise);
+    const frameLeases: Array<number | undefined> = [];
+    const gateway = new ConversationV4Gateway({
+      sessionExists: (id) => id === sessionId,
+      emitWireFrame: () => { frameLeases.push(record.residencyFinalizationCount); },
+      executeCommand: async () => undefined,
+      onHighspeedTurnTerminal: terminal,
+    });
+    const ingest = (sequenceNumber: number, type: SessionEvent["type"], payload: unknown) => {
+      const event: SessionEvent = {
+        id: createEventId(), timestamp: new Date(), sequenceNumber, type, sessionId, traceId, payload,
+        ...(type === SessionEventType.SessionCreated ? {} : { turnId }),
+      };
+      if (type === SessionEventType.TurnStarted) observeSessionTurnStart(record, record.app.runtime, event);
+      gateway.ingest(sessionId, event);
+    };
+    Object.assign(record.app, {
+      sendInput: async () => ({ kind: "started_turn", turnId, completion: done.promise }),
+    });
+    try {
+      ingest(1, SessionEventType.SessionCreated, { mode: "default", contextWindow: 200_000 });
+      await gateway.subscribe({
+        topic: `conversation/${sessionId}`, connectionId: "desktop", clientMode: "desktop-continuous",
+      });
+      const receipt = await startPromptTurn({
+        getRecord: () => record,
+        drainSessionExecution: (original) => {
+          draining.resolve();
+          return gateway.drainSessionExecution(original.app.sessionId);
+        },
+      }, record, { content: "input", inputId: "input" });
+      ingest(2, SessionEventType.TurnStarted, { input: "input" });
+      // 真实 raw 积压：先交终态，直到收尾已进入 gateway 才补前序。不能用 mock drain 替代。
+      ingest(4, SessionEventType.TurnComplete, { duration: 1 });
+      done.resolve();
+      await draining.promise;
+      expect(terminal).not.toHaveBeenCalled();
+      expect(gateway.hasResidencyBlockingCommands(sessionId)).toBe(true);
+      expect(record.residencyFinalizationCount).toBe(1);
+      ingest(3, SessionEventType.ModelStreaming, { kind: "text_delta", delta: "text", done: false });
+      expect(terminal).toHaveBeenCalledOnce();
+      expect(record.residencyFinalizationCount).toBe(1);
+      if (result === "failed") {
+        const failure = new Error("terminal write");
+        persisted.reject(failure);
+        await expect(receipt.completion).rejects.toBe(failure);
+      } else {
+        persisted.resolve();
+        await receipt.completion;
+        expect(frameLeases).toContain(1);
+      }
+      expect(record.residencyFinalizationCount).toBe(0);
+    } finally {
+      done.resolve();
+      persisted.resolve();
+      gateway.dispose();
+    }
   });
 
   it.each([false, true])("原投影排空才放权；异常不得释放接替轮（接替=%s）", async (replace) => {

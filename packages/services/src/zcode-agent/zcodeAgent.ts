@@ -208,6 +208,7 @@ import type {
   ZCodeAgentUpdateSavedWorkflowMetaParams,
 } from "./zcodeAgentWorkflowParams.js";
 
+/** 会话操作必须同时指定工作区路由和会话 ID，不能只按 cwd 匹配远端连接。 */
 export interface ZCodeAgentSessionTarget extends ZCodeAgentWorkspaceTarget {
   sessionId: string;
 }
@@ -233,10 +234,12 @@ export interface ZCodeAgentInitializeResult {
   reasonCode?: "provider_not_ready";
 }
 
+/** queued 表示已交给派发入口，不代表执行成功；duplicate 表示本次未取得单飞认领。 */
 export interface ZCodeAgentRunAutomationNowResult {
   status: "queued" | "duplicate";
 }
 
+/** Host 登记的工作区运行实例；按工作区和代际关联事件，不能以可复用的 PID 替代。 */
 export interface ZCodeAgentWorkspaceRuntimeIdentity {
   generation: number;
   identity: string;
@@ -244,6 +247,7 @@ export interface ZCodeAgentWorkspaceRuntimeIdentity {
   workspaceKey: string;
 }
 
+/** existing-only 仅使用已有运行实例，不因被动观察启动 Agent。 */
 export type ZCodeAgentRuntimePolicy = "start-if-needed" | "existing-only";
 
 export interface ZCodeAgentRuntimeLifecycleEvent extends ZCodeAgentWorkspaceTarget {
@@ -253,7 +257,7 @@ export interface ZCodeAgentRuntimeLifecycleEvent extends ZCodeAgentWorkspaceTarg
 }
 
 /**
- * runtime 进程意外退出（晚于同一进程的 unavailable，退出码已知）。只用于向用户说明原因；
+ * 当前进程意外退出的诊断信息，晚于对应的 unavailable；退出码或信号可以为空。
  * 回合、子代理的收口由 CLI 投影在重连后给出，界面不据此改写会话状态。
  */
 export interface ZCodeAgentRuntimeExitedEvent extends ZCodeAgentWorkspaceTarget {
@@ -402,18 +406,11 @@ export interface ZCodeAgentGenerateWorkspaceTextParams extends ZCodeAgentWorkspa
   stream?: boolean;
   onTextDelta?: (text: string) => void;
   signal?: AbortSignal;
-  /**
-   * 协议层 RPC 超时。thinking 模型的长请求会超过协议 client 默认的
-   * 3 分钟；调用方必须把自身 deadline 透传到这里，否则默认超时先触发、
-   * 还会被 onRequestTimeout 误判 stale 杀进程。
-   */
+  /** 协议请求超时（毫秒）。长模型请求须显式传递预算，否则协议客户端默认在 3 分钟后超时。 */
   requestTimeoutMs?: number;
   /**
-   * 该请求是否「可降级」——超时只放弃本次结果，不回收整个 Agent 进程。
-   *
-   * 后台摘要、血缘增强这类请求即使失败也不影响用户当前会话，但它们与用户主动
-   * 生成共用 workspace/generateText 通道，超时处理器原本一视同仁地杀进程，
-   * 导致用户正在用的会话被连带重建。置为 true 时只 reject 本次请求。
+   * 修复原因：后台摘要等旁路请求与前台会话共用 Agent，超时回收会连带重建前台会话。
+   * 设为 true 只拒绝该超时请求，不因此将整个连接判为失效。
    */
   degradableOnTimeout?: boolean;
 }
@@ -450,9 +447,7 @@ export interface ZCodeAgentSessionSubscribeParams extends ZCodeAgentSessionTarge
   };
 }
 
-// ── v4 conversation 通道（竖切）──
-// host 只做转发：subscribe/unsubscribe/command 透传给 CLI v4 gateway，
-// v4/conversation/frame 通知按 workspace fan-out 给 renderer。
+// CLI 持有会话事实和命令裁决。Host 按连接注入可信身份，并只向持有相应订阅的端口投递帧。
 
 export interface ZCodeAgentConversationSubscribeParams extends ZCodeAgentSessionTarget {
   retryInitialization?: string;
@@ -475,7 +470,7 @@ export interface ZCodeAgentConversationResyncParams extends ZCodeAgentWorkspaceT
 
 /** 行分页 query（rows/range）：按游标向上取一窗历史行。 */
 export interface ZCodeAgentConversationRowsRangeParams extends ZCodeAgentSessionTarget {
-  /** 取 rowId < beforeRowId 的行；缺省 = 从当前尾部向前。 */
+  /** 取游标行之前的历史，不含该行；省略时从当前尾部向前。 */
   beforeRowId?: number;
   /** 1..rowsRangeMaxLimit（200）。 */
   limit: number;
@@ -511,9 +506,7 @@ export interface ZCodeAgentConversationWorkflowRunsParams extends ZCodeAgentSess
   limit?: number;
 }
 
-// ── dwf 用户面产物──
-// ⚠ 术语：artifact = 脚本经 `artifact.*` 发布给**用户**看的产出（文件 / markdown / 预置看板），
-// 不是 run 的顶层返回值（引擎内部对后者的同名叫法）。
+// 工作流产物指脚本通过 artifact.* 发布给用户的内容，不是引擎内部的 run 顶层返回值。
 
 /** 产物清单；UI 冷恢复与中枢详情的 durable 读法。 */
 export interface ZCodeAgentConversationWorkflowRunArtifactsParams extends ZCodeAgentSessionTarget {
@@ -646,15 +639,11 @@ export interface ZCodeAgentSessionsIndexSubscribeParams extends ZCodeAgentWorksp
   base?: { logEpoch: string; seq: number };
   visibility?: "foreground" | "background";
   /**
-   * 订阅者作用域后缀：CLI 侧重订阅替换按 (connectionId, topic) 判定，
-   * host 进程内多个独立消费者（renderer 侧栏 / task-index syncer）订阅同一 topic 时
-   * 必须用不同 connectionId，否则互相替换对方的订阅代际。缺省共享 host 连接 id。
+   * Host 进程内的独立消费者使用不同后缀，避免同一连接重订同一 topic 时相互替换。
+   * 终端 RPC 传入的值会被清除，其连接身份由 Host 注入。
    */
   subscriberScope?: string;
-  /**
-   * task-list 等被动观察者必须使用 existing-only；runtime 不存在时返回稳定 unavailable，
-   * 禁止为了建立列表订阅而启动 Agent。缺省保持显式会话入口的旧行为。
-   */
+  /** 被动观察者使用 existing-only，实例不存在时返回不可用而不启动进程。 */
   runtimePolicy?: ZCodeAgentRuntimePolicy;
 }
 
@@ -697,6 +686,7 @@ export interface ZCodeAgentStorageStartupSnapshot {
   state: ZCodeStorageStartupState | null;
 }
 
+/** Host 的 Agent 服务入口。终端经连接作用域访问；标为 Host 内部的控制面不向终端授权。 */
 export interface IZCodeAgentService {
   /** 控制面不需要账号或模型，且不发送普通协议请求。 */
   prepareStorage(params: ZCodeAgentWorkspaceTarget): Promise<void>;
@@ -786,7 +776,7 @@ export interface IZCodeAgentService {
   getSkillReferenceCatalog(
     params: ZCodeAgentSkillReferenceCatalogParams,
   ): Promise<ZCodeSkillsReferenceCatalogResult>;
-  /** 插件 UI：读取插件 MCP 的 `ui://` 资源；走 session 所在 workspace agent 进程。 */
+  /** 在目标 Agent 打开 MCP App 实例并返回绑定凭证；页面资源另行读取。 */
   openMcpUiInstance(
     params: import("../plugin-ui-bridge/contract.js").PluginUiPrepareSandboxParams & {
       accountContext?: string;
@@ -802,13 +792,15 @@ export interface IZCodeAgentService {
     params: import("../plugin-ui-bridge/contract.js").PluginUiPluginScope,
   ): Promise<void>;
   readMcpResource(params: ZCodeAgentReadMcpResourceParams): Promise<ZCodeMcpReadResourceResult>;
-  /** 插件 UI：UI 发起的工具调用；复用既有权限审批，不产生 transcript row。 */
+  /** 在已绑定的 MCP App 实例内发起模型采样，不是页面工具调用。 */
   sampleMcpApp(
     params: import("../plugin-ui-bridge/samplingContract.js").PluginUiSamplingParams,
   ): Promise<import("@zcode/shared/mcp-apps").McpAppsSamplingResult>;
+  /** 按实例和调用标识取消采样，不中断所属会话的前台回合。 */
   cancelMcpAppSampling(
     params: import("../plugin-ui-bridge/samplingContract.js").PluginUiCancelSamplingParams,
   ): Promise<{ cancelled: boolean }>;
+  /** 页面发起的 MCP 工具调用沿用权限审批，不作为普通会话输入提交。 */
   callMcpToolForUi(params: ZCodeAgentCallMcpToolForUiParams): Promise<ZCodeMcpUiCallToolResult>;
   /** 插件 UI 取消带 callId 的进行中 UI 工具调用；agent 侧 abort 到 MCP client。 */
   cancelMcpToolCallForUi(
@@ -857,8 +849,7 @@ export interface IZCodeAgentService {
   listSavedWorkflowRuns(
     params: ZCodeAgentListSavedWorkflowRunsParams,
   ): Promise<ZCodeWorkflowsRunsResult>;
-  // 在项目档 / 全局档之间移动同名文件：
-  // `workspace` 是载体（移到项目传目标项目、移到全局传源项目），`to` 是落点档；不覆盖已存在的目标。
+  /** 将本机全局定义移至目标项目，保留名称，不覆盖已有文件。 */
   moveSavedWorkflow(params: ZCodeAgentMoveSavedWorkflowParams): Promise<ZCodeWorkflowsMoveResult>;
   // 完成卡的「直接保存」（docs/dynamic-workflow/transcript-and-notifications.md）：按 runId 从
   // journal 取这次 run 实际跑过的脚本落盘，不经模型回合。两者都必带 workspace（journal 在那里）。
@@ -934,11 +925,7 @@ export interface IZCodeAgentService {
     endpoint: string;
     models: Array<{ modelId: string; displayName?: string }>;
   }>;
-  /**
-   * @deprecated：send 主路径已收敛 v4 sendText 命令。仅剩两个消费点——
-   * adapter 带附件输入回退（待附件命令面落地后移除）与 zcodeSessionService
-   * pass-through；新代码禁止回用。
-   */
+  /** @deprecated 仅保留旧会话输入兼容入口。新输入使用 V4 命令，附件先分块上传并提交引用。 */
   sendPrompt(params: ZCodeAgentSendPromptParams): Promise<ZCodeSessionSendResult>;
   compactSession(params: ZCodeAgentCompactParams): Promise<ZCodeSessionCompactResult>;
   goalSession(params: ZCodeAgentGoalParams): Promise<ZCodeSessionGoalResult>;
@@ -954,8 +941,7 @@ export interface IZCodeAgentService {
     directory: string;
   }): Promise<{ released: string[]; busy: string[] }>;
   /**
-   * 按 commandId 查询 CLI 对一条命令的裁决（commands/query）；Host 内部用于确认失败的会话命令
-   * 是否实际执行（docs/git/worktree.md §3.5）。CLI 没有记录时返回 "unknown"。
+   * 按 commandId 查询命令裁决。CLI 没有记录时返回 unknown，不能据此判定未执行。
    */
   queryCommandResult?(
     params: ZCodeAgentWorkspaceTarget & { key: CommandKey },
@@ -969,14 +955,9 @@ export interface IZCodeAgentService {
   onDynamicSessionRuntimePreferencesRequest(): Event<ZCodeAgentSessionRuntimePreferencesRequest>;
   /** 插件启动超时的工作区提示；订阅时补投当前进程的降级事实。 */
   onDynamicPluginStartupDegraded(params: ZCodeAgentWorkspaceTarget): Event<void>;
-  /**
-   * @deprecated 旧协议订阅面（session/subscribe + session/event + state.updated）。
-   * task-index syncer 已迁 v4 sessions-index/workspace-config 帧；
-   * 仅剩 zcodeTaskServiceAdapter.onDynamicTaskEvent（replayable 读路径）消费。
-   * 写路径已收敛 v4 命令面；本订阅是读路径投影源。
-   */
+  /** @deprecated 仅供旧 session/subscribe 读路径消费事件；新订阅使用对应的 V4 topic。 */
   onDynamicSessionEvent(params: ZCodeAgentSessionSubscribeParams): Event<ZCodeAgentServiceEvent>;
-  // ── v4 conversation 通道（竖切）──
+  // V4 握手与会话订阅
   /** RPC attachment 建立后先读取 host 可信 hello。 */
   helloConversationV4(): Promise<HelloMessage>;
   /** hello 校验后回送 clientHello；metadata 不能覆盖 connection mode/profile。 */
@@ -1038,7 +1019,9 @@ export interface IZCodeAgentService {
   conversationFileRewindPreviewV4(
     params: ZCodeAgentConversationFileRewindPreviewParams,
   ): Promise<V4ConversationFileRewindPreviewResult>;
+  /** 返回 CLI 命令裁决；接纳输入不等于回合完成，执行进度另看会话投影。 */
   sendConversationCommandV4(params: ZCodeAgentConversationCommandParams): Promise<CommandAck>;
+  /** 用原命令身份在匹配的连接和工作区路由上对账，不重新提交输入。 */
   queryConversationCommandsV4(params: ZCodeAgentCommandsQueryParams): Promise<CommandsQueryResult>;
   attachmentBeginV4(params: ZCodeAgentAttachmentBeginParams): Promise<V4AttachmentBeginResult>;
   attachmentChunkV4(params: ZCodeAgentAttachmentChunkParams): Promise<V4AttachmentChunkResult>;
@@ -1050,11 +1033,11 @@ export interface IZCodeAgentService {
   ): Promise<V4AttachmentPreviewSourceResult>;
   /** 已发送 image/video 只读分块查询；connection scope 注入可信 workspace 连接。 */
   attachmentReadV4(params: ZCodeAgentAttachmentReadParams): Promise<V4AttachmentReadResult>;
-  /** Share 读取 userInput 附件，允许 text/plain 等非媒体类型。 */
+  /** 经可信连接按会话行、附件索引和引用分块读取用户输入附件，包括非媒体内容。 */
   conversationAttachmentReadV4(
     params: ZCodeAgentConversationAttachmentReadParams,
   ): Promise<V4ConversationAttachmentReadResult>;
-  /** Share 选择阶段只读 userInput 附件元数据，不读取完整内容。 */
+  /** 以相同的行、索引和引用查询附件元数据，不读取完整内容。 */
   conversationAttachmentStatV4(
     params: ZCodeAgentConversationAttachmentStatParams,
   ): Promise<V4ConversationAttachmentStatResult>;
@@ -1074,7 +1057,7 @@ export interface IZCodeAgentService {
   onDynamicSessionLifecycle(
     params: ZCodeAgentWorkspaceTarget,
   ): Event<import("@zcode/shared").SessionLifecycleSnapshot>;
-  /** workspace 级下行帧流（v4/conversation/frame），renderer 侧按 topic 自行路由。 */
+  /** 工作区会话帧流。连接作用域校验订阅归属，客户端再按 topic 和订阅 ID 分流。 */
   onDynamicConversationFrame(
     params: ZCodeAgentWorkspaceTarget,
   ): Event<ConversationTopicWireCandidate>;
@@ -1119,7 +1102,7 @@ export interface IZCodeAgentService {
   reconcileSessionsIndexV4?(
     params: ZCodeAgentWorkspaceTarget & { sessionIds: string[] },
   ): Promise<SessionsIndexReconcileResult>;
-  // ── M5 sessions-index 通道（列表活性）──
+  /** 订阅工作区会话摘要；索引水位独立于各会话的事件序号。 */
   subscribeSessionsIndexV4(
     params: ZCodeAgentSessionsIndexSubscribeParams,
   ): Promise<V4SessionsIndexSubscribeResult>;
@@ -1131,7 +1114,7 @@ export interface IZCodeAgentService {
   onDynamicSessionsIndexFrame(
     params: ZCodeAgentWorkspaceTarget,
   ): Event<SessionsIndexTopicWireCandidate>;
-  // ── workspace-config 通道（配置目录活性；task-index syncer 消费）──
+  /** 订阅工作区配置和命令目录，不依赖单个会话订阅。 */
   subscribeWorkspaceConfigV4(
     params: ZCodeAgentWorkspaceConfigSubscribeParams,
   ): Promise<V4WorkspaceConfigSubscribeResult>;
@@ -1144,14 +1127,12 @@ export interface IZCodeAgentService {
     params: ZCodeAgentWorkspaceTarget,
   ): Event<WorkspaceConfigTopicWireCandidate>;
   /**
-   * （CLI 重连重订）：agent 进程换代通知（超时回收/崩溃后重新拉起）。
-   * v4 订阅活在 CLI 进程内存，进程换代即失效；订阅方（task-index syncer 等）
-   * 收到后必须对该 workspaceKey 重发 subscribe，否则帧流静默中断。
+   * 兼容换代通知。进程内订阅不能跨代复用；支持生命周期事件的观察者优先使用下方入口。
    */
   onAgentRuntimeRestarted(listener: (event: { workspaceKey: string }) => void): IDisposable;
   /**
    * Agent client 在 service 内完成登记后发布 available，当前 client 关闭后发布 unavailable。
-   * 这是被动 observer attach/detach 的唯一生命周期信号，不表达用户使用租约。
+   * 被动观察者据此挂接或撤销该代订阅；事件不代表用户使用租约。
    */
   onAgentRuntimeLifecycle?: (
     listener: (event: ZCodeAgentRuntimeLifecycleEvent) => void,

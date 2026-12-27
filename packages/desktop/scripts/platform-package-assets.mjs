@@ -2,7 +2,7 @@
 //
 // 目标：在不复制第二套打包流程的前提下，为 electron-builder 配置与 bundle.mjs
 // 提供唯一一份平台元数据、缺失资产 fail-fast 检查，以及 afterPack 的平台产物断言。
-// Windows 流程保持原样（本模块的 preflight 与 post-pack 分支只服务非 Windows 目标）。
+// 目标平台 preflight 只服务非 Windows；交付目录中的原生工具则由全部平台共用一套校验。
 import {
   chmodSync,
   copyFileSync,
@@ -12,14 +12,17 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { readFile, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { verifyRuntimeHostPe } from "../../../scripts/build-windows-runtime-host.mjs";
+import { verifyNativeSearchBinaryTarget } from "../../../scripts/native-search-tools-verify.mjs";
 import { resolve } from "node:path";
 import { keyringPlatformPackage } from "../../../scripts/stage-credential-keyring.mjs";
 import {
   resolveNativeSearchBuildPlan,
   resolveNativeSearchReleasePlan,
 } from "../../../scripts/native-search-tools-config.mjs";
-import { isSharpRequiredByComputerUse, verifyStagedSharp } from "./sharp-package-assets.mjs";
+import { isSharpRequiredByComputerUse, SHARP_RUNTIME_ROOTS, verifyStagedSharp } from "./sharp-package-assets.mjs";
 import { resolveTargetNodePtyPackageRoot } from "./node-pty-package-assets.mjs";
 import {
   resolveDesktopRuntimeEntryPaths,
@@ -30,6 +33,24 @@ import {
   parsePackageFormatsForOs,
 } from "./platform-package-formats.mjs";
 import { formatPlatformSigningStatus, resolvePlatformSigningPlan } from "./platform-signing.mjs";
+
+// extraResources 缺源时 builder 可能只告警；签名关闭时也必须证明 Host 和搜索工具随包交付。
+// 仅静态读取目标文件头，不在构建机执行目标程序，也不以签名前的摘要判断已签名文件。
+export async function verifyDesktopNativeTools(toolsDir, { os, arch }) {
+  if (os === "win32") {
+    const host = resolve(toolsDir, "runtime-host/zcode-runtime-host.exe");
+    verifyRuntimeHostPe(await readFile(host), arch);
+  }
+  const plan = resolveNativeSearchBuildPlan({ platform: os, arch, outputDir: toolsDir });
+  for (const id of plan.runtimeToolIds) {
+    const file = plan.binaries[id];
+    const info = await stat(file);
+    if (!info.isFile() || (os !== "win32" && (info.mode & 0o111) === 0)) {
+      throw new Error(`内置搜索工具不是可执行文件: ${file}`);
+    }
+    verifyNativeSearchBinaryTarget(file, { platform: os, arch });
+  }
+}
 
 export const LINUX_DESKTOP_CATEGORY = "Development";
 export const LINUX_DESKTOP_SYNOPSIS = "ZCode Desktop Agent";
@@ -271,10 +292,7 @@ export function collectPlatformPreflightProblems({
     );
   }
 
-  const requiredProductionFiles = [
-    ...resolveDesktopRuntimeEntryPaths(desktopPackageRoot),
-    resolve(desktopPackageRoot, "out", "renderer", "index.html"),
-  ];
+  const requiredProductionFiles = resolveDesktopRuntimeEntryPaths(desktopPackageRoot);
   for (const filePath of requiredProductionFiles) {
     if (!existsSync(filePath)) {
       problems.push(`缺少生产构建产物: ${filePath}（先运行 pnpm build）`);
@@ -353,12 +371,7 @@ export function collectPlatformPreflightProblems({
   }
 
   if (isSharpRequiredByComputerUse({ desktopPackageRoot })) {
-    for (const pluginRelativePath of [
-      "packages/browser-use-plugin",
-      "packages/zcode-cua-plugin",
-    ]) {
-      const pluginDir = resolve(bundledAgentsRoot, pluginRelativePath);
-      if (!existsSync(pluginDir)) continue;
+    for (const pluginRelativePath of SHARP_RUNTIME_ROOTS) {
       for (const problem of verifyStagedSharp({
         resourcesDir: resolve(desktopPackageRoot, "bundled-agents", targetPlatform.key),
         targetPlatform,

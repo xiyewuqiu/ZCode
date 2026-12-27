@@ -29,10 +29,8 @@ import {
   buildMcpUiSubscriberKey,
 } from "./contract.js";
 
-/**
- * 进行中的 UI 工具调用，键 = sessionId + callId。唯一 owner；调用结束即删。
- * 模块级而不是 handlers 实例级：protocol.ts 每次请求都新建 handlers，取消请求必须能找到别的请求登记的调用。
- */
+// 每次请求都会创建处理器，调用和取消须共享按会话、实例 token、callId 隔离的登记表。
+// 在途项在调用结束后移除；终态标记保留到实例或会话清理，避免提前取消后又执行。
 const activeUiToolCalls = new Map<string, AbortController>();
 const finishedUiToolCalls = new Set<string>();
 const uiToolCallKey = (sessionId: string, callId: string) => `${sessionId}\u0000${callId}`;
@@ -55,7 +53,7 @@ export interface CreateMcpUiHandlersOptions {
   logger?: Logger;
 }
 
-/** 归属校验 fail closed：serverName 不在本 session 的 MCP server 表里一律 -32602；pluginId 不参与判定。 */
+/** 仅校验会话的服务器配置。生产访问端口另行核对实例、插件和来源代际。 */
 export async function assertMcpUiServerScope(
   access: McpUiSessionAccess,
   scope: McpUiPluginScope,
@@ -82,7 +80,7 @@ export function createMcpUiHandlers(options: CreateMcpUiHandlersOptions = {}): M
       callOptions,
     ): Promise<McpUiCallToolResult> {
       const startedAt = Date.now();
-      // H08-a：带 callId 的调用登记 AbortController，宿主卸载卡片时经 mcp/uiCancelCall abort 到 MCP client。
+      // 在第一次异步校验之前登记，确保校验期间的取消能命中本次调用。
       const cancel = new AbortController();
       const key = uiToolCallKey(params.sessionId, `${params.instance.token}:${params.callId}`);
       if (activeUiToolCalls.has(key) || finishedUiToolCalls.has(key))
@@ -93,7 +91,7 @@ export function createMcpUiHandlers(options: CreateMcpUiHandlersOptions = {}): M
         : cancel.signal;
       try {
         await assertMcpUiServerScope(access, params);
-        // H03：归属之外还要看调用方资格——model-only 工具不给页面调，权限仍由现有宿主策略判断。
+        // 服务器归属和工具可见性是两道检查；可见也不代表已获执行批准。
         const visibility = await access.getToolVisibility(params.serverName, params.toolName);
         if (!visibility) {
           throw new McpUiToolAccessError("tool_not_found", params.serverName, params.toolName);
@@ -281,8 +279,8 @@ async function translateUnsupported<T>(
 }
 
 /**
- * 页面读资源的边界：总大小（text 按 UTF-8、blob 按 base64 解码后）≤ 8 MiB，mimeType 必须在白名单；
- * blob 没有 mimeType 视为不可判定，一律拒绝；去掉 `_meta`。超限不截断——半个 GLB / 图片没有意义。
+ * 文本按 UTF-8、blob 按解码后字节累计，合计最多 8 MiB。文本可以省略 MIME，blob 不行。
+ * 声明的 MIME 必须在白名单内；去掉 `_meta`，拒绝超限结果而不截断。
  */
 function boundUiResourceContents(
   uri: string,

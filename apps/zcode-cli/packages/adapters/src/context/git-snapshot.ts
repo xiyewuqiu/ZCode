@@ -72,30 +72,38 @@ export async function resolveGitSnapshot(
     return { isGitRepository: false, gitStatus: GIT_STATUS_NOT_REPO };
   }
 
-  // 修复原因：命令串行时，git 卡住的仓库要等 7–9 次 3 秒超时。命令互不依赖，并行执行，
-  // 结果按固定字段组装，字节与串行时相同。
-  const [gitBranch, gitMainBranch, gitUser, statusOutput, recentCommitOutput] = await Promise.all([
+  // 修复原因（2026-12-27）：自动 git 的失败不能伪装成 clean、HEAD 或 main；仓库身份仍由 .git
+  // 文件系统事实决定，但状态命令失败时只返回可确认的字段，让上层显示 unknown 而不是假快照。
+  const [gitBranch, gitMainBranch, gitUser, statusResult, recentCommitResult] = await Promise.all([
     resolveGitBranch(workingDirectory, signal),
     resolveMainBranch(workingDirectory, signal),
     resolveGitUser(workingDirectory, signal),
     readHardenedGitStatusOutput(workingDirectory, signal),
-    readGitOutput(
+    execGitNoThrow(
       ["--no-optional-locks", "log", "--oneline", "-n", String(MAX_RECENT_COMMITS)],
       workingDirectory,
       signal,
     ),
   ]);
-  const gitStatusLines = splitGitStatusForContext(statusOutput.trim());
-  const recentCommits = splitNonEmptyLines(recentCommitOutput).slice(0, MAX_RECENT_COMMITS);
+  const gitStatusLines = statusResult.code === 0
+    ? splitGitStatusForContext(statusResult.stdout.trim())
+    : undefined;
+  const recentCommits = recentCommitResult.code === 0
+    ? splitNonEmptyLines(recentCommitResult.stdout).slice(0, MAX_RECENT_COMMITS)
+    : undefined;
 
   return {
     isGitRepository: true,
-    gitBranch,
-    gitMainBranch,
-    gitUser,
-    gitStatus: gitStatusLines.length > 0 ? GIT_STATUS_DIRTY : GIT_STATUS_CLEAN,
-    gitStatusLines,
-    recentCommits,
+    ...(gitBranch ? { gitBranch } : {}),
+    ...(gitMainBranch ? { gitMainBranch } : {}),
+    ...(gitUser ? { gitUser } : {}),
+    ...(gitStatusLines
+      ? {
+          gitStatus: gitStatusLines.length > 0 ? GIT_STATUS_DIRTY : GIT_STATUS_CLEAN,
+          gitStatusLines,
+        }
+      : {}),
+    ...(recentCommits ? { recentCommits } : {}),
   };
 }
 
@@ -112,40 +120,47 @@ async function resolveGitBranch(
   workingDirectory: string,
   signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
-  // 修复原因：无提交时 rev-parse --abbrev-ref HEAD 以 128 退出，分支名丢失为 HEAD。
-  // symbolic-ref 只读符号引用，不要求有提交；detached 时没有符号引用，仍退回 HEAD。
-  const branch = await readTrimmedGitOutput(
+  // 修复原因（2026-12-27）：无提交时 rev-parse --abbrev-ref HEAD 以 128 退出，分支名丢失为 HEAD；
+  // symbolic-ref 只读符号引用。只有明确返回 1 的 detached HEAD 才能发布 HEAD，git 启动或命令失败时必须省略。
+  const result = await execGitNoThrow(
     ["symbolic-ref", "--short", "-q", "HEAD"],
     workingDirectory,
     signal,
   );
-  return branch || "HEAD";
+  if (result.code === 0) {
+    const branch = result.stdout.trim();
+    return branch || undefined;
+  }
+  return result.code === 1 ? "HEAD" : undefined;
 }
 
 async function resolveMainBranch(
   workingDirectory: string,
   signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
-  const remoteHead = await readTrimmedGitOutput(
+  // 修复原因（2026-12-27）：Git 不可用、超时或配置损坏时，原逻辑仍把失败伪装成 main；
+  // 只有远端主分支查询明确成功（含明确不存在的退出码）后，才允许使用 main 的兼容默认值。
+  const remoteHeadResult = await execGitNoThrow(
     ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
     workingDirectory,
     signal,
   );
+  if (remoteHeadResult.code !== 0 && remoteHeadResult.code !== 1) return undefined;
+
+  const remoteHead = remoteHeadResult.code === 0 ? remoteHeadResult.stdout.trim() : undefined;
   const originHeadBranch = remoteHead?.replace(/^origin\//, "");
   const candidates = originHeadBranch
     ? [originHeadBranch, ...DEFAULT_MAIN_BRANCH_CANDIDATES]
     : [...DEFAULT_MAIN_BRANCH_CANDIDATES];
 
   for (const candidate of candidates) {
-    if (
-      await gitCommandSucceeds(
-        ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`],
-        workingDirectory,
-        signal,
-      )
-    ) {
-      return candidate;
-    }
+    const result = await execGitNoThrow(
+      ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`],
+      workingDirectory,
+      signal,
+    );
+    if (result.code === 0) return candidate;
+    if (result.code !== 1) return undefined;
   }
 
   return "main";
@@ -156,15 +171,6 @@ async function resolveGitUser(
   signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
   return readTrimmedGitOutput(["config", "user.name"], workingDirectory, signal);
-}
-
-async function gitCommandSucceeds(
-  args: string[],
-  workingDirectory: string,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
-  const result = await execGitNoThrow(args, workingDirectory, signal);
-  return result.code === 0;
 }
 
 async function readTrimmedGitOutput(
@@ -277,33 +283,33 @@ async function readGitVersionOutput(
 async function readHardenedGitStatusOutput(
   workingDirectory: string,
   signal: AbortSignal | undefined,
-): Promise<string> {
+): Promise<GitCommandResult> {
   // 自动 status 前先纯读取配置列出全部作用域的 filter driver；探测失败或解析异常时 fail-closed，不启动 status。
   const probe = await execGitNoThrow(
     [...GIT_FILTER_CONFIG_DISCOVERY_ARGS],
     workingDirectory,
     signal,
   );
-  if (probe.code !== 0 && probe.code !== 1) return "";
+  if (probe.code !== 0 && probe.code !== 1) return probe;
   const drivers = probe.code === 0 ? parseSnapshotGitFilterDrivers(probe.stdout) : [];
-  if (drivers === null) return "";
+  if (drivers === null) return { ...probe, code: undefined, stdout: "", stderr: "" };
 
   if (drivers.length === 0) {
-    return (await execGitNoThrow([...GIT_STATUS_SNAPSHOT_ARGS], workingDirectory, signal)).stdout;
+    return execGitNoThrow([...GIT_STATUS_SNAPSHOT_ARGS], workingDirectory, signal);
   }
 
   // 含 `=` 的 driver 名不能用 `-c` 表达，必须依赖 Git >= 2.31 的 GIT_CONFIG_COUNT；不满足时 fail-closed。
   if (drivers.some((driver) => driver.includes("="))) {
     const executable = await resolveGitExecutable();
-    if (executable === undefined) return "";
+    if (executable === undefined) return { code: undefined, stderr: "", stdout: "" };
     const versionOutput = await readGitVersionOutput(executable, workingDirectory, signal);
-    if (!supportsSnapshotGitConfigCount(versionOutput)) return "";
+    if (!supportsSnapshotGitConfigCount(versionOutput)) {
+      return { code: undefined, stderr: "", stdout: "" };
+    }
   }
 
   const filterPairs = buildDisabledFilterConfigPairs(drivers);
-  return (
-    await execGitNoThrow([...GIT_STATUS_SNAPSHOT_ARGS], workingDirectory, signal, filterPairs)
-  ).stdout;
+  return execGitNoThrow([...GIT_STATUS_SNAPSHOT_ARGS], workingDirectory, signal, filterPairs);
 }
 
 async function execGitNoThrow(

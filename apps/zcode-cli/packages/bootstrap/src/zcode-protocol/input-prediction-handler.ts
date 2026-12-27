@@ -1,11 +1,5 @@
 // v4/conversation/inputPrediction 的 CLI 侧处理器（手机远控 ghost hint）。
 // 规格：docs/web-remote-control/mobile-input-prediction.md。
-//
-// 职责：
-// - 同一会话只保留一个进行中的预测：新请求到达即中止旧请求，旧请求回 cancelled；
-// - 按 (sessionId, revision, draft) 小 LRU 缓存终态结果，重连/重发不重复打模型；
-// - 会话不在内存 / 轮数不够 → suppress_no_context；无模型、超时、模型失败 → unavailable。
-// 只读、不做 CAS：预测是建议，不是状态。
 import type { Logger, MessageWithParts, SessionId, SessionStorePort } from "@zcode/contracts";
 import {
   decideInputPrediction,
@@ -41,6 +35,10 @@ export interface ConversationInputPredictionHandlerDeps {
 
 type CachedResult = Omit<V4ConversationInputPredictionResult, "requestId">;
 
+/**
+ * 只读预测。按会话、修订号和规范化草稿查缓存；命中直接回显本次请求 ID，不中止其他在途预测。
+ * 未命中才替换同会话的旧请求；取消或 unavailable 的结果不入缓存。
+ */
 export class ConversationInputPredictionHandler {
   private readonly inFlight = new Map<string, AbortController>();
   private readonly cache = new Map<string, CachedResult>();
@@ -57,13 +55,12 @@ export class ConversationInputPredictionHandler {
 
     const cached = this.cache.get(cacheKey);
     if (cached) {
-      // LRU 触碰。
+      // 将命中项移到末尾，淘汰时优先移除最久未访问的条目。
       this.cache.delete(cacheKey);
       this.cache.set(cacheKey, cached);
       return withRequestId(cached);
     }
 
-    // 新请求替代同会话的旧请求：手机只关心最新草稿。
     this.inFlight.get(sessionId)?.abort();
     const controller = new AbortController();
     this.inFlight.set(sessionId, controller);
@@ -77,7 +74,7 @@ export class ConversationInputPredictionHandler {
     }
   }
 
-  /** 连接断开 / 进程关闭：中止全部进行中的预测。 */
+  /** 取消全部在途预测并清空此处理器的缓存。 */
   dispose(reason?: unknown): void {
     for (const controller of this.inFlight.values()) controller.abort(reason);
     this.inFlight.clear();
@@ -134,7 +131,7 @@ export class ConversationInputPredictionHandler {
   }
 
   private warn(reason: string, sessionId: string, error: unknown): void {
-    // 只记错误类型与消息，绝不记草稿和会话内容。
+    // 日志只传会话标识和异常消息，不额外附带草稿或会话正文。
     this.deps.logger?.warn("v4 input prediction degraded", {
       event: `zcode_protocol.v4.input_prediction_${reason}`,
       module: "bootstrap.zcode_protocol",
@@ -182,7 +179,7 @@ function visibleText(message: MessageWithParts): string {
     .join("");
 }
 
-/** 生产 loader：会话必须驻留在本进程（手机正在看的会话一定驻留）。 */
+/** 仅从驻留记录和会话存储提取素材，缺少任一项时不为预测恢复会话。 */
 export function createInputPredictionSessionLoader(input: {
   sessions: ReadonlyMap<string, ZCodeProtocolSessionRecord>;
   sessionStore?: SessionStorePort;

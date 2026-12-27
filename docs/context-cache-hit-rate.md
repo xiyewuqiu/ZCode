@@ -45,12 +45,25 @@ Acceptance: an observation round-trips in snapshots and deltas; invalid observat
 
 UI acceptance (desktop continuous and mobile replayable; light/dark, zh-CN/en-US): open the context meter after a main request. Show estimated cacheable prefix tokens separately from reported read/write counts, including explicit zero. Mark a missing side as not reported. Explain a newly observed/changed prefix as a possible rebuild, not measured eviction; distinguish an unchanged-prefix miss. The aggregate display threshold does not hide these diagnostics. Sidecars must not replace them; after a report with no cache fields, a successful compact or a switch to a session with no observation, hide the previous request's details. No extra polling, TTL alerts or send gating are driven by the estimate.
 
+### CLI request boundary (2026-12-27)
+
+```text
+execution identity + final media projection + exposed tools → request-local fingerprint
+SDK finish / generate → validated provider counts → Runtime tracker → ModelComplete + legacy hit flag
+```
+
+- Fingerprint the `Model` request after attachment paths, capability replacement and media budgeting, before either transport starts. Both transports must match a fingerprint recomputed from the captured request. Do not hash the earlier history projection, a later picker selection or an SDK-specific re-encoding.
+- The latest main observation supplies the legacy turn hit flag: only a positive reported read sets it. Clearing the flag on a write-only or missing report is not a measured miss. Compact diagnostics may correlate the last main fingerprint, never attach its counters to an older assistant's usage anchor. Sidecars cannot advance the tracker.
+- At the SDK boundary, accept nonnegative safe integers independently, including explicit zero. A streamed finish without `totalUsage` may use that finish's `usage`; do not fill gaps in an existing total from a different sample. Reject malformed persisted system snapshots as a unit (blank identity, empty prefix, non-text blocks, tool fields or invalid cache control); replay valid text and markers unchanged, never a frozen tool list.
+
 ### Request evidence and reset boundaries
 
 ```text
-main_turn result → Runtime validates each reported count → ModelComplete
-  → V4 matches the diagnostics to that request's usage → snapshot / state.updated
-  → desktop continuous / mobile replayable → context popover (read-only)
+main ModelRequest(providerId, modelId) ──────────────────────────────────┐
+SDK inputTokenDetails → Runtime validates counts → ModelComplete ─────────┤
+                                                                        ↓
+V4 matches identity and reported counts → usage.contextWindow.cacheObservation
+  → snapshot / state.updated → V4ComposerToolbar → ChatContextUsage (read-only)
 ```
 
 - An invalid positive fraction is not a read hit, including in the turn's legacy cache summary. A valid opposite counter remains independently visible. When replaying a completion, drop an invalid observation or one whose counters differ from the valid reports in that completion. Independently drop a stale aggregate whose sample does not match a complete measured input/read/write triple. Neither error should reject the rest of the usage update or preserve the previous request's diagnostics.

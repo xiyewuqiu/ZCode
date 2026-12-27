@@ -1,6 +1,13 @@
 # zcode-agent 进程与连接生命周期契约
 
 本契约约束 `packages/services/src/zcode-agent` 内的进程管理、连接作用域、Agent 服务与任务适配器。
+
+## 公开入口与依赖方向
+
+- `index.ts` 是浏览器安全的 agent 契约入口，只导出 `IZCodeAgentService`、协议参数/事件类型和稳定错误；`@zcode/services/zcode-agent` 公开同一入口，不导出进程管理、stdio transport、连接 scope 的运行时实现。
+- Host 侧的 `ZCodeAgentProcessManager`、`ZCodeProtocolClient`、`ZCodeAgentConnectionScope`、topic relay 与 Source 写入适配器由 `@zcode/services/node` 直接装配；它们不能反向依赖 `index.ts`，避免 barrel 循环和 Node 依赖进入 Renderer。
+- `zcodeAgentService.ts` 仍是服务实现 owner，但服务 descriptor 与调用方类型只经 `zcodeAgent.ts`/`index.ts` 暴露；连接 scope 只负责 attachment 路由，不复制 CLI session 事实。
+
 CLI/runtime 仍是 session、执行队列、订阅帧和业务状态的 owner；本模块不复制这些状态，不修改共享协议。
 
 ## 唯一 owner 与 key
@@ -79,8 +86,10 @@ protocol close 或 root exit
 
 ## H44 Agent 子 Runtime 反向绑定
 
-`zcodeAgentService` 是 CLI 反向 `session/bindChild` 的唯一准入边界。`forkAssistant` 与
-`createSelectionSideSession` 只有在同一物理 `ZCodeProtocolClient` 已声明
+`sessionWriteAdmission.ts` 是无状态的服务写门面：统一命令身份、派生判定、ACK 核对与写入口保护；沿用 Source 的连接表、创建 ALS 和 `SessionChildBindingRegistry`，不新增执行队列或租约。Task/Bot 只能经注入的 Agent 投递，未知结果按原键只读对账；Host 配置 CAS 仅对匹配命令的 stale 有界重试。CLI `CommandInbox` 独占执行准入。
+
+`zcodeAgentService` 是 CLI 反向 `session/bindChild` 的唯一准入边界。`forkAssistant`、
+`createSelectionSideSession` 及自有 `replacementKind` 精确改发侧聊的 `editUserQuery` 只有在同一物理 `ZCodeProtocolClient` 已声明
 `runtime/capabilities.sessionChildBinding === true`，且进程内 `childBindingAdmission`
 存在时，才在原命令信封注入一次性 `residentChildBindingId`。该关联号只活在一次
 `client.request` 的在途窗口内，不是命令幂等键、租约或 RPC 调用方可声明的权限。
@@ -96,7 +105,8 @@ ALS childBindingAdmission
   -> service 校验同 client / 原父路由 / 原 commandId / kind / 在途且单 child
   -> 等待并执行 ALS 回调(childSessionId)
   -> CLI 返回 { bound: true }
-  -> service 校验 ACK child 与已绑定 child 相同
+  -> CLI 返回原命令 ACK（若编辑被阻止，跳过上述反向绑定）
+  -> service 校验物化结果与已绑定 child 相同；blocked 只能命中原父且未绑定
   -> finally 摘除 nonce
 ```
 
@@ -104,6 +114,7 @@ ALS childBindingAdmission
 成功后才登记 child；worktree fork 还须命中已预留的 child ID。相同反向请求只共用一次绑定，
 没有完成绑定的 accepted 不能当作成功。历史 duplicate 没有本轮反向请求时只读原回执，
 不再登记 Worker 路由或重做父归属交接。保留 PONR，不能靠重发恢复未知结果。
+编辑改发侧聊沿原 edit 命令使用 `selection_side_chat` 绑定，真实成功结果为 `createSelectionSideSession`；原父 `editUserQuery / blocked` 只在没有绑定时成立。普通编辑不接受 child。外来字段、旧回执、同名新路由均不能代替反向登记。
 有可信绑定要求而 CLI 未声明能力时，投递前拒绝；没有绑定要求的内部调用不发送关联号。
 
 ## 原始 Agent、请求授权与派生撤销
@@ -116,6 +127,7 @@ Source 注册的原始 Agent → 每次 call 门面 → 连接级写租约 → �
 
 - Desktop 端口和内部业务由原 resident 授权，探测与交接只接受原始对象，不给代理加私有能力。空闲释放前后须是同一条 session 路由；失败时保留原路由供 Host 收口，不凭同名重建的路由确认成功。
 - 同一 Source authority、同一连接的跨请求写权复用，但请求授权不复用。关闭、删除按原租约关系同步封住派生子树，绑定不会覆盖同名独立租约。Task 不经重启或预热释放旁路；对账只读，不接受其他命令的回执。详见[写归属及验收](../../../../docs/specs/source-session-write-ownership.md)。
+- 后台首写验收：阻塞 worktree 检出，先返回创建编号，再放行检出。仅原连接、原命令和 `HOST_WORKTREE_COMMAND` 能在返回后首次进入写门；普通异步分支、换目标、重复提交和重连前的旧分支均拒绝。无 RPC 上下文的后台工作走原入口，Desktop 仍由原 resident 装饰器准入。
 - 验收：首次消费后从原 ALS 分支重入、未消费就退出后再调用、迟到或重复预留投递均失败；Worker 内部正常无上下文调用不受影响。反向请求排入微任务后撤销 nonce、Host 确认中换父或子路由、同 ID 重建后旧释放成功，均不得登记或确认新代。原始 Agent 可按正常流程交接，任一包装器不能代其取证。
 
 ## §13 / §4.1.0 创建、生命周期和任务终态准入

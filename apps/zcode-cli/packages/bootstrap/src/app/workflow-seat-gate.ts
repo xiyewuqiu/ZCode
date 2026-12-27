@@ -62,6 +62,7 @@ export interface WorkflowRunSeatGate {
 /** FIFO 里的一位：它的键、解开它的两个口，以及撤掉 abort 监听的那一手。 */
 interface ParkedSeat {
   key: string;
+  ref: string;
   grant: () => void;
   refuse: (reason: unknown) => void;
 }
@@ -69,7 +70,7 @@ interface ParkedSeat {
 export function createWorkflowRunSeatGate(input: { limit: number }): WorkflowRunSeatGate {
   let limit = Math.max(1, Math.floor(input.limit));
   /** 有在飞 ask 且**没有**停驻的子代理。停驻的那一刻从这里移出去，放行时再加回来。 */
-  const working = new Set<string>();
+  const working = new Map<string, string>();
   /** 等座位的子代理，先来先走。 */
   const parked: ParkedSeat[] = [];
   /** `refToString(instance)` → 子代理键：ask 的终点只带实例，回不到子代理身上就无从腾座位。 */
@@ -81,41 +82,29 @@ export function createWorkflowRunSeatGate(input: { limit: number }): WorkflowRun
   const unpark = (): void => {
     while (working.size < limit && parked.length > 0) {
       const seat = parked.shift()!;
-      working.add(seat.key);
+      working.set(seat.key, seat.ref);
       seat.grant();
     }
   };
 
-  /** 这次请求要不要过座位：只有「有在飞 ask 且手上没有工具在跑」的子代理才是一个 turn step。 */
+  // 修复原因（2026-12-27）：停驻者已不在 working，重复请求不能绕过上界或重复占 FIFO。
   const needsSeat = (key: string, subagent: SeatGateSubagent): boolean =>
-    working.has(key) && subagent.toolsInFlight() === 0;
+    subagent.toolsInFlight() === 0 && (working.has(key) ? working.size > limit : parkedIndexOf(key) >= 0);
 
-  const acquireSeat = async (key: string, signal: AbortSignal | undefined): Promise<void> => {
-    // 上界之内：原地通过，不动任何状态。没有 retune 压低过的 run 永远走这一支——快路径一字未变。
-    if (working.size <= limit) return;
-    if (signal?.aborted === true) throw signal.reason;
+  const acquireSeat = (key: string, ref: string, signal: AbortSignal | undefined): Promise<void> => {
     working.delete(key);
-    return await new Promise<void>((resolve, reject) => {
+    return new Promise<void>((resolve, reject) => {
       const onAbort = (): void => {
-        const index = parkedIndexOf(key);
+        const index = parked.indexOf(seat);
         if (index >= 0) {
           parked.splice(index, 1);
-          // **出队即回到 working**：这个闸门里「不在 parked」只有一种含义，就是在工作。abort 的
-          // 是**这次请求**，不一定是这个 ask——driver 侧的瞬态重驱、流恢复、任何 per-request 信号
-          // 都会在 ask 还活着的时候走到这里。把它留在两个集合之外，它此后每一次 turn 请求都因为
-          // `needsSeat` 为假而无闸通过，而且再也不会被数进 working：上界会悄悄地往上漂。
-          //
-          // 加回去可能让 working 一时超过上界，那是合法的瞬态（与调低上界那一刻同形）：下一个
-          // 提出 turn 请求的人照常停驻，计数随即收敛。abort 之后真的结算时，askSettled 会
-          // `working.delete` 成功并调 unpark，而 unpark 的 `working.size < limit` 守卫挡住了
-          // 「腾出一个它从未占过的座位」——停驻发生时 working ≥ limit，加回来就是 ≥ limit+1，
-          // 删掉之后仍 ≥ limit，于是一个都不放。
-          working.add(key);
+          // 请求取消不代表 ask 结束；仍计入 working，下个 turn step 再按当前上界停驻。
+          working.set(key, ref);
         }
         reject(signal?.reason);
       };
       const seat: ParkedSeat = {
-        key,
+        key, ref,
         grant: () => {
           signal?.removeEventListener("abort", onAbort);
           resolve();
@@ -137,11 +126,18 @@ export function createWorkflowRunSeatGate(input: { limit: number }): WorkflowRun
     },
 
     askStarted: (key, instance) => {
-      instances.set(refToString(instance), key);
-      // 停驻中的子代理不可能收到新 ask（它的 turn 正卡在 acquire 里，引擎那边 actor.current 还占着），
-      // 但两个集合同时收下同一个键会把它数成两个人——宁可在这里挡一次。
-      if (parkedIndexOf(key) >= 0) return;
-      working.add(key);
+      const ref = refToString(instance);
+      if (instances.has(ref)) return;
+      const previous = working.get(key);
+      if (previous !== undefined) instances.delete(previous);
+      const index = parkedIndexOf(key);
+      if (index >= 0) {
+        const seat = parked.splice(index, 1)[0]!;
+        instances.delete(seat.ref);
+        seat.refuse(new Error("workflow ask replaced while waiting for a concurrency seat"));
+      }
+      instances.set(ref, key);
+      working.set(key, ref);
     },
 
     askSettled: (instance) => {
@@ -169,13 +165,19 @@ export function createWorkflowRunSeatGate(input: { limit: number }): WorkflowRun
         // 快路径：这次请求要过座位、而座位已经满了 ⇒ 未命中。runner 因此发 `model_request_queued`，
         // driver 报 `askWaiting(slot)`——与共享 cap 造成的等待逐字相同的那一条，不需要新词汇。
         tryAcquire: (request) => {
-          if (needsSeat(key, subagent) && working.size > limit) return undefined;
+          if (needsSeat(key, subagent)) return undefined;
           return inner.tryAcquire?.(request);
         },
-        // 顺序是载荷性的：**先**等座位，**再**过治理器。反过来就会让一个本该停驻的子代理先占住
-        // 治理器的一张票，再在闸门这边睡——那张票对谁都没有用。
+        // 修复原因（2026-12-27）：FIFO 放行到微任务恢复间仍可降额、取消、结算或换代，不能先取 provider 票。
         acquire: async (request) => {
-          if (needsSeat(key, subagent)) await acquireSeat(key, request.signal);
+          request.signal?.throwIfAborted();
+          const ref = working.get(key);
+          while (needsSeat(key, subagent)) {
+            if (ref === undefined) throw new Error("workflow ask already waiting for a concurrency seat");
+            await acquireSeat(key, ref, request.signal);
+            request.signal?.throwIfAborted();
+            if (working.get(key) !== ref) throw new Error("workflow ask lost its concurrency seat");
+          }
           return await inner.acquire(request);
         },
       };

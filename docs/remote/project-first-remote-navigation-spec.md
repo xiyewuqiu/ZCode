@@ -171,6 +171,31 @@ desktop-continuous / web-remote-replayable → 各自现有恢复边界 → 同�
 - 已经加载且仍由现有会话 owner 持有的断线内容，继续沿用 RDUX-08 的只读保留规则。这里不改变任何 Source 自动连接 eligibility、生命周期、重试或身份规则。
 - 仅桌面 `desktop-continuous` 消费启动导航恢复；手机 `web-remote-replayable` 不读写桌面 pane 选择，仍由原 attachment / snapshot / gap 流程恢复。
 
+### 2.3a 项目任务导航的 Host admission（2026-12-27）
+
+- 侧栏已有任务恢复和 Root 新建任务优先通过可选的 `IPlatformService.prepareProjectWorkspace` 提交项目意图。该桥存在时，UI 只提交 `hostId`、`projectId`/草稿身份或 `{ taskId, workspaceKey }`；目录、`cwd`、远端成员、物理 owner 和 logical session 由 Host 的 `project-workspace-navigation` admission 决定。
+- 既有任务使用 task intent，不调用 `prepareSession`。返回的 `workspacePath` 是受管项目绑定目录，返回的 `cwd`（如有）仍是执行目录，二者不得互换；`workspaceIdentity` 只用于身份隔离。新建草稿才使用 draft/project intent。
+- 返回的远端 descriptor 已代表 Host Registry 完成或复用的 logical session admission。UI 直接把 descriptor 的 `remoteSessionId`、`target`、`workspaceIdentity` 和 `workspacePurpose` 写入已有 tab 选项，再走现有 workbench/task selection owner；不得再次 `connect`、`attach`、`bindRemoteWorkspaceSessionContext` 或 `prepare`。
+- 桥不存在时保留现有兼容路径；桥已存在但 admission 拒绝时直接停留当前页面并报告错误，禁止回退到旧 `prepareSession`、远端 attach 或按路径猜身份的绕行。取消导航只使本次 UI 请求失效，不释放共享 logical session。
+- 侧栏与 Root 共用每窗口的导航意图。新点击立即替代旧请求，不以新页面已提交为前提。每次等待后复核意图、取消信号、原 tab、任务与草稿焦点；导航自身切换目标后按目标验收，不再要求原 tab 仍在前台。
+- 远端请求在等待重连前固定成员实例与原项目入口，准备前后复验；若发起界面已有 `remoteProjectMembershipId`，必须保持该实例。桌面桥须等 scoped port 已注册并收到 ready ACK，UI 确认该登记与 Host 返回的 session、身份及目录一致才同步更新已有身份索引；新 owner 不允许被旧结果覆盖。侧栏只补齐 tab，激活仍归现有选择回调。手机保留 replayable 边界。
+
+验收场景：RPN-18 扣住第一次真实准备结果，第二次任务或新建草稿先提交；放行后旧结果不切换页面、不释放共享 session。两次意图可分别准入，但不得再走 `ConnectRemote` 或平台 bind。注入准备拒绝时当前任务、草稿与 tab 保留。项目重连或 Source 可恢复断连期间等待既有恢复；成员移除重加、attachment 换代或 ready 超时不得借新代提交。工作树按项目 `workspaceKey` 恢复且保留原 `cwd`，本地和远端同路径互不遮蔽。
+
+```mermaid
+sequenceDiagram
+    participant U as UI 导航意图
+    participant H as Host project-workspace-navigation
+    participant R as Window Registry / logical session owner
+    participant T as Tab/workbench selection owner
+    U->>H: prepare(task or draft/project intent)
+    H->>R: admission + owner/membership/generation checks
+    R-->>H: descriptor(remoteSessionId, identity, generation)
+    H-->>U: directories + optional descriptor
+    U->>T: tab metadata + existing selection path
+    Note over U,T: 每次 await 后复核原意图；旧结果不得抢焦点；取消不 dispose 共享 session
+```
+
 ```mermaid
 sequenceDiagram
     participant P as 页签与 pane 持久化（导航 owner）
@@ -246,12 +271,11 @@ Source Manager：设备上线
 | 任务与消息                  | 原有 CLI/runtime owner，不把状态迁入 sidebar、main 或 relay。                              |
 
 ```text
-desktop-continuous   → 既有直接实时链路 ─────────────┐
-                                                    ├→ 既有 Host / CLI 状态所有者
-web-remote-replayable → shared-host attachment → 恢复边界 ┘
+desktop-continuous    → Desktop 窗口 Host → scoped port 注册与 ready ACK
+web-remote-replayable → 独立 Web 同源 /api/server-info → /ws 握手与 Source 核验 → 共享 V4 投影
 ```
 
-- 手机 `/remote` 继续附着桌面已有 Host，不创建独立 Agent、SSH/WSL/Docker session 或 local host。
+- 修复原因（2026-12-27）：Desktop 保留 replayable 端口接口，不代表手机已接入桌面 Host。当前手机浏览器走[独立 Web 入口](../../packages/web/src/platform/CONTRACT.md)，不等待或代答桌面 ACK。旧 `/remote`、`?remote=` 链接在 Web 入口被拒绝，不回退本机；[Android 壳](../mobile-remote-control-android.md)的历史链接兼容不恢复已退役的 relay。下文 shared-host 联动记录仅代表当时的验证范围。
 - 远程路径全链路保留 `workspaceIdentity` 与 `remoteSessionId`；不改变 owner/lease 路由与 stale-run 防护。
 - 手机端设备管理/新建连接能力不因布局原型而扩展，对应 UI 遵循现有 platform capability。
 - 设备上线、离线及 attachment 恢复不重排项目；用户手动排序才更新排序事实。
@@ -281,12 +305,12 @@ web-remote-replayable → shared-host attachment → 恢复边界 ┘
 | RPN-10 | 历史远程无项目会话在分组/置顶/归档等索引 | 全部 UI 入口隐藏、数据保留；远程项目任务正常。                                           |
 | RPN-11 | 远程输入框、全局新建与快捷键             | × /「不在项目中工作」不可见；不能进入远程无项目聊天。                                    |
 | RPN-12 | 本地项目与无项目会话                     | 原有新建、解除项目、历史访问不回归。                                                     |
-| RPN-13 | 桌面与手机访问同一远程项目               | shared-host 与身份隔离保持，continuous / replayable 不混用。                             |
+| RPN-13 | 桌面与手机浏览器分别进入项目             | 桌面 continuous 与独立 Web replayable 各自核验身份、独立恢复；旧远控链接不改投本机（§4）。 |
 | RPN-14 | 深浅主题、中英文、窄屏、键盘             | 设备可辨、状态不只靠颜色、菜单不裁切、焦点可见。                                         |
 | RPN-15 | 无效目录或绑定失败                       | 错误留在选择流程，不新增项目、不切换执行设备。                                           |
 | RPN-16 | 三个远程项目中一个目录被外部删除后重连   | 设备在线、其余项目恢复；被删项目保留但显示失败，不重建目录；恢复目录后可重试。           |
 | RPN-17 | 桌面端远程项目更多菜单/右键菜单          | 有「远程设备设置」，打开设置页，只展开所属设备行并持续高亮；本地项目与 Web 端无此项。    |
-| RPN-18 | 首次配置同步期间连续点击同设备下的任务   | 只发起一次连接、无连接错误提示；最后点击的任务打开，连接不被旧点击释放。                 |
+| RPN-18 | 首次配置同步期间连续点击同设备下的任务   | 两次意图可分别准备，不重复建物理连接；只打开最后点击的任务，旧请求不释放共享连接（§2.3a）。 |
 | RPN-19 | 设备恢复后项目重连期间点击同一项目的任务 | 导航等重连完成并复用其连接，不另建连接；无错误提示，任务打开（§7）。                     |
 | RPN-20 | Source 可恢复断连期间点击该项目的任务    | 恢复期间不发起设备连接；恢复完成后打开任务，无错误提示；恢复失败后按普通点击处理（§7）。 |
 | RPN-21 | 导航自建连接已开始后，项目重连才开始     | 两条连接按目录 owner 仲裁，只剩先写入 tab 的一条；任务与文件树继续可读（§7）。           |
@@ -296,6 +320,8 @@ web-remote-replayable → shared-host attachment → 恢复边界 ┘
 | RPN-25 | 远程 tab 在前时点同路径本地任务          | 打开本地任务、激活本地 tab，Header 无设备标记；远程 tab 不变，再点仍打开远程任务（§1）。 |
 
 ## 7. 手动连接与自动恢复
+
+修复原因（2026-12-27）：导航准备次数不等于物理连接次数。RPN-19～24 及本节中的 `connectHost`、自建连接与让出连接步骤仅适用于仍走兼容路径的入口。已有任务与新建草稿在桥可用时以 §2.3a 为准，准备拒绝不得触发兼容路径。
 
 ### 手动连接与自动恢复的互斥边界
 

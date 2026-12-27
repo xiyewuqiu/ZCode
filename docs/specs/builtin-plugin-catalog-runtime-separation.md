@@ -1,8 +1,6 @@
 # 内置插件卸载后的 Catalog / Runtime 分离方案
 
-状态：实现完成（2026-08-21）
-适用分支：`fix/builtin-plugin-detail-after-uninstall`
-评审：Fable 只读对抗评审已通过，结论为“方向成立，落点应在 Catalog/seed 层”。
+> 状态：内置源保留、运行时过滤和按来源恢复已有实现（2026-12-27）。本文裁决卸载与恢复的所有权，§8 是验收场景，末尾仅保留历史验证。特定插件另有装配限制，见 [Visualize 技能加载](./visualize-cli-loading.md)。
 
 ## 1. Feature Summary / Impact Brief
 
@@ -11,29 +9,18 @@
 | Developer intent | 内置 Document Skills 卸载后仍能打开详情并查看完整组件清单；行为与非内置 Marketplace 插件一致 |
 | Capability | Plugin Marketplace detail、builtin uninstall/restore、official seed/cache |
 | Change layer | `option-source`、`commit-effect`、`persistence`、`validation` |
-| Operating mode | `planning` → implementation |
 | Primary seeds | `bundled-plugins.ts`、`plugins.ts`、`marketplace.ts`、`official-marketplace.ts`、`pluginStoreListing.ts`、Plugin Store detail UI |
 | Out of scope | 新协议/schema、单项组件启停、Web/手机 remote、workspace-scope 安装、conversation E2E |
 
-### 1.1 当前事实（Fact）
+### 1.1 已修复的混淆与当前边界
 
-1. 内置插件卸载通过 `plugins.suppressedBuiltins` 表示；Agent discovery、Desktop `skillsService`、`commandsService` 和 session facade 都会据此过滤运行时资源。
-2. `writeOfficialMarketplace` 当前把 suppressed 内置插件从 bundled marketplace 分片过滤掉。
-3. seed 当前对 suppressed 插件删除 `cache/<official>/<name>/<version>` 并跳过物化。
-4. `plugins/describe` 对未安装插件依赖 Marketplace entry 和 source root；`filesystem/sea` entry 当前只从 `cachePath` 或计算出的 cache 目录读取。
-5. UI 将 suppressed 内置插件重新投影为 `restorable=true`，但详情页仍因 `info` 缺失调用 `plugins/describe`，于是得到 `plugin_not_found` 或 cache missing。
-6. 官方内置分片和 CDN 分片已经按同一 `zcode-plugins-official` 身份合并；ADR-0001 要求 listing 属于 Catalog，而不是安装态。
+旧流程把卸载标记同时用于过滤 bundled Catalog、删除只读源缓存和阻止 Runtime 发现。这样卸载虽然阻止了执行，却也让 `plugins/describe` 找不到组件。现行分工如下：
 
-### 1.2 推断（Inference）
+- Catalog/seed 保留随产品分发的 listing、组件源和只读描述能力。缺少可用源是资产问题，不是正常卸载态；不能靠自动恢复插件来修复详情。
+- 卸载向用户 `plugins.suppressedBuiltins` **添加**对应 ID，清理该插件配置与数据；发现链及直接扫描者继续过滤，不能把 cache 命中当作安装或启用。
+- 恢复才移除 suppression。`computer-use` 的可恢复性还受内部功能开关限制；真实 CDN 来源即使同名也保持 Marketplace 所有权。协议摘要与 UI 的 installed 展示须按同 ID 合并，不能用一个 available 行推断运行态。
 
-- Catalog（目录身份、listing、只读组件详情）与 Runtime（是否发现、是否启用、用户配置、data）职责混淆，是本次 bug 的根因。
-- 内置 cache 的字节来自应用 bundle/SEA，不是用户下载的安装产物；删除它不会从设备移除真实内置代码，只会破坏离线 describe 并制造 seed↔uninstall 互删竞态。
-- 保留只读内置 cache，并由 discovery 继续过滤 suppression，可以在不新增 SEA 感知 adapter 的前提下复用非内置插件的 describe UI 合同。
-
-### 1.3 未知 / 明确延后（Unknown / Deferred）
-
-- 当前 config read-modify-write 与 plugin storage lock 之间存在低概率 lost-update 窗口；本次不扩展为跨进程锁重构，记录为后续任务。
-- `ZCodeAvailablePluginSummary.installed` 对活跃内置插件的底层投影仍可能为 false；本次通过 UI join 保证 Marketplace 行为，协议字段修正另行处理。
+以下矩阵以允许展示和恢复的插件为前提，不放宽来源、内部特性或启用条件，也不承诺跨进程配置写入已实现新的锁协议。
 
 ## 2. Product Contract
 
@@ -95,9 +82,8 @@
 ### 3.1 Seed boundary
 
 - `resolveSeedSource` remains the only place that understands filesystem vs SEA.
-- `seedBundledOfficialPlugins` always writes all official plugin entries and materializes missing or outdated cache roots with existing temp-directory + marker + atomic replacement safeguards.
-- `writeOfficialMarketplace` writes all bundled entries. Suppression is not compiled into Catalog.
-- `resolveOfficialPluginRoots` may keep accepting suppression only as a compatibility parameter if removing it would create unnecessary churn, but suppression must remain enforced by discovery and direct readers; it must not delete Catalog/cache.
+- `prepareBundledOfficialPlugins` 负责保留官方源、物化缺失或过期的 cache，沿用已有 marker 和替换保护。`writeOfficialMarketplace` 不按 suppression 裁剪 bundled 分片。
+- `resolveOfficialPluginRoots` 的兼容参数不改变 Catalog 归属。运行时与直接读取者仍要独立检查 suppression。
 
 ### 3.2 Runtime boundary
 
@@ -110,7 +96,7 @@
 
 - `plugins/describe` for a suppressed builtin reads the preserved merged Catalog entry and materialized cache; it does not call restore or mutate config.
 - `plugins/restoreBuiltin` remains the canonical builtin recovery operation.
-- Any direct CLI/protocol install path that resolves an official `filesystem`/`sea` entry must route to builtin restore instead of writing a marketplace-owned installed record. CDN same-name entries with a real CDN source remain normal Marketplace installs.
+- 官方条目已被 suppression 抑制且来源为 `filesystem` / `sea` 时，直接安装也走 `restoreBuiltinPluginCore`，不写普通 Marketplace 安装记录；实际 CDN 来源保持 Marketplace 安装语义。
 
 ## 4. UI Surface Matrix
 
@@ -129,21 +115,17 @@
 | Catalog/detail | All Marketplace entries use listing + `plugins/describe` | Builtin source is local immutable cache; Git/URL source may clone/download | User-visible detail contract stays identical without making adapter SEA-aware |
 | Runtime | All effective capabilities come from filtered discovery | Builtin suppression uses config; ordinary plugin absence uses installed record/source state | Cache presence must never imply runtime presence |
 | Install | UI always shows Install for `installed=false` | Builtin Install routes to restore; ordinary candidate routes to install | Prevents builtin being rewritten as marketplace-owned |
-| Uninstall | UI confirmation and cleanup semantics | Builtin clears suppression/config/data but preserves source Catalog/cache; ordinary plugin removes its install cache/record | Aligns product behavior while respecting immutable App-bundled source |
+| Uninstall | UI confirmation and cleanup semantics | Builtin adds suppression, clears config/data and preserves source Catalog/cache; ordinary plugin removes its install cache/record | Aligns product behavior while respecting immutable App-bundled source |
 | Failure | Describe failure is visible and retryable | Missing cache is a seed/storage fault, not a normal “uninstalled” state | Avoids deterministic Retry loops after valid uninstall |
 
-## 6. Impact Relationships
+## 6. 实现入口
 
-| Rank | From | Semantic edge | To | Condition | Why inspect it | Evidence |
-| --- | --- | --- | --- | --- | --- | --- |
-| must-inspect | official seed | materializes | Catalog/cache | filesystem or SEA source | Fixing suppression must not break packaged assets | `bundled-plugins.ts`, `official-marketplace.ts` |
-| must-inspect | Catalog/cache | read-by | `plugins/describe` | detail has no runtime info | Direct root cause of screenshot | `marketplace.ts:941-1025` |
-| must-inspect | suppression | filters | Runtime discovery | official stable ID | Preserve no-runtime invariant | adapters `index.ts`, services scanners |
-| must-inspect | UI restorable projection | routes-to | restoreBuiltin | duplicate available/restorable ID | Prevent wrong installed-record ownership | `pluginStoreListing.ts`, `PluginStorePage.tsx` |
-| must-inspect | uninstall | persists-to | user config + data | builtin confirm path | Separate Catalog from user state | `plugins.ts`, config adapter |
-| should-inspect | Catalog merge | overrides | CDN same-name entry | official CDN source present | Preserve official identity/ownership | `official-marketplace.ts`, ADR-0001 |
-| invariant-only | plugin management | executes-through | Agent Host | local or remote workspace | No new process/remote runtime | lifecycle catalog scope |
-| evidence-only | lifecycle contract | covered-by | PLM cases/matrix | manual-review fixtures | Regression proof | `docs/plugin-management-lifecycle-case-catalog.md` |
+| 职责 | 权威入口 | 需要同时核对 |
+| --- | --- | --- |
+| 源物化与目录合并 | [bundled-plugins](../../apps/zcode-cli/packages/bootstrap/src/app/bundled-plugins.ts)、[official-marketplace](../../apps/zcode-cli/packages/adapters/src/plugins/official-marketplace.ts) | filesystem / SEA、CDN 同名来源、缺件与重启 |
+| 安装、卸载、恢复 | [plugins](../../apps/zcode-cli/packages/bootstrap/src/plugins.ts) | 用户配置、数据、suppression、installed record 归属以及直接读取者过滤 |
+| 商店投影 | [pluginStoreListing](../../packages/ui/src/settings/pluginStoreListing.ts) | available/restorable 同 ID 合并、操作在途状态、详情只读 |
+| 生命周期验收 | [案例目录](../plugin-management-lifecycle-case-catalog.md) | PLM-LC-006、014–016，覆盖范围按 §8 判断 |
 
 ## 7. Must-Preserve Invariants
 
@@ -152,11 +134,11 @@
 | Suppressed builtin never contributes Skill/Command/MCP/Hook | Agent discovery, Desktop direct scanners, session facade | cache exists + suppressed; runtime lists omit plugin |
 | Catalog remains readable after uninstall | Public list, card, detail | describe returns components/metadata; no config diff |
 | Describe is read-only | detail/retry | suppression/config/data/cache unchanged before/after |
-| Builtin restore does not create ordinary installed record | Install button and direct protocol install | `installed_plugins.json` unchanged; suppression removed; runtime returns |
+| Builtin restore does not create ordinary installed record | Install button and direct protocol install | `installed_plugins.json` unchanged; suppression removed; runtime still respects enablement and feature gates |
 | CDN same-name ownership remains source-based | official merged Catalog | CDN source uses Marketplace install; bundled source uses restore |
 | Seed and uninstall do not oscillate cache | startup/list/overview + uninstall | no delete/recreate loop; cache marker remains valid |
 | Desktop continuous and web-remote-replayable boundaries unchanged | all plugin settings surfaces | no session/task stream or remote delivery changes |
-| Workspace identity contract unchanged | local/remote service calls | existing `workspaceIdentity?.trim() || workspacePath` fallback remains |
+| Workspace identity contract unchanged | local/remote service calls | existing `workspaceIdentity?.trim() \|\| workspacePath` fallback remains |
 
 ## 8. Accepted Cases And Pruning
 
@@ -186,85 +168,14 @@
 | Source | public network SEA and real CDN in formal CI | use deterministic local filesystem/SEA/HTTP fixtures; real CDN remains manual smoke |
 | Locale/theme/viewport | existing pairwise UI contract | not a new presentation change |
 
-## 9. Minimal Implementation Plan
-
-1. Update the lifecycle spec/catalog/matrix and feature graph (this dossier first).
-2. Add failing bootstrap/adapter tests for suppressed builtin: full bundled manifest, cache retained/self-healed, describe succeeds, runtime still filtered.
-3. Add failing UI listing/detail tests for duplicate `available + restorable` ID and successful detail rendering.
-4. Change seed/catalog/uninstall ownership in `bundled-plugins.ts` and `plugins.ts`.
-5. Fix `buildStoreItems` merge and builtin install routing; keep protocol schemas unchanged.
-6. Run focused tests and inspect persisted snapshots for config, data, cache, manifest, installed records.
-7. Run mandatory `pnpm typecheck` and `pnpm lint`; then run broader plugin lifecycle tests and `git diff --check`.
-
-### Planned code files
-
-- `apps/zcode-cli/packages/bootstrap/src/app/bundled-plugins.ts`
-- `apps/zcode-cli/packages/bootstrap/src/plugins.ts`
-- `apps/zcode-cli/packages/bootstrap/src/app/startup-marks.ts` (only if suppression parameter is removed)
-- `apps/zcode-cli/packages/ui/src/settings/pluginStoreListing.ts`
-- `apps/zcode-cli/packages/adapters/src/plugins/marketplace.ts` only if bundled install routing requires a narrow helper
-- bootstrap/adapters/services/UI tests covering the accepted cases above
-
-### Explicitly not changed
-
-- `packages/shared` protocol schemas
-- Web remote / mobile replayable state
-- conversation case catalogs
-- component-level enable/disable model
-- cross-process config locking redesign
-
-## 10. Rollback / Failure Boundaries
+## 9. Rollback / Failure Boundaries
 
 - If Catalog/cache retention causes a runtime leak, rollback must first prove every reader still filters suppression; do not “fix” by hiding the detail UI.
 - If a seed fails, retain the previous valid cache marker and expose a diagnostic; do not write a partial cache.
 - If restore fails, suppression remains and the plugin stays absent from Runtime; Catalog detail remains readable when cache is valid.
-- If direct install ownership cannot be distinguished safely for CDN same-name entries, keep the UI restore path and defer the direct CLI route as a separately gated fix; never create a duplicate installed record.
+- If ownership cannot be established, do not guess from the display name or create a duplicate installation record. Resolve the actual source before any mutation.
 
-## 11. Feature Boundary Planner Output
+## 10. 历史验证（2026-08-21）
 
-### Codegraph evidence
-
-This checkout has no `.codegraph/` directory, so the scan used current source/docs/tests with `rg` after confirming the CodeGraph index is absent. The primary depth-2 paths are:
-
-```text
-PluginStorePage
-  -> pluginManagementStore.describePlugin / restoreBuiltin / installPlugin
-  -> Agent plugins/overview + plugins/describe + plugins/restoreBuiltin
-  -> bundled seed + marketplace resolver + runtime discovery
-  -> skillsService / commandsService / session facade
-```
-
-### Graph drift candidates
-
-1. Existing graph has `capability.plugin-source-acquisition` and `persistence.plugin-marketplace-installed-cache`, but no explicit Catalog-vs-Runtime separation or builtin suppression owner.
-2. Existing lifecycle case `PLM-LC-006` encodes the superseded cache-deletion contract.
-3. UI `restorableBuiltins` and `plugins/describe` relationship is not represented as a separate graph edge.
-
-### Proposed graph delta
-
-Add `capability.plugin-catalog-runtime-separation` with code seeds for bundled seed, merged official marketplace, describe resolver, suppression filter, builtin uninstall/restore, UI detail and lifecycle evidence. Add edges:
-
-- capability → Catalog/cache persistence (`must-inspect`);
-- capability → Runtime suppression/discovery (`must-preserve-runtime-contract`);
-- Catalog/cache → `plugins/describe` (`read-by`, `must-inspect`);
-- restorable UI projection → `restoreBuiltin` (`commits-to`, `must-inspect`);
-- capability → PLM-014/015/016 evidence (`covered-by`, evidence-only).
-
-## 12. Planning Handoff
-
-| Item | Destination | Status |
-| --- | --- | --- |
-| Feature spec / dossier | this file | complete before code |
-| Existing lifecycle case catalog | `docs/plugin-management-lifecycle-case-catalog.md` | update PLM-LC-006 + add PLM-LC-014/015/016 |
-| Coverage matrix | `docs/testing/plugin-management-lifecycle-e2e-coverage-matrix.md` | add/update rows |
-| Feature graph | `.agents/skills/feature-boundary-planner/references/zcode-feature-graph.yaml` | add confirmed capability and edges |
-| Formal proof | `packages/formal-proof` | not applicable; no conversation state-space change |
-| E2E handoff | plugin manual-review pending specs | planned after focused tests; no formal promotion in this task |
-
-## 13. Implementation and Verification
-
-- `bundled-plugins.ts` now always materializes the complete official Catalog/cache and leaves Runtime suppression to discovery.
-- builtin uninstall now preserves the official Catalog/cache while still clearing suppression-controlled config and plugin data.
-- direct install of a suppressed bundled `filesystem`/`sea` entry routes through `restoreBuiltin`; CDN-backed entries retain Marketplace ownership.
-- UI joins duplicate available/restorable IDs so listing metadata and component detail remain available in the uninstalled state.
+原施工步骤与交接清单已归入 §3、§6 和 §8。下面是当时的定向检查，不能替代当前 Verify、真实 CDN / SEA 或端到端验收；其中 App 业务单测已退役。
 - Focused verification: Bootstrap `tests/plugins.test.ts` 33/33, Adapters `tests/plugins.test.ts` 74/74, UI listing/card tests 20/20; package typechecks pass; root `pnpm typecheck` and `pnpm lint` pass (lint reports existing warnings only).

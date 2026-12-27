@@ -1,4 +1,5 @@
 import { z, type ZodTypeAny } from "zod";
+import { opaqueProtocolIdSchema } from "@zcode/shared/zcode-protocol-v4";
 import {
   EXTERNAL_API_CAPABILITIES,
   EXTERNAL_API_METHODS,
@@ -7,9 +8,9 @@ import {
   externalApiEventsReadParamsSchema,
   externalApiEventsSubscribeParamsSchema,
   externalApiInputSendParamsSchema,
-  externalApiSessionsCompactParamsSchema,
   externalApiSessionsReadParamsSchema,
   externalApiSessionsReadResultSchema,
+  externalApiSessionsStopParamsSchema,
   type ExternalApiEventNotificationMessage,
   type ExternalApiSubscriptionClosedMessage,
 } from "@zcode/shared";
@@ -42,20 +43,22 @@ export const EXTERNAL_API_SERVER_CAPABILITIES = {
 
 const sequence = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const eventEpoch = z.string().regex(/^[a-f0-9]{64}$/u);
-const cursor = { eventEpoch: eventEpoch.optional(), afterSeq: sequence.optional() };
+// 修复原因（2026-12-27）：扩展和核心必须按相同原串查账，不能在适配层再 trim 一次。
+export const externalApiIdSchema = externalApiSessionsStopParamsSchema.shape.sessionId;
+const sessionId = externalApiIdSchema;
+const commandId = externalApiSessionsStopParamsSchema.shape.commandId.unwrap();
+const queueItemId = opaqueProtocolIdSchema.max(512);
+const cursor = { sessionId, eventEpoch: eventEpoch.optional(), afterSeq: sequence.optional() };
 export const externalApiEventPageParamsSchema = externalApiEventsReadParamsSchema.extend(cursor);
 export const externalApiSubscriptionParamsSchema = externalApiEventsSubscribeParamsSchema.extend(cursor);
-export const externalApiOwnerReadParamsSchema = externalApiSessionsReadParamsSchema.omit({ messageLimit: true });
-const sessionId = externalApiOwnerReadParamsSchema.shape.sessionId;
-const commandId = externalApiSessionsCompactParamsSchema.shape.commandId.unwrap();
-const queueItemId = z.string().trim().min(1).max(512);
-const queueCommand = externalApiOwnerReadParamsSchema.extend({ commandId });
-const queueCas = queueCommand.extend({ baseRevision: sequence });
+export const externalApiOwnerReadParamsSchema = externalApiSessionsReadParamsSchema.omit({ messageLimit: true }).extend({ sessionId });
+const sessionCommand = externalApiOwnerReadParamsSchema.extend({ commandId });
+const queueCas = sessionCommand.extend({ baseRevision: sequence });
 export const externalApiQueueItemParamsSchema = queueCas.extend({ queueItemId });
 export const externalApiQueueReorderParamsSchema = externalApiQueueItemParamsSchema.extend({
   beforeQueueItemId: queueItemId.nullable(),
 }).refine((p) => p.queueItemId !== p.beforeQueueItemId, "Cannot reorder an item before itself");
-export const externalApiQueueEditParamsSchema = queueCommand.extend({
+export const externalApiQueueEditParamsSchema = sessionCommand.extend({
   queueItemId, newText: externalApiInputSendParamsSchema.shape.text,
 });
 export const externalApiQueueAutoDrainParamsSchema = queueCas.extend({ autoDrain: z.boolean() });
@@ -65,13 +68,14 @@ export const externalApiQueueResultSchema = z.object({
   items: z.array(z.object({
     queueItemId, kind: z.enum(["sendText", "sendGoalCommand", "compact"]), text: z.string(),
     state: z.enum(["queued", "reserved", "promoting"]), locked: z.boolean(),
-  }).strict()),
+  }).strict()).refine((items) => new Set(items.map((item) => item.queueItemId)).size === items.length,
+    "Queue item identifiers must be unique within a snapshot"),
 }).strict();
-const option = z.object({ optionId: z.string().min(1), label: z.string() }).strict();
+const option = z.object({ optionId: externalApiIdSchema, label: z.string() }).strict();
 export const externalApiInteractionsResultSchema = z.object({
   sessionId,
   interactions: z.array(z.object({
-    interactionId: z.string().min(1).max(256), kind: z.enum(["permission", "userInput"]),
+    interactionId: externalApiIdSchema, kind: z.enum(["permission", "userInput"]),
     prompt: z.string(), freeText: z.boolean(), options: z.array(option), toolName: z.string().optional(),
     questions: z.array(z.object({
       header: z.string(), question: z.string(), multiSelect: z.boolean().optional(),
@@ -79,28 +83,28 @@ export const externalApiInteractionsResultSchema = z.object({
     }).strict()).optional(),
   }).strict()),
 }).strict();
-export const externalApiInteractionRespondParamsSchema = externalApiApprovalsRespondParamsSchema.safeExtend({ commandId });
+export const externalApiPermissionRespondParamsSchema = externalApiApprovalsRespondParamsSchema.safeExtend({
+  sessionId, interactionId: externalApiIdSchema, commandId: commandId.optional(),
+  answer: externalApiApprovalsRespondParamsSchema.shape.answer.extend({ optionId: externalApiIdSchema.optional() }),
+});
+export const externalApiInteractionRespondParamsSchema = externalApiPermissionRespondParamsSchema.safeExtend({ commandId });
 
 export const externalApiResumeResultSchema = externalApiSessionsReadResultSchema.extend({
   eventEpoch,
   eventSeq: sequence,
-  stateRevision: z.number().int().nonnegative(),
-  activeTurnId: z.string().min(1).optional(),
+  stateRevision: sequence,
+  activeTurnId: opaqueProtocolIdSchema.optional(),
 });
-export const externalApiRenameParamsSchema = externalApiSessionsCompactParamsSchema.extend({
+export const externalApiRenameParamsSchema = sessionCommand.extend({
   title: z.string().trim().min(1).max(256),
-  commandId: externalApiSessionsCompactParamsSchema.shape.commandId.unwrap(),
 });
-export const externalApiCommandReadParamsSchema = externalApiSessionsCompactParamsSchema.extend({
-  sessionId: externalApiSessionsReadParamsSchema.shape.sessionId.nullable(),
-  commandId: externalApiSessionsCompactParamsSchema.shape.commandId.unwrap(),
-});
+export const externalApiCommandReadParamsSchema = sessionCommand.extend({ sessionId: sessionId.nullable() });
 export const externalApiCommandReadResultSchema = z.object({
   commandId: externalApiCommandReadParamsSchema.shape.commandId,
   status: z.union([externalApiCommandAckStatusSchema, z.literal("unknown")]),
   reasonCode: z.string().optional(),
-  sessionId: z.string().min(1).optional(),
-  inputId: z.string().min(1).optional(),
+  sessionId: sessionId.optional(),
+  inputId: commandId.optional(),
 }).strict();
 export type ExternalApiRenameParams = z.infer<typeof externalApiRenameParamsSchema>;
 export type ExternalApiCommandReadParams = z.infer<typeof externalApiCommandReadParamsSchema>;

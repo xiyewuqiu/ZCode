@@ -387,16 +387,17 @@ function launchBoundRun(
         runtime,
         sessionId,
       });
-      if (attached === "rehydrated") return runtime;
+      if (attached === "rehydrated") return;
+      assertOpen();
       await persistActorSession({
         actor,
+        assertOpen,
         deps,
         parentSessionId,
         runId,
         runtime,
         sessionId,
       });
-      return runtime;
     },
   });
 
@@ -532,7 +533,7 @@ function isSessionNotFound(error: unknown): boolean {
  * script-workflow-runtime.ts）。
  *
  * 顺序是**载荷性**的：`session_task_link.child_session_id` 对 `session(id)` 有 FK，
- * 所以必须先落会话行再建 link。这也是 ActorRuntimeFactory 允许返回 Promise 的原因。
+ * 所以必须先落会话行再建 link。driver 在整个准备过程完成之前不会向引擎交出会话。
  *
  * 这里**不再**订阅 actor runtime 的事件：直播通道在 child runtime 的**构造期**就装好了
  * （script-workflow-child-runtime.ts 的 eventSink → 父 runtime 的外部 sink 集）。旧的
@@ -542,6 +543,7 @@ function isSessionNotFound(error: unknown): boolean {
  */
 async function persistActorSession(input: {
   actor: ActorRef;
+  assertOpen: () => void;
   deps: DynamicWorkflowRunServiceDeps;
   parentSessionId?: string;
   runId: string;
@@ -554,6 +556,8 @@ async function persistActorSession(input: {
   await runtime.ensureSessionPersistedForExternalActivity(title);
 
   if (deps.taskLinkStore) {
+    // 落会话期间可能已停止；不能再为旧轮补建一个 running 链接。
+    input.assertOpen();
     await deps.taskLinkStore.createSessionTaskLink({
       childSessionId: sessionId,
       id: `tasklink_${randomUUID()}`,

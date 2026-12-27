@@ -416,6 +416,14 @@ An abort while waiting at the gate rejects `acquire` with the signal's reason; t
 records it as a cancelled failure in the connect phase, the same path a cancelled backoff
 sleep takes.
 
+For both generate and stream, ownership passes `governor → admitAttempt → runner`. An
+already cancelled attempt must not claim a ticket. Waiting for a `queued` or `admitted`
+notification is cancellable, but `acquire` itself must not be raced against a separate
+abort promise: a concurrent grant would lose its ticket. From grant until `admitAttempt`
+returns, cancellation or a failed notification releases the ticket exactly once, without
+starting a provider request. A late notification cannot restart the attempt or release it
+again. After handoff only the runner releases it.
+
 ## The controller
 
 `ConcurrencyController` in `packages/dynamic-workflow` (`engine/concurrency.ts`) is a pure
@@ -630,7 +638,7 @@ bucket glm-flash (D = 6)                     growthLimit     cap
 | Rule | Behaviour |
 |---|---|
 | Fast path fairness | `tryAdmit` returns `undefined` whenever anyone is queued on the key, even if the gate is open, so a request-dense run cannot bypass another run's queue |
-| Round-robin | waiters are queued per run; each release, each admission and each cooldown expiry drains the queue, granting to the next run after the one granted last |
+| Round-robin | waiters are FIFO per run; each release, admission and cooldown expiry drains the queue, granting to the next waiting run after the one served last. The observer bypasses the gate and counts toward `inFlight` but never takes a turn. If the last run's queue empties by grant or cancellation, its waiting successor keeps the next turn; a returning run joins at the back |
 | Cooldown wake | when waiters exist and a cooldown is set, a single unref'd timer fires at the deadline and drains |
 | Abort | an aborted waiter is removed from its queue and its promise rejects with the signal's reason |
 | Fan-out | a cap change reaches every run that has a request in flight or queued on that key; the observer's requests count as no run |
@@ -933,6 +941,16 @@ In `packages/shared` (`zcode-protocol-v4/workflow-runs.ts`):
 
 Every wait detail (reason, countdown, attempt) lives in the event log line only; no badge
 carries it.
+
+## Admission and settlement boundaries (2026-12-27)
+
+```text
+actor FIFO → reserve active ask → ensureSession → dispatch → driver callback → settle once → return slot
+                                     stop/fail → detach siblings → attempt each cancel → run-settled
+working actor → park once → FIFO grant → recheck instance, signal and cap → provider admission
+```
+
+Only dispatched nodes accept driver outcomes. A synchronous dispatch failure settles that node as a driver error. A throwing cancel must not strand its siblings. No actor-count or historical-node quota replaces the in-flight bound. Repeated turn-step admission must not bypass a parked actor or take a second place in the FIFO. Settlement, cancellation or another decrease before a grant resumes must prevent a stale request reaching the governor. Tool-side requests still bypass the seat check, not provider admission. Cover these interleavings with deterministic driver and seat-gate fixtures.
 
 ## Tests
 

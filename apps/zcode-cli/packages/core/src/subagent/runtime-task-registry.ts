@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { posix, win32 } from "node:path";
 import {
   SessionEventType,
   selectActiveConversationBranch,
@@ -12,8 +14,10 @@ import type { AgentRuntime } from "../runtime/agent-runtime.js";
 import type { AgentRuntimeInternal } from "../runtime/internal.js";
 import {
   AgentTeamVersionConflictError,
+  agentTeamGeneration,
+  agentTeamWork,
+  agentTeamWorkPatch,
   isAgentTeamPlaceholder,
-  projectAgentTeam,
   projectAgentTeamEntries,
   registeredAgentTeamMember,
   sameAgentTeamCoordinator,
@@ -21,9 +25,11 @@ import {
   type AgentTeamChildTasks,
   type AgentTeamCoordinator,
   type AgentTeamSnapshot,
+  type AgentTeamTask,
   type HistoricalAgentTeamMember,
   type RegisteredAgentTeamMember,
   type RuntimeTaskRegistry,
+  type RuntimeTaskSnapshot,
 } from "../runtime-task/registry.js";
 import {
   hasStructuredSubagentFacts,
@@ -36,7 +42,8 @@ export * from "../runtime-task/registry.js";
 
 type HistoryStore = Pick<SessionStorePort, "getSession" | "messages">;
 interface AgentTeamSources {
-  readonly registry: Pick<RuntimeTaskRegistry, "all" | "get" | "hasAgentTeamConflict" | "subscribe">;
+  readonly registry: Pick<RuntimeTaskRegistry, "all" | "get" | "hasAgentTeamConflict" | "subscribe" |
+    "bindAgentTeamCoordinator" | "agentTeamRegistration"> & Partial<Pick<RuntimeTaskRegistry, "update">>;
   readonly historyStore?: HistoryStore;
   coordinator(): AgentTeamCoordinator;
   children(): Iterable<AgentTeamChildTasks>;
@@ -46,10 +53,103 @@ interface AgentTeamSources {
 
 type MemberExecution = Pick<ExploreSubagentRuntimeRequest, "agentId" | "sessionId" | "executionId"> & {
   readonly coordinator?: AgentTeamCoordinator;
+  readonly registration?: symbol;
   readonly agentType?: string;
 };
 
-/** 只持有指向现有 owner 的读取端口。不能在这里维护一份 roster，尤其不能用历史记录创建可操作任务。 */
+export interface AgentTeamWork {
+  readonly files: readonly string[];
+  readonly dependsOn: readonly string[];
+}
+
+type Dependency = NonNullable<ReturnType<typeof agentTeamWork>>["dependsOn"][number];
+
+export interface VersionedPlan {
+  readonly version: string;
+  readonly teamVersion: string;
+  readonly complete: boolean;
+  readonly tasks: readonly (AgentTeamTask & {
+    readonly parked: boolean;
+    readonly files: readonly string[];
+    readonly dependsOn: readonly {
+      readonly taskId: string;
+      readonly executionId: string;
+      readonly status: "stale" | "blocked" | "completed";
+    }[];
+    readonly blockedBy: readonly string[];
+  })[];
+}
+
+export interface RuntimeAgentTeamSnapshot extends AgentTeamSnapshot {
+  readonly plan: VersionedPlan;
+}
+
+function planFile(path: string): string {
+  const file = posix.normalize(path.replaceAll("\\", "/"));
+  if (!path.trim() || path.includes("\0") || win32.parse(path).root || win32.parse(file).root ||
+      file === "." || file === ".." || file.startsWith("../") || file.endsWith("/")) {
+    throw new Error("Expected a workspace-relative file");
+  }
+  return file;
+}
+
+const fileKey = (file: string) => process.platform === "win32" ? file.toLowerCase() : file;
+
+function projectPlan(snapshot: AgentTeamSnapshot, entries: Record<string, RuntimeTaskSnapshot>): VersionedPlan {
+  const members = new Map(snapshot.members.map((member) => [member.taskId, member]));
+  const rows = snapshot.tasks.filter((task) => task.type === "local_agent").map((task) => {
+    const member = members.get(task.taskId)!;
+    const entry = member.source === "history" ? undefined : entries[task.taskId];
+    const generation = agentTeamGeneration(entry);
+    const claim = agentTeamWork(entry);
+    return { task, generation, claim, parked: member.source !== "history" && member.parked };
+  });
+  const generations = new Map(rows.map((row) => [row.task.taskId, row.generation]));
+  const current = (dep: Dependency) => generations.get(dep.taskId) === dep.generation;
+  // 只有带有效成功证据的原代才能向下游传播完成；不能让一个先结束的中间成员越过尚未完成的前置。
+  const completed = new Set<string>();
+  const pending = new Map<string, number>();
+  const downstream = new Map<string, string[]>();
+  const ready: string[] = [];
+  for (const { task, claim } of rows) {
+    if (task.terminalEvidence?.status !== "completed") continue;
+    if (!claim?.dependsOn.length) ready.push(task.taskId);
+    else {
+      pending.set(task.taskId, claim.dependsOn.length);
+      for (const dep of claim.dependsOn) {
+        if (!current(dep)) continue;
+        const children = downstream.get(dep.taskId) ?? [];
+        children.push(task.taskId);
+        downstream.set(dep.taskId, children);
+      }
+    }
+  }
+  for (const id of ready) {
+    completed.add(id);
+    for (const child of downstream.get(id) ?? []) {
+      const remaining = pending.get(child)! - 1;
+      pending.set(child, remaining);
+      if (!remaining) ready.push(child);
+    }
+  }
+  const tasks = rows.map(({ task, claim, parked }) => {
+    const dependsOn = (claim?.dependsOn ?? []).map((dep) => Object.freeze({
+      taskId: dep.taskId, executionId: dep.executionId,
+      status: !current(dep) ? "stale" as const : completed.has(dep.taskId) ? "completed" as const : "blocked" as const,
+    }));
+    const blockedBy = dependsOn.filter((dep) => dep.status !== "completed").map((dep) => dep.taskId);
+    return Object.freeze({ ...task, parked, files: claim?.files ?? Object.freeze([]),
+      dependsOn: Object.freeze(dependsOn), blockedBy: Object.freeze(blockedBy) });
+  });
+  const facts = rows.map(({ task, generation, claim }) => JSON.stringify([task.taskId, generation, claim])).sort();
+  return Object.freeze({
+    version: createHash("sha256").update(JSON.stringify([snapshot.version, facts])).digest("hex"),
+    teamVersion: snapshot.version, tasks: Object.freeze(tasks),
+    complete: snapshot.completionEvidence.status === "completed" && completed.size === rows.length,
+  });
+}
+
+/** 声明写回原 registry；团队不保存第二份 roster，历史记录也不创建可操作任务。 */
 export class RuntimeAgentTeam {
   // 只用 Pick 缩窄类型仍会把可执行端口和 sources 交给 JS 调用者；实例只发布这一个冻结读面。
   readonly reader = Object.freeze({
@@ -57,9 +157,13 @@ export class RuntimeAgentTeam {
     recoverSnapshot: this.recoverSnapshot.bind(this),
   });
 
-  constructor(private readonly sources: AgentTeamSources) {}
+  constructor(private readonly sources: AgentTeamSources) {
+    // 登记表必须在任何 child 产生前绑定父作用域；把作用域只放在 Team 投影里已经太晚，
+    // 同 taskId + executionId 的旧句柄会在删除后重新命中下一代登记。
+    this.sources.registry.bindAgentTeamCoordinator?.(sources.coordinator);
+  }
 
-  snapshot(preloaded?: ReadonlyMap<string, SubagentRunMetadata>, expectedVersion?: string): AgentTeamSnapshot {
+  snapshot(preloaded?: ReadonlyMap<string, SubagentRunMetadata>, expectedVersion?: string): RuntimeAgentTeamSnapshot {
     const coordinator = { ...this.sources.coordinator() };
     return this.project(coordinator, preloaded && historicalMembers(coordinator, preloaded), expectedVersion);
   }
@@ -68,20 +172,72 @@ export class RuntimeAgentTeam {
     coordinator: AgentTeamCoordinator,
     history?: ReadonlyMap<string, HistoricalAgentTeamMember | undefined>,
     expectedVersion?: string,
-  ): AgentTeamSnapshot {
-    const snapshot = projectAgentTeam(coordinator, this.sources.registry, this.sources.children(), history);
+  ): RuntimeAgentTeamSnapshot {
+    const { registry } = this.sources;
+    const entries = registry.all();
+    const snapshot = projectAgentTeamEntries(coordinator, entries, this.sources.children(), history, registry);
     if (expectedVersion !== undefined && expectedVersion !== snapshot.version) {
       throw new AgentTeamVersionConflictError(expectedVersion, snapshot.version);
     }
-    return snapshot;
+    let plan: VersionedPlan | undefined;
+    return Object.freeze({
+      coordinator: snapshot.coordinator, members: snapshot.members, tasks: snapshot.tasks, conflicts: snapshot.conflicts,
+      ...(history && { historyComplete: snapshot.historyComplete }),
+      get version() { return snapshot.version; },
+      get completionEvidence() { return snapshot.completionEvidence; },
+      get plan() { return plan ??= projectPlan(snapshot, entries); },
+    });
+  }
+
+  /** 协调者内部命令，不暴露给只读 reader。校验到原登记 CAS 之间不等待 IO。 */
+  assignWork(execution: ReturnType<RuntimeAgentTeam["captureExecution"]>, expectedVersion: string, input: AgentTeamWork): VersionedPlan {
+    const normalized = input.files.map(planFile).sort();
+    const files = Object.freeze([...new Map(normalized.map((file) => [fileKey(file), file])).values()]);
+    const ids = [...new Set(input.dependsOn)].sort();
+    const { registry } = this.sources;
+    const { taskId } = this.requireActiveMember(execution);
+    const original = registry.get(taskId);
+    const generation = agentTeamGeneration(original);
+    if (!registry.update || !generation || !execution.registration) throw new Error("Expected an active team registration");
+    const { plan, conflicts } = this.snapshot();
+    if (plan.version !== expectedVersion) throw new AgentTeamVersionConflictError(expectedVersion, plan.version);
+    // 修复原因（2026-12-27）：碰撞成员会从只读视图剔除，不能把暂时不可见的文件当作无人持有。
+    if (conflicts.length) throw new Error("Resolve team conflicts before assigning work");
+    const rows = new Map(plan.tasks.map((row) => [row.taskId, row]));
+    const claimed = new Set(plan.tasks.filter((row) => row.taskId !== taskId && row.status === "running")
+      .flatMap((row) => row.files.map(fileKey)));
+    if (files.some((file) => claimed.has(fileKey(file)))) throw new Error("Team file already claimed by another active member");
+    const seen = new Set<string>();
+    const queue = [...ids];
+    for (const id of queue) {
+      if (id === taskId) throw new Error("Team dependency cycle");
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const row = rows.get(id);
+      if (!row) throw new Error("Unknown team dependency");
+      for (const dep of row.dependsOn) if (dep.status !== "stale") queue.push(dep.taskId);
+    }
+    const dependsOn = Object.freeze(ids.map((id) => {
+      const dependency = agentTeamGeneration(registry.get(id));
+      const executionId = rows.get(id)?.executionId;
+      if (!dependency || !executionId) throw new Error("Unverified team dependency");
+      return Object.freeze({ taskId: id, executionId, generation: dependency });
+    }));
+    const claim = Object.freeze({ generation, files, dependsOn });
+    registry.update(taskId, (entry) => entry === original ? agentTeamWorkPatch(entry, claim) : entry);
+    this.requireActiveMember(execution);
+    if (agentTeamWork(registry.get(taskId)) !== claim) throw new Error("Team assignment changed");
+    return this.snapshot().plan;
   }
 
   /** 只在生命周期边界取本成员快照，不为 token、工具进度或其它成员扫描登记表。 */
   withEventFact(event: SessionEvent): SessionEvent {
+    const original = (event as TeamEvent)[eventFact];
     // 事件可能是先前对象的展开副本。重新核验失败时，返回值也不能继续带着旧执行的 symbol。
     if (eventFact in event) {
       const copy: TeamEvent = { ...event };
       delete copy[eventFact];
+      if (!readAgentTeamEventFact(event)) return copy;
       event = copy;
     }
     const payload = teamEventPayload(event);
@@ -90,27 +246,31 @@ export class RuntimeAgentTeam {
     const coordinator = this.sources.coordinator();
     const registry = this.sources.registry;
     const task = registry.get(id);
-    if (!task || event.sessionId !== coordinator.sessionId) return event;
+    const registration = registry.agentTeamRegistration?.(id);
+    if (!task || event.sessionId !== coordinator.sessionId || (original && original.registration !== registration)) return event;
     const member = registeredAgentTeamMember(coordinator, id, task, registry);
-    if (!member || !matchesEvent(payload, event.type, coordinator.branchGeneration, member)) return event;
+    if (!member || (event.turnId !== undefined && event.turnId !== member.parentTurnId) ||
+        !matchesEvent(payload, event.type, coordinator.branchGeneration, member)) return event;
     const snapshot = projectAgentTeamEntries(coordinator, { [id]: task }, this.sources.children(), undefined, registry);
     const fact = memberFacts(snapshot).get(id);
     if (!fact) return event;
     // gateway 补序号会展开事件；只绑定事件身份和结算状态，不保留 Runtime 句柄，不进入 JSON。
-    const evidence = Object.freeze({ id: event.id, type: event.type, member: Object.freeze(member), fact });
+    const evidence = Object.freeze({ id: event.id, type: event.type, turnId: event.turnId, registration,
+      member: Object.freeze(member), fact });
     return Object.assign({ ...event }, { [eventFact]: evidence });
   }
 
-  /** 在首次异步准备前固定执行来源。只捕获标量，不能展开含 prompt、回调和动态 getter 的请求。 */
+  /** 重捕获必须先验证来件的原登记；仅复制标量，绝不通过重读同名 ID 给旧执行换发凭据。 */
   captureExecution(request: MemberExecution) {
     const coordinator = Object.freeze({ ...this.sources.coordinator() });
+    const { agentId, agentType, sessionId, executionId, registration } = request;
     const member = this.requireActiveMember({
-      coordinator: request.coordinator ?? coordinator, agentId: request.agentId, agentType: request.agentType,
-      sessionId: request.sessionId, executionId: request.executionId,
+      coordinator: request.coordinator ?? coordinator, agentId, agentType, sessionId, executionId, registration,
     });
     return Object.freeze({
       coordinator, agentId: member.agentId, agentType: member.agentType,
       sessionId: member.childSessionId, executionId: member.executionId,
+      registration: registration ?? this.sources.registry.agentTeamRegistration?.(member.agentId),
     });
   }
 
@@ -118,6 +278,8 @@ export class RuntimeAgentTeam {
   executionMember(request: MemberExecution): RegisteredAgentTeamMember | undefined {
     const coordinator = this.sources.coordinator();
     if (request.coordinator && !sameAgentTeamCoordinator(request.coordinator, coordinator)) return undefined;
+    if (request.registration !== undefined &&
+        this.sources.registry.agentTeamRegistration?.(request.agentId) !== request.registration) return undefined;
     const member = registeredAgentTeamMember(
       coordinator,
       request.agentId,
@@ -160,13 +322,12 @@ export class RuntimeAgentTeam {
     };
   }
 
-  async recoverSnapshot(expectedVersion?: string): Promise<AgentTeamSnapshot> {
+  async recoverSnapshot(expectedVersion?: string): Promise<RuntimeAgentTeamSnapshot> {
     const coordinator = { ...this.sources.coordinator() };
     const { registry, historyStore } = this.sources;
     const transcript = this.sources.transcript();
     const indexed = new Map(transcript);
     const history = new Map<string, HistoricalAgentTeamMember | undefined>();
-    if (!indexed.size) return this.project(coordinator, history, expectedVersion);
     const assertCurrent = (id?: string) => {
       if (!sameAgentTeamCoordinator(this.sources.coordinator(), coordinator) ||
           this.sources.transcript() !== transcript || transcript.size !== indexed.size ||
@@ -181,19 +342,20 @@ export class RuntimeAgentTeam {
       else if (indexed.has(id)) changed.add(id);
     });
     try {
-      let active: ActiveDelegations | undefined;
+      // 空索引也要查活动锚点，否则丢索引会把未核实的委派误报为空团队。
+      const active = historyStore && await activeDelegations(historyStore, coordinator);
+      if (active) {
+        assertCurrent();
+        for (const [id, anchor] of active) if (anchor !== null && !indexed.has(id)) history.set(id, undefined);
+      }
       for (const [agentId, outputFile] of indexed) {
+        const anchor = active?.get(agentId);
+        if (anchor === null) continue;
         history.set(agentId, undefined);
         const task = registry.get(agentId);
         if (task && (!isAgentTeamPlaceholder(coordinator, agentId, task) || task.outputFile !== outputFile)) continue;
         if (!agentId.trim() || !outputFile.trim() || changed.has(agentId)) continue;
-        if (historyStore && !active) active = await activeDelegations(historyStore, coordinator);
         assertCurrent(agentId);
-        const anchor = active?.get(agentId);
-        if (anchor === null) {
-          history.delete(agentId); // 已证实只在回退分支出现，不计入当前分支缺口。
-          continue;
-        }
         if (active && (!anchor || anchor.outputFile !== outputFile)) continue;
         const run = await this.sources.readMetadata({ agentId, outputFile });
         assertCurrent(agentId);
@@ -204,11 +366,12 @@ export class RuntimeAgentTeam {
           assertCurrent(agentId);
           if (!isPersistedTeamChild(coordinator, member.childSessionId, child)) continue;
         }
-        history.set(agentId, { ...member, parentToolCallId: anchor?.parentToolCallId });
+        history.set(agentId, { ...member, parentToolCallId: anchor?.parentToolCallId, parentTurnId: anchor?.parentTurnId });
       }
       // ReadonlyMap 的 owner 仍可原地替换早先读过的路径。最后一次复验到投影之间不能有 await。
       for (const [id, path] of indexed) {
         if (transcript.get(id) !== path) throw new Error("Agent team scope changed during recovery");
+        if (active?.get(id) === null) continue;
         const current = registry.get(id);
         if (changed.has(id) || (current?.restoredFromRunMetadata && current.outputFile !== path)) {
           history.set(id, undefined);
@@ -245,6 +408,55 @@ export class RuntimeAgentTeam {
       }
       return operation(request, options);
     };
+    const { registry } = this.sources;
+    const control = <Args extends unknown[], Result>(operation: (id: string, ...args: Args) => Promise<Result>) =>
+      async (id: string, ...args: Args): Promise<Result | undefined> => {
+        const coordinator = { ...this.sources.coordinator() };
+        const member = registeredAgentTeamMember(coordinator, id, registry.get(id), registry);
+        if (!member) return undefined;
+        const registration = registry.agentTeamRegistration?.(id);
+        const result = await operation(id, ...args);
+        return this.executionMember({ ...member, sessionId: member.childSessionId, coordinator, registration })
+          ? result : undefined;
+      };
+    // 第一次关闭开始即固定待清理对象；失败重试只重试原 owner，不把其间出现的新登记当作残留。
+    let closing = false;
+    const close = async () => {
+      const pending: ReturnType<RuntimeAgentTeam["captureExecution"]>[] = [];
+      if (!closing && registry.update) {
+        closing = true;
+        const coordinator = this.sources.coordinator();
+        for (const [id, entry] of Object.entries(registry.all())) {
+          const member = registeredAgentTeamMember(coordinator, id, entry, registry);
+          if (member?.status === "running") pending.push(this.captureExecution({ ...member, sessionId: member.childSessionId }));
+        }
+      }
+      let closeFailure: unknown;
+      try {
+        await port.close?.();
+      } catch (error) {
+        closeFailure = error;
+      }
+      const cleanupFailures: unknown[] = [];
+      for (const execution of pending) {
+        if (!this.activeMember(execution)) continue;
+        try {
+          registry.update?.(execution.agentId, (current) => {
+            const abandoned: RuntimeTaskSnapshot = { ...current, status: "lost" };
+            for (const key of ["outputFile", "completedAt", "output", "resultText", "notified"] as const) delete abandoned[key];
+            return abandoned;
+          });
+        } catch (error) {
+          // 修复原因（2026-12-27）：一个成员的同步订阅异常不能截断其余原代清理，也不能覆盖 owner.close 的原始错误。
+          cleanupFailures.push(error);
+        }
+      }
+      if (closeFailure !== undefined) {
+        if (cleanupFailures.length) throw new AggregateError([closeFailure, ...cleanupFailures], "Agent team close failed");
+        throw closeFailure;
+      }
+      if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Agent team member cleanup failed");
+    };
     return {
       ...port,
       agentTeam: this,
@@ -252,6 +464,11 @@ export class RuntimeAgentTeam {
       run: scoped(port.run),
       ...(port.start ? { start: scoped(port.start) } : {}),
       ...(port.sendMessage ? { sendMessage: scoped(port.sendMessage, (request) => request.to) } : {}),
+      ...(port.getTask && { getTask: control(port.getTask) }),
+      ...(port.backgroundTask && { backgroundTask: control(port.backgroundTask) }),
+      ...(port.waitForTask && { waitForTask: control(port.waitForTask) }),
+      ...(port.stopTask && { stopTask: control(port.stopTask) }),
+      ...(port.close && { close }),
     };
   }
 }
@@ -260,14 +477,18 @@ interface DelegationAnchor {
   readonly childSessionId: string;
   readonly outputFile: string;
   readonly parentToolCallId: string;
+  readonly parentTurnId?: SessionEvent["turnId"];
 }
 
 // null 是明确不在活动分支，undefined 是无法唯一核实。两者不能都按“没有成员”处理。
 type ActiveDelegations = Map<string, DelegationAnchor | null | undefined>;
 
+function workspaceOf(session: Pick<SessionInfo, "workspaceID" | "path" | "directory">): string {
+  return session.workspaceID?.trim() || session.path || session.directory;
+}
+
 function belongsToWorkspace(coordinator: AgentTeamCoordinator, session: SessionInfo): boolean {
-  const identity = session.workspaceID?.trim();
-  return !identity || identity === coordinator.workspaceIdentity;
+  return workspaceOf(session) === coordinator.workspaceIdentity;
 }
 
 export function isPersistedTeamChild(
@@ -305,11 +526,14 @@ async function activeDelegations(store: HistoryStore, coordinator: AgentTeamCoor
         continue;
       }
       const previous = anchors.get(agentId);
-      if (anchors.has(agentId) && previous !== null && (!previous || previous.childSessionId !== childSessionId ||
-          previous.outputFile !== outputFile || previous.parentToolCallId !== part.callID)) {
+      const parentTurnId = message.info.anchor?.turnId;
+      if (message.info.role !== "assistant" || (part.state.status !== "completed" && part.state.status !== "error") ||
+          !part.callID.trim() || (anchors.has(agentId) && previous !== null && (!previous ||
+          previous.childSessionId !== childSessionId || previous.outputFile !== outputFile ||
+          previous.parentToolCallId !== part.callID || previous.parentTurnId !== parentTurnId))) {
         anchors.set(agentId, undefined);
       } else {
-        anchors.set(agentId, { childSessionId, outputFile, parentToolCallId: part.callID });
+        anchors.set(agentId, { childSessionId, outputFile, parentToolCallId: part.callID, parentTurnId });
       }
     }
   }
@@ -416,6 +640,8 @@ type TeamEvent = SessionEvent & {
   [eventFact]?: {
     id: SessionEvent["id"];
     type: SessionEvent["type"];
+    turnId?: SessionEvent["turnId"];
+    registration?: symbol;
     member: RegisteredAgentTeamMember;
     fact: AgentTeamMemberFact;
   };
@@ -452,7 +678,7 @@ function matchesEvent(
 
 export function readAgentTeamEventFact(event: SessionEvent): AgentTeamMemberFact | undefined {
   const evidence = (event as TeamEvent)[eventFact];
-  if (!evidence || evidence.id !== event.id || evidence.type !== event.type) return undefined;
+  if (!evidence || evidence.id !== event.id || evidence.type !== event.type || evidence.turnId !== event.turnId) return undefined;
   const { fact, member } = evidence;
   const payload = teamEventPayload(event);
   if (!payload || fact.summary.coordinatorSessionId !== event.sessionId) return undefined;
@@ -462,18 +688,18 @@ export function readAgentTeamEventFact(event: SessionEvent): AgentTeamMemberFact
 /** 目录已按活动分支读过元数据；不再调用 recoverSnapshot 二次读文件，也不构造临时 Runtime。 */
 export function readAgentTeamDirectory(
   runtime: AgentRuntime | undefined,
-  parent: Pick<SessionInfo, "id" | "revert" | "directory" | "workspaceID">,
+  parent: Pick<SessionInfo, "id" | "revert" | "directory" | "path" | "workspaceID">,
   preloaded: ReadonlyMap<string, SubagentRunMetadata>,
 ): ReadonlyMap<string, AgentTeamMemberFact> | undefined {
   const branchGeneration = parent.revert?.branchGeneration ?? 0;
-  const workspaceIdentity = parent.workspaceID?.trim();
-  const coordinator = { sessionId: parent.id, branchGeneration, workspaceIdentity: workspaceIdentity || parent.directory };
+  const workspaceIdentity = workspaceOf(parent);
+  const coordinator = { sessionId: parent.id, branchGeneration, workspaceIdentity };
   const snapshot = runtime
     ? getRuntimeAgentTeam(runtime)?.snapshot(preloaded)
     : projectAgentTeamEntries(coordinator, {}, [], historicalMembers(coordinator, preloaded));
   if (!snapshot || snapshot.coordinator.sessionId !== parent.id ||
       snapshot.coordinator.branchGeneration !== branchGeneration ||
-      (workspaceIdentity && workspaceIdentity !== snapshot.coordinator.workspaceIdentity)) return undefined;
+      workspaceIdentity !== snapshot.coordinator.workspaceIdentity) return undefined;
   return memberFacts(snapshot);
 }
 

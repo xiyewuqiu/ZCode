@@ -101,6 +101,74 @@ Main 按 child + 请求/route + descriptor 收回执 → 当前 attachment ACK �
 2. 同 Source 两条线路交错接管，旧 logical flight 未结束时连续 close/reconnect/close，再次成功后只发布最新 generation；取消最后一个首连 waiter 后立即新连不复用被取消的 flight。不同目录失败分别保留自身原因，已恢复 sibling 不重复换代。稳定身份冲突在目录 IO 前拒绝。
 3. 同一窗口替换 Host 后送达旧 Host 的成功、失败、bind ACK、日志、退出及 Provisioning 回执，新请求不得被消费。关闭窗口后再到的成功或重连不发 logical dispose；显式关闭和窗口摘除分开验收。WSL 解析、端口 ACK 或首次同步中途撤销，原调用及时拒绝。重载不能绕过首次同步，旧代端口不能满足新 bind。失败保留原公开错误码及 `retryable: false`，不得被清理异常或通用取消覆盖。
 
+4. 复用边界：Adapter 以 target 对象持有 backend lease，不以环境键共享认证或阻止其他对象的回收。竞争失败或取消只释放无人持有的原对象。重用 Renderer requestId 时旧成功/旧失败不得命中新一轮请求；同 id 的手动 bind 也不能沿用上一代已 ACK 的端口。显式关闭 A 与已提交的 A→B 交错时只沿本次同 Source、同 workspace 的交接释放 B，不能追到其他同路径会话。
+5. 三类线路均覆盖 `未知 Source 首连 A → 同 Source B 上线 → B 断开或显式撤销 → A 才返回握手`。Manager 用接入时序与该 Source 的失效边界核对，A 不能落盘、提交成员或重新发布；其它 Source 不受影响。已知 Source 的旧 retry 在新代上线后不得覆盖状态。并发请求撤销一个不取消其余等待者，撤销最后一个不再等待旧 IO；HTTP 半包、WS 尚未 open 和目录等待期间均要回收本次通道，不撤销共享 backend。
+6. `Main 撤销 Renderer 请求 → 当场拒绝该 waiter → 仅 connecting 阶段向原 child 发送该次 Host 请求号`。解析迟返不投递，首次同步或端口 ACK 迟返不把已撤销的观察者标为成功；仍有 join 时保留其交付。旧窗口路由不得借新 Host 建立手机端口。Registry 交接收尾期间同一 Source 又手动上线，仍由原 entry 串行换代；多个目录失败须分别保留错误码与可重试性。
+
+7. 启动恢复的后续候选在等待首项或 Docker/全局并发槽时，显式断开已知 Source 或移除 Profile 后再放行：仅对应候选失去准入资格，不能再 probe 或重开物理连接；用户之后新发起的连接不受影响。
+
+## 6.3 C9：旧 scope 与多端恢复（2026-12-27）
+
+```text
+物理代 A 退出 → Manager 摘 A 并撤销 A 的文件 IO（backend 可保留给恢复）
+  → Registry 撤销旧 scope → 同 Source 重新准入 → 按目录提交 B/session + generation
+    → Main 核对 child、窗口、Source、目录、代号 → 登记一次 Provisioning
+      ├─ 桌面：同代共用一次端口交付 → 登记 services → ACK → 交付导航或换代事件
+      └─ 手机：按当前 descriptor 独立取 replayable 端口，不等待或代答桌面 ACK
+```
+
+- 显式 `remoteSessionId` 是调用约束，不是偏好。即使 identity 已指向 B，A 的查询也不能改投 B 或穿透到无 session 的物理列表查询。只有未指定 session 的查询可按身份解析当前 owner。工作树 cwd 不参与推导归属。
+- 端口请求必须携带已知的 `sourceServerId`；Host 在等待前后核对 session、Source、准备对象、generation 和物理服务。内部按已登记 session 取服务的调用不扩充协议。Main 以 descriptor 与 attachmentId 对应代号，Renderer 以本次登记对象校验异步结果；不向 strict payload 或事件补字段。
+- 验收（待运行）：SSH、WSL、Docker 分别只断 WS、保留 backend，已交付命令和在途上传必须失败，迟到流只销毁一次，新代仍可传输。A→B 后用 A 与当前 identity、B 与异源 identity 分别访问，均拒绝；原 B 仍可用。相同线路的异源项目不共享恢复凭据。撤销、重新绑定或再次掉线穿插在准备、同步、ACK 和 UI 持久化时，旧回调不得覆盖新代或唤醒已关闭视图。
+
+## 6.4 Renderer 服务准入、手动重连与历史交错（2026-12-27）
+
+```text
+调用 scope → 同一 Registry 快照核对 identity、显式 session、Source 与 attachment → ready 或断连代理
+手动选择 → 原条目与 requestId → 读本条目的历史/Profile → connect（原 workspaceIdentity）
+  → SSH Host ready → 仅同 Source、同 SSH 线路的离线成员各自核对实际线路 → 各自 bind
+  → 原请求、Host 回执和当前 owner 校验 → 回填 tab → 以最新集合提交本条历史 → 清理失去引用的自有项
+```
+
+- Registry 仍是 attachment 唯一所有者。指定 A 而身份当前归 B 时，即使 A 仍登记，也不返回 B 或本机服务；Hook 为 `remote-waiting`、`rpcReady=false`，无可调用的 attachment。只有查询当前 owner 的纯读可明确省去 session，仍须有身份，不能查路径索引。真实本机、工作树 cwd 与无 workspace 的独立设置代理保留各自作用域。
+- SSH 共享资格取自条目已有的稳定 Source 身份，不由路径、线路、显示名或 Profile 反推。收集候选、Host ready 放行（含目录不可用/无响应）与消费授权时分别校验；异源、来源不明及实际线路不符的成员不使用发起方授权。未知来源仅以自身快照重连，不将授权传出。Profile 只取精确项目历史、同 Source 的有效原绑定；connect 和 bind 用现有身份字段，已知 Source 不接受异源回执。WSL、Docker 与直连 Server 不加入 SSH 组，旧线路允许 Host 确认后原地升为稳定身份。
+- Renderer 历史投影仍由 `useRemoteWorkspaceHistory` 独占。异步保存后重验请求、原条目与目标身份；已有更新、移除、换代或取消时放弃旧提交，其他条目变化时在最新集合上合并，保留去重、容量、旧线路换键和凭据所有权规则。活动选择仍由现有设置服务按序写入，不在旧回执后回灌快照。桌面 continuous 与手机 replayable 都不重播历史副作用。
+
+可重复验收（仅使用隔离的内存 Registry、合成历史与可暂停的服务替身，不接真实设备）：
+
+1. 在相同 identity 上依次登记 A、B，将路径索引指向 B；分别保留/注销 A，传 A 的 resolver 和 Hook 均拒绝，显式 B 与省略 ID 的身份纯读仅在 B 在线时成功。再加同路径本机、WSL 和 Docker，验证无串线或裸路径猜连。
+2. 给同一 SSH 线路准备 Source X 的两个离线项目、Y 的一个项目和两个无来源项目。选择 X，并在 Host ready 前混入 Y、替换 Profile 或切换线路；正常 ready 与两种目录错误均只允许同源同线路复用。分别选择无来源项、WSL、Docker，只调用本项；模拟返回异源 bind，不写入该来源的 tab 或历史，回收本次临时连接。
+3. 暂停 X 的异步保存，先提交 Y、移除另一项再释放 X，Y 保持最新且移除项不复活。重复时改为撤销 X、同键新请求/换代或删除 X，旧回执不能覆盖或激活；仍被引用的自有项与 Profile 项不得删除。
+
+## 6.5 C9：同一 backend 上的握手换代与恢复等级（2026-12-27）
+
+`sourceServerId` 只取已认证的 `server-info.serverId`，由 Manager 经目录和成员准入后发布。Adapter 不从 target、路径、端口、token 或进程号推断 Source；它只管理 target 对象对应的 backend lease 和该 lease 上的开流资格。Registry 独占 `remoteSessionId`、稳定 `workspaceIdentity` 和逻辑 `generation`。Source Core/CLI 独占会话事实，写权仍走[原连接写门](source-session-write-ownership.md)。以下等级是验收观察点，不是新状态表或协议字段。
+
+```text
+Manager 发现 A 失联 → 摘在线 owner、撤销 A.transfers → Registry 封旧 scope
+  → 同 target 可复用 backend；ensureDaemon(B) 撤销 A 尚未交付的开流资格
+  → 新 ingress → server-info + 一次性 capability + WS → Manager 核实原 Source 并发布
+  → Registry 按 workspace 单独提交新 session/generation → 各端重新挂接 → 读权威事实
+```
+
+| 恢复等级 | 准入与可见结果 | 不允许的推断 |
+| --- | --- | --- |
+| R0 失联或拒绝 | 最后可信投影只读；短暂失联按 2/4/8 秒重试，耗尽后 offline、每 2 分钟静默探测。显式断开停止恢复；身份变更、需用户操作或 `retryable: false` 停止自动重试。 | 旧 scope 不能发 RPC、文件 IO 或审批；不能把未知结果当作未执行。 |
+| R1 物理恢复 | 同一 `sourceServerId` 再次认证、准入并由 Manager 发布新的 services。 | backend 可用、通道可开、Profile 同名或 Manager online 都不代表某个工作区恢复。 |
+| R2 工作区挂回 | Registry 复核原 entry、epoch、物理 services 和上代 session；同一稳定身份逐项换至新 `remoteSessionId`、`generation + 1`。旧代或未提交项一律拒绝，失败项独立重试。 | 旧请求不可改投新代；同路径的其它 Source、其它 workspace、旧 ACK 均不能代答。 |
+| R3 端侧会话可用 | 桌面以本代 attachment ACK 恢复 continuous；手机独立用新 bridge 与 replayable 订阅，按已应用水位补缺口或取快照。重新读取任务、会话和待确认项，写仍须当前授权。 | 端之间不相互代签，不自动接管、启动执行或重放输入、审批、文件写。结果未知只按原键对账。 |
+
+**传输边界**
+
+- 一个 `ensureDaemon` 尝试可为同次握手多次开 HTTP/WS 通道。新尝试在读取凭据前撤销旧尝试，原尝试取消也撤销其 ingress；即使复用同一 lease、相同端口和 token，旧对象、复制品和迟到开流结果都不能交付。换代或对象归属不符的开流请求返回 `remote-connection-canceled`、`retryable: false`，拒绝的是旧请求，不是新代。撤销只回收未交付通道，已交付连接仍归 Manager，正常 HTTP 关闭不改变 Source 状态。远端 CLI 的公开错误码和显式 `retryable` 原样保留。
+- 文件能力固定在 Manager 签发时的在线代信号和原 backend lease；单个上传再叠加本次调用信号。异步解析目标、打开命令或 SFTP 后，必须在实际写入前再验证，撤销后不新建写流、不切到备用上传、不继续转发进度；已发出的远端操作不承诺回滚，迟到流只回收一次。单项取消不能影响同代其它调用或后继 owner。
+
+**交错验收（待运行）**
+
+1. `C9-T1`：同一 target 保留 backend，扣住 A 的 token 读取、SSH 转发或 proxy 开流，启动 B 后释放 A。A 拒绝且迟到流释放；原 ingress 无法再开流，B 可连续完成 info、capability、WS。另测仅取消 A 后换新调用信号重用旧 ingress，仍拒绝；不同 target 不连坐。
+2. `C9-T2`：三种线路分别在目录解析、开流和首块上传后切断 WS；SSH 另扣住 SFTP 回调并触发迟到失败。A 不再送字节、进度或成功，不改写下一代的 fallback 选择；旧命令等待者收到一次失败。单独取消一个上传，同行正常；同 Source 重连后新上传可用。
+3. `C9-T3`：daemon 返回非零退出、结构化公开错误码及 `retryable: false`，stderr 混入 warning，核对 Manager 停止自动恢复；普通可重试断线仍按预算恢复。分别延迟桌面 ACK、手机补帧和一个工作区的准备，核对 R1/R2/R3 不互相冒充，原命令投递次数不增加。
+
 ## 7. 禁止事项
 
 - 禁止按 SSH/WSL/Docker target path 伪造跨设备唯一身份。

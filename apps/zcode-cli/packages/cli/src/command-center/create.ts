@@ -219,9 +219,8 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
       if (command.name === "init") {
         const app = await deps.getApp();
         const prompt = command.args ? `/init ${command.args}` : "/init";
-        // TUI 已知 slash command 若没有显式分支，会落到文件末尾的
-        // resume 兜底。/init 是普通 prompt command，必须交给 app.submitPrompt
-        // 进入 bootstrap resolver，才能和 app --stdio 复用同一套展开逻辑。
+        // /init 是普通 prompt command，交给 app.submitPrompt 进入 bootstrap resolver，
+        // 与协议服务复用同一套展开逻辑。
         return attachCurrentSessionMetadata(await app.submitPrompt(prompt, options), deps, app);
       }
 
@@ -353,12 +352,9 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         );
       }
 
-      if (
-        command.name === "resume" &&
-        command.args.length === 0 &&
-        command.rawName === "resume" &&
-        deps.listSessions
-      ) {
+      // 新增注册名若缺少处理分支，必须在类型检查时报错，不能直接恢复会话。
+      const { args, rawName } = command satisfies { name: "resume" };
+      if (args.length === 0 && rawName === "resume" && deps.listSessions) {
         return {
           mode: deps.getMode?.(),
           response: "Select a session to resume.",
@@ -366,7 +362,7 @@ export function createCommandCenter(deps: CommandCenterDeps): TuiSubmitPrompt {
         };
       }
 
-      const app = await deps.resumeApp(command.args || undefined);
+      const app = await deps.resumeApp(args || undefined);
       const result = await app.resume({
         onEvent: options.onEvent,
       });

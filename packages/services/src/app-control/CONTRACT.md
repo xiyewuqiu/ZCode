@@ -18,6 +18,17 @@ Host dispatch 授权点为最后一次读取同一项目树快照、核对 calle
 
 导航是可注入窄端口，只有实际导航 owner 可以返回 opened。端口缺席时明确 unavailable。调用取消只释放当前请求资源；已经可能接纳的 mutation 不自动重试。
 
+### 写命令丢回执验收（AC-D02 / D03 / D05 / D07）
+
+```text
+工具 retryOf ?? toolCallId → Host 复核来源、任务、连接 → 受保护 Agent → owner/lease → CommandInbox
+         ↑                         ← 原 requestId + 裁决或 unknown ← 同一命令的 ACK / 查账
+```
+
+- 在发送、创建、中断、分叉派发后断开 Agent 回包，保留原 `requestId` 并返回 `unknown`；不推断已拒绝，不重发。创建只关联与原项目、cwd、workspace key 一致的唯一预留，能关联时保留 operation；分叉无子会话回执不预留。派发前明确的鉴权、取消、输入或 CAS 拒绝不得转为成功。
+- 原号重试命中 `failed/fault.command.queryUnavailable` 或 `failed/fault.command.outcomeUnknown` 时，保留原因码，按未知而非拒绝处理；等待时若无更强的同命令执行事实，不能报终态失败。明确的失败、丢弃及 `guard.stopTargetChanged` 仍按原裁决，旧执行 ID 不得换成新轮 ID。
+- 让 Host 反向 RPC 在写入后丢失响应或返回无法解析的结果，CLI 工具错误须带已发送的 `requestId` 和 `retryOf` 说明，不用本轮 `callId` 替换原号，不回显底层连接错误，不重发。明确的 Host 拒绝和执行器取消保留原处理。
+
 调用方分两类（`docs/plugins/extension-host.md` §17.2）。`bind` 为模型工具构造会话类上下文（`caller: "session"`，带根会话）；`requireTarget` 只对会话类复验根会话仍是本 Host 的真实任务，客户端类只核对连接代际与 fence。客户端类的 create/send 需要它自己的来源标识（§17.8），在支持之前报 `unavailable`，不退化成不标来源。
 
 `bindClient`（§17.2）为 Host 进程内的可信非会话客户端构造客户端类上下文：callerId 是 `<sourceServerId>:client:<clientId>`（clientId 跨连接代际不变，是幂等键的一部分），fence 是 `connectionId`，范围与会话类相同（写只到本 Host，发现仍经 `bindAppDiscoverySources`）。每次端口调用都经 binding 的 `assertCurrent`（代际、释放与授权由构造方判断）。发现端口与导航端口只依赖两类共有的连接事实 `AppControlCallerConnection`。`AppControlService` 由 `createLocalServices` 的 `onAppControlServiceCreated` 回调交给进程内的扩展网关，不注册进 ServiceCollection，不出现在 RPC 上。

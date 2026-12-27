@@ -6,5 +6,10 @@ export const toolResultSettlementModule = {
   id: "tool-result-settlement",
   requires: ["cli-file-touch", "zcode-cli", "session-features"],
   provides: ["tool-result-settlement"],
-  publicEntrypoints: ["../methods/tool-result-settlement.ts", "contract.ts"],
+  publicEntrypoints: [
+    "../methods/tool-result-settlement.ts",
+    "contract.ts",
+    "../../tool/concurrency-policy.ts",
+    "../../tool/executor/concurrency.ts",
+  ],
 } as const;

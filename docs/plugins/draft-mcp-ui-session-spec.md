@@ -117,7 +117,7 @@ flowchart TD
 
 最新基线已具备 `waitForAppConnection`、pool 转发和 `uiOpenInstance` 等待后的 session/连接代际校验。本次直接复用这些能力，保留相关回归测试，不再新增同类 MCP port 或 manager。
 
-等待只针对目标 server 已有的连接任务，不触发重连，不等待其他 server。已有实例的同步校验仍立即拒绝失效身份。`mcpUiOpenInstance` 已在并发请求通道中，不需要修改传输队列。资源与 surface 校验沿用现有 bridge 和协议边界。
+打开实例只等待目标 server 已有的连接任务，不等待其他 server。等待后仍无可用连接且原会话记录未被替换时，Agent 尝试重连目标 server 一次，再复核原会话及连接代际。已有实例的同步校验不重连，仍立即拒绝失效身份。`mcpUiOpenInstance` 已在并发请求通道中，不需要修改传输队列。资源与 surface 校验沿用现有 bridge 和协议边界。
 
 重复打开合并、页面准入、prepare 单飞、销毁后迟到 token 关闭和同 page 重载均复用现有实现。不得用新增 sleep、轮询或自动重试次数来掩盖身份同步问题。
 

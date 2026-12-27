@@ -28,7 +28,7 @@ import {
 } from "./workflow-driver-helpers.js";
 import type { AgentRuntimeWorkflowDriverDeps, SessionState } from "./workflow-driver-types.js";
 
-/** driver 交给收容逻辑的宿主面：依赖、sink、是否已 dispose、以及在同一会话上再起一轮 turn。 */
+/** driver 拥有准入和停止时序；模型策略只决定整轮停止、单问失败或重驱。 */
 export interface ModelFailureHost {
   readonly deps: Pick<AgentRuntimeWorkflowDriverDeps, "clock" | "logger" | "runId">;
   readonly sink: Pick<WorkflowReportSink, "askFailed" | "askWaiting">;

@@ -8,7 +8,7 @@ import {
   shouldSuppressTaskNotificationRuntimeCommand,
 } from "./background-notifications.js";
 import { persistSubagentMessageCommand } from "./subagent-messages.js";
-import { isStaleBranchRuntimeCommand } from "./runtime-command-generation.js";
+import { isStaleBranchRuntimeCommand } from "./queue/generation.js";
 import { createRuntimeUserEntry, type RuntimeMessageEntry } from "../../agent/message-history.js";
 
 export interface ActiveLoopRuntimeCommandDrainResult {

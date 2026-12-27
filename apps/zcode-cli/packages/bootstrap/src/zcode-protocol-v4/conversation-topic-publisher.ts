@@ -80,8 +80,9 @@ interface Subscription extends TopicSubscription<ConversationTopicFrame> {
    */
   workflowRunDeltas: boolean;
   pluginDiscoveryUi: boolean;
-  /** flush buffer：push 时已过 profile 过滤与该订阅的编码，flush 时 coalesce 打帧。 */
-  buffer: ConversationDelta[];
+  /** 同一投影编码的空窗口可共用本次扇出结果；非空窗口按只读数组身份共享。 */
+  readonly encodingKey: string;
+  buffer: readonly ConversationDelta[];
   /** buffer 超限后只保留恢复意图，不继续为慢订阅者积压 delta。 */
   resyncRequired: boolean;
 }
@@ -505,6 +506,11 @@ export class ConversationTopicPublisher extends TopicPublisherSubscriptions<
     return this.projection.getSnapshot().seq;
   }
 
+  protected override releaseSubscription(subscription: Subscription): void {
+    super.releaseSubscription(subscription);
+    subscription.buffer = [];
+  }
+
   override dispose(): void {
     super.dispose();
     this.log.reset(this.seq);
@@ -535,19 +541,35 @@ export class ConversationTopicPublisher extends TopicPublisherSubscriptions<
 
   private appendDeltas(seq: number, deltas: ConversationDelta[]): void {
     const contiguous = this.log.append(seq, deltas);
-    if (contiguous && deltas.length === 0) return;
+    // 只在本次扇出共享纯函数结果，不把已退订的观察者或旧窗口挂在 publisher 上。
+    // 空窗口按编码分组；非空窗口只会由同编码的同一批次产生，回滚合并则自然分离。
+    const shared = this.subscriptions.size > 1 && contiguous && deltas.length > 0
+      ? new Map<string | readonly ConversationDelta[], ConversationDelta[] | null>()
+      : undefined;
     for (const subscription of this.subscriptions.values()) {
       // 初始水位还未裁决，回入的事实会由快照或保留窗一并读取，不应再入后继 buffer。
       if (subscription.bootstrapState !== "ready" || subscription.resyncRequired) continue;
-      if (!contiguous) {
-        // 上游拒绝的事件可能消费序号。跨洞的 (sentSeq, seq] 并非可重放的连续事实。
+      // 即便 reducer 没产 op，序号也会推进并淘汰旧日志；必须先判缺口，再跳过空增量。
+      if (!contiguous || !this.canContinue(subscription, subscription.inFlight)) {
         this.requireSnapshot(subscription);
         continue;
       }
-      const next = this.bufferDeltas(subscription, subscription.buffer, deltas);
+      if (!deltas.length) continue;
+      const key = subscription.buffer.length ? subscription.buffer : subscription.encodingKey;
+      let next = shared?.get(key);
+      if (next === undefined) {
+        next = this.bufferDeltas(subscription, subscription.buffer, deltas);
+        shared?.set(key, next);
+      }
       if (next === null) this.requireSnapshot(subscription);
       else subscription.buffer = next;
     }
+  }
+
+  private canContinue(subscription: Subscription, inFlight: Subscription["inFlight"]): boolean {
+    // 直出不依赖历史；手机后继从已锁定的 W 开始，不能因初帧未 commit 而多算一段积压。
+    return subscription.profile === DELIVERY_PROFILES.continuous ||
+      this.log.covers(inFlight?.frame.toSeq ?? subscription.sentSeq, this.seq);
   }
 
   private requireSnapshot(subscription: Subscription): void {
@@ -704,6 +726,8 @@ export class ConversationTopicPublisher extends TopicPublisherSubscriptions<
       this.log.reset(current.seq);
     }
     for (const subscription of this.subscriptions.values()) {
+      // 初订尚未锁定 W，会直接从新基线裁决；否则已对齐的空 resume 也会多挂一次修复。
+      if (subscription.bootstrapState !== "ready") continue;
       this.requireSnapshot(subscription);
       // adopt 后旧 projection 上预留的帧不可再 commit；失败 replay 从未触碰该 reservation。
       subscription.inFlight = null;
@@ -741,12 +765,16 @@ export class ConversationTopicPublisher extends TopicPublisherSubscriptions<
   /** 生产 gateway 入口：初始帧也必须等 physical batch 全接受才 commit。 */
   subscribeReserved(params: ConversationSubscribeParams): ConversationSubscribeResult {
     this.ensureActive();
+    const profile = params.deliveryProfile ?? "replayable";
+    const workflowRunDeltas = params.workflowRunDeltas === true;
+    const pluginDiscoveryUi = params.pluginDiscoveryUi === true;
     const subscription: Subscription = {
       subscriptionId: `sub-${this.logEpoch}-${this.nextSubscriptionSerial++}`,
       connectionId: params.connectionId,
-      profile: DELIVERY_PROFILES[params.deliveryProfile ?? "replayable"],
-      workflowRunDeltas: params.workflowRunDeltas === true,
-      pluginDiscoveryUi: params.pluginDiscoveryUi === true,
+      profile: DELIVERY_PROFILES[profile],
+      workflowRunDeltas,
+      pluginDiscoveryUi,
+      encodingKey: `${profile}:${workflowRunDeltas}:${pluginDiscoveryUi}`,
       buffer: [],
       resyncRequired: false,
       sentSeq: 0,
@@ -758,9 +786,7 @@ export class ConversationTopicPublisher extends TopicPublisherSubscriptions<
       (sentAt, previous) => {
         // 不同能力/profile 在同一 seq 上可能缺少流式字段、工作流节点或挂起卡片。
         const sameProjection = previous
-          ? previous.profile === subscription.profile &&
-            previous.workflowRunDeltas === subscription.workflowRunDeltas &&
-            previous.pluginDiscoveryUi === subscription.pluginDiscoveryUi
+          ? previous.encodingKey === subscription.encodingKey
           : !this.getSnapshot().pendingInteractions.some((item) => item.kind === "pluginInstall");
         const base = sameProjection ? params.base : undefined;
         const replay = this.replayFrom(subscription, base);
@@ -784,7 +810,8 @@ export class ConversationTopicPublisher extends TopicPublisherSubscriptions<
     return this.reserveUpdate(
       subscription,
       subscription.sentSeq,
-      subscription.resyncRequired ? null : subscription.buffer,
+      // 交给 transport 的数组与其他订阅仍在使用的只读窗口分离。
+      subscription.resyncRequired ? null : subscription.buffer.slice(),
       "online",
       sentAt,
     );
@@ -823,7 +850,8 @@ export class ConversationTopicPublisher extends TopicPublisherSubscriptions<
           return false;
         }
         // 两个 buffer 都已按同一个订阅编码；恢复期间的新事件必须保留，合并后再裁决上限。
-        const merged = resyncRequired || subscription.resyncRequired
+        // repair 期间可能正好淘汰旧基线；必须按回滚后那一笔的水位判窗。
+        const merged = resyncRequired || subscription.resyncRequired || !this.canContinue(subscription, inFlight)
           ? null
           : appendConversationSubscriberBuffer(buffer, subscription.buffer, this.subscriberBufferLimits());
         if (merged?.kind === "buffered") subscription.buffer = merged.deltas;

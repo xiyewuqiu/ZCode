@@ -226,6 +226,11 @@ contextBridge.exposeInMainWorld("zcode", {
     ipcRenderer.invoke(PlatformChannels.CancelPendingRemoteConnection, {
       requestId,
     }),
+  prepareProjectWorkspace: (
+    request: import("@zcode/shared").ProjectWorkspaceNavigationRequest,
+    requestId?: string,
+  ): Promise<import("@zcode/shared").HostPreparedProjectWorkspace> =>
+    ipcRenderer.invoke(PlatformChannels.PrepareProjectWorkspace, { request, requestId }),
   bindRemoteWorkspaceSessionContext: (context: {
     remoteSessionId: string;
     workspacePath: string;
@@ -781,61 +786,93 @@ installPluginSandboxHostBridge();
  * 丢失 addEventListener 等原生方法）。改用 window.postMessage 的 transfer
  * 机制将 MessagePort 原样传递到 renderer 的 window context 中。
  */
+// reload 期间远端回包不必等主窗口的 dom-ready。主文档的非 async 模块脚本在
+// DOMContentLoaded 前安装接收器；在此之前 postMessage 的 transfer 一旦丢失就无法重发。
+let servicePortPage: "loading" | "ready" | "retired" = "loading";
+const earlyServicePorts = new Map<MessagePort, object>();
+
+function forgetEarlyPort(this: MessagePort): void {
+  earlyServicePorts.delete(this);
+}
+
+function transferServicePort(port: MessagePort, message: object): void {
+  try {
+    window.postMessage(message, "*", [port]);
+  } catch (error) {
+    // transfer 抛错时所有权仍在 preload；不能让一个坏端口阻断其余窗口内投递。
+    port.close();
+    window.reportError(error);
+  }
+}
+
+function forwardServicePort(ports: readonly MessagePort[], message: object | null): void {
+  const [port] = ports;
+  if (!port || ports.length !== 1 || !message || window.top !== window || servicePortPage === "retired") {
+    for (const unexpected of ports) unexpected.close();
+    return;
+  }
+  if (servicePortPage === "loading") {
+    earlyServicePorts.set(port, message);
+    port.addEventListener("close", forgetEarlyPort, { once: true });
+    return;
+  }
+  transferServicePort(port, message);
+}
+
+function finishEarlyServicePorts(event: Event): void {
+  if (!event.isTrusted || servicePortPage === "retired") return;
+  servicePortPage = event.type === "pagehide" ? "retired" : "ready";
+  for (const [port, message] of earlyServicePorts) {
+    earlyServicePorts.delete(port);
+    port.removeEventListener("close", forgetEarlyPort);
+    if (servicePortPage === "retired") port.close();
+    else transferServicePort(port, message);
+  }
+}
+window.addEventListener("DOMContentLoaded", finishEarlyServicePorts, { once: true });
+window.addEventListener("pagehide", finishEarlyServicePorts, { once: true });
+
 ipcRenderer.on(InternalChannels.ServicePort, (event, payload: unknown) => {
-  const [port] = event.ports;
   const parsed = databaseStartupPortPayloadSchema.safeParse(payload);
-  if (port && parsed.success)
-    window.postMessage({ type: InternalChannels.ServicePort, ...parsed.data }, "*", [port]);
-  else port?.close();
+  forwardServicePort(event.ports, parsed.success ? { type: InternalChannels.ServicePort, ...parsed.data } : null);
 });
 
 ipcRenderer.on(InternalChannels.ScopedServicePort, (event, payload: unknown) => {
-  const [port] = event.ports;
   const parsed = scopedServicePortPayloadSchema.safeParse(payload);
-  if (!port || !parsed.success) return;
-  // Bug 根因：这里曾用手工字段白名单重建 payload；Main 新增 workspace scope 后
-  // Preload 未同步白名单，Renderer 因而把 project logical session 原地绑定成 conversation。
-  window.postMessage(
-    {
-      type: InternalChannels.ScopedServicePort,
-      ...parsed.data,
-    },
-    "*",
-    [port],
-  );
+  // 必须保留完整 workspace scope，不能以手工白名单把 project 误绑为 conversation。
+  forwardServicePort(event.ports, parsed.success ? { type: InternalChannels.ScopedServicePort, ...parsed.data } : null);
 });
 
 ipcRenderer.on(InternalChannels.ScopedServicePortReleased, (_event, payload: unknown) => {
   // 与 port 一样交给 renderer world；是否释放由 renderer 按当前登记判断。
-  if (!payload || typeof payload !== "object") return;
+  if (!payload || typeof payload !== "object" || servicePortPage === "retired") return;
   window.postMessage({ ...payload, type: InternalChannels.ScopedServicePortReleased }, "*");
 });
 
-ipcRenderer.on(
-  InternalChannels.SourceSettingsServicePort,
-  (
-    event,
-    payload: {
-      attachmentId?: string;
-      sourceServerId?: string;
-    },
-  ) => {
-    const [port] = event.ports;
-    if (!port) return;
-    window.postMessage(
-      {
-        type: InternalChannels.SourceSettingsServicePort,
-        attachmentId: payload.attachmentId,
-        sourceServerId: payload.sourceServerId,
-      },
-      "*",
-      [port],
-    );
-  },
-);
+ipcRenderer.on(InternalChannels.SourceSettingsServicePort, (event, payload: unknown) => {
+  const data = payload as { attachmentId?: unknown; sourceServerId?: unknown } | null;
+  const attachmentId = data?.attachmentId;
+  const sourceServerId = data?.sourceServerId;
+  forwardServicePort(
+    event.ports,
+    typeof attachmentId === "string" && attachmentId.trim() &&
+      typeof sourceServerId === "string" && sourceServerId.trim()
+      ? { type: InternalChannels.SourceSettingsServicePort, attachmentId, sourceServerId }
+      : null,
+  );
+});
 
 window.addEventListener("message", (event) => {
-  if (event.source !== window || typeof event.data !== "object" || event.data === null) {
+  if (!event.isTrusted || event.source !== window || typeof event.data !== "object" || event.data === null) {
+    return;
+  }
+  if (servicePortPage === "retired") {
+    // 已经 transfer、但消息排到 pagehide 之后时，业务接收器已被移除。
+    const type = event.data.type;
+    if (type === InternalChannels.ServicePort || type === InternalChannels.ScopedServicePort ||
+        type === InternalChannels.SourceSettingsServicePort) {
+      for (const port of event.ports) port.close();
+    }
     return;
   }
   const payload = event.data as {

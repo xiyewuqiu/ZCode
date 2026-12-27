@@ -1,9 +1,16 @@
-import type { ModelCallWrapper, TokenUsageInfo, ToolEntry } from "@zcode/contracts";
-import { resolveToolResultTokenBudget } from "../../tool/result-persistence-format.js";
+import type { ModelCallWrapper, TokenUsageInfo } from "@zcode/contracts";
+import type { ToolEntry } from "../../tool/index.js";
+import {
+  estimateToolResultTokens,
+  formatCompactPersistedOutputContent,
+  formatGenericPersistedOutputContent,
+  normalizeToolResultBudgetValue,
+  resolveToolResultTokenBudget,
+  truncateMiddleForModel,
+} from "../../tool/result-persistence-format.js";
 import { reportedTokenCount } from "../../agent/message-history-usage.js";
 import { modelMessageContentToText } from "../deps.js";
 import { isToolOutputError } from "../../tool/executor/errors.js";
-import { estimateTokens } from "../../context/utils.js";
 import {
   createRuntimeToolResultEntry,
   systemReminderAttachmentEntry,
@@ -45,10 +52,10 @@ export function toTokenUsageInfo(usage?: {
     ? (write !== undefined ? "both" : "read")
     : (write !== undefined ? "write" : "none");
   return {
-    total: usage?.totalTokens,
+    total: reportedTokenCount(usage?.totalTokens),
     input: reportedTokenCount(usage?.inputTokens) ?? 0,
-    output: usage?.outputTokens ?? 0,
-    reasoning: usage?.reasoningTokens ?? 0,
+    output: reportedTokenCount(usage?.outputTokens) ?? 0,
+    reasoning: reportedTokenCount(usage?.reasoningTokens) ?? 0,
     cache: { read: read ?? 0, write: write ?? 0, reported },
   };
 }
@@ -69,7 +76,45 @@ export function stringifyToolResultOutput(result: ToolExecutionResult): string {
 const MAX_UNPROJECTED_TOOL_RESULT_BYTES = 100_000;
 const OUTPUT_RECOVERY_GUIDANCE =
   "Narrow a read-only query or inspect the recorded result. Verify side effects before retrying.";
-const TRUNCATION_NOTICE = "Tool output truncated by resultBudget";
+const PERSISTED_OUTPUT_END = "\n</persisted-output>";
+const EXECUTOR_NOTICE_TAIL = /^, maxModelBytes=\d+, strategy=[\w-]+\]/;
+
+function hasArtifactEnvelope(content: string, persistedPath: string, originalBytes: number): boolean {
+  // 预览也可能含有另一份落盘外壳；不能把两份引用拼成当前结果的一份完整凭据。
+  if (
+    !content.startsWith("<persisted-output>\n") || !content.endsWith(PERSISTED_OUTPUT_END) ||
+    content.indexOf("<persisted-output>", 1) >= 0 ||
+    content.indexOf("</persisted-output>") !== content.length - "</persisted-output>".length
+  ) return false;
+  // 只用空预览生成标准头，沿用两种大小进位及取整规则，既不读取原输出也不复制大段预览。
+  for (const format of [formatGenericPersistedOutputContent, formatCompactPersistedOutputContent]) {
+    const template = format({ content: "", persistedPath, originalBytes });
+    const header = template.slice(0, template.indexOf("\n\n"));
+    if (content === header + PERSISTED_OUTPUT_END ||
+        content.startsWith(template.slice(0, -PERSISTED_OUTPUT_END.length))) return true;
+  }
+  return false;
+}
+
+function withRecoveryNotice(
+  content: string,
+  serialization: NonNullable<ToolExecutionResult["serialization"]>,
+): string {
+  const { artifactPath, budgetStrategy, originalBytes } = serialization;
+  const path = budgetStrategy === "artifact" && artifactPath?.trim() && !/[\r\n\0]/.test(artifactPath)
+    ? artifactPath : undefined;
+  if (path && hasArtifactEnvelope(content, path, originalBytes)) return content;
+
+  // 预览中的路径、大小和残缺标记不能拼成落盘证明，必须匹配同一条完整提示。
+  const reference = path ? `artifactPath=${path}, ` : "";
+  const start = `[Tool output truncated by resultBudget: ${reference}originalBytes=${originalBytes}`;
+  const index = content.lastIndexOf(start);
+  if (index >= 0) {
+    const end = index + start.length;
+    if (content[end] === "]" || EXECUTOR_NOTICE_TAIL.test(content.slice(end))) return content;
+  }
+  return `${content}\n\n${start}]${path ? "" : ` ${OUTPUT_RECOVERY_GUIDANCE}`}`;
+}
 
 export function modelContentForToolResult(
   result: ToolExecutionResult,
@@ -77,29 +122,14 @@ export function modelContentForToolResult(
 ): ModelMessageContent {
   const { serialization } = result;
   // 部分执行器只提供序列化结果。重新 stringify 原对象会丢掉索引状态、工具引用和已执行的预算裁剪。
+  // 兼容执行器的原始失败文案可能包含整段输出。只对尚无显式投影的错误沿用工具头尾规则。
   const content = result.modelContent ??
-    (!result.success ? result.error?.message : undefined) ??
+    (!result.success && result.error ? truncateMiddleForModel(result.error.message) : undefined) ??
     serialization?.modelContent ?? serialization?.content;
   if (content !== undefined) {
-    if (!result.success || typeof content !== "string" || !serialization?.truncated) return content;
-    // 已有预览和结构化块不再裁剪。缺少落盘依据时只说明截断，不能凭策略名杜撰恢复路径。
-    const path = serialization.budgetStrategy === "artifact" ? serialization.artifactPath : undefined;
-    const size = `originalBytes=${serialization.originalBytes}`;
-    const notice = `[${TRUNCATION_NOTICE}: `;
-    if (path?.trim()) {
-      // 预览中的相似文件名（如 full.txt.bak）不证明已有恢复引用。只认完整落盘头或带大小的提示。
-      const reference = `artifactPath=${path}, ${size}`;
-      const hasEnvelope =
-        content.startsWith("<persisted-output>\nOutput too large (") &&
-        content.split("\n", 2)[1]?.endsWith(`). Full output saved to: ${path}`);
-      return hasEnvelope || content.includes(`${notice}${reference}]`) || content.includes(`${notice}${reference},`)
-        ? content
-        : `${content}\n\n${notice}${reference}]`;
-    }
-    // executor 的截断提示可能还含 artifactPath、maxModelBytes 等字段，已有原大小就不重复追加。
-    return content.includes(notice) && (content.includes(`${size}]`) || content.includes(`${size},`))
-      ? content
-      : `${content}\n\n${notice}${size}] ${OUTPUT_RECOVERY_GUIDANCE}`;
+    return result.success && typeof content === "string" && serialization?.truncated
+      ? withRecoveryNotice(content, serialization)
+      : content;
   }
   if (result.output === undefined) return "";
   let raw: string | undefined;
@@ -113,11 +143,15 @@ export function modelContentForToolResult(
     return `Tool output unavailable: could not serialize the result. ${OUTPUT_RECOVERY_GUIDANCE}`;
   }
 
-  // 补投影不能绕过工具的单结果限制。关闭 token 守卫也不能把超字节的原文塞回模型。
-  const byteLimit = budget?.maxModelBytes ?? MAX_UNPROJECTED_TOOL_RESULT_BYTES;
-  const tokenLimit = budget ? resolveToolResultTokenBudget(budget) : 0;
+  // 修复原因（2026-12-27）：没有注册预算的兼容执行器也必须遵守环境上限。非法值不能
+  // 经比较或截断变相关闭守卫；显式 token 零仍保留，UTF-8 字节上限独立生效。
+  const byteLimit = normalizeToolResultBudgetValue(budget?.maxModelBytes) ?? MAX_UNPROJECTED_TOOL_RESULT_BYTES;
+  const tokenLimit = resolveToolResultTokenBudget({
+    maxModelBytes: byteLimit,
+    maxModelTokens: normalizeToolResultBudgetValue(budget?.maxModelTokens),
+  });
   const bytes = Buffer.byteLength(raw, "utf8");
-  const tokens = estimateTokens(raw);
+  const tokens = estimateToolResultTokens(raw);
   const exceeded: string[] = [];
   if (bytes > byteLimit) exceeded.push(`${byteLimit}-byte`);
   if (tokenLimit > 0 && tokens > tokenLimit) exceeded.push(`${tokenLimit}-token`);
@@ -138,18 +172,28 @@ export function toolBatchModelEntries(
   results: readonly ToolExecutionResult[],
   options: {
     registry: Pick<ToolRegistry, "get">;
-    modelCallWrapperOf?: (toolCallId: string) => ModelCallWrapper | undefined;
+    /** Main 已按声明顺序归并；Memory 的准入仍由自身循环负责。 */
+    toolCallById?: ReadonlyMap<string, { name: string; modelCallWrapper?: ModelCallWrapper }>;
   },
-): { toolResults: RuntimeMessageMessageEntry[]; attachments: RuntimeAttachmentEntry[] } {
+): {
+  acceptedResults: ToolExecutionResult[];
+  toolResults: RuntimeMessageMessageEntry[];
+  attachments: RuntimeAttachmentEntry[];
+} {
   // 一批只有一个声明能消费同一 ID。重复投递不能多出孤儿结果，也不能复制 Hook/批次提示。
   // 不跨批记忆 ID；新请求可复用旧 ID，正文相同的不同调用也必须各自闭合。
   const seen = new Set<string>();
+  const acceptedResults: ToolExecutionResult[] = [];
   const toolResults: RuntimeMessageMessageEntry[] = [];
   const hookContexts: RuntimeAttachmentEntry[] = [];
   const batchNotices: RuntimeAttachmentEntry[] = [];
   for (const result of results) {
     if (seen.has(result.toolCallId)) continue;
+    const call = options.toolCallById?.get(result.toolCallId);
+    // 同 ID 异名不能消耗声明，否则正文、预算和持久化的执行事实会分属不同工具。
+    if (options.toolCallById && (!call || call.name !== result.toolName)) continue;
     seen.add(result.toolCallId);
+    acceptedResults.push(result);
     const tool = options.registry.get(result.toolName);
     toolResults.push(
       createRuntimeToolResultEntry(
@@ -157,7 +201,7 @@ export function toolBatchModelEntries(
         result.toolName,
         modelContentForToolResult(result, tool?.resultBudget),
         isErrorForToolResult(result),
-        options.modelCallWrapperOf?.(result.toolCallId),
+        call?.modelCallWrapper,
       ),
     );
     for (const content of result.hookAdditionalContexts ?? []) {
@@ -166,7 +210,7 @@ export function toolBatchModelEntries(
     const notice = result.success ? tool?.formatBatchNotice?.(result.output) : undefined;
     if (notice) batchNotices.push(systemReminderAttachmentEntry(notice.source, notice.content));
   }
-  return { toolResults, attachments: [...hookContexts, ...batchNotices] };
+  return { acceptedResults, toolResults, attachments: [...hookContexts, ...batchNotices] };
 }
 
 export function stringifyForEstimation(value: unknown): string {

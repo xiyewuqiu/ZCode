@@ -25,12 +25,19 @@ export class ServiceCollection {
   private readonly _services = new Map<string, unknown>();
   private _lifecycle: "open" | "closing" | "closed" = "open";
   private _activeCalls = 0;
+  private _activityRevision = 0;
   private _drain?: PromiseWithResolvers<void>;
+
+  /** 关窗取证不能只看 Agent：RPC 可能仍停在 Task 准备阶段，甚至在 CLI 探测期间进出一次。 */
+  get idleRevision(): number | undefined {
+    return this._lifecycle === "open" && this._activeCalls === 0 ? this._activityRevision : undefined;
+  }
 
   /** 只跟踪已经进入服务的调用，不代替 CommandInbox、会话写权或连接 owner。 */
   async runWhileOpen<T>(invoke: () => Promise<T>): Promise<T> {
     if (this._lifecycle !== "open") throw new Error("fault.host.draining");
     // 服务可能在返回 Promise 前同步重入关闭；先计入排空，业务异常仍交回原调用者。
+    this._activityRevision++;
     this._activeCalls++;
     try {
       return await invoke();

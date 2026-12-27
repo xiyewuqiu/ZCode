@@ -1,6 +1,7 @@
 import type { McpAppInstance } from "@zcode/shared/mcp-apps";
 import { createHash, randomUUID } from "node:crypto";
 
+/** 签发时固定的逻辑页面与账号上下文；连接来源和代际另行记录。 */
 export interface McpUiInstanceBinding {
   workspace: string;
   accountContext?: string;
@@ -148,4 +149,5 @@ export class McpUiInstances {
       if (record.binding.sessionId === sessionId) this.close(record.lease);
   }
 }
+/** 同一 Agent 内的协议处理器共享此表；实例身份不能由页面自行声明。 */
 export const mcpUiInstances = new McpUiInstances();

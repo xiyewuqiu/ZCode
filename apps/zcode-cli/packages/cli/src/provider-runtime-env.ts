@@ -13,6 +13,7 @@ import {
   type ZCodeBuiltinRefreshEvent,
 } from "@zcode/provider-node";
 import { resolveRuntimeZCodeEndpointOrigin, ZCODE_VERSION } from "@zcode/shared";
+import { parseCliInvocation } from "./arguments.js";
 import type { CliEnv } from "./env.js";
 
 export const SEA_ZCODE_BUILTIN_PROVIDER_CONFIG_ASSET_KEY = "zcode-provider/zcode-builtin.json";
@@ -103,30 +104,25 @@ export async function prepareCliProviderRuntimeEnv(
 }
 
 function requiresProviderRuntime(argv: readonly string[]): boolean {
-  if (argv.some((arg) => arg === "--help" || arg === "-h" || arg === "--version" || arg === "-v")) {
+  let parsed: ReturnType<typeof parseCliInvocation>;
+  try {
+    // 修复原因（2026-12-27）：按 argv[0] 猜命令会漏掉带全局选项的 plan run，也会误判位置 help。
+    parsed = parseCliInvocation(argv);
+  } catch {
+    // 非法参数由 CLI 入口输出诊断；此处不应为了格式错误提前加载 Provider 资源。
     return false;
   }
-  if (
-    argv.some(
-      (arg) =>
-        arg === "--prompt" ||
-        arg.startsWith("--prompt=") ||
-        arg === "--target" ||
-        arg.startsWith("--target="),
-    )
-  ) {
-    return true;
-  }
 
-  const command = argv[0];
-  if (command === undefined || command.startsWith("-")) return true;
-  return (
-    command === "tui" ||
-    command === "app-server" ||
-    command === "agent-server" ||
-    command === "login" ||
-    command === "logout"
-  );
+  if (parsed.helpInvocation || parsed.values.version === true) return false;
+  if (parsed.values.prompt !== undefined || parsed.values.target !== undefined) return true;
+
+  // 计划只有 run 会进入 runPrompt(/workflow)，读取、校验和其他计划操作保持轻量只读路径。
+  if (parsed.planRun) return true;
+
+  const command = parsed.positionals[0];
+  if (command === undefined) return true;
+  return command === "tui" || command === "app-server" || command === "agent-server" ||
+    command === "login" || command === "logout";
 }
 
 async function resolveBundledZCodeBuiltinProviderConfig(input: {

@@ -86,12 +86,16 @@ export class ConcurrencyController {
    */
   constructor(
     readonly key: string,
-    readonly initial: number,
+    initial: number,
     growthLimit: number = initial,
   ) {
-    this.cap = initial;
-    this.growthLimit_ = Math.max(initial, growthLimit);
+    // 修复原因（2026-12-27）：外部治理器的脏 cap 不能进入 AIMD 状态，否则 NaN/小数会让准入和 epoch 永久失真。
+    this.initial = Math.max(1, normalizeConcurrency(initial));
+    this.cap = this.initial;
+    this.growthLimit_ = Math.max(this.initial, normalizeConcurrency(growthLimit, this.initial));
   }
+
+  readonly initial: number;
 
   snapshot(): ConcurrencyControllerSnapshot {
     return {
@@ -224,7 +228,7 @@ export class ConcurrencyController {
   /** 治理器在队列变化时喂入的等待者数（有需求才加 cap）。 */
   waiters(now: number, count: number): ConcurrencyChange[] {
     const changes = this.idleReset(now);
-    this.waiters_ = Math.max(0, count);
+    this.waiters_ = normalizeConcurrency(count, 0);
     return changes;
   }
 
@@ -239,7 +243,7 @@ export class ConcurrencyController {
    */
   setGrowthLimit(now: number, limit: number): ConcurrencyChange[] {
     const changes = this.idleReset(now);
-    this.growthLimit_ = Math.max(this.initial, Math.floor(limit));
+    this.growthLimit_ = Math.max(this.initial, normalizeConcurrency(limit, this.initial));
     if (this.cap <= this.growthLimit_) return changes;
     const previous = this.cap;
     this.cap = this.growthLimit_;
@@ -263,7 +267,7 @@ export class ConcurrencyController {
    */
   seed(now: number, target: number): ConcurrencyChange[] {
     const changes = this.idleReset(now);
-    const next = Math.min(this.growthLimit_, Math.floor(target));
+    const next = Math.min(this.growthLimit_, normalizeConcurrency(target, this.cap));
     if (next <= this.cap) return changes;
     if (
       this.lastThrottledAt !== undefined &&
@@ -333,4 +337,9 @@ export class ConcurrencyController {
       ...(cooldownMs === undefined ? {} : { cooldownMs }),
     };
   }
+}
+
+function normalizeConcurrency(value: number, fallback = 1): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
 }

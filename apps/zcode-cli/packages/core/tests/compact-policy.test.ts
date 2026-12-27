@@ -1,12 +1,22 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { createRootTraceContext, createSessionId, SessionEventType } from "@zcode/contracts";
+import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
+import { createTestAgentRuntime } from "./test-agent-runtime.js";
+import { createTestSessionEventStore } from "./test-event-store.js";
+import { createTestModelFactory, createTestRuntimeModel } from "./test-runtime-model.js";
 
 import {
   estimateMessageTokens,
   getAutoCompactOutputReserveTokens,
   getAutoCompactThreshold,
   getEffectiveContextWindowSize,
+  getUsageTotalTokens,
   shouldAutoCompact,
 } from "../src/compact/index.js";
+import { estimateCurrentModelInputTokens, estimateRequestToolsTokens } from "../src/runtime/methods/compact.js";
+import { autoCompactDecisionLogContext } from "../src/runtime/methods/compact-log-context.js";
+import { findLatestCommittedAssistantUsage } from "../src/runtime/methods/turn-model-step-usage.js";
+import { toTokenUsageInfo } from "../src/runtime/helpers/tool-result.js";
 import {
   resolveModelStepMaxOutputTokens,
   resolveNormalRequestMaxOutputTokens,
@@ -17,7 +27,102 @@ const ENOUGH_MESSAGES = [
   { role: "assistant" as const, content: "old answer" },
 ];
 
+describe("compact usage evidence", () => {
+  it.each([
+    { usage: { inputTokens: 70, outputTokens: 8 }, total: 78, outputs: [8], skip: false },
+    { usage: { totalTokens: 0, outputTokens: 0 }, total: 0, outputs: [0], skip: false },
+    { usage: { cacheReadTokens: 5 }, total: undefined, outputs: [], skip: false },
+    { usage: { totalTokens: 10 }, total: 10, outputs: [], skip: false },
+    { usage: {}, total: undefined, outputs: [], skip: true },
+  ])("separates boundary totals from span outputs ($usage, skip=$skip)", async ({ usage, total, outputs, skip }) => {
+    const runtime = createTestAgentRuntime(createSessionId(), {
+      modelStreaming: "off", titleGeneration: { enabled: false },
+    }, {
+      eventStore: createTestSessionEventStore(),
+      modelFactory: createTestModelFactory({
+        generateText: async () => ({ text: "<summary>facts</summary>", finishReason: "stop", usage }),
+      }),
+    });
+    onTestFinished(() => runtime.close());
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const start = owner.agentTelemetry.compaction.bind(owner.agentTelemetry);
+    const setOutputTokens = vi.fn();
+    vi.spyOn(owner.agentTelemetry, "compaction").mockImplementationOnce((input) => ({ ...start(input), setOutputTokens }));
+    owner.messageHistory.addUser("question");
+    if (!skip) owner.messageHistory.addAssistant("answer");
+    const { events } = await runtime.executeTurn("/compact");
+    const boundary = events.find((event) => event.type === SessionEventType.CompactBoundary)?.payload;
+    if (skip) expect(boundary).toBeUndefined();
+    else if (total === undefined) expect(boundary).not.toHaveProperty("postCompactTokenCount");
+    else expect(boundary).toMatchObject({ postCompactTokenCount: total });
+    expect(events.find((event) => event.type === SessionEventType.TurnComplete)?.payload)
+      .toMatchObject({ tokenCount: total ?? 0 });
+    expect(setOutputTokens.mock.calls.map(([value]) => value)).toEqual(outputs);
+  });
+
+  it.each([true, false])("uses one reactive decision for logging and telemetry (anchor: %s)", async (anchor) => {
+    const sessionId = createSessionId();
+    const warn = vi.fn();
+    const logger = { child: () => logger, debug: vi.fn(), info: vi.fn(), warn, error: vi.fn() };
+    const runtime = createTestAgentRuntime(sessionId, {}, { logger, eventStore: createTestSessionEventStore() });
+    onTestFinished(() => runtime.close());
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const messages = [...ENOUGH_MESSAGES, { role: "user" as const, content: "next input" }];
+    const entries = messages.map((message) => ({
+      message,
+      tokens: message.role === "assistant" && anchor ? toTokenUsageInfo({ inputTokens: 700, outputTokens: 8 }) : undefined,
+    }));
+    const tools = [{ name: "Read", description: "read a file", inputSchema: {} }];
+    const getContinuationTools = vi.fn(() => tools);
+    const compact = vi.spyOn(owner, "compactActiveConversation").mockResolvedValueOnce({
+      displayText: "skip", entries, outcome: "skipped", tokenCount: 0,
+    });
+    await owner.reactiveCompactAfterContextExceeded(new Error("overflow"), createRootTraceContext({ sessionId }), [], undefined, {
+      model: createTestRuntimeModel({ generateText: async () => { throw new Error("unexpected summary"); } }),
+      turnRequestState: { entries, outputTokenContinuationCount: 0 }, modelStepIndex: 1, rapidRefillCount: 0, getContinuationTools,
+    });
+    const incremental = estimateMessageTokens(messages.slice(2));
+    const tokenCount = anchor ? 708 + incremental : estimateMessageTokens(messages) + estimateRequestToolsTokens(tools);
+    const tokenSource = anchor ? "provider_usage" : "estimate";
+    const log = warn.mock.calls.map((call) => call[1]).find((context) => context?.event === "compact.reactive.started");
+    expect(log).toMatchObject({ tokenCount, tokenSource });
+    expect(log.estimatedIncrementalTokenCount).toBe(anchor ? incremental : undefined);
+    expect(compact.mock.calls[0]?.[3]?.compactContextTelemetry).toMatchObject({ inputTokens: tokenCount, tokenSource });
+    expect(getContinuationTools).toHaveBeenCalledTimes(anchor ? 0 : 1);
+  });
+});
+
 describe("auto compact policy", () => {
+  it("keeps missing summary totals distinct from a measured zero", () => {
+    expect(getUsageTotalTokens()).toBeUndefined();
+    expect(getUsageTotalTokens({ inputTokens: 80 })).toBeUndefined();
+    expect(getUsageTotalTokens({ cacheReadTokens: 20, cacheWriteTokens: 5, outputTokens: 3 })).toBeUndefined();
+    expect(getUsageTotalTokens({ totalTokens: 0 })).toBe(0);
+    expect(getUsageTotalTokens({ totalTokens: 80, inputTokens: 70, outputTokens: 8 })).toBe(80);
+    expect(getUsageTotalTokens({ inputTokens: 70, cacheReadTokens: 20, outputTokens: 8 })).toBe(78);
+    expect(getUsageTotalTokens({ totalTokens: -1, outputTokens: 0.4, inputTokens: 1 })).toBeUndefined();
+    expect(getUsageTotalTokens({ inputTokens: Number.MAX_SAFE_INTEGER, outputTokens: 1 })).toBeUndefined();
+  });
+
+  it("does not replace a window anchor with cache-only counters, nor treat compatibility zeros as reports", () => {
+    const message = { role: "assistant" as const, content: "response" };
+    const counters = { message, tokens: toTokenUsageInfo({ cacheReadTokens: 60, cacheWriteTokens: 30 }) };
+    const anchor = { message, tokens: toTokenUsageInfo({ inputTokens: 200, outputTokens: 12, cacheWriteTokens: 0 }) };
+    expect(estimateCurrentModelInputTokens([message], [counters], 40)).toBe(40 + estimateMessageTokens([message]));
+    expect(estimateCurrentModelInputTokens([message, message], [anchor, counters], 40))
+      .toBe(212 + estimateMessageTokens([message]));
+    const usage = findLatestCommittedAssistantUsage([anchor, counters]);
+    expect(usage?.messageIndex).toBe(0);
+    expect(usage?.baseline.cacheReadTokens).toBeUndefined();
+    expect(usage?.baseline.cacheWriteTokens).toBe(0);
+    const legacy = { message, tokens: { ...anchor.tokens, cache: { read: 4, write: 0 } } };
+    const restored = findLatestCommittedAssistantUsage([legacy]);
+    expect(restored?.baseline.cacheReadTokens).toBe(4);
+    expect(restored?.baseline.cacheWriteTokens).toBeUndefined();
+    const malformed = { message, tokens: { ...anchor.tokens, input: 10.5 } };
+    expect(findLatestCommittedAssistantUsage([malformed])).toBeUndefined();
+  });
+
   it("counts reasoning blocks in the local fallback estimate", () => {
     expect(
       estimateMessageTokens([
@@ -248,6 +353,11 @@ describe("auto compact policy", () => {
       },
     });
 
+    expect(autoCompactDecisionLogContext(decision)).toMatchObject({
+      providerContextUsageTokenCount: 170_000,
+      estimatedIncrementalTokenCount: 1_000,
+    });
+    expect(autoCompactDecisionLogContext(decision)).not.toHaveProperty("providerIncrementalTokenCount");
     expect(decision).toMatchObject({
       providerContextUsageTokenCount: 170_000,
       providerIncrementalTokenCount: 1_000,

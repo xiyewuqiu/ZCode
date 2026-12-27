@@ -296,8 +296,8 @@ private fun RemoteQrCameraPreview(
                         cameraProvider = provider
                     },
                     onScanned = { raw ->
-                        val accepted = onScanned(raw)
-                        if (!accepted) {
+                        // 已排到主线程的旧扫码结果可能晚于切页甚至关闭，不能重新打开旧目标。
+                        if (!disposed.get() && !onScanned(raw)) {
                             onCameraError(invalidQrMessage)
                             consumed.set(false)
                         }
@@ -331,10 +331,8 @@ private fun bindRemoteQrCamera(
                     }
                     return@addListener
                 }
-            if (disposed.get()) {
-                provider.unbindAll()
-                return@addListener
-            }
+            // Provider 由相机框架共享；旧请求迟到时不能解绑新扫码页的相机。
+            if (disposed.get()) return@addListener
 
             onProviderReady(provider)
             val preview = Preview.Builder().build().also {
@@ -650,7 +648,8 @@ private fun RemoteControlWebViewScreen(
 
 @Composable
 private fun RemoteNetworkDialog(page: RemoteAttachment.Page, onClose: () -> Unit) {
-    val offline = page.network == PageNetwork.Offline
+    val prompt = page.network
+    val offline = prompt == PageNetwork.Offline
     // 普通遮罩不会阻止键盘和旧审批按钮；用独立模态窗口，恢复网络也不自动放行。
     AlertDialog(
         onDismissRequest = {},
@@ -663,7 +662,10 @@ private fun RemoteNetworkDialog(page: RemoteAttachment.Page, onClose: () -> Unit
             if (offline) {
                 TextButton(onClick = onClose) { Text(stringResource(R.string.remote_close_button)) }
             } else {
-                Button(onClick = page::returnToPage) { Text(stringResource(R.string.remote_return_button)) }
+                // 网络变化可能在一帧内合并；撤掉上次按压，并让回调只确认它展示的那次恢复。
+                androidx.compose.runtime.key(prompt) {
+                    Button(onClick = { page.returnToPage(prompt) }) { Text(stringResource(R.string.remote_return_button)) }
+                }
             }
         },
         dismissButton = {
@@ -711,8 +713,10 @@ private fun RemoteControlTopBar(
             )
             Spacer(modifier = Modifier.width(8.dp))
         }
-        TextButton(onClick = onReload) {
-            Text(stringResource(R.string.remote_reload_button))
+        if (onReload != null) {
+            TextButton(onClick = onReload) {
+                Text(stringResource(R.string.remote_reload_button))
+            }
         }
         TextButton(onClick = onClose) {
             Text(stringResource(R.string.remote_close_button))
@@ -722,34 +726,43 @@ private fun RemoteControlTopBar(
 
 @Composable
 private fun RemoteControlErrorOverlay(
-    message: String,
+    page: RemoteAttachment.Page,
+    failure: PageFailure,
     onRetry: () -> Unit,
+    onClose: () -> Unit,
 ) {
+    val reason = if (page.location == null) PageFailure.Unavailable else failure
     Surface(
         modifier = Modifier
             .fillMaxSize()
+            .navigationBarsPadding()
             .padding(20.dp),
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
     ) {
         Column(
-            modifier = Modifier.padding(20.dp),
+            modifier = Modifier.verticalScroll(rememberScrollState()).padding(20.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.Start,
         ) {
+            val offline = reason.retryable && page.network == PageNetwork.Offline
             Text(
-                text = stringResource(R.string.remote_load_failed_title),
+                text = stringResource(if (offline) R.string.remote_offline else R.string.remote_load_failed_title),
                 style = MaterialTheme.typography.titleMedium,
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = message,
+                text = stringResource(reason.message),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(modifier = Modifier.height(16.dp))
-            Button(onClick = onRetry) {
-                Text(stringResource(R.string.remote_retry_button))
+            if (reason.retryable) {
+                Button(onClick = onRetry, enabled = page.canRetry) {
+                    Text(stringResource(R.string.remote_retry_button))
+                }
+            } else {
+                Button(onClick = onClose) { Text(stringResource(R.string.remote_close_button)) }
             }
         }
     }
@@ -757,11 +770,11 @@ private fun RemoteControlErrorOverlay(
 
 @SuppressLint("SetJavaScriptEnabled")
 private fun createRemoteControlWebView(
-    context: android.content.Context,
-    entryUrl: String,
+    context: Context,
+    page: RemoteAttachment.Page,
+    owns: (WebView?) -> Boolean,
     onLoadingChanged: (Boolean) -> Unit,
     onProgressChanged: (Int) -> Unit,
-    onMainFrameError: (String) -> Unit,
 ): WebView {
     CookieManager.getInstance().setAcceptCookie(true)
 
@@ -786,27 +799,57 @@ private fun createRemoteControlWebView(
         }
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                onProgressChanged(newProgress)
+                if (owns(view)) onProgressChanged(newProgress)
+            }
+
+            override fun onPermissionRequest(request: PermissionRequest) {
+                // 扫码授权只给原生相机；页面及已撤销视图都不能借此获取设备权限。
+                request.deny()
             }
         }
         webViewClient = object : WebViewClient() {
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                // POST 等主文档导航不会经过 shouldOverrideUrlLoading。此回调在工作线程，
+                // 只读该代不可变的入口，不能碰 WebView 或 Compose 的当前页面状态。
+                if (!request.isForMainFrame ||
+                    RemoteControlUrlPolicy.resolveNavigation(page.entryUrl, request.url) != null
+                ) return null
+                return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", emptyMap(), null)
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                if (!owns(view)) return
+                // 重定向、历史返回仍以实际主文档为准；校验失败后禁止继续展示或交互。
+                page.recordLocation(url)
+                if (!page.isLive) {
+                    view.stopLoading()
+                    return
+                }
                 onLoadingChanged(true)
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                // replaceState 清理配对参数不会重新触发 onPageStarted。
+                if (owns(view) && url != null) page.recordLocation(url)
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
-                onLoadingChanged(false)
+                if (owns(view)) onLoadingChanged(false)
             }
 
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest,
             ): Boolean {
-                if (!request.isForMainFrame) {
-                    return false
-                }
+                // 换代到 Compose 释放旧视图之间仍可能收到导航，必须在 loadUrl 和外部 Intent 前拦截。
+                if (!owns(view)) return true
+                if (!request.isForMainFrame) return false
+                if (!page.canInteract) return true
 
-                val resolved = RemoteControlUrlPolicy.resolveNavigation(entryUrl, request.url)
+                val resolved = RemoteControlUrlPolicy.resolveNavigation(page.entryUrl, request.url)
                 if (resolved != null) {
                     if (request.url.scheme == "zcode") {
                         view.loadUrl(resolved)
@@ -815,6 +858,8 @@ private fun createRemoteControlWebView(
                     return false
                 }
 
+                // 修复原因（2026-12-27）：观察页拒绝的同源交互链接不能交给外部浏览器绕过原生准入。
+                if (RemoteControlUrlPolicy.isObservation(page.entryUrl)) return true
                 // 跨挂接跳转不能绕到外部 Intent 再回到本壳；只把用户点击的普通网页交给浏览器。
                 if (request.hasGesture() &&
                     (request.url.scheme == "https" || request.url.scheme == "http") &&
@@ -830,11 +875,23 @@ private fun createRemoteControlWebView(
                 request: WebResourceRequest?,
                 error: WebResourceError?,
             ) {
-                if (request?.isForMainFrame != true) {
-                    return
-                }
-                onLoadingChanged(false)
-                onMainFrameError(error?.description?.toString().orEmpty())
+                if (owns(view) && request?.isForMainFrame == true) page.fail(PageFailure.Load)
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse,
+            ) {
+                // 图片等子资源也会报 HTTP 错误，不能因此撤销整个挂接或展示返回正文。
+                if (!owns(view) || !request.isForMainFrame) return
+                page.fail(PageFailure.fromHttp(errorResponse.statusCode))
+            }
+
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                // 同一个渲染进程可服务多个视图。只撤销回调所属页，由 onRelease 销毁该实例。
+                if (owns(view)) page.fail(PageFailure.Renderer)
+                return true
             }
         }
     }

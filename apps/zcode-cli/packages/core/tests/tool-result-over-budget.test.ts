@@ -26,6 +26,8 @@ import { PermissionService, defaultPermissionConfig } from "../src/permission/se
 import { createToolExecutor } from "../src/tool/executor.js";
 import {
   TOOL_RESULT_MAX_TOKENS_ENV,
+  formatCompactPersistedOutputContent,
+  formatGenericPersistedOutputContent,
   formatToolResultOverBudgetMessage,
   resolveToolResultTokenBudget,
 } from "../src/tool/result-persistence-format.js";
@@ -79,6 +81,39 @@ describe("runtime result projection", () => {
     expect(modelContentForToolResult({ ...result, modelContent: text })).toBe(text);
   });
 
+  it("requires a complete artifact reference with the matching size, not a preview fragment", () => {
+    const input = { content: "preview".repeat(1000), originalBytes: 250_000, persistedPath: "/session/full.txt" };
+    const project = (modelContent: string) => stringifyToolResultOutput({ ...result, modelContent });
+    const notice = "[Tool output truncated by resultBudget: artifactPath=/session/full.txt, originalBytes=250000";
+    const generic = formatGenericPersistedOutputContent(input);
+    for (const complete of [
+      generic,
+      formatCompactPersistedOutputContent(input),
+      `short preview\n\n${notice}, maxModelBytes=150, strategy=artifact]`,
+    ]) expect(project(complete)).toBe(complete);
+    for (const partial of [
+      generic.replace("</persisted-output>", ""),
+      generic.replace("250 KB", "1 KB"),
+      `${generic}\n${generic}`,
+      generic.replace("preview", "<persisted-output>nested</persisted-output>"),
+      `preview\n${notice}, unfinished`,
+    ]) {
+      const repaired = project(partial);
+      expect(repaired).toBe(`${partial}\n\n${notice}]`);
+      expect(project(repaired)).toBe(repaired);
+    }
+  });
+
+  it("does not join disconnected markers or claim a malformed recovery path", () => {
+    const preview = "[Tool output truncated by resultBudget: originalBytes=1]\nother: originalBytes=250000]";
+    const serialization = { ...result.serialization!, artifactPath: "/session/a\nnot-a-path" };
+    const text = stringifyToolResultOutput({ ...result, serialization, modelContent: preview });
+    expect(text).toContain("[Tool output truncated by resultBudget: originalBytes=250000]");
+    expect(text).toContain("read-only");
+    expect(text).not.toContain("artifactPath=");
+    expect(modelContentForToolResult({ ...result, serialization, modelContent: text })).toBe(text);
+  });
+
   it("deduplicates replayed call IDs and hooks within a batch, not equal outputs of distinct calls", () => {
     const batch = toolBatchModelEntries([result, { ...result }, { ...result, toolCallId: "read-2" }], {
       registry: createToolRegistry(),
@@ -86,6 +121,23 @@ describe("runtime result projection", () => {
     expect(batch.toolResults.map((entry) => entry.message.toolCallId)).toEqual(["read-1", "read-2"]);
     expect(batch.attachments.map((entry) => entry.content)).toEqual(["read hook", "read hook"]);
     expect(batch.toolResults[0]?.message.content).toBe(stringifyToolResultOutput(result));
+  });
+
+  it("uses only the first matching declaration result for both history and settlement", () => {
+    const second = { ...result, toolCallId: "read-2" };
+    const replay = { ...result, modelContent: "replayed", hookAdditionalContexts: ["extra"] };
+    const batch = toolBatchModelEntries([
+      { ...replay, toolName: "Other" }, { ...replay, toolCallId: "unknown" }, result, replay, second,
+    ], {
+      registry: createToolRegistry(),
+      toolCallById: new Map([
+        [result.toolCallId, { name: "Read" }],
+        [second.toolCallId, { name: "Read" }],
+      ]),
+    });
+    expect(batch.acceptedResults).toEqual([result, second]);
+    expect(batch.toolResults.map((entry) => entry.message.toolCallId)).toEqual(["read-1", "read-2"]);
+    expect(batch.attachments.map((entry) => entry.content)).toEqual(["read hook", "read hook"]);
   });
 
   it("applies each registered budget only to raw results, including exact byte and token limits", () => {
@@ -152,6 +204,31 @@ describe("runtime result projection", () => {
       expect(message?.content).toContain("could not serialize");
       expect(message?.content).toContain("side effects");
     }
+  });
+
+  it("applies the same token override to unregistered raw results without re-budgeting projections", ({ onTestFinished }) => {
+    const previous = process.env[TOOL_RESULT_MAX_TOKENS_ENV];
+    process.env[TOOL_RESULT_MAX_TOKENS_ENV] = "2";
+    onTestFinished(() => {
+      if (previous === undefined) delete process.env[TOOL_RESULT_MAX_TOKENS_ENV];
+      else process.env[TOOL_RESULT_MAX_TOKENS_ENV] = previous;
+    });
+    const { serialization: _serialization, ...raw } = result;
+    const over = { ...raw, output: "secret!" };
+    const batch = toolBatchModelEntries([over], { registry: createToolRegistry() });
+    expect(batch.acceptedResults).toEqual([over]);
+    expect(batch.toolResults[0]?.message.content).toContain("2-token");
+    expect(batch.toolResults[0]?.message.content).not.toContain(over.output);
+    expect(modelContentForToolResult({ ...raw, output: "abcdef" })).toBe("abcdef");
+    expect(modelContentForToolResult(result)).toContain("short preview");
+    const budget = budgetProbeEntry().resultBudget;
+    for (const maxModelTokens of [Number.NaN, -1, Infinity]) {
+      expect(modelContentForToolResult(over, { ...budget, maxModelTokens })).toContain("2-token");
+    }
+    expect(modelContentForToolResult(over, { ...budget, maxModelTokens: 0 })).toBe(over.output);
+    expect(modelContentForToolResult({ ...over, output: "x".repeat(100_001) }, {
+      ...budget, maxModelBytes: Number.NaN, maxModelTokens: 0,
+    })).toContain("100000-byte");
   });
 
   it("bounds unprojected UTF-8 output without claiming a file or authorizing side effect replay", () => {

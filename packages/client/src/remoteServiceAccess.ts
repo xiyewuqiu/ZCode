@@ -1,4 +1,5 @@
 import { IGenUiService, type ZCodeAgentWorkspaceTarget } from "@zcode/services";
+import { workspaceRoutePathKey } from "@zcode/shared";
 import {
   SESSION_RESIDENT_ERROR_CODES,
   SESSION_RESIDENT_OWNER_UNAVAILABLE_FAULT,
@@ -8,6 +9,7 @@ import {
   commandAckSchema,
   helloMessageSchema,
   opaqueProtocolIdSchema,
+  v4ConversationSubscribeResultSchema,
   type CommandEnvelope,
   type HelloMessage,
   type HostCapabilities,
@@ -165,7 +167,7 @@ export type ServiceConnectionCapabilities = Readonly<
 interface AgentConnection {
   generation: number;
   assertCurrent(beforeSend?: boolean): void;
-  assertCanSend(): void;
+  assertCommandCurrent(beforeSend: boolean): void;
   acceptHello(hello: HelloMessage): void;
   onClosed(cleanup: () => void): void;
   dispose(reason?: Error): void;
@@ -174,8 +176,10 @@ interface AgentConnection {
 type SessionAccess = Awaited<ReturnType<NonNullable<IZCodeAgentService["getSessionAccess"]>>>;
 interface WriteFence {
   code?: WriteBlock;
-  rebound?: string;
-  checking?: Promise<SessionAccess>;
+  // 修复原因（2026-12-27）：同一项目的 worktree 共用逻辑拒写键，不能换目录绕过；
+  // 权限查询与重绑凭据还须匹配原目录，端点仍由 routeKey 隔离，不改写实际 RPC 的 cwd。
+  rebound?: { path: string; subscriptionKey: string };
+  checking?: { path: string; promise: Promise<SessionAccess> };
 }
 
 function routeKey(target: ZCodeAgentWorkspaceTarget, id: string): string {
@@ -219,17 +223,21 @@ function sessionWriteFence(agent: IZCodeAgentService, connection: AgentConnectio
       // RPC 可能等 Initialize 才序列化；用同份目标生成 key 并发给 Host，避免回包解除别的会话的拒写。
       const params = { ...request };
       const key = routeKey(params, params.sessionId);
-      const fence: WriteFence = fences.get(key) ?? {};
-      if (fence.checking) return fence.checking;
+      const path = workspaceRoutePathKey(params.workspacePath);
+      const previous = fences.get(key);
+      if (previous?.checking?.path === path) return previous.checking.promise;
+      // 异目录并发查询必须换对象，旧查询的回包和 finally 都只能触碰旧屏障。
+      const fence: WriteFence = previous?.checking
+        ? { code: previous.code, rebound: previous.rebound }
+        : previous ?? {};
       fences.set(key, fence);
-      // 仅合并当前挂接的在途查询。旧查询不得解除接管或重订阅建立的新屏障。
-      fence.checking = (async (): Promise<SessionAccess> => {
+      const promise = (async (): Promise<SessionAccess> => {
         try {
           const role = await agent.getSessionAccess?.(params);
           connection.assertCurrent();
           if (fences.get(key) !== fence) return "unavailable";
           if (role === "owner") {
-            if (fence.code && !fence.rebound) return "unavailable";
+            if (fence.code && fence.rebound?.path !== path) return "unavailable";
             fences.delete(key);
             return role;
           }
@@ -242,7 +250,8 @@ function sessionWriteFence(agent: IZCodeAgentService, connection: AgentConnectio
           delete fence.checking;
         }
       })();
-      return fence.checking;
+      fence.checking = { path, promise };
+      return promise;
     },
     async takeoverSessionOwnership(request) {
       connection.assertCurrent(true);
@@ -251,9 +260,17 @@ function sessionWriteFence(agent: IZCodeAgentService, connection: AgentConnectio
       if (!agent.takeoverSessionOwnership) {
         throw new ServiceConnectionError(ownerUnavailable, connection.generation, "not-started");
       }
-      await agent.takeoverSessionOwnership(params);
-      connection.assertCurrent();
-      fences.set(key, { code: readonlyWriteBlocked });
+      // 修复原因（2026-12-27）：只允许接管回包替换原屏障。冷调用也要按对象复核，
+      // 不能把重订阅后已确认 owner 的空槽误认成旧空槽；接管失败不改变原拒写状态。
+      const fence: WriteFence = fences.get(key) ?? {};
+      fences.set(key, fence);
+      try {
+        await agent.takeoverSessionOwnership(params);
+        connection.assertCurrent();
+        if (fences.get(key) === fence) fences.set(key, { code: readonlyWriteBlocked });
+      } finally {
+        if (!fence.code && !fence.checking && fences.get(key) === fence) fences.delete(key);
+      }
     },
     async subscribeConversationV4(request) {
       connection.assertCurrent(true);
@@ -265,9 +282,15 @@ function sessionWriteFence(agent: IZCodeAgentService, connection: AgentConnectio
       else fences.delete(key);
       const result = await agent.subscribeConversationV4(params);
       connection.assertCurrent();
-      // 只交给原订阅者处理 ACK，不代替共享 transport 激活订阅或补发请求。
-      if (binding && fences.get(key) === binding && isProtocolId(result?.ack?.subscriptionId)) {
-        fences.set(key, { code: binding.code, rebound: routeKey(params, result.ack.subscriptionId) });
+      // 只用合法 ACK 标记原目录重绑，不代替共享 transport 激活订阅或补发请求。
+      if (binding && fences.get(key) === binding && v4ConversationSubscribeResultSchema.safeParse(result).success) {
+        fences.set(key, {
+          code: binding.code,
+          rebound: {
+            path: workspaceRoutePathKey(params.workspacePath),
+            subscriptionKey: routeKey(params, result.ack.subscriptionId),
+          },
+        });
       }
       return result;
     },
@@ -275,8 +298,11 @@ function sessionWriteFence(agent: IZCodeAgentService, connection: AgentConnectio
       connection.assertCurrent(true);
       const params = { ...request };
       const released = routeKey(params, params.subscriptionId);
+      const path = workspaceRoutePathKey(params.workspacePath);
       for (const [key, fence] of fences) {
-        if (fence.rebound === released) fences.set(key, { code: fence.code });
+        if (fence.rebound?.subscriptionKey === released && fence.rebound.path === path) {
+          fences.set(key, { code: fence.code });
+        }
       }
       return agent.unsubscribeConversationV4(params);
     },
@@ -366,10 +392,10 @@ function bindAgentConnection(agent: IZCodeAgentService, connection: AgentConnect
         throw new ServiceConnectionError("invalid_operation_identity", generation, "not-started", { cause });
       }
       try {
-        connection.assertCanSend();
+        connection.assertCommandCurrent(true);
         writes.assertWritable(snapshot, targetSessionId, operation);
         const ack = await agent.sendConversationCommandV4(snapshot);
-        connection.assertCurrent();
+        connection.assertCommandCurrent(false);
         // 仅匹配 ID 会把缺 status / revision 的残缺响应当作回执。合法业务拒绝仍原样交付。
         if (ack?.commandId !== operation.commandId || !commandAckSchema.safeParse(ack).success) {
           throw new ServiceConnectionError("invalid_command_ack", generation, "unknown", { operation });
@@ -379,7 +405,7 @@ function bindAgentConnection(agent: IZCodeAgentService, connection: AgentConnect
         // 同一代的 pending RPC 共用关闭原因，必须逐条附加身份，不能改写共享 Error。
         if (error instanceof ServiceConnectionError && !error.operation) {
           throw new ServiceConnectionError(error.code, generation, error.outcome, {
-            operation, capability: error.capability, cause: error,
+            operation, capability: error.capability, cause: error.cause ?? error,
           });
         }
         throw error;
@@ -465,8 +491,9 @@ export class RemoteServiceAccess implements IServiceAccessor {
     options: ServiceAccessOptions = {},
     connection?: AgentConnection,
   ) {
+    // 修复原因（2026-12-27）：惰性代理不验证频道是否已注册，D19 规定仅布尔 true 可开启可选频道，不能把字符串 "false" 等当成授权。
     // 远端工作区的 project 必须保留 Source 语义；只有显式能力才创建完整窗口目录组。
-    if (options.windowProjectDirectory) {
+    if (options.windowProjectDirectory === true) {
       this.windowProjectDirectory = {
         projectService: ProxyChannel.toService(
           channelClient.getChannel(IWindowProjectService.channelName),
@@ -532,13 +559,13 @@ export class RemoteServiceAccess implements IServiceAccessor {
       channelClient.getChannel(IProjectService.channelName),
     );
     // 代理对象不能证明远端注册了频道；只在桌面 base 明确提供能力时创建，避免远程/手机误订阅。
-    this.managedWorktreeService = options.managedWorktreeService
+    this.managedWorktreeService = options.managedWorktreeService === true
       ? ProxyChannel.toService<IManagedWorktreeService>(
           channelClient.getChannel(IManagedWorktreeService.channelName),
         )
       : undefined;
     // 设备级管理（设置页 Worktrees）：本机 base 与声明了能力的远端 source-settings 才创建。
-    this.managedWorktreeInventoryService = options.managedWorktreeInventoryService
+    this.managedWorktreeInventoryService = options.managedWorktreeInventoryService === true
       ? ProxyChannel.toService<IManagedWorktreeInventoryService>(
           channelClient.getChannel(IManagedWorktreeInventoryService.channelName),
         )
@@ -572,35 +599,35 @@ export class RemoteServiceAccess implements IServiceAccessor {
     );
     // Bug 原因：ProxyChannel 是惰性的，无论服务端是否注册 channel 都能构造出“看似存在”
     // 的对象，optional 合同因此在首次调用时才失败。scope 创建时必须显式声明能力。
-    this.sourceServerManagementService = options.sourceServerManagementService
+    this.sourceServerManagementService = options.sourceServerManagementService === true
       ? ProxyChannel.toService<ISourceServerManagementService>(
           channelClient.getChannel(ISourceServerManagementService.channelName),
         )
       : undefined;
-    this.deviceSyncStateService = options.deviceSyncStateService
+    this.deviceSyncStateService = options.deviceSyncStateService === true
       ? ProxyChannel.toService<IDeviceSyncStateService>(
           channelClient.getChannel(IDeviceSyncStateService.channelName),
         )
       : undefined;
     // 与设备同步状态同属数据同步页的本机 Host 服务：同一开关（只在桌面 base 连接打开）。
-    this.extensionsService = options.extensionsService
+    this.extensionsService = options.extensionsService === true
       ? ProxyChannel.toService<IExtensionsService>(
           channelClient.getChannel(IExtensionsService.channelName),
         )
       : undefined;
     // 扩展视图门面与扩展门面同一开关：同一个 Window Host 服务，只是另一个频道（§8）。
-    this.extensionViewsService = options.extensionsService
+    this.extensionViewsService = options.extensionsService === true
       ? ProxyChannel.toService<IExtensionViewsService>(
           channelClient.getChannel(IExtensionViewsService.channelName),
         )
       : undefined;
     // 扩展授权门面与扩展门面同一开关（§17.7）：只在桌面 base 连接打开，不进手机白名单。
-    this.extensionGrantsService = options.extensionsService
+    this.extensionGrantsService = options.extensionsService === true
       ? ProxyChannel.toService<IExtensionGrantsService>(
           channelClient.getChannel(IExtensionGrantsService.channelName),
         )
       : undefined;
-    this.providerProvisioningStatusService = options.deviceSyncStateService
+    this.providerProvisioningStatusService = options.deviceSyncStateService === true
       ? ProxyChannel.toService<IProviderProvisioningStatusService>(
           channelClient.getChannel(IProviderProvisioningStatusService.channelName),
         )

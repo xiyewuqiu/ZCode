@@ -1,5 +1,7 @@
 # Gen UI 统一样式
 
+> 状态：[宿主主题投影](../../packages/ui/src/gen-ui/adapters/theme.ts)与 Visualize 基础资源已接入（2026-12-27）。本文管主题、控件和圆角；根滚动与尺寸见[内联测高](./gen-ui-inline-sizing.md)。
+
 ## 目标与边界
 
 以 DESIGN.md 为目标规范，App 原生组件为尺寸和状态参照。仅修改 Gen UI 的
@@ -63,18 +65,18 @@ overflow-hidden；顶部与工具栏相接，保持直角。Tweak 面板显示�
 回归在真实 Electron 中检查承载层的四角、裁切及面板开关后的实例保留。
 App 原生 Dialog 和共享承载层行为不变。
 
-- 映射单测：专用控件 token、完整字号/圆角、字体变化、缺项 fallback；标准 MCP
+- 映射验收：专用控件 token、完整字号/圆角、字体变化、缺项 fallback；标准 MCP
   投影保持不变。
-- 真实 Electron 回归：深浅主题、390/1100px、字体变更后的 computed style；
+- [真实 Electron 回归](../../packages/desktop/scripts/gen-ui-fixture/style-checks.ts)：深浅主题、390/1100px、字体变更后的 computed style；
   嵌套 wrapper 不改变圆角层级；按钮变体、input focus/hover/disabled、checkbox
   checked/indeterminate、switch、原生 select 与 textarea；独立导出默认样式。
 - 既有 Gen UI E2E 检查放大/收起、复制、交互状态、测高和滚动仍成立。
-- architecture、typecheck、lint、资源 hash 一致性与 focused unit tests。
+- 工程检查归 [Verify](../ci/verify-gate.md)；另核对资源 hash 一致性，不能代替视觉验收。
 
-macOS 为本次运行环境，Windows/Linux 的原生 select 菜单外观仍由系统决定，
+macOS 为下述历史记录的运行环境，Windows/Linux 的原生 select 菜单外观仍由系统决定，
 需在对应平台补充视觉验收。
 
-## 本次验证证据
+## 历史验证证据（仅下述运行环境，非本轮复测）
 
 主题/协议/装配/资源单测共 16 条；独立导出 vendor 测试 3 条。真实 Electron
 回归覆盖上述主题、字号、宽度及控件状态；焦点样式通过活动 iframe 的 CDP

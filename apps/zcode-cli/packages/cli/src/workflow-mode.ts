@@ -9,8 +9,9 @@ import {
 
 export const DEFAULT_CLI_WORKFLOW_MODE: DynamicWorkflowMode = "disabled";
 
+// 修复原因（2026-12-27）：plan run 与独立 prompt 共用工作流入口，作用域提示也必须列出它。
 export const WORKFLOW_MODE_SCOPE_ERROR =
-  "--workflow-mode can only be used with --prompt, --target, or tui.";
+  "--workflow-mode can only be used with --prompt, --target, tui, or plan run.";
 
 export const WORKFLOW_DISABLED_NOTICE =
   "Dynamic workflows are disabled in this session. Restart with --workflow-mode onDemand or --workflow-mode alwaysOn to use them.";

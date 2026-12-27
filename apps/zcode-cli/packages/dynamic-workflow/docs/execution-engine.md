@@ -164,11 +164,18 @@ Across subagents, the engine admits at most `caps.maxConcurrency` live asks at o
 
 When an ask is admitted live, the engine writes the running row, emits `node-queued`, and lazily creates the subagent session if it does not exist yet. A failure to create the session settles the ask as `DriverError: Failed to create the subagent session: <cause>`.
 
+Only a dispatched instance accepts a driver reply. A synchronous `startAsk` exception settles that instance as `DriverError` unless a reentrant callback already settled it. A cancellation exception cannot interrupt the other nodes' cancellation, rejection or final run settlement; surface cleanup failures after the run is settled.
+
+```text
+queued → reserve slot → ensure session → dispatch → settle once → release slot
+stop/fail → detach all live instances → cancel dispatched instances → settle each → run-settled
+```
+
 ### Retuning the cap of a live run
 
 `setMaxConcurrency(n)` moves the run's own bound while the run is alive. A change that touches only `max_concurrency` is the one amendment that needs no successor: the run keeps its id, its in-flight asks settle where they are, and nothing is superseded. The call returns whether it changed anything, and both no-ops — the run has settled, or `n` equals the current bound — write nothing and emit nothing, so a caller that lost the race against settlement can fall back to a real amendment.
 
-When it does change something, three things happen in one synchronous step and therefore never disagree: the engine replaces its `caps`, writes `caps_max_concurrency` through `updateRunCaps`, and records `run-caps-changed {runId, caps, previous}`. The scheduler reads the bound afresh on every dispatch, so a lower value simply stops admitting; it recalls nothing, and asks already in flight run to their end. A raise also pumps the scheduler once, because nothing else would: the queued asks would otherwise wait for the next settlement.
+When it does change something, three things happen in one synchronous step: the engine writes `caps_max_concurrency` through `updateRunCaps`, replaces its `caps` only after that write succeeds, and records `run-caps-changed {runId, caps, previous}`. The scheduler reads the bound afresh on every dispatch, so a lower value simply stops admitting; it recalls nothing, and asks already in flight run to their end. A raise also pumps the scheduler once, because nothing else would: the queued asks would otherwise wait for the next settlement.
 
 Resolving the value belongs to the caller — `null` means the default parallelism, a host fact (derived from the machine's core count) the engine neither sees nor should. The engine normalizes only what it is about to store, flooring to an integer of at least 1 and refusing a non-finite value, on the same grounds as `inheritedTokens`: the number lands in an `integer not null` column. Because resume replays the row's `caps`, the new bound survives a crash and a resume; the event is an observation of the command, not its source of truth.
 
@@ -539,7 +546,7 @@ type RunStopReason = "user" | "model" | "provider" | "interrupted" | "superseded
 | Producer | Result |
 | --- | --- |
 | `complete(value)` | in-flight asks are aborted (`Cancelled: Run completed; in-flight subagent tasks were abandoned.`, `node-settled cancelled`), then `completed` |
-| `fail(error)` | `errored`; in-flight asks are rejected with the same error and no cancelled events are emitted |
+| `fail(error)` | `errored`; in-flight asks are rejected with the same error, each gets one `node-settled(cancelled)`, then the run settles |
 | `stop("user")` | the user cancelled from the app, the CLI, or the TUI |
 | `stop("model")` | the main agent called the stop tool |
 | `stop("superseded", undefined, supersededBy)` | `AmendWorkflow` stopped the run to replace it; the successor's id is recorded beside the reason (see "Amend-resume") |
@@ -573,7 +580,7 @@ export interface ProviderStopDetails {
 
 The engine enriches the details with the stopping subagent's birth phase before recording. The failure is stored as the stopped run's `failure`, and the notification reads `kind` to choose its wording, never the message (`transcript-and-notifications.md`). A stopped-for-provider run is resumable once the cause is fixed: the in-flight asks re-execute, and the completed ones replay from the journal.
 
-The scheduler's live set at `stopRun` defines cancellation, not the number of calls in the script's `Promise.all`. Each admitted, unsettled ask (including the trigger) gets exactly one `node-settled(cancelled)` before the single `run-settled`. The first permanent error wins. The driver closes admission **before** reporting it to the engine: cancellation is a synchronous walk, so an abort listener or the first cancellation event can otherwise submit a result or park a question on a sibling the walk has not reached yet. This does not change the engine's ownership of settlement.
+The scheduler's live set at `stopRun` defines cancellation, not the number of calls in the script's `Promise.all`. Each admitted, unsettled ask (including the trigger) gets exactly one `node-settled(cancelled)` before the single `run-settled`. A harness-driven `fail(error)` uses the same live-set walk, but rejects each ask with the original run error before the single `run-settled(errored)`. The first permanent error wins. The driver closes admission **before** reporting it to the engine: cancellation is a synchronous walk, so an abort listener or the first cancellation event can otherwise submit a result or park a question on a sibling the walk has not reached yet. This does not change the engine's ownership of settlement.
 
 | Sibling at the stop | Required evidence |
 | --- | --- |
@@ -583,13 +590,17 @@ The scheduler's live set at `stopRun` defines cancellation, not the number of ca
 | Both model requests started | Both distinct instances were dispatched and both must be cancelled. The engine calls `cancelAsk` on each dispatched ask before publishing its cancellation. A late success or error cannot add usage, a result, a new turn or another settlement to the cancelled ask. |
 
 ```text
-first permanent error → driver closes admission → engine.stopRun → cancel dispatched asks as visited
-                                                                  └─ one cancellation per live ask → run-settled → dispose
+first permanent error → driver closes admission → engine.stopRun ─┐
+external stop / complete / fail ──────────────────────────────────┴→ engine marks settled → driver.beginSettlement?.()
+                                                                     → cancel each dispatched ask before its event
+                                                                     → one cancellation per live ask → run-settled → dispose
 pending factory / session preparation → check driver and registry entry → release only → residency drain
 pending turn / transcript count       → check cancelled instance and owner → discard
 ```
 
-Run settlement and the service's single settlement notice do not wait for a slow factory, request or cleanup; the residency promise does. Resume can reuse the run and ask IDs while this drain is outstanding. Only the current registry entry may write back. In particular, a cancelled ask must not report a late turn outcome or write a completed exchange boundary to its running row. An already accepted ask is not a cancellation: its normal accounting may finish while it still owns the execution.
+`beginSettlement` closes admission synchronously and idempotently, before replay releases or abort listeners can re-enter. It does not release a runtime. The scheduler must ignore reentrant submit, turn-end and failure reports even from a driver without this hook. If a dispatch observer stops the run before `startAsk`, no turn may start. A session resolving after settlement cannot publish its session ID, even in the gap between the driver's return and the scheduler's continuation.
+
+Run settlement and the service's single settlement notice do not wait for a slow factory, request or cleanup; the residency promise does. Register a turn before calling `executeTurn`: even an inline stop from that call must leave drain waiting for its completion. Resume can reuse the run and ask IDs while this drain is outstanding. Only the current registry entry may write back. The terminal retention queue counts distinct run IDs in last-settlement order; eviction of an older generation cannot remove its successor. In particular, a cancelled ask must not report a late turn outcome or write a completed exchange boundary to its running row. An already accepted ask is not a cancellation: its normal accounting may finish while it still owns the execution.
 
 A run whose subagents are all retrying makes no progress and emits no failure. The driver keeps one run-level stall clock: any successful model request resets it, any scheduled retry arms it, and when `WORKFLOW_STALL_NOTIFY_AFTER_MS` (twenty minutes) pass without a success while a retry has been scheduled, it fires once and the engine records `run-stalled {sinceMs, reason?, cap?}`. The run keeps going; the notice exists so the user can decide to cancel. The clock is described from the governor's side in `concurrency.md`.
 

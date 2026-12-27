@@ -62,7 +62,12 @@ export const DESKTOP_RUNTIME_ENTRY_FILES = [
   "out/preload/index.cjs",
   "out/preload/resourceManager.cjs",
   "out/preload/cuaPermissionPanel.cjs",
-  "out/preload/pluginSandbox/index.cjs",
+  // tsup 的 entry key 和 Main 读取的都是扁平文件；源目录下的 index.ts 不是产物路径。
+  "out/preload/pluginSandbox.cjs",
+  "out/plugin-sandbox/plugin-sandbox-alias.js",
+  "out/plugin-sandbox/gen-ui.js",
+  "out/main/assets/playwright-injected-script-source.js",
+  "out/renderer/index.html",
 ];
 
 export function resolveDesktopRuntimeEntryPaths(desktopPackageRoot) {
@@ -125,11 +130,20 @@ export async function verifyDesktopRuntimeEntries(asarEntries, unpackedDir, targ
       throw new Error(`app.asar 缺少进程入口: ${archivePath}`);
     }
   }
-  for (const file of nodePtyTargetFiles(targetPlatformKey)) {
-    const path = `node_modules/node-pty/${file}`;
-    if (states.get(`/${path}`) !== "unpack") throw new Error(`app.asar 缺少已解包的终端资源: /${path}`);
+  // keyring 在 try/catch 里按平台动态 require，模块图会将它当可选依赖，不能只看包目录。
+  const keyring = keyringPlatformPackage(targetPlatformKey);
+  const keyringRoot = `node_modules/${keyring}`;
+  if (!states.has(`/${keyringRoot}/package.json`)) {
+    throw new Error(`app.asar 缺少 keyring 清单: /${keyringRoot}/package.json`);
+  }
+  const requiredUnpacked = [
+    `${keyringRoot}/keyring.${keyring.slice("@napi-rs/keyring-".length)}.node`,
+    ...nodePtyTargetFiles(targetPlatformKey).map((file) => `node_modules/node-pty/${file}`),
+  ];
+  for (const path of requiredUnpacked) {
+    if (states.get(`/${path}`) !== "unpack") throw new Error(`app.asar 缺少已解包的运行时资源: /${path}`);
     const info = await stat(join(unpackedDir, path));
-    if (!info.isFile() || !info.size) throw new Error(`无效的终端运行时文件: /${path}`);
+    if (!info.isFile() || !info.size) throw new Error(`无效的运行时文件: /${path}`);
   }
 }
 
@@ -145,6 +159,7 @@ export function createDesktopAsarUnpackPatterns(targetPlatformKey) {
     "**/node_modules/@zcode/context-engine-wasm/*.wasm",
     "**/node_modules/web-tree-sitter/**/*.wasm",
     "**/node_modules/@napi-rs/keyring-*/**/*.node",
+    ...(targetPlatformKey.startsWith("linux-") ? ["**/node_modules/**/*.so{,.*}"] : []),
     // Windows 的输出 Worker 和 console-list 子进程还会相对加载 lib 内的 JS。
     ...(targetPlatformKey.startsWith("win32-") ? ["**/node_modules/node-pty/lib/**"] : []),
     `**/node_modules/node-pty/prebuilds/${targetPlatformKey}/**`,
@@ -450,7 +465,10 @@ export function resolveExpectedAsarRuntimeClosureEntries({
   moduleLookupRoots,
   targetPlatformKey,
 }) {
-  const entries = collectRuntimeModuleClosureEntries(desktopModuleRoots, moduleLookupRoots).filter(
+  // npm 为兼容多平台把所有 keyring 变体声明成 optional，唯独本目标的绑定必须进入闭包。
+  const entries = collectRuntimeModuleClosureEntries(
+    [...desktopModuleRoots, keyringPlatformPackage(targetPlatformKey)], moduleLookupRoots,
+  ).filter(
     (entry) => !isPackagedRuntimeModuleSkipped({ moduleName: entry.moduleName, targetPlatformKey }),
   );
   const sourceModulePath = resolveTargetNodePtyPackageRoot({

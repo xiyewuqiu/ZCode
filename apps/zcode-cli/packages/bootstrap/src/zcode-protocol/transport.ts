@@ -28,10 +28,8 @@ type ZCodeProtocolMessageHandler = (
 ) => Promise<ZCodeProtocolOutgoingMessage | undefined>;
 
 const PROTOCOL_EOF_DRAIN_MS = 100;
-// 生命周期由 session owner 自己串行化。若排在长请求后，查询看不到 starting/stopping，
-// 不同 session 的启动也会被整个 workspace 的队列锁住。
+// 修复原因：全连接串行会让一个会话的初始化阻塞其他会话的停止和订阅。准入与生命周期交给各自 owner。
 const SESSION_LIFECYCLE_CONCURRENT_METHODS = new Set<string>([
-  // V4 的 admission/恢复已有 session owner；全连接串行会让 A 的初始化堵住 B 的停止与订阅。
   V4_METHODS.command,
   V4_METHODS.conversationSubscribe,
   V4_METHODS.commandsQuery,
@@ -43,11 +41,11 @@ const SESSION_LIFECYCLE_CONCURRENT_METHODS = new Set<string>([
   zcodeProtocolMethods.sessionLifecycleStop,
   zcodeProtocolMethods.sessionLifecycleRestart,
 ]);
-// V4 只读查询、分块附件、订阅重连、能力探测与 workspace 独立模型请求不共享会话主串行状态机：
-// 若让 workspace/generateText 进入全连接串行队列，后台摘要 429 退避会把 runtime/capabilities、
-// workspace/readPresentation 与历史会话打开全部卡死直到 180s 超时。
+// 这些请求不等待普通队列。独立模型请求的上游退避不应阻塞能力查询、取消或历史读取。
 const WORKSPACE_OR_READ_CONCURRENT_METHODS = new Set<string>([
   zcodeProtocolMethods.runtimeCapabilities,
+  // Host 可能在处理反向请求时核对持久父链，列表不能反等占住串行队列的原请求。
+  zcodeProtocolMethods.sessionList,
   zcodeProtocolMethods.workspaceGenerateText,
   zcodeProtocolMethods.workspaceCancelGenerateText,
   zcodeProtocolMethods.providerTestModelConnectivity,
@@ -88,9 +86,7 @@ const WORKSPACE_OR_READ_CONCURRENT_METHODS = new Set<string>([
   V4_METHODS.conversationAttachmentStat,
   V4_METHODS.attachmentPreviewSource,
 ]);
-// 插件读请求收到即处理，不排在安装/更新之后。describe 写 manifest 的分支自带 storage lock；
-// list/overview 是同步 handler，执行中不让出事件循环，seed 只在内容变化时写盘，
-// 不会与安装跨 await 的读改写交错。
+// 插件查询不排在安装或更新之后；需要写 manifest 的分支仍由存储锁协调。
 const PLUGIN_READ_IMMEDIATE_METHODS = new Set<string>([
   zcodeProtocolMethods.pluginsDescribe,
   zcodeProtocolMethods.pluginsList,
@@ -123,7 +119,10 @@ const MCP_APP_CONCURRENT_METHODS = new Set<string>([
 ]);
 
 interface ZCodeProtocolNdjsonConnectionOptions {
+  /** 外层运行时停止时立即关闭，不走 EOF 短暂排空。 */
   signal?: AbortSignal;
+  /** 判断连接是否仍属当前代；输入 EOF 并不立即使本代输出失效。 */
+  isCurrentConnection?: () => boolean;
   clearPostResponseMessages?: () => void;
   handleMessage: ZCodeProtocolMessageHandler;
   input: NodeJS.ReadableStream;
@@ -133,12 +132,14 @@ interface ZCodeProtocolNdjsonConnectionOptions {
   takePostResponseMessages?: (
     requestId: ZCodeProtocolRequestId,
   ) => readonly ZCodeProtocolOutgoingMessage[];
+  /** 按请求取走应答后的消息和提交句柄，不能在逻辑帧生成时提前推进水位。 */
   takePostResponseBatch?: (requestId: ZCodeProtocolRequestId) => {
     readonly messages: readonly ZCodeProtocolOutgoingMessage[];
     commit(): boolean;
   } | null;
 }
 
+/** 按行解析并分派协议消息。普通请求串行，反向应答、独立查询和控制请求分别遵守各自的顺序约束。 */
 export class ZCodeProtocolNdjsonConnection {
   private buffer = "";
   private processing: Promise<void> = Promise.resolve();
@@ -160,6 +161,7 @@ export class ZCodeProtocolNdjsonConnection {
     });
   }
 
+  /** 绑定输入和关闭信号，每条连接调用一次。 */
   start(): void {
     this.options.input.on("data", this.onData);
     this.options.input.once("end", this.onClose);
@@ -170,12 +172,23 @@ export class ZCodeProtocolNdjsonConnection {
     if (this.options.signal?.aborted) this.onAbort();
   }
 
+  /** 等待传输收尾，流错误或清理失败时拒绝；不保证所有业务处理器均已结束。 */
   waitForClose(): Promise<void> {
     return this.closedPromise;
   }
 
+  /** 主动关闭并摘除输入，不依赖进程级取消信号。 */
+  close(): void {
+    if (!this.terminal) this.onAbort();
+  }
+
+  private get current(): boolean {
+    return this.options.isCurrentConnection?.() ?? true;
+  }
+
+  /** 仅向当前且未终止的连接写一行；写入不等于对端已接收。 */
   send(message: ZCodeProtocolOutgoingMessage): void {
-    if (this.terminal) return;
+    if (this.terminal || !this.current) return;
     // 观测可丢弃，不能在 stdout 背压时无界积压或挤占业务协议输出。
     if (
       "method" in message &&
@@ -193,7 +206,7 @@ export class ZCodeProtocolNdjsonConnection {
   }
 
   private readonly onData = (chunk: Buffer | string): void => {
-    if (this.terminal || this.draining) return;
+    if (this.terminal || this.draining || !this.current) return;
     this.buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
     let newlineIndex = this.buffer.indexOf("\n");
     while (newlineIndex >= 0) {
@@ -215,7 +228,8 @@ export class ZCodeProtocolNdjsonConnection {
     }
     this.draining = true;
     this.notifyTransportClosed(new Error("ZCode Protocol client connection closed"));
-    // EOF 保留短请求半关闭响应，但挂起 handler 不能让进程永久保活。
+    if (this.terminal) return;
+    // EOF 后只短暂等待普通队列和在途集合；反向应答、停止和 MCP 控制不在等待集合中。
     this.drainTimer = setTimeout(() => this.finish(), PROTOCOL_EOF_DRAIN_MS);
     void Promise.all([this.processing, ...this.presentationReads]).then(
       () => this.finish(),
@@ -229,31 +243,37 @@ export class ZCodeProtocolNdjsonConnection {
   };
 
   private readonly onError = (error: Error): void => {
-    this.notifyTransportClosed(error);
     this.fail(error);
   };
 
   private notifyTransportClosed(error: Error): void {
-    if (this.transportCloseNotified) return;
+    if (this.transportCloseNotified || !this.current) return;
     this.transportCloseNotified = true;
-    this.options.onTransportClosed?.(error);
+    try {
+      this.options.onTransportClosed?.(error);
+    } catch (cause) {
+      this.fail(new AggregateError([error, cause], "Protocol disconnect failed"));
+    }
   }
 
-  private finish(): void {
+  private finish(error?: Error): void {
     if (this.terminal) return;
     this.terminal = true;
     this.detachInput();
-    this.options.clearPostResponseMessages?.();
-    this.resolveClosed();
+    try {
+      if (this.current) this.options.clearPostResponseMessages?.();
+    } catch (cause) {
+      this.rejectClosed(new AggregateError(error ? [error, cause] : [cause], "Protocol outbox cleanup failed"));
+      return;
+    }
+    if (error) this.rejectClosed(error);
+    else this.resolveClosed();
   }
 
   private fail(error: Error): void {
     if (this.terminal) return;
-    this.terminal = true;
     this.notifyTransportClosed(error);
-    this.detachInput();
-    this.options.clearPostResponseMessages?.();
-    this.rejectClosed(error);
+    this.finish(error);
   }
 
   private detachInput(): void {
@@ -285,9 +305,7 @@ export class ZCodeProtocolNdjsonConnection {
       return;
     }
     if ("id" in message && ("result" in message || "error" in message)) {
-      // Agent 发出反向 request 前已同步登记 pending response。
-      // 若 response 等待“最后一个排队请求开始”，后续普通请求会把等待点推到当前长请求之后，
-      // 形成「当前请求等 response、response 等后续请求」的死锁。
+      // 修复原因：反向请求已登记。应答若等待后续普通请求开始，就会与正在等它的当前请求互锁。
       void this.handleMessage(message).catch((error: unknown) => {
         this.fail(error instanceof Error ? error : new Error(String(error)));
       });
@@ -314,8 +332,7 @@ export class ZCodeProtocolNdjsonConnection {
         SESSION_LIFECYCLE_CONCURRENT_METHODS.has(message.method) ||
         WORKSPACE_OR_READ_CONCURRENT_METHODS.has(message.method))
     ) {
-      // Bugfix：插件详情与列表、V4 生命周期、能力查询、workspace 独立模型请求与取消控制均不进入全连接串行队列，
-      // 也不等待 lastQueuedMessageStarted；否则后台摘要或长串行队列会与 cancel/capabilities 互锁。
+      // 直接进入处理器，不等待前序普通请求开始；集合只跟踪 EOF 排空。
       const running = this.handleMessage(message);
       this.presentationReads.add(running);
       void running.then(
@@ -328,8 +345,8 @@ export class ZCodeProtocolNdjsonConnection {
       return;
     }
     if (this.shouldBypassProcessingQueue(message)) {
-      // 停止/取消控制必须等它前面的普通请求真正进入 handler、建立 abort
-      // controller，再越过该请求的异步执行；只延后一轮微任务会让控制请求提前成为空操作。
+      // 修复原因：停止早于前序请求建立取消控制器会失效。停止与 MCP App 请求只等前序普通请求
+      // 进入处理器，不等它完成，也不把自身加入普通队列。
       void this.dispatchAfter(this.lastQueuedMessageStarted, message)
         .catch((error: unknown) => {
           this.fail(error instanceof Error ? error : new Error(String(error)));
@@ -341,9 +358,8 @@ export class ZCodeProtocolNdjsonConnection {
       "method" in message &&
       message.method === zcodeProtocolMethods.workspaceReadPresentation
     ) {
-      // 根因：命令目录的插件发现占住普通队列，后续 Provider 刷新及依赖它的历史订阅一起等待。
-      // 读取仍等待已接收的前序配置更新完成，但其完成不再阻塞后续请求；Provider FIFO 不变。
-      // 在途集合只用于 EOF 排空，终止后的待执行/迟到读取由 handleMessage 的 terminal 检查拦截。
+      // 修复原因：命令目录发现若占住队列，会拖住后续 Provider 刷新和历史订阅。
+      // 读取仍等前序普通请求完成，但不阻塞后续请求；Provider 写入顺序不变。
       const reading = this.dispatchAfter(this.processing, message);
       this.presentationReads.add(reading);
       void reading.then(
@@ -410,8 +426,6 @@ export class ZCodeProtocolNdjsonConnection {
   }
 
   private shouldBypassProcessingQueue(message: ZCodeProtocolMessage): boolean {
-    // 模型任务占住串行队列时，停止/MCP 控制请求必须仍能进入 server，
-    // 才能把底层 AbortSignal 传给真实模型请求。控制面只旁路当前执行，普通请求仍保持串行。
     return (
       "id" in message &&
       "method" in message &&
@@ -424,8 +438,7 @@ export class ZCodeProtocolNdjsonConnection {
     if (this.terminal) return;
     const response = await this.options.handleMessage(message);
     if (response) {
-      // 确定性时序：先一次性 take 当前 request 的 outbox，再连续写 response
-      // 与 notification。禁止 queueMicrotask/setTimeout 或依赖底层分包先后。
+      // 按请求取出整批消息，先写应答，再连续写初始通知，不依赖定时器或分包顺序。
       const postResponseBatch =
         "id" in response && ("result" in response || "error" in response)
           ? (this.options.takePostResponseBatch?.(response.id) ?? {
@@ -433,17 +446,13 @@ export class ZCodeProtocolNdjsonConnection {
               commit: () => true,
             })
           : { messages: [], commit: () => true };
-      // output EPIPE 可能发生在 subscribe handler 在途期间。fail() 已清过
-      // 当时的 outbox，但迟到 handler 仍可能新建 request entry；这里先 take 精确释放，
-      // terminal 时不再写 response/initial，避免 close 后引用泄漏或继续写坏流。
+      // 修复原因：EPIPE 清理后，在途 handler 仍可能登记新批次。先按请求取走，再丢弃终止后的输出。
       if (this.terminal) return;
       this.send(response);
       for (const postResponseMessage of postResponseBatch.messages) {
         this.send(postResponseMessage);
       }
-      // 旧 outbox 在生成 logical frame 时已推进 publisher 水位。这里以
-      // Writable.write() 未同步抛错作为“进入本 connection-owned queue”的 admission；
-      // 后续异步 EPIPE 会终结整个 connection epoch，旧 subscription 不会在新管道复用。
+      // 整批写入没有同步失败才提交预留。write 返回 false 只表示背压；异步 EPIPE 终结当前连接代。
       if (!this.terminal) postResponseBatch.commit();
     }
   }

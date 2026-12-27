@@ -1,15 +1,13 @@
 # 跨平台桌面产物：macOS / Linux 打包、条件签名与平台更新元数据
 
-状态：部分实现（2026-12-26 后续切片）。本文在 `docs/specs/desktop-agent-evolution.md` §7「跨平台产物」
-下推进最小正确切片：electron-builder 扩展 macOS dmg/zip 与 Linux AppImage/deb、条件签名/公证、
-平台更新元数据生成、工具前置校验与手动 CI 入口。真实 macOS/Linux 宿主打包与签名/公证验收
-仍需在对应平台执行；自动更新客户端与发布服务**未接线**，不伪造完成。
+> 状态：部分实现（2026-12-27）。[演进 §7](./desktop-agent-evolution.md)下的 macOS / Linux 格式、条件签名与公证分支、本地元数据、预检与手动工作流已有入口。目标宿主实包、启动、签名和公证仍须分别提供证据；本切片不交付自动更新客户端或发布服务。
+> [Release Platform v1](./release-platform/README.md)是独立的发布契约及实现前置条件，不等于已有发布平台或已上线通道。
 
 ## 1. 范围与不变量
 
 | 平台 | 目标 | 产物 | 签名 / 公证 |
 | --- | --- | --- | --- |
-| Windows | 保持现状 | `win-unpacked` + Inno Setup `.exe`（`build:inno-installer`） | 仍由 `ZCODE_ENABLE_WINDOWS_SIGN=1` 控制 |
+| Windows | 保持现状 | `win-unpacked` + Inno Setup `.exe`（桌面包脚本 `package:inno`，bundle 直接调用 `buildInnoInstaller`） | 仍由 `ZCODE_ENABLE_WINDOWS_SIGN=1` 控制 |
 | macOS | `dmg` + `zip`（默认，可选 `dir`） | `ZCode-<version>-mac-<arch>.dmg` / `.zip`，解包目录 `dist/mac(-arm64)/ZCode.app` | 仅环境变量凭据显式齐全时签名/公证；缺省产未签名产物 |
 | Linux | `AppImage` + `deb`（默认，可选 `dir`） | `ZCode-<version>-linux-<arch>.AppImage` / `.deb`，解包目录 `dist/linux(-arm64)-unpacked/` | 无签名（明确不做 GPG / 仓库签名） |
 
@@ -96,7 +94,7 @@
 
 ### 4.1 `bundle.mjs`
 
-`packages/desktop/scripts/bundle.mjs` 扩展 `--os` 与 `--formats`：
+根 [package.json](../../package.json) 的 `bundle:desktop` 转入[桌面包](../../packages/desktop/package.json)的 [bundle.mjs](../../packages/desktop/scripts/bundle.mjs)。以下是目标平台参数示例，并非本地验证步骤：
 
 ```bash
 pnpm bundle:desktop -- --os win --arch x64
@@ -171,7 +169,7 @@ pnpm bundle:desktop -- --os linux --arch x64 --formats AppImage,deb --dry-run
 | Agent 运行时 | `bundled-agents/<key>/glm/zcode.cjs` + `.node-bundle-meta.json` | 提示 `pnpm prepare:runtime-assets` |
 | 内置搜索工具 | `resolveNativeSearchReleasePlan` 目标平台启用；`bundled-tools/<key>/{ripgrep,bfs,ugrep}/<binary>` 存在 | 提示 `pnpm prepare:native-search` |
 | node-pty prebuild | macOS 读 `node-pty/prebuilds/<key>/pty.node`；Linux 解析 `@lydell/node-pty-<key>` 的 prebuild | 指出缺失包/路径 |
-| keyring 平台包 | `@napi-rs/keyring-<os>-<arch>[-gnu|-msvc]` 可解析 | 指出缺失平台包 |
+| keyring 平台包 | `@napi-rs/keyring-<os>-<arch>[-gnu\|-msvc]` 可解析 | 指出缺失平台包 |
 | 图标 | `build/icon.png` 存在且非空 | 指出缺失资源 |
 | koffi（若 CUA 插件已暂存） | `bundled-agents/<key>/glm/packages/zcode-cua-plugin/node_modules/koffi/build/koffi/<os>_<arch>/koffi.node` | 指出插件与路径 |
 | sharp（若真实 Computer Use producer 要求） | 复用 `verifyStagedSharp` 逐项校验上述三个包的 staged sharp 运行时 | 指出缺失包与插件目录 |
@@ -225,17 +223,16 @@ Server launcher → runtime/server-cli.js → server-core.js → 同目录 zcode
 
 ## 7. CI / 工作流入口
 
-- 手动工作流 `.github/workflows/desktop-package-unix.yml`（仅 `workflow_dispatch`）：
+- [macOS / Linux 未签名工作流](../../.github/workflows/desktop-package-unix.yml)仅由 `workflow_dispatch` 触发：
   - 输入 `os`（`macos` / `linux`）、`arch`（`x64` / `arm64`）、`formats`（留空 = 平台默认；
     支持逗号分隔或 `dir` 降级）；
   - runner 映射：macOS arm64 → `macos-15`、macOS x64 → `macos-15-intel`、Linux x64 → `ubuntu-22.04`、
     Linux arm64 → `ubuntu-24.04-arm`（runner 标签需在真实 CI 验证）；
   - 执行 `pnpm bundle:desktop -- --os <os> --arch <arch> [--formats <formats>]`，校验解包目录、
-    所选格式安装包与对应 `latest-*.yml` 存在后上传 workflow artifact；
+    所选格式安装包与对应 `latest-*.yml` 后上传 workflow artifact；仅 `dir` 时不要求安装包或更新清单；
   - 固定 `CSC_IDENTITY_AUTO_DISCOVERY=false`，**不注入签名/公证凭据、不发布 Release**；
     保留 3 天，`contents: read`；
-  - 与 Windows 正式发布工作流 `desktop-release.yml` 分离；`docs/desktop-ci-cd.md` 已同步说明两个
-    手动工作流的边界。
+  - 与 [Windows 正式发布](../../.github/workflows/desktop-release.yml)分离；另见[桌面 CI/CD](../desktop-ci-cd.md)。
 - 本地无法执行 macOS/Linux 构建时的空缺项：
   - electron-builder 下载 macOS/Linux 版 Electron 运行时与 dmg/AppImage/deb 所需 builder 辅助工具
     （沿用现有缓存/镜像机制，不新增依赖）；
@@ -243,12 +240,12 @@ Server launcher → runtime/server-cli.js → server-core.js → 同目录 zcode
   - 真实 macOS 签名/公证（本切片只做条件接线与状态检查，本地 Windows 无法执行 `codesign` /
     `notarytool`）；
   - 自动更新客户端与服务端发布链路（本切片只生成本地 `latest-mac.yml` / `latest-linux.yml`）。
-  这些空缺由 `--dry-run`、静态 preflight 与上述手动工作流覆盖，不把本地静态检查写成真实打包验证。
+
+`--dry-run` 仅展示参数与预期路径，preflight 只检查所在环境的前提。手动工作流实际成功后才证明该宿主、架构和格式的未签名产物通过了所列检查；不能据此推断已启动、已签名、公证成功、已发布或可自动更新。
 
 ## 8. 验收与回归
 
-- 静态：`node scripts/verify-local.mjs`、`node scripts/check-doc-scripts.mjs`
-  （本文件引用的 `pnpm bundle:desktop` 必须存在）。
+- 静态检查只保证入口与引用一致；类型、Lint、架构、工程测试和工作区构建按[验证门禁](../ci/verify-gate.md)执行。
 - `--dry-run`：mac/linux 默认格式与 `--formats dir` 输出目标格式、签名状态、builder 命令与预期解包目录。
 - 定向工程测试（CI 执行）：`desktop-native-package-policy.test.ts` 的平台策略与 native 校验、中央 runtime/worker 清单逐项缺件、旧 sidecar 不能代答、
   `electronBuilderLanguages.test.ts`、`node-pty-package-assets.test.ts` 需与扩展后的平台 key 对齐。

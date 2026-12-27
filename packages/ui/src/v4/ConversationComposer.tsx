@@ -54,6 +54,7 @@ import {
   TID_V4_ATTACHMENT,
   TID_V4_ATTACHMENT_UPLOAD_PROGRESS,
   TID_V4_ATTACHMENT_UPLOAD_RETRY,
+  TID_V4_RETRY_SUBSCRIBE,
   TID_V4_STOP,
   testId,
 } from "@zcode/shared/test-ids";
@@ -403,15 +404,24 @@ const sessionAccessMessages = {
 /** 和目录只读提示占用同一底座，不在隐藏的编辑器中保留发送、停止或审批快捷键。 */
 export function SessionAccessNotice({
   state,
+  ownerBusy,
+  backgroundRunning,
   onTakeover,
   onReconnect,
 }: {
   state: SessionAccessNoticeState;
+  ownerBusy: boolean;
+  backgroundRunning: boolean;
   onTakeover?: () => Promise<void>;
   onReconnect: () => void;
 }) {
   const { intl } = useZCodeIntl();
   const takingOver = state === "taking-over";
+  const message = state === "failed" && ownerBusy
+    ? "chat.sessionAccess.ownerBusy"
+    : state === "readonly" && !onTakeover
+      ? "chat.sessionAccess.viewOnly"
+      : sessionAccessMessages[state];
   return (
     <div
       role="status"
@@ -420,7 +430,10 @@ export function SessionAccessNotice({
       className="flex w-full min-w-0 flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-4 py-3 text-ui-base text-foreground-subtle"
     >
       <span className="min-w-0 flex-1 break-words">
-        {intl.formatMessage({ id: sessionAccessMessages[state] })}
+        {intl.formatMessage({ id: message })}
+        {backgroundRunning && (state === "readonly" || state === "failed") ? (
+          <span className="block">{intl.formatMessage({ id: "chat.sessionAccess.backgroundRunning" })}</span>
+        ) : null}
       </span>
       {onTakeover && (state === "readonly" || state === "failed" || takingOver) ? (
         <Button
@@ -441,7 +454,7 @@ export function SessionAccessNotice({
         </Button>
       ) : null}
       {state === "unavailable" || state === "disconnected" ? (
-        <Button type="button" variant="outline" onClick={onReconnect}>
+        <Button type="button" variant="outline" data-testid={TID_V4_RETRY_SUBSCRIBE} onClick={onReconnect}>
           {intl.formatMessage({ id: "workspaceSidebar.reconnect" })}
         </Button>
       ) : null}
@@ -529,6 +542,8 @@ export interface ConversationComposerProps {
   /** 承载 transport 暴露 runtime 存活态时优先用它，替代 onRuntimeRestart。 */
   onRuntimeLifecycle?: (listener: (state: "available" | "unavailable") => void) => () => void;
   provider?: ZCodeProvider;
+  /** 附件准备和发送之间可能已切换订阅，必须由原 pane 复核。 */
+  canWriteSession: () => boolean;
   onSendText: (
     text: string,
     options?: ConversationComposerSendOptions,
@@ -538,6 +553,8 @@ export interface ConversationComposerProps {
   /** queue 撤回 admission 读取的完整 composer 占用态；附件包含上传中状态。 */
   onDraftStateChange?: (state: { hasContent: boolean; busy: boolean }) => void;
   onStop: () => void;
+  /** 没有明确执行身份时仍显示忙态，但不允许停止。 */
+  stopExecutionId?: string;
   /** 目录选中模型（providerId/modelId）；thought/revision 由宿主从最新投影补齐。 */
   onSelectModel: (
     provider: string,
@@ -657,10 +674,12 @@ function ConversationComposerImpl({
   onRuntimeRestart,
   onRuntimeLifecycle,
   provider,
+  canWriteSession,
   onSendText,
   onTextChange,
   onDraftStateChange,
   onStop,
+  stopExecutionId,
   onSelectModel,
   onSelectThought,
   onSwitchMode,
@@ -1373,16 +1392,30 @@ function ConversationComposerImpl({
     flushPendingFocus();
   }, [disabled, flushPendingFocus]);
 
+  // 切为只读时 Lexical 会先于被动清理释放。只在编辑器离场时采集一次，保留输入法
+  // 尚未发布的内容与 mention；首帧尚未回填时不能用空编辑器覆盖原草稿。
+  const exitingDraftRef = useRef<ReturnType<typeof snapshotDraftOfEditor> | null>(null);
+  useLayoutEffect(() => {
+    exitingDraftRef.current = null;
+    return () => {
+      if (contentRevisionRef.current > 0) exitingDraftRef.current = snapshotDraftOfEditor();
+    };
+  }, [snapshotDraftOfEditor]);
+
   // 刷新/关窗前落盘当前草稿。
   useEffect(() => {
     if (typeof window === "undefined") return;
     const commitLifecycleContent = captureComposerContentLifecycleCommit();
-    const flush = () => persistDraftNow(draftScopeRef.current);
+    const cleanups = commandResolutionCleanupsRef.current;
+    const flush = () => {
+      if (contentRevisionRef.current > 0) persistDraftNow(draftScopeRef.current);
+    };
     window.addEventListener("pagehide", flush);
     window.addEventListener("blur", flush);
     return () => {
-      if (!activeSubmissionDraftTransactionRef.current?.matchesTarget(composerDraftScopeToken)) {
-        commitLifecycleContent(snapshotDraftOfEditor());
+      if (contentRevisionRef.current > 0 &&
+          !activeSubmissionDraftTransactionRef.current?.matchesTarget(composerDraftScopeToken)) {
+        commitLifecycleContent(exitingDraftRef.current ?? snapshotDraftOfEditor());
       }
       window.removeEventListener("pagehide", flush);
       window.removeEventListener("blur", flush);
@@ -1390,8 +1423,8 @@ function ConversationComposerImpl({
         window.clearTimeout(draftPersistTimerRef.current);
         draftPersistTimerRef.current = null;
       }
-      for (const cleanup of commandResolutionCleanupsRef.current) cleanup();
-      commandResolutionCleanupsRef.current.clear();
+      for (const cleanup of cleanups) cleanup();
+      cleanups.clear();
     };
   }, [
     captureComposerContentLifecycleCommit,
@@ -1615,16 +1648,21 @@ function ConversationComposerImpl({
       let editorClearedOptimistically = false;
       let submittedCommandId: string | null = null;
       const claimSubmittedDraft = () => {
+        // 先确认 owner 接受原稿；认领失败不能取消新输入的自动保存。
+        if (!submissionDraftTransaction.claim()) return false;
         if (draftPersistTimerRef.current !== null) {
           window.clearTimeout(draftPersistTimerRef.current);
           draftPersistTimerRef.current = null;
         }
-        // 首发 promotion 会在 onSendText 返回前切换 scope 或重建 Composer。
-        // 若仍允许旧 scope effect 落盘，新 Composer 会把已经发送的正文当草稿恢复。
-        // 提交前先占用并隐藏该草稿；失败路径再恢复，避免用等待时间掩盖竞态。
-        activeSubmissionDraftTransactionRef.current = submissionDraftTransaction.claim()
-          ? submissionDraftTransaction
-          : null;
+        // 首发接受后会先晋升或重挂，再返回发送结果。旧 scope 不能把已发送的正文写回。
+        activeSubmissionDraftTransactionRef.current = submissionDraftTransaction;
+        return true;
+      };
+      const releaseDraftClaim = () => {
+        // 恢复正文后可能已有第二次提交；迟到的原号结算不能放开新事务的写盘保护。
+        if (activeSubmissionDraftTransactionRef.current === submissionDraftTransaction) {
+          activeSubmissionDraftTransactionRef.current = null;
+        }
       };
       const restoreSubmittedDraft = (awaitsAuthority = false) => {
         const result = submissionDraftTransaction.restore();
@@ -1638,8 +1676,8 @@ function ConversationComposerImpl({
             text: submittedDraft.text,
           });
         }
-        // 正文已恢复给用户后，写盘抑制立即结束；事务闭包仍等待迟到的权威结算。
-        activeSubmissionDraftTransactionRef.current = null;
+        // 正文已恢复给用户后，只释放本次事务的写盘抑制；不能清掉后继提交的 owner。
+        releaseDraftClaim();
         if (editorClearedOptimistically && shouldRestoreEditor) {
           if (submittedDraft.editorStateJson) {
             inputApiRef.current?.setEditorStateJson(submittedDraft.editorStateJson);
@@ -1662,7 +1700,7 @@ function ConversationComposerImpl({
       const settleSubmittedContent = async () => {
         const result = submissionDraftTransaction.finalize();
         if (!result) return;
-        activeSubmissionDraftTransactionRef.current = null;
+        releaseDraftClaim();
         if (
           result.applied &&
           result.current &&
@@ -1699,7 +1737,8 @@ function ConversationComposerImpl({
         let cleanup = () => undefined;
         submittedCommandId = commandId;
         const unsubscribe = pendingCommandRegistry.subscribeResolution(commandId, (resolution) => {
-          if (!active) return;
+          // 目录可先收到未知结果来结束等待；正文仍要等同号命令的最终裁决。
+          if (!active || resolution === "outcomeUnknown") return;
           cleanup();
           if (
             resolution !== "accepted" &&
@@ -1709,7 +1748,7 @@ function ConversationComposerImpl({
             // 直接 rejected/failed 时 claim 仍持有空草稿；先恢复正文，再释放事务。
             restoreSubmittedDraft();
             submissionDraftTransaction.release();
-            activeSubmissionDraftTransactionRef.current = null;
+            releaseDraftClaim();
             return;
           }
           void settleSubmittedContent().catch((error) => {
@@ -1739,9 +1778,14 @@ function ConversationComposerImpl({
       try {
         // 二次门禁：只消费预传完成的 ref，不在点击发送时回落上传。
         const readyAttachmentRefs = await attachmentsApi.prepareForSend();
-        if (readyAttachmentRefs === null) {
-          return;
-        }
+        // 准备附件时可能已换 pane、编辑目标或出现新输入。不能认领后继草稿、写历史或清空编辑器。
+        if (
+          readyAttachmentRefs === null ||
+          !canWriteSession() ||
+          editorDraftScopeTokenRef.current !== composerDraftScopeToken ||
+          draftScopeRef.current !== submittedScopeId ||
+          contentRevisionRef.current !== cleanupRevision
+        ) return;
         // 外部上下文不走协议附件；按 selection -> code comment -> web -> PPTX 的固定尾块顺序
         // 序列化，历史 user row 才能按相反顺序无损解析并隐藏内部 prompt block。
         const promptText = serializeComposerPromptContexts(trimmed, {
@@ -1758,6 +1802,7 @@ function ConversationComposerImpl({
           pptxElements: currentPptxElementReferences,
           pluginUiContexts: currentPluginUiContexts,
         });
+        if (!claimSubmittedDraft()) return;
         if (trimmed) {
           promptHistoryBeforeSend = readPromptHistoryEntries(workspacePath);
           promptHistoryAfterAppend = appendPromptHistoryEntry(promptHistoryBeforeSend, trimmed);
@@ -1771,7 +1816,6 @@ function ConversationComposerImpl({
             setPromptHistory(promptHistoryAfterAppend);
           }
         }
-        claimSubmittedDraft();
         if (requestedDelivery === "startNow") {
           // 原子抢占需要等旧 turn 退出并提交新 TurnStarted ACK；
           // 若编辑器也等整条链路才清空，用户会误以为快捷键未生效。
@@ -1811,7 +1855,9 @@ function ConversationComposerImpl({
           // 产品 guard 是一次正常拒绝，不应借异常路径表达；回滚发送前暂记的 history，
           // 同时不 clear editor/draft/附件，让用户切换模式后可以直接重试。
           rollbackPromptHistory();
-          restoreSubmittedDraft();
+          // 未知也要把正文交给跨挂载结算账本；它不是可重发的失败。
+          restoreSubmittedDraft(Boolean(submittedCommandId &&
+            pendingCommandRegistry.findCommand(submittedCommandId)?.recovery === "outcomeUnknown"));
           return;
         }
         if (sendResult === "confirmationRequired") {
@@ -1846,7 +1892,9 @@ function ConversationComposerImpl({
       recoveryCommand,
       recoveryAllowed,
       attachmentsApi,
+      canWriteSession,
       captureComposerSubmissionDraftTransaction,
+      composerDraftScopeToken,
       conversationSelectionReferences,
       draftScopeIdProp,
       createSubmissionFromComposer,
@@ -1865,10 +1913,8 @@ function ConversationComposerImpl({
       sessionId,
       snapshotDraftOfEditor,
       updateText,
-      updateComposerContent,
       webElementContexts,
       pptxElementReferences,
-      workspaceIdentity,
       workspaceKey,
       workspacePath,
       onSubmissionSettled,
@@ -2056,7 +2102,9 @@ function ConversationComposerImpl({
     ? intl.formatMessage({ id: modifierTooltip.titleId })
     : sendTooltipTitle;
   const resolvedSendTooltipShortcut = modifierTooltip?.shortcut ?? sendShortcut;
-  const stopTooltipTitle = intl.formatMessage({ id: "chat.stop" });
+  const stopTooltipTitle = intl.formatMessage({
+    id: stopExecutionId ? "chat.stop" : "chat.stopTargetUnavailable",
+  });
   const visibleError = error && !shouldSuppressChatErrorBanner(error) ? error : null;
 
   const attachmentAction = useMemo(
@@ -2614,12 +2662,17 @@ function ConversationComposerImpl({
           </span>
         ) : null}
         {showStopControl ? (
-          <ControlHintTooltip title={stopTooltipTitle} shortcut="Esc">
+          <ControlHintTooltip
+            key={stopExecutionId}
+            title={stopTooltipTitle}
+            shortcut={stopExecutionId ? "Esc" : undefined}
+          >
             <Button
               type="button"
               variant="secondary"
               size="icon-md"
-              onClick={handleStopClick}
+              disabled={!stopExecutionId}
+              onClick={stopExecutionId ? handleStopClick : undefined}
               data-testid={TID_V4_STOP}
               className="rounded-full"
               aria-label={stopTooltipTitle}
@@ -2685,6 +2738,7 @@ function ConversationComposerImpl({
       sessionId,
       pluginUiSessionId,
       showStopControl,
+      stopExecutionId,
       stopTooltipTitle,
       workspaceIdentity,
       workspacePath,
@@ -2881,6 +2935,12 @@ function ConversationComposerImpl({
             remoteSessionId={remoteSessionId}
           />
         </ComposerStatusRow>
+      ) : null}
+      {/* 触屏和禁用按钮没有悬停提示；让停止目标恢复后自动撤掉说明，不影响草稿与队列。 */}
+      {canStop && !stopExecutionId && remoteAvailable ? (
+        <div role="status" className="mb-2 break-words px-3 text-ui-base text-foreground-subtle">
+          {stopTooltipTitle}
+        </div>
       ) : null}
       {/* 队列的负下边距用于衔接输入框；必须紧邻输入框，避免遮挡状态胶囊。 */}
       {queueContent}

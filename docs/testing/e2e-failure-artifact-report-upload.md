@@ -1,5 +1,10 @@
 # E2E 失败用例产物与报告平台上传
 
+> ⛔ **上传部分仅作历史记录（2026-12-27 核实）**：当前仓库没有 `scripts/ci/` 下的报告上传器、
+> Windows 常驻脚本或对应 GitLab job，未找到可确认的移除提交。下文的上传命令、凭据、回写及重试
+> 约定不是当前操作指引。桌面端仍可用 `ZCODE_E2E_FAILURE_ARTIFACTS=1` 独立采集本地产物，
+> 见 [Desktop E2E Reporting](desktop-e2e-reporting.md)。
+
 ## 目标
 
 桌面 E2E 运行结束后，将整次运行的 `summary.json` 与 `summary.md` 上传到 ZCode E2E 报告平台；失败 case 的窗口视频在报告创建成功后按用例标题逐个补传。GitLab CI 继续保存二进制 artifact，报告平台保存结构化汇总和可按需下载的视频。

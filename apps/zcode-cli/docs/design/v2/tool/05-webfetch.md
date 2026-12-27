@@ -215,7 +215,7 @@ ZCode 如果支持 WebFetch 摘要，也应把版权和引用限制放在 `WebFe
 - WebFetch 自己不得重新解析这些环境变量，必须完全复用 `HttpClientPort` 的统一解析逻辑。
 - WebFetch 通过 `HttpClientPort` 使用普通 HTTP 总请求超时，默认 60000ms；该超时不适用于 provider SSE 等长流式请求。
 - WebFetch 请求必须在 tool handler 层执行 URL 字面量 egress policy，再进入 `HttpClientPort`。
-  修复原因：ZCode WebFetch 不强制经过远端 WebFetch proxy；
+  修复原因（2026-12-27）：ZCode WebFetch 不强制经过远端 WebFetch proxy；
   移除外部 `domain_info` 后，只依赖普通 HTTP proxy / noProxy 会让模型驱动的 GET 访问
   agent runtime 所在机器的本地服务、云 metadata endpoint 或内网地址。当前策略暂不对普通
   域名做本地 DNS lookup，只阻断 URL 中直接出现的本地/私网目标。

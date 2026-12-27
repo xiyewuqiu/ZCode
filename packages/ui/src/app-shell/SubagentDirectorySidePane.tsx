@@ -1,6 +1,7 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useMemo } from "react";
 import type { ZCodeSessionEndedSubagent } from "@zcode/shared";
-import type { RunningSubagentSummary } from "@zcode/shared/zcode-protocol-v4";
+import type { RunningSubagentSummary, SubagentProjectionState } from "@zcode/shared/zcode-protocol-v4";
+import { SubagentTeamProgress, useParentSubagents } from "@/app-shell/SubagentSessionSidePane.js";
 import { WorkflowAgentFace } from "@/components/workflow-timeline/WorkflowAgentFace.js";
 import { useToolPresentationCapabilities } from "@/ToolCallBlocks/presentationCapabilities.js";
 import { SUBAGENT_WORKFLOW_COLOR } from "@/lib/subagentColors.js";
@@ -13,11 +14,12 @@ import type {
 } from "@/lib/workspaceSidePane.js";
 import { formatTaskRelativeTime } from "@/lib/taskListItemPresentation.js";
 import type { PaneWorkspaceScope } from "@/v4/paneLayoutStore.js";
-import type { SessionLease } from "@/v4/sessionDataLayer.js";
 import { V4PaneConversationProvider, useV4Conversation } from "@/v4/V4ConversationContext.js";
-import { useConversationProjection } from "@/v4/useConversationProjection.js";
 
-type DirectoryItem = RunningSubagentSummary | ZCodeSessionEndedSubagent;
+type DirectoryItem =
+  | RunningSubagentSummary
+  | NonNullable<SubagentProjectionState["ended"]>[number]
+  | ZCodeSessionEndedSubagent;
 
 const EMPTY_RUNNING: readonly RunningSubagentSummary[] = [];
 
@@ -39,9 +41,11 @@ export function buildSubagentDirectoryOpenRequest(
 
 const DirectoryRow = memo(function DirectoryRow({
   item,
+  parentSessionId,
   onOpen,
 }: {
   item: DirectoryItem;
+  parentSessionId: string;
   onOpen: (item: DirectoryItem) => void;
 }) {
   const { intl } = useZCodeIntl();
@@ -49,7 +53,7 @@ const DirectoryRow = memo(function DirectoryRow({
   const presentation = useToolPresentationCapabilities();
   const configuredColor = presentation.agentColor?.(item.subagentType);
   // parked 是 running 项的可选字段（不是 status 值）：显示等待表情和「等待后台任务」。
-  const status = "parked" in item && item.parked === true ? "parked" : item.status;
+  const status = item.status === "running" && item.parked ? "parked" : item.status;
   const faceStatus =
     status === "success"
       ? "done"
@@ -61,6 +65,9 @@ const DirectoryRow = memo(function DirectoryRow({
   return (
     <button
       type="button"
+      data-testid="subagent-directory-row"
+      data-child-session-id={item.childSessionId}
+      data-subagent-status={status}
       className="flex w-full min-w-0 items-start gap-3 rounded-lg px-3 py-2 text-left text-ui-base transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-input-border-focused"
       onClick={() => onOpen(item)}
     >
@@ -79,12 +86,11 @@ const DirectoryRow = memo(function DirectoryRow({
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-2">
           <span className="truncate font-medium text-foreground">{item.title}</span>
-          {status !== "success" ? (
-            <span className="shrink-0 text-ui-sm text-foreground-subtle">
-              {intl.formatMessage({ id: `subagentDirectory.status.${status}` })}
-            </span>
-          ) : null}
+          <span className={status === "success" ? "sr-only" : "shrink-0 text-ui-sm text-foreground-subtle"}>
+            {intl.formatMessage({ id: `subagentDirectory.status.${status}` })}
+          </span>
         </span>
+        {"team" in item ? <SubagentTeamProgress item={item} parentSessionId={parentSessionId} /> : null}
         {item.summary ? (
           <span className="mt-0.5 block truncate text-ui-sm text-foreground-subtle">
             {item.summary}
@@ -129,18 +135,34 @@ const SubagentDirectoryContents = memo(function SubagentDirectoryContents({
   tab: SubagentDirectorySidePaneTab;
   onOpenSubagentSession: (request: OpenScopedSubagentSideTabRequest) => void;
 }) {
+  const { remoteSessionId } = useV4Conversation();
+  const connectionId = remoteSessionId ?? tab.remoteSessionId;
+  // 分页请求没有执行代；作用域变化时连同旧游标一起卸载，避免向新会话交付旧页。
+  return (
+    <SubagentDirectoryList
+      key={JSON.stringify([
+        tab.workspaceIdentity?.trim() || tab.workspacePath,
+        connectionId,
+        tab.rootSessionId,
+        tab.parentSessionId,
+      ])}
+      tab={connectionId ? { ...tab, remoteSessionId: connectionId } : tab}
+      onOpenSubagentSession={onOpenSubagentSession}
+    />
+  );
+});
+
+function SubagentDirectoryList({
+  tab,
+  onOpenSubagentSession,
+}: {
+  tab: SubagentDirectorySidePaneTab;
+  onOpenSubagentSession: (request: OpenScopedSubagentSideTabRequest) => void;
+}) {
   const { intl } = useZCodeIntl();
-  const { layer } = useV4Conversation();
-  const [lease, setLease] = useState<SessionLease | null>(null);
-  const projection = useConversationProjection(lease);
-  const subagents = projection.snapshot?.subagents;
-  useEffect(() => {
-    const nextLease = layer.acquire(tab.parentSessionId);
-    setLease(nextLease);
-    return () => nextLease.release();
-  }, [layer, tab.parentSessionId]);
+  const subagents = useParentSubagents(tab.parentSessionId);
   const directory = useSessionSubagents({
-    enabled: projection.snapshot !== null,
+    enabled: Boolean(subagents),
     workspacePath: tab.workspacePath,
     workspaceIdentity: tab.workspaceIdentity,
     remoteSessionId: tab.remoteSessionId,
@@ -149,6 +171,19 @@ const SubagentDirectoryContents = memo(function SubagentDirectoryContents({
   });
   const running = subagents?.running ?? EMPTY_RUNNING;
   const endedTotal = subagents?.endedTotal ?? 0;
+  const ended = useMemo(() => {
+    if (!subagents || !subagents.endedTotal) return [];
+    // 分页可能落后于续接或回退。只用它定位当前分支的已结束 child，不能给旧结果补新执行的 team。
+    const eligible = new Set(subagents.childSessionIds);
+    for (const row of subagents.running) eligible.delete(row.childSessionId);
+    const previews = new Map(subagents.ended?.map((row) => [row.childSessionId, row]));
+    return directory.ended.items.flatMap((item): DirectoryItem[] => {
+      if (!eligible.has(item.childSessionId)) return [];
+      const preview = previews.get(item.childSessionId);
+      // lost 只有严格分页能证明；旧端和摘要窗口外的成员仍用原详情，不推断成功或团队身份。
+      return [item.status !== "lost" && preview?.team ? preview : item];
+    });
+  }, [directory.ended.items, subagents]);
   const handleOpen = (item: DirectoryItem) => {
     onOpenSubagentSession(buildSubagentDirectoryOpenRequest(tab, item));
   };
@@ -162,7 +197,12 @@ const SubagentDirectoryContents = memo(function SubagentDirectoryContents({
               {intl.formatMessage({ id: "subagentDirectory.running" })} · {running.length}
             </h3>
             {running.map((item) => (
-              <DirectoryRow key={item.childSessionId} item={item} onOpen={handleOpen} />
+              <DirectoryRow
+                key={item.childSessionId}
+                item={item}
+                parentSessionId={tab.parentSessionId}
+                onOpen={handleOpen}
+              />
             ))}
           </section>
         ) : null}
@@ -171,10 +211,15 @@ const SubagentDirectoryContents = memo(function SubagentDirectoryContents({
           <h3 className="px-3 pb-1.5 text-ui-sm font-medium text-foreground-subtlest">
             {intl.formatMessage({ id: "subagentDirectory.ended" })} · {endedTotal}
           </h3>
-          {directory.ended.items.map((item) => (
-            <DirectoryRow key={item.childSessionId} item={item} onOpen={handleOpen} />
+          {ended.map((item) => (
+            <DirectoryRow
+              key={item.childSessionId}
+              item={item}
+              parentSessionId={tab.parentSessionId}
+              onOpen={handleOpen}
+            />
           ))}
-          {directory.ended.nextCursor ? (
+          {endedTotal > 0 && directory.ended.nextCursor ? (
             <div className="px-3 pt-2">
               <Button
                 type="button"
@@ -197,4 +242,4 @@ const SubagentDirectoryContents = memo(function SubagentDirectoryContents({
       </div>
     </div>
   );
-});
+}

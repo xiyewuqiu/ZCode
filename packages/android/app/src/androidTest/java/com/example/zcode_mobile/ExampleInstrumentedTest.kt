@@ -1,6 +1,7 @@
 package com.example.zcode_mobile
 
 import android.net.Uri
+import android.os.Bundle
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.zcode_mobile.remote.RemoteControlUrlPolicy
@@ -51,6 +52,44 @@ class ExampleInstrumentedTest {
                 assertEquals(expected, RemoteControlUrlPolicy.resolve(Uri.parse("$url/")))
             }
         }
+    }
+
+    @Test
+    fun standaloneObservationIsAnExactDebugEntryNotAnOriginGrant() {
+        for (root in listOf("http://10.0.2.2:3030/", "http://localhost:5173/", "http://127.0.0.1:3030/")) {
+            val url = "${root}?attach=sess_A-1"
+            assertEquals(url.takeIf { BuildConfig.DEBUG }, RemoteControlUrlPolicy.resolve(url))
+            assertEquals(url.takeIf { BuildConfig.DEBUG }, RemoteControlUrlPolicy.resolveNavigation(url, Uri.parse(url)))
+            for (other in listOf(root, "${root}?attach=sess_B", "${root}remote", "http://localhost:3030/?attach=sess_A-1")) {
+                assertNull(RemoteControlUrlPolicy.resolveNavigation(url, Uri.parse(other)))
+                assertNull(RemoteControlUrlPolicy.resolveNavigation(other, Uri.parse(url)))
+            }
+            for (suffix in listOf("", "A%2FB", "%41", "A+B", "A/", "A#part", "A&mode=interactive",
+                "A&attach=B", "A&workspace=other", "A&sid=other", "x".repeat(257))) {
+                assertNull(RemoteControlUrlPolicy.resolve("${root}?attach=$suffix"))
+            }
+        }
+        assertNull(RemoteControlUrlPolicy.resolve("http://192.168.1.2:3030/?attach=A"))
+        assertNull(RemoteControlUrlPolicy.resolve("https://zcode.z.ai/?attach=A"))
+    }
+
+    @Test
+    fun standaloneObservationCannotRestoreOrRetryAsAWorkbench() {
+        if (!BuildConfig.DEBUG) return
+        val root = "http://localhost:3030/"
+        val url = "${root}?attach=sess_A"
+        val attachment = RemoteAttachment()
+        val first = requireNotNull(attachment.open(url))
+        assertSame(first, attachment.open(url))
+        assertTrue(first.retry())
+        val state = Bundle()
+        requireNotNull(attachment.current).save(state)
+        val restored = requireNotNull(RemoteAttachment().restore(state))
+        assertEquals(url, restored.url)
+        restored.recordLocation(root)
+        assertFalse(restored.canInteract)
+        assertFalse(restored.retry())
+        assertNull(restored.location)
     }
 
     @Test
@@ -117,24 +156,55 @@ class ExampleInstrumentedTest {
         val attachment = RemoteAttachment()
         val page = requireNotNull(attachment.open("https://zcode.z.ai/remote"))
         page.networkChanged(false)
-        page.returnToPage()
+        page.returnToPage(page.network)
         assertFalse(page.canInteract)
         assertFalse(page.retry())
         page.networkChanged(true)
         page.networkChanged(true)
         assertFalse(page.canInteract)
         assertSame(page, attachment.current)
-        page.returnToPage()
+        page.returnToPage(page.network)
         assertTrue(page.canInteract)
         page.fail(PageFailure.AccessDenied)
         page.fail(PageFailure.Load)
         page.networkChanged(false)
         page.networkChanged(true)
-        page.returnToPage()
+        page.returnToPage(page.network)
         assertFalse(page.canInteract)
         assertFalse(page.retry())
         assertEquals(PageFailure.AccessDenied, page.failure)
         assertTrue(page.close())
+    }
+
+    @Test
+    fun staleNetworkReviewCannotUnlockTheNextOutageOnTheSamePage() {
+        val attachment = RemoteAttachment()
+        val page = requireNotNull(attachment.open("https://zcode.z.ai/remote"))
+        page.networkChanged(false)
+        page.networkChanged(true)
+        val first = page.network
+        page.networkChanged(true)
+        assertSame(first, page.network)
+        page.networkChanged(false)
+        page.networkChanged(true)
+        val second = page.network
+        assertNotSame(first, second)
+        page.returnToPage(first)
+        assertSame(second, page.network)
+        assertFalse(page.canInteract)
+        assertFalse(page.retry())
+        assertSame(page, attachment.current)
+
+        val saved = Bundle()
+        page.save(saved)
+        page.returnToPage(second)
+        assertTrue(page.canInteract)
+        assertTrue(page.close())
+        val restored = requireNotNull(attachment.restore(saved))
+        restored.returnToPage(second)
+        assertFalse(restored.canInteract)
+        restored.returnToPage(restored.network)
+        assertTrue(restored.canInteract)
     }
 
     @Test
@@ -149,6 +219,65 @@ class ExampleInstrumentedTest {
         assertFalse(page.canInteract)
         assertTrue(page.retry())
         assertNull(attachment.current?.failure)
+    }
+
+    @Test
+    fun restoringFailureDoesNotResendTheEntryOrBypassRecovery() {
+        val entry = "https://zcode.z.ai/remote"
+        for (code in listOf(401, 403, 404, 410, 503)) {
+            val page = requireNotNull(RemoteAttachment().open("$entry?sid=sample"))
+            page.recordLocation(entry)
+            page.fail(PageFailure.fromHttp(code))
+            page.networkChanged(false)
+            val saved = Bundle()
+            page.save(saved)
+            page.close()
+            val restored = requireNotNull(RemoteAttachment().restore(saved))
+            assertEquals(entry, restored.url)
+            assertFalse(restored.isLive)
+            assertFalse(restored.retry())
+            restored.networkChanged(true)
+            assertEquals(code == 503, restored.retry())
+        }
+        assertNull(RemoteAttachment().restore(Bundle()))
+    }
+
+    @Test
+    fun normalizedOriginWakeCannotReopenClearedPairingParameters() {
+        val attachment = RemoteAttachment()
+        val remote = "https://zcode.z.ai/remote"
+        val suffix = "?sid=sample%2B1#first"
+        val page = requireNotNull(attachment.open("https://ZCODE.Z.AI:443/remote$suffix"))
+        page.recordLocation(remote)
+        assertSame(page, attachment.open("$remote$suffix"))
+        assertEquals(remote, page.location)
+        val next = requireNotNull(attachment.open("$remote?sid=other#first"))
+        assertFalse(page.canInteract)
+        assertTrue(next.canInteract)
+        val last = requireNotNull(attachment.open("$remote?sid=other#second"))
+        assertFalse(next.canInteract)
+        assertTrue(last.canInteract)
+    }
+
+    @Test
+    fun invalidMainDocumentCannotKeepInteractingOrRestoreThePairingUrl() {
+        val entry = "https://zcode.z.ai:443/remote?sid=sample"
+        val attachment = RemoteAttachment()
+        val page = requireNotNull(attachment.open(entry))
+        page.recordLocation("https://zcode.z.ai/remote/v4")
+        assertTrue(page.canInteract)
+        assertEquals("https://zcode.z.ai/remote/v4", page.location)
+        page.recordLocation("https://zcode.z.ai/")
+        page.networkChanged(false)
+        page.networkChanged(true)
+        page.returnToPage(page.network)
+        assertNull(page.location)
+        assertFalse(page.canInteract)
+        assertFalse(page.retry())
+        assertEquals(PageFailure.Unavailable, page.failure)
+        val saved = Bundle()
+        page.save(saved)
+        assertNull(RemoteAttachment().restore(saved))
     }
 
     @Test

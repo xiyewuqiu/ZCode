@@ -12,6 +12,7 @@ import {
   sanitizeZCodeRuntimeEnvInPlace,
   type ZCodeRuntimeEnv,
 } from "@zcode/shared/runtime-env";
+import { explicitlyRequestsTerminalService, type ParsedGlobalArgs } from "./arguments.js";
 
 export type CliEnv = Record<string, string | undefined>;
 
@@ -28,11 +29,11 @@ export type TerminalServiceEnvironment = ReturnType<typeof terminalServiceEnviro
 
 /** main 的本地资源准备与 run 分派共用此判据。发现失败不是切换执行环境的理由。 */
 export function requiresTerminalService(
-  { values, positionals }: ReturnType<typeof import("./arguments.js").parseGlobalArgs>,
+  parsed: ParsedGlobalArgs,
   service: TerminalServiceEnvironment,
 ): boolean {
-  if (positionals[0] === "attach" || values.service || values["read-only"] ||
-      values["workspace-identity"] !== undefined || values["remote-session-id"] !== undefined) return true;
+  if (explicitlyRequestsTerminalService(parsed)) return true;
+  const { values, positionals } = parsed;
   if (values.standalone || values.enhance !== undefined ||
       (positionals.length && positionals[0] !== "tui")) return false;
   // CI 的裸一次性 prompt/target 不因父进程带了服务配置而改变输出与生命周期。

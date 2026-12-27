@@ -211,6 +211,58 @@ describe("subagent background notifications", () => {
     expect(notification.endsWith("</task-notification>")).toBe(true);
   });
 
+  it.each(["register", "startup", "todo"] as const)("does not inherit a replacement's identical execution id during %s", async (phase) => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const id = "agent_reused_registration";
+    const base = createSubagentRunRequest({ sessionId: createSessionId("same-number"), turnId: createTurnId() });
+    const notify = vi.fn(() => undefined);
+    const replacement = { send: vi.fn(async () => "steered" as const) };
+    let token: symbol | undefined;
+    const replace = () => {
+      const task = registry.get(id)!;
+      registry.remove(id);
+      registry.register({ ...task, messageSink: replacement });
+      token = registry.agentTeamRegistration(id);
+    };
+    const unsubscribe = registry.subscribe(() => {
+      if (phase !== "register") return;
+      unsubscribe();
+      replace();
+    });
+    const port = createExploreSubagentPort({
+      createAgentId: () => id,
+      runtimeTaskRegistry: registry,
+      emitParentEvent: async () => {},
+      enqueueParentTaskNotification: notify,
+      readChildSessionTodos: async () => { replace(); return []; },
+      runExploreAgent: async (request) => {
+        expect(request.registration).toBe(registry.agentTeamRegistration(id));
+        if (phase === "startup") {
+          replace();
+          throw new Error("old startup failed");
+        }
+        await request.onSessionReady?.();
+        return { events: [], response: "old report", traceId: request.traceContext.traceId };
+      },
+    });
+    try {
+      if (phase === "todo") {
+        await port.start!(base);
+        await vi.waitFor(() => expect(token).toBeDefined());
+      } else {
+        await expect(port.start!(base)).rejects.toThrow();
+      }
+      expect(token).toBeDefined();
+      expect(registry.agentTeamRegistration(id)).toBe(token);
+      expect(registry.get(id)).toMatchObject({ status: "running", messageSink: replacement });
+      expect(notify).not.toHaveBeenCalled();
+    } finally {
+      unsubscribe();
+      registry.remove(id);
+      await port.close?.();
+    }
+  });
+
   it("accepts separate cross-turn messages only for the owning parent and seals callbacks before todo I/O", async () => {
     const registry = new InMemoryRuntimeTaskRegistry();
     const notifications: ParentTaskNotificationCommand[] = [];
@@ -1932,6 +1984,38 @@ describe("subagent background notifications", () => {
       expect(registry.get(agentId)).toBeUndefined();
     } finally {
       release.resolve();
+      await port.close?.();
+      await rm(outputRootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("queues a readable report before the terminal waiter resumes and fences a branch switch", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-report-order-"));
+    const order: string[] = [];
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry, outputRootDir, emitParentEvent: async () => {},
+      enqueueParentTaskNotification: ({ taskId }) => { order.push(`queued:${taskId}`); },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        return { response: "readable result", events: [], traceId: request.traceContext.traceId };
+      },
+    });
+    try {
+      for (const switchBranch of [false, true]) {
+        const off = registry.subscribe((id) => {
+          if (switchBranch && id && registry.get(id)?.status === "completed") registry.setActiveBranchGeneration(1);
+        });
+        const launch = await port.start!(createSubagentRunRequest({ sessionId: createSessionId(), turnId: createTurnId() }));
+        const result = await registry.waitForTerminal(launch.agentId);
+        off();
+        expect(result?.status).toBe("completed");
+        expect(order).toEqual(switchBranch ? [] : [`queued:${launch.agentId}`]);
+        expect(registry.get(launch.agentId)?.notified === true).toBe(!switchBranch);
+        expect(await readFile(launch.outputFile, "utf8")).toContain("readable result");
+        order.length = 0;
+      }
+    } finally {
       await port.close?.();
       await rm(outputRootDir, { recursive: true, force: true });
     }

@@ -9,14 +9,17 @@ import type {
   TurnResultType,
   TurnStartedPayload,
 } from "@zcode/contracts";
-import type {
-  GoalState,
-  TimelineMarkerPayload,
-  ToolOutput,
-  TurnHeaderRow,
-  UserInputRow,
+import {
+  PROTOCOL_V4_LIMITS,
+  type GoalState,
+  type TimelineMarkerPayload,
+  type ToolOutput,
+  type TurnHeaderRow,
+  type UserInputRow,
 } from "@zcode/shared/zcode-protocol-v4";
-import { PROTOCOL_V4_LIMITS } from "@zcode/shared/zcode-protocol-v4";
+
+type SubmittedInputConfig = Pick<UserInputRow, "modelSelection" | "mode" | "planEnabled">;
+type CompactMarker = Extract<TimelineMarkerPayload, { type: "compact" }>;
 
 export interface RowBaseInput {
   rowId: number;
@@ -81,8 +84,8 @@ export function buildTurnHeaderRow(base: RowBaseInput, payload: TurnStartedPaylo
  * 编辑时被误当作旧消息、沿用当前工具栏。
  */
 export function userInputSubmittedConfig(
-  intent: Pick<UserInputRow, "modelSelection" | "mode" | "planEnabled"> | undefined,
-): Pick<UserInputRow, "modelSelection" | "mode" | "planEnabled"> {
+  intent: SubmittedInputConfig | undefined,
+): SubmittedInputConfig {
   return {
     ...(intent?.modelSelection ? { modelSelection: structuredClone(intent.modelSelection) } : {}),
     ...(intent?.mode ? { mode: intent.mode } : {}),
@@ -144,7 +147,7 @@ export function mapTurnResultToHeaderState(
 // 语义映射：retrying 仍是运行中；skipped = 无事发生（noop）；interrupted = 被 stop（cancelled）。
 export function mapCompactMarkerStatus(
   status: CompactTimelineStatus,
-): Extract<TimelineMarkerPayload, { type: "compact" }>["status"] {
+): CompactMarker["status"] {
   switch (status) {
     case "started":
     case "retrying":
@@ -164,7 +167,7 @@ export function mapCompactMarkerStatus(
 // 一律归 auto —— UI 只区分「用户点的」与「系统触发的」。
 export function mapCompactMarkerOrigin(
   trigger: CompactTrigger,
-): Extract<TimelineMarkerPayload, { type: "compact" }>["origin"] {
+): CompactMarker["origin"] {
   return trigger === "manual" ? "manual" : "auto";
 }
 

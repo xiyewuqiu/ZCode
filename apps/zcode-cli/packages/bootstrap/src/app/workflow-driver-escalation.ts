@@ -41,8 +41,8 @@ export interface EscalationHost {
   readonly deps: AgentRuntimeWorkflowDriverDeps;
   readonly sessions: ReadonlyMap<string, SessionState>;
   readonly qidToSession: Map<string, SessionState>;
-  /** 旧 driver 被 resume 替换后，迟到工具调用不得再停驻问题或写事件。 */
-  ownsExecution(): boolean;
+  /** 开始停止或被 resume 替换后，迟到工具调用不得再停驻问题或写事件。 */
+  canStartWork(): boolean;
   /** 取下一个 per-run 单调的升级序号（qid 的第二段）。 */
   nextEscalationSeq(): number;
   record(event: RunEvent): void;
@@ -61,7 +61,7 @@ export function respondToParkedEscalation(
   qid: string,
   answer: string,
 ): boolean {
-  if (!host.ownsExecution()) return false;
+  if (!host.canStartWork()) return false;
   const state = host.qidToSession.get(qid);
   if (state === undefined) return false;
   const deferred = state.pendingEscalations.get(qid);
@@ -129,7 +129,7 @@ export function makeSessionEscalatePort(
     escalate: (request: EscalateQuestionRequest): Promise<WorkflowEscalateOutcome> => {
       const state = host.sessions.get(sessionId);
       if (
-        !host.ownsExecution() ||
+        !host.canStartWork() ||
         state === undefined ||
         state.currentInstance === undefined ||
         state.cancelled ||

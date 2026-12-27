@@ -1,5 +1,5 @@
 import type { MessageSemantics, MessageVisibility, SyntheticUserMessageSource } from "../deps.js";
-import { runtimeMetadataForSyntheticUserMessageSource } from "../helpers/index.js";
+import { runtimeMetadataForSyntheticUserMessageSource } from "../helpers/runtime-reminders.js";
 
 export function buildSyntheticUserNoticePartMetadata(
   source: SyntheticUserMessageSource,

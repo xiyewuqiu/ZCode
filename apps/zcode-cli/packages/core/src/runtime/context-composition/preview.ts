@@ -90,7 +90,7 @@ function buildPreviewContextResult(
     .build();
 }
 
-/** 输入附件与请求前公告，顺序同 turn-loop.ts 的 collectInputAttachments 与 appendRequestAnnouncements。 */
+/** 对齐 methods/turn/loop.ts 的调用顺序：先 collectInputAttachments，再 appendRequestAnnouncements。 */
 function simulateRequestEntries(
   runtime: AgentRuntimeInternal,
   input: {

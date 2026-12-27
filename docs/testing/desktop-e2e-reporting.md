@@ -47,6 +47,27 @@ Electron 进程采样通过 WDIO 的 Electron session 调用 `app.getAppMetrics(
 - `coverage/heatmap/index.html`：renderer / main / host / CLI 四层函数执行热度图
 - `coverage/heatmap/data.json`：热度图使用的逐文件函数命中数据，供后续趋势或 case 维度分析复用
 
+## Renderer 启动证据
+
+```text
+Renderer 文档快照 v1 → 采样首尾按白名单写入 windows[].rendererPerformance
+                    → 同 workerId + mainPid + 窗口 id + timeOrigin 合并 → summary.json
+```
+
+`performance.processSamples.renderer.startup` 仍按所有有效文档统计。三个时刻均相对该文档的 `performance.timeOrigin`，独立取证，不要求先后顺序：
+
+- `firstFrameMs`：前台连续两帧复核同一业务节点，不是启动壳 paint 或 Main 窗口可显示。
+- `inputReadyMs`：窗口有焦点，业务面上的 composer 可见、可编辑且可命中，不等于 DOM 挂载或已能发送。
+- `firstComposerInputMs`：活动 composer 首次可信 `input` 的处理时刻，不是按键延迟。只保留快照已有的非负整数毫秒，不读取输入内容，不新增探针、网络上报或 ARMS 事件。Main ready、SDK ready 和 `sessionAttach` ACK 均不能补点。
+
+`renderer.startupByLoad` 分别给出三项的 `count`、`missing` 和有样本时的 `p50Ms` / `p90Ms`。`documentCount` 是组内文档数，`allThreeCount` 只计同一文档三项齐全的次数，不能用三个独立分位数拼出一条启动链。
+
+- `initialWindow`：Renderer 同时给出 `mainToAppReadyMs`、`appReadyToLoadUrlMs`、`loadUrlToRendererMs`，只代表进程首窗首载，不证明缓存或会话冷暖。以 app ready 为起点仍看 `startup.appReadyToFirstFrameMs` / `appReadyToInputReadyMs`，不换算真实输入时刻。
+- `sameWindowReattach`：同 worker、Main 进程和窗口下，已观察到更早的另一文档和本代均有 `hostAttachedMs`。只能证明同窗新文档再次挂接，不能证明复用了同一 Host。
+- `unclassified`：其余文档，包括只看到后开窗口、旧 query 或未采到前代的 reload。缺少首载段不代表重挂。
+
+验收：首尾重复读同代只计一次；同窗换代、不同窗同 `timeOrigin` 不互补。只有可输入、没有真实事件或值非法时，实际输入标缺失，不补 0；没有有效文档时省略 `renderer`。快照中的额外属性不得进入性能产物。
+
 ## HTML 报告
 
 HTML 报告的边界是“读 `summary.json` 渲染视图”，不直接读取 WDIO runtime 或业务代码。报告 viewer 是 `packages/e2e-report` 里的 Vite 应用，图表使用 Chart.js；桌面 E2E runner 只负责传入汇总后的 summary payload。

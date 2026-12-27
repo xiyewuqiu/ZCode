@@ -7,7 +7,7 @@
 
 ## 1. 问题与目标
 
-现状：每个桌面窗口各自持有一个 window-scoped Host 与其启动的 CLI；v4 会话帧只在
+原始问题（下文 A/B 表示租约主体，不再要求每个主体都启动物理 CLI）：每个桌面窗口各自持有一个 window-scoped Host 与其启动的 CLI；v4 会话帧只在
 `owner Host ↔ owner 窗口里启动的 CLI` 之间流动。`packages/desktop/src/main/broadcastHub.ts`
 只转发通用广播和 opaque claim，不承载会话事件。因此第二窗口无法在不伪造数据源的前提下
 只读查看已存在会话。
@@ -299,9 +299,9 @@ bridge 的只读帧/不可用生命周期事件合并返回；因此 UI 的 `Con
 | `packages/desktop/src/main/sessionResidentHubCleanup.ts` | Host 退出/pending 请求收口（不转移写所有权） |
 | `packages/desktop/src/main/desktopHostProcess.ts` | 注册/注销 Host 到 hub；保持既有 BroadcastHub 不动 |
 | `packages/desktop/src/main/index.ts` | 创建 `SessionResidentHub` 并注入 spawn 依赖 |
-| `packages/desktop/src/host/sessionResidentBridge.ts` | Host 侧桥：只读 acquire-release-resync-read / 帧与不可用事件 / 订阅映射 |
-| `packages/desktop/src/host/sessionResidentOwnerBridge.ts` | owner 角色：内部可信 base 订阅、帧过滤转发、owner 只读查询、不可用上报 |
-| `packages/desktop/src/host/sessionResidentHostUtils.ts` | Host 侧共享纯函数/错误构造/可信 carrier 工具 |
+| `packages/desktop/src/host/session-resident/bridge.ts` | Host 侧桥：只读 acquire-release-resync-read / 帧与不可用事件 / 订阅映射 |
+| `packages/desktop/src/host/session-resident/owner-bridge.ts` | owner 角色：内部可信 base 订阅、帧过滤转发、owner 只读查询、不可用上报 |
+| `packages/desktop/src/host/session-resident/utils.ts` | Host 侧共享纯函数/错误构造/可信 carrier 工具 |
 | `packages/desktop/src/host/sessionResidentAgentService.ts` | 本地桌面 attachment 的 agentService 包装：拦截 v4 读写、合并事件 |
 | `packages/desktop/src/host/index.ts` | 创建 bridge、parentPort 早分流入站消息、为本地桌面 attachment 包装 agentService、Host 资源释放时 dispose bridge |
 | `packages/desktop/test/sessionResidentAttach.test.ts` | 定向回归：协议校验、first-wins、只读帧转发、写拒绝、查询转发、owner 退出清理、越权 lease 拒绝 |
@@ -439,7 +439,7 @@ owner 窗口关闭（无只读 lease）→ Host exit → subscriber 收到 reado
 | `packages/desktop/src/main/desktopHostProcess.ts` | `adoptHostProcessWindow` 切换保留 Host 的窗口绑定（启动 relay/导航/消息归属） |
 | `packages/desktop/src/main/desktopWindowLifecycle.ts` | 窗口关闭保留决策回调、新窗口 `dom-ready` 显式 re-attach 回调 |
 | `packages/desktop/src/main/index.ts` | retainedOwnerHosts 登记/回收、应用退出纳入清理、显式 adopt 与 hub rebind |
-| `packages/desktop/src/host/sessionResidentBridge.ts` | 显式 re-acquire 为 owner 时清理旧 readonly 映射与 unavailable 缓存 |
+| `packages/desktop/src/host/session-resident/bridge.ts` | 显式 re-acquire 为 owner 时清理旧 readonly 映射与 unavailable 缓存 |
 | `packages/desktop/test/sessionResidentAttach.test.ts` | 定向回归：显式重开、保留/重绑/无状态复制、无 lease 不保留、idle 回收、pending 收口 |
 
 验收场景（已加入定向测试，10/10 通过）：
@@ -585,8 +585,8 @@ Fail-safe 与防复活说明：
 | `packages/desktop/src/main/sessionResidentHubTypes.ts` | `recoverable` 字段、registry 注入 option 类型 |
 | `packages/desktop/src/main/sessionResidentHub.ts` | 启动加载可恢复条目、recoverable acquire 接管、read 回落 local、生命周期落盘、退出冻结与 clear-all-data |
 | `packages/desktop/src/main/index.ts` | main 注入 userData 注册表根目录；`prepareAppQuit` 冻结快照；clear-all-data 清空注册表 |
-| `packages/desktop/src/host/sessionResidentOwnerBridge.ts` | 显式关闭/删除上报 `owner-unavailable`，清理本地 owner 映射 |
-| `packages/desktop/src/host/sessionResidentBridge.ts` | 暴露 `reportOwnerUnavailable` 传输方法 |
+| `packages/desktop/src/host/session-resident/owner-bridge.ts` | 显式关闭/删除上报 `owner-unavailable`，清理本地 owner 映射 |
+| `packages/desktop/src/host/session-resident/bridge.ts` | 暴露 `reportOwnerUnavailable` 传输方法 |
 | `packages/desktop/src/host/sessionResidentAgentService.ts` | `deleteSession` 成功与 `closeSession` 关闭后上报清理 |
 | `packages/desktop/test/sessionResidentPersistence.test.ts` | 持久化格式/校验、重启恢复 first-wins、损坏/缺会话 fail-safe、删除/关闭清理 |
 
@@ -722,10 +722,10 @@ Host B bridge: session-resident/takeover
 | `packages/desktop/src/main/sessionResidentHubTypes.ts` | `PendingTakeover` 类型（含 `originGone`） |
 | `packages/desktop/src/main/sessionResidentHub.ts` | 显式 takeover 安全门、owner 握手、原子 writeOwner 转移、lease/pending 清理、`describeSession` 可观测 |
 | `packages/desktop/src/main/sessionResidentHubCleanup.ts` | 握手期间 owner/requester 退出的 pending takeover 收口 |
-| `packages/desktop/src/host/sessionResidentOwnerBridge.ts` | owner 握手校验（lifecycle 非 starting/stopping）、撤销写/停止转发、退订只读 base |
-| `packages/desktop/src/host/sessionResidentBridge.ts` | `takeover()` API、takeover-result 清理只读态/revoked 标记、owner 握手消息分派 |
+| `packages/desktop/src/host/session-resident/owner-bridge.ts` | owner 握手校验（lifecycle 非 starting/stopping）、撤销写/停止转发、退订只读 base |
+| `packages/desktop/src/host/session-resident/bridge.ts` | `takeover()` API、takeover-result 清理只读态/revoked 标记、owner 握手消息分派 |
 | `packages/desktop/src/host/sessionResidentAgentService.ts` | 撤销会话写命令/写方法拒绝（`fault.sessionResident.ownerRevoked`） |
-| `packages/desktop/src/host/sessionResidentHostUtils.ts` | revoked 错误构造 |
+| `packages/desktop/src/host/session-resident/utils.ts` | revoked 错误构造 |
 | `packages/desktop/test/sessionResidentTakeover.test.ts` | 定向回归 6 项 |
 
 验收场景（定向测试 `sessionResidentTakeover.test.ts` 6/6 通过，旧 attach 10/10 + persistence 3/3 通过）：
@@ -836,8 +836,16 @@ H44 验收场景：
 3. child 仍有 active turn、held queue、permission/elicitation、draining 或未知收尾时从父 session takeover，必须 busy 拒绝；父/child binding 保持原样。
 4. retained detached Host A 已绑定 child 且 Cron 目标为 child；派发复用 A，不重复 acquire，不改投 B；A 已提交退出或 binding 失效时只退避，不改投。
 5. child Runtime 正常结束后 unbind；随后另一 Host 才能按显式 cold acquire 建立新的 owner，旧 unbind 重放不得删除后继 binding。
+6. `editUserQuery` 仅在 `payload.replacementKind === "createSelectionSideSession"` 时按 `selection_side_chat` 绑定，与直接创建侧聊共用同一父命令准入、可信反向关联及首输入屏障。保留原编辑命令、目标行、CAS 和命令号，不改写成第二次创建。绑定失败不能启动侧聊首输入；同号重投不重复登记或执行，其他窗口先打开 child 仍为只读。普通编辑、缺省类型、目标命令以及仅正文提到 `/btw` 均不得因此登记 child。
+
+```text
+编辑原消息 → 父写权校验 → 仅精确的侧聊替换进入原 withSessionChildBinding
+  → CLI 校验编辑目标并提交 child → session/bindChild → 原父代确认 → 才允许 child 首输入
+  ↘ 普通编辑沿用原命令；父代失效或关联不符拒绝绑定，不借用新窗口的写权
+```
 
 - 同号在途重投先合并，再判断目标是否在线；Host 退场只按原发起端的关联号返回未知结果。每次 Cron 派发使用独立投递号，回执必须同时匹配原物理进程、runId 和投递号，不能让重试复用的 runId 接受上一轮回执。发出后进程退出不能作为安全重试证据。
+- 定时派发从已认领记录捕获 `attempts`，固定模型、running 回执和终态沿用同一 `expectedAttempt`；旧尝试的晚到回执不得写到下一代。远端只读镜像一旦取得运行租约，首条发布、订阅失败和发送结束均须释放，不能因此重发命令。
 - 同一 Host 收到相同 `runId`、工作区和意图的并发请求，仅共享原派发结果，不创建第二个任务或监听；不同意图拒绝且不得代原请求解锁。手动运行与定时派发共用不确定性边界：发送前的确定失败按失败清理；已发送却无法查明结果时不伪报未派发，不以回执丢失为由提前解锁，由原终态或既有失联认领恢复收口。原远端连接关闭后撤销该代本地监听和续租，不切到同路径的后继连接消费回执。
 - **Host 结算屏障**：`runId` 通过共享 `parseAutomationRunId` 解析并与 `automationId`、工作区、已认领记录核对。成功派发的重投只返回已登记目标，不新建任务、不重复改变设置或发送。已有运行结果但缺少派发确认时不得认作安全重试。只有原订阅可消费该次 `inputId` 的终态；结算、手动锁释放和未读回写均属于后台工作，最后一个窗口关闭或最后一条订阅释放不等于已落盘。迟到发送错误不覆盖已收到的真实终态。
 
@@ -892,7 +900,33 @@ H44 验收场景：
 
 Main 只有 `SessionResidentHub.sessions` 裁决本机逻辑归属；运行租约只向 `TaskRealtimeBus` 查询，执行、业务队列及排空仍归 Host/CLI。沿用现有监管回调、严格消息信封和两端投递模式。以下均为可复现验收条件，不代表已执行。
 
-**物理进程与窗口连接分开验收**：以 `hostId + child` 登记一次进程，窗口映射只描述这一代挂接。相同 workspace 的多窗打开同一会话时，原实例仍由原进程执行，第二窗的订阅、查询和恢复只转发，不能在第二窗为该会话另起 Worker。后台已有目标按精确归属路由；未物化目标优先选择同工作区已发布且可准入的执行者。窗口关闭先撤观察端，再按原 child 重挂，不以工作区相同为由替换活跃窗口、借用其写端口或认领另一会话。现有 `registerHost` 不携带 workspace，`InitLocal` 的预热与其他进程的 Worker 创建不经过 Hub；跨进程共享整个工作区的 Worker、转发任意写命令不是这条 wire 提供的能力。
+**物理进程与窗口连接分开验收**：以 `hostId + child` 登记一次进程，窗口映射只描述这一代挂接。相同 workspace 的多窗打开同一会话时，原实例仍由原进程执行，第二窗的订阅、查询和恢复只转发，不能在第二窗为该会话另起 Worker。后台已有目标按精确归属路由；未物化目标优先选择同工作区已发布且可准入的执行者。窗口关闭先撤观察端，再按原 child 重挂，不以工作区相同为由替换活跃窗口、借用其写端口或认领另一会话。
+
+```text
+本机启动目标 → Main 登记物理 Host → Hub 同步认领可选预热（workspaceIdentity.trim() || workspacePath）
+  → 已有同工作区 live owner / 预热占位：保留存储目录，显式空预热名单
+  → 首个占位：仅该 Host 主动 initializeWorkspace；其它 Host 仍可在真实本地需求时按原路径初始化
+换页 / 重绑 → 原进程、独立端口和可信连接；已发布会话按 Hub 转发，旧页回包不进入新页
+```
+
+预热占位仅消除本机启动时的推测性重复初始化，不是服务就绪、会话授权或 Worker 存活证明。占位只归原进程，重绑不更换，回收中不再参与，真实退出后移除。没有预热名单的旧入口仍按单个工作目录处理。验收：两窗并行冷开一处只有一个主动预热，工作区身份不同各自预热；原进程退出后可重新占位；已有会话即使没有预热占位也不再主动预热。后台订阅只能复用**已发布**的同代 grant，旧 runtime 的订阅 ACK、撤订、resync 和反向绑定不能落在后继。预热与下面的执行授权相互独立。
+
+### 本机多窗口执行通道（R14，验收合同）
+
+```text
+Main Hub 登记实际 child → 按本机启动环境同步选执行根 A → InitLocal 前向 A、B 配对私有执行端口
+窗口 B 的 Session / Task / Agent → B 的原连接 → 私有白名单 RPC → A 上 B 专属连接门面
+  → B 专属 resident bridge → Main 校验 A + B 路由代 → 按 B 的真实 owner/lease 裁决
+  → A 的原始 Agent → 按 workspaceIdentity?.trim() || workspacePath 分区的原 Worker / CommandInbox
+关闭 A → B 的执行通道阻止回收 A；关闭 B → 封其端口、等待转调与实际 Worker 探测
+  → B exit 清租约和通道 → 若 A 也已摘窗，重新探测 A，确认无在途再 Dispose
+```
+
+- 物理窗口 Host 与执行根分开登记。相同本机环境（设备、启动目录、运行环境及内置配置来源）只发布一条执行根地址，包含启动中；不同工作区仍交既有 Agent 选择实际 Worker。就绪前不得改投窗口自身，通道失效不自动重发或降级为本机直写。只传执行白名单，不传完整服务集合、远端 registry、终端、浏览器、插件页面或 MCP 授权。无本窗有效 grant 的本机浏览器反向调用拒绝。
+- 主窗口、手机及内部调用的身份来自窗口 Host 私有通道，而非 Renderer 参数。每次挂接独立连接代和执行侧订阅作用域；解挂立即撤销新请求，已准入操作及清理仍计入工作。执行侧按来源 Host 复用原 bridge，不合并两窗写租约。创建预留、派生绑定、订阅冷开与显式接管在执行进程内走原门禁；会话帧只交一次，只读仍经 Hub。跨 Host 投递和回执在途必须同时阻止 Main 与 Host 采信空闲证明。
+- 首次挂接须同时等到本机数据库 ready 与执行端 RPC Initialize；两者到达次序任意。只发布仍在暂存表内的原端口，先撤销再就绪不得产生 RPC；根失联时关闭未发布端口，不得借同名后继恢复旧授权。远端重连不走这个通道，物理连接换代事件只能发布当前 Manager 仍登记的原连接。
+- 受管工作树卸载是 Host 内部调用，不是页面命令。检查原发起连接仍有效后，经内部专用连接询问真正持有会话的执行根，保留 busy 裁决；页面连接不能直接发起目录级释放。终端依旧按窗口隔离。
+- 验收：A、B 并发冷开（含无预热）并实际 initializeWorkspace；两窗分建不同 ID、订阅同一 ID，前者的 initialize/create 只进入 A 的同一 Agent，后者仅一写，B 不能冒用 A 或旧端口。不同环境、远端及原生权限不串；以真实 Worker 启动记录和双向命令回执核对，不以预热次数代替。分别先关 A、先关 B、再关最后窗口，验证另窗能继续写、自身端口不能复活，后台忙或投递未结算不回收，排空后只释放一次。
 
 ```text
 原 child / 窗口 → 核对 workspace、原写代与运行租约 → 占位（冷开）或封整树（接管）
@@ -907,4 +941,129 @@ Main 只有 `SessionResidentHub.sessions` 裁决本机逻辑归属；运行租�
 3. 同号窗口、同名 Host 和同一 child 不得通过重复登记覆盖存活绑定。退出、摘窗及重绑安装中重入时，只操作原登记和原窗口代；旧进程的一批失效通知不得送往同号新进程。`stopping` / `faulted` 只撤观察者，关闭、删除和有效释放按原代级联；进程 Dispose 到真实 exit 之间不另授 owner。
 4. 同 Host 两条只读 lease：订阅成功回投失败或帧投递失败只摘对应 lease，收口其等待者并向原 owner 退订一次；错误主题、旧代 ACK 及迟到帧不转发。转发同步回执后再抛错，以已结算结果为准。取消探测期间撤销请求不得再转发；退订回执前、最后一条路由回投中不能回收。唤醒探测不等于提交 Dispose。
 5. 注入 store 在 `save` 内重入另一轮变更、冻结或清空：上一轮返回后必须以最新快照为准，冻结保留调用时快照，清空优先且不回写；写失败不把快照记为成功、读写异常不影响内存归属。重启仍只得到可恢复元数据，不恢复 child、只读 lease、待处理请求或业务状态。
+
+#### 13.4.1 执行端口与调用范围（2026-12-27）
+
+修复原因（2026-12-27）：只把 Agent 方法交给执行根，未带上来源窗口连接号，异步回调无法核对原挂接；名单漏项还会让窗口回落到自己的进程。`sessionResidentAgentService.ts` 通过 `host/session-resident/index.ts` 使用原 bridge 和写权校验，不再登记连接。
+
+```text
+接入 Host 的 open → 返回原 id、service、dispose → 私有通道按原 id 取已校验 entry
+  → 核对方法、entry.origin 和全部本机目标 → run(agent, request, isCurrent, entry.origin, id)
+  → 调用时复核原连接 → 原 scope / 只读转发 / 写操作准入 → 关闭后旧回调不得借用新连接
+```
+
+- `releaseSessionsUnderDirectory` 仅限 `internal`；接管仅限 `desktop`。归档预检（含 `previewSessionDeletions`）、删除、项目测量与清理、可能申请工具权限的 `getPluginMentionItems` 限 `desktop` / `internal`，不授给 `observer`。原只读 `attachmentPreviewSourceV4` 继续按原连接和会话转发，不扩大附件权限。顶层、嵌套 workspace 和批内每个目录都不得夹带远端目标。
+- 验收：两端同号但不同来源不能混用；直调受限方法须在触及执行端之前拒绝。只读端不能调用插件工具或清理会话；批量清理沿用原父树写权和释放屏障，一批只提交一次，只有 `deleted` 根撤销，`kept` 和 `failed` 不误撤。仅清理目录时不为目录申请会话。预览与测量不签写权，不把关闭、删除或内部能力加入只读转发名单。
+
+### 13.5 本机窗口接管、只读提示与手动重连（2026-12-27）
+
+修复原因（2026-12-27）：多窗共享执行根后，原执行者交接时的 `stopping` 能从底层广播直接抵达只读窗口，早于接管结果撤掉原订阅。成功回执因此无法重挂，旁观窗口也会把原窗口的停止误认成本机故障。以下约束覆盖 §4.4、§12 的早期切片。
+
+```mermaid
+sequenceDiagram
+  participant A as 原窗口 A 的执行端
+  participant H as Main Hub
+  participant B as 只读窗口 B / SDK
+  participant C as 旁观窗口 C / SDK
+  B->>H: 用户点击接管，沿原窗口的有效只读订阅请求
+  alt 原窗仍打开、执行中或未确认空闲
+    H-->>B: 拒绝，保留只读订阅，继续显示原会话更新
+  else 原窗已关闭且执行端确认可以交接
+    H->>A: 封写并释放原实例
+    Note over A,C: 旧实例停止只交原写端，不得提前撤销 B、C 的观察
+    A-->>H: 原实例已释放
+    H-->>C: 原观察失效，保留历史，等待用户重新连接
+    H-->>B: 接管成功，仅变更归属
+    B->>H: 原 store 显式重订阅，强制取新快照
+    H-->>B: 新订阅 ACK、首帧、同代 getSessionAccess 确认 owner 后才能编辑
+    C->>H: 用户点击重新连接，只重订阅并核对权限
+    H-->>C: 新只读订阅和真实更新，不接管、不重发
+  end
+```
+
+- 主会话和分屏沿用 `SessionPane` 当前服务、工作区身份、会话、订阅代和 `useDesktopSessionAccess`。只读窗口保留历史、实时输出和活动详情；不显示输入、停止、取消后台工作、编辑或审批入口，Escape 不写。仅本机桌面可编辑目录中的有效只读会话提供显式接管；只读详情、依附父会话的侧聊、远端、手机和独立 Web 不提供本机接管。失联、查询失败或新首帧前不得凭旧画面恢复编辑。
+- Host 仍使用原端口的订阅和授权记录。只读端的失联由 bridge 按只读路由通知；不得用共享执行根的原始生命周期代替。进入本端口新 owner 订阅后，真实停止与故障仍须生效。请求中不重复接管，明确拒绝保留原流；结果不明、连接或租约失效只提供重新连接。重连使用 `forceSnapshot + resetLifecycle`，不重试初始化或发送旧命令。过期回调不改变新会话。
+- 提示说明当前窗口能做什么、何时再试。仅当前可用投影的 `backgroundWorks` 有 `running` 项时提示后台仍在执行；父轮结束不代表后台完成。忙拒绝是上次请求的结果，不得把已结束的工作永久说成运行中。断线只说明消息可能不是最新的，不断言执行已停止。界面文案不要求理解进程、租约或协议错误码。
+- 待验：沿用 SRA01/02/04 的 `conversation-session-close-confirmation` 候选和受控流。B 忙拒绝后仍收到原行尾文；A 释放时 B 一次接管、一次新订阅，确认后可续发；C 保留原行且无写入口，显式重连后只读、活窗接管被拒仍收到 B 新回复。另验后台独占期间的提示、不可取消和接管拒绝。以上是验收条件，不是通过记录。
+
+### 13.6 C10 普通用户接管入口与状态合同（2026-12-27）
+
+本节把协议能力翻译成普通用户能理解的产品入口，避免把 Host、lease 或 runtime 术语泄漏到界面。
+
+#### 普通用户入口
+
+- 入口是会话内容区顶部的状态提示，而不是设置页、窗口菜单或自动弹窗。只读时显示“此窗口只能查看会话和新消息”；只有**本机桌面、当前有效会话、当前 attachment 持有有效只读 lease、非远程 workspace、非父会话依附的侧聊**才显示“接管会话”。
+- 接管按钮只代表“请求原窗口释放后由当前窗口继续使用”，不承诺立即成功。按钮执行期间显示“正在请求接管…”，禁用重复点击；不提供强制夺取、跳过忙检查或按旧画面恢复编辑的入口。
+- 远程 workspace、手机/回放端、独立 Web、只读详情、父会话依附的侧聊和没有有效只读 lease 的窗口不显示接管入口。它们仍可显示历史与真实更新，但只能使用“重新连接”或返回原窗口。
+- owner 忙、拒绝或结果不明都不把只读窗口变成可写。结果不明只显示“连接可能不是最新，请重新连接”，不重试 takeover、不重放旧输入；明确忙拒绝保留原只读订阅和实时尾帧。
+
+#### 状态所有者
+
+```text
+SessionResidentHub.sessions
+  └─ 唯一权威：writeOwner、ownerHostId、readonly lease、接管 pending
+Host session-resident bridge
+  └─ 传输适配：本 attachment 的 lease 绑定、请求关联、原订阅退订/重连
+ConversationProjectionStore
+  └─ 展示事实：已收到的历史、帧、lifecycle revision、当前 subscription generation
+SessionPane / session-resident UI
+  └─ 产品投影：根据 service access + 当前 projection 决定按钮、只读门禁和提示
+```
+
+UI 不保存或推断写 owner，不从 `focused`、旧 snapshot、`ready` 或后台任务父轮结束推断可写；所有写操作在事件执行时再次检查当前 attachment、subscription generation 和 `canWriteSession`。`backgroundWorks` 仅从当前真实 projection 中筛选 `status === "running"` 的条目，历史快照断线时不得把旧 running 当作仍在执行。
+
+#### 接管、重连与提示时序
+
+```mermaid
+sequenceDiagram
+  participant U as 用户 / 当前窗口 B
+  participant P as SessionPane + session-resident UI
+  participant H as Host bridge
+  participant R as SessionResidentHub
+  participant A as 原 owner Host A
+  participant S as ProjectionStore
+
+  U->>P: 打开已有会话
+  P->>H: getSessionAccess（只读查询，不授予写权）
+  H-->>P: readonly / unavailable / owner
+  P-->>U: 展示历史、实时更新和只读提示；只在合格本机只读 lease 显示接管
+  U->>P: 点击“接管会话”
+  P->>H: takeoverSessionOwnership（当前 lease + 当前 attachment）
+  H->>R: session-resident/takeover
+  alt 活跃 owner、工作未结束或无法确认
+    R-->>H: 明确拒绝（ownerBusy / takeoverRejected）
+    H-->>P: failed；原只读 lease 不变
+    P-->>U: 保持只读，说明何时可以再试，继续收原尾帧
+  else detached / recoverable / 无 live owner 且释放条件满足
+    R->>A: owner-takeover-request
+    A->>A: 封写，检查整棵 child tree，确认 released=true
+    A-->>R: owner-takeover-result ok
+    R-->>H: takeover-result owner（原子替换 writeOwner）
+    H-->>P: 接管成功，但仍未恢复编辑
+    P->>S: connect({ forceSnapshot:true, resetLifecycle:true })
+    S-->>P: 新订阅 ACK + 首个真实快照/帧
+    P->>H: 同代 getSessionAccess
+    H-->>P: owner
+    P-->>U: 允许编辑；不重发旧输入
+  end
+
+  alt 连接或回执结果不明
+    H-->>P: unavailable / disconnected
+    P-->>U: 消息可能不是最新；只提供“重新连接”
+    U->>P: 点击“重新连接”
+    P->>S: 仅显式重订阅，forceSnapshot + resetLifecycle
+    S-->>P: 新代首帧后重新判断权限
+  end
+```
+
+- `failed + ownerBusy` 是上一次接管的结果，不是永久的“任务仍在运行”事实；下一次 access 查询必须重新取证。`disconnected` 只说明当前消息可能不完整，不说明执行已停止。
+- 接管成功回执与新订阅之间保持只读；只有新 ACK、首帧和同代 owner 查询全部成立才解除编辑门禁。任何旧代回调不得改变新代 UI。
+
+#### C10 验收场景
+
+1. 当前窗口以本机只读 lease 打开会话时，用户能看到历史、实时输出和活动详情；只显示接管按钮，不显示输入、停止、取消后台工作、编辑或审批入口。
+2. 活跃 owner 或后台工作未结束时点击接管，收到明确忙拒绝；原只读订阅继续收帧，按钮可在重新查询后再次尝试，不能自动升权。
+3. detached owner 释放成功后，接管请求只变更写归属；当前窗口先强制快照重订阅，首帧和同代 owner 确认前保持只读，成功后才能发送新消息。
+4. owner 失联、接管回执丢失或新订阅失败时，保留最后一次真实投影并显示重新连接；不伪造停止、不重放旧命令、不把旧 running 后台条目永久显示为运行中。
+5. 远程、手机、独立 Web、只读详情和父会话依附侧聊均没有接管按钮；同一会话的其他只读窗口在 owner 接管后收到不可用提示，显式重连后仍只能只读。
 

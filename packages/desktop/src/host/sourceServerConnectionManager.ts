@@ -21,6 +21,7 @@ import {
   SOURCE_SERVER_UPDATE_IN_PROGRESS_ERROR_CODE,
   REMOTE_RECOVERY_BUDGET_EXHAUSTED_ERROR_CODE,
   ZCODE_COMPATIBILITY_MANIFEST,
+  buildRemoteEnvironmentKey,
   compareCompatibilityVersions,
   evaluateSourceServerCompatibility,
   isPublicZCodeErrorCode,
@@ -233,6 +234,7 @@ export interface StartupReconnectResult {
 
 interface OnlineConnection extends ManagedSourceServerConnection {
   connection: ServerRemoteConnection;
+  readonly transfers: AbortController;
   profileIds: Set<string>;
   projectSubscription?: { dispose(): void };
 }
@@ -246,7 +248,28 @@ interface ReconnectInput {
 interface ConnectFlight {
   promise: Promise<ManagedSourceServerConnection>;
   sourceServerId?: string;
+  /** 未知 Source 的首连只记录本轮期间失效的 Source，握手后按真实 id 裁决。 */
+  invalidatedSources?: Set<string>;
+  target: RemoteTarget;
+  waiters: number;
+  usingTransport?: boolean;
+  signal: AbortSignal;
   controller: AbortController;
+}
+
+// 目录和成员端口未必支持取消。撤销只结算本次等待，迟到的结果仍由原 flight 校验并回收。
+async function waitForConnection<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  try {
+    return await Promise.race([cancelled, operation]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 /**
@@ -293,13 +316,6 @@ function expectedDisconnectProjection(
   kind: ExpectedDisconnectOperationKind,
 ): "updating" | "bootstrapping" {
   return kind === "restart" ? "bootstrapping" : "updating";
-}
-
-function readErrorRetryable(error: unknown): boolean | undefined {
-  if (!error || typeof error !== "object" || !("retryable" in error)) {
-    return undefined;
-  }
-  return typeof error.retryable === "boolean" ? error.retryable : undefined;
 }
 
 function isAutomaticRecoveryUserActionCode(code: unknown): boolean {
@@ -397,7 +413,10 @@ export class SourceServerConnectionManager {
     ReturnType<typeof preserveCompatibilityState>
   >();
   private readonly onlineBySourceServerId = new Map<string, OnlineConnection>();
+  private disposed = false;
   private readonly connectFlights = new Map<string, ConnectFlight>();
+  // 仅持有尚未进入 connect 的启动候选，取得并发槽后同步交给正常 flight；不作为重连队列重放。
+  private readonly queuedStartupProfiles = new Set<{ profile: ConnectionProfile }>();
   private readonly stateEmitter = new Emitter<SourceServerConnectionStateSnapshot>();
   private readonly reconnectEmitter = new Emitter<ManagedSourceServerConnection>();
   private readonly connectionInvalidatedEmitter =
@@ -444,9 +463,6 @@ export class SourceServerConnectionManager {
     // 进行，用户却只看到“必须升级”。更新的内部重连走 connectForSource，不经过这里；其他入口在
     // 写状态、写日志和建 transport 之前拒绝，原连接意图由发起更新的一方继续。
     const { profile } = options;
-    const hadOnlineSourceOwner = Boolean(
-      profile.sourceServerId && this.onlineBySourceServerId.has(profile.sourceServerId),
-    );
     for (const flight of this.lifecycleOperationFlights) {
       if (
         flight.kind === "update" &&
@@ -457,21 +473,10 @@ export class SourceServerConnectionManager {
         throw new SourceServerUpdateInProgressError(profile.profileId);
       }
     }
-    let connection: ManagedSourceServerConnection | undefined;
-    try {
-      connection = await this.connectForSource(
-        { ...options, membershipIntent: options.membershipIntent ?? "add" },
-        options.profile.sourceServerId,
-      );
-      return connection;
-    } finally {
-      // 复用现有 Source owner 时，调用方拿到的是别的 target 对应的共享 transport；即便
-      // target 是等价对象也不能在 finally 里按 key cancel 掉当前 owner。只有本次 flight
-      // 真正创建/尝试的线路才在这里释放，恢复意图仍由 reconnectInputs 持有。
-      if (!connection?.reusedConnectionTarget && !hadOnlineSourceOwner) {
-        this.releaseTargetTransport(options.target);
-      }
-    }
+    return this.connectForSource(
+      { ...options, membershipIntent: options.membershipIntent ?? "add" },
+      options.profile.sourceServerId,
+    );
   }
 
   private reusedConnection(
@@ -492,45 +497,71 @@ export class SourceServerConnectionManager {
     sourceServerId: string | undefined,
     recordOperation = true,
   ): Promise<ManagedSourceServerConnection> {
-    const existingFlight = this.connectFlights.get(options.profile.profileId);
-    if (existingFlight) return this.reusedConnection(await existingFlight.promise);
+    const { profile, target } = options;
+    if (this.disposed) throw new SourceServerExplicitDisconnectError(sourceServerId ?? profile.profileId);
+    const callerSignal = options.context?.signal;
+    callerSignal?.throwIfAborted();
+    const existing = this.connectFlights.get(profile.profileId);
+    if (existing && !existing.signal.aborted) {
+      if ((sourceServerId && existing.sourceServerId && existing.sourceServerId !== sourceServerId) ||
+          buildRemoteEnvironmentKey(existing.target) !== buildRemoteEnvironmentKey(target)) {
+        throw new Error("Source Server connection intent changed during admission");
+      }
+      const result = await this.joinConnectFlight(existing, callerSignal);
+      callerSignal?.throwIfAborted();
+      if ((sourceServerId && result.sourceServerId !== sourceServerId) ||
+          this.onlineBySourceServerId.get(result.sourceServerId)?.services !== result.services) {
+        throw new SourceServerHandshakeClosedError("connection superseded during join");
+      }
+      return this.reusedConnection(result);
+    }
     const controller = new AbortController();
-    const flightOptions = sourceServerId
-      ? {
-          ...options,
-          context: {
-            ...options.context,
-            signal: options.context?.signal
-              ? AbortSignal.any([options.context.signal, controller.signal])
-              : controller.signal,
-          },
-        }
-      : options;
-    let flight!: ConnectFlight;
-    const connect = (context: TransportContext) =>
-      this.connectOnce({ ...flightOptions, context }, controller.signal);
-    const promise = (
-      recordOperation
-        ? this.operationLogs.run(
-            "connect",
-            options.profile,
-            options.target,
-            flightOptions.context,
-            connect,
-          )
-        : connect(flightOptions.context ?? {})
-    ).finally(() => {
-      if (this.connectFlights.get(options.profile.profileId) === flight) {
-        this.connectFlights.delete(options.profile.profileId);
+    const { signal } = controller;
+    const context = { ...options.context, signal };
+    // 先登记再进入同步日志/状态回调；首次探测尚无 Source id，也必须接受 removeProfile/dispose。
+    const connect = (current: TransportContext) => this.connectOnce({ ...options, context: current }, flight);
+    const operation = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return recordOperation
+        ? this.operationLogs.run("connect", profile, target, context, connect)
+        : connect(context);
+    });
+    const promise = waitForConnection(operation, signal).finally(() => {
+      if (this.connectFlights.get(profile.profileId) !== flight) return;
+      this.connectFlights.delete(profile.profileId);
+      // 最后一人主动撤销时，迟到的 IO 不再写状态，也不能留下永久 bootstrapping。
+      if (signal.aborted && !this.disposed && this.states.get(profile.profileId)?.state === "bootstrapping" &&
+          (!sourceServerId || !this.reconnectInputs.has(sourceServerId))) {
+        this.setState(profile.profileId, { state: "offline", sourceServerId });
       }
     });
-    flight = {
-      promise,
-      ...(sourceServerId ? { sourceServerId } : {}),
-      controller,
+    const flight: ConnectFlight = { promise, sourceServerId, target, controller, signal, waiters: 0 };
+    this.connectFlights.set(profile.profileId, flight);
+    return this.joinConnectFlight(flight, callerSignal);
+  }
+
+  private async joinConnectFlight(flight: ConnectFlight, callerSignal?: AbortSignal) {
+    // 发起者也只是一个 waiter；启动恢复与手动连接交错时，首人取消不能拆掉后来者。
+    flight.waiters++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      if (--flight.waiters === 0 && callerSignal?.aborted) flight.controller.abort(callerSignal.reason);
     };
-    this.connectFlights.set(options.profile.profileId, flight);
-    return await promise;
+    callerSignal?.addEventListener("abort", release, { once: true });
+    try {
+      const result = callerSignal ? await waitForConnection(flight.promise, callerSignal) : await flight.promise;
+      callerSignal?.throwIfAborted();
+      flight.signal.throwIfAborted();
+      if (this.onlineBySourceServerId.get(result.sourceServerId)?.services !== result.services) {
+        throw new SourceServerHandshakeClosedError("connection superseded before delivery");
+      }
+      return result;
+    } finally {
+      callerSignal?.removeEventListener("abort", release);
+      release();
+    }
   }
 
   public getStateByProfile(profileId: string): SourceServerConnectionStateSnapshot {
@@ -572,6 +603,9 @@ export class SourceServerConnectionManager {
       let diagnosticPhase = "queued";
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        if (!this.queuedStartupProfiles.delete(candidate)) {
+          throw new SourceServerExplicitDisconnectError(candidate.profile.sourceServerId ?? candidate.profile.profileId);
+        }
         await Promise.race([
           this.connect({
             profile: candidate.profile,
@@ -613,7 +647,10 @@ export class SourceServerConnectionManager {
     // 最近在线的 Source 对应用户最可能仍在使用的 workspace。首个候选独占启动窗口，
     // 避免和其余 Source 同时 probe/握手而在应用冷启动峰值中耗尽 10 秒预算；完成后其余
     // Source 再按全局 3 并发继续，不改变单 Source 超时和只尝试一次的合同。
-    const [firstCandidate, ...remainingCandidates] = candidates;
+    // 等待首项、Docker 或全局并发槽时还没有 connectFlight，显式撤销同样需要命中这次准入。
+    const queued = candidates.map((candidate) => ({ ...candidate }));
+    for (const candidate of queued) this.queuedStartupProfiles.add(candidate);
+    const [firstCandidate, ...remainingCandidates] = queued;
     const firstResult = await reconnectCandidate(firstCandidate!);
     return [firstResult, ...(await Promise.all(remainingCandidates.map(reconnectCandidate)))];
   }
@@ -626,7 +663,7 @@ export class SourceServerConnectionManager {
     const online = this.onlineBySourceServerId.get(sourceServerId);
     const input = this.reconnectInputs.get(sourceServerId);
     if (!online || !input) throw new Error("Source Server file transfer is unavailable");
-    const backend = this.getAdapter(input.profile.transport).createFileTransfer(input.target);
+    const backend = this.getAdapter(input.profile.transport).createFileTransfer(input.target, online.transfers.signal);
     const assertCurrent = () => {
       // 暂存属于当前 attachment generation；旧能力不能在重连后悄悄使用新线路或重建连接。
       if (this.onlineBySourceServerId.get(sourceServerId) !== online) {
@@ -636,7 +673,10 @@ export class SourceServerConnectionManager {
     return {
       exec: async (command) => {
         assertCurrent();
-        return backend.exec(command);
+        const stream = await backend.exec(command);
+        // 修复原因（2026-12-27）：由 Adapter 统一销毁在途和已移交的旧流，这里只复核交付资格。
+        assertCurrent();
+        return stream;
       },
       upload: async (localPath, remotePath, options) => {
         assertCurrent();
@@ -1072,6 +1112,9 @@ export class SourceServerConnectionManager {
 
   public removeProfile(profileId: string): void {
     this.operationLogs.removeProfile(profileId);
+    for (const queued of this.queuedStartupProfiles) {
+      if (queued.profile.profileId === profileId) this.queuedStartupProfiles.delete(queued);
+    }
     // 记下被取消的预期断线操作及其类型，收尾时直接按类型判断它留在恢复 owner 上的投影。
     const canceledExpectedDisconnects = new Map<string, ExpectedDisconnectOperationKind>();
     for (const flight of this.lifecycleOperationFlights) {
@@ -1082,17 +1125,10 @@ export class SourceServerConnectionManager {
       this.lifecycleOperationFlights.delete(flight);
       flight.controller.abort(new SourceServerProfileRemovedError(profileId));
     }
-    const connectingSourceServerId = this.connectFlights.get(profileId)?.sourceServerId;
-    const sourceOwnedOnlyByConnectingProfile =
-      connectingSourceServerId &&
-      !this.reconnectInputs.has(connectingSourceServerId) &&
-      !this.onlineBySourceServerId.has(connectingSourceServerId)
-        ? connectingSourceServerId
-        : undefined;
+    // 未发布的 Profile 不拥有整个 Source；移除它不能连带取消其它 Profile 的首连。
     const currentSourceServerId =
       [...this.reconnectInputs].find(([, input]) => input.profile.profileId === profileId)?.[0] ??
-      [...this.onlineBySourceServerId].find(([, online]) => online.profileId === profileId)?.[0] ??
-      sourceOwnedOnlyByConnectingProfile;
+      [...this.onlineBySourceServerId].find(([, online]) => online.profileId === profileId)?.[0];
     if (currentSourceServerId) {
       // Bug 原因：Directory 删除当前线路后，旧实现只删展示状态，恢复 owner、timer 和
       // 已解析的 secret 仍存活，断线后会继续使用已删除线路。删除当前线路等价于显式
@@ -1134,6 +1170,28 @@ export class SourceServerConnectionManager {
     }
   }
 
+  private invalidateSourceFlights(
+    sourceServerId: string,
+    reason: Error,
+    profileIds?: Set<string>,
+    removedProfileId?: string,
+  ): void {
+    for (const queued of this.queuedStartupProfiles) {
+      if (queued.profile.sourceServerId === sourceServerId) this.queuedStartupProfiles.delete(queued);
+    }
+    // 其它线路可能还没拿到 serverId。不能猜它属于谁，也不能让迟到的握手复活已撤销的 Source。
+    for (const [profileId, flight] of [...this.connectFlights]) {
+      if (flight.sourceServerId !== sourceServerId && profileId !== removedProfileId) {
+        (flight.invalidatedSources ??= new Set()).add(sourceServerId);
+        continue;
+      }
+      if (this.connectFlights.get(profileId) !== flight) continue;
+      this.connectFlights.delete(profileId);
+      profileIds?.add(profileId);
+      flight.controller.abort(profileId === removedProfileId ? new SourceServerProfileRemovedError(profileId) : reason);
+    }
+  }
+
   /**
    * 显式断开收口。返回被删除的恢复意图 target：它的 transport 会话由调用方释放（停止要先用它执行远端命令）。
    */
@@ -1158,22 +1216,16 @@ export class SourceServerConnectionManager {
     // 中止仍在执行的 Source flight，并且无论当前是否还有物理连接都发布 offline 终态；否则
     // 已进入 bootstrapping 的迟到成功还会覆盖用户刚刚提交的 offline 意图。
     this.clearRecoveryTimers(sourceServerId);
-    for (const [profileId, flight] of this.connectFlights) {
-      if (flight.sourceServerId !== sourceServerId) continue;
-      if (this.connectFlights.get(profileId) === flight) {
-        this.connectFlights.delete(profileId);
-      }
-      flight.controller.abort(
-        profileId === removedProfileId
-          ? new SourceServerProfileRemovedError(profileId)
-          : new SourceServerExplicitDisconnectError(sourceServerId),
-      );
-      profileIds.add(profileId);
-    }
+    this.invalidateSourceFlights(
+      sourceServerId, new SourceServerExplicitDisconnectError(sourceServerId), profileIds, removedProfileId,
+    );
     if (removedProfileId) profileIds.delete(removedProfileId);
     this.reconnectInputs.delete(sourceServerId);
     this.profileIdsBySourceServerId.delete(sourceServerId);
-    if (online) this.onlineBySourceServerId.delete(sourceServerId);
+    if (online) {
+      this.onlineBySourceServerId.delete(sourceServerId);
+      online.transfers.abort();
+    }
     if (removedProfileId) {
       this.connectionInvalidatedEmitter.fire({
         sourceServerId,
@@ -1194,6 +1246,9 @@ export class SourceServerConnectionManager {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.queuedStartupProfiles.clear();
     const reason = Object.assign(new Error("Source Server manager disposed"), {
       code: "remote-connection-canceled",
     });
@@ -1222,7 +1277,7 @@ export class SourceServerConnectionManager {
 
   private async connectOnce(
     options: ConnectSourceServerOptions,
-    explicitDisconnectSignal?: AbortSignal,
+    flight: ConnectFlight,
   ): Promise<ManagedSourceServerConnection> {
     const { profile, target } = options;
     if (target.kind === "server" || profile.transport !== target.kind) {
@@ -1230,11 +1285,17 @@ export class SourceServerConnectionManager {
         `Connection Profile ${profile.profileId} transport does not match target ${target.kind}`,
       );
     }
-    const signal = options.context?.signal;
+    const { signal } = flight;
     let unpublishedConnection: ServerRemoteConnection | undefined;
+    let published: { sourceServerId: string; connection: ServerRemoteConnection } | undefined;
+    const initialRecovery = profile.sourceServerId && this.reconnectInputs.get(profile.sourceServerId);
     const throwIfAborted = () => {
-      explicitDisconnectSignal?.throwIfAborted();
-      signal?.throwIfAborted();
+      signal.throwIfAborted();
+      if (!published && initialRecovery && profile.sourceServerId &&
+          this.reconnectInputs.get(profile.sourceServerId) !== initialRecovery &&
+          (initialRecovery.profile.profileId === profile.profileId || !this.onlineBySourceServerId.has(profile.sourceServerId))) {
+        throw new SourceServerHandshakeClosedError("recovery superseded");
+      }
     };
     throwIfAborted();
     let commitMembership: ((sourceServerId: string) => Promise<void>) | undefined;
@@ -1275,20 +1336,27 @@ export class SourceServerConnectionManager {
       }
     }
     this.setState(profile.profileId, { state: "bootstrapping" });
+    throwIfAborted();
     const adapter = this.getAdapter(profile.transport);
-    let targetTransportCancelled = false;
-    const cancelTargetTransport = () => {
-      if (targetTransportCancelled) return;
-      targetTransportCancelled = true;
-      adapter.cancel?.(target);
-    };
-    if (signal?.aborted || explicitDisconnectSignal?.aborted) {
-      cancelTargetTransport();
-      throwIfAborted();
-    }
-    signal?.addEventListener("abort", cancelTargetTransport, { once: true });
-    explicitDisconnectSignal?.addEventListener("abort", cancelTargetTransport, { once: true });
+    flight.usingTransport = true;
+    let closePendingChannel: (() => void) | undefined;
     let ignoreConnectionClose = false;
+    const cancelTargetTransport = () => {
+      if (!flight.usingTransport || published) return;
+      flight.usingTransport = false;
+      ignoreConnectionClose = true;
+      // 目录/成员提交可能不响应取消。即使恢复意图保留 backend，也要立即释放本次独占的 socket。
+      const connection = unpublishedConnection;
+      unpublishedConnection = undefined;
+      try {
+        if (connection) connection.dispose();
+        else closePendingChannel?.();
+      } catch (error) {
+        this.options.logWarn?.("Failed to close unpublished Source connection", error instanceof Error ? error : new Error(String(error)));
+      }
+      this.releaseTargetTransport(target, flight);
+    };
+    signal.addEventListener("abort", cancelTargetTransport, { once: true });
     try {
       options.onDiagnosticPhase?.("probe");
       const shouldRefreshDevelopmentArtifact =
@@ -1380,14 +1448,11 @@ export class SourceServerConnectionManager {
         }
         const releaseResolver = options.resolveRelease ?? this.options.resolveRelease;
         // 首次安装同样在本机下载 archive：「取消连接」与显式断开要立即中止下载，并写下载进度（R3 §6.3）。
-        const releaseSignals = [signal, explicitDisconnectSignal].filter(
-          (item): item is AbortSignal => item !== undefined,
-        );
         const release =
           options.release ??
           (options.allowInstall && releaseResolver
             ? await releaseResolver(probe, target, {
-                signal: AbortSignal.any(releaseSignals),
+                signal,
                 onLog: options.context?.onLog,
               })
             : undefined);
@@ -1423,7 +1488,6 @@ export class SourceServerConnectionManager {
         observedStatus: probe.daemonStatus,
       });
       throwIfAborted();
-      let published: { sourceServerId: string; connection: ServerRemoteConnection } | undefined;
       let closedBeforePublish: string | undefined;
       // 只认当前这次握手的关闭事件：失败握手的连接迟到关闭，不能计入回退后的握手。
       let liveHandshake: object | undefined;
@@ -1450,12 +1514,23 @@ export class SourceServerConnectionManager {
         try {
           return await this.connectServer({
             ingressToken: daemon.ingressToken,
-            createConnection: async () =>
-              await adapter.openChannel(target, daemon, options.context ?? {}),
+            createConnection: async () => {
+              throwIfAborted();
+              const channel = await adapter.openChannel(target, daemon, options.context ?? {});
+              if (signal.aborted || liveHandshake !== attempt) {
+                channel.destroy();
+                signal.throwIfAborted();
+                throw new SourceServerHandshakeClosedError("channel superseded");
+              }
+              closePendingChannel = () => { channel.destroy(); };
+              return channel;
+            },
             onClose: ({ reason }) => onHandshakeClose(attempt, reason),
           });
         } catch (error) {
           liveHandshake = undefined;
+          closePendingChannel?.();
+          closePendingChannel = undefined;
           throw error;
         }
       };
@@ -1484,8 +1559,23 @@ export class SourceServerConnectionManager {
         options.onDiagnosticPhase?.("protocol-handshake");
         connection = await handshake(restarted);
       }
+      // 不可取消的 connector 可能在 abort listener 已执行后才交回连接，单独回收迟到结果。
+      if (signal.aborted) {
+        connection.dispose();
+        signal.throwIfAborted();
+      }
       unpublishedConnection = connection;
       throwIfAborted();
+      const sourceServerId = connection.serverInfo.serverId;
+      if (flight.invalidatedSources?.has(sourceServerId)) {
+        // 首连尚无目录绑定，撤销时不能提前猜测归属；现在只结束本 Profile，不触碰新 owner。
+        if (this.connectFlights.get(profile.profileId) === flight &&
+            this.states.get(profile.profileId)?.state === "bootstrapping") {
+          this.setState(profile.profileId, { state: "offline", sourceServerId: profile.sourceServerId });
+        }
+        throw new SourceServerExplicitDisconnectError(sourceServerId);
+      }
+      flight.sourceServerId = sourceServerId;
       const compatibility = connection.serverInfo.compatibility;
       if (!compatibility) {
         this.setState(profile.profileId, {
@@ -1524,9 +1614,12 @@ export class SourceServerConnectionManager {
           compatibilityResult.requiredMinimumVersion,
         );
       }
-      const sourceServerId = connection.serverInfo.serverId;
+      if (closedBeforePublish !== undefined && !this.onlineBySourceServerId.has(sourceServerId)) {
+        throw new SourceServerHandshakeClosedError(closedBeforePublish);
+      }
       const connectedAt = this.now();
       options.onDiagnosticPhase?.("directory-record");
+      throwIfAborted();
       const handshakeResult = await this.options.directory.recordHandshake(
         profile.profileId,
         {
@@ -1541,7 +1634,8 @@ export class SourceServerConnectionManager {
         ...(options.confirmIdentityChange ? [{ confirmIdentityChange: true }] : []),
       );
       throwIfAborted();
-      if (handshakeResult.identityChanged && options.confirmIdentityChange !== true) {
+      if ((handshakeResult.identityChanged || (profile.sourceServerId && profile.sourceServerId !== sourceServerId)) &&
+          options.confirmIdentityChange !== true) {
         this.setState(profile.profileId, {
           state: "identity-change-pending",
           sourceServerId: profile.sourceServerId,
@@ -1552,6 +1646,9 @@ export class SourceServerConnectionManager {
         throw new SourceServerIdentityChangePendingError(profile.profileId, sourceServerId);
       }
       const effectiveProfile = handshakeResult.effectiveProfile ?? profile;
+      if (effectiveProfile.sourceServerId && effectiveProfile.sourceServerId !== sourceServerId) {
+        throw new SourceServerIdentityChangePendingError(profile.profileId, sourceServerId);
+      }
       // 关闭发生于目录落盘时不能再提交成员；健康 sibling owner 可继续承接本次 admission。
       if (closedBeforePublish !== undefined && !this.onlineBySourceServerId.has(sourceServerId))
         throw new SourceServerHandshakeClosedError(closedBeforePublish);
@@ -1565,6 +1662,7 @@ export class SourceServerConnectionManager {
         });
       }
 
+      throwIfAborted();
       const existing = this.onlineBySourceServerId.get(sourceServerId);
       if (existing) {
         existing.profileIds.add(effectiveProfile.profileId);
@@ -1582,6 +1680,7 @@ export class SourceServerConnectionManager {
         throw new SourceServerHandshakeClosedError(closedBeforePublish);
       }
       const managed: OnlineConnection = {
+        transfers: new AbortController(),
         sourceServerId,
         profileId: effectiveProfile.profileId,
         serverInfo: connection.serverInfo,
@@ -1611,15 +1710,22 @@ export class SourceServerConnectionManager {
       // reconnect 时换 services，Registry entry 的 recoveryReady 因此无人 resolve，同 route 新
       // connect 永久等待。reconnectInputs 只在首次发布时写入、显式断开时删除，「再次发布同一
       // Source」就是唯一的重连事实源：无论谁触发的连接，非在线 -> 在线都在这里统一 fire。
+      // 订阅注册也可同步触发撤销，发布前最后一次核对这次握手。
+      if (signal.aborted || closedBeforePublish !== undefined) {
+        managed.projectSubscription?.dispose();
+        signal.throwIfAborted();
+        throw new SourceServerHandshakeClosedError(closedBeforePublish ?? "connection closed");
+      }
       const isRepublish = this.reconnectInputs.has(sourceServerId);
       const replacedTarget = this.reconnectInputs.get(sourceServerId)?.target;
       this.onlineBySourceServerId.set(sourceServerId, managed);
+      flight.usingTransport = false;
       published = { sourceServerId, connection };
       unpublishedConnection = undefined;
       this.rememberSourceProfiles(sourceServerId, managed.profileIds);
       this.clearRecoveryTimers(sourceServerId);
       this.reconnectInputs.set(sourceServerId, {
-        profile: effectiveProfile,
+        profile: { ...effectiveProfile, sourceServerId },
         target,
         // 操作级 onLog 捕获本次日志及凭据；恢复不得持有旧闭包，下一次操作会重新建日志上下文。
         context: {},
@@ -1627,25 +1733,33 @@ export class SourceServerConnectionManager {
       // Bug 原因：更新、身份确认等用新 target 重新发布时，旧 target 的会话不再有 owner，过去一直留到
       // Host 退出，每次更新都多留一条到设备的空闲 SSH 连接。恢复意图换 target 时释放旧会话。
       if (replacedTarget) this.releaseTargetTransport(replacedTarget);
+      // 同步状态订阅者可立刻 disconnect 或关闭 socket。每次对外发布前都复核 owner，不能重写终态。
+      const requirePublished = () => {
+        throwIfAborted();
+        if (this.onlineBySourceServerId.get(sourceServerId) !== managed) {
+          throw new SourceServerHandshakeClosedError("connection closed during publication");
+        }
+      };
       for (const profileId of managed.profileIds) {
+        requirePublished();
         this.setState(profileId, {
           state: "online",
           sourceServerId,
           ...compatibilityState,
         });
       }
+      requirePublished();
       if (isRepublish) this.reconnectEmitter.fire(managed);
       return managed;
     } catch (error) {
-      if (
-        error instanceof SourceServerUpgradeRequiredError &&
-        !signal?.aborted &&
-        !explicitDisconnectSignal?.aborted
-      ) {
+      if (error instanceof SourceServerUpgradeRequiredError && !signal.aborted) {
         await options.onAuthenticatedUpgradeRequired?.();
       }
-      if (explicitDisconnectSignal?.aborted) {
-        throw explicitDisconnectSignal.reason;
+      signal.throwIfAborted();
+      if (error instanceof SourceServerExplicitDisconnectError) throw error;
+      if (published || this.connectFlights.get(profile.profileId) !== flight ||
+          (initialRecovery && profile.sourceServerId && this.reconnectInputs.get(profile.sourceServerId) !== initialRecovery)) {
+        throw error;
       }
       if (
         error instanceof SourceServerInstallRequiredError ||
@@ -1655,10 +1769,7 @@ export class SourceServerConnectionManager {
         throw error;
       const normalized = normalizeRemoteConnectionError(error);
       const errorCode = isPublicZCodeErrorCode(normalized.code) ? normalized.code : undefined;
-      const retryable =
-        error && typeof error === "object" && "retryable" in error
-          ? (error as { retryable?: unknown }).retryable
-          : undefined;
+      const { retryable } = normalized;
       this.setState(profile.profileId, {
         state: "failed",
         error: normalized.message,
@@ -1667,19 +1778,16 @@ export class SourceServerConnectionManager {
       });
       throw error;
     } finally {
-      signal?.removeEventListener("abort", cancelTargetTransport);
-      explicitDisconnectSignal?.removeEventListener("abort", cancelTargetTransport);
+      signal.removeEventListener("abort", cancelTargetTransport);
       // Bug 原因：分支内释放遗漏了握手落盘拒绝和兼容版本解析异常，恢复重试会累积连接。
       // 握手、目录写入、身份确认、成员提交共用这一个未发布资源出口；在线表接管前始终由本次
       // 尝试持有连接，统一释放并忽略其关闭事件，避免影响后继 owner。
-      if (unpublishedConnection) {
-        ignoreConnectionClose = true;
-        unpublishedConnection.dispose();
-      }
+      cancelTargetTransport();
     }
   }
 
   private getAdapter(kind: "ssh" | "wsl" | "docker"): SourceServerTransportAdapter {
+    if (this.disposed) throw new Error("Source Server manager disposed");
     let adapter = this.adapters.get(kind);
     if (!adapter) {
       adapter = this.createAdapter(kind);
@@ -1692,14 +1800,20 @@ export class SourceServerConnectionManager {
    * 释放 target 的 transport 会话（SSH 连接、WSL 子进程等，含其中的凭据）。恢复意图仍持有同一 target 时保留，
    * 供重试、离线探测和设备操作复用。
    *
-   * Bug 原因：Adapter 按 target 对象缓存会话，只在连接中止或 Host 释放时关闭；显式断开、停止、恢复意图换 target
-   * 以及一次性操作结束后都没有释放，停止远端服务后本机仍连着设备。target 的持有者结束时统一经这里释放。
+   * Adapter 以 target 对象而非环境键持有 lease。同环境另一条失败线路也有自己的 backend，必须释放。
    */
-  private releaseTargetTransport(target: RemoteTarget): void {
+  private releaseTargetTransport(target: RemoteTarget, releasing?: ConnectFlight): void {
     for (const input of this.reconnectInputs.values()) {
       if (input.target === target) return;
     }
-    this.adapters.get(target.kind)?.cancel?.(target);
+    for (const other of this.connectFlights.values()) {
+      if (other !== releasing && other.usingTransport && !other.signal.aborted && other.target === target) return;
+    }
+    try {
+      this.adapters.get(target.kind)?.cancel?.(target);
+    } catch (error) {
+      this.options.logWarn?.("Failed to release Source transport", error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   private handleUnexpectedClose(
@@ -1721,21 +1835,14 @@ export class SourceServerConnectionManager {
       return;
     }
     this.onlineBySourceServerId.delete(sourceServerId);
+    online.transfers.abort();
+    this.invalidateSourceFlights(sourceServerId, new SourceServerHandshakeClosedError(reason));
     // Bug 原因：意外断线后旧 RPC generation 只从在线表移除，却没有显式释放 protocol/socket；
     // 多次重连会让旧 generation 的 pending 状态依赖 GC。先摘 owner 再 dispose，重复 close 回调会
     // 因 online 表已无该 Source 而幂等返回。
     online.projectSubscription?.dispose();
     online.connection.dispose();
-    for (const profileId of online.profileIds) {
-      this.setState(profileId, {
-        state: "retrying",
-        sourceServerId,
-        ...(reason ? { error: reason } : {}),
-        recoveryAttempt: 1,
-        recoveryLimit: ONLINE_RETRY_DELAYS_MS.length,
-      });
-    }
-    this.scheduleOnlineRetry(sourceServerId, 0);
+    this.scheduleOnlineRetry(sourceServerId, 0, reason || undefined);
   }
 
   /**
@@ -1797,6 +1904,8 @@ export class SourceServerConnectionManager {
     // logical workspace；更新成功后 UI 会看到 online，但 scoped RPC 仍命中已关闭 generation。
     // 先摘物理 owner 并发布一次 Source 级失效，再释放连接，Registry 才能 fail-closed 后换代。
     this.onlineBySourceServerId.delete(sourceServerId);
+    online.transfers.abort();
+    this.invalidateSourceFlights(sourceServerId, new SourceServerHandshakeClosedError(operation));
     for (const profileId of online.profileIds) {
       this.setState(profileId, { state: expectedDisconnectProjection(operation), sourceServerId });
     }
@@ -1805,24 +1914,34 @@ export class SourceServerConnectionManager {
     online.connection.dispose();
   }
 
-  private scheduleOnlineRetry(sourceServerId: string, attempt: number): void {
+  private ownsRecovery(sourceServerId: string, input: ReconnectInput): boolean {
+    return !this.disposed && this.reconnectInputs.get(sourceServerId) === input &&
+      !this.onlineBySourceServerId.has(sourceServerId);
+  }
+
+  private scheduleOnlineRetry(sourceServerId: string, attempt: number, error?: unknown): void {
     const input = this.reconnectInputs.get(sourceServerId);
+    if (!input || !this.ownsRecovery(sourceServerId, input)) return;
     const delay = ONLINE_RETRY_DELAYS_MS[attempt];
-    if (!input || delay === undefined) {
-      this.enterOfflineProbe(sourceServerId);
+    if (delay === undefined) {
+      this.enterOfflineProbe(sourceServerId, error);
       return;
     }
-    const existing = this.retryTimers.get(sourceServerId);
-    if (existing) clearTimeout(existing);
+    this.clearRecoveryTimers(sourceServerId);
+    const failure = error === undefined ? undefined : normalizeRemoteConnectionError(error);
     for (const profileId of this.profileIdsForSource(sourceServerId, input.profile.profileId)) {
+      if (!this.ownsRecovery(sourceServerId, input)) return;
       this.setState(profileId, {
         state: "retrying",
         sourceServerId,
+        ...(failure ? { error: failure.message, errorCode: failure.code, retryable: failure.retryable } : {}),
         recoveryAttempt: attempt + 1,
         recoveryLimit: ONLINE_RETRY_DELAYS_MS.length,
       });
     }
+    if (!this.ownsRecovery(sourceServerId, input)) return;
     const timer = setTimeout(() => {
+      if (this.retryTimers.get(sourceServerId) !== timer || !this.ownsRecovery(sourceServerId, input)) return;
       this.retryTimers.delete(sourceServerId);
       void this.connectForSource(
         {
@@ -1833,17 +1952,15 @@ export class SourceServerConnectionManager {
         sourceServerId,
       ).catch((error) => {
         if (
+          !this.ownsRecovery(sourceServerId, input) ||
+          this.expectedDisconnectOperation(sourceServerId) ||
           error instanceof SourceServerExplicitDisconnectError ||
           error instanceof SourceServerProfileRemovedError ||
           this.stopAutomaticRecoveryForTerminalFailure(sourceServerId, error)
         ) {
           return;
         }
-        if (attempt + 1 < ONLINE_RETRY_DELAYS_MS.length) {
-          this.scheduleOnlineRetry(sourceServerId, attempt + 1);
-        } else {
-          this.enterOfflineProbe(sourceServerId, error);
-        }
+        this.scheduleOnlineRetry(sourceServerId, attempt + 1, error);
       });
     }, delay);
     this.retryTimers.set(sourceServerId, timer);
@@ -1851,7 +1968,8 @@ export class SourceServerConnectionManager {
 
   private enterOfflineProbe(sourceServerId: string, error?: unknown): void {
     const input = this.reconnectInputs.get(sourceServerId);
-    if (!input) return;
+    if (!input || !this.ownsRecovery(sourceServerId, input)) return;
+    this.clearRecoveryTimers(sourceServerId);
     const normalized = error === undefined ? undefined : normalizeRemoteConnectionError(error);
     if (normalized) {
       // Bug 原因：预算耗尽后的最终 cause 只留在 state.error，而 UI 按合同不展示裸 Host
@@ -1879,9 +1997,9 @@ export class SourceServerConnectionManager {
         ...(errorCode ? { errorCode } : {}),
       });
     }
-    const existing = this.offlineProbeTimers.get(sourceServerId);
-    if (existing) clearTimeout(existing);
+    if (!this.ownsRecovery(sourceServerId, input)) return;
     const timer = setTimeout(() => {
+      if (this.offlineProbeTimers.get(sourceServerId) !== timer || !this.ownsRecovery(sourceServerId, input)) return;
       this.offlineProbeTimers.delete(sourceServerId);
       void this.connectForSource(
         {
@@ -1892,6 +2010,8 @@ export class SourceServerConnectionManager {
         sourceServerId,
       ).catch((error) => {
         if (
+          !this.ownsRecovery(sourceServerId, input) ||
+          this.expectedDisconnectOperation(sourceServerId) ||
           error instanceof SourceServerExplicitDisconnectError ||
           error instanceof SourceServerProfileRemovedError ||
           this.stopAutomaticRecoveryForTerminalFailure(sourceServerId, error)
@@ -1909,7 +2029,7 @@ export class SourceServerConnectionManager {
     const ownerState = input ? this.states.get(input.profile.profileId) : undefined;
     const normalized = normalizeRemoteConnectionError(error);
     if (
-      readErrorRetryable(error) !== false &&
+      normalized.retryable !== false &&
       !isAutomaticRecoveryUserActionCode(normalized.code) &&
       !isSourceServerAutomaticRecoveryTerminalState(ownerState)
     ) {

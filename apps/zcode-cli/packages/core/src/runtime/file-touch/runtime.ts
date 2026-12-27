@@ -1,13 +1,23 @@
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { isPathWithin } from "@zcode/shared/node";
 import { isRemoteWorkspaceIdentity } from "@zcode/shared";
-import type { DiffHunk, TurnId } from "@zcode/contracts";
 import type { ToolCall } from "../../agent/turn-state.js";
 import { createReadFileStatePathKey } from "../../tool/read-file-state.js";
 import type { ToolExecutionResult } from "../../tool/types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
-import { bindingKey, type FileTouchWorkspace } from "./exchange.js";
-import { FileTouchIndex, mergeRanges, type FileTouchLineRange, type FileTouchMutation, type FileTouchTarget } from "./index.js";
+import type {
+  FileTouchMutation,
+  FileTouchSettlementTurn as SettlementTurn,
+  FileTouchTarget,
+  FileTouchWorkspace,
+} from "./contract.js";
+import { FileTouchIndex } from "./index.js";
+import { lineRangesOf } from "./ranges.js";
+import { bindingKey } from "./workspace.js";
+
+export { FileTouchIndex };
+export { formatFileConflictNotice } from "./notice.js";
+export { intersectRanges } from "./ranges.js";
 
 const MAX_INTENT_CHARS = 200;
 const indexes = new Map<string, FileTouchIndex>();
@@ -38,9 +48,10 @@ export function existingFileTouchIndex(workspaceDirectory: string): FileTouchInd
   return indexes.get(resolve(workspaceDirectory));
 }
 
-interface SettlementTurn {
-  turnId: TurnId;
-  toolDisallowlist?: readonly string[];
+function embeddedIndex(runtime: Partial<AgentRuntimeInternal>): FileTouchIndex | undefined {
+  // beginShutdown 先注销；随后到达的结果绝不能因注册缺席，改按 cwd 和同名 session 借用本地入口。
+  if (runtime.config || runtime.executor || runtime.shutdownSignal || !runtime.workingDirectory) return;
+  return existingFileTouchIndex(runtime.workingDirectory);
 }
 
 // 只读轮仍有真实的 Read 快照需要失效，不能把禁止写入/提示当成禁止订阅读取证据。
@@ -184,7 +195,7 @@ export async function noteFileTouchConflicts(
 ): Promise<void> {
   try {
     const registration = registrations.get(runtime);
-    const local = registration ? undefined : existingFileTouchIndex(runtime.workingDirectory);
+    const local = registration ? undefined : embeddedIndex(runtime);
     if (!registration && !local) return;
     const mutations: FileTouchMutation[] = [];
     const readPaths = new Set<string>();
@@ -225,32 +236,4 @@ function readToolIntent(input: unknown): string | undefined {
   if (typeof intent !== "string") return;
   const trimmed = intent.trim();
   return trimmed.length <= MAX_INTENT_CHARS ? trimmed : `${trimmed.slice(0, MAX_INTENT_CHARS - 1)}…`;
-}
-
-function lineRangesOf(hunks: readonly DiffHunk[]): FileTouchLineRange[] {
-  const ranges: FileTouchLineRange[] = [];
-  for (const hunk of hunks) {
-    let cursor = Math.max(1, hunk.newStart);
-    if (!hunk.lines.length) {
-      ranges.push({ start: cursor, end: cursor + Math.max(1, hunk.newLines) - 1 });
-      continue;
-    }
-    // 工具生成的 hunk 含三行展示上下文。直接用 newLines 会把相邻但不相交的两次编辑判为冲突。
-    let start: number | undefined;
-    const finish = () => {
-      if (start !== undefined) ranges.push({ start, end: Math.max(start, cursor - 1) });
-      start = undefined;
-    };
-    for (const line of hunk.lines) {
-      if (line.startsWith(" ")) {
-        finish();
-        cursor++;
-      } else if (line.startsWith("+") || line.startsWith("-")) {
-        start ??= cursor;
-        if (line.startsWith("+")) cursor++;
-      }
-    }
-    finish();
-  }
-  return mergeRanges(ranges);
 }

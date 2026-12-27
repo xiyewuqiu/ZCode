@@ -37,6 +37,38 @@ test("preserves explicitly injected provider runtime paths", async () => {
   });
 });
 
+test("prepares provider runtime only for an executable plan run", async () => {
+  const providerPaths = {
+    [ZCODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV]: "/injected/zcode-builtin.json",
+    [ZCODE_PERSONAL_PROVIDER_CONFIG_FILE_ENV]: "/injected/personal.json",
+  };
+
+  for (const argv of [
+    ["plan", "run", "release", "--workflow-mode", "onDemand"],
+    ["--workflow-mode", "onDemand", "plan", "run", "release"],
+  ]) {
+    assert.deepEqual(
+      await prepareCliProviderRuntimeEnv({ argv, env: providerPaths }),
+      providerPaths,
+    );
+  }
+
+  for (const argv of [
+    ["plan", "show", "release"],
+    ["plan", "validate", "release"],
+    ["plan", "run", "release", "--help"],
+    ["--locale", "zh-CN", "help"],
+    ["--cwd", "ZCODE_MISSING_HELP_CWD", "help"],
+    ["help", "--workflow-mode", "onDemand"],
+  ]) {
+    assert.deepEqual(
+      await prepareCliProviderRuntimeEnv({ argv, env: providerPaths }),
+      {},
+      JSON.stringify(argv),
+    );
+  }
+});
+
 test("resolves the development ZCode Built-in Config and shared Personal Config", async () => {
   const root = await temporaryDirectory();
   const entrypoint = join(root, "apps/zcode-cli/packages/cli/src/main.ts");

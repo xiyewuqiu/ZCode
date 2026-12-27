@@ -10,6 +10,12 @@ import { join } from "node:path";
  * Main 仅初始化一次；首个窗口、重挂窗口和手机都是可独立丢弃的 MessagePort。
  * 端口消失只撤销该连接，不能代替 Host 空闲确认或显式退出。
  */
+import { executionBackgroundRoute, executionRootArg, executionSurfaceArg, localExecutionInit, type LocalExecutionInit } from "#src/local-execution/contract.js";
+import {
+  createExecutionNativeBridge, createExecutionWindowChannel, createLocalExecutionSurface,
+  createExecutionResourceChannel, createWindowExecutionResources, createExecutionBotRuntime, executionBotChannel,
+  executionNativeChannel, type ExecutionPage,
+} from "./localExecutionSurface.js";
 import { createHostDatabaseStartup } from "./database-startup/hostDatabaseStartup.js";
 import { createHostNetworkCapture } from "./hostNetworkCapture.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -18,7 +24,9 @@ import { createPluginSandboxRegistrationBridge } from "./pluginSandbox/index.js"
 import { createWindowTopicResourceRelay } from "./windowTopicResourceRelay.js";
 import {
   MessagePortProtocol,
+  ChannelClient,
   ChannelServer,
+  Emitter,
   type IDisposable,
   LoggingChannelServer,
 } from "@zcode/rpc";
@@ -37,6 +45,7 @@ import {
   IFileService,
   IMediaPreviewService,
   IRemoteProjectService,
+  type ProjectTaskRef,
   type RemoteProjectHost,
   IProjectService,
   ITaskGroupService,
@@ -67,6 +76,7 @@ import {
   createWebRemoteProjectTreeActivityBridge,
   createLocalServices,
   createLocalRuntimeComposition,
+  initializeApplicationStorage,
   type LocalRuntimeComposition,
   probeAgentHostIdle,
   createProjectWorkspaceNavigation,
@@ -146,8 +156,11 @@ import type { IRemoteBackend } from "@zcode/server/remote";
 import type { BrowserBackendDescriptor, Locale, RemoteTarget } from "@zcode/shared";
 import { wrapElectronPort } from "./electronPort.js";
 import { createTaskRealtimeBridgeForHostInit } from "./taskRealtimeBridge.js";
+import { residentExecutionControlSchema, type ResidentExecutionControl } from "@zcode/shared/session-resident";
 import { createSessionResidentBridge } from "./sessionResidentBridge.js";
 import {
+  createResidentExecutionClient,
+  createResidentExecutionServer,
   createSessionResidentAgentService,
   detachSessionResidentAgentService,
 } from "./sessionResidentAgentService.js";
@@ -267,6 +280,15 @@ const remoteMediaRangePreviewEnabled =
 type RemoteAssetDirs = import("./windowRemoteConnectionRegistry.js").WindowRemoteAssetDirs;
 
 const { parentPort } = process;
+// fork 角色由 Main 确定，不能从用户环境或窗口发来的消息推断。
+const executionRoot = process.argv.includes(executionRootArg);
+const executionSurface = process.argv.includes(executionSurfaceArg);
+if (executionRoot && executionSurface) throw new Error("Invalid local execution role");
+const rootMessages = new Set<string>([
+  HostMessageTypes.InitLocal, HostMessageTypes.Dispose, HostMessageTypes.ApplicationLocaleChanged,
+  HostMessageTypes.ReplyLanguageChanged, HostMessageTypes.ResourceUsageSnapshotRequest,
+  HostMessageTypes.ResourceUsageSnapshotCancel, HostMessageTypes.NetworkCapture,
+]);
 const credentialCipherBridge = createCredentialCipherBridge((request) => {
   if (!parentPort) throw new Error("parentPort unavailable");
   parentPort.postMessage({ type: HostResponseTypes.CredentialCipherRequest, ...request });
@@ -280,6 +302,7 @@ process.title = formatZCodeHostProcessName(process.env["ZCODE_PROCESS_LABEL"]);
 type HostLogLevel = "info" | "warn" | "error";
 
 interface PendingLocalMediaPreviewPathAuthorization {
+  renderer: () => boolean;
   resolve: (path: string) => void;
   reject: (error: Error) => void;
 }
@@ -293,9 +316,11 @@ function authorizeLocalMediaPreviewPath(path: string): Promise<string> {
   if (!parentPort) {
     return Promise.reject(new Error("parentPort unavailable"));
   }
+  const renderer = currentNativeRenderer();
+  if (!renderer) return Promise.reject(new Error("Local media renderer is unavailable"));
   const requestId = randomUUID();
   return new Promise<string>((resolve, reject) => {
-    pendingLocalMediaPreviewPathAuthorizations.set(requestId, { resolve, reject });
+    pendingLocalMediaPreviewPathAuthorizations.set(requestId, { renderer, resolve, reject });
     try {
       parentPort.postMessage({
         type: HostResponseTypes.LocalMediaPreviewPathAuthorizeRequest,
@@ -346,36 +371,29 @@ const hostProviderProvisioningStatus = createHostProviderProvisioningStatus((mes
   parentPort.postMessage(message);
 });
 
-const pluginSandboxRegistrationBridge = createPluginSandboxRegistrationBridge({
-  send: (message) => {
-    if (!parentPort) throw new Error("parentPort unavailable");
-    parentPort.postMessage(message);
-  },
-});
+// Main 的原生请求没有 attachment 路由字段。只认唯一已发布的桌面 base；异步转调
+// 有端口身份时必须还是同一物理端口，不能在旧页关闭后改借后继窗口。
+function currentNativeRenderer(): (() => boolean) | undefined {
+  if (hasDisposedHostResources || hostIdleProbe) return;
+  const renderer = windowHostAttachmentRegistry.currentRenderer();
+  const caller = attachmentContext.getStore();
+  if (caller && (!caller.localDesktop || caller.isCurrent !== renderer)) return;
+  return renderer?.() ? renderer : undefined;
+}
 
-// browser-use host↔main 桥：把 agent 的 browser 命令经 parentPort 转给 main（WebContentsView+CDP）。
-// parentPort 为空（不应发生于 host 进程）时 postToMain 抛错，bridge 自身返回 backend_unavailable。
-const appControlNavigation = createAppControlNavigationBridge({
-  post: (message) => {
-    if (!parentPort) throw new Error("parentPort unavailable");
-    parentPort.postMessage(message);
-  },
-});
 let browserBackendIdentity: { id: string; generation: number } | undefined;
-// Chrome 扩展 backend 的最新快照；Main 是唯一事实源，这里只缓存 init 与变更消息带来的值。
 let browserExtensionBackends: BrowserBackendDescriptor[] = [];
-const browserControlMainBridge = createBrowserControlMainBridge({
+const createRendererBrowser = (renderer: () => boolean) => createBrowserControlMainBridge({
   getBackendIdentity: () => browserBackendIdentity,
   getExtensionBackends: () => browserExtensionBackends,
   getDefaultBrowser: async () =>
     (await activeServices?.get(ISettingService).get())?.browserUseDefaultBrowser,
   postToMain: (message) => {
-    if (!parentPort) {
-      throw new Error("parentPort unavailable");
-    }
+    if (!parentPort || currentNativeRenderer() !== renderer) throw new Error("Browser renderer unavailable");
     parentPort.postMessage(message);
   },
   materializeRecording: (input) => {
+    if (currentNativeRenderer() !== renderer) throw new Error("Browser renderer changed");
     let remoteBackend: Pick<IRemoteBackend, "upload"> | undefined;
     if (input.remoteSessionId) {
       const workspaceIdentity = input.workspaceIdentity;
@@ -402,6 +420,127 @@ const browserControlMainBridge = createBrowserControlMainBridge({
     });
   },
 });
+
+function createRendererBindings(renderer: () => boolean, agent: IZCodeAgentService, executionId?: number) {
+  const prefix = `${randomUUID()}:`;
+  const browser = createRendererBrowser(renderer);
+  const sandbox = createPluginSandboxRegistrationBridge({
+    send: (message) => parentPort.postMessage(message),
+  });
+  const navigation = createAppControlNavigationBridge({
+    post: (message) => parentPort.postMessage(message),
+  });
+  return { renderer, agent, executionId, prefix, browser, sandbox, navigation };
+}
+
+const rendererBindings = new Map<() => boolean, ReturnType<typeof createRendererBindings>>();
+
+function releaseRendererBindings(renderer: () => boolean): void {
+  const bindings = rendererBindings.get(renderer);
+  if (!bindings) return;
+  rendererBindings.delete(renderer);
+  for (const [id, entry] of pendingLocalMediaPreviewPathAuthorizations) {
+    if (entry.renderer !== renderer) continue;
+    pendingLocalMediaPreviewPathAuthorizations.delete(id);
+    entry.reject(new Error("Local media renderer closed"));
+  }
+  for (const pending of pendingServicePorts.values()) {
+    if (pending.renderer === renderer) cancelStagedPort(pending.attachmentId);
+  }
+  bindings.navigation.dispose();
+  bindings.sandbox.dispose();
+  bindings.browser.dispose();
+}
+
+function nativeBindings() {
+  const renderer = currentNativeRenderer();
+  return renderer && rendererBindings.get(renderer);
+}
+
+const registerPluginSandbox: ReturnType<typeof createPluginSandboxRegistrationBridge>["register"] =
+  (input) => runHostRequest(async () => {
+    const page = nativeBindings();
+    if (!page) throw new Error("Plugin sandbox renderer unavailable");
+    const handle = await page.sandbox.register(input);
+    if (nativeBindings() !== page) throw new Error("Plugin sandbox renderer changed");
+    return handle;
+  });
+
+// Worker 反向请求不保证继承原 RPC 的异步上下文。只有本窗口自己的会话 grant 才可
+// 使用本页浏览器；其他窗口的执行不能因共用 Worker 就借用此处唯一的原生端口。
+function ownsBrowserSession(input: {
+  sessionId: string; workspacePath?: string; workspaceIdentity?: string; remoteSessionId?: string;
+}): boolean {
+  if (input.remoteSessionId) return false; // 本机 Worker 的反向请求不能自报远端身份借用本窗。
+  return !!input.workspacePath && !!sessionResidentBridge.localOwner({
+    workspacePath: input.workspacePath, workspaceIdentity: input.workspaceIdentity,
+  }, input.sessionId);
+}
+
+const browserControlExecutor = {
+  async list(input: Parameters<typeof ownsBrowserSession>[0] & { clientMode: ZCodeAgentV4ClientMode }, fromRoot = false) {
+    const page = nativeBindings();
+    const allowed = () => fromRoot || ownsBrowserSession(input);
+    if (!page || input.clientMode !== "desktop-continuous" || !allowed()) return [];
+    const result = await runHostRequest(() => page.browser.list());
+    return nativeBindings() === page && allowed() ? result : [];
+  },
+  async execute(
+    input: Parameters<ReturnType<typeof createRendererBrowser>["execute"]>[0],
+    origin: "worker" | "controller-cleanup" | "execution-root" = "worker",
+  ) {
+    // Controller 根据归档事实清页面时，原会话可能已经删除；它不是 Worker 反向调用。
+    const allowed = () => origin === "controller-cleanup" ? input.command.method === "closeSession" :
+      origin === "execution-root" || ownsBrowserSession(input);
+    const page = nativeBindings();
+    const unavailable = {
+      ok: false as const, elapsedMs: 0,
+      error: { code: "backend_unavailable" as const, message: "Browser renderer unavailable" },
+    };
+    if (!page || (input.clientMode && input.clientMode !== "desktop-continuous") || !allowed()) {
+      return unavailable;
+    }
+    // 调用方的 requestId 允许跨页复用。按原页面划分回执和取消号，旧回包不能命中新请求。
+    const result = await runHostRequest(() => page.browser.execute({
+      ...input,
+      requestId: page.prefix + (input.requestId ?? randomUUID()),
+      command: input.command.method === "cancelRequest"
+        ? { ...input.command, requestId: page.prefix + input.command.requestId }
+        : input.command,
+    }));
+    return nativeBindings() === page && allowed() ? result : unavailable;
+  },
+};
+
+// 服务持有稳定的转调入口，但请求表、回包与取消归原物理端口。导航及沙盒由各自 UUID 关联。
+const appControlNavigation: ReturnType<typeof createAppControlNavigationBridge> = {
+  async openSession(input) {
+    const page = nativeBindings();
+    if (!page) return { status: "unavailable", reason: "stale-connection" };
+    const result = await runHostRequest(() => page.navigation.openSession(input));
+    return nativeBindings() === page ? result : { status: "unavailable", reason: "stale-connection" };
+  },
+  receive: (message) => nativeBindings()?.navigation.receive(message),
+  dispose() {
+    for (const page of rendererBindings.values()) page.navigation.dispose();
+  },
+};
+
+const pluginSandboxRegistrationBridge: ReturnType<typeof createPluginSandboxRegistrationBridge> = {
+  register: registerPluginSandbox,
+  accept: (result) => nativeBindings()?.sandbox.accept(result),
+  dispose() {
+    for (const renderer of rendererBindings.keys()) releaseRendererBindings(renderer);
+  },
+};
+
+const browserControlMainBridge = {
+  ...browserControlExecutor,
+  async handleResult(message: Parameters<ReturnType<typeof createRendererBrowser>["handleResult"]>[0]) {
+    const page = nativeBindings();
+    if (page && message.requestId.startsWith(page.prefix)) await page.browser.handleResult(message);
+  },
+};
 
 function reportHostLog(level: HostLogLevel, args: unknown[]): void {
   if (!parentPort) {
@@ -565,6 +704,7 @@ function trackCronRunOutcome(params: {
   workspaceKey: string;
   scheduledAt: number | null;
   trigger: "schedule" | "manual";
+  expectedAttempt: number;
   subscription: CronRunSubscription;
 }): void {
   const { runId, subscription, zcodeTaskService, taskId, traceId, ...identity } = params;
@@ -683,7 +823,8 @@ async function submitCronRun(
   }
   // 长期配置是原意图；首次派发在目标 Host 解析后固定。已有 run 必须直接复用，
   // 不能因账号变化或本次 Registry 读取失败重新解释历史执行选择。
-  const { workspaceKey, trigger } = existingRun;
+  // runId 在重试中可复用，所有异步回写都只能结算首次查账捕获的那一代。
+  const { workspaceKey, trigger, attempts: expectedAttempt } = existingRun;
   const scheduledAt = existingRun.scheduledAt ?? null;
   const resolvedSubmissionModelSelection = await resolveAutomationSubmissionModelSelection({
     selection: request.modelSelection,
@@ -694,6 +835,7 @@ async function submitCronRun(
   const submissionModelSelection = await cronAutomationRepo.fixRunModelSelection(
     request.runId,
     resolvedSubmissionModelSelection,
+    expectedAttempt,
   );
   // 读取配置期间可能已经退出或重连。不能把旧请求转交给同路径的后继服务。
   const assertCurrentTarget = () => {
@@ -763,7 +905,9 @@ async function submitCronRun(
   }
   const { taskId } = task;
   const target = { taskId, sessionId: taskId };
-  const runIdentity = { runId: request.runId, automationId: request.automationId, workspaceKey, scheduledAt, trigger };
+  const runIdentity = {
+    runId: request.runId, automationId: request.automationId, workspaceKey, scheduledAt, trigger, expectedAttempt,
+  };
   trackCronRunOutcome({
     ...runIdentity,
     subscription,
@@ -847,6 +991,7 @@ async function dispatchManualAutomationRun(params: {
       automationId: params.automation.automationId,
       runId: params.run.runId,
       workspaceKey: params.automation.workspaceKey,
+      expectedAttempt: params.run.attempts,
       scheduledAt: params.run.scheduledAt ?? null,
       trigger: "manual",
       dispatchError: error,
@@ -858,6 +1003,8 @@ async function dispatchManualAutomationRun(params: {
   try {
     await cronAutomationRepo.markManualRunDispatched({
       runId: params.run.runId,
+      workspaceKey: params.automation.workspaceKey,
+      expectedAttempt: params.run.attempts,
       sessionId: result.sessionId,
       dispatchedAt: Date.now(),
     });
@@ -1146,45 +1293,32 @@ function createReportingRemoteZCodeTaskService<T extends object>(
       return sendPrompt.call(target, params);
     }
 
-    taskRealtimePort.publishStreamOp(mirrorTarget, {
-      kind: "user_message",
-      messageId: `user-${params.traceId}`,
-      content: params.content,
-      attachments: params.attachments,
-      timestamp: Date.now(),
-    });
-
-    // 写路径（send/stop/交互回执）已收敛 v4 命令面；本镜像属**读路径**——
-    // taskRealtimePort → 手机 relay → 手机端
-    // zcodeSessionStore 的整条消费链词表都是 ZCodeStreamEvent。两个方案的评估结论：
-    // a) relay 直接转发 v4 帧、手机端消费 v4 store（正解）：需要重做 relay stream-op
-    //    协议 + 手机端 store；
-    // b) 帧→ZCodeStreamEvent 薄映射：等价复刻 adapter mapSessionEvent，
-    //    否决。
-    // 结论：本镜像保持 legacy 源不动。
-    const dynamicStreamEvent = Reflect.get(target, "onDynamicStreamEvent");
-    const streamDisposable =
-      typeof dynamicStreamEvent === "function"
-        ? dynamicStreamEvent.call(
-            target,
-            params.taskId,
-          )((event: ZCodeStreamEvent) => {
-            if (isRemoteMirrorableStreamEvent(event)) {
-              taskRealtimePort.publishStreamOp(mirrorTarget, {
-                kind: "stream_event",
-                event,
-              });
-            }
-          })
-        : null;
-
+    // 首帧发布和事件注册也会同步抛错；获得租约后所有路径都要释放，绝不在清理中重发输入。
+    let streamDisposable: IDisposable | undefined;
     try {
+      taskRealtimePort.publishStreamOp(mirrorTarget, {
+        kind: "user_message",
+        messageId: `user-${params.traceId}`,
+        content: params.content,
+        attachments: params.attachments,
+        timestamp: Date.now(),
+      });
+      // 手机只读镜像仍消费 legacy ZCodeStreamEvent；不另造 v4 帧映射或写入通道。
+      const dynamicStreamEvent = Reflect.get(target, "onDynamicStreamEvent");
+      if (typeof dynamicStreamEvent === "function") {
+        streamDisposable = dynamicStreamEvent.call(target, params.taskId)((event: ZCodeStreamEvent) => {
+          if (isRemoteMirrorableStreamEvent(event)) {
+            taskRealtimePort.publishStreamOp(mirrorTarget, { kind: "stream_event", event });
+          }
+        });
+      }
       return await sendPrompt.call(target, params);
     } finally {
-      // 远端 zcode-server 没有 desktop realtime port；由窗口 Host 内的
-      // remote facade 接管 lease 和 stream mirror，确保 UI 能持续收到远端会话流。
-      streamDisposable?.dispose();
-      taskRealtimePort.releaseTaskRunLease(mirrorTarget);
+      try {
+        streamDisposable?.dispose();
+      } finally {
+        taskRealtimePort.releaseTaskRunLease(mirrorTarget);
+      }
     }
   }
 
@@ -1439,9 +1573,23 @@ let activeServices: ServiceCollection | null = null;
 let localRuntimeComposition: LocalRuntimeComposition<ServiceCollection> | null = null;
 let rawLocalAgent: IZCodeAgentService | undefined;
 let internalResidentAgent: IZCodeAgentService | undefined;
-const attachmentAgent = new AsyncLocalStorage<IZCodeAgentService>();
-let hostIdleProbe: { requestId: string } | undefined;
+let internalExecution: ReturnType<ReturnType<typeof createResidentExecutionClient>["open"]> | undefined;
+let windowAppControl: AppControlServiceHandle | undefined;
+let terminalBlocked: ((cwd: string) => boolean) | undefined;
+const rootArchived = new Emitter<ProjectTaskRef>();
+let rootArchiveScan: (() => Promise<void>) | undefined;
+let managementSurface: ReturnType<typeof createLocalExecutionSurface> | undefined;
+const attachmentContext = new AsyncLocalStorage<{
+  agent: IZCodeAgentService;
+  isCurrent: () => boolean;
+  localDesktop: boolean;
+  executionPage?: ExecutionPage;
+  executionId?: number;
+}>();
+let hostIdleProbe: { requestId: string; generation: number } | undefined;
+let workGeneration = 0;
 let activeHostRequests = 0;
+let workDrained: ReturnType<typeof Promise.withResolvers<void>> | undefined;
 
 // 封写和登记之间不能有 await。RPC 断开只撤权限，已经开始的调用仍计入探测，直到自己收尾。
 function runHostRequest<T>(request: () => Promise<T>): Promise<T> {
@@ -1451,11 +1599,29 @@ function runHostRequest<T>(request: () => Promise<T>): Promise<T> {
 
 // 已接纳命令的终态回写、退订和流控收尾不是新请求，退出期间也必须执行。
 async function trackHostWork<T>(work: () => Promise<T>): Promise<T> {
+  workGeneration++;
   activeHostRequests++;
   try {
     return await work();
   } finally {
-    activeHostRequests--;
+    if (--activeHostRequests === 0) {
+      workDrained?.resolve();
+      workDrained = undefined;
+    }
+  }
+}
+
+// 入站已封，退订和终态仍可能在等待中派生工作。计数归零后重读，不能只等一次 Promise 快照。
+async function drainHostWork(signal: AbortSignal): Promise<void> {
+  while (!signal.aborted) {
+    if (activeHostRequests) {
+      await (workDrained ??= Promise.withResolvers<void>()).promise;
+      continue;
+    }
+    // Bridge 只公开事实查询，没有可等待的 drain。让出 I/O 给原 ACK；等待时长不作为成功证据。
+    if (!sessionResidentBridge.hasPendingWork() && !activeSessionRealtimePort?.hasPendingWork() &&
+        ![...executionPeers.values()].some(({ server }) => server.hasPendingWork()) && !activeRemoteMediaRequests) return;
+    await delay(10, undefined, { signal });
   }
 }
 
@@ -1463,7 +1629,7 @@ async function trackHostWork<T>(work: () => Promise<T>): Promise<T> {
 const sessionResidentBridge = createSessionResidentBridge({
   postMessage: (message) => {
     if (!parentPort) throw new Error("parentPort unavailable");
-    parentPort.postMessage(message);
+    parentPort.postMessage(executionRoot ? { type: "execution/route", routeId: executionBackgroundRoute, message } : message);
   },
   // owner 已由 Hub 校验；若取 ServiceCollection 中的代理，只读转发会再次 acquire 自己。
   getAgentService: () => rawLocalAgent,
@@ -1472,10 +1638,324 @@ const sessionResidentBridge = createSessionResidentBridge({
   logger,
 });
 
+const executionChannel = "resident-execution";
+const pendingExecutionPorts = new Map<string, Electron.MessagePortMain>();
+const executionPeers = new Map<string, {
+  bridge: ReturnType<typeof createSessionResidentBridge>;
+  server: ReturnType<typeof createResidentExecutionServer>;
+  port: Electron.MessagePortMain;
+  native: ExecutionPage["channel"];
+  bots: ExecutionPage["channel"];
+  close: () => void;
+}>();
+const executionNative = createExecutionNativeBridge(
+  () => {
+    const context = attachmentContext.getStore();
+    return context ? context.executionPage ?? null : undefined;
+  },
+  (input) => {
+    let owner: { grant: object; route: ExecutionPage["channel"] } | undefined;
+    for (const peer of executionPeers.values()) {
+      const grant = peer.bridge.localOwner(input, input.sessionId);
+      if (!grant) continue;
+      if (owner) return undefined;
+      owner = { grant, route: peer.native };
+    }
+    return owner;
+  },
+);
+
+async function startExecutionRoot(init: LocalExecutionInit): Promise<void> {
+  const runtime = createLocalRuntimeComposition<ServiceCollection>({
+    dispose: disposeServiceResources,
+    disposeAndWait: disposeServiceResourcesAndWait,
+  });
+  localRuntimeComposition = runtime;
+  const services = await runtime.start(async (adopt) => {
+    if (hasDisposedHostResources) throw new Error("Local execution root closing");
+    // 修复原因（2026-12-27）：根上的后台调度不能跑在任务库迁移之前。窗口仍负责本窗 session 存储准备。
+    await initializeApplicationStorage();
+    if (hasDisposedHostResources) throw new Error("Local execution root closing");
+    const { service: settingService } = createSettingServiceWithMigrations({ desktopDataDirectoryManaged: true });
+    const transport = createHostApiNetworkTransport(async () => {
+      const settings = await settingService.get();
+      return { httpProxy: settings.httpProxy, noProxy: settings.httpProxyNoProxy, caCertPath: settings.httpProxyCaCertPath };
+    });
+    return initializeHostApiNetworkTransportOwner({
+      transport,
+      log: (message, details) => logger.warn(message, details),
+      establishOwner: () => {
+        const collection = createLocalServices({
+          serviceAuthorityMode: "desktop-local", executionOnly: true,
+          executionRootPorts: {
+            protect: decorateLocalAgentService,
+            appControl: executionNative.appControl,
+            remoteBots: createExecutionBotRuntime(() => {
+              const page = attachmentContext.getStore()?.executionPage;
+              return [...executionPeers.values()]
+                .filter((peer) => !page || (page.current() && peer.native === page.channel))
+                .map((peer) => peer.bots);
+            }),
+            exposeTerminalCheck: (blocked) => { terminalBlocked = blocked; },
+            exposeArchiveScan: (scan) => { rootArchiveScan = scan; },
+            onArchived: (task) => rootArchived.fire(task),
+            async activeWindowTasks() {
+              const tasks = await Promise.all([...executionPeers.values()].map(({ native }) =>
+                native.call<ProjectTaskRef[]>("archive-active")));
+              return tasks.flat();
+            },
+            async hasTerminalsUnder(path) {
+              const peers = [...executionPeers.entries()];
+              const occupied = await Promise.all(peers.map(([, peer]) => peer.native.call<boolean>("terminal-occupancy", path)));
+              // 先于租约准入的创建均已在原窗登记。断开的原窗不能用后继的空清单证明无占用。
+              if (peers.some(([id, peer]) => executionPeers.get(id) !== peer)) throw new Error("Terminal route changed");
+              return occupied.some((value) => value !== false);
+            },
+          },
+          worktreeActivityReporter,
+          taskRuntimeReporter: runtimeTaskReporter,
+          cuaOperationStateReporter: process.platform === "win32" ? cuaOperationStateReporter : undefined,
+          settingService, hostApiNetworkTransport: transport, credentialCipherProvider: credentialCipherBridge.cipher,
+          resolveClientLanguage: resolveHostClientLanguage, resolveReplyLanguage: () => replyLanguage,
+          runtimeProcessEnvPatch: init.runtimeProcessEnvPatch,
+          zcodeAgentSpawnFallbackCwd: init.agentSpawnFallbackCwd,
+          zcodeBuiltinProviderConfigFilePath: init.zcodeBuiltinProviderConfigFilePath,
+          processLifecycleReporter: runtimeProcessLifecycleReporter,
+          browserControlExecutor: executionNative.browser,
+          authorizeLocalMediaPreviewPath: executionNative.authorize,
+        });
+        adopt(collection);
+        return collection;
+      },
+    });
+  });
+  if (hasDisposedHostResources || localRuntimeComposition !== runtime) return;
+  rawLocalAgent = services.get(IZCodeAgentService);
+  activeServices = services;
+  for (const [id, port] of pendingExecutionPorts) publishExecutionPort(id, port);
+}
+
+function failExecution(reason: string, error?: unknown): void {
+  if (hasDisposedHostResources) return;
+  logger.error(reason, error);
+  // 修复原因（2026-12-27）：坏连接不能换绑或重放；退出旧 Host 后，显式重载才重新发现根。
+  void disposeHostResources(reason).catch((failure) => logger.error("Execution cleanup failed", failure))
+    .finally(() => process.exit(1));
+}
+
+let executionLink: {
+  routeId: string;
+  client: ReturnType<typeof createResidentExecutionClient>;
+  resources: ReturnType<typeof createWindowExecutionResources>;
+  rootExited: boolean;
+  readonly closed: boolean;
+  ready: () => boolean;
+  close: () => void;
+} | undefined;
+
+function retireExecutionPort(routeId: string): void {
+  const port = pendingExecutionPorts.get(routeId);
+  pendingExecutionPorts.delete(routeId);
+  port?.close();
+  executionPeers.get(routeId)?.close();
+  executionPeers.delete(routeId);
+}
+
+function publishExecutionPort(routeId: string, port: Electron.MessagePortMain): void {
+  const agent = rawLocalAgent;
+  if (pendingExecutionPorts.get(routeId) !== port || !agent || !activeServices || !terminalBlocked) return;
+  pendingExecutionPorts.delete(routeId);
+  const protocol = new MessagePortProtocol(wrapElectronPort(port));
+  const rpc = new ChannelServer(protocol, executionChannel, 1000, true);
+  let closed = false;
+  const current = (): boolean => !closed && executionPeers.get(routeId)?.server === server && rawLocalAgent === agent;
+  const bridge = createSessionResidentBridge({
+    getAgentService: () => agent,
+    postMessage: (message) => {
+      // 退场时 Hub 已按原进程清除租约，bridge.dispose 内的退订通知不能再投给后继者。
+      if (!current()) return;
+      parentPort.postMessage({ type: "execution/route", routeId, message });
+    },
+    isDraining: () => !current() || !!hostIdleProbe || hasDisposedHostResources,
+    logger,
+  });
+  const nativeClient = new ChannelClient(protocol);
+  const native = nativeClient.getChannel(executionNativeChannel);
+  const server = createResidentExecutionServer({
+    agent, bridge,
+    resources: createExecutionResourceChannel(activeServices, terminalBlocked, rootArchived.event, async () => {
+      if (!rootArchiveScan) throw new Error("Archive scheduler unavailable");
+      await rootArchiveScan();
+    }),
+    bindOwner: (grant, id, isCurrent) => executionNative.bindOwner(grant, {
+      id, channel: native, current: () => current() && isCurrent() && !hasDisposedHostResources,
+    }),
+    ownsEvent: (grant, id) => executionNative.ownsEvent(grant, native, id),
+    probe: async () => current() && await probeAgentHostIdle(agent) && current(),
+    run: (scoped, request, isCurrent, origin, id) => runHostRequest(() => {
+      const connected = () => current() && isCurrent() && !hasDisposedHostResources;
+      if (!connected()) throw new Error("Execution route closed");
+      const executionPage = origin === "desktop" ? { id, channel: native, current: connected } : undefined;
+      return attachmentContext.run({ agent: scoped, isCurrent: connected, localDesktop: false, executionPage }, request);
+    }),
+  });
+  const close = () => {
+    if (closed || executionPeers.get(routeId)?.server !== server) return;
+    // 修复原因（2026-12-27）：端口失联不是窗口进程已经退出。先封原路由，等 Main 的 retire
+    // 才移出终端占用检查；这期间查不到原窗口的 PTY 必须拒绝删除。
+    closed = true;
+    nativeClient.dispose();
+    rpc.dispose();
+    protocol.disconnect();
+    // 修复原因（2026-12-27）：摘表并不代表注销完成。关闭协议已阻止新请求，仍需等原 scope、
+    // 已进入的 $close 与 bridge.dispose 派生的异步退订，不能提前释放共用 Agent。
+    void trackHostWork(async () => {
+      const cleanup = server.dispose();
+      // 先封 scope，再同步拒绝已失联 bridge 的等待；先 await scope 会与退订 ACK 形成互等。
+      bridge.dispose();
+      try {
+        await cleanup;
+      } finally {
+        while (server.hasPendingWork()) await delay(10);
+      }
+    }).catch((error) => logger.warn("execution scope cleanup failed", error));
+  };
+  executionPeers.set(routeId, { bridge, server, port, native, bots: nativeClient.getChannel(executionBotChannel), close });
+  try {
+    rpc.registerChannel(executionChannel, server.channel);
+    rpc.ready();
+  } catch (error) {
+    close();
+    logger.warn("failed to publish execution port", error);
+  }
+}
+
+function receiveExecutionControl(message: ResidentExecutionControl, event: Electron.MessageEvent): void {
+  const { routeId } = message;
+  const forWindow = message.type === "execution/connect" || message.type === "execution/lost";
+  if (routeId === executionBackgroundRoute || (forWindow ? !executionSurface : !executionRoot)) {
+    closeUnclaimedPorts(event);
+    if (executionRoot && routeId === executionBackgroundRoute && message.type === "execution/route") {
+      sessionResidentBridge.handleMessage(message.message);
+    }
+    return;
+  }
+  if (message.type === "execution/route" || message.type === "execution/retire" || message.type === "execution/lost") {
+    closeUnclaimedPorts(event);
+    if (message.type === "execution/route") executionPeers.get(routeId)?.bridge.handleMessage(message.message);
+    if (message.type === "execution/retire") retireExecutionPort(routeId);
+    if (message.type === "execution/lost" && executionLink?.routeId === routeId) {
+      executionLink.rootExited = true;
+      executionLink.close();
+    }
+    return;
+  }
+  const port = event.ports[0];
+  if (!port || event.ports.length !== 1 || hasDisposedHostResources || hostIdleProbe || executionLink ||
+      (executionRoot && message.type !== "execution/serve") || (executionSurface && message.type !== "execution/connect") ||
+      pendingExecutionPorts.has(routeId) || executionPeers.has(routeId)) {
+    closeUnclaimedPorts(event);
+    return;
+  }
+  if (message.type === "execution/connect") {
+    // 仅 Main 在 InitLocal 前可选择接入端。一旦已装配，不可把现有 Worker 改绑到另一执行者。
+    if (databaseStartup || pendingExecutionPorts.size || executionPeers.size) return port.close();
+    const protocol = new MessagePortProtocol(wrapElectronPort(port));
+    const rpc = new ChannelClient(protocol);
+    const reverse = new ChannelServer(protocol, executionNativeChannel, 1000, true);
+    let closed = false;
+    const channel = rpc.getChannel(executionChannel);
+    const resources = createWindowExecutionResources(channel, (internal) => {
+      const caller = internal ? undefined : attachmentContext.getStore();
+      const id = caller ? caller.executionId : internalExecution?.id;
+      if (!id || closed || hasDisposedHostResources || (caller && !caller.isCurrent())) {
+        throw new Error("Execution resource connection closed");
+      }
+      return id;
+    }, () => activeServices?.getOptional(ITerminalService), (hostId) => resolveBotProjectConnection(hostId)?.owner);
+    reverse.registerChannel(executionBotChannel, {
+      call<T>(ctx: string, command: string, args: unknown) {
+        return runHostRequest(() => resources.botChannel.call<T>(ctx, command, args));
+      },
+      listen<T>(ctx: string, event: string, args: unknown) {
+        if (closed || hasDisposedHostResources || hostIdleProbe) throw new Error("Bot route closed");
+        return resources.botChannel.listen<T>(ctx, event, args);
+      },
+    });
+    reverse.registerChannel(executionNativeChannel, createExecutionWindowChannel({
+      hasTerminalsUnder: (path) => runHostRequest(() => resources.hasTerminalsUnder(path)),
+      activeTasks: () => runHostRequest(async () => resources.activeTasks()),
+      withAppControl: (id, request) => runHostRequest(() => {
+        const page = nativeBindings();
+        const handle = windowAppControl;
+        if (!handle || !page || page.executionId !== id) throw new Error("AppControl renderer unavailable");
+        return attachmentContext.run({
+          agent: page.agent, isCurrent: page.renderer, localDesktop: true, executionId: id,
+        }, () => request(handle));
+      }),
+      current: (id) => !closed && executionLink?.routeId === routeId && nativeBindings()?.executionId === id,
+      authorize: authorizeLocalMediaPreviewPath,
+      browser: {
+        list: (input) => browserControlExecutor.list(input, true),
+        execute: (input) => browserControlExecutor.execute(input, "execution-root"),
+      },
+    }));
+    reverse.ready();
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      reverse.dispose();
+      rpc.dispose();
+      protocol.disconnect();
+      if (executionLink?.routeId !== routeId) return;
+      for (const pending of pendingServicePorts.values()) {
+        if (pending.scope.kind === "local") cancelStagedPort(pending.attachmentId);
+      }
+      if (executionSurface) failExecution("Local execution connection lost");
+    };
+    port.once("close", close);
+    rpc.onDidInitialize(() => {
+      // 两个冷启动允许任意顺序。上游就绪前仅暂存端口，不能让已换代页面留下待发送的 RPC。
+      if (!closed && executionLink?.routeId === routeId) publishPendingLocalPorts();
+    });
+    executionLink = {
+      routeId, close, resources, rootExited: false,
+      get closed() { return closed; },
+      ready: () => !closed && rpc.isInitialized,
+      client: createResidentExecutionClient(channel,
+        (error) => failExecution("failed to bind local execution connection", error)),
+    };
+    return;
+  }
+  pendingExecutionPorts.set(routeId, port);
+  port.once("close", () => {
+    if (pendingExecutionPorts.get(routeId) === port) retireExecutionPort(routeId);
+    const peer = executionPeers.get(routeId);
+    if (peer?.port === port) peer.close();
+  });
+  // 修复原因（2026-12-27）：无窗根没有窗口数据库 coordinator。后开的窗口以组合发布为屏障。
+  if (activeServices && rawLocalAgent) publishExecutionPort(routeId, port);
+}
+
+// 仅适用于装配时的内部依赖。Renderer 的频道已由独立 connectionScope 替换，不能走此表。
+// 索引监听虽可由某次 initializeWorkspace 触发，却属于 Host syncer；用触发页面的连接会在
+// 关页时一并撤掉终态监听，留下永远不归零的 running 计数。绝不在这里放入业务写方法。
+const hostIndexSubscriptions = new Set<keyof IZCodeAgentService>([
+  "onDynamicSessionsIndexFrame", "onDynamicWorkspaceConfigFrame", "subscribeSessionsIndexV4",
+  "subscribeWorkspaceConfigV4", "unsubscribeSessionsIndexV4", "unsubscribeWorkspaceConfigV4",
+  "resyncSessionsIndexV4", "resyncWorkspaceConfigV4",
+]);
+
 function decorateLocalAgentService(raw: IZCodeAgentService): IZCodeAgentService {
-  const internal = createSessionResidentAgentService(raw, sessionResidentBridge, "desktop-continuous", "host-internal");
+  // 修复原因（2026-12-27）：窗口只开源连接，不在管理代理之上再造一个 resident owner。
   rawLocalAgent = raw;
-  internalResidentAgent = internal;
+  if (executionLink) {
+    internalExecution = executionLink.client.open(raw, "desktop-continuous", "internal");
+  } else {
+    internalResidentAgent = createSessionResidentAgentService(raw, sessionResidentBridge, "desktop-continuous", "host-internal");
+  }
+  const internal = internalExecution?.service ?? internalResidentAgent;
+  if (!internal) throw new Error("Internal execution unavailable");
   // 下游服务长期持有同一个依赖。必须在调用时（而非装配或取方法时）选身份；
   // 端口关闭后在途 continuation 仍拿原来的已撤销代理，不能继承另一窗口或内部调用的权限。
   return new Proxy(internal, {
@@ -1486,8 +1966,15 @@ function decorateLocalAgentService(raw: IZCodeAgentService): IZCodeAgentService 
         return member.bind(target);
       }
       return (...args: unknown[]) => {
-        const agent = attachmentAgent.getStore() ?? target;
-        const invoke = () => Reflect.apply(Reflect.get(agent, key), agent, args);
+        // 目录释放仅由受管删除服务在租约检查后调用；绝不把发起页面的 desktop 凭据当作内部授权。
+        const caller = key === "releaseSessionsUnderDirectory" || hostIndexSubscriptions.has(key as keyof IZCodeAgentService)
+          ? undefined : attachmentContext.getStore();
+        const agent = caller?.agent ?? target;
+        const invoke = () => {
+          // 批量撤销先摘注册表再逐个 dispose；此时被撤销的异步转调也不能触碰共享 Agent。
+          if (caller && !caller.isCurrent()) throw new Error("fault.connection.closed");
+          return Reflect.apply(Reflect.get(agent, key), agent, args);
+        };
         // 事件工厂及监听器注册同步返回，不能把 Event / IDisposable 包成 Promise。
         return /^on[A-Z]/.test(key) ? invoke() : runHostRequest(invoke);
       };
@@ -1620,7 +2107,6 @@ function requireActiveHostApiNetworkTransport(): HostApiNetworkTransport {
 }
 
 /** 本地 host services 的资源遥测订阅；远端连接的订阅由各自的 connection handle 持有。 */
-let activeLocalResourceTelemetry: IDisposable | null = null;
 // 资源管理器采样只在 main 请求时执行一次，Host 不维护任何周期定时器。
 const hostResourceUsageResponder = createHostResourceUsageResponder({
   getAgentService: () => activeServices?.getOptional(IZCodeAgentService),
@@ -2140,7 +2626,7 @@ const windowHostControllerRuntime = createWindowHostControllerRuntime({
             ? { remoteSessionId: scope.remoteSessionId }
             : {}),
           command: { method: "closeSession", closeTabs: true },
-        })
+        }, "controller-cleanup")
         .then((result) => {
           if (!result.ok) {
             logger.warn(
@@ -2371,38 +2857,33 @@ function exposeServicesOnMessagePort(
   services: ServiceCollection,
   clientMode: ZCodeAgentV4ClientMode,
   attachmentScope: WindowHostAttachmentScope,
-  isCurrent: (() => boolean) | undefined,
+  isCurrent: () => boolean,
   capabilities?: HostRemoteConnectionCapabilities,
   terminalOwnerId?: string,
 ): IDisposable {
   // 远端命令仍直达 Source；其 Controller 可能间接访问本地任务，也必须有自己的本地调用身份。
   const owner = rawLocalAgent;
   if (!owner || hasDisposedHostResources) throw new Error("Local execution Host unavailable");
+  const localDesktop = clientMode === "desktop-continuous" && attachmentScope.kind === "local";
   const terminal = services.getOptional(ITerminalService);
-  const legacyTerminalScope =
-    clientMode === "web-remote-replayable" && terminal && !terminalOwnerId
-      ? createTerminalScope(terminal, (error) =>
-          logger.warn("failed to dispose mobile attachment terminal", error),
-        )
-      : undefined;
-  const scopedTerminal =
-    clientMode === "web-remote-replayable" && terminal
-      ? terminalOwnerId
-        ? terminalOwners.bind(
-            terminalOwnerId,
-            attachmentScope.kind === "remote"
-              ? `remote:${attachmentScope.remoteSessionId}`
-              : "local",
-            terminal,
-          )
-        : legacyTerminalScope!.service
-      : undefined;
+  // 只允许手机的可信页面 owner 跨端口续用 PTY。桌面不能通过重绑继承前窗终端或读取手机 PTY。
+  const mobileOwner = clientMode === "web-remote-replayable" ? terminalOwnerId : undefined;
+  const terminalScope = terminal && !mobileOwner
+    ? createTerminalScope(terminal, (error) => logger.warn("failed to dispose attachment terminal", error))
+    : undefined;
+  const scopedTerminal = terminal && mobileOwner
+    ? terminalOwners.bind(mobileOwner,
+        attachmentScope.kind === "remote" ? `remote:${attachmentScope.remoteSessionId}` : "local", terminal)
+    : terminalScope?.service;
   const wrappedPort = wrapElectronPort(port);
   const protocol = new MessagePortProtocol(wrappedPort);
   // 频道及连接权限全部就位后才发送 Initialize；失败的端口不能影响已运行的宿主。
   const rawServer = new ChannelServer(protocol, "host", 1000, true);
   const server = new LoggingChannelServer(rawServer, logRpc);
-  const localAgent = createSessionResidentAgentService(owner, sessionResidentBridge, clientMode);
+  const attachmentAgent = executionLink ? owner : createSessionResidentAgentService(owner, sessionResidentBridge, clientMode);
+  const peer = executionLink?.client.open(attachmentAgent, clientMode, localDesktop ? "desktop" : "observer");
+  // 本地频道和 Task/Session 异步转调必须使用同一连接代；远端 agentService 本身仍直达 Source。
+  const localAgent = peer?.service ?? attachmentAgent;
   const agentService =
     attachmentScope.kind === "local" ? localAgent : services.getOptional(IZCodeAgentService);
   const connectionContext = { connectionId: `host-rpc-${randomUUID()}`, clientMode };
@@ -2499,10 +2980,14 @@ function exposeServicesOnMessagePort(
       if (disposed) return;
       disposed = true;
       // 先同步撤销这条连接，不能等背压链排空才让已经关闭的窗口失去写权。
-      detachSessionResidentAgentService(localAgent);
+      if (!peer) detachSessionResidentAgentService(attachmentAgent);
+      if (peer) {
+        void trackHostWork(() => peer.dispose()).catch((error) => logger.warn("execution detach failed", error));
+      }
       flowStateDisposable.dispose();
       controllerAttachment.dispose();
-      legacyTerminalScope?.dispose();
+      if (localDesktop) releaseRendererBindings(isCurrent);
+      terminalScope?.dispose();
       webRemoteProjectTreeRetention?.dispose();
       if (disposePromptAttachmentTransfer) {
         void trackHostWork(disposePromptAttachmentTransfer).catch((error) => {
@@ -2525,13 +3010,15 @@ function exposeServicesOnMessagePort(
     },
   };
   try {
+    if (localDesktop) rendererBindings.set(isCurrent, createRendererBindings(isCurrent, localAgent, peer?.id));
     exposeWindowHostAttachmentServices({
       server,
+      isCurrent,
       runRequest: (request) =>
         runHostRequest(() => {
           // 批量摘除会先移出注册表，再逐个 dispose，重入调用不能借这个间隙写入。
-          if (disposed || !isCurrent?.()) throw new Error("fault.connection.closed");
-          return attachmentAgent.run(localAgent, request);
+          if (disposed || !isCurrent()) throw new Error("fault.connection.closed");
+          return attachmentContext.run({ agent: localAgent, isCurrent, localDesktop, executionId: peer?.id }, request);
         }),
       services,
       overrides,
@@ -2625,8 +3112,20 @@ function cancelStagedPort(attachmentId: string): void {
   rejectUnavailableAttachedServicePort(pending.port, false);
 }
 
+function publishPendingLocalPorts(): void {
+  if (hasDisposedHostResources) return;
+  for (const pending of pendingServicePorts.values()) {
+    if (pending.scope.kind === "local") publishServicePort(pending);
+  }
+}
+
 function publishServicePort(input: PendingServicePort): void {
   if (pendingServicePorts.get(input.attachmentId) !== input) return;
+  if (input.scope.kind === "local") {
+    if (executionLink?.closed) return cancelStagedPort(input.attachmentId);
+    if (databaseStartup?.coordinator.snapshot.phase !== "ready" ||
+        (executionLink && !executionLink.ready())) return;
+  }
   pendingServicePorts.delete(input.attachmentId);
   try {
     windowHostAttachmentRegistry.attach(input);
@@ -2643,8 +3142,11 @@ function hostHasPendingWork(): boolean {
     hasDisposedHostResources ||
     windowHostAttachmentRegistry.size() !== 0 ||
     pendingServicePorts.size !== 0 ||
+    pendingExecutionPorts.size !== 0 ||
+    executionPeers.size !== 0 ||
     // 只读桥的请求来自 parentPort，最后一个窗口关闭也不代表原订阅已完成退订。
     sessionResidentBridge.hasPendingWork() ||
+    activeSessionRealtimePort?.hasPendingWork() === true ||
     activeHostRequests !== 0 ||
     cronRunSubscriptions.size !== 0 ||
     worktreeActivityCount !== 0 ||
@@ -2662,7 +3164,7 @@ function hostHasPendingWork(): boolean {
 
 async function probeHostIdle(requestId: string): Promise<boolean> {
   const owner = rawLocalAgent;
-  const probe = { requestId };
+  const probe = { requestId, generation: workGeneration };
   let idle = false;
   try {
     if (hostIdleProbe || hostHasPendingWork()) return false;
@@ -2683,7 +3185,9 @@ async function probeHostIdle(requestId: string): Promise<boolean> {
     // 必须先封住新请求，再向实际持有 Worker 的服务取证；ready / 零计数都不能证明空闲。
     hostIdleProbe = probe;
     idle =
-      (await probeAgentHostIdle(owner)) === true &&
+      (await (managementSurface ? managementSurface.probe() : probeAgentHostIdle(owner))) === true &&
+      // 本窗插件泳道空闲不能代替真实执行端的证明；仅 Main 观察到根 exit 才可跳过已消失的端点。
+      (!executionLink || executionLink.rootExited || (await executionLink.client.probe()) === true) &&
       hostIdleProbe === probe &&
       rawLocalAgent === owner &&
       databaseStartup?.coordinator.snapshot.phase === "ready" &&
@@ -2706,9 +3210,18 @@ function disposeAttachedServicePorts(): void {
 }
 
 function disposeResidentOwner(): void {
+  for (const id of pendingExecutionPorts.keys()) retireExecutionPort(id);
+  for (const peer of executionPeers.values()) peer.close();
+  executionPeers.clear();
+  executionLink?.close();
   if (internalResidentAgent) detachSessionResidentAgentService(internalResidentAgent);
   sessionResidentBridge.dispose();
   internalResidentAgent = undefined;
+  internalExecution = undefined;
+  windowAppControl = undefined;
+  terminalBlocked = undefined;
+  rootArchiveScan = undefined;
+  rootArchived.dispose();
   rawLocalAgent = undefined;
 }
 
@@ -2742,11 +3255,24 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
     for (const key of Array.from(cronRunSubscriptions.keys())) {
       disposeCronRunSubscription(key);
     }
-    // 不再接收新的终态；已同步认领的写入必须先于 Repo 和 Task 服务关闭。
+    // 端口先封写，原调用和终态写入仍可结算；沿用既有显式退出预算，超时只记录失败，不作空闲证明。
+    const drain = new AbortController();
     const cronDisposal = await runHostShutdownPhases(
-      [{ name: "automation-outcome-drain", run: async () => { await Promise.all(cronWrites); } }],
+      [{ name: "automation-outcome-drain", run: async () => {
+        // 修复原因（2026-12-27）：Cron 回写已在 trackHostWork 登记，不能再等一个不存在的快照。
+        await drainHostWork(drain.signal);
+        const internal = internalExecution;
+        internalExecution = undefined;
+        try {
+          if (internal && !executionLink?.closed) await internal.dispose();
+        } finally {
+          disposeResidentOwner();
+          await drainHostWork(drain.signal);
+        }
+      } }],
       { phaseTimeoutMs: 1_500, log: (message, details) => logger.warn(message, details) },
     );
+    drain.abort();
     cronAutomationRepo.close();
 
     if (activeSessionRealtimePort) {
@@ -2933,17 +3459,31 @@ process.on(
 parentPort.on("message", async (e: Electron.MessageEvent) => {
   // 私有凭据回复先交给 bridge 校验并结束等待；通用校验丢弃非法回复会遗留文件锁。
   if (e.data?.type === HostMessageTypes.CredentialCipherResult) {
+    closeUnclaimedPorts(e);
     const { type: _type, ...reply } = e.data;
     credentialCipherBridge.receive(reply);
     return;
   }
-  // session-resident 消息使用独立协议子路径，必须在旧通用 schema 之前分流，
-  // 避免新协议被旧 union 当作非法 parentPort 消息记录错误。
-  if (sessionResidentBridge.handleMessage(e.data)) {
+  // 独立于普通服务消息；只有这两种已配对的控制信封允许取走一个私有执行端口。
+  if (typeof e.data?.type === "string" && e.data.type.startsWith("execution/")) {
+    const control = residentExecutionControlSchema.safeParse(e.data);
+    if (control.success) receiveExecutionControl(control.data, e);
+    else closeUnclaimedPorts(e);
+    return;
+  }
+  // 无窗角色没有窗口控制面，连预暂存 renderer、迁移、扩展和远端端口都不允许。
+  if (executionRoot && !rootMessages.has(e.data?.type)) {
+    closeUnclaimedPorts(e);
+    return;
+  }
+  // 私有信封在通用守卫之前返回，不能让多余端点逃过统一回收。
+  if (!executionSurface && sessionResidentBridge.handleMessage(e.data)) {
+    closeUnclaimedPorts(e);
     return;
   }
   const navigation = appNavigationResultMessageSchema.safeParse(e.data);
   if (navigation.success) {
+    closeUnclaimedPorts(e);
     appControlNavigation.receive(navigation.data);
     return;
   }
@@ -2970,20 +3510,18 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
 
   const msg = result.data;
   if (msg.type === HostMessageTypes.ProbeHostIdle) {
-    const idle = await probeHostIdle(msg.requestId);
+    const proved = await probeHostIdle(msg.requestId);
+    // 检查期间有收尾工作开始又结束，即使活动数恢复为零，也不能再消费先前的 CLI 证明。
+    const probe = hostIdleProbe;
+    const idle = proved && probe?.requestId === msg.requestId &&
+      probe.generation === workGeneration && !hostHasPendingWork();
+    if (proved && !idle && probe?.requestId === msg.requestId) hostIdleProbe = undefined;
     parentPort.postMessage({ type: HostResponseTypes.HostIdleResult, requestId: msg.requestId, idle });
     return;
   }
   if (msg.type === HostMessageTypes.CancelHostIdleProbe) {
     if (hostIdleProbe?.requestId === msg.requestId) hostIdleProbe = undefined;
     return;
-  }
-  // 在任何 await 之前同步赋值：InitLocal 与变更消息同端口按序到达，初值不会覆盖较新的变更。
-  if (msg.type === HostMessageTypes.InitLocal && msg.locale) {
-    applicationLocale = msg.locale;
-  }
-  if (msg.type === HostMessageTypes.InitLocal) {
-    replyLanguage = msg.replyLanguage ?? null;
   }
   if (msg.type === HostMessageTypes.ReplyLanguageChanged) {
     replyLanguage = msg.replyLanguage;
@@ -3205,7 +3743,9 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     const pending = pendingLocalMediaPreviewPathAuthorizations.get(msg.requestId);
     if (!pending) return;
     pendingLocalMediaPreviewPathAuthorizations.delete(msg.requestId);
-    if (msg.ok && msg.path) {
+    if (pending.renderer !== currentNativeRenderer()) {
+      pending.reject(new Error("Local media renderer changed"));
+    } else if (msg.ok && msg.path) {
       logger.info("local media preview path authorization OK");
       pending.resolve(msg.path);
     } else {
@@ -3680,21 +4220,20 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
       logger.error("attach-service-port message missing MessagePort");
       return;
     }
-    if (hasDisposedHostResources) {
+    // 重绑由 Main 在同一通道先 Cancel 再 Attach；新端口本身不是解封凭证。
+    const requiresRenderer = msg.clientMode === "desktop-continuous" && msg.scope.kind !== "local";
+    const renderer = requiresRenderer ? currentNativeRenderer() : undefined;
+    if (hasDisposedHostResources || hostIdleProbe || (requiresRenderer && !renderer)) {
       rejectUnavailableAttachedServicePort(port, false);
       return;
     }
-    // Main 重绑时即使取消通知与 CLI 应答交错，也不能让旧探测把新连接重新封住。
-    hostIdleProbe = undefined;
-    const pending: PendingServicePort = { ...msg, port };
+    const pending: PendingServicePort = { ...msg, port, renderer };
     stageServicePort(pending);
-    if (msg.scope.kind === "local" && databaseStartup?.coordinator.snapshot.phase !== "ready") {
-      return;
-    }
     if (msg.scope.kind === "remote") {
       try {
-        // 远端换代前仍需等 registry 的 generation barrier；等待期间 detach 必须作废本实例。
+        // 等待连接期间原页可能已关，不能借用后继唯一页面挂接旧远端。
         await windowRemoteConnectionRegistry.waitForScopedServices(msg.scope);
+        if (renderer && currentNativeRenderer() !== renderer) throw new Error("Remote attachment renderer changed");
       } catch (error) {
         if (pendingServicePorts.get(msg.attachmentId) === pending) cancelStagedPort(msg.attachmentId);
         logger.warn(`failed to prepare remote service port, attachmentId=${msg.attachmentId}`, error);
@@ -3714,23 +4253,28 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
   }
 
   if (msg.type === HostMessageTypes.InitLocal) {
-    if (databaseStartup || hasDisposedHostResources) {
-      port?.close();
+    // InitLocal 不含可撤销的 attachmentId，首屏也必须经 AttachServicePort，守卫已关闭夹带端口。
+    if (databaseStartup || localRuntimeComposition || hasDisposedHostResources) {
       databaseStartup?.coordinator.publish();
+      return;
+    }
+    if (msg.locale) applicationLocale = msg.locale;
+    replyLanguage = msg.replyLanguage ?? null;
+    if (executionRoot) {
+      await startExecutionRoot(localExecutionInit(msg)).catch((error) => failExecution("Execution root startup failed", error));
+      return;
+    }
+    if (executionSurface && (!executionLink || executionLink.closed)) {
+      failExecution("Execution surface requires a live connection");
       return;
     }
     browserBackendIdentity = msg.browserBackendIdentity;
     browserExtensionBackends = msg.browserExtensionBackends ?? [];
-    // 首个窗口与后来的重挂使用同一端口生命周期。无首端口的 InitLocal 也必须建立服务。
-    if (port) {
-      stageServicePort({
-        requestId: `init-local-${randomUUID()}`,
-        attachmentId: `base-${randomUUID()}`,
-        clientMode: "desktop-continuous",
-        scope: { kind: "local" },
-        port,
-      });
-    }
+    // 显式 [] 只关闭重复启动预热。共享库与工作目录准备不能因另一个进程已预热而跳过。
+    const startupTargets = msg.workspacePath
+      ? [{ workspacePath: msg.workspacePath, workspaceIdentity: msg.workspaceIdentity }]
+      : [];
+    const agentWarmupTargets = msg.agentWarmupTargets ?? startupTargets;
     const runtimeComposition = createLocalRuntimeComposition<ServiceCollection>({
       dispose: (services) => disposeServiceResources(services),
       disposeAndWait: (services) => disposeServiceResourcesAndWait(services),
@@ -3739,17 +4283,12 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
     databaseStartup = createHostDatabaseStartup({
       startupId: msg.databaseStartupId,
       cwd: msg.agentSpawnFallbackCwd ?? process.cwd(),
-      workingDirectories:
-        msg.agentWarmupTargets?.map((target) => target.workspacePath) ??
-        (msg.workspacePath ? [msg.workspacePath] : []),
+      workingDirectories: (agentWarmupTargets.length ? agentWarmupTargets : startupTargets)
+        .map((target) => target.workspacePath),
       env: msg.runtimeProcessEnvPatch,
       publish: (state) => {
         parentPort?.postMessage({ type: HostResponseTypes.DatabaseStartupState, state });
-        if (state.phase === "ready" && !hasDisposedHostResources) {
-          for (const pending of pendingServicePorts.values()) {
-            if (pending.scope.kind === "local") publishServicePort(pending);
-          }
-        }
+        if (state.phase === "ready" && !hasDisposedHostResources) publishPendingLocalPorts();
       },
       onFailure: (error) =>
         logger.error(
@@ -3794,8 +4333,14 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
           establishOwner: () => {
             const initializedServices = createLocalServices({
               decorateLocalAgentService,
+              windowResources: executionLink?.resources,
+              windowAgentSurface: executionLink ? (open, current) => {
+                managementSurface = createLocalExecutionSurface(open, current);
+                return managementSurface.service;
+              } : undefined,
               onAppControlServiceCreated: (handle) => {
                 appControlForExtensions = handle;
+                windowAppControl = handle;
               },
               // 插件管理变更在 Window Host 成功返回后重推扩展进程的插件清单（§3.4），
               // 配置与重置另通知该插件的扩展设置订阅者（§16.7）。
@@ -4220,19 +4765,7 @@ parentPort.on("message", async (e: Electron.MessageEvent) => {
         services.register(IExtensionsService, windowHostExtensions.service);
         services.register(IExtensionViewsService, windowHostExtensions.viewsService);
         services.register(IExtensionGrantsService, windowHostExtensions.grantsService);
-        const agentWarmupTargets =
-          msg.agentWarmupTargets && msg.agentWarmupTargets.length > 0
-            ? msg.agentWarmupTargets
-            : msg.workspacePath
-              ? [
-                  {
-                    workspacePath: msg.workspacePath,
-                    ...(msg.workspaceIdentity ? { workspaceIdentity: msg.workspaceIdentity } : {}),
-                  },
-                ]
-              : [];
-        // Main 已把启动预热限制为 active workspace 1 个；Host 必须显式消费这份固定名单，
-        // 不能让后续 task-list observer 再隐式扩大，也不能因失败扫描补位。
+        // 只消费 Main 认领的名单。显式空数组不能再回退 workspacePath 否则第二窗仍会启动 Worker。
         agentWarmupTargets.forEach((target, index) => {
           warmUpZCodeAgent(
             services,

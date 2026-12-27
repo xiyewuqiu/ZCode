@@ -1,8 +1,4 @@
-/**
- * mcp-ui 契约：UI 发起的 MCP 资源读取与工具调用在 agent 侧的处理器接口。
- * 参数与结果形状与 `@zcode/shared` 的 `zcodeMcpReadResource*` / `zcodeMcpUiCallTool*` schema 同构，
- * 由 contract.test 断言两者一致。
- */
+// Agent 侧资源和工具处理器的内部类型。协议入口先用 @zcode/shared schema 校验请求。
 
 import type {
   McpUiPluginScope,
@@ -27,7 +23,7 @@ export interface McpUiReadResourceResult {
   contents: McpUiResourceContent[];
 }
 
-/** 页面发起的 resources/read 结果：无 `_meta`，每项 text 或 blob（base64）二选一。 */
+/** 页面读取结果仅保留内容字段，不转发资源的 `_meta`。 */
 export interface McpUiReadResourceForUiResult {
   contents: Array<Pick<McpUiResourceContent, "uri" | "mimeType" | "text" | "blob">>;
 }
@@ -43,7 +39,7 @@ export interface McpUiCancelCallParams extends McpUiPluginScope {
   callId: string;
 }
 export interface McpUiCancelCallResult {
-  /** false = 没有这个进行中的调用（已完成或尚未接纳）。 */
+  /** false 表示未找到在途调用；取消先到也会登记终态，阻止同一凭证下的迟到调用。 */
   cancelled: boolean;
 }
 
@@ -77,7 +73,7 @@ export interface McpUiSessionAccess extends McpUiResourceSessionAccess {
     args: Record<string, unknown> | undefined,
     options?: { signal?: AbortSignal },
   ): Promise<McpUiCallToolResult>;
-  /** 页面发起的 resources/read（A7）；大小与 mimeType 校验在处理器完成，这里只是端口透传。 */
+  /** 返回原始资源；页面可见字段、大小和 MIME 在处理器中校验。 */
   readResourceForUi(
     serverName: string,
     uri: string,
@@ -86,8 +82,7 @@ export interface McpUiSessionAccess extends McpUiResourceSessionAccess {
 }
 
 /**
- * fail closed：serverName 不在本 session 的 MCP server 表里时抛出，映射为 JSON-RPC -32602。
- * 归属只看 server（任何已连接的 MCP server 都能渲染 MCP App）；pluginId 只用于展示与日志。
+ * 当前会话没有配置该服务器时映射为 -32602。服务器存在不能替代实例凭证和插件绑定校验。
  */
 export class McpUiServerScopeError extends Error {
   readonly code = -32602;
@@ -117,7 +112,7 @@ export class McpUiToolAccessError extends Error {
   }
 }
 
-/** A7：结果超过 8 MiB 或 mimeType 不在白名单时抛出，映射为 JSON-RPC -32001（资源被拒）。 */
+/** 页面读取超过 8 MiB、MIME 不允许或 blob 缺少 MIME 时映射为 -32001。 */
 export class McpUiResourceRejectedError extends Error {
   readonly code = -32001;
   constructor(
@@ -145,7 +140,7 @@ export interface McpUiHandlers extends McpUiResourceHandlers<McpUiSessionAccess>
     params: McpUiCallToolParams,
     options?: { signal?: AbortSignal },
   ): Promise<McpUiCallToolResult>;
-  /** abort 对应 callId 的进行中调用；归属校验同 callTool。 */
+  /** 按会话、实例 token 和 callId 取消，不能影响另一实例的同名调用。 */
   cancelToolCall(
     access: McpUiSessionAccess,
     params: McpUiCancelCallParams,

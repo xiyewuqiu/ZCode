@@ -1,6 +1,6 @@
 # 创建项目前确认信任文件夹
 
-状态：已实现，2026-10-13。Q1–Q3 已逐项确认；用户授权按本方案开发。统一创建入口、恢复确认及交互细节纳入本次变更；验证范围见第 10 节。
+> 状态：共享创建与恢复确认已有实现（2026-12-27）。本文只裁决定稿前的目录确认；[表单布局](./project-editor-dialog-ui.md)、[画像与可选索引](./project-creation-repo-insights.md)、[Hook 持久授权](./workspace-hook-trust-persistent-only.md)分别维护。§9–10 的通过记录限于 2026-10-13，不覆盖后加的画像与索引。
 
 ## 1. Feature Summary
 
@@ -8,7 +8,7 @@
 | ------------- | ------------------------------------------------------------------------------------------ |
 | 已确认需求    | 有源文件夹时，点击「创建项目」后须明确确认信任才创建；本地空项目直接创建                   |
 | 能力 / 变更层 | 项目创建目录确认；presentation、validation、commit-effect；无新增持久化                    |
-| 工作模式      | implemented；先补失败测试，再实现共享创建确认                                              |
+| 实现状态    | 已实现；本文只保留规则、实现入口与历史证据，不表示仍在施工                                              |
 | 源码基线      | `842da373332763dd39fec2bebb4f80c817b410af`                                                 |
 | 主要入口      | `ProjectCreation` → `ProjectEditor.save` → `IProjectService.saveProject`                   |
 | 实施范围      | 创建流程的目录访问确认，涵盖本地与远程，以及复用该流程的桌面、Web/手机入口                 |
@@ -107,31 +107,21 @@ flowchart TD
 
 ## 7. 必须保持的不变量
 
-- 对有源文件夹的创建，用户确认之前，不调用本次创建的 `onBeforeSave`、`saveProject` 或 `addEntry`，不打开 workspace、不启动 Agent。为选择远程目录已由用户触发的连接仍沿用既有流程。
+- 对有源文件夹的创建，确认前不调用本次创建的 `onBeforeSave`、`saveProject` 或 `addEntry`，不因创建打开 workspace 或启动 Agent。用户选择目录引发的远端连接、恢复候选查询及 Host 只读画像可以先发生；它们不授权写入、执行 Hook 或启用索引。
 - 展示的目录、提交的目录和设备一致；不按设备显示名判等，不用本地路径判断远端目录。
 - 单次操作在途时禁止再次创建。复用现有请求代次和显式状态，异步返回后复验，不用延时推测同步完成。
 - 目录在确认期间被删除或失去权限时，由原 Host 校验返回失败，保留草稿；不得为此创建替代目录。
 - 取消不留下项目；远程入口登记失败与项目保存失败必须区分。该方案不新增自动网络重试，也不承诺解决既有 RPC 结果未知问题。
 - 本地多目录、远程单目录、会话 cwd 不变、项目组织态 owner、Hook 精确授权及手机权限边界保持原合同。
 
-## 8. Codegraph Evidence / Graph Delta
+## 8. 实现入口
 
-codegraph 返回当前 checkout 无索引；本次使用 `rg` 与源码核对，未建立索引，也未声称完成图工具的 depth-2 impact 查询。手工追踪覆盖入口、共享编辑器、Host 保存及远程登记两层关键关系。
-
-| Seed                | 已核对的直接调用 / 关键路径                                  |
-| ------------------- | ------------------------------------------------------------ |
-| `ProjectEditor`     | `ProjectCreation`、侧栏编辑入口、`RemoteProjectPicker`       |
-| `ProjectCreation`   | 侧栏新建、`ProjectComposerMenu`                              |
-| `saveProject`       | service schema/目录校验 → repository；远程通过 `hostId` 路由 |
-| `ConfirmDialogHost` | 普通确认包含 window Enter 捕获；不能直接当成显式信任控件     |
-
-Graph drift：原图缺少项目创建目录确认能力；本轮已补入 capability、创建弹窗 surface、确认组件 code seed，以及不改写 Hook Trust 的边界。
-
-已确认 graph delta：目录确认只作用于本次创建；已有使用记录不免确认，本地零目录直接创建，Hook Trust 独立。新增节点的 code seeds 指向共享创建入口和已实现的确认组件。开发授权包含三个创建入口与恢复分支；编辑和添加已有项目保持原行为。
+- [ProjectEditor](../../packages/ui/src/project-sidebar/ProjectEditor.tsx)持有当次草稿、恢复目标、提交与已创建结果；[ProjectFolderTrustDialog](../../packages/ui/src/project-sidebar/ProjectFolderTrustDialog.tsx)只呈现所选设备与目录，返回明确的确认或取消。
+- 目录确认不建立全局信任；即使项目保存成功，也只有满足[独立启用条件](./project-creation-repo-insights.md)的本机新建才发索引请求。恢复原项目不发，已创建后的入口登记重试也不重发。
 
 ## 9. Case Planning
 
-主域为项目 UI、workspace/remote 身份、组织态持久化；Hook 权限作为不变量。formal-proof 当前聚焦会话 turn 组合，本次不扩展其枚举器。
+PCFT01–11 保留为验收场景。表中证据说明最初交付时的覆盖，不是要求恢复已退役的 App 业务单测。
 
 维度：创建/恢复/编辑、0/1/多目录、本地/远端、信任/取消/关闭、待确认/保存/登记重试、Desktop/Web/手机。
 高风险组合：确认与设备/草稿换代、父表单隐藏、双击、保存成功与登记失败、同路径不同设备。
@@ -152,7 +142,7 @@ Graph drift：原图缺少项目创建目录确认能力；本轮已补入 capab
 
 剪枝：不将主题/语言与所有错误状态做全组合；以本地多目录和远端长路径为代表。SSH/WSL/Docker 共用 UI 门禁的部分可复用用例，但真实连接证据分别报告。编辑项目和添加已有远程项目暂作为不变行为；按 Q1/Q2 排除永久目录信任、撤销和配置自动授权。
 
-## 10. 实现与验证
+## 10. 实现与验证（2026-10-13 历史记录）
 
 - `ProjectFolderTrustDialog` 复用 Dialog/Button，独立于全局 Enter 确认框。确认框放在父 DialogContent 的 React 子树内，避免触摸取消的延迟外部点击关闭底层草稿。初始焦点在取消按钮；路径保留原值、支持换行与滚动，设备名显示目标 Host。中英文文案和深浅主题沿用现有系统。
 - `ProjectEditor` 保存闭包固定本次草稿；同步在途标记阻止重复提交，确认完成后复验已有请求代次。隐藏或卸载会取消确认，使尚未返回的远程恢复查询失效。确认状态不持久化。

@@ -21,51 +21,33 @@ export interface SessionSummaryDeriveExtra {
 
 const MAX_PREVIEW_CHARS = 120;
 
-/** 从 ConversationSnapshot + 会话元信息派生 SessionSummary（纯函数，golden 可测）。 */
-export function deriveSessionSummary(
-  snapshot: ConversationSnapshot,
-  extra: SessionSummaryDeriveExtra,
-): SessionSummary {
-  // 最后一条 assistantText row 的文本作预览（≤120 字符）。
-  let lastAssistantPreview: string | undefined;
-  const lastOutcome = extra.lastOutcome;
-  const rows = snapshot.rows.window;
+function latestAssistantPreview(rows: ConversationSnapshot["rows"]["window"]): string | undefined {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     const row = rows[i];
-    if (
-      !lastAssistantPreview &&
-      row &&
-      row.kind === "assistantText" &&
-      row.text.trim().length > 0
-    ) {
-      lastAssistantPreview = row.text.slice(0, MAX_PREVIEW_CHARS);
+    if (row?.kind === "assistantText" && row.text.trim().length > 0) {
+      return row.text.slice(0, MAX_PREVIEW_CHARS);
     }
-    if (lastAssistantPreview) break;
   }
-  const hasBackgroundWork = snapshot.backgroundWorks.some((work) => work.status === "running");
-  // 启动当前执行的输入的 clientId；CLI 只透传，产品规则（如 ZBot 派发不推送）由 Host 判断。
-  const activeInputClientId = snapshot.control.activeWorks.find(
-    (work) => work.kind === "primaryTurn",
-  )?.clientId;
-  // 侧栏工作流运行行的数据：
-  // 同一 snapshot 的 workflowRuns + backgroundWorks 派生，侧栏不必订阅 run 进度。
-  const workflowActivity = deriveSessionWorkflowActivity({
-    workflowRuns: snapshot.workflowRuns,
-    backgroundWorks: snapshot.backgroundWorks,
-  });
-  // workspaceHookReview 由 Hooks Settings 呈现，不降级成 permission/userInput 侧栏徽标。
-  const pending = snapshot.pendingInteractions.find(
-    (interaction) =>
-      interaction.kind === "permission" ||
-      interaction.kind === "userInput" ||
-      interaction.kind === "pluginInstall",
-  );
-  const permissionCount = snapshot.pendingInteractions.filter(
-    (interaction) => interaction.kind === "permission",
-  ).length;
-  const userInputCount = snapshot.pendingInteractions.filter(
-    (interaction) => interaction.kind === "userInput" || interaction.kind === "pluginInstall",
-  ).length;
+  return undefined;
+}
+
+function derivePendingInteractions(
+  interactions: ConversationSnapshot["pendingInteractions"],
+): Pick<SessionSummary, "pendingInteraction" | "pendingInteractionSummary"> {
+  // 徽标以首个可展示的交互为准，计数覆盖全部；workspaceHookReview 由 Hooks Settings 呈现。
+  let pending: (typeof interactions)[number] | undefined;
+  let permissionCount = 0;
+  let userInputCount = 0;
+  for (const interaction of interactions) {
+    if (interaction.kind === "permission") {
+      permissionCount += 1;
+    } else if (interaction.kind === "userInput" || interaction.kind === "pluginInstall") {
+      userInputCount += 1;
+    } else {
+      continue;
+    }
+    pending ??= interaction;
+  }
   // 兼容恢复迁移或归约测试构造的裁剪快照：不能因新增轻量 toolName 投影，
   // 在旧 pending interaction 暂缺 payload 时阻断整个任务列表。
   const pendingPayload = pending?.payload;
@@ -90,6 +72,33 @@ export function deriveSessionSummary(
         }
       : undefined;
   return {
+    ...(pendingInteraction ? { pendingInteraction } : {}),
+    ...(permissionCount > 0 || userInputCount > 0
+      ? { pendingInteractionSummary: { permissionCount, userInputCount } }
+      : {}),
+  };
+}
+
+/** 从 ConversationSnapshot + 会话元信息派生 SessionSummary（纯函数，golden 可测）。 */
+export function deriveSessionSummary(
+  snapshot: ConversationSnapshot,
+  extra: SessionSummaryDeriveExtra,
+): SessionSummary {
+  const lastOutcome = extra.lastOutcome;
+  const lastAssistantPreview = latestAssistantPreview(snapshot.rows.window);
+  const hasBackgroundWork = snapshot.backgroundWorks.some((work) => work.status === "running");
+  // 启动当前执行的输入的 clientId；CLI 只透传，产品规则（如 ZBot 派发不推送）由 Host 判断。
+  const activeInputClientId = snapshot.control.activeWorks.find(
+    (work) => work.kind === "primaryTurn",
+  )?.clientId;
+  // 侧栏工作流运行行的数据：
+  // 同一 snapshot 的 workflowRuns + backgroundWorks 派生，侧栏不必订阅 run 进度。
+  const workflowActivity = deriveSessionWorkflowActivity({
+    workflowRuns: snapshot.workflowRuns,
+    backgroundWorks: snapshot.backgroundWorks,
+  });
+  const interactionFields = derivePendingInteractions(snapshot.pendingInteractions);
+  return {
     sessionId: snapshot.sessionId,
     workspaceId: extra.workspaceId,
     ...(extra.parentSessionId ? { parentSessionId: extra.parentSessionId } : {}),
@@ -102,21 +111,40 @@ export function deriveSessionSummary(
     hasBackgroundWork,
     hasCompactWork: snapshot.control.activeWorks.some((work) => work.kind === "compact"),
     ...(workflowActivity === undefined ? {} : { workflowActivity }),
-    ...(pendingInteraction ? { pendingInteraction } : {}),
-    ...(permissionCount > 0 || userInputCount > 0
-      ? {
-          pendingInteractionSummary: {
-            permissionCount,
-            userInputCount,
-          },
-        }
-      : {}),
+    ...interactionFields,
     ...(snapshot.goal ? { goalStatus: snapshot.goal.status } : {}),
     ...(activeInputClientId ? { activeInputClientId } : {}),
     lastActivityAt: extra.lastActivityAt,
     ...(lastAssistantPreview ? { lastAssistantPreview } : {}),
     createdAt: extra.createdAt,
   };
+}
+
+/** 冷恢复期间只修整本次新派生的摘要，不改写已发布或已预留的旧对象。 */
+function preserveSummaryBaseline(summary: SessionSummary, previous: SessionSummary): void {
+  // 自动标题不能覆盖手动命名；沿用旧标题时也保留旧帧 titleSource 缺席的语义。
+  if (previous.titleSource === "custom" && summary.titleSource !== "custom") {
+    summary.title = previous.title;
+    summary.titleSource = previous.titleSource;
+  } else if (!summary.title && previous.title) {
+    summary.title = previous.title;
+    if (previous.titleSource === undefined) delete summary.titleSource;
+    else summary.titleSource = previous.titleSource;
+  }
+  if (previous.createdAt > 0 && summary.createdAt > previous.createdAt) {
+    summary.createdAt = previous.createdAt;
+  }
+  if (!summary.lastAssistantPreview && previous.lastAssistantPreview) {
+    summary.lastAssistantPreview = previous.lastAssistantPreview;
+  }
+  // 历史尚未水合时的 draft 不能把已有会话变回草稿，三个同源字段一起沿用基线。
+  if (summary.phase === "draft" && previous.phase !== "draft") {
+    summary.phase = previous.phase;
+    summary.sessionEnded = previous.sessionEnded;
+    if (summary.goalStatus === undefined && previous.goalStatus !== undefined) {
+      summary.goalStatus = previous.goalStatus;
+    }
+  }
 }
 
 /** 两条 summary 是否等价（conflation：等价则不产 delta）。 */
@@ -168,50 +196,12 @@ export class SessionsIndexProjection {
       workspaceId: this.workspaceId,
       ...extra,
     });
-    const prev = this.summaries.get(summary.sessionId);
-    // 降级防御（stored→live 切换窗口）：冷恢复的 live 投影在 hydration 补齐
-    // meta 之前 title 为空、record 时间可能被 resume 重置——store 种子里的
-    // 稳定字段不得被降级值覆盖（否则侧栏表现为"原会话消失、冒出新任务"）。
-    if (prev) {
-      // sessions-index 读侧要区分“存储/协议物理标题”和“用户显式重命名”。
-      // 冷恢复 live 投影在 hydration 补齐前可能只有 default/generated 标题；旧 seed 若已是
-      // custom，不得被这类自动标题降级，否则侧边栏会把用户手动标题闪回生成标题。
-      if (prev.titleSource === "custom" && summary.titleSource !== "custom") {
-        summary.title = prev.title;
-        summary.titleSource = prev.titleSource;
-      } else if (!summary.title && prev.title) {
-        summary.title = prev.title;
-        // 旧 store seed 的 titleSource 可缺省；冷投影的
-        // default 只是暂态值。保住标题时也要保住“字段缺省”，否则
-        // summariesEqual 会产生一帧无产品变化的 upsert。
-        if (prev.titleSource === undefined) {
-          delete summary.titleSource;
-        } else {
-          summary.titleSource = prev.titleSource;
-        }
-      }
-      if (prev.createdAt > 0 && summary.createdAt > prev.createdAt) {
-        summary.createdAt = prev.createdAt;
-      }
-      if (!summary.lastAssistantPreview && prev.lastAssistantPreview) {
-        summary.lastAssistantPreview = prev.lastAssistantPreview;
-      }
-      // 冷恢复的 live 投影在 hydration 完成前 phase 是初始 draft。
-      // 会话一旦有过真实内容就不可能退回 draft；若用它覆盖非 draft 基线，
-      // 打开一个历史任务就会广播一帧「completedSuccess→draft」纯降级 delta，
-      // UI 列表行状态被清空、对应 workspace 列表整体重查（表现为"点开任务列表重新加载"）。
-      // phase/sessionEnded/goalStatus 同窗口同源，一并保基线。
-      if (summary.phase === "draft" && prev.phase !== "draft") {
-        summary.phase = prev.phase;
-        summary.sessionEnded = prev.sessionEnded;
-        if (summary.goalStatus === undefined && prev.goalStatus !== undefined) {
-          summary.goalStatus = prev.goalStatus;
-        }
-      }
+    const previous = this.summaries.get(summary.sessionId);
+    if (previous) {
+      preserveSummaryBaseline(summary, previous);
+      if (summariesEqual(previous, summary)) return [];
     }
-    if (prev && summariesEqual(prev, summary)) return [];
-    this.summaries.set(summary.sessionId, summary);
-    return [{ op: "session.upserted", session: summary }];
+    return this.commitUpsert(summary);
   }
 
   /** 直接放入一条 summary（冷启动/无 live projection 的 store 会话）。 */
@@ -224,7 +214,10 @@ export class SessionsIndexProjection {
    * 返回 delta 供 publisher 推进 seq，并通知已经在线的列表订阅者。
    */
   insertSeedIfMissing(summary: SessionSummary): SessionsIndexDelta[] {
-    if (this.summaries.has(summary.sessionId)) return [];
+    return this.summaries.has(summary.sessionId) ? [] : this.commitUpsert(summary);
+  }
+
+  private commitUpsert(summary: SessionSummary): SessionsIndexDelta[] {
     this.summaries.set(summary.sessionId, summary);
     return [{ op: "session.upserted", session: summary }];
   }

@@ -14,6 +14,14 @@ zcode hooks trust status --workspace /absolute/path/to/project --json
 
 无参数进入 TUI。`--prompt`/`-p` 必须带非空文本；不要把 `-p` 当作无需值的开关，也不要用裸位置参数替代 prompt。`app-server` 是协议服务入口，不是批量任务的普通问答命令。
 
+### 查看帮助
+
+- `zcode --help` 或 `zcode help` 查看进程命令和参数；`--locale zh-CN`、`--locale en-US` 切换语言。两种帮助入口都先于工作目录检查和 Provider 准备返回，`zcode --locale zh-CN help --workflow-mode onDemand` 与同参数的 `--help` 显示相同内容。
+- `zcode commands inspect <name>`、`zcode skills inspect <name>` 可查看具体条目，`zcode hooks trust --help` 查看工作区信任操作。
+- `Slash Commands` 列出独立 TUI 当前模式下的内置候选，不扫描项目。TUI 的 `/help` 和 `zcode -p "/help"` 还会列出已发现的自定义命令。`/help <command>` 可查用法和别名，别名不单列。
+- 默认关闭动态工作流，`/dwf` 仍可查看和取消已有运行。用 `zcode --workflow-mode onDemand --help` 查看启用后的 `/workflow`。`zcode plan` 管理[工作区共享计划](../../../../docs/specs/dynamic-workflow-plan.md)，不是 `/plan`；切换独立 TUI 权限模式用 `/mode plan`。
+- `zcode --enhance "草稿"` 只输出增强结果。独立 TUI 中的 `/enhance <草稿>` 或 Ctrl+P 将结果放回编辑框，不自动提交。
+
 ## 接入已运行的执行服务
 
 ```sh
@@ -29,7 +37,7 @@ zcode --standalone -p "在本进程中执行并等待结果"
 - 挂接 TUI 展示服务会话状态、待审批数和近期已落盘的问答；`/resume` 列出服务会话，`/resume <id>` 切换，`/continue` 选择最近的独立任务。分叉与工作流父任务可独立恢复，不把子代理、辅助对话当成最近任务。未指定会话时，首次提交才创建；缺少创建能力时先展示服务选择器。退出只断开本观察者，不停止任务。`--read-only` 只能观察已有会话；服务未授予输入能力或指定的是 Agent 驱动的子会话时也只读。在原授权端处理审批。当前接入只支持文本，不接受本地 `--attach <path>` 附件、切换模式、目标或本地工具启动参数；`attach` 子命令不是 `--attach`。
 - 恢复请求不能混入其他子命令。终端在同一连接协商 `sessions.resume`，按快照水位补读最近的事件；服务返回 `eventEpoch` 时，终端在后续每页读取时带回同一代际标识，不能跨实例续读或重发历史。旧服务只有 `sessions/read` 时会标明只取得已有投影。已协商恢复失败、事件缺口或身份冲突时停止该连接，重新挂接核对，不另建会话。独立 TUI 的 `--resume` / `--continue` 从原 App 恢复并读取历史，不把恢复命令提交给模型。
 - 服务模式 `-p` **只返回准入回执，不等于任务完成**，`--json` / `--output-format json` 含 `sessionId`、`commandId` 和 `status`；需要最终回答请挂接观察，或事先选择独立一次性模式。结果未知时记录命令标识、到原服务核对，勿把失败退出当成未执行；不支持 `stream-json`。
-
+- 终端在 `/v1/hello` 声明协议区间 `[1, 2]`，只接受区间内的协商版本。v1 可列举、观察及按 `input.write` 向已有会话提交，不能创建；v2 创建并提交首条输入必须同时授予 `sessions.write` 和 `input.write`。缺能力时不发该写请求，非交互报错退出。终端不发 `sessions/stop`，退出、取消等待和重连都不停止任务；v2 的停止操作需要原执行 ID，不能拿 turn ID 代替。
 - `--service --list-sessions` 是非交互发现入口，只协商 `sessions.read`，输出服务返回的最近一页中的独立任务（`--json` 为 `{ "sessions": [...] }`），不启动 TUI、不恢复也不创建会话。它不能混用子命令、恢复或提交参数。`tui` 与 `-p` / `--target` 是不同入口，不能混用。裸一次性输入不变。
 - 已挂接 TUI 断线或出现事件缺口后，手动 `/reconnect` 仅重连最后成功绑定的会话；不重选最近任务，不重发任何输入。切换失败、未绑定或有请求在途时不可重连。原只读、已被拒写、写入结果未知时，新连接仍只读；结果未知保留原命令号供核对。新连接必须重新协商，不能把已使用的恢复能力或代际校验静默降级。
 
@@ -51,8 +59,7 @@ zcode --standalone -p "在本进程中执行并等待结果"
 - `input.write` 表示能请求准入，不是持有会话写权。只能向本次连接已绑定的当前会话发送；收到与请求 ID 匹配的 HTTP 403 `fault.sessionResident.readonly` 后，本次终端只读，保留观察与会话选择，不查账、不重发、不借其他连接写入。非交互返回 `1`。无关联的错误不能据此推断未提交。
 - 终端退出先撤销本地写入口，再取消观察和未决 HTTP 等待。迟到的回调不再发布；请求已发但未确认时只报告原命令号。HTTP v1 没有主动注销握手的接口，服务端连接写权由服务端在注销或到期、在途操作结算后回收，退出终端不代表立即可由另一个连接接管。
 - `-p` 不能把 `/resume` 或 `/continue` 当模型输入；用 `--resume <id>` 或 `--continue` 加正文。独立模式用 `zcode --standalone --resume sess_example -p "/fork latest"` 在既有父会话上分叉；不指定父会话不新建空壳。挂接模式可恢复已存在的分叉，但本版 External API 不支持创建分叉，`/fork` 直接拒绝，不调用本地 App。独立恢复若返回其他会话 ID，立即关闭该实例，不向其提交。
-
-- 独立 `-p` 的 `/fork` 与 `/rewind fork`（含前导空白）同样要求已有父会话；恢复或分叉命令不能被误发成普通输入。服务内已有分叉可直接挂接，不以文本模拟分叉。
+- 服务模式的 `attach <sessionId>` 和 `--resume <sessionId>` 要用原始会话 ID，含空白的参数会在握手前被拒绝。独立 `-p` 的 `/fork` 与 `/rewind fork`（含前导空白）同样要求已有父会话；恢复或分叉命令不能被误发成普通输入。
 - 验收：启动环境残缺或握手失败，不进入本地 App；列举只发 hello 与 list；原连接派发前无请求 ID 的过期拒绝与派发中带请求 ID 的过期分开处理，后者只查原键，查不明即封写。会话 ID 不接受空白归一化后的假匹配。断线后只接受显式重连，新连接同会话换代不拼旧行，旧端或重连失败不能恢复写入。
 
 ## 参数
@@ -66,6 +73,7 @@ zcode --standalone -p "在本进程中执行并等待结果"
 - `--json`：命令支持时输出 JSON；并非所有子命令或错误路径都返回 JSON。
 - `--output-format text|json|stream-json`：控制普通 prompt 的输出，优先于 `--json`。
 - `--workflow-mode disabled|onDemand|alwaysOn`：用于独立 prompt、target、TUI 和 `plan run`；默认 `disabled`。例如 `zcode plan run release --workflow-mode onDemand --json`。其他 `plan` 子命令不接受此参数。`plan run` 消费真实工作流进度，标准输出只由计划命令写一次，不混入普通 prompt 的结果或事件流。
+- 在 `plan` 子命令中，只有 `plan run` 通过 `runPrompt` 执行工作流，启动时与独立 `--prompt` 共用内置和个人 Provider 配置。全局选项可放在 `plan` 前或 `plan` 与 `run` 之间。`plan show`、`plan validate` 和其他不执行工作流的计划操作不加载 Provider；`help`、`--help`、`--version` 也不加载，即使参数中带有 `plan run`。
 - `--memory-bench`：仅配合 `--prompt`，开启自动记忆提取并等待提取结束；须先启用记忆。
 - `--total-tokens-reminder on|off`：用于 prompt、target 和 TUI，默认 `off`。打开后 system 末尾带固定的 token 预算行，收集输入附件时附带剩余量提醒；只控制提醒，不限制实际用量。只对本次启动有效，不写入会话，`app-server` 拒绝此参数。`--resume` / `--continue` 恢复的会话，system 跟随 prompt 快照：关闭时写下的会话在下次压缩或换模型前不带预算行，打开时写下的会话在此之前保留预算行；剩余量提醒按本次参数收集。
 - `--agent-always-background on|off`：用于 prompt、target 和 TUI，默认 `on`。打开时 Agent 工具没有 `run_in_background` 参数，子代理总在后台运行，结果经完成通知在之后的回合送回；关闭时回到可选 `run_in_background`、省略时前台运行的形态。只对本次启动有效，不写入会话，`app-server` 拒绝此参数；同一进程里模型用 CreateSession 新建的根会话不继承它，按缺省开启。规则见 [07-subagent.md](../design/v2/tool/07-subagent.md)「ZCode 当前实现」。不论开关取值，`--prompt` 与 `--target` 都等后台工作（Agent、Bash、workflow）结束、通知回合跑完后才输出结果并退出，不设超时，见 [自动化](13-automation.md)。

@@ -710,6 +710,227 @@ describe("Agent Team registry ownership across generations", () => {
   });
 });
 
+describe("Agent Team registration and versioned plan", () => {
+  it("AT21: publication, recapture, cancellation and completion belong to the original registration", () => {
+    const { registry, team, children } = projectionFixture();
+    const first = task("a");
+    let old!: ReturnType<typeof team.captureExecution>;
+    let previous!: RuntimeTaskSnapshot;
+    let event!: ReturnType<typeof team.withEventFact>;
+    const unsubscribe = registry.subscribe(() => {
+      unsubscribe();
+      previous = registry.get("a")!;
+      old = team.captureExecution(identity);
+      event = team.withEventFact(lifecycle(SessionEventType.SubagentSpawned));
+      registry.remove("a");
+      registry.register(first);
+    });
+    const registration = registry.register(first);
+    expect(registration).toBe(old.registration);
+    expect(registration).not.toBe(registry.agentTeamRegistration("a"));
+    expect(() => team.captureExecution(old)).toThrow(/coordinator/i);
+    expect(() => team.captureExecution({ ...identity, registration: old.registration })).toThrow(/coordinator/i);
+    const work = { all: vi.fn(() => ({})) };
+    children.push({ ...identity, registry: work, branchGeneration: 0, delegation: old });
+    const current = registry.get("a")!;
+    registry.update("a", () => ({ ...previous, status: "killed" }));
+    registry.update("a", () => ({ ...previous, status: "completed" }));
+    registry.register({ ...previous, status: "completed" });
+    expect(registry.get("a")).toBe(current);
+    expect(readAgentTeamEventFact(team.withEventFact(event))).toBeUndefined();
+    expect(team.snapshot().members).toMatchObject([{ status: "running" }]);
+    expect(work.all).not.toHaveBeenCalled();
+    expect(JSON.stringify(old)).not.toContain("registration");
+  });
+
+  it.each(["completed", "failed", "killed"] as const)("AT22: only the original cold %s fact rolls back a mixed Windows path", async (status) => {
+    const { registry, team, transcript } = projectionFixture();
+    const outputFile = "C:\\runs/team-a/output.txt";
+    transcript.set("a", outputFile);
+    const prior = task("a", { outputFile, status, notified: true, executionId: undefined, restoredFromRunMetadata: true });
+    const running = task("a", { outputFile: "C:\\runs\\team-a\\output.txt",
+      traceContext: { sessionId: parent, traceId: createTraceId(), attributes: { resumed: true } } });
+    registry.register(running, { ...prior, parentSessionId: other });
+    expect(registry.get("a")).toBeUndefined();
+    registry.register(running, prior);
+    const pending = registry.waitForTerminal("a");
+    registry.register({ ...prior });
+    expect(registry.get("a")?.status).toBe("running");
+    registry.register(prior);
+    expect(await pending).toBeUndefined();
+    expect(registry.get("a")).toMatchObject({ outputFile, status, restoredFromRunMetadata: true, notified: true });
+    expect(team.snapshot().members).toEqual([]);
+    const sendMessage = vi.fn<NonNullable<SubagentPort["sendMessage"]>>().mockResolvedValue({ status: "success", messageId: "ok" });
+    await team.bind({ launch: vi.fn(), run: vi.fn(), sendMessage }).sendMessage!({
+      sessionId: parent, to: "a", parentToolCallId: "retry", message: "Continue",
+      workingDirectory: "root", workspaceRoot: "root", trace: { sessionId: parent, traceId: createTraceId() },
+    });
+    expect(sendMessage).toHaveBeenCalledOnce();
+    registry.remove("a");
+    registry.register(running, { ...prior });
+    registry.register(prior);
+    expect(registry.get("a")?.status).toBe("running");
+    registry.update("a", (entry) => ({ ...entry, status: "killed" }));
+    registry.register(prior);
+    expect(registry.get("a")?.status).toBe("killed");
+    expect(registry.get("a")?.restoredFromRunMetadata).toBeUndefined();
+  });
+
+  it("AT23: serializes file claims, binds dependency evidence to its original generation and keeps parked work live", () => {
+    const { team, registry } = projectionFixture();
+    registry.register(task("a"));
+    registry.register(task("b", { childSessionId: other }));
+    const a = team.captureExecution(identity);
+    const b = team.captureExecution({ agentId: "b", executionId: "run-b", sessionId: other });
+    const initial = team.snapshot().plan;
+    const assigned = team.assignWork(a, initial.version, { files: ["src\\a.ts"], dependsOn: [] });
+    expect(() => team.assignWork(b, initial.version, { files: [], dependsOn: [] })).toThrow(/version changed/i);
+    expect(() => team.assignWork(b, assigned.version, { files: ["src/./a.ts"], dependsOn: [] })).toThrow(/claimed/i);
+    expect(() => team.assignWork(b, assigned.version, { files: ["../outside"], dependsOn: [] })).toThrow(/relative/i);
+    expect(() => team.assignWork(b, assigned.version, { files: [], dependsOn: ["missing"] })).toThrow(/dependency/i);
+    const waiting = team.assignWork(b, assigned.version, { files: ["src/b.ts"], dependsOn: ["a"] });
+    expect(() => team.assignWork(a, waiting.version, { files: [], dependsOn: ["b"] })).toThrow(/cycle/i);
+    registry.update("a", (entry) => ({ ...entry, parked: true }));
+    const parked = team.snapshot().plan;
+    expect(parked.version).not.toBe(waiting.version);
+    expect(parked.tasks).toMatchObject([
+      { taskId: "a", status: "running", parked: true, files: ["src/a.ts"] },
+      { taskId: "b", blockedBy: ["a"], dependsOn: [{ taskId: "a", executionId: "run-a", status: "blocked" }] },
+    ]);
+    expect(() => team.assignWork(b, parked.version, { files: ["src/a.ts"], dependsOn: [] })).toThrow(/claimed/i);
+    registry.update("a", (entry) => ({ ...entry, parked: false }));
+    registry.update("a", (entry) => ({ ...entry, status: "completed" }));
+    const resolved = team.snapshot().plan;
+    expect(resolved.tasks[1]).toMatchObject({ blockedBy: [], dependsOn: [{ status: "completed" }] });
+    expect(resolved.tasks[0]?.terminalEvidence).toMatchObject({ source: "registry", status: "completed" });
+    expect(Object.isFrozen(resolved.tasks[1]?.dependsOn)).toBe(true);
+    registry.remove("a");
+    registry.register(task("a", { status: "completed" }));
+    const replaced = team.snapshot().plan;
+    expect(replaced.teamVersion).toBe(resolved.teamVersion);
+    expect(replaced.version).not.toBe(resolved.version);
+    expect(replaced.tasks.find((row) => row.taskId === "b")).toMatchObject({ blockedBy: ["a"], dependsOn: [{ status: "stale" }] });
+    expect(() => team.assignWork(b, resolved.version, { files: [], dependsOn: [] })).toThrow(/version changed/i);
+    registry.update("b", (entry) => ({ ...entry, status: "completed" }));
+    expect(team.snapshot().plan.complete).toBe(false);
+    expect(resolved.tasks[1]?.blockedBy).toEqual([]);
+  });
+
+  it("AT24: stale patches cannot restore claims, and only an original rollback restores dependency evidence", () => {
+    const { team, registry } = projectionFixture();
+    registry.register(task("a"));
+    registry.register(task("b", { childSessionId: other }));
+    const a = team.captureExecution(identity);
+    const b = team.captureExecution({ agentId: "b", executionId: "run-b", sessionId: other });
+    const first = team.assignWork(a, team.snapshot().plan.version, { files: ["old.ts"], dependsOn: [] });
+    const stale = registry.get("a")!;
+    team.assignWork(a, first.version, { files: ["new.ts"], dependsOn: [] });
+    registry.update("a", () => ({ ...stale, parked: true }));
+    const current = team.snapshot().plan;
+    expect(current.tasks[0]?.files).toEqual(["new.ts"]);
+    expect(first.tasks[0]?.files).toEqual(["old.ts"]);
+    expect(() => team.assignWork(b, current.version, { files: ["x/../C:/file"], dependsOn: [] })).toThrow(/relative/i);
+    if (process.platform === "win32") {
+      expect(() => team.assignWork(b, current.version, { files: ["NEW.ts"], dependsOn: [] })).toThrow(/claimed/i);
+    }
+    registry.register(task("collision"));
+    expect(() => team.assignWork(b, team.snapshot().plan.version, { files: ["new.ts"], dependsOn: [] })).toThrow(/conflict/i);
+    registry.remove("collision");
+    team.assignWork(b, team.snapshot().plan.version, { files: [], dependsOn: ["a"] });
+    const original = registry.update("a", (entry) => ({ ...entry, status: "completed" }))!;
+    const done = team.snapshot().plan;
+    registry.register(task("a", { executionId: "resume", traceContext: {
+      sessionId: parent, traceId: createTraceId(), attributes: { resumed: true },
+    } }), original);
+    expect(team.snapshot().plan.tasks[1]?.dependsOn[0]?.status).toBe("stale");
+    registry.register(original);
+    expect(registry.agentTeamRegistration("a")).not.toBe(a.registration);
+    expect(team.snapshot().plan).toEqual(done);
+    expect(() => team.captureExecution(a)).toThrow(/coordinator/i);
+  });
+
+  it("AT23: a failed prerequisite releases its file but cannot prove downstream completion", () => {
+    const { team, registry } = projectionFixture();
+    registry.register(task("a"));
+    registry.register(task("b", { childSessionId: other }));
+    const a = team.captureExecution(identity);
+    const b = team.captureExecution({ agentId: "b", sessionId: other, executionId: "run-b" });
+    team.assignWork(a, team.snapshot().plan.version, { files: ["work.ts"], dependsOn: [] });
+    registry.update("a", (entry) => ({ ...entry, status: "failed" }));
+    const plan = team.assignWork(b, team.snapshot().plan.version, { files: ["work.ts"], dependsOn: ["a"] });
+    expect(plan.tasks[1]).toMatchObject({ files: ["work.ts"], blockedBy: ["a"] });
+    registry.update("b", (entry) => ({ ...entry, status: "completed" }));
+    expect(team.snapshot().plan).toMatchObject({ complete: false, tasks: [
+      { terminalEvidence: { status: "failed" } }, { blockedBy: ["a"], terminalEvidence: { status: "completed" } },
+    ] });
+  });
+});
+
+describe("Agent Team coordinator exit", () => {
+  it("AT19: reconciles only abandoned registrations after owner cleanup, without hiding the close error", async () => {
+    const { registry, team } = projectionFixture();
+    registry.register(task("a", { parked: true, messageSink: { send: vi.fn() } }));
+    registry.register(task("b", { childSessionId: other }));
+    registry.register(task("c", { childSessionId: createSessionId("third-child") }));
+    registry.register(task("foreign", { parentSessionId: other }));
+    registry.register(task("work", { type: "local_bash" }));
+    const original = team.captureExecution(identity);
+    const watch = team.watchExecution(original);
+    const waiting = registry.waitForTerminal("a");
+    const background = registry.waitForBackgroundRequest("a");
+    const failure = new Error("owner cleanup failed");
+    const close = vi.fn(async () => {}).mockImplementationOnce(async () => {
+      expect(team.activeMember(original)?.parked).toBe(true);
+      registry.update("b", (current) => ({ ...current, status: "killed" }));
+      registry.remove("c");
+      registry.register(task("c", { childSessionId: createSessionId("third-child") }));
+      throw failure;
+    });
+    const port = team.bind({ launch: vi.fn(), run: vi.fn(), close });
+    try {
+      await expect(port.close!()).rejects.toBe(failure);
+      expect(team.activeMember(original)).toBeUndefined();
+      expect(watch.signal.aborted).toBe(true);
+      expect(await waiting).toMatchObject({ status: "lost" });
+      expect(await background).toBeUndefined();
+      for (const key of ["parked", "messageSink", "outputFile", "completedAt"]) {
+        expect(registry.get("a")).not.toHaveProperty(key);
+      }
+      registry.update("a", (current) => ({ ...current, status: "completed" }));
+      expect(team.snapshot().completionEvidence).toMatchObject({
+        status: "incomplete", completed: 0, unsuccessful: 1, running: 1, lost: 1,
+      });
+      expect(team.snapshot().tasks[0]).not.toHaveProperty("terminalEvidence");
+      expect(registry.get("b")?.status).toBe("killed");
+      await port.close!();
+      expect(close).toHaveBeenCalledTimes(2);
+      for (const id of ["c", "foreign", "work"]) expect(registry.get(id)?.status).toBe("running");
+    } finally {
+      watch.dispose();
+    }
+  });
+
+  it("AT20: a restarted coordinator never infers live members from old metadata or completed siblings", async () => {
+    const { registry, team, transcript, readMetadata, metadata } = projectionFixture();
+    for (const id of ["a", "b", "c", "missing"]) transcript.set(id, `${id}.txt`);
+    readMetadata.mockResolvedValueOnce(metadata)
+      .mockResolvedValueOnce({ ...metadata, childSessionId: other, status: "running" })
+      .mockResolvedValueOnce({ ...metadata, childSessionId: createSessionId("third-child"), status: "parked" })
+      .mockResolvedValueOnce(undefined);
+    const cold = await team.recoverSnapshot();
+    expect(cold.completionEvidence).toMatchObject({ status: "incomplete", running: 0, lost: 2, completed: 1 });
+    expect(cold.historyComplete).toBe(false);
+    expect(cold.tasks.filter((row) => row.terminalEvidence)).toHaveLength(1);
+    expect(cold.members.every((row) => row.source === "history" && !row.executionId)).toBe(true);
+    expect(registry.all()).toEqual({});
+    expect(team.snapshot().members).toEqual([]);
+    registry.register(task("b", { childSessionId: other }));
+    const live = team.snapshot(new Map([["b", { ...metadata, childSessionId: other }]]));
+    expect(live.completionEvidence).toMatchObject({ status: "running", running: 1, completed: 0 });
+    expect(live.tasks[0]).not.toHaveProperty("terminalEvidence");
+  });
+});
+
 describe("default runtime Agent Team wiring", () => {
   it("AT02: reopens real child metadata without replay, then SendMessage resumes the same member once", async () => {
     const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-agent-team-"));
@@ -750,6 +971,10 @@ describe("default runtime Agent Team wiring", () => {
       const first = getRuntimeAgentTeam(runtime)!.snapshot();
       expect(first.coordinator).toMatchObject({ sessionId: parent, workspaceIdentity: outputRootDir });
       expect(first.members).toMatchObject([{ status: "completed", parentToolCallId: "delegate" }]);
+      expect(first.plan).toMatchObject({ teamVersion: first.version, complete: true, tasks: [{
+        executionId: first.members[0]?.executionId, parked: false, files: [], dependsOn: [],
+        terminalEvidence: { source: "registry", status: "completed" },
+      }] });
       const member = first.members[0]!;
       await runtime.close();
       runtime = open();

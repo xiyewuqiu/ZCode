@@ -312,6 +312,66 @@ describe("workflow concurrency governor — 桶与闸门（决策 34）", () => 
     expect(order).toEqual(["A", "B", "A"]);
   });
 
+  it.each(["tryAcquire", "acquire"] as const)(
+    "observer.%s 每轮插队仍立即放行，但不抢 A、B 的轮转次序",
+    async (method) => {
+      const { governor, admitNow } = makeGovernor(1);
+      let active = admitNow("A");
+      const enqueue = (run: string) =>
+        track(governor.admit(run, KEY_A, new AbortController().signal));
+      const a1 = enqueue("A");
+      const a2 = enqueue("A");
+      const b1 = enqueue("B");
+      const b2 = enqueue("B");
+
+      // A 先持槽，A、B 都有积压。每次都让主代理最后释放，真正开闸时仍应轮到后继。
+      for (const next of [b1, a1, b2, a2]) {
+        const admission = governor.observer()[method]!({ model: MODEL_A });
+        expect(governor.snapshot(KEY_A)?.inFlight).toBe(2);
+        const main = await admission;
+        expect(main).toBeDefined();
+        active.release();
+        await flush();
+        expect(next.settled).toBe(false);
+        main!.release();
+        await flush();
+        expect(next.ticket).toBeDefined();
+        active = next.ticket!;
+      }
+      active.release();
+      expect(governor.snapshot(KEY_A)).toMatchObject({ inFlight: 0, waiters: 0 });
+    },
+  );
+
+  it.each(["耗尽", "取消后重排"])("中间的 B 队列%s，仍从 C 接着轮转", async (mode) => {
+    const { governor, admitNow } = makeGovernor(1);
+    const first = admitNow("A");
+    const enqueue = (run: string, signal = new AbortController().signal) =>
+      track(governor.admit(run, KEY_A, signal));
+    const a = enqueue("A");
+    const b = enqueue("B");
+    const c = enqueue("C");
+    const controller = new AbortController();
+    const pending = mode === "取消后重排" ? enqueue("B", controller.signal) : undefined;
+    first.release();
+    await flush();
+    expect(b.ticket).toBeDefined();
+
+    if (pending) {
+      controller.abort(new Error("cancel B"));
+      await flush();
+      expect(pending.error).toBe(controller.signal.reason);
+    }
+    const remaining = pending ? [c, a, enqueue("B")] : [c, a];
+    b.ticket!.release();
+    for (const next of remaining) {
+      await flush();
+      expect(next.ticket).toBeDefined();
+      next.ticket!.release();
+    }
+    expect(governor.snapshot(KEY_A)).toMatchObject({ inFlight: 0, waiters: 0 });
+  });
+
   it("signal abort 把等待者移出队列并以 signal.reason reject", async () => {
     const { governor, admitNow } = makeGovernor(1);
     const first = admitNow("A");

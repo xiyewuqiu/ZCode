@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished as afterCurrentTest } from "vitest";
 import {
   createMessageId,
   createRootTraceContext,
@@ -7,13 +7,15 @@ import {
   type MessageWithParts,
   type ModelCompletePayload,
   type ModelInputMessage,
+  type ModelRequestPayload,
   type ModelToolContract,
   type ModelUsage,
 } from "@zcode/contracts";
 import { zcodeModelCacheObservationSchema } from "@zcode/shared";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
-import { createTestModelFactory } from "./test-runtime-model.js";
+import { createTestInputFormat, createTestModelFactory } from "./test-runtime-model.js";
+import { parsePromptSnapshot } from "../src/runtime/helpers/prompt-snapshot.js";
 import {
   CACHE_PREFIX_HEAD_MESSAGE_LIMIT,
   computeCachePrefixFingerprint,
@@ -319,6 +321,82 @@ describe("ModelCacheObservationTracker", () => {
 });
 
 describe("主轮 ModelComplete 缓存观测", () => {
+  it.each(["on", "off"] as const)("按最终媒体投影计算指纹（streaming=%s）", async (modelStreaming) => {
+    const sessionId = createSessionId();
+    const eventStore = createTestSessionEventStore();
+    const prefixes: ReturnType<typeof computeCachePrefixFingerprint>[] = [];
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { modelStreaming, titleGeneration: { enabled: false } },
+      {
+        eventStore,
+        modelFactory: createTestModelFactory({
+          properties: { inputFormat: createTestInputFormat({ supportsImage: false }), supportsMidConversationSystem: true },
+          generateText: async (request, { model }) => {
+            const head = request.messages.filter((message) => message.role !== "system").slice(0, 2);
+            expect(JSON.stringify(head)).toContain("does not support image input");
+            prefixes.push(computeCachePrefixFingerprint({ model, messages: request.messages, tools: request.tools ?? [] }));
+            return { text: "done", finishReason: "stop", usage: { inputTokens: 80, cacheReadTokens: 17 } };
+          },
+        }),
+      },
+    );
+    afterCurrentTest(() => runtime.close());
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    owner.messageHistory.addUser([
+      { type: "image", mediaType: "image/png", dataUrl: "data:image/png;base64,AAAA" },
+      { type: "text", text: "historical attachment" },
+    ], { source: "real_user" });
+    await runtime.executeTurn("inspect");
+    const events = await eventStore.getEvents(sessionId);
+    const request = events.find((event) => event.type === SessionEventType.ModelComplete)?.payload as ModelCompletePayload;
+    expect(prefixes).toHaveLength(1);
+    expect(request.cacheObservation).toMatchObject({ ...prefixes[0], cacheReadTokens: 17 });
+    expect(lastModelCacheObservation(owner)).toEqual(request.cacheObservation);
+    expect(request.cacheHit).toBeUndefined();
+    expect(events.find((event) => event.type === SessionEventType.TurnComplete)?.payload)
+      .toMatchObject({ cacheStats: { lastCacheHit: true, cacheReadTokens: 17 } });
+  });
+
+  it("只重放合法快照的 system 原文和缓存标记，不从坏记录恢复部分前缀", () => {
+    const message = {
+      role: "system", content: [{ type: "text", text: "  stable\r\n" }],
+      cacheControl: { type: "ephemeral", ttl: "1h", scope: "org" },
+    };
+    const snapshot = { model: baseModel, system: [message] };
+    expect(parsePromptSnapshot(snapshot)).toEqual(snapshot);
+    expect(parsePromptSnapshot({ cleared: true })).toBeNull();
+    expect(parsePromptSnapshot({ ...snapshot, system: [] })).toBeUndefined();
+    expect(parsePromptSnapshot({ ...snapshot, model: { ...baseModel, modelId: " " } })).toBeUndefined();
+    for (const malformed of [
+      { content: [] }, { content: [null] }, { content: [{ type: "text", text: 1 }] },
+      { content: [{ type: "tool_reference", toolName: "Read" }] }, { toolCalls: [] },
+      { cacheControl: {} }, { cacheControl: { type: "ephemeral", ttl: "2h" } },
+      { cacheControl: { type: "ephemeral", scope: "session" } },
+    ]) {
+      expect(parsePromptSnapshot({ ...snapshot, system: [message, { ...message, ...malformed }] })).toBeUndefined();
+    }
+  });
+
+  it("跳过手动压缩只保留窗口估算，不收取模型用量或清空主请求观测", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const eventStore = createTestSessionEventStore();
+    const runtime = createTestAgentRuntime(sessionId, { titleGeneration: { enabled: false } }, { eventStore });
+    onTestFinished(() => runtime.close());
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    owner.messageHistory.addUser("nothing to compact yet");
+    const before = recordModelCacheObservation(owner, {
+      cachePrefix: fingerprint(), traceContext: createRootTraceContext({ sessionId }), usage: { cacheReadTokens: 7 },
+    });
+    await runtime.executeTurn("/compact");
+    const events = await eventStore.getEvents(sessionId);
+    expect(events.find((event) => event.type === SessionEventType.CompactCompleted)?.payload)
+      .toMatchObject({ status: "skipped", preCompactTokenCount: expect.any(Number) });
+    expect(events.find((event) => event.type === SessionEventType.TurnComplete)?.payload).toMatchObject({ tokenCount: 0 });
+    expect(events.some((event) => event.type === SessionEventType.ModelRequest)).toBe(false);
+    expect(lastModelCacheObservation(owner)).toBe(before);
+  });
+
   it("相同前缀压缩后重新起算；另一个 Runtime 的前缀基线不受影响", async () => {
     const runtimes = [createSessionId(), createSessionId()].map((id) =>
       createTestAgentRuntime(id, {}, { eventStore: createTestSessionEventStore() }),
@@ -390,7 +468,14 @@ describe("主轮 ModelComplete 缓存观测", () => {
     onTestFinished(() => runtime.close());
     await runtime.executeTurn("first");
     await runtime.executeTurn("second");
-    const main = (await eventStore.getEvents(sessionId))
+    const events = await eventStore.getEvents(sessionId);
+    // V4 只保留 ModelRequest 的执行身份，不从发出请求之后已切换的会话配置推断。
+    const requests = events
+      .filter((event) => event.type === SessionEventType.ModelRequest)
+      .map((event) => event.payload as ModelRequestPayload)
+      .filter((request) => request.querySource === "main_turn");
+    expect(requests).toMatchObject([baseModel, next]);
+    const main = events
       .filter((event) => event.type === SessionEventType.ModelComplete)
       .map((event) => event.payload as ModelCompletePayload)
       .filter((request) => request.querySource === "main_turn");

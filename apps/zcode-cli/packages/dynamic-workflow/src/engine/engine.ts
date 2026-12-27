@@ -227,14 +227,22 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
       markSettled: (failure) => {
         this.runSettled = true;
         if (failure !== undefined) this.runFailure = failure;
-        // 闸门随结算永久打开：还挂在次序表上的释放动作一律放掉，否则脚本那侧的 promise
-        // 永不兑现（沙箱会被关掉，但同进程跑脚本的装配就此挂死）。
-        this.replaySettleOrder.open();
+        // 用户停止、脚本失败和提前完成都不经过模型错误入口。先封住所有会话端口，
+        // 否则首条取消事件的观察者还能向尚未轮到的兄弟提交结果或停驻问题。
+        try {
+          this.driver.beginSettlement?.();
+        } finally {
+          // 修复原因（2026-12-27）：驱动收尾抛错也不能永久挂住 replay 的释放动作。
+          this.replaySettleOrder.open();
+        }
       },
       abortInFlight: (error, emitCancelled) => {
-        this.scheduler.abortInFlight(error, emitCancelled);
-        // 停在留白上的分支与在飞 ask 同一笔拒绝：结算之后没有什么可以再补全它。
-        this.holes.rejectAll(error);
+        try {
+          this.scheduler.abortInFlight(error, emitCancelled);
+        } finally {
+          // 单个 driver 取消失败也不能让等补全的分支悬挂。
+          this.holes.rejectAll(error);
+        }
       },
       resolveSettled: (settlement) => this.settledDeferred.resolve(settlement),
     };
@@ -571,8 +579,9 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
     const next = Math.max(1, Math.floor(maxConcurrency));
     if (next === previous.maxConcurrency) return false;
     const caps: Caps = { maxConcurrency: next };
-    this.caps = caps;
+    // 修复原因（2026-12-27）：持久化失败不能提前增加调度额度，否则同值重试也会被误判为无变化。
     this.journal.updateRunCaps(this.runId, caps);
+    this.caps = caps;
     this.record({ type: "run-caps-changed", runId: this.runId, caps, previous });
     if (next > previous.maxConcurrency) this.scheduler.pumpAll();
     return true;

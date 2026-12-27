@@ -14,7 +14,7 @@ import {
   REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE, WORKSPACE_SESSION_GENERATION_CHANGED_ERROR_CODE,
 } from "@zcode/shared";
 import type {
-  ContextStatusSnapshot, GitFileChange, ModelSelection, PromptEnhanceExternalEvidenceProvider,
+  GitFileChange, ModelSelection, PromptEnhanceExternalEvidenceProvider,
   PromptEnhanceIndexStatus, PromptEnhanceRequest,
   ZCodeWorkspaceModelMessage, ZCodeWorkspaceModelTool, ZCodeWorkspaceModelToolCall,
 } from "@zcode/shared";
@@ -27,7 +27,6 @@ import type { IPromptEnhancerService } from "./promptEnhancer.js";
 
 const log = createServiceLogger("prompt-enhancer");
 const SLICE_MAX_CHARS = 8_000;
-const SLICE_PAGE_BYTES = 128 * 1024;
 const SLICE_SCAN_BYTES = 4 * 1024 * 1024;
 const DIFF_FILE_LIMIT = 3;
 const NO_MODEL_MESSAGE =
@@ -110,7 +109,8 @@ function modelFailure(error: unknown): never {
 }
 
 function indexFailure(error: unknown): "index_disabled" | "unavailable" {
-  if (isDisconnected(error)) throw error;
+  // 修复原因（2026-12-27）：共享层统一捕获状态探测异常，身份不符和断连仍须终止原请求，不能假装只是缺索引。
+  if (error instanceof EnhanceFailure || isDisconnected(error)) throw error;
   const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
   return code === "index_disabled" ||
     (error instanceof Error && /^(?:workspace index is disabled\b|index_disabled\b)/iu.test(error.message))
@@ -123,18 +123,34 @@ function createStatusReader(service: CreatePromptEnhancerServiceOptions["context
   const expectedHost = project && remoteHostIdFromWorkspaceIdentity(project);
   // 同路径关开后仍能读到 ready 快照，且最后完成时间可能没变。绑定的是开关代，不是时间或构建代。
   const readEnablement = service.readIndexEnablementId?.bind(service, workspacePath);
-  const initialEnablement = readEnablement?.();
+  let initialEnablement: string | undefined;
+  let initialEnablementReadFailure: "index_disabled" | "unavailable" | undefined;
+  if (readEnablement) {
+    try {
+      initialEnablement = readEnablement();
+    } catch (error) {
+      // 修复原因（2026-12-27）：初始授权代读取异常不能绕过索引降级；断连仍必须终止，普通故障固定为 unavailable。
+      initialEnablementReadFailure = indexFailure(error);
+    }
+  }
   let connection = request.remoteSessionId?.trim();
   let owner: string | undefined;
   const matches = (path: string) => path && isEnhanceWorkspacePath(path) && !relative(workspacePath, path);
-  return async (): Promise<PromptEnhanceIndexStatus | undefined> => {
-    if (!service.listIndexStatuses) return "unavailable"; // 旧 getStatus 可能建库。
-    let snapshots: ContextStatusSnapshot[];
-    try {
-      snapshots = await service.listIndexStatuses([workspacePath], { startIndexing: false });
-    } catch (error) {
-      return indexFailure(error);
+  const assertOriginalEnablement = (): void => {
+    if (!readEnablement) return;
+    // 修复原因（2026-12-27）：关开、删除或服务释放都可能在只读状态返回前发生；任何原代失配都必须终止。
+    const current = readEnablement();
+    if (current !== initialEnablement) {
+      throw new EnhanceFailure("prompt_enhance_index_authorization_changed");
     }
+  };
+  return async (): Promise<PromptEnhanceIndexStatus | undefined> => {
+    if (initialEnablementReadFailure) return initialEnablementReadFailure;
+    assertOriginalEnablement();
+    // 修复原因（2026-12-27）：请求已在模型选择前冻结为未启用时，不能再读冷摘要把旧索引借给本轮。
+    if (readEnablement && !initialEnablement) return "index_disabled";
+    if (!service.listIndexStatuses) return "unavailable"; // 旧 getStatus 可能建库。
+    const snapshots = await service.listIndexStatuses([workspacePath], { startIndexing: false });
     const snapshot = snapshots?.[0];
     if (!snapshot) return "unavailable";
     const identity = snapshot.workspaceIdentity?.trim() ?? "";
@@ -153,12 +169,7 @@ function createStatusReader(service: CreatePromptEnhancerServiceOptions["context
     }
     owner ??= host;
     connection ||= session;
-    if (readEnablement) {
-      // 异步读摘要或统计期间也可能被撤权。只复核原代，绝不向新代重试同一草稿。
-      const current = readEnablement();
-      if (!current || !initialEnablement) return "index_disabled";
-      if (current !== initialEnablement) return "unavailable";
-    }
+    assertOriginalEnablement();
     return classifyPromptEnhanceIndexStatus(snapshot);
   };
 }
@@ -182,45 +193,56 @@ async function readSlice(
   const path = await resolveWorkspaceFile(files, workspacePath, file);
   signal.throwIfAborted();
   if (!path) return { text: "context_tool_path_outside_workspace: file_path must stay inside the workspace." };
-  let remaining = SLICE_SCAN_BYTES;
-  let offset = 0;
+
+  // 修复原因（2026-12-27）：跨次 readTextFile 分页会把不同句柄的 bytesRead、总大小和截断标志拼成假 EOF。
+  // 单次有界读取让正文与边界事实来自同一个 Host 句柄；模型只拿到实际读到的完整行。
+  const page = await files.readTextFile({ path, offset: 0, length: SLICE_SCAN_BYTES });
+  signal.throwIfAborted();
+  const validByteFacts = Number.isSafeInteger(page.bytesRead) && page.bytesRead >= 0 &&
+    Number.isSafeInteger(page.totalBytes) && page.totalBytes >= 0 &&
+    page.bytesRead <= page.totalBytes && page.bytesRead <= SLICE_SCAN_BYTES;
+  if (page.path !== path || page.offset !== 0 || !validByteFacts ||
+      (page.truncated && page.bytesRead >= page.totalBytes) ||
+      (!page.truncated && page.bytesRead < page.totalBytes)) {
+    return { text: "Unexpected file page; range unverified." };
+  }
+  if (page.isBinary) return { text: clampEnhanceText(`File is binary: ${file}`, SLICE_MAX_CHARS) };
+
+  const truncated = page.truncated || page.bytesRead < page.totalBytes;
+  const content = truncated ? page.content.slice(0, page.content.lastIndexOf("\n") + 1) : page.content;
+  if (!content && truncated) {
+    return { text: "Read budget exhausted before a complete requested line. This is not EOF; leave the range unverified." };
+  }
+
+  const lines = content.split(/\r?\n/u);
+  if (!content || content.endsWith("\n")) lines.pop();
   let line = 0;
   let body = "";
-  let eof = false;
-  let size: number | undefined;
-  // readTextFile 默认只返回文件前缀。分页只推进到完整换行，避免跨页 UTF-8/CRLF 被误读为新行或 EOF。
-  scan: while (remaining > 0) {
-    const length = Math.min(SLICE_PAGE_BYTES, remaining);
-    const page = await files.readTextFile({ path, offset, length });
-    signal.throwIfAborted();
-    size ??= page.totalBytes;
-    // 不同文件、错页和跨改写拼出的内容不能沿用原请求的行号、文件名和引用权限。
-    if (page.path !== path || page.offset !== offset || page.totalBytes !== size ||
-        page.bytesRead > length || (page.truncated && !page.bytesRead)) {
-      return { text: "Unexpected file page; range unverified." };
-    }
-    remaining -= page.bytesRead;
-    if (page.isBinary) return { text: clampEnhanceText(`File is binary: ${file}`, SLICE_MAX_CHARS) };
-    const content = page.truncated ? page.content.slice(0, page.content.lastIndexOf("\n") + 1) : page.content;
-    if (!content && page.truncated) break;
-    const lines = content.split(/\r?\n/u);
-    if (!content || content.endsWith("\n")) lines.pop();
-    for (const text of lines) {
-      if (line + 1 >= start) {
-        const part = `${body ? "\n" : ""}${line + 1}: ${text}`;
-        if (body.length + part.length > SLICE_MAX_CHARS) break scan;
-        body += part;
+  let bodyTruncated = false;
+  const marker = "\n…（截断）";
+  const bodyLimit = truncated ? SLICE_MAX_CHARS - marker.length : SLICE_MAX_CHARS;
+  for (const text of lines) {
+    if (line + 1 >= start) {
+      const part = `${body ? "\n" : ""}${line + 1}: ${text}`;
+      if (body.length + part.length > bodyLimit) {
+        bodyTruncated = true;
+        break;
       }
-      if (++line === end) break scan;
+      body += part;
     }
-    if (!page.truncated) { eof = true; break; }
-    offset += Buffer.byteLength(content);
+    if (++line === end) break;
   }
-  if (!body) return { text: eof
-    ? clampEnhanceText(`File ${file} has ${line} lines; start_line=${start} is past EOF.`, SLICE_MAX_CHARS)
-    : "Read budget exhausted before a complete requested line. This is not EOF; leave the range unverified." };
-  const header = `File: \`${file}:${start}-${line}\`${line < end ? (eof ? " (EOF)" : " (truncated)") : ""}\n`;
-  return { text: header.length + body.length <= SLICE_MAX_CHARS ? header + body : body, range: { start, end: line, body } };
+
+  if (!body) return { text: truncated
+    ? "Read budget exhausted before a complete requested line. This is not EOF; leave the range unverified."
+    : clampEnhanceText(`File ${file} has ${line} lines; start_line=${start} is past EOF.`, SLICE_MAX_CHARS) };
+  const factTruncated = truncated || bodyTruncated;
+  const suffix = factTruncated ? " (truncated)" : line < end ? " (EOF)" : "";
+  const header = `File: \`${file}:${start}-${line}\`${suffix}\n`;
+  const text = header.length + body.length + (factTruncated ? marker.length : 0) <= SLICE_MAX_CHARS
+    ? header + body + (factTruncated ? marker : "")
+    : body + (factTruncated ? marker : "");
+  return { text, range: { start, end: line, body } };
 }
 
 function isWorkspaceChange(root: string, change: GitFileChange): boolean {
@@ -303,7 +325,7 @@ export function createPromptEnhancerService(options: CreatePromptEnhancerService
       : isDisconnected(error) ? SERVICE_UNAVAILABLE : "prompt_enhance_failed",
     async prepare(request, signal) {
       const { requestId, workspacePath, workspaceIdentity, remoteSessionId } = request;
-      // 模型选择也会等待 IO；等它返回才取开关代，会把等待期间的关开误当作本请求原有的授权。
+      // 修复原因（2026-12-27）：模型选择也会等待 IO；必须先固定授权代，再等待模型返回，避免等待期间的关开被当成本请求授权。
       const readIndexStatus = createStatusReader(contextService, request);
       const view = await modelSelection.getView().catch(modelFailure);
       signal.throwIfAborted();

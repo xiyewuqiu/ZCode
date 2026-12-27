@@ -1,8 +1,4 @@
-/**
- * mcp-ui 资源契约（）：resources/list、resources/templates/list 与订阅。
- * 与 `contract.ts` 分开是为了让主契约保持在公开方法上限内；处理器接口经 extends 合成。
- */
-/** UI 请求的归属范围：会话 + MCP server（归属真相）+ pluginId（只做展示 / 日志；非插件 server 时等于 serverName）。 */
+/** 请求必须匹配实例绑定的会话、插件和服务器；提供工作区时还须核对工作区身份。 */
 export interface McpUiPluginScope {
   workspace?: { workspacePath: string; workspaceIdentity?: string };
   instance: import("@zcode/shared/mcp-apps").McpAppInstance;
@@ -37,7 +33,7 @@ export interface McpUiResourceSubscriptionParams extends McpUiPluginScope {
   generation: number;
   uri: string;
 }
-/** 订阅者身份 = sessionId | scopeId | generation；会话关闭按 `sessionId|` 前缀清理。 */
+/** 订阅键按会话、实例 token（scopeId）和代际隔离，支持按会话或实例前缀清理。 */
 export function buildMcpUiSubscriberKey(
   sessionId: string,
   scopeId: string,
@@ -45,6 +41,7 @@ export function buildMcpUiSubscriberKey(
 ): string {
   return `${sessionId}|${scopeId}|${generation}`;
 }
+/** 只解析键的结构；通知投递前还须校验凭证及当前服务器连接。 */
 export function parseMcpUiSubscriberKey(
   key: string,
 ): { sessionId: string; scopeId: string; generation: number } | null {

@@ -272,8 +272,10 @@ Authoring prompt constraints:
   `script`, `name`, `args`, or `resumeFromRunId` according to its schema. Otherwise, do not call
   `Workflow` for authoring-only requests.
 
-TODO: add the model-facing workflow creation tool schema after the CLI creation flow stabilizes. The
-launch tool schema is intentionally separate from the authoring command.
+The model-facing `Workflow` tool contract is implemented and documented in the next section. It is
+separate from the removed `/workflow create` authoring command: the command history above describes
+script authoring, while `Workflow` validates a source, persists inline scripts, and launches the
+runtime through `WorkflowPort`.
 
 ## Built-in Workflow Tool
 

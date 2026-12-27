@@ -52,6 +52,8 @@ interface Delivery {
   host: ElectronUtilityProcess | null;
   dispatchId: string;
   requestSeq: number;
+  expectedAttempt: number;
+  targetTaskId?: string;
 }
 
 const DISPOSE_FORCE_KILL_MS = 1_500;
@@ -76,6 +78,8 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
   let exited = false;
   let disposePromise: Promise<void> | null = null;
   const deliveries = new Map<string, Delivery>();
+  // 取消驻留 Host 的空闲探测时可同步收到 exit，不能再把刚失联的进程当成有效收件人。
+  const exitedHosts = new WeakSet<ElectronUtilityProcess>();
   // 此序号仅在当前 scheduler 的 FIFO 通道内单调递增，不能替代 Main → Host 的独立投递号。
   let lastRequestSeq = 0;
   const postToScheduler = (message: MainToSchedulerMessage): void => {
@@ -95,17 +99,22 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
       ...result,
       type: "cron-dispatch-result",
       requestSeq: route.requestSeq,
+      expectedAttempt: route.expectedAttempt,
     });
   };
 
   const settleLostDeliveries = (source?: ElectronUtilityProcess): void => {
+    if (source) exitedHosts.add(source);
     // 回投可能触发新一轮派发，退出事件不能消费回调期间新增的路由。
     for (const [runId, route] of [...deliveries]) {
       if (source && route.host !== source) continue;
       settle(route, {
         runId,
         ok: false,
-        error: "Execution host disconnected before acknowledgment; outcome unknown.",
+        // host 只在进入 postMessage 前赋值，选址重入退出时仍可证明尚未发送。
+        ...(route.host
+          ? { error: "Execution host disconnected before acknowledgment; outcome unknown." }
+          : { error: "Cron dispatch cancelled before delivery", failureKind: "transient" as const }),
       });
     }
   };
@@ -118,13 +127,27 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
       deps.logger[level](`[cron-scheduler] ${msg.message}`);
       return;
     }
+    if (msg.type === "cron-dispatch-cancel") {
+      const route = deliveries.get(msg.runId);
+      if (route && route.requestSeq === msg.requestSeq && route.expectedAttempt === msg.expectedAttempt) {
+        deliveries.delete(msg.runId);
+      }
+      return;
+    }
     if (msg.type !== "cron-dispatch-request" || typeof msg.runId !== "string" || !msg.runId) return;
     // 缺号时无法关联回执，必须在选 Host 和触发执行前拒绝，不能退化为仅按 runId 派发。
-    if (!Number.isSafeInteger(msg.requestSeq) || msg.requestSeq <= lastRequestSeq) return;
+    if (!Number.isSafeInteger(msg.expectedAttempt) || msg.expectedAttempt < 0 ||
+        !Number.isSafeInteger(msg.requestSeq) || msg.requestSeq <= lastRequestSeq) return;
     lastRequestSeq = msg.requestSeq;
     if (deliveries.has(msg.runId)) return;
     // 裁决目标时会同通道撤销空闲探测，可能同步重入；必须在裁决前占住 runId。
-    const route: Delivery = { host: null, dispatchId: randomUUID(), requestSeq: msg.requestSeq };
+    const route: Delivery = {
+      host: null,
+      dispatchId: randomUUID(),
+      requestSeq: msg.requestSeq,
+      expectedAttempt: msg.expectedAttempt,
+      targetTaskId: msg.targetTaskId,
+    };
     deliveries.set(msg.runId, route);
     const notDispatched = (error: string) =>
       settle(route, { runId: msg.runId, ok: false, failureKind: "transient", error });
@@ -144,7 +167,7 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
       return;
     }
     if (deliveries.get(msg.runId) !== route) return;
-    if (!route.host) {
+    if (!route.host || exitedHosts.has(route.host)) {
       notDispatched("no matching execution host available");
       return;
     }
@@ -183,6 +206,13 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
     handleCronRunResult(source, { dispatchId, ...result }) {
       const route = deliveries.get(result.runId);
       if (!route || route.host !== source || route.dispatchId !== dispatchId) return;
+      // 绑定会话回包不能指向另一任务。矛盾回执不证明未执行，不能据此换 Host 重发。
+      if ((route.targetTaskId && [result.taskId, result.sessionId].some((id) => id && id !== route.targetTaskId)) ||
+          (result.taskId && result.sessionId && result.taskId !== result.sessionId) ||
+          (!result.ok && (result.taskId || result.sessionId))) {
+        settle(route, { runId: result.runId, ok: false, error: "Cron delivery target mismatch; outcome unknown." });
+        return;
+      }
       settle(route, result);
     },
     handleHostExit: settleLostDeliveries,

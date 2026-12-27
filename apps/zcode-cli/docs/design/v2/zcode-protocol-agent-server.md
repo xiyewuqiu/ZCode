@@ -32,6 +32,20 @@ zcode app-server --stdio
   -> createZCodeApp / AgentRuntime / SessionStore
 ```
 
+## CLI 执行准入
+
+```text
+stdio → 连接代际、驻留与删除屏障 → CommandInbox（同一实例）
+  V4 普通命令 / 旧 session 写 / 已准入队首提升 → 目标会话 FIFO → 原操作 → 原回执或错误 → 释放
+  停止、后台取消、交互答复 → 原目标控制路径，不等普通写或整轮模型完成
+```
+
+- `session/create` 有预留 ID 时与该会话的首发和配置排同一个 FIFO，否则与 V4 无预留创建共享全局位。已占用的创建 ID 仍立即报原冲突，不把 ID 当重试凭证。`session/send`、`compact`、`goal` 写入、`fork`（父会话）、`setModel`、`setThoughtLevel`、`setMode` 在 Inbox 内执行原操作；保留旧附件、CAS、快照、结构化错误，不转译成 V4 ACK，不在操作内递归排队。不同会话可并行。
+- `goal/show` 是查询；`goal/pause` 必须能中断当前轮，和 `session/stop` 一样先固定原目标，不能改投新轮。后台取消和审批应答不排普通写。`resume`、`close`、重启与卸载仍由原生命周期所有者管理，不能持 FIFO 等自身排空。换代封写时等待者不得开始副作用，失败也必须释放排位。
+- 旧 `send`、`compact` 和 `goal` 写有显式 `inputId` 时，按会话与输入号复用 Inbox 在途和有界终态表，旧回执与 V4 命令键隔离。同键、同方法与同业务参数跟随原结果（包括错误），变更正文或操作返回冲突；重读的 CAS 水位、临时鉴权不构成新意图。没有输入号的每次调用是新操作，JSON-RPC `id`、`queryId` 与会话 ID 均非幂等键。旧回执不另建持久账本；淘汰、卸载或重启后不保证重放，结果未知不得自动重发。V4 仍按原键查账、重试。
+- 仅显式 `editUserQuery` + `replacementKind=createSelectionSideSession` 可在编辑分支携带 `residentChildBindingId`。沿原信封保留命令号、准入摘要和本次绑定号；分支裁剪成功后才创建并绑定 child，确认后仅向 child 首发。`blocked` 仍返回父会话与预览，不创建、不绑定、不发输入，也不取消从未准入的父输入。换绑定号重试不重做创建。
+- 验收：混合旧写、V4 写与队首提升不能超车；同号并发与终态重试只执行一次，异载荷冲突、异常释放、重启封写、独立会话和控制通路均可单独验证；编辑转副屏分别验证成功和阻断。
+
 ## stdio 输出边界
 
 `app-server --stdio` 与 `agent-server --stdio` 的 stdout 是严格的 ZCode Protocol NDJSON
@@ -83,6 +97,7 @@ stateDiagram-v2
 - Host 立即使旧协议失效，但 stderr 保持收集至流关闭或有界 drain；exit 报告在 drain 后
   绑定原 runtime 身份与首次原因。正常 EOF 宽限 1800ms，进程树强杀仍受原总预算约束。
   CLI 的 E2E coverage 可额外预留 500ms 写盘，Host 沿用 coverage EOF 窗口。
+- 每次 stdio sink 接入生成一个 connection epoch；入口必须把 server 返回的 `isCurrentConnection` guard 注入 NDJSON transport。旧连接的 EOF、迟到请求、响应和 outbox 不能关闭、写入或污染新 generation；连接替换只撤销连接拥有的订阅和反向请求，不取消已提交命令。
 - Host 按既有按需机制创建新 generation，不自动重发用户命令。手机 attachment 断开
   不触发共享 CLI 退出；desktop continuous / mobile replayable 的 owner 和恢复语义不变。
 
@@ -93,6 +108,7 @@ stateDiagram-v2
 
 - session: `create`、`resume`、`list`、`read`、`messages`、`events`、`subscribe`、`send`、`stop`、`setModel`、`setThoughtLevel`、`setMode`、`close`
 - `session/releaseUnderDirectory { directory }`：选出 cwd（`record.workspace.workspacePath`）位于该目录内的全部驻留会话。任一会话忙（驻留阻塞工作、待处理交互或排队命令，与彻底删除数据的判定相同）时全部不卸载，返回 `{ released: [], busy }`；否则全部做驻留去激活，返回 `{ released, busy: [] }`。不删除持久会话，不发 `session.removed`。Host 删除受管 worktree 前使用（`docs/git/worktree.md` §8.3），随 `worktreeCwd` 能力提供。
+- `session/list`：`workspace` 与 `sessionIds` 过滤保持身份隔离；未提供 `limit` 时服务端默认最多返回 50 条，显式 limit 再截断合并后的驻留与持久列表。列表不会为了发现条目激活冷会话。
 - workspace: `readState`
 - process: `childProcesses`——返回 MCP tracker 内存里仍有存活进程的 MCP 子进程 `{ pid, serverName, mcpSource, pluginName? }`。纯内存、无 I/O；`pluginName` 来自 `plugin:<name>:<key>` 命名空间，官方插件由 host CLI 注入的 MCP（如 `node_repl`）按 `OFFICIAL_PLUGIN_DEFINITIONS.hostMcpServerNames` 反查。桌面资源管理器用它把 Host 侧 `ps` 进程树上的 pid 归到内置 / 社区插件（见桌面仓库 `docs/electron/resource-manager.md`），CPU/内存采样不在 CLI 内完成。
 - blocking request: 后续由 `interaction/requestPermission`、`interaction/requestUserInput` 通过 server-to-client request 扩展

@@ -335,7 +335,7 @@ Agent part 也不会被改写。旧行为因此把这些 child 永久投影为 r
 
 「登记表里没有它」还有第二种来源：本进程里父会话 runtime 被常驻池回收（无订阅 10 分钟、超过 16 个常驻
 session）后重新打开。进程没有变，而原来只按进程启动时间判断遗留，这种 Agent 于是被当成本进程的正常 Agent，
-已停止的后台 Agent 被启动回执判回 running（修复原因 2026-11-24，ZCT-2124781830852980736）。
+已停止的后台 Agent 被启动回执判回 running（修复原因（2026-11-24）：ZCT-2124781830852980736）。
 
 后台启动记录指 `part.metadata.background` 为 `true` 的 Agent part，身份与输出文件也从同一个 part 的
 结构化字段读，见「Transcript 与 Resume」；有这些字段时对账不解析启动回执文本。没有这些字段的旧 part（升级前写下）
@@ -432,7 +432,7 @@ fork 会话：新 record + 新 runtime（登记表为空）── 复制来的�
   旧 part 按原来的逻辑找，对账也用同一个函数：先用启动回执的 `output_file:` 行，读不到再按当前存储配置推算
   `<outputRootDir>/<父会话>/<agentId>`（`readLegacySubagentRunMetadata`）。
 - 后台启动（`part.metadata.background`；旧 part 是启动回执前缀）与结构化的 `async_launched` 输出同义：父 tool part 的 completed
-  只表示「已启动」，终态看 child 的最后结果，没有就是 `lost`。修复原因：之前冷查询里 child 已失败的
+  只表示「已启动」，终态看 child 的最后结果，没有就是 `lost`。修复原因（2026-12-27）：之前冷查询里 child 已失败的
   后台 Agent 被显示为 success。
 - 区分「被崩溃中断」与「已有终态、只是通知没送达」的持久化事实是 Agent 输出目录里的 `metadata.json`：
   启动与 SendMessage 恢复时写 `running`，parked 时写 `parked`、开始新的一轮时写回 `running`，完成、失败、停止时
@@ -606,7 +606,7 @@ fork 路径例外：fork child 使用父 agent 的精确 tool array，同时继�
       owner close）收口为 killed，或被停止后又被恢复成另一次执行；终态事件由 `stopTask` 写（后台执行另发 killed
       通知），不补写 `failed`。
       SendMessage 恢复放回的若是按 `metadata.json` 重建的快照，它带 `restoredFromRunMetadata` 标记：子代理目录
-      不把它当作本实例的任务记录（见「上一代 runtime 遗留的 Agent」）。修复原因（2026-11-24，终审）：没有标记时
+      不把它当作本实例的任务记录（见「上一代 runtime 遗留的 Agent」）。修复原因（2026-11-24）：终审：没有标记时
       它被当作「有记录」，恢复失败的 Agent 不去读 `metadata.json`，停在工具调用上的又显示成 running。
     - 被停止时的结果：前台、后台启动的 Agent 结果是 `ToolCancelled`（`Subagent was stopped by user`）；SendMessage
       返回结构化失败（见「SendMessage 当前范围」）。其他失败照旧抛出原错误。
@@ -660,12 +660,12 @@ background subagent：
 6. 通过 `<task-notification>` 把 status、summary、output file、usage、worktree 信息重新送进主会话。
 7. 停止标记 killed，通知带停止者（`SubagentStopOptions.initiator`：TaskStop 传 `model`，App 停止传 `user`，系统路径不传）；其他异常标记 failed。failed notification 必须从异常 cause 链取最接近 provider 的原始 message：summary 写成 `Agent "<description>" failed: <原文>`，不翻译、不映射错误码，失败原因也不写进 `<result>`；failed 的 `<result>` 只放本次运行的部分报告（见上文后台终态通知）。
    - 收尾顺序（后台完成、失败）：执行有结果后（child 自己结束时 child runtime 已开始关闭，收尾不等关闭完；中止时不等 child，见「子代理自己的后台工作」），在同一段同步代码里先确认 registry 里仍是本次执行、还没有终态，再认领终态（completed 或 failed），再把通知放进 main 的命令队列；之后写结果文件（`output.txt`、`task.output`、`metadata.json`），最后写 `BackgroundTaskCompleted`、`SubagentStopped`。停止入口用同一个规则，见下面「停止的顺序」。
-     - 先认领的一方赢，没认领到的一方什么都不写。child 已结束、收尾还没认领时被停止：停止入口认领 killed，收尾直接返回。收尾先认领：停止入口返回 not running（TaskStop 得到 not running，App 的停止不起作用），之后照常收到完成或失败通知。修复原因：原来先写文件再认领，写文件期间被停止时两边都写文件，registry 是 killed，`metadata.json` 却可能是 completed。
+     - 先认领的一方赢，没认领到的一方什么都不写。child 已结束、收尾还没认领时被停止：停止入口认领 killed，收尾直接返回。收尾先认领：停止入口返回 not running（TaskStop 得到 not running，App 的停止不起作用），之后照常收到完成或失败通知。修复原因（2026-12-27）：原来先写文件再认领，写文件期间被停止时两边都写文件，registry 是 killed，`metadata.json` 却可能是 completed。
      - 认领和入队在同一段同步代码里：`-p` 的退出判断（registry 没有运行中的后台任务、命令队列为空）看到终态时，一定也看到排着的通知；按 registry 判断的读取方（executor 的后台任务追踪器、`TaskOutput`）看到终态时，任务已经 notified。
      - 读取方不等文件：`TaskOutput` 在终态时用 registry（completed 的结果，failed、killed 的 `error`），按有没有取值，不按是否为空：报告为空也用 registry。原因：恢复过的 agent 沿用同一个 `output.txt`，文件里可能还是上一次运行的内容。两者都没有时（冷恢复重建的快照）才读文件。main 按通知里的 `<output-file>` 读文件时，文件可能还没写完，结果以通知为准，后果与写文件失败相同。
-     - 一次执行只走一条收尾：完成收尾抛出的写入错误不再转进失败收尾。写 completed 或 failed 文件失败时只记 warn 日志（`event: subagent.artifacts_failed`，带 `background: true` 和 `status`），终态、通知、终态事件照常，最后再抛出写入错误；这时 `metadata.json` 停在写入前的状态（`running` 或 `parked`），对账时按 transcript 里这次运行的通知认为已通知。`output.txt` 可能不存在，也可能还是上一次运行（SendMessage 恢复前）的内容，通知的 `<output-file>` 读到的就是它，这次的结果以通知为准。修复原因：原来写 failed 文件失败时直接抛错，任务一直停在 running（parked 时还一直带 parked），main 收不到通知，`-p` 一直等，界面一直显示运行中；写 completed 文件失败时按 failed 收尾，已经完成的运行被报成失败，失败原因是写入错误。
+     - 一次执行只走一条收尾：完成收尾抛出的写入错误不再转进失败收尾。写 completed 或 failed 文件失败时只记 warn 日志（`event: subagent.artifacts_failed`，带 `background: true` 和 `status`），终态、通知、终态事件照常，最后再抛出写入错误；这时 `metadata.json` 停在写入前的状态（`running` 或 `parked`），对账时按 transcript 里这次运行的通知认为已通知。`output.txt` 可能不存在，也可能还是上一次运行（SendMessage 恢复前）的内容，通知的 `<output-file>` 读到的就是它，这次的结果以通知为准。修复原因（2026-12-27）：原来写 failed 文件失败时直接抛错，任务一直停在 running（parked 时还一直带 parked），main 收不到通知，`-p` 一直等，界面一直显示运行中；写 completed 文件失败时按 failed 收尾，已经完成的运行被报成失败，失败原因是写入错误。
      - 这些收尾全部结束前 SendMessage 不恢复，见「SendMessage 当前范围」。
-   - 停止的顺序（`stopTask`）：在同一段同步代码里认领 killed；后台任务随即取消 child，并把 killed 通知放进 main 的命令队列；之后写停止产物（`output.txt`、`task.output`、`metadata.json` 写 `stopped`），最后写 `BackgroundTaskCompleted`（后台任务）和 `SubagentStopped`。写停止产物失败、通知没能入队时，事件照常写，最后再抛出错误。前台任务没有通知，顺序不变：写停止产物、写 `SubagentStopped` 之后才取消 child。修复原因：原来后台任务认领 killed 之后先等写文件，再入队通知。这段时间里 executor 的后台任务追踪器读到 killed、还没 notified，会多写一条 `BackgroundTaskCompleted`（状态按 failed 显示，之后才被 cancelled 盖掉）；`TaskOutput` 读到终态时会先把它标成 notified（已发布版本里 main 也有 `TaskOutput`），停止入口随后入队落空，以 `notification was not enqueued` 报错。
+   - 停止的顺序（`stopTask`）：在同一段同步代码里认领 killed；后台任务随即取消 child，并把 killed 通知放进 main 的命令队列；之后写停止产物（`output.txt`、`task.output`、`metadata.json` 写 `stopped`），最后写 `BackgroundTaskCompleted`（后台任务）和 `SubagentStopped`。写停止产物失败、通知没能入队时，事件照常写，最后再抛出错误。前台任务没有通知，顺序不变：写停止产物、写 `SubagentStopped` 之后才取消 child。修复原因（2026-12-27）：原来后台任务认领 killed 之后先等写文件，再入队通知。这段时间里 executor 的后台任务追踪器读到 killed、还没 notified，会多写一条 `BackgroundTaskCompleted`（状态按 failed 显示，之后才被 cancelled 盖掉）；`TaskOutput` 读到终态时会先把它标成 notified（已发布版本里 main 也有 `TaskOutput`），停止入口随后入队落空，以 `notification was not enqueued` 报错。
 8. 父侧 Agent 工具最初的 `completed` 只表示后台任务已成功启动；匹配 `tool-use-id` 的 failed notification 才能覆盖 launch ACK。live event 与 snapshot/restore 都必须用 notification 的 failed 状态和失败原因覆盖，保证现有“执行失败”状态文案和 hover 错误详情在切换任务后不丢失。失败原因取自 `originMeta.subagentResult.error`（旧会话读 `<error>`）；单条通知的轮次 hover 只显示原文，不带 `Agent "…" failed:` 前缀；多条通知合并成一轮时没有结构化原因，hover 显示该任务自己的整句 summary（见上文后台终态通知）。V4 投影（桌面、Web、手机）把 `killed` 和旧会话的 `stopped` 都显示为已停止；legacy 快照路径（bots 的 `getTaskSnapshot`、`zcodeSessionProjection`）只用 failed 覆盖 launch ACK，killed 仍显示为完成。
 
 sync 转 background：
@@ -674,7 +674,7 @@ sync 转 background：
 - 超过 2 秒后 UI 可展示 background hint。
 - 用户或自动 background 触发后，当前 iterator 先 `return()` 清理，再以同一个 task id 重新以后台方式运行 child。
 - 返回给父 agent 的结果改成 `async_launched`。
-- 后台启动事件只写一次，且不排在终态之后（2026-10-30）：executor 的 tracker 在发起 `BackgroundTaskStarted` 写入前同步读 registry，本地 Agent 任务已是终态（runner 收尾或 `stopTask` 已提交终态，`BackgroundTaskCompleted` 由提交方写）就不写 Started，之后的追踪与收尾照旧。所有进入后台的路径都适用：`run_in_background` 的 child 很快结束、`autoBackgroundMs` 定时转后台、立即发送转后台。修复原因：child 在 tracker 开始追踪前就结束时，Started(running) 排在 Completed 之后，投影按后到的事件把它一直显示成运行中。tracker 读 registry 与发起 Started 写入在一段同步代码里，event store 在发起写入时分配序号；runner 收尾和 `stopTask` 都先认领终态、写完产物之后才写 Completed，所以 tracker 读到终态时就不写 Started，没读到时 Started 的序号一定在 Completed 之前。tracker 读到本地 Agent 任务的终态时，任务已经 notified（认领终态与入队通知在同一段同步代码里，见上文后台流程第 7 步），所以 tracker 不再写自己的 Completed。
+- 后台启动事件只写一次，且不排在终态之后（2026-10-30）：executor 的 tracker 在发起 `BackgroundTaskStarted` 写入前同步读 registry，本地 Agent 任务已是终态（runner 收尾或 `stopTask` 已提交终态，`BackgroundTaskCompleted` 由提交方写）就不写 Started，之后的追踪与收尾照旧。所有进入后台的路径都适用：`run_in_background` 的 child 很快结束、`autoBackgroundMs` 定时转后台、立即发送转后台。修复原因（2026-12-27）：child 在 tracker 开始追踪前就结束时，Started(running) 排在 Completed 之后，投影按后到的事件把它一直显示成运行中。tracker 读 registry 与发起 Started 写入在一段同步代码里，event store 在发起写入时分配序号；runner 收尾和 `stopTask` 都先认领终态、写完产物之后才写 Completed，所以 tracker 读到终态时就不写 Started，没读到时 Started 的序号一定在 Completed 之前。tracker 读到本地 Agent 任务的终态时，任务已经 notified（认领终态与入队通知在同一段同步代码里，见上文后台流程第 7 步），所以 tracker 不再写自己的 Completed。
 - ZCode 的触发入口：`subagents.autoBackgroundMs` 定时器，以及立即发送抢占（2026-10-29）。抢占时父 Agent 的 abort 原因是 `InputPreemptionAbortReason`；runner 经调用方传入的 `SubagentRunOptions.inputPreemption` 注册判断函数，executor 与 runner 按同一个结果处理。只有前台等待中（runner 在等 child 完成或转后台请求）才认领：调用 `registry.requestBackground`，成功就不取消 child，runner 立即返回 `async_launched`；启动阶段、收尾阶段（child 已完成、失败或闲置超时，runner 在写结果文件和完成事件）、`modelOverride.background: "deny"`、没有传入接管点的调用方、任务已结束和其他原因的父 abort 照旧取消。
 - 前台等待不论从哪个出口结束（含 child 失败、闲置超时），都先关闭认领、再读 registry、再选分支。前台等待中转后台与 child 完成或失败几乎同时发生时，以 registry 为准：registry 已标为后台就走后台分支，结果经 task-notification 送回（completed 或 failed）。规则见 [turn-steering 前台子代理转后台](../loop/turn-steering.md#前台子代理转后台2026-10-29)。
 
@@ -743,7 +743,7 @@ metadata 至少保存：
   agentId 取回执文本里的 `agentId:` 行，后台启动看回执前缀 `Async agent launched successfully.`，输出目录取
   `output_file:` 行，没有时按当前存储配置推算。冷加载沿用原来的读取顺序（先读结构化 `agentId`，没有才读回执文本）；
   子会话目录查询与崩溃对账三项都在才按新 part 读，判据是 core 的 `hasStructuredSubagentFacts`，两处共用。
-  修复原因（2026-11-11，!3624 评审 CR-01）：只读结构化字段时，升级前的 Agent 行冷加载后都没有子会话入口，
+  修复原因（2026-11-11）：!3624 评审 CR-01：只读结构化字段时，升级前的 Agent 行冷加载后都没有子会话入口，
   子会话目录也不再列出它们；崩溃对账跳过旧 part，升级前崩溃遗留的后台 Agent 收不到「被中断」提醒（对账提醒随
   v3.18.0 发布）。兼容只读、只认缺字段的旧 part，新 part 仍只有结构化这一个来源。
 - 不兼容旧 part 的一处（已知限制）：SendMessage 冷恢复只按结构化 `outputFile` 建的索引找，旧 part 返回找不到
@@ -843,7 +843,7 @@ ZCode 应把 hook/MCP/skill 都视为外部 I/O 或扩展边界，必须带 trac
 - child 运行完成后没有 assistant message，结果收尾阶段报错。
 - sync agent AbortError。
 - sync agent 开始运行后异常：工具调用仍为失败，给模型的错误文本附部分报告（有正文时）、`agentId` 行和 `<usage>`，规则见上文「同步失败」。runtime task error（TaskOutput 读它）、`metadata.json` 的 `error`、`output.txt` / `task.output` 和 `SubagentStopped.payload.error` 与后台相同，写从 cause 链取到的 provider 原始 message；外层 `Turn execution failed` 不能覆盖它。
-- sync agent 收尾在拿到执行结果之后开始（child 自己结束时 child runtime 已开始关闭，收尾不等关闭完；中止时不等 child，见「子代理自己的后台工作」），先提交终态（completed 或 failed），再写结果文件，再写 `SubagentStopped`。写结果文件失败时只记 warn 日志（`event: subagent.artifacts_failed`，带 `background: false` 和 `status`），照样写与终态一致的 `SubagentStopped`，最后再抛出写入错误：工具调用以这个 I/O 错误失败，不附部分报告（与原来相同）。completed 时 registry 与子代理行是完成，Agent 工具调用是失败。修复原因：原来写文件失败后直接抛错，不写 `SubagentStopped`，V4 里子代理一直显示运行中，停止也无效（registry 已是终态）。
+- sync agent 收尾在拿到执行结果之后开始（child 自己结束时 child runtime 已开始关闭，收尾不等关闭完；中止时不等 child，见「子代理自己的后台工作」），先提交终态（completed 或 failed），再写结果文件，再写 `SubagentStopped`。写结果文件失败时只记 warn 日志（`event: subagent.artifacts_failed`，带 `background: false` 和 `status`），照样写与终态一致的 `SubagentStopped`，最后再抛出写入错误：工具调用以这个 I/O 错误失败，不附部分报告（与原来相同）。completed 时 registry 与子代理行是完成，Agent 工具调用是失败。修复原因（2026-12-27）：原来写文件失败后直接抛错，不写 `SubagentStopped`，V4 里子代理一直显示运行中，停止也无效（registry 已是终态）。
 - async agent AbortError，标记 killed；通知不带 `<result>`（killed 暂不带部分报告，见上文后台终态通知）。
 - async agent 普通异常，标记 failed；本次运行有正文时，通知 `<result>` 带部分报告，App 不展示它。
 - async agent 普通异常的 provider 原始 message 必须同时进入 task notification summary、runtime task error 和 `SubagentStopped.payload.error`；外层 `Turn execution failed` 只能作为 detail 保留，不能覆盖父模型或 Agent 卡片看到的失败原因。
@@ -879,7 +879,7 @@ ZCode 应把 hook/MCP/skill 都视为外部 I/O 或扩展边界，必须带 trac
   才回到 non-embedded/direct 分支并暴露 `Glob/Grep`。
 - child tool pool 按 embedded search branch 切换：默认为 `Bash`、`Read`、`WebFetch`、`WebSearch`、`TodoWrite`；direct fallback branch 额外包含 `Glob`、`Grep`。它始终显式排除 `Agent`、`Write`、`Edit`、`ApplyPatch`、`Skill`、`AskUserQuestion` 等递归、写入或用户交互能力。
 - `Agent` 自身声明为编排层 read-only、`sideEffectScope: session`、不需要审批；实际文件读取仍由 child 的 read-only tool 走各自 schema、权限和 trace。`Bash` 是 child tool pool 中唯一可能产生副作用的入口；它的只读约束由权限层（继承父会话模式与 Plan 状态，shell AST 判定只读，见下一条）、Explore system prompt 的 read-only 禁令和缺失文件写工具共同承担。
-- child runtime 继承父会话的权限模式、Plan 状态和权限服务（allowedTools、disallowedTools、会话内授权），配专用 Explore system prompt。Bash 是否只读由 shell AST 判定：只读命令放行；非只读命令在父会话 build/edit 下请求审批（代理回父会话），在 Plan 下拒绝，在 yolo 下放行，在 guarded 下命中危险命令规则时单次确认、其余放行；WebFetch 同样按父会话模式判定。修复原因：Explore 曾固定以 yolo 和独立权限服务运行，只靠 prompt 约束只读，提示注入后模型可经 `Agent(Explore)` 在 build 或 Plan 父会话下免审批执行任意 Bash。业务代码通过 `SubagentPort` 调度，不直接依赖 runtime 内部实现。
+- child runtime 继承父会话的权限模式、Plan 状态和权限服务（allowedTools、disallowedTools、会话内授权），配专用 Explore system prompt。Bash 是否只读由 shell AST 判定：只读命令放行；非只读命令在父会话 build/edit 下请求审批（代理回父会话），在 Plan 下拒绝，在 yolo 下放行，在 guarded 下命中危险命令规则时单次确认、其余放行；WebFetch 同样按父会话模式判定。修复原因（2026-12-27）：Explore 曾固定以 yolo 和独立权限服务运行，只靠 prompt 约束只读，提示注入后模型可经 `Agent(Explore)` 在 build 或 Plan 父会话下免审批执行任意 Bash。业务代码通过 `SubagentPort` 调度，不直接依赖 runtime 内部实现。
 
 后台 subagent 的原始设计来源见 [Background Subagent 第一版实施规划（历史）](./07-subagent-background-plan.md)。该文档用于解释第一版 lifecycle 取舍，不覆盖本节和 `RespondToCoordinator` 当前契约。
 
@@ -906,8 +906,8 @@ ZCode 应把 hook/MCP/skill 都视为外部 I/O 或扩展边界，必须带 trac
 - runtime 仅在 `SubagentPort.sendMessage` 可用时注册模型可见 `SendMessage`；当前 profile-backed child 固定关闭 subagent 能力且不注入该 port，因此不会注册 `SendMessage`。若未来 child 提供该 port，tool allowlist/disallowlist 仍会继续过滤模型可见工具。
 - 内建 agent 包含默认的 `general-purpose` 和只读搜索用的 `Explore`；project/user profile 可以覆盖 system prompt、tool policy、model、skills 和 background 设置，permission mode 见下一条。profile 的 `tools: ["*"]` 仍需经过全局 child tool filter、profile `disallowedTools` 和 runtime allow/disallow 规则收敛。
 - 子会话权限模式：profile 省略 `permissionMode` 时继承父会话模式与 Plan 状态，内置 Explore 相同；父为 guarded 时，任何来源的 yolo（含 `bypassPermissions`、`dontAsk`）都收紧为 guarded。用户级 profile 按声明生效；项目级 profile 的声明在解析时剥离；插件 profile（官方与第三方同一规则）只在比父会话模式更严格时生效，严格程度从严到宽为 plan、build、edit、guarded、yolo，`auto` 未实现，按继承处理。规则与威胁边界见 [项目配置信任边界](../../../../../../docs/security/deep-link-project-trust-boundary.md)。
-- 用 `SendMessage` 恢复已结束的子会话时，按父会话**当前**的模式与 Plan 状态重新计算子会话模式（规则同上），覆盖子会话落盘时的执行状态。修复原因：恢复路径曾沿用子会话落盘的模式，父会话从 yolo 改为 build 后恢复的子会话仍以 yolo 运行，升级前落盘为 yolo 的 Explore 与插件 bypass 子会话也不受上述规则约束，父会话开启 Plan 后恢复的子会话也不在 Plan。
-- `Agent` 与 `SendMessage` 都声明为只读（`readOnly: true`），父会话开启 Plan 时都能调用；子代理的工具按上面算出的子会话模式判定。给运行中的子代理发消息只投递消息，不重算它的模式。修复原因：`SendMessage` 曾声明为非只读，被 Plan 闸门拒绝，父会话在 Plan 下无法唤醒已结束的子代理补发报告，上一条的 Plan 恢复路径从模型侧也无法到达。
+- 用 `SendMessage` 恢复已结束的子会话时，按父会话**当前**的模式与 Plan 状态重新计算子会话模式（规则同上），覆盖子会话落盘时的执行状态。修复原因（2026-12-27）：恢复路径曾沿用子会话落盘的模式，父会话从 yolo 改为 build 后恢复的子会话仍以 yolo 运行，升级前落盘为 yolo 的 Explore 与插件 bypass 子会话也不受上述规则约束，父会话开启 Plan 后恢复的子会话也不在 Plan。
+- `Agent` 与 `SendMessage` 都声明为只读（`readOnly: true`），父会话开启 Plan 时都能调用；子代理的工具按上面算出的子会话模式判定。给运行中的子代理发消息只投递消息，不重算它的模式。修复原因（2026-12-27）：`SendMessage` 曾声明为非只读，被 Plan 闸门拒绝，父会话在 Plan 下无法唤醒已结束的子代理补发报告，上一条的 Plan 恢复路径从模型侧也无法到达。
 - provider-visible `TaskStop` 可以停止当前 runtime 中已经 background 的 `local_agent` / `local_bash`；`local_agent` 的 result `command` 使用短 `description`，不得回退为完整 `prompt`。
 - `TaskOutput` 只注册给 workflow actor（`taskType` 为 `workflow_child` 或 `nested_workflow_child`），main 与 subagent
   不注册（2026-11-20，由 `resolveRuntimeDisallowedTools` 按 taskType 决定，变更链见
@@ -970,7 +970,7 @@ Child finish    -> no parent MCP cleanup
      还在跑，就再走一遍第 1、2 步。每次返回这条失败写一条 info 日志
      （`event: subagent.send_message.not_taken`）：还没注册 sink 时 `reason` 为 `no_message_sink`，否则是 sink 抛出的
      错误文字，例如 `Subagent message rejected: no_active_turn`。
-  - 修复原因：原来第 3 步把消息放进任务的待投递列表（`pendingMessages`），回执说 `queued`。这个列表只在一次运行
+  - 修复原因（2026-12-27）：原来第 3 步把消息放进任务的待投递列表（`pendingMessages`），回执说 `queued`。这个列表只在一次运行
     注册 sink 时读一次，之后进入列表的消息没有人读，运行结束时丢弃。现在不排队，删掉这个列表和读写它的代码
     （`queueMessage`、`drainMessages`、注册 sink 时的补投递、闲时任务把它算作未完成工作的条件）。
   - SendMessage 的 message 最多 20000 字符，steer 的上限是 200000 字节，所以 steer 不会因为输入太大被拒绝；
@@ -1008,8 +1008,7 @@ Child finish    -> no parent MCP cleanup
   CLI 的后台任务表（`SessionProjection.backgroundTasks`，旧版子代理查询和 V4 冷启动种子读它）按同一个事件：
   收到这条 Spawned 时把这一项原位换成运行中（`status: running`、`cancellable: true`、`startedAt` 为事件时间，
   `toolCallId` 为本次 SendMessage 的 call id，与之后的终态事件一致；不带上一次运行的结束时间和输出），表里没有
-  时追加。之后 parked 的 `BackgroundTaskUpdated` 和终态的 `BackgroundTaskCompleted` 照常改这一项。修复原因
-  （2026-11-19）：这张表原来只由 Agent 工具追踪器的 `BackgroundTaskStarted` 建项，恢复的运行没有追踪器。冷恢复
+时追加。之后 parked 的 `BackgroundTaskUpdated` 和终态的 `BackgroundTaskCompleted` 照常改这一项。修复原因（2026-11-19）：这张表原来只由 Agent 工具追踪器的 `BackgroundTaskStarted` 建项，恢复的运行没有追踪器。冷恢复
   （App 重启、常驻池关闭）后表里没有这一项，parked 事件只改已有项，子代理目录和 V4 冷启动种子把正在运行（含
   parked）的恢复运行显示成已结束；没有冷恢复时，恢复后到第一次 parked 之前显示上一次运行的已结束状态。
 - 恢复准备期间（登记新的执行之后、`SubagentSpawned` 写完之前）agent 被停止（胶囊单项停止、TaskStop、App 停止、
@@ -1051,7 +1050,7 @@ Child finish    -> no parent MCP cleanup
 - `local_agent_message` 只包含业务 `status`、可选 `error` 和可选 `message`；`error`、`message` 分别受 4 KiB UTF-8 预算约束。
 - `task_stop` 包含 `taskId`、`taskType`、可选 `command`、`message` 和可选 `truncated`；`command`、`message` 分别受 16 KiB UTF-8 预算约束。
 - display 从 handler 原始 output 生成，通过 live `tool_call_result.result.display` 下发，并写入 completed tool part 的 versioned metadata，不能混入 hook additional context。
-- Desktop/Web 展示规范见 `docs/ui/tool-display-rendering.md`；CLI TUI 的暂缓适配和验收条件记录在 [Tool Change Chain](./00-tool-change-chain.md) 的 `TODO(TUI display parity)`。
+- Desktop/Web 展示规范见 `docs/ui/tool-display-rendering.md`；CLI TUI 的 display parity 边界和验收条件记录在 [Tool Change Chain](./00-tool-change-chain.md) 的 `TUI display parity boundary`。
 
 ## ZCode 设计结论
 

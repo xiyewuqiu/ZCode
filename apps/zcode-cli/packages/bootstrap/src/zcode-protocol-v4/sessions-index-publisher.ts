@@ -3,6 +3,7 @@ import {
   conflateByKey,
   sessionsIndexTopic,
   type ConversationSnapshot,
+  type SessionSummary,
   type SessionsIndexDelta,
   type SessionsIndexSnapshot,
   type SessionsIndexTopicFrame,
@@ -37,15 +38,13 @@ export class SessionsIndexPublisher extends StateTopicPublisher<SessionsIndexSna
   }
 
   /** 冷启动种子：不持有 store 后续仍可写入的摘要，避免已预留快照被外部改写。 */
-  seed(summary: Parameters<SessionsIndexProjection["seed"]>[0]): void {
+  seed(summary: SessionSummary): void {
     this.ensureActive();
     this.projection.seed(structuredClone(summary));
   }
 
   /** 迁移重读：补齐首次冷种子缺失的 store 摘要，并为在线订阅产生正常 delta。 */
-  mergeMissingStoredSummaries(
-    summaries: readonly Parameters<SessionsIndexProjection["seed"]>[0][],
-  ): boolean {
+  mergeMissingStoredSummaries(summaries: readonly SessionSummary[]): boolean {
     this.ensureActive();
     // insertSeedIfMissing 会直接修改投影。先按首次出现去重，整批序列化成功后再发布，
     // 否则坏掉的末项会让前缀只出现在快照里，却永远没有对应的索引水位。

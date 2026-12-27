@@ -10,7 +10,8 @@ import {
   resolveRemoteConnectionPresentation,
 } from "@/lib/remoteConnectionPresentation.js";
 import { isSameWorkspaceTab } from "@/store/tabWorkspaceIdentity.js";
-import { matchesWorkspaceAttachment } from "@/lib/workspaceServiceResolver.js";
+import { matchesWorkspaceAttachment, resolveRemoteBinding } from "@/lib/workspaceServiceResolver.js";
+import { hasRemoteWorkspaceView, someRemotePane } from "@/root/useRemoteWorkspaceTabLifecycle.js";
 import { getWorkspaceSourceServerId } from "@/conversation-workspace-target/sourceIdentity.js";
 /* eslint-disable max-lines -- Bugfix: 远端 workspace 历史目前需要在一个 hook 内同时收口恢复、重连、持久化和清理流程，先保留同文件协作边界，避免为过 lint 临时拆分后引入状态回归。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -27,7 +28,6 @@ import type {
   RemoteWorkspaceSessionEntry,
 } from "@zcode/shared";
 import {
-  buildSshRemoteHostKey,
   createUuid,
   parseRemoteWorkspaceIdentity,
   REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE,
@@ -49,10 +49,14 @@ import { toast } from "@/components/ui/toast.js";
 import {
   buildRemoteWorkspaceSessionMutation,
   buildWorkspaceSessionKey,
+  type CommitRemoteWorkspaceSessionMutation,
   createRemoteTargetFromSnapshot,
   getRemoteWorkspaceSessionEntries,
   projectRemoteWorkspaceSessionIdentityAliases,
+  rebaseRemoteWorkspaceSessionMutation,
   removeRemoteWorkspaceSessionEntries,
+  resolveRemoteWorkspaceSessionIdentity,
+  unreferencedCredentialKeys,
 } from "@/lib/remoteWorkspaceHistory.js";
 import { getErrorMessage } from "@/lib/errorMessage.js";
 import { logger } from "@/logger.js";
@@ -71,16 +75,18 @@ import {
 } from "@/root/remoteWorkspaceSessionPersistence.js";
 import { useReconnectingRemoteWorkspaceLogs } from "@/root/useReconnectingRemoteWorkspaceLogs.js";
 import {
+  canShareSshReconnect,
+  getRemoteHistorySource,
+  loadConnectionProfileCredentials,
   reconnectRemoteWorkspaceHistoryEntry,
   type ReconnectRemoteWorkspaceOptions,
-  type SshReconnectCredentials,
+  type SshReconnectAuthorization,
 } from "@/root/reconnectRemoteWorkspaceHistoryEntry.js";
 import { useRemoteConnectionEntryVisibility } from "@/hooks/useRemoteConnectionEntryVisibility.js";
 import { createRemoteWorkspaceController } from "@/remote/remoteWorkspaceController.js";
 import type { RemoteWorkspaceController } from "@/remote/remoteWorkspaceController.js";
 import { buildRemoteTargetFromProfile } from "@/lib/remoteConnectionWizard.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
-import { loadConnectionProfileCredentials } from "@/root/reconnectRemoteWorkspaceHistoryEntry.js";
 import type { WorkspacePersistenceGate } from "@/hooks/useTabPersistence.js";
 
 export { reconnectRemoteWorkspaceHistoryEntry };
@@ -232,7 +238,7 @@ export async function bindRemoteWorkspaceContextAndGetSession(params: {
 
 type BoundRemoteWorkspaceScope = Pick<
   BindRemoteWorkspaceSessionContextResult,
-  "workspacePath" | "workspaceIdentity" | "previousWorkspaceIdentity" | "workspacePurpose"
+  "workspacePath" | "workspaceIdentity" | "sourceServerId" | "previousWorkspaceIdentity" | "workspacePurpose"
 >;
 
 export function shouldPersistRemoteWorkspaceFailure(params: {
@@ -263,9 +269,11 @@ interface OpenRemoteWorkspaceFromHistoryParams {
   activateTabByPath: (workspacePath: string, options?: { workspaceIdentity?: string }) => boolean;
   setReconnectingRemoteWorkspaceKeys: Dispatch<SetStateAction<string[]>>;
   loadCredential: IServiceAccessor["credentialService"]["load"];
+  getSettings?: IServiceAccessor["settingService"]["get"];
   connectRemoteWorkspaceTarget: (
     target: Parameters<IPlatformService["connectRemote"]>[0],
     requestId?: string,
+    context?: Parameters<IPlatformService["connectRemote"]>[2],
   ) => Promise<string>;
   bindRemoteWorkspaceScope: (
     sessionId: string,
@@ -285,9 +293,7 @@ interface OpenRemoteWorkspaceFromHistoryParams {
       workspacePurpose?: "project" | "conversation";
     },
   ) => void;
-  commitRemoteWorkspaceSessionMutation: (
-    mutation: ReturnType<typeof buildRemoteWorkspaceSessionMutation>,
-  ) => Promise<RemoteWorkspaceSessionEntry>;
+  commitRemoteWorkspaceSessionMutation: CommitRemoteWorkspaceSessionMutation;
   resetLogsForWorkspaceKey: (workspaceKey: string) => void;
   onWorkspaceActivated?: (target: {
     workspacePath: string;
@@ -341,13 +347,11 @@ export function collectSshReconnectGroup(params: {
   sessions: RemoteWorkspaceSessionEntry[];
   tabs: WindowTabState[];
 }): RemoteWorkspaceSessionEntry[] {
-  if (params.selected.target.kind !== "ssh") {
-    return [params.selected];
-  }
-  const remoteHostKey = buildSshRemoteHostKey(params.selected.target);
+  const sourceServerId = getRemoteHistorySource(params.selected);
+  if (params.selected.target.kind !== "ssh" || !sourceServerId) return [params.selected];
   const disconnectedWorkspaceKeys = new Set(
     params.tabs.flatMap((tab) => {
-      if (!isWorkspaceTab(tab) || tab.remoteSessionId) {
+      if (!isWorkspaceTab(tab) || tab.remoteSessionId || getWorkspaceSourceServerId(tab) !== sourceServerId) {
         return [];
       }
       return [buildWorkspaceSessionKey(tab)];
@@ -355,8 +359,7 @@ export function collectSshReconnectGroup(params: {
   );
   const reconnectGroup = params.sessions.filter(
     (entry) =>
-      entry.target.kind === "ssh" &&
-      buildSshRemoteHostKey(entry.target) === remoteHostKey &&
+      canShareSshReconnect(params.selected, entry) &&
       disconnectedWorkspaceKeys.has(buildWorkspaceSessionKey(entry)),
   );
   const selectedWorkspaceKey = buildWorkspaceSessionKey(params.selected);
@@ -403,10 +406,7 @@ export function collectStartupRemoteWorkspaceReconnectGroups(params: {
   const resolveEligibleSourceServerId = (session: RemoteWorkspaceSessionEntry): string | null => {
     if (session.workspacePurpose === "conversation") return null;
     const workspaceKey = buildWorkspaceSessionKey(session);
-    const parsed = session.workspaceIdentity
-      ? parseRemoteWorkspaceIdentity(session.workspaceIdentity)
-      : null;
-    const sourceServerId = parsed?.kind === "server" ? parsed.sourceServerId : undefined;
+    const sourceServerId = getRemoteHistorySource(session);
     const disconnectedInCurrentRenderer = Boolean(
       sourceServerId && params.currentRendererDisconnectedSourceServerIds?.has(sourceServerId),
     );
@@ -461,10 +461,7 @@ export function updateStartupRemoteWorkspaceReconnectAttemptsForSourceState(para
   // 下一次 Source 虽然恢复为 online，已有 workspace 会继续被当成“尝试过”而跳过重挂。
   // 设备真正离开 online 时只清理该 Source 的标记，保留同一连接周期内的一次性防重语义。
   for (const session of params.sessions) {
-    const parsed = session.workspaceIdentity
-      ? parseRemoteWorkspaceIdentity(session.workspaceIdentity)
-      : null;
-    if (parsed?.kind === "server" && parsed.sourceServerId === sourceServerId) {
+    if (getRemoteHistorySource(session) === sourceServerId) {
       params.attemptedWorkspaceKeys.delete(buildWorkspaceSessionKey(session));
     }
   }
@@ -480,14 +477,22 @@ export async function reconnectRemoteWorkspaceGroup(params: {
   options?: ReconnectRemoteWorkspaceOptions;
 }): Promise<void> {
   const selectedWorkspaceKey = buildWorkspaceSessionKey(params.selected);
+  const sourceServerId = getRemoteHistorySource(params.selected);
+  // 授权只允许在本次发起项的 Host ready 回调中产生，不继承上次调用或外层组的临时上下文。
+  const options: ReconnectRemoteWorkspaceOptions = {
+    ...params.options,
+    sshCredentialsOverride: undefined,
+    onSshHostReady: undefined,
+  };
   const siblings = params.reconnectGroup.filter(
-    (entry) => buildWorkspaceSessionKey(entry) !== selectedWorkspaceKey,
+    (entry) => buildWorkspaceSessionKey(entry) !== selectedWorkspaceKey &&
+      canShareSshReconnect(params.selected, entry),
   );
 
-  if (params.selected.target.kind !== "ssh") {
+  if (!sourceServerId || siblings.length === 0) {
     try {
       await params.reconnectEntry(params.selected, {
-        ...params.options,
+        ...options,
         throwOnFailure: true,
       });
     } catch (error) {
@@ -499,10 +504,10 @@ export async function reconnectRemoteWorkspaceGroup(params: {
   }
 
   type InitiatorHostGate =
-    | { status: "ready"; credentials: SshReconnectCredentials }
+    | { status: "ready"; authorization: SshReconnectAuthorization }
     | { status: "skipped" }
     | { status: "failed"; error: unknown };
-  let hostReadyCredentials: SshReconnectCredentials | undefined;
+  let hostAuthorization: SshReconnectAuthorization | undefined;
   let resolveHostReady!: (result: InitiatorHostGate) => void;
   const hostReadyPromise = new Promise<InitiatorHostGate>((resolve) => {
     resolveHostReady = resolve;
@@ -511,20 +516,18 @@ export async function reconnectRemoteWorkspaceGroup(params: {
   // 组内并发连接会让最先完成 credential load 的 sibling 抢建共享 Host。
   // initiator 先负责把 Host 建到 ready；后续 provider/task 初始化不再阻塞 sibling attachment。
   const initiatorPromise = params.reconnectEntry(params.selected, {
-    ...params.options,
+    ...options,
     throwOnFailure: true,
-    onSshHostReady: (credentials) => {
-      if (hostReadyCredentials) {
-        return;
-      }
-      hostReadyCredentials = credentials;
-      resolveHostReady({ status: "ready", credentials });
+    onSshHostReady: (authorization) => {
+      if (hostAuthorization || authorization.sourceServerId !== sourceServerId) return;
+      hostAuthorization = authorization;
+      resolveHostReady({ status: "ready", authorization });
     },
   });
   const initiatorFinishedBeforeReady = initiatorPromise.then<InitiatorHostGate, InitiatorHostGate>(
     (didReconnect) => {
-      if (hostReadyCredentials) {
-        return { status: "ready", credentials: hostReadyCredentials };
+      if (hostAuthorization) {
+        return { status: "ready", authorization: hostAuthorization };
       }
       return didReconnect
         ? {
@@ -534,8 +537,8 @@ export async function reconnectRemoteWorkspaceGroup(params: {
         : { status: "skipped" };
     },
     (error: unknown) =>
-      hostReadyCredentials
-        ? { status: "ready", credentials: hostReadyCredentials }
+      hostAuthorization
+        ? { status: "ready", authorization: hostAuthorization }
         : { status: "failed", error },
   );
   const hostGate = await Promise.race([hostReadyPromise, initiatorFinishedBeforeReady]);
@@ -546,16 +549,16 @@ export async function reconnectRemoteWorkspaceGroup(params: {
     return;
   }
 
-  // sibling 只复用 initiator credential 命中 ready Host，不再读取各自历史 credential；
-  // path/provider/task 初始化与 initiator 并行并保持独立失败语义。
+  // 修复原因（2026-12-27）：候选列表不是授权。等待 Host ready 后再次限定来源，外部传入的混合组也不能转发。
   const siblingPromise = Promise.allSettled(
-    siblings.map((entry) =>
-      params.reconnectEntry(entry, {
-        ...params.options,
+    siblings
+      .filter((entry) => getRemoteHistorySource(entry) === hostGate.authorization.sourceServerId &&
+        canShareSshReconnect(params.selected, entry))
+      .map((entry) => params.reconnectEntry(entry, {
+        ...options,
         activateWorkspaceAfterReconnect: false,
-        sshCredentialsOverride: hostGate.credentials,
-      }),
-    ),
+        sshCredentialsOverride: hostGate.authorization,
+      })),
   );
   const [initiatorResult] = await Promise.all([
     initiatorPromise.then(
@@ -593,13 +596,15 @@ function readLiveRemoteWorkspaceOwner(
   tabStoreApi: RemoteWorkspaceTabStoreReader,
   target: Pick<RemoteWorkspaceSessionEntry, "workspacePath" | "workspaceIdentity">,
 ): string | undefined {
-  const tab = tabStoreApi.getState().tabs.find(
-    (candidate): candidate is WorkspaceTabState =>
-      isWorkspaceTab(candidate) && isSameWorkspaceTab(candidate, target.workspacePath, target),
-  );
-  const sessionId = tab?.remoteSessionId;
-  return tab && sessionId && matchesWorkspaceAttachment(tab, sessionId, useRemoteWorkspaceSessionStore.getState())
-    ? sessionId : undefined;
+  if (!target.workspaceIdentity?.trim()) return undefined;
+  const registry = useRemoteWorkspaceSessionStore.getState();
+  for (const tab of tabStoreApi.getState().tabs) {
+    if (!isWorkspaceTab(tab) || !isSameWorkspaceTab(tab, target.workspacePath, target)) continue;
+    // 修复原因（2026-12-27）：这里仅查询当前 owner，显式省去旧 tab 的 session；不据此重放旧操作。
+    const binding = resolveRemoteBinding({ ...tab, remoteSessionId: undefined }, registry);
+    if (binding) return binding.remoteSessionId;
+  }
+  return undefined;
 }
 
 function shouldKeepRemoteWorkspaceInTabs(params: {
@@ -656,6 +661,7 @@ export async function openRemoteWorkspaceFromHistoryEntry({
   activateTabByPath,
   setReconnectingRemoteWorkspaceKeys,
   loadCredential,
+  getSettings,
   connectRemoteWorkspaceTarget,
   bindRemoteWorkspaceScope,
   disposeRemoteWorkspaceSession,
@@ -678,9 +684,11 @@ export async function openRemoteWorkspaceFromHistoryEntry({
     return;
   }
 
-  // 已断连的 tab 会为换代事件暂存旧 sessionId；只有在册且仍归本目录的 owner 才能跳过重连。
-  if (readLiveRemoteWorkspaceOwner(tabStoreApi, sessionEntry) &&
-      activateTabByPath(sessionEntry.workspacePath, { workspaceIdentity: sessionEntry.workspaceIdentity })) {
+  const identity = resolveRemoteWorkspaceSessionIdentity(sessionEntry);
+  const target = { workspacePath: sessionEntry.workspacePath, workspaceIdentity: identity };
+  // 旧快照只有线路时也必须先补齐身份，不能以空 identity 激活同路径的本地项目。
+  if (readLiveRemoteWorkspaceOwner(tabStoreApi, target) &&
+      activateTabByPath(target.workspacePath, target)) {
     return;
   }
 
@@ -699,6 +707,7 @@ export async function openRemoteWorkspaceFromHistoryEntry({
       activateTabByPath,
       setReconnectingRemoteWorkspaceKeys,
       loadCredential,
+      getSettings,
       connectRemoteWorkspaceTarget,
       bindRemoteWorkspaceScope,
       disposeRemoteWorkspaceSession,
@@ -709,6 +718,8 @@ export async function openRemoteWorkspaceFromHistoryEntry({
       getRemoteSessions,
       logger,
       toast,
+      isCurrentRequest: () => !requestId || !pendingReconnectRequestIds ||
+        pendingReconnectRequestIds.get(workspaceKey) === requestId,
       shouldKeepReconnectedWorkspace: (target) =>
         shouldKeepRemoteWorkspaceInTabs({ tabStoreApi, ...target }),
       readLiveWorkspaceOwner: (target) => readLiveRemoteWorkspaceOwner(tabStoreApi, target),
@@ -784,9 +795,7 @@ export async function selectRemoteWorkspaceProjectFromDialog({
     workspaceIdentity?: string,
     workspacePurpose?: "project" | "conversation",
   ) => Promise<BoundRemoteWorkspaceScope>;
-  commitRemoteWorkspaceSessionMutation: (
-    mutation: ReturnType<typeof buildRemoteWorkspaceSessionMutation>,
-  ) => Promise<RemoteWorkspaceSessionEntry>;
+  commitRemoteWorkspaceSessionMutation: CommitRemoteWorkspaceSessionMutation;
   getRemoteSessions: () => RemoteWorkspaceSessionEntry[];
   bindRemoteWorkspacePath: (workspacePath: string, sessionId: string) => void;
   bindRemoteWorkspaceIdentity: (workspaceIdentity: string, sessionId: string) => void;
@@ -921,7 +930,7 @@ export async function selectRemoteWorkspaceProjectFromDialog({
   // Bug 原因：远程首次选目录时如果先写 lastWorkspaceSession，再执行 Host bind，
   // bind 失败会留下“记录显示已连接但实际 session 已回收”的脏状态。
   // 这里先完成 Host bind 成功，再提交 connected 状态，保证持久化状态与真实连接一致。
-  await commitRemoteWorkspaceSessionMutation(
+  const committed = await commitRemoteWorkspaceSessionMutation(
     buildRemoteWorkspaceSessionMutation({
       remoteSessions: getRemoteSessions(),
       workspacePath,
@@ -932,7 +941,9 @@ export async function selectRemoteWorkspaceProjectFromDialog({
       lastConnectionStatus: "connected",
       touchOpenedAt: true,
     }),
+    isCurrent,
   );
+  if (!committed) throw remoteWorkspaceError("remote-connection-canceled", "project.navigation-cancelled", false);
 
   await assertCurrent();
   bindRemoteWorkspacePath(workspacePath, sessionId);
@@ -1145,7 +1156,10 @@ export function useRemoteWorkspaceHistory({
   manuallyOpeningWorkspaceTabIdRef.current = manuallyOpeningWorkspaceTabId;
   const pendingCredentialDeletesRef = useRef<Set<string>>(new Set());
   const flushPendingCredentialDeletes = useCallback(async () => {
-    const credentialKeys = [...pendingCredentialDeletesRef.current];
+    const credentialKeys = unreferencedCredentialKeys(
+      pendingCredentialDeletesRef.current,
+      remoteWorkspaceSessionsRef.current,
+    );
     pendingCredentialDeletesRef.current.clear();
     await Promise.all(
       credentialKeys.map(async (credentialKey) => {
@@ -1179,18 +1193,16 @@ export function useRemoteWorkspaceHistory({
   const remoteStartupReconnectRefreshCompatibilityRef = useRef<
     Set<string> | RemoteWorkspaceReconnectRendererState
   >(new Set());
-  const remoteWorkspaceReconnectRendererState =
-    remoteStartupReconnectRefreshCompatibilityRef.current instanceof Set
-      ? {
-          attemptedWorkspaceKeys: remoteStartupReconnectRefreshCompatibilityRef.current,
-          currentRendererDisconnectedSourceServerIds: new Set<string>(),
-          pendingTerminallyDisconnectedSourceServerIds: new Set<string>(),
-          observedOnlineSourceServerIds: new Set<string>(),
-        }
-      : remoteStartupReconnectRefreshCompatibilityRef.current;
-  // 复用历史 ref hook slot，避免新增 useRef 破坏 Fast Refresh 的 Hook 顺序；扩展出的状态
-  // 只属于当前 Renderer 生命周期，不会把 failed history 持久化成自动恢复资格。
-  remoteStartupReconnectRefreshCompatibilityRef.current = remoteWorkspaceReconnectRendererState;
+  if (remoteStartupReconnectRefreshCompatibilityRef.current instanceof Set) {
+    remoteStartupReconnectRefreshCompatibilityRef.current = {
+      attemptedWorkspaceKeys: remoteStartupReconnectRefreshCompatibilityRef.current,
+      currentRendererDisconnectedSourceServerIds: new Set<string>(),
+      pendingTerminallyDisconnectedSourceServerIds: new Set<string>(),
+      observedOnlineSourceServerIds: new Set<string>(),
+    };
+  }
+  // 订阅与关闭回调共享窗口内稳定引用，不能随重渲染重建尝试记录。
+  const remoteWorkspaceReconnectRendererState = remoteStartupReconnectRefreshCompatibilityRef.current;
   const {
     logsByWorkspaceKey: reconnectingRemoteWorkspaceLogsByWorkspaceKey,
     resetLogsForWorkspaceKey,
@@ -1224,9 +1236,35 @@ export function useRemoteWorkspaceHistory({
     [persistenceGate, services.settingService, supportsSettings, tabStoreApi],
   );
 
-  const commitRemoteWorkspaceSessionMutation = useCallback(
-    async (mutation: ReturnType<typeof buildRemoteWorkspaceSessionMutation>) => {
-      for (const credentialKey of mutation.credentialKeysToDelete) {
+  const commitRemoteWorkspaceSessionMutation = useCallback<CommitRemoteWorkspaceSessionMutation>(
+    async (mutation, isCurrent) => {
+      const key = buildWorkspaceSessionKey(mutation.entry);
+      const registry = useRemoteWorkspaceSessionStore.getState();
+      const owner = registry.sessionIdByWorkspaceIdentity[key];
+      const attachment = owner ? registry.sessionsById[owner] : undefined;
+      const stillOwnsScope = () => {
+        const current = useRemoteWorkspaceSessionStore.getState();
+        return current.sessionIdByWorkspaceIdentity[key] === owner &&
+          (!owner || current.sessionsById[owner] === attachment);
+      };
+      for (const credential of mutation.credentialsToSave) {
+        const current = isCurrent?.();
+        if (current !== undefined && !(typeof current === "boolean" ? current : await current)) return undefined;
+        if (!stillOwnsScope()) return undefined;
+        await services.credentialService.save(credential.key, credential.value);
+      }
+
+      // 修复原因（2026-12-27）：保存等待期间可取消、换代或有其它项目先提交。最后一次校验和发布之间不能再让出执行权。
+      const current = isCurrent?.();
+      if (current !== undefined && !(typeof current === "boolean" ? current : await current)) return undefined;
+      if (!stillOwnsScope()) return undefined;
+      const change = rebaseRemoteWorkspaceSessionMutation(mutation, remoteWorkspaceSessionsRef.current);
+      if (!change) return undefined;
+      await syncPersistedWorkspaceSession(change.nextRemoteSessions);
+
+      // 先发布再回收，异步写入期间重新被引用的项不能删除。
+      for (const credentialKey of change.credentialKeysToDelete) {
+        if (!unreferencedCredentialKeys([credentialKey], remoteWorkspaceSessionsRef.current).length) continue;
         if (persistenceGate && !persistenceGate.canPersist) {
           pendingCredentialDeletesRef.current.add(credentialKey);
           continue;
@@ -1234,19 +1272,12 @@ export function useRemoteWorkspaceHistory({
         try {
           await services.credentialService.delete(credentialKey);
         } catch (error) {
-          logger.warn("[Root] 删除远程 workspace 凭据失败", {
-            credentialKey,
-            error,
-          });
+          logger.warn("[Root] 删除远程 workspace 凭据失败", { error });
         }
       }
-
-      for (const credential of mutation.credentialsToSave) {
-        await services.credentialService.save(credential.key, credential.value);
-      }
-
-      await syncPersistedWorkspaceSession(mutation.nextRemoteSessions);
-      return mutation.entry;
+      return stillOwnsScope() && remoteWorkspaceSessionsRef.current.includes(mutation.entry)
+        ? mutation.entry
+        : undefined;
     },
     [persistenceGate, services.credentialService, syncPersistedWorkspaceSession],
   );
@@ -1361,16 +1392,21 @@ export function useRemoteWorkspaceHistory({
 
   const handleCancelRemoteProject = useCallback(
     async (sessionId: string) => {
+      const attachment = getRemoteWorkspaceSession(sessionId);
+      pendingConnectionTargetsBySessionIdRef.current.delete(sessionId);
+      // Host join 可返回已有 logical session。取消选目录/过期导航不能顺手拆掉另一视图的端口。
+      if (hasRemoteWorkspaceView(tabStoreApi.getState().tabs, undefined, sessionId)) return;
       try {
         await platform.disposeRemoteSession(sessionId);
       } finally {
-        pendingConnectionTargetsBySessionIdRef.current.delete(sessionId);
-        // 远程目录选择如果在确认前就取消，session 释放失败也不能把前端状态卡在“仍有一个待选远程 session”。
-        // 这里始终清掉本地映射，避免下次再次打开弹窗时复用到一条已经失效的 session 记录。
-        unregisterRemoteWorkspaceSession(sessionId);
+        // 同 id 的 attachment 也可能在等待期间换代，旧回执只清理自己的登记。
+        if (attachment && getRemoteWorkspaceSession(sessionId) === attachment &&
+            !hasRemoteWorkspaceView(tabStoreApi.getState().tabs, undefined, sessionId)) {
+          unregisterRemoteWorkspaceSession(sessionId);
+        }
       }
     },
-    [platform],
+    [platform, tabStoreApi],
   );
 
   const bindRemoteWorkspaceScope = useCallback(
@@ -1400,6 +1436,7 @@ export function useRemoteWorkspaceHistory({
         return {
           workspacePath: boundWorkspacePath,
           workspaceIdentity: boundWorkspaceIdentity,
+          sourceServerId: remoteSession.sourceServerId,
           ...(remoteSession.workspacePurpose
             ? { workspacePurpose: remoteSession.workspacePurpose }
             : workspacePurpose
@@ -1428,22 +1465,43 @@ export function useRemoteWorkspaceHistory({
       options?: ReconnectRemoteWorkspaceOptions,
     ): Promise<boolean> => {
       const workspaceKey = buildWorkspaceSessionKey(sessionEntry);
-      if (inflightReconnectWorkspaceKeysRef.current.has(workspaceKey)) {
+      // 修复原因（2026-12-27）：发起项等待 Host ready 时，组员历史可能已被删除或替换，旧成员不能再领用授权。
+      if (!remoteWorkspaceSessionsRef.current.includes(sessionEntry) ||
+          inflightReconnectWorkspaceKeysRef.current.has(workspaceKey)) {
         return false;
       }
-      const workspaceTab = tabStoreApi
-        .getState()
-        .tabs.find(
-          (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
-            isWorkspaceTab(tab) && buildWorkspaceSessionKey(tab) === workspaceKey,
-        );
-      if (!workspaceTab || workspaceTab.remoteSessionId) {
+      const workspaceIdentity = resolveRemoteWorkspaceSessionIdentity(sessionEntry);
+      const target = { workspacePath: sessionEntry.workspacePath, workspaceIdentity };
+      const workspaceTab = tabStoreApi.getState().tabs.find(
+        (tab): tab is WorkspaceTabState =>
+          isWorkspaceTab(tab) && isSameWorkspaceTab(tab, target.workspacePath, target),
+      );
+      if (!workspaceTab || workspaceTab.remoteSessionId) return false;
+      // Directory 在 connect 等待期间可把 route 原地升级为 stable key。同一 tab 的旧请求仍在途，
+      // 此时 online/补齐事件不能以新 key 再派发一次；原请求仍按原 requestId 结算。
+      if (workspaceTab.previousWorkspaceIdentity &&
+          inflightReconnectWorkspaceKeysRef.current.has(workspaceTab.previousWorkspaceIdentity)) return false;
+      // 工作台的另一视图可能已完成 bind。未回填的标签只补投影，不能再创建 logical session。
+      const owner = readLiveRemoteWorkspaceOwner(tabStoreApi, target);
+      if (owner) {
+        tabStoreApi.getState().ensureWorkspaceTab(target.workspacePath, { workspaceIdentity, remoteSessionId: owner });
+        if (options?.activateWorkspaceAfterReconnect !== false && activateTabByPath(target.workspacePath, target)) {
+          onWorkspaceActivated?.({ ...target, restoreSelection: true });
+        }
         return false;
       }
 
       resetLogsForWorkspaceKey(workspaceKey);
       inflightReconnectWorkspaceKeysRef.current.add(workspaceKey);
       const requestId = createUuid();
+      const sourceServerId = getRemoteHistorySource(sessionEntry);
+      const isCurrentRequest = () =>
+        pendingReconnectRequestIdsRef.current.get(workspaceKey) === requestId &&
+        tabStoreApi.getState().tabs.some((tab) =>
+          isWorkspaceTab(tab) && tab.id === workspaceTab.id &&
+          (buildWorkspaceSessionKey(tab) === workspaceKey ||
+            (!sourceServerId && tab.previousWorkspaceIdentity?.trim() === workspaceKey)),
+        );
       const recoveryMode = options?.recoveryMode ?? "manual";
       pendingReconnectRequestIdsRef.current.set(workspaceKey, requestId);
       setRemoteWorkspaceRecoveryByWorkspaceKey((current) => ({
@@ -1475,6 +1533,7 @@ export function useRemoteWorkspaceHistory({
           getRemoteSessions: () => remoteWorkspaceSessionsRef.current,
           logger,
           toast,
+          isCurrentRequest,
           shouldKeepReconnectedWorkspace: (target) =>
             shouldKeepRemoteWorkspaceInTabs({ tabStoreApi, ...target }),
           readLiveWorkspaceOwner: (target) => readLiveRemoteWorkspaceOwner(tabStoreApi, target),
@@ -1503,23 +1562,39 @@ export function useRemoteWorkspaceHistory({
             requestId,
           },
         });
+        if (!isCurrentRequest()) return false;
+        // 修复原因（2026-12-27）：旧请求可以正常返回但未交付，不能据此清除断线状态或向组重连报告成功。
+        const currentTab = tabStoreApi.getState().tabs.find((tab) => tab.id === workspaceTab.id);
+        const registry = useRemoteWorkspaceSessionStore.getState();
+        if (!currentTab || !isWorkspaceTab(currentTab) || !currentTab.remoteSessionId ||
+            !registry.sessionsById[currentTab.remoteSessionId] ||
+            registry.sessionIdByWorkspaceIdentity[buildWorkspaceSessionKey(currentTab)] !== currentTab.remoteSessionId) {
+          return false;
+        }
         reconnected = true;
         clearRemoteWorkspaceConnectionState(workspaceKey);
         return true;
       } finally {
-        if (!reconnected) {
-          setRemoteWorkspaceConnectionState(workspaceKey, "disconnected");
-        }
         inflightReconnectWorkspaceKeysRef.current.delete(workspaceKey);
         if (pendingReconnectRequestIdsRef.current.get(workspaceKey) === requestId) {
+          // 原标签已被替换或 rekey 后关闭，旧 key 可能没有收到 user-close。只收回原请求的
+          // 展示态；向导或其它视图已经交付新 owner 时也不能再挂上 disconnected 遮罩。
+          if (!isCurrentRequest()) {
+            setReconnectingRemoteWorkspaceKeys((current) => current.filter((key) => key !== workspaceKey));
+            if (useRemoteWorkspaceSessionStore.getState().connectionOverlayByWorkspaceKey[workspaceKey] === "reconnecting") {
+              clearRemoteWorkspaceConnectionState(workspaceKey);
+            }
+          } else if (!reconnected && !readLiveRemoteWorkspaceOwner(tabStoreApi, target)) {
+            setRemoteWorkspaceConnectionState(workspaceKey, "disconnected");
+          }
           pendingReconnectRequestIdsRef.current.delete(workspaceKey);
+          setRemoteWorkspaceRecoveryByWorkspaceKey((current) => {
+            if (current[workspaceKey]?.mode !== recoveryMode) return current;
+            const next = { ...current };
+            delete next[workspaceKey];
+            return next;
+          });
         }
-        setRemoteWorkspaceRecoveryByWorkspaceKey((current) => {
-          if (current[workspaceKey]?.mode !== recoveryMode) return current;
-          const next = { ...current };
-          delete next[workspaceKey];
-          return next;
-        });
       }
     },
     [
@@ -1689,8 +1764,8 @@ export function useRemoteWorkspaceHistory({
               error: error instanceof Error ? error.message : String(error),
             });
           }
-          // 读取设置期间向导意图可能变化；已清理的订阅不能继续提交旧投影/恢复候选。
-          if (disposed) return;
+          // 读取设置期间也可能收到更高代的 offline/online；旧快照不能再覆盖新状态或发起重连。
+          if (disposed || snapshot.generation < observedManagementGeneration) return;
           applyDirectoryWorkspaceIdentityProjection({
             sourceServerWorkspaceHistory: snapshot.workspaceHistory,
             connectionProfiles: snapshot.profiles,
@@ -1766,10 +1841,10 @@ export function useRemoteWorkspaceHistory({
     canUseRemoteWorkspace,
     manuallyOpeningWorkspaceTabId,
     remoteWorkspaceSessions,
+    remoteWorkspaceReconnectRendererState,
     runReconnectRemoteWorkspaceEntry,
     services.settingService,
     services.sourceServerManagementService,
-    syncPersistedWorkspaceSession,
     tabStoreApi,
   ]);
 
@@ -2059,6 +2134,7 @@ export function useRemoteWorkspaceHistory({
         activateTabByPath,
         setReconnectingRemoteWorkspaceKeys,
         loadCredential: services.credentialService.load,
+        getSettings: services.settingService.get,
         connectRemoteWorkspaceTarget,
         bindRemoteWorkspaceScope,
         disposeRemoteWorkspaceSession: handleCancelRemoteProject,
@@ -2079,6 +2155,7 @@ export function useRemoteWorkspaceHistory({
       resetLogsForWorkspaceKey,
       onWorkspaceActivated,
       services.credentialService,
+      services.settingService,
       bindRemoteWorkspaceScope,
       tabStoreApi,
       canUseRemoteWorkspace,
@@ -2092,12 +2169,13 @@ export function useRemoteWorkspaceHistory({
         return;
       }
 
-      const matchedTabs = tabStoreApi
-        .getState()
-        .tabs.filter(
-          (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
-            isWorkspaceTab(tab) && tab.remoteSessionId === sessionId,
-        );
+      // 旧 A 的 close 可晚于 B 的 bind；A 的残留标签不能给 B 写断连遮罩或失败历史。
+      const bindings = useRemoteWorkspaceSessionStore.getState().sessionIdByWorkspaceIdentity;
+      const matchedTabs = tabStoreApi.getState().tabs.filter((tab): tab is WorkspaceTabState => {
+        if (!isWorkspaceTab(tab) || tab.remoteSessionId !== sessionId) return false;
+        const owner = bindings[buildWorkspaceSessionKey(tab)];
+        return !owner || owner === sessionId;
+      });
       if (matchedTabs.length === 0) {
         unregisterRemoteWorkspaceSession(sessionId);
         return;
@@ -2168,7 +2246,7 @@ export function useRemoteWorkspaceHistory({
       // 这里在收到 main 进程的 session-close 事件时立即降级为断连态，后续只走用户手动重连。
       tabStoreApi.setState((state) => ({
         tabs: state.tabs.map((tab) =>
-          isWorkspaceTab(tab) && tab.remoteSessionId === sessionId
+          isWorkspaceTab(tab) && matchedTabs.includes(tab)
             ? { ...tab, remoteSessionId: undefined }
             : tab,
         ),
@@ -2249,46 +2327,55 @@ export function useRemoteWorkspaceHistory({
             lastConnectionError: isRemoteWorkspaceCloseFailure(event) ? reason : "",
             touchOpenedAt: false,
           }),
+          () => !useRemoteWorkspaceSessionStore.getState().sessionIdByWorkspaceIdentity[workspaceKey] &&
+            pendingReconnectRequestIdsRef.current.get(workspaceKey) === pendingReconnectRequestId,
         );
       }
     },
-    [commitRemoteWorkspaceSessionMutation, intl, tabStoreApi],
+    [commitRemoteWorkspaceSessionMutation, intl, remoteWorkspaceReconnectRendererState, tabStoreApi],
   );
 
   const handleRemoteWorkspaceSessionReconnected = useCallback(
     (event: RemoteSessionReconnectedEvent) => {
-      const matchedTabs = tabStoreApi
-        .getState()
-        .tabs.filter(
-          (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
-            isWorkspaceTab(tab) &&
-            isSameWorkspaceTab(tab, event.workspacePath, {
-              workspaceIdentity: event.workspaceIdentity,
-              remoteSessionId: event.previousSessionId,
-            }) &&
-            (!tab.remoteSessionId || tab.remoteSessionId === event.previousSessionId),
-        );
-      if (matchedTabs.length === 0) return;
-      setReconnectingRemoteWorkspaceKeys((currentKeys) =>
-        updateRemoteWorkspaceRecoveringKeys(currentKeys, matchedTabs, false),
+      // ready ACK 先于换代通知。只消费登记过的新端口；A → B 的迟到消息不能覆盖 C，
+      // 也不能把关闭后重开的同目录离线标签（没有原 id）当作旧观察者。
+      const registry = useRemoteWorkspaceSessionStore.getState();
+      const nextAttachment = registry.sessionsById[event.sessionId];
+      const owner = registry.sessionIdByWorkspaceIdentity[event.workspaceIdentity];
+      if (!event.previousSessionId || event.previousSessionId === event.sessionId ||
+          !nextAttachment?.workspacePath || !nextAttachment.workspaceIdentity ||
+          (owner && owner !== event.previousSessionId && owner !== event.sessionId) ||
+          !isSameWorkspaceTab({ ...nextAttachment, workspacePath: nextAttachment.workspacePath },
+            event.workspacePath, { workspaceIdentity: event.workspaceIdentity })) return;
+
+      // 目录已由 ACK 核准。共享该项目的 worktree 可有不同 cwd，换代只替换同一项目原 id。
+      const matchedTabs = tabStoreApi.getState().tabs.filter(
+        (tab): tab is WorkspaceTabState => isWorkspaceTab(tab) &&
+          tab.workspaceIdentity === event.workspaceIdentity && tab.remoteSessionId === event.previousSessionId,
       );
-      for (const tab of matchedTabs) {
-        clearRemoteWorkspaceConnectionState(buildWorkspaceSessionKey(tab));
-      }
+      const retainedPane = someRemotePane((scope) =>
+        scope.workspaceIdentity?.trim() === event.workspaceIdentity &&
+        (scope.remoteSessionId === event.previousSessionId || owner === event.previousSessionId),
+      );
+      if (!matchedTabs.length && !retainedPane) return;
+      const matchedIds = new Set(matchedTabs.map((tab) => tab.id));
+      setReconnectingRemoteWorkspaceKeys((currentKeys) =>
+        currentKeys.filter((key) => key !== event.workspaceIdentity),
+      );
+      clearRemoteWorkspaceConnectionState(event.workspaceIdentity);
       setRemoteWorkspaceRecoveryByWorkspaceKey((current) => {
         const next = { ...current };
-        for (const tab of matchedTabs) delete next[buildWorkspaceSessionKey(tab)];
+        delete next[event.workspaceIdentity];
         return next;
       });
       unregisterRemoteWorkspaceSession(event.previousSessionId);
       bindRemoteWorkspacePath(event.workspacePath, event.sessionId);
       bindRemoteWorkspaceIdentity(event.workspaceIdentity, event.sessionId);
+      if (matchedIds.size === 0) return;
       tabStoreApi.setState((state) => ({
         tabs: state.tabs.map((tab) =>
-          isWorkspaceTab(tab) &&
-          tab.workspacePath === event.workspacePath &&
-          tab.workspaceIdentity === event.workspaceIdentity &&
-          (!tab.remoteSessionId || tab.remoteSessionId === event.previousSessionId)
+          isWorkspaceTab(tab) && matchedIds.has(tab.id) && tab.workspaceIdentity === event.workspaceIdentity &&
+          tab.remoteSessionId === event.previousSessionId
             ? { ...tab, remoteSessionId: event.sessionId }
             : tab,
         ),
@@ -2313,20 +2400,22 @@ export function useRemoteWorkspaceHistory({
 
   const handleRemoteWorkspaceTabsClosed = useCallback(
     (workspaceKeys: string[]) => {
-      if (workspaceKeys.length === 0) {
-        return;
-      }
+      const closingKeys = workspaceKeys.filter((key) => !hasRemoteWorkspaceView(tabStoreApi.getState().tabs, key));
+      if (closingKeys.length === 0) return;
 
-      const workspaceKeySet = new Set(workspaceKeys);
-      for (const workspaceKey of workspaceKeys) {
-        clearRemoteWorkspaceConnectionState(workspaceKey);
-      }
+      const workspaceKeySet = new Set(closingKeys);
+      for (const workspaceKey of closingKeys) clearRemoteWorkspaceConnectionState(workspaceKey);
+      // 原请求的展示态要在取消前收回。等待期间相同 identity 可重新打开，不能再清新一代的状态。
+      setReconnectingRemoteWorkspaceKeys((current) => current.filter((key) => !workspaceKeySet.has(key)));
+      setRemoteWorkspaceRecoveryByWorkspaceKey((current) => {
+        const next = { ...current };
+        for (const key of closingKeys) delete next[key];
+        return next;
+      });
 
       void (async () => {
-        // 关闭断连态 remote tab 时，tab 上还没有 remoteSessionId，但 main 进程可能已经在上传 remote runtime。
-        // 这里用重连 requestId 精准取消 pending host，避免 UI 已移除而后台 upload 继续跑。
         await cancelPendingRemoteReconnectsForWorkspaceKeys({
-          workspaceKeys,
+          workspaceKeys: closingKeys,
           pendingRequestIds: pendingReconnectRequestIdsRef.current,
           cancelPendingRemoteConnection: platform.cancelPendingRemoteConnection
             ? (requestId) =>
@@ -2334,27 +2423,20 @@ export function useRemoteWorkspaceHistory({
             : undefined,
           logger,
         });
-        setReconnectingRemoteWorkspaceKeys((currentKeys) =>
-          currentKeys.filter((key) => !workspaceKeySet.has(key)),
+        const stillClosed = closingKeys.filter((key) =>
+          !pendingReconnectRequestIdsRef.current.has(key) && !hasRemoteWorkspaceView(tabStoreApi.getState().tabs, key),
         );
-
+        if (stillClosed.length === 0) return;
         const removal = removeRemoteWorkspaceSessionEntries(
           remoteWorkspaceSessionsRef.current,
-          workspaceKeys,
+          stillClosed,
         );
-        if (
-          removal.nextRemoteSessions.length === remoteWorkspaceSessionsRef.current.length &&
-          removal.credentialKeysToDelete.length === 0
-        ) {
-          return;
-        }
+        if (removal.nextRemoteSessions.length === remoteWorkspaceSessionsRef.current.length) return;
 
-        // 用户在侧栏“移除”远程 workspace 后，只删 tab 不够：
-        // remoteWorkspaceSessionsRef 仍被持久化补丁合并回 setting.json，
-        // 所以下次启动又会恢复同一个断连项。这里把显式移除视为删除远程历史，
-        // 同时清理该历史独占的 SSH 凭据，避免留下不可达的 credential key。
         await syncPersistedWorkspaceSession(removal.nextRemoteSessions);
         for (const credentialKey of removal.credentialKeysToDelete) {
+          // 保存设置期间其它入口可重新引用同一个 key；只删最后引用已消失的历史自有凭据。
+          if (!unreferencedCredentialKeys([credentialKey], remoteWorkspaceSessionsRef.current).length) continue;
           if (persistenceGate && !persistenceGate.canPersist) {
             pendingCredentialDeletesRef.current.add(credentialKey);
             continue;
@@ -2362,15 +2444,12 @@ export function useRemoteWorkspaceHistory({
           try {
             await services.credentialService.delete(credentialKey);
           } catch (error) {
-            logger.warn("[Root] 删除已移除远程 workspace 凭据失败", {
-              credentialKey,
-              error,
-            });
+            logger.warn("[Root] 删除已移除远程 workspace 凭据失败", { error });
           }
         }
-      })();
+      })().catch((error) => logger.warn("[Root] 移除远程 workspace 历史失败", { error }));
     },
-    [persistenceGate, platform, services.credentialService, syncPersistedWorkspaceSession],
+    [persistenceGate, platform, services.credentialService, syncPersistedWorkspaceSession, tabStoreApi],
   );
 
   const remoteWorkspaceController = useMemo<RemoteWorkspaceController>(

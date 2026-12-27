@@ -10,6 +10,7 @@ const STARTUP_TIMES = [
   "firstContentfulPaintMs",
   "firstFrameMs",
   "inputReadyMs",
+  "firstComposerInputMs",
   "processToMainMs",
   "mainToAppReadyMs",
   "appReadyToLoadUrlMs",
@@ -72,18 +73,77 @@ function percentiles(values: number[]) {
   return { count, p50Ms: values[Math.ceil(count * 0.5) - 1], p90Ms: values[Math.ceil(count * 0.9) - 1] };
 }
 
+interface RendererDocument {
+  windowKey: string;
+  timeOrigin: number;
+  startup: Record<string, number>;
+  attaches: Map<number, RendererPerformanceSample["sessionAttach"][number]>;
+}
+
+function summarizeTime(docs: RendererDocument[], key: (typeof STARTUP_TIMES)[number]) {
+  const values = docs.map((doc) => doc.startup[key]).filter(isDuration);
+  return { ...percentiles(values), missing: docs.length - values.length };
+}
+
+function summarizeLoad(docs: RendererDocument[]) {
+  return {
+    documentCount: docs.length,
+    // 各项分位数可以来自不同文档；只有同代三个独立观测都存在才算证据齐全，不假定事件顺序。
+    allThreeCount: docs.filter(({ startup }) =>
+      startup.firstFrameMs !== undefined && startup.inputReadyMs !== undefined &&
+      startup.firstComposerInputMs !== undefined,
+    ).length,
+    firstFrameMs: summarizeTime(docs, "firstFrameMs"),
+    inputReadyMs: summarizeTime(docs, "inputReadyMs"),
+    firstComposerInputMs: summarizeTime(docs, "firstComposerInputMs"),
+  };
+}
+
+function summarizeStartupByLoad(docs: RendererDocument[]) {
+  // 首尾采样不保证覆盖每代。缺少进程段不等于重挂，必须在同窗观测到更早一代也建成了连接。
+  const firstAttachedOrigin = new Map<string, number>();
+  for (const { windowKey, timeOrigin, startup } of docs) {
+    if (startup.hostAttachedMs === undefined) continue;
+    const first = firstAttachedOrigin.get(windowKey);
+    if (first === undefined || timeOrigin < first) firstAttachedOrigin.set(windowKey, timeOrigin);
+  }
+  const initialWindow: RendererDocument[] = [];
+  const sameWindowReattach: RendererDocument[] = [];
+  const unclassified: RendererDocument[] = [];
+  for (const doc of docs) {
+    const { startup, windowKey, timeOrigin } = doc;
+    const first = firstAttachedOrigin.get(windowKey);
+    // Renderer 仅在首载写入完整的 T1→T4 段。T0 退化时可缺失，不能用 Main 的窗口事件补点。
+    if (startup.mainToAppReadyMs !== undefined && startup.appReadyToLoadUrlMs !== undefined &&
+        startup.loadUrlToRendererMs !== undefined) {
+      initialWindow.push(doc);
+    } else if (startup.hostAttachedMs !== undefined && first !== undefined && first < timeOrigin) {
+      sameWindowReattach.push(doc);
+    } else {
+      unclassified.push(doc);
+    }
+  }
+  return {
+    initialWindow: summarizeLoad(initialWindow),
+    sameWindowReattach: summarizeLoad(sameWindowReattach),
+    unclassified: summarizeLoad(unclassified),
+  };
+}
+
 export function summarizeRendererPerformance(samples: ProcessMetricSample[]) {
-  type Attach = RendererPerformanceSample["sessionAttach"][number];
-  const documents = new Map<string, { startup: Record<string, number>; attaches: Map<number, Attach> }>();
+  const documents = new Map<string, RendererDocument>();
   for (const sample of samples) {
+    if (typeof sample.workerId !== "string" || !sample.workerId.trim() ||
+        !isDuration(sample.mainPid) || sample.mainPid === 0) continue;
     for (const win of sample.windows ?? []) {
       const snapshot = readRendererPerformance(win.rendererPerformance);
-      if (!snapshot) continue;
+      if (!snapshot || !isDuration(win.id) || win.id === 0) continue;
       // 同一 worker 可以重启 Electron；同一个窗口也能原地 reload，不能只用 pid 或窗口号合并。
-      const key = JSON.stringify([sample.workerId, sample.mainPid, win.id, snapshot.timeOrigin]);
+      const windowKey = JSON.stringify([sample.workerId, sample.mainPid, win.id]);
+      const key = `${windowKey}:${snapshot.timeOrigin}`;
       let doc = documents.get(key);
       if (!doc) {
-        doc = { startup: {}, attaches: new Map() };
+        doc = { windowKey, timeOrigin: snapshot.timeOrigin, startup: {}, attaches: new Map() };
         documents.set(key, doc);
       }
       Object.assign(doc.startup, snapshot.startup);
@@ -92,15 +152,13 @@ export function summarizeRendererPerformance(samples: ProcessMetricSample[]) {
   }
   if (!documents.size) return;
   const docs = [...documents.values()];
-  const startup = Object.fromEntries(STARTUP_TIMES.map((key) => {
-    const values = docs.map((doc) => doc.startup[key]).filter(isDuration);
-    return [key, { ...percentiles(values), missing: docs.length - values.length }];
-  }));
+  const startup = Object.fromEntries(STARTUP_TIMES.map((key) => [key, summarizeTime(docs, key)]));
   const completed = docs.flatMap((doc) => [...doc.attaches.values()]);
   const ack = completed.filter((row) => row.status === "ack");
   return {
     documentCount: docs.length,
     startup,
+    startupByLoad: summarizeStartupByLoad(docs),
     sessionAttach: {
       ...percentiles(ack.map((row) => row.durationMs)),
       failed: completed.length - ack.length,

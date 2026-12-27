@@ -142,11 +142,17 @@ export class SessionDataLayer {
     return signal?.aborted ? null : signal;
   }
 
+  /** 订阅 id 可能在换代后复用；查询捕获 ACK 身份，不让慢 RPC 持有整份旧画面。 */
+  projectionOwner(sessionId: string, subscriptionId: string): object | null {
+    if (this.connection === null) return null;
+    const store = this.entries.get(conversationTopic(sessionId))?.store;
+    return store && store.getState().subscriptionId === subscriptionId ? store.projectionOwner : null;
+  }
+
   /** React effect 可能滞后于重挂或同名 entry 重建，旧画面不能替当前投影结算草稿。 */
   isCurrentProjection(sessionId: string, subscriptionId: string, snapshot: ConversationSnapshot): boolean {
-    const state = this.entries.get(conversationTopic(sessionId))?.store.getState();
-    return this.connection !== null && state?.status === "live" && state.projectionReady === true &&
-      state.subscriptionId === subscriptionId && state.snapshot === snapshot && snapshot.sessionId === sessionId;
+    return this.projectionOwner(sessionId, subscriptionId) !== null && snapshot.sessionId === sessionId &&
+      this.entries.get(conversationTopic(sessionId))?.store.getState().snapshot === snapshot;
   }
 
   /** renderer pending-command registry 的只读对账入口；仍复用本 layer 的同一 host connection。 */
@@ -164,15 +170,21 @@ export class SessionDataLayer {
       const store = this.entries.get(topic)?.store;
       owners.set(topic, { store, generation: store?.subscriptionGeneration });
     }
-    const result = await this.transport.queryCommands(params);
-    if (connection !== this.connection) throw new Error("fault.subscription.transportReplaced");
-    for (const [topic, owner] of owners) {
-      const store = this.entries.get(topic)?.store;
-      if (store !== owner.store || store?.subscriptionGeneration !== owner.generation) {
-        throw new Error("fault.subscription.notOwned");
+    // 无论成功或失败都复核原代。旧端口的业务错误不能被后继页面当作可重试结论。
+    const checkOwner = () => {
+      if (connection !== this.connection) throw new Error("fault.subscription.transportReplaced");
+      for (const [topic, owner] of owners) {
+        const store = this.entries.get(topic)?.store;
+        if (store !== owner.store || store?.subscriptionGeneration !== owner.generation) {
+          throw new Error("fault.subscription.notOwned");
+        }
       }
+    };
+    try {
+      return await this.transport.queryCommands(params);
+    } finally {
+      checkOwner();
     }
-    return result;
   }
 
   private releaseEntry(topic: string, entry: SessionEntry): void {

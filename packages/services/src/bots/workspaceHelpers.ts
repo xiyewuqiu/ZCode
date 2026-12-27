@@ -1,7 +1,12 @@
-import { ALL_BOT_WORKSPACES, type BotConfig, type BotWorkspaceRef } from "@zcode/shared";
+import {
+  ALL_BOT_WORKSPACES,
+  resolveWorkspaceKey,
+  type BotConfig,
+  type BotWorkspaceRef,
+} from "@zcode/shared";
 
 export function getWorkspaceKey(workspacePath: string, workspaceIdentity?: string): string {
-  return workspaceIdentity?.trim() || workspacePath;
+  return resolveWorkspaceKey({ workspacePath, workspaceIdentity });
 }
 
 export function getWorkspaceLabel(workspacePath: string): string {

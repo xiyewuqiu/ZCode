@@ -8,11 +8,13 @@ import {
   EXTERNAL_API_SUPPORTED_CAPABILITIES,
   externalApiHelloMessageSchema,
   externalApiMessageSchema,
+  externalApiSessionsStopParamsSchema,
   negotiateExternalApiHello,
   type ExternalApiError,
   type ExternalApiEvent,
   type ExternalApiEventsSubscribeResult,
   type ExternalApiHelloMessage,
+  type ZCodeSessionEvent,
 } from "@zcode/shared";
 import { V4_WIRE_PROTOCOL_VERSION, type CommandAck } from "@zcode/shared/zcode-protocol-v4";
 import type { ZCodeAgentV4ConnectionContext } from "@zcode/services";
@@ -190,32 +192,43 @@ describe("external API hello negotiation", () => {
   it("negotiates supported capabilities and ignores unknown ones without crashing", () => {
     const result = negotiateExternalApiHello(
       helloMessage({
+        protocolVersion: 2,
         capabilities: ["sessions.read", "future.capability", "sessions.read"],
       }),
       { serverVersion: "9.9.9", connectionId: "conn_1" },
     );
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.ack.protocolVersion).toBe(1);
+    expect(result.ack.protocolVersion).toBe(2);
     expect(result.ack.connectionId).toBe("conn_1");
     expect(result.ack.capabilities).toEqual([...EXTERNAL_API_SUPPORTED_CAPABILITIES].sort());
     expect(result.ack.enabledCapabilities).toEqual(["sessions.read"]);
     expect(result.ack.unsupportedCapabilities).toEqual(["future.capability"]);
   });
 
-  it("downgrades a newer client when it accepts the older protocol", () => {
-    const result = negotiateExternalApiHello(
-      helloMessage({ protocolVersion: 2, minProtocolVersion: 1 }),
-      { serverVersion: "9.9.9", connectionId: "conn_down" },
+  it("downgrades only on overlap and never enables the atomic sessions.write group on v1", async () => {
+    const { handlers, createScope } = scopedFixture();
+    const result = establishExternalApiConnection(
+      helloMessage({ protocolVersion: 2, minProtocolVersion: 1, capabilities: ["sessions.write", "input.write"] }),
+      { handlers, serverVersion: "9.9.9", connectionId: "conn_down", maxProtocolVersion: 1 },
     );
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.ack.protocolVersion).toBe(1);
+    if (!result.ok) throw new Error(result.error.code);
+    expect(result.ack).toMatchObject({ protocolVersion: 1, enabledCapabilities: ["input.write"], unsupportedCapabilities: ["sessions.write"] });
+    expect(result.ack.capabilities).not.toContain("sessions.write");
+    // 嵌入端陈旧的 enabled 快照也不能绕过已协商版本，且必须先于参数校验拒绝。
+    const stale = { ...result.connection, enabledCapabilities: ["sessions.write", "input.write"] };
+    for (const connection of [result.connection, stale]) {
+      for (const method of ["sessions/create", "sessions/stop", "sessions/compact"]) {
+        const response = await dispatchExternalApiRequest(connection, { type: "external-request", id: method, method }, handlers);
+        expect(errorFrom(response)).toMatchObject({ code: "capability_unavailable", details: { requiredCapability: "sessions.write", minProtocolVersion: 2 } });
+      }
+    }
+    expect(createScope).not.toHaveBeenCalled();
   });
 
   it("returns structured incompatible_protocol when version ranges do not overlap", () => {
     const tooNew = negotiateExternalApiHello(
-      helloMessage({ protocolVersion: 2, minProtocolVersion: 2 }),
+      helloMessage({ protocolVersion: 3, minProtocolVersion: 3 }),
       { serverVersion: "9.9.9", connectionId: "conn_new" },
     );
     expect(tooNew.ok).toBe(false);
@@ -223,10 +236,10 @@ describe("external API hello negotiation", () => {
     expect(tooNew.error.code).toBe(EXTERNAL_API_ERROR_CODES.incompatibleProtocol);
     expect(tooNew.error.details).toMatchObject({
       reason: "client_too_new",
-      clientProtocolVersion: 2,
-      clientMinProtocolVersion: 2,
+      clientProtocolVersion: 3,
+      clientMinProtocolVersion: 3,
       serverMinProtocolVersion: 1,
-      serverMaxProtocolVersion: 1,
+      serverMaxProtocolVersion: 2,
     });
 
     const tooOld = negotiateExternalApiHello(
@@ -331,6 +344,39 @@ describe("external API shared dispatcher and service handlers", () => {
     expect(base.mocks.listSessions).toHaveBeenCalledWith(
       expect.objectContaining({ workspacePath: WORKSPACE, limit: 5 }),
     );
+
+    const selected = (sessionIds: string[]) => dispatchExternalApiRequest(connection, {
+      type: "external-request", id: "list", method: EXTERNAL_API_METHODS.sessionsList,
+      params: { workspace: { workspacePath: WORKSPACE }, sessionIds },
+    }, handlers);
+    // 修复原因（2026-12-27）：只验无筛选列表，发现不了原键被 trim 或同项目的其他会话混入响应。
+    for (const id of [" sess_1", "sess_1 ", "sess\0_1"]) {
+      expect(errorFrom(await selected([id])).code).toBe("invalid_request");
+    }
+    expect(await selected([])).toMatchObject({ type: "external-response", result: { sessions: [] } });
+    expect(base.mocks.listSessions).toHaveBeenCalledOnce();
+    expect(await selected(["sess_1"])).toMatchObject({ result: { sessions: [{ sessionId: "sess_1" }] } });
+    expect(base.mocks.listSessions).toHaveBeenLastCalledWith({ workspacePath: WORKSPACE, sessionIds: ["sess_1"] });
+    for (const sessions of [
+      [sampleSessionInfo, { ...sampleSessionInfo, sessionId: "sess_2" }],
+      [sampleSessionInfo, sampleSessionInfo],
+      [{ ...sampleSessionInfo, workspace: { ...sampleSessionInfo.workspace, workspaceKey: "other" } }],
+    ]) {
+      base.mocks.listSessions.mockResolvedValueOnce(sessions);
+      expect(errorFrom(await selected(["sess_1"])).code).toBe("invalid_response");
+    }
+
+    // 修复原因（2026-12-27）：历史响应键没有请求长度上限，但仍须合法；不得用同一长键发起筛选。
+    const historicalId = "s".repeat(257);
+    const unfiltered = () => dispatchExternalApiRequest(connection, {
+      type: "external-request", id: "history", method: EXTERNAL_API_METHODS.sessionsList,
+      params: { workspace: { workspacePath: WORKSPACE } },
+    }, handlers);
+    base.mocks.listSessions.mockResolvedValueOnce([{ ...sampleSessionInfo, sessionId: historicalId }]);
+    expect(await unfiltered()).toMatchObject({ result: { sessions: [{ sessionId: historicalId }] } });
+    base.mocks.listSessions.mockResolvedValueOnce([{ ...sampleSessionInfo, sessionId: " sess_1" }]);
+    expect(errorFrom(await unfiltered()).code).toBe("invalid_response");
+    expect(errorFrom(await selected([historicalId])).code).toBe("invalid_request");
 
     const read = await dispatchExternalApiRequest(
       connection,
@@ -503,7 +549,7 @@ describe("external API shared dispatcher and service handlers", () => {
     });
 
     const established = establishExternalApiConnection(
-      helloMessage({ capabilities: ["sessions.write", "input.write"] }),
+      helloMessage({ protocolVersion: 2, capabilities: ["sessions.write", "input.write"] }),
       { handlers, serverVersion: "9.9.9", connectionId: "conn_lifecycle" },
     );
     expect(established.ok).toBe(true);
@@ -827,8 +873,8 @@ function scopedFixture() {
       notify = listener;
       return { dispose: () => { notify = undefined; detach(); } };
     },
-    queryConversationCommandsV4: vi.fn(async () => ({
-      results: [{ key: { sessionId: "sess_1", commandId: "lost" }, result: "unknown" }],
+    queryConversationCommandsV4: vi.fn<NonNullable<ExternalApiServicePort["queryConversationCommandsV4"]>>(async () => ({
+      results: [{ key: { sessionId: "sess_1", commandId: "lost" }, result: "unknown" as const }],
     })),
   };
   const createScope = vi.fn((context: ZCodeAgentV4ConnectionContext) => {
@@ -936,7 +982,7 @@ describe("HTTP session write ownership", () => {
 
 describe("external API scoped owner", () => {
   function connect(handlers: ReturnType<typeof createExternalApiServiceHandlers>, capabilities: string[]) {
-    const result = establishExternalApiConnection(helloMessage({ capabilities }), { serverVersion: "1", handlers });
+    const result = establishExternalApiConnection(helloMessage({ protocolVersion: 2, capabilities }), { serverVersion: "1", handlers });
     if (!result.ok) throw new Error(result.error.code);
     const call = (method: string, params = {}, eventSink?: ExternalApiEventSink) =>
       dispatchExternalApiRequest(result.connection, {
@@ -946,35 +992,121 @@ describe("external API scoped owner", () => {
     return { call, ack: result.ack };
   }
 
+  it("rejects untargeted stops and non-canonical command keys before opening a Host scope", async () => {
+    const { handlers, createScope, fake } = scopedFixture();
+    const { call } = connect(handlers, ["sessions.write", "commands.read", "input.write", "queue.write"]);
+    const stop = { commandId: "stop-1", expectedForegroundExecutionId: "exec-1" };
+    for (const expectedForegroundExecutionId of [undefined, null, "", " ", " exec-1", "exec-1 ", "exec\0-1", "x".repeat(257)]) {
+      expect(errorFrom(await call("sessions/stop", { ...stop, expectedForegroundExecutionId })).code).toBe("invalid_request");
+    }
+    expect(errorFrom(await call("sessions/stop", {})).code).toBe("invalid_request");
+    expect(errorFrom(await call("sessions/stop", { ...stop, sessionId: " sess_1" })).code).toBe("invalid_request");
+    expect(errorFrom(await call("sessions/stop", { ...stop, commandId: "stop-1 " })).code).toBe("invalid_request");
+    expect(errorFrom(await call("commands/read", { commandId: " stop-1" })).code).toBe("invalid_request");
+    expect(errorFrom(await call("input/send", { inputId: "input-1 ", text: "one" })).code).toBe("invalid_request");
+    expect(errorFrom(await call("queue/delete", { commandId: " delete", queueItemId: "q", baseRevision: 1 })).code)
+      .toBe("invalid_request");
+    expect(createScope).not.toHaveBeenCalled();
+    expect(fake.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
+  });
+
+  it("keeps the observed foreground target after stop deduplication eviction and never retargets a lost ACK", async () => {
+    const { handlers, scoped, fake } = scopedFixture();
+    const { call } = connect(handlers, ["events.read", "sessions.write", "commands.read"]);
+    const { sendConversationCommandV4: send, readSessionEvents } = fake.mocks;
+    const foregroundExecutionId = "exec-first";
+    const observed = { ...sampleEvent, payload: { ...sampleEvent.payload, foregroundExecutionId } };
+    readSessionEvents.mockResolvedValueOnce([observed]);
+    expect(await call("events/read", { afterSeq: 2 })).toMatchObject({
+      result: { events: [{ type: "turn.started", turnId: "turn_1", payload: { foregroundExecutionId } }] },
+    });
+    const stop = { commandId: "lost", expectedForegroundExecutionId: foregroundExecutionId };
+    send.mockRejectedValueOnce(new Error("ACK lost"));
+    expect(errorFrom(await call("sessions/stop", stop))).toMatchObject({
+      code: "command_outcome_unknown", details: { sessionId: "sess_1", commandId: "lost" },
+    });
+    expect(await call("commands/read", { commandId: "lost" })).toMatchObject({ result: { status: "unknown" } });
+    expect(send).toHaveBeenCalledOnce();
+    // 模拟原命令已离开 CLI 去重窗口，新一轮在前台。外部重投只能带原 ID，不能再取当前目标。
+    const stale = { status: "noop", reasonCode: "guard.stopTargetChanged" } as const;
+    send.mockResolvedValueOnce({ commandId: "lost", revisionAtDecision: 8, ...stale });
+    expect(await call("sessions/stop", stop)).toMatchObject({ result: stale });
+    expect(errorFrom(await call("sessions/stop", { commandId: "lost" })).code).toBe("invalid_request");
+    expect(send).toHaveBeenCalledTimes(2);
+    for (const [{ envelope }] of send.mock.calls) {
+      expect(envelope).toMatchObject({ type: "stop", sessionId: "sess_1", commandId: "lost" });
+      expect(envelope.payload).toEqual({ expectedForegroundExecutionId: foregroundExecutionId });
+    }
+    expect(scoped.subscribeConversationV4).toHaveBeenCalledOnce();
+    expect(readSessionEvents).toHaveBeenCalledOnce();
+  });
+
+  it("distinguishes unsettled command facts from confirmed input failure without retry", async () => {
+    const { handlers, scoped, fake } = scopedFixture();
+    const { call } = connect(handlers, ["input.write", "commands.read"]);
+    const send = fake.mocks.sendConversationCommandV4;
+    for (const reasonCode of ["fault.command.outcomeUnknown", "fault.command.queryUnavailable", "fault.command.inputDiscardedOnRestart"]) {
+      const key = { sessionId: "sess_1", commandId: reasonCode };
+      const ack: CommandAck = { commandId: key.commandId, status: "failed", revisionAtDecision: 1, reasonCode,
+        result: { type: "inputDisposition", delivery: "queue" } };
+      send.mockResolvedValueOnce(ack);
+      scoped.queryConversationCommandsV4.mockResolvedValueOnce({ results: [{ key, result: ack }] });
+      const write = await call("input/send", { inputId: key.commandId, text: "one" });
+      const read = await call("commands/read", key);
+      if (reasonCode === "fault.command.inputDiscardedOnRestart") {
+        for (const response of [write, read]) expect(response).toMatchObject({ result: { status: "failed", reasonCode } });
+      } else {
+        expect(errorFrom(write)).toMatchObject({ code: "command_outcome_unknown", details: key });
+        expect(read).toMatchObject({ result: { commandId: key.commandId, status: "unknown" } });
+      }
+    }
+    expect(send).toHaveBeenCalledTimes(3);
+    expect(scoped.queryConversationCommandsV4).toHaveBeenCalledTimes(3);
+  });
+
   it("does not advertise a denied workspace or require observation ports for queue commands", async () => {
     const { options, fake } = scopedFixture();
     const denied = connect(createExternalApiServiceHandlers({ ...options, allowedWorkspaces: [] }), ["input.write", "events.read"]);
     expect(denied.ack.capabilities).toEqual([]);
     expect(errorFrom(await denied.call("input/send", { text: "blocked" })).code).toBe("capability_unavailable");
-    const commandOnly = connect(createExternalApiServiceHandlers({
+    const restricted = { ...createExternalApiServiceHandlers({
       ...options, service: { ...options.service, onDynamicConversationFrame: undefined },
-    }), ["queue.write", "queue.read", "approvals.respond", "interactions.respond"]);
+    }) };
+    const capabilities = ["queue.write", "queue.read", "approvals.respond", "interactions.respond"];
+    const commandOnly = connect(restricted, capabilities);
     expect(commandOnly.ack.enabledCapabilities).toEqual(["queue.write"]);
-    expect(await commandOnly.call("queue/delete", { baseRevision: 2, commandId: "drop", queueItemId: "q" }))
-      .toMatchObject({ result: { status: "accepted" } });
+    const remove = { baseRevision: 2, commandId: "drop", queueItemId: "q" };
+    expect(await commandOnly.call("queue/delete", remove)).toMatchObject({ result: { status: "accepted" } });
+    // 修复原因（2026-12-27）：握手冻结能力上限，不准在撤掉组内另一方法后继续执行部分写入。
+    delete restricted["queue/sendNow"];
+    expect(errorFrom(await commandOnly.call("queue/delete", { ...remove, commandId: "blocked" })).code)
+      .toBe("capability_unavailable");
+    expect(connect(restricted, capabilities).ack.enabledCapabilities).toEqual([]);
     expect(fake.mocks.sendConversationCommandV4).toHaveBeenCalledOnce();
   });
 
   it("maps legacy approval IDs only to the exact current V4 option", async () => {
     const { handlers, fake, snapshot } = scopedFixture();
-    const { call } = connect(handlers, ["approvals.respond"]);
-    const option = snapshot.pendingInteractions[0]!.payload.options![0]!;
+    const { call } = connect(handlers, ["approvals.respond", "interactions.read"]);
+    const options = snapshot.pendingInteractions[0]!.payload.options!;
+    const option = options[0]!;
+    const respond = (optionId: string) => call("approvals/respond", { interactionId: "perm_1", answer: { optionId } });
     for (const [legacy, current] of [["allow_once", "allowOnce"], ["allow_project", "allowAlways"]] as const) {
       Object.assign(option, { optionId: current, kind: current });
-      expect(await call("approvals/respond", { interactionId: "perm_1", answer: { optionId: legacy } }))
-        .toMatchObject({ result: { status: "accepted" } });
+      expect(await respond(legacy)).toMatchObject({ result: { status: "accepted" } });
       expect(fake.mocks.sendConversationCommandV4).toHaveBeenLastCalledWith(expect.objectContaining({
         envelope: expect.objectContaining({ payload: { interactionId: "perm_1", answer: { optionId: current } } }),
       }));
+      // 修复原因（2026-12-27）：同一决定同时出现旧、新 ID，或只有 ID 相同而种类不同，均不能替用户选第一项。
+      options.push({ ...option, optionId: legacy });
+      expect(await call("interactions/read")).toMatchObject({ result: { interactions: [{ interactionId: "question" }] } });
+      for (const id of [legacy, current]) expect(errorFrom(await respond(id)).code).toBe("invalid_request");
+      options.pop();
+      option.kind = current === "allowOnce" ? "allowAlways" : "allowOnce";
+      expect(errorFrom(await respond(legacy)).code).toBe("invalid_request");
     }
-    option.optionId = "allowSession";
-    expect(errorFrom(await call("approvals/respond", { interactionId: "perm_1", answer: { optionId: "allow_project" } })).code)
-      .toBe("invalid_request");
+    Object.assign(option, { optionId: "allowSession", kind: "allowAlways" });
+    expect(errorFrom(await respond("allow_project")).code).toBe("invalid_request");
     expect(fake.mocks.sendConversationCommandV4).toHaveBeenCalledTimes(2);
   });
 
@@ -990,10 +1122,20 @@ describe("external API scoped owner", () => {
     } });
     const read = await call("sessions/read");
     expect(read).toMatchObject({ result: { projection: { pendingApprovals: [{ interactionId: "perm_1", options: [{ optionId: "allow_once" }] }] } } });
+    // 修复原因（2026-12-27）：敏感项先过滤再查重，会把同号权限伪装成唯一可应答的交互。
+    const sensitive = snapshot.pendingInteractions[2]!;
+    sensitive.interactionId = "perm_1";
+    expect(await call("interactions/read")).toMatchObject({ result: { interactions: [{ interactionId: "question" }] } });
+    expect(errorFrom(await call("approvals/respond", {
+      interactionId: "perm_1", answer: { optionId: "allow_once" },
+    })).code).toBe("invalid_request");
+    sensitive.interactionId = "sensitive";
     Object.assign(snapshot.pendingInteractions[1]!.payload, { schema: { interaction: "plan_approval" }, toolName: "ExitPlanMode" });
     const approval = snapshot.pendingInteractions[0]!.payload.options!;
     approval.push({ ...approval[0]!, label: "Another decision" });
-    expect(JSON.stringify(await call("interactions/read"))).not.toContain("ExitPlanMode");
+    expect(await call("interactions/read")).toEqual({
+      type: "external-response", id: "interactions/read", result: { sessionId: "sess_1", interactions: [] },
+    });
     expect(errorFrom(await call("interactions/respond", { interactionId: "question", commandId: "plan", answer: {
       action: "accept", content: { answer: "approve" },
     } })).code).toBe("invalid_request");
@@ -1024,7 +1166,7 @@ describe("external API scoped owner", () => {
     { declared: ["sessions.write", "input.write"], supported: ["sessions.write"], missing: "input.write" },
   ])("blocks first input before admission when $missing is absent (client $declared, host $supported)", async ({ declared, supported, missing }) => {
     const { handlers, createScope, fake, base } = scopedFixture();
-    const established = establishExternalApiConnection(helloMessage({ capabilities: declared }), {
+    const established = establishExternalApiConnection(helloMessage({ protocolVersion: 2, capabilities: declared }), {
       handlers, serverVersion: "1", supportedCapabilities: supported,
     });
     if (!established.ok) throw new Error(established.error.code);
@@ -1090,6 +1232,59 @@ describe("external API scoped owner", () => {
     await waitFor(() => frames.length === events.length + 1);
     expect(frames.slice(0, -1)).toMatchObject(events.map(({ seq }) => ({ event: { seq, payload: { requestId: "ref" } } })));
     expect(JSON.stringify([read, frames])).not.toContain("private-");
+
+    // 修复原因（2026-12-27）：CLI 把问题和答案分别放在调度与结果事件里；结果和流式分片可以没有工具名。
+    const toolCallId = "call-1";
+    const toolName = "AskUserQuestion";
+    const assistantMessageId = "assistant-1";
+    const input = { questions: [{ question: "private-question" }] };
+    const part = { type: "tool", callId: toolCallId, tool: toolName, messageId: assistantMessageId, partId: "part-1" };
+    // 每行依次为事件类型、允许出站的字段、只存在于 owner 事件中的字段。
+    const samples: Array<[ZCodeSessionEvent["type"], Record<string, unknown>, Record<string, unknown>?]> = [
+      ["turn.started", { turnNumber: 1, input: "hello", foregroundExecutionId: "original-execution" }],
+      ["model.streaming", { kind: "text_delta", delta: "normal text", done: false }, { input }],
+      ["model.streaming", { kind: "reasoning_delta", delta: "normal reasoning", done: false }],
+      ["model.streaming", { kind: "tool_input_start", toolCallId, toolName, assistantMessageId }, { delta: "private-start" }],
+      ["model.streaming", { kind: "tool_input_delta", toolCallId, assistantMessageId }, { delta: "private-fragment" }],
+      ["model.streaming", { kind: "tool_input_end", toolCallId }, { delta: "private-end" }],
+      ["model.streaming", { kind: "tool_call", toolCallId, toolName }, { input, delta: "private-call" }],
+      ["tool.updated", { kind: "scheduled", toolCallId, toolName, assistantMessageId }, { input, display: { title: "private-title" } }],
+      ["tool.updated", { kind: "started", toolCallId, toolName }, { startedAt: 1, intent: "private-intent" }],
+      ["tool.updated", { kind: "progress", toolCallId }, { message: "private-progress", stdoutTail: "private-tail" }],
+      ["tool.updated", { kind: "result", toolCallId }, {
+        result: { success: true, content: "private-answer", display: { notes: "private-notes", preview: "private-preview" } }, duration: 1,
+      }],
+      ["tool.updated", { kind: "error", toolCallId }, { error: { message: "private-error" } }],
+      ["tool.updated", { kind: "raw", toolCallId }, { payload: { input } }],
+      ["tool.updated", { kind: "batch", toolCallIds: [toolCallId], successCount: 1, errorCount: 0 }],
+      ["message.upserted", { content: "normal reply", toolCalls: [{ id: toolCallId, name: toolName }] }, {
+        toolCalls: [{ id: toolCallId, name: toolName, input }],
+      }],
+      ["part.upserted", { part }, { part: { ...part, state: { input, output: "private-output" } } }],
+      ["part.delta", { messageId: assistantMessageId, partId: part.partId, field: "input" }, { delta: "private-delta" }],
+    ];
+    const expected = samples.map(([type, payload], index) => ({
+      ...sampleEvent, eventId: `tool-${index}`, seq: index + 1, type, payload,
+    }));
+    const source = expected.map((event, index) => ({ ...event, payload: { ...event.payload, ...samples[index]?.[2] } }));
+    const original = structuredClone(source);
+    vi.mocked(fake.service.readSessionEvents).mockResolvedValue(source);
+    fake.mocks.readSession.mockResolvedValue({ ...sampleSnapshot, runtime: { ...sampleSnapshot.runtime, eventSeq: source.length } });
+    const beforeResult = expected.findIndex(({ payload }) => payload.kind === "result");
+    for (const afterSeq of [0, beforeResult]) {
+      const page = await call("events/read", { afterSeq });
+      const pushed: ExternalApiSubscriptionFrame[] = [];
+      const remaining = expected.slice(afterSeq);
+      await call("events/subscribe", { afterSeq, maxEvents: remaining.length }, {
+        ownerId: "tool-refs", emit: (frame) => void pushed.push(frame),
+      });
+      await waitFor(() => pushed.length === remaining.length + 1);
+      expect(page).toEqual({ type: "external-response", id: "events/read", result: { events: remaining } });
+      expect(pushed.map((frame) => frame.type === "external-event" ? frame.event : frame.reason))
+        .toEqual([...remaining, "max_events"]);
+      expect(JSON.stringify([page, pushed])).not.toContain("private-");
+      expect(source).toEqual(original);
+    }
   });
 
   it.each(["request", "sink"])("releases a subscription on %s cancellation and stops advertising a disposed manager", async (source) => {
@@ -1201,10 +1396,14 @@ describe("external API scoped owner", () => {
   });
 
   it("uses owner snapshot revision, strictly maps queue commands and filters pending interactions", async () => {
-    const { handlers, fake, base } = scopedFixture();
+    const { handlers, fake, base, snapshot } = scopedFixture();
     const { call } = connect(handlers, ["queue.read", "queue.write", "interactions.read", "interactions.respond", "approvals.respond"]);
     const queue = await call("queue/read");
     expect(queue).toMatchObject({ result: { revision: 17, autoDrain: false, items: [{ queueItemId: "q1", text: "next", state: "queued" }] } });
+    // 修复原因（2026-12-27）：重复项不能按第一条寻址；让 owner 随后换版，确保 CAS 不自动补成新版本。
+    snapshot.queue.items.push({ ...snapshot.queue.items[0]!, text: "other", order: { admissionSeq: 2 } });
+    expect(errorFrom(await call("queue/read")).code).toBe("invalid_response");
+    snapshot.queue.items.pop();
     const interactions = await call("interactions/read");
     expect(interactions).toMatchObject({ result: { interactions: [{ interactionId: "perm_1" }, { interactionId: "question" }] } });
     expect(JSON.stringify([queue, interactions])).not.toContain("private-");
@@ -1229,6 +1428,13 @@ describe("external API scoped owner", () => {
         envelope: expect.objectContaining({ type, payload, ...cas, commandId: method, clientId: "external:client-a" }),
       }));
     }
+    snapshot.revision = 18;
+    const send = fake.mocks.sendConversationCommandV4;
+    send.mockResolvedValueOnce({ commandId: "stale", status: "stale", revisionAtDecision: 18, reasonCode: "proto.staleRevision" });
+    expect(await call("queue/delete", { queueItemId: "q1", commandId: "stale", baseRevision: 17 }))
+      .toMatchObject({ result: { status: "stale", reasonCode: "proto.staleRevision" } });
+    expect(send.mock.calls.at(-1)?.[0].envelope).toMatchObject({ commandId: "stale", baseRevision: 17 });
+    expect(send).toHaveBeenCalledTimes(7);
     expect(base.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
   });
 
@@ -1310,10 +1516,25 @@ describe("external API scoped owner", () => {
     expect(fake.mocks.readSessionEvents).toHaveBeenCalledOnce();
     expect(scoped.subscribeConversationV4).toHaveBeenCalledOnce();
     expect(dispose).toHaveBeenCalledOnce();
+
+    // 修复原因（2026-12-27）：实例退出时 existing-only 复核会直接失败；非空短页也不能证明已追平水位 3。
+    const { call } = connect(handlers, ["events.read"]);
+    fake.mocks.readSessionEvents.mockImplementationOnce(async () => {
+      scoped.getWorkspaceRuntimeIdentity.mockRejectedValueOnce(new Error("private-runtime-gone"));
+      return [sampleEvent];
+    });
+    const gone = await call("events/read", { afterSeq: 2 });
+    expect(errorFrom(gone)).toMatchObject({ code: "event_gap", details: { afterSeq: 2 } });
+    expect(JSON.stringify(gone)).not.toContain("private-runtime-gone");
+    fake.mocks.readSessionEvents.mockResolvedValueOnce([1, 2].map((seq) => ({ ...sampleEvent, seq, eventId: `event-${seq}` })));
+    expect(errorFrom(await call("events/read", { afterSeq: 0, limit: 3 })))
+      .toMatchObject({ code: "event_gap", details: { afterSeq: 0 } });
+    expect(fake.mocks.readSessionEvents).toHaveBeenCalledTimes(3);
+    expect(dispose).toHaveBeenCalledTimes(3);
   });
 
   it("reconnects with the real sequence, refuses a new epoch and suppresses late reads after interrupt", async () => {
-    const { handlers, scoped, fake, interrupt } = scopedFixture();
+    const { handlers, scoped, fake, interrupt, emitInitial, subscribeResult, detach, dispose } = scopedFixture();
     const capabilities = ["sessions.resume", "events.read", "events.subscribe"];
     const resume = await connect(handlers, capabilities).call("sessions/resume");
     expect(resume).toMatchObject({ result: { eventSeq: 3, eventEpoch: expect.any(String) } });
@@ -1321,8 +1542,34 @@ describe("external API scoped owner", () => {
     const { call } = connect(handlers, capabilities);
     expect(await call("events/read", { eventEpoch, afterSeq: 2 })).toMatchObject({ result: { events: [{ seq: 3 }] } });
     expect(errorFrom(await call("events/read", { eventEpoch, afterSeq: 4 })).code).toBe("event_gap");
-    scoped.getWorkspaceRuntimeIdentity.mockResolvedValueOnce({ workspaceKey: WORKSPACE, identity: "replacement", generation: 2 });
+    const original = { workspaceKey: WORKSPACE, identity: "runtime-1", generation: 1 };
+    const replacement = { ...original, generation: 2 };
+    scoped.getWorkspaceRuntimeIdentity.mockResolvedValue(replacement);
     expect(errorFrom(await call("events/read", { eventEpoch, afterSeq: 2 })).code).toBe("event_gap");
+    const emit = vi.fn();
+    const subscribe = () => call("events/subscribe", { afterSeq: 2, eventEpoch }, { ownerId: "stale", emit });
+    expect(errorFrom(await subscribe()).code).toBe("event_gap");
+    // 修复原因（2026-12-27）：新旧实例可恰好有相同序号。首帧先到、ACK 返回前换代时也不能发布挂接成功。
+    scoped.getWorkspaceRuntimeIdentity.mockResolvedValue(original);
+    scoped.subscribeConversationV4.mockImplementationOnce(async () => {
+      emitInitial();
+      scoped.getWorkspaceRuntimeIdentity.mockResolvedValue(replacement);
+      return subscribeResult;
+    });
+    fake.mocks.readSession.mockClear();
+    expect(errorFrom(await subscribe()).code).toBe("event_gap");
+    expect(fake.mocks.readSession).not.toHaveBeenCalled();
+    scoped.getWorkspaceRuntimeIdentity.mockResolvedValue(original);
+    fake.mocks.readSession.mockImplementationOnce(async () => {
+      scoped.getWorkspaceRuntimeIdentity.mockResolvedValue(replacement);
+      return sampleSnapshot;
+    });
+    expect(errorFrom(await call("sessions/resume")).code).toBe("event_gap");
+    expect(fake.mocks.readSessionEvents).toHaveBeenCalledOnce();
+    expect(emit).not.toHaveBeenCalled();
+    expect(detach).toHaveBeenCalledTimes(scoped.subscribeConversationV4.mock.calls.length);
+    expect(dispose).toHaveBeenCalledTimes(scoped.subscribeConversationV4.mock.calls.length);
+    scoped.getWorkspaceRuntimeIdentity.mockResolvedValue(original);
     let release!: () => void;
     fake.mocks.readSessionEvents.mockImplementationOnce(() => new Promise((resolveEvents) => {
       release = () => resolveEvents([sampleEvent]);
@@ -1403,9 +1650,62 @@ describe("external API scoped owner", () => {
     const failure = await call("input/send", { text: "go", inputId: "lost" });
     expect(errorFrom(failure)).toMatchObject({ code: "command_outcome_unknown", details: { commandId: "lost" } });
     expect(JSON.stringify(failure)).not.toContain("private failure");
-    expect(await call("commands/read", { commandId: "lost" })).toMatchObject({ result: { status: "unknown", commandId: "lost" } });
-    expect(scoped.queryConversationCommandsV4).toHaveBeenCalledWith(expect.objectContaining({ commands: [{ sessionId: "sess_1", commandId: "lost" }] }));
-    expect(fake.mocks.sendConversationCommandV4).toHaveBeenCalledTimes(2);
+    // 修复原因（2026-12-27）：仅模拟 Host 直接返回 unknown，无法发现错桶、错键或多条裁决被当成首次成功。
+    const key = { sessionId: "sess_1", commandId: "lost" };
+    const ack: CommandAck = {
+      commandId: key.commandId, status: "accepted", revisionAtDecision: 8,
+      result: { type: "inputAccepted", inputId: key.commandId, delivery: "queue" },
+    };
+    const match = { key, result: ack };
+    const query = scoped.queryConversationCommandsV4;
+    const readUnknown = async () => {
+      expect(await call("commands/read", key)).toEqual({
+        type: "external-response", id: "commands/read", result: { commandId: key.commandId, status: "unknown" },
+      });
+    };
+    await readUnknown();
+    query.mockRejectedValueOnce(new Error("query unavailable"));
+    await readUnknown();
+    const mismatches = [
+      [],
+      [{ key: { ...key, commandId: "other" }, result: ack }],
+      [{ key: { ...key, sessionId: "sess_2" }, result: ack }],
+      [{ key: { ...key, sessionId: null }, result: ack }],
+      [{ key, result: { ...ack, commandId: "other" } }],
+      [{ key, result: { ...ack, result: { type: "inputAccepted", delivery: "queue", inputId: "other" } } }],
+      [{ key, result: { ...ack, result: { type: "createSession", sessionId: "sess_1" } } }],
+      [{ key, result: { ...ack, result: { type: "forkAssistant", sessionId: "child" } } }],
+      [{ key, result: { ...ack, result: { type: "inputDisposition", delivery: "queue" } } }],
+      [{ key, result: { ...ack, result: { type: "resolveInteraction", resolvedBy: { clientId: "client-a" } } } }],
+      [{ key, result: { ...ack, revisionAtDecision: -1 } }],
+      [match, match],
+    ] satisfies Array<Awaited<ReturnType<typeof query>>["results"]>;
+    for (const results of mismatches) {
+      query.mockResolvedValueOnce({ results });
+      await readUnknown();
+    }
+    query.mockResolvedValueOnce({ results: [match] });
+    expect(await call("commands/read", key)).toMatchObject({
+      type: "external-response", result: { commandId: key.commandId, status: "accepted", inputId: key.commandId },
+    });
+    expect(query).toHaveBeenCalledTimes(mismatches.length + 3);
+    for (const [params] of query.mock.calls) expect(params.commands).toEqual([key]);
+    const createKey = { commandId: "create", sessionId: null };
+    for (const result of [
+      { type: "inputAccepted", delivery: "queue", inputId: createKey.commandId },
+      { type: "createSession", sessionId: " sess_1" },
+      { type: "createSession", sessionId: "sess_1", input: { delivery: "queue", inputId: "other" } },
+      { type: "createSession", sessionId: "sess_1" },
+    ] as const) {
+      query.mockResolvedValueOnce({ results: [{ key: createKey, result: { ...ack, commandId: createKey.commandId, result } }] });
+      const expected = result.type === "createSession" && result.sessionId === "sess_1" && !("input" in result)
+        ? { commandId: "create", status: "accepted", sessionId: "sess_1" }
+        : { commandId: "create", status: "unknown" };
+      expect(await call("commands/read", createKey)).toEqual({ type: "external-response", id: "commands/read", result: expected });
+      expect(query.mock.calls.at(-1)?.[0].commands).toEqual([createKey]);
+    }
+    expect(fake.mocks.sendConversationCommandV4.mock.calls.map(([{ envelope }]) => envelope.commandId))
+      .toEqual(["rename", "lost"]);
     expect(base.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
   });
 
@@ -1436,11 +1736,65 @@ describe("external API HTTP transport", () => {
     httpServer = undefined;
   });
 
+  it.each([1, 2])("shares v%s targeted stop negotiation, validation and conflict responses on HTTP and stdio", async (version) => {
+    const { handlers, fake, createScope } = scopedFixture();
+    const hello = helloMessage({ protocolVersion: version, capabilities: ["sessions.write"] });
+    const params = { workspace: { workspacePath: WORKSPACE }, sessionId: "sess_1", commandId: "stop-original" };
+    const targeted = { ...params, expectedForegroundExecutionId: "exec-original" };
+    expect(externalApiSessionsStopParamsSchema.parse(targeted)).toEqual(targeted);
+    for (const invalid of [params, { ...targeted, expectedForegroundExecutionId: " trimmed" },
+      { ...targeted, commandId: "alias " }, { ...targeted, sessionId: "sess\0_1" }]) {
+      expect(externalApiSessionsStopParamsSchema.safeParse(invalid).success).toBe(false);
+    }
+    const info = { type: "external-request", id: 1, method: "server/info" };
+    const missing = { ...info, id: 2, method: "sessions/stop", params };
+    const request = { ...missing, id: 3, params: targeted };
+    httpServer = createExternalApiHttpServer({ handlers, authToken: "local-test", port: 0 });
+    const { host, port } = await httpServer.listen();
+    const base = `http://${host}:${port}/v1`;
+    const handshake = await postJson(`${base}/hello`, "local-test", hello);
+    const headers = { "x-zcode-external-connection-id": (handshake.body as { connectionId: string }).connectionId };
+    const http = async (body: unknown) => (await postJson(`${base}/rpc`, "local-test", body, headers)).body;
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const reader = createLineReader(output);
+    const stdio = createExternalApiStdioServer({ input, output, handlers });
+    const pipe = (body: unknown) => { input.write(`${JSON.stringify(body)}\n`); return reader.next(); };
+    try {
+      const expected = { protocolVersion: version, enabledCapabilities: version === 1 ? [] : ["sessions.write"] };
+      for (const ack of [handshake.body, await pipe(hello)]) expect(ack).toMatchObject(expected);
+      for (const rpc of [http, pipe]) {
+        expect(await rpc(info)).toMatchObject({ result: expected });
+        expect(errorFrom(await rpc(missing)).code).toBe(version === 1 ? "capability_unavailable" : "invalid_request");
+      }
+      expect(createScope).not.toHaveBeenCalled();
+      const send = fake.mocks.sendConversationCommandV4;
+      for (const rpc of [http, pipe]) {
+        if (version === 1) {
+          expect(errorFrom(await rpc(request)).code).toBe("capability_unavailable");
+          continue;
+        }
+        send.mockResolvedValueOnce({ commandId: params.commandId, status: "rejected", reasonCode: "proto.commandConflict", revisionAtDecision: 7 });
+        expect(await rpc(request)).toMatchObject({ result: { status: "rejected", reasonCode: "proto.commandConflict" } });
+      }
+      expect(send).toHaveBeenCalledTimes(version === 1 ? 0 : 2);
+    } finally {
+      stdio.dispose();
+    }
+  });
+
   it("advertises only complete wired capability groups and the same info on HTTP and stdio", async () => {
-    const handlers = { ...createHandlers().handlers };
-    delete handlers[EXTERNAL_API_METHODS.sessionsCompact];
+    // 修复原因（2026-12-27）：裸服务本来就没有 sessions.write；先证实完整组可用，再只摘掉 compact。
+    const fixture = scopedFixture();
+    const { createScope } = fixture;
+    const handlers = { ...fixture.handlers };
+    delete handlers["sessions/resume"];
     const options = { handlers, serverVersion: "transport-version", supportedCapabilities: ["sessions.write", "sessions.read", "sessions.resume", "private.rpc"] };
-    const hello = helloMessage({ capabilities: options.supportedCapabilities });
+    const hello = helloMessage({ protocolVersion: 2, capabilities: options.supportedCapabilities });
+    expect(establishExternalApiConnection(hello, options)).toMatchObject({
+      ok: true, ack: { enabledCapabilities: ["sessions.read", "sessions.write"] },
+    });
+    delete handlers[EXTERNAL_API_METHODS.sessionsCompact];
     const info = { type: "external-request", id: 1, method: "server/info" };
     httpServer = createExternalApiHttpServer({ ...options, authToken: "local-test", port: 0 });
     const address = await httpServer.listen();
@@ -1453,12 +1807,23 @@ describe("external API HTTP transport", () => {
     const reader = createLineReader(output);
     const stdio = createExternalApiStdioServer({ ...options, input, output });
     try {
-      input.write(`${JSON.stringify(hello)}\n${JSON.stringify(info)}\n`);
-      const snapshot = { capabilities: ["sessions.read"], enabledCapabilities: ["sessions.read"], serverVersion: "transport-version" };
-      for (const ack of [httpHello.body, await reader.next()]) {
-        expect(ack).toMatchObject({ ...snapshot, unsupportedCapabilities: ["private.rpc", "sessions.resume", "sessions.write"] });
+      const create = { ...info, id: 2, method: "sessions/create", params: { workspace: { workspacePath: WORKSPACE } } };
+      input.write(`${JSON.stringify(hello)}\n${JSON.stringify(info)}\n${JSON.stringify(create)}\n`);
+      const snapshot = { protocolVersion: 2, capabilities: ["sessions.read"], enabledCapabilities: ["sessions.read"], serverVersion: "transport-version" };
+      const blocked = await postJson(`${base}/v1/rpc`, "local-test", create, headers);
+      expect(blocked.status).toBe(403);
+      for (const [ack, response, denied] of [
+        [httpHello.body, httpInfo.body, blocked.body], [await reader.next(), await reader.next(), await reader.next()],
+      ]) {
+        expect(ack).toMatchObject({ type: "external-hello-ack", ...snapshot, connectionId: expect.any(String),
+          unsupportedCapabilities: ["private.rpc", "sessions.resume", "sessions.write"] });
+        const { connectionId } = ack as { connectionId: string };
+        expect(response).toMatchObject({ type: "external-response", id: info.id, result: { ...snapshot, connectionId } });
+        expect(errorFrom(denied)).toMatchObject({
+          code: "capability_unavailable", details: { method: create.method, requiredCapability: "sessions.write" },
+        });
       }
-      for (const response of [httpInfo.body, await reader.next()]) expect(response).toMatchObject({ result: snapshot });
+      expect(createScope).not.toHaveBeenCalled();
     } finally {
       stdio.dispose();
     }
@@ -1666,19 +2031,19 @@ describe("external API HTTP transport", () => {
 
     const incompatible = await postJson(`${base}/v1/hello`, "secret-token", {
       ...helloMessage(),
-      protocolVersion: 2,
-      minProtocolVersion: 2,
+      protocolVersion: 3,
+      minProtocolVersion: 3,
     });
     expect(incompatible.status).toBe(400);
     expect(errorFrom(incompatible.body).code).toBe(EXTERNAL_API_ERROR_CODES.incompatibleProtocol);
 
     const downgraded = await postJson(`${base}/v1/hello`, "secret-token", {
       ...helloMessage(),
-      protocolVersion: 2,
+      protocolVersion: 3,
       minProtocolVersion: 1,
     });
     expect(downgraded.status).toBe(200);
-    expect((downgraded.body as { protocolVersion: number }).protocolVersion).toBe(1);
+    expect((downgraded.body as { protocolVersion: number }).protocolVersion).toBe(2);
   });
 
   it("rejects oversized bodies and expired connections with structured errors", async () => {
@@ -1819,7 +2184,7 @@ describe("external API stdio transport", () => {
 
     const second = startStdio(handlers);
     second.input.write(
-      JSON.stringify({ ...helloMessage(), protocolVersion: 2, minProtocolVersion: 2 }) + "\n",
+      JSON.stringify({ ...helloMessage(), protocolVersion: 3, minProtocolVersion: 3 }) + "\n",
     );
     const incompatible = await second.reader.next();
     const error = errorFrom(incompatible);
@@ -2110,7 +2475,9 @@ describe("external API subscription manager and handlers", () => {
 
   it("applies backpressure: next poll waits until the previous frame write settles", async () => {
     const fake = createEventService([makeEvent(3), makeEvent(4)]);
+    let now = 0;
     const manager = createExternalApiSubscriptionManager({
+      now: () => now,
       createSubscriptionId: () => "sub_backpressure",
     });
     const handlers = createExternalApiServiceHandlers({
@@ -2126,58 +2493,48 @@ describe("external API subscription manager and handlers", () => {
     expect(established.ok).toBe(true);
     if (!established.ok) return;
 
-    const abortController = new AbortController();
-    const frames: ExternalApiSubscriptionFrame[] = [];
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolveGate) => {
-      releaseFirst = resolveGate;
-    });
-    let heldFirst = false;
-    const sink: ExternalApiEventSink = {
-      ownerId: "owner_bp",
-      signal: abortController.signal,
-      emit(frame) {
-        frames.push(frame);
-        if (frame.type === "external-event" && !heldFirst) {
-          heldFirst = true;
-          return firstGate;
-        }
-      },
-    };
-    await dispatchExternalApiRequest(
-      established.connection,
-      {
-        type: "external-request",
-        id: 1,
-        method: EXTERNAL_API_METHODS.eventsSubscribe,
-        params: {
-          workspace: { workspacePath: WORKSPACE },
-          sessionId: "sess_1",
-          afterSeq: 2,
-          limit: 1,
-          pollIntervalMs: 10,
-          maxEvents: 2,
-          maxDurationMs: 3000,
-        },
-      },
-      handlers,
-      { eventSink: sink },
-    );
-
-    await waitFor(() => frames.length === 1);
-    await new Promise((resolveWait) => setTimeout(resolveWait, 60));
-    // 第一帧写回未完成：不安排下一轮轮询，也不在内存里攒事件。
-    expect(fake.readSessionEvents).toHaveBeenCalledTimes(1);
-    expect(frames).toHaveLength(1);
-
-    releaseFirst();
-    await waitFor(() => fake.readSessionEvents.mock.calls.length >= 2 && frames.length >= 3);
-    expect(frames.map((frame) => frame.type)).toEqual([
-      "external-event",
-      "external-event",
-      "external-subscription-closed",
-    ]);
-    expect(manager.size()).toBe(0);
+    const duration = 3000;
+    const poll = 10;
+    // 修复原因（2026-12-27）：首帧背压时既不能另起轮询，也不能在截止后继续写同一页的第二帧。
+    vi.useFakeTimers();
+    try {
+      for (const expires of [false, true]) {
+        const gate = Promise.withResolvers<void>();
+        const frames: ExternalApiSubscriptionFrame[] = [];
+        fake.readSessionEvents.mockClear();
+        const response = await dispatchExternalApiRequest(established.connection, {
+          type: "external-request", id: 1, method: EXTERNAL_API_METHODS.eventsSubscribe,
+          params: {
+            workspace: { workspacePath: WORKSPACE }, sessionId: "sess_1", afterSeq: 2,
+            limit: expires ? 2 : 1, pollIntervalMs: poll, maxEvents: 2, maxDurationMs: duration,
+          },
+        }, handlers, { eventSink: {
+          ownerId: "owner_bp",
+          emit(frame) {
+            frames.push(frame);
+            if (frames.length === 1) return gate.promise;
+          },
+        } });
+        expect(response).toMatchObject({ type: "external-response", result: { subscriptionId: "sub_backpressure" } });
+        await vi.advanceTimersByTimeAsync(poll * 2);
+        expect(fake.readSessionEvents).toHaveBeenCalledOnce();
+        expect(frames).toMatchObject([{ type: "external-event", event: { seq: 3 } }]);
+        // 仅调整时钟读数，让已在等待的微任务先于截止定时器恢复。
+        if (expires) now += duration;
+        gate.resolve();
+        await vi.advanceTimersByTimeAsync(poll);
+        expect(fake.readSessionEvents).toHaveBeenCalledTimes(expires ? 1 : 2);
+        expect(frames).toMatchObject([
+          { type: "external-event", event: { seq: 3 } },
+          ...(expires ? [] : [{ type: "external-event", event: { seq: 4 } }]),
+          { type: "external-subscription-closed", reason: expires ? "max_duration" : "max_events" },
+        ]);
+        expect(manager.size()).toBe(0);
+      }
+    } finally {
+      manager.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("isolates subscriptions by session and lets unsubscribe stop polling", async () => {
@@ -2505,9 +2862,11 @@ describe("external API stdio event subscription push", () => {
   it("wakes on matching owner frames, reads real events once and releases scoped observation", async () => {
     const { handlers, fake, notify, dispose, detach } = scopedFixture();
     fake.mocks.readSession.mockResolvedValueOnce({ ...sampleSnapshot, runtime: { ...sampleSnapshot.runtime, eventSeq: 2 } });
-    fake.mocks.readSessionEvents.mockResolvedValueOnce([]);
+    const foregroundExecutionId = "observed-via-owner-subscription";
+    const event = { ...sampleEvent, payload: { ...sampleEvent.payload, foregroundExecutionId } };
+    fake.mocks.readSessionEvents.mockResolvedValueOnce([]).mockResolvedValueOnce([event]);
     const { input, reader } = startStdio(handlers);
-    input.write(`${JSON.stringify(helloMessage())}\n`);
+    input.write(`${JSON.stringify(helloMessage({ protocolVersion: 2 }))}\n`);
     await reader.next();
     input.write(`${JSON.stringify({
       type: "external-request", method: "events/subscribe", id: 1,
@@ -2520,7 +2879,7 @@ describe("external API stdio event subscription push", () => {
     expect(fake.mocks.readSessionEvents).toHaveBeenCalledTimes(1);
     notify("owner-sub");
     notify("owner-sub");
-    expect(await reader.next()).toMatchObject({ type: "external-event", event: { eventId: "evt_1", seq: 3 } });
+    expect(await reader.next()).toMatchObject({ type: "external-event", event: { eventId: "evt_1", seq: 3, payload: { foregroundExecutionId } } });
     expect(await reader.next()).toMatchObject({ type: "external-subscription-closed", reason: "max_events" });
     expect(fake.mocks.readSessionEvents).toHaveBeenCalledTimes(2);
     expect(detach).toHaveBeenCalledOnce();

@@ -342,6 +342,8 @@ export interface WorkflowDriver {
   ): Promise<SessionRef>;
   startAsk(session: SessionRef, instance: InstanceRef, message: AskMessage): void;
   respondToSubmit(instance: InstanceRef, verdict: SubmitVerdict): void;
+  /** 终态抢占成功后、任何取消或回放回调之前同步封住准入；不代替逐问 cancelAsk 或最后的 dispose。 */
+  beginSettlement?(): void;
   cancelAsk(instance: InstanceRef): void;
   /**
    * 执行一次世界读取。`args` 是脚本调用点的**位置实参**，lowering 原样打包、不做任何检查；

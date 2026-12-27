@@ -7,45 +7,12 @@
  * 行本身不轮询、不订阅——数据由 `useIndexOverview` 统一提供。
  */
 import { useMemo, type ReactNode } from "react";
-import {
-  CircleAlertIcon,
-  DatabaseIcon,
-  DownloadIcon,
-  PauseIcon,
-  PlayIcon,
-  PowerIcon,
-  PowerOffIcon,
-  RefreshCwIcon,
-  SquareIcon,
-  Trash2Icon,
-} from "lucide-react";
-import {
-  TID_SETTINGS_INDEX_ROW,
-  TID_SETTINGS_INDEX_ROW_CANCEL,
-  TID_SETTINGS_INDEX_ROW_DELETE,
-  TID_SETTINGS_INDEX_ROW_DISABLE,
-  TID_SETTINGS_INDEX_ROW_ENABLE,
-  TID_SETTINGS_INDEX_ROW_EXPORT,
-  TID_SETTINGS_INDEX_ROW_PAUSE,
-  TID_SETTINGS_INDEX_ROW_REBUILD,
-  TID_SETTINGS_INDEX_ROW_RESUME,
-} from "@zcode/shared/test-ids";
-import { Button } from "@/components/ui/button.js";
+import { CircleAlertIcon, DatabaseIcon } from "lucide-react";
+import { TID_SETTINGS_INDEX_ROW } from "@zcode/shared/test-ids";
 import { Spinner } from "@/components/ui/spinner.js";
-import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { getWorkspaceIndexActions } from "./indexRowActions.js";
-import type { IndexWorkspaceRowState } from "./useIndexOverview.js";
-
-/** 索引库占用展示；只在管理页使用，避免为了一个数字跨模块引依赖。 */
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const exponent = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
-  const value = bytes / 1024 ** exponent;
-  const digits = exponent === 0 ? 0 : value >= 10 ? 1 : 2;
-  return `${value.toFixed(digits)} ${units[exponent]}`;
-}
+import { IndexWorkspaceControls, type IndexRowActionHandlers } from "./IndexWorkspaceControls.js";
+import { formatIndexBytes, type IndexWorkspaceRowState } from "./indexOverviewProjection.js";
 
 // 文件平台传回的是稳定错误码；其余操作保留 Host 的原始诊断。
 const ACTION_ERROR_LABELS = new Map([
@@ -139,29 +106,14 @@ export function IndexWorkspaceRow({
   row,
   active,
   onOpen,
-  onRebuild,
-  onPause,
-  onResume,
-  onCancel,
-  onEnable,
-  onDisable,
-  onExport,
-  onDelete,
-}: {
+  ...handlers
+}: IndexRowActionHandlers & {
   row: IndexWorkspaceRowState;
   active?: boolean;
   onOpen(): void;
-  onRebuild(): void;
-  onPause(): void;
-  onResume(): void;
-  onCancel(): void;
-  onEnable(): void;
-  onDisable(): void;
-  onExport(): void;
-  onDelete(): void;
 }) {
   const { intl, locale } = useZCodeIntl();
-  const { snapshot, supportsLifecycle, supportsExport, supportsIndexToggle } = row;
+  const { snapshot } = row;
   const hostLabel = row.target.hostLabel ?? intl.formatMessage({
     id: row.target.hostKey === "local" ? "settings.scope.localDevice" : "settings.machine.unknownRemote",
   });
@@ -174,11 +126,6 @@ export function IndexWorkspaceRow({
   const indexEnabled = snapshot !== null && rowIndexState !== "disabled";
   const ready = indexEnabled && snapshot?.ready === true;
   const partial = Boolean(indexEnabled && snapshot && !ready && rowIndexState === "idle" && hasPartialIndexData(snapshot));
-  const enabling = row.pending === "enable";
-  const rebuilding = row.pending === "rebuild";
-  const busy = row.pending !== undefined;
-  const building = rowIndexState === "building";
-  const actions = getWorkspaceIndexActions(row);
   // 正常关闭会保留旧摘要但把生命周期重置为 idle；关闭态显式 error 则是本次读摘要失败。
   // 行操作报错不能覆盖这条诊断，否则一次导出失败会把真正的索引错误藏起来。
   const indexError = indexEnabled
@@ -380,7 +327,7 @@ export function IndexWorkspaceRow({
               <TinyBadge>
                 {intl.formatMessage(
                   { id: "settings.contextEngine.index.bytes" },
-                  { size: formatBytes(snapshot.indexBytes) },
+                  { size: formatIndexBytes(snapshot.indexBytes) },
                 )}
               </TinyBadge>
             ) : null}
@@ -392,165 +339,13 @@ export function IndexWorkspaceRow({
             {row.target.path}
           </div>
         </div>
-        <div
-          role="group"
-          aria-label={`${hostLabel} · ${row.target.path}`}
-          aria-busy={busy}
-          className="flex max-w-full flex-wrap items-center gap-1.5"
-          onClick={(event) => event.stopPropagation()}
-          onKeyDown={(event) => event.stopPropagation()}
-        >
-          {!snapshot ? null : indexEnabled ? (
-            <>
-              {row.supportsRebuild ? (
-                <ControlHintTooltip
-                  title={intl.formatMessage({ id: "settings.contextEngine.index.rebuildHint" })}
-                >
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-7 text-ui-xs"
-                    onClick={onRebuild}
-                    disabled={busy || rowIndexState === "paused"}
-                    data-testid={TID_SETTINGS_INDEX_ROW_REBUILD}
-                  >
-                    <RefreshCwIcon className={`size-3.5 ${rebuilding ? "animate-spin" : ""}`} />
-                    {intl.formatMessage({ id: "settings.contextEngine.dashboard.rebuild" })}
-                  </Button>
-                </ControlHintTooltip>
-              ) : null}
-              {building && supportsLifecycle.cancel ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onCancel}
-                  disabled={busy}
-                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.cancel" })}
-                  data-testid={TID_SETTINGS_INDEX_ROW_CANCEL}
-                >
-                  <SquareIcon className="size-3.5" aria-hidden="true" />
-                </Button>
-              ) : null}
-              {rowIndexState === "paused" && supportsLifecycle.resume ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onResume}
-                  disabled={busy}
-                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.resume" })}
-                  data-testid={TID_SETTINGS_INDEX_ROW_RESUME}
-                >
-                  <PlayIcon className="size-3.5" aria-hidden="true" />
-                </Button>
-              ) : null}
-              {rowIndexState !== "paused" && supportsLifecycle.pause ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onPause}
-                  disabled={busy || !building}
-                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.pause" })}
-                  data-testid={TID_SETTINGS_INDEX_ROW_PAUSE}
-                >
-                  <PauseIcon className="size-3.5" aria-hidden="true" />
-                </Button>
-              ) : null}
-              {supportsExport ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onExport}
-                  disabled={busy}
-                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.export" })}
-                  data-testid={TID_SETTINGS_INDEX_ROW_EXPORT}
-                >
-                  <DownloadIcon className="size-3.5" aria-hidden="true" />
-                </Button>
-              ) : null}
-              {actions.delete ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onDelete}
-                  disabled={actions.deleteDisabled}
-                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.delete" })}
-                  data-testid={TID_SETTINGS_INDEX_ROW_DELETE}
-                  className="text-destructive hover:bg-destructive-surface hover:text-destructive-surface-foreground"
-                >
-                  <Trash2Icon className="size-3.5" aria-hidden="true" />
-                </Button>
-              ) : null}
-              {supportsIndexToggle ? (
-                <ControlHintTooltip
-                  title={intl.formatMessage({ id: "settings.contextEngine.index.disableHint" })}
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon-sm"
-                    onClick={onDisable}
-                    disabled={busy}
-                    aria-label={intl.formatMessage({ id: "settings.contextEngine.index.disable" })}
-                    data-testid={TID_SETTINGS_INDEX_ROW_DISABLE}
-                  >
-                    <PowerOffIcon className="size-3.5" aria-hidden="true" />
-                  </Button>
-                </ControlHintTooltip>
-              ) : null}
-            </>
-          ) : (
-            <>
-              {/* 未启用：主动作是「启用索引」；不变的状态面不渲染重建/暂停，避免用户以为索引正在跑。 */}
-              {actions.enable ? (
-                <ControlHintTooltip
-                  title={intl.formatMessage({ id: "settings.contextEngine.index.enableActionHint" })}
-                >
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="h-7 text-ui-xs"
-                    onClick={onEnable}
-                    disabled={busy}
-                    data-testid={TID_SETTINGS_INDEX_ROW_ENABLE}
-                  >
-                    {enabling ? (
-                      <Spinner className="size-3.5" />
-                    ) : (
-                      <PowerIcon className="size-3.5" aria-hidden="true" />
-                    )}
-                    {intl.formatMessage({ id: "settings.contextEngine.index.enable" })}
-                  </Button>
-                </ControlHintTooltip>
-              ) : null}
-              {/*
-              未启用行也必须有删除：关闭索引只停构建与监听、磁盘库还在，用户要清掉这份遗留库时
-              不该被迫「先启用再删除」（那会顺带又建一次库）。关闭态摘要可能缺计数，删除不按
-              neverIndexed 禁用——deleteIndex 对不存在的库是幂等 no-op，删完行仍是未启用。
-            */}
-              {actions.delete ? (
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onDelete}
-                  disabled={actions.deleteDisabled}
-                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.delete" })}
-                  data-testid={TID_SETTINGS_INDEX_ROW_DELETE}
-                  className="text-destructive hover:bg-destructive-surface hover:text-destructive-surface-foreground"
-                >
-                  <Trash2Icon className="size-3.5" aria-hidden="true" />
-                </Button>
-              ) : null}
-            </>
-          )}
-        </div>
+        <IndexWorkspaceControls
+          {...handlers}
+          row={row}
+          intl={intl}
+          hostLabel={hostLabel}
+          indexEnabled={indexEnabled}
+        />
       </div>
 
       {!snapshot ? null : indexEnabled ? (

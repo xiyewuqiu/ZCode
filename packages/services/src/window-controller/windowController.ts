@@ -19,12 +19,12 @@ import type {
   WindowHostTaskAddress,
 } from "@zcode/shared/zcode-protocol-v4";
 import { createServiceDescriptor } from "../descriptors.js";
-import type { ZCodeArchivedTaskDeletionResult } from "#src/session/zcodeTaskService.js";
 import type {
+  ZCodeArchivedTaskDeletionResult,
   ZCodeTaskListItem,
   ZCodeTaskListQuery,
   ZCodeTaskListResult,
-} from "../session/zcodeTaskListTypes.js";
+} from "../session/index.js";
 
 export type WindowHostControllerMutation =
   | { kind: "rename"; title: string }

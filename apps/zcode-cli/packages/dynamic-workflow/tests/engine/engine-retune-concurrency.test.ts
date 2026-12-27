@@ -52,6 +52,23 @@ const capsEvents = (driver: FakeDriver): Array<Extract<RunEvent, { type: "run-ca
   driver.eventsOfType("run-caps-changed");
 
 describe("WorkflowEngine — setMaxConcurrency（就地改本 run 的并发上界）", () => {
+  it("日记更新失败不能提前开额或吞掉下次调高", async () => {
+    const { engine, driver, journal } = setup({ maxConcurrency: 1 });
+    const update = journal.updateRunCaps.bind(journal);
+    journal.updateRunCaps = () => { throw new Error("caps write failed"); };
+    expect(() => engine.setMaxConcurrency(2)).toThrow("caps write failed");
+    const pending = Promise.allSettled(askEachOnItsOwnActor(engine, 2));
+    await flush();
+    expect(driver.startAskCount()).toBe(1);
+    expect(capsEvents(driver)).toEqual([]);
+    journal.updateRunCaps = update;
+    expect(engine.setMaxConcurrency(2)).toBe(true);
+    await flush();
+    expect(driver.startAskCount()).toBe(2);
+    engine.stop("user");
+    await pending;
+  });
+
   it("调低：不再派发新 ask，在飞的照常跑完", async () => {
     const { engine, driver } = setup({ maxConcurrency: 2 });
     const [p1, p2, p3] = askEachOnItsOwnActor(engine, 3);

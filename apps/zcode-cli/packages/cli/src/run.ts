@@ -1,8 +1,8 @@
 import { ToolSearchModeSchema } from "@zcode/contracts";
-import { extractDisallowedToolsArgs, parseGlobalArgs, terminalInvocationError } from "./arguments.js";
+import { parseCliInvocation, terminalInvocationError, type ParsedGlobalArgs } from "./arguments.js";
 import { createNodeLoggerFactory } from "@zcode/adapters";
-import { getRuntimeInfo, type PresentationSurface } from "@zcode/core";
-import { color, formatJson, supportsColor } from "@zcode/core";
+import type { PresentationSurface } from "@zcode/core";
+import type { DynamicWorkflowMode } from "@zcode/shared";
 import { getZCodeCopy, isUiLocale, type UiLocale } from "@zcode/i18n";
 import type { RunContext, GlobalOptions, GlobalOutputFormat } from "@zcode/shared-types";
 import {
@@ -10,25 +10,26 @@ import {
   loadCliDotenv,
   prepareCliRuntimeEnv,
   requiresTerminalService,
-  shouldLoadCliDotenvForProtocolServer,
   terminalServiceEnvironment,
 } from "./env.js";
 import { formatCliHelp } from "./help.js";
-import { runHooksCommand } from "./hooks-trust-command.js";
+import {
+  runCommandsCommand,
+  runDoctor,
+  runHooksCommand,
+  runSkillsCommand,
+  runZCodeProtocolCommand,
+} from "./commands/index.js";
 import { detectCliLocale } from "./locale.js";
-import { loadBootstrapModule } from "./bootstrap-loader.js";
 import { runEmbeddedSearchCli } from "./internal-search/embedded-search-cli.js";
-import { runCommandsCommand } from "./commands-command.js";
 import { resolveCliCwd } from "./cwd.js";
 import { runLoginCommand, runLogoutCommand } from "./login-command.js";
-import { CLI_COMMAND_NAME, CLI_PROCESS_NAME } from "./process-name.js";
 import { isPluginHostInvocation, runPluginHostCommand } from "./plugin-host-command.js";
 import { isDwfChildInvocation, runDwfChildCommand } from "./dwf-child-command.js";
 import { runPrompt } from "./prompt-command.js";
-import { runPlanCommand } from "./plan-command.js";
+import { runPlanCommand } from "./workflow-plan/index.js";
 import { runEnhanceCommand } from "./enhance-command.js";
 import { runPluginsCommand, type PluginsCommandFlags } from "./plugins-command.js";
-import { runSkillsCommand } from "./skills-command.js";
 import { runTuiCommand } from "./tui-command.js";
 import { resolveBrowserStateSelection, validateBrowserStateFlags } from "./browser-state-option.js";
 import {
@@ -75,7 +76,7 @@ const SURFACE_SCOPE_ERROR =
 const MEMORY_BENCH_SCOPE_ERROR = "--memory-bench can only be used with -p/--prompt.";
 
 const pluginsCommandFlags = (
-  values: ReturnType<typeof parseGlobalArgs>["values"],
+  values: ParsedGlobalArgs["values"],
 ): PluginsCommandFlags => ({
   ...(values.all === true ? { all: true } : {}),
   ...(values.available === true ? { available: true } : {}),
@@ -110,7 +111,7 @@ const isPresentationSurfaceSupportedInvocation = (input: {
 };
 
 const globalOptions = (
-  values: ReturnType<typeof parseGlobalArgs>["values"],
+  values: ParsedGlobalArgs["values"],
   locale: UiLocale | undefined,
   detectedLocale: GlobalOptions["detectedLocale"],
   browserUse: GlobalOptions["browserUse"],
@@ -181,7 +182,7 @@ const normalizePresentationSurface = (value: string | undefined): PresentationSu
 };
 
 const normalizeTargetRequest = (
-  values: ReturnType<typeof parseGlobalArgs>["values"],
+  values: ParsedGlobalArgs["values"],
 ): CliTargetRequest | undefined => {
   const rawTarget = values.target as string | undefined;
   const replaceExisting = values["target-replace"] === true;
@@ -210,108 +211,10 @@ const buildHeadlessTargetCommand = (targetRequest: CliTargetRequest): string =>
 
 const writeHelp = (
   stdout: NodeJS.WriteStream,
-  locale?: UiLocale,
-  detectedLocale?: GlobalOptions["detectedLocale"],
+  options?: GlobalOptions,
+  workflowMode?: DynamicWorkflowMode,
 ): void => {
-  stdout.write(formatCliHelp(version, locale, detectedLocale));
-};
-
-const runDoctor = (ctx: RunContext, options: GlobalOptions, workingDirectory: string): number => {
-  const runtime = getRuntimeInfo();
-  const payload = {
-    cli: {
-      name: CLI_COMMAND_NAME,
-      processName: CLI_PROCESS_NAME,
-      version,
-    },
-    runtime: {
-      arch: runtime.arch,
-      cwd: workingDirectory,
-      execPath: runtime.execPath,
-      node: runtime.node,
-      platform: runtime.platform,
-      processTitle: process.title,
-      sea: runtime.sea,
-    },
-    packaging: {
-      default: "node-bundle",
-      sea: "optional",
-    },
-  };
-
-  if (options.json) {
-    ctx.stdout.write(formatJson(payload));
-    return 0;
-  }
-
-  const colors = supportsColor(ctx.stdout, options.noColor);
-  ctx.stdout.write(`${color.bold("zcode doctor", colors)}\n`);
-  ctx.stdout.write(`version: ${payload.cli.version}\n`);
-  ctx.stdout.write(`process: ${payload.runtime.processTitle}\n`);
-  ctx.stdout.write(`node: ${payload.runtime.node}\n`);
-  ctx.stdout.write(`platform: ${payload.runtime.platform}/${payload.runtime.arch}\n`);
-  ctx.stdout.write(`sea: ${payload.runtime.sea ? "yes" : "no"} (${payload.packaging.sea})\n`);
-  ctx.stdout.write(`default artifact: ${payload.packaging.default}\n`);
-
-  if (options.verbose) {
-    ctx.stdout.write(`execPath: ${payload.runtime.execPath}\n`);
-    ctx.stdout.write(`cwd: ${payload.runtime.cwd}\n`);
-  }
-
-  return 0;
-};
-
-const runZCodeProtocolCommand = async (
-  ctx: RunContext,
-  options: GlobalOptions,
-  deps: RunDependencies,
-  presentationSurface: PresentationSurface,
-  prepareStorageOnly = false,
-): Promise<number> => {
-  try {
-    const env = prepareCliRuntimeEnv(deps.env ?? process.env);
-    const workingDirectory = (deps.cwd ?? process.cwd)();
-    // 打包态 app-server 是 desktop host 的内部协议子进程。
-    // 如果这里继续从 workspace 向上读取用户 .env，读文件失败或环境污染会在协议建立前
-    // 直接退出，外层只能看到 ZCode agent transport closed。
-    const dotenvResult = shouldLoadCliDotenvForProtocolServer(env)
-      ? (deps.loadDotenv ?? loadCliDotenv)({
-          cwd: workingDirectory,
-          env,
-        })
-      : {
-          keys: [],
-          loaded: false,
-        };
-    applyCliRuntimeEnvSanitization(env);
-
-    if (dotenvResult.error) {
-      throw new Error(`Failed to load environment file: ${dotenvResult.path}`, {
-        cause: dotenvResult.error,
-      });
-    }
-
-    const runProtocolAgent =
-      deps.runZCodeProtocolAgent ?? (await loadBootstrapModule()).runZCodeProtocolAgent;
-    await runProtocolAgent({
-      lifecycle: deps.protocolLifecycle,
-      cwd: workingDirectory,
-      env,
-      input: deps.protocolInput ?? ctx.stdin,
-      output: ctx.stdout,
-      presentationSurface,
-      prepareStorageOnly,
-      version,
-    });
-    return 0;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    ctx.stderr.write(`Error: ${message}\n`);
-    if (options.verbose && error instanceof Error && error.stack) {
-      ctx.stderr.write(`${error.stack}\n`);
-    }
-    return 1;
-  }
+  stdout.write(formatCliHelp(version, options?.locale, options?.detectedLocale, workflowMode));
 };
 
 export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<number> => {
@@ -338,13 +241,9 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
     return await runHooksCommand(ctx, deps, version);
   }
 
-  let parsed: ReturnType<typeof parseGlobalArgs>;
-  let toolDisallowlist: readonly string[] | undefined;
-
+  let parsed: ReturnType<typeof parseCliInvocation>;
   try {
-    const extracted = extractDisallowedToolsArgs(ctx.argv);
-    parsed = parseGlobalArgs(extracted.args);
-    toolDisallowlist = extracted.toolDisallowlist;
+    parsed = parseCliInvocation(ctx.argv);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     ctx.stderr.write(`${message}\n\n`);
@@ -486,8 +385,11 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
     return 1;
   }
 
-  if (parsed.values.help === true) {
-    writeHelp(ctx.stdout, options.locale, options.detectedLocale);
+  const workflowMode = workflowModeOption ?? DEFAULT_CLI_WORKFLOW_MODE;
+  // 修复原因（2026-12-27）：位置 `help` 之前落到末尾 switch，先做 cwd/路由准备且与 `--help` 行为不一致。
+  // 两种公开帮助入口都只读取 locale/workflow mode，不扫描工作区、不启动 Provider 或会话。
+  if (parsed.helpInvocation) {
+    writeHelp(ctx.stdout, options, workflowMode);
     return 0;
   }
 
@@ -530,7 +432,6 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
     ctx.stderr.write(`${WORKFLOW_MODE_SCOPE_ERROR}\n`);
     return 1;
   }
-  const workflowMode = workflowModeOption ?? DEFAULT_CLI_WORKFLOW_MODE;
 
   // 只对本次启动生效的参数，作用域相同；报第一个用到的参数。
   const launchOnlyScopeError = (
@@ -679,7 +580,7 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
 
   switch (commandName(parsed.positionals)) {
     case "help":
-      writeHelp(ctx.stdout, options.locale, options.detectedLocale);
+      writeHelp(ctx.stdout, options, workflowMode);
       return 0;
     case "version":
       ctx.stdout.write(`${version}\n`);
@@ -690,6 +591,7 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
         ctx,
         options,
         commandDeps,
+        version,
         presentationSurface,
         parsed.values["prepare-storage"] === true,
       );
@@ -727,7 +629,7 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
         },
       );
     case "doctor":
-      return runDoctor(ctx, options, workingDirectory);
+      return runDoctor(ctx, options, workingDirectory, version);
     case "login":
       return await runLoginCommand(
         ctx,
@@ -768,7 +670,7 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
       );
     default:
       ctx.stderr.write(`Unknown command: ${commandName(parsed.positionals)}\n\n`);
-      writeHelp(ctx.stderr, options.locale, options.detectedLocale);
+      writeHelp(ctx.stderr, options, workflowMode);
       return 1;
   }
 };

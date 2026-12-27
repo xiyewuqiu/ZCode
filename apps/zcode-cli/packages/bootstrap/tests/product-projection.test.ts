@@ -452,12 +452,16 @@ describe("主轮缓存观测投影", () => {
     const next = { providerId: "test", modelId: "next" };
     const request = { ...original, querySource: "main_turn", messages: [] };
     log.push(SessionEventType.ModelSelected, { modelSelection: original, contextWindow: 1000 });
-    log.push(SessionEventType.ModelRequest, request);
+    const turn = { turnId: "active" };
+    log.push(SessionEventType.TurnStarted, { turnNumber: 1, input: "hi" }, turn);
+    log.push(SessionEventType.ModelRequest, request, turn);
     log.push(SessionEventType.ModelSelected, { modelSelection: next, contextWindow: 2000 });
-    log.push(SessionEventType.ModelRequest, { ...request, ...next, querySource: "session_title" });
-    log.push(SessionEventType.ModelComplete, { ...payload, querySource: "session_title" });
-    log.push(SessionEventType.ModelComplete, { ...payload, contextWindow: 1000 });
-    const { projection } = runAll(log.events);
+    log.push(SessionEventType.ModelRequest, { ...request, ...next, querySource: "session_title" }, turn);
+    log.push(SessionEventType.ModelComplete, { ...payload, querySource: "session_title" }, turn);
+    log.push(SessionEventType.ModelComplete, { ...payload, contextWindow: 1000 }, turn);
+    // 线上每条事实单独提交；没有可见 delta 的请求身份也必须跨 clone/adopt 保留。
+    const projection = new ProductProjection("session-1", "epoch-1");
+    for (const event of log.events) projection.applyEventAtomically(event, () => true);
     const before = projection.getSnapshot();
     expect(before.usage.contextWindow).toEqual({
       usedTokens: 100, maxTokens: 2000, autoCompactThresholdTokens: null,
@@ -472,6 +476,18 @@ describe("主轮缓存观测投影", () => {
     const after = conversationSnapshotSchema.parse(projection.getSnapshot());
     expect(after.usage.contextWindow).not.toHaveProperty("cacheObservation");
     expect(after.usage.contextWindow?.cache).toEqual(payload.cacheHit);
+  });
+
+  it("非法命中率只丢弃聚合，保留独立的单次实测和有效水位", () => {
+    const log = new EventLog();
+    log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 1000 });
+    log.push(SessionEventType.ModelComplete, {
+      ...payload, cacheHit: { ...payload.cacheHit, hitRate: 1.1 },
+    });
+    const { projection } = runAll(log.events);
+    const window = conversationSnapshotSchema.parse(projection.getSnapshot()).usage.contextWindow;
+    expect(window).toMatchObject({ usedTokens: 100, cacheObservation });
+    expect(window).not.toHaveProperty("cache");
   });
 
   it("旧快照只有聚合也能恢复，非法聚合不能破坏水位或伪造请求观测", () => {

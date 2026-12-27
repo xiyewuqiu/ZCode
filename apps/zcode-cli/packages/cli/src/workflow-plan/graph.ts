@@ -1,4 +1,12 @@
-import { PlanValidationError, type PlanDocument, type PlanTask, type PlanValidationIssue } from "./types.js";
+import { PLAN_TASK_STATUSES, PlanValidationError, type PlanDocument, type PlanTask, type PlanValidationIssue } from "./types.js";
+
+const validKey = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.trim() === value;
+
+/** 兼容旧 v1 回执；旧手工证据不凭当前版本伪造历史完成时间。 */
+export function completionVersion(task: PlanTask): number | undefined {
+  return task.completedVersion ?? (task.status === "completed" && task.dispatch ? task.dispatch.version + 1 : undefined);
+}
 
 export interface PlanGraph {
   readonly plan: PlanDocument;
@@ -21,13 +29,26 @@ export function buildPlanGraph(plan: PlanDocument): PlanGraph {
   const laneOwners = new Map<string, string>();
   const taskOrder: string[] = [];
   const issues: PlanValidationIssue[] = [];
-  if (!plan.tasks.length) {
+  if (!Array.isArray(plan.tasks) || !plan.tasks.length) {
     throw new PlanValidationError([{ code: "invalid_field", path: "/tasks", message: "Expected at least one task." }]);
   }
   for (const [index, task] of plan.tasks.entries()) {
+    const path = `/tasks[${index}]`;
+    if (!task || !validKey(task.id) || !Array.isArray(task.dependsOn) || !task.dependsOn.every(validKey) ||
+        !PLAN_TASK_STATUSES.includes(task.status) || (task.lane !== undefined && !validKey(task.lane))) {
+      issues.push({ code: "invalid_field", path, message: "Invalid task id, dependencies, lane or status." });
+      continue;
+    }
     if (nodes.has(task.id)) {
       issues.push({ code: "duplicate_task", path: `/tasks[${index}].id`, message: `Duplicate task: ${task.id}.` });
       continue;
+    }
+    // 失败或失联不代表副作用已停止。车道由快照推导，不建第二把锁，也不按文件顺序抢占。
+    if (task.lane && (task.status === "claimed" || task.status === "failed" || task.status === "unknown")) {
+      const owner = laneOwners.get(task.lane);
+      if (owner) {
+        issues.push({ code: "lane_conflict", path: `${path}.lane`, message: `Lane ${task.lane} already held by ${owner}.` });
+      } else laneOwners.set(task.lane, task.id);
     }
     nodes.set(task.id, task);
     taskOrder.push(task.id);
@@ -52,21 +73,40 @@ export function buildPlanGraph(plan: PlanDocument): PlanGraph {
   }
   if (issues.length) throw new PlanValidationError(issues);
   const order = orderByLayer(taskOrder, dependencies, dependents);
-  return { plan, nodes, dependencies, dependents, taskOrder, order };
+  const graph = { plan, nodes, dependencies, dependents, taskOrder, order, laneOwners };
+  for (const [index, task] of plan.tasks.entries()) {
+    if (task.status !== "pending" && !dependenciesResolved(graph, task.id)) {
+      issues.push({ code: "unresolved_dependency", path: `/tasks[${index}].dependsOn`,
+        message: "Task started before its dependencies completed." });
+    }
+  }
+  if (issues.length) throw new PlanValidationError(issues);
+  return graph;
 }
 
-/** 只有完成（或合法跳过）的前驱能解锁后继，失败和结果未知都不能。 */
+/** 不只看当前状态：后来补上的完成不能证明当时的检查点或派发已有可用输入。 */
 export function dependenciesResolved(graph: PlanGraph, taskId: string): boolean {
+  const task = graph.nodes.get(taskId);
   const dependencies = graph.dependencies.get(taskId);
-  if (!dependencies) return false;
+  if (!task || !dependencies) return false;
+  const firstRecord = task.checkpoint?.version ?? task.dispatch?.version ?? task.failure?.version ?? completionVersion(task);
   return dependencies.every((id) => {
-    const status = graph.nodes.get(id)?.status;
-    return status === "completed" || status === "skipped";
+    const parent = graph.nodes.get(id);
+    if (parent?.status === "skipped") return true;
+    if (parent?.status !== "completed") return false;
+    const completed = completionVersion(parent);
+    return firstRecord === undefined || completed === undefined || completed < firstRecord;
   });
 }
 
+export function taskAvailable(graph: PlanGraph, taskId: string): boolean {
+  const lane = graph.nodes.get(taskId)?.lane;
+  const owner = lane && graph.laneOwners.get(lane);
+  return (!owner || owner === taskId) && dependenciesResolved(graph, taskId);
+}
+
 export function readyTaskIds(graph: PlanGraph): string[] {
-  return graph.taskOrder.filter((id) => graph.nodes.get(id)?.status === "pending" && dependenciesResolved(graph, id));
+  return graph.taskOrder.filter((id) => graph.nodes.get(id)?.status === "pending" && taskAvailable(graph, id));
 }
 
 export function topologicalOrder(graph: PlanGraph): string[] {

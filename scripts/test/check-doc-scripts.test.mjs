@@ -9,15 +9,16 @@ import {
   collectTombstonedScriptNames,
   CURRENT_DOCS,
   EXCLUDED_PREFIXES,
+  EXTRA_FILES,
   extractCommandSegments,
   extractInlineCode,
-  findMissingScripts,
   isBareScriptName,
+  parsePnpmScriptName,
   RETIRED_SCRIPTS,
 } from "../check-doc-scripts.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
-const scripts = new Set(["typecheck", "lint", "verify:ci", "test:engineering:affected"]);
+const scripts = new Set(["typecheck", "lint", "verify:ci", "test:engineering:affected", "build", "dev"]);
 
 test("代码块与行内代码里的命令都能提取出来", () => {
   const markdown = ["说明文字", "```sh", "pnpm typecheck", "```", "", "行内 `pnpm lint` 也算。"].join(
@@ -36,7 +37,7 @@ test("散文里的英文句子不算命令", () => {
     "Use Yarn or pnpm if you are using the hoisted linker.",
     "The repo has a pnpm dependency on nothing extra.",
   ].join("\n");
-  assert.deepEqual(findMissingScripts(prose, scripts), []);
+  assert.deepEqual(analyzeDocument(prose, scripts).missing, []);
 });
 
 test("pnpm 子命令与可直接执行的 bin 不算脚本", () => {
@@ -48,7 +49,28 @@ test("pnpm 子命令与可直接执行的 bin 不算脚本", () => {
     "pnpm dlx something",
     "```",
   ].join("\n");
-  assert.deepEqual(findMissingScripts(markdown, scripts), []);
+  assert.deepEqual(analyzeDocument(markdown, scripts).missing, []);
+});
+
+test("pnpm 选项不会吞掉后面的真实脚本名", () => {
+  assert.equal(parsePnpmScriptName("--filter @zcode/cli... build"), "build");
+  assert.equal(parsePnpmScriptName("--dir apps/zcode-cli exec tsx script.ts"), "exec");
+  assert.equal(parsePnpmScriptName("--filter=@zcode/cli run dev --help"), "dev");
+
+  const result = analyzeDocument(
+    [
+      "`pnpm --filter @zcode/cli... build`",
+      "`pnpm --filter @zcode/cli totally-made-up`",
+      "`pnpm lint && pnpm another-made-up`",
+    ].join("\n"),
+    scripts,
+  );
+  assert.deepEqual(result.missing.sort(), ["another-made-up", "totally-made-up"]);
+});
+
+test("根 README 纳入文档脚本扫描范围", () => {
+  assert.ok(EXTRA_FILES.includes("README.md"));
+  assert.ok(EXTRA_FILES.includes("README.en.md"));
 });
 
 test("权限规则模式与占位符不算脚本", () => {
@@ -58,7 +80,7 @@ test("权限规则模式与占位符不算脚本", () => {
     "| BPR03 | 执行 `pnpm run lint` |",
   ].join("\n");
   // lint 是现有脚本，不报；lint:* 与 <script> 是模式，也不报。
-  assert.deepEqual(findMissingScripts(markdown, scripts), []);
+  assert.deepEqual(analyzeDocument(markdown, scripts).missing, []);
 });
 
 test("退役脚本与未知脚本分开归类", () => {
@@ -70,9 +92,30 @@ test("退役脚本与未知脚本分开归类", () => {
   assert.deepEqual(result.missing, ["totally-made-up"]);
 });
 
+test("退役脚本的不同参数共用可解析的脚本名及替代说明", () => {
+  const markdown = "`pnpm test:unit:affected --files-manifest changed.txt`";
+  const { retired } = analyzeDocument(markdown, scripts);
+  assert.deepEqual(retired, ["test:unit:affected"]);
+  const replacement = RETIRED_SCRIPTS.get(retired[0]);
+  assert.match(replacement, /test:engineering:affected --scope push/u);
+  assert.match(replacement, /test:engineering:affected --files /u);
+});
+
+test("桌面埋点字段审计已退役，普通 E2E 不是归并工具的替代入口", async () => {
+  const script = "e2e:telemetry:fields";
+  const names = await collectScriptNames();
+  assert.equal(names.has(script), false);
+  // 以原桌面包为工作目录，验证带参数的历史命令，不依赖检查器解析 --filter。
+  const result = analyzeDocument(`\`pnpm run ${script} --capture capture.json --no-sync\``, names);
+  assert.deepEqual(result.retired, [script]);
+  assert.deepEqual(result.missing, []);
+  assert.match(RETIRED_SCRIPTS.get(script), /@zcode\/desktop.*无替代入口/u);
+});
+
 test("每个退役脚本都写清现行替代入口", () => {
   for (const [script, replacement] of RETIRED_SCRIPTS) {
-    assert.ok(script.length > 0, "退役脚本名为空");
+    // 修复原因（2026-12-27）：命令提取器只查脚本名，含空格和参数的登记键永远不会命中。
+    assert.deepEqual(analyzeDocument(`\`pnpm ${script}\``, new Set()).retired, [script]);
     assert.ok(
       replacement && replacement.length > 8,
       `${script} 缺少替代入口说明——agent 不知道该跑什么`,
@@ -107,7 +150,8 @@ test("声明为当前有效的文档确实存在", async () => {
 
 test("仓库现行脚本清单包含验证入口", async () => {
   const names = await collectScriptNames();
-  for (const required of ["verify:pre-push", "verify:ci", "typecheck", "lint", "test:cli"])
+  // test:ci 只在 apps/zcode-cli 声明，确保 apps/* 通配确实包含 CLI 根包。
+  for (const required of ["verify:pre-push", "verify:ci", "typecheck", "lint", "test:cli", "test:ci"])
     assert.ok(names.has(required), `缺少脚本 ${required}`);
 });
 
@@ -133,15 +177,17 @@ test("真实仓库：声明为当前有效的文档不引用退役脚本", async
 
 test("不带 pnpm 前缀的裸脚本名同样要被发现", () => {
   const markdown = "如 `test:trace-retention`、`build:legacy-helper`。";
-  assert.deepEqual(findMissingScripts(markdown, scripts), []);
-  // 裸名走独立通道，不能被 findMissingScripts 吞掉。
+  // 裸名走独立通道，不能混进 pnpm 命令的缺失清单。
   const result = analyzeDocument(markdown, scripts);
+  assert.deepEqual(result.missing, []);
   assert.deepEqual(result.bareMissing.sort(), ["build:legacy-helper", "test:trace-retention"]);
 });
 
 test("裸引已登记退役脚本单独归类，不混进 missing", () => {
   const markdown = "如 `test:auto-update-source-security`、`test:project-token-retry-after`。";
   const result = analyzeDocument(markdown, scripts);
+  assert.deepEqual(result.missing, []);
+  assert.deepEqual(result.retired, []);
   assert.deepEqual(result.bareMissing, []);
   assert.deepEqual(result.bareRetired.sort(), [
     "test:auto-update-source-security",

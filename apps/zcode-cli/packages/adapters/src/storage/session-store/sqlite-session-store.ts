@@ -102,6 +102,7 @@ import * as localSettingsRepository from "./repositories/local-settings.js";
 import * as messageRepository from "./repositories/messages.js";
 import * as scriptWorkflowActivityRepository from "./repositories/script-workflow-activities.js";
 import * as scriptWorkflowRunRepository from "./repositories/script-workflow-runs.js";
+import { stageRecoveryCheckpoint } from "./recovery-checkpoint.js";
 import * as sessionEntryRepository from "./repositories/session-entries.js";
 import * as sessionInputRepository from "./repositories/session-inputs.js";
 import * as sessionRepository from "./repositories/sessions.js";
@@ -476,6 +477,9 @@ export class SqliteSessionStore
       if (mode === "transfer" && !changed.some((op) => op.kind !== "session.touch")) {
         throw new Error("Session journal ownership transfer is missing a projected row");
       }
+      // 修复原因（2026-12-27）：另起事务会在业务行已提交、检查点尚未提交时留下崩溃缺口。
+      const owner = this.runtimeCredentials.get(sessionId as SessionId);
+      if (owner && mode === "normal") stageRecoveryCheckpoint(this.db, loaded, changed, owner);
       if (changed.length) changes.push({ sessionId, ops: changed, previous: watermark });
     }
     const batchId = changes.length > 1 ? randomUUID() : undefined;
@@ -576,7 +580,7 @@ export class SqliteSessionStore
     sessionID: SessionId,
     table: "session_entry" | "model_usage" | "tool_usage",
     rowID: string,
-    apply: () => void,
+    apply: (previousOwner?: SessionId) => void,
     captureOps: (sessionId: string) => SessionJournalOp[],
     buildRemoveOp: () => SessionJournalOp,
   ): void {
@@ -591,7 +595,7 @@ export class SqliteSessionStore
       const previousOwner = existing && existing.session_id !== sessionID ? existing.session_id : undefined;
       // 先在同一写锁下校验双方删除屏障并捕获原行。改绑后才建旧侧基线会丢失该行，remove 被误判为空操作。
       if (previousOwner !== undefined) this.ensureJournalBaseline(previousOwner);
-      apply();
+      apply(previousOwner);
       const writes = [{ sessionId, ops: captureOps(sessionId) }];
       if (previousOwner !== undefined) writes.push({ sessionId: previousOwner, ops: [buildRemoveOp()] });
       this.stageJournalWrites(appends, writes, previousOwner === undefined ? "normal" : "transfer");
@@ -900,9 +904,7 @@ export class SqliteSessionStore
     if (
       String(contextMessage.info.sessionID) !== String(session.id) ||
       String(provenance.sessionID) !== String(session.id) ||
-      // session_entry.id 是全库主键，saveSessionEntry 的 on conflict(id)
-      // 会把 session_id 改绑到后写入者。provenance id 若不含 session 命名空间，同一个
-      // share 导入到第二个会话时会夺走第一个会话的条目（旧会话 transcript 静默丢失）。
+      // provenance id 还要包含 session 命名空间，同一个 share 导入第二个会话时必须有独立的回执。
       // 这里在唯一写入口做守卫，覆盖所有调用方，而不是只修某一个构造点。
       !provenance.id.includes(String(session.id)) ||
       contextMessage.info.role !== "user" ||
@@ -1048,7 +1050,7 @@ export class SqliteSessionStore
   }
 
   async listOwnedSessionTrees(sessionIDs: SessionId[]): Promise<Map<SessionId, SessionId[]>> {
-    return sessionRepository.listOwnedSessionTrees(this.db, sessionIDs);
+    return sessionRepository.readInSnapshot(this.db, () => sessionRepository.listOwnedSessionTrees(this.db, sessionIDs));
   }
 
   async listArtifactReferrers(sessionIDs: SessionId[]): Promise<Map<SessionId, SessionId[]>> {
@@ -1062,8 +1064,6 @@ export class SqliteSessionStore
   }
 
   async getSession(sessionID: SessionId): Promise<SessionInfo | null> {
-    if (this.db.prepare("select 1 from session_purge where session_id=?").get(sessionID))
-      return null;
     return sessionRepository.getSession(this.db, sessionID);
   }
 
@@ -1189,7 +1189,7 @@ export class SqliteSessionStore
       input.sessionID,
       "session_entry",
       input.id,
-      () => sessionEntryRepository.saveSessionEntry(this.db, input),
+      (previousOwner) => sessionEntryRepository.saveSessionEntry(this.db, input, previousOwner),
       (sessionId) =>
         captureSessionEntryWriteOps(this.db, sessionId, input.id, input.touchSession !== false),
       () => ({ kind: "session_entry.remove", entryID: input.id }),
@@ -1200,7 +1200,27 @@ export class SqliteSessionStore
     sessionID: SessionId;
     type?: SessionEntryType | string;
   }): Promise<SessionEntryInfo[]> {
-    return sessionEntryRepository.sessionEntries(this.db, input);
+    if (input.type !== sessionEntryRepository.RECOVERY_CHECKPOINT_TYPE) {
+      return sessionEntryRepository.sessionEntries(this.db, input);
+    }
+    // 修复原因（2026-12-27）：检查点与 SQL 水位须取自同一快照；超前的序号不是已提交证据。
+    return sessionRepository.readInSnapshot(this.db, () => {
+      const entries = sessionEntryRepository.sessionEntries(this.db, input);
+      if (!entries.length) return entries;
+      const watermark = readJournalWatermark(this.db, input.sessionID);
+      const loaded = this.journal.loadSessionState(String(input.sessionID));
+      return entries.map((entry) => {
+        const seq = (entry.data as { journalSeq?: unknown } | null)?.journalSeq;
+        const journalRow = loaded?.state.sessionEntries.find((row) =>
+          row.id === entry.id && row.type === sessionEntryRepository.RECOVERY_CHECKPOINT_TYPE,
+        );
+        const journalData = journalRow ? JSON.parse(journalRow.data) as unknown : undefined;
+        const verified = watermark && loaded && journalRow && typeof seq === "number" &&
+          Number.isSafeInteger(seq) && seq > 0 && seq <= watermark.seq &&
+          stableStringify(journalData) === stableStringify(entry.data);
+        return verified ? entry : { ...entry, data: null };
+      });
+    });
   }
 
   // ── session_input 账本──
@@ -1358,7 +1378,12 @@ export class SqliteSessionStore
   }
 
   async readTarget(input: { sessionID: SessionId }): Promise<SessionGoal | null> {
-    return readSessionTarget(this.db, input);
+    // deleting 时目标行还没级联删除，墓碑和目标必须按同一版本读取。
+    return sessionRepository.readInSnapshot(this.db, () =>
+      sessionRepository.isSessionPermanentlyDeleted(this.db, input.sessionID)
+        ? null
+        : readSessionTarget(this.db, input),
+    );
   }
 
   async setTarget(input: {

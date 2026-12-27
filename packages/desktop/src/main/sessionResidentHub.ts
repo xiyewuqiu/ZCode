@@ -7,11 +7,13 @@
 // - main 单线程 + first-wins：首个 acquire 的 Host 成为写 owner；其他存活 Host 只能拿到只读 lease。
 // - 只读帧沿用既有 v4 物理帧（ConversationTopicWireCandidate），原样路由，不转换、不缓存、不重放。
 // - owner Host 退出/上报不可用时，只读订阅者收到 readonly-unavailable；不自动夺取写所有权。
+import { executionBackgroundRoute } from "#src/local-execution/contract.js";
 import { randomUUID } from "node:crypto";
 import {
   SESSION_RESIDENT_ERROR_CODES,
   SessionResidentMessageTypes,
   isSessionResidentMessageType,
+  residentExecutionControlSchema,
   residentReadMatchesTarget,
   sessionResidentMessageSchema,
   sessionResidentWorkspaceKey,
@@ -43,8 +45,11 @@ import {
   type SessionResidentHostGoneContext,
 } from "./sessionResidentHubCleanup.js";
 import {
+  createSessionResidentRegistryPersistence,
+  type SessionResidentRegistryPersistence,
+} from "./sessionResidentHubPersistence.js";
+import {
   createSessionResidentRegistryStore,
-  type SessionResidentRegistryEntry,
   type SessionResidentRegistryStore,
 } from "./sessionResidentRegistryStore.js";
 import type {
@@ -94,7 +99,6 @@ function matchesOwner(
     record.writeOwner.leaseId === message.writeLeaseId;
 }
 
-type RegistrySnapshot = { entries: SessionResidentRegistryEntry[]; force: boolean; clear: boolean };
 type OwnerRoute = SessionResidentOwnerSubscribeMessage | SessionResidentOwnerUnsubscribeMessage |
   SessionResidentOwnerReadMessage | SessionResidentOwnerResyncMessage | SessionResidentOwnerTakeoverRequestMessage;
 
@@ -103,7 +107,7 @@ export class SessionResidentHub {
   private readonly retiredChildIds = new Set<string>();
   private readonly logger: SessionResidentHubLogger;
   private readonly onRetainedHostIdle?: (hostId: string) => void;
-  private readonly registryStore?: SessionResidentRegistryStore;
+  private readonly registryPersistence: SessionResidentRegistryPersistence;
   private readonly hostsById = new Map<string, RegisteredHost>();
   private readonly hostIdByWindowId = new Map<number, string>();
   private readonly sessions = new Map<string, SessionResidentRecord>();
@@ -119,8 +123,6 @@ export class SessionResidentHub {
   private sequence = 0;
   /** 应用正常退出前冻结：Host 退出清理不得再删除盘上的可恢复条目。 */
   private registryFrozenForShutdown = false;
-  private lastPersistedRegistryJson: string | undefined;
-  private registryCommit?: { latest: RegistrySnapshot };
 
   private readonly onRetainedHostRouted?: (hostId: string) => void;
   private readonly getRunOwnerHostId: SessionResidentHubOptions["getRunOwnerHostId"];
@@ -130,7 +132,7 @@ export class SessionResidentHub {
     this.logger = options.logger ?? NOOP_LOGGER;
     this.onRetainedHostIdle = options.onRetainedHostIdle;
     this.onRetainedHostRouted = options.onRetainedHostRouted;
-    this.registryStore =
+    const registryStore =
       options.registryStore ??
       (options.registryFilePath || options.registryRootDir
         ? createSessionResidentRegistryStore({
@@ -139,46 +141,16 @@ export class SessionResidentHub {
             logger: this.logger,
           })
         : undefined);
-    this.restorePersistedRegistry();
-  }
-
-  /**
-   * 启动时加载磁盘注册表：上次进程的 owner 记录转为 recoverable（无 live owner Host）。
-   * 这里不伪造任何投影/帧/lease；真正的会话内容仍由 Host/CLI/session-store 在显式 acquire 时重新打开。
-   */
-  private restorePersistedRegistry(): void {
-    let entries: SessionResidentRegistryEntry[];
-    try {
-      entries = this.registryStore?.load() ?? [];
-    } catch (error) {
-      this.logger.warn("[session-resident] failed to restore registry", { error });
-      return;
-    }
-    for (const entry of entries) {
-      // 注入的 store 也必须与文件加载同样首条优先，不能让重复 ID 改写首次恢复的工作区约束。
-      if (this.sessions.has(entry.sessionId)) continue;
-      this.sessions.set(entry.sessionId, {
-        sessionId: entry.sessionId,
-        workspaceKey: sessionResidentWorkspaceKey(entry),
-        workspacePath: entry.workspacePath,
-        ...(entry.workspaceIdentity ? { workspaceIdentity: entry.workspaceIdentity } : {}),
-        ownerHostId: entry.ownerHostId,
-        ownerWindowId: entry.ownerWindowId,
-        ownerWindowDetached: false,
-        recoverable: true,
-        writeOwner: {
-          leaseId: entry.writeLeaseId,
-          ownerHostId: entry.ownerHostId,
-          acquiredAt: entry.acquiredAt,
-        },
-        readonlyLeaseIds: new Set(),
-      });
-    }
-    if (entries.length > 0) {
-      this.logger.info("[session-resident] restored persisted sessions as recoverable", {
-        count: entries.length,
-      });
-    }
+    this.registryPersistence = createSessionResidentRegistryPersistence({
+      logger: this.logger,
+      registryStore,
+      sessions: this.sessions,
+      isFrozenForShutdown: () => this.registryFrozenForShutdown,
+      freezeForShutdownState: () => {
+        this.registryFrozenForShutdown = true;
+      },
+    });
+    this.registryPersistence.restore();
   }
 
   /**
@@ -186,62 +158,16 @@ export class SessionResidentHub {
    * 后续 Host 退出触发的 cleanup 只清内存、不再把盘上可恢复条目删掉。
    */
   freezeRegistryForShutdown(): void {
-    if (this.registryFrozenForShutdown) return;
-    this.registryFrozenForShutdown = true;
-    this.persistRegistry({ force: true });
+    this.registryPersistence.freezeForShutdown();
   }
 
   /** 清除全部数据（clear-all-data）时清空盘上注册表，避免已清除的会话重启后复活。 */
   clearPersistedRegistryForDataClear(): void {
-    this.registryFrozenForShutdown = true;
-    this.commitRegistry({ entries: [], force: true, clear: true });
+    this.registryPersistence.clearForDataRemoval();
   }
 
   private persistRegistry(options: { force?: boolean } = {}): void {
-    if (!this.registryStore || (this.registryFrozenForShutdown && !options.force)) return;
-    const entries: SessionResidentRegistryEntry[] = [...this.sessions.values()]
-      // 回投可重入冻结或另一条归属变更。未送达的占位与临时 child 都不是可恢复写代。
-      .filter((record) => !record.childOf && (record.recoverable || record.writeOwner.delivered))
-      .map((record) => ({
-        sessionId: record.sessionId,
-        workspacePath: record.workspacePath,
-        ...(record.workspaceIdentity ? { workspaceIdentity: record.workspaceIdentity } : {}),
-        ownerHostId: record.ownerHostId,
-        ownerWindowId: record.ownerWindowId,
-        writeLeaseId: record.writeOwner.leaseId,
-        acquiredAt: record.writeOwner.acquiredAt,
-      }))
-      .sort((left, right) => left.sessionId.localeCompare(right.sessionId));
-    this.commitRegistry({ entries, force: !!options.force, clear: false });
-  }
-
-  private commitRegistry(snapshot: RegistrySnapshot): void {
-    const store = this.registryStore;
-    if (!store) return;
-    // store 或其日志可同步重入。只保留最新元数据快照，旧写返回之后再提交；清空不能被覆盖。
-    if (this.registryCommit) {
-      if (!this.registryCommit.latest.clear) this.registryCommit.latest = snapshot;
-      return;
-    }
-    const commit = { latest: snapshot };
-    this.registryCommit = commit;
-    try {
-      for (;;) {
-        const current = commit.latest;
-        const serialized = JSON.stringify(current.entries);
-        if (!current.force && serialized === this.lastPersistedRegistryJson) break;
-        try {
-          const saved = current.clear ? store.clear() : store.save(current.entries);
-          this.lastPersistedRegistryJson = saved === false ? undefined : serialized;
-        } catch (error) {
-          this.lastPersistedRegistryJson = undefined;
-          this.logger.warn("[session-resident] failed to commit registry", { error });
-        }
-        if (current === commit.latest) break;
-      }
-    } finally {
-      delete this.registryCommit;
-    }
+    this.registryPersistence.persist(options);
   }
 
   registerHost(params: {
@@ -249,23 +175,76 @@ export class SessionResidentHub {
     windowId: number;
     child: SessionResidentHostProcess;
   }): void {
+    this.registerProcess({ ...params, role: "window" });
+  }
+
+  /** 发现包含正在启动的根。关闭中的同代必须拒绝，而不是谎报缺失触发第二次 fork。 */
+  findLocalExecutionRoot(environment: string): SessionResidentHostProcess | undefined {
+    if (!environment.trim() || this.registryFrozenForShutdown) throw new Error("Execution registry unavailable");
+    for (const root of this.hostsById.values()) {
+      if (root.executionEnvironment !== environment) continue;
+      if (root.role !== "execution-root" || root.retiring) throw new Error("Execution environment occupied");
+      return root.child;
+    }
+    return undefined;
+  }
+
+  registerLocalExecutionRoot(params: {
+    hostId: string;
+    child: SessionResidentHostProcess;
+    environment: string;
+  }): void {
+    const current = this.findLocalExecutionRoot(params.environment);
+    if (current && current === params.child && this.hostsById.get(params.hostId)?.child === current) return;
+    if (current) throw new Error("Duplicate local execution root");
+    this.registerProcess({ ...params, role: "execution-root", windowId: 0 });
+  }
+
+  listLocalExecutionRoots(): SessionResidentHostProcess[] {
+    return [...this.hostsById.values()].filter((host) => host.role === "execution-root").map((host) => host.child);
+  }
+
+  private registerProcess(params: { hostId: string; windowId: number; child: SessionResidentHostProcess } & (
+    | { role: "window" }
+    | { role: "execution-root"; environment: string }
+  )): void {
     const registered = this.hostsById.get(params.hostId);
-    if (registered?.child === params.child && registered.windowId === params.windowId) return;
+    if (this.registryFrozenForShutdown) throw new Error("Session resident registry is closing");
+    if (registered?.role === params.role && registered.child === params.child && registered.windowId === params.windowId) return;
     // 新进程抢占映射不等于旧进程退出。冲突交给启动方撤销本次创建，重挂只走 rebindHostWindow。
-    if (registered || this.hasHostProcess(params.child) || this.hostIdByWindowId.has(params.windowId) ||
-        !Number.isSafeInteger(params.windowId) || params.windowId <= 0) {
+    if (!params.hostId.trim() || registered || this.hasHostProcess(params.child) || (params.role === "window" &&
+        (this.hostIdByWindowId.has(params.windowId) || !Number.isSafeInteger(params.windowId) || params.windowId <= 0))) {
       throw new Error("Session resident host or window binding is unavailable");
     }
     // 仅凭 hostId 无法区分替换前后的 child；off 不存在或事件已在途时，旧回调必须自行失效。
     const onMessage = (message: unknown) => {
       if (this.hostsById.get(params.hostId)?.onMessage !== onMessage) return;
-      this.handleHostMessage(params.hostId, message);
+      if ((message as { type?: unknown } | null)?.type === "execution/route") {
+        const routed = residentExecutionControlSchema.safeParse(message);
+        if (!routed.success || routed.data.type !== "execution/route") return;
+        // 修复原因（2026-12-27）：无窗 Bot 也必须经过同一 Hub，不借第一扇窗的 grant。
+        if (host.role === "execution-root" && routed.data.routeId === executionBackgroundRoute) {
+          this.handleHostMessage(host.hostId, routed.data.message);
+          return;
+        }
+        // 路由代不是权限；只有 Main 当初接线的那一个物理执行根才能代此窗口申请租约。
+        for (const peer of this.hostsById.values()) {
+          if (peer.executionRoute?.root === host && peer.executionRoute.routeId === routed.data.routeId) {
+            this.handleHostMessage(peer.hostId, routed.data.message);
+            return;
+          }
+        }
+        return;
+      }
+      if (host.role === "window" && !host.executionRoute) this.handleHostMessage(params.hostId, message);
     };
     const onExit = () => {
       if (this.hostsById.get(params.hostId)?.onExit !== onExit) return;
-      this.unregisterHostById(params.hostId);
+      this.removeProcess(host);
     };
     const host: RegisteredHost = {
+      role: params.role,
+      ...(params.role === "execution-root" ? { executionEnvironment: params.environment } : {}),
       hostId: params.hostId,
       windowId: params.windowId,
       child: params.child,
@@ -281,19 +260,58 @@ export class SessionResidentHub {
       retentionIdleNotified: false,
     };
     this.hostsById.set(params.hostId, host);
-    this.hostIdByWindowId.set(params.windowId, params.hostId);
+    if (host.role === "window") this.hostIdByWindowId.set(params.windowId, params.hostId);
     try {
       params.child.once("exit", onExit);
       if (this.hostsById.get(params.hostId) !== host) return;
       params.child.on("message", onMessage);
     } catch (error) {
-      onExit();
+      if (host.role === "execution-root") host.retiring = true;
+      else onExit();
       throw error;
     }
     this.logger.info("[session-resident] registered host", {
       hostId: params.hostId,
       windowId: params.windowId,
     });
+  }
+
+  /** 同步选择且只绑定一次。先发布引用再接线；启动中、摘窗或等候 Worker 均不是另开执行根的许可。 */
+  bindLocalExecution(hostId: string, child: SessionResidentHostProcess, environment: string,
+    expectedRoot?: SessionResidentHostProcess): { root: SessionResidentHostProcess; routeId: string } | undefined {
+    const host = this.hostsById.get(hostId);
+    if (this.registryFrozenForShutdown || host?.role !== "window" || host.child !== child || host.detached || host.retiring || !environment.trim() ||
+        host.executionEnvironment || host.executionRoute) throw new Error("Invalid execution binding");
+    for (const root of this.hostsById.values()) {
+      if (root.executionEnvironment !== environment) continue;
+      if (expectedRoot && (root.role !== "execution-root" || root.child !== expectedRoot)) {
+        throw new Error("Local execution root changed during startup");
+      }
+      if (root.retiring || root.cancellingProbe) throw new Error("Local execution root is draining");
+      const routeId = randomUUID();
+      host.executionRoute = { root, routeId };
+      root.retentionIdleNotified = false;
+      if (root.detached && root.workPending) {
+        // 取消消息和后续 serve 消息沿同一 parentPort 顺序送达。失败时保持原代，绝不降级直写。
+        if (!this.onRetainedHostRouted) throw new Error("Cannot wake the local execution root");
+        this.onRetainedHostRouted(root.hostId);
+        root.workPending = false;
+      }
+      if (!this.hasLiveExecution(hostId) || this.hostsById.get(hostId) !== host) {
+        throw new Error("Local execution root exited during binding");
+      }
+      return { root: root.child, routeId };
+    }
+    // 修复原因（2026-12-27）：专用根在 fork 窗口期间退出，不能让首窗悄悄成为第二个执行者。
+    if (expectedRoot) throw new Error("Local execution root exited before binding");
+    host.executionEnvironment = environment;
+    return undefined;
+  }
+
+  hasLiveExecution(hostId: string): boolean {
+    const host = this.hostsById.get(hostId);
+    const root = host?.executionRoute?.root;
+    return host?.role === "window" && !host.retiring && (!root || (!root.retiring && this.hostsById.get(root.hostId) === root));
   }
 
   unregisterHost(windowId: number): void {
@@ -305,11 +323,27 @@ export class SessionResidentHub {
   /** 按 hostId 注销（含已 detached 的保留 Host）；窗口映射已移除时仍可收口。 */
   unregisterHostById(hostId: string): void {
     const host = this.hostsById.get(hostId);
-    if (!host) return;
+    if (host?.role === "window") this.removeProcess(host);
+  }
+
+  private removeProcess(host: RegisteredHost): void {
+    const { hostId } = host;
+    if (this.hostsById.get(hostId) !== host) return;
     if (host.windowId !== 0 && this.hostIdByWindowId.get(host.windowId) === hostId) {
       this.hostIdByWindowId.delete(host.windowId);
     }
     this.hostsById.delete(hostId);
+    // 只有真实 exit 结算执行业务地址。root 退场必须连带失效其代理的 lease；不能让仍活的
+    // 原生窗口接管旧 Worker，或把同号后继的回包转给已丢失的执行根。
+    const route = host.executionRoute;
+    if (route && this.hostsById.get(route.root.hostId) === route.root) {
+      this.postExecutionControl(route.root, "execution/retire", route.routeId);
+    }
+    for (const peer of [...this.hostsById.values()]) {
+      if (peer.executionRoute?.root !== host || this.hostsById.get(peer.hostId) !== peer) continue;
+      this.postExecutionControl(peer, "execution/lost", peer.executionRoute.routeId);
+      this.handleHostGone(peer.hostId);
+    }
     this.handleHostGone(hostId);
     try {
       host.child.off?.("message", host.onMessage);
@@ -354,8 +388,9 @@ export class SessionResidentHub {
     prepare?: (child: SessionResidentHostProcess) => (() => void) | undefined,
   ): boolean {
     const host = this.hostsById.get(hostId);
-    if (!host || host.changingWindow || !Number.isSafeInteger(windowId) || windowId <= 0) return false;
+    if (this.registryFrozenForShutdown || host?.role !== "window" || host.changingWindow || !Number.isSafeInteger(windowId) || windowId <= 0) return false;
     const canBind = () => {
+      if (this.registryFrozenForShutdown || !this.hasLiveExecution(hostId)) return false;
       if (this.hostsById.get(hostId) !== host || !host.detached || host.retiring || host.cancellingProbe) return false;
       if (this.hostIdByWindowId.has(windowId)) return false;
       // 旧 owner 正在封写、排空，不能在收到不可逆的撤销确认前又把它交给新窗口。
@@ -501,22 +536,42 @@ export class SessionResidentHub {
     const required = running ?? runOwnerHostId;
     if (record && !record.recoverable) {
       if (required && record.ownerHostId !== required) return;
-      return this.liveOwner(record)?.hostId;
+      const owner = this.liveOwner(record);
+      return owner?.role === "window" ? owner.hostId : undefined;
     }
-    if (required) {
-      const host = this.hostsById.get(required);
-      return host && !host.retiring ? required : undefined;
-    }
+    if (required) return this.hasLiveExecution(required) ? required : undefined;
     // 尚无执行者时优先复用已驻留同一工作区的进程。摘窗不隐式授予新会话的写权。
     for (const session of this.sessions.values()) {
       if (session.recoverable || session.workspaceKey !== key) continue;
       const host = this.liveOwner(session);
-      if (host && !host.detached) return host.hostId;
+      if (host?.role === "window" && !host.detached) return host.hostId;
     }
     for (const host of this.hostsById.values()) {
-      if (!host.detached && !host.retiring) return host.hostId;
+      if (!host.detached && this.hasLiveExecution(host.hostId)) return host.hostId;
     }
     return undefined;
+  }
+
+  /** 仅在 InitLocal 前同步占位。不同窗口仍有独立服务，不能把启动优化当成写路由。 */
+  reserveStartupWarmup(
+    hostId: string,
+    child: SessionResidentHostProcess,
+    target: { workspacePath: string; workspaceIdentity?: string },
+  ): boolean {
+    const host = this.hostsById.get(hostId);
+    if (host?.role !== "window" || host.child !== child || host.detached || !this.hasLiveExecution(hostId) || host.startupWarmupKey) return false;
+    const key = sessionResidentWorkspaceKey(target);
+    const root = host.executionRoute?.root ?? host;
+    for (const other of this.hostsById.values()) {
+      const otherRoot = other.executionRoute?.root ?? other;
+      if (root.executionEnvironment && root !== otherRoot) continue;
+      if (this.hasLiveExecution(other.hostId) && other.startupWarmupKey === key) return false;
+    }
+    for (const session of this.sessions.values()) {
+      if (session.workspaceKey === key && this.liveOwner(session)) return false;
+    }
+    host.startupWarmupKey = key;
+    return true;
   }
 
   /** 只选进程，不转移会话写权。持久化的旧 hostId 不代表当前存在可用执行者。 */
@@ -525,7 +580,7 @@ export class SessionResidentHub {
     for (const record of this.sessions.values()) {
       if (record.recoverable || record.workspaceKey !== key) continue;
       const host = this.liveOwner(record);
-      if (host?.detached && !host.changingWindow && !this.findPendingTakeoverForSession(record.sessionId)) return host.hostId;
+      if (host?.role === "window" && host.detached && !host.changingWindow && !this.findPendingTakeoverForSession(record.sessionId)) return host.hostId;
     }
     return undefined;
   }
@@ -576,7 +631,8 @@ export class SessionResidentHub {
   private liveOwner(record: SessionResidentRecord, retryingHost?: RegisteredHost): RegisteredHost | undefined {
     if (record.recoverable || this.sessions.get(record.sessionId) !== record) return;
     const host = this.hostsById.get(record.ownerHostId);
-    if (!host || host.retiring || (!record.writeOwner.delivered && host !== retryingHost)) return;
+    if (!host || host.retiring || (host.role === "window" && !this.hasLiveExecution(host.hostId)) ||
+        (!record.writeOwner.delivered && host !== retryingHost)) return;
     let node = record;
     while (node.childOf) {
       const parent = this.parentOf(node);
@@ -613,18 +669,74 @@ export class SessionResidentHub {
     };
   }
 
+  private captureReceiver(hostId: string): (message: unknown) => boolean {
+    const host = this.hostsById.get(hostId);
+    const generation = host?.windowGeneration;
+    return (message) => !!host && this.hostsById.get(hostId) === host &&
+      host.windowGeneration === generation && this.postToHost(hostId, message);
+  }
+
+  /** 同步回执可在 postMessage 返回前摘掉最后一条关联；出栈前不允许回收原进程。 */
+  private withRoute<T>(host: RegisteredHost, operation: () => T): T {
+    host.routeDepth++;
+    try {
+      return operation();
+    } finally {
+      host.routeDepth--;
+      if (!host.routeDepth && this.hostsById.get(host.hostId) === host) {
+        this.maybeNotifyRetainedHostIdle(host.hostId);
+      }
+    }
+  }
+
+  private postOwnerRoute(hostId: string, message: OwnerRoute): boolean {
+    const host = this.hostsById.get(hostId);
+    if (!host || host.retiring || host.cancellingProbe) return false;
+    const requestId = message.requestId;
+    host.retentionIdleNotified = false;
+    return this.withRoute(host, () => {
+      if (host.detached && host.workPending && this.onRetainedHostRouted) {
+        // 撤销回调也能重入退订、摘窗和退出。只允许仍登记在原进程上的本次路由继续投递。
+        host.cancellingProbe = true;
+        try {
+          this.onRetainedHostRouted(hostId);
+          host.workPending = false;
+        } catch (error) {
+          this.logger.warn("[session-resident] cannot resume retained host", { hostId, error });
+          return false;
+        } finally {
+          host.cancellingProbe = false;
+        }
+      }
+      if (this.hostsById.get(hostId) !== host || host.retiring) return false;
+      if (!this.pendingOwnerSubscribes.has(requestId) && !this.pendingOwnerUnsubscribes.has(requestId) &&
+          !this.pendingOwnerReads.has(requestId) && !this.pendingOwnerResyncs.has(requestId) &&
+          !this.pendingTakeovers.has(requestId)) return false;
+      return this.postToHost(hostId, message);
+    });
+  }
+
+  private postExecutionControl(host: RegisteredHost, type: "execution/retire" | "execution/lost", routeId: string): void {
+    try {
+      host.child.postMessage({ type, routeId });
+    } catch (error) {
+      this.logger.warn("[session-resident] execution route cleanup unavailable", { hostId: host.hostId, error });
+    }
+  }
+
   private postToHost(hostId: string, message: unknown): boolean {
     const host = this.hostsById.get(hostId);
     if (!host) return false;
     try {
-      // 探测已封住 owner 入口；先撤销证明再投递已登记的路由，否则新请求会被误判为旧代。
-      if (host.detached && host.workPending && this.onRetainedHostRouted && this.hasOwnerRoutes(hostId)) {
-        // 只有原探测撤销成功，后续路由才允许略过撤销；失败必须继续封住下一次投递。
-        this.onRetainedHostRouted(hostId);
-        if (this.hostsById.get(hostId) !== host) return false;
-        host.workPending = false;
+      const route = host.executionRoute;
+      if (route) {
+        if (this.hostsById.get(route.root.hostId) !== route.root || route.root.retiring) return false;
+        route.root.child.postMessage({ type: "execution/route", routeId: route.routeId, message });
+      } else if (host.role === "execution-root") {
+        host.child.postMessage({ type: "execution/route", routeId: executionBackgroundRoute, message });
+      } else {
+        host.child.postMessage(message);
       }
-      host.child.postMessage(message);
       return true;
     } catch (error) {
       this.logger.warn("[session-resident] failed to post message to host", {
@@ -706,11 +818,19 @@ export class SessionResidentHub {
       return;
     }
     const message = parsed.data;
+    const source = this.hostsById.get(sourceHostId);
+    if (!source || source.retiring || (source.role === "window" && !this.hasLiveExecution(sourceHostId))) return;
+    if (source.role === "execution-root" && message.type === SessionResidentMessageTypes.Takeover) return;
     // 重投按原发起 Host + 请求号合并，先于目标存活与接管判断。不能让第二次拒绝提前结算第一次等待。
     switch (message.type) {
       case SessionResidentMessageTypes.Acquire:
         for (const pending of this.pendingOwnerSubscribes.values()) {
           if (pending.originHostId === sourceHostId && pending.acquireRequestId === message.requestId) return;
+        }
+        // 修复原因（2026-12-27）：冻结后丢弃在途申请会让退出屏障一直等不到结果。
+        if (this.registryFrozenForShutdown) {
+          this.replyAcquireError(message.requestId, sourceHostId, "Execution is closing", SESSION_RESIDENT_ERROR_CODES.hostUnavailable);
+          return;
         }
         this.handleAcquire(sourceHostId, message);
         return;
@@ -733,26 +853,19 @@ export class SessionResidentHub {
         this.handleRead(sourceHostId, message);
         return;
       case SessionResidentMessageTypes.OwnerSubscribeResult:
-        this.handleOwnerSubscribeResult(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleOwnerSubscribeResult(sourceHostId, message));
       case SessionResidentMessageTypes.OwnerUnsubscribeResult:
-        this.handleOwnerUnsubscribeResult(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleOwnerUnsubscribeResult(sourceHostId, message));
       case SessionResidentMessageTypes.OwnerResyncResult:
-        this.handleOwnerResyncResult(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleOwnerResyncResult(sourceHostId, message));
       case SessionResidentMessageTypes.OwnerReadResult:
-        this.handleOwnerReadResult(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleOwnerReadResult(sourceHostId, message));
       case SessionResidentMessageTypes.Frame:
-        this.handleFrame(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleFrame(sourceHostId, message));
       case SessionResidentMessageTypes.OwnerUnavailable:
-        this.handleOwnerUnavailable(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleOwnerUnavailable(sourceHostId, message));
       case SessionResidentMessageTypes.OwnerRelease:
-        this.handleOwnerRelease(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleOwnerRelease(sourceHostId, message));
       case SessionResidentMessageTypes.Takeover:
         for (const pending of this.pendingTakeovers.values()) {
           if (!pending.originGone && pending.originHostId === sourceHostId && pending.originRequestId === message.requestId) return;
@@ -760,8 +873,7 @@ export class SessionResidentHub {
         this.handleTakeover(sourceHostId, message);
         return;
       case SessionResidentMessageTypes.OwnerTakeoverResult:
-        this.handleOwnerTakeoverResult(sourceHostId, message);
-        return;
+        return this.withRoute(source, () => this.handleOwnerTakeoverResult(sourceHostId, message));
       default:
         // main → host 方向的消息被 Host 误发回来时忽略，不做二次转发。
         return;
@@ -774,12 +886,12 @@ export class SessionResidentHub {
     const { sessionId, requestId, childOf } = message;
     const reject = (error: string, code: string) => this.replyAcquireError(requestId, originHostId, error, code);
     // 关窗不能给新端口授权，但已准入的父命令可能刚完成 child commit，仍须原代登记。
-    if (origin.retentionIdleNotified || (origin.detached && !childOf)) {
+    if (origin.retiring || (origin.detached && !childOf)) {
       return reject("Subscriber window closed", SESSION_RESIDENT_ERROR_CODES.hostUnavailable);
     }
     const workspaceKey = sessionResidentWorkspaceKey(message);
     const existing = this.sessions.get(sessionId);
-    if (existing && existing.workspaceKey !== workspaceKey) {
+    if (existing && !matchesWorkspace(existing, message)) {
       return reject(`Session workspace mismatch for ${sessionId}`, SESSION_RESIDENT_ERROR_CODES.workspaceMismatch);
     }
     if (this.findPendingTakeoverForSession(sessionId) ||
@@ -798,8 +910,13 @@ export class SessionResidentHub {
       }
     }
     if (!existing || existing.recoverable) {
+      const generation = origin.windowGeneration;
       const running = this.getRunOwnerHostId?.(workspaceKey, sessionId);
-      if (running && running !== originHostId) {
+      if (this.hostsById.get(originHostId) !== origin || generation !== origin.windowGeneration) return;
+      // 运行租约回查不能跨过另一轮首次发布或父代交接覆盖已有归属。
+      if ((running && running !== originHostId) || this.sessions.get(sessionId) !== existing || origin.retiring ||
+          (origin.detached && !parent) || (parent && (this.liveOwner(parent) !== origin ||
+            this.findPendingTakeoverForSession(parent.sessionId) || this.retiredChildIds.has(sessionId)))) {
         return reject("Session has an active execution owner", SESSION_RESIDENT_ERROR_CODES.ownerBusy);
       }
       // 恢复时只继承历史身份约束，不把旧路径或写代复制给新的物理执行者。
@@ -814,21 +931,25 @@ export class SessionResidentHub {
         readonlyLeaseIds: new Set(),
       };
       this.sessions.set(sessionId, record);
-      if (!this.replyAcquireOwner(requestId, record)) {
+      if (!this.replyAcquireOwner(requestId, record) && !record.writeOwner.delivered) {
         // 同步回投中可能发生退出、重获或同代重试。只回滚本次尚未成功发布的对象。
-        if (this.sessions.get(sessionId) === record && !record.writeOwner.delivered) {
+        if (this.sessions.get(sessionId) === record) {
           this.retireOwnerTree(record, "owner-unavailable", "Owner grant was not delivered", existing);
           this.persistRegistry();
+          if (this.hostsById.get(originHostId) === origin && origin.windowGeneration === generation) {
+            reject("Owner grant was not delivered", SESSION_RESIDENT_ERROR_CODES.hostUnavailable);
+          }
         }
         return;
       }
+      if (this.sessions.get(sessionId) !== record) return;
       this.persistRegistry();
       this.logger.info("[session-resident] owner acquired", {
         sessionId, ownerHostId: originHostId, recovered: Boolean(existing), inherited: !!childOf,
       });
       return;
     }
-    const owner = this.liveOwner(existing);
+    const owner = this.liveOwner(existing, origin);
     if (!owner) return reject("Session owner host is unavailable", SESSION_RESIDENT_ERROR_CODES.ownerUnavailable);
     if (owner === origin) {
       this.replyAcquireOwner(requestId, existing);
@@ -870,7 +991,7 @@ export class SessionResidentHub {
       sessionId: message.sessionId,
     });
     this.ownerRequestByLeaseId.set(leaseId, ownerRequestId);
-    const sent = this.postToHost(existing.ownerHostId, {
+    const sent = this.postOwnerRoute(existing.ownerHostId, {
       type: SessionResidentMessageTypes.OwnerSubscribe,
       requestId: ownerRequestId,
       leaseId,
@@ -879,16 +1000,16 @@ export class SessionResidentHub {
       options: message.options,
     } satisfies SessionResidentOwnerSubscribeMessage);
     if (!sent) {
-      this.pendingOwnerSubscribes.delete(ownerRequestId);
+      // 同步 ACK 或摘窗已经结算请求时，外层投递异常不能再撤销订阅或重复回错。
+      if (!this.pendingOwnerSubscribes.delete(ownerRequestId)) return;
       this.ownerRequestByLeaseId.delete(leaseId);
       this.removeLease(leaseId);
-      this.maybeNotifyRetainedHostIdle(existing.ownerHostId);
-      this.replyAcquireError(
+      this.withRoute(owner, () => this.replyAcquireError(
         message.requestId,
         originHostId,
         "Session owner host is unavailable",
         SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
-      );
+      ));
       return;
     }
     this.logger.info("[session-resident] readonly lease requested", {
@@ -908,7 +1029,8 @@ export class SessionResidentHub {
     this.pendingOwnerSubscribes.delete(message.requestId);
     this.ownerRequestByLeaseId.delete(pending.leaseId);
     const lease = this.leasesById.get(pending.leaseId);
-    const originAvailable = this.hostsById.has(pending.originHostId);
+    const origin = this.hostsById.get(pending.originHostId);
+    const originAvailable = origin && !origin.detached && !origin.retiring;
     if (message.ok && lease && this.hasCurrentLease(lease) && originAvailable) {
       lease.state = "active";
       lease.ownerSubscriptionId = message.result.ack.subscriptionId;
@@ -922,9 +1044,7 @@ export class SessionResidentHub {
         result: message.result,
       });
       if (!sent) {
-        this.removeLease(lease.leaseId);
-        this.sendOwnerUnsubscribeFireAndForget(sourceHostId, lease.leaseId, lease.sessionId);
-        this.maybeNotifyRetainedHostIdle(sourceHostId);
+        this.failReadonlyPublication(lease, true);
         return;
       }
       this.logger.info("[session-resident] readonly lease active", {
@@ -935,12 +1055,8 @@ export class SessionResidentHub {
       });
       return;
     }
+    const unsubscribe = message.ok && lease ? this.prepareUnsubscribe(lease) : undefined;
     this.removeLease(pending.leaseId);
-    if (message.ok) {
-      // 订阅在 owner 侧已建立，但订阅释放/退出与 ACK 竞态：必须反向退订，避免 owner CLI 残留。
-      this.sendOwnerUnsubscribeFireAndForget(pending.ownerHostId, pending.leaseId, pending.sessionId);
-    }
-    this.maybeNotifyRetainedHostIdle(sourceHostId);
     if (originAvailable) {
       this.replyAcquireError(
         pending.acquireRequestId,
@@ -949,6 +1065,7 @@ export class SessionResidentHub {
         message.ok ? SESSION_RESIDENT_ERROR_CODES.ownerUnavailable : message.code,
       );
     }
+    unsubscribe?.();
   }
 
   private handleRelease(sourceHostId: string, message: SessionResidentReleaseMessage): void {
@@ -978,35 +1095,14 @@ export class SessionResidentHub {
       this.pendingOwnerSubscribes.delete(subscribeId);
       this.ownerRequestByLeaseId.delete(lease.leaseId);
     }
+    const unsubscribe = this.prepareUnsubscribe(lease, message.requestId);
     this.removeLease(lease.leaseId);
-    const ownerRequestId = this.nextId("owner-unsub");
-    this.pendingOwnerUnsubscribes.set(ownerRequestId, {
-      ownerHostId: lease.ownerHostId,
-      leaseId: lease.leaseId,
-      sessionId: lease.sessionId,
-      writeLeaseId: lease.writeLeaseId,
-      subscriberHostId: sourceHostId,
-      subscriberRequestId: message.requestId,
-    });
     if (subscribeId) {
       this.replyAcquireError(lease.acquireRequestId, sourceHostId,
         "Readonly lease was released before subscribe completed", SESSION_RESIDENT_ERROR_CODES.ownerUnavailable);
     }
     this.settlePendingRequestsForLease(lease.leaseId, "Readonly lease was released");
-    if (!this.pendingOwnerUnsubscribes.has(ownerRequestId)) return;
-    const sent = this.postToHost(lease.ownerHostId, {
-      type: SessionResidentMessageTypes.OwnerUnsubscribe,
-      requestId: ownerRequestId,
-      leaseId: lease.leaseId,
-    } satisfies SessionResidentOwnerUnsubscribeMessage);
-    if (!sent && this.pendingOwnerUnsubscribes.delete(ownerRequestId)) {
-      this.maybeNotifyRetainedHostIdle(lease.ownerHostId);
-      this.postToHost(sourceHostId, {
-        type: SessionResidentMessageTypes.ReleaseResult,
-        requestId: message.requestId,
-        ok: true,
-      });
-    }
+    unsubscribe();
   }
 
   private handleOwnerUnsubscribeResult(
@@ -1067,15 +1163,14 @@ export class SessionResidentHub {
       subscriberHostId: sourceHostId,
       subscriberRequestId: message.requestId,
     });
-    const sent = this.postToHost(lease.ownerHostId, {
+    const sent = this.postOwnerRoute(lease.ownerHostId, {
       type: SessionResidentMessageTypes.OwnerResync,
       requestId: ownerRequestId,
       leaseId: lease.leaseId,
       base: message.base,
       ...(message.forceSnapshot !== undefined ? { forceSnapshot: message.forceSnapshot } : {}),
     } satisfies SessionResidentOwnerResyncMessage);
-    if (!sent) {
-      this.pendingOwnerResyncs.delete(ownerRequestId);
+    if (!sent && this.pendingOwnerResyncs.delete(ownerRequestId)) {
       this.replyResyncError(
         message.requestId,
         sourceHostId,
@@ -1121,7 +1216,7 @@ export class SessionResidentHub {
   private handleRead(sourceHostId: string, message: SessionResidentReadMessage): void {
     const source = this.hostsById.get(sourceHostId);
     if (!source) return;
-    if (source.detached || !residentReadMatchesTarget(message)) {
+    if (source.detached || source.retiring || !residentReadMatchesTarget(message)) {
       this.replyReadError(message.requestId, sourceHostId, "Readonly target does not match its lease",
         SESSION_RESIDENT_ERROR_CODES.leaseNotOwned);
       return;
@@ -1184,7 +1279,7 @@ export class SessionResidentHub {
         });
         return;
       }
-      if (record.workspaceKey !== workspaceKey) {
+      if (!matchesWorkspace(record, message)) {
         this.replyReadError(
           message.requestId,
           sourceHostId,
@@ -1195,6 +1290,10 @@ export class SessionResidentHub {
       }
       // 可恢复条目没有 live owner Host：不把查询路由到已退出的旧 host，也不伪造结果；
       // 回落 local 让 Host 走自己的 CLI/session-store 重新读取/打开，显式 subscribe 时才接管 owner。
+      if (!record.recoverable && !this.liveOwner(record)) {
+        return this.replyReadError(message.requestId, sourceHostId, "Session owner is unavailable",
+          SESSION_RESIDENT_ERROR_CODES.ownerUnavailable);
+      }
       if (record.recoverable || record.ownerHostId === sourceHostId) {
         this.postToHost(sourceHostId, {
           type: SessionResidentMessageTypes.ReadResult,
@@ -1209,7 +1308,7 @@ export class SessionResidentHub {
       connectionId = this.nextId("session-resident:read");
     }
     const owner = this.hostsById.get(ownerHostId);
-    if (!owner || owner.retentionIdleNotified) {
+    if (!owner || owner.retiring) {
       this.replyReadError(
         message.requestId,
         sourceHostId,
@@ -1227,7 +1326,7 @@ export class SessionResidentHub {
       originRequestId: message.requestId,
       sessionId: message.sessionId,
     });
-    const sent = this.postToHost(ownerHostId, {
+    const sent = this.postOwnerRoute(ownerHostId, {
       type: SessionResidentMessageTypes.OwnerRead,
       requestId: ownerRequestId,
       ...(message.leaseId ? { leaseId: message.leaseId } : {}),
@@ -1241,15 +1340,13 @@ export class SessionResidentHub {
         ...(message.method === "queryConversationCommandsV4" ? {} : { sessionId: message.sessionId }),
       },
     } satisfies SessionResidentOwnerReadMessage);
-    if (!sent) {
-      this.pendingOwnerReads.delete(ownerRequestId);
-      this.maybeNotifyRetainedHostIdle(ownerHostId);
-      this.replyReadError(
+    if (!sent && this.pendingOwnerReads.delete(ownerRequestId)) {
+      this.withRoute(owner, () => this.replyReadError(
         message.requestId,
         sourceHostId,
         "Session owner is unavailable",
         SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
-      );
+      ));
     }
   }
 
@@ -1293,13 +1390,13 @@ export class SessionResidentHub {
   private handleFrame(sourceHostId: string, message: SessionResidentFrameMessage): void {
     const lease = this.leasesById.get(message.leaseId);
     if (!lease || lease.state !== "active" || lease.ownerHostId !== sourceHostId || !this.hasCurrentLease(lease)) return;
-    if (lease.ownerSubscriptionId !== message.frame.subscriptionId) return;
-    if (!this.hostsById.has(lease.subscriberHostId)) return;
-    this.postToHost(lease.subscriberHostId, {
+    if (lease.ownerSubscriptionId !== message.frame.subscriptionId ||
+        message.frame.topic !== conversationTopic(lease.sessionId)) return;
+    if (!this.postToHost(lease.subscriberHostId, {
       type: SessionResidentMessageTypes.ReadonlyFrame,
       leaseId: lease.leaseId,
       frame: message.frame,
-    });
+    })) this.failReadonlyPublication(lease, false);
   }
 
   private handleOwnerUnavailable(
@@ -1310,12 +1407,16 @@ export class SessionResidentHub {
     if (!record || !matchesOwner(record, sourceHostId, message) || this.hostsById.get(sourceHostId)?.retiring) return;
     // stopping/faulted 只撤观察者。尤其 releaseIdle 自身的 stopping 不是交接结果，不能解开封写屏障。
     const error = "Session owner became unavailable";
-    if (message.reason === "session-closed" || message.reason === "session-deleted" ||
-        message.reason === "owner-host-disposed") {
+    if (message.reason === "session-closed" || message.reason === "session-deleted") {
       this.retireOwnerTree(record, message.reason, error);
       this.persistRegistry();
+    } else if (message.reason === "owner-host-disposed") {
+      // Dispose 不是 exit；在原执行者真实退出前不允许冷抢占。
+      const host = this.hostsById.get(sourceHostId);
+      if (host) host.retiring = true;
+      cleanupSessionResidentHostGone(this.routingContext(sourceHostId), true)();
     } else if (message.reason !== "stopping" || !this.findPendingTakeoverForSession(record.sessionId)) {
-      retireSessionResidentRoutes(this.routingContext(sourceHostId), record, message.reason, error);
+      retireSessionResidentRoutes(this.routingContext(sourceHostId), record, message.reason, error)();
     }
     this.maybeNotifyRetainedHostIdle(sourceHostId);
   }
@@ -1326,8 +1427,8 @@ export class SessionResidentHub {
   ): void {
     const record = this.sessions.get(message.sessionId);
     if (!record || !matchesOwner(record, sourceHostId, message) || this.hostsById.get(sourceHostId)?.retiring) return;
-    // 普通首订失败不能撤掉仍有观察者的 owner；child 解绑定则必须让所有旧观察者失效。
-    if (!record.childOf && record.readonlyLeaseIds.size > 0) return;
+    // 首订失败时没有已发布的执行者，尚在等待订阅 ACK 的观察者不能把空 grant 留成永久 owner。
+    if (!record.childOf && [...record.readonlyLeaseIds].some((id) => this.leasesById.get(id)?.state === "active")) return;
     this.retireOwnerTree(record, "owner-released", "Session ownership was released");
     this.persistRegistry();
     this.maybeNotifyRetainedHostIdle(sourceHostId);
@@ -1364,22 +1465,24 @@ export class SessionResidentHub {
       this.sessions.delete(node.sessionId);
       if (node.childOf) this.retiredChildIds.add(node.sessionId);
     }
+    const context = this.routingContext(root.ownerHostId);
+    const notifications = [...tree].map((node) => retireSessionResidentRoutes(context, node, reason, error));
+    const rejectPending = pending && !pending.originGone ? this.captureReceiver(pending.originHostId) : undefined;
+    if (pending?.sessionId === root.sessionId) {
+      for (const [id, handshake] of this.pendingTakeovers) {
+        if (handshake === pending) this.pendingTakeovers.delete(id);
+      }
+    }
+    // 旧树整批摘除、捕获旧接收者后才能发布新根；重入创建的路由不属于这批清理。
     if (replacement) this.sessions.set(root.sessionId, replacement);
     const granted = publish?.();
     if (pending?.sessionId === root.sessionId) {
-      for (const [id, handshake] of this.pendingTakeovers) {
-        if (handshake !== pending) continue;
-        this.pendingTakeovers.delete(id);
-        if (!pending.originGone) this.replyTakeoverError(pending.originRequestId, pending.originHostId,
-          error, SESSION_RESIDENT_ERROR_CODES.ownerUnavailable);
-        break;
-      }
+      rejectPending?.({
+        type: SessionResidentMessageTypes.TakeoverResult, requestId: pending.originRequestId,
+        ok: false, error, code: SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+      });
     }
-    const context = this.routingContext(root.ownerHostId);
-    for (const record of tree) {
-      retireSessionResidentRoutes(context, record, reason, error,
-        record === root && granted ? replacement?.ownerHostId : undefined);
-    }
+    notifications.forEach((notify, index) => notify(index === 0 && granted ? replacement?.ownerHostId : undefined));
   }
 
   private applySessionTakeover(
@@ -1411,7 +1514,8 @@ export class SessionResidentHub {
         this.retireOwnerTree(next, "owner-unavailable", "Takeover grant was not delivered",
           { ...next, recoverable: true, readonlyLeaseIds: new Set() });
       }
-      return sent;
+      if (sent) next.writeOwner.delivered = true;
+      return next.writeOwner.delivered === true;
     });
     this.persistRegistry();
   }
@@ -1419,7 +1523,8 @@ export class SessionResidentHub {
   private handleTakeover(originHostId: string, message: SessionResidentTakeoverMessage): void {
     const origin = this.hostsById.get(originHostId);
     if (!origin) return;
-    if (origin.detached || origin.retentionIdleNotified) {
+    const generation = origin.windowGeneration;
+    if (origin.detached || origin.retiring || origin.changingWindow) {
       this.replyTakeoverError(message.requestId, originHostId, "Subscriber window closed",
         SESSION_RESIDENT_ERROR_CODES.hostUnavailable);
       return;
@@ -1474,12 +1579,21 @@ export class SessionResidentHub {
         return;
       }
     }
+    const currentTree = this.ownerTree(record);
+    // 回查运行租约会进入其它组件。回来时必须仍是原请求端、原树和原代，不能覆盖重入的胜者。
+    if (this.hostsById.get(originHostId) !== origin || origin.windowGeneration !== generation) return;
+    if (origin.detached || origin.retiring || this.sessions.get(message.sessionId) !== record ||
+        !matchesWorkspace(record, message) || this.findPendingTakeoverForSession(record.sessionId) ||
+        currentTree.size !== tree.size || [...currentTree].some((node) => !tree.has(node))) {
+      return this.replyTakeoverError(message.requestId, originHostId, "Session ownership changed",
+        SESSION_RESIDENT_ERROR_CODES.ownerUnavailable);
+    }
     const ownerHost = this.liveOwner(record);
     if (record.recoverable) {
       this.applySessionTakeover(record, origin, message.requestId);
       return;
     }
-    if (!ownerHost || ownerHost.retentionIdleNotified) {
+    if (!ownerHost || ownerHost.changingWindow || ownerHost.cancellingProbe) {
       this.replyTakeoverError(message.requestId, originHostId, "Session owner is unavailable",
         SESSION_RESIDENT_ERROR_CODES.ownerUnavailable);
       return;
@@ -1505,7 +1619,7 @@ export class SessionResidentHub {
       workspaceKey,
       originGone: false,
     });
-    const sent = this.postToHost(record.ownerHostId, {
+    const sent = this.postOwnerRoute(record.ownerHostId, {
       type: SessionResidentMessageTypes.OwnerTakeoverRequest,
       requestId: ownerRequestId,
       writeLeaseId: record.writeOwner.leaseId,
@@ -1514,15 +1628,15 @@ export class SessionResidentHub {
       reason: "owner-window-detached",
     } satisfies SessionResidentOwnerTakeoverRequestMessage);
     if (!sent) {
+      const pending = this.pendingTakeovers.get(ownerRequestId);
+      if (!pending) return;
       this.pendingTakeovers.delete(ownerRequestId);
-      // 转发前可能已撤销旧的空闲探测；失败也必须像收到拒绝回执一样唤醒最后一条路由的收尾。
-      this.maybeNotifyRetainedHostIdle(record.ownerHostId);
-      this.replyTakeoverError(
-        message.requestId,
-        originHostId,
-        "Session owner host is unavailable",
-        SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
-      );
+      this.withRoute(ownerHost, () => {
+        if (!pending.originGone) this.replyTakeoverError(
+          message.requestId, originHostId, "Session owner host is unavailable",
+          SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+        );
+      });
       return;
     }
     this.logger.info("[session-resident] takeover requested from detached owner host", {
@@ -1596,6 +1710,50 @@ export class SessionResidentHub {
     this.maybeNotifyRetainedHostIdle(sourceHostId);
   }
 
+  /** 先占住原代的退订，再摘 lease 和回投。同步回调即使发起接管也必须等本次退订结算。 */
+  private prepareUnsubscribe(lease: ReadonlyLease, subscriberRequestId?: string): () => void {
+    const { ownerHostId, leaseId, sessionId, writeLeaseId } = lease;
+    const owner = this.hostsById.get(ownerHostId);
+    const requestId = this.nextId("owner-unsub");
+    const pending: PendingOwnerUnsubscribe = {
+      ownerHostId, leaseId, sessionId, writeLeaseId,
+      ...(subscriberRequestId ? { subscriberHostId: lease.subscriberHostId, subscriberRequestId } : {}),
+    };
+    this.pendingOwnerUnsubscribes.set(requestId, pending);
+    return () => {
+      if (this.pendingOwnerUnsubscribes.get(requestId) !== pending) return;
+      if (owner && this.hostsById.get(ownerHostId) === owner && this.postOwnerRoute(ownerHostId, {
+        type: SessionResidentMessageTypes.OwnerUnsubscribe, requestId, leaseId,
+      })) return;
+      // 确认已同步回投后才抛错，不能再结算；真正发送失败不伪造成功回执。
+      if (!this.pendingOwnerUnsubscribes.delete(requestId)) return;
+      if (pending.subscriberHostId && pending.subscriberRequestId) {
+        this.postToHost(pending.subscriberHostId, {
+          type: SessionResidentMessageTypes.ReleaseResult, requestId: pending.subscriberRequestId,
+          ok: false, code: SESSION_RESIDENT_ERROR_CODES.ownerUnavailable, error: "Owner unsubscribe failed",
+        });
+      }
+      if (owner && this.hostsById.get(ownerHostId) === owner) this.maybeNotifyRetainedHostIdle(ownerHostId);
+    };
+  }
+
+  private failReadonlyPublication(lease: ReadonlyLease, acquiring: boolean): void {
+    if (this.leasesById.get(lease.leaseId) !== lease) return;
+    const reply = this.captureReceiver(lease.subscriberHostId);
+    const unsubscribe = this.prepareUnsubscribe(lease);
+    this.removeLease(lease.leaseId);
+    const error = "Readonly subscription delivery failed";
+    this.settlePendingRequestsForLease(lease.leaseId, error);
+    reply(acquiring ? {
+      type: SessionResidentMessageTypes.AcquireResult, requestId: lease.acquireRequestId,
+      ok: false, error, code: SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+    } : {
+      type: SessionResidentMessageTypes.ReadonlyUnavailable, leaseId: lease.leaseId,
+      sessionId: lease.sessionId, ...this.workspaceTargetOf(lease), reason: "delivery-failed",
+    });
+    unsubscribe();
+  }
+
   private removeLease(leaseId: string): void {
     const lease = this.leasesById.get(leaseId);
     if (!lease) return;
@@ -1625,6 +1783,13 @@ export class SessionResidentHub {
 
   /** 工作探测等待期间可能增加新路由，必须在实际回收的同步片重读，不能沿用关窗快照。 */
   private hasOwnerRoutes(hostId: string): boolean {
+    // 终态投递会同步重入。最后一条关联已摘除也必须等本次投递出栈再通知 Main 取证。
+    const root = this.hostsById.get(hostId);
+    if (root?.routeDepth) return true;
+    // 即使没有任何会话或订阅，接入窗也可以在下一条 initialize/create 使用原执行根。
+    if (root?.executionEnvironment) {
+      for (const peer of this.hostsById.values()) if (peer.executionRoute?.root === root) return true;
+    }
     for (const routes of [
       this.leasesById, this.pendingOwnerSubscribes, this.pendingOwnerUnsubscribes,
       this.pendingOwnerResyncs, this.pendingOwnerReads, this.pendingTakeovers,
@@ -1675,51 +1840,34 @@ export class SessionResidentHub {
         SESSION_RESIDENT_ERROR_CODES.hostUnavailable,
       );
     }
+    const reply = this.captureReceiver(hostId);
+    const retire: Array<() => void> = [];
     for (const [requestId, pending] of this.pendingOwnerSubscribes) {
       if (pending.originHostId !== hostId) continue;
       this.pendingOwnerSubscribes.delete(requestId);
       this.ownerRequestByLeaseId.delete(pending.leaseId);
-      this.removeLease(pending.leaseId);
-      this.sendOwnerUnsubscribeFireAndForget(pending.ownerHostId, pending.leaseId, pending.sessionId);
-      // 在途条目本身就是唯一结算凭据。先从两张关联表摘除，迟到 ACK 再也不能完成旧窗口的请求。
-      this.replyAcquireError(
-        pending.acquireRequestId,
-        pending.originHostId,
-        "Subscriber window closed",
-        SESSION_RESIDENT_ERROR_CODES.hostUnavailable,
-      );
+      retire.push(() => reply({
+        type: SessionResidentMessageTypes.AcquireResult, requestId: pending.acquireRequestId,
+        ok: false, error: "Subscriber window closed", code: SESSION_RESIDENT_ERROR_CODES.hostUnavailable,
+      }));
     }
     for (const pending of this.pendingOwnerUnsubscribes.values()) {
       if (pending.subscriberHostId !== hostId || !pending.subscriberRequestId) continue;
       const requestId = pending.subscriberRequestId;
-      // 原窗口不再等 ACK，但 retained owner 仍须等真实退订结束才能回收。
       delete pending.subscriberHostId;
       delete pending.subscriberRequestId;
-      this.postToHost(hostId, { type: SessionResidentMessageTypes.ReleaseResult, requestId, ok: true });
+      retire.push(() => reply({ type: SessionResidentMessageTypes.ReleaseResult, requestId, ok: true }));
     }
     for (const lease of this.leasesById.values()) {
       if (lease.subscriberHostId !== hostId) continue;
+      // 同步摘完整批 lease 再执行外部回调。潜在的重挂端口不属于这次关窗。
+      retire.push(this.prepareUnsubscribe(lease));
       this.removeLease(lease.leaseId);
-      this.sendOwnerUnsubscribeFireAndForget(lease.ownerHostId, lease.leaseId, lease.sessionId);
     }
+    for (const finish of retire) finish();
     for (const ownerHostId of this.hostsById.keys()) {
       if (ownerHostId !== hostId) this.maybeNotifyRetainedHostIdle(ownerHostId);
     }
-  }
-
-  private sendOwnerUnsubscribeFireAndForget(ownerHostId: string, leaseId: string, sessionId: string): void {
-    const record = this.sessions.get(sessionId);
-    if (!record || record.recoverable || record.ownerHostId !== ownerHostId || !this.hostsById.has(ownerHostId)) return;
-    const ownerRequestId = this.nextId("owner-unsub");
-    this.pendingOwnerUnsubscribes.set(ownerRequestId, {
-      ownerHostId, leaseId, sessionId, writeLeaseId: record.writeOwner.leaseId,
-    });
-    const sent = this.postToHost(ownerHostId, {
-      type: SessionResidentMessageTypes.OwnerUnsubscribe,
-      requestId: ownerRequestId,
-      leaseId,
-    } satisfies SessionResidentOwnerUnsubscribeMessage);
-    if (!sent) this.pendingOwnerUnsubscribes.delete(ownerRequestId);
   }
 
   private routingContext(hostId: string): SessionResidentHostGoneContext {
@@ -1733,11 +1881,7 @@ export class SessionResidentHub {
       pendingOwnerReads: this.pendingOwnerReads,
       pendingTakeovers: this.pendingTakeovers,
       ownerRequestByLeaseId: this.ownerRequestByLeaseId,
-      postToHost: (targetHostId, message) => this.postToHost(targetHostId, message),
-      replyAcquireError: (requestId, originHostId, error, code) =>
-        this.replyAcquireError(requestId, originHostId, error, code),
-      replyTakeoverError: (requestId, originHostId, error, code) =>
-        this.replyTakeoverError(requestId, originHostId, error, code),
+      captureReceiver: (targetHostId) => this.captureReceiver(targetHostId),
     };
   }
 
@@ -1745,9 +1889,10 @@ export class SessionResidentHub {
     for (const record of this.sessions.values()) {
       if (record.ownerHostId === hostId && record.childOf) this.retiredChildIds.add(record.sessionId);
     }
-    // 先摘原进程的整棵树，再向其他 Host 发退订，防止同步回调把同号后继当作本次退出者。
-    cleanupSessionResidentHostGone(this.routingContext(hostId));
+    // 清理返回的是延迟投递函数；漏调会使只读方一直等待已退出的进程。
+    const notify = cleanupSessionResidentHostGone(this.routingContext(hostId));
     this.cancelPendingSubscriberRequestsForHost(hostId);
+    notify();
     this.persistRegistry();
     // 订阅者 Host 退出可能摘掉 detached owner Host 的最后一个只读 lease，此时明确回调回收。
     for (const hostId of this.hostsById.keys()) {

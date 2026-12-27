@@ -67,7 +67,7 @@ export function resolveWorkbenchNewTaskTarget({
   // 同一远端项目的主 pane 可能直接发布 worktree 路径，不能拿 tab 根目录覆盖它。
   if (!sameWorkspaceRoutePath(tab.workspacePath, primary.workspacePath)) {
     return primary.workspaceIdentity
-      ? targetFromScope({ ...tab, ...primary, worktreeCwd: undefined, cwd: primary.workspacePath })
+      ? targetFromScope({ ...tab, ...primary, workspacePath: tab.workspacePath, worktreeCwd: primary.workspacePath })
       : primary;
   }
   return targetFromScope({ ...tab, ...primary });

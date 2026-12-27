@@ -18,7 +18,6 @@ class RemoteControlKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val remoteUrl = intent?.getStringExtra(EXTRA_REMOTE_URL).orEmpty()
         ensureNotificationChannel()
 
         // Bugfix: 纯浏览器后台后 WebView/JS/WebSocket 容易被系统暂停或回收。
@@ -28,7 +27,7 @@ class RemoteControlKeepAliveService : Service() {
             .setSmallIcon(R.drawable.ic_stat_remote_control)
             .setContentTitle(getString(R.string.remote_keep_alive_title))
             .setContentText(getString(R.string.remote_keep_alive_text))
-            .setContentIntent(createContentIntent(remoteUrl))
+            .setContentIntent(createContentIntent())
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -72,10 +71,10 @@ class RemoteControlKeepAliveService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun createContentIntent(remoteUrl: String): PendingIntent {
+    private fun createContentIntent(): PendingIntent {
+        // 页面归 Activity；把入口放进待发送的通知会在切页后重新加载已清理的配对地址。
         val intent = Intent(this, MainActivity::class.java)
-            .setAction(Intent.ACTION_VIEW)
-            .putExtra(EXTRA_REMOTE_URL, remoteUrl)
+            .setAction(Intent.ACTION_MAIN)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         return PendingIntent.getActivity(
             this,
@@ -88,11 +87,9 @@ class RemoteControlKeepAliveService : Service() {
     companion object {
         private const val CHANNEL_ID = "zcode_remote_control"
         private const val NOTIFICATION_ID = 1001
-        const val EXTRA_REMOTE_URL = "com.example.zcode_mobile.remote.REMOTE_URL"
 
-        fun start(context: Context, remoteUrl: String) {
+        fun start(context: Context) {
             val intent = Intent(context, RemoteControlKeepAliveService::class.java)
-                .putExtra(EXTRA_REMOTE_URL, remoteUrl)
             ContextCompat.startForegroundService(context, intent)
         }
 

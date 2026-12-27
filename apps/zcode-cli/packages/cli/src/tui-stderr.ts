@@ -1,4 +1,4 @@
-import { extractDisallowedToolsArgs, parseGlobalArgs } from "./arguments.js";
+import { parseCliInvocation } from "./arguments.js";
 
 const MAX_BUFFERED_CHARACTERS = 64 * 1024;
 
@@ -9,17 +9,17 @@ interface TuiStderrInterceptor {
 }
 
 export function isTuiInvocation(argv: readonly string[]): boolean {
-  let parsed: ReturnType<typeof parseGlobalArgs>;
+  let parsed: ReturnType<typeof parseCliInvocation>;
 
   try {
     // 与 run 共享参数定义，包括 locale/browser/force-mcs 和多值工具限制。
-    parsed = parseGlobalArgs(extractDisallowedToolsArgs(argv).args);
+    parsed = parseCliInvocation(argv);
   } catch {
     return false;
   }
 
   if (
-    parsed.values.help === true ||
+    parsed.helpInvocation ||
     parsed.values.version === true ||
     typeof parsed.values.prompt === "string" ||
     typeof parsed.values.enhance === "string" ||

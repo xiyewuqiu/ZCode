@@ -1,6 +1,23 @@
-# V4 CLI Command Inbox 合同
+# V4 CLI 命令准入与投影合同
 
-本目录的命令准入由 `command-inbox.ts` 独占；`commands/executor.ts` 与 handlers 只消费已经准入的信封，不维护第二份 accepted 队列、幂等表或 session admission 顺序。`persistent-command-*.ts` 和 `create-session-command-fact.ts` 只负责从权威持久事实读写/推导回执，不负责重新执行命令。
+`index.ts` 汇集宿主已有的命令、投影和发布接口；浏览器回放仍单独使用 `replay.ts`，不加载 gateway。协议字段与校验归 `@zcode/shared/zcode-protocol-v4`。
+
+## 投影与订阅边界
+
+```text
+运行事件 / 冷恢复 → ProductProjection → conversation publisher
+                                    └→ 会话摘要 → workspace 的 sessions-index publisher
+发布器日志 → 按订阅游标取增量或快照 → reserve → 本地整批入队 → commit → sentSeq
+```
+
+- `projection-rows.ts` 构造自包含行；`projection-state.ts` 从同一快照派生可用性和输入路由，判定 revision。二者不做命令准入。详见[会话投影规格](../../../../../../docs/v4-refactor/02-projection.md)。
+- `sessions-index-projection.ts` 派生摘要、保留冷种子基线并判等。`sessions-index-publisher.ts` 区分源游标与索引水位；同一来源的迟到快照不能覆盖新值，同水位可更新元信息。原 registry 按 workspace 串行化打开，节流器只影响发布节奏。详见[会话索引规格](../../../../../../docs/v4-refactor/14-sessions-index.md)。
+- `topic-frame-reservation.ts` 是三类 publisher 的共享入口。`projection-support/index.ts` 汇集订阅、预留与回执原语；`topic-subscriptions.ts` 负责代际和提交，`retained-topic-log.ts` 只负责有界连续窗。index/config 共用状态打帧，conversation 自行裁决投递 profile。日志缺口用快照恢复，已对齐的空增量不是缺口。
+- 初订替换或同订阅修复只有尚未被接替的预留可回滚；重试复用原逻辑帧，提交只代表本地入队，不等客户端 ACK。桌面连续流与远端补帧共享原投影，不共享订阅水位。回归场景见 `tests/sessions-index-projection.test.ts` 和 `tests/topic-publisher-reservation.test.ts`。
+
+## Command Inbox
+
+本目录的命令准入由 `commands/inbox.ts` 独占；根级 `command-inbox.ts` 仅保留兼容重导出。`commands/index.ts` 是命令子域的显式桶，`commands/executor.ts` 与 handlers 只消费已经准入的信封，不维护第二份 accepted 队列、幂等表或 session admission 顺序。`persistent-command-*.ts` 和 `create-session-command-fact.ts` 只负责从权威持久事实读写/推导回执，不负责重新执行命令。
 
 ## 状态所有者与边界
 
@@ -40,8 +57,26 @@ desktop-continuous / web-remote-replayable → 可信路由及 owner/lease → �
 - request identity 是 `clientId + type + 规范化 payload` 的摘要。`issuedAt`、重试时的 CAS 水位、Host 派生的 createSession roots/灰度字段、输入来源展示 `title`、单次 `modelExecution.requestAuth` 不参与摘要；其它载荷字段参与。已有持久事实缺少摘要时只能按 commandId 回放，不能从派生 intent 或编辑后的正文猜摘要。
 - 同 key 异载荷在 in-flight、live、settled 或持久事实携带原摘要时返回 `rejected/proto.commandConflict`，不等待原副作用、不改写原 ACK；摘要只在 inbox/index 内部使用，不进入 wire ACK。
 - 宿主回调可同步重入。查账前登记本键读取，普通写在生命周期探测与捕获执行目标前占位并排定 FIFO；探测抛错也须完成原 final 并释放原排位。回调不得等待自身持有的 final 或后继普通写。只读查询期间出现的同代 live / settled 优先，已读到的原摘要不得丢失。
-- 关闭检查沿用 Inbox 选定的目标（含预留 ID 的创建），覆盖等待 FIFO、查账、冷准备及 gateway 异步落账返回；无预留 ID 的全局创建也受网关封写约束。连接关闭不是网关关闭，不能取消已提交命令。
+- 关闭检查沿用 Inbox 选定的目标（含预留 ID 的创建），覆盖等待 FIFO、查账、冷准备及 gateway 异步落账返回；无预留 ID 的全局创建也受网关封写约束。已关闭网关不接受迟到的 pending 投影。连接关闭不是网关关闭，不能取消已提交命令。
+- 内部队首提升与普通写一样，在宿主探测前占原会话 FIFO。显式指定前台的停止先占该前台的控制位再调用捕获钩子；另一前台的控制仍能并行。
+- `stop` 按原键和意图去重，`expectedForegroundExecutionId` 属于意图。同号同目标重入只跟随一次，已知原摘要时同号改目标（含删目标）冲突；LRU 淘汰且无持久事实时查询仍为 `unknown`。内部 V4 兼容解析旧空载荷，但任何无原执行 ID 的 wire stop 都不能进入执行；没有可回放的事实时以 `noop/guard.stopTargetChanged` 收口，不从捕获钩子、当前轮、turnId 或控制器补目标。非法标识拒绝。直接调用本地旧 controller 的兼容路径不派发无令牌的 Core stop。禁止根据 `unknown` 自动重发或新增历史表。
+- 原执行控制位 → 捕获原代 → 等 FIFO/查账 → guard → gateway 异步准入后复核 → executor → Core 按原 ID 取消；任一等待中换代都不得改投。无合法原目标的 V4 stop 在入站探测时也不捕获实时执行，由 Inbox 查原键裁决；不影响旧 `session/stop` 的独立屏障。
+- 抢占成功后以原实例空闲句柄交接，附件解析后先复核原代再做模型预检，重发、队列提升、分支裁剪在跨 await 后复核。目标写入已提交则通知失败不反向退回队列；压缩提升移除原项后换绑，不向替代实例发 ready。续跑接管后由原 runtime 归还租约一次，未接管由调用者释放，不按可变模式猜测。
 - unknown 不缓存。持久读取异常逐 key 返回 `failed/fault.command.queryUnavailable`，不能降级为 unknown，也不能自动重试副作用。
+
+### 副屏创建与首输入
+
+- `createSelectionSideSession`（含 `editUserQuery` 转副屏）以 **child 原子提交** 为创建成功边界。提交前失败沿用原失败语义；提交后即使注册、绑定、换代或首输入失败，原 ACK 和同号 `commands/query` 仍为 `accepted`，`result` 保留 `{ type: "createSelectionSideSession", sessionId }`，同号重试为 `duplicate`。此处接受的是创建，不保证 Host 仍持有 child，也不替代 Host 绑定校验。热回执可用 `reasonCode` 说明后续失败；冷查只有创建事实时不补原因、也不补 `input`。
+- 带 `firstInput` 时，必须在原 child 上取得 `dispatch.state === "admitted"`、`sourceCommandId`、`queueItemId`、`clientId` 和 `sendText` 正文均匹配的持久准入，且 Core 明确接纳（`started_turn` 或 `queued` 命中原 queueItemId），才返回 `result.input`，其中 `inputId` 固定为原 `commandId`。不等整轮完成。缺失或错配的准入不得启动输入、不得代为取消；明确启动失败只按原 child 和已核对的准入键取消。`fault.command.outcomeUnknown` 不作确定失败处理，不取消、不重投。
+- 同一 `{parentSessionId, commandId}` 只复用原 child。无首输入或只有 child 创建事实时省略 `input`，不能推断首输入已经投递或尚未投递。无任何事实时 `commands/query` 为 `unknown`，仅可继续查原键，不能据此自动重发。断连和冷恢复均不补建 child、不重新绑定或补投输入。
+
+```text
+Inbox 占原键 → handler 请求 Host 原子提交 child → 校验绑定及原 owner → child 账本 → Core 准入
+                              │                            │                │
+                              └──── 后续失败或不确定 ──────┴── child-only   └── 匹配才附 input
+                                                        ↓
+                               Inbox settle 一次 → query 读原 ACK / 重试回放 duplicate
+```
 
 ## 持久化顺序与重启
 
@@ -70,5 +105,6 @@ admitted → promoted（与 user message 原子落盘）
 4. query 与 execute 同 key 共用一次持久读取和 final；execute 已占位或 live pin 后 query 不能返回 unknown；unknown 不缓存，后续事实出现可命中。
 5. transcript/timeline/child/discarded 按固定优先级精确命中；损坏回执、跨 session/跨 workspace 事实、摘要冲突均显式返回 query unavailable 或 conflict，不补写事实。
 6. CLI 重启后 global create 通过 `queue_<commandId>` 恢复 promoted 结果；admitted 返回 outcomeUnknown；session_resumed discarded 返回 inputDiscardedOnRestart；没有事实时保持 unknown。
+7. 副屏创建后模拟注册/绑定失败、首输入账本缺失或错配、Core 拒绝与未知：热查询、同号重试及重启后的 child fact 始终指向同一 child，不出现假 `input`。成功首输入的热回放保留原命令号，只有创建事实的冷回放不重投；查无事实也不触发执行。
 
 本合同不规定 executor/handler 的业务副作用；它们必须通过本目录暴露的 admission/settle 边界接入，不能绕过 inbox 写入 accepted 状态。

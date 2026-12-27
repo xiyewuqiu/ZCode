@@ -1,11 +1,9 @@
-import { randomBytes } from "node:crypto";
 import type { HttpClientPort, HttpClientRunOptions, TraceContext } from "@zcode/contracts";
 import { buildBigModelApiUrl } from "@zcode/shared";
 
 const BIGMODEL_AUTHORIZE_PATH = "/login";
 const BIGMODEL_TOKEN_PATH = "/api/auth/tokenByAuthCode";
 const BIGMODEL_APP_ID = "zcode";
-const OAUTH_STATE_BYTES = 32;
 const JSON_CONTENT_TYPE = "application/json";
 
 export interface BigmodelOAuthClientOptions {
@@ -98,8 +96,4 @@ export function createBigmodelOAuthClient(
       };
     },
   };
-}
-
-export function createBigmodelOAuthState(): string {
-  return randomBytes(OAUTH_STATE_BYTES).toString("hex");
 }

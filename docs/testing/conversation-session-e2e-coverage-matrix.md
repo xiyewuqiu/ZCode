@@ -10,12 +10,15 @@
 
 | ID | 状态 | 取证路径与待验断言 |
 | --- | --- | --- |
-| SRA01 | pending / 未运行 | `sra-owner` 首段 → 同会话双窗，B 聚焦收到 Escape，旁听确认无 `sendConversationCommandV4` 或接管；原窗 reload → 才放行 `SRA_READER_LIVE`。A/B 原行均收到新片段，A 可停止，B 显示只读说明、可接管、无写入口；主请求仍唯一在途，登记的工作区、owner 和租约未换。 |
+| SRA01 | pending / 未运行 | `sra-owner` 首段 → 同会话双窗，B 聚焦收到 Escape，旁听确认无 `sendConversationCommandV4` 或接管；原窗正常 reload → 定向使 B 下一页 `zcode:service-port` 投递失败、暂扣真实恢复提示的选择 → 手动再次刷新并恢复原只读行 → 交回旧页 Reload 应答，断言没有额外 `win.reload()`、页面代未换 → 才放行 `SRA_READER_LIVE`。A/B 原行均收到新片段，A 可停止，B 显示只读说明、可接管、无写入口；主请求仍唯一在途，登记的工作区、owner 和租约未换。 |
 | SRA02 | pending / 未运行 | A 关闭后 B 点击接管 → `failed` 与同端口同号 `sessionResidentOwnerBusy` 同时成立 → 单独放行 `SRA_BUSY_LIVE`，原行继续更新；收尾仍只读且未换租约。再点击 → 同会话重订阅、重查 `getSessionAccess` → B 新 Host 与新写租约、输入可用 → `sra-successor`。核对上游用户/助手/续发角色顺序及两次主请求各一次。 |
 | SRA03 | pending / 未运行 | `sra-head` 在途且已排队 → 零原生窗口放行 → 仍为零窗时 `sra-queued` 已带首轮历史。`activate` 后选任务前即核对新窗路由；主 pane 长正文贴底 → `SRA_REOPEN_LIVE` → 上滚离底 → 原窗 reload → 自动贴底 → `SRA_RELOAD_LIVE`。核对原行增量、可见尾文、停止入口、Host PID、写租约；收尾后空队列、空闲及两次请求各一次。 |
-| SRA04 | pending / 未运行 | `sra-bg-start` → `sra-bg-parent`（父轮 idle，活动数 1）→ A 关、B 忙拒绝、B 关 → 零窗口原 Bash 输出增加 → `activate` 重绑，原 PID、workId、文件和写租约仍在。重挂不增请求；取消该 workId → 详情 `cancelled`、进程退出、仅一次 `sra-bg-killed`，活动数 0。复用 BGV 的 writer，不继承 BGV 的通过证据。 |
+| SRA04 | pending / 未运行 | `sra-bg-start` → `sra-bg-parent`（父轮 idle，活动数 1）→ B 的 Activity 展开后可见同一 running workId，但无取消键 → A 关、B 忙拒绝、B 关 → 零窗口原 Bash 输出增加 → `activate` 重绑，原 PID、workId、文件和写租约仍在。重挂不增请求；取消该 workId → 详情 `cancelled`、进程退出、仅一次 `sra-bg-killed`，活动数 0。复用 BGV 的 writer，不继承 BGV 的通过证据。 |
+| SRA05 | pending / 未运行 | 两个窗口各建一会话：`sra-root-{a,b}-start` → `-parent`，两条实际 Bash 的工作同时在途，核对不同写端、工作、文件、writer PID；按 OS 父子关系核对唯一共同的 CLI PID、A 的 Host PID 与 `ZCode agent process started`。B 先取消并收到自己的 `-killed` → B 真关、其 Host 退出 → A 原进程、租约和输出仍可推进，A 再独立取消。两边分别校验三个请求且不串 marker。拟留存 `SRA05-execution.json`（仅进程与工作关联，不含命令行、路径、租约内容），没有运行产物。 |
 
-按 [§13](../specs/session-resident-attach.md#13-执行端空闲交接与后台保活覆盖-10-12-的旧判据) 和 [§4.1.0](../specs/desktop-agent-evolution.md#410-多入口并发与退出裁决验收要求不代表已运行) 取证。只读 Main 注册表用于比对归属元数据（路由号为 `webContents.id`），不以 PID、登记或活动计数证明 CLI 空闲。仅布置第二窗口时控制 `activate` 的既有窗口发现；旁听真实接管 RPC，不制造回执。SRA03 不留辅助窗；零窗期间的 Main CDP、回放网关及驱动重绑仍待实跑。未验证：忙拒绝具体由运行租约还是原 Host 裁决、接管与旧命令竞争、重绑回滚/迟到回执、无人审批、排空回收、后台 Cron 交错、并发冷恢复、远端及跨端重放；不计 F-APP-003。
+SRA03–05 先于 SRA01–02 注册：[执行通道](../specs/session-resident-attach.md#本机多窗口执行通道r14验收合同) 会让已摘窗的 A 在 B 接管后继续承载执行，不能把它当作应立即消失的旧进程。SRA03 长行离底/回底只比对实际挂载的目标行，历史顺序取自主请求，不要求虚拟列表同时挂载屏外行。SRA05 与 SRA04 复用独立目录下的 writer，进程树与启动日志缺任一项即不能认定复用；不验无预热冷开竞争、旧私有端口越权、反向关窗后继续发新命令或排空回收次数。仅在显式 pending replay 下使用 `fixtures/upstream/common.json` 与 `fixtures/upstream/conversation-session/conversation-session-close-confirmation.json`；同名 `fixtures/cases/conversation-session/` manifest 和回放元数据均指向正式目标，不代表已转正。
+
+按 [§13](../specs/session-resident-attach.md#13-执行端空闲交接与后台保活覆盖-10-12-的旧判据) 和 [§4.1.0](../specs/desktop-agent-evolution.md#410-多入口并发与退出裁决验收要求不代表已运行) 取证。只读 Main 注册表用于比对归属元数据（路由号为 `webContents.id`），不以 PID、登记或活动计数证明 CLI 空闲。仅布置第二窗口时控制 `activate` 的既有窗口发现；旁听真实接管 RPC，不制造回执。SRA03/04 不留辅助窗；SRA04 在原 Bash 仍阻塞时等待只读窗的 Host 退场，重开前后分别放行第二、第三段，区分无人推进与重挂后实时输出。按[物理进程分配边界](../desktop/session-activity-close-confirmation.md#物理进程分配边界)，双窗分进程、单窗刷新不换进程；新页面与新正文只证明重新接收，不证明底层 `attachmentId` 唯一。零窗期间的 Main CDP、回放网关及驱动重绑仍待实跑。未验证：忙拒绝具体由运行租约还是原 Host 裁决、接管与旧命令竞争、重绑回滚/迟到回执、无人审批、排空回收、后台 Cron 交错、并发冷恢复、远端及跨端重放；不计 F-APP-003。
 
 ## 会话活动退出确认 SAC（2026-12-26 F34 增量）
 

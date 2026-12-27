@@ -171,6 +171,9 @@ export async function startManualCompact(
   // sendText 的 preflight；与 sendText 共用同一份模型准入，模型不在 Registry 时在接纳前拒绝，
   // 不让 Core 建模失败后以 Registry 内部文案结束 compact。
   if (!params.preflighted) rejectUnavailableModel(record, params.intent.modelSelection);
+  if (hasActiveExecution(record)) {
+    throw new V4GoalCompactRejectedError("activeTurn", "Cannot replace a running turn with compact");
+  }
   const abortController = new AbortController();
   // compact 的真实模型请求在后台执行，但 Stop 仍通过
   // record.activeAbortController 中断。不登记 controller，压缩中的请求会跑到自然结束。
@@ -188,11 +191,12 @@ function finalizeBackgroundExecution(
   inputId: string,
   run: () => Promise<void>,
 ): void {
+  const owner = captureRecordOwner(host, record);
   void runWithSessionResidencyFinalization(record, async () => {
     try {
       await run();
     } finally {
-      if (host.getRecord(record.app.sessionId) === record) await host.drainSessionExecution?.(record);
+      if (owner.isCurrent()) await host.drainSessionExecution?.(record);
     }
   }).catch((error: unknown) => {
     host.logger?.warn?.("v4 background execution finalization failed", {
@@ -207,9 +211,9 @@ async function runCompactTurnInBackground(
   params: ManualCompactParams & { abortController: AbortController },
 ): Promise<void> {
   // 异步压缩完成时 record 可能已换绑；原租约只还给获取方，不向新实例补写旧命令事实。
-  const { app } = record;
-  const { runtime, sessionId } = app;
-  const ownsInstance = () => host.getRecord(sessionId) === record && record.app === app && app.runtime === runtime;
+  const owner = captureRecordOwner(host, record);
+  const { app, runtime, sessionId } = owner;
+  const ownsInstance = owner.isCurrent;
   const startedAt = Date.now();
   let mutationReason = "session_compacted";
   let lifecycleStatus: "success" | "failed" | "cancelled" = "success";
@@ -318,7 +322,7 @@ async function sendGoalCommand(
   const submissionIntent = (options: Parameters<typeof inputIntentMetadata>[1]) =>
     inputIntentMetadata(envelope, { ...options, ...submittedExecutionState });
   const routingMode = host.getInputRoutingMode?.(record.app.sessionId) ?? null;
-  if (record.activeAbortController || routingMode === "enqueue" || routingMode === "guide") {
+  if (hasActiveExecution(record) || routingMode === "enqueue" || routingMode === "guide") {
     // /goal 是目标控制命令，active turn 中不能直接写 target；
     // 但产品语义要求 running/compacting/goal verifier 可入队。busy projection 可能
     // 早于 controller 登记，因此同时消费 inputRouting；commandKind 保住控制命令身份，
@@ -376,7 +380,17 @@ export async function applyGoalCommand(
     intent?: SteerTurnOptions["intent"];
     preflighted?: boolean;
   },
-): Promise<void> {
+): Promise<boolean> {
+  const execution = captureExecutionTarget(host, record);
+  if (hasActiveExecution(record)) {
+    throw new V4GoalCompactRejectedError("activeTurn", "Cannot replace a goal during an active turn");
+  }
+  if (params.intent?.planEnabled) {
+    throw new V4GoalCompactRejectedError(
+      "guard.planGoalMutuallyExclusive",
+      "Plan and Goal cannot be active at the same time.",
+    );
+  }
   // 目标写入后会立刻后台续跑；模型准入必须先于 held queue 裁决与 setTarget，避免先改目标再拒绝。
   if (!params.preflighted)
     rejectUnavailableModel(
@@ -390,18 +404,16 @@ export async function applyGoalCommand(
     params.heldQueueDisposition,
     params.expectedHeldQueueItemIds,
   );
+  assertCurrent(execution);
   const replacesExistingGoal = Boolean(await record.app.readTarget());
+  assertCurrent(execution);
   // Goal 的提交也已冻结执行状态；先关闭本次明确取消的 Plan，不能按旧 Runtime 状态拦住续跑。
   if (params.intent?.planEnabled !== undefined) {
-    if (params.intent.planEnabled)
-      throw new V4GoalCompactRejectedError(
-        "guard.planGoalMutuallyExclusive",
-        "Plan and Goal cannot be active at the same time.",
-      );
     await record.app.runtime.setExecutionState(
       { mode: params.intent.mode, planEnabled: false },
       record.traceContext,
     );
+    assertCurrent(execution);
   }
   await record.app.setTarget({
     ...(params.displayText ? { displayText: params.displayText } : {}),
@@ -409,7 +421,9 @@ export async function applyGoalCommand(
     status: "active",
     ...(params.intent ? { intent: params.intent } : {}),
   });
-  await continueGoalAfterChange(host, record, {
+  // setTarget 已提交；此后换代只禁止启动续跑，不能把已消费的队列项退回待发。
+  if (!execution.isCurrent()) return false;
+  return continueGoalAfterChange(host, record, {
     foregroundPromotionLeaseId: params.foregroundPromotionLeaseId,
     inputId: params.inputId,
     intent: params.intent,
@@ -468,8 +482,9 @@ export async function applyResumeGoal(
   host: V4CommandCoreHost,
   record: V4SessionRecordView,
   params: { inputId: string; foregroundPromotionLeaseId?: string; preflighted?: boolean },
-): Promise<void> {
-  if (record.activeAbortController) {
+): Promise<boolean> {
+  const execution = captureExecutionTarget(host, record);
+  if (hasActiveExecution(record)) {
     // 同 sendGoalCommand：resume 属旧 goalSession 的非 pause 动作，运行中拒绝。
     throw new V4GoalCompactRejectedError(
       "activeTurn",
@@ -484,20 +499,19 @@ export async function applyResumeGoal(
       "Plan and Goal cannot be active at the same time.",
     );
   }
-  // 恢复目标后会用会话常驻模型续跑；同样先于状态写入做模型准入。
+  assertCurrent(execution);
   if (!params.preflighted)
     rejectUnavailableModel(record, record.app.runtime?.getSessionModelSelection?.());
   const target = await record.app.updateTargetStatus("active");
+  if (!execution.isCurrent()) return false;
   if (!target) {
     host.logger?.info?.("v4 resumeGoal without target, noop", {
       commandId: params.inputId,
       sessionId: record.app.sessionId,
     });
-    if (params.foregroundPromotionLeaseId)
-      record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
-    return;
+    return false;
   }
-  await continueGoalAfterChange(host, record, {
+  return continueGoalAfterChange(host, record, {
     inputId: params.inputId,
     foregroundPromotionLeaseId: params.foregroundPromotionLeaseId,
     reason: "goal_resumed",
@@ -527,14 +541,10 @@ async function continueGoalAfterChange(
     intent?: SteerTurnOptions["intent"];
     reason: string;
   },
-): Promise<void> {
-  if (host.getRecord(record.app.sessionId) !== record) {
-    if (params.foregroundPromotionLeaseId) record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
-    return;
-  }
+): Promise<boolean> {
+  if (host.getRecord(record.app.sessionId) !== record) return false;
   const isPlanMode = record.app.runtime?.getPlanEnabled?.() ?? record.app.getMode?.() === "plan";
-  // continueActiveTarget 是 App 的必选能力；能否继续只取决于当前模式和是否已有活跃 turn。
-  const canContinue = !isPlanMode && !record.activeAbortController;
+  const canContinue = !isPlanMode && !hasActiveExecution(record);
   if (canContinue) {
     const abortController = new AbortController();
     record.activeAbortController = abortController;
@@ -546,12 +556,16 @@ async function continueGoalAfterChange(
         intent: params.intent,
       }),
     );
-  } else if (params.foregroundPromotionLeaseId) {
-    record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
   }
-  // 旧协议路径在续跑起跑后立即 afterStateMutation(goal_set/goal_replaced/goal_resumed)
-  // → 钩子等价替代；v4 投影经 TargetChanged 事件自然收口。
-  await host.afterLegacyStateMutation?.(record, params.reason);
+  // 目标事实已提交。投影通知失败不能使队列项重新可发，也不能让调用方重复释放后台租约。
+  try {
+    await host.afterLegacyStateMutation?.(record, params.reason);
+  } catch (error) {
+    host.logger?.warn?.("v4 goal notification failed after commit", {
+      inputId: params.inputId, error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return canContinue;
 }
 
 async function runGoalContinuationInBackground(
@@ -564,9 +578,11 @@ async function runGoalContinuationInBackground(
     intent?: SteerTurnOptions["intent"];
   },
 ): Promise<void> {
+  // 续跑结束时 record.app 可能已换绑，租约始终归还给启动本次工作的 runtime。
+  const owner = captureRecordOwner(host, record);
   let mutationReason = "goal_continuation_completed";
   try {
-    await record.app.continueActiveTarget?.({
+    await owner.app.continueActiveTarget?.({
       abortSignal: params.abortController.signal,
       inputId: params.inputId,
       intent: params.intent,
@@ -575,12 +591,12 @@ async function runGoalContinuationInBackground(
   } catch (error) {
     mutationReason = "goal_continuation_failed";
     host.logger?.warn?.("v4 goal continuation failed", {
-      sessionId: record.app.sessionId, inputId: params.inputId,
+      sessionId: owner.sessionId, inputId: params.inputId,
       error: error instanceof Error ? error.message : String(error),
     });
   } finally {
     if (params.foregroundPromotionLeaseId) {
-      record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
+      owner.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
     }
     if (record.activeAbortController === params.abortController) {
       // 续跑结束后应立刻释放活跃锁；广播只是后续动作，
@@ -588,7 +604,7 @@ async function runGoalContinuationInBackground(
       record.activeAbortController = undefined;
     }
   }
-  if (host.getRecord(record.app.sessionId) === record && !record.activeAbortController) {
+  if (owner.isCurrent() && !hasActiveExecution(record)) {
     await host.afterLegacyStateMutation?.(record, mutationReason);
   }
 }

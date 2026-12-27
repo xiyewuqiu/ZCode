@@ -32,26 +32,49 @@ export function handleSubmitAttempted(
 
   const { value, violations } = normalizeSubmit(seam.host, node.spec.schema, payload);
   if (violations.length === 0) {
-    seam.host.driver.respondToSubmit(instance, { kind: "accept" });
+    try {
+      seam.host.driver.respondToSubmit(instance, { kind: "accept" });
+    } catch (cause) {
+      // 修复原因（2026-12-27）：回执端口抛错时仍要结算节点，不能让模型回报把调度槽卡死。
+      seam.settleFailed(node, driverCallbackError("accept submit", cause));
+      return;
+    }
     seam.settleOk(node, value);
     return;
   }
   if (node.repairsRemaining > 0) {
     node.repairsRemaining--;
     const attempt = REPAIR_ATTEMPTS - node.repairsRemaining;
-    seam.host.driver.respondToSubmit(instance, { kind: "reject", violations });
-    seam.host.record({ type: "node-repairing", instance, attempt, violations });
+    try {
+      seam.host.driver.respondToSubmit(instance, { kind: "reject", violations });
+      seam.host.record({ type: "node-repairing", instance, attempt, violations });
+    } catch (cause) {
+      // 修复原因（2026-12-27）：repair 回执或观察事件抛错时也必须释放节点和并发额度。
+      seam.settleFailed(node, driverCallbackError("repair submit", cause));
+    }
     return;
   }
-  seam.host.driver.cancelAsk(instance);
-  seam.settleFailed(
-    node,
-    new WorkflowError(
-      "ValidationFailed",
-      "submit_result failed schema validation repeatedly and the repair budget is exhausted.",
-      { violations },
-    ),
-  );
+  let cancelFailure: unknown;
+  try {
+    seam.host.driver.cancelAsk(instance);
+  } catch (cause) {
+    cancelFailure = cause;
+  }
+  try {
+    seam.settleFailed(
+      node,
+      new WorkflowError(
+        "ValidationFailed",
+        "submit_result failed schema validation repeatedly and the repair budget is exhausted.",
+        { violations },
+      ),
+    );
+  } finally {
+    if (cancelFailure !== undefined) {
+      // 修复原因（2026-12-27）：cancelAsk 是外部回调，抛错不能阻止节点写失败并归还调度槽。
+      throw new WorkflowError("DriverError", `Failed to cancel ask: ${describeCause(cancelFailure)}`, { cause: cancelFailure });
+    }
+  }
 }
 
 /**
@@ -100,17 +123,44 @@ export function handleTurnEnded(seam: SubmitSeam, instance: InstanceRef, finalTe
   }
   if (node.nudgesRemaining > 0) {
     node.nudgesRemaining--;
-    seam.host.driver.respondToSubmit(instance, { kind: "nudge" });
-    seam.host.record({ type: "node-nudged", instance });
+    try {
+      seam.host.driver.respondToSubmit(instance, { kind: "nudge" });
+      seam.host.record({ type: "node-nudged", instance });
+    } catch (cause) {
+      // 修复原因（2026-12-27）：nudge 的同步回调失败不能留下等待下一轮的假 live 节点。
+      seam.settleFailed(node, driverCallbackError("nudge", cause));
+    }
     return;
   }
-  seam.host.driver.cancelAsk(instance);
-  seam.settleFailed(
-    node,
-    new WorkflowError(
-      "ResultNotSubmitted",
-      "The typed ask ended without a submit_result call, so there is no result.",
-      { finalText },
-    ),
-  );
+  let cancelFailure: unknown;
+  try {
+    seam.host.driver.cancelAsk(instance);
+  } catch (cause) {
+    cancelFailure = cause;
+  }
+  try {
+    seam.settleFailed(
+      node,
+      new WorkflowError(
+        "ResultNotSubmitted",
+        "The typed ask ended without a submit_result call, so there is no result.",
+        { finalText },
+      ),
+    );
+  } finally {
+    if (cancelFailure !== undefined) {
+      // 修复原因（2026-12-27）：结束回调的取消失败同样不能跳过失败结算或遗留并发槽。
+      throw new WorkflowError("DriverError", `Failed to cancel ask: ${describeCause(cancelFailure)}`, { cause: cancelFailure });
+    }
+  }
+}
+
+function driverCallbackError(action: string, cause: unknown): WorkflowError {
+  return new WorkflowError("DriverError", `Failed to ${action}: ${describeCause(cause)}`, { cause });
+}
+
+function describeCause(cause: unknown): string {
+  const text = cause instanceof Error ? cause.message : String(cause);
+  const trimmed = text.trim();
+  return trimmed.length === 0 ? "unknown error" : trimmed.length > 300 ? `${trimmed.slice(0, 300)}…` : trimmed;
 }

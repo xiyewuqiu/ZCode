@@ -51,9 +51,8 @@ permissionBroker.requestPermission ► 注册应答 deferred        ← 通道�
 ```
 core (permission-flow)            UI (v4 / TUI)               hook (外部应答面)
 ──────────────────────            ─────────────               ──────────────────
-emitPermissionRequested ────────► 确认窗渲染
-        │
-        ├─ 并发启动 broker 等待 ─► 应答 deferred 已注册（点击随时可达）
+        ├─ 启动 broker 等待 ─────► 同步占位，恢复完成后登记可答（registered）
+        ├─ emitPermissionRequested ► 确认窗渲染，点击随时可达
         ├─ 并发启动 hook 链 ──────────────────────────────────► 外部 UI 展示
         │
         └─ await 先到者 {hook 决定, broker 应答, broker 超时/取消}
@@ -86,8 +85,8 @@ interface PermissionResponderRaceInput {
   /** hook 链：resolve undefined 表示无决定（退赛）；抛错同样按退赛处理并回调 onHookFailure。 */
   runHooks: (signal: AbortSignal) => Promise<PermissionBrokerResult | undefined>;
   /** broker 等待：注册应答 deferred 必须在本函数调用内同步完成（既有契约）。 */
-  requestBroker: (signal: AbortSignal) => Promise<PermissionBrokerResult>;
-  signal?: AbortSignal;          // 外层 turn 取消，abort 双方
+  requestBroker: (signal: AbortSignal, claimResponse: () => boolean) => Promise<PermissionBrokerResult>;
+  signal?: AbortSignal;          // 外层 turn 取消，关闭竞速并 abort 双方
   onHookFailure?: (error: unknown) => void;   // hook 链抛错且 broker 仍在等待时回调（warn 日志）
 }
 
@@ -98,6 +97,16 @@ interface PermissionResponderRaceOutcome {
 ```
 
 语义细则：
+
+```text
+V4 / RPC → 原登记选定应答或撤销 → 同步 claimResponse → core 关闭 Hook → broker 返回结果或错误
+完全访问 → 提交前取得同一闩 → 同代失败可重试（不再抢闩）→ 原登记复核后结算
+turn 取消 → core 禁止应答与抢闩 → abort 双方 → 立即收口，不等待第三方
+```
+
+- core 持有每次 ask 的唯一竞速闩。bootstrap 不等 Promise 解包才抢闩；普通应答、RPC 失败、断线或同号替换都在原登记裁决时同步阻止迟到 Hook，不能把已失效的审批变成允许。仅原请求可复用已取得的闩；重复应答、旧 RPC 和旧代收尾不再触发抢闩。RPC 传输层只接收期限和取消信号，不持有抢闩或登记回调。
+- 已取消时不启动任一方；启动时同步取消不再启动另一方。取消后不接受已排队的成功结果；broker 响应 abort 立即拒绝时保留原错，否则用外层取消原因结束，即使双方都不响应。已结算的胜者不被败者清理改写。同步抛错与 Promise 拒绝同义，已被取消的 Hook 不记退赛告警。
+- `permission-responder-race.test.ts` 验收预取消、启动重入、双挂起、重复抢闩与同步异常；`permission-full-access-broker.test.ts` 验收终态同步占位、同号重挂、重试及旧响应隔离。
 
 - `requestBroker` 拒绝（超时、取消、无 broker fail-closed）且 hook 尚未胜出时，
   原样上抛并 abort hook 链——与旧路径的 catch → deny 错误形态一致。
@@ -158,7 +167,8 @@ disconnectClient / 更换 sink → 撤销旧信号 → 摘除旧登记、唤醒�
 
 - `V4InteractionRegistry` 持有唯一登记。恢复中的问题可撤销但不可答；同连接复用 ID 也必须立即结束旧等待，不能等旧读取完成后才判代。重报继承倒计时还须匹配工具调用；持久化记录的 session、轮次、工具调用和交互 ID 必须与本次问题一致。只有队首的有效问题能自动提交空答案，审批、计划和插件没有自动批准路径。
 - 以信号状态而非监听器调用顺序判定撤销。登记替换时先阻断旧回调重入，再开放新应答；普通应答、授权提交及其返回、RPC 回包均复核原登记。权限应答显式取消或拒绝优先于冲突的允许选项，完全访问只可提交到原会话实例。已经胜出的应答不被迟到的取消或回包改写。
-- MCP 先登记再发布；撤销或拒绝不得发布允许。插件安装只接受有 UI 能力的原归属显式 `install`，登记撤销或替换也要解除等待；旧收尾不能清掉同号新卡。所有终态解除登记监听和计时，不把 RPC 的取消反向传给工具。
+- MCP 先登记再发布；撤销或拒绝不得发布允许。插件安装只接受有 UI 能力的原归属显式 `install`，登记撤销或替换也要解除等待；旧收尾不能清掉同号新卡。发布未完成时先收到安装选择，仍须同时满足原连接有效和发布成功，断线不等待未完成的发布。所有终态解除登记监听和计时，不把 RPC 的取消反向传给工具。
+- 入站命令只保存代号，不保活登记回调。换代后即使新登记也已结束，旧命令也不能认领新回执。旧 RPC 同步中止期间，按 ID 的旧应答和撤销都不能命中新占位。模式切换命令在 handler 只转交模式，登记表仍须依据入站的 `cancel` / `decline` 阻止授权。授权只走登记时的 runtime 和投影网关；缺失提交能力不提供模式切换，在途换实例不得再投影、放行或把旧 RPC 转交新实例。
 - 回归源码：`packages/bootstrap/tests/permission-full-access-broker.test.ts`，覆盖同连接读取乱序、取消监听同步重入、旧 RPC 与新登记交错、授权实例替换、倒计时隔离及插件/MCP 收尾。
 
 ## 测试要求

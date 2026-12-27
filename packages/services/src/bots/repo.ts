@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
-import { ZodError } from "zod";
+import { z, ZodError } from "zod";
 import { atomicWritePrivateTextFile, backupCorruptFile, withFileLock } from "@zcode/shared/node";
 import type { BotStorageIssue } from "#src/bots/bots.js";
 import {
@@ -18,6 +18,22 @@ import {
   BOTS_STATE_FILE,
   createDefaultBotsConfig,
 } from "./config.js";
+
+// 旧 session/send 无可查询的准入 ACK。仅在已有 Bot 状态中保存派发事实，
+// 不把它当作 CLI 队列，也不把历史回执暴露给 RPC 或允许普通上下文写入覆盖它。
+const attachmentReceipt = z.object({ taskId: z.string().min(1), started: z.boolean() });
+const storedStateSchema = botsStateFileSchema.extend({
+  bots: z.record(
+    z.string(),
+    botsStateFileSchema.shape.bots.valueType.extend({
+      privateAttachmentReceipts: z.record(z.string(), attachmentReceipt).optional(),
+    }),
+  ),
+});
+type StoredContext = BotContextState & {
+  privateAttachmentReceipts?: Record<string, z.infer<typeof attachmentReceipt>>;
+};
+type StoredState = { version: 3; bots: Record<string, StoredContext> };
 
 const log = createServiceLogger("bots.storage");
 const storageFiles = {
@@ -38,7 +54,7 @@ function fingerprint(bytes: Buffer): string {
 function parseStorage(kind: BotStorageIssue["kind"], value: unknown) {
   return kind === "config"
     ? botsConfigFileSchema.parse(value)
-    : botsStateFileSchema.parse(value);
+    : storedStateSchema.parse(value);
 }
 
 async function readOptionalJson<T>(
@@ -106,15 +122,58 @@ export class BotsRepo {
 
   async readState(): Promise<BotsStateFile> {
     const path = join(this.configDir, BOTS_STATE_FILE);
-    return withFileLock(path, () => this.readStateUnlocked(path));
+    return withFileLock(path, async () => {
+      const state = await this.readStateUnlocked(path);
+      for (const context of Object.values(state.bots)) delete context.privateAttachmentReceipts;
+      return state;
+    });
   }
 
-  private async readStateUnlocked(path: string): Promise<BotsStateFile> {
-    const current = await readOptionalJson(path, botsStateFileSchema.parse);
+  private async readStateUnlocked(path: string): Promise<StoredState> {
+    const current = await readOptionalJson(path, storedStateSchema.parse);
     if (current !== undefined) return current;
-    const state: BotsStateFile = { version: 3, bots: {} };
+    const state: StoredState = { version: 3, bots: {} };
     await writeJson(path, state);
     return state;
+  }
+
+  async readPrivateAttachmentReceipt(botId: string, inputId: string) {
+    const path = join(this.configDir, BOTS_STATE_FILE);
+    return withFileLock(path, async () => {
+      const state = await this.readStateUnlocked(path);
+      return state.bots[botId]?.privateAttachmentReceipts?.[inputId];
+    });
+  }
+
+  async recordPrivateAttachment(
+    context: BotContextState,
+    inputId: string,
+    phase: "reserve" | "started",
+  ): Promise<boolean> {
+    const path = join(this.configDir, BOTS_STATE_FILE);
+    return withFileLock(path, async () => {
+      const state = await this.readStateUnlocked(path);
+      const current = state.bots[context.botId];
+      if (
+        !current || current.group || !context.activeTaskId ||
+        current.activeTaskId !== context.activeTaskId ||
+        current.privateBindingId !== context.privateBindingId ||
+        (current.workspaceIdentity?.trim() || current.workspacePath) !==
+          (context.workspaceIdentity?.trim() || context.workspacePath)
+      ) return false;
+      const receipts = (current.privateAttachmentReceipts ??= {});
+      const prior = receipts[inputId];
+      // 读和占位必须同锁；迟到的旧流既不能创建回执，也不能重置已观察到的执行。
+      if (phase === "reserve") {
+        if (prior) return false;
+        receipts[inputId] = { taskId: context.activeTaskId, started: false };
+      } else {
+        if (!prior || prior.started || prior.taskId !== context.activeTaskId) return false;
+        prior.started = true;
+      }
+      await writeJson(path, state);
+      return true;
+    });
   }
 
   async getStorageIssues(): Promise<BotStorageIssue[]> {
@@ -197,19 +256,33 @@ export class BotsRepo {
     const path = join(this.configDir, BOTS_STATE_FILE);
     return withFileLock(path, async () => {
       const state = await this.readStateUnlocked(path);
-      const next = update(state.bots[botId]);
-      if (next) state.bots[botId] = next;
+      const current = state.bots[botId];
+      const receipts = current?.privateAttachmentReceipts;
+      if (current) delete current.privateAttachmentReceipts;
+      const next = update(current);
+      if (next) state.bots[botId] = { ...next, privateAttachmentReceipts: receipts };
       else delete state.bots[botId];
-      const parsed = botsStateFileSchema.parse(state);
+      const parsed = storedStateSchema.parse(state);
       await writeJson(path, parsed);
-      return parsed.bots[botId];
+      const result = parsed.bots[botId];
+      if (result) delete result.privateAttachmentReceipts;
+      return result;
     });
   }
 
   async writeState(state: BotsStateFile): Promise<BotsStateFile> {
     const parsed = botsStateFileSchema.parse(state);
     const path = join(this.configDir, BOTS_STATE_FILE);
-    await withFileLock(path, () => writeJson(path, parsed));
+    await withFileLock(path, async () => {
+      // 全量快照可能早于附件派发；只保留锁内最新回执，显式删除的 Bot 不恢复。
+      const latest = await this.readStateUnlocked(path);
+      const bots: Record<string, StoredContext> = { ...parsed.bots };
+      for (const [key, context] of Object.entries(bots)) {
+        const receipts = latest.bots[key]?.privateAttachmentReceipts;
+        if (receipts && !context.group) bots[key] = { ...context, privateAttachmentReceipts: receipts };
+      }
+      await writeJson(path, { ...parsed, bots });
+    });
     return parsed;
   }
 }

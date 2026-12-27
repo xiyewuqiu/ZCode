@@ -470,6 +470,21 @@ blocked 类型、theme/locale 做笛卡尔积。SSC28/29 只验证 App 层注入
 文字参数、desktop continuous、本地 workspace 的 idle/running 两个代表状态；SSC32 由 focused
 composer/parser tests 覆盖，不与每类结构化上下文做笛卡尔积。
 
+### SSC30/31 首输入与回执时序（desktop continuous，待回放）
+
+`conversation-session-selection-side-chat.test.ts` 沿用本地 workspace 与专属 replay，按 [G51-8](../v4-refactor/04-sync-and-recovery.md#51-g51-断线只读与审批验收待运行) 区分 child 身份、首输入接纳和当前导航意图。
+
+```text
+父 pane 提交 → registry 按 workspaceKey + parentSessionId + commandId 留下原文
+            → Host/CLI 创建 child、接纳首输入 → 桌面端口暂扣真实 ACK
+              ├─ 刷新丢弃旧端口 → live 只读查原号 → 用户重提相同参数 → 只打开原 child
+              └─ 用户切换到兄弟 tab → 原样放行 ACK → 原命令结算，当前目标不变
+```
+
+- SSC30：idle 父任务提交 `/side`。扣住包含新 child、`startNow` 和同号 `inputId` 的真实回执，确认 renderer 尚未开 tab、原父命令和参数仍待确认。刷新后观察原父会话的查询与回包；后台对账不自动打开或重投。用户再次提交相同参数时，查询须证明原 child 和同号输入，才可消费原线索；只出现这一个 child、一个参数 user row 和对应回答，父时间线不含命令，首次发送至恢复结束只有一次模型请求。
+- SSC31：父任务运行期间提交 `/btw`，扣住新 child 的真实回执。切到已有兄弟 tab 并编辑草稿后放行；等原命令结算再核对 active child、tab 集合与兄弟草稿未变，父任务仍在运行且队列不变。
+- 以上扣帧只制造 **renderer 未收到确证**，不冒充 CLI 半提交。若查询只有 child 或 `inputId` 不同，原 child 可查看但不能按发送成功清掉正文和线索，也不能另建 child。现有桌面 harness 不能在 CLI 完成 fork 与首输入准入之间设闸；该分支仍待独立故障证据，不改写 ACK、不用模型报错代替。
+
 ## E2E handoff
 
 - SSC01/02/05/07/08/09/13/14/15/17/18/20/22/25/26/27/28/29/30/31 先进入 conversation-session

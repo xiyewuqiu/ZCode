@@ -25,7 +25,8 @@ object RemoteControlRecentLinksStore {
                 val item = array.optJSONObject(index) ?: continue
                 val url = item.optString("url").takeIf { it.isNotBlank() } ?: continue
                 val openedAt = item.optLong("openedAt", 0L).takeIf { it > 0L } ?: continue
-                if (RemoteControlUrlPolicy.resolve(url) != null) {
+                val resolved = RemoteControlUrlPolicy.resolve(url) ?: continue
+                if (!RemoteControlUrlPolicy.isObservation(resolved)) {
                     add(RemoteControlRecentLink(url = url, openedAt = openedAt))
                 }
             }
@@ -34,6 +35,7 @@ object RemoteControlRecentLinksStore {
 
     fun record(context: Context, url: String): List<RemoteControlRecentLink> {
         val resolvedUrl = RemoteControlUrlPolicy.resolve(url) ?: return read(context)
+        if (RemoteControlUrlPolicy.isObservation(resolvedUrl)) return read(context)
         val updated = listOf(RemoteControlRecentLink(resolvedUrl, System.currentTimeMillis()))
             .plus(read(context).filterNot { it.url == resolvedUrl })
             .take(MAX_LINKS)

@@ -1,12 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
-import { lstat, mkdir, open, opendir, realpath, rm, watch } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join, relative, resolve, sep } from "node:path";
-import { isRemoteWorkspaceIdentity } from "@zcode/shared";
-import { atomicWritePrivateTextFile, isPathWithin } from "@zcode/shared/node";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, open, opendir, rm, watch } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { atomicWritePrivateTextFile } from "@zcode/shared/node";
 import { z } from "zod";
 import type { SessionId } from "@zcode/contracts";
-import type { FileTouchMutation } from "./index.js";
+import type { FileTouchMutation, FileTouchWorkspace } from "./contract.js";
+import { exchangeRoot, missing, scopeKey } from "./workspace.js";
 
 export const FILE_TOUCH_TTL_MS = 15 * 60_000;
 const MAX_SIGNAL_BYTES = 16 * 1024;
@@ -39,115 +38,6 @@ const signalSchema = z.strictObject({
 });
 export type FileTouchSignal = z.infer<typeof signalSchema>;
 
-export interface FileTouchWorkspace {
-  workspaceDirectory: string;
-  workspaceIdentity?: string;
-  workspacePath?: string;
-  remoteSessionId?: string;
-  exchangeRoot?: string;
-}
-
-function hash(value: string): string {
-  return createHash("sha256").update(value).digest("hex");
-}
-
-function normalized(value: string): string {
-  return process.platform === "win32" ? value.toLowerCase() : value;
-}
-
-function exchangeRoot(workspace: FileTouchWorkspace): string {
-  const base = process.env.ZCODE_DATA_BASE_DIR?.trim() || process.env.HOME?.trim() || homedir();
-  return resolve(workspace.exchangeRoot ?? join(base, ".zcode", "v2", "file-touch-v1"));
-}
-
-/** 磁盘已按执行端数据根隔离；进程内复用也必须区分它，不能借用另一根的监听和目标。 */
-export function bindingKey(workspace: FileTouchWorkspace): string {
-  return JSON.stringify([normalized(exchangeRoot(workspace)), scopeKey(workspace)]);
-}
-
-function scopeKey(workspace: FileTouchWorkspace): string {
-  const root = normalized(resolve(workspace.workspaceDirectory));
-  return hash(JSON.stringify([
-    workspace.workspaceIdentity?.trim() || normalized(resolve(workspace.workspacePath || root)),
-    root,
-    workspace.remoteSessionId?.trim() || null,
-  ]));
-}
-
-export function pathKey(path: string): string {
-  return hash(normalized(path));
-}
-
-function missing(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
-}
-
-async function statIfPresent(path: string) {
-  try {
-    return await lstat(path);
-  } catch (error) {
-    if (missing(error)) return;
-    throw error;
-  }
-}
-
-// 删除后文件/父目录可能已不存在。只解析最近存在的祖先；悬空链接的 realpath 必须失败，不能当成普通缺失路径。
-async function canonicalPath(absolute: string): Promise<string> {
-  let ancestor = absolute;
-  while (!(await statIfPresent(ancestor))) {
-    const parent = dirname(ancestor);
-    if (parent === ancestor) throw new Error("File touch has no accessible ancestor");
-    ancestor = parent;
-  }
-  return resolve(await realpath(ancestor), relative(ancestor, absolute));
-}
-
-/** 只接受本机已有的候选路径。绝不把对端输入当成路径交给文件系统或权限服务。 */
-export async function authorizePath(
-  workspace: FileTouchWorkspace,
-  path: string,
-  canRead: (paths: readonly string[]) => Promise<boolean>,
-  executionRoot?: string,
-): Promise<{ path: string; key: string } | undefined> {
-  // 直接使用绑定索引时也不能拿缺失的远端身份回退到本地同名目录。
-  const identity = workspace.workspaceIdentity?.trim();
-  const connection = workspace.remoteSessionId?.trim();
-  if ((connection && !identity) || (!connection && isRemoteWorkspaceIdentity(identity ?? ""))) return;
-  const root = resolve(workspace.workspaceDirectory);
-  const execution = resolve(executionRoot ?? root);
-  const absolute = resolve(root, path);
-  if (!isPathWithin(root, absolute) || !isPathWithin(execution, absolute)) return;
-  const [actualRoot, actualExecution, actual] = await Promise.all([
-    realpath(root), realpath(execution), canonicalPath(absolute),
-  ]);
-  if (!isPathWithin(actualRoot, actual) || !isPathWithin(actualExecution, actual)) return;
-  const localPath = relative(actualRoot, actual).split(sep).join("/");
-  // 最终 realpath 和字面路径都可能在父仓，途中的目录链接却穿过了另一棵 worktree。
-  const parents = new Set<string>();
-  for (const [boundary, candidate] of [[root, absolute], [actualRoot, actual]] as const) {
-    if (normalized(relative(boundary, candidate)).split(sep).includes(".git")) return;
-    for (let parent = dirname(candidate); isPathWithin(boundary, parent); parent = dirname(parent)) {
-      parents.add(parent);
-    }
-  }
-  for (let parent = dirname(absolute); isPathWithin(root, parent); parent = dirname(parent)) {
-    if (!(await statIfPresent(parent))?.isSymbolicLink()) continue;
-    const destination = await realpath(parent);
-    if (destination !== actualRoot && !isPathWithin(actualRoot, destination)) return;
-    if (isPathWithin(execution, parent) && destination !== actualExecution && !isPathWithin(actualExecution, destination)) return;
-    if (normalized(relative(actualRoot, destination)).split(sep).includes(".git")) return;
-    for (let dir = destination; isPathWithin(actualRoot, dir); dir = dirname(dir)) parents.add(dir);
-  }
-  for (const parent of parents) if (await statIfPresent(join(parent, ".git"))) return;
-  const forms = new Set([path, absolute, actual, localPath, relative(root, absolute), relative(execution, absolute)]);
-  if (!(await canRead([...forms]))) return;
-  // 注册时不做 IO；在已授权路径上绑定物理根。普通根沿用 v1 摘要，链接改指后不能复用旧编辑代。
-  const key = normalized(root) === normalized(actualRoot)
-    ? pathKey(localPath)
-    : hash(JSON.stringify([normalized(actualRoot), normalized(localPath)]));
-  return { path: localPath, key };
-}
-
 async function privateDirectory(directory: string): Promise<void> {
   await mkdir(directory, { mode: PRIVATE_DIRECTORY, recursive: true });
   const stat = await lstat(directory);
@@ -159,6 +49,7 @@ async function privateDirectory(directory: string): Promise<void> {
 
 interface ExchangeHooks {
   now(): number;
+  admitting(): boolean;
   interested(key: string): boolean;
   receive(signal: FileTouchSignal): void;
   expire(): void;
@@ -173,6 +64,9 @@ export class FileTouchExchange {
   private readonly seen = new Map<string, number>();
   private readonly published = new Map<string, number>();
   private readonly reading = new Map<string, Promise<void>>();
+  private readonly deferred = new Set<string>();
+  private cursor?: Awaited<ReturnType<typeof opendir>>;
+  private scanning?: Promise<void>;
   private publishing = 0;
   private starting?: Promise<void>;
   private sweep?: ReturnType<typeof setInterval>;
@@ -183,12 +77,18 @@ export class FileTouchExchange {
   }
 
   /** 本地 Read 只订阅，不生成任何磁盘信号。 */
-  observe(): Promise<void> {
+  async observe(): Promise<void> {
+    if (this.closed.signal.aborted) return;
     this.starting ??= this.start().catch((error) => {
       this.starting = undefined;
       throw error;
     });
-    return this.starting;
+    await this.starting;
+    // watch 可能早于本地授权返回。此前只暂存文件名，绝不按未授权的摘要打开对端文件。
+    for (const name of [...this.deferred]) {
+      this.deferred.delete(name);
+      await this.consume(name).catch(this.hooks.failure);
+    }
   }
 
   async publish(
@@ -197,7 +97,7 @@ export class FileTouchExchange {
     at: number,
     current: () => boolean,
   ): Promise<void> {
-    await this.observe();
+    await (this.starting ?? this.observe());
     if (this.closed.signal.aborted || !current()) return;
     // 上限只管向外广播；本地仍保留完整区间，并且能监听其它进程的后续改动。
     const rangeCount = mutation.ranges.length;
@@ -208,13 +108,10 @@ export class FileTouchExchange {
         this.published.size + this.publishing + signalCount > MAX_PUBLISHED_SIGNALS) return;
     this.publishing += signalCount;
     const { key } = mutation;
-    const written: string[] = [];
+    let remaining = signalCount;
     try {
       for (let offset = 0; offset < Math.max(1, rangeCount); offset += MAX_RANGES) {
-        if (this.closed.signal.aborted || !current()) {
-          await this.removeWritten(written);
-          return;
-        }
+        if (this.closed.signal.aborted || !current()) return;
         const name = `${Math.floor(at)}-${key}-${randomUUID()}.json`;
         const signal = signalSchema.parse({
           version: 1, origin: author.origin, scope: this.scope, pathKey: key, at,
@@ -224,31 +121,26 @@ export class FileTouchExchange {
         });
         // 监听可能先于 rename 的 await 返回；提前登记，避免本机回声覆盖同进程的 intent。
         this.publishing--;
+        remaining--;
         this.published.set(name, at);
-        written.push(name);
-        // rename 是单个信号的提交点。最后一片提交后即使来源退出，也不能撤回已可见的事实。
-        await atomicWritePrivateTextFile(join(this.directory, name), JSON.stringify(signal), undefined, async () => {
-          if (this.closed.signal.aborted || !current()) throw new Error("File touch registration expired");
-        });
+        // 修复原因（2026-12-27）：每片 rename 均是独立提交，后续失败不能撤回已被其它 CLI 观察的片。
+        try {
+          await atomicWritePrivateTextFile(join(this.directory, name), JSON.stringify(signal), undefined, async () => {
+            if (this.closed.signal.aborted || !current()) throw new Error("File touch registration expired");
+          });
+        } catch (error) {
+          this.published.delete(name);
+          throw error;
+        }
       }
-    } catch (error) {
-      await this.removeWritten(written);
-      throw error;
     } finally {
-      this.publishing -= signalCount - written.length;
+      this.publishing -= remaining;
     }
   }
 
   private prunePublished(now: number): void {
     const cutoff = now - FILE_TOUCH_TTL_MS;
     for (const [name, at] of this.published) if (at <= cutoff) this.published.delete(name);
-  }
-
-  private async removeWritten(names: readonly string[]): Promise<void> {
-    await Promise.all(names.map(async (name) => {
-      this.published.delete(name);
-      await rm(join(this.directory, name), { force: true }).catch(() => undefined);
-    }));
   }
 
   async synchronize(): Promise<void> {
@@ -262,6 +154,14 @@ export class FileTouchExchange {
     if (this.sweep) clearInterval(this.sweep);
     this.seen.clear();
     this.published.clear();
+    this.deferred.clear();
+    if (!this.scanning) void this.closeCursor().catch(this.hooks.failure);
+  }
+
+  private async closeCursor(): Promise<void> {
+    const cursor = this.cursor;
+    this.cursor = undefined;
+    await cursor?.close();
   }
 
   private async start(): Promise<void> {
@@ -273,12 +173,12 @@ export class FileTouchExchange {
     void this.listen().catch((error) => {
       if (!this.closed.signal.aborted) this.hooks.failure(error);
     });
-    let scanning = false;
     this.sweep = setInterval(() => {
-      this.hooks.expire();
-      if (scanning) return;
-      scanning = true;
-      void this.scan().catch(this.hooks.failure).finally(() => { scanning = false; });
+      if (this.scanning) return;
+      // 先清到期文件再释放空闲监听，不能最后一代过期时把自己的回收任务也中断。
+      void this.scan().catch(this.hooks.failure).finally(() => {
+        if (!this.closed.signal.aborted) this.hooks.expire();
+      });
     }, SWEEP_INTERVAL_MS);
     this.sweep.unref();
     await this.scan().catch(this.hooks.failure);
@@ -293,17 +193,32 @@ export class FileTouchExchange {
     }
   }
 
-  private async scan(): Promise<void> {
+  private scan(): Promise<void> {
+    // 同一目录只允许一个续读者，满页后保留位置；下次不能永远从同一批活跃文件开始。
+    this.scanning ??= this.scanPage().finally(async () => {
+      this.scanning = undefined;
+      if (this.closed.signal.aborted) await this.closeCursor();
+    });
+    return this.scanning;
+  }
+
+  private async scanPage(): Promise<void> {
     if (this.closed.signal.aborted) return;
     const now = this.hooks.now();
     const cutoff = now - FILE_TOUCH_TTL_MS;
     this.prunePublished(now);
     for (const [name, at] of this.seen) if (at <= cutoff) this.seen.delete(name);
-    const directory = await opendir(this.directory);
-    let scanned = 0;
+    for (const name of this.deferred) {
+      if (!this.hooks.admitting() || Number(SIGNAL_NAME.exec(name)?.[1]) <= cutoff) this.deferred.delete(name);
+    }
+    const directory = this.cursor ??= await opendir(this.directory);
     try {
-      for await (const entry of directory) {
-        if (this.closed.signal.aborted || scanned++ >= MAX_SCAN_ENTRIES) return;
+      for (let scanned = 0; scanned < MAX_SCAN_ENTRIES && !this.closed.signal.aborted; scanned++) {
+        const entry = await directory.read();
+        if (!entry) {
+          await this.closeCursor();
+          return;
+        }
         const name = entry.name;
         const temp = ABANDONED_TEMP.exec(name);
         if (temp && Number(temp[1]) <= cutoff) {
@@ -312,8 +227,9 @@ export class FileTouchExchange {
           await this.consume(name).catch(this.hooks.failure);
         }
       }
-    } finally {
-      await directory.close().catch(() => undefined);
+    } catch (error) {
+      await this.closeCursor();
+      throw error;
     }
   }
 
@@ -326,7 +242,12 @@ export class FileTouchExchange {
       await rm(join(this.directory, name), { force: true });
       return;
     }
-    if (at > this.hooks.now() + MAX_CLOCK_SKEW_MS || !this.hooks.interested(key)) return;
+    if (at > this.hooks.now() + MAX_CLOCK_SKEW_MS) return;
+    if (!this.hooks.interested(key)) {
+      if (this.hooks.admitting() && this.deferred.size < MAX_SEEN_SIGNALS) this.deferred.add(name);
+      return;
+    }
+    this.deferred.delete(name);
     const pending = this.reading.get(name);
     if (pending) return pending;
     // watch 与多个补扫可能并行；在途读取也占名额，但同名调用必须等同一份结果。
@@ -359,7 +280,10 @@ export class FileTouchExchange {
         // 文件名不可复用，读到完整字节后先记账；损坏记录也不能在每次补扫中重复占 CPU。
         this.seen.set(name, at);
         const signal = signalSchema.parse(JSON.parse(buffer.toString("utf8", 0, bytesRead)));
-        if (signal.scope !== this.scope || signal.pathKey !== key || Math.floor(signal.at) !== at) return;
+        // 修复原因（2026-12-27）：文件名只含整毫秒，读取期间还可能到期或失去本地兴趣，交接前复核原值。
+        const now = this.hooks.now();
+        if (signal.scope !== this.scope || signal.pathKey !== key || Math.floor(signal.at) !== at ||
+            signal.at <= now - FILE_TOUCH_TTL_MS || signal.at > now + MAX_CLOCK_SKEW_MS || !this.hooks.interested(key)) return;
         this.hooks.receive(signal);
       } finally {
         await file.close();

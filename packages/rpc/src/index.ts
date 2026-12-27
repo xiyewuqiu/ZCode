@@ -43,6 +43,26 @@ export {
 
 export { VSBuffer } from "./buffer.js";
 
+// 统一错误与日志出口
+export {
+  // 修复原因（2026-12-27）：错误码的值和同名类型由同一导出提供，不能重复转出。
+  RPCErrorCode,
+  RPCErrorMessage,
+  RPCError,
+  type RPCErrorData,
+  createRPCError,
+  restoreRPCError,
+  asRPCError,
+} from "./errors.js";
+export {
+  type RPCLogLevel,
+  type RPCLogger,
+  type RPCLoggerSink,
+  type RPCLoggerTarget,
+  setRPCLogger,
+  emitRPCLog,
+} from "./logger.js";
+
 // Layer 1: 序列化
 export {
   type IReader,
@@ -102,7 +122,6 @@ export {
 
 // 日志中间件 —— 装饰 ChannelServer/ChannelClient，统一记录 RPC 调用
 export {
-  type RPCLogger,
   LoggingChannelServer,
   LoggingChannelClient,
 } from "./logging-middleware.js";

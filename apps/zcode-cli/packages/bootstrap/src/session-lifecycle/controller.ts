@@ -8,9 +8,8 @@ import {
   type SessionLifecycleState,
 } from "./contract.js";
 
-interface Flight {
+interface Flight extends PromiseWithResolvers<void> {
   operation: SessionLifecycleOperation;
-  promise: Promise<void>;
   workspace?: ZCodeWorkspaceRef;
   mode?: "create" | "idleRestart";
   /** starting 通知和发布前复核不拥有物化权。 */
@@ -31,6 +30,8 @@ interface Entry {
   probed: boolean;
   /** 本代原 registry 引用，仅用于比较；true 表示旧宿主只能提供存在性。 */
   runtimeToken?: object | true;
+  /** 只判定同一对象是否已清理，不保活旧 record，不参与在册查询。 */
+  retired?: WeakSet<object>;
   flight?: Flight;
   /** 启动后重启、停止后显式恢复：两次操作之间也有 owner。 */
   queued?: Flight;
@@ -162,7 +163,8 @@ export class SessionLifecycleController implements SessionLifecycle {
       throw new SessionLifecycleError("conflict", "Session runtime has no active reservation");
     }
     // registry 探测可能同步绑定了另一对象。必须先读宿主，再与本代已经认领的引用比较。
-    if (this.registered(sessionId) !== record || (entry.runtimeToken && entry.runtimeToken !== record)) {
+    if (this.registered(sessionId) !== record || entry.retired?.has(record) ||
+      (entry.runtimeToken && entry.runtimeToken !== record)) {
       throw new SessionLifecycleError("resourceReleaseFailed", "Session runtime reservation changed");
     }
     entry.runtimeToken = record;
@@ -224,22 +226,6 @@ export class SessionLifecycleController implements SessionLifecycle {
     if (conflict) return Promise.reject(conflict);
     if (entry.queued)
       return this.join(sessionId, entry.queued.promise, entry.queued.workspace, workspace);
-    if (entry.flight?.operation === "stop") {
-      // 先占住下一次恢复。stop 的旧观察者可能先运行，不能在这个窗口报告空闲或再抢一次 stop。
-      const promise = entry.flight.promise.then(
-        () => {
-          entry.queued = undefined;
-          return this.ensureReady(sessionId, workspace);
-        },
-        (error: unknown) => {
-          entry.queued = undefined;
-          this.notifySettled(entry);
-          throw error;
-        },
-      );
-      entry.queued = { operation: "ensureReady", promise, workspace };
-      return promise;
-    }
     return this.run(
       sessionId,
       "ensureReady",
@@ -303,23 +289,6 @@ export class SessionLifecycleController implements SessionLifecycle {
     if (conflict) return Promise.reject(conflict);
     if (entry.queued?.operation === "restart")
       return this.join(sessionId, entry.queued.promise, entry.queued.workspace, workspace);
-    if (entry.flight?.operation === "ensureReady") {
-      // 初始化尚未支持硬取消时等待其安全收口；同时关闭 ready 准入，不能并行创建实例。
-      const promise = entry.flight.promise.then(
-        () => {
-          entry.queued = undefined;
-          return this.restart(sessionId, workspace);
-        },
-        (error: unknown) => {
-          // 预留失败或已删除都不是再次物化的授权，排队重启与挂接者共同观察本次失败。
-          entry.queued = undefined;
-          this.notifySettled(entry);
-          throw error;
-        },
-      );
-      entry.queued = { operation: "restart", promise, workspace };
-      return promise;
-    }
     return this.startRestart(sessionId, workspace, false);
   }
 
@@ -387,18 +356,18 @@ export class SessionLifecycleController implements SessionLifecycle {
         new SessionLifecycleError("conflict", `Session lifecycle ${entry.queued.operation} is pending`),
       );
     }
-    if (entry.flight) {
+    const previous = entry.flight;
+    const queueAfter = (operation === "ensureReady" && previous?.operation === "stop") ||
+      (operation === "restart" && previous?.operation === "ensureReady");
+    if (previous && !queueAfter) {
       if (
-        entry.flight.operation === operation ||
-        (operation === "ensureReady" && entry.flight.operation === "restart")
+        previous.operation === operation ||
+        (operation === "ensureReady" && previous.operation === "restart")
       ) {
-        return this.join(sessionId, entry.flight.promise, entry.flight.workspace, workspace);
+        return this.join(sessionId, previous.promise, previous.workspace, workspace);
       }
       return Promise.reject(
-        new SessionLifecycleError(
-          "conflict",
-          `Session lifecycle ${entry.flight.operation} is in progress`,
-        ),
+        new SessionLifecycleError("conflict", `Session lifecycle ${previous.operation} is in progress`),
       );
     }
     if (entry.snapshot.state === "faulted") {
@@ -410,22 +379,41 @@ export class SessionLifecycleController implements SessionLifecycle {
       );
     }
     // 无上下文启动已经完成，但该连接的归属校验还在途；校验本身重入也只能拿到同一个结果。
-    if (operation === "ensureReady" && workspace && entry.snapshot.state === "ready") {
+    if (!previous && operation === "ensureReady" && workspace && entry.snapshot.state === "ready") {
       for (const join of entry.validatingJoins) {
         if (join.generation === entry.snapshot.generation && sameWorkspace(join.workspace, workspace)) {
           return join.promise;
         }
       }
     }
-    const deferred = Promise.withResolvers<void>();
-    // 先登记，再调用宿主：同步重入和 restart 的 unloaded 间隙不能抢占此操作。
-    entry.flight = {
-      operation,
-      promise: deferred.promise,
-      workspace,
-      mode,
-      retiringGeneration: operation === "restart" ? entry.snapshot.generation : undefined,
-    };
+    const flight: Flight = { ...Promise.withResolvers<void>(), operation, workspace, mode };
+    if (previous) {
+      // 排队和物化必须持有同一个 Promise。递归发起新请求会让切换前后的同源挂接各自校验一次。
+      entry.queued = flight;
+      void previous.promise.then(
+        () => {
+          entry.queued = undefined;
+          if (this.shutdownPromise) flight.reject(shutdownError());
+          else this.startFlight(entry, flight, work);
+        },
+        (error: unknown) => {
+          // 预留失败或已删除都不是再次物化的授权，排队请求与挂接者共同观察本次失败。
+          entry.queued = undefined;
+          flight.reject(error);
+          this.notifySettled(entry);
+        },
+      );
+    } else {
+      this.startFlight(entry, flight, work);
+    }
+    return flight.promise;
+  }
+
+  private startFlight(entry: Entry, flight: Flight, work: () => Promise<void>): void {
+    const { operation, mode } = flight;
+    // 排队重启的前置启动会进位，必须在接管时才固定要退休的代号。
+    if (operation === "restart") flight.retiringGeneration = entry.snapshot.generation;
+    entry.flight = flight;
     entry.snapshot.lastError = null;
     let result: Promise<void>;
     try {
@@ -434,9 +422,9 @@ export class SessionLifecycleController implements SessionLifecycle {
       if (mode === "create" && entry.snapshot.state === "ready") {
         // 首次探测发现存量实例，创建者和重入的等待者都不能借用它的成功结果。
         entry.flight = undefined;
-        deferred.reject(new SessionLifecycleError("conflict", "Session runtime already claimed"));
+        flight.reject(new SessionLifecycleError("conflict", "Session runtime already claimed"));
         this.notifySettled(entry);
-        return deferred.promise;
+        return;
       }
       result = work();
     } catch (error) {
@@ -458,7 +446,8 @@ export class SessionLifecycleController implements SessionLifecycle {
       };
       entry.flight = undefined;
       this.publish(entry);
-      deferred.reject(error);
+      // 修复原因（2026-12-27）：排队与直接启动都已预先签发 flight，失败也必须结算原 Promise。
+      flight.reject(error);
       this.notifySettled(entry);
     };
     void result.then(() => {
@@ -471,11 +460,17 @@ export class SessionLifecycleController implements SessionLifecycle {
       }
       entry.flight = undefined;
       // ready 通知与 Promise 结算之间也可能收到退出；资源由 shutdown 接手，不再签发成功回执。
-      if (this.shutdownPromise && operation !== "stop") deferred.reject(shutdownError());
-      else deferred.resolve();
+      if (this.shutdownPromise && operation !== "stop") {
+        flight.reject(shutdownError());
+      } else {
+        // 修复原因（2026-12-27）：更早注册的成功观察者能在 join.then 前重入，须在发布前固定原代。
+        for (const join of entry.validatingJoins) {
+          if (join.owner === flight.promise) join.generation = entry.snapshot.generation;
+        }
+        flight.resolve();
+      }
       this.notifySettled(entry);
     }, fail);
-    return deferred.promise;
   }
 
   private join(
@@ -496,10 +491,10 @@ export class SessionLifecycleController implements SessionLifecycle {
       workspace,
       promise: promise.then(async () => {
         this.assertServing();
-        join.generation = entry.snapshot.generation;
+        const generation = join.generation;
         // 更早登记的观察者可能已发起退休；此时再读归属会让旧 opening 与释放相互等待。
         const assertCurrent = () => {
-          if (!this.isReady(sessionId, join.generation)) {
+          if (generation === undefined || !this.isReady(sessionId, generation)) {
             throw new SessionLifecycleError("conflict", "Session changed during activation validation");
           }
         };
@@ -522,9 +517,9 @@ export class SessionLifecycleController implements SessionLifecycle {
 
   private notifySettled(entry: Entry): void {
     if (!this.host.onOperationSettled || this.shutdownPromise || hasReservation(entry)) return;
-    const { sessionId } = entry.snapshot;
-    // 宿主探测可重入，确认没有下一次操作占位之后再通知原实例。
-    if (this.registered(sessionId) === entry.runtimeToken && !this.shutdownPromise && !hasReservation(entry)) {
+    const { sessionId, generation } = entry.snapshot;
+    // 修复原因（2026-12-27）：摘除后两侧均为空不算身份匹配；宿主探测重入也不能切换通知对象。
+    if (entry.runtimeToken && this.isReady(sessionId, generation) && !hasReservation(entry)) {
       this.host.onOperationSettled(sessionId);
     }
   }
@@ -636,6 +631,10 @@ export class SessionLifecycleController implements SessionLifecycle {
       // 摘除不等于已排空；若宿主过早返回，迟到的旧收尾不能为替代实例腾出准入。
       if (hasFinalizationRefs(entry.runtimeToken)) {
         throw new SessionLifecycleError("resourceReleaseFailed", "Session execution references remain after release");
+      }
+      // 修复原因（2026-12-27）：正常释放和半启动清理都消费了原句柄；仅记弱身份，防止旧对象重新入册。
+      if (entry.runtimeToken && entry.runtimeToken !== true) {
+        (entry.retired ??= new WeakSet<object>()).add(entry.runtimeToken);
       }
       entry.runtimeToken = undefined;
       // generation 0 是初始探测，不是本 owner 发布；启动失败的 discard 也不是成功卸载。

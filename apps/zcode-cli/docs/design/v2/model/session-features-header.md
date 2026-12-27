@@ -232,7 +232,7 @@ entry 的读写都是 best-effort，标签只用于统计，不能改变主流�
 | adapters    | `adapters/src/model/runner-attribution.ts`、`runner-options.ts`                                                                       | 校验并写出 header，剔除静态同名 header                                         |
 | bootstrap   | `bootstrap/src/app/create-app.ts`                                                                                                     | `/workflow` 展开时打 `workflow_cmd`；端点回调创建部署时打 `site_deploy`        |
 | bootstrap   | `bootstrap/src/official-command-endpoint/endpoint.ts`                                                                                 | 收到创建部署的请求时回调该 session 的 observer                                 |
-| app（core） | `core/src/runtime/methods/turn-loop.ts`                                                                                               | 主循环请求准备之后按生效模式打 ToolSearch 模式标签                             |
+| app（core） | `core/src/runtime/methods/turn/loop.ts`                                                                                               | 主循环请求准备之后按生效模式打 ToolSearch 模式标签                             |
 | node_repl   | `node-repl-host/src/call-ledger/`（managed 模块 `node-repl-call-ledger`，含浏览器代理 broker）、`cua-broker.ts`、`result.ts`          | broker 收到请求时记账；结果组装时删除伪造的同名 key，只按账本 facts 写可信 key |
 
 ## 验证

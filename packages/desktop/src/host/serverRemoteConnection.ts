@@ -198,7 +198,11 @@ function createNodeWebSocketServiceConnection(
     : undefined;
   if (reverseServer && topicResourceChannel)
     reverseServer.registerChannel(TOPIC_RESOURCE_RELAY_CHANNEL, topicResourceChannel);
+  let disposed = false;
   const dispose = () => {
+    // 同一错误可同时触发 WS error、close 和 Manager 回收，协议及反向通道只能释放一次。
+    if (disposed) return;
+    disposed = true;
     // Bug 根因：仅关闭 socket 会让未完成的 RPC 永久 pending，旧 Provisioning 请求
     // 因而占住 Environment lane，新连接始终无法发布 attachment。由物理连接统一
     // 释放客户端与协议，让旧请求拒绝并沿现有同步失败路径收口；重复释放保持幂等。
@@ -430,6 +434,7 @@ export async function connectServerRemoteOverDuplex(
       },
     });
     if (!rpc) throw new Error("Source Server RPC protocol was not initialized");
+    if (socket.readyState !== WebSocket.OPEN) throw new Error("Source Server closed during handshake");
     return {
       serverInfo: serverInfo.data,
       services: rpc.services,

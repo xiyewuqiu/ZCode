@@ -1,149 +1,17 @@
-import { SessionEventType } from "@zcode/contracts";
 import type {
-  SessionExecutionIdentity,
   SessionExecutionOwner,
-  SessionExecutionTarget,
   SessionPromptAttribution,
   SessionPromptScope,
   SessionTurnOutcome,
-  SessionTurnStartEvent,
 } from "./contract.js";
+import {
+  currentExecutionState,
+  ensureExecutionState,
+  isRegisteredInstance,
+  type PromptTurn,
+} from "./execution-state.js";
 
-// 不按 sessionId 缓存：同名冷恢复、甚至同一 record 换绑的 runtime 都是独立的取消域。
-const execution = Symbol("sessionExecution");
-interface PromptTurn {
-  scope: number;
-  // 准备顺序不等于执行顺序；Core 确认逆序启动后，仍要拦住中间迟到的旧回执。
-  preparedThrough: number;
-  identity: SessionExecutionIdentity;
-  phase: "running" | "draining" | "settled";
-}
-
-interface ExecutionState {
-  app: SessionExecutionOwner["app"];
-  runtime: SessionExecutionOwner["app"]["runtime"];
-  nextScope: number;
-  // 仅在 started 的同步调用栈内存在，借用原 scope 序号，不另设轮次或准入锁。
-  binding?: number;
-  // 只保留一个有写权的当前轮。收尾完保留水位，不再持有其 controller 或 completion。
-  latest?: PromptTurn;
-  observedTarget?: { controller?: AbortController; foregroundExecutionId?: string; turnId?: string };
-  controllerOwner?: { scope: number; controller: AbortController };
-  liveStartSequence?: number;
-  detached?: boolean;
-  restore?: () => void;
-}
-type Owner = SessionExecutionOwner & { [execution]?: ExecutionState };
-
-function currentState(owner: Owner): ExecutionState | undefined {
-  const state = owner[execution];
-  if (!state || state.detached) return;
-  if (state.app === owner.app && state.runtime === owner.app.runtime) return state;
-  // 任一观察者发现换绑后旧代整体作废，不要求每个延迟 Stop 都亲历换绑窗口。
-  state.detached = true;
-  return;
-}
-
-function executionState(owner: Owner): ExecutionState {
-  const state = currentState(owner);
-  if (state) return state;
-  // 换绑后旧 scope 已无写权；新实例借用字段前要先移除旧临时值，不能把它们保存成新基线。
-  owner[execution]?.restore?.();
-  const next = { app: owner.app, runtime: owner.app.runtime, nextScope: 0 };
-  // 不可枚举，避免 fork / 对象展开把旧实例的水位和清理句柄带走。
-  Object.defineProperty(owner, execution, { value: next, configurable: true });
-  return next;
-}
-
-function isRegisteredInstance(owner: Owner, state: ExecutionState, isRegistered: () => boolean): boolean {
-  if (currentState(owner) !== state) return false;
-  // 注册表查询也能同步重入。任何一次观察到旧 record 被替换，都要封闭同代的其他旧句柄。
-  if (!isRegistered()) state.detached = true;
-  return currentState(owner) === state;
-}
-
-export function observeSessionTurnStart(
-  owner: Owner,
-  source: SessionExecutionOwner["app"]["runtime"],
-  event: SessionTurnStartEvent,
-): void {
-  if (
-    source !== owner.app.runtime ||
-    event.sessionId !== owner.app.sessionId ||
-    event.type !== SessionEventType.TurnStarted
-  ) return;
-  const state = executionState(owner);
-  // 同一 goal 的两次 turn 之间 activeTurn 都可能为空；仅比较瞬时 ID 会让旧 Stop 重新命中。
-  if (state.liveStartSequence === undefined || event.sequenceNumber > state.liveStartSequence) {
-    state.liveStartSequence = event.sequenceNumber;
-  }
-}
-export function readSessionExecution(owner: Owner): SessionExecutionIdentity | undefined {
-  return currentState(owner)?.latest?.identity;
-}
-
-export function captureSessionExecutionTarget(
-  owner: Owner,
-  isRegistered: () => boolean,
-): SessionExecutionTarget {
-  const state = executionState(owner);
-  const { runtime, latest, liveStartSequence, restore, controllerOwner } = state;
-  const phase = latest?.phase;
-  const { activeAbortController: controller } = owner;
-  let observed = state.observedTarget;
-  const foregroundExecutionId = runtime?.getActiveForegroundExecutionId?.();
-  const turnId = runtime?.getActiveTurnInfo?.()?.turnId;
-  // legacy 等 completion 后才调用 finalize；这段窗口里旧 controller 仍可见，但已无取消权。
-  const promptController = controller && controllerOwner?.controller === controller &&
-    controllerOwner.scope === latest?.scope;
-  // 旧发布尚未排空时，compact / goal 可能已有独立的取消域，不能让旧 finally 作废新目标。
-  const independent = phase === "draining" && (controller ? !promptController :
-    (foregroundExecutionId !== undefined && foregroundExecutionId !== latest?.identity.foregroundExecutionId) ||
-    (turnId !== undefined && turnId !== latest?.identity.turnId));
-  const sameGeneration = () =>
-    currentState(owner) === state &&
-    state.binding === undefined &&
-    state.latest === latest &&
-    (independent || latest?.phase === phase) &&
-    state.liveStartSequence === liveStartSequence &&
-    state.restore === restore &&
-    state.observedTarget === observed;
-  let valid = !(promptController && phase === "draining") && isRegisteredInstance(owner, state, isRegistered) &&
-    sameGeneration() && owner.activeAbortController === controller;
-  if (valid && (!observed || observed.controller !== controller ||
-    observed.foregroundExecutionId !== foregroundExecutionId || observed.turnId !== turnId)) {
-    observed = state.observedTarget = { controller, foregroundExecutionId, turnId };
-  }
-  const isCurrent = () => {
-    if (!valid) return false;
-    // 身份查询可同步触发 TurnStarted、换绑甚至再次 Stop。先封闭递归调用，最后只读本地代际。
-    valid = false;
-    if (!sameGeneration()) return false;
-    valid =
-      owner.activeAbortController === controller &&
-      runtime?.getActiveForegroundExecutionId?.() === foregroundExecutionId &&
-      runtime?.getActiveTurnInfo?.()?.turnId === turnId &&
-      isRegisteredInstance(owner, state, isRegistered) &&
-      sameGeneration() && owner.activeAbortController === controller;
-    // 同代多个 Stop 会分别跨 await；一个已看到切换，其他旧目标不能因标识复用而复活。
-    if (!valid && sameGeneration()) state.observedTarget = undefined;
-    return valid;
-  };
-  return {
-    foregroundExecutionId,
-    controller,
-    isCurrent,
-    abort(reason) {
-      if (!controller || controller.signal.aborted) return false;
-      // 复核内部也可能有另一个取消先完成，不能把重复 abort 当作本次成功。
-      if (!isCurrent() || controller.signal.aborted) return false;
-      controller.abort(reason);
-      return true;
-    },
-  };
-}
-
-function applyAttribution(owner: Owner, attribution: SessionPromptAttribution): () => void {
+function applyAttribution(owner: SessionExecutionOwner, attribution: SessionPromptAttribution): () => void {
   const { activeAutomationId, activeOffPeakTaskId, activeBotDeliveryTarget } = owner;
   owner.activeAutomationId = attribution.automationId;
   owner.activeOffPeakTaskId = attribution.offPeakTaskId;
@@ -164,17 +32,17 @@ function applyAttribution(owner: Owner, attribution: SessionPromptAttribution): 
 
 /** Core 决定 start/queue；这里只限定一次 sendInput 对原 record 的归因写权。 */
 export function prepareSessionPrompt(
-  owner: Owner,
+  owner: SessionExecutionOwner,
   isRegistered: () => boolean,
   attribution: SessionPromptAttribution,
 ): SessionPromptScope {
-  const state = executionState(owner);
+  const state = ensureExecutionState(owner);
   const { runtime } = state;
   const { controller } = attribution;
-  const sameInstance = () => currentState(owner) === state;
+  const sameInstance = () => currentExecutionState(owner) === state;
   const isResident = () => isRegisteredInstance(owner, state, isRegistered);
   const ownsController = () => owner.activeAbortController === controller;
-  // 两入口的 sendInput 可重叠。只按准备顺序识别迟到回执，执行轮号仍只在 started_turn 进位。
+  // 两入口的 sendInput 可重叠。准备序号只作迟到回执的防线，执行轮号仍只在 started_turn 进位。
   const scope = ++state.nextScope;
   let turn: PromptTurn | undefined;
   const beginDrain = () => {

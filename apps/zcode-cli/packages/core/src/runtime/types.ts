@@ -152,7 +152,7 @@ export interface AgentRuntimeConfig {
   /**
    * ⚠️ 目前**未生效**（2026-12-20 核实）。
    *
-   * 该字段一路传到子代理启动参数，但 `runRegularTurnLoop`（turn-loop.ts:72 的
+   * 该字段一路传到子代理启动参数，但 `runRegularTurnLoop`（methods/turn/loop.ts 的
    * `while (true)`）与 turn-model-step / turn-stop 全文没有任何读取点，也没有
    * `maxSteps` / `stepLimit` 之类的替代执行点。写 4 与写 Infinity 等价，
    * e2e 的 `MAX_TURNS = 8` 也不约束任何东西。

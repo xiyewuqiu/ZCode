@@ -1121,6 +1121,85 @@ describe("帧区间记账与替换语义", () => {
 });
 
 describe("subscriber 有界缓冲与自动 resync", () => {
+  it("多观察者只共享同编码后继；手机越窗只留快照意图，桌面直出不受重放窗限制", () => {
+    class ObservedPublisher extends ConversationTopicPublisher {
+      pendingBuffers() {
+        return new Set([...this.subscriptions.values()].map((sub) => sub.buffer).filter((buffer) => buffer.length));
+      }
+      observe(id: string) {
+        return this.subscriptions.get(id)!;
+      }
+    }
+    const publisher = new ObservedPublisher("session-1", "epoch-1", { retention: 2 });
+    const log = new EventLog();
+    const publish = (title: string) => publisher.ingest(
+      log.push(SessionEventType.SessionTitleUpdated, { title, source: "custom" }),
+    );
+    publish("base");
+    const desktop = publisher.subscribe({ connectionId: "desktop", deliveryProfile: "continuous" });
+    const phones = Array.from({ length: 128 }, (_, index) => publisher.subscribeReserved({
+      connectionId: `phone-${index}`, deliveryProfile: "replayable",
+    }));
+    publish("second");
+    publish("third");
+    // 两种编码各一份，不按手机数复制。初始帧还未 commit，后继按 W=1 而非 sentSeq=0 计。
+    expect(publisher.pendingBuffers().size).toBe(2);
+    const fast = phones[0]!;
+    expect(fast.reservation!.commit()).toBe(true);
+    const fastFrame = publisher.reserveFlush(fast.ack.subscriptionId)!;
+    expect(fastFrame.frame).toMatchObject({ fromSeq: 1, toSeq: 3, payload: { kind: "deltas" } });
+    const removed = phones[1]!;
+    const detached = publisher.observe(removed.ack.subscriptionId);
+    publisher.unsubscribeConnection("phone-1");
+    expect(detached.buffer).toHaveLength(0);
+    expect(detached.inFlight).toBeNull();
+    expect(removed.reservation!.commit()).toBe(false);
+    publish("third"); // 同标题无增量，仍推进权威水位，慢手机此时越窗。
+    expect(publisher.pendingBuffers().size).toBe(1);
+    expect(publisher.flush(desktop.ack.subscriptionId)).toMatchObject({
+      fromSeq: 1, toSeq: 4, payload: { kind: "deltas", deltas: [{ op: "state.updated" }] },
+    });
+    expect(fastFrame.commit()).toBe(true);
+    expect(publisher.flush(fast.ack.subscriptionId)).toMatchObject({
+      fromSeq: 3, toSeq: 4, payload: { kind: "deltas", deltas: [] },
+    });
+    for (const phone of phones.slice(2)) {
+      expect(publisher.reserveFlush(phone.ack.subscriptionId)).toBe(phone.reservation);
+      expect(phone.reservation!.commit()).toBe(true);
+    }
+    expect(publisher.hasPendingAdmission()).toBe(false);
+    expect(publisher.hasPendingDelivery()).toBe(true);
+    const survivor = phones[2]!.ack.subscriptionId;
+    for (const phone of phones.slice(3)) publisher.unsubscribe(phone.ack.subscriptionId);
+    const last = publisher.reserveFlush(survivor)!;
+    expect(last.frame.payload).toEqual({ kind: "snapshot", snapshot: publisher.getSnapshot() });
+    expect(last.commit()).toBe(true);
+    expect(publisher.hasPendingAdmission()).toBe(false);
+    expect(publisher.hasPendingDelivery()).toBe(false);
+    expect(publisher.pendingBuffers().size).toBe(0);
+  });
+
+  it("手机 repair 期间越窗后回滚，保留原在途批次但不能拼出已淘汰区间", () => {
+    const publisher = new ConversationTopicPublisher("session-1", "epoch-1", { retention: 1 });
+    const log = new EventLog();
+    const publish = (title: string) => publisher.ingest(
+      log.push(SessionEventType.SessionTitleUpdated, { title, source: "custom" }),
+    );
+    const first = publisher.subscribeReserved({ connectionId: "phone" });
+    const id = first.ack.subscriptionId;
+    publish("one");
+    const recovery = publisher.resyncReserved(id, { base: null })!;
+    publish("two");
+    expect(recovery.rollback()).toBe(true);
+    expect(publisher.reserveFlush(id)).toBe(first.reservation);
+    expect(first.reservation!.commit()).toBe(true);
+    expect(publisher.flush(id)).toMatchObject({ toSeq: 2, payload: { kind: "snapshot" } });
+    const repair = publisher.resyncReserved(id, { base: { logEpoch: "epoch-1", seq: 1 } })!;
+    expect(repair.frame).toMatchObject({ fromSeq: 1, toSeq: 2, payload: { kind: "deltas" } });
+    expect(repair.reservation!.commit()).toBe(true);
+    expect(publisher.hasPendingDelivery()).toBe(false);
+  });
+
   it("手机初帧阻塞跨终态时只补一次最新快照，桌面连续交付，排空不等待客户端确认", () => {
     const publisher = new ConversationTopicPublisher("session-1", "epoch-1", { subscriberBufferMaxOps: 12 });
     const log = makeLog(6);

@@ -94,11 +94,13 @@ export async function recallPreviousInputHistory(
   },
 ): Promise<InputHistoryEntry | null> {
   const skipCount = input.skip ?? 0;
+  // 准入后原行尚未清理，必须先排除墓碑再分页和去重；未绑定会话的输入仍可见。
   const row = db
     .prepare(
       `
       select * from input_history
       where project_id = ?
+        and not exists(select 1 from session_purge p where p.session_id = input_history.session_id)
       order by time_created desc, id desc
       limit 1 offset ?
       `,

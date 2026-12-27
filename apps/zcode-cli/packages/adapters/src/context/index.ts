@@ -2,7 +2,7 @@
 // Node Context Source Adapter
 // ============================================================
 
-import { readFile, stat } from "node:fs/promises";
+import { open, readFile, stat } from "node:fs/promises";
 import { arch, homedir, release } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { CONTEXT_SOURCE_INSTRUCTIONS_READ_FAILED, formatLocalIsoDate } from "@zcode/contracts";
@@ -157,9 +157,39 @@ async function resolveUserInstructions(
   return mergeInstructionSources(sources);
 }
 
-async function readFirstTextBytes(path: string, maxBytes: number): Promise<string> {
-  const content = await readFile(path);
-  return content.subarray(0, maxBytes).toString("utf8");
+/**
+ * 只读取有界前缀，并在同一打开句柄上复核尺寸。
+ * 修复原因（2026-12-27）：先 stat 再 readFile 会让文件竞态把 sizeBytes 与 truncated 变成两套事实，
+ * 甚至把增长后的指令正文宣告成完整；读取上限外再取一个探测字节，结合句柄复核尺寸，保守保留截断事实。
+ */
+async function readFirstTextBytes(
+  path: string,
+  maxBytes: number,
+): Promise<{ content: string; bytesRead: number; sizeBytes: number; truncated: boolean }> {
+  const byteLimit = Math.max(0, Math.floor(maxBytes));
+  const handle = await open(path, "r");
+  try {
+    const buffer = Buffer.alloc(byteLimit + 1);
+    let bytesRead = 0;
+    let position = 0;
+    while (bytesRead < buffer.length) {
+      const chunk = await handle.read(buffer, bytesRead, buffer.length - bytesRead, position);
+      if (chunk.bytesRead === 0) break;
+      bytesRead += chunk.bytesRead;
+      position += chunk.bytesRead;
+    }
+    const observed = await handle.stat();
+    const contentBytes = buffer.subarray(0, Math.min(bytesRead, byteLimit));
+    const truncated = bytesRead > byteLimit || observed.size > bytesRead;
+    return {
+      content: contentBytes.toString("utf8"),
+      bytesRead: contentBytes.byteLength,
+      sizeBytes: observed.size,
+      truncated,
+    };
+  } finally {
+    await handle.close();
+  }
 }
 
 type InstructionFileCandidate = {
@@ -191,17 +221,15 @@ async function readInstructionSource(
   diagnostics: ContextSourceDiagnostic[],
 ): Promise<ResolvedUserInstructionSource | undefined> {
   try {
-    const info = await stat(candidate.filePath);
-    const bytesToRead = Math.min(info.size, maxBytes);
-    const content = await readFirstTextBytes(candidate.filePath, bytesToRead);
+    const read = await readFirstTextBytes(candidate.filePath, maxBytes);
     return {
       scope: candidate.scope,
       filePath: candidate.filePath,
       fileName: candidate.fileName,
-      content,
-      bytesRead: Buffer.byteLength(content),
-      sizeBytes: info.size,
-      truncated: info.size > maxBytes,
+      content: read.content,
+      bytesRead: read.bytesRead,
+      sizeBytes: read.sizeBytes,
+      truncated: read.truncated,
     };
   } catch (error) {
     // 修复原因：读取出错原来一律当成文件不存在，调用方把权限、占用等错误宣告成文件已删除。

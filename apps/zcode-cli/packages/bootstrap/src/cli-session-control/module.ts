@@ -95,6 +95,7 @@ function page<T>(
   };
 }
 
+/** 为当前进程创建根会话 owner；调用方登记主根，并在释放共享依赖前等待 close。 */
 export function createCliSessionControlRuntime(
   options: CliSessionControlRuntimeOptions,
 ): CliSessionControlRuntime {
@@ -281,7 +282,7 @@ export function createCliSessionControlRuntime(
     const stored = await options.sessionStore.getSession(sessionId as SessionId);
     return stored && !stored.time.deleted ? stored : undefined;
   }
-  // 只返回 active 分支，并按产品界面同一判据去掉隐藏提醒，读取方看到的就是用户在界面里看到的对话。
+  // 先投影 active 分支并去掉隐藏提醒，再分页提取文本；未加载的会话没有内存 rewind 事件。
   async function readVisibleMessages(stored: SessionInfo): Promise<MessageWithParts[]> {
     const messages = await options.sessionStore.messages({ sessionID: stored.id });
     const live = roots.get(stored.id);
@@ -354,7 +355,7 @@ export function createCliSessionControlRuntime(
       validate(ctx, grant);
       if (root.failure) throw new SessionControlError("unavailable", root.failure);
       if (root.prepared) {
-        // 根因：sendInput(queueDelivery=queue) 只建 V4 deferred 项，独立 CLI 没有 V4 消费者。
+        // 修复原因：sendInput(queueDelivery=queue) 只建 V4 deferred 项，独立 CLI 没有对应消费者。
         // 已初始化的独立根直接进入 Core 原有 command FIFO；同步调用之间无 await，无第二队列。
         const queued = root.app.runtime.hasActiveOrQueuedTurnWork();
         const completion = root.app.runtime.executeTurn(prompt, undefined, executionOptions);
@@ -397,11 +398,8 @@ export function createCliSessionControlRuntime(
       }
       return { requestId, session, operation, admission: "accepted", delivery: "start_now" };
     } catch (error) {
-      // Bug 根因：这里原先把任意 admission 异常写进 root.failure，而 writable() 把该字段当成
-      // 永久不可写。于是 provider 抖动、网络错误等可恢复失败会让刚建好的会话再也发不出消息。
-      // admission 的不确定属于**这一个请求**：只把该 operation 记为 unknown 并保留原回执，
-      // root 的可写性仍由关闭、runtime 损坏与 owner 代际失效决定（见 createSession / fork 的
-      // catch 与 close 路径）。调用方换新 requestId 即可重试。
+      // 修复原因：把单次准入异常写入 root.failure 会使 writable 永久拒绝后续输入。
+      // 只将本次操作记为 unknown，保留原 requestId 对账；换号会被当成新输入。
       observations.update(observed, "unknown", {
         reason: error instanceof Error ? error.message : String(error),
       });
@@ -455,7 +453,7 @@ export function createCliSessionControlRuntime(
       },
       async listSessions(ctx, input, grant) {
         validateRead(ctx, grant);
-        // 规格 0.14：workspace 过滤器已从工具面删除；只读全库授权在场时读整个本机会话库。
+        // 获得本机库读取权限时查询有界的持久根列表；否则只列本 manager 已验证的根。
         const items = ctx.readAnyLocalSession
           ? await listStored(undefined)
           : await Promise.all([...roots.values()].filter((root) => root.verified).map(summary));
@@ -531,9 +529,8 @@ export function createCliSessionControlRuntime(
               }
               const root = attach(app, true);
               assertOpen();
-              // 恢复原因（2026-12-22）：e38b89c4 改成 "yolo"，CONTRACT.md:21 一字未改——「新根及
-              // fork 的权限模式显式 build，不继承 actor yolo」。后果：后台根对 Write/Bash 免确认，
-              // standalone-tui-approval.e2e 报「allow finished before the user answered」。
+              // 修复原因（2026-12-22）：后台根使用 yolo 会让 Write/Bash 在用户回答前执行。
+              // 首发前显式设为 build，审批通道可以共用，批准结果不能继承。
               await app.setMode("build");
               await app.runtime.ensureSessionPersistedForExternalActivity(input.prompt, {
                 traceContext: trace(ctx, sessionId),
@@ -605,7 +602,6 @@ export function createCliSessionControlRuntime(
       },
       async forkSession(ctx, input, grant) {
         validate(ctx, grant);
-        // 规格 0.14：每个回执都要带请求身份，收成一个构造器，避免逐处重复三行。
         const rejected = (reason: string) =>
           ({ requestId: input.requestId, status: "rejected", reason }) as const;
         return remember(ctx, "forkSession", input, async () => {
@@ -704,7 +700,7 @@ export function createCliSessionControlRuntime(
               const root = attach(app, true);
               assertOpen();
               await app.resume({ traceContext: trace(ctx, childId) });
-              // 历史模型属于 fork 点；权限模式按 CONTRACT.md:21 显式 build，不继承 actor yolo。
+              // 分叉保留历史模型，但恢复后必须切回 build，不能把来源的 yolo 带入新根。
               await app.setMode("build");
               root.prepared = true;
               return {
@@ -776,7 +772,7 @@ export function createCliSessionControlRuntime(
     close() {
       if (closePromise) return closePromise;
       closing = true;
-      // 先同步中断，避免等待在途 admission 时错过退出；晚到新 app 由创建路径立即关闭。
+      // 先同步中断已有自有根；等在途写操作结束后再遍历 roots，才能一并关闭迟到的 App。
       for (const root of roots.values())
         if (root.owned) {
           root.app.runtime.beginShutdown();

@@ -4,7 +4,7 @@ const GATEWAY_DISPOSED_FAULT = "fault.gateway.disposed";
 
 interface IndexOpening {
   operation: () => Promise<SessionsIndexPublisher>;
-  result: ReturnType<typeof Promise.withResolvers<SessionsIndexPublisher>>;
+  result: PromiseWithResolvers<SessionsIndexPublisher>;
 }
 
 /**
@@ -41,7 +41,7 @@ export class SessionsIndexPublisherRegistry {
 
   async runExclusive(
     workspaceId: string,
-    operation: () => Promise<SessionsIndexPublisher>,
+    operation: IndexOpening["operation"],
   ): Promise<SessionsIndexPublisher> {
     this.ensureActive();
     // operation 在首次 await 之前就能同步回入。先占队首，避免两个冷读同时成为 owner。

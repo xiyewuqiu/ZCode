@@ -113,7 +113,7 @@ If this plan is relevant to the current work and not already complete, continue 
 精简提醒不含五阶段流程，也不要求以 `AskUserQuestion` 或 `ExitPlanMode` 结束本轮（子会话没有
 `ExitPlanMode`，也不能再派生子 agent）。提醒间隔、持久化与恢复规则与主会话相同，不区分完整与简短；compact 后重发提醒时
 同样按会话类型选择正文，子会话重发的仍是精简提醒。
-修复原因：继承父会话 Plan 的子会话曾收到主会话的完整五阶段提醒，被要求再派生 Explore、只能以
+修复原因（2026-12-27）：继承父会话 Plan 的子会话曾收到主会话的完整五阶段提醒，被要求再派生 Explore、只能以
 `AskUserQuestion` 或 `ExitPlanMode` 收尾，而这些工具子会话都没有。
 
 ## Runtime 和事件

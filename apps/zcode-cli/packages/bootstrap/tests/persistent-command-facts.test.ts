@@ -253,6 +253,33 @@ describe("persistent command facts", () => {
       await expect(loadPersistentCommandFacts(store, sessionId)).rejects.toThrow("fault.command.queryUnavailable");
     }
   });
+  it("同号矛盾账本或单路读错均拒绝准入；修复后重查不残留半份结果", async () => {
+    const { store, input, key } = inputFixture();
+    const inbox = restart(store);
+    const command = { ...key, type: "sendText", clientId: "client", issuedAt: 1, payload: { text: "original" } };
+    vi.mocked(store.listSessionInputs!).mockRejectedValueOnce(new Error("interrupted"))
+      .mockResolvedValueOnce([input, { ...input, status: "promoted" }]);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(inbox.handle(command)).resolves.toMatchObject({
+        kind: "ack", ack: { status: "failed", reasonCode: "fault.command.queryUnavailable" },
+      });
+    }
+    expect((await inbox.query([key]))[0]?.result).toMatchObject({ reasonCode: "fault.command.outcomeUnknown" });
+    expect(store.settleSessionInput).not.toHaveBeenCalled();
+  });
+
+  it("只剩进行中的 compact 分片不能当作执行成功或未发生", async () => {
+    const { store } = storeFixture();
+    const [, marker] = await store.messages({ sessionID: sessionId });
+    vi.mocked(store.messages).mockResolvedValue([{
+      ...marker!, parts: [{ ...marker!.parts[0]!, status: "retrying" }],
+    }] as MessageWithParts[]);
+    const key = { sessionId, commandId: "command-timeline-part" };
+    expect((await restart(store).query([key]))[0]?.result).toEqual({
+      commandId: key.commandId, status: "failed", reasonCode: "fault.command.outcomeUnknown", revisionAtDecision: 0,
+    });
+  });
+
   it("loads transcript/timeline/child/discarded by exact sourceCommandId", async () => {
     const { store } = storeFixture();
     const facts = await loadPersistentCommandFacts(store, sessionId);
@@ -494,6 +521,32 @@ describe("persistent command facts", () => {
       } as never),
     ).rejects.toThrow("fault.command.queryUnavailable");
     expect(store.saveSessionEntry).not.toHaveBeenCalled();
+  });
+
+  it("写已提交但回执丢失：同号补交不覆写原 child，异意图与不同目标分别拒绝", async () => {
+    const { store, savedEntries } = storeFixture();
+    const ack = {
+      commandId: "fork-original", status: "accepted" as const, revisionAtDecision: 9, requestIdentity: "original",
+      result: { type: "forkAssistant" as const, sessionId: "child-original" },
+    };
+    vi.mocked(store.sessionEntries!).mockResolvedValue(savedEntries);
+    vi.mocked(store.saveSessionEntry!).mockImplementationOnce(async (entry) => {
+      savedEntries.push(entry);
+      throw new Error("receipt lost");
+    });
+    await expect(savePersistentCommandFact(store, sessionId, "child", ack)).rejects.toThrow("receipt lost");
+    await savePersistentCommandFact(store, sessionId, "child", ack);
+    await savePersistentCommandFact(store, sessionId, "child", {
+      commandId: ack.commandId, status: "accepted", revisionAtDecision: 0,
+    });
+    await expect(savePersistentCommandFact(store, sessionId, "child", {
+      ...ack, requestIdentity: "other",
+    })).rejects.toThrow("proto.commandConflict");
+    await expect(savePersistentCommandFact(store, sessionId, "child", {
+      ...ack, result: { ...ack.result, sessionId: "child-other" },
+    })).rejects.toThrow("fault.command.queryUnavailable");
+    expect(store.saveSessionEntry).toHaveBeenCalledTimes(1);
+    expect((await loadPersistentCommandFacts(store, sessionId)).child).toEqual([ack]);
   });
 
   it("同一 commandId 的独立会话不会互相覆盖，摘要不混入 wire ACK", async () => {

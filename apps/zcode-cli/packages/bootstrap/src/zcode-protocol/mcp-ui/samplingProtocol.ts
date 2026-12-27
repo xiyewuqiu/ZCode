@@ -12,6 +12,7 @@ import { mcpUiInstances } from "./instances.js";
 import { McpUiSamplingCalls } from "./samplingCalls.js";
 
 const calls = new McpUiSamplingCalls();
+/** 按实例和 operationId 接纳采样，执行期间占用实例；返回前复核连接和凭证。 */
 export async function sampleMcpUi(context: ZCodeProtocolAgentServerContext, raw: unknown) {
   const params = parseParams(zcodeMcpUiSamplingParamsSchema, raw);
   const record = requireSession(context, params.sessionId, { operation: "mcp/uiSampling" });
@@ -53,6 +54,7 @@ export async function sampleMcpUi(context: ZCodeProtocolAgentServerContext, raw:
     },
   );
 }
+/** 先校验当前实例，再登记取消；即使采样尚未抵达，同号请求也不能重放。 */
 export function cancelMcpUiSampling(context: ZCodeProtocolAgentServerContext, raw: unknown) {
   const params = parseParams(zcodeMcpUiCancelSamplingParamsSchema, raw);
   const record = requireSession(context, params.sessionId, { operation: "mcp/uiCancelSampling" });

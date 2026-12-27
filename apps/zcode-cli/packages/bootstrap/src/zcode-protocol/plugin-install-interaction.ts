@@ -22,7 +22,7 @@ export async function confirmPluginInstall(
 ): Promise<boolean> {
   // 安装确认没有反向 RPC，单清理 pendingClientRequests 不会唤醒它。登记和等待
   // 必须绑定同一工具及连接代，不能让新 sink 回答旧卡片。
-  const signal = server.v4Interactions.bindOwnerSignal(context.signal) ?? context.signal;
+  const signal = server.v4Interactions.bindOwnerSignal(context.signal);
   signal.throwIfAborted();
   if (!context.emitEvent) throw new Error("plugin_install_interaction_unavailable");
   const interactionId = `plugin-install:${context.sessionId}:${context.toolCallId}`;
@@ -40,26 +40,19 @@ export async function confirmPluginInstall(
     scope: plugin.scope,
     toolCallId: context.toolCallId,
   });
-  let answer!: (accepted: boolean) => void;
-  let rejectAnswer!: (error: unknown) => void;
-  const response = new Promise<boolean>((resolve, reject) => {
-    answer = resolve;
-    rejectAnswer = reject;
-  });
-  // 发布失败/取消可能先于 await response；提前挂拒绝处理，避免未处理 Promise rejection。
-  void response.catch(() => undefined);
+  const response = Promise.withResolvers<boolean>();
+  // 登记被替换或显式撤销时工具信号不一定取消；由原登记直接唤醒，不能只监听工具。
+  const cancel = () => response.reject(signal.reason ?? new Error("Plugin installation cancelled"));
   const unregister = server.v4Interactions.register(
     interactionId,
-    (value) =>
-      answer(
-        value.optionId === "install" && value.action !== "decline" && value.action !== "cancel",
-      ),
+    (value) => response.resolve(
+      value.optionId === "install" && value.action !== "decline" && value.action !== "cancel",
+    ),
     { sessionId: context.sessionId, kind: "pluginInstall", turnId: context.turnId, signal },
+    cancel,
   );
-  const abort = () => rejectAnswer(signal.reason ?? new Error("Plugin installation cancelled"));
-  signal.addEventListener("abort", abort, { once: true });
   let decision: "install" | "skip" | "cancel" = "cancel";
-  const emit = (
+  const emit = async (
     type:
       | typeof SessionEventType.PluginInstallRequested
       | typeof SessionEventType.PluginInstallResolved,
@@ -71,22 +64,35 @@ export async function confirmPluginInstall(
         traceId: context.traceId as TraceId,
       }),
     );
+  // 应答会立即摘掉登记监听，但此时发布可能仍未完成。等待发布期间单独观察原连接。
+  const published = Promise.withResolvers<void>();
+  const abortPublish = () => published.reject(signal.reason);
+  signal.addEventListener("abort", abortPublish, { once: true });
   try {
-    await emit(SessionEventType.PluginInstallRequested, { interactionId, request });
+    if (signal.aborted) abortPublish();
+    else if (unregister.isLatest()) {
+      void emit(SessionEventType.PluginInstallRequested, { interactionId, request })
+        .then(published.resolve, published.reject);
+    }
+    const [accepted] = await Promise.all([response.promise, published.promise]);
     signal.throwIfAborted();
-    const accepted = await response;
-    signal.throwIfAborted();
+    if (!unregister.isLatest()) throw new Error("Plugin installation superseded");
     decision = accepted ? "install" : "skip";
-    return accepted;
   } finally {
+    signal.removeEventListener("abort", abortPublish);
     unregister();
-    signal.removeEventListener("abort", abort);
-    await emit(SessionEventType.PluginInstallResolved, {
-      interactionId,
-      pluginId: plugin.pluginId,
-      toolCallId: context.toolCallId,
-      decision,
-      turnId: context.turnId,
-    });
+    // 旧投影按 toolCallId 清卡，不识别登记代。旧 finally 不能删掉新卡。
+    if (unregister.isLatest()) {
+      await emit(SessionEventType.PluginInstallResolved, {
+        interactionId,
+        pluginId: plugin.pluginId,
+        toolCallId: context.toolCallId,
+        decision,
+        turnId: context.turnId,
+      });
+    }
   }
+  signal.throwIfAborted();
+  if (!unregister.isLatest()) throw new Error("Plugin installation superseded");
+  return decision === "install";
 }

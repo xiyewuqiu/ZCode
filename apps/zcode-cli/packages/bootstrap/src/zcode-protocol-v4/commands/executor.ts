@@ -2,7 +2,7 @@
 //
 // 所有外部命令都由同一个 Inbox 准入；唯一内部提升由该 Inbox 的 promoteQueuedInput 持有原 gate。
 import type { CommandEnvelope, CommandResult } from "@zcode/shared/zcode-protocol-v4";
-import { isCommandTargetCurrent } from "../command-inbox.js";
+import { isCommandTargetCurrent } from "./inbox.js";
 import { V4CommandNoopError } from "../v4-gateway.js";
 import { NATIVE_HANDLERS } from "./handlers/index.js";
 import type { V4CommandCoreHost } from "./types.js";

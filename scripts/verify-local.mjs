@@ -3,8 +3,8 @@
 //
 // 职责边界（详见 docs/ci/verify-gate.md）：
 // - 本地只做「不需要 node_modules、不构建、不装依赖」的静态一致性检查。
-// - 类型检查、Lint、格式、knip、schema、架构检查、工程测试、CLI 测试与工作区构建
-//   全部由 GitHub Actions 的 Verify 工作流承担（pnpm verify:ci 可复现同一套命令）。
+// - 类型检查、Lint、knip、schema、架构检查、工程测试、CLI 测试与工作区构建
+//   由 GitHub Actions 的 Verify 工作流承担；格式检查尚未接入。
 //
 // 为什么不在本地跑重活：
 // 1) tsc / oxlint / vitest / knip 都依赖 node_modules；本地跑就等于强制安装依赖，
@@ -19,7 +19,7 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
-/** 本地守卫清单：顺序固定，前一项失败即停止。 */
+/** 本地守卫清单：顺序固定，执行完所有项后统一报告失败。 */
 export const LOCAL_CHECKS = [
   {
     name: "推送工作区",
@@ -88,8 +88,9 @@ export function runLocalChecks({
 
   if (failures.length === 0) {
     out(`[verify-local] 本地 ${checks.length} 项零依赖检查通过。`);
+    // 修复原因（2026-12-27）：Verify 尚未接入格式检查，不能把未执行的检查列作 CI 任务。
     out(
-      "[verify-local] 类型检查 / Lint / 格式 / knip / schema / 架构 / 工程测试 / CLI 测试 / 构建由 GitHub Actions Verify 执行。",
+      "[verify-local] 类型检查 / Lint / knip / schema / 架构 / 工程测试 / CLI 测试 / 构建由 GitHub Actions Verify 执行。",
     );
     out("[verify-local] 查看结果：gh run list --workflow verify.yml --limit 5");
     return { ok: true, failures };

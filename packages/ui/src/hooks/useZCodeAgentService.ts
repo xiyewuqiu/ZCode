@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { IZCodeAgentService } from "@zcode/services";
 import { isRemoteWorkspaceIdentity } from "@zcode/shared";
+import { SESSION_RESIDENT_ERROR_CODES } from "@zcode/shared/session-resident";
 import { logger } from "@/logger.js";
 import type { ConversationStoreState } from "@/v4/conversationProjectionStore.js";
 import type { SessionLease } from "@/v4/sessionDataLayer.js";
@@ -12,10 +13,10 @@ export function useZCodeAgentService(
   preferredRemoteSessionId?: string | null,
   workspaceIdentity?: string | null,
 ): IZCodeAgentService {
-  const services = workspacePath
-    ? useWorkspaceServices(workspacePath, preferredRemoteSessionId, workspaceIdentity)
-    : useServices();
-  return services.zcodeAgentService;
+  // 有无工作区可随路由变化，不能条件调用不同的 Hook。
+  const context = useServices();
+  const scoped = useWorkspaceServices(workspacePath, preferredRemoteSessionId, workspaceIdentity);
+  return (workspacePath ? scoped : context).zcodeAgentService;
 }
 
 export type SessionAccessNoticeState =
@@ -32,6 +33,7 @@ type SessionAccessState = "owner" | SessionAccessNoticeState;
 interface AccessView {
   binding: object;
   state: SessionAccessState;
+  ownerBusy: boolean;
   canWrite: () => boolean;
   refresh: () => Promise<void>;
   takeover?: () => Promise<void>;
@@ -50,7 +52,9 @@ export function useDesktopSessionAccess({
   focused,
   lease,
   projection,
+  isConnectionCurrent,
 }: {
+  isConnectionCurrent?: () => boolean;
   isDesktop: boolean;
   workspacePath: string;
   workspaceIdentity?: string;
@@ -72,6 +76,7 @@ export function useDesktopSessionAccess({
     projection.snapshot?.sessionId === sessionId
       ? projection.subscriptionId
       : null;
+  const generation = store?.subscriptionGeneration;
   const logEpoch = sessionId ? projection.snapshot?.logEpoch : undefined;
   const binding = useMemo(() => {
     if (!sessionId || !store || !subscriptionId) return null;
@@ -80,6 +85,8 @@ export function useDesktopSessionAccess({
     const sameSubscription = () => {
       const live = store.getState();
       return (
+        isConnectionCurrent?.() !== false &&
+        store.subscriptionGeneration === generation &&
         live.status === "live" &&
         live.projectionReady === true &&
         live.subscriptionId === subscriptionId &&
@@ -93,7 +100,7 @@ export function useDesktopSessionAccess({
       service, store, sameSubscription,
       target: { workspacePath, ...(identity ? { workspaceIdentity: identity } : {}), sessionId },
     };
-  }, [identity, logEpoch, service, sessionId, store, subscriptionId, workspacePath]);
+  }, [generation, identity, isConnectionCurrent, logEpoch, service, sessionId, store, subscriptionId, workspacePath]);
   const [view, setView] = useState<AccessView | null>(null);
 
   useLayoutEffect(() => {
@@ -107,19 +114,21 @@ export function useDesktopSessionAccess({
     let state: SessionAccessState = "checking";
     const current = () => active && sameSubscription();
     const canWrite = () => state === "owner" && current();
-    const publish = (next: SessionAccessState) => {
+    const publish = (next: SessionAccessState, ownerBusy = false) => {
       if (state === next) return;
       state = next;
       setView({
         binding,
         state,
+        ownerBusy,
         canWrite,
         refresh,
         takeover: service.takeoverSessionOwnership ? takeover : undefined,
       });
     };
     const refresh = async () => {
-      if (!current() || state === "taking-over" || state === "reconnecting") return;
+      if (!current() || state === "taking-over" || state === "reconnecting" ||
+          state === "unavailable" || state === "disconnected") return;
       const id = ++request;
       try {
         const role = await service.getSessionAccess?.(target);
@@ -145,17 +154,31 @@ export function useDesktopSessionAccess({
       publish("taking-over");
       try {
         await service.takeoverSessionOwnership(target);
-      } catch {
+      } catch (error) {
         if (!current()) return;
-        logger.warn("[session-access] 接管未成功，保留只读订阅");
-        publish("failed");
+        // 修复原因（2026-12-27）：只有明确拒绝才可沿用原只读订阅。回执丢失时，
+        // 归属可能已经变更；不重发接管，交给用户重连后按新订阅确认权限。
+        const code = error !== null && typeof error === "object" && "code" in error ? error.code : undefined;
+        const ownerBusy = code === SESSION_RESIDENT_ERROR_CODES.ownerBusy;
+        const refused = ownerBusy || code === SESSION_RESIDENT_ERROR_CODES.takeoverRejected;
+        logger.warn("[session-access] 接管未成功", { refused, ownerBusy });
+        publish(refused ? "failed" : "unavailable", ownerBusy);
+        // 活窗拒绝和旧端口已无只读授权可能使用同一拒绝码，复核原连接，不据此升权。
+        if (refused) void refresh();
         return;
       }
       // 只读订阅不能原地升权。即使发起 pane 已切走，共享或 keep-warm 的原 store 仍会
       // 被复用；只重绑原来的那一代，绝不向新 pane 发布旧回执，也不重连已换代的订阅。
       if (!sameSubscription()) return;
       if (active) publish("reconnecting");
-      await store.connect({ forceSnapshot: true, resetLifecycle: true });
+      // retry() 会附带旧初始化请求。接管只取新首帧，正常订阅错误由 store.status 驱动重连入口。
+      try {
+        await store.connect({ forceSnapshot: true, resetLifecycle: true });
+      } catch (error) {
+        // 仅原代尚未撤销时收口；新代的状态由新的 binding 管理。
+        if (current()) publish("disconnected");
+        logger.warn("[session-access] 接管后重新挂接失败", error);
+      }
     };
     void refresh();
     return () => { active = false; };
@@ -183,6 +206,7 @@ export function useDesktopSessionAccess({
   const requiresNotice = enabled || (retained && !binding);
   return {
     notice: requiresNotice && state !== "owner" ? state : null,
+    ownerBusy: currentView?.ownerBusy ?? false,
     canWrite: enabled
       ? currentView?.canWrite ?? blockWrite
       : sessionId === null ? allowWrite : binding?.sameSubscription ?? blockWrite,

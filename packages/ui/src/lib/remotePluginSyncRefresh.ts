@@ -1,16 +1,13 @@
 import type { ICommandsService, ISkillsService, IZCodeAgentService } from "@zcode/services";
-import { logger } from "@/logger.js";
-import { invalidateDeferredDraftSessionForSkillChange } from "@/lib/zcodeDraftSkillInvalidation.js";
+import { getRawErrorMessage } from "@/lib/errorMessage.js";
 import { refreshSharedSkillStoreForWorkspace } from "@/lib/skillStoreRefresh.js";
+import { invalidateDeferredDraftSessionForSkillChange } from "@/lib/zcodeDraftSkillInvalidation.js";
+import { logger } from "@/logger.js";
 import { mergeSlashCommandsAfterCommandRefresh } from "@/settings/pluginSlashCommandRefresh.js";
 import { useCommandsStore } from "@/store/commandsStore.js";
 import { useMcpStore } from "@/store/mcpStore.js";
 import { notifyPluginManagementChange } from "@/store/pluginManagementStoreLoading.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
-
-function toMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
 
 /** 重新拉取远端 workspace 的命令并写回 commandsStore 与输入框 `/` 面板（插件、命令推送后共用）。 */
 export async function refreshSlashCommandsAfterRemoteSync(params: {
@@ -62,6 +59,7 @@ export async function refreshSlashCommandsAfterRemoteSync(params: {
       workspaceIdentityParam,
     );
   } catch (error) {
+    const message = getRawErrorMessage(error);
     const commandsStore = useCommandsStore.getState();
     if (
       commandsStore.workspacePath === workspacePath &&
@@ -70,14 +68,12 @@ export async function refreshSlashCommandsAfterRemoteSync(params: {
     ) {
       useCommandsStore.setState({
         loading: false,
-        error: toMessage(error),
+        error: message,
       });
     }
     logger.warn("[plugins] refresh slash commands after remote plugin sync failed", {
       reason,
-      workspaceIdentity,
-      workspacePath,
-      error: toMessage(error),
+      error: message,
     });
   }
 }

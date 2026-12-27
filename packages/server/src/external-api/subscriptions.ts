@@ -3,13 +3,14 @@ import { z } from "zod";
 import type { IZCodeAgentService } from "@zcode/services";
 import {
   PROTOCOL_V4_LIMITS, TopicWireFrameAssembler, conversationSnapshotSchema, conversationTopic,
-  conversationTopicWireCandidateSchema, createTopicFrameSchema, v4ConversationSubscribeResultSchema,
+  conversationTopicWireCandidateSchema, createTopicFrameSchema, opaqueProtocolIdSchema, v4ConversationSubscribeResultSchema,
   type ConversationTopicWireCandidate,
 } from "@zcode/shared/zcode-protocol-v4";
 import {
   externalApiEventSchema,
   externalApiEventsSubscribeResultSchema,
   externalApiEventNotificationMessageSchema,
+  zcodeModelStreamingKindSchema,
   type ZCodeSessionStateSnapshot,
   type ExternalApiWorkspaceTarget,
   EXTERNAL_API_EVENTS_SUBSCRIBE_DEFAULT_MAX_DURATION_MS,
@@ -26,10 +27,74 @@ import { assertSessionTarget, openExternalApiScope, waitForExternalResult, type 
 import type { ExternalApiConnection, ExternalApiEventSink } from "./types.js";
 
 type SessionTarget = ExternalApiWorkspaceTarget & { sessionId: string };
+type RuntimeIdentity = Awaited<ReturnType<IZCodeAgentService["getWorkspaceRuntimeIdentity"]>>;
 const MAX_RECOVERY_WINDOW = 4096;
 
 function eventGap(afterSeq: number): ExternalApiRequestError {
   return new ExternalApiRequestError("event_gap", "Event cursor cannot be repaired; resume the session", { afterSeq });
+}
+
+// 修复原因（2026-12-27）：AskUserQuestion 的问题还会进入 scheduled.input 和模型工具分片，
+// 回答会进入 result.content。结果与分片常无工具名，续读也可能从中途开始，必须逐帧白名单投影。
+const ref = z.string().optional();
+const interactionRefs = z.object({ requestId: ref, toolCallId: ref });
+const toolRefs = { toolCallId: ref, toolName: ref, assistantMessageId: ref };
+const toolUpdate = z.object({
+  ...toolRefs, parentToolCallId: ref, childToolCallId: ref,
+  kind: z.enum(["scheduled", "started", "progress", "result", "error", "raw"]).optional().catch(undefined),
+});
+const toolBatch = z.object({
+  kind: z.literal("batch"), toolCallIds: z.array(z.string()).optional(),
+  successCount: z.number().int().nonnegative().optional(), errorCount: z.number().int().nonnegative().optional(),
+});
+const modelStream = z.object({
+  ...toolRefs, kind: zcodeModelStreamingKindSchema.optional().catch(undefined), partId: ref,
+  done: z.boolean().optional(), providerExecuted: z.boolean().optional(),
+});
+const toolMessage = z.object({
+  content: z.string().optional(), type: ref, toolCalls: z.array(z.object({ id: ref, name: ref })),
+});
+const toolPart = z.object({
+  type: z.literal("tool"), sessionId: ref, messageId: ref, partId: ref, callId: ref, tool: ref,
+});
+const toolPartDelta = z.object({ messageId: ref, partId: ref, field: z.enum(["input", "output"]) });
+
+function eventFields(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function publicEventPayload(type: string, payload: unknown): unknown {
+  const fields = eventFields(payload);
+  switch (type) {
+    case "permission.requested":
+    case "permission.resolved":
+    case "userInput.requested":
+    case "userInput.resolved":
+      return interactionRefs.safeParse(fields).data ?? {};
+    case "tool.updated":
+      return (fields.kind === "batch" ? toolBatch : toolUpdate).safeParse(fields).data ?? {};
+    case "model.streaming": {
+      const stream = modelStream.safeParse(fields).data;
+      if (!stream) return {};
+      const text = stream.kind === "text_delta" || stream.kind === "reasoning_delta";
+      return text && typeof fields.delta === "string" ? { ...stream, delta: fields.delta } : stream;
+    }
+    // 修复原因（2026-12-27）：旧协议还允许在消息和工具分片中携带同一调用的 input/output 副本。
+    case "message.upserted":
+      if (fields.toolCalls !== undefined) return toolMessage.safeParse(fields).data ?? {};
+      break;
+    case "part.started":
+    case "part.upserted": {
+      const part = eventFields(fields.part);
+      if (part.type === "tool") return { part: toolPart.safeParse(part).data ?? {} };
+      break;
+    }
+    case "part.delta":
+      if (fields.field === "input" || fields.field === "output") return toolPartDelta.safeParse(fields).data ?? {};
+      break;
+  }
+  // 修复原因（2026-12-27）：外部事件类型允许向前兼容新增值，未知类型的原始 payload 可能含内部凭据、路径或运行时对象；白名单未命中时必须 fail-closed。
+  return {};
 }
 
 /**
@@ -44,8 +109,8 @@ export async function readExternalApiEventPage(
     observer: ExternalApiObservation;
     eventSeq: number;
     deliveryKind?: string;
-    identity: Awaited<ReturnType<IZCodeAgentService["getWorkspaceRuntimeIdentity"]>>;
   },
+  signal?: AbortSignal,
 ): Promise<ExternalApiEvent[]> {
   let window = limit;
   for (;;) {
@@ -53,20 +118,14 @@ export async function readExternalApiEventPage(
     const request = service.readSessionEvents({
       ...target, runtimePolicy: "existing-only", afterSeq, limit: window,
     });
-    const batch = boundary ? await boundary.observer.wait(request) : await request;
-    if (boundary) {
-      // 观察通知可能晚于 RPC 返回。丢失退出通知或同路径 Worker 被换代时，
-      // 旧游标不能直接消费新实例恰好连续的序号。这里只核对身份，不重读或迁移订阅。
-      const { observer, identity } = boundary;
-      observer.assertCurrent();
-      const current = await observer.wait(observer.service.getWorkspaceRuntimeIdentity(target));
-      observer.assertCurrent();
-      if (current.workspaceKey !== identity.workspaceKey || current.identity !== identity.identity ||
-          current.generation !== identity.generation) throw eventGap(afterSeq);
-    }
+    const batch = boundary
+      ? await boundary.observer.wait(request)
+      : await waitForExternalResult(request, signal);
+    if (boundary) await boundary.observer.verifyRuntime(afterSeq);
     const candidates = batch.filter((event) => {
-      if (event.sessionId !== target.sessionId) return false;
-      if (!Number.isSafeInteger(event.seq) || event.seq < 0 ||
+      // 修复原因（2026-12-27）：错误 session 的回包不能静默丢弃，否则可能把跨会话事实伪装成连续事件页。
+      if (event.sessionId !== target.sessionId) throw new ExternalApiRequestError("invalid_response", "Event session mismatch");
+      if (!Number.isSafeInteger(event.seq) || event.seq < 0 || !opaqueProtocolIdSchema.safeParse(event.eventId).success ||
           (boundary && event.deliveryKind !== boundary.deliveryKind)) throw eventGap(afterSeq);
       return event.seq > afterSeq;
     }).sort((a, b) => a.seq - b.seq);
@@ -89,19 +148,13 @@ export async function readExternalApiEventPage(
       if (ids.has(event.eventId)) throw eventGap(afterSeq);
       ids.add(event.eventId);
       const { eventId, sessionId, seq, type, timestamp, turnId } = event;
-      // 权限事件包含工具原参、授权规则，用户提问的回答也可能是凭据。分页和订阅
-      // 共用这个出口：保留序号与关联键，不能靠删掉事件制造伪缺口，或绕过交互投影。
-      let payload: unknown = event.payload;
-      if (type === "permission.requested" || type === "permission.resolved" ||
-          type === "userInput.requested" || type === "userInput.resolved") {
-        const refs = payload && typeof payload === "object" ? payload : {};
-        payload = {
-          ...("requestId" in refs && typeof refs.requestId === "string" ? { requestId: refs.requestId } : {}),
-          ...("toolCallId" in refs && typeof refs.toolCallId === "string" ? { toolCallId: refs.toolCallId } : {}),
-        };
-      }
-      page.push(externalApiEventSchema.parse({ eventId, sessionId, seq, type, timestamp, turnId, payload }));
+      // 先以外部 schema 确定最终类型，再投影载荷；保留原序号，不回写 owner 的事件对象。
+      const projected = externalApiEventSchema.parse({ eventId, sessionId, seq, type, timestamp, turnId });
+      projected.payload = publicEventPayload(projected.type, event.payload);
+      page.push(projected);
     }
+    // 修复原因（2026-12-27）：非空短页也可能缺失已知尾部；只有用满请求页或追平已知水位才能交付。
+    if (boundary && page.length < limit && (page.at(-1)?.seq ?? afterSeq) < boundary.eventSeq) gap = true;
     if (!gap) return page;
     if (batch.length < window || window >= MAX_RECOVERY_WINDOW) throw eventGap(afterSeq);
     window = Math.min(MAX_RECOVERY_WINDOW, window * 2);
@@ -116,7 +169,7 @@ const ownerSnapshotSchema = conversationSnapshotSchema.pick({
 const initialFrameSchema = createTopicFrameSchema(ownerSnapshotSchema, z.never());
 type OwnerSnapshot = z.infer<typeof ownerSnapshotSchema>;
 
-function collectInitialSnapshot() {
+function collectInitialSnapshot(afterSeq: number) {
   const assembler = new TopicWireFrameAssembler(initialFrameSchema);
   const early: ConversationTopicWireCandidate[] = [];
   let bytes = 0;
@@ -133,20 +186,20 @@ function collectInitialSnapshot() {
       if (!route) {
         bytes += Buffer.byteLength(JSON.stringify(wire));
         if (early.length >= PROTOCOL_V4_LIMITS.logicalFrameAssemblyMaxFragments ||
-            bytes > PROTOCOL_V4_LIMITS.logicalFrameAssemblyMaxStagedBytes) throw eventGap(0);
+            bytes > PROTOCOL_V4_LIMITS.logicalFrameAssemblyMaxStagedBytes) throw eventGap(afterSeq);
         early.push(wire);
         return;
       }
       const candidate = conversationTopicWireCandidateSchema.safeParse(wire);
-      if (!candidate.success || candidate.data.deliveryKind !== "initial") throw eventGap(0);
+      if (!candidate.success || candidate.data.deliveryKind !== "initial") throw eventGap(afterSeq);
       for (const event of assembler.accept(candidate.data)) {
-        if (event.kind === "fault" || event.frame.payload.kind !== "snapshot") throw eventGap(0);
+        if (event.kind === "fault" || event.frame.payload.kind !== "snapshot") throw eventGap(afterSeq);
         const { snapshot } = event.frame.payload;
         if (snapshot.sessionId !== route.sessionId || snapshot.logEpoch !== route.logEpoch ||
             event.frame.fromSeq !== 0 || event.frame.toSeq !== snapshot.seq ||
             !Number.isSafeInteger(snapshot.seq) || snapshot.seq < 0 ||
             !Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0 ||
-            (snapshot.runtimeInitialization && snapshot.runtimeInitialization.status !== "ready")) throw eventGap(0);
+            (snapshot.runtimeInitialization && snapshot.runtimeInitialization.status !== "ready")) throw eventGap(afterSeq);
         settled = true;
         resolve(snapshot);
       }
@@ -168,8 +221,9 @@ function collectInitialSnapshot() {
 interface ExternalApiObservation {
   service: IZCodeAgentService;
   logEpoch: string;
-  initial?: OwnerSnapshot;
+  initial: OwnerSnapshot;
   wait<T>(task: Promise<T>): Promise<T>;
+  verifyRuntime(afterSeq?: number): Promise<RuntimeIdentity | undefined>;
   assertCurrent(): void;
   watch(wake: () => void, invalidated: () => void): void;
   dispose(): Promise<void>;
@@ -182,16 +236,15 @@ export async function readExternalApiWatermark(
   messageLimit = 1,
 ) {
   observer.assertCurrent();
-  const [identity, snapshot] = await observer.wait(Promise.all([
-    observer.service.getWorkspaceRuntimeIdentity(target),
+  const snapshot = await observer.wait(
     observer.service.readSession({ ...target, runtimePolicy: "existing-only", messageLimit }),
-  ]));
+  );
+  // 修复原因（2026-12-27）：并行取身份和快照可把先返回的旧代身份配到新代快照，必须在读取后复核。
+  const identity = await observer.verifyRuntime(afterSeq);
   observer.assertCurrent();
   assertSessionTarget(target, snapshot.session, target.sessionId);
   const { eventSeq, deliveryKind }: ZCodeSessionStateSnapshot["runtime"] = snapshot.runtime;
-  if (identity.workspaceKey !== (target.workspaceIdentity?.trim() || target.workspacePath) ||
-      !identity.identity?.trim() || !Number.isSafeInteger(identity.generation) || identity.generation < 0 ||
-      snapshot.projection.sessionId !== target.sessionId || !Number.isSafeInteger(eventSeq) || afterSeq > eventSeq) {
+  if (!identity || snapshot.projection.sessionId !== target.sessionId || !Number.isSafeInteger(eventSeq) || afterSeq > eventSeq) {
     throw eventGap(afterSeq);
   }
   // 仅作不可混用的游标标签，不作授权；绝不把内部订阅序号当成事件序号。
@@ -200,7 +253,7 @@ export async function readExternalApiWatermark(
     identity.generation, observer.logEpoch, deliveryKind,
   ])).digest("hex");
   if (eventEpoch !== undefined && epoch !== eventEpoch) throw eventGap(afterSeq);
-  return { snapshot, eventEpoch: epoch, boundary: { observer, identity, eventSeq, deliveryKind } };
+  return { snapshot, eventEpoch: epoch, boundary: { observer, eventSeq, deliveryKind } };
 }
 
 /** V4 只负责冷挂接、代际和唤醒，不能把其投影帧序号拼进 session/events 水位。 */
@@ -209,9 +262,7 @@ export async function openExternalApiObservation(
   connection: ExternalApiConnection,
   target: SessionTarget,
   signal?: AbortSignal,
-  // 生产读、恢复和订阅都要等到首帧。只有 ACK 不能证明 CLI 已发布该代会话快照。
-  readInitial = true,
-  liveOnly = false,
+  { liveOnly = false, afterSeq = 0 }: { liveOnly?: boolean; afterSeq?: number } = {},
 ): Promise<ExternalApiObservation> {
   const lifetime = new AbortController();
   const active = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal;
@@ -226,7 +277,7 @@ export async function openExternalApiObservation(
   let onWake: (() => void) | undefined;
   const invalidate = () => {
     if (active.aborted) return;
-    lifetime.abort(eventGap(0));
+    lifetime.abort(eventGap(afterSeq));
     onInvalidate?.();
   };
   const assertCurrent = () => active.throwIfAborted();
@@ -254,8 +305,31 @@ export async function openExternalApiObservation(
     const { service } = scope;
     assertCurrent();
     if (!service.onAgentRuntimeLifecycle) throw new Error("Missing runtime lifecycle");
+    // 修复原因（2026-12-27）：仅凭订阅返回后的身份无法发现 ACK 在途时换代。listSessions 已打开只读载体，
+    // 此处只取现存实例的标识；观察者不启动、不保活、不接管运行时，也不以同路径的新实例补位。
+    let observed: RuntimeIdentity | undefined;
+    const sameRuntime = (identity: RuntimeIdentity) => observed && identity.workspaceKey === observed.workspaceKey &&
+      identity.identity === observed.identity && identity.generation === observed.generation;
+    const verifyRuntime = async (cursor = afterSeq) => {
+      assertCurrent();
+      if (!observed) return undefined; // 仅裁剪过的嵌入端可缺少该端口，不能提供代际恢复。
+      // 修复原因（2026-12-27）：原实例退出后 existing-only 查身份会拒绝；此时无法证明仍同代，不能交付旧页。
+      let current: RuntimeIdentity;
+      try {
+        current = await wait(service.getWorkspaceRuntimeIdentity(target));
+      } catch {
+        assertCurrent(); // 客户端取消仍按取消收口，不再写缺口帧。
+        throw eventGap(cursor);
+      }
+      assertCurrent();
+      if (!sameRuntime(current)) throw eventGap(cursor);
+      return observed;
+    };
     listeners.push(service.onAgentRuntimeLifecycle((event) => {
-      if (event.workspaceKey === key && event.state === "unavailable") invalidate();
+      // 修复原因（2026-12-27）：远程 workspace 的同一 identity 可能挂在多个连接句柄上，缺失或不同的
+      // remoteSessionId 也不能唤醒当前观察者，否则旧连接的 frame 会进入新连接的事件循环。
+      if (event.workspaceKey !== key || event.remoteSessionId !== target.remoteSessionId) return;
+      if (event.state === "unavailable" || (observed && !sameRuntime(event.runtimeIdentity))) invalidate();
     }));
     listeners.push(service.onDynamicSessionLifecycle(target)((snapshot) => {
       if (snapshot.sessionId !== target.sessionId) return;
@@ -263,6 +337,14 @@ export async function openExternalApiObservation(
           (generation !== undefined && snapshot.generation !== generation)) invalidate();
       if (snapshot.state === "ready") generation = snapshot.generation;
     }));
+    if (typeof service.getWorkspaceRuntimeIdentity === "function") {
+      assertCurrent();
+      const identity = await wait(service.getWorkspaceRuntimeIdentity(target));
+      assertCurrent();
+      if (identity.workspaceKey !== key || !identity.identity?.trim() ||
+          !Number.isSafeInteger(identity.generation) || identity.generation < 0) throw eventGap(afterSeq);
+      observed = { ...identity };
+    }
     if (liveOnly) {
       // subscribe 可冷启会话。迟到的审批不能靠这条读路径重新建立控制归属；
       // 先确认原 CLI 仍认识该会话，真正的 pending 项仍只认随后的 V4 首帧和 broker。
@@ -270,9 +352,11 @@ export async function openExternalApiObservation(
       const current = await wait(service.readSession({ ...target, runtimePolicy: "existing-only", messageLimit: 1 }));
       assertCurrent();
       assertSessionTarget(target, current.session, target.sessionId);
-      if (current.projection.sessionId !== target.sessionId) throw eventGap(0);
+      if (current.projection.sessionId !== target.sessionId) throw eventGap(afterSeq);
+      await verifyRuntime();
     }
-    let collector = readInitial ? collectInitialSnapshot() : undefined;
+    // 修复原因（2026-12-27）：ACK 只是路由保留，任何观察都必须等到同路由的 initial，不能选择跳过。
+    let collector: ReturnType<typeof collectInitialSnapshot> | undefined = collectInitialSnapshot(afterSeq);
     let subscriptionId: string | undefined;
     listeners.push(service.onDynamicConversationFrame(target)((frame) => {
       if (active.aborted || frame.topic !== topic) return;
@@ -281,14 +365,16 @@ export async function openExternalApiObservation(
     }));
     assertCurrent();
     const reply = await wait(service.subscribeConversationV4({ ...target, visibility: "background" }));
-    const { ack } = v4ConversationSubscribeResultSchema.parse(reply);
-    if (ack.mode !== "snapshot" || !ack.subscriptionId.trim() || !ack.logEpoch.trim()) throw eventGap(0);
+    const parsed = v4ConversationSubscribeResultSchema.safeParse(reply);
+    if (!parsed.success || parsed.data.ack.mode !== "snapshot") throw eventGap(afterSeq);
+    const { ack } = parsed.data;
     subscriptionId = ack.subscriptionId;
-    const initial = collector ? await wait(collector.bind({ ...ack, sessionId: target.sessionId })) : undefined;
+    const initial = await wait(collector.bind({ ...ack, sessionId: target.sessionId }));
     collector = undefined;
+    await verifyRuntime();
     assertCurrent();
     return {
-      service, dispose, assertCurrent, wait, initial, logEpoch: ack.logEpoch,
+      service, dispose, assertCurrent, wait, verifyRuntime, initial, logEpoch: ack.logEpoch,
       watch(wake, invalidated) {
         assertCurrent();
         onInvalidate = invalidated;
@@ -362,6 +448,7 @@ interface SubscriptionState {
   closing: boolean;
   closed: boolean;
   writing?: Promise<void>;
+  closeFrame?: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
   deadlineTimer?: ReturnType<typeof setTimeout>;
   abortListener?: () => void;
@@ -425,12 +512,15 @@ export function createExternalApiSubscriptionManager(
     state.sink.close?.();
   };
 
-  const closeWithFrame = async (
+  const closeWithFrame = (
     state: SubscriptionState,
     reason: ExternalApiSubscriptionCloseReason,
     message?: string,
   ): Promise<void> => {
-    if (state.closing) return;
+    if (state.closed) return Promise.resolve();
+    if (state.closeFrame) return state.closeFrame;
+    // 修复原因（2026-12-27）：stopReading 会先标记 closing，旧实现随后用同一标记直接 return，导致
+    // max_events/max_duration/poll_failed 永远不发关闭帧；单独记录 closeFrame，既停读又保证末帧只发一次。
     // 立即停止轮询和释放 owner，但在响应/上一帧仍有背压时保留可取消的记录。
     // 过早从表中移除会让退订落空，甚至在 ID 重用后写出旧订阅的末帧。
     stopReading(state);
@@ -440,16 +530,20 @@ export function createExternalApiSubscriptionManager(
       reason,
       ...(message !== undefined ? { message: message.slice(0, 1024) } : {}),
     };
-    try {
-      await state.sink.ready;
-      await state.writing;
-      if (state.closed || state.sink.signal?.aborted) return;
-      await state.sink.emit(frame);
-    } catch {
-      terminateQuietly(state);
-    } finally {
-      cleanup(state);
-    }
+    const closing = (async (): Promise<void> => {
+      try {
+        await state.sink.ready;
+        await state.writing;
+        if (state.closed || state.sink.signal?.aborted) return;
+        await state.sink.emit(frame);
+      } catch {
+        terminateQuietly(state);
+      } finally {
+        cleanup(state);
+      }
+    })();
+    state.closeFrame = closing;
+    return closing;
   };
 
   const scheduleNext = (state: SubscriptionState, delayMs: number): void => {
@@ -500,6 +594,11 @@ export function createExternalApiSubscriptionManager(
     const ordered = [...events].sort((left, right) => left.seq - right.seq);
     for (const event of ordered) {
       if (state.closing) return;
+      // 修复原因（2026-12-27）：慢读取或背压解除时微任务会抢在 deadline timer 前运行，不能再启动过期写回。
+      if (now() >= state.deadlineAt) {
+        await closeWithFrame(state, "max_duration");
+        return;
+      }
       if (event.sessionId !== state.sessionId) continue;
       if (event.seq <= state.cursor) continue;
       if (state.delivered >= state.maxEvents) break;

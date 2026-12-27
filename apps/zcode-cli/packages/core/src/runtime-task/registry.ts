@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type {
   ModelUsage,
   SessionId,
@@ -118,7 +118,8 @@ export interface RuntimeTaskRegistry {
   /** 单成员热读可复用登记表派生的冲突判据；没有优化端口时按全量快照判定。 */
   hasAgentTeamConflict?(coordinator: AgentTeamCoordinator, id: string): boolean;
   /** 只有登记能切换委派执行（含准备失败回滚）；旧代的两类等待均以 undefined 释放。 */
-  register(task: RuntimeTaskSnapshot): void;
+  /** 返回本次发布前固定的凭据；同步订阅可在返回前换代。续接原件必须来自本次准备。 */
+  register(task: RuntimeTaskSnapshot, resumeFrom?: RuntimeTaskSnapshot): symbol | void;
   remove(id: string): void;
   /**
    * 把运行中的任务标为后台；任务不存在或已结束时返回 false。
@@ -136,9 +137,10 @@ export interface RuntimeTaskRegistry {
     id: string,
     options?: { signal?: AbortSignal },
   ): Promise<RuntimeTaskSnapshot | undefined>;
+  isActiveBranch?(task: RuntimeTaskSnapshot): boolean;
   waitForTerminal(
     id: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; activeBranchOnly?: boolean },
   ): Promise<RuntimeTaskSnapshot | undefined>;
 }
 
@@ -263,16 +265,44 @@ export interface AgentTeamChildTasks {
   readonly registry: Pick<RuntimeTaskRegistry, "all">;
 }
 
-// 登记标记只存在于原表的条目上，不随展开复制到新代，也不进入快照、事件或持久化。
+// 原件不随展开传递。只有不可序列化的来源凭据跟随 patch 的对象展开，防止同号重登后旧快照结算新代。
 const registration = Symbol("runtimeTask.registration");
+const patchOrigin = Symbol("runtimeTask.patchOrigin");
+const workPatch = Symbol("runtimeTask.workPatch");
+interface WorkClaim {
+  readonly generation: string;
+  readonly files: readonly string[];
+  readonly dependsOn: readonly { readonly taskId: string; readonly executionId: string; readonly generation: string }[];
+}
 interface Registration {
+  readonly work?: WorkClaim;
   readonly scope?: AgentTeamCoordinator;
   readonly token: symbol;
+  /** 只作计划版本盐；不是执行凭据，不能拿它提交回调。 */
+  readonly generation?: string;
   readonly retired?: Set<string>;
-  readonly rollback?: WeakRef<RuntimeTaskSnapshot>;
+  readonly rollback?: { original: WeakRef<RuntimeTaskSnapshot>; cold?: RuntimeTaskSnapshot };
 }
-type StoredTask = RuntimeTaskSnapshot & { readonly [registration]?: Registration };
-type TeamRegistry = Pick<RuntimeTaskRegistry, "all" | "agentTeamRegistration">;
+type StoredTask = RuntimeTaskSnapshot & { readonly [registration]?: Registration; readonly [patchOrigin]?: symbol };
+
+export function agentTeamGeneration(task: StoredTask | undefined): string | undefined {
+  return task?.[registration]?.generation;
+}
+
+export function taskRegistrationToken(task: StoredTask | undefined): symbol | undefined {
+  return task?.[registration]?.token ?? task?.[patchOrigin];
+}
+
+export function agentTeamWork(task: StoredTask | undefined): WorkClaim | undefined {
+  return task?.[registration]?.work;
+}
+
+// 修复原因（2026-12-27）：声明属于登记，不属于可展开的进度快照。一次性写意图不随 publish 传播。
+export function agentTeamWorkPatch(task: RuntimeTaskSnapshot, claim: WorkClaim): RuntimeTaskSnapshot {
+  return Object.defineProperty({ ...task }, workPatch, { value: claim });
+}
+type TeamRegistry = Pick<RuntimeTaskRegistry, "all" | "agentTeamRegistration" | "hasAgentTeamConflict"> &
+  Partial<Pick<RuntimeTaskRegistry, "get">>;
 
 function belongsToScope(task: StoredTask, coordinator: AgentTeamCoordinator): boolean {
   const scope = task[registration]?.scope;
@@ -481,11 +511,19 @@ function appendChildWork(
     // 枚举时的外层字段不能覆盖创建句柄时的委派；旧连接的清理句柄也不能制造当前表的冲突。
     const binding = child.delegation;
     const member = active.get(child.executionId);
-    if (binding && (!sameAgentTeamCoordinator(binding.coordinator, coordinator) ||
-        (binding.executionId !== undefined && binding.executionId !== child.executionId) ||
-        (binding.sessionId !== undefined && binding.sessionId !== child.sessionId) ||
-        (member && (binding.agentId !== member.agentId ||
-          (binding.agentType !== undefined && binding.agentType !== member.agentType))))) continue;
+    if (member && member.childSessionId !== child.sessionId) continue;
+    if (binding) {
+      // 单成员事件仍须核对其他句柄的真实登记；不能让旧代清理句柄污染共享表判定。
+      const current = member ?? registeredAgentTeamMember(coordinator, binding.agentId,
+        parentRegistry?.get?.(binding.agentId), parentRegistry);
+      if (!current || current.status !== "running" || current.agentId !== binding.agentId ||
+          current.executionId !== child.executionId || current.childSessionId !== child.sessionId ||
+          !sameAgentTeamCoordinator(binding.coordinator, coordinator) ||
+          (binding.registration !== undefined && binding.registration !== parentRegistry?.agentTeamRegistration?.(binding.agentId)) ||
+          (binding.executionId !== undefined && binding.executionId !== child.executionId) ||
+          (binding.sessionId !== undefined && binding.sessionId !== child.sessionId) ||
+          (binding.agentType !== undefined && binding.agentType !== current.agentType)) continue;
+    }
     const owner = owners.get(child.registry);
     if (owner && (owner.executionId !== child.executionId || owner.sessionId !== child.sessionId)) {
       shared.add(child.registry);
@@ -504,7 +542,9 @@ function appendChildWork(
       conflicts.push({ taskId: member.taskId, reason: "child_registry_collision" });
       continue;
     }
-    appendOwnedWork(tasks, handle.registry.all(), handle.branchGeneration, memberOwner(member));
+    appendOwnedWork(tasks, handle.registry.all(), {
+      ...coordinator, sessionId: handle.sessionId, branchGeneration: handle.branchGeneration,
+    }, memberOwner(member), conflicts);
   }
 }
 
@@ -550,13 +590,10 @@ export function projectAgentTeamEntries(
       owner: memberOwner(member),
       ...(member.source === "history"
         ? evidence(member.status, "metadata", member.completedAt)
-        : { executionId: member.executionId,
-            ...evidence(member.status, "registry", entries[member.taskId]?.completedAt?.getTime()) }),
+        : { executionId: member.executionId, ...registryEvidence(entries[member.taskId]!, conflicts) }),
     });
   }
-  appendOwnedWork(tasks, entries, coordinator.branchGeneration, {
-    role: "coordinator", sessionId: coordinator.sessionId,
-  });
+  appendOwnedWork(tasks, entries, coordinator, { role: "coordinator", sessionId: coordinator.sessionId }, conflicts);
   appendChildWork(coordinator, children, active, tasks, conflicts, parentRegistry);
   for (const member of members) Object.freeze(member);
   for (const task of tasks) {
@@ -600,6 +637,7 @@ export function projectAgentTeamEntries(
 }
 
 interface RuntimeTaskWaiter {
+  activeBranchOnly?: boolean;
   onAbort?: () => void;
   reject: (error: unknown) => void;
   resolve: (task: RuntimeTaskSnapshot | undefined) => void;
@@ -625,19 +663,27 @@ function rejectsAgentRewrite(current: RuntimeTaskSnapshot, next: RuntimeTaskSnap
     current.traceContext?.turnId !== next.traceContext?.turnId ||
     current.traceContext?.attributes?.resumed !== next.traceContext?.attributes?.resumed ||
     current.branchGeneration !== next.branchGeneration || current.agentType !== next.agentType ||
+    !Object.is(current.startedAt.getTime(), next.startedAt.getTime()) ||
     current.restoredFromRunMetadata !== next.restoredFromRunMetadata;
 }
 
 export class InMemoryRuntimeTaskRegistry implements RuntimeTaskRegistry {
   private offPeakExecutionId: string | undefined;
   // 只缓存碰撞 ID，不存成员或任务副本。登记关系变化才失效，逐帧转发不扫描整个父登记表。
-  private collisions?: { sessionId: SessionId; branchGeneration: number; ids: Set<string> };
+  private coordinator?: () => AgentTeamCoordinator;
+  private collisions?: { scope: AgentTeamCoordinator; ids: Set<string> };
 
+  bindAgentTeamCoordinator(coordinator: () => AgentTeamCoordinator): void {
+    if (this.coordinator && this.coordinator !== coordinator) throw new Error("Runtime task registry already has a coordinator");
+    this.coordinator = coordinator;
+  }
+  agentTeamRegistration(id: string): symbol | undefined {
+    return this.tasks.get(id)?.[registration]?.token;
+  }
   hasAgentTeamConflict(coordinator: AgentTeamCoordinator, id: string): boolean {
-    const { sessionId, branchGeneration } = coordinator;
-    if (this.collisions?.sessionId !== sessionId || this.collisions.branchGeneration !== branchGeneration) {
+    if (!this.collisions || !sameAgentTeamCoordinator(this.collisions.scope, coordinator)) {
       const { collisions } = registeredMembers(coordinator, this.tasks);
-      this.collisions = { sessionId, branchGeneration, ids: collisions };
+      this.collisions = { scope: { ...coordinator }, ids: collisions };
     }
     return this.collisions.ids.has(id);
   }
@@ -654,35 +700,90 @@ export class InMemoryRuntimeTaskRegistry implements RuntimeTaskRegistry {
   }
   private activeBranchGeneration = 0;
   private readonly backgroundWaiters = new Map<string, Set<RuntimeTaskWaiter>>();
-  private readonly tasks = new Map<string, RuntimeTaskSnapshot>();
+  private readonly tasks = new Map<string, StoredTask>();
   private readonly terminalWaiters = new Map<string, Set<RuntimeTaskWaiter>>();
 
-  register(task: RuntimeTaskSnapshot): void {
+  register(task: RuntimeTaskSnapshot, resumeFrom?: RuntimeTaskSnapshot): symbol | undefined {
+    const previous = this.tasks.get(task.taskId);
+    const old = previous?.[registration];
+    const scope = this.coordinator ? Object.freeze({ ...this.coordinator() }) : undefined;
+    const rollback = previous?.status === "running" && previous.traceContext?.attributes?.resumed === true &&
+      old?.rollback?.original.deref() === task;
+    // Windows 下 dirname + join 会重写分隔符。原件引用证明是哪次准备，登记时固定的历史事实决定还原内容，
+    // 不能让文本路径决定代际，也不能接收路径相同但并非此次准备来源的副本。
+    const source = rollback ? old?.rollback?.cold ?? task : task;
     const stamped = {
-      ...task,
-      ...((task.offPeakExecutionId ?? this.offPeakExecutionId)
-        ? { offPeakExecutionId: task.offPeakExecutionId ?? this.offPeakExecutionId }
+      ...source,
+      ...(!rollback && (source.offPeakExecutionId ?? this.offPeakExecutionId)
+        ? { offPeakExecutionId: source.offPeakExecutionId ?? this.offPeakExecutionId }
         : {}),
-      branchGeneration: task.branchGeneration ?? this.activeBranchGeneration,
+      branchGeneration: source.branchGeneration ?? this.activeBranchGeneration,
     };
-    const previous = this.tasks.get(stamped.taskId);
-    if (previous && (previous.type === "local_agent" || stamped.type === "local_agent")) {
-      if (previous.type !== stamped.type) return;
-      if (previous.executionId === stamped.executionId) {
-        if (previous.executionId && (rejectsAgentRewrite(previous, stamped) || isTerminalRuntimeTask(previous))) return;
-      } else {
-        if (!stamped.executionId?.trim() && !stamped.restoredFromRunMetadata) return;
-        // 必须先解绑旧等待，再让新登记的后台标志或回滚终态唤醒读取者。
-        this.releaseWaiters(stamped.taskId);
+    let binding: Registration = { scope, token: Symbol(),
+      ...(stamped.type === "local_agent" && { generation: randomUUID() }) };
+    if (resumeFrom) {
+      if (stamped.type !== "local_agent" || stamped.status !== "running" || !stamped.executionId?.trim() ||
+          stamped.traceContext?.attributes?.resumed !== true || !isTerminalRuntimeTask(resumeFrom) ||
+          (previous && resumeFrom !== previous)) return;
+      if (!previous) {
+        if (!resumeFrom.restoredFromRunMetadata || resumeFrom.executionId !== undefined ||
+            !resumeFrom.outputFile?.trim() || resumeFrom.type !== stamped.type ||
+            resumeFrom.taskId !== stamped.taskId || resumeFrom.agentId !== stamped.agentId ||
+            resumeFrom.agentType !== stamped.agentType || resumeFrom.childSessionId !== stamped.childSessionId ||
+            resumeFrom.parentSessionId !== stamped.parentSessionId ||
+            (resumeFrom.branchGeneration ?? this.activeBranchGeneration) !== stamped.branchGeneration ||
+            (scope && !isScopedAgent(scope, stamped.taskId, stamped))) return;
+        const cold = { ...resumeFrom, startedAt: new Date(resumeFrom.startedAt.getTime()),
+          branchGeneration: stamped.branchGeneration };
+        if (resumeFrom.completedAt) cold.completedAt = new Date(resumeFrom.completedAt.getTime());
+        binding = { ...binding, rollback: { original: new WeakRef(resumeFrom), cold } };
       }
     }
+    if (previous && (previous.type === "local_agent" || stamped.type === "local_agent")) {
+      if (!old || previous.type !== stamped.type || (scope && !belongsToScope(previous, scope))) return;
+      if (previous.executionId === stamped.executionId) return;
+      if (previous.agentId !== stamped.agentId || previous.agentType !== stamped.agentType ||
+          previous.parentSessionId !== stamped.parentSessionId || previous.childSessionId !== stamped.childSessionId ||
+          previous.branchGeneration !== stamped.branchGeneration) return;
+      const retired = old.retired ?? new Set<string>();
+      const origin = (task as StoredTask)[patchOrigin];
+      // 热回滚后允许从已还原的终态重新发起准备，但旧快照绝不能改名挤掉在跑的后继。
+      const restarting = isTerminalRuntimeTask(previous) && stamped.status === "running" &&
+        stamped.traceContext?.attributes?.resumed === true;
+      if (!rollback && (!stamped.executionId?.trim() || stamped.restoredFromRunMetadata || retired.has(stamped.executionId) ||
+          (origin !== undefined && origin !== old.token && !restarting))) return;
+      if (previous.executionId) retired.add(previous.executionId);
+      // 修复原因（2026-12-27）：热准备回滚恢复的是原执行证据，不能让下游依赖永久失效；控制凭据仍换新。
+      const restored = rollback ? (source as StoredTask)[registration] : undefined;
+      if (restored?.generation) binding = { ...binding, generation: restored.generation, work: restored.work };
+      binding = { ...binding, retired, rollback: !rollback && isTerminalRuntimeTask(previous) &&
+        stamped.traceContext?.attributes?.resumed === true ? { original: new WeakRef(previous) } : undefined };
+      if (stamped.status === "running") {
+        for (const key of ["messageSink", "activity", "output", "completedAt", "notified", "error", "usage",
+          "resultText", "stopInitiator", "offPeakCancelled", "exitCode", "pid", "parked"] as const) delete stamped[key];
+      }
+      this.releaseWaiters(stamped.taskId);
+    }
     if (stamped.type === "local_agent") this.collisions = undefined;
-    this.publish(stamped.taskId, stamped);
+    this.publish(stamped.taskId, stamped, binding);
+    return binding.token;
   }
 
   setActiveBranchGeneration(generation: number): void {
     if (generation === this.activeBranchGeneration) return;
     this.activeBranchGeneration = generation;
+    // 修复原因（2026-12-27）：切分支只撤观察者；runner 与清理链仍要等原执行真正停止。
+    for (const [id, waiters] of this.terminalWaiters) {
+      const task = this.tasks.get(id);
+      if (task && this.isActiveBranch(task)) continue;
+      for (const waiter of waiters) {
+        if (!waiter.activeBranchOnly) continue;
+        waiters.delete(waiter);
+        if (waiter.onAbort) waiter.signal?.removeEventListener("abort", waiter.onAbort);
+        waiter.resolve(undefined);
+      }
+      if (!waiters.size) this.terminalWaiters.delete(id);
+    }
     this.changed();
   }
 
@@ -695,7 +796,9 @@ export class InMemoryRuntimeTaskRegistry implements RuntimeTaskRegistry {
     const next = patcher(current);
     // patcher 内重入登记时，原快照已经丢失写权，不能在返回后覆盖新执行。
     const latest = this.tasks.get(id);
-    if (latest !== current || rejectsAgentRewrite(current, next)) return latest;
+    const origin = (next as StoredTask)[patchOrigin];
+    if (latest !== current || (origin !== undefined && origin !== current[registration]?.token) ||
+        rejectsAgentRewrite(current, next)) return latest;
     if (current.type === "local_agent" && isTerminalRuntimeTask(current)) {
       // 结果、报告指针与执行身份在结算时锁定。仅允许本执行的通知和闲时取消确认继续推进。
       if (current.status !== next.status) return current;
@@ -703,6 +806,12 @@ export class InMemoryRuntimeTaskRegistry implements RuntimeTaskRegistry {
       const cancelled = next.offPeakCancelled === true && !current.offPeakCancelled;
       if (!notified && !cancelled) return current;
       return this.publish(id, { ...current, ...(notified && { notified }), ...(cancelled && { offPeakCancelled: true }) });
+    }
+    const work = (next as { [workPatch]?: WorkClaim })[workPatch];
+    if (work) {
+      const binding = current[registration];
+      if (!binding || binding.generation !== work.generation || current.status !== "running") return current;
+      return this.publish(id, current, { ...binding, work });
     }
     return next === current ? current : this.publish(id, next);
   }
@@ -739,11 +848,16 @@ export class InMemoryRuntimeTaskRegistry implements RuntimeTaskRegistry {
     return this.waitFor(this.backgroundWaiters, id, options);
   }
 
+  isActiveBranch(task: RuntimeTaskSnapshot): boolean {
+    return task.branchGeneration === undefined || task.branchGeneration === this.activeBranchGeneration;
+  }
+
   waitForTerminal(
     id: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; activeBranchOnly?: boolean },
   ): Promise<RuntimeTaskSnapshot | undefined> {
     const current = this.tasks.get(id);
+    if (options?.activeBranchOnly && current && !this.isActiveBranch(current)) return Promise.resolve(undefined);
     if (!current || isTerminalRuntimeTask(current)) return Promise.resolve(current);
     return this.waitFor(this.terminalWaiters, id, options);
   }
@@ -751,13 +865,13 @@ export class InMemoryRuntimeTaskRegistry implements RuntimeTaskRegistry {
   private waitFor(
     waitersByTask: Map<string, Set<RuntimeTaskWaiter>>,
     id: string,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; activeBranchOnly?: boolean },
   ): Promise<RuntimeTaskSnapshot | undefined> {
     const signal = options?.signal;
     if (signal?.aborted) return Promise.reject(abortReason(signal));
 
     return new Promise((resolve, reject) => {
-      const waiter: RuntimeTaskWaiter = { resolve, reject, signal };
+      const waiter: RuntimeTaskWaiter = { resolve, reject, signal, activeBranchOnly: options?.activeBranchOnly };
       const waiters = waitersByTask.get(id) ?? new Set<RuntimeTaskWaiter>();
       waitersByTask.set(id, waiters);
       waiters.add(waiter);
@@ -772,14 +886,30 @@ export class InMemoryRuntimeTaskRegistry implements RuntimeTaskRegistry {
     });
   }
 
-  private publish(id: string, task: RuntimeTaskSnapshot): RuntimeTaskSnapshot {
+  private publish(id: string, input: RuntimeTaskSnapshot, binding = this.tasks.get(id)?.[registration]): RuntimeTaskSnapshot {
+    const task = { ...input };
     const terminal = isTerminalRuntimeTask(task);
+    if (terminal && binding?.rollback) binding = { ...binding, rollback: undefined };
+    Object.defineProperty(task, registration, { value: binding });
     if (task.type === "local_agent") {
+      Object.defineProperty(task, patchOrigin, { enumerable: true, value: binding?.token });
+    }
+    // Object.freeze(Date) 挡不住 setTime；保留 task 引用身份供 runner CAS，日期只外借副本。
+    for (const key of ["startedAt", "completedAt"] as const) {
+      const time = task[key]?.getTime();
+      if (time !== undefined) Object.defineProperty(task, key, { enumerable: true, get: () => new Date(time) });
+    }
+    if (task.type === "local_agent") {
+      const trace = task.traceContext;
+      if (trace && trace !== this.tasks.get(id)?.traceContext) task.traceContext = Object.freeze({
+        ...trace, ...(trace.attributes && { attributes: Object.freeze({ ...trace.attributes }) }),
+      });
       // 在 waiter 和订阅者看到终态前撤销运行期能力，不能只在 Team 投影中隐藏 parked。
       if (terminal) {
-        const { messageSink: _sink, parked: _parked, activity: _activity, ...settled } = task;
-        task = settled;
-      }
+        delete task.messageSink;
+        delete task.parked;
+        delete task.activity;
+      } else if (task.activity) task.activity = Object.freeze({ ...task.activity });
       Object.freeze(task);
     }
     this.tasks.set(id, task);

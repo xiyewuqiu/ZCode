@@ -78,7 +78,10 @@ async function switchModelConfig(
 ): Promise<CommandResult | undefined> {
   const payload = envelope.payload as CommandPayloadMap["switchModelConfig"];
   const record = requireRecord(host, envelope.sessionId);
-  return runSessionModelConfigMutation(record.app, async () => {
+  const owner = captureRecordOwner(host, record);
+  return runSessionModelConfigMutation(owner.app, async () => {
+    // 排队时锁定的是原 App；替代实例有自己的串行区，不能借旧锁写入。
+    owner.assertCurrent();
     // previous 必须在串行化临界区内、setModel 之前快照。registry fallback 可能排在本命令
     // 前面，若在排队前读取会拿到过期 previous，并让 noop/事件顺序与 runtime 真值分裂。
     const previousSelection = record.app.runtime.getSessionModelSelection();
@@ -103,7 +106,8 @@ async function switchModelConfig(
       throw new V4CommandNoopError(CONFIG_UNCHANGED);
     }
     // setModel 前由当前 Environment Registry 确认目标 Provider 可用。
-    await ensureProviderClientReady(host, record.app.sessionId, payload.provider);
+    await ensureProviderClientReady(host, owner.sessionId, payload.provider);
+    owner.assertCurrent();
     let actualThought = previousThought;
     let nextModelSelection: ModelSelection;
     if (modelIdentityChanged) {
@@ -118,11 +122,13 @@ async function switchModelConfig(
           modelId: payload.model,
         })?.reasoning?.defaultLevel;
       nextModelSelection = createModelSelection(payload.provider, payload.model, targetThought);
-      const result = await record.app.setModel(nextModelSelection);
+      const result = await owner.app.setModel(nextModelSelection);
+      if (!owner.isCurrent()) return undefined;
       actualThought = targetThought || result.thoughtLevel || readActualThought(record);
     } else {
       // provider/model 相同才表示用户显式切 thought；非法值在任何模型变更前失败。
-      const result = await record.app.setThoughtLevel(requestedThought);
+      const result = await owner.app.setThoughtLevel(requestedThought);
+      if (!owner.isCurrent()) return undefined;
       actualThought = result.thoughtLevel;
       nextModelSelection = createModelSelection(payload.provider, payload.model, actualThought);
     }
@@ -181,8 +187,10 @@ export async function applyRequestedSessionConfig(
   record: V4SessionRecordView,
   config: NonNullable<CommandPayloadMap["createSession"]["config"]>,
 ): Promise<void> {
-  await runSessionModelConfigMutation(record.app, async () => {
-    const previousSelection = record.app.runtime.getSessionModelSelection();
+  const owner = captureRecordOwner(host, record);
+  await runSessionModelConfigMutation(owner.app, async () => {
+    owner.assertCurrent();
+    const previousSelection = owner.runtime.getSessionModelSelection();
     const previousModelSelection =
       previousSelection &&
       createModelSelection(
@@ -208,19 +216,20 @@ export async function applyRequestedSessionConfig(
     if (targetProvider && targetModel && (modelIdentityChanged || thoughtChanged)) {
       // 首发 Provider 不在 Registry 时抛 provider.notInRegistry，createSession 处捕获降级为
       // warn（会话保持 runtime 缺省，不连坐创建），语义与既有 config 应用失败一致。
-      await ensureProviderClientReady(host, record.app.sessionId, targetProvider);
+      await ensureProviderClientReady(host, owner.sessionId, targetProvider);
+      owner.assertCurrent();
       let actualThought = previousThought;
       if (modelIdentityChanged) {
-        const result = await record.app.setModel(`${targetProvider}/${targetModel}`);
-        actualThought = result.thoughtLevel ?? readActualThought(record);
+        // 结构化选择由 facade 一次校验提交，避免换模成功、档位失败留下半次配置；旧 flat 兼容不变。
+        const result = await owner.app.setModel(requestedSelection ?? `${targetProvider}/${targetModel}`);
+        owner.assertCurrent();
+        actualThought = result.thoughtLevel ?? readActualThought(record, requestedSelection);
       }
-      if (targetThought && record.app.listThoughtLevels().includes(targetThought)) {
-        const result = await record.app.setThoughtLevel(targetThought);
+      if (targetThought && !(requestedSelection && modelIdentityChanged) &&
+          (requestedSelection || owner.app.listThoughtLevels().includes(targetThought))) {
+        const result = await owner.app.setThoughtLevel(targetThought);
+        owner.assertCurrent();
         actualThought = result.thoughtLevel;
-      } else if (requestedSelection?.options?.reasoningLevel) {
-        // 正式结构化 Selection 的显式 option 必须 fail-closed；只有旧 flat config
-        // 保留“目标不支持则使用默认值”的已发布兼容行为。
-        await record.app.setThoughtLevel(targetThought);
       }
       if (modelIdentityChanged || actualThought !== previousThought) {
         // 草稿预热 config 可能携带上一模型的 thought。目标模型不支持时保留
@@ -242,22 +251,24 @@ export async function applyRequestedSessionConfig(
     }
   });
 
-  // mode：payload.config.mode 是宽 string（schema default 兼容），值域在此收口。
+  // 模型串行区和模式写都可能跨过同名换绑；旧创建不得将余下配置写到接替实例。
+  owner.assertCurrent();
   const mode = config.mode;
   if ((mode && SWITCHABLE_MODES.has(mode)) || config.planEnabled !== undefined) {
-    await record.app.runtime.setExecutionState(
+    await owner.runtime.setExecutionState(
       {
         ...(mode && SWITCHABLE_MODES.has(mode) ? { mode } : {}),
         ...(config.planEnabled !== undefined ? { planEnabled: config.planEnabled } : {}),
       },
       record.traceContext,
     );
+    owner.assertCurrent();
   }
 
   // followupMode：runtime 缺省即 queue（投影初值同），仅非缺省值需要显式写——
   // runtime.setFollowupMode 无同值守卫（无条件追加事件），显式传 "queue" 会产空转 delta。
   if (config.followupMode && config.followupMode !== "queue") {
-    await record.app.setFollowupMode(config.followupMode);
+    await owner.app.setFollowupMode(config.followupMode);
   }
 }
 

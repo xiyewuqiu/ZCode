@@ -16,7 +16,7 @@ import { scheduleCliExitWatchdog } from "./shutdown.js";
 import { installCliProcessErrorBoundary } from "./process-errors.js";
 import { installProtocolStderrBoundary } from "./protocol-stderr.js";
 import { createProtocolProcessLifecycle } from "./protocol-lifecycle.js";
-import { extractDisallowedToolsArgs, isProtocolServerInvocation, parseGlobalArgs, terminalInvocationError } from "./arguments.js";
+import { isProtocolServerInvocation, parseCliInvocation, terminalInvocationError } from "./arguments.js";
 
 void main();
 
@@ -37,21 +37,27 @@ async function main(): Promise<void> {
   applyCliRuntimeEnvSanitization(process.env);
   const isProtocol = isProtocolServerInvocation(argv);
   let attached = false;
+  let listSessions = false;
   let planRun = false;
+  let helpInvocation = false;
   let invalidRoute = false;
   if (!isPluginHostInvocation(argv)) {
     try {
-      const parsed = parseGlobalArgs(extractDisallowedToolsArgs(argv).args);
+      const parsed = parseCliInvocation(argv);
       invalidRoute = terminalInvocationError(parsed) !== undefined;
       attached = !isProtocol && !invalidRoute && requiresTerminalService(parsed, terminalService);
-      planRun = parsed.positionals[0] === "plan" && parsed.positionals[1] === "run";
+      listSessions = parsed.values["list-sessions"] === true;
+      planRun = parsed.planRun;
+      // 修复原因（2026-12-27）：位置 `help` 和 `--help` 都必须在本地资源和 Provider 初始化前短路。
+      helpInvocation = parsed.helpInvocation;
     } catch {
       // 专用入口自行解析私有参数。全局参数错误仍由 run 格式化，但不能先启动本地执行环境。
       invalidRoute = !argv[0]?.startsWith("__") && argv[0] !== "hooks";
     }
   }
-  const prepareLocal = !attached && !invalidRoute;
-  const isTui = isTuiInvocation(argv);
+  const prepareLocal = !attached && !invalidRoute && !helpInvocation;
+  // 非交互发现没有 prompt 或子命令，不能因此套用全屏 TUI 的 stderr 缓冲。
+  const isTui = !listSessions && isTuiInvocation(argv);
   // --enhance 独占 stdout（流式输出增强结果）；依赖的普通 console 日志必须走 stderr。
   const isEnhance = argv.some((arg) => arg === "--enhance" || arg.startsWith("--enhance="));
   // 观察者不创建本地授权、模型环境或执行工具。服务的权限仅由该连接协商。

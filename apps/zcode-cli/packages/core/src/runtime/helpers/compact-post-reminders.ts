@@ -4,10 +4,10 @@ import type { ReadFileStateEntry, ReadFileStateMap } from "../deps.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import {
   systemReminderAttachmentEntry,
-  type ModelInputMessage,
   type RuntimeAttachmentEntry,
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
+import { runtimeCompactMessages } from "./compact-selection.js";
 import { normalizedInstructionSources } from "../../context/sections/request-user-context.js";
 import { estimateTokens } from "../../context/utils.js";
 import { MEMORY_INDEX_FILE_NAME } from "../../memory/index-content.js";
@@ -87,11 +87,16 @@ export async function buildPostCompactFileRestore(input: {
   candidates.forEach((candidate, index) => {
     const restored = toRestoredFile(candidate.path, reads[index]!, maxFileTokens);
     if (!restored) return;
-    const tokens = restored.entries.reduce((sum, entry) => sum + estimateTokens(entry.content), 0);
-    // 总量超限的文件丢掉，不放提示，也不写记录；后面更小的文件仍可放入。
-    if (totalTokens + tokens > maxTotalTokens) return;
-    totalTokens += tokens;
-    restore.entries.push(...restored.entries);
+    // 上轮补回的两条附件可能一起落入本次保留段。仍先重读当前文件，不按同文结果或旧路径跳过读取。
+    const alreadyVisible = candidate.sourceTool === "Read" &&
+      hasMatchingRestorePair(input.preservedEntries, restored.entries);
+    if (!alreadyVisible) {
+      const tokens = restored.entries.reduce((sum, entry) => sum + estimateTokens(entry.content), 0);
+      // 总量超限的文件丢掉，不放提示，也不写记录；后面更小的文件仍可放入。
+      if (totalTokens + tokens > maxTotalTokens) return;
+      totalTokens += tokens;
+      restore.entries.push(...restored.entries);
+    }
     // 写回的记录保留原始写法，下一次 compaction 仍按它判定 deny。
     if (restored.readFileStateEntry) {
       restore.readFileStateEntries.push({
@@ -101,6 +106,24 @@ export async function buildPostCompactFileRestore(input: {
     }
   });
   return restore;
+}
+
+function hasMatchingRestorePair(
+  preserved: readonly RuntimeMessageEntry[] | undefined,
+  restored: readonly RuntimeAttachmentEntry[],
+): boolean {
+  if (!preserved || restored.length !== 2) return false;
+  const [call, result] = restored;
+  if (!call || !result) return false;
+  // 只看同路径最后一条调用说明。缺半对、正文变化或同文用户消息均不能代替本次补回。
+  const index = preserved.findLastIndex((entry) =>
+    entry.kind === "attachment" && entry.metadata.source === call.metadata.source &&
+    entry.content === call.content,
+  );
+  if (index < 0) return false;
+  const next = preserved[index + 1];
+  return next?.kind === "attachment" && next.metadata.source === result.metadata.source &&
+    next.content === result.content;
 }
 
 /** 运行时的补回：排除 plan 文件、上下文前缀里的指令文件和 MEMORY.md，读权限 deny 的文件跳过。 */
@@ -299,21 +322,30 @@ function latestReadViews(
   // ID 可以跨批复用。只有按声明位置配对的成功结果才能证明该路径当前是否有正文；
   // 失败、在途调用和 file_unchanged 不产生新视图，不能覆盖前一次真实读取。
   const views = new Map<string, PairedReadView>();
-  const attachment: ModelInputMessage = { role: "user", content: "" };
-  const messages = entries.map((entry) => entry.kind === "attachment" ? attachment : entry.message);
-  const state = scanToolPairs(messages, {
-    pair: (assistantIndex, resultIndex, callIndex) => {
-      const call = messages[assistantIndex]!.toolCalls![callIndex]!;
-      const result = messages[resultIndex]!;
+  const state = scanToolPairs(runtimeCompactMessages(entries), {
+    requireCallNames: true,
+    // compactGroupKey 在 Runtime 条目上而不在消息上。丢掉它会把跨响应重现的旧 Read 当作有效视图。
+    assistantGroupKey: (index) => {
+      const entry = entries[index]!;
+      return entry.kind === "attachment" ? undefined : entry.compactGroupKey;
+    },
+    pair: (_assistantIndex, resultIndex, callIndex, assistant, result) => {
+      const call = assistant.toolCalls![callIndex]!;
       if (call.name !== "Read" || result.isError) return;
       const filePath = readToolCallFilePath(call.input);
       if (!filePath) return;
       // 与 Read 相同：相对路径才拼 cwd，绝对路径保留自己的盘符/根目录语义。
       const path = workingDirectory && !isAbsolute(filePath) ? resolve(workingDirectory, filePath) : filePath;
       const key = createReadFileStatePathKey(path);
-      const text = typeof result.content === "string"
-        ? result.content
-        : result.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+      const content = result.content;
+      // 媒体或工具引用旁的说明不是完整文件正文，不能据此取消重读，也不能沿用更早的正文。
+      if (typeof content !== "string" && content.some((block) => block.type !== "text")) {
+        views.delete(key);
+        return;
+      }
+      const text = typeof content === "string"
+        ? content
+        : content.map((block) => (block.type === "text" ? block.text : "")).join("");
       const kind = classifyCompactToolText(text);
       if (kind === "unchanged") return;
       if (kind === "body" || kind === "cleared") views.set(key, { kind, index: resultIndex });

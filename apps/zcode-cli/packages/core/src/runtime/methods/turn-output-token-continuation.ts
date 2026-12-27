@@ -1,6 +1,6 @@
 import type { RuntimeModelTextResult } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
-import { toTokenUsageInfo } from "../helpers/index.js";
+import { toTokenUsageInfo } from "../helpers/tool-result.js";
 import {
   OUTPUT_TOKEN_CONTINUATION_SOURCE,
   buildAssistantEntries,

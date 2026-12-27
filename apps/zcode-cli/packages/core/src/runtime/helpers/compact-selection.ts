@@ -1,22 +1,22 @@
+// 修复原因（2026-12-27）：选组与文件补回共用消息视图，经 runtime/deps 取值会从历史恢复绕回 helpers。
+import { CompactTrigger, traceContextToLogContext, type TraceContext } from "@zcode/contracts";
 import {
   COMPACT_PROMPT_TOO_LONG_RETRY_MARKER,
-  CompactTrigger,
   MAX_COMPACT_PROMPT_TOO_LONG_RETRIES,
-  countContextPrefixMessages,
   estimateMessageTokens,
-  traceContextToLogContext,
-} from "../deps.js";
-import type { TraceContext } from "../deps.js";
+} from "../../compact/manual.js";
 import {
   cloneRuntimeMessageEntry,
+  countContextPrefixMessages,
   isContextPrefixEntry,
   isRuntimeAttachmentEntry,
+  type ModelInputMessage,
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
 import {
   groupByAssistantStartedRounds,
   scanToolPairs,
-  type CompactCutoffMessage,
+  type CompactMessageSource,
 } from "../../compact/rounds.js";
 export type { CompactCutoffMessage } from "../../compact/rounds.js";
 import { buildProviderRequestMessages } from "./provider-request-messages.js";
@@ -27,6 +27,34 @@ interface CompactRetryLogger {
 
 /** 0 表示当前预算内没有安全切点，不允许制造或重放工具结果。 */
 export const UNSAFE_COMPACT_CUTOFF = 0;
+const MIN_SUMMARY_GROUPS = 2;
+const MANUAL_RETRY_DROP_RATIO = 0.2;
+
+/** 附件占原位置，但不声明或消费工具调用。只读视图避免为每次校验复制整个消息数组。 */
+export function runtimeCompactMessages(
+  entries: readonly RuntimeMessageEntry[],
+): CompactMessageSource<ModelInputMessage> {
+  const attachment: ModelInputMessage = { role: "user", content: "" };
+  return {
+    length: entries.length,
+    at(index) {
+      const entry = entries.at(index);
+      return entry && (isRuntimeAttachmentEntry(entry) ? attachment : entry.message);
+    },
+  };
+}
+
+/** 投影会复制 toolCalls、改写包装名并省掉空 ID；必须在这些操作之前核对原始声明。 */
+export function isSafeRuntimeCompactHistory(
+  entries: readonly RuntimeMessageEntry[],
+  requireClosedTail: boolean,
+): boolean {
+  const state = scanToolPairs(runtimeCompactMessages(entries), {
+    requireCallNames: true,
+    assistantGroupKey: (index) => runtimeEntryCompactGroupKey(entries[index]!),
+  });
+  return state === "closed" || (!requireClosedTail && state === "open");
+}
 
 /**
  * 两侧都要能作为独立历史：不能把孤儿藏到摘要里，也不能把未完成调用吞进摘要。
@@ -34,11 +62,12 @@ export const UNSAFE_COMPACT_CUTOFF = 0;
  * 请求重试要直接发送后缀，因此与允许在途尾部的常规选组不同，后缀也必须完整。
  */
 export function safeCutoff(
-  messages: readonly CompactCutoffMessage[],
+  messages: CompactMessageSource,
   budget: number,
   options: {
-    groupEnds?: ReadonlySet<number>;
+    groupEnds?: Pick<ReadonlySet<number>, "has">;
     requireClosedTail?: boolean;
+    requireCallNames?: boolean;
     assistantGroupKey?: (index: number) => string | undefined;
   } = {},
 ): number {
@@ -46,6 +75,7 @@ export function safeCutoff(
   let cutoff = UNSAFE_COMPACT_CUTOFF;
   let beforeRound = UNSAFE_COMPACT_CUTOFF;
   const state = scanToolPairs(messages, {
+    requireCallNames: options.requireCallNames,
     assistantGroupKey: options.assistantGroupKey,
     assistant: (_, startsRound) => {
       // 后续分片可能在预算之外才出现。即使前一片所有调用已闭合，也要撤销组内切点。
@@ -79,6 +109,13 @@ export function selectCompactEntries(input: {
   const groupsToPreserve = split.shouldPreserveRecent
     ? Math.max(1, positiveInt(input.minimumGroupsToPreserve) ?? 0)
     : 0;
+  return selectFromSplit(split, groupsToPreserve);
+}
+
+function selectFromSplit(
+  split: ReturnType<typeof splitRuntimeEntriesForCompactSelection>,
+  groupsToPreserve: number,
+): CompactEntrySelection {
   // 手动全量压缩不能悄悄改成部分压缩。无完整边界时保留全部，交给既有 skip 分支。
   const summaryCount = safeGroupCount(
     split.bodyEntries,
@@ -87,105 +124,78 @@ export function selectCompactEntries(input: {
     !split.shouldPreserveRecent,
   );
   // 切点退到零时没有任何正文可发；不能把孤立前缀误当摘要请求，也不能从原历史剥掉前缀。
-  if (summaryCount === 0 || !hasSafeCompactPrefix(split.prefixEntries)) {
+  if (summaryCount === 0 || !isSafeRuntimeCompactHistory(split.prefixEntries, true)) {
     return {
       entriesForSummary: [],
       groupsPreserved: split.groups.length,
       // 跳过时保留原条目；再克隆会丢弃空 ID，还可能对畸形 toolCalls 调用 map。
-      preservedEntries: input.entries.slice(),
+      preservedEntries: split.entries.slice(),
       totalGroups: split.groups.length,
     };
   }
+  const groupsPreserved = split.groups.length - summaryCount;
+  let cutoff = split.entries.length;
+  for (let index = summaryCount; index < split.groups.length; index++) cutoff -= split.groups[index]!.length;
   return {
-    entriesForSummary: [...split.prefixEntries, ...split.groups.slice(0, summaryCount).flat()].map(
-      cloneRuntimeEntry,
-    ),
-    groupsPreserved: split.groups.length - summaryCount,
-    preservedEntries: split.groups.slice(summaryCount).flat().map(cloneRuntimeEntry),
+    entriesForSummary: split.entries.slice(0, cutoff).map(cloneRuntimeMessageEntry),
+    groupsPreserved,
+    preservedEntries: split.entries.slice(cutoff).map(cloneRuntimeMessageEntry),
     totalGroups: split.groups.length,
   };
 }
 
-export function selectCompactEntriesAfterPromptTooLong(input: {
+interface CompactOverflowInput {
   entries: readonly RuntimeMessageEntry[];
   promptTooLongCause: unknown;
   trigger: CompactTrigger;
   useMidConversationSystem?: boolean;
-  currentGroupsPreserved: number;
-}): CompactEntrySelection | null {
-  const split = splitRuntimeEntriesForCompactSelection(input.entries, input.trigger);
-  if (!split.shouldPreserveRecent || split.groups.length < 2) {
-    return null;
-  }
-
-  const maxGroupsToPreserve = split.groups.length - 1;
-  if (input.currentGroupsPreserved >= maxGroupsToPreserve) {
-    return null;
-  }
-
-  const summarizedGroupCount = split.groups.length - input.currentGroupsPreserved;
-  const groupsForSummary = split.groups.slice(0, summarizedGroupCount);
-  if (groupsForSummary.length < 2) {
-    return null;
-  }
-
-  const groupsToMove = countRecentGroupsToPreserveAfterPromptTooLong(
-    groupsForSummary,
-    input.promptTooLongCause,
-    { useMidConversationSystem: input.useMidConversationSystem },
-  );
-  const nextGroupsPreserved = Math.min(
-    maxGroupsToPreserve,
-    input.currentGroupsPreserved + groupsToMove,
-  );
-  if (nextGroupsPreserved <= input.currentGroupsPreserved) {
-    return null;
-  }
-
-  const nextSelection = selectCompactEntries({
-    entries: input.entries,
-    minimumGroupsToPreserve: nextGroupsPreserved,
-    trigger: input.trigger,
-  });
-  return hasEnoughRuntimeEntriesToCompact(nextSelection.entriesForSummary) ? nextSelection : null;
 }
 
-export function selectCompactEntriesForInitialPromptTooLong(input: {
-  entries: readonly RuntimeMessageEntry[];
-  promptTooLongCause: unknown;
-  trigger: CompactTrigger;
-  useMidConversationSystem?: boolean;
-}): CompactEntrySelection | null {
+export function selectCompactEntriesAfterPromptTooLong(
+  input: CompactOverflowInput & { currentGroupsPreserved: number },
+): CompactEntrySelection | null {
+  return selectForOverflow(input, input.currentGroupsPreserved);
+}
+
+export function selectCompactEntriesForInitialPromptTooLong(
+  input: CompactOverflowInput,
+): CompactEntrySelection | null {
+  return selectForOverflow(input, undefined);
+}
+
+function selectForOverflow(
+  input: CompactOverflowInput,
+  currentGroupsPreserved: number | undefined,
+): CompactEntrySelection | null {
+  if (!preservesCompactTail(input.trigger)) return null;
+  const initial = currentGroupsPreserved === undefined;
+  let gap = getPromptTooLongTokenGap(input.promptTooLongCause);
+  if (initial && gap === undefined) return null;
+  const kept = currentGroupsPreserved ?? 1;
+  if (!Number.isSafeInteger(kept) || kept < 0) return null;
   const split = splitRuntimeEntriesForCompactSelection(input.entries, input.trigger);
-  if (!split.shouldPreserveRecent || split.groups.length <= 3) {
-    return null;
-  }
+  const summaryGroups = split.groups.length - kept;
+  if (summaryGroups <= MIN_SUMMARY_GROUPS || !isSafeRuntimeCompactHistory(input.entries, false)) return null;
 
-  const tokenGap = getPromptTooLongTokenGap(input.promptTooLongCause);
-  if (tokenGap === undefined) {
-    return null;
+  // 初选缺口来自主请求，先扣默认保留的最后一组；重选缺口来自摘要，不再计算已移出的组。
+  // 按需从尾部估算，避免为了几条近期消息重复渲染整段历史、媒体和巨大工具参数。
+  if (initial && gap !== undefined) {
+    gap -= estimateRuntimeEntryTokens(split.groups[summaryGroups]!, input);
+    if (gap <= 0) return null;
   }
-
-  const groupTokenEstimates = estimateCompactGroupTokens(split.groups, {
-    useMidConversationSystem: input.useMidConversationSystem,
-  });
-  const alreadyPreservedTokens = groupTokenEstimates.at(-1) ?? 0;
-  const remainingTokenGap = tokenGap - alreadyPreservedTokens;
-  if (remainingTokenGap <= 0) {
-    return null;
+  let move = 1;
+  if (gap !== undefined) {
+    move = 0;
+    for (let index = summaryGroups - 1; index >= MIN_SUMMARY_GROUPS; index--) {
+      gap -= estimateRuntimeEntryTokens(split.groups[index]!, input);
+      move++;
+      if (gap <= 0) break;
+    }
+    // 即使移走所有可移动组也填不满缺口时沿用折半策略，不能把必留的摘要正文也投影一遍。
+    if (gap > 0) move = Math.min(move, Math.floor(summaryGroups / 2));
   }
-
-  const additionalGroupsToPreserve = countRecentGroupsToCoverTokenGap(
-    groupTokenEstimates,
-    split.groups.length - 1,
-    remainingTokenGap,
-  );
-  const nextSelection = selectCompactEntries({
-    entries: input.entries,
-    minimumGroupsToPreserve: 1 + additionalGroupsToPreserve,
-    trigger: input.trigger,
-  });
-  return hasEnoughRuntimeEntriesToCompact(nextSelection.entriesForSummary) ? nextSelection : null;
+  const next = selectFromSplit(split, kept + move);
+  return hasEnoughRuntimeEntriesToCompact(next.entriesForSummary) ? next : null;
 }
 
 export function getRuntimeEntriesToSummarize(
@@ -226,6 +236,11 @@ export function estimateRuntimeEntryTokens(
   return estimateMessageTokens(providerMessages);
 }
 
+function compactRetryLogContext(context: TraceContext) {
+  // 保持 runtime/deps 的优先级：契约投影最后展开 attributes，不能让其中的同名字段覆盖本次 queryId。
+  return { ...traceContextToLogContext(context), queryId: context.queryId };
+}
+
 export function truncateCompactSummaryRequestEntriesAfterPromptTooLong(options: {
   attempt: number;
   cause: unknown;
@@ -236,7 +251,7 @@ export function truncateCompactSummaryRequestEntriesAfterPromptTooLong(options: 
 }): RuntimeMessageEntry[] | null {
   if (options.attempt >= MAX_COMPACT_PROMPT_TOO_LONG_RETRIES) {
     options.logger?.warn("Compact summary prompt was too long; retry limit reached", {
-      ...traceContextToLogContext(options.traceContext),
+      ...compactRetryLogContext(options.traceContext),
       attempt: options.attempt,
       event: "compact.prompt_too_long.retry_limit",
       maxAttempts: MAX_COMPACT_PROMPT_TOO_LONG_RETRIES,
@@ -251,12 +266,10 @@ export function truncateCompactSummaryRequestEntriesAfterPromptTooLong(options: 
     options.cause,
     { retry: options.attempt > 0, useMidConversationSystem: options.useMidConversationSystem },
   );
-  if (!truncated) {
-    return null;
-  }
+  if (!truncated) return null;
 
   options.logger?.warn("Compact summary prompt was too long; retrying with older rounds dropped", {
-    ...traceContextToLogContext(options.traceContext),
+    ...compactRetryLogContext(options.traceContext),
     attempt: options.attempt + 1,
     droppedMessages: truncated.droppedMessages,
     event: "compact.prompt_too_long.retry",
@@ -269,23 +282,17 @@ export function truncateCompactSummaryRequestEntriesAfterPromptTooLong(options: 
 }
 
 function splitRuntimeEntriesForCompactSelection(
-  inputEntries: readonly RuntimeMessageEntry[],
+  entries: readonly RuntimeMessageEntry[],
   trigger: CompactTrigger,
-): {
-  bodyEntries: RuntimeMessageEntry[];
-  groups: RuntimeMessageEntry[][];
-  prefixEntries: RuntimeMessageEntry[];
-  shouldPreserveRecent: boolean;
-} {
+) {
   // 分组和预估只读；真正返回给摘要、保留段的条目才各拷贝一次。
-  const prefixCount = countContextPrefixMessages(inputEntries);
-  const prefixEntries = inputEntries.slice(0, prefixCount);
-  const bodyEntries = inputEntries.slice(prefixCount);
-
+  const prefixCount = countContextPrefixMessages(entries);
+  const bodyEntries = prefixCount ? entries.slice(prefixCount) : entries;
   return {
+    entries,
     bodyEntries,
     groups: groupRuntimeEntriesByCompactRound(bodyEntries),
-    prefixEntries,
+    prefixEntries: entries.slice(0, prefixCount),
     shouldPreserveRecent: preservesCompactTail(trigger),
   };
 }
@@ -306,81 +313,19 @@ function safeGroupCount(
   requireClosedTail: boolean,
 ): number {
   if (requestedGroups <= 0) return 0;
-  const ends: number[] = [];
+  const groupEnds = new Map<number, number>();
   let end = 0;
   for (let index = 0; index < requestedGroups; index++) {
     end += groups[index]!.length;
-    ends.push(end);
+    groupEnds.set(end, index + 1);
   }
-  const cutoff = safeCutoff(
-    entries.map((entry) => (isRuntimeAttachmentEntry(entry) ? { role: "user" } : entry.message)),
-    end,
-    {
-      assistantGroupKey: (index) => runtimeEntryCompactGroupKey(entries[index]!),
-      groupEnds: new Set(ends),
-      requireClosedTail,
-    },
-  );
-  return ends.indexOf(cutoff) + 1;
-}
-
-function countRecentGroupsToPreserveAfterPromptTooLong(
-  groupsForSummary: readonly RuntimeMessageEntry[][],
-  promptTooLongCause: unknown,
-  options: { useMidConversationSystem?: boolean } = {},
-): number {
-  const tokenGap = getPromptTooLongTokenGap(promptTooLongCause);
-  if (tokenGap === undefined) {
-    return 1;
-  }
-
-  const groupTokenEstimates = estimateCompactGroupTokens(groupsForSummary, {
-    useMidConversationSystem: options.useMidConversationSystem,
+  const cutoff = safeCutoff(runtimeCompactMessages(entries), end, {
+    assistantGroupKey: (index) => runtimeEntryCompactGroupKey(entries[index]!),
+    groupEnds,
+    requireClosedTail,
+    requireCallNames: true,
   });
-  return countRecentGroupsToCoverTokenGap(groupTokenEstimates, groupsForSummary.length, tokenGap);
-}
-
-function countRecentGroupsToCoverTokenGap(
-  groupTokenEstimates: readonly number[],
-  groupCount: number,
-  tokenGap: number,
-): number {
-  if (tokenGap <= 0 || groupCount <= 0) {
-    return 0;
-  }
-
-  let tokensCovered = 0;
-  let groupsCovered = 0;
-  for (let index = groupCount - 1; index >= 0; index -= 1) {
-    tokensCovered += groupTokenEstimates[index] ?? 0;
-    groupsCovered += 1;
-    if (tokensCovered >= tokenGap) break;
-  }
-
-  if (groupsCovered >= groupCount - 1) {
-    return Math.max(1, Math.floor(groupCount / 2));
-  }
-  return Math.max(1, groupsCovered);
-}
-
-function estimateCompactGroupTokens(
-  groups: readonly RuntimeMessageEntry[][],
-  options: { useMidConversationSystem?: boolean } = {},
-): number[] {
-  return groups.map((group) =>
-    estimateRuntimeEntryTokens(group, {
-      useMidConversationSystem: options.useMidConversationSystem,
-    }),
-  );
-}
-
-// 前缀也会发送给模型。旧版 user 回执可能以 <system-reminder> 起头，不能被前缀识别吞掉，
-// 也不能让错误角色的声明或回执绕过正文的有序配对校验。
-function hasSafeCompactPrefix(entries: readonly RuntimeMessageEntry[]): boolean {
-  return scanToolPairs(
-    entries.map((entry) => (isRuntimeAttachmentEntry(entry) ? { role: "user" } : entry.message)),
-    {},
-  ) === "closed";
+  return groupEnds.get(cutoff) ?? 0;
 }
 
 function truncateRuntimeEntriesForCompactRetry(
@@ -388,16 +333,13 @@ function truncateRuntimeEntriesForCompactRetry(
   promptTooLongCause: unknown,
   options: { retry: boolean; useMidConversationSystem?: boolean },
 ): { entries: RuntimeMessageEntry[]; droppedMessages: number } | null {
-  const index = countContextPrefixMessages(entries);
-  const prefixEntries = entries.slice(0, index);
-  if (!hasSafeCompactPrefix(prefixEntries)) return null;
-  const prefix = prefixEntries.map(cloneRuntimeEntry);
-  let candidates = entries.slice(index);
+  // 重试后缀将直接发出，连末尾在途调用也不允许。不能先克隆或按组估算再发现损坏。
+  if (!isSafeRuntimeCompactHistory(entries, true)) return null;
+  const prefixCount = countContextPrefixMessages(entries);
+  const first = entries[prefixCount];
   // 首次请求没有合成标记；不能因用户输入与标记同文就额外丢掉一整轮。
-  if (options.retry && candidates[0] && isCompactPromptTooLongRetryMarker(candidates[0])) {
-    candidates = candidates.slice(1);
-  }
-
+  const skipMarker = options.retry && first && isCompactPromptTooLongRetryMarker(first);
+  const candidates = entries.slice(prefixCount + (skipMarker ? 1 : 0));
   const groups = groupRuntimeEntriesByCompactRound(candidates);
   if (groups.length < 2) return null;
 
@@ -405,30 +347,24 @@ function truncateRuntimeEntriesForCompactRetry(
   let dropCount = 0;
   if (tokenGap !== undefined) {
     let droppedTokens = 0;
-    for (const group of groups) {
-      droppedTokens += estimateRuntimeEntryTokens(group, {
-        useMidConversationSystem: options.useMidConversationSystem,
-      });
-      dropCount += 1;
-      if (droppedTokens >= tokenGap) break;
+    while (dropCount < groups.length - 1 && droppedTokens < tokenGap) {
+      droppedTokens += estimateRuntimeEntryTokens(groups[dropCount]!, options);
+      dropCount++;
     }
   } else {
-    dropCount = Math.max(1, Math.floor(groups.length * 0.2));
+    dropCount = Math.max(1, Math.floor(groups.length * MANUAL_RETRY_DROP_RATIO));
   }
 
   // 摘要重试与首次选组共享配对截止。不能前进时停止，不能为满足 token gap 跨越安全边界。
-  dropCount = safeGroupCount(candidates, groups, Math.min(dropCount, groups.length - 1), true);
+  dropCount = safeGroupCount(candidates, groups, dropCount, true);
   if (dropCount < 1) return null;
-
-  const sliced = groups.slice(dropCount).flat().map(cloneRuntimeEntry);
-  if (sliced.length === 0) return null;
-
-  // 新增或沿用一个标记都不改变实际丢弃数。
-  const droppedMessages = candidates.length - sliced.length;
-  if (runtimeEntryRole(sliced[0]!) === "assistant") {
+  let droppedMessages = 0;
+  for (let index = 0; index < dropCount; index++) droppedMessages += groups[index]!.length;
+  const prefix = entries.slice(0, prefixCount).map(cloneRuntimeMessageEntry);
+  if (runtimeEntryRole(candidates[droppedMessages]!) === "assistant") {
     prefix.push({ message: { role: "user", content: COMPACT_PROMPT_TOO_LONG_RETRY_MARKER } });
   }
-  return { entries: [...prefix, ...sliced], droppedMessages };
+  return { entries: prefix.concat(candidates.slice(droppedMessages).map(cloneRuntimeMessageEntry)), droppedMessages };
 }
 
 function isCompactPromptTooLongRetryMarker(entry: RuntimeMessageEntry): boolean {
@@ -501,10 +437,6 @@ function parsePromptTooLongTokenGap(message: string): number | undefined {
     return undefined;
   }
   return Math.ceil(actual - limit);
-}
-
-function cloneRuntimeEntry(entry: RuntimeMessageEntry): RuntimeMessageEntry {
-  return cloneRuntimeMessageEntry(entry);
 }
 
 function runtimeEntryRole(entry: RuntimeMessageEntry): "system" | "user" | "assistant" | "tool" {

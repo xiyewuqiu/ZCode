@@ -3,7 +3,7 @@ import { parseParams, type ZCodeProtocolAgentServerContext } from "./server-type
 
 /**
  * ModelIO 写盘策略是 App 全局偏好，但每个 resident session 持有独立 adapter。
- * 因此协议层同时缓存偏好供未来 session 继承，并立即更新已有 session，避免新旧任务行为分裂。
+ * 因此协议层同时缓存偏好供后续创建的 session 继承，并立即更新已有 session，避免新旧任务行为分裂。
  */
 export async function updateModelIoPreferences(
   context: ZCodeProtocolAgentServerContext,

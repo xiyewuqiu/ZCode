@@ -166,7 +166,7 @@ resume   [0] user U1 / [1] assistant A1            / [2] user U2                
 
 实现与验证结果：
 
-- 持久化沿用 `todo_reminder` 范式（`runtime/methods/turn-loop.ts`）：`addAttachment` 之后调用 `persistSyntheticUserNoticeForSession`，`visibility` 用默认 `model-only`，不进用户可见时间线。
+- 持久化沿用 `todo_reminder` 范式（`runtime/methods/turn/input-attachments.ts`）：`addAttachment` 之后调用 `persistSyntheticUserNoticeForSession`，`visibility` 用默认 `model-only`，不进用户可见时间线。
 - hydration 侧无需改动：`isRestorableSystemReminderAttachmentSource` 只校验 `isMeta` + `provider_visible` + channel 非 real_user/tool_result，`plugin_reference` 已满足。
 - focused tests 已逐条比较热会话与 hydration 后的 runtime entries / provider messages，并断言 provider 顺序固定为 `user → system plugin_reference`、缓存断点仍落在真实 user、持久化 notice 不进入 UI transcript。
 - 迁入 persisted 后 reminder 依通用 compact 语义进入压缩输入；compact boundary 之后由摘要形成新的稳定前缀，store 中的原始 notice 不改写。

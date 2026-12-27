@@ -107,6 +107,11 @@ function rewindProjection(dbPath: string, id: SessionId, entry?: { seq: number; 
   }
 }
 
+// 修复原因（2026-12-27）：任意进程告警都能命中空断言，必须辨认提交后维护失败的专用告警码。
+function expectCompactionWarning(warning: unknown): void {
+  expect(warning).toHaveBeenCalledWith(expect.any(String), { code: "SESSION_JOURNAL_COMPACTION" });
+}
+
 describe("session journal persistence", () => {
   it("distinguishes a torn UTF-8 string from corruption after an otherwise valid header", async () => {
     const root = await createTempRoot("journal-prefix");
@@ -145,6 +150,72 @@ describe("session journal persistence", () => {
     }
   });
 
+  it("preserves an impossible batch tail and repairs only prefixes the writer can finish", async () => {
+    const root = await createTempRoot("journal-batch-prefix");
+    const dbPath = join(root, "db.sqlite");
+    const rootDir = join(root, "session-journal");
+    const store = await SqliteSessionStore.open({ dbPath });
+    const id = await createSession(store, root, "batch-prefix");
+    store.close();
+    const paths = getSessionJournalPaths(rootDir, id);
+    const before = await readFile(paths.journal);
+    const snapshot = await readFile(paths.snapshot);
+    const position = projection(dbPath, id);
+    expect(position?.seq).toBe(1);
+    createSessionJournal({ rootDir }).appendEntry(id, [{ kind: "message.remove", messageID: "removed" }],
+      42, { id: "批次\u0001", index: 10, size: 12 });
+    const line = (await readFile(paths.journal)).subarray(before.length, -1);
+    const text = line.toString("utf8");
+    const header = text.slice(0, text.indexOf(',"batch":'));
+    const damaged = Buffer.concat([before, Buffer.from(`${header},"batch":{"id":null,`)]);
+    await writeFile(paths.journal, damaged);
+    await expect(SqliteSessionStore.open({ dbPath })).rejects.toThrow(/journal/i);
+    expect(await readFile(paths.journal)).toEqual(damaged);
+    expect(await readFile(paths.snapshot)).toEqual(snapshot);
+    expect(projection(dbPath, id)).toEqual(position);
+
+    const batchID = `${header},"batch":{"id":`;
+    const index = `${batchID}"b","index":`;
+    const size = `${index}10,"size":`;
+    const removeID = text.slice(0, text.indexOf('"removed"'));
+    for (const tail of [
+      `${batchID}n`, `${batchID}null`, `${batchID}7,`, `${batchID}""`, `${batchID}"bad\\/`,
+      `${index}-`, `${index}-1,`, `${index}1.`, `${index}1e`, `${index}9007199254740991`,
+      `${size}0`, `${size}1}`, `${size}10}`, `${size}9007199254740992`,
+      `${index}9007199254740990,"size":8`, `${removeID}n`, `${removeID}-`,
+    ]) {
+      const bytes = Buffer.concat([before, Buffer.from(tail)]);
+      await writeFile(paths.journal, bytes);
+      expect(() => createSessionJournal({ rootDir }).loadSessionState(id), tail).toThrow(/journal/i);
+      expect(await readFile(paths.journal)).toEqual(bytes);
+    }
+
+    // 从实际编码字节截取，覆盖 UTF-8、JSON 转义、数字、删除 ID 和摘要尚未写完的情况。
+    const cutInside = (marker: string, bytes: number) => {
+      const start = line.indexOf(marker);
+      expect(start, marker).toBeGreaterThan(0);
+      return line.subarray(0, start + bytes);
+    };
+    for (const tail of [
+      cutInside("批次", 1), cutInside("\\u0001", 4), cutInside("10,", 1),
+      cutInside("removed", 2), line.subarray(0, -1),
+    ]) {
+      await writeFile(paths.journal, Buffer.concat([before, tail]));
+      expect(createSessionJournal({ rootDir }).loadSessionState(id)?.interruptedTail).toEqual(tail);
+    }
+    // index=10 时 size=1 尚可续写成 12，不能在末位数字之前按完整批次拒绝。
+    await writeFile(paths.journal, Buffer.concat([before, cutInside("12}", 1)]));
+    const reopened = await SqliteSessionStore.open({ dbPath });
+    try {
+      expect(await readFile(paths.journal)).toEqual(before);
+      expect(projection(dbPath, id)).toEqual(position);
+      await reopened.updateSession({ id, title: "continued" });
+      expect(projection(dbPath, id)?.seq).toBe(2);
+    } finally {
+      reopened.close();
+    }
+  });
+
   it("never replaces an old log that changed after the snapshot was published", async () => {
     const root = await createTempRoot("journal-replace-race");
     const dbPath = join(root, "db.sqlite");
@@ -158,7 +229,7 @@ describe("session journal persistence", () => {
     } });
     try {
       await createSession(store, root, id);
-      expect(warning).toHaveBeenCalled();
+      expectCompactionWarning(warning);
       expect((await readFile(paths.journal, "utf8")).endsWith('\n{"version":1,')).toBe(true);
       expect(projection(dbPath, id)?.seq).toBe(1);
     } finally {
@@ -201,7 +272,7 @@ describe("session journal persistence", () => {
       db.prepare("update session set title = 'newer' where id=?").run(id);
       journal.loadSessionState(id);
       compactProjectedJournals(db, journal, [id]);
-      expect(warning).toHaveBeenCalled();
+      expectCompactionWarning(warning);
       expect(await readFile(paths.journal)).toEqual(bytes);
       expect(projection(dbPath, id)?.seq).toBe(2);
     } finally {
@@ -441,9 +512,11 @@ describe("session journal persistence", () => {
         appendFileSync(journal, "foreign tail");
         throw new Error("changed");
       });
-      await expect(store.updateSession({ id, title: "not mine" })).rejects.toThrow(/rollback/i);
+      const db = (store as unknown as { db: DatabaseSync }).db;
+      await expect(store.updateSession({ id, title: "not mine" })).rejects.toThrow(/outcome uncertain/i);
       expect((await readFile(journal, "utf8")).endsWith("foreign tail")).toBe(true);
       // 追加尚未返回，外层没有 marker；尾部撤销失败也必须隔离原连接。
+      expect(db.isOpen).toBe(false);
       await expect(store.getSession(id)).rejects.toThrow();
       const observer = new DatabaseSync(dbPath, { readOnly: true });
       try {
@@ -477,7 +550,7 @@ describe("session journal persistence", () => {
     const db = new DatabaseSync(dbPath);
     try {
       compactProjectedJournals(db, journal, [id]);
-      expect(warning).toHaveBeenCalled();
+      expectCompactionWarning(warning);
       expect(await readFile(paths.snapshot)).toEqual(before);
       expect(await readFile(paths.journal, "utf8")).toBe(damaged);
     } finally {
@@ -528,7 +601,7 @@ describe("session journal persistence", () => {
     const sessionID = createSessionId("snapshot-only");
     try {
       await createSession(store, root, sessionID);
-      expect(warning).toHaveBeenCalled();
+      expectCompactionWarning(warning);
       await store.saveMessage(messageInput(sessionID, "next").info);
       expect(projection(dbPath, sessionID)?.seq).toBe(2);
     } finally {
@@ -643,11 +716,16 @@ describe("session journal persistence", () => {
     const lines = (await readFile(paths.journal, "utf8"))
       .split("\n")
       .filter((line) => line.length > 0);
-    expect(lines.length).toBeGreaterThanOrEqual(5);
-    for (const line of lines) expect(decodeJournalEntryLine(line)).not.toBeNull();
+    // 修复原因（2026-12-27）：只数行会漏掉缺序和拆批；六次有效提交各占一条，SQL 水位应绑定最后一条原文。
+    const entries = lines.map(decodeJournalEntryLine);
+    expect(entries.map((entry) => entry?.seq)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(entries.every((entry) => entry?.sessionId === sessionID)).toBe(true);
+    const position = { seq: 6, checksum: entries.at(-1)?.checksum };
+    expect(projection(dbPath, sessionID)).toEqual(position);
 
     const reopened = await SqliteSessionStore.open({ dbPath });
     try {
+      expect(projection(dbPath, sessionID)).toEqual(position);
       expect((await reopened.getSession(sessionID))?.title).toBe("renamed");
       const messages = await reopened.messages({ sessionID });
       expect(messages.map((message) => message.info.id)).toEqual([
@@ -693,11 +771,13 @@ describe("session journal persistence", () => {
       { kind: "message.put", row: crashRow },
       { kind: "session.touch", timeUpdated: 2_000 },
     ]);
-    expect(entry.seq).toBeGreaterThan(1);
+    expect(entry.seq).toBe(4);
+    expect(projection(dbPath, sessionID)?.seq).toBe(3);
 
     for (let pass = 0; pass < 2; pass += 1) {
       const store = await SqliteSessionStore.open({ dbPath });
       try {
+        expect(projection(dbPath, sessionID)).toEqual({ seq: entry.seq, checksum: entry.checksum });
         const messages = await store.messages({ sessionID });
         expect(messages.map((message) => message.info.id)).toEqual([
           createMessageId("before-crash"),
@@ -710,7 +790,7 @@ describe("session journal persistence", () => {
     }
     const reloaded = createSessionJournal({ rootDir }).loadSessionState(sessionID);
     expect(reloaded?.lastSeq).toBe(entry.seq);
-    expect(projection(dbPath, sessionID)).toEqual({ seq: entry.seq, checksum: entry.checksum });
+    expect(reloaded?.entries.at(-1)).toEqual(entry);
   });
 
   it("compacts journal into snapshot when threshold is reached and keeps data readable", async () => {
@@ -739,9 +819,13 @@ describe("session journal persistence", () => {
     const snapshotText = await readFile(paths.snapshot, "utf8");
     expect(snapshotText).toContain("journal-compact-session");
     const journalText = await readFile(paths.journal, "utf8");
-    expect(journalText.split("\n").filter((line) => line.length > 0).length).toBeLessThanOrEqual(1);
+    // 修复原因（2026-12-27）：建会话后六对消息/分片共 13 次提交，阈值为 2；第 13 条不能随快照被截掉。
+    const tail = decodeJournalEntryLine(journalText.trimEnd());
+    expect(tail).toMatchObject({ sessionId: sessionID, seq: 13 });
+    expect(projection(dbPath, sessionID)).toEqual({ seq: 13, checksum: tail?.checksum });
     const journal = createSessionJournal({ rootDir }).loadSessionState(sessionID);
-    expect(journal?.snapshotSeq).toBeGreaterThan(0);
+    expect(journal?.snapshotSeq).toBe(12);
+    expect(journal?.entries).toEqual([tail]);
     expect(journal?.state.messages).toHaveLength(6);
 
     const reopened = await SqliteSessionStore.open({ dbPath });
@@ -779,7 +863,7 @@ describe("session journal persistence", () => {
       try {
         const id = await createSession(store, root, "compact-crash-session");
         expect(projection(dbPath, id)?.seq).toBe(1);
-        expect(warning).toHaveBeenCalled();
+        expectCompactionWarning(warning);
       } finally {
         warning.mockRestore();
         store.close();
@@ -1474,6 +1558,62 @@ describe("session journal persistence", () => {
     await expect(SqliteSessionStore.open({ dbPath })).rejects.toThrow(/boundary/i);
     expect(await readFile(paths.journal)).toEqual(first);
     expect(projection(dbPath, id)?.seq).toBe(2);
+  });
+
+  it("accepts a stale prefix after a second compaction", async () => {
+    const root = await createTempRoot("journal-second-compaction-prefix");
+    const dbPath = join(root, "db.sqlite");
+    const rootDir = join(root, "session-journal");
+    let replaceAttempts = 0;
+    const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    const store = await SqliteSessionStore.open({
+      dbPath,
+      journal: {
+        maxJournalEntries: 1,
+        hooks: {
+          beforeJournalReplace: () => {
+            replaceAttempts += 1;
+            if (replaceAttempts === 2) throw new Error("injected second compaction");
+          },
+        },
+      },
+    });
+    let id: SessionId;
+    try {
+      id = await createSession(store, root, "second-compaction-prefix");
+      await store.updateSession({ id, title: "second" });
+      expectCompactionWarning(warning);
+      expect(projection(dbPath, id)?.seq).toBe(2);
+    } finally {
+      warning.mockRestore();
+      store.close();
+    }
+
+    expect(replaceAttempts).toBe(2);
+    const paths = getSessionJournalPaths(rootDir, id);
+    const lines = (await readFile(paths.journal, "utf8")).trimEnd().split("\n");
+    expect(lines).toHaveLength(1);
+    const boundary = decodeJournalEntryLine(lines[0]!);
+    expect(boundary?.seq).toBe(2);
+    const stale = createSessionJournal({ rootDir }).loadSessionState(id)!;
+    expect(stale.snapshotSeq).toBe(2);
+    expect(stale.snapshotEntryChecksum).toBe(boundary?.checksum);
+    expect(stale.journalEntryCount).toBe(1);
+    expect(stale.entries).toEqual([]);
+
+    const reopened = await SqliteSessionStore.open({ dbPath });
+    try {
+      expect((await reopened.getSession(id))?.title).toBe("second");
+      expect(projection(dbPath, id)).toEqual({ seq: 2, checksum: boundary?.checksum });
+      // 修复原因（2026-12-27）：旧前缀存在不等于还有一笔要回放；下一笔必须紧跟快照边界且与 SQL 同摘要。
+      await reopened.updateSession({ id, title: "third" });
+      const continued = createSessionJournal({ rootDir }).loadSessionState(id)!;
+      expect(continued.entries.map(({ seq }) => seq)).toEqual([3]);
+      expect(continued.state.session?.title).toBe("third");
+      expect(projection(dbPath, id)).toEqual({ seq: 3, checksum: continued.entries[0]?.checksum });
+    } finally {
+      reopened.close();
+    }
   });
 
   it("replays ownership transfers in batch order rather than directory order", async () => {

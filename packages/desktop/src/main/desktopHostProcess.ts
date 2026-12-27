@@ -1,3 +1,10 @@
+/**
+ * Main-only process and IPC adapter.
+ *
+ * The module owns Electron child lifecycle, process-level facts and window
+ * binding handles. Session/task state stays in Host services, SessionResidentHub
+ * and TaskRealtimeBus; no renderer or CLI business projection belongs here.
+ */
 import type {
   BrowserBackendDescriptor,
   HostQuitBlocker,
@@ -39,6 +46,8 @@ import {
   MessageChannelMain,
 } from "electron";
 import { randomUUID } from "node:crypto";
+import { executionSurfaceArg, type LocalExecutionInit } from "#src/local-execution/contract.js";
+import { ensureLocalExecutionProcess, connectLocalExecutionProcess } from "./localExecutionProcess.js";
 import { isAbsolute, join } from "node:path";
 import { BroadcastHub } from "./broadcastHub.js";
 import { bindDatabaseStartupRelay } from "./databaseStartupRelay.js";
@@ -76,6 +85,7 @@ export interface WindowBootstrapOptions {
 }
 
 export interface HostInitMessage {
+  locale?: LocalExecutionInit["locale"];
   browserBackendIdentity?: { id: string; generation: number };
   browserExtensionBackends?: BrowserBackendDescriptor[];
   type: typeof HostMessageTypes.InitLocal;
@@ -195,6 +205,74 @@ export function loadWindow(
   }
 }
 
+type HostLogger = { info: (...args: unknown[]) => void; warn: (...args: unknown[]) => void };
+
+function answerCredentialRequest(
+  child: ElectronUtilityProcess,
+  cipher: ReturnType<typeof createSystemCredentialCipher>,
+  request: Parameters<typeof executeCredentialCipherRequest>[1],
+  logger: HostLogger,
+): void {
+  void executeCredentialCipherRequest(cipher, request).then((reply) => {
+    if (!exitedHostProcesses.has(child)) child.postMessage({ type: HostMessageTypes.CredentialCipherResult, ...reply });
+  }).catch(() => {
+    // 凭据输入和输出绝不进入日志。
+    if (!exitedHostProcesses.has(child)) logger.warn("Host credential reply unavailable");
+  });
+}
+
+/** 不持有首窗闭包，不注册窗口、重挂、广播、目录迁移或原生请求处理器。 */
+function bindExecutionProcess(child: ElectronUtilityProcess, label: string, logger: HostLogger,
+  facts: Pick<Parameters<typeof spawnHostProcess>[3], "hostQuitBlockersMap" | "hostRunningTaskCountMap" |
+    "onCuaOperationStateChanged" | "onCuaOperationStateSourceExited">,
+): void {
+  const cipher = createSystemCredentialCipher({ filePath: getCredentialsFilePath() });
+  const logs = createHostLogRelay(label, logger as Parameters<typeof createHostLogRelay>[1]);
+  function receive(message: unknown): void {
+    if (exitedHostProcesses.has(child)) return;
+    const result = hostResponseMessageSchema.safeParse(message);
+    if (!result.success) return;
+    const data = result.data;
+    switch (data.type) {
+      case HostResponseTypes.CredentialCipherRequest: {
+        const { type: _type, ...request } = data;
+        answerCredentialRequest(child, cipher, request, logger);
+        break;
+      }
+      // 修复原因（2026-12-27）：受管操作和后台执行已移到根，不能因末窗关闭丢失退出阻塞事实。
+      case HostResponseTypes.QuitBlockersChanged:
+        if (data.blockers.length) facts.hostQuitBlockersMap.set(child, data.blockers);
+        else facts.hostQuitBlockersMap.delete(child);
+        break;
+      case HostResponseTypes.AgentRunningTaskCountChanged:
+        if (data.runningTaskCount > 0) facts.hostRunningTaskCountMap.set(child, data.runningTaskCount);
+        else facts.hostRunningTaskCountMap.delete(child);
+        break;
+      case HostResponseTypes.CuaOperationState: facts.onCuaOperationStateChanged?.(child, data); break;
+      case HostResponseTypes.Log: logs.onStructuredLog(data); break;
+      case HostResponseTypes.AgentProcessSpawned: registerHostAgentProcess(label, data); break;
+      case HostResponseTypes.AgentProcessExited: unregisterHostAgentProcess(label, data.pid); break;
+      case HostResponseTypes.AgentProcessReady: markStartupStage("agentReady", { workspacePath: data.workspacePath }); break;
+      case HostResponseTypes.NetworkCaptureBatch: ingestHostNetworkCapture(data.batch, child.pid ?? 0); break;
+      case HostResponseTypes.ResourceUsageSnapshotResult: resolveHostResourceUsageResult(label, data); break;
+    }
+  }
+  child.once("exit", (code) => {
+    exitedHostProcesses.add(child);
+    disposingHostProcesses.delete(child);
+    child.removeListener("message", receive);
+    facts.hostQuitBlockersMap.delete(child);
+    facts.hostRunningTaskCountMap.delete(child);
+    facts.onCuaOperationStateSourceExited?.(child);
+    unregisterHostProcess(label);
+    logs.flushRawLogs();
+    logger.info(`[execution] root exited code=${code}`);
+  });
+  child.on("message", receive);
+  registerHostProcess(label, child);
+  logger.info(`[execution] forked root pid=${child.pid ?? "pending"}`);
+}
+
 export function spawnHostProcess(
   win: BrowserWindow,
   label: string,
@@ -290,8 +368,13 @@ export function spawnHostProcess(
   },
   options?: SpawnHostProcessOptions,
 ): ElectronUtilityProcess {
-  const hostId = randomUUID();
   const windowId = win.webContents.id;
+  if (dependencies.isShuttingDown?.() || dependencies.windowHostProcessMap.has(windowId) ||
+      dependencies.sessionResidentHub?.getHostIdByWindowId(windowId)) {
+    // 窗口表是派生投递地址。Hub 已认领而窗口表尚未发布时也绝不启动第二个 UtilityProcess。
+    throw new Error("Cannot start a second or retiring local host binding");
+  }
+  const hostId = randomUUID();
   const hostLogRelay = createHostLogRelay(
     label,
     dependencies.logger as Parameters<typeof createHostLogRelay>[1],
@@ -316,17 +399,28 @@ export function spawnHostProcess(
     ...(RUNTIME_ZCODE_DEBUG ? [`--inspect-brk=${RUNTIME_ZCODE_DEBUG}`] : []),
     "--no-warnings",
   ];
-  const child = electronUtilityProcess.fork(hostModulePath, [], {
+  const env = {
+    ...buildHostProcessEnv(dependencies.hostProcessLocalEnv),
+    ...buildHostE2ECoverageEnv(),
+    ...compileCacheEnv,
+    ...(process.platform === "darwin" ? { ZCODE_CUA_LAUNCHER_PID: String(process.pid) } : {}),
+  };
+  const hub = dependencies.sessionResidentHub;
+  const execution = hub && ensureLocalExecutionProcess({
+    hub, init: initMessage, env,
+    unavailable: (root) => exitedHostProcesses.has(root) || disposingHostProcesses.has(root) || !!dependencies.isShuttingDown?.(),
+    bindProcess: (root, name) => bindExecutionProcess(root, name, dependencies.logger, {
+      hostQuitBlockersMap: dependencies.hostQuitBlockersMap,
+      hostRunningTaskCountMap: dependencies.hostRunningTaskCountMap,
+      onCuaOperationStateChanged: dependencies.onCuaOperationStateChanged,
+      onCuaOperationStateSourceExited: dependencies.onCuaOperationStateSourceExited,
+    }),
+    dispose: (root, name) => disposeHostProcess(root, name, new WeakMap(), dependencies.logger),
+  });
+  const child = electronUtilityProcess.fork(hostModulePath, execution ? [executionSurfaceArg] : [], {
     serviceName: formatZCodeHostProcessName(label),
     execArgv,
-    env: {
-      ...buildHostProcessEnv(dependencies.hostProcessLocalEnv),
-      ...buildHostE2ECoverageEnv(),
-      ...compileCacheEnv,
-      ZCODE_PROCESS_LABEL: label,
-      // 保留 platform gate。
-      ...(process.platform === "darwin" ? { ZCODE_CUA_LAUNCHER_PID: String(process.pid) } : {}),
-    },
+    env: { ...env, ZCODE_PROCESS_LABEL: label },
   });
 
   // fork 后先登记真实 exit，再安装窗口资源、发送 Init 或把端口交给外部回调。
@@ -447,15 +541,7 @@ export function spawnHostProcess(
 
     if (result.data.type === HostResponseTypes.CredentialCipherRequest) {
       const { type: _type, ...request } = result.data;
-      void executeCredentialCipherRequest(credentialCipher, request)
-        .then((reply) => {
-          if (!exitedHostProcesses.has(child)) {
-            child.postMessage({ type: HostMessageTypes.CredentialCipherResult, ...reply });
-          }
-        })
-        .catch(() => {
-          // Host 已退出时只能放弃回包；任何凭据输入/结果都不得进入日志。
-        });
+      answerCredentialRequest(child, credentialCipher, request, dependencies.logger);
       return;
     }
 
@@ -834,7 +920,23 @@ export function spawnHostProcess(
       dependencies.broadcastHub.register(windowId, child);
       broadcastRegistered = true;
     }
-    dependencies.sessionResidentHub?.registerHost({ hostId, windowId, child });
+    hub?.registerHost({ hostId, windowId, child });
+    if (hub && execution) {
+      if (disposingHostProcesses.has(execution.root)) throw new Error("Local execution root closing");
+      connectLocalExecutionProcess(hub, execution, hostId, child);
+    }
+    // InitLocal 的启动名单最多一项。先登记再同步占位，不能等另一窗的 Worker ready 才去重。
+    // 显式空名单只关闭推测性预热；存储准备仍从真实工作目录启动，不借用其它窗口的连接。
+    const target = initMessage.agentWarmupTargets?.[0] ??
+      (initMessage.agentWarmupTargets === undefined && initMessage.workspacePath ? initMessage : undefined);
+    if (target?.workspacePath && dependencies.sessionResidentHub &&
+        !dependencies.sessionResidentHub.reserveStartupWarmup(hostId, child, {
+          workspacePath: target.workspacePath, workspaceIdentity: target.workspaceIdentity,
+        })) {
+      hostInitMessage.workspacePath = target.workspacePath;
+      hostInitMessage.workspaceIdentity = target.workspaceIdentity;
+      hostInitMessage.agentWarmupTargets = [];
+    }
     if (dependencies.taskRealtimeBus && options?.taskRealtime) {
       dependencies.taskRealtimeBus.registerHost({
         hostId,
@@ -849,27 +951,28 @@ export function spawnHostProcess(
     resourceRegistered = true;
     registerHostProcess(label, child);
     assertStarting();
-    if (options?.attachInitialServicePort === false) {
-      child.postMessage(hostInitMessage);
-    } else {
-      const { port1, port2 } = new MessageChannelMain();
-      initialPort = port1;
-      try {
-        child.postMessage(hostInitMessage, [port2]);
-      } catch (error) {
-        port2.close();
-        throw error;
-      }
-    }
+    // InitLocal 的接收守卫会拒绝任何夹带端口。兼容首屏直送也必须以独立、可撤销的 attachment 交付。
+    child.postMessage(hostInitMessage);
   } catch (error) {
     // Init 尚未成功提交，未交付任何外部端口。与显式退出共用幂等的 Dispose 路径。
-    initialPort?.close();
     disposeHostProcess(child, label, new WeakMap(), dependencies.logger);
     throw error;
   }
 
-  if (initialPort) {
+  if (options?.attachInitialServicePort !== false) {
+    const attachmentId = randomUUID();
     try {
+      const { port1, port2 } = new MessageChannelMain();
+      initialPort = port1;
+      try {
+        child.postMessage({
+          type: HostMessageTypes.AttachServicePort, requestId: randomUUID(), attachmentId,
+          clientMode: "desktop-continuous", scope: { kind: "local" },
+        }, [port2]);
+      } catch (error) {
+        port2.close();
+        throw error;
+      }
       if (options?.onPortReady) {
         options.onPortReady(initialPort);
       } else {
@@ -881,11 +984,10 @@ export function spawnHostProcess(
           [initialPort],
         );
       }
-      // 兼容直接交付首端口的调用方；只有投递成功且仍是原绑定才开放原生能力。
       bindRenderer(win);
     } catch (error) {
-      // Init 已被接收。只关闭未送达的本端，保留同一执行者供 reload 重挂。
-      initialPort.close();
+      // 已初始化的执行者不属于端口交付失败的清理范围。
+      initialPort?.close();
       dependencies.logger.warn(`[spawnHostProcess] initial service port delivery failed (${label})`, error);
     }
     assertStarting();

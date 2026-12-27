@@ -182,6 +182,96 @@ describe("stable fork 到受管 worktree cwd", () => {
     expect(timelineParts[0]!.messageID).toBe(timelineParts[1]!.messageID);
   });
 
+  it("等待父历史时 owner 取消，不提交受管 worktree child", async () => {
+    const { bundles, runtime } = forkRuntime(parentSession());
+    const owner = new AbortController();
+    const cancelled = new Error("fork owner cancelled");
+    runtime.sessionStore.messages = async () => {
+      owner.abort(cancelled);
+      return [user, assistant];
+    };
+    await expect(
+      forkStableConversationAtMessage.call({ ...runtime, shutdownSignal: owner.signal } as never, {
+        goalBoundary: { kind: "none" },
+        sourceCommandId: "cmd-cancel-before-worktree-commit",
+        target,
+        targetCwd: {
+          directory: TARGET_DIRECTORY,
+          projectID: "workspace-source" as never,
+          worktreeCreation: WORKTREE_CREATION,
+        },
+      }),
+    ).rejects.toBe(cancelled);
+    expect(bundles).toHaveLength(0);
+  });
+
+  it.each(["createEvent", "appendEvent", "warn"] as const)(
+    "store 已返回原 child，迟到取消和父事件 %s 失败不反转提交",
+    async (failure) => {
+      const { bundles, runtime } = forkRuntime(parentSession());
+      const owner = new AbortController();
+      const existing = "sess_existing_worktree" as SessionId;
+      const persist = runtime.sessionStore.commitForkBundle;
+      runtime.sessionStore.commitForkBundle = async (bundle) => {
+        const child = await persist(bundle);
+        owner.abort();
+        return { ...child, id: existing };
+      };
+      const parent = {
+        ...runtime,
+        shutdownSignal: owner.signal,
+        createEvent: () => {
+          if (failure === "createEvent") throw new Error("event creation failed");
+          return { type: "session.forked" };
+        },
+        appendEvent: async () => {
+          throw new Error("event append failed");
+        },
+        logger: {
+          warn() {
+            if (failure === "warn") throw new Error("warning sink failed");
+          },
+        },
+      };
+      const result = await forkStableConversationAtMessage.call(parent as never, {
+        goalBoundary: { kind: "none" },
+        sourceCommandId: "cmd-existing-worktree",
+        target,
+        targetCwd: {
+          directory: TARGET_DIRECTORY,
+          projectID: "workspace-source" as never,
+          worktreeCreation: WORKTREE_CREATION,
+        },
+      });
+      expect(bundles).toHaveLength(1);
+      expect(bundles[0]!.child.directory).toBe(TARGET_DIRECTORY);
+      expect(result.forkedSessionId).toBe(existing);
+    },
+  );
+
+  it("store 结果不明时保留原错误，不补提、不发送父事件", async () => {
+    const { bundles, runtime } = forkRuntime(parentSession());
+    const unknown = new Error("fork acknowledgement unavailable");
+    let events = 0;
+    runtime.sessionStore.commitForkBundle = async (bundle) => {
+      bundles.push(bundle);
+      throw unknown;
+    };
+    runtime.appendEvent = async () => {
+      events++;
+      return undefined;
+    };
+    await expect(
+      forkStableConversationAtMessage.call(runtime as never, {
+        goalBoundary: { kind: "none" },
+        sourceCommandId: "cmd-unknown-commit",
+        target,
+      }),
+    ).rejects.toBe(unknown);
+    expect(bundles).toHaveLength(1);
+    expect(events).toBe(0);
+  });
+
   it("不带 targetCwd 时 child 原样沿用父会话目录身份与权限，不追加 worktree 标记", async () => {
     const parent = parentSession();
     const { bundles, runtime } = forkRuntime(parent);

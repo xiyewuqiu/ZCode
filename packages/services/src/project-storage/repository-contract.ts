@@ -123,8 +123,8 @@ export interface ProjectRepositoryContract {
   readTaskCwd(task: ProjectTaskRef): string | null;
   /**
    * 撤销一条尚无 CLI 事实的创建预留及其创建回执（worktree 创建失败后"放弃"或"不使用 worktree"，
-   * docs/git/worktree.md §3.5）。released = 已撤销；absent = 没有这一行；kept = 行已有 CLI 事实
-   * （会话已存在），不删除。
+   * docs/git/worktree.md §3.5）。released = 已撤销；absent = 无行，不动回执；kept = 非本 Host 的行、
+   * 已有事实、删除墓碑或待处理的删除命令等受保护的行，不撤销预留或回执。
    */
   releaseReservedTask(input: { task: ProjectTaskRef }): "released" | "absent" | "kept";
   /**

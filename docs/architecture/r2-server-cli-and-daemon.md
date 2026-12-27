@@ -7,6 +7,7 @@
 - 本阶段目标：交付可独立安装、可后台运行、与 UI 生命周期解耦的 ZCode Server CLI
 - 本文定位：R2 的实现规格和边界；可执行测试补充见 [R2 lifecycle test plan](./r2-server-cli-and-daemon-test-plan.md)
 - R2 不切换 Desktop 的生产远程连接主链
+- Wave 3.1 桌面本地执行服务见[本地执行组合根](../specs/local-runtime-composition.md)：`Main → 无窗 UtilityProcess ← 各窗口隔离的执行连接`。它复用 Core 的本地服务工厂，不借用 `standalone-server` 的 Source 身份、控制 socket 或安装锁。关闭、重载和崩溃窗口只影响该端连接；显式退出应用才排空桌面根。验收时应同时检查 `serve --daemon` 及其发现、停止仍只管理原 Server 实例，不能互相接管。
 
 本文基于：
 
@@ -48,7 +49,7 @@ R2 不交付：
 | Web / WS             | R2 实现并验证 Core 的 HTTP/WS ingress；具体远程 Transport 留给后续阶段                                                                                                                                                                                                                                                                                                                                                                                                              |
 | 数据目录             | 复用 `getZCodeDataRootDir()` 和 `ZCODE_DATA_BASE_DIR`；标准目录为 `<dataRoot>/server`。OS service 必须携带内部参数 `--server-root <absolute-path>`，不得依赖注册时 shell 的环境                                                                                                                                                                                                                                                                                                     |
 | Node runtime         | 沿用现有远端资产流程的 Node `v22.16.0`；Server CLI 不依赖系统 Node 或 Electron Node                                                                                                                                                                                                                                                                                                                                                                                                 |
-| 崩溃策略             | 5 次/5 分钟预算，退避 1、2、4、8、16 秒；超出后进入 `crash-loop-stopped`。ready 的 Core 连续 6 个 heartbeat 周期无 IPC 消息时由 Supervisor SIGKILL，按崩溃处理（§4.2 Core 活性）                                                                                                                                                                                                                                                                                                    |
+| 崩溃策略             | 5 次/5 分钟预算，退避 1、2、4、8、16 秒；超出后进入 `crash-loop-stopped`。ready 的 Core 连续 6 个 heartbeat 周期无有效 IPC 消息时，有已知活动只告警，无已知活动才由 Supervisor SIGKILL 并按崩溃处理（§4.2 Core 活性） |
 | Task 恢复            | Core 崩溃或更新后，运行中的 Task 中断，不自动恢复或重放输入                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | stop                 | 停止当前实例，但保留自启动注册                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | uninstall            | 停止实例、移除服务注册、删除 ZCode 自有数据；Workspace/Repo/用户文件不删除                                                                                                                                                                                                                                                                                                                                                                                                          |
@@ -158,7 +159,7 @@ Core 通过私有 child IPC 发送：
 - `ready`：监听地址、端口、Core 版本和实例 generation；
 - `heartbeat`：单调递增时间戳和运行任务数量；ready 后每 `CORE_HEARTBEAT_INTERVAL_MS`（10 秒）一次，是 Core 定期发出的活性消息（判定规则见 [Core 活性](#core-活性)）；
 - `task-activity`：运行任务数量发生变化时的只读更新；
-- `shutdown-ack`：资源释放完成；
+- `shutdown-ack`：资源释放完成。普通显式 `shutdown` 兼容无字段的旧确认，Supervisor 仍等进程终态；`shutdown-if-idle` 必须在发送前订阅当前 child 的原始 IPC，仅接受本次 `generation + requestId` 的确认，不能经通用消息解析丢掉字段。仅收到 ACK、仅收到 `exit` 消息、无 ACK 的进程退出、非零退出或信号终止都不能提交更新。明确拒绝恢复 ready；结果不明保留锁与 `stop-failed`，迟到终态只清理原 child。
 - `fatal`：不可恢复错误摘要；Core 随后退出时 Supervisor 把它保留在 `lastExitReason` 中（见 §7.1 `serve --daemon` 失败详情）；
 - `exit`：Core 主动或异常退出原因。
 
@@ -168,7 +169,7 @@ Core 进程存活不等于 Core 可用。Core 的事件循环被同步工作占�
 不响应握手，也执行不了 JS 层的 SIGTERM 处理。Supervisor 负责发现这种状态并恢复
 （ZCT-2113570821476302848：远端 Core 卡死后 status 一直是 ready，只能人工 `kill -9`）：
 
-- 只在 `ready` 状态检查。每个 heartbeat 周期检查一次；当前 Core 发来任何 IPC 消息，计数清零。
+- 只在 `ready` 状态检查。每个 heartbeat 周期检查一次；当前 Core 的有效生命周期消息重置计数，不能用错代或无效消息保活。
 - 连续 `CORE_UNRESPONSIVE_HEARTBEAT_PERIODS`（6）个周期没有消息，判定 Core 无响应。最后一份快照仍有活动时保留进程并告警，不能靠沉默清零任务；收到有效消息重新计数。无已知活动时沿用故障恢复：Supervisor 对当前 Core 发 SIGKILL，`lastExitReason` 带 `core unresponsive` 摘要。不发 SIGTERM，因为卡住的事件循环执行不了它。此机制不是更新的超时兜底。
 - Core 退出后按普通崩溃处理：计入 crash budget，按 1/2/4/8/16 秒退避重启；运行中的 Task 中断（R2-CLI-07）。
 - 按周期计数，不比较时钟。Supervisor 自身被挂起（主机休眠、SIGSTOP、VM 暂停）时检查不执行，
@@ -178,7 +179,7 @@ Core 进程存活不等于 Core 可用。Core 的事件循环被同步工作占�
 
 ```text
 Core 事件循环卡住 ──X── heartbeat
-Supervisor（ready）：每 10 秒检查，无消息则计数 +1 ── 连续 6 次 ──> SIGKILL Core
+Supervisor（ready）：每 10 秒检查，无消息则计数 +1 ── 连续 6 次，无已知活动 ──> SIGKILL Core
   Core exit ──> crashed ──> crash budget 退避 ──> 新 Core ready ──> status 带新端口
 Desktop probe / serve --daemon 读到新端口 ──> 握手成功
 ```
@@ -621,7 +622,7 @@ serve --daemon ── status ──> stop-failed + pid:null ── stop ──> 
                           └> stop-failed + pid≠null ──────────────────────────────> 沿用锁冲突失败
 ```
 
-Supervisor 的 `stop`、`apply-update`、`confirm-uninstall` 共用一个生命周期 operation gate。
+Supervisor 的 `stop`、`apply-update`、私有 `stop-for-update`、`confirm-uninstall` 共用一个生命周期 operation gate。
 同类幂等 stop 可复用当前 Promise；其他并发写操作立即返回 retryable `operation-in-progress`，不排队。
 Core IPC listener 必须绑定具体 child 与 generation，非当前 child 的消息全部丢弃；Core 终止或换代时
 清空 host、port、startedAt 与 runningTaskCount，不能让已中断任务继续污染下一代 guard。
@@ -633,9 +634,12 @@ Supervisor（ready child + generation + requestId）→ probe-update-idle
   Core：拒绝在途 RPC / 会话或 worktree 活动 → 暂封两类 WS 新调用 → probeAgentHostIdle
       → 复核同一请求、活动没有换代 → 回传本次结果；肯定回执保持封口
   Supervisor：复核 child、代际、请求、状态和活动 → shutdown-if-idle（同代同请求）
-  Core：复核预约、活动版本与 Worker 空闲 → 同步封写 → 排空连接、在途调用及服务 → shutdown-ack → exit
-  Supervisor：收到排空确认和正常终态才切版本；忙、异常、断连、超时、换代不授权，按原请求撤销
+  Core：复核预约、活动版本、服务调用版本与 Worker 空闲 → 同步封写 → 关闭 HTTP/WS、等注销与在途调用 → 释放服务 → shutdown-ack → exit
+  Supervisor：同一 child、同代、同请求，期限内收到 ACK → 同一进程正常 exit/close → 才允许切版本
 ```
+
+- 探测、预约和条件停止均按单调时间复核截止点，不能因定时器回调尚未调度而接受过期证明。确认前 IPC 断连、子进程报错或终态先到，后续 ACK 不得补票；确认后正常断连仍须等真实终态。条件停止回调必须明确返回成功，启动替代进程、发送完成或仅收到 ACK 都不算退出。普通停止只识别无参数 ACK，不复用前次条件确认，显式停止仍以进程终态为准。
+- 停机时先拒绝新请求，两个 WS 入口共用同一准入门。先收拢所有连接的注销，再等待在途 RPC、异步注销和服务释放；WS 的关闭帧宽限只约束网络连接，不是工作排空期限。已 ready 的候选版本回滚也不能把新接入的工作当成空闲；未 ready 但已经报告活动的 Core 不得因 ready 超时被强停。
 
 - 条件停机仅走私有 IPC。Core 预约有界，取消、回执发送失败或过期释放原预约；新旧请求不能互相解锁。第一次回执后发生的新活动（包括开始又结束的工作和连接异步注销）也使证明失效；最后一次复核和封写之间不让出事件循环。拒绝保持原服务，不能补发普通 `shutdown`，也不启动强杀预算。条件停机结果不明且未见进程终态时进入 `stop-failed`，保留锁与 child；清理失败报告 `fatal` 而非成功 ack，不切版本。在线卸载确认同样先保护现存 Core，空闲拒绝不得应答成功。普通显式 `stop`、整树 `restart`、`--force` 和失去父进程的退出语义不变。
 - Supervisor 同实例并发启动只取得一次锁，重启退避、进程事件与定时器均绑定本代；候选和回滚期间由更新流程独占启动，不并行自动重启。初次启动由 CLI 等 ready，崩溃自动重启也有 ready 预算。同步启动异常、监听失败、`error + close` 和重复终态可诊断且只结算一次；`fatal` 后的 ready 不生效。Core 初始化期间先监听停止和断连，收到后不再宣告 ready；HTTP 停止先拒绝新连接，连接注销同步封写，等待实际排空后才释放服务。活动跟踪只接受当前 Worker 的订阅与对应 turn 终态。
@@ -645,6 +649,21 @@ Supervisor（ready child + generation + requestId）→ probe-update-idle
 1. 并发 start、退避中 stop、自动重启同步抛错或一直未 ready、候选崩溃后回滚慢于退避：至多一个 Core；旧 child 的多次 error、close、ready、活动和旧定时器不改写新代或多扣预算。
 2. 启动中断连、端口占用、半初始化失败、重复停止、断线注销未返回、服务释放失败：不提前 ready/ack，不跳过后续清理；失败原因符合 status 的 500 字符上限。
 3. 零 turn 但 Worker 忙、回执后出现工作又结束、探测被取消或超时、旧 Core 无应答：不强退、不换指针、不锁死后续请求；两类 WS 均不能越过封写。匹配的空闲证明、成功排空和进程终态才放行；显式强制更新不要求对端支持新消息。
+4. 同一 Core 进程同代、同 server root / 数据根的并发或重复启动复用同一次启动与同一套监听和回查绑定；不同代或不同环境拒绝，关闭中不得返回旧 ready。服务实例仍由 `createServerHostServices` 装配并裁决复用，不跨进程、跨 Source 或借用 Desktop Host。停机确认必须匹配本次 generation 与 requestId，单有 exit、陈旧确认、清理失败或零计数均不能替代。
+5. 在真实 Supervisor 停机入口注入同 PID 不同 child、错代、旧请求、无参数 ACK、先断连后 ACK、已 ACK 未退出、非零或信号退出、截止后才送达的 IPC 与终态：均不提交、不补发普通停止。相同请求正常 ACK 后断连并正常退出只放行一次；明确忙拒绝恢复 ready，显式 stop 仍等终态。服务调用在两次探测间进出、最后一个连接异步注销尚未完成或失败时，不得提前发成功确认。
+
+6. 经实际 handoff 和回滚入口验证：候选已接单、旧端不支持、错误确认、换代、控制超时或锁仍被持有，不得补发 `stop`、回写旧指针或拉起替代进程。匹配确认后仍要等同代新 `stopped` 和锁释放；显式 `stop` 仍走原路径。
+
+**跨 Supervisor 的自动交接和回滚**：`apply-update` 的空闲证明（或其显式 `--force` 授权）不能代替候选接单后的新证明。两个自动停止点都使用独立私有命令，不能在 `stop` 上附加旧端会忽略的字段。CLI 持有 update.lock，Supervisor 仍是 Core 停机的唯一所有者；控制请求按原 id 关联，条件停止另取本次 Core 请求 id。控制等待另计一次探测预算，停止落盘和释放锁沿用统一等待上限。
+
+```text
+CLI → stop-for-update（持锁进程、目标 release、实时 generation）
+    → Supervisor 生命周期门 → 本代 ready Core 重新探测 → 条件 ACK + 正常终态
+    → 回传同代停机确认 → 落盘 stopped → 关闭 control → 释放 data-root 锁
+    → CLI 核实同代新快照且锁已释放 → 启目标 / 回滚时先恢复旧指针再启旧版
+```
+
+首停失败直接报错，不再以回滚名义尝试第二次停止。启动器超时或异常终止时不能假定其派生进程已收口；交接中缺锁、失联或仅有旧 stopped 均不能证明停机。回滚停止未确认时保留当前指针，不启动旧版。
 
 `serve --daemon` 的启动 owner 只有 OS service。descriptor 的命令必须指向 data root 下的稳定入口
 `<serverRoot>/bin/zcode`（Windows 为 `zcode.cmd`），参数固定包含 `serve --supervisor --service-entry
@@ -749,7 +768,7 @@ canonical server root 和 installation id。`uninstall` 只有在 `realpath` 后
   - 实现（2026-10-20）：锁缺失或 stale 即“未运行”，输出 stopped 状态（Supervisor 死前残留的 ready 快照不原样输出）；
     control 不可达时按此刻的 status 判定（与不带 `--wait` 的 `stop` 共用同一兜底）：已是 `stopped` 视为另一次停止
     正在收尾，只等锁释放；锁仍被持有却没有 status 快照（Supervisor 首次启动中）按原错误失败；等待期间出现比基线新的 `stop-failed`
-    立即失败，不再等满 20 秒。这些规则在共享的停止等待函数中，update handoff 与 `serve --daemon` 的停止步骤同样适用。
+    立即失败，不再等满 20 秒。`serve --daemon` 的普通停止步骤同样适用；自动更新交接和回滚只复用停止等待，不使用缺锁或 control 不可达的重复停止兜底。
 - `restart`：与 update handoff 一样，由发起命令的 CLI 进程协调，不在持锁的 Supervisor 进程内自举。daemon 在运行时先按
   `stop --wait` 停止现有 Supervisor，未运行时跳过；然后以 current release 执行 `serve --daemon` 并等待 ready。
 - `restart` 保持原启动方式：OS service 继续由服务管理器托管；设置了跳过服务注册环境变量的 WSL、Docker 继续走

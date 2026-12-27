@@ -5,12 +5,14 @@ import { createSessionId, createTurnId, type TurnSteerResult } from "@zcode/cont
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
 import {
+  existingFileTouchIndex,
   FileTouchIndex,
   intersectRanges,
   noteFileTouchConflicts,
+  registerFileTouchSession,
   registerRuntimeFileTouchSession,
-  type FileTouchTarget,
-} from "../src/runtime/file-touch/contract.js";
+} from "../src/runtime/file-touch/runtime.js";
+import type { FileTouchTarget } from "../src/runtime/file-touch/contract.js";
 import { createReadFileStatePathKey } from "../src/tool/read-file-state.js";
 
 const turn = { turnId: createTurnId("current") };
@@ -128,6 +130,27 @@ describe("settlement order through the production file touch exchange", () => {
     expect(await index.flush()).toBe(0);
   });
 
+  it.each(["retarget", "nested"])("rejects a route changed while permission was pending: %s", async (change) => {
+    const alias = join(workspaceDirectory, "alias");
+    const src = join(workspaceDirectory, "src");
+    await symlink(src, alias, linkType);
+    const writer = target("writer");
+    writer.canRead.mockImplementationOnce(async () => {
+      if (change === "nested") {
+        await writeFile(join(src, ".git"), "gitdir: elsewhere");
+      } else {
+        const other = join(workspaceDirectory, "other");
+        await mkdir(other);
+        await rm(alias, { recursive: true });
+        await symlink(other, alias, linkType);
+      }
+      return true;
+    });
+    await cli(writer).record({ sessionId: writer.sessionId, mutations: [edit(1, 1, "alias/file.ts")] });
+    expect(writer.canRead).toHaveBeenCalledOnce();
+    expect(await readdir(root)).not.toContain("exchange");
+  });
+
   it("rejects a single lexical link whose target traverses another worktree and returns", async () => {
     const nested = join(workspaceDirectory, "nested");
     await mkdir(nested);
@@ -159,6 +182,56 @@ describe("settlement order through the production file touch exchange", () => {
     await record();
     expect(await readdir(directory)).toHaveLength(1);
     expect(vi.getTimerCount()).toBeGreaterThan(count);
+  });
+
+  it("confirms only the paths still readable in the same worktree after queued", async () => {
+    const a = target("receiving");
+    const b = target("writing");
+    const earlier = cli({ ...a, currentTurn: () => turn.turnId });
+    const later = cli(b);
+    const mutations = [edit(1), edit(1, 1, "revoked.ts"), edit(1, 1, "stable.ts")];
+    const marker = join(workspaceDirectory, "src", ".git");
+    a.steer.mockImplementationOnce(async () => {
+      await writeFile(marker, "gitdir: worktree");
+      a.canRead.mockImplementation(async (paths) => !paths.includes("revoked.ts"));
+      return queued;
+    });
+    await earlier.record({ sessionId: a.sessionId, mutations });
+    const send = async () => {
+      await later.record({ sessionId: b.sessionId, mutations });
+      await earlier.synchronize();
+      return earlier.flush();
+    };
+    expect(await send()).toBe(1);
+    await rm(marker);
+    a.canRead.mockResolvedValue(true);
+    expect(await earlier.flush()).toBe(0);
+    expect(await send()).toBe(1);
+    const second = a.steer.mock.calls[1]![0];
+    expect(second).toContain('path="src/file.ts"');
+    expect(second).toContain('path="revoked.ts"');
+    expect(second).not.toContain('path="stable.ts"');
+  });
+
+  it("never routes a retired remote settlement to an embedded index with the same cwd and ID", async () => {
+    const a = target("embedded");
+    const b = target("same-id");
+    for (const handle of [a, b]) cleanups.push(registerFileTouchSession({ handle, workspaceDirectory }));
+    const local = existingFileTouchIndex(workspaceDirectory)!;
+    local.noteTouches({ sessionId: a.sessionId, mutations: [edit(1)] });
+    const runtime = {
+      sessionId: b.sessionId, workingDirectory: workspaceDirectory, workspaceRoot: workspaceDirectory,
+      isRemoteWorkspace: () => true, config: { remoteSessionId: "connection-B" },
+      shutdownSignal: new AbortController().signal,
+    } as unknown as AgentRuntimeInternal;
+    const retire = registerRuntimeFileTouchSession(runtime, () => "remote-workspace-B");
+    retire();
+    await noteFileTouchConflicts(runtime, [{
+      toolCallId: "late", toolName: "Edit", success: true, output: {},
+      fileMutations: [{ path: "src/file.ts", beforeContent: "a", afterContent: "b", existedBefore: true, structuredPatch: [] }],
+    }], new Map(), turn);
+    expect(await local.flush()).toBe(0);
+    expect(a.steer).not.toHaveBeenCalled();
   });
 
   it("keeps child immunity distinct from fork lineage and invalidates an Explore reader", async () => {

@@ -4,7 +4,11 @@ import {
   sameWorkspaceRoutePath,
   type RemoteTarget,
 } from "@zcode/shared";
-import { isRemoteWorkspaceTarget, sameRemoteRoute } from "@/lib/workspaceServiceResolver.js";
+import {
+  isRemoteWorkspaceTarget,
+  sameRemoteRoute,
+  workspaceIdentityForRemoteTarget,
+} from "@/lib/workspaceServiceResolver.js";
 
 interface WorkspaceTabIdentityLike {
   workspacePath: string;
@@ -18,6 +22,12 @@ interface WorkspaceTabIdentityLike {
 type WorkspaceTabMatchOptions = Omit<WorkspaceTabIdentityLike, "workspacePath"> & {
   previousWorkspaceIdentity?: string;
 };
+
+// 关闭与历史恢复必须指向同一身份。仅有 sessionId/历史标记不能把裸路径当作远端清理授权。
+export function remoteWorkspaceTabKey(tab: WorkspaceTabIdentityLike): string | undefined {
+  return tab.workspaceIdentity?.trim() ||
+    workspaceIdentityForRemoteTarget(tab.workspacePath, tab.sourceServerId, tab.remoteTarget);
+}
 
 export function isSameWorkspaceTab(
   tab: WorkspaceTabIdentityLike,
@@ -37,7 +47,11 @@ export function isSameWorkspaceTab(
     return Boolean(tabIdentity && (tabIdentity === identity || tabIdentity === options?.previousWorkspaceIdentity?.trim()));
   }
   const sessionId = options?.remoteSessionId?.trim();
-  if (sessionId) return tab.remoteSessionId?.trim() === sessionId;
+  if (sessionId) {
+    // 缺少项目身份时，不能用旧 id 覆盖同路径但线路不同的标签。
+    return tab.remoteSessionId?.trim() === sessionId &&
+      (!options?.remoteTarget || !tab.remoteTarget || sameRemoteRoute(tab.remoteTarget, options.remoteTarget));
+  }
   if (source) return tabSource === source;
 
   const historyId = options?.remoteHistoryId?.trim();

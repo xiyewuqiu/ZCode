@@ -15,6 +15,7 @@ const telemetryMocks = vi.hoisted(() => ({
   createdApp: vi.fn(),
   preparationOwners: [] as unknown[],
   closeMcp: vi.fn(async () => {}),
+  startTracker: vi.fn(),
   emitMcpOnStart: false,
   emitToolOnAppCreate: false,
   appOptions: [] as Array<{ mcpStartupPolicy?: string }>,
@@ -112,6 +113,7 @@ vi.mock("@zcode/adapters/mcp", async (importOriginal) => {
         ...tracker,
         start() {
           tracker.start();
+          telemetryMocks.startTracker();
           if (!telemetryMocks.emitMcpOnStart) return;
           options.onResourceSamples?.([
             {
@@ -243,6 +245,21 @@ describe("ZCode Protocol telemetry lifecycle", () => {
     await expect(runProtocolAgent(undefined)).resolves.toBeUndefined();
   });
 
+  it("挂载 stdio 后启动失败也同步摘除入口，插件发现释放异常不能跳过其他 owner", async () => {
+    const input = new PassThrough();
+    telemetryMocks.startTracker.mockImplementationOnce(() => { throw new Error("tracker startup failed"); });
+    telemetryMocks.disposePluginDiscovery.mockImplementationOnce(() => { throw new Error("discovery dispose failed"); });
+    try {
+      await expect(runProtocolAgent(undefined, [], false, input)).rejects.toThrow("tracker startup failed");
+      expect(input.listenerCount("data")).toBe(0);
+      expect(telemetryMocks.disposePluginPreparation).toHaveBeenCalledOnce();
+      expect(telemetryMocks.disposeProcessProviderRegistryRuntime).toHaveBeenCalledOnce();
+      expect(telemetryMocks.shutdownPreparedModelTelemetry).toHaveBeenCalledOnce();
+    } finally {
+      input.end();
+    }
+  });
+
   it("MCP 关闭失败仍继续关闭 OTLP Owner", async () => {
     telemetryMocks.closeMcp.mockRejectedValueOnce(new Error("mcp close failed"));
 
@@ -332,11 +349,12 @@ async function runProtocolAgent(
   runtimeSurface: "remote_workspace_host" | undefined,
   outputChunks?: string[],
   createSession = false,
+  openInput?: PassThrough,
 ): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "zcode-protocol-telemetry-lifecycle-"));
   try {
     const providerEnv = await createProtocolProviderEnv(root);
-    const input = new PassThrough();
+    const input = openInput ?? new PassThrough();
     if (createSession)
       input.write(
         JSON.stringify({
@@ -345,7 +363,7 @@ async function runProtocolAgent(
           params: { workspace: { workspacePath: root, workspaceKey: root } },
         }) + "\n",
       );
-    else input.end();
+    else if (!openInput) input.end();
     await runZCodeProtocolAgent({
       env: {
         ZCODE_LOG_DIR: join(root, "log"),

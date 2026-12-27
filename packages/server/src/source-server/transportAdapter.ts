@@ -10,23 +10,26 @@ import {
   type PublicZCodeErrorCode,
   type RemoteTarget,
 } from "@zcode/shared";
-import type { IRemoteBackend } from "@zcode/server/remote/backend.js";
+import { destroyStdioStream, type IRemoteBackend } from "@zcode/server/remote/backend.js";
 import { createRemoteBackend } from "@zcode/server/remote/create-backend.js";
 import { detectRemoteTarTool } from "@zcode/server/remote/remoteAssetPreflight.js";
 import {
   probeSourceServer,
   SourceServerProbeEnvironmentError,
 } from "@zcode/server/source-server/sourceServerProbe.js";
+import {
+  assertSourceServerGeneration,
+  assertSourceServerIdentity,
+  createSourceServerGenerationBinding,
+  type SourceServerGenerationBinding,
+} from "@zcode/server/source-server/sourceServerAuthority.js";
 import { buildSourceServerReleaseDownloadCommand } from "@zcode/server/source-server/sourceServerReleaseDownload.js";
 import {
   bindCommandLifetime,
   collectCommand,
-  destroyStdioStream,
   duplexFromStdio,
   quoteShellArg,
   readLastJsonLine,
-  readStructuredCommandCode,
-  readStructuredCommandError,
   throwIfAborted,
   type RemoteExecResult,
 } from "@zcode/server/source-server/sourceServerTransportRuntime.js";
@@ -52,6 +55,8 @@ export interface SourceServerProbeOptions {
 export interface SourceServerIngressInfo {
   port: number;
   ingressToken: string;
+  /** 物理 Source transport generation；旧 generation 的 ingress 永远不能复用。 */
+  generation: number;
   /** 端口取自 probe 读到的 status.json 快照，本次没有执行 serve --daemon。 */
   reusedProbeStatus?: true;
 }
@@ -67,6 +72,10 @@ export interface ServerReleaseAsset {
 
 export interface TransportContext {
   signal?: AbortSignal;
+  /** 只作为已认证 Source identity 的约束，绝不作为 identity 来源。 */
+  sourceServerId?: string;
+  /** 只允许操作调用方明确指定的当前物理 generation。 */
+  generation?: number;
   onLog?: (event: {
     phase: string;
     message: string;
@@ -101,25 +110,20 @@ export class SourceServerTransportOperationError extends Error {
  * 公开错误码必须原样保留给 Host/UI 分类，不能只取 error 文本。
  */
 function createServerCommandError(result: RemoteExecResult, fallbackMessage: string): Error {
+  let response: Record<string, unknown>;
   try {
-    const response = readLastJsonLine(result.stdout);
-    if (isPublicZCodeErrorCode(response.code)) {
-      return new SourceServerTransportOperationError(
-        typeof response.error === "string" && response.error.trim()
-          ? response.error
-          : fallbackMessage,
-        response.code,
-        typeof response.retryable === "boolean" ? response.retryable : undefined,
-      );
-    }
+    response = readLastJsonLine(result.stdout);
   } catch {
-    // 输出不是 JSON 时按文本诊断处理。
+    return new Error(result.stderr.trim() || fallbackMessage);
   }
-  // Bug 原因：CLI 的 --json 错误写在 stdout，stderr 可能只有 SQLite warning；
-  // 安装路径与 daemon 启动复用同一错误解析，避免 warning 覆盖真正的失败原因。
-  return new Error(
-    (readStructuredCommandError(result.stdout) ?? result.stderr.trim()) || fallbackMessage,
-  );
+  // 修复原因（2026-12-27）：daemon 失败也要保留停止自动恢复的明确裁决，不能让 stderr 警告或未知码覆盖它。
+  const message = (typeof response.error === "string" && response.error.trim()) ||
+    result.stderr.trim() || fallbackMessage;
+  const retryable = typeof response.retryable === "boolean" ? response.retryable : undefined;
+  if (isPublicZCodeErrorCode(response.code)) {
+    return new SourceServerTransportOperationError(message, response.code, retryable);
+  }
+  return Object.assign(new Error(message), { retryable });
 }
 
 /** 读取远端 Server CLI `--json` 命令的最终 JSON；非零退出按 {@link createServerCommandError} 失败。 */
@@ -136,7 +140,7 @@ export type SourceServerFileTransfer = Pick<IRemoteBackend, "exec" | "upload">;
 export interface SourceServerTransportAdapter {
   readonly kind: "ssh" | "wsl" | "docker";
   /** Host 附件暂存复用当前 target 的 transport，不创建另一条远程连接。 */
-  createFileTransfer(target: RemoteTarget): SourceServerFileTransfer;
+  createFileTransfer(target: RemoteTarget, ownerSignal: AbortSignal): SourceServerFileTransfer;
   /** 取消单个连接目标的底层 transport，防止超时 flight 迟到注册为在线 Source。 */
   cancel?(target: RemoteTarget): void;
   probe(
@@ -160,6 +164,12 @@ export interface SourceServerTransportAdapter {
     ingress: SourceServerIngressInfo,
     context: TransportContext,
   ): Promise<Duplex>;
+  /** 把已认证 server-info.serverId 绑定到当前 ingress；不从 target/path/hostname 推导 identity。 */
+  bindAuthenticatedSourceServer?(
+    target: RemoteTarget,
+    ingress: SourceServerIngressInfo,
+    sourceServerId: string,
+  ): SourceServerGenerationBinding;
   exec(target: RemoteTarget, argv: string[], context: TransportContext): Promise<RemoteExecResult>;
   dispose?(): void;
 }
@@ -180,15 +190,28 @@ const INSTALL_PROGRESS_MESSAGES: Record<SourceServerInstallProgress["phase"], st
 };
 
 type DirectChannelBackend = IRemoteBackend & {
-  openDirectTcpChannel?: (port: number) => Promise<Duplex>;
+  openDirectTcpChannel?: (port: number, signal?: AbortSignal) => Promise<Duplex>;
 };
 
 interface BackendLease {
   ready: Promise<IRemoteBackend>;
   controller: AbortController;
+  opening?: AbortController;
+  openingGeneration?: number;
+  nextGeneration: number;
+  activeIngress?: SourceServerIngressInfo;
+  sourceServerId?: string;
   waiters: number;
   acquired: boolean;
   disconnect?: { dispose(): void };
+}
+
+function staleChannelGeneration(): SourceServerTransportOperationError {
+  return new SourceServerTransportOperationError(
+    "Source Server channel generation is unavailable",
+    "remote-connection-canceled",
+    false,
+  );
 }
 
 function abortTransportError(signal: AbortSignal): Error {
@@ -235,7 +258,7 @@ async function runCommand(
 ): Promise<RemoteExecResult> {
   // exec 本身也可能永不返回；拿到流之前由开流者回收，之后由 collectCommand 接管。
   signal.throwIfAborted();
-  const stream = await waitForTransport(backend.exec(command), signal, destroyStdioStream);
+  const stream = await waitForTransport(backend.exec(command, signal), signal, destroyStdioStream);
   return collectCommand(stream, onLine, signal);
 }
 
@@ -243,7 +266,10 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
   // Manager 按 target 对象移交和释放恢复意图。相同环境的独立 probe、更新和重连
   // 不能共用 lease，否则一次性操作的 finally 会撤销仍在线的 sibling，甚至复用旧认证。
   private readonly backends = new Map<RemoteTarget, BackendLease>();
-  private readonly ingressLeases = new WeakMap<SourceServerIngressInfo, BackendLease>();
+  private readonly ingressLeases = new WeakMap<
+    SourceServerIngressInfo,
+    { lease: BackendLease; signal: AbortSignal; binding?: SourceServerGenerationBinding }
+  >();
   private disposed = false;
 
   public constructor(
@@ -251,29 +277,167 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
     private readonly createBackend: (target: RemoteTarget) => Promise<IRemoteBackend>,
   ) {}
 
-  public createFileTransfer(target: RemoteTarget): SourceServerFileTransfer {
-    // 附件能力只能借用已握手的这一代；旧闭包不能按同一个 target 重建 backend。
-    const key = buildRemoteEnvironmentKey(target);
-    const targetLease = this.leasesByTarget.get(target);
-    if (targetLease && this.backends.get(key) !== targetLease) {
-      // 这份能力属于已经退休的 target lease；绝不能按相同环境 key 借到后继 backend。
-      throw new Error("Source Server file transfer generation is unavailable");
+  private assertActiveIngress(
+    target: RemoteTarget,
+    lease: BackendLease,
+    ingress: SourceServerIngressInfo,
+  ): void {
+    const issued = this.ingressLeases.get(ingress);
+    if (
+      !issued ||
+      issued.lease !== lease ||
+      this.backends.get(target) !== lease ||
+      lease.activeIngress !== ingress ||
+      lease.openingGeneration !== ingress.generation ||
+      lease.controller.signal.aborted ||
+      lease.opening?.signal.aborted ||
+      issued.signal.aborted
+    ) {
+      throw staleChannelGeneration();
     }
-    const lease = targetLease ?? this.backends.get(key);
-    if (!lease) throw new Error("Source Server file transfer is unavailable");
-    this.leasesByTarget.set(target, lease);
-    const { signal } = lease.controller;
+  }
+
+  private assertCurrentOpening(
+    target: RemoteTarget,
+    lease: BackendLease,
+    opening: AbortController,
+    generation: number,
+    signal: AbortSignal,
+  ): void {
+    signal.throwIfAborted();
+    if (
+      this.backends.get(target) !== lease ||
+      lease.opening !== opening ||
+      lease.openingGeneration !== generation ||
+      lease.controller.signal.aborted ||
+      opening.signal.aborted
+    ) {
+      throw staleChannelGeneration();
+    }
+  }
+
+  private assertContextBinding(
+    target: RemoteTarget,
+    lease: BackendLease,
+    context: TransportContext,
+  ): void {
+    if (context.sourceServerId === undefined && context.generation === undefined) return;
+    const ingress = lease.activeIngress;
+    const issued = ingress && this.ingressLeases.get(ingress);
+    if (!ingress || !issued?.binding) throw staleChannelGeneration();
+    try {
+      if (!lease.sourceServerId) {
+        throw new Error("Source Server identity is not authenticated");
+      }
+      const current = createSourceServerGenerationBinding(
+        lease.sourceServerId,
+        ingress.generation,
+      );
+      const expected = createSourceServerGenerationBinding(
+        context.sourceServerId ?? lease.sourceServerId,
+        context.generation ?? ingress.generation,
+      );
+      assertSourceServerGeneration(current, expected);
+      assertSourceServerGeneration(current, issued.binding);
+      if (context.sourceServerId !== undefined) {
+        assertSourceServerIdentity(lease.sourceServerId, context.sourceServerId);
+      }
+    } catch (error) {
+      throw new SourceServerTransportOperationError(
+        error instanceof Error ? error.message : "Source Server binding is unavailable",
+        "remote-connection-canceled",
+        false,
+      );
+    }
+    this.assertActiveIngress(target, lease, ingress);
+  }
+
+  public bindAuthenticatedSourceServer(
+    target: RemoteTarget,
+    ingress: SourceServerIngressInfo,
+    sourceServerId: string,
+  ): SourceServerGenerationBinding {
+    const lease = this.backends.get(target);
+    if (!lease) throw staleChannelGeneration();
+    this.assertActiveIngress(target, lease, ingress);
+    const issued = this.ingressLeases.get(ingress);
+    if (!issued) throw staleChannelGeneration();
+    try {
+      const normalized = assertSourceServerIdentity(lease.sourceServerId, sourceServerId);
+      lease.sourceServerId = normalized;
+      const binding = createSourceServerGenerationBinding(normalized, ingress.generation);
+      issued.binding = binding;
+      return binding;
+    } catch (error) {
+      throw new SourceServerTransportOperationError(
+        error instanceof Error ? error.message : "Authenticated Source Server identity is invalid",
+        "remote-connection-canceled",
+        false,
+      );
+    }
+  }
+
+  public createFileTransfer(target: RemoteTarget, ownerSignal: AbortSignal): SourceServerFileTransfer {
+    // 附件能力只能借用已握手的这一代；旧闭包不能按同一个 target 重建 backend。
+    const lease = this.backends.get(target);
+    const ingress = lease?.activeIngress;
+    const generationSignal = lease?.opening?.signal;
+    if (!lease?.acquired || !ingress || !generationSignal) {
+      throw new Error("Source Server file transfer is unavailable");
+    }
+    this.assertActiveIngress(target, lease, ingress);
+    // 修复原因（2026-12-27）：WS 断开后 backend 可继续用于恢复，但旧命令和上传必须随在线代一起撤销。
+    const signal = AbortSignal.any([lease.controller.signal, generationSignal, ownerSignal]);
+    signal.throwIfAborted();
+    const assertCurrent = () => {
+      this.assertActiveIngress(target, lease, ingress);
+      signal.throwIfAborted();
+    };
     return {
-      exec: async (command) => {
-        const backend = await waitForTransport(lease.ready, signal);
-        signal.throwIfAborted();
-        return waitForTransport(backend.exec(command), signal, destroyStdioStream);
+      exec: async (command, callerSignal) => {
+        const commandSignal = callerSignal ? AbortSignal.any([callerSignal, signal]) : signal;
+        assertCurrent();
+        const backend = await waitForTransport(lease.ready, commandSignal);
+        assertCurrent();
+        const stream = await waitForTransport(
+          backend.exec(command, commandSignal),
+          commandSignal,
+          destroyStdioStream,
+        );
+        try {
+          assertCurrent();
+          return bindCommandLifetime(stream, commandSignal);
+        } catch (error) {
+          destroyStdioStream(stream);
+          throw error;
+        }
       },
       upload: async (localPath, remotePath, options) => {
         const uploadSignal = options?.signal ? AbortSignal.any([options.signal, signal]) : signal;
+        assertCurrent();
         const backend = await waitForTransport(lease.ready, uploadSignal);
-        uploadSignal.throwIfAborted();
-        await waitForTransport(backend.upload(localPath, remotePath, { ...options, signal: uploadSignal }), uploadSignal);
+        assertCurrent();
+        // 修复原因（2026-12-27）：backend 的最后一次进度可能晚于撤销或请求结算，不能送到复用操作号的新代。
+        let settled = false;
+        const onProgress = options?.onProgress;
+        try {
+          await waitForTransport(backend.upload(localPath, remotePath, {
+            signal: uploadSignal,
+            onProgress: onProgress && ((progress) => {
+              if (!settled && !uploadSignal.aborted) {
+                try {
+                  assertCurrent();
+                  onProgress(progress);
+                } catch {
+                  // 当前代已失权；调用方会从 upload 的失败结果收口，不能再交付迟到进度。
+                }
+              }
+            }),
+          }), uploadSignal);
+          assertCurrent();
+        } finally {
+          settled = true;
+        }
       },
     };
   }
@@ -292,6 +456,8 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       // Bug 原因：catch 对所有失败都套 preflight 阶段兜底，握手超时、握手前断开等未识别的
       // 传输失败被报成“设备环境不满足安装要求”；断线恢复耗尽预算时横幅也沿用该误报。
       // 只有远端环境检查本身失败才是预检失败，传输失败识别不了就归入未知。
+      // 修复原因（2026-12-27）：原生取消异常的 code 只读，不能被 Object.assign 改写成无关的 TypeError。
+      if (error instanceof DOMException) throw error;
       const failure = normalizeRemoteConnectionError(
         error,
         error instanceof SourceServerProbeEnvironmentError ? "preflight" : undefined,
@@ -321,6 +487,7 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
         options,
       );
     } catch (error) {
+      if (error instanceof DOMException) throw error;
       const failure = normalizeRemoteConnectionError(error, phase);
       throw Object.assign(error instanceof Error ? error : new Error(failure.message), failure);
     }
@@ -335,7 +502,8 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
     throwIfAborted(context.signal);
     const { backend, signal } = await this.getBackend(target, context);
     signal.throwIfAborted();
-    const operationId = `${process.pid}-${Date.now()}`;
+    // 同进程并行操作不能互删 staging；保留末尾 epoch 供旧目录回收使用。
+    const operationId = `${process.pid}-${randomUUID()}-${Date.now()}`;
     const bootstrapRootShell = `${SERVER_ROOT_SHELL}/.bootstrap-${operationId}`;
     const bootstrapDirShell = `${bootstrapRootShell}/extract`;
     const remoteArchive = `~/.zcode/server/.bootstrap-${operationId}/zcode-server.tar.gz`;
@@ -353,15 +521,13 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       "done";
     const prepareBootstrapRoot = async (): Promise<void> => {
       signal.throwIfAborted();
-      const result = await collectCommand(
-        await backend.exec(
-          // Bug 原因：Controller 在 SFTP/upload 中被强制退出时，JS catch 和远端 EXIT trap
-          // 都没有机会运行，Server root 会永久积累数十 MiB 的半包。下次安装只回收带合法
-          // epoch 后缀且超过 30 分钟的私有 staging；新鲜并发操作和未知目录一律保留。
-          `${cleanupStaleBootstrapRootsCommand} && rm -rf ${bootstrapRootShell} && mkdir -p ${bootstrapRootShell}`,
-        ),
-        undefined,
+      const result = await runCommand(
+        backend,
         signal,
+        // Bug 原因：Controller 在 SFTP/upload 中被强制退出时，JS catch 和远端 EXIT trap
+        // 都没有机会运行，Server root 会永久积累数十 MiB 的半包。下次安装只回收带合法
+        // epoch 后缀且超过 30 分钟的私有 staging；新鲜并发操作和未知目录一律保留。
+        `${cleanupStaleBootstrapRootsCommand} && rm -rf ${bootstrapRootShell} && mkdir -p ${bootstrapRootShell}`,
       );
       if (result.exitCode !== 0) {
         throw new Error(result.stderr.trim() || "Source Server bootstrap staging failed");
@@ -380,19 +546,19 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
         phase: "download",
         message: `Downloading Source Server ${release.version} on remote host`,
       });
-      const downloadCommand = await buildSourceServerReleaseDownloadCommand({
+      const downloadCommand = await waitForTransport(buildSourceServerReleaseDownloadCommand({
         backend,
         release,
         remoteArchive,
-        onLog: (message) => context.onLog?.({ phase: "download", message }),
-      });
+        onLog: (message) => { if (!signal.aborted) context.onLog?.({ phase: "download", message }); },
+      }), signal);
       await prepareBootstrapRoot();
-      const downloadResult = await collectCommand(await backend.exec(downloadCommand), (line) => {
+      const downloadResult = await runCommand(backend, signal, downloadCommand, (line) => {
         if (/^download progress:/iu.test(line.trim()))
           context.onLog?.({ phase: "download", message: line.trim() });
-      }, signal);
+      });
       if (downloadResult.exitCode !== 0) {
-        await collectCommand(await backend.exec(cleanupCommand)).catch(() => undefined);
+        await runCommand(backend, signal, cleanupCommand).catch(() => undefined);
         throw new Error(
           downloadResult.stderr.trim() || "Remote Source Server archive download failed",
         );
@@ -407,9 +573,9 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
         phase: "preflight",
         message: "Checking remote installation prerequisites",
       });
-      await detectRemoteTarTool(backend, {
+      await waitForTransport(detectRemoteTarTool(backend, {
         log: (message) => context.onLog?.({ phase: "preflight", message: String(message) }),
-      });
+      }), signal);
       await prepareBootstrapRoot();
       context.onLog?.({
         phase: "upload",
@@ -417,17 +583,18 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       });
       const uploadStartedAt = Date.now();
       try {
-        await backend.upload(release.localArchivePath, remoteArchive, {
+        signal.throwIfAborted();
+        await waitForTransport(backend.upload(release.localArchivePath, remoteArchive, {
           signal,
-          onProgress: ({ uploadedBytes, totalBytes }) =>
+          onProgress: ({ uploadedBytes, totalBytes }) => !signal.aborted &&
             context.onLog?.({
               phase: "upload",
               message: `upload progress: ${(totalBytes > 0 ? (uploadedBytes / totalBytes) * 100 : 0).toFixed(1)}% (${(uploadedBytes / 1048576).toFixed(1)}/${(totalBytes / 1048576).toFixed(1)} MB, ${(uploadedBytes / 1048576 / Math.max(0.001, (Date.now() - uploadStartedAt) / 1000)).toFixed(2)} MB/s)`,
               progress: totalBytes > 0 ? uploadedBytes / totalBytes : 0,
             }),
-        });
+        }), signal);
       } catch (error) {
-        await collectCommand(await backend.exec(cleanupCommand)).catch(() => undefined);
+        await runCommand(backend, signal, cleanupCommand).catch(() => undefined);
         throw error;
       }
     }
@@ -449,7 +616,7 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
     ].join(" && ");
     // 上传完成后命令仍需解压、整树校验和 daemon 换代；必须实时消费阶段，不能等退出才显示。
     signal.throwIfAborted();
-    const result = await collectCommand(await backend.exec(command), (line) => {
+    const result = await runCommand(backend, signal, command, (line) => {
       let value: unknown;
       try {
         value = JSON.parse(line);
@@ -463,7 +630,8 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
           message: INSTALL_PROGRESS_MESSAGES[event.data.phase],
         });
       }
-    }, signal);
+    });
+    signal.throwIfAborted();
     if (result.exitCode !== 0) {
       throw createServerCommandError(result, "Source Server archive installation failed");
     }
@@ -482,28 +650,25 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
     context: TransportContext,
     options: SourceServerEnsureDaemonOptions = {},
   ): Promise<SourceServerIngressInfo> {
-    throwIfAborted(context.signal);
+    // daemon 状态、入口凭据和后续 channel 必须属于同一代；读凭据前不能按 target 再建连接。
+    const { backend, signal, lease } = await this.getBackend(target, context, "handshake");
+    const opening = lease.opening;
+    const generation = lease.openingGeneration;
+    if (!opening || generation === undefined) throw staleChannelGeneration();
+    this.assertCurrentOpening(target, lease, opening, generation, signal);
     let status = options.observedStatus;
     const observedReady =
       status?.state === "ready" && Number.isInteger(status.port) && (status.port as number) > 0;
     if (!observedReady) {
       context.onLog?.({ phase: "daemon", message: "Starting Source Server" });
-      const result = await this.exec(
-        target,
+      const result = await this.execOnBackend(
+        backend,
+        signal,
         ["serve", "--daemon", "--json", "--prepare-credentials"],
-        context,
       );
-      if (result.exitCode !== 0) {
-        // Bug 原因：Server CLI 的 --json 错误写在 stdout，Node 运行时 warning 写在 stderr。
-        // 旧逻辑只取 stderr，最终把 SQLite warning 当成连接根因展示给用户。
-        const message =
-          (readStructuredCommandError(result.stdout) ?? result.stderr.trim()) ||
-          "Source Server daemon failed to start";
-        // CLI 失败信息会追加 Core 的失败原因；CLI 已按原首句带码时用该码，不让详情文本改判类别。
-        const code = readStructuredCommandCode(result.stdout);
-        throw code ? new SourceServerTransportOperationError(message, code) : new Error(message);
-      }
-      status = readLastJsonLine(result.stdout) as SourceServerProbeResult["daemonStatus"];
+      this.assertCurrentOpening(target, lease, opening, generation, signal);
+      status = readServerCommandResult(result, "Source Server daemon failed to start") as
+        SourceServerProbeResult["daemonStatus"];
     }
     // Bug 原因：probe 刚确认 ready 后仍重复执行 serve --daemon，会多占一个远端 round-trip，
     // 让冷启动在 10 秒预算边缘失败。ready status 只复用端口；ingress token 仍每次重新读取。
@@ -532,17 +697,22 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
         message: "Source Server registered with the remote OS user service manager",
       });
     }
-    const { backend, signal } = await this.getBackend(target, context);
-    signal.throwIfAborted();
+    this.assertCurrentOpening(target, lease, opening, generation, signal);
     const ingressToken = (
       await waitForTransport(backend.readFile(`${SERVER_ROOT_READ_PATH}/run/ingress-token`), signal)
     ).trim();
+    this.assertCurrentOpening(target, lease, opening, generation, signal);
     if (!ingressToken) throw new Error("Source Server ingress token is missing");
-    return {
+    const ingress: SourceServerIngressInfo = {
       port: port as number,
       ingressToken,
+      generation,
       ...(observedReady ? { reusedProbeStatus: true } : {}),
     };
+    this.assertCurrentOpening(target, lease, opening, generation, signal);
+    lease.activeIngress = ingress;
+    this.ingressLeases.set(ingress, { lease, signal });
+    return Object.freeze(ingress);
   }
 
   public async openChannel(
@@ -550,13 +720,26 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
     ingress: SourceServerIngressInfo,
     context: TransportContext,
   ): Promise<Duplex> {
-    const { backend, signal, lifetime } = await this.getBackend(target, context);
+    throwIfAborted(context.signal);
+    const issued = this.ingressLeases.get(ingress);
+    if (!issued || this.backends.get(target) !== issued.lease) {
+      throw staleChannelGeneration();
+    }
+    this.assertActiveIngress(target, issued.lease, ingress);
+    this.assertContextBinding(target, issued.lease, context);
+    const lifetime = issued.lease.controller.signal;
+    const signal = context.signal ? AbortSignal.any([context.signal, issued.signal]) : issued.signal;
+    signal.throwIfAborted();
+    const backend = await waitForTransport(issued.lease.ready, signal);
+    this.assertActiveIngress(target, issued.lease, ingress);
+    this.assertContextBinding(target, issued.lease, context);
     const open = async (): Promise<Duplex> => {
+      this.assertActiveIngress(target, issued.lease, ingress);
       signal.throwIfAborted();
       const direct = backend as DirectChannelBackend;
       if (this.kind === "ssh" && direct.openDirectTcpChannel) {
         try {
-          return await direct.openDirectTcpChannel(ingress.port);
+          return await direct.openDirectTcpChannel(ingress.port, signal);
         } catch (error) {
           // 只有仍在线的 SSH 拒绝了转发才可走代理；取消或失联不能再发一条远端命令。
           signal.throwIfAborted();
@@ -567,22 +750,35 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
         }
       }
       signal.throwIfAborted();
-      return duplexFromStdio(await backend.exec(
+      const stream = await backend.exec(
         `${SERVER_BIN_SHELL} server proxy-stdio --server-root ${SERVER_ROOT_SHELL}`,
-      ));
-    };
-    const opening = open().then((channel) => {
-      // forwardOut/exec 可在 cancel 之后才交回流。只销毁这条流，不能再按 target 取消新一代。
+        signal,
+      );
       if (signal.aborted) {
-        channel.destroy();
+        destroyStdioStream(stream);
         signal.throwIfAborted();
       }
-      const close = () => { channel.destroy(); };
-      lifetime.addEventListener("abort", close, { once: true });
-      channel.once("close", () => lifetime.removeEventListener("abort", close));
-      return channel;
-    });
-    return waitForTransport(opening, signal);
+      return duplexFromStdio(stream);
+    };
+    // 交接前操作取消负责回收迟到的流；交接后只跟随物理代际，不把正常 HTTP close 当作掉线。
+    const channel = await waitForTransport(open(), signal, (late) => late.destroy());
+    this.assertActiveIngress(target, issued.lease, ingress);
+    this.assertContextBinding(target, issued.lease, context);
+    if (signal.aborted || channel.destroyed || channel.readableEnded || channel.writableEnded) {
+      channel.destroy();
+      signal.throwIfAborted();
+      throw new Error("Source Server channel closed before attachment");
+    }
+    const close = () => { channel.destroy(); };
+    lifetime.addEventListener("abort", close, { once: true });
+    // 修复原因（2026-12-27）：物理断线可能夹在交付检查与监听注册之间；补一次 CAS，避免已失联的 channel 逃出当前代。
+    if (lifetime.aborted) {
+      lifetime.removeEventListener("abort", close);
+      channel.destroy();
+      throw abortTransportError(lifetime);
+    }
+    channel.once("close", () => lifetime.removeEventListener("abort", close));
+    return channel;
   }
 
   public async exec(
@@ -591,8 +787,15 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
     context: TransportContext,
   ): Promise<RemoteExecResult> {
     throwIfAborted(context.signal);
-    const { backend, signal } = await this.getBackend(target, context);
-    signal.throwIfAborted();
+    const { backend, signal, lease } = await this.getBackend(target, context);
+    this.assertContextBinding(target, lease, context);
+    const boundSignal = context.generation !== undefined && lease.opening
+      ? AbortSignal.any([signal, lease.opening.signal])
+      : signal;
+    return this.execOnBackend(backend, boundSignal, argv);
+  }
+
+  private execOnBackend(backend: IRemoteBackend, signal: AbortSignal, argv: string[]) {
     const hasServerRoot = argv.includes("--server-root");
     // `restart` 会在远端重新执行 serve --daemon，必须与它一样保持 detached fallback（R2 §8.1）。
     const startsDaemon =
@@ -606,84 +809,108 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       ...argv.map(quoteShellArg),
       ...(hasServerRoot ? [] : ["--server-root", SERVER_ROOT_SHELL]),
     ].join(" ");
-    const stream = await waitForTransport(
-      backend.exec(command),
-      signal,
-      (lateStream) => destroyStdioStream(lateStream),
-    );
-    const destroyOnAbort = () => destroyStdioStream(stream);
-    signal.addEventListener("abort", destroyOnAbort, { once: true });
-    try {
-      return await waitForTransport(collectCommand(stream, undefined, signal), signal);
-    } finally {
-      signal.removeEventListener("abort", destroyOnAbort);
-    }
+    return runCommand(backend, signal, command);
   }
 
   public dispose(): void {
     this.disposed = true;
-    for (const [key, lease] of this.backends) this.retire(key, lease);
+    for (const [target, lease] of this.backends) this.retire(target, lease);
   }
 
   public cancel(target: RemoteTarget): void {
-    const lease = this.leasesByTarget.get(target);
-    if (!lease) return;
-    const key = buildRemoteEnvironmentKey(target);
-    // 旧 target 的取消只对原 lease 生效；如果同 key 已经换代，不能拆后继 backend。
-    if (this.backends.get(key) === lease) this.retire(key, lease);
+    const lease = this.backends.get(target);
+    if (lease) this.retire(target, lease);
   }
 
-  private retire(key: string, lease: BackendLease): void {
-    // 先摘 owner 再触发 abort/dispose；旧 SSH close 或创建失败迟到时，不能拆掉同 key 后继。
-    if (this.backends.get(key) !== lease) return;
-    this.backends.delete(key);
+  private retire(target: RemoteTarget, lease: BackendLease, reason?: Error): void {
+    // 先摘 owner 再触发 abort/dispose；旧 SSH close 或创建失败迟到时，不能拆掉后继。
+    if (this.backends.get(target) !== lease) return;
+    this.backends.delete(target);
+    const cancellation = reason ?? staleChannelGeneration();
+    const opening = lease.opening;
+    lease.activeIngress = undefined;
+    lease.opening = undefined;
+    lease.openingGeneration = undefined;
+    lease.sourceServerId = undefined;
+    opening?.abort(cancellation);
+    lease.controller.abort(cancellation);
     try {
       lease.disconnect?.dispose();
-    } finally {
-      lease.controller.abort();
-      // backend 创建可能在 abort 之后才返回；无论何时返回都要释放迟到实例。
-      void lease.ready.then((backend) => backend.dispose()).catch(() => undefined);
+    } catch {
+      console.warn("[source-server] Failed to detach transport listener");
     }
+    // 回收归 lease 而非每个 waiter；即使 backend 在取消后才创建，也只释放一次。
+    void lease.ready.then((backend) => {
+      if (backend.disposeAndWait) return backend.disposeAndWait();
+      backend.dispose();
+    }, () => {}).catch(() => {
+      console.warn("[source-server] Failed to dispose transport backend");
+    });
   }
 
-  private async getBackend(target: RemoteTarget, context: TransportContext) {
+  private async getBackend(
+    target: RemoteTarget,
+    context: TransportContext,
+    purpose: "command" | "handshake" = "command",
+  ) {
     throwIfAborted(context.signal);
     if (this.disposed || target.kind !== this.kind) {
       throw new Error(`Transport ${this.kind} cannot handle target ${target.kind}`);
     }
-    const key = buildRemoteEnvironmentKey(target);
-    let lease = this.backends.get(key);
+    let lease = this.backends.get(target);
     if (!lease) {
+      const controller = new AbortController();
       const created: BackendLease = {
-        ready: this.createBackend(target),
-        controller: new AbortController(),
+        // 先登记 lease，再启动 backend；同步重入也只能加入本次创建。
+        ready: Promise.resolve().then(() => {
+          controller.signal.throwIfAborted();
+          return this.createBackend(target);
+        }),
+        controller,
+        nextGeneration: 0,
+        waiters: 0,
+        acquired: false,
       };
-      this.backends.set(key, created);
-      // SSH keepalive 先于 direct-tcpip/stdio close 报错时，必须主动让该代 Duplex 结束，
-      // 由既有 WS close 驱动 Manager 恢复。创建失败也不能让后续重试复用 rejected Promise。
+      this.backends.set(target, created);
       void created.ready.then((backend) => {
-        if (this.backends.get(key) !== created) return;
-        created.disconnect = backend.onDidDisconnect?.(() => this.retire(key, created));
+        if (this.backends.get(target) !== created) return;
+        // 失联可能先于 channel close，甚至在订阅时同步回放。
+        const subscription = backend.onDidDisconnect?.((event) =>
+          this.retire(target, created, event.error),
+        );
+        if (this.backends.get(target) === created) created.disconnect = subscription;
+        else subscription?.dispose();
       }, () => {
-        if (this.backends.get(key) === created) this.backends.delete(key);
-      });
+        this.retire(target, created);
+      }).catch(() => this.retire(target, created));
       lease = created;
     }
-    this.leasesByTarget.set(target, lease);
-    const signal = context.signal
+    let signal = context.signal
       ? AbortSignal.any([context.signal, lease.controller.signal])
       : lease.controller.signal;
-    const backend = await waitForTransport(
-      lease.ready,
-      signal,
-      (lateBackend) => {
-        // 调用方取消可能早于 backend 建立；迟到 backend 不能继续留在共享 map 里，
-        // 否则下一代会借到已取消 flight 的 SSH/WSL/Docker 连接。
-        if (this.backends.get(key) === lease) this.retire(key, lease);
-        else void lateBackend.dispose();
-      },
-    );
-    return { backend, signal, lifetime: lease.controller.signal };
+    if (purpose === "handshake") {
+      // 修复原因（2026-12-27）：WS 换代可复用同一 backend。首次 await 前同步撤销旧开流，
+      // 否则旧凭据或转发可在等待 lease 时抢先交付。已移交的 WS 仍只跟随物理 owner。
+      const previous = lease.opening;
+      const opening = new AbortController();
+      const generation = lease.nextGeneration + 1;
+      previous?.abort(staleChannelGeneration());
+      lease.nextGeneration = generation;
+      lease.opening = opening;
+      lease.openingGeneration = generation;
+      lease.activeIngress = undefined;
+      signal = AbortSignal.any([signal, opening.signal]);
+    }
+    lease.waiters++;
+    try {
+      const backend = await waitForTransport(lease.ready, signal);
+      signal.throwIfAborted();
+      lease.acquired = true;
+      return { backend, signal, lease };
+    } finally {
+      // 单个调用取消不能撤掉别人的 transport；只有无人接管的创建才需要主动回收。
+      if (--lease.waiters === 0 && !lease.acquired) this.retire(target, lease);
+    }
   }
 }
 

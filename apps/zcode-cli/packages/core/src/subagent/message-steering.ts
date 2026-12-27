@@ -1,53 +1,75 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type { TraceContext, TurnSteerInput, TurnSteerResult } from "@zcode/contracts";
-import type { RuntimeTaskMessageSink } from "../runtime-task/registry.js";
+import type { RuntimeTaskMessage, RuntimeTaskMessageSink } from "../runtime-task/registry.js";
 
 interface SteerableRuntime {
   steerTurn(input: string | TurnSteerInput): Promise<TurnSteerResult>;
 }
 
-/**
- * 后台启动的子代理 parked 时（07-subagent.md「子代理自己的后台工作」）child runtime 没有正在跑的一轮，
- * steer 不进去；消息改为新的一轮放进 child 命令队列。
- */
+/** 后台子代理 parked 时没有正在跑的一轮，消息改为新的一轮放进 child 命令队列。 */
 export interface ParkedSubagentInput {
-  /**
-   * 这次运行 parked 且等待还没结束时，把消息作为新的一轮放进 child 命令队列（不等待这一轮结束），返回 true；
-   * 否则什么也不做，返回 false（见 waitForChildRunEnd 的 startTurnIfParked）。
-   */
+  /** 仅在本次 parked 等待尚未结束时同步入队，不等待这一轮结束。 */
   startTurnIfParked(input: string, traceContext: TraceContext): boolean;
+}
+
+interface RevocableSubagentMessageSink extends RuntimeTaskMessageSink {
+  revoke(): void;
+  whenIdle(): Promise<void>;
 }
 
 export function createSubagentMessageSink(
   runtime: SteerableRuntime,
   request: { traceContext: TraceContext },
   parked?: ParkedSubagentInput,
-): RuntimeTaskMessageSink {
+): RevocableSubagentMessageSink {
+  const shutdown = new AbortController();
+  let pending = 0;
+  let idle: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   return {
     async send(message) {
-      const result = await steerSubagentMessage(runtime, request, message, parked);
-      if (result.kind === "new_turn") return "new_turn";
-      if (result.kind === "rejected") {
-        throw new Error(`Subagent message rejected: ${result.reason}`);
+      shutdown.signal.throwIfAborted();
+      // parked 入队和事件回调都能同步重入。先占用再调用，不能等 steerTurn 返回 promise 才记账。
+      pending++;
+      try {
+        const result = await steerSubagentMessage(runtime, request, message, parked, shutdown.signal);
+        if (result.kind === "new_turn") return "new_turn";
+        if (result.kind === "rejected") throw new Error(`Subagent message rejected: ${result.reason}`);
+        return "steered";
+      } finally {
+        if (--pending === 0) {
+          idle?.resolve();
+          idle = undefined;
+        }
       }
-      return "steered";
+    },
+    revoke() {
+      shutdown.abort(new Error("Subagent message sink revoked"));
+    },
+    whenIdle() {
+      if (!pending) return Promise.resolve();
+      return (idle ??= Promise.withResolvers<void>()).promise;
     },
   };
 }
 
+const MAX_STEER_RETRIES = 20;
+const STEER_RETRY_MS = 10;
+
 async function steerSubagentMessage(
   runtime: SteerableRuntime,
   request: { traceContext: TraceContext },
-  message: { id: string; message: string; traceContext?: TraceContext },
+  message: RuntimeTaskMessage,
   parked: ParkedSubagentInput | undefined,
+  signal: AbortSignal,
 ): Promise<TurnSteerResult | { kind: "new_turn" }> {
   // 只交付 message，summary 只用于 UI 预览。
-  // 修复原因：summary 拼在 message 前面时，子 agent 会多收到一行只为预览写的摘要。
   const input = message.message;
   const traceContext = message.traceContext ?? request.traceContext;
-  // 没有正在跑的一轮（no_active_turn）时每 10ms 重试，最多再试 20 次。每次尝试前先看 parked：一轮刚结束、
-  // 还没标 parked 的那几毫秒里到达的消息，重试时已是 parked，走新的一轮。
+  // 重试只为跨过轮末到 parked 的空隙。旧调用即使捕获了 sink，撤销后也不能再写 TurnSteerRejected。
   for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
     if (parked?.startTurnIfParked(input, traceContext)) return { kind: "new_turn" };
+    signal.throwIfAborted();
     const result = await runtime.steerTurn({
       delivery: "guide",
       inputPresentation: "coordinator_steer",
@@ -55,13 +77,11 @@ async function steerSubagentMessage(
       inputId: message.id,
       traceContext,
     });
-    if (result.kind !== "rejected" || result.reason !== "no_active_turn" || attempt === 20) {
+    // 已接收的消息保留真实回执，不能因随后撤销而诱导调用方重投。
+    if (result.kind !== "rejected" || result.reason !== "no_active_turn" || attempt === MAX_STEER_RETRIES) {
       return result;
     }
-    await sleep(10);
+    signal.throwIfAborted();
+    await delay(STEER_RETRY_MS, undefined, { signal });
   }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

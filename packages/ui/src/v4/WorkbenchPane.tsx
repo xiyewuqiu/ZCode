@@ -149,12 +149,12 @@ function PaneRestoredGuard({
   const services = useServices();
   const agentService = services.zcodeAgentService;
   const { workspacePath, workspaceIdentity } = scope;
-  const { remoteSessionId } = useV4Conversation();
+  const { remoteSessionId, isConnectionCurrent } = useV4Conversation();
   const available = useRemoteConversationAvailable();
 
   // 分屏复用 paneId。提交新绑定时同步撤掉旧监听，断线留屏期间不拿旧端点的缓存判删除。
   useLayoutEffect(() => {
-    if (!agentService || !available) return;
+    if (!agentService || !available || isConnectionCurrent?.() === false) return;
     const indexScope: SessionsIndexScope = {
       workspaceKey: paneWorkspaceKey({ workspacePath, workspaceIdentity }),
       workspacePath,
@@ -166,7 +166,8 @@ function PaneRestoredGuard({
     let settled = false;
     let retained = store.getStatus() === "live" ? null : store.getState();
     const evaluate = () => {
-      if (disposed || settled) return;
+      // 注册表先换代、React 后清理；旧索引的缺席不能关闭新连接正在恢复的窗格。
+      if (disposed || settled || isConnectionCurrent?.() === false) return;
       const current = store.getState();
       if (store.getStatus() !== "live") {
         retained = current;
@@ -192,6 +193,7 @@ function PaneRestoredGuard({
   }, [
     agentService,
     available,
+    isConnectionCurrent,
     paneId,
     sessionId,
     workspacePath,
@@ -429,7 +431,7 @@ export function WorkbenchLeafPane({
           activeSelectionSideChatSessionId={resolvePaneActiveSelectionSideChatSessionId(
             sessionId,
             shell.activeSessionId ?? shell.sessionId,
-            shell.activeSelectionSideChatSessionId,
+            isShellWorkspace ? shell.activeSelectionSideChatSessionId : null,
           )}
           workspacePath={scope.workspacePath}
           workspaceIdentity={scope.workspaceIdentity}

@@ -143,14 +143,39 @@ export function querySourceForTask(taskType: AgentRuntimeInternal["config"]["tas
   return "main_turn";
 }
 
+type WindowUsageAnchor = Pick<PersistedTokenUsageBaseline, "inputTokens" | "contextUsageTokens"> &
+  Pick<ModelUsage, "cacheReadTokens" | "cacheWriteTokens" | "outputTokens">;
+
 export function findLatestCommittedAssistantUsage(
   sourceEntries: readonly (RuntimeMessageEntry | undefined)[],
-): { messageIndex: number; baseline: PersistedTokenUsageBaseline } | undefined {
+): { messageIndex: number; baseline: WindowUsageAnchor } | undefined {
   for (let messageIndex = sourceEntries.length - 1; messageIndex >= 0; messageIndex--) {
     const entry = sourceEntries[messageIndex];
     if (!entry || entry.kind === "attachment" || entry.message.role !== "assistant") continue;
-    const baseline = persistedTokenUsageBaseline(entry.tokens);
-    if (baseline) return { messageIndex, baseline };
+    const { tokens } = entry;
+    // 修复原因（2026-12-27）：旧兼容函数会从缓存子集推窗口，并向下取整。只有真实输入
+    // 或可用总量能覆盖之前的消息；否则继续找更早的锚点，后缀交给本地估算。
+    if (!tokens || (!reportedTokenCount(tokens.input) && !reportedTokenCount(tokens.total))) continue;
+    const baseline = persistedTokenUsageBaseline({
+      ...tokens,
+      input: reportedTokenCount(tokens.input) ?? 0,
+      output: reportedTokenCount(tokens.output) ?? 0,
+      total: reportedTokenCount(tokens.total),
+    });
+    if (!baseline || !Number.isSafeInteger(baseline.contextUsageTokens ?? baseline.inputTokens)) continue;
+    // 只读这条 assistant 的原始报告。兼容占位的零不是实测，旧记录的正值仍可独立证明一侧。
+    const { read, write, reported } = tokens.cache;
+    const hasRead = reported === undefined ? read > 0 : reported === "both" || reported === "read";
+    const hasWrite = reported === undefined ? write > 0 : reported === "both" || reported === "write";
+    return {
+      messageIndex,
+      baseline: {
+        ...baseline,
+        cacheReadTokens: hasRead ? reportedTokenCount(read) : undefined,
+        cacheWriteTokens: hasWrite ? reportedTokenCount(write) : undefined,
+        outputTokens: baseline.outputTokens || undefined,
+      },
+    };
   }
   return undefined;
 }

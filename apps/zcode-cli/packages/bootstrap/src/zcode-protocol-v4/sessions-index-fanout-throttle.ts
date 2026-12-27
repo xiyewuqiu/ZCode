@@ -44,10 +44,10 @@ function defaultClearTimer(handle: FanoutTimerHandle): void {
  */
 export class SessionsIndexFanoutThrottle {
   private readonly windows = new Map<string, WindowState>();
-  private readonly publish: (sessionId: string) => void;
+  private readonly publish: SessionsIndexFanoutThrottleOptions["publish"];
   private readonly windowMs: number;
-  private readonly setTimer: (callback: () => void, delayMs: number) => FanoutTimerHandle;
-  private readonly clearTimer: (handle: FanoutTimerHandle) => void;
+  private readonly setTimer: NonNullable<SessionsIndexFanoutThrottleOptions["setTimer"]>;
+  private readonly clearTimer: NonNullable<SessionsIndexFanoutThrottleOptions["clearTimer"]>;
 
   constructor(options: SessionsIndexFanoutThrottleOptions) {
     this.publish = options.publish;

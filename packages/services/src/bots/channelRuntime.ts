@@ -1,7 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { BotConfig, BotProviderCallbackResult, BotRuntimeInfo } from "@zcode/shared";
+import {
+  isFeishuBotProvider,
+  type BotConfig,
+  type BotProviderCallbackResult,
+  type BotRuntimeInfo,
+  type BotsConfigFile,
+} from "@zcode/shared";
+import type { ICredentialService } from "../credential/credential.js";
 import { getAppConfigDir } from "../paths.js";
 
 export const BOT_RUNTIME_LOCK_RETRY_MS = 10_000;
@@ -11,19 +18,39 @@ const BOT_RUNTIME_LOCK_CLEANUP_RETRY_DELAYS_MS = [100, 250, 500] as const;
 const BOT_POLLING_RETRY_BASE_MS = 5_000;
 const BOT_POLLING_RETRY_MAX_MS = 5 * 60_000;
 
-export interface BotRuntimeLogger {
+interface BotRuntimeLogger {
   debug(traceId: string | undefined, message: string): void;
   info(traceId: string | undefined, message: string): void;
   warn(traceId: string | undefined, message: string): void;
 }
 
-export interface BotRuntimeStatusSink {
+interface BotRuntimeStatusSink {
   getRuntimeStatus(botId: string): BotRuntimeInfo | undefined;
   setRuntimeStatus(status: BotRuntimeInfo): void;
 }
 
-export function createBotConnectionFingerprint(parts: readonly string[]): string {
-  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+export interface BotChannelRuntimeDeps {
+  runBackgroundTasks?: boolean;
+  credentialService: ICredentialService;
+  logger: BotRuntimeLogger;
+  statusSink: BotRuntimeStatusSink;
+  ensureBotStorageMigrated(): Promise<void>;
+  readConfig(): Promise<BotsConfigFile>;
+}
+
+interface BotChannel {
+  kind: "telegram" | "weixin" | "feishu";
+  label: string;
+  starting: Pick<BotRuntimeInfo, "messageId" | "message">;
+  stopped: Pick<BotRuntimeInfo, "messageId" | "message">;
+  syncCommands?(bot: BotConfig): Promise<void>;
+  run(bot: BotConfig, signal: AbortSignal): Promise<void>;
+}
+
+interface RuntimeEntry {
+  controller: AbortController;
+  fingerprint: string;
+  done: Promise<void>;
 }
 
 export function assertBotCallbackSucceeded(
@@ -46,7 +73,7 @@ export function getBotPollingRetryDelayMs(consecutiveFailures: number): number {
   );
 }
 
-export function createLatestRuntimeRefreshQueue() {
+function createLatestRuntimeRefreshQueue() {
   let generation = 0;
   let queue: Promise<void> = Promise.resolve();
 
@@ -65,6 +92,144 @@ export function createLatestRuntimeRefreshQueue() {
       generation += 1;
     },
   };
+}
+
+/** 每个渠道实例独占原有的运行表和刷新队列；协议循环仍负责持锁、提交游标和释放锁。 */
+export function createBotChannelRuntime(deps: BotChannelRuntimeDeps, channel: BotChannel) {
+  const runtimes = new Map<string, RuntimeEntry>();
+  const refreshQueue = createLatestRuntimeRefreshQueue();
+  const isWebSocket = channel.kind === "feishu";
+  const runningStatus = isWebSocket ? "connected" : "polling";
+
+  function matches(bot: BotConfig): boolean {
+    return isWebSocket ? isFeishuBotProvider(bot.provider) : bot.provider === channel.kind;
+  }
+
+  function isActive(bot: BotConfig): boolean {
+    return matches(bot) && bot.enabled && !!bot.credentialRef && (!isWebSocket || !!bot.feishuAppId);
+  }
+
+  async function getConnectionFingerprint(bot: BotConfig): Promise<string> {
+    const credential = bot.credentialRef
+      ? await deps.credentialService.load(bot.credentialRef)
+      : null;
+    // 飞书和 Lark 共享连接代码，但域名、App ID 和凭据都属于连接身份。
+    const parts = [
+      bot.provider,
+      ...(isWebSocket ? [bot.feishuAppId ?? ""] : []),
+      bot.credentialRef ?? "",
+      credential ?? "",
+    ];
+    return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  }
+
+  async function stop(botId: string): Promise<void> {
+    const runtime = runtimes.get(botId);
+    if (runtime) {
+      runtime.controller.abort();
+      await runtime.done;
+      if (runtimes.get(botId) === runtime) runtimes.delete(botId);
+    }
+    const previous = deps.statusSink.getRuntimeStatus(botId);
+    if (previous) {
+      deps.statusSink.setRuntimeStatus({ ...previous, status: "idle", ...channel.stopped });
+    }
+  }
+
+  function start(bot: BotConfig, fingerprint: string): void {
+    if (runtimes.has(bot.id)) return;
+    const controller = new AbortController();
+    deps.statusSink.setRuntimeStatus({
+      botId: bot.id,
+      provider: isWebSocket ? bot.provider : channel.kind,
+      status: runningStatus,
+      ...channel.starting,
+    });
+    const runtime: RuntimeEntry = { controller, fingerprint, done: Promise.resolve() };
+    runtime.done = channel.run(bot, controller.signal).finally(() => {
+      if (runtimes.get(bot.id) !== runtime) return;
+      runtimes.delete(bot.id);
+      const previous = deps.statusSink.getRuntimeStatus(bot.id);
+      if (previous?.status === runningStatus) {
+        deps.statusSink.setRuntimeStatus({
+          botId: bot.id,
+          provider: isWebSocket ? bot.provider : channel.kind,
+          status: "idle",
+          ...channel.stopped,
+          ...(channel.kind === "telegram" ? { offset: previous.offset } : {}),
+        });
+      }
+    });
+    runtimes.set(bot.id, runtime);
+  }
+
+  async function reconcile(config: BotsConfigFile | undefined, isLatest: () => boolean): Promise<void> {
+    // 轮询游标写入 bot-state.v3.json，必须先等共享存储初始化完成。
+    await deps.ensureBotStorageMigrated();
+    const currentConfig = config ?? (await deps.readConfig());
+    if (!isLatest()) return;
+    const activeIds = new Set(currentConfig.bots.filter(isActive).map((bot) => bot.id));
+    for (const botId of runtimes.keys()) {
+      if (!activeIds.has(botId)) {
+        await stop(botId);
+        if (!isLatest()) return;
+      }
+    }
+    for (const bot of currentConfig.bots) {
+      if (isActive(bot)) {
+        if (channel.syncCommands) {
+          await channel.syncCommands(bot);
+          if (!isLatest()) return;
+        }
+        const fingerprint = await getConnectionFingerprint(bot);
+        if (!isLatest()) return;
+        const runtime = runtimes.get(bot.id);
+        if (runtime && runtime.fingerprint !== fingerprint) {
+          // 同一 Bot 换账号时，先等旧请求退出并释放跨窗口锁，再由最新一轮启动新连接。
+          await stop(bot.id);
+          if (!isLatest()) return;
+        }
+        start(bot, fingerprint);
+      } else if (matches(bot) && !bot.enabled) {
+        if (channel.syncCommands) await channel.syncCommands(bot);
+        deps.statusSink.setRuntimeStatus({
+          botId: bot.id,
+          provider: isWebSocket ? bot.provider : channel.kind,
+          status: "disabled",
+          messageId: "bots.runtime.botDisabled",
+          message: "Bot is disabled.",
+        });
+      }
+    }
+  }
+
+  function refresh(config?: BotsConfigFile): Promise<void> {
+    return refreshQueue.enqueue((isLatest) => reconcile(config, isLatest));
+  }
+
+  function scheduleRefresh(config?: BotsConfigFile): void {
+    // attached remote 只暴露控制面，配置变更也不能启动后台连接。
+    if (deps.runBackgroundTasks === false) return;
+    void refresh(config).catch((error: unknown) => {
+      deps.logger.warn(
+        undefined,
+        `refresh ${channel.label} failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+
+  async function dispose(): Promise<void> {
+    refreshQueue.invalidate();
+    const activeRuntimes = [...runtimes.values()];
+    for (const runtime of activeRuntimes) runtime.controller.abort();
+    // abort 只发出取消信号；销毁返回前必须等所有协议循环的 finally 释放锁。
+    await Promise.allSettled(activeRuntimes.map((runtime) => runtime.done));
+    for (const [botId, runtime] of runtimes) {
+      if (activeRuntimes.includes(runtime)) runtimes.delete(botId);
+    }
+  }
+
+  return { dispose, refresh, scheduleRefresh, stop };
 }
 
 interface BotRuntimeLockOwner {

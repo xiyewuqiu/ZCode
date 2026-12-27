@@ -322,7 +322,7 @@ pnpm --filter @zcode/core exec vitest run tests/runtime-command-queue.test.ts te
 - Modify: `apps/zcode-cli/packages/core/src/runtime/methods/background-notifications.ts`
 - Modify: `apps/zcode-cli/packages/core/src/runtime/methods/runtime-command-queue.ts`
 - Modify: `apps/zcode-cli/packages/core/src/runtime/methods/turn.ts`
-- Modify: `apps/zcode-cli/packages/core/src/runtime/methods/turn-loop.ts`
+- Modify: `apps/zcode-cli/packages/core/src/runtime/methods/turn/loop.ts`
 - Modify: `apps/zcode-cli/packages/core/src/runtime/internal.ts`
 - Modify: `apps/zcode-cli/packages/core/src/runtime/internal-methods.ts`
 - Modify: `apps/zcode-cli/packages/core/tests/subagent-background.test.ts`

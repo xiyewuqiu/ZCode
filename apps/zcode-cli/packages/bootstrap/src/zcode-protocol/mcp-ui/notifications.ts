@@ -11,10 +11,8 @@ import { mcpUiInstances } from "./instances.js";
 
 /**
  * MCP server 通知 → 会话。
- * - resources/updated / list_changed：按 subscriberKey 拆成各会话一条 live-only 事件（v4Gateway.ingest，seq 0），
- *   没有订阅者直接丢弃；插件归属从会话冻结 catalog 反查（server → pluginId）。
- * - notifications/message：进 agent 日志 `mcp:<server>`（error 及以上 → error，warning → warn，其余 debug）。
- * - tools/list_changed：adapter 已标 stale，这里只记 debug（回合边界重拉，A7）。
+ * - 资源变更先核验订阅键、实例和当前连接，再按会话投递实时通知；无有效订阅者不投递。
+ * - 服务端日志按级别转发；工具目录变化只记调试信息，刷新由适配器处理。
  */
 export function routeMcpServerNotification(
   context: ZCodeProtocolAgentServerContext,

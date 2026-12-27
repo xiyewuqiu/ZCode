@@ -26,10 +26,12 @@ export function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+/** 推进有限轮微任务；不推进时钟，也不保证任意异步工作都已完成。 */
 export async function flushMicrotasks(): Promise<void> {
   for (let index = 0; index < 30; index += 1) await Promise.resolve();
 }
 
+/** 由测试显式触发全部在途期限，close 后不再参与触发。 */
 export function createManualDeadlines() {
   const pending = new Set<ReturnType<typeof deferred<void>>>();
   const port: DeadlinePort & { readonly pendingCount: number; expireAll(): void } = {
@@ -53,7 +55,7 @@ export function createManualDeadlines() {
   return port;
 }
 
-// 可控事件源只保存测试事件，不模拟真实 owner 的队列或持久去重。
+/** 单消费者测试流，可手动推送、结束或注入错误，不模拟真实 owner 的队列或去重。 */
 export function createOperationFeed<R extends SessionRef>(initial: OperationSnapshot<R>) {
   const events: OperationUpdate<R>[] = [];
   let waiter: ReturnType<typeof deferred<IteratorResult<OperationUpdate<R>>>> | undefined;
@@ -134,6 +136,7 @@ export interface AppTestPorts extends CommonTestPorts {
   context: AppSessionTrustedContext;
   app: AppSessionControlDependencies;
 }
+/** 返回与入口匹配的内存端口和调用记录；默认授权回显申请范围，不代表真实 owner 已授权。 */
 export function createTestPorts(kind: "cli", root: CliSessionRef): CliTestPorts;
 export function createTestPorts(kind: "app", root: AppSessionRef): AppTestPorts;
 export function createTestPorts(
@@ -375,7 +378,7 @@ export function createTestPorts(
   return { calls, context, deadlines, app };
 }
 
-// 生产适配器夹具可以复用该断言，避免测试替身接受真实接口不满足的序列。
+/** 仅核对初始关联、水位和重复关闭；不消费更新，也不证明事件连续性。 */
 export async function assertOperationFeedContract(
   feed: OperationFeed,
   expected: { commandId: string; epoch: string; revision: number },

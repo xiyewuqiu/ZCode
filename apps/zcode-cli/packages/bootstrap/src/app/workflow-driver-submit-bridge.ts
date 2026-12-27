@@ -27,8 +27,8 @@ import type { SessionState } from "./workflow-driver-types.js";
 export interface SubmitBridgeHost {
   readonly sessions: ReadonlyMap<string, SessionState>;
   readonly sink: WorkflowReportSink;
-  /** 旧 driver 被 resume 替换后，迟到工具调用不得再触碰旧引擎。 */
-  ownsExecution(): boolean;
+  /** 开始停止或被 resume 替换后，迟到工具调用不得再触碰旧引擎。 */
+  canStartWork(): boolean;
 }
 
 /**
@@ -45,7 +45,7 @@ export function makeSessionSubmitPort(
       const state = host.sessions.get(sessionId);
       const instance = state?.currentInstance;
       if (
-        !host.ownsExecution() ||
+        !host.canStartWork() ||
         state === undefined ||
         instance === undefined ||
         state.cancelled ||

@@ -710,6 +710,50 @@ describe("SendMessage sink", () => {
     expect(runtime.steerTurn).toHaveBeenCalledTimes(1);
   });
 
+  it("revokes an in-flight retry before the child runtime closes", async () => {
+    const retryResult = Promise.withResolvers<TurnSteerResult>();
+    let closed = false;
+    const runtime = {
+      steerTurn: vi.fn(async (): Promise<TurnSteerResult> => {
+        if (closed) throw new Error("closed runtime was called");
+        return retryResult.promise;
+      }),
+    };
+    const sink = createSubagentMessageSink(runtime, { traceContext: {} as never });
+    const sending = sink.send({ id: "msg_closing", message: "hello" });
+
+    await vi.waitFor(() => expect(runtime.steerTurn).toHaveBeenCalledOnce());
+    sink.revoke();
+    const drained = vi.fn();
+    const idle = sink.whenIdle().then(drained);
+    await Promise.resolve();
+    expect(drained).not.toHaveBeenCalled();
+    await expect(sink.send({ id: "later", message: "later" })).rejects.toThrow("revoked");
+    retryResult.resolve({ kind: "rejected", reason: "no_active_turn" });
+    await expect(sending).rejects.toThrow("revoked");
+    await idle;
+    closed = true;
+    expect(drained).toHaveBeenCalledOnce();
+    // 撤销后不再进入下一次重试，因此关停 runtime 不会收到迟到的 TurnSteerRejected。
+    expect(runtime.steerTurn).toHaveBeenCalledOnce();
+  });
+
+  it("cancels an armed no_active_turn retry without steering into a successor", async () => {
+    const oldRuntime = rejectingRuntime("no_active_turn");
+    const oldSink = createSubagentMessageSink(oldRuntime, { traceContext: {} as never });
+    const message = { id: "same-message", message: "same body" };
+    const rejected = expect(oldSink.send(message)).rejects.toThrow();
+    // 同步返回的 no_active_turn 在这里先进入重试等待，不推进时钟，撤销必须直接唤醒它。
+    await Promise.resolve();
+    oldSink.revoke();
+    const next = createSubagentMessageSink(rejectingRuntime("turn_not_steerable"),
+      { traceContext: {} as never }, { startTurnIfParked: () => true });
+    await expect(next.send(message)).resolves.toBe("new_turn");
+    await rejected;
+    await oldSink.whenIdle();
+    expect(oldRuntime.steerTurn).toHaveBeenCalledOnce();
+  });
+
   it("retries no_active_turn 20 more times, then gives up", async () => {
     const runtime = rejectingRuntime("no_active_turn");
     const sink = createSubagentMessageSink(runtime, { traceContext: {} as never });

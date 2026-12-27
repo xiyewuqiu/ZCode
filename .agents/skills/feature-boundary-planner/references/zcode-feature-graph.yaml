@@ -456,22 +456,21 @@ nodes:
     kind: "ui-surface"
     label: "Desktop archived task list"
     codeSeeds:
-      - file: "packages/ui/src/WorkspaceSidebar.tsx"
-        symbol: "WorkspaceSidebar"
-      - file: "packages/ui/src/DeleteAllArchivedTasksButton.tsx"
-        symbol: "DeleteAllArchivedTasksButton"
-      - file: "packages/ui/src/WorkspaceArchivedTasksFlatSection.tsx"
-        symbol: "WorkspaceArchivedTasksFlatSection"
+      - file: "packages/ui/src/SettingsPageContent.tsx"
+      - file: "packages/ui/src/project-sidebar/ArchiveManagement.tsx"
+        symbol: "ArchiveManagement"
+      - file: "packages/ui/src/project-sidebar/useArchiveManagement.ts"
+        symbol: "useArchiveManagement"
   - id: "surface.web-archived-tasks"
     kind: "ui-surface"
-    label: "Web remote archived task list"
+    label: "Standalone Web archive management"
     codeSeeds:
-      - file: "packages/ui/src/WorkspaceSidebar.tsx"
-        symbol: "WorkspaceSidebar"
-      - file: "packages/ui/src/DeleteAllArchivedTasksButton.tsx"
-        symbol: "DeleteAllArchivedTasksButton"
-      - file: "packages/ui/src/WebRemoteControlTaskIndex.tsx"
-        symbol: "WebRemoteControlTaskIndex"
+      - file: "packages/web/src/main.tsx"
+        symbol: "render"
+      - file: "packages/ui/src/project-sidebar/ArchiveManagement.tsx"
+        symbol: "ArchiveManagement"
+      - file: "packages/ui/src/project-sidebar/useArchiveManagement.ts"
+        symbol: "useArchiveManagement"
   - id: "capability.help-client-config"
     kind: "capability"
     label: "Community and feedback client configuration"
@@ -1178,7 +1177,7 @@ nodes:
       - symbol: "sendText"
         file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/handlers/session-flow.ts"
       - symbol: "drainPendingInput"
-        file: "apps/zcode-cli/packages/core/src/runtime/methods/steering.ts"
+        file: "apps/zcode-cli/packages/core/src/runtime/methods/steering/drain.ts"
     invariants:
       - "3.12.2: all new and cold-resumed runtimes normalize compatibility budget inputs to preflight-v1; runtime preferences never await client/configs for budgeting."
 
@@ -1202,6 +1201,12 @@ nodes:
         file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/command-inbox.ts"
       - symbol: "ConversationV4Gateway"
         file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts"
+      - symbol: "startPreflightedPromptTurn"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/prompt-turn.ts"
+      - symbol: "sendPrompt"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts"
+      - symbol: "runAttachedTerminal"
+        file: "apps/zcode-cli/packages/cli/src/terminal-attachment/controller.ts"
       - symbol: "connectTerminal"
         file: "apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts"
     invariants:
@@ -1245,7 +1250,7 @@ nodes:
       - symbol: "TurnChatLoadingSlot"
         file: "packages/ui/src/v4/ConversationTurnGroup.tsx"
       - symbol: "ProductProjection"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/owner.ts"
       - symbol: "zcodeApiRetryFromStreamRecoveryPayload"
         file: "packages/shared/src/zcode-api-retry-status.ts"
 
@@ -1329,7 +1334,7 @@ nodes:
       - symbol: "hasResidencyBlockingWork"
         file: "apps/zcode-cli/packages/core/src/runtime/methods/residency.ts"
       - symbol: "acquireSessionResidencyFinalization"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-residency.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/session-execution/residency-lease.ts"
       - symbol: "clearSession"
         file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/command-inbox.ts"
 
@@ -1723,6 +1728,19 @@ nodes:
       - symbol: "resolveOfficialMcpCredentials"
         file: "packages/services/src/official-mcp/officialMcpCredentials.ts"
 
+  - id: "capability.mcp-oauth-authorization"
+    kind: "capability"
+    label: "MCP OAuth authorization and pending status refresh"
+    docs:
+      - "docs/mcp-oauth-two-phase.md"
+    codeSeeds:
+      - symbol: "transitionMcpOAuthAuthorizationPendingRefresh"
+        file: "packages/ui/src/settings/McpSettingsSection.tsx"
+      - symbol: "waitForOAuthAuthorizationSnapshot"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/mcp.ts"
+      - symbol: "createMcpAuthorizationCodeOAuthSession"
+        file: "apps/zcode-cli/packages/adapters/src/mcp/oauth.ts"
+
   - id: "capability.mcp-settings-diagnostics"
     kind: "capability"
     label: "MCP Settings localized diagnostics and Plugin ownership grouping"
@@ -1993,9 +2011,9 @@ nodes:
       - "手机远控"
       - "重连恢复"
     docs:
-      - "docs/web-remote-control/web-remote-control-architecture.md"
-      - "docs/web-remote-control/task-realtime-sync.md"
-      - "docs/web-remote-control-task-command-queue.md"
+      - "packages/web/src/platform/CONTRACT.md"
+      - "docs/specs/remote-source-authority-reconnect.md"
+      - "docs/v4-refactor/04-sync-and-recovery.md"
 
   - id: "capability.workspace-identity"
     kind: "capability"
@@ -2232,12 +2250,48 @@ nodes:
 
   - id: "service.desktop-local-host-startup"
     kind: "service"
-    label: "Desktop per-window Local Host startup gate"
+    label: "Desktop local execution process discovery and window attachment"
+    aliases: ["无窗执行进程", "本地中央服务", "Window Host"]
+    docs:
+      - "docs/specs/local-runtime-composition.md"
+      - "docs/specs/session-resident-attach.md"
     codeSeeds:
+      - symbol: "SessionResidentHub"
+        file: "packages/desktop/src/main/sessionResidentHub.ts"
+      - file: "packages/desktop/src/main/localExecutionProcess.ts"
+      - file: "packages/desktop/src/host/localExecutionSurface.ts"
       - symbol: "createWindow"
         file: "packages/desktop/src/main/desktopWindowLifecycle.ts"
       - symbol: "spawnHostProcess"
         file: "packages/desktop/src/main/desktopHostProcess.ts"
+      - file: "packages/desktop/src/host/index.ts"
+      - symbol: "createSessionResidentOwnerBridge"
+        file: "packages/desktop/src/host/session-resident/owner-bridge.ts"
+
+  - id: "service.local-runtime-composition"
+    kind: "service"
+    label: "Local execution root, window attachment and Server service lifetimes"
+    aliases: ["本地执行组合根", "LocalRuntimeComposition"]
+    docs:
+      - "docs/specs/local-runtime-composition.md"
+    codeSeeds:
+      - symbol: "createLocalRuntimeComposition"
+        file: "packages/services/src/localRuntimeComposition.ts"
+      - symbol: "createLocalServices"
+        file: "packages/services/src/node.ts"
+      - file: "packages/desktop/src/host/index.ts"
+      - symbol: "createStdioHost"
+        file: "packages/server/src/stdioServices.ts"
+      - symbol: "createServerHostServices"
+        file: "packages/services/src/node.ts"
+      - file: "packages/server/src/entry-http.ts"
+      - file: "packages/server/src/entry-external-http.ts"
+      - symbol: "startCore"
+        file: "packages/zcode-server-cli/src/server-core/core.ts"
+    invariants:
+      - "One windowless execution process serves a local environment until application shutdown. Window Hosts retain private capabilities; reattaching a renderer cannot create a session worker or grant write access."
+      - "The originating window keeps its bridge and lease. Losing the private execution route must never select a window writer or replay a command."
+      - "Only standalone Server startup coalesces by task database and canonical Source identity within a process. Conflicting configuration or private dependencies are rejected; service reuse grants no session write lease."
 
   - id: "evidence.desktop-startup-critical-path-tests"
     kind: "evidence"
@@ -2566,31 +2620,30 @@ nodes:
 
   - id: "surface.mobile-remote-task-home"
     kind: "ui-surface"
-    label: "Mobile remote task home"
+    label: "Standalone Web task list on mobile"
     aliases:
       - "mobile task list"
       - "remote task status"
       - "手机远控任务首页"
       - "手机任务状态"
     docs:
-      - "docs/web-remote-control/mobile-task-home-design.md"
+      - "packages/web/src/platform/CONTRACT.md"
     codeSeeds:
-      - symbol: "WebRemoteControlMobileTaskHome"
-        file: "packages/ui/src/WebRemoteControlMobileTaskHome.tsx"
-      - symbol: "buildWebRemoteControlTaskTargets"
-        file: "packages/ui/src/lib/webRemoteControlTaskIndex.ts"
+      - symbol: "render"
+        file: "packages/web/src/main.tsx"
+      - symbol: "ProjectSidebar"
+        file: "packages/ui/src/project-sidebar/index.tsx"
 
   - id: "surface.desktop-web-remote-control-dialog"
-    kind: "ui-surface"
-    label: "Desktop Web Remote Control dialog"
+    kind: "evidence"
+    label: "Retired Desktop QR pairing dialog"
     aliases:
       - "Web Remote Control QR dialog"
       - "手机远控二维码弹窗"
     docs:
-      - "docs/web-remote-control/web-remote-control-architecture.md"
-    codeSeeds:
-      - symbol: "WebRemoteControlDialog"
-        file: "packages/ui/src/web-remote-control/WebRemoteControlDialog.tsx"
+      - "packages/web/src/platform/CONTRACT.md"
+    invariants:
+      - "The former pairing dialog is not an entry point for standalone Web or Android WebView."
 
   - id: "state.task-list-row-projection"
     kind: "state-owner"
@@ -2642,10 +2695,14 @@ nodes:
 
   - id: "state.web-remote-task-target-projection"
     kind: "state-owner"
-    label: "Web remote task target projection"
+    label: "Web task rows from the shared project directory projection"
     codeSeeds:
-      - symbol: "buildWebRemoteControlTaskTargets"
-        file: "packages/ui/src/lib/webRemoteControlTaskIndex.ts"
+      - symbol: "useProjectTree"
+        file: "packages/ui/src/project-sidebar/useProjectTree.ts"
+      - symbol: "applyProjectTaskActivities"
+        file: "packages/ui/src/project-sidebar/view.ts"
+    invariants:
+      - "Web renders the same project tree projection; neither the page nor the WebView owns a second task index."
 
   - id: "service.zcode-task-list"
     kind: "service"
@@ -2755,7 +2812,7 @@ nodes:
       - symbol: "V4InteractionDialogs"
         file: "packages/ui/src/v4/V4InteractionDialogs.tsx"
       - symbol: "onPermissionRequested"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/interactions.ts"
 
   - id: "surface.conversation-tool-call"
     kind: "ui-surface"
@@ -2777,7 +2834,7 @@ nodes:
       - symbol: "toolCallRowToLegacyNode"
         file: "packages/ui/src/v4/toolCallRowAdapter.ts"
       - symbol: "ProductProjection"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/owner.ts"
       - symbol: "groupConsecutiveAssistantSummaries"
         file: "packages/ui/src/v4/conversationAssistantWorkItems.ts"
 
@@ -3188,7 +3245,7 @@ nodes:
       - symbol: "expectAcceptedInputProjection"
         file: "packages/ui/src/v4/conversationProjectionStore.ts"
       - symbol: "ProductProjection"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/owner.ts"
     invariants:
       - "An accepted sendText waits for the same sourceCommandId queue item or real-user userInput row; complete silence triggers one same-sub recovery without synthesizing a row, creating a renderer queue, or replaying the command."
       - "The watchdog reuses the trusted attachment's desktop-continuous or web-remote-replayable delivery boundary; it does not move conversation state into host, relay, or renderer-local queue."
@@ -3206,8 +3263,14 @@ nodes:
       - symbol: "SessionExecutionContract"
         file: "apps/zcode-cli/packages/bootstrap/src/session-execution/contract.ts"
       - file: "apps/zcode-cli/packages/bootstrap/src/session-execution/index.ts"
+      - symbol: "prepareSessionPrompt"
+        file: "apps/zcode-cli/packages/bootstrap/src/session-execution/turn-lease.ts"
+      - symbol: "captureSessionExecutionTarget"
+        file: "apps/zcode-cli/packages/bootstrap/src/session-execution/execution-target.ts"
+      - symbol: "observeSessionTurnStart"
+        file: "apps/zcode-cli/packages/bootstrap/src/session-execution/execution-state.ts"
       - symbol: "acquireSessionResidencyFinalization"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/session-residency.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/session-execution/residency-lease.ts"
       - file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/executor.ts"
       - file: "apps/zcode-cli/packages/bootstrap/tests/command-inbox.test.ts"
     invariants:
@@ -3451,7 +3514,7 @@ nodes:
       - symbol: "refreshActiveWorkspaceSessionModelLimits"
         file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/active-session-model-limits.ts"
       - symbol: "emitModelSelected"
-        file: "apps/zcode-cli/packages/core/src/runtime/methods/steering.ts"
+        file: "apps/zcode-cli/packages/core/src/runtime/methods/model/selection-event.ts"
 
   - id: "service.automation"
     kind: "service"
@@ -3487,7 +3550,7 @@ nodes:
     label: "Conversation row action command authority"
     codeSeeds:
       - symbol: "resolveRowActionTarget"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/owner.ts"
       - symbol: "editUserQuery"
         file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/handlers/fork-edit-retry.ts"
 
@@ -3527,6 +3590,10 @@ nodes:
       - "docs/specs/stable-external-api.md"
       - "docs/specs/desktop-agent-evolution.md"
     codeSeeds:
+      - symbol: "main"
+        file: "apps/zcode-cli/packages/cli/src/main.ts"
+      - symbol: "run"
+        file: "apps/zcode-cli/packages/cli/src/run.ts"
       - symbol: "connectTerminal"
         file: "apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts"
       - symbol: "runAttachedTerminal"
@@ -3591,7 +3658,10 @@ nodes:
     label: "Persisted session history-first and runtime activation"
     docs:
       - "docs/v4-refactor/17-cold-resume-runtime-activation.md"
+      - "apps/zcode-cli/packages/bootstrap/src/session-lifecycle/CONTRACT.md"
     codeSeeds:
+      - symbol: "SessionLifecycleController"
+        file: "apps/zcode-cli/packages/bootstrap/src/session-lifecycle/controller.ts"
       - symbol: "activateSessionForResume"
         file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts"
       - symbol: "ColdSessionResumeCoordinator"
@@ -3912,23 +3982,27 @@ nodes:
 
   - id: "service.shared-host-attachment"
     kind: "service"
-    label: "Web remote shared-host attachment"
+    label: "Window Host scoped MessagePort exposure"
+    docs:
+      - "docs/specs/local-runtime-composition.md"
     codeSeeds:
-      - symbol: "createWebRemoteControlSharedHostAttachments"
-        file: "packages/desktop/src/main/webRemoteControlSharedHostAttachments.ts"
+      - symbol: "exposeServicesOnMessagePort"
+        file: "packages/desktop/src/host/index.ts"
+      - symbol: "createWindowHostAttachmentRegistry"
+        file: "packages/desktop/src/host/windowHostAttachmentRegistry.ts"
+    invariants:
+      - "The Host retains its service collection when a port detaches. Standalone Web uses the Source WebSocket, not a Window Host MessagePort."
 
   - id: "service.desktop-web-remote-control-authorization"
-    kind: "service"
-    label: "Desktop Web Remote Control start dispatch boundary"
+    kind: "evidence"
+    label: "Retired Desktop relay start and pairing IPC"
+    docs:
+      - "packages/web/src/platform/CONTRACT.md"
     codeSeeds:
-      - symbol: "registerWebRemoteControlIpcHandlers"
-        file: "packages/desktop/src/main/desktopWebRemoteControlIpc.ts"
-      - symbol: "authorizeStart"
-        file: "packages/desktop/src/main/webRemoteControlManager.ts"
+      - symbol: "connect"
+        file: "packages/web/src/main.tsx"
     invariants:
-      - "Start and reset-pairing do not add Desktop native confirmation; QR refresh keeps its renderer confirmation."
-      - "The internal one-time ticket binds window and workspace targets but is not proof of user authorization and is not an XSS mitigation."
-      - "Renderer-reachable IPC dependencies expose only target-bound start/reset methods."
+      - "The page rejects legacy remote links before opening the Source connection; a retired relay URL never authorizes a Window Host attachment."
 
   - id: "service.desktop-app-shutdown-policy"
     kind: "service"
@@ -4092,6 +4166,8 @@ nodes:
       - "docs/specs/session-journal-persistence.md"
       - "docs/specs/desktop-agent-evolution.md"
     codeSeeds:
+      - symbol: "SqliteSessionStore"
+        file: "apps/zcode-cli/packages/adapters/src/storage/session-store/sqlite-session-store.ts"
       - symbol: "SessionJournal"
         file: "apps/zcode-cli/packages/adapters/src/storage/session-store/journal/store.ts"
       - symbol: "recoverSessionJournal"
@@ -4102,9 +4178,22 @@ nodes:
         file: "apps/zcode-cli/packages/adapters/src/storage/session-store/journal/codecs.ts"
       - file: "apps/zcode-cli/packages/adapters/tests/session-journal-persistence.test.ts"
     invariants:
-      - "The journal records already-materialized session facts and is not a command inbox; a SQLite projection watermark and journal append commit atomically, while recovery rebuilds projection only and never re-sends commands or external side effects."
+      - "SqliteSessionStore validates the prior watermark, appends and syncs materialized facts, then commits the projection and its watermark in SQLite. The file and database are not one atomic write; recovery applies only verified complete records and never replays commands or external effects."
       - "Session identity, ownership, monotonic sequence, batch completeness and checksums are validated fail-closed; missing snapshots never clear existing rows and an unknown commit result is retained as evidence."
       - "Journal and projection remain isolated by workspace/session authority; publisher, owner/lease and remote delivery semantics stay upstream of this persistence adapter."
+
+  - id: "persistence.desktop-user-data-root"
+    kind: "persistence"
+    label: "Desktop configurable user-data root and bootstrap pointer"
+    docs:
+      - "docs/desktop/configurable-data-directory.md"
+    codeSeeds:
+      - symbol: "applyEarlyDataBaseDirBootstrap"
+        file: "packages/desktop/src/main/desktopDataBaseDirBootstrap.ts"
+      - symbol: "getZCodeDataRootDir"
+        file: "packages/services/src/paths.ts"
+    invariants:
+      - "The bootstrap pointer selects the base directory. User data lives under its .zcode root, separate from project-local .zcode files."
 
   - id: "persistence.app-settings"
     kind: "persistence"
@@ -4181,7 +4270,7 @@ nodes:
       - "docs/specs/desktop-agent-evolution.md"
       - "docs/specs/stable-external-api.md"
     invariants:
-      - "Web remote and Mobile recover from the shared Host with snapshots, monotonic watermarks and bounded gap repair; relay or renderer state never becomes the execution owner."
+      - "Standalone Web and Mobile recover from the Source via snapshots, monotonic watermarks and bounded gap repair; neither the page nor the WebView becomes the execution owner."
       - "Remote reconnect preserves workspaceIdentity fallback and remoteSessionId, rejects stale instances, and does not re-submit a command without its original receipt key."
 
   - id: "boundary.workspace-key"
@@ -4789,8 +4878,8 @@ nodes:
       - file: "packages/desktop/src/host/index.ts"
       - symbol: "useGlobalTaskList"
         file: "packages/ui/src/hooks/useGlobalTaskList.ts"
-      - symbol: "createWebRemoteControlSharedHostAttachments"
-        file: "packages/desktop/src/main/webRemoteControlSharedHostAttachments.ts"
+      - symbol: "createWindowHostAttachmentRegistry"
+        file: "packages/desktop/src/host/windowHostAttachmentRegistry.ts"
 
   - id: "evidence.r3-remote-automation-plan"
     kind: "evidence"
@@ -4821,6 +4910,10 @@ nodes:
         file: "packages/desktop/src/host/windowRemoteConnectionRegistry.ts"
       - symbol: "createRemoteWorkspaceSessionManager"
         file: "packages/desktop/src/main/desktopRemoteSessions.ts"
+      - symbol: "registerDesktopProjectWorkspaceNavigationIpc"
+        file: "packages/desktop/src/main/desktopProjectWorkspaceNavigationIpc.ts"
+    invariants:
+      - "Main derives the trusted window from the IPC sender. Desktop project navigation selects desktop-continuous; the standalone Web client connects to its own Source rather than this IPC adapter."
 
   - id: "boundary.window-host-scoped-service-attachment"
     kind: "boundary"
@@ -4830,8 +4923,8 @@ nodes:
       - "docs/web-remote-control/web-remote-control-architecture.md"
     codeSeeds:
       - file: "packages/desktop/src/host/index.ts"
-      - symbol: "createWebRemoteControlSharedHostAttachments"
-        file: "packages/desktop/src/main/webRemoteControlSharedHostAttachments.ts"
+      - symbol: "createWindowHostAttachmentRegistry"
+        file: "packages/desktop/src/host/windowHostAttachmentRegistry.ts"
       - file: "packages/desktop/src/renderer/src/main.tsx"
 
   - id: "evidence.ssh-remote-p0-e2e"
@@ -5076,6 +5169,16 @@ nodes:
         file: "packages/zcode-server-cli/src/runtime/releaseManager.ts"
       - symbol: "resolveCoreServerId"
         file: "packages/zcode-server-cli/src/server-core/serverIdentity.ts"
+      - symbol: "Supervisor"
+        file: "packages/zcode-server-cli/src/supervisor/supervisor.ts"
+      - symbol: "stopForUpdate"
+        file: "packages/zcode-server-cli/src/supervisor/updateIdle.ts"
+      - symbol: "startCore"
+        file: "packages/zcode-server-cli/src/server-core/core.ts"
+      - symbol: "CoreUpdateGate"
+        file: "packages/zcode-server-cli/src/server-core/updateIdle.ts"
+    invariants:
+      - "Non-forced updates require current child, generation and requestId proof. Core rechecks activity and seals admission before shutdown; a task count, Host progress, timeout or stale reply cannot prove idle. Force skips only the idle proof, not child identity."
 
   - id: "service.multi-server-controller"
     kind: "service"
@@ -5288,8 +5391,8 @@ nodes:
     docs:
       - "docs/chat/conversation-hook-turn-summary.md"
     codeSeeds:
-      - symbol: "ProductProjection.onHookRunLifecycle"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts"
+      - symbol: "onHookRunLifecycle"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/hooks.ts"
       - symbol: "ConversationHookDetailsAction"
         file: "packages/ui/src/v4/ConversationHookDetailsAction.tsx"
       - symbol: "ConversationTurnGroup"
@@ -5424,7 +5527,7 @@ nodes:
       - symbol: "buildProtocolPermissionOptions"
         file: "apps/zcode-cli/packages/bootstrap/src/permission-options.ts"
       - symbol: "onPermissionRequested"
-        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection.ts"
+        file: "apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/product-projection/interactions.ts"
 
   - id: "surface.workflow-run-confirmation-dialog"
     kind: "ui-surface"
@@ -5669,9 +5772,39 @@ nodes:
   - id: "service.zcode-agent-connection-scope"
     kind: "service"
     label: "Host-trusted ZCode Agent attachment connection scope"
+    docs:
+      - "docs/specs/source-session-write-ownership.md"
     codeSeeds:
       - symbol: "createZCodeAgentConnectionScope"
         file: "packages/services/src/zcode-agent/zcodeAgentConnectionScope.ts"
+      - symbol: "setupChannelServer"
+        file: "packages/server/src/http.ts"
+      - symbol: "exposeWebSocket"
+        file: "packages/zcode-server-cli/src/server-core/http.ts"
+      - file: "packages/server/src/entry-external-http.ts"
+
+  - id: "state.source-session-write-ownership"
+    kind: "state-owner"
+    label: "Source Agent session write leases and child binding"
+    aliases: ["Source 会话写权", "session/bindChild"]
+    docs:
+      - "docs/specs/source-session-write-ownership.md"
+    codeSeeds:
+      - file: "packages/services/src/zcode-agent/sessionWriteAdmission.ts"
+      - symbol: "createSourceSessionWrites"
+        file: "packages/services/src/zcode-agent/sourceSessionWrites.ts"
+      - symbol: "getSourceConnectionAgent"
+        file: "packages/services/src/zcode-agent/sourceSessionWrites.ts"
+      - symbol: "withSessionCreationAdmission"
+        file: "packages/services/src/zcode-agent/sessionCreationAdmission.ts"
+      - symbol: "withSessionChildBinding"
+        file: "packages/services/src/zcode-agent/sessionCreationAdmission.ts"
+      - symbol: "SessionChildBindingRegistry"
+        file: "packages/services/src/zcode-agent/sessionChildBinding.ts"
+    invariants:
+      - "On one original Agent, the first writer reserves [workspaceIdentity?.trim() || workspacePath, sessionId] before forwarding. remoteSessionId is forwarded, not a second ownership key."
+      - "An unassigned ID or child binds through the original one-shot callback before first input, never from a duplicate ACK. Disconnect seals new writes immediately and releases only the old lease after in-flight calls settle."
+      - "Desktop local writes use the resident Host bridge, not an additional Source write gate. Connection ownership never replaces CLI admission."
 
   - id: "capability.plugin-creator-entry"
     kind: "capability"
@@ -5772,7 +5905,7 @@ nodes:
       - "docs/specs/desktop-agent-evolution.md"
     codeSeeds:
       - symbol: "runPlanCommand"
-        file: "apps/zcode-cli/packages/cli/src/plan-command.ts"
+        file: "apps/zcode-cli/packages/cli/src/workflow-plan/command.ts"
       - symbol: "createFilePlanStore"
         file: "apps/zcode-cli/packages/cli/src/workflow-plan/store.ts"
       - symbol: "buildPlanGraph"
@@ -5818,10 +5951,12 @@ nodes:
     docs:
       - "docs/specs/dynamic-workflow-plan.md"
     codeSeeds:
+      - symbol: "run"
+        file: "apps/zcode-cli/packages/cli/src/run.ts"
       - symbol: "runPlanCommand"
-        file: "apps/zcode-cli/packages/cli/src/plan-command.ts"
+        file: "apps/zcode-cli/packages/cli/src/workflow-plan/command.ts"
       - symbol: "PlanCommandIO"
-        file: "apps/zcode-cli/packages/cli/src/plan-command.ts"
+        file: "apps/zcode-cli/packages/cli/src/workflow-plan/command.ts"
     invariants:
       - "The command adapter owns argument and output translation only; plan state and workflow execution remain behind FilePlanStore and the injected existing runner."
 
@@ -5835,10 +5970,16 @@ nodes:
     docs:
       - "docs/specs/cli-tool-concurrency.md"
     codeSeeds:
+      - symbol: "executeToolBatch"
+        file: "apps/zcode-cli/packages/core/src/tool/executor/batch-runner.ts"
+      - symbol: "executeToolSchedule"
+        file: "apps/zcode-cli/packages/core/src/tool/executor/batch-runner.ts"
+      - symbol: "createToolLeaseAcquirer"
+        file: "apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts"
       - symbol: "resolveToolConcurrencyResource"
         file: "apps/zcode-cli/packages/core/src/tool/concurrency-policy.ts"
       - symbol: "ToolConcurrencyCoordinator"
-        file: "apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts"
+        file: "apps/zcode-cli/packages/core/src/tool/executor/concurrency/coordinator.ts"
       - symbol: "getToolConcurrencyCoordinator"
         file: "apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts"
     invariants:
@@ -5853,12 +5994,34 @@ nodes:
       - "docs/specs/cli-tool-concurrency.md"
     codeSeeds:
       - symbol: "ToolConcurrencyCoordinator"
-        file: "apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts"
+        file: "apps/zcode-cli/packages/core/src/tool/executor/concurrency/coordinator.ts"
       - symbol: "getToolConcurrencyCoordinator"
         file: "apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts"
     invariants:
       - "The coordinator is the only mutable owner of active leases, pending admission and high-water backpressure; Scheduler keeps only a static plan."
       - "A cancelled waiter never reaches the handler, and a lease released twice cannot decrement capacity or wake a later call twice."
+
+  - id: "state.cli-file-touch"
+    kind: "state-owner"
+    label: "CLI file conflict index and bounded cross-process notices"
+    aliases: ["文件冲突告警", "FileTouchExchange"]
+    docs:
+      - "apps/zcode-cli/packages/core/src/runtime/file-touch/CONTRACT.md"
+    codeSeeds:
+      - file: "apps/zcode-cli/packages/core/src/runtime/file-touch/contract.ts"
+      - symbol: "registerRuntimeFileTouchSession"
+        file: "apps/zcode-cli/packages/core/src/runtime/file-touch/runtime.ts"
+      - symbol: "settleToolResults"
+        file: "apps/zcode-cli/packages/core/src/runtime/methods/tool-result-settlement.ts"
+      - symbol: "noteFileTouchConflicts"
+        file: "apps/zcode-cli/packages/core/src/runtime/file-touch/runtime.ts"
+      - symbol: "FileTouchIndex"
+        file: "apps/zcode-cli/packages/core/src/runtime/file-touch/index.ts"
+      - symbol: "FileTouchExchange"
+        file: "apps/zcode-cli/packages/core/src/runtime/file-touch/exchange.ts"
+    invariants:
+      - "Only the local index owns registered targets and read invalidation. Settlement checks workspace, worktree and permissions before exchanging short-lived mutation metadata, never file contents or authority to read or execute."
+      - "Only a queued steer confirms a notice for the original registration. A late receipt cannot acknowledge a replacement."
 
   - id: "capability.cold-resume-reconciliation"
     kind: "capability"
@@ -5892,17 +6055,36 @@ nodes:
         file: "apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts"
       - symbol: "reconcileColdInputs"
         file: "apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts"
+      - symbol: "stageRecoveryCheckpoint"
+        file: "apps/zcode-cli/packages/adapters/src/storage/session-store/recovery-checkpoint.ts"
+      - symbol: "projectRecoveryCheckpoint"
+        file: "apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery-checkpoint.ts"
       - file: "apps/zcode-cli/packages/core/tests/runtime-cold-recovery.test.ts"
+      - file: "apps/zcode-cli/packages/core/tests/runtime-cold-recovery-checkpoint.test.ts"
+      - file: "apps/zcode-cli/packages/adapters/tests/session-store-recovery-checkpoint.test.ts"
     invariants:
       - "Recovery reads authoritative session facts and performs only guarded promotion or settlement; it does not become a second queue, dispatch owner or synthetic transcript writer."
+      - "A checkpoint is evidence from the original journal transaction, never permission to replay a tool. Unknown effects require explicit confirmation."
 
   - id: "service.web-remote-attachment"
     kind: "service"
-    label: "Web replayable attachment binding"
+    label: "Standalone Web / Mobile replayable attachment binding"
     docs:
       - "docs/specs/desktop-agent-evolution.md"
       - "docs/specs/remote-source-authority-reconnect.md"
+      - "docs/specs/multi-surface-attach.md"
+      - "packages/web/src/platform/CONTRACT.md"
     codeSeeds:
+      - symbol: "resolveSessionLink"
+        file: "packages/web/src/main.tsx"
+      - symbol: "AttachedSession"
+        file: "packages/web/src/main.tsx"
+      - symbol: "connect"
+        file: "packages/web/src/main.tsx"
+      - symbol: "createSurfaceServiceAccess"
+        file: "packages/client/src/messageport.ts"
+      - symbol: "WebAttachmentSource"
+        file: "packages/web/src/platform/contract.ts"
       - symbol: "webTarget"
         file: "packages/web/src/platform/webAttachment.ts"
       - symbol: "prepareWebAttachment"
@@ -5911,8 +6093,9 @@ nodes:
         file: "packages/web/src/platform/webAttachment.ts"
       - file: "packages/web/src/platform/index.ts"
     invariants:
-      - "The web adapter accepts only the replayable hello/client mode and delivery profile, rebinds through the existing remote workspace session registry, and releases only its own attachment generation."
-      - "workspaceIdentity?.trim() || workspacePath is the route key; remoteSessionId is a per-attachment handle and stale generations cannot publish into a replacement."
+      - "Wide and narrow layouts share the page-owned SDK connection. The platform consumes WebAttachmentSource, verifies the replayable hello, then binds the current generation. It neither reconnects nor redirects retired relay links to /ws."
+      - "workspaceIdentity?.trim() || workspacePath is the route key. A stable logical remoteSessionId is not a physical connectionId; stale proxies cannot publish into a replacement or inherit a write lease."
+      - "A targeted session link mounts only the selected pane and defaults to observation. An interactive link requests scoped actions; neither the URL nor reconnect grants write ownership."
       - "Web remains snapshot/watermark/gap-repair replayable and never becomes the session, execution or service-fact owner."
 
   - id: "capability.sea-cli-runtime-packaging"
@@ -5926,6 +6109,12 @@ nodes:
     codeSeeds:
       - symbol: "prepareSeaKeyring"
         file: "apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts"
+      - symbol: "main"
+        file: "apps/zcode-cli/packages/cli/src/main.ts"
+      - symbol: "collectSeaTuiAssets"
+        file: "apps/zcode-cli/packages/cli/scripts/sea-tui-assets.mjs"
+      - symbol: "verifyTuiRuntimeAssets"
+        file: "apps/zcode-cli/packages/cli/scripts/terminal-runtime-assets.mjs"
       - file: "apps/zcode-cli/packages/cli/scripts/build-sea.mjs"
     invariants:
       - "SEA stages only the embedded keyring wrapper and native bytes under a private hash-addressed cache, verifies byte identity, and redirects only @napi-rs/keyring."
@@ -5937,6 +6126,24 @@ nodes:
       - symbol: "prepareSeaKeyring"
         file: "apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts"
 
+  - id: "surface.context-index-overview"
+    kind: "ui-surface"
+    label: "Workspace index settings and attachment-scoped status"
+    aliases: ["索引管理", "工作区索引"]
+    docs:
+      - "packages/ui/src/context-engine-settings/CONTRACT.md"
+    codeSeeds:
+      - symbol: "ContextEngineSettingsSection"
+        file: "packages/ui/src/context-engine-settings/ContextEngineSettingsSection.tsx"
+      - symbol: "useIndexOverview"
+        file: "packages/ui/src/context-engine-settings/useIndexOverview.ts"
+      - symbol: "resolveIndexTarget"
+        file: "packages/ui/src/context-engine-settings/indexWorkspaceRouting.ts"
+      - symbol: "isLiveIndexRoute"
+        file: "packages/ui/src/context-engine-settings/indexWorkspaceRouting.ts"
+    invariants:
+      - "useIndexOverview owns the list, grouping reads and subscriptions by actual context service. Offline remotes never fall back to local; stale replies cannot overwrite a replacement attachment or a newer push."
+
   - id: "capability.prompt-enhancer-channel"
     kind: "capability"
     label: "Workspace-scoped prompt enhancer RPC channel"
@@ -5946,11 +6153,15 @@ nodes:
     docs:
       - "docs/prompt-enhancer.md"
     codeSeeds:
+      - symbol: "usePromptEnhance"
+        file: "packages/ui/src/v4/composer/usePromptEnhance.ts"
       - symbol: "createPromptEnhancerChannel"
         file: "packages/services/src/prompt-enhancer/promptEnhancerChannel.ts"
+      - symbol: "createPromptEnhancerService"
+        file: "packages/services/src/prompt-enhancer/promptEnhancerService.ts"
       - symbol: "snapshotEnhanceRequest"
         file: "packages/context-engine/src/promptEnhancerEvidence.ts"
-      - symbol: "generatePrompt"
+      - symbol: "createPromptEnhanceRunner"
         file: "packages/context-engine/src/promptEnhancerRun.ts"
     invariants:
       - "The channel binds each request to the approved local or remote attachment, keeps one requestId owner per service, and releases only the originating RPC subscription on cancellation or terminal event."
@@ -5960,10 +6171,12 @@ nodes:
     kind: "service"
     label: "Prompt enhancer RPC stream adapter"
     codeSeeds:
+      - symbol: "ServiceCollection.exposeOnChannelServer"
+        file: "packages/services/src/collection.ts"
       - symbol: "createPromptEnhancerChannel"
         file: "packages/services/src/prompt-enhancer/promptEnhancerChannel.ts"
     invariants:
-      - "The service exposes only enhance/cancel and the typed event stream; it does not own prompt drafts or workspace session state."
+      - "The service exposes only enhance, cancel and onDidEnhanceEvent; it does not own prompt drafts or workspace session state."
 
   - id: "evidence.execution-centralization-regression"
     kind: "evidence"
@@ -5971,8 +6184,13 @@ nodes:
     codeSeeds:
       - file: "apps/zcode-cli/packages/cli/tests/plan-command.test.ts"
       - file: "apps/zcode-cli/packages/bootstrap/tests/agent-team-v4.test.ts"
+      - file: "apps/zcode-cli/packages/bootstrap/tests/session-execution/turn-lease.test.ts"
+      - file: "apps/zcode-cli/packages/bootstrap/tests/session-execution/turn-handoff.test.ts"
+      - file: "apps/zcode-cli/packages/bootstrap/tests/session-lifecycle/reservation.test.ts"
+      - file: "apps/zcode-cli/packages/adapters/tests/session-journal-persistence.test.ts"
       - file: "apps/zcode-cli/packages/core/tests/runtime-cold-recovery.test.ts"
       - file: "apps/zcode-cli/packages/core/tests/tool-concurrency.test.ts"
+      - file: "apps/zcode-cli/packages/core/tests/file-touch-settlement.test.ts"
       - file: "apps/zcode-cli/packages/core/tests/file-touch-exchange.test.ts"
     docs:
       - "docs/specs/desktop-agent-evolution.md"
@@ -5981,6 +6199,7 @@ nodes:
     invariants:
       - "Tests are evidence of owner, admission, recovery and isolation contracts; they do not become a second runtime or proof that static reachability is product semantics."
 
+edges:
   - from: "capability.archive-permanent-deletion"
     to: "surface.archive-management"
     type: "implemented-in"
@@ -6540,7 +6759,7 @@ nodes:
     to: "boundary.web-remote-replayable"
     type: "must-not-add-recovery-state-to"
     rank: "invariant-only"
-    condition: "Mobile remote reuses the existing shared-host attachment; proxy policy adds no relay, snapshot, queue, owner, or replay state."
+    condition: "Standalone Web uses its own Source connection; Desktop proxy policy adds no snapshot, queue, owner, or replay state."
   - from: "capability.host-api-network-policy"
     to: "evidence.host-api-network-policy-tests"
     type: "covered-by"
@@ -6614,7 +6833,7 @@ nodes:
     to: "boundary.web-remote-replayable"
     type: "must-not-enter-replayable-state"
     rank: "invariant-only"
-    condition: "Mobile remote may call the shared-host BrowserControl RPC, but recording jobs and frame/artifact state never enter relay, task snapshots, replay queues or a second mobile runtime."
+    condition: "Web replayable delivery grants no Window Host browser authority. Recording jobs, frames and artifacts never enter task snapshots or replay queues."
   - from: "capability.browser-webview-video-recording"
     to: "evidence.browser-webview-video-recording-tests"
     type: "covered-by"
@@ -7268,7 +7487,7 @@ nodes:
     to: "boundary.web-remote-replayable"
     type: "must-not-enter-replayable-state"
     rank: "invariant-only"
-    condition: "Mobile remote only attaches to the existing shared host; relay/main do not own CUA state."
+    condition: "Standalone Web and Mobile attach to the Source; the page and replayable delivery do not own Desktop CUA state."
   - from: "capability.build-release-engineering"
     to: "service.cua-plugin-dev-runtime-assets"
     type: "produces-dev-runtime-assets-for"
@@ -8307,9 +8526,9 @@ nodes:
     condition: "Execution residency is re-evaluated only after completion, projection/publisher drain and release of the current execution lease; ready is not treated as idle."
   - from: "state.session-execution-authority"
     to: "persistence.session-journal"
-    type: "owns-transactional-watermark-for"
+    type: "persists-materialized-facts-through"
     rank: "must-inspect"
-    condition: "The CLI record owns admitted execution identity; SQLite journal append and projection watermark are one transaction, while the adapter does not own admission."
+    condition: "The execution record owns turn identity and finalization. The session store owns the SQLite projection watermark, not command admission."
   - from: "state.session-execution-authority"
     to: "service.session-execution-publisher"
     type: "drains-before-release-through"
@@ -8366,7 +8585,7 @@ nodes:
     rank: "must-inspect"
     condition: "Reconnect reads the existing service snapshot/event watermarks and releases only its own observer scope; it never restarts or takes over the runtime."
   - from: "capability.remote-delivery"
-    to: "service.shared-host-attachment"
+    to: "service.web-remote-attachment"
     type: "implemented-by"
     rank: "must-inspect"
   - from: "capability.remote-delivery"
@@ -8375,16 +8594,16 @@ nodes:
     rank: "must-inspect"
   - from: "capability.remote-delivery"
     to: "surface.desktop-web-remote-control-dialog"
-    type: "renders-in"
-    rank: "must-inspect"
+    type: "must-not-revive"
+    rank: "invariant-only"
   - from: "surface.desktop-web-remote-control-dialog"
     to: "service.desktop-web-remote-control-authorization"
-    type: "commits-start-and-reset-through"
-    rank: "must-inspect"
+    type: "retired-with"
+    rank: "evidence-only"
   - from: "service.desktop-web-remote-control-authorization"
     to: "service.shared-host-attachment"
-    type: "dispatches-start-before"
-    rank: "must-inspect"
+    type: "must-remain-isolated-from"
+    rank: "invariant-only"
   - from: "surface.mobile-remote-task-home"
     to: "state.web-remote-task-target-projection"
     type: "projects-from"
@@ -8407,7 +8626,7 @@ nodes:
     type: "isolated-by"
     rank: "must-inspect"
   - from: "boundary.web-remote-replayable"
-    to: "service.shared-host-attachment"
+    to: "service.web-remote-attachment"
     type: "attaches-through"
     rank: "must-inspect"
   - from: "boundary.web-remote-replayable"
@@ -8988,7 +9207,7 @@ nodes:
     to: "boundary.web-remote-replayable"
     type: "must-not-change-delivery"
     rank: "invariant-only"
-    condition: "Mobile remote control reuses the shared-host attachment and web-remote-replayable boundary; it never creates a separate Agent runtime."
+    condition: "The mobile page reuses the Web Source connection and web-remote-replayable delivery; it never creates a separate Agent runtime."
   - from: "surface.new-task-suggested-prompts"
     to: "capability.workspace-identity"
     type: "depends-on"
@@ -9124,9 +9343,9 @@ nodes:
     condition: "task-index remains the membership authority; sessions-index only overlays live facts and the projection is memory-only."
   - from: "boundary.window-host-scoped-service-attachment"
     to: "capability.remote-delivery"
-    type: "attaches-to"
-    rank: "must-inspect"
-    condition: "Main and relay only forward authenticated ports and payloads; they do not own task, stream, queue, or snapshot state."
+    type: "must-remain-isolated-from"
+    rank: "invariant-only"
+    condition: "Window Host MessagePorts are scoped to Desktop. Standalone Web connects to the Source without Main or a Desktop relay."
   - from: "capability.window-single-host-controller-r1"
     to: "capability.workspace-identity"
     type: "isolates-through"
@@ -9884,6 +10103,56 @@ nodes:
     to: "evidence.execution-centralization-regression"
     type: "covered-by"
     rank: "evidence-only"
+
+  - from: "service.desktop-local-host-startup"
+    to: "service.local-runtime-composition"
+    type: "starts-services-through"
+    rank: "must-inspect"
+    condition: "Main discovers the execution process by environment. A Window Host binds its private route before exposing a surface; renderer reattachment only replaces a port."
+  - from: "service.shared-host-attachment"
+    to: "service.local-runtime-composition"
+    type: "attaches-without-owning"
+    rank: "must-inspect"
+    condition: "Closing one local port revokes only that attachment, not the underlying service collection."
+  - from: "service.zcode-stable-launcher"
+    to: "service.local-runtime-composition"
+    type: "starts-server-services-through"
+    rank: "must-inspect"
+    condition: "Core uses the standalone Server startup barrier, never a Desktop Window Host cache."
+  - from: "service.web-remote-attachment"
+    to: "service.zcode-agent-connection-scope"
+    type: "binds-through"
+    rank: "must-inspect"
+    condition: "The Source /ws endpoint assigns the terminal-client connection. A new SDK proxy cannot resume the old write lease."
+  - from: "service.zcode-agent-connection-scope"
+    to: "state.source-session-write-ownership"
+    type: "checks-writes-against"
+    rank: "conditional"
+    condition: "Source WebSocket and External HTTP scopes share arbitration on the injected original Agent; a temporary observer is not a new writer."
+  - from: "state.source-session-write-ownership"
+    to: "capability.central-session-execution"
+    type: "forwards-authorized-commands-to"
+    rank: "must-inspect"
+    condition: "The connection gate rejects competing writers without queueing; CommandInbox still serializes accepted inputs."
+  - from: "state.source-session-write-ownership"
+    to: "boundary.workspace-key"
+    type: "isolated-by"
+    rank: "must-inspect"
+    condition: "A different cwd or remoteSessionId cannot split ownership of one workspace identity and session."
+  - from: "capability.agent-core-runtime"
+    to: "state.cli-file-touch"
+    type: "records-settled-file-changes-in"
+    rank: "must-inspect"
+    condition: "Runtime registration and tool settlement use the file-touch contract; a notice is not a tool execution lease."
+  - from: "state.cli-file-touch"
+    to: "evidence.execution-centralization-regression"
+    type: "covered-by"
+    rank: "evidence-only"
+  - from: "surface.context-index-overview"
+    to: "boundary.workspace-key"
+    type: "isolated-by"
+    rank: "must-inspect"
+    condition: "Each read or action additionally checks the original service, Source, attachment and actual request directory."
 
   - from: "service.web-remote-attachment"
     to: "capability.remote-delivery"

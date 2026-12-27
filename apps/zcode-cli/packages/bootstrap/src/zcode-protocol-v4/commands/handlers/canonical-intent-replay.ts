@@ -16,6 +16,7 @@ import {
   V4InputAdmissionRejectedError,
 } from "../input-admission.js";
 import { commandAdmissionOf } from "../executor.js";
+import { captureRecordOwner } from "../record-access.js";
 import { inputIntentMetadataFromCanonical, resolveEditedInput } from "../input-intent.js";
 import {
   preflightPromptTurn,
@@ -187,7 +188,7 @@ export async function startCanonicalIntent(
     foregroundPromotionLeaseId?: string;
     preparedIntent?: ReturnType<typeof buildCanonicalIntent>;
   },
-): Promise<void> {
+): Promise<boolean> {
   const requireQueue = options?.requireQueue === true;
   const retainQueuedTurnExecution = host.retainQueuedTurnExecution;
   // 入队路径的凭据只能驻留内存；宿主不提供暂存能力时必须整体退回会话模型，不留半程加速。
@@ -214,7 +215,7 @@ export async function startCanonicalIntent(
     }
   }
   if (editTarget.intent.kind === "sendGoalCommand") {
-    await applyGoalCommand(host, record, {
+    return applyGoalCommand(host, record, {
       inputId: envelope.commandId,
       objective: text,
       displayText: options?.displayText,
@@ -223,7 +224,6 @@ export async function startCanonicalIntent(
       foregroundPromotionLeaseId: options?.foregroundPromotionLeaseId,
       intent,
     });
-    return;
   }
   try {
     const started = await startPreflightedPromptTurn(host, record, {
@@ -242,6 +242,8 @@ export async function startCanonicalIntent(
     if (requireQueue && started.admission.kind !== "queued") {
       throw new Error("edited input was not admitted to the queue");
     }
+    // 普通输入的 promotion 租约仍由 edit/retry 调用者归还。
+    return false;
   } catch (error) {
     if (canRetainQueuedHighspeed) {
       host.deleteQueuedTurnExecution?.(record.app.sessionId, envelope.commandId);
@@ -271,7 +273,9 @@ export async function prepareEditReplacement(
   if (!hasPromptInput(payload.newText, attachmentRefs) && !replacement.conversationQuotes?.length) {
     throw new V4InputAdmissionRejectedError("proto.invalidPayload", "input must not be empty");
   }
-  const attachments = await mapAttachmentRefsToTurnAttachments(record.app, attachmentRefs);
+  const owner = captureRecordOwner(host, record);
+  const attachments = await mapAttachmentRefsToTurnAttachments(owner.app, attachmentRefs);
+  owner.assertCurrent();
   const highspeed =
     replacement.kind === "sendText" &&
     payload.highspeedMeta &&
@@ -359,7 +363,7 @@ export async function prepareEditReplacement(
         });
         return { leaseTransferred: true };
       case "resumeGoal": {
-        await applyResumeGoal(host, record, {
+        const leaseTransferred = await applyResumeGoal(host, record, {
           inputId: envelope.commandId,
           preflighted: true,
           foregroundPromotionLeaseId,
@@ -367,11 +371,12 @@ export async function prepareEditReplacement(
         const result = {
           type: "editUserQuery",
           disposition: "rewind",
-          sessionId: record.app.sessionId,
+          sessionId: owner.sessionId,
           replacementKind: "resumeGoal",
         } as const;
+        if (!owner.isCurrent()) return { result, leaseTransferred };
         try {
-          await host.recordPersistentCommandFact?.(record.app.sessionId, "timeline", {
+          await host.recordPersistentCommandFact?.(owner.sessionId, "timeline", {
             commandId: envelope.commandId,
             ...(requestIdentity ? { requestIdentity } : {}),
             status: "accepted",
@@ -384,7 +389,7 @@ export async function prepareEditReplacement(
             error: String(error),
           });
         }
-        return { result, leaseTransferred: true };
+        return { result, leaseTransferred };
       }
       case "createSelectionSideSession": {
         const result = await selectionSideSessionHandlers.createSelectionSideSession(host, {
@@ -398,7 +403,7 @@ export async function prepareEditReplacement(
       }
       default:
         try {
-          await startCanonicalIntent(
+          const leaseTransferred = await startCanonicalIntent(
             host,
             record,
             envelope,
@@ -415,14 +420,15 @@ export async function prepareEditReplacement(
               preparedIntent,
             },
           );
+          return { leaseTransferred };
         } catch (error) {
           if (
             replacement.kind !== "sendText" ||
             !(error instanceof V4PromptRejectedError) ||
-            error.reasonCode !== "activePrompt"
+            !error.busy || !owner.isCurrent()
           )
             throw error;
-          // The durable branch cut has already happened; keep the replacement input if the legacy admission race occurs.
+          // 分支已裁剪，仅同一实例的普通文本忙拒绝可原位入队，不向替代实例重发。
           host.logger?.warn?.("v4 editUserQuery admission recovered by queue", {
             reason: error.message,
             sessionId: record.app.sessionId,
@@ -439,8 +445,8 @@ export async function prepareEditReplacement(
             highspeed,
             { requireQueue: true },
           );
+          return { leaseTransferred: false };
         }
-        return { leaseTransferred: replacement.kind === "sendGoalCommand" };
     }
   }
   return { kind: replacement.kind, attachmentCount: attachmentRefs?.length ?? 0, execute };

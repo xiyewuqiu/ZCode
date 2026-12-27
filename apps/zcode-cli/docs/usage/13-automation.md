@@ -88,9 +88,9 @@ pnpm --filter @zcode/prompt-trajectory model-io -- --input /absolute/path/to/mod
 
 转换器默认关注主轮次，展开可恢复的增量并按连续片段处理；它无法补回已裁剪、覆盖或缺失的请求。非增量请求也不能直接解释为 provider 缓存未命中。输出格式及记录工具说明见[轨迹工具](../../tools/prompt-trajectory/README.md)。
 
-本次对当前源码生成的默认日志执行上述命令，得到 `model-io request.body must contain a messages array.`：记录中的 `request.body.messages` 已被裁掉，转换器要求该字段。此路径未通过实际转换验收，不能直接用作训练数据流水线。保留原始日志和错误；不要把内部 `request.messages` 强行填回 provider 请求体来伪造完整记录。默认日志在本次运行中位于隔离数据目录的 `.zcode/cli/rollout/`。
+当输入日志的 `request.body.messages` 已被裁剪时，当前转换器会报 `model-io request.body must contain a messages array.`；该输入不能直接作为完整训练数据流水线。保留原始日志和错误；不要把内部 `request.messages` 强行填回 provider 请求体来伪造完整记录。日志位置以运行时实际配置的数据目录为准，通常在 `.zcode/cli/rollout/`。
 
-同一辅助包的 `record:prompt` 已在 2026-10-21 修复，并用本地模拟上游验证可以录制。每次录制使用临时 home 与 `ZCODE_STORAGE_DIR`，不读取用户的 skill、插件和会话库；用真实模型录制前，仍需按[轨迹工具](../../tools/prompt-trajectory/README.md)提供 `--model` 与 `--upstream-base-url`。
+`record:prompt` 由同一辅助包提供，fixture 录制可使用本地模拟上游；prompt-only 用例仍须按[轨迹工具](../../tools/prompt-trajectory/README.md)提供 `--model` 与 `--upstream-base-url`。每次录制使用临时 home 与 `ZCODE_STORAGE_DIR`，不读取用户的 skill、插件和会话库。
 
 需要训练数据时，明确采集层、协议、消息顺序、tool call 与 tool result 对应关系、失败样本策略以及隐私处理。使用受控 provider 记录完整请求/响应，并验证与 CLI 工具事件一致；不要只收集最终答案或让模型转述轨迹。
 
@@ -98,6 +98,6 @@ pnpm --filter @zcode/prompt-trajectory model-io -- --input /absolute/path/to/mod
 
 ## 验证范围
 
-本指南在 2026-10-14 对照当前源码核对。已在 macOS arm64 构建 CLI，并用本地模拟 Chat Completions 服务验证个人 provider 配置、普通 JSON、stream-json、显式会话恢复、Bash 执行、plan 拒绝及同步 Hook 拒绝。还验证了本地插件结构、技能与命令发现、项目 Hook 信任的 review/grant/revoke。模拟服务验证接线与格式，不代表真实模型效果。默认 model-io 日志转换未通过，原因见上文；辅助包 record:prompt 于 2026-10-21 修复后用本地模拟上游验证。
+本节中的平台与功能验证记录来自 2026-10-14 的历史运行，仅用于说明当时覆盖的范围，不代表当前源码或当前构建已经重新验收。历史记录包括：在 macOS arm64 构建 CLI，并用本地模拟 Chat Completions 服务验证个人 provider 配置、普通 JSON、stream-json、显式会话恢复、Bash 执行、plan 拒绝及同步 Hook 拒绝；还验证了本地插件结构、技能与命令发现、项目 Hook 信任的 review/grant/revoke。模拟服务只证明接线与格式，不代表真实模型效果。默认 model-io 日志转换的限制见上文。
 
-本次验证在源码工作区执行，未另行构建完整开源导出树。Windows、Linux、全部 SEA 目标、真实 provider、MCP 远程授权和完整 benchmark 评分未在本次文档更新中逐项验收。使用前按目标环境执行最小任务；不要将本指南理解为所有平台与扩展均已实测的声明。
+当前使用前应按目标环境执行最小任务，检查构建版本、doctor 输出、工具事件和任务产物。Windows、Linux、全部 SEA 目标、真实 provider、MCP 远程授权和完整 benchmark 评分不在上述历史记录的覆盖范围内；不要把本指南理解为这些平台与扩展均已实测。

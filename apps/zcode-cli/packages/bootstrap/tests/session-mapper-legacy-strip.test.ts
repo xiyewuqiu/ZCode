@@ -53,6 +53,44 @@ describe("legacy 会话事件剥掉后加的字段", () => {
     },
   );
 
+  it.each(["desktop-continuous", "web-remote-replayable"] as const)(
+    "session.resumed 向 %s 只投影旧字段，无 part 的风险不能变成安全操作",
+    (deliveryKind) => {
+      const base = { directory: "/repo", interruptedToolCount: 0, messageCount: 2, partCount: 1 };
+      const history = { messageCount: 2, appliedMessageCount: 2 };
+      const original = {
+        ...base, resumedTarget: "active", recoveredSteerInputCount: 0,
+        recovery: {
+          mode: "coldRecovery", executionResumed: false, requiresConfirmation: true,
+          checkpoint: { status: "verified" }, execution: { requiresExplicitConfirmation: true },
+          state: {}, retryableSteps: [], incompleteSteps: [], pendingApprovals: [], unconfirmedQueue: [],
+          history: { ...history, internal: true }, retiredSteerInputCount: 1, reconciledInputCount: 0,
+          acceptedIntents: [{ inputId: "old", admittedSequence: 3, delivery: "queue", requiresConfirmation: true,
+            requestIdentity: "internal" }],
+          safeToContinue: [{ messageId: "m", partId: "p", toolCallId: "read" }],
+          unknownEffects: [{ turnId: "t", toolCallId: "orphan", requiresConfirmation: true },
+            { messageId: "m", partId: "p2", toolCallId: "  ", requiresConfirmation: true, internal: true }],
+        },
+      };
+      const before = structuredClone(original);
+      const mapped = mapSessionEvent(event(SessionEventType.SessionResumed, original), deliveryKind);
+      expect(zcodeSessionEventSchema.parse(mapped).payload).toEqual({
+        ...base, resumedTarget: "active", recoveredSteerInputCount: 0,
+        recovery: {
+          history, safeToContinue: [], reconciledInputCount: 0,
+          acceptedIntents: [{ inputId: "old", admittedSequence: 3, delivery: "queue", requiresConfirmation: true }],
+          unknownEffects: [
+            { messageId: "", partId: "", turnId: "t", toolCallId: "orphan", requiresConfirmation: true },
+            { messageId: "m", partId: "p2", toolCallId: "  ", requiresConfirmation: true },
+          ],
+        },
+      });
+      expect(original).toEqual(before);
+      const old = mapSessionEvent(event(SessionEventType.SessionResumed, base), deliveryKind);
+      expect(zcodeSessionEventSchema.parse(old).payload).toEqual(base);
+    },
+  );
+
   it("tool.updated(started) 不带 readOnly 与 sideEffectScope，整条事件过 strict schema", () => {
     const mapped = mapSessionEvent(
       event(SessionEventType.ToolCallStarted, {

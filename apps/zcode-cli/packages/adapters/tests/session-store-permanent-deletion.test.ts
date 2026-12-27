@@ -6,10 +6,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { getSessionJournalPaths } from "../src/storage/session-store/journal/index.js";
 import { SqliteSessionStore } from "../src/storage/session-store/sqlite-session-store.js";
 import {
+  beginSessionDeletion,
   completeSessionDeletion,
   inspectSessionDeletions,
 } from "../src/storage/session-store/repositories/sessions.js";
-import { createMessageId, type SessionId } from "@zcode/contracts";
+import { createMessageId, createTurnId, type ProjectId, type SessionId } from "@zcode/contracts";
 
 const roots: string[] = [];
 afterEach(async () => {
@@ -513,6 +514,118 @@ describe("永久删除存储", () => {
       expect(await store.queryAppUsage(range)).toMatchObject({
         totals: { totalTokens: 0 }, models: [], days: [], dayModels: [],
       });
+    } finally {
+      store.close();
+    }
+  });
+
+  it("删除准入后先排除整树再分页和去重，保留独立 fork 与无会话输入", async () => {
+    const { store } = await setup();
+    const projectID = "project" as ProjectId;
+    const root = "root" as SessionId;
+    const fork = "fork" as SessionId;
+    const record = (text: string, created: number, sessionID?: SessionId) =>
+      store.recordInputHistory({ projectID, sessionID, text, time: { created }, kind: "prompt" });
+    const recall = (skip: number) => store.recallPreviousInputHistory({ projectID, skip });
+    try {
+      const unbound = await record("unbound", 1);
+      await record("root", 2, root);
+      const kept = await record("kept", 3, fork);
+      await record("child", 4, "child" as SessionId);
+      expect(await recall(0)).toMatchObject({ text: "child" });
+      const { revision } = await store.inspectSessionDeletion(root);
+      await store.beginSessionDeletion(root, revision, "delete-root", []);
+      expect(await recall(0)).toEqual(kept);
+      expect(await recall(1)).toEqual(unbound);
+      expect(await recall(2)).toBeNull();
+      expect(await record("kept", 5, fork)).toBeNull();
+      expect(await record("child", 6, fork)).not.toBeNull();
+    } finally {
+      store.close();
+    }
+  });
+
+  it("用量查询中途另一连接准入删除，本次统计完整、下次只剩独立 fork", async () => {
+    const { store } = await setup();
+    const root = "root" as SessionId;
+    const child = "child" as SessionId;
+    const fork = "fork" as SessionId;
+    const range = { since: 0, until: 2 * 86_400_000, tzOffsetMs: 0 };
+    const writer = new DatabaseSync(store.getDatabasePath());
+    const reader = (store as unknown as { db: DatabaseSync }).db;
+    const prepare = reader.prepare.bind(reader);
+    const record = async (sessionID: SessionId, startedAt: number, durationMs: number) => {
+      const status = sessionID === child ? "error" : "completed";
+      await store.recordModelUsage({
+        sessionID, id: `model-${sessionID}`, logicalRequestId: sessionID, querySource: "main_turn",
+        providerId: "provider", modelId: sessionID, status, startedAt, inputTokens: durationMs,
+        timeToFirstTokenMs: durationMs,
+      });
+      await store.upsertTurnUsage({
+        sessionID, turnID: createTurnId(sessionID), status: "completed", startedAt, durationMs,
+      });
+      await store.upsertToolUsage({
+        sessionID, id: `tool-${sessionID}`, toolCallID: sessionID, toolName: sessionID,
+        status, startedAt, durationMs,
+      });
+    };
+    try {
+      const empty = await store.queryTaskUsage({ sessionID: root });
+      await record(fork, 1, 3);
+      const kept = await store.queryAppUsage(range);
+      const keptTask = await store.queryTaskUsage({ sessionID: fork });
+      expect(kept).toMatchObject({
+        turnTotals: { totalSessions: 1, totalTurns: 1, longestSessionMs: 3 },
+        toolTotals: { toolCallCount: 1 }, days: [{ totalTokens: 3, turnCount: 1, toolCallCount: 1 }],
+      });
+      await record(root, 2, 10);
+      await record(child, 86_400_001, 20);
+      const before = await store.queryAppUsage(range);
+      expect(before.totals.modelRequestCount).toBe(3);
+      const { revision } = await store.inspectSessionDeletion(root);
+      // 第一条模型统计已取数；让另一连接在轮次统计之前提交，不能拼接两个版本。
+      let admitted = false;
+      reader.prepare = (sql: string) => {
+        if (!admitted && sql.includes("from turn_usage")) {
+          beginSessionDeletion(writer, root, "other", revision, "delete-root", []);
+          admitted = true;
+        }
+        return prepare(sql);
+      };
+      expect(await store.queryAppUsage(range)).toEqual(before);
+      expect(admitted).toBe(true);
+      expect(await store.queryAppUsage(range)).toEqual(kept);
+      for (const sessionID of [root, child]) {
+        expect(await store.queryTaskUsage({ sessionID })).toEqual({ ...empty, sessionID });
+      }
+      expect(await store.queryTaskUsage({ sessionID: fork })).toEqual(keptTask);
+    } finally {
+      reader.prepare = prepare;
+      writer.close();
+      store.close();
+    }
+  });
+
+  it("独立 fork 准入删除后不再列入父预检，自己的续删凭据仍有效", async () => {
+    const { store, session } = await setup();
+    const root = "root" as SessionId;
+    const fork = "fork" as SessionId;
+    try {
+      await session("kept", root, "fork");
+      const before = await store.inspectSessionDeletion(root);
+      expect(before.forks.map((item) => item.sessionId)).toEqual([fork, "kept"]);
+      const { revision } = await store.inspectSessionDeletion(fork);
+      await store.beginSessionDeletion(fork, revision, "delete-fork", []);
+      const current = await store.inspectSessionDeletion(root);
+      expect(current.forks.map((item) => item.sessionId)).toEqual(["kept"]);
+      const batch = await store.inspectSessionDeletions([{ sessionId: root }, { sessionId: fork }]);
+      expect(batch[0]).toEqual(current);
+      expect(batch[1]).toMatchObject({ deleting: true, sessionIds: [fork] });
+      await expect(store.beginSessionDeletion(root, before.revision, "stale", []))
+        .rejects.toMatchObject({ code: "changed" });
+      await store.completeSessionDeletion(fork);
+      expect((await store.inspectSessionDeletion(fork)).completed).toBe(true);
+      expect(await store.getSession(root)).not.toBeNull();
     } finally {
       store.close();
     }

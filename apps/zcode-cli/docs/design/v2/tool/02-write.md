@@ -117,7 +117,7 @@ App 显示不带标签的原文。检查都在 handler 里、权限之后，时�
 目录与非普通文件原来返回文件系统层的 `Cannot read directory as text file: <path>` / `Cannot read non-file path as text: <path>`，
 模型看不出是 `file_path` 写错了。已有文件的编码读不出来时仍抛文件系统错误，文字不变。
 
-修复原因：这些失败原来都是抛出的异常，不带 `<tool_use_error>`；Edit 的同类失败一直带标签，两个工具不一致。
+修复原因（2026-12-27）：这些失败原来都是抛出的异常，不带 `<tool_use_error>`；Edit 的同类失败一直带标签，两个工具不一致。
 
 ## ZCode 设计结论
 
@@ -128,14 +128,14 @@ App 显示不带标签的原文。检查都在 handler 里、权限之后，时�
 | 基本创建/覆盖 | implemented | 当前 `Write` 已通过 `FileSystemPort` 读取原内容、写入完整内容并生成 `structuredPatch`。 |
 | 相对路径按 session cwd 解析 | implemented | 当前路径解析不依赖宿主进程 cwd。 |
 | workspace 外路径硬拦截 | disabled | 当前版本只规范化路径，不在 core path-policy 拒绝工作区外写入；原因是 subagent 需要按用户指令操作外部仓库或文件，细粒度 ask/deny 后续收敛到 filesystem permission adapter。 |
-| 模型可见使用指导 | in progress | 本轮补充 guidance：修改已有文件前先 `Read`，优先用 `Edit` 修改既有文件，不主动创建文档。 |
-| 模型可见短结果 | in progress | 本轮将 `Write` 成功结果序列化为短确认文本，完整内容和 diff 仅留给结构化 output / UI projection。 |
-| existing file read-before-write | missing | 当前 runtime 尚未要求已有文件先被完整 `Read`。 |
-| stale write 防护 | partial | 当前依赖 `FileSystemPort.writeTextFile(expectedRevision)` 的单次读写保护，但缺少基于 read cache 的未读、partial read 和 mtime/content 对比。 |
+| 模型可见使用指导 | implemented | 当前 provider description 明确已有文件先 `Read`、优先使用 `Edit` 修改，且不主动创建文档。 |
+| 模型可见短结果 | implemented | 成功结果序列化为创建/更新的短确认文本，完整内容和 diff 只保留在结构化 output 与 UI projection。 |
+| existing file read-before-write | implemented | 当前 handler 读取已有文件，并要求最新成功的完整 Read 视图；未读或 partial view 返回固定 `errorCode=2`。 |
+| stale write 防护 | implemented | 当前通过 read-file-state 的 revision、mtime、size 和完整内容校验 `expectedRevision`，发现外部修改返回固定 `errorCode=3`。 |
 | file history / LSP / IDE 通知 | missing | 尚未接入文件历史记录和编辑器通知链路。 |
-| secret/settings/dangerous path 校验 | missing | 当前主要依赖通用路径策略和权限声明，尚未覆盖特殊文件安全校验。 |
+| secret/settings/dangerous path 校验 | missing | 当前主要依赖通用路径策略和权限声明，特殊文件安全校验尚未形成独立契约。 |
 
-本轮只落地模型指导和短结果序列化；read cache、stale guard 和安全校验在后续阶段补齐。
+当前实现已经落地模型指导、短结果、读前写入检查和 stale guard；文件历史、LSP/IDE 通知以及 secret/settings/dangerous path 的专门校验仍保持独立边界，不由 `Write` 的基础流程隐式推断。
 
 `Write` 不能是一个直接 `fs.writeFile` 的薄壳。它需要成为受控 file mutation pipeline：
 

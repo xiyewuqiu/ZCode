@@ -53,7 +53,7 @@ public input:
 返回 `errorCode=2`，模型收到 `<tool_use_error>Error: Cannot specify both allowed_domains and blocked_domains in the same request</tool_use_error>`。
 这条检查不写进 runtime schema，否则会先返回 InputValidationError（根目录 `docs/model-tool-call-validation.md`）。
 hook 改写后的输入不再经过 `validateInput`，handler 开头用同一个检查再拒绝一次。
-修复原因：原来只有 runtime schema 的 refine 表达这条规则，handler 不解析输入，请求原样交给 provider，本地不报错。
+修复原因（2026-12-27）：原来只有 runtime schema 的 refine 表达这条规则，handler 不解析输入，请求原样交给 provider，本地不报错。
 domain 只接受 hostname，不接受 protocol、path 或 wildcard。
 
 模型可见描述是固定文本。月份一行写作

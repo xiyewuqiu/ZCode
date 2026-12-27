@@ -1,8 +1,6 @@
 # Workspace Hook Trust 软门禁(Soft Gate)设计
 
-> 状态:已实施。2026-08-13 的持久信任简化由
-> [`workspace-hook-trust-persistent-only.md`](./workspace-hook-trust-persistent-only.md) 定义；
-> 本文涉及 `allow_once`、`keep_blocked`、独立审核面板与 SessionStart 补跑的旧描述均由该规格取代。
+> 状态：非阻塞 admission 与 composer 图标浮层已有实现（2026-12-27），以 D4 为现行提示交互。本文只管 turn 与提醒；Settings 授权按[持久信任](./workspace-hook-trust-persistent-only.md)，安全边界按[主规格](./workspace-hook-trust.md)。硬门禁停轮、常驻横幅、单次授权、用户拒绝状态、独立面板与补跑均已退役。
 
 ## 1. 第一性原理
 
@@ -19,49 +17,35 @@
 ## 2. 行为对比
 
 ```
-旧(硬门禁):
+旧（已退役的硬门禁）：
   user prompt ──ACK──> turn 停在 activate() ──强制打开 Settings/Hooks──> 用户被迫决策
                         │                                                    │
                         └──── 10min watchdog / turnStartTimeout（超时不写 Trust） ────┘
                         (审核完成后 turn 才继续;用户被丢在设置页)
 
 新(软门禁):
-  user prompt ──ACK──> turn 立即执行,pending hooks 一律跳过(HookRunBlocked)
+  user prompt ──按原准入顺序──> turn 不因审核停顿,pending hooks 一律跳过(HookRunBlocked)
                         │
                         └─> 事件: WorkspaceHookAdmissionUpdated { pendingCount>0 }
                               └─> snapshot.workspaceHookAdmission
                                     └─> composer 权限右侧 Hook 图标 + 未读点 → 点击浮层 [N 个 Hook 待审核] [去审核] [忽略]
                                           └─(用户主动点击)─> requestWorkspaceHookReview
                                                 └─> controller 开 review flow(受 supervisor 监管)
-                                                      └─> Settings/Hooks 未信任行显示[信任]
+                                                      └─> Settings 静态快照决定按钮；提交重验 generation
                                                             └─> exact persistent trust 落盘,revision bump
                                                                   └─> 只影响未来自然发生的 Hook event
 ```
 
 时序(信任生效链路,涉及状态同步,按规范画图):
 
-```
-Renderer                     V4 Server(bootstrap)                Core Runtime
-   │                              │                                   │
-   │ prompt #1                    │                                   │
-   ├─────────────────────────────>│ startPromptTurn                   │
-   │                              ├──────────────────────────────────>│ activate(): pending → skip
-   │                              │        WorkspaceHookAdmission     │ 记录 skippedSessionStart
-   │<── snapshot{pendingCount:2} ─┤<──────── Updated(2) ──────────────┤ + securityRevision R1
-   │ [Hook 图标出现]               │                                   │ turn 正常执行(无 hooks)
-   │                              │                                   │
-   │ 点击[去审核]                  │                                   │
-   ├─ requestWorkspaceHookReview >│ openReviewFlow + supervise        │
-   │<── ReviewRequested ──────────┤                                   │
-   │ 行内点击[信任]                 │                                   │
-   ├─ respondWorkspaceHookReview >│ exact grant → 落盘 → revision R2  │
-   │<── ReviewSettled ────────────┤                                   │
-   │<── snapshot{pendingCount:0} ─┤<──── AdmissionUpdated(0) ─────────┤
-   │ [Hook 图标消失]               │                                   │
-   │ prompt #2                    │                                   │
-   ├─────────────────────────────>│ startPromptTurn                   │
-   │                              ├──────────────────────────────────>│ 不补跑旧 SessionStart
-   │                              │                                   │ 仅后续自然事件使用新 Trust
+```text
+Renderer → V4 / bootstrap → Runtime：首条 prompt，激活时发现一条启用但未获准的声明
+Runtime → 投影：WorkspaceHookAdmissionUpdated(1) → snapshot.workspaceHookAdmission.pendingCount = 1
+Runtime → runner：匹配到该声明时发 HookRunBlocked；其余已获准的 Hook 仍可执行，turn 不等审核
+Renderer → controller：用户从 Hook 图标浮层选择「去审核」→ 请求或复用受监管的 immutable review
+Renderer → controller：用户点击该行「信任」→ respondWorkspaceHookReview → 重验、原子写入、提升 revision
+controller → 投影：旧审核终结；重评后 WorkspaceHookAdmissionUpdated(0) → workspaceHookAdmission = null
+Renderer：图标消失；后续 prompt 不会补跑已经跳过的 SessionStart
 ```
 
 ## 3. 设计决策
@@ -90,7 +74,7 @@ Renderer                     V4 Server(bootstrap)                Core Runtime
 
 - 新会话事件 `WorkspaceHookAdmissionUpdated`(与 `WorkspaceHookReviewRequested/Settled/Superseded` 同族),投影层据此写入/清空 snapshot 字段(`pendingCount === 0` → 置 null)。
 - 触发点:
-  1. `activate()`(startup / resume)完成评估后;
+  1. `activate()` 完成评估后；自然 SessionStart 的入口见主规格 §14.5；
   2. exact persistent trust 后,由 controller 重新评估并发布;
   3. toggle 重建 bundle、revoke 之后同理。
 - **不用** `pendingInteractions` 承载 admission(它是"阻塞性"的 load-bearing 语义:隐藏 composer、压 spinner、通知、侧栏);`hooksService.loadHooks` 仅用于 Settings 静态持久 Trust 视图。snapshot 走 V4 协议,桌面/Web 远控天然同源,满足多端约束。
@@ -129,30 +113,20 @@ desktop continuous / mobile replayable → 同一 snapshot 语义
 renderer 已读、忽略、浮层开关不参与远端 Trust 同步
 ```
 
-验收扩展既有 HK05–HK07：权限右邻位置、无旧横幅、首次未读、打开即已读、关闭重开、键盘退出、去审核、忽略不写 Trust、新会话重新未读、pending 清零移除。桌面/窄屏、中英文和两主题验证浮层不越界；真实手机远控链路单独记录验证边界。pending 清零、bundle 变化和会话已读隔离由共享组件的真实 Chromium 验收补足：
+验收沿用 HK05–HK07：图标位置、无旧横幅、未读、关闭重开、键盘退出、去审核、忽略不写 Trust、会话及 bundle 隔离、pending 清零。桌面/窄屏、中英文和两主题验证浮层不越界；共享组件的[浏览器验收](../../packages/ui/test/browser/manual-review/pending/workspace-hook-pending.test.mjs)不能替代真实手机远控链路。
 
-```bash
-node --test packages/ui/test/browser/manual-review/pending/workspace-hook-pending.test.mjs
-```
-
-2026-10-26：Desktop Hook Trust E2E 3/3、Chromium 桌面/触摸验收 8/8 通过，覆盖中英文和两主题；完整记录见 `docs/testing/conversation-session-e2e-coverage-matrix.md` HK05–HK07。
+历史记录（2026-10-26）：Desktop Hook Trust E2E 3/3、Chromium 桌面/触摸验收 8/8 通过，覆盖中英文和两主题；见[会话覆盖矩阵](../testing/conversation-session-e2e-coverage-matrix.md) HK05–HK07，不代表当前版本重测。
 
 ### D5. SessionStart 不补跑(core)
 
 - 第一次真实 SessionStart 到达时，未信任声明被跳过，该事件即结束。
 - 后续 prompt 不得把已结束的 SessionStart 伪装成 catch-up 再执行。
-- 当前 task 中建立的 Trust 只影响后续自然事件；SessionStart 最早在下一新 task/session 生效。
+- Trust 只影响后续自然事件，下一次真实 SessionStart 按当次 source 匹配，不以新建任务为唯一条件。
 - 删除 skipped digest、revision-at-skip 与 catch-up filter 状态，避免信任动作反向触发历史代码执行。
 
-### D6. 协议层删除清单(bootstrap)
+### D6. 已退役的硬门禁机制
 
-parked turn 消失后,以下机制整体退役(近期 deadlock/超时监管 bug 的高发区):
-
-| 位置                | 删除内容                                                                                                                                                                                                                                                                                                             |
-| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `prompt-turn.ts`    | review observer 全套(`workspaceHookReviewProgress`、deferred/waiters、`observeWorkspaceHookReview` 等)、early-ACK 分支(`requestAuthority: "workspace_hook_review"`)、`monitorTurnStartedAfterWorkspaceHookReview`、`admittableHookTimeoutMs` 延时、`WORKSPACE_HOOK_REVIEW_SETTLE_GRACE_MS`、相关类型与头注双权威条款 |
-| `prompt-turn.ts`    | `observeAcknowledgedPromptInputFailure`(review-only,3 个 call site 一并清理)                                                                                                                                                                                                                                         |
-| `handlers/queue.ts` | `finalizeReviewedQueuePromotion` review 分支(确认无其他 caller 后删)                                                                                                                                                                                                                                                 |
+不再让 `prompt-turn.ts` 观察 review 进度或为审核提前 ACK；不再引入 review 专用的启动时钟、失败监管或队列提升分支。review 的 10 分钟期限只约束 immutable request，不是普通输入的超时。
 
 保留:review flow/controller/supervisor(按需生成 immutable 操作快照)、`WorkspaceHookReviewRequested/Settled/Superseded` 事件与投影。删除独立 panel、once/user-block 分支；flow timeout 只使快照过期。
 
@@ -163,13 +137,13 @@ parked turn 消失后,以下机制整体退役(近期 deadlock/超时监管 bug 
 - headless CLI 行为不变(本来就是 skip + 诊断);desktop 与其语义合流。
 - web-remote:图标数据源为 V4 snapshot,replayable 链路天然携带;不触碰 stream/queue/blocking request 语义。
 
-## 4. 测试计划(先写测试)
+## 4. 验收要求
 
 - **core**:admission skip 语义(pending → 不等待、port 上报 pendingCount);SessionStart 在 Trust 变化后也不补跑——回归测试。
 - **shared**:snapshot 字段 default 解析;`requestWorkspaceHookReview` schema。
-- **bootstrap**:命令 handler(幂等复用 flow、必受 supervise);settle/toggle/revoke 后 `WorkspaceHookAdmissionUpdated` 重算;投影写入/清空 snapshot 字段;prompt-turn 不再 park(改写 `v4-native-commands.test.ts:968` 起五案、`v4-native-queue.test.ts` 三案为"直接 TurnStarted + AdmissionUpdated")。
-- **ui**:图标与浮层显隐、已读/忽略幂等 key、去审核动作；Hook 行只在未信任且有匹配 generation 时显示“信任”，成功后刷新消失；旧 panel/状态徽章不渲染；i18n zh/en parity。
-- 手册:`docs/testing/workspace-hook-trust-manual-acceptance.md` §1 重写为软门禁验收。
+- **bootstrap**：复用同一受监管 flow；settle、toggle、revoke 后核对 admission，prompt 不因 review 停轮。
+- **UI**：图标及已读/忽略按 D4；Settings 静态未信任快照决定可授权行的按钮可见性，不等 live generation；提交另按持久信任 §4 重验。旧面板与徽章不渲染，中英文一致。
+- [人工验收](../testing/workspace-hook-trust-manual-acceptance.md)另核对完整 Desktop 链路。
 
 ## 5. 明确不做(本期)
 

@@ -1,7 +1,7 @@
 import { memo } from "react";
 import { Button } from "@/components/ui/button.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import type { PendingCommandEntry } from "@/v4/pendingCommandRegistry.js";
+import { isReplayableDiscard, type PendingCommandEntry } from "@/v4/pendingCommandRegistry.js";
 
 export interface PendingCommandRecoveryBannerProps {
   entry: PendingCommandEntry;
@@ -18,7 +18,7 @@ export const PendingCommandRecoveryBanner = memo(function PendingCommandRecovery
   const { intl } = useZCodeIntl();
   // 结果未知不等于被丢弃；即使账本留有完整输入，也不能提供重发入口。
   const unknown = entry.recovery === "outcomeUnknown";
-  const hasReplayPayload = entry.recovery === "discarded" && entry.replay.kind === "input";
+  const hasReplayPayload = isReplayableDiscard(entry);
   // 根因：恢复提示过去用了整块 warning 黄色，和同一 bottom dock 的普通 error
   // 形成了错误的视觉层级。这里复用 ChatErrorBanner 的默认 surface/border/foreground。
   // 敏感交互仅有摘要，不得冒充已丢弃的用户输入。结果未知仍需明确提示，不开放重发。

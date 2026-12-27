@@ -9,6 +9,7 @@ import { powerSaveBlocker } from "electron";
 import {
   onLocalDatabaseStartupReady,
   configureDatabaseStartupQuit,
+  getDatabaseStartupPortPayload,
 } from "./databaseStartupRelay.js";
 import { ensureDesktopDeviceMidSync } from "./desktopDeviceMid.js";
 import { buildBrowserViewCloseTabNotification } from "./browserView/browserCloseTabNotification.js";
@@ -577,6 +578,8 @@ const sessionResidentHub: SessionResidentHub = new SessionResidentHub({
 });
 const taskRealtimeBus: TaskRealtimeBus = new TaskRealtimeBus({
   logger,
+  getResidentSession: (id) => sessionResidentHub.describeSession(id),
+  beforeHostWork,
   conflictingRunOwner: (hostId, key, id) => sessionResidentHub.conflictingRunOwner(hostId, key, id),
 });
 const hostProcessLocalEnv = loadHostProcessEnvFromLocalFiles();
@@ -647,7 +650,6 @@ const explicitQuitRef = { current: false };
 let appQuitPreparationInFlight: Promise<void> | null = null;
 let hasPreparedAppQuit = false;
 const windowWorkspaceMap = new Map<number, Set<string>>();
-const windowTaskRealtimeHostIdMap = new Map<number, string>();
 const windowUnreadCountMap = new Map<number, number>();
 const windowHostProcessMap = new Map<number, ElectronUtilityProcess>();
 /** 每次摘窗新建一代；只记录进程和单飞握手，不从展示计数重建会话或队列。 */
@@ -670,7 +672,7 @@ function publishExecutionLanguage(message:
   | { type: typeof HostMessageTypes.ReplyLanguageChanged; replyLanguage: string | null },
 ): void {
   const retiring = new Set(listDisposingHostProcesses());
-  for (const child of listLiveHostProcesses()) {
+  for (const child of [...listLiveHostProcesses(), ...localExecutionProcesses()]) {
     if (retiring.has(child)) continue;
     try {
       child.postMessage(message);
@@ -854,15 +856,22 @@ function resolveCronDispatchHost(
   const hostId = sessionResidentHub.resolveExecutionHost(target, runOwner);
   if (!hostId) return null;
   const child = listLiveHostProcesses().find((candidate) => candidate === sessionResidentHub.getHostProcess(hostId));
-  if (!child || disposing.includes(child)) return null;
+  return child && beforeHostWork(hostId, child) ? child : null;
+}
+
+function beforeHostWork(hostId: string, child: ElectronUtilityProcess): boolean {
+  const current = () => !forceQuitRef.current && sessionResidentHub.getHostProcess(hostId) === child &&
+    sessionResidentHub.hasLiveExecution(hostId) && listLiveHostProcesses().includes(child) &&
+    !listDisposingHostProcesses().includes(child);
+  if (!current()) return false;
   const retained = retainedOwnerHosts.get(hostId);
   // 选址以 Hub 指定的存活进程为准。窗口投递表为空不表示执行者消失；摘窗登记未完成则暂不派发。
-  if (!retained) return sessionResidentHub.isHostDetached(hostId) ? null : child;
-  if (retained.child !== child || !cancelHostIdleProbe(hostId, retained)) return null;
+  if (!retained) return !sessionResidentHub.isHostDetached(hostId);
+  if (retained.child !== child || !cancelHostIdleProbe(hostId, retained) || !current()) return false;
   sessionResidentHub.setHostWorkPending(hostId, true);
   // 同一 child 通道先解封再投递。即便投递失败也必须重新向 Host 取证，不能沿用旧空闲回包。
   scheduleHostIdleRetry(hostId, retained);
-  return child;
+  return true;
 }
 const disposingHostProcessTimers = new WeakMap<
   ElectronUtilityProcess,
@@ -1069,6 +1078,7 @@ async function prepareAppQuit(reason: string, kind: AppShutdownKind = "normal"):
     ...new Set([
       ...windowHostProcessMap.values(),
       ...listLiveHostProcesses(),
+      ...localExecutionProcesses(),
       ...listDisposingHostProcesses(),
       ...[...retainedOwnerHosts.values()].map((entry) => entry.child),
     ]),
@@ -1429,10 +1439,16 @@ function getMainApplicationWindows(): BrowserWindow[] {
   );
 }
 
+function localExecutionProcesses(): ElectronUtilityProcess[] {
+  // 生产 Hub 的专用根只来自 Main 的 utilityProcess.fork；不把它放进窗口绑定表。
+  return sessionResidentHub.listLocalExecutionRoots() as ElectronUtilityProcess[];
+}
+
 function maybeQuitAfterLastWindowClosed(): void {
-  // window-all-closed 不是显式退出。重开时解析启动工作区也有异步空档，不能在此间隙误退。
+  // 修复原因（2026-12-27）：window-all-closed 不是显式退出；即使全部窗口已回收，执行根仍须可重连。
   if (
     forceQuitRef.current ||
+    localExecutionProcesses().length > 0 ||
     quitConfirmationOpen ||
     retainedOwnerHosts.size > 0 ||
     windowHostProcessMap.size > 0 ||
@@ -1483,7 +1499,8 @@ function scheduleHostIdleRetry(hostId: string, entry: RetainedOwnerHost): void {
 function probeRetainedHostIdle(hostId: string, entry: RetainedOwnerHost): void {
   if (!isCurrentRetention(hostId, entry) || entry.probeId) return;
   // 重开正在选择原执行者；迁移也不是会话，CLI 无法替它证明安全。
-  if (primaryWindowCoordinator.isCreatingWindow() || activeDataBaseDirMigration?.host === entry.child) {
+  if (taskRealtimeBus.hasPendingWork(hostId, entry.child) || primaryWindowCoordinator.isCreatingWindow() ||
+      activeDataBaseDirMigration?.host === entry.child) {
     scheduleHostIdleRetry(hostId, entry);
     return;
   }
@@ -1535,7 +1552,8 @@ function onHostIdleResult(
   entry.confirmingIdle = requestId;
   try {
     // 最后一次证明可在启动目录解析或原窗关闭期间返回，不能据此抢先淘汰待重绑的进程。
-    if (primaryWindowCoordinator.isCreatingWindow() || activeDataBaseDirMigration?.host === child) return;
+    if (taskRealtimeBus.hasPendingWork(hostId, child) || primaryWindowCoordinator.isCreatingWindow() ||
+        activeDataBaseDirMigration?.host === child) return;
     sessionResidentHub.setHostWorkPending(hostId, false);
   } finally {
     delete entry.confirmingIdle;
@@ -1587,19 +1605,16 @@ function retainOwnerHostForWindowClose(
   const retained = sessionResidentHub.detachHostWindowIfRetained(windowId, true, child);
   if (!retained) {
     // 同一个进程可能已被后继窗口接回；旧 closed 回调既不能摘新窗，也不能结束执行者。
-    if (sessionResidentHub.hasHostProcess(child)) return;
-    logger.warn(`[session-resident] host cannot be retained on window close (${label}); disposing`);
-    disposeHostProcess(
-      child,
-      `${label}:window-closed`,
-      disposingHostProcessTimers,
-      logger,
-      activeAppShutdownPolicy.forceKillDelayMs,
-    );
+    // 未找到 Hub 记录不是空闲证明。进程登记继续阻止无窗自动退出，真实 exit 或显式退出才清理。
+    if (!sessionResidentHub.hasHostProcess(child) && listLiveHostProcesses().includes(child)) {
+      logger.warn(`[session-resident] missing routing for live host on window close (${label})`);
+    }
     return;
   }
   const entry: RetainedOwnerHost = { child, label };
   retainedOwnerHosts.set(retained.hostId, entry);
+  // 摘除窗口的实时订阅范围，不注销 Host 或释放仍在途的 run 租约。
+  taskRealtimeBus.updateHostWorkspaceKeys(retained.hostId, [], 0);
   logger.info(`[session-resident] retained host pending idle proof (${label}), pid=${child.pid}`);
   probeRetainedHostIdle(retained.hostId, entry);
 }
@@ -1610,6 +1625,17 @@ function tryAdoptRetainedHostForWindow(
   label: string,
   bootstrap: StartupWindowBootstrap,
 ): ElectronUtilityProcess | undefined {
+  if (forceQuitRef.current || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  // 已提交的 Hub 绑定优先于临时窗口表；用实际窗口对象再核对一次，不能把同号后继当作原页。
+  const registeredId = sessionResidentHub.getHostIdByWindowId(windowId);
+  if (registeredId) {
+    const registered = sessionResidentHub.getHostProcess(registeredId);
+    const child = listLiveHostProcesses().find((candidate) => candidate === registered);
+    if (child && !listDisposingHostProcesses().includes(child) && getDatabaseStartupPortPayload(child, win)) {
+      return child;
+    }
+    throw new Error("Existing local service binding is not available");
+  }
   if (!retainedOwnerHosts.size) return undefined;
   const target = bootstrap.agentWarmupTargets?.[0] ??
     (bootstrap.initialWorkspacePath ? { workspacePath: bootstrap.initialWorkspacePath } : undefined);
@@ -1620,31 +1646,35 @@ function tryAdoptRetainedHostForWindow(
   for (const hostId of preferred ? [preferred, ...candidates] : candidates) {
     if (forceQuitRef.current || win.isDestroyed() || win.webContents.isDestroyed()) return;
     const entry = retainedOwnerHosts.get(hostId);
-    if (!entry || sessionResidentHub.getHostProcess(hostId) !== entry.child) continue;
-    // 原生绑定与路由发布必须在同一轮完成。若先摘掉保留记录，绑定失败会让 Worker 失去重挂入口。
+    if (!entry || !isCurrentRetention(hostId, entry) || !sessionResidentHub.hasLiveExecution(hostId)) continue;
+    // Hub 拒绝接管中的候选时没有动过原生绑定，可继续挑选；已开始安装但未能安全解封
+    // 是同一进程的连接失败，不能把它解释为没有执行者，转头再 fork 一套服务。
+    let installing = false;
     const rebound = sessionResidentHub.rebindHostWindow(hostId, windowId, (child) => {
-      if (entry.child !== child || retainedOwnerHosts.get(hostId) !== entry) return;
+      if (entry.child !== child || !isCurrentRetention(hostId, entry)) return;
+      installing = true;
       const rollback = adoptHostProcessWindow(entry.child, win);
       if (!rollback) return;
-      if (!cancelHostIdleProbe(entry)) {
+      const undo = () => {
         rollback();
         scheduleHostIdleRetry(hostId, entry);
+      };
+      if (!cancelHostIdleProbe(hostId, entry) || win.isDestroyed() || win.webContents.isDestroyed() ||
+          !getDatabaseStartupPortPayload(entry.child, win)) {
+        undo();
         return;
       }
-      return () => {
-        rollback();
-        // 解封后若 Hub 复核失败，旧探测已经失效，必须重新取证，不能只撤原生绑定。
-        clearTimeout(entry.timer);
-        delete entry.timer;
-        if (retainedOwnerHosts.get(hostId) === entry) scheduleHostIdleRetry(hostId, entry);
-      };
+      return undo;
     });
-    if (!rebound) continue;
+    if (!rebound) {
+      if (installing && isCurrentRetention(hostId, entry)) {
+        throw new Error("Could not safely resume the retained local service");
+      }
+      continue;
+    }
+    if (retainedOwnerHosts.get(hostId) !== entry) throw new Error("Local service binding changed");
     retainedOwnerHosts.delete(hostId);
     clearTimeout(entry.timer);
-    // 重注册会走 unregisterHost，误把进行中的 lease 和在途命令当作 owner 崩溃。
-    taskRealtimeBus.updateHostWorkspaceKeys(hostId, windowWorkspaceMap.get(win.id) ?? [], win.id);
-    windowTaskRealtimeHostIdMap.set(win.id, hostId);
     logger.info(
       `[session-resident] adopted retained owner host (${entry.label}) into window (${label}), hostId=${hostId}`,
     );
@@ -1654,7 +1684,6 @@ function tryAdoptRetainedHostForWindow(
 }
 
 function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
-  const runtimeProcessEnvPreparation = takeRuntimeProcessEnvPreparation();
   const win = createWindow({
     iconPath,
     preloadPath,
@@ -1677,11 +1706,15 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
     tryAdoptRetainedHostForWindow: (window, windowId, label) =>
       tryAdoptRetainedHostForWindow(window, windowId, label, startupBootstrap),
     onHostProcessReady: (windowKey) => {
-      cuaPipFocusRouter.refreshWindow(windowKey);
-      // 登记新 Window Host；它的服务就绪（window-ready）后监管器再牵线扩展进程。
       const host = windowHostProcessMap.get(windowKey);
-      if (host) extensionHostSupervisor?.trackWindowHost(host);
+      const hostId = sessionResidentHub.getHostIdByWindowId(windowKey);
+      if (!host || !hostId || sessionResidentHub.getHostProcess(hostId) !== host) return;
+      // 首次投递与重挂共用恢复入口。只有 Init 成功且窗口绑定已发布，才向当前地址回放可见范围。
+      extensionHostSupervisor?.trackWindowHost(host);
+      taskRealtimeBus.updateHostWorkspaceKeys(hostId, windowWorkspaceMap.get(win.id) ?? [], win.id);
     },
+    onRendererReady: (windowKey) => cuaPipFocusRouter.refreshWindow(windowKey),
+    onRendererDetached: (windowKey) => cuaPipFocusRouter.updateActiveSession(windowKey, null),
     spawnHostProcess: (win, label, initMessage) =>
       spawnHostProcess(
         win,
@@ -1728,9 +1761,6 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
               clearTimeout(entry.timer);
               retainedOwnerHosts.delete(hostId);
             }
-            for (const [id, current] of windowTaskRealtimeHostIdMap) {
-              if (current === hostId) windowTaskRealtimeHostIdMap.delete(id);
-            }
             try {
               cronScheduler?.handleHostExit(child);
             } finally {
@@ -1759,12 +1789,7 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
           // 进程初始化不能与首个 Renderer 的端口投递共用失败边界。先完成进程登记，
           // 所有窗口（含首个窗口）再按 attachmentId 挂接，窗口重载不重复初始化服务。
           attachInitialServicePort: false,
-          taskRealtime: {
-            workspaceKeys: windowWorkspaceMap.get(win.id) ?? [],
-            onHostId: (hostId) => {
-              windowTaskRealtimeHostIdMap.set(win.id, hostId);
-            },
-          },
+          taskRealtime: { workspaceKeys: [] },
         },
       ),
     disposeRemoteWorkspaceSessionsForWindow:
@@ -1783,8 +1808,7 @@ function createWindowInstance(startupBootstrap: StartupWindowBootstrap = {}) {
     agentSpawnFallbackCwd: getConversationWorkspaceDir(),
     deviceMid,
     remoteAssets: resolveRemoteAssetDirs({ locale: currentApplicationLocale }, hostProcessLocalEnv),
-    runtimeProcessEnvPatchPromise: runtimeProcessEnvPreparation.patchPromise,
-    runtimeProcessEnvFallbackPatch: runtimeProcessEnvPreparation.fallbackPatch,
+    prepareRuntimeProcessEnv: takeRuntimeProcessEnvPreparation,
     initialDesktopZoomLevel: currentDesktopZoomLevel,
     initialWindowSize: currentDesktopWindowSize,
     currentApplicationLocale: () => currentApplicationLocale,
@@ -2098,8 +2122,13 @@ app.whenReady().then(async () => {
     syncActiveTaskSession: (windowId, sessionId) =>
       cuaPipFocusRouter.updateActiveSession(windowId, sessionId),
     syncTaskRealtimeWorkspaceKeys: (windowId, workspaceKeys) => {
-      const hostId = windowTaskRealtimeHostIdMap.get(windowId);
-      if (hostId) {
+      const current = BrowserWindow.fromId(windowId);
+      if (!current || current.isDestroyed() || current.webContents.isDestroyed()) return;
+      const windowKey = current.webContents.id;
+      const hostId = sessionResidentHub.getHostIdByWindowId(windowKey);
+      const child = windowHostProcessMap.get(windowKey);
+      if (hostId && child && sessionResidentHub.getHostProcess(hostId) === child &&
+          getHostProcessRenderer(child)?.win === current) {
         taskRealtimeBus.updateHostWorkspaceKeys(hostId, workspaceKeys);
       }
     },
@@ -2205,7 +2234,6 @@ app.on("browser-window-created", (_, win) => {
     browserScreenshotSurfaceCoordinator.handleWindowDestroyed(win.id);
     browserGuestManager.closeWindow(win.id);
     windowWorkspaceMap.delete(win.id);
-    windowTaskRealtimeHostIdMap.delete(win.id);
     if (windowUnreadCountMap.delete(win.id)) {
       syncApplicationUnreadBadge(windowUnreadCountMap);
     }

@@ -19,13 +19,13 @@ export function createExampleSessionAccess(): McpUiSessionAccess {
   const echo: McpUiCallToolResult = { content: [{ type: "text", text: "pong" }] };
   return {
     hasMcpServer: async (serverName) => serverName === "plugin:example-plugin:widget",
-    // H03：echo_app_only 只给页面调；ping 两者可见；其它工具不存在。
+    // echo_app_only 仅页面可见，ping 对模型和页面均可见。
     getToolVisibility: async (_serverName, toolName) =>
       toolName === "echo_app_only" ? ["app"] : toolName === "ping" ? ["model", "app"] : null,
     readResource: async () => html,
     callTool: async () => echo,
     readResourceForUi: async () => html,
-    // 4b-2：示例 server 只有一份静态资源，不支持订阅。
+    // 仅提供一份静态资源，不支持订阅。
     listResourcesForUi: async () => ({
       resources: [
         {

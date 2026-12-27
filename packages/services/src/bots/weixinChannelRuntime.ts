@@ -1,29 +1,16 @@
-import type {
-  BotConfig,
-  BotProviderCallbackResult,
-  BotsConfigFile,
-} from "@zcode/shared";
-import type { ICredentialService } from "../credential/credential.js";
+import type { BotConfig, BotProviderCallbackResult } from "@zcode/shared";
 import { getWeixinUpdates } from "./providers/weixinProvider.js";
 import {
   acquireWeixinPollingLock,
   assertBotCallbackSucceeded,
   BOT_RUNTIME_LOCK_RETRY_MS,
-  createBotConnectionFingerprint,
-  createLatestRuntimeRefreshQueue,
+  createBotChannelRuntime,
   getBotPollingRetryDelayMs,
-  type BotRuntimeLogger,
-  type BotRuntimeStatusSink,
+  type BotChannelRuntimeDeps,
   waitFor,
 } from "./channelRuntime.js";
 
-interface WeixinChannelRuntimeDeps {
-  runBackgroundTasks?: boolean;
-  credentialService: ICredentialService;
-  logger: BotRuntimeLogger;
-  statusSink: BotRuntimeStatusSink;
-  ensureBotStorageMigrated(): Promise<void>;
-  readConfig(): Promise<BotsConfigFile>;
+interface WeixinChannelRuntimeDeps extends BotChannelRuntimeDeps {
   readWeixinGetUpdatesBuf(botId: string): Promise<string | undefined>;
   writeWeixinGetUpdatesBuf(botId: string, buf: string): Promise<void>;
   processProviderCallback(
@@ -35,26 +22,6 @@ interface WeixinChannelRuntimeDeps {
 }
 
 export function createWeixinChannelRuntime(deps: WeixinChannelRuntimeDeps) {
-  interface RuntimeEntry {
-    controller: AbortController;
-    fingerprint: string;
-    done: Promise<void>;
-  }
-
-  const runtimes = new Map<string, RuntimeEntry>();
-  const refreshQueue = createLatestRuntimeRefreshQueue();
-
-  async function getConnectionFingerprint(bot: BotConfig): Promise<string> {
-    const credential = bot.credentialRef
-      ? await deps.credentialService.load(bot.credentialRef)
-      : null;
-    return createBotConnectionFingerprint([
-      bot.provider,
-      bot.credentialRef ?? "",
-      credential ?? "",
-    ]);
-  }
-
   async function pollBot(bot: BotConfig, signal: AbortSignal): Promise<void> {
     const token = bot.credentialRef
       ? await deps.credentialService.load(bot.credentialRef)
@@ -207,151 +174,18 @@ export function createWeixinChannelRuntime(deps: WeixinChannelRuntimeDeps) {
     }
   }
 
-  async function stopPolling(botId: string): Promise<void> {
-    const runtime = runtimes.get(botId);
-    runtime?.controller.abort();
-    if (runtime) {
-      await runtime.done;
-      if (runtimes.get(botId) === runtime) {
-        runtimes.delete(botId);
-      }
-    }
-    const previous = deps.statusSink.getRuntimeStatus(botId);
-    if (previous) {
-      deps.statusSink.setRuntimeStatus({
-        ...previous,
-        status: "idle",
-        messageId: "bots.runtime.weixinLongPollingStopped",
-        message: "Weixin long polling is stopped.",
-      });
-    }
-  }
-
-  function startPolling(bot: BotConfig, fingerprint: string): void {
-    if (runtimes.has(bot.id)) {
-      return;
-    }
-    const controller = new AbortController();
-    deps.statusSink.setRuntimeStatus({
-      botId: bot.id,
-      provider: "weixin",
-      status: "polling",
+  const { stop, ...runtime } = createBotChannelRuntime(deps, {
+    kind: "weixin",
+    label: "Weixin polling",
+    starting: {
       messageId: "bots.runtime.weixinLongPollingStarting",
       message: "Weixin long polling is starting.",
-    });
-    const runtime: RuntimeEntry = {
-      controller,
-      fingerprint,
-      done: Promise.resolve(),
-    };
-    runtime.done = pollBot(bot, controller.signal).finally(() => {
-      if (runtimes.get(bot.id) === runtime) {
-        runtimes.delete(bot.id);
-        const previous = deps.statusSink.getRuntimeStatus(bot.id);
-        if (previous?.status === "polling") {
-          deps.statusSink.setRuntimeStatus({
-            botId: bot.id,
-            provider: "weixin",
-            status: "idle",
-            messageId: "bots.runtime.weixinLongPollingStopped",
-            message: "Weixin long polling is stopped.",
-          });
-        }
-      }
-    });
-    runtimes.set(bot.id, runtime);
-  }
-
-  async function reconcile(
-    config: BotsConfigFile | undefined,
-    isLatest: () => boolean,
-  ): Promise<void> {
-    await deps.ensureBotStorageMigrated();
-    const currentConfig = config ?? (await deps.readConfig());
-    if (!isLatest()) {
-      return;
-    }
-    const activeWeixinIds = new Set(
-      currentConfig.bots
-        .filter(
-          (bot) =>
-            bot.provider === "weixin" && bot.enabled && bot.credentialRef,
-        )
-        .map((bot) => bot.id),
-    );
-    for (const botId of runtimes.keys()) {
-      if (!activeWeixinIds.has(botId)) {
-        await stopPolling(botId);
-        if (!isLatest()) {
-          return;
-        }
-      }
-    }
-    for (const bot of currentConfig.bots) {
-      if (bot.provider === "weixin" && bot.enabled && bot.credentialRef) {
-        const fingerprint = await getConnectionFingerprint(bot);
-        if (!isLatest()) {
-          return;
-        }
-        const runtime = runtimes.get(bot.id);
-        if (runtime && runtime.fingerprint !== fingerprint) {
-          // Bugfix: 微信凭据更新后旧 getupdates 循环仍闭包持有旧 BotConfig。
-          // 串行等待旧请求退出后再接管，避免旧账号继续消费或新旧游标并发推进。
-          await stopPolling(bot.id);
-          if (!isLatest()) {
-            return;
-          }
-        }
-        startPolling(bot, fingerprint);
-      } else if (bot.provider === "weixin" && !bot.enabled) {
-        deps.statusSink.setRuntimeStatus({
-          botId: bot.id,
-          provider: "weixin",
-          status: "disabled",
-          messageId: "bots.runtime.botDisabled",
-          message: "Bot is disabled.",
-        });
-      }
-    }
-  }
-
-  function refresh(config?: BotsConfigFile): Promise<void> {
-    return refreshQueue.enqueue((isLatest) => reconcile(config, isLatest));
-  }
-
-  function scheduleRefresh(config?: BotsConfigFile): void {
-    if (deps.runBackgroundTasks === false) {
-      // 修复原因：配置变更后的微信 long polling 属于本地桌面 host 后台任务；
-      // attached remote 仅应暴露远端文件/agent 控制面。
-      return;
-    }
-    void refresh(config).catch((error: unknown) => {
-      deps.logger.warn(
-        undefined,
-        `refresh Weixin polling failed: ${error instanceof Error ? error.message : String(error)}`,
-      );
-    });
-  }
-
-  async function dispose(): Promise<void> {
-    refreshQueue.invalidate();
-    const activeRuntimes = [...runtimes.values()];
-    for (const runtime of activeRuntimes) {
-      runtime.controller.abort();
-    }
-    // Bugfix：微信 buf 只能由锁 owner 提交；销毁必须等待请求退出和 finally 释放锁后才完成。
-    await Promise.allSettled(activeRuntimes.map((runtime) => runtime.done));
-    for (const [botId, runtime] of runtimes) {
-      if (activeRuntimes.includes(runtime)) {
-        runtimes.delete(botId);
-      }
-    }
-  }
-
-  return {
-    dispose,
-    refresh,
-    scheduleRefresh,
-    stopPolling,
-  };
+    },
+    stopped: {
+      messageId: "bots.runtime.weixinLongPollingStopped",
+      message: "Weixin long polling is stopped.",
+    },
+    run: pollBot,
+  });
+  return { ...runtime, stopPolling: stop };
 }

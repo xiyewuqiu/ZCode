@@ -8,9 +8,16 @@ import {
   zcodeProviderListRemoteModelsParamsSchema,
   zcodeSessionReadReplyLanguageResultSchema,
   zcodeWorkspaceReadPresentationParamsSchema,
+  type RemoteModelWireEntry,
   type ZCodeWorkspaceRef,
 } from "@zcode/shared";
+import {
+  isExecutionOnlyProvider,
+  modelTokenLimit,
+  sameModelIdentity,
+} from "../app/provider-registry-selection.js";
 import type { ZCodeApp, ZCodeAppOptions } from "../app/types.js";
+import { acquireSessionResidencyFinalization } from "../session-execution/index.js";
 import { listProtocolSlashCommands } from "./slash-commands.js";
 import {
   parseParams,
@@ -24,6 +31,7 @@ import { offPeakLifecycleNotificationSchema } from "@zcode/shared";
 import { projectRemoteModelEntries } from "@zcode/shared";
 import { V4_NOTIFICATIONS } from "@zcode/shared/zcode-protocol-v4";
 
+/** 从工作区配置发现命令目录，不为展示请求创建临时 App。 */
 export async function readWorkspacePresentation(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -46,6 +54,7 @@ export async function readWorkspacePresentation(
   };
 }
 
+/** 按请求的模型选择测试连接；结果返回前复核原工作区和借用实例。 */
 export async function testProviderModelConnectivity(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -61,23 +70,31 @@ export async function testProviderModelConnectivity(
 // 点查是可选的宿主能力。只有接口缺席才从本次公开目录建立供应商内索引，
 // 不能把点查未命中当成回退信号，也不能拿当前借用会话的模型来补同名成员。
 function providerModelLookup(app: ZCodeApp, providerId: string) {
+  // 旧宿主可能把临时执行成员也放入公开索引，不能将其窗口当成会话常驻能力。
+  if (isExecutionOnlyProvider(providerId)) return () => undefined;
   if (app.getModelOption) {
     const getModelOption = app.getModelOption.bind(app);
-    return (modelId: string) => getModelOption({ providerId, modelId });
+    return (modelId: string) => {
+      const target = { providerId, modelId };
+      const option = getModelOption(target);
+      // 兼容只返回容量的旧宿主；若明确返回了身份，则不能借用同名异源或已停用条目。
+      if (option?.disabledReason !== undefined || (option?.ref && !sameModelIdentity(option.ref, target))) {
+        return undefined;
+      }
+      return option;
+    };
   }
   const models = new Map(
     app.listModels()
-      .filter(({ ref }) => ref.providerId === providerId)
+      .filter(({ ref, disabledReason }) => ref.providerId === providerId && disabledReason === undefined)
       .map((option) => [option.ref.modelId, option] as const),
   );
   return (modelId: string) => models.get(modelId);
 }
 
 /**
- * 拉取供应商远程模型列表。
- *
- * 与连接测试共用同一套 workspace app 生命周期：优先复用该 workspace 已存在的会话实例，
- * 没有就临时建一个并在结束时关闭，避免为一次只读探测长期持有运行时。
+ * 发现供应商远端模型。仅借用项目键、路径、身份和远端连接都匹配且就绪的实例，
+ * 无匹配时创建临时 App 并在探测结束后关闭；被发现不代表已加入可执行目录。
  */
 export async function listProviderRemoteModels(
   context: ZCodeProtocolAgentServerContext,
@@ -90,19 +107,20 @@ export async function listProviderRemoteModels(
     params.workspace,
     "provider-list-remote-models",
     abortSignal,
-    async (app) => {
+    async (app, assertOwner) => {
       const { providerId } = params;
       const listing = await app.listRemoteModels({ providerId }, { abortSignal });
+      // 发现端点可能忽略取消；在读取能力前复核，不能等旧 App 的结果投影完才丢弃。
+      assertOwner();
       // 发现提示只按型号查外部目录，不能盖过当前供应商的个人规则。未加入 Registry
       // 的远端成员仍然可发现，不把它们误作可执行候选，也不把未知图片能力写成 false。
       const lookup = providerModelLookup(app, providerId);
-      const models = listing.models.map((entry) => {
+      const models = listing.models.map((entry: RemoteModelWireEntry) => {
         const option = lookup(entry.modelId);
-        if (!option) return entry;
         return {
           ...entry,
-          contextWindow: option.contextWindow,
-          supportsImage: option.properties.inputFormat.supportsImage,
+          contextWindow: modelTokenLimit(option ? option.contextWindow : entry.contextWindow),
+          ...(option ? { supportsImage: option.properties?.inputFormat?.supportsImage } : {}),
         };
       });
       return { endpoint: listing.endpoint, models: projectRemoteModelEntries(models) };
@@ -117,7 +135,7 @@ async function withWorkspaceProviderApp<T>(
   workspace: ZCodeWorkspaceRef,
   reason: "provider-connectivity" | "provider-list-remote-models",
   abortSignal: AbortSignal | undefined,
-  run: (app: ZCodeApp) => Promise<T>,
+  run: (app: ZCodeApp, assertOwner: () => void) => Promise<T>,
 ): Promise<T> {
   const assertCurrent = () => {
     abortSignal?.throwIfAborted();
@@ -135,8 +153,33 @@ async function withWorkspaceProviderApp<T>(
     (target.workspaceIdentity?.trim() || target.workspacePath) ===
       (workspace.workspaceIdentity?.trim() || workspace.workspacePath) &&
     (target.remoteSessionId?.trim() || undefined) === (workspace.remoteSessionId?.trim() || undefined);
-  const active = Array.from(context.sessions.entries()).find(([, record]) => matches(record.workspace));
-  const app = active?.[1].app ?? await createWorkspaceZCodeApp(context, workspace, {
+  const eligible = (id: string, record: ZCodeProtocolSessionRecord) =>
+    matches(record.workspace) && !context.isSessionHandingOff?.(id) &&
+    (context.sessionLifecycle?.isReady(id) ?? true) && context.sessions.get(id) === record;
+  const active = Array.from(context.sessions.entries()).find(([id, record]) => eligible(id, record));
+  if (active) {
+    // 工作区请求没有 session 级租约。同步借用并绑定原实例，不随同名会话换绑，也不锁定当前 turn。
+    const [id, owner] = active;
+    const { app } = owner;
+    const runtime = app.runtime;
+    const release = acquireSessionResidencyFinalization(owner);
+    const assertOwner = () => {
+      assertCurrent();
+      if (!eligible(id, owner) || owner.app !== app || app.runtime !== runtime) {
+        throw new ProtocolRequestError(PROVIDER_PROBE_OWNER_CHANGED, "Provider probe owner changed");
+      }
+    };
+    try {
+      assertOwner();
+      const result = await run(app, assertOwner);
+      assertOwner();
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  const app = await createWorkspaceZCodeApp(context, workspace, {
     env: context.deps.env,
     eventStore: createInMemorySessionEventStore(),
     runtimeConfig: { workingDirectory: workspace.workspacePath },
@@ -146,20 +189,15 @@ async function withWorkspaceProviderApp<T>(
   let result: T;
   try {
     assertCurrent();
-    result = await run(app);
+    result = await run(app, assertCurrent);
   } finally {
-    if (!active) await app.close?.();
+    await app.close?.();
   }
   assertCurrent();
-  if (active) {
-    const [sessionId, owner] = active;
-    if (context.sessions.get(sessionId) !== owner || owner.app !== app || !matches(owner.workspace)) {
-      throw new ProtocolRequestError(PROVIDER_PROBE_OWNER_CHANGED, "Provider probe owner changed");
-    }
-  }
   return result;
 }
 
+/** 装配会话或临时 App，按协议目标注入工作区、远端连接和请求级端口。 */
 export async function createWorkspaceZCodeApp(
   context: ZCodeProtocolAgentServerContext,
   workspace: ZCodeWorkspaceRef,
@@ -208,21 +246,25 @@ export async function createWorkspaceZCodeApp(
       ...(workspaceIdentity || options.runtimeConfig?.memory
         ? { memory: { ...options.runtimeConfig?.memory, workspaceIdentity } }
         : {}),
-      // Electron/Protocol 主会话之前没有像 CLI/TUI 那样显式开启模型流式，
-      // 导致主 turn 退回 generateText 非流式请求，遇到返回 SSE 的兼容端点会按 JSON 解析失败。
+      // 修复原因：非流式请求会把兼容端点返回的 SSE 当成 JSON。缺省开启流式，保留显式配置。
       modelStreaming: options.runtimeConfig?.modelStreaming ?? "on",
     },
   });
 }
 
+/** 至少有一个未停用的模型且供应商不是执行专用时，才可作为会话选型来源。 */
 export function hasSessionModelProvider(
   _context: ZCodeProtocolAgentServerContext,
   record: Pick<ZCodeProtocolSessionRecord, "app" | "workspace">,
   providerId: string,
 ): boolean {
-  return record.app.listModels().some((model) => model.ref.providerId === providerId);
+  // 借用的旧宿主可保留停用条目供展示，不能仅凭同名供应商存在就放行切换。
+  return !isExecutionOnlyProvider(providerId) && record.app.listModels().some(
+    ({ ref, disabledReason }) => ref.providerId === providerId && disabledReason === undefined,
+  );
 }
 
+/** 按运行时选型或恢复候选精确查找上下文容量，无法确认时不填默认值。 */
 export function resolveSessionModelContextWindow(
   _context: ZCodeProtocolAgentServerContext,
   record: Pick<ZCodeProtocolSessionRecord, "app" | "workspace" | "restoredModelSelection">,
@@ -231,8 +273,7 @@ export function resolveSessionModelContextWindow(
   const selection = record.app.runtime.getSessionModelSelection() ?? record.restoredModelSelection;
   if (!selection) return undefined;
   const lookup = providerModelLookup(record.app, selection.providerId);
-  const value = lookup(selection.modelId)?.contextWindow;
-  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+  return modelTokenLimit(lookup(selection.modelId)?.contextWindow);
 }
 
 /**

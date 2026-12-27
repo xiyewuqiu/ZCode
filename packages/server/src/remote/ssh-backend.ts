@@ -6,13 +6,14 @@ import type { Duplex } from "node:stream";
 import { posix } from "node:path";
 import { Emitter } from "@zcode/rpc";
 import { resolveZCodeRuntimeEnv } from "@zcode/shared";
-import type {
-  IRemoteBackend,
-  RemoteDisconnectEvent,
-  RemoteDisconnectReason,
-  RemoteEnvironment,
-  RemoteUploadOptions,
-  StdioStream,
+import {
+  pipeRemoteUpload,
+  type IRemoteBackend,
+  type RemoteDisconnectEvent,
+  type RemoteDisconnectReason,
+  type RemoteEnvironment,
+  type RemoteUploadOptions,
+  type StdioStream,
 } from "@zcode/server/remote/backend.js";
 import {
   normalizeRemoteArch,
@@ -287,6 +288,7 @@ export class SSHBackend implements IRemoteBackend {
   ): Promise<void> {
     throwIfUploadAborted(options?.signal);
     await this.ensureConnected();
+    throwIfUploadAborted(options?.signal);
     this.assertNotDisposed();
     const resolved = await this.resolveRemotePath(remotePath);
     throwIfUploadAborted(options?.signal);
@@ -295,6 +297,8 @@ export class SSHBackend implements IRemoteBackend {
     console.log(`[ssh] upload: resolved ${uploadLabel} to ${resolved}`);
     const dir = posix.dirname(resolved);
     await this.execSimple(`mkdir -p ${quotePosixShellArg(dir)}`);
+    throwIfUploadAborted(options?.signal);
+    this.assertNotDisposed();
 
     if (this.execUploadOnly) {
       // exec-only 只缓存传输能力，不能丢掉每次上传独立的取消信号与进度回调；
@@ -310,6 +314,9 @@ export class SSHBackend implements IRemoteBackend {
         throw error;
       }
 
+      // 修复原因（2026-12-27）：旧 SFTP 失败可能迟于断线，不能替新代持久切换上传方式或再发写命令。
+      throwIfUploadAborted(options?.signal);
+      this.assertNotDisposed();
       // 某些网关 / 跳板 SSH 会把 exec 与 SFTP 落到不同的文件系统视图。
       // 这类场景下，前面的 `mkdir -p` 已经证明 shell 视图可写，但 SFTP 往同一路径写文件仍会报 NO_SUCH_FILE。
       // 这里回退到 `cat > file`，强制复用已验证可用的 shell 通道，避免把“网关不支持 SFTP 直写”误判成连接失败。
@@ -323,9 +330,11 @@ export class SSHBackend implements IRemoteBackend {
     }
   }
 
-  async exec(command: string): Promise<StdioStream> {
+  async exec(command: string, signal?: AbortSignal): Promise<StdioStream> {
+    signal?.throwIfAborted();
     await this.ensureConnected();
-    // ensureConnected 的 await 与真正创建 channel 之间允许取消屏障插入，必须再次校验。
+    // 修复原因（2026-12-27）：连接仍存活不表示调用方仍持有同一代的执行权。
+    signal?.throwIfAborted();
     this.assertNotDisposed();
     return new Promise((resolve, reject) => {
       // SSH exec 会先交给远端用户的默认 shell；fish 会把部署脚本里的 `download=` 等 POSIX 语法当成错误。
@@ -367,11 +376,14 @@ export class SSHBackend implements IRemoteBackend {
     });
   }
 
-  async openDirectTcpChannel(port: number): Promise<Duplex> {
+  async openDirectTcpChannel(port: number, signal?: AbortSignal): Promise<Duplex> {
     if (!Number.isInteger(port) || port <= 0 || port > 65_535) {
       throw new Error(`Invalid remote TCP port: ${port}`);
     }
+    signal?.throwIfAborted();
     await this.ensureConnected();
+    signal?.throwIfAborted();
+    this.assertNotDisposed();
     return await new Promise<Duplex>((resolve, reject) => {
       this.client.forwardOut("127.0.0.1", 0, "127.0.0.1", port, (error, channel) => {
         if (error) reject(error);
@@ -464,8 +476,15 @@ export class SSHBackend implements IRemoteBackend {
       return this.homeDirPromise;
     }
 
-    this.homeDirPromise = this.execSimple('printf %s "$HOME"').then((homeDir) => homeDir.trim());
-    return this.homeDirPromise;
+    const pending = this.execSimple('printf %s "$HOME"').then((homeDir) => homeDir.trim());
+    this.homeDirPromise = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      // 修复原因（2026-12-27）：仅撤销本次失败的 HOME 查询，后继握手仍须能重读本代凭据。
+      if (this.homeDirPromise === pending) this.homeDirPromise = null;
+      throw error;
+    }
   }
 
   private shouldFallbackToExecUpload(error: unknown): boolean {
@@ -488,6 +507,8 @@ export class SSHBackend implements IRemoteBackend {
     this.assertNotDisposed();
     const uploadLabel = formatSSHUploadLabel(resolvedRemotePath);
     const totalBytes = await readLocalFileSize(localPath);
+    throwIfUploadAborted(options?.signal);
+    this.assertNotDisposed();
     const progressReporter = createSSHUploadProgressReporter("sftp", uploadLabel, totalBytes);
     const reportProgress = (uploadedBytes: number, force: boolean) => {
       progressReporter(uploadedBytes, force);
@@ -500,6 +521,12 @@ export class SSHBackend implements IRemoteBackend {
           // session/write 失败会由 upload() 统一降级并记录一次 warn；这里若先记 error，
           // 同一个可恢复事件会同时出现 error + warn，误导为部署失败。
           reject(markSSHUploadFailure(err, "sftp-session", "Failed to open SFTP session"));
+          return;
+        }
+        // 修复原因（2026-12-27）：createWriteStream 本身就会打开并截断远端文件，不能等 pipe 前才检查撤销。
+        if (options?.signal?.aborted || this.disposed) {
+          reject(createUploadAbortError());
+          sftp.end();
           return;
         }
         console.log(
@@ -620,62 +647,9 @@ export class SSHBackend implements IRemoteBackend {
     console.log(
       `[ssh] upload: started via exec pipe for ${uploadLabel} (${localPath} -> ${resolvedRemotePath})`,
     );
-    const stream = await this.exec(command);
-
-    await new Promise<void>((resolve, reject) => {
-      const readStream = createReadStream(localPath);
-      const stdin = stream.stdin;
-      let transferredBytes = 0;
-      let settled = false;
-
-      const finishWithError = (error: Error) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        options?.signal?.removeEventListener("abort", abortOnce);
-        readStream.destroy();
-        const destroyableStdin = stdin as NodeJS.WritableStream & {
-          destroy?: (reason?: Error) => void;
-        };
-        if (typeof destroyableStdin.destroy === "function") {
-          destroyableStdin.destroy(error);
-        } else {
-          stdin.end();
-        }
-        reject(error);
-      };
-
-      const abortOnce = () => finishWithError(createUploadAbortError());
-      if (options?.signal?.aborted) {
-        abortOnce();
-        return;
-      }
-      options?.signal?.addEventListener("abort", abortOnce, { once: true });
-
-      readStream.on("error", (error) => finishWithError(error));
-      readStream.on("data", (chunk: Buffer) => {
-        transferredBytes += chunk.length;
-        reportProgress(transferredBytes, false);
-      });
-      stdin.on("error", (error: Error) => finishWithError(error));
-      readStream.pipe(stdin);
-      stream.onClose((code) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        options?.signal?.removeEventListener("abort", abortOnce);
-        reportProgress(transferredBytes, true);
-        if (code !== 0) {
-          console.error(`[ssh] upload: exec pipe failed for ${uploadLabel}: exit code ${code}`);
-          reject(new Error(`SSH exec upload failed with exit code ${code}`));
-          return;
-        }
-        console.log(`[ssh] upload: completed via exec pipe for ${uploadLabel}`);
-        resolve();
-      });
-    });
+    const stream = await this.exec(command, options?.signal);
+    await pipeRemoteUpload(stream, localPath, "SSH exec", options?.signal, reportProgress);
+    console.log(`[ssh] upload: completed via exec pipe for ${uploadLabel}`);
   }
 
   private async resolveRemotePath(remotePath: string): Promise<string> {

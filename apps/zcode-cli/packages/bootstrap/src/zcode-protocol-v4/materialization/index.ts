@@ -27,6 +27,13 @@ import type {
   ConversationInputAdmission,
   ConversationWireIdentity,
 } from "./contract.js";
+
+export type {
+  CandidateHydrationInput,
+  CandidateHydrationResult,
+  ConversationInputAdmission,
+  ConversationWireIdentity,
+} from "./contract.js";
 export class ProjectionPayloadTooLargeError extends Error {
   readonly reasonCode = "proto.payloadTooLarge";
 

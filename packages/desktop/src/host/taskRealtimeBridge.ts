@@ -1,4 +1,5 @@
 import type { SessionRealtimePort } from "@zcode/services";
+import { createServiceLogger } from "@zcode/services/node";
 import {
   type TaskRealtimeHostDeliveryKind,
   createUuid,
@@ -10,7 +11,15 @@ import {
   HostMessageTypes,
   HostResponseTypes,
   hostIncomingMessageSchema,
+  taskOwnerCommandRequestSchema,
+  taskRunLeaseAcquireRequestSchema,
 } from "@zcode/shared";
+
+const logger = createServiceLogger("task-realtime-bridge");
+
+interface HostRealtimePort extends SessionRealtimePort {
+  hasPendingWork(): boolean;
+}
 
 interface ParentPortLike {
   postMessage(message: unknown): void;
@@ -29,7 +38,7 @@ const DEFAULT_SEEN_EVENT_LIMIT = 1000;
 export function createTaskRealtimeBridgeForHostInit(
   message: HostInitLike,
   parentPort: ParentPortLike,
-): SessionRealtimePort | null {
+): HostRealtimePort | null {
   if (message.type !== HostMessageTypes.InitLocal) {
     return null;
   }
@@ -49,7 +58,10 @@ export function createTaskRealtimeBridge(params: {
   deliveryKind?: TaskRealtimeHostDeliveryKind;
   parentPort: ParentPortLike;
   seenEventLimit?: number;
-}): SessionRealtimePort {
+}): HostRealtimePort {
+  // 只保留原端口未结算的物理关联号。运行归属始终在 Main，业务命令及结果始终归执行端。
+  // 回执可能先于处理者的异步清理完成。两个阶段都退出，才能释放本次物理投递号。
+  const ownerDeliveries = new Map<string, { handling: boolean; replied: boolean }>();
   const listeners = new Set<(event: TaskRealtimeDeliveredEvent) => void>();
   const ownerCommandListeners = new Set<(command: TaskOwnerCommandDelivery) => void>();
   const pendingLeaseRequests = new Map<
@@ -89,6 +101,54 @@ export function createTaskRealtimeBridge(params: {
     return true;
   };
 
+  const publishOwnerCommandResult = (result: TaskOwnerCommandResult): void => {
+    const delivery = ownerDeliveries.get(result.commandRequestId);
+    if (disposed || !delivery || delivery.replied) return;
+    // 回投前认领一次，回投栈退出前仍占用；同步 ACK 后处理者再抛错不能改判或补发。
+    delivery.replied = true;
+    try {
+      params.parentPort.postMessage({ type: HostResponseTypes.TaskOwnerCommandResult, result });
+    } catch {
+      // 业务动作可能已执行，不能重发。原请求由 Main 按对应的物理投递号收口。
+      logger.warn(undefined, "Owner command result delivery failed; outcome unknown.");
+    } finally {
+      if (!delivery.handling) ownerDeliveries.delete(result.commandRequestId);
+    }
+  };
+
+  const deliverOwnerCommand = (command: TaskOwnerCommandDelivery): void => {
+    const { commandRequestId } = command;
+    if (ownerDeliveries.has(commandRequestId)) return;
+    const delivery = { handling: true, replied: false };
+    ownerDeliveries.set(commandRequestId, delivery);
+    const finish = () => {
+      delivery.handling = false;
+      // void 处理者可在稍后显式回执，返回本身不代表命令成功。
+      if (delivery.replied) ownerDeliveries.delete(commandRequestId);
+    };
+    const fail = () => publishOwnerCommandResult({
+      commandRequestId, success: false, code: "OWNER_COMMAND_FAILED",
+      error: "Owner command handler unavailable or failed; outcome unknown.",
+    });
+    // 观察事件可以广播，执行命令不能。存在两个处理者时无法证明唯一归属，拒绝而非双发。
+    const [listener] = ownerCommandListeners;
+    try {
+      if (!listener || ownerCommandListeners.size !== 1) {
+        fail();
+      } else {
+        // 接口允许 void，但实际处理者可以返回 Promise。先发 ACK 后仍要等待原处理者收尾。
+        const work: unknown = listener(command);
+        if (work !== undefined) {
+          void Promise.resolve(work).catch(fail).finally(finish);
+          return;
+        }
+      }
+    } catch {
+      fail();
+    }
+    finish();
+  };
+
   const onMessage = (messageEvent: { data: unknown }) => {
     if (disposed) {
       return;
@@ -125,9 +185,7 @@ export function createTaskRealtimeBridge(params: {
     }
 
     if (parsed.data.type === HostMessageTypes.TaskOwnerCommandDeliver) {
-      for (const listener of ownerCommandListeners) {
-        listener(parsed.data.command);
-      }
+      deliverOwnerCommand(parsed.data.command);
       return;
     }
 
@@ -141,8 +199,14 @@ export function createTaskRealtimeBridge(params: {
         return;
       }
 
-      for (const listener of listeners) {
-        listener(event);
+      for (const listener of [...listeners]) {
+        if (!listeners.has(listener)) continue;
+        try {
+          listener(event);
+        } catch {
+          // 同一个物理 Host 里的观察者互相隔离，不能让一个已摘下的窗口截断其余监听。
+          logger.warn(undefined, "Realtime event listener failed.");
+        }
       }
     }
   };
@@ -152,6 +216,7 @@ export function createTaskRealtimeBridge(params: {
   return {
     hostId: params.hostId,
     deliveryKind: params.deliveryKind ?? "desktop_window",
+    hasPendingWork: () => pendingLeaseRequests.size > 0 || pendingOwnerCommands.size > 0 || ownerDeliveries.size > 0,
     publish(event: TaskRealtimeEvent): void {
       if (disposed) {
         return;
@@ -166,12 +231,15 @@ export function createTaskRealtimeBridge(params: {
         return Promise.reject(new Error("task realtime bridge disposed"));
       }
       const leaseRequestId = createUuid();
+      // Main 会丢弃不符合共享信封的请求；不能让一条无回执的坏请求永久占住空闲屏障。
+      const parsed = taskRunLeaseAcquireRequestSchema.safeParse({ ...request, leaseRequestId });
+      if (!parsed.success) return Promise.reject(new Error("Invalid task run lease request."));
       return new Promise((resolve, reject) => {
         pendingLeaseRequests.set(leaseRequestId, { resolve, reject });
         try {
           params.parentPort.postMessage({
             type: HostResponseTypes.TaskRunLeaseAcquire,
-            request: { ...request, leaseRequestId },
+            request: parsed.data,
           });
         } catch (error) {
           // 通道已关闭时没有后续回执，不能把失效请求一直保留到整个 Host 退出。
@@ -204,12 +272,14 @@ export function createTaskRealtimeBridge(params: {
         return Promise.reject(new Error("task realtime bridge disposed"));
       }
       const commandRequestId = createUuid();
+      const parsed = taskOwnerCommandRequestSchema.safeParse({ ...command, commandRequestId });
+      if (!parsed.success) return Promise.reject(new Error("Invalid task owner command."));
       return new Promise((resolve, reject) => {
         pendingOwnerCommands.set(commandRequestId, { resolve, reject });
         try {
           params.parentPort.postMessage({
             type: HostResponseTypes.TaskOwnerCommandRequest,
-            command: { ...command, commandRequestId },
+            command: parsed.data,
           });
         } catch (error) {
           pendingOwnerCommands.delete(commandRequestId);
@@ -239,15 +309,7 @@ export function createTaskRealtimeBridge(params: {
         },
       };
     },
-    publishOwnerCommandResult(result): void {
-      if (disposed) {
-        return;
-      }
-      params.parentPort.postMessage({
-        type: HostResponseTypes.TaskOwnerCommandResult,
-        result,
-      });
-    },
+    publishOwnerCommandResult,
     dispose(): void {
       if (disposed) {
         return;
@@ -262,6 +324,7 @@ export function createTaskRealtimeBridge(params: {
       }
       pendingLeaseRequests.clear();
       pendingOwnerCommands.clear();
+      ownerDeliveries.clear();
       listeners.clear();
       ownerCommandListeners.clear();
       seenEventIds.clear();

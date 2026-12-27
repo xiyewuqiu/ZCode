@@ -1,5 +1,13 @@
 import { VSBuffer } from "./buffer.js";
 import {
+  RPCErrorCode,
+  RPCErrorMessage,
+  asRPCError,
+  createRPCError,
+  restoreRPCError,
+} from "./errors.js";
+import { emitRPCLog } from "./logger.js";
+import {
   CancellationToken,
   Event,
   Emitter,
@@ -10,6 +18,7 @@ import {
 import { BufferReader, BufferWriter, deserialize, serialize } from "./serialization.js";
 import type { IMessagePassingProtocol } from "./protocol.js";
 import {
+  copyPromiseErrorFields,
   type IChannel,
   type IChannelClient,
   type IHandler,
@@ -21,10 +30,6 @@ import {
 enum State {
   Uninitialized,
   Idle,
-}
-
-function asError(error: unknown): Error {
-  return error instanceof Error ? error : new Error(String(error));
 }
 
 export class ChannelClient implements IChannelClient, IDisposable {
@@ -79,7 +84,7 @@ export class ChannelClient implements IChannelClient, IDisposable {
     const id = this.lastRequestId++;
 
     if (cancellationToken.isCancellationRequested) {
-      return Promise.reject(new Error("Cancelled"));
+      return Promise.reject(createRPCError(RPCErrorCode.Cancelled, RPCErrorMessage.Cancelled));
     }
     if (this.disposeReason) return Promise.reject(this.notStartedReason);
 
@@ -107,30 +112,8 @@ export class ChannelClient implements IChannelClient, IDisposable {
             case ResponseType.PromiseError: {
               this.handlers.delete(id);
               this.pendingRejections.delete(id);
-              const error = new Error(response.data.message) as Error & Record<string, unknown>;
-              error.name = response.data.name;
-              if (response.data.stack) {
-                error.stack = response.data.stack.join("\n");
-              }
-              const passthroughKeys = [
-                "code",
-                "kind",
-                "status",
-                "retryAfterMs",
-                "data",
-                "detail",
-                "details",
-                "taskId",
-                "traceId",
-                "retryable",
-                "profileId",
-              ] as const;
-              for (const key of passthroughKeys) {
-                const value = response.data[key];
-                if (value !== undefined) {
-                  error[key] = value;
-                }
-              }
+              const error = restoreRPCError(response.data);
+              copyPromiseErrorFields(response.data, error);
               reject(error);
               return;
             }
@@ -162,7 +145,7 @@ export class ChannelClient implements IChannelClient, IDisposable {
         if (this.disposeReason || !this.pendingRejections.delete(id)) return;
         initializationWaiter?.dispose();
         const sent = this.handlers.delete(id);
-        reject(new Error("Cancelled"));
+        reject(createRPCError(RPCErrorCode.Cancelled, RPCErrorMessage.Cancelled));
         if (sent) this.sendCancelOrDispose(RequestType.PromiseCancel, id);
       };
       try {
@@ -216,7 +199,7 @@ export class ChannelClient implements IChannelClient, IDisposable {
           this.handlers.delete(id);
           this.activeRequests.delete(emitter);
           emitter.dispose();
-          console.error(`RPC event subscription failed: ${channelName}.${name}`, error);
+          emitRPCLog("error", `RPC event subscription failed: ${channelName}.${name}`, error);
         };
         const doRequest = () => {
           if (this.disposeReason || currentId !== id) return;
@@ -230,9 +213,8 @@ export class ChannelClient implements IChannelClient, IDisposable {
             if (response.type === ResponseType.EventFire) {
               emitter.fire(response.data);
             } else if (response.type === ResponseType.EventError) {
-              const error = new Error(response.data.message);
-              error.name = response.data.name;
-              if (response.data.stack) error.stack = response.data.stack.join("\n");
+              const error = restoreRPCError(response.data);
+              copyPromiseErrorFields(response.data, error);
               fail(error);
             }
           };
@@ -259,7 +241,8 @@ export class ChannelClient implements IChannelClient, IDisposable {
         initializationWaiter?.dispose();
         initializationWaiter = undefined;
         this.activeRequests.delete(emitter);
-        if (id !== undefined && this.handlers.delete(id) && !this.disposeReason) {
+        // 关闭期间由 dispose 统一通知对端；重入退订不得提前删掉尚未发 EventDispose 的 id。
+        if (id !== undefined && !this.disposeReason && this.handlers.delete(id)) {
           this.sendCancelOrDispose(RequestType.EventDispose, id);
         }
       },
@@ -292,7 +275,7 @@ export class ChannelClient implements IChannelClient, IDisposable {
     } catch (error) {
       // send 失败就是传输终结信号：当前请求和同一连接的其他请求都必须
       // fail-closed，不能只拒绝当前调用后继续让旧 client 接收新请求。
-      const reason = asError(error);
+      const reason = asRPCError(error);
       this.dispose(reason);
       throw reason;
     }
@@ -309,7 +292,7 @@ export class ChannelClient implements IChannelClient, IDisposable {
       this.protocol.send(writer.buffer);
     } catch (error) {
       // 正常退订和取消也会率先发现拒写。连接已在关闭时 dispose 幂等，不再递归发帧。
-      this.dispose(asError(error));
+      this.dispose(asRPCError(error));
     }
   }
 
@@ -331,6 +314,8 @@ export class ChannelClient implements IChannelClient, IDisposable {
       case ResponseType.EventFire:
       case ResponseType.EventError:
       case ResponseType.PromiseErrorObj:
+        // 取消、退订后到达的旧帧已无消费者；不要再解码大响应体或让它影响同连接新请求。
+        if (!this.handlers.has(header[1])) return;
         this.onResponse({
           type,
           id: header[1],
@@ -370,7 +355,7 @@ export class ChannelClient implements IChannelClient, IDisposable {
 
   dispose(reason?: Error, notStartedReason?: Error): void {
     if (this.disposeReason) return;
-    const rejection = reason ?? new Error("ChannelClient disposed");
+    const rejection = reason ?? createRPCError(RPCErrorCode.ClientDisposed, RPCErrorMessage.ClientDisposed);
     if (!reason) rejection.name = "ConnectionClosed";
     this.disposeReason = rejection;
     this.notStartedReason = notStartedReason ?? rejection;
@@ -380,8 +365,7 @@ export class ChannelClient implements IChannelClient, IDisposable {
     disposeSafely(this.protocolListener);
     this.protocolListener = null;
 
-    // 显式 dispose 仍可能发生在 transport 尚未真正关闭的窗口；先通知对端收掉
-    // 已发出的 call/listen，避免服务端继续持有事件订阅。传输已坏时 send helper 自己吞掉异常。
+    // 显式 dispose 时 transport 仍可能可写；已断线的旧连接则只做本地收口。
     if (!reason) {
       for (const id of this.handlers.keys()) {
         this.sendCancelOrDispose(

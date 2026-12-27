@@ -237,7 +237,8 @@ function readJournalBytes(cache: SessionJournalCache, bytes: Buffer): void {
     cache.entries.push(entry);
     cache.state = applyJournalOps(cache.state, entry.ops);
   }
-  // 两次 rename 之间只可能留下完整旧前缀；若少了边界，继续追加会永久造出序号缺口。
+  // 两次 rename 之间只可能留下完整旧前缀；旧前缀可以来自更早的快照，不要求从 seq=1 开始，
+  // 但必须连续到达当前快照边界，否则继续追加会永久造出序号缺口。
   if (previous !== undefined && previous < cache.snapshotSeq) throw new Error("Missing session journal snapshot boundary");
 }
 

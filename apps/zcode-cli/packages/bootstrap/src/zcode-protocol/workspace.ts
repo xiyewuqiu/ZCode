@@ -68,7 +68,7 @@ export function workspaceRefWithCwd(workspace: ZCodeWorkspaceRef, cwd: string): 
  * 指向不同目录时执行路径取持久化目录（cwd 创建后不变，I2）——worktree 任务的 Host workspace
  * 是项目主目录，沿用请求路径会让会话在主目录中恢复执行。
  * 远程 workspace 只在持久化目录位于受管 worktree 布局（managedRoots 下）时才换成它（§3.13）。
- * 原因：旧 Agent 曾把 Bash `cd` 之后的目录写成远程会话的目录，这些会话一直按请求路径恢复，
+ * 修复原因：旧 Agent 曾把 Bash `cd` 之后的目录写成远程会话的目录，这些会话一直按请求路径恢复，
  * 并靠父链证明归属；把它们也换成存储目录会让归属校验失败（v4-cold-resume SAT30）。
  */
 export function resolveResumeWorkspaceRef(

@@ -89,6 +89,8 @@ test("全部检查通过时返回成功并提示 CI 位置", () => {
   assert.deepEqual(result.failures, []);
   assert.match(lines.join("\n"), /verify-local/u);
   assert.match(lines.join("\n"), /GitHub Actions Verify/u);
+  // 修复原因（2026-12-27）：格式检查尚未接入，成功提示不能把它列为 Verify 的任务。
+  assert.doesNotMatch(lines.join("\n"), /格式|fmt:check|oxfmt/u);
 });
 
 test("任一检查非零退出即整体失败，信号退出也算失败", () => {
@@ -127,11 +129,13 @@ test("子进程无法启动时记录错误而不是静默通过", () => {
   assert.match(result.failures[0].detail, /ENOENT/u);
 });
 
-test("守卫清单里的每个脚本都在仓库中存在", async () => {
+test("守卫清单里的每个脚本都在仓库中存在且已写入推送说明", async () => {
+  const guide = await readFile(join(root, "docs/testing/pre-push-hook.md"), "utf8");
   // 清单写错脚本名时，pre-push 会以 MODULE_NOT_FOUND 失败，信息量极低；
   // 这里提前在回归里点名缺哪个文件。
   for (const check of LOCAL_CHECKS) {
     await assert.doesNotReject(readFile(join(root, check.script), "utf8"), check.script);
+    assert.ok(guide.includes(check.script), `推送说明遗漏 ${check.script}`);
   }
 });
 
@@ -183,7 +187,7 @@ function collectWorkflowSteps(jobs) {
   const steps = [];
   for (const commands of Object.values(jobs)) {
     for (const command of commands) {
-      // 安装与构建是 verify:ci 无法在一条命令里表达的前置步骤，单独断言。
+      // 依赖安装和递归工作区构建是工作流前置，不在 verify:ci 的检查命令比对范围内。
       if (/^pnpm install\b/u.test(command)) continue;
       if (/^pnpm -r --filter/u.test(command)) continue;
       if (/^(set -|git |echo )/u.test(command)) continue;

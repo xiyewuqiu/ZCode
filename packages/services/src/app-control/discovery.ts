@@ -7,6 +7,7 @@ import {
   type SessionSummary,
   type AppSessionControlDependencies,
 } from "@zcode/session-control/contracts";
+import { resolveWorkspaceKey } from "@zcode/shared";
 import type { ProjectTask, ProjectTree } from "#src/project/contract.js";
 import type {
   AppControlCallerConnection,
@@ -16,8 +17,6 @@ import type {
 } from "#src/app-control/contract.js";
 import { getAppControlBinding } from "#src/app-control/context.js";
 
-const workspaceKey = (value: { workspacePath: string; workspaceIdentity?: string }) =>
-  value.workspaceIdentity?.trim() || value.workspacePath;
 const compare = (left: string, right: string) => (left < right ? -1 : left > right ? 1 : 0);
 const reasons = new Set([
   "source_offline",
@@ -39,7 +38,7 @@ export function appScopeContains(allowed: AppScope, requested: AppScope): boolea
   return (
     requested.scope === "workspace" &&
     allowed.workspacePath === requested.workspacePath &&
-    workspaceKey(allowed) === workspaceKey(requested)
+    resolveWorkspaceKey(allowed) === resolveWorkspaceKey(requested)
   );
 }
 
@@ -51,7 +50,7 @@ export function appScopeIncludesTask(scope: AppScope, task: ProjectTask): boolea
   return (
     task.projectId === null &&
     scope.workspacePath === task.workspacePath &&
-    workspaceKey(scope) === workspaceKey(task)
+    resolveWorkspaceKey(scope) === resolveWorkspaceKey(task)
   );
 }
 
@@ -276,13 +275,13 @@ export function createAppDiscoveryPorts(
           (a, b) =>
             b.updatedAt - a.updatedAt ||
             compare(a.hostId, b.hostId) ||
-            compare(workspaceKey(a), workspaceKey(b)) ||
+            compare(resolveWorkspaceKey(a), resolveWorkspaceKey(b)) ||
             compare(a.workspacePath, b.workspacePath) ||
             compare(a.taskId, b.taskId),
         );
       const cursorFor = (task: ProjectTask) =>
         Buffer.from(
-          JSON.stringify([task.hostId, workspaceKey(task), task.workspacePath, task.taskId]),
+          JSON.stringify([task.hostId, resolveWorkspaceKey(task), task.workspacePath, task.taskId]),
         ).toString("base64url");
       const start = input.cursor
         ? items.findIndex((task) => cursorFor(task) === input.cursor) + 1

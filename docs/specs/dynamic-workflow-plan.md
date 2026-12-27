@@ -1,6 +1,6 @@
 # CLI 动态工作流版本化共享计划
 
-状态：2026-12-27，按[中央执行合同 §4.1](./desktop-agent-evolution.md)修订；验收场景是回归源码要求，不是已运行结论。
+> 状态：CLI 计划命令、版本化快照、锁内准入和 workflow 回执已有源码实现（2026-12-27），遵循[中央执行合同 §4.1](./desktop-agent-evolution.md)；验收场景是回归源码要求，不是已运行结论。
 
 ## 边界与顺序
 
@@ -45,14 +45,23 @@ zcode plan amend <planId> <patch.json> <expectedVersion> <actorId>
 zcode plan run <planId> [<taskId> <actorId> <expectedVersion>] --workflow-mode onDemand
 ```
 
-支持 `--json`。run 沿用现有 workflow mode 门禁（默认 disabled，另可 alwaysOn）、会话、权限、等待与取消；runner 缺席或 disabled 不改计划。简写只在恰有一个 ready 任务时以 `workflow` 身份使用所读版本准入；显式形式指明一个 ready 或同 actor 已领取的任务。一个调用只提交这一个任务，不遍历执行后续节点；输入内联该版目标、任务定义、依赖和最近检查点，不让引擎重读变化中的计划文件。
+支持 `--json`。只有 `plan run` 启动时准备与独立 `--prompt` 相同的内置和个人 Provider 配置，并沿用现有 workflow mode 门禁（默认 disabled，另可 alwaysOn）、会话、权限、等待与取消；Provider 准备不适用于 `plan show`、`plan validate` 或其他只读/管理操作，也不因 `help`/`--help` 触发。runner 缺席或 disabled 不改计划。简写只在恰有一个 ready 任务时以 `workflow` 身份使用所读版本准入；显式形式指明一个 ready 或同 actor 已领取的任务。一个调用只提交这一个任务，不遍历执行后续节点；输入内联该版目标、任务定义、依赖和最近检查点，不让引擎重读变化中的计划文件。
 
 - 每次派发生成唯一 dispatch ID；在途时拒绝重复派发和人工完成。按同一 runId 的单调 journal sequence 关联 `run-started`、`report` 的 `item.{dispatchId,phase}`（先 `started`，成功后 `completed`）和最终 `run-settled`。不采用合成、截断、其他 run、旧序号或重复终态。只有匹配的完成报告及 completed 结算才写 `workflow` 证据，保留 runId 和序号。已关联的 stopped/errored 记失败和服务端 resumable；无有效终态、只有模型回复/退出码、缺完成报告或中断记 unknown，禁止自动重跑。版本已变则拒绝迟到结果，不改新快照；冲突响应保留派发令牌与已关联的 runId，供 owner 核对。
 - `plan run` 独占文本/JSON 结果输出，`runPrompt` 只转进度；非成功终态非零，保留 runner 非零码。不把进程退出码或单独 runId 当作启动、完成证明。
 
 ## 并发与恢复边界
 
+```text
+锁内：taskAvailable(当前图) → 固定目标车道及直接前驱 → 原子替换 → 调用 runner 取得 Promise
+锁外：等待该 Promise → 封存单一 run + 调用身份 + 递增序号 → 原锁 CAS 回执
+```
+
+- 同车道被其他任务占用时，claim/run 返回 `not_claimable`，不是先写成双占再报坏快照；自己的空闲认领可派发。证据的字面地址和物理地址均不能落入 `.zcode/plans`，打开后仍须核实普通文件。前驱按依赖顺序投影，不复制其他任务的定义、认领或权限。
+- 回执先确定真实启动代。重复启动、同一令牌在不同 run 关联、已结算后重用 run、报告自带的 runId 或工具调用身份冲突，都不能拼接成成功。成功结算与 stopReason、supersededBy、error 或可恢复失败标记互斥。无关 run 不干扰，原 run 的首个有效终态不被重复终态改判。
+
 - 写入者在首次异步操作前固定请求（包括任务 ID、补丁、证据与检查点）；锁内版本检查先于 owner 幂等判断。派发和结算各需一个安全整数版本，余量不足时不准入。任务图的构建与快照验证共用结构检查，有环的图即使另有独立根也不交出部分 ready 列表。
+- runner 在 started 后中断时，只保留已提交的检查点和已关联的 runId，不以半条进度替换交接内容。重开后仅同一 owner 可按新版本 confirmed-safe 恢复；无论是否已经交接，恢复都不执行、不变更检查点版本。旧版写入或回执不得复活旧 owner。
 - `checkpoint.version` 必须早于本次派发、失败或完成；在途不接受手工更新。失败或未知回执的 `failure.version` 必须紧接对应派发版。不同任务不得复用 dispatch ID，工作流证据 ID 必须等于派发 ID。恢复保留最近检查点，不把旧派发的迟到回执用于新派发。
 - journal 的首条 `run-started` 序号可为 **0**（`dwf_event` 按 run 从 0 分配），不偏移、不重编号。后续报告和终态必须严格递增且属于同一 run；若载荷或报告也带 runId，必须一致。已提供的 toolCallId 不可换代。已终止或重启的 run 不能借旧进度重新关联，多个 run 争用同一令牌、被取代或自相矛盾的成功终态不能签发完成证据。runner 结束即封存观察结果，晚到回调无效。
 - 计划文件原子替换是派发提交点。提交前准备好独立的 runner 入参；写入失败不调用。替换成功后仍在写锁内同步调用 runner 一次，绝不在锁内等待其 Promise。若调用抛错或返回非零，已确认的真实终态仍然有效；没有则未知。结算还须匹配准入快照，不能把同版替换过的任务写成成功。结算锁冲突、版本冲突、快照损坏、写回或解锁异常均不重派；无法确认写回时输出 `settlement_unconfirmed` 与派发、已关联 run 和版本，提示先重读并核实副作用。
@@ -62,6 +71,14 @@ owner A: claim(v1) → checkpoint(v2) → run(v3) → dispatch D1(v4) ──迟�
 owner A: 核实安全 → recover(v4) → 新派发 D2(v6，携 v3 检查点) → settle(v6) → v7 解锁后继
 其他写者: 旧版请求 → version_conflict；同版占锁竞争 → lock_unavailable；在途改写 → task_conflict
 ```
+
+## 7. 终态结算与调度异常屏障（2026-12-27）
+
+- `WorkflowEngine` 是 run 终态唯一所有者。`complete`、`stop`、`fail` 先以 first-wins 原子封住准入，再按同一批快照清理在飞和已准入未派发的 ask，最后依次写 run 终态、发送 `run-settled`、释放 driver 资源并兑现 `settled`；迟到的 submit、turn、失败、session 回调不能重开节点或改写新 run。
+- 失败 run 仍必须为每个已准入节点发出一次 `node-settled { outcome: "cancelled" }`，但 journal 节点保留准入时的 `running` 记录，run 结算仍保存原始 `failure`；`cancelAsk` 只针对已经发出 `startAsk` 的节点。取消、完成和失败都不得因单项 cancel 或观察者抛错而截断其余节点、Promise 或 run 终态；清理错误在所有事实提交后以聚合错误交给调用方。
+- `node-dispatched` 的落库/观察回调发生在 `startAsk` 前。回调同步停止或抛错时不得启动 driver；节点必须走唯一失败/取消结算，归还 actor 串行槽和 run 并发槽，且不得留下未处理的异步 rejection。`startAsk` 同步抛错同样只能结算一次，后续迟到回报必须无效。
+- 节点结算的 journal 写入、事件扇出和 Promise 交接必须以同一执行身份为界；任何一步失败都不能让 `liveNodes`、`actor.current` 或 `activeAsks` 永久占用。终态记录以首次结算为准，重复回报只读无副作用。
+- `setMaxConcurrency` 先持久化安全整数，再替换调度器读取的 cap 并记事件；持久化失败时内存额度和事件均不改变，可由同一调用方重试。provider key 的模型请求 ticket 仍由 driver/admission 层拥有，workflow scheduler 只拥有 run 级 ask 上限。
 
 ## 验收场景（CLI 回归源码）
 

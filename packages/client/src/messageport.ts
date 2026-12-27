@@ -32,11 +32,52 @@ type CloseAwareMessagePort = MessagePort & {
   removeEventListener(type: "close", listener: EventListener): void;
 };
 
+// 物理端口只会收到一次 Initialize。弱键不保活端口；null 表示已占用但不可共享
+// （正在构造、由 Surface 独占或已释放），旧申请永远不能再 start / close 它。
+const portBindings = new WeakMap<MessagePort, {
+  options: ServiceConnectionOptions;
+  connection: MessagePortServiceConnection;
+} | null>();
+
+function samePortOptions(left: ServiceConnectionOptions, right: ServiceConnectionOptions): boolean {
+  const { requiredCapabilities: a = [], ...first } = left;
+  const { requiredCapabilities: b = [], ...second } = right;
+  const keys = Object.keys({ ...first, ...second }) as (keyof typeof first)[];
+  return keys.every((key) => first[key] === second[key]) &&
+    a.every((key) => b.includes(key)) && b.every((key) => a.includes(key));
+}
+
+/** 先判断能否复用，再申请新代；占用中、Surface 独占和已释放的端口都不可二次绑定。 */
+function reusablePortConnection(
+  port: MessagePort,
+  options: ServiceConnectionOptions,
+  surface?: SurfaceAttempt,
+): MessagePortServiceConnection | undefined {
+  const binding = portBindings.get(port);
+  if (binding === undefined) return undefined;
+  if (
+    !surface && binding && !options.signal?.aborted &&
+    (binding.connection.state === "connecting" || binding.connection.state === "ready") &&
+    samePortOptions(binding.options, options)
+  ) {
+    return binding.connection;
+  }
+  // 不调用原 scope.replace()，否则一次误投的旧端口就会杀掉正在使用的新端口。
+  const rejected = surface ?? beginAttempt({ signal: options.signal });
+  throw rejected.signal?.aborted
+    ? aborted(rejected)
+    : new ServiceConnectionError("stale_connection", rejected.generation, "not-started");
+}
+
 function bindMessagePort(
   port: MessagePort,
   options: ServiceConnectionOptions,
-  attempt: ConnectionAttempt,
+  surface?: SurfaceAttempt,
 ): MessagePortServiceConnection {
+  const existing = reusablePortConnection(port, options, surface);
+  if (existing) return existing;
+  portBindings.set(port, null);
+  const attempt = surface ?? beginAttempt(options);
   logMessagePortDebug("[messageport] creating protocol and client...");
   const closeAwarePort = port as CloseAwareMessagePort;
   let protocol: MessagePortProtocol | undefined;
@@ -46,6 +87,7 @@ function bindMessagePort(
   const release = () => {
     if (released) return;
     released = true;
+    portBindings.set(port, null);
     closeAwarePort.removeEventListener("close", disconnect);
     port.removeEventListener("messageerror", disconnect);
     if (protocol) protocol.disconnect();
@@ -74,6 +116,7 @@ function bindMessagePort(
     });
     logMessagePortDebug("[messageport] client created, waiting for Initialize...");
     port.start();
+    if (!surface && !released) portBindings.set(port, { connection, options });
     return connection;
   } catch (cause) {
     const error = attempt.signal?.aborted
@@ -93,7 +136,10 @@ export function createMessagePortServiceConnection(
   port: MessagePort,
   options: ServiceConnectionOptions = {},
 ): MessagePortServiceConnection {
-  return bindMessagePort(port, options, beginAttempt(options));
+  return bindMessagePort(port, {
+    ...options,
+    requiredCapabilities: [...(options.requiredCapabilities ?? [])],
+  });
 }
 
 /** Desktop 的 utilityProcess 或 main 进程远程代理通过 MessagePort 暴露 ChannelServer。 */
@@ -144,7 +190,11 @@ async function acquireConnection(
   if (target.kind === "message-port") {
     const port = await target.acquirePort(signal);
     if (signal.aborted) {
-      port.close();
+      // 获取端忽略取消并返回了已由新代接管的同一端口时，迟到回调没有关闭权。
+      if (!portBindings.has(port)) {
+        portBindings.set(port, null);
+        port.close();
+      }
       throw aborted(attempt);
     }
     return bindMessagePort(port, options, attempt);
@@ -165,7 +215,10 @@ function acquireReady(
 ): Promise<ServiceConnection> {
   const { signal, generation } = attempt;
   return new Promise((resolve, reject) => {
-    const cancel = () => reject(aborted(attempt));
+    const cancel = () => {
+      attempt.retire?.();
+      reject(aborted(attempt));
+    };
     if (signal.aborted) return cancel();
     signal.addEventListener("abort", cancel, { once: true });
     // 保留取消监听直到 Initialize 结算；传输已返回不代表这一代已经可以交付。
@@ -197,17 +250,24 @@ function acquireReady(
   });
 }
 
+/** 获取函数可能定义在适配器原型上；创建时固定入口并保留原接收者。 */
+function snapshotSurfaceTarget(source: SurfaceConnectionTarget): SurfaceConnectionTarget {
+  switch (source.kind) {
+    case "message-port":
+      return { kind: source.kind, acquirePort: source.acquirePort.bind(source) };
+    case "protocol":
+      return { kind: source.kind, acquireProtocol: source.acquireProtocol.bind(source) };
+    case "websocket":
+      return { kind: source.kind, url: source.url, onOpenSocket: source.onOpenSocket, onClose: source.onClose };
+  }
+}
+
 /** 同一 Surface 的首次访问和重连共用一个在飞槽；不代替上层恢复订阅、命令或租约。 */
 export function createSurfaceServiceAccess(
   source: SurfaceConnectionTarget,
   { signal, requiredCapabilities }: SurfaceAccessOptions = {},
 ): SurfaceServiceAccess {
-  // 固定创建时的传输入口和能力。获取函数也可以是适配器原型上的方法，不能靠展开对象复制。
-  const target: SurfaceConnectionTarget = source.kind === "message-port"
-    ? { kind: source.kind, acquirePort: source.acquirePort.bind(source) }
-    : source.kind === "protocol"
-      ? { kind: source.kind, acquireProtocol: source.acquireProtocol.bind(source) }
-      : { kind: source.kind, url: source.url, onOpenSocket: source.onOpenSocket, onClose: source.onClose };
+  const target = snapshotSurfaceTarget(source);
   const options = {
     ...(source.kind !== "websocket" ? source.services : {}),
     requiredCapabilities: [...(requiredCapabilities ?? [])],
@@ -218,9 +278,12 @@ export function createSurfaceServiceAccess(
   let disposed = false;
 
   function start(replace: boolean): Promise<ServiceConnection> {
+    // 读取 state 会同步识别尚未分发 close 的失效 WS。关闭回调可能已经开了新槽或永久撤销。
+    const existing = current;
+    const reuse = !replace && existing && existing.state === "ready";
     if (disposed || signal?.aborted) return Promise.reject(aborted(beginAttempt({ signal })));
     if (pending) return pending;
-    if (!replace && current?.state === "ready") return Promise.resolve(current);
+    if (reuse && current === existing) return Promise.resolve(existing);
     current = undefined;
     // 先占槽再换代。旧连接的 closing/closed 回调能同步重入，这时必须拿到同一个 Promise。
     // 发布 current 和结算共享 Promise 在同一个同步回调中完成。异步 finally 若提前清槽，
@@ -228,24 +291,26 @@ export function createSurfaceServiceAccess(
     const flight: Promise<ServiceConnection> = Promise.resolve()
       .then(() => acquireReady(target, options, attempt))
       .then((connection) => {
-        if (attempt.signal.aborted) throw aborted(attempt);
-        if (pending !== flight || connection.state !== "ready") {
-          attempt.retire();
+        if (pending !== flight || connection.state !== "ready" || attempt.signal.aborted) {
+          attempt.retire?.();
+          if (attempt.signal.aborted) throw aborted(attempt);
           throw new ServiceConnectionError("connection_closed", attempt.generation, "not-started");
         }
         pending = undefined;
         current = connection;
         return connection;
       }, (cause: unknown) => {
-        attempt.retire();
+        attempt.retire?.();
         throw attempt.signal.aborted ? aborted(attempt) : cause;
       });
     pending = flight;
-    const attempt = {
+    const attempt: SurfaceAttempt = {
       ...beginAttempt({ scope, signal }),
       // Initialize 前的 close 可能同步重入 connect，不能等 Promise 的 catch 才撤销死槽。
       // 旧连接被主动替换时，pending 已指向新申请，绝不能一并清掉。
       retire() {
+        // 被保留的旧 services 或忽略取消的获取器不能通过 attempt 继续引用整个访问槽。
+        delete attempt.retire;
         if (pending === flight) pending = undefined;
         if (current?.generation === attempt.generation) current = undefined;
       },

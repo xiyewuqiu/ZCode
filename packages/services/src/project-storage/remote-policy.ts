@@ -1,6 +1,30 @@
 import { isAbsolute, relative } from "node:path";
 import type { VirtualProject } from "#src/project-storage/contract.js";
 
+// 修复原因（2026-12-27）：预留与远端复核各写了一遍 cwd 边界，统一沿用原判据，允许根本身，拒绝 .. 前缀和跨盘路径。
+function isCwdInWorktree(worktreeRoot: string, cwd: string): boolean {
+  const relativeCwd = relative(worktreeRoot, cwd);
+  return !relativeCwd.startsWith("..") && !isAbsolute(relativeCwd);
+}
+
+/**
+ * worktree 任务的放置：workspace 是项目，cwd 位于受管 worktree 内（docs/git/worktree.md §6.6.1）。
+ * 只允许有项目归属、cwd 在 worktree 根内的组合；其他组合说明调用方装配错误，直接拒绝。
+ * 本地与远程相同（§3.13）：远程项目的 Host 是 Source Server Core，worktree 在它所在的机器上。
+ */
+export function resolveWorktreePlacement(input: {
+  projectId: string | null;
+  cwd?: string;
+  worktreeRoot?: string;
+}): { cwd: string; worktreeRoot: string } | null {
+  if (input.cwd === undefined && input.worktreeRoot === undefined) return null;
+  if (!input.cwd || !input.worktreeRoot) throw new Error("project.worktree-placement-incomplete");
+  if (!input.projectId) throw new Error("project.worktree-requires-project");
+  if (!isCwdInWorktree(input.worktreeRoot, input.cwd))
+    throw new Error("project.worktree-cwd-outside-root");
+  return { cwd: input.cwd, worktreeRoot: input.worktreeRoot };
+}
+
 /** 远端限制必须依据持库宿主，不能让请求中的 hostId 或 addMissingRoot 绕过。 */
 export function assertRemoteProjectRoots(
   ownerHostId: string | undefined,
@@ -34,8 +58,6 @@ export function assertRemoteTaskDirectories(
   );
   if (additionalDirectories.length) throw new Error("project.remote-single-root-required");
   if (project.roots[0]?.rootPath === cwd) return;
-  // 与 project-repository 的 worktree 放置校验使用同一判定。
-  const relativeCwd = worktreeRoot ? relative(worktreeRoot, cwd) : "..";
-  if (!relativeCwd.startsWith("..") && !isAbsolute(relativeCwd)) return;
+  if (worktreeRoot && isCwdInWorktree(worktreeRoot, cwd)) return;
   throw new Error("project.cwd-not-in-roots");
 }

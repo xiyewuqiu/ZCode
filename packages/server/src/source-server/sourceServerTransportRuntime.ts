@@ -1,7 +1,7 @@
 import { Duplex } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { isPublicZCodeErrorCode, type PublicZCodeErrorCode } from "@zcode/shared";
-import type { StdioStream } from "@zcode/server/remote/backend.js";
+import { destroyStdioStream, type StdioStream } from "@zcode/server/remote/backend.js";
+import { createCloseEventController, resolveRemoteExitCode } from "@zcode/server/remote/closeEvent.js";
 
 export interface RemoteExecResult {
   exitCode: number;
@@ -15,6 +15,7 @@ export function quoteShellArg(value: string): string {
 
 export function throwIfAborted(signal?: AbortSignal): void {
   if (!signal?.aborted) return;
+  if (signal.reason instanceof Error) throw signal.reason;
   const error = new Error("Source Server transport operation was canceled");
   error.name = "AbortError";
   throw error;
@@ -36,27 +37,6 @@ export function readLastJsonLine(value: string): Record<string, unknown> {
     }
   }
   throw new Error("Remote command returned no JSON result");
-}
-
-export function readStructuredCommandError(value: string): string | null {
-  try {
-    const response = readLastJsonLine(value);
-    return typeof response.error === "string" && response.error.trim()
-      ? response.error.trim()
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-/** 读取 Server CLI --json 失败结果里的公开错误码；没有或不是公开码时返回 null。 */
-export function readStructuredCommandCode(value: string): PublicZCodeErrorCode | null {
-  try {
-    const code = readLastJsonLine(value).code;
-    return isPublicZCodeErrorCode(code) ? code : null;
-  } catch {
-    return null;
-  }
 }
 
 export function readUniqueVersion(value: string): string | undefined {
@@ -81,31 +61,43 @@ export function readUniqueVersion(value: string): string | undefined {
   return versions.size === 1 ? versions.values().next().value : undefined;
 }
 
-function waitForClose(stream: StdioStream): Promise<number> {
-  return new Promise((resolve) => {
-    const subscription = stream.onClose((code) => {
-      subscription.dispose();
-      resolve(code);
-    });
-  });
+// 附件调用方拿到流后只等 onClose。失联时底层未必再发 exit，必须让当前代的等待者
+// 收到一次失败（包括稍后才订阅的调用方），不能让迟到的成功替代撤销。
+export function bindCommandLifetime(stream: StdioStream, signal: AbortSignal): StdioStream {
+  if (signal.aborted) {
+    destroyStdioStream(stream);
+    signal.throwIfAborted();
+  }
+  const close = createCloseEventController();
+  let subscription: { dispose(): void } | undefined;
+  let finished = false;
+  const finish = (code: number) => {
+    if (finished) return;
+    finished = true;
+    signal.removeEventListener("abort", cancel);
+    subscription?.dispose();
+    close.fire(code);
+  };
+  // 修复原因（2026-12-27）：exit 可早于订阅，补发成功码时原代可能已失权；管道错误也不能留下永久等待。
+  const failureCode = resolveRemoteExitCode(undefined, undefined);
+  const cancel = () => {
+    if (finished) return;
+    finish(failureCode);
+    destroyStdioStream(stream);
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  for (const pipe of new Set([stream.stdin, stream.stdout, stream.stderr])) {
+    pipe.once("error", cancel);
+  }
+  subscription = stream.onClose(finish);
+  if (finished) subscription.dispose();
+  return {
+    ...stream,
+    onClose: (listener) => close.event((code) => listener(code === 0 && signal.aborted ? failureCode : code)),
+  };
 }
 
-/**
- * 收口一个 backend exec 返回的整组 stdio。不能只销毁 stdout：WSL/Docker 的 proxy
- * 可能仍卡在 stdin 或 stderr，旧代因此继续占着进程与管道。
- */
-export function destroyStdioStream(stream: StdioStream): void {
-  for (const candidate of [stream.stdin, stream.stdout, stream.stderr]) {
-    const destroyable = candidate as NodeJS.ReadableStream & NodeJS.WritableStream & {
-      destroy?: () => void;
-    };
-    try {
-      destroyable.destroy?.();
-    } catch {
-      // 释放路径必须继续尝试其余管道；底层 close/error 仍由原 owner 记录。
-    }
-  }
-}
+export { destroyStdioStream };
 
 async function readText(stream: NodeJS.ReadableStream, onLine?: (line: string) => void): Promise<string> {
   const chunks: Buffer[] = [];
@@ -132,35 +124,36 @@ export async function collectCommand(
   onStdoutLine?: (line: string) => void,
   signal?: AbortSignal,
 ): Promise<RemoteExecResult> {
-  const abort = () => {
-    const error = new Error("Source Server transport operation was canceled");
-    error.name = "AbortError";
-    return error;
-  };
-  if (signal?.aborted) {
-    destroyStdioStream(stream);
-    throw abort();
-  }
-  let rejectAbort!: (error: Error) => void;
-  const aborted = signal
-    ? new Promise<never>((_, reject) => {
-        rejectAbort = (error) => reject(error);
-      })
-    : undefined;
-  const destroyOnAbort = () => {
-    destroyStdioStream(stream);
-    rejectAbort?.(abort());
-  };
-  signal?.addEventListener("abort", destroyOnAbort, { once: true });
+  const exit = Promise.withResolvers<number>();
+  const failure = Promise.withResolvers<never>();
+  const abort = () => failure.reject(signal?.reason ?? new Error("Source Server command canceled"));
+  let subscription: { dispose(): void } | undefined;
+  let settled = false;
   try {
+    throwIfAborted(signal);
+    // SSH exit 可能比 stdout 早到：成功需等三者，取消/读失败则不能继续挂着退出监听。
+    subscription = stream.onClose(exit.resolve);
+    throwIfAborted(signal);
+    signal?.addEventListener("abort", abort, { once: true });
+    stream.stdin.once("error", failure.reject);
     const collected = Promise.all([
-      readText(stream.stdout, onStdoutLine),
+      readText(stream.stdout, onStdoutLine && ((line) => {
+        if (!settled && !signal?.aborted) onStdoutLine(line);
+      })),
       readText(stream.stderr),
-      waitForClose(stream),
-    ]).then(([stdout, stderr, exitCode]) => ({ exitCode, stdout, stderr }));
-    return await (aborted ? Promise.race([collected, aborted]) : collected);
+      exit.promise,
+    ]);
+    const [stdout, stderr, exitCode] = await Promise.race([collected, failure.promise]);
+    throwIfAborted(signal);
+    return { stdout, stderr, exitCode };
+  } catch (error) {
+    destroyStdioStream(stream);
+    throw error;
   } finally {
-    signal?.removeEventListener("abort", destroyOnAbort);
+    settled = true;
+    signal?.removeEventListener("abort", abort);
+    stream.stdin.removeListener("error", failure.reject);
+    subscription?.dispose();
   }
 }
 
@@ -183,6 +176,9 @@ export function duplexFromStdio(stream: StdioStream): Duplex {
     },
     destroy(error, callback) {
       closeSubscription?.dispose();
+      output.removeListener("data", receive);
+      output.removeListener("end", end);
+      output.removeListener("close", end);
       // 错误只由外层 Duplex 上报，不能再向各子流注入一次相同的 error。
       destroyStdioStream(stream);
       callback(error);
@@ -194,10 +190,13 @@ export function duplexFromStdio(stream: StdioStream): Duplex {
     ended = true;
     duplex.push(null);
   };
-  output.pause();
-  output.on("data", (chunk) => {
+  const receive = (chunk: Buffer | string) => {
     if (!ended && !duplex.destroyed && !duplex.push(chunk)) output.pause();
-  });
+  };
+  // proxy 可以在开流 Promise 交接前退出。调用方会拒绝已销毁的流，此处先接住早到 error。
+  duplex.once("error", () => {});
+  output.pause();
+  output.on("data", receive);
   output.once("end", end);
   output.once("close", end);
   output.once("error", (error) => duplex.destroy(error));
@@ -209,5 +208,6 @@ export function duplexFromStdio(stream: StdioStream): Duplex {
     if (code !== 0) duplex.destroy(new Error(`proxy-stdio exited with code ${code}`));
     else end();
   });
+  if (duplex.destroyed) closeSubscription.dispose();
   return duplex;
 }

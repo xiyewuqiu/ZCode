@@ -1,5 +1,5 @@
 import { TaskGroupRepository } from "#src/task-groups/index.js";
-import { pauseAutomationsForArchivedTask } from "#src/session/automationRepo.js";
+import { pauseAutomationsForArchivedTask } from "#src/session/automation/index.js";
 /* eslint-disable max-lines -- task 索引仓库集中维护 sqlite schema、查询和状态写入，迁移稳定后再按读写职责拆分。 */
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -8,6 +8,7 @@ import type { z } from "zod";
 import {
   isRemoteWorkspaceIdentity,
   normalizeAgentProviderToZCodeAgent,
+  ZCODE_AGENT_PROVIDER,
   zcodeTaskMetaSchema,
   resolveWorkspaceKey,
   type ZCodeProvider,
@@ -321,8 +322,13 @@ export class TaskIndexRepo {
     this.startupBusyTimeoutMs = options.busyTimeoutMs ?? 5000;
   }
 
-  /** Host 装配层共用迁移后的组织库；UI 只能通过 project/remote-projects 服务访问。 */
-  private admitTaskGroup(meta: ZCodeTaskMeta, archived: boolean, deleted: boolean) {
+  /** 删除分组引用只需要身份，不能为了处理先到的 removed 捏造任务元数据。 */
+  private admitTaskGroup(
+    meta: Pick<ZCodeTaskMeta, "workspacePath" | "workspaceIdentity" | "taskId"> &
+      Partial<Pick<ZCodeTaskMeta, "createdAt" | "cronAutomationId" | "offPeakTaskId">>,
+    archived: boolean,
+    deleted: boolean,
+  ) {
     if (this.storageHostId && this.storageHostId !== "local") return;
     // 本机只登记本机事实；远程成员由控制端服务验证远端投影后写入。
     if (meta.workspaceIdentity?.trim()) return;
@@ -594,7 +600,9 @@ export class TaskIndexRepo {
   }): Promise<Array<{ meta: ZCodeTaskMeta; pendingDelete: boolean }>> {
     await this.ensureReady();
     const rows = this.getDatabase()
-      .prepare("SELECT * FROM tasks WHERE workspace_key=?")
+      .prepare(
+        `SELECT * FROM tasks WHERE workspace_key=? AND (pending_delete=1 OR coalesce(cli_deleted,0)=0)`,
+      )
       .all(workspaceKey(target)) as unknown as TaskIndexRow[];
     return rows.map((row) => ({ meta: rowToMeta(row), pendingDelete: row.pending_delete === 1 }));
   }
@@ -607,8 +615,12 @@ export class TaskIndexRepo {
   }): Promise<void> {
     await this.ensureReady();
     return this.enqueueWrite(target, () => {
+      // CLI 身份查询期间别的窗口可能已接受或确认删除；清理不能顺带抹掉待确认命令或墓碑。
       this.getDatabase()
-        .prepare("DELETE FROM tasks WHERE workspace_key=? AND task_id=?")
+        .prepare(
+          `DELETE FROM tasks WHERE workspace_key=? AND task_id=?
+           AND deleted=0 AND pending_delete=0 AND coalesce(cli_deleted,0)=0`,
+        )
         .run(workspaceKey(target), target.taskId);
     });
   }
@@ -624,11 +636,29 @@ export class TaskIndexRepo {
       const db = this.getDatabase();
       db.exec("BEGIN IMMEDIATE");
       try {
-        db.prepare(
-          "UPDATE tasks SET cli_deleted=1,deleted=1,pending_delete=0 WHERE workspace_key=? AND task_id=?",
-        ).run(workspaceKey(target), target.taskId);
-        const row = this.getTaskRow(target);
-        if (row) this.admitTaskGroup(rowToMeta(row), row.archived === 1, true);
+        // 首帧分批写入时 removed 可能先到，单纯 UPDATE 会丢掉删除事实，旧窗口随后就能建出活行。
+        // 与预留行一样只给必填的 created_at/updated_at 写 0；CLI 时间仍为空。永久删除后不再建行。
+        const [row] = db
+          .prepare(
+            `INSERT INTO tasks(workspace_key,workspace_path,workspace_identity,task_id,provider,
+                               created_at,updated_at,cli_deleted,deleted)
+             SELECT @key,@path,@identity,@id,@provider,0,0,1,1
+             WHERE NOT EXISTS (SELECT 1 FROM task_purge WHERE workspace_key=@key AND task_id=@id AND state='deleted')
+             ON CONFLICT(workspace_key,task_id) DO UPDATE SET
+               provider=coalesce(tasks.provider,excluded.provider),cli_deleted=1,deleted=1,pending_delete=0
+             RETURNING archived`,
+          )
+          .all({
+            key: workspaceKey(target),
+            path: target.workspacePath,
+            identity: target.workspaceIdentity ?? null,
+            id: target.taskId,
+            provider: ZCODE_AGENT_PROVIDER,
+          });
+        if (row) {
+          projectStorage.admitTaskIdentity(db, target, this.storageHostId);
+          this.admitTaskGroup(target, row.archived === 1, true);
+        }
         db.exec("COMMIT");
       } catch (error) {
         if (db.isTransaction) db.exec("ROLLBACK");
@@ -650,6 +680,9 @@ export class TaskIndexRepo {
       db.exec("BEGIN IMMEDIATE");
       try {
         const existing = this.getTaskRow(params.meta);
+        // ingest 的摘要不带 deleted，返回 meta 会让旧窗口继续发布 task_created。与永久删除
+        // 的 INSERT 屏障一样拒绝迟到摘要；显式携带 deleted 的对账仍须处理，不能阻断整批确认。
+        if (existing?.deleted === 1 && params.deleted === undefined) throw new Error("task.deleted");
         // 预留行尚无 CLI 事实。首条事实补齐 provider/展示基线，保留预留后发生的组织操作。
         if (!existing || (existing.cli_created_at == null && existing.created_at === 0))
           this.writeRecord({
@@ -856,7 +889,8 @@ export class TaskIndexRepo {
       db.exec("BEGIN IMMEDIATE");
       try {
         const row = this.getTaskRow(params);
-        if (!row) {
+        // 正文回源与删除可以跨窗口交错；已删除时不再写搜索缓存，也不返回可广播的展示值。
+        if (!row || row.deleted === 1) {
           db.exec("COMMIT");
           return null;
         }

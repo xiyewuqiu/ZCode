@@ -24,6 +24,7 @@ import {
   DEFAULT_LINUX_PACKAGE_FORMATS,
   DEFAULT_MAC_PACKAGE_FORMATS,
   resolveElectronBuilderTargetsForFormats,
+  resolveExpectedPackageArtifactFileNames,
   resolvePackageFormats,
 } from "./scripts/platform-package-formats.mjs";
 import { resolvePlatformSigningPlan } from "./scripts/platform-signing.mjs";
@@ -39,6 +40,7 @@ import {
   MAC_APP_CATEGORY,
   MAC_APP_MINIMUM_SYSTEM_VERSION,
   runPlatformPackagePreflight,
+  verifyDesktopNativeTools,
 } from "./scripts/platform-package-assets.mjs";
 import {
   resolveDesktopArtifactSuffix,
@@ -47,6 +49,7 @@ import {
 import { createWindowsPowerShellSecurityArgs } from "./scripts/powershell-command.mjs";
 import {
   isSharpRequiredByComputerUse,
+  SHARP_RUNTIME_ROOTS,
   verifyStagedSharp,
 } from "./scripts/sharp-package-assets.mjs";
 import { isRealComputerUseProducerInstalled } from "./scripts/computer-use-producer.mjs";
@@ -332,25 +335,10 @@ function assertPackagedNativeResourcePolicy(asarEntries) {
 
 function assertPackagedCuaSharp(context) {
   if (!isSharpRequiredByComputerUse({ desktopPackageRoot })) return;
-  const problems = [
-    [
-      "packages/browser-use-plugin",
-      verifyStagedSharp({
-        resourcesDir: resolvePackagedResourcesDir(context),
-        targetPlatform,
-        pluginRelativePath: "packages/browser-use-plugin",
-      }),
-    ],
-    [
-      "packages/zcode-cua-plugin",
-      verifyStagedSharp({
-        resourcesDir: resolvePackagedResourcesDir(context),
-        targetPlatform,
-        pluginRelativePath: "packages/zcode-cua-plugin",
-      }),
-    ],
-  ].flatMap(([pluginPath, pluginProblems]) =>
-    pluginProblems.map((problem) => `${pluginPath}: ${problem}`),
+  const resourcesDir = resolvePackagedResourcesDir(context);
+  const problems = SHARP_RUNTIME_ROOTS.flatMap((pluginRelativePath) =>
+    verifyStagedSharp({ resourcesDir, targetPlatform, pluginRelativePath })
+      .map((problem) => `${pluginRelativePath}: ${problem}`),
   );
   if (problems.length > 0) {
     throw new Error(
@@ -473,7 +461,13 @@ export default {
   // 返回 false 告知 electron-builder 跳过 rebuild 与默认 900+ node_modules 全量收集，
   // 运行时 node_modules 由 beforePack 阶段的白名单闭包一次性组装并随主包直接压入 app.asar。
   beforeBuild: async () => false,
-  beforePack: async () => {
+  beforePack: async (context) => {
+    // 直接传 builder --arm64 不会改写 ZCODE_TARGET_ARCH；在清理 staging 之前拦住错目标。
+    const { Arch } = requireFromConfig("electron-builder");
+    const actualKey = `${context.electronPlatformName}-${Arch[context.arch]}`;
+    if (actualKey !== targetPlatform.key) {
+      throw new Error(`electron-builder 目标 ${actualKey} 与资产目标 ${targetPlatform.key} 不符`);
+    }
     try {
       // 非 Windows 目标先做平台资产与宿主校验：缺 agent bundle/搜索工具/node-pty/icon 时
       // 在打包前聚合报错，不静默产出坏包（Windows 既有流程保持不变）。
@@ -527,6 +521,10 @@ export default {
               configuredTargetPlatform: targetPlatform,
             })
           : null;
+      // 真实 resources 复制后、签名前校验；未签名包同样必须能拉起 Windows Host。
+      await runTimedAsync("afterPack:verifyDesktopNativeTools", () =>
+        verifyDesktopNativeTools(resolve(resolvePackagedResourcesDir(context), "tools"), targetPlatform),
+      );
       await runTimedAsync("afterPack:finalizePackagedAppAsar", () =>
         finalizePackagedAppAsar(context),
       );
@@ -759,7 +757,8 @@ export default {
   // 图标、桌面入口与可执行名统一由 platform-package-assets.mjs 提供，afterPack 再校验并写入解包目录的 .desktop。
   linux: {
     target: linuxPackageTargets,
-    artifactName: buildDesktopArtifactName("linux"),
+    // builder 的 ${arch} 在 AppImage/deb 会分别展开成 x86_64/amd64；发行清单统一用目标 key 的架构。
+    artifactName: buildDesktopArtifactName("linux").replace("${arch}", targetPlatform.arch),
     executableName: desktopProductIdentity.linuxExecutableName,
     icon: "build/icon.png",
     category: LINUX_DESKTOP_CATEGORY,
@@ -773,5 +772,22 @@ export default {
       }),
     },
   },
+  afterAllArtifactBuild: async ({ outDir, artifactPaths }) => {
+    // 同版本重打时，磁盘里可能还留着旧包。只信本次 builder 回报的完整路径。
+    const expected = resolveExpectedPackageArtifactFileNames({
+      os: targetPlatform.os,
+      arch: targetPlatform.arch,
+      formats: selectedPlatformFormats,
+      productName: desktopProductIdentity.productName,
+      version: buildMetadata.appVersion,
+      envSuffix: desktopArtifactEnvSuffix,
+    });
+    const built = new Set(artifactPaths.map((path) => resolve(path)));
+    const missing = expected.filter((name) => !built.has(resolve(outDir, name)));
+    if (missing.length) throw new Error(`本次 builder 未产出: ${missing.join(", ")}`);
+    return [];
+  },
+  // 缺省 publish 会从仓库或 CI 环境推断更新源，不能让 builder 抢先写出未验收的清单。
+  publish: null,
   detectUpdateChannel: false,
 };

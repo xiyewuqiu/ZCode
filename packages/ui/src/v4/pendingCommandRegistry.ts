@@ -8,6 +8,7 @@ import {
 import type {
   CommandAck,
   CommandEnvelope,
+  CommandPayloadMap,
   CommandsQueryParams,
   CommandsQueryResult,
   ConversationSnapshot,
@@ -104,7 +105,7 @@ function isEntry(value: unknown): value is PendingCommandEntry {
   const workspace = entry.clientContext?.workspace;
   if (workspace !== undefined && (
     !workspace || typeof workspace.workspacePath !== "string" || !workspace.workspacePath.trim() ||
-    (workspace.workspaceIdentity !== undefined && typeof workspace.workspaceIdentity !== "string")
+    (workspace.workspaceIdentity != null && typeof workspace.workspaceIdentity !== "string")
   )) return false;
   const replay = entry.replay;
   if (!replay || typeof replay !== "object") return false;
@@ -113,6 +114,10 @@ function isEntry(value: unknown): value is PendingCommandEntry {
     if (!replay.payload || typeof replay.payload !== "object" || Array.isArray(replay.payload)) return false;
     if (replay.type === "createSession") {
       if (!replay.payload.firstInput) return false;
+    } else if (replay.type === "createSelectionSideSession" || replay.type === "editUserQuery") {
+      // 副屏裸创建也可能丢失 ACK。只在原父会话查原号，绝不作为普通输入重投。
+      if (!entry.sessionId || typeof entry.sessionId !== "string" ||
+          (replay.type === "editUserQuery" && replay.payload.replacementKind !== "createSelectionSideSession")) return false;
     } else if (replay.type !== "sendText" && replay.type !== "sendGoalCommand" && replay.type !== "compact") {
       return false;
     }
@@ -134,13 +139,48 @@ function isOutcomeUnknown(ack: CommandAck): boolean {
   return ack.status === "failed" && ack.reasonCode === PENDING_COMMAND_OUTCOME_UNKNOWN_REASON;
 }
 
+type SelectionSidePayload = CommandPayloadMap["createSelectionSideSession"] | {
+  target: CommandPayloadMap["editUserQuery"]["target"];
+  newText: string;
+  replacementKind: "createSelectionSideSession";
+};
+
+function matchesSelectionSideIntent(entry: PendingCommandEntry, payload: SelectionSidePayload): boolean {
+  const { replay } = entry;
+  if (replay.kind !== "input") return false;
+  if ("target" in payload) {
+    if (replay.type !== "editUserQuery" || payload.replacementKind !== "createSelectionSideSession") return false;
+    const stored = commandPayloadSchemas.editUserQuery.safeParse(replay.payload);
+    return stored.success && stored.data.replacementKind === payload.replacementKind &&
+      stored.data.target.entityId === payload.target.entityId && stored.data.target.rowId === payload.target.rowId &&
+      stored.data.newText === payload.newText;
+  }
+  if (replay.type !== "createSelectionSideSession") return false;
+  const stored = commandPayloadSchemas.createSelectionSideSession.safeParse(replay.payload);
+  const requested = commandPayloadSchemas.createSelectionSideSession.safeParse(payload);
+  return stored.success && requested.success &&
+    JSON.stringify(stored.data.firstInput) === JSON.stringify(requested.data.firstInput);
+}
+
+function selectionSideReceipt(entry: PendingCommandEntry, ack: CommandAck) {
+  const result = ack.result;
+  if (ack.commandId !== entry.commandId || (ack.status !== "accepted" && ack.status !== "duplicate") ||
+      result?.type !== "createSelectionSideSession" || !result.sessionId.trim() ||
+      result.sessionId === entry.sessionId) return null;
+  // durable child 可在首输入 admission 之前提交。仅命中原号的 input 才能清掉首输入。
+  return { sessionId: result.sessionId, inputAccepted: result.input?.inputId === entry.commandId };
+}
+
 /** 横幅、候选列表与消费入口共用同一份证据；requestedDelivery 不是实际投递结果。 */
 export function isReplayableDiscard(
   entry: PendingCommandEntry,
   now = Date.now(),
-): entry is PendingCommandEntry & { replay: Extract<PendingCommandReplay, { kind: "input" }> } {
+): entry is PendingCommandEntry & {
+  replay: Extract<PendingCommandReplay, { kind: "input" }> & { type: PendingCommandReplayRequest["type"] };
+} {
   if (entry.recovery !== "discarded" || entry.discardedDelivery !== "startNow" ||
-      entry.recoveryDismissed || entry.expiresAt <= now || entry.replay.kind !== "input") return false;
+      entry.recoveryDismissed || entry.expiresAt <= now || entry.replay.kind !== "input" ||
+      entry.replay.type === "createSelectionSideSession" || entry.replay.type === "editUserQuery") return false;
   const workspaceKey = resolvePendingCommandWorkspaceKey(entry);
   if (!workspaceKey) return false;
   return entry.replay.type === "createSession"
@@ -165,9 +205,11 @@ export class PendingCommandRegistry {
     string,
     Set<(resolution: PendingCommandResolution) => void>
   >();
+  // 当前进程内未携上下文登记的 Settings 审核，只允许原信封本人在发送前补上连接来源。
+  private readonly unboundInteractions = new WeakMap<CommandEnvelope, PendingCommandEntry>();
   private readonly reconcileInFlight = new Map<string, {
     owner: object;
-    observers: Set<AbortSignal>;
+    observers: Map<AbortSignal, { release: () => void; isCurrent?: () => boolean }>;
     pending: Promise<void>;
   }>();
 
@@ -229,6 +271,9 @@ export class PendingCommandRegistry {
       ...(clientContext ? { clientContext } : {}),
     };
     this.entries.set(key, entry);
+    if (replay.kind === "sensitiveDigest" && !clientContext?.workspace) {
+      this.unboundInteractions.set(envelope, entry);
+    }
     const composer = clientContext?.composer;
     // 首发恢复线索必须先持久化；失败时拒绝上行，不能留下无法查询的待发送身份。
     if (!this.commit() && composer?.draftId) {
@@ -270,6 +315,17 @@ export class PendingCommandRegistry {
     return entry;
   }
 
+  bindInteractionWorkspace(
+    envelope: CommandEnvelope,
+    workspace: NonNullable<PendingCommandClientContext["workspace"]>,
+  ): void {
+    const entry = this.unboundInteractions.get(envelope);
+    if (!entry || this.entries.get(keyOf(envelope.sessionId, envelope.commandId)) !== entry) return;
+    this.unboundInteractions.delete(envelope);
+    entry.clientContext = { ...entry.clientContext, workspace };
+    this.commit();
+  }
+
   list(sessionId: string | null): readonly PendingCommandEntry[] {
     this.pruneExpired();
     return [...this.entries.values()]
@@ -294,7 +350,9 @@ export class PendingCommandRegistry {
     const now = this.now();
     return [...this.entries.values()]
       .filter((entry) => entry.sessionId === sessionId && !entry.recoveryDismissed &&
-        (entry.recovery === "outcomeUnknown" || isReplayableDiscard(entry, now)))
+        (entry.recovery === "outcomeUnknown"
+          ? entry.expiresAt > now || this.ownsPendingDraft(entry)
+          : isReplayableDiscard(entry, now)))
       .sort((left, right) => left.issuedAt - right.issuedAt);
   }
 
@@ -315,7 +373,8 @@ export class PendingCommandRegistry {
     const key = keyOf(sessionId, commandId);
     const entry = this.entries.get(key);
     if (!entry?.recovery || entry.recoveryDismissed) return;
-    this.entries.set(key, { ...entry, recoveryDismissed: true });
+    // 关闭只改展示，保留对象身份，避免正在返回的权威确证被误判成旧批次。
+    entry.recoveryDismissed = true;
     this.commit();
   }
 
@@ -323,16 +382,72 @@ export class PendingCommandRegistry {
     const entry = this.entries.get(keyOf(envelope.sessionId, envelope.commandId));
     if (!entry || entry.clientId !== envelope.clientId || entry.replay.type !== envelope.type ||
       entry.issuedAt !== envelope.issuedAt) return;
-    this.applyResult(entry, ack);
+    this.applyResult(entry, ack, true);
   }
 
-  private applyResult(entry: PendingCommandEntry, ack: CommandAck): void {
+  /** 只有明确来自当前用户操作的回执才能消费副屏线索。重连只读对账不能替用户打开或再创建。 */
+  async recoverSelectionSideSession({ workspaceKey, sessionId, payload, query, isCurrent }: {
+    workspaceKey: string;
+    sessionId: string;
+    payload: SelectionSidePayload;
+    query: QueryCommands;
+    isCurrent: () => boolean;
+  }): Promise<{ sessionId: string; inputAccepted: boolean } | null> {
+    if (!workspaceKey || !sessionId || !isCurrent()) throw new Error("session.access.unavailable");
+    const matches = this.list(sessionId).filter((entry) =>
+      resolvePendingCommandWorkspaceKey(entry) === workspaceKey && matchesSelectionSideIntent(entry, payload));
+    const entry = matches[0];
+    if (!entry) return null;
+    // 同一动作若已有多条未决旧账，不能按时间挑一个 child 或再发送。只查原父命令。
+    if (matches.length !== 1) throw new Error(PENDING_COMMAND_OUTCOME_UNKNOWN_REASON);
+    const { commandId } = entry;
+    const result = await query({ commands: [{ sessionId, commandId }] });
+    const current = this.entries.get(keyOf(sessionId, commandId));
+    if (!isCurrent() || !current || current.replay !== entry.replay || current.expiresAt <= this.now()) {
+      throw new Error("fault.subscription.notOwned");
+    }
+    const item = result.results[0];
+    if (result.results.length !== 1 || !item || item.key.sessionId !== sessionId ||
+        item.key.commandId !== commandId || item.result === "unknown" ||
+        item.result.commandId !== commandId || item.result.reasonCode === COMMAND_QUERY_UNAVAILABLE_REASON) {
+      throw new Error(PENDING_COMMAND_OUTCOME_UNKNOWN_REASON);
+    }
+    const receipt = selectionSideReceipt(current, item.result);
+    this.applyResult(current, item.result, true);
+    if (!receipt) throw new Error(item.result.reasonCode ?? PENDING_COMMAND_OUTCOME_UNKNOWN_REASON);
+    return receipt;
+  }
+
+  private applyResult(entry: PendingCommandEntry, ack: CommandAck, userAction = false): void {
     if (entry.commandId !== ack.commandId || ack.reasonCode === COMMAND_QUERY_UNAVAILABLE_REASON) return;
-    // 未知不是拒绝：先持久化再通知，不能解锁首发目录、写权限偏好或开放重放。
+    // 未知优先于命令特有结果，不能据此释放草稿、写偏好、重放或丢弃副屏线索。
     if (isOutcomeUnknown(ack)) {
+      if (entry.recovery === "outcomeUnknown") return;
       this.markRecovery(entry, "outcomeUnknown");
-      this.notifyResolution(entry.commandId, "outcomeUnknown");
+      // 普通 composer 只认终态；首发目录退出等待后仍保留锁，继续接收后续确证。
+      if (this.ownsPendingDraft(entry)) this.notifyResolution(entry.commandId, "outcomeUnknown");
       return;
+    }
+    if (entry.replay.type === "createSelectionSideSession" || entry.replay.type === "editUserQuery") {
+      const receipt = selectionSideReceipt(entry, ack);
+      const needsInput = entry.replay.type === "editUserQuery" || !!entry.replay.payload.firstInput;
+      if (receipt && (!needsInput || receipt.inputAccepted)) {
+        if (userAction) this.settle(entry.sessionId, entry.commandId);
+        else if (entry.recovery) this.clearRecovery(entry);
+      } else if (entry.recovery !== "outcomeUnknown" && (ack.status === "rejected" || ack.status === "stale" ||
+          ack.status === "noop" || (ack.result?.type === "editUserQuery" && ack.result.disposition === "blocked"))) {
+        this.settle(entry.sessionId, entry.commandId);
+      } else {
+        // child 已持久化后仍可能绑定失败；旧 edit fork 或 child-only 都不能证明首输入被接纳。
+        this.markRecovery(entry, "outcomeUnknown");
+      }
+      return;
+    }
+    if (entry.replay.kind === "input" && entry.replay.type === "createSession" &&
+        (ack.status === "accepted" || ack.status === "duplicate")) {
+      // 新端在首次构造信封时已固定会话号；不能因错键 ACK 把草稿交给另一个会话。
+      const expected = entry.sessionId ?? entry.replay.payload.sessionId;
+      if (ack.result?.type !== "createSession" || (expected && expected !== ack.result.sessionId)) return;
     }
     // 迟到的丢弃/失败不能把未知副作用降为可重发。只接受后续确证或权威投影。
     if (entry.recovery === "outcomeUnknown" && ack.status !== "accepted" && ack.status !== "duplicate") return;
@@ -388,7 +503,9 @@ export class PendingCommandRegistry {
       if (!item || item.result === "unknown" || item.result.commandId !== item.key.commandId) continue;
       const entry = this.entries.get(key);
       // 只接受发起端的原对象，ACK、投影或再次登记均会使先前批次失效。
+      // 迟到查询不能凭另一会话号改写首发归属，也不能续期已过期的普通命令。
       if (!entry || (requested && requested.get(key) !== entry)) continue;
+      if (entry.expiresAt <= this.now() && !this.ownsPendingDraft(entry)) continue;
       if (resolvePendingCommandWorkspaceKey(entry) !== workspaceKey) continue;
       this.applyResult(entry, item.result);
     }
@@ -400,7 +517,9 @@ export class PendingCommandRegistry {
     // 不能证明它属于这份快照。只索引待对账线索，不复制整个历史的命令集合。
     const candidates = new Map<string, PendingCommandEntry>();
     for (const entry of this.entries.values()) {
+      // 父会话的行不证明副屏首输入，尤其编辑裁剪期间的失败/中断 header 不能冒充 child 回执。
       if (entry.sessionId === snapshot.sessionId && entry.replay.kind === "input" &&
+          entry.replay.type !== "createSelectionSideSession" && entry.replay.type !== "editUserQuery" &&
           resolvePendingCommandWorkspaceKey(entry) === workspaceKey) {
         candidates.set(entry.commandId, entry);
       }
@@ -524,36 +643,65 @@ export class PendingCommandRegistry {
     sessionId: string | null,
     query: QueryCommands,
     workspaceKey?: string,
-    scope?: { owner: object; signal: AbortSignal },
+    scope?: {
+      owner: object;
+      signal: AbortSignal;
+      sourceSessionId?: string;
+      draftCommandId?: string;
+      isCurrent?: () => boolean;
+    },
   ): Promise<void> {
-    if (!workspaceKey || scope?.signal.aborted) return Promise.resolve();
-    const inFlightKey = JSON.stringify([workspaceKey, sessionId]);
+    if (!workspaceKey || scope?.signal.aborted || scope?.isCurrent?.() === false) return Promise.resolve();
+    // 三参首发预查属于各自草稿，调用方没有共享订阅代。不能让后一个 pane 的查询
+    // 抢掉前一个 pane 的结算权；layer 在 RPC 返回时核对连接，原条目身份防重复结算。
+    if (!scope) return this.runReconcile(sessionId, query, workspaceKey, () => true);
+    // 首发与已订阅的查询可能同时命中 null 桶；命令号只隔离草稿，不代替来源 session。
+    const { draftCommandId } = scope;
+    const inFlightKey = JSON.stringify([workspaceKey, sessionId, scope.sourceSessionId ?? sessionId, draftCommandId]);
     const existing = this.reconcileInFlight.get(inFlightKey);
-    const owner = scope?.owner ?? query;
-    // 同 layer 的多个 pane 可共享查询。最后一个视图撤销时立即腾出槽位，
-    // 不等已断线的 RPC 回来；独立首发对账仍按原 query 入口隔离。
-    const observe = (observers: Set<AbortSignal>) => {
-      if (!scope) return;
-      const { signal } = scope;
-      observers.add(signal);
-      signal.addEventListener("abort", () => {
+    const owner = scope.owner;
+    // 只在原投影代内共享。持有发起者的 isCurrent 会使 A 卸载时连 B 的结果一起作废。
+    type Observers = Map<AbortSignal, { release: () => void; isCurrent?: () => boolean }>;
+    const observe = (observers: Observers) => {
+      const { signal, isCurrent } = scope;
+      if (observers.has(signal)) return;
+      const release = () => {
         observers.delete(signal);
         if (!observers.size && this.reconcileInFlight.get(inFlightKey)?.observers === observers) {
           this.reconcileInFlight.delete(inFlightKey);
         }
-      }, { once: true });
+      };
+      observers.set(signal, { release, isCurrent });
+      signal.addEventListener("abort", release, { once: true });
     };
     if (existing?.owner === owner) {
       observe(existing.observers);
       return existing.pending;
     }
-    const observers = new Set<AbortSignal>();
+    const observers: Observers = new Map();
     observe(observers);
-    const isCurrent = () => this.reconcileInFlight.get(inFlightKey)?.observers === observers;
+    const ownsFlight = () => this.reconcileInFlight.get(inFlightKey)?.observers === observers;
+    const isCurrent = () => {
+      if (!ownsFlight()) return false;
+      for (const observer of observers.values()) {
+        if (observer.isCurrent?.() !== false) return true;
+      }
+      return false;
+    };
+    const originalDraft = draftCommandId ? this.entries.get(keyOf(sessionId, draftCommandId)) : undefined;
     const pending = Promise.resolve()
-      .then(() => this.runReconcile(sessionId, query, workspaceKey, isCurrent))
+      .then(() => this.runReconcile(sessionId, query, workspaceKey, isCurrent, draftCommandId))
       .finally(() => {
-        if (isCurrent()) this.reconcileInFlight.delete(inFlightKey);
+        // 刷新后原命令仍未知才补通知；新转为未知由 applyResult 通知，换工作区或换条目不结算。
+        // 订阅时立即通知会让 pane 在查询发出前就卸载并 abort，这里不解锁草稿。
+        if (originalDraft?.recovery === "outcomeUnknown" && isCurrent() &&
+            this.entries.get(keyOf(sessionId, originalDraft.commandId)) === originalDraft &&
+            resolvePendingCommandWorkspaceKey(originalDraft) === workspaceKey && this.ownsPendingDraft(originalDraft)) {
+          this.notifyResolution(originalDraft.commandId, "outcomeUnknown");
+        }
+        for (const [signal, observer] of observers) signal.removeEventListener("abort", observer.release);
+        observers.clear();
+        if (ownsFlight()) this.reconcileInFlight.delete(inFlightKey);
       });
     this.reconcileInFlight.set(inFlightKey, { owner, observers, pending });
     return pending;
@@ -566,17 +714,12 @@ export class PendingCommandRegistry {
     const entry = this.entries.get(keyOf(key.sessionId, key.commandId));
     // UI 按钮不是权限边界。只允许尚未关闭、未过期的显式 discarded 输入消费一次；
     // 在途、已接纳待投影、旧 unknown、结果未知与敏感摘要均不产生新的 commandId。
-    if (
-      !entry ||
-      entry.recovery !== "discarded" ||
-      entry.recoveryDismissed ||
-      entry.expiresAt <= this.now() ||
-      entry.replay.kind !== "input"
-    ) return null;
+    if (!entry || !isReplayableDiscard(entry, this.now())) return null;
     const request: PendingCommandReplayRequest = {
       type: entry.replay.type,
       payload: clonePayload(entry.replay.payload),
-      sessionId: entry.sessionId,
+      // 旧 ACK 可能已将首发映射至真实会话；人工重发仍是新的全局创建命令。
+      sessionId: entry.replay.type === "createSession" ? null : entry.sessionId,
       ...(entry.replay.baseRevision !== undefined
         ? { baseRevision: entry.replay.baseRevision }
         : {}),
@@ -596,15 +739,17 @@ export class PendingCommandRegistry {
     query: QueryCommands,
     workspaceKey: string | undefined,
     isCurrent: () => boolean,
+    draftCommandId?: string,
   ): Promise<void> {
     // 已有会话和 null bucket 一样可能跨 Host 重名。旧 createSession 可由原 payload
     // 解析来源；其他缺少来源的历史线索只能等原 ACK 或过期，不能向所有 Agent 广播查询。
-    if (!workspaceKey) return;
+    if (!workspaceKey || !isCurrent()) return;
     const entries = this.list(sessionId).filter(
-      (entry) => resolvePendingCommandWorkspaceKey(entry) === workspaceKey,
+      (entry) => (draftCommandId === undefined || entry.commandId === draftCommandId) &&
+        resolvePendingCommandWorkspaceKey(entry) === workspaceKey,
     );
     for (let offset = 0; offset < entries.length; offset += 64) {
-      if (offset > 0 && !isCurrent()) return;
+      if (!isCurrent()) return;
       const batch = entries.slice(offset, offset + 64).filter(
         (entry) => this.entries.get(keyOf(entry.sessionId, entry.commandId)) === entry,
       );
@@ -617,16 +762,18 @@ export class PendingCommandRegistry {
         })),
       });
       if (!isCurrent()) return;
-      this.applyQueryItems(result, workspaceKey, requested);
+      this.applyQueryItems(result, workspaceKey, requested, isCurrent);
     }
   }
 
   private markRecovery(entry: PendingCommandEntry, recovery: PendingCommandRecoveryReason): void {
-    if (entry.recovery === recovery) return;
+    const discardedDelivery = recovery === "discarded" ? "startNow" : undefined;
+    if (entry.recovery === recovery && entry.discardedDelivery === discardedDelivery) return;
     this.entries.set(keyOf(entry.sessionId, entry.commandId), {
       ...entry,
       recovery,
-      recoveryDismissed: false,
+      discardedDelivery,
+      recoveryDismissed: entry.recovery === recovery && !!entry.recoveryDismissed,
     });
     this.commit();
   }
@@ -634,9 +781,9 @@ export class PendingCommandRegistry {
   private clearRecovery(entry: PendingCommandEntry): void {
     // 本地草稿交接即使失败，也不能让已经确认的命令继续出现在重发入口。
     // 更换对象使此前捕获的对账批次失效；无恢复标记时不必触发持久化和渲染。
-    const { recovery, recoveryDismissed, ...settled } = entry;
+    const { recovery, recoveryDismissed, discardedDelivery, ...settled } = entry;
     this.entries.set(keyOf(entry.sessionId, entry.commandId), settled);
-    if (recovery || recoveryDismissed) this.commit();
+    if (recovery || recoveryDismissed || discardedDelivery) this.commit();
   }
 
   private remapCreatedSession(entry: PendingCommandEntry, ack: CommandAck): PendingCommandEntry {
@@ -710,6 +857,7 @@ export class PendingCommandRegistry {
         written = false;
       }
     }
+    this.revision += 1;
     for (const listener of this.listeners) listener();
     return written;
   }
@@ -717,8 +865,8 @@ export class PendingCommandRegistry {
   private notifyResolution(commandId: string, resolution: PendingCommandResolution): void {
     const listeners = this.resolutionListeners.get(commandId);
     if (!listeners) return;
-    this.resolutionListeners.delete(commandId);
-    for (const listener of listeners) listener(resolution);
+    if (resolution !== "outcomeUnknown") this.resolutionListeners.delete(commandId);
+    for (const listener of [...listeners]) listener(resolution);
   }
 }
 

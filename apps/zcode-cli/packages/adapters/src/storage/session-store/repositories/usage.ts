@@ -13,7 +13,7 @@ import type {
   TurnUsageRecord,
 } from "@zcode/contracts";
 import { encodeJson } from "../json.js";
-import { assertSessionWritable } from "./sessions.js";
+import { assertSessionWritable, readInSnapshot } from "./sessions.js";
 
 // 用量事实永久保留；查询时间范围只负责筛选，写入时不能清理历史统计。
 export function recordModelUsage(db: DatabaseSync, input: ModelUsageRecord): void {
@@ -363,12 +363,21 @@ function toolUsageValues(input: ToolUsageRecord): SQLInputValue[] {
   ];
 }
 
-// 说明：按本地日归桶用固定偏移 tzOffsetMs，dayIndex = floor((started_at + off)/DAY)。
-// DST 跨日边界存在最多 1 小时误差，对用量统计可接受。
+// 准入与物理清理之间仍有用量行；聚合和任务增量基线都只能使用未命中墓碑的行。
+const VISIBLE_USAGE = "not exists(select 1 from session_purge p where p.session_id = u.session_id)";
+const APP_USAGE_FILTER = `u.started_at >= ? and u.started_at <= ? and ${VISIBLE_USAGE}`;
+
 export async function queryAppUsage(
   db: DatabaseSync,
   input: AppUsageQueryInput,
 ): Promise<AppUsageQueryResult> {
+  // 另一连接可能在各条统计 SQL 之间提交删除，所有总量与分组必须来自同一快照。
+  return readInSnapshot(db, () => readAppUsage(db, input));
+}
+
+// 说明：按本地日归桶用固定偏移 tzOffsetMs，dayIndex = floor((started_at + off)/DAY)。
+// DST 跨日边界存在最多 1 小时误差，对用量统计可接受。
+function readAppUsage(db: DatabaseSync, input: AppUsageQueryInput): AppUsageQueryResult {
   const { since, until, tzOffsetMs } = input;
   const DAY_MS = 86_400_000;
 
@@ -384,8 +393,8 @@ export async function queryAppUsage(
          count(*) as modelRequestCount,
          coalesce(sum(case when status = 'error' then 1 else 0 end), 0) as modelErrorCount,
          avg(time_to_first_token_ms) as avgTimeToFirstTokenMs
-       from model_usage
-       where started_at >= ? and started_at <= ?`,
+       from model_usage u
+       where ${APP_USAGE_FILTER}`,
     )
     .get(since, until) as Record<string, number | null>;
 
@@ -395,8 +404,8 @@ export async function queryAppUsage(
          count(distinct session_id) as totalSessions,
          count(*) as totalTurns,
          avg(case when status = 'completed' then duration_ms else null end) as avgTurnDurationMs
-       from turn_usage
-       where started_at >= ? and started_at <= ?`,
+       from turn_usage u
+       where ${APP_USAGE_FILTER}`,
     )
     .get(since, until) as Record<string, number | null>;
   const longestSession = db
@@ -405,8 +414,8 @@ export async function queryAppUsage(
        from (
          select coalesce(sum(case when status = 'completed' then duration_ms else 0 end), 0)
            as sessionDurationMs
-         from turn_usage
-         where started_at >= ? and started_at <= ?
+         from turn_usage u
+         where ${APP_USAGE_FILTER}
          group by session_id
        )`,
     )
@@ -417,8 +426,8 @@ export async function queryAppUsage(
       `select
          count(*) as toolCallCount,
          coalesce(sum(case when status = 'error' then 1 else 0 end), 0) as toolErrorCount
-       from tool_usage
-       where started_at >= ? and started_at <= ?`,
+       from tool_usage u
+       where ${APP_USAGE_FILTER}`,
     )
     .get(since, until) as Record<string, number>;
 
@@ -430,8 +439,8 @@ export async function queryAppUsage(
          coalesce(sum(input_tokens), 0) as inputTokens,
          coalesce(sum(output_tokens), 0) as outputTokens,
          count(*) as requestCount
-       from model_usage
-       where started_at >= ? and started_at <= ?
+       from model_usage u
+       where ${APP_USAGE_FILTER}
        group by model_id
        order by totalTokens desc`,
     )
@@ -444,8 +453,8 @@ export async function queryAppUsage(
          count(*) as callCount,
          coalesce(sum(case when status = 'error' then 1 else 0 end), 0) as errorCount,
          avg(duration_ms) as avgDurationMs
-       from tool_usage
-       where started_at >= ? and started_at <= ?
+       from tool_usage u
+       where ${APP_USAGE_FILTER}
        group by tool_name
        order by callCount desc`,
     )
@@ -456,8 +465,8 @@ export async function queryAppUsage(
       `select
          cast((started_at + ?) / ? as integer) as dayIndex,
          coalesce(sum(computed_total_tokens), 0) as totalTokens
-       from model_usage
-       where started_at >= ? and started_at <= ?
+       from model_usage u
+       where ${APP_USAGE_FILTER}
        group by dayIndex`,
     )
     .all(tzOffsetMs, DAY_MS, since, until) as Array<{ dayIndex: number; totalTokens: number }>;
@@ -465,8 +474,8 @@ export async function queryAppUsage(
   const turnDays = db
     .prepare(
       `select cast((started_at + ?) / ? as integer) as dayIndex, count(*) as turnCount
-       from turn_usage
-       where started_at >= ? and started_at <= ?
+       from turn_usage u
+       where ${APP_USAGE_FILTER}
        group by dayIndex`,
     )
     .all(tzOffsetMs, DAY_MS, since, until) as Array<{ dayIndex: number; turnCount: number }>;
@@ -474,8 +483,8 @@ export async function queryAppUsage(
   const toolDays = db
     .prepare(
       `select cast((started_at + ?) / ? as integer) as dayIndex, count(*) as toolCallCount
-       from tool_usage
-       where started_at >= ? and started_at <= ?
+       from tool_usage u
+       where ${APP_USAGE_FILTER}
        group by dayIndex`,
     )
     .all(tzOffsetMs, DAY_MS, since, until) as Array<{ dayIndex: number; toolCallCount: number }>;
@@ -517,8 +526,8 @@ export async function queryAppUsage(
          cast((started_at + ?) / ? as integer) as dayIndex,
          model_id as modelId,
          coalesce(sum(computed_total_tokens), 0) as totalTokens
-       from model_usage
-       where started_at >= ? and started_at <= ?
+       from model_usage u
+       where ${APP_USAGE_FILTER}
        group by dayIndex, model_id`,
     )
     .all(tzOffsetMs, DAY_MS, since, until) as unknown as AppUsageDayModelRow[];
@@ -586,8 +595,8 @@ export async function queryTaskUsage(
          cache_read_input_tokens as cacheReadTokens,
          computed_total_tokens as computedTotalTokens,
          provider_total_tokens as providerTotalTokens
-       from model_usage
-       where session_id = ?
+       from model_usage u
+       where u.session_id = ? and ${VISIBLE_USAGE}
        order by started_at asc, id asc`,
     )
     .all(input.sessionID) as Array<{

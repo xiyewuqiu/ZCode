@@ -1,10 +1,15 @@
 # Desktop Formal Manual E2E CI
 
+> ⛔ **GitLab 流水线仅作历史记录（2026-12-27 核实）**：当前仓库不含下述 `.gitlab/ci/` 模板
+> 或 `scripts/ci/` 中的汇总、上传和通知脚本，未找到可确认的移除提交。GitHub Actions
+> [Verify](../ci/verify-gate.md) 不运行桌面 E2E。独立运行入口为 `pnpm test:e2e`，
+> 产物说明见 [Desktop E2E Reporting](desktop-e2e-reporting.md)。
+
 ## 背景
 
 需要一个 CI 入口试跑已经完成 V4 formal admission 的桌面端 E2E，用于定位 MR/web pipeline 上的桌面端回归问题。该入口按 [业务场景目录](e2e-business-scenarios.md) 递归收集正式 case，并显式列入已人工验证的跨域正式 spec。共享候选排除规则保证任意深度的 `manual-review/pending` 不进入正式集合。
 
-当前状态：全量手动可选，增量随 MR 自动运行。所有入口都是 `allow_failure=true`，不阻塞 `build-app` / `build` 后续流程。job 名称保留历史 conversation-session 命名，但覆盖范围已经包含已准入的桌面正式子集。
+原 GitLab 流程中，全量手动可选，增量随 MR 触发。所有入口都是 `allow_failure=true`，不阻塞 `build-app` / `build` 后续流程。job 名称保留历史 conversation-session 命名，但覆盖范围已经包含已准入的桌面正式子集。
 
 ## 四类入口
 

@@ -5014,12 +5014,27 @@ describe("v4/command 收口", () => {
     const gateway = new ConversationV4Gateway({
       sessionExists: () => true, emitWireFrame: () => {}, captureExecutionTarget, executeCommand,
     });
-    const stop = commandParams({ type: "stop", payload: {} });
+    const stop = commandParams({ type: "stop", payload: { expectedForegroundExecutionId: run } });
     const pending = gateway.handleCommand(stop);
     run = "replacement";
     expect(captureExecutionTarget).toHaveBeenCalledWith("session-1");
     await expect(pending).resolves.toMatchObject({ status: "noop", reasonCode: "guard.stopTargetChanged" });
     await expect(gateway.handleCommand(stop)).resolves.toMatchObject({ status: "duplicate" });
+    expect(executeCommand).not.toHaveBeenCalled();
+    gateway.dispose();
+  });
+
+  it("stop 在 durable admission 等待期间失去原代，不调用宿主执行器也不重投", async () => {
+    let current = true;
+    const executeCommand = vi.fn(async () => undefined);
+    const admitCommandInput = vi.fn(async () => { current = false; return null; });
+    const gateway = new ConversationV4Gateway({
+      sessionExists: () => true, emitWireFrame: () => {}, executeCommand, admitCommandInput,
+      captureExecutionTarget: () => ({ foregroundExecutionId: "same-id", isCurrent: () => current }),
+    });
+    const stop = commandParams({ type: "stop", payload: { expectedForegroundExecutionId: "same-id" } });
+    await expect(gateway.handleCommand(stop)).resolves.toMatchObject({ status: "noop", reasonCode: "guard.stopTargetChanged" });
+    expect(admitCommandInput).toHaveBeenCalledOnce();
     expect(executeCommand).not.toHaveBeenCalled();
     gateway.dispose();
   });
@@ -5291,7 +5306,7 @@ describe("v4/command 收口", () => {
       await gateway.handleCommand(
         commandParams({
           commandId: `pre-promotion-churn-${index}`,
-          payload: {},
+          payload: { expectedForegroundExecutionId: "churn-run" },
           type: "stop",
         }),
       );
@@ -5313,7 +5328,7 @@ describe("v4/command 收口", () => {
       await gateway.handleCommand(
         commandParams({
           commandId: `post-promotion-churn-${index}`,
-          payload: {},
+          payload: { expectedForegroundExecutionId: "churn-run" },
           type: "stop",
         }),
       );

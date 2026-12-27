@@ -1,12 +1,12 @@
 import { SessionEventType, traceContextToLogContext } from "../deps.js";
 import type { ModelAnomalyGuardMarker, ModelToolCall, TraceContext } from "../deps.js";
+import { stableJson } from "../helpers/model-anomaly.js";
 import {
   createModelRepetitionLoopError,
   createRepetitionLoopDetector,
   isModelRepetitionLoopError,
-  stableJson,
   type RepetitionLoopDetection,
-} from "../helpers/index.js";
+} from "../helpers/repetition-loop.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import type { RegularTurnLoopState } from "./turn-loop-state.js";
 

@@ -22,6 +22,37 @@ interface StdioProcessLifecycleOptions {
   serviceDisposeTimeoutMs?: number;
 }
 
+async function runShutdownPhase(
+  log: StdioProcessLifecycleOptions["log"],
+  phase: StdioShutdownPhase,
+  operation: () => Promise<void>,
+  failureMessage: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const operationResult = operation().then(
+    () => ({ kind: "completed" as const }),
+    (error: unknown) => ({ kind: "failed" as const, error }),
+  );
+  const timedOut = new Promise<{ kind: "timed-out" }>((resolve) => {
+    // timer 不能 unref，否则外部 Promise 永久 pending 时它无法独立保证收口。
+    timeout = setTimeout(() => resolve({ kind: "timed-out" }), timeoutMs);
+  });
+  const result = await Promise.race([operationResult, timedOut]);
+  if (timeout) {
+    clearTimeout(timeout);
+  }
+  if (result.kind === "timed-out") {
+    log("stdio shutdown timed out", { phase, timeoutMs });
+    return false;
+  }
+  if (result.kind === "failed") {
+    log(failureMessage, result.error);
+    return false;
+  }
+  return true;
+}
+
 export function registerStdioProcessLifecycle(options: StdioProcessLifecycleOptions): void {
   const { stdin, signalSource, log, stopRpc, dispose, exit } = options;
   const rpcStopTimeoutMs = Math.max(
@@ -37,64 +68,36 @@ export function registerStdioProcessLifecycle(options: StdioProcessLifecycleOpti
   let shutdownStarted = false;
   let requestedExitCode = 0;
 
+  // RPC 超时也要给服务释放单独的机会；两个阶段不能共享一次超时竞速。
+  const shutdown = async (): Promise<void> => {
+    const rpcStopped = await runShutdownPhase(
+      log,
+      "rpc-stop",
+      stopRpc,
+      "stdio shutdown RPC stop failed",
+      rpcStopTimeoutMs,
+    );
+    if (!rpcStopped) requestedExitCode = 1;
+
+    const disposed = await runShutdownPhase(
+      log,
+      "service-dispose",
+      dispose,
+      "stdio shutdown cleanup failed",
+      serviceDisposeTimeoutMs,
+    );
+    if (!disposed) requestedExitCode = 1;
+    log("stdio shutdown completed", { exitCode: requestedExitCode });
+    exit(requestedExitCode);
+  };
+
   const requestShutdown = (exitCode: number): void => {
     requestedExitCode = Math.max(requestedExitCode, exitCode);
     if (shutdownStarted) {
       return;
     }
     shutdownStarted = true;
-
-    void (async () => {
-      const runPhase = async (
-        phase: StdioShutdownPhase,
-        operation: () => Promise<void>,
-        failureMessage: string,
-        timeoutMs: number,
-      ): Promise<boolean> => {
-        let timeout: ReturnType<typeof setTimeout> | undefined;
-        const operationResult = operation().then(
-          () => ({ kind: "completed" as const }),
-          (error: unknown) => ({ kind: "failed" as const, error }),
-        );
-        const timedOut = new Promise<{ kind: "timed-out" }>((resolve) => {
-          // timer 不能 unref，否则外部 Promise 永久 pending 时它无法独立保证收口。
-          timeout = setTimeout(() => resolve({ kind: "timed-out" }), timeoutMs);
-        });
-        const result = await Promise.race([operationResult, timedOut]);
-        if (timeout) {
-          clearTimeout(timeout);
-        }
-        if (result.kind === "timed-out") {
-          log("stdio shutdown timed out", { phase, timeoutMs });
-          return false;
-        }
-        if (result.kind === "failed") {
-          log(failureMessage, result.error);
-          return false;
-        }
-        return true;
-      };
-
-      // 整个 cleanup 不能只设一个 race；stopRpc 一旦超时就直接 exit，
-      // service dispose 永远没有机会关闭 Agent 子进程。两个外部异步边界必须各自有界并独立推进。
-      if (
-        !(await runPhase("rpc-stop", stopRpc, "stdio shutdown RPC stop failed", rpcStopTimeoutMs))
-      ) {
-        requestedExitCode = 1;
-      }
-      if (
-        !(await runPhase(
-          "service-dispose",
-          dispose,
-          "stdio shutdown cleanup failed",
-          serviceDisposeTimeoutMs,
-        ))
-      ) {
-        requestedExitCode = 1;
-      }
-      log("stdio shutdown completed", { exitCode: requestedExitCode });
-      exit(requestedExitCode);
-    })();
+    void shutdown();
   };
 
   // 远程项目静置时可能长时间没有 client->server RPC 输入，但窗口仍然打开。

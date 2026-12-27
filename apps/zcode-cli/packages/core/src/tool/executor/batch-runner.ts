@@ -1,20 +1,20 @@
 import {
   CoreErrorType,
-  DEFERRED_TOOL_CALL_NAME,
   createCoreError,
   createRootTraceContext,
   traceContextToLogContext,
 } from "@zcode/contracts";
-import { resolveDeferredToolCall } from "../deferred-call.js";
 import type { ToolSchedule } from "../scheduler.js";
-import type { ExecutableToolCall, ToolBatchEvent, ToolEntry, ToolExecutionResult } from "../types.js";
-import {
-  normalizeToolConcurrency,
-  resolveToolConcurrencyResource,
-  type ToolConcurrencyResource,
-} from "../concurrency-policy.js";
+import type { ExecutableToolCall, ToolBatchEvent, ToolExecutionResult } from "../types.js";
+import { normalizeToolConcurrency } from "../concurrency-policy.js";
 import { createErrorResult } from "./errors.js";
-import { createToolLeaseAcquirer, type AcquireToolLease, type ToolConcurrencyLease } from "./concurrency.js";
+import {
+  createToolLeaseAcquirer,
+  independentGroupKeys,
+  planWorkers,
+  ToolCallAdmission,
+  type BatchLane,
+} from "./concurrency.js";
 import { emitToolCallError } from "./events.js";
 import type { ToolBatchExecuteOptions, ToolExecuteOptions, ToolExecutorDeps } from "./types.js";
 
@@ -28,122 +28,6 @@ type ExecuteToolCall = (
   options: ToolExecuteOptions | undefined,
   admission: ToolCallAdmission,
 ) => Promise<ToolExecutionResult>;
-
-function resourceFor(
-  tool: ExecutableToolCall,
-  entry: ToolEntry | undefined,
-  ownerLimit: number,
-): ToolConcurrencyResource {
-  const metadata = entry?.metadata;
-  return resolveToolConcurrencyResource(
-    {
-      toolCallId: tool.id,
-      // 同一工具的别名不能分别开桶。未注册时保留原名，晚到 entry 在执行前重新核对。
-      toolName: metadata?.name ?? tool.name,
-      readOnly: metadata?.readOnly,
-      destructive: metadata?.destructive,
-      concurrentSafe: metadata?.concurrentSafe,
-      sideEffectScope: entry?.permission?.sideEffectScope ?? metadata?.sideEffectScope,
-    },
-    ownerLimit,
-  );
-}
-
-/** 每次调用只持有一张票；在飞数量、FIFO 和背压始终由同一个 coordinator 管理。 */
-export class ToolCallAdmission {
-  private handlerRunning = false;
-  private settled = false;
-
-  constructor(
-    private readonly ownerLimit: number,
-    private readonly acquire: AcquireToolLease,
-    private resource: ToolConcurrencyResource,
-    private lease: ToolConcurrencyLease,
-    private readonly admissionSignal?: AbortSignal,
-  ) {}
-
-  async useEntry(tool: ExecutableToolCall, entry: ToolEntry, signal?: AbortSignal): Promise<boolean> {
-    const actual = resourceFor(tool, entry, this.ownerLimit);
-    if (actual.key === this.resource.key && actual.capacity === this.resource.capacity &&
-      actual.isolation === this.resource.isolation) {
-      return !signal?.aborted;
-    }
-    // 同名工具也可能从本地控制槽切到共享预算。先退整票再排队，沿用本批工作区和实际模型。
-    this.lease.release();
-    const waiting = signal && this.admissionSignal && signal !== this.admissionSignal
-      ? AbortSignal.any([signal, this.admissionSignal])
-      : signal ?? this.admissionSignal;
-    try {
-      this.lease = await this.acquire(actual, waiting);
-      this.resource = actual;
-      return !waiting?.aborted;
-    } catch (error) {
-      if (waiting?.aborted) return false;
-      throw error;
-    }
-  }
-
-  guard(handler: ToolEntry["handler"]): ToolEntry["handler"] {
-    return async (input, context) => {
-      // executeWithTimeout 能先返回取消/超时结果，不能把它误当成底层 handler 已经退出。
-      this.handlerRunning = true;
-      try {
-        return await handler(input, context);
-      } finally {
-        this.handlerRunning = false;
-        if (this.settled) this.lease.release();
-      }
-    };
-  }
-
-  release(): void {
-    this.settled = true;
-    if (!this.handlerRunning) this.lease.release();
-  }
-}
-
-interface BatchLane {
-  jobs: { index: number; resource: ToolConcurrencyResource }[];
-  next: number;
-  workers: number;
-}
-
-function planWorkers(
-  deps: ToolExecutorDeps,
-  calls: ExecutableToolCall[],
-  options?: ToolBatchExecuteOptions,
-): BatchLane[] {
-  const ownerLimit = normalizeToolConcurrency(deps.maxConcurrency);
-  const width = normalizeToolConcurrency(options?.maxConcurrency, ownerLimit);
-  const lanes = new Map<string, BatchLane>();
-  const workers: BatchLane[] = [];
-  // 只为每个资源的可用宽度建执行链，不为整个批次预建等待 Promise。实际调用仍走
-  // call-runner 的原始校验，不能只从包装入参读取一个未经请求目录验证的目标名。
-  for (const [index, tool] of calls.entries()) {
-    const target = tool.name === DEFERRED_TOOL_CALL_NAME
-      ? resolveDeferredToolCall(tool, options?.toolSearch, deps.registry).call
-      : tool;
-    const resource = resourceFor(target, deps.registry?.get?.(target.name), ownerLimit);
-    // 显式收窄时叶子工具共用派发宽度，不能每个 key 再开一组 worker，也不能把批次
-    // 宽度当成共享模型的上限。父调用、等待和控制工具须独立派发，否则会挡住子任务。
-    const narrowed = width < ownerLimit && resource.isolation !== "executor";
-    const laneKey = narrowed ? "batch" : resource.key;
-    let lane = lanes.get(laneKey);
-    if (!lane) {
-      lane = { jobs: [], next: 0, workers: 0 };
-      lanes.set(laneKey, lane);
-    }
-    // 同一 key 下仍可混有独占和普通工具，不能将首项容量沿用给后续调用。
-    lane.jobs.push({ index, resource });
-    const mixed = narrowed && lane.jobs[0].resource.key !== resource.key;
-    const needed = Math.min(lane.jobs.length, width, mixed ? width : resource.capacity);
-    while (lane.workers < needed) {
-      workers.push(lane);
-      lane.workers++;
-    }
-  }
-  return workers;
-}
 
 // 流式单调用共享同一对信号，复用组合信号才能让两层队列合用一个取消监听。
 const turnSignals = new WeakMap<AbortSignal, WeakMap<AbortSignal, AbortSignal>>();
@@ -170,16 +54,18 @@ export async function executeToolBatch(
   options?: ToolBatchExecuteOptions,
 ): Promise<ToolExecutionResult[]> {
   const results = new Array<ToolExecutionResult>(toolCalls.length);
-  const failed = new AbortController();
   const signal = executionSignal(options?.signal, deps.runtimeShutdownSignal);
+  // shutdown 之后身份和注册表可能已经失效。未派发的组仍要补完整取消结果，不应再查工作区。
+  if (toolCalls.length === 0 || signal?.aborted) return settleCancelled();
+  const failed = new AbortController();
   const executionOptions = signal === options?.signal ? options : { ...options, signal };
   const admission = toolCalls.length <= 1 ? signal : signal
     ? AbortSignal.any([signal, failed.signal])
     : failed.signal;
-  const workers = admission?.aborted ? [] : planWorkers(deps, toolCalls, options);
+  const workers = planWorkers(deps, toolCalls, options);
   // runtime 在调用参数中传递本轮模型，不能只读构造时的 deps.model 或按 executor 分摊预算。
   const ownerLimit = normalizeToolConcurrency(deps.maxConcurrency);
-  const acquire = createToolLeaseAcquirer(deps, options?.model);
+  const acquire = createToolLeaseAcquirer(deps, options?.model, options?.maxConcurrency);
   let firstFailure: unknown;
 
   async function run(lane: BatchLane): Promise<void> {
@@ -211,13 +97,15 @@ export async function executeToolBatch(
   if (failed.signal.aborted) throw firstFailure;
   const rejected = settled.find((worker) => worker.status === "rejected");
   if (rejected?.status === "rejected") throw rejected.reason;
-  if (admission?.aborted) {
+  return admission?.aborted ? settleCancelled() : results;
+
+  async function settleCancelled(): Promise<ToolExecutionResult[]> {
     // 已发放、等待中和还没提交的调用只补未结算位置，保留真实返回及原输入顺序。
     for (const [index, tool] of toolCalls.entries()) {
       results[index] ??= await cancelAdmission(deps, tool, options);
     }
+    return results;
   }
-  return results;
 }
 
 async function cancelAdmission(
@@ -251,24 +139,47 @@ export async function* executeToolSchedule(
   const toolMap = new Map(toolCalls.map((tc) => [tc.id, tc]));
   const allResults: ToolExecutionResult[] = [];
   const maxConcurrency = options?.maxConcurrency ?? deps.maxConcurrency;
+  const groups = schedule.parallelGroups;
+  const items = groups.length > 1 ? new Map(schedule.items.map((item) => [item.toolCallId, item])) : undefined;
+  const cancelled = () => options?.signal?.aborted || deps.runtimeShutdownSignal?.aborted;
 
-  for (let groupIndex = 0; groupIndex < schedule.parallelGroups.length; groupIndex++) {
-    const group = schedule.parallelGroups[groupIndex];
-    const groupTools = group
-      .map((id) => toolMap.get(id))
-      .filter((tc): tc is ExecutableToolCall => tc !== undefined);
-
-    if (groupTools.length === 0) continue;
-
-    // runtime 会在 batch_start 处写入 running；已经取消的组只补结果，不投影为开始。
-    if (!options?.signal?.aborted && !deps.runtimeShutdownSignal?.aborted) {
-      yield { type: "batch_start", parallelGroupIndex: groupIndex, toolCallIds: group };
+  for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+    const firstIndex = groupIndex;
+    const batch: ExecutableToolCall[] = [];
+    const sizes: number[] = [];
+    const used = new Set<string>();
+    // 没拿票前先完成所有 batch_start 回调。消费方若写 running 失败，不能留下悬空的在飞批次。
+    for (let index = firstIndex; index < groups.length; index++) {
+      const group = groups[index];
+      const keys = !cancelled() && (index !== firstIndex || index + 1 < groups.length)
+        ? independentGroupKeys(group, items, toolMap, deps)
+        : undefined;
+      if (index !== firstIndex && (!keys || [...keys].some((key) => used.has(key)))) break;
+      groupIndex = index;
+      const offset = batch.length;
+      for (const id of group) {
+        const tool = toolMap.get(id);
+        if (tool) batch.push(tool);
+      }
+      sizes.push(batch.length - offset);
+      if (batch.length > offset && !cancelled()) {
+        yield { type: "batch_start", parallelGroupIndex: index, toolCallIds: group };
+      }
+      if (!keys || cancelled()) break;
+      for (const key of keys) used.add(key);
     }
+    if (batch.length === 0) continue;
 
-    const groupResults = await executeBatch(groupTools, { ...options, maxConcurrency });
-    allResults.push(...groupResults);
-
-    yield { type: "batch_complete", parallelGroupIndex: groupIndex, results: groupResults };
+    // 共享同一批次窄额度、撤队信号与在飞结算。按原计划切回各组，不能按完成顺序交付。
+    const groupResults = await executeBatch(batch, { ...options, maxConcurrency });
+    let offset = 0;
+    for (const [index, size] of sizes.entries()) {
+      if (size === 0) continue;
+      const results = sizes.length === 1 ? groupResults : groupResults.slice(offset, offset + size);
+      offset += size;
+      for (const result of results) allResults.push(result);
+      yield { type: "batch_complete", parallelGroupIndex: firstIndex + index, results };
+    }
 
     const shouldStopTurn = groupResults.some(
       (result) => result.turnControl?.stopTurnAfterResult === true,
@@ -308,9 +219,7 @@ export async function* executeToolSchedule(
       break;
     }
 
-    // 旧策略会在前序非 concurrentSafe 工具失败后，跳过所有后续调度组。
-    // 连续 subagent 场景里，TodoWrite 这类本地失败会误截断后续 Agent；现在改为继续按
-    // parallelGroups 顺序执行，后续工具由自己的权限、取消信号和 handler 决定结果。
+    // 业务失败不是终态指令；下个窗口仍由原计划、权限和取消信号决定是否执行。
   }
 
   return allResults;

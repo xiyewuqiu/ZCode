@@ -1,19 +1,20 @@
 import { ModelErrorCode, ModelProtocolError } from "@zcode/contracts";
-import {
-  type ModelSelection,
-  type ModelSelectionValidation,
-  type Provider,
-  type ProviderModel,
-  type ProviderRegistryView,
+import type {
+  ModelSelection,
+  Provider,
+  ProviderModel,
+  ProviderRegistryView,
 } from "@zcode/provider";
 import { isHighspeedProviderId, OFF_PEAK_PROVIDER_IDS, type ZCodeModelOption } from "@zcode/shared";
-import type { ProviderRegistryModelSource } from "./provider-registry-model-runtime.js";
+import type {
+  ProviderRegistryModelSource,
+  RegistrySelectionFailure,
+  ResolvedRegistrySelection,
+} from "./provider-registry/index.js";
 
-export interface ResolvedRegistrySelection {
-  readonly provider: Provider;
-  readonly model: ProviderModel;
-  readonly selection: ModelSelection;
-}
+export type { ResolvedRegistrySelection };
+
+type RegistrySelectionOptions = { allowMissingReasoning?: boolean };
 
 /** 档位属于选择而非身份。只比较 modelId 会让不同供应商的同名模型串用能力或档位。 */
 export function sameModelIdentity(a: ModelSelection, b: ModelSelection): boolean {
@@ -100,7 +101,7 @@ export function resolveRegistryOwnedSelection(
   registry: ProviderRegistryModelSource,
   requested: string,
   configuredDefault?: ModelSelection,
-  options?: { allowMissingReasoning?: boolean },
+  options?: RegistrySelectionOptions,
 ): ResolvedRegistrySelection | undefined {
   // 旧字符串只含身份，先对整张视图 normalize 会把已下架的型号抹成 undefined，
   // 绕过所属 Provider 的精确报错。与结构化切换共用当前索引即可。
@@ -130,7 +131,7 @@ export function parseProviderQualifiedModelSelection(
 export function resolveRegistryOwnedModelSelection(
   registry: ProviderRegistryModelSource,
   selection: ModelSelection,
-  options?: { allowMissingReasoning?: boolean },
+  options?: RegistrySelectionOptions,
 ): ResolvedRegistrySelection | undefined {
   // 结构化 setModel、main 和兼容字符串入口都可以绕过目录，不能仅靠列表隐藏。
   const provider = registry.getProvider(selection.providerId);
@@ -144,8 +145,6 @@ export function resolveRegistryOwnedModelSelection(
   }
   throw createRegistrySelectionProtocolError(result);
 }
-
-type RegistrySelectionFailure = Exclude<ModelSelectionValidation, { ok: true }>;
 
 /** 主会话、子代理、增强器和工作流在建模时重新校验同一份精确身份，不能信任旧候选快照。 */
 export function resolveRegistryExecutionSelection(
@@ -247,21 +246,29 @@ export function requireRegistryThoughtLevel(
   return requested;
 }
 
+// 协议容量是正整数。嵌入式目录或发现端点返回非法值时保持未知，不污染会话预算。
+export function modelTokenLimit(value: number | null | undefined): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 function toModelOption(provider: Provider, model: ProviderModel): ZCodeModelOption {
   const properties = model.config.properties;
   const optionSpecs = model.config.optionSpecs;
   const reasoning = optionSpecs.reasoningLevel;
   const providerLabel = provider.providerName?.trim();
+  const contextWindow = modelTokenLimit(properties.contextWindow);
+  const maxOutputTokens = modelTokenLimit(optionSpecs.maxOutputTokens.max);
+  const defaultLevel = reasoning.values.at(-1);
   return {
     ref: { providerId: provider.providerId, modelId: model.modelId },
     label: model.modelId,
     // 未命名时由读侧显示 providerId，不能把合成的名字当作真实名称交给工作流。
     ...(providerLabel ? { providerLabel } : {}),
-    contextWindow: properties.contextWindow,
-    maxOutputTokens: optionSpecs.maxOutputTokens.max,
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }),
     reasoning: {
       levels: reasoning.values.map((level) => ({ value: level, label: level })),
-      defaultLevel: reasoning.values.at(-1),
+      ...(defaultLevel === undefined ? {} : { defaultLevel }),
     },
     properties: {
       // 协议候选是独立快照，不能把 Registry 的格式对象交给各会话共享。

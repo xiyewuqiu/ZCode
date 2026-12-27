@@ -103,6 +103,10 @@ export function createRunServiceLifecycle(deps: RunServiceLifecycleDeps): RunSer
   };
 
   const rememberTerminal = (runId: string): void => {
+    // resume 复用 runId 而非注册表条目。旧代若还占着队首，淘汰时会按同一 id
+    // 删除刚完成的新代，连它仍在排空的合法回填也会丢失执行归属。
+    const previous = terminalOrder.indexOf(runId);
+    if (previous !== -1) terminalOrder.splice(previous, 1);
     terminalOrder.push(runId);
     while (terminalOrder.length > TERMINAL_REGISTRY_LIMIT) {
       const evicted = terminalOrder.shift();
@@ -148,9 +152,10 @@ export function createRunServiceLifecycle(deps: RunServiceLifecycleDeps): RunSer
       },
     );
     // service 文件头不变式 6：三条入口（submit / amend / resume）共用这一个登记点，且必须在 launch 的
-    // 同一同步片登记——晚一个微任务，一次常驻再平衡就能落在启动与登记之间。登记的是**结算后**
-    // 的 promise（`settlement` 永不 reject，簿记已做完），计数随它的 finally 释放。
-    // run terminal 与 actor drain 不同；独立保留未完成清理，不能随 terminal registry 淘汰。
+    // 同一同步片登记——晚一个微任务，一次常驻再平衡就能落在启动与登记之间。登记的是**结算后的释放工作**：
+    // `settlement` 永不 reject，簿记已做完；它只表示 run terminal，不表示 actor 资源已释放。真正的
+    // residency release 要等 actor quiescence drain 完成；drain 失败时保留未释放条目，由 close 清理阶段
+    // 再次尝试，不能把失败伪装成释放成功。
     const released = settlement.then(() => entry.quiescence?.drain());
     unreleased.add(entry);
     cleanup.add(released);

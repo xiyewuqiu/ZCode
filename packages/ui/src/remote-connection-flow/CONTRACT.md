@@ -33,6 +33,12 @@ Root 唯一连接 flow → 后台 visibility → 设置设备卡/未完成项（
 
 项目目录、已有项目、草稿新增设备和聊天均使用 Root 的连接入口。后台完成不调用导航或原 owner；显式继续一次消费当前 entryEpoch 的结果。设置仅展示同一操作，不存连接或日志副本。后台取消通知原 owner 解除挂起，但不激活原 tab。Host 连接事实、凭据、continuous/replayable 边界不变。
 
+## Session resident 边界
+
+`isRemoteSessionResidentTakeoverTarget` 是远端连接模块提供的纯边界判定：只要有 `remoteSessionId`、远端 target 或远端 workspace identity，就禁止本机 session resident takeover。它不读取、不缓存 session access，也不授予或撤销 lease；`session-resident` UI 只复用该判定来隐藏本机接管入口。
+
+连接向导的 `RemoteConnectionProgress` 仍只表示连接、安装、升级和目录选择的 flow。它不能被当成会话 `backgroundWorks`，也不能因为连接 flow 完成推断 Agent 后台工作结束。
+
 已有设备的 `connect-device` 返回意图保持原项目页签，连接成功后继续目录或已有项目选择。只有 `add-device` 返回意图进入设置；两者复用 Root 的同一 flow。显式后台继续期间的快照读取失败也必须校验 entryEpoch，取消或替换后的旧失败不得重开弹窗。
 
 Root 在已有流程占用入口时，只重新打开原流程，不接受第二个连接意图。受控 `open` 从关闭变为打开，也必须进入同一个后台恢复入口：在途请求解除后台标记，已完成请求一次消费完成动作；不能只改变弹窗可见性。恢复卡片、完成通知和普通设置入口复用同一结果与 entryEpoch，重复恢复不重复连接或导航。

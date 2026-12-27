@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { ContextEngineLogger } from "./contract.js";
 import { mapLimit, yieldToEventLoop } from "./async.js";
 import { createFileBatchWriter } from "./batchedWrites.js";
+import type { EdgePassChanges } from "./edgeGraph.js";
 import type { ExtractedReferenceDraft } from "./extract/index.js";
 import {
   processWorkspaceFile,
@@ -47,14 +48,7 @@ export interface FullIndexRunDeps {
   /** 扫描失败的内存投影；持久化由本执行体按本代 guard 负责。 */
   onScanError: (error: unknown) => void;
   /** 边重建：由引擎注入（子集重建 + 全量重建 + target_symbol 重绑）。 */
-  rebuildEdges: (input: {
-    updatedFiles: readonly string[];
-    removedFiles: readonly string[];
-    shouldRebuildAll: boolean;
-    /** 本轮全扫的覆盖事实；增量批次不能推断整仓是否截断。 */
-    fullScanTruncated?: boolean;
-    isInterrupted?: () => boolean;
-  }) => Promise<void>;
+  rebuildEdges: (input: EdgePassChanges) => Promise<void>;
 }
 
 export interface FullIndexRunResult {
@@ -130,6 +124,9 @@ export async function runFullIndexPass(deps: FullIndexRunDeps): Promise<FullInde
       return stopped;
     }
     if (isInterrupted()) return stopped;
+    // 修复原因（2026-12-27）：连续截断时预算或排序也会变；新纳入的旧行未必写过边。
+    // 先取上轮事实，不能把下方刚登记的本轮超额倒推成上轮截断。缺凭据也不跳过水合。
+    const restoreReferences = !reuseStoredEdges || store.getMeta("truncated") !== "0";
     if (scan.truncated) {
       // 文件解析可能被暂停或取消，等到批次收尾再登记会让已确认的超额从进度和重启快照中消失。
       store.runTransaction(() => store.setMeta("truncated", "1"), isCurrentBuild);
@@ -139,9 +136,6 @@ export async function runFullIndexPass(deps: FullIndexRunDeps): Promise<FullInde
     const recovery = readIndexRecoverySnapshot(store, deps.workspacePath);
     if (recovery.marker.generation !== generation || recovery.marker.complete || !isCurrentBuild()) return stopped;
     const { existingStats, failedPaths, legacyCount } = recovery;
-    // 中断后若先按较小预算重试，complete 只保证预算内的边已写入。首次恢复完整覆盖时
-    // 必须重新解析未变调用方；仅重绑已有边无法补回预算外从未写入的引用。
-    const restoreReferences = !reuseStoredEdges || (!scan.truncated && store.getMeta("truncated") === "1");
     const removedPaths = await findRemovedPaths(deps, scan, existingStats, failedPaths, isInterrupted);
     if (isInterrupted()) return stopped;
     const updatedFiles: string[] = [];
@@ -203,6 +197,21 @@ export async function runFullIndexPass(deps: FullIndexRunDeps): Promise<FullInde
     if (goModuleRead.kind === "unreadable") {
       deps.logger.warn("context-engine: cannot read go.mod; preserving previous module path", goModuleRead.error);
     }
+    // 从完整代刷新时可保留已定位失败文件的旧行和边。首建、缺旧行或仍有无法定位的
+    // 预算外故障时只持久化诊断，不按差集删除，也不补签完成代。
+    const unresolved = (scan.truncated && legacyCount > 0) ||
+      [...failedPaths].some((path) => !reuseStoredEdges || !existingStats.has(path));
+    const uniqueRemovedPaths = [...new Set(removedPaths)];
+    if (!unresolved && uniqueRemovedPaths.length) {
+      const committed = await commit({
+        ...writer,
+        touchedMtimes: [],
+        toDelete: uniqueRemovedPaths,
+        toUpsert: [],
+      });
+      if (!committed || isInterrupted()) return stopped;
+    }
+    // 修复原因（2026-12-27）：删除前统计会让已移除的降级文件把剩余正常文件误报为 partial。
     const degradedTotal = countDegradedFiles(store);
     // 预算截断时仍保留旧库中无法定位的故障计数，和路径同事务提交。
     const failedTotal = Math.max(failedPaths.size, scan.truncated ? legacyCount : 0);
@@ -217,10 +226,7 @@ export async function runFullIndexPass(deps: FullIndexRunDeps): Promise<FullInde
       store.setMeta("failed_file_count", String(failedTotal));
     }, isCurrentBuild);
 
-    // 从完整代刷新且失败路径都有旧行时，保留旧边并上报 partial；停在 building 会阻断随后
-    // 针对该文件的增量修复。首建缺基线、缺行或预算外故障无法定位时仍不能补签完成代。
-    const unresolved = [...failedPaths].some((path) => !reuseStoredEdges || !existingStats.has(path));
-    if (unresolved || (scan.truncated && legacyCount > 0)) {
+    if (unresolved) {
       const error = new Error(`context-engine: ${failedTotal} file(s) could not be indexed`);
       if (persistIndexFailure(store, deps.logger, generation, error, isCurrentBuild) && isCurrentBuild()) {
         deps.onScanError(error);
@@ -228,19 +234,8 @@ export async function runFullIndexPass(deps: FullIndexRunDeps): Promise<FullInde
       return stopped;
     }
 
-    const uniqueRemovedPaths = [...new Set(removedPaths)];
-    if (uniqueRemovedPaths.length) {
-      const committed = await commit({
-        ...writer,
-        touchedMtimes: [],
-        toDelete: uniqueRemovedPaths,
-        toUpsert: [],
-      });
-      if (!committed) return stopped;
-    }
-
     // 完整覆盖时每行都应已重解析，或在上面确认可保留旧行的失败集合中；预算外行不作此推断。
-    if (!scan.truncated && restoreReferences && refsByFile.size + failedPaths.size !== store.getStats().fileCount) {
+    if (!scan.truncated && restoreReferences && refsByFile.size + failedPaths.size !== store.getFileCount()) {
       throw new Error("context-engine: cannot restore all references from an incomplete index");
     }
     if (isInterrupted()) return stopped;

@@ -161,7 +161,7 @@ const HOST_ONLY_AGENT_METHODS = new Set([
   "supportsExtensionInputSource",
 ]);
 
-function attachmentEvent<T>(runRequest: RunAttachmentRequest, getEvent: () => Event<T>): Event<T> {
+function attachmentEvent<T>(runRequest: RunAttachmentRequest, getEvent: () => Event<T>, isCurrent: () => boolean): Event<T> {
   return (listener) => {
     let active = true;
     let unsubscribe: (() => void) | undefined;
@@ -184,7 +184,7 @@ function attachmentEvent<T>(runRequest: RunAttachmentRequest, getEvent: () => Ev
       try {
         const forward = AsyncLocalStorage.bind((value: T) => {
           // 共享 emitter 可能从另一端口触发，且 fire 已拷贝退订前的监听器列表。
-          if (active) listener(value);
+          if (active && isCurrent()) listener(value);
         });
         const subscription = getEvent()(forward);
         // 断连先封新请求再清理；退订沿用原身份，但不能再过一次新请求准入。
@@ -274,6 +274,7 @@ function createAttachmentRpcServer(
   server: IChannelServer,
   allowTakeover: boolean,
   runRequest: RunAttachmentRequest = (request) => request(),
+  isCurrent: () => boolean = () => true,
 ): IChannelServer {
   return {
     registerChannel(name, channel) {
@@ -312,7 +313,7 @@ function createAttachmentRpcServer(
           if (typeof event !== "string" || !/^on[A-Z]/.test(event)) {
             throw new Error("fault.connection.hostOnly");
           }
-          return attachmentEvent(runRequest, () => channel.listen<T>(ctx, event, arg));
+          return attachmentEvent(runRequest, () => channel.listen<T>(ctx, event, arg), isCurrent);
         },
       });
     },
@@ -322,6 +323,7 @@ function createAttachmentRpcServer(
 export function exposeWindowHostAttachmentServices(params: {
   server: IChannelServer;
   runRequest?: RunAttachmentRequest;
+  isCurrent?: () => boolean;
   services: ServiceCollection;
   clientMode: ZCodeAgentV4ClientMode;
   overrides?: ReadonlyMap<string, unknown>;
@@ -332,7 +334,7 @@ export function exposeWindowHostAttachmentServices(params: {
 }): void {
   const isLocalDesktop =
     params.clientMode === "desktop-continuous" && params.attachmentScope?.kind === "local";
-  const server = createAttachmentRpcServer(params.server, isLocalDesktop, params.runRequest);
+  const server = createAttachmentRpcServer(params.server, isLocalDesktop, params.runRequest, params.isCurrent);
   // overrides 只替换已有频道。补充缺失的窗口频道时不能把连接门面写回复用的服务集合。
   const controller = params.overrides?.get(IWindowControllerService.channelName);
   const sharedController = params.services.getOptional(IWindowControllerService);

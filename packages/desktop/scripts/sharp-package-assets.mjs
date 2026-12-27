@@ -1,10 +1,10 @@
 // Sharp native module staging for the shared node_repl runtime.
 //
 // Why this exists: the bundled node_repl server
-// (apps/zcode-cli/packages/browser-use-plugin/dist/mcp/server.js) externalizes `sharp` because it loads a native `.node`
+// (apps/zcode-cli/packages/node-repl-host/dist/mcp/server.js) externalizes `sharp` because it loads a native `.node`
 // binary that esbuild cannot inline. In dev the workspace's hoisted
 // `node_modules/sharp` resolves fine. In the installed ZCode.app the server
-// runs from `<Resources>/glm/packages/browser-use-plugin/dist/mcp/server.js` and
+// runs from `<Resources>/glm/packages/node-repl-host/dist/mcp/server.js` and
 // Node walks up looking for `node_modules/sharp`. Nothing in that walk reaches
 // the Electron app.asar tree, so without staging sharp into the glm/ tree the
 // server fails at top-level ESM resolution and product CUA never comes up.
@@ -27,6 +27,13 @@ import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
 
 const requireFromDesktop = createRequire(import.meta.url);
+
+// node-repl-host 外置了 sharp；Node 不会从兄弟插件加载其私有依赖。暂存和成包校验必须同表。
+export const SHARP_RUNTIME_ROOTS = Object.freeze([
+  "packages/node-repl-host",
+  "packages/browser-use-plugin",
+  "packages/zcode-cua-plugin",
+]);
 
 /**
  * Map a normalized target platform key (`darwin-arm64`, `linux-x64`, etc.) to

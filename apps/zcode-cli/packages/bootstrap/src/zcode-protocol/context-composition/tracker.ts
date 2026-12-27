@@ -1,9 +1,4 @@
-// context 组成修订号的唯一 owner。规格：apps/zcode-cli/docs/design/v2/model/context-composition.md §3.4。
-//
-// runtime 在变更点同步调用监听器；这里按会话合并：同一轮事件循环里的多次变更只让修订号加一、
-// 只发一条通知（queueMicrotask，不用定时器）。修订号在第一次变更时就加一，同一轮里到达的查询
-// 读到的已是新值，随后到达的通知不会再触发一次多余的拉取。
-// 修订号随 CLI 进程存活，runtime 重建（冷恢复）不重置；CLI 进程重启后从 0 重新开始。
+// 上下文组成的变更通知：apps/zcode-cli/docs/design/v2/model/context-composition.md §3.4。
 import {
   V4_NOTIFICATIONS,
   v4ConversationContextCompositionChangedSchema,
@@ -12,6 +7,7 @@ import {
 import type { AgentRuntime } from "@zcode/core";
 import type { ZCodeProtocolAgentServerContext } from "../server-types.js";
 
+/** 按协议 server 和会话维护修订号，重建会话记录不重置；新 server 从 0 开始。 */
 export class ContextCompositionRevisionTracker {
   private readonly revisions = new Map<string, number>();
   private readonly pending = new Set<string>();
@@ -23,6 +19,7 @@ export class ContextCompositionRevisionTracker {
     return this.revisions.get(sessionId) ?? 0;
   }
 
+  /** 首次变更同步递增；只合并本次通知微任务运行前的后续变更，不覆盖整个事件循环。 */
   markChanged(sessionId: string): void {
     if (this.pending.has(sessionId)) return;
     this.pending.add(sessionId);
@@ -55,7 +52,7 @@ export function subscribeSessionContextComposition(
   sessionId: string,
   runtime: Partial<Pick<AgentRuntime, "subscribeContextCompositionChanged">> | undefined,
 ): () => void {
-  // 测试桩的 runtime 可能没有这个方法（`as never`），缺席即不接线。
+  // 没有变更订阅能力的 runtime 不接线，仍返回可安全调用的清理函数。
   if (typeof runtime?.subscribeContextCompositionChanged !== "function") return () => {};
   const tracker = getContextCompositionTracker(context);
   return runtime.subscribeContextCompositionChanged(() => tracker.markChanged(sessionId));

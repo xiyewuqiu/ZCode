@@ -6,6 +6,7 @@ import {
   PlatformChannels,
   ServiceChannels,
   buildRemoteHostWorkspaceIdentity,
+  buildServerRemoteWorkspaceIdentity,
   parseRemoteWorkspaceIdentity,
   remoteHostIdFromWorkspaceIdentity,
 } from "@zcode/shared";
@@ -108,6 +109,17 @@ declare global {
   var __rpn22PortDelivery: { failed: boolean; restore(): void } | undefined;
   var __rpn23ReadyAck:
     | { held: Array<{ sessionId: string; attachmentId: string }>; release(): void }
+    | undefined;
+  var __rpn18Admission:
+    | {
+        requests: import("@zcode/shared").ProjectWorkspaceNavigationRequest[];
+        sessionIds: string[];
+        scopes: Array<{ sourceServerId?: string; generation: number; workspaceIdentity?: string }>;
+        bindFromLastRequest(id: string, path: string, identity: string): Promise<unknown>;
+        binds: number;
+        release(): void;
+        restore(): void;
+      }
     | undefined;
   var __rpn18ConnectProbe:
     | {
@@ -287,7 +299,7 @@ async function captureScopedPorts() {
       if (data.workspaceIdentity) ports.set(data.workspaceIdentity, event.ports[0]);
       if (data.sessionId) {
         portSessions.set(event.ports[0], data.sessionId);
-        if (!sessionOrder.includes(data.sessionId)) sessionOrder.push(data.sessionId);
+        sessionOrder.push(data.sessionId);
       }
     };
     window.__rpn18ScopedPorts = ports;
@@ -381,6 +393,68 @@ async function createRemoteHistoryTask(target: {
  * 不传参数放行全部且之后不再扣住。`duplicate` 用第一次请求的窗口上下文、新 requestId 重放一次
  * 真实 ConnectRemote，模拟另一个入口在首连期间并发连接（不计入 renderer 次数）。
  */
+/** 扣住首个真实 admission 回执而不是物理连接；第二个意图必须能独立提交。 */
+async function installAdmissionProbe(rejectFirst = false) {
+  await browser.electron.execute(
+    (electron, channel, bindChannel, reject) => {
+      globalThis.__rpn18Admission?.restore();
+      const handlers = (electron.ipcMain as unknown as { _invokeHandlers: Map<string, Handler> })
+        ._invokeHandlers;
+      const prepare = handlers.get(channel);
+      const bind = handlers.get(bindChannel);
+      if (!prepare || !bind) throw new Error("Missing desktop project navigation IPC");
+      let release!: () => void;
+      const barrier = new Promise<void>((resolve) => { release = resolve; });
+      let lastEvent: unknown;
+      const probe: NonNullable<typeof globalThis.__rpn18Admission> = {
+        requests: [],
+        sessionIds: [],
+        scopes: [],
+        bindFromLastRequest(remoteSessionId, workspacePath, workspaceIdentity) {
+          if (!lastEvent) throw new Error("No project navigation sender");
+          return bind(lastEvent, { remoteSessionId, workspacePath, workspaceIdentity });
+        },
+        binds: 0,
+        release,
+        restore() {
+          release();
+          handlers.set(channel, prepare);
+          handlers.set(bindChannel, bind);
+          delete globalThis.__rpn18Admission;
+        },
+      };
+      handlers.set(bindChannel, (...args) => {
+        probe.binds++;
+        return bind(...args);
+      });
+      handlers.set(channel, async (...args) => {
+        const input = args[1] as import("@zcode/shared").DesktopPrepareProjectWorkspaceIpcRequest;
+        const first = probe.requests.push(input.request) === 1;
+        if (first && reject) throw new Error("E2E_RPN18_ADMISSION_REJECTED");
+        const result = (await prepare(...args)) as import("@zcode/shared").HostPreparedProjectWorkspace;
+        if (!result.remote) throw new Error("Missing admitted remote session");
+        lastEvent = args[0];
+        const { sourceServerId, generation, workspaceIdentity } = result.remote;
+        probe.scopes.push({ sourceServerId, generation, workspaceIdentity });
+        probe.sessionIds.push(result.remote.remoteSessionId);
+        if (first) await barrier;
+        return result;
+      });
+      globalThis.__rpn18Admission = probe;
+    },
+    PlatformChannels.PrepareProjectWorkspace,
+    PlatformChannels.BindRemoteWorkspaceSessionContext,
+    rejectFirst,
+  );
+}
+
+const admissionProbe = () => browser.electron.execute(() => ({
+  requests: globalThis.__rpn18Admission?.requests ?? [],
+  sessionIds: globalThis.__rpn18Admission?.sessionIds ?? [],
+  scopes: globalThis.__rpn18Admission?.scopes ?? [],
+  binds: globalThis.__rpn18Admission?.binds,
+}));
+
 async function installConnectProbe(options: { hold: ConnectHoldMode }) {
   await browser.electron.execute(
     (electron, channel, mode) => {
@@ -760,6 +834,7 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
   });
 
   afterEach(async function () {
+    await browser.electron.execute(() => globalThis.__rpn18Admission?.restore());
     await releaseReconnectedEvents().catch(() => undefined);
     await restoreScopedPortDelivery().catch(() => undefined);
     await releaseReadyAck().catch(() => undefined);
@@ -806,36 +881,55 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
     await clearAppData();
   });
 
-  /** 第一次点击完成真实连接后扣住结果，再点第二个任务；断言只连接一次且最新点击接管。 */
-  async function clickTwiceDuringFirstConnect(first: typeof projectA, second: typeof projectA) {
-    await installConnectProbe({ hold: "all" });
-    const requestsBefore = await connectHostRequests();
-    await clickTestIdByDom(testId(TID_TASK_ITEM, first.taskId));
-    await browser.waitUntil(async () => (await connectProbe()).held === 1, {
+  async function holdFirstTask(project: typeof projectA) {
+    await installConnectProbe({ hold: "none" });
+    await installAdmissionProbe();
+    // 修复原因（2026-12-27）：只扣 IPC 回包无法证明 Main 已等到真实端口登记，先在 ACK 前验收。
+    await holdCandidateReadyAck("");
+    await clickTestIdByDom(testId(TID_TASK_ITEM, project.taskId));
+    await browser.waitUntil(async () => (await heldReadyAcks()).length > 0 ||
+      (await admissionProbe()).sessionIds.length > 0, {
       timeout: 120_000,
-      timeoutMsg: `${CASE_MARKER}: 第一次点击没有完成真实连接`,
+      timeoutMsg: `${CASE_MARKER}: 未投递项目首个 desktop attachment`,
     });
-    await clickTestIdByDom(testId(TID_TASK_ITEM, second.taskId));
-    await browser.waitUntil(async () => (await connectHostRequests()) >= requestsBefore + 2, {
-      timeout: 30_000,
-      timeoutMsg: `${CASE_MARKER}: 第二次点击没有走到连接阶段`,
+    expect((await admissionProbe()).sessionIds).toEqual([]);
+    const [ack] = await heldReadyAcks();
+    if (!ack?.attachmentId) throw new Error(`${CASE_MARKER}: 没有扣住真实 ready ACK`);
+    expect(await readSessionOrder()).toContain(ack.sessionId);
+    await releaseReadyAck();
+    await browser.waitUntil(async () => (await admissionProbe()).sessionIds.length === 1, {
+      timeout: 120_000,
+      timeoutMsg: `${CASE_MARKER}: 未收到首个真实 Host admission 回执`,
     });
-    // 负向观察窗口：旧实现会在 connectHost 返回后立即再发一次 ConnectRemote。
-    await browser.pause(2_000);
-    expect((await connectProbe()).calls).toBe(1);
+    expect((await admissionProbe()).sessionIds).toEqual([ack.sessionId]);
+    expect((await admissionProbe()).requests).toEqual([{
+      hostId: remoteHostIdFromWorkspaceIdentity(project.identity),
+      task: { taskId: project.taskId, workspaceKey: project.identity },
+    }]);
+  }
 
-    await browser.electron.execute(() => globalThis.__rpn18ConnectProbe?.release());
+  async function clickTwiceDuringFirstConnect(first: typeof projectA, second: typeof projectA) {
+    const requestsBefore = await connectHostRequests();
+    await holdFirstTask(first);
+    await clickTestIdByDom(testId(TID_TASK_ITEM, second.taskId));
     const opened = await waitForRemoteTab({
       caseMarker: CASE_MARKER,
       expectedIdentity: second.identity,
       expectedPath: second.path,
     });
-    expect(opened.remoteSessionId).toBeTruthy();
-    await waitForV4ConversationState(
-      (snapshot) => snapshot.taskId === second.taskId,
-      `${CASE_MARKER}: 最后点击的任务没有打开`,
-      60_000,
-    );
+    await waitForTaskOpenedWithoutError(second.taskId, "最后点击的任务没有打开");
+    const { requests, sessionIds, binds } = await admissionProbe();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toEqual({
+      hostId: remoteHostIdFromWorkspaceIdentity(second.identity),
+      task: { taskId: second.taskId, workspaceKey: second.identity },
+    });
+    expect(sessionIds[1]).toBe(opened.remoteSessionId);
+    if (first === second) expect(sessionIds[0]).toBe(sessionIds[1]);
+    expect((await readSessionOrder()).filter((id) => id === opened.remoteSessionId)).toHaveLength(1);
+    expect(binds).toBe(0);
+    expect(await connectHostRequests()).toBe(requestsBefore);
+    await browser.electron.execute(() => globalThis.__rpn18Admission?.release());
     return opened;
   }
 
@@ -849,7 +943,8 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
     expect((await readRemoteTabSnapshot(projectA.identity)).remoteSessionId).toBe(
       opened.remoteSessionId,
     );
-    expect((await connectProbe()).calls).toBe(1);
+    expect((await getV4ConversationState()).taskId).toBe(projectA.taskId);
+    expect((await connectProbe()).calls).toBe(0);
     await expectNoErrorToasts();
   });
 
@@ -862,10 +957,62 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
     expect((await readRemoteTabSnapshot(projectB.identity)).remoteSessionId).toBe(
       opened.remoteSessionId,
     );
-    // 被替代的 A 不能借共享连接绑定自己的目录。
-    expect((await readRemoteTabSnapshot(projectA.identity)).remoteSessionId).toBeNull();
-    expect((await connectProbe()).calls).toBe(1);
+    expect((await getV4ConversationState()).taskId).toBe(projectB.taskId);
+    expect((await readRemoteTabSnapshot(projectA.identity)).workspaceIdentity).toBeNull();
+    expect((await connectProbe()).calls).toBe(0);
     await expectNoErrorToasts();
+    // 旧回执不等同用户关闭；显式打开 A 后由下一用例照常关闭两项目。
+    await clickTestIdByDom(testId(TID_TASK_ITEM, projectA.taskId));
+    await waitForTaskOpenedWithoutError(projectA.taskId, "旧请求取消后再次打开 A 失败");
+  });
+
+  it("RPN-18c 任务回执晚于同项目新草稿：复用已挂接端口，不抢回任务焦点", async function () {
+    this.timeout(10 * 60_000);
+    await resetRemoteTabs([projectA.identity, projectB.identity]);
+    await holdFirstTask(projectA);
+    await startDraftFromProject(projectA.path, { workspaceIdentity: projectA.identity });
+    const { requests, sessionIds, binds } = await admissionProbe();
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.projectId).toBeTruthy();
+    expect(requests[1]?.hostId).toBe(remoteHostIdFromWorkspaceIdentity(projectA.identity));
+    expect(requests[1]?.task).toBeUndefined();
+    expect(sessionIds[1]).toBe(sessionIds[0]);
+    expect(binds).toBe(0);
+    await browser.electron.execute(() => globalThis.__rpn18Admission?.release());
+    await browser.pause(3_000);
+    expect((await getV4ConversationState()).taskId).toBeFalsy();
+    expect((await readRemoteTabSnapshot(projectA.identity)).remoteSessionId).toBe(sessionIds[0]);
+    expect((await connectProbe()).calls).toBe(0);
+    await expectNoErrorToasts();
+  });
+
+  it("RPN-18d Host 拒绝任务恢复时不绕行旧连接、不改当前选择", async function () {
+    this.timeout(10 * 60_000);
+    await resetRemoteTabs([projectA.identity, projectB.identity]);
+    await ensureProjectExpanded(projectA.path);
+    await clickTestIdByDom(testId(TID_TASK_ITEM, projectA.taskId));
+    await waitForTaskOpenedWithoutError(projectA.taskId, "无法建立当前选择");
+    await ensureProjectExpanded(projectB.path);
+    const requestsBefore = await connectHostRequests();
+    await installConnectProbe({ hold: "none" });
+    await installAdmissionProbe(true);
+    await clickTestIdByDom(testId(TID_TASK_ITEM, projectB.taskId));
+    await browser.waitUntil(
+      async () => (await getToastMessages()).some((text) => text.includes("E2E_RPN18_ADMISSION_REJECTED")),
+      { timeout: 30_000, timeoutMsg: `${CASE_MARKER}: 未报告 Host 拒绝` },
+    );
+    const probe = await admissionProbe();
+    expect(probe.requests).toHaveLength(1);
+    expect(probe.requests[0]?.task?.workspaceKey).toBe(projectB.identity);
+    expect(probe.binds).toBe(0);
+    expect((await connectProbe()).calls).toBe(0);
+    expect(await connectHostRequests()).toBe(requestsBefore);
+    expect((await getV4ConversationState()).taskId).toBe(projectA.taskId);
+    expect((await readRemoteTabSnapshot(projectB.identity)).workspaceIdentity).toBeNull();
+    await browser.waitUntil(
+      async () => !(await getToastMessages()).some((text) => text.includes("E2E_RPN18_ADMISSION_REJECTED")),
+      { timeout: 30_000, timeoutMsg: `${CASE_MARKER}: 拒绝提示没有收起` },
+    );
   });
 
   it("DRS-RR-11 首连 Provisioning 期间另一入口 join 同一 session：等待同一结果，不报尚无 attachment", async function () {
@@ -873,7 +1020,8 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
     await resetRemoteTabs([projectA.identity, projectB.identity]);
     await installConnectProbe({ hold: "none" });
     const fromLine = (await readMainLogLines()).length;
-    await clickTestIdByDom(testId(TID_TASK_ITEM, projectA.taskId));
+    // 任务恢复已不再调用 ConnectRemote；从仍使用该通道的项目文件入口触发真实 join。
+    expect(await clickProjectFilesButton(projectA.path)).toBe(true);
     // Host 已回报连接 = Main route 已建立，首次同步与首个 attachment 尚未完成。
     await waitForMainLog(
       fromLine,
@@ -892,6 +1040,8 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
       expectedPath: projectA.path,
     });
     expect(duplicate.sessionId).toBe(opened.remoteSessionId);
+    await ensureProjectExpanded(projectA.path);
+    await clickTestIdByDom(testId(TID_TASK_ITEM, projectA.taskId));
     await waitForV4ConversationState(
       (snapshot) => snapshot.taskId === projectA.taskId,
       `${CASE_MARKER}: 任务没有打开`,
@@ -1018,7 +1168,12 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
     this.timeout(10 * 60_000);
     const container = readRemoteDockerContainer(CASE_MARKER);
     await resetRemoteTabs([projectA.identity, projectB.identity]);
+    await installAdmissionProbe();
+    await browser.electron.execute(() => globalThis.__rpn18Admission?.release());
     await startDraftFromProject(projectB.path, { workspaceIdentity: projectB.identity });
+    const [original] = (await admissionProbe()).scopes;
+    if (!original?.sourceServerId) throw new Error(`${CASE_MARKER}: 首代没有 Source`);
+    expect(original.sourceServerId).toBe(parseRemoteWorkspaceIdentity(projectB.identity)?.sourceServerId);
     const before = await waitForRemoteTab({
       caseMarker: CASE_MARKER,
       expectedIdentity: projectB.identity,
@@ -1046,6 +1201,7 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
     );
 
     await clickTaskAndExpectWaiting(projectB);
+    expect((await admissionProbe()).requests).toHaveLength(1);
     await releaseReconnectedEvents();
     let recovered: string | null | undefined;
     await browser.waitUntil(
@@ -1056,6 +1212,26 @@ describe(`${CASE_MARKER}: 连接在途时并发打开同设备下的远程任务
       { timeout: 60_000, interval: 200, timeoutMsg: `${CASE_MARKER}: 项目 B 没有换代恢复` },
     );
     await waitForTaskOpenedWithoutError(projectB.taskId, "恢复完成后任务没有打开");
+    const admission = await admissionProbe();
+    expect(admission.sessionIds).toEqual([before.remoteSessionId, recovered]);
+    expect(admission.scopes[1]).toEqual({
+      sourceServerId: original.sourceServerId,
+      workspaceIdentity: projectB.identity,
+      generation: original.generation + 1,
+    });
+    const bind = (id: string, identity: string) => browser.electron.execute(
+      (_electron, sessionId, path, key) => globalThis.__rpn18Admission?.bindFromLastRequest(sessionId, path, key),
+      id, projectB.path, identity,
+    );
+    const foreign = buildServerRemoteWorkspaceIdentity({
+      serverId: `${original.sourceServerId}-other`, workspacePath: projectB.path,
+    });
+    expect(await bind(before.remoteSessionId!, projectB.identity)).toMatchObject({ success: false });
+    expect(await bind(recovered!, foreign)).toMatchObject({ success: false });
+    expect(await bind(recovered!, projectB.identity)).toMatchObject({
+      success: true, result: { remoteSessionId: recovered, sourceServerId: original.sourceServerId },
+    });
+    expect((await readSessionOrder()).filter((id) => id === recovered)).toHaveLength(1);
     await saveArtifact("rpn-20-task-opened.png");
     // 导航复用换代后的 session，没有发出 ConnectRemote。
     expect((await connectProbe()).calls).toBe(0);

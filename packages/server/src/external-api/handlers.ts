@@ -1,67 +1,33 @@
 import { randomBytes } from "node:crypto";
 import { resolve } from "node:path";
 import {
-  EXTERNAL_API_CAPABILITIES,
-  EXTERNAL_API_ERROR_CODES,
-  EXTERNAL_API_METHODS,
-  externalApiApprovalsRespondParamsSchema,
-  externalApiApprovalsRespondResultSchema,
-  externalApiEventsReadResultSchema,
-  externalApiEventsSubscribeResultSchema,
-  externalApiEventsUnsubscribeParamsSchema,
-  externalApiEventsUnsubscribeResultSchema,
-  externalApiInputSendParamsSchema,
-  externalApiInputSendResultSchema,
-  externalApiServerInfoParamsSchema,
-  externalApiServerInfoResultSchema,
-  externalApiSessionsCompactParamsSchema,
-  externalApiSessionsCompactResultSchema,
-  externalApiSessionsCreateParamsSchema,
-  externalApiSessionsCreateResultSchema,
-  externalApiSessionsListParamsSchema,
-  externalApiSessionsListResultSchema,
-  externalApiSessionsReadParamsSchema,
-  externalApiSessionsReadResultSchema,
-  externalApiSessionsStopParamsSchema,
-  externalApiSessionsStopResultSchema,
-  type ExternalApiApprovalsRespondParams,
-  type ExternalApiApprovalsRespondResult,
-  type ExternalApiEventsReadParams,
-  type ExternalApiEventsReadResult,
-  type ExternalApiEventsSubscribeResult,
-  type ExternalApiEventsUnsubscribeParams,
-  type ExternalApiEventsUnsubscribeResult,
-  type ExternalApiInputSendParams,
-  type ExternalApiInputSendResult,
-  type ExternalApiPendingApproval,
-  type ExternalApiServerInfoResult,
-  type ExternalApiSessionSummary,
-  type ExternalApiSessionsCompactParams,
-  type ExternalApiSessionsCompactResult,
-  type ExternalApiSessionsCreateParams,
-  type ExternalApiSessionsCreateResult,
-  type ExternalApiSessionsListParams,
-  type ExternalApiSessionsListResult,
-  type ExternalApiSessionsReadParams,
-  type ExternalApiSessionsReadResult,
-  type ExternalApiSessionsStopParams,
-  type ExternalApiSessionsStopResult,
-  type ExternalApiWorkspaceTarget,
-  type ZCodePendingPermission,
-  type ZCodeSessionInfo,
-  type ZCodeSessionStateSnapshot,
+  EXTERNAL_API_CAPABILITIES, EXTERNAL_API_ERROR_CODES, EXTERNAL_API_METHODS,
+  externalApiApprovalsRespondResultSchema, type ExternalApiApprovalsRespondParams, type ExternalApiApprovalsRespondResult,
+  externalApiEventsReadResultSchema, type ExternalApiEventsReadParams, type ExternalApiEventsReadResult,
+  externalApiEventsSubscribeResultSchema, type ExternalApiEventsSubscribeResult,
+  externalApiEventsUnsubscribeParamsSchema, type ExternalApiEventsUnsubscribeParams,
+  externalApiEventsUnsubscribeResultSchema, type ExternalApiEventsUnsubscribeResult,
+  externalApiInputSendParamsSchema, type ExternalApiInputSendParams,
+  externalApiInputSendResultSchema, type ExternalApiInputSendResult,
+  externalApiServerInfoParamsSchema, externalApiServerInfoResultSchema, type ExternalApiServerInfoResult,
+  externalApiSessionsCompactParamsSchema, type ExternalApiSessionsCompactParams,
+  externalApiSessionsCompactResultSchema, type ExternalApiSessionsCompactResult,
+  externalApiSessionsCreateParamsSchema, type ExternalApiSessionsCreateParams,
+  externalApiSessionsCreateResultSchema, type ExternalApiSessionsCreateResult,
+  externalApiSessionsListParamsSchema, type ExternalApiSessionsListParams,
+  externalApiSessionsListResultSchema, type ExternalApiSessionsListResult,
+  externalApiSessionsReadParamsSchema, type ExternalApiSessionsReadParams,
+  externalApiSessionsReadResultSchema, type ExternalApiSessionsReadResult,
+  externalApiSessionsStopParamsSchema, type ExternalApiSessionsStopParams,
+  externalApiSessionsStopResultSchema, type ExternalApiSessionsStopResult,
+  type ExternalApiPendingApproval, type ExternalApiSessionSummary, type ExternalApiWorkspaceTarget,
+  type ZCodePendingPermission, type ZCodeSessionInfo, type ZCodeSessionStateSnapshot,
 } from "@zcode/shared";
 import {
-  COMMAND_QUERY_UNAVAILABLE_REASON,
-  MAX_PERMISSION_FEEDBACK_CHARS,
-  commandAckSchema,
-  commandsQueryResultSchema,
-  parseCommandEnvelope,
-  permissionGrantMode,
-  type PendingInteraction,
-  type CommandAck,
-  type CommandEnvelope,
-  type CommandPayloadMap,
+  COMMAND_QUERY_UNAVAILABLE_REASON, MAX_PERMISSION_FEEDBACK_CHARS,
+  commandAckSchema, commandsQueryResultSchema, parseCommandEnvelope,
+  committedPermissionGrantMode, permissionGrantMode,
+  type PendingInteraction, type CommandAck, type CommandEnvelope, type CommandKey, type CommandPayloadMap,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { IZCodeAgentService } from "@zcode/services";
 import type { z } from "zod";
@@ -79,6 +45,8 @@ import {
 import {
   EXTERNAL_API_SERVER_CAPABILITIES as serverCaps,
   EXTERNAL_API_SERVER_METHODS as serverMethods,
+  externalApiIdSchema,
+  externalApiPermissionRespondParamsSchema,
   externalApiCommandReadParamsSchema,
   externalApiCommandReadResultSchema,
   externalApiEventPageParamsSchema,
@@ -197,9 +165,13 @@ function bindWorkspaces(
       const bound = remote.find((item) => item.workspacePath === workspacePath &&
         item.workspaceIdentity === workspaceIdentity && item.remoteSessionId === remoteSessionId);
       if (bound) return { ...bound };
-    } else if (workspaceIdentity === undefined || workspaceIdentity === workspacePath) {
+    } else {
       const bound = local.get(normalizeWorkspacePath(workspacePath));
-      if (bound) return { ...bound };
+      // 修复原因（2026-12-27）：宿主已解析 canonical identity 时，之前只接受缺省 identity 或等于路径，
+      // 导致合法本地请求被拒；反过来不能接受未绑定的显式 identity，避免请求方伪造项目身份。
+      if (bound && (workspaceIdentity === undefined || workspaceIdentity === bound.workspaceIdentity)) {
+        return { ...bound };
+      }
     }
     throw ExternalApiRequestError.workspaceForbidden(workspacePath);
   };
@@ -210,21 +182,47 @@ type OwnerObservation = Awaited<ReturnType<typeof openExternalApiObservation>>;
 type OwnerSnapshot = NonNullable<OwnerObservation["initial"]>;
 type Interaction = z.infer<typeof externalApiInteractionsResultSchema>["interactions"][number];
 
-function publicOptions<T extends { optionId: string }>(items: readonly T[]): T[] {
-  // 投影和校验共用同一白名单。重复 ID 无法证明实际选中了哪条，不能按第一个猜。
+// 修复原因（2026-12-27）：先按完整快照排除重号，再过滤隐藏项；不能把重号的敏感问题误当成可答审批。
+function unambiguous<T>(items: readonly T[], keyOf: (item: T) => string): T[] {
   const seen = new Set<string>();
   const ambiguous = new Set<string>();
-  for (const { optionId } of items) {
-    if (seen.has(optionId)) ambiguous.add(optionId);
-    seen.add(optionId);
+  for (const item of items) {
+    const key = keyOf(item);
+    if (seen.has(key)) ambiguous.add(key);
+    seen.add(key);
   }
-  return items.filter(({ optionId }) => optionId.length > 0 && optionId.length <= 256 &&
-    optionId === optionId.trim() && !ambiguous.has(optionId) && !permissionGrantMode(optionId));
+  return items.filter((item) => !ambiguous.has(keyOf(item)));
+}
+
+function permissionKey(id: string): string {
+  return id === "allow_once" ? "allowOnce" : id === "allow_project" ? "allowAlways" : id;
+}
+
+function publicOptions<T extends { optionId: string; kind?: string; response?: { decision: string } }>(items: readonly T[]): T[] {
+  // 修复原因（2026-12-27）：新旧 ID 同时出现时两个方向都不唯一。会话免确认不能当成项目授权。
+  return unambiguous(items, ({ optionId, kind }) => kind ? permissionKey(optionId) : optionId)
+    .filter(({ optionId, kind, response }) => {
+      if (!externalApiIdSchema.safeParse(optionId).success || permissionGrantMode(optionId)) return false;
+      if (!kind) return true;
+      const key = permissionKey(optionId);
+      const allows = !response || response.decision === "allow";
+      if (key === "allowOnce") return allows && (kind === "allowOnce" || kind === "allow_once");
+      if (key === "allowAlways") return allows && (kind === "allowAlways" || kind === "allow_always");
+      if (key === "allowSession") return allows && (kind === "allowAlways" || kind === "allow_session");
+      if (key === "deny") return kind === "deny" && (!response || response.decision === "deny");
+      return true;
+    });
+}
+
+function isUserInputTool(name: string): boolean {
+  return name === "AskUserQuestion" || name === "ExitPlanMode" || name === "McpElicitation";
 }
 
 function projectInteraction({ interactionId, payload }: PendingInteraction): Interaction | undefined {
+  if (!externalApiIdSchema.safeParse(interactionId).success) return undefined;
   // 只展示外部应答面能消费的字段，不透出凭据输入、原始工具参数或权限模式升级选项。
   if (payload.kind === "permission") {
+    if (isUserInputTool(payload.toolName)) return undefined;
     const options = publicOptions(payload.options);
     if (!options.length) return undefined;
     return {
@@ -249,25 +247,19 @@ function projectInteraction({ interactionId, payload }: PendingInteraction): Int
   };
 }
 
+function publicInteractions(snapshot: OwnerSnapshot): Interaction[] {
+  return unambiguous(snapshot.pendingInteractions, (item) => item.interactionId)
+    .map(projectInteraction).filter((item) => item !== undefined);
+}
+
 function validateAnswer(snapshot: OwnerSnapshot, kind: Interaction["kind"], params: ExternalApiApprovalsRespondParams) {
-  const matches = snapshot.pendingInteractions.filter((item) => item.interactionId === params.interactionId);
-  const current = matches.length === 1 ? matches[0] : undefined;
-  const interaction = current && projectInteraction(current);
+  const interaction = publicInteractions(snapshot).find((item) => item.interactionId === params.interactionId);
   const { freeText, action, content } = params.answer;
   let { optionId } = params.answer;
-  if (kind === "permission" && current?.payload.kind === "permission") {
-    // sessions/read 的旧 ID 与 V4 product-projection 的 ID 不同。只认 owner 实际给出的
-    // 精确二元组；allowSession 同属 allowAlways 种类，却不能冒充项目授权。
-    const canonical = optionId === "allow_once" ? "allowOnce" : optionId === "allow_project" ? "allowAlways" : undefined;
-    if (canonical) {
-      // 同时出现旧 ID 和新 ID 时不能擅自把用户选择指向另一个决定；同名异义也拒绝。
-      const matches = current.payload.options.filter((option) =>
-        option.optionId === canonical || option.optionId === optionId);
-      const [match] = matches;
-      if (matches.length !== 1 || !match || match.kind !== canonical) {
-        throw ExternalApiRequestError.invalidRequest("Ambiguous or unavailable permission option");
-      }
-      optionId = match.optionId;
+  if (kind === "permission") {
+    // 修复原因（2026-12-27）：只允许从旧读投影映射到已核对种类的唯一 owner 选项，不能反向猜测。
+    if (optionId && !interaction?.options.some((option) => option.optionId === optionId)) {
+      optionId = permissionKey(optionId);
     }
     if (freeText !== undefined && freeText.length > MAX_PERMISSION_FEEDBACK_CHARS) {
       throw ExternalApiRequestError.invalidRequest("Permission feedback exceeds the owner limit");
@@ -333,12 +325,55 @@ function mapSnapshotToReadResult(
       contextWindow: snapshot.projection.contextWindow,
       // 旧 pendingPermissions 也收录等待用户输入的事件。按 V4 product-projection 的
       // 分类排除这些工具，避免 read/resume 展示 approvals/respond 无法应答的选项。
-      pendingApprovals: snapshot.projection.pendingPermissions
-        .filter(({ toolName }) => toolName !== "AskUserQuestion" && toolName !== "ExitPlanMode" && toolName !== "McpElicitation")
+      pendingApprovals: unambiguous(snapshot.projection.pendingPermissions, (item) => item.requestId)
+        .filter(({ requestId, toolName }) => externalApiIdSchema.safeParse(requestId).success && !isUserInputTool(toolName))
         .map(mapPendingApproval)
         .filter((approval) => approval.options.length > 0),
     },
   };
+}
+
+// 修复原因（2026-12-27）：原键查询也会收到内部命令的 ACK。错桶、矛盾的成功结果或未决事实都不能变成确认。
+function confirmedReceipt(key: CommandKey | CommandEnvelope, ack: CommandAck): boolean {
+  const { commandId, sessionId } = key;
+  if (ack.commandId !== commandId || !Number.isSafeInteger(ack.revisionAtDecision) || ack.revisionAtDecision < 0 ||
+      ack.reasonCode === COMMAND_QUERY_UNAVAILABLE_REASON || ack.reasonCode === "fault.command.outcomeUnknown" ||
+      committedPermissionGrantMode(ack.reasonCode)) return false;
+
+  const direct = "type" in key ? key : undefined;
+  const success = ack.status === "accepted" || ack.status === "duplicate";
+  const { result } = ack;
+  if (!result) {
+    // 修复原因（2026-12-27）：CommandInbox 的普通控制命令允许 accepted/duplicate 不携带 result；
+    // 只有创建和输入需要结果证明，不能把无结果的控制 ACK 错判成丢失副作用。
+    return !success || (direct !== undefined && sessionId !== null && isOrdinaryExternalControl(direct.type));
+  }
+  switch (result.type) {
+    case "createSession": {
+      if (!success || sessionId !== null || !externalApiIdSchema.safeParse(result.sessionId).success ||
+          (result.input && result.input.inputId !== commandId)) return false;
+      if (!direct) return true; // 单键查询没有原始正文，不能凭空补出首输入或预分配 ID。
+      const create = direct.payload as CommandPayloadMap["createSession"];
+      return direct.type === "createSession" && (!create.sessionId || create.sessionId === result.sessionId) &&
+        Boolean(create.firstInput) === Boolean(result.input);
+    }
+    case "inputAccepted":
+      return success && sessionId !== null && (!direct || direct.type === "sendText") && result.inputId === commandId;
+    case "inputDisposition":
+      // 重启丢弃可以是普通输入、首输入或排队压缩的确定失败，不是新的一次准入。
+      return ack.status === "failed" && (!direct || direct.type === "sendText" || direct.type === "compact" ||
+        (direct.type === "createSession" && Boolean((direct.payload as CommandPayloadMap["createSession"]).firstInput)));
+    case "resolveInteraction": {
+      if (!success || sessionId === null || (direct && direct.type !== "resolveInteraction")) return false;
+      if (!direct) return true;
+      const payload = direct.payload as CommandPayloadMap["resolveInteraction"];
+      return result.resolvedBy.clientId === direct.clientId &&
+        result.resolvedBy.optionId === payload.answer.optionId;
+    }
+    default:
+      // 派生、模式切换等未开放结果不能作为外部命令成功证据。
+      return false;
+  }
 }
 
 function commandUnknown(envelope: CommandEnvelope): ExternalApiRequestError {
@@ -349,11 +384,24 @@ function commandUnknown(envelope: CommandEnvelope): ExternalApiRequestError {
   );
 }
 
-function mapAckExtra(ack: CommandAck): {
-  status: CommandAck["status"];
-  reasonCode?: string;
-  message?: string;
-} {
+function isOrdinaryExternalControl(type: CommandEnvelope["type"]): boolean {
+  switch (type) {
+    case "stop":
+    case "compact":
+    case "renameSession":
+    case "editQueueItem":
+    case "reorderQueueItem":
+    case "deleteQueueItem":
+    case "sendQueuedNow":
+    case "setAutoDrain":
+    case "resolveInteraction":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function mapAckExtra(ack: CommandAck): Pick<CommandAck, "status" | "reasonCode" | "message"> {
   return {
     status: ack.status,
     ...(ack.reasonCode !== undefined ? { reasonCode: ack.reasonCode } : {}),
@@ -387,16 +435,17 @@ export function createExternalApiServiceHandlers(
   const resolveTarget = bindWorkspaces(workspaces, options.localWorkspaceIdentities);
   // 空授权集没有可达的业务目标，不能只因端口存在就对外公布能力。
   const authorized = workspaces.some((entry) => typeof entry !== "string" || Boolean(entry.trim()));
-  const hasList = authorized && typeof service.listSessions === "function";
-  const scoped = typeof createScope === "function" && hasList;
-  const canWrite = scoped && typeof service.sendConversationCommandV4 === "function";
-  const canObserve = scoped && typeof service.subscribeConversationV4 === "function" &&
+  // 修复原因（2026-12-27）：端口被撤销后不能凭建表时缓存的布尔值继续授权，读写组也不能互相借能力。
+  const hasList = () => authorized && typeof service.listSessions === "function";
+  const scoped = () => typeof createScope === "function" && hasList();
+  const canWrite = () => scoped() && typeof service.sendConversationCommandV4 === "function";
+  const canObserve = () => scoped() && typeof service.subscribeConversationV4 === "function" &&
     typeof service.unsubscribeConversationV4 === "function" && typeof service.setConnectionFlowStateV4 === "function" &&
     typeof service.onDynamicConversationFrame === "function" && typeof service.onDynamicSessionLifecycle === "function" &&
     typeof service.onAgentRuntimeLifecycle === "function";
-  const canReadSession = hasList && typeof service.readSession === "function" && (!createScope || canObserve);
-  const canResume = canObserve && canReadSession && typeof service.getWorkspaceRuntimeIdentity === "function";
-  const canReadEvents = authorized && typeof service.readSessionEvents === "function" && (!createScope || canResume);
+  const canReadSession = () => hasList() && typeof service.readSession === "function" && (!createScope || canObserve());
+  const canResume = () => canObserve() && canReadSession() && typeof service.getWorkspaceRuntimeIdentity === "function";
+  const canReadEvents = () => authorized && typeof service.readSessionEvents === "function" && (!createScope || canResume());
 
   function requireScope() {
     if (!createScope) throw new ExternalApiRequestError(EXTERNAL_API_ERROR_CODES.capabilityUnavailable, "No terminal scope");
@@ -407,19 +456,14 @@ export function createExternalApiServiceHandlers(
   async function submit(
     context: ExternalApiHandlerContext,
     workspace: ExternalApiWorkspaceTarget,
-    envelope: CommandEnvelope,
+    command: Pick<CommandEnvelope, "commandId" | "sessionId" | "type" | "payload" | "baseRevision">,
     observer?: OwnerObservation,
   ): Promise<CommandAck> {
+    // 修复原因（2026-12-27）：所有写方法共用握手身份，调用者原键不改写；不能由各方法另行指定 clientId。
+    const envelope: CommandEnvelope = { ...command, clientId: externalClientId(context.connection), issuedAt: now() };
     const parsed = parseCommandEnvelope(envelope);
-    if (!parsed.ok || !envelope.commandId.trim() || envelope.clientId !== externalClientId(context.connection)) {
+    if (!parsed.ok || !externalApiIdSchema.safeParse(envelope.commandId).success) {
       throw ExternalApiRequestError.invalidRequest("Invalid external command");
-    }
-    const create = envelope.type === "createSession" ? parsed.envelope.payload as CommandPayloadMap["createSession"] : undefined;
-    // firstInput 与创建一起送达命令面，不能绕过服务端裁剪或连接未协商的 input.write。
-    if (create?.firstInput && !context.connection.enabledCapabilities.includes(serverCaps.inputWrite)) {
-      throw new ExternalApiRequestError(EXTERNAL_API_ERROR_CODES.capabilityUnavailable, "First input requires input.write", {
-        method: serverMethods.sessionsCreate, requiredCapability: serverCaps.inputWrite,
-      });
     }
     const target = envelope.sessionId === null ? undefined : {
       ...workspace, sessionId: envelope.sessionId,
@@ -435,7 +479,12 @@ export function createExternalApiServiceHandlers(
       context.signal?.throwIfAborted();
       let ack: CommandAck;
       try {
-        ack = commandAckSchema.parse(await port.sendConversationCommandV4({ ...workspace, envelope: parsed.envelope }));
+        // 修复原因（2026-12-27）：Host RPC 没有 signal 入参，连接关闭时必须只停止等待外部回执；底层命令继续由既有准入结算，不能取消或重投。
+        ack = commandAckSchema.parse(await waitForExternalResult(
+          port.sendConversationCommandV4({ ...workspace, envelope: parsed.envelope }), context.signal,
+        ));
+        // 修复原因（2026-12-27）：提交后若原交互所在的观察者已换代，迟到回执不能解答新一代交互。
+        observer?.assertCurrent();
       } catch (error) {
         // SourceSessionWrites 在调用底层 send 之前拒绝非 owner。只识别精确拒绝码，
         // 其他异常不能证明命令没到 CLI，尤其不能换 scope 重试或直调裸服务。
@@ -446,22 +495,7 @@ export function createExternalApiServiceHandlers(
         }
         throw commandUnknown(envelope);
       }
-      const result = ack.result;
-      const success = ack.status === "accepted" || ack.status === "duplicate";
-      // 首条输入、普通输入必须确认原键。模式切换才有 resolvedBy，外部应答不可能合法取得该结果。
-      if (ack.commandId !== envelope.commandId || !Number.isSafeInteger(ack.revisionAtDecision) ||
-          ack.revisionAtDecision < 0 || ack.reasonCode === COMMAND_QUERY_UNAVAILABLE_REASON ||
-          (create && success && result?.type !== "createSession") ||
-          (result?.type === "createSession" && (!create || !result.sessionId.trim() ||
-            (create.sessionId !== undefined && create.sessionId !== result.sessionId) ||
-            (success && Boolean(create.firstInput) !== Boolean(result.input)) ||
-            (result.input && result.input.inputId !== envelope.commandId))) ||
-          (envelope.type === "sendText" && success && result?.type !== "inputAccepted") ||
-          (result?.type === "inputAccepted" && (envelope.type !== "sendText" || result.inputId !== envelope.commandId)) ||
-          (result?.type === "inputDisposition" && envelope.type !== "sendText") ||
-          (result && result.type !== "inputAccepted" && result.type !== "inputDisposition" && result.type !== "createSession")) {
-        throw commandUnknown(envelope);
-      }
+      if (!confirmedReceipt(parsed.envelope, ack)) throw commandUnknown(envelope);
       return ack;
     } finally {
       await scope?.dispose().catch(() => process.emitWarning("External API command scope cleanup failed"));
@@ -476,10 +510,9 @@ export function createExternalApiServiceHandlers(
   ): Promise<T> {
     const workspace = resolveTarget(params.workspace);
     const target = { ...workspace, sessionId: params.sessionId };
-    const observer = await openExternalApiObservation(requireScope(), context.connection, target, context.signal, true, liveOnly);
+    const observer = await openExternalApiObservation(requireScope(), context.connection, target, context.signal, { liveOnly });
     try {
       observer.assertCurrent();
-      if (!observer.initial) throw new ExternalApiRequestError("invalid_response", "Missing owner snapshot");
       return await use(observer.initial, workspace, observer);
     } finally {
       await observer.dispose().catch(() => process.emitWarning("External API owner scope cleanup failed"));
@@ -490,7 +523,7 @@ export function createExternalApiServiceHandlers(
     paramsSchema: z.ZodType): ExternalApiHandler {
     return {
       // CAS 来自调用者，命令本身不挂接观察者，也不应隐式要求读取权限。
-      available: canWrite,
+      get available() { return canWrite(); },
       requiredCapability: serverCaps.queueWrite,
       paramsSchema, resultSchema: externalApiSessionsCompactResultSchema,
       async handle(raw, context) {
@@ -499,7 +532,7 @@ export function createExternalApiServiceHandlers(
           commandId: string; baseRevision?: number;
         };
         const ack = await submit(context, resolveTarget(workspace), {
-          type, commandId, sessionId, clientId: externalClientId(context.connection), issuedAt: now(), payload,
+          type, commandId, sessionId, payload,
           ...(baseRevision !== undefined ? { baseRevision } : {}),
         });
         return { sessionId, ...mapAckExtra(ack) };
@@ -510,9 +543,9 @@ export function createExternalApiServiceHandlers(
   function respond(kind: Interaction["kind"]): ExternalApiHandler {
     const approval = kind === "permission";
     return {
-      available: canWrite && canReadSession && canObserve,
+      get available() { return canWrite() && canReadSession(); },
       requiredCapability: approval ? serverCaps.approvalsRespond : serverCaps.interactionsRespond,
-      paramsSchema: approval ? externalApiApprovalsRespondParamsSchema : externalApiInteractionRespondParamsSchema,
+      paramsSchema: approval ? externalApiPermissionRespondParamsSchema : externalApiInteractionRespondParamsSchema,
       resultSchema: externalApiApprovalsRespondResultSchema,
       async handle(raw, context): Promise<ExternalApiApprovalsRespondResult> {
         const params = raw as ExternalApiApprovalsRespondParams;
@@ -520,8 +553,7 @@ export function createExternalApiServiceHandlers(
         return withOwnerSnapshot(params, context, async (snapshot, workspace, observer) => {
           const answer = validateAnswer(snapshot, kind, params);
           const ack = await submit(context, workspace, {
-            commandId: params.commandId ?? createCommandId(), clientId: externalClientId(context.connection),
-            sessionId, type: "resolveInteraction", payload: { interactionId, answer }, issuedAt: now(),
+            commandId: params.commandId ?? createCommandId(), sessionId, type: "resolveInteraction", payload: { interactionId, answer },
           }, observer);
           return { sessionId, interactionId, ...mapAckExtra(ack) };
         }, true);
@@ -534,20 +566,15 @@ export function createExternalApiServiceHandlers(
     params: ExternalApiEventsReadParams & { eventEpoch?: string },
   ) {
     const target = { ...resolveTarget(params.workspace), sessionId: params.sessionId };
-    if (params.eventEpoch !== undefined && (!createScope || !context.connection.enabledCapabilities.includes(serverCaps.sessionsResume))) {
-      throw new ExternalApiRequestError(EXTERNAL_API_ERROR_CODES.capabilityUnavailable, "Event epoch requires sessions.resume", {
-        requiredCapability: serverCaps.sessionsResume,
-      });
-    }
     const observer = createScope
-      ? await openExternalApiObservation(createScope, context.connection, target, context.signal)
+      ? await openExternalApiObservation(createScope, context.connection, target, context.signal, { afterSeq: params.afterSeq })
       : undefined;
     try {
       const boundary = observer ? (await readExternalApiWatermark(observer, target, params)).boundary : undefined;
       return {
         observer,
         readEvents: (request: Pick<ExternalApiEventsReadParams, "afterSeq" | "limit">) =>
-          readExternalApiEventPage(observer?.service ?? service, target, request, boundary),
+          readExternalApiEventPage(observer?.service ?? service, target, request, boundary, context.signal),
       };
     } catch (error) {
       await observer?.dispose();
@@ -559,41 +586,49 @@ export function createExternalApiServiceHandlers(
     [EXTERNAL_API_METHODS.serverInfo]: {
       paramsSchema: externalApiServerInfoParamsSchema,
       resultSchema: externalApiServerInfoResultSchema,
-      handle(_params, context) {
-        const result: ExternalApiServerInfoResult = {
-          serverVersion: context.connection.serverVersion,
-          protocolVersion: context.connection.protocolVersion,
-          connectionId: context.connection.connectionId,
-          capabilities: [...context.connection.capabilities],
-          enabledCapabilities: [...context.connection.enabledCapabilities],
+      handle(_params, { connection }): ExternalApiServerInfoResult {
+        return {
+          serverVersion: connection.serverVersion,
+          protocolVersion: connection.protocolVersion,
+          connectionId: connection.connectionId,
+          capabilities: [...connection.capabilities],
+          enabledCapabilities: [...connection.enabledCapabilities],
         };
-        return result;
       },
     },
 
     [EXTERNAL_API_METHODS.sessionsList]: {
-      available: canReadSession,
+      get available() { return canReadSession(); },
       requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsRead,
       paramsSchema: externalApiSessionsListParamsSchema,
       resultSchema: externalApiSessionsListResultSchema,
-      async handle(rawParams): Promise<ExternalApiSessionsListResult> {
+      async handle(rawParams, context): Promise<ExternalApiSessionsListResult> {
         const params = rawParams as ExternalApiSessionsListParams;
         const workspace = resolveTarget(params.workspace);
         if (params.sessionIds?.length === 0) return { sessions: [] };
-        const sessions = await service.listSessions({
+        const requested = params.sessionIds && new Set(params.sessionIds);
+        const sessions = await waitForExternalResult(service.listSessions({
           ...workspace,
+          runtimePolicy: "existing-only",
           ...(params.limit !== undefined ? { limit: params.limit } : {}),
           ...(params.sessionIds !== undefined ? { sessionIds: params.sessionIds } : {}),
-        });
+        }), context.signal);
+        // 修复原因（2026-12-27）：仅核对项目键无法发现串入同项目其他会话的回包，也不能按出现顺序消解重号。
+        const seen = new Set<string>();
         return { sessions: sessions.map((session) => {
           assertSessionTarget(workspace, session);
+          // 修复原因（2026-12-27）：历史 ID 的原串由列表结果 schema 校验，不能套用筛选请求的长度上限。
+          if ((requested && !requested.has(session.sessionId)) || seen.has(session.sessionId)) {
+            throw new ExternalApiRequestError(EXTERNAL_API_ERROR_CODES.invalidResponse, "Unexpected session in list");
+          }
+          seen.add(session.sessionId);
           return mapSessionSummary(session);
         }) };
       },
     },
 
     [EXTERNAL_API_METHODS.sessionsRead]: {
-      available: canReadSession,
+      get available() { return canReadSession(); },
       requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsRead,
       paramsSchema: externalApiSessionsReadParamsSchema,
       resultSchema: externalApiSessionsReadResultSchema,
@@ -606,7 +641,8 @@ export function createExternalApiServiceHandlers(
           const request = (observer?.service ?? service).readSession({
             ...target, messageLimit: params.messageLimit ?? 1, runtimePolicy: "existing-only",
           });
-          const snapshot = observer ? await observer.wait(request) : await request;
+          const snapshot = observer ? await observer.wait(request) : await waitForExternalResult(request, context.signal);
+          await observer?.verifyRuntime();
           observer?.assertCurrent();
           return mapSnapshotToReadResult(snapshot, workspace, params.sessionId);
         } finally {
@@ -617,7 +653,7 @@ export function createExternalApiServiceHandlers(
 
     [serverMethods.sessionsResume]: {
       requiredCapability: serverCaps.sessionsResume,
-      available: canResume,
+      get available() { return canResume(); },
       paramsSchema: externalApiSessionsReadParamsSchema,
       resultSchema: externalApiResumeResultSchema,
       async handle(raw, context) {
@@ -642,26 +678,21 @@ export function createExternalApiServiceHandlers(
 
     [serverMethods.sessionsRename]: {
       requiredCapability: serverCaps.sessionsRename,
-      available: canWrite,
+      get available() { return canWrite(); },
       paramsSchema: externalApiRenameParamsSchema,
       resultSchema: externalApiSessionsCompactResultSchema,
       async handle(raw, context) {
-        const params = raw as ExternalApiRenameParams;
-        const ack = await submit(context, resolveTarget(params.workspace), {
-          commandId: params.commandId,
-          clientId: externalClientId(context.connection),
-          sessionId: params.sessionId,
-          type: "renameSession",
-          payload: { title: params.title },
-          issuedAt: now(),
+        const { workspace, commandId, sessionId, title } = raw as ExternalApiRenameParams;
+        const ack = await submit(context, resolveTarget(workspace), {
+          commandId, sessionId, type: "renameSession", payload: { title },
         });
-        return { sessionId: params.sessionId, ...mapAckExtra(ack) };
+        return { sessionId, ...mapAckExtra(ack) };
       },
     },
 
     [serverMethods.commandsRead]: {
       requiredCapability: serverCaps.commandsRead,
-      available: scoped && typeof service.queryConversationCommandsV4 === "function",
+      get available() { return scoped() && typeof service.queryConversationCommandsV4 === "function"; },
       paramsSchema: externalApiCommandReadParamsSchema,
       resultSchema: externalApiCommandReadResultSchema,
       async handle(raw, context) {
@@ -670,19 +701,13 @@ export function createExternalApiServiceHandlers(
         const scope = await openExternalApiScope(requireScope(), context.connection, context.signal,
           sessionId === null ? undefined : { ...target, sessionId });
         try {
+          const key = { sessionId, commandId };
           const response = commandsQueryResultSchema.safeParse(await waitForExternalResult(
-            scope.service.queryConversationCommandsV4({ ...target, commands: [{ sessionId, commandId }] }), context.signal,
+            scope.service.queryConversationCommandsV4({ ...target, commands: [key] }), context.signal,
           ));
           const item = response.success && response.data.results.length === 1 ? response.data.results[0] : undefined;
-          if (item?.key.sessionId !== sessionId || item.key.commandId !== commandId ||
-              item.result === "unknown" || item.result.commandId !== commandId ||
-              item.result.reasonCode === COMMAND_QUERY_UNAVAILABLE_REASON ||
-              !Number.isSafeInteger(item.result.revisionAtDecision) || item.result.revisionAtDecision < 0 ||
-              (sessionId === null && (item.result.status === "accepted" || item.result.status === "duplicate") &&
-                item.result.result?.type !== "createSession") ||
-              (item.result.result?.type === "createSession" && (sessionId !== null || !item.result.result.sessionId.trim() ||
-                (item.result.result.input && item.result.result.input.inputId !== commandId))) ||
-              (item.result.result?.type === "inputAccepted" && item.result.result.inputId !== commandId)) {
+          if (!item || item.key.sessionId !== sessionId || item.key.commandId !== commandId ||
+              item.result === "unknown" || !confirmedReceipt(key, item.result)) {
             return { commandId, status: "unknown" };
           }
           const { result, status, reasonCode } = item.result;
@@ -691,38 +716,33 @@ export function createExternalApiServiceHandlers(
             ...(result?.type === "createSession" ? { sessionId: result.sessionId, inputId: result.input?.inputId } : {}),
             ...(result?.type === "inputAccepted" ? { inputId: result.inputId } : {}),
           };
+        } catch {
+          // 修复原因（2026-12-27）：查账 RPC 中断只说明没有可用凭据，不代表原命令失败或可以重发。
+          context.signal?.throwIfAborted();
+          return { commandId, status: "unknown" };
         } finally {
-          await scope.dispose();
+          await scope.dispose().catch(() => process.emitWarning("External API query scope cleanup failed"));
         }
       },
     },
 
     [EXTERNAL_API_METHODS.sessionsCreate]: {
-      available: canWrite,
+      get available() { return canWrite(); },
       requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsWrite,
       paramsSchema: externalApiSessionsCreateParamsSchema,
       resultSchema: externalApiSessionsCreateResultSchema,
       async handle(rawParams, context): Promise<ExternalApiSessionsCreateResult> {
         const params = rawParams as ExternalApiSessionsCreateParams;
         const workspace = resolveTarget(params.workspace);
-        const commandId = params.commandId ?? createCommandId();
-        const envelope: CommandEnvelope = {
-          commandId,
-          clientId: externalClientId(context.connection),
-          // createSession 信封固定 sessionId=null；目标会话 id 在 payload 内由 CLI/Host 分配或校验。
-          sessionId: null,
-          type: "createSession",
+        // 创建固定走全局桶；预分配 ID 只进 payload，不能当成已经存在的目标会话。
+        const ack = await submit(context, workspace, {
+          commandId: params.commandId ?? createCommandId(), sessionId: null, type: "createSession",
           payload: {
-            // v4 createSession 的 workspaceId 复用 Workspace Identity 规则：identity 优先，本地路径 fallback。
             workspaceId: workspace.workspaceIdentity?.trim() || workspace.workspacePath,
             ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
-            ...(params.firstInput !== undefined
-              ? { firstInput: { text: params.firstInput.text } }
-              : {}),
+            ...(params.firstInput ? { firstInput: { text: params.firstInput.text } } : {}),
           },
-          issuedAt: now(),
-        };
-        const ack = await submit(context, workspace, envelope);
+        });
         const created = ack.result?.type === "createSession" ? ack.result : undefined;
         return {
           ...(created?.sessionId !== undefined ? { sessionId: created.sessionId } : {}),
@@ -733,62 +753,37 @@ export function createExternalApiServiceHandlers(
     },
 
     [EXTERNAL_API_METHODS.sessionsStop]: {
-      available: canWrite,
+      get available() { return canWrite(); },
       requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsWrite,
       paramsSchema: externalApiSessionsStopParamsSchema,
       resultSchema: externalApiSessionsStopResultSchema,
       async handle(rawParams, context): Promise<ExternalApiSessionsStopResult> {
-        const params = rawParams as ExternalApiSessionsStopParams;
-        const workspace = resolveTarget(params.workspace);
-        const commandId = params.commandId ?? createCommandId();
-        const envelope: CommandEnvelope = {
-          commandId,
-          clientId: externalClientId(context.connection),
-          sessionId: params.sessionId,
-          type: "stop",
-          payload: {
-            ...(params.expectedForegroundExecutionId !== undefined
-              ? { expectedForegroundExecutionId: params.expectedForegroundExecutionId }
-              : {}),
-          },
-          issuedAt: now(),
-        };
-        const ack = await submit(context, workspace, envelope);
-        return {
-          sessionId: params.sessionId,
-          ...mapAckExtra(ack),
-        };
+        const { workspace, commandId, sessionId, expectedForegroundExecutionId } = rawParams as ExternalApiSessionsStopParams;
+        // 只传调用方看到的那次执行，换轮由 runtime 判 noop；不能重读当前轮补目标。
+        const ack = await submit(context, resolveTarget(workspace), {
+          commandId: commandId ?? createCommandId(), sessionId, type: "stop", payload: { expectedForegroundExecutionId },
+        });
+        return { sessionId, ...mapAckExtra(ack) };
       },
     },
 
     [EXTERNAL_API_METHODS.sessionsCompact]: {
-      available: canWrite,
+      get available() { return canWrite(); },
       requiredCapability: EXTERNAL_API_CAPABILITIES.sessionsWrite,
       paramsSchema: externalApiSessionsCompactParamsSchema,
       resultSchema: externalApiSessionsCompactResultSchema,
       async handle(rawParams, context): Promise<ExternalApiSessionsCompactResult> {
-        const params = rawParams as ExternalApiSessionsCompactParams;
-        const workspace = resolveTarget(params.workspace);
-        const commandId = params.commandId ?? createCommandId();
-        const envelope: CommandEnvelope = {
-          commandId,
-          clientId: externalClientId(context.connection),
-          sessionId: params.sessionId,
-          type: "compact",
-          // 不暴露模型/配置面：省略 modelSelection，由 CLI 在接收边界固定当前 Session Selection。
-          payload: {},
-          issuedAt: now(),
-        };
-        const ack = await submit(context, workspace, envelope);
-        return {
-          sessionId: params.sessionId,
-          ...mapAckExtra(ack),
-        };
+        const { workspace, commandId, sessionId } = rawParams as ExternalApiSessionsCompactParams;
+        // 不暴露模型/配置面：省略 modelSelection，由 CLI 在接收边界固定当前 Session Selection。
+        const ack = await submit(context, resolveTarget(workspace), {
+          commandId: commandId ?? createCommandId(), sessionId, type: "compact", payload: {},
+        });
+        return { sessionId, ...mapAckExtra(ack) };
       },
     },
 
     [EXTERNAL_API_METHODS.eventsRead]: {
-      available: canReadEvents,
+      get available() { return canReadEvents(); },
       requiredCapability: EXTERNAL_API_CAPABILITIES.eventsRead,
       paramsSchema: externalApiEventPageParamsSchema,
       resultSchema: externalApiEventsReadResultSchema,
@@ -806,7 +801,7 @@ export function createExternalApiServiceHandlers(
     [EXTERNAL_API_METHODS.eventsSubscribe]: {
       // 管理器会在 transport 之外被释放：新握手和存量请求都须检查，而非只在建表时取一次值。
       get available() {
-        return canReadEvents && !subscriptions.disposed && typeof subscriptions.subscribe === "function" &&
+        return canReadEvents() && !subscriptions.disposed && typeof subscriptions.subscribe === "function" &&
           typeof subscriptions.unsubscribe === "function";
       },
       requiredCapability: EXTERNAL_API_CAPABILITIES.eventsSubscribe,
@@ -856,38 +851,22 @@ export function createExternalApiServiceHandlers(
     },
 
     [EXTERNAL_API_METHODS.inputSend]: {
-      available: canWrite,
+      get available() { return canWrite(); },
       requiredCapability: EXTERNAL_API_CAPABILITIES.inputWrite,
       paramsSchema: externalApiInputSendParamsSchema,
       resultSchema: externalApiInputSendResultSchema,
       async handle(rawParams, context): Promise<ExternalApiInputSendResult> {
-        const params = rawParams as ExternalApiInputSendParams;
-        const workspace = resolveTarget(params.workspace);
-        const commandId = params.inputId ?? createCommandId();
-        const envelope: CommandEnvelope = {
-          commandId,
-          clientId: externalClientId(context.connection),
-          sessionId: params.sessionId,
-          type: "sendText",
-          payload: {
-            text: params.text,
-            ...(params.requestedDelivery !== undefined
-              ? { requestedDelivery: params.requestedDelivery }
-              : {}),
-          },
-          issuedAt: now(),
-        };
-        const ack = await submit(context, workspace, envelope);
-        return {
-          sessionId: params.sessionId,
-          inputId: ack.commandId || commandId,
-          ...mapAckExtra(ack),
-        };
+        const { workspace, sessionId, inputId, text, requestedDelivery } = rawParams as ExternalApiInputSendParams;
+        const ack = await submit(context, resolveTarget(workspace), {
+          commandId: inputId ?? createCommandId(), sessionId, type: "sendText",
+          payload: { text, ...(requestedDelivery !== undefined ? { requestedDelivery } : {}) },
+        });
+        return { sessionId, inputId: ack.commandId, ...mapAckExtra(ack) };
       },
     },
 
     [serverMethods.queueRead]: {
-      available: canObserve,
+      get available() { return canObserve(); },
       requiredCapability: serverCaps.queueRead,
       paramsSchema: externalApiOwnerReadParamsSchema,
       resultSchema: externalApiQueueResultSchema,
@@ -906,13 +885,13 @@ export function createExternalApiServiceHandlers(
     [serverMethods.queueSendNow]: queueCommand("sendQueuedNow", externalApiQueueItemParamsSchema),
     [serverMethods.queueSetAutoDrain]: queueCommand("setAutoDrain", externalApiQueueAutoDrainParamsSchema),
     [serverMethods.interactionsRead]: {
-      available: canObserve,
+      get available() { return canObserve(); },
       requiredCapability: serverCaps.interactionsRead,
       paramsSchema: externalApiOwnerReadParamsSchema,
       resultSchema: externalApiInteractionsResultSchema,
       handle(raw, context) {
-        return withOwnerSnapshot(raw as OwnerReadParams, context, ({ sessionId, pendingInteractions }) => ({
-          sessionId, interactions: pendingInteractions.map(projectInteraction).filter((item) => item !== undefined),
+        return withOwnerSnapshot(raw as OwnerReadParams, context, (snapshot) => ({
+          sessionId: snapshot.sessionId, interactions: publicInteractions(snapshot),
         }));
       },
     },

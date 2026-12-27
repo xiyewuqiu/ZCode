@@ -13,7 +13,8 @@ export function autoCompactDecisionLogContext(decision: AutoCompactDecision) {
     providerCacheReadTokens: decision.providerCacheReadTokens,
     providerCacheWriteTokens: decision.providerCacheWriteTokens,
     providerContextUsageTokenCount: decision.providerContextUsageTokenCount,
-    providerIncrementalTokenCount: decision.providerIncrementalTokenCount,
+    // 修复原因（2026-12-27）：历史锚点之后的消息尚未送达模型，增量只能标为估算。
+    estimatedIncrementalTokenCount: decision.providerIncrementalTokenCount,
     providerOutputTokens: decision.providerOutputTokens,
     threshold: decision.threshold,
     thresholdPercent: decision.thresholdPercent,

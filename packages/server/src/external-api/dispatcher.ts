@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import {
   EXTERNAL_API_ERROR_CODES,
+  EXTERNAL_API_SESSIONS_WRITE_MIN_VERSION,
   externalApiHelloAckMessageSchema,
   externalApiHelloMessageSchema,
+  externalApiRequestIdSchema,
   externalApiRequestMessageSchema,
   externalApiZodIssues,
   negotiateExternalApiHello,
@@ -41,18 +43,20 @@ const methodCapabilities = new Map(
   [...capabilityGroups].flatMap(([capability, names]) => names.map((name) => [name, capability] as const)),
 );
 
+function groupAvailable(handlers: ExternalApiHandlers, capability: string, negotiating = false): boolean {
+  return capabilityGroups.get(capability)?.every((name) => {
+    const handler = Object.hasOwn(handlers, name) ? handlers[name] : undefined;
+    return typeof handler?.handle === "function" && handler.available !== false &&
+      handler.requiredCapability === capability && (!negotiating || Boolean(handler.paramsSchema && handler.resultSchema));
+  }) === true;
+}
+
 function supportedCapabilities(options: EstablishExternalApiConnectionOptions): string[] {
-  const { handlers } = options;
+  const { handlers, supportedCapabilities: allowed } = options;
   // shared 支持列表不是宿主接线证据，尤其不能让裸握手凭配置获得写权限。
   if (!handlers) return [];
-  return [...capabilityGroups.keys()].filter((capability) => {
-    if (options.supportedCapabilities && !options.supportedCapabilities.includes(capability)) return false;
-    return capabilityGroups.get(capability)?.every((name) => {
-      const handler = Object.hasOwn(handlers, name) ? handlers[name] : undefined;
-      return typeof handler?.handle === "function" && handler.available !== false &&
-        handler.requiredCapability === capability && handler.paramsSchema && handler.resultSchema;
-    });
-  });
+  return [...capabilityGroups.keys()].filter((capability) =>
+    (!allowed || allowed.includes(capability)) && groupAvailable(handlers, capability, true));
 }
 
 export interface EstablishExternalApiConnectionOptions {
@@ -164,12 +168,17 @@ export async function dispatchExternalApiRequest(
 ): Promise<ExternalApiResponseMessage | ExternalApiErrorMessage> {
   const parsedRequest = externalApiRequestMessageSchema.safeParse(rawRequest);
   if (!parsedRequest.success) {
+    // 修复原因（2026-12-27）：信封其他字段有误时仍须关联原请求，不能回显未经校验的任意值。
+    const id = externalApiRequestIdSchema.safeParse(
+      rawRequest && typeof rawRequest === "object" && "id" in rawRequest ? rawRequest.id : undefined,
+    );
     return createExternalApiErrorResponse(
       createExternalApiError(
         EXTERNAL_API_ERROR_CODES.invalidRequest,
         "Invalid external-request message",
         { issues: externalApiZodIssues(parsedRequest.error) },
       ),
+      id.success ? id.data : undefined,
     );
   }
 
@@ -191,23 +200,30 @@ export async function dispatchExternalApiRequest(
     );
   }
 
-  if (
-    handler.requiredCapability !== undefined &&
-    (handler.available === false || !connection.enabledCapabilities.includes(handler.requiredCapability))
-  ) {
+  // 修复原因（2026-12-27）：握手固定的是授权上限；组内任一端口撤下后，不能只靠旧快照继续写。
+  const unavailable = (requiredCapability: string): ExternalApiErrorMessage | undefined => {
+    const requiresUpgrade = requiredCapability === caps.sessionsWrite &&
+      connection.protocolVersion < EXTERNAL_API_SESSIONS_WRITE_MIN_VERSION;
+    if (!requiresUpgrade && connection.capabilities.includes(requiredCapability) &&
+        connection.enabledCapabilities.includes(requiredCapability) && groupAvailable(handlers, requiredCapability)) {
+      return undefined;
+    }
     return createExternalApiErrorResponse(
       createExternalApiError(
         EXTERNAL_API_ERROR_CODES.capabilityUnavailable,
-        `Capability is not enabled on this connection: ${handler.requiredCapability}`,
+        requiresUpgrade ? "sessions.write requires protocol v2; reconnect with a targeted-stop capable client"
+          : `Capability is not enabled on this connection: ${requiredCapability}`,
         {
-          method,
-          requiredCapability: handler.requiredCapability,
+          method, requiredCapability,
+          ...(requiresUpgrade ? { minProtocolVersion: EXTERNAL_API_SESSIONS_WRITE_MIN_VERSION } : {}),
           enabledCapabilities: [...connection.enabledCapabilities],
         },
       ),
       id,
     );
-  }
+  };
+  const denied = capability && unavailable(capability);
+  if (denied) return denied;
 
   let parsedParams: unknown = params === undefined ? {} : params;
   if (handler.paramsSchema) {
@@ -223,6 +239,18 @@ export async function dispatchExternalApiRequest(
       );
     }
     parsedParams = result.data;
+  }
+  // 修复原因（2026-12-27）：首输入和有代际的续读复用另一组能力，必须在创建 Host scope 前同时校验。
+  if (parsedParams && typeof parsedParams === "object") {
+    if (method === methods.sessionsCreate && "firstInput" in parsedParams && parsedParams.firstInput !== undefined) {
+      const missing = unavailable(caps.inputWrite);
+      if (missing) return missing;
+    }
+    if ((method === methods.eventsRead || method === methods.eventsSubscribe) &&
+        "eventEpoch" in parsedParams && parsedParams.eventEpoch !== undefined) {
+      const missing = unavailable(caps.sessionsResume);
+      if (missing) return missing;
+    }
   }
 
   try {

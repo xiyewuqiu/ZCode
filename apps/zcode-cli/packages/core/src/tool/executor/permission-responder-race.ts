@@ -6,7 +6,6 @@
 // resolveInteraction 按「未命中即幂等成功」丢弃——确认窗永久死亡，turn 永久挂起。
 // 修法：两个应答方并发启动、先到的决定生效、败者立即 abort 且不被等待。
 import type { PermissionBrokerResult } from "@zcode/contracts";
-import { linkAbortSignal } from "./timeout.js";
 
 export interface PermissionResponderRaceInput {
   /**
@@ -17,14 +16,15 @@ export interface PermissionResponderRaceInput {
   runHooks: (signal: AbortSignal) => Promise<PermissionBrokerResult | undefined>;
   /**
    * broker 应答方。应答通道（v4 interaction deferred / TUI 审批队列）必须在本函数
-   * 调用内同步建立——这是确认窗「可见即可答」的前提，由既有 broker 契约保证。
-   * 拒绝（超时、取消、fail-closed）在 hook 未胜出时原样上抛，错误形态与旧串行路径一致。
+   * 调用内同步占位，异步恢复完成后由 registered 开放确认窗。登记裁决或提交授权前
+   * 可用 claimResponse 同步排除 Hook，同一请求只能取得一次，提交重试复用首次结果。
+   * 拒绝（超时、取消、fail-closed）在 hook 未胜出时原样上抛。
    */
   requestBroker: (
     signal: AbortSignal,
     claimResponse: () => boolean,
   ) => Promise<PermissionBrokerResult>;
-  /** 外层 turn 取消信号：abort 双方，随后 broker 的拒绝按上一条上抛。 */
+  /** 外层 turn 取消信号：立即禁止抢答，abort 双方，不等待响应。 */
   signal?: AbortSignal;
   /** hook 链抛错且竞速尚未收口时回调（调用方记 warn 日志）。 */
   onHookFailure?: (error: unknown) => void;
@@ -38,56 +38,60 @@ export interface PermissionResponderRaceOutcome {
 export async function racePermissionResponders(
   input: PermissionResponderRaceInput,
 ): Promise<PermissionResponderRaceOutcome> {
+  const { signal } = input;
+  signal?.throwIfAborted();
   const hookController = new AbortController();
   const brokerController = new AbortController();
-  const unlinkHook = linkAbortSignal(input.signal, hookController);
-  const unlinkBroker = linkAbortSignal(input.signal, brokerController);
-
+  const outcome = Promise.withResolvers<PermissionResponderRaceOutcome>();
   let settled = false;
   let brokerClaimed = false;
-  try {
-    return await new Promise<PermissionResponderRaceOutcome>((resolve, reject) => {
-      const settle = (action: () => void, abortLoser: AbortController) => {
-        if (settled) return;
-        settled = true;
-        action();
-        // 先兑现结果再 abort 败者：败者的收尾（子进程终止、反向 RPC 取消）绝不能
-        // 反过来阻塞胜者——挂死的就是败者本身。
-        abortLoser.abort();
-      };
 
-      // broker 先启动：requestPermission 内同步注册应答 deferred，保证确认窗一可见
-      // 用户点击就有归宿，不给 hook 留任何独占窗口期。
-      input
-        .requestBroker(brokerController.signal, () => {
-          if (settled || brokerController.signal.aborted) return false;
-          brokerClaimed = true;
-          hookController.abort();
-          return true;
-        })
-        .then(
-          (result) => settle(() => resolve({ result, source: "broker" }), hookController),
-          (error) => {
-            // hook 胜出后我们主动 abort broker 产生的拒绝是自己的取消，吞掉；
-            // 竞速未收口时的拒绝（超时/外层取消/fail-closed）是真实错误，原样上抛。
-            settle(() => reject(error), hookController);
-          },
-        );
-
-      input.runHooks(hookController.signal).then(
-        (decision) => {
-          // 无决定 = 退赛：不迁移竞速状态，broker 继续单边等待。
-          if (decision === undefined || brokerClaimed) return;
-          settle(() => resolve({ result: decision, source: "hook" }), brokerController);
-        },
-        (error) => {
-          if (settled) return;
-          input.onHookFailure?.(error);
-        },
-      );
-    });
-  } finally {
-    unlinkHook();
-    unlinkBroker();
+  const settle = (complete: () => void, loser: AbortController) => {
+    if (settled) return;
+    settled = true;
+    signal?.removeEventListener("abort", onAbort);
+    complete();
+    loser.abort();
+  };
+  const fail = (error: unknown) => settle(() => outcome.reject(error), hookController);
+  function onAbort() {
+    // 只转发 abort 会让不响应取消的双方永久挂起。信号一旦撤销立即禁止抢答；
+    // 保留同步响应 abort 的 broker 原错，否则在本轮微任务中以外层原因收口。
+    hookController.abort(signal?.reason);
+    brokerController.abort(signal?.reason);
+    queueMicrotask(() => fail(signal?.reason));
   }
+  signal?.addEventListener("abort", onAbort, { once: true });
+
+  const claimResponse = () => {
+    if (settled || brokerClaimed || signal?.aborted) return false;
+    brokerClaimed = true;
+    hookController.abort();
+    // Hook 的取消处理可同步触发 turn 取消，返回前须再次确认。
+    return !signal?.aborted;
+  };
+  try {
+    // 必须同步调用，不能用 Promise.then 推迟 broker 登记。
+    void input.requestBroker(brokerController.signal, claimResponse).then((result) => {
+      if (!signal?.aborted) settle(() => outcome.resolve({ result, source: "broker" }), hookController);
+    }, fail);
+  } catch (error) {
+    fail(error);
+  }
+
+  const hookMayRespond = () => !settled && !brokerClaimed && !signal?.aborted;
+  const forfeit = (error: unknown) => {
+    if (hookMayRespond()) input.onHookFailure?.(error);
+  };
+  if (hookMayRespond()) {
+    try {
+      void input.runHooks(hookController.signal).then((decision) => {
+        if (decision === undefined || !hookMayRespond()) return;
+        settle(() => outcome.resolve({ result: decision, source: "hook" }), brokerController);
+      }, forfeit);
+    } catch (error) {
+      forfeit(error);
+    }
+  }
+  return outcome.promise;
 }

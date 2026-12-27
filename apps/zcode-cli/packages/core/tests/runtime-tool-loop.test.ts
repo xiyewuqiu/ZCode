@@ -11060,6 +11060,229 @@ describe("AgentRuntime tool loop", () => {
     });
   });
 
+  it("leaves a read behind an earlier exclusive call for the original scheduler", async () => {
+    const registry = createToolRegistry();
+    const order: string[] = [];
+    const names = ["ExclusiveRead", "ReadAfterFence"];
+    for (const name of names) {
+      registry.register({
+        inputSchema: {},
+        metadata: {
+          name, concurrentSafe: name !== names[0], destructive: false, needsApproval: false,
+          readOnly: true, riskLevel: "low", sideEffectScope: "none",
+        },
+        handler: async () => { order.push(name); return name; },
+      });
+    }
+    let step = 0;
+    const runtime = createTestAgentRuntime(createSessionId("stream-exclusive-fence"), {
+      mode: "yolo", modelStreaming: "on", titleGeneration: { enabled: false },
+    }, {
+      eventStore: createTestSessionEventStore(), toolRegistry: registry,
+      modelFactory: createTestModelFactory({
+        async *streamText(request) {
+          if (!step++) {
+            for (const name of names) yield { type: "tool_call", toolCall: { id: name, name, input: {} } };
+            yield { type: "finish", finishReason: "tool-calls", usage: {} };
+            return;
+          }
+          expect(request.messages.filter((message) => message.role === "tool").map((message) => message.toolCallId))
+            .toEqual(names);
+          yield { type: "text_delta", text: "done" };
+          yield { type: "finish", finishReason: "stop", usage: {} };
+        },
+      }),
+    });
+    try {
+      await runtime.executeTurn("run an exclusive read before the next one");
+      expect(order).toEqual(names);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("commits in-flight streaming results in declaration order without losing pairs", async () => {
+    const sessionId = createSessionId("runtime-stream-tool-order");
+    const eventStore = createTestSessionEventStore();
+    const registry = createToolRegistry();
+    const firstRelease = deferred();
+    const secondStarted = deferred();
+    const handlerCalls: string[] = [];
+    let modelCallCount = 0;
+    let secondRequest: any;
+
+    for (const [name, output] of [["FirstStreamRead", "first-ok"], ["SecondStreamRead", "second-ok"]] as const) {
+      registry.register({
+        inputSchema: {},
+        metadata: {
+          concurrentSafe: true,
+          destructive: false,
+          name,
+          needsApproval: false,
+          readOnly: true,
+          riskLevel: "low",
+          sideEffectScope: "none",
+        },
+        handler: async (_input: unknown, context: ToolExecutionContext) => {
+          handlerCalls.push(context.toolCallId);
+          if (context.toolCallId === "stream-first") await firstRelease.promise;
+          else secondStarted.resolve();
+          return output;
+        },
+      });
+    }
+
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { mode: "yolo", modelStreaming: "on" },
+      {
+        eventStore,
+        toolRegistry: registry,
+        modelFactory: createTestModelFactory({
+          async *streamText(request: any) {
+            modelCallCount++;
+            if (modelCallCount === 1) {
+              yield {
+                type: "tool_call",
+                toolCall: { id: "stream-first", name: "FirstStreamRead", input: {} },
+              };
+              yield {
+                type: "tool_call",
+                toolCall: { id: "stream-second", name: "SecondStreamRead", input: {} },
+              };
+              await secondStarted.promise;
+              yield { type: "finish", finishReason: "tool-calls", usage: {} };
+              return;
+            }
+            secondRequest = request;
+            yield { type: "text_delta", text: "stream order done" };
+            yield { type: "finish", finishReason: "stop", usage: {} };
+          },
+        }),
+      },
+    );
+
+    const turn = runtime.executeTurn("run two streamed tools");
+    try {
+      await secondStarted.promise;
+      // 必须观察到第二个单项批次已经实际完成，不能只等它进入 handler。
+      await waitForCondition(async () =>
+        (await eventStore.getEvents(sessionId)).some((event) =>
+          event.type === SessionEventType.ToolBatchComplete &&
+          (event.payload as { toolCallIds: string[] }).toolCallIds.includes("stream-second"),
+        ),
+      );
+    } finally {
+      firstRelease.resolve();
+    }
+    const result = await turn;
+
+    const completedGroups = result.events
+      .filter((event) => event.type === SessionEventType.ToolBatchComplete)
+      .map((event) => (event.payload as { toolCallIds: string[] }).toolCallIds);
+    expect(completedGroups).toEqual([["stream-first"], ["stream-second"]]);
+    expect(handlerCalls).toEqual(["stream-first", "stream-second"]);
+    expect(
+      secondRequest.messages
+        .filter((message: any) => message.role === "tool")
+        .map((message: any) => message.toolCallId),
+    ).toEqual(["stream-first", "stream-second"]);
+    expect(
+      secondRequest.messages.filter((message: any) => message.role === "tool"),
+    ).toHaveLength(2);
+  });
+
+  it("preserves delivered, running and queued streaming calls on Stop during a batch write", async () => {
+    const sessionId = createSessionId("runtime-stream-tool-cancel-after-result");
+    const eventStore = createTestSessionEventStore();
+    const registry = createToolRegistry();
+    const batchWrite = deferred();
+    const releaseWrite = deferred();
+    const running = deferred();
+    const starts: string[] = [];
+    const ids = ["completed-before-cancel", "running-on-cancel", "queued-on-cancel"];
+    let modelCallCount = 0;
+
+    registry.register({
+      inputSchema: {},
+      metadata: {
+        concurrentSafe: true,
+        destructive: false,
+        name: "CompletedBeforeCancelRead",
+        needsApproval: false,
+        readOnly: true,
+        riskLevel: "low",
+        sideEffectScope: "none",
+      },
+      handler: async (_, context) => {
+        starts.push(context.toolCallId);
+        if (context.toolCallId === ids[1]) {
+          running.resolve();
+          await waitForAbort(context.abortSignal);
+          throw context.abortSignal.reason;
+        }
+        return context.toolCallId;
+      },
+    });
+
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { mode: "yolo", modelStreaming: "on", toolConcurrency: { maxConcurrency: 1 } },
+      {
+        eventStore,
+        toolRegistry: registry,
+        modelFactory: createTestModelFactory({
+          async *streamText(request) {
+            modelCallCount++;
+            for (const id of ids) {
+              yield { type: "tool_call", toolCall: { id, name: "CompletedBeforeCancelRead", input: {} } };
+            }
+            await waitForAbort(request.abortSignal);
+            throw request.abortSignal?.reason ?? new Error("provider stream cancelled");
+          },
+        }),
+      },
+    );
+    const append = runtime.appendEvent.bind(runtime);
+    vi.spyOn(runtime, "appendEvent").mockImplementation(async (event, trace) => {
+      if (event.type === SessionEventType.ToolBatchComplete &&
+          (event.payload as { toolCallIds: string[] }).toolCallIds.includes(ids[0])) {
+        batchWrite.resolve();
+        await releaseWrite.promise;
+      }
+      return append(event, trace);
+    });
+    const turn = runtime.executeTurn("cancel after completed streamed tool");
+    try {
+      await Promise.all([batchWrite.promise, running.promise]);
+      await waitForCondition(async () => (await eventStore.getEvents(sessionId)).some((event) =>
+        event.type === SessionEventType.StreamingToolLedgerUpdated &&
+        (event.payload as { toolCallId: string }).toolCallId === ids[2] &&
+        (event.payload as { status: string }).status === "tool_queued",
+      ));
+      runtime.stopActiveForegroundExecution({ reason: "cancel after streamed result" });
+      await expect(turn).rejects.toMatchObject({ type: CoreErrorType.TurnCancelled });
+      const ledger = (await eventStore.getEvents(sessionId))
+        .filter((event) => event.type === SessionEventType.StreamingToolLedgerUpdated)
+        .map((event) => event.payload as { toolCallId: string; status: string });
+      expect(modelCallCount).toBe(1);
+      expect(starts).toEqual(ids.slice(0, 2));
+      expect(ledger.filter((entry) => entry.status === "tool_result_committed").map((entry) => entry.toolCallId))
+        .toEqual(ids);
+      const history = (runtime as unknown as { messageHistory: MessageHistoryImpl }).messageHistory;
+      const messages = buildProviderRequestMessages({ entries: history.toRuntimeEntries() }).messages;
+      expect(messages.flatMap((message) => message.toolCalls?.map((call) => call.id) ?? [])).toEqual(ids);
+      expect(messages.filter((message) => message.role === "tool")).toMatchObject([
+        { toolCallId: ids[0], content: ids[0] },
+        { toolCallId: ids[1], isError: true },
+        { toolCallId: ids[2], isError: true },
+      ]);
+    } finally {
+      releaseWrite.resolve();
+      await runtime.close();
+    }
+  });
+
   it("persists MCP presentation on streaming pending and running parts before turn stop", async () => {
     const sessionId = createSessionId("runtime-stream-mcp-presentation-stop");
     const eventStore = createTestSessionEventStore();
@@ -12703,7 +12926,7 @@ describe("AgentRuntime tool loop", () => {
               },
             };
             yield { type: "text_delta", text: "partial write tail" };
-            throw new Error("Turn failed");
+            throw Object.assign(new Error("Turn failed"), { retryable: true });
           },
         } as never),
       },
@@ -12800,7 +13023,7 @@ describe("AgentRuntime tool loop", () => {
               },
             };
             yield { type: "text_delta", text: "partial tail" };
-            throw new Error("Turn failed");
+            throw Object.assign(new Error("Turn failed"), { retryable: true });
           },
         } as never),
       },

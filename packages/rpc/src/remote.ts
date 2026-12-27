@@ -22,6 +22,11 @@
  */
 
 import { Emitter, IDisposable, toDisposable } from "./foundation.js";
+import {
+  RPCErrorCode,
+  RPCErrorMessage,
+  createRPCError,
+} from "./errors.js";
 import { ISocket } from "./protocol.js";
 import { PersistentProtocol } from "./persistent-protocol.js";
 import { IPCClient } from "./ipc.js";
@@ -115,7 +120,10 @@ export class RemoteAuthorityResolverService {
 
     const resolver = this.resolvers.get(type);
     if (!resolver) {
-      throw new Error(`No resolver registered for remote type: ${type}`);
+      throw createRPCError(
+        RPCErrorCode.RemoteResolverNotFound,
+        RPCErrorMessage.RemoteResolverNotFound(type),
+      );
     }
 
     return resolver.resolve(authority);
@@ -165,7 +173,10 @@ export class RemoteSocketFactoryService {
     const factories = this.factories.get(connectTo.type) || [];
     const factory = factories.find((f) => f.supports(connectTo as any));
     if (!factory) {
-      throw new Error(`No socket factory found for ${connectTo}`);
+      throw createRPCError(
+        RPCErrorCode.RemoteSocketFactoryNotFound,
+        RPCErrorMessage.RemoteSocketFactoryNotFound(String(connectTo)),
+      );
     }
     return factory.connect(connectTo as any, path, query);
   }

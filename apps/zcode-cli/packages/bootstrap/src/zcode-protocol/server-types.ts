@@ -42,6 +42,7 @@ export interface ParamsSchema<T> {
   parse(input: unknown): T;
 }
 
+/** 协议服务依赖的进程资源和宿主端口；会话运行实例由 createZCodeApp 创建。 */
 export interface ZCodeProtocolAgentDependencies {
   pluginActivationPort?: PluginActivationPort;
   pluginPreparation?: ZCodeAppOptions["pluginPreparation"];
@@ -64,14 +65,14 @@ export interface ZCodeProtocolAgentDependencies {
   /** 兼容旧测试/嵌入调用；新代码应通过 sessionResidentPoolOptions 设置 low-water。 */
   sessionResidentTargetCount?: number;
   sessionStore?: SessionStorePort;
-  /** 会话与目录在 CLI 存储根下的文件；只用于「删除项目数据」的测量与删除。 */
+  /** 项目数据测量与清理、归档会话永久删除共用的文件端口。 */
   sessionDataFiles?: SessionDataFilesPort;
   version?: string;
   /** 受信 Host 管理的 Hook policy；workspace/project 配置不得覆盖。 */
   workspaceHookPolicyProvider?: WorkspaceHookPolicyProvider;
   /** 把 Host 账号状态形成的第三层 Config Overlay 同步给进程 Registry。 */
   syncAccountProviderConfig?: (snapshot: AccountProviderConfigSnapshot) => Promise<boolean>;
-  /** 连接测试前主动重读当前进程的 Config Source 并等待 Registry 发布。 */
+  /** 重新读取当前进程的配置源，等待 Registry 发布；连接测试和远程模型发现都会使用。 */
   refreshProviderRegistry?: (reason: string) => Promise<void>;
 }
 
@@ -89,6 +90,7 @@ export interface ZCodeProtocolToolInputTransmissionState {
   streamedToolCallIdsWithInput: Set<string>;
 }
 
+/** 一次会话物化的运行记录；同一 sessionId 的后继记录不能继承旧实例的清理权。 */
 export interface ZCodeProtocolSessionRecord {
   app: ZCodeApp;
   /** 本次物化的跨进程预留，只能由本 record 在执行和投影收尾后释放。 */
@@ -105,10 +107,7 @@ export interface ZCodeProtocolSessionRecord {
   modelContextBudgetStrategy: ZCodeModelContextBudgetStrategy;
   createdAt: number;
   deliveryKind?: ZCodeDeliveryKind;
-  /**
-   * 旧 session/subscribe 没有 unsubscribe RPC；只在真正 subscribe 时置位，不能用
-   * 会被 session/read 写入的 deliveryKind 代替。连接结束会销毁整个 CLI 进程。
-   */
+  /** 只有实际订阅旧事件流时才置位；读取会话也能设置 deliveryKind，不能据此推断已订阅。 */
   legacyStreamSubscribed?: boolean;
   eventStore: SessionEventStorePort;
   parentSessionId?: SessionId;
@@ -125,7 +124,7 @@ export interface ZCodeProtocolSessionRecord {
   activeAbortController?: AbortController;
   /** 仅属于本实例；被手动关闭、删除或替换时移除。 */
   pluginReload?: { check(): void; dispose(): void };
-  /** background runner 释放 ready lock 后，持久化/snapshot/broadcast 尚未完成的引用计数。 */
+  /** 运行时仍被异步收尾或探测借用的计数，防止工作未完成就按空闲回收。 */
   residencyFinalizationCount?: number;
   /** 当前正在执行的 automation 派发 turn；只在 turn 运行期间存在，禁止递归 CronCreate。 */
   activeAutomationId?: string;
@@ -138,6 +137,7 @@ export interface ZCodeProtocolSessionRecord {
   restoredModelSelection?: ModelSelection;
 }
 
+/** 一次反向请求的取消、超时和追踪选项；重告知间隔用于恢复交互登记，不是重复执行业务。 */
 export interface ZCodeProtocolClientRequestOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
@@ -145,8 +145,9 @@ export interface ZCodeProtocolClientRequestOptions {
   reannounceIntervalMs?: number;
 }
 
+/** 协议服务共享上下文；连接协商事实、会话登记与进程级资源各自有独立生命周期。 */
 export interface ZCodeProtocolAgentServerContext {
-  /** 本 stdio Host 已确认能接收目录来源字段；随进程关闭失效，不存目录缓存。 */
+  /** 仅属于当前 stdio Host 连接的目录来源和路由能力；连接替换时清除，不能跨连接沿用。 */
   sessionDirectorySourceEnabled?: boolean;
   sessionWorkspaceRoutingEnabled?: boolean;
   /** 进程退出期间，迟到的异步物化不能重新登记 session。 */
@@ -170,8 +171,7 @@ export interface ZCodeProtocolAgentServerContext {
      */
     dynamicWorkflowMode?: DynamicWorkflowMode;
   };
-  // 竖切：v4 conversation 通道（订阅/帧/命令），与旧 session/* 方法并存。
-  // 构造顺序问题（gateway 闭包持有 context）用可选字段收口，server 构造完立即赋值。
+  /** 网关引用本上下文，构造完成后再接入订阅、帧和命令入口。 */
   v4Gateway?: ConversationV4Gateway;
   // v4 前向命令 resolveInteraction 与反向请求（permission/AskUserQuestion）的汇合点。
   // broker 注册 deferred、v4 命令面投递应答（同一实例经 binder 注入 V4CommandCoreHost）。
@@ -242,10 +242,7 @@ export function isErrorResponse(message: ZCodeProtocolMessage): message is {
 }
 
 /**
- * 从 zod（或类 zod）校验错误里提炼可读的字段级摘要，附到 "Invalid params" 消息里。
- * 原来只回 "Invalid params" 不说哪个字段错，模型（如 browser evaluate 误传函数、
- * 坐标为 NaN 等）无从自纠、会反复瞎试。这里用鸭子类型读 ZodError.issues（不引 zod 依赖），
- * 拼成 `expression: Expected string, received function` 这类可操作提示。
+ * 修复原因：只报 Invalid params 无法定位出错字段。按校验器的 issues 提取路径和可读提示。
  */
 function summarizeParamsError(error: unknown): string | undefined {
   const issues = (error as { issues?: Array<{ path?: unknown[]; message?: string }> })?.issues;
@@ -261,6 +258,7 @@ function summarizeParamsError(error: unknown): string | undefined {
   return parts.join("; ") + more;
 }
 
+/** 校验协议参数；失败统一转为 -32602，尽量附带字段级摘要。 */
 export function parseParams<T>(schema: ParamsSchema<T>, params: unknown): T {
   try {
     return schema.parse(params);
@@ -274,6 +272,7 @@ export function parseParams<T>(schema: ParamsSchema<T>, params: unknown): T {
   }
 }
 
+/** 只有调用方提供预期修订号时才检查，冲突时回传当前值和预期值。 */
 export function assertExpectedRevision(
   record: ZCodeProtocolSessionRecord,
   expectedRevision: number | undefined,
@@ -316,8 +315,7 @@ export function toProtocolError(error: unknown): {
 }
 
 export function createProtocolTraceId(_sessionId: SessionId): TraceContext["traceId"] {
-  // Bugfix: traceId 是 session 之上的观测链路，不应由 sessionId 拼出来。
-  // 这里复用 agent/contracts 的 UUID 算法，保证 app 和 agent 两端 trace 格式一致。
+  // 修复原因：同一会话可有多条观测链路，不能从 sessionId 派生 traceId。使用共享生成器。
   return createTraceId();
 }
 
@@ -339,6 +337,7 @@ export function createProtocolRootTraceContext(
   return context;
 }
 
+/** 只投影协议允许的追踪字段，兼容 Core 的两种父跨度字段名。 */
 export function protocolTraceFromTraceContext(context: TraceContext): ZCodeProtocolTrace {
   return {
     traceId: context.traceId,
@@ -349,6 +348,7 @@ export function protocolTraceFromTraceContext(context: TraceContext): ZCodeProto
   };
 }
 
+/** 只取已就绪的驻留记录，不读取持久库或触发冷恢复。 */
 export function requireSession(
   context: ZCodeProtocolAgentServerContext,
   sessionId: string,
@@ -363,8 +363,7 @@ export function requireSession(
   }
   const record = context.sessions.get(sessionId);
   if (!record) {
-    // 诊断：readSession 只读取活跃 runtime；记录缺失时要区分“冷会话尚未恢复”和“ID 已失效”，
-    // 不能只留下相同的错误文本，否则无法判断 UI 是读早了还是 task index 带来了脏引用。
+    // 缺少驻留记录不代表持久会话不存在。记录请求来源和运行状态，供调用方排查。
     context.logger?.warn("ZCode Protocol session runtime missing", {
       activeSessionCount: context.sessions.size,
       event: "zcode_protocol.session.require_missing",

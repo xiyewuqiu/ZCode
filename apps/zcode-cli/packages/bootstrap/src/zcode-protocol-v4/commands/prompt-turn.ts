@@ -160,6 +160,7 @@ export class V4PromptRejectedError extends Error {
   constructor(
     readonly reasonCode: "restoreWarning" | "activePrompt" | typeof MODEL_UNAVAILABLE_REASON_CODE,
     message: string,
+    readonly busy = false,
   ) {
     super(message);
     this.name = "V4PromptRejectedError";
@@ -278,6 +279,7 @@ async function runPromptTurn(
       // 预检可跨过同名恢复或原 record 换绑，不能把旧命令改投新实例。
       if (!isRegistered()) throw new V4SessionNotFoundError(sessionId);
     }
+    if (params.executionTarget) assertCurrent(params.executionTarget);
     if (record.persistence === "deferred") record.persistence = "immediate";
     const activeAutomationId = resolveTurnAutomationId(params);
     const activeOffPeakTaskId = resolveTurnOffPeakTaskId(params);
@@ -304,6 +306,8 @@ async function runPromptTurn(
         // Bootstrap controller 曾经被当成 Core busy 真相，并由 projection watchdog
         // 清理它；现在 Core admission 自己持有 reservation，Stop 也直接调用 Core execution。
         delivery: "start_turn",
+        // App 准备附件和恢复上下文仍有 await，最终由 Core 的 steer CAS 拒绝改投后轮。
+        ...(params.expectedTurnId ? { expectedTurnId: params.expectedTurnId } : {}),
         ...(params.intent?.requestedDelivery === "guide"
           ? { queueDelivery: "guide" as const }
           : {}),
@@ -340,6 +344,7 @@ async function runPromptTurn(
       throw new V4PromptRejectedError(
         "activePrompt",
         `Core prompt admission rejected: ${admission.reason}`,
+        admission.reason === "no_active_turn" || admission.reason === "turn_not_steerable",
       );
     }
     return { admission, turnStarted: Promise.resolve() };

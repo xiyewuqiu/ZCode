@@ -40,6 +40,69 @@ function createDeferred<T>(): Deferred<T> {
 const EMPTY_HOOK_RESULT: HookRunResult = { additionalContexts: [] };
 
 describe("racePermissionResponders (unit)", () => {
+  it.each(["before", "during"] as const)("%s：取消不再启动后续应答方，不等挂起的 broker", async (when) => {
+    const outer = new AbortController();
+    const reason = new Error("turn cancelled");
+    if (when === "before") outer.abort(reason);
+    const requestBroker = vi.fn((signal: AbortSignal, claim: () => boolean) => {
+      outer.abort(reason);
+      expect(signal.aborted).toBe(true);
+      expect(claim()).toBe(false);
+      return new Promise<PermissionBrokerResult>(() => {});
+    });
+    const runHooks = vi.fn(async () => undefined);
+    await expect(racePermissionResponders({ signal: outer.signal, requestBroker, runHooks })).rejects.toBe(reason);
+    expect(requestBroker).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
+    expect(runHooks).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending", "queued", "claimed"] as const)("%s：取消不依赖双方收尾，也不接受排队中的允许", async (state) => {
+    const outer = new AbortController();
+    const reason = new Error("turn ended");
+    const broker = createDeferred<PermissionBrokerResult>();
+    const hook = createDeferred<PermissionBrokerResult>();
+    const onHookFailure = vi.fn();
+    let claim!: () => boolean;
+    const signals: AbortSignal[] = [];
+    const pending = racePermissionResponders({
+      signal: outer.signal,
+      requestBroker: (signal, take) => { signals.push(signal); claim = take; return broker.promise; },
+      runHooks: (signal) => { signals.push(signal); return hook.promise; },
+      onHookFailure,
+    });
+    if (state === "queued") {
+      hook.resolve({ decision: "allow" });
+      broker.resolve({ decision: "allow" });
+    } else if (state === "claimed") {
+      expect(claim()).toBe(true);
+      expect(claim()).toBe(false);
+      hook.reject(new Error("aborted hook"));
+      await Promise.resolve();
+    }
+    outer.abort(reason);
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, true]);
+    expect(claim()).toBe(false);
+    await expect(pending).rejects.toBe(reason);
+    broker.resolve({ decision: "allow" });
+    hook.reject(new Error("late hook"));
+    await Promise.resolve();
+    expect(onHookFailure).not.toHaveBeenCalled();
+  });
+
+  it("同步抛错与异步失败同义：Hook 退赛，broker 失败不启动 Hook", async () => {
+    const failure = new Error("startup failed");
+    const runHooks = vi.fn(() => { throw failure; });
+    const onHookFailure = vi.fn();
+    await expect(racePermissionResponders({
+      requestBroker: async () => ({ decision: "deny" }), runHooks, onHookFailure,
+    })).resolves.toMatchObject({ source: "broker", result: { decision: "deny" } });
+    expect(onHookFailure).toHaveBeenCalledExactlyOnceWith(failure);
+    await expect(racePermissionResponders({
+      requestBroker: () => { throw failure; }, runHooks,
+    })).rejects.toBe(failure);
+    expect(runHooks).toHaveBeenCalledOnce();
+  });
+
   it("broker claim 在提交期间排除迟到 Hook，Hook 已胜出则不能再 claim", async () => {
     const broker = createDeferred<PermissionBrokerResult>();
     const hook = createDeferred<PermissionBrokerResult>();

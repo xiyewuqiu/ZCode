@@ -23,7 +23,18 @@ Source 换代 → Registry 更换 session/generation → Main 换 route → 重�
 
 - 只重挂本窗口仍 attachable 的路由；pending、已 dispose 和过时代际不投递。
 - 重挂更换端口与 attachment，不销毁共享 Window Host、物理 Source 或远端任务。
-- remote port 早于 base ServicePort 时先暂存，base ready 后 flush，不能丢弃端口。
+- 端口只在本窗口的受信主文档内交接。Main → preload（模块脚本安装接收器前持有原生端口）→ Renderer → 公共 SDK；未交接的端口在元数据非法、数量不符、转移失败或页面卸载时由 preload 关闭，旧文档不转投新文档。
+- 本地业务根由 Renderer 入口按文档单次提交。`DatabaseStartupAdmission` 只配对同一 `startupId` 的 ready 与端口；取走端口不等于挂接成功。SDK 仍可在 `connecting` 时挂接，不等待异步 Initialize。
+
+  ```text
+  同代 ready + 新端口 → 占用初始化槽 → SDK 与观测代理 → 登记 base → 提交业务根 render
+    同步失败或失效 → 仅撤回本次登记、释放观测及连接（未取得连接则关端口）→ 等待新端口
+    同步成功 → 开放远端挂接、冲刷候选；后续额外本地端口关闭，不重建根
+  ```
+
+  初始化与回滚期间的同步重入只暂存候选，不能嵌套初始化；同一物理端口不再消费。旧代清理不得覆盖新登记，卸载后不得提交。Main 每文档只尝试一次本地投递；没有新端口时由用户重载窗口恢复，不自动重载、不重发订阅或业务命令。提交后的异步错误、远端挂接失败不能重新打开本地准入。
+- remote port 早于 base ServicePort 时先暂存，base ready 后 flush，不能丢弃端口。相同 session、attachment 重复到达不重复注册或 ACK；不同端口的副本只关闭副本。
+- `source-settings` 仍按本窗口的 Source 独立注册，不参与 workspace ACK。同一物理端口或当前 attachment 的重复交付不得替换现任；SDK 在 Initialize 前后关闭（含 `messageerror`、解码失败）均由注册时取得的 release 只摘自身，不能依赖另一次原生 close。不得自动重放订阅或写操作。
 - 相同 workspace 的并发 connect 可返回同一 sessionId；Main join 既有 route/attachment，不覆盖健康 route。
 - route 的首连阶段（首次 Provisioning 未完成、首个 renderer attachment 尚未投递）也可被 join：
   join 等待同一个首连结果，与发起者同成功、同失败；不得因“尚无 attachment”立即拒绝。
@@ -31,8 +42,22 @@ Source 换代 → Registry 更换 session/generation → Main 换 route → 重�
 - Main 已删除 route（例如 Source 换代 ready 超时后回收换代 session）之后收到的 ready ACK，说明 Renderer
   晚于放弃才登记了这次 attachment。Main 回给该窗口一条释放通知；Renderer 只在当前登记仍是这个 attachment
   时注销 session，不改 tab。释放通知由 ACK 触发，ACK 在登记之后发出，所以释放一定晚于登记。
-  route 仍存在时的迟到 ACK 只忽略。
+  桌面已经退出而手机仍占用 route 时同样只释放该桌面候选；现任端口的重复 ACK 不释放。
 - Desktop 继续 continuous；手机继续共享已有 Host 的 replayable attachment，Main/relay 不持有业务 snapshot。
+
+### 项目导航交付屏障（C9，2026-12-27）
+
+```text
+Host.prepare → Main 验证请求、Host 和 descriptor → 新建或加入同代 route
+  手机首开 → 首次同步完成 → replayable 可挂接，不创建桌面视图
+  桌面首开 / 采用手机 scope → 首次同步 → 唯一 continuous 端口 → 当前 ACK
+  桌面并发 join / reload → 等当前交付结果 ──────────────────────┘
+  → Renderer 校验成员与登记对象 → 提交 tab；恢复时只替换仍指向旧代的 tab / pane
+```
+
+- `PrepareProjectWorkspace` 返回桌面成功前必须与 `ConnectRemote` 共用首次交付屏障；不能只改 `mobileOnly` 或等同步完成就返回。每个等待者独立结算；同代换端口跟随新 ACK，跨代、关闭或撤销拒绝旧等待。首同步失败不发布；重连后的补同步仍不阻塞桌面恢复。
+- 共用 route 时桌面交付失败、取消或关闭只撤桌面观察者，手机仍能独立挂接；手机挂接失败只回收本次端口。没有手机观察者时，保留原桌面换代失败的终止通知与回收规则。恢复不改变任务、焦点、分屏布局或客户端模式。
+- DRS-RR-15（待运行）：RPN-18 扣住真实 ready，确认导航尚无成功回执，放行后核对 session 与唯一交付；RPN-20 断线后核对同 Source、递增代号，旧 id 和异源绑定均被拒，当前任务仍可读。另验手机先开、桌面先开、双方并发、共享后桌面取消或投递失败，以及仅分屏保留时连续两次换代。桌面脚本不作为手机链路通过证据。
 
 ## 冷启动选择与存量 Renderer 挂回
 
@@ -88,10 +113,13 @@ flight 获准后，failed open entry 只作为该 flight 的恢复成员。
 | DRS-RR-09       | 获准 Source flight 跳过已 live 成员并继续 siblings；当前 UI 只恢复项目。                                                  |
 | DRS-RR-10       | 重复 connect 的 route/attachment join；原 conversation 场景为 unit + real SSH pending。旧 UI 场景不作为当前导航通过证据。 |
 | DRS-RR-11       | 首连 Provisioning 期间的 join 等待同一首连结果、共享成败；unit + 本机 Docker 真实 SSH E2E covered（RPN-18 用例）。        |
+| DRS-RR-12       | 待验：模块加载前交付端口，分别正常加载、reload、投递非法 scope / 多端口、转移抛错和卸载后迟到；仅本窗合法端口交接一次，其余由持有者关闭。 |
+| DRS-RR-13       | 待验：设置端口 A 重投原端口及同 attachment 的新端口，随后以 B 换代；A 迟到关闭不影响 B。分别在 Initialize 前后触发 SDK 关闭且不补发原生 close，确认旧服务撤销、无订阅或写入重放。 |
+| DRS-RR-14（R29） | 待验：先投远端候选，交换本地 ready 与端口 A 的到达顺序，分别让 SDK 构造抛错、同步关闭、base 登记后或业务根 render 同步抛错。确认 A 已释放、无残留 base、无远端 ACK；在构造或清理中同步重投 A 和新端口 B，或故障后手动重载。仅有效同代新端口成功提交一次、冲刷一次；A 迟到关闭不影响 B，成功后再投的副本关闭，原端口不被误关。核对正常启动的 Host、Initialize、React 提交指标，未重发业务。 |
 
 启动的 10 秒预算只属于 Host physical flight；超时先结算稳定错误，再 abort 并精确取消 transport。
 Renderer 不能抢先调用 connectProfile 扩大同一恢复 flight，迟到握手不得注册 online。
 
 测试文件及执行证据见[覆盖矩阵](../testing/conversation-session-e2e-coverage-matrix.md)；旧候选表、
 Accepted Cases 和历史限制完整保存在 `git show a17a875588b8d66c2bee49236292e174df651363:docs/remote/desktop-remote-session-renderer-reattach.md`。
-本次仅修正文档，不补记运行结果或改变 formal/pending 状态。
+新增验收条目不补记运行结果或改变历史 formal/pending 状态。

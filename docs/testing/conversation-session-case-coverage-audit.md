@@ -22,7 +22,7 @@
 
 脚本：`scripts/audit-conversation-session-case-coverage.mjs`
 
-运行边界：该审计用于 E2E case 规划、转正和覆盖盘点时显式执行，不挂入默认 `pnpm test` / `verify:pre-push`。原因是它会校验 catalog、coverage matrix、roadmap 与生成 Markdown 的即时统计；这些文件在一次 E2E 变更过程中常常分阶段更新，放进普通单测会让每次提交都承受过严的过程态门禁。
+运行边界：在 E2E case 规划、转正和覆盖盘点时显式执行 `pnpm audit:conversation-session-coverage`，不属于 `verify:pre-push` 或 `verify:ci` 的默认步骤。根包没有通用 `test` 脚本。该审计会校验 catalog、coverage matrix、roadmap 与生成 Markdown 的即时统计；这些文件在一次 E2E 变更过程中常常分阶段更新，不把过程态当作提交门禁。
 
 命令：
 

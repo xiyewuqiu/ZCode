@@ -2,14 +2,14 @@
 import { spawn, execFile } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { access, copyFile, mkdir, readFile, stat } from "node:fs/promises";
-import { createReadStream } from "node:fs";
 import { dirname, posix } from "node:path";
 import { isValidWslUser, type WSLConnectOptions } from "@zcode/shared";
-import type {
-  IRemoteBackend,
-  RemoteEnvironment,
-  RemoteUploadOptions,
-  StdioStream,
+import {
+  pipeRemoteUpload,
+  type IRemoteBackend,
+  type RemoteEnvironment,
+  type RemoteUploadOptions,
+  type StdioStream,
 } from "@zcode/server/remote/backend.js";
 import {
   createCloseEventController,
@@ -224,134 +224,40 @@ export class WSLBackend implements IRemoteBackend {
     remotePath: string,
     options?: RemoteUploadOptions,
   ): Promise<void> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
     await this.ensureAvailable();
+    signal?.throwIfAborted();
     const resolvedInfo = await this.resolveInfo();
     const resolvedRemotePath = await this.resolveLinuxPath(remotePath, resolvedInfo);
+    signal?.throwIfAborted();
 
-    if (options?.onProgress || options?.signal) {
-      await this.uploadViaExec(localPath, resolvedRemotePath, options);
-      return;
-    }
-
-    if (resolvedInfo.distroName) {
+    // 有取消或进度约束的 Source 上传必须走可关闭的命令流；普通部署仍可优先使用 UNC。
+    if (!signal && !options?.onProgress && resolvedInfo.distroName) {
       const copied = await copyFileToAnyPath(
         localPath,
         toWslUncCandidates(resolvedRemotePath, resolvedInfo.distroName),
       );
-      if (copied) {
-        return;
-      }
+      if (copied) return;
     }
 
-    // WSL 1 或默认 distro 名称解析失败时，UNC 路径可能不可用。
-    // 如果这里直接报错，remote deploy 会彻底失效；回退到 `cat > file` 的流式写入，
-    // 至少能保证 server/node/pty 仍可上传，只是速度慢一些。
+    const { size: totalBytes } = await stat(localPath);
     const parentDir = posix.dirname(resolvedRemotePath);
     const command = `mkdir -p ${quotePosixShellArg(parentDir)} && cat > ${quotePosixShellArg(resolvedRemotePath)}`;
-    const stream = await this.exec(command);
-
-    await new Promise<void>((resolve, reject) => {
-      const readStream = createReadStream(localPath);
-      const stdin = stream.stdin;
-      let settled = false;
-
-      const finishWithError = (error: Error) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        readStream.destroy();
-        const destroyableStdin = stdin as NodeJS.WritableStream & {
-          destroy?: (reason?: Error) => void;
-        };
-        if (typeof destroyableStdin.destroy === "function") {
-          destroyableStdin.destroy(error);
-        } else {
-          stdin.end();
-        }
-        reject(error);
-      };
-
-      readStream.on("error", (error) => finishWithError(error));
-      stdin.on("error", (error: Error) => finishWithError(error));
-      readStream.pipe(stdin);
-      stream.onClose((code) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        if (code !== 0) {
-          reject(new Error(`WSL upload failed with exit code ${code}`));
-          return;
-        }
-        resolve();
-      });
+    const stream = await this.exec(command, signal);
+    await pipeRemoteUpload(stream, localPath, "WSL", signal, (uploadedBytes) => {
+      options?.onProgress?.({ uploadedBytes, totalBytes });
     });
   }
 
-  private async uploadViaExec(
-    localPath: string,
-    resolvedRemotePath: string,
-    options: RemoteUploadOptions,
-  ): Promise<void> {
-    const totalBytes = await stat(localPath).then((value) => value.size);
-    if (options.signal?.aborted) {
-      const error = new Error("Remote upload canceled");
-      error.name = "AbortError";
-      throw error;
-    }
-    const parentDir = posix.dirname(resolvedRemotePath);
-    const command = `mkdir -p ${quotePosixShellArg(parentDir)} && cat > ${quotePosixShellArg(resolvedRemotePath)}`;
-    const stream = await this.exec(command);
-    await new Promise<void>((resolve, reject) => {
-      const readStream = createReadStream(localPath);
-      const stdin = stream.stdin;
-      let uploadedBytes = 0;
-      let settled = false;
-      const finishError = (error: Error) => {
-        if (settled) return;
-        settled = true;
-        options.signal?.removeEventListener("abort", abort);
-        readStream.destroy();
-        const destroyable = stdin as NodeJS.WritableStream & {
-          destroy?: (reason?: Error) => void;
-        };
-        destroyable.destroy?.(error);
-        reject(error);
-      };
-      const abort = () => {
-        const error = new Error("Remote upload canceled");
-        error.name = "AbortError";
-        finishError(error);
-      };
-      options.signal?.addEventListener("abort", abort, { once: true });
-      readStream.on("data", (chunk: Buffer) => {
-        uploadedBytes += chunk.length;
-        options.onProgress?.({ uploadedBytes, totalBytes });
-      });
-      readStream.on("error", finishError);
-      stdin.on("error", finishError);
-      stream.onClose((code) => {
-        if (settled) return;
-        settled = true;
-        options.signal?.removeEventListener("abort", abort);
-        if (code !== 0) {
-          reject(new Error(`WSL upload failed with exit code ${code}`));
-          return;
-        }
-        options.onProgress?.({ uploadedBytes: totalBytes, totalBytes });
-        resolve();
-      });
-      readStream.pipe(stdin);
-    });
-  }
-
-  async exec(command: string): Promise<StdioStream> {
+  async exec(command: string, signal?: AbortSignal): Promise<StdioStream> {
     this.assertNotDisposed();
+    signal?.throwIfAborted();
     await this.ensureAvailable();
+    signal?.throwIfAborted();
     const resolvedInfo = await this.resolveInfo();
-    // 入口门禁之后的 discovery/identity await 允许 dispose barrier 插入并完成；
-    // resolved info 命中缓存时，旧 continuation 会在 barrier 后继续 spawn。最终创建 child 前必须再校验。
+    // 修复原因（2026-12-27）：WS 失联可保留 backend，单查 disposed 会让旧代在发现 distro 后继续启动写命令。
+    signal?.throwIfAborted();
     this.assertNotDisposed();
 
     return new Promise((resolve, reject) => {

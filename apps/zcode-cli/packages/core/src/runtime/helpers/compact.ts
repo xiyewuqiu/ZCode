@@ -14,6 +14,7 @@ import {
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
 import { buildProviderRequestMessages } from "./provider-request-messages.js";
+import { isSafeRuntimeCompactHistory } from "./compact-selection.js";
 
 export {
   replaceReadFileStateAfterCompact,
@@ -114,6 +115,17 @@ export function maybeLocalMicrocompactRuntimeEntries(input: {
   nowMs?: number;
   useMidConversationSystem?: boolean;
 }): RuntimeMicrocompactResult {
+  // provider 投影会先 map 工具声明并改写包装名；坏历史必须在此之前跳过，不能让清理路径抛错或吞掉孤儿。
+  if (!isSafeRuntimeCompactHistory(input.entries, true)) {
+    return {
+      entries: input.entries,
+      decision: {
+        reason: "no_candidates",
+        estimatedTokenCount: 0,
+        thresholdTokens: input.config?.thresholdTokens,
+      },
+    };
+  }
   const projection = buildProviderRequestMessages({
     entries: input.entries,
     applyCacheControl: false,
@@ -141,31 +153,34 @@ export function maybeLocalMicrocompactRuntimeEntries(input: {
     };
   }
 
-  // toolCallId 可跨批复用。事件里的 ID 只用于观测，按 ID 反查会把新批次的正文也清掉；
-  // MCS 又会调整投影下标，所以只能按本次 projection 的真实来源回写。
-  const replacements = new Map<RuntimeMessageEntry, string>();
-  for (const [index, message] of result.messages.entries()) {
-    if (message === projection.messages[index]) continue;
-    const source = projection.sourceEntries[index];
-    if (source && message.toolCallId && typeof message.content === "string") {
-      replacements.set(source, message.content);
-    }
-  }
+  // MCS 会移动提醒，但不会打乱回执的相对顺序。同一条目可能借用多次，不能按对象或调用 ID
+  // 全局回写；双游标按每次出现的位置核对来源，避免为整段历史再建一张映射表。
+  let projectedIndex = 0;
   let prefixChanged = false;
-  const entries = input.entries.map((entry): RuntimeMessageEntry => {
-    if (isRuntimeAttachmentEntry(entry)) return entry;
-    const content = replacements.get(entry);
-    if (content !== undefined) {
-      prefixChanged = true;
-      return { ...entry, message: { ...entry.message, content } };
+  const entries = input.entries.slice();
+  for (const [sourceIndex, entry] of input.entries.entries()) {
+    if (isRuntimeAttachmentEntry(entry)) continue;
+    if (entry.message.toolCallId) {
+      while (projectedIndex < projection.messages.length && !projection.messages[projectedIndex]!.toolCallId) {
+        projectedIndex++;
+      }
+      const index = projectedIndex++;
+      const projected = result.messages[index];
+      // 无法证明一一对应时撤销本次投影；不能跳过错位项，误改下一批同 ID 的结果。
+      if (!projected || projection.sourceEntries[index] !== entry || projected.toolCallId !== entry.message.toolCallId) {
+        return { entries: input.entries, decision: { ...result.decision, reason: "no_candidates" } };
+      }
+      if (projected !== projection.messages[index]) {
+        prefixChanged = true;
+        entries[sourceIndex] = { ...entry, message: { ...entry.message, content: projected.content } };
+      }
     }
     // 新前缀不再等于已计量请求：仅失效改动之后的旧锚点。之前的真实 usage 仍然可用，
     // 后续 auto compact / preflight 从它开始估增量，不修改持久化的计费事实。
     if (prefixChanged && entry.message.role === "assistant" && entry.tokens) {
-      return { ...entry, tokens: invalidateRuntimeTokenUsage(entry.tokens) };
+      entries[sourceIndex] = { ...entry, tokens: invalidateRuntimeTokenUsage(entry.tokens) };
     }
-    return entry;
-  });
+  }
 
   return {
     decision: result.decision,

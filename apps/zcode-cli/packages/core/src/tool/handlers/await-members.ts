@@ -14,6 +14,7 @@ import {
 } from "@zcode/contracts";
 import {
   isTerminalRuntimeTask,
+  taskRegistrationToken,
   type RuntimeTaskRegistry,
   type RuntimeTaskSnapshot,
 } from "../../runtime-task/registry.js";
@@ -47,28 +48,38 @@ const awaitMembersHandler: ToolHandler = async (input, context) => {
 
   // 一个调用只认开始时的这批执行。undefined 也是确定的结果，不能在交接时借用新登记。
   const batch = new Map<string, RuntimeTaskSnapshot | undefined>();
+  // 删除重登即使复用执行号，也不再拥有原报告。仅借用登记表的代号，旧端口仍按执行字段核对。
+  const registrations = new Map<string, symbol>();
+  const stillRegistered = (id: string) => {
+    const original = batch.get(id);
+    return original !== undefined && registry.isActiveBranch?.(original) !== false &&
+      (!registrations.has(id) || registry.agentTeamRegistration?.(id) === registrations.get(id));
+  };
   for (const id of memberIds) {
     const task = registry.get(id);
+    const registration = task?.type === "local_agent" && registry.agentTeamRegistration?.(id);
+    if (registration) registrations.set(id, registration);
     // 错父会话的登记不属于本批，不能借同名 id 等待或读取其报告。旧端口未声明归属时仍按本 runtime 处理。
     const foreign = task?.type === "local_agent" && task.parentSessionId !== undefined &&
       task.parentSessionId !== context.sessionId;
-    batch.set(id, !foreign && task?.taskId === id ? task : undefined);
+    batch.set(id, !foreign && task?.taskId === id && registry.isActiveBranch?.(task) !== false ? task : undefined);
   }
   const timedOut = parsed.mode === "wait"
-    ? await waitForMembers(registry, batch, parsed.timeoutMs, context.abortSignal)
+    ? await waitForMembers(registry, batch, parsed.timeoutMs, context.abortSignal, stillRegistered)
     : false;
   throwIfAborted(context.abortSignal);
   const members = Array.from(batch, ([id, task]) => {
     // SendMessage 复用目录；旧交接保留已得正文，不能把可变路径指到另一份执行的文件。
     if (task?.type === "local_agent" && task.outputFile && isTerminalRuntimeTask(task)) {
       const current = registry.get(id);
-      if (!current || !sameExecution(task, current) || current.outputFile !== task.outputFile ||
+      if (!current || !stillRegistered(id) || !sameExecution(task, current) || current.outputFile !== task.outputFile ||
           current.status !== task.status || current.restoredFromRunMetadata || !task.outputFile.trim()) {
         return projectMember(id, { ...task, outputFile: undefined });
       }
     }
     return projectMember(id, task);
   });
+  throwIfAborted(context.abortSignal);
   const message = buildResultMessage({ members, mode: parsed.mode, timedOut, timeoutMs: parsed.timeoutMs });
   return {
     mode: parsed.mode,
@@ -152,6 +163,7 @@ async function waitForMembers(
   batch: Map<string, RuntimeTaskSnapshot | undefined>,
   timeoutMs: number,
   callerSignal: AbortSignal,
+  stillRegistered: (id: string) => boolean,
 ): Promise<boolean> {
   const pending: RuntimeTaskSnapshot[] = [];
   for (const task of batch.values()) {
@@ -175,15 +187,19 @@ async function waitForMembers(
       // 前一项的 waitForTerminal 可以同步换代后项。等到 resolve 再核对会让整批空等新执行。
       const current = registry.get(id);
       if (controller.signal.aborted) return;
-      if (!current || !sameExecution(initial, current)) {
+      if (!current || !stillRegistered(id) || !sameExecution(initial, current)) {
         batch.set(id, undefined);
         return;
       }
       const result = isTerminalRuntimeTask(current)
         ? current
-        : await registry.waitForTerminal(id, { signal: controller.signal });
+        : await registry.waitForTerminal(id, { signal: controller.signal, activeBranchOnly: true });
       if (controller.signal.aborted) return;
-      const receipt = sameExecution(initial, result) ? result : undefined;
+      // 修复原因（2026-12-27）：先结算后移除要保留原摘要；同号重登的回执则连摘要也不能接收。
+      const token = taskRegistrationToken(result);
+      const original = taskRegistrationToken(initial);
+      const matched = token === undefined ? stillRegistered(id) : token === original;
+      const receipt = matched && sameExecution(initial, result) ? result : undefined;
       if (receipt && !isTerminalRuntimeTask(receipt)) {
         throw new Error("await_members received a non-terminal task from waitForTerminal");
       }
@@ -196,7 +212,7 @@ async function waitForMembers(
     for (const initial of pending) {
       if (batch.get(initial.taskId) !== initial) continue;
       const current = registry.get(initial.taskId);
-      batch.set(initial.taskId, sameExecution(initial, current) ? current : undefined);
+      batch.set(initial.taskId, stillRegistered(initial.taskId) && sameExecution(initial, current) ? current : undefined);
     }
     return true;
   } catch (error) {

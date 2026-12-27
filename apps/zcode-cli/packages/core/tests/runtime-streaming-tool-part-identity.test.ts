@@ -13,6 +13,7 @@ import { MessageHistoryImpl } from "../src/agent/message-history.js";
 import { hydrateMessageHistoryFromSession } from "../src/agent/session-history-hydrator.js";
 import { buildProviderRequestMessages } from "../src/runtime/helpers/provider-request-messages.js";
 import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
+import * as streamRecovery from "../src/runtime/methods/streaming-recovery.js";
 import { createToolRegistry } from "../src/tool/registry.js";
 import type { ToolExecutionContext } from "../src/tool/types.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
@@ -37,7 +38,7 @@ function createFixture(
   options: {
     outcome?: FallbackOutcome;
     wrapped?: boolean;
-    streamFailure?: boolean;
+    streamFailure?: true | { after: Promise<void>; error: Error };
     earlyWriteFailure?: "pending" | "running" | false;
     delayEarlySchedule?: boolean;
     recordReadSnapshot?: boolean;
@@ -55,7 +56,6 @@ function createFixture(
   const earlyFailure = Promise.withResolvers<void>();
   const scheduleStarted = Promise.withResolvers<void>();
   const releaseSchedule = Promise.withResolvers<void>();
-  const lateExecutionSettled = Promise.withResolvers<void>();
   const registry = createToolRegistry();
   const handler = vi.fn(async (_input: unknown, context: ToolExecutionContext) => {
     if (options.outcome === "tool-error") throw new Error(READ_ERROR);
@@ -157,7 +157,11 @@ function createFixture(
             };
             if (options.delayEarlySchedule) await scheduleStarted.promise;
             else if (options.earlyWriteFailure !== false) await earlyFailure.promise;
-            if (options.streamFailure) throw new Error("Model request timed out.");
+            if (options.streamFailure === true) throw new Error("Model request timed out.");
+            if (options.streamFailure) {
+              await options.streamFailure.after;
+              throw options.streamFailure.error;
+            }
             yield { type: "finish", finishReason: "tool-calls", usage: {} };
             return;
           }
@@ -175,14 +179,7 @@ function createFixture(
       await releaseSchedule.promise;
       return scheduleTools(...args);
     });
-    const executeTools = internal.executeTools.bind(internal);
-    vi.spyOn(internal, "executeTools").mockImplementation(async (...args) => {
-      try {
-        return await executeTools(...args);
-      } finally {
-        if (args[0].some((call) => call.id === CALL_ID)) lateExecutionSettled.resolve();
-      }
-    });
+    vi.spyOn(internal, "executeTools");
   }
   const parts = () =>
     store.savedParts.filter(
@@ -201,7 +198,7 @@ function createFixture(
     handler,
     hydrate,
     releaseSchedule,
-    lateExecutionSettled,
+    internal: runtime as unknown as AgentRuntimeInternal,
   };
 }
 
@@ -336,7 +333,129 @@ describe("streaming tool attempt history", () => {
     expectSingleRead(await fixture.hydrate(), true, "Side effects may be unknown");
   });
 
-  it("selects synthetic recovery even after a late update to the earlier part", async () => {
+  it("keeps a delivered result when writing the batch event fails instead of rerunning the handler", async () => {
+    const fixture = createFixture({ earlyWriteFailure: false });
+    const append = fixture.internal.appendEvent.bind(fixture.internal);
+    let failed = false;
+    vi.spyOn(fixture.internal, "appendEvent").mockImplementation(async (event, trace) => {
+      if (!failed && event.type === SessionEventType.ToolBatchComplete) {
+        failed = true;
+        throw new Error(WRITE_ERROR);
+      }
+      return append(event, trace);
+    });
+    try {
+      await fixture.runtime.executeTurn("read a file");
+      expect(failed).toBe(true);
+      expect(fixture.handler).toHaveBeenCalledTimes(1);
+      expect(fixture.parts()).toHaveLength(1);
+      expectSingleRead(fixture.requests[1]!.messages, false, READ_OUTPUT);
+      expectSingleRead(await fixture.hydrate(), false, READ_OUTPUT);
+    } finally {
+      await fixture.runtime.close();
+    }
+  });
+
+  it.each([
+    { scenario: "unclassified failure", error: new Error("Invalid provider response"), exhausted: false },
+    {
+      scenario: "explicitly terminal network error",
+      error: Object.assign(new Error("Provider ECONNRESET"), {
+        context: { reason: "network_error", retryable: false },
+      }),
+      exhausted: false,
+    },
+    {
+      scenario: "exhausted retry budget",
+      error: Object.assign(new Error("Provider unavailable"), { retryable: true }),
+      exhausted: true,
+    },
+  ])("settles the delivered receipt once during a blocked batch write: $scenario", async ({ error, exhausted }) => {
+    const writing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const fixture = createFixture({
+      earlyWriteFailure: false,
+      streamFailure: { after: writing.promise, error },
+    });
+    const { internal, runtime } = fixture;
+    const append = internal.appendEvent.bind(internal);
+    vi.spyOn(internal, "appendEvent").mockImplementation(async (event, trace) => {
+      if (event.type === SessionEventType.ToolBatchComplete) {
+        writing.resolve();
+        await release.promise;
+      }
+      return append(event, trace);
+    });
+    const budget = exhausted
+      ? vi.spyOn(streamRecovery, "hasStreamRecoveryBudget").mockReturnValue(false)
+      : undefined;
+    try {
+      await expect(runtime.executeTurn("read once")).rejects.toMatchObject({ cause: error });
+      expect(fixture.requests).toHaveLength(1);
+      expect(fixture.handler).toHaveBeenCalledTimes(1);
+      expect(fixture.parts()).toMatchObject([
+        { id: fixture.writes[0]!.id, state: { status: "completed", output: READ_OUTPUT } },
+      ]);
+      const events = await internal.eventStore.getEvents(internal.sessionId);
+      const ledger = events
+        .filter((event) => event.type === SessionEventType.StreamingToolLedgerUpdated)
+        .map((event) => (event.payload as { status: string }).status);
+      expect(ledger.filter((status) => status === "tool_result_committed")).toHaveLength(1);
+      expect(ledger).not.toContain("tool_abandoned");
+      const types = events.map((event) => event.type);
+      expect(types).not.toContain(SessionEventType.StreamRecoveryStarted);
+      expect(types).not.toContain(SessionEventType.StreamRecoveryRetryStarted);
+      expectSingleRead(await fixture.hydrate(), false, READ_OUTPUT);
+      release.resolve();
+      await runtime.executeTurn("continue after the failure");
+      expectSingleRead(fixture.requests[1]!.messages, false, READ_OUTPUT);
+      expect(fixture.handler).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+      budget?.mockRestore();
+      await runtime.close();
+    }
+  });
+
+  it.each([true, false])("never reruns a same-ID wrong-name delivery (matching receipt: %s)", async (matched) => {
+    const fixture = createFixture({ earlyWriteFailure: false });
+    const execute = fixture.internal.executeTools.bind(fixture.internal);
+    vi.spyOn(fixture.internal, "executeTools").mockImplementationOnce(async (calls, schedule, options) => {
+      const batch = await execute(calls, schedule, {
+        ...options,
+        onBatchResults(results) {
+          const first = results[0]!;
+          const wrong = { ...first, toolName: "OtherRead", modelContent: "wrong" };
+          options?.onBatchResults?.([wrong]);
+          if (matched) {
+            options?.onBatchResults?.([wrong, first]);
+            options?.onBatchResults?.([{ ...first, modelContent: "late" }]);
+          }
+        },
+      });
+      return { ...batch, results: [] };
+    });
+    try {
+      const turn = fixture.runtime.executeTurn("read once");
+      if (matched) {
+        await turn;
+        expectSingleRead(fixture.requests[1]!.messages, false, READ_OUTPUT);
+        expectSingleRead(await fixture.hydrate(), false, READ_OUTPUT);
+        expect(fixture.parts()).toMatchObject([{ id: fixture.writes[0]!.id, tool: "StreamRead" }]);
+      } else {
+        await expect(turn).rejects.toMatchObject({
+          cause: expect.objectContaining({ message: expect.stringContaining("Incomplete tool result batch") }),
+        });
+        expect(fixture.requests).toHaveLength(1);
+        expectSingleRead(await fixture.hydrate(), true, INTERRUPTED_RESULT);
+      }
+      expect(fixture.handler).toHaveBeenCalledTimes(1);
+    } finally {
+      await fixture.runtime.close();
+    }
+  });
+
+  it("does not dispatch a late schedule after synthetic recovery", async () => {
     const fixture = createFixture({
       earlyWriteFailure: false,
       streamFailure: true,
@@ -346,9 +465,10 @@ describe("streaming tool attempt history", () => {
       expect((await fixture.runtime.executeTurn("read a file")).response).toBe("done");
       const recoveredPart = structuredClone(fixture.parts().at(-1));
       fixture.releaseSchedule.resolve();
-      await fixture.lateExecutionSettled.promise;
+      await fixture.runtime.close();
+      expect(fixture.internal.executeTools).not.toHaveBeenCalled();
       expect(fixture.parts().at(-1)).toEqual(recoveredPart);
-      expect(fixture.parts().map((part) => part.state.status)).toEqual(["running", "error"]);
+      expect(fixture.parts().map((part) => part.state.status)).toEqual(["pending", "error"]);
       expect(fixture.handler).not.toHaveBeenCalled();
       expectSingleRead(await fixture.hydrate(), true, "Side effects may be unknown");
     } finally {

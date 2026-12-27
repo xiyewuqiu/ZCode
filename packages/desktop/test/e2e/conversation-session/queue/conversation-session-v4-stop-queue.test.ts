@@ -4,6 +4,7 @@
 // 打开 modal 后执行 keep/clear；idle 继续按 FIFO 到空；running 继续只武装、不抢占。
 // 语料来源：manual-review/pending 的 stop-held-queue（B02-B04）/ interrupted-actions 语义移植。
 import { clearAppData } from "#e2e/helpers/desktop-app";
+import { countUpstreamRequestsContaining } from "#e2e/helpers/conversation-session-network";
 import {
   clickV4PausedQueueResume,
   clickV4QueueItemSendNow,
@@ -54,14 +55,12 @@ describe("v4 catalog B 组：stop 后暂停队列、发送确认与继续消费"
     expect(items[0]!.text).toContain("E2E_V4_HELD_Q1");
     expect(items[1]!.text).toContain("E2E_V4_HELD_Q2");
 
-    // 不自动消费：等 3s 后 queue 仍为 2，且 Q1 回复未出现
-    await browser.pause(3000);
+    await waitForV4PausedQueueBanner(15000);
     const after = await getV4QueueItems();
     expect(after).toHaveLength(2);
     const snapshot = await waitForV4Pane(() => true, "读取快照失败", 5000);
     expect(snapshot.timelineText).not.toContain("V4_HELD_Q1_REPLY");
 
-    await waitForV4PausedQueueBanner(15000);
     expect(await hasV4PausedQueueSendDialog()).toBe(false);
   });
 
@@ -124,14 +123,14 @@ describe("v4 catalog B 组：stop 后暂停队列、发送确认与继续消费"
       timeout: 15000,
       timeoutMsg: "点继续后暂停提示没有退出",
     });
-    await browser.pause(500);
-    expect(await getV4QueueItems()).toHaveLength(1);
-    const armedSnapshot = await waitForV4Pane(
-      (s) => s.canStop,
-      "点继续后当前 running 被意外抢占",
+    await waitForV4Pane(
+      (s) =>
+        s.canStop &&
+        s.queueCount === 1 &&
+        !s.timelineText.includes("V4_HELD_Q1_REPLY"),
+      "点继续后当前 running 被意外抢占或暂停队首已提前消费",
       5000,
     );
-    expect(armedSnapshot.timelineText).not.toContain("V4_HELD_Q1_REPLY");
 
     await waitForV4TimelineContaining("V4_HELD_KEEP_REPLY", 45000);
     await waitForV4TimelineContaining("V4_HELD_Q1_REPLY", 45000);
@@ -149,13 +148,16 @@ describe("v4 catalog B 组：stop 后暂停队列、发送确认与继续消费"
 
     const items = await getV4QueueItems();
     expect(items).toHaveLength(1);
+    expect(await countUpstreamRequestsContaining("E2E_V4_HELD_Q1")).toBe(0);
     const clicked = await clickV4QueueItemSendNow(items[0]!.queueItemId);
     expect(clicked).toBe(true);
 
-    // 该项被消费：queue 清空 + 回复出现（不残留、不重复）
+    // 该项被消费：queue 清空 + 回复出现（不残留、不重复）。精确请求数用于拦住
+    // 旧 Stop 回执迟到后重试/重复提升同一 queue item 的旁路。
     await waitForV4TimelineContaining("V4_HELD_Q1_REPLY", 45000);
     await waitForV4QueueCount(0, 15000);
     await waitForV4Pane((s) => !s.canStop, "send-now 后没有回到 idle", 30000);
     expect(await getV4QueueItems()).toHaveLength(0);
+    expect(await countUpstreamRequestsContaining("E2E_V4_HELD_Q1")).toBe(1);
   });
 });

@@ -1,12 +1,11 @@
 import { summarizeRequestVerificationHeaders } from "@zcode/shared";
-import type { LanguageModelUsage } from "ai";
 import type { Logger, ModelUsage } from "@zcode/contracts";
 import { ModelErrorCode, ModelFailureReason as ModelFailureReasonValue } from "@zcode/contracts";
 import { AiSdkModelAdapterError } from "./errors.js";
 import type { ClassifiedModelFailure } from "./failure-classifier.js";
 import { detectProviderBusinessFinishError } from "./provider-finish-business-error.js";
 import type { AiSdkGenerateTextResult } from "./runner-runtime.js";
-import { normalizeUsage } from "./runner-normalization.js";
+import { normalizeFinishUsage } from "./runner-normalization.js";
 import { asRecord, stringProperty } from "./runner-record.js";
 import { modelStatusContextToLogContext, type ModelStatusContext } from "./runner-status.js";
 
@@ -81,9 +80,7 @@ export function recordStreamChunkDiagnostic(diagnostics: StreamDiagnostics, chun
     diagnostics.rawFinishReason =
       record.rawFinishReason ?? asRecord(record.providerMetadata).rawFinishReason;
     diagnostics.lastFinishChunk = chunk;
-    diagnostics.usage = normalizeUsage(
-      (record.totalUsage ?? record.usage) as Partial<LanguageModelUsage> | undefined,
-    );
+    diagnostics.usage = normalizeFinishUsage(record);
     return;
   }
 

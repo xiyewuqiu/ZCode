@@ -1,6 +1,6 @@
 # 工具静态风险分级 + Reflect/justification 门
 
-状态：已实现（2026-12-26）。对应 `docs/specs/desktop-agent-evolution.md` §6 Wave 1.6。
+> 状态：执行入口已接入静态分级和高风险理由校验（[Wave 1.6](./desktop-agent-evolution.md)）；未新增独立 Reflect 工具或第二次模型调用。
 本文只管执行入口的一层**附加静态门**，不接管、不复制、不削弱现有 permission 决策矩阵。
 
 ## 1. 范围
@@ -18,8 +18,7 @@
 
 ## 2. 判定语义
 
-- **low**：20 条启发式全部不命中。低风险**完全沿用原行为**：不新增提示、不新增事件、不改变
-  输入、不改变 permission 流程、不要求任何额外字段。
+- **low**：20 条启发式全部不命中。合法入参不增加提示、事件或权限要求；保留字段的类型校验与摘除先于风险分级，见 §5。
 - **medium**：本机可恢复的状态丢失或权限元数据变更（`git checkout .` 丢弃未提交改动、
   非递归 `chmod`/`chown`）。**同样不新增提示**，只记录分级结果供上层使用。
 - **high**：不可逆破坏、越过工作区/系统边界、凭据外泄、提权、远程执行、对外发布等。
@@ -45,15 +44,15 @@
 | 8 | `git-reset-hard` | high | `git reset --hard` |
 | 9 | `git-clean-force` | high | `git clean` 带 `-f`/`--force` |
 | 10 | `git-force-push` | high | `git push --force`/`--force-with-lease`/`--force-if-includes`/`-f` |
-| 11 | `git-discard-uncommitted` | medium | `git checkout .`/`git checkout -- .`、`git restore .`、`git stash drop|clear` |
+| 11 | `git-discard-uncommitted` | medium | `git checkout .`/`git checkout -- .`、`git restore .`、`git stash drop\|clear` |
 | 12 | `sudo-escalation` | high | 首词 `sudo`/`doas`/`pkexec`/`runas`，或 `su -c` |
 | 13 | `permission-ownership-change` | medium（递归/系统路径/工作区根 → high） | `chmod`/`chown`/`chgrp`/`setfacl`/`chattr`/`icacls`/`takeown` |
-| 14 | `remote-command-execution` | high | `ssh`/`mosh`/`ansible`/`psexec`/`winrs`/`sshpass`，或 `docker|podman|kubectl exec` |
-| 15 | `package-publish` | high | `npm|pnpm|yarn publish`、`cargo publish`、`gem push`、`twine upload`、`poetry publish`、`docker push`、`dotnet nuget push`、`gh release create` |
-| 16 | `database-destructive` | high | `DROP DATABASE|SCHEMA|TABLE|INDEX`、`TRUNCATE [TABLE]`、无 `WHERE` 的 `DELETE FROM`、`flushall`/`flushdb`、`dropDatabase()` |
-| 17 | `remote-script-pipe` | high | `curl|wget ... | sh|bash|zsh|python|perl|node`、`bash <(curl ...)`、`sh -c "$(curl ...)"`、`iwr ... | iex` |
+| 14 | `remote-command-execution` | high | `ssh`/`mosh`/`ansible`/`psexec`/`winrs`/`sshpass`，或 `docker\|podman\|kubectl exec` |
+| 15 | `package-publish` | high | `npm\|pnpm\|yarn publish`、`cargo publish`、`gem push`、`twine upload`、`poetry publish`、`docker push`、`dotnet nuget push`、`gh release create` |
+| 16 | `database-destructive` | high | `DROP DATABASE\|SCHEMA\|TABLE\|INDEX`、`TRUNCATE [TABLE]`、无 `WHERE` 的 `DELETE FROM`、`flushall`/`flushdb`、`dropDatabase()` |
+| 17 | `remote-script-pipe` | high | `curl\|wget ... \| sh\|bash\|zsh\|python\|perl\|node`、`bash <(curl ...)`、`sh -c "$(curl ...)"`、`iwr ... \| iex` |
 | 18 | `download-and-execute` | high | 下载到文件（`-o`/`-O`/`-OutFile`）并在同一命令里 `chmod +x`/`./file`/解释器执行；PowerShell `Invoke-WebRequest -OutFile` + `Start-Process` |
-| 19 | `encoded-payload-execution` | high | `base64 -d ... | sh`、`eval $(base64 -d ...)`、PowerShell `-EncodedCommand`、`FromBase64String` + `iex`、`eval(atob(...))` |
+| 19 | `encoded-payload-execution` | high | `base64 -d ... \| sh`、`eval $(base64 -d ...)`、PowerShell `-EncodedCommand`、`FromBase64String` + `iex`、`eval(atob(...))` |
 | 20 | `dangerous-shell-redirection` | high | `>`/`>>`/`tee` 写入 `.bashrc`/`.zshrc`/`.profile`/`authorized_keys`/`/etc/passwd`/`/etc/sudoers`/`/etc/hosts`/`/etc/crontab`/`/etc/cron.d`；`crontab -r` 或 `crontab <file>` |
 
 误报控制（写死并测）：
@@ -104,7 +103,7 @@ registry 查找 → 取消判定 → intent 校验/归一化
 ## 5. justification 载体
 
 字段：**顶层字符串 `justification`**，模型入参上读取，与 `intent` 一样在 hook 之前从执行入参里摘掉，
-handler 与 MCP server 都看不到它。
+适用工具的 handler 看不到它；MCP 自有同名业务参数保持原样。
 
 - 复用 Wave 0.1 `intent` 的**既有形态**（顶层字符串、集中读取、摘除、JSON-string 入参先解析再还原成
   字符串），不新建第二个入参对象、不新增嵌套结构。
@@ -115,10 +114,7 @@ handler 与 MCP server 都看不到它。
 - 字段在 provider schema 里**不**新增 required：模型从工具错误正文里得知需要该字段（与错误信息同一
   来源），不增加每轮请求的固定 token 成本，也不影响 `strict` 契约。
 
-**为什么不复用 `intent`**：`intent` 是每次调用都要写的活动流短句（Wave 0.1 语义），内容通常是
-"删掉构建产物"这类目标描述；把它同时当风险理由会让两个字段的语义漂移——模型会为了过门写长
-intent，活动流和并发冲突告警随之变脏。两者生命周期也不同：`intent` 存在即有、必填；`justification`
-只在 high 风险时按需出现、可留空。因此本 Wave 用独立字段，`intent` 永远不参与 justification 校验。
+**为什么不复用 `intent`**：`intent` 是活动流和窄冲突告警的短句，是否必填由 `ToolMetadata.requiresIntent` 决定。`justification` 是命中 high 后才要求的理由；例如 `Read` 可以需要理由而不要求 `intent`。两项独立校验，均不授予运行权限。
 
 校验规则（`validateToolJustification`）：
 
@@ -128,7 +124,7 @@ intent，活动流和并发冲突告警随之变脏。两者生命周期也不�
    去掉标点/空白后为空，或全部 token 都是空洞词，同样拒绝；
 3. 类型必须是字符串（数字/对象/数组 → 可恢复错误，与 `intent` 的类型错误同一风格）。
 
-错误正文（模型可见，稳定）：
+高风险缺少有效理由时的公共提示（模型可见；实际还会追加缺少、过短或空洞的具体原因）：
 
 ```
 High-risk tool call blocked by static risk rules: <ids>.
@@ -160,9 +156,7 @@ Then retry the same call; it still goes through the normal permission check.
   （系统目录 vs 工作区 vs 临时目录、`..` 逃逸）、JSON-string 入参兼容。
 - executor 门测试：high 缺 justification 被拒且不进 permission；长度不足/空洞词被拒；有效
   justification 放行到原 permission；low 风险行为完全不变；JSON-string `intent` 兼容。
-- 命令（在 `apps/zcode-cli/packages/core` 下）：
-  `pnpm vitest run tests/tool-risk.test.ts tests/tool-risk-gate.test.ts`；
-  架构检查：`node scripts/architecture/architecture-check.mjs check --changed`。
+- 回归源码：[分级](../../apps/zcode-cli/packages/core/tests/tool-risk.test.ts)与[执行门](../../apps/zcode-cli/packages/core/tests/tool-risk-gate.test.ts)。另核对 Hook 改写、非字符串理由在 Hook 前拒绝，以及同名 MCP 字段不被摘除。CLI 验证归 [Verify](../ci/verify-gate.md)，不将场景清单写成运行记录。
 
 ## 9. 启发式边界
 

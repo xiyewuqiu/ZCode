@@ -1,8 +1,34 @@
-import type { SaveFileRequest, SaveFileResult } from "@zcode/shared";
+import type { SaveFileRequest, SaveFileResult } from "#src/platform/contract.js";
 
 const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 30_000;
 const DOWNLOAD_URL_RETENTION_MS = 40_000;
+
+function checkDownloadSize(bytes: number): void {
+  // 修复原因（2026-12-27）：把非法 content-length 转成 Number 后会得到 NaN，原比较器会静默放行。
+  // 下载大小必须是有限的非负整数；缺少响应头由调用方显式跳过，不能把 NaN 当作未知大小。
+  if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error("download_failed");
+  if (bytes > MAX_DOWNLOAD_BYTES) throw new Error("file_too_large");
+}
+
+function checkDeclaredDownloadSize(header: string | null): void {
+  if (header === null) return;
+  const value = header.trim();
+  if (!/^\d+$/.test(value)) throw new Error("download_failed");
+  checkDownloadSize(Number(value));
+}
+
+function downloadFilename(suggestedName: string): string {
+  // 文件名来自上游产物；去掉路径和平台非法字符，避免浏览器把它当作目标目录。
+  const leafName = suggestedName.split(/[\\/]/).pop() || "download";
+  return (
+    Array.from(leafName, (character) =>
+      character.charCodeAt(0) < 32 || '<>:"|?*'.includes(character) ? "_" : character,
+    )
+      .join("")
+      .trim() || "download"
+  );
+}
 
 async function readDownloadBytes(url: string): Promise<ArrayBuffer> {
   const parsed = new URL(url, window.location.href);
@@ -14,11 +40,11 @@ async function readDownloadBytes(url: string): Promise<ArrayBuffer> {
   try {
     const response = await fetch(parsed.href, { signal: controller.signal });
     if (!response.ok) throw new Error("download_failed");
-    if (Number(response.headers.get("content-length")) > MAX_DOWNLOAD_BYTES)
-      throw new Error("file_too_large");
+    // 响应头仅用于提前拒绝；分块响应仍按实际字节数累计校验。
+    checkDeclaredDownloadSize(response.headers.get("content-length"));
     if (!response.body) {
       const data = await response.arrayBuffer();
-      if (data.byteLength > MAX_DOWNLOAD_BYTES) throw new Error("file_too_large");
+      checkDownloadSize(data.byteLength);
       return data;
     }
     reader = response.body.getReader();
@@ -28,7 +54,7 @@ async function readDownloadBytes(url: string): Promise<ArrayBuffer> {
       const next = await reader.read();
       if (next.done) break;
       size += next.value.byteLength;
-      if (size > MAX_DOWNLOAD_BYTES) throw new Error("file_too_large");
+      checkDownloadSize(size);
       chunks.push(next.value);
     }
     const data = new Uint8Array(size);
@@ -51,15 +77,8 @@ export async function saveBrowserFile(payload: SaveFileRequest): Promise<SaveFil
   let dispatched = false;
   try {
     const data = payload.data ?? (await readDownloadBytes(payload.sourceUrl));
-    if (data.byteLength > MAX_DOWNLOAD_BYTES) throw new Error("file_too_large");
-    // 文件名来自上游产物；去掉路径和平台非法字符，避免浏览器把它当作目标目录。
-    const leafName = payload.suggestedName.split(/[\\/]/).pop() || "download";
-    const filename =
-      Array.from(leafName, (character) =>
-        character.charCodeAt(0) < 32 || '<>:"|?*'.includes(character) ? "_" : character,
-      )
-        .join("")
-        .trim() || "download";
+    checkDownloadSize(data.byteLength);
+    const filename = downloadFilename(payload.suggestedName);
     objectUrl = URL.createObjectURL(new Blob([data], { type: "application/octet-stream" }));
     anchor = document.createElement("a");
     anchor.href = objectUrl;

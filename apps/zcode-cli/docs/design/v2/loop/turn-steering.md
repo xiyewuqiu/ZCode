@@ -209,7 +209,7 @@ user row 之后。
 
 ## 消息来源与 provider 投影（2026-09-11）
 
-CLI/runtime 是唯一队列与消费时机权威。只统一现有 human guide、主到子的 coordinator 消息、子到主的主动回信、后台任务通知；不新增 mailbox、channel、observer，不修改审批反馈、goal continuation、TODO 全量更新或强制续跑规则。用户带附件输入保留现有路径。
+CLI/runtime 是唯一队列与消费时机权威。只统一现有 human guide、主到子的 coordinator 消息、子到主的主动回信、后台任务通知；不新增 mailbox、channel、observer，不修改审批反馈、goal continuation、待办全量更新或强制续跑规则。用户带附件输入保留现有路径。
 
 ```text
 Desktop continuous --+
@@ -366,7 +366,7 @@ The notification brings no human input of its own: apart from the user's own mes
 ### 投影与验收
 
 - 中途消息派生 Runtime Attachment，按生成顺序参与冒泡。MCS 开时中途消息（含 human `user_steer`）为 system，不带外层标签，按下文 MCS 落点与同一段 user run 的其他 MCS 文本合成一条；MCS 关时全部为 user `<system-reminder>`；Anthropic Messages 协议下紧跟 tool result 时并入该组最后一个 tool result 的内容（OpenAI 兼容协议不并入，规则见 [meta-user-context](meta-user-context.md)）。带媒体的中途消息在 MCS 开关下都保留 user 消息形态（见下文角色表）。非中途 peer 为普通 user，使用对应模板。
-- 2026-10-26 人类 guide 在 MCS 下改为 system。修复原因：之前 MCS 开时 human `user_steer` 单独投影为不带标签的 user 文本，并移到所在 user run 的末尾。guide 是轮内中途消息，应和其他中途消息一样作为同一轮的提示；已发布版本也按 system 投影，单独的 user 形态让 MCS 开时的 guide 与 MCS 关、已发布版本都不同。现在 human steer 与其他中途消息走同一规则，不再单独移到 run 末尾。text-only assistant 之后到达的 guide 没有 user/tool 锚点，按 MCS 落点降级为 user `<system-reminder>`。最新真实用户输入按原始顺序确定：guide 并入的 system 排到之后的真实 prompt 后面时，媒体预算仍以该 prompt 为最新用户输入。已存会话不迁移，投影与已发布版本相同，已发布版本写下的请求前缀不变。
+- 2026-10-26 人类 guide 在 MCS 下改为 system。修复原因（2026-10-26）：之前 MCS 开时 human `user_steer` 单独投影为不带标签的 user 文本，并移到所在 user run 的末尾。guide 是轮内中途消息，应和其他中途消息一样作为同一轮的提示；已发布版本也按 system 投影，单独的 user 形态让 MCS 开时的 guide 与 MCS 关、已发布版本都不同。现在 human steer 与其他中途消息走同一规则，不再单独移到 run 末尾。text-only assistant 之后到达的 guide 没有 user/tool 锚点，按 MCS 落点降级为 user `<system-reminder>`。最新真实用户输入按原始顺序确定：guide 并入的 system 排到之后的真实 prompt 后面时，媒体预算仍以该 prompt 为最新用户输入。已存会话不迁移，投影与已发布版本相同，已发布版本写下的请求前缀不变。
 - 2026-09-12 新轮 task notification 包装：经用户确认，新轮通知使用外层 `<system-reminder>\n{完整前缀 + 原始通知正文}\n</system-reminder>`，不再使用裸正文。固定前缀文案仍使用上文模板。MCS 开关均保持 user；整批通知共用一次前缀和一次外层包装（后来改为每条通知一块、各自包装，见上文），执行轮数、输入身份和 UI 可见性不变。只在共享 provider 投影处理已有 `task_notification` 标记，canonical history 仍保存原文；未标记旧历史不追溯转换。
 - CR-01：所有 user reminder（含新轮 task notification、incoming message 和 MCS 位置降级）统一在包装边界中和正文中的 `</?system-reminder` 标签。使用既有 source sanitizer，只将标签起始 `<` 转为 `&lt;`，保留大小写、空格和其余正文；不得因嵌套标签抛错。固定模板不变，canonical history/UI 原文不变，合法 MCS system 与非中途 peer/coordinator 表达不做这项包装转义。重复投影及冷恢复不得二次编码。
 - 来源限定：当前 peer/task producer 已对 XML 字段转义，包装边界需保持这些实体不变；human/coordinator 可携带未编码标签。原始正文不等于绕过 producer 已有的 XML 序列化。

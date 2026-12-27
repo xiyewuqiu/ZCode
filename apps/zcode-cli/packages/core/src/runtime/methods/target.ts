@@ -22,7 +22,7 @@ import type {
 import { hasRunningBackgroundRuntimeTask } from "../../runtime-task/registry.js";
 import { wrapSystemReminderForSource } from "../../system-reminder/source.js";
 import { verifyActiveTargetCompletionForContinuation } from "./target-completion-verification.js";
-import { enqueueCancellableRuntimeCommand } from "./runtime-command-submit.js";
+import { enqueueCancellableRuntimeCommand } from "./queue/submit.js";
 
 export async function recordTargetChanged(
   this: AgentRuntimeInternal,

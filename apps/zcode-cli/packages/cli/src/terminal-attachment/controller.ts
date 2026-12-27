@@ -3,7 +3,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import { stripVTControlCharacters } from "node:util";
 import {
   EXTERNAL_API_EVENTS_SUBSCRIBE_DEFAULT_POLL_INTERVAL_MS,
-  externalApiWorkspaceTargetSchema,
   parseRemoteWorkspaceIdentity,
   type ExternalApiEvent,
   type ExternalApiSessionsReadResult,
@@ -11,7 +10,7 @@ import {
 } from "@zcode/shared";
 import type { GlobalOptions, RunContext } from "@zcode/shared-types";
 import type { TuiOptions, TuiSubmitPromptResult } from "@zcode/tui";
-import type { parseGlobalArgs } from "../arguments.js";
+import type { ParsedGlobalArgs } from "../arguments.js";
 import type { RunDependencies } from "../cli-types.js";
 import type { TerminalServiceEnvironment } from "../env.js";
 import { parseSlashCommand } from "../command-center.js";
@@ -25,16 +24,16 @@ import {
 
 interface AttachmentInvocation {
   ctx: RunContext;
-  parsed: ReturnType<typeof parseGlobalArgs>;
+  parsed: ParsedGlobalArgs;
   service: TerminalServiceEnvironment;
-  deps: RunDependencies;
+  deps: Pick<RunDependencies, "cwd" | "shutdownProcess" | "exitProcess" | "terminalFetch" | "runTui">;
   options: GlobalOptions;
   toolDisallowlist?: readonly string[];
   version: string;
 }
 
 const SUPPORTED_OPTIONS = new Set([
-  "service", "read-only", "workspace-identity", "remote-session-id", "resume", "continue",
+  "service", "list-sessions", "read-only", "workspace-identity", "remote-session-id", "resume", "continue",
   "cwd", "prompt", "json", "output-format", "locale", "no-color", "verbose",
 ]);
 const HISTORY_ROWS = 200;
@@ -48,8 +47,8 @@ type Observation = TerminalEventCursor & {
   rows: SessionRows;
 };
 
-function sessionKey(raw: string): string {
-  const id = raw.trim();
+function sessionKey(id: string): string {
+  // 会话号是挂接和后续写入的目标，不是普通文本；先 trim 会把错误参数改投给另一会话。
   if (!id || id.length > MAX_SESSION_ID || /[\s\p{Cc}]/u.test(id) || stripVTControlCharacters(id) !== id) {
     throw new ServiceFailure("Invalid service session ID.");
   }
@@ -58,10 +57,11 @@ function sessionKey(raw: string): string {
 
 function resolveTarget({ deps, parsed: { values } }: AttachmentInvocation): ExternalApiWorkspaceTarget {
   const identity = values["workspace-identity"]?.trim();
-  const remoteSessionId = values["remote-session-id"]?.trim();
-  if (values["workspace-identity"] !== undefined || values["remote-session-id"] !== undefined) {
+  // 修复原因（2026-12-27）：端点号不是可归一化的显示名，不能把错误参数改投到另一个连接。
+  const remoteSessionId = values["remote-session-id"];
+  if (values["workspace-identity"] !== undefined || remoteSessionId !== undefined) {
     const remote = identity && parseRemoteWorkspaceIdentity(identity);
-    if (!remote || !remoteSessionId) {
+    if (!remote || !remoteSessionId || /[\s\p{Cc}]/u.test(remoteSessionId)) {
       throw new ServiceFailure("A remote attachment requires both --workspace-identity and --remote-session-id.");
     }
     // 实际 worktree 可以不同于 identity 中的项目路径；不要用本机 stat/resolve 解析远端目录。
@@ -94,16 +94,17 @@ function route(input: AttachmentInvocation) {
     throw new ServiceFailure(`Unsupported service option: --${flag}.`);
   }
   const id = attach ? sessionKey(positionals[1]) : values.resume && sessionKey(values.resume);
-  const readOnly = values["read-only"] === true;
-  if (readOnly && (values.prompt !== undefined || (!id && !values.continue))) {
+  const listOnly = values["list-sessions"] === true;
+  const readOnly = listOnly || values["read-only"] === true;
+  if (readOnly && (values.prompt !== undefined || (!listOnly && !id && !values.continue))) {
     throw new ServiceFailure("--read-only requires an existing session and cannot submit a prompt.");
   }
   if (values.prompt !== undefined && (!values.prompt.trim() || values.prompt.trimStart().startsWith("/"))) {
     throw new ServiceFailure("Service --prompt expects non-empty text. Session commands such as /fork are not supported.");
   }
-  const workspace = externalApiWorkspaceTargetSchema.safeParse(resolveTarget(input));
-  if (!workspace.success) throw new ServiceFailure("Invalid service workspace binding.");
-  return { id, readOnly, workspace: workspace.data, prompt: values.prompt, latest: values.continue === true };
+  // 首次握手与手动重连共享这次解析结果，由 connectTerminal 在发请求前统一校验并复制。
+  const workspace = resolveTarget(input);
+  return { id, listOnly, readOnly, workspace, prompt: values.prompt, latest: values.continue === true };
 }
 
 /** 只投影已提交的用户问答，不回放 tool 原始负载、模型私有输入或流式草稿。 */
@@ -158,7 +159,27 @@ async function latestSession(client: TerminalClient, signal: AbortSignal) {
   return latest.sessionId;
 }
 
-async function createObserver(client: TerminalClient, id: string | undefined, lifetime: AbortSignal) {
+async function loadObservation(client: TerminalClient, sessionId: string, signal: AbortSignal, requireEpoch = false) {
+  const snapshot = await client.read(sessionId, signal, true);
+  if (requireEpoch && !snapshot.eventEpoch) throw new ServiceFailure("Service no longer provides an event epoch.");
+  // 快照不含转录，首屏必须补齐近期水位。新握手绝不继承旧观察者的 seq、已读行或去重表。
+  const watermark = snapshot.eventSeq ?? 0;
+  const view: Observation = {
+    sessionId, snapshot, eventEpoch: snapshot.eventEpoch, watermark,
+    afterSeq: Math.max(0, watermark - HISTORY_ROWS), recent: new Map(), rows: [],
+  };
+  do {
+    await advance(client, view, signal);
+  } while (view.afterSeq < view.watermark);
+  signal.throwIfAborted();
+  return view;
+}
+
+async function createObserver(
+  initialClient: TerminalClient, id: string | undefined, lifetime: AbortSignal,
+  reopen: (readOnly: boolean, signal: AbortSignal) => Promise<TerminalClient>,
+) {
+  let client = initialClient;
   let current: Observation | undefined;
   let watch: AbortController | undefined;
   let listener: ((result: TuiSubmitPromptResult) => void) | undefined;
@@ -238,23 +259,44 @@ async function createObserver(client: TerminalClient, id: string | undefined, li
     const signal = AbortSignal.any([lifetime, abort]);
     try {
       const sessionId = target ?? await latestSession(client, signal);
-      const snapshot = await client.read(sessionId, signal, true);
-      // 快照不包含转录，首屏必须补齐水位之前的近期历史，不能只显示第一页等后台碰巧补上。
-      const watermark = snapshot.eventSeq ?? 0;
-      const view: Observation = {
-        sessionId, snapshot, eventEpoch: snapshot.eventEpoch, watermark,
-        afterSeq: Math.max(0, watermark - HISTORY_ROWS), recent: new Map(), rows: [],
-      };
-      do {
-        await advance(client, view, signal);
-      } while (view.afterSeq < view.watermark);
+      const view = await loadObservation(client, sessionId, signal);
       signal.throwIfAborted();
       current = view;
       admission = undefined;
     } catch (error) {
-      // 取消旧轮询不影响新绑定；但取消切换本身不能将下一条输入投给旧任务或创建新会话。
+      // 修复原因（2026-12-27）：切换失败会封住旧连接，但原会话投影仍是真实的；显式 /reconnect
+      // 必须能用新握手恢复这条原线路，不能把一次失败切换变成只能重启 CLI 的死状态。
       throw client.seal(error);
     } finally {
+      binding = false;
+      observe();
+    }
+  }
+
+  async function reconnect(abort: AbortSignal) {
+    const previous = current;
+    if (!previous || !client.failure() || client.pending()) {
+      throw new ServiceFailure("/reconnect requires a disconnected, previously bound session. Otherwise attach again.");
+    }
+    binding = true;
+    watch?.abort();
+    const signal = AbortSignal.any([lifetime, abort]);
+    const policy = client.reconnectPolicy(previous.snapshot.session);
+    let candidate: TerminalClient | undefined;
+    try {
+      candidate = await reopen(policy.readOnly, signal);
+      if (candidate.connectionId === client.connectionId || (client.canResume && !candidate.canResume)) {
+        throw new ServiceFailure("Reconnect requires a new connection with the original resume capability.");
+      }
+      // 只在新绑定和补页完整成功后交接。失败保留旧的封写视图，不能复用 /continue 或首输入。
+      const view = await loadObservation(candidate, previous.sessionId, signal, !!previous.eventEpoch);
+      signal.throwIfAborted();
+      client.close();
+      client = candidate;
+      current = view;
+      if (policy.unconfirmedCommand) admission = unknownOutcome(policy.unconfirmedCommand);
+    } finally {
+      if (candidate !== client) candidate?.close();
       binding = false;
       observe();
     }
@@ -299,12 +341,19 @@ async function createObserver(client: TerminalClient, id: string | undefined, li
     try {
       if (text.trimStart().startsWith("/")) {
         const command = parseSlashCommand(text.trim());
+        if (command?.rawName === "reconnect") {
+          if (command.args) throw new ServiceFailure("/reconnect takes no arguments.");
+          await reconnect(abortSignal);
+          return { ...render(), resetSessionProjection: true };
+        }
         if (command?.type === "known" && command.name === "fork") {
           throw new ServiceFailure("This service does not support /fork. Attach to an existing fork with /resume <sessionId>.");
         }
         if (command?.type !== "known" || command.name !== "resume") {
-          throw new ServiceFailure("Only /resume and /continue are available while attached.");
+          throw new ServiceFailure("Only /resume, /continue and /reconnect are available while attached.");
         }
+        const failure = client.failure();
+        if (failure) throw new ServiceFailure(failure);
         if (command.rawName === "continue" && command.args) {
           throw new ServiceFailure("/continue takes no arguments; use /resume <sessionId>.");
         }
@@ -332,8 +381,10 @@ async function createObserver(client: TerminalClient, id: string | undefined, li
     }
   };
   return {
+    pending: () => client.pending(),
     initialResult, getMainSessionId: () => current?.sessionId, submitPrompt, subscribeAttachment,
     slashCommands: [
+      { name: "reconnect", usage: "/reconnect", summary: "Reattach the disconnected session without replaying input" },
       { name: "resume", usage: "/resume [sessionId]", summary: "Attach to a service session" },
       { name: "continue", usage: "/continue", summary: "Attach to the latest service session" },
     ],
@@ -343,10 +394,10 @@ async function createObserver(client: TerminalClient, id: string | undefined, li
 export async function runAttachedTerminal(input: AttachmentInvocation): Promise<number> {
   const { ctx, service, options, deps, version } = input;
   const lifetime = new AbortController();
-  let client: TerminalClient | undefined;
+  let pendingCommand: TerminalClient["pending"] | undefined;
   const disconnect = () => {
     if (lifetime.signal.aborted) return;
-    const pending = client?.pending();
+    const pending = pendingCommand?.();
     lifetime.abort();
     if (pending) ctx.stderr.write(`${unknownOutcome(pending)}\n`);
   };
@@ -354,25 +405,43 @@ export async function runAttachedTerminal(input: AttachmentInvocation): Promise<
     cleanup: disconnect, process: deps.shutdownProcess, exitProcess: deps.exitProcess, abort: disconnect,
   });
   try {
-    const { workspace, id, latest, readOnly, prompt } = route(input);
-    client = await connectTerminal({
-      service, workspace, readOnly, canCreate: !id && !latest, interactive: prompt === undefined,
-      version, signal: lifetime.signal, fetcher: deps.terminalFetch,
+    const { workspace, id, latest, listOnly, readOnly, prompt } = route(input);
+    // 发现和工作区只在入口解析一次。重连不得从当前环境或最新会话重新选址。
+    const endpoint = {
+      service: { ...service }, workspace, version, signal: lifetime.signal, fetcher: deps.terminalFetch,
+    };
+    const client = await connectTerminal({
+      ...endpoint, readOnly, listOnly, canCreate: !listOnly && !id && !latest,
+      interactive: !listOnly && prompt === undefined,
     });
+    pendingCommand = client.pending;
+    const json = options.outputFormat ? options.outputFormat === "json" : options.json;
+    if (listOnly) {
+      const sessions = await client.list(lifetime.signal);
+      lifetime.signal.throwIfAborted();
+      const lines = sessions.map(({ sessionId, title }) =>
+        `${sessionId}\t${stripVTControlCharacters(title).replace(/[\r\n\t]/gu, " ")}`);
+      ctx.stdout.write(json ? `${JSON.stringify({ sessions })}\n` : lines.length ? `${lines.join("\n")}\n` : "");
+      return 0;
+    }
     const target = latest ? await latestSession(client, lifetime.signal) : id;
     if (prompt !== undefined) {
       if (target && !client.canResume) ctx.stderr.write("Service resume unavailable; reading existing projection only.\n");
       const snapshot = target ? await client.read(target, lifetime.signal, true) : undefined;
       const receipt = await client.send(snapshot?.session, prompt);
+      lifetime.signal.throwIfAborted();
       const failure = client.failure();
       if (failure) ctx.stderr.write(`${failure}\n`);
-      const json = options.outputFormat ? options.outputFormat === "json" : options.json;
       const output = json ? JSON.stringify(receipt) :
         `Service admission: ${receipt.status}; session ${receipt.sessionId}; command ${receipt.commandId}`;
       ctx.stdout.write(`${output}\n`);
       return 0;
     }
-    const observer = await createObserver(client, target, lifetime.signal);
+    const { pending, ...observer } = await createObserver(client, target, lifetime.signal,
+      (observeOnly, handshakeSignal) => connectTerminal({
+        ...endpoint, readOnly: observeOnly, handshakeSignal, canCreate: false, interactive: true,
+      }));
+    pendingCommand = pending;
     const runTui = deps.runTui ?? (await loadTuiRuntime()).runTui;
     lifetime.signal.throwIfAborted();
     return await runTui({

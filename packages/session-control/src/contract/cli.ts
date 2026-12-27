@@ -36,15 +36,13 @@ import {
   type SendToSessionResult,
 } from "#session-control/contract/results";
 
-// 规格 0.14：删除 workspace 过滤器——模型要先 ListSessions 才能拿到 workspace 引用，
-// 而它正是用来过滤 ListSessions 的，发现链循环。独立 CLI 本来也只绑定一个 workspace。
+/** 列表范围取自可信上下文；模型只指定标题查询和分页。 */
 export const cliListSessionsInputSchema = z.strictObject({ ...queryShape });
 export const cliReadSessionInputSchema = withSessionTarget(cliSessionRefSchema, {
   view: z.enum(["summary", "messages"]),
   ...paginationShape,
 });
-// 规格 0.14：删除 cwd——唯一合法值是绑定的 workspace（实现侧按 realpath 校验，不等即 forbidden），
-// 工具自己已经知道它，让模型复述只会因软链接或尾斜杠而失败。
+/** 新根使用绑定工作区的目录，不接受调用方传入 cwd。 */
 export const cliCreateSessionInputSchema = withRequestIdentity({
   prompt: promptSchema,
   model: modelSchema.optional(),
@@ -68,7 +66,7 @@ export const cliRenameSessionInputSchema = withSessionTarget(cliSessionRefSchema
 });
 export type CliListSessionsInput = z.infer<typeof cliListSessionsInputSchema>;
 export type CliCreateSessionInput = z.infer<typeof cliCreateSessionInputSchema>;
-// 端口收到的输入已由用例解析为完整引用；工具层输入另见 *InputSchema。
+// 下列业务端口类型只带解析后的完整引用；工具输入见对应 schema 的 .tool。
 export type CliReadSessionInput = ResolvedTarget<
   z.infer<typeof cliReadSessionInputSchema>,
   CliSessionRef
@@ -90,10 +88,11 @@ export type CliRenameSessionInput = ResolvedTarget<
   CliSessionRef
 >;
 
+/** 解析和读取不认领目标 runtime，也不赋予写权限。 */
 export interface CliSessionQueryPort {
-  /** 按会话 ID 在本机 CLI 会话库解析完整引用；找不到返回 undefined。不检查 owner。 */
+  /** 优先解析托管根，否则查本机会话库；找不到返回 undefined。 */
   resolveSession(ctx: CliTrustedContext, sessionId: string): Promise<CliSessionRef | undefined>;
-  /** workspace 缺席表示读本机会话库的全部根会话（仅 readAnyLocalSession 时出现）。 */
+  /** 仅 readAnyLocalSession 允许跨目录列出本机库的根会话，否则按绑定范围返回。 */
   listSessions(
     ctx: CliTrustedContext,
     input: CliListSessionsInput,
@@ -105,6 +104,7 @@ export interface CliSessionQueryPort {
     grant: AccessGrant<CliScope>,
   ): Promise<ReadSessionResult<CliSessionRef>>;
 }
+/** 写请求交给已验证的独立 CLI owner 去重和准入，不另起进程恢复未知目标。 */
 export interface CliSessionExecutionPort {
   createSession(
     ctx: CliTrustedContext,
@@ -132,6 +132,7 @@ export interface CliSessionExecutionPort {
     grant: AccessGrant<CliScope>,
   ): Promise<MutationResult>;
 }
+/** 由独立 CLI 装配注入，观察与写入须指向同一会话 owner。 */
 export interface CliSessionControlDependencies {
   access: AccessPort<CliSessionRef, CliScope>;
   sessions: CliSessionQueryPort;
@@ -139,7 +140,7 @@ export interface CliSessionControlDependencies {
   observations: OperationObservationPort<CliSessionRef, CliScope>;
   deadlines: DeadlinePort;
 }
-/** 用例入口接受工具层输入：目标会话可为完整引用或只传 sessionId。 */
+/** 独立 CLI 用例入口。普通目标接受完整引用或裸 ID；工具层另行注入写入的 requestId。 */
 export interface CliSessionControl {
   listSessions(
     ctx: CliTrustedContext,

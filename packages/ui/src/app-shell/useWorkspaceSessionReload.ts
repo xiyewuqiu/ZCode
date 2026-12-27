@@ -1,19 +1,19 @@
-import { useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
-import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useCallback, useRef, useState } from "react";
 import type { IServiceAccessor } from "@zcode/services";
 import type { ZCodeProvider } from "@zcode/shared";
 import { toast } from "@/components/ui/toast.js";
+import { prepareWorkspaceWithZCodeSessionService } from "@/hooks/useWorkspacePrepare.js";
+import { useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { useZCodeIntl } from "@/i18n/IntlProvider.js";
+import { resolveWorkspaceModelConfigSyncScope } from "@/lib/modelConfigSync.js";
 import {
   buildWorkspaceSessionReloadDraftError,
   shouldDebounceWorkspaceSessionReload,
 } from "@/lib/workspaceSessionReloadPlan.js";
-import { resolveWorkspaceModelConfigSyncScope } from "@/lib/modelConfigSync.js";
-import { prepareWorkspaceWithZCodeSessionService } from "@/hooks/useWorkspacePrepare.js";
-import { logger } from "@/logger.js";
-import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
+import { getLogErrorName, logger } from "@/logger.js";
 import { useTabStore } from "@/store/TabStoreProvider.js";
 import { isWorkspaceTab } from "@/store/tabStore.js";
+import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
 
 export function useWorkspaceSessionReload({
   intl,
@@ -51,7 +51,7 @@ export function useWorkspaceSessionReload({
       if (shouldDebounceWorkspaceSessionReload(lastReloadSessionTriggeredAtRef.current, now)) {
         // Header 与错误条都可触发 reload，会出现短时间双击/连点并发重建。
         // 这里在入口做时间窗防抖，避免并发调用 restartWorkspaceProcess 抢占同一 provider-workspace。
-        logger.info(`[App] 忽略重复 workspace session 重建请求 workspace=${workspaceAbsPath}`);
+        logger.debug("[session-lifecycle] 忽略重复的工作区会话重建请求");
         return;
       }
       lastReloadSessionTriggeredAtRef.current = now;
@@ -134,9 +134,10 @@ export function useWorkspaceSessionReload({
         zcodeSessionStore.setWorkspaceInitAttempts(workspaceAbsPath, 0, workspaceIdentity);
         zcodeSessionStore.setWorkspaceInitState(workspaceAbsPath, "ready", null, workspaceIdentity);
 
-        logger.info(
-          `[App] workspace session 重建完成 workspace=${workspaceAbsPath} provider=${provider} resumeTaskId=${resumeTaskId ?? "<none>"}`,
-        );
+        logger.info("[session-lifecycle] 工作区会话重建完成", {
+          provider,
+          resumeTaskId: resumeTaskId ?? null,
+        });
         toast(intl.formatMessage({ id: "appHeader.reloadSessionSuccess" }));
       } catch (error) {
         const reloadDraftError = buildWorkspaceSessionReloadDraftError(error, {
@@ -144,13 +145,11 @@ export function useWorkspaceSessionReload({
           provider,
         });
         const message = reloadDraftError.message;
-        logger.warn(
-          `[App] workspace session 重建失败 workspace=${workspaceAbsPath} provider=${provider}`,
-          {
-            resumeTaskId: resumeTaskId ?? null,
-            message,
-          },
-        );
+        logger.warn("[session-lifecycle] 工作区会话重建失败", {
+          provider,
+          resumeTaskId: resumeTaskId ?? null,
+          code: reloadDraftError.code,
+        });
         zcodeSessionStore.setWorkspaceInitState(
           workspaceAbsPath,
           "failed",
@@ -214,7 +213,10 @@ export function useSessionRuntimeRestart(
       .then(
         () => true,
         (error: unknown) => {
-          logger.warn("[session-lifecycle] 任务重启失败", { sessionId, error });
+          logger.warn("[session-lifecycle] 任务重启失败", {
+            sessionId,
+            errorName: getLogErrorName(error),
+          });
           toast(
             intl.formatMessage({
               id:

@@ -2,6 +2,8 @@
 
 原生 V4 handler 曾从旧协议目录获取请求鉴权投影与收尾租约，导致协议依赖方向倒置。两种入口共用这里的协议无关能力，旧协议只保留重导出以兼容存量调用方。
 
+`index.ts` 是调用入口，`contract.ts` 定义输入、结果和所有者。`execution-state.ts` 在原 record 上定位唯一的执行状态并观察实时开轮；`execution-target.ts` 捕获和复核取消目标；`turn-lease.ts` 负责 prompt 的准备、接替与收尾，只有收到 Core 启动回执才推进水位。三者共用同一实例身份，不按会话号查找替身。`residency-lease.ts` 的引用计数与轮次水位相互独立。
+
 ## V4 与 legacy 共用的执行身份与收尾边界
 
 依照[中央执行与多端接入合同](../../../../../../docs/specs/desktop-agent-evolution.md#41-中央执行与多端接入的验收合同目标非验证记录)，原 record 是执行水位和 `residencyFinalizationCount` 的唯一所有者；只有 CommandInbox / Core 决定是否启动，收尾引用不充当调度锁。单次鉴权不进入持久化 intent。
@@ -16,7 +18,7 @@ CommandInbox → 校验原 record / runtime → 同步持有收尾引用 → Cor
 ```
 
 - 同一实例只在取得 `started_turn` 后推进执行轮号；保留最新水位，不以可重复的 inputId、队列项原 admissionSeq、回滚后可复用的历史 turnNumber 或墙钟当作取消令牌。不创建第二个命令队列、运行时注册表或线上协议字段。换实例靠原对象身份隔离；执行水位不持久化、不参与历史回放。
-- `captureExecutionTarget` 在异步操作前取原目标；跨等待后若实例、轮次、Core 当前 turn、前台执行或 controller 已变化，旧取消失效。不得跨等待重新读取新 controller 执行 abort，重复取消无效。Core 的 `expectedForegroundExecutionId` 和取消 epoch 仍须校验。
+- `captureSessionExecutionTarget` 在异步操作前取原目标；跨等待后若实例、轮次、Core 当前 turn、前台执行或 controller 已变化，旧取消失效。不得跨等待重新读取新 controller 执行 abort，重复取消无效。Core 的 `expectedForegroundExecutionId` 和取消 epoch 仍须校验。
 - 已有轮次持有归因时，后续入队或拒绝不能临时覆盖它。新开始的轮次接替前先撤销旧归因；旧 completion 无权恢复旧值、广播成功/失败或触发新队列。旧实例只结算自己的引用，不按同名 session 操作替代实例。
 - ACK 不等待 TurnStarted、投影或发布。`drainSessionExecution(record)` 是安装了 V4 gateway 的宿主收尾钩子，只排空原实例已提交的工作，不等待其他会话、慢订阅者 ACK 或 CommandInbox 自己。桌面连续转发与 Web 远端快照/补帧共享这条边界；取消、失败和广播异常同样等排空结算，失败可观测，不能当成成功。重复释放不影响后轮。
 - legacy `session/send` 沿用外层同步持有的收尾引用及先 ACK 的兼容语义，Core 回执才推进同一个水位。`session/stop` 读目标后、暂停目标后分别复核；执行终态还要在异步快照生成后再判一次，不能带着新 revision 发布旧状态。
@@ -45,7 +47,8 @@ CommandInbox → 校验原 record / runtime → 同步持有收尾引用 → Cor
 
 - `readSessionExecution` 返回最后确认的不可变水位，不代表仍在运行。运行、收尾、已结算属于同一代；收尾中不阻止 Core 新准入，不用归因字段或 controller 充当租约。归还 controller 先于 ready 广播，放权晚于排空；发布和排空异常也执行同一结算。
 - 两入口准备顺序不是 Core 执行顺序。附件准备或输入历史写入会交错；早准备的回执只有在 Core 当前 turn 明确匹配且不同于已登记轮时，才能越过较新的准备序号。保留已接纳的最大准备序号，空闲后迟到的中间回执不能倒灌。重复 started、入队、拒绝不计轮。
-- 只要观察到 controller、Core turn 或前台身份换过，旧代所有取消目标都作废，标识恢复也不复活。临时准入不得覆盖 Core 在飞 turn；校验期间实时开轮则不得发送旧终态。排空途中独立启动的 compact / goal 有自己的取消目标，不受旧轮放权影响。回归见 `tests/session-execution/turn-handoff.test.ts`。
+- 只要观察到 controller、Core turn 或前台身份换过，旧代所有取消目标都作废，标识恢复也不复活。临时准入不得覆盖 Core 在飞 turn；校验期间实时开轮则不得发送旧终态。独立的 compact / goal 在旧 completion 回调之前或排空期间接替，原轮归还归因、结算均不撤销新目标。回归见 `tests/session-execution/turn-handoff.test.ts`。
+- 真实事件排空以既有 gateway 为准：`TurnComplete` 先到、前序原始事件尚缺时保持引用；补齐后等待投影提交衍生的终态写入，正常时本地出帧后归还，写入失败则按原错结算。`tests/session-execution/turn-handoff.test.ts` 串起 V4 prompt、真实乱序投影和本地订阅，不另建事件队列。
 
 主动重启先封闭新准入、取消执行，然后通过 `waitForSessionResidencyFinalization` 等待原 record 的租约归零。等待者只观察原计数，不拥有第二份生命周期状态，也不通过超时判断安全释放。
 

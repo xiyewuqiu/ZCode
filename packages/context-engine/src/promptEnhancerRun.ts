@@ -29,6 +29,7 @@ import {
 import {
   compileEnhanceEvidence,
   isEnhanceWorkspacePath,
+  probeEnhanceIndex,
   snapshotEnhanceRequest,
   type EnhanceEvidencePorts,
 } from "./promptEnhancerEvidence.js";
@@ -72,7 +73,7 @@ async function generatePrompt(
   const ports = await options.prepare(request, signal);
   signal.throwIfAborted();
   progress({ stage: "collecting_context", message: "Checking workspace index availability" });
-  const initial = await ports.readIndexStatus();
+  let initial = await probeEnhanceIndex(ports, signal);
   signal.throwIfAborted();
   let retrievalStatus: PromptEnhanceExternalRetrievalStatus | undefined;
   let sources = normalizeExternalSources(request.externalSources);
@@ -87,6 +88,10 @@ async function generatePrompt(
     sources = normalizeExternalSources([...sources, ...retrieval.sources]);
     if (retrieval.status !== "used") {
       progress({ stage: "retrieving", message: `External evidence retrieval ${retrieval.status}; continuing with local context` });
+    }
+    // 修复原因（2026-12-27）：等待外部资料会跨过关开点。发送草稿前重新核对原代，不能把新代当作重试目标。
+    if (initial !== "index_disabled" && initial !== "unavailable") {
+      initial = await probeEnhanceIndex(ports, signal);
     }
   }
   request.externalSources = sources;
@@ -134,8 +139,8 @@ async function generatePrompt(
     }
     return true;
   };
-  // 一次复核本身也可能发布降级进度。监听器能在收到 partial 时同步撤权，
-  // 所以最后一次进度之后必须再确认；状态只会单向降级，同一状态不重复发进度。
+  // 修复原因（2026-12-27）：末帧后的任何降级通知都可能同步撤权，不能只在 partial 后复核。
+  // 仅严格降级才会再次通知；状态不变或已禁用即停，不等待恢复、不重发生成请求。
   const revalidate = async (): Promise<boolean> => {
     let changed = false;
     do {
@@ -143,7 +148,7 @@ async function generatePrompt(
       signal.throwIfAborted();
       if (!reflectFallback()) return changed;
       changed = true;
-    } while (status === "partial");
+    } while (status !== "index_disabled");
     return changed;
   };
   let streamed = false;
@@ -242,11 +247,17 @@ async function generatePrompt(
     await revalidate();
     signal.throwIfAborted();
   }
-  const guarded = guard(finalText);
+  let guarded = guard(finalText);
+  if (!guarded.text.trim()) throw new EnhanceFailure("prompt_enhance_empty");
+  // 旧生成端没有真流，或探索跳直接产出终稿时，只补发一帧守卫后的正文，不伪造逐字流。
+  if (!streamed) run.deltas.push(guarded.text.trim());
+  // 修复原因（2026-12-27）：末帧监听器可同步撤权或取消。只按原候选重裁，不能把预览当新证据或二次剥离计数。
+  run.deltas.flush();
+  signal.throwIfAborted();
+  if (await revalidate()) guarded = guard(finalText);
+  signal.throwIfAborted();
   const text = guarded.text.trim();
   if (!text) throw new EnhanceFailure("prompt_enhance_empty");
-  // 旧生成端没有真流，或探索跳直接产出终稿时，只补发一帧守卫后的正文，不伪造逐字流。
-  if (!streamed) run.deltas.push(text);
   const used = collectUsedExternalSources(text, sources);
   const { tracker } = evidence;
   const metadata: PromptEnhanceResultMetadata = {
@@ -255,7 +266,7 @@ async function generatePrompt(
     groundedSymbols: [...tracker.groundedSymbols].slice(0, METADATA_LIMIT),
     lineageCommits: tracker.lineageCommits,
     usedLiveDiff: tracker.usedLiveDiff, usedVectors: tracker.usedVectors,
-    ...(tracker.usedRerank ? { usedRerank: true } : {}),
+    ...(tracker.usedRerank !== undefined ? { usedRerank: tracker.usedRerank } : {}),
     ...(tracker.usedCochange ? { usedCochange: true } : {}),
     // 只有缺字段才代表旧端未知；守卫没有剥离引用时显式写零。
     strippedCitationCount: guarded.strippedCitationCount,
@@ -359,9 +370,7 @@ export function createPromptEnhanceRunner(options: RunnerOptions) {
         if (notifying) await Promise.resolve();
         if (!owns()) return;
         const result = await Promise.race([generatePrompt(options, request, owner, startedAt), aborted]);
-        if (!result || !owns()) return;
-        owner.deltas.flush();
-        if (!owns()) return; // 最后一帧的监听器也可同步取消并重用 id。
+        if (!result || !owns()) return; // 末帧及其后置复核期间也可能取消并复用 id。
         active.delete(requestId);
         emit({ requestId, type: "done", ...result });
       } catch (error) {

@@ -12,7 +12,9 @@ export interface CliCopy {
   errors: {
     localeUnsupported(value: string): string;
   };
-  help(version: string): string;
+  /** 只翻译摘要，不在语言包里决定命令是否可用、顺序或参数。 */
+  slashCommandSummaries?: Readonly<Record<string, string>>;
+  help(version: string, slashCommands?: string): string;
 }
 
 export interface TuiCopy {

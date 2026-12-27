@@ -823,7 +823,7 @@ watcher 只提供上下文提示。真正的并发安全由 file write adapter �
 
 ### Phase 0：Protocol Baseline
 
-目标：建立最小 contracts 包、执行上下文、错误模型、事件语义和 adapter port 占位。
+目标：建立最小 contracts 包、执行上下文、错误模型、事件语义和 adapter port 边界。
 
 关键输出：
 
@@ -984,17 +984,16 @@ v2 故意不把字段和方法写死。接口应由实现反馈、失败路径�
 
 ---
 
-## 十三、当前 TODO
+## 十三、当前架构边界
 
-- [x] 建立 repo 结构（packages/contracts、adapters、bootstrap）
-- [x] 确认各层职责写入 design
-- [x] Agent Loop 子模块设计（见 `loop/architecture.md`）
-- [x] Agent Loop 实现计划（见 `loop/plan.md`）
-- [x] M1: 基础数据结构（contracts/interfaces, contracts/events）
-- [x] M2: Event 和 EventReducer
-- [x] M3: Turn 状态机
-- [x] M4: Tool Scheduler
-- [x] M5: Agent Runtime 骨架
-- [x] Tool Contract RFC（见 `tool/README.md` 的实现核对）
-- [x] Provider / Model Capability RFC 基础实现（见 `model/README.md` 的实现核对）
-- [ ] Provider Capability stable schema（network/cache/parallel tool/retry budget）
+已完成并在当前设计中落地：
+
+- repo 结构（`packages/contracts`、adapters、bootstrap）与各层职责。
+- Agent Loop 子模块设计和实现计划（见 `loop/architecture.md`、`loop/plan.md`）。
+- M1–M5：基础数据结构、Event/EventReducer、Turn 状态机、Tool Scheduler 和 Agent Runtime 骨架。
+- Tool Contract RFC（见 `tool/README.md` 的实现核对）。
+- Provider / Model Capability RFC 的基础实现（见 `model/README.md` 的实现核对）。
+
+当前仍未晋升为稳定契约、因此不能被其他模块当作可变更 API 依赖的边界只有：
+
+- Provider Capability stable schema（network、cache、parallel tool、retry budget）。

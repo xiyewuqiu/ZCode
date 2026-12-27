@@ -1,5 +1,7 @@
 # Gen UI 内联内容测高与滚动条
 
+> 状态：[Desktop guest](../../packages/desktop/src/renderer/src/plugin-sandbox/genUi.ts)已接入内容测量，禁用 SDK 自动测高以避免两条写路径（2026-12-27）。本文负责根滚动与尺寸；主题映射和展开圆角见[统一样式](./gen-ui-styles.md)。
+
 ## 行为
 
 Gen UI 根文档统一隐藏原生滚动条，不为滚动条预留宽度。只作用于 `html` 和
@@ -41,7 +43,7 @@ continuous 与手机 replayable、远端 workspace 路由保持原有边界。
 
 ## 回归矩阵
 
-现有 `node packages/desktop/scripts/gen-ui-e2e.mjs` 中追加真实 Electron 用例：
+[Electron Gen UI 夹具](../../packages/desktop/scripts/gen-ui-e2e.mjs)的回归要求：
 
 | 场景                                       | 断言                                         |
 | ------------------------------------------ | -------------------------------------------- |
@@ -54,4 +56,4 @@ continuous 与手机 replayable、远端 workspace 路由保持原有边界。
 | vh 依赖高度                                | 宿主尺寸更新不产生无限增长                   |
 | 高度超过 10000px                           | 既有上限与内容可滚动访问仍成立，移除后可收缩 |
 
-协议装配单测验证根滚动条样式位于作者内容之后，且不会注入 MCP 文档。
+另核对装配顺序：根滚动条样式位于作者内容之后，不注入 MCP 文档。

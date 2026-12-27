@@ -14,7 +14,7 @@ import type {
   BotsConfigFile,
   ZCodeAutomationBotDeliveryTarget,
 } from "@zcode/shared";
-import type { ZCodeAgentAppRuntimePreferences } from "../zcode-agent/zcodeAgent.js";
+import type { ZCodeAgentAppRuntimePreferences } from "../zcode-agent/index.js";
 
 export interface BotCreateBindCodeParams {
   botId?: string;

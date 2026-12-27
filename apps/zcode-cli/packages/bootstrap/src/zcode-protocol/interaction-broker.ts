@@ -63,18 +63,15 @@ interface RegisteredRequestOptions extends PermissionBrokerRequestOptions {
   onRegistered?: () => void;
 }
 
+/** 将审批、问答和计划确认交给同一交互登记表；registered 用于协调登记时序，不代表已获授权。 */
 export function createProtocolInteractionBroker(
   context: ZCodeProtocolAgentServerContext,
 ): PermissionBrokerPort {
   return {
     requestPermission(request, options) {
       const ready = Promise.withResolvers<void>();
-      // AskUserQuestion 先恢复持久化状态；若在恢复后才捕获连接，旧请求会在重连后误登记。
-      const registeredOptions = {
-        ...options,
-        signal: context.v4Interactions.bindOwnerSignal(options?.signal),
-        onRegistered: () => ready.resolve(),
-      };
+      // 登记表在启动恢复读取前同步绑定本代连接，保留原工具信号以识别 abort 重入。
+      const registeredOptions = { ...options, onRegistered: () => ready.resolve() };
       const requestResult =
         request.toolName === ASK_USER_QUESTION_TOOL_NAME
           ? requestUserInput(context, request, registeredOptions)
@@ -112,6 +109,9 @@ async function requestPermission(
   request: PermissionBrokerRequest,
   options?: RegisteredRequestOptions,
 ): Promise<PermissionBrokerResult> {
+  const registration = createInteractionRegistrationOptions(request, "other", context);
+  const gateway = context.v4Gateway;
+  const runtime = context.sessions?.get(registration.sessionId)?.app.runtime;
   const permissionOptions = buildProtocolPermissionOptions(request);
   // v3 反向 RPC 的选项列表：会话免确认只在 v4 投放（旧桌面回传 response 原文，认不出会话语义）。
   const legacyPermissionOptions = buildProtocolPermissionOptions({
@@ -152,29 +152,29 @@ async function requestPermission(
         : response;
     },
     {
-      ...createInteractionRegistrationOptions(request, "other"),
-      ...(!request.origin &&
-      !request.optionsPolicy &&
+      ...registration,
+      ...(runtime && typeof gateway?.waitForPermissionGrantCommit === "function" &&
+      !request.origin && !request.optionsPolicy &&
       options?.claimResponse &&
       context.deps?.sessionStore?.commitPermissionFullAccess
         ? {
-            fullAccess: async (mode, grantSignal) => {
+            fullAccess: async (mode, grantSignal, claim) => {
               if (request.approvalMode === "user-once" && mode !== "yolo")
                 throw new Error("Already in autonomous mode");
               grantSignal.throwIfAborted();
-              if (!options.claimResponse!()) throw new Error("Permission response already settled");
+              if (!claim()) throw new Error("Permission response already settled");
               // claimResponse 会同步取消 Hook，可能重入撤销本代；不能按会话名改投新 runtime。
               grantSignal.throwIfAborted();
-              const record = context.sessions.get(String(request.sessionId));
-              if (!record) throw new Error("Permission session unavailable");
-              const eventId = await record.app.runtime.grantPermissionMode(
+              if (!registration.isCurrent?.()) throw new Error("Permission session replaced");
+              const eventId = await runtime.grantPermissionMode(
                 request.requestId,
                 mode,
                 grantSignal,
               );
               // 撤销不代表已回滚；旧提交返回也不能再触发投影或放行。
               grantSignal.throwIfAborted();
-              await context.v4Gateway?.waitForPermissionGrantCommit(
+              if (!registration.isCurrent?.()) throw new Error("Permission session replaced");
+              await gateway.waitForPermissionGrantCommit(
                 String(request.sessionId),
                 eventId,
               );
@@ -183,6 +183,7 @@ async function requestPermission(
         : {}),
     },
     options?.onRegistered,
+    options?.claimResponse,
   );
   return {
     ...response,
@@ -196,15 +197,8 @@ async function requestPermission(
 }
 
 /**
- * v4 permission 应答映射：优先按 optionId 精确匹配 buildProtocolPermissionOptions
- * 合成的选项（allow_project 携带 permissionUpdates 持久化规则，不能丢）；投影侧
- * 合成的 allowAlways 语义等价 allow_project。未知 optionId 按 deny 兜底——权限
- * 语义下宁可拒绝也不放行未知应答。
- *
- * workflow Refine：该选项只在 v4 投影
- * 合成、不进 legacy 选项列表，所以在精确匹配之前特判。freeText 为空、或非
- * CreateWorkflow 工具伪造该 optionId，都落到既有 deny 兜底且不带 reasonSource——
- * 反馈升级为 user message 的通道必须只对真实用户输入开放。
+ * 取消和拒绝优先；精确匹配时保留授权更新，兼容 allowAlways 仅在有对应选项时生效。
+ * 只有创建或修改工作流时的非空 Refine 反馈才标记用户来源；不认识的选项一律拒绝。
  */
 function v4AnswerToPermissionResponse(
   answer: V4InteractionAnswer,
@@ -214,6 +208,10 @@ function v4AnswerToPermissionResponse(
   reasonSource?: PermissionBrokerResult["reasonSource"];
   sessionPermissionUpdates?: PermissionBrokerResult["sessionPermissionUpdates"];
 } {
+  // 取消/拒绝与旧选项混传时不得进入允许或持久授权分支。
+  if (answer.action === "cancel" || answer.action === "decline") {
+    return { decision: "deny", reason: buildPermissionDeniedContent(answer.freeText) };
+  }
   const refineFeedback = answer.freeText?.trim();
   if (
     (toolName === CREATE_WORKFLOW_TOOL_NAME || toolName === AMEND_WORKFLOW_TOOL_NAME) &&
@@ -281,11 +279,12 @@ export async function requestMcpElicitation(
     requestedSchema: request.requestedSchema,
   };
   const traceId = request.trace?.traceId ?? String(record.traceContext.traceId);
-  const ingestSynthetic = async (
+  const gateway = context.v4Gateway;
+  const isCurrent = () => context.sessions.get(sessionId) === record && context.v4Gateway === gateway;
+  const ingestSynthetic = (
     type: typeof SessionEventType.PermissionRequested | typeof SessionEventType.PermissionResolved,
     payload: Record<string, unknown>,
   ) => {
-    const gateway = context.v4Gateway;
     if (!gateway) return;
     const event: SessionEvent = {
       id: createEventId(),
@@ -294,22 +293,14 @@ export async function requestMcpElicitation(
       type,
       timestamp: new Date(),
       traceId: traceId as never,
-      // 只进 live 投影、不落盘：raw seq 置 0，让 v4 gateway 分配 transport 序号。
-      // 若沿用持久化高水位 +1，第二条合成事件会因 seq 不高于游标被当作重放丢弃，pending 永远清不掉。
+    // 修复原因：连续合成事件复用持久水位会丢失清除通知。传入 0，由网关分配实时投影序号。
       sequenceNumber: 0,
       payload: payload as never,
     };
     gateway.ingest(sessionId, event);
   };
-  await ingestSynthetic(SessionEventType.PermissionRequested, {
-    requestId: interactionId,
-    toolCallId,
-    toolName: MCP_ELICITATION_TOOL_NAME,
-    riskLevel: "low",
-    reason: request.message,
-    input,
-  });
-  let response: ZCodeUserInputResponse;
+  let published = false;
+  let response: ZCodeUserInputResponse | undefined;
   try {
     response = await raceClientRequestWithV4Interaction(
       context,
@@ -337,14 +328,26 @@ export async function requestMcpElicitation(
           withInteractionRequestRecovery(options, signal),
         ),
       (answer) => v4AnswerToUserInputResponse(answer),
-      { sessionId, kind: "other", turnId: request.trace?.turnId },
+      { sessionId, kind: "other", turnId: request.trace?.turnId, isCurrent },
+      () => {
+        // 发布可同步触发答复，必须先登记，不能在发布与登记之间让出执行权。
+        ingestSynthetic(SessionEventType.PermissionRequested, {
+          requestId: interactionId, toolCallId, toolName: MCP_ELICITATION_TOOL_NAME,
+          riskLevel: "low", reason: request.message, input,
+        });
+        published = true;
+      },
     );
   } finally {
-    await ingestSynthetic(SessionEventType.PermissionResolved, {
-      requestId: interactionId,
-      toolCallId,
-      decision: "allow",
-    }).catch(() => undefined);
+    if (published && isCurrent()) {
+      try {
+        ingestSynthetic(SessionEventType.PermissionResolved, {
+          requestId: interactionId, toolCallId, decision: response?.action === "accept" ? "allow" : "deny",
+        });
+      } catch (error) {
+        context.logger?.warn("Failed to clear MCP elicitation", { interactionId, error: String(error) });
+      }
+    }
   }
   if (response.action !== "accept") return { action: response.action };
   return {
@@ -369,21 +372,7 @@ async function requestUserInput(
     };
   }
 
-  // 恢复读取本身不能中止。断线立即结束 broker 等待，但直到真实读取结束都不准回收。
-  const signal = options?.signal;
-  const restored = Promise.withResolvers<V4InteractionRegistrationOptions["initialAutoResolution"]>();
-  const cancel = () => restored.reject(new ProtocolRequestError(
-    PROTOCOL_CLIENT_REQUEST_ERROR_CODES.cancelled, "Client request aborted",
-  ));
-  if (signal?.aborted) cancel();
-  else {
-    signal?.addEventListener("abort", cancel, { once: true });
-    void context.v4Interactions.withSessionWork(String(request.sessionId), () =>
-      readPersistedAutoResolution(context, request),
-    ).then(restored.resolve, restored.reject);
-  }
-  const initialAutoResolution = await restored.promise.finally(() => signal?.removeEventListener("abort", cancel));
-
+  // 恢复前先占用登记代，慢读取不能在同号新审批之后重新登记。
   const response = await raceClientRequestWithV4Interaction(
     context,
     request.requestId,
@@ -406,26 +395,18 @@ async function requestUserInput(
         zcodeUserInputResponseSchema,
         withInteractionRequestRecovery(options, signal),
       ),
-    // v4 答 AskUserQuestion：freeText/optionId 落到单题 answer 槽位
-    // （normalizeAskUserQuestionResponseContent 的 content.answer 兼容路径）；
-    // deny 落 decline。多题场景等 v4 投影建模 userInput kind 后再精确映射。
     (answer) => v4AnswerToUserInputResponse(answer),
-    createInteractionRegistrationOptions(
-      request,
-      "askUserQuestion",
-      context,
-      initialAutoResolution,
-    ),
+    createInteractionRegistrationOptions(request, "askUserQuestion", context),
     options?.onRegistered,
+    options?.claimResponse,
   );
 
   return userInputResponseToBrokerResult(request, response);
 }
 
 function v4AnswerToUserInputResponse(answer: V4InteractionAnswer): ZCodeUserInputResponse {
-  // answer.action 存在（host adapter respondElicitation 收敛路径）
-  // 时按旧 respondUserInput 语义精确直传——content 携带多题 answers/annotations，
-  // normalizeAskUserQuestionResponseContent 继续负责 schema 收敛。
+  // 显式 action 可携带多题答案和批注；旧应答只把非空自由文本当作单题答案。
+  // 兼容放行选项仅表示接受，不把选项 ID 当作用户填写的内容。
   if (answer.action) {
     return answer.action === "accept"
       ? { action: "accept", content: answer.content ?? {} }
@@ -471,8 +452,9 @@ async function requestExitPlanModeApproval(
     // v4 答 plan approval：allow 类 optionId = 批准；freeText = 计划反馈
     // （planApprovalResponseToBrokerResult 走 plan_approval_feedback deny）；否则 decline。
     (answer) => v4AnswerToPlanApprovalResponse(answer),
-    createInteractionRegistrationOptions(request, "other"),
+    createInteractionRegistrationOptions(request, "other", context),
     options?.onRegistered,
+    options?.claimResponse,
   );
 
   return planApprovalResponseToBrokerResult(response);
@@ -518,9 +500,9 @@ function withInteractionRequestRecovery(
   signal: AbortSignal,
 ): PermissionBrokerRequestOptions & { reannounceIntervalMs: number } {
   return {
-    ...options,
-    // v4 竞速：内部 signal 已级联外层 options.signal（见 raceClientRequestWithV4Interaction），
-    // v4 应答命中时经它取消悬空的反向 RPC。
+    // 传输层不持有登记或抢答能力；旧 RPC 即使忽略取消也不能直接触达 core。
+    timeoutMs: options?.timeoutMs,
+    // V4 应答胜出时只取消仍在等待的反向请求。
     signal,
     // 桌面/恢复链路里 UI 可能只从 snapshot 恢复出 pending 交互，
     // 但 host 里原 protocol id 对应的内存登记已丢失。等待用户响应期间按同一业务
@@ -640,9 +622,7 @@ function normalizeAskUserQuestionResponseContent(
     normalized.annotations = annotations;
   }
 
-  // UI 为兼容旧单题路径会同时提交 answer_0 / answer。
-  // AskUserQuestionInputSchema 是 strict，直接把这些旧字段合并回 tool input 会触发
-  // Tool input failed inputSchema validation，所以这里只保留 schema 明确允许的字段。
+  // 修复原因：旧 UI 同时提交 answer_0 和 answer，直接合入工具入参会被严格 schema 拒绝。
   return normalized;
 }
 
@@ -679,23 +659,28 @@ function normalizeAskUserQuestionAnswers(
 function createInteractionRegistrationOptions(
   request: PermissionBrokerRequest,
   kind: V4InteractionRegistrationOptions["kind"],
-  context?: ZCodeProtocolAgentServerContext,
-  initialAutoResolution?: V4InteractionRegistrationOptions["initialAutoResolution"],
+  context: ZCodeProtocolAgentServerContext,
 ): V4InteractionRegistrationOptions {
+  const sessionId = String(request.sessionId);
+  const record = context.sessions?.get(sessionId);
+  const runtime = record?.app.runtime;
+  const gateway = context.v4Gateway;
   return {
-    sessionId: String(request.sessionId),
-    // Core 已把子代理请求路由到父 session，但 turnId 仍属于真正发起审批的执行轮。
+    sessionId,
+    toolCallId: request.toolCallId,
+    // 子代理用父会话路由；只认登记时的实例，不能把旧权限投递到同名的新 runtime。
+    isCurrent: () => context.sessions?.get(sessionId) === record &&
+      record?.app.runtime === runtime && context.v4Gateway === gateway,
     ...(request.turnId ? { turnId: String(request.turnId) } : {}),
     kind,
-    ...(initialAutoResolution ? { initialAutoResolution } : {}),
-    ...(kind === "askUserQuestion" && context
+    ...(kind === "askUserQuestion"
       ? {
+          restoreAutoResolution: () => readPersistedAutoResolution(context, request),
           onAutoResolutionUpdated: async (autoResolution) => {
-            const record = context.sessions?.get(String(request.sessionId));
-            if (!record) return;
+            if (!record || !runtime) return;
             try {
               await context.v4Interactions.withSessionWork(String(request.sessionId), () =>
-                record.app.runtime.recordUserInputAutoResolutionUpdate({
+                runtime.recordUserInputAutoResolutionUpdate({
                   interactionId: request.requestId,
                   toolCallId: request.toolCallId,
                   autoResolution,
@@ -737,8 +722,10 @@ async function readPersistedAutoResolution(
       .filter((entry) => {
         const data = isRecord(entry.data) ? entry.data : {};
         return (
+          entry.sessionID === request.sessionId &&
+          data.turnId === request.turnId &&
           data.interactionId === request.requestId &&
-          String(data.toolCallId ?? "") === String(request.toolCallId)
+          data.toolCallId === request.toolCallId
         );
       })
       .sort((left, right) => right.time.updated - left.time.updated)[0];

@@ -255,6 +255,21 @@ describe("PersistentCommandIndex", () => {
     expect(loadSession).toHaveBeenCalledTimes(2);
   });
 
+  it("迟到的接纳 ACK 不是已执行证明，不能冲掉取消、失败或结果未知", async () => {
+    const target = { workspacePath: "/repo" };
+    const key = { sessionId: "s", commandId: "input" };
+    for (const reasonCode of ["fault.command.inputCancelled", "fault.command.executionFailed", "fault.command.outcomeUnknown"]) {
+      const failed = { ...ack(key.commandId), status: "failed" as const, reasonCode };
+      const index = new PersistentCommandIndex({
+        loadSession: async () => ({ ...target, facts: { discarded: [failed] } }),
+      });
+      await index.record(target, key.sessionId, "timeline", {
+        ...ack(key.commandId), result: { type: "inputAccepted", inputId: key.commandId, delivery: "queue" },
+      });
+      await expect(index.lookup("timeline", key)).resolves.toEqual(failed);
+    }
+  });
+
   it("读取失败不缓存，恢复后可重试", async () => {
     let attempts = 0;
     const index = new PersistentCommandIndex({

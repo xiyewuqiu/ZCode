@@ -460,10 +460,20 @@ const commandEnvelopeFieldsSchema = z.object({
   // 客户端时钟，仅遥测；服务端不用于任何裁决。
   issuedAt: timestampSchema,
 });
-// 反向绑定只发生在指定父会话的两种派生命令；旧端不发关联号，仍按原命令准入。
+// 修复原因（2026-12-27）：编辑后显式改发侧聊也会物化 child。只认本次声明，不从正文猜测；
+// 这里只校验关联号的适用范围，完整 payload 与行目标 CAS 仍由 parseCommandEnvelope 校验。
 export const commandEnvelopeSchema = commandEnvelopeFieldsSchema.refine(
-  ({ type, sessionId, residentChildBindingId }) => residentChildBindingId === undefined ||
-    (sessionId !== null && (type === "forkAssistant" || type === "createSelectionSideSession")),
+  ({ type, sessionId, residentChildBindingId, payload }) => {
+    if (residentChildBindingId === undefined) return true;
+    if (sessionId === null) return false;
+    if (type === "forkAssistant" || type === "createSelectionSideSession") return true;
+    return (
+      type === "editUserQuery" &&
+      typeof payload === "object" && payload !== null && !Array.isArray(payload) &&
+      "replacementKind" in payload && Object.hasOwn(payload, "replacementKind") &&
+      payload.replacementKind === "createSelectionSideSession"
+    );
+  },
   { path: ["residentChildBindingId"], message: "Child binding requires a parent and a child command" },
 );
 export type CommandEnvelope = z.infer<typeof commandEnvelopeSchema>;
@@ -548,7 +558,8 @@ export const commandResultSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("editUserQuery"),
-    // fork 仅保留旧 ACK 解码兼容；新 editUserQuery 不再生成 child session。
+    // 修复原因（2026-12-27）：fork 仅兼容旧 ACK；编辑派生只在有父会话且显式声明
+    // replacementKind 为 createSelectionSideSession 时允许携带绑定号，不从 disposition 推断。
     disposition: z.enum(["rewind", "fork", "blocked"]),
     sessionId: z.string().min(1),
     replacementKind: replacementInputKindSchema.optional(),

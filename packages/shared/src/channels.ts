@@ -7,7 +7,10 @@ import type {
 } from "./index.js";
 import type { AppSettings, Locale } from "./protocol.js";
 import type { StorageCleanRequest, StorageCleanResult, StorageUsageSnapshot } from "./storage.js";
-import type { RendererHeapSample } from "./validation.js";
+import type {
+  DesktopPrepareProjectWorkspaceIpcRequest,
+  RendererHeapSample,
+} from "./validation.js";
 import type {
   ExtensionNotificationClick,
   ExtensionNotificationPayload,
@@ -234,6 +237,8 @@ export const PlatformChannels = {
   RequestSourceSettingsAttachment: "zcode:request-source-settings-attachment",
   /** 取消当前窗口正在进行中的远程连接 */
   CancelPendingRemoteConnection: "zcode:cancel-pending-remote-connection",
+  /** Renderer → Main：按项目意图准备当前窗口的 Desktop continuous workspace。 */
+  PrepareProjectWorkspace: "zcode:prepare-project-workspace",
   /** Renderer → Main：绑定远程 logical session 的 canonical workspace context */
   BindRemoteWorkspaceSessionContext: "zcode:bind-remote-workspace-session-context",
   /** 释放当前窗口里的远程 session */
@@ -822,6 +827,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.CancelPendingRemoteConnection]: {
     request: CancelPendingRemoteConnectionRequest;
     response: void;
+  };
+  [PlatformChannels.PrepareProjectWorkspace]: {
+    request: DesktopPrepareProjectWorkspaceIpcRequest;
+    response: import("./validation.js").HostPreparedProjectWorkspace;
   };
   [PlatformChannels.BindRemoteWorkspaceSessionContext]: {
     request: BindRemoteWorkspaceSessionContextRequest;

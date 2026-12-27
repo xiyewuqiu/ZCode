@@ -17,6 +17,12 @@ object RemoteControlUrlPolicy {
         "http://10.0.2.2:3030/", "http://10.0.2.2:5173/",
     )
 
+    // 整串匹配原始查询；不解码、不允许多个目标，也不接受网页请求交互权限。
+    private val observationQuery = Regex("attach=[A-Za-z0-9_-]{1,256}")
+
+    internal fun isObservation(url: String): Boolean = BuildConfig.DEBUG &&
+        url.substringBefore('?') in debugWebRoots && observationQuery.matches(url.substringAfter('?', ""))
+
     fun resolve(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
@@ -44,13 +50,31 @@ object RemoteControlUrlPolicy {
     fun resolveNavigation(entryUrl: String, uri: Uri): String? {
         val entry = resolveWebUrl(entryUrl) ?: return null
         val next = resolve(uri) ?: return null
-        if (entry in debugWebRoots || next in debugWebRoots) return next.takeIf { it == entry }
-        val source = Uri.parse(entry)
-        val target = Uri.parse(next)
-        return next.takeIf {
-            source.scheme.equals(target.scheme, ignoreCase = true) &&
-                source.encodedAuthority.equals(target.encodedAuthority, ignoreCase = true)
+        // 修复原因（2026-12-27）：同源跳转也能剥掉观察条件；独立页的入口和目标必须整串相等。
+        if (entry in debugWebRoots || next in debugWebRoots || isObservation(entry) || isObservation(next)) {
+            return next.takeIf { it == entry }
         }
+        return next.takeIf { sameOrigin(Uri.parse(entry), Uri.parse(next)) }
+    }
+
+    /** 仅比较已通过 resolve 的原生入口；省略默认端口不能让已清理的配对参数再次加载。 */
+    internal fun sameEntry(first: String, second: String): Boolean {
+        val source = Uri.parse(first)
+        val target = Uri.parse(second)
+        return sameOrigin(source, target) && source.encodedPath == target.encodedPath &&
+            source.encodedQuery == target.encodedQuery && source.encodedFragment == target.encodedFragment
+    }
+
+    // WebView 会省略默认端口，按实际 origin 比较；不改变获准地址中的配对参数。
+    private fun sameOrigin(source: Uri, target: Uri): Boolean =
+        source.scheme.equals(target.scheme, ignoreCase = true) &&
+            source.host.equals(target.host, ignoreCase = true) &&
+            effectivePort(source) == effectivePort(target)
+
+    private fun effectivePort(uri: Uri): Int = when {
+        uri.port != -1 -> uri.port
+        uri.scheme.equals("https", ignoreCase = true) -> 443
+        else -> 80
     }
 
     private fun resolveWebUrl(raw: String): String? {
@@ -58,6 +82,7 @@ object RemoteControlUrlPolicy {
             // 整串匹配，不丢弃 query、fragment 或 userinfo 后再放行。
             val root = raw.removeSuffix("/") + "/"
             if (root in debugWebRoots) return root
+            if (isObservation(raw)) return raw
         }
         return raw.takeIf(::isHostedRemote)
     }

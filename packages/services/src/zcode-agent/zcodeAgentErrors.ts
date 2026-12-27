@@ -12,11 +12,13 @@ export class ZCodeAgentMcpStatusModeUnsupportedError extends Error {
   }
 }
 
+// RPC 反序列化后不再保证 Error 原型，只比较稳定的 code，不匹配名称或文案。
+function hasAgentErrorCode(error: unknown, code: string): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
+}
+
 export function isZCodeAgentMcpStatusModeUnsupportedError(error: unknown): boolean {
-  if (!error || typeof error !== "object") {
-    return false;
-  }
-  return (error as { code?: unknown }).code === ZCODE_AGENT_MCP_STATUS_MODE_UNSUPPORTED_ERROR_CODE;
+  return hasAgentErrorCode(error, ZCODE_AGENT_MCP_STATUS_MODE_UNSUPPORTED_ERROR_CODE);
 }
 
 export const ZCODE_AGENT_MODEL_SELECTION_BASIS_UNSUPPORTED_ERROR_CODE =
@@ -35,9 +37,5 @@ export class ZCodeAgentModelSelectionBasisUnsupportedError extends Error {
 }
 
 export function isZCodeAgentModelSelectionBasisUnsupportedError(error: unknown): boolean {
-  return (
-    !!error &&
-    typeof error === "object" &&
-    (error as { code?: unknown }).code === ZCODE_AGENT_MODEL_SELECTION_BASIS_UNSUPPORTED_ERROR_CODE
-  );
+  return hasAgentErrorCode(error, ZCODE_AGENT_MODEL_SELECTION_BASIS_UNSUPPORTED_ERROR_CODE);
 }
