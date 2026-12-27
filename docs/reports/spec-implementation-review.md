@@ -1,6 +1,6 @@
-# S4-3 规格与实现对照复核（Wave 3.3）
+# S4-3 规格与实现对照复核（Wave 3.5）
 
-静态取证：2026-12-27 13:53:18–13:56:57 UTC。基线为 `4ff5b3d7`（HEAD）加当时未提交的 S1–S3 工作树，含未跟踪的拆分文件，不等同于该提交自身。本轮对照四个拆分入口的状态归属和关键分支，复核模型目录回执、外部 API 合同及 S3-4 回执。C3-A 仍为部分，C7-5 仍为已实现；未逐项重审的场景沿用 Wave 3.2 静态判定。**静态已实现不等于 Verify、E2E、instrumentation 或真机通过。**
+2026-12-28（UTC+8），取证基线为 `ae0a8215` 加本轮未提交的工作树。复核范围为 C3 挂接、C6 关闭、C8 末帧、模型候选与旧导出；其余沿用 Wave 3.3 的静态判定。`52134630806` 仅覆盖原提交，不覆盖本轮修复。**静态已实现不等于 Verify、E2E、instrumentation 或真机通过。**
 
 ## 口径与统计
 
@@ -11,7 +11,7 @@
 | local-central-service.md:51–56 | 6 | 1 | 5 | 0 |
 | multi-surface-attach.md:33–37,58–62 | 5 | 3 | 2 | 0 |
 | command-admission.md:185–199 | 12 | 9 | 3 | 0 |
-| indexing-enhancer-v3.md:46–51 | 6 | 5 | 1 | 0 |
+| indexing-enhancer-v3.md:46–52 | 7 | 6 | 1 | 0 |
 | source-authority-reconnect.md:84–89 | 6 | 2 | 4 | 0 |
 | cross-window-takeover.md:137–143,144 | 8 | 5 | 3 | 0 |
 | external-api-control-plane.md:169–180 | 12 | 10 | 2 | 0 |
@@ -19,9 +19,9 @@
 | context-economics.md:161–167 | 7 | 4 | 3 | 0 |
 | agent-team-runtime.md:147–152 | 6 | 2 | 4 | 0 |
 | shared-wire-validation.md:7,26–32 | 8 | 7 | 1 | 0 |
-| **合计** | **89** | **60** | **29** | **0** |
+| **合计** | **90** | **61** | **29** | **0** |
 
-按规格实际列出的验收行计数：Team 将 AT01–24 合写为六组，没有人为拆分编号；共享 wire 单列内部恢复事件一条和七条可重复验收。若仅计后者七条，则总数 88，已实现 59、部分 29、缺失 0。C3 两张表按同 ID 合并；补充合同落实到原行。**已实现**指主要判定分支可静态对应；**部分**指已有实现但仍有具体子条件或跨端链未证实，不直接认定为缺陷；**缺失**指场景没有实现入口。零缺失不说明所有子条件均满足。
+按规格实际列出的验收行计数：Team 将 AT01–24 合写为六组，没有人为拆分编号；共享 wire 单列内部恢复事件一条和七条可重复验收。若仅计后者七条，则总数 89，已实现 60、部分 29、缺失 0。C3 两张表按同 ID 合并；补充合同落实到原行。**已实现**指主要判定分支可静态对应；**部分**指已有实现但仍有具体子条件或跨端链未证实，不直接认定为缺陷；**缺失**指场景没有实现入口。零缺失不说明所有子条件均满足。
 
 行号从 1 起。路径前缀：`D` = `packages/desktop/src`，`S` = `packages/services/src`，`Z` = `S/zcode-agent`，`W` = `packages/web/src`，`U` = `packages/ui/src`，`X` = `packages/server/src/external-api`，`P` = `packages/shared/src`，`E` = `packages/context-engine/src`，`K` = `apps/zcode-cli/packages/core/src`，`B` = `apps/zcode-cli/packages/bootstrap/src`，`V` = `B/zcode-protocol-v4`，`T` = `apps/zcode-cli/packages/cli/src/terminal-attachment`。后文可沿用已定义的文件别名。
 
@@ -57,17 +57,17 @@
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
-| W1 冷挂接 | 已实现 | `W/session-attach/index.ts:17–50`、`W/main.tsx:88–91` 拒非根、未知参数和非法目标；`Web:49–97,394–427` 按原值匹配，单次 existing-only 定向读取；`T/controller.ts:53–81` 固定目标。 |
-| W2 观察、拒写仍可读 | 部分 | `W/platform/webAttachmentSession.ts:40–102`、`Web:151–215,256–274,424–434`、`U/v4/SessionPane.tsx:708,4156–4221,4747–4753`、`T/client.ts:404–447` 有代理和写守卫；`W/main.tsx:441–454` 现按 ready attach 的当前 attachment 与未撤销 signal 放行交互，普通 Root 仍单独检查 connect attempt signal；旧对话框、拖放、审批等所有手势零写尚未逐路证实。 |
+| W1 冷挂接 | 已实现 | `W/session-attach/index.ts:17–50`、`W/main.tsx:88–110,188–195` 区分普通与定向入口。`Web:32–62` 由 `W/session-attach/controller.ts:156–170` 与普通连接入口共用，拒绝 server-info 关键字段首尾空白。`Web:446–457` 仍先校验形状，再逐字比对原始 row；不是本轮新加的路由校验。 |
+| W2 观察、拒写仍可读 | 部分 | `W/platform/webAttachmentSession.ts:40–102`、`U/v4/SessionPane.tsx:708,4156–4221,4747–4753`、`T/client.ts:404–447` 有代理和写守卫；`W/main.tsx:281–286,454–461` 按 ready attach 的当前 attachment 与未撤销 signal 放行交互，普通 Root 仍单独检查 connect attempt signal；旧对话框、拖放、审批等所有手势零写尚未逐路证实。 |
 | W3 断线、缺口与旧 ACK | 已实现 | `packages/client/src/session-attach/controller.ts:60–134,157`、`W/main.tsx:358–424,485` 绑定当前代；`T/client.ts:297–365,453–484`、`T/controller.ts:271–301` 重建游标与连接，不补造 epoch、不重送原输入。 |
-| C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查。按 S3-4 回执复核 `Android/MainActivity.kt:65–118,137–140,158–185,201–209`、`Android/ui/RemoteControlApp.kt:600–624`：入口与当前位置分存，恢复按入口复核；无位置失败页不从 `entryUrl` 回填，显示错误后直接返回，不自动加载、不可重试。非法 `data` 不回退 `EXTRA_TEXT`，`ACTION_MAIN` 不选目标。`AndroidTest/ExampleInstrumentedTest.kt:78–96,266–319` 含连续两次保存恢复及 Intent 断言，未执行。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知不携带 URL；正式包全入口、通知唤回与旋转交错仍缺真机证据。Web attach 屏障证据为 `W/main.tsx:441–454`；renderer service-port ACK 证据为 `D/renderer/main.tsx:310–327`，ACK 前复核 session 登记、pageHidden 和 SDK close state。 |
+| C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查。按 S3-4 回执复核 `Android/MainActivity.kt:65–118,137–140,158–185,201–209`、`Android/ui/RemoteControlApp.kt:600–624`：入口与当前位置分存，恢复按入口复核；无位置失败页不从 `entryUrl` 回填，显示错误后直接返回，不自动加载、不可重试。非法 `data` 不回退 `EXTRA_TEXT`，`ACTION_MAIN` 不选目标。`AndroidTest/ExampleInstrumentedTest.kt:78–96,266–319` 含连续两次保存恢复及 Intent 断言，未执行。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知不携带 URL；正式包全入口、通知唤回与旋转交错仍缺真机证据。Web attach 屏障证据为 `W/main.tsx:281–286,454–461`；renderer service-port ACK 证据为 `D/renderer/src/main.tsx:310–327`，ACK 前复核 session 登记、pageHidden 和 SDK close state。 |
 | T 终端 | 已实现 | `T/client.ts:143–162,211–266,283–322,383–411,441–484`、`T/controller.ts:53–81,239–243,271–301` 校验工作区与种类，明确 failed 不作 unknown，未知只查原键，重连保留只读屏障；`T/client.ts:376–395,429–452` 进一步接受以原 `commandId` 明确确认但缺少 `inputId` 的 failed ACK，并保持已知失败，不进入查证/unknown。 |
 
 ### C3 S3-4 收口增量（2026-12-27）
 
-- `packages/web/src/main.tsx:195–204,441–454`：定向 attach 不再要求页面 Root connect attempt signal 与 SDK attachment signal 相等；只有当前 attachment、controller `ready` 且 signal 未撤销时视为可交互，普通 Root 保留原 signal 检查；手动恢复策略不会被 offline 回调改回 automatic。
-- `packages/web/src/platform/webAttachment.ts:121–148`、`packages/web/src/platform/webAttachmentSession.ts:97–103`：session route RPC 逐字核对路径、identity 与 `remoteSessionId`，拒绝 alias、缺 endpoint 和 trim 后改变 canonical key 的 identity。
-- `apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts:376–395,429–452`：失败 ACK 在 strict success schema 前按原 `commandId`/sessionId 复核；无 `inputId` 但明确 failed 的回执按已知业务失败封写，不查证为 unknown。
+- `packages/web/src/main.tsx:196–205,281–286,454–461`：定向 attach 不再要求页面 Root connect attempt signal 与 SDK attachment signal 相等；只有当前 attachment、controller `ready` 且 signal 未撤销时视为可交互，普通 Root 保留原 signal 检查；手动恢复策略不会被 offline 回调改回 automatic。
+- `packages/web/src/platform/webAttachment.ts:153–180`、`packages/web/src/platform/webAttachmentSession.ts:97–103`：session route RPC 逐字核对路径、identity 与 `remoteSessionId`，拒绝 alias、缺 endpoint 和 trim 后改变 canonical key 的 identity。
+- `apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts:405–411,453–479`：失败 ACK 在 strict success schema 前按原 `commandId`/sessionId 复核；无 `inputId` 但明确 failed 的回执按已知业务失败封写，不查证为 unknown。
 - `packages/desktop/src/renderer/src/main.tsx:310–327`：远端 service-port 登记后、ready ACK 前重新核对 store 中仍是同一 session、页面未隐藏且 SDK connection 未 closing/closed；失败则撤销登记并关闭连接，不发送 ACK。
 
 静态审计未运行仓库脚本、测试、构建、类型检查、Lint、freshness 或安装依赖；未做 git mutation。Android 真机/正式包入口与通知恢复、Web/CLI 全手势写 RPC、跨端 replay frame 运行时交错仍未在本次范围内证实，不宣称已验证通过。
@@ -103,6 +103,7 @@
 | 4 错身份、断连 | 已实现 | `Enhance:125–173,327–349`、`Run:144–157,247–257` 校验身份及端点，失权不继续交付旧证据。 |
 | 5 有界正文与截断 | 已实现 | `Enhance:197–240,304` 以同一 readTextFile 的 offset、bytesRead、totalBytes 与 truncated 判定前缀。 |
 | 6 删除排空时启用新代 | 已实现 | `Context:316–349` 在排队前读取目标，`Context:189–219`、`Engines:275–320,396–401` 撤权并等 retired 借用，`E/indexRegistry.ts:214–235,262–285` 锁内再验目标与 enabled；有新代则拒绝，不执行目录删除和旧零值发布。 |
+| 7 末帧分发时取消、同号重开 | 已实现 | `Run:292–330,335–390` 每帧冻结订阅代，分发 `delta/progress` 前核对原 Run；终态先排入原投递序列，旧回调不能取消后继。`E/CONTRACT.md:42–46` 与既有 `prompt-enhancer-v2.test.ts:1295–1354` 要求一致。此行是新增验收项，不是新运行时行为，也不替代场景 2 的全链路验证。 |
 
 ## 5. Source 与重连（C9）
 
@@ -194,7 +195,7 @@
 | AT01–06 父子登记、错父、冷恢复、seed、移除 | 部分 | `Tasks:674–706,826–855`、`Team:177–191,338–458,586–593`、`Runner:174–232`、`runner-foreground.ts:98–136` 登记与历史分离；V4 seed 和关闭移除全链未闭合。 |
 | AT07–12 版本、冲突与恢复中替换 | 已实现 | `Tasks:344–389,522–576,674–688`、`Team:177–191,338–458,633` 检查原登记、作用域、版本与 member/child collision。 |
 | AT13–18 waiter、park、回滚、stale patch | 部分 | `Tasks:706–768,808–855`、`Runner:338`、`runner-lifecycle.ts:551–579`、`runner-messages.ts:264–299` 按登记等待和回滚；非法时间、park/unpark 与同名换代的组合未证齐。 |
-| AT19–20 owner close、硬退出 | 部分 | `Team:458,586–593` 将遗留运行事实投影为 lost；`Runner:440–465` 有停止、排空与错误汇总，owner close 抛错后只清原代的异常收尾未完全核对。 |
+| AT19–20 owner close、硬退出 | 部分 | `K/runtime/agent-runtime.ts:405,507–529` → `K/runtime/methods/subagent.ts:126–129,183,820` → `Team:435–473`：沿用同一 registry，先停 owner，再仅对原登记中仍 active 的成员标记 lost。拒绝原因即使为 `undefined` 也保留，重试不再次收集成员。`K/../tests/agent-team.test.ts:869–944` 覆盖错误、替代登记与历史恢复；尚未证明 `Runner:440–465` 在所有停止失败、重试与替换交错下都只触及原代。 |
 | AT21–22 同步重入、迟到终态和 Windows 冷恢复 | 部分 | `Tasks:768–826,855–889`、`runner-settlement.ts:39–58,360–378,518–566`、`Team:338–458` 有发布与原件复核；Windows 冷恢复和同步重入交错未完全串证。 |
 | AT23–24 声明版本、冲突、依赖与回滚 | 已实现 | `Team:95–107,204–241`、`Tasks:365–421`、`runner-lifecycle.ts:551–579`、`runner-messages.ts:277–299` 按执行代和版本更新文件/依赖，Windows 折叠大小写，准备失败回滚原件。 |
 
@@ -214,6 +215,13 @@
 | 5 run lease 与远端 Hook | 已实现 | `P/task-realtime-core.ts:124–132,221,307–311,373`、`Bus:298–326,374–405,480,539–560` 检查 workspace key、run/trace、Hook 身份与原 Host 对象。 |
 | 6 Source 描述符与端口 | 部分 | `P/validation.ts:813–852,883–886`、`P/source-server/contracts.ts:347–357`、`Remote:313–362,492–534` 校验新句柄、代以及实际 attachment；首连可省 workspace 与绑定后强制要求的全部消息形状未核完。 |
 | 7 导出与扩展兼容 | 已实现 | `Legacy:143–145,227–251`、`P/zcode-protocol-v4/core.ts:8`、`P/zcode-protocol-v4/toolDisplay.ts:10,144` 同源版本和 display schema，Map 隔离原型名；`X/types.ts:47–62,86–92` 仍使用 shape、extend、omit 和 safeExtend。 |
+
+## Wave 3.5 跨范围复核（2026-12-28）
+
+- **权限与工具目录。** `docs/mcp-async-tool-catalog-cache.md:100–113` → `U/settings/McpSettingsSection.tsx:728–755,850–896`：点击时用唯一的 `mcpStore` 绑定并读取；排队、回包和收尾都核对当前操作。旧 A 不能在 B 中再发校验或重置按钮。`U/store/mcpStore.ts:298–312,355–384` 同键合并读取的服务换代、权限收窄后的实时可见性与 A→B→A 仍需运行验证。
+- **Provider。** `docs/model-provider-remote-model-discovery.md` RMD01–03 → `U/settings/model-provider-section/ProviderCardSections.tsx:584–770`：预览关闭、离开或入口撤回后旧回执失效；候选可选性来自最新模型成员，拉取与导入互斥，写入仍走原入口。未执行交互用例，不据此宣称全部 Provider 能力一致。
+- **导出。** `assertSourceServerAttachment`、`SourceServerGenerationGuard` 和 `SessionAccessNotice` 已退役。现有 `packages/server/src/source-server/transportAdapter.ts` 消费 generation 校验，`U/v4/SessionPane.tsx` 经 `U/session-resident/index.ts` 使用 `SessionResidentAccessNotice`，不新增兼容入口。
+- **保留项。** C5 旧 RPC 与封写、C9 多端恢复、C10 跨窗口换代未获新的完整交错证据。Owner、执行登记、补帧与命令准入继续走各自原有路径；仅基于静态抽核，不推断运行结果。
 
 ## 跨范围与保留结论
 

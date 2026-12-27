@@ -138,8 +138,8 @@ async function resolveMainBranch(
   workingDirectory: string,
   signal: AbortSignal | undefined,
 ): Promise<string | undefined> {
-  // 修复原因（2026-12-27）：Git 不可用、超时或配置损坏时，原逻辑仍把失败伪装成 main；
-  // 只有远端主分支查询明确成功（含明确不存在的退出码）后，才允许使用 main 的兼容默认值。
+  // 修复原因（2026-12-28）：候选引用均不存在只说明没有可验证的主分支，不能据此宣告 main。
+  // 查询故障直接省略；仅在 show-ref 确认远端跟踪引用存在时发布候选名。
   const remoteHeadResult = await execGitNoThrow(
     ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
     workingDirectory,
@@ -163,7 +163,7 @@ async function resolveMainBranch(
     if (result.code !== 1) return undefined;
   }
 
-  return "main";
+  return undefined;
 }
 
 async function resolveGitUser(

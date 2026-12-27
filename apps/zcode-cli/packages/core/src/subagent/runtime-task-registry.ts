@@ -444,11 +444,12 @@ export class RuntimeAgentTeam {
           if (member?.status === "running") pending.push(this.captureExecution({ ...member, sessionId: member.childSessionId }));
         }
       }
-      let closeFailure: unknown;
+      // 修复原因（2026-12-28）：owner 可用 undefined 拒绝，不能把拒绝原因当作关闭成功的标记。
+      let closeFailure: { reason: unknown } | undefined;
       try {
         await port.close?.();
       } catch (error) {
-        closeFailure = error;
+        closeFailure = { reason: error };
       }
       const cleanupFailures: unknown[] = [];
       for (const execution of pending) {
@@ -464,9 +465,9 @@ export class RuntimeAgentTeam {
           cleanupFailures.push(error);
         }
       }
-      if (closeFailure !== undefined) {
-        if (cleanupFailures.length) throw new AggregateError([closeFailure, ...cleanupFailures], "Agent team close failed");
-        throw closeFailure;
+      if (closeFailure) {
+        if (cleanupFailures.length) throw new AggregateError([closeFailure.reason, ...cleanupFailures], "Agent team close failed");
+        throw closeFailure.reason;
       }
       if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Agent team member cleanup failed");
     };

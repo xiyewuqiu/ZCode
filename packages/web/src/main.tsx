@@ -33,6 +33,7 @@ import {
 import {
   bindWebAttachment,
   createWebPlatform,
+  hasExactServerRemoteInfoValues,
   prepareWebAttachment,
   WebTargetChangedError,
   webTarget,
@@ -98,8 +99,8 @@ document.title = "ZCode";
 
 const platform = createWebPlatform();
 const wsUrl = `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/ws`;
-// 物理代、Initialize 等待和 pending RPC 都由 SDK 管理；不缓存或改绑旧 services。
-const access = createSurfaceServiceAccess({ kind: "websocket", url: wsUrl });
+// 修复原因（2026-12-28）：仅普通工作台创建此槽；定向页由 controller 独占，无效链接不建槽。
+const access = sessionLink === undefined ? createSurfaceServiceAccess({ kind: "websocket", url: wsUrl }) : undefined;
 // 只描述页面类型，不从 UA 推断角色、连接地址、工作区或投递模式。
 const clientKind = /\bZCodeAndroid\//.test(navigator.userAgent)
   ? "mobileApp"
@@ -309,13 +310,13 @@ function disconnect(notice: ConnectionNotice): void {
     }
   } else if (requiresRefresh(notice) || notice === "remote.error.bindSessionMissing") {
     recovery = "reload";
-    access.dispose();
+    access?.dispose();
     attached = undefined;
   } else {
     recovery = notice === "remote.status.offline" || notice === "remote.status.failed"
       ? "automatic"
       : "manual";
-    access.disconnect();
+    access?.disconnect();
   }
   retired?.abort();
   if (!current && !page.signal.aborted) render(notice);
@@ -338,6 +339,7 @@ async function connect(): Promise<void> {
       attached = next;
       return render();
     }
+    if (!access) return disconnect("remote.status.failed");
     const response = await fetch("/api/server-info", {
       cache: "no-store",
       mode: "same-origin",
@@ -361,6 +363,11 @@ async function connect(): Promise<void> {
           ? "remote.error.authenticationUnsupported"
           : "remote.status.failed",
       );
+    }
+    // 修复原因（2026-12-28）：schema 的 trim 结果不能代表 Source 原值；
+    // 先拒绝被归一化的设备/工作区回包，再生成当前代 target。
+    if (!hasExactServerRemoteInfoValues(payload)) {
+      return disconnect("remote.status.failed");
     }
     const target = webTarget(info.data, attached?.target, sessionLink);
     const connection = await (attached ? access.reconnect() : access.connect());
@@ -497,7 +504,7 @@ window.addEventListener("pagehide", (event) => {
   // BFCache 保留树与恢复监听，真正离开才卸载。两条路径都不调用停止/释放会话的 RPC。
   if (!event.persisted) {
     if (sessionLink) attachController?.dispose();
-    else access.dispose();
+    else access?.dispose();
     root.unmount();
     attached = undefined;
   }

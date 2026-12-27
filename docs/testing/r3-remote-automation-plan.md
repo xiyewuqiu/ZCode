@@ -160,7 +160,7 @@ ZCODE_E2E_MANUAL_REVIEW=1 pnpm --filter @zcode/desktop test:e2e -- --spec './tes
 | H1 运行清单与资源管理 | WDIO runId、SSH helper、CLI verifier                  | alias 标准解析、独占 target、能力探测、build receipt、账号类别与请求记录；缺材料时明确 BLOCKED                            |
 | H2 产品连接与生命周期 | SSH dialog、cold reconnect pending                    | 显式选择本地下载、R3 Supervisor/Core PID 身份、断线代理、跨窗口/项目控制；不直接注入“已连接”状态                          |
 | H3 同步与模型 oracle  | case-local replay、SSH reverse tunnel                 | 远端 Store 摘要/Registry readiness、实际 provider/model/body、syncId/generation；barrier 控制流和同步，未匹配 fail-closed |
-| H4 Mobile/live 编排   | dev:web-remote-control、现有 attachment 合同          | 移动 browser 配对、真实 relay、独立断线；实际模型请求含辅助/重试均记录，不设人为消耗上限，鉴权值不进记录                  |
+| H4 Mobile/live 编排   | 历史 Web Remote Control 开发入口（已移除，不作为当前复用项）、现有 attachment 合同 | 移动 browser 配对、真实 relay、独立断线；实际模型请求含辅助/重试均记录，不设人为消耗上限，鉴权值不进记录                  |
 | H5 记录与审计         | reporter、Electron window recorder、failure artifacts | 成功代表录像/关键截图、远端日志窗口、每步 JSONL、首次失败保留、前后数据对账、cleanup 审计、HTML/Markdown 汇总             |
 
 H3 通过真实 SSH reverse tunnel 将远端模型请求送到受控响应服务；控制 SSH 连接与模型回放 tunnel 分离。断开 UI SSH 不应意外停止模型响应服务，否则无法证明远端任务独立继续。正式配置同步和远端 Agent 执行必须经过产品链路，禁止直接写目标配置后声称同步通过。

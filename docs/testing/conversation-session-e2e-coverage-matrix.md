@@ -32,7 +32,7 @@ SRA03–05 先于 SRA01–02 注册：[执行通道](../specs/session-resident-a
 - SAC05 仅 pending interaction/command 不增加显示计数，但不能判空；端到端未验。
 - SAC06 pending / 未运行：SRA03 观察队列推进；BGV01 在零原生窗口时才释放 `EXPLICIT` 第二道文件屏障，重开前从原文件读到 `EXPLICIT_THIRD_no_newline`。未知探测、无人审批、排空后仅回收一次未实跑。
 - SAC07 pending / 未运行：BGV01 原 Host PID、Bash PID、sessionId、workId 和输出路径保持，重挂后无额外主请求；SRA01/03 分别验只读/可写原窗 reload。仅走 `activate`，不是托盘/第二实例实测；崩溃、投递失败及探测代际竞争未在桌面执行。
-- SAC08 pending / 未运行：`packages/desktop/test/sessionResidentAttach.test.ts` 的 Hub 断言包括读路由阻塞探测、最后退订回执后唤醒、探测中新 acquire 先通知 `onRetainedHostRouted` 再发 `owner-subscribe`。`sessionResidentTakeover.test.ts` 的接管握手拒绝重绑保留原 owner。这些是定向源码，不是 Main 撤销探测或 CLI 空闲的 E2E 证据。
+- SAC08 pending / 未运行：以下仅为退役单测的历史记录。`retired:packages/desktop/test/sessionResidentAttach.test.ts` 的 Hub 断言包括读路由阻塞探测、最后退订回执后唤醒、探测中新 acquire 先通知 `onRetainedHostRouted` 再发 `owner-subscribe`。`retired:packages/desktop/test/sessionResidentTakeover.test.ts` 的接管握手拒绝重绑保留原 owner。这些是定向源码，不是 Main 撤销探测或 CLI 空闲的 E2E 证据。
 - SAC09 未覆盖：托盘隐藏/退出、显式确认清理及重开与回收竞争。
 
 ## 2026-11-12 对话与会话候选转正

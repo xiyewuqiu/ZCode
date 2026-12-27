@@ -81,7 +81,8 @@ describe("runtime recovery checkpoint shares the journal transaction", () => {
     const checkpoint = await entries();
     expect(checkpoint).toMatchObject([{ data: {
       journalSeq: latest().lastSeq, assistantMessageId: assistantId, assistantStatus: "open",
-      parts: [{ partId: "tool-part", toolCallId: "read", tool: "Read", status: "running" }],
+      // 修复原因（2026-12-28）：检查点保存的是带前缀的部件 ID，不是创建部件时的种子。
+      parts: [{ partId: createPartId("tool-part"), toolCallId: "read", tool: "Read", status: "running" }],
       usage: [{ toolCallId: "read", tool: "Read", status: "running", approval: "requested", readOnly: true }],
     } }]);
     expect(latest().entries.at(-1)?.ops.map(({ kind }) => kind)).toEqual(["tool_usage.put", "session_entry.put"]);

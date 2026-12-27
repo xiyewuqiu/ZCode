@@ -157,6 +157,69 @@ async function fixture(
   };
 }
 
+type ForkFixtureStore = Awaited<ReturnType<typeof createSqliteSessionStore>>;
+
+type ForkFixtureInternals = {
+  db: DatabaseSync;
+  journal: { deleteSession: (sessionID: string) => void };
+};
+
+function seedLegacyOrderedMessages(store: ForkFixtureStore, sessionID: string, count: number): void {
+  const { db, journal } = store as unknown as ForkFixtureInternals;
+  const insertMessage = db.prepare(`
+    insert into message (id, session_id, time_created, time_updated, data, sequence)
+    values (?, ?, ?, ?, ?, ?)
+  `);
+  const insertPart = db.prepare(`
+    insert into part (id, message_id, session_id, time_created, time_updated, data, sequence)
+    values (?, ?, ?, ?, ?, ?, ?)
+  `);
+  db.exec("begin immediate");
+  try {
+    // 该用例只验证 fork 的 SQL 分批复制和旧库 NULL sequence 排序；逐条走
+    // saveMessage/savePart 会为每一行各开一次 journal 事务，540 次事务把夹具本身拖过 30 秒。
+    // 在同一连接的一次事务中物化等价旧库行，再清掉这批夹具专属 journal 基线，下一次产品写入
+    // 会按当前完整 SQLite 投影重新建立基线，不绕过 commitForkFromSource 的真实路径。
+    for (let index = 0; index < count; index++) {
+      const id = `ordered-${index}`;
+      const created = count - index;
+      insertMessage.run(
+        id,
+        sessionID,
+        created,
+        created,
+        JSON.stringify({
+          role: "user",
+          time: { created },
+          agent: "build",
+          tools: {},
+          modelSelection: { providerId: "provider", modelId: "model" },
+        }),
+        index + 1,
+      );
+      insertPart.run(
+        `text-${index}`,
+        id,
+        sessionID,
+        created,
+        created,
+        JSON.stringify({ type: "text", text: String(index) }),
+        0,
+      );
+    }
+    db.prepare("update message set sequence=null where id in ('ordered-1', 'ordered-2')").run();
+    db.prepare(
+      `delete from local_setting
+       where scope='session' and scope_id=? and namespace='session-journal' and key='projection'`,
+    ).run(sessionID);
+    db.exec("commit");
+  } catch (error) {
+    if (db.isTransaction) db.exec("rollback");
+    throw error;
+  }
+  journal.deleteSession(sessionID);
+}
+
 describe("SQLite fork from source", () => {
   it("locks the source through planning and leaves the child independent after commit", async () => {
     const f = await fixture();
@@ -446,27 +509,7 @@ describe("SQLite fork from source", () => {
   it("preserves ordering across SQL batches including legacy null sequences", async () => {
     const f = await fixture();
     try {
-      for (let index = 0; index < 270; index++) {
-        const id = `ordered-${index}` as never;
-        await f.store.saveMessage({
-          id,
-          sessionID: parentId,
-          role: "user",
-          time: { created: 270 - index },
-          agent: "build",
-          tools: {},
-        });
-        await f.store.savePart({
-          id: `text-${index}` as never,
-          sessionID: parentId,
-          messageID: id,
-          type: "text",
-          text: String(index),
-        });
-      }
-      const raw = new DatabaseSync(f.dbPath);
-      raw.exec("update message set sequence=null where id in ('ordered-1', 'ordered-2')");
-      raw.close();
+      seedLegacyOrderedMessages(f.store, String(parentId), 270);
       const before = await f.store.messages({ sessionID: parentId });
       const db = (f.store as unknown as { db: DatabaseSync }).db;
       const prepare = db.prepare.bind(db);

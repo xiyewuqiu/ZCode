@@ -1106,6 +1106,13 @@ describe("Node file and context adapters", () => {
       await runGit(dir, ["add", "tracked.txt"]);
       await runGit(dir, ["commit", "-m", "second commit"]);
 
+      // 修复原因（2026-12-28）：本地分支叫 main 不能证明远端主分支；用本地跟踪引用提供可验证的证据。
+      const localOnly = await adapter.resolveGitContext({ workingDirectory: dir });
+      expect(localOnly.gitBranch).toBe("main");
+      expect(localOnly).not.toHaveProperty("gitMainBranch");
+      await runGit(dir, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+      await runGit(dir, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+
       await writeFile(join(dir, "tracked.txt"), "dirty\n");
       await writeFile(join(dir, "untracked.txt"), "new file\n");
 
@@ -1204,7 +1211,8 @@ describe("Node file and context adapters", () => {
       await mkdir(nested);
       const snapshot = await adapter.resolveContextSources({ workingDirectory: nested });
       expect(snapshot.envInfo.gitBranch).toBe("topic/no-commits");
-      expect(snapshot.envInfo.recentCommits).toEqual([]);
+      // 修复原因（2026-12-28）：未出生分支可读符号引用，但 log 失败不是成功读到空列表。
+      expect(snapshot.envInfo).not.toHaveProperty("recentCommits");
     } finally {
       await rm(dir, { force: true, recursive: true });
     }
@@ -1236,13 +1244,13 @@ describe("Node file and context adapters", () => {
       await runGit(worktree, ["checkout", "--orphan", "topic/unborn-worktree"]);
       const snapshot = await adapter.resolveContextSources({ workingDirectory: worktree });
       expect(snapshot.envInfo.gitBranch).toBe("topic/unborn-worktree");
-      expect(snapshot.envInfo.recentCommits).toEqual([]);
+      expect(snapshot.envInfo).not.toHaveProperty("recentCommits");
     } finally {
       await rm(dir, { force: true, recursive: true });
     }
   });
 
-  it("uses the main branch fallback when origin HEAD is unavailable", async () => {
+  it("omits the main branch when the repository has no origin refs", async () => {
     const dir = await mkdtemp(join(tmpdir(), "zcode-context-git-main-fallback-"));
     const adapter = createNodeContextSourceAdapter({ env: { SHELL: "/bin/zsh" } });
 
@@ -1264,7 +1272,9 @@ describe("Node file and context adapters", () => {
       });
 
       expect(snapshot.envInfo.gitBranch).toBe("feature-only");
-      expect(snapshot.envInfo.gitMainBranch).toBe("main");
+      expect(snapshot.envInfo).not.toHaveProperty("gitMainBranch");
+      expect(snapshot.envInfo.gitStatus).toBe("clean");
+      expect(snapshot.envInfo.gitStatusLines).toStrictEqual([]);
     } finally {
       await rm(dir, { force: true, recursive: true });
     }

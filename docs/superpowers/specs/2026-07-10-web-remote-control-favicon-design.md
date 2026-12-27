@@ -34,9 +34,9 @@
 
 ## 验证
 
-- 在现有 `packages/web/test/webRemoteControlBootstrapShell.test.ts` 中增加回归断言，确认入口 HTML 内嵌 `public/logo/icons/32x32.png` 的 data URL favicon。
-- 断言 Web favicon 与桌面 App ICO 的二进制内容一致，防止误用 Material Icons 中同名的通用文件图标。
-- 在旧 root build scripts 测试中曾增加回归断言，确认入口 HTML 内嵌 `public/logo/icons/32x32.png` 的 data URL favicon。
+- 历史验收目标是检查入口 HTML 内嵌 `public/logo/icons/32x32.png` 的 data URL favicon；当前树已移除该独立远控入口和对应测试，不能据此声称当前已通过。
+- 历史验收目标是比较 Web favicon 与桌面 App ICO 的二进制内容，防止误用 Material Icons 中同名的通用文件图标；当前树已移除该独立远控入口和对应测试，不能据此声称当前已通过。
+- 旧 root build scripts 的历史验收只用于确认本地复制链接继续采用 Vite root base，覆盖 `/remote` SPA 路由行为；该项不属于 favicon 断言，相关入口已退役。
 - 运行 Web 定向测试、`pnpm typecheck` 和 `pnpm lint`。
 - 执行带非根 base 的 Web 构建，确认输出 HTML 保留 base 无关的 data URL favicon，且传统 `favicon.ico` 文件进入构建产物。
 

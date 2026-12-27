@@ -511,6 +511,8 @@ const stagedExamples = [
   { filePath: "sample.lua", symbolName: "stageLuaFunction", kind: "function", source: "function stageLuaFunction() end" },
 ];
 
+// 打包探针契约（code-index-v3 §2.7、§6.1）：完整、Dart 缺件、Dart 错件各用一个冷进程；
+// 每轮在同一内存索引中解析六种语言与 Markdown，再逐一检索。限制编译并发，不拆库或复用上轮结果。
 async function prepareStagedProbe(root: string) {
   const workspace = resolve(root, "workspace");
   await mkdir(workspace);
@@ -528,15 +530,27 @@ async function prepareStagedProbe(root: string) {
         import { createContextEngine } from "./src/index.ts";
         const workspacePath = resolve("workspace");
         const warnings = [];
-        const engine = createContextEngine({ logger: { debug() {}, warn(message) { warnings.push(message); } } });
+        // execFile 失败时会附带 stderr，原生崩溃也能定位到最后进入的阶段；stdout 只传结果。
+        const phase = (name) => process.stderr.write(
+          "[staged-parser:" + process.argv[2] + "] " + name + " maxRSS=" + process.resourceUsage().maxRSS + " KiB\\n",
+        );
+        // 修复原因（2026-12-28）：引擎默认可并发处理六个文件，链接队列和解析器池都在 grammar 编译之后。
+        // 探针只验发行资产，串行冷加载，避免六种 grammar 的编译工作集叠加。
+        const engine = createContextEngine({
+          concurrency: 1,
+          logger: { debug() {}, warn(message) { warnings.push(message); } },
+        });
         try {
+          phase("refresh");
           await engine.refresh(workspacePath);
           const results = {};
           for (const query of ${JSON.stringify(stagedExamples.map(({ symbolName }) => symbolName))}) {
+            phase("query " + query);
             results[query] = await engine.queryContext({ workspacePath, query });
           }
           process.stdout.write(JSON.stringify({ status: engine.getStatus(workspacePath), results, warnings }));
         } finally {
+          phase("dispose");
           await engine.dispose();
         }
       `,
@@ -552,10 +566,15 @@ async function prepareStagedProbe(root: string) {
   return entryFile;
 }
 
-async function expectStagedIndex(entryFile: string, dartDegraded: boolean) {
+async function expectStagedIndex(entryFile: string, dartAsset: "intact" | "missing" | "swapped") {
   // 每个状态用独立进程和空内存库，防止上轮解析成功的 grammar Promise 或旧符号代答。
+  const dartDegraded = dartAsset !== "intact";
   const cwd = dirname(entryFile);
-  const { stdout } = await promisify(execFile)(process.execPath, ["--no-global-search-paths", entryFile], {
+  // 修复原因（2026-12-28）：Node 24 的探针报过 Zone OOM，原生栈未指明具体 grammar。
+  // 串行加载仍允许后台优化大函数（如 Swift 的深嵌套分支）。仅此子进程用 Liftoff 基线编译，
+  // 保留真实 WASM 编译、链接和执行，不让额外的优化编译占用验收资源。
+  const args = ["--no-global-search-paths", "--liftoff-only", entryFile, dartAsset];
+  const { stdout } = await promisify(execFile)(process.execPath, args, {
     cwd,
     env: { ...process.env, NODE_OPTIONS: "", GIT_CEILING_DIRECTORIES: cwd },
     timeout: 10_000,
@@ -889,21 +908,21 @@ describe("desktop runtime manifest pruning", () => {
       await stageContextEngineAssets({ contextEngineRoot, nodeModulesDir, stripSourcemaps: (source: string) => source });
       const entryFile = await prepareStagedProbe(root);
       await verifyContextEngineAssets(nodeModulesDir, { entryFile });
-      await expectStagedIndex(entryFile, false);
+      await expectStagedIndex(entryFile, "intact");
 
       const dart = resolve(vendored, GRAMMAR_WASM_FILES.dart);
       await rm(dart);
       await expect(verifyContextEngineAssets(nodeModulesDir, { entryFile })).rejects.toThrow(
         /missing runtime asset .*tree-sitter-dart\.wasm/i,
       );
-      await expectStagedIndex(entryFile, true);
+      await expectStagedIndex(entryFile, "missing");
 
       // 错件本身是有效 WASM，单做 WebAssembly.validate 会误放行。
       await copyFile(resolve(vendored, GRAMMAR_WASM_FILES.kotlin), dart);
       await expect(verifyContextEngineAssets(nodeModulesDir, { entryFile })).rejects.toThrow(
         /WASM SHA-256 mismatch .*tree-sitter-dart\.wasm/i,
       );
-      await expectStagedIndex(entryFile, true);
+      await expectStagedIndex(entryFile, "swapped");
     } finally {
       await rm(root, { force: true, recursive: true });
     }

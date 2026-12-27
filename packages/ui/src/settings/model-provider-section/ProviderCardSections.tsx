@@ -2,6 +2,8 @@
 import {
   useCallback,
   useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -579,57 +581,99 @@ export function ProviderModelsSection({
   // ── 远程模型拉取 ──────────────────────────────────────────────
   // 只做「预览 + 勾选 + 逐个走既有 onAddModel」：不新建保存通道，
   // 已配置的模型不会被覆盖，用户手填的自定义模型也不会丢。
-  const [remoteFetchState, setRemoteFetchState] = useState<"idle" | "loading">("idle");
+  const [remoteOperation, setRemoteOperation] = useState<"idle" | "loading" | "importing">("idle");
   const [remoteFetchError, setRemoteFetchError] = useState<string | null>(null);
   const [remoteEndpoint, setRemoteEndpoint] = useState("");
-  // 面板是否打开用独立状态表达：远程返回 0 个模型时列表也是空的，
-  // 只看 candidates.length 会把「拉取成功但没有模型」误当成「还没拉过」而不给任何反馈。
-  const [remotePanelOpen, setRemotePanelOpen] = useState(false);
-  const [remoteCandidates, setRemoteCandidates] = useState<RemoteModelCandidate[]>([]);
+  // null 表示关闭；空数组表示拉取成功但没有候选。
+  const [remoteEntries, setRemoteEntries] = useState<
+    Omit<RemoteModelCandidate, "alreadyConfigured">[] | null
+  >(null);
   const [remoteSelected, setRemoteSelected] = useState<ReadonlySet<string>>(new Set());
-  const [remoteImporting, setRemoteImporting] = useState(false);
+  const canFetchRemoteModels = onFetchRemoteModels !== undefined;
+  const inFlight = useRef<{ configuredIds: ReadonlySet<string> } | null>(null);
+
+  // 修复原因（2026-12-28）：拉取期间仍可手动添加模型。已配置标记只从最新成员派生，
+  // 请求仅引用同一份成员投影，以返回时的可选数量决定默认勾选，不冻结点击时的列表。
+  const configuredIds = useMemo(() => new Set(models.map((model) => model.modelId)), [models]);
+  const remoteCandidates = useMemo(
+    () => (remoteEntries ?? []).map((entry) => ({
+      ...entry,
+      alreadyConfigured: configuredIds.has(entry.modelId),
+    })),
+    [configuredIds, remoteEntries],
+  );
+  useLayoutEffect(() => {
+    if (inFlight.current) inFlight.current.configuredIds = configuredIds;
+    setRemoteSelected((current) => {
+      if (!current.size || !models.some((model) => current.has(model.modelId))) return current;
+      const next = new Set(current);
+      for (const id of configuredIds) next.delete(id);
+      return next;
+    });
+  }, [configuredIds, models]);
+
+  // 修复原因（2026-12-28）：刷新时可以关闭已有预览；旧请求不能重开面板、覆盖错误，
+  // 也不能在 finally 里解除后续操作的忙碌状态。供应商切换由父级 providerId key 卸载。
+  const closeRemotePicker = useCallback(() => {
+    inFlight.current = null;
+    setRemoteOperation("idle");
+    setRemoteEntries(null);
+    setRemoteSelected(new Set());
+    setRemoteEndpoint("");
+    setRemoteFetchError(null);
+  }, []);
+  useLayoutEffect(() => {
+    if (!canFetchRemoteModels) closeRemotePicker();
+    return () => {
+      inFlight.current = null;
+    };
+  }, [canFetchRemoteModels, closeRemotePicker]);
 
   const handleFetchRemoteModels = useCallback(async () => {
-    if (!onFetchRemoteModels || remoteFetchState === "loading") return;
-    setRemoteFetchState("loading");
+    if (!onFetchRemoteModels || inFlight.current) return;
+    const request = { configuredIds };
+    inFlight.current = request;
+    setRemoteOperation("loading");
     setRemoteFetchError(null);
     try {
       const result = await onFetchRemoteModels();
+      if (inFlight.current !== request) return;
       if (!result.success) {
         // 拉取失败只报错，不清空面板：上一轮结果和用户的勾选仍是有效工作，
         // 为一次失败的网络请求丢掉已选项是更大的损失。
         setRemoteFetchError(result.error.message);
         return;
       }
-      const existing = new Set(models.map((model) => model.modelId));
-      const candidates: RemoteModelCandidate[] = result.models.map((entry) => ({
+      const candidates = result.models.map((entry) => ({
         modelId: entry.modelId,
         displayName: entry.displayName,
-        alreadyConfigured: existing.has(entry.modelId),
         ...(entry.contextWindow !== undefined ? { contextWindow: entry.contextWindow } : {}),
         ...(entry.supportsImage !== undefined ? { supportsImage: entry.supportsImage } : {}),
       }));
       setRemoteEndpoint(result.endpoint);
-      setRemoteCandidates(candidates);
-      setRemotePanelOpen(true);
+      setRemoteEntries(candidates);
       // 默认勾选策略随候选规模变化：
       //
       // 候选少（拉的是某家自己的网关）时，全选是新模型最可能的意图；
       // 候选多（openrouter 这类聚合商动辄三百多个）时，全选等于把用户从没听过
       // 的模型全塞进配置——那既拖慢列表也让「用不用这个模型」这件事失去意义。
       // 这种情况默认不选，让用户用搜索自己挑。
-      const newCandidates = candidates.filter((item) => !item.alreadyConfigured);
+      const newCandidates = candidates.filter((item) => !request.configuredIds.has(item.modelId));
       setRemoteSelected(
         newCandidates.length > AUTO_SELECT_LIMIT
           ? new Set()
           : new Set(newCandidates.map((item) => item.modelId)),
       );
     } catch (error) {
+      if (inFlight.current !== request) return;
       setRemoteFetchError(error instanceof Error ? error.message : String(error));
     } finally {
-      setRemoteFetchState("idle");
+      if (inFlight.current === request) {
+        inFlight.current = null;
+        setRemoteOperation("idle");
+      }
     }
-  }, [models, onFetchRemoteModels, remoteFetchState]);
+  }, [configuredIds, onFetchRemoteModels]);
 
   const toggleRemoteCandidate = useCallback((modelId: string) => {
     setRemoteSelected((current) => {
@@ -654,16 +698,8 @@ export function ProviderModelsSection({
     });
   }, []);
 
-  const closeRemotePicker = useCallback(() => {
-    setRemotePanelOpen(false);
-    setRemoteCandidates([]);
-    setRemoteSelected(new Set());
-    setRemoteEndpoint("");
-    setRemoteFetchError(null);
-  }, []);
-
   const confirmRemoteModels = useCallback(async () => {
-    if (remoteImporting) return;
+    if (!canFetchRemoteModels || inFlight.current) return;
     const targets = remoteCandidates.filter(
       (item) => !item.alreadyConfigured && remoteSelected.has(item.modelId),
     );
@@ -671,7 +707,9 @@ export function ProviderModelsSection({
       closeRemotePicker();
       return;
     }
-    setRemoteImporting(true);
+    const request = { configuredIds };
+    inFlight.current = request;
+    setRemoteOperation("importing");
     try {
       // 批量入口优先：一次事务写完所有选中项。逐个添加会让每个模型都触发一次
       // 完整 Registry 重建——远程列表常有几十个模型，串行添加就是几十次重建，
@@ -679,48 +717,57 @@ export function ProviderModelsSection({
       if (onAddModels) {
         try {
           await onAddModels(targets.map((target) => target.modelId));
-          closeRemotePicker();
+          if (inFlight.current === request) closeRemotePicker();
           return;
         } catch {
           // 批量写入失败时退回逐个模式，让每个模型各自承担错误定位，
           // 用户能看清到底哪个没加进去，而不是整批静默失败。
         }
       }
-      // 逐个添加：走既有 onAddModel，让每个模型都得到完整校验与错误定位。
-      // 一个失败不阻断其余，最后统一汇报。
+      // 逐个添加：不重复添加已由 Host 发布的成员，离开原卡片后也不再发起补写。
       const failed: string[] = [];
       for (const target of targets) {
+        if (inFlight.current !== request) return;
+        if (request.configuredIds.has(target.modelId)) continue;
         try {
           await onAddModel({ ...createEmptyModel(), modelId: target.modelId });
         } catch {
           failed.push(target.modelId);
         }
       }
-      if (failed.length > 0) {
+      if (inFlight.current !== request) return;
+      // 修复原因（2026-12-28）：后续添加期间 Host 可能已确认早先的失败项，不能再次选中或提示重试。
+      const retryIds = failed.filter((id) => !request.configuredIds.has(id));
+      if (retryIds.length > 0) {
         setRemoteFetchError(
           intl.formatMessage(
             { id: "settings.modelProvider.fetchRemoteModels.partialFailure" },
-            { models: failed.join(", ") },
+            { models: retryIds.join(", ") },
           ),
         );
         // 失败的留在列表里让用户重试，成功的不再显示。
-        setRemoteCandidates((current) =>
-          current.filter((item) => failed.includes(item.modelId) || item.alreadyConfigured),
+        const retry = new Set(retryIds);
+        setRemoteEntries((current) =>
+          current?.filter((item) => retry.has(item.modelId) || configuredIds.has(item.modelId)) ?? null,
         );
-        setRemoteSelected(new Set(failed));
+        setRemoteSelected(retry);
       } else {
         closeRemotePicker();
       }
     } finally {
-      setRemoteImporting(false);
+      if (inFlight.current === request) {
+        inFlight.current = null;
+        setRemoteOperation("idle");
+      }
     }
   }, [
+    canFetchRemoteModels,
     closeRemotePicker,
+    configuredIds,
     intl,
     onAddModel,
     onAddModels,
     remoteCandidates,
-    remoteImporting,
     remoteSelected,
   ]);
 
@@ -739,12 +786,12 @@ export function ProviderModelsSection({
               size="default"
               className="rounded-lg"
               data-testid={TID_MODEL_PROVIDER_FETCH_REMOTE_BUTTON}
-              disabled={remoteFetchState === "loading"}
+              disabled={remoteOperation !== "idle"}
               // 拉取期间把忙碌状态暴露给辅助技术，而不是只靠图标旋转。
-              aria-busy={remoteFetchState === "loading"}
+              aria-busy={remoteOperation === "loading"}
               onClick={() => void handleFetchRemoteModels()}
             >
-              {remoteFetchState === "loading" ? (
+              {remoteOperation === "loading" ? (
                 <LoaderCircle
                   data-icon="inline-start"
                   className="animate-spin"
@@ -778,7 +825,7 @@ export function ProviderModelsSection({
           {remoteFetchError}
         </p>
       ) : null}
-      {remotePanelOpen ? (
+      {canFetchRemoteModels && remoteEntries !== null ? (
         <RemoteModelPicker
           endpoint={remoteEndpoint}
           candidates={remoteCandidates}
@@ -787,8 +834,8 @@ export function ProviderModelsSection({
           onToggleAll={toggleAllRemoteCandidates}
           onCancel={closeRemotePicker}
           onConfirm={() => void confirmRemoteModels()}
-          saving={remoteImporting}
-          loading={remoteFetchState === "loading"}
+          saving={remoteOperation === "importing"}
+          loading={remoteOperation === "loading"}
         />
       ) : null}
       {models.length > 0 ? (

@@ -5,7 +5,7 @@
  * Manages MCP server configuration in the settings page.
  * Supports the unified ZCode Agent MCP source backed by settings directories.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertToZCodeAgentMcpServer } from "@zcode/shared";
 import {
   TID_MCP_OPEN_AUTHORIZATION_BUTTON,
@@ -725,6 +725,16 @@ export function McpSettingsSection({
   const lastPendingMcpOAuthAuthorizationRefreshRef =
     useRef<McpOAuthAuthorizationPendingRefresh | null>(null);
   const lastAutoStatusListRefreshKeyRef = useRef("");
+  const [refreshingStatusList, setRefreshingStatusList] = useState(false);
+  const manualRefreshRef = useRef<symbol | null>(null);
+  // 修复原因（2026-12-28）：切换目标再切回时工作区键会相同，旧刷新不能继续校验或结束新按钮的忙碌态。
+  useLayoutEffect(() => {
+    setRefreshingStatusList(false);
+    return () => {
+      manualRefreshRef.current = null;
+    };
+  }, [activeWorkspaceKey, activeWorkspacePath, parentScopeKey, remoteSessionId, scopeFilter, services.mcpSyncService]);
+
   const requestMcpServerStatusList = useCallback(
     async (options?: {
       mcpServers?: ZCodeAgentMcpServer[];
@@ -734,9 +744,11 @@ export function McpSettingsSection({
       const trigger = options?.trigger ?? "auto";
       const requestedWorkspaceKey = activeWorkspaceKey;
       const requestedInput = latestStatusListRefreshInputRef.current;
+      const manualRefresh = trigger === "manual" ? manualRefreshRef.current : null;
       // 队列 runner 和 in-flight response 都可能跨 workspace 生命周期；
       // active/store/readiness 三个 key 必须仍一致，才能发送请求或合并结果。
       const getCurrentRefreshWorkspaceKey = () => {
+        if (manualRefresh && manualRefreshRef.current !== manualRefresh) return "";
         const latest = latestStatusListRefreshInputRef.current;
         return latest.activeWorkspaceKey === latest.storeWorkspaceKey &&
           latest.configReadyWorkspaceKey === latest.activeWorkspaceKey
@@ -794,8 +806,8 @@ export function McpSettingsSection({
             error: error instanceof Error ? error.message : String(error),
             workspacePath: requestedWorkspacePath,
           });
-          if (trigger === "manual") {
-            // Bugfix：手动刷新失败过去只进日志，用户看到的仍是旧状态且毫无提示。
+          // 修复原因（2026-12-28）：旧目录的校验失败仍记日志，但不能给新目录弹出错误提示。
+          if (trigger === "manual" && isRequestCurrent()) {
             const message = error instanceof Error ? error.message : String(error);
             toast(intl.formatMessage({ id: "settings.mcp.refreshFailed" }, { error: message }), {
               durationMs: 8_000,
@@ -835,36 +847,43 @@ export function McpSettingsSection({
     ],
   );
 
-  const [refreshingStatusList, setRefreshingStatusList] = useState(false);
-  // 刷新按钮过去点了没有任何可见反馈——请求可能被 guard 静默丢弃，也可能在飞行中。
-  // 这里统一：先确保配置已加载，再以 manual 触发发一次请求，期间按钮进入 loading 态。
   const handleManualRefresh = useCallback(async () => {
-    if (refreshingStatusList) return;
+    if (!activeWorkspacePath || manualRefreshRef.current) return;
+    const operation = Symbol("manual-mcp-refresh");
+    manualRefreshRef.current = operation;
     setRefreshingStatusList(true);
     try {
-      await loadMcpFromUserDirectory();
-      if (activeWorkspacePath && !mcpConfigReadyWorkspaceKey) {
-        const loaded = await ensureLoadedForWorkspace(
-          activeWorkspacePath,
-          services.mcpSyncService,
-          activeWorkspaceIdentity,
-          cacheAuthorityKey,
-        );
-        const state = useMcpStore.getState();
-        const loadedWorkspaceKey = `${state.currentAuthorityKey?.trim() || "workspace"}\0${state.currentWorkspaceIdentity?.trim() || state.currentProjectPath}`;
-        if (loaded && loadedWorkspaceKey === activeWorkspaceKey) {
-          setMcpConfigReadyWorkspaceKey(activeWorkspaceKey);
-          // ref 只在 render 时同步；这里补写一次，否则同一 tick 内紧接着的请求仍会
-          // 因为 config-not-ready 被跳过，用户就得再点一次刷新。
-          latestStatusListRefreshInputRef.current = {
-            ...latestStatusListRefreshInputRef.current,
-            configReadyWorkspaceKey: activeWorkspaceKey,
-          };
-        }
+      // 修复原因（2026-12-28）：ensure 已包含目录重读；先读再 ensure 会让迟到的旧操作重新绑定旧目录。
+      const loaded = await ensureLoadedForWorkspace(
+        activeWorkspacePath,
+        services.mcpSyncService,
+        activeWorkspaceIdentity,
+        cacheAuthorityKey,
+      );
+      if (!loaded || manualRefreshRef.current !== operation) return;
+      const state = useMcpStore.getState();
+      const loadedWorkspaceKey = `${state.currentAuthorityKey?.trim() || "workspace"}\0${state.currentWorkspaceIdentity?.trim() || state.currentProjectPath}`;
+      if (
+        loadedWorkspaceKey !== activeWorkspaceKey ||
+        state.currentProjectPath !== activeWorkspacePath ||
+        state.currentDirectoryService !== (services.mcpSyncService ?? null)
+      ) {
+        return;
       }
+      setMcpConfigReadyWorkspaceKey(activeWorkspaceKey);
+      // 同一 tick 发起校验时，React 可能尚未渲染刚刚确认的 store 绑定和就绪态。
+      latestStatusListRefreshInputRef.current = {
+        ...latestStatusListRefreshInputRef.current,
+        configReadyWorkspaceKey: activeWorkspaceKey,
+        storeWorkspaceKey: loadedWorkspaceKey,
+        isConfigLoaded: state.isConfigLoaded,
+      };
       await requestMcpServerStatusList({ trigger: "manual" });
     } finally {
-      setRefreshingStatusList(false);
+      if (manualRefreshRef.current === operation) {
+        manualRefreshRef.current = null;
+        setRefreshingStatusList(false);
+      }
     }
   }, [
     activeWorkspaceIdentity,
@@ -872,9 +891,6 @@ export function McpSettingsSection({
     activeWorkspacePath,
     cacheAuthorityKey,
     ensureLoadedForWorkspace,
-    loadMcpFromUserDirectory,
-    mcpConfigReadyWorkspaceKey,
-    refreshingStatusList,
     requestMcpServerStatusList,
     services.mcpSyncService,
   ]);

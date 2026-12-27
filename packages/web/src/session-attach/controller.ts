@@ -16,6 +16,7 @@ import {
 } from "@zcode/shared";
 import {
   bindWebAttachment,
+  hasExactServerRemoteInfoValues,
   prepareWebAttachment,
   WebTargetChangedError,
   webTarget,
@@ -159,6 +160,11 @@ export function createWebSessionAttachController(
       if (serverRemoteAnonymousInfoSchema.safeParse(payload).success) {
         throw new WebSessionAttachError("authentication", "Authentication is required for this service.");
       }
+      throw new WebSessionAttachError("invalidTarget", "The service target is invalid.");
+    }
+    // 修复原因（2026-12-28）：serverRemoteInfoSchema 会 trim 路径、身份和设备字段；
+    // 先核对原响应，禁止 schema 归一化后把另一条工作区线路伪装成当前目标。
+    if (!hasExactServerRemoteInfoValues(payload)) {
       throw new WebSessionAttachError("invalidTarget", "The service target is invalid.");
     }
     try {

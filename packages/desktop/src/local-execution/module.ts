@@ -8,6 +8,7 @@ export const desktopLocalExecutionModule = {
     "../main/localExecutionProcess.ts",
     "../main/taskRealtimeBus.ts",
     "../host/localExecutionSurface.ts",
+    "../host/sessionResidentAgentService.ts",
     "../host/sessionResidentBridge.ts",
   ],
 } as const;

@@ -433,7 +433,22 @@ describe("resolveGitSnapshot command semantics", () => {
     const { resolveGitSnapshot } = await import("../src/context/git-snapshot.js");
     const snapshot = await resolveGitSnapshot(repoDirectory);
 
-    expect(snapshot).toMatchObject({
+    // 修复原因（2026-12-28）：失败输出不能生成占位字段；未验证到任何远端候选时也不能猜 main。
+    expect(snapshot).toStrictEqual({ isGitRepository: true, gitBranch: "feature" });
+    expect(gitCalls.map(({ args }) => args)).not.toContainEqual([
+      "show-ref", "--verify", "--quiet", "refs/remotes/origin/should-not-leak",
+    ]);
+  });
+
+  it("publishes a verified main candidate and distinguishes successful empty reads from failures", async () => {
+    setGitResponse(["symbolic-ref", "--short", "-q", "HEAD"], { code: 0, stdout: "feature\n" });
+    setGitResponse(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], { code: 1 });
+    setGitResponse(["show-ref", "--verify", "--quiet", "refs/remotes/origin/main"], { code: 0 });
+    setGitResponse(STATUS_COMMAND, { code: 0, stdout: "" });
+    setGitResponse(["--no-optional-locks", "log", "--oneline", "-n", "5"], { code: 0, stdout: "" });
+
+    const { resolveGitSnapshot } = await import("../src/context/git-snapshot.js");
+    expect(await resolveGitSnapshot(repoDirectory)).toStrictEqual({
       isGitRepository: true,
       gitBranch: "feature",
       gitMainBranch: "main",
@@ -441,7 +456,6 @@ describe("resolveGitSnapshot command semantics", () => {
       gitStatusLines: [],
       recentCommits: [],
     });
-    expect(snapshot.gitUser).toBeUndefined();
   });
 
   it("walks up for .git once when resolving context sources", async () => {
@@ -476,17 +490,15 @@ describe("resolveGitSnapshot command semantics", () => {
     async (_label, response) => {
       const adapter = createNodeContextSourceAdapter({ env: {} });
       for (const args of SNAPSHOT_COMMANDS) setGitResponse(args, response);
-      // 修复原因：git 卡住或没装时原来被记成"不是仓库"，Environment 与之后的 gitStatus 互相矛盾。
-      expect(await adapter.resolveGitContext({ workingDirectory: repoDirectory })).toEqual({
+      // 修复原因（2026-12-28）：.git 证明仓库存在，但超时、取消和启动失败不能证明分支、状态或历史。
+      expect(await adapter.resolveGitContext({ workingDirectory: repoDirectory })).toStrictEqual({
         isGitRepository: true,
-        gitBranch: "HEAD",
-        gitMainBranch: "main",
-        gitStatus: "clean",
-        gitStatusLines: [],
-        recentCommits: [],
       });
       const snapshot = await adapter.resolveContextSources({ workingDirectory: repoDirectory });
-      expect(snapshot.envInfo).toMatchObject({ isGitRepository: true, gitStatus: "clean" });
+      expect(snapshot.envInfo.isGitRepository).toBe(true);
+      for (const key of ["gitBranch", "gitMainBranch", "gitUser", "gitStatus", "gitStatusLines", "recentCommits"]) {
+        expect(snapshot.envInfo).not.toHaveProperty(key);
+      }
     },
   );
 
@@ -663,7 +675,9 @@ describe("resolveGitSnapshot command semantics", () => {
     setGitResponse(FILTER_DISCOVERY_COMMAND, { code: 128, stderr: "bad config" });
     setGitResponse(STATUS_COMMAND, { code: 0, stdout: " M should-not-run.ts\n" });
     const broken = await resolveGitSnapshot(repoDirectory);
-    expect(broken.gitStatusLines).toEqual([]);
+    // 修复原因（2026-12-28）：未运行 status 不是成功读取空状态，状态与明细两个键都必须缺席。
+    expect(broken).not.toHaveProperty("gitStatus");
+    expect(broken).not.toHaveProperty("gitStatusLines");
     expect(gitCalls.some((call) => call.args.join("\0") === STATUS_COMMAND.join("\0"))).toBe(false);
 
     resetGitMock();
@@ -671,7 +685,8 @@ describe("resolveGitSnapshot command semantics", () => {
     setGitResponse(["--version"], { code: 0, stdout: "git version 2.30.2\n" });
     setGitResponse(STATUS_COMMAND, { code: 0, stdout: " M should-not-run.ts\n" });
     const legacy = await resolveGitSnapshot(repoDirectory);
-    expect(legacy.gitStatusLines).toEqual([]);
+    expect(legacy).not.toHaveProperty("gitStatus");
+    expect(legacy).not.toHaveProperty("gitStatusLines");
     expect(gitCalls.some((call) => call.args.join("\0") === STATUS_COMMAND.join("\0"))).toBe(false);
   });
 });
@@ -773,14 +788,7 @@ describe("automatic git executable lookup", () => {
     const { resolveGitSnapshot } = await import("../src/context/git-snapshot.js");
     process.env.PATH = outsideDirectory;
     try {
-      expect(await resolveGitSnapshot(repoDirectory)).toEqual({
-        isGitRepository: true,
-        gitBranch: "HEAD",
-        gitMainBranch: "main",
-        gitStatus: "clean",
-        gitStatusLines: [],
-        recentCommits: [],
-      });
+      expect(await resolveGitSnapshot(repoDirectory)).toStrictEqual({ isGitRepository: true });
       expect(gitCalls).toEqual([]);
     } finally {
       process.env.PATH = gitBinDirectory;

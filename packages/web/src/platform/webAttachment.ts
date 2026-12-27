@@ -29,6 +29,38 @@ import { sessionAgent, sessionServices } from "#src/platform/webAttachmentSessio
 
 export class WebTargetChangedError extends Error {}
 
+function isExactNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.trim() === value;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" ? value as Record<string, unknown> : undefined;
+}
+
+/**
+ * Schema 字符串字段会 trim；定向挂接不能拿归一化后的值当作 Source 原值。
+ * 这里只核对会参与目标选择/身份隔离的字段，形状仍交给现有 schema。
+ */
+export function hasExactServerRemoteInfoValues(payload: unknown): boolean {
+  const info = asRecord(payload);
+  if (!info || !isExactNonEmptyString(info.serverId)) return false;
+  const identity = info.identity;
+  if (identity !== undefined) {
+    const identityRecord = asRecord(identity);
+    if (!identityRecord || !isExactNonEmptyString(identityRecord.osUser) ||
+        !isExactNonEmptyString(identityRecord.hostname)) return false;
+  }
+  const workspaces = info.workspaces;
+  if (!Array.isArray(workspaces)) return false;
+  for (const item of workspaces) {
+    const workspace = asRecord(item);
+    if (!workspace || !isExactNonEmptyString(workspace.path)) return false;
+    if (workspace.workspaceIdentity !== undefined &&
+        !isExactNonEmptyString(workspace.workspaceIdentity)) return false;
+  }
+  return true;
+}
+
 function exactWorkspaceIdentity(value: string | undefined): string | undefined {
   // 修复原因（2026-12-27）：route 绑定不能把带首尾空白的 identity trim 后继续路由到另一项目。
   if (value !== undefined && (!value || value.trim() !== value)) {

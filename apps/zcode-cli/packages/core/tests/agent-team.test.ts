@@ -910,6 +910,21 @@ describe("Agent Team coordinator exit", () => {
     }
   });
 
+  it("AT19: preserves an undefined owner rejection and leaves new registrations alone on retry", async () => {
+    const { registry, team } = projectionFixture();
+    registry.register(task("a"));
+    const close = vi.fn(async () => {}).mockRejectedValueOnce(undefined);
+    const port = team.bind({ launch: vi.fn(), run: vi.fn(), close });
+
+    await expect(port.close!()).rejects.toBeUndefined();
+    expect(registry.get("a")?.status).toBe("lost");
+    registry.remove("a");
+    registry.register(task("a"));
+    await port.close!();
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(registry.get("a")?.status).toBe("running");
+  });
+
   it("AT20: a restarted coordinator never infers live members from old metadata or completed siblings", async () => {
     const { registry, team, transcript, readMetadata, metadata } = projectionFixture();
     for (const id of ["a", "b", "c", "missing"]) transcript.set(id, `${id}.txt`);

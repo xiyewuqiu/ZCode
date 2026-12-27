@@ -345,10 +345,20 @@ scopes (`local`, `worktree`, `global`, `system`, and includes). When drivers are
 `required="false"`) to `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` and, for
 drivers without `=`, also to `-c`. If a driver name contains `=` on Git `< 2.31` (or an unknown Git
 version), or if the filter-config probe fails with a code other than `0` or `1` (or returns an
-unparseable key), `status` fails closed without spawning `git status` and contributes empty output.
-A failed command contributes empty output (for example `Current branch: HEAD` and
-`(clean)`), and the result is announced once. An aborted request announces
-nothing. Running `git init` in a
+unparseable key), `status` fails closed without spawning `git status`.
+
+`resolveGitSnapshot` publishes only confirmed fields, as required by the
+[C8 context boundary](../../../../../../docs/specs/code-index-v3.md#63-c8-核心边界缺陷证据与验收2026-12-27).
+A failed, missing, timed-out or blocked command contributes neither output nor
+placeholder keys. Independent successes remain visible. If all commands fail in a
+repository, only `isGitRepository: true` remains. A missing status renders as
+`(unknown)`; only successful empty `status` yields `clean` and `gitStatusLines: []`.
+Likewise a failed `log`, including on an unborn branch, omits `recentCommits`;
+only successful empty output yields `[]`. Report `HEAD` only for an explicitly
+detached checkout. Publish a main branch only after verifying the remote ref
+(origin HEAD target, then `origin/main` or `origin/master`); no verified candidate
+means no `gitMainBranch`, even when the local branch is named `main`.
+The result is announced once. An aborted request announces nothing. Running `git init` in a
 remembered directory is noticed by a new runtime: a cold resume re-reads
 repository membership for its environment notice (see below), and the Git
 snapshot follows with the next window. A new session's context initialization has just read Git;

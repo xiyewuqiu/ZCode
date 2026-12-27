@@ -4,6 +4,7 @@ import { saveBrowserFile } from "#src/platform/saveBrowserFile.js";
 
 export {
   bindWebAttachment,
+  hasExactServerRemoteInfoValues,
   prepareWebAttachment,
   WebTargetChangedError,
   webTarget,

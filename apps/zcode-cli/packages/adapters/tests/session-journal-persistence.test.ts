@@ -67,17 +67,23 @@ function messageInput(
   };
 }
 
-async function createSession(store: SqliteSessionStore, root: string, id: string): Promise<SessionId> {
-  const sessionID = createSessionId(id);
-  await store.createSession({
-    id: sessionID,
-    projectID: createProjectId(`${id}-project`),
-    slug: id,
+// 修复原因（2026-12-28）：createSessionId 会添加前缀。需要提前安装文件或 SQL 钩子时，
+// 先构造一次输入并复用其 id，不能把已生成的会话 ID 再当作种子传入。
+function sessionInput(root: string, seed: string) {
+  return {
+    id: createSessionId(seed),
+    projectID: createProjectId(`${seed}-project`),
+    slug: seed,
     directory: root,
-    title: id,
+    title: seed,
     version: "0.1.0",
-  });
-  return sessionID;
+  };
+}
+
+async function createSession(store: SqliteSessionStore, root: string, seed: string): Promise<SessionId> {
+  const input = sessionInput(root, seed);
+  await store.createSession(input);
+  return input.id;
 }
 
 const projectionKey = "scope = 'session' and scope_id = ? and namespace = 'session-journal' and key = 'projection'";
@@ -220,7 +226,8 @@ describe("session journal persistence", () => {
     const root = await createTempRoot("journal-replace-race");
     const dbPath = join(root, "db.sqlite");
     const rootDir = join(root, "session-journal");
-    const id = createSessionId("replace-race");
+    const input = sessionInput(root, "replace-race");
+    const { id } = input;
     const paths = getSessionJournalPaths(rootDir, id);
     const warning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
     const store = await SqliteSessionStore.open({ dbPath, journal: {
@@ -228,7 +235,7 @@ describe("session journal persistence", () => {
       hooks: { beforeJournalReplace: () => appendFileSync(paths.journal, '{"version":1,') },
     } });
     try {
-      await createSession(store, root, id);
+      await store.createSession(input);
       expectCompactionWarning(warning);
       expect((await readFile(paths.journal, "utf8")).endsWith('\n{"version":1,')).toBe(true);
       expect(projection(dbPath, id)?.seq).toBe(1);
@@ -265,7 +272,7 @@ describe("session journal persistence", () => {
         begin update session set title = 'different' where id = new.id; end`);
       expect(() => recoverSessionJournal(db, journal)).toThrow(/projection/i);
       expect(projection(dbPath, id)?.seq).toBe(1);
-      expect(db.prepare("select title from session where id=?").get(id)?.title).toBe(id);
+      expect(db.prepare("select title from session where id=?").get(id)?.title).toBe("drift");
       expect(await readFile(paths.journal)).toEqual(bytes);
       db.exec("drop trigger drift");
       recoverSessionJournal(db, createSessionJournal({ rootDir }));
@@ -457,7 +464,7 @@ describe("session journal persistence", () => {
     rewindProjection(dbPath, id);
     const reopened = await SqliteSessionStore.open({ dbPath });
     try {
-      expect((await reopened.getSession(id))?.title).toBe(id);
+      expect((await reopened.getSession(id))?.title).toBe("legacy-boundary");
       expect(projection(dbPath, id)).toEqual(seq ? { seq, checksum: checksumOf(snapshot) } : null);
       await reopened.saveMessage(messageInput(id, "resumed").info);
       expect(projection(dbPath, id)?.seq).toBe(seq + 1);
@@ -487,7 +494,9 @@ describe("session journal persistence", () => {
     await expect(SqliteSessionStore.open({ dbPath })).rejects.toThrow(/owner/i);
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      expect(db.prepare("select id, session_id from message").all()).toEqual([{ id: "protected", session_id: other }]);
+      expect(db.prepare("select id, session_id from message").all()).toEqual([
+        { id: createMessageId("protected"), session_id: other },
+      ]);
       expect(projection(dbPath, id)?.seq).toBe(1);
       expect(await readFile(paths.journal)).toEqual(bytes);
     } finally {
@@ -520,7 +529,7 @@ describe("session journal persistence", () => {
       await expect(store.getSession(id)).rejects.toThrow();
       const observer = new DatabaseSync(dbPath, { readOnly: true });
       try {
-        expect(observer.prepare("select title from session where id=?").get(id)?.title).toBe(id);
+        expect(observer.prepare("select title from session where id=?").get(id)?.title).toBe("sync-failure");
       } finally {
         observer.close();
       }
@@ -598,9 +607,10 @@ describe("session journal persistence", () => {
       maxJournalEntries: 1,
       hooks: { afterJournalReplace: vi.fn().mockImplementationOnce(() => { throw new Error("after rename"); }) },
     } });
-    const sessionID = createSessionId("snapshot-only");
+    const input = sessionInput(root, "snapshot-only");
+    const sessionID = input.id;
     try {
-      await createSession(store, root, sessionID);
+      await store.createSession(input);
       expectCompactionWarning(warning);
       await store.saveMessage(messageInput(sessionID, "next").info);
       expect(projection(dbPath, sessionID)?.seq).toBe(2);
@@ -1492,7 +1502,8 @@ describe("session journal persistence", () => {
   it("does not mistake a missing first watermark for proof the first commit rolled back", async () => {
     const root = await createTempRoot("journal-first-commit-response");
     const dbPath = join(root, "db.sqlite");
-    const id = createSessionId("first-response");
+    const input = sessionInput(root, "first-response");
+    const { id } = input;
     const store = await SqliteSessionStore.open({ dbPath });
     const db = (store as unknown as { db: DatabaseSync }).db;
     const exec = db.exec.bind(db);
@@ -1503,7 +1514,7 @@ describe("session journal persistence", () => {
         db.prepare(`delete from local_setting where ${projectionKey}`).run(id);
         throw new Error("first response lost");
       };
-      await expect(createSession(store, root, id)).rejects.toThrow(/uncertain/i);
+      await expect(store.createSession(input)).rejects.toThrow(/uncertain/i);
       expect(db.isOpen).toBe(false);
       expect(createSessionJournal({ rootDir: join(root, "session-journal") }).loadSessionState(id)?.lastSeq).toBe(1);
       expect(projection(dbPath, id)).toBeNull();
@@ -1532,7 +1543,7 @@ describe("session journal persistence", () => {
     await rm(paths.snapshot);
     const restored = await SqliteSessionStore.open({ dbPath });
     try {
-      expect((await restored.messages({ sessionID: id })).map((item) => item.info.id)).toEqual(["kept"]);
+      expect((await restored.messages({ sessionID: id })).map((item) => item.info.id)).toEqual([createMessageId("kept")]);
       expect(createSessionJournal({ rootDir }).loadSessionState(id)?.snapshotSeq).toBe(2);
       await restored.updateSession({ id, title: "continued" });
     } finally {

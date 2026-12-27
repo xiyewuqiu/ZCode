@@ -135,6 +135,8 @@ export interface V4PaneSnapshot {
   initialDraftModel: string;
   /** stop 按钮是否存在（= projection.control.canStop）。 */
   canStop: boolean;
+  /** 当前 pane 队列面板投影的可见项数。 */
+  queueCount: number;
   /** timeline 全部行文本（虚拟滚动下为当前渲染窗口内的行）。 */
   timelineText: string;
   rowCount: number;
@@ -338,14 +340,17 @@ export async function startNewV4Draft() {
 
 export function getV4PaneSnapshot(paneId: string = V4_MAIN_PANE_ID): Promise<V4PaneSnapshot> {
   return browser.execute(
-    (paneTestId, stopTestId, timelineTestId, rowPrefix) => {
+    (paneTestId, stopTestId, timelineTestId, rowPrefix, queueTestId) => {
       const pane = document.querySelector<HTMLElement>(`[data-testid="${paneTestId}"]`);
       const timeline = pane?.querySelector<HTMLElement>(`[data-testid="${timelineTestId}"]`);
+      // 修复原因（2026-12-28）：B15 必须在同一 pane、同一帧核对运行态、队列和回复，避免跨帧误判抢占。
+      const queue = pane?.querySelector(`[data-testid="${queueTestId}"]`);
       return {
         sessionId: pane?.getAttribute("data-session-id") ?? null,
         initialDraftProvider: pane?.getAttribute("data-initial-draft-provider") ?? "",
         initialDraftModel: pane?.getAttribute("data-initial-draft-model") ?? "",
         canStop: Boolean(pane?.querySelector(`[data-testid="${stopTestId}"]`)),
+        queueCount: Number(queue?.getAttribute("data-queue-count") ?? 0),
         timelineText: (timeline?.innerText ?? "").replace(/ /g, " "),
         rowCount: pane?.querySelectorAll(`[data-testid^="${rowPrefix}-"]`).length ?? 0,
       };
@@ -354,6 +359,7 @@ export function getV4PaneSnapshot(paneId: string = V4_MAIN_PANE_ID): Promise<V4P
     TID_V4_STOP,
     TID_V4_TIMELINE,
     TID_V4_ROW,
+    TID_V4_QUEUE,
   );
 }
 

@@ -107,3 +107,17 @@ CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read �
 - Terminal 的 `failed` 回执只要以本次 `commandId`（即使缺少 `inputId`）和原 `sessionId` 明确确认，就按已知业务失败封写，不得进入 unknown 或触发原键查证；只有传输结果未知才允许一次查证。
 - Desktop renderer 收到远端 service-port 登记后，发送 ready ACK 前必须再次核对当前 session 登记对象、页面未隐藏以及 SDK connection 未进入 `closing`/`closed`；核对失败时撤销本次登记并关闭连接，不发送 ACK。
 - 定向 Web RPC 对 session route 的 `workspacePath`、`workspaceIdentity` 和 `remoteSessionId` 必须逐字匹配；路径分隔符、尾斜杠等 alias、缺失 endpoint 和会改变 canonical workspace key 的 metadata identity 都必须拒绝，不得依赖 trim 后相等继续调用。
+
+## C3 S3-4 确定缺口与静态验收证据（2026-12-28）
+
+本节记录本轮先于实现确认的缺口；不增加协议字段、权限查询、租约、队列或第二份投影。
+
+- **C3-W1 原值边界**：`serverRemoteInfoSchema` 与 `zcodeSessionInfoSchema` 会通过 `trim()` 归一化字符串。定向适配层必须在 schema 成功后、目标/会话路由使用前，对响应原对象逐字核对 `serverId`、工作区 `path`/`workspaceIdentity` 以及 session 的 `sessionId`、`workspacePath`、`workspaceIdentity`、`workspaceKey`、`remoteSessionId`；缺失、首尾空白、改写或 alias 整代拒绝。schema 只负责形状，不得成为目标核验。
+- **C3-W2 单槽与只读**：attach 页只能由 `createWebSessionAttachController` 持有一条 Surface SDK 槽；普通 Root 的槽不得在 attach 页额外创建。默认 attach 仍是只读，交互请求只经过现有 `sessionAgent` 写门；拒写收窄后保留同一投影读取，旧代回调不得改变后继代的权限或帧。
+- **C3-A 恢复**：Android 保存并恢复 `entryUrl`、已核实当前位置及失败/网络提示。失败页位置为空时连续旋转不得从 `entryUrl` 补发请求；非法主文档、同源去掉 `attach`、切换 ID/参数和旧通知不得恢复为工作台或新目标。
+
+### 本轮静态交互验收证据（待运行）
+
+1. `packages/web/src/platform/webAttachment.ts` 先用 `zcodeSessionInfoSchema` 做形状校验，再逐一比较未被 schema 改写的原始 `row` 的 `sessionId`、`workspacePath`、`workspaceIdentity`、`workspaceKey`、`remoteSessionId`；`packages/web/src/session-attach/controller.ts` 与 `packages/web/src/main.tsx` 对 `/api/server-info` 使用同一原值核验，不以 trim 后值继续挂接。
+2. `packages/web/src/main.tsx` 的 attach 路径只创建 attach controller 的 Surface 槽；旧 generation 的 frame、ACK、退订和拒写仍由既有 SDK/SessionDataLayer 代际门控，不在 Web 增加补帧表或命令队列。
+3. `packages/android/app/src/androidTest/java/com/example/zcode_mobile/ExampleInstrumentedTest.kt` 覆盖失败页空位置连续恢复、Debug attach 只读入口与通知/Intent 不换目标；实际 C3-W1/W2/W3/C3-A 仍需设备、WebView 和 Source 运行验收，当前不宣称通过。
