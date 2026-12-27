@@ -7,6 +7,12 @@ import { zcodeWorkspaceRefSchema } from "../zcode-protocol-legacy-types.js";
 /** V4 物理 wire 协议版本；projection snapshot 继续独立使用 protocolVersion=1。 */
 export const V4_WIRE_PROTOCOL_VERSION = 3 as const;
 
+/** 已有请求、会话、租约等键必须原样往返。trim 会误认另一代回执，NUL 会冲突组合键分隔符。 */
+export const opaqueProtocolIdSchema = z
+  .string()
+  .min(1)
+  .refine((value) => value === value.trim() && !value.includes("\0"), "Invalid protocol identifier");
+
 /** V3 row target：display row 与稳定实体必须成对提交并由同一权威投影校验。 */
 export const conversationRowTargetSchema = z
   .object({

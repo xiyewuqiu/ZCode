@@ -2,7 +2,13 @@ import { createHash } from "node:crypto";
 import { mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join, posix, relative, resolve, sep } from "node:path";
 import { existsSync } from "node:fs";
-import { targetParts } from "./sea-targets.mjs";
+import { verifiedRuntimePackageFiles } from "../../../../../scripts/context-engine-assets.mjs";
+import {
+  koffiTripletForTarget,
+  opentuiNativePackageForTarget,
+  unsafePointerNativePath,
+  verifyTuiRuntimeAssets,
+} from "./terminal-runtime-assets.mjs";
 import {
   resolveRuntimePackageDirectory,
   placeRuntimePackage,
@@ -17,11 +23,7 @@ const workspacePackageParentDirectoryNames = ["packages", "tools"];
 const opentuiCorePackageName = "@mbears/opentui-core";
 const opentuiReactPackageName = "@mbears/opentui-react";
 
-export const opentuiNativePackageForTarget = (target) => {
-  const { arch, releasePlatform } = targetParts(target);
-  const packagePlatform = releasePlatform === "win" ? "win32" : releasePlatform;
-  return `@mbears/opentui-core-${packagePlatform}-${arch}`;
-};
+export { opentuiNativePackageForTarget };
 
 export const collectSeaTuiAssets = async ({ root, stagingDirectory, target }) => {
   const workspacePackageDirectories = await discoverWorkspacePackageDirectories(root);
@@ -57,6 +59,7 @@ export const collectSeaTuiAssets = async ({ root, stagingDirectory, target }) =>
     files.push(...staged.files);
   }
 
+  await verifyTuiRuntimeAssets(target, (file) => assets[`${seaTuiAssetPrefix}${file}`]);
   files.sort((left, right) => left.path.localeCompare(right.path));
   const manifestHash = createHash("sha256")
     .update(JSON.stringify(files.map(({ path, sha256 }) => [path, sha256])))
@@ -234,6 +237,14 @@ const collectPackageFiles = async ({
 }) => {
   const files = [];
   const packageRoot = workspacePackageDirectories.get(packageName) ?? packageDirectory;
+  if (packageName === "web-tree-sitter") {
+    // TUI 的独立 worker 不能使用索引器的 SEA 键，但也不应整包带入 debug WASM 和源码。
+    const runtimeFiles = await verifiedRuntimePackageFiles(packageName, packageRoot);
+    return runtimeFiles.map((fileName) => ({
+      assetPath: posix.join(assetPackagePath, fileName),
+      sourcePath: join(packageRoot, fileName),
+    }));
+  }
 
   for await (const sourcePath of walkFiles(packageRoot)) {
     const relativePath = relative(packageRoot, sourcePath);
@@ -302,23 +313,9 @@ const shouldIncludePackageFile = ({
   if (packageName === "unsafe-pointer") {
     return (
       ["index.d.ts", "index.js", "index.mjs", "package.json"].includes(relativePath) ||
-      unsafePointerNativePathsForTarget(target).has(relativePath)
+      toPosixPath(relativePath) === unsafePointerNativePath(target)
     );
   }
 
   return true;
-};
-
-const koffiTripletForTarget = (target) => {
-  const { arch, releasePlatform } = targetParts(target);
-  const platform = releasePlatform === "win" ? "win32" : releasePlatform;
-  return `${platform}_${arch}`;
-};
-
-const unsafePointerNativePathsForTarget = (target) => {
-  const { arch, releasePlatform } = targetParts(target);
-  const platform = releasePlatform === "win" ? "win32" : releasePlatform;
-  const directory = join("prebuilds", `${platform}-${arch}`);
-  const fileName = platform === "linux" ? "unsafe-pointer.glibc.node" : "unsafe-pointer.node";
-  return new Set([join(directory, fileName)]);
 };

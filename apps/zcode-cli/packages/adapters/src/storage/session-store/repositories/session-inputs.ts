@@ -13,9 +13,14 @@ import type {
   TurnInputIntentMetadata,
 } from "@zcode/contracts";
 import { encodeJson } from "../json.js";
+import { stableStringify } from "../journal/codecs.js";
 import type { JournalTouchedRow } from "../journal/recovery.js";
 import type { SessionInputRow } from "../rows.js";
 import { messages as readMessages, saveMessage, savePart } from "./messages.js";
+import {
+  assertSessionWritable,
+  isSessionPermanentlyDeleted,
+} from "./sessions.js";
 import * as sessionEntryRepository from "./session-entries.js";
 
 export function saveSessionInput(
@@ -27,11 +32,28 @@ export function saveSessionInput(
     delivery: SessionInputDelivery;
     payload: { text: string; [key: string]: unknown };
   },
-): void {
+): boolean {
+  assertSessionWritable(db, input.sessionID);
   const now = Date.now();
-  // admitted_sequence 按 session 内账本单调分配；同 id 重入会用 runtime 的实际
-  // kind/delivery/payload 修正执行前预 admission，同时保留原序与状态（幂等）。
-  db.prepare(
+  // id 是全库主键，不能沿冲突行的 session_id 把新请求写回另一个会话。
+  // 同事务先核实归属；预准入携带的原命令身份不能被后续 runtime payload 冲掉。
+  const existing = db.prepare("select session_id, status, payload, kind, delivery from session_input where id=?")
+    .get(input.id) as Pick<SessionInputRow, "session_id" | "status" | "payload" | "kind" | "delivery"> | undefined;
+  const payload = { ...input.payload };
+  if (existing) {
+    if (existing.session_id !== input.sessionID) throw new Error("Session input owner mismatch");
+    const previous = decodePayload(existing.payload);
+    for (const key of ["requestIdentity", "sourceCommandType"] as const) {
+      if (previous[key] === undefined) continue;
+      if (payload[key] !== undefined && stableStringify(payload[key]) !== stableStringify(previous[key])) {
+        throw new Error("Session input request identity mismatch");
+      }
+      payload[key] = previous[key];
+    }
+    if (existing.status !== "admitted" || (existing.kind === input.kind && existing.delivery === input.delivery &&
+      stableStringify(previous) === stableStringify(payload))) return false;
+  }
+  const result = db.prepare(
     `
       insert into session_input (
         id, session_id, kind, delivery, payload,
@@ -51,31 +73,32 @@ export function saveSessionInput(
         delivery = excluded.delivery,
         payload = excluded.payload,
         time_updated = excluded.time_updated
+      where session_input.session_id = excluded.session_id and session_input.status = 'admitted'
       `,
   ).run(
     input.id,
     input.sessionID,
     input.kind,
     input.delivery,
-    encodeJson(input.payload) ?? "{}",
+    encodeJson(payload) ?? "{}",
     input.sessionID,
     now,
     now,
   );
+  if (result.changes !== 1) throw new Error("Session input ownership or admission changed");
+  return true;
 }
 
 function decodePayload(raw: string): { text: string; [key: string]: unknown } {
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? ({ text: "", ...(parsed as Record<string, unknown>) } as {
-          text: string;
-          [key: string]: unknown;
-        })
-      : { text: "" };
-  } catch {
-    return { text: "" };
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new Error("Invalid session input payload JSON", { cause: error });
   }
+  // 把损坏记录解成空输入后再编辑会抹掉原有命令凭据。
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Invalid session input payload");
+  return { text: "", ...(parsed as Record<string, unknown>) };
 }
 
 interface SessionInputPatch {
@@ -122,6 +145,7 @@ function patchObject(value: unknown, patch: SessionInputPatch): unknown {
 
 export interface UpdateSessionInputsJournalHook {
   /** 事务提交前在锁内调用：调用方据此追加同事务的 session_input.put + session.touch。 */
+  onBegin(): void;
   onBeforeCommit(db: DatabaseSync, sessionID: SessionId, updatedInputIDs: string[]): void;
 }
 
@@ -135,6 +159,7 @@ export function updateSessionInputs(
   journalHook?: UpdateSessionInputsJournalHook,
 ): void {
   if (input.updates.length === 0) return;
+  assertSessionWritable(db, input.sessionID);
   const read = db.prepare(
     "select delivery, payload from session_input where id = ? and session_id = ? and status = 'admitted'",
   );
@@ -143,6 +168,7 @@ export function updateSessionInputs(
   );
   db.exec("begin immediate");
   try {
+    journalHook?.onBegin();
     const now = Date.now();
     const updatedInputIDs: string[] = [];
     for (const update of input.updates) {
@@ -179,13 +205,19 @@ export function updateSessionInputs(
     journalHook?.onBeforeCommit(db, input.sessionID, updatedInputIDs);
     db.exec("commit");
   } catch (error) {
-    db.exec("rollback");
+    // COMMIT 可能已经完成但回执丢失；二次 rollback 会覆盖原始错误，日志去留由外层按水位判定。
+    try {
+      if (db.isTransaction) db.exec("rollback");
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "Session input update rollback failed", { cause: error });
+    }
     throw error;
   }
 }
 
 export interface PromoteSessionInputJournalHook {
   /** 事务提交前在锁内调用：调用方据此追加同事务 journal 条目。 */
+  onBegin(): void;
   onBeforeCommit(db: DatabaseSync, touched: JournalTouchedRow[]): void;
 }
 
@@ -199,10 +231,24 @@ export function promoteSessionInput(
   },
   journalHook?: PromoteSessionInputJournalHook,
 ): void {
+  assertSessionWritable(db, input.sessionID);
   const now = Date.now();
   // 事务属于共享连接，必须同步完成；中途 await 会把其他会话已成功的写入一起回滚。
   db.exec("begin immediate");
   try {
+    if (input.message.sessionID !== input.sessionID || input.parts.some((part) =>
+      part.sessionID !== input.sessionID || part.messageID !== input.message.id)) {
+      throw new Error("Session input promotion message or part owner mismatch");
+    }
+    const existing = db.prepare("select session_id, status, promoted_message_id from session_input where id=?")
+      .get(input.id);
+    if (existing && existing.session_id !== input.sessionID) throw new Error("Session input promotion owner mismatch");
+    if (existing?.status === "promoted" && existing.promoted_message_id === input.message.id) {
+      db.exec("commit");
+      return;
+    }
+    if (existing && existing.status !== "admitted") throw new Error("Session input is no longer admitted");
+    journalHook?.onBegin();
     const touched: JournalTouchedRow[] = [
       { kind: "message", messageID: String(input.message.id) },
       ...input.parts.map(
@@ -283,7 +329,7 @@ export function promoteSessionInput(
         }
       }
     }
-    db.prepare(
+    const promoted = db.prepare(
       `
         update session_input
         set status = 'promoted',
@@ -294,9 +340,10 @@ export function promoteSessionInput(
               where session_id = ?
             ),
             time_updated = ?
-        where id = ? and session_id = ?
+        where id = ? and session_id = ? and status = 'admitted'
         `,
     ).run(String(input.message.id), input.sessionID, now, input.id, input.sessionID);
+    if (promoted.changes !== 1) throw new Error("Session input admission missing at promotion");
     touched.push({ kind: "session_input", inputID: input.id });
     journalHook?.onBeforeCommit(db, touched);
     db.exec("commit");
@@ -316,6 +363,7 @@ export function markSessionInputPromoted(
   db: DatabaseSync,
   input: { id: string; sessionID: SessionId; promotedMessageID: string },
 ): boolean {
+  assertSessionWritable(db, input.sessionID);
   const result = db
     .prepare(
     `
@@ -343,6 +391,7 @@ export function settleSessionInput(
     reason?: string;
   },
 ): boolean {
+  assertSessionWritable(db, input.sessionID);
   // 只收口未终态的记录：promoted 后到达的迟到 discard 不得回退状态。
   const result = db
     .prepare(
@@ -359,6 +408,7 @@ export async function listSessionInputs(
   db: DatabaseSync,
   input: { sessionID: SessionId; status?: SessionInputStatus },
 ): Promise<SessionInputRecord[]> {
+  if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
   const rows = (input.status
     ? db
         .prepare(
@@ -388,7 +438,9 @@ export async function getSessionInputById(
   const row = db.prepare("select * from session_input where id = ?").get(id) as
     | SessionInputRow
     | undefined;
-  return row ? decodeSessionInputRow(row) : null;
+  return row && !isSessionPermanentlyDeleted(db, row.session_id as SessionId)
+    ? decodeSessionInputRow(row)
+    : null;
 }
 
 function decodeSessionInputRow(row: SessionInputRow): SessionInputRecord {

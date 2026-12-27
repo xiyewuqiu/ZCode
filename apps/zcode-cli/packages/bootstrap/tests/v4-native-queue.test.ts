@@ -349,7 +349,7 @@ describe("v4 原生 queue 单项命令", () => {
     const modelSelection = { providerId: "provider-edit", modelId: "model-edit" };
     await new V4CommandExecutor(host).execute(
       envelope("applyQueueItemsConfig", {
-        queueItemIds: ["q-1", "q-missing", "q-reserved", "q-compact", "q-locked"],
+        queueItemIds: ["q-1", "q-1", "q-missing", "q-reserved", "q-compact", "q-locked"],
         modelSelection,
         mode: "yolo",
       }),
@@ -603,6 +603,45 @@ describe("v4 queue 冻结编辑（composer 编辑态）", () => {
 });
 
 describe("v4 原生 sendQueuedNow", () => {
+  it.each([false, true])("mark promoting 期间换轮不启动 compact，释放原预留，自动=%s", async (auto) => {
+    const app = makeApp();
+    const record = makeRecord({ app });
+    const next = new AbortController();
+    app.markQueueItemPromoting.mockImplementationOnce(async () => {
+      record.activeAbortController = next;
+      return true;
+    });
+    const host = makeHost(record, { getQueueItem: () => queueItem({ kind: "compact", text: "/compact" }) });
+    await expect(new V4CommandExecutor(host).execute(
+      envelope("sendQueuedNow", { queueItemId: "q-1" }), undefined,
+      auto ? { autoDrainPromotion: true } : undefined,
+    )).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(record.activeAbortController).toBe(next);
+    expect(app.submitPrompt).not.toHaveBeenCalled();
+    expect(app.releaseQueueItemReservation).toHaveBeenCalledOnce();
+    expect(app.runtime.releaseForegroundPromotionLease).toHaveBeenCalledOnce();
+    expect(app.removeQueueItem).not.toHaveBeenCalled();
+  });
+
+  it("goal 已提交后通知失败，不把已消费项退回 queued，后台只向旧 runtime 归还一次", async () => {
+    const done = deferred<void>();
+    const app = makeApp({ getMode: () => "build", continueActiveTarget: () => done.promise });
+    const record = makeRecord({ app });
+    const host = makeHost(record, {
+      getQueueItem: () => queueItem({ kind: "sendGoalCommand", text: "/goal test" }),
+      afterLegacyStateMutation: async () => { throw new Error("notification failed"); },
+    });
+    await new V4CommandExecutor(host).execute(envelope("sendQueuedNow", { queueItemId: "q-1" }));
+    expect(app.releaseQueueItemReservation).not.toHaveBeenCalled();
+    expect(app.removeQueueItem).toHaveBeenCalledOnce();
+    expect(app.runtime.releaseForegroundPromotionLease).not.toHaveBeenCalled();
+    const next = makeApp();
+    record.app = next as never;
+    done.resolve();
+    await flushDetachedWork();
+    expect(app.runtime.releaseForegroundPromotionLease).toHaveBeenCalledOnce();
+    expect(next.runtime.releaseForegroundPromotionLease).not.toHaveBeenCalled();
+  });
   it("Highspeed queue 在卡仍有效时于提升边界应用单轮执行材料", async () => {
     const app = makeApp();
     const record = makeRecord({ app });
@@ -1218,6 +1257,7 @@ describe("v4 原生 sendQueuedNow", () => {
 
     expect(record.activeAbortController).toBeUndefined();
     expect(stopActiveForegroundExecution).toHaveBeenCalledWith({
+      expectedForegroundExecutionId: "notification-foreground-1",
       preserveQueueAutoDrainOnCancel: true,
       reason: "v4 sendQueuedNow preempts active turn",
     });

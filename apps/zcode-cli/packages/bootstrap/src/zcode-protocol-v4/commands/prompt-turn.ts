@@ -2,8 +2,7 @@ import { OFF_PEAK_EXECUTION_TOOL_DENYLIST } from "@zcode/shared";
 // 原生 prompt turn 运行器。
 //
 // Core admission 只负责接受输入并建立 session-scoped reservation；本文件不再拥有
-// activeAbortController，也不等待 projection commit。这样 TurnStarted 之后的任意 Core
-// starting/active 状态都会继续挡住同一 session 的第二次 start。
+// activeAbortController；ACK 不等待投影，收尾引用则覆盖准入、整轮和 publisher 排空。
 import {
   type ModelSelection,
   type TurnBackgroundAttribution,
@@ -12,7 +11,13 @@ import {
 import type { TurnAttachment } from "@zcode/core";
 import type { ZCodeAutomationBotDeliveryTarget } from "@zcode/shared";
 import type { SendInputOptions, SendInputResult } from "../../app/types.js";
-import { runWithSessionResidencyFinalization } from "../../session-execution/index.js";
+import {
+  acquireSessionResidencyFinalization,
+  prepareSessionPrompt,
+  type SessionPromptScope,
+  type SessionTurnOutcome,
+} from "../../session-execution/index.js";
+import { assertCurrent, V4SessionNotFoundError } from "./record-access.js";
 import type { V4CommandCoreHost, V4SessionRecordView } from "./types.js";
 
 /**
@@ -130,6 +135,9 @@ export interface StartPromptTurnParamsBase {
   requireQueue?: boolean;
   /** sendQueuedNow 已持有 Core promotion lease，要求这次 admission 只能占用空闲位。 */
   requireIdle?: boolean;
+  /** 在异步模型预检后、准备归因前复核原引导轮或抢占后的空闲代。 */
+  executionTarget?: Pick<import("../../session-execution/index.js").SessionExecutionTarget, "isCurrent">;
+  expectedTurnId?: SendInputOptions["expectedTurnId"];
   /** Bot 入站 turn 的稳定回推地址；仅在本 turn 内暴露给 CronCreate。 */
   botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
 }
@@ -139,7 +147,7 @@ export type StartPromptTurnParams = StartPromptTurnParamsBase & TurnBackgroundAt
 export interface PromptTurnStartResult {
   /** Core admission 已完成；不等待 TurnStarted 或 projection commit。 */
   turnStarted: Promise<void>;
-  /** Core 真实完成 promise，仅供生命周期清理使用，不属于 ACK 边界。 */
+  /** 整轮生命周期（含终态发布和排空）；执行原始结果仍由 admission.completion 提供，不属于 ACK 边界。 */
   completion?: Promise<unknown>;
   admission: SendInputResult;
   /** 兼容旧调用方；初始 ACK 不再依赖 messageId。 */
@@ -215,8 +223,7 @@ export async function startPromptTurn(
   record: V4SessionRecordView,
   params: StartPromptTurnParams,
 ): Promise<PromptTurnStartResult> {
-  await preflightPromptTurn(host, record, params);
-  return startPromptTurnAfterPreflight(host, record, params);
+  return runPromptTurn(host, record, params, false);
 }
 
 /**
@@ -228,36 +235,67 @@ export async function startPreflightedPromptTurn(
   record: V4SessionRecordView,
   params: StartPromptTurnParams,
 ): Promise<PromptTurnStartResult> {
-  return startPromptTurnAfterPreflight(host, record, params);
+  return runPromptTurn(host, record, params, true);
 }
 
-async function startPromptTurnAfterPreflight(
+async function runPromptTurn(
   host: V4CommandCoreHost,
   record: V4SessionRecordView,
   params: StartPromptTurnParams,
+  preflighted: boolean,
 ): Promise<PromptTurnStartResult> {
-  if (record.persistence === "deferred") record.persistence = "immediate";
-
-  const previousAutomationId = record.activeAutomationId;
-  const previousOffPeakTaskId = record.activeOffPeakTaskId;
-  const previousBotDeliveryTarget = record.activeBotDeliveryTarget;
-  const activeAutomationId = resolveTurnAutomationId(params);
-  const activeOffPeakTaskId = resolveTurnOffPeakTaskId(params);
-  const turnToolDisallowlist = buildTurnToolDisallowlist(
-    params,
-    activeAutomationId,
-    activeOffPeakTaskId,
-  );
-  if (activeAutomationId) record.activeAutomationId = activeAutomationId;
-  if (activeOffPeakTaskId) {
-    // 闲时派发轮同型标记，供 offpeak-port 在工具执行前拒绝递归 OffPeakCreate。
-    record.activeOffPeakTaskId = activeOffPeakTaskId;
-  }
-  record.activeBotDeliveryTarget = params.botDeliveryTarget;
+  const { app } = record;
+  const { sessionId, runtime } = app;
+  const isRegistered = () =>
+    host.getRecord(sessionId) === record && record.app === app && app.runtime === runtime;
+  // 首次 await 前同步占位；预检、持久化、Core admission 和排空共用这一份引用。
+  const release = acquireSessionResidencyFinalization(record);
+  const drain = () => host.drainSessionExecution?.(record);
+  let scope: SessionPromptScope | undefined;
+  let preparing = false;
+  const finalize = async (publish?: (outcome?: SessionTurnOutcome) => Promise<void> | undefined) => {
+    try {
+      if (scope) await scope.finalize(publish, drain);
+      // 准备阶段可能在返回 scope 前抛错；此时也只排空原实例，纯预检拒绝则没有执行事件。
+      else if (preparing && isRegistered()) await drain();
+    } finally {
+      release();
+    }
+  };
+  const reportFinalizationFailure = (error: unknown) => {
+    host.logger?.warn?.("v4 prompt finalization failed", {
+      error: error instanceof Error ? error.message : String(error),
+      inputId: params.inputId,
+      sessionId,
+    });
+  };
 
   let admission: SendInputResult;
   try {
-    admission = await record.app.sendInput(
+    if (!isRegistered()) throw new V4SessionNotFoundError(sessionId);
+    if (!preflighted) {
+      await preflightPromptTurn(host, record, params);
+      // 预检可跨过同名恢复或原 record 换绑，不能把旧命令改投新实例。
+      if (!isRegistered()) throw new V4SessionNotFoundError(sessionId);
+    }
+    if (record.persistence === "deferred") record.persistence = "immediate";
+    const activeAutomationId = resolveTurnAutomationId(params);
+    const activeOffPeakTaskId = resolveTurnOffPeakTaskId(params);
+    const turnToolDisallowlist = buildTurnToolDisallowlist(
+      params,
+      activeAutomationId,
+      activeOffPeakTaskId,
+    );
+    preparing = true;
+    scope = prepareSessionPrompt(record, isRegistered, {
+      automationId: activeAutomationId,
+      offPeakTaskId: activeOffPeakTaskId,
+      botDeliveryTarget: params.botDeliveryTarget,
+      requireQueue: params.requireQueue,
+    });
+    // 准备归因会同步读取 Core 身份，期间宿主可能重入换绑。最后一次复核必须紧贴实际派发。
+    if (!isRegistered()) throw new V4SessionNotFoundError(sessionId);
+    admission = await app.sendInput(
       {
         text: params.content,
         ...(params.attachments ? { attachments: params.attachments } : {}),
@@ -289,80 +327,50 @@ async function startPromptTurnAfterPreflight(
       },
     );
   } catch (error) {
-    clearPromptRecordState(
-      record,
-      previousAutomationId,
-      previousOffPeakTaskId,
-      previousBotDeliveryTarget,
-    );
-    await host.afterLegacyStateMutation?.(record, "prompt_failed");
+    // 保留 admission 原错，收尾错误另报，不能把已失败的输入伪装成一次可重试的新命令。
+    await finalize(() => host.afterLegacyStateMutation?.(record, "prompt_failed"))
+      .catch(reportFinalizationFailure);
     throw error;
   }
 
-  if (admission.kind === "rejected") {
-    clearPromptRecordState(
-      record,
-      previousAutomationId,
-      previousOffPeakTaskId,
-      previousBotDeliveryTarget,
-    );
-    throw new V4PromptRejectedError(
-      "activePrompt",
-      `Core prompt admission rejected: ${admission.reason}`,
-    );
-  }
-
-  if (admission.kind === "queued") {
-    clearPromptRecordState(
-      record,
-      previousAutomationId,
-      previousOffPeakTaskId,
-      previousBotDeliveryTarget,
-    );
+  if (admission.kind !== "started_turn") {
+    // 只撤销本次临时归因；排队 ACK 与 Core 回执同步，不等 publisher 或订阅者。
+    void finalize().catch(reportFinalizationFailure);
+    if (admission.kind === "rejected") {
+      throw new V4PromptRejectedError(
+        "activePrompt",
+        `Core prompt admission rejected: ${admission.reason}`,
+      );
+    }
     return { admission, turnStarted: Promise.resolve() };
   }
 
-  const completion = runWithSessionResidencyFinalization(record, async () => {
-    let mutationReason = "prompt_completed";
+  // 先绑定真实执行再启动收尾；ACK 不等待，只有这一份租约决定何时归还句柄和排空。
+  const identity = scope.started(admission.turnId, admission.completion);
+  const completion = finalize(async (outcome) => {
+    if (outcome?.status !== "failed") return host.afterLegacyStateMutation?.(record, "prompt_completed");
+    // 租约刚复核了本代写权。日志钩子也能同步重入下一轮，不得插在复核与真正的终态发布之间。
     try {
-      await admission.completion;
-    } catch (error) {
-      mutationReason = "prompt_failed";
+      await host.afterLegacyStateMutation?.(record, "prompt_failed");
+    } finally {
+      const { error } = outcome;
       host.logger?.warn?.("v4 background turn failed", {
         error: error instanceof Error ? error.message : String(error),
         inputId: params.inputId,
-        sessionId: record.app.sessionId,
+        sessionId,
+        ...identity,
       });
-    } finally {
-      clearPromptRecordState(
-        record,
-        previousAutomationId,
-        previousOffPeakTaskId,
-        previousBotDeliveryTarget,
-      );
-      await host.afterLegacyStateMutation?.(record, mutationReason);
     }
   });
-  void completion.catch(() => undefined);
+  void completion.catch(reportFinalizationFailure);
   host.logger?.info?.("v4 prompt admitted", {
     attachmentCount: params.attachments?.length ?? 0,
     inputId: params.inputId,
-    sessionId: record.app.sessionId,
+    sessionId,
     textLength: params.content.length,
+    ...identity,
   });
   return { admission, completion, turnStarted: Promise.resolve() };
-}
-
-function clearPromptRecordState(
-  record: V4SessionRecordView,
-  previousAutomationId: string | undefined,
-  previousOffPeakTaskId: string | undefined,
-  previousBotDeliveryTarget: V4SessionRecordView["activeBotDeliveryTarget"],
-): void {
-  record.activeAutomationId = previousAutomationId;
-  // 闲时轮身份与 automation 同规则随 turn 还原，防止跨轮残留误拒 OffPeakCreate。
-  record.activeOffPeakTaskId = previousOffPeakTaskId;
-  record.activeBotDeliveryTarget = previousBotDeliveryTarget;
 }
 
 export function buildTurnToolDisallowlist(

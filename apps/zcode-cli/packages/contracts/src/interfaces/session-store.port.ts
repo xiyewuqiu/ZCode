@@ -406,7 +406,28 @@ export interface TokenUsageInfo {
   cache: {
     read: number;
     write: number;
+    /** 仅存储使用。旧记录会把缺项补成 0，未标明来源的零不能当作实测。 */
+    reported?: "both" | "read" | "write" | "none";
   };
+}
+
+/** 恢复和实时使用相同的完整样本口径；旧记录只有双正值能排除缺项补零。 */
+export function measuredCacheSample({ input, cache }: Pick<TokenUsageInfo, "input" | "cache">) {
+  const { read, write, reported } = cache;
+  const complete = reported === undefined ? read > 0 && write > 0 : reported === "both";
+  if (
+    !complete ||
+    !Number.isSafeInteger(input) ||
+    input <= 0 ||
+    !Number.isSafeInteger(read) ||
+    read < 0 ||
+    !Number.isSafeInteger(write) ||
+    write < 0 ||
+    read + write > input
+  ) {
+    return undefined;
+  }
+  return { inputTokens: input, cacheReadTokens: read, cacheWriteTokens: write };
 }
 
 export interface AssistantMessageInfo {
@@ -1247,8 +1268,10 @@ export interface SessionStorePort {
     options?: SessionDeletionInspectOptions,
   ): Promise<void>;
   completeSessionDeletion?(sessionID: SessionId): Promise<void>;
-  registerSessionRuntime?(sessionID: SessionId): Promise<void>;
-  unregisterSessionRuntime?(sessionID: SessionId): Promise<void>;
+  /** 只在同一连接内比较；用于预读首帧与拿到独占预留之间检测其他连接的提交。 */
+  sessionHistoryVersion?(): number;
+  /** 物化前独占登记。仅持有者可在收尾后调用返回的幂等释放函数，不能凭 ID 撤销后继。 */
+  registerSessionRuntime?(sessionID: SessionId): Promise<() => Promise<void>>;
   assertSessionNotDeleting?(sessionID: SessionId): Promise<void>;
   createSession(input: CreateSessionInput): Promise<SessionInfo>;
   /** legacy 兼容原语；V4 stable/compact-edit fork 禁止调用，统一走 commitForkBundle。 */

@@ -20,6 +20,7 @@ import type {
   TestResultLine,
   VersionsMetadata,
 } from "./e2e-reporting-types.js";
+import { readRendererPerformance } from "./e2e-reporting-stats.js";
 import type { E2EFailureArtifactRefs } from "./e2e-failure-artifacts.js";
 import { writeE2ECoverageHeatmap } from "./e2e-coverage-heatmap.js";
 import { createE2EUICoverageCollector } from "./e2e-ui-coverage.js";
@@ -258,70 +259,95 @@ export function createE2EReporter(options: E2EReporterOptions) {
     process.env.ZCODE_E2E_PERF_SAMPLE_INTERVAL_MS ?? DEFAULT_PROCESS_SAMPLE_INTERVAL_MS,
   );
   let processSampleTimer: ReturnType<typeof setInterval> | null = null;
-  let processSamplingActive = false;
+  let processSampleInFlight: Promise<void> | undefined;
 
   const ensureDirs = () => {
     mkdirSync(perfDir, { recursive: true });
   };
 
-  const processSamplePath = () => {
-    const workerId = sanitizeFilePart(process.env.ZCODE_E2E_WORKER_ID ?? "main");
-    return resolve(perfDir, `process-samples-${workerId}.ndjson`);
-  };
+  const processSamplePath = (workerId: string) =>
+    resolve(perfDir, `process-samples-${sanitizeFilePart(workerId)}.ndjson`);
 
-  const sampleProcessMetrics = async (sessionBrowser: WebdriverIO.Browser, specs: string[]) => {
-    if (processSamplingActive) {
-      return;
-    }
-    processSamplingActive = true;
+  const sampleProcessMetrics = async (
+    sessionBrowser: WebdriverIO.Browser,
+    specs: string[],
+    includeRenderer: boolean,
+  ) => {
+    const workerId = process.env.ZCODE_E2E_WORKER_ID ?? "main";
+    let failure = "process sample unavailable";
     try {
-      const workerId = process.env.ZCODE_E2E_WORKER_ID ?? "main";
-      const sample = await sessionBrowser.electron.execute((electron) => {
-        return {
-          capturedAt: new Date().toISOString(),
-          mainPid: process.pid,
-          metrics: electron.app.getAppMetrics().map((metric) => ({
-            cpuPercent: metric.cpu.percentCPUUsage,
-            idleWakeupsPerSecond: metric.cpu.idleWakeupsPerSecond,
-            memoryPeakWorkingSetKb: metric.memory.peakWorkingSetSize,
-            memoryPrivateBytes: metric.memory.privateBytes,
-            memoryWorkingSetKb: metric.memory.workingSetSize,
-            name: metric.name,
-            pid: metric.pid,
-            serviceName: metric.serviceName,
-            type: metric.type,
-          })),
-          windows: electron.BrowserWindow.getAllWindows()
-            .filter((win) => !win.isDestroyed())
-            .map((win) => ({
-              id: win.id,
-              pid: win.webContents.getOSProcessId(),
-              title: win.getTitle(),
-              url: win.webContents.getURL(),
-              visible: win.isVisible(),
-            })),
-        };
-      });
+      const sample = await sessionBrowser.electron.execute(async (electron, readRenderer: boolean) => {
+        const capturedAt = new Date().toISOString();
+        const metrics = electron.app.getAppMetrics().map((metric) => ({
+          cpuPercent: metric.cpu.percentCPUUsage,
+          idleWakeupsPerSecond: metric.cpu.idleWakeupsPerSecond,
+          memoryPeakWorkingSetKb: metric.memory.peakWorkingSetSize,
+          memoryPrivateBytes: metric.memory.privateBytes,
+          memoryWorkingSetKb: metric.memory.workingSetSize,
+          pid: metric.pid,
+          type: metric.type,
+        }));
+        const windows = await Promise.all(
+          electron.BrowserWindow.getAllWindows()
+            .filter((win) => !win.isDestroyed() && !win.webContents.isDestroyed())
+            .map(async (win) => {
+              const contents = win.webContents;
+              const info = { id: win.id, pid: contents.getOSProcessId(), visible: win.isVisible() };
+              // 定时采样只取进程指标。仅在开始和结束读取已加载的桌面文档，不记录窗口标题和 URL。
+              if (!readRenderer || contents.isLoadingMainFrame()) return info;
+              try {
+                const frame = contents.mainFrame;
+                const url = new URL(frame.url);
+                const desktopPage = url.protocol === "file:" ||
+                  (["http:", "https:"].includes(url.protocol) &&
+                    ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
+                if (!desktopPage || !url.searchParams.has("zcodeLaunchMarks")) return info;
+                const rendererPerformance: unknown = await frame.executeJavaScript(
+                  "globalThis.__ZCODE_RENDERER_PERFORMANCE__",
+                );
+                if (contents.isDestroyed() || frame.isDestroyed() || contents.mainFrame !== frame) {
+                  return info;
+                }
+                return { ...info, rendererPerformance };
+              } catch {
+                // 刷新、窗口关闭或 Renderer 退出时不拼接另一代的值，CPU/内存样本仍有效。
+                return info;
+              }
+            }),
+        );
+        return { capturedAt, mainPid: process.pid, metrics, windows };
+      }, includeRenderer);
 
-      // Bugfix（2026-11-18 mac E2E）：App 重启/退出瞬间 electron.execute 可能返回 undefined 而不抛错，
-      // 展开后只剩 specs/workerId 的半条样本会让汇总 .reduce 崩溃、整次运行写不出 summary.json。
-      // 没有 metrics 就不是样本，记到采样错误里。
-      if (!Array.isArray((sample as { metrics?: unknown } | undefined)?.metrics)) {
-        throw new Error("process sample returned no metrics (app restarting or quitting)");
+      // App 重启/退出瞬间 execute 可能返回 undefined。不能写出没有 metrics 的半条样本。
+      if (!Array.isArray(sample?.metrics)) {
+        failure = "process sample returned no metrics (app restarting or quitting)";
+        throw new Error(failure);
       }
-      appendJsonLine(processSamplePath(), {
-        ...(sample as Omit<ProcessMetricSample, "workerId" | "specs">),
-        specs: normalizeSpecs(specs),
+      appendJsonLine(processSamplePath(workerId), {
+        capturedAt: sample.capturedAt,
+        mainPid: sample.mainPid,
+        metrics: sample.metrics,
+        windows: (sample.windows ?? []).map((win) => ({
+          id: win.id,
+          pid: win.pid,
+          visible: win.visible,
+          rendererPerformance: readRendererPerformance(
+            "rendererPerformance" in win ? win.rendererPerformance : undefined,
+          ),
+        })),
+        specs: normalizeSpecs(specs).map((spec) => {
+          const path = spec.split(/[?#]/u, 1)[0] ?? "";
+          const index = path.lastIndexOf("/test/e2e/");
+          return index >= 0 ? path.slice(index + 1) : path.slice(path.lastIndexOf("/") + 1);
+        }),
         workerId,
       } satisfies ProcessMetricSample);
-    } catch (error) {
+    } catch {
       appendJsonLine(resolve(perfDir, "process-sampling-errors.ndjson"), {
         capturedAt: new Date().toISOString(),
-        error: error instanceof Error ? error.message : String(error),
-        workerId: process.env.ZCODE_E2E_WORKER_ID ?? "main",
+        error: failure,
+        workerId,
       });
-    } finally {
-      processSamplingActive = false;
     }
   };
 
@@ -386,13 +412,21 @@ export function createE2EReporter(options: E2EReporterOptions) {
         return;
       }
       ensureDirs();
-      await sampleProcessMetrics(sessionBrowser, specs);
+      const collect = (includeRenderer: boolean) => {
+        processSampleInFlight ??= sampleProcessMetrics(sessionBrowser, specs, includeRenderer)
+          .finally(() => {
+            processSampleInFlight = undefined;
+          });
+        return processSampleInFlight;
+      };
+      const initial = collect(true);
       processSampleTimer = setInterval(
         () => {
-          void sampleProcessMetrics(sessionBrowser, specs);
+          void collect(false);
         },
         Math.max(1000, processSampleIntervalMs),
       );
+      await initial;
     },
 
     async startUICoverage(sessionBrowser: WebdriverIO.Browser) {
@@ -404,7 +438,9 @@ export function createE2EReporter(options: E2EReporterOptions) {
         clearInterval(processSampleTimer);
         processSampleTimer = null;
       }
-      await sampleProcessMetrics(sessionBrowser, specs);
+      // 不能因周期样本正在飞而跳过唯一包含最后几次 attach 的终点快照。
+      await processSampleInFlight;
+      await sampleProcessMetrics(sessionBrowser, specs, true);
     },
 
     async stopUICoverage() {

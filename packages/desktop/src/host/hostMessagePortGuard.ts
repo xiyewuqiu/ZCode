@@ -1,4 +1,4 @@
-import { hostIncomingMessageSchema } from "@zcode/shared";
+import { HostMessageTypes, hostIncomingMessageSchema } from "@zcode/shared";
 
 export interface CloseableTransferredPort {
   close(): void;
@@ -17,6 +17,10 @@ function closeTransferredPort(port: CloseableTransferredPort | undefined): void 
   }
 }
 
+export function closeUnclaimedPorts(event: HostIncomingMessageEventLike, claimed = 0): void {
+  for (let i = claimed; i < event.ports.length; i++) closeTransferredPort(event.ports[i]);
+}
+
 /** schema invalid 时 transferred port 不会再被任何 ChannelServer 接管，必须就地关闭。 */
 export function parseHostIncomingMessageEvent(
   event: HostIncomingMessageEventLike,
@@ -24,9 +28,12 @@ export function parseHostIncomingMessageEvent(
   // clean pnpm install 下 zod 会位于 @zcode/shared 私有 node_modules；导出函数若
   // 依赖推断返回型，.d.ts 会引用不可移植的私有 ZodSafeParseResult 路径。
   const result = hostIncomingMessageSchema.safeParse(event.data);
-  if (!result.success) {
-    for (const port of event.ports) closeTransferredPort(port);
-  }
+  // InitLocal 只装配进程。它没有 Main 可撤销的 attachmentId，夹带的端口不能变成隐式写连接。
+  const takesPort = result.success && (
+    result.data.type === HostMessageTypes.AttachServicePort ||
+    result.data.type === HostMessageTypes.UpdateDataBaseDir
+  );
+  closeUnclaimedPorts(event, takesPort ? 1 : 0);
   return result;
 }
 

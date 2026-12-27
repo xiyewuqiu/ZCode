@@ -1,12 +1,12 @@
 import { getDatabaseStartupPortPayload } from "./databaseStartupRelay.js";
 import { randomUUID } from "node:crypto";
 import { release as readPlatformRelease } from "node:os";
-import { app, BrowserWindow, Menu, MessageChannelMain, nativeImage } from "electron";
+import { app, BrowserWindow, dialog, MessageChannelMain, nativeImage } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { HostMessageTypes, InternalChannels, PlatformChannels, type Locale } from "@zcode/shared";
 import { TID_V4_COMPOSER_INPUT } from "@zcode/shared/test-ids";
 import { createBrowserWindow } from "./desktopWindowChrome.js";
-import type { HostInitMessage, WindowBootstrapOptions } from "./desktopHostProcess.js";
+import { bindHostProcessRenderer, type HostInitMessage, type WindowBootstrapOptions } from "./desktopHostProcess.js";
 import type { StartupWorkspaceWarmupTarget } from "./startupWorkspace.js";
 import type { RemoteAssetDirs } from "./desktopRuntimeEnv.js";
 import { markStartupStage } from "./startupStageMetrics.js";
@@ -69,6 +69,70 @@ async function probeComposerInputReady(win: BrowserWindow): Promise<void> {
   }
 }
 
+/** 首次连接、reload 与重挂共用一个入口。撤销句柄只指向本次物理端口，不能按窗口释放后继。 */
+function attachLocalServicePort(
+  win: BrowserWindow,
+  child: ElectronUtilityProcess,
+  isCurrent: () => boolean,
+  logger: { warn: (...args: unknown[]) => void },
+): (() => void) | undefined {
+  const startupPayload = getDatabaseStartupPortPayload(child, win);
+  if (!startupPayload) throw new Error("Host startup binding is unavailable");
+  const attachmentId = randomUUID();
+  const { port1, port2 } = new MessageChannelMain();
+  let transferred = false;
+  let delivered = false;
+  let revoked = false;
+  let unbindRenderer: (() => void) | undefined;
+  const close = (port: typeof port1) => {
+    try {
+      port.close();
+    } catch (error) {
+      logger.warn("[desktop-window] failed to close undelivered service port", error);
+    }
+  };
+  const detach = () => {
+    if (revoked) return;
+    revoked = true;
+    unbindRenderer?.();
+    try {
+      child.postMessage({ type: HostMessageTypes.DetachServicePort, attachmentId });
+    } catch (error) {
+      // Host 可能先退出；旧端口的收尾不能阻塞下一代连接或者关窗回收。
+      logger.warn("[desktop-window] failed to detach local service port", error);
+    }
+  };
+  try {
+    child.postMessage(
+      {
+        type: HostMessageTypes.AttachServicePort,
+        requestId: randomUUID(),
+        attachmentId,
+        clientMode: "desktop-continuous",
+        scope: { kind: "local" },
+      },
+      [port2],
+    );
+    transferred = true;
+    // 两次 postMessage 均可同步重入。只给实际收到端口的那一代页面开放原生能力。
+    if (!isCurrent()) return;
+    win.webContents.postMessage(InternalChannels.ServicePort, startupPayload, [port1]);
+    delivered = true;
+    if (!isCurrent()) return;
+    unbindRenderer = bindHostProcessRenderer(child, win);
+    if (!unbindRenderer) throw new Error("Host renderer binding is unavailable");
+    return detach;
+  } finally {
+    // 即使发送时抛错也不推断对端一定未收到；按本次唯一 ID 幂等撤销，绝不结束 Host。
+    if (!unbindRenderer) detach();
+    if (!transferred) close(port2);
+    if (!delivered) close(port1);
+  }
+}
+
+// Electron 事件持有窗口实例；按数字 ID 清理共享资源前必须确认该实例仍是登记者。
+const windowInstances = new Map<number, BrowserWindow>();
+
 export function createWindow(options: {
   iconPath: string;
   preloadPath: string;
@@ -83,11 +147,8 @@ export function createWindow(options: {
     // 窗口生命周期只负责组装其余 InitLocal 字段。
     initMessage: Omit<HostInitMessage, "zcodeBuiltinProviderConfigFilePath">,
   ) => ElectronUtilityProcess;
-  disposeHostProcess: (
-    child: ElectronUtilityProcess,
-    label: string,
-    forceKillDelayMs?: number,
-  ) => void;
+  /** 窗口只释放观察者；Host 保活、握手与回收均由 Main 的进程监管路径裁决。 */
+  onHostWindowClosed: (child: ElectronUtilityProcess, windowId: number, label: string) => void;
   disposeRemoteWorkspaceSessionsForWindow: (windowId: number, reason: string) => void;
   reattachRemoteWorkspaceSessionsForWindow: (win: BrowserWindow, reason: string) => void;
   bootstrap?: WindowBootstrapOptions;
@@ -109,24 +170,12 @@ export function createWindow(options: {
   runtimeProcessEnvWaitTimeoutMs?: number;
   /** Local Host map insertion completed; presentation facts can now be replayed safely. */
   onHostProcessReady?: (windowKey: number) => void;
-  /**
-   * 窗口关闭时 main 的最后生命周期决定：返回 true 表示 owner Host 因仍有只读订阅者被保留，
-   * 调用方不得 disposeHostProcess；返回 false/缺省走原路径退出 Host 并触发 readonly-unavailable。
-   */
-  shouldRetainHostOnWindowClose?: (
-    child: ElectronUtilityProcess,
-    windowId: number,
-    label: string,
-  ) => boolean;
-  /**
-   * 显式新窗口 re-attach：若存在保留的 owner Host，main 通过既有 AttachServicePort 复用同一
-   * Host/CLI 并把 hub 的 ownerWindowId/lease 路由更新到新窗口；返回 true 时本窗口不再 spawn Host。
-   */
-  tryAdoptRetainedHostForWindow?: (
+  /** Main 同步提交物理窗口绑定与 owner/lease 路由；成功返回后这里只发布窗口映射、补挂端口。 */
+  tryAdoptRetainedHostForWindow: (
     win: BrowserWindow,
     windowId: number,
     label: string,
-  ) => boolean;
+  ) => ElectronUtilityProcess | undefined;
   resolveBrowserViewOwner?: Parameters<typeof createBrowserWindow>[0]["resolveBrowserViewOwner"];
 }) {
   const win = createBrowserWindow({
@@ -163,7 +212,6 @@ export function createWindow(options: {
   }
 
   const wcId = win.webContents.id;
-  const browserWindowId = win.id;
   // 启动阶段埋点第 3 段（first frame）：首帧可显示，与“页面加载完”是两个不同的事实，
   // 谁先到算谁；记录器只认首次，多窗口/reload 不会重复计数。
   win.once("ready-to-show", () => {
@@ -175,165 +223,268 @@ export function createWindow(options: {
     void probeComposerInputReady(win);
   });
   // 资源遥测据此把主窗口 renderer 归 renderer_main；辅助窗口与 DevTools 归 chromium_other。
+  windowInstances.set(wcId, win);
   registerMainApplicationWindow(wcId);
-  let domReadyGeneration = 0;
-  let cancelRuntimeProcessEnvWait: (() => void) | null = null;
-  win.webContents.on("dom-ready", async () => {
-    cancelRuntimeProcessEnvWait?.();
-    cancelRuntimeProcessEnvWait = null;
-    const currentDomReadyGeneration = ++domReadyGeneration;
-    options.logger.info(`[createWindow] dom-ready fired (${label})`);
+  // 宿主启动与页面加载并行。只有进程退出才需要重新解析宿主；刷新只替换观察端口。
+  let closed = false;
+  let preparing = false;
+  let watchedHost: { child: ElectronUtilityProcess; onExit: () => void } | undefined;
+  // webContents.id 跨 reload 不变。用文档实例隔离端口与异步回调，不把它当作 Host 的代际。
+  let renderer: { detachPort?: () => void; attempted?: boolean } | undefined;
+  let cancelRuntimeProcessEnvWait: (() => void) | undefined;
+  const unavailable = () =>
+    closed || windowInstances.get(wcId) !== win || options.forceQuitRef.current ||
+    win.isDestroyed() || win.webContents.isDestroyed();
 
-    if (process.platform === "win32" && !win.isDestroyed()) {
-      win.show();
-      win.focus();
-    }
+  function unwatchHost(): void {
+    if (!watchedHost) return;
+    watchedHost.child.removeListener("exit", watchedHost.onExit);
+    watchedHost = undefined;
+  }
 
-    const oldChild = options.windowHostProcessMap.get(wcId);
-    // renderer 刷新（reload）
-    // 曾经无条件杀掉旧 host 进程再重建——host 连带 CLI agent 一起死，运行中的会话直接消失，
-    // 这正是「会话身份易失」病根。host/CLI 的生命周期属于窗口而非
-    // renderer 加载周期：reload 只需给存活的 host 补挂一条新 RPC MessagePort
-    // （复用 web 远控的 AttachServicePort 通道），renderer 重新订阅即可恢复投影。
-    // 旧端口的 ChannelServer 会随 renderer 上下文销毁触发 close 自行回收。
-    if (oldChild && oldChild.pid !== undefined) {
-      try {
-        const startupPayload = getDatabaseStartupPortPayload(oldChild);
-        if (!startupPayload) throw new Error("Previous Host startup binding is unavailable");
-        const { port1, port2 } = new MessageChannelMain();
-        oldChild.postMessage(
-          {
-            type: HostMessageTypes.AttachServicePort,
-            requestId: randomUUID(),
-            attachmentId: randomUUID(),
-            clientMode: "desktop-continuous",
-            scope: { kind: "local" },
-          },
-          [port2],
-        );
-        win.webContents.postMessage(InternalChannels.ServicePort, startupPayload, [port1]);
-        options.logger.info(
-          `[createWindow] renderer reloaded, reattached to existing host (${label}), pid=${oldChild.pid}`,
-        );
-        options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:renderer-reload`);
-        return;
-      } catch (error) {
-        options.logger.warn(
-          `[createWindow] reattach to existing host failed (${label}), falling back to respawn:`,
-          error,
-        );
-      }
-    }
-    if (oldChild) {
-      options.logger.info(
-        `[createWindow] killing previous host process for (${label}), pid=${oldChild.pid ?? "unknown"}`,
-      );
-      options.disposeHostProcess(oldChild, `${label}:reload`, 150);
-    }
-
-    if (options.tryAdoptRetainedHostForWindow?.(win, wcId, label)) {
-      options.logger.info(
-        `[createWindow] adopted retained owner host for (${label}); no new host spawned`,
-      );
-      options.onHostProcessReady?.(wcId);
-      options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:adopted-owner-host`);
-      return;
-    }
-
-    const spawnLocalHost = (runtimeProcessEnvPatch: Record<string, string>) => {
-      if (currentDomReadyGeneration !== domReadyGeneration || win.isDestroyed()) {
-        return;
-      }
-      const primaryWarmupTarget = options.agentWarmupTargets?.[0];
-      const child = options.spawnHostProcess(win, label, {
-        type: HostMessageTypes.InitLocal,
-        deviceMid: options.deviceMid,
-        workspacePath: primaryWarmupTarget?.workspacePath,
-        workspaceIdentity: primaryWarmupTarget?.workspaceIdentity,
-        ...(options.agentWarmupTargets && options.agentWarmupTargets.length > 0
-          ? { agentWarmupTargets: [...options.agentWarmupTargets] }
-          : {}),
-        runtimeProcessEnvPatch,
-        // 同一窗口会后台索引所有已恢复 workspace，不只索引启动时的 active workspace。
-        // fallback 必须跟随 local Host 生命周期常驻，否则非 active 历史目录被删除后会用失效 cwd 反复 spawn。
-        agentSpawnFallbackCwd: options.agentSpawnFallbackCwd,
-        remoteAssets: options.remoteAssets,
-        // Host 的 X-Client-Language 以 Main 的实时界面语言为准；与后续变更消息同端口按序到达。
-        ...(options.currentApplicationLocale ? { locale: options.currentApplicationLocale() } : {}),
-        // 回复语言同理：InitLocal 先于 Host 创建服务与 spawn CLI，CLI 不会读到"尚未加载"。
-        replyLanguage: options.currentReplyLanguage(),
+  function watchHost(child: ElectronUtilityProcess): void {
+    if (watchedHost?.child === child) return;
+    unwatchHost();
+    const onExit = () => {
+      if (watchedHost?.onExit !== onExit) return;
+      watchedHost = undefined;
+      const mapped = options.windowHostProcessMap.get(wcId);
+      if (unavailable() || (mapped && mapped !== child)) return;
+      if (mapped === child) options.windowHostProcessMap.delete(wcId);
+      const page = renderer;
+      if (!page) return;
+      // 已挂载业务根不接收第二个本地端口。等本轮 exit 的 Hub 清账完成，由用户重载
+      // 原页面再解析宿主；不向已退出的 child 发 Detach，也不自动重放业务命令。
+      delete page.detachPort;
+      queueMicrotask(() => {
+        if (renderer !== page || unavailable() || options.windowHostProcessMap.has(wcId)) return;
+        void reportConnectionFailure(new Error("Local service process exited"));
       });
-      options.windowHostProcessMap.set(wcId, child);
-      options.onHostProcessReady?.(wcId);
-      options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:renderer-ready`);
     };
+    watchedHost = { child, onExit };
+    child.once("exit", onExit);
+  }
 
-    if (!options.runtimeProcessEnvPatchPromise) {
-      spawnLocalHost(options.runtimeProcessEnvFallbackPatch);
+  function detachRenderer(): void {
+    const previous = renderer;
+    renderer = undefined;
+    previous?.detachPort?.();
+  }
+
+  async function reportConnectionFailure(error: unknown): Promise<void> {
+    options.logger.warn(`[createWindow] local service connection failed (${label})`, error);
+    const page = renderer;
+    const child = options.windowHostProcessMap.get(wcId);
+    if (!page || unavailable() || win.webContents.isCrashed()) return;
+    // 投递失败不是进程退出。等待用户选择期间页面可能已自行恢复，旧响应不得再刷新后继。
+    const isZh = options.currentApplicationLocale?.() === "zh-CN";
+    try {
+      const choice = await dialog.showMessageBox(win, {
+        type: "warning",
+        message: isZh ? "无法重新连接本机服务" : "Could not reconnect to the local service",
+        detail: isZh
+          ? "请重新加载窗口。此操作不会停止后台任务。"
+          : "Reload the window to retry without stopping background work.",
+        buttons: isZh ? ["重新加载", "稍后"] : ["Reload", "Later"],
+        cancelId: 1,
+      });
+      if (
+        choice.response === 0 && !unavailable() && renderer === page && !page.detachPort &&
+        options.windowHostProcessMap.get(wcId) === child && !win.webContents.isCrashed() &&
+        !win.webContents.isLoadingMainFrame()
+      ) win.reload();
+    } catch (dialogError) {
+      options.logger.warn(`[createWindow] local service recovery failed (${label})`, dialogError);
+    }
+  }
+
+  function connectRenderer(child: ElectronUtilityProcess): void {
+    const page = renderer;
+    if (!page || page.attempted) return;
+    const isCurrent = () =>
+      renderer === page && !unavailable() && !win.webContents.isCrashed() &&
+      watchedHost?.child === child && options.windowHostProcessMap.get(wcId) === child;
+    if (!isCurrent()) return;
+    page.attempted = true;
+    try {
+      const detach = attachLocalServicePort(win, child, isCurrent, options.logger);
+      if (!detach) return;
+      if (!isCurrent()) {
+        detach();
+        return;
+      }
+      page.detachPort = detach;
+    } catch (error) {
+      if (isCurrent()) void reportConnectionFailure(error);
+      else options.logger.warn(`[createWindow] discarded stale service port (${label})`, error);
       return;
     }
-    let settled = false;
+    options.logger.info(`[createWindow] attached to local service (${label}), pid=${child.pid}`);
+    try {
+      options.reattachRemoteWorkspaceSessionsForWindow(win, `${label}:renderer-ready`);
+    } catch (error) {
+      // 远端观察者有自己的重挂路径，不能因此回滚已连通的本地端口或重建执行者。
+      options.logger.warn(`[createWindow] remote renderer reattach failed (${label})`, error);
+    }
+  }
+
+  function prepareLocalService(runtimeProcessEnvPatch?: Record<string, string>): void {
+    if (unavailable() || renderer?.attempted) return;
+    // 原生操作同步重入 dom-ready 时，先让本轮完成发布或撤销，不能并发占用同一个窗口号。
+    if (preparing) {
+      queueMicrotask(() => prepareLocalService(runtimeProcessEnvPatch));
+      return;
+    }
+    preparing = true;
+    try {
+      resolveLocalService(runtimeProcessEnvPatch);
+    } finally {
+      preparing = false;
+    }
+  }
+
+  function resolveLocalService(runtimeProcessEnvPatch?: Record<string, string>): void {
+    // 等待环境期间其他窗口可能关掉了。每次分配前重新裁决，不能用等待开始时的旧快照 fork。
+    const existing = options.windowHostProcessMap.get(wcId);
+    if (existing) {
+      cancelRuntimeProcessEnvWait?.();
+      if (!getDatabaseStartupPortPayload(existing, win)) {
+        void reportConnectionFailure(new Error("Local service belongs to another window"));
+        return;
+      }
+      watchHost(existing);
+      connectRenderer(existing);
+      return;
+    }
+    let child: ElectronUtilityProcess;
+    try {
+      const retained = options.tryAdoptRetainedHostForWindow(win, wcId, label);
+      if (retained) {
+        // 重挂已撤销空闲探测；旧预热回调不能再重试投递，或在该 child 退出后意外冷建。
+        cancelRuntimeProcessEnvWait?.();
+        child = retained;
+      } else {
+        // 撤销保留探测、重挂失败等同步回调也可能触发关窗或发布其它绑定。
+        if (unavailable()) return;
+        if (options.windowHostProcessMap.has(wcId)) {
+          queueMicrotask(prepareLocalService);
+          return;
+        }
+        if (!runtimeProcessEnvPatch && options.runtimeProcessEnvPatchPromise) {
+          waitForRuntimeProcessEnv(options.runtimeProcessEnvPatchPromise);
+          return;
+        }
+        const target = options.agentWarmupTargets?.[0];
+        child = options.spawnHostProcess(win, label, {
+          type: HostMessageTypes.InitLocal,
+          deviceMid: options.deviceMid,
+          workspacePath: target?.workspacePath,
+          workspaceIdentity: target?.workspaceIdentity,
+          ...(options.agentWarmupTargets?.length
+            ? { agentWarmupTargets: [...options.agentWarmupTargets] }
+            : {}),
+          runtimeProcessEnvPatch: runtimeProcessEnvPatch ?? options.runtimeProcessEnvFallbackPatch,
+          agentSpawnFallbackCwd: options.agentSpawnFallbackCwd,
+          remoteAssets: options.remoteAssets,
+          ...(options.currentApplicationLocale ? { locale: options.currentApplicationLocale() } : {}),
+          replyLanguage: options.currentReplyLanguage(),
+        });
+      }
+    } catch (error) {
+      void reportConnectionFailure(error);
+      return;
+    }
+    const mapped = options.windowHostProcessMap.get(wcId);
+    if (unavailable() || (mapped && mapped !== child)) {
+      // 原生调用同步重入 closed 时，刚完成绑定的 child 还未发布，也必须交回同一保留裁决。
+      options.onHostWindowClosed(child, wcId, label);
+      return;
+    }
+    if (!getDatabaseStartupPortPayload(child, win)) {
+      // 重挂提交后的通知也可能与真实 exit 交错，不能将退场的 child 写回窗口映射。
+      void reportConnectionFailure(new Error("Local service exited during window registration"));
+      return;
+    }
+    options.windowHostProcessMap.set(wcId, child);
+    watchHost(child);
+    try {
+      options.onHostProcessReady?.(wcId);
+    } catch (error) {
+      options.logger.warn(`[createWindow] host ready notification failed (${label})`, error);
+    }
+    connectRenderer(child);
+  }
+
+  function waitForRuntimeProcessEnv(preparation: Promise<Record<string, string>>): void {
+    // 同一窗口连续 reload 共享同一次准备；完成时只连接届时已经 ready 的页面。
+    if (cancelRuntimeProcessEnvWait) return;
     const waitTimeoutMs =
       options.runtimeProcessEnvWaitTimeoutMs ?? DEFAULT_RUNTIME_PROCESS_ENV_WAIT_TIMEOUT_MS;
-    let timeout: ReturnType<typeof setTimeout> | null = null;
-    const cancelWait = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timeout) {
-        clearTimeout(timeout);
-      }
+    const cancel = () => {
+      clearTimeout(timeout);
+      if (cancelRuntimeProcessEnvWait === cancel) cancelRuntimeProcessEnvWait = undefined;
     };
-    const completeWait = (runtimeProcessEnvPatch: Record<string, string>) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      if (timeout) {
-        clearTimeout(timeout);
-      }
-      if (cancelRuntimeProcessEnvWait === cancelWait) {
-        cancelRuntimeProcessEnvWait = null;
-      }
-      spawnLocalHost(runtimeProcessEnvPatch);
+    const finish = (patch: Record<string, string>) => {
+      if (cancelRuntimeProcessEnvWait !== cancel) return;
+      cancel();
+      prepareLocalService(patch);
     };
-    cancelRuntimeProcessEnvWait = cancelWait;
-    timeout = setTimeout(() => {
-      options.logger.warn(
-        `[createWindow] runtime env prewarm exceeded ${waitTimeoutMs}ms after dom-ready (${label}), using shell-free fallback`,
-      );
-      completeWait(options.runtimeProcessEnvFallbackPatch);
+    const timeout = setTimeout(() => {
+      options.logger.warn(`[createWindow] runtime env prewarm exceeded ${waitTimeoutMs}ms (${label})`);
+      finish(options.runtimeProcessEnvFallbackPatch);
     }, waitTimeoutMs);
-    void options.runtimeProcessEnvPatchPromise.then(completeWait, (error) => {
-      options.logger.warn(
-        `[createWindow] runtime env prewarm failed (${label}), using shell-free fallback:`,
-        error,
-      );
-      // 旧 rejection 分支传 undefined，Host 随后又同步执行同一个 login shell，
-      // 可能把 Main 的白屏转移成 Host 卡死。Main 路径始终传入预计算 fallback patch。
-      completeWait(options.runtimeProcessEnvFallbackPatch);
+    cancelRuntimeProcessEnvWait = cancel;
+    void preparation.then(finish, (error) => {
+      if (cancelRuntimeProcessEnvWait !== cancel) return;
+      options.logger.warn(`[createWindow] runtime env prewarm failed (${label})`, error);
+      finish(options.runtimeProcessEnvFallbackPatch);
     });
+  }
+
+  // 等待同步窗口注册结束即可启动服务，不把 Renderer 的 DOM 事件当作执行进程的启动信号。
+  queueMicrotask(prepareLocalService);
+  // did-start-navigation 也包含被导航守卫拦截的外链；只有主文档提交才真正换页。
+  // 此时先失效旧页，防止环境准备恰好在提交与 dom-ready 之间完成并提前投递端口。
+  win.webContents.on("did-navigate", detachRenderer);
+  win.webContents.on("render-process-gone", detachRenderer);
+  win.webContents.once("destroyed", detachRenderer);
+  if (process.platform === "win32") {
+    // 隐藏到托盘后页面可能自行刷新。只在初次加载且用户未隐藏/最小化时聚焦。
+    win.webContents.once("dom-ready", () => {
+      if (!unavailable() && win.isVisible() && !win.isMinimized()) win.focus();
+    });
+  }
+  win.webContents.on("dom-ready", () => {
+    if (unavailable() || win.webContents.isCrashed() || renderer) return;
+    renderer = {};
+    prepareLocalService();
   });
 
-  win.on("closed", () => {
-    unregisterMainApplicationWindow(wcId);
+  win.once("closed", () => {
+    closed = true;
+    const child = watchedHost?.child;
+    unwatchHost();
     cancelRuntimeProcessEnvWait?.();
-    cancelRuntimeProcessEnvWait = null;
-    options.logger.info(`[createWindow] window closed, deciding host process lifecycle (${label})`);
-    const child = options.windowHostProcessMap.get(wcId);
-    if (child) {
-      const retained = options.shouldRetainHostOnWindowClose?.(child, wcId, label) ?? false;
-      if (retained) {
-        options.logger.info(
-          `[createWindow] owner host retained after window close (${label}), pid=${child.pid ?? "unknown"}`,
-        );
-      } else {
-        options.disposeHostProcess(child, `${label}:window-closed`);
-      }
-      options.windowHostProcessMap.delete(wcId);
+    detachRenderer();
+    if (windowInstances.get(wcId) !== win) return;
+    windowInstances.delete(wcId);
+    unregisterMainApplicationWindow(wcId);
+    // 同号后继可能已换了 child；旧窗连远端会话也不能按 ID 一并清除。
+    const mapped = options.windowHostProcessMap.get(wcId);
+    if (mapped && mapped !== child) return;
+    try {
+      options.disposeRemoteWorkspaceSessionsForWindow(wcId, `${label}:window-closed`);
+    } catch (error) {
+      options.logger.warn(`[createWindow] remote renderer cleanup failed (${label})`, error);
     }
-    options.disposeRemoteWorkspaceSessionsForWindow(wcId, `${label}:window-closed`);
+    if (!child || windowInstances.has(wcId) || options.windowHostProcessMap.get(wcId) !== child) return;
+    try {
+      options.onHostWindowClosed(child, wcId, label);
+    } finally {
+      if (!windowInstances.has(wcId) && options.windowHostProcessMap.get(wcId) === child) {
+        options.windowHostProcessMap.delete(wcId);
+      }
+    }
   });
 
   return win;
@@ -353,7 +504,10 @@ export function focusWorkspaceInExistingWindow(
     }
 
     const existingWin = BrowserWindow.fromId(winId);
-    if (existingWin && !existingWin.isDestroyed()) {
+    if (existingWin && !existingWin.isDestroyed() && !existingWin.webContents.isDestroyed() &&
+        windowInstances.get(existingWin.webContents.id) === existingWin) {
+      // Workspace 表比原生窗口更晚清理，不能凭复用的窗口号把路径发给辅助页或崩溃页。
+      if (existingWin.webContents.isCrashed()) continue;
       if (existingWin.isMinimized()) {
         existingWin.restore();
       }
@@ -442,68 +596,28 @@ export function handleDesktopWindowCloseRequest(options: {
   forceQuit: boolean;
   explicitQuitRequested?: boolean;
   closeToTray?: boolean;
-  /**
-   * Linux 关闭驻留的托盘能力（spec：docs/desktop/linux-close-to-tray.md）。
-   * GNOME 等无 StatusNotifierWatcher 的桌面托盘不渲染且不报错，必须在隐藏前显式确认能力；
-   * 空值按"不可用"安全默认，走确认退出路径，避免窗口隐藏后失联。
-   */
+  /** 托盘实际创建成功才允许隐藏；没有可用托盘时真正关窗。 */
   closeToTraySupported?: boolean;
-  isLastWindow: boolean;
   label: string;
   logger: { info: (...args: unknown[]) => void };
-  shouldConfirmQuit?: boolean;
-  confirmQuit: () => boolean;
   /**
    * 只关窗口（不退出应用）时的确认：该窗口的 Host 有关闭后无法恢复的事项时返回用户的选择，
    * 没有这类事项时直接返回 true（docs/git/worktree.md §3.9）。缺省视为无需确认。
    */
   confirmWindowClose?: () => boolean;
-  requestQuit: () => void;
-  hideWindow?: () => void;
+  hideWindow: () => void;
 }) {
-  // CR 修复:win32 不能短路丢弃 closeToTraySupported——它承载 resolveCloseToTraySupported
-  // 的合并裁决(Windows=托盘实例创建成功)。托盘创建失败时隐藏窗口即失联,与 spec
-  // "关窗分支与设置页能力查询都读同一合并结果"保持一致。
-  const canHideToTray =
-    options.platform === "win32" &&
-    options.closeToTraySupported === true;
-  if (
-    canHideToTray &&
-    options.closeToTray &&
-    !options.forceQuit &&
-    !options.explicitQuitRequested
-  ) {
+  if (options.forceQuit || options.explicitQuitRequested) return false;
+  if (options.platform === "win32" && options.closeToTraySupported && options.closeToTray) {
     options.logger.info(`[createWindow] window close hidden to tray (${options.label})`);
-    options.hideWindow?.();
+    options.hideWindow();
     return true;
   }
 
-  if (options.forceQuit) return false;
-  if (!options.isLastWindow) {
-    // 关闭窗口会结束该窗口的 Host；Host 内正在进行、无法恢复的事项需要用户确认。
-    if (options.confirmWindowClose && !options.confirmWindowClose()) {
-      options.logger.info(`[createWindow] window close canceled by user (${options.label})`);
-      return true;
-    }
-    return false;
-  }
-
-  if (options.shouldConfirmQuit === false) {
-    options.logger.info(
-      `[createWindow] last window close skipped confirmation, quitting app (${options.label})`,
-    );
-    options.requestQuit();
+  // 最后一个窗口也只是观察者。提前 app.quit 会跳过 closed 的空闲握手并强杀仍工作的 Host。
+  if (options.confirmWindowClose && !options.confirmWindowClose()) {
+    options.logger.info(`[createWindow] window close canceled by user (${options.label})`);
     return true;
   }
-
-  if (!options.confirmQuit()) {
-    options.logger.info(`[createWindow] last window close canceled by user (${options.label})`);
-    return true;
-  }
-
-  options.logger.info(
-    `[createWindow] last window close confirmed, quitting app (${options.label})`,
-  );
-  options.requestQuit();
-  return true;
+  return false;
 }

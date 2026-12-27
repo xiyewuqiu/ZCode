@@ -3,7 +3,7 @@ import {
   parseCheckpointCreatedPayload,
   turnFileChangeSummarySchema,
 } from "@zcode/contracts";
-import { normalizeGenUiInput } from "@zcode/core";
+import { normalizeGenUiInput, readAgentTeamEventFact, type AgentTeamMemberFact } from "@zcode/core";
 import { PERMISSION_FULL_ACCESS_OPTION_ID } from "@zcode/shared/zcode-protocol-v4";
 // ProductProjection —— CLI 权威投影第二 reducer。
 // 输入：CLI 事件日志（SessionEvent，权威事实源）；输出：ConversationDelta[]。
@@ -22,6 +22,7 @@ import type {
   HookRunLifecyclePayload,
   ModelCompletePayload,
   ModelNetworkStatusPayload,
+  ModelRequestPayload,
   ModelSelectedPayload,
   TurnExecutionModelFallbackPayload,
   ModelStreamingPayload,
@@ -91,6 +92,8 @@ import {
   parseZCodeBackgroundTaskNotifications,
   resolveZCodeBackgroundTaskControlKind,
   zcodeBackgroundTaskNotificationToolUpdateStatus,
+  zcodeModelCacheObservationSchema,
+  zcodeSessionContextCacheUsageSchema,
   type ZCodeParsedBackgroundTaskNotification,
 } from "@zcode/shared";
 import { verdictWorkspaceHookReviewRequest } from "@zcode/shared/workspace-hook-review-monotonicity";
@@ -274,9 +277,15 @@ export interface SessionUsageSeed {
   cumulative?: Partial<SessionUsageState["cumulative"]>;
 }
 
+type RequestModel = Pick<ModelRequestPayload, "providerId" | "modelId">;
+
 interface ContextWindowProjectionState {
+  // 主请求串行；只记当前执行身份，不保留请求正文。原子投影浅拷贝此状态，嵌套值只替换不修改。
+  pendingRequest?: Readonly<RequestModel & { superseded?: boolean }>;
   maxTokens: number | null;
   touchedByEvent: boolean;
+  // 水位为零也可能是最新主请求的真实结果，不能用 usedTokens 判断种子是否有权回填。
+  hasUsageEvent: boolean;
   usedTokens: number;
 }
 
@@ -457,6 +466,49 @@ function streamRecoveryReasonCode(
     case "unknown":
       return "fault.provider.requestFailed";
   }
+}
+
+// 非法 provider 数值不能让一次事件污染后续所有累计，也不能向下取整制造实测。
+function reportedUsageCount(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function usageIncrement(value: number | undefined): number {
+  return reportedUsageCount(value) ?? 0;
+}
+
+function requestCacheDiagnostics(payload: ModelCompletePayload, usage: ModelUsage) {
+  // 回放的事件可能夹带上一请求的诊断。先校验契约，再与本次实测逐项比对；
+  // 单侧缺报不能按零匹配，损坏的可选字段也不能导致整帧 usage 校验失败。
+  const read = reportedUsageCount(usage.cacheReadTokens);
+  const write = reportedUsageCount(usage.cacheWriteTokens);
+  const input = reportedUsageCount(usage.inputTokens);
+  const diagnostics: Pick<
+    NonNullable<SessionUsageState["contextWindow"]>,
+    "cacheObservation" | "cache"
+  > = {};
+  if (payload.cacheObservation) {
+    const observation = zcodeModelCacheObservationSchema.safeParse(payload.cacheObservation);
+    if (
+      observation.success &&
+      observation.data.cacheReadTokens === read &&
+      observation.data.cacheWriteTokens === write
+    ) {
+      diagnostics.cacheObservation = observation.data;
+    }
+  }
+  if (payload.cacheHit && input && read !== undefined && write !== undefined && read + write <= input) {
+    const aggregate = zcodeSessionContextCacheUsageSchema.safeParse(payload.cacheHit);
+    if (
+      aggregate.success &&
+      aggregate.data.inputTokens === input &&
+      aggregate.data.cacheReadTokens === read &&
+      aggregate.data.cacheWriteTokens === write
+    ) {
+      diagnostics.cache = aggregate.data;
+    }
+  }
+  return diagnostics;
 }
 
 function positiveInteger(value: number, fallback: number): number {
@@ -789,6 +841,7 @@ export class ProductProjection {
   private contextWindowState: ContextWindowProjectionState = {
     maxTokens: null,
     touchedByEvent: false,
+    hasUsageEvent: false,
     usedTokens: 0,
   };
   // modelChange marker 在「下一个 turn 开始时」生成。
@@ -1001,10 +1054,11 @@ export class ProductProjection {
       this.contextWindowState.usedTokens = currentContextWindow.usedTokens;
     }
     // 未知容量也有内部用量事实；迟到的恢复种子不能覆盖真实 ModelComplete/Compact 水位。
-    if (this.contextWindowState.usedTokens > 0) {
+    if (this.contextWindowState.hasUsageEvent || this.contextWindowState.usedTokens > 0) {
       return;
     }
-    const seededContextWindow = seed.contextWindow;
+    // 历史种子只携带水位和可恢复累计，不能重建某一次请求的前缀比较。
+    const { cacheObservation: _observation, ...seededContextWindow } = seed.contextWindow;
     if (!Number.isFinite(seededContextWindow.usedTokens) || seededContextWindow.usedTokens <= 0) {
       return;
     }
@@ -1014,41 +1068,17 @@ export class ProductProjection {
       cacheReadTokens: seed.cumulative?.cacheReadTokens ?? current.cumulative.cacheReadTokens,
       cacheWriteTokens: seed.cumulative?.cacheWriteTokens ?? current.cumulative.cacheWriteTokens,
     };
-    if (this.contextWindowState.touchedByEvent) {
-      // 同类守卫：显式 ModelSelected.contextWindow（含 null）是日志权威容量，
-      // hydration seed 只能补回更准确的 token 事实，不得覆盖 maxTokens 或重新显示 null。
-      this.contextWindowState.usedTokens = seededContextWindow.usedTokens;
-      this.snapshot = {
-        ...this.snapshot,
-        usage: {
-          contextWindow: currentContextWindow
-            ? {
-                ...currentContextWindow,
-                usedTokens: seededContextWindow.usedTokens,
-              }
-            : null,
-          cumulative,
-        },
-      };
-      return;
-    }
-    if (
-      seededContextWindow.maxTokens !== null &&
-      (!Number.isFinite(seededContextWindow.maxTokens) || seededContextWindow.maxTokens <= 0)
-    ) {
-      return;
-    }
-
-    // 合成历史事件只有零用量占位；种子补真实水位，未知容量不妨碍内部保留 token。
+    // 显式选模（含 null）只决定容量。已验证的聚合仍随真实水位恢复，不能因先有选模事件而丢失。
+    const maxTokens = this.contextWindowState.touchedByEvent
+      ? this.contextWindowState.maxTokens
+      : seededContextWindow.maxTokens;
+    if (maxTokens !== null && (!Number.isFinite(maxTokens) || maxTokens <= 0)) return;
     this.contextWindowState.usedTokens = seededContextWindow.usedTokens;
-    this.contextWindowState.maxTokens = seededContextWindow.maxTokens;
+    this.contextWindowState.maxTokens = maxTokens;
     this.snapshot = {
       ...this.snapshot,
       usage: {
-        contextWindow:
-          seededContextWindow.maxTokens === null
-            ? null
-            : { ...seededContextWindow, maxTokens: seededContextWindow.maxTokens },
+        contextWindow: maxTokens === null ? null : { ...seededContextWindow, maxTokens },
         cumulative,
       },
     };
@@ -1131,8 +1161,12 @@ export class ProductProjection {
     // SendMessage 的新终态不在父会话 Agent tool part 内；用同一持久化 child 查询补齐。
     for (const item of seed.ended ?? []) {
       const prior = endedById.get(item.childSessionId);
-      if (!prior || (item.endedAt ?? 0) > (prior.endedAt ?? 0))
+      if (!prior || (item.endedAt ?? 0) > (prior.endedAt ?? 0)) {
         endedById.set(item.childSessionId, item);
+      } else if (item.team && item.endedAt === prior.endedAt && item.agentId === prior.agentId) {
+        // 同一终态先由 transcript 生成时没有团队字段，补归属但不覆盖已归约的结果。
+        endedById.set(item.childSessionId, { ...prior, team: item.team });
+      }
     }
     this.subagentOutcomeByChildId = new TransactionalMap(
       childSessionIds.map((childSessionId) => {
@@ -1535,6 +1569,17 @@ export class ProductProjection {
     event: SessionEvent,
     materializeActions: boolean,
   ): ConversationDelta[] {
+    // 在归约及侧表写入之前隔离迟到的其他会话结果，不能只过滤最终的 usage/team 字段。
+    if (
+      String(event.sessionId) !== this.snapshot.sessionId &&
+      (event.type === SessionEventType.ModelComplete ||
+        event.type === SessionEventType.CompactStarted ||
+        event.type === SessionEventType.CompactCompleted ||
+        event.type === SessionEventType.CompactFailed ||
+        event.type === SessionEventType.SubagentSpawned ||
+        event.type === SessionEventType.SubagentMessage ||
+        event.type === SessionEventType.SubagentStopped)
+    ) return [];
     if (event.type === SessionEventType.SubagentSpawned) {
       const childSessionId = this.stringPayload(
         event.payload as Record<string, unknown>,
@@ -1616,12 +1661,18 @@ export class ProductProjection {
       rewind.branchCutAfterMessageId !== undefined
         ? rewind.removedMessageIds
         : undefined;
+    const teamFact = event.type === SessionEventType.SubagentSpawned ||
+      event.type === SessionEventType.SubagentStopped || event.type === SessionEventType.SubagentMessage
+      ? readAgentTeamEventFact(event) : undefined;
     const subagentDeltas =
       removedMessageIds !== undefined ||
+      teamFact !== undefined ||
       event.type === SessionEventType.SubagentSpawned ||
       event.type === SessionEventType.SubagentStopped ||
       this.shouldMaterializeSubagentProjection(reduced)
-        ? this.materializeSubagentProjection(reduced, removedMessageIds)
+        ? this.materializeSubagentProjection(reduced, removedMessageIds, teamFact,
+            event.type === SessionEventType.SubagentSpawned
+              ? this.stringPayload(event.payload as Record<string, unknown>, "childSessionId") : undefined)
         : [];
     // 接纳先于 TurnStarted；只在同一归约事务已有执行/队列事实或明确失败时移除，
     // 不能在 ACK 后补 pending，否则快速完成会留下永久幽灵条目。
@@ -3451,9 +3502,12 @@ export class ProductProjection {
   }
 
   private acceptsActiveModelEvent(event: SessionEvent): boolean {
-    if (!this.isRunning()) return false;
+    return this.isRunning() && this.matchesCurrentModelTurn(event);
+  }
+
+  private matchesCurrentModelTurn(event: SessionEvent): boolean {
     // stop/新一轮后旧请求可能迟到；仅凭 session 级状态会让旧 turn 的
-    // retry/progress 覆盖当前输入栏。当前 runtime turn 已知时必须按 turnId 隔离。
+    // retry/progress 或缓存观测覆盖当前输入栏。当前 runtime turn 已知时必须按 turnId 隔离。
     return (
       this.currentTurnId === null ||
       event.turnId === undefined ||
@@ -5221,7 +5275,20 @@ export class ProductProjection {
   private materializeSubagentProjection(
     reduced: readonly ConversationDelta[],
     removedMessageIds?: readonly string[],
+    teamFact?: AgentTeamMemberFact,
+    spawnedChildId?: string,
   ): ConversationDelta[] {
+    // 只接受 Core 当前执行附带的事实。parked/等待态的重算复用原展示，resume 则不能继承旧执行。
+    const teamFields = (childId: string, prior?: RunningSubagentSummary["team"]) => {
+      const control = this.liveSubagentStopControlByChildId.get(childId);
+      if (teamFact?.childSessionId === childId &&
+          teamFact.summary.coordinatorSessionId === this.snapshot.sessionId &&
+          (!control || (control.executionId === teamFact.executionId && control.taskId === teamFact.summary.taskId)) &&
+          (!prior || teamFact.summary.branchGeneration >= prior.branchGeneration)) {
+        return { team: teamFact.summary };
+      }
+      return prior && childId !== spawnedChildId && removedMessageIds === undefined ? { team: prior } : {};
+    };
     let previous: SubagentProjectionState = this.snapshot.subagents ?? {
       revision: 0,
       childSessionIds: [],
@@ -5352,6 +5419,7 @@ export class ProductProjection {
           : "running";
       running.push({
         childSessionId,
+        ...teamFields(childSessionId, previousItem?.team),
         ...(this.liveSubagentStopControlByChildId.get(childSessionId)
           ? { stopControl: this.liveSubagentStopControlByChildId.get(childSessionId) }
           : {}),
@@ -5381,6 +5449,7 @@ export class ProductProjection {
       return [
         {
           childSessionId,
+          ...teamFields(childSessionId, prior?.team),
           agentId: row.entityId,
           subagentType: row.subagentType,
           title: prior?.title || row.subagentType,
@@ -6106,12 +6175,17 @@ export class ProductProjection {
 
   private onModelComplete(event: SessionEvent): ConversationDelta[] {
     const payload = event.payload as ModelCompletePayload;
-    const retryClearDeltas = this.acceptsActiveModelEvent(event) ? this.setApiRetry(null) : [];
     // 与旧 reducer 同一裁决：只有主会话往返才能覆盖 context 水位。
     const isMainTurn =
       payload.querySource !== undefined
         ? payload.querySource === "main_turn"
         : payload.stopReason !== "tool_internal";
+    const headerRow = this.turnHeaderForEvent(event);
+    // 冷恢复可能没有轮次头；已知关闭轮次即使 currentTurnId 已清空也不能再结算。
+    if (isMainTurn && (!this.matchesCurrentModelTurn(event) || (headerRow && headerRow.state !== "running"))) {
+      return [];
+    }
+    const retryClearDeltas = this.acceptsActiveModelEvent(event) ? this.setApiRetry(null) : [];
     if (isMainTurn) {
       this.outputContinuationTextRowId = null;
       this.guideDrainOpen = false;
@@ -6133,12 +6207,9 @@ export class ProductProjection {
     // subagent ModelComplete 的 usage 仍不是主会话水位，但它携带的
     // fileChanges 是 child session 自己的 workspace 事实，必须独立投影到 child turn header。
     const supportsFileChangeSummary = isMainTurn || payload.querySource === "subagent";
-    const usage = payload.usage as ModelUsage;
+    const usage = (payload.usage ?? {}) as ModelUsage;
     const deltas: ConversationDelta[] = [];
-    const turnId = this.turnIdOf(event);
-    const headerRowId = this.turnHeaderRowIdByTurnId.get(turnId);
-    const headerRow = headerRowId !== undefined ? this.findRow(headerRowId) : undefined;
-    if (headerRow?.kind === "turnHeader") {
+    if (headerRow) {
       const fileChanges =
         supportsFileChangeSummary &&
         payload.fileChanges &&
@@ -6167,16 +6238,30 @@ export class ProductProjection {
             // Bug 根因：Renderer 观察 running 快照的时机不可靠，continuous 可合并更新，
             // replayable 也可能首次恢复即终态。单 Turn token 必须在权威事件投影中累计。
             ...(isMainTurn
-              ? { outputTokens: (headerRow.outputTokens ?? 0) + (usage.outputTokens ?? 0) }
+              ? { outputTokens: (headerRow.outputTokens ?? 0) + usageIncrement(usage.outputTokens) }
               : {}),
           },
         });
       }
     }
     if (!isMainTurn) return [...deltas, ...retryClearDeltas];
-    const usedTokens = getModelUsageContextTokens(usage) ?? 0;
+    // 旧事件可能仍带非法读写；水位兜底会向下取整，不能让无效值把仅有实测零的缓存入口变成容量环。
+    const usedTokens = getModelUsageContextTokens({
+      ...usage,
+      cacheReadTokens: reportedUsageCount(usage.cacheReadTokens),
+      cacheWriteTokens: reportedUsageCount(usage.cacheWriteTokens),
+    }) ?? 0;
+    const hasCacheSource = payload.querySource === "main_turn" && payload.usage != null;
+    // transcript 合成事件是四个全零字段的占位；实时缺报或单侧实测零则是新请求，禁止旧种子回填。
+    const placeholder =
+      (this.hydrationAccumulator !== null || String(event.traceId) === HYDRATION_TRACE_ID) &&
+      usage.inputTokens === 0 && usage.outputTokens === 0 &&
+      usage.cacheReadTokens === 0 && usage.cacheWriteTokens === 0 &&
+      !payload.cacheObservation && !payload.cacheHit;
+    this.contextWindowState.hasUsageEvent = !placeholder;
     this.contextWindowState.usedTokens = usedTokens;
     const maxTokens = payload.contextWindow ?? this.contextWindowState.maxTokens;
+    this.contextWindowState.maxTokens = maxTokens;
     const cumulative = this.snapshot.usage.cumulative;
     deltas.push({
       op: "state.updated",
@@ -6192,16 +6277,19 @@ export class ProductProjection {
                   maxTokens,
                   autoCompactThresholdTokens:
                     this.snapshot.usage.contextWindow?.autoCompactThresholdTokens ?? null,
-                  ...(payload.cacheHit ? { cache: payload.cacheHit } : {}),
+                  // 每次主请求整体替换：单次观测与严格的聚合 cache 平级，缺失时不沿用旧值。
+                  ...(hasCacheSource ? requestCacheDiagnostics(payload, usage) : {}),
                   ...(payload.contextUsageBreakdown && payload.contextUsageBreakdown.length > 0
                     ? { breakdown: payload.contextUsageBreakdown }
                     : {}),
                 },
           cumulative: {
-            inputTokens: cumulative.inputTokens + (usage.inputTokens ?? 0),
-            outputTokens: cumulative.outputTokens + (usage.outputTokens ?? 0),
-            cacheReadTokens: cumulative.cacheReadTokens + (usage.cacheReadTokens ?? 0),
-            cacheWriteTokens: cumulative.cacheWriteTokens + (usage.cacheWriteTokens ?? 0),
+            inputTokens: cumulative.inputTokens + usageIncrement(usage.inputTokens),
+            outputTokens: cumulative.outputTokens + usageIncrement(usage.outputTokens),
+            cacheReadTokens:
+              cumulative.cacheReadTokens + (hasCacheSource ? usageIncrement(usage.cacheReadTokens) : 0),
+            cacheWriteTokens:
+              cumulative.cacheWriteTokens + (hasCacheSource ? usageIncrement(usage.cacheWriteTokens) : 0),
           },
         },
       },
@@ -6220,6 +6308,8 @@ export class ProductProjection {
       anchorMessageId?: string;
       tailStartMessageId?: string;
     };
+    // 旧轮次的压缩完成不能清掉当前主请求观测或结束当前压缩。无活动轮次的历史回放仍可恢复标记。
+    if (!this.matchesCurrentModelTurn(event)) return [];
     const existingRowId = this.compactMarkerRowIdByOperationId.get(payload.operationId);
     const existingRow = existingRowId !== undefined ? this.findRow(existingRowId) : undefined;
     const prev =
@@ -6228,6 +6318,8 @@ export class ProductProjection {
         : undefined;
 
     const status = mapCompactMarkerStatus(payload.status);
+    // 同一 operation 已提交后重投不能再次覆盖水位、清除新请求诊断或终止下一次压缩。
+    if (prev?.status === "success") return [];
     if (status === "success") {
       const coverageMessageId = payload.tailStartMessageId ?? payload.anchorMessageId;
       const coverageRowId = coverageMessageId ? this.rowIdForMessageId(coverageMessageId) : null;
@@ -6248,8 +6340,11 @@ export class ProductProjection {
         }
       }
     }
+    // 损坏的压缩计数和缺报一样不能覆盖有效水位；成功提交仍须清空旧诊断，显式零则保留。
     const tokensAfter =
-      payload.truePostCompactTokenCount ?? payload.postCompactTokenCount ?? prev?.tokensAfter;
+      reportedUsageCount(payload.truePostCompactTokenCount) ??
+      reportedUsageCount(payload.postCompactTokenCount) ??
+      prev?.tokensAfter;
     const marker: TimelineMarkerPayload = {
       type: "compact",
       origin: prev?.origin ?? mapCompactMarkerOrigin(payload.trigger),
@@ -6321,11 +6416,14 @@ export class ProductProjection {
       });
     }
 
-    // compact 成功 → context 水位立即回落（usage.contextWindow 更新）。
-    if (status === "success" && tokensAfter !== undefined) {
-      this.contextWindowState.usedTokens = tokensAfter;
-      const maxTokens =
-        this.snapshot.usage.contextWindow?.maxTokens ?? this.contextWindowState.maxTokens;
+    // 成功替换历史后旧缓存和来源拆分均已失效。旧事件可能没有压缩后计数，
+    // 此时只保留已知水位，不能因为没有新计数就让上个窗口的观测继续显示。
+    const currentWindow = this.snapshot.usage.contextWindow;
+    if (status === "success") {
+      const usedTokens = tokensAfter ?? currentWindow?.usedTokens ?? this.contextWindowState.usedTokens;
+      this.contextWindowState.hasUsageEvent = true;
+      this.contextWindowState.usedTokens = usedTokens;
+      const maxTokens = currentWindow?.maxTokens ?? this.contextWindowState.maxTokens;
       deltas.push({
         op: "state.updated",
         patch: {
@@ -6335,10 +6433,9 @@ export class ProductProjection {
               maxTokens === null
                 ? null
                 : {
-                    usedTokens: tokensAfter,
+                    usedTokens,
                     maxTokens,
-                    autoCompactThresholdTokens:
-                      this.snapshot.usage.contextWindow?.autoCompactThresholdTokens ?? null,
+                    autoCompactThresholdTokens: currentWindow?.autoCompactThresholdTokens ?? null,
                   },
           },
         },

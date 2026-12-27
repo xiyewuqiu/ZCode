@@ -1,7 +1,6 @@
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { access, chmod, mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { access, chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -15,6 +14,7 @@ import {
 } from "../runtime/manifest.js";
 import { stageRelease } from "./stage.js";
 import { resolveNodeDistBase } from "./nodeDistMirror.js";
+import { resolveHostTarCommand } from "./tarCommand.js";
 
 const log = (...args: unknown[]): void => console.log("[stage]", ...args);
 
@@ -65,7 +65,7 @@ async function downloadFile(url: string, destinationPath: string): Promise<void>
  * 准备目标平台的 Node 二进制（固定 v22.16.0）。查找顺序：
  * 1. 现有远端资产链的 mock-cdn 缓存（避免重复下载）；
  * 2. 本包自有缓存；
- * 3. 从 Node dist 镜像（见 resolveNodeDistBase）下载 tar.xz 并解出 bin/node 后写入自有缓存。
+ * 3. 从 Node dist 镜像取目标二进制（Windows）或解包 bin/node（macOS、Linux），再写入自有缓存。
  */
 async function ensureNodeBinary(repoRoot: string, target: ServerTarget): Promise<string> {
   const mockCdnReleasesDir = join(repoRoot, "packages/desktop/mock-cdn/releases");
@@ -95,42 +95,34 @@ async function ensureNodeBinary(repoRoot: string, target: ServerTarget): Promise
     return cachedBinaryPath;
   }
 
-  const archiveName = `node-${nodeVersion}-${nodeTarget}.${isWindows ? "zip" : "tar.xz"}`;
-  const url = `${resolveNodeDistBase()}/${nodeVersion}/${archiveName}`;
+  // 与 SEA 共用 Node dist 的目标命名，仍只从本包配置的镜像取文件。macOS 没有
+  // linux 的 tar.xz；GNU tar 也无法解 Windows zip，直接取官方 win-<arch>/node.exe。
+  const { nodeReleaseArtifact } = (await import(
+    pathToFileURL(join(repoRoot, "apps/zcode-cli/packages/cli/scripts/sea-targets.mjs")).href
+  )) as { nodeReleaseArtifact(target: string, version: string): string };
+  const artifact = nodeReleaseArtifact(nodeTarget, SERVER_RUNTIME_NODE_VERSION);
+  const url = `${resolveNodeDistBase()}/${nodeVersion}/${artifact}`;
   log(`download node runtime: ${url}`);
-  const tempDir = await mkdtemp(join(tmpdir(), "zcode-server-node-"));
+  await mkdir(cacheDir, { recursive: true });
+  // 只发布已下载、已解出的完整文件；中断的任务不能污染后续目标的缓存命中。
+  const tempDir = await mkdtemp(join(cacheDir, ".node-"));
   try {
-    const archivePath = join(tempDir, archiveName);
-    await downloadFile(url, archivePath);
-    await mkdir(cacheDir, { recursive: true });
+    const binary = join(tempDir, isWindows ? "node.exe" : "node");
     if (isWindows) {
-      await runCommand(
-        "tar",
-        [
-          "-xf",
-          archivePath,
-          "--strip-components=1",
-          "-C",
-          cacheDir,
-          `node-${nodeVersion}-${nodeTarget}/node.exe`,
-        ],
-        repoRoot,
-      );
+      await downloadFile(url, binary);
     } else {
+      const archivePath = join(tempDir, artifact);
+      await downloadFile(url, archivePath);
       await runCommand(
-        "tar",
-        [
-          "-xJf",
-          archivePath,
-          "--strip-components=2",
-          "-C",
-          cacheDir,
-          `node-${nodeVersion}-${nodeTarget}/bin/node`,
-        ],
+        resolveHostTarCommand(),
+        ["-xf", archivePath, "--strip-components=2", "-C", tempDir, `node-${nodeVersion}-${nodeTarget}/bin/node`],
         repoRoot,
       );
+      await chmod(binary, 0o755);
     }
-    await chmod(cachedBinaryPath, 0o755);
+    const info = await stat(binary);
+    if (!info.isFile() || !info.size) throw new Error(`Empty Node runtime for ${target}`);
+    await rename(binary, cachedBinaryPath);
     return cachedBinaryPath;
   } finally {
     await rm(tempDir, { force: true, recursive: true });
@@ -255,6 +247,20 @@ async function main(): Promise<void> {
     ensureAgentBundle(repoRoot, argv.includes("--skip-agent-build")),
     ensureNodeBinary(repoRoot, target),
   ]);
+  // Desktop Agent 不构建外置的 TUI；server-cli 无参数时却会直接委派该入口。
+  // 即使复用刚由桌面构建的 zcode.cjs，也不能依赖仓库里碰巧残留的 TUI dist。
+  await runCommand(
+    process.execPath,
+    [join(repoRoot, "apps/zcode-cli/packages/tui/scripts/build.mjs")],
+    repoRoot,
+  );
+  // Agent 入口已把这些包外置；不能把扫描不到的动态 import 当成无需部署的可选依赖。
+  const { resolveBuildExternal } = (await import(
+    pathToFileURL(join(repoRoot, "apps/zcode-cli/packages/cli/scripts/build.mjs")).href
+  )) as { resolveBuildExternal(): string[] };
+  const { keyringPlatformPackage } = (await import(
+    pathToFileURL(join(repoRoot, "scripts/stage-credential-keyring.mjs")).href
+  )) as { keyringPlatformPackage(platform: ServerTarget): string };
   const [nativeToolsDir, officialPluginsDir, workspacePackageDirs] = await Promise.all([
     resolveNativeToolsDir(repoRoot, target),
     Promise.resolve(join(repoRoot, "apps/zcode-cli/packages")),
@@ -266,6 +272,17 @@ async function main(): Promise<void> {
     appVersion,
     distDir,
     agentBundlePath,
+    agentProviderConfigPath: join(dirname(agentBundlePath), "provider/zcode-builtin.json"),
+    requireContextEngineAssets: true,
+    requireNodeReplHost: true,
+    requiredAgentPackages: [
+      ...resolveBuildExternal(),
+      // 终端按需 import，Node 22 的 OpenTUI 又动态加载 optional 的指针绑定。
+      "node-pty",
+      "unsafe-pointer",
+      keyringPlatformPackage(target),
+      `@mbears/opentui-core-${target}`,
+    ],
     bundledSkillsDir: join(repoRoot, "apps/zcode-cli/packages/bundled-skills"),
     nodeBinaryPath,
     notices: {

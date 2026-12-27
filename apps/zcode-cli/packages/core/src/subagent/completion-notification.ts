@@ -31,7 +31,8 @@ export interface LocalAgentTaskNotificationInput {
   agentId: string;
   description: string;
   error?: string;
-  outputFile: string;
+  /** 本次执行已验证的报告；运行目录和停止产物不作为交接指针。 */
+  outputFile?: string;
   parentToolCallId: string;
   result?: string;
   status: LocalAgentTaskNotificationStatus;
@@ -48,18 +49,24 @@ export interface LocalAgentTaskNotificationInput {
 export function formatLocalAgentTaskNotification(
   input: LocalAgentTaskNotificationInput,
 ): string {
-  return formatTaskNotification({
+  // parked 或 killed 时文件还未生成，续接时甚至可能仍是旧报告；标签和截断提示必须使用同一判据。
+  const outputFile = (input.status === "completed" || input.status === "failed") && input.outputFile?.trim() &&
+    input.outputFile.length <= SUBAGENT_RESULT_MAX_CHARS && !/[\r\n]/u.test(input.outputFile)
+    ? input.outputFile
+    : undefined;
+  const render = (
+    description: string, error?: string, path?: string, toolUseId = input.parentToolCallId,
+  ) => formatTaskNotification({
     agentId: input.agentId,
-    description: input.description,
-    outputFile: input.outputFile,
-    // 报告在格式器里统一截断：完成交接的正文 ≤4000 字，其余内容指向输出文件。
-    result: boundSubagentResult(input.result, input.outputFile),
+    description,
+    outputFile: path,
+    result: boundSubagentResult(input.result, path),
     status: input.status,
-    summary: `Agent "${input.description}" ${formatLocalAgentOutcome(input)}`,
+    summary: `Agent "${description}" ${formatLocalAgentOutcome({ ...input, error })}`,
     taskId: input.agentId,
     taskType: "local_agent",
     todoSnapshot: input.todoSnapshot,
-    toolUseId: input.parentToolCallId,
+    toolUseId,
     // completed 与 parked（中间通知，统计到此为止）带 <usage>；failed / killed 不带。
     usage:
       input.status === "completed" || input.status === "parked"
@@ -71,6 +78,15 @@ export function formatLocalAgentTaskNotification(
           }
         : undefined,
   });
+  // 通用格式器超限会硬切 XML；合并多条通知时，未闭合的失败块会吞掉后面的成员。
+  // 普通失败保留全文。仅遇到硬切才缩短预览，异常长路径必须整条撤掉（包括正文里的指针）。
+  const full = render(input.description, input.error, outputFile);
+  if (full.endsWith("</task-notification>")) return full;
+  const description = boundStructuredError(input.description);
+  const error = boundStructuredError(failureReason(input.error));
+  const preview = render(description, error, outputFile);
+  // 路径、正文和错误都已有界；若仍被硬切，整项省略可选的工具引用，不能拼出半个 id。
+  return preview.endsWith("</task-notification>") ? preview : render(description, error, outputFile, "");
 }
 
 /**
@@ -97,18 +113,12 @@ function boundStructuredError(error: string): string {
  * 报告正文的硬上限。整段 `<result>`（正文 + 截断说明）不超过 SUBAGENT_RESULT_MAX_CHARS：
  * 说明文字按输出文件路径动态算进预算，路径再长也不会把上限撑破。
  */
-function boundSubagentResult(result: string | undefined, outputFile: string): string | undefined {
+function boundSubagentResult(result: string | undefined, outputFile?: string): string | undefined {
   if (result === undefined || result.length <= SUBAGENT_RESULT_MAX_CHARS) return result;
-  const pointer = outputFile.trim()
-    ? `\n[truncated: read the full report from ${outputFile.trim()}]`
-    : "\n[truncated]";
-  // 留一个字符给省略号；预算非正（病态长路径）时退回硬切，不输出负长度。
-  const budget = SUBAGENT_RESULT_MAX_CHARS - pointer.length - 1;
-  const body =
-    budget > 0
-      ? `${dropTrailingHighSurrogate(result.slice(0, budget))}…`
-      : dropTrailingHighSurrogate(result.slice(0, SUBAGENT_RESULT_MAX_CHARS));
-  return `${body}${pointer}`;
+  const pointer = outputFile && `…\n[truncated: read the full report from ${outputFile}]`;
+  // 原先预算不足仍把整个路径追加在硬切正文后面，反而超过上限。
+  const suffix = pointer && pointer.length < SUBAGENT_RESULT_MAX_CHARS ? pointer : "…\n[truncated]";
+  return dropTrailingHighSurrogate(result.slice(0, SUBAGENT_RESULT_MAX_CHARS - suffix.length)) + suffix;
 }
 
 // 修复原因：用 `||` 兜底时，只有空白的 error 不会变成 Unknown error，

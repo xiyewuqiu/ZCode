@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { MicrocompactTrigger } from "@zcode/contracts";
-import { maybeLocalMicrocompactMessages } from "../src/compact/index.js";
+import { estimateMessageTokens, maybeLocalMicrocompactMessages } from "../src/compact/index.js";
+import { READ_FILE_UNCHANGED_STUB } from "../src/tool/handlers/read-text.js";
+import {
+  formatGenericPersistedOutputContent,
+  formatToolResultOverBudgetMessage,
+  truncateMiddleForModel,
+} from "../src/tool/result-persistence-format.js";
+import { buildPostCompactFileRestore } from "../src/runtime/helpers/compact-post-reminders.js";
+import { createReadFileStatePathKey } from "../src/tool/read-file-state.js";
+import type { ReadFileStateMap } from "../src/tool/types.js";
+import { resolve } from "node:path";
+import { createRuntimeAssistantEntry, createRuntimeToolResultEntry } from "../src/agent/message-history.js";
 import type { RuntimeMessageEntry } from "../src/agent/message-history.js";
 import {
   estimateRuntimeEntryTokens,
@@ -9,6 +20,202 @@ import {
 } from "../src/runtime/helpers/compact.js";
 
 describe("local microcompact", () => {
+  const config = { thresholdTokens: 1, keepRecentToolResults: 1, minTokenSavings: 1 };
+  function round(id: string, text: string, name = "Read") {
+    return [
+      createRuntimeAssistantEntry("", [{ id, name, input: {} }]),
+      createRuntimeToolResultEntry(id, name, text, false),
+    ];
+  }
+
+  it("folds only exact same-tool duplicates in the recent window and keeps the last batch intact", () => {
+    const text = "repeated content ".repeat(150);
+    const messages = [
+      ...round("first", text),
+      ...round("other-tool", text, "Grep"),
+      ...round("near-match", `${text} `),
+      ...round("latest", text),
+    ].map((entry) => entry.message);
+    const options = { ...config, keepRecentToolResults: 5 };
+    const result = maybeLocalMicrocompactMessages({ config: options, messages });
+    expect(result.payload?.clearedToolCallIds).toEqual(["first"]);
+    expect(result.messages[1]?.content).toContain("duplicate");
+    expect(result.messages.slice(2)).toEqual(messages.slice(2));
+    expect(messages[1]?.content).toBe(text);
+    expect(result.payload?.tokensSaved).toBe(estimateMessageTokens(messages) - estimateMessageTokens(result.messages));
+    expect(maybeLocalMicrocompactMessages({ config: options, messages: result.messages }).payload).toBeUndefined();
+    expect(maybeLocalMicrocompactMessages({ config: { ...options, enabled: false }, messages }).payload).toBeUndefined();
+  });
+
+  it("keeps sibling fragments of the same persisted assistant in the latest batch", () => {
+    const text = "same sibling result ".repeat(200);
+    const siblings = [...round("left", text), ...round("right", text)].map((entry) =>
+      entry.message.role === "assistant" ? { ...entry, compactGroupKey: "shared" } : entry,
+    );
+    const entries = [...round("older", text), ...siblings];
+    const result = maybeLocalMicrocompactRuntimeEntries({ config, entries });
+    expect(result.payload?.clearedToolCallIds).toEqual(["older"]);
+    expect(result.entries.slice(2)).toEqual(siblings);
+  });
+
+  it("rewrites only the older occurrence even if both batches borrow the same receipt object", () => {
+    const shared = round("shared", "shared read result ".repeat(500));
+    const entries: RuntimeMessageEntry[] = [
+      ...shared,
+      { kind: "attachment", content: "rule", metadata: { source: "hook_context" } },
+      ...shared,
+    ];
+    for (const useMidConversationSystem of [false, true]) {
+      const result = maybeLocalMicrocompactRuntimeEntries({ entries, config, useMidConversationSystem });
+      expect(result.payload?.clearedMessageCount).toBe(1);
+      expect(result.entries[1]).not.toBe(entries[1]);
+      expect(result.entries.at(-1)).toBe(entries.at(-1));
+      expect(result.payload?.postMicrocompactTokenCount).toBe(
+        estimateRuntimeEntryTokens(result.entries, { useMidConversationSystem }),
+      );
+    }
+  });
+
+  it("does not clear an ambiguous, open or misidentified tail or extract its receipt as input", () => {
+    const first = round("a", "previous result ".repeat(150));
+    const last = round("b", "newest result");
+    const grouped = { ...first[0]!, compactGroupKey: "one" };
+    const invalid: RuntimeMessageEntry[][] = [
+      [grouped, first[1]!, ...last, { ...grouped, message: { role: "assistant", content: "split" } }],
+      [...first, ...last, round("pending", "missing")[0]!],
+      [...first, ...last, { message: { role: "user", toolName: "Read", content: "no ID" } }],
+    ];
+    for (const entries of invalid) {
+      expect(maybeLocalMicrocompactRuntimeEntries({ config, entries }).entries).toBe(entries);
+    }
+    const input = { message: { role: "user" as const, content: "actual prompt" } };
+    const legacy = { message: { ...first[1]!.message, role: "user" as const } };
+    expect(getTrailingRuntimeUserEntries([first[0]!, legacy, input])).toEqual([input]);
+  });
+
+  it("does not let identical provider wrappers hide a mismatched target in the retained tail", () => {
+    const entries = [
+      ...round("old", "original ".repeat(200)),
+      createRuntimeAssistantEntry("", [
+        { id: "wrapped", name: "Read", input: {}, modelCallWrapper: "DeferredToolCall" },
+      ]),
+      createRuntimeToolResultEntry("wrapped", "Write", "latest", false, "DeferredToolCall"),
+    ];
+    const projection = maybeLocalMicrocompactRuntimeEntries({ config, entries });
+    expect(projection.payload).toBeUndefined();
+    expect(projection.entries).toBe(entries);
+  });
+
+  it("uses the paired declaration for nameless legacy receipts without touching ordinary user text", () => {
+    const content = "legacy output ".repeat(200);
+    const entries: RuntimeMessageEntry[] = [
+      createRuntimeAssistantEntry("", [{ id: "legacy", name: "Read", input: {} }]),
+      { message: { role: "user", toolCallId: "legacy", content } },
+      { message: { role: "user", content } },
+      ...round("latest", "newest result"),
+    ];
+    const projection = maybeLocalMicrocompactRuntimeEntries({ config, entries });
+    expect(projection.payload?.clearedToolCallIds).toEqual(["legacy"]);
+    expect(projection.entries[1]).toMatchObject({
+      message: { role: "user", toolCallId: "legacy", content: "[Old tool result content cleared]" },
+    });
+    expect(projection.entries[2]).toBe(entries[2]);
+    expect(entries[1]).toMatchObject({ message: { content } });
+  });
+
+  it("never counts a notice, unchanged stub or ambiguous artifact as a fresh result", () => {
+    const body = "visible body ".repeat(150);
+    const envelope = formatGenericPersistedOutputContent({
+      content: body, persistedPath: "/session/data.log", originalBytes: 123_000,
+    });
+    const notices = [
+      READ_FILE_UNCHANGED_STUB,
+      "",
+      formatToolResultOverBudgetMessage({ budgetTokens: 50, estimatedTokens: 500, originalBytes: 1500 }),
+      truncateMiddleForModel(body.repeat(10)),
+      `${body}\n[Tool result text truncated by resultBudget]`,
+      `${body}\n[Tool output truncated by resultBudget: originalBytes=5000]`,
+      `<system-reminder>[Truncated: PARTIAL view — read a range]</system-reminder>\n\n${body}`,
+      envelope.replace("Output too large", "custom output"),
+      envelope.replace("Preview (first 2 KB):", "Preview (first invalid):"),
+      `${envelope}\n${envelope}`,
+    ];
+    const entries = [
+      ...round("real", body),
+      ...notices.flatMap((notice, index) => round(`notice-${index}`, notice)),
+    ];
+    expect(maybeLocalMicrocompactRuntimeEntries({ config, entries }).entries).toBe(entries);
+    const result = maybeLocalMicrocompactRuntimeEntries({ config, entries: [...entries, ...round("new", "new")] });
+    expect(result.payload?.clearedToolCallIds).toEqual(["real"]);
+    expect(result.entries.slice(2, entries.length)).toEqual(entries.slice(2));
+  });
+
+  it("requires a successful paired body before suppressing a file restore", async () => {
+    const workingDirectory = resolve("compact-work");
+    const state: ReadFileStateMap = new Map();
+    const entries: RuntimeMessageEntry[] = [];
+    const read = (name: string, text?: string, failed = false) => {
+      const path = resolve(workingDirectory, name);
+      state.set(createReadFileStatePathKey(path), {
+        path, sourceTool: "Read", isPartialView: false, readAt: new Date(0),
+      });
+      entries.push(createRuntimeAssistantEntry("", [{ id: "again", name: "Read", input: { file_path: name } }]));
+      if (text !== undefined) entries.push(createRuntimeToolResultEntry("again", "Read", text, failed));
+    };
+    read("seen", "1\tread body");
+    read("seen", READ_FILE_UNCHANGED_STUB);
+    read("failed", "failed", true);
+    read("empty", "   ");
+    read("ref", "<persisted-output>\nreference\n</persisted-output>");
+    read("pending");
+    const restored: string[] = [];
+    await buildPostCompactFileRestore({
+      workingDirectory,
+      preservedEntries: entries,
+      readFileState: state,
+      readFiles: async (paths) => {
+        restored.push(...paths);
+        return paths.map(() => ({ type: "skipped" as const }));
+      },
+    });
+    expect(restored).toEqual(["failed", "empty", "ref", "pending"].map((name) => resolve(workingDirectory, name)));
+  });
+
+  it("keeps the actual artifact reference, size and no preview after pressure", () => {
+    const content = formatGenericPersistedOutputContent({
+      content: "large preview".repeat(800),
+      persistedPath: "/session/result 1.log",
+      originalBytes: 123_000,
+    });
+    const entries = [...round("old", content), ...round("latest", "latest")];
+    const result = maybeLocalMicrocompactRuntimeEntries({ config, entries });
+    expect(result.payload?.clearedToolCallIds).toEqual(["old"]);
+    const entry = result.entries[1]!;
+    const reduced = entry.kind === "attachment" ? undefined : entry.message.content;
+    expect(reduced).toContain("/session/result 1.log");
+    expect(reduced).toContain("123 KB");
+    expect(reduced).not.toContain("large preview");
+    expect(maybeLocalMicrocompactRuntimeEntries({ config, entries: result.entries }).payload).toBeUndefined();
+    expect(entries[1]?.message.content).toBe(content);
+  });
+
+  it("does not rewrite later uses of the same ID or confuse a delayed result with the newest group", () => {
+    const [old, result] = round("old", "previous ".repeat(200));
+    const entries = [old!, ...round("reused", "second ".repeat(200)), result!, ...round("reused", "latest")];
+    const projection = maybeLocalMicrocompactRuntimeEntries({ config, entries });
+    expect(projection.payload?.clearedToolCallIds).toEqual(["old", "reused"]);
+    expect(projection.entries[2]).not.toBe(entries[2]);
+    expect(projection.entries[3]).not.toBe(entries[3]);
+    expect(projection.entries.at(-1)).toBe(entries.at(-1));
+  });
+
+  it("does not emit a boundary for zero or negative savings even at minimum zero", () => {
+    const entries = [...round("old", "ok"), ...round("new", "ok")];
+    const result = maybeLocalMicrocompactRuntimeEntries({ config: { ...config, minTokenSavings: 0 }, entries });
+    expect(result.payload).toBeUndefined();
+    expect(result.entries).toBe(entries);
+  });
+
   it("counts reasoning consistently in runtime-entry estimates", () => {
     expect(
       estimateRuntimeEntryTokens([
@@ -270,12 +477,14 @@ describe("local microcompact", () => {
         thresholdTokens: 1,
       },
       messages: [
+        { role: "assistant", content: "", toolCalls: [{ id: "media-old", name: "Read", input: {} }] },
         {
           role: "tool",
           content: mediaContent,
           toolCallId: "media-old",
           toolName: "Read",
         },
+        { role: "assistant", content: "", toolCalls: [{ id: "latest", name: "Read", input: {} }] },
         {
           role: "tool",
           content: "latest-output ".repeat(120),
@@ -287,7 +496,7 @@ describe("local microcompact", () => {
 
     expect(result.payload).toBeUndefined();
     expect(result.decision.reason).toBe("nothing_to_clear");
-    expect(result.messages[0]?.content).toEqual(mediaContent);
+    expect(result.messages[1]?.content).toEqual(mediaContent);
   });
 
   it("keeps error results by default", () => {
@@ -299,6 +508,7 @@ describe("local microcompact", () => {
         thresholdTokens: 1,
       },
       messages: [
+        { role: "assistant", content: "", toolCalls: [{ id: "bash-error", name: "Bash", input: {} }] },
         {
           role: "tool",
           content: "error-output ".repeat(120),
@@ -306,6 +516,7 @@ describe("local microcompact", () => {
           toolCallId: "bash-error",
           toolName: "Bash",
         },
+        { role: "assistant", content: "", toolCalls: [{ id: "bash-success", name: "Bash", input: {} }] },
         {
           role: "tool",
           content: "success-output ".repeat(120),
@@ -317,7 +528,7 @@ describe("local microcompact", () => {
 
     expect(result.payload).toBeUndefined();
     expect(result.decision.reason).toBe("nothing_to_clear");
-    expect(String(result.messages[0]?.content)).toContain("error-output");
+    expect(String(result.messages[1]?.content)).toContain("error-output");
   });
 
   it("reuses readonly runtime entries when microcompact does not apply", () => {
@@ -422,9 +633,12 @@ describe("local microcompact", () => {
     expect(result.entries[0]).toBe(entries[0]);
     expect(result.entries[1]).toBe(entries[1]);
     expect(result.entries[2]).not.toBe(entries[2]);
-    expect(result.entries[3]).toBe(entries[3]);
+    // 旧 usage 覆盖了已清理的结果，不能再拿它决定 full compact / preflight。
+    expect(result.entries[3]).not.toBe(entries[3]);
     expect(result.entries[4]).toBe(entries[4]);
-    expect(result.entries[3]?.tokens).toEqual(latestTokens);
+    expect(result.entries[3]).toMatchObject({
+      tokens: { total: 0, input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    });
   });
 
   it("handles trailing runtime attachments as user-like entries", () => {

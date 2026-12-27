@@ -1,6 +1,5 @@
-// desktop main 侧的 cron scheduler 进程管理器。
-// 职责：拉起/销毁常驻 scheduler 进程；把 scheduler 的派发请求路由给某个本地 host（转成 CronRun）；
-// 把 host 回报的 CronRunResult 转回 scheduler 结算。scheduler 只碰 tasks-index，createTask 在 host 域执行。
+// desktop main 只持有 scheduler ↔ Host 的物理路由；认领和执行事实分别由 scheduler、Host 负责。
+import { randomUUID } from "node:crypto";
 import { utilityProcess as electronUtilityProcess } from "electron";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import { HostMessageTypes } from "@zcode/shared";
@@ -28,17 +27,31 @@ export interface CronSchedulerDeps {
     warn: (...args: unknown[]) => void;
     error: (...args: unknown[]) => void;
   };
-  /** 选一个能执行本地 workspace 派发的 host；无可用 host 时返回 null（scheduler 会退避重试）。 */
-  resolveDispatchHost: () => ElectronUtilityProcess | null;
+  /** 只传路由目标。窗口顺序不能决定绑定会话的执行进程。 */
+  resolveDispatchHost: (target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    targetTaskId?: string;
+  }) => ElectronUtilityProcess | null;
 }
 
 export interface CronSchedulerHandle {
   /** host 回报派发结果时调用，转交给 scheduler 结算。 */
-  handleCronRunResult: (result: CronRunResultPayload) => void;
+  handleCronRunResult: (
+    source: ElectronUtilityProcess,
+    result: CronRunResultPayload & { dispatchId: string },
+  ) => void;
+  handleHostExit: (source: ElectronUtilityProcess) => void;
   /** manual run 落库后立即唤醒 scheduler，不等待下一次轮询。 */
   wake: (automationId: string) => void;
   /** app 退出前优雅收尾（通知 scheduler 释放认领 + 关库，兜底强杀）。 */
   dispose: () => Promise<void>;
+}
+
+interface Delivery {
+  host: ElectronUtilityProcess | null;
+  dispatchId: string;
+  requestSeq: number;
 }
 
 const DISPOSE_FORCE_KILL_MS = 1_500;
@@ -58,12 +71,15 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
   });
 
   deps.logger.info(`[cron-scheduler] forked scheduler process pid=${child.pid}`);
-  // 资源遥测的 scheduler 角色 pid 只有 spawn 点知道，这里登记到进程角色注册表。
   registerSchedulerProcess(child);
   let isDisposing = false;
+  let exited = false;
   let disposePromise: Promise<void> | null = null;
-
+  const deliveries = new Map<string, Delivery>();
+  // 此序号仅在当前 scheduler 的 FIFO 通道内单调递增，不能替代 Main → Host 的独立投递号。
+  let lastRequestSeq = 0;
   const postToScheduler = (message: MainToSchedulerMessage): void => {
+    if (exited) return;
     try {
       child.postMessage(message);
     } catch (error) {
@@ -71,104 +87,135 @@ export function spawnCronScheduler(deps: CronSchedulerDeps): CronSchedulerHandle
     }
   };
 
+  const settle = (route: Delivery, result: CronRunResultPayload): void => {
+    // 先摘除本次路由再回投：同步 ACK、exit、抛错重入都只能结算一次。
+    if (deliveries.get(result.runId) !== route) return;
+    deliveries.delete(result.runId);
+    postToScheduler({
+      ...result,
+      type: "cron-dispatch-result",
+      requestSeq: route.requestSeq,
+    });
+  };
+
+  const settleLostDeliveries = (source?: ElectronUtilityProcess): void => {
+    // 回投可能触发新一轮派发，退出事件不能消费回调期间新增的路由。
+    for (const [runId, route] of [...deliveries]) {
+      if (source && route.host !== source) continue;
+      settle(route, {
+        runId,
+        ok: false,
+        error: "Execution host disconnected before acknowledgment; outcome unknown.",
+      });
+    }
+  };
+
   child.on("message", (raw: unknown) => {
     const msg = raw as SchedulerToMainMessage;
-    if (!msg || typeof msg !== "object") return;
-
+    if (exited || !msg || typeof msg !== "object") return;
     if (msg.type === "scheduler-log") {
       const level = msg.level === "warn" ? "warn" : msg.level === "error" ? "error" : "info";
       deps.logger[level](`[cron-scheduler] ${msg.message}`);
       return;
     }
-
-    if (msg.type === "cron-dispatch-request") {
-      if (isDisposing) {
-        // App 退出时 Cron 与 Host 并行收口；进入 disposing 后继续派发会把新任务
-        // 发送给正在关闭的 Host。明确拒绝派发，避免为了保持串行而额外增加 1.5 秒退出延迟。
-        postToScheduler({
-          type: "cron-dispatch-result",
-          runId: msg.runId,
-          ok: false,
-          failureKind: "transient",
-          error: "app is shutting down",
-        });
-        return;
-      }
-      const host = deps.resolveDispatchHost();
-      if (!host) {
-        // 没有可派发的本地 host（无窗口/未就绪）：按 transient 回执，scheduler 退避后重试。
-        postToScheduler({
-          type: "cron-dispatch-result",
-          runId: msg.runId,
-          ok: false,
-          failureKind: "transient",
-          error: "no local host available",
-        });
-        return;
-      }
-      try {
-        host.postMessage({
-          type: HostMessageTypes.CronRun,
-          automationId: msg.automationId,
-          runId: msg.runId,
-          prompt: msg.prompt,
-          targetTaskId: msg.targetTaskId,
-          modelSelection: msg.modelSelection,
-          mode: msg.mode,
-          workspacePath: msg.workspacePath,
-          workspaceIdentity: msg.workspaceIdentity,
-          projectId: msg.projectId,
-          hostId: msg.hostId,
-          additionalDirectories: msg.additionalDirectories,
-        });
-      } catch (error) {
-        deps.logger.warn("[cron-scheduler] forward CronRun to host failed:", error);
-        postToScheduler({
-          type: "cron-dispatch-result",
-          runId: msg.runId,
-          ok: false,
-          failureKind: "transient",
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
+    if (msg.type !== "cron-dispatch-request" || typeof msg.runId !== "string" || !msg.runId) return;
+    // 缺号时无法关联回执，必须在选 Host 和触发执行前拒绝，不能退化为仅按 runId 派发。
+    if (!Number.isSafeInteger(msg.requestSeq) || msg.requestSeq <= lastRequestSeq) return;
+    lastRequestSeq = msg.requestSeq;
+    if (deliveries.has(msg.runId)) return;
+    // 裁决目标时会同通道撤销空闲探测，可能同步重入；必须在裁决前占住 runId。
+    const route: Delivery = { host: null, dispatchId: randomUUID(), requestSeq: msg.requestSeq };
+    deliveries.set(msg.runId, route);
+    const notDispatched = (error: string) =>
+      settle(route, { runId: msg.runId, ok: false, failureKind: "transient", error });
+    if (isDisposing) {
+      notDispatched("app is shutting down");
+      return;
+    }
+    try {
+      route.host = deps.resolveDispatchHost({
+        workspacePath: msg.workspacePath,
+        workspaceIdentity: msg.workspaceIdentity,
+        targetTaskId: msg.targetTaskId,
+      });
+    } catch (error) {
+      deps.logger.warn("[cron-scheduler] resolve execution host failed:", error);
+      notDispatched("execution host resolution failed");
+      return;
+    }
+    if (deliveries.get(msg.runId) !== route) return;
+    if (!route.host) {
+      notDispatched("no matching execution host available");
+      return;
+    }
+    try {
+      route.host.postMessage({
+        type: HostMessageTypes.CronRun,
+        dispatchId: route.dispatchId,
+        automationId: msg.automationId,
+        runId: msg.runId,
+        prompt: msg.prompt,
+        targetTaskId: msg.targetTaskId,
+        modelSelection: msg.modelSelection,
+        mode: msg.mode,
+        workspacePath: msg.workspacePath,
+        workspaceIdentity: msg.workspaceIdentity,
+        projectId: msg.projectId,
+        hostId: msg.hostId,
+        additionalDirectories: msg.additionalDirectories,
+      });
+    } catch (error) {
+      // 已进入投递，通道异常不能证明执行端尚未开始副作用，不能换 Host 再试。
+      settle(route, { runId: msg.runId, ok: false, error: "Cron delivery failed; outcome unknown." });
+      deps.logger.warn("[cron-scheduler] forward CronRun to host failed:", error);
     }
   });
 
-  child.on("exit", (code) => {
+  child.once("exit", (code) => {
+    exited = true;
+    isDisposing = true;
+    deliveries.clear();
     unregisterSchedulerProcess(child);
     deps.logger.info(`[cron-scheduler] scheduler process exited code=${code}`);
   });
 
   return {
-    handleCronRunResult(result) {
-      postToScheduler({ type: "cron-dispatch-result", ...result });
+    handleCronRunResult(source, { dispatchId, ...result }) {
+      const route = deliveries.get(result.runId);
+      if (!route || route.host !== source || route.dispatchId !== dispatchId) return;
+      settle(route, result);
     },
+    handleHostExit: settleLostDeliveries,
     wake(automationId) {
       if (isDisposing) return;
       postToScheduler({ type: "scheduler-wake", automationId });
     },
     dispose() {
+      if (exited) return Promise.resolve();
       if (disposePromise) return disposePromise;
       isDisposing = true;
-      postToScheduler({ type: "scheduler-dispose" });
       disposePromise = new Promise<void>((resolve) => {
         let settled = false;
         const done = () => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          child.removeListener("exit", done);
           resolve();
         };
         const timer = setTimeout(() => {
           try {
-            child.kill();
-          } catch {
-            // 忽略。
+            if (!exited) child.kill();
+          } catch (error) {
+            deps.logger.warn("[cron-scheduler] unable to stop scheduler:", error);
           }
           done();
         }, DISPOSE_FORCE_KILL_MS);
         child.once("exit", done);
       });
+      // 同一通道先结算已送达但未知的投递，再让 scheduler 等待写回、释放剩余 claim。
+      settleLostDeliveries();
+      postToScheduler({ type: "scheduler-dispose" });
       return disposePromise;
     },
   };

@@ -105,6 +105,11 @@ export function createTaskRealtimeBridge(params: {
         return;
       }
       pendingLeaseRequests.delete(parsed.data.result.leaseRequestId);
+      // 拒绝回执可携带冲突方；授予回执必须确实签给当前物理 Host，不能借用别人的租约。
+      if (parsed.data.result.acquired && parsed.data.result.ownerHostId !== params.hostId) {
+        pending.reject(new Error("Task run lease granted to a different host."));
+        return;
+      }
       pending.resolve(parsed.data.result);
       return;
     }
@@ -163,13 +168,16 @@ export function createTaskRealtimeBridge(params: {
       const leaseRequestId = createUuid();
       return new Promise((resolve, reject) => {
         pendingLeaseRequests.set(leaseRequestId, { resolve, reject });
-        params.parentPort.postMessage({
-          type: HostResponseTypes.TaskRunLeaseAcquire,
-          request: {
-            ...request,
-            leaseRequestId,
-          },
-        });
+        try {
+          params.parentPort.postMessage({
+            type: HostResponseTypes.TaskRunLeaseAcquire,
+            request: { ...request, leaseRequestId },
+          });
+        } catch (error) {
+          // 通道已关闭时没有后续回执，不能把失效请求一直保留到整个 Host 退出。
+          pendingLeaseRequests.delete(leaseRequestId);
+          reject(error);
+        }
       });
     },
     releaseTaskRunLease(target): void {
@@ -198,13 +206,15 @@ export function createTaskRealtimeBridge(params: {
       const commandRequestId = createUuid();
       return new Promise((resolve, reject) => {
         pendingOwnerCommands.set(commandRequestId, { resolve, reject });
-        params.parentPort.postMessage({
-          type: HostResponseTypes.TaskOwnerCommandRequest,
-          command: {
-            ...command,
-            commandRequestId,
-          },
-        });
+        try {
+          params.parentPort.postMessage({
+            type: HostResponseTypes.TaskOwnerCommandRequest,
+            command: { ...command, commandRequestId },
+          });
+        } catch (error) {
+          pendingOwnerCommands.delete(commandRequestId);
+          reject(error);
+        }
       });
     },
     onDidReceiveEvent(listener): { dispose(): void } {

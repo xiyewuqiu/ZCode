@@ -21,6 +21,7 @@ import {
 import {
   SESSION_JOURNAL_FORMAT_VERSION,
   emptyJournalState,
+  type SessionJournalBatch,
   type SessionJournalEntry,
   type SessionJournalOp,
   type SessionJournalRecord,
@@ -32,7 +33,7 @@ import {
 type StoredValue = string | number | null;
 type StoredObject = Record<string, StoredValue>;
 
-const SESSION_ROW_COLUMNS = [
+export const SESSION_ROW_COLUMNS = [
   "owner_project_path",
   "id",
   "project_id",
@@ -62,7 +63,7 @@ const SESSION_ROW_COLUMNS = [
   "last_outcome",
 ] as const;
 
-const MESSAGE_ROW_COLUMNS = [
+export const MESSAGE_ROW_COLUMNS = [
   "id",
   "session_id",
   "sequence",
@@ -71,7 +72,7 @@ const MESSAGE_ROW_COLUMNS = [
   "data",
 ] as const;
 
-const PART_ROW_COLUMNS = [
+export const PART_ROW_COLUMNS = [
   "id",
   "message_id",
   "session_id",
@@ -191,6 +192,7 @@ function normalizeOp(value: unknown): SessionJournalOp | null {
       : null;
   }
   if (value.kind === "todo.replace") {
+    if (!Array.isArray(value.rows)) return null;
     const rows = normalizeRowList(value.rows, TODO_COLUMNS);
     return rows ? { kind: "todo.replace", rows: rows as unknown as TodoRow[] } : null;
   }
@@ -285,64 +287,13 @@ export function normalizeJournalState(value: unknown): SessionJournalState | nul
 
 /** 校验 op 是否属于该会话；remove/touch 作用于条目的 sessionId，无需 row。 */
 export function journalOpOwnershipError(sessionId: string, op: SessionJournalOp): string | null {
-  switch (op.kind) {
-    case "session.put":
-      return op.row.id === sessionId ? null : `session.put id ${op.row.id} != ${sessionId}`;
-    case "session.touch":
-      return null;
-    case "message.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `message.put session ${op.row.session_id} != ${sessionId}`;
-    case "message.remove":
-      return null;
-    case "part.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `part.put session ${op.row.session_id} != ${sessionId}`;
-    case "part.remove":
-      return null;
-    case "session_entry.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `session_entry.put session ${op.row.session_id} != ${sessionId}`;
-    case "session_entry.remove":
-      return null;
-    case "session_input.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `session_input.put session ${op.row.session_id} != ${sessionId}`;
-    case "session_input.remove":
-      return null;
-    case "todo.replace":
-      return op.rows.every((row) => row.session_id === sessionId)
-        ? null
-        : `todo.replace row owner != ${sessionId}`;
-    case "session_target.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `session_target.put session ${op.row.session_id} != ${sessionId}`;
-    case "session_target.remove":
-      return null;
-    case "model_usage.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `model_usage.put session ${op.row.session_id} != ${sessionId}`;
-    case "model_usage.remove":
-      return null;
-    case "tool_usage.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `tool_usage.put session ${op.row.session_id} != ${sessionId}`;
-    case "tool_usage.remove":
-      return null;
-    case "turn_usage.put":
-      return op.row.session_id === sessionId
-        ? null
-        : `turn_usage.put session ${op.row.session_id} != ${sessionId}`;
-    case "turn_usage.remove":
-      return null;
+  if (op.kind === "session.put") return op.row.id === sessionId ? null : `session.put id ${op.row.id} != ${sessionId}`;
+  if (op.kind === "todo.replace") {
+    return op.rows.every((row) => row.session_id === sessionId) ? null : `todo.replace row owner != ${sessionId}`;
   }
+  // 其余整行事实一律以 session_id 为准；不要让新增 put 在写入和回放走不同的归属判断。
+  if ("row" in op && op.row.session_id !== sessionId) return `${op.kind} session ${op.row.session_id} != ${sessionId}`;
+  return null;
 }
 
 function upsertRowById<T extends { id: string }>(rows: readonly T[], row: T): T[] {
@@ -469,6 +420,82 @@ export function applyJournalOps(
   };
 }
 
+function byId(a: { id: string }, b: { id: string }): number {
+  return a.id === b.id ? 0 : a.id < b.id ? -1 : 1;
+}
+
+/** 比较物化事实时只看操作触及的主键；删除消息还会级联删除其分片。 */
+function affectedValue(state: SessionJournalState, op: SessionJournalOp): unknown {
+  switch (op.kind) {
+    case "session.touch": return state.session?.time_updated;
+    case "session.put": return state.session;
+    case "message.put": return state.messages.find((row) => row.id === op.row.id);
+    case "message.remove": {
+      const message = state.messages.find((row) => row.id === op.messageID);
+      return message && [message, state.parts.filter((row) => row.message_id === op.messageID).sort(byId)];
+    }
+    case "part.put": return state.parts.find((row) => row.id === op.row.id);
+    case "part.remove": return state.parts.find((row) => row.id === op.partID && row.message_id === op.messageID);
+    case "session_entry.put": return state.sessionEntries.find((row) => row.id === op.row.id);
+    case "session_entry.remove": return state.sessionEntries.find((row) => row.id === op.entryID);
+    case "session_input.put": return state.sessionInputs.find((row) => row.id === op.row.id);
+    case "session_input.remove": return state.sessionInputs.find((row) => row.id === op.inputID);
+    case "session_target.put":
+    case "session_target.remove": return state.sessionTarget;
+    case "todo.replace": return state.todos;
+    case "model_usage.put": return state.modelUsages.find((row) => row.id === op.row.id);
+    case "model_usage.remove": return state.modelUsages.find((row) => row.id === op.usageID);
+    case "tool_usage.put": return state.toolUsages.find((row) => row.id === op.row.id);
+    case "tool_usage.remove": return state.toolUsages.find((row) => row.id === op.usageID);
+    case "turn_usage.put": return state.turnUsages.find((row) => row.turn_id === op.row.turn_id);
+    case "turn_usage.remove": return state.turnUsages.find((row) => row.turn_id === op.turnID);
+  }
+}
+
+/** 只在缺失事务水位时全量比对。查询顺序不等于写入顺序；sequence、position 等列仍逐值核对。 */
+export function projectionDigest(state: SessionJournalState): string {
+  return checksumOf({
+    ...state,
+    messages: [...state.messages].sort(byId), parts: [...state.parts].sort(byId),
+    sessionEntries: [...state.sessionEntries].sort(byId), sessionInputs: [...state.sessionInputs].sort(byId),
+    modelUsages: [...state.modelUsages].sort(byId), toolUsages: [...state.toolUsages].sort(byId),
+    turnUsages: [...state.turnUsages].sort((a, b) => byId({ id: a.turn_id }, { id: b.turn_id })),
+  });
+}
+
+export function assertPendingProjection(
+  current: SessionJournalState,
+  before: SessionJournalState,
+  after: SessionJournalState,
+  pending: readonly SessionJournalEntry[],
+): boolean {
+  let alreadyProjected = true;
+  for (const entry of pending) {
+    for (const op of entry.ops) {
+      const value = stableStringify(affectedValue(current, op));
+      if (value === stableStringify(affectedValue(after, op))) continue;
+      alreadyProjected = false;
+      // 回退的游标不能授权旧 put/remove 覆盖第三种状态；时间戳相同也不代表同一个事实。
+      if (op.kind !== "session.touch" && value !== stableStringify(affectedValue(before, op))) {
+        throw new Error(`Session journal projection conflict for ${op.kind}`);
+      }
+    }
+  }
+  return alreadyProjected;
+}
+
+/** 只比较本次触及的物化行，不为去重序列化整段会话历史。 */
+export function changedJournalOps(state: SessionJournalState, ops: SessionJournalOp[]): SessionJournalOp[] {
+  const putsSession = ops.some((op) => op.kind === "session.put");
+  return ops.filter((op) => {
+    if (op.kind === "session.touch") return !putsSession && !!state.session && op.timeUpdated > state.session.time_updated;
+    const before = affectedValue(state, op);
+    if ("row" in op) return stableStringify(before) !== stableStringify(op.row);
+    if (op.kind === "todo.replace") return stableStringify(before) !== stableStringify(op.rows);
+    return before != null;
+  });
+}
+
 export function applyJournalEntry(
   state: SessionJournalState,
   entry: SessionJournalEntry,
@@ -476,24 +503,169 @@ export function applyJournalEntry(
   return applyJournalOps(state, entry.ops);
 }
 
-export function createJournalRecord(input: {
-  sessionId: string;
-  seq: number;
-  time: number;
-  ops: SessionJournalOp[];
-}): SessionJournalEntry {
+function validBatch(batch: unknown): batch is SessionJournalBatch {
+  return isRecord(batch) && typeof batch.id === "string" && batch.id.length > 0 &&
+    typeof batch.index === "number" && Number.isSafeInteger(batch.index) && batch.index >= 0 &&
+    typeof batch.size === "number" && Number.isSafeInteger(batch.size) && batch.size >= 2 && batch.index < batch.size;
+}
+
+export function createJournalRecord(input: Omit<SessionJournalRecord, "version">): SessionJournalEntry {
+  if (input.batch !== undefined && !validBatch(input.batch)) throw new Error("Invalid session journal batch");
+  if (!Number.isSafeInteger(input.seq) || input.seq <= 0 || !Number.isFinite(input.time)) {
+    throw new Error("Invalid session journal sequence or time");
+  }
   const record: SessionJournalRecord = {
     version: SESSION_JOURNAL_FORMAT_VERSION,
     sessionId: input.sessionId,
     seq: input.seq,
     time: input.time,
-    ops: input.ops,
+    ...(input.batch ? { batch: { id: input.batch.id, index: input.batch.index, size: input.batch.size } } : {}),
+    ops: input.ops.map((op) => {
+      const normalized = normalizeOp(op);
+      if (!normalized || journalOpOwnershipError(input.sessionId, normalized)) {
+        throw new Error("Invalid session journal op or owner");
+      }
+      return normalized;
+    }),
   };
   return { ...record, checksum: checksumOf(record) };
 }
 
 export function encodeJournalEntry(entry: SessionJournalEntry): string {
   return JSON.stringify(entry);
+}
+
+// 只在无换行尾部走此路径。匹配 v1 写入器实际的字段顺序，而不是把 JSON.parse 的任意异常当成 EOF。
+const PUT_COLUMNS = new Map<string, readonly string[]>([
+  ["session.put", SESSION_ROW_COLUMNS], ["message.put", MESSAGE_ROW_COLUMNS], ["part.put", PART_ROW_COLUMNS],
+  ["session_entry.put", SESSION_ENTRY_COLUMNS], ["session_input.put", SESSION_INPUT_COLUMNS],
+  ["session_target.put", SESSION_TARGET_COLUMNS], ["model_usage.put", MODEL_USAGE_COLUMNS],
+  ["tool_usage.put", TOOL_USAGE_COLUMNS], ["turn_usage.put", TURN_USAGE_COLUMNS],
+]);
+const REMOVE_KEYS = new Map<string, readonly string[]>([
+  ["message.remove", ["messageID"]], ["part.remove", ["messageID", "partID"]],
+  ["session_entry.remove", ["entryID"]], ["session_input.remove", ["inputID"]],
+  ["session_target.remove", []], ["model_usage.remove", ["usageID"]],
+  ["tool_usage.remove", ["usageID"]], ["turn_usage.remove", ["turnID"]],
+]);
+
+export function isInterruptedRecord(tail: Buffer, sessionId: string, seq: number): boolean {
+  if (!tail.length || !Number.isSafeInteger(seq)) return false;
+  const incomplete = Symbol("incomplete");
+  const invalid = Symbol("invalid");
+  let offset = 0;
+  function take(literal: string): void {
+    const expected = Buffer.from(literal);
+    const actual = tail.subarray(offset, offset + expected.length);
+    if (!actual.equals(expected.subarray(0, actual.length))) throw invalid;
+    if (actual.length < expected.length) throw incomplete;
+    offset += actual.length;
+  }
+  function scalar(): StoredValue {
+    if (offset === tail.length) throw incomplete;
+    const start = offset;
+    if (tail[offset] === 0x22) {
+      offset++;
+      while (offset < tail.length && tail[offset] !== 0x22) {
+        if (tail[offset] === 0x5c) offset++;
+        offset++;
+      }
+      if (offset >= tail.length) {
+        // stream 只容忍末尾未写完的 UTF-8 码点；中间坏字节、控制字符和非法转义不能被吞掉。
+        const part = new TextDecoder("utf-8", { fatal: true }).decode(tail.subarray(start), { stream: true });
+        const escape = /\\u[\da-f]{0,3}$/.exec(part);
+        const suffix = offset > tail.length ? 'n"' : escape ? '0'.repeat(6 - escape[0].length) + '"' : '"';
+        JSON.parse(part + suffix);
+        throw incomplete;
+      }
+      offset++;
+    } else if (tail[offset] === 0x6e) {
+      take("null");
+      return null;
+    } else {
+      while (offset < tail.length && /[0-9.e+-]/.test(String.fromCharCode(tail[offset]!))) offset++;
+      if (offset === tail.length && /^(?:-|(?:-?(?:0|[1-9]\d*))(?:\.|(?:\.\d+)?e[+-]?))$/.test(tail.toString("utf8", start))) {
+        throw incomplete;
+      }
+    }
+    const raw = tail.toString("utf8", start, offset);
+    const value: unknown = JSON.parse(raw);
+    if (!isStoredValue(value) || !Buffer.from(JSON.stringify(value)).equals(tail.subarray(start, offset))) throw invalid;
+    return value;
+  }
+  function row(columns: readonly string[]): void {
+    take("{");
+    for (const [i, column] of columns.entries()) {
+      take(`${i ? "," : ""}"${column}":`);
+      if (column === "session_id" || (column === "id" && columns === SESSION_ROW_COLUMNS)) take(JSON.stringify(sessionId));
+      else scalar();
+    }
+    take("}");
+  }
+  function numberValue(): number {
+    if (offset === tail.length) throw incomplete;
+    if (tail[offset] === 0x22 || tail[offset] === 0x6e) throw invalid;
+    const value = scalar();
+    if (typeof value !== "number") throw invalid;
+    return value;
+  }
+  try {
+    const header = JSON.stringify({ version: SESSION_JOURNAL_FORMAT_VERSION, sessionId, seq });
+    take(`${header.slice(0, -1)},"time":`);
+    numberValue();
+    if (tail.subarray(offset, offset + 3).toString() === ',"b') {
+      take(',"batch":{"id":');
+      const id = scalar();
+      take(',"index":');
+      const index = numberValue();
+      take(',"size":');
+      const size = numberValue();
+      take("}");
+      if (!validBatch({ id, index, size })) return false;
+    }
+    take(',"ops":[');
+    do {
+      take('{"kind":');
+      const kind = [...PUT_COLUMNS.keys(), ...REMOVE_KEYS.keys(), "session.touch", "todo.replace"].find((name) => {
+        const token = Buffer.from(JSON.stringify(name));
+        const length = Math.min(token.length, tail.length - offset);
+        return tail.subarray(offset, offset + length).equals(token.subarray(0, length));
+      });
+      if (!kind) return false;
+      take(JSON.stringify(kind));
+      const columns = PUT_COLUMNS.get(kind);
+      const keys = REMOVE_KEYS.get(kind);
+      if (columns) {
+        take(',"row":');
+        row(columns);
+      } else if (keys) {
+        for (const key of keys) {
+          take(`,"${key}":`);
+          const id = scalar();
+          if (typeof id !== "string" || !id) return false;
+        }
+      } else if (kind === "session.touch") {
+        take(',"timeUpdated":');
+        numberValue();
+      } else if (kind === "todo.replace") {
+        take(',"rows":[');
+        if (tail[offset] !== 0x5d) {
+          row(TODO_COLUMNS);
+          while (tail[offset] === 0x2c) { take(","); row(TODO_COLUMNS); }
+        }
+        take("]");
+      } else return false;
+      take("}");
+      if (tail[offset] !== 0x2c) break;
+      take(",");
+    } while (true);
+    take("]");
+    const record: unknown = JSON.parse(`${tail.toString("utf8", 0, offset)}}`);
+    take(`,"checksum":"${checksumOf(record)}"}`);
+    return false; // 已完整，即使只差换行也不能丢弃。
+  } catch (error) {
+    return error === incomplete;
+  }
 }
 
 export function decodeJournalEntryLine(line: string): SessionJournalEntry | null {
@@ -523,33 +695,28 @@ export function decodeJournalEntryLine(line: string): SessionJournalEntry | null
     time: parsed.time,
     ops,
   };
+  if (parsed.batch !== undefined) {
+    const batch = parsed.batch;
+    if (!validBatch(batch)) return null;
+    record.batch = { id: batch.id, index: batch.index, size: batch.size };
+  }
   if (checksumOf(record) !== parsed.checksum) return null;
   return { ...record, checksum: parsed.checksum };
 }
 
-export function createJournalSnapshot(input: {
-  sessionId: string;
-  seq: number;
-  time: number;
-  state: SessionJournalState;
-}): SessionJournalSnapshot {
+export function createJournalSnapshot(input: Omit<SessionJournalSnapshotData, "version">): SessionJournalSnapshot {
+  const state = normalizeJournalState(input.state);
+  if (!state || !Number.isSafeInteger(input.seq) || input.seq < 0 || !Number.isFinite(input.time) ||
+    (input.seq > 0 && (!state.session || !input.entryChecksum || !/^[a-f0-9]{64}$/.test(input.entryChecksum)))) {
+    throw new Error("Invalid session journal snapshot or boundary");
+  }
   const data: SessionJournalSnapshotData = {
     version: SESSION_JOURNAL_FORMAT_VERSION,
     sessionId: input.sessionId,
     seq: input.seq,
     time: input.time,
-    state: {
-      session: input.state.session ? cloneRow(input.state.session) : null,
-      messages: input.state.messages.map((row) => cloneRow(row)),
-      parts: input.state.parts.map((row) => cloneRow(row)),
-      sessionEntries: input.state.sessionEntries.map((row) => cloneRow(row)),
-      sessionInputs: input.state.sessionInputs.map((row) => cloneRow(row)),
-      todos: input.state.todos.map((row) => cloneRow(row)),
-      sessionTarget: input.state.sessionTarget ? cloneRow(input.state.sessionTarget) : null,
-      modelUsages: input.state.modelUsages.map((row) => cloneRow(row)),
-      toolUsages: input.state.toolUsages.map((row) => cloneRow(row)),
-      turnUsages: input.state.turnUsages.map((row) => cloneRow(row)),
-    },
+    ...(input.entryChecksum ? { entryChecksum: input.entryChecksum } : {}),
+    state,
   };
   return { ...data, checksum: checksumOf(data) };
 }
@@ -572,24 +739,20 @@ export function decodeJournalSnapshotText(text: string): SessionJournalSnapshot 
   if (typeof parsed.time !== "number" || !Number.isFinite(parsed.time)) return null;
   if (typeof parsed.checksum !== "string") return null;
   const state = normalizeJournalState(parsed.state);
-  if (!state) return null;
+  if (!state || (parsed.seq !== 0 && !state.session)) return null;
+  if (parsed.entryChecksum !== undefined &&
+    (parsed.seq === 0 || typeof parsed.entryChecksum !== "string" || !/^[a-f0-9]{64}$/.test(parsed.entryChecksum))) return null;
   const checksumData = {
     version: SESSION_JOURNAL_FORMAT_VERSION,
-    sessionId: parsed.sessionId as string,
+    sessionId: parsed.sessionId,
     seq: parsed.seq as number,
-    time: parsed.time as number,
+    time: parsed.time,
+    ...(parsed.entryChecksum ? { entryChecksum: parsed.entryChecksum } : {}),
     // 校验磁盘上的原始 state（旧版快照没有新增集合字段），内部状态再补齐默认空集合。
     state: parsed.state,
   };
   if (checksumOf(checksumData) !== parsed.checksum) return null;
-  return {
-    version: SESSION_JOURNAL_FORMAT_VERSION,
-    sessionId: parsed.sessionId as string,
-    seq: parsed.seq as number,
-    time: parsed.time as number,
-    state,
-    checksum: parsed.checksum,
-  };
+  return { ...checksumData, state, checksum: parsed.checksum };
 }
 
 export function emptyState(): SessionJournalState {

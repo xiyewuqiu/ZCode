@@ -148,7 +148,7 @@ import {
   V4SubscribeSessionUnavailableError,
   type ColdSessionResumeOutcome,
 } from "./cold-session-resume.js";
-import { CommandInbox } from "./command-inbox.js";
+import { CommandInbox, type CommandInboxHost } from "./command-inbox.js";
 import {
   ConversationTopicPublisher,
   ProjectionPayloadTooLargeError,
@@ -234,6 +234,8 @@ interface BinaryReadCacheEntry {
 export interface V4GatewayHost {
   /** 正在拆旧实例时，不允许订阅抢先重建 publisher。 */
   isSessionStopping?(sessionId: string): boolean;
+  /** 在 Inbox 首次异步等待前绑定原执行；重连和查账不能把旧停止命令改投新一轮。 */
+  captureExecutionTarget?(sessionId: string): { isCurrent(): boolean } | undefined;
   cliVersion?: string;
   /** 会话是否在宿主注册表中活跃（inbox 的 sessionNotFound 裁决依据）。 */
   sessionExists(sessionId: string): boolean;
@@ -352,12 +354,12 @@ export interface V4GatewayHost {
   /** 执行 accepted 命令的副作用；返回值进 ACK.result（fork/createSession 带 sessionId）。 */
   executeCommand(
     envelope: CommandEnvelope,
-    admission?: { admissionSeq: number; admittedAt: number; queueItemId: string },
+    admission?: { admissionSeq: number; admittedAt: number; queueItemId: string; requestIdentity?: string },
   ): Promise<CommandResult | undefined>;
   /** 输入命令执行前先落 durable admission；返回同一份完整 intent 供 inbox pin。 */
   admitCommandInput?(
     envelope: CommandEnvelope,
-    admission: { admissionSeq: number; admittedAt: number; queueItemId: string },
+    admission: { admissionSeq: number; admittedAt: number; queueItemId: string; requestIdentity?: string },
   ): Promise<ConversationInputIntent | null>;
   cancelCommandInput?(
     envelope: CommandEnvelope,
@@ -369,11 +371,11 @@ export interface V4GatewayHost {
     sessionId: string,
     reasonCode: "proto.payloadTooLarge",
   ): Promise<void> | void;
-  /** commands/query 持久化 fallback；四个来源必须按 sourceCommandId 精确命中。 */
-  lookupTranscriptCommand?(key: CommandKey): Promise<CommandAck | null> | CommandAck | null;
-  lookupTimelineCommand?(key: CommandKey): Promise<CommandAck | null> | CommandAck | null;
-  lookupChildCommand?(key: CommandKey): Promise<CommandAck | null> | CommandAck | null;
-  lookupDiscardedCommand?(key: CommandKey): Promise<CommandAck | null> | CommandAck | null;
+  /** 回源含内部准入摘要，仅由 Inbox 判重并剥离；不能降成不带摘要的 wire ACK。 */
+  lookupTranscriptCommand?: CommandInboxHost["lookupTranscriptCommand"];
+  lookupTimelineCommand?: CommandInboxHost["lookupTimelineCommand"];
+  lookupChildCommand?: CommandInboxHost["lookupChildCommand"];
+  lookupDiscardedCommand?: CommandInboxHost["lookupDiscardedCommand"];
   /** transcript 原子 promotion 后同步失效旧 lazy seed，再解除 CommandInbox live pin。 */
   invalidatePersistentCommandFacts?(sessionId: string): void;
   /** canonical goal complete 已进入 projection；宿主副作用必须 detached，禁止阻塞 ingest。 */
@@ -383,7 +385,7 @@ export interface V4GatewayHost {
     sessionId: string,
     event: SessionEvent,
     snapshot: ConversationSnapshot,
-  ): void;
+  ): Promise<void> | void;
   /** 完整 chunk transaction commit 后一次性写 session artifact。 */
   putSessionAttachment?(
     sessionId: string,
@@ -653,6 +655,7 @@ export class ConversationV4Gateway {
       messages: Promise<MessageWithParts[]>;
       finished: Promise<void>;
       start: () => void;
+      cancelIfUnstarted: () => void;
       cancel: () => void;
     }
   >();
@@ -780,10 +783,9 @@ export class ConversationV4Gateway {
     this.createLogEpoch = options.createLogEpoch ?? defaultLogEpoch;
     this.coldResume = new ColdSessionResumeCoordinator(host);
     this.inbox = new CommandInbox({
+      isSessionStopping: (sessionId) => this.disposed || this.host.isSessionStopping?.(sessionId) === true,
+      captureExecutionTarget: (id) => this.host.captureExecutionTarget?.(id),
       prepareDecision: async (envelope) => {
-        // 重启正在等待旧 inbox 收口，不能让迟到命令反向等待同一个 restart，形成互等。
-        if (envelope.sessionId && this.host.isSessionStopping?.(envelope.sessionId))
-          throw new Error("fault.sessionLifecycle.stopping");
         if (
           envelope.sessionId &&
           (envelope.type === "renameSession" || envelope.type === "deleteSession") &&
@@ -839,7 +841,14 @@ export class ConversationV4Gateway {
             }
           : { verdict: "allow" };
       },
-      lookupTranscriptCommand: (key) => this.host.lookupTranscriptCommand?.(key) ?? null,
+      // 首个持久来源是查询与执行共用的 single-flight 入口。只等本键的旧式 READY；
+      // historyFirst 首帧提交前也能查历史，初始化 guard 仍拦截未见过的新命令。
+      lookupTranscriptCommand: (key) => {
+        const id = key.sessionId;
+        const ready = id !== null && !this.historyOpenings.has(id) ? this.readyFlights.get(id) : undefined;
+        const lookup = () => this.host.lookupTranscriptCommand?.(key) ?? null;
+        return ready ? ready.then(lookup) : lookup();
+      },
       lookupTimelineCommand: (key) => this.host.lookupTimelineCommand?.(key) ?? null,
       lookupChildCommand: (key) => this.host.lookupChildCommand?.(key) ?? null,
       lookupDiscardedCommand: (key) => this.host.lookupDiscardedCommand?.(key) ?? null,
@@ -863,11 +872,46 @@ export class ConversationV4Gateway {
     ).unref?.();
   }
 
+  /** close 与异步订阅可交错，按本次 opening 引用封口；复用 connectionId 的新请求不受影响。 */
+  private beginSubscription(connectionId: string, sessionId?: string) {
+    if (this.disposed) throw new Error("fault.gateway.disposed");
+    const opening = { connectionId, sessionId, closed: false };
+    this.subscriptionOpenings.add(opening);
+    return () => {
+      this.subscriptionOpenings.delete(opening);
+      if (this.disposed) throw new Error("fault.gateway.disposed");
+      if (opening.closed) {
+        if (sessionId) this.cancelUnobservedOpening(sessionId);
+        throw new Error("fault.connection.closed");
+      }
+    };
+  }
+
+  private cancelUnobservedOpening(sessionId: string): void {
+    const history = this.historyOpenings.get(sessionId);
+    if (!history || this.hasConversationSubscribers(sessionId)) return;
+    for (const pending of this.subscriptionOpenings) if (pending.sessionId === sessionId) return;
+    // 没有首帧能再 commit 时只撤销未启动的历史打开，已执行的工作不受断线影响。
+    history.cancelIfUnstarted();
+  }
+
   setConnectionFlowState(rawParams: unknown): void {
     const params = v4ConnectionFlowParamsSchema.parse(rawParams);
     if (params.state === "closed") {
       this.pausedConnections.delete(params.connectionId);
       this.clearConnectionFlushTimers(params.connectionId);
+      for (const opening of this.subscriptionOpenings) {
+        if (opening.connectionId === params.connectionId) opening.closed = true;
+      }
+      for (const [key, state] of this.flushStates) {
+        if (state.connectionId === params.connectionId) this.flushStates.delete(key);
+      }
+      for (const [id, publisher] of this.publishers) {
+        publisher.unsubscribeConnection(params.connectionId);
+        this.cancelUnobservedOpening(id);
+      }
+      for (const id of this.indexPublishers.keys()) this.indexPublishers.get(id)?.unsubscribeConnection(params.connectionId);
+      for (const publisher of this.configPublishers.values()) publisher.unsubscribeConnection(params.connectionId);
       this.attachmentUploads.clearConnection(params.connectionId);
       return;
     }
@@ -892,20 +936,8 @@ export class ConversationV4Gateway {
   private flushConnection(connectionId: string): void {
     for (const [routeKey, state] of this.flushStates) {
       if (state.connectionId !== connectionId) continue;
-      if (state.timer) clearTimeout(state.timer);
-      state.timer = null;
       const publisher = this.publishers.get(state.sessionId);
-      if (!publisher?.hasSubscription(state.subscriptionId, connectionId)) {
-        this.flushStates.delete(routeKey);
-        continue;
-      }
-      const reservation = publisher.reserveFlush(state.subscriptionId);
-      if (!reservation) continue;
-      try {
-        this.emitReservation(reservation);
-      } catch (error) {
-        this.host.onError?.("v4.frame.emit", error);
-      }
+      if (publisher) this.flushRoute(routeKey, state, publisher);
     }
     for (const workspaceId of this.indexPublishers.keys()) {
       this.flushIndex(workspaceId, connectionId);
@@ -1004,7 +1036,7 @@ export class ConversationV4Gateway {
   waitForProjectionEventCommit(
     sessionId: string,
     eventId: string,
-    options: { signal?: AbortSignal } = {},
+    options: { signal?: AbortSignal; passive?: boolean } = {},
   ): Promise<void> {
     if (this.disposed) {
       return Promise.reject(
@@ -1068,7 +1100,7 @@ export class ConversationV4Gateway {
           ),
         );
       };
-      const timeout = setTimeout(() => {
+      const timeout = options.passive ? undefined : setTimeout(() => {
         this.rejectProjectionEventCommit(
           sessionId,
           eventId,
@@ -1078,7 +1110,7 @@ export class ConversationV4Gateway {
           ),
         );
       }, PROJECTION_EVENT_COMMIT_TIMEOUT_MS);
-      timeout.unref?.();
+      timeout?.unref?.();
       waiters.add(waiter);
       options.signal?.addEventListener("abort", onAbort, { once: true });
     });
@@ -1172,10 +1204,28 @@ export class ConversationV4Gateway {
       !this.hydrationBuffers.has(sessionId) &&
       (event.type === SessionEventType.TurnComplete || event.type === SessionEventType.TurnError)
     ) {
-      try {
-        this.host.onHighspeedTurnTerminal?.(sessionId, event, publisher.getSnapshot());
-      } catch (error) {
+      // 写入可能在 runner 进入 drain 前就拒绝。错误归属当前 publisher，消费后不能污染下一轮。
+      const failed = (error: unknown) => {
+        if (!this.terminalWriteFailures.has(publisher)) this.terminalWriteFailures.set(publisher, error);
         this.host.onError?.("v4.projection.highspeedMetrics", error);
+      };
+      try {
+        const write = this.host.onHighspeedTurnTerminal?.(sessionId, event, publisher.getSnapshot());
+        if (write) {
+          const writes = this.terminalWrites.get(sessionId) ?? new Set<Promise<void>>();
+          this.terminalWrites.set(sessionId, writes);
+          writes.add(write);
+          const settled = () => {
+            writes.delete(write);
+            if (!writes.size && this.terminalWrites.get(sessionId) === writes) this.terminalWrites.delete(sessionId);
+          };
+          void write.then(settled, (error) => {
+            settled();
+            failed(error);
+          });
+        }
+      } catch (error) {
+        failed(error);
       }
     }
     if (
@@ -1287,7 +1337,7 @@ export class ConversationV4Gateway {
     for (const [childId, terminalAt] of [...this.detachedTerminalAt]) {
       if (nowMs - terminalAt < graceMs) continue;
       if (this.host.sessionExists(childId)) continue;
-      if (this.publishers.get(childId)?.hasSubscribers()) continue;
+      if (this.publishers.get(childId)?.hasSubscribers() || this.hasResidencyBlockingCommands(childId)) continue;
       this.releaseDetachedChild(childId);
       released += 1;
     }
@@ -1310,6 +1360,7 @@ export class ConversationV4Gateway {
     // 工作流进度同样是高频流（实测 8s 4000 条），但列表要继续动，所以不是丢弃而是
     // leading + trailing 窗口节流：窗内合并为窗末一帧，终态仍在一个窗口内送达。
     if (event.type === SessionEventType.DynamicWorkflowRunProgress) {
+      this.pendingIndexFanout.add(sessionId);
       this.indexFanoutThrottle.request(sessionId);
       return;
     }
@@ -1326,6 +1377,7 @@ export class ConversationV4Gateway {
    */
   private publishCurrentSummaryToIndex(sessionId: string): void {
     // 这一次发布带的就是窗内合并后的当前摘要：待发的 trailing 到此被满足，不重复发帧。
+    this.pendingIndexFanout.delete(sessionId);
     this.indexFanoutThrottle.notePublished(sessionId);
     const getWorkspaceId = this.host.getSessionWorkspaceId;
     if (!getWorkspaceId) return;
@@ -1379,7 +1431,11 @@ export class ConversationV4Gateway {
       const reservation = publisher.reserveFlush(subscriptionId);
       if (!reservation) continue;
       try {
-        this.emitReservation(reservation);
+        if (this.emitReservation(reservation) && publisher.hasPendingDelivery(subscriptionId)) {
+          queueMicrotask(() => {
+            if (this.indexPublishers.get(workspaceId) === publisher) this.flushIndex(workspaceId, connectionId);
+          });
+        }
       } catch (error) {
         this.host.onError?.("v4.sessionsIndex.emit", error);
       }
@@ -1412,11 +1468,13 @@ export class ConversationV4Gateway {
     if (workspaceId === null) {
       throw new Error(`Not a sessions-index topic: ${params.topic}`);
     }
-    const publisher = await this.ensureIndexPublisher(
-      workspaceId,
-      params.legacyTaskIds,
-      params.worktreeSessionIds,
-    );
+    const finish = this.beginSubscription(params.connectionId);
+    let publisher: SessionsIndexPublisher;
+    try {
+      publisher = await this.ensureIndexPublisher(workspaceId, params.legacyTaskIds, params.worktreeSessionIds);
+    } finally {
+      finish();
+    }
     // ensure 内部可能跨异步 store/claim；dispose 发生在 await 返回前时禁止继续登记订阅。
     this.indexPublishers.ensureActive();
     const result = publisher.subscribeReserved(params.connectionId, params.base);
@@ -1526,7 +1584,14 @@ export class ConversationV4Gateway {
     if (workspaceId === null) {
       throw new Error(`Not a workspace-config topic: ${params.topic}`);
     }
-    const publisher = await this.ensureConfigPublisher(workspaceId);
+    const finish = this.beginSubscription(params.connectionId);
+    let publisher: WorkspaceConfigPublisher;
+    try {
+      publisher = await this.ensureConfigPublisher(workspaceId);
+    } finally {
+      finish();
+    }
+    if (this.disposed || this.configPublishers.get(workspaceId) !== publisher) throw new Error("fault.gateway.disposed");
     const result = publisher.subscribeReserved(params.connectionId, params.base);
     try {
       return this.subscribeDispatch(
@@ -1587,10 +1652,17 @@ export class ConversationV4Gateway {
       this.host.onError?.("v4.workspaceConfig.seed", error);
       return null;
     });
-    if (seed) publisher.publish(seed);
-    // await 期间的并发订阅可能已注册同 workspace publisher → 以先注册者为准。
+    if (this.disposed) {
+      publisher.dispose();
+      throw new Error("fault.gateway.disposed");
+    }
+    // await 期间实时 publish 或并发订阅已经赢得 owner，不用过期种子覆盖。
     const raced = this.configPublishers.get(workspaceId);
-    if (raced) return raced;
+    if (raced) {
+      publisher.dispose();
+      return raced;
+    }
+    if (seed) publisher.publish(seed);
     this.configPublishers.set(workspaceId, publisher);
     return publisher;
   }
@@ -1611,7 +1683,11 @@ export class ConversationV4Gateway {
       const reservation = publisher.reserveFlush(subscriptionId);
       if (!reservation) continue;
       try {
-        this.emitReservation(reservation);
+        if (this.emitReservation(reservation) && publisher.hasPendingDelivery(subscriptionId)) {
+          queueMicrotask(() => {
+            if (this.configPublishers.get(workspaceId) === publisher) this.flushConfig(workspaceId, connectionId);
+          });
+        }
       } catch (error) {
         this.host.onError?.("v4.workspaceConfig.emit", error);
       }
@@ -1655,28 +1731,29 @@ export class ConversationV4Gateway {
         initialState.message,
       );
     }
-    const publisher =
-      historyFirst &&
-      (this.historyOpenings.has(sessionId) ||
-        initialState?.status === "failed" ||
-        (!isLiveConversation && !existingReady))
-        ? await this.ensureHistoryReadyPublisher(
-            sessionId,
-            params.resumeThoughtLevel,
-            params.workspace,
-            params.additionalDirectories,
-            params.retryInitialization,
-          )
-        : existingReady
-          ? await existingReady
-          : !isLiveConversation
-            ? await this.ensureColdReadyPublisher(
-                sessionId,
-                params.resumeThoughtLevel,
-                params.workspace,
-                params.additionalDirectories,
-              )
-            : await this.hydratePublisher(sessionId);
+    const finish = this.beginSubscription(params.connectionId, sessionId);
+    let publisher: ConversationTopicPublisher;
+    try {
+      publisher =
+        historyFirst &&
+        (this.historyOpenings.has(sessionId) || initialState?.status === "failed" || (!isLiveConversation && !existingReady))
+          ? await this.ensureHistoryReadyPublisher(
+              sessionId, params.resumeThoughtLevel, params.workspace, params.additionalDirectories,
+              params.retryInitialization,
+            )
+          : existingReady
+            ? await existingReady
+            : !isLiveConversation
+              ? await this.ensureColdReadyPublisher(
+                  sessionId, params.resumeThoughtLevel, params.workspace, params.additionalDirectories,
+                )
+              : await this.hydratePublisher(sessionId);
+    } finally {
+      finish();
+    }
+    if (this.host.isSessionStopping?.(sessionId) || this.publishers.get(sessionId) !== publisher) {
+      throw new Error("fault.sessionLifecycle.stopping");
+    }
     const cliSessionRestoreMs = !isLiveConversation
       ? Math.max(0, Math.round(performance.now() - restoreStartedAt))
       : undefined;
@@ -1704,7 +1781,8 @@ export class ConversationV4Gateway {
     try {
       dispatch = this.subscribeDispatch(result.ack, result.reservation, () => {
         const state = this.flushStates.get(routeKey);
-        if (state) this.scheduleFlush(routeKey, state, publisher);
+        if (!state || this.publishers.get(sessionId) !== publisher) return;
+        this.scheduleFlush(routeKey, state, publisher);
         this.historyOpenings.get(sessionId)?.start();
       });
       dispatch.ack = {
@@ -2701,21 +2779,13 @@ export class ConversationV4Gateway {
         control?.canStop === true,
       );
     }
-    // READY 只存在于冷恢复窗口；正常命令直接进入 inbox，避免重复解析信封。
-    if (this.readyFlights.size > 0) {
-      const parsed = parseCommandEnvelope(rawParams);
-      const sessionId = parsed.ok ? parsed.envelope.sessionId : null;
-      const ready = sessionId === null ? undefined : this.readyFlights.get(sessionId);
-      if (ready && sessionId !== null && !this.historyOpenings.has(sessionId)) await ready;
-    }
-
+    // READY 由 Inbox 占位后等待；在这里先等会让后到的新命令越过先到的冷命令。
     const outcome = await this.inbox.handle(rawParams);
     if (outcome.kind === "ack")
       return {
         ...outcome.ack,
         ...(ttftCapacityRejected ? { ttftExcluded: "capacity" as const } : {}),
       };
-    this.localTtft.admitted(outcome.envelope.commandId);
     let durableInputIntent: ConversationInputIntent | null = null;
     let settledAck: CommandAck | null = null;
     type CommandFinal = Parameters<typeof outcome.settle>[0];
@@ -2763,8 +2833,14 @@ export class ConversationV4Gateway {
       }
     };
     try {
+      try {
+        this.localTtft.admitted(outcome.envelope.commandId);
+      } catch (error) {
+        reportError("v4.localTtft.admitted", error);
+      }
       const admission = {
         admissionSeq: outcome.admissionSeq,
+        requestIdentity: outcome.requestIdentity,
         admittedAt: outcome.admittedAt,
         queueItemId: outcome.queueItemId,
       };
@@ -2791,25 +2867,31 @@ export class ConversationV4Gateway {
           message: `conversation projection would exceed ${PROTOCOL_V4_LIMITS.logicalFrameAssemblyMaxBytes} bytes`,
         });
       }
+      const sessionId = outcome.envelope.sessionId;
+      const closing = () => this.disposed || (sessionId !== null && this.host.isSessionStopping?.(sessionId));
+      if (closing()) return settleOnce({ status: "rejected", reasonCode: "fault.sessionLifecycle.stopping" });
       durableInputIntent =
         (await this.host.admitCommandInput?.(outcome.envelope, admission)) ?? null;
-      if (durableInputIntent && outcome.envelope.sessionId !== null) {
-        this.inbox.pinLiveInput(outcome.envelope.sessionId, durableInputIntent);
+      if (durableInputIntent && sessionId !== null) {
+        this.inbox.pinLiveInput(sessionId, durableInputIntent);
+      }
+      if (closing()) {
+        const final = { status: "failed" as const, reasonCode: "fault.sessionLifecycle.stopping" };
+        await cancelDurableInput(final.reasonCode);
+        releaseDurableInput(final);
+        return settleOnce(final);
       }
       const result = await this.host.executeCommand(outcome.envelope, admission);
-      // Bug 根因：首输入标题先于 deferred 提升发出，列表会过滤它；ACK 后若初始化/Hook
-      // 尚未结束便没有下一事件。沿用成功执行边界补发当前摘要，不等待 TurnStarted。
-      const admittedSessionId =
-        result?.type === "createSession" ? result.sessionId : outcome.envelope.sessionId;
-      if (admittedSessionId) this.publishCurrentSummaryToIndex(admittedSessionId);
-      // 新建/侧聊命令采用结果会话的开关，避免把父会话或当前 App 设置误记到新会话。
-      const telemetrySessionId =
-        result?.type === "createSession" || result?.type === "createSelectionSideSession"
-          ? result.sessionId
-          : outcome.envelope.sessionId;
-      const memoryEnabled = telemetrySessionId
-        ? this.host.getSessionMemoryEnabled?.(telemetrySessionId)
-        : undefined;
+      // Core 已经接纳。索引或遥测收尾异常不得反向取消持久输入、伪造失败或再执行。
+      let memoryEnabled: boolean | undefined;
+      try {
+        const admittedSessionId = result?.type === "createSession" ? result.sessionId : sessionId;
+        if (admittedSessionId && !closing()) this.publishCurrentSummaryToIndex(admittedSessionId);
+        const telemetrySessionId = result?.type === "createSelectionSideSession" ? result.sessionId : admittedSessionId;
+        if (telemetrySessionId) memoryEnabled = this.host.getSessionMemoryEnabled?.(telemetrySessionId);
+      } catch (error) {
+        reportError("v4.command.afterAdmission", error);
+      }
       const final = {
         status: "accepted" as const,
         ...(result ? { result } : {}),
@@ -2870,12 +2952,7 @@ export class ConversationV4Gateway {
         results: params.commands.map((key) => ({ key, result: "unknown" as const })),
         clock: { instanceId: this.localTtft.instanceId, receivedAt, sentAt: localTtftNow() },
       };
-    await Promise.all(
-      params.commands.map((key) => {
-        const ready = key.sessionId === null ? undefined : this.readyFlights.get(key.sessionId);
-        return ready;
-      }),
-    );
+    // 先进入 Inbox：同键查询跟随在途 final，单个会话的恢复失败不应让整批查询失败。
     const results = await this.inbox.query(params.commands);
     return commandsQueryResultSchema.parse({
       results: results.map((item) => {
@@ -2890,7 +2967,7 @@ export class ConversationV4Gateway {
    * 滚出窗口后 wait 拿到 unknown、审批匹配不到回合。投影内部快照保留全量行，由 owner 直接回答。
    * 取第一个匹配的 header，与客户端在尾窗中的匹配规则一致。
    */
-  private commandTurn(key: { sessionId: string | null; commandId: string }) {
+  private commandTurn(key: CommandKey) {
     if (key.sessionId === null) return undefined;
     const header = this.publishers
       .get(key.sessionId)
@@ -2931,9 +3008,84 @@ export class ConversationV4Gateway {
     return this.publishers.get(sessionId)?.getSnapshot().queue.items.length ?? 0;
   }
 
-  /** Resident 回收保护：publisher queue 与 CommandInbox pinned facts 任一存在都不可关闭。 */
+  private readonly terminalWrites = new Map<string, Set<Promise<void>>>();
+  private readonly terminalWriteFailures = new WeakMap<ConversationTopicPublisher, unknown>();
+  private readonly pendingIndexFanout = new Set<string>();
+  private readonly subscriptionOpenings = new Set<{ connectionId: string; sessionId?: string; closed: boolean }>();
+
+  /** 只等原投影的本地收尾。慢端 ACK、其他会话和 Inbox 自己都不参与屏障。 */
+  async drainSessionExecution(sessionId: string): Promise<void> {
+    const publisher = this.publishers.get(sessionId);
+    const failures = new Set<unknown>();
+    const observed = new Set<string>();
+    while (!this.disposed && this.publishers.get(sessionId) === publisher) {
+      // 补 gap 会登记终态写，写回调又可产生 raw event；每批全部结算后重新取样，不能只等首批。
+      const jobs: Promise<unknown>[] = [...(this.terminalWrites.get(sessionId) ?? [])];
+      const hydration = this.hydrationInFlight.get(sessionId);
+      if (hydration) jobs.push(hydration);
+      const pending = new Set(this.projectionEventCommitWaiters.get(sessionId)?.keys());
+      for (const event of this.rawSequenceStates.get(sessionId)?.pendingByRawSeq.values() ?? []) {
+        pending.add(String(event.id));
+      }
+      for (const id of pending) {
+        // 失败事件保留在 raw gap 中直到前序到达，重复等待同一拒绝会饿死真正的前序。
+        if (observed.has(id)) continue;
+        observed.add(id);
+        jobs.push(this.waitForProjectionEventCommit(sessionId, id, { passive: true }));
+      }
+      if (!jobs.length) break;
+      for (const result of await Promise.allSettled(jobs)) {
+        if (result.status === "rejected") failures.add(result.reason);
+      }
+    }
+    if (publisher && this.terminalWriteFailures.has(publisher)) {
+      failures.add(this.terminalWriteFailures.get(publisher));
+      this.terminalWriteFailures.delete(publisher);
+    }
+    if (failures.size === 1) throw failures.values().next().value;
+    if (failures.size) throw new AggregateError(failures, "Session projection finalization failed");
+    if (this.disposed || !publisher || this.publishers.get(sessionId) !== publisher) return;
+    if (this.pendingIndexFanout.has(sessionId)) this.publishCurrentSummaryToIndex(sessionId);
+    for (const [routeKey, state] of this.flushStates) {
+      if (state.sessionId === sessionId) this.flushRoute(routeKey, state, publisher);
+    }
+  }
+
+  promoteQueuedInput(sessionId: string, promote: () => Promise<void>): Promise<void> {
+    return this.inbox.promoteQueuedInput(sessionId, promote);
+  }
+
+  /** 不依赖 record 枚举：global create、历史首帧、无 record 的 child 都能先于注册表存在。 */
+  hasPendingWorkspaceWork(): boolean {
+    if (this.inbox.hasPendingWork() || this.subscriptionOpenings.size || this.historyOpenings.size ||
+        this.readyFlights.size || this.hydrationInFlight.size || this.hydrationBuffers.size ||
+        this.terminalWrites.size || this.projectionEventCommitWaiters.size || this.pendingIndexFanout.size) return true;
+    for (const state of this.rawSequenceStates.values()) if (state.pendingByRawSeq.size) return true;
+    for (const id of this.detachedLiveSessions) if (!this.detachedTerminalAt.has(id)) return true;
+    for (const publisher of this.publishers.values()) {
+      if (publisher.hasPendingAdmission() || publisher.getSnapshot().queue.items.length) return true;
+    }
+    for (const id of this.indexPublishers.keys()) if (this.indexPublishers.get(id)?.hasPendingAdmission()) return true;
+    for (const publisher of this.configPublishers.values()) if (publisher.hasPendingAdmission()) return true;
+    return false;
+  }
+
+  /** 只看实际未结算事实；空订阅、终态 child grace 缓存和 settled LRU 均不算忙。 */
   hasResidencyBlockingCommands(sessionId: string): boolean {
-    return this.getQueueLength(sessionId) > 0 || this.inbox.hasPinnedSessionState(sessionId);
+    const sessions = new Set([sessionId]);
+    for (const id of sessions) {
+      if (this.inbox.hasPinnedSessionState(id) || this.getQueueLength(id) > 0 ||
+          this.historyOpenings.has(id) || this.readyFlights.has(id) || this.hydrationInFlight.has(id) ||
+          this.hydrationBuffers.has(id) || this.projectionEventCommitWaiters.has(id) ||
+          this.rawSequenceStates.get(id)?.pendingByRawSeq.size || this.terminalWrites.has(id) ||
+          this.pendingIndexFanout.has(id) || this.publishers.get(id)?.hasPendingAdmission() ||
+          (this.detachedLiveSessions.has(id) && !this.detachedTerminalAt.has(id))) return true;
+      for (const opening of this.subscriptionOpenings) if (opening.sessionId === id) return true;
+      for (const child of this.detachedChildrenByParent.get(id) ?? []) {
+        if (!this.host.sessionExists(child)) sessions.add(child);
+      }
+    }
+    return false;
   }
 
   /** The host has durably recorded a timeline-only command's completion. */
@@ -3042,14 +3194,24 @@ export class ConversationV4Gateway {
   async releaseSessionProjection(sessionId: string): Promise<void> {
     const opening = this.historyOpenings.get(sessionId);
     const hydration = this.hydrationInFlight.get(sessionId);
+    // dispose 会取消未提交的 opening 和 raw gap，却撤不回终态写；跨过取消等待再取写入会漏掉快速拒绝。
+    const writes = [...(this.terminalWrites.get(sessionId) ?? [])];
     this.disposeSession(sessionId);
-    await Promise.allSettled([opening?.history, opening?.finished, hydration]);
+    const [, , , ...settled] = await Promise.allSettled([opening?.history, opening?.finished, hydration, ...writes]);
+    const failures = settled.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    try {
+      await this.drainSessionExecution(sessionId);
+    } catch (error) {
+      failures.push(error);
+    }
     this.disposeSession(sessionId);
+    if (failures.length) throw new AggregateError(failures, "Session projection release failed");
   }
 
   /** 旧 runner 的 finally 可能发布过终态；释放屏障后再次清理，不能留给新实例继承。 */
   async finishSessionRelease(sessionId: string): Promise<void> {
     await this.inbox.resetReleasedSession(sessionId);
+    await this.drainSessionExecution(sessionId);
     this.disposeSession(sessionId);
   }
 
@@ -3082,7 +3244,7 @@ export class ConversationV4Gateway {
    * deactivateSession 内仍复用同一校验，防止未来新增调用方绕过执行面 preflight。
    */
   assertSessionRuntimeDeactivatable(sessionId: string): void {
-    if (!this.inbox.hasPinnedSessionState(sessionId)) return;
+    if (!this.hasResidencyBlockingCommands(sessionId)) return;
     throw new Error(`Session command inbox is still pinned: ${sessionId}`);
   }
 
@@ -3150,7 +3312,10 @@ export class ConversationV4Gateway {
       if (state.timer) clearTimeout(state.timer);
       this.flushStates.delete(routeKey);
     }
+    this.publishers.get(sessionId)?.dispose();
     this.publishers.delete(sessionId);
+    this.pendingIndexFanout.delete(sessionId);
+    this.host.invalidatePersistentCommandFacts?.(sessionId);
     this.hydratedSessions.delete(sessionId);
     const hydrationBuffer = this.hydrationBuffers.get(sessionId);
     if (hydrationBuffer) hydrationBuffer.cancelled = true;
@@ -3204,6 +3369,11 @@ export class ConversationV4Gateway {
       if (state.timer) clearTimeout(state.timer);
     }
     this.flushStates.clear();
+    for (const publisher of this.publishers.values()) publisher.dispose();
+    for (const publisher of this.configPublishers.values()) publisher.dispose();
+    this.pendingIndexFanout.clear();
+    this.subscriptionOpenings.clear();
+    this.terminalWrites.clear();
     this.publishers.clear();
     this.hydratedSessions.clear();
     for (const buffer of this.hydrationBuffers.values()) buffer.cancelled = true;
@@ -3338,6 +3508,9 @@ export class ConversationV4Gateway {
     const opening = {
       messages: persistedMessages,
       finished: finished.promise,
+      cancelIfUnstarted: () => {
+        if (!started) opening.cancel();
+      },
       cancel: () => {
         if (!started) finished.resolve();
         rejectReady(new Error("cold opening disposed"));
@@ -3349,6 +3522,7 @@ export class ConversationV4Gateway {
           if (this.disposed || this.historyOpenings.get(sessionId) !== opening)
             throw new Error("cold opening disposed");
           const result = await this.hydratePublisher(sessionId, messages, true);
+          if (this.disposed || this.historyOpenings.get(sessionId) !== opening) throw new Error("cold opening disposed");
           this.setInitialization(sessionId, result, { status: "initializing", attemptId });
           return result;
         })
@@ -3378,7 +3552,11 @@ export class ConversationV4Gateway {
             );
             if (this.disposed || this.historyOpenings.get(sessionId) !== opening)
               throw new Error("cold opening disposed");
+            // 历史首帧期间 query 可能已缓存 M0。独占恢复会结算原账本或修复 marker，
+            // 先失效旧索引，再使用 owner 返回的 M1（包括空数组），不能用历史快照认定结果。
+            this.host.invalidatePersistentCommandFacts?.(sessionId);
             const result = await this.hydratePublisher(sessionId, restored ?? messages, true);
+            if (this.disposed || this.historyOpenings.get(sessionId) !== opening) throw new Error("cold opening disposed");
             this.setInitialization(sessionId, result, { status: "ready", attemptId });
             this.host.onDebug?.(
               `v4 runtime ready session=${sessionId} attempt=${attemptId} runtimeReadyMs=${Math.round(performance.now() - initializationStartedAt)}`,
@@ -3388,6 +3566,8 @@ export class ConversationV4Gateway {
             .catch(async (error: unknown) => {
               // 实例失败由生命周期 owner 清理；纯投影失败不能拆掉已 ready 的执行环境。
               if (!this.disposed && this.historyOpenings.get(sessionId) === opening) {
+                // 独占恢复失败前也可能已有个别输入结算，读历史时不能继续复用旧的未决结果。
+                this.host.invalidatePersistentCommandFacts?.(sessionId);
                 const result = this.publishers.get(sessionId);
                 if (result)
                   this.setInitialization(sessionId, result, {
@@ -3445,14 +3625,20 @@ export class ConversationV4Gateway {
     const existingFlight = this.readyFlights.get(sessionId);
     if (existingFlight) return existingFlight;
     // 先登记同一个 READY，再开始所有耗时工作。
-    const operation = Promise.resolve().then(async () => {
-      const persistedMessages = await this.coldResume.ensureResumed(
-        sessionId,
-        resumeThoughtLevel,
-        workspace,
-        additionalDirectories,
-      );
-      return this.hydratePublisher(sessionId, persistedMessages);
+    const operation: Promise<ConversationTopicPublisher> = Promise.resolve().then(async () => {
+      try {
+        const persistedMessages = await this.coldResume.ensureResumed(
+          sessionId,
+          resumeThoughtLevel,
+          workspace,
+          additionalDirectories,
+        );
+        if (this.readyFlights.get(sessionId) !== operation) throw new Error("cold opening disposed");
+        return await this.hydratePublisher(sessionId, persistedMessages);
+      } finally {
+        // 恢复可能已结算一部分账本后失败；下一次查账不能复用 activation 前的未决快照。
+        if (this.readyFlights.get(sessionId) === operation) this.host.invalidatePersistentCommandFacts?.(sessionId);
+      }
     });
     this.readyFlights.set(sessionId, operation);
     // 成功和失败都由同一清理函数释放；不创建会重复传播 rejection 的派生 promise。
@@ -3619,12 +3805,24 @@ export class ConversationV4Gateway {
       recentRawEventsById: new Map(),
     };
     this.rawSequenceStates.set(sessionId, sequenceState);
+    // hydration 可能已覆盖等待中的 raw 事件；不能再等一个不会重复通知的序号。
+    for (const id of this.projectionEventCommitWaiters.get(sessionId)?.keys() ?? []) {
+      if (sequenceState.appliedEventIds.has(id)) this.resolveProjectionEventCommit(sessionId, id);
+    }
+    for (const event of previousSequenceState?.pendingByRawSeq.values() ?? []) {
+      if (event.sequenceNumber <= sourceEventSeq && !sequenceState.failedEventById.has(String(event.id))) {
+        this.resolveProjectionEventCommit(sessionId, String(event.id));
+      }
+    }
     // 持久读取的 sourceEventSeq 是 load 开始时的水位；hydration buffer
     // 只能记录 load 开始后的事件。若 seq=N 已在 buffer 创建前进入 live publisher，而
     // load 只读到 N-1 时，rehydrate 后不能仅重放 N+1：raw reorder 会永久等待已经被
     // 丢掉的 N，连带让 running Agent 控制行消失。保留与 publisher 相同大小的 raw tail，
     // 与 await 窗口 buffer 合并后从持久边界连续重放。
     const replayByEventId = new Map<string, SessionEvent>();
+    for (const event of previousSequenceState?.pendingByRawSeq.values() ?? []) {
+      if (event.sequenceNumber > sourceEventSeq) replayByEventId.set(String(event.id), event);
+    }
     for (const rawEvent of previousSequenceState?.recentRawEventsById.values() ?? []) {
       if (rawEvent.sequenceNumber <= 0 || rawEvent.sequenceNumber > sourceEventSeq) {
         replayByEventId.set(String(rawEvent.id), rawEvent);
@@ -3678,6 +3876,7 @@ export class ConversationV4Gateway {
     if (loaded.usageSeed === undefined) {
       await this.seedPublisherUsage(sessionId, publisher, persistedMessages);
     }
+    if (this.disposed || buffer.cancelled || this.publishers.get(sessionId) !== publisher) throw new Error("cold opening disposed");
     for (const [routeKey, state] of this.flushStates) {
       if (state.sessionId !== sessionId) continue;
       if (!publisher.hasSubscription(state.subscriptionId, state.connectionId)) continue;
@@ -3689,7 +3888,7 @@ export class ConversationV4Gateway {
       const reservation = publisher.reserveFlush(state.subscriptionId);
       if (!reservation) continue;
       try {
-        this.emitReservation(reservation);
+        if (this.emitReservation(reservation)) this.scheduleFlush(routeKey, state, publisher);
       } catch (error) {
         this.host.onError?.("v4.hydrate.subscriptionResync", error, {
           phase: "subscriptionResync",
@@ -3732,8 +3931,12 @@ export class ConversationV4Gateway {
       // 若只处理 seq 回退，resume 和后续 TurnStarted 就会永久等待无法补齐的旧 gap。
       // SessionResumed 是明确 epoch 边界：丢弃边界前的旧 pending，同时保留可能乱序先到的
       // 新 epoch 后续事件，再从 resume 自身连续 drain。
-      for (const pendingSeq of state.pendingByRawSeq.keys()) {
-        if (pendingSeq <= rawSeq) state.pendingByRawSeq.delete(pendingSeq);
+      for (const [pendingSeq, pending] of state.pendingByRawSeq) {
+        if (pendingSeq > rawSeq) continue;
+        state.pendingByRawSeq.delete(pendingSeq);
+        this.rejectProjectionEventCommit(sessionId, String(pending.id), new ProjectionEventCommitWaitError(
+          "fault.projectionEventCommit.disposed", "raw event superseded by session resume",
+        ));
       }
       state.sourceEventSeq = rawSeq - 1;
       state.offset = state.lastTransportSeq - state.sourceEventSeq;
@@ -3847,29 +4050,36 @@ export class ConversationV4Gateway {
     }
   }
 
+  private flushRoute(routeKey: string, state: FlushState, publisher: ConversationTopicPublisher): void {
+    // 退订或换代后的旧 timer 不能删掉同名新路由，也不能提交新 publisher 的水位。
+    if (this.flushStates.get(routeKey) !== state || this.publishers.get(state.sessionId) !== publisher) return;
+    if (state.timer !== null) clearTimeout(state.timer);
+    state.timer = null;
+    if (this.pausedConnections.has(state.connectionId)) return;
+    if (!publisher.hasSubscription(state.subscriptionId, state.connectionId)) {
+      this.flushStates.delete(routeKey);
+      return;
+    }
+    try {
+      const reservation = publisher.reserveFlush(state.subscriptionId);
+      // outbox 所有的控制帧由 post-response commit 驱动；失败保留 reservation，
+      // 下次事件、drained 或显式排空重送，不能对故障连接无限轮询。
+      if (reservation && this.emitReservation(reservation)) this.scheduleFlush(routeKey, state, publisher);
+    } catch (error) {
+      this.host.onError?.("v4.frame.emit", error);
+    }
+  }
+
   private scheduleFlush(
     routeKey: string,
     state: FlushState,
     publisher: ConversationTopicPublisher,
   ): void {
-    if (this.pausedConnections.has(state.connectionId)) return;
+    if (this.flushStates.get(routeKey) !== state || this.publishers.get(state.sessionId) !== publisher) return;
+    if (this.pausedConnections.has(state.connectionId) || !publisher.hasPendingDelivery(state.subscriptionId)) return;
     if (state.timer !== null) return;
     const timer = setTimeout(() => {
-      state.timer = null;
-      // timer 排队后可能收到 SAT；reserve 前必须二次检查，不能产生竞态帧。
-      if (this.pausedConnections.has(state.connectionId)) return;
-      // 惰性清理：订阅已被替换/退订→ 删调度状态，不产帧。
-      if (!publisher.hasSubscription(state.subscriptionId, state.connectionId)) {
-        this.flushStates.delete(routeKey);
-        return;
-      }
-      const reservation = publisher.reserveFlush(state.subscriptionId);
-      if (!reservation) return;
-      try {
-        this.emitReservation(reservation);
-      } catch (error) {
-        this.host.onError?.("v4.frame.emit", error);
-      }
+      if (state.timer === timer) this.flushRoute(routeKey, state, publisher);
     }, state.flushWindowMs);
     // CLI 进程退出不被 flush 定时器挂住。
     timer.unref?.();
@@ -3960,9 +4170,8 @@ export class ConversationV4Gateway {
       initialFrame: reservation?.frame ?? null,
       initialWires,
       commit: () => {
-        if (!reservation) return true;
-        this.controlReservations.delete(reservation);
-        const committed = reservation.commit();
+        if (reservation) this.controlReservations.delete(reservation);
+        const committed = reservation?.commit() ?? !this.disposed;
         if (committed && !afterCommitRan) {
           afterCommitRan = true;
           // control reservation 等 ACK/outbox admission 时，既有 flush timer

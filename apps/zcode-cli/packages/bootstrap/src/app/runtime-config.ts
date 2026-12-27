@@ -1,8 +1,12 @@
 import type { ConfigResult } from "@zcode/adapters/config";
-import { GEN_UI_OUTPUT_ROOT_ENV } from "@zcode/shared/node";
-import { resolveInitialModelSelection, type ModelSelectionOptions } from "@zcode/provider";
+import { GEN_UI_OUTPUT_ROOT_ENV, resolveSharedContextIndexRootDir } from "@zcode/shared/node";
+import { resolveInitialModelSelection, type ModelSelection } from "@zcode/provider";
 import { resolveBashTimeoutPolicy, type AgentProfile, type AgentRuntimeConfig } from "@zcode/core";
-import type { BuiltInSubagentModelSelectionOverrides, BuiltInSubagentName } from "@zcode/shared";
+import {
+  BUILT_IN_SUBAGENT_NAMES,
+  type BuiltInSubagentModelSelectionOverrides,
+  type BuiltInSubagentName,
+} from "@zcode/shared";
 import {
   type CollaborationMode,
   type HookConfigSource,
@@ -15,9 +19,9 @@ import { resolveDefaultEmbeddedSearchBackend } from "./embedded-search-backend.j
 import { getProjectMemoryRoot } from "./paths.js";
 import type { ZCodeAppOptions } from "./types.js";
 import {
-  resolveRegistryOwnedModelSelection,
+  getRegistrySelectionView,
   resolveRegistryModelSelection,
-  type ResolvedRegistrySelection,
+  resolveRegistryOwnedModelSelection,
 } from "./provider-registry-selection.js";
 
 interface ResolvedAppRuntimeConfig {
@@ -25,12 +29,38 @@ interface ResolvedAppRuntimeConfig {
   untrustedProjectMcpServers: Set<string>;
 }
 
-interface ResolvedInitialRegistrySelection extends ResolvedRegistrySelection {
-  readonly selectionOptions?: ModelSelectionOptions;
+function resolveBuiltInModelChoices(
+  runtime: AgentRuntimeConfig["subagents"],
+  saved: BuiltInSubagentModelSelectionOverrides | undefined,
+  savedInherit: readonly BuiltInSubagentName[] | undefined,
+) {
+  const builtInModelSelectionOverrides: BuiltInSubagentModelSelectionOverrides = {};
+  const builtInModelInheritParent: BuiltInSubagentName[] = [];
+  // 按 agent 合并三态而非独立合并两张表：显式跟随要遮住存量覆盖，同层具体模型优先。
+  // 两处均缺席才由 Core 按本轮父模型决定是否启用内置默认规则。
+  // 原型链上的覆盖可能来自另一会话的配置模板，不是本会话或持久层显式选择的模型。
+  const explicit = { ...runtime?.builtInModelSelectionOverrides };
+  const persisted = { ...saved };
+  for (const name of BUILT_IN_SUBAGENT_NAMES) {
+    const inherit = runtime?.builtInModelInheritParent?.includes(name);
+    const selection = explicit[name] ?? (inherit ? undefined : persisted[name]);
+    if (selection) builtInModelSelectionOverrides[name] = structuredClone(selection);
+    else if (inherit || savedInherit?.includes(name)) builtInModelInheritParent.push(name);
+  }
+  return { builtInModelSelectionOverrides, builtInModelInheritParent };
+}
+
+/** 在异步加载项目配置前固定索引根；后续独立后台 App 只继承根，不继承会话权限。 */
+export function resolveAppContextIndexRoot(options: ZCodeAppOptions): string {
+  return resolveSharedContextIndexRootDir({
+    contextIndexRoot: options.runtimeConfig?.contextIndexRoot,
+    env: options.env,
+  });
 }
 
 export function resolveAppRuntimeConfig(input: {
   cliStorageRoot: string;
+  contextIndexRoot?: string;
   configResult: ConfigResult;
   options: ZCodeAppOptions;
   persistedMode?: CollaborationMode;
@@ -57,14 +87,9 @@ export function resolveAppRuntimeConfig(input: {
     workspaceIdentity,
   } = input;
   const userInstructions = options.runtimeConfig?.userInstructions ?? { workingDirectory };
-  const registrySelection = resolveInitialRegistrySelection(options);
-  // 恢复历史不等于开始执行：失效/缺失选择保持未绑定，不能借 configured default 补齐。
-  const initialModelSelection = options.resume
-    ? registrySelection?.selection
-    : (options.runtimeConfig?.modelSelection ?? registrySelection?.selection);
-  // 空白会话先创建、再应用本次 Submission 的选择；强制初始默认模型会
-  // 让未配置 default 的用户在 switch/send 前就创建失败。未绑定 Runtime 可以存在，
-  // 真正执行仍由 admission/ModelFactory 校验完整选择，不能在这里偷偷选择 Registry 首项。
+  // 只绑定解析出的副本。原来用原始参数再覆盖解析结果，未知 Provider 会绕过校验，
+  // 共用启动参数的会话也会共用可变的 options。
+  const initialModelSelection = resolveInitialRegistrySelection(options);
   const requestedTitleGeneration = options.runtimeConfig?.titleGeneration;
   const requestedTitleModelSelection = requestedTitleGeneration?.modelSelection;
   const titleGeneration =
@@ -80,7 +105,7 @@ export function resolveAppRuntimeConfig(input: {
           // 首发时的 generate title sidecar 会继续使用切换前的旧 provider/model。
           ...(requestedTitleModelSelection
             ? {
-                modelSelection: requestedTitleModelSelection,
+                modelSelection: structuredClone(requestedTitleModelSelection),
               }
             : {}),
         };
@@ -100,11 +125,10 @@ export function resolveAppRuntimeConfig(input: {
       mcpServers[name] = { ...config, source: { kind: "user" } };
     }
   }
-  const runtimeBuiltInModelSelectionOverrides =
-    options.runtimeConfig?.subagents?.builtInModelSelectionOverrides ?? {};
   const runtimeConfig: AgentRuntimeConfig = {
     ...options.runtimeConfig,
     genUiOutputRoot: (options.env ?? process.env)[GEN_UI_OUTPUT_ROOT_ENV],
+    contextIndexRoot: input.contextIndexRoot ?? resolveAppContextIndexRoot(options),
     bashTimeoutPolicy:
       options.runtimeConfig?.bashTimeoutPolicy ??
       resolveBashTimeoutPolicy(options.env ?? process.env),
@@ -161,16 +185,16 @@ export function resolveAppRuntimeConfig(input: {
       ...options.runtimeConfig?.subagents,
       enabled: options.runtimeConfig?.subagents?.enabled ?? configResult.config.features.subagent,
       outputRootDir: options.runtimeConfig?.subagents?.outputRootDir ?? subagentOutputRootDir,
-      builtInModelSelectionOverrides: {
-        ...(input.builtInSubagentModelSelectionOverrides ?? {}),
-        ...runtimeBuiltInModelSelectionOverrides,
-      },
-      // 启动配置显式传入的覆盖优先：已被显式覆盖的 agent 不再「跟随主模型」。
-      builtInModelInheritParent: [
-        ...(input.builtInSubagentModelInheritParent ?? []),
-        ...(options.runtimeConfig?.subagents?.builtInModelInheritParent ?? []),
-      ].filter((name) => !runtimeBuiltInModelSelectionOverrides[name]),
-      profiles: [...(options.runtimeConfig?.subagents?.profiles ?? []), ...subagentProfiles],
+      ...resolveBuiltInModelChoices(
+        options.runtimeConfig?.subagents,
+        input.builtInSubagentModelSelectionOverrides,
+        input.builtInSubagentModelInheritParent,
+      ),
+      // 默认继承也是本会话的选择。未指定模型的 profile 同样要复制，避免下一会话给
+      // 共享定义补上 modelSelection 后，反向改变当前代理的继承行为。
+      profiles: [...(options.runtimeConfig?.subagents?.profiles ?? []), ...subagentProfiles].map(
+        (profile) => structuredClone(profile),
+      ),
     },
     memory: {
       cliStorageRoot,
@@ -207,37 +231,31 @@ function withHookConfigSource(
   };
 }
 
-function resolveInitialRegistrySelection(
-  options: ZCodeAppOptions,
-): ResolvedInitialRegistrySelection | undefined {
+function resolveInitialRegistrySelection(options: ZCodeAppOptions): ModelSelection | undefined {
   const registry = options.providerRegistry;
-  if (!registry) return undefined;
+  const { modelSelection: selection, parentSessionId, taskType = "interactive" } = options.runtimeConfig ?? {};
+  if (!registry) return !options.resume && selection ? structuredClone(selection) : undefined;
 
-  if (options.runtimeConfig?.modelSelection) {
-    const selection = options.runtimeConfig.modelSelection;
-    if (options.resume && !registry.validateSelection(selection).ok) return undefined;
-    const resolved = resolveRegistryOwnedModelSelection(registry, selection);
-    return resolved
-      ? {
-          ...resolved,
-          ...(selection.options ? { selectionOptions: selection.options } : {}),
-        }
+  if (options.resume || taskType === "fork" || taskType === "selection_side_chat") {
+    // 分叉点和辅助对话复制的也是历史意图。旧档位已下架时不能让初始化抛错、阻止打开
+    // 已提交的 child，更不能借环境推荐替换它；执行前仍须重新选择完整的公开成员。
+    return selection && registry.validateSelection(selection).ok
+      ? resolveRegistryModelSelection(registry, selection)?.selection
       : undefined;
   }
+  if (selection) return resolveRegistryOwnedModelSelection(registry, selection)?.selection;
 
-  if (options.resume) return undefined;
+  // 子代理的选择只能来自其派生链。没有继承事实不等于创建全新草稿。
+  if (parentSessionId || (taskType !== "interactive" && taskType !== "workflow_parent")) {
+    return undefined;
+  }
   const initial = resolveInitialModelSelection({
     configuredDefault: options.configuredDefaultModelSelection,
-    registry: registry.getView(),
+    registry: getRegistrySelectionView(registry),
   });
-  if (initial.source === "none") return undefined;
-  const resolved = resolveRegistryOwnedModelSelection(registry, initial.selection);
-  return resolved
-    ? {
-        ...resolved,
-        ...(initial.selection.options ? { selectionOptions: initial.selection.options } : {}),
-      }
-    : undefined;
+  return initial.source === "none"
+    ? undefined
+    : resolveRegistryOwnedModelSelection(registry, initial.selection)?.selection;
 }
 
 function mergeRuntimeHooks(

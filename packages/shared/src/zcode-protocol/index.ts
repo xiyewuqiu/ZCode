@@ -49,12 +49,13 @@ import { modelSelectionSchema } from "../model-selection.js";
 import { APP_USAGE_RANGES, appUsageSnapshotSchema } from "../usage-stats.js";
 import { DYNAMIC_WORKFLOW_MODES } from "../dynamic-workflow-feature.js";
 import { errorAttributionSchema } from "../zcode-protocol-v4/snapshot.js";
+import { toolCallDisplaySchema } from "../zcode-protocol-v4/toolDisplay.js";
 import { workflowLaunchMetaSchema } from "../zcode-protocol-v4/workflow-row-meta.js";
 // 后台详情共享精简的只读响应 schema，不携带命令或计时元数据。
 export * from "../background-bash-output.js";
 export * from "../process-diagnostic.js";
 export { attachmentSourceKindSchema, type AttachmentSourceKind } from "../attachment-source.js";
-import { PROTOCOL_V4_LIMITS } from "../zcode-protocol-v4/core.js";
+import { opaqueProtocolIdSchema, PROTOCOL_V4_LIMITS } from "../zcode-protocol-v4/core.js";
 
 export const zcodeTopicResourceReadParamsSchema = z
   .object({
@@ -147,6 +148,8 @@ export const zcodeRuntimeCapabilitiesSchema = z.object({
   sessionLifecycleWorkspace: z.boolean().optional(),
   sessionDirectorySource: z.boolean().optional(),
   sessionWorkspaceRouting: z.boolean().optional(),
+  /** 派生 Runtime 可在首输入前回调执行服务确认归属。 */
+  sessionChildBinding: z.boolean().optional(),
   genUiContext: z.boolean().optional(),
   historyFirst: z.boolean().optional(),
   independentPlanState: z.boolean().optional(),
@@ -1609,6 +1612,48 @@ export const zcodeSessionCreatedEventPayloadSchema = z
     contextWindow: z.number().int().nonnegative(),
   })
   .strict();
+const zcodeSessionResumeRecoveryCallSchema = z
+  .object({
+    messageId: nonEmptyString,
+    partId: nonEmptyString,
+    toolCallId: nonEmptyString,
+    turnId: nonEmptyString.optional(),
+  })
+  .strict();
+const zcodeSessionResumeAcceptedIntentSchema = z
+  .object({
+    inputId: nonEmptyString,
+    sourceCommandId: nonEmptyString.optional(),
+    queueItemId: nonEmptyString.optional(),
+    clientId: nonEmptyString.optional(),
+    kind: nonEmptyString.optional(),
+    delivery: z.enum(["startNow", "queue", "guide"]),
+    admittedSequence: z.number().int().nonnegative(),
+    requiresConfirmation: z.literal(true),
+  })
+  .strict();
+const zcodeSessionResumeRecoverySchema = z
+  .object({
+    history: z
+      .object({
+        messageCount: z.number().int().nonnegative(),
+        appliedMessageCount: z.number().int().nonnegative(),
+      })
+      .strict(),
+    safeToContinue: z.array(zcodeSessionResumeRecoveryCallSchema),
+    acceptedIntents: z.array(zcodeSessionResumeAcceptedIntentSchema),
+    unknownEffects: z.array(
+      // CLI 将标识缺损的中断调用归入待确认列表；复用非空校验会丢掉整条恢复事件，trim 也会改写历史证据。
+      zcodeSessionResumeRecoveryCallSchema.extend({
+        messageId: z.string(),
+        partId: z.string(),
+        toolCallId: z.string(),
+        requiresConfirmation: z.literal(true),
+      }),
+    ),
+    reconciledInputCount: z.number().int().nonnegative(),
+  })
+  .strict();
 export const zcodeSessionResumedEventPayloadSchema = z
   .object({
     directory: nonEmptyString,
@@ -1618,6 +1663,9 @@ export const zcodeSessionResumedEventPayloadSchema = z
     recoveredCompactTimelineCount: z.number().int().nonnegative().optional(),
     recoveredSteerInputCount: z.number().int().nonnegative().optional(),
     resumedTodoCount: z.number().int().nonnegative().optional(),
+    // CLI resume 已经发布的冷恢复事实；缺省保留旧 runtime event 的兼容形状。
+    recovery: zcodeSessionResumeRecoverySchema.optional(),
+    resumedTarget: z.enum(["active", "paused", "budget_limited", "complete"]).optional(),
   })
   .strict();
 export const zcodeSessionTitleUpdatedEventPayloadSchema = z
@@ -1660,7 +1708,7 @@ export const zcodeTurnStartedEventPayloadSchema = z
     intent: jsonObjectSchema.optional(),
     originMeta: jsonObjectSchema.optional(),
     // runtime 会透传后台唤醒来源，strict schema 必须同步声明以免丢弃整条事件。
-    backgroundSource: z.enum(["bash", "subagent"]).optional(),
+    backgroundSource: z.enum(["bash", "subagent", "workflow"]).optional(),
     attachments: z.array(jsonObjectSchema).optional(),
   })
   .strict();
@@ -1742,6 +1790,9 @@ export const zcodeTurnCompletedEventPayloadSchema = z
       "error_max_tool_calls",
     ]),
     backgroundSubagentResultConsumed: z.boolean().optional(),
+    workflowResultConsumed: z.boolean().optional(),
+    // sendQueuedNow 等内部抢占取消当前 turn 时，runtime 透传该事实保持队列自动消费权。
+    preserveQueueAutoDrainOnCancel: z.boolean().optional(),
   })
   .strict();
 export const zcodeTurnFailedEventPayloadSchema = z
@@ -1750,6 +1801,7 @@ export const zcodeTurnFailedEventPayloadSchema = z
     turnPhase: z.string(),
     inputId: nonEmptyString.optional(),
     backgroundSubagentResultConsumed: z.boolean().optional(),
+    workflowResultConsumed: z.boolean().optional(),
   })
   .strict();
 export const zcodeMessageUpsertedEventPayloadSchema = z
@@ -1810,6 +1862,7 @@ export const zcodeToolUpdatedEventPayloadSchema = z.discriminatedUnion("kind", [
       // 修复：CLI 调度事件已携带所属消息 ID；漏声明会让严格校验丢弃整条事件。
       assistantMessageId: nonEmptyString.optional(),
       toolName: nonEmptyString,
+      display: toolCallDisplaySchema.optional(),
       input: z.unknown().optional(),
       inputByteLength: z.number().int().nonnegative().optional(),
       inputOmitted: z.boolean().optional(),
@@ -1823,6 +1876,9 @@ export const zcodeToolUpdatedEventPayloadSchema = z.discriminatedUnion("kind", [
   zcodeToolCallBasePayloadSchema
     .extend({
       kind: z.literal("started"),
+      display: toolCallDisplaySchema.optional(),
+      // 执行器将归一化的工具意图写入开始事件，legacy mapper 会透传；漏声明会被 strict 整条拒收。
+      intent: nonEmptyString.optional(),
       startedAt: protocolInstantSchema,
     })
     .strict(),
@@ -1830,6 +1886,10 @@ export const zcodeToolUpdatedEventPayloadSchema = z.discriminatedUnion("kind", [
     .extend({
       kind: z.literal("progress"),
       elapsedMs: z.number().nonnegative().optional(),
+      // MCP notifications/progress 的现有 wire；缺字段会把工具进度事件整条丢掉。
+      progress: z.number().optional(),
+      total: z.number().optional(),
+      message: z.string().optional(),
       pid: z.number().int().optional(),
       stdoutBytes: z.number().int().nonnegative().optional(),
       stderrBytes: z.number().int().nonnegative().optional(),
@@ -1842,6 +1902,8 @@ export const zcodeToolUpdatedEventPayloadSchema = z.discriminatedUnion("kind", [
   zcodeToolCallBasePayloadSchema
     .extend({
       kind: z.literal("result"),
+      skillMetadata: jsonObjectSchema.optional(),
+      pluginId: nonEmptyString.optional(),
       result: zcodeToolResultObjectSchema,
       duration: z.number().nonnegative(),
     })
@@ -1849,6 +1911,8 @@ export const zcodeToolUpdatedEventPayloadSchema = z.discriminatedUnion("kind", [
   zcodeToolCallBasePayloadSchema
     .extend({
       kind: z.literal("error"),
+      skillMetadata: jsonObjectSchema.optional(),
+      pluginId: nonEmptyString.optional(),
       error: zcodeProtocolErrorDetailSchema,
     })
     .strict(),
@@ -4495,7 +4559,8 @@ export const zcodeOffPeakListResultSchema = z
 export type ZCodeOffPeakListProtocolResult = z.infer<typeof zcodeOffPeakListResultSchema>;
 
 // Session 运行实例生命周期；不同于 session/stop（停止生成）。
-export const sessionLifecycleParamsSchema = z.object({ sessionId: z.string().min(1) }).strict();
+// releaseIdle 直接作用于已路由的实例，拒绝空白和非法分隔符，不能修剪后改指另一会话。
+export const sessionLifecycleParamsSchema = z.object({ sessionId: opaqueProtocolIdSchema }).strict();
 export const sessionLifecycleActivationParamsSchema = sessionLifecycleParamsSchema.extend({
   workspace: zcodeWorkspaceRefSchema.optional(),
 });
@@ -4516,7 +4581,7 @@ export const sessionLifecycleFailureSchema = z
   .strict();
 export const sessionLifecycleSnapshotSchema = z
   .object({
-    sessionId: z.string().min(1),
+    sessionId: sessionLifecycleParamsSchema.shape.sessionId,
     state: sessionLifecycleStateSchema,
     generation: z.number().int().nonnegative().default(0),
     revision: z.number().int().nonnegative().default(0),
@@ -4524,12 +4589,30 @@ export const sessionLifecycleSnapshotSchema = z
   })
   .strict();
 export const sessionLifecycleResultSchema = z.object({ completed: z.literal(true) }).strict();
+// 复用 sessionLifecycleParamsSchema；ready 不能证明空闲，必须由 CLI 明确确认释放。
+export const sessionReleaseIdleResultSchema = z.object({ released: z.boolean() }).strict();
+// 仅探测当前 Worker，不加载会话、不申请释放；未知结果不能授权回收。
+export const workspaceCheckIdleParamsSchema = z.object({}).strict();
+export const workspaceCheckIdleResultSchema = z.object({ idle: z.boolean() }).strict();
 export type SessionLifecycleState = z.infer<typeof sessionLifecycleStateSchema>;
 export type SessionLifecycleOperation = z.infer<typeof sessionLifecycleOperationSchema>;
 export type SessionLifecycleFailure = z.infer<typeof sessionLifecycleFailureSchema>;
 export type SessionLifecycleSnapshot = z.infer<typeof sessionLifecycleSnapshotSchema>;
 
+// 仅 CLI → 发起派生命令的服务；父会话定位 Worker，关联号只在本次物理投递期间有效。
+export const sessionBindChildParamsSchema = z.object({
+  bindingId: opaqueProtocolIdSchema,
+  sessionId: opaqueProtocolIdSchema,
+  childSessionId: opaqueProtocolIdSchema,
+  commandId: opaqueProtocolIdSchema,
+  kind: z.enum(["fork", "selection_side_chat"]),
+}).strict().refine((value) => value.sessionId !== value.childSessionId);
+export type SessionBindChildParams = z.infer<typeof sessionBindChildParamsSchema>;
+export const sessionBindChildResultSchema = z.object({ bound: z.literal(true) }).strict();
+export type SessionBindChildResult = z.infer<typeof sessionBindChildResultSchema>;
+
 export const zcodeProtocolMethods = {
+  sessionBindChild: "session/bindChild",
   appControlListProjects: appControlProtocol.listProjects.method,
   appControlListSessions: appControlProtocol.listSessions.method,
   appControlReadSession: appControlProtocol.readSession.method,
@@ -4578,6 +4661,7 @@ export const zcodeProtocolMethods = {
   sessionCompact: "session/compact",
   sessionGoal: "session/goal",
   sessionClose: "session/close",
+  sessionReleaseIdle: "session/releaseIdle",
   sessionReleaseUnderDirectory: "session/releaseUnderDirectory",
   // setModel 仍被 zcodeSessionService 的 desktop 旧链路消费；replayable
   // switchModelConfig 已直接由目标 Environment Registry 解析 Selection。
@@ -4587,6 +4671,7 @@ export const zcodeProtocolMethods = {
   // 桌面 v4 UI 收口清零）与 setMode 的 auto 值残留（v4 值域刻意排除 auto）。
   sessionSetThoughtLevel: "session/setThoughtLevel",
   sessionSetMode: "session/setMode",
+  workspaceCheckIdle: "workspace/checkIdle",
   workspaceReadPresentation: "workspace/readPresentation",
   workspaceHookTrustGrant: "workspace/hooks/trustGrant",
   // 进程级 Account Provider Config 与 workspace 运行目录分离。

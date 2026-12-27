@@ -48,11 +48,23 @@ export interface SessionJournalState {
   turnUsages: TurnUsageRow[];
 }
 
+export interface SessionJournalBatch {
+  id: string;
+  index: number;
+  size: number;
+}
+
+export interface SessionJournalWatermark {
+  seq: number;
+  checksum: string;
+}
+
 export interface SessionJournalRecord {
   version: number;
   sessionId: string;
   seq: number;
   time: number;
+  batch?: SessionJournalBatch;
   ops: SessionJournalOp[];
 }
 
@@ -65,6 +77,7 @@ export interface SessionJournalSnapshotData {
   sessionId: string;
   seq: number;
   time: number;
+  entryChecksum?: string;
   state: SessionJournalState;
 }
 
@@ -72,26 +85,24 @@ export interface SessionJournalSnapshot extends SessionJournalSnapshotData {
   checksum: string;
 }
 
-export interface SessionJournalMeta {
-  version: number;
-  sessionId: string;
-  ackedSeq: number;
-  snapshotSeq: number;
-}
-
 export interface SessionJournalLoaded {
   sessionId: string;
   /** 应用了 snapshot + 全部有效 journal 条目后的状态（用于压缩与新快照）。 */
   state: SessionJournalState;
-  /** snapshotSeq 时刻的状态（用于恢复时只补缺失快照行）。 */
+  /** 仅用于尚无投影的会话，禁止用旧快照补回已确认删除的行。 */
   snapshotState: SessionJournalState;
   snapshotSeq: number;
+  /** 仅完整日志可从空态重建；已有 SQL 投影必须与其已提交前缀相符。 */
+  missingSnapshot?: boolean;
+  /** 已核验的边界。原 v1 压缩快照没有条目摘要，用快照自身的摘要；基线没有水位。 */
+  snapshotEntryChecksum?: string;
   lastSeq: number;
-  ackedSeq: number;
   /** seq > snapshotSeq 的有效条目，按 seq 升序。 */
   entries: SessionJournalEntry[];
   journalBytes: number;
   journalEntryCount: number;
+  /** 仅供恢复提交后核对，未确认 SQL 结果前不能截除。 */
+  interruptedTail?: Buffer;
   truncatedInvalidTail: boolean;
 }
 
@@ -103,11 +114,10 @@ export interface SessionJournalPaths {
 
 /** 仅供崩溃点测试注入；生产不设置。 */
 export interface SessionJournalFaultHooks {
+  afterAppendSync?: (sessionId: string) => void;
   afterSnapshotWrite?: (sessionId: string) => void;
   beforeJournalReplace?: (sessionId: string) => void;
   afterJournalReplace?: (sessionId: string) => void;
-  /** ack/baseline/compaction 写 meta 前调用；抛错模拟 meta 持久化失败。 */
-  beforeMetaWrite?: (sessionId: string, meta: SessionJournalMeta) => void;
 }
 
 export interface SessionJournalOptions {

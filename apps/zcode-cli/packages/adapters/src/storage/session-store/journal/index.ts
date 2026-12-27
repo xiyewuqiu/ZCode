@@ -2,7 +2,8 @@ export type {
   SessionJournalEntry,
   SessionJournalFaultHooks,
   SessionJournalLoaded,
-  SessionJournalMeta,
+  SessionJournalBatch,
+  SessionJournalWatermark,
   SessionJournalOp,
   SessionJournalOptions,
   SessionJournalPaths,
@@ -20,6 +21,7 @@ export {
 export {
   applyJournalEntry,
   applyJournalOps,
+  changedJournalOps,
   checksumOf,
   decodeJournalEntryLine,
   decodeJournalSnapshotText,
@@ -32,7 +34,10 @@ export {
 } from "./codecs.js";
 export {
   SessionJournal,
+  compactProjectedJournals,
   createSessionJournal,
+  readJournalWatermark,
+  stageJournalWatermark,
   decodeSessionJournalKey,
   encodeSessionJournalKey,
   getSessionJournalPaths,

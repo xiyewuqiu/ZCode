@@ -1,4 +1,4 @@
-import type { ToolSearchMode } from "@zcode/contracts";
+import type { DynamicWorkflowRunProgressPayload, SessionEvent, ToolSearchMode } from "@zcode/contracts";
 import { disposeContextEngines } from "@zcode/core";
 import { createCliProviderRefreshReporter } from "./provider-runtime-env.js";
 import { extname } from "node:path";
@@ -11,11 +11,12 @@ import {
   formatSlashCommandHelp,
   parseSlashCommand,
 } from "./command-center.js";
-import { loadCliDotenv } from "./env.js";
+import { prepareCliWorkspace } from "./env.js";
 import { createCliHeadlessBrowserRuntime } from "./headless-browser.js";
 import {
   createHeadlessPermissionBroker,
   createHeadlessSessionObserver,
+  isDynamicWorkflowRunProgressEvent,
   readHeadlessRuntimeFacts,
   waitForHeadlessSettle,
 } from "./headless-workflow.js";
@@ -87,6 +88,7 @@ export const runPrompt = async (
   workflowMode: DynamicWorkflowMode = DEFAULT_CLI_WORKFLOW_MODE,
   totalTokensReminder = false,
   agentAlwaysBackground = true,
+  onWorkflowProgress?: (event: DynamicWorkflowRunProgressPayload) => void,
 ): Promise<number> => {
   if (prompt.trim().length === 0) {
     ctx.stderr.write(`${EMPTY_PROMPT_ERROR}\n`);
@@ -94,6 +96,16 @@ export const runPrompt = async (
   }
 
   const slashCommand = parseSlashCommand(prompt);
+  // 恢复是启动路由，不是给模型的指令。裸 fork 也不能先新建空会话，再把它冒充父任务。
+  if (slashCommand?.type === "known" && slashCommand.name === "resume") {
+    ctx.stderr.write("Use --resume <sessionId> or --continue with --prompt instead of a session switch.\n");
+    return 1;
+  }
+  if (slashCommand?.type === "known" && slashCommand.name === "fork" &&
+      !resumeRequest.resumeSessionId && !resumeRequest.continueSession) {
+    ctx.stderr.write("/fork requires an existing parent: specify --resume <sessionId> or --continue.\n");
+    return 1;
+  }
   if (slashCommand?.type === "known" && slashCommand.name === "help") {
     ctx.stdout.write(
       `${formatSlashCommandHelp(slashCommand.args, await listCustomCommandsForPrompt(deps), {
@@ -151,7 +163,9 @@ export const runPrompt = async (
   // 常驻事件订阅的摘除句柄。声明在这里而不是 try 内，是为了让 finally 也能收口——
   // 任何早退（command-center 路径、抛错）都不能留下一个还在写 stdout 的 sink。
   let detachEvents: (() => void) | undefined;
+  let observing = true;
   const stopObservingEvents = () => {
+    observing = false;
     detachEvents?.();
     detachEvents = undefined;
   };
@@ -166,13 +180,17 @@ export const runPrompt = async (
   const closeApp = async (): Promise<void> => {
     const targetApp = app;
     closePromise ??= (async () => {
-      await runCliCleanupWithTimeout(async () => targetApp?.close?.(), cleanupTimeoutMs);
-      // Browser process 由 CLI adapter 持有；App close 悬空或失败也必须继续回收 Chromium。
-      await runCliCleanupWithTimeout(async () => browserRuntime?.close(), cleanupTimeoutMs);
-      // Bug 根因：App.close 只结束 Session 并 flush，共享 OTLP Owner 过去没有进程级终态。
-      // 单次 prompt 是最外层生命周期，必须与 prepare 对称 shutdown。
-      await runCliCleanupWithTimeout(async () => shutdownTelemetry?.(), cleanupTimeoutMs);
-      providerRegistryRuntime?.dispose();
+      try {
+        await runCliCleanupWithTimeout(async () => targetApp?.close?.(), cleanupTimeoutMs);
+        // Browser process 由 CLI adapter 持有；App close 悬空或失败也必须继续回收 Chromium。
+        await runCliCleanupWithTimeout(async () => browserRuntime?.close(), cleanupTimeoutMs);
+        // 单次 prompt 是最外层生命周期，必须与 prepare 对称 shutdown。
+        await runCliCleanupWithTimeout(async () => shutdownTelemetry?.(), cleanupTimeoutMs);
+        providerRegistryRuntime?.dispose();
+      } finally {
+        // 信号退出不一定回到 runPrompt 的 finally；先停 runtime 派发，再由同一关闭任务排空索引。
+        await disposeContextEngines();
+      }
     })();
     await closePromise;
   };
@@ -184,24 +202,13 @@ export const runPrompt = async (
     process: deps.shutdownProcess,
   });
   try {
-    const env = deps.env ?? process.env;
-    const workingDirectory = (deps.cwd ?? process.cwd)();
-    const dotenvResult = (deps.loadDotenv ?? loadCliDotenv)({
-      cwd: workingDirectory,
-      env,
-    });
-
-    if (dotenvResult.error) {
-      throw new Error(`Failed to load environment file: ${dotenvResult.path}`, {
-        cause: dotenvResult.error,
-      });
-    }
-
+    const { env, workingDirectory, contextIndexRoot } = prepareCliWorkspace(deps);
     const sessionId = await resolveResumeSession(resumeRequest, workingDirectory, env, deps);
     const bootstrapModule = deps.createZCodeApp ? undefined : await loadBootstrapModule();
     const createApp = deps.createZCodeApp ?? bootstrapModule?.createZCodeApp;
     if (!createApp) throw new Error("ZCode app factory is unavailable.");
-    const streamsEvents = wantsEventStream(options);
+    // plan run 的 stdout 由计划命令独占，不能混入普通 prompt 的 NDJSON 或第二份结果。
+    const streamsEvents = !onWorkflowProgress && wantsEventStream(options);
     let mapSessionEvent: NonNullable<RunDependencies["mapSessionEvent"]> | undefined;
     if (streamsEvents) {
       mapSessionEvent = deps.mapSessionEvent ?? bootstrapModule?.mapSessionEvent;
@@ -282,6 +289,7 @@ export const runPrompt = async (
         memory: { extractionEnabled: options.memoryBench === true },
         modelStreaming: "on",
         presentationSurface,
+        contextIndexRoot,
         workingDirectory,
       },
       sessionId,
@@ -296,6 +304,10 @@ export const runPrompt = async (
       app = undefined;
       await runCliCleanupWithTimeout(async () => lateApp.close?.(), cleanupTimeoutMs);
       throw abortController.signal.reason;
+    }
+    // 独立模式的预留由 App 工厂持有。即使工厂返回可用实例，也不能借它写入另一会话。
+    if (sessionId !== undefined && app.sessionId !== sessionId) {
+      throw new Error("Standalone session mismatch; input was not submitted.");
     }
     traceId = app.traceId;
     if (options.memoryBench && !app.runtime.isProjectMemoryEnabled()) {
@@ -340,8 +352,17 @@ export const runPrompt = async (
     //
     // 挂载点刻意在 command-center 分支**之后**：`/expert`、`/goal` 走不到 submitPrompt，
     // 过去也从不透出事件行，在这里挂就会给那条路径凭空加出 NDJSON 行。
+    // 进度必须随事件转发，不能等 submitPrompt 成功后再从 result.events 提取：
+    // 后台结算不在首轮结果中，且运行失败时仍要保留已经观察到的 runId 与进度。
+    const observe = (event: SessionEvent) => {
+      if (!observing) return;
+      if (onWorkflowProgress && isDynamicWorkflowRunProgressEvent(event)) {
+        onWorkflowProgress(event.payload as DynamicWorkflowRunProgressPayload);
+      }
+      observer.observe(event);
+    };
     const subscribeEvents = readRuntimeEventSubscriber(app.runtime);
-    detachEvents = subscribeEvents?.({ onSessionEvent: observer.observe });
+    detachEvents = subscribeEvents?.({ onSessionEvent: observe });
     const runtimeFacts = readHeadlessRuntimeFacts(app.runtime);
     const result = await app.submitPrompt(
       attachmentPaths.length > 0
@@ -356,7 +377,7 @@ export const runPrompt = async (
       {
         abortSignal: abortController.signal,
         // 常驻订阅装上了就绝不再装 per-turn sink（见上面的单一写者注释）。
-        ...(detachEvents ? {} : { onEvent: observer.observe }),
+        ...(detachEvents ? {} : { onEvent: observe }),
       },
     );
     // 同步紧接着 submitPrompt：这一刻到第一个 await 之间没有任何事件能插队，所以
@@ -399,6 +420,10 @@ export const runPrompt = async (
       workingDirectory,
     });
 
+    if (onWorkflowProgress) {
+      if (hookTrustDiagnostic) writeHeadlessWorkspaceHookTrustDiagnostic(ctx, hookTrustDiagnostic);
+      return 0;
+    }
     if (streamsEvents) {
       // Closing summary, on its own line and tagged so it can be told apart
       // from the events preceding it. Same fields as --json, so a caller that
@@ -488,8 +513,6 @@ export const runPrompt = async (
     stopObservingEvents();
     unregisterShutdownHandlers();
     await closeApp();
-    // CLI headless 正常退出：释放进程级 workspace engine 注册表；不放进 App/session close。
-    await disposeContextEngines();
   }
 };
 

@@ -2,9 +2,14 @@
 export interface ConversationWorkspaceTab {
   readonly kind: "workspace";
   readonly workspacePath: string;
+  /** 执行目录随明确的目标传递，不从项目身份或其它 pane 还原。 */
+  readonly worktreeCwd?: string;
+  readonly cwd?: string;
   readonly workspaceIdentity?: string;
   readonly workspacePurpose?: "project" | "conversation";
   readonly remoteSessionId?: string;
+  readonly remoteHistoryId?: string;
+  readonly sourceServerId?: string;
   /** 只用于判定远端 tab；只有 remoteTarget 的旧远端 tab 也不能解除项目绑定。 */
   readonly remoteTarget?: unknown;
 }
@@ -20,6 +25,10 @@ export interface ConversationWorkspaceTargetParams {
   getTabs: () => readonly (ConversationWorkspaceTab | { readonly kind: "settings" })[];
   activeWorkspacePath: string | null;
   activeWorkspaceIdentity: string | null;
+  activeRemoteSessionId?: string | null;
+  activeRemoteTarget?: unknown;
+  activeRemoteHistoryId?: string | null;
+  activeSourceServerId?: string | null;
   getRemoteSessionSourceServerId?: (remoteSessionId: string) => string | undefined;
   openRemoteConversation?: (remoteSessionId: string, sourceServerId?: string) => Promise<void>;
   resolveLocalConversationWorkspacePath: () => Promise<string>;

@@ -15,6 +15,7 @@ import {
   type ExploreSubagentPortOptions,
   type ExploreSubagentRuntimeRequest,
 } from "../src/subagent/runner.js";
+import { InMemoryRuntimeTaskRegistry } from "../src/runtime-task/registry.js";
 import { createRecordingSubagentSessionStore } from "./subagent-test-store.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
@@ -79,7 +80,7 @@ async function leaveAgent(kind: "completed" | "failed" | "stopped" | "running", 
     await port.start?.(run);
     if (kind === "stopped") await port.stopTask?.(agentId, { initiator: "user" });
   }
-  return { agentId, outputFile: join(outputRootDir, PARENT_SESSION, agentId, "output.txt") };
+  return { agentId, outputRootDir, outputFile: join(outputRootDir, PARENT_SESSION, agentId, "output.txt") };
 }
 
 // 冷恢复后的新 runtime：registry 是空的；父会话 resume 时从 transcript 建好的 agentId → outputFile 索引
@@ -227,6 +228,94 @@ describe("SendMessage after a cold resume", () => {
     );
     expect(resumed).toHaveLength(0);
     expect(coldRestoreLogs()).toEqual([expect.objectContaining({ outcome: "no_metadata" })]);
+  });
+
+  it.each([
+    "branch during lookup", "branch during metadata", "transient registration", "replacement sink", "changed transcript",
+    "branch during child read", "removed transcript during child read", "cancelled child read", "child read failed", "unrelated change",
+  ] as const)("fences a cold SendMessage across %s and releases its observer", async (scenario) => {
+    const { agentId, outputFile, outputRootDir } = await leaveAgent("completed", "agent_cold_generation");
+    const metadataFile = join(dirname(outputFile), "metadata.json");
+    const original = await readFile(metadataFile, "utf8");
+    const registry = new InMemoryRuntimeTaskRegistry();
+    registry.setActiveBranchGeneration(4);
+    const subscribe = registry.subscribe.bind(registry);
+    const released = vi.fn();
+    vi.spyOn(registry, "subscribe").mockImplementation((listener) => {
+      const off = subscribe(listener);
+      return () => { off(); released(); };
+    });
+    const caller = new AbortController();
+    let indexed: string | undefined = outputFile;
+    const readChild = vi.fn(async () => {
+      if (scenario === "cancelled child read") caller.abort();
+      if (scenario === "branch during child read") registry.setActiveBranchGeneration(5);
+      if (scenario === "removed transcript during child read") indexed = undefined;
+      if (scenario === "child read failed") throw new Error("child store failed");
+      return 0;
+    });
+    const send = vi.fn(async () => "steered" as const);
+    const run = vi.fn<ExploreSubagentPortOptions["runExploreAgent"]>(async (request) => {
+      await request.onSessionReady?.();
+      return { events: [], response: "resumed", traceId: request.traceContext.traceId };
+    });
+    const emit = vi.fn(async () => {});
+    const notify = vi.fn(() => undefined);
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry,
+      findTranscriptAgentOutputFile: () => {
+        if (scenario === "branch during lookup") registry.setActiveBranchGeneration(5);
+        return indexed;
+      },
+      readChildSessionUpdatedAt: readChild,
+      runExploreAgent: run,
+      emitParentEvent: emit,
+      enqueueParentTaskNotification: notify,
+    });
+    try {
+      const pending = port.sendMessage!(sendRequest(agentId), { signal: caller.signal });
+      // sendMessage 首次让出控制权在 metadata 读取；不靠延时制造竞态。
+      if (scenario === "branch during metadata") {
+        registry.setActiveBranchGeneration(5);
+        registry.setActiveBranchGeneration(4);
+      } else if (scenario === "changed transcript") {
+        indexed = join(outputRootDir, "another", "output.txt");
+      } else if (scenario === "transient registration" || scenario === "replacement sink") {
+        registry.register({
+          taskId: agentId, agentId, type: "local_agent", agentType: "general-purpose",
+          parentSessionId: PARENT_SESSION, childSessionId: createSessionId(`subagent_${agentId}`),
+          status: "running", executionId: "replacement", description: "replacement", startedAt: new Date(),
+          outputFile, messageSink: { send },
+        });
+        if (scenario === "transient registration") registry.remove(agentId);
+      } else if (scenario === "unrelated change") {
+        registry.remove("another-agent");
+      }
+      if (scenario === "unrelated change") {
+        await expect(pending).resolves.toMatchObject({ status: "success", delivery: "resumed_background" });
+        await expect(registry.waitForTerminal(agentId)).resolves.toMatchObject({ status: "completed", branchGeneration: 4 });
+        expect(run).toHaveBeenCalledOnce();
+      } else {
+        if (scenario === "child read failed") await expect(pending).rejects.toThrow("child store failed");
+        else await expect(pending).resolves.toMatchObject({ status: "failed" });
+        if (scenario === "replacement sink") {
+          expect(registry.get(agentId)?.executionId).toBe("replacement");
+        } else {
+          expect(registry.get(agentId)).toBeUndefined();
+        }
+        expect(send).not.toHaveBeenCalled();
+        expect(run).not.toHaveBeenCalled();
+        expect(emit).not.toHaveBeenCalled();
+        expect(notify).not.toHaveBeenCalled();
+        expect(await readFile(metadataFile, "utf8")).toBe(original);
+        if (!scenario.includes("child read")) expect(readChild).not.toHaveBeenCalled();
+      }
+      expect(released).toHaveBeenCalledOnce();
+    } finally {
+      if (scenario === "replacement sink") registry.remove(agentId);
+      await port.close?.();
+      await rm(outputRootDir, { recursive: true, force: true });
+    }
   });
 
   it("starts one runtime when two SendMessage calls race for the same cold agent", async () => {

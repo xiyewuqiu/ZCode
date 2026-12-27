@@ -246,12 +246,19 @@ export const defaultSchedule = (callback: () => void, delayMs: number): (() => v
   return () => clearTimeout(timer);
 };
 
+/** 把一次 turn 的用量回填到该 ask；迟到收尾只允许走这条，不得顺带制造进度。 */
+export function reportTurnStats(
+  sink: WorkflowReportSink,
+  state: SessionState,
+  instance: InstanceRef,
+  result: TurnResult,
+): void {
+  sink.askStats(instance, statsFromTurn(result, state.modelActivity.toolCounts()));
+}
+
 /**
- * 一次 turn 解析向引擎回报的两条事实，顺序是载荷性的：
- *   1. `askProgress` → `node-progress`：这个 ask 跑到第几轮、用了几次工具、最近在动哪儿；
- *   2. `askStats` → `usage-updated`：这一轮花了多少 token（无论 accept / text / nudge 都报一次）。
- * 进度在前，于是读到新用量的人一定已经读到了挣来它的那次进度。两条合在一个函数里，正是为了
- * 让这个顺序有一个能被指着看的地方，而不是散在调用点的两行。
+ * 一次正常 turn 解析向引擎回报进度与用量，顺序是载荷性的：进度在前，用量在后。
+ * 已接受 ask 的迟到收尾不能复用本函数，因为它已经结算，只能单独回填 stats。
  */
 export function reportTurnObservations(
   sink: WorkflowReportSink,
@@ -260,5 +267,8 @@ export function reportTurnObservations(
   result: TurnResult,
 ): void {
   sink.askProgress(instance, state.modelActivity.noteTurnResolved());
-  sink.askStats(instance, statsFromTurn(result, state.modelActivity.toolCounts()));
+  // 进度扇出可同步触发 engine.stop → cancelAsk。此时节点已退出 liveNodes，
+  // 再送 stats 会误走已接受节点的回填路径，改写本应留给 resume 的 running 行。
+  if (state.cancelled) return;
+  reportTurnStats(sink, state, instance, result);
 }

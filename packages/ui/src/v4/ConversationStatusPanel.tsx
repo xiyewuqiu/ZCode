@@ -806,6 +806,31 @@ function WorkflowRunRow({
   );
 }
 
+// 运行项与结束项来自同一份投影；只展示当前协调会话确认的归属，历史任务号不是停止凭证。
+function SubagentTeamProgress({
+  team,
+  parentSessionId,
+}: {
+  team: ConversationStatusPanelRunningSubagent["team"];
+  parentSessionId?: string;
+}) {
+  const { intl } = useZCodeIntl();
+  if (!team || team.coordinatorSessionId !== parentSessionId) return null;
+  return (
+    <span
+      data-testid="v4-subagent-team"
+      data-team-task-id={team.taskId}
+      data-team-source={team.source}
+      className="whitespace-normal text-ui-sm text-foreground-subtle [overflow-wrap:anywhere]"
+    >
+      {intl.formatMessage(
+        { id: team.source === "history" ? "chat.subagent.teamHistory" : "chat.subagent.teamOwnership" },
+        { taskId: team.taskId, count: team.ownedTaskCount },
+      )}
+    </span>
+  );
+}
+
 function SubagentStatusSection({
   timersPaused = false,
   onStopSubagent,
@@ -897,6 +922,7 @@ function SubagentStatusSection({
               <span className="line-clamp-2 text-ui-base leading-5 text-foreground">
                 {subagent.title}
               </span>
+              <SubagentTeamProgress team={subagent.team} parentSessionId={parentSessionId} />
               <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-ui-base">
                 <span className="text-ui-sm tabular-nums text-foreground-subtle">
                   {formatBackgroundTaskElapsedLabel(
@@ -991,6 +1017,7 @@ type ActivityResult = "completed" | "stopped" | "failed";
 
 function EndedActivityItem({
   title,
+  teamProgress,
   summary,
   result,
   icon,
@@ -1000,6 +1027,7 @@ function EndedActivityItem({
   onOpen,
 }: {
   title: string;
+  teamProgress?: ReactNode;
   summary?: string;
   result: ActivityResult;
   icon: ReactNode;
@@ -1039,6 +1067,7 @@ function EndedActivityItem({
             ))}
           </span>
         ) : null}
+        {teamProgress}
         {/* 结束摘要可能沿用启动描述，和标题相同时不重复展示；保留不同摘要的原文。 */}
         {summary?.trim() && summary.trim() !== title.trim() ? (
           <span className="line-clamp-2 text-ui-sm text-foreground-subtle">{summary}</span>
@@ -1098,9 +1127,13 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
       (agent) => !workflowChildren.has(agent.childSessionId),
     ),
   });
-  const endedAgents = (props.endedSubagents ?? []).filter(
+  // 恢复沿用 childSessionId。旧结果预览与新运行行交叠时，明细、头像和预览计数只认运行行。
+  const runningIds = new Set(model.runningSubagentWorks.map((agent) => agent.childSessionId));
+  const finishedAgents = (props.endedSubagents ?? []).filter(
+    (agent) => !workflowChildren.has(agent.childSessionId) && !runningIds.has(agent.childSessionId),
+  );
+  const endedAgents = finishedAgents.filter(
     (agent) =>
-      !workflowChildren.has(agent.childSessionId) &&
       (!props.activitySummaryDismissed?.subagentIds.includes(agent.childSessionId) ||
         (agent.endedAt ?? 0) > props.activitySummaryDismissed.at),
   );
@@ -1251,6 +1284,7 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
             title={agent.title}
             result={result}
             summary={agent.summary}
+            teamProgress={<SubagentTeamProgress team={agent.team} parentSessionId={parentSessionId} />}
             icon={
               <WorkflowAgentFace
                 avatarIndex={undefined}
@@ -1301,11 +1335,10 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
   const hasHistoryEntry = hasSubagentDirectory || hasWorkflowDirectory;
   // 数字和头像共用新活动边界；详情按输入收起，不能据此清掉空轮保留的数字。
   const countBoundary = props.activityAvatarDismissed;
-  const countedAgents = (props.endedSubagents ?? []).filter(
+  const countedAgents = finishedAgents.filter(
     (agent) =>
-      !workflowChildren.has(agent.childSessionId) &&
-      (!countBoundary?.subagentIds.includes(agent.childSessionId) ||
-        (agent.endedAt ?? 0) > countBoundary.at),
+      !countBoundary?.subagentIds.includes(agent.childSessionId) ||
+      (agent.endedAt ?? 0) > countBoundary.at,
   );
   const countedRuns = workflowRuns.filter(
     (run) => !countBoundary?.workflowRunIds.includes(run.runId),
@@ -1361,12 +1394,7 @@ function ConversationStatusPanelImpl(props: ConversationStatusPanelProps) {
   const avatarAgents = [
     ...model.runningSubagentWorks,
     ...(activities.length || avatarResult === "completed"
-      ? (props.endedSubagents ?? []).filter(
-          (agent) =>
-            agent.status === "success" &&
-            !workflowChildren.has(agent.childSessionId) &&
-            !props.activityAvatarDismissed?.subagentIds.includes(agent.childSessionId),
-        )
+      ? countedAgents.filter((agent) => agent.status === "success")
       : endedAgents.filter((agent) =>
           avatarResult === "failed" ? agent.status === "failed" : agent.status === "cancelled",
         )),

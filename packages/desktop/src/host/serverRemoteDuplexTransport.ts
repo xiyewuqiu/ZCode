@@ -51,6 +51,17 @@ export async function createReusableDuplexHttpAgent(
     connectionCreated = true;
     return stream;
   }) as Agent["createConnection"];
+  let destroyed = false;
+  const destroyAgent = agent.destroy.bind(agent);
+  agent.destroy = ((error?: Error) => {
+    if (destroyed) return;
+    destroyed = true;
+    if (!stream.destroyed) stream.destroy(error);
+    destroyAgent();
+  }) as Agent["destroy"];
+  // Agent 不是所有 Duplex 的 error owner；先把错误接到同一个销毁屏障，避免
+  // handshake 失败后 proxy stream 留在事件循环里继续占资源。
+  stream.once("error", () => agent.destroy());
   return agent;
 }
 
@@ -70,17 +81,33 @@ export async function requestJsonOverDuplex<T>(
   if (url.protocol !== "http:") {
     throw new Error(`Duplex Server requests require http:, received ${url.protocol}`);
   }
+  const ownsAgent = !options.agent;
   let agent = options.agent;
   if (!agent) {
     const stream = asSocketCompatibleDuplex(await options.createConnection());
     agent = new Agent({ keepAlive: false });
     agent.createConnection = (() => stream) as Agent["createConnection"];
+    const ownedAgent = agent;
+    let destroyed = false;
+    const destroyAgent = ownedAgent.destroy.bind(ownedAgent);
+    ownedAgent.destroy = ((error?: Error) => {
+      if (destroyed) return;
+      destroyed = true;
+      if (!stream.destroyed) stream.destroy(error);
+      destroyAgent(error);
+    }) as Agent["destroy"];
+    stream.once("error", (error) => ownedAgent.destroy(error));
   }
+  const requestAgent = agent;
   return await new Promise((resolve, reject) => {
+    const fail = (error: unknown) => {
+      if (ownsAgent) requestAgent.destroy(error instanceof Error ? error : undefined);
+      reject(error);
+    };
     const clientRequest = request(
       url,
       {
-        agent,
+        agent: requestAgent,
         method: options.method ?? "GET",
         headers: {
           connection: options.agent ? "keep-alive" : "close",
@@ -92,7 +119,7 @@ export async function requestJsonOverDuplex<T>(
         response.on("data", (chunk: Buffer | Uint8Array | string) => {
           chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         });
-        response.once("error", reject);
+        response.once("error", fail);
         response.once("end", () => {
           try {
             resolve({
@@ -100,12 +127,12 @@ export async function requestJsonOverDuplex<T>(
               body: JSON.parse(Buffer.concat(chunks).toString("utf8")) as T,
             });
           } catch (error) {
-            reject(error);
+            fail(error);
           }
         });
       },
     );
-    clientRequest.once("error", reject);
+    clientRequest.once("error", fail);
     if (options.body) clientRequest.write(options.body);
     clientRequest.end();
   });
@@ -126,39 +153,67 @@ export async function connectWebSocketOverDuplex(
   if (url.protocol !== "ws:") {
     throw new Error(`Duplex Server WebSockets require ws:, received ${url.protocol}`);
   }
+  const ownsAgent = !options.agent;
   let agent = options.agent;
   if (!agent) {
     const stream = asSocketCompatibleDuplex(await options.createConnection());
     agent = new Agent({ keepAlive: false });
     agent.createConnection = (() => stream) as Agent["createConnection"];
+    const ownedAgent = agent;
+    let destroyed = false;
+    const destroyAgent = ownedAgent.destroy.bind(ownedAgent);
+    ownedAgent.destroy = ((error?: Error) => {
+      if (destroyed) return;
+      destroyed = true;
+      if (!stream.destroyed) stream.destroy(error);
+      destroyAgent(error);
+    }) as Agent["destroy"];
+    stream.once("error", (error) => ownedAgent.destroy(error));
   }
+  const requestAgent = agent;
   return await new Promise((resolve, reject) => {
-    const webSocket = new WebSocket(url, {
-      agent,
-      headers: options.headers,
-    });
+    let settled = false;
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (ownsAgent) requestAgent.destroy(error instanceof Error ? error : undefined);
+      reject(error);
+    };
+    let webSocket: WebSocket;
+    try {
+      webSocket = new WebSocket(url, {
+        agent: requestAgent,
+        headers: options.headers,
+      });
+    } catch (error) {
+      fail(error);
+      return;
+    }
     // 原因：隧道 Duplex 可能比普通 TCP 更快交付 upgrade 后首帧。ChannelServer 会在
     // open 回调中同步发送 Initialize；若等 open Promise resolve 后才订阅 message，首帧会丢失，
     // 所有 RPC 永久停在 whenInitialized。必须在等待 open 前建立协议监听。
-    options.onSocketCreated?.(webSocket);
-    let settled = false;
+    try {
+      options.onSocketCreated?.(webSocket);
+    } catch (error) {
+      webSocket.terminate();
+      fail(error);
+      return;
+    }
     webSocket.once("open", () => {
+      if (settled) return;
       settled = true;
       resolve(webSocket);
     });
-    webSocket.once("error", (error) => {
-      if (!settled) reject(error);
-    });
+    webSocket.once("error", fail);
     webSocket.once("close", (code, reason) => {
-      if (!settled) {
-        reject(
-          new Error(
-            reason.length > 0
-              ? `WebSocket closed before ready: ${reason.toString("utf8")}`
-              : `WebSocket closed before ready (${code})`,
-          ),
-        );
-      }
+      if (settled) return;
+      fail(
+        new Error(
+          reason.length > 0
+            ? `WebSocket closed before ready: ${reason.toString("utf8")}`
+            : `WebSocket closed before ready (${code})`,
+        ),
+      );
     });
   });
 }

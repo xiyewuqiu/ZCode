@@ -12,6 +12,8 @@ import { FileMentionPanel } from "./app-file-mention-panel.js";
 import type { FileMentionState } from "./app-file-mentions.js";
 import { EffortSuggestionPanel } from "./app-effort-suggestion-panel.js";
 import { InputPane, type PromptInputEditor } from "./app-input-pane.js";
+import { palette } from "./app-model.js";
+import { promptEnhancePreviewTail } from "./app-prompt-enhance.js";
 import { InputActiveStatus } from "./app-input-status.js";
 import { QueuedInputPanel } from "./app-queued-inputs.js";
 import { ModeSuggestionPanel } from "./app-mode-suggestion-panel.js";
@@ -64,6 +66,7 @@ export function AppView(props: {
   effortSelection?: EffortCommandSelectionState;
   /** 正在增强提示词时的底栏文案（含 Esc 取消提示）。 */
   enhancingHint?: string;
+  enhancementPreview?: string;
   fileMention?: FileMentionState;
   /** Context Engine 索引状态；只在就绪/构建中时出现。 */
   indexStatus?: string;
@@ -213,6 +216,7 @@ export function AppView(props: {
               effortOptions: props.effortOptions,
               effortSelection: props.effortSelection,
               enhancingHint: props.enhancingHint,
+              enhancementPreview: props.enhancementPreview,
               fileMention: props.fileMention,
               indexStatus: props.indexStatus,
               inputCursorToEndVersion: props.inputCursorToEndVersion,
@@ -245,6 +249,7 @@ export function ComposerInputArea(props: {
   effortOptions: readonly TuiEffortOption[];
   effortSelection?: EffortCommandSelectionState;
   enhancingHint?: string;
+  enhancementPreview?: string;
   fileMention?: FileMentionState;
   indexStatus?: string;
   inputCursorToEndVersion: number;
@@ -316,6 +321,13 @@ export function ComposerInputArea(props: {
       copy: props.copy,
       inputs: props.queuedInputs,
     }),
+    props.enhancementPreview
+      ? h(
+          "text",
+          { style: { height: 1, flexShrink: 0, fg: palette.muted } },
+          promptEnhancePreviewTail(props.enhancementPreview, props.contentWidth),
+        )
+      : null,
     h(InputPane, {
       busy: props.busy,
       contentWidth: props.contentWidth,

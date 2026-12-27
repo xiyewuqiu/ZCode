@@ -45,8 +45,9 @@ export interface SessionResidentRegistryStoreLogger {
 export interface SessionResidentRegistryStore {
   readonly filePath: string;
   load(): SessionResidentRegistryEntry[];
-  save(entries: readonly SessionResidentRegistryEntry[]): void;
-  clear(): void;
+  /** 同步提交；文件存储以 false 表示未落盘，兼容既有不返回结果的注入实现。 */
+  save(entries: readonly SessionResidentRegistryEntry[]): unknown;
+  clear(): unknown;
 }
 
 export interface SessionResidentRegistryStoreOptions {
@@ -92,8 +93,18 @@ export function createSessionResidentRegistryStore(
   const filePath = resolveFilePath(options);
   const logger = options.logger ?? NOOP_LOGGER;
 
-  const save = (entries: readonly SessionResidentRegistryEntry[]): void => {
-    const normalized = sortEntries(entries);
+  const save = (entries: readonly SessionResidentRegistryEntry[]): boolean => {
+    // 读写必须使用同一套字段顺序、trim 和数量上限；否则写出的校验和会在重启归一化后失效。
+    // 非法快照不能覆盖上一份仍可恢复的文件。
+    const parsed = sessionResidentRegistryFileSchema.shape.entries.safeParse(entries);
+    if (!parsed.success) {
+      logger.warn("[session-resident] refusing invalid registry snapshot", {
+        filePath,
+        issues: parsed.error.issues.map((issue) => issue.message),
+      });
+      return false;
+    }
+    const normalized = sortEntries(parsed.data);
     const payload = {
       version: SESSION_RESIDENT_REGISTRY_VERSION,
       updatedAt: Date.now(),
@@ -105,6 +116,7 @@ export function createSessionResidentRegistryStore(
       mkdirSync(dirname(filePath), { recursive: true });
       writeFileSync(tempFile, JSON.stringify(payload, null, 2), "utf8");
       renameSync(tempFile, filePath);
+      return true;
     } catch (error) {
       try {
         unlinkSync(tempFile);
@@ -115,6 +127,7 @@ export function createSessionResidentRegistryStore(
         filePath,
         error: error instanceof Error ? error.message : String(error),
       });
+      return false;
     }
   };
 

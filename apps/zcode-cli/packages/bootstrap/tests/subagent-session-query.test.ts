@@ -888,6 +888,25 @@ describe("previous runtime terminal facts from metadata.json", () => {
     };
   }
 
+  it("只在 V4 显示当前协调者的历史团队信息，旧分页和 fork 不继承归属", () => {
+    const agentId = "team-history";
+    const { childSessionId, input } = coldInput(agentId, {
+      status: "completed", completedAt: 50, parentSessionId: PARENT_ID,
+      childSessionId: createSessionId(`subagent_${agentId}`), profileId: "general-purpose",
+    });
+    expect(projectSessionSubagents(input).ended[0]).not.toHaveProperty("team");
+    const result = projectSessionSubagents({ ...input, v4Team: {} });
+    expect(result.ended[0]).toMatchObject({
+      childSessionId,
+      team: { coordinatorSessionId: PARENT_ID, taskId: agentId, source: "history" },
+    });
+    expect(result.ended[0]).not.toHaveProperty("stopControl");
+    const fork = projectSessionSubagents({
+      ...input, parentSession: session("fork", "interactive"), v4Team: {},
+    });
+    expect(fork.ended[0]?.team).toBeUndefined();
+  });
+
   it.each([
     ["stopped", "cancelled"],
     ["failed", "failed"],

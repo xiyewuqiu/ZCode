@@ -8,8 +8,7 @@
 // path 段经 normalizeWorkspacePathForIdentity 归一（分隔符 → "/"，去收尾斜杠，
 // 空 → "/"），因此恒以 "/" 开头；authority 各段不含 "/"（host 小写、port 数字、
 // docker 容器名/wsl 发行版名的合法字符集均不含 ":" 与 "/"）。
-// 消费方：CLI v4 createSession 的 workspaceId（远程 pane 里 workspaceKey =
-// identity）需要还原出真实 workspacePath 作为会话 workingDirectory。
+// identity 只记录项目归属；路径段不能覆盖 Host 已确认的会话执行目录。
 import type { RemoteTarget } from "./remoteTarget.js";
 
 export type RemoteWorkspaceIdentityKind = "ssh" | "wsl" | "docker" | "server";
@@ -18,7 +17,7 @@ export interface ParsedRemoteWorkspaceIdentity {
   kind: RemoteWorkspaceIdentityKind;
   /** kind=server 时的稳定 Source Server id。 */
   sourceServerId?: string;
-  /** 远端真实路径（posix 归一形态）。 */
+  /** identity 中的项目目录（posix 归一形态），不是会话的 worktree cwd。 */
   workspacePath: string;
 }
 
@@ -34,6 +33,21 @@ const AUTHORITY_SEGMENTS: Record<RemoteWorkspaceIdentityKind, number> = {
 
 function isRemoteWorkspaceIdentityKind(value: string): value is RemoteWorkspaceIdentityKind {
   return value === "ssh" || value === "wsl" || value === "docker" || value === "server";
+}
+
+/** 仅供路由比对，不能替代 workspaceKey、cwd 或 IO 路径。 */
+export function workspaceRoutePathKey(path: string): string {
+  // Host 会去掉目录尾斜杠。不能用 trim() 吞掉真实目录名尾空格，也不能把根目录变成空串、C: 变成 C:/。
+  const value = /^(?:[A-Za-z]:[\\/]|\\\\)/u.test(path) ? path.replace(/\\/gu, "/") : path;
+  if (!value || !value.endsWith("/")) return value;
+  const directory = value.replace(/\/+$/u, "");
+  if (!directory) return "/";
+  return /^[A-Za-z]:$/u.test(directory) ? `${directory}/` : directory;
+}
+
+/** 比较已选 Host 上的目录，不授予连接。空目录不是根，不能用 identity 归一规则折叠真实文件名。 */
+export function sameWorkspaceRoutePath(left: string, right: string): boolean {
+  return Boolean(left.trim() && right.trim()) && workspaceRoutePathKey(left) === workspaceRoutePathKey(right);
 }
 
 function normalizeWorkspacePathForIdentity(workspacePath: string): string {

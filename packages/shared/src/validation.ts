@@ -1,3 +1,4 @@
+import { HostMessageTypes, HostResponseTypes } from "./channels.js";
 import { databaseStartupControlSchema, databaseStartupStateSchema } from "./database-startup.js";
 import { mcpAppInstanceSchema } from "./mcp-apps/instance.js";
 import {
@@ -71,6 +72,7 @@ import { zcodeProviderSchema } from "./providers.js";
 import { REMOTE_ASSET_INSTALL_MODES } from "./remoteAssetInstallMode.js";
 import { isKnownRemoteResourcePackageId } from "./remoteResourcePackages.js";
 import { sourceServerArtifactPolicySchema } from "./source-server/release.js";
+import { opaqueProtocolIdSchema } from "./zcode-protocol-v4/core.js";
 import { sessionWorkflowActivitySchema } from "./zcode-protocol-v4/sessions-index-workflow-activity.js";
 import {
   taskOwnerCommandDeliverySchema,
@@ -349,16 +351,17 @@ export const hostAttachServicePortMessageSchema = z
     terminalOwnerId: nonEmptyStringSchema.optional(),
     // main 只能声明 attachment 来源；connectionId 仍由 host process 分配。
     // desktop reload/remote reattach 必须显式 continuous，手机 shared-host 必须 replayable。
-    requestId: nonEmptyStringSchema,
-    attachmentId: nonEmptyStringSchema,
+    requestId: opaqueProtocolIdSchema,
+    attachmentId: opaqueProtocolIdSchema,
     clientMode: z.enum(["desktop-continuous", "web-remote-replayable"]),
     scope: windowHostAttachmentScopeSchema,
   })
   .strict();
 
-export const hostDetachServicePortMessageSchema = z.object({
+// 端口代际按原值释放，不能修剪旧回执后命中另一个 attachment。
+export const hostDetachServicePortMessageSchema = z.strictObject({
   type: z.literal("detach-service-port"),
-  attachmentId: nonEmptyStringSchema,
+  attachmentId: opaqueProtocolIdSchema,
 });
 
 export const hostDisposeMessageSchema = z.object({
@@ -410,25 +413,28 @@ export const hostTaskOwnerCommandResultMessageSchema = z.object({
   result: taskOwnerCommandResultSchema,
 });
 
+// 请求、回执与路由使用同一组原始键，避免 trim 把迟到消息归入另一条在途请求。
 export const sessionMessageRequestSchema = z.object({
   content: nonEmptyStringSchema,
   createdAt: nonEmptyStringSchema,
-  fromSessionId: nonEmptyStringSchema,
-  messageId: nonEmptyStringSchema,
-  requestId: nonEmptyStringSchema,
-  toSessionId: nonEmptyStringSchema,
+  fromSessionId: opaqueProtocolIdSchema,
+  messageId: opaqueProtocolIdSchema,
+  requestId: opaqueProtocolIdSchema,
+  toSessionId: opaqueProtocolIdSchema,
 });
 
 export const sessionMessageDeliveryResultSchema = z.object({
   error: z.string().optional(),
-  messageId: nonEmptyStringSchema,
-  requestId: nonEmptyStringSchema,
-  sessionId: nonEmptyStringSchema,
+  messageId: opaqueProtocolIdSchema,
+  requestId: opaqueProtocolIdSchema,
+  sessionId: opaqueProtocolIdSchema,
   status: z.enum(["success", "failed"]),
+}).refine((result) => result.status === "failed" || result.error === undefined, {
+  path: ["error"], message: "Successful delivery cannot carry an error",
 });
 
 export const sessionRouteSchema = z.object({
-  sessionId: nonEmptyStringSchema,
+  sessionId: opaqueProtocolIdSchema,
 });
 
 export const hostSessionMessageDeliverMessageSchema = z.object({
@@ -443,17 +449,19 @@ export const hostSessionMessageDeliveryResultMessageSchema = z.object({
 
 // main → host：定时任务到点派发。会话内 cron 带 targetTaskId 时直接 sendPrompt 到当前会话；
 // 历史未绑定任务才 fallback createTask + sendPrompt 建 session。
-export const hostCronRunMessageSchema = z.object({
+export const hostCronRunMessageSchema = z.strictObject({
   type: z.literal("cron-run"),
-  automationId: nonEmptyStringSchema,
-  runId: nonEmptyStringSchema,
-  workspacePath: nonEmptyStringSchema,
+  // runId 在退避重试间不变；dispatchId 只标识当前 Main → Host 投递，不能修剪后复用。
+  dispatchId: opaqueProtocolIdSchema,
+  automationId: opaqueProtocolIdSchema,
+  runId: opaqueProtocolIdSchema,
+  workspacePath: opaqueProtocolIdSchema,
   workspaceIdentity: z.string().optional(),
-  projectId: nonEmptyStringSchema.nullable().optional(),
-  hostId: nonEmptyStringSchema.optional(),
+  projectId: opaqueProtocolIdSchema.nullable().optional(),
+  hostId: opaqueProtocolIdSchema.optional(),
   additionalDirectories: z.array(nonEmptyStringSchema).max(256).optional(),
   prompt: nonEmptyStringSchema,
-  targetTaskId: nonEmptyStringSchema.optional(),
+  targetTaskId: opaqueProtocolIdSchema.optional(),
   modelSelection: modelSelectionSchema.optional(),
   mode: z.string().optional(),
 });
@@ -696,6 +704,9 @@ export type HostResourceUsageSnapshotRequestMessage = z.infer<
   typeof hostResourceUsageSnapshotRequestMessageSchema
 >;
 
+// 探测、取消和回执按同一原始 requestId 关联。不能通过 trim 将异值回执归入当前代。
+const hostIdleRequestIdSchema = opaqueProtocolIdSchema;
+
 export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
   hostPrepareProjectWorkspaceMessageSchema,
   z.object({ type: z.literal("network-capture"), control: networkCaptureControlSchema }).strict(),
@@ -717,6 +728,15 @@ export const hostIncomingMessageSchema = z.discriminatedUnion("type", [
     .strict(),
   hostAttachServicePortMessageSchema,
   hostDetachServicePortMessageSchema,
+  z
+    .object({ type: z.literal(HostMessageTypes.ProbeHostIdle), requestId: hostIdleRequestIdSchema })
+    .strict(),
+  z
+    .object({
+      type: z.literal(HostMessageTypes.CancelHostIdleProbe),
+      requestId: hostIdleRequestIdSchema,
+    })
+    .strict(),
   hostDisposeMessageSchema,
   hostBroadcastEnvelopeSchema,
   hostBroadcastClaimResultMessageSchema,
@@ -1110,16 +1130,22 @@ export const hostSessionMessageDeliverResultResponseSchema = z.object({
   result: sessionMessageDeliveryResultSchema,
 });
 
-// host → main：定时任务派发结果。ok=已成功创建 session 且 prompt 已发出。
-export const hostCronRunResultResponseSchema = z.object({
+// host → main：投递结果不是执行终态。失败没有 failureKind 时副作用未知，不能补成可重试。
+export const hostCronRunResultResponseSchema = z.strictObject({
   type: z.literal("cron-run-result"),
-  runId: nonEmptyStringSchema,
+  dispatchId: opaqueProtocolIdSchema,
+  runId: opaqueProtocolIdSchema,
   ok: z.boolean(),
-  taskId: z.string().optional(),
-  sessionId: z.string().optional(),
+  taskId: opaqueProtocolIdSchema.optional(),
+  sessionId: opaqueProtocolIdSchema.optional(),
   error: z.string().optional(),
   failureKind: z.enum(["transient", "permanent"]).optional(),
-});
+}).refine(
+  (result) => result.ok
+    ? result.error === undefined && result.failureKind === undefined
+    : result.taskId === undefined && result.sessionId === undefined,
+  "Cron delivery cannot combine success and failure fields",
+);
 
 // host → main：manual run 落库后的 scheduler 唤醒请求；业务数据仍由 scheduler 从 sqlite 读取。
 export const hostCronSchedulerWakeRequestResponseSchema = z.object({
@@ -1293,6 +1319,13 @@ export const hostResponseMessageSchema = z.discriminatedUnion("type", [
   hostResourceSampleResponseSchema,
   hostMcpResourceSamplesResponseSchema,
   hostToolExecResourceResponseSchema,
+  z
+    .object({
+      type: z.literal(HostResponseTypes.HostIdleResult),
+      requestId: hostIdleRequestIdSchema,
+      idle: z.boolean(),
+    })
+    .strict(),
   hostAgentRunningTaskCountChangedResponseSchema,
   hostQuitBlockersChangedResponseSchema,
   hostWorkspaceRunningTaskCountChangedResponseSchema,

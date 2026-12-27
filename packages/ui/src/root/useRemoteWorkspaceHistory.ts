@@ -9,6 +9,8 @@ import {
   getRemoteDevicePresentationInput,
   resolveRemoteConnectionPresentation,
 } from "@/lib/remoteConnectionPresentation.js";
+import { isSameWorkspaceTab } from "@/store/tabWorkspaceIdentity.js";
+import { matchesWorkspaceAttachment } from "@/lib/workspaceServiceResolver.js";
 import { getWorkspaceSourceServerId } from "@/conversation-workspace-target/sourceIdentity.js";
 /* eslint-disable max-lines -- Bugfix: 远端 workspace 历史目前需要在一个 hook 内同时收口恢复、重连、持久化和清理流程，先保留同文件协作边界，避免为过 lint 临时拆分后引入状态回归。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -591,28 +593,25 @@ function readLiveRemoteWorkspaceOwner(
   tabStoreApi: RemoteWorkspaceTabStoreReader,
   target: Pick<RemoteWorkspaceSessionEntry, "workspacePath" | "workspaceIdentity">,
 ): string | undefined {
-  const key = buildWorkspaceSessionKey(target);
-  const sessionId = tabStoreApi
-    .getState()
-    .tabs.filter(isWorkspaceTab)
-    .find((tab) => buildWorkspaceSessionKey(tab) === key)?.remoteSessionId;
-  return sessionId && getRemoteWorkspaceSession(sessionId) ? sessionId : undefined;
+  const tab = tabStoreApi.getState().tabs.find(
+    (candidate): candidate is WorkspaceTabState =>
+      isWorkspaceTab(candidate) && isSameWorkspaceTab(candidate, target.workspacePath, target),
+  );
+  const sessionId = tab?.remoteSessionId;
+  return tab && sessionId && matchesWorkspaceAttachment(tab, sessionId, useRemoteWorkspaceSessionStore.getState())
+    ? sessionId : undefined;
 }
 
 function shouldKeepRemoteWorkspaceInTabs(params: {
   tabStoreApi: RemoteWorkspaceTabStoreReader;
   workspacePath: string;
   workspaceIdentity?: string;
+  previousWorkspaceIdentity?: string;
 }): boolean {
-  const reconnectWorkspaceKey = params.workspaceIdentity?.trim() || params.workspacePath;
-  return params.tabStoreApi
-    .getState()
-    .tabs.some(
-      (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
-        isWorkspaceTab(tab) &&
-        ((tab.workspaceIdentity?.trim() || tab.workspacePath) === reconnectWorkspaceKey ||
-          tab.workspacePath === params.workspacePath),
-    );
+  // 只接受本次重连的原身份或 Host 绑定后的新身份；同路径存活的本机或其它远端不能复活已关闭的 tab。
+  return params.tabStoreApi.getState().tabs.some((tab) =>
+    isWorkspaceTab(tab) && isSameWorkspaceTab(tab, params.workspacePath, params),
+  );
 }
 
 export async function cancelPendingRemoteReconnectsForWorkspaceKeys(params: {
@@ -679,16 +678,9 @@ export async function openRemoteWorkspaceFromHistoryEntry({
     return;
   }
 
-  const existingWorkspaceTab = tabStoreApi
-    .getState()
-    .tabs.find(
-      (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
-        isWorkspaceTab(tab) && buildWorkspaceSessionKey(tab) === workspaceKey,
-    );
-  if (existingWorkspaceTab?.remoteSessionId) {
-    activateTabByPath(existingWorkspaceTab.workspacePath, {
-      workspaceIdentity: existingWorkspaceTab.workspaceIdentity,
-    });
+  // 已断连的 tab 会为换代事件暂存旧 sessionId；只有在册且仍归本目录的 owner 才能跳过重连。
+  if (readLiveRemoteWorkspaceOwner(tabStoreApi, sessionEntry) &&
+      activateTabByPath(sessionEntry.workspacePath, { workspaceIdentity: sessionEntry.workspaceIdentity })) {
     return;
   }
 
@@ -717,12 +709,8 @@ export async function openRemoteWorkspaceFromHistoryEntry({
       getRemoteSessions,
       logger,
       toast,
-      shouldKeepReconnectedWorkspace: ({ workspacePath, workspaceIdentity }) =>
-        shouldKeepRemoteWorkspaceInTabs({
-          tabStoreApi,
-          workspacePath,
-          workspaceIdentity,
-        }),
+      shouldKeepReconnectedWorkspace: (target) =>
+        shouldKeepRemoteWorkspaceInTabs({ tabStoreApi, ...target }),
       readLiveWorkspaceOwner: (target) => readLiveRemoteWorkspaceOwner(tabStoreApi, target),
       onWorkspaceActivated: (target) => {
         logger.debug("[Root] 远程历史 workspace ready，提交 tab 与 draft 激活", target);
@@ -869,10 +857,16 @@ export async function selectRemoteWorkspaceProjectFromDialog({
   const workspaceIdentity = boundScope.workspaceIdentity;
   const existingWorkspaceTab = getWorkspaceTabs().find(
     (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
-      isWorkspaceTab(tab) &&
-      tab.workspacePath === workspacePath &&
-      (tab.workspaceIdentity?.trim() || tab.workspacePath) === workspaceIdentity,
+      isWorkspaceTab(tab) && isSameWorkspaceTab(tab, workspacePath, { workspaceIdentity }),
   );
+  const existingOwner = existingWorkspaceTab?.remoteSessionId &&
+    matchesWorkspaceAttachment(
+      { workspacePath, workspaceIdentity, remoteTarget },
+      existingWorkspaceTab.remoteSessionId,
+      useRemoteWorkspaceSessionStore.getState(),
+    )
+    ? existingWorkspaceTab.remoteSessionId
+    : undefined;
   // Bug 根因：会话横幅“重新连接”→ 向导“重试”成功后走的是普通“打开项目”路径，激活回调
   // 没带 restoreSelection，Root 据此把原会话覆盖成空白草稿（RDUX-09 要求挂回保持原选择）。
   // bcc1ae5fc8 曾在调用点补过这层判断，合并时丢失；现在由本函数按向导持有的 tab 意图统一决定。
@@ -894,7 +888,7 @@ export async function selectRemoteWorkspaceProjectFromDialog({
   };
 
   if (
-    existingWorkspaceTab?.remoteSessionId &&
+    existingOwner &&
     activateTabByPath(workspacePath, { workspaceIdentity })
   ) {
     if (
@@ -902,7 +896,7 @@ export async function selectRemoteWorkspaceProjectFromDialog({
       existingWorkspaceTab.workspacePurpose !== "conversation"
     ) {
       addTab(workspacePath, {
-        remoteSessionId: existingWorkspaceTab.remoteSessionId,
+        remoteSessionId: existingOwner,
         remoteTarget: stripRemoteTargetSecrets(remoteTarget),
         workspaceIdentity,
         workspacePurpose: "conversation",
@@ -914,7 +908,7 @@ export async function selectRemoteWorkspaceProjectFromDialog({
     }
     onWorkspaceActivated?.(activation);
     // Bug 原因：项目历史会复用当前 owner；旧分支将它误当临时连接取消，导致任务重开后断线。
-    if (existingWorkspaceTab.remoteSessionId !== sessionId)
+    if (existingOwner !== sessionId)
       await handleCancelRemoteProject(sessionId);
     return;
   }
@@ -1481,12 +1475,8 @@ export function useRemoteWorkspaceHistory({
           getRemoteSessions: () => remoteWorkspaceSessionsRef.current,
           logger,
           toast,
-          shouldKeepReconnectedWorkspace: ({ workspacePath, workspaceIdentity }) =>
-            shouldKeepRemoteWorkspaceInTabs({
-              tabStoreApi,
-              workspacePath,
-              workspaceIdentity,
-            }),
+          shouldKeepReconnectedWorkspace: (target) =>
+            shouldKeepRemoteWorkspaceInTabs({ tabStoreApi, ...target }),
           readLiveWorkspaceOwner: (target) => readLiveRemoteWorkspaceOwner(tabStoreApi, target),
           onWorkspaceActivated: (target) => {
             logger.debug("[Root] 远程 workspace ready，提交 tab 与 draft 激活", target);
@@ -2272,8 +2262,10 @@ export function useRemoteWorkspaceHistory({
         .tabs.filter(
           (tab): tab is import("@/store/tabStore.js").WorkspaceTabState =>
             isWorkspaceTab(tab) &&
-            tab.workspacePath === event.workspacePath &&
-            tab.workspaceIdentity === event.workspaceIdentity &&
+            isSameWorkspaceTab(tab, event.workspacePath, {
+              workspaceIdentity: event.workspaceIdentity,
+              remoteSessionId: event.previousSessionId,
+            }) &&
             (!tab.remoteSessionId || tab.remoteSessionId === event.previousSessionId),
         );
       if (matchedTabs.length === 0) return;

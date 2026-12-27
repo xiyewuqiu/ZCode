@@ -28,23 +28,32 @@ export function createTuiSessionEventRelay(input: {
 }): TuiSessionEventRelay {
   const sinks = new Set<(event: SessionEvent) => void>();
   let detachCurrent: (() => void) | undefined;
+  let generation = 0;
 
   const detach = (): void => {
-    detachCurrent?.();
+    // 退订前先撤权；runtime 可能已把回调放进微任务，甚至在退订时同步发最后一帧。
+    generation += 1;
+    const release = detachCurrent;
     detachCurrent = undefined;
+    release?.();
   };
 
   const reattach = (): void => {
     detach();
     if (sinks.size === 0) return;
+    const owner = generation;
     const subscribe = input.readSubscriber(input.currentRuntime());
-    detachCurrent = subscribe?.({
+    const release = subscribe?.({
       onSessionEvent: (event) => {
-        // 直接遍历 Set：JS 的 Set 迭代对「遍历中删除」是安全的（已删未访问的条目会被跳过），
-        // 所以 sink 在回调里退订不会破坏本次扇出，也不该再收到这一条。
-        for (const sink of sinks) sink(event);
+        for (const sink of sinks) {
+          if (generation !== owner) break;
+          sink(event);
+        }
       },
     });
+    // subscribe 也能同步推送并触发切换，迟到的旧句柄只能归还，不能覆盖新订阅。
+    if (generation === owner) detachCurrent = release;
+    else release?.();
   };
 
   return {

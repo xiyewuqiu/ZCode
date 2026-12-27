@@ -1,3 +1,5 @@
+import { yieldToEventLoop } from "./async.js";
+
 /**
  * 量化向量压缩与高速打分（1-bit 二值签名 + Int8 标量量化 + 余弦精排）。
  *
@@ -93,14 +95,17 @@ export function scoreInt8Cosine(
   docScale: number,
   docInt8Bytes: Uint8Array,
 ): number {
-  const dims = Math.min(queryNorm.length, docInt8Bytes.byteLength);
+  // 维度不同不能截取公共前缀打分，否则旧模型的一段向量也会产生高相似度。
+  const dims = queryNorm.length;
+  if (docInt8Bytes.length !== dims || !Number.isFinite(docScale) || docScale <= 0) return 0;
   let sum = 0;
   for (let i = 0; i < dims; i += 1) {
     const rawByte = docInt8Bytes[i]!;
     const signed = rawByte > 127 ? rawByte - 256 : rawByte;
     sum += (queryNorm[i] ?? 0) * signed;
   }
-  return sum * docScale;
+  // 标量量化会引入微小舍入误差，损坏的载荷也不能把余弦分数放大到物理范围之外。
+  return Math.max(-1, Math.min(1, sum * docScale));
 }
 
 export interface QuantizedVectorRecord {
@@ -111,43 +116,97 @@ export interface QuantizedVectorRecord {
   int8: Uint8Array;
 }
 
+type VectorHit = { chunkId: string; score: number };
+const VECTOR_SCAN_BATCH_SIZE = 2_048;
+
+function vectorLimit(topK: number): number {
+  // NaN 会令粗排的长度比较永不成立，最后却被 slice 当作 0，白白缓存并排序整张表。
+  const limit = Math.floor(topK);
+  return Number.isSafeInteger(limit) && limit > 0 ? limit : 0;
+}
+
+// 量化前做过 L2 归一化，最大分量不超过 1。无效的 scale 即使是有限数，也可能给
+// 坏行算出足以压倒所有词法命中的分数；缓存和粗排入口要用同一条判据。
+export function validQuantizedVector(record: QuantizedVectorPayload, dims = record.dims): boolean {
+  return record.dims === dims && Number.isSafeInteger(dims) && dims > 0 &&
+    record.int8.length === dims && record.binary.length === Math.ceil(dims / 8) &&
+    record.scale > 0 && record.scale <= 1 / 127;
+}
+
 /** 二阶段量化 ANN 检索：1-bit Hamming 粗排 -> Int8 余弦精排。 */
 export function searchQuantizedVectors(
   queryEmbedding: Float32Array,
   records: readonly QuantizedVectorRecord[],
   topK: number,
-): Array<{ chunkId: string; score: number }> {
-  if (records.length === 0 || topK <= 0) return [];
+): VectorHit[] {
+  const limit = vectorLimit(topK);
+  if (!records.length || !queryEmbedding.length || !limit) return [];
   const queryNorm = normalizeL2(queryEmbedding);
-  const queryQuantized = quantizeVector(queryNorm);
-  const coarseBudget = Math.min(records.length, Math.max(topK * 8, 220));
-
-  let candidates: readonly QuantizedVectorRecord[];
-  if (records.length <= coarseBudget) {
-    candidates = records;
-  } else {
-    const coarseScored = Array.from<{ record: QuantizedVectorRecord; hamming: number }>({
-      length: records.length,
-    });
-    for (let i = 0; i < records.length; i += 1) {
-      const rec = records[i]!;
-      coarseScored[i] = {
-        record: rec,
-        hamming:
-          rec.dims === queryQuantized.dims
-            ? binaryHammingDistance(queryQuantized.binary, rec.binary)
-            : Number.MAX_SAFE_INTEGER,
-      };
-    }
-    coarseScored.sort((a, b) => a.hamming - b.hamming);
-    candidates = coarseScored.slice(0, coarseBudget).map((entry) => entry.record);
+  const coarse = createCoarseSearch(queryNorm, records.length, limit);
+  if (!coarse) return refineCandidates(queryNorm, records, limit);
+  for (let start = 0; start < records.length; start += VECTOR_SCAN_BATCH_SIZE) {
+    coarse.add(records.slice(start, start + VECTOR_SCAN_BATCH_SIZE));
   }
+  return refineCandidates(queryNorm, coarse.candidates(), limit);
+}
 
-  const scored: Array<{ chunkId: string; score: number }> = [];
+/** 混合查询专用：不跨让出点持有 SQLite 游标，失效时丢弃本次扫描，不返回半张表的排名。 */
+export async function searchQuantizedVectorsAsync(
+  queryEmbedding: Float32Array,
+  records: readonly QuantizedVectorRecord[],
+  topK: number,
+  isCurrent: () => boolean,
+): Promise<VectorHit[]> {
+  const limit = vectorLimit(topK);
+  if (!records.length || !queryEmbedding.length || !limit || !isCurrent()) return [];
+  const queryNorm = normalizeL2(queryEmbedding);
+  const coarse = createCoarseSearch(queryNorm, records.length, limit);
+  // 两条查询路的精排池最多分别为 720 / 220 条；小表沿用原序，不能额外按 Hamming 破同分。
+  if (coarse) {
+    for (let start = 0; start < records.length; start += VECTOR_SCAN_BATCH_SIZE) {
+      if (start > 0) {
+        await yieldToEventLoop();
+        if (!isCurrent()) return [];
+      }
+      coarse.add(records.slice(start, start + VECTOR_SCAN_BATCH_SIZE));
+    }
+    if (!isCurrent()) return [];
+  }
+  // 小表和末批都没有下一个让出点，精排本身也会消耗时限；过期不能当作已完成的召回。
+  const hits = refineCandidates(queryNorm, coarse?.candidates() ?? records, limit);
+  return isCurrent() ? hits : [];
+}
+
+function createCoarseSearch(queryNorm: Float32Array, count: number, topK: number) {
+  const budget = Math.max(topK * 8, 220);
+  if (count <= budget) return null;
+  const query = quantizeVector(queryNorm);
+  const best: Array<{ record: QuantizedVectorRecord; hamming: number }> = [];
+  return {
+    add(batch: readonly QuantizedVectorRecord[]): void {
+      for (const record of batch) {
+        if (!validQuantizedVector(record, query.dims)) continue;
+        best.push({ record, hamming: binaryHammingDistance(query.binary, record.binary) });
+      }
+      // 每批只保留全局前 budget 名。旧候选在前，稳定排序后同距离仍按原行序，
+      // 等价于全表排序再截取，且不会在最后一次让出后又同步排序十万条记录。
+      best.sort((a, b) => a.hamming - b.hamming);
+      if (best.length > budget) best.length = Math.floor(budget);
+    },
+    candidates: () => best.map(({ record }) => record),
+  };
+}
+
+function refineCandidates(
+  queryNorm: Float32Array,
+  candidates: readonly QuantizedVectorRecord[],
+  topK: number,
+): VectorHit[] {
+  const scored: VectorHit[] = [];
   for (const candidate of candidates) {
-    if (candidate.dims !== queryNorm.length) continue;
+    if (!validQuantizedVector(candidate, queryNorm.length)) continue;
     const cosine = scoreInt8Cosine(queryNorm, candidate.scale, candidate.int8);
-    if (cosine > 0.05) {
+    if (Number.isFinite(cosine) && cosine > 0.05) {
       scored.push({ chunkId: candidate.chunkId, score: cosine });
     }
   }

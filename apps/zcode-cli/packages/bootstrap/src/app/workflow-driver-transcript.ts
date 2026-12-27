@@ -47,6 +47,7 @@ export async function seedActorSession(
     runtime: AgentRuntime;
     seed: ActorSessionSeed;
     sessionId: SessionId;
+    assertOpen: () => void;
   },
 ): Promise<void> {
   const { journaledSessionId, runtime, seed, sessionId } = input;

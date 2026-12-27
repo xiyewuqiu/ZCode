@@ -3,6 +3,7 @@ import {
   SESSION_RESIDENT_OWNER_REVOKED_FAULT,
   SESSION_RESIDENT_READONLY_FAULT,
   sessionResidentWorkspaceKey,
+  type SessionResidentSubscribeOptions,
   type SessionResidentWorkspaceTarget,
 } from "@zcode/shared/session-resident";
 
@@ -20,9 +21,10 @@ export function workspaceFieldsOf(target: SessionResidentWorkspaceTarget): {
   workspacePath: string;
   workspaceIdentity?: string;
 } {
+  const workspaceIdentity = target.workspaceIdentity?.trim();
   return {
     workspacePath: target.workspacePath,
-    ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
+    ...(workspaceIdentity ? { workspaceIdentity } : {}),
   };
 }
 
@@ -43,16 +45,12 @@ export function stripTrustedCarrier(params: Record<string, unknown>): Record<str
 export function withTrustedCarrier(
   params: Record<string, unknown>,
   connectionId: string,
-  capabilities: {
-    workflowRunDeltas?: boolean;
-    pluginDiscoveryUi?: boolean;
-    historyFirst?: boolean;
-  } = {},
+  capabilities: SessionResidentSubscribeOptions = {},
 ): Record<string, unknown> {
   const copy = stripTrustedCarrier(params);
   copy["__zcodeTrustedV4Connection"] = {
     connectionId,
-    clientMode: "desktop-continuous",
+    clientMode: capabilities.clientMode ?? "desktop-continuous",
     ...(capabilities.workflowRunDeltas === true ? { workflowRunDeltas: true } : {}),
     ...(capabilities.pluginDiscoveryUi === true ? { pluginDiscoveryUi: true } : {}),
     ...(capabilities.historyFirst === true ? { historyFirst: true } : {}),

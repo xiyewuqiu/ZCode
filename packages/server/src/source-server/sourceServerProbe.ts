@@ -132,9 +132,12 @@ export async function probeSourceServer(
   // Bug 原因：冷启动曾串行/并发创建多个 SSH channel 读取环境、安装、release、version、status；
   // 串行会超出 10 秒预算，并发又会在首次握手期触发 Bad packet length。一个只读 POSIX channel
   // 同时给三种 Backend 使用，既保留 Adapter 合同，也把 probe 收敛为单次远端 round-trip。
-  const result = await collectCommand(
-    await backend.exec(buildSourceServerProbeCommand(options.includeReleaseIdentity === true)),
-  );
+    const result = await collectCommand(
+      await backend.exec(buildSourceServerProbeCommand(options.includeReleaseIdentity === true)),
+      undefined,
+      context.signal,
+    );
+
   if (result.exitCode !== 0) {
     // Bug 原因：Docker 的 `docker exec` 在 daemon 不可用时也只是退出码 1，与远端脚本失败无法区分，
     // docker CLI 的报错被当成远端环境检查失败；socket 无权限时还被原因文本归成“没有容器写入权限”。

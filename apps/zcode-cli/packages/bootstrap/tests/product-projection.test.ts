@@ -13,7 +13,20 @@ import type {
   TraceId,
   TurnId,
 } from "@zcode/contracts";
-import { HookEventName, SessionEventType, ModelErrorCode } from "@zcode/contracts";
+import {
+  createMessageId,
+  createPartId,
+  createSessionId,
+  EventReducer,
+  HookEventName,
+  SessionEventType,
+  ModelErrorCode,
+  type MessageWithParts,
+  type TokenUsageInfo,
+} from "@zcode/contracts";
+import { zcodeMessageWithPartsSchema } from "@zcode/shared";
+import { mapMessageWithParts } from "../src/zcode-protocol/message-mapper.js";
+import { mapSessionEvent, resolveSessionContextUsage } from "../src/zcode-protocol/session-mapper.js";
 import type {
   ConversationDelta,
   ConversationSnapshot,
@@ -131,6 +144,453 @@ function inputTextAppends(deltas: readonly ConversationDelta[]): string[] {
     delta.op === "row.delta" && delta.path === "inputText" ? [delta.append] : [],
   );
 }
+
+describe("主轮缓存观测投影", () => {
+  const cacheObservation = {
+    providerId: "test",
+    modelId: "model",
+    fingerprint: "0123456789abcdef",
+    previousFingerprint: "0123456789abcdef",
+    fingerprintChanged: false,
+    coldSinceLastTurn: false,
+    expectedCacheableTokens: 75,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 40,
+    providerReportedCache: true,
+    cacheMiss: true,
+    stableSystemTokens: 50,
+    toolTokens: 20,
+    prefixMessageTokens: 5,
+    toolCount: 2,
+    prefixMessageCount: 1,
+  };
+  const usage = { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 40 };
+  const payload = {
+    querySource: "main_turn",
+    content: "done",
+    stopReason: "end_turn",
+    usage,
+    cacheHit: {
+      ...usage,
+      hitRate: 0,
+      latestHitRate: 0,
+      hitRateRequestCount: 1,
+      totalInputTokens: 100,
+      totalCacheReadTokens: 0,
+      totalCacheWriteTokens: 40,
+    },
+    cacheObservation,
+  };
+
+  const sessionID = createSessionId("session-1");
+  const assistant = (cache: TokenUsageInfo["cache"], input = 100): MessageWithParts => {
+    const id = createMessageId();
+    const tokens = { input, output: 0, reasoning: 0, cache };
+    return {
+      info: {
+        id, sessionID, role: "assistant", parentID: createMessageId(),
+        time: { created: 1 }, mode: "build", agent: "test", cost: 0,
+        path: { cwd: ".", root: "." }, tokens,
+      },
+      parts: [{
+        id: createPartId(), sessionID, messageID: id, type: "step-finish",
+        reason: "stop", cost: 0, tokens,
+      }],
+    };
+  };
+
+  it("旧协议白名单保留数值，不泄露来源或单次观测，也不修改内部事实", () => {
+    const counters = { read: 0, write: 40, reported: "both" as const };
+    const message = assistant(counters);
+    const mapped = zcodeMessageWithPartsSchema.parse(mapMessageWithParts(message));
+    expect(mapped.info).toMatchObject({ tokens: { cache: { read: 0, write: 40 } } });
+    expect(mapped.parts[0]).toMatchObject({ tokens: { cache: { read: 0, write: 40 } } });
+    expect(counters.reported).toBe("both");
+    const event = new EventLog().push(SessionEventType.ModelComplete, payload);
+    expect(mapSessionEvent(event).payload).not.toHaveProperty("cacheObservation");
+    expect(mapSessionEvent(event).payload).toHaveProperty("cacheHit", payload.cacheHit);
+    expect(event.payload).toHaveProperty("cacheObservation", cacheObservation);
+  });
+
+  it("冷恢复只统计完整样本，缺报与无水位压缩不复活旧诊断", () => {
+    const projection = { ...new EventReducer().reduce([]), contextWindow: 1000, contextUsed: 0 };
+    const restore = (...messages: MessageWithParts[]) =>
+      resolveSessionContextUsage({ projection, messages });
+    const legacy = assistant({ read: 80, write: 10 });
+    const zero = assistant({ read: 0, write: 0, reported: "both" });
+    const incomplete = [
+      assistant({ read: 0, write: 10 }),
+      assistant({ read: 80, write: 0 }),
+      assistant({ read: 0, write: 0, reported: "read" }),
+      assistant({ read: 0, write: 10, reported: "write" }),
+      assistant({ read: 0, write: 0, reported: "none" }, 0),
+      assistant({ read: 95, write: 10, reported: "both" }),
+    ];
+    for (const item of incomplete) {
+      expect(restore(legacy, item)).toMatchObject({ used: 100 });
+      expect(restore(legacy, item)?.cache).toBeUndefined();
+    }
+    const id = createMessageId();
+    const summary: MessageWithParts = {
+      info: { id, sessionID, role: "user", time: { created: 2 }, agent: "test", summary: { diffs: [] } },
+      parts: [{
+        id: createPartId(), sessionID, messageID: id, type: "compaction", auto: true,
+        compactBoundary: {
+          boundaryId: "boundary", trigger: "auto", preCompactTokenCount: 100,
+          summarizedMessageCount: 1, summaryMessageIds: [id], traceId: "trace" as TraceId,
+        },
+      }],
+    };
+    expect(restore(legacy, summary)?.cache).toBeUndefined();
+    expect(restore(legacy, ...incomplete, summary, zero)?.cache).toMatchObject({
+      hitRateRequestCount: 2, hitRate: 0.4, latestHitRate: 0, totalInputTokens: 200,
+    });
+  });
+
+  it("拒绝跨会话和已关闭轮次的迟到响应，旧协议只推进水位", () => {
+    const log = new EventLog();
+    basicTurnEvents(log);
+    const { projection } = runAll(log.events);
+    const before = projection.getSnapshot().usage;
+    projection.applyEvent(log.push(SessionEventType.ModelComplete, payload, { turnId: "turn-1" }));
+    projection.applyEvent(new EventLog("other").push(SessionEventType.ModelComplete, payload));
+    expect(projection.getSnapshot().usage).toEqual(before);
+    projection.applyEvent(log.push(SessionEventType.ModelComplete, { ...payload, querySource: undefined }));
+    const current = projection.getSnapshot().usage.contextWindow;
+    expect(current?.usedTokens).toBe(100);
+    expect(current?.cache).toBeUndefined();
+    expect(current?.cacheObservation).toBeUndefined();
+  });
+
+  it("实测零和完全缺报都优先于迟到种子，只有合成占位接受补齐", () => {
+    const log = new EventLog();
+    log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 1000 });
+    const seed = {
+      contextWindow: {
+        usedTokens: 100, maxTokens: 1000, autoCompactThresholdTokens: null, cache: payload.cacheHit,
+      },
+    };
+    const { projection } = runAll(log.events);
+    const readZero = { ...cacheObservation, cacheWriteTokens: undefined };
+    projection.applyEvent(log.push(SessionEventType.ModelComplete, {
+      ...payload, cacheHit: undefined, cacheObservation: readZero, usage: { cacheReadTokens: 0 },
+    }));
+    projection.seedUsage(seed);
+    expect(projection.getSnapshot().usage.contextWindow).toMatchObject({
+      usedTokens: 0, cacheObservation: { cacheReadTokens: 0 },
+    });
+    projection.applyEvent(log.push(SessionEventType.ModelComplete, {
+      querySource: "main_turn", content: "", stopReason: "end_turn",
+    }));
+    projection.seedUsage(seed);
+    const current = projection.getSnapshot().usage.contextWindow;
+    expect(current?.usedTokens).toBe(0);
+    expect(current?.cacheObservation).toBeUndefined();
+    expect(current?.cache).toBeUndefined();
+
+    const cold = new ProductProjection("session-1", "cold");
+    cold.beginHydrationReplay();
+    cold.applyHydrationEvent(log.push(SessionEventType.ModelComplete, {
+      querySource: "main_turn", content: "", stopReason: "end_turn",
+      usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    }));
+    cold.completeHydrationReplay();
+    cold.seedUsage(seed);
+    expect(cold.getSnapshot().usage.contextWindow).toEqual(seed.contextWindow);
+  });
+
+  it("只上报写入时无需旧聚合；容量未知仍保持空窗口", () => {
+    const log = new EventLog();
+    log.push(SessionEventType.SessionCreated, { mode: "default" });
+    const writeOnly = {
+      ...payload,
+      usage: { inputTokens: 100, cacheWriteTokens: 40 },
+      cacheHit: undefined,
+      cacheObservation: { ...cacheObservation, cacheReadTokens: undefined, cacheMiss: false },
+    };
+    log.push(SessionEventType.ModelComplete, writeOnly);
+    const { projection } = runAll(log.events);
+    expect(projection.getSnapshot().usage.contextWindow).toBeNull();
+    projection.applyEvent(
+      log.push(SessionEventType.ModelComplete, { ...writeOnly, contextWindow: 1000 }),
+    );
+    const snapshot = conversationSnapshotSchema.parse(projection.getSnapshot());
+    const contextWindow = snapshot.usage.contextWindow;
+    expect(contextWindow?.cache).toBeUndefined();
+    expect(contextWindow?.cacheObservation?.cacheWriteTokens).toBe(40);
+    expect(contextWindow?.cacheObservation?.cacheReadTokens).toBeUndefined();
+    expect(contextWindow?.cacheObservation?.cacheMiss).toBe(false);
+  });
+
+  it("逐次核对实测字段：坏观测不拖垮快照，缺报不借用旧读写或聚合", () => {
+    const log = new EventLog();
+    log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 1000 });
+    log.push(SessionEventType.ModelComplete, payload);
+    const { projection } = runAll(log.events);
+    const deliver = (request: unknown) => {
+      const before = projection.getSnapshot();
+      const deltas = projection.applyEvent(log.push(SessionEventType.ModelComplete, request));
+      const after = conversationSnapshotSchema.parse(projection.getSnapshot());
+      for (const profile of [DELIVERY_PROFILES.continuous, DELIVERY_PROFILES.replayable]) {
+        const delivered = coalesceConversationDeltas(filterConversationDeltasForProfile(deltas, profile));
+        expect(applyConversationDeltas(before, delivered).usage).toEqual(after.usage);
+      }
+      return after.usage.contextWindow;
+    };
+
+    const partial = deliver({ ...payload, usage: { inputTokens: 80, cacheWriteTokens: 40 } });
+    expect(partial?.usedTokens).toBe(80);
+    expect(partial).not.toHaveProperty("cacheObservation");
+    expect(partial).not.toHaveProperty("cache");
+    const badEstimate = deliver({
+      ...payload,
+      cacheObservation: { ...cacheObservation, expectedCacheableTokens: 76 },
+    });
+    expect(badEstimate?.cache).toEqual(payload.cacheHit);
+    expect(badEstimate).not.toHaveProperty("cacheObservation");
+
+    const writeOnly = { ...cacheObservation, cacheReadTokens: undefined, cacheMiss: false };
+    const invalidRead = deliver({
+      ...payload,
+      usage: { ...usage, cacheReadTokens: 0.5 },
+      cacheObservation: writeOnly,
+    });
+    expect(invalidRead?.cacheObservation).toMatchObject({ cacheWriteTokens: 40, cacheMiss: false });
+    expect(invalidRead).not.toHaveProperty("cache");
+    const readZero = deliver({
+      ...payload,
+      usage: { cacheReadTokens: 0 },
+      cacheObservation: { ...cacheObservation, cacheWriteTokens: undefined },
+    });
+    expect(readZero).toMatchObject({ usedTokens: 0, cacheObservation: { cacheReadTokens: 0, cacheMiss: true } });
+    expect(readZero).not.toHaveProperty("cache");
+    expect(projection.getSnapshot().usage.cumulative).toMatchObject({
+      inputTokens: 380, cacheReadTokens: 0, cacheWriteTokens: 160,
+    });
+  });
+
+  it("快照与两种交付的增量保留实测零；旁路不覆盖，下一主轮缺失不沿用", () => {
+    const log = new EventLog();
+    log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 1000 });
+    log.push(SessionEventType.TurnStarted, { turnNumber: 1, input: "hi" }, { turnId: "t" });
+    log.push(SessionEventType.ModelComplete, payload, { turnId: "t" });
+    // 上一轮的迟到请求不能把当前窗口降级为未上报或污染累计。
+    log.push(
+      SessionEventType.ModelComplete,
+      { ...payload, cacheObservation: undefined },
+      { turnId: "previous-turn" },
+    );
+    log.push(
+      SessionEventType.ModelComplete,
+      { ...payload, querySource: "session_title", cacheObservation: undefined },
+      { turnId: "t" },
+    );
+    const { projection, deltasPerEvent, snapshots } = runAll(log.events);
+    const snapshot = conversationSnapshotSchema.parse(projection.getSnapshot());
+    expect(snapshot.usage.contextWindow?.cacheObservation).toEqual(cacheObservation);
+    expect(snapshot.usage.contextWindow?.cache).toEqual(payload.cacheHit);
+    expect(snapshot.usage.cumulative.inputTokens).toBe(100);
+    for (const profile of [DELIVERY_PROFILES.continuous, DELIVERY_PROFILES.replayable]) {
+      const delivered = coalesceConversationDeltas(
+        filterConversationDeltasForProfile(deltasPerEvent.flat(), profile),
+      );
+      expect(applyConversationDeltas(snapshots[0]!, delivered).usage).toEqual(snapshot.usage);
+    }
+    const deltas = projection.applyEvent(
+      log.push(
+        SessionEventType.ModelComplete,
+        {
+          querySource: "main_turn",
+          content: "next",
+          stopReason: "end_turn",
+          usage: { inputTokens: 80 },
+        },
+        { turnId: "t" },
+      ),
+    );
+    const latest = applyConversationDeltas(snapshot, deltas).usage.contextWindow;
+    expect(latest?.usedTokens).toBe(80);
+    expect(latest).not.toHaveProperty("cacheObservation");
+    expect(latest).not.toHaveProperty("cache");
+  });
+
+  it.each([
+    { providerId: "other", modelId: "model", contextWindow: 1000 },
+    { providerId: "test", modelId: "other", contextWindow: undefined },
+  ])("切换 $providerId/$modelId 即清旧缓存，调档和同一模型变更容量不清", ({ contextWindow, ...next }) => {
+    const log = new EventLog();
+    const original = { providerId: "test", modelId: "model" };
+    const breakdown = [{ source: "messages", chars: 10 }];
+    log.push(SessionEventType.ModelSelected, { modelSelection: original, contextWindow: 500 });
+    log.push(SessionEventType.ModelComplete, { ...payload, contextUsageBreakdown: breakdown });
+    log.push(SessionEventType.ModelSelected, {
+      modelSelection: { ...original, options: { reasoningLevel: "high" } }, contextWindow: 1000,
+    });
+    const { projection } = runAll(log.events);
+    projection.applyEvent(new EventLog("foreign").push(SessionEventType.ModelSelected, {
+      modelSelection: next, contextWindow: null,
+    }));
+    const before = projection.getSnapshot();
+    expect(before.usage.contextWindow).toMatchObject({ maxTokens: 1000, cacheObservation, cache: payload.cacheHit });
+    const deltas = projection.applyEvent(log.push(SessionEventType.ModelSelected, {
+      modelSelection: next, contextWindow,
+    }));
+    const snapshot = conversationSnapshotSchema.parse(projection.getSnapshot());
+    expect(snapshot.usage.contextWindow).toEqual({
+      usedTokens: 100, maxTokens: 1000, autoCompactThresholdTokens: null, breakdown,
+    });
+    expect(snapshot.usage.cumulative).toEqual(before.usage.cumulative);
+    for (const profile of [DELIVERY_PROFILES.continuous, DELIVERY_PROFILES.replayable]) {
+      const delivered = coalesceConversationDeltas(filterConversationDeltasForProfile(deltas, profile));
+      expect(applyConversationDeltas(before, delivered).usage).toEqual(snapshot.usage);
+    }
+  });
+
+  it("切模前的在途请求只结算用量，不回滚新窗口；新请求按执行身份校验，不按选择器猜测", () => {
+    const log = new EventLog();
+    const original = { providerId: "test", modelId: "model" };
+    const next = { providerId: "test", modelId: "next" };
+    const request = { ...original, querySource: "main_turn", messages: [] };
+    log.push(SessionEventType.ModelSelected, { modelSelection: original, contextWindow: 1000 });
+    log.push(SessionEventType.ModelRequest, request);
+    log.push(SessionEventType.ModelSelected, { modelSelection: next, contextWindow: 2000 });
+    log.push(SessionEventType.ModelRequest, { ...request, ...next, querySource: "session_title" });
+    log.push(SessionEventType.ModelComplete, { ...payload, querySource: "session_title" });
+    log.push(SessionEventType.ModelComplete, { ...payload, contextWindow: 1000 });
+    const { projection } = runAll(log.events);
+    const before = projection.getSnapshot();
+    expect(before.usage.contextWindow).toEqual({
+      usedTokens: 100, maxTokens: 2000, autoCompactThresholdTokens: null,
+    });
+    expect(before.usage.cumulative).toMatchObject({ inputTokens: 100, cacheWriteTokens: 40 });
+    // 新的 execution override 可以与选择器不同。相同读写量也不能证明旧诊断属于本请求。
+    projection.applyEvent(log.push(SessionEventType.ModelRequest, request));
+    projection.applyEvent(log.push(SessionEventType.ModelComplete, payload));
+    expect(projection.getSnapshot().usage.contextWindow?.cacheObservation).toEqual(cacheObservation);
+    projection.applyEvent(log.push(SessionEventType.ModelRequest, { ...request, ...next }));
+    projection.applyEvent(log.push(SessionEventType.ModelComplete, payload));
+    const after = conversationSnapshotSchema.parse(projection.getSnapshot());
+    expect(after.usage.contextWindow).not.toHaveProperty("cacheObservation");
+    expect(after.usage.contextWindow?.cache).toEqual(payload.cacheHit);
+  });
+
+  it("旧快照只有聚合也能恢复，非法聚合不能破坏水位或伪造请求观测", () => {
+    const legacy = { ...usage, hitRate: 0 };
+    const restore = (cache: typeof legacy) => {
+      const projection = new ProductProjection("session-1", "cold");
+      projection.seedUsage({
+        contextWindow: {
+          usedTokens: 100, maxTokens: 1000, autoCompactThresholdTokens: null, cache, cacheObservation,
+        },
+      });
+      return conversationSnapshotSchema.parse(projection.getSnapshot()).usage.contextWindow;
+    };
+    expect(restore(legacy)).toEqual({
+      usedTokens: 100, maxTokens: 1000, autoCompactThresholdTokens: null, cache: legacy,
+    });
+    for (const cache of [
+      { ...legacy, hitRate: 1.1 }, { ...legacy, inputTokens: 0 }, { ...legacy, cacheReadTokens: -1 },
+    ]) {
+      expect(restore(cache)).toEqual({ usedTokens: 100, maxTokens: 1000, autoCompactThresholdTokens: null });
+    }
+  });
+
+  it.each([undefined, 0, 20])("成功压缩清理旧诊断但保留累计，压缩后水位 %s", (tokens) => {
+    const log = new EventLog();
+    log.push(SessionEventType.SessionCreated, { mode: "default", contextWindow: 1000 });
+    log.push(SessionEventType.ModelComplete, payload);
+    const marker = { messageId: "m1", operationId: "op1", trigger: "auto", display: "separator" };
+    log.push(SessionEventType.CompactStarted, { ...marker, status: "started" });
+    log.push(SessionEventType.CompactFailed, { ...marker, status: "interrupted" });
+    log.push(SessionEventType.CompactCompleted, {
+      ...marker,
+      operationId: "op2",
+      messageId: "m2",
+      status: "skipped",
+    });
+    log.push(SessionEventType.CompactStarted, {
+      ...marker, operationId: "op3", messageId: "m3", status: "retrying", postCompactTokenCount: 88,
+    });
+    const { projection } = runAll(log.events);
+    const before = projection.getSnapshot();
+    expect(before.usage.contextWindow?.cacheObservation).toEqual(cacheObservation);
+    const deltas = projection.applyEvent(
+      log.push(SessionEventType.CompactCompleted, {
+        ...marker,
+        operationId: "op3",
+        messageId: "m3",
+        status: "completed",
+        postCompactTokenCount: tokens,
+      }),
+    );
+    const after = applyConversationDeltas(before, deltas).usage;
+    expect(after.contextWindow?.cacheObservation).toBeUndefined();
+    expect(after.contextWindow?.cache).toBeUndefined();
+    expect(after.cumulative).toEqual(before.usage.cumulative);
+    expect(after.contextWindow?.usedTokens).toBe(tokens ?? 100);
+    projection.applyEvent(log.push(SessionEventType.ModelComplete, payload));
+    const newer = projection.getSnapshot().usage;
+    projection.applyEvent(log.push(SessionEventType.CompactCompleted, {
+      ...marker, operationId: "op3", messageId: "m3", status: "completed", postCompactTokenCount: tokens,
+    }));
+    expect(projection.getSnapshot().usage).toEqual(newer);
+  });
+});
+
+describe("团队成员投影边界", () => {
+  const team = {
+    coordinatorSessionId: "session-1", branchGeneration: 1, taskId: "a",
+    ownedTaskCount: 2, source: "history" as const,
+  };
+  const child = {
+    childSessionId: "child", agentId: "a", subagentType: "reviewer", title: "Review", team,
+  };
+
+  it("目录种子只接受当前协调者和对应任务，重算 parked 不丢无行成员或授予控制", () => {
+    const projection = new ProductProjection("session-1", "cold");
+    projection.seedSubagents({
+      childSessionIds: ["child", "other", "ended"], revision: 1,
+      running: [
+        { ...child, status: "running", stopControl: { taskId: "a", executionId: "old" } },
+        { ...child, childSessionId: "other", status: "running", team: { ...team, coordinatorSessionId: "other" } },
+      ],
+      ended: [{
+        ...child, childSessionId: "ended", status: "success", summary: "done", endedAt: 1,
+        team: { ...team, taskId: "wrong" },
+      }],
+    });
+    const before = projection.getSnapshot().subagents!;
+    expect(before.running[0]?.stopControl).toBeUndefined();
+    expect(before.running[1]?.team).toBeUndefined();
+    expect(before.ended?.[0]?.team).toBeUndefined();
+    projection.applyEvent(new EventLog().push(SessionEventType.BackgroundTaskUpdated, {
+      taskId: "a", taskKind: "subagent", toolName: "Agent", childSessionId: "child",
+      parked: true, status: "running",
+    }));
+    const state = projection.getSnapshot().subagents!;
+    expect(state.running.find((item) => item.childSessionId === "child")).toMatchObject({ parked: true, team });
+    expect(state.endedTotal).toBe(1);
+    expect(state.ended?.[0]?.summary).toBe("done");
+  });
+
+  it("resume 后旧执行的文本和终态不能污染新执行，结束后摘要不再追加", () => {
+    const log = new EventLog();
+    const first = { agentId: "a", taskId: "a", childSessionId: "child", executionId: "r1" };
+    const next = { ...first, executionId: "r2", resumed: true };
+    log.push(SessionEventType.SubagentSpawned, first);
+    log.push(SessionEventType.SubagentStopped, { ...first, status: "completed" });
+    log.push(SessionEventType.SubagentSpawned, { ...next, description: "new" });
+    log.push(SessionEventType.SubagentMessage, { ...first, message: "stale" });
+    log.push(SessionEventType.SubagentStopped, { ...first, status: "completed" });
+    const { projection } = runAll(log.events);
+    const row = () => projection.getSnapshot().rows.window.find((item) => item.kind === "subagent");
+    expect(row()).toMatchObject({ status: "running", summaryText: "new" });
+    projection.applyEvent(log.push(SessionEventType.SubagentStopped, { ...next, status: "completed", result: "done" }));
+    projection.applyEvent(log.push(SessionEventType.SubagentMessage, { ...next, message: "late" }));
+    expect(row()).toMatchObject({ status: "success", summaryText: "done" });
+    expect(projection.getSnapshot().subagents?.ended?.[0]?.summary).toBe("done");
+  });
+});
 
 // ── A 组：基础 turn 生命周期 ──
 

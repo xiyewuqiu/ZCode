@@ -96,4 +96,5 @@ export {
   readPendingTaskDraft,
   readComposerWorkspaceScope,
 } from "@/v4/composer/composerDraftStore.js";
+export { ensureAgentV4ConnectionHandshake } from "./v4/agentV4ConnectionHandshake.js";
 export { generateMobileDeviceFingerprint, setStreamClientId } from "./lib/streamClientId.js";

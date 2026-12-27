@@ -58,10 +58,10 @@ type UseTuiKeyboardControlsOptions = {
   abortControllerRef: MutableRefObject<AbortController | undefined>;
   approvalQueue: ApprovalPrompt[];
   busy: boolean;
-  cancelEnhancement: () => void;
+  cancelEnhancement: () => boolean;
   copyCurrentSelection: () => boolean;
   draftValue: string;
-  enhancing: boolean;
+  isEnhancing: () => boolean;
   workflowExpansion?: TuiWorkflowExpansionControls;
   filteredEffortOptions: readonly TuiEffortOption[];
   filteredModeOptions: readonly TuiModeOption[];
@@ -104,7 +104,7 @@ export function useTuiKeyboardControls({
   cancelEnhancement,
   copyCurrentSelection,
   draftValue,
-  enhancing,
+  isEnhancing,
   workflowExpansion,
   filteredEffortOptions,
   filteredModeOptions,
@@ -145,6 +145,8 @@ export function useTuiKeyboardControls({
     useCallback(
       (key: KeyEvent) => {
         if (key.eventType === "release") return;
+        // 已由焦点控件消费的 Esc 不得再落入全局取消链，长按也不能连带中断主会话。
+        if (key.name === "escape" && (key.eventType === "repeat" || ("defaultPrevented" in key && key.defaultPrevented))) return;
 
         if (readOnlyView) {
           resetCtrlCExitGuard(ctrlCExitGuardRef.current);
@@ -213,6 +215,12 @@ export function useTuiKeyboardControls({
             return;
           }
 
+          // 已选文本仍优先复制；否则第一次中断只撤销增强，不清空原稿，也不退出会话。
+          if (cancelEnhancement()) {
+            resetCtrlCExitGuard(ctrlCExitGuardRef.current);
+            return;
+          }
+
           if (shouldClearPromptDraftOnCtrlC(draftValue)) {
             resetCtrlCExitGuard(ctrlCExitGuardRef.current);
             setDraftValue("");
@@ -253,12 +261,13 @@ export function useTuiKeyboardControls({
           }
         }
 
-        // 提示词增强：Windows/Linux 终端统一用 Ctrl+P（TUI 没有既有 Meta+P 约定）。
-        // 优先级在复制/中断/侧栏快捷键之后，且在补全菜单、文件 mention 面板、选择面板
-        // （上面已提前 return）与输入历史导航之前；这些面板打开时绝不劫持按键。
+        // 提示词增强归编辑器，不抢补全菜单的按键；增强中的 Ctrl+P 不应交给文本框移动光标。
         if (key.name === "p" && key.ctrl && !key.meta && !key.shift) {
+          if (isEnhancing()) {
+            consumeKey(key);
+            return;
+          }
           if (
-            !enhancing &&
             draftValue.trim().length > 0 &&
             !fileMentionActive &&
             !modelSelection &&
@@ -270,14 +279,6 @@ export function useTuiKeyboardControls({
             startEnhancement();
             return;
           }
-        }
-
-        // 增强进行中 Esc 必须取消增强：提前到 @mention 面板/补全菜单处理之前，
-        // 避免 delta 文本里的 @ 触发 mention 面板后 Esc 被面板吃掉。
-        if (key.name === "escape" && enhancing) {
-          consumeKey(key);
-          cancelEnhancement();
-          return;
         }
 
         // Mode switching belongs to the composer, including while @ suggestions
@@ -335,6 +336,8 @@ export function useTuiKeyboardControls({
             setStatus("Slash suggestions dismissed.");
             return;
           }
+          // 已消费 Esc 的菜单只关闭自身；否则先同步结算增强，不能继续中断同屏运行的会话。
+          if (cancelEnhancement()) return;
           if (busy) {
             abortControllerRef.current?.abort();
             setStatus("Pausing current output...");
@@ -419,7 +422,7 @@ export function useTuiKeyboardControls({
         cancelEnhancement,
         copyCurrentSelection,
         draftValue,
-        enhancing,
+        isEnhancing,
         effortSelection,
         filteredEffortOptions,
         filteredModeOptions,

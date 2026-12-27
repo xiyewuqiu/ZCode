@@ -41,6 +41,8 @@ export interface EscalationHost {
   readonly deps: AgentRuntimeWorkflowDriverDeps;
   readonly sessions: ReadonlyMap<string, SessionState>;
   readonly qidToSession: Map<string, SessionState>;
+  /** 旧 driver 被 resume 替换后，迟到工具调用不得再停驻问题或写事件。 */
+  ownsExecution(): boolean;
   /** 取下一个 per-run 单调的升级序号（qid 的第二段）。 */
   nextEscalationSeq(): number;
   record(event: RunEvent): void;
@@ -59,6 +61,7 @@ export function respondToParkedEscalation(
   qid: string,
   answer: string,
 ): boolean {
+  if (!host.ownsExecution()) return false;
   const state = host.qidToSession.get(qid);
   if (state === undefined) return false;
   const deferred = state.pendingEscalations.get(qid);
@@ -125,8 +128,15 @@ export function makeSessionEscalatePort(
   return {
     escalate: (request: EscalateQuestionRequest): Promise<WorkflowEscalateOutcome> => {
       const state = host.sessions.get(sessionId);
-      if (state === undefined || state.currentInstance === undefined) {
-        // 无在飞 ask：问题无处停驻。不停驻、不悬挂（与 submit 的同名守卫同一条论证）。
+      if (
+        !host.ownsExecution() ||
+        state === undefined ||
+        state.currentInstance === undefined ||
+        state.cancelled ||
+        state.accepted
+      ) {
+        // 取消/接受后的迟到 escalate 没有听众；若继续 park，withdraw 已经跑完且永远没人 resolve，
+        // 会把一个无效问题永久留在注册表和模型 turn 里。
         return Promise.resolve({
           kind: "refused",
           reason: "no_active_ask",

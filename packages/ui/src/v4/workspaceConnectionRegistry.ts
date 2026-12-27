@@ -7,7 +7,10 @@
 // - agentService 换代：远程条目保持 layer/transport 身份并单向切换最新 proxy；
 //   本地 __base__ 用新 service 重建条目。
 import type { IZCodeAgentService } from "@zcode/services";
-import { createAgentConversationTransport } from "@/v4/agentConversationTransport.js";
+import {
+  createAgentConversationTransport,
+  resolveAgentConversationWorkspace,
+} from "@/v4/agentConversationTransport.js";
 import { remoteAgentServiceGeneration } from "@/lib/remoteAgentServiceGeneration.js";
 import { ReplaceableConversationTransport } from "@/v4/replaceableConversationTransport.js";
 import { SessionDataLayer } from "@/v4/sessionDataLayer.js";
@@ -71,14 +74,15 @@ export interface WorkspaceConnectionLease {
 interface RegistryEntry {
   key: string;
   agentService: WorkspaceConnectionAgentService;
-  agentServiceGeneration: number;
+  /** 代理对象可被同一 endpoint 的新 attachment 复用，不能只比较对象身份。 */
+  isCurrent: () => boolean;
+  /** 只封本代物理连接，不取消执行端已受理的命令。 */
+  lifetime: AbortController;
   transport: ConversationTransport;
-  replaceableTransport: ReplaceableConversationTransport | null;
   layer: SessionDataLayer;
   refCount: number;
   keepWarmTimer: ReturnType<typeof setTimeout> | null;
-  /** 本地 service 换代后被移出注册表的旧条目：末位 lease release 时立即 dispose。 */
-  stale: boolean;
+  disposed: boolean;
 }
 
 const registry = new Map<string, RegistryEntry>();
@@ -89,21 +93,28 @@ export const LOCAL_WORKSPACE_CONNECTION_ENDPOINT = "__base__";
 /** 引用归零后延迟释放窗口（ms）；与 SessionDataLayer keep-warm 同标度。 */
 export const WORKSPACE_CONNECTION_KEEP_WARM_MS = 30_000;
 
-/** 注册表条目键 = endpoint + workspaceKey（同 workspaceKey 不同 endpoint 不共用）。 */
+/** 连接复用键 = endpoint + workspace identity（identity 优先，否则 path）。 */
 export function buildWorkspaceConnectionKey(scope: WorkspaceConnectionScope): string {
   const workspaceKey = scope.workspaceIdentity?.trim() || scope.workspacePath;
-  return `${scope.remoteSessionId ?? LOCAL_WORKSPACE_CONNECTION_ENDPOINT} ${workspaceKey}`;
+  const endpoint = scope.remoteSessionId?.trim() || LOCAL_WORKSPACE_CONNECTION_ENDPOINT;
+  return JSON.stringify([endpoint, workspaceKey]);
 }
 
 function disposeEntry(entry: RegistryEntry): void {
+  if (entry.disposed) return;
+  entry.disposed = true;
   if (entry.keepWarmTimer !== null) {
     clearTimeout(entry.keepWarmTimer);
     entry.keepWarmTimer = null;
   }
+  entry.lifetime.abort();
   entry.layer.dispose();
 }
 
 function releaseEntry(entry: RegistryEntry): void {
+  // Lease release 自身幂等；这里再挡一层，避免旧 entry 已被 keep-warm/换代清场后
+  // 迟到 cleanup 把 refCount 减成负数并重新挂一枚永远没人清理的 timer。
+  if (entry.disposed || entry.refCount <= 0) return;
   entry.refCount -= 1;
   if (entry.refCount > 0) {
     logger.lifecycle.info("v4 workspace connection lease released", {
@@ -115,7 +126,7 @@ function releaseEntry(entry: RegistryEntry): void {
     });
     return;
   }
-  if (entry.stale) {
+  if (registry.get(entry.key) !== entry) {
     // 已被换代移出注册表：没有新消费者会再命中它，立即清场。
     disposeEntry(entry);
     logger.lifecycle.info("v4 stale workspace connection disposed", {
@@ -128,11 +139,16 @@ function releaseEntry(entry: RegistryEntry): void {
     return;
   }
   // 关 pane ≠ 停 session：延迟退订，防布局抖动期间反复建连/退订。
-  entry.keepWarmTimer = setTimeout(() => {
-    if (registry.get(entry.key) === entry) {
-      registry.delete(entry.key);
-    }
-    entry.layer.dispose();
+  const timer = setTimeout(() => {
+    if (
+      entry.disposed ||
+      entry.refCount !== 0 ||
+      entry.keepWarmTimer !== timer ||
+      registry.get(entry.key) !== entry
+    ) return;
+    registry.delete(entry.key);
+    entry.keepWarmTimer = null;
+    disposeEntry(entry);
     logger.lifecycle.info("v4 workspace connection keep-warm expired", {
       event: "v4.workspace_connection.keep_warm_expired",
       key: entry.key,
@@ -141,6 +157,7 @@ function releaseEntry(entry: RegistryEntry): void {
       status: "completed",
     });
   }, WORKSPACE_CONNECTION_KEEP_WARM_MS);
+  entry.keepWarmTimer = timer;
   logger.lifecycle.info("v4 workspace connection lease released", {
     event: "v4.workspace_connection.release",
     keepWarmMs: WORKSPACE_CONNECTION_KEEP_WARM_MS,
@@ -162,12 +179,16 @@ export function acquireWorkspaceConnection(
   agentService: WorkspaceConnectionAgentService,
   createLocalMediaPreviewUrl?: (path: string) => string,
 ): WorkspaceConnectionLease {
-  const key = buildWorkspaceConnectionKey(scope);
-  const existing = registry.get(key);
+  const binding = resolveAgentConversationWorkspace(agentService, scope);
+  const { workspace } = binding;
+  const key = buildWorkspaceConnectionKey(workspace);
+  // 快照留屏期间可能仍握着失联代理。它既不能借同键的新租约发送，也不能占住新连接的键。
+  const registered = registry.get(key);
   const incomingServiceGeneration = remoteAgentServiceGeneration(agentService);
-  const isRemote =
-    (scope.remoteSessionId ?? LOCAL_WORKSPACE_CONNECTION_ENDPOINT) !==
-    LOCAL_WORKSPACE_CONNECTION_ENDPOINT;
+  const isRemote = Boolean(workspace.remoteSessionId || workspace.workspaceIdentity);
+  const current = binding.isCurrent() && (!isRemote || !registered ||
+    incomingServiceGeneration >= remoteAgentServiceGeneration(registered.agentService));
+  const existing = current ? registered : undefined;
   let entry: RegistryEntry;
   if (existing && (existing.agentService === agentService || isRemote)) {
     existing.refCount += 1;
@@ -190,32 +211,41 @@ export function acquireWorkspaceConnection(
       // 本地 __base__ service 换代：旧条目失效移出；
       // 无人持有则立即清场，有人持有则由其末位 release 清场。
       registry.delete(key);
-      existing.stale = true;
+      existing.lifetime.abort();
       if (existing.refCount <= 0) {
         disposeEntry(existing);
       }
     }
-    const initialTransport = createAgentConversationTransport(agentService, {
-      workspacePath: scope.workspacePath,
-      ...(scope.workspaceIdentity ? { workspaceIdentity: scope.workspaceIdentity } : {}),
-      ...(createLocalMediaPreviewUrl ? { createLocalMediaPreviewUrl } : {}),
-    });
-    const replaceableTransport = isRemote
+    const lifetime = new AbortController();
+    // 旧视图的 effect 仍会 acquire。只封物理连接，让订阅按正常错误路径失败；
+    // 直接 dispose layer 会在挂载时同步抛错，连断开提示都无法渲染。
+    if (!current) lifetime.abort();
+    const initialTransport = createAgentConversationTransport(
+      agentService,
+      {
+        ...workspace,
+        ...(createLocalMediaPreviewUrl && !isRemote ? { createLocalMediaPreviewUrl } : {}),
+      },
+      lifetime.signal,
+    );
+    const transport = isRemote
       ? new ReplaceableConversationTransport(initialTransport)
-      : null;
-    const transport = replaceableTransport ?? initialTransport;
+      : initialTransport;
     entry = {
       key,
       agentService,
-      agentServiceGeneration: incomingServiceGeneration,
+      isCurrent: binding.isCurrent,
+      lifetime,
       transport,
-      replaceableTransport,
-      layer: new SessionDataLayer({ transport }),
+      layer: new SessionDataLayer({
+        transport,
+        currentConnection: () => entry.isCurrent() ? entry.lifetime.signal : null,
+      }),
       refCount: 1,
       keepWarmTimer: null,
-      stale: false,
+      disposed: false,
     };
-    registry.set(key, entry);
+    if (current) registry.set(key, entry);
     logger.lifecycle.info("v4 workspace connection created", {
       event: "v4.workspace_connection.created",
       isRemote,
@@ -235,26 +265,28 @@ export function acquireWorkspaceConnection(
       if (
         released ||
         !isRemote ||
-        entry.stale ||
-        entry.agentService === agentService ||
-        incomingServiceGeneration <= entry.agentServiceGeneration
+        entry.disposed ||
+        registry.get(key) !== entry ||
+        !binding.isCurrent() ||
+        (entry.agentService === agentService && entry.isCurrent()) ||
+        incomingServiceGeneration < remoteAgentServiceGeneration(entry.agentService)
       ) {
         return;
       }
       // acquire 会在 React render 中执行；若此处同步 replace，会经
       // runtimeRestart listener 更新外部 store 并发起 RPC。租约只捕获候选 service，
       // 由 Provider 在 commit 阶段显式激活，同时保持 generation 单向切换。
-      if (!entry.replaceableTransport) {
+      if (!(entry.transport instanceof ReplaceableConversationTransport)) {
         throw new Error("远程 conversation registry 条目缺少可换代 transport");
       }
+      const lifetime = new AbortController();
+      const next = createAgentConversationTransport(agentService, workspace, lifetime.signal);
+      // 先封旧请求，再切换 attachment 判据，最后才广播重连；同代其他 pane 激活时即为 no-op。
+      entry.lifetime.abort();
+      entry.lifetime = lifetime;
       entry.agentService = agentService;
-      entry.agentServiceGeneration = incomingServiceGeneration;
-      entry.replaceableTransport.replace(
-        createAgentConversationTransport(agentService, {
-          workspacePath: scope.workspacePath,
-          ...(scope.workspaceIdentity ? { workspaceIdentity: scope.workspaceIdentity } : {}),
-        }),
-      );
+      entry.isCurrent = binding.isCurrent;
+      entry.transport.replace(next);
     },
     release: () => {
       if (released) return;

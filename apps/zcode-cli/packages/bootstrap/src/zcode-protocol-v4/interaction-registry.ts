@@ -1,20 +1,6 @@
-// v4 交互应答登记表（原生化，resolveInteraction）。
-//
-// 背景：conversation-product-protocol 的权限/AskUserQuestion 是「反向请求」——CLI 经
-// context.requestClient 把请求推给客户端并 await 应答。旧客户端用 RPC RESPONSE 应答
-// （resolveClientRequest 按 server-N id 收口）。v4 客户端不回 RPC response，而是发一条
-// 前向 `resolveInteraction` COMMAND（先到先得，晚到 noop）。
-//
-// 本登记表是两条应答路径的汇合点：interaction-broker 发起反向请求时按业务 requestId
-// （= v4 的 interactionId）注册一个 deferred，并让 requestClient 与该 deferred 竞态；
-// v4 命令面（handlers/interaction-background.ts）拿到 resolveInteraction 后经本表
-// resolve 对应 deferred，broker 侧的 Promise.race 立即用 v4 应答收口、abort 掉悬空的
-// 反向 RPC。
-//
-// 分层：本表只做「按 id 找到 deferred 并投递应答」，不懂 permission/userInput 的 schema
-// 差异——broker 注册时自带各自的 resolve 回调（闭包已知 kind），本表对应答体透明。
-// 归属：本文件是 v4 原生基础设施（放 v4 目录），旧目录（broker/server）import 本文件
-// 合法（依赖方向只允许 旧目录 → v4 目录）。
+// 反向 RPC 与 V4 命令共享同一登记；旧 RPC 的完成、撤销和倒计时都按登记引用裁决。
+// 仅 broker 负责具体应答映射。旧协议目录依赖 V4，不能反向引用。
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ASK_USER_QUESTION_E2E_CLOCK_SCALE_ENV } from "@zcode/shared";
 
 export type V4InteractionAnswer = {
@@ -29,6 +15,8 @@ export type V4InteractionAnswer = {
 
 export const ASK_USER_QUESTION_HIDDEN_GRACE_MS = 60_000;
 export const ASK_USER_QUESTION_AUTO_RESOLUTION_MS = 300_000;
+const SETTLED_INTERACTION_RETENTION_MS = 300_000;
+const MAX_SETTLED_INTERACTIONS = 512;
 export interface V4InteractionRegistryOptions {
   hiddenGraceMs?: number;
   autoResolutionMs?: number;
@@ -64,10 +52,50 @@ export type V4InteractionAutoResolution =
       snoozedAt: number;
     };
 
+export type V4InteractionResolution =
+  | { status: "resolved" }
+  | { status: "alreadyResolved" }
+  | {
+      status: "rejected";
+      reasonCode:
+        | "fault.command.interactionRejected.sessionMismatch"
+        | "fault.command.interactionRejected.ownerMismatch"
+        | "fault.command.interactionRejected.turnMismatch"
+        | "fault.command.interactionRejected.expired"
+        | "fault.command.interactionRejected.cancelled"
+        | "fault.command.interactionRejected.fullAccessPending"
+        | "fault.command.interactionRejected.pluginDiscoveryUiRequired";
+    };
+
+export type V4InteractionRejectionReason = Extract<
+  V4InteractionResolution,
+  { status: "rejected" }
+>["reasonCode"];
+
+export interface V4InteractionResolveContext {
+  sessionId?: string | null;
+  clientId?: string | null;
+  turnId?: string | null;
+  pluginDiscoveryUi?: boolean;
+}
+
 export interface V4InteractionRegistrationOptions {
   sessionId: string;
+  /** The turn that owns this approval. Missing means a legacy session-scoped interaction. */
+  turnId?: string;
+  /** The client that owns the approval card. `ownerId`/`owner` are compatibility aliases for embedders. */
+  ownerClientId?: string;
+  ownerId?: string;
+  owner?: string;
+  /** Absolute CLI-clock expiry. Expired entries are removed and cannot be answered. */
+  expiresAt?: number;
+  /** Direct callers can bind cancellation without keeping a second registry of disposers. */
+  signal?: AbortSignal;
   kind: "askUserQuestion" | "pluginInstall" | "other";
   fullAccess?: (mode: "guarded" | "yolo") => Promise<void>;
+  toolCallId?: string;
+  isCurrent?: () => boolean;
+  restoreAutoResolution?: () => Promise<V4InteractionAutoResolution | undefined>;
   initialAutoResolution?: V4InteractionAutoResolution;
   onAutoResolutionUpdated?: (state: V4InteractionAutoResolution) => void | Promise<void>;
 }
@@ -76,25 +104,116 @@ interface RegisteredInteraction {
   /** broker 侧回调：把 v4 answer 映射成对应 schema 的应答并 resolve 反向请求。 */
   resolve: (answer: V4InteractionAnswer) => void;
   options?: V4InteractionRegistrationOptions;
+  generation: symbol;
+  signal: AbortSignal;
+  ready: boolean;
   autoResolution?: V4InteractionAutoResolution;
-  /**
-   * AskUserQuestion 注册时固化的计时资格。关闭后永久置 false，重新开启不会追溯旧问题。
-   */
-  fullAccessPending?: Promise<void>;
+  fullAccessPending?: PromiseWithResolvers<V4InteractionResolution>;
+  /** 授权失败才允许同代已到达的 RPC 收口；成功、撤销和换代均丢弃它。 */
+  afterGrantFailure?: () => void;
+  onRevoked?: (reason: "cancelled" | "expired") => void;
+  /** AskUserQuestion 注册时固化的计时资格。关闭后永久置 false，重新开启不会追溯旧问题。 */
   autoResolutionEligible: boolean;
   visibleTimer?: ReturnType<typeof setTimeout>;
   deadlineTimer?: ReturnType<typeof setTimeout>;
-  token: symbol;
+  expirationTimer?: ReturnType<typeof setTimeout>;
+  abortListener?: () => void;
+}
+
+interface SettledInteraction {
+  generation: symbol;
+  status: "resolved" | "cancelled" | "expired";
+  sessionId?: string;
+  turnId?: string;
+  ownerClientId?: string;
+  kind?: V4InteractionRegistrationOptions["kind"];
+  settledAt: number;
+}
+
+function ownerOf(options?: V4InteractionRegistrationOptions): string | undefined {
+  return options?.ownerClientId ?? options?.ownerId ?? options?.owner;
+}
+
+function rejectedLifecycle(status: "cancelled" | "expired"): V4InteractionResolution {
+  return { status: "rejected", reasonCode: `fault.command.interactionRejected.${status}` };
+}
+
+interface LegacyCompletion {
+  status: SettledInteraction["status"];
+  deliver: () => void;
 }
 
 export class V4InteractionRegistry {
   private readonly pending = new Map<string, RegisteredInteraction>();
+  private readonly draining = new Set<{ sessionId: string }>();
+  /**
+   * 保留短暂的结算 tombstone。仅靠 pending Map 无法区分「未知/重复」与「旧 owner 或
+   * 旧 turn 的迟到回复」；短 tombstone 让后者可以拒绝，同时不改变未知 ID 的幂等 no-op 语义。
+   */
+  private readonly settled = new Map<string, SettledInteraction>();
   private readonly queuesBySession = new Map<string, string[]>();
   private readonly hiddenGraceMs: number;
   private readonly autoResolutionMs: number;
   private readonly now: () => number;
   private askUserQuestionAutoResolutionEnabled = true;
   private interactionPreferenceCommandApplied = false;
+  private connection = new AbortController();
+  private readonly ingress = new AsyncLocalStorage<{
+    signal: AbortSignal;
+    interactionId?: string;
+    generation?: symbol;
+    turnId?: string;
+  }>();
+
+  /** 只有 stdio server 在挂载和关闭 sink 时推进连接代，不能把某个应答端的 clientId 当成 Host。 */
+  attachConnection(): void {
+    const previous = this.connection;
+    previous.abort(new Error("Protocol interaction owner replaced"));
+    if (this.connection === previous) this.connection = new AbortController();
+  }
+
+  disconnectConnection(error: Error): void {
+    this.connection.abort(error);
+  }
+
+  /** 在首个 await 前固定真实连接。Inbox 校验会重建信封，不能靠给 wire 塞私有字段传递代次。 */
+  runWithInteractionOwner<T>(command: unknown, run: () => T): T {
+    const signal = this.connection.signal;
+    if (
+      typeof command !== "object" || command === null || !("type" in command) ||
+      (command.type !== "resolveInteraction" && command.type !== "snoozeInteractionAutoResolution") ||
+      !("payload" in command) || typeof command.payload !== "object" || command.payload === null ||
+      !("interactionId" in command.payload) || typeof command.payload.interactionId !== "string"
+    ) {
+      return this.ingress.run({ signal }, run);
+    }
+    // 只捕获可答时的代号，不能让等待中的命令保活旧 listener，或在恢复完成后借用应答权。
+    const interactionId = command.payload.interactionId;
+    const entry = this.pending.get(interactionId);
+    const settled = this.settled.get(interactionId);
+    const generation = entry?.ready ? entry.generation : settled?.generation;
+    const turnId = entry?.options?.turnId ?? settled?.turnId;
+    return this.ingress.run({ signal, interactionId, generation, turnId }, run);
+  }
+
+  commandBinding(interactionId: string): { turnId?: string; rejection?: V4InteractionRejectionReason } {
+    const scope = this.ingress.getStore();
+    if (!scope) return {};
+    if (scope.signal.aborted || scope.signal !== this.connection.signal) {
+      return { rejection: "fault.command.interactionRejected.ownerMismatch" };
+    }
+    const current = this.pending.get(interactionId) ?? this.settled.get(interactionId);
+    if (scope.interactionId !== interactionId || (current && current.generation !== scope.generation)) {
+      return { rejection: "fault.command.interactionRejected.cancelled" };
+    }
+    return { turnId: scope.turnId };
+  }
+
+  /** scope 可来自较早启动的工具链。旧链即便在重挂后才发起审批，也只能看到已撤销的信号。 */
+  bindOwnerSignal(signal?: AbortSignal): AbortSignal {
+    const owner = this.ingress.getStore()?.signal ?? this.connection.signal;
+    return signal && signal !== owner ? AbortSignal.any([owner, signal]) : owner;
+  }
 
   constructor(options: V4InteractionRegistryOptions = {}) {
     this.hiddenGraceMs = options.hiddenGraceMs ?? ASK_USER_QUESTION_HIDDEN_GRACE_MS;
@@ -102,128 +221,276 @@ export class V4InteractionRegistry {
     this.now = options.now ?? Date.now;
   }
 
-  /**
-   * broker 发起反向请求时注册。返回注销函数（broker 在 finally 里调用，无论走 v4 还是
-   * RPC-response 收口都清理，防泄漏）。同一 interactionId 重注册（reannounce 重发）覆盖
-   * 旧回调——旧的反向请求已被 broker 的 race/abort 作废，指向最新一次等待。
-   */
+  /** 返回值不带参数时只注销；带 RPC 结果时由原登记原子裁决是否允许投递。 */
   register(
     interactionId: string,
     resolve: (answer: V4InteractionAnswer) => void,
     options?: V4InteractionRegistrationOptions,
-  ): () => void {
+    onRevoked?: RegisteredInteraction["onRevoked"],
+  ): ((legacy?: LegacyCompletion) => void) & { ready?: Promise<void> } {
+    const signal = this.bindOwnerSignal(options?.signal);
     const previous = this.pending.get(interactionId);
-    const token = Symbol(interactionId);
-    if (previous) {
-      this.clearTimers(previous);
+    // 已断线的旧请求可能晚于重连登记抵达；不能先替换当前代再发现它已被撤销。
+    const remaining = options?.expiresAt === undefined ? undefined : options.expiresAt - this.now();
+    const cancelled = signal.aborted || options?.isCurrent?.() === false;
+    if (cancelled || (remaining !== undefined && remaining <= 0)) {
+      const reason = cancelled ? "cancelled" : "expired";
+      if (!previous && !this.settled.has(interactionId)) {
+        this.recordSettled(interactionId, options, reason);
+      }
+      onRevoked?.(reason);
+      return () => undefined;
     }
+
+    // 只允许同一问题重报沿用倒计时。裸 ID 复用时旧问题的 deadline 不能替新审批作答。
+    const reannounced = previous && !previous.signal.aborted &&
+      previous.options?.sessionId === options?.sessionId &&
+      previous.options?.turnId === options?.turnId &&
+      previous.options?.toolCallId === options?.toolCallId &&
+      previous.options?.kind === options?.kind &&
+      ownerOf(previous.options) === ownerOf(options)
+      ? previous
+      : undefined;
+    // 先替换登记再通知旧 broker；abort 监听器可同步重入，不能让它看到仍能应答的旧代。
+    if (previous) this.release(previous, "cancelled");
+    this.settled.delete(interactionId);
     const entry: RegisteredInteraction = {
+      generation: Symbol(),
+      signal,
+      ready: false,
       resolve,
       options,
-      token,
+      onRevoked,
       autoResolutionEligible:
-        previous?.autoResolutionEligible ??
-        (options?.kind === "askUserQuestion" ? this.askUserQuestionAutoResolutionEnabled : false),
-      ...(previous?.autoResolution || options?.initialAutoResolution
-        ? { autoResolution: previous?.autoResolution ?? options?.initialAutoResolution }
+        reannounced?.autoResolutionEligible ??
+        (options?.kind === "askUserQuestion" && this.askUserQuestionAutoResolutionEnabled),
+      ...(options?.kind === "askUserQuestion"
+        ? { autoResolution: reannounced?.autoResolution ?? options.initialAutoResolution }
         : {}),
     };
+    if (previous && !reannounced) {
+      this.removeFromSessionQueue(interactionId, previous.options?.sessionId, false);
+    }
     this.pending.set(interactionId, entry);
-    if (options && !previous) {
+    if (options && !reannounced) {
       const queue = this.queuesBySession.get(options.sessionId) ?? [];
       queue.push(interactionId);
       this.queuesBySession.set(options.sessionId, queue);
     }
-    if (options) {
-      if (entry.autoResolution) {
-        if (options.kind === "askUserQuestion" && !entry.autoResolutionEligible) {
-          void this.convertToSnoozed(entry);
-        } else {
-          this.resumeAutoResolution(interactionId, entry);
-        }
-      } else {
-        this.activateHead(options.sessionId);
-      }
+    entry.abortListener = () => this.remove(interactionId, entry, "cancelled");
+    signal.addEventListener("abort", entry.abortListener, { once: true });
+    if (remaining !== undefined) {
+      entry.expirationTimer = setTimeout(() => this.remove(interactionId, entry, "expired"), remaining);
     }
-    return () => {
-      const current = this.pending.get(interactionId);
-      if (!current || current.token !== token) return;
-      this.remove(interactionId, current);
+    previous?.onRevoked?.("cancelled");
+    if (previous?.options && !reannounced) this.activateHead(previous.options.sessionId);
+
+    // 旧 RPC 的 abort 可同步重入；问题读取还可能乱序返回。先占位，完成后只开放本代。
+    const activate = (restored?: V4InteractionAutoResolution) => {
+      if (this.invalidateIfNeeded(interactionId, entry)) return;
+      entry.ready = true;
+      entry.autoResolution ??= restored;
+      if (entry.autoResolution && !entry.autoResolutionEligible) void this.convertToSnoozed(entry);
+      if (options) this.activateHead(options.sessionId);
     };
+    let ready: Promise<void> | undefined;
+    if (options?.kind === "askUserQuestion" && options.restoreAutoResolution && !entry.autoResolution &&
+        !this.invalidateIfNeeded(interactionId, entry)) {
+      ready = this.withSessionWork(options.sessionId, options.restoreAutoResolution).then(activate);
+    } else {
+      activate();
+    }
+
+    const unregister = (legacy?: LegacyCompletion): void => {
+      // 不能按裸 ID 注销或放行：重连后旧 RPC 也可能正常返回 allow。
+      if (this.invalidateIfNeeded(interactionId, entry)) return;
+      if (legacy && entry.fullAccessPending) {
+        entry.afterGrantFailure = () => unregister(legacy);
+        return;
+      }
+      if (legacy) delete entry.onRevoked;
+      const status = legacy?.status ?? (entry.fullAccessPending ? "cancelled" : "resolved");
+      this.remove(interactionId, entry, status);
+      legacy?.deliver();
+    };
+    return unregister;
+  }
+
+  /** v4 命令面必须带 session/client 身份；内部自动收口沿用当前登记的归属。 */
+  resolveWithContext(
+    interactionId: string,
+    answer: V4InteractionAnswer,
+    context: V4InteractionResolveContext = {},
+  ): V4InteractionResolution {
+    this.pruneSettled();
+    const entry = this.pending.get(interactionId);
+    if (!entry) return this.resolutionForSettled(interactionId, context);
+    const rejection = this.validateContext(entry.options, context);
+    if (rejection) return { status: "rejected", reasonCode: rejection };
+    if (this.expireIfDue(interactionId, entry)) return rejectedLifecycle("expired");
+    if (entry.fullAccessPending) {
+      return {
+        status: "rejected",
+        reasonCode: "fault.command.interactionRejected.fullAccessPending",
+      };
+    }
+    // 先删再 resolve：resolve 可能同步触发 broker finally 的注销，避免重入下重复投递。
+    this.remove(interactionId, entry, "resolved");
+    entry.resolve(answer);
+    return { status: "resolved" };
   }
 
   /**
-   * v4 resolveInteraction 命令收口：投递应答给等待中的 broker deferred。
+   * v4 resolveInteraction 命令收口：投递应答给等待中的反向请求（interaction-broker 的 race deferred）。
    * 返回是否命中——未命中（已被应答/已注销/未知 id）时命令面按幂等成功收口
    * （proto.alreadyResolved 语义，多端先到先得，晚到应答无害）。
    */
   resolve(
     interactionId: string,
     answer: V4InteractionAnswer,
-    expectedSessionId?: string | null,
+    expectedSessionId?: string | null | V4InteractionResolveContext,
     pluginDiscoveryUi = false,
+    expectedTurnId?: string | null,
+    expectedOwnerClientId?: string | null,
   ): boolean {
-    const entry = this.pending.get(interactionId);
-    if (!entry || entry.fullAccessPending) return false;
-    // 交互 ID 可由工具行得知。只有支持卡片的同会话输入才能消费 resolver，旧端不能代为批准/跳过。
-    if (
-      entry.options?.kind === "pluginInstall" &&
-      (!pluginDiscoveryUi || entry.options.sessionId !== expectedSessionId)
-    )
-      return false;
-    if (
-      expectedSessionId !== undefined &&
-      entry.options?.sessionId &&
-      entry.options.sessionId !== expectedSessionId
-    )
-      return false;
-    // 先删再 resolve：resolve 可能同步触发 broker finally 的注销，避免重入下重复投递。
-    this.remove(interactionId, entry);
-    entry.resolve(answer);
-    return true;
+    const context =
+      expectedSessionId !== null && typeof expectedSessionId === "object"
+        ? { ...expectedSessionId, ...(pluginDiscoveryUi ? { pluginDiscoveryUi: true } : {}) }
+        : {
+            sessionId: expectedSessionId,
+            pluginDiscoveryUi,
+            ...(expectedTurnId === undefined ? {} : { turnId: expectedTurnId }),
+            ...(expectedOwnerClientId === undefined ? {} : { clientId: expectedOwnerClientId }),
+          };
+    return this.resolveWithContext(interactionId, answer, context).status === "resolved";
   }
 
   /** 带权限副作用的应答只对已登记的同 session 能力开放；失败保留请求供重试。 */
+  async resolvePermissionModeWithContext(
+    interactionId: string,
+    context: V4InteractionResolveContext,
+    mode: "guarded" | "yolo",
+  ): Promise<V4InteractionResolution> {
+    this.pruneSettled();
+    const entry = this.pending.get(interactionId);
+    if (!entry) return this.resolutionForSettled(interactionId, context);
+    const rejection = this.validateContext(entry.options, context);
+    if (rejection) return { status: "rejected", reasonCode: rejection };
+    if (context.sessionId == null) {
+      return { status: "rejected", reasonCode: "fault.command.interactionRejected.sessionMismatch" };
+    }
+    if (this.expireIfDue(interactionId, entry)) return rejectedLifecycle("expired");
+    if (entry.fullAccessPending) {
+      const result = await entry.fullAccessPending.promise;
+      // 并发请求共享失败或撤销，但不能复制首次授权的 resolvedBy 凭据。
+      return result.status === "resolved" ? { status: "alreadyResolved" } : result;
+    }
+    // 先占位再同步进入 claimResponse，防止 broker 重入。命令可先被撤销，真实提交独立排空。
+    const grant = Promise.withResolvers<V4InteractionResolution>();
+    entry.fullAccessPending = grant;
+    try {
+      void this.withSessionWork(context.sessionId, () => this.commitPermissionMode(interactionId, entry, mode))
+        .then(grant.resolve, grant.reject);
+      return await grant.promise;
+    } finally {
+      delete entry.fullAccessPending;
+      // 成功或撤销在 release 已丢弃暂存应答；只有失败才让 RPC 接着裁决。
+      const resume = entry.afterGrantFailure;
+      delete entry.afterGrantFailure;
+      resume?.();
+    }
+  }
+
+  private async commitPermissionMode(
+    interactionId: string,
+    entry: RegisteredInteraction,
+    mode: "guarded" | "yolo",
+  ): Promise<V4InteractionResolution> {
+    if (!entry.options?.fullAccess) {
+      throw new Error("Full access is not supported for this interaction");
+    }
+    await entry.options.fullAccess(mode);
+    // 等待持久化期间可能断线、换代或越过截止点，定时器也可能尚未得到执行机会。
+    if (this.pending.get(interactionId) !== entry) return rejectedLifecycle("cancelled");
+    if (this.expireIfDue(interactionId, entry)) return rejectedLifecycle("expired");
+    this.remove(interactionId, entry, "resolved");
+    entry.resolve({ optionId: "allowOnce" });
+    return { status: "resolved" };
+  }
+
+  /** 带权限副作用的旧 API；命令面使用上面的上下文版本。 */
   async resolvePermissionMode(
     interactionId: string,
     sessionId: string,
     mode: "guarded" | "yolo",
+    expectedTurnId?: string | null,
+    expectedOwnerClientId?: string | null,
   ): Promise<boolean> {
-    const entry = this.pending.get(interactionId);
-    if (!entry) return false;
-    if (entry.options?.sessionId !== sessionId || !entry.options.fullAccess) {
-      throw new Error("Full access is not supported for this interaction");
+    const result = await this.resolvePermissionModeWithContext(
+      interactionId,
+      {
+        sessionId,
+        ...(expectedTurnId === undefined ? {} : { turnId: expectedTurnId }),
+        ...(expectedOwnerClientId === undefined ? {} : { clientId: expectedOwnerClientId }),
+      },
+      mode,
+    );
+    if (result.status === "rejected") {
+      // legacy broker 的布尔结果只表示是否投递；断线注销仍然是未投递。
+      if (result.reasonCode === "fault.command.interactionRejected.cancelled") return false;
+      if (result.reasonCode === "fault.command.interactionRejected.sessionMismatch") {
+        throw new Error("Full access is not supported for this interaction");
+      }
+      throw new Error(result.reasonCode);
     }
-    if (entry.fullAccessPending) {
-      await entry.fullAccessPending;
-      // 并发请求共享事务，但只有取得应答权的命令能证明本端授权。
-      return false;
-    }
-    const operation = entry.options.fullAccess(mode);
-    entry.fullAccessPending = operation;
-    try {
-      await operation;
-      if (this.pending.get(interactionId) !== entry) return false;
-      this.remove(interactionId, entry);
-      entry.resolve({ optionId: "allowOnce" });
-      return true;
-    } finally {
-      delete entry.fullAccessPending;
-    }
+    return result.status === "resolved";
   }
 
   /** 首次有效操作永久暂停当前 AskUserQuestion 的自动结束；重复/迟到调用为 noop。 */
-  async snoozeAutoResolution(interactionId: string): Promise<boolean> {
+  async snoozeAutoResolution(
+    interactionId: string,
+    expectedSessionId?: string | null,
+    expectedTurnId?: string | null,
+    expectedOwnerClientId?: string | null,
+  ): Promise<boolean> {
     const entry = this.pending.get(interactionId);
+    // ID 在进程内寻址，旁路控制和普通应答一样，不能仅凭 ID 操作另一会话的倒计时。
     if (
-      !entry?.options ||
-      entry.options.kind !== "askUserQuestion" ||
+      entry?.options?.kind !== "askUserQuestion" ||
+      this.validateContext(entry.options, {
+        sessionId: expectedSessionId,
+        turnId: expectedTurnId,
+        clientId: expectedOwnerClientId,
+      }) ||
+      this.expireIfDue(interactionId, entry) ||
       !entry.autoResolution ||
       entry.autoResolution.state === "snoozed"
     ) {
       return false;
     }
     await this.convertToSnoozed(entry);
+    return true;
+  }
+
+  /**
+   * 取消并回收交互。工具/turn 终止方应调用这个入口，而不是只清 UI；它会清理
+   * auto-resolution 与 expiry timer，并留下短暂 tombstone 拒绝迟到回复。
+   */
+  cancel(
+    interactionId: string,
+    expectedSessionId?: string | null,
+    expectedTurnId?: string | null,
+    expectedOwnerClientId?: string | null,
+  ): boolean {
+    const entry = this.pending.get(interactionId);
+    if (!entry) return false;
+    const rejection = this.validateBinding(entry.options, {
+      sessionId: expectedSessionId,
+      turnId: expectedTurnId,
+      clientId: expectedOwnerClientId,
+    });
+    if (rejection) return false;
+    this.remove(interactionId, entry, "cancelled");
     return true;
   }
 
@@ -267,8 +534,22 @@ export class V4InteractionRegistry {
     return this.pending.has(interactionId);
   }
 
-  /** Resident 回收判定：该 session 是否仍有等待用户应答的交互（去激活会让应答落空）。 */
+  /** 应答权与资源占用分开：注销不能证明之前发出的授权或恢复读写已经结束。 */
+  async withSessionWork<T>(sessionId: string, run: () => Promise<T>): Promise<T> {
+    // 每次工作独立占位，旧代 finally 不得清掉同 ID 新代的在途事实。
+    const work = { sessionId };
+    this.draining.add(work);
+    try {
+      return await run();
+    } finally {
+      this.draining.delete(work);
+    }
+  }
+
   hasPendingForSession(sessionId: string): boolean {
+    for (const work of this.draining) {
+      if (work.sessionId === sessionId) return true;
+    }
     for (const entry of this.pending.values()) {
       if (entry.options?.sessionId === sessionId) return true;
     }
@@ -314,12 +595,7 @@ export class V4InteractionRegistry {
     }
     const now = this.now();
     if (now >= autoResolution.deadlineAt) {
-      queueMicrotask(() => {
-        this.resolve(interactionId, {
-          action: "accept",
-          content: { answers: {} },
-        });
-      });
+      queueMicrotask(() => this.resolveDeadline(interactionId, entry));
       return;
     }
     if (autoResolution.state === "hiddenGrace" && now >= autoResolution.visibleAt) {
@@ -334,7 +610,7 @@ export class V4InteractionRegistry {
 
   private scheduleActiveAutoResolution(interactionId: string, entry: RegisteredInteraction): void {
     const autoResolution = entry.autoResolution;
-    if (!autoResolution || autoResolution.state === "snoozed") return;
+    if (this.pending.get(interactionId) !== entry || !autoResolution || autoResolution.state === "snoozed") return;
     const now = this.now();
     if (autoResolution.state === "hiddenGrace") {
       entry.visibleTimer = setTimeout(
@@ -355,14 +631,97 @@ export class V4InteractionRegistry {
       );
     }
     entry.deadlineTimer = setTimeout(
-      () => {
-        this.resolve(interactionId, {
-          action: "accept",
-          content: { answers: {} },
-        });
-      },
+      () => this.resolveDeadline(interactionId, entry),
       Math.max(0, autoResolution.deadlineAt - now),
     );
+  }
+
+  private resolveDeadline(interactionId: string, entry: RegisteredInteraction): void {
+    // clearTimeout 无法撤销恢复时已经排入的微任务；旧回调也不得消费同 ID 的新登记。
+    if (this.pending.get(interactionId) !== entry || entry.autoResolution?.state === "snoozed") return;
+    this.resolveWithContext(interactionId, { action: "accept", content: { answers: {} } }, {
+      sessionId: entry.options?.sessionId,
+      turnId: entry.options?.turnId,
+      clientId: ownerOf(entry.options),
+    });
+  }
+
+  private validateBinding(
+    options: V4InteractionRegistrationOptions | SettledInteraction | undefined,
+    context: V4InteractionResolveContext,
+  ): V4InteractionRejectionReason | undefined {
+    // 命令面带 sessionId 时，legacy 无 options 的裸登记不能冒充一个有归属的审批。
+    if (context.sessionId !== undefined && options?.sessionId !== context.sessionId) {
+      return "fault.command.interactionRejected.sessionMismatch";
+    }
+    const owner = options && "settledAt" in options ? options.ownerClientId : ownerOf(options);
+    if (owner !== undefined && owner !== context.clientId) {
+      return "fault.command.interactionRejected.ownerMismatch";
+    }
+    if ((options?.turnId ?? null) !== (context.turnId ?? null)) {
+      return "fault.command.interactionRejected.turnMismatch";
+    }
+    return undefined;
+  }
+
+  private validateContext(
+    options: V4InteractionRegistrationOptions | SettledInteraction | undefined,
+    context: V4InteractionResolveContext,
+  ): V4InteractionRejectionReason | undefined {
+    const rejection = this.validateBinding(options, context);
+    if (rejection) return rejection;
+    if (
+      options?.kind === "pluginInstall" &&
+      (!context.pluginDiscoveryUi || options.sessionId !== context.sessionId)
+    ) {
+      return "fault.command.interactionRejected.pluginDiscoveryUiRequired";
+    }
+    return undefined;
+  }
+
+  private resolutionForSettled(
+    interactionId: string,
+    context: V4InteractionResolveContext,
+  ): V4InteractionResolution {
+    const settled = this.settled.get(interactionId);
+    if (!settled) return { status: "alreadyResolved" };
+    const rejection = this.validateContext(settled, context);
+    if (rejection) return { status: "rejected", reasonCode: rejection };
+    return settled.status === "resolved" ? { status: "alreadyResolved" } : rejectedLifecycle(settled.status);
+  }
+
+  private recordSettled(
+    interactionId: string,
+    options: V4InteractionRegistrationOptions | undefined,
+    status: SettledInteraction["status"],
+  ): void {
+    this.settled.set(interactionId, {
+      status,
+      sessionId: options?.sessionId,
+      turnId: options?.turnId,
+      ownerClientId: ownerOf(options),
+      kind: options?.kind,
+      settledAt: this.now(),
+    });
+    this.pruneSettled();
+  }
+
+  private pruneSettled(): void {
+    const cutoff = this.now() - SETTLED_INTERACTION_RETENTION_MS;
+    for (const [interactionId, entry] of this.settled) {
+      if (entry.settledAt < cutoff) this.settled.delete(interactionId);
+    }
+    while (this.settled.size > MAX_SETTLED_INTERACTIONS) {
+      const oldest = this.settled.keys().next().value;
+      if (oldest === undefined) break;
+      this.settled.delete(oldest);
+    }
+  }
+
+  private expireIfDue(interactionId: string, entry: RegisteredInteraction): boolean {
+    if (entry.options?.expiresAt === undefined || entry.options.expiresAt > this.now()) return false;
+    this.remove(interactionId, entry, "expired");
+    return true;
   }
 
   private notifyAutoResolution(entry: RegisteredInteraction): void {
@@ -373,7 +732,8 @@ export class V4InteractionRegistry {
   private async convertToSnoozed(entry: RegisteredInteraction): Promise<void> {
     const autoResolution = entry.autoResolution;
     if (!autoResolution || autoResolution.state === "snoozed") return;
-    this.clearTimers(entry);
+    // 暂停的是自动应答，不是交互本身的有效期；否则过期问题会一直占住队首。
+    this.clearAutoResolutionTimers(entry);
     entry.autoResolution = {
       state: "snoozed",
       startedAt: autoResolution.startedAt,
@@ -382,17 +742,35 @@ export class V4InteractionRegistry {
     await entry.options?.onAutoResolutionUpdated?.(entry.autoResolution);
   }
 
-  private clearTimers(entry: RegisteredInteraction): void {
+  private clearAutoResolutionTimers(entry: RegisteredInteraction): void {
     if (entry.visibleTimer) clearTimeout(entry.visibleTimer);
     if (entry.deadlineTimer) clearTimeout(entry.deadlineTimer);
     delete entry.visibleTimer;
     delete entry.deadlineTimer;
   }
 
-  private remove(interactionId: string, entry: RegisteredInteraction): void {
+  private release(entry: RegisteredInteraction, status: SettledInteraction["status"]): void {
+    this.clearAutoResolutionTimers(entry);
+    if (entry.expirationTimer) clearTimeout(entry.expirationTimer);
+    if (entry.abortListener) entry.options?.signal?.removeEventListener("abort", entry.abortListener);
+    delete entry.afterGrantFailure;
+    if (status !== "resolved") entry.fullAccessPending?.resolve(rejectedLifecycle(status));
+  }
+
+  private remove(
+    interactionId: string,
+    entry: RegisteredInteraction,
+    settlement: SettledInteraction["status"],
+  ): void {
+    if (this.pending.get(interactionId) !== entry) return;
     this.pending.delete(interactionId);
-    this.clearTimers(entry);
-    const sessionId = entry.options?.sessionId;
+    this.release(entry, settlement);
+    this.recordSettled(interactionId, entry.options, settlement);
+    this.removeFromSessionQueue(interactionId, entry.options?.sessionId);
+    if (settlement !== "resolved") entry.onRevoked?.(settlement);
+  }
+
+  private removeFromSessionQueue(interactionId: string, sessionId?: string, activate = true): void {
     if (!sessionId) return;
     const queue = this.queuesBySession.get(sessionId);
     if (!queue) return;
@@ -402,6 +780,6 @@ export class V4InteractionRegistry {
       this.queuesBySession.delete(sessionId);
       return;
     }
-    this.activateHead(sessionId);
+    if (activate) this.activateHead(sessionId);
   }
 }

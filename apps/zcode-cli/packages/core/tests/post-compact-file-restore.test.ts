@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { ReadTextOutput } from "@zcode/contracts";
 import type { RuntimeMessageEntry } from "../src/agent/message-history.js";
+import { MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE } from "../src/compact/index.js";
 import {
   buildPostCompactFileRestore,
+  invalidateClearedReadViews,
   replaceReadFileStateAfterCompact,
   type PostCompactFileRead,
 } from "../src/runtime/helpers/compact-post-reminders.js";
@@ -153,6 +155,59 @@ describe("post-compact file restore", () => {
     expect(readFiles.mock.calls.map(([paths]) => paths)).toEqual([[unchangedFile]]);
   });
 
+  it("allows re-reading only cleared Read views and keeps later reads and writes authoritative", async () => {
+    const cleared = `${root}/cleared.ts`;
+    const visible = `${root}/visible.ts`;
+    const written = `${root}/written.ts`;
+    const state = createState([
+      entry(cleared, { sourceTool: "Read", mtimeMs: 3 }),
+      entry(visible, { sourceTool: "Read", mtimeMs: 2 }),
+      entry(written, { sourceTool: "Write", mtimeMs: 1 }),
+    ]);
+    const read = (file: string, content: string): RuntimeMessageEntry[] => [
+      { message: { role: "assistant", content: "", toolCalls: [{ id: "shared", name: "Read", input: { file_path: file } }] } },
+      { message: { role: "tool", toolCallId: "shared", toolName: "Read", content } },
+    ];
+    const preservedEntries = [
+      ...read(cleared, MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE),
+      ...read(cleared, READ_FILE_UNCHANGED_STUB),
+      ...read(visible, MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE),
+      ...read(written, MICROCOMPACT_CLEARED_TOOL_RESULT_MESSAGE),
+      ...read(visible, "actual content"),
+    ];
+    invalidateClearedReadViews(state, preservedEntries);
+    expect(state.get(createReadFileStatePathKey(cleared))?.isPartialView).toBe(true);
+    expect(state.get(createReadFileStatePathKey(visible))?.isPartialView).toBe(false);
+    expect(state.get(createReadFileStatePathKey(written))?.isPartialView).toBe(false);
+    const readFiles = vi.fn(perFile(async (filePath) => textRead(filePath, "restored")));
+    await buildPostCompactFileRestore({ preservedEntries, readFiles, readFileState: state });
+    expect(readFiles.mock.calls.map(([paths]) => paths)).toEqual([[cleared, written]]);
+  });
+
+  it("reuses only a complete, current restore pair for the same file, never the result alone", async () => {
+    const file = `${root}/same.ts`;
+    const other = `${root}/other.ts`;
+    const content = "same long file body ".repeat(300);
+    const readFiles = vi.fn(perFile(async (path) => textRead(path, content)));
+    const restore = (preservedEntries: RuntimeMessageEntry[], path = file) =>
+      buildPostCompactFileRestore({
+        preservedEntries,
+        readFiles,
+        readFileState: createState([entry(path, { sourceTool: "Read" })]),
+      });
+    const original = (await restore([])).entries;
+    expect(original).toHaveLength(2);
+    const repeated = await restore(original);
+    expect(readFiles).toHaveBeenCalledTimes(2);
+    expect(repeated.entries).toEqual([]);
+    expect(repeated.readFileStateEntries[0]?.content).toBe(content);
+    expect((await restore(original, other)).entries).toHaveLength(2);
+    expect((await restore(original.slice(1))).entries).toEqual(original);
+    const changed = { kind: "attachment" as const, content: "changed", metadata: { source: "resume_referenced_session_context" as const } };
+    expect((await restore([...original, original[0]!, changed])).entries).toEqual(original);
+    expect((await restore([original[0]!, { message: { role: "user", content } }, original[1]!])).entries).toEqual(original);
+  });
+
   it("selects the five newest records before reading and lets skipped files keep their slot", async () => {
     const live = (name: string, mtimeMs: number, readAtMs: number) =>
       entry(`${root}/src/${name}.ts`, { mtimeMs, readAt: new Date(readAtMs), sourceTool: "Read" });
@@ -291,6 +346,7 @@ describe("post-compact file restore paths and read state", () => {
             ],
           },
         },
+        { message: { role: "tool", toolCallId: "read-relative", toolName: "Read", content: "body" } },
       ],
       readFiles,
       readFileState: createState([entry(preservedFile, { sourceTool: "Read" })]),

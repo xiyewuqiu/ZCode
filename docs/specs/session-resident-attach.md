@@ -80,6 +80,7 @@ ReadonlyLease
 - 订阅 ACK：`v4ConversationSubscribeResultSchema`
 - resync 结果：`v4ConversationResyncResultSchema`
 - 物理帧：`conversationTopicWireCandidateSchema`（complete/fragment 原样透传，不重编码）
+- 订阅与双向 resync 携带的水位均复用 `conversationResyncParamsSchema` 的严格 `base`：非空 `logEpoch`、非负整数 `seq`，不接受额外键。首次订阅可省略，resync 显式传 `null` 表示不持有可恢复水位。
 
 消息类型：
 
@@ -113,6 +114,25 @@ ReadonlyLease
 `sessionResidentTakeoverInProgress`、`sessionResidentAlreadyOwner`、
 `sessionResidentOwnerBusy`（owner 仍有活跃执行）、
 `sessionResidentOwnerRevoked`（旧 owner 写所有权已被接管撤销）。
+
+### 3.1 空闲探测、释放与写租约信封（演进规格 §4.1，时序见 §13）
+
+- Main → Host：`ProbeHostIdle` / `CancelHostIdleProbe` 只带非空 `requestId`；Host → Main：`HostIdleResult` 带相同 `requestId` 与布尔 `idle`。取消仅作用于对应探测，过期回执无效。Host → CLI：`workspace/checkIdle` 严格接收 `{}`，严格返回 `{ idle: boolean }`。以上均为服务内部协议，未知或无效回执不能授权回收。
+- `acquire` 仅为写准入时带 `writeOnly: true`（不接受 `false`），已有其他 owner 时直接拒绝为只读，不建立只读订阅或唤醒 owner。缺省保留原订阅语义。
+- `acquire-result` / `takeover-result` 的成功 `owner` 分支可携带 `writeLeaseId`；`owner-takeover-request` 指向待撤销的旧租约，`owner-unavailable` / `owner-release` 回传当前非空租约。仅为读取旧信封允许缺省，不能据缺省字段推断新租约；readonly 和失败分支拒绝该字段，旧租约上报不得清除新 owner。
+- `session/releaseIdle` 入参复用严格的 `sessionLifecycleParamsSchema`，回执为严格的 `sessionReleaseIdleResultSchema`。这是针对已路由实例的原子请求，不是 `session-resident/release`（退订）、强停、删除或只读查询；不改变 v4 命令面。
+- 仅 `released: true` 可用作该次释放确认。验收覆盖 `ready` 但仍忙时返回 `false`、排空后确认、旧 CLI 不识别方法、断线和回执缺字段或多字段；后三类均不得推定已空闲或回退强停。接管仍须校验当前 owner/lease，不得复用迟到确认。
+
+### 3.2 只读订阅的可信端口与能力
+
+```text
+订阅 Host 的可信 attachment + clientHello → acquire.options → owner-subscribe.options
+  → owner 按 lease 绑定 clientMode 与能力 → 同一内部连接的订阅、只读查询与恢复
+```
+
+- `options.clientMode` 复用 v4 订阅的 `desktop-continuous | web-remote-replayable`，仅为兼容旧信封允许省略。新订阅从可信端口读取，不能由 Renderer 自报或按 owner 的端口推断；重挂必须按新 lease 绑定，不沿用旧连接权限。
+- 该订阅只透传已协商的 `workflowRunDeltas`、`pluginDiscoveryUi`、`historyFirst`，只认显式 `true`；缺席或 `false` 不启用。`workspaceHookReviewUi` 属于握手，不是会话订阅能力。`connectionId` 由 owner 按 lease 构造，不接受 options 自报。
+- 验收：桌面与手机同时只读订阅同一会话，前者连续投递、后者可重放；手机的行分页与附件预览不得借用桌面模式。旧 options 缺省仍可解析；非法模式、类型错误和未定义的能力键拒收。
 
 ## 4. 事件顺序与状态转换
 
@@ -215,10 +235,24 @@ Host B 收到 readonly-unavailable
 `acquire` 或把已有订阅改为写订阅。用户关闭并重新打开会话（显式重新 subscribe）后才会重新
 `acquire`，届时若会话已被释放，可按现有 first-wins 成为新 owner；该重开是用户动作，不是自动恢复。
 
+### 4.5 本地执行宿主与端口回收（演进规格 §4.1）
+
+```text
+Server Core 共用的服务装配 → 本机 owner Host 持有唯一 Agent / Worker 与 resident bridge
+  ├─ owner 转发白名单、空闲探测和接管释放 → 原始 Agent（私有，不经 RPC，不再次 acquire）
+  └─ 桌面 / 手机端口或 Host 内部任务 → 按调用来源选受保护 Agent → 同一 bridge → CLI
+最后端口 detach → 撤销该连接权限并清订阅 → Main 探测(requestId) → Host 封写、核对在途与 CLI
+  ├─ 未知、忙或已取消 → idle=false；仅本代探测可解封
+  └─ 确认排空 → idle=true，保持封写至 Dispose、同代 CancelHostIdleProbe 或新 AttachServicePort
+```
+
+- 首次端口和后续端口均可独立丢弃。端口关闭不能释放服务集合或把旧请求改成内部任务。Task、Session、worktree、Bot、自动化和扩展经装配时注入的同一保护边界；来自 RPC 的异步转调保留该连接的权限，不从其他端口借用，也不接受参数自报权限。远端仍由 Source Server 处理，不能套用本机 owner。
+- 验收包括：启动期间关窗再重挂、两个端口并发转调同一任务且其中一个只读、无窗口时 cron/审批/收尾仍阻止回收、旧探测应答晚于取消及重挂、CLI 探测失败不回收、仅显式退出或确认空闲后清理宿主。Main 另行核对跨 Host lease，Host 不保存第二份路由或队列。
+
 ## 5. 只读边界（不发送输入、不审批、不写设置）
 
-Host B 的 agent service 包装器（`sessionResidentAgentService.ts`）只对本地桌面 attachment
-生效，并对已处于只读 lease 的会话：
+Host B 的 agent service 包装器（`sessionResidentAgentService.ts`）对本地桌面、手机 attachment
+及同一执行宿主的内部调用生效，并对已处于只读 lease 的会话：
 
 - `sendConversationCommandV4`：校验 `envelope.sessionId`（createSession 同时校验
   `payload.sessionId`）；命中只读会话立即以 `fault.sessionResident.readonly` 拒绝，不进入本地 CLI。
@@ -720,4 +754,155 @@ Host B bridge: session-resident/takeover
 - **无缝订阅过渡**：接管本身不把 requester 现有只读 UI 订阅原地改造成本地 owner 订阅；新 owner
   后续显式 subscribe/写命令走本地 base，其他只读订阅者需显式重新 acquire。
 - **完整 daemon / 流控透传 / 远程 workspace**：见 §9/§10.5/§11.5，仍不在本切片。
+
+### 12.6 进程启动与观察端口分离（覆盖 §4、§10 的启动顺序）
+
+本机服务进程由进程监管器登记，窗口仅持有当前连接。仍按窗口隔离原生能力与远端连接；**不同窗口不能借用同一份写连接**。同一会话的多个观察者经 Hub 复用原执行者，不能因连接失败启动替代执行者。远端始终由对应 Source Server 管理。
+
+```text
+窗口注册 → 查现有绑定 / 尝试重挂 → 等待环境 → 再次裁决绑定与保留进程
+  → 无可用宿主才启动：InitLocal（不附首端口）→ 注册进程与路由
+  → 宿主已登记且当代页面 dom-ready → AttachServicePort（独立 attachmentId）→ Renderer 收到端口
+  → reload / renderer 消失 / 关闭 → 只摘该代 attachmentId，不停止执行者
+无 ID 创建 → 原创建回执预留 sessionId → 取得 owner → Worker 准入 → ACK
+控制命令到达 → 同步捕获原执行目标 → 查账/准入 → 目标仍有效才可执行
+摘窗 → 关闭新请求入口 → 等待既有转发、退订、交接和 CLI 工作结算
+  → idle 证明 + 同代无路由 → 停止发布该进程的路由 → Dispose → exit
+```
+
+- 保留宿主仍有跨窗路由时不发起会封写的探测。新订阅、无租约的生命周期读取或交接在探测中到达时，由 Hub 登记在途路由，监管器在同一消息通道先撤探测再转发。最后一个路由结算后重新取证；已提交回收的进程在真实退出前保留拒绝新请求的归属屏障。旧证明不授权回收新一代。
+- 取消正在等 ACK 的订阅必须同时撤销原 acquire 的关联与可观察 lease。由 owner 处理已发出的退订并等实际结算，不得用迟到 ACK 复活订阅。
+- 首次投递端口失败与 reload 失败语义相同：只撤销失败连接，保留进程与路由。启动环境等待期间出现可重挂进程时，不再另开 Worker。保留进程优先选择已有目标 workspace 的执行者；不得据此授予其他进程的会话写权。
+- 原连接撤销不等待跨进程 GC。Host 的空闲判断覆盖原连接清理与来自 Hub 的在途工作；排空期间不得发起新的只读物化或接管。收到空闲证明后，先在同一轮裁决中撤下可发现路由，后通知进程退出，防止退出间隙签发新租约。
+- 验收：两个窗口竞争同一冷会话只发布一个实例；创建预留后竞争失败不能发命令；停止请求查账期间换轮不能误停；启动等待与关窗交错、首端口投递异常、旧 Renderer 迟到关闭、最后一次退订尚未结算、回收与新挂接交错，均不能导致双写、误杀或悬空连接。本节为验收约束，不代表运行结论。
+
+## 13. 执行端空闲交接与后台保活（覆盖 §10、§12 的旧判据）
+
+### 13.1 重挂提交边界
+
+```text
+新主窗 → Hub 校验 detached、原 child、目标空位、无接管和回收屏障
+      → 安装可撤销的原生绑定（数据库启动中继、导航）→ 撤销原探测 → 同步复核原登记
+      → 发布窗口路由与原租约元数据 → 连接当代页面
+      ↘ 绑定失败或复核失效：撤销本次监听，不动其他绑定或原宿主的保活
+```
+
+- 同一个 Host 不能从仍打开的窗口被重绑，也不能在已提交空闲回收后复活。摘窗保留原执行预留，接回时不重新注册进程、不换写租约；物理绑定失败不得提前消费保留记录。关窗后的工作探测与回收按具体 child 和本次摘窗关联，旧窗口关闭回调不得摘掉同号新窗口。
+- 恢复目标只从已登记主窗口中选择，辅助窗口不接收会话或打开文件请求。崩溃提示只对发起时的页面有效；重载、恢复或再次崩溃使旧提示失效。异步建窗结束后再判定是否还需无窗退出。
+- 验收：目标窗口已占用、绑定返回失败或抛错、绑定中原进程退场，均不发布失效路由；失败后仍能用同一租约重新挂接；已确认回收时拒绝再绑；同号后继窗口不受旧回调影响。
+
+### 13.2 后台派发的归属裁决
+
+```text
+Scheduler(runId, targetTaskId?, workspace) → 已发布的本地 owner 或当前环境的可用入口
+  → 原通道撤销空闲探测 → CronRun → Host 占用在途操作 → CLI 原准入路径
+  → 派发结算 → 重新询问空闲；真正执行结束前不能回收
+```
+
+- 本地已绑定任务必须命中同一工作区的当前执行者，含无窗口的保留 Host。接管中、已提交退出、身份不合、目标不可用时不得改投其他进程。未物化任务只选可用入口，不因调度行为给窗口分配第二份写租约。远端请求只交给其真实连接，不能同路径猜测或落入本地执行。
+- 本地运行租约（`TaskRealtimeBus`）与会话写归属（`SessionResidentHub`）在签发前互查。已有运行不能被另一 Host 的首次订阅接管，已有会话不能被另一 Host 的运行请求抢占；交接封写期间拒绝启动新运行。在途控制命令与点对点消息用原请求关联，重复请求不得覆盖既有等待者，迟到回包不得结算同 ID 的后续请求。远端运行仍归远端权威。
+- Main 只作物理路由；保活依据来自执行端，不能以窗口、进程 PID 或调度成功替代执行事实。无入口时明确返回未派发，不能把派发回执当成任务完成。验收覆盖两个窗口不同 owner、零窗口保留、接管与回收期间拒发、同路径不同环境。
+- `TaskRealtimeBus` 签发运行租约后同步回投结果；若 `postMessage` 同步抛错，只撤销本次确实新建且仍由该次签发持有的 lease，不得删除已有 lease 或重入签发替换的 lease。镜像批次只是执行事实的投影：终态仍须 flush、清理批次与 timer，并释放与该终态相匹配的运行 lease；重入投递不得让旧终态 flush 误删后继 lease。
+
+### 13.2.1 Fork / side chat 子 Runtime 生产归属（H44）
+
+fork 与 `selection_side_chat` 都是父会话命令产生的持久 child，但 child Runtime 在创建命令返回前落在父会话所在的 Host。父会话的 `writeOwner` 是唯一写所有权；child 不得再向 Hub 申请一份独立写租约。否则 child 在 Hub 尚未知晓的窗口交错中会被另一 Host 当成冷会话 first-wins，形成两个物理 Runtime 写同一 child。
+
+```text
+父 owner lease
+  → Host 在 child commit/runtime materialize 完成后登记 child binding
+  → Main 校验 parent ownerHost + parent writeLease + workspace
+  → { childSessionId → parentSessionId, hostId, writeLeaseId, bindingGeneration }
+  → child subscribe/Cron/写请求均复用父 Host 归属
+```
+
+- Hub 在唯一 `sessions` 注册表中记录临时 `childOf`，由 child ID 定位并严格复核 workspaceKey；字段为 `parentSessionId`、`parentWriteLeaseId`、`kind`（`fork | selection_side_chat`）。child 的 `writeLeaseId` 槽位传输单调的 binding generation，只能依附该父代、不可独立接管，不是第二份可持久化写权。此记录不进入重启快照。Host 退场后，child 只能按显式 cold acquire 重新建立归属。
+- 新 CLI 通过 `runtime/capabilities.sessionChildBinding` 声明支持。Host 在派生命令上移除调用方自报的 `residentChildBindingId`，仅在有可信进程内绑定回调时注入一次性关联号。CLI 在 durable commit 和 Runtime 注册后、侧聊首输入前，以 `session/bindChild` 反向请求 `{ bindingId, sessionId, childSessionId, commandId, kind }`，只接受 `{ bound: true }`。Agent 复核同一条物理连接、父会话与在途命令，登记 child 的 Worker 路由，等待 Host 确认。关联号不是业务幂等键，不能落入持久命令身份。旧 CLI 不宣称可在首输入前确认。注册失败保留已提交的 child，不重复创建，不在未知归属下启动新输入。
+- **CLI 实现边界**：`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4` 的 fork/side handler 只把命令信封中的可选 `residentChildBindingId` 传给 `zcode-protocol/v4-bridge`；bridge 先完成 durable commit 与 child Runtime materialize，再用 `context.requestClient` 等待 `session/bindChild` 严格回执，side chat 必须在该回执之后才做首输入 admission / `startPromptTurn`。没有关联号时保持原调用路径，不发送握手。注册或绑定失败均保留 PONR：child 与可恢复失败事实不回滚；side chat 不得启动首输入、不得伪造 accepted input；同一 `(parent, commandId)` 的重复回放只读既有命令事实，不重新创建 child 或重复消费关联号。
+
+- Host 到 Main 复用严格校验的 `Acquire(writeOnly, childOf)` / `AcquireResult`，此分支仅继承现有父权，不进入普通 first-wins。`OwnerUnavailable` / `OwnerRelease` 按原 binding generation 解除关联；旧代通知和历史 duplicate 不能重新绑定已释放的 child。交接、关闭或删除前，旧 Host 必须封住整棵子树，逐个由 CLI 确认空闲释放；未能确认时不得交出旧主。已卸载的子 Runtime 可以从原归属重新物化，不能以一次停止通知推断写权已消失。
+- Host 只在 child 已经 durable commit 且 child Runtime 已在本 Host materialize 后登记。登记请求必须携带父 session、父 `writeLeaseId`、child session、workspace identity/path 与 child kind；Main 复核父记录仍由该 Host 持有且 lease 未变。相同 `(parent, child, host, writeLeaseId)` 重投幂等；父代、workspace 或 Host 不一致直接拒绝，不能覆盖既有 binding。
+- 同一 Host 对 child 的 subscribe/写准入视为父 owner 的继承授权，不产生第二份 lease；其他 Host 对 child 的 subscribe 只能建立 readonly lease，并沿 child binding 转发到绑定 Host。binding 存在时不得按“无 session 记录”走 first-wins acquire，也不得让另一个 Host 取得 child owner。
+- child 写请求、Cron 派发与父 owner 使用同一 Host/lease 代际校验。父 owner 被撤销、takeover、Host dispose 或 child binding generation 过期时，旧 Host 对 child 的写、转发和绑定回调一并失效；迟到 bind/unbind/ACK 不得污染后继 binding。新 owner 不自动继承旧 child Runtime，必须等旧 binding 收口后按显式流程重新建立。
+- 父 owner takeover 的 busy 判定必须覆盖其全部 active child binding；任一 child 有执行、排队、审批、排空或不确定收尾，均返回 `sessionResidentOwnerBusy`。不能只检查父 session 的 `ready`，也不能把 child 留在旧 Host 后替换父 `writeOwner`。
+- `decorateLocalAgentService` 在进程内构造的后台门面可以复用同一 bridge 上已发布、未封写且未撤销的当前 grant；没有 grant 时仍要正常申请，不给 detached Host 冷启动特权。RPC attachment 始终以自己订阅或首次写入取得的 grant 为准。摘窗后，已有 owner 的首次内部任务可写，未准入端口即使同 Host 也不得借权。
+- retained detached Host 已绑定 child 时，Cron 目标命中该 child binding 后直接复用原 Host/Runtime；不得重复 acquire、不得新建第二个 child Runtime，也不得改投其他 Host。Main 先取消该 Host 的 idle probe 并把本次 Cron 记为 Host work，再发送 CronRun。TaskRealtime 的镜像租约只在启用镜像的路径生效，不代替 resident 写权、CLI 运行预留或真实执行完成。
+- 关闭 child、child Runtime 正常终止或 Host 明确收口时，Host 以原 `bindingGeneration` 调用 unbind；Main 仅在 parent/child/host/generation 全匹配时删除 binding。删除父 session 或父 owner 释放前，必须先处理全部 child binding，不能留下无主的物理路由。
+
+H44 验收场景：
+
+1. parent owner 在 Host A 创建 fork/side child，child 尚未被第二窗口订阅；Host B 先订阅 child 只能 readonly，不能成为 child owner；Host A 的 child 写入仍成功。
+2. child 创建 ACK、child subscribe、Host A detach/rebind 与 Host B acquire 交错；同一 binding generation 下不产生第二个 owner，旧 generation 的迟到回包全部丢弃。
+3. child 仍有 active turn、held queue、permission/elicitation、draining 或未知收尾时从父 session takeover，必须 busy 拒绝；父/child binding 保持原样。
+4. retained detached Host A 已绑定 child 且 Cron 目标为 child；派发复用 A，不重复 acquire，不改投 B；A 已提交退出或 binding 失效时只退避，不改投。
+5. child Runtime 正常结束后 unbind；随后另一 Host 才能按显式 cold acquire 建立新的 owner，旧 unbind 重放不得删除后继 binding。
+
+- 同号在途重投先合并，再判断目标是否在线；Host 退场只按原发起端的关联号返回未知结果。每次 Cron 派发使用独立投递号，回执必须同时匹配原物理进程、runId 和投递号，不能让重试复用的 runId 接受上一轮回执。发出后进程退出不能作为安全重试证据。
+- 同一 Host 收到相同 `runId`、工作区和意图的并发请求，仅共享原派发结果，不创建第二个任务或监听；不同意图拒绝且不得代原请求解锁。手动运行与定时派发共用不确定性边界：发送前的确定失败按失败清理；已发送却无法查明结果时不伪报未派发，不以回执丢失为由提前解锁，由原终态或既有失联认领恢复收口。原远端连接关闭后撤销该代本地监听和续租，不切到同路径的后继连接消费回执。
+- **Host 结算屏障**：`runId` 通过共享 `parseAutomationRunId` 解析并与 `automationId`、工作区、已认领记录核对。成功派发的重投只返回已登记目标，不新建任务、不重复改变设置或发送。已有运行结果但缺少派发确认时不得认作安全重试。只有原订阅可消费该次 `inputId` 的终态；结算、手动锁释放和未读回写均属于后台工作，最后一个窗口关闭或最后一条订阅释放不等于已落盘。迟到发送错误不覆盖已收到的真实终态。
+
+```text
+认领 → 原目标校验 → 订阅并发送 → 按 inputId 认领一次终态 → 移除原监听
+                                  → 台账结算 / 未读写回均已结束 → 再询问空闲
+迁移 / 点对点消息 / 远端配置派发 → 同步登记工作 → 等待真实调用 → 结束登记
+```
+
+- 验收：正在回写终态时关闭最后窗口、同步回放终态、重复回执、旧发送晚失败、同 runId 不同 workspace、迁移未结束和后台消息在途时的探测，均不得误退、串账或重复执行。成功的空闲回执若未能同步提交回收，后续必须重新取证，不能复用已撤销的证明。
+- SSH、WSL、Docker 只使用初始化时发布的同一个物理连接管理器；首次连接、启动恢复与重连都使用同一套 Desktop 回查、工作流模式同步和 release 解析。取消或关闭后不补建另一个 manager。绑定从原 logical session 取 generation，登记工作区之后再复核；迟到结果不得删除新代的 Controller 数据。
+- **端口与连接代**：Registry 批量撤销或同号替换时，以原物理绑定是否仍为当前对象决定准入；不能等所有端口的 `dispose` 回调跑完才拒绝旧调用。Task 经 Controller 间接执行组织态操作也必须使用当前端口的 Controller，异步解析地址后不能借进程共享门面继续写入。端口专属媒体和附件传输清理计入在途工作。
+- 远端首连从连接登记到 Controller 替换和回执发出都在同一次 Host 工作内。启动发现不阻塞本地首帧，但初始化、发现和重连不得跨 Host 关闭或服务换代继续提交。验收包括：批量撤销中重入 RPC、地址解析中换端口、远端首连中关窗、目录初始化期间显式退出、换代后旧连接迟到成功。
+- 单个订阅进程失联不阻断其余广播和租约清理。镜像批次和重放上限按序列化后的 UTF-8 字节计算；前缀一旦丢失，不保留不可独立回放的尾部。重新进入工作区或同名新进程订阅时，收到完整前缀或带当前水位的缺口通知。
+- 探测超时、撤销失败或重挂中止均不得使用旧空闲证明；保留原进程，撤销成功后重新取证。验收含同步回执、撤销失败后旧空闲回包、两次派发同 runId 及重复/迟到回执。
+
+### 13.3 执行与路由边界
+
+- Main 和执行 Host 共用只读目标校验；执行端还要按原 lease 对象、连接与 owner 复核异步结果。订阅、查询和重同步沿用服务端授予的连接；无 lease 只允许 lifecycle 探测，不给写权限。取消在途订阅后，实际 ACK 或退订结算前不得交接执行者。
+- `ownerUnavailable` 是上代挂接失效的缓存，不是新实例的运行故障。普通刷新不能绕过它；仅显式重新挂接或接管后的 `resetLifecycle` 可忽略预查中这一种旧错误，重新 acquire 并等待新首帧。真实停止、其他故障和本轮新到的失联事件仍中断挂接。重新挂接失败保留重试入口，不自动重放写请求。
+- UI 的 workspace transport 在本地沿用路径兜底；远端从当前服务绑定透传 `workspaceIdentity` 和 `remoteSessionId`，连接换代更新物理路由但不从路径猜测连接。验收包括同路径不同连接与原连接迟到回包。
+
+- 同一服务实例的 Source HTTP/WebSocket 和 trusted relay 以原始 Agent（非逐连接的资源包装器）为写权边界。External HTTP 的短请求作用域沿用服务端登记的连接存活信号；单次读取、观察结束不释放同一连接的写权，真正连接注销或过期才撤销。不同进程仍需经过 CLI 执行预留，不能据此宣称已跨进程代理。
+- 无 ID 创建沿用同一进程内创建准入上下文：服务准备真实身份 → 绑定本次连接的写权 → 首条命令准入。上下文在消费时隔离，不继承给无关嵌套调用；不从 wire 接受自报 owner。验收覆盖两个 relay 包装器同一 Agent、同连接跨请求续写、另一连接拒写、过期后旧请求迟到、无 ID 首写与显式 ID 一致。
+
+**进程间底线**：同一 `sessions.sqlite` 的同一 `sessionId` 只能持有一个运行预留，覆盖 Worker、独立 CLI/TUI 和共用连接的后台根。复用已发布实例不二次登记；另一次物化即使来自同一连接也必须拒绝。以 SQLite 写事务串行校验永久删除及已有 presence，只有 PID 明确不存在才清理残留，不根据超时抢占。每次登记返回独立释放句柄，启动失败或 Runtime、投影与收尾全部结算后仅释放该代；旧句柄重放不得删除后继。无需改库基线。
+
+```text
+历史激活 → 取得执行预留 → 重新读取持久事实 → 仅首次冷恢复传 coldRecoveryOwner
+         → 未知副作用显式呈现，不自动重发 → 发布 ready → 关闭排空 → 释放预留
+并发竞争者 → 未取得预留 → 不启动、不修复 ledger、不释放胜者
+```
+
+历史只读、普通 warm resume、导入、刚写入 initialInput 的 fork 均不得清扫已接受命令。验收覆盖同连接重入、双连接竞争、明确死亡与不确定存活、启动失败再试、旧代迟到释放、删除屏障。
+
+```text
+首写或订阅 → 服务按执行环境 + workspace + session acquire → owner 才能交给 CLI
+本地只读窗口显式接管 → Hub 保留原归属并串行握手 → owner 封新写
+  → 原 Worker session/releaseIdle → 生命周期同步占位并等待关闭结算
+  → 成功才撤销原 owner、替换写租约 → 请求端重新订阅 → 恢复编辑
+关闭窗口 → 解绑端口，保留执行宿主 → ProbeHostIdle(requestId)
+  → Host 暂封新请求 → 所有当前 Worker workspace/checkIdle → 复核进程与操作代
+  → 同一 detach、无租约且确认空闲才回收；重挂/未回收取消探测并解封
+```
+
+- `getSessionAccess` 只返回当前本地连接的 `owner | readonly | unavailable`，查询不取得写权。`takeoverSessionOwnership` 不接受调用方指定旧 owner、权限或租约。无订阅首写也必须 acquire，不能因不在只读集合就直写。多 attachment 分别释放自己的订阅，旧租约不能撤销新 owner。
+- `session/releaseIdle({sessionId}) → {released}` 是 Host 内部能力，不在 Renderer RPC 上发布。只访问当前 Worker，不启动新进程。检查持久性、启动/停止/恢复预留、在途请求、准入、后台执行、审批、队列和投影收尾；只读观察本身不是工作。检查和启动释放之间不得让出执行权。空闲卸载不删除持久数据；失败、旧协议或无法确定归属不得当作成功。
+- `workspace/checkIdle({}) → {idle}` 只读，不占驻留操作、不续期、不触发加载。窗口回收必须聚合所有当前 Worker 和 Host 自身工作，进程更替、旧响应、查不到状态、超时都不能授权回收。显式退出仍按既有退出流程。释放准备态只向原连接请求关闭 `deferred`，不得按独占/共享模式销毁工作区。
+- 验收：同一 ready 会话在有后台工作、待交互、排队、排空中分别拒绝交接，清空后只关闭目标实例一次；空闲探测不阻塞自身；一忙一闲不得回收整个 Host；重挂与迟到空闲响应竞争时保留新窗口；接管失败保持原只读视图，成功按新订阅编辑。
+
+### 13.4 Hub 同步交错与发布验收（覆盖前文早期切片的清理、回收和落盘时序）
+
+Main 只有 `SessionResidentHub.sessions` 裁决本机逻辑归属；运行租约只向 `TaskRealtimeBus` 查询，执行、业务队列及排空仍归 Host/CLI。沿用现有监管回调、严格消息信封和两端投递模式。以下均为可复现验收条件，不代表已执行。
+
+```text
+原 child / 窗口 → 核对 workspace、原写代与运行租约 → 占位（冷开）或封整树（接管）
+  → 原 Host 确认卸载（仅 live 接管）→ 同步摘旧树及全部关联 → 回投新 grant
+  → 成功才发布新代；失败不复活已卸载实例 → 原接收端结算旧请求 → 仅根归属快照
+跨 Host 路由 → 登记关联 → 撤原探测 → 复核关联与物理进程 → 转发 → 结算 / 退订
+  → 最后一条路由退出同步投递栈 → 重新取证 → 提交回收 → 真实 exit 解开屏障
+```
+
+1. 两窗冷开、恢复条目改路径、同 Host 重入重试：仅同 workspace key 能恢复，live 目标还要与原路径和规范化 identity 相符。回投中同代重试已成功或原进程退出并由后继重开，外层抛错不得撤掉胜者。未发布的 grant 不供其他 Host 路由、不落盘；首订失败时只有待确认的观察者不能阻止释放，迟到 ACK 不复活归属。
+2. 两个 requester 同时接管；父、子、孙中任一在运行、登记或退订未决均不得发起交接。握手期间整树拒绝新准入、重挂和派发；拒绝保留原代，成功先摘全树旧关联再允许回调重入。请求窗退出再重挂、回包后转发抛错或新 grant 投递失败均不得重复结算、误授后继窗口或复活旧主。只有成功的根 requester 静默摘旧观察，子树观察者仍收失效。
+3. 同号窗口、同名 Host 和同一 child 不得通过重复登记覆盖存活绑定。退出、摘窗及重绑安装中重入时，只操作原登记和原窗口代；旧进程的一批失效通知不得送往同号新进程。`stopping` / `faulted` 只撤观察者，关闭、删除和有效释放按原代级联；进程 Dispose 到真实 exit 之间不另授 owner。
+4. 同 Host 两条只读 lease：订阅成功回投失败或帧投递失败只摘对应 lease，收口其等待者并向原 owner 退订一次；错误主题、旧代 ACK 及迟到帧不转发。转发同步回执后再抛错，以已结算结果为准。取消探测期间撤销请求不得再转发；退订回执前、最后一条路由回投中不能回收。唤醒探测不等于提交 Dispose。
+5. 注入 store 在 `save` 内重入另一轮变更、冻结或清空：上一轮返回后必须以最新快照为准，冻结保留调用时快照，清空优先且不回写；写失败不把快照记为成功、读写异常不影响内存归属。重启仍只得到可恢复元数据，不恢复 child、只读 lease、待处理请求或业务状态。
 

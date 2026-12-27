@@ -213,7 +213,6 @@ describe("await_members tool", () => {
         member: "agent_2",
         status: "running",
         title: "Still working",
-        outputFile: "/tmp/zcode-agents/sess/agent_1/output.txt",
       },
     ]);
     expect(result.message).toContain("budget expired");
@@ -247,7 +246,6 @@ describe("await_members tool", () => {
           member: "agent_1",
           status: "running",
           title: "Audit tests",
-          outputFile: "/tmp/zcode-agents/sess/agent_1/output.txt",
         },
       ],
     });
@@ -348,10 +346,273 @@ describe("await_members tool", () => {
     expect(result.members).toEqual([{ member: "agent_1", status: "unknown" }]);
   });
 
+  it("merges out-of-order handoffs once without adopting replacement executions", async () => {
+    const registry = registryWith(
+      runtimeTask({ taskId: "a", executionId: "a1" }),
+      runtimeTask({ taskId: "b", executionId: "b1" }),
+      runtimeTask({ taskId: "c", executionId: "c1" }),
+    );
+    const signals = instrumentWaitSignals(registry);
+    const result = runAwait({ members: ["a", "b", "b", "c", "absent"] }, toolContext(registry));
+    registry.update("b", (task) => ({
+      ...task, status: "failed", resultText: "partial\n report", error: "original failure", outputFile: undefined,
+    }));
+    registry.remove("c");
+    registry.register(runtimeTask({ taskId: "c", executionId: "c2", status: "completed" }));
+    registry.register(runtimeTask({ taskId: "absent", status: "completed" }));
+    registry.register(runtimeTask({ taskId: "b", executionId: "b2" }));
+    registry.update("a", (task) => ({ ...task, status: "killed" }));
+    const handoff = await result;
+    expect(handoff.members).toEqual([
+      { member: "a", status: "killed", title: "Audit tests" },
+      { member: "b", status: "failed", title: "Audit tests", summary: "partial report", error: "original failure" },
+      { member: "c", status: "unknown" },
+      { member: "absent", status: "unknown" },
+    ]);
+    expect(signals).toHaveLength(3);
+    expect(new Set(signals).size).toBe(1);
+    expect(registry.get("b")?.notified).toBeUndefined();
+    expect(formatAwaitMembersModelContent(handoff)).not.toContain("<task-notification>");
+  });
+
+  it("keeps the settled report but not its reused path, and rejects a replacement terminal", async () => {
+    const registry = registryWith(
+      runtimeTask({ taskId: "first", executionId: "v1" }),
+      runtimeTask({ taskId: "second", executionId: "v2", parked: true }),
+      // 有 executionId 的 Agent 不允许原地改分支；旧式无执行号记录仍需单独核对分支。
+      runtimeTask({ taskId: "third" }),
+    );
+    const ctx = toolContext(registry);
+    const result = runAwait({ members: ["first", " second ", "second", "third"] }, ctx);
+    registry.update("first", (task) => ({
+      ...task, status: "completed", output: completedAgentOutput("old findings"),
+    }));
+    registry.register(runtimeTask({ taskId: "first", executionId: "new" }));
+    registry.register(runtimeTask({ taskId: "second", executionId: "new", status: "completed" }));
+    // 登记表拒绝通过 update 原地改分支；用无执行号的旧式重登记模拟同名异代终态。
+    registry.register(runtimeTask({ taskId: "third", branchGeneration: 1, status: "completed" }));
+    expect((await result).members).toEqual([
+      { member: "first", status: "completed", title: "Audit tests", summary: "old findings" },
+      { member: "second", status: "unknown" },
+      { member: "third", status: "unknown" },
+    ]);
+    expect(abortListenerCount(ctx.abortSignal)).toBe(0);
+  });
+
+  it("never attaches a later waiter to a different execution or another parent", async () => {
+    const registry = registryWith(
+      runtimeTask({ taskId: "a", executionId: "original" }),
+      runtimeTask({ taskId: "b", executionId: "before" }),
+      runtimeTask({ taskId: "foreign", parentSessionId: "other-session" as never, status: "failed", error: "private" }),
+    );
+    const wait = registry.waitForTerminal.bind(registry);
+    const watched: string[] = [];
+    registry.waitForTerminal = (id, options) => {
+      watched.push(id);
+      if (id === "a") registry.register(runtimeTask({ taskId: "b", executionId: "replacement" }));
+      return wait(id, options);
+    };
+    const batch = runAwait({ members: ["a", " b ", "b", "foreign"], timeoutMs: 100 }, toolContext(registry));
+    registry.update("a", (task) => ({ ...task, status: "completed" }));
+    const result = await batch;
+    expect(watched).toEqual(["a"]);
+    expect(result.timedOut).toBe(false);
+    expect(result.members.slice(1)).toEqual([
+      { member: "b", status: "unknown" }, { member: "foreign", status: "unknown" },
+    ]);
+    expect(formatAwaitMembersModelContent(result)).not.toContain("private");
+  });
+
+  it("stops attaching waiters when cancellation reenters the batch", async () => {
+    const registry = registryWith(runtimeTask(), runtimeTask({ taskId: "next" }));
+    const caller = new AbortController();
+    const wait = registry.waitForTerminal.bind(registry);
+    const watched: string[] = [];
+    registry.waitForTerminal = (id, options) => {
+      watched.push(id);
+      const pending = wait(id, options);
+      caller.abort();
+      return pending;
+    };
+    await expect(runAwait({ members: ["agent_1", "next"] }, toolContext(registry, {
+      abortSignal: caller.signal,
+    }))).rejects.toMatchObject({ name: "AbortError" });
+    expect(watched).toEqual(["agent_1"]);
+    expect(abortListenerCount(caller.signal)).toBe(0);
+  });
+
+  it("rejects a nonterminal waiter receipt and releases its parked sibling", async () => {
+    const registry = registryWith(runtimeTask({ parked: true }), runtimeTask({ taskId: "broken" }));
+    const signals = instrumentWaitSignals(registry);
+    const wait = registry.waitForTerminal.bind(registry);
+    registry.waitForTerminal = (id, options) => id === "broken" ? Promise.resolve(registry.get(id)) : wait(id, options);
+    await expect(runAwait({ members: ["agent_1", "broken"], timeoutMs: 100 }, toolContext(registry)))
+      .rejects.toThrow("non-terminal");
+    expect(abortListenerCount(signals[0]!)).toBe(0);
+  });
+
+  it("only refreshes same-run parked members at the shared deadline", async () => {
+    const registry = registryWith(
+      runtimeTask({ taskId: "a", executionId: "a1" }),
+      runtimeTask({ taskId: "b", executionId: "b1" }),
+      runtimeTask({ taskId: "c", executionId: "c1" }),
+    );
+    const signals = instrumentWaitSignals(registry);
+    const result = runAwait({ members: ["a", "a", "b", "c"], timeoutMs: 100 }, toolContext(registry));
+    registry.update("a", (task) => ({ ...task, parked: true }));
+    registry.register(runtimeTask({ taskId: "b", executionId: "b2", parked: true }));
+    registry.update("c", (task) => ({ ...task, status: "cancelled", error: "cancelled" }));
+    const batch = await result;
+    expect(batch.timedOut).toBe(true);
+    expect(batch.members).toEqual([
+      { member: "a", status: "running", title: "Audit tests", parked: true },
+      { member: "b", status: "unknown" },
+      { member: "c", status: "cancelled", title: "Audit tests", error: "cancelled" },
+    ]);
+    expect(signals).toHaveLength(3);
+    expect(abortListenerCount(signals[0]!)).toBe(0);
+    expect(formatAwaitMembersModelContent(batch)).toContain('parked="true"');
+  });
+
+  it("does not keep the caller or remaining waiters alive behind an unresponsive port", async () => {
+    const registry = registryWith(runtimeTask({ parked: true }), runtimeTask({ taskId: "stuck" }));
+    const signals = instrumentWaitSignals(registry);
+    const wait = registry.waitForTerminal.bind(registry);
+    const stuck = new Promise<RuntimeTaskSnapshot | undefined>(() => {});
+    registry.waitForTerminal = (id, options) => id === "stuck" ? stuck : wait(id, options);
+    const caller = new AbortController();
+    const result = runAwait({ members: ["agent_1", "stuck"] }, toolContext(registry, { abortSignal: caller.signal }));
+    caller.abort(new Error("cancelled"));
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+    expect(abortListenerCount(caller.signal)).toBe(0);
+    expect(abortListenerCount(signals[0]!)).toBe(0);
+    expect(registry.get("agent_1")?.parked).toBe(true);
+
+    const partial = await runAwait({ members: ["agent_1", "stuck"], timeoutMs: 100 }, toolContext(registry));
+    expect(partial.timedOut).toBe(true);
+    expect(partial.members.map(({ status }) => status)).toEqual(["running", "running"]);
+    expect(abortListenerCount(signals[1]!)).toBe(0);
+  });
+
+  it("does not turn an undefined waiter rejection into a successful batch", async () => {
+    const registry = registryWith(runtimeTask(), runtimeTask({ taskId: "broken" }));
+    const signals = instrumentWaitSignals(registry);
+    const wait = registry.waitForTerminal.bind(registry);
+    registry.waitForTerminal = (id, options) =>
+      id === "broken" ? Promise.reject(undefined) : wait(id, options);
+    const ctx = toolContext(registry);
+    await expect(runAwait({ members: ["agent_1", "broken"] }, ctx)).rejects.toBeUndefined();
+    expect(abortListenerCount(signals[0]!)).toBe(0);
+    expect(abortListenerCount(ctx.abortSignal)).toBe(0);
+  });
+
+  it("honors cancellation before handing back an already settled batch", async () => {
+    const registry = registryWith(runtimeTask({ status: "completed" }));
+    const caller = new AbortController();
+    const result = runAwait({ members: ["agent_1"] }, toolContext(registry, { abortSignal: caller.signal }));
+    caller.abort();
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("propagates waiter faults and releases all siblings instead of reporting success", async () => {
+    const registry = registryWith(runtimeTask(), runtimeTask({ taskId: "broken" }));
+    const signals = instrumentWaitSignals(registry);
+    const wait = registry.waitForTerminal.bind(registry);
+    const fault = new Error("registry unavailable");
+    registry.waitForTerminal = (id, options) => id === "broken" ? Promise.reject(fault) : wait(id, options);
+    await expect(runAwait({ members: ["agent_1", "broken"] }, toolContext(registry))).rejects.toBe(fault);
+    expect(signals[0]!.aborted).toBe(true);
+    expect(abortListenerCount(signals[0]!)).toBe(0);
+  });
+
+  it.each(["wait", "background"])("rejects already cancelled %s even on the fast path", async (mode) => {
+    const registry = registryWith(runtimeTask({ status: "completed" }));
+    await expect(runAwait({ members: ["agent_1"], mode }, toolContext(registry, {
+      abortSignal: AbortSignal.abort(),
+    }))).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("never treats cold Agent placeholders as ready reports, but preserves live Bash output", async () => {
+    const registry = registryWith(
+      runtimeTask({ status: "completed", restoredFromRunMetadata: true }),
+      runtimeTask({ taskId: "shell", taskType: "local_bash", type: "local_bash", outputFile: "live.log" }),
+    );
+    const result = await runAwait({ members: ["agent_1", "shell"], mode: "background" }, toolContext(registry));
+    expect(result.members[0]).not.toHaveProperty("outputFile");
+    expect(result.members[1]?.outputFile).toBe("live.log");
+  });
+
   it("throws a configuration error when the runtime has no task registry", async () => {
     await expect(
       runAwait({ members: ["agent_1"] }, toolContext(undefined)),
     ).rejects.toThrow("Runtime task registry is not configured for await_members");
+  });
+
+  it("keeps a large batch structurally readable instead of truncating XML mid-member", () => {
+    const members = Array.from({ length: 32 }, (_, index) => ({
+      member: `agent_large_${index}`,
+      status: index % 2 === 0 ? "failed" as const : "completed" as const,
+      title: `member ${index} ${"title ".repeat(200)}`,
+      summary: `summary ${index} ${"finding ".repeat(200)}`,
+      error: index % 2 === 0 ? `failure ${index} ${"cause ".repeat(500)}` : undefined,
+      outputFile: `/tmp/agent_large_${index}/${"report/".repeat(200)}output.txt`,
+    }));
+
+    const text = formatAwaitMembersModelContent({
+      mode: "wait",
+      accepted: false,
+      timedOut: false,
+      members,
+    });
+
+    expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(
+      awaitMembersToolEntry.metadata.maxOutputBytes,
+    );
+    expect(text).toMatch(/^<await_members[\s\S]*<\/await_members>$/);
+    for (const member of members) {
+      expect(text).toContain(`id="${member.member}"`);
+      expect(text).toContain(`status="${member.status}"`);
+    }
+  });
+
+  it("does not publish a withdrawn pointer while finishing a mixed batch", async () => {
+    const registry = registryWith(
+      runtimeTask({ status: "failed", error: "provider failed", resultText: "partial", executionId: "first" }),
+      runtimeTask({ taskId: "pending", parked: true }),
+    );
+    const result = runAwait({ members: ["agent_1", "pending"] }, toolContext(registry));
+    // 内存表锁定了终态；模拟可撤回报告引用的只读适配器，不靠已禁止的终态 update。
+    const get = registry.get.bind(registry);
+    registry.get = (id) => {
+      const task = get(id);
+      return task && id === "agent_1" ? { ...task, outputFile: undefined } : task;
+    };
+    registry.update("pending", (task) => ({ ...task, status: "completed", parked: false }));
+    const batch = await result;
+    expect(batch.members[0]).toMatchObject({ status: "failed", summary: "partial", error: "provider failed" });
+    expect(batch.members[0]).not.toHaveProperty("outputFile");
+  });
+
+  it("keeps the final parked member after escaping a full batch of long failures", () => {
+    const members = Array.from({ length: 31 }, (_, index) => ({
+      member: `member_${index}`,
+      status: "failed" as const,
+      title: "&".repeat(500),
+      summary: `report-${index}${"<".repeat(220)}`,
+      error: `failure-${index}${'"'.repeat(1_950)}`,
+      outputFile: `/${"long/".repeat(400)}report.txt`,
+    }));
+    const text = formatAwaitMembersModelContent({
+      mode: "wait", accepted: false, timedOut: true,
+      members: [...members, { member: "last", status: "running", parked: true }],
+    });
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(64_000);
+    expect(text).toContain('id="last" status="running" parked="true"');
+    expect(text).toContain("failure-30");
+    expect(text).toContain("report-30");
+    expect(text).not.toContain("output_file=");
+    expect(text).toContain("narrow");
+    expect(text.endsWith("</await_members>")).toBe(true);
   });
 
   it("formats a stable model-facing block with escaped values", () => {

@@ -105,6 +105,8 @@ interface LaunchDynamicWorkflowRunInput {
   runId: string;
   scriptText: string;
   signal: AbortSignal;
+  /** resume 复用 runId 与节点坐标，只有注册表里的本次执行仍可回填迟到的账目。 */
+  ownsExecution?: () => boolean;
   toolCallId?: string;
   /**
    * 修订续跑的 lineage 指针（`dwf_run.resumed_from`）与导入缓存。两者**成对**出现：
@@ -162,8 +164,31 @@ interface LaunchDynamicWorkflowRunInput {
  * 启动（或恢复）一个 run：装配 sequence 截取 → emit 钩子 → 真实 driver → runWorkflowScript。
  * fire-and-forget 语义由调用方决定（本函数只返回结算 promise，不做注册表簿记）。
  */
-export function launchDynamicWorkflowRun(
+export async function launchDynamicWorkflowRun(
   input: LaunchDynamicWorkflowRunInput,
+): Promise<RunSettlement> {
+  const { caps, control, deps, runId } = input;
+  const childSpawn = dynamicWorkflowChildSpawn();
+  // 本 run 自己上界的**第二个**执行点（docs/dynamic-workflow/concurrency.md「Two enforcement
+  // points」）：调度器管「还能不能再派一个 ask」，闸门管「已经在跑的那些下一次请求能不能发出去」。
+  // 起点就是这次启动的 caps（submit 是钳过的请求值，resume 是 journal 行里的那一份），所以一个
+  // 从未被 retune 过的 run 永远走闸门的快路径——不发事件、不持票、与从前逐字相同。
+  const seatGate = createWorkflowRunSeatGate({ limit: caps.maxConcurrency });
+  // 仅给返回的 promise 挂 finally 会漏掉装配或调用时的同步异常，导致条目绕过 trackSettlement。
+  // async 边界统一把异常交给结算簿记；启动仍在本同步片执行，等真正结算后才撤销治理器上界。
+  try {
+    deps.concurrency?.setRunBound(runId, caps.maxConcurrency);
+    control?.bindSeatGate(runBoundTarget(seatGate, deps.concurrency, runId));
+    return await launchBoundRun(input, seatGate, childSpawn);
+  } finally {
+    deps.concurrency?.clearRunBound(runId);
+  }
+}
+
+function launchBoundRun(
+  input: LaunchDynamicWorkflowRunInput,
+  seatGate: ReturnType<typeof createWorkflowRunSeatGate>,
+  childSpawn: ReturnType<typeof dynamicWorkflowChildSpawn>,
 ): Promise<RunSettlement> {
   const {
     args,
@@ -182,18 +207,6 @@ export function launchDynamicWorkflowRun(
     signal,
     toolCallId,
   } = input;
-  const childSpawn = dynamicWorkflowChildSpawn();
-  // 本 run 自己上界的**第二个**执行点（docs/dynamic-workflow/concurrency.md「Two enforcement
-  // points」）：调度器管「还能不能再派一个 ask」，闸门管「已经在跑的那些下一次请求能不能发出去」。
-  // 起点就是这次启动的 caps（submit 是钳过的请求值，resume 是 journal 行里的那一份），所以一个
-  // 从未被 retune 过的 run 永远走闸门的快路径——不发事件、不持票、与从前逐字相同。
-  const seatGate = createWorkflowRunSeatGate({ limit: caps.maxConcurrency });
-  // 同一个上界还要登记给进程级治理器（docs/dynamic-workflow/concurrency.md「The governor」）：
-  // 它抬的是本 run 用过的 provider key 的增长上限——用户要 40 个，桶的 cap 才爬得到 40，否则
-  // 调度器放出 40 个子代理、治理器只给 2D 个请求，一大半停在「等待槽位」。launch 结算时清掉。
-  // retune 经控制面落到这里，与座位闸门同一刻换值，三处（调度器、闸门、治理器）不会各执一词。
-  deps.concurrency?.setRunBound(runId, caps.maxConcurrency);
-  control?.bindSeatGate(runBoundTarget(seatGate, deps.concurrency, runId));
   // 锚点：submit 给的（本次建 run）或 journal 里的（resume）。升级前的 run 两边都没有 → 缺席，
   // 进度事件不带 launchInputId，子代理不上报。
   const launch = input.launch ?? readRunLaunchAnchor(deps.journal, runId);
@@ -233,10 +246,13 @@ export function launchDynamicWorkflowRun(
 
   const makeDriver = createAgentRuntimeWorkflowDriver({
     journal: sequenceCapture.journal,
+    ...(input.ownsExecution === undefined ? {} : { ownsExecution: input.ownsExecution }),
     emit: (event) => {
       // 事件扇出绝不能把 run 打挂：钩子是观察者，异常吞在此边界并记日志。
       try {
-        if (deps.onRunEvent === undefined) return;
+        // resume 会复用 runId。旧 driver 的迟到报告与结算不能冒充新一代回执，
+        // 否则即使计划版本没变，也会把错误的执行结果交给派发观察者。
+        if (deps.onRunEvent === undefined || input.ownsExecution?.() === false) return;
         deps.onRunEvent(
           toProgressPayload({
             event,
@@ -304,7 +320,7 @@ export function launchDynamicWorkflowRun(
     ...(input.onQuiescenceProbe === undefined
       ? {}
       : { onQuiescenceProbe: input.onQuiescenceProbe }),
-    runtimeFactory: async ({
+    runtimeFactory: ({
       sessionId,
       actor,
       persona,
@@ -315,7 +331,7 @@ export function launchDynamicWorkflowRun(
       submitProfile,
       modelRequestAdmission,
     }) => {
-      const runtime = await deps.createActorRuntime({
+      return deps.createActorRuntime({
         runId,
         sessionId,
         actor,
@@ -351,6 +367,9 @@ export function launchDynamicWorkflowRun(
         })(),
         ...(subagentPermissionMode === undefined ? {} : { subagentPermissionMode }),
       });
+    },
+    prepareActorSession: async ({ actor, sessionId, runtime, assertOpen }) => {
+      // 先把 runtime 交给 driver 再接入：创建期间兄弟可能已失败，旧执行不能再覆盖恢复轮的 pin。
       // persona 的模型档位实际解析成了哪个模型，只有造好的 runtime 说得准（档位映射见
       // workflow-actor-model.ts）。先落库再接入会话：一次失败的会话持久化会让这次 ask 失败，
       // 但「当时选了哪个模型」这条审计事实照旧留在 journal 里。rehydrate 路径也要写——
@@ -381,7 +400,7 @@ export function launchDynamicWorkflowRun(
     },
   });
 
-  const settlement = runWorkflowScript({
+  return runWorkflowScript({
     askSpecs: compiled.askSpecs,
     sitePhases: compiled.sitePhases,
     worldRunCommands: compiled.worldRunCommands,
@@ -429,9 +448,6 @@ export function launchDynamicWorkflowRun(
     ...(control === undefined ? {} : { control }),
     validate: validateFn,
   });
-  // 治理器上的上界随 launch 一起结束：结算（含失败、取消）后本 run 不再抬任何 key 的增长上限，
-  // 高于新上限的 cap 由治理器当场拉下来（`limit_lowered`）。
-  return settlement.finally(() => deps.concurrency?.clearRunBound(runId));
 }
 
 /**

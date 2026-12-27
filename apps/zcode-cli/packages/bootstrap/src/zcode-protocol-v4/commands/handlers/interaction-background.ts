@@ -17,6 +17,10 @@ import {
   WORKFLOW_RUN_SETTINGS_REJECTED_FAULT_PREFIX,
 } from "@zcode/shared/zcode-protocol-v4";
 import { requireRecord } from "../record-access.js";
+import type {
+  V4InteractionRejectionReason,
+  V4InteractionResolveContext,
+} from "../../interaction-registry.js";
 import type { V4CommandCoreHost } from "../types.js";
 
 /**
@@ -33,14 +37,59 @@ export class V4CapabilityUnsupportedError extends Error {
   }
 }
 
+export class V4InteractionRejectedError extends Error {
+  readonly reasonCode: V4InteractionRejectionReason;
+
+  constructor(reasonCode: V4InteractionRejectionReason, interactionId: string) {
+    super(`interaction ${interactionId} rejected: ${reasonCode}`);
+    this.name = "V4InteractionRejectedError";
+    this.reasonCode = reasonCode;
+  }
+}
+
+function interactionResolveContext(
+  host: V4CommandCoreHost,
+  envelope: CommandEnvelope,
+  payload: CommandPayloadMap["resolveInteraction" | "snoozeInteractionAutoResolution"],
+  pluginDiscoveryUi: boolean,
+): V4InteractionResolveContext {
+  // wire 不带 turnId。只认服务端在入站时捕获的那一代，不能执行时再从当前会话
+  // 猜轮次：等待期间可能已换代，且子代理的发起轮次并不是父会话的 activeTurn。
+  const binding = host.interactions?.commandBinding(payload.interactionId);
+  if (binding?.rejection) {
+    throw new V4InteractionRejectedError(binding.rejection, payload.interactionId);
+  }
+  const envelopeTurnId = "turnId" in envelope ? envelope.turnId : undefined;
+  const payloadTurnId = "turnId" in payload ? payload.turnId : undefined;
+  const turnId = envelopeTurnId ?? payloadTurnId ?? binding?.turnId;
+  if (
+    (envelopeTurnId !== undefined && payloadTurnId !== undefined && envelopeTurnId !== payloadTurnId) ||
+    (turnId !== undefined && typeof turnId !== "string") ||
+    (binding?.turnId !== undefined && turnId !== binding.turnId)
+  ) {
+    throw new V4InteractionRejectedError(
+      "fault.command.interactionRejected.turnMismatch",
+      payload.interactionId,
+    );
+  }
+  return {
+    sessionId: envelope.sessionId ?? null,
+    clientId: envelope.clientId ?? null,
+    turnId: turnId ?? null,
+    pluginDiscoveryUi,
+  };
+}
+
 /**
  * resolveInteraction：投递应答给等待中的反向请求（interaction-broker 的 race deferred）。
  *
  * 语义保真（勘查结论）：
  * - 未命中（delivered === false，交互已被应答/已注销/未知 id）按幂等成功收口，不抛错——
  *   多端先到先得，晚到应答是无害幂等操作，抛 failed 会误导客户端。
- * - 不做 requireRecord：晚到应答可能发生在会话已收口/删除之后，同样必须无害；
- *   登记表按 interactionId 全局寻址，不依赖 record 存在。
+ * - 已知交互若 session/owner/turn 不匹配，或已过期/取消，必须拒绝；不能把安全边界
+ *   降成“未知交互”的幂等成功。
+ * - 不做 requireRecord：晚到应答可能发生在会话已收口/删除之后，同样必须无害；登记表按
+ *   interactionId 全局寻址，不依赖 record 存在。
  */
 async function resolveInteraction(
   host: V4CommandCoreHost,
@@ -48,19 +97,27 @@ async function resolveInteraction(
 ): Promise<CommandResult | undefined> {
   const payload = envelope.payload as CommandPayloadMap["resolveInteraction"];
   const mode = permissionGrantMode(payload.answer.optionId);
-  const delivered = mode
-    ? ((await host.interactions?.resolvePermissionMode(
+  const context = interactionResolveContext(
+    host,
+    envelope,
+    payload,
+    envelope.pluginDiscoveryUi === true,
+  );
+  const resolution = mode
+    ? ((await host.interactions?.resolvePermissionModeWithContext(
         payload.interactionId,
-        envelope.sessionId!,
+        context,
         mode,
-      )) ?? false)
-    : (host.interactions?.resolve(
-        payload.interactionId,
-        payload.answer,
-        envelope.sessionId,
-        envelope.pluginDiscoveryUi === true,
-      ) ?? false);
-  // 未命中也会返回 accepted；只有实际提交的授权才能作为新会话默认权限的依据。
+      )) ?? { status: "alreadyResolved" as const })
+    : (host.interactions?.resolveWithContext(payload.interactionId, payload.answer, context) ?? {
+        status: "alreadyResolved" as const,
+      });
+  if (resolution.status === "rejected") {
+    throw new V4InteractionRejectedError(resolution.reasonCode, payload.interactionId);
+  }
+  const delivered = resolution.status === "resolved";
+  // 未命中或同一归属的重复回复都返回 accepted；只有实际提交的授权才能作为新会话
+  // 默认权限的依据。已知的错误 owner/turn/生命周期状态在上面已经明确拒绝。
   if (delivered && mode) {
     return {
       type: "resolveInteraction",
@@ -82,7 +139,14 @@ async function snoozeInteractionAutoResolution(
   envelope: CommandEnvelope,
 ): Promise<CommandResult | undefined> {
   const payload = envelope.payload as CommandPayloadMap["snoozeInteractionAutoResolution"];
-  const snoozed = (await host.interactions?.snoozeAutoResolution(payload.interactionId)) ?? false;
+  const context = interactionResolveContext(host, envelope, payload, false);
+  const snoozed =
+    (await host.interactions?.snoozeAutoResolution(
+      payload.interactionId,
+      context.sessionId,
+      context.turnId,
+      context.clientId,
+    )) ?? false;
   if (!snoozed) {
     host.logger?.info?.("v4 snoozeInteractionAutoResolution no active countdown (idempotent)", {
       event: "zcode_protocol.v4.interaction_auto_resolution_already_snoozed",

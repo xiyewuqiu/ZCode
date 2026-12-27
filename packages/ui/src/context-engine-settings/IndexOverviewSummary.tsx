@@ -33,6 +33,8 @@ export function IndexOverviewSummary({
   const { intl, locale } = useZCodeIntl();
   const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
   const formatCount = (value: number): string => numberFormatter.format(value);
+  // 离线、旧端或首读尚未完成都不是未启用；说明汇总覆盖范围，不另存一份开关状态。
+  const unreadCount = totals.workspaceCount - totals.enabledCount - totals.disabledCount;
 
   const metrics: Array<{ key: string; labelId: string; value: string; warn?: boolean }> = [
     {
@@ -123,7 +125,7 @@ export function IndexOverviewSummary({
         {metrics.map((metric) => (
           <div
             key={metric.key}
-            className="flex flex-col justify-between rounded-lg border border-border/70 bg-background/50 px-3 py-2"
+            className="flex min-w-0 flex-col justify-between break-words rounded-lg border border-border/70 bg-background/50 px-3 py-2"
             data-metric={metric.key}
           >
             <span className="text-ui-xs text-foreground-subtle">
@@ -140,9 +142,14 @@ export function IndexOverviewSummary({
         ))}
       </div>
 
-      {!supportsList || readError ? (
-        <p className="text-ui-xs text-foreground-subtle" data-role="read-notice">
-          {readError ?? intl.formatMessage({ id: "settings.contextEngine.index.readUnsupported" })}
+      {!supportsList || readError || unreadCount > 0 ? (
+        <p role="status" className="text-ui-sm text-foreground-subtle" data-role="read-notice">
+          {readError ?? (supportsList
+            ? intl.formatMessage(
+                { id: "settings.contextEngine.index.summary.unread" },
+                { count: formatCount(unreadCount) },
+              )
+            : intl.formatMessage({ id: "settings.contextEngine.index.readUnsupported" }))}
         </p>
       ) : null}
     </div>

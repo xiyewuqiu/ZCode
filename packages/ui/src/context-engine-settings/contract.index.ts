@@ -1,11 +1,16 @@
 /**
- * Context Engine 的 v3 管理动作契约（只列全局管理页需要的写入面）。
+ * Context Engine 的 v3 只读批查与管理动作契约。
  *
  * 单独成文件是有意的：`architecture-policy.yaml` 对 `contract.ts` 有
- * `maxPublicMethods` 上限，读取面与动作面拆开后，两边都能保持小而清晰。
- * 所有方法都是 optional：旧 Host 不实现时管理页隐藏对应动作，但**不**回退到会建库的读面。
+ * `maxPublicMethods` 上限，基础服务与可选能力拆开后，两边都能保持小而清晰。
+ * RPC 代理会合成方法，只有 isProxyMethodNotFoundError 确认当前方法缺失才在本代停用它；
+ * 普通失败不能污染其他能力、其他 Host 或重连后的新代理。
  */
 import type { ContextIndexRootInfo, ContextStatusSnapshot } from "@zcode/shared";
+import type { ContextServicePort } from "./contract.js";
+
+export { isProxyMethodNotFoundError } from "@zcode/rpc";
+export type IndexService = ContextServicePort & ContextIndexAdminPort;
 
 export interface ContextIndexAdminPort {
   /** v3：只读批量状态；默认不得触发建库。 */
@@ -22,7 +27,7 @@ export interface ContextIndexAdminPort {
   exportDiagnostics?(workspacePath: string): Promise<string>;
   /** 索引根目录信息（路径、工作区数、总占用）。 */
   getIndexRootInfo?(): Promise<ContextIndexRootInfo>;
-  /** 迁移索引根目录；先复制校验再切换，失败保留旧根。 */
+  /** 同根只读返回；Host 无法保证跨进程切换时拒绝迁移，保留旧根。 */
   migrateIndexRoot?(newRoot: string): Promise<ContextIndexRootInfo>;
   /**
    * v3 M4：显式启用索引并开始构建（默认关闭时唯一能建库的动作）。

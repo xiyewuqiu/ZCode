@@ -32,14 +32,13 @@ export function buildCochangeEdges(
 
   for (const commit of commits) {
     const uniqueFiles = [...new Set(commit.files.map((f) => f.trim()).filter(Boolean))].sort();
-    if (
-      uniqueFiles.length < MIN_FILES_FOR_COCHANGE ||
-      uniqueFiles.length > MAX_FILES_FOR_COCHANGE
-    ) {
+    // 关键文件在摘要阶段已裁到 8 个，不能据此把几十个文件的迁移当作小范围联动。
+    const fileCount = Math.max(uniqueFiles.length, commit.fileCount ?? 0);
+    if (uniqueFiles.length < MIN_FILES_FOR_COCHANGE || fileCount > MAX_FILES_FOR_COCHANGE) {
       continue;
     }
 
-    const sizeWeight = 1 / Math.sqrt(uniqueFiles.length - 1);
+    const sizeWeight = 1 / Math.sqrt(fileCount - 1);
     const ageDays = Math.max(0, (nowMs - commit.authoredAt) / MS_PER_DAY);
     const recencyWeight = Math.exp(-ageDays / HALF_LIFE_DAYS);
     const pairDelta = sizeWeight * (0.35 + 0.65 * recencyWeight);

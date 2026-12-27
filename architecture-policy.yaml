@@ -629,25 +629,29 @@ modules:
     layers:
       domain: .
     owner: agent
-  # cli-session-execution：由 architecture:adopt 登记
+  # cli-session-execution：由 architecture:adopt 登记；冷恢复与执行租约共享同一 CLI 会话事实边界。
   - id: cli-session-execution
     roots:
       - apps/zcode-cli/packages/bootstrap/src/session-execution
       - apps/zcode-cli/packages/bootstrap/src/zcode-protocol/interaction-response-race.ts
       - apps/zcode-cli/packages/bootstrap/tests/session-execution
       - apps/zcode-cli/packages/core/src/runtime/permission-full-access.ts
+      - apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts
       - apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/permission-full-access.ts
       - apps/zcode-cli/packages/contracts/src/interfaces/permission-full-access.ts
       - apps/zcode-cli/packages/core/tests/permission-full-access.test.ts
+      - apps/zcode-cli/packages/core/tests/runtime-cold-recovery.test.ts
       - apps/zcode-cli/packages/bootstrap/tests/draft-permission-full-access.test.ts
     managed: true
     requires:
+      - provider-tool-rounds
       - shared
       - zcode-cli
     publicEntrypoints:
       - apps/zcode-cli/packages/bootstrap/src/session-execution/index.ts
       - apps/zcode-cli/packages/bootstrap/src/session-execution/contract.ts
       - apps/zcode-cli/packages/core/src/runtime/permission-full-access.ts
+      - apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts
     layers:
       app: .
     owner: conversation
@@ -675,17 +679,30 @@ modules:
       - adapters
       - ui
 
-  # 保留既有源码位置；精确登记源文件，不扩大到整个 CLI 或 handlers 目录。
+  # cli-arguments：CLI adapter 边界包含参数、terminal attachment、动态计划命令和 SEA 启动资产；不接管整个 CLI。
   - id: cli-arguments
     roots:
       - apps/zcode-cli/packages/cli/src/argument-parsing
       - apps/zcode-cli/packages/cli/src/arguments.ts
+      - apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts
+      - apps/zcode-cli/packages/cli/src/terminal-attachment/controller.ts
+      - apps/zcode-cli/packages/cli/src/plan-command.ts
+      - apps/zcode-cli/packages/cli/src/workflow-plan
+      - apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts
       - apps/zcode-cli/packages/cli/tests/argument-parsing
     managed: true
-    requires: []
+    requires:
+      - shared
+      - zcode-cli
     publicEntrypoints:
       - apps/zcode-cli/packages/cli/src/arguments.ts
       - apps/zcode-cli/packages/cli/src/argument-parsing/contract.ts
+      - apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts
+      # run.ts 在选择 attachment 路由后动态导入 controller；client 不是调度入口。
+      - apps/zcode-cli/packages/cli/src/terminal-attachment/controller.ts
+      - apps/zcode-cli/packages/cli/src/plan-command.ts
+      - apps/zcode-cli/packages/cli/src/workflow-plan/index.ts
+      - apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts
     layers: { adapters: . }
     owner: agent
   - id: workflow-tool-entrypoints
@@ -796,16 +813,22 @@ modules:
     layers: { contract: contract.ts, adapters: . }
     owner: plugin
 
+  # tool-result-settlement：工具执行结果与共享并发 lease 的同一 executor 边界；协调器不进入 shared 协议。
   - id: tool-result-settlement
     roots:
       - apps/zcode-cli/packages/core/src/runtime/tool-result-settlement
       - apps/zcode-cli/packages/core/src/runtime/methods/tool-result-settlement.ts
+      - apps/zcode-cli/packages/core/src/tool/concurrency-policy.ts
+      - apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts
       - apps/zcode-cli/packages/core/tests/tool-result-settlement
+      - apps/zcode-cli/packages/core/tests/tool-concurrency.test.ts
     managed: true
     requires: [zcode-cli, session-features, cli-file-touch]
     publicEntrypoints:
       - apps/zcode-cli/packages/core/src/runtime/methods/tool-result-settlement.ts
       - apps/zcode-cli/packages/core/src/runtime/tool-result-settlement/contract.ts
+      - apps/zcode-cli/packages/core/src/tool/concurrency-policy.ts
+      - apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts
     layers: { app: . }
     owner: agent
 
@@ -1347,6 +1370,7 @@ modules:
       - packages/web/src/platform
     managed: true
     requires:
+      - client
       - shared
       - ui
       - web
@@ -1928,6 +1952,7 @@ modules:
       - packages/ui/src/context-engine-settings
     managed: true
     requires:
+      - rpc
       - settings-search
       - shared
       - ui

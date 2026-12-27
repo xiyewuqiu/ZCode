@@ -32,9 +32,11 @@ import type {
   V4ConversationWorkflowRunsResult,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { IServiceAccessor } from "@zcode/services";
-import { ServiceProvider } from "@/hooks/useServices.js";
+import { GitStatusRepositoryContext } from "@/hooks/useGitRepository.js";
+import { ServiceProvider, useServices } from "@/hooks/useServices.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import {
+  isCurrentWorkspaceResolution,
   useWorkspaceServicesResolution,
   type WorkspaceServicesResolution,
 } from "@/hooks/useWorkspaceServices.js";
@@ -47,6 +49,10 @@ import { acquireWorkspaceConnection } from "@/v4/workspaceConnectionRegistry.js"
 import type { AttachmentUploadOptions } from "@/v4/attachmentUploadTransaction.js";
 
 export interface V4ConversationContextValue {
+  /** 与本次 transport 同源；持久化 pane 上的旧句柄不代表当前 attachment。 */
+  remoteSessionId?: string | null;
+  /** 事件执行时复核原物理连接；静态回放没有连接。 */
+  isConnectionCurrent?: () => boolean;
   layer: SessionDataLayer;
   sendCommand(
     envelope: CommandEnvelope,
@@ -133,9 +139,7 @@ function useRetainedReadyResolution(
   if (
     retain &&
     resolution.rpcReady &&
-    (retained?.key !== workspaceKey ||
-      retained.resolution.services !== resolution.services ||
-      retained.resolution.remoteSessionId !== resolution.remoteSessionId)
+    retained?.resolution !== resolution
   ) {
     setRetained({ key: workspaceKey, resolution });
   } else if (retained && (!retain || (!resolution.rpcReady && retained.key !== workspaceKey))) {
@@ -146,6 +150,28 @@ function useRetainedReadyResolution(
     : retain && retained?.key === workspaceKey
       ? retained.resolution
       : null;
+}
+
+function ConversationServices({
+  services,
+  children,
+}: {
+  services: IServiceAccessor;
+  children: ReactNode;
+}) {
+  const shell = useServices();
+  const repository = useContext(GitStatusRepositoryContext);
+  // App 的 Git 快照来自活动 Host；分屏切换只替换 services 会让旧快照穿透到另一 Host。
+  // 固定 Provider 层级，焦点迁移时只切换可见的快照，不重挂会话或另起 Git 监听。
+  return (
+    <ServiceProvider services={services}>
+      <GitStatusRepositoryContext.Provider
+        value={shell.gitService === services.gitService ? repository : null}
+      >
+        {children}
+      </GitStatusRepositoryContext.Provider>
+    </ServiceProvider>
+  );
 }
 
 function ReadyV4ConversationProvider({
@@ -161,17 +187,21 @@ function ReadyV4ConversationProvider({
   const { zcodeAgentService } = services;
   const platform = usePlatform();
   const bundle = useMemo(() => {
+    const lifetime = new AbortController();
     const transport = createAgentConversationTransport(zcodeAgentService, {
       workspacePath,
       workspaceIdentity,
+      ...(remoteSessionId ? { remoteSessionId } : {}),
       // 主 workspace resolver 已识别远端 endpoint，但这里曾丢弃
       // remoteSessionId，导致远端绝对路径被交给本机 zcode-media。仅本地 endpoint 注入转换器。
       ...(remoteSessionId === null && platform.createLocalMediaPreviewUrl
         ? { createLocalMediaPreviewUrl: platform.createLocalMediaPreviewUrl }
         : {}),
-    });
+    }, lifetime.signal);
     const layer = new SessionDataLayer({ transport });
     return {
+      lifetime,
+      remoteSessionId,
       layer,
       sendCommand: (envelope: CommandEnvelope, context?: { projectId?: string | null }) =>
         transport.sendCommand(envelope, context),
@@ -214,13 +244,16 @@ function ReadyV4ConversationProvider({
   useEffect(() => {
     return () => {
       bundle.layer.dispose();
+      // Provider 卸载不能留下可继续写入旧 Host 的 in-flight transport；abort 会让
+      // capture()/request() 在回执前失败关闭，而不会把迟到结果交给后继 Provider。
+      bundle.lifetime.abort();
     };
   }, [bundle]);
 
   return (
-    <ServiceProvider services={services}>
+    <ConversationServices services={services}>
       <V4ConversationContext.Provider value={bundle}>{children}</V4ConversationContext.Provider>
-    </ServiceProvider>
+    </ConversationServices>
   );
 }
 
@@ -301,13 +334,26 @@ export function V4PaneConversationProvider({
   unavailableFallback,
   disconnectedBanner,
 }: V4PaneConversationProviderProps) {
+  // PaneWorkspaceScope 只有路径时明确指向本机。通用解析器会借用同路径活跃远端 tab 的
+  // session，导致本地 pane 误绑远端；保留任一远端标识时仍按原规则解析，断连也不回落本机。
+  const isLocalPane =
+    Boolean(scope.workspacePath.trim()) &&
+    !scope.workspaceIdentity?.trim() &&
+    !scope.remoteSessionId?.trim();
   const targetResolution = useWorkspaceServicesResolution(
     scope.workspacePath,
     scope.remoteSessionId ?? null,
     scope.workspaceIdentity ?? null,
+    undefined,
+    { forceUnscoped: isLocalPane },
   );
   const ready = useRetainedReadyResolution(
-    `${scope.workspaceIdentity?.trim() || scope.workspacePath}\0${sessionId ?? "__draft__"}`,
+    // 缺少持久 identity 时，保留的旧视图仍须核对显式连接，不能串到同路径的另一 Host。
+    JSON.stringify([
+      scope.workspaceIdentity?.trim() || scope.workspacePath,
+      scope.workspaceIdentity?.trim() ? null : scope.remoteSessionId?.trim() || null,
+      sessionId,
+    ]),
     targetResolution,
     sessionId !== undefined,
   );
@@ -361,12 +407,23 @@ function ReadyV4PaneConversationProvider({
       agentService,
       scope.remoteSessionId ? undefined : platform.createLocalMediaPreviewUrl,
     );
+    // 共享 transport 会跨 pane 保温并切换远端代理。只撤销旧视图的入口，不销毁其他 pane 的连接，
+    // 也不拦截已经上行的 ACK。预热草稿卸载后的 deleteSession 仍由原控制器按目标收尾。
+    let detached = false;
     return {
       lease,
+      activate: () => {
+        detached = false;
+        lease.activateRemoteService();
+        return () => { detached = true; };
+      },
       value: {
+        remoteSessionId: scope.remoteSessionId ?? null,
         layer: lease.layer,
         sendCommand: (envelope: CommandEnvelope, context?: { projectId?: string | null }) =>
-          lease.transport.sendCommand(envelope, context),
+          detached && envelope.type !== "deleteSession"
+            ? Promise.reject(new Error("session.access.unavailable"))
+            : lease.transport.sendCommand(envelope, context),
         fileChanges: (params: V4ConversationFileChangesParams) =>
           lease.transport.fileChanges(params),
         fileRewindPreview: (params: V4ConversationFileRewindPreviewParams) =>
@@ -386,7 +443,9 @@ function ReadyV4PaneConversationProvider({
         workflowRuns: (params: V4ConversationWorkflowRunsParams) =>
           lease.transport.workflowRuns(params),
         attachmentPut: (params: V4AttachmentPutParams, options?: AttachmentUploadOptions) =>
-          lease.transport.attachmentPut(params, options),
+          detached
+            ? Promise.reject(new Error("session.access.unavailable"))
+            : lease.transport.attachmentPut(params, options),
         attachmentRead: (params) => lease.transport.attachmentRead(params),
         attachmentReadRange: (params) => lease.transport.attachmentReadRange(params),
         onRuntimeRestart: (listener: () => void) => lease.transport.onRuntimeRestart(listener),
@@ -409,7 +468,7 @@ function ReadyV4PaneConversationProvider({
   useLayoutEffect(() => {
     // acquire 发生在 render，只负责稳定租约；远端 proxy 换代引发的 store 更新和
     // 重订阅必须等到 commit，避免在渲染阶段同步更新现有 pane。
-    bundle.lease.activateRemoteService();
+    return bundle.activate();
   }, [bundle]);
 
   useEffect(() => {
@@ -419,10 +478,10 @@ function ReadyV4PaneConversationProvider({
   }, [bundle]);
 
   return (
-    <ServiceProvider services={services}>
+    <ConversationServices services={services}>
       <V4ConversationContext.Provider value={bundle.value}>
         {children}
       </V4ConversationContext.Provider>
-    </ServiceProvider>
+    </ConversationServices>
   );
 }

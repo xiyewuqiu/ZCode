@@ -1,6 +1,5 @@
 import { createNodePluginAdapter } from "@zcode/adapters/plugins";
 import { createOfficialPluginPreparation } from "./app/bundled-plugins.js";
-import { resolveZCodePlugins } from "./plugins.js";
 import { createMcpTransportFetch } from "@zcode/adapters";
 import { createSharedZCodeCredentialStore } from "@zcode/adapters/auth";
 import { createCredentialCipherBridge } from "@zcode/shared/credential-security";
@@ -227,23 +226,24 @@ export async function runZCodeProtocolAgent(
         getCliStorageRoot(resolvePath(configResult.config.storage.dir)),
       ),
     });
-    pluginPrewarm = resolveZCodePlugins({
-      pluginDiscovery,
-      workspaceIdentity: (options.env ?? process.env)[ZCODE_WORKSPACE_IDENTITY_ENV]?.trim(),
-      env: options.env,
-      logger,
-      workingDirectory: options.cwd,
-      pluginPreparation,
-    }).then(
-      () => undefined,
-      (error: unknown) => {
-        if (!pluginPreparation.signal.aborted)
-          logger.warn("Plugin startup preparation failed", {
-            event: "zcode_protocol.plugins.prewarm.failed",
-            errorType: error instanceof Error ? error.name : typeof error,
-          });
-      },
+    // 预热只准备官方缓存资产，不做一次无 session 的插件 discovery。
+    // discovery 依赖具体 App 的配置、权限、工作区和 workspaceIdentity；提前展开会让首个
+    // session 复用错误投影，还会与 createZCodeApp 的 resolveStartupPlugins 重复初始化。
+    const protocolPluginStorageRoot = getPluginStorageRoot(
+      getCliStorageRoot(resolvePath(configResult.config.storage.dir)),
     );
+    pluginPrewarm = pluginPreparation
+      .prepare({ logger, storageRoot: protocolPluginStorageRoot })
+      .then(
+        () => undefined,
+        (error: unknown) => {
+          if (!pluginPreparation.signal.aborted)
+            logger.warn("Plugin startup preparation failed", {
+              event: "zcode_protocol.plugins.prewarm.failed",
+              errorType: error instanceof Error ? error.name : typeof error,
+            });
+        },
+      );
     const runtimeEnv = options.env ?? process.env;
     options.lifecycle?.signal.throwIfAborted();
     providerRegistryRuntime = await acquireProtocolStartupResource({

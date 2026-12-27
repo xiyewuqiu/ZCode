@@ -3,6 +3,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import {
   EXTERNAL_API_ERROR_CODES,
   EXTERNAL_API_METHODS,
+  externalApiRequestMessageSchema,
   ZCODE_VERSION,
   type ExternalApiError,
   type ExternalApiErrorMessage,
@@ -86,6 +87,7 @@ function responseStatusForError(error: ExternalApiError): number {
   switch (error.code) {
     case EXTERNAL_API_ERROR_CODES.unauthorized:
       return 401;
+    case "fault.sessionResident.readonly":
     case EXTERNAL_API_ERROR_CODES.capabilityUnavailable:
     case EXTERNAL_API_ERROR_CODES.workspaceForbidden:
       return 403;
@@ -93,6 +95,10 @@ function responseStatusForError(error: ExternalApiError): number {
       return 404;
     case EXTERNAL_API_ERROR_CODES.payloadTooLarge:
       return 413;
+    case "event_gap":
+    case "command_outcome_unknown":
+      // 写入已尝试，不用通用 5xx 诱发中间件重放；调用方只能用原键对账。
+      return 409;
     case EXTERNAL_API_ERROR_CODES.handlerFailed:
     case EXTERNAL_API_ERROR_CODES.invalidResponse:
     case EXTERNAL_API_ERROR_CODES.internalError:
@@ -272,6 +278,8 @@ export function createExternalApiHttpServer(
     }
 
     const body = await readJsonBody(req, maxBodyBytes);
+    // 读取 body 跨过关闭边界后不能再登记握手或调用业务 handler。
+    if (closing || res.destroyed || res.writableEnded) return;
     if (!body.ok) {
       setJsonResponse(
         res,
@@ -285,6 +293,8 @@ export function createExternalApiHttpServer(
     if (pathname === "/v1/hello") {
       const established = establishExternalApiConnection(body.value, {
         serverVersion,
+        handlers: options.handlers,
+        ...(options.now !== undefined ? { now: options.now } : {}),
         ...(options.minProtocolVersion !== undefined
           ? { minProtocolVersion: options.minProtocolVersion }
           : {}),
@@ -304,7 +314,7 @@ export function createExternalApiHttpServer(
       return;
     }
 
-    const resolveConnection = (): ExternalApiConnection | undefined => {
+    const resolveConnection = (): { connection: ExternalApiConnection; signal: AbortSignal } | undefined => {
       const connectionId = readConnectionHeader(req);
       if (!connectionId) {
         setJsonResponse(
@@ -334,7 +344,7 @@ export function createExternalApiHttpServer(
         );
         return undefined;
       }
-      if (!found.connection) {
+      if (!found.connection || !found.signal) {
         setJsonResponse(
           res,
           400,
@@ -348,11 +358,34 @@ export function createExternalApiHttpServer(
         );
         return undefined;
       }
-      return found.connection;
+      return { connection: found.connection, signal: found.signal };
     };
 
-    const connection = resolveConnection();
-    if (!connection) return;
+    const binding = resolveConnection();
+    if (!binding || res.destroyed || res.writableEnded) return;
+    const { connection } = binding;
+    const stream = new AbortController();
+    const signal = AbortSignal.any([binding.signal, stream.signal]);
+    // 绝对 TTL、删除凭据与客户端消失都中断同一请求；只释放观察者，不中断已受理的会话命令。
+    const expire = () => {
+      if (res.destroyed || res.writableEnded) return;
+      if (res.headersSent || closing) {
+        res.end();
+        return;
+      }
+      // 超时发生在 Host 挂接时还没有 SSE 头，直接 end() 会制造空的 HTTP 200。
+      const request = externalApiRequestMessageSchema.safeParse(body.value);
+      const error = createExternalApiError(EXTERNAL_API_ERROR_CODES.connectionExpired,
+        "External API connection has expired; handshake again", { connectionId: connection.connectionId });
+      setJsonResponse(res, responseStatusForError(error), createExternalApiErrorResponse(
+        error, request.success ? request.data.id : undefined,
+      ));
+    };
+    binding.signal.addEventListener("abort", expire, { once: true });
+    res.once("close", () => {
+      binding.signal.removeEventListener("abort", expire);
+      stream.abort();
+    });
 
     if (pathname === EXTERNAL_API_HTTP_EVENTS_PATH) {
       const candidate = body.value;
@@ -377,7 +410,8 @@ export function createExternalApiHttpServer(
       }
 
       // 一次 SSE 流 = 一个订阅推送作用域；流关闭/连接断开时 abort 清理该作用域。
-      const abortController = new AbortController();
+      let markReady!: () => void;
+      const ready = new Promise<void>((resolve) => { markReady = resolve; });
       const ownerId = `http-sse:${connection.connectionId}:${randomUUID()}`;
       let streamOpen = false;
       let streamClosed = false;
@@ -399,7 +433,8 @@ export function createExternalApiHttpServer(
         if (streamClosed) return;
         streamClosed = true;
         pendingFrames = [];
-        abortController.abort();
+        stream.abort();
+        markReady();
       };
       const onResponseClose = (): void => abortStream();
       res.on("close", onResponseClose);
@@ -418,7 +453,9 @@ data: ${JSON.stringify(frame)}
       };
       const eventSink: ExternalApiEventSink = {
         ownerId,
-        signal: abortController.signal,
+        signal,
+        ready,
+        close: endStream,
         emit(frame) {
           return enqueueWrite(async () => {
             if (streamClosed) return;
@@ -453,7 +490,7 @@ data: ${JSON.stringify(frame)}
       }
 
       await enqueueWrite(async () => {
-        if (streamClosed) return;
+        if (streamClosed || signal.aborted || res.destroyed || res.writableEnded) return;
         res.writeHead(200, {
           "content-type": "text/event-stream; charset=utf-8",
           "cache-control": "no-store",
@@ -471,7 +508,7 @@ data: ${JSON.stringify(response)}
           if (streamClosed) return;
           await writeSseFrame(frame);
         }
-      });
+      }).finally(markReady);
       return;
     }
 
@@ -479,7 +516,9 @@ data: ${JSON.stringify(response)}
       connection,
       body.value,
       options.handlers,
+      { signal },
     );
+    if (signal.aborted || res.destroyed || res.writableEnded) return;
     if (response.type === "external-response") {
       setJsonResponse(res, 200, response);
       return;
@@ -488,7 +527,10 @@ data: ${JSON.stringify(response)}
   };
 
   const server = createServer((req, res) => {
+    // 写回故障同样结束当前作用域；不能让未处理的流错误打掉其他连接。
+    res.once("error", () => res.destroy());
     handle(req, res).catch((error: unknown) => {
+      if (closing || res.destroyed || res.writableEnded) return;
       log("external-api HTTP request failed", error);
       if (res.headersSent) {
         res.end();
@@ -504,14 +546,18 @@ data: ${JSON.stringify(response)}
     });
   });
 
+  let starting: Promise<{ host: string; port: number }> | undefined;
   let closing: Promise<void> | undefined;
   return {
     server,
     registry,
     listen() {
-      return new Promise((resolvePort, reject) => {
+      if (closing) return Promise.reject(new Error("External API HTTP server is closed"));
+      if (starting) return starting;
+      starting = new Promise<{ host: string; port: number }>((resolvePort, reject) => {
         const onError = (error: Error) => {
           server.off("listening", onListening);
+          starting = undefined;
           reject(error);
         };
         const onListening = () => {
@@ -524,21 +570,24 @@ data: ${JSON.stringify(response)}
         server.once("listening", onListening);
         server.listen(listenPort, listenHost);
       });
+      return starting;
     },
     close() {
       if (closing) return closing;
-      registry.dispose();
-      closing = new Promise<void>((resolveClose, rejectClose) => {
-        if (!server.listening) {
-          resolveClose();
-          return;
-        }
-        server.close((error) => {
-          if (error) rejectClose(error);
-          else resolveClose();
+      // listen(host) 在名称解析期间 listening 仍是 false，提前返回会遗留一个活端口。
+      // 先固定关闭 Promise，避免 abort 回调重入时重复关闭。
+      closing = (async () => {
+        await starting?.catch(() => undefined); // 启动失败已由 listen 的调用者接收。
+        if (!server.listening) return;
+        await new Promise<void>((resolveClose, rejectClose) => {
+          server.close((error) => {
+            if (error) rejectClose(error);
+            else resolveClose();
+          });
+          server.closeAllConnections();
         });
-        server.closeAllConnections?.();
-      });
+      })();
+      registry.dispose();
       return closing;
     },
   };

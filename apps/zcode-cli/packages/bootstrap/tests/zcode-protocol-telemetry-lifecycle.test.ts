@@ -8,6 +8,7 @@ import { createNodeProviderRuntimePathEnv } from "@zcode/provider-node";
 const telemetryMocks = vi.hoisted(() => ({
   preparationOptions: [] as unknown[],
   discoveryOwners: [] as unknown[],
+  discoverPlugins: vi.fn(),
   disposePluginDiscovery: vi.fn(),
   preparePlugins: vi.fn(async () => []),
   disposePluginPreparation: vi.fn(async () => {}),
@@ -30,6 +31,11 @@ vi.mock("@zcode/adapters/plugins", async (importOriginal) => {
     createNodePluginAdapter(options: Parameters<typeof original.createNodePluginAdapter>[0]) {
       const adapter = original.createNodePluginAdapter(options);
       const dispose = adapter.dispose.bind(adapter);
+      const discoverPlugins = adapter.discoverPlugins.bind(adapter);
+      adapter.discoverPlugins = async (...args) => {
+        telemetryMocks.discoverPlugins();
+        return discoverPlugins(...args);
+      };
       adapter.dispose = () => {
         telemetryMocks.disposePluginDiscovery();
         dispose();
@@ -187,6 +193,7 @@ describe("ZCode Protocol telemetry lifecycle", () => {
     telemetryMocks.emitToolOnAppCreate = false;
     telemetryMocks.preparationOwners = [];
     telemetryMocks.discoveryOwners = [];
+    telemetryMocks.discoverPlugins.mockClear();
     telemetryMocks.preparationOptions = [];
     telemetryMocks.appOptions = [];
   });
@@ -207,6 +214,7 @@ describe("ZCode Protocol telemetry lifecycle", () => {
   it("prewarms plugins without a session and disposes the process preparation owner", async () => {
     await runProtocolAgent(undefined);
     expect(telemetryMocks.preparePlugins).toHaveBeenCalledOnce();
+    expect(telemetryMocks.discoverPlugins).not.toHaveBeenCalled();
     expect(telemetryMocks.createdApp).not.toHaveBeenCalled();
     expect(telemetryMocks.disposePluginPreparation).toHaveBeenCalledOnce();
     expect(telemetryMocks.disposePluginDiscovery).toHaveBeenCalledOnce();

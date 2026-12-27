@@ -339,12 +339,15 @@ describe("归档永久删除执行面", () => {
     const other = await SqliteSessionStore.open({ dbPath });
     try {
       const preview = await previewSessionDeletionWith(host, params);
-      await other.registerSessionRuntime("root" as SessionId);
+      const release = await other.registerSessionRuntime("root" as SessionId);
+      await expect(store.registerSessionRuntime("root" as SessionId)).rejects.toThrow(
+        "session-data.running",
+      );
       expect(await execute(preview.revision)).toMatchObject({
         status: "blocked",
         reason: "in-use",
       });
-      await other.unregisterSessionRuntime("root" as SessionId);
+      await release();
       await expect(
         previewSessionDeletionWith(host, { ...params, workspace: { workspacePath: "/other" } }),
       ).rejects.toThrow("identity-mismatch");

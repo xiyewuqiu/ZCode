@@ -1,7 +1,6 @@
 import {
   existsSync,
   mkdtempSync,
-  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -10,7 +9,10 @@ import { builtinModules, createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import ts from "typescript";
-import { REQUIRED_ASAR_RUNTIME_MODULES } from "./desktop-runtime-manifest.mjs";
+import {
+  DESKTOP_RUNTIME_ENTRY_FILES,
+  REQUIRED_ASAR_RUNTIME_MODULES,
+} from "./desktop-runtime-manifest.mjs";
 
 const requireHere = createRequire(import.meta.url);
 const asar = requireHere("@electron/asar");
@@ -21,14 +23,6 @@ const BUILTIN_SPECIFIERS = new Set([
   "electron",
   "original-fs",
 ]);
-
-const RUNTIME_ENTRY_DIRS = [
-  "out/main",
-  "out/host",
-  "out/scheduler",
-  "out/extension-host",
-  "out/preload",
-];
 
 function isBuiltinSpecifier(specifier) {
   if (specifier.startsWith("node:") || specifier === "electron" || specifier.startsWith("electron/")) {
@@ -341,22 +335,13 @@ function collectSeedQueue(rootDir, requiredModules = REQUIRED_ASAR_RUNTIME_MODUL
     }
   }
 
-  for (const relativeDir of RUNTIME_ENTRY_DIRS) {
-    const absDir = join(rootDir, relativeDir);
-    if (!existsSync(absDir)) {
-      continue;
+  // 动态入口由 desktop-runtime-manifest 维护；缺少入口本身由 afterPack/preflight 报错，
+  // 模块图只遍历本次归档中实际存在的入口并继续严格检查其可达依赖。
+  for (const relativePath of DESKTOP_RUNTIME_ENTRY_FILES) {
+    const fullPath = join(rootDir, relativePath);
+    if (isFile(fullPath)) {
+      seeds.push(fullPath);
     }
-    const walk = (currentDir) => {
-      for (const entry of readdirSync(currentDir, { withFileTypes: true })) {
-        const fullPath = join(currentDir, entry.name);
-        if (entry.isDirectory()) {
-          walk(fullPath);
-        } else if (entry.isFile() && isJavaScriptModuleFile(entry.name)) {
-          seeds.push(fullPath);
-        }
-      }
-    };
-    walk(absDir);
   }
 
   if (isFile(rootPackageJsonPath)) {
@@ -389,6 +374,7 @@ function collectSeedQueue(rootDir, requiredModules = REQUIRED_ASAR_RUNTIME_MODUL
  */
 export function findPackagedAsarModuleGraphViolations({
   extractedAsarDir,
+  targetPlatformKey,
   requiredModules = REQUIRED_ASAR_RUNTIME_MODULES,
 }) {
   const violations = [];
@@ -422,6 +408,10 @@ export function findPackagedAsarModuleGraphViolations({
     );
 
     for (const reference of references) {
+      // @lydell 的 Linux 子集只有 Unix 实现，入口仍保留 process.platform === 'win32'
+      // 分支。只排除该目标下不可达的这一条边，其余引用（包括 unixTerminal）仍严格校验。
+      if (targetPlatformKey?.startsWith("linux-") && callerRelative === "node_modules/node-pty/lib/index.js" &&
+          reference.kind === "cjs" && reference.specifier === "./windowsTerminal") continue;
       if (isBuiltinSpecifier(reference.specifier)) {
         continue;
       }
@@ -461,6 +451,7 @@ export function findPackagedAsarModuleGraphViolations({
  */
 export function verifyPackagedAsarModuleGraph({
   appAsarPath,
+  targetPlatformKey,
   requiredModules = REQUIRED_ASAR_RUNTIME_MODULES,
 }) {
   if (!existsSync(appAsarPath)) {
@@ -472,6 +463,7 @@ export function verifyPackagedAsarModuleGraph({
     asar.extractAll(appAsarPath, extractDir);
     const { visitedFilesCount, violations } = findPackagedAsarModuleGraphViolations({
       extractedAsarDir: extractDir,
+      targetPlatformKey,
       requiredModules,
     });
     if (violations.length > 0) {

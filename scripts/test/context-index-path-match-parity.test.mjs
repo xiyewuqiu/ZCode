@@ -6,17 +6,11 @@ import { ContextSqliteStore } from "../../packages/context-engine/src/sqliteStor
 import { findFilePathsMatching } from "../../packages/context-engine/src/sqliteQueries.ts";
 
 /**
- * findFilePathsMatching 的性能改造必须保持排序语义。
+ * findFilePathsMatching 的路径命中集合与排序契约。
  *
- * 旧实现：把 `SELECT file_path FROM files` 全量拉进 JS 再逐条 includes。
- * 真实库 15775 文件实测 11.77ms/次，而它出现在**每次** hybrid 查询的
- * focus_proximity 召回里（hybridQuery.ts），属于无条件税。
- *
- * 新实现：SQL 侧先用 instr(lower(...)) 过滤掉不可能命中的行，再在 JS 里精算
- * 命中数与排序，实测 1.21ms/次。
- *
- * 这条改造唯一的风险是**顺序变了**——检索排序变了就是结果质量变了，而且
- * 没有任何异常或日志会提示。所以这里用同一份参照实现做对拍。
+ * 当前实现刻意保留「全量读取后在 JS 里排序」：SQL 的 file_path ASC 与
+ * `localeCompare` 不同序，硬塞 SQL 过滤既没有保住性能，也会改变检索结果。
+ * 这组用例只钉住对外不变量，不把已经撤回的 SQL 侧优化写成事实。
  */
 
 const silentLogger = { warn() {}, info() {}, debug() {}, error() {} };
@@ -151,6 +145,22 @@ describe("findFilePathsMatching", () => {
     const { store, cleanup } = openStoreWithPaths(SAMPLE_PATHS);
     try {
       expect(findFilePathsMatching(store, [], 20)).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("先对完整候选排序再限量，不能把排在 400 个弱命中之后的强命中裁掉", () => {
+    const weak = Array.from({ length: 420 }, (_, i) => `a/context-${i}.ts`);
+    const strongest = "z/Context/Index/Provider.ts";
+    const paths = [...weak, "y/context/Index.ts", strongest];
+    const { store, cleanup } = openStoreWithPaths(paths);
+    try {
+      // 构造插入顺序和 SQLite 字典序都靠后的唯一三词命中，不复用 referenceMatch 自证。
+      expect(findFilePathsMatching(store, ["context", "index", "provider"], 2)).toEqual([
+        strongest, "y/context/Index.ts",
+      ]);
+      expect(findFilePathsMatching(store, ["context"], 0)).toEqual([]);
     } finally {
       cleanup();
     }

@@ -1,9 +1,14 @@
 import { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { clearAppData, DEFAULT_WORKSPACE } from "#e2e/helpers/desktop-app";
+import {
+  clearAppData,
+  DEFAULT_WORKSPACE,
+  getAllWindowInfo,
+  switchToWorkspaceRendererWindow,
+} from "#e2e/helpers/desktop-app";
 import { resolveE2ERuntimePath } from "#e2e/helpers/e2e-runtime-paths";
 import { ensureToolCrossProductFullAccessMode } from "#e2e/helpers/conversation-session-tool-cross-product";
-import { countUpstreamRequests } from "#e2e/helpers/conversation-session-network";
+import { countUpstreamRequests, waitForUpstreamRequest } from "#e2e/helpers/conversation-session-network";
 import {
   getV4PaneSnapshot,
   getV4ConfigProjection,
@@ -13,10 +18,11 @@ import {
   sendV4Prompt,
   switchV4Mode,
   waitForV4AssistantMessageContaining,
+  waitForV4ConversationState,
   setV4ElectronWindowSize,
 } from "#e2e/helpers/v4-conversation";
 
-import { startDraftFromProject } from "#e2e/helpers/project-sidebar";
+import { ensureProjectExpanded, startDraftFromProject } from "#e2e/helpers/project-sidebar";
 import {
   activateResourceManagerTab,
   closeResourceManagerWindow,
@@ -173,6 +179,84 @@ async function expectTaskProcessResources(pid: number, running: boolean) {
   }
 }
 
+async function waitForDesktopActivity(expected: number) {
+  await browser.waitUntil(
+    () => browser.execute(async (count) => {
+      const { zcode } = window as unknown as {
+        zcode: { getDesktopSessionActivity(): Promise<{ runningAgentSessionCount: number }> };
+      };
+      return (await zcode.getDesktopSessionActivity()).runningAgentSessionCount === count;
+    }, expected),
+    { timeout: 30_000, timeoutMsg: `BGV01: Main 活动会话数未变为 ${expected}` },
+  );
+}
+
+async function hostPids() {
+  return browser.electron.execute((electron) =>
+    electron.app.getAppMetrics().filter((metric) => metric.name?.startsWith("zcode-host-"))
+      .map((metric) => metric.pid),
+  );
+}
+
+/** SAC02/06/07：文件屏障由真实 writer 消费；不能用切换草稿或隐藏窗口代替零观察者。 */
+async function advanceExplicitBashWithoutWindow(sessionId: string, outputPath: string, taskPid: number) {
+  const workId = await details().getAttribute("data-work-id");
+  expect(workId).toBeTruthy();
+  await waitForV4ConversationState(
+    (state) => state.sessionId === sessionId && state.state === "idle",
+    "BGV01: 父回合未结束，不能把前台活动当作后台 Bash 保活",
+  );
+  if (process.platform === "win32") {
+    await browser.execute(() => {
+      const { zcode } = window as unknown as {
+        zcode: { syncAppSettings(patch: { closeToTrayOnWindows: boolean }): void };
+      };
+      zcode.syncAppSettings({ closeToTrayOnWindows: false });
+    });
+  }
+  await waitForDesktopActivity(1);
+  const windows = await getAllWindowInfo();
+  expect(windows).toHaveLength(1);
+  const original = windows[0]!;
+  expect(isMainRendererUrl(original.url)).toBe(true);
+  const hosts = await hostPids();
+  expect(hosts).toHaveLength(1);
+  const marker = "EXPLICIT_THIRD_no_newline";
+  expect(await readFile(outputPath, "utf8")).not.toContain(marker);
+  await browser.electron.execute((electron, id) => {
+    const win = electron.BrowserWindow.fromId(id);
+    if (!win) throw new Error(`BGV01: 找不到原窗口 ${id}`);
+    win.close();
+  }, original.id);
+  await browser.waitUntil(async () => (await getAllWindowInfo()).length === 0, {
+    timeout: 15_000, timeoutMsg: "BGV01: 最后一个原生窗口没有关闭",
+  });
+  try {
+    await release("EXPLICIT", 2);
+    await browser.waitUntil(async () => (await readFile(outputPath, "utf8")).includes(marker), {
+      timeout: 15_000, timeoutMsg: "BGV01: 无窗口时原 Bash 输出文件没有新增第三段",
+    });
+    expect(await getAllWindowInfo()).toHaveLength(0);
+    expect(await hostPids()).toEqual(hosts);
+  } finally {
+    // 即使取证失败也要先交回一个真实 renderer，不能让后续用例操作已销毁的窗口。
+    await browser.electron.execute((electron) => { electron.app.emit("activate"); });
+    await switchToWorkspaceRendererWindow(DEFAULT_WORKSPACE, 30_000);
+  }
+  const reopened = await getAllWindowInfo();
+  expect(reopened).toHaveLength(1);
+  expect(reopened[0]!.id).not.toBe(original.id);
+  await ensureProjectExpanded(DEFAULT_WORKSPACE);
+  await selectV4TaskById(sessionId, 30_000);
+  await openRow();
+  await contains(marker);
+  expect(await details().getAttribute("data-work-id")).toBe(workId);
+  expect(await details().$('[data-testid="background-bash-file"]').getAttribute("title")).toBe(outputPath);
+  expect(Number(await readFile(join(ROOT, "EXPLICIT.pid"), "utf8"))).toBe(taskPid);
+  expect(await hostPids()).toEqual(hosts);
+  await waitForDesktopActivity(1);
+}
+
 async function readAgentLogs() {
   const logDir = process.env.ZCODE_LOG_DIR!;
   const files = (await readdir(logDir)).filter((file) => file.endsWith(".jsonl"));
@@ -219,7 +303,7 @@ describe("后台 Bash 实时输出详情", () => {
   ]) {
     it(`${caseId}: 退出前两次更新、两流中文无换行、8 KiB 淘汰与复用标签页 (${name})`, async function () {
       this.timeout(120000);
-      const { outputPath } = await launch(name!);
+      const { sessionId, outputPath } = await launch(name!);
       const taskPid = Number(await readFile(join(ROOT, `${name}.pid`), "utf8"));
       if (name === "EXPLICIT") await expectTaskProcessResources(taskPid, true);
       expect(await details().$('button[data-testid="background-bash-stop"]').isExisting()).toBe(
@@ -255,8 +339,13 @@ describe("后台 Bash 实时输出详情", () => {
       ).toBe(true);
       await expectStatusBarAlignment();
       expect((await stat(outputPath)).size).toBeGreaterThan(8192);
-      await release(name!, 2);
-      await contains(`${name}_THIRD_no_newline`);
+      if (name === "EXPLICIT") {
+        expect(requests).toBe(2); // 首次工具请求 + 父回合的工具结果请求，不含标题。
+        await advanceExplicitBashWithoutWindow(sessionId, outputPath, taskPid);
+      } else {
+        await release(name!, 2);
+        await contains(`${name}_THIRD_no_newline`);
+      }
       if (name === "EXPLICIT")
         await browser.saveScreenshot(
           join(process.env.ZCODE_E2E_ARTIFACT_DIR!, "background-bash-live.png"),
@@ -272,6 +361,21 @@ describe("后台 Bash 实时输出详情", () => {
       expect(await details().$('[data-testid="background-bash-running"]').isExisting()).toBe(false);
       await expectStatusBarAlignment();
       if (name === "EXPLICIT") {
+        // 等完成通知实际唤醒原会话，避免把后台结束和新回合启动之间的瞬时零计数当成收尾。
+        const notification = {
+          lastUserMessageIncludes: [
+            "<task-notification>",
+            "<tool-use-id>toolu_bgv_EXPLICIT</tool-use-id>",
+            "<status>completed</status>",
+          ],
+        };
+        await waitForUpstreamRequest(notification, "BGV01: 重挂后原 Bash 完成通知未送达");
+        await waitForV4ConversationState(
+          (state) => state.sessionId === sessionId && state.state === "idle",
+          "BGV01: 重挂后原会话未收尾",
+        );
+        await waitForDesktopActivity(0);
+        expect(await countUpstreamRequests(notification)).toBe(1);
         const logDir = process.env.ZCODE_E2E_RUNTIME_LOG_DIR;
         expect(logDir).toBeTruthy();
         const files = (await readdir(logDir!)).filter((file) => file.endsWith(".log"));

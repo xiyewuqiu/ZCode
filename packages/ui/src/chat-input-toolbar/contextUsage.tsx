@@ -1,5 +1,7 @@
-import { useMemo, useState, type CSSProperties } from "react";
-import { type ZCodeContextUsageBreakdownItem } from "@zcode/shared";
+import { useMemo, useState, type CSSProperties, type PointerEvent } from "react";
+import { Database } from "lucide-react";
+import { Button } from "@/components/ui/button.js";
+import type { ZCodeContextUsageBreakdownItem, ZCodeModelCacheObservation } from "@zcode/shared";
 import { TID_CHAT_CONTEXT_USAGE_TRIGGER } from "@zcode/shared/test-ids";
 import {
   Context,
@@ -67,7 +69,7 @@ export function formatContextCacheHitRateLabel(
   locale: string,
   options: { showBelowThreshold?: boolean } = {},
 ): string | null {
-  if (hitRate === null || hitRate === undefined || !Number.isFinite(hitRate)) {
+  if (hitRate == null || !Number.isFinite(hitRate) || hitRate < 0 || hitRate > 1) {
     return null;
   }
 
@@ -82,7 +84,7 @@ export function formatContextCacheHitRateLabel(
   return new Intl.NumberFormat(locale, {
     maximumFractionDigits: 1,
     style: "percent",
-  }).format(Math.max(0, hitRate));
+  }).format(hitRate);
 }
 
 function getBreakdownToneStyle(index: number): CSSProperties {
@@ -161,7 +163,7 @@ export function buildContextUsageProgressSegments(
 }
 
 export function getRenderableTaskUsage<
-  T extends { used: number; size: number },
+  T extends { used: number; size: number; cacheObservation?: ZCodeModelCacheObservation },
 >(taskUsage: T | null): T | null {
   if (!taskUsage) {
     return null;
@@ -170,13 +172,87 @@ export function getRenderableTaskUsage<
   if (
     !Number.isFinite(taskUsage.used) ||
     !Number.isFinite(taskUsage.size) ||
-    taskUsage.used <= 0 ||
+    taskUsage.used < 0 ||
+    // 只有显式读零或写零时，协议水位仍为 0；此时只开放缓存明细，不伪造上下文占用率。
+    (taskUsage.used === 0 && !taskUsage.cacheObservation) ||
     taskUsage.size <= 0
   ) {
     return null;
   }
 
   return taskUsage;
+}
+
+function CacheObservationDetails({
+  observation,
+  intl,
+  numberFormatter,
+}: {
+  observation: ZCodeModelCacheObservation;
+  intl: ReturnType<typeof useZCodeIntl>["intl"];
+  numberFormatter: Intl.NumberFormat;
+}) {
+  // 估算和实测来自不同口径；读取或写入缺失时不能借用旧聚合的数字。
+  const rows = [
+    // 请求运行期间允许切换下一轮选型，这里只用本次执行时的模型快照。
+    ["developerTools.network.provider", observation.providerId],
+    ["developerTools.network.model", observation.modelId],
+    ["chat.contextUsage.cacheObservation.estimatedPrefix", observation.expectedCacheableTokens],
+    ["chat.contextUsage.cacheObservation.reportedRead", observation.cacheReadTokens],
+    ["chat.contextUsage.cacheObservation.reportedWrite", observation.cacheWriteTokens],
+  ] as const;
+  // 三项都属于上一层的前缀估算，不是 provider 分项账单，也不是整个上下文的百分比。
+  const prefixEstimates = [
+    ["chat.contextUsage.breakdown.systemPrompt", observation.stableSystemTokens],
+    ["settings.subagents.table.tools", observation.toolTokens],
+    ["chat.contextUsage.breakdown.messages", observation.prefixMessageTokens],
+  ] as const;
+  // 无比较基线既可能是首次观测，也可能是历史替换后的重置；都不能据此宣称发生了驱逐。
+  const explanation = observation.cacheMiss
+    ? "chat.contextUsage.cacheObservation.miss"
+    : !observation.coldSinceLastTurn
+      ? null
+      : observation.previousFingerprint === undefined
+        ? "chat.contextUsage.cacheObservation.baseline"
+        : "chat.contextUsage.cacheObservation.changed";
+
+  return (
+    <div className="space-y-1.5 border-t border-border pt-3 text-ui-sm text-foreground first:border-t-0 first:pt-0">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="font-medium">
+          {intl.formatMessage({ id: "chat.contextUsage.cacheObservation.title" })}
+        </span>
+        <span className="text-foreground-subtle">
+          {intl.formatMessage({ id: "settings.usage.tokenUnit" })}
+        </span>
+      </div>
+      <dl className="space-y-1">
+        {rows.map(([id, value]) => (
+          <div className="grid grid-cols-[minmax(0,1fr)_fit-content(60%)] items-baseline gap-x-2 gap-y-0.5" key={id}>
+            <dt className="min-w-0 text-foreground-subtle">{intl.formatMessage({ id })}</dt>
+            <dd className="min-w-0 text-right font-mono tabular-nums wrap-anywhere">
+              {typeof value === "number"
+                ? numberFormatter.format(value)
+                : value || intl.formatMessage({ id: "chat.contextUsage.cacheObservation.missing" })}
+            </dd>
+            {id === "chat.contextUsage.cacheObservation.estimatedPrefix" ? (
+              <dd className="col-span-2 flex flex-wrap gap-x-3 gap-y-0.5 ps-2 text-ui-xs text-foreground-subtle">
+                {prefixEstimates.map(([label, tokens]) => (
+                  <span key={label}>
+                    {intl.formatMessage({ id: label })}{" "}
+                    <span className="font-mono tabular-nums">{numberFormatter.format(tokens)}</span>
+                  </span>
+                ))}
+              </dd>
+            ) : null}
+          </div>
+        ))}
+      </dl>
+      {explanation ? (
+        <p className="text-foreground-subtle">{intl.formatMessage({ id: explanation })}</p>
+      ) : null}
+    </div>
+  );
 }
 
 export function ChatContextUsage({
@@ -188,6 +264,7 @@ export function ChatContextUsage({
     used: number;
     size: number;
     cache?: { hitRate: number | null };
+    cacheObservation?: ZCodeModelCacheObservation;
     breakdown?: ZCodeContextUsageBreakdownItem[];
   } | null;
   intl: ReturnType<typeof useZCodeIntl>["intl"];
@@ -199,28 +276,24 @@ export function ChatContextUsage({
     () => new Intl.NumberFormat(locale),
     [locale],
   );
+  // 观测明细可单独更新；容量文案与累计命中率不要依赖整个请求投影对象。
+  const used = renderableTaskUsage?.used;
+  const size = renderableTaskUsage?.size;
+  const hitRate = renderableTaskUsage?.cache?.hitRate;
   const contextUsageLabel = useMemo(() => {
-    if (!renderableTaskUsage) {
-      return null;
+    if (used === undefined || size === undefined) return null;
+    if (used === 0) {
+      return intl.formatMessage({ id: "chat.contextUsage.cacheObservation.title" });
     }
-
     return intl.formatMessage(
       { id: "chat.contextUsage" },
-      {
-        used: numberFormatter.format(renderableTaskUsage.used),
-        total: numberFormatter.format(renderableTaskUsage.size),
-      },
+      { used: numberFormatter.format(used), total: numberFormatter.format(size) },
     );
-  }, [intl, numberFormatter, renderableTaskUsage]);
-  const cacheHitRateLabel = useMemo(() => {
-    return formatContextCacheHitRateLabel(
-      renderableTaskUsage?.cache?.hitRate,
-      locale,
-      {
-        showBelowThreshold: import.meta.env.DEV,
-      },
-    );
-  }, [locale, renderableTaskUsage]);
+  }, [intl, numberFormatter, size, used]);
+  const cacheHitRateLabel = useMemo(
+    () => formatContextCacheHitRateLabel(hitRate, locale, { showBelowThreshold: import.meta.env.DEV }),
+    [hitRate, locale],
+  );
   const breakdownSegments = useMemo(
     () => buildContextUsageBreakdownSegments(renderableTaskUsage?.breakdown),
     [renderableTaskUsage?.breakdown],
@@ -242,16 +315,26 @@ export function ChatContextUsage({
     return null;
   }
 
-  const usagePercent = Math.min(
-    Math.max(renderableTaskUsage.used / renderableTaskUsage.size, 0),
-    1,
-  );
-  const compactTokenUsageLabel = formatContextUsageSummary({
-    locale,
-    percent: usagePercent,
-    size: renderableTaskUsage.size,
-    used: renderableTaskUsage.used,
-  });
+  // 实测读写可能只上报一个 0。此时没有上下文水位，圆环、进度和占比都会误导为已知 0%。
+  const hasCapacityUsage = renderableTaskUsage.used > 0;
+  const usagePercent = Math.min(renderableTaskUsage.used / renderableTaskUsage.size, 1);
+  const triggerProps = {
+    "aria-label": contextUsageLabel,
+    "data-chat-toolbar-popover-trigger": "true",
+    "data-testid": TID_CHAT_CONTEXT_USAGE_TRIGGER,
+    className: "text-foreground-subtle",
+    onPointerDown: (event: PointerEvent<HTMLButtonElement>) => {
+      if (
+        !event.defaultPrevented &&
+        event.pointerType === "touch" &&
+        typeof window !== "undefined" &&
+        window.matchMedia?.("(hover: none)").matches &&
+        !contextOpen
+      ) {
+        setContextOpen(true);
+      }
+    },
+  };
 
   return (
     <Context
@@ -260,46 +343,45 @@ export function ChatContextUsage({
       open={contextOpen}
       onOpenChange={setContextOpen}
     >
-      <ContextTrigger
-        aria-label={contextUsageLabel}
-        className="text-foreground-subtle"
-        data-chat-toolbar-popover-trigger="true"
-        data-testid={TID_CHAT_CONTEXT_USAGE_TRIGGER}
-        onPointerDown={(event) => {
-          if (
-            !event.defaultPrevented &&
-            event.pointerType === "touch" &&
-            typeof window !== "undefined" &&
-            window.matchMedia?.("(hover: none)").matches &&
-            !contextOpen
-          ) {
-            setContextOpen(true);
-          }
-        }}
-      />
+      {hasCapacityUsage ? (
+        <ContextTrigger {...triggerProps} />
+      ) : (
+        <ContextTrigger>
+          <Button type="button" variant="ghost" size="icon-md" {...triggerProps}>
+            <Database aria-hidden="true" className="size-3.5" />
+          </Button>
+        </ContextTrigger>
+      )}
       <ContextContent
-        className="!w-80 !rounded-xl !shadow-md"
+        className="!w-80 max-w-(--radix-hover-card-content-available-width) max-h-(--radix-hover-card-content-available-height) overflow-y-auto !rounded-xl !shadow-md"
         side="top"
         sideOffset={2}
       >
         <ContextContentBody className="space-y-3">
-          <div className="space-y-2">
-            <div className="flex min-w-0 mb-3 items-center gap-3">
-              <span className="shrink-0 text-ui-base font-medium text-foreground">
-                {intl.formatMessage({ id: "chat.contextUsage.title" })}
-              </span>
-              <span className="ml-auto shrink-0 text-right font-mono text-ui-sm text-foreground-subtle">
-                {compactTokenUsageLabel}
-              </span>
+          {hasCapacityUsage ? (
+            <div className="space-y-2">
+              <div className="flex min-w-0 mb-3 items-center gap-3">
+                <span className="shrink-0 text-ui-base font-medium text-foreground">
+                  {intl.formatMessage({ id: "chat.contextUsage.title" })}
+                </span>
+                <span className="ml-auto shrink-0 text-right font-mono text-ui-sm text-foreground-subtle">
+                  {formatContextUsageSummary({
+                    locale,
+                    percent: usagePercent,
+                    size: renderableTaskUsage.size,
+                    used: renderableTaskUsage.used,
+                  })}
+                </span>
+              </div>
+              <Progress
+                className="h-2 bg-surface"
+                indicatorClassName="min-w-2"
+                segments={progressSegments}
+                value={usagePercent * PERCENT_MAX}
+              />
             </div>
-            <Progress
-              className="h-2 bg-surface"
-              indicatorClassName="min-w-2"
-              segments={progressSegments}
-              value={usagePercent * PERCENT_MAX}
-            />
-          </div>
-          {breakdownSegments.length > 0 || cacheHitRateLabel ? (
+          ) : null}
+          {hasCapacityUsage && (breakdownSegments.length > 0 || cacheHitRateLabel) ? (
             <>
               {breakdownSegments.length > 0 ? (
                 <div
@@ -351,6 +433,13 @@ export function ChatContextUsage({
                 </div>
               ) : null}
             </>
+          ) : null}
+          {renderableTaskUsage.cacheObservation ? (
+            <CacheObservationDetails
+              observation={renderableTaskUsage.cacheObservation}
+              intl={intl}
+              numberFormatter={numberFormatter}
+            />
           ) : null}
         </ContextContentBody>
       </ContextContent>

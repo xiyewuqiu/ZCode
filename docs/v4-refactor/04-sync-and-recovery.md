@@ -25,8 +25,8 @@ client                  connection facade               CLI publisher
 
 服务端裁决：
 
-- `base.logEpoch` 与当前 CLI epoch 相同，且 `base.seq` 仍在保留窗内：`mode="resume"`，从 `(base.seq, now]` 续传。
-- 无 base、epoch 不同、base 超出保留窗或客户端要求 `forceSnapshot`：`mode="snapshot"`。
+- `base.logEpoch` 与当前 CLI epoch 相同，`base.seq` 是保留窗内可衔接的权威水位、订阅投影兼容且重放在该端预算内：`mode="resume"`，从 `(base.seq, now]` 续传。
+- 无 base、epoch 不同、跨越历史缺口、客户端要求 `forceSnapshot`、已知投影能力/profile 改变或合并后超限：`mode="snapshot"`。在线、初订和修复使用同一过滤、编码及 op/字节预算，不得以超大重放绕过慢端隔离。
 - 同 `(connectionId, topic)` 重订阅只替换该连接的旧 subscription；另一连接的同 topic subscription 不受影响。
 - 活跃订阅的 `v4/conversation/resync` 必须精确命中当前 connection registry 中的
   `subscriptionId`，保持同一 subId/profile/topic；客户端不能借 resync 选择 topic、connection
@@ -111,9 +111,15 @@ physical recovery batch，全部进入 connection-owned queue 后才 commit。re
 supersede 该 sub 的旧 reservation；旧 reservation 的迟到 commit 必须返回 `false`。旧 reservation
 之后进入的权威事件仍由新 recovery snapshot/replay 覆盖，不能因 supersede 丢失。
 
-`base` 匹配 epoch、处于保留窗且未要求 `forceSnapshot` 时回 `mode="resume"`，从
+`base` 满足 §1 的续传条件且未要求 `forceSnapshot` 时回 `mode="resume"`，从
 `(base.seq,currentSeq]` 重新生成 replay；其他情况回 `mode="snapshot"`。同一连接的另一个 topic、
 同 topic 的另一个 connection 均不受影响。
+
+### 1.3 代际与排空
+
+- 只有未提交且仍是当前 initial 的 reservation 可回滚 replacement。期间发生的事件不能套用新连接能力回填旧订阅，旧订阅恢复后须补齐或取最新快照。初帧已提交后，即便又有 online/recovery 在途，旧 rollback 也不得生效。
+- 同一 epoch 重物化替换历史时，已发布水位不得回退或表示不同基线；旧 projection 的在途帧作废。仅补控制状态且历史结构不变时可从旧水位发送完整修订 patch，保留已分页窗口。
+- `unsubscribeConnection` 作废对应 publisher 上该连接的订阅和待发帧，不影响其他连接。`dispose` 封闭实例并作废全部旧句柄。`hasPendingAdmission` 只统计尚未 commit 的本地批次；`hasPendingDelivery` 还包括可稍后修复的缓存、快照意图和水位差。执行排空不能把慢观察者、保留日志、客户端 ACK 或已提交帧当作未完成执行。
 
 ## 2. 客户端规范 apply
 
@@ -128,9 +134,15 @@ fault/timed-out ordinal 的 wire 静默丢弃；同 ordinal 仅允许同 `logica
 
 ```ts
 function onLogicalFrame(store, frame, deliveryKind) {
-  if (frame.subscriptionId !== store.subscriptionId) return; // 旧代际
-
+  if (frame.topic !== store.topic || frame.subscriptionId !== store.subscriptionId) return;
+  // 先校验安全整数区间、ACK 绑定的 epoch、snapshot 身份与水位（见 §2.1）。
+  // 无权威 base 的 delta、非法区间或矛盾的快照均不得进入下述 apply。
   if (frame.payload.kind === "snapshot") {
+    if (isOlderSnapshotInSameEpoch(store, frame)) {
+      if (!store.hasAppliedBase) requestForcedRecovery(store);
+      else if (deliveryKind === "recovery") markRecoveryFrameSeen(store);
+      return;
+    }
     store.replaceAll(frame.payload.snapshot); // 整体替换
     store.logEpoch = frame.payload.snapshot.logEpoch;
     store.seq = frame.toSeq;
@@ -170,8 +182,8 @@ function onLogicalFrame(store, frame, deliveryKind) {
 
 封闭规则：
 
-1. snapshot 永远整体替换，绝不 merge。
-2. `toSeq <= localSeq` 永远不重复修改 projection，也不产生额外 resubscribe；若它是完整、有效的
+1. 合法 snapshot 永远整体替换，绝不 merge；同 epoch 低水位不得回退，同 seq 可由权威重新投影。
+2. delta 的 `toSeq <= localSeq` 永远不重复修改 projection，也不产生额外 resubscribe；若它是完整、有效的
    recovery logical frame，仍需标记该 flight 已收到交付。
 3. 第一个 gap 只创建一个在途 resync；在 `deliveryKind="recovery"` 的 logical frame 完整校验并被接受前，后续 gap/fault
    复用同一 flight，而不是在 RPC ACK 到达时提前清除。
@@ -250,6 +262,31 @@ function onLogicalFrame(store, frame, deliveryKind) {
     线上订阅去发现。占位行在界面上必须可见且说明原因，不能静默消失——静默丢行会让用户以为消息
     丢了，那是比错误面板更坏的失真。
 
+### 2.1 Conversation 投影、历史游标和释放边界
+
+```text
+SessionDataLayer 连接 → topic entry → 同 entry 的租约共享一个 store
+  subscribe ACK 绑定 subId / logEpoch → activate → 校验 logical frame → 原子发布 snapshot + ready
+  同 sub gap/fault → resync(已有 base 或 null) → 同 sub、同 epoch ACK + 有效 recovery → 续流
+  已就绪投影 → rows/range(首行之前) → 仍属本次读取 → 前插到最新窗口，不推进订阅水位
+  末份租约释放 → keep-warm 到期 / forget / dispose → 移除路由、关监听、退订视图
+```
+
+- 两种 delivery 共用此边界。换订阅先撤旧路由；旧 ACK、帧、fault、恢复结果不能修改新代。仅 fresh subscribe ACK 可绑定新 epoch，same-sub ACK 不得改写它。仅保留的旧画面不是 base。旧 epoch 的高 seq 不能压住新 epoch 的低 seq。若 recovery 完整帧先于 ACK 回调，当前 flight 只暂持该帧引用，核对 subId、epoch 与 mode 后才发布；不积压 online，后继缺口仍按规则 9 续传。在线快照仍可独立建立 base。
+- `fromSeq/toSeq` 是非负安全整数，`fromSeq <= toSeq`；`(N,N]` 只允许空 delta，过滤后的 `(N,M]` 可无操作但仍推进至 M。delta 本身无 epoch，依赖当前订阅和已应用的同 epoch base。snapshot 核对会话、ACK epoch、`fromSeq=0`、`seq=toSeq`。不一致走同订阅有界恢复，起因分别记 `snapshotInvalid` / `applyGap`，不循环 fresh subscribe。无行变更不复制历史窗口。
+- 单页与目录共用一次在途读取。仅接受同订阅、同 epoch、未换整份快照、未被裁剪或历史补丁作废的结果；按请求时的水位设下界，不因尾部流式增长拒绝历史，也不以查询 `atSeq` 替换订阅水位。按 rowId 严格前移、升序去重；不前进时停止。目录每批仍最多 25 页，页内不重复共享，提交时一次拼入最新尾窗；更早的部分继续按需上翻。
+- 验收：先接新 ACK 再投旧帧；在 ACK 与 snapshot 之间发送恰好衔接旧画面的 delta；交错空进度帧、逆序区间、低水位 recovery 和新 online snapshot；分页中插入尾部增量、同首行快照、分支截断或换代，旧 `finally` 不清新请求；同 topic `forget → acquire → 旧 lease.release` 不动新 entry。关闭只释放视图资源，不停止 CLI、不重发命令、不复制 CommandInbox。
+
+### 2.2 B11 静态验收场景
+
+B11 的三个状态所有者必须保持单一路径，不引入协议字段或第二个输入队列：
+
+- **投影与水位**：`ConversationProjectionStore` 独占 `{snapshot, projectionReady, activeSubscriptionLogEpoch, recoveryFlight}`。新 ACK 先绑定 `subscriptionId/logEpoch`，旧代 ACK、旧帧、迟到 cleanup 均不得写入新代；snapshot 只能整体替换，delta 只能从当前 `seq` 衔接，`toSeq <= seq` 的重复帧静默丢弃。恢复 ACK 与 recovery frame 交错时只保留一个在途 flight；flight 期间抵达的 online 只记录水位，不缓存第二份 delta，待 recovery 收口后从新 base 继续一次 successor resync。
+- **历史与去重**：`rows/range` 读取固定发起时水位，尾部流式增长不抬高回包 `atSeq` 的验收下界；每页及跨页按 `rowId` 升序去重，游标不前进即停止，查询结果不能推进订阅 `seq`。旧历史请求的 `finally` 不得清掉更新代的请求或 `loadingOlder`。
+- **输入显示与释放**：已发命令只存在 `optimisticCommands` overlay，按 `commandId` 去重，并由权威 queue/row/marker 对账收口；不得在 UI store 再建一份可执行 queue。`SessionDataLayer` 与 workspace registry 的 lease/release 必须幂等；`forget/dispose` 立即撤销路由、监听、timer 和 subscription，keep-warm timer 只能释放它创建的原 entry；换代移出的旧 registry entry 在最后一个 lease 释放后清场，不得影响新 entry。
+
+上述验收只约束 renderer 的状态、时序和资源所有权；wire schema、RPC 参数/结果及 `CommandInbox` 不在 B11 修改范围内。
+
 ## 3. 自动恢复触发矩阵
 
 | 触发                        | 客户端/host 动作                                                                    | 权威恢复结果                                                   |
@@ -304,10 +341,12 @@ send(commandId, payload)
         │
         └─ 重连或 ACK 丢失 ────────> commands/query[{sessionId,commandId}]
                                       │
-                                      ├─ duplicate/noop/failed -> 收口
+                                      ├─ accepted/duplicate    -> 已准入，输入仍等权威投影或终态
+                                      ├─ noop/明确拒绝或失败    -> 终态清账
                                       ├─ discarded queue/guide -> 静默清账
                                       ├─ discarded startNow    -> 用户确认后才能用新 command 重发
-                                      └─ unknown               -> 保留待确认线索，不呈现 UI 错误
+                                      ├─ outcomeUnknown        -> 提示核实，不重发、不解锁首发目录
+                                      └─ unknown/查询不可用     -> 保留待确认线索，不呈现新错误
 ```
 
 CLI queue 只保证当前进程内可靠。CLI restart 时，已 admitted 但尚未进入 transcript 的 input 不自动恢复为可执行 queue，而是在 discarded input ledger 写入 tombstone；`commands/query` 返回 `failed` + `fault.command.inputDiscardedOnRestart` + 持久 `delivery`。ledger 只用于证明“该输入已被明确丢弃”，不能携带自动执行语义。UI 对 `queue/guide` 静默清账；无权威结论的 `unknown` 保留待确认线索直到明确结果、权威投影或既有 TTL，不呈现错误；只有未进入 transcript 的 `startNow` 保留原文本和附件引用，待用户确认后以**新的 commandId** 重发。
@@ -316,6 +355,26 @@ CLI queue 只保证当前进程内可靠。CLI restart 时，已 admitted 但尚
 上限只作用于 settled。query 与 execute 使用同一 key gate，持久化回源按 session 建一次惰性索引并由
 新 anchor/marker/child/discarded 事实增量更新。任一持久化读取失败必须返回
 `fault.command.queryUnavailable`，不能伪装成 `unknown`；`unknown` 本身不缓存。
+
+### 5.1 G51 断线、只读与审批验收（待运行）
+
+```text
+desktop-continuous 直流 / web-remote-replayable 快照与补缺
+  → 原 attachment + runtime + 会话订阅 → live 且投影就绪 → registry 只读查账
+    → 原 workspaceKey、sessionId（首发另查 null）、commandId、原条目仍有效 → 结算
+    → 换绑、退订、旧批次或旧请求 → 不回写新视图、不续发、不代退新订阅
+  → 用户操作 → 当前可写 pane + 原目标复核 → Host owner/lease → CLI CommandInbox 唯一准入
+```
+
+两端共用原命令与查询协议。`workspaceKey = workspaceIdentity?.trim() || workspacePath`；远端路由还要匹配原 attachment。只读视图可查账、查看并关闭未知提示，不能借恢复、审批或 Settings 回调写入。关闭只隐藏提示，不改 CLI 事实。以下按真实命令号计数，跨连接物理帧重投不计新命令。
+
+| 编号 | 前置与操作 | 预期 |
+| --- | --- | --- |
+| G51-1 | 发送后扣 ACK，重连分批查 65 项；交错 `unknown`、`queryUnavailable`、查询异常、重复或错键结果和已提交行 | 每批至多 64；无结论不清账、不续 TTL、不显示新错误。已命中本端 queue/真实用户行/对应 marker 的条目不复活；查询不发送命令。 |
+| G51-2 | `failed/fault.command.outcomeUnknown` 后刷新、只读打开、关闭提示，再投旧失败或丢弃 | 使用已有未知文案；不能重发或按失败释放首发，关闭后仍可对账。明确接纳或权威投影消除未知。 |
+| G51-3 | 新连接、同名会话或同号订阅已生效，再释放旧连接 ACK、查询、生命周期回调及清理 | 旧连接不改新代状态、不发下一批、不经换绑后的代理退订；同一 live 代的流式更新不重复查账。 |
+| G51-4 | 从 A 切 B、切只读或换同号请求，触发旧权限/问答/插件/Hook 回调及迟到响应 | 按当前订阅代、交互身份及 Hook 的工作区、会话、flow、generation 和原目标验证。旧回调不审批、不暂停、不清后继表单、不写后继错误；重复提交只发一次，敏感内容只记摘要。 |
+| G51-5 | 对已丢弃输入分别注入 queue、guide、缺 disposition 和明确 startNow；更换工作区、关闭提示、过期、连点重发 | 仅 `failed/inputDiscardedOnRestart` 且 `inputDisposition.delivery=startNow` 的有效输入可由原工作区可写入口确认一次。缺证明的旧记录等重新查证；首发以 null 桶、新会话号和新命令号提交，保留原正文、附件与归属。其余不重发。 |
 
 最终不变量：每条已提交输入必须且只能处于 `queue / guided row / transcript / explicit rejected|failed|discarded` 之一。ACK 丢失、gap、重连或 restart 都不能造成“UI 已清空、权威层无记录”。
 

@@ -22,6 +22,7 @@ import {
   DisposableStore,
   CancellationToken,
   EventMultiplexer,
+  toDisposable,
 } from "./foundation.js";
 import { BufferReader, BufferWriter, serialize, deserialize } from "./serialization.js";
 import { IMessagePassingProtocol } from "./protocol.js";
@@ -105,6 +106,9 @@ export class IPCServer<TContext = string>
   readonly onDidRemoveConnection = this._onDidRemoveConnection.event;
 
   private readonly disposables = new DisposableStore();
+  private readonly pendingHandshakes = new Set<IDisposable>();
+  private readonly connectionDisposables = new Set<IDisposable>();
+  private disposed = false;
 
   get connections(): Connection<TContext>[] {
     return [...this._connections];
@@ -113,36 +117,91 @@ export class IPCServer<TContext = string>
   constructor(onDidClientConnect: Event<ClientConnectionEvent>) {
     this.disposables.add(
       onDidClientConnect(({ protocol, onDidClientDisconnect }) => {
-        // 等待客户端发来的第一条消息：ctx（客户端身份标识）
-        const onFirstMessage = Event.once(protocol.onMessage);
+        if (this.disposed) return;
 
-        this.disposables.add(
-          onFirstMessage((msg) => {
+        // ctx 还没到时也必须监听断连；否则半握手连接会把 protocol.onMessage 回调
+        // 永久挂在 IPCServer 上，迟到帧还可能创建一个已失效的 connection。
+        let stage: "handshake" | "creating" | "connected" | "closed" = "handshake";
+        let firstMessage: IDisposable | undefined;
+        let disconnectListener: IDisposable | undefined;
+        let connectionCleanup: IDisposable | undefined;
+        let handshakeCleanup!: IDisposable;
+
+        const closeHandshake = () => {
+          if (stage === "connected") {
+            connectionCleanup?.dispose();
+            return;
+          }
+          if (stage === "closed") return;
+          stage = "closed";
+          firstMessage?.dispose();
+          disconnectListener?.dispose();
+          this.pendingHandshakes.delete(handshakeCleanup);
+        };
+        handshakeCleanup = toDisposable(closeHandshake);
+        this.pendingHandshakes.add(handshakeCleanup);
+
+        disconnectListener = onDidClientDisconnect(() => {
+          if (stage === "connected") {
+            connectionCleanup?.dispose();
+            return;
+          }
+          // 断连可能发生在 ChannelServer 构造/Initialize 发送期间，先记住 closed，
+          // 首帧回调收尾时再释放刚创建的对象，不能让 stale callback 抢救旧连接。
+          handshakeCleanup.dispose();
+        });
+
+        firstMessage = Event.once(protocol.onMessage)((msg) => {
+          if (stage !== "handshake" || this.disposed) return;
+          stage = "creating";
+          firstMessage?.dispose();
+          this.pendingHandshakes.delete(handshakeCleanup);
+
+          let channelServer: ChannelServer<TContext> | undefined;
+          let channelClient: ChannelClient | undefined;
+          try {
             const reader = new BufferReader(msg);
             const ctx = deserialize(reader) as TContext;
 
-            // 为这个连接创建独立的 ChannelServer 和 ChannelClient
-            const channelServer = new ChannelServer(protocol, ctx);
-            const channelClient = new ChannelClient(protocol);
+            // 为这个连接创建独立的 ChannelServer 和 ChannelClient。
+            // ChannelServer 的 owner 是这条连接；断连时必须和反向 ChannelClient 一起收口。
+            channelServer = new ChannelServer(protocol, ctx);
+            channelClient = new ChannelClient(protocol);
 
-            // 把已注册的 channel 推送给新连接
-            this.channels.forEach((channel, name) => channelServer.registerChannel(name, channel));
+            this.channels.forEach((channel, name) => channelServer!.registerChannel(name, channel));
 
             const connection: Connection<TContext> = { channelServer, channelClient, ctx };
+            connectionCleanup = toDisposable(() => {
+              if (stage === "closed") return;
+              stage = "closed";
+              disconnectListener?.dispose();
+              this.connectionDisposables.delete(connectionCleanup!);
+              channelServer!.dispose();
+              channelClient!.dispose();
+              this._connections.delete(connection);
+              if (!this.disposed) this._onDidRemoveConnection.fire(connection);
+            });
+            this.connectionDisposables.add(connectionCleanup);
+
+            // 构造期间若已断连或 IPCServer 已收口，不能发布这条 connection；清掉刚创建的对象即可。
+            if (stage === "closed" || this.disposed) {
+              this.connectionDisposables.delete(connectionCleanup);
+              channelServer.dispose();
+              channelClient.dispose();
+              return;
+            }
+
+            stage = "connected";
             this._connections.add(connection);
             this._onDidAddConnection.fire(connection);
-
-            // 客户端断开时清理
-            this.disposables.add(
-              onDidClientDisconnect(() => {
-                channelServer.dispose();
-                channelClient.dispose();
-                this._connections.delete(connection);
-                this._onDidRemoveConnection.fire(connection);
-              }),
-            );
-          }),
-        );
+          } catch (error) {
+            stage = "closed";
+            disconnectListener?.dispose();
+            channelServer?.dispose();
+            channelClient?.dispose();
+            console.error("RPC client handshake failed", error);
+          }
+        });
       }),
     );
   }
@@ -245,6 +304,7 @@ export class IPCServer<TContext = string>
   }
 
   registerChannel(channelName: string, channel: IServerChannel<TContext>): void {
+    if (this.disposed) return;
     this.channels.set(channelName, channel);
 
     // 推送到所有已连接的客户端
@@ -254,11 +314,14 @@ export class IPCServer<TContext = string>
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.disposables.dispose();
-    for (const connection of this._connections) {
-      connection.channelClient.dispose();
-      connection.channelServer.dispose();
-    }
+
+    for (const handshake of [...this.pendingHandshakes]) handshake.dispose();
+    this.pendingHandshakes.clear();
+    for (const connection of [...this.connectionDisposables]) connection.dispose();
+    this.connectionDisposables.clear();
     this._connections.clear();
     this.channels.clear();
     this._onDidAddConnection.dispose();

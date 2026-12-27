@@ -32,6 +32,8 @@ import {
   type SessionResidentTakeoverResultMessage,
   type SessionResidentWorkspaceTarget,
 } from "@zcode/shared/session-resident";
+import { sessionLifecycleSnapshotSchema } from "@zcode/shared/zcode-protocol";
+import { conversationTopic } from "@zcode/shared/zcode-protocol-v4";
 import type {
   ConversationTopicWireCandidate,
   V4ConversationResyncResult,
@@ -39,11 +41,14 @@ import type {
 } from "@zcode/shared/zcode-protocol-v4";
 import {
   createSessionResidentOwnerBridge,
+  type SessionResidentLocalOwner,
   type SessionResidentOwnerBridge,
+  type SessionResidentOwnerBridgeOptions,
 } from "./sessionResidentOwnerBridge.js";
 import {
   NOOP_SESSION_RESIDENT_HOST_LOGGER,
   createSessionResidentError,
+  isSessionResidentOwnerUnavailableError,
   sessionResidentErrorMessage,
   sessionResidentSessionKeyOf,
   workspaceFieldsOf,
@@ -58,15 +63,23 @@ export interface SessionResidentBridgeOptions {
   getAgentService: () => IZCodeAgentService | null | undefined;
   logger?: SessionResidentBridgeLogger;
   createRequestId?: (prefix: string) => string;
+  isDraining?: () => boolean;
+  releaseIdleSessionForTakeover?: SessionResidentOwnerBridgeOptions["releaseIdleSessionForTakeover"];
 }
 
 export interface SessionResidentBridgeAcquireInput extends SessionResidentWorkspaceTarget {
   sessionId: string;
   options: SessionResidentSubscribeOptions;
+  writeOnly?: true;
+  childOf?: SessionResidentAcquireMessage["childOf"];
+  /** 原端口关闭或该连接又发出新订阅时，旧 ACK 只能用于清理。 */
+  isCurrent?: () => boolean;
+  /** ACK 与首帧可能同栈到达，在 resolve 前交给原 attachment 识别，绝不随 wire 传输。 */
+  onReadonlyLease?: (leaseId: string) => void;
 }
 
 export type SessionResidentBridgeAcquireOutcome =
-  | { mode: "owner" }
+  | { mode: "owner"; owner: SessionResidentLocalOwner }
   | {
       mode: "readonly";
       leaseId: string;
@@ -104,10 +117,13 @@ export interface SessionResidentBridgeReadInput extends SessionResidentWorkspace
   sessionId: string;
   method: SessionResidentBridgeReadMethod;
   params: Record<string, unknown>;
+  leaseId?: string;
 }
 
 export interface SessionResidentBridgeTakeoverInput extends SessionResidentWorkspaceTarget {
   sessionId: string;
+  /** 本地 attachment 生命周期，不序列化到协议。 */
+  isDetached?: () => boolean;
 }
 
 export type SessionResidentBridgeTakeoverOutcome = {
@@ -120,9 +136,11 @@ export interface SessionResidentBridge {
   handleMessage(raw: unknown): boolean;
   acquire(input: SessionResidentBridgeAcquireInput): Promise<SessionResidentBridgeAcquireOutcome>;
   takeover(input: SessionResidentBridgeTakeoverInput): Promise<SessionResidentBridgeTakeoverOutcome>;
-  release(subscriptionId: string): Promise<void>;
+  cleanup(operation: Promise<void>): void;
+  release(leaseId: string): Promise<void>;
+  isActiveLease(leaseId: string): boolean;
   resync(
-    subscriptionId: string,
+    leaseId: string,
     params: { base: { logEpoch: string; seq: number } | null; forceSnapshot?: boolean },
   ): Promise<V4ConversationResyncResult>;
   read(input: SessionResidentBridgeReadInput): Promise<SessionResidentBridgeReadOutcome>;
@@ -138,14 +156,13 @@ export interface SessionResidentBridge {
     sessionId: string,
     reason?: string,
   ): SessionLifecycleSnapshot;
-  noteLocalOwner(target: SessionResidentWorkspaceTarget, sessionId: string): void;
-  releaseLocalOwnerIfNotAnnounced(target: SessionResidentWorkspaceTarget, sessionId: string): void;
-  reportOwnerUnavailable(
-    target: SessionResidentWorkspaceTarget,
-    sessionId: string,
-    reason: string,
-  ): void;
-  onReadonlyFrame(target: SessionResidentWorkspaceTarget): Event<ConversationTopicWireCandidate>;
+  localOwner: SessionResidentOwnerBridge["localOwner"];
+  runLocalOperation: SessionResidentOwnerBridge["runLocalOperation"];
+  noteLocalOwner: SessionResidentOwnerBridge["noteLocalOwner"];
+  runOwnerRelease: SessionResidentOwnerBridge["runOwnerRelease"];
+  retireSubscription: SessionResidentOwnerBridge["retireSubscription"];
+  hasPendingWork(): boolean;
+  onReadonlyFrame(target: SessionResidentWorkspaceTarget, accepts?: (leaseId: string) => boolean): Event<ConversationTopicWireCandidate>;
   onReadonlyLifecycle(target: SessionResidentWorkspaceTarget): Event<SessionLifecycleSnapshot>;
   dispose(): void;
 }
@@ -227,15 +244,12 @@ export function createSessionResidentBridge(
   const pendingTakeover = new Map<string, PendingTakeover>();
 
   const readonlyLeases = new Map<string, SubscriberLeaseRecord>();
-  const readonlyLeaseBySubscriptionId = new Map<string, string>();
-  const readonlyLeaseBySessionKey = new Map<string, string>();
-  const readonlySessionKeys = new Map<
-    string,
-    { target: SessionResidentWorkspaceTarget; sessionId: string }
-  >();
-  const lifecycleRevisionBySessionKey = new Map<string, number>();
+  // 一个 Host 上多个端口可同时观察同一会话。订阅 id 只在各自的 CLI 路由内有效，跨端口按 lease 操作。
+  const leasesBySessionKey = new Map<string, Set<string>>();
+  const lifecycleBySessionKey = new Map<string, { revision: number }>();
+  let activeBridgeWork = 0;
   const unavailableLifecycleBySessionKey = new Map<string, SessionLifecycleSnapshot>();
-  const readonlyFrameEmitters = new Map<string, Emitter<ConversationTopicWireCandidate>>();
+  const readonlyFrameEmitters = new Map<string, Emitter<SessionResidentReadonlyFrameMessage>>();
   const readonlyLifecycleEmitters = new Map<string, Emitter<SessionLifecycleSnapshot>>();
 
   const postMessage = (message: unknown): void => {
@@ -251,8 +265,43 @@ export function createSessionResidentBridge(
   const ownerBridge: SessionResidentOwnerBridge = createSessionResidentOwnerBridge({
     postMessage,
     getAgentService: options.getAgentService,
+    ...(options.isDraining ? { isDraining: options.isDraining } : {}),
     logger,
+    ...(options.releaseIdleSessionForTakeover
+      ? { releaseIdleSessionForTakeover: options.releaseIdleSessionForTakeover }
+      : {}),
   });
+
+  type Request = SessionResidentAcquireMessage | SessionResidentReadMessage |
+    SessionResidentResyncMessage | SessionResidentReleaseMessage | SessionResidentTakeoverMessage;
+
+  function sendRequest<P extends { reject: (error: Error) => void }>(
+    pending: Map<string, P>,
+    entry: P,
+    message: Request,
+  ): void {
+    if (disposed) {
+      entry.reject(createSessionResidentError("sessionResidentBridgeDisposed", "Bridge is disposed"));
+      return;
+    }
+    try {
+      // schema 拒绝的消息在 main 不会得到应答，必须先校验再登记 pending。
+      const validated = sessionResidentMessageSchema.parse(message);
+      pending.set(message.requestId, entry);
+      options.postMessage(validated);
+    } catch (error) {
+      pending.delete(message.requestId);
+      entry.reject(createSessionResidentError("sessionResidentHostUnavailable", sessionResidentErrorMessage(error)));
+    }
+  }
+
+  function trackBridgeWork(operation: Promise<void>): void {
+    // parentPort 转发与端口断开后的退订不经过 RPC 计数，不能据此提前判定可回收。
+    activeBridgeWork++;
+    void operation.catch((error: unknown) => {
+      logger.warn("[session-resident] bridge operation failed", { error: sessionResidentErrorMessage(error) });
+    }).finally(() => { activeBridgeWork--; });
+  }
 
   const nextRequestId = (prefix: string): string => {
     if (options.createRequestId) return options.createRequestId(prefix);
@@ -264,13 +313,13 @@ export function createSessionResidentBridge(
     const lease = readonlyLeases.get(leaseId);
     if (!lease) return;
     readonlyLeases.delete(leaseId);
-    if (readonlyLeaseBySubscriptionId.get(lease.subscriptionId) === leaseId) {
-      readonlyLeaseBySubscriptionId.delete(lease.subscriptionId);
-    }
     const key = sessionResidentSessionKeyOf(lease.target, lease.sessionId);
-    if (readonlyLeaseBySessionKey.get(key) === leaseId) readonlyLeaseBySessionKey.delete(key);
-    if (readonlySessionKeys.get(key)?.sessionId === lease.sessionId) {
-      readonlySessionKeys.delete(key);
+    const ids = leasesBySessionKey.get(key);
+    ids?.delete(leaseId);
+    if (!ids?.size) {
+      leasesBySessionKey.delete(key);
+      // 失联后 UI 会清理订阅。退订不是显式重挂，不能靠它抹掉失联事实并恢复首写资格。
+      lifecycleBySessionKey.delete(key);
     }
   };
 
@@ -294,12 +343,9 @@ export function createSessionResidentBridge(
     sessionId: string,
   ): void => {
     const key = sessionResidentSessionKeyOf(target, sessionId);
-    const previousLeaseId = readonlyLeaseBySessionKey.get(key);
-    if (previousLeaseId) removeSubscriberLease(previousLeaseId);
-    readonlySessionKeys.delete(key);
+    for (const leaseId of leasesBySessionKey.get(key) ?? []) removeSubscriberLease(leaseId);
     unavailableLifecycleBySessionKey.delete(key);
-    lifecycleRevisionBySessionKey.delete(key);
-    ownerBridge.clearOwnerRevocation(target, sessionId);
+    lifecycleBySessionKey.delete(key);
   };
 
   const recordOwnerUnavailable = (
@@ -310,8 +356,9 @@ export function createSessionResidentBridge(
     const key = sessionResidentSessionKeyOf(target, sessionId);
     const existing = unavailableLifecycleBySessionKey.get(key);
     if (existing) return existing;
-    const revision = (lifecycleRevisionBySessionKey.get(key) ?? 0) + 1;
-    lifecycleRevisionBySessionKey.set(key, revision);
+    // 首帧前的 lifecycle 预查可能已返回 revision > 1。失联必须严格越过观察者见过的水位。
+    const revision = (lifecycleBySessionKey.get(key)?.revision ?? 0) + 1;
+    lifecycleBySessionKey.delete(key);
     const snapshot = unavailableSnapshot(sessionId, revision);
     unavailableLifecycleBySessionKey.set(key, snapshot);
     for (const lease of readonlyLeases.values()) {
@@ -337,30 +384,26 @@ export function createSessionResidentBridge(
       );
       return;
     }
+    const target = workspaceFieldsOf(pending.input);
     if (message.mode === "owner") {
-      // 显式重新 subscribe 拿到写 owner（旧 owner 已退出/释放）：清掉本 Host 残留的只读映射与
-      // unavailable 缓存，否则之前只读 attach 的会话会继续被写边界拒绝、lifecycle 仍返回 faulted。
-      const target: SessionResidentWorkspaceTarget = {
-        workspacePath: pending.input.workspacePath,
-        ...(pending.input.workspaceIdentity
-          ? { workspaceIdentity: pending.input.workspaceIdentity }
-          : {}),
-      };
-      clearReadonlySessionState(target, pending.input.sessionId);
-      pending.resolve({ mode: "owner" });
+      try {
+        const owner = ownerBridge.acceptOwnerGrant(
+          target, pending.input.sessionId, message.writeLeaseId, pending.input.childOf,
+        );
+        // 本地 subscribe 仍可能失败或被取消，只有端口确认绑定后才清掉上代失联状态。
+        pending.resolve({ mode: "owner", owner });
+      } catch (error) {
+        pending.reject(error as Error);
+      }
       return;
     }
-    const target: SessionResidentWorkspaceTarget = {
-      workspacePath: pending.input.workspacePath,
-      ...(pending.input.workspaceIdentity
-        ? { workspaceIdentity: pending.input.workspaceIdentity }
-        : {}),
-    };
     const workspaceKey = sessionResidentWorkspaceKey(target);
     const key = sessionResidentSessionKeyOf(target, pending.input.sessionId);
-    const previousLeaseId = readonlyLeaseBySessionKey.get(key);
-    if (previousLeaseId && previousLeaseId !== message.leaseId) {
-      removeSubscriberLease(previousLeaseId);
+    if (pending.input.isCurrent?.() === false || pending.input.writeOnly ||
+        ownerBridge.localOwner(target, pending.input.sessionId)) {
+      trackBridgeWork(sendRelease(message.leaseId));
+      pending.reject(createSessionResidentError("sessionResidentLeaseNotOwned", "Subscription was superseded"));
+      return;
     }
     const lease: SubscriberLeaseRecord = {
       leaseId: message.leaseId,
@@ -372,10 +415,12 @@ export function createSessionResidentBridge(
       unavailable: false,
     };
     readonlyLeases.set(lease.leaseId, lease);
-    readonlyLeaseBySubscriptionId.set(lease.subscriptionId, lease.leaseId);
-    readonlyLeaseBySessionKey.set(key, lease.leaseId);
-    readonlySessionKeys.set(key, { target, sessionId: lease.sessionId });
+    const ids = leasesBySessionKey.get(key) ?? new Set<string>();
+    ids.add(lease.leaseId);
+    leasesBySessionKey.set(key, ids);
+    lifecycleBySessionKey.set(key, { revision: lifecycleBySessionKey.get(key)?.revision ?? 0 });
     unavailableLifecycleBySessionKey.delete(key);
+    pending.input.onReadonlyLease?.(lease.leaseId);
     pending.resolve({
       mode: "readonly",
       leaseId: lease.leaseId,
@@ -394,14 +439,16 @@ export function createSessionResidentBridge(
       );
       return;
     }
-    const target: SessionResidentWorkspaceTarget = {
-      workspacePath: pending.input.workspacePath,
-      ...(pending.input.workspaceIdentity
-        ? { workspaceIdentity: pending.input.workspaceIdentity }
-        : {}),
-    };
-    // main 已原子转移 writeOwner；本 Host 包装器立即退出只读态并允许写命令走本地 base。
-    clearReadonlySessionState(target, pending.input.sessionId);
+    const { sessionId } = pending.input;
+    try {
+      const owner = ownerBridge.acceptOwnerGrant(pending.input, sessionId, message.writeLeaseId);
+      clearReadonlySessionState(pending.input, sessionId);
+      if (pending.input.isDetached?.()) throw new Error("fault.connection.closed");
+      ownerBridge.noteLocalOwner(owner);
+    } catch (error) {
+      pending.reject(error as Error);
+      return;
+    }
     pending.resolve({
       mode: "owner",
       ownerHostId: message.ownerHostId,
@@ -454,23 +501,39 @@ export function createSessionResidentBridge(
     pending.resolve({ route: "remote", result: message.result });
   };
 
+  function invalidateReadonlyLease(lease: SubscriberLeaseRecord, reason: string) {
+    // 旧连接的失败与同 Host 另一 attachment 的新 ACK 可以交错。只有最后一条有效 lease
+    // 失效才发布会话级故障；同一 owner 退场时 Main 会逐条通知，不能替后继连接推断故障。
+    if (!currentLease(lease)) return;
+    lease.unavailable = true;
+    const key = sessionResidentSessionKeyOf(lease.target, lease.sessionId);
+    for (const id of leasesBySessionKey.get(key) ?? []) {
+      if (isActiveLease(id)) return;
+    }
+    recordOwnerUnavailable(lease.target, lease.sessionId, reason);
+  }
+
   const handleReadonlyUnavailable = (
     message: SessionResidentReadonlyUnavailableMessage,
   ): void => {
     const lease = readonlyLeases.get(message.leaseId);
-    if (!lease) return;
-    recordOwnerUnavailable(lease.target, message.sessionId, message.reason);
+    if (!lease || lease.unavailable || lease.sessionId !== message.sessionId ||
+        lease.workspaceKey !== sessionResidentWorkspaceKey(message) ||
+        lease.target.workspacePath !== message.workspacePath) return;
+    invalidateReadonlyLease(lease, message.reason ?? "owner-unavailable");
   };
 
   const handleReadonlyFrame = (message: SessionResidentReadonlyFrameMessage): void => {
     const lease = readonlyLeases.get(message.leaseId);
     if (!lease || lease.unavailable) return;
-    if (lease.subscriptionId !== message.frame.subscriptionId) return;
-    getScopedEmitter(readonlyFrameEmitters, lease.workspaceKey).fire(message.frame);
+    if (lease.subscriptionId !== message.frame.subscriptionId ||
+        message.frame.topic !== conversationTopic(lease.sessionId)) return;
+    getScopedEmitter(readonlyFrameEmitters, lease.workspaceKey).fire(message);
   };
 
   const handleMessage = (raw: unknown): boolean => {
     if (!isSessionResidentMessageType(raw)) return false;
+    if (disposed) return true;
     const parsed = sessionResidentMessageSchema.safeParse(raw);
     if (!parsed.success) {
       logger.warn("[session-resident] invalid main message", {
@@ -485,21 +548,19 @@ export function createSessionResidentBridge(
     const message = parsed.data;
     switch (message.type) {
       case SessionResidentMessageTypes.OwnerSubscribe:
-        void ownerBridge.handleOwnerSubscribe(message as SessionResidentOwnerSubscribeMessage);
+        trackBridgeWork(ownerBridge.handleOwnerSubscribe(message as SessionResidentOwnerSubscribeMessage));
         return true;
       case SessionResidentMessageTypes.OwnerUnsubscribe:
-        void ownerBridge.handleOwnerUnsubscribe(message as SessionResidentOwnerUnsubscribeMessage);
+        trackBridgeWork(ownerBridge.handleOwnerUnsubscribe(message as SessionResidentOwnerUnsubscribeMessage));
         return true;
       case SessionResidentMessageTypes.OwnerResync:
-        void ownerBridge.handleOwnerResync(message as SessionResidentOwnerResyncMessage);
+        trackBridgeWork(ownerBridge.handleOwnerResync(message as SessionResidentOwnerResyncMessage));
         return true;
       case SessionResidentMessageTypes.OwnerRead:
-        void ownerBridge.handleOwnerRead(message as SessionResidentOwnerReadMessage);
+        trackBridgeWork(ownerBridge.handleOwnerRead(message as SessionResidentOwnerReadMessage));
         return true;
       case SessionResidentMessageTypes.OwnerTakeoverRequest:
-        void ownerBridge.handleOwnerTakeoverRequest(
-          message as SessionResidentOwnerTakeoverRequestMessage,
-        );
+        trackBridgeWork(ownerBridge.handleOwnerTakeoverRequest(message as SessionResidentOwnerTakeoverRequestMessage));
         return true;
       case SessionResidentMessageTypes.AcquireResult:
         handleAcquireResult(message);
@@ -527,125 +588,163 @@ export function createSessionResidentBridge(
     }
   };
 
-  const acquire = (
+  const requestGrant = (
     input: SessionResidentBridgeAcquireInput,
   ): Promise<SessionResidentBridgeAcquireOutcome> => {
-    if (disposed) {
-      return Promise.reject(
-        createSessionResidentError("sessionResidentBridgeDisposed", "Bridge is disposed"),
-      );
-    }
-    const requestId = nextRequestId("acquire");
     return new Promise((resolve, reject) => {
-      pendingAcquire.set(requestId, { resolve, reject, input });
-      postMessage({
+      sendRequest(pendingAcquire, { resolve, reject, input }, {
         type: SessionResidentMessageTypes.Acquire,
-        requestId,
+        requestId: nextRequestId("acquire"),
         sessionId: input.sessionId,
         ...workspaceFieldsOf(input),
         options: input.options,
-      } satisfies SessionResidentAcquireMessage);
+        ...(input.writeOnly ? { writeOnly: true } : {}),
+        ...(input.childOf ? { childOf: input.childOf } : {}),
+      });
     });
+  };
+
+  const acquire = async (
+    input: SessionResidentBridgeAcquireInput,
+  ): Promise<SessionResidentBridgeAcquireOutcome> => {
+    const child = input.childOf;
+    if (!child) return requestGrant(input);
+    const parent = ownerBridge.localOwner(input, child.parentSessionId);
+    if (!parent || parent.writeLeaseId !== child.parentWriteLeaseId || !input.writeOnly) {
+      throw createSessionResidentError("sessionResidentOwnerRevoked", "Child binding requires the current parent grant");
+    }
+    // 反向绑定可能晚于原 stdio 命令结算。直到 Main 回包前保持父代在途，禁止整树交接越过该请求。
+    return ownerBridge.runLocalOperation(input, parent.sessionId, () => requestGrant(input));
   };
 
   const takeover = (
     input: SessionResidentBridgeTakeoverInput,
   ): Promise<SessionResidentBridgeTakeoverOutcome> => {
-    if (disposed) {
-      return Promise.reject(
-        createSessionResidentError("sessionResidentBridgeDisposed", "Bridge is disposed"),
-      );
-    }
-    const requestId = nextRequestId("takeover");
     return new Promise((resolve, reject) => {
-      pendingTakeover.set(requestId, { resolve, reject, input });
-      postMessage({
+      sendRequest(pendingTakeover, { resolve, reject, input }, {
         type: SessionResidentMessageTypes.Takeover,
-        requestId,
+        requestId: nextRequestId("takeover"),
         sessionId: input.sessionId,
         ...workspaceFieldsOf(input),
-      } satisfies SessionResidentTakeoverMessage);
+      });
     });
   };
 
-  const releaseByLeaseId = (leaseId: string): Promise<void> => {    const lease = readonlyLeases.get(leaseId);
-    if (!lease) return Promise.resolve();
+  const release = (leaseId: string): Promise<void> => {
+    if (!readonlyLeases.has(leaseId)) return Promise.resolve();
     removeSubscriberLease(leaseId);
-    const key = sessionResidentSessionKeyOf(lease.target, lease.sessionId);
-    unavailableLifecycleBySessionKey.delete(key);
-    lifecycleRevisionBySessionKey.delete(key);
-    return new Promise((resolve, reject) => {
-      const requestId = nextRequestId("release");
-      pendingRelease.set(requestId, { resolve, reject });
-      postMessage({
-        type: SessionResidentMessageTypes.Release,
-        requestId,
-        leaseId,
-      } satisfies SessionResidentReleaseMessage);
-    });
+    return sendRelease(leaseId);
   };
 
-  const release = async (subscriptionId: string): Promise<void> => {
-    const leaseId = readonlyLeaseBySubscriptionId.get(subscriptionId);
-    if (!leaseId) return;
-    await releaseByLeaseId(leaseId);
-  };
+  function sendRelease(leaseId: string): Promise<void> {
+    return new Promise((resolve, reject) => {
+      sendRequest(pendingRelease, { resolve, reject }, {
+        type: SessionResidentMessageTypes.Release,
+        requestId: nextRequestId("release"),
+        leaseId,
+      });
+    });
+  }
+
+  const isActiveLease = (leaseId: string) => readonlyLeases.get(leaseId)?.unavailable === false;
+
+  function currentLease(lease: SubscriberLeaseRecord): boolean {
+    return !lease.unavailable && readonlyLeases.get(lease.leaseId) === lease;
+  }
+
+  function rejectLeaseRequest(lease: SubscriberLeaseRecord | undefined, reject: (error: Error) => void) {
+    return (error: Error) => {
+      // Hub 可先结算 pending 再发 readonly-unavailable。只有原路由仍有效时才撤读，旧回包不能污染重挂。
+      if (lease && currentLease(lease) && isSessionResidentOwnerUnavailableError(error)) {
+        invalidateReadonlyLease(lease, "read-owner-unavailable");
+      }
+      reject(error);
+    };
+  }
 
   const resync = (
-    subscriptionId: string,
+    leaseId: string,
     params: { base: { logEpoch: string; seq: number } | null; forceSnapshot?: boolean },
   ): Promise<V4ConversationResyncResult> => {
-    const leaseId = readonlyLeaseBySubscriptionId.get(subscriptionId);
-    if (!leaseId) {
-      return Promise.reject(
-        createSessionResidentError(
-          "fault.subscription.notOwned",
-          "Readonly subscription is not owned",
-        ),
-      );
+    const lease = readonlyLeases.get(leaseId);
+    if (!lease || !currentLease(lease)) {
+      return Promise.reject(createSessionResidentError(
+        "fault.subscription.notOwned", "Readonly subscription is not owned",
+      ));
     }
     return new Promise((resolve, reject) => {
-      const requestId = nextRequestId("resync");
-      pendingResync.set(requestId, { resolve, reject });
-      postMessage({
+      sendRequest(pendingResync, {
+        resolve: (result) => currentLease(lease) ? resolve(result) : reject(new Error("fault.subscription.notOwned")),
+        reject: rejectLeaseRequest(lease, reject),
+      }, {
         type: SessionResidentMessageTypes.Resync,
-        requestId,
+        requestId: nextRequestId("resync"),
         leaseId,
         base: params.base,
         ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
-      } satisfies SessionResidentResyncMessage);
+      });
     });
   };
 
   const read = (
     input: SessionResidentBridgeReadInput,
   ): Promise<SessionResidentBridgeReadOutcome> => {
+    const { leaseId } = input;
+    const lease = leaseId ? readonlyLeases.get(leaseId) : undefined;
+    const matches = lease && !lease.unavailable && lease.sessionId === input.sessionId &&
+      lease.workspaceKey === sessionResidentWorkspaceKey(input);
+    if (leaseId ? !matches : input.method !== "getSessionLifecycle") {
+      return Promise.reject(createSessionResidentError(
+        "sessionResidentOwnerUnavailable", "Readonly lease is unavailable",
+      ));
+    }
     const key = sessionResidentSessionKeyOf(input, input.sessionId);
-    const leaseId = readonlyLeaseBySessionKey.get(key);
+    const lifecycle = input.method === "getSessionLifecycle";
+    const observation = lifecycleBySessionKey.get(key) ?? { revision: 0 };
+    if (lifecycle) lifecycleBySessionKey.set(key, observation);
     return new Promise((resolve, reject) => {
-      const requestId = nextRequestId("read");
-      pendingRead.set(requestId, { resolve, reject });
-      postMessage({
+      const finish: PendingRead["resolve"] = (outcome) => {
+        if ((lease && (!currentLease(lease) || outcome.route !== "remote")) ||
+            (!lease && lifecycleBySessionKey.get(key) !== observation)) {
+          reject(createSessionResidentError("sessionResidentOwnerUnavailable", "Readonly route changed"));
+          return;
+        }
+        if (lifecycle && outcome.route === "remote" && outcome.result !== null) {
+          const parsed = sessionLifecycleSnapshotSchema.safeParse(outcome.result);
+          if (!parsed.success || parsed.data.sessionId !== input.sessionId) {
+            reject(createSessionResidentError("sessionResidentInvalidMessage", "Invalid owner lifecycle"));
+            return;
+          }
+          // 同步记水位，避免同一批消息中的失联先于 await 续体触发。
+          const current = lifecycleBySessionKey.get(key);
+          if (current) current.revision = Math.max(current.revision, parsed.data.revision);
+        }
+        resolve(outcome);
+      };
+      sendRequest(pendingRead, { resolve: finish, reject: rejectLeaseRequest(lease, reject) }, {
         type: SessionResidentMessageTypes.Read,
-        requestId,
+        requestId: nextRequestId("read"),
         ...(leaseId ? { leaseId } : {}),
         sessionId: input.sessionId,
         ...workspaceFieldsOf(input),
         method: input.method,
         params: input.params,
-      } satisfies SessionResidentReadMessage);
+      });
     });
   };
 
   const isReadonlySession = (
     target: SessionResidentWorkspaceTarget,
     sessionId: string,
-  ): boolean => readonlySessionKeys.has(sessionResidentSessionKeyOf(target, sessionId));
+  ): boolean => {
+    const key = sessionResidentSessionKeyOf(target, sessionId);
+    return leasesBySessionKey.has(key) || unavailableLifecycleBySessionKey.has(key);
+  };
 
   const hasReadonlyLeaseForWorkspace = (target: SessionResidentWorkspaceTarget): boolean => {
     const workspaceKey = sessionResidentWorkspaceKey(target);
-    for (const entry of readonlySessionKeys.values()) {
-      if (sessionResidentWorkspaceKey(entry.target) === workspaceKey) return true;
+    for (const lease of readonlyLeases.values()) {
+      if (lease.workspaceKey === workspaceKey) return true;
     }
     return false;
   };
@@ -654,12 +753,13 @@ export function createSessionResidentBridge(
     if (disposed) return;
     disposed = true;
     ownerBridge.dispose();
+    for (const leaseId of readonlyLeases.keys()) {
+      postMessage({ type: SessionResidentMessageTypes.Release, leaseId, requestId: nextRequestId("release") });
+    }
     readonlyLeases.clear();
-    readonlyLeaseBySubscriptionId.clear();
-    readonlyLeaseBySessionKey.clear();
-    readonlySessionKeys.clear();
+    leasesBySessionKey.clear();
     unavailableLifecycleBySessionKey.clear();
-    lifecycleRevisionBySessionKey.clear();
+    lifecycleBySessionKey.clear();
     for (const emitter of readonlyFrameEmitters.values()) emitter.dispose();
     readonlyFrameEmitters.clear();
     for (const emitter of readonlyLifecycleEmitters.values()) emitter.dispose();
@@ -671,6 +771,10 @@ export function createSessionResidentBridge(
     handleMessage,
     acquire,
     takeover,
+    cleanup: trackBridgeWork,
+    hasPendingWork: () => activeBridgeWork > 0 || ownerBridge.hasPendingWork() ||
+      pendingAcquire.size > 0 || pendingRead.size > 0 || pendingResync.size > 0 ||
+      pendingRelease.size > 0 || pendingTakeover.size > 0,
     release,
     resync,
     read,
@@ -680,13 +784,19 @@ export function createSessionResidentBridge(
     getUnavailableLifecycle: (target, sessionId) =>
       unavailableLifecycleBySessionKey.get(sessionResidentSessionKeyOf(target, sessionId)) ?? null,
     recordOwnerUnavailable,
-    noteLocalOwner: (target, sessionId) => ownerBridge.noteLocalOwner(target, sessionId),
-    releaseLocalOwnerIfNotAnnounced: (target, sessionId) =>
-      ownerBridge.releaseLocalOwnerIfNotAnnounced(target, sessionId),
-    reportOwnerUnavailable: (target, sessionId, reason) =>
-      ownerBridge.reportOwnerUnavailable(target, sessionId, reason),
-    onReadonlyFrame: (target) =>
-      getScopedEmitter(readonlyFrameEmitters, sessionResidentWorkspaceKey(target)).event,
+    isActiveLease,
+    localOwner: ownerBridge.localOwner,
+    runLocalOperation: ownerBridge.runLocalOperation,
+    noteLocalOwner(owner) {
+      ownerBridge.noteLocalOwner(owner);
+      clearReadonlySessionState(owner.target, owner.sessionId);
+    },
+    runOwnerRelease: ownerBridge.runOwnerRelease,
+    retireSubscription: ownerBridge.retireSubscription,
+    onReadonlyFrame: (target, accepts) => (listener) =>
+      getScopedEmitter(readonlyFrameEmitters, sessionResidentWorkspaceKey(target)).event(({ leaseId, frame }) => {
+        if (!accepts || accepts(leaseId)) listener(frame);
+      }),
     onReadonlyLifecycle: (target) =>
       getScopedEmitter(readonlyLifecycleEmitters, sessionResidentWorkspaceKey(target)).event,
     dispose,

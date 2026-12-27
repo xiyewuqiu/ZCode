@@ -91,6 +91,8 @@ export interface ZCodeProtocolToolInputTransmissionState {
 
 export interface ZCodeProtocolSessionRecord {
   app: ZCodeApp;
+  /** 本次物化的跨进程预留，只能由本 record 在执行和投影收尾后释放。 */
+  releaseRuntimeReservation?: () => Promise<void>;
   appControlEnabled?: boolean;
   subagentRuntimeConfigEnabled?: boolean;
   memoryEnabled: boolean;
@@ -179,6 +181,8 @@ export interface ZCodeProtocolAgentServerContext {
   sessionResidentPool?: SessionResidentPool;
   sessionLifecycle?: import("../session-lifecycle/index.js").SessionLifecycleController;
   sessionRequestCounts?: Map<string, number>;
+  /** 查询该 stdio 连接已同步封住的交接目标；不授予执行权或自行恢复实例。 */
+  isSessionHandingOff?(sessionId: string): boolean;
   /** context 组成修订号的唯一 owner（context-composition/tracker.ts），首次使用时创建。 */
   contextCompositionTracker?: import("./context-composition/tracker.js").ContextCompositionRevisionTracker;
   sessions: Map<string, ZCodeProtocolSessionRecord>;

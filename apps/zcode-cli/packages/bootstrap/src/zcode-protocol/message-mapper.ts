@@ -2,8 +2,19 @@ import { normalizeGenUiInput } from "@zcode/core";
 import { genUiModelContextSchema } from "@zcode/shared/gen-ui";
 import type { ZCodeMessagePart, ZCodeMessageWithParts, ZCodeToolState } from "@zcode/shared";
 import { PROVIDER_REPLAY_PART_METADATA_KEY } from "@zcode/contracts";
-import type { MessagePart, MessageWithParts, ToolState } from "@zcode/contracts";
+import type { MessagePart, MessageWithParts, TokenUsageInfo, ToolState } from "@zcode/contracts";
 import { shouldHideInvalidToolCallFromProduct } from "../tool-call-product-visibility.js";
+
+// 旧端严格校验 tokens 以及 cache 子对象；来源标记仅用于持久化恢复，两个出口共用白名单。
+function legacyTokens({ total, input, output, reasoning, cache }: TokenUsageInfo) {
+  return {
+    ...(total !== undefined ? { total } : {}),
+    input,
+    output,
+    reasoning,
+    cache: { read: cache.read, write: cache.write },
+  };
+}
 
 export function mapMessageWithParts(message: MessageWithParts): ZCodeMessageWithParts {
   const intent =
@@ -59,7 +70,7 @@ export function mapMessageWithParts(message: MessageWithParts): ZCodeMessageWith
             sessionId: String(message.info.sessionID),
             structured: message.info.structured,
             time: message.info.time,
-            tokens: message.info.tokens,
+            tokens: legacyTokens(message.info.tokens),
           },
     parts: message.parts
       .filter(
@@ -128,7 +139,7 @@ function mapMessagePart(part: MessagePart): ZCodeMessagePart {
         cost: part.cost,
         reason: part.reason,
         snapshot: part.snapshot,
-        tokens: part.tokens,
+        tokens: legacyTokens(part.tokens),
         type: "step-finish",
       };
     case "snapshot":

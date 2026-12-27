@@ -61,13 +61,15 @@ export function listAvailableCommandNames(options?: SlashCommandSurfaceOptions):
 const SKILL_COMMAND_USAGE = "Usage: /skill [<skill-name> [task]]";
 
 export function parseSlashCommand(input: string): SlashCommand | null {
-  if (!input.startsWith("/")) return null;
-
   const trimmed = input.trim();
+  if (!trimmed.startsWith("/")) return null;
   const commandEnd = trimmed.search(/\s/);
   const rawName = (
     commandEnd === -1 ? trimmed.slice(1) : trimmed.slice(1, commandEnd)
   ).toLowerCase();
+  // 与编辑器一致：带缩进的 /enhance 也是私有草稿，不能经 -p 或 busy 输入当成普通消息发送。
+  // 其他命令仍要求首字符为斜杠，避免改变已有的转义行为。
+  if (rawName !== "enhance" && !input.startsWith("/")) return null;
   const args = commandEnd === -1 ? "" : trimmed.slice(commandEnd + 1).trim();
 
   if (rawName === "compact") {

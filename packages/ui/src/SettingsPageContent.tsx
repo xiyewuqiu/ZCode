@@ -372,6 +372,15 @@ export function SettingsPage({
       null
     );
   });
+  // 设置页激活后只剩最近工作区的身份。索引不能借用上面按路径兜底的第一个 tab；
+  // 旧 tab 连身份都缺失且路径有歧义时，不猜测当前设备，也不挂载它的忽略规则编辑器。
+  const indexWorkspaceTabs = activeSection === "contextEngine"
+    ? workspaceTabs.filter((tab) =>
+        tab.workspacePath === activeWorkspacePath &&
+        (tab.workspaceIdentity?.trim() || undefined) === (activeWorkspaceIdentity?.trim() || undefined),
+      )
+    : [];
+  const indexWorkspaceTab = indexWorkspaceTabs.length === 1 ? indexWorkspaceTabs[0] : undefined;
   const localModelProviderConnectivityWorkspacePath = useMemo(
     () =>
       resolveModelProviderConnectivityWorkspacePath({
@@ -1166,12 +1175,12 @@ export function SettingsPage({
                               replyLanguage={sharedSettings?.replyLanguage}
                             />
                           ) : activeSection === "contextEngine" ? (
-                            <ServiceProvider services={localHostServices}>
-                              <ContextEngineSettingsSection
-                                workspacePath={activeWorkspacePath ?? captionWorkspacePath ?? ""}
-                                workspaceIdentity={activeWorkspaceIdentity}
-                              />
-                            </ServiceProvider>
+                            <ContextEngineSettingsSection
+                              workspacePath={indexWorkspaceTab?.workspacePath}
+                              workspaceIdentity={indexWorkspaceTab?.workspaceIdentity}
+                              remoteSessionId={indexWorkspaceTab?.remoteSessionId}
+                              workspaceTabId={indexWorkspaceTab?.id}
+                            />
                           ) : activeSection === "dataSync" ? (
                             isDesktop ? (
                               <DataSyncSection

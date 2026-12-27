@@ -1,4 +1,4 @@
-import { providerReplayPartMetadata } from "@zcode/contracts";
+import { modelMessageContentToText, providerReplayPartMetadata } from "@zcode/contracts";
 import { fileMutationCheckpointFiles } from "./tools.js";
 import { traceContextToLogContext, TurnMachineImpl } from "../deps.js";
 import type {
@@ -15,8 +15,6 @@ import {
   emitStreamRecoveryAnchor,
   emitStreamingToolLedgerUpdate,
   isTurnCancellationError,
-  modelContentForToolResult,
-  stringifyToolResultOutput,
   toolBatchModelEntries,
 } from "../helpers/index.js";
 import { persistToolResultMediaAttachments } from "../helpers/tool-result-media-persistence.js";
@@ -120,9 +118,6 @@ export async function settleToolResults(
     results,
     options.registeredCheckpoints,
   );
-  // Wave 1.1：把这批写/改登记进工作目录的文件触碰索引，命中别的会话先前改过的同一区域时投递窄告警。
-  // 只有 fileMutations 参与（只读工具不登记）；内部异常只记 warn，不打断结算。
-  noteFileTouchConflicts(this, results, toolCallById);
   try {
     const batchEntries = toolBatchModelEntries(results, {
       registry: this.registry,
@@ -142,37 +137,39 @@ export async function settleToolResults(
     }
     // 结果已进入历史后同步打能力标签，下一次模型请求就带上（session-features 只读结果）。
     recordSessionFeaturesFromToolResults.call(this, results, options.modelTraceContext);
+    // 跨 CLI 发布涉及权限和文件 IO，不能把异步等待放到工具结果成对提交之前。
+    // 结算等待本批元数据发布，不等待对端 steer；异常由 file-touch 边界隔离。
+    await noteFileTouchConflicts(this, results, toolCallById, state);
     await emitNestedModelUsageEvents(this, {
       events: state.events,
       results,
       traceContext: options.modelTraceContext,
     });
+    // 批次投影已经按注册工具预算生成唯一回执。重新从 output 序列化会绕过该预算，
+    // 导致 live 拒收的正文在冷恢复时重新进入上下文；执行事实和 UI 错误仍取原结果。
+    const modelContentById = new Map(
+      batchEntries.toolResults.map(({ message }) => [message.toolCallId!, message.content] as const),
+    );
     for (const toolResult of results) {
-      const resultContent = toolResult.success
-        ? modelContentForToolResult(toolResult)
-        : (toolResult.error?.message ?? stringifyToolResultOutput(toolResult));
       state.turnMachine = new TurnMachineImpl(
         state.turnMachine.completeTool(toolResult.toolCallId as ToolCallId, {
           success: toolResult.success,
-          content: resultContent,
+          content: modelContentById.get(toolResult.toolCallId)!,
         }),
       );
     }
     state.turnMachine = new TurnMachineImpl(state.turnMachine.aggregateResults());
     this.logger?.debug("Tools executed", {
       resultCount: results.length,
-      results: results.map((r) => ({
-        toolName: r.toolName,
-        success: r.success,
-        output: typeof r.output === "string" ? r.output.substring(0, 50) : "[object]",
-      })),
+      results: results.map((r) => ({ toolName: r.toolName, success: r.success })),
     });
 
     this.logger?.debug("Injecting tool results", { resultCount: results.length });
     let deferredCheckpointCancellation: unknown;
     for (const result of results) {
       await recordToolUsageFromResult(this, result, options.modelTraceContext);
-      const content = stringifyToolResultOutput(result);
+      const modelContent = modelContentById.get(result.toolCallId)!;
+      const content = typeof modelContent === "string" ? modelContent : modelMessageContentToText(modelContent);
       const projectedResultToolName = projectToolNameForNonEmptyBoundary(result.toolName);
       const persisted = toolParts.get(result.toolCallId);
       const toolCall = toolCallById.get(result.toolCallId);
@@ -181,7 +178,7 @@ export async function settleToolResults(
           ? await persistToolResultMediaAttachments({
               artifactStore: this.artifactStore,
               assistantMessageId: options.assistantMessageId,
-              content: modelContentForToolResult(result),
+              content: modelContent,
               sessionId: this.sessionId,
               sessionStore: this.sessionStore,
               toolCallId: result.toolCallId,
@@ -217,7 +214,8 @@ export async function settleToolResults(
                   output: content,
                   title: projectedResultToolName.toolName,
                   metadata: {
-                    ...completedToolPartMetadata(result),
+                    // 兼容执行器仅在 serialization 中提供结构化工具引用时，冷恢复也要保留该投影。
+                    ...completedToolPartMetadata({ ...result, modelContent }),
                     ...(mediaPersistence
                       ? { modelContentLayout: mediaPersistence.modelContentLayout }
                       : {}),

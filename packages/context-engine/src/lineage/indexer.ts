@@ -6,45 +6,57 @@ import type {
   ContextLineageQueryInput,
   ContextLineageQueryResult,
 } from "../contract.js";
+import { withModelTimeout } from "../embeddingClient.js";
+import { resolveWorkspaceIndexKey } from "../indexRegistry.js";
 import type { ContextSqliteStore } from "../sqliteStore.js";
-import { isGitRepository, listRecentCommits, readCommitDetails } from "./git.js";
+import { isGitRepository, listRecentCommits, readCommitDetails, readLineageHead } from "./git.js";
 import { queryLineageIndex } from "./query.js";
-import { readLineageFromStore, writeLineageToStore } from "./sqlitePersistence.js";
+import { readLineageFromStore, readLineageRevision, writeLineageToStore } from "./sqlitePersistence.js";
 import { applyEnrichment, buildStoredCommit, isNoiseOnlyCommit } from "./summarize.js";
 import type { StoredLineageCommit } from "./types.js";
 
 const DEFAULT_MAX_COMMITS = 60;
 const HARD_MAX_COMMITS = 200;
 const SCAN_MULTIPLIER = 3;
-const MAX_SCAN_COMMITS = 200;
 const REFRESH_THROTTLE_MS = 10_000;
 const NOT_REPOSITORY_RETRY_MS = 60_000;
 const ENRICH_TIMEOUT_MS = 45_000;
 const MAX_ENRICH_PER_RUN = 5;
+const MAX_ENRICH_ATTEMPTS = 3;
+const MAX_COMMIT_READ_ATTEMPTS = 3;
 const PERSIST_EVERY_COMMITS = 10;
+
+type Publication = "published" | "stopped" | { nextHead: string };
+
+interface LineageRun {
+  controller: AbortController;
+  signal: AbortSignal;
+  owners: Map<AbortSignal | undefined, { wait: Promise<void>; onAbort: () => void }>;
+  scan: Promise<void> | null;
+  enrichment: Promise<void> | null;
+  done: Promise<void>;
+  resolveDone: () => void;
+}
 
 interface LineageWorkspaceState {
   workspacePath: string;
   commits: StoredLineageCommit[];
   bySha: Map<string, StoredLineageCommit>;
   skipped: Set<string>;
-  loading: Promise<void> | null;
-  running: Promise<void> | null;
-  enriching: Promise<void> | null;
-  persistTail: Promise<void>;
+  source: { store: ContextSqliteStore; version: number; revision: string | null } | null;
+  run: LineageRun | null;
   lastRefreshAt: number;
-  lastLoadedDataVersion: number;
+  lastSignal?: AbortSignal;
   notRepository: boolean;
-  generatedAt: number;
-  disposed: boolean;
+  enrichmentAttempts: Map<string, number>;
+  commitReadAttempts: Map<string, number>;
 }
 
 export type LineageStoreResolver = (workspacePath: string) => ContextSqliteStore | null;
 
 /**
- * 增量 Git 历史索引器（V2）：
- * 持久化复用工作区 `context-v2.sqlite` 中的 `lineage_commits` 与 `lineage_skipped`，
- * 支持 `data_version` 感知跨进程变更，不阻塞主链路或占用独立 JSON 文件。
+ * 每个工作树只有一个运行代：读已有快照 → 按 HEAD 复用 SHA → 分批提交 → 可选模型增强。
+ * SQLite 是同步事务，提交成功后才替换可查询快照；不让待写队列或模型持有第二份可发布状态。
  */
 export class LineageIndexer {
   private readonly maxCommits: number;
@@ -53,266 +65,320 @@ export class LineageIndexer {
   private readonly logger: ContextEngineLogger;
   private readonly resolveStore: LineageStoreResolver | undefined;
   private readonly states = new Map<string, LineageWorkspaceState>();
-  private readonly abort = new AbortController();
-  private disposed = false;
+  private disposePromise: Promise<void> | null = null;
 
-  constructor(
-    options: ContextEngineOptions = {},
-    resolveStore?: LineageStoreResolver,
-  ) {
+  constructor(options: ContextEngineOptions = {}, resolveStore?: LineageStoreResolver) {
     const requested = Math.floor(options.lineage?.maxCommits ?? DEFAULT_MAX_COMMITS);
-    this.maxCommits = Math.min(HARD_MAX_COMMITS, Math.max(1, requested));
+    this.maxCommits = Number.isNaN(requested)
+      ? DEFAULT_MAX_COMMITS : Math.min(HARD_MAX_COMMITS, Math.max(1, requested));
     this.enricher = options.lineage?.enricher;
     this.onDidUpdate = options.lineage?.onDidUpdate;
     this.logger = options.logger ?? { debug: () => undefined, warn: () => undefined };
     this.resolveStore = resolveStore;
   }
 
-  async queryLineage(input: ContextLineageQueryInput): Promise<ContextLineageQueryResult> {
-    if (this.disposed) {
-      return { items: [], total: 0, indexedCommits: 0 };
-    }
+  async queryLineage(
+    input: ContextLineageQueryInput,
+    options?: { signal?: AbortSignal; allowRefresh?: boolean },
+  ): Promise<ContextLineageQueryResult> {
+    if (this.disposePromise) return { items: [], total: 0, indexedCommits: 0 };
     const state = this.ensureState(input.workspacePath);
-    if (state.loading) await state.loading;
+    // 暂停时仍须认领其他进程已提交的快照（包括清空），但不能启动 Git、模型或写入。
     this.syncExternalStoreIfChanged(state);
-    if (state.notRepository) {
-      return { items: [], total: 0, indexedCommits: 0 };
-    }
-    if (this.shouldRefresh(state)) {
-      this.kickRefresh(state);
-    }
-    return queryLineageIndex(state.commits, input);
-  }
-
-  async refresh(workspacePath: string): Promise<void> {
-    if (this.disposed) return;
-    const state = this.ensureState(workspacePath);
-    if (state.loading) await state.loading;
-    this.syncExternalStoreIfChanged(state);
-    if (this.disposed || state.disposed) return;
-    if (state.running) return state.running;
-    if (Date.now() - state.lastRefreshAt < this.throttleMs(state)) return;
-
-    state.lastRefreshAt = Date.now();
-    const run = this.performRefresh(state)
-      .catch((error) => {
-        this.logger.warn("context-engine: lineage refresh failed", error);
-      })
-      .finally(() => {
-        state.running = null;
-        this.notify(state);
+    if (options?.allowRefresh !== false && !options?.signal?.aborted &&
+        !this.throttled(state) && (!state.run || state.run.signal.aborted)) {
+      // 非仓库也要允许节流到期后重新探测，否则在原目录 git init 后查询永远无法恢复。
+      void this.refresh(state.workspacePath, options).catch((error) => {
+        this.logger.debug("context-engine: background lineage refresh failed", error);
       });
-    state.running = run;
-    return run;
+    }
+    return queryLineageIndex(state.notRepository ? [] : state.commits, input);
   }
 
-  getStatus(workspacePath: string): { indexedCommits: number; indexing: boolean } {
-    const state = this.states.get(resolve(workspacePath));
-    if (state) this.syncExternalStoreIfChanged(state);
+  async refresh(workspacePath: string, options?: { signal?: AbortSignal }): Promise<void> {
+    if (this.disposePromise || options?.signal?.aborted) return;
+    const state = this.ensureState(workspacePath);
+    // 仅查询触发的后台探测受节流；显式刷新必须看见刚发生的提交或分支改写。
+    this.syncExternalStoreIfChanged(state);
+    const store = state.source?.store;
+    if (this.resolveStore && !store) return;
+    while (state.run) {
+      const previous = state.run;
+      if (!previous.signal.aborted && previous.scan) return this.joinScan(previous, options?.signal);
+      // 旧模型也可能正在执行发布前的 Git 检查。等进程退出后重新准入，不能直接沿用
+      // 第一个唤醒者的 Promise：它的信号也可能已撤销，或与本次请求来自不同调用方。
+      previous.controller.abort();
+      await Promise.allSettled([previous.scan, previous.enrichment]);
+      if (this.disposePromise || options?.signal?.aborted) return;
+      this.syncExternalStoreIfChanged(state);
+      // 退出期间若句柄已被摘下或换绑，旧请求不能借用新实例继续执行。
+      if (state.source?.store !== store) return;
+    }
+    if (this.disposePromise || options?.signal?.aborted) return;
+
+    const controller = new AbortController();
+    const completed = Promise.withResolvers<void>();
+    const run: LineageRun = {
+      controller,
+      signal: controller.signal,
+      owners: new Map(),
+      scan: null,
+      enrichment: null,
+      done: completed.promise,
+      resolveDone: () => completed.resolve(),
+    };
+    state.run = run;
+    state.lastSignal = run.signal;
+    state.lastRefreshAt = Date.now();
+    // 先登记任务再进入异步执行体，避免同步回调重入 dispose 时漏掉本代。
+    run.scan = Promise.resolve()
+      .then(() => this.performRefresh(state, run))
+      .catch((error) => {
+        if (this.isCurrent(state, run)) this.logger.warn("context-engine: lineage refresh failed", error);
+      })
+      .finally(() => this.finish(state, run, "scan"));
+    return this.joinScan(run, options?.signal);
+  }
+
+  private joinScan(run: LineageRun, signal?: AbortSignal): Promise<void> {
+    // 已撤销的调用方不应占住这一代；这也是注册监听前的 abort 竞态保护。
+    if (signal?.aborted) return Promise.resolve();
+    // 全量构建和历史查询可共用一次扫描，但不能把首个调用方的取消权交给整个工作树。
+    // 同一工作区信号只订阅一次；扫描返回后仍保留订阅，暂停还要能中止可选摘要。
+    const existing = run.owners.get(signal);
+    if (existing) return existing.wait;
+    const cancelled = Promise.withResolvers<void>();
+    const onAbort = () => {
+      run.owners.delete(signal);
+      // 仍有其他调用方时只结束自己的等待；最后一位等待 Git 真正退出，再归还互斥权。
+      if (run.owners.size) cancelled.resolve();
+      else run.controller.abort();
+    };
+    const wait = Promise.race([run.scan!, cancelled.promise]);
+    run.owners.set(signal, { wait, onAbort });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // addEventListener 不会为已经 aborted 的 signal 追发事件；补一次复核，避免
+    // 取消发生在上面的检查与监听注册之间时，调用方永久等到 Git 超时。
+    if (signal?.aborted) onAbort();
+    return wait;
+  }
+
+  getStatus(workspacePath: string, committedCount?: number): { indexedCommits: number; indexing: boolean } {
+    if (this.disposePromise) return { indexedCommits: 0, indexing: false };
+    // 轮询只观察运行令牌。同步检索缓存会加载提交正文、重置重试记录甚至 abort 在途任务，
+    // 不能把它放到状态读面。完整状态调用方已在统计共变边的同一条 SELECT 中取得提交数。
+    const state = this.states.get(resolveWorkspaceIndexKey(workspacePath));
+    if (committedCount === undefined && this.resolveStore) {
+      // 单独的 Git 状态读取也只借现有句柄，不为一个计数重扫代码表。
+      const store = this.resolveStore(resolve(workspacePath));
+      if (!store) return { indexedCommits: 0, indexing: false };
+      const count = store.db.prepare("SELECT COUNT(*) AS n FROM lineage_commits").get()?.n;
+      if (typeof count !== "number") throw new Error("context-engine: invalid lineage commit count");
+      committedCount = count;
+    }
     return {
-      indexedCommits: state && !state.notRepository ? state.commits.length : 0,
-      indexing: this.disposed
-        ? false
-        : Boolean(state && (state.loading || state.running || state.enriching)),
+      indexedCommits: state?.notRepository ? 0 : Math.min(this.maxCommits, committedCount ?? state?.commits.length ?? 0),
+      indexing: Boolean(state?.run && !state.run.signal.aborted),
     };
   }
 
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.abort.abort();
-    const pending: Promise<unknown>[] = [];
-    for (const state of this.states.values()) {
-      state.disposed = true;
-      if (state.loading) pending.push(state.loading);
-      if (state.running) pending.push(state.running);
-      if (state.enriching) pending.push(state.enriching);
-      pending.push(state.persistTail);
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise;
+    const closing = Promise.withResolvers<void>();
+    this.disposePromise = closing.promise;
+    const pending: Promise<void>[] = [];
+    for (const { run } of this.states.values()) {
+      if (!run) continue;
+      // scan 完成后才可能登记 enrichment；等待 run.done 覆盖这段动态交接，
+      // dispose 不能在 Git 已停但模型增强仍在途时提前向上层报已关闭。
+      pending.push(run.done);
+      run.controller.abort();
     }
     this.states.clear();
-    await Promise.allSettled(pending);
+    void Promise.allSettled(pending).then(() => closing.resolve());
+    return closing.promise;
   }
 
-  private throttleMs(state: LineageWorkspaceState): number {
-    return state.notRepository ? NOT_REPOSITORY_RETRY_MS : REFRESH_THROTTLE_MS;
-  }
-
-  private shouldRefresh(state: LineageWorkspaceState): boolean {
-    if (state.running || this.disposed || state.disposed) return false;
-    return Date.now() - state.lastRefreshAt >= this.throttleMs(state);
-  }
-
-  private kickRefresh(state: LineageWorkspaceState): void {
-    void this.refresh(state.workspacePath).catch((error) => {
-      this.logger.debug("context-engine: background lineage refresh failed", error);
-    });
+  private throttled(state: LineageWorkspaceState): boolean {
+    // 新全量、暂停和取消都会撤销工作区信号；继续不能被上一代的时间戳吞掉。
+    if (!state.lastSignal || state.lastSignal.aborted) return false;
+    const interval = state.notRepository ? NOT_REPOSITORY_RETRY_MS : REFRESH_THROTTLE_MS;
+    return Date.now() - state.lastRefreshAt < interval;
   }
 
   private ensureState(workspacePath: string): LineageWorkspaceState {
-    if (this.disposed) {
-      throw new Error("context lineage indexer is disposed");
-    }
-    const resolvedPath = resolve(workspacePath);
-    const existing = this.states.get(resolvedPath);
+    // 运行态和 SQLite 使用同一个工作树键；仅执行 Git 时使用原路径，不能按共享的 .git 目录合并。
+    const key = resolveWorkspaceIndexKey(workspacePath);
+    const existing = this.states.get(key);
     if (existing) return existing;
-
     const state: LineageWorkspaceState = {
-      workspacePath: resolvedPath,
+      workspacePath: resolve(workspacePath),
       commits: [],
       bySha: new Map(),
       skipped: new Set(),
-      loading: null,
-      running: null,
-      enriching: null,
-      persistTail: Promise.resolve(),
+      source: null,
+      run: null,
       lastRefreshAt: 0,
-      lastLoadedDataVersion: -1,
       notRepository: false,
-      generatedAt: 0,
-      disposed: false,
+      enrichmentAttempts: new Map(),
+      commitReadAttempts: new Map(),
     };
-    this.states.set(resolvedPath, state);
-    const loading = Promise.resolve()
-      .then(() => this.loadFromStore(state))
-      .finally(() => {
-        state.loading = null;
-      });
-    state.loading = loading;
+    this.states.set(key, state);
     return state;
   }
 
-  private loadFromStore(state: LineageWorkspaceState): void {
-    if (!this.resolveStore || state.disposed || this.disposed) return;
-    try {
-      const store = this.resolveStore(state.workspacePath);
-      if (!store) return;
-      const ver = store.getDataVersion();
-      const snapshot = readLineageFromStore(store);
-      state.lastLoadedDataVersion = ver;
-      if (snapshot.commits.length === 0 && snapshot.skipped.length === 0) return;
-      state.commits = snapshot.commits;
-      state.bySha = new Map(snapshot.commits.map((c) => [c.sha, c]));
-      state.skipped = new Set(snapshot.skipped);
-      state.generatedAt = snapshot.generatedAt;
-    } catch (error) {
-      this.logger.warn("context-engine: failed to load sqlite lineage", error);
-    }
-  }
-
   private syncExternalStoreIfChanged(state: LineageWorkspaceState): void {
-    if (!this.resolveStore || state.disposed || this.disposed || state.running) return;
-    try {
-      const store = this.resolveStore(state.workspacePath);
-      if (!store) return;
-      const ver = store.getDataVersion();
-      if (ver !== state.lastLoadedDataVersion) {
-        this.loadFromStore(state);
-      }
-    } catch {
-      // 忽略瞬态只读探测错误
-    }
-  }
-
-  private async performRefresh(state: LineageWorkspaceState): Promise<void> {
-    const signal = this.abort.signal;
-    if (signal.aborted) return;
-
-    const repository = await isGitRepository(state.workspacePath, signal);
-    if (this.disposed || state.disposed || signal.aborted) return;
-    if (!repository) {
-      state.notRepository = true;
+    if (!this.resolveStore || this.disposePromise) return;
+    const store = this.resolveStore(state.workspacePath);
+    if (!store) {
+      // 句柄被摘下后，旧代不再拥有查询或发布权；不能只清 source，仍把旧提交当作新库的命中。
+      state.source = null;
+      state.commits = [];
+      state.bySha.clear();
+      state.skipped.clear();
+      state.enrichmentAttempts.clear();
+      state.commitReadAttempts.clear();
+      state.lastRefreshAt = 0;
+      state.notRepository = false;
+      state.run?.controller.abort();
       return;
     }
-    state.notRepository = false;
+    const version = store.getDataVersion();
+    const source = state.source;
+    // PRAGMA data_version 不记录同一连接的提交。只读查询也要认领新摘要和空快照，
+    // 不能等下次有写冲突才发现另一位使用同一句柄的写者已换代。
+    if (source?.store === store && version === source.version && source.revision === readLineageRevision(store)) return;
+    const snapshot = readLineageFromStore(store);
+    // 文件、向量也共用这份 SQLite，只有历史换代才能撤销在途的增强请求。
+    if (source?.store === store && source.revision === snapshot.revision &&
+        snapshot.commits.length === state.bySha.size && snapshot.skipped.length === state.skipped.size &&
+        snapshot.commits.every((commit) => state.bySha.get(commit.sha)?.enriched === commit.enriched) &&
+        snapshot.skipped.every((sha) => state.skipped.has(sha))) {
+      source.version = version;
+      return;
+    }
+    if (source && source.store !== store) {
+      state.enrichmentAttempts.clear();
+      state.commitReadAttempts.clear();
+      state.lastRefreshAt = 0;
+      state.notRepository = false;
+    }
+    state.source = { store, version, revision: snapshot.revision };
+    state.commits = snapshot.commits.slice(0, this.maxCommits);
+    state.bySha = new Map(snapshot.commits.map((commit) => [commit.sha, commit]));
+    state.skipped = new Set(snapshot.skipped);
+    if (state.commits.length) state.notRepository = false;
+    // abort 监听器可同步重入查询，先发布整份新快照，不能让它再看到旧 revision。
+    if (source) state.run?.controller.abort();
+  }
 
+  private async performRefresh(state: LineageWorkspaceState, run: LineageRun): Promise<void> {
+    if (!this.isCurrent(state, run)) return;
+    const { signal } = run;
+    const repository = await isGitRepository(state.workspacePath, signal);
+    if (!this.isCurrent(state, run)) return;
+    state.notRepository = !repository;
+    if (!repository) return;
+
+    let head = await readLineageHead(state.workspacePath, signal);
+    if (!this.isCurrent(state, run) || head === null) return;
+    const result = await this.scanHead(state, run, head);
+    if (!this.isCurrent(state, run) || result === "stopped") return;
+    if (result !== "published") {
+      head = result.nextHead;
+      if (!(await this.rescanMovedHead(state, run, head)) || !this.isCurrent(state, run)) return;
+    }
+    for (const sha of state.enrichmentAttempts.keys()) {
+      if (!state.bySha.has(sha)) state.enrichmentAttempts.delete(sha);
+    }
+    if (!this.enricher) return;
+    const scannedHead = head;
+    run.enrichment = Promise.resolve()
+      .then(() => this.performEnrichment(state, run, scannedHead))
+      .catch((error) => {
+        if (this.isCurrent(state, run)) this.logger.warn("context-engine: lineage enrichment failed", error);
+      })
+      .finally(() => this.finish(state, run, "enrichment"));
+  }
+
+  private async rescanMovedHead(state: LineageWorkspaceState, run: LineageRun, head: string): Promise<boolean> {
+    // 扫描期间收到的刷新已经合并到本代。只丢弃旧批会连新分支的刷新意图一起丢掉；
+    // 用复核时读到的 SHA 串行补扫一次。若仍在切换则退出并让下次查询绕过节流。
+    if (!this.isCurrent(state, run)) return false;
+    const result = await this.scanHead(state, run, head);
+    if (typeof result === "object") run.controller.abort();
+    return result === "published";
+  }
+
+  private async scanHead(state: LineageWorkspaceState, run: LineageRun, head: string): Promise<Publication> {
+    const { signal } = run;
     const scanLimit = Math.min(
-      MAX_SCAN_COMMITS,
+      HARD_MAX_COMMITS,
       Math.max(this.maxCommits + 10, this.maxCommits * SCAN_MULTIPLIER),
     );
-    const metadataList = await listRecentCommits(state.workspacePath, scanLimit, signal);
-    if (!metadataList) {
+    const metadata = head ? await listRecentCommits(state.workspacePath, scanLimit, signal, head) : [];
+    if (!this.isCurrent(state, run)) return "stopped";
+    if (!metadata) {
       this.logger.debug(`context-engine: git log unavailable for ${state.workspacePath}`);
-      return;
+      return "stopped";
     }
-    if (this.disposed || state.disposed || signal.aborted) return;
 
-    const selected: StoredLineageCommit[] = [];
-    let newCount = 0;
-    for (const metadata of metadataList) {
-      if (selected.length >= this.maxCommits) break;
-      if (this.disposed || state.disposed || signal.aborted) return;
-
-      const cached = state.bySha.get(metadata.sha);
-      if (cached) {
-        selected.push(cached);
+    // 重写分支后只复用本次 log 仍可达的 SHA。中间批也按新顺序补齐、裁到配置上限，
+    // 不把旧分支尾部拼回去；未提交的新对象和噪声判断留在本代，取消时一起丢弃。
+    const scanned = new Set(metadata.map((item) => item.sha));
+    const skipped = new Set([...state.skipped].filter((sha) => scanned.has(sha)));
+    const available = new Map(state.bySha);
+    const snapshot = () => metadata.flatMap(({ sha }) => available.get(sha) ?? []).slice(0, this.maxCommits);
+    for (const sha of state.commitReadAttempts.keys()) {
+      if (!scanned.has(sha)) state.commitReadAttempts.delete(sha);
+    }
+    let selected = 0;
+    let added = 0;
+    for (const item of metadata) {
+      if (selected >= this.maxCommits) break;
+      if (available.has(item.sha)) {
+        selected += 1;
         continue;
       }
-      if (state.skipped.has(metadata.sha)) continue;
-
-      const details = await readCommitDetails(state.workspacePath, metadata.sha, signal);
+      const attempts = state.commitReadAttempts.get(item.sha) ?? 0;
+      if (skipped.has(item.sha) || attempts >= MAX_COMMIT_READ_ATTEMPTS) continue;
+      const details = await readCommitDetails(state.workspacePath, item.sha, signal);
+      if (!this.isCurrent(state, run)) return "stopped";
       if (!details) {
-        this.logger.debug(`context-engine: lineage skipped unreadable commit ${metadata.shortSha}`);
+        state.commitReadAttempts.set(item.sha, attempts + 1);
+        this.logger.debug(`context-engine: lineage skipped unreadable commit ${item.shortSha}`);
         continue;
       }
+      state.commitReadAttempts.delete(item.sha);
       if (isNoiseOnlyCommit(details)) {
-        state.skipped.add(metadata.sha);
+        skipped.add(item.sha);
         continue;
       }
-
-      const commit = buildStoredCommit(metadata, details);
-      state.bySha.set(commit.sha, commit);
-      selected.push(commit);
-      newCount += 1;
-      if (newCount % PERSIST_EVERY_COMMITS === 0) {
-        state.commits = rehydrate(mergeWithCached(state.commits, selected), state.bySha);
-        await this.persist(state);
+      available.set(item.sha, buildStoredCommit(item, details));
+      selected += 1;
+      added += 1;
+      if (added % PERSIST_EVERY_COMMITS === 0 && selected < this.maxCommits) {
+        const result = await this.publish(state, run, head, snapshot(), skipped);
+        if (result !== "published") return result;
+        if (!this.isCurrent(state, run)) return "stopped";
       }
     }
-
-    state.commits = rehydrate(selected, state.bySha);
-    state.bySha = new Map(state.commits.map((c) => [c.sha, c]));
-    const scannedShas = new Set(metadataList.map((m) => m.sha));
-    state.skipped = new Set([...state.skipped].filter((sha) => scannedShas.has(sha)));
-    state.generatedAt = Date.now();
-    await this.persist(state);
-
-    if (!this.disposed && !state.disposed) {
-      void this.startEnrichment(state);
-    }
+    return this.publish(state, run, head, snapshot(), skipped);
   }
 
-  private startEnrichment(state: LineageWorkspaceState): Promise<void> {
-    if (!this.enricher || this.disposed || state.disposed) return Promise.resolve();
-    if (state.enriching) return state.enriching;
-    const run = this.performEnrichment(state)
-      .catch((error) => {
-        this.logger.warn("context-engine: lineage enrichment failed", error);
-      })
-      .finally(() => {
-        state.enriching = null;
-        this.notify(state);
-      });
-    state.enriching = run;
-    return run;
-  }
-
-  private async performEnrichment(state: LineageWorkspaceState): Promise<void> {
+  private async performEnrichment(state: LineageWorkspaceState, run: LineageRun, head: string): Promise<void> {
     const enricher = this.enricher;
     if (!enricher) return;
-
-    const candidates = state.commits
-      .filter((commit) => !commit.enriched && commit.excerpt.length > 0)
-      .slice(0, MAX_ENRICH_PER_RUN);
-
-    for (const candidate of candidates) {
-      if (this.disposed || state.disposed || this.abort.signal.aborted) return;
-      const current = state.bySha.get(candidate.sha);
-      if (!current || current.enriched) continue;
-
-      const signal = AbortSignal.any([this.abort.signal, AbortSignal.timeout(ENRICH_TIMEOUT_MS)]);
+    const candidates = state.commits.filter((commit) =>
+      !commit.enriched && commit.excerpt && (state.enrichmentAttempts.get(commit.sha) ?? 0) < MAX_ENRICH_ATTEMPTS,
+    ).slice(0, MAX_ENRICH_PER_RUN);
+    for (const current of candidates) {
+      if (!this.ownsSnapshot(state, run)) return;
+      const attempts = state.enrichmentAttempts.get(current.sha) ?? 0;
       let enrichment;
       try {
-        enrichment = await enricher({
+        // 自定义模型可能不响应 abort。只让请求参与竞速，迟到的 resolve/reject 都接触不到库。
+        enrichment = await withModelTimeout(ENRICH_TIMEOUT_MS, run.signal, (signal) => enricher({
           workspacePath: state.workspacePath,
           signal,
           commit: {
@@ -320,74 +386,113 @@ export class LineageIndexer {
             shortSha: current.shortSha,
             subject: current.subject,
             body: current.body,
-            files: current.files,
-            modules: current.modules,
-            symbols: current.symbols,
-            edgeCases: current.edgeCases,
+            files: [...current.files],
+            modules: [...current.modules],
+            symbols: [...current.symbols],
+            edgeCases: [...current.edgeCases],
             intent: current.intent,
             summary: current.summary,
             excerpt: current.excerpt,
           },
-        });
+        }));
       } catch (error) {
+        if (!this.isCurrent(state, run)) return;
         this.logger.debug("context-engine: lineage enrichment request failed", error);
+      }
+      // 失败同样是异步结果：外部已换代时，连新快照的重试额度也不能扣。
+      if (!this.ownsSnapshot(state, run) || state.bySha.get(current.sha) !== current) return;
+      const updated = enrichment ? applyEnrichment(current, enrichment) : current;
+      if (updated === current) {
+        state.enrichmentAttempts.set(current.sha, attempts + 1);
         return;
       }
-      if (this.disposed || state.disposed || this.abort.signal.aborted) return;
-      if (!enrichment) return;
-
-      const updated = applyEnrichment(current, enrichment);
-      const index = state.commits.findIndex((c) => c.sha === updated.sha);
-      if (index >= 0) state.commits[index] = updated;
-      state.bySha.set(updated.sha, updated);
-      await this.persist(state);
+      const commits = state.commits.map((commit) => commit === current ? updated : commit);
+      const result = await this.publish(state, run, head, commits, state.skipped);
+      if (result !== "published") {
+        // 模型等待期间发生 checkout 时只校正当前分支的确定性历史，不重放旧候选和模型请求。
+        if (result !== "stopped") await this.rescanMovedHead(state, run, result.nextHead);
+        return;
+      }
     }
   }
 
-  private persist(state: LineageWorkspaceState): Promise<void> {
-    if (!this.resolveStore) return Promise.resolve();
-    state.persistTail = state.persistTail.then(
-      () => this.writeSnapshot(state),
-      () => this.writeSnapshot(state),
-    );
-    return state.persistTail;
+  private async publish(
+    state: LineageWorkspaceState,
+    run: LineageRun,
+    head: string,
+    commits: StoredLineageCommit[],
+    skipped: ReadonlySet<string>,
+  ): Promise<Publication> {
+    if (!this.isCurrent(state, run)) return "stopped";
+    // git show 和模型都可能跨过 checkout/rebase；用固定 HEAD 读取，在发布边界重新确认。
+    const currentHead = await readLineageHead(state.workspacePath, run.signal);
+    // 即使本批 SHA 全部复用、不会进入写事务，也不能拿旧快照继续启动增强或发布进度。
+    if (currentHead === null || !this.ownsSnapshot(state, run)) return "stopped";
+    if (currentHead !== head) return { nextHead: currentHead };
+    const source = state.source;
+    const changed = state.bySha.size !== commits.length || commits.some((c) => state.bySha.get(c.sha) !== c) ||
+      state.skipped.size !== skipped.size || [...skipped].some((sha) => !state.skipped.has(sha));
+    if (source && changed) {
+      const revision = writeLineageToStore(source.store, commits, [...skipped], {
+        expectedRevision: source.revision,
+        previous: state.bySha,
+        isCurrent: () => this.isCurrent(state, run) && state.source === source,
+      });
+      if (!revision) {
+        // 另一连接已提交新代，当前批次和后续增强都失去发布权，不能换用新代号继续写。
+        run.controller.abort();
+        this.syncExternalStoreIfChanged(state);
+        return "stopped";
+      }
+      source.revision = revision;
+    }
+    if (!this.isCurrent(state, run)) return "stopped";
+    state.commits = commits;
+    state.bySha = new Map(commits.map((commit) => [commit.sha, commit]));
+    state.skipped = new Set(skipped);
+    return "published";
   }
 
-  private writeSnapshot(state: LineageWorkspaceState): void {
-    if (!this.resolveStore || this.disposed || state.disposed) return;
-    const store = this.resolveStore(state.workspacePath);
-    if (!store) return;
-    writeLineageToStore(store, state.commits, [...state.skipped]);
-    state.lastLoadedDataVersion = store.getDataVersion();
+  private isCurrent(state: LineageWorkspaceState, run: LineageRun): boolean {
+    return !this.disposePromise && state.run === run && !run.signal.aborted &&
+      (!this.resolveStore || this.resolveStore(state.workspacePath) === state.source?.store);
   }
 
-  private notify(state: LineageWorkspaceState): void {
-    if (this.disposed || state.disposed) return;
+  private ownsSnapshot(state: LineageWorkspaceState, run: LineageRun): boolean {
+    if (!this.isCurrent(state, run)) return false;
+    this.syncExternalStoreIfChanged(state);
+    return this.isCurrent(state, run);
+  }
+
+  private finish(state: LineageWorkspaceState, run: LineageRun, task: "scan" | "enrichment"): void {
+    if (state.run !== run) {
+      // 旧代的 finally 不能碰新代状态，但它仍必须让 dispose 释放自己等待的句柄。
+      run.resolveDone();
+      return;
+    }
+    run[task] = null;
+    let notify = false;
+    try {
+      notify = this.ownsSnapshot(state, run);
+    } catch (error) {
+      // 状态复核失败也必须释放互斥位和订阅，不能让后续刷新一直加入已结束的任务。
+      run.controller.abort();
+      this.logger.warn("context-engine: cannot verify lineage snapshot", error);
+    }
+    if (!run.scan && !run.enrichment) {
+      state.run = null;
+      // 节流只认历史代自己的令牌。若保存后调用方（例如代码索引批次）才被撤销，
+      // 不能把该撤销泄漏成下一次 Git 查询的强制刷新；真正被暂停/替换的代其自身已 aborted。
+      state.lastSignal = run.signal;
+      for (const [signal, owner] of run.owners) signal?.removeEventListener("abort", owner.onAbort);
+      run.owners.clear();
+      run.resolveDone();
+    }
+    if (!notify) return;
     try {
       this.onDidUpdate?.(state.workspacePath);
     } catch (error) {
       this.logger.warn("context-engine: lineage status listener failed", error);
     }
   }
-}
-
-function mergeWithCached(
-  previous: readonly StoredLineageCommit[],
-  selected: readonly StoredLineageCommit[],
-): StoredLineageCommit[] {
-  const selectedShas = new Set(selected.map((c) => c.sha));
-  const merged = [...selected];
-  for (const commit of previous) {
-    if (selectedShas.has(commit.sha)) continue;
-    merged.push(commit);
-    if (merged.length >= HARD_MAX_COMMITS) break;
-  }
-  return merged;
-}
-
-function rehydrate(
-  commits: readonly StoredLineageCommit[],
-  bySha: ReadonlyMap<string, StoredLineageCommit>,
-): StoredLineageCommit[] {
-  return commits.map((c) => bySha.get(c.sha) ?? c);
 }

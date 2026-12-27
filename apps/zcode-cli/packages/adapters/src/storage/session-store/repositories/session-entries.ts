@@ -8,9 +8,10 @@ import {
 import { decodeSessionEntryRow } from "../codecs.js";
 import { encodeJson } from "../json.js";
 import type { SessionEntryRow } from "../rows.js";
-import { touchSession } from "./sessions.js";
+import { assertSessionWritable, isSessionPermanentlyDeleted, touchSession } from "./sessions.js";
 
 export function saveSessionEntry(db: DatabaseSync, input: SessionEntryInfo): void {
+  assertSessionWritable(db, input.sessionID);
   const isModelSelection = input.type === SESSION_ENTRY_MODEL_SELECTION;
   // 存储包装属于 adapter；明确空值使清空选择在重启后仍保持已清空。
   const encoded = encodeJson(
@@ -47,6 +48,7 @@ export function sessionEntries(
   db: DatabaseSync,
   input: { sessionID: SessionId; type?: SessionEntryType | string },
 ): SessionEntryInfo[] {
+  if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
   const rows = input.type
     ? db
         .prepare(

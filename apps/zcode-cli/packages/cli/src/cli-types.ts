@@ -52,6 +52,9 @@ import type { resolveWorkspaceGitBranch } from "./tui-workspace-git.js";
 export type BootstrapModule = typeof import("@zcode/bootstrap");
 
 export interface RunDependencies extends PluginsCommandOverrides {
+  /** 只供终端 HTTP 适配器使用，不放进工具环境或工作区 .env。 */
+  terminalService?: import("./env.js").TerminalServiceEnvironment;
+  terminalFetch?: typeof fetch;
   /** CLI/TUI 唯一的共享服务访问器工厂；缺省取 bootstrap 的 createCliServices。 */
   createCliServices?: (input: CreateCliServicesInput) => CliServices;
   /** 共享 Prompt Enhancer 实例；由组合根/嵌入方注入，CLI 不重复实现模型请求。 */

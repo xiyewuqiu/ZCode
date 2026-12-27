@@ -15,23 +15,28 @@ import {
 import { decodeMessageRow, decodePartRow, partCreatedAt } from "../codecs.js";
 import { encodeJson } from "../json.js";
 import type { MessageRow, PartRow } from "../rows.js";
-import { touchSession } from "./sessions.js";
+import {
+  assertSessionWritable,
+  isSessionPermanentlyDeleted,
+  readInSnapshot,
+  touchSession,
+} from "./sessions.js";
 
-// on-conflict 的 sequence 规则：
-// 同 scope 再保存必须原样保留现有 sequence，避免完成后的二次保存将消息重排到队尾。
-// 跨 scope 改绑（id 冲突但 session/message 不同，仅导入 upsert 场景）才取 excluded 的新 scope 队尾。
+// journal 的 message/part 没有跨 owner 移交事务。冲突时只能更新原归属、保留原 sequence，
+// 否则在线写入已经改绑，恢复却会拒绝同一条 put，两个会话的历史从此不一致。
 // DatabaseSync 的内部仓库保持同步；事务内 await 会让其他会话的写入混入同一连接的事务。
 export function saveMessage(
   db: DatabaseSync,
   input: MessageInfo,
   copyFrom?: Parameters<SessionStorePort["saveMessage"]>[1],
 ): void {
+  assertSessionWritable(db, input.sessionID);
   const { id, sessionID, ...data } = input;
   const timeCreated = input.time.created;
   const timeUpdated =
     input.role === "assistant" ? (input.time.completed ?? Date.now()) : timeCreated;
 
-  db.prepare(
+  const result = db.prepare(
     `
       insert into message (id, session_id, time_created, time_updated, data, sequence)
       values (
@@ -47,13 +52,9 @@ export function saveMessage(
         )
       )
       on conflict(id) do update set
-        session_id = excluded.session_id,
         time_updated = excluded.time_updated,
-        data = excluded.data,
-        sequence = case
-          when message.session_id = excluded.session_id then message.sequence
-          else excluded.sequence
-        end
+        data = excluded.data
+      where message.session_id = excluded.session_id
       `,
   ).run(
     id,
@@ -63,6 +64,7 @@ export function saveMessage(
     encodeJson(validateCopySource(db, "message", data, copyFrom)),
     sessionID,
   );
+  if (result.changes !== 1) throw new Error("Session message owner mismatch");
   touchSession(db, sessionID, timeUpdated);
 }
 
@@ -70,6 +72,12 @@ export function removeMessage(
   db: DatabaseSync,
   input: { sessionID: SessionId; messageID: MessageId },
 ): void {
+  assertSessionWritable(db, input.sessionID);
+  // 历史异常行也不能让外键级联越过会话边界；未命中本会话的消息仍然是幂等空操作。
+  if (db.prepare(`select 1 from message m join part p on p.message_id=m.id
+    where m.id=? and m.session_id=? and p.session_id<>m.session_id`).get(input.messageID, input.sessionID)) {
+    throw new Error("Session message cascade owner mismatch");
+  }
   db.prepare("delete from message where id = ? and session_id = ?").run(
     input.messageID,
     input.sessionID,
@@ -81,6 +89,7 @@ export function savePart(
   input: MessagePart,
   copyFrom?: Parameters<SessionStorePort["savePart"]>[1],
 ): void {
+  assertSessionWritable(db, input.sessionID);
   const { id, sessionID, messageID, ...data } = input;
   let storedData: Record<string, unknown> = data;
   if (input.type === "timeline" && input.timelineType === "model_change") {
@@ -96,7 +105,11 @@ export function savePart(
   }
   const now = Date.now();
 
-  db.prepare(
+  // 外键只验证 message.id，不能证明分片的 session_id 也和父消息一致。
+  if (!db.prepare("select 1 from message where id=? and session_id=?").get(messageID, sessionID)) {
+    throw new Error("Session part parent owner mismatch");
+  }
+  const result = db.prepare(
     `
       insert into part (id, message_id, session_id, time_created, time_updated, data, sequence)
       values (
@@ -113,15 +126,9 @@ export function savePart(
         )
       )
       on conflict(id) do update set
-        message_id = excluded.message_id,
-        session_id = excluded.session_id,
         time_updated = excluded.time_updated,
-        data = excluded.data,
-        sequence = case
-          when part.message_id = excluded.message_id and part.session_id = excluded.session_id
-            then part.sequence
-          else excluded.sequence
-        end
+        data = excluded.data
+      where part.message_id = excluded.message_id and part.session_id = excluded.session_id
       `,
   ).run(
     id,
@@ -132,6 +139,7 @@ export function savePart(
     encodeJson(validateCopySource(db, "part", storedData, copyFrom)),
     messageID,
   );
+  if (result.changes !== 1) throw new Error("Session part owner mismatch");
   touchSession(db, sessionID, now);
 }
 
@@ -158,6 +166,7 @@ export function removePart(
     partID: PartId;
   },
 ): void {
+  assertSessionWritable(db, input.sessionID);
   db.prepare("delete from part where id = ? and message_id = ? and session_id = ?").run(
     input.partID,
     input.messageID,
@@ -181,40 +190,43 @@ export function messages(
   db: DatabaseSync,
   input: Parameters<SessionStorePort["messages"]>[0],
 ): MessageWithParts[] {
-  const messageRows = db
-    .prepare(
-      `
-      select * from message
-      where session_id = ?
-      order by sequence is null, sequence, time_created, rowid
-      `,
-    )
-    .all(input.sessionID) as unknown as MessageRow[];
+  if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
+  return readInSnapshot(db, () => {
+    const messageRows = db
+      .prepare(
+        `
+        select * from message
+        where session_id = ?
+        order by sequence is null, sequence, time_created, rowid
+        `,
+      )
+      .all(input.sessionID) as unknown as MessageRow[];
 
-  const partRows = db
-    .prepare(
-      `
-      select id, message_id, session_id, sequence, time_created, time_updated,
-        ${input.contentProfile === "index" ? INDEX_PART_DATA : "data"} as data
-      from part
-      where session_id = ?
-      order by message_id, sequence is null, sequence, time_created, id
-      `,
-    )
-    .iterate(input.sessionID) as unknown as Iterable<PartRow>;
-  const partsByMessage = new Map<string, MessagePart[]>();
+    const partRows = db
+      .prepare(
+        `
+        select id, message_id, session_id, sequence, time_created, time_updated,
+          ${input.contentProfile === "index" ? INDEX_PART_DATA : "data"} as data
+        from part
+        where session_id = ?
+        order by message_id, sequence is null, sequence, time_created, id
+        `,
+      )
+      .iterate(input.sessionID) as unknown as Iterable<PartRow>;
+    const partsByMessage = new Map<string, MessagePart[]>();
 
-  // 长会话曾同时持有全量原始 JSON 数组和解码对象；逐条消费保持返回值/排序不变，释放中间行。
-  for (const row of partRows) {
-    const part = decodePartRow(row);
-    const list = partsByMessage.get(row.message_id) ?? [];
-    list.push(part);
-    partsByMessage.set(row.message_id, list);
-  }
+    // 长会话曾同时持有全量原始 JSON 数组和解码对象；逐条消费保持返回值/排序不变，释放中间行。
+    for (const row of partRows) {
+      const part = decodePartRow(row);
+      const list = partsByMessage.get(row.message_id) ?? [];
+      list.push(part);
+      partsByMessage.set(row.message_id, list);
+    }
 
-  return messageRows.map((row) => {
-    const info = decodeMessageRow(row);
-    return { info, parts: orderAssistantBlockParts(info, partsByMessage.get(row.id) ?? []) };
+    return messageRows.map((row) => {
+      const info = decodeMessageRow(row);
+      return { info, parts: orderAssistantBlockParts(info, partsByMessage.get(row.id) ?? []) };
+    });
   });
 }
 
@@ -222,22 +234,25 @@ export async function messageWithParts(
   db: DatabaseSync,
   input: { sessionID: SessionId; messageID: MessageId },
 ): Promise<MessageWithParts | null> {
-  const messageRow = db
-    .prepare("select * from message where id = ? and session_id = ?")
-    .get(input.messageID, input.sessionID) as unknown as MessageRow | undefined;
-  if (!messageRow) return null;
+  if (isSessionPermanentlyDeleted(db, input.sessionID)) return null;
+  return readInSnapshot(db, () => {
+    const messageRow = db
+      .prepare("select * from message where id = ? and session_id = ?")
+      .get(input.messageID, input.sessionID) as unknown as MessageRow | undefined;
+    if (!messageRow) return null;
 
-  const partRows = db
-    .prepare(
-      `
-      select * from part
-      where message_id = ? and session_id = ?
-      order by sequence is null, sequence, time_created, id
-      `,
-    )
-    .all(input.messageID, input.sessionID) as unknown as PartRow[];
-  const info = decodeMessageRow(messageRow);
-  return { info, parts: orderAssistantBlockParts(info, partRows.map(decodePartRow)) };
+    const partRows = db
+      .prepare(
+        `
+        select * from part
+        where message_id = ? and session_id = ?
+        order by sequence is null, sequence, time_created, id
+        `,
+      )
+      .all(input.messageID, input.sessionID) as unknown as PartRow[];
+    const info = decodeMessageRow(messageRow);
+    return { info, parts: orderAssistantBlockParts(info, partRows.map(decodePartRow)) };
+  });
 }
 
 /**
@@ -260,6 +275,7 @@ const JSON_EDIT_BATCH_SIZE = 128;
 
 /** 正文留在 SQLite；仅将既有 fork 规则需要的元数据交给同步规划器。 */
 export function forkSourceMetadata(db: DatabaseSync, sessionID: SessionId): MessageWithParts[] {
+  if (isSessionPermanentlyDeleted(db, sessionID)) return [];
   const messages = db
     .prepare(`
     select id, session_id, json_remove(data, '$.summary.body', '$.summary.diffs', '$.system') as data
@@ -422,6 +438,8 @@ export function copyForkMessages(
   bundle: ForkCommitBundle,
   source: MessageWithParts[],
 ): void {
+  assertSessionWritable(db, bundle.child.id);
+  assertSessionWritable(db, bundle.child.parentID!);
   const sources = new Map(source.map((message) => [String(message.info.id), message]));
   const messageGroups = new Map<string, CopyGroup>();
   const partGroups = new Map<string, CopyGroup>();

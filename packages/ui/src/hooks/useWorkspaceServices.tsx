@@ -1,14 +1,22 @@
+import { resolveWorkspaceKey } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import { Event, ProxyChannel, type IChannel } from "@zcode/rpc";
-import { useMemo } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useOptionalServices, useServices } from "@/hooks/useServices.js";
 import {
   useRemoteWorkspaceSessionStore,
   type RemoteWorkspaceSession,
 } from "@/store/remoteWorkspaceSessionStore.js";
-import { useResolvedRemoteWorkspaceSessionId } from "@/hooks/useResolvedRemoteWorkspaceSessionId.js";
-import { useTabStore } from "@/store/TabStoreProvider.js";
-import { isWorkspaceTab } from "@/store/tabStore.js";
+import {
+  workspaceServiceTargetForHook,
+  type WorkspaceHookScope,
+} from "@/hooks/useResolvedRemoteWorkspaceSessionId.js";
+import {
+  isRemoteWorkspaceTarget,
+  resolveRemoteBinding,
+  resolveWorkspaceCwd,
+  type WorkspaceServiceTarget,
+} from "@/lib/workspaceServiceResolver.js";
 import { REMOTE_WORKSPACE_DISCONNECTED_ERROR_CODE } from "@/lib/remoteWorkspaceServiceError.js";
 
 let disconnectedRemoteServices: IServiceAccessor | null = null;
@@ -60,17 +68,18 @@ export function resolveWorkspaceServicesForTarget(params: {
   /** 无 workspace 的设置 user/server scope 可显式指定 SourceSettingsAttachment。 */
   unscopedServices?: IServiceAccessor;
 }): IServiceAccessor {
-  const resolvedServices = params.resolvedRemoteSessionId
-    ? (params.sessionsById[params.resolvedRemoteSessionId]?.services ?? null)
-    : params.isRemoteTarget
+  const remoteSessionId = params.resolvedRemoteSessionId?.trim();
+  if (!remoteSessionId) {
+    return params.isRemoteTarget
       ? getDisconnectedRemoteServices()
-      : (params.unscopedServices ?? params.baseServices);
-
-  if (params.isRemoteTarget && !resolvedServices) {
-    return getDisconnectedRemoteServices();
+      : (params.unscopedServices ?? params.baseServices ?? params.currentContextServices);
   }
-
-  return resolvedServices ?? params.currentContextServices;
+  // 跨 workspace 的清理信号只带原 session。若已换代，不能借新代理关闭旧会话。
+  const state = useRemoteWorkspaceSessionStore.getState();
+  const binding = resolveRemoteBinding({ remoteSessionId }, state);
+  return binding && state.sessionsById[remoteSessionId] === params.sessionsById[remoteSessionId]
+    ? binding.services
+    : getDisconnectedRemoteServices();
 }
 
 export function resolveBaseWorkspaceServices(
@@ -80,50 +89,14 @@ export function resolveBaseWorkspaceServices(
   return registeredBaseServices ?? contextServices;
 }
 
-function hasRemoteWorkspaceMetadata(tab: WorkspaceServiceTargetTab | null | undefined): boolean {
-  return Boolean(
-    tab?.workspaceIdentity?.trim() || tab?.remoteSessionId?.trim() || tab?.remoteTarget,
-  );
-}
-
-export function resolveWorkspaceServiceIsRemoteTarget(params: {
-  workspacePath: string | null | undefined;
-  workspaceIdentity?: string | null;
-  preferredRemoteSessionId?: string | null;
+export function resolveWorkspaceServiceIsRemoteTarget(params: Parameters<typeof workspaceServiceTargetForHook>[0] & {
+  /** 仅兼容旧调用，不再按活动位置、页签数量或相同路径推断连接。 */
   activeWorkspacePath?: string | null;
   activeWorkspaceIdentity?: string | null;
   activeTab?: WorkspaceServiceTargetTab | null;
   workspaceTabs?: readonly WorkspaceServiceTargetTab[];
 }): boolean {
-  if (params.workspaceIdentity?.trim() || params.preferredRemoteSessionId?.trim()) {
-    return true;
-  }
-
-  const workspacePath = params.workspacePath?.trim();
-  if (!workspacePath) {
-    return false;
-  }
-
-  if (params.activeWorkspacePath === params.workspacePath) {
-    if (params.activeWorkspaceIdentity?.trim()) {
-      return true;
-    }
-
-    // 日志里远程 SSH workspace 已经恢复成 tab，但草稿预热入口一度只拿到
-    // workspacePath，导致 /mnt/... 被当成本地 workspace 走 base services 并在 Windows 上 spawn 本地 agent。
-    // 这里用当前 tab 的远程元数据兜住这类 path-only 调用，避免远程目标误回落到本机 host。
-    if (
-      params.activeTab?.workspacePath === params.workspacePath &&
-      hasRemoteWorkspaceMetadata(params.activeTab)
-    ) {
-      return true;
-    }
-  }
-
-  const matchingTabs = (params.workspaceTabs ?? []).filter(
-    (tab) => tab.workspacePath === params.workspacePath,
-  );
-  return matchingTabs.length === 1 && hasRemoteWorkspaceMetadata(matchingTabs[0]);
+  return isRemoteWorkspaceTarget(workspaceServiceTargetForHook(params));
 }
 
 export function useBaseWorkspaceServices(): IServiceAccessor {
@@ -149,10 +122,42 @@ export function useOptionalBaseWorkspaceServices(): IServiceAccessor | null {
 
 export interface WorkspaceServicesResolution {
   services: IServiceAccessor;
+  workspaceKey?: string;
+  workspaceIdentity?: string;
+  cwd?: string;
+  sourceServerId?: string;
+  /** 同一 session 可重注册，外层 accessor 也可复用；异步提交必须同时核对登记对象和原代理。 */
+  attachment?: RemoteWorkspaceSession;
+  agent?: IServiceAccessor["zcodeAgentService"];
   remoteSessionId: string | null;
   isRemoteTarget: boolean;
   connectionKind: "local-ready" | "remote-waiting" | "remote-ready";
   rpcReady: boolean;
+}
+
+interface WorkspaceServicesOptions extends WorkspaceHookScope {
+  unscopedServices?: IServiceAccessor;
+  forceUnscoped?: boolean;
+}
+
+/** 异步操作提交前重读 Registry；仅比较工作区键会漏掉换代、同 ID 换代理和工作树切换。 */
+export function isCurrentWorkspaceResolution(
+  target: WorkspaceServiceTarget,
+  resolution: WorkspaceServicesResolution,
+): boolean {
+  if (!resolution.rpcReady || resolveWorkspaceCwd(target) !== resolution.cwd) return false;
+  const state = useRemoteWorkspaceSessionStore.getState();
+  if (!isRemoteWorkspaceTarget(target)) {
+    return !resolution.isRemoteTarget && resolveWorkspaceKey(target) === resolution.workspaceKey &&
+      (!state.baseServices || state.baseServices === resolution.services);
+  }
+  const binding = resolveRemoteBinding(target, state);
+  return Boolean(binding && resolution.isRemoteTarget &&
+    binding.workspaceIdentity === resolution.workspaceIdentity &&
+    binding.sourceServerId === resolution.sourceServerId &&
+    binding.remoteSessionId === resolution.remoteSessionId &&
+    state.sessionsById[binding.remoteSessionId] === resolution.attachment &&
+    binding.services === resolution.services && binding.services.zcodeAgentService === resolution.agent);
 }
 
 export function useWorkspaceServicesResolution(
@@ -160,64 +165,42 @@ export function useWorkspaceServicesResolution(
   preferredRemoteSessionId?: string | null,
   workspaceIdentity?: string | null,
   remoteTarget?: unknown,
-  options?: { unscopedServices?: IServiceAccessor; forceUnscoped?: boolean },
+  options?: WorkspaceServicesOptions,
 ): WorkspaceServicesResolution {
   const currentContextServices = useServices();
-  const resolvedRemoteSessionId = useResolvedRemoteWorkspaceSessionId(
+  const target = workspaceServiceTargetForHook({
+    ...options,
     workspacePath,
     preferredRemoteSessionId,
     workspaceIdentity,
     remoteTarget,
-  );
-  const inferredRemoteTarget = useTabStore((state) =>
-    resolveWorkspaceServiceIsRemoteTarget({
-      workspacePath,
-      workspaceIdentity,
-      preferredRemoteSessionId,
-      activeWorkspacePath: state.activeWorkspacePath,
-      activeWorkspaceIdentity: state.activeWorkspaceIdentity,
-      activeTab: (() => {
-        const activeTab = state.activeTabId
-          ? state.tabs.find((tab) => tab.id === state.activeTabId)
-          : null;
-        return activeTab && isWorkspaceTab(activeTab) ? activeTab : null;
-      })(),
-      workspaceTabs: state.tabs.filter(isWorkspaceTab),
-    }),
-  );
-  const isRemoteTarget = options?.forceUnscoped ? false : inferredRemoteTarget;
-  const effectiveRemoteSessionId = options?.forceUnscoped ? null : resolvedRemoteSessionId;
-  const resolvedServices = useRemoteWorkspaceSessionStore((state) =>
-    resolveWorkspaceServicesForTarget({
-      currentContextServices,
-      resolvedRemoteSessionId: effectiveRemoteSessionId,
-      baseServices: state.baseServices,
-      sessionsById: state.sessionsById,
+  });
+  // 设置页允许显式选择独立的 user/server 代理，但不能仅凭一个开关把失联工作区降级到本机。
+  const isRemoteTarget = isRemoteWorkspaceTarget(target) && !(options?.forceUnscoped && options.unscopedServices);
+  return useRemoteWorkspaceSessionStore(useShallow((state): WorkspaceServicesResolution => {
+    // 旧实现先订阅 sessionId，再用第二次快照按 ID 取服务；同 ID 换代时可能把旧准入套在新代理上。
+    // 在同一份 Registry 快照中完成准入和取服务，离线时既不发 RPC，也不借当前 Provider。
+    const binding = isRemoteTarget ? resolveRemoteBinding(target, state) : undefined;
+    const attachment = binding && state.sessionsById[binding.remoteSessionId];
+    const services = isRemoteTarget
+      ? binding?.services ?? getDisconnectedRemoteServices()
+      : options?.unscopedServices ?? resolveBaseWorkspaceServices(currentContextServices, state.baseServices);
+    const path = target.workspacePath ?? attachment?.workspacePath;
+    const identity = binding?.workspaceIdentity ?? (isRemoteTarget ? target.workspaceIdentity : undefined);
+    return {
+      services,
+      workspaceKey: path === undefined ? identity : resolveWorkspaceKey({ workspacePath: path, workspaceIdentity: identity }),
+      workspaceIdentity: identity,
+      cwd: path === undefined ? undefined : resolveWorkspaceCwd({ ...target, workspacePath: path }),
+      sourceServerId: binding?.sourceServerId ?? (isRemoteTarget ? target.sourceServerId : undefined),
+      attachment,
+      agent: binding?.services.zcodeAgentService,
+      remoteSessionId: binding?.remoteSessionId ?? null,
       isRemoteTarget,
-      unscopedServices: options?.unscopedServices,
-    }),
-  );
-  const connectionKind = isRemoteTarget
-    ? effectiveRemoteSessionId
-      ? "remote-ready"
-      : "remote-waiting"
-    : "local-ready";
-
-  // 远程 SSH host 断开后，若在 resolvedRemoteSessionId 为空时回退到 baseServices，
-  // /root 这类远程 task 会被本机 host 查询并报“task 不存在”。远程目标缺少 session 时必须保持断连态，
-  // 由上面的断连代理给出可恢复错误，而不是把请求误路由到本机 workspace。
-  // 启动重连期仅有 tab 元数据、真实 remote services 尚未注册时属于 remote-waiting；
-  // 调用方必须暂停 workspace RPC，断连代理只保留为最终越界保护，不能把预期等待态当失败重试。
-  return useMemo(
-    () => ({
-      services: resolvedServices,
-      remoteSessionId: effectiveRemoteSessionId,
-      isRemoteTarget,
-      connectionKind,
-      rpcReady: connectionKind !== "remote-waiting",
-    }),
-    [connectionKind, effectiveRemoteSessionId, isRemoteTarget, resolvedServices],
-  );
+      connectionKind: !isRemoteTarget ? "local-ready" : binding ? "remote-ready" : "remote-waiting",
+      rpcReady: !isRemoteTarget || Boolean(binding),
+    };
+  }));
 }
 
 export function useWorkspaceServices(
@@ -225,7 +208,7 @@ export function useWorkspaceServices(
   preferredRemoteSessionId?: string | null,
   workspaceIdentity?: string | null,
   remoteTarget?: unknown,
-  options?: { unscopedServices?: IServiceAccessor; forceUnscoped?: boolean },
+  options?: WorkspaceServicesOptions,
 ): IServiceAccessor {
   return useWorkspaceServicesResolution(
     workspacePath,

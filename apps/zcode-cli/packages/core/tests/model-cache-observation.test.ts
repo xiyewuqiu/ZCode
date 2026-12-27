@@ -1,11 +1,33 @@
 import { describe, expect, it } from "vitest";
-import type { ModelInputMessage, ModelToolContract } from "@zcode/contracts";
+import {
+  createMessageId,
+  createRootTraceContext,
+  createSessionId,
+  SessionEventType,
+  type MessageWithParts,
+  type ModelCompletePayload,
+  type ModelInputMessage,
+  type ModelToolContract,
+  type ModelUsage,
+} from "@zcode/contracts";
 import { zcodeModelCacheObservationSchema } from "@zcode/shared";
+import { createTestAgentRuntime } from "./test-agent-runtime.js";
+import { createTestSessionEventStore } from "./test-event-store.js";
+import { createTestModelFactory } from "./test-runtime-model.js";
 import {
   CACHE_PREFIX_HEAD_MESSAGE_LIMIT,
   computeCachePrefixFingerprint,
 } from "../src/context/builder.js";
 import { ModelCacheObservationTracker } from "../src/agent/message-history-usage.js";
+import { toTokenUsageInfo } from "../src/runtime/helpers/tool-result.js";
+import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
+import {
+  lastModelCacheObservation,
+  mainTurnCacheHitAggregateFromMessages,
+  recordMainTurnCacheHitUsage,
+  recordModelCacheObservation,
+  resetModelCacheObservation,
+} from "../src/runtime/methods/turn-model-step-usage.js";
 
 const baseModel = { providerId: "anthropic", modelId: "claude-sonnet-4-5" };
 
@@ -231,18 +253,57 @@ describe("ModelCacheObservationTracker", () => {
   it("provider 未上报 cache 字段：不产出观测，也不推进比对基线", () => {
     const tracker = new ModelCacheObservationTracker();
     tracker.observe(fingerprint(), { cacheReadTokens: 4000, cacheWriteTokens: 200 });
-    const previous = tracker.last;
-
-    expect(tracker.observe(fingerprint(), {})).toBeUndefined();
-    expect(tracker.observe(fingerprint(), undefined)).toBeUndefined();
-    expect(tracker.last).toBe(previous);
+    const differentPrefix = fingerprint({ tools: [readTool] });
+    expect(tracker.observe(differentPrefix, {})).toBeUndefined();
+    expect(tracker.observe(differentPrefix, undefined)).toBeUndefined();
+    expect(tracker.last).toBeUndefined();
 
     // 基线没被推进：仍与上一次真实上报的请求比对，同一前缀依旧是 warm。
     const warm = tracker.observe(fingerprint(), { cacheReadTokens: 3800 });
     expect(warm?.cacheReadTokens).toBe(3800);
-    expect(warm?.cacheWriteTokens).toBe(0);
+    expect(warm).not.toHaveProperty("cacheWriteTokens");
     expect(warm?.coldSinceLastTurn).toBe(false);
     expect(warm?.cacheMiss).toBe(false);
+  });
+
+  it("同一前缀只写不读不是 miss；显式读零才是 miss", () => {
+    const tracker = new ModelCacheObservationTracker();
+    tracker.observe(fingerprint(), { cacheReadTokens: 42 });
+    const writeOnly = tracker.observe(fingerprint(), { cacheWriteTokens: 0 });
+    expect(writeOnly).toMatchObject({ cacheWriteTokens: 0, cacheMiss: false });
+    expect(writeOnly).not.toHaveProperty("cacheReadTokens");
+    expect(zcodeModelCacheObservationSchema.parse(writeOnly)).toEqual(writeOnly);
+
+    const readZero = tracker.observe(fingerprint(), { cacheReadTokens: 0 });
+    expect(readZero).toMatchObject({ cacheReadTokens: 0, cacheMiss: true });
+    expect(readZero).not.toHaveProperty("cacheWriteTokens");
+  });
+
+  it("非法计数不能向下取整为未命中，另一侧有效值仍可用", () => {
+    const tracker = new ModelCacheObservationTracker();
+    tracker.observe(fingerprint(), { cacheReadTokens: 42 });
+    expect(
+      tracker.observe(fingerprint(), { cacheReadTokens: 0.5, cacheWriteTokens: -1 }),
+    ).toBeUndefined();
+    const observation = tracker.observe(fingerprint(), {
+      cacheReadTokens: Number.NaN,
+      cacheWriteTokens: 2,
+    });
+    expect(observation).toMatchObject({ cacheWriteTokens: 2, cacheMiss: false });
+    expect(observation).not.toHaveProperty("cacheReadTokens");
+  });
+
+  it("空前缀即使连续实测读零也不归因为冷启动或未命中", () => {
+    const tracker = new ModelCacheObservationTracker();
+    const prefix = fingerprint({ messages: [], tools: [] });
+    for (const fingerprintChanged of [true, false]) {
+      expect(tracker.observe(prefix, { cacheReadTokens: 0 })).toMatchObject({
+        expectedCacheableTokens: 0,
+        fingerprintChanged,
+        coldSinceLastTurn: false,
+        cacheMiss: false,
+      });
+    }
   });
 
   it("观测结果满足 shared 的 strict schema（事件字段可被下游校验）", () => {
@@ -254,5 +315,281 @@ describe("ModelCacheObservationTracker", () => {
 
     expect(observation).toBeDefined();
     expect(zcodeModelCacheObservationSchema.parse(observation)).toEqual(observation);
+  });
+});
+
+describe("主轮 ModelComplete 缓存观测", () => {
+  it("相同前缀压缩后重新起算；另一个 Runtime 的前缀基线不受影响", async () => {
+    const runtimes = [createSessionId(), createSessionId()].map((id) =>
+      createTestAgentRuntime(id, {}, { eventStore: createTestSessionEventStore() }),
+    );
+    const [first, second] = runtimes as unknown as [AgentRuntimeInternal, AgentRuntimeInternal];
+    const observe = (runtime: AgentRuntimeInternal) => recordModelCacheObservation(runtime, {
+      cachePrefix: fingerprint(),
+      traceContext: createRootTraceContext({ sessionId: runtime.sessionId }),
+      usage: { cacheReadTokens: 0 },
+    });
+    try {
+      observe(first);
+      observe(second);
+      expect(observe(first)?.cacheMiss).toBe(true);
+      resetModelCacheObservation(first);
+      expect(lastModelCacheObservation(first)).toBeUndefined();
+      expect(observe(first)).toMatchObject({ coldSinceLastTurn: true, cacheMiss: false });
+      expect(lastModelCacheObservation(first)).not.toHaveProperty("previousFingerprint");
+      expect(observe(second)?.cacheMiss).toBe(true);
+    } finally {
+      await Promise.all(runtimes.map((runtime) => runtime.close()));
+    }
+  });
+
+  it("同模型缺报保留基线，跨执行身份即使缺报也不能在切回时复活旧指纹", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const runtime = createTestAgentRuntime(sessionId, {}, { eventStore: createTestSessionEventStore() });
+    onTestFinished(() => runtime.close());
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const traceContext = createRootTraceContext({ sessionId });
+    const observe = (model: typeof baseModel, usage?: ModelUsage) =>
+      recordModelCacheObservation(owner, { cachePrefix: fingerprint({ model }), traceContext, usage });
+    const zero = { cacheReadTokens: 0 };
+    observe(baseModel, zero);
+    expect(observe(baseModel)).toBeUndefined();
+    expect(observe(baseModel, zero)?.cacheMiss).toBe(true);
+
+    for (const other of [{ ...baseModel, providerId: "other" }, { ...baseModel, modelId: "other" }]) {
+      expect(observe(other)).toBeUndefined();
+      expect(lastModelCacheObservation(owner)).toBeUndefined();
+      const restored = observe(baseModel, zero);
+      expect(restored).toMatchObject({ coldSinceLastTurn: true, cacheMiss: false });
+      expect(restored).not.toHaveProperty("previousFingerprint");
+    }
+  });
+
+  it("请求中切模不改写实际执行身份，新模型首次上报重置比较但保留会话累计", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const eventStore = createTestSessionEventStore();
+    const next = { ...baseModel, modelId: "next" };
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { modelSelection: baseModel, modelStreaming: "off", titleGeneration: { enabled: false } },
+      {
+        eventStore,
+        modelFactory: createTestModelFactory({
+          generateText: async (_request, { model }) => {
+            const first = model.modelId === baseModel.modelId;
+            if (first) runtime.setSessionModelSelection(next);
+            return {
+              text: "done",
+              finishReason: "stop",
+              usage: { inputTokens: 100, cacheReadTokens: first ? 80 : 0, cacheWriteTokens: 10 },
+            };
+          },
+        }),
+      },
+    );
+    onTestFinished(() => runtime.close());
+    await runtime.executeTurn("first");
+    await runtime.executeTurn("second");
+    const main = (await eventStore.getEvents(sessionId))
+      .filter((event) => event.type === SessionEventType.ModelComplete)
+      .map((event) => event.payload as ModelCompletePayload)
+      .filter((request) => request.querySource === "main_turn");
+    expect(main).toHaveLength(2);
+    expect(main[0]?.cacheObservation).toMatchObject({ ...baseModel, cacheReadTokens: 80 });
+    expect(main[1]?.cacheObservation).toMatchObject({ ...next, cacheReadTokens: 0, cacheMiss: false });
+    expect(main[1]?.cacheObservation).not.toHaveProperty("previousFingerprint");
+    expect(main[1]?.cacheHit).toMatchObject({ hitRateRequestCount: 2, hitRate: 0.4 });
+  });
+
+  it("持久化后只累计完整实测，旧零不充当实测，双正值仍兼容", async () => {
+    const sessionID = createSessionId();
+    const runtime = createTestAgentRuntime(sessionID, {}, { eventStore: createTestSessionEventStore() });
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const samples: ModelUsage[] = [
+      { inputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0 },
+      { inputTokens: 100, cacheReadTokens: 10 },
+      { inputTokens: 100, cacheWriteTokens: 30 },
+      { inputTokens: 100 },
+      { inputTokens: 100, cacheReadTokens: 0.4, cacheWriteTokens: 10 },
+      { inputTokens: 10, cacheReadTokens: 9, cacheWriteTokens: 2 },
+      { totalTokens: 100, cacheReadTokens: 10, cacheWriteTokens: 30 },
+    ];
+    const tokens = samples.map(toTokenUsageInfo);
+    expect(tokens.map((item) => item.cache.reported)).toEqual([
+      "both", "read", "write", "none", "write", "both", "both",
+    ]);
+    const legacy = (read: number, write: number) => ({
+      input: 100, output: 0, reasoning: 0, cache: { read, write },
+    });
+    const messages = [...tokens, legacy(0, 40), legacy(80, 0), legacy(80, 10)].map(
+      (item): MessageWithParts => ({
+        info: {
+          id: createMessageId(), sessionID, role: "assistant", parentID: createMessageId(),
+          time: { created: 1 }, mode: "build", agent: "test", cost: 0,
+          path: { cwd: ".", root: "." }, tokens: JSON.parse(JSON.stringify(item)),
+        },
+        parts: [],
+      }),
+    );
+    try {
+      expect(recordMainTurnCacheHitUsage(owner, samples[0])).toMatchObject({ hitRate: 0 });
+      for (const usage of samples.slice(1)) expect(recordMainTurnCacheHitUsage(owner, usage)).toBeUndefined();
+      expect(owner.mainTurnCacheHitAggregate.requestCount).toBe(1);
+      const recovered = (activeMessages: MessageWithParts[]) =>
+        mainTurnCacheHitAggregateFromMessages({ activeMessages, persistedMessages: messages });
+      expect(recovered(messages)).toEqual({
+        requestCount: 2,
+        totalInputTokens: 200,
+        totalCacheReadTokens: 80,
+        totalCacheWriteTokens: 10,
+      });
+      expect(recovered(messages.slice(0, -1)).requestCount).toBe(1);
+      const last = messages.at(-1)!;
+      if (last.info.role !== "assistant") throw new Error("测试夹具应为助手消息");
+      last.info.summary = true;
+      expect(recovered(messages).requestCount).toBe(1);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("非法正小数不是回合命中，单侧写零保留为实测且不污染累计", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const eventStore = createTestSessionEventStore();
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { modelStreaming: "off", titleGeneration: { enabled: false } },
+      {
+        eventStore,
+        modelFactory: createTestModelFactory({
+          generateText: async () => ({
+            text: "Answer",
+            finishReason: "stop",
+            usage: { inputTokens: 100, cacheReadTokens: 0.5, cacheWriteTokens: 0 },
+          }),
+        }),
+      },
+    );
+    onTestFinished(() => runtime.close());
+    await runtime.executeTurn("invalid read");
+
+    const events = await eventStore.getEvents(sessionId);
+    const request = events.find((event) => event.type === SessionEventType.ModelComplete)
+      ?.payload as ModelCompletePayload;
+    expect(request.usage).toEqual({ inputTokens: 100, cacheWriteTokens: 0 });
+    expect(request.cacheObservation).toMatchObject({ cacheWriteTokens: 0, cacheMiss: false });
+    expect(request.cacheObservation).not.toHaveProperty("cacheReadTokens");
+    expect(request).not.toHaveProperty("cacheHit");
+    expect(events.find((event) => event.type === SessionEventType.TurnComplete)?.payload)
+      .toMatchObject({ cacheStats: { lastCacheHit: false } });
+  });
+
+  it("同轮续写只展示最后一次实测，缺报不沿用旧命中也不推进前缀基线", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const eventStore = createTestSessionEventStore();
+    const prefixes: ReturnType<typeof computeCachePrefixFingerprint>[] = [];
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { modelStreaming: "off", titleGeneration: { enabled: false } },
+      {
+        eventStore,
+        modelFactory: createTestModelFactory({
+          generateText: async (request, { model }) => {
+            // 用实际发往模型的文本请求复算，不能拿配置选型或 provider 的读数当估算值。
+            prefixes.push(computeCachePrefixFingerprint({
+              model,
+              messages: request.messages,
+              tools: request.tools ?? [],
+            }));
+            if (prefixes.length === 1) {
+              return {
+                text: "partial",
+                finishReason: "length",
+                usage: { inputTokens: 100, cacheReadTokens: 70, cacheWriteTokens: 10 },
+              };
+            }
+            if (prefixes.length === 2) {
+              return { text: "continued", finishReason: "length", usage: { inputTokens: 120 } };
+            }
+            return { text: "done", finishReason: "stop", usage: { cacheWriteTokens: 0 } };
+          },
+        }),
+      },
+    );
+    onTestFinished(() => runtime.close());
+    await runtime.executeTurn("continue");
+    const events = await eventStore.getEvents(sessionId);
+    const requests = events
+      .filter((event) => event.type === SessionEventType.ModelComplete)
+      .map((event) => event.payload as ModelCompletePayload)
+      .filter((request) => request.querySource === "main_turn");
+    expect(requests).toHaveLength(3);
+    expect(requests[0]?.cacheObservation).toMatchObject({
+      ...prefixes[0], cacheReadTokens: 70, cacheWriteTokens: 10, coldSinceLastTurn: true,
+    });
+    expect(requests[1]).not.toHaveProperty("cacheObservation");
+    expect(requests[2]?.cacheObservation).toMatchObject({
+      ...prefixes[2], previousFingerprint: prefixes[0]!.fingerprint, cacheWriteTokens: 0, cacheMiss: false,
+    });
+    expect(requests[2]?.cacheObservation).not.toHaveProperty("cacheReadTokens");
+    expect(requests[2]).not.toHaveProperty("cacheHit");
+    const summary = events.find((event) => event.type === SessionEventType.TurnComplete)?.payload;
+    expect(summary).toMatchObject({ cacheStats: { lastCacheHit: false } });
+    expect(summary).not.toHaveProperty("cacheStats.cacheReadTokens", 70);
+  });
+
+  it("实测与估算分开，缺项不进入旧聚合，成功压缩清除比较基线而不清累计", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const eventStore = createTestSessionEventStore();
+    let usage: ModelUsage = { inputTokens: 100, cacheWriteTokens: 25 };
+    let text = "Answer";
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { modelStreaming: "off", titleGeneration: { enabled: false } },
+      {
+        eventStore,
+        modelFactory: createTestModelFactory({
+          generateText: async () => ({ text, finishReason: "stop", usage }),
+        }),
+      },
+    );
+
+    onTestFinished(() => runtime.close());
+    await runtime.executeTurn("write only");
+    usage = { inputTokens: 100, cacheReadTokens: 30 };
+    await runtime.executeTurn("read only");
+    usage = { totalTokens: 95, outputTokens: 5, cacheReadTokens: 10, cacheWriteTokens: 15 };
+    await runtime.executeTurn("no measured input");
+    usage = { inputTokens: 100, cacheReadTokens: 80, cacheWriteTokens: 10 };
+    await runtime.executeTurn("complete counters");
+    text = "<summary>Work so far.</summary>";
+    await runtime.executeTurn("/compact");
+    text = "Next answer";
+    usage = { inputTokens: 60, cacheReadTokens: 0, cacheWriteTokens: 40 };
+    await runtime.executeTurn("after compact");
+    usage = { inputTokens: 60 };
+    await runtime.executeTurn("no cache counters");
+
+    const requests = (await eventStore.getEvents(sessionId))
+      .filter((event) => event.type === SessionEventType.ModelComplete)
+      .map((event) => event.payload as ModelCompletePayload);
+    const main = requests.filter((request) => request.querySource === "main_turn");
+    expect(main).toHaveLength(6);
+    expect(main[0]?.cacheObservation).toMatchObject({ cacheWriteTokens: 25 });
+    expect(main[0]?.cacheObservation).not.toHaveProperty("cacheReadTokens");
+    expect(main[1]?.cacheObservation).toMatchObject({ cacheReadTokens: 30 });
+    expect(main[1]?.cacheObservation).not.toHaveProperty("cacheWriteTokens");
+    expect(main[2]?.cacheObservation).toMatchObject({ cacheReadTokens: 10, cacheWriteTokens: 15 });
+    for (const request of main.slice(0, 3)) expect(request).not.toHaveProperty("cacheHit");
+    expect(main[3]?.cacheHit).toMatchObject({ hitRateRequestCount: 1, hitRate: 0.8 });
+    expect(main[3]?.cacheObservation?.previousFingerprint).toBeDefined();
+    const compact = requests.find((request) => request.querySource === "compact");
+    expect(compact).toBeDefined();
+    expect(compact).not.toHaveProperty("cacheObservation");
+    expect(main[4]?.cacheObservation).toMatchObject({ cacheReadTokens: 0, cacheMiss: false });
+    expect(main[4]?.cacheObservation).not.toHaveProperty("previousFingerprint");
+    expect(main[4]?.cacheHit).toMatchObject({ hitRateRequestCount: 2, hitRate: 0.5 });
+    expect(main[5]).not.toHaveProperty("cacheObservation");
+    expect(main[5]).not.toHaveProperty("cacheHit");
   });
 });

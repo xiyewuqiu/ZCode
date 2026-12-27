@@ -6,10 +6,12 @@ import type {
   ContextQueryItem,
   ContextQueryMatchReason,
   ContextQueryResult,
+  ContextRerankHit,
   ContextRerankProvider,
   ContextSymbol,
 } from "./contract.js";
 import { buildFileChunks } from "./chunker.js";
+import { chunkEmbeddingText, packEmbeddingBatches, snapshotEmbeddingBatch, withModelTimeout } from "./embeddingClient.js";
 import { executeExactQuery } from "./exactQuery.js";
 import { extractSymbols } from "./extract/index.js";
 import { detectFileKind } from "./languages.js";
@@ -18,9 +20,10 @@ import {
   normalizeL2,
   quantizeVector,
   scoreInt8Cosine,
-  searchQuantizedVectors,
+  searchQuantizedVectorsAsync,
 } from "./quantizedVectors.js";
 import { expandQuery } from "./queryExpansion.js";
+import { selectRerankHits } from "./rerankClient.js";
 import {
   clampSnippet,
   isContextSymbolKind,
@@ -29,6 +32,7 @@ import {
 } from "./snippet.js";
 import type { ContextSqliteStore, StoredChunkRow } from "./sqliteStore.js";
 import {
+  captureVectorSnapshot,
   findChunksForRange,
   findCochangeNeighbors,
   findFileGraphNeighbors,
@@ -74,8 +78,12 @@ const WEIGHT_GRAPH_NEIGHBOR = 0.95;
 const WEIGHT_COCHANGE = 1.9;
 const WEIGHT_DIRTY_OVERLAY = 1.15;
 
+// 交互查询的 embedding、脏文件向量和精排共享预算，不能累加后台批处理的长超时。
+const QUERY_MODEL_BUDGET_MS = 1_500;
 const RERANK_DOC_MAX_CHARS = 1_500;
 const RERANK_POOL_PER_FILE = 5;
+const OVERLAY_EMBED_LIMIT = 16;
+const TRIGRAM_CANDIDATE_LIMIT = 90;
 
 interface CandidateAccumulator {
   chunk: StoredChunkRow;
@@ -85,7 +93,29 @@ interface CandidateAccumulator {
   isDirtyOverlay: boolean;
 }
 
+type CandidateMap = Map<string, CandidateAccumulator>;
+
+function bump(
+  candidates: CandidateMap,
+  chunk: StoredChunkRow,
+  deltaScore: number,
+  reason: ContextQueryMatchReason,
+  matchedSymbol?: ContextSymbol,
+): CandidateAccumulator {
+  const entry: CandidateAccumulator = candidates.get(chunk.id) ?? {
+    chunk, score: 0, reasons: new Set(), isDirtyOverlay: reason === "dirty_overlay",
+    ...(matchedSymbol ? { matchedSymbol } : {}),
+  };
+  // 同一召回路只给同一切片投一次票；不同路的证据和分数仍按 RRF 融合。
+  if (!entry.reasons.has(reason)) entry.score += deltaScore;
+  entry.reasons.add(reason);
+  candidates.set(chunk.id, entry);
+  return entry;
+}
+
 export interface HybridQueryOptions {
+  /** 引擎本地的取消信号，不进入跨进程查询 DTO。 */
+  signal?: AbortSignal;
   embeddingProvider?: ContextEmbeddingProvider | null;
   rerankProvider?: ContextRerankProvider | null;
   logger: ContextEngineLogger;
@@ -93,9 +123,11 @@ export interface HybridQueryOptions {
    * 索引是否就绪（v3 literal/regex 用）。
    *
    * 未就绪时索引里可能是半成品，"没命中" 不可信——literal/regex 直接走有界扫盘。
-   * 缺省（undefined）视为按库内是否有 chunk 自行判断，兼容独立调用 hybridQuery 的场景。
+   * 缺省时由精确查询复核库内完成凭据，兼容独立调用 hybridQuery 的场景。
    */
   indexReady?: boolean;
+  /** 仅精确查询复核：已接收变更但尚未写入 SQLite 时，旧完成代仍会显示就绪。 */
+  isIndexCurrent?: () => boolean;
   /** 扫盘文件上限（与建库 scanner 的 maxFiles 保持一致）。 */
   maxScanFiles?: number;
   /** 扫盘单文件字节上限。 */
@@ -109,22 +141,16 @@ export async function executeHybridQuery(
   input: ContextQueryInput,
   options: HybridQueryOptions,
 ): Promise<ContextQueryResult> {
-  const limit = Math.max(1, Math.min(MAX_LIMIT, Math.floor(input.limit ?? DEFAULT_LIMIT)));
+  // 非数字经 Math.floor 转成 NaN 后，所有 >= limit 的截断都会失效，跨进程输入也要守住窗口。
+  const requested = typeof input.limit === "number" && !Number.isNaN(input.limit) ? input.limit : DEFAULT_LIMIT;
+  const limit = Math.max(1, Math.min(MAX_LIMIT, Math.floor(requested)));
   const mode = input.mode ?? "hybrid";
-  const rawQuery = input.query.trim();
+  const exact = mode === "literal" || mode === "regex";
+  if (exact) options.signal?.throwIfAborted();
+  // 精确匹配的前后空白、换行本身就是查询的一部分，不能按混合检索关键词裁掉。
+  const rawQuery = exact ? input.query : input.query.trim();
 
-  if (!rawQuery) {
-    return fallbackFocusResult(store, input.workspacePath, input.focusFiles, limit);
-  }
-
-  const expanded = expandQuery(rawQuery);
-  const terms = expanded.terms;
-  const termTokens = terms.map((t) => t.token);
-  const exactTokens = [...expanded.exactTokens];
-  const trigramProbes = extractTrigramProbes(rawQuery);
-  const proximity = buildProximity(input.workspacePath, input.focusFiles ?? []);
-
-  // 实时脏文件 overlay 归一化，凡落在 overlay 中的磁盘旧记录在排序阶段被新切片替代。
+  // 空查询的焦点回退也要尊重覆盖，尤其不能返回已经被清空的磁盘旧内容。
   const overlayByPath = new Map<string, string>();
   for (const overlay of input.dirtyOverlays ?? []) {
     const rel = toWorkspaceRelative(input.workspacePath, overlay.filePath);
@@ -133,9 +159,8 @@ export async function executeHybridQuery(
     }
   }
 
-  // ---------- v3 M1：literal / regex 独立检索路 ----------
-  // 默认 hybrid 路径一个字节都不改；只有显式 mode 才进入这条更严格的「验证命中」路线。
-  if (mode === "literal" || mode === "regex") {
+  // 空精确查询也不能用焦点文件冒充命中。只传本次读取的令牌，不让它进入跨进程 DTO。
+  if (exact) {
     return executeExactQuery({
       store,
       queryInput: input,
@@ -145,61 +170,65 @@ export async function executeHybridQuery(
       overlayByPath,
       deps: {
         logger: options.logger,
+        signal: options.signal,
         indexReady: options.indexReady,
+        isIndexCurrent: options.isIndexCurrent,
         maxScanFiles: options.maxScanFiles,
         maxFileBytes: options.maxFileBytes,
         extraIgnore: options.extraIgnore,
       },
     });
   }
+  if (!rawQuery) return fallbackFocusResult(store, input, overlayByPath, limit);
 
-  const candidates = new Map<string, CandidateAccumulator>();
-  const bump = (
-    chunk: StoredChunkRow,
-    deltaScore: number,
-    reason: ContextQueryMatchReason,
-    matchedSymbol?: ContextSymbol,
-    isDirtyOverlay = false,
-  ): void => {
-    let entry = candidates.get(chunk.id);
-    if (!entry) {
-      entry = {
-        chunk,
-        score: 0,
-        reasons: new Set<ContextQueryMatchReason>(),
-        ...(matchedSymbol ? { matchedSymbol } : {}),
-        isDirtyOverlay,
-      };
-      candidates.set(chunk.id, entry);
-    }
-    entry.score += deltaScore;
-    entry.reasons.add(reason);
-    if (matchedSymbol && !entry.matchedSymbol) {
-      entry.matchedSymbol = matchedSymbol;
-    }
-    if (isDirtyOverlay) entry.isDirtyOverlay = true;
+  // 分词、召回和等待语法树都在交互请求内，不能在它们耗尽时间后再给模型一整轮预算。
+  const deadline = performance.now() + QUERY_MODEL_BUDGET_MS;
+  const inBudget = () => performance.now() < deadline;
+  const expanded = expandQuery(rawQuery);
+  const termTokens = expanded.terms.map((t) => t.token);
+  const trigramProbes = extractTrigramProbes(rawQuery);
+  const proximity = buildProximity(input.workspacePath, input.focusFiles ?? []);
+  const { signal } = options;
+  // signal 同时代表引擎运行代和配置代；它作废的是模型结果，不是已取得的词法与图证据。
+  const active = () => store.db.isOpen && !signal?.aborted;
+  const allowModels = options.indexReady !== false && mode !== "symbol" && active() && inBudget();
+  const embeddingProvider = allowModels && (mode === "hybrid" || mode === "semantic")
+    ? options.embeddingProvider : null;
+  const rerankProvider = allowModels && !input.disableRerank ? options.rerankProvider : null;
+  const modelKey = embeddingProvider?.modelKey;
+  const dimensions = embeddingProvider?.dimensions;
+  const rerankKey = rerankProvider?.modelKey;
+  const rerankTopN = rerankProvider?.defaultTopN;
+  // 普通增量不撤销查询信号。直接调用混合检索也必须复核完成代，不能因为没传 indexReady
+  // 就允许精排使用 building 库；查询期间换代时，旧正文和新图不能拼成一次结果。
+  const modelMarker = embeddingProvider || rerankProvider ? store.getIndexMarker() : null;
+  const currentCode = () => {
+    if (!modelMarker?.complete || !store.db.isOpen) return false;
+    const marker = store.getIndexMarker();
+    return marker.complete && marker.generation === modelMarker.generation &&
+      marker.lastIndexedAt === modelMarker.lastIndexedAt;
   };
+  const currentEmbedding = () => active() && options.embeddingProvider === embeddingProvider &&
+    embeddingProvider?.modelKey === modelKey && embeddingProvider?.dimensions === dimensions;
+  let snapshot =
+    modelMarker?.complete && typeof modelKey === "string" && modelKey.trim() &&
+    (dimensions === undefined || (Number.isSafeInteger(dimensions) && dimensions > 0)) && currentEmbedding()
+      ? captureVectorSnapshot(store, modelKey)
+      : null;
+  const lexical: CandidateMap = new Map();
 
   // ---------- 路径 1：精确符号名 & 文件路径 ----------
-  const symbolMatches = queryMatchingSymbols(store, exactTokens, termTokens, 80);
-  const symbolByChunkKey = new Map<string, ContextSymbol>();
-  for (let idx = 0; idx < symbolMatches.length; idx += 1) {
-    const sym = symbolMatches[idx]!;
+  const symbolMatches = queryMatchingSymbols(store, [...expanded.exactTokens], termTokens, 80);
+  for (const sym of symbolMatches) {
     if (overlayByPath.has(sym.filePath)) continue;
-    const chunks = findChunksForRange(
-      store,
-      sym.filePath,
-      sym.docStartLine ?? sym.startLine,
-      sym.endLine,
-    );
-    const targetChunk = chunks[0];
-    if (!targetChunk) continue;
+    // 长注释可能单独成块，按声明行取块，不能把只含注释的首块当作符号正文。
+    const [targetChunk] = findChunksForRange(store, sym.filePath, sym.startLine, sym.startLine);
+    if (!targetChunk || lexical.has(targetChunk.id)) continue;
     const normSym = normalizeIdentifier(sym.name);
     const exactMatch = normSym === expanded.normalized || expanded.exactTokens.has(normSym);
-    const rrf = (exactMatch ? WEIGHT_SYMBOL_EXACT * 1.4 : WEIGHT_SYMBOL_EXACT) / (RRF_K + idx + 1);
+    const rrf = (exactMatch ? WEIGHT_SYMBOL_EXACT * 1.4 : WEIGHT_SYMBOL_EXACT) / (RRF_K + lexical.size + 1);
     const bonus = (exactMatch ? 0.08 : 0.03) + (sym.exported ? 0.01 : 0);
-    symbolByChunkKey.set(targetChunk.id, sym);
-    bump(targetChunk, rrf + bonus, "symbol_exact", sym);
+    bump(lexical, targetChunk, rrf + bonus, "symbol_exact", sym);
   }
 
   const pathHits = findFilePathsMatching(store, termTokens.slice(0, 6), 20);
@@ -211,127 +240,128 @@ export async function executeHybridQuery(
     const rankByPath = new Map(pathHits.map((p, i) => [p, i]));
     for (const chunk of firstChunks) {
       const rank = rankByPath.get(chunk.filePath) ?? 20;
-      bump(chunk, 1.4 / (RRF_K + rank + 1), "focus_proximity");
+      bump(lexical, chunk, 1.4 / (RRF_K + rank + 1), "focus_proximity");
     }
   }
 
-  // ---------- 路径 2：FTS5 unicode61 BM25 ----------
+  // ---------- 路径 2/3：BM25 与 trigram 各自排名，按切片去重后只回表一次 ----------
   if (mode !== "symbol") {
     const matchExpr = buildFtsOrMatchQuery(termTokens);
-    if (matchExpr) {
-      const ftsHits = queryFtsChunks(store, matchExpr, 120);
-      const chunksMap = loadChunksByIds(
-        store,
-        ftsHits.map((h) => h.chunkId),
-      );
-      for (let i = 0; i < ftsHits.length; i += 1) {
-        const chunk = chunksMap.get(ftsHits[i]!.chunkId);
-        if (!chunk || overlayByPath.has(chunk.filePath)) continue;
-        bump(chunk, WEIGHT_FTS_BM25 / (RRF_K + i + 1), "fts_bm25", symbolByChunkKey.get(chunk.id));
-      }
-    }
-  }
-
-  // ---------- 路径 3：FTS5 trigram 精确子串 / 报错码 / CJK 字面 ----------
-  if (mode !== "symbol" && trigramProbes.length > 0) {
-    const seenTrigramChunks = new Set<string>();
-    const trigramRankedIds: string[] = [];
+    const fts = matchExpr ? queryFtsChunks(store, matchExpr, 120) : [];
+    const bm25 = new Set(fts.map((hit) => hit.chunkId));
+    const trigram = new Set<string>();
     for (const probe of trigramProbes) {
-      const ids = queryTrigramChunks(store, probe, 40);
+      for (const id of queryTrigramChunks(store, probe, 40)) {
+        trigram.add(id);
+        if (trigram.size === TRIGRAM_CANDIDATE_LIMIT) break;
+      }
+      if (trigram.size === TRIGRAM_CANDIDATE_LIMIT) break;
+    }
+    const chunks = loadChunksByIds(store, [...new Set([...bm25, ...trigram])]);
+    const merge = (ids: Set<string>, weight: number, reason: "fts_bm25" | "trigram") => {
+      let rank = 0;
       for (const id of ids) {
-        if (!seenTrigramChunks.has(id)) {
-          seenTrigramChunks.add(id);
-          trigramRankedIds.push(id);
-        }
-      }
-    }
-    if (trigramRankedIds.length > 0) {
-      const chunksMap = loadChunksByIds(store, trigramRankedIds.slice(0, 90));
-      for (let i = 0; i < trigramRankedIds.length && i < 90; i += 1) {
-        const chunk = chunksMap.get(trigramRankedIds[i]!);
+        const chunk = chunks.get(id);
         if (!chunk || overlayByPath.has(chunk.filePath)) continue;
-        bump(chunk, WEIGHT_TRIGRAM / (RRF_K + i + 1), "trigram", symbolByChunkKey.get(chunk.id));
+        rank += 1;
+        bump(lexical, chunk, weight / (RRF_K + rank), reason);
       }
-    }
+    };
+    merge(bm25, WEIGHT_FTS_BM25, "fts_bm25");
+    merge(trigram, WEIGHT_TRIGRAM, "trigram");
   }
 
   // ---------- 路径 4：双粒度量化语义向量（切片 Int8 + 文件摘要 Int8 + RRF） ----------
-  let usedVectors = false;
-  let usedFileSummaries = false;
+  const requestModel = async <T>(request: (requestSignal: AbortSignal) => Promise<T>) => {
+    const result = await withModelTimeout(deadline - performance.now(), signal, request);
+    // 同步阻塞的自定义模型可能抢在已经到期的定时器前完成，不能让迟到结果越过共享预算。
+    if (!inBudget()) throw new Error("Context query model budget exhausted");
+    return result;
+  };
+  const currentSemantic = () => currentEmbedding() && snapshot?.() === true;
+  const current = () => inBudget() && currentSemantic();
   let queryVecNorm: Float32Array | null = null;
-  if ((mode === "hybrid" || mode === "semantic") && options.embeddingProvider) {
-    const records = loadVectorsForModel(store, options.embeddingProvider.modelKey);
-    const fileVecRecords = loadFileVectorsForModel(store, options.embeddingProvider.modelKey);
-    if (records.length > 0 || fileVecRecords.length > 0) {
-      try {
-        const [queryVec] = await options.embeddingProvider.embed([rawQuery], "query");
-        if (queryVec && queryVec.length > 0) {
-          usedVectors = true;
-          queryVecNorm = normalizeL2(queryVec);
-          if (records.length > 0) {
-            const vectorHits = searchQuantizedVectors(queryVecNorm, records, 90);
-            const chunksMap = loadChunksByIds(
-              store,
-              vectorHits.map((v) => v.chunkId),
-            );
-            for (let i = 0; i < vectorHits.length; i += 1) {
-              const hit = vectorHits[i]!;
-              const chunk = chunksMap.get(hit.chunkId);
-              if (!chunk || overlayByPath.has(chunk.filePath)) continue;
-              const rrfScore = WEIGHT_SEMANTIC_VECTOR / (RRF_K + i + 1);
-              bump(
-                chunk,
-                rrfScore + hit.score * 0.04,
-                "semantic_vector",
-                symbolByChunkKey.get(chunk.id),
-              );
+  const embed = async (texts: string[], kind: "query" | "document") => {
+    // 等待语法树解析时也可能换代；不要对过期候选再发起一批文档请求。
+    if (!embeddingProvider || !current()) return null;
+    const count = texts.length;
+    let vectors: Float32Array[];
+    try {
+      const raw = await requestModel((s) => embeddingProvider.embed(texts, kind, s));
+      if (!currentEmbedding()) return null;
+      vectors = snapshotEmbeddingBatch(raw, count, queryVecNorm?.length ?? dimensions);
+    } catch (error) {
+      if (!signal?.aborted) options.logger.debug("context-engine: embedding skipped; using lexical/graph fusion", error);
+      return null;
+    }
+    // 查询向量只依赖查询文本，还没读取任何文档向量。补算持续提交时，不能因为一次
+    // 无关写入就让首批向量始终不可用。只在代码完成代和原词法候选仍一致时换一次读快照；
+    // 从第一张向量表开始扫描后不再换代，草稿、图种子、精排都必须属于该快照。
+    if (kind === "query" && modelKey && inBudget() && currentEmbedding() && !snapshot?.() && currentCode()) {
+      const refreshed = captureVectorSnapshot(store, modelKey);
+      if (!refreshed) return null;
+      const rows = loadChunksByIds(store, [...lexical.keys()]);
+      for (const [id, { chunk }] of lexical) {
+        if (rows.get(id)?.contentHash !== chunk.contentHash) return null;
+      }
+      snapshot = refreshed;
+    }
+    // 校验也会消耗预算；版本读取放在模型 catch 之外，不能把 SQLite 异常吞成空批次。
+    return current() ? vectors : null;
+  };
+
+  let semantic: CandidateMap | undefined;
+  if (snapshot && modelKey) {
+    const queryVec = (await embed([rawQuery], "query"))?.[0];
+    if (queryVec && current()) {
+      queryVecNorm = normalizeL2(queryVec);
+      const vectorHits = await searchQuantizedVectorsAsync(
+        queryVecNorm, loadVectorsForModel(store, modelKey), 90, current,
+      );
+      const fileHits = current() ? await searchQuantizedVectorsAsync(
+        queryVecNorm, loadFileVectorsForModel(store, modelKey), 24, current,
+      ) : [];
+      if ((vectorHits.length || fileHits.length || overlayByPath.size) && current()) {
+        // 保留纯词法候选，避免等待脏文件向量或精排时换模型后，旧分数、原因和图种子泄漏。
+        semantic = new Map();
+        for (const [id, acc] of lexical) semantic.set(id, { ...acc, reasons: new Set(acc.reasons) });
+        const chunksMap = loadChunksByIds(store, vectorHits.map((hit) => hit.chunkId));
+        for (const [rank, hit] of vectorHits.entries()) {
+          const chunk = chunksMap.get(hit.chunkId);
+          if (!chunk || overlayByPath.has(chunk.filePath)) continue;
+          bump(semantic, chunk, WEIGHT_SEMANTIC_VECTOR / (RRF_K + rank + 1) + hit.score * 0.04,
+            "semantic_vector");
+        }
+        if (fileHits.length > 0) {
+          const fileHitMap = new Map(
+            fileHits.map((hit, rank) => [hit.chunkId, { rank, score: hit.score }]),
+          );
+          // 先给已召回的切片补分，再引入仅靠文件摘要命中的文件；同一条摘要不能加两次。
+          const existingFiles = new Set<string>();
+          for (const acc of semantic.values()) {
+            existingFiles.add(acc.chunk.filePath);
+            const info = fileHitMap.get(acc.chunk.filePath);
+            if (info) {
+              acc.score += (WEIGHT_FILE_SUMMARY * 0.7) / (RRF_K + info.rank + 1);
+              acc.reasons.add("file_summary");
             }
           }
-          if (fileVecRecords.length > 0) {
-            const fileHits = searchQuantizedVectors(queryVecNorm, fileVecRecords, 24);
-            if (fileHits.length > 0) {
-              usedFileSummaries = true;
-              const fileHitMap = new Map(
-                fileHits.map((h, i) => [h.chunkId, { rank: i, score: h.score }]),
-              );
-              const hitPaths = fileHits
-                .map((h) => h.chunkId)
-                .filter((fp) => !overlayByPath.has(fp));
-              const existingFiles = new Set([...candidates.values()].map((c) => c.chunk.filePath));
-              const missingFileChunks = loadFirstChunksForFiles(
-                store,
-                hitPaths.filter((fp) => !existingFiles.has(fp)).slice(0, 12),
-              );
-              for (const chunk of missingFileChunks) {
-                const info = fileHitMap.get(chunk.filePath);
-                if (!info) continue;
-                bump(
-                  chunk,
-                  WEIGHT_FILE_SUMMARY / (RRF_K + info.rank + 1) + info.score * 0.03,
-                  "file_summary",
-                  symbolByChunkKey.get(chunk.id),
-                );
-              }
-              for (const acc of candidates.values()) {
-                const info = fileHitMap.get(acc.chunk.filePath);
-                if (info) {
-                  acc.score += (WEIGHT_FILE_SUMMARY * 0.7) / (RRF_K + info.rank + 1);
-                  acc.reasons.add("file_summary");
-                }
-              }
-            }
+          const missing = [...fileHitMap.keys()].filter(
+            (fp) => !overlayByPath.has(fp) && !existingFiles.has(fp),
+          );
+          for (const chunk of loadFirstChunksForFiles(store, missing.slice(0, 12))) {
+            const info = fileHitMap.get(chunk.filePath)!;
+            bump(semantic, chunk, WEIGHT_FILE_SUMMARY / (RRF_K + info.rank + 1) + info.score * 0.03,
+              "file_summary");
           }
         }
-      } catch (error) {
-        options.logger.debug(
-          "context-engine: query vector embed skipped; using lexical/graph fusion",
-          error,
-        );
       }
     }
   }
 
   // ---------- 路径 5：实时未保存 Dirty Overlays 即时切片与打分 ----------
+  // 回表也会消耗预算。一旦该路按时完成，之后精排超时只丢精排，不能撤掉有效的向量分。
+  if (semantic && !current()) semantic = undefined;
   if (overlayByPath.size > 0) {
     await scoreDirtyOverlays({
       overlayByPath,
@@ -339,162 +369,92 @@ export async function executeHybridQuery(
       exactTokens: expanded.exactTokens,
       normalizedQuery: expanded.normalized,
       trigramProbes,
-      queryVecNorm,
-      embeddingProvider: options.embeddingProvider ?? null,
+      queryVecNorm: semantic ? queryVecNorm : null,
+      embedDocuments: (texts) => embed(texts, "document"),
       logger: options.logger,
-      bump,
+      lexical,
+      semantic,
     });
+    if (semantic && !currentSemantic()) semantic = undefined;
   }
 
-  // ---------- 路径 6：多跳图邻域 + Git 共变图 + Focus Proximity 融合 ----------
-  const topSeedFiles = [...candidates.values()]
-    .sort((a, b) => b.score - a.score)
-    .slice(0, 5)
-    .map((c) => c.chunk.filePath);
-
-  if (topSeedFiles.length > 0) {
-    const neighborMap = findFileGraphNeighbors(store, topSeedFiles, 60);
-    const neighborFiles: string[] = [];
-    const neighborSeen = new Set<string>(topSeedFiles);
-    for (const seed of topSeedFiles) {
-      for (const n of neighborMap.get(seed) ?? []) {
-        if (!neighborSeen.has(n) && !overlayByPath.has(n)) {
-          neighborSeen.add(n);
-          neighborFiles.push(n);
-        }
-      }
-    }
-    const existingFiles = new Set([...candidates.values()].map((c) => c.chunk.filePath));
-    const missingNeighborFiles = neighborFiles.filter((f) => !existingFiles.has(f)).slice(0, 12);
-    if (missingNeighborFiles.length > 0) {
-      for (const chunk of loadFirstChunksForFiles(store, missingNeighborFiles)) {
-        bump(chunk, WEIGHT_GRAPH_NEIGHBOR / (RRF_K + 20), "call_graph");
-      }
-    }
-
-    const cochangeMap = findCochangeNeighbors(store, topSeedFiles, 30);
-    const cochangeWeights = new Map<string, number>();
-    for (const seed of topSeedFiles) {
-      for (const partner of cochangeMap.get(seed) ?? []) {
-        if (overlayByPath.has(partner.filePath)) continue;
-        const prevW = cochangeWeights.get(partner.filePath) ?? 0;
-        if (partner.weight > prevW) cochangeWeights.set(partner.filePath, partner.weight);
-      }
-    }
-    const afterGraphFiles = new Set([...candidates.values()].map((c) => c.chunk.filePath));
-    const missingCochangeFiles = [...cochangeWeights.entries()]
-      .filter(([fp]) => !afterGraphFiles.has(fp))
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10)
-      .map(([fp]) => fp);
-    if (missingCochangeFiles.length > 0) {
-      for (const chunk of loadFirstChunksForFiles(store, missingCochangeFiles)) {
-        const w = cochangeWeights.get(chunk.filePath) ?? 0.5;
-        bump(chunk, (WEIGHT_COCHANGE / (RRF_K + 10)) * Math.min(1.6, 0.8 + w * 0.3), "cochange");
-      }
-    }
-
-    for (const acc of candidates.values()) {
-      const fp = acc.chunk.filePath;
-      if (neighborSeen.has(fp) && !topSeedFiles.includes(fp)) {
-        acc.score += WEIGHT_GRAPH_NEIGHBOR / (RRF_K + 35);
-        acc.reasons.add("import_graph");
-      }
-      const coWeight = cochangeWeights.get(fp);
-      if (coWeight !== undefined && !topSeedFiles.includes(fp)) {
-        acc.score += (WEIGHT_COCHANGE / (RRF_K + 12)) * Math.min(1.6, 0.8 + coWeight * 0.3);
-        acc.reasons.add("cochange");
-      }
-      const prox = lookupProximity(proximity, fp);
-      if (prox > 0) {
-        acc.score += prox * 0.015;
-        acc.reasons.add("focus_proximity");
-      }
-      if (acc.isDirtyOverlay) {
-        acc.score += WEIGHT_DIRTY_OVERLAY * 0.025;
-      }
-    }
+  // 维度不符、全被草稿覆盖或零命中时，精排只依赖词法结果；后续向量补写不能撤销这次精排。
+  if (semantic && ![...semantic.values()].some(({ reasons }) =>
+    reasons.has("semantic_vector") || reasons.has("file_summary"))) {
+    semantic = undefined;
   }
-
-  let sorted = [...candidates.values()].sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return a.chunk.filePath < b.chunk.filePath
-      ? -1
-      : a.chunk.filePath > b.chunk.filePath
-        ? 1
-        : a.chunk.startLine - b.chunk.startLine;
-  });
+  const rank = (candidates: CandidateMap) => {
+    addNeighborhood(store, candidates, overlayByPath, proximity);
+    return [...candidates.values()].sort(compareRrf);
+  };
+  let sorted = rank(semantic ?? lexical);
 
   // ---------- 路径 7：Cross-Encoder 交叉精排（如 /v1/rerank + bge-rr-v2-m3） ----------
   let usedRerank = false;
-  if (!input.disableRerank && mode !== "symbol" && options.rerankProvider && sorted.length > 1) {
+  const currentRerank = () => active() && options.rerankProvider === rerankProvider &&
+    rerankProvider?.modelKey === rerankKey && Object.is(rerankProvider?.defaultTopN, rerankTopN) &&
+    (!semantic || currentSemantic()) && currentCode();
+  if (
+    rerankProvider && typeof rerankKey === "string" && rerankKey.trim() &&
+    sorted.length > 1 && inBudget() && currentRerank()
+  ) {
     const poolSize = Math.min(36, Math.max(limit * 3, 24));
-    const rerankPool = selectRerankPool(sorted, poolSize);
+    const rerankPool = selectCandidates(sorted, poolSize, RERANK_POOL_PER_FILE);
     if (rerankPool.length > 1) {
-      const fileSummaries = loadFileSummariesMap(store, [
-        ...new Set(rerankPool.map((acc) => acc.chunk.filePath)),
-      ]);
+      // 覆盖正文时不能把旧磁盘摘要拼回精排文档。
+      const paths = [...new Set(rerankPool.filter((acc) => !acc.isDirtyOverlay).map((acc) => acc.chunk.filePath))];
+      const fileSummaries = loadFileSummariesMap(store, paths);
       const docs = rerankPool.map((acc) => formatRerankDocument(acc, fileSummaries));
-      const requestedTopN = Math.min(
-        rerankPool.length,
-        Math.max(limit * 2, options.rerankProvider.defaultTopN ?? limit * 2),
-      );
+      // 精排能独立于向量运行。文件增强不改代码完成代，只核对本次精排用到的摘要，
+      // 不能接受旧摘要的迟到分数，也不能让无关文件的后台补写撤销有效的词法精排。
+      const currentSummaries = () => {
+        if (semantic || !paths.length) return true;
+        const latest = loadFileSummariesMap(store, paths);
+        return paths.every((path) => latest.get(path) === fileSummaries.get(path));
+      };
+      let selected: ContextRerankHit[] = [];
       try {
-        const rerankHits = await options.rerankProvider.rerank(rawQuery, docs, requestedTopN);
-        if (rerankHits.length > 0) {
-          usedRerank = applyRerankScores(rerankPool, sorted, rerankHits);
-          if (usedRerank) {
-            sorted = [...candidates.values()].sort((a, b) => b.score - a.score);
-          }
-        }
+        // 显式 Top N 是精排返回窗口，只有未配置时才按展示数量自适应，两者都不能超出实际候选。
+        const topN = Math.floor(rerankTopN ?? 0);
+        const requestedTopN = Math.min(rerankPool.length, Number.isFinite(topN) && topN > 0 ? topN : limit * 2);
+        const hits = await requestModel((s) => rerankProvider.rerank(rawQuery, docs, requestedTopN, s));
+        // 先验结构再判断是否为空。缺字段、伪数组或重复下标是模型异常，不是正常零命中。
+        selected = selectRerankHits(hits, rerankPool.length, requestedTopN);
       } catch (error) {
-        options.logger.debug(
-          "context-engine: cross-encoder rerank skipped; keeping RRF rank",
-          error,
-        );
+        if (!signal?.aborted) options.logger.debug("context-engine: cross-encoder rerank skipped; keeping RRF rank", error);
+      }
+      // 读完成代失败要向上抛出，不能被误判成精排离线。空结果与失效批次都不改动 RRF 分数。
+      if (selected.length && currentRerank() && currentSummaries() && inBudget()) {
+        usedRerank = applyRerankScores(rerankPool, sorted, selected);
+        // 只在整批生效后稳定重排，分数相同的尾部沿用原 RRF 顺序，而非候选插入顺序。
+        if (usedRerank) sorted.sort((a, b) => b.score - a.score);
       }
     }
   }
 
-  // 同文件区间去重，最多保留 MAX_ITEMS_PER_FILE 个不重叠片段。
-  const perFileCount = new Map<string, number>();
-  const perFileRanges = new Map<string, Array<[number, number]>>();
+  // 代码完成代变了，原词法候选也可能已经被删除或复用行号。只重取一次本地证据，
+  // 不重发模型请求；这个入口没有 provider，因而不再捕获模型完成代或递归重试。
+  if (modelMarker?.complete && store.db.isOpen && !currentCode()) {
+    return executeHybridQuery(store, input, { ...options, embeddingProvider: null, rerankProvider: null });
+  }
+  // 仅模型或向量换代时旧分数已经影响图种子和精排池，不能只清标记。
+  if (semantic && !currentSemantic()) {
+    semantic = undefined;
+    sorted = rank(lexical);
+    usedRerank = false;
+  }
   const finalItems: ContextQueryItem[] = [];
-
-  for (const acc of sorted) {
-    if (finalItems.length >= limit) break;
-    const fp = acc.chunk.filePath;
-    const count = perFileCount.get(fp) ?? 0;
-    if (count >= MAX_ITEMS_PER_FILE) continue;
-    const ranges = perFileRanges.get(fp) ?? [];
-    const overlaps = ranges.some(([s, e]) => acc.chunk.startLine <= e && acc.chunk.endLine >= s);
-    if (overlaps) continue;
-
-    ranges.push([acc.chunk.startLine, acc.chunk.endLine]);
-    perFileRanges.set(fp, ranges);
-    perFileCount.set(fp, count + 1);
-
-    const symbol = acc.matchedSymbol;
-    const kind = symbol?.kind ?? (isContextSymbolKind(acc.chunk.kind) ? acc.chunk.kind : undefined);
+  for (const acc of selectCandidates(sorted, limit, MAX_ITEMS_PER_FILE)) {
+    const symbolName = candidateSymbolName(acc);
+    const kind = acc.matchedSymbol?.kind ?? (isContextSymbolKind(acc.chunk.kind) ? acc.chunk.kind : undefined);
+    const signature = acc.matchedSymbol?.signature ?? acc.chunk.signature;
     finalItems.push({
-      filePath: fp,
-      ...(acc.chunk.symbolName
-        ? { symbolName: acc.chunk.symbolName }
-        : symbol
-          ? {
-              symbolName: symbol.containerName
-                ? `${symbol.containerName}.${symbol.name}`
-                : symbol.name,
-            }
-          : {}),
+      filePath: acc.chunk.filePath,
+      ...(symbolName ? { symbolName } : {}),
       ...(kind ? { kind } : {}),
       startLine: acc.chunk.startLine,
       endLine: Math.min(acc.chunk.endLine, acc.chunk.startLine + MAX_SNIPPET_LINES - 1),
-      ...(acc.chunk.signature
-        ? { signature: acc.chunk.signature }
-        : symbol?.signature
-          ? { signature: symbol.signature }
-          : {}),
+      ...(signature ? { signature } : {}),
       snippet: clampSnippet(acc.chunk.content),
       score: Number(acc.score.toFixed(6)),
       matchReasons: [...acc.reasons],
@@ -502,14 +462,84 @@ export async function executeHybridQuery(
     });
   }
 
+  // 仅保留实际参与融合且仍有效的向量路，不以模型是否配置、请求是否成功来推断。
+  const usedVectors = semantic !== undefined;
+  const usedFileSummaries = usedVectors && sorted.some((acc) => acc.reasons.has("file_summary"));
   return {
     items: finalItems,
-    total: candidates.size,
+    total: sorted.length,
     usedVectors,
     ...(usedRerank ? { usedRerank: true } : {}),
     ...(usedFileSummaries ? { usedFileSummaries: true } : {}),
   };
 }
+
+// ---------- 路径 6：图邻域、Git 共变与焦点融合 ----------
+function addNeighborhood(
+  store: ContextSqliteStore,
+  candidates: CandidateMap,
+  overlayByPath: ReadonlyMap<string, string>,
+  proximity: ReadonlyMap<string, number>,
+): void {
+  if (!candidates.size || !store.db.isOpen) return;
+  // 窗口按文件而非切片计数，否则一个长文件的前五个切片会占满所有种子名额。
+  const files = new Set([...candidates.values()].sort(compareRrf).map((acc) => acc.chunk.filePath));
+  const seeds = [...files].slice(0, 5);
+  const graph = findFileGraphNeighbors(store, seeds, 60);
+  const neighbors = new Set<string>();
+  const cochange = findCochangeNeighbors(store, seeds, 30);
+  const weights = new Map<string, number>();
+  for (const seed of seeds) {
+    for (const path of graph.get(seed) ?? []) {
+      if (!overlayByPath.has(path)) neighbors.add(path);
+    }
+    for (const { filePath, weight } of cochange.get(seed) ?? []) {
+      if (!overlayByPath.has(filePath) && weight > (weights.get(filePath) ?? 0)) {
+        weights.set(filePath, weight);
+      }
+    }
+  }
+  const missing = [...neighbors].filter((path) => !files.has(path)).slice(0, 12);
+  for (const chunk of loadFirstChunksForFiles(store, missing)) {
+    files.add(chunk.filePath);
+    bump(candidates, chunk, WEIGHT_GRAPH_NEIGHBOR / (RRF_K + 20), "call_graph");
+  }
+  const partners = [...weights.entries()]
+    .filter(([path]) => !files.has(path))
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([path]) => path);
+  for (const chunk of loadFirstChunksForFiles(store, partners)) {
+    const weight = weights.get(chunk.filePath)!;
+    bump(candidates, chunk, (WEIGHT_COCHANGE / (RRF_K + 10)) * Math.min(1.6, 0.8 + weight * 0.3), "cochange");
+  }
+  for (const acc of candidates.values()) {
+    const fp = acc.chunk.filePath;
+    // 新引入的邻居已经拿过本路分数，只给其他路召回的候选追加证据。
+    if (neighbors.has(fp) && !acc.reasons.has("call_graph")) {
+      acc.score += WEIGHT_GRAPH_NEIGHBOR / (RRF_K + 35);
+      acc.reasons.add("import_graph");
+    }
+    const weight = weights.get(fp);
+    if (weight !== undefined && !acc.reasons.has("cochange")) {
+      acc.score += (WEIGHT_COCHANGE / (RRF_K + 12)) * Math.min(1.6, 0.8 + weight * 0.3);
+      acc.reasons.add("cochange");
+    }
+    const prox = lookupProximity(proximity, fp);
+    if (prox > 0) {
+      acc.score += prox * 0.015;
+      acc.reasons.add("focus_proximity");
+    }
+    if (acc.isDirtyOverlay) acc.score += WEIGHT_DIRTY_OVERLAY * 0.025;
+  }
+}
+
+function compareRrf(a: CandidateAccumulator, b: CandidateAccumulator): number {
+  if (b.score !== a.score) return b.score - a.score;
+  if (a.chunk.filePath !== b.chunk.filePath) return a.chunk.filePath < b.chunk.filePath ? -1 : 1;
+  return a.chunk.startLine - b.chunk.startLine;
+}
+
 async function scoreDirtyOverlays(input: {
   overlayByPath: ReadonlyMap<string, string>;
   terms: readonly string[];
@@ -517,17 +547,17 @@ async function scoreDirtyOverlays(input: {
   normalizedQuery: string;
   trigramProbes: readonly string[];
   queryVecNorm: Float32Array | null;
-  embeddingProvider: ContextEmbeddingProvider | null;
+  embedDocuments: (texts: string[]) => Promise<Float32Array[] | null>;
   logger: ContextEngineLogger;
-  bump: (
-    chunk: StoredChunkRow,
-    delta: number,
-    reason: ContextQueryMatchReason,
-    matchedSymbol?: ContextSymbol,
-    isDirtyOverlay?: boolean,
-  ) => void;
+  lexical: CandidateMap;
+  semantic: CandidateMap | undefined;
 }): Promise<void> {
-  const overlayChunks: Array<{ chunk: StoredChunkRow; score: number; sym?: ContextSymbol }> = [];
+  const overlayChunks: Array<{
+    chunk: StoredChunkRow;
+    score: number;
+    sym?: ContextSymbol;
+    semantic?: boolean;
+  }> = [];
   for (const [filePath, source] of input.overlayByPath) {
     const detected = detectFileKind(filePath);
     const language = detected?.language ?? null;
@@ -579,17 +609,20 @@ async function scoreDirtyOverlays(input: {
       }
       let symHit: ContextSymbol | undefined;
       for (const sym of symbols) {
-        if (sym.endLine < chunk.startLine || sym.startLine > chunk.endLine) continue;
+        if (sym.startLine < chunk.startLine || sym.startLine > chunk.endLine) continue;
         const norm = normalizeIdentifier(sym.name);
-        if (norm === input.normalizedQuery || input.exactTokens.has(norm)) {
+        if (norm && (norm === input.normalizedQuery || input.exactTokens.has(norm))) {
+          // 与磁盘切片相同，合并块内多条声明不重复累加符号分。
           lexicalScore += 3;
           symHit = sym;
+          break;
         }
       }
       for (const tok of tokenizePathSegments(filePath)) {
         if (input.terms.includes(tok)) lexicalScore += 0.6;
       }
-      if (lexicalScore > 0 || input.queryVecNorm) {
+      // 零词法分且已超出向量窗口的块不会命中，不能把整份草稿留下来参与排序。
+      if (lexicalScore > 0 || (input.queryVecNorm && overlayChunks.length < OVERLAY_EMBED_LIMIT)) {
         overlayChunks.push({ chunk, score: lexicalScore, ...(symHit ? { sym: symHit } : {}) });
       }
     }
@@ -597,52 +630,72 @@ async function scoreDirtyOverlays(input: {
 
   if (overlayChunks.length === 0) return;
 
-  if (input.queryVecNorm && input.embeddingProvider) {
-    try {
-      const toEmbed = overlayChunks.slice(0, 16);
-      const vecs = await input.embeddingProvider.embed(
-        toEmbed.map((o) => `${o.chunk.filePath}\n${o.chunk.content}`),
-        "document",
-      );
-      for (let i = 0; i < toEmbed.length; i += 1) {
-        const vec = vecs[i];
-        if (!vec || vec.length !== input.queryVecNorm.length) continue;
+  const merge = (candidates: CandidateMap) => {
+    const ranked = [...overlayChunks].sort((a, b) => b.score - a.score);
+    for (const [i, item] of ranked.entries()) {
+      if (item.score <= 0) break;
+      const score = WEIGHT_FTS_BM25 / (RRF_K + i + 1) + Math.min(0.15, item.score * 0.015);
+      const candidate = bump(candidates, item.chunk, score, "dirty_overlay", item.sym);
+      if (item.semantic) candidate.reasons.add("semantic_vector");
+    }
+    return ranked;
+  };
+  // 两种排名复用同一次解析；先收下词法得分，不能让后续语义加分污染取消时的回退。
+  const ranked = merge(input.lexical);
+  if (input.queryVecNorm && input.semantic) {
+    // 按词法排名分配有限的嵌入名额，再由零分块补齐，避免首份长草稿挤掉后面的精确命中。
+    const batches = packEmbeddingBatches(
+      ranked.slice(0, OVERLAY_EMBED_LIMIT),
+      ({ chunk }) => chunkEmbeddingText(chunk.filePath, chunk.content),
+      OVERLAY_EMBED_LIMIT,
+    );
+    for (const batch of batches) {
+      const vectors = await input.embedDocuments(batch.map(({ text }) => text));
+      if (!vectors) break;
+      for (const [i, vec] of vectors.entries()) {
         const q = quantizeVector(vec);
         const cos = scoreInt8Cosine(input.queryVecNorm, q.scale, q.int8);
-        if (cos > 0.15) toEmbed[i]!.score += cos * 2.5;
+        if (cos > 0.15) {
+          batch[i]!.item.score += cos * 2.5;
+          batch[i]!.item.semantic = true;
+        }
       }
-    } catch {
-      // 向量计算失败不影响实时词法匹配
     }
-  }
-
-  overlayChunks.sort((a, b) => b.score - a.score);
-  for (let i = 0; i < overlayChunks.length; i += 1) {
-    const item = overlayChunks[i]!;
-    if (item.score <= 0) continue;
-    input.bump(
-      item.chunk,
-      WEIGHT_FTS_BM25 / (RRF_K + i + 1) + Math.min(0.15, item.score * 0.015),
-      "dirty_overlay",
-      item.sym,
-      true,
-    );
+    merge(input.semantic);
   }
 }
 
 function fallbackFocusResult(
   store: ContextSqliteStore,
-  workspacePath: string,
-  focusFiles: readonly string[] | undefined,
+  input: ContextQueryInput,
+  overlayByPath: ReadonlyMap<string, string>,
   limit: number,
 ): ContextQueryResult {
-  const relFocus = (focusFiles ?? [])
-    .map((f) => toWorkspaceRelative(workspacePath, f))
-    .filter((f): f is string => Boolean(f));
-  if (relFocus.length === 0) {
-    return { items: [], total: 0, usedVectors: false };
+  // 缺文件或已清空的草稿不占展示名额。分批取回，不能为填满窗口把全量焦点路径绑定到一次 SQL。
+  const seen = new Set<string>();
+  const focus: string[] = [];
+  const chunks: StoredChunkRow[] = [];
+  const appendPage = () => {
+    const rows = loadFirstChunksForFiles(store, focus.filter((path) => !overlayByPath.has(path)));
+    const disk = new Map(rows.map((chunk) => [chunk.filePath, chunk]));
+    for (const filePath of focus) {
+      const source = overlayByPath.get(filePath);
+      const chunk = source === undefined ? disk.get(filePath)
+        : buildFileChunks({ filePath, language: null, root: null, source, symbols: [] })[0];
+      if (chunk) chunks.push(chunk);
+      if (chunks.length === limit) break;
+    }
+    focus.length = 0;
+  };
+  for (const file of input.focusFiles ?? []) {
+    const path = toWorkspaceRelative(input.workspacePath, file);
+    if (!path || seen.has(path)) continue;
+    seen.add(path);
+    focus.push(path);
+    if (focus.length === MAX_LIMIT) appendPage();
+    if (chunks.length === limit) break;
   }
-  const chunks = loadFirstChunksForFiles(store, relFocus.slice(0, limit));
+  if (focus.length) appendPage();
   return {
     items: chunks.map((chunk) => ({
       filePath: chunk.filePath,
@@ -652,7 +705,8 @@ function fallbackFocusResult(
       ...(chunk.signature ? { signature: chunk.signature } : {}),
       snippet: clampSnippet(chunk.content),
       score: 1,
-      matchReasons: ["focus_proximity"],
+      matchReasons: overlayByPath.has(chunk.filePath) ? ["focus_proximity", "dirty_overlay"] : ["focus_proximity"],
+      ...(overlayByPath.has(chunk.filePath) ? { isDirtyOverlay: true } : {}),
     })),
     total: chunks.length,
     usedVectors: false,
@@ -699,34 +753,40 @@ export function normalizeOverlayKey(
   return toWorkspaceRelative(workspacePath, overlay.filePath);
 }
 
-function selectRerankPool(
+// 精排池和最终展示沿用各自的窗口，闭区间重叠判定必须一致，且按排名补齐剩余名额。
+function selectCandidates(
   sorted: readonly CandidateAccumulator[],
   poolSize: number,
+  perFileLimit: number,
 ): CandidateAccumulator[] {
   const pool: CandidateAccumulator[] = [];
-  const perFile = new Map<string, number>();
   const perFileRanges = new Map<string, Array<[number, number]>>();
   for (const acc of sorted) {
     if (pool.length >= poolSize) break;
     const fp = acc.chunk.filePath;
-    const count = perFile.get(fp) ?? 0;
-    if (count >= RERANK_POOL_PER_FILE) continue;
     const ranges = perFileRanges.get(fp) ?? [];
+    if (ranges.length >= perFileLimit) continue;
     if (ranges.some(([s, e]) => acc.chunk.startLine <= e && acc.chunk.endLine >= s)) continue;
     ranges.push([acc.chunk.startLine, acc.chunk.endLine]);
     perFileRanges.set(fp, ranges);
-    perFile.set(fp, count + 1);
     pool.push(acc);
   }
   return pool;
+}
+
+// cAST 会合并相邻声明；精排和最终输出都使用实际命中的符号，不能混用主符号的名称与另一条签名。
+function candidateSymbolName(acc: CandidateAccumulator): string | undefined {
+  const symbol = acc.matchedSymbol;
+  if (!symbol) return acc.chunk.symbolName;
+  return symbol.containerName ? `${symbol.containerName}.${symbol.name}` : symbol.name;
 }
 
 function formatRerankDocument(
   acc: CandidateAccumulator,
   fileSummaries: ReadonlyMap<string, string>,
 ): string {
-  const symName = acc.chunk.symbolName ?? acc.matchedSymbol?.name;
-  const sig = acc.chunk.signature ?? acc.matchedSymbol?.signature;
+  const symName = candidateSymbolName(acc);
+  const sig = acc.matchedSymbol?.signature ?? acc.chunk.signature;
   const summaryRaw = fileSummaries.get(acc.chunk.filePath);
   const summaryLine = summaryRaw
     ?.split(/\r?\n/u)
@@ -750,31 +810,22 @@ function applyRerankScores(
   allSorted: readonly CandidateAccumulator[],
   hits: readonly { index: number; score: number }[],
 ): boolean {
-  if (hits.length === 0) return false;
-  let minRerank = Number.POSITIVE_INFINITY;
-  let maxRerank = Number.NEGATIVE_INFINITY;
-  for (const h of hits) {
-    if (h.score < minRerank) minRerank = h.score;
-    if (h.score > maxRerank) maxRerank = h.score;
-  }
-  const rerankSpan = maxRerank - minRerank;
+  const scores = hits.map((hit) => hit.score);
+  const minRerank = Math.min(...scores);
+  const rerankSpan = Math.max(...scores) - minRerank;
+  if (!Number.isFinite(rerankSpan)) return false;
   const maxRrf = Math.max(1e-6, allSorted[0]?.score ?? 1);
-  const rerankedSet = new Set<CandidateAccumulator>();
 
   for (const hit of hits) {
-    const acc = pool[hit.index];
-    if (!acc) continue;
-    rerankedSet.add(acc);
+    const acc = pool[hit.index]!;
     const normRerank = rerankSpan > 1e-9 ? (hit.score - minRerank) / rerankSpan : 1;
     const normRrf = Math.min(1, acc.score / maxRrf);
     acc.score = 0.72 * normRerank + 0.28 * normRrf + (acc.isDirtyOverlay ? 0.08 : 0) + 0.2;
     acc.reasons.add("rerank");
   }
-  if (rerankedSet.size === 0) return false;
-
   // 未进入 Cross-Encoder 结果的尾部候选缩放到 [0, 0.2)，保证被精排命中的窗口稳居最前。
   for (const acc of allSorted) {
-    if (!rerankedSet.has(acc)) {
+    if (!acc.reasons.has("rerank")) {
       acc.score = Math.min(0.19, (acc.score / maxRrf) * 0.19);
     }
   }

@@ -13,11 +13,14 @@ import {
 } from "@zcode/contracts";
 import {
   hasStructuredSubagentFacts,
+  readAgentTeamDirectory,
   readLegacySubagentRunMetadata,
   readSubagentRunMetadata,
+  type AgentRuntime,
   type SubagentRunMetadata,
 } from "@zcode/core";
 import type { ZCodeSessionEndedSubagent, ZCodeSessionRunningSubagent } from "@zcode/shared";
+import type { RunningSubagentSummary } from "@zcode/shared/zcode-protocol-v4";
 
 const SUBAGENT_TOOL_NAMES = new Set(["Agent", "Task", "subagent"]);
 const CANCELLATION_PATTERN = /abort|cancel|interrupt|stop/i;
@@ -54,13 +57,17 @@ interface SubagentEventRelation {
   summary?: string;
 }
 
+type TeamDisplay = Pick<RunningSubagentSummary, "team">;
+
 export interface SessionSubagentProjection {
   revision: number;
-  running: ZCodeSessionRunningSubagent[];
-  ended: ZCodeSessionEndedSubagent[];
+  running: (ZCodeSessionRunningSubagent & TeamDisplay)[];
+  ended: (ZCodeSessionEndedSubagent & TeamDisplay)[];
 }
 
 export interface ProjectSessionSubagentsInput {
+  /** 仅 V4 完整 seed 提供；无 resident Runtime 时仍可验证已预读的历史。 */
+  v4Team?: { runtime?: AgentRuntime };
   revision: number;
   parentSession: SessionInfo;
   messages: readonly MessageWithParts[];
@@ -624,13 +631,21 @@ export function resolveSubagentLeftoverInput(
 export function projectSessionSubagents(
   input: ProjectSessionSubagentsInput,
 ): SessionSubagentProjection {
-  const running: ZCodeSessionRunningSubagent[] = [];
-  const ended: ZCodeSessionEndedSubagent[] = [];
-  for (const candidate of collectCandidates(
-    input.parentSession,
-    input.messages,
-    input.parentEvents,
-  )) {
+  const running: SessionSubagentProjection["running"] = [];
+  const ended: SessionSubagentProjection["ended"] = [];
+  const candidates = collectCandidates(input.parentSession, input.messages, input.parentEvents);
+  // 目录预读按 child 存储，团队按 agent 登记。只从本分支真实配对的候选转换，不能把 childId 当 taskId。
+  const historyByAgent = new Map<string, SubagentRunMetadata>();
+  if (input.v4Team && input.previousRuntimeRunMetadata) {
+    for (const { agentId, childSessionId } of candidates) {
+      const metadata = input.previousRuntimeRunMetadata.get(childSessionId);
+      if (agentId && metadata?.childSessionId === childSessionId) historyByAgent.set(agentId, metadata);
+    }
+  }
+  const team = input.v4Team
+    ? readAgentTeamDirectory(input.v4Team.runtime, input.parentSession, historyByAgent)
+    : undefined;
+  for (const candidate of candidates) {
     const childSession = input.childSessionsById.get(candidate.childSessionId);
     if (!childSession || childSession.taskType !== "subagent_child") continue;
     const childProjection = input.childProjectionsById.get(candidate.childSessionId);
@@ -650,8 +665,10 @@ export function projectSessionSubagents(
       fromPreviousRuntime,
       parentProjection: input.parentProjection,
     });
+    const member = candidate.agentId ? team?.get(candidate.agentId) : undefined;
     const common = {
       childSessionId: candidate.childSessionId,
+      ...(member?.childSessionId === candidate.childSessionId ? { team: member.summary } : {}),
       ...(candidate.agentId ? { agentId: candidate.agentId } : {}),
       toolCallId: candidate.part.callID,
       subagentType: candidate.subagentType,

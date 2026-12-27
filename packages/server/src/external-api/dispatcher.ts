@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   EXTERNAL_API_ERROR_CODES,
+  externalApiHelloAckMessageSchema,
   externalApiHelloMessageSchema,
   externalApiRequestMessageSchema,
   externalApiZodIssues,
@@ -12,13 +13,50 @@ import {
   type ExternalApiResponseMessage,
 } from "@zcode/shared";
 import { ExternalApiRequestError } from "./errors.js";
-import type {
-  ExternalApiConnection,
-  ExternalApiEventSink,
-  ExternalApiHandlers,
+import {
+  EXTERNAL_API_SERVER_CAPABILITIES as caps,
+  EXTERNAL_API_SERVER_METHODS as methods,
+  type ExternalApiConnection,
+  type ExternalApiEventSink,
+  type ExternalApiHandlers,
 } from "./types.js";
 
+// 路由和能力共用白名单：不能把 handler 对象上的内部方法或原型属性当作 RPC。
+const capabilityGroups = new Map<string, readonly string[]>([
+  [caps.sessionsRead, [methods.sessionsList, methods.sessionsRead]],
+  [caps.sessionsWrite, [methods.sessionsCreate, methods.sessionsStop, methods.sessionsCompact]],
+  [caps.sessionsRename, [methods.sessionsRename]],
+  [caps.sessionsResume, [methods.sessionsResume]],
+  [caps.commandsRead, [methods.commandsRead]],
+  [caps.queueRead, [methods.queueRead]],
+  [caps.queueWrite, [methods.queueEdit, methods.queueReorder, methods.queueDelete, methods.queueSendNow, methods.queueSetAutoDrain]],
+  [caps.interactionsRead, [methods.interactionsRead]],
+  [caps.interactionsRespond, [methods.interactionsRespond]],
+  [caps.eventsRead, [methods.eventsRead]],
+  [caps.eventsSubscribe, [methods.eventsSubscribe, methods.eventsUnsubscribe]],
+  [caps.inputWrite, [methods.inputSend]],
+  [caps.approvalsRespond, [methods.approvalsRespond]],
+]);
+const methodCapabilities = new Map(
+  [...capabilityGroups].flatMap(([capability, names]) => names.map((name) => [name, capability] as const)),
+);
+
+function supportedCapabilities(options: EstablishExternalApiConnectionOptions): string[] {
+  const { handlers } = options;
+  // shared 支持列表不是宿主接线证据，尤其不能让裸握手凭配置获得写权限。
+  if (!handlers) return [];
+  return [...capabilityGroups.keys()].filter((capability) => {
+    if (options.supportedCapabilities && !options.supportedCapabilities.includes(capability)) return false;
+    return capabilityGroups.get(capability)?.every((name) => {
+      const handler = Object.hasOwn(handlers, name) ? handlers[name] : undefined;
+      return typeof handler?.handle === "function" && handler.available !== false &&
+        handler.requiredCapability === capability && handler.paramsSchema && handler.resultSchema;
+    });
+  });
+}
+
 export interface EstablishExternalApiConnectionOptions {
+  handlers?: ExternalApiHandlers;
   serverVersion: string;
   connectionId?: string;
   minProtocolVersion?: number;
@@ -83,13 +121,15 @@ export function establishExternalApiConnection(
     ...(options.maxProtocolVersion !== undefined
       ? { maxProtocolVersion: options.maxProtocolVersion }
       : {}),
-    ...(options.supportedCapabilities !== undefined
-      ? { supportedCapabilities: options.supportedCapabilities }
-      : {}),
+    supportedCapabilities: supportedCapabilities(options),
   });
   if (!negotiation.ok) return negotiation;
 
-  const { ack } = negotiation;
+  const parsedAck = externalApiHelloAckMessageSchema.safeParse(negotiation.ack);
+  if (!parsedAck.success) return { ok: false, error: createExternalApiError(
+    EXTERNAL_API_ERROR_CODES.invalidResponse, "Invalid external API handshake result",
+  ) };
+  const ack = parsedAck.data;
   const connection: ExternalApiConnection = {
     connectionId,
     clientId: parsedHello.data.clientId,
@@ -97,14 +137,17 @@ export function establishExternalApiConnection(
       ? { clientVersion: parsedHello.data.clientVersion }
       : {}),
     protocolVersion: ack.protocolVersion,
-    capabilities: ack.capabilities,
-    enabledCapabilities: ack.enabledCapabilities,
+    serverVersion: ack.serverVersion,
+    // 不能让可变的回执数组成为连接中途提权的写入口。
+    capabilities: Object.freeze([...ack.capabilities]),
+    enabledCapabilities: Object.freeze([...ack.enabledCapabilities]),
     createdAt: options.now?.() ?? Date.now(),
   };
-  return { ok: true, connection, ack };
+  return { ok: true, connection: Object.freeze(connection), ack };
 }
 
 export interface DispatchExternalApiRequestOptions {
+  signal?: AbortSignal;
   /** 可推送 transport 提供的事件帧出口；events/subscribe 依赖它，不复制 dispatcher。 */
   eventSink?: ExternalApiEventSink;
 }
@@ -131,8 +174,13 @@ export async function dispatchExternalApiRequest(
   }
 
   const { id, method, params } = parsedRequest.data;
-  const handler = handlers[method];
-  if (!handler) {
+  const capability = methodCapabilities.get(method);
+  const handler = Object.hasOwn(handlers, method) ? handlers[method] : undefined;
+  if (
+    (!capability && method !== methods.serverInfo) ||
+    typeof handler?.handle !== "function" ||
+    handler.requiredCapability !== capability
+  ) {
     return createExternalApiErrorResponse(
       createExternalApiError(
         EXTERNAL_API_ERROR_CODES.methodNotFound,
@@ -145,7 +193,7 @@ export async function dispatchExternalApiRequest(
 
   if (
     handler.requiredCapability !== undefined &&
-    !connection.enabledCapabilities.includes(handler.requiredCapability)
+    (handler.available === false || !connection.enabledCapabilities.includes(handler.requiredCapability))
   ) {
     return createExternalApiErrorResponse(
       createExternalApiError(
@@ -161,9 +209,9 @@ export async function dispatchExternalApiRequest(
     );
   }
 
-  let parsedParams: unknown = params ?? {};
+  let parsedParams: unknown = params === undefined ? {} : params;
   if (handler.paramsSchema) {
-    const result = handler.paramsSchema.safeParse(params ?? {});
+    const result = handler.paramsSchema.safeParse(parsedParams);
     if (!result.success) {
       return createExternalApiErrorResponse(
         createExternalApiError(
@@ -178,10 +226,17 @@ export async function dispatchExternalApiRequest(
   }
 
   try {
-    const result = await handler.handle(parsedParams, {
-      connection,
-      ...(options.eventSink !== undefined ? { eventSink: options.eventSink } : {}),
-    });
+    const sink = options.eventSink;
+    // 嵌入端也可同时提供请求和流信号；任一关闭都要覆盖挂接阶段和已注册的订阅。
+    const signal = options.signal && sink?.signal && options.signal !== sink.signal
+      ? AbortSignal.any([options.signal, sink.signal])
+      : options.signal ?? sink?.signal;
+    signal?.throwIfAborted();
+    const eventSink: ExternalApiEventSink | undefined = sink && signal !== sink.signal
+      ? { ownerId: sink.ownerId, signal, ready: sink.ready, emit: (frame) => sink.emit(frame), close: () => sink.close?.() }
+      : sink;
+    const result = await handler.handle(parsedParams, { connection, signal, eventSink });
+    signal?.throwIfAborted();
     if (!handler.resultSchema) {
       return { type: "external-response", id, result };
     }
@@ -204,12 +259,9 @@ export async function dispatchExternalApiRequest(
         id,
       );
     }
-    const message =
-      error instanceof Error && error.message.length > 0
-        ? error.message.slice(0, 2000)
-        : "External API handler failed";
+    // 内部 RPC 异常可能携带参数、路径和诊断栈，不能拼入外部信封。
     return createExternalApiErrorResponse(
-      createExternalApiError(EXTERNAL_API_ERROR_CODES.handlerFailed, message, { method }),
+      createExternalApiError(EXTERNAL_API_ERROR_CODES.handlerFailed, "External API handler failed", { method }),
       id,
     );
   }

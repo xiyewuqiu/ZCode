@@ -10351,13 +10351,13 @@ describe("AgentRuntime tool loop", () => {
     await pendingTurn;
   });
 
-  it("drops a queued input together with its composer edit lock when a rebuilt runtime resumes", async () => {
-    // 编辑锁只属于当前 runtime 实例（docs/ui/composer-edit-mode.md「锁的释放」）。新 runtime
-    // 必须经 resumeFromStore 丢弃残留队列项（session_resumed），投影与空锁表才保持一致；
-    // 否则会出现「投影显示已锁、runtime 查不到锁」而无法解除、阻塞续跑。
+  it("drops a queued input together with its composer edit lock only after cold ownership transfers", async () => {
+    // 编辑锁只属于当前 runtime 实例（docs/ui/composer-edit-mode.md「锁的释放」）。
+    // 旧执行者退出后，独占冷恢复才能摘除残留投影；不能把未确认的接纳当作用户撤回。
     const sessionId = createSessionId("runtime-edit-lock-resume");
     const eventStore = createTestSessionEventStore();
     const sessionStore = new RecordingSessionStore();
+    const admissions = vi.spyOn(sessionStore, "saveSessionInput");
     const modelStarted = deferred();
     const finishModel = deferred();
     const createRuntime = () =>
@@ -10395,9 +10395,47 @@ describe("AgentRuntime tool loop", () => {
       }),
     ).resolves.toBe("locked");
 
-    const resumedRuntime = createRuntime();
-    await resumedRuntime.resumeFromStore();
+    try {
+      await expect(firstRuntime.resumeFromStore({ coldRecoveryOwner: true })).rejects.toMatchObject({
+        type: CoreErrorType.TurnInProgress,
+      });
+      expect(firstRuntime.getPendingInputEditLock(queued.pendingInputId)).toEqual({
+        editorId: "editor-a", clientId: "desktop",
+      });
+    } finally {
+      finishModel.resolve();
+      await pendingTurn;
+      await firstRuntime.close();
+    }
 
+    // 只在本用例补读口，接纳来自真实 queued 写入，不从残留事件反推账本。
+    const admission = admissions.mock.calls.find(([row]) => row.id === queued.pendingInputId)?.[0];
+    if (!admission) throw new Error("Missing queued input admission");
+    const listSessionInputs: NonNullable<SessionStorePort["listSessionInputs"]> = async ({ sessionID, status }) => {
+      const settled = sessionStore.settledSessionInputs.find((row) => row.id === admission.id);
+      const current = settled?.status ?? "admitted";
+      if (sessionID !== admission.sessionID || (status && status !== current)) return [];
+      return [{
+        ...admission, admittedSequence: 0, status: current, statusReason: settled?.reason,
+        time: { created: 1, updated: 1 },
+      }];
+    };
+    Object.assign(sessionStore, { listSessionInputs });
+    const resumedRuntime = createRuntime();
+    const failure = new Error("queued admission settlement failed");
+    vi.spyOn(sessionStore, "settleSessionInput").mockRejectedValueOnce(failure);
+    await expect(resumedRuntime.resumeFromStore({ coldRecoveryOwner: true })).rejects.toBe(failure);
+    expect((await resumedRuntime.getProjection()).pendingSteerInputs).toMatchObject([
+      { pendingInputId: queued.pendingInputId, input: "edit me" },
+    ]);
+    const failedEvents = (await eventStore.getEvents(sessionId)).map((event) => event.type);
+    expect(failedEvents).not.toContain(SessionEventType.TurnSteerDiscarded);
+    expect(failedEvents).not.toContain(SessionEventType.SessionResumed);
+
+    await resumedRuntime.resumeFromStore({ coldRecoveryOwner: true });
+    expect(sessionStore.settledSessionInputs).toEqual([{
+      id: queued.pendingInputId, sessionID: sessionId, status: "failed", reason: "fault.command.outcomeUnknown",
+    }]);
     expect((await resumedRuntime.getProjection()).pendingSteerInputs).toHaveLength(0);
     expect(resumedRuntime.getPendingInputEditLock(queued.pendingInputId)).toBeUndefined();
     const discarded = (await eventStore.getEvents(sessionId)).find(
@@ -10407,9 +10445,7 @@ describe("AgentRuntime tool loop", () => {
       pendingInputIds: [queued.pendingInputId],
       reason: "session_resumed",
     });
-
-    finishModel.resolve();
-    await pendingTurn;
+    await resumedRuntime.close();
   });
 
   it("keeps a frozen item's edit lock when clearing the queue fails to record the discard", async () => {
@@ -10600,10 +10636,12 @@ describe("AgentRuntime tool loop", () => {
     await pendingTurn;
   });
 
-  it("discards queued-but-not-drained steering input during resume", async () => {
+  it("discards queued-but-not-drained steering input only on exclusive cold resume", async () => {
     const sessionId = createSessionId("runtime-turn-steer-recover");
     const eventStore = createTestSessionEventStore();
-    const sessionStore = new RecordingSessionStore();
+    // 直接追加 queued 只模拟遗留投影，账本确实为空；不能凭事件伪造一次准入或结算。
+    const listSessionInputs = vi.fn<NonNullable<SessionStorePort["listSessionInputs"]>>(async () => []);
+    const sessionStore = Object.assign(new RecordingSessionStore(), { listSessionInputs });
 
     const firstRuntime = createTestAgentRuntime(
       sessionId,
@@ -10647,6 +10685,13 @@ describe("AgentRuntime tool loop", () => {
       ),
     );
 
+    await firstRuntime.resumeFromStore();
+    expect(listSessionInputs).not.toHaveBeenCalled();
+    expect((await firstRuntime.getProjection()).pendingSteerInputs).toMatchObject([
+      { pendingInputId: "pending_recover_1", input: "queued before crash" },
+    ]);
+    await firstRuntime.close();
+
     let capturedMessages: any[] = [];
     const secondRuntime = createTestAgentRuntime(
       sessionId,
@@ -10672,7 +10717,10 @@ describe("AgentRuntime tool loop", () => {
       },
     );
 
-    await secondRuntime.resumeFromStore();
+    await secondRuntime.resumeFromStore({ coldRecoveryOwner: true });
+    expect(listSessionInputs).toHaveBeenCalledWith({ sessionID: sessionId, status: "admitted" });
+    expect(sessionStore.settledSessionInputs).toEqual([]);
+    expect(capturedMessages).toEqual([]);
     const projection = await secondRuntime.getProjection();
     const result = await secondRuntime.executeTurn("after resume");
 
@@ -10687,6 +10735,7 @@ describe("AgentRuntime tool loop", () => {
     const eventTypes = (await eventStore.getEvents(sessionId)).map((event) => event.type);
     expect(eventTypes).toContain(SessionEventType.TurnSteerDiscarded);
     expect(eventTypes).not.toContain(SessionEventType.TurnSteerDrained);
+    await secondRuntime.close();
   });
 
   it("does not inject persisted todos into model context during resume", async () => {
@@ -10772,6 +10821,100 @@ describe("AgentRuntime tool loop", () => {
     expect(resumedEvent?.payload).toMatchObject({
       resumedTodoCount: 2,
     });
+  });
+
+  it("shares one model slot across ordinary groups and streamed reads without blocking await_members", async () => {
+    const config = { mode: "yolo", workspaceKey: "shared-tool-loop", toolConcurrency: { maxConcurrency: 1 } } as const;
+    const networkEntered = deferred();
+    const waiting = deferred();
+    const readEntered = deferred();
+    const order: string[] = [];
+    const tasks = new InMemoryRuntimeTaskRegistry();
+    const wait = tasks.waitForTerminal.bind(tasks);
+    tasks.waitForTerminal = (id, options) => {
+      const pending = wait(id, options);
+      order.push("join");
+      waiting.resolve();
+      return pending;
+    };
+    // 两个 runtime 同名、不同契约。等待登记后第一组才能退出，流式读再唤醒成员等待。
+    const metadata = {
+      name: "ConcurrencyProbe", concurrentSafe: true, destructive: false,
+      needsApproval: false, readOnly: true, riskLevel: "low",
+    } as const;
+    const ordinaryTools = createToolRegistry();
+    ordinaryTools.register({
+      inputSchema: {}, metadata: { ...metadata, sideEffectScope: "network" },
+      handler: async (_, { toolCallId }) => {
+        order.push(toolCallId);
+        if (toolCallId === "first") {
+          networkEntered.resolve();
+          await waiting.promise;
+          order.push("released");
+        }
+        return "network";
+      },
+    });
+    const streamedTools = createToolRegistry();
+    streamedTools.register({
+      inputSchema: {}, metadata: { ...metadata, sideEffectScope: "none" },
+      handler: async () => {
+        order.push("read");
+        readEntered.resolve();
+        await waiting.promise;
+        tasks.update("member", (task) => ({ ...task, status: "completed" }));
+        return "read";
+      },
+    });
+    const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+    const call = (id: string) => ({ id, name: metadata.name, input: {} });
+    let ordinaryStep = 0;
+    const ordinary = createTestAgentRuntime(createSessionId("ordinary-groups"), {
+      ...config, modelStreaming: "off",
+    }, {
+      eventStore: createTestSessionEventStore(), toolRegistry: ordinaryTools,
+      modelFactory: createTestModelFactory({
+        async generateText() {
+          if (ordinaryStep++) return { text: "ordinary done", finishReason: "stop", usage };
+          return { text: "", finishReason: "tool-calls", toolCalls: [call("first"), call("second")], usage };
+        },
+      }),
+    });
+    let streamStep = 0;
+    let resultIds: unknown[] = [];
+    const stream = createTestAgentRuntime(createSessionId("streamed-reads"), {
+      ...config, modelStreaming: "on", streamingToolExecution: "readOnly",
+    }, {
+      eventStore: createTestSessionEventStore(), toolRegistry: streamedTools, runtimeTaskRegistry: tasks,
+      modelFactory: createTestModelFactory({
+        async *streamText(request) {
+          if (streamStep++ === 0) {
+            yield { type: "tool_call", toolCall: call("stream") };
+            yield { type: "tool_call", toolCall: { id: "join", name: "await_members", input: { members: ["member"] } } };
+            await readEntered.promise;
+            yield { type: "finish", finishReason: "tool-calls", usage };
+            return;
+          }
+          resultIds = request.messages.filter((message) => message.role === "tool").map((message) => message.toolCallId);
+          yield { type: "text_delta", text: "stream done" };
+          yield { type: "finish", finishReason: "stop", usage };
+        },
+      }),
+    });
+    tasks.register({
+      taskId: "member", agentId: "member", agentType: "general-purpose", description: "read",
+      status: "running", startedAt: new Date(), type: "local_agent", isBackgrounded: true,
+    });
+    try {
+      const first = ordinary.executeTurn("ordinary groups");
+      await networkEntered.promise;
+      const results = await Promise.all([first, stream.executeTurn("read and join")]);
+      expect(results.map((result) => result.response)).toEqual(["ordinary done", "stream done"]);
+      expect(order).toEqual(["first", "join", "released", "read", "second"]);
+      expect(resultIds).toEqual(["stream", "join"]);
+    } finally {
+      await Promise.all([ordinary.close(), stream.close()]);
+    }
   });
 
   it("executes streamed tool calls through the existing tool executor", async () => {

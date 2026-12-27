@@ -12,7 +12,8 @@ import {
   zcodePermissionResponseSchema,
   zcodeSessionContextCacheUsageSchema,
 } from "../zcode-protocol-legacy-types.js";
-import { timestampSchema } from "./core.js";
+import { zcodeModelCacheObservationSchema } from "../usage-stats.js";
+import { opaqueProtocolIdSchema, timestampSchema } from "./core.js";
 import { turnHeaderRowSchema, displayConversationRowSchema } from "./rows.js";
 import { toolCallDisplaySchema } from "./toolDisplay.js";
 
@@ -205,14 +206,23 @@ export const sessionUsageStateSchema = z.object({
       maxTokens: z.number(),
       autoCompactThresholdTokens: z.number().nullable(),
       cache: zcodeSessionContextCacheUsageSchema.optional(),
+      // 主请求观测独立于累计命中率；未上报即未知，不能补成零命中。
+      cacheObservation: zcodeModelCacheObservationSchema.optional(),
       breakdown: zcodeContextUsageBreakdownSchema.optional(),
     })
+    // 快照与 state.updated 共用此边界。旧聚合、单侧观测都可独立出现；同时出现时，
+    // cache 的当次计数必须来自这次完整上报，不能拿历史累计或估算给缺失侧补零。
+    .refine(({ cache, cacheObservation }) => !cache || !cacheObservation || (
+      cache.inputTokens > 0 && cache.cacheReadTokens + cache.cacheWriteTokens <= cache.inputTokens &&
+      cache.cacheReadTokens === cacheObservation.cacheReadTokens &&
+      cache.cacheWriteTokens === cacheObservation.cacheWriteTokens
+    ), { path: ["cache"], message: "Cache counters must match the reported request" })
     .nullable(),
   cumulative: z.object({
     inputTokens: z.number(),
     outputTokens: z.number(),
-    cacheReadTokens: z.number(),
-    cacheWriteTokens: z.number(),
+    cacheReadTokens: z.number().int().nonnegative(),
+    cacheWriteTokens: z.number().int().nonnegative(),
   }),
 });
 export type SessionUsageState = z.infer<typeof sessionUsageStateSchema>;
@@ -436,6 +446,17 @@ export const runningSubagentSummarySchema = z.object({
   // 后台子代理 parked：这一轮已结束，在等它自己的后台工作（后台 Bash、workflow），status 仍是 running、可停止。
   // 用可选字段而不是 status 新值：status 是闭集，加值会让旧桌面拒收整帧；本对象不是 strict，旧桌面丢掉这个字段。
   parked: z.boolean().optional(),
+  // 仅展示成员归属，结束摘要也继承。路径和执行凭证不进入 team，停止权限仍只认 stopControl。
+  team: z
+    .object({
+      coordinatorSessionId: opaqueProtocolIdSchema,
+      branchGeneration: z.number().int().nonnegative(),
+      taskId: opaqueProtocolIdSchema,
+      source: z.enum(["spawned", "resumed", "history"]),
+      ownedTaskCount: z.number().int().nonnegative(),
+    })
+    .strict()
+    .optional(),
   stopControl: z
     .object({ taskId: z.string().min(1), executionId: z.string().min(1) })
     .strict()

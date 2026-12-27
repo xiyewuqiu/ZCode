@@ -1,4 +1,4 @@
-import type { ToolSearchDelivery } from "@zcode/contracts";
+import type { TimelinePart, ToolSearchDelivery } from "@zcode/contracts";
 import {
   CompactTrigger,
   CompactTimelineDisplay,
@@ -152,7 +152,7 @@ export async function persistCompactTimeline(
   );
 }
 
-function compactTimelinePartId(payload: CompactTimelinePayload): PartId {
+function compactTimelinePartId(payload: Pick<CompactTimelinePayload, "partId" | "operationId">): PartId {
   return createPartId(`${String(payload.partId ?? payload.operationId)}_timeline`);
 }
 
@@ -204,8 +204,10 @@ export async function recoverInterruptedCompactTimelines(
   if (!this.sessionStore) return 0;
 
   const boundaryByOperationId = new Map<string, CompactBoundaryPayload>();
+  const markers = new Map<PartId, TimelinePart>();
   for (const message of messages) {
     for (const part of message.parts) {
+      if (part.type === "timeline") markers.set(part.id, part);
       if (part.type !== "compaction" || !part.operationId || !part.compactBoundary) continue;
       boundaryByOperationId.set(part.operationId, part.compactBoundary);
     }
@@ -222,10 +224,25 @@ export async function recoverInterruptedCompactTimelines(
         continue;
       }
 
+      // 持久化会整体覆盖 marker；丢掉原命令 ID 会让下次查询失去幂等凭据。
+      // 只复用本次将覆盖的同一标记，不能从相邻操作、历史输入或当前 trace 猜来源。
+      const marker = markers.get(
+        compactTimelinePartId({ partId: part.id, operationId: part.operationId }),
+      );
+      if (
+        marker &&
+        (marker.timelineType !== "context_compaction" ||
+          marker.sessionID !== this.sessionId ||
+          marker.messageID !== message.info.id ||
+          marker.operationId !== part.operationId)
+      ) {
+        throw new Error("Conflicting compact timeline marker identity during recovery");
+      }
       const boundary = boundaryByOperationId.get(part.operationId);
       const status = boundary ? CompactTimelineStatus.Completed : CompactTimelineStatus.Interrupted;
       const timeline: CompactTimelineContext = {
         operationId: part.operationId,
+        sourceCommandId: marker?.sourceCommandId,
         messageId: part.messageID,
         partId: part.id,
         trigger: part.trigger ?? CompactTrigger.Manual,

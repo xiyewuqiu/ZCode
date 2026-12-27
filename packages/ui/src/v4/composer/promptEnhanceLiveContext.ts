@@ -6,14 +6,20 @@
  * - Git pane 仓库状态 -> gitSummary & 候选 diff 文件列表
  */
 import type {
-  GitChangeSectionId,
+  GitFileChange,
+  GitRefreshResult,
   PromptEnhanceRecentMessage,
   PromptEnhanceSelection,
 } from "@zcode/shared";
 import type { ConversationSnapshot } from "@zcode/shared/zcode-protocol-v4";
 import type { ChatComposerAttachment } from "@/lib/chatAttachments.js";
-import type { CodeCommentComposerAttachment } from "@/lib/codeCommentContext.js";
-import type { GitPaneFileChange, GitPaneRepositoryState } from "@/hooks/useGitRepository.js";
+import {
+  getCodeCommentWorkspaceKey,
+  type CodeCommentComposerAttachment,
+} from "@/lib/codeCommentContext.js";
+import { normalizeWorkspaceRelativeFilePath } from "@/lib/markdownFileLink.js";
+import { isAbsoluteFilePath } from "@/lib/path.js";
+import type { GitPaneRepositoryState } from "@/hooks/useGitRepository.js";
 
 const MAX_SUMMARY_CHARS = 4_000;
 const MAX_FILES = 40;
@@ -21,7 +27,8 @@ const MAX_FOCUS_FILES = 12;
 const MAX_RECENT_MESSAGES = 6;
 const MAX_RECENT_MESSAGE_CHARS = 1_200;
 const MAX_SELECTION_CHARS = 1_500;
-const MENTION_PATH_REGEX = /(?:^|\s)@([^\s@:]+(?:\/[^\s@:]+)*)(?::\d+(?:-\d+)?)?/gu;
+// 保留 Windows 盘符；否则 @C:\repo\a.ts:12 会被截成一个名为 C 的焦点文件。
+const MENTION_PATH_REGEX = /(?:^|\s)@((?:[a-zA-Z]:[\\/])?[^\s@:]+)(?::\d+(?:-\d+)?)?/gu;
 
 export interface LiveComposerEnhanceContext {
   focusFiles?: string[];
@@ -29,40 +36,54 @@ export interface LiveComposerEnhanceContext {
   recentMessages?: PromptEnhanceRecentMessage[];
 }
 
-export function buildUncommittedGitSummary(
-  state: GitPaneRepositoryState | null | undefined,
-): string | undefined {
-  if (!state || state.loading || state.error) {
-    return undefined;
-  }
-  const { summary, datasets } = state;
-  if (!summary.isGitAvailable || !summary.isRepository) {
-    return undefined;
-  }
-
-  const entries: string[] = [];
-  let usedChars = 0;
-  for (const sourceId of ["staged", "unstaged"] as const) {
-    for (const section of datasets[sourceId]?.sections ?? []) {
-      for (const change of section.changes) {
-        const entry = formatChange(section.id, change);
-        if (entries.length >= MAX_FILES || usedChars + entry.length > MAX_SUMMARY_CHARS) {
-          break;
-        }
-        entries.push(entry);
-        usedChars += entry.length;
-      }
+function* uncommittedChanges(
+  state: GitPaneRepositoryState | GitRefreshResult,
+): Iterable<GitFileChange> {
+  if ("datasets" in state) {
+    for (const source of ["staged", "unstaged"] as const) {
+      for (const section of state.datasets[source]?.sections ?? []) yield* section.changes;
     }
+  } else {
+    yield* state.stagedChanges;
+    yield* state.unstagedChanges;
   }
-  if (entries.length === 0) {
-    return undefined;
-  }
+}
 
-  const header = [
-    "# Uncommitted change summary",
-    summary.branchName ? `# Branch: ${summary.branchName}` : null,
-  ].filter((line): line is string => line !== null);
-  return [...header, ...entries].join("\n");
+function isWorkspaceChange(workspacePath: string, change: GitFileChange): boolean {
+  // Git 的重命名按新旧路径任一命中入选，实际目标可能已移到另一个工作区。不能只信相对路径标签。
+  if (!workspacePath || !change.path || !change.workspaceRelativePath) return false;
+  const windows = /^(?:[a-z]:[\\/]|[\\/]{2})/iu.test(workspacePath);
+  const key = (path: string) => windows ? path.replaceAll("\\", "/").toLowerCase() : path;
+  const root = key(workspacePath).replace(/\/+$/u, "");
+  const rel = key(change.workspaceRelativePath);
+  if (/[\r\n\\]/u.test(rel) || rel.split("/").some((part) => !part || part === "." || part === "..")) return false;
+  return key(change.path) === `${root}/${rel}`;
+}
+
+export function buildUncommittedGitSummary(
+  state: GitPaneRepositoryState | GitRefreshResult | null | undefined,
+): string | undefined {
+  if (!state || ("datasets" in state && (state.loading || state.error))) return undefined;
+  const { summary } = state;
+  if (!summary.isGitAvailable || !summary.isRepository) return undefined;
+
+  // 非活动分屏按需取一次 refresh；与活动仓库共用预算，不能为取前 40 项展平整个仓库。
+  // 干净仓库也有分支事实，不能因为变更列表为空而丢掉它。
+  const branch = summary.branchName?.trim();
+  const header = "# Uncommitted change summary";
+  const lines = branch ? [`# Branch: ${branch}`] : [];
+  let usedChars = header.length + (lines[0]?.length ?? 0) + lines.length;
+  let count = 0;
+  for (const change of uncommittedChanges(state)) {
+    if (!isWorkspaceChange(summary.workspacePath, change)) continue;
+    const entry = formatChange(change);
+    if (usedChars + 1 + entry.length > MAX_SUMMARY_CHARS) break;
+    lines.push(entry);
+    usedChars += 1 + entry.length;
+    if (++count === MAX_FILES) break;
+  }
+  if (count > 0) lines.unshift(header);
+  return lines.length ? lines.join("\n").slice(0, MAX_SUMMARY_CHARS) : undefined;
 }
 
 export function pickTopChangedPathsForDiff(
@@ -82,7 +103,7 @@ export function pickTopChangedPathsForDiff(
   for (const sourceId of ["unstaged", "staged"] as const) {
     for (const section of datasets[sourceId]?.sections ?? []) {
       for (const change of section.changes) {
-        if (change.isUntracked) continue;
+        if (change.isUntracked || !isWorkspaceChange(summary.workspacePath, change)) continue;
         candidates.push({
           path: change.path,
           workspaceRel: change.workspaceRelativePath,
@@ -111,58 +132,57 @@ export function pickTopChangedPathsForDiff(
 
 export function extractLiveComposerEnhanceContext(input: {
   workspacePath: string;
+  workspaceKey?: string;
   draft: string;
   attachments?: readonly ChatComposerAttachment[];
   codeComments?: readonly CodeCommentComposerAttachment[];
   snapshot?: ConversationSnapshot | null;
 }): LiveComposerEnhanceContext {
   const focusSet = new Set<string>();
-  const normalizedRoot = input.workspacePath.trim().replace(/\\/g, "/").replace(/\/+$/u, "");
+  const root = input.workspacePath.trim().replace(/\\/g, "/");
+  const prefix = `${root.replace(/\/+$/u, "")}/`;
+  const windowsRoot = /^(?:[a-z]:\/|\/\/)/iu.test(prefix);
+  const workspaceKey = input.workspaceKey?.trim() || input.workspacePath;
 
-  const pushFocus = (raw: string | undefined): void => {
-    if (!raw) return;
-    let p = raw.trim().replace(/\\/g, "/");
-    if (!p) return;
-    if (normalizedRoot && p.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)) {
-      p = p.slice(normalizedRoot.length + 1);
+  // 评论选区会直接成为引用证据，必须与焦点文件使用同一边界。远端 POSIX 路径不能按控制端折叠大小写。
+  const relativeFile = (raw: string | undefined): string | null => {
+    let path = raw?.trim().replace(/\\/g, "/");
+    if (!path) return null;
+    if (isAbsoluteFilePath(path)) {
+      const inside = windowsRoot
+        ? path.slice(0, prefix.length).toLowerCase() === prefix.toLowerCase()
+        : path.startsWith(prefix);
+      if (!root || !inside) return null;
+      path = path.slice(prefix.length);
     }
-    if (p && !p.startsWith("..") && !/^[a-zA-Z]:\//.test(p)) {
-      focusSet.add(p);
-    }
+    const relative = normalizeWorkspaceRelativeFilePath(path);
+    return relative && !/^[a-z]:/iu.test(relative) ? relative : null;
   };
 
+  let selection: PromptEnhanceSelection | undefined;
   for (const comment of input.codeComments ?? []) {
-    pushFocus(comment.sourcePath ?? comment.sourceTitle);
+    if (getCodeCommentWorkspaceKey(comment.workspacePath, comment.workspaceIdentity) !== workspaceKey) continue;
+    const filePath = relativeFile(comment.sourcePath ?? comment.sourceTitle);
+    if (!filePath) continue;
+    if (focusSet.size < MAX_FOCUS_FILES) focusSet.add(filePath);
+    if (!comment.selectedText.trim()) continue;
+    const startLine = Math.max(1, Math.floor(comment.startLine));
+    selection = {
+      filePath,
+      startLine,
+      endLine: Math.max(startLine, Math.floor(comment.endLine)),
+      text: comment.selectedText.slice(0, MAX_SELECTION_CHARS),
+    };
   }
   for (const att of input.attachments ?? []) {
-    pushFocus(att.localPath);
+    if (focusSet.size >= MAX_FOCUS_FILES) break;
+    const filePath = relativeFile(att.localPath);
+    if (filePath) focusSet.add(filePath);
   }
   for (const match of input.draft.matchAll(MENTION_PATH_REGEX)) {
-    if (match[1]) pushFocus(match[1]);
-  }
-
-  let selection: PromptEnhanceSelection | undefined;
-  const codeComments = input.codeComments ?? [];
-  const latestComment = codeComments[codeComments.length - 1];
-  if (latestComment) {
-    const selPath = (latestComment.sourcePath ?? latestComment.sourceTitle)
-      .trim()
-      .replace(/\\/g, "/");
-    const relSelPath =
-      normalizedRoot && selPath.toLowerCase().startsWith(`${normalizedRoot.toLowerCase()}/`)
-        ? selPath.slice(normalizedRoot.length + 1)
-        : selPath;
-    if (relSelPath && latestComment.selectedText.trim()) {
-      selection = {
-        filePath: relSelPath,
-        startLine: Math.max(1, Math.floor(latestComment.startLine)),
-        endLine: Math.max(
-          Math.max(1, Math.floor(latestComment.startLine)),
-          Math.floor(latestComment.endLine),
-        ),
-        text: latestComment.selectedText.slice(0, MAX_SELECTION_CHARS),
-      };
-    }
+    if (focusSet.size >= MAX_FOCUS_FILES) break;
+    const filePath = relativeFile(match[1]);
+    if (filePath) focusSet.add(filePath);
   }
 
   const recentMessages: PromptEnhanceRecentMessage[] = [];
@@ -191,8 +211,8 @@ export function extractLiveComposerEnhanceContext(input: {
   };
 }
 
-function formatChange(sectionId: GitChangeSectionId, change: GitPaneFileChange): string {
+function formatChange(change: GitFileChange): string {
   const counts =
     change.added > 0 || change.removed > 0 ? ` (+${change.added}/-${change.removed})` : "";
-  return `[${sectionId}] ${change.kind} ${change.workspaceRelativePath}${counts}`;
+  return `[${change.section}] ${change.kind} ${change.workspaceRelativePath}${counts}`;
 }

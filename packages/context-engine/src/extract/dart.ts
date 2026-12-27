@@ -130,14 +130,16 @@ export function extractDart(root: Node, source: string): ExtractResult {
     while (firstNode.previousSibling?.type === ANNOTATION) {
       firstNode = firstNode.previousSibling;
     }
-    // 结束行必须合并紧随其后的 function_body 兄弟（Dart 把签名和函数体拆开了）。
-    const body = node.nextNamedSibling?.type === "function_body" ? node.nextNamedSibling : null;
+    // Dart 把签名和函数体拆成兄弟；两者间的注释也是命名节点，只跳过注释，不能跨过下一条声明。
+    let body = node.nextNamedSibling;
+    while (body && DOC_COMMENT_TYPES.has(body.type)) body = body.nextNamedSibling;
+    const docStartLine = docStartForDart(firstNode);
     collector.add({
       name,
       kind: container ? "method" : "function",
       startLine: startLineOf(firstNode),
-      endLine: body ? endLineOf(body) : endLineOf(node),
-      ...(docStartForDart(firstNode) ? { docStartLine: docStartForDart(firstNode) } : {}),
+      endLine: endLineOf(body?.type === "function_body" ? body : node),
+      ...(docStartLine ? { docStartLine } : {}),
       signature: cleanSignature(node.text),
       exported: !name.startsWith("_"),
       ...(container ? { containerName: container } : {}),

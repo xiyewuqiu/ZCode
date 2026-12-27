@@ -3,14 +3,14 @@
 // - 正常活跃 owner 拒绝接管，失败保持原 owner 不变；
 // - 接管成功后旧 owner 撤销写/停止转发，新 owner 包装器清只读态并可写本地 base；
 // - 其他只读订阅者 lease 清理 + pending 请求明确收口；握手期间 Host 退出不悬挂/不留半撤销状态；
-// - recoverable 条目显式接管边界不与 first-wins acquire 冲突。
+// - recoverable 条目显式接管边界不与 first-wins acquire 冲突；H44 child binding 继承、整棵树封写和级联清理。
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { IZCodeAgentService } from "@zcode/services";
+import type { IZCodeAgentService, ZCodeAgentSessionTarget } from "@zcode/services";
 import {
   SessionResidentMessageTypes,
   sessionResidentMessageSchema,
@@ -25,8 +25,11 @@ type Listener<T> = (value: T) => void;
 
 interface FakeAgentOptions {
   failSubscribeSessionIds?: Set<string>;
-  /** 模拟 owner 有活跃执行（lifecycle starting/stopping 拒绝接管）。 */
+  /** lifecycle 和执行端的原子释放结果独立：ready 也可能在排队、交互或排空。 */
   lifecycleState?: "unloaded" | "starting" | "ready" | "stopping" | "faulted";
+  releaseIdle?: (params: ZCodeAgentSessionTarget) => Promise<boolean>;
+  beforeCommandAck?: () => Promise<void>;
+  beforeClose?: () => Promise<void>;
   holdResync?: boolean;
   holdReads?: boolean;
 }
@@ -43,6 +46,9 @@ interface FakeAgentRecord {
 
 const WORKSPACE = "/workspace/demo";
 const SESSION = "session-1";
+const CHILD_SESSION = "session-child";
+const TARGET = { workspacePath: WORKSPACE, sessionId: SESSION };
+const CHILD_TARGET = { workspacePath: WORKSPACE, sessionId: CHILD_SESSION };
 
 function registryFilePath(rootDir: string): string {
   return join(rootDir, SESSION_RESIDENT_REGISTRY_FILE_NAME);
@@ -108,6 +114,7 @@ function createFakeAgent(options: FakeAgentOptions = {}): FakeAgentRecord {
     },
     sendConversationCommandV4: async (params: Record<string, unknown>) => {
       record("sendConversationCommandV4", params);
+      await options.beforeCommandAck?.();
       const envelope = params["envelope"] as { commandId: string; type: string };
       return {
         status: "accepted" as const,
@@ -115,6 +122,16 @@ function createFakeAgent(options: FakeAgentOptions = {}): FakeAgentRecord {
         clientId: "client",
         type: envelope.type,
       };
+    },
+    closeSession: async (params: Record<string, unknown>) => {
+      record("closeSession", params);
+      await options.beforeClose?.();
+      return true;
+    },
+    executeSessionDeletion: async (params: Record<string, unknown>) => {
+      record("executeSessionDeletion", params);
+      await options.beforeClose?.();
+      return { status: "deleted" as const };
     },
     conversationRowsRangeV4: async (params: Record<string, unknown>) => {
       record("conversationRowsRangeV4", params);
@@ -202,6 +219,7 @@ function createFakeAgent(options: FakeAgentOptions = {}): FakeAgentRecord {
 
 class FakeHostProcess extends EventEmitter {
   readonly mainToHost: unknown[] = [];
+  readonly hostToMain: unknown[] = [];
   private hostHandler: ((raw: unknown) => boolean) | undefined;
 
   postMessage(message: unknown): void {
@@ -215,7 +233,9 @@ class FakeHostProcess extends EventEmitter {
   }
 
   hostPostMessage(message: unknown): void {
-    this.emit("message", structuredClone(message));
+    const copy = structuredClone(message);
+    this.hostToMain.push(copy);
+    this.emit("message", copy);
   }
 }
 
@@ -228,13 +248,26 @@ function createHostNode(
   const agent = createFakeAgent(agentOptions);
   const child = new FakeHostProcess();
   hub.registerHost({ hostId, windowId, child });
+  const releaseCalls: Array<{ base: IZCodeAgentService; params: ZCodeAgentSessionTarget }> = [];
+  const releaseIdle = agentOptions?.releaseIdle;
   const bridge = createSessionResidentBridge({
     postMessage: (message) => child.hostPostMessage(message),
     getAgentService: () => agent.base,
+    // 只从 Host 内部注入；未注入时 fake base 没有进程内释放能力，不能默认同意。
+    ...(releaseIdle
+      ? {
+          releaseIdleSessionForTakeover(base: IZCodeAgentService, params: ZCodeAgentSessionTarget) {
+            releaseCalls.push({ base, params });
+            return releaseIdle(params);
+          },
+        }
+      : {}),
   });
   child.setHostHandler((message) => bridge.handleMessage(message));
   const wrapped = createSessionResidentAgentService(agent.base, bridge);
-  return { agent, child, bridge, wrapped };
+  // 直接通过 bridge 登记的 child 没有绑定 RPC attachment；只有后台门面可借用当前 grant。
+  const internal = createSessionResidentAgentService(agent.base, bridge, "desktop-continuous", "host-internal");
+  return { agent, child, bridge, wrapped, internal, releaseCalls };
 }
 
 function trustedSubscribeParams(sessionId = SESSION, connectionId = "conn-test") {
@@ -248,14 +281,43 @@ function trustedSubscribeParams(sessionId = SESSION, connectionId = "conn-test")
   };
 }
 
-function makeWireFrame(subscriptionId: string, topic = `conversation/${SESSION}`) {
+function childAcquire(parentWriteLeaseId: string, sessionId = CHILD_SESSION) {
+  return {
+    workspacePath: WORKSPACE,
+    sessionId,
+    writeOnly: true as const,
+    options: {},
+    childOf: {
+      parentSessionId: SESSION,
+      parentWriteLeaseId,
+      kind: "fork" as const,
+    },
+  };
+}
+
+function sendText(commandId: string, sessionId = SESSION) {
+  return {
+    workspacePath: WORKSPACE,
+    envelope: {
+      workspace: { workspacePath: WORKSPACE, workspaceKey: WORKSPACE },
+      commandId,
+      clientId: "client",
+      sessionId,
+      type: "sendText" as const,
+      payload: { text: "write" },
+      issuedAt: 1,
+    },
+  };
+}
+
+function makeWireFrame(subscriptionId: string, logicalFrameOrdinal = 1) {
   return {
     wireVersion: V4_WIRE_PROTOCOL_VERSION,
     kind: "complete" as const,
     deliveryKind: "online" as const,
-    logicalFrameId: `frame-${subscriptionId}`,
-    logicalFrameOrdinal: 1,
-    topic,
+    logicalFrameId: `frame-${subscriptionId}-${logicalFrameOrdinal}`,
+    logicalFrameOrdinal,
+    topic: `conversation/${SESSION}`,
     subscriptionId,
     frame: { stub: true },
   };
@@ -263,6 +325,12 @@ function makeWireFrame(subscriptionId: string, topic = `conversation/${SESSION}`
 
 function messagesOfType(child: FakeHostProcess, type: string): Array<Record<string, unknown>> {
   return child.mainToHost.filter(
+    (message) => (message as { type?: string }).type === type,
+  ) as Array<Record<string, unknown>>;
+}
+
+function hostMessagesOfType(child: FakeHostProcess, type: string): Array<Record<string, unknown>> {
+  return child.hostToMain.filter(
     (message) => (message as { type?: string }).type === type,
   ) as Array<Record<string, unknown>>;
 }
@@ -297,11 +365,76 @@ test("sessionResident takeover protocol schemas validate strictly", () => {
   );
 });
 
+test("concurrent writes before subscription acquire one owner without creating observer leases", async () => {
+  const hub = new SessionResidentHub();
+  const hostA = createHostNode(hub, "host-a", 101);
+  const hostB = createHostNode(hub, "host-b", 202);
+  const [first, second] = await Promise.allSettled([
+    hostA.wrapped.sendConversationCommandV4(sendText("first")),
+    hostB.wrapped.sendConversationCommandV4(sendText("second")),
+  ]);
+  assert.equal(first.status, "fulfilled");
+  assert.equal(first.value.status, "accepted");
+  assert.equal(second.status, "rejected");
+  assert.equal(second.reason.code, "sessionResidentReadonly");
+  assert.equal(hub.describeSession(SESSION)?.ownerHostId, "host-a");
+  assert.deepEqual(hub.describeSession(SESSION)?.readonlyLeaseIds, []);
+  assert.equal(hostA.agent.subscribeCalls.length, 0);
+  assert.equal(hostB.agent.subscribeCalls.length, 0);
+  assert.equal(hostB.agent.calls.some((call) => call.method === "sendConversationCommandV4"), false);
+  assert.equal(messagesOfType(hostA.child, SessionResidentMessageTypes.OwnerSubscribe).length, 0);
+});
+
+test("readonly attachment blocks every session write entrance before local base", async () => {
+  const hub = new SessionResidentHub();
+  const hostA = createHostNode(hub, "host-a", 101);
+  const hostB = createHostNode(hub, "host-b", 202);
+  await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a"));
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-b"));
+
+  const target = { workspacePath: WORKSPACE, sessionId: SESSION };
+  const writes: Array<[string, () => Promise<unknown>]> = [
+    ["createSession", () => hostB.wrapped.createSession(target as never)],
+    ["resumeSession", () => hostB.wrapped.resumeSession(target as never)],
+    ["sendConversationCommandV4", () => hostB.wrapped.sendConversationCommandV4(sendText("readonly-command"))],
+    ["attachmentBeginV4", () => hostB.wrapped.attachmentBeginV4(target as never)],
+    ["attachmentChunkV4", () => hostB.wrapped.attachmentChunkV4(target as never)],
+    ["attachmentCommitV4", () => hostB.wrapped.attachmentCommitV4(target as never)],
+    ["attachmentAbortV4", () => hostB.wrapped.attachmentAbortV4(target as never)],
+    ["sendPrompt", () => hostB.wrapped.sendPrompt(target as never)],
+    ["compactSession", () => hostB.wrapped.compactSession(target as never)],
+    ["goalSession", () => hostB.wrapped.goalSession(target as never)],
+    ["setModel", () => hostB.wrapped.setModel(target as never)],
+    ["setThoughtLevel", () => hostB.wrapped.setThoughtLevel(target as never)],
+    ["setMode", () => hostB.wrapped.setMode(target as never)],
+    ["ensureSessionReady", () => hostB.wrapped.ensureSessionReady(target)],
+    ["stopSessionRuntime", () => hostB.wrapped.stopSessionRuntime(target)],
+    ["restartSessionRuntime", () => hostB.wrapped.restartSessionRuntime(target)],
+    ["closeSession", () => hostB.wrapped.closeSession(target)],
+    [
+      "executeSessionDeletion",
+      () => hostB.wrapped.executeSessionDeletion!({ workspace: { workspacePath: WORKSPACE }, sessionId: SESSION } as never),
+    ],
+  ];
+
+  for (const [method, operation] of writes) {
+    await assert.rejects(operation, /fault\.sessionResident\.readonly/);
+    assert.equal(
+      hostB.agent.calls.some((call) => call.method === method),
+      false,
+      `${method} must not reach the readonly Host base`,
+    );
+  }
+
+  await hostB.wrapped.setConnectionFlowStateV4({ workspacePath: WORKSPACE, state: "saturated" } as never);
+  assert.equal(hostB.agent.calls.some((call) => call.method === "setConnectionFlowStateV4"), false);
+});
+
 test("detached owner takeover atomically transfers ownership; old owner stops writing/forwarding; new owner goes local", async () => {
   const rootDir = mkdtempSync(join(tmpdir(), "zcode-session-takeover-"));
   try {
     const hub = new SessionResidentHub({ registryRootDir: rootDir });
-    const hostA = createHostNode(hub, "host-a", 101);
+    const hostA = createHostNode(hub, "host-a", 101, { releaseIdle: async () => true });
     const hostB = createHostNode(hub, "host-b", 202);
     await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a") as never);
     await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-b") as never);
@@ -323,6 +456,10 @@ test("detached owner takeover atomically transfers ownership; old owner stops wr
     assert.equal(outcome.mode, "owner");
     assert.equal(outcome.ownerHostId, "host-b");
     assert.equal(outcome.previousOwnerHostId, "host-a");
+    assert.equal(hostA.releaseCalls.length, 1);
+    assert.equal(hostA.releaseCalls[0]?.base, hostA.agent.base);
+    assert.deepEqual(hostA.releaseCalls[0]?.params, TARGET);
+    assert.equal(await hostA.wrapped.getSessionAccess?.(TARGET), "unavailable");
 
     const after = hub.describeSession(SESSION);
     assert.equal(after?.ownerHostId, "host-b");
@@ -338,19 +475,7 @@ test("detached owner takeover atomically transfers ownership; old owner stops wr
 
     // 旧 owner 已撤销写能力：写命令/写方法失败关闭，不落到 Host A 本地 base。
     await assert.rejects(
-      () =>
-        hostA.wrapped.sendConversationCommandV4({
-          workspacePath: WORKSPACE,
-          envelope: {
-            workspace: { workspacePath: WORKSPACE },
-            commandId: "cmd-old",
-            clientId: "client",
-            sessionId: SESSION,
-            type: "sendText",
-            payload: { text: "double-write" },
-            issuedAt: 1,
-          },
-        } as never),
+      () => hostA.wrapped.sendConversationCommandV4(sendText("cmd-old")),
       /fault\.sessionResident\.ownerRevoked/,
     );
     await assert.rejects(
@@ -369,10 +494,20 @@ test("detached owner takeover atomically transfers ownership; old owner stops wr
       false,
     );
     // 旧 owner 停止转发该会话的只读帧（ownerLeases 清空 + lease 已摘除）。
-    hostA.agent.emitFrame(WORKSPACE, makeWireFrame("sub-2", `conversation/${SESSION}#old`));
+    hostA.agent.emitFrame(WORKSPACE, makeWireFrame("sub-2", 2));
     assert.equal(framesAtB.length, 1);
     // 旧 owner 为只读订阅建立的 base 订阅被退订，避免残留订阅。
     assert.equal(hostA.agent.unsubscribeCalls.length, 1);
+
+    // 旧只读订阅不会原地升级，按新归属显式重新订阅，不能改变刚授予的写租约。
+    assert.equal(hostB.agent.subscribeCalls.length, 0);
+    const reSubscribe = await hostB.wrapped.subscribeConversationV4(
+      trustedSubscribeParams(SESSION, "conn-b2"),
+    );
+    assert.ok(reSubscribe.ack.subscriptionId);
+    assert.equal(hostB.agent.subscribeCalls.length, 1);
+    assert.equal(await hostB.wrapped.getSessionAccess?.(TARGET), "owner");
+    assert.equal(hub.describeSession(SESSION)?.writeLeaseId, after?.writeLeaseId);
 
     // 新 owner 包装器退出只读态：写命令/写方法走 Host B 本地 base，查询也走本地。
     await hostB.wrapped.setModel({
@@ -387,22 +522,321 @@ test("detached owner takeover atomically transfers ownership; old owner stops wr
     } as never);
     assert.equal((lifecycle as { state?: string } | null)?.state, "ready");
     assert.equal(hostB.agent.calls.some((call) => call.method === "getSessionLifecycle"), true);
-
-    // 新 owner 显式重新 subscribe 走 owner acquire + 本地 base（不复制旧投影/不重复接管）。
-    const reSubscribe = await hostB.wrapped.subscribeConversationV4(
-      trustedSubscribeParams(SESSION, "conn-b2") as never,
-    );
-    assert.ok(reSubscribe.ack.subscriptionId);
-    assert.equal(hostB.agent.subscribeCalls.length, 1);
     assert.equal(hub.describeSession(SESSION)?.ownerHostId, "host-b");
+    assert.equal(hostA.releaseCalls.length, 1);
   } finally {
     rmSync(rootDir, { recursive: true, force: true });
   }
 });
 
-test("active owner rejects takeover; busy detached owner rejects and leaves ownership unchanged", async () => {
+test("owner bridge keeps the inherited child relation across an ordinary reacquire", async () => {
   const hub = new SessionResidentHub();
   const hostA = createHostNode(hub, "host-a", 101);
+
+  const parentGrant = await hostA.bridge.acquire({
+    ...TARGET,
+    writeOnly: true,
+    options: {},
+  });
+  assert.equal(parentGrant.mode, "owner");
+  if (parentGrant.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(parentGrant.owner);
+
+  const childGrant = await hostA.bridge.acquire(childAcquire(parentGrant.owner.writeLeaseId));
+  assert.equal(childGrant.mode, "owner");
+  if (childGrant.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(childGrant.owner);
+
+  // 普通重试不携带 childOf；它只能复用当前 binding generation，不能把 child 变成冷会话。
+  const ordinaryAgain = await hostA.bridge.acquire({
+    ...CHILD_TARGET,
+    writeOnly: true,
+    options: {},
+  });
+  assert.equal(ordinaryAgain.mode, "owner");
+  if (ordinaryAgain.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(ordinaryAgain.owner);
+  assert.equal(ordinaryAgain.owner, childGrant.owner);
+  assert.equal(
+    hostA.bridge.localOwner(CHILD_TARGET, CHILD_SESSION),
+    childGrant.owner,
+  );
+  assert.equal(hub.describeSession(CHILD_SESSION)?.ownerHostId, "host-a");
+  assert.equal(
+    hub.describeSession(CHILD_SESSION)?.writeLeaseId,
+    childGrant.owner.writeLeaseId,
+  );
+});
+
+test("parent takeover releases the child tree first and clears old-host child routes", async () => {
+  const releaseOrder: string[] = [];
+  const childReleaseStarted = Promise.withResolvers<void>();
+  const allowChildRelease = Promise.withResolvers<void>();
+  const hub = new SessionResidentHub();
+  const hostA = createHostNode(hub, "host-a", 101, {
+    releaseIdle: async (params) => {
+      releaseOrder.push(params.sessionId);
+      if (params.sessionId === CHILD_SESSION) {
+        childReleaseStarted.resolve();
+        await allowChildRelease.promise;
+      }
+      return true;
+    },
+  });
+  const hostB = createHostNode(hub, "host-b", 202);
+
+  const parentGrant = await hostA.bridge.acquire({ ...TARGET, writeOnly: true, options: {} });
+  assert.equal(parentGrant.mode, "owner");
+  if (parentGrant.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(parentGrant.owner);
+  const childGrant = await hostA.bridge.acquire(childAcquire(parentGrant.owner.writeLeaseId));
+  assert.equal(childGrant.mode, "owner");
+  if (childGrant.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(childGrant.owner);
+  // 证明普通 acquire 不会丢掉 LocalOwner 的父联系。
+  const childRetry = await hostA.bridge.acquire({ ...CHILD_TARGET, writeOnly: true, options: {} });
+  assert.equal(childRetry.mode, "owner");
+  if (childRetry.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(childRetry.owner);
+
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-parent"));
+  await hostB.wrapped.subscribeConversationV4(
+    trustedSubscribeParams(CHILD_SESSION, "conn-child"),
+  );
+  assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
+
+  const takeover = hostB.bridge.takeover(TARGET);
+  await childReleaseStarted.promise;
+  // 整棵树在 child releaseIdle 期间都已封写，不能让 parent 继续进新请求。
+  await assert.rejects(
+    () => hostA.wrapped.sendConversationCommandV4(sendText("parent-during-child-release")),
+    (error: Error & { code?: string }) => error.code === "sessionResidentTakeoverInProgress",
+  );
+  await assert.rejects(
+    () => hostA.wrapped.sendConversationCommandV4(sendText("child-during-release", CHILD_SESSION)),
+    (error: Error & { code?: string }) => error.code === "sessionResidentTakeoverInProgress",
+  );
+  const childBefore = hub.describeSession(CHILD_SESSION)!;
+  assert.equal(hub.resolveExecutionHost({ workspacePath: WORKSPACE, targetTaskId: CHILD_SESSION }), undefined);
+  assert.equal(hub.conflictingRunOwner("host-a", WORKSPACE, CHILD_SESSION), "host-a");
+  await assert.rejects(hostA.bridge.acquire(childAcquire(parentGrant.owner.writeLeaseId, "late-child")),
+    { code: "sessionResidentTakeoverInProgress" });
+  assert.equal(hub.describeSession("late-child"), undefined);
+  assert.deepEqual(hub.describeSession(CHILD_SESSION), childBefore);
+  allowChildRelease.resolve();
+  const outcome = await takeover;
+  assert.equal(outcome.mode, "owner");
+  assert.deepEqual(releaseOrder, [CHILD_SESSION, SESSION]);
+  assert.equal(hub.describeSession(CHILD_SESSION), undefined);
+  assert.equal(hub.describeSession(SESSION)?.ownerHostId, "host-b");
+  assert.equal(hostA.bridge.localOwner(TARGET, SESSION), undefined);
+  assert.equal(hostA.bridge.localOwner(CHILD_TARGET, CHILD_SESSION), undefined);
+  assert.equal(hostA.bridge.isOwnerRevoked(TARGET, SESSION), true);
+  assert.equal(hostA.bridge.isOwnerRevoked(CHILD_TARGET, CHILD_SESSION), true);
+  assert.equal(await hostA.wrapped.getSessionAccess?.(TARGET), "unavailable");
+  assert.equal(
+    await hostA.wrapped.getSessionAccess?.(CHILD_TARGET),
+    "unavailable",
+  );
+  // B 只接管父代，原 child 观察者必须失效且继续拒写，不能静默升级。
+  assert.equal(await hostB.wrapped.getSessionAccess?.(CHILD_TARGET), "unavailable");
+  assert.equal(hostB.bridge.isReadonlySession(CHILD_TARGET, CHILD_SESSION), true);
+  assert.equal(messagesOfType(hostB.child, SessionResidentMessageTypes.ReadonlyUnavailable)
+    .filter((message) => message.sessionId === CHILD_SESSION && message.reason === "owner-takeover").length, 1);
+  assert.equal(hub.resolveExecutionHost({ workspacePath: WORKSPACE, targetTaskId: CHILD_SESSION }), undefined);
+  await assert.rejects(hostB.wrapped.ensureSessionReady(CHILD_TARGET), { code: "sessionResidentReadonly" });
+  assert.equal(hostA.agent.unsubscribeCalls.length, 2);
+
+  // Main 只收到父 takeover 成功；child 的本地清理不能抢先伪造成功回执。
+  const ownerResults = hostMessagesOfType(hostA.child, SessionResidentMessageTypes.OwnerTakeoverResult);
+  assert.equal(ownerResults.filter((message) => message["ok"] === true).length, 1);
+  assert.equal(
+    hostMessagesOfType(hostA.child, SessionResidentMessageTypes.OwnerRelease)
+      .some((message) => message["sessionId"] === CHILD_SESSION),
+    false,
+  );
+  for (const [sessionId, target] of [[SESSION, TARGET], [CHILD_SESSION, CHILD_TARGET]] as const) {
+    await assert.rejects(
+      () => hostA.wrapped.sendConversationCommandV4(sendText(`old-${sessionId}`, sessionId)),
+      (error: Error & { code?: string }) => error.code === "sessionResidentOwnerRevoked",
+    );
+    assert.equal(
+      hostA.agent.calls.some(
+        (call) => call.method === "sendConversationCommandV4" &&
+          (call.params as { envelope?: { sessionId?: string } }).envelope?.sessionId === target.sessionId,
+      ),
+      false,
+    );
+  }
+});
+
+for (const [failure, lifecycleState] of [
+  ["busy", "stopping"],
+  ["unknown", "faulted"],
+] as const) {
+  test(`child ${failure} blocks parent takeover without revoking the old tree`, async () => {
+    const releaseOrder: string[] = [];
+    const hub = new SessionResidentHub();
+    const hostA = createHostNode(hub, "host-a", 101, {
+      releaseIdle: async (params) => {
+        releaseOrder.push(params.sessionId);
+        if (params.sessionId === CHILD_SESSION) {
+          if (failure === "busy") return false;
+          throw new Error("child release state is unknown");
+        }
+        return true;
+      },
+    });
+    const hostB = createHostNode(hub, "host-b", 202);
+
+    const parentGrant = await hostA.bridge.acquire({ ...TARGET, writeOnly: true, options: {} });
+    assert.equal(parentGrant.mode, "owner");
+    if (parentGrant.mode !== "owner") return;
+    hostA.bridge.noteLocalOwner(parentGrant.owner);
+    const childGrant = await hostA.bridge.acquire(childAcquire(parentGrant.owner.writeLeaseId));
+    assert.equal(childGrant.mode, "owner");
+    if (childGrant.mode !== "owner") return;
+    hostA.bridge.noteLocalOwner(childGrant.owner);
+
+    // stopping/faulted 只是生命周期事实，不能冒充 releaseIdle 的成功证明。
+    hostA.agent.emitLifecycle(WORKSPACE, { sessionId: CHILD_SESSION, state: lifecycleState });
+    assert.equal(hostA.bridge.localOwner(CHILD_TARGET, CHILD_SESSION), childGrant.owner);
+    await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-parent"));
+    assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
+    const parentBefore = hub.describeSession(SESSION);
+    const childBefore = hub.describeSession(CHILD_SESSION);
+
+    await assert.rejects(
+      () => hostB.bridge.takeover(TARGET),
+      (error: Error & { code?: string }) => error.code === "sessionResidentOwnerBusy",
+    );
+    assert.deepEqual(releaseOrder, [CHILD_SESSION]);
+    assert.deepEqual(hub.describeSession(SESSION), parentBefore);
+    assert.deepEqual(hub.describeSession(CHILD_SESSION), childBefore);
+    assert.equal(hostA.bridge.localOwner(CHILD_TARGET, CHILD_SESSION), childGrant.owner);
+    assert.equal(
+      hostMessagesOfType(hostA.child, SessionResidentMessageTypes.OwnerTakeoverResult)
+        .some((message) => message["ok"] === true),
+      false,
+    );
+
+    // 失败只解除封写占位，不得把旧 Host 留成“不能写但仍持有物理 Runtime”的半状态。
+    await assert.rejects(hostA.wrapped.ensureSessionReady(CHILD_TARGET), { code: "sessionResidentHostUnavailable" });
+    const result = await hostA.internal.sendConversationCommandV4(
+      sendText(`child-after-${failure}`, CHILD_SESSION),
+    );
+    assert.equal(result.status, "accepted");
+  });
+}
+
+test("inherited child cannot be taken over alone and can still close independently", async () => {
+  const releaseCalls: string[] = [];
+  const hub = new SessionResidentHub();
+  const hostA = createHostNode(hub, "host-a", 101, {
+    releaseIdle: async (params) => {
+      releaseCalls.push(params.sessionId);
+      throw new Error("standalone child takeover must not release the parent");
+    },
+  });
+  const hostB = createHostNode(hub, "host-b", 202);
+
+  const parentGrant = await hostA.bridge.acquire({ ...TARGET, writeOnly: true, options: {} });
+  assert.equal(parentGrant.mode, "owner");
+  if (parentGrant.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(parentGrant.owner);
+  const childGrant = await hostA.bridge.acquire(childAcquire(parentGrant.owner.writeLeaseId));
+  assert.equal(childGrant.mode, "owner");
+  if (childGrant.mode !== "owner") return;
+  hostA.bridge.noteLocalOwner(childGrant.owner);
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(CHILD_SESSION, "conn-child"));
+  assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
+
+  await assert.rejects(
+    () => hostB.bridge.takeover(CHILD_TARGET),
+    (error: Error & { code?: string }) => error.code === "sessionResidentTakeoverRejected",
+  );
+  assert.deepEqual(releaseCalls, []);
+  await assert.rejects(hostA.wrapped.closeSession(CHILD_TARGET), { code: "sessionResidentHostUnavailable" });
+  await hostA.internal.sendConversationCommandV4(sendText("child-before-close", CHILD_SESSION));
+
+  await hostA.internal.closeSession(CHILD_TARGET);
+  assert.equal(hostA.bridge.localOwner(CHILD_TARGET, CHILD_SESSION), undefined);
+  assert.notEqual(hostA.bridge.localOwner(TARGET, SESSION), undefined);
+  assert.equal(hub.describeSession(CHILD_SESSION), undefined);
+  assert.equal(hub.describeSession(SESSION)?.ownerHostId, "host-a");
+  assert.equal(
+    hostMessagesOfType(hostA.child, SessionResidentMessageTypes.OwnerUnavailable)
+      .filter((message) => message["sessionId"] === CHILD_SESSION).length,
+    1,
+  );
+  assert.equal(
+    hostMessagesOfType(hostA.child, SessionResidentMessageTypes.OwnerUnavailable)
+      .some((message) => message["sessionId"] === SESSION),
+    false,
+  );
+});
+
+for (const operation of ["close", "delete"] as const) {
+  test(`parent ${operation} fences the child before success and lets Main cascade`, async () => {
+    const closeStarted = Promise.withResolvers<void>();
+    const allowClose = Promise.withResolvers<void>();
+    const hub = new SessionResidentHub();
+    const hostA = createHostNode(hub, "host-a", 101, {
+      releaseIdle: async ({ sessionId }) => sessionId === CHILD_SESSION || sessionId === "grandchild",
+      beforeClose: async () => {
+        closeStarted.resolve();
+        await allowClose.promise;
+      },
+    });
+    const observer = createHostNode(hub, "host-b", 202);
+
+    const parentGrant = await hostA.bridge.acquire({ ...TARGET, writeOnly: true, options: {} });
+    assert.equal(parentGrant.mode, "owner");
+    if (parentGrant.mode !== "owner") return;
+    hostA.bridge.noteLocalOwner(parentGrant.owner);
+    const childGrant = await hostA.bridge.acquire(childAcquire(parentGrant.owner.writeLeaseId));
+    assert.equal(childGrant.mode, "owner");
+    if (childGrant.mode !== "owner") return;
+    hostA.bridge.noteLocalOwner(childGrant.owner);
+    const grandchild = await hostA.bridge.acquire({
+      ...childAcquire(childGrant.owner.writeLeaseId, "grandchild"),
+      childOf: { parentSessionId: CHILD_SESSION, parentWriteLeaseId: childGrant.owner.writeLeaseId, kind: "selection_side_chat" },
+    });
+    assert.equal(grandchild.mode, "owner");
+    if (grandchild.mode !== "owner") return;
+    hostA.bridge.noteLocalOwner(grandchild.owner);
+    await observer.wrapped.subscribeConversationV4(trustedSubscribeParams("grandchild"));
+
+    const close = operation === "close"
+      ? hostA.internal.closeSession(TARGET)
+      : hostA.internal.executeSessionDeletion!({
+          workspace: { workspacePath: WORKSPACE },
+          sessionId: SESSION,
+        } as never);
+    await closeStarted.promise;
+    assert.deepEqual(hostA.releaseCalls.map(({ params }) => params.sessionId), ["grandchild", CHILD_SESSION]);
+    assert.equal(hostA.bridge.localOwner(TARGET, SESSION), undefined);
+    assert.equal(hostA.bridge.localOwner(CHILD_TARGET, CHILD_SESSION), undefined);
+    await assert.rejects(
+      () => hostA.wrapped.sendConversationCommandV4(sendText(`during-${operation}`, CHILD_SESSION)),
+      (error: Error & { code?: string }) => error.code === "sessionResidentTakeoverInProgress",
+    );
+
+    allowClose.resolve();
+    await close;
+    assert.equal(hub.describeSession(SESSION), undefined);
+    assert.equal(hub.describeSession(CHILD_SESSION), undefined);
+    assert.equal(hub.describeSession("grandchild"), undefined);
+    assert.equal(await observer.wrapped.getSessionAccess?.({ ...TARGET, sessionId: "grandchild" }), "unavailable");
+    const unavailable = hostMessagesOfType(hostA.child, SessionResidentMessageTypes.OwnerUnavailable);
+    assert.equal(unavailable.filter((message) => message["sessionId"] === SESSION).length, 1);
+    assert.equal(unavailable.some((message) => message["sessionId"] === CHILD_SESSION), false);
+  });
+}
+
+test("active owner rejects takeover; busy detached owner rejects and leaves ownership unchanged", async () => {
+  const hub = new SessionResidentHub();
+  const hostA = createHostNode(hub, "host-a", 101, { releaseIdle: async () => false });
   const hostB = createHostNode(hub, "host-b", 202);
   const hostC = createHostNode(hub, "host-c", 303);
   await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a") as never);
@@ -423,6 +857,8 @@ test("active owner rejects takeover; busy detached owner rejects and leaves owne
   assert.equal(unchangedActive?.ownerHostId, "host-a");
   assert.equal(unchangedActive?.writeLeaseId, before?.writeLeaseId);
   assert.equal(unchangedActive?.readonlyLeaseIds.length, 1);
+  assert.equal(hostA.releaseCalls.length, 0);
+  assert.equal(messagesOfType(hostA.child, SessionResidentMessageTypes.OwnerTakeoverRequest).length, 0);
 
   // 只读订阅者写边界仍生效；owner 自己照常本地写。
   await assert.rejects(
@@ -446,9 +882,25 @@ test("active owner rejects takeover; busy detached owner rejects and leaves owne
     framesAtB.push(frame);
   });
 
+  assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
+  // 即使会话和 Host 相同，旧租约的接管请求也不能触发当前 Worker 释放。
+  const staleReply = once(hostA.child, "message");
+  hostA.child.postMessage(sessionResidentMessageSchema.parse({
+    type: SessionResidentMessageTypes.OwnerTakeoverRequest,
+    requestId: "stale-owner-request",
+    ...TARGET,
+    writeLeaseId: "write-stale",
+    reason: "owner-window-detached",
+  }));
+  const reply = sessionResidentMessageSchema.parse((await staleReply)[0]);
+  assert.equal(reply.type, SessionResidentMessageTypes.OwnerTakeoverResult);
+  assert.equal(reply.requestId, "stale-owner-request");
+  assert.equal(reply.ok, false);
+  assert.equal(reply.code, "sessionResidentOwnerRevoked");
+  assert.equal(hostA.releaseCalls.length, 0);
+
   // detach 后 owner 仍处于 starting 活跃执行：握手拒绝且原 owner/订阅不变、帧继续转发。
   hostA.agent.lifecycle.state = "starting";
-  assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
   await assert.rejects(
     () => hostB.bridge.takeover({ workspacePath: WORKSPACE, sessionId: SESSION }),
     (error: Error & { code?: string }) => error.code === "sessionResidentOwnerBusy",
@@ -457,7 +909,7 @@ test("active owner rejects takeover; busy detached owner rejects and leaves owne
   assert.equal(unchangedBusy?.ownerHostId, "host-a");
   assert.equal(unchangedBusy?.writeLeaseId, before?.writeLeaseId);
   assert.equal(unchangedBusy?.readonlyLeaseIds.length, 1);
-  const frame = makeWireFrame("sub-2", `conversation/${SESSION}#after-fail`);
+  const frame = makeWireFrame("sub-2");
   hostA.agent.emitFrame(WORKSPACE, frame);
   assert.deepEqual(framesAtB, [frame]);
   // 失败不撤销旧 owner 写能力。
@@ -468,10 +920,146 @@ test("active owner rejects takeover; busy detached owner rejects and leaves owne
   } as never);
 });
 
+for (const [failure, options] of [
+  ["missing capability", {}],
+  ["busy", { releaseIdle: async () => false }],
+  ["disconnected", { releaseIdle: async () => { throw new Error("worker disconnected"); } }],
+] as const) {
+  test(`ready is not idle: ${failure} preserves the owner, observer and write lease`, async () => {
+    const hub = new SessionResidentHub();
+    const hostA = createHostNode(hub, "host-a", 101, options);
+    const hostB = createHostNode(hub, "host-b", 202);
+    const target = { ...TARGET, workspaceIdentity: "workspace-a" };
+    await hostA.wrapped.subscribeConversationV4({ ...trustedSubscribeParams(), ...target });
+    const { ack } = await hostB.wrapped.subscribeConversationV4({ ...trustedSubscribeParams(), ...target });
+    assert.equal((await hostB.wrapped.getSessionLifecycle(target))?.state, "ready");
+    assert.equal(Reflect.get(hostA.wrapped, "releaseIdleSessionForTakeover"), undefined);
+    assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
+    const before = hub.describeSession(SESSION);
+    await assert.rejects(
+      () => hostB.wrapped.takeoverSessionOwnership!(target),
+      { code: "sessionResidentOwnerBusy" },
+    );
+    if (failure !== "missing capability") {
+      assert.equal(hostA.releaseCalls.length, 1);
+      assert.equal(hostA.releaseCalls[0]?.base, hostA.agent.base);
+      assert.deepEqual(hostA.releaseCalls[0]?.params, target);
+    }
+    assert.deepEqual(hub.describeSession(SESSION), before);
+    assert.equal(await hostB.wrapped.getSessionAccess?.(target), "readonly");
+    assert.equal(hostA.agent.unsubscribeCalls.length, 0);
+    assert.equal(hostA.agent.calls.some((call) => call.method === "stopSessionRuntime"), false);
+    assert.equal(hostB.agent.subscribeCalls.length, 0);
+    await assert.rejects(() => hostB.wrapped.ensureSessionReady(target), /fault\.sessionResident\.readonly/);
+    await hostA.wrapped.ensureSessionReady(target);
+    assert.equal(hostA.agent.calls.some((call) => call.method === "ensureSessionReady"), true);
+    const frames: unknown[] = [];
+    const listener = hostB.wrapped.onDynamicConversationFrame(target)((frame) => frames.push(frame));
+    const frame = makeWireFrame(ack.subscriptionId);
+    hostA.agent.emitFrame(target.workspaceIdentity, frame);
+    assert.deepEqual(frames, [frame]);
+    listener.dispose();
+  });
+}
+
+test("an in-flight command blocks takeover; idle release fences old writes and elects one requester", async () => {
+  const commandStarted = Promise.withResolvers<void>();
+  const commandAck = Promise.withResolvers<void>();
+  const releaseStarted = Promise.withResolvers<void>();
+  const releaseResult = Promise.withResolvers<boolean>();
+  const hub = new SessionResidentHub();
+  const hostA = createHostNode(hub, "host-a", 101, {
+    beforeCommandAck: () => {
+      commandStarted.resolve();
+      return commandAck.promise;
+    },
+    releaseIdle: () => {
+      releaseStarted.resolve();
+      return releaseResult.promise;
+    },
+  });
+  const hostB = createHostNode(hub, "host-b", 202);
+  const hostC = createHostNode(hub, "host-c", 303);
+  await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a"));
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-b"));
+  await hostC.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-c"));
+
+  // 已进入 base、尚未收到回执的命令先赢；此时不能让 CLI 开始释放。
+  const oldWrite = hostA.wrapped.sendConversationCommandV4(sendText("already-running"));
+  await commandStarted.promise;
+  assert.equal(hub.detachHostWindowIfRetained(101)?.hostId, "host-a");
+  const before = hub.describeSession(SESSION);
+  await assert.rejects(
+    () => hostB.wrapped.takeoverSessionOwnership!(TARGET),
+    { code: "sessionResidentOwnerBusy" },
+  );
+  assert.equal(hostA.releaseCalls.length, 0);
+  assert.deepEqual(hub.describeSession(SESSION), before);
+  commandAck.resolve();
+  assert.equal((await oldWrite).status, "accepted");
+
+  // 反向竞争：先封写并等待执行端确认，只能有一次释放、一个准入的接管者。
+  const takeover = hostB.wrapped.takeoverSessionOwnership!(TARGET);
+  await releaseStarted.promise;
+  assert.equal(hub.rebindHostWindow("host-a", 404), false);
+  assert.equal(await hostA.wrapped.getSessionAccess?.(TARGET), "unavailable");
+  // 原 Worker 释放本身会发 stopping；该事件不是确认，不能先摘除原租约或终止握手。
+  hostA.agent.emitLifecycle(WORKSPACE, { sessionId: SESSION, state: "stopping" });
+  assert.deepEqual(hub.describeSession(SESSION), before);
+  await assert.rejects(
+    () => hostA.wrapped.sendConversationCommandV4(sendText("after-fence")),
+    { code: "sessionResidentTakeoverInProgress" },
+  );
+  await assert.rejects(
+    () => hostC.wrapped.takeoverSessionOwnership!(TARGET),
+    { code: "sessionResidentTakeoverInProgress" },
+  );
+  assert.equal(hostA.agent.calls.filter((call) => call.method === "sendConversationCommandV4").length, 1);
+  assert.equal(hostA.releaseCalls.length, 1);
+  assert.equal(hostA.agent.unsubscribeCalls.length, 0);
+
+  // 旧请求的迟到成功、错误 Host 回传的正确 requestId 均不能完成当前握手。
+  const requests = messagesOfType(hostA.child, SessionResidentMessageTypes.OwnerTakeoverRequest);
+  assert.equal(requests.length, 2);
+  const [previous, current] = requests;
+  assert.notEqual(previous?.["requestId"], current?.["requestId"]);
+  assert.equal(current?.["writeLeaseId"], before?.writeLeaseId);
+  const success = (requestId: unknown) => sessionResidentMessageSchema.parse({
+    type: SessionResidentMessageTypes.OwnerTakeoverResult,
+    requestId,
+    ok: true,
+  });
+  hostA.child.hostPostMessage(success(previous?.["requestId"]));
+  hostC.child.hostPostMessage(success(current?.["requestId"]));
+  assert.deepEqual(hub.describeSession(SESSION), before);
+  assert.equal(messagesOfType(hostB.child, SessionResidentMessageTypes.TakeoverResult).length, 1);
+
+  releaseResult.resolve(true);
+  await takeover;
+  const after = hub.describeSession(SESSION);
+  assert.equal(after?.ownerHostId, "host-b");
+  assert.notEqual(after?.writeLeaseId, before?.writeLeaseId);
+  assert.deepEqual(after?.readonlyLeaseIds, []);
+  assert.equal(await hostC.wrapped.getSessionAccess?.(TARGET), "unavailable");
+  assert.equal(await hostA.wrapped.getSessionAccess?.(TARGET), "unavailable");
+  assert.equal(hostB.agent.subscribeCalls.length, 0);
+  await hostB.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "new-owner"));
+  assert.equal(await hostB.wrapped.getSessionAccess?.(TARGET), "owner");
+  assert.equal((await hostB.wrapped.sendConversationCommandV4(sendText("new-write"))).status, "accepted");
+  assert.equal(hostA.releaseCalls.length, 1);
+  hostA.child.hostPostMessage(success(current?.["requestId"]));
+  assert.deepEqual(hub.describeSession(SESSION), after);
+  assert.equal(messagesOfType(hostB.child, SessionResidentMessageTypes.TakeoverResult).length, 2);
+});
+
 test("takeover cleans other readonly leases and settles their pending requests; they can explicitly re-attach", async () => {
   const hub = new SessionResidentHub();
   // 让 owner 的 resync/read 永不回包，验证接管收口 pending。
-  const hostA = createHostNode(hub, "host-a", 101, { holdResync: true, holdReads: true });
+  const hostA = createHostNode(hub, "host-a", 101, {
+    holdResync: true,
+    holdReads: true,
+    releaseIdle: async () => true,
+  });
   const hostB = createHostNode(hub, "host-b", 202);
   const hostC = createHostNode(hub, "host-c", 303);
   await hostA.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-a") as never);
@@ -545,10 +1133,10 @@ test("takeover cleans other readonly leases and settles their pending requests; 
   hostC.wrapped.onDynamicConversationFrame({ workspacePath: WORKSPACE } as never)((frame) => {
     framesAtC.push(frame);
   });
-  await hostC.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-c2") as never);
+  const reattached = await hostC.wrapped.subscribeConversationV4(trustedSubscribeParams(SESSION, "conn-c2"));
   const newLeaseId = hub.describeSession(SESSION)?.readonlyLeaseIds[0];
   assert.ok(newLeaseId);
-  const forwarded = makeWireFrame("sub-new-c", `conversation/${SESSION}#new`);
+  const forwarded = makeWireFrame(reattached.ack.subscriptionId);
   // Host B 新 owner 的 ownerBridge 为 C 的内部可信订阅建立 base 订阅，这里用其 subscriptionId 发帧。
   const ownerSubscribeCalls = hostB.agent.subscribeCalls as Array<Record<string, unknown>>;
   const trustedSubscribe = ownerSubscribeCalls.find((params) => {
@@ -556,11 +1144,8 @@ test("takeover cleans other readonly leases and settles their pending requests; 
     return trusted?.connectionId === `session-resident:${newLeaseId}`;
   });
   assert.ok(trustedSubscribe);
-  // fake 订阅返回序号递增，Host B 自己本地订阅在 takeover 后同步走本地时才有；这里直接找 C lease 对应的 ack 序号。
-  const cSubscriptionId = `sub-${ownerSubscribeCalls.indexOf(trustedSubscribe) + 1}`;
-  hostB.agent.emitFrame(WORKSPACE, { ...forwarded, subscriptionId: cSubscriptionId });
-  assert.equal(framesAtC.length, 1);
-  assert.equal((framesAtC[0] as { subscriptionId?: string }).subscriptionId, cSubscriptionId);
+  hostB.agent.emitFrame(WORKSPACE, forwarded);
+  assert.deepEqual(framesAtC, [forwarded]);
 });
 
 test("pending takeover settles when owner host exits or requester exits and owner consents", () => {

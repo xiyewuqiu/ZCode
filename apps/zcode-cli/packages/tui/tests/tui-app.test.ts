@@ -5,6 +5,7 @@ import React, { act } from "react";
 import { testRender } from "@mbears/opentui-react/test-utils";
 import { getZCodeCopy } from "@zcode/i18n";
 import { TuiApp } from "../src/app.js";
+import { formatEnhancementResultStatus } from "../src/app-prompt-enhance.js";
 import { ZCODE_LOGO_LINES } from "../src/app-empty-transcript.js";
 import { InputPane } from "../src/app-input-pane.js";
 import { InputActiveStatus } from "../src/app-input-status.js";
@@ -71,6 +72,49 @@ test("starts without a runtime readiness system message", { skip: renderSkip }, 
       view?.renderer.destroy();
     });
   }
+});
+
+test("enhancement exposes degraded evidence without inferring an empty workspace", () => {
+  assert.equal(formatEnhancementResultStatus("en-US"), "Prompt enhanced.");
+  const notice = formatEnhancementResultStatus("zh-CN", {
+    indexStatus: "index_disabled", externalRetrievalStatus: "timeout", strippedCitationCount: 1,
+  });
+  assert.match(notice, /索引未启用/);
+  assert.match(notice, /外部检索/);
+  assert.match(notice, /引用/);
+  assert.doesNotMatch(notice, /索引为空/);
+});
+
+test("attachment observations update the transcript and detach on unmount", { skip: renderSkip }, async () => {
+  let publish!: Parameters<NonNullable<TuiOptions["subscribeAttachment"]>>[0];
+  let active = false;
+  const options: TuiOptions = {
+    noColor: true, stderr: process.stderr, stdin: process.stdin, stdout: process.stdout,
+    submitPrompt: async () => assert.fail("observation must not submit"),
+    subscribeAttachment(listener) {
+      publish = listener;
+      active = true;
+      return () => { active = false; };
+    },
+  };
+  let view!: Awaited<ReturnType<typeof testRender>>;
+  await act(async () => {
+    view = await testRender(React.createElement(TuiApp, {
+      copySelection: async () => ({ kind: "empty" }), hasCopyableSelection: () => false,
+      onExit: () => undefined, options,
+    }), { height: 24, width: 100 });
+    await view.renderOnce();
+  });
+  try {
+    await act(async () => {
+      publish({ response: "", mode: "plan", restoredMessages: [{ role: "agent", content: "live answer" }] });
+    });
+    await view.renderOnce();
+    assert.match(view.captureCharFrame(), /live answer/);
+  } finally {
+    await act(async () => { view.renderer.destroy(); });
+  }
+  assert.equal(active, false);
 });
 
 test("places composer selections above the prompt input", () => {

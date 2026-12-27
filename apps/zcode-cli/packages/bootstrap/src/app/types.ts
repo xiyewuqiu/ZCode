@@ -346,6 +346,8 @@ export type SendInputResult =
   | TurnSteerResult;
 
 export interface ResumeOptions {
+  /** 仅持有当前独占预留的历史首次恢复可处理孤立准入，不接收客户端或 trace 声明。 */
+  coldRecoveryOwner?: true;
   abortSignal?: AbortSignal;
   traceContext?: TraceContext;
   onEvent?: (event: SessionEvent) => void | Promise<void>;

@@ -10,12 +10,16 @@ import { serve } from "@hono/node-server";
 import { createNodeWebSocket } from "@hono/node-ws";
 import type { WebSocket } from "ws";
 import {
+  DisposableStore,
   Emitter,
+  Event,
   VSBuffer,
   SocketProtocol,
   ChannelServer,
   ChannelClient,
   LoggingChannelServer,
+  type CancellationToken,
+  type IChannel,
   type ISocket,
 } from "@zcode/rpc";
 import type { TopicResourcePeers } from "@zcode/services/node";
@@ -48,75 +52,112 @@ import { createHostCapabilityStore } from "./hostCapability.js";
 function wrapWebSocket(ws: WebSocket): ISocket {
   const onData = new Emitter<VSBuffer>();
   const onClose = new Emitter<void>();
-  const onEnd = new Emitter<void>();
-
-  ws.on("message", (raw: Buffer | ArrayBuffer | Buffer[]) => {
-    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
-    onData.fire(VSBuffer.wrap(new Uint8Array(buf)));
-  });
-  ws.on("close", () => {
+  let closed = false;
+  const receive = (raw: Buffer | ArrayBuffer | Buffer[]) => {
+    // error 可能早于 close，且 ws 在 CLOSING 期间仍会交付缓冲帧。
+    if (closed || ws.readyState !== ws.OPEN) return;
+    const buf = Array.isArray(raw) ? Buffer.concat(raw) : Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    try {
+      onData.fire(VSBuffer.wrap(buf));
+    } catch (error) {
+      log("RPC frame rejected", error);
+      terminate();
+    }
+  };
+  const seal = () => {
+    if (closed) return;
+    closed = true;
+    ws.off("message", receive);
+    onData.dispose();
     onClose.fire();
-    onEnd.fire();
-  });
-  ws.on("error", () => {
-    onClose.fire();
-    onEnd.fire();
-  });
+    onClose.dispose();
+  };
+  const terminate = () => {
+    seal();
+    if (ws.readyState !== ws.CLOSED) ws.terminate();
+  };
+  ws.on("message", receive);
+  ws.once("close", seal);
+  ws.on("error", terminate);
 
   return {
     onData: onData.event,
     onClose: onClose.event,
-    onEnd: onEnd.event,
+    onEnd: onClose.event,
     write(buffer: VSBuffer) {
-      if (ws.readyState === ws.OPEN) {
-        ws.send(buffer.buffer);
+      if (closed || ws.readyState !== ws.OPEN) return;
+      try {
+        ws.send(buffer.buffer, (error) => { if (error) terminate(); });
+      } catch (error) {
+        terminate();
+        throw error;
       }
     },
     end() {
+      seal();
       ws.close();
     },
     drain() {
       return Promise.resolve();
     },
-    dispose() {
-      ws.close();
-    },
+    dispose: terminate,
   };
 }
 
 const log = (...args: unknown[]) =>
   console.log(formatLogPrefix("zcode-server:http", process.pid), ...args);
 
+function resourceRelay(client: ChannelClient, mapper?: SourceServerWorkspaceIdentityMapper): IChannel {
+  const channel = client.getChannel(TOPIC_RESOURCE_RELAY_CHANNEL);
+  if (!mapper) return channel;
+  // 反向请求属于这个 relay，Desktop 只认 stable identity，不能把 Source 内部 key 直接送回去。
+  return {
+    async call<T>(command: string, args?: unknown, token?: CancellationToken) {
+      const result = await channel.call<T>(command, mapper.mapOutgoing(args), token);
+      return mapper.mapIncoming(result);
+    },
+    listen<T>(event: string, args?: unknown) {
+      return Event.map(channel.listen<T>(event, mapper.mapOutgoing(args)), (value) => mapper.mapIncoming(value));
+    },
+  };
+}
+
 function setupChannelServer(
-  ws: WebSocket,
+  socket: ISocket,
   services: ServiceCollection,
   clientMode: "desktop-continuous" | "web-remote-replayable",
+  resources: DisposableStore,
+  adoptScope: (scope: ReturnType<typeof createZCodeAgentConnectionScope>) => void,
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper,
   resourcePeers?: TopicResourcePeers,
 ) {
-  const socket = wrapWebSocket(ws);
-  const protocol = new SocketProtocol(socket);
-  const rawServer = new ChannelServer(protocol, "server");
+  const protocol = resources.add(new SocketProtocol(socket));
+  // 所有频道和撤销钩子都装配后才发布 Initialize，失败不能留下半条可用连接。
+  const rawServer = resources.add(new ChannelServer(protocol, "server", undefined, true));
   // 用日志中间件包装，统一记录所有 RPC 调用
   const loggedServer = new LoggingChannelServer(rawServer, log);
   const server = workspaceIdentityMapper
     ? new SourceServerWorkspaceIdentityChannelServer(loggedServer, workspaceIdentityMapper)
     : loggedServer;
   const agentService = services.getOptional(IZCodeAgentService);
-  const reverseClient =
-    clientMode === "desktop-continuous" && resourcePeers ? new ChannelClient(protocol) : undefined;
-  const peer = reverseClient
-    ? resourcePeers?.attach(reverseClient.getChannel(TOPIC_RESOURCE_RELAY_CHANNEL))
+  const peer = clientMode === "desktop-continuous" && resourcePeers
+    ? resources.add(resourcePeers.attach(resourceRelay(resources.add(new ChannelClient(protocol)), workspaceIdentityMapper)))
     : undefined;
   const connectionScope = agentService
-    ? createZCodeAgentConnectionScope(peer ? peer.wrapAgent(agentService) : agentService, {
-        connectionId: `server-ws-${randomUUID()}`,
-        clientMode,
-        role: clientMode === "desktop-continuous" ? "trusted-host-relay" : "terminal-client",
-      })
+    ? createZCodeAgentConnectionScope(
+        peer ? peer.wrapAgent(agentService) : agentService,
+        {
+          connectionId: `server-ws-${randomUUID()}`,
+          clientMode,
+          role: clientMode === "desktop-continuous" ? "trusted-host-relay" : "terminal-client",
+        },
+        // 资源代理逐连接创建，写归属必须绑定同一个底层执行服务。
+        agentService,
+      )
     : undefined;
   const overrides = new Map<string, unknown>();
   if (connectionScope) {
+    adoptScope(connectionScope);
     overrides.set(IZCodeAgentService.channelName, connectionScope.service);
   }
   // Provisioning 携带跨 Environment 凭据，只允许 Desktop trusted host 使用；普通 Web
@@ -131,13 +172,11 @@ function setupChannelServer(
       },
     });
   }
-  services.exposeOnChannelServer(server, overrides);
-  socket.onClose(() => {
-    peer?.dispose();
-    reverseClient?.dispose();
-    void connectionScope?.dispose();
-    rawServer.dispose();
-  });
+  // 同一 Agent 也被 Task/Session 捕获，仅覆盖 Agent 频道不能保护这些转调。
+  const scoped = connectionScope ? connectionScope.bindSourceChannels?.(server) : server;
+  if (!scoped) throw new Error("fault.connection.closed");
+  services.exposeOnChannelServer(scoped, overrides);
+  rawServer.ready();
 }
 
 export interface HttpServerOptions {
@@ -324,9 +363,55 @@ export function createHttpServer(
   options: HttpServerOptions = {},
 ) {
   const app = new Hono();
-  const { injectWebSocket, upgradeWebSocket } = createNodeWebSocket({ app });
+  const { injectWebSocket, upgradeWebSocket, wss } = createNodeWebSocket({ app });
   const hostCapabilities = createHostCapabilityStore();
   const listenHost = resolveListenHost(options.host);
+  const attachments = new Set<ISocket>();
+  const draining = new Set<Promise<void>>();
+  let closing: Promise<void> | undefined;
+
+  function attach(ws: WebSocket, mode: "desktop-continuous" | "web-remote-replayable") {
+    // upgrade 和 onOpen 之间也可能开始停服，不能让迟到的握手建立新作用域。
+    if (closing || services.lifecycle !== "open" || ws.readyState !== ws.OPEN) {
+      ws.terminate();
+      return;
+    }
+    const socket = wrapWebSocket(ws);
+    const resources = new DisposableStore();
+    let scope: ReturnType<typeof createZCodeAgentConnectionScope> | undefined;
+    const drain = (current: NonNullable<typeof scope>) => {
+      // dispose 在当前栈撤销写权；退订等待期间先释放通道，不阻塞同 Agent 的其它连接。
+      const cleanup = current.dispose().catch((error) => log("RPC scope cleanup failed", error));
+      draining.add(cleanup);
+      void cleanup.then(() => draining.delete(cleanup));
+    };
+    attachments.add(socket);
+    socket.onClose(() => {
+      if (!attachments.delete(socket)) return;
+      try {
+        if (scope) drain(scope);
+      } finally {
+        resources.dispose();
+      }
+    });
+    try {
+      setupChannelServer(socket, services, mode, resources, (created) => {
+        if (!attachments.has(socket)) {
+          drain(created);
+          throw new Error("fault.connection.closed");
+        }
+        scope = created;
+      }, options.workspaceIdentityMapper, options.topicResourcePeers);
+    } catch (error) {
+      socket.dispose();
+      log("RPC setup failed", error);
+    }
+  }
+
+  app.use("*", async (c, next) => {
+    if (closing || services.lifecycle !== "open") return c.json({ error: "fault.host.draining" }, 503);
+    await next();
+  });
 
   app.get("/api/server-info", (c) => c.json(createServerInfo(options)));
   app.post("/api/rpc-host-capability", (c) => c.json(hostCapabilities.issue()));
@@ -337,25 +422,14 @@ export function createHttpServer(
     "/ws",
     upgradeWebSocket(() => ({
       onOpen(_event, ws) {
-        setupChannelServer(
-          ws.raw as WebSocket,
-          services,
-          "web-remote-replayable",
-          options.workspaceIdentityMapper,
-        );
+        attach(ws.raw as WebSocket, "web-remote-replayable");
       },
     })),
   );
 
   const upgradeTrustedHostWebSocket = upgradeWebSocket(() => ({
     onOpen(_event, ws) {
-      setupChannelServer(
-        ws.raw as WebSocket,
-        services,
-        "desktop-continuous",
-        options.workspaceIdentityMapper,
-        options.topicResourcePeers,
-      );
+      attach(ws.raw as WebSocket, "desktop-continuous");
     },
   }));
   app.use("/ws/host", async (c, next) => {
@@ -441,6 +515,30 @@ export function createHttpServer(
   });
 
   injectWebSocket(server);
+
+  // Node 的 close 不负责已升级的连接。先封住新请求并同步撤权，回调等真实退订和
+  // socket 关闭；零个连接不代表 Agent 空闲，组合仍由传入 services 的宿主拥有。
+  const listener: import("node:net").Server = server;
+  const stopListening = listener.close.bind(listener);
+  listener.close = (callback?: (error?: Error) => void) => {
+    if (!closing) {
+      const stopped = new Promise<void>((resolve, reject) => {
+        stopListening((error?: Error) => error ? reject(error) : resolve());
+      });
+      const socketsClosed = new Promise<void>((resolve, reject) => {
+        wss.close((error) => error ? reject(error) : resolve());
+      });
+      closing = Promise.all([stopped, socketsClosed]).then(async () => {
+        await Promise.all(draining);
+      });
+      void closing.catch((error) => log("HTTP shutdown failed", error));
+      for (const socket of attachments) socket.dispose();
+      // 握手已升级但尚未进入 onOpen 的连接也必须收回。
+      for (const ws of wss.clients) if (ws.readyState === ws.OPEN) ws.terminate();
+    }
+    if (callback) void closing.then(() => callback(), callback);
+    return listener;
+  };
 
   return server;
 }

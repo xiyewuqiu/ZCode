@@ -1,22 +1,8 @@
 /**
- * 启动阶段埋点（Wave 0.3，docs/specs/desktop-agent-evolution.md §5）。
- *
- * 只做一件事：把五个启动阶段按**同一时间轴**写成结构化日志行，供 docs/performance/startup-stages.md
- * 里的基线脚本解析。没有遥测后端、没有 IPC 协议改动、也没有同步 IO：
- * 每个阶段只在首次达成时算一次 Date.now() 并交给既有的 main logger（异步批量落盘）。
- *
- * 五个阶段：
- *   appReady  → main `app.whenReady`（desktopLaunchMarks 已有 T2）
- *   hostReady → 窗口 Host 上报本地数据库/服务初始化完成（DatabaseStartupState.phase === "ready"）
- *   agentReady→ Host 上报 Agent 首次通过模型执行门禁（HostResponseTypes.AgentProcessReady）
- *   firstFrame→ 主窗口首帧可显示（BrowserWindow ready-to-show / did-finish-load 先到者）
- *   inputReady→ 主窗口 composer 输入框真正可用（一次性 DOM 探针，见 desktopWindowLifecycle）
- *
- * 时间轴口径：`durationMs` 一律相对 appReady（第 0 段），`sinceLaunchMs` 相对进程创建。
- * 跨进程/跨窗口对时不需要额外握手：所有时间戳都是 epoch ms。
+ * Main 进程启动回调的首次达成时间，口径见 docs/performance/startup-stages.md。
+ * firstFrame 是窗口事件，inputReady 是挂载探针；均不能替代 Renderer 的业务帧和可编辑性采样。
  */
-import { resolveWorkspaceKey } from "@zcode/shared";
-import { getMainLaunchPartialMarks } from "./desktopLaunchMarks.js";
+import { getMainProcessMarks } from "./desktopLaunchMarks.js";
 import { logger } from "./logger.js";
 
 export const STARTUP_STAGES = [
@@ -30,14 +16,14 @@ export const STARTUP_STAGES = [
 export type StartupStage = (typeof STARTUP_STAGES)[number];
 
 export interface StartupStageSample {
-  /** 同一进程启动可对时的事件行标识（= 进程创建时间 epoch ms） */
+  /** 同一进程的启动锚点（epoch ms，取不到创建时间时为 T1） */
   launchId: string;
   stage: StartupStage;
-  /** 达成时刻（epoch ms），跨进程/跨窗口直接可比 */
+  /** Main 观测时刻（epoch ms） */
   at: number;
-  /** 工作区身份 key（identity 优先，其次路径）；与启动整体无关的阶段为 null */
+  /** 保留旧样本结构；生产记录器不采集身份或路径。 */
   workspaceKey: string | null;
-  /** 相对进程创建 */
+  /** 相对启动锚点 */
   sinceLaunchMs: number;
   /** 相对 appReady；appReady 自己为 0 */
   durationMs: number;
@@ -52,9 +38,7 @@ export interface StartupStageMarks {
   appReady: number;
 }
 
-/**
- * 纯计算：给定时间点和上一段，产出结构化样本。抽出来是为了让段间增量口径能被单测钉住。
- */
+/** 纯计算：给定时间点和上一段，产出结构化样本。 */
 export function buildStartupStageSample(input: {
   stage: StartupStage;
   at: number;
@@ -94,15 +78,22 @@ export function createStartupStageRecorder(options: {
 
   return {
     mark(stage, context) {
-      if (recorded.has(stage)) {
-        return null;
-      }
+      if (recorded.has(stage)) return null;
+      const marks = options.marks();
+      const { createdAt, mainStart, appReady } = marks;
+      if (
+        !Number.isFinite(createdAt) || !Number.isFinite(mainStart) || !Number.isFinite(appReady) ||
+        createdAt <= 0 || createdAt > mainStart || mainStart > appReady
+      ) return null;
+      // 二次读钟会让 appReady 自己也产生耗时；系统时钟回拨则不能用 0 占掉首次样本。
+      const at = stage === "appReady" ? appReady : now();
+      if (!Number.isFinite(at) || at < (previous?.at ?? appReady)) return null;
       recorded.add(stage);
       const sample = buildStartupStageSample({
         stage,
-        at: now(),
+        at,
         workspaceKey: context?.workspaceKey ?? null,
-        marks: options.marks(),
+        marks,
         previous,
       });
       previous = { stage, at: sample.at };
@@ -115,27 +106,25 @@ export function createStartupStageRecorder(options: {
   };
 }
 
-/** main 进程共享记录器：所有阶段都从主进程这一侧观测，时间轴天然一致。 */
 const mainRecorder = createStartupStageRecorder({
-  marks: () => getMainLaunchPartialMarks(),
+  marks: getMainProcessMarks,
   emit: (sample) => {
-    // 单行 JSON、固定前缀：方便 grep 与 CI 基线脚本按行解析。
-    logger.info(`[startup-stage] ${JSON.stringify(sample)}`);
+    // 既有日志会写控制台，队列满时还会同步落盘。先固定样本，再让出启动回调栈。
+    Object.freeze(sample);
+    setImmediate(() => {
+      try {
+        logger.info(`[startup-stage] ${JSON.stringify(sample)}`);
+      } catch {
+        // 日志出口不可用时丢弃该条，不递归写日志或影响应用存活。
+      }
+    }).unref();
   },
 });
 
 export function markStartupStage(
   stage: StartupStage,
-  context?: { workspacePath?: string | null; workspaceIdentity?: string | null },
+  _context?: { workspacePath?: string | null; workspaceIdentity?: string | null },
 ): StartupStageSample | null {
-  // 与仓库口径一致：身份 key = identity 优先，否则路径（AGENTS.md Workspace Identity）。
-  const workspacePath = context?.workspacePath?.trim() ?? "";
-  const workspaceIdentity = context?.workspaceIdentity?.trim() ?? "";
-  const workspaceKey = workspacePath
-    ? resolveWorkspaceKey({
-        workspacePath,
-        ...(workspaceIdentity ? { workspaceIdentity } : {}),
-      })
-    : workspaceIdentity || null;
-  return mainRecorder.mark(stage, { workspaceKey });
+  // 保留调用签名；按进程去重不需要工作区，不在每次 Host 通知时解析或落盘路径。
+  return mainRecorder.mark(stage);
 }

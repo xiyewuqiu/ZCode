@@ -31,8 +31,9 @@ import type { AgentRuntimeWorkflowDriverDeps, SessionState } from "./workflow-dr
 /** driver 交给收容逻辑的宿主面：依赖、sink、是否已 dispose、以及在同一会话上再起一轮 turn。 */
 export interface ModelFailureHost {
   readonly deps: Pick<AgentRuntimeWorkflowDriverDeps, "clock" | "logger" | "runId">;
-  readonly sink: WorkflowReportSink;
-  isDisposed(): boolean;
+  readonly sink: Pick<WorkflowReportSink, "askFailed" | "askWaiting">;
+  canStartWork(): boolean;
+  stopRun(error: WorkflowError): void;
   runTurn(state: SessionState, instance: InstanceRef, input: string, epilogueStart: number): void;
 }
 
@@ -51,7 +52,7 @@ export function handleModelTurnFailure(
   switch (inspected.policy.decision) {
     case "stop":
       // 确定性的模型侧错误：整个 run 停下（stopped(provider)，可恢复），不结算节点。
-      host.sink.stopRun(providerStopError(state, inspected, error));
+      host.stopRun(providerStopError(state, inspected, error));
       return true;
     case "context_exceeded":
       // core 已压缩失败：ask 本身太大，是脚本之错——节点以 ContextLimit 失败，脚本可 catch。
@@ -106,20 +107,23 @@ function scheduleTransientRedrive(
     runId: host.deps.runId ?? "run",
   });
   const schedule = host.deps.clock?.schedule ?? defaultSchedule;
+  const controller = state.abortController;
+  // askWaiting 会同步扇出；若监听器已取消，dispose 已经清过闹钟，此处不能再挂一只。
+  // 旧闹钟即使迟到，也不能先清掉下一问的取消句柄。
+  const canRedrive = () =>
+    host.canStartWork() &&
+    !state.cancelled &&
+    !state.accepted &&
+    controller !== undefined &&
+    controller === state.abortController &&
+    !controller.signal.aborted &&
+    state.currentInstance !== undefined &&
+    refToString(state.currentInstance) === refToString(instance);
+  if (!canRedrive()) return;
   state.cancelRedrive?.();
   state.cancelRedrive = schedule(() => {
+    if (!canRedrive()) return;
     state.cancelRedrive = undefined;
-    // 等待期间 ask 被取消 / 结算 / 换人：这轮续跑没有听众了。
-    if (
-      host.isDisposed() ||
-      state.cancelled ||
-      state.accepted ||
-      state.abortController?.signal.aborted === true ||
-      state.currentInstance === undefined ||
-      refToString(state.currentInstance) !== refToString(instance)
-    ) {
-      return;
-    }
     host.runTurn(state, instance, TRANSIENT_CONTINUE_PROMPT, 0);
   }, delayMs);
 }

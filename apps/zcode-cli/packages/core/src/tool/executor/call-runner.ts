@@ -3,7 +3,12 @@ import { resolveDeferredToolCall } from "../deferred-call.js";
 import {
   type AgentTelemetryErrorCategory,
   CoreErrorType,
+  GET_REPO_MAP_TOOL_NAME,
   HookEventName,
+  READ_SYMBOL_SLICE_TOOL_NAME,
+  SEARCH_GIT_LINEAGE_TOOL_NAME,
+  SEARCH_SYMBOLS_TOOL_NAME,
+  TRACE_REFERENCES_TOOL_NAME,
   createChildTraceContext,
   createCoreError,
   createRootTraceContext,
@@ -25,8 +30,12 @@ import {
 import { hasOfficialCuaFrameAuthority } from "../../mcp/image-normalization.js";
 import { peekContextEngine } from "../../context-engine/index.js";
 import type { SkillTelemetryMetadata } from "@zcode/contracts";
-import type { ToolExecutionContext, ToolExecutionResult } from "../types.js";
-import type { ToolEntry } from "../types.js";
+import type {
+  FileMutationRecord,
+  ToolEntry,
+  ToolExecutionContext,
+  ToolExecutionResult,
+} from "../types.js";
 import type { BackgroundTaskTracker } from "./background-tasks.js";
 import {
   annotateUnsettledCall,
@@ -90,10 +99,78 @@ const UNDISCOVERED_TOOL_SCHEMA_EXPLANATION =
   "\n\nThis tool's schema was not sent to the API — it was not in the discovered-tool set derived from message history. " +
   "Without the schema in your prompt, typed parameters (arrays, numbers, booleans) get emitted as strings and the client-side parser rejects them. ";
 
+// 父会话 cd 后，子 runtime 的执行边界是启动子目录；只有索引查询和切片按父工作区
+// 解析相对路径，不能为了复用索引而放宽 Bash、Write 等工具的权限判定范围。
+const INDEX_WORKSPACE_TOOLS = new Set<string>([
+  GET_REPO_MAP_TOOL_NAME,
+  SEARCH_SYMBOLS_TOOL_NAME,
+  TRACE_REFERENCES_TOOL_NAME,
+  READ_SYMBOL_SLICE_TOOL_NAME,
+  SEARCH_GIT_LINEAGE_TOOL_NAME,
+]);
+
+type IndexTarget = Pick<
+  ToolExecutionContext,
+  "workspaceRoot" | "workspaceIdentity" | "remoteSessionId" | "contextIndexRoot" | "memoryRoot"
+>;
+
+function createContextIndexNotification(
+  target: IndexTarget,
+  runtimeShutdownSignal: AbortSignal | undefined,
+  onError: (error: unknown) => void,
+) {
+  // 只在首次写 IO 前取驻留实例。若等到 finally 才找，期间关闭再启用会把旧通知送给新代；
+  // 没有实例也要记住这次结果，不能为通知建库或借用稍后创建的引擎。
+  let captured = false;
+  let owner: ReturnType<typeof peekContextEngine>;
+  let paths: Set<string> | undefined;
+  const capture = () => {
+    if (captured || runtimeShutdownSignal?.aborted) return;
+    captured = true;
+    try {
+      owner = peekContextEngine(target);
+    } catch (error) {
+      // 索引是旁路；读取门禁失败不能阻止已经获准的文件写入。
+      onError(error);
+    }
+  };
+  const notify = async () => {
+    if (!owner || !paths || runtimeShutdownSignal?.aborted) return;
+    // facade 是注册表的实例代凭据；再次 peek 同时复核根、身份、连接和跨进程开关。
+    if (peekContextEngine(target) !== owner || runtimeShutdownSignal?.aborted) return;
+    // 取到 facade 不表示已经开库。冷实例的 applyFileChanges 会隐式首建；只向已有后端、
+    // 正在构建或暂停待恢复的实例投递。旧快照没有 backend 时仍认 ready / indexing。
+    const status = owner.getStatus(target.workspaceRoot);
+    if (status.indexEnabled === false || runtimeShutdownSignal?.aborted) return;
+    if (
+      !status.backend &&
+      !status.ready &&
+      !status.indexing &&
+      status.indexState !== "building" &&
+      status.indexState !== "paused"
+    ) return;
+    await owner.applyFileChanges(target.workspaceRoot, [...paths]);
+  };
+  return {
+    capture,
+    record({ path }: FileMutationRecord) {
+      // 兼容只上报已落盘副作用的旧 handler；在外部回调前固定路径。`.` 是 watcher 专用全扫信号。
+      capture();
+      if (owner && path && path !== ".") (paths ??= new Set()).add(path);
+    },
+    flush() {
+      if (paths) void notify().catch(onError);
+    },
+  };
+}
+
+type ToolCallAdmission = import("./batch-runner.js").ToolCallAdmission;
+
 export async function executeToolCall(
   deps: ToolExecutorDeps,
   backgroundTasks: BackgroundTaskTracker,
   toolCall: ExecutableToolCall,
+  ticket: ToolCallAdmission,
   options?: ToolExecuteOptions,
 ): Promise<ToolExecutionResult> {
   const admission = resolveDeferredToolCall(toolCall, options?.toolSearch, deps.registry);
@@ -124,7 +201,7 @@ export async function executeToolCall(
   // 业务错误仍保留真实名称供模型自修复，远端 Trace 统一落入固定 unknown 桶。
   const telemetryToolCall = entry ? canonicalToolCall : { ...toolCall, name: "unknown" };
   return runToolCallWithTelemetry(deps, telemetryToolCall, options, (telemetry) =>
-    executeToolCallImpl(deps, backgroundTasks, toolCall, totalStartedAt, options, telemetry),
+    executeToolCallImpl(deps, backgroundTasks, toolCall, ticket, totalStartedAt, options, telemetry),
   );
 }
 
@@ -132,6 +209,7 @@ async function executeToolCallImpl(
   deps: ToolExecutorDeps,
   backgroundTasks: BackgroundTaskTracker,
   toolCall: ExecutableToolCall,
+  ticket: ToolCallAdmission,
   totalStartedAt: number,
   options?: ToolExecuteOptions,
   telemetry?: ToolExecutionSpanWriter,
@@ -343,6 +421,18 @@ async function executeToolCallImpl(
       }
       // 切换为 live entry 后必须重新套用本轮模型契约投影，否则会绕过 resolveModelContract。
       entry = resolveToolEntryModelContract(resolution.entry, modelContractContext);
+    }
+
+    // 计划用的是当时的注册表；迟到或换代的实际 entry 不能拿旧资源的票执行新副作用。
+    // 重排仍在 Hook、审批和 started 之前，撤销只结算一次取消结果。
+    if (!(await ticket.useEntry(canonicalToolCall, entry, options?.signal)) || options?.signal?.aborted) {
+      const result = createErrorResult(
+        canonicalToolCall,
+        createCoreError(CoreErrorType.ToolCancelled, "Tool execution cancelled"),
+      );
+      await emitToolCallError(deps, canonicalToolCall.id, traceContext, turnId, result.error, undefined, pluginId);
+      telemetry?.finishCancelled("abort_signal");
+      return result;
     }
 
     const preparedInitialInput = prepareInitialToolExecutionInput({
@@ -665,6 +755,7 @@ async function executeToolCallImpl(
     let subagent: ToolExecutionResult["subagent"];
     let skillTelemetryMetadata: SkillTelemetryMetadata | undefined;
     let failureStage: "handler" | "serialize" | "post_hook" = "handler";
+    let indexNotification: ReturnType<typeof createContextIndexNotification> | undefined;
 
     try {
       const model = options?.model ?? deps.model;
@@ -673,6 +764,26 @@ async function executeToolCallImpl(
       });
       // 工具只拿到 register；带 decide 的接管点留在 executor，交给 executeWithTimeout。
       const inputPreemption = createInputPreemptionSlot();
+      const workspaceRoot = deps.getWorkspaceRoot();
+      // 调用开始时留一份不可被 handler 改写的目标，落盘或 Hook 返回后不再按当前 cwd 猜库。
+      const indexTarget: IndexTarget = {
+        workspaceRoot: deps.indexWorkspaceRoot ?? workspaceRoot,
+        workspaceIdentity: deps.getWorkspaceIdentity
+          ? deps.getWorkspaceIdentity()
+          : deps.workspaceIdentity,
+        remoteSessionId: deps.remoteSessionId,
+        contextIndexRoot: deps.contextIndexRoot,
+        memoryRoot: deps.getMemoryRoot?.(),
+      };
+      indexNotification = createContextIndexNotification(indexTarget, deps.runtimeShutdownSignal, (error) => {
+        deps.logger?.warn("Context index file notification failed", {
+          ...traceContextToLogContext(traceContext),
+          event: "tool.context_index.notification_failed",
+          module: "core.tool.executor",
+          toolCallId: canonicalToolCall.id,
+          errorType: error instanceof Error ? error.name : typeof error,
+        });
+      });
       const context: ToolExecutionContext = {
         toolCallId: canonicalToolCall.id,
         toolSearch: options?.toolSearch,
@@ -694,6 +805,7 @@ async function executeToolCallImpl(
         browserDocumentationRoot: deps.browserDocumentationRoot,
         fileSystemPort: deps.fileSystemPort,
         trackFileMutation: (operation) => {
+          indexNotification?.capture();
           // 先登记再进入 IO；取消/工具事件失败也必须等待已提交的写入结束。
           const pending = Promise.resolve().then(operation);
           pendingFileIO.add(pending);
@@ -705,6 +817,7 @@ async function executeToolCallImpl(
         },
         recordFileMutation: (mutation) => {
           fileMutations.push(mutation);
+          indexNotification?.record(mutation);
           options?.onFileMutation?.(canonicalToolCall.id, canonicalToolCall.name, mutation);
         },
         httpClientPort: deps.httpClientPort,
@@ -761,13 +874,13 @@ async function executeToolCallImpl(
         bashShellSelection,
         setWorkingDirectory: deps.setWorkingDirectory,
         workingDirectory: guardedWorkingDirectory ?? deps.getWorkingDirectory(),
-        workspaceRoot: deps.getWorkspaceRoot(),
-        workspaceIdentity: deps.workspaceIdentity,
+        ...indexTarget,
+        workspaceRoot: INDEX_WORKSPACE_TOOLS.has(canonicalToolCall.name)
+          ? indexTarget.workspaceRoot
+          : workspaceRoot,
         workspaceKey: deps.workspaceKey,
-        remoteSessionId: deps.remoteSessionId,
         clientMode: deps.clientMode,
         deliveryKind: deps.deliveryKind,
-        memoryRoot: deps.getMemoryRoot?.(),
         runtimeScope: deps.runtimeScope,
         syncSubagent: deps.syncSubagent,
         providerVisibleToolNames: deps.registry
@@ -779,7 +892,7 @@ async function executeToolCallImpl(
       };
 
       const output = await executeWithTimeout(
-        entry.handler,
+        ticket.guard(entry.handler),
         executionInput,
         context,
         deadline,
@@ -945,18 +1058,6 @@ async function executeToolCallImpl(
       telemetry?.setOutputBytes(serialization.returnedBytes);
       telemetry?.setOutputTruncated(serialization.truncated);
       telemetry?.finishCompleted();
-      if (fileMutations.length > 0) {
-        const workspaceRoot = deps.getWorkspaceRoot();
-        const engine = workspaceRoot ? peekContextEngine(workspaceRoot) : undefined;
-        if (engine) {
-          void engine
-            .applyFileChanges(
-              workspaceRoot,
-              fileMutations.map((mutation) => mutation.path),
-            )
-            .catch(() => undefined);
-        }
-      }
       return fileMutations.length ? { ...result, fileMutations } : result;
     } catch (error) {
       // Stop 可能先于不可取消的系统写入返回；先结算在途 IO，错误结果才包含完整副作用。
@@ -1046,6 +1147,9 @@ async function executeToolCallImpl(
     } finally {
       await Promise.allSettled(pendingFileIO);
       unlinkParentAbort();
+      // 单次取消、序列化或 Hook 失败时，已经落盘的文件仍需通知一次。runtime 关闭则不再
+      // 派发；已借用的引擎由进程注册表排空，工具结果和会话关闭都不等待后台索引。
+      indexNotification?.flush();
     }
   } finally {
     lifetime?.release();

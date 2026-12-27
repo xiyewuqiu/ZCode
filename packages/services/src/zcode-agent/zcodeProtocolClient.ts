@@ -12,6 +12,7 @@ import { Emitter } from "@zcode/rpc";
 import { zcodePluginStartupDegradedSchema, zcodeProtocolNotifications } from "@zcode/shared";
 import type { IDisposable } from "@zcode/rpc";
 import type {
+  ZCodeProtocolMessage,
   ZCodeProtocolMethod,
   ZCodeProtocolNotification,
   ZCodeProtocolRequest,
@@ -20,7 +21,24 @@ import type {
 } from "@zcode/shared";
 import type { V4Method } from "@zcode/shared/zcode-protocol-v4";
 import type { z } from "zod";
+import { createServiceLogger } from "#src/logger/serviceLogger.js";
 import type { ZCodeProtocolTransport } from "./zcodeProtocolTransport.js";
+
+const protocolLog = createServiceLogger("zcode-agent-protocol");
+
+// Emitter 同步分发，单个观察者抛错不能让剩余等待者永远不结算，或被 stdio 误判为坏帧而杀进程。
+function observe<T>(emitter: Emitter<T>, name: string): Emitter<T>["event"] {
+  return (listener) => emitter.event((event) => {
+    try {
+      listener(event);
+    } catch (error) {
+      protocolLog.warn(undefined, "ZCode protocol observer failed", {
+        name,
+        errorName: error instanceof Error ? error.name : "UnknownError",
+      });
+    }
+  });
+}
 
 /** 客户端可发的方法名：旧 zcodeProtocolMethods + v4/*（M3 起并存，M5 波次 2 收敛为 v4）。 */
 export type ZCodeProtocolClientMethod = ZCodeProtocolMethod | V4Method;
@@ -57,6 +75,12 @@ interface PendingRequest<T> {
   promise?: Promise<T>;
   resultSchema?: z.ZodType<T>;
   cleanupAbort?: () => void;
+}
+
+interface PendingWrite {
+  reject: (error: Error) => void;
+  /** 观察请求不参与空闲忙碌判定，但仍必须在连接撤销时收口。 */
+  observation: boolean;
 }
 
 interface ZCodeProtocolClientRequestOptions {
@@ -163,29 +187,61 @@ export class ZCodeProtocolClient implements IDisposable {
   private readonly disposables: IDisposable[] = [];
   private nextRequestId = 1;
   private disposed = false;
+  private transportClosed = false;
+  private activityRevision = 0;
+  // 写入与 RPC 应答是两条独立的结算链。管道背压时断连也必须立即唤醒 notify/respond。
+  private readonly pendingWrites = new Set<PendingWrite>();
+  private readonly reverseRequests = new Set<ZCodeProtocolRequestId>();
+  private waitingForStorage = 0;
   private readonly requestTimeoutMs: number;
 
-  /**
-   * client 是否已 dispose（进程被回收/transport 关闭后为 true）。
-   * 调用方（如 getClient 复用 active entry）必须在复用前检查此标记，
-   * 避免对一个已被 processManager 回收但尚未触发 onClose 的 client 发请求，
-   * 否则会立即抛 "ZCode Protocol client is disposed"。
-   */
-  get isDisposed(): boolean {
-    return this.disposed;
+  /** 同一次空闲探测内业务先开始又结束，单看 pending.size 会误报其间没有新工作。 */
+  get operationRevision(): number {
+    return this.activityRevision;
   }
 
-  readonly onNotification = this.notificationEmitter.event;
+  /** ProcessManager 撤销先于异步销毁；同一栅栏同步封写、拒绝在途请求并停止接受旧帧。 */
+  stopAdmission(): void {
+    this.closeAdmission(new Error("ZCode Protocol client disposed"));
+  }
+
+  private closeAdmission(error: Error, event?: Parameters<ZCodeStorageStartupGate["dispose"]>[0]): void {
+    if (this.transportClosed) return;
+    this.transportClosed = true;
+    this.rejectAll(error);
+    for (const pendingWrite of this.pendingWrites) pendingWrite.reject(error);
+    this.pendingWrites.clear();
+    this.reverseRequests.clear();
+    // 主动封写和被动 EOF 都要通知原 client 的反向 RPC / 订阅 owner；transportClosed 保证仅一次。
+    try {
+      this.storageStartup.dispose(event);
+    } finally {
+      this.closeEmitter.fire();
+    }
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed || this.transportClosed;
+  }
+
+  readonly onNotification = observe(this.notificationEmitter, "notification");
   /** 当前连接的降级投影；新进程的新连接自然重置，不跨进程保存。 */
   pluginStartupDegraded = false;
   readonly onRequest = this.requestEmitter.event;
-  readonly onRequestTimeout = this.requestTimeoutEmitter.event;
-  readonly onPendingRequestsDrained = this.pendingDrainedEmitter.event;
-  readonly onClose = this.closeEmitter.event;
+  readonly onRequestTimeout = observe(this.requestTimeoutEmitter, "timeout");
+  readonly onPendingRequestsDrained = observe(this.pendingDrainedEmitter, "drained");
+  readonly onClose = observe(this.closeEmitter, "close");
 
   /** 当前尚未收到响应的请求数。 */
   get pendingRequestCount(): number {
     return this.pending.size;
+  }
+
+  /** 请求超时只释放本地等待；stdio 写入尚未完成时不能交给空闲探测。 */
+  get hasPendingOperations(): boolean {
+    return this.waitingForStorage > 0 ||
+      [...this.pendingWrites].some((pendingWrite) => !pendingWrite.observation) ||
+      this.reverseRequests.size > 0 || this.pendingOperationRequestCount > 0;
   }
 
   get pendingOperationRequestCount(): number {
@@ -203,10 +259,10 @@ export class ZCodeProtocolClient implements IDisposable {
     this.disposables.push(
       transport.onMessage((message) => this.handleMessage(message)),
       transport.onClose((event) => {
-        this.storageStartup.dispose(event);
+        // 运输层先于进程树清理失效，close 观察者同步重入时也不能再借出此 client。
+        if (this.isDisposed) return;
         const suffix = event.reason ? `: ${event.reason}` : "";
-        this.rejectAll(new Error(`ZCode agent transport closed${suffix}`));
-        this.closeEmitter.fire();
+        this.closeAdmission(new Error(`ZCode agent transport closed${suffix}`), event);
       }),
     );
   }
@@ -241,25 +297,41 @@ export class ZCodeProtocolClient implements IDisposable {
     options?: ZCodeProtocolClientRequestOptions,
   ): Promise<T> {
     this.assertNotDisposed();
-    // 不先创建请求/启动 watchdog；只在真实 COMMIT 后进入原有协议请求生命周期。
-    if (this.storageStartup.isWaiting) await this.storageStartup.wait(options?.signal);
+    const observation = options?.lifecycle === "observation";
+    // ready 会先同步通知观察者，等待者下一微任务才登记 RPC；这段空隙仍有业务在途。
+    // 不提前启动业务 watchdog，也不把只读探测计为操作或续期。
+    if (this.storageStartup.isWaiting) {
+      if (!observation) {
+        this.waitingForStorage += 1;
+        this.activityRevision += 1;
+      }
+      try {
+        await this.storageStartup.wait(options?.signal);
+        options?.signal?.throwIfAborted();
+      } finally {
+        if (!observation) {
+          this.waitingForStorage -= 1;
+          if (options?.signal?.aborted && !this.isDisposed && !this.hasPendingOperations) {
+            this.pendingDrainedEmitter.fire();
+          }
+        }
+      }
+    }
     this.assertNotDisposed();
     options?.signal?.throwIfAborted();
     const id = this.nextRequestId++;
     const requestKey = String(id);
     const requestTimeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
-    const observation = options?.lifecycle === "observation";
 
     const resultPromise = new Promise<T>((resolve, reject) => {
       const expire = () => {
         const pending = this.pending.get(requestKey);
-        pending?.cleanupAbort?.();
+        if (!pending || this.isDisposed) return;
+        pending.cleanupAbort?.();
         this.deletePending(requestKey);
         const error = new ZCodeProtocolRequestTimeoutError(method, id, requestTimeoutMs);
-        // 子进程仍存活但协议 event loop 已无响应时，只让单次 request 超时是不够的：
-        // process manager 仍复用这个 stale client，导致后续 plugins/list 等请求连续卡在超时窗口。
-        // 超时事件把“连接已不可信”的事实上抛给 owner，由 owner 负责淘汰进程。
-        // 资源查询的短超时只表示本轮无数据，不能被升级成整个 Agent 的故障回收。
+        // 到期只能证明本地未收到回复，不代表 CLI 工作已经停止。owner 只记录超时，
+        // 不能据此强杀整个共享进程；控制面闲置仍需 CLI 独立确认已排空。
         if (!observation && options?.invalidateConnectionOnTimeout !== false) {
           this.requestTimeoutEmitter.fire({ method, requestId: id, timeoutMs: requestTimeoutMs });
         }
@@ -315,42 +387,63 @@ export class ZCodeProtocolClient implements IDisposable {
       return resultPromise;
     }
 
+    // 写回调可能被管道背压挂住；先让调用方持有 resultPromise，否则超时/关闭的
+    // 拒绝既无法交付也可能变成未处理拒绝。迟到的写失败只作用于原请求。
+    void this.write(
+      { id, method, params, ...(options?.trace ? { trace: options.trace } : {}) },
+      observation,
+    ).catch((error: unknown) => {
+      this.rejectResponse(id, error instanceof Error ? error : new Error(String(error)));
+    });
+    const result = await resultPromise;
+    // 应答与 close 可在同一批 stdio 数据内到达；只有仍在服役的连接能提交成功结果。
+    this.assertNotDisposed();
+    return result;
+  }
+
+  private async write(message: ZCodeProtocolMessage, observation = false): Promise<void> {
+    this.assertNotDisposed();
+    this.activityRevision += observation ? 0 : 1;
+    let pendingWrite: PendingWrite | undefined;
     try {
-      await this.transport.send({
-        id,
-        method,
-        params,
-        ...(options?.trace ? { trace: options.trace } : {}),
+      await new Promise<void>((resolve, reject) => {
+        const entry: PendingWrite = { reject, observation };
+        pendingWrite = entry;
+        this.pendingWrites.add(entry);
+        // 迟到写回调只结算这个 Promise，绝不按可复用的 RPC id 去找下一代请求。
+        this.transport.send(message).then(resolve, reject);
       });
-    } catch (error) {
-      const pending = this.pending.get(requestKey);
-      if (pending) {
-        clearTimeout(pending.timeout);
-        pending.cleanupAbort?.();
-        this.deletePending(requestKey);
+      this.assertNotDisposed();
+    } finally {
+      if (pendingWrite) this.pendingWrites.delete(pendingWrite);
+      // 观察请求不续期空闲，也不因自己的写回调完成再次启动回收计时器。
+      if (!observation && !this.isDisposed && !this.hasPendingOperations) {
+        this.pendingDrainedEmitter.fire();
       }
-      throw error;
     }
-
-    return resultPromise;
   }
 
-  async notify(method: ZCodeProtocolClientMethod, params?: unknown): Promise<void> {
-    this.assertNotDisposed();
-    await this.transport.send({ method, params });
+  notify(method: ZCodeProtocolClientMethod, params?: unknown): Promise<void> {
+    return this.write({ method, params });
   }
 
-  async respond(id: ZCodeProtocolRequestId, result: unknown): Promise<void> {
-    this.assertNotDisposed();
-    await this.transport.send({ id, result });
+  private writeResponse(message: ZCodeProtocolMessage & { id: ZCodeProtocolRequestId }): Promise<void> {
+    this.reverseRequests.delete(message.id);
+    const response = this.write(message);
+    // 部分通知式反向 RPC 无等待者。关闭会同步拒绝写入；真实 await 方仍收到原错误。
+    void response.catch(() => undefined);
+    return response;
   }
 
-  async respondError(
+  respond(id: ZCodeProtocolRequestId, result: unknown): Promise<void> {
+    return this.writeResponse({ id, result });
+  }
+
+  respondError(
     id: ZCodeProtocolRequestId,
     error: { code: number; message: string; data?: unknown },
   ): Promise<void> {
-    this.assertNotDisposed();
-    await this.transport.send({ id, error });
+    return this.writeResponse({ id, error });
   }
 
   dispose(): void {
@@ -378,7 +471,7 @@ export class ZCodeProtocolClient implements IDisposable {
   }
 
   private handleMessage(message: unknown): void {
-    if (!message || typeof message !== "object") {
+    if (this.isDisposed || !message || typeof message !== "object") {
       return;
     }
 
@@ -406,8 +499,27 @@ export class ZCodeProtocolClient implements IDisposable {
       return;
     }
 
+    // Worker 主动发出的反向请求或发布帧会改变刚读取的空闲事实，普通观察响应则不会。
+    if ("method" in message) this.activityRevision += 1;
     if ("method" in message && "id" in message) {
-      this.requestEmitter.fire(message as ZCodeProtocolRequest);
+      const request = message as ZCodeProtocolRequest;
+      // 普通反向 RPC 在 Host 读取设置、执行工具期间也占用 Worker。旧版交互只是 V4 的旁路通知，
+      // CLI 可能自行取消或自动回答而不再等待 legacy response，是否仍待审批只由 CLI 探测判定。
+      if (request.method !== zcodeProtocolMethods.interactionRequestPermission &&
+          request.method !== zcodeProtocolMethods.interactionRequestUserInput) {
+        this.reverseRequests.add(request.id);
+      }
+      try {
+        this.requestEmitter.fire(request);
+      } catch (error) {
+        // Host 处理异常不是传输故障。只结算尚未开始回写的反向请求，不能向已应答的请求再发一帧。
+        protocolLog.warn(undefined, "ZCode reverse request handler failed", {
+          errorName: error instanceof Error ? error.name : "UnknownError",
+        });
+        if (this.reverseRequests.has(request.id)) {
+          void this.respondError(request.id, { code: -32603, message: "Host request handler failed" });
+        }
+      }
       return;
     }
 
@@ -426,6 +538,8 @@ export class ZCodeProtocolClient implements IDisposable {
         // 自定义/旧部署命令无法事先声明能力；首个请求可能已发出。只有首次合法启动帧
         // 能暂停这些计时器，ready 后恢复；该进程的终态不能被后续通知重新续期。
         for (const pending of this.pending.values()) {
+          // 旧端首帧可能晚于探测；存储准备只暂停业务等待，不能无限延长观测的截止时间。
+          if (pending.observation) continue;
           clearTimeout(pending.timeout);
           if (this.storageStartup.snapshot?.phase === "ready") pending.resumeTimeout();
         }
@@ -486,7 +600,7 @@ export class ZCodeProtocolClient implements IDisposable {
       pending.reject(error);
     }
     this.pending.clear();
-    if (hadPending && !this.disposed) {
+    if (hadPending && !this.isDisposed && !this.hasPendingOperations) {
       this.pendingDrainedEmitter.fire();
     }
   }
@@ -496,18 +610,17 @@ export class ZCodeProtocolClient implements IDisposable {
     if (!this.pending.delete(requestKey)) {
       return;
     }
-    if (!pending?.observation && this.pendingOperationRequestCount === 0 && !this.disposed) {
+    if (!pending?.observation && !this.isDisposed && !this.hasPendingOperations) {
       this.pendingDrainedEmitter.fire();
     }
   }
 
   private disposeLocalResources(): void {
-    this.rejectAll(new Error("ZCode Protocol client disposed"));
+    this.stopAdmission();
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
     this.disposables.length = 0;
-    this.storageStartup.dispose();
     this.notificationEmitter.dispose();
     this.requestEmitter.dispose();
     this.requestTimeoutEmitter.dispose();
@@ -516,7 +629,7 @@ export class ZCodeProtocolClient implements IDisposable {
   }
 
   private assertNotDisposed(): void {
-    if (this.disposed) {
+    if (this.isDisposed) {
       throw new Error("ZCode Protocol client is disposed");
     }
   }

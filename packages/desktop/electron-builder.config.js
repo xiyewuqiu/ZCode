@@ -3,20 +3,20 @@ import { existsSync, rmSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { runCommand, runCommandAndReadStdout } from "../../scripts/spawn-command.mjs";
+import { verifyAgentRuntimeAssets } from "./scripts/stage-agent-bundle.mjs";
 import { loadBuiltinProviderConfig } from "../../scripts/builtin-provider-config.mjs";
 import { noticesFileName, stageElectronNotices } from "../../scripts/third-party-notices.mjs";
 import { resolveNativeSearchReleasePlan } from "../../scripts/native-search-tools-config.mjs";
 import { getBuildMetadata } from "./scripts/build-metadata.mjs";
 import {
   createDesktopAsarUnpackPatterns,
+  isExpectedUnpackedRuntimeFile,
   resolveExpectedAsarRuntimeClosureEntries,
   stageDesktopRuntimeNodeModules,
+  verifyAsarContextEngineAssets,
+  verifyDesktopRuntimeEntries,
   verifyStagedAsarUnpackCoverage,
 } from "./scripts/desktop-runtime-manifest.mjs";
-import {
-  resolvePackagedNodePtyPrebuildPath,
-  restoreTargetNodePtyPrebuild,
-} from "./scripts/node-pty-package-assets.mjs";
 import { cleanupPackagedSourcemaps } from "./scripts/packaged-sourcemap-cleanup.mjs";
 import { pruneIncompatiblePlatformPackages } from "./scripts/packaged-platform-dependency-prune.mjs";
 import { getTargetPlatform } from "./scripts/target-platform.mjs";
@@ -99,9 +99,9 @@ const runtimeModuleLookupRoots = [
   resolve(desktopPackageRoot, "node_modules", ".pnpm", "node_modules"),
   resolve(workspaceRoot, "node_modules", ".pnpm", "node_modules"),
 ];
-// Must keep `node_modules` as the trailing directory name so `app-builder-lib`'s
-// source-path `asarUnpack` filter (`**\/node_modules/...`) matches staged native/WASM files.
-const stagedRuntimeRootDir = resolve(desktopPackageRoot, ".packaged-staging");
+// 不同架构可共用 checkout；beforePack / afterPack 只能重建、清理本目标的暂存目录。
+// 保留末级 node_modules，便于 app-builder-lib 按磁盘源路径匹配 asarUnpack。
+const stagedRuntimeRootDir = resolve(desktopPackageRoot, ".packaged-staging", targetPlatform.key);
 const stagedRuntimeNodeModulesDir = resolve(stagedRuntimeRootDir, "node_modules");
 const desktopDistDir = process.env.ZCODE_DESKTOP_DIST_DIR || "dist";
 const DEFAULT_ELECTRON_MIRROR = "https://npmmirror.com/mirrors/electron/";
@@ -227,19 +227,19 @@ async function runTimedAsync(label, fn) {
 }
 
 function resolveAppAsarPath(context) {
-  return resolve(context.appOutDir, "resources", "app.asar");
+  return resolve(resolvePackagedResourcesDir(context), "app.asar");
 }
 
 function resolvePackagedResourcesDir(context) {
-  return resolve(context.appOutDir, "resources");
+  // macOS 的根在 .app/Contents/Resources，按 builder 的目标目录定位，不能按构建宿主猜。
+  return context.packager.getResourcesDir(context.appOutDir);
 }
 
 function normalizeAsarEntry(entry) {
   return entry.trim().replaceAll("\\", "/");
 }
 
-function readPackagedAsarEntries(context) {
-  const appAsarPath = resolveAppAsarPath(context);
+function readPackagedAsarEntries(appAsarPath) {
   if (!existsSync(appAsarPath)) {
     throw new Error(`打包产物缺少 app.asar: ${appAsarPath}`);
   }
@@ -286,23 +286,31 @@ function assertPackagedRuntimeClosurePresent(asarEntries) {
 }
 
 async function finalizePackagedAppAsar(context) {
-  // app.asar 必须在任何校验之前定稿：运行时 node_modules 由 files.from 从 staging 目录注入，
-  // electron-builder 的 asarUnpack 对这种注入树不生效，native(.node/.dll/.dylib/.exe) 只能靠
-  // 这里的一次重打解包（@electron/asar 的 --unpack 按 basename 匹配 + node-pty 目录 unpack-dir）。
-  // 因此不按 .map / sourceMappingURL 是否存在决定是否跳过：一旦跳过，native 会整批被压进
-  // app.asar payload，afterPack 的 native 边界校验必然中断打包。
+  const appAsarPath = resolveAppAsarPath(context);
+  // beforePack 只能证明源路径能匹配过滤器；以实际 asar 标记决定是否补解包，不能依赖恰有 sourcemap。
+  const forceRepack = readPackagedAsarEntries(appAsarPath).some(
+    ({ path, packState }) =>
+      packState === "pack" && isExpectedUnpackedRuntimeFile(path.slice(1), targetPlatform.key),
+  );
   await cleanupPackagedSourcemaps({
-    appAsarPath: resolveAppAsarPath(context),
+    appAsarPath,
+    forceRepack,
     resourcesDir: resolvePackagedResourcesDir(context),
     runAsarCommand,
     runTimedSync,
     runTimedAsync,
-    replaceAppAsarFromStaging: ({ sourceDir, appAsarPath }) =>
+    replaceAppAsarFromStaging: ({ sourceDir }) =>
       replaceAppAsarFromStaging({
         sourceDir,
         appAsarPath,
         targetPlatformKey: targetPlatform.key,
         runAsarCommand,
+        verifyUnpacked: async (dir, candidatePath) => {
+          const entries = readPackagedAsarEntries(candidatePath);
+          assertPackagedNativeResourcePolicy(entries);
+          await verifyDesktopRuntimeEntries(entries, dir, targetPlatform.key);
+          await verifyAsarContextEngineAssets(entries, dir);
+        },
       }),
     pruneStagingDirectory:
       targetPlatform.key === "win32-x64" &&
@@ -320,15 +328,6 @@ function assertPackagedNativeResourcePolicy(asarEntries) {
     // 之前 Canvas 和 node-pty 的其他平台 native 被同时写进 asar/unpacked，包体被放大数百 MiB。
     throw new Error(`桌面 native 资源边界校验失败:\n- ${violations.join("\n- ")}`);
   }
-}
-
-function assertPackagedNodePtyPrebuild(context) {
-  const targetBinaryPath = resolvePackagedNodePtyPrebuildPath({
-    resourcesDir: resolvePackagedResourcesDir(context),
-    platformKey: targetPlatform.key,
-  });
-  if (!existsSync(targetBinaryPath))
-    throw new Error(`node-pty 预编译产物缺失: ${targetBinaryPath}`);
 }
 
 function assertPackagedCuaSharp(context) {
@@ -475,37 +474,48 @@ export default {
   // 运行时 node_modules 由 beforePack 阶段的白名单闭包一次性组装并随主包直接压入 app.asar。
   beforeBuild: async () => false,
   beforePack: async () => {
-    // 非 Windows 目标先做平台资产与宿主校验：缺 agent bundle/搜索工具/node-pty/icon 时
-    // 在打包前聚合报错，不静默产出坏包（Windows 既有流程保持不变）。
-    if (targetPlatform.os !== "win32") {
-      runTimedSync("beforePack:platformPreflight", () =>
-        runPlatformPackagePreflight({ targetPlatform, desktopPackageRoot }),
+    try {
+      // 非 Windows 目标先做平台资产与宿主校验：缺 agent bundle/搜索工具/node-pty/icon 时
+      // 在打包前聚合报错，不静默产出坏包（Windows 既有流程保持不变）。
+      if (targetPlatform.os !== "win32") {
+        runTimedSync("beforePack:platformPreflight", () =>
+          runPlatformPackagePreflight({ targetPlatform, desktopPackageRoot }),
+        );
+      }
+      await verifyAgentRuntimeAssets(
+        resolve(desktopPackageRoot, "bundled-agents", targetPlatform.key, "glm"), targetPlatform.key,
       );
+      const stagedPackages = await runTimedAsync("beforePack:stageDesktopRuntimeNodeModules", () =>
+        stageDesktopRuntimeNodeModules({
+          contextEngineRoot: resolve(workspaceRoot, "packages/context-engine"),
+          stagingNodeModulesDir: stagedRuntimeNodeModulesDir,
+          moduleLookupRoots: runtimeModuleLookupRoots,
+          targetPlatformKey: targetPlatform.key,
+        }),
+      );
+      runTimedSync("beforePack:verifyStagedAsarUnpackCoverage", () =>
+        verifyStagedAsarUnpackCoverage({
+          stagedNodeModulesDir: stagedRuntimeNodeModulesDir,
+          desktopPackageRoot,
+          patterns: createDesktopAsarUnpackPatterns(targetPlatform.key),
+          targetPlatformKey: targetPlatform.key,
+        }),
+      );
+      console.log(`[beforePack] staged whitelist runtime node_modules packages=${stagedPackages.length}`);
+    } catch (error) {
+      // beforePack 失败时 afterPack 不会执行；主动清理暂存根，避免下一次打包捡到半成品。
+      rmSync(stagedRuntimeRootDir, { force: true, recursive: true });
+      throw error;
     }
-    runTimedSync("beforePack:restoreTargetNodePtyPrebuild", () =>
-      restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }),
-    );
-    const stagedPackages = runTimedSync("beforePack:stageDesktopRuntimeNodeModules", () =>
-      stageDesktopRuntimeNodeModules({
-        stagingNodeModulesDir: stagedRuntimeNodeModulesDir,
-        moduleLookupRoots: runtimeModuleLookupRoots,
-        targetPlatformKey: targetPlatform.key,
-      }),
-    );
-    runTimedSync("beforePack:verifyStagedAsarUnpackCoverage", () =>
-      verifyStagedAsarUnpackCoverage({
-        stagedNodeModulesDir: stagedRuntimeNodeModulesDir,
-        desktopPackageRoot,
-        patterns: createDesktopAsarUnpackPatterns(targetPlatform.key),
-        targetPlatformKey: targetPlatform.key,
-      }),
-    );
-    console.log(`[beforePack] staged whitelist runtime node_modules packages=${stagedPackages.length}`);
   },
   afterExtract: async (context) => {
     const framework = context.packager.info.framework;
-    const resources = resolve(context.appOutDir, "resources");
-    await stageElectronNotices(context.appOutDir, resources, framework.version);
+    // 此时 macOS 尚未将 Electron.app 改为产品名，但 builder 已将两份许可移进该包的 Resources。
+    const isMac = context.electronPlatformName === "darwin";
+    const resources = isMac
+      ? resolve(context.appOutDir, framework.distMacOsAppName, "Contents", "Resources")
+      : resolvePackagedResourcesDir(context);
+    await stageElectronNotices(isMac ? resources : context.appOutDir, resources, framework.version);
   },
   afterPack: async (context) => {
     try {
@@ -521,7 +531,7 @@ export default {
         finalizePackagedAppAsar(context),
       );
       const asarEntries = runTimedSync("afterPack:listAppAsarEntries", () =>
-        readPackagedAsarEntries(context),
+        readPackagedAsarEntries(resolveAppAsarPath(context)),
       );
       runTimedSync("afterPack:assertPackagedRuntimeClosurePresent", () =>
         assertPackagedRuntimeClosurePresent(asarEntries),
@@ -529,12 +539,20 @@ export default {
       runTimedSync("afterPack:assertPackagedNativeResourcePolicy", () =>
         assertPackagedNativeResourcePolicy(asarEntries),
       );
-      runTimedSync("afterPack:assertPackagedNodePtyPrebuild", () =>
-        assertPackagedNodePtyPrebuild(context),
+      await runTimedAsync("afterPack:verifyContextEngineAssets", async () => {
+        // 不论本次是否因 sourcemap 清理触发重打包，都核对最终 sidecar 和独立 Agent 的实际字节。
+        // Agent 是独立的 release 入口，必须从 zcode.cjs 的真实位置解析，不能只看目录里恰好有文件。
+        const resources = resolvePackagedResourcesDir(context);
+        await verifyAsarContextEngineAssets(asarEntries, resolve(resources, "app.asar.unpacked"));
+        await verifyAgentRuntimeAssets(resolve(resources, "glm"), targetPlatform.key);
+      });
+      await runTimedAsync("afterPack:verifyDesktopRuntimeEntries", () =>
+        verifyDesktopRuntimeEntries(asarEntries, `${resolveAppAsarPath(context)}.unpacked`, targetPlatform.key),
       );
       runTimedSync("afterPack:verifyPackagedAsarModuleGraph", () => {
         const result = verifyPackagedAsarModuleGraph({
           appAsarPath: resolveAppAsarPath(context),
+          targetPlatformKey: targetPlatform.key,
         });
         console.log(`[afterPack] verified reachable app.asar modules count=${result.visitedFilesCount}`);
       });
@@ -669,6 +687,13 @@ export default {
       // 不再随包内置独立 Node 二进制。远端 SSH/WSL 仍走原生二进制（无 Electron）。
       from: `bundled-agents/${targetPlatform.key}/glm`,
       to: "glm",
+      filter: ["**/*", ".node-bundle-meta.json", "!node_modules{,/**/*}", "!**/*.map"],
+    },
+    {
+      // 与 CUA helper 相同，electron-builder 会跳过 from 根下的 node_modules。
+      // 单独映射依赖树，避免安装后只剩 zcode.cjs 而缺少 keyring 和动态 grammar。
+      from: `bundled-agents/${targetPlatform.key}/glm/node_modules`,
+      to: "glm/node_modules",
       filter: ["**/*", "!**/*.map"],
     },
     {

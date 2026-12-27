@@ -12,6 +12,7 @@ import type {
   EnvInfo,
 } from "./types.js";
 import type { ToolRegistry } from "../tool/registry.js";
+import { estimateMessageTokens } from "../compact/index.js";
 import { estimateTokens } from "./utils.js";
 import { buildCliPrefixSection } from "./sections/cli-prefix.js";
 import { buildIdentitySection } from "./sections/identity.js";
@@ -402,7 +403,7 @@ export function createContextBuilder(config: ContextBuilderConfig): ContextBuild
 export const CACHE_PREFIX_HEAD_MESSAGE_LIMIT = 2;
 
 /** 指纹口径版本；改哈希内容/顺序时必须一起升，避免新旧值混比。 */
-const CACHE_PREFIX_FINGERPRINT_VERSION = "zcode-cache-prefix-v1";
+const CACHE_PREFIX_FINGERPRINT_VERSION = "zcode-cache-prefix-v4";
 
 /** sha256 前 16 位足够做进程内比对，日志里也更短。 */
 const FINGERPRINT_HEX_LENGTH = 16;
@@ -445,6 +446,8 @@ export function computeCachePrefixFingerprint(input: CachePrefixInput): CachePre
   let stableSystemCount = 0;
   for (let index = 0; index < input.messages.length; index += 1) {
     const message = input.messages[index]!;
+    // 缓存只覆盖前导 system；中途公告即使带长 TTL 也不是前缀，不能逐步重扫长历史。
+    if (message.role !== "system") break;
     if (!isStableSystemMessage(input.messages, index)) continue;
     const content = messageContentText(message.content);
     stableSystemTokens += estimateTokens(content);
@@ -471,26 +474,25 @@ export function computeCachePrefixFingerprint(input: CachePrefixInput): CachePre
   hasher.update(`\u0000tool-count:${input.tools.length}`);
 
   const headMessages = collectCachePrefixHeadMessages(input.messages);
-  let prefixMessageTokens = 0;
+  // 调用 ID、块结构与字段名属于指纹，不是正文预算。复用 compact 逐条计算 reasoning 与参数。
+  const prefixMessageTokens = estimateMessageTokens(headMessages);
   for (const message of headMessages) {
     const content = messageContentText(message.content);
-    prefixMessageTokens += estimateTokens(content);
     hasher.update("\u0000message\u0000");
     hasher.update(message.role);
     hasher.update("\u0000");
     hasher.update(content);
-    if (message.toolCalls && message.toolCalls.length > 0) {
-      // 最早一条 assistant 可能只有工具调用、正文为空；调用本身也算前缀内容。
-      hasher.update("\u0000tool-calls\u0000");
-      hasher.update(
-        stableStringify(
-          message.toolCalls.map((call) => ({
-            name: call.name,
-            input: call.input,
-            toolCallId: call.id,
-          })),
-        ),
-      );
+    if (message.toolCallId !== undefined) {
+      // 同文回执可能对应不同调用。只把配对身份写入指纹，不把 ID 或工具名算作结果正文。
+      hasher.update("\u0000tool-result\u0000");
+      hasher.update(stableStringify([message.toolCallId, message.toolName]));
+    }
+    // 单个参数的 getter 异常不能抹掉整批调用身份；逐项写入也避免再次转义超长参数。
+    for (const call of message.toolCalls ?? []) {
+      hasher.update("\u0000tool-call\u0000");
+      hasher.update(stableStringify([call.id, call.name]));
+      hasher.update("\u0000");
+      hasher.update(stableStringify(call.input));
     }
   }
   hasher.update(`\u0000message-count:${headMessages.length}`);
@@ -545,10 +547,16 @@ function messageContentText(content: ModelInputMessage["content"]): string {
  * 只用于指纹输入（schema / 消息块），不承担持久化职责。
  */
 function stableStringify(value: unknown): string {
-  return JSON.stringify(sortForHashing(value));
+  try {
+    return JSON.stringify(sortForHashing(value));
+  } catch {
+    // 观测不负责校验工具入参。异常 getter 等不能让指纹路径阻断请求，也不记录原值。
+    return "[unserializable]";
+  }
 }
 
 function sortForHashing(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
+  if (typeof value === "bigint") return `[bigint:${value}]`;
   if (value === null || typeof value !== "object") {
     // undefined / function / symbol 在 JSON 里等价于缺席；统一成 null 以免结果依赖出现位置。
     if (value === undefined || typeof value === "function" || typeof value === "symbol") {
@@ -557,16 +565,19 @@ function sortForHashing(value: unknown, seen: WeakSet<object> = new WeakSet()): 
     return value;
   }
   if (seen.has(value)) return "[circular]";
+  // 只把当前祖先链上的对象视为环。共享同一参数对象与逐条构造等价，不应产生不同指纹。
   seen.add(value);
-  if (Array.isArray(value)) {
-    return value.map((item) => sortForHashing(item, seen));
+  try {
+    if (Array.isArray(value)) return value.map((item) => sortForHashing(item, seen));
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = Object.create(null);
+    for (const key of Object.keys(record).sort()) {
+      const next = record[key];
+      if (next === undefined) continue;
+      sorted[key] = sortForHashing(next, seen);
+    }
+    return sorted;
+  } finally {
+    seen.delete(value);
   }
-  const record = value as Record<string, unknown>;
-  const sorted: Record<string, unknown> = {};
-  for (const key of Object.keys(record).sort()) {
-    const next = record[key];
-    if (next === undefined) continue;
-    sorted[key] = sortForHashing(next, seen);
-  }
-  return sorted;
 }

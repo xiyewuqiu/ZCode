@@ -23,7 +23,11 @@ function record(taskType: V4SessionRecordView["taskType"] = "interactive"): V4Se
   } as V4SessionRecordView;
 }
 
-function envelope(type: CommandEnvelope["type"], payload: unknown = {}): CommandEnvelope {
+function envelope(
+  type: CommandEnvelope["type"],
+  payload: unknown = {},
+  residentChildBindingId?: string,
+): CommandEnvelope {
   return {
     clientId: "client-1",
     commandId: `cmd-${type}`,
@@ -31,10 +35,34 @@ function envelope(type: CommandEnvelope["type"], payload: unknown = {}): Command
     payload,
     sessionId: "parent-1",
     type,
+    ...(residentChildBindingId ? { residentChildBindingId } : {}),
   } as CommandEnvelope;
 }
 
 describe("v4 native selection side chat", () => {
+  it("child 首输入落账时换绑，只按原准入键取消，不启动新实例", async () => {
+    vi.clearAllMocks();
+    const parent = record();
+    const child = record("selection_side_chat");
+    child.app.sessionId = "child-1";
+    const cancelInputCommand = vi.fn();
+    const host: V4CommandCoreHost = {
+      getRecord: (id) => id === "child-1" ? child : parent,
+      createSelectionSideSession: async () => ({ sessionId: "child-1" }),
+      admitInputCommand: async () => {
+        child.app = { ...child.app };
+        return { sourceCommandId: "cmd-createSelectionSideSession" } as never;
+      },
+      cancelInputCommand,
+    };
+    await expect(new V4CommandExecutor(host).execute(
+      envelope("createSelectionSideSession", { firstInput: { text: "old" } }),
+    )).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(startPromptTurn).not.toHaveBeenCalled();
+    expect(cancelInputCommand).toHaveBeenCalledWith(
+      "child-1", "queue_cmd-createSelectionSideSession", "fault.command.inputRejected",
+    );
+  });
   it("从 envelope 父会话创建 child 并返回结构化 ACK result", async () => {
     const parent = record();
     const createSelectionSideSession = vi.fn().mockResolvedValue({
@@ -57,6 +85,68 @@ describe("v4 native selection side chat", () => {
       type: "createSelectionSideSession",
       sessionId: "child-1",
     });
+  });
+
+  it("有 residentChildBindingId 时把一次性关联号传入 bridge，并在绑定成功后才启动首输入", async () => {
+    vi.clearAllMocks();
+    const parent = record();
+    const child = record();
+    child.app.sessionId = "child-1";
+    const createSelectionSideSession = vi.fn().mockResolvedValue({
+      sessionId: "child-1",
+      residentChildBindingStatus: "bound",
+    });
+    const admitInputCommand = vi.fn(async () => null);
+    vi.mocked(startPromptTurn).mockResolvedValue({
+      turnStarted: Promise.resolve(),
+      admission: {
+        completion: Promise.resolve({}),
+        kind: "started_turn",
+        turnId: "turn-1",
+      },
+      messageId: "message-1",
+    });
+    const host: V4CommandCoreHost = {
+      createSelectionSideSession,
+      admitInputCommand,
+      getRecord: (sessionId) =>
+        sessionId === "parent-1" ? parent : sessionId === "child-1" ? child : undefined,
+    };
+
+    await new V4CommandExecutor(host).execute(
+      envelope("createSelectionSideSession", { firstInput: { text: "你好" } }, "binding-1"),
+    );
+
+    expect(createSelectionSideSession).toHaveBeenCalledWith("parent-1", {
+      revisionAtDecision: 0,
+      sourceCommandId: "cmd-createSelectionSideSession",
+      residentChildBindingId: "binding-1",
+    });
+    expect(admitInputCommand).toHaveBeenCalled();
+    expect(startPromptTurn).toHaveBeenCalled();
+  });
+
+  it("resident child 绑定失败时保留 child PONR，但禁止侧聊首输入冒充 accepted", async () => {
+    vi.clearAllMocks();
+    const parent = record();
+    const createSelectionSideSession = vi.fn().mockResolvedValue({
+      sessionId: "child-1",
+      residentChildBindingStatus: "bindingFailed",
+    });
+    const admitInputCommand = vi.fn(async () => null);
+    const host: V4CommandCoreHost = {
+      createSelectionSideSession,
+      admitInputCommand,
+      getRecord: (sessionId) => (sessionId === "parent-1" ? parent : undefined),
+    };
+
+    await expect(
+      new V4CommandExecutor(host).execute(
+        envelope("createSelectionSideSession", { firstInput: { text: "不要启动" } }, "binding-1"),
+      ),
+    ).rejects.toMatchObject({ reasonCode: "fault.command.childBindingFailed" });
+    expect(admitInputCommand).not.toHaveBeenCalled();
+    expect(startPromptTurn).not.toHaveBeenCalled();
   });
 
   it("携带 firstInput 时只在 child 上启动首轮普通输入", async () => {

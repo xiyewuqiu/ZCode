@@ -1,7 +1,8 @@
-import { IZCodeAgentService } from "@zcode/services";
+import { ISourceServerWorkspaceService, IZCodeAgentService } from "@zcode/services";
 import {
   createServerHostServices,
   createTopicResourcePeers,
+  createZCodeAgentConnectionScope,
   disposeServiceResourcesAndWait,
   getAppConfigDir,
 } from "@zcode/services/node";
@@ -14,10 +15,7 @@ import {
   EXTERNAL_API_AUTH_TOKEN_ENV,
   resolveExternalApiAuthToken,
 } from "./external-api/auth.js";
-import {
-  createExternalApiServiceHandlers,
-  resolveExternalApiAllowedWorkspaces,
-} from "./external-api/handlers.js";
+import { createExternalApiHostOptions } from "./external-api/handlers.js";
 import {
   createExternalApiHttpServer,
   EXTERNAL_API_HTTP_HOST_ENV,
@@ -50,22 +48,29 @@ async function main(): Promise<void> {
     providerProvisioningTargetEnabled: false,
   });
 
-  const agentService = services.getOptional(IZCodeAgentService);
-  if (!agentService) {
-    throw new Error("IZCodeAgentService is unavailable in the external HTTP server");
+  let externalServer: ReturnType<typeof createExternalApiHttpServer>;
+  try {
+    const agentService = services.getOptional(IZCodeAgentService);
+    if (!agentService) {
+      throw new Error("IZCodeAgentService is unavailable in the external HTTP server");
+    }
+    const workspaceService = services.getOptional(ISourceServerWorkspaceService);
+    if (!workspaceService) throw new Error("External HTTP server requires a workspace authority");
+    // 独立 HTTP 绕过内部 RPC identity mapper，必须用同一个 Source Server 解析项目键，
+    // 否则路径别名会分裂会话查询与写权；对外仍只授权配置路径。
+    const binding = await createExternalApiHostOptions(
+      agentService,
+      (context, owner) => createZCodeAgentConnectionScope(agentService, context, agentService, owner),
+      async (workspacePath) => (await workspaceService.resolveWorkspace({ workspacePath })).canonicalWorkspaceKey,
+    );
+    externalServer = createExternalApiHttpServer({ ...binding, authToken: auth.token, host, port });
+    const address = await externalServer.listen();
+    log(`external API listening on http://${address.host}:${address.port}`);
+  } catch (error) {
+    // 端口冲突等启动失败不会进入信号退出链，已经创建的 Host 资源也必须释放。
+    await disposeServiceResourcesAndWait(services);
+    throw error;
   }
-  const handlers = createExternalApiServiceHandlers({
-    service: agentService,
-    allowedWorkspaces: resolveExternalApiAllowedWorkspaces(process.env),
-  });
-  const externalServer = createExternalApiHttpServer({
-    handlers,
-    authToken: auth.token,
-    host,
-    port,
-  });
-  const address = await externalServer.listen();
-  log(`external API listening on http://${address.host}:${address.port}`);
   if (auth.generated) {
     // 生成的临时 token 只写 stderr 一次，绝不进入 stdout/落盘。
     console.error(

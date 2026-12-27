@@ -294,6 +294,8 @@ export interface ToolExecutionContext {
   clientMode?: "desktop-continuous" | "web-remote-replayable";
   deliveryKind?: "desktop-continuous" | "web-remote-replayable";
   memoryRoot?: string;
+  /** 含 index-settings.json 的共享根，与项目记忆目录独立。 */
+  contextIndexRoot?: string;
   runtimeScope?: ToolRuntimeScope;
   /** 本 runtime 是前台启动的子代理；后台 Bash 据此说明最终回复之后不会再有通知。 */
   syncSubagent?: boolean;

@@ -84,6 +84,7 @@ import { resolveWorkflowDefaultConcurrency } from "../src/app/workflow-default-c
 import { replayRunProgress } from "../src/app/dynamic-workflow-run-replay.js";
 import { workflowActorModelPolicy } from "../src/app/workflow-actor-model.js";
 import { workflowActorToolPolicy } from "../src/app/workflow-actor-tools.js";
+import { defer } from "../src/app/workflow-driver-helpers.js";
 import {
   WORKFLOW_QUOTA_RESUME_MARGIN_MS,
   startWorkflowQuotaAutoResume,
@@ -154,12 +155,14 @@ type ActorPlan =
   // 它的 turn 永远落不了地，于是那个会话「写完了没有」永远答不上来（driver 的静默账因此
   // 拒绝接续它的在飞 ask，见 workflow-driver-quiescence.ts）。本种类才是正常形状。
   | { kind: "hang-until-cancelled" }
+  // 在真实模型请求入口同步并行用例；测试控制返回时机，不替换 runtime、driver 或引擎。
+  | { kind: "controlled"; reply: (signal: AbortSignal | undefined) => Promise<string> }
   // 模型请求以 adapter 错误 reject（模型侧错误收容用例）。
   | { kind: "throw"; error: unknown };
 
 /** 一次 generateText 请求的观察面：模型这一轮看见的消息与被提供的工具。 */
 interface ModelRequestLog {
-  requests: { messages?: unknown; tools?: readonly { name: string }[] }[];
+  requests: { abortSignal?: AbortSignal; messages?: unknown; tools?: readonly { name: string }[] }[];
 }
 
 /** 脚本化 model adapter（同 workflow-driver.helpers 的模式，本文件按 actor 键取计划）。 */
@@ -176,7 +179,11 @@ function scriptedModelAdapter(
       tools?: readonly { name: string }[];
     }) {
       onCall?.();
-      log?.requests.push({ messages: request?.messages, tools: request?.tools });
+      log?.requests.push({
+        abortSignal: request?.abortSignal,
+        messages: request?.messages,
+        tools: request?.tools,
+      });
       const planned: ActorPlan = responses[index++] ?? {
         kind: "text",
         text: "(no further scripted response)",
@@ -250,7 +257,7 @@ function scriptedModelAdapter(
         finishReason: "stop",
         model: "scripted",
         providerMetadata: undefined,
-        text: planned.text,
+        text: planned.kind === "controlled" ? await planned.reply(request?.abortSignal) : planned.text,
         usage,
       };
     },
@@ -265,7 +272,9 @@ interface HarnessOptions {
   journal?: JournalStorePort;
   /** 让 actor runtime 的 turn 永不自行结束，用于取消用例。 */
   hangActors?: boolean;
-  actorCleanup?: () => Promise<void>;
+  /** 只拦住指定 actor 的异步返回；其余创建、持久化、建链仍走生产编排。 */
+  actorStartup?: (key: string, step: "factory" | "persist") => Promise<void> | undefined;
+  actorCleanup?: (key: string) => Promise<void>;
   /**
    * 会话静默的有界等待上界（缺省 {@link AMEND_TRANSCRIPT_QUIESCE_MS} = 5 秒）。只有「修订一个
    * turn 落不了地的在飞前驱」这一条路会真的等满，所以只有那组用例需要把它缩下来。
@@ -589,7 +598,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         const closeBrowserSession = runtime.closeBrowserSession.bind(runtime);
         runtime.closeBrowserSession = async () => {
           await closeBrowserSession();
-          await options.actorCleanup!();
+          await options.actorCleanup!(key);
         };
       }
       const originalSubscribe = runtime.subscribeEvents.bind(runtime);
@@ -603,6 +612,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
       runtime.ensureSessionPersistedForExternalActivity = async (title, opts) => {
         persistedTitles.push(title);
         order.push(`persist:${key}`);
+        const pending = options.actorStartup?.(key, "persist");
+        if (pending) await pending;
         return original(title, opts);
       };
       // resumeFromStore 全量替身（不调 original）：harness 的 runtime 没有 sessionStore，
@@ -618,7 +629,8 @@ function makeHarness(options: HarnessOptions = {}): Harness {
         }
         return { resumed: true } as never;
       };
-      return runtime;
+      const pending = options.actorStartup?.(key, "factory");
+      return pending ? pending.then(() => runtime) : runtime;
     },
     executionPort: options.executionPort ?? unsupportedExecutionPort(),
     fileSystemPort,
@@ -819,6 +831,78 @@ describe("dynamic workflow run service — 常驻登记（Engine ownership 规�
     // 恰好一次：submit 只经 trackSettlement 这一个登记点。
     expect(hook.works).toHaveLength(1);
     expect(harness.journal.getRun(runId)?.status).toBe("completed");
+  });
+
+  it("修订 run 重建缓存前同步占位，同一注册表只编译和登记一次，独立注册表不互挡", async () => {
+    const runId = "dwfrun-resume-admission";
+    const journal = new SweepableJournalStore();
+    journal.createRun({
+      runId,
+      cwd: TEST_CWD,
+      scriptText: TYPED_SCRIPT,
+      caps: { maxConcurrency: 2 },
+      spentTokens: 0,
+      status: "stopped",
+      stopReason: "user",
+      // 即使前驱已清理，重建也要跨过 await；不能让第二个请求在这段空隙再编译一次。
+      resumedFrom: "dwfrun-removed-predecessor",
+    });
+    const hook = recorder();
+    const owner = makeHarness({ journal, registerResidencyBlockingWork: hook.register });
+    const other = makeHarness();
+    preloadRun(other.journal, { runId, scriptText: BROKEN_SCRIPT, status: "stopped", stopReason: "user" });
+    compiledScripts.length = 0;
+    const first = owner.service.resume!(runId);
+    expect(hook.works).toHaveLength(0);
+    const duplicate = owner.service.resume!(runId);
+    const independent = other.service.resume!(runId);
+    expect(compiledScripts).toEqual([TYPED_SCRIPT, BROKEN_SCRIPT]);
+    expect(await duplicate).toEqual({ ok: false, reason: "already_running" });
+    expect(await independent).toMatchObject({ ok: false, reason: "compile_failed" });
+    expect(await first).toMatchObject({ ok: true, runId });
+    await settle(owner, runId);
+    expect(hook.works).toHaveLength(1);
+    expect(owner.runEvents.filter(({ eventType }) => eventType === "run-started")).toHaveLength(1);
+    expect(owner.service.countLiveRuns()).toBe(0);
+
+    // 编译拒绝和读 journal 抛错都必须退还占位；后一次不能卡在 already_running。
+    vi.spyOn(other.journal, "getRun").mockImplementationOnce(() => {
+      throw new Error("resume read failed");
+    });
+    await expect(other.service.resume!(runId)).rejects.toThrow("resume read failed");
+    expect(await other.service.resume!(runId)).toMatchObject({ ok: false, reason: "compile_failed" });
+  });
+
+  it("登记上界后启动同步抛错也必须纳入结算、释放上界并只通知一次", async () => {
+    const hook = recorder();
+    const concurrency = createWorkflowConcurrencyGovernor({ defaultConcurrency: 2 });
+    const setBound = vi.spyOn(concurrency, "setRunBound");
+    const clearBound = vi.spyOn(concurrency, "clearRunBound");
+    const harness = makeHarness({ concurrency, registerResidencyBlockingWork: hook.register });
+    const settled = vi.fn();
+    harness.service.subscribeRunSettled(settled);
+    // 新 run 在 launch 中同步读取 lineage，早于 runWorkflowScript 返回 promise。
+    vi.spyOn(harness.journal, "getRun").mockImplementationOnce(() => {
+      throw new Error("launch lineage read failed");
+    });
+    const submitted = harness.service.submit({
+      cwd: TEST_CWD,
+      scriptText: TYPED_SCRIPT,
+      maxConcurrency: 2,
+      trace: traceFor("launch-sync-throw"),
+    });
+    expect(hook.works).toHaveLength(1);
+    const { runId } = await submitted;
+    await hook.works[0];
+    expect(setBound.mock.calls).toEqual([[runId, 2]]);
+    expect(clearBound.mock.calls).toEqual([[runId]]);
+    expect(settled.mock.calls).toEqual([[{ runId, liveRunCount: 0 }]]);
+    expect(harness.service.countLiveRuns()).toBe(0);
+    expect(await harness.service.waitForTask(runId)).toMatchObject({ status: "failed", runStatus: "errored" });
+    expect(harness.logs).toContainEqual(expect.objectContaining({
+      context: expect.objectContaining({ event: "dynamic_workflow.run.start_failed", runId, errorMessage: "launch lineage read failed" }),
+    }));
+    await harness.service.close();
   });
 
   it("resume 同样在同一同步片登记一次（登记的是新起的那条结算）", async () => {
@@ -3430,6 +3514,18 @@ describe("dynamic workflow run service — 外来终态行（Engine ownership �
     expect(record?.status).toBe("completed");
     expect(record?.failure).toBeUndefined();
     expect(record?.stopReason).toBeUndefined();
+  });
+
+  it("外来 completed 行不能让活条目提前带 output，也不能替代本地结算", async () => {
+    const harness = parkedHarness("本地产物");
+    const { runId, qid } = await parkedRun(harness, "foreign-completed");
+    harness.journal.updateRunStatus(runId, "completed", { result: "外来产物" });
+    const live = await harness.service.getTask(runId);
+    expect(live?.status).toBe("running");
+    expect(live).not.toHaveProperty("output");
+    expect(await harness.service.resolveQuestion(qid, "继续")).toMatchObject({ ok: true });
+    expect((await harness.service.waitForTask(runId))?.output).toBe("本地产物");
+    expect(harness.journal.getRun(runId)?.result).toBe("本地产物");
   });
 
   it("外来终态行期间 waitForTask 仍然等真正的结算", async () => {
@@ -8157,34 +8253,183 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
       context,
     });
 
-  it("一个子代理撞上确定性模型错误 → run stopped(provider)，兄弟在飞 ask 被 abort，可恢复", async () => {
-    const harness = makeHarness({
+  const authError = () =>
+    adapterError(
+      {
+        reason: "auth_failed",
+        providerId: "prov",
+        modelId: "alpha",
+        providerCode: "1006",
+        retryable: false,
+      },
+      "[1006] token expired",
+    );
+
+  // 分世比对，不能只数两条事件：同一节点结算两次、另一个漏结算时总数也对。
+  function expectParallelLife(
+    events: readonly DynamicWorkflowRunProgressPayload[],
+    outcome: "cancelled" | "ok",
+    dispatched = ["ask#1@1", "ask#2@1"],
+  ): void {
+    const instances = (type: string) =>
+      events
+        .filter((event) => event.eventType === type)
+        .map(({ payload }) => refToString(payload.instance as { siteId: string; ordinal: number }))
+        .sort();
+    expect(instances("node-queued")).toEqual(["ask#1@1", "ask#2@1"]);
+    expect(instances("node-dispatched")).toEqual(dispatched);
+    expect(instances("node-settled")).toEqual(["ask#1@1", "ask#2@1"]);
+    expect(events.filter((e) => e.eventType === "node-settled").map((e) => e.payload.outcome))
+      .toEqual([outcome, outcome]);
+    expect(events.filter((e) => e.eventType === "run-settled")).toHaveLength(1);
+    expect(events.at(-1)).toMatchObject({
+      eventType: "run-settled",
+      payload: { status: outcome === "ok" ? "completed" : "stopped" },
+    });
+  }
+
+  /** 独立对照持久轨和直播轨：即使旧 driver 的 emit 被 owner 门挡掉，也不能暗改 journal。 */
+  function expectProviderStop(harness: Harness, runId: string, admitted: string[]) {
+    const events = harness.journal.listEvents(runId, { types: "all", reportItems: "all" });
+    expect(events.map(({ sequence, event }) => [sequence, event.type])).toEqual(
+      harness.runEvents.map(({ sequence, eventType }) => [sequence, eventType]),
+    );
+    const nodes = harness.journal.listNodes(runId, { kinds: ["ask"], withResult: true });
+    expect(nodes.map((node) => refToString(node)).sort()).toEqual(admitted);
+    for (const node of nodes) {
+      expect(node.status).toBe("running");
+      expect(node.result).toBeUndefined();
+      expect(node.error).toBeUndefined();
+      expect(node.stats).toBeUndefined();
+      expect(node.messageBoundary).toBeUndefined();
+    }
+    expect(events.flatMap(({ event }) => event.type === "node-settled"
+      ? [[refToString(event.instance), event.outcome]] : []).sort()).toEqual(
+      admitted.map((instance) => [instance, "cancelled"]),
+    );
+    const record = harness.journal.getRun(runId);
+    expect(record).toMatchObject({
+      status: "stopped",
+      stopReason: "provider",
+      spentTokens: 0,
+      failure: { code: "ProviderStop", providerStop: { subagent: "actor#1@1", providerCode: "1006" } },
+    });
+    expect(record?.result).toBeUndefined();
+    expect(events.filter(({ event }) => event.type === "run-settled")).toHaveLength(1);
+    expect(events.at(-1)?.event).toMatchObject({
+      type: "run-settled",
+      status: "stopped",
+      stopReason: "provider",
+      error: record?.failure,
+    });
+    expect(harness.service.countLiveRuns()).toBe(0);
+  }
+
+  function parallelSignals(harness: Harness): AbortSignal[] {
+    return ["actor#1@1", "actor#2@1"].map((actor) => {
+      const requests = harness.actorModelRequests[actor]?.requests;
+      expect(requests).toHaveLength(1);
+      const signal = requests?.[0]?.abortSignal;
+      if (!signal) throw new Error(`${actor} 没有收到模型取消信号`);
+      return signal;
+    });
+  }
+
+  async function stopParallelRun(lateReply: Promise<string>) {
+    // 两条 ask 通过沙箱分行送达。alpha 立即抛错时，beta 甚至还没准入；不能拿定时器猜
+    // 第二行何时到达。只在两个真实 runtime 都已进入模型层后，才让 alpha 失败。
+    const betaStarted = defer<void>();
+    const betaEvents: string[] = [];
+    let lateSubmit: Promise<{ accept: boolean }> | undefined;
+    let reentrantSubmit: Promise<{ accept: boolean }> | undefined;
+    const releases: Promise<unknown>[] = [];
+    const options: HarnessOptions = {
+      registerResidencyBlockingWork: (work) => releases.push(work),
+      onRunEvent(event) {
+        if (event.eventType !== "node-settled" || event.payload.outcome !== "cancelled") return;
+        const beta = harness.actorRuntimeInputs.find(({ actor }) => actor.siteId === "actor#2");
+        if ((event.payload.instance as { siteId: string }).siteId === "ask#1") {
+          // 引擎按准入顺序逐个取消。首个事件的同步观察者仍能拿到尚未 abort 的 beta 端口；
+          // 这时不能把 beta 从 live 集抢走，否则会得到 cancelled + ok，并漏掉 beta 的 abort。
+          betaEvents.push("alpha-settled");
+          reentrantSubmit = beta?.submitPort.respond({
+            toolCallId: createToolCallId("reentrant-submit"),
+            trace: traceFor("reentrant-submit"),
+            result: { text: "抢先提交" },
+          });
+        } else if ((event.payload.instance as { siteId: string }).siteId === "ask#2") {
+          betaEvents.push("settled");
+          // 此时 driver 尚未 dispose，真实会话端口仍在；引擎不会再给取消的 ask 回裁决。
+          lateSubmit = beta?.submitPort.respond({
+            toolCallId: "late-submit",
+            trace: traceFor("late-submit"),
+            result: { text: "过期提交" },
+          });
+        }
+      },
       actorScripts: {
         "actor#1@1": [
           {
-            kind: "throw",
-            error: adapterError(
-              {
-                reason: "auth_failed",
-                providerId: "prov",
-                modelId: "alpha",
-                providerCode: "1006",
-                retryable: false,
-              },
-              "[1006] token expired",
-            ),
+            kind: "controlled",
+            async reply() {
+              await betaStarted.promise;
+              throw authError();
+            },
           },
         ],
-        "actor#2@1": [{ kind: "hang" }],
+        "actor#2@1": [
+          {
+            kind: "controlled",
+            reply(signal) {
+              signal?.addEventListener("abort", () => betaEvents.push("abort"), { once: true });
+              betaStarted.resolve();
+              // 故意不随 abort 返回：run 必须先结算，不能等不配合的 provider。
+              return lateReply;
+            },
+          },
+        ],
       },
-    });
+    };
+    const harness = makeHarness(options);
+    const notices: string[] = [];
+    harness.service.subscribeRunSettled(({ runId }) => notices.push(runId));
     const runId = await submitRun(harness, {
       cwd: TEST_CWD,
+      maxConcurrency: 2,
       parentSessionId: HARNESS_PARENT_SESSION,
       scriptText: PARALLEL_SCRIPT,
       trace: traceFor("provider-stop"),
     });
-    await settle(harness, runId);
+    const waiting = await harness.service.waitForTask(runId);
+    expect(waiting).toMatchObject({
+      status: "cancelled", runStatus: "stopped", stopReason: "provider", failure: { code: "ProviderStop" },
+    });
+    expect(notices).toEqual([runId]);
+    expectProviderStop(harness, runId, ["ask#1@1", "ask#2@1"]);
+
+    const actors = harness.actorRuntimeInputs.map(({ actor }) => refToString(actor)).sort();
+    expect(actors).toEqual(["actor#1@1", "actor#2@1"]);
+    for (const actor of actors) expect(harness.actorModelRequests[actor]?.requests).toHaveLength(1);
+    const sessionIds = harness.actorRuntimeInputs.map((input) => input.sessionId).sort();
+    expect(new Set(sessionIds).size).toBe(2);
+    expect(harness.taskLinks.map((link) => link.childSessionId).sort()).toEqual(sessionIds);
+    for (const link of harness.taskLinks) {
+      expect(link).toMatchObject({ role: "workflow_actor", parentSessionId: HARNESS_PARENT_SESSION });
+      expect(link.path).toContain(runId);
+    }
+    // 只在 dispose 时才 abort 也不合格：必须在自己的取消事件之前传播到请求。
+    expect(betaEvents).toEqual(["alpha-settled", "abort", "settled"]);
+    expect(await reentrantSubmit).toMatchObject({ accept: false });
+    expect(await lateSubmit).toMatchObject({ accept: false });
+    expectParallelLife(harness.runEvents, "cancelled");
+    const stoppedSignals = parallelSignals(harness);
+    expect(new Set(stoppedSignals).size).toBe(2);
+    expect(stoppedSignals[1]?.aborted).toBe(true);
+    expect(releases).toHaveLength(1);
+    let released = false;
+    void releases[0]!.then(() => { released = true; });
+    await harness.service.getTask(runId);
+    expect(released).toBe(false);
 
     const record = harness.journal.getRun(runId);
     expect(record?.status).toBe("stopped");
@@ -8199,11 +8444,37 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
       rawMessage: "[1006] token expired",
     });
     // 节点：触发者与兄弟都以 node-settled(cancelled) 收场（与 cancel 同），没有 failed 节点；
-    // journal 的节点行保持 running（与 cancel 同：resume 时重新派发）。
-    const settledNodes = harness.runEvents.filter(
-      (event) => event.runId === runId && event.eventType === "node-settled",
-    );
+    // journal 的节点行保持 running（与 cancel 同：resume 时重新派发）。每个已派发 ask 必须且只能
+    // 有一条 dispatched 与一条 cancelled，不能用 arrayContaining 把重复结算藏过去。
+    const askInstances = [
+      { siteId: "ask#1", ordinal: 1 },
+      { siteId: "ask#2", ordinal: 1 },
+    ] as const;
+    const runEvents = harness.runEvents.filter((event) => event.runId === runId);
+    const dispatchedNodes = runEvents.filter((event) => event.eventType === "node-dispatched");
+    const settledNodes = runEvents.filter((event) => event.eventType === "node-settled");
+    expect(dispatchedNodes).toHaveLength(askInstances.length);
     expect(settledNodes.map((event) => event.payload.outcome)).toEqual(["cancelled", "cancelled"]);
+    for (const instance of askInstances) {
+      expect(
+        dispatchedNodes.filter(
+          (event) =>
+            (event.payload.instance as { siteId: string; ordinal: number }).siteId === instance.siteId &&
+            (event.payload.instance as { siteId: string; ordinal: number }).ordinal === instance.ordinal,
+        ),
+      ).toHaveLength(1);
+      expect(
+        settledNodes.filter(
+          (event) =>
+            (event.payload.instance as { siteId: string; ordinal: number }).siteId === instance.siteId &&
+            (event.payload.instance as { siteId: string; ordinal: number }).ordinal === instance.ordinal,
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          payload: expect.objectContaining({ instance, outcome: "cancelled" }),
+        }),
+      ]);
+    }
     const nodes = harness.journal
       .listNodes(runId, { kinds: "all", withResult: true })
       .filter((node) => node.kind === "ask");
@@ -8216,22 +8487,487 @@ describe("dynamic workflow run service — 模型侧错误的收容（apps/zcode
     expect(snapshot?.stopReason).toBe("provider");
     expect(snapshot?.failure?.code).toBe("ProviderStop");
     expect(snapshot?.failure?.providerStop?.kind).toBe("auth");
+    expect(snapshot?.failure?.providerStop).toEqual(record?.failure?.providerStop);
+    expect(snapshot).not.toHaveProperty("output");
+    expect(record).not.toHaveProperty("result");
+    expect(await harness.service.cancel(runId)).toBe(false);
 
     // run-settled 载荷：resumable + stopReason 随事件透出（UI 的 Resume 控件与原因行读它）。
     const settled = harness.runEvents.find((event) => event.eventType === "run-settled");
+    expect(harness.runEvents.at(-1)).toBe(settled);
+    expect(harness.runEvents.filter((event) => event.eventType === "run-settled")).toHaveLength(1);
     expect(settled?.payload).toMatchObject({
       status: "stopped",
       stopReason: "provider",
       resumable: true,
-      error: { code: "ProviderStop" },
+      error: { code: "ProviderStop", providerStop: record?.failure?.providerStop },
     });
     expect((await harness.service.listRunsForSession?.())?.[0]).toMatchObject({
       runId,
       status: "stopped",
       stopReason: "provider",
       failureCode: "ProviderStop",
+      failureMessage: record?.failure?.message,
       resumable: true,
     });
+    expect(released).toBe(false);
+    return { harness, options, releases, runId, sessionIds, stoppedSignals, notices };
+  }
+
+  it("首个模型错误后，已声明但尚未发问的兄弟不应有伪造的取消事件", async () => {
+    const harness = makeHarness({ actorScripts: { "actor#1@1": [{ kind: "throw", error: authError() }] } });
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      scriptText: [
+        "interface Answer { text: string }",
+        'const alpha = agent("alpha");',
+        'const beta = agent("beta");',
+        'const a = await alpha.ask<Answer>("first");',
+        'const b = await beta.ask<Answer>("second");',
+        "return a.text + b.text;",
+      ].join("\n"),
+      trace: traceFor("provider-stop-before-admission"),
+    });
+    await settle(harness, runId);
+    await harness.service.close();
+    expectProviderStop(harness, runId, ["ask#1@1"]);
+    expect(harness.journal.getActor(runId, "actor#2", 1)?.name).toBe("beta");
+    expect(harness.actorRuntimeInputs.map(({ actor }) => refToString(actor))).toEqual(["actor#1@1"]);
+    expect(harness.runEvents.flatMap(({ eventType, payload }) =>
+      ["node-queued", "node-dispatched", "node-settled"].includes(eventType)
+        ? [[eventType, payload.instance]] : [],
+    )).toEqual(["node-queued", "node-dispatched", "node-settled"].map((type) => [
+      type, { siteId: "ask#1", ordinal: 1 },
+    ]));
+  });
+
+  it.each(["factory", "persist"] as const)(
+    "兄弟卡在 %s 时 ProviderStop 先结算，迟到 runtime 只释放，不再接入会话",
+    async (step) => {
+      const starting = defer<void>();
+      const finish = defer<void>();
+      const closed: string[] = [];
+      const releases: Promise<unknown>[] = [];
+      const harness = makeHarness({
+        actorStartup(key, current) {
+          if (key !== "actor#2@1" || step !== current) return undefined;
+          starting.resolve();
+          return finish.promise;
+        },
+        actorCleanup: async (key) => { closed.push(key); },
+        registerResidencyBlockingWork: (work) => releases.push(work),
+        actorScripts: {
+          "actor#1@1": [{
+            kind: "controlled",
+            async reply() {
+              await starting.promise;
+              throw authError();
+            },
+          }],
+        },
+      });
+      try {
+        const runId = await submitRun(harness, {
+          cwd: TEST_CWD,
+          maxConcurrency: 2,
+          scriptText: PARALLEL_SCRIPT,
+          trace: traceFor(`provider-stop-${step}`),
+        });
+        await settle(harness, runId);
+        expectParallelLife(harness.runEvents, "cancelled", ["ask#1@1"]);
+        expectProviderStop(harness, runId, ["ask#1@1", "ask#2@1"]);
+        expect(releases).toHaveLength(1);
+        expect(closed).not.toContain("actor#2@1");
+        const beta = harness.journal.getActor(runId, "actor#2", 1);
+        expect(beta?.sessionId).toBeUndefined();
+        if (step === "factory") expect(beta?.resolvedModel).toBeUndefined();
+        else expect(beta?.resolvedModel).toBeDefined();
+        const events = harness.journal.listEvents(runId, { types: "all", reportItems: "all" });
+        finish.resolve();
+        await releases[0];
+        expect(closed.sort()).toEqual(["actor#1@1", "actor#2@1"]);
+        expect(harness.actorModelRequests["actor#1@1"]?.requests).toHaveLength(1);
+        expect(harness.actorModelRequests["actor#2@1"]?.requests).toEqual([]);
+        expect(harness.order.filter((entry) => entry === "persist:actor#2@1")).toHaveLength(
+          step === "factory" ? 0 : 1,
+        );
+        expect(harness.taskLinks.map(({ path }) => path)).toEqual([`dwf/${runId}/actor#1@1`]);
+        expect(harness.journal.getActor(runId, "actor#2", 1)).toEqual(beta);
+        expect(harness.journal.listEvents(runId, { types: "all", reportItems: "all" })).toEqual(events);
+        expectProviderStop(harness, runId, ["ask#1@1", "ask#2@1"]);
+      } finally {
+        finish.resolve();
+        await harness.service.close();
+      }
+    },
+  );
+
+  it("启动中建链失败仍由 driver 释放已创建的 runtime，保留原始节点错误", async () => {
+    const closed: string[] = [];
+    const harness = makeHarness({
+      actorCleanup: async (key) => { closed.push(key); },
+      taskLinkStore: {
+        async createSessionTaskLink() { throw new Error("actor link unavailable"); },
+      },
+    });
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      scriptText: TYPED_SCRIPT,
+      trace: traceFor("actor-link-failure"),
+    });
+    await settle(harness, runId);
+    await harness.service.close();
+    expect(closed).toEqual(["actor#1@1"]);
+    expect(harness.actorModelRequests["actor#1@1"]?.requests).toEqual([]);
+    expect(harness.journal.getNode(runId, "ask#1", 1)).toMatchObject({
+      status: "failed",
+      error: { code: "DriverError", message: expect.stringContaining("actor link unavailable") },
+    });
+  });
+
+  it("已结算但未恢复：兄弟模型迟到成功不应补用量、触发 nudge 或二次结算", async () => {
+    const late = defer<string>();
+    try {
+      const { harness, notices, releases, runId } = await stopParallelRun(late.promise);
+      const before = harness.journal.getRun(runId);
+      const events = harness.journal.listEvents(runId, { types: "all", reportItems: "all" });
+      late.resolve("迟到的成功响应");
+      await releases[0];
+      expect(notices).toEqual([runId]);
+      expect(harness.actorModelRequests["actor#2@1"]?.requests).toHaveLength(1);
+      expect(harness.journal.getRun(runId)).toEqual(before);
+      expect(harness.journal.listEvents(runId, { types: "all", reportItems: "all" })).toEqual(events);
+      expectProviderStop(harness, runId, ["ask#1@1", "ask#2@1"]);
+    } finally {
+      late.resolve("释放旧请求");
+    }
+  });
+
+  it("一个子代理撞上确定性模型错误 → run stopped(provider)，兄弟在飞 ask 被 abort，可恢复", async () => {
+    const late = defer<string>();
+    try {
+      const { harness, options, releases, runId, sessionIds, stoppedSignals } =
+        await stopParallelRun(late.promise);
+      const beforeResume = harness.runEvents.length;
+      options.actorScripts = {
+        "actor#1@1": [{ kind: "submit", result: { text: "A" } }],
+        "actor#2@1": [{ kind: "submit", result: { text: "B" } }],
+      };
+      expect(await harness.service.resume!(runId)).toMatchObject({ ok: true, runId });
+      const done = await harness.service.waitForTask(runId);
+      expect(done).toMatchObject({ status: "completed", runStatus: "completed", output: "AB" });
+      expect(done).not.toHaveProperty("failure");
+      expect(done).not.toHaveProperty("stopReason");
+      expect(harness.resumeCalls.slice().sort()).toEqual(sessionIds);
+      expect(harness.taskLinks).toHaveLength(2);
+      expect(harness.actorRuntimeInputs).toHaveLength(4);
+      const replay = harness.runEvents.slice(beforeResume);
+      expectParallelLife(replay, "ok");
+      expect(new Set([...stoppedSignals, ...parallelSignals(harness)]).size).toBe(4);
+      expect(replay.filter((event) => event.eventType === "node-dispatched")).toHaveLength(2);
+      expect(replay.filter((event) => event.eventType === "node-settled").map((event) => event.payload.outcome)).toEqual(["ok", "ok"]);
+      expect(replay.at(-1)).toMatchObject({ eventType: "run-settled", payload: { status: "completed" } });
+
+      // 等恢复轮的真实收尾，再放旧 provider 返回；同一个 runId / ask 坐标不能串账或冒出第三个终态。
+      expect(releases).toHaveLength(2);
+      await releases[1];
+      const completed = harness.journal.getRun(runId);
+      expect(completed).toMatchObject({ status: "completed", result: "AB" });
+      expect(completed?.failure).toBeUndefined();
+      expect(completed?.stopReason).toBeUndefined();
+      const beta = harness.journal.getNode(runId, "ask#2", 1);
+      expect(beta).toMatchObject({ status: "completed", result: { text: "B" } });
+      late.resolve("过期结果");
+      await releases[0];
+      expect(harness.journal.getRun(runId)).toEqual(completed);
+      expect(harness.journal.getNode(runId, "ask#2", 1)).toEqual(beta);
+      expect(harness.runEvents).toHaveLength(beforeResume + replay.length);
+      expect((await harness.service.getTask(runId))?.output).toBe("AB");
+      const cold = makeHarness({ journal: harness.journal });
+      expect((await cold.service.getTask(runId))?.output).toBe("AB");
+    } finally {
+      late.resolve("释放旧请求");
+    }
+  });
+
+  it("兄弟迟到的模型错误与外来完成行都不能覆盖本地 ProviderStop 或暴露产物", async () => {
+    const late = defer<string>();
+    try {
+      const { harness, releases, runId } = await stopParallelRun(late.promise);
+      const stopped = harness.journal.getRun(runId);
+      const count = harness.runEvents.length;
+      late.reject(adapterError({ reason: "auth_failed", retryable: false }, "late beta"));
+      await releases[0];
+      expect(harness.journal.getRun(runId)?.failure).toEqual(stopped?.failure);
+      expect(harness.runEvents).toHaveLength(count);
+
+      harness.journal.updateRunStatus(runId, "completed", { result: "外来产物" });
+      const snapshot = await harness.service.waitForTask(runId);
+      expect(snapshot).toMatchObject({ status: "cancelled", stopReason: "provider", failure: { code: "ProviderStop" } });
+      expect(snapshot).not.toHaveProperty("output");
+      expect((await harness.service.listRunsForSession!())[0]).toMatchObject({
+        status: "stopped",
+        stopReason: "provider",
+        failureCode: "ProviderStop",
+        failureMessage: stopped?.failure?.message,
+        resumable: true,
+      });
+    } finally {
+      late.resolve("释放旧请求");
+    }
+  });
+
+  it("模型失败时，已准入但没有派发席位的兄弟也必须结算为 cancelled", async () => {
+    const queued = defer<void>();
+    const harness = makeHarness({
+      onRunEvent(event) {
+        if (
+          event.eventType === "node-queued" &&
+          (event.payload.instance as { siteId: string }).siteId === "ask#2"
+        ) {
+          queued.resolve();
+        }
+      },
+      actorScripts: {
+        "actor#1@1": [
+          {
+            kind: "controlled",
+            async reply() {
+              await queued.promise;
+              throw authError();
+            },
+          },
+        ],
+      },
+    });
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      maxConcurrency: 1,
+      scriptText: PARALLEL_SCRIPT,
+      trace: traceFor("provider-stop-queued"),
+    });
+    expect(await harness.service.waitForTask(runId)).toMatchObject({
+      runStatus: "stopped",
+      stopReason: "provider",
+    });
+    expect(harness.actorRuntimeInputs.map(({ actor }) => refToString(actor))).toEqual(["actor#1@1"]);
+    const events = harness.journal.listEvents(runId, { types: "all", reportItems: "all" });
+    const dispatched = events.filter(({ event }) => event.type === "node-dispatched");
+    const settled = events.filter(({ event }) => event.type === "node-settled");
+    // ask#1 已进入 runtime，ask#2 只在 scheduler live 队列里：前者恰好派发/结算一次，
+    // 后者恰好结算一次且绝不伪造 dispatch/cancelAsk。
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]?.event).toMatchObject({
+      instance: { siteId: "ask#1", ordinal: 1 },
+    });
+    expect(
+      dispatched.filter(
+        ({ event }) =>
+          ((event as { instance: { siteId: string } }).instance).siteId === "ask#2",
+      ),
+    ).toHaveLength(0);
+    expect(settled).toHaveLength(2);
+    for (const siteId of ["ask#1", "ask#2"] as const) {
+      expect(
+        settled.filter(
+          ({ event }) =>
+            ((event as { instance: { siteId: string; ordinal: number } }).instance).siteId === siteId &&
+            ((event as { instance: { siteId: string; ordinal: number } }).instance).ordinal === 1,
+        ),
+      ).toEqual([
+        expect.objectContaining({
+          event: expect.objectContaining({
+            instance: { siteId, ordinal: 1 },
+            outcome: "cancelled",
+          }),
+        }),
+      ]);
+    }
+    expect(events.filter(({ event }) => event.type === "run-settled")).toHaveLength(1);
+    expect(events.at(-1)?.event.type).toBe("run-settled");
+    expect(harness.journal.getNode(runId, "ask#2", 1)?.status).toBe("running");
+    expect(harness.journal.getNode(runId, "ask#1", 1)?.status).toBe("running");
+    expectParallelLife(harness.runEvents, "cancelled", ["ask#1@1"]);
+    expectProviderStop(harness, runId, ["ask#1@1", "ask#2@1"]);
+    expect(harness.actorModelRequests["actor#1@1"]?.requests).toHaveLength(1);
+    expect(harness.actorModelRequests["actor#2@1"]).toBeUndefined();
+    expect(harness.taskLinks.map(({ path }) => path)).toEqual([`dwf/${runId}/actor#1@1`]);
+  });
+
+  it("两请求在飞时取消，结算监听器立即 resume，旧等待者仍读到本轮停止", async () => {
+    const entered = [defer<void>(), defer<void>()] as const;
+    const pending = defer<string>();
+    const releases: Promise<unknown>[] = [];
+    const options: HarnessOptions = {
+      registerResidencyBlockingWork: (work) => releases.push(work),
+      actorScripts: {
+        "actor#1@1": [{ kind: "controlled", reply: () => { entered[0].resolve(); return pending.promise; } }],
+        "actor#2@1": [{ kind: "controlled", reply: () => { entered[1].resolve(); return pending.promise; } }],
+      },
+    };
+    const harness = makeHarness(options);
+    const notices: string[] = [];
+    let resumed: ReturnType<NonNullable<Harness["service"]["resume"]>> | undefined;
+    harness.service.subscribeRunSettled(({ runId }) => {
+      notices.push(runId);
+      if (notices.length === 1) resumed = harness.service.resume!(runId);
+    });
+    try {
+      const runId = await submitRun(harness, {
+        cwd: TEST_CWD,
+        maxConcurrency: 2,
+        parentSessionId: HARNESS_PARENT_SESSION,
+        scriptText: PARALLEL_SCRIPT,
+        trace: traceFor("cancel-and-resume"),
+      });
+      await Promise.all(entered.map(({ promise }) => promise));
+      const oldSignals = parallelSignals(harness);
+      expect(oldSignals.map((signal) => signal.aborted)).toEqual([false, false]);
+      const waiting = harness.service.waitForTask(runId);
+      options.actorScripts = {
+        "actor#1@1": [{ kind: "submit", result: { text: "A" } }],
+        "actor#2@1": [{ kind: "submit", result: { text: "B" } }],
+      };
+      const first = harness.service.cancel(runId, "model");
+      const duplicate = harness.service.cancel(runId, "user");
+      expect(await Promise.all([first, duplicate])).toEqual([true, false]);
+      const stopped = await waiting;
+      expect(stopped).toMatchObject({ status: "cancelled", runStatus: "stopped", stopReason: "model" });
+      expect(stopped).not.toHaveProperty("failure");
+      expect(stopped).not.toHaveProperty("output");
+      expect(oldSignals.map((signal) => signal.aborted)).toEqual([true, true]);
+      expect(await resumed).toMatchObject({ ok: true, runId });
+      expect(await harness.service.waitForTask(runId)).toMatchObject({ status: "completed", output: "AB" });
+      expect(releases).toHaveLength(2);
+      await releases[1];
+      const completed = harness.journal.getRun(runId);
+      expect(completed).toMatchObject({ status: "completed", result: "AB" });
+      pending.reject(authError());
+      await releases[0];
+      expect(harness.journal.getRun(runId)).toEqual(completed);
+      expect(notices).toEqual([runId, runId]);
+      const split = harness.runEvents.findIndex((event) => event.eventType === "run-settled") + 1;
+      expectParallelLife(harness.runEvents.slice(0, split), "cancelled");
+      expectParallelLife(harness.runEvents.slice(split), "ok");
+      expect(harness.taskLinks).toHaveLength(2);
+      expect(new Set([...oldSignals, ...parallelSignals(harness)]).size).toBe(4);
+    } finally {
+      pending.resolve("释放旧请求");
+    }
+  });
+
+  it("同一 actor 两问并排，首问已接受但 turn 尚未返回时，下一问不得抢用会话", async () => {
+    const queued = defer<void>();
+    const dispatched = defer<void>();
+    const releases: Promise<unknown>[] = [];
+    const harness = makeHarness({
+      registerResidencyBlockingWork: (work) => releases.push(work),
+      onRunEvent(event) {
+        if ((event.payload.instance as { siteId?: string } | undefined)?.siteId !== "ask#2") return;
+        if (event.eventType === "node-queued") queued.resolve();
+        if (event.eventType === "node-dispatched") dispatched.resolve();
+      },
+      actorScripts: {
+        "actor#1@1": [
+          {
+            kind: "controlled",
+            async reply() {
+              await queued.promise;
+              await harness.actorRuntimeInputs[0]!.submitPort.respond({
+                toolCallId: "early-accept",
+                trace: traceFor("early-accept"),
+                result: { text: "A" },
+              });
+              await dispatched.promise;
+              return "首问的收尾文本";
+            },
+          },
+          { kind: "submit", result: { text: "B" } },
+        ],
+      },
+    });
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      maxConcurrency: 2,
+      scriptText: PARALLEL_SCRIPT.replace('const beta = agent("beta");', "").replace("beta.ask", "alpha.ask"),
+      trace: traceFor("same-actor-overlap"),
+    });
+    expect(await harness.service.waitForTask(runId)).toMatchObject({ status: "completed", output: "AB" });
+    expect(releases).toHaveLength(1);
+    await releases[0];
+    expectParallelLife(harness.runEvents, "ok");
+    expect(harness.actorRuntimeInputs).toHaveLength(1);
+    expect(harness.journal.getRun(runId)?.spentTokens).toBe(40);
+    for (const site of ["ask#1", "ask#2"]) {
+      expect(harness.journal.getNode(runId, site, 1)?.stats?.tokens).toBe(20);
+    }
+  });
+
+  it("已接受提交的 turn 迟到报错，不能把还在工作的兄弟停成 ProviderStop", async () => {
+    const betaStarted = defer<void>();
+    const continueBeta = defer<string>();
+    const harness = makeHarness({
+      actorScripts: {
+        "actor#1@1": [{
+          kind: "controlled",
+          async reply() {
+            await betaStarted.promise;
+            // 从真实 child 的 submit 口先取得引擎裁决，再让仍在收尾的 turn 报模型错误。
+            const alpha = harness.actorRuntimeInputs.find(({ actor }) => actor.siteId === "actor#1")!;
+            await alpha.submitPort.respond({
+              toolCallId: "alpha-accepted",
+              trace: traceFor("alpha-accepted"),
+              result: { text: "A" },
+            });
+            continueBeta.resolve("仍需提交");
+            throw authError();
+          },
+        }],
+        "actor#2@1": [
+          { kind: "controlled", reply() { betaStarted.resolve(); return continueBeta.promise; } },
+          { kind: "submit", result: { text: "B" } },
+        ],
+      },
+    });
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      maxConcurrency: 2,
+      scriptText: PARALLEL_SCRIPT,
+      trace: traceFor("accepted-then-rejected"),
+    });
+    expect(await harness.service.waitForTask(runId)).toMatchObject({ status: "completed", output: "AB" });
+    await harness.service.close();
+    expectParallelLife(harness.runEvents, "ok");
+    expect(harness.actorModelRequests["actor#2@1"]?.requests).toHaveLength(2);
+    expect(harness.journal.getNode(runId, "ask#1", 1)).toMatchObject({ status: "completed", result: { text: "A" } });
+    expect(harness.journal.getRun(runId)).not.toHaveProperty("failure");
+  });
+
+  it("node-progress 的同步取消不能继续写入该节点用量或触发下一轮", async () => {
+    let cancellation: Promise<boolean> | undefined;
+    const harness = makeHarness({
+      actorScripts: { "actor#1@1": [{ kind: "text", text: "还没提交" }] },
+      onRunEvent(event) {
+        if (event.eventType === "node-progress") cancellation = harness.service.cancel(event.runId);
+      },
+    });
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      scriptText: TYPED_SCRIPT,
+      trace: traceFor("cancel-in-progress"),
+    });
+    expect(await harness.service.waitForTask(runId)).toMatchObject({ status: "cancelled", stopReason: "user" });
+    expect(await cancellation).toBe(true);
+    await harness.service.close();
+    expect(harness.actorModelRequests["actor#1@1"]?.requests).toHaveLength(1);
+    expect(harness.journal.getRun(runId)?.spentTokens).toBe(0);
+    const node = harness.journal.getNode(runId, "ask#1", 1);
+    expect(node?.status).toBe("running");
+    expect(node).not.toHaveProperty("stats");
+    expect(harness.runEvents.filter((event) => event.eventType === "node-settled").map((e) => e.payload.outcome))
+      .toEqual(["cancelled"]);
+    expect(harness.runEvents.filter((event) => event.eventType === "run-settled")).toHaveLength(1);
+    expect(harness.runEvents.at(-1)?.eventType).toBe("run-settled");
   });
 
   it('cancel(runId, "model")（TaskStop）→ stopped(model)；缺省 initiator 是 user', async () => {

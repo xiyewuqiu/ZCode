@@ -3,10 +3,23 @@ import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, sep } from "node:path";
-import type { Logger } from "@zcode/contracts";
+import { createConfig } from "@zcode/adapters/config";
+import { createNodePluginAdapter, inspectWorkspacePluginRoot, NodePluginAdapter } from "@zcode/adapters/plugins";
+import { createInMemorySessionEventStore } from "@zcode/adapters/storage";
+import {
+  createSessionId,
+  createWorkspaceId,
+  type Logger,
+  type PluginLoadOutcome,
+  type PluginPort,
+} from "@zcode/contracts";
+import { createToolRegistry, registerBuiltInTools } from "@zcode/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createTestAgentRuntime } from "./helpers/test-agent-runtime.js";
 
 const faults = vi.hoisted(() => ({
+  afterReadFile: undefined as ((path: string) => void) | undefined,
+  afterRealpath: undefined as ((path: string) => void) | undefined,
   afterWriteFile: undefined as ((path: string) => void) | undefined,
   failTemporaryRemoveOnce: undefined as string | undefined,
   watchedSourceRoot: undefined as string | undefined,
@@ -35,6 +48,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    async realpath(...args: Parameters<typeof actual.realpath>) {
+      const result = await actual.realpath(...args);
+      faults.afterRealpath?.(String(args[0]));
+      return result;
+    },
     async writeFile(...args: Parameters<typeof actual.writeFile>) {
       await actual.writeFile(...args);
       faults.afterWriteFile?.(String(args[0]));
@@ -54,7 +72,9 @@ vi.mock("node:fs/promises", async (importOriginal) => {
         !path.endsWith(join(".zcode-plugin", "plugin.json"))
       )
         faults.sourcePayloadReads.push(path);
-      return actual.readFile(...args);
+      const result = await actual.readFile(...args);
+      faults.afterReadFile?.(path);
+      return result;
     },
     async readdir(...args: Parameters<typeof actual.readdir>) {
       const path = String(args[0]);
@@ -81,8 +101,8 @@ vi.mock("../src/app/official-plugin-cache-fs.js", async (importOriginal) => {
         ? files.filter((file) => file.path !== ".zcode-plugin/plugin.json")
         : files;
     },
-    async readOfficialPluginFileFacts(paths: readonly string[]) {
-      const facts = await actual.readOfficialPluginFileFacts(paths);
+    async readOfficialPluginFileFacts(...args: Parameters<typeof actual.readOfficialPluginFileFacts>) {
+      const facts = await actual.readOfficialPluginFileFacts(...args);
       faults.fileFactsReads += 1;
       await faults.afterFileFacts?.();
       return facts;
@@ -200,6 +220,11 @@ import {
   createOfficialPluginPreparation,
   resolveOfficialPluginRoots,
 } from "../src/app/bundled-plugins.js";
+import { createZCodeApp } from "../src/app/create-app.js";
+import { resolveStartupPlugins } from "../src/app/startup-marks.js";
+import { StartupTimer } from "../src/startup-logging.js";
+import { setWorkspacePluginTrust } from "../src/workspace-plugin-trust/index.js";
+import { createTestProviderRegistry } from "./helpers/registry-backed-test-app.js";
 import { OFFICIAL_PLUGIN_DEFINITIONS } from "../src/app/official-plugin-definitions.js";
 import { resolveZCodePlugins } from "../src/plugins.js";
 
@@ -218,6 +243,8 @@ describe("bundled official plugin cache resilience", () => {
 
   afterEach(async () => {
     vi.useRealTimers();
+    faults.afterReadFile = undefined;
+    faults.afterRealpath = undefined;
     faults.afterWriteFile = undefined;
     faults.failTemporaryRemoveOnce = undefined;
     faults.watchedSourceRoot = undefined;
@@ -336,10 +363,19 @@ describe("bundled official plugin cache resilience", () => {
 
   it("skips discovery and fallback scans after seed exceeds the startup budget", async () => {
     const storageRoot = await createStorageRoot(cleanups);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    faults.promoteTargetSuffix = BROWSER_CACHE_SUFFIX;
+    const fallbackDirectory = dirname(join(storageRoot, BROWSER_CACHE_SUFFIX));
+    faults.watchedSourceRoot = fallbackDirectory;
+    faults.afterFileFacts = async () => {
+      faults.afterFileFacts = undefined;
+      entered.resolve();
+      await release.promise;
+    };
     vi.useFakeTimers();
     const preparation = createOfficialPluginPreparation({ startupTimeoutMs: 3_000 });
-    const seed = Promise.withResolvers<[]>();
-    const prepare = vi.spyOn(preparation, "prepare").mockImplementation(() => seed.promise);
+    const prepare = vi.spyOn(preparation, "prepare");
     const discoverPlugins = vi.fn();
     const options = {
       pluginStorageRoot: storageRoot,
@@ -348,17 +384,529 @@ describe("bundled official plugin cache resilience", () => {
       pluginPreparation: preparation,
       pluginDiscovery: { discoverPlugins },
     };
-    const first = resolveZCodePlugins(options);
-    await vi.advanceTimersByTimeAsync(3_000);
-    expect((await first).diagnostics).toEqual([
-      expect.objectContaining({ code: "plugin_startup_timeout" }),
-    ]);
-    seed.reject(new Error("late seed failure"));
-    await resolveZCodePlugins(options);
-    expect(prepare).toHaveBeenCalledOnce();
-    expect(discoverPlugins).not.toHaveBeenCalled();
-    await preparation.dispose();
+    try {
+      const first = resolveZCodePlugins(options);
+      // 管理入口先异步读配置和私有选项。直接拨钟会在进入 prepare 前超时，测不到 seed 取消。
+      await Promise.race([entered.promise, first.then(() => { throw new Error("Seed was skipped"); })]);
+      expect(prepare).toHaveBeenCalledOnce();
+      const timedOut = expect(prepare.mock.results[0]!.value).rejects.toMatchObject({
+        code: "ZCODE_PLUGIN_STARTUP_TIMEOUT",
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+      await timedOut;
+      expect((await first).diagnostics).toEqual([
+        expect.objectContaining({ code: "plugin_startup_timeout" }),
+      ]);
+      release.reject(new Error("late seed failure"));
+      expect((await resolveZCodePlugins(options)).diagnostics).toEqual([
+        expect.objectContaining({ code: "plugin_startup_timeout" }),
+      ]);
+      await preparation.dispose();
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(discoverPlugins).not.toHaveBeenCalled();
+      expect(faults.sourceDirectoryReads).not.toContain(fallbackDirectory);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      release.resolve();
+      await preparation.dispose();
+    }
+  }, 15_000);
+
+  it("stops before catalog publication when the owner closes during description reads", async () => {
+    const storageRoot = await createStorageRoot(cleanups);
+    const fixture = await createVersionedSource(storageRoot);
+    const preparation = createOfficialPluginPreparation();
+    let closing: Promise<void> | undefined;
+    faults.afterReadFile = (path) => {
+      if (path === join(fixture.root, ".zcode-plugin", "plugin.json")) closing ??= preparation.dispose();
+    };
+    try {
+      await expect(preparation.prepare({ storageRoot })).rejects.toMatchObject({ name: "AbortError" });
+      expect(closing).toBeDefined();
+      await closing;
+      expect(faults.seedLockTargets).toEqual([]);
+      expect(existsSync(join(storageRoot, "marketplaces"))).toBe(false);
+    } finally {
+      await preparation.dispose();
+    }
   });
+
+  it.each([false, true])(
+    "charges prewarm to the same deadline and drains the late seed (rejects=%s)",
+    async (rejectLate) => {
+      const storageRoot = await createStorageRoot(cleanups);
+      const workingDirectory = join(storageRoot, "workspace");
+      await mkdir(workingDirectory, { recursive: true });
+      const configResult = createConfig({ env: {}, workingDirectory, skipUserConfig: true });
+      // 强制产生一个本可扫描旧版本的失败项，不能只看 discovery 是否收到空结果。
+      faults.promoteTargetSuffix = BROWSER_CACHE_SUFFIX;
+      const fallbackDirectory = dirname(join(storageRoot, BROWSER_CACHE_SUFFIX));
+      faults.watchedSourceRoot = fallbackDirectory;
+      vi.useFakeTimers();
+      const onDegraded = vi.fn();
+      const preparation = createOfficialPluginPreparation({ startupTimeoutMs: 3_000, onDegraded });
+      const discoverPlugins = vi.fn();
+      const start = () => resolveStartupPlugins({
+        cliStorageRoot: dirname(storageRoot),
+        configResult,
+        env: {},
+        options: {
+          pluginStorageRoot: storageRoot,
+          pluginPreparation: preparation,
+          pluginDiscovery: { discoverPlugins },
+          runtimeConfig: { mode: "plan", memory: { workspaceIdentity: "isolated-workspace" } },
+        },
+        startupTimer: new StartupTimer(createLogger(), {}),
+        workingDirectory,
+      });
+      const warm = pausePrewarm(storageRoot, preparation, 1, rejectLate);
+      try {
+        await warm.entered;
+        await vi.advanceTimersByTimeAsync(2_900);
+        const first = start();
+        await warm.joined;
+        // 首次预热和随后接入的会话必须等待同一个带预算的结果，而不是分别等待 work 和 ready。
+        expect(warm.join.mock.results[0]?.value).toBe(warm.seed);
+        const expired = expect(warm.seed).rejects.toMatchObject({ code: "ZCODE_PLUGIN_STARTUP_TIMEOUT" });
+        await vi.advanceTimersByTimeAsync(100);
+        expect(preparation.startupDegraded).toBe(true);
+        await expired;
+        preparation.invalidate();
+        for (const outcome of [await first, await start()]) {
+          expect(outcome.diagnostics).toEqual([
+            expect.objectContaining({ code: "plugin_startup_timeout", severity: "warning" }),
+          ]);
+        }
+        expect(onDegraded).toHaveBeenCalledOnce();
+        expect(warm.join).toHaveBeenCalledOnce();
+        const drained = vi.fn();
+        const closing = preparation.dispose().then(drained);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(drained).not.toHaveBeenCalled();
+        warm.release();
+        await closing;
+        expect(drained).toHaveBeenCalledOnce();
+        expect(discoverPlugins).not.toHaveBeenCalled();
+        expect(faults.sourceDirectoryReads).not.toContain(fallbackDirectory);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        warm.release();
+        await preparation.dispose();
+      }
+    },
+    15_000,
+  );
+
+  it("times out only the queued owner without draining or cancelling the active seed", async () => {
+    const storageRoot = await createStorageRoot(cleanups);
+    const active = createOfficialPluginPreparation();
+    const warm = pausePrewarm(storageRoot, active, 0);
+    const queued = createOfficialPluginPreparation({ startupTimeoutMs: 3_000 });
+    try {
+      await warm.entered;
+      const locks = [...faults.seedLockTargets];
+      const reachedAdmission = Promise.withResolvers<void>();
+      faults.afterRealpath = (path) => {
+        if (path === storageRoot) reachedAdmission.resolve();
+      };
+      vi.useFakeTimers();
+      const first = queued.prepare({ storageRoot });
+      expect(queued.prepare({ storageRoot })).toBe(first);
+      const expired = expect(first).rejects.toMatchObject({ code: "ZCODE_PLUGIN_STARTUP_TIMEOUT" });
+      await reachedAdmission.promise;
+      await vi.advanceTimersByTimeAsync(3_000);
+      await expired;
+      const drained = vi.fn();
+      const closing = queued.dispose().then(drained);
+      await vi.advanceTimersByTimeAsync(0);
+      // 只在队列里等待的 owner 没有目录事务，不应要求另一个进程级 owner 先收尾。
+      expect(drained).toHaveBeenCalledOnce();
+      await closing;
+      expect(active.signal.aborted).toBe(false);
+      warm.release();
+      await warm.seed;
+      expect(faults.seedLockTargets).toEqual(locks);
+      expect(faults.fileFactsReads).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      faults.afterRealpath = undefined;
+      warm.release();
+      await Promise.all([active.dispose(), queued.dispose()]);
+    }
+  }, 15_000);
+
+  it("does not register identical preloaded tools again or inherit plugin access", async () => {
+    const registry = createToolRegistry();
+    const toolAllowlist = ["Read", "TaskStop", "SearchPlugins", "SuggestPluginInstall"];
+    registerBuiltInTools(registry, { allowedTools: toolAllowlist, includePluginDiscovery: true });
+    const read = registry.get("Read")!;
+    const stop = registry.get("TaskStop")!;
+    const register = vi.spyOn(registry, "register");
+    const runtime = createTestAgentRuntime(createSessionId("preloaded-plugin-tools"), {
+      mode: "plan", toolAllowlist, workspaceIdentity: createWorkspaceId("restricted"),
+    }, { eventStore: createInMemorySessionEventStore(), toolRegistry: registry });
+    try {
+      expect(register).not.toHaveBeenCalled();
+      expect(registry.list()).toEqual(["Read", "TaskStop"]);
+      expect(registry.get("Read")).toBe(read);
+      expect(registry.get("KillShell")).toBe(stop);
+      expect(runtime.getTools().map(({ name }) => name)).toEqual(["Read", "TaskStop"]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("seeds once before separate app discoveries with different config and project trust", async () => {
+    const storageRoot = await createStorageRoot(cleanups);
+    const pluginId = "skill-creator@zcode-plugins-official";
+    const sessions = await Promise.all((["plan", "build"] as const).map(async (mode, index) => {
+      const workingDirectory = join(storageRoot, `workspace-${index}`);
+      const workspaceIdentity = `workspace-${index}`;
+      const remoteSessionId = `attachment-${index}`;
+      const userConfigPath = join(storageRoot, `user-config-${index}.json`);
+      const rootPath = join(workingDirectory, "plugins", "demo");
+      await mkdir(join(workingDirectory, ".zcode"), { recursive: true });
+      await mkdir(join(rootPath, ".claude-plugin"), { recursive: true });
+      await writeFile(join(rootPath, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "demo" }));
+      await writeFile(join(workingDirectory, ".zcode", "config.json"), JSON.stringify({
+        plugins: { dirs: ["./plugins/demo"] },
+      }));
+      await writeFile(userConfigPath, JSON.stringify({
+        storage: { dir: dirname(storageRoot) },
+        permission: { mode },
+        plugins: { enabled: true, enabledPlugins: { [pluginId]: index === 0 } },
+      }));
+      const configResult = createConfig({ env: {}, userConfigPath, workingDirectory, workspaceIdentity });
+      expect(configResult.config.permission.mode).toBe(mode);
+      return { configResult, workingDirectory, workspaceIdentity, remoteSessionId, mode, userConfigPath, rootPath };
+    }));
+    // 相同的声明、相同的信任存储，只有 A 获准。不能用 mode 字段不同代替真实权限断言。
+    const a = sessions[0]!;
+    const declaration = await inspectWorkspacePluginRoot({ workspaceRoot: a.workingDirectory, rootPath: a.rootPath });
+    if (!declaration) throw new Error("Expected a project plugin declaration");
+    await expect(setWorkspacePluginTrust({
+      env: {},
+      workingDirectory: a.workingDirectory,
+      workspaceIdentity: a.workspaceIdentity,
+      userConfigPath: a.userConfigPath,
+      pluginRoot: declaration.pluginRoot,
+      declarationDigest: declaration.declarationDigest,
+      trusted: true,
+    })).resolves.toEqual({ accepted: true });
+    const preparation = createOfficialPluginPreparation();
+    const adapter = createNodePluginAdapter({ storageRoot });
+    const discover = vi.spyOn(adapter, "discoverPlugins");
+    const warm = pausePrewarm(storageRoot, preparation, sessions.length);
+    try {
+      await warm.entered;
+      expect(discover).not.toHaveBeenCalled();
+      const startups = sessions.map(({ configResult, workingDirectory, workspaceIdentity, remoteSessionId, mode }) =>
+        resolveStartupPlugins({
+          cliStorageRoot: dirname(storageRoot),
+          configResult,
+          env: {},
+          options: {
+            pluginStorageRoot: storageRoot,
+            pluginPreparation: preparation,
+            pluginDiscovery: adapter,
+            runtimeConfig: { memory: { workspaceIdentity }, mode, remoteSessionId },
+          },
+          startupTimer: new StartupTimer(createLogger(), {}),
+          workingDirectory,
+        }),
+      );
+      await warm.joined;
+      expect(discover).not.toHaveBeenCalled();
+      warm.release();
+      await warm.seed;
+      const outcomes = await Promise.all(startups);
+      // 两个 resolve 都等的是协议入口创建的同一个任务，既不重复校验，也不排队再抢一次锁。
+      expect(warm.join).toHaveBeenCalledTimes(sessions.length);
+      for (const result of warm.join.mock.results) expect(result.value).toBe(warm.seed);
+      for (const [input] of warm.join.mock.calls) expect(input).toStrictEqual({ storageRoot, logger: undefined });
+      expect(faults.fileFactsReads).toBe(2);
+      expect(faults.seedLockTargets.filter((path) => path.endsWith(SKILL_CREATOR_CACHE_SUFFIX))).toHaveLength(1);
+      expect(discover).toHaveBeenCalledTimes(2);
+      for (const [index, session] of sessions.entries()) {
+        const { configResult, workingDirectory, workspaceIdentity, remoteSessionId } = session;
+        expect(discover).toHaveBeenCalledWith(expect.objectContaining({
+          config: configResult.config.plugins,
+          workingDirectory,
+          workspaceIdentity,
+          remoteSessionId,
+          storageRoot,
+        }), { signal: preparation.signal });
+        expect(outcomes[index]!.plugins.find(({ id }) => id === pluginId)?.enabled).toBe(index === 0);
+        expect(outcomes[index]!.plugins.find(({ id }) => id === "demo@inline")).toMatchObject({
+          enabled: index === 0,
+          workspaceTrust: { state: index === 0 ? "trusted" : "pending" },
+        });
+      }
+    } finally {
+      warm.release();
+      adapter.dispose();
+      await preparation.dispose();
+    }
+  }, 15_000);
+
+  it.each([false, true])(
+    "reuses one discovery adapter but projects every standalone query (borrowed=%s)",
+    async (borrowed) => {
+      const storageRoot = await createStorageRoot(cleanups);
+      const workingDirectory = dirname(storageRoot);
+      const injected = borrowed ? createNodePluginAdapter({ storageRoot }) : undefined;
+      const discover = vi.spyOn(NodePluginAdapter.prototype, "discoverPlugins");
+      const dispose = vi.spyOn(NodePluginAdapter.prototype, "dispose");
+      try {
+        const app = await createZCodeApp({
+          env: { ZCODE_STORAGE_DIR: workingDirectory },
+          pluginStorageRoot: storageRoot,
+          pluginDiscovery: injected,
+          providerRegistry: createTestProviderRegistry(),
+          runtimeConfig: { workingDirectory, mode: "build" },
+          skipUserConfig: true,
+          standaloneSessionControl: true,
+        });
+        try {
+          expect(discover).toHaveBeenCalledOnce();
+          const owner = discover.mock.contexts[0];
+          expect(owner).toBeInstanceOf(NodePluginAdapter);
+          if (injected) expect(owner).toBe(injected);
+          await app.listPlugins();
+          await app.listPlugins();
+          expect(discover).toHaveBeenCalledTimes(3);
+          for (const adapter of discover.mock.contexts) expect(adapter).toBe(owner);
+          expect(dispose).not.toHaveBeenCalled();
+        } finally {
+          await Promise.all([app.close?.(), app.close?.()]);
+        }
+        expect(dispose).toHaveBeenCalledTimes(borrowed ? 0 : 1);
+        if (!borrowed) expect(dispose.mock.contexts[0]).toBe(discover.mock.contexts[0]);
+      } finally {
+        discover.mockRestore();
+        dispose.mockRestore();
+        injected?.dispose();
+      }
+    },
+    15_000,
+  );
+
+  it.each([false, true])("preserves app discovery failures and closes only owned preparation (borrowed=%s)", async (borrowed) => {
+    const pluginStorageRoot = await createStorageRoot(cleanups);
+    const workingDirectory = dirname(pluginStorageRoot);
+    const preparation = borrowed ? createOfficialPluginPreparation() : undefined;
+    const failure = new Error("app plugin discovery failed");
+    let observed: AbortSignal | undefined;
+    const discoverPlugins = vi.fn<PluginPort["discoverPlugins"]>(async (_request, options) => {
+      observed = options?.signal;
+      throw failure;
+    });
+    try {
+      await expect(createZCodeApp({
+        env: { ZCODE_STORAGE_DIR: workingDirectory },
+        pluginStorageRoot,
+        pluginPreparation: preparation,
+        pluginDiscovery: { discoverPlugins },
+        providerRegistry: createTestProviderRegistry(),
+        runtimeConfig: { workingDirectory, mode: "build" },
+        skipUserConfig: true,
+        standaloneSessionControl: true,
+      })).rejects.toBe(failure);
+      expect(discoverPlugins).toHaveBeenCalledOnce();
+      expect(observed?.aborted).toBe(!borrowed);
+      if (preparation) expect(observed).toBe(preparation.signal);
+    } finally {
+      await preparation?.dispose();
+    }
+  }, 15_000);
+
+  it("keeps discovery failures local to each attachment using one borrowed preparation", async () => {
+    const pluginStorageRoot = await createStorageRoot(cleanups);
+    const workingDirectory = dirname(pluginStorageRoot);
+    const preparation = createOfficialPluginPreparation();
+    const failures = [new Error("first discovery failed"), new Error("second discovery failed")];
+    const discoverPlugins = vi.fn<PluginPort["discoverPlugins"]>()
+      .mockRejectedValueOnce(failures[0])
+      .mockRejectedValueOnce(failures[1]);
+    try {
+      for (const [index, failure] of failures.entries()) {
+        const workspaceIdentity = createWorkspaceId(`workspace-${index}`);
+        const remoteSessionId = `attachment-${index}`;
+        const runtimeConfig = { workingDirectory, workspaceIdentity, remoteSessionId, mode: "plan" as const };
+        const startup = createZCodeApp({
+          env: { ZCODE_STORAGE_DIR: workingDirectory },
+          pluginStorageRoot,
+          pluginPreparation: preparation,
+          pluginDiscovery: { discoverPlugins },
+          providerRegistry: createTestProviderRegistry(),
+          runtimeConfig,
+          skipUserConfig: true,
+        });
+        // Host 复用输入对象不能改变已进入启动链的项目身份和连接。
+        runtimeConfig.remoteSessionId = "other-attachment";
+        await expect(startup).rejects.toBe(failure);
+        expect(discoverPlugins).toHaveBeenNthCalledWith(index + 1, expect.objectContaining({
+          workingDirectory, workspaceIdentity, remoteSessionId, storageRoot: pluginStorageRoot,
+        }), { signal: preparation.signal });
+        expect(preparation.signal.aborted).toBe(false);
+      }
+      expect(discoverPlugins).toHaveBeenCalledTimes(2);
+    } finally {
+      await preparation.dispose();
+    }
+  }, 15_000);
+
+  it("starts discovery alongside the Host profile read and cancels only that read on failure", async () => {
+    const pluginStorageRoot = await createStorageRoot(cleanups);
+    const workingDirectory = dirname(pluginStorageRoot);
+    const preparation = createOfficialPluginPreparation();
+    const host = Promise.withResolvers<{ kind: "built-in-fallback" }>();
+    const cancelled = vi.fn(() => host.reject(new Error("late Host rejection")));
+    const failure = new Error("plugin discovery failed before Host reply");
+    const discoverPlugins = vi.fn(async () => { throw failure; });
+    try {
+      await expect(createZCodeApp({
+        env: { ZCODE_STORAGE_DIR: workingDirectory },
+        pluginStorageRoot,
+        pluginPreparation: preparation,
+        pluginDiscovery: { discoverPlugins },
+        providerRegistry: createTestProviderRegistry(),
+        runtimeConfig: { workingDirectory },
+        skipUserConfig: true,
+        readSubagentRuntimeConfig({ signal }) {
+          signal.addEventListener("abort", cancelled, { once: true });
+          return host.promise;
+        },
+      })).rejects.toBe(failure);
+      expect(discoverPlugins).toHaveBeenCalledOnce();
+      expect(cancelled).toHaveBeenCalledOnce();
+      expect(preparation.signal.aborted).toBe(false);
+    } finally {
+      host.resolve({ kind: "built-in-fallback" });
+      await preparation.dispose();
+    }
+  }, 15_000);
+
+  it.each(["skill", "mcp"])("returns the first %s failure after releasing the other late view", async (failed) => {
+    const pluginStorageRoot = await createStorageRoot(cleanups);
+    const workingDirectory = dirname(pluginStorageRoot);
+    const snapshot: PluginLoadOutcome = {
+      commandRoots: [], diagnostics: [], hooks: {}, mcpServers: {}, plugins: [],
+      skillRoots: [{ path: workingDirectory, pluginId: "visualize@zcode-plugins-official", source: "plugin", scope: "user", priority: 1 }],
+    };
+    Object.freeze(snapshot);
+    const skillEntered = Promise.withResolvers<void>();
+    const mcpEntered = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
+    const failure = new Error(`${failed} failed`);
+    const closeView = vi.fn(() => { throw new Error("late release failed"); });
+    const closeRegistry = vi.fn();
+    const settled = vi.fn();
+    const acquire = async (kind: string) => {
+      (kind === "skill" ? skillEntered : mcpEntered).resolve();
+      await Promise.all([skillEntered.promise, mcpEntered.promise]);
+      if (kind === failed) throw failure;
+      await late.promise;
+    };
+    const startup = createZCodeApp({
+      env: { ZCODE_STORAGE_DIR: workingDirectory },
+      pluginStorageRoot,
+      pluginDiscovery: {
+        async discoverPlugins(_request, options) {
+          options?.signal?.addEventListener("abort", () => closing.resolve(), { once: true });
+          return snapshot;
+        },
+      },
+      providerRegistry: createTestProviderRegistry(),
+      runtimeConfig: { workingDirectory, mode: "build" },
+      skipUserConfig: true,
+      standaloneSessionControl: true,
+      skillCatalogSourceRegistry: {
+        async acquire() {
+          await acquire("skill");
+          return {
+            getSnapshot: () => ({ skills: [], diagnostics: [], totalDiscovered: 0 }),
+            flush: async () => {},
+            close: closeView,
+          };
+        },
+        close: closeRegistry,
+      },
+      mcpConfigSourceRegistry: {
+        async acquire() {
+          await acquire("mcp");
+          return { getSnapshot: () => ({ enabled: true, servers: {} }), subscribe: () => () => {}, close: closeView };
+        },
+        close: closeRegistry,
+      },
+    }).finally(settled);
+    try {
+      // 先失败的分支触发 owner 收尾，但另一个 acquire 尚未完成，App 不应提前交还调用方。
+      await Promise.race([closing.promise, startup]);
+      expect(settled).not.toHaveBeenCalled();
+      expect(closeView).not.toHaveBeenCalled();
+      late.resolve();
+      await expect(startup).rejects.toBe(failure);
+      expect(closeView).toHaveBeenCalledOnce();
+      expect(closeRegistry).not.toHaveBeenCalled();
+      expect(snapshot.skillRoots).toHaveLength(1);
+    } finally {
+      late.resolve();
+    }
+  }, 15_000);
+
+  it("does not reopen live plugin sources after timeout and retries concurrent skill initialization", async () => {
+    const pluginStorageRoot = await createStorageRoot(cleanups);
+    const workingDirectory = dirname(pluginStorageRoot);
+    const skill = join(workingDirectory, ".zcode", "skills", "local-only");
+    await mkdir(skill, { recursive: true });
+    await writeFile(join(skill, "SKILL.md"), "---\nname: local-only\ndescription: Local skill\n---\nLocal skill");
+    const preparation = createOfficialPluginPreparation({ startupTimeoutMs: 3_000 });
+    const acquire = vi.fn(async () => { throw new Error("live source bypassed degradation"); });
+    const discoverPlugins = vi.fn();
+    const failure = new Error("shell selection failed");
+    const select = vi.fn(async () => ({
+      source: "user-config" as const, dialect: "posix" as const, display: { name: "bash" },
+    })).mockRejectedValueOnce(failure);
+    try {
+      vi.useFakeTimers();
+      const timedOut = preparation.resolvePlugins(() => new Promise(() => {}));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect((await timedOut).diagnostics[0]?.code).toBe("plugin_startup_timeout");
+      vi.useRealTimers();
+      const app = await createZCodeApp({
+        env: { ZCODE_STORAGE_DIR: workingDirectory },
+        pluginStorageRoot,
+        pluginPreparation: preparation,
+        pluginDiscovery: { discoverPlugins },
+        skillCatalogSourceRegistry: { acquire, close: vi.fn() },
+        mcpConfigSourceRegistry: { acquire, close: vi.fn() },
+        resolveInitialBashShellSelection: select,
+        providerRegistry: createTestProviderRegistry(),
+        runtimeConfig: { workingDirectory, mode: "build" },
+        skipUserConfig: true,
+      });
+      try {
+        await Promise.all([app.getSkillCatalog(), app.getSkillCatalog()].map((pending) =>
+          expect(pending).rejects.toBe(failure),
+        ));
+        expect(select).toHaveBeenCalledOnce();
+        for (const catalog of await Promise.all([app.getSkillCatalog(), app.getSkillCatalog()])) {
+          expect(catalog.skills.some(({ name }) => name === "local-only")).toBe(true);
+          expect(catalog.skills.some(({ source }) => source === "plugin")).toBe(false);
+        }
+        expect(select).toHaveBeenCalledTimes(2);
+        expect(discoverPlugins).not.toHaveBeenCalled();
+        expect(acquire).not.toHaveBeenCalled();
+      } finally {
+        await app.close?.();
+      }
+    } finally {
+      vi.useRealTimers();
+      await preparation.dispose();
+    }
+  }, 15_000);
 
   it("lets directory publication finish safely after the startup caller times out", async () => {
     const storageRoot = await createStorageRoot(cleanups);
@@ -481,19 +1029,24 @@ describe("bundled official plugin cache resilience", () => {
       await writeFile(markerPath, staleMarker);
       const preparation = createOfficialPluginPreparation();
       let disposal: Promise<void> | undefined;
+      const clock = vi.spyOn(Date, "now");
+      const realNow = Date.now.bind(Date);
       faults.afterWriteFile = (path) => {
         if (disposal || !path.startsWith(`${targetRoot}.tmp-`)) return;
-        // 写入第一份候选文件后中止，确保真实临时目录存在；取消与预算到期共用此 signal。
-        if (busy)
+        // 慢盘已经用完复制重试预算，取消后的清理仍要有一次独立的有界重试机会。
+        if (busy) {
           faults.failTemporaryRemoveOnce = path.slice(0, path.indexOf(sep, targetRoot.length));
+          clock.mockReturnValue(realNow() + 5_000);
+        }
         disposal = preparation.dispose();
       };
       try {
         await expect(
           resolveOfficialPluginRoots({ storageRoot, preparation }),
-        ).rejects.toBeInstanceOf(Error);
+        ).rejects.toMatchObject({ name: "AbortError" });
         expect(preparation.signal.aborted).toBe(true);
         await disposal;
+        expect(faults.failTemporaryRemoveOnce).toBeUndefined();
         expect(await readdir(dirname(targetRoot))).not.toEqual(
           expect.arrayContaining([expect.stringContaining(".tmp-")]),
         );
@@ -502,6 +1055,7 @@ describe("bundled official plugin cache resilience", () => {
           "original source",
         );
       } finally {
+        clock.mockRestore();
         await preparation.dispose();
       }
     },
@@ -652,7 +1206,16 @@ describe("bundled official plugin cache resilience", () => {
     const preparation = createOfficialPluginPreparation();
     faults.promoteTargetSuffix = BROWSER_CACHE_SUFFIX;
     try {
-      await resolveOfficialPluginRoots({ storageRoot, preparation });
+      const prewarm = preparation.prepare({ storageRoot });
+      const resolve = resolveOfficialPluginRoots({ storageRoot, preparation });
+      const failures = await prewarm;
+      await resolve;
+      const browser = failures.find(({ name }) => name === "browser-use");
+      expect(browser).toBeDefined();
+      expect(browser).not.toBe(OFFICIAL_PLUGIN_DEFINITIONS.find(({ name }) => name === "browser-use"));
+      expect(Object.isFrozen(failures)).toBe(true);
+      expect(Object.isFrozen(browser)).toBe(true);
+      expect(Object.isFrozen(browser?.requiredSeedPaths)).toBe(true);
       faults.seedLockTargets = [];
       await resolveOfficialPluginRoots({ storageRoot, preparation });
       expect(faults.seedLockTargets.some((path) => path.endsWith(BROWSER_CACHE_SUFFIX))).toBe(true);
@@ -678,6 +1241,41 @@ describe("bundled official plugin cache resilience", () => {
     await disposed;
     expect(faults.seedLockTargets).toHaveLength(1);
   });
+
+  it("does not publish a stale success if the final metadata read invalidates the owner", async () => {
+    const storageRoot = await createStorageRoot(cleanups);
+    const preparation = createOfficialPluginPreparation();
+    faults.afterFileFacts = async () => {
+      if (faults.fileFactsReads === 2) preparation.invalidate();
+    };
+    try {
+      await preparation.prepare({ storageRoot });
+      expect(faults.seedLockTargets.filter((path) => path.endsWith(SKILL_CREATOR_CACHE_SUFFIX))).toHaveLength(2);
+    } finally {
+      await preparation.dispose();
+    }
+  }, 15_000);
+
+  it("propagates the original prewarm error to waiters and retries after cleanup", async () => {
+    const storageRoot = await createStorageRoot(cleanups);
+    const preparation = createOfficialPluginPreparation({ startupTimeoutMs: 30_000 });
+    const failure = new Error("metadata read failed");
+    faults.afterFileFacts = async () => {
+      faults.afterFileFacts = undefined;
+      throw failure;
+    };
+    try {
+      const prewarm = preparation.prepare({ storageRoot });
+      const waiting = resolveOfficialPluginRoots({ storageRoot, preparation });
+      await Promise.all([expect(prewarm).rejects.toBe(failure), expect(waiting).rejects.toBe(failure)]);
+      expect(preparation.startupDegraded).toBe(false);
+      faults.seedLockTargets = [];
+      await resolveOfficialPluginRoots({ storageRoot, preparation });
+      expect(faults.seedLockTargets).toContain(join(storageRoot, SKILL_CREATOR_CACHE_SUFFIX));
+    } finally {
+      await preparation.dispose();
+    }
+  }, 15_000);
 
   it("bounds invalidation during preparation and allows a later retry", async () => {
     const storageRoot = await createStorageRoot(cleanups);
@@ -1251,6 +1849,37 @@ describe("bundled official plugin cache resilience", () => {
     );
   });
 });
+
+// 在真实播种和锁释放后、成功事实发布前暂停；不 mock prepare 的返回值或提前推进 IO 时钟。
+function pausePrewarm(
+  storageRoot: string,
+  preparation: ReturnType<typeof createOfficialPluginPreparation>,
+  expectedWaiters: number,
+  rejectLate = false,
+) {
+  const entered = Promise.withResolvers<void>();
+  const joined = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  faults.afterFileFacts = async () => {
+    faults.afterFileFacts = undefined;
+    entered.resolve();
+    await release.promise;
+    if (rejectLate) throw new Error("late seed failure");
+  };
+  const seed = preparation.prepare({ storageRoot });
+  void seed.then(
+    () => entered.reject(new Error("Prewarm skipped seed validation")),
+    entered.reject,
+  );
+  const prepare = preparation.prepare.bind(preparation);
+  let waiters = 0;
+  const join = vi.spyOn(preparation, "prepare").mockImplementation((input) => {
+    const result = prepare(input);
+    if (++waiters === expectedWaiters) joined.resolve();
+    return result;
+  });
+  return { entered: entered.promise, joined: joined.promise, release: release.resolve, seed, join };
+}
 
 async function createStorageRoot(cleanups: string[]): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "zcode-plugin-cache-resilience-"));

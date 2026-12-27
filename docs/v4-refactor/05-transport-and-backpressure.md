@@ -18,7 +18,7 @@ per subscription publisher
           v
 wire v3 encoder
   logical ≤ physical budget ──> complete envelope
-  oversized snapshot/resume ──> fragment envelopes（每个 ≤1 MiB）
+  oversized snapshot/resume（仍在逻辑预算内）──> fragment envelopes（每个 ≤1 MiB）
           │
           v
 connection transport
@@ -53,7 +53,45 @@ committed sentSeq=N
 背压，不表示拒收；enqueue 后才出现的异步 EPIPE 会直接终结 connection epoch，旧
 subscription 不会在新 attachment 继续发送，新连接从 subscribe/resync 恢复。
 
-### 1.1 每订阅编码与 workflowRuns 的增长上界
+### 同一 owner 的顺序与本地排空
+
+```text
+同一 session / logEpoch：gateway 去重、补 raw gap → publisher 按 transport seq 提交 W
+  ├─ desktop continuous → 过滤、合并 ──┐
+  └─ remote replayable → 快照或补缺 ──┴─ 每订阅 reserve(W)
+                                        ├─ 整批入队 → commit(W) → 从 W 续流
+                                        ├─ 控制帧编码失败 → 回滚本笔
+                                        └─ 断线 → 作废本连接预留
+```
+
+- 在线不再建一条 raw 排序队列：重复或旧水位不重投，跳号以 snapshot 断开历史。完整冷重放批次按同一会话的序号归并，乱序不能吞掉较早的有效事件，同序只应用一次。初始化状态先校验再提交，旧 attempt 的迟到终态不能覆盖重试。重物化失败不改动旧投影、日志、订阅或预留。
+- `subscribeReserved` / `resyncReserved` 返回的 `frame` 只供观察；读取、解构或序列化结果都不是入队凭据。`hasPendingAdmission` 只统计当前代未提交的本地预留；`hasPendingDelivery` 还包括后继水位与待修复意图。无观察者、慢端未 drain、已交 transport 但未收到客户端 ACK 均不单独阻止执行排空。
+- 快照构造失败不得推进水位或清掉旧预留；控制帧编码失败只回滚仍在途的该笔，合并其间到达的后继，超限仅将该订阅转为待快照。自动补发的 online 快照没有控制帧回滚句柄，必须在占用入队槽前排除超过 16 MiB 的逻辑帧；失败显式报 `proto.frameAssemblyTooLarge`，保留该端待修复意图，下一次从最新状态重建。已成功预留后的临时写入失败仍重试原批次。
+- 断线、换代或销毁后旧 commit / rollback 不能复活旧订阅。同 workspace 的索引加载按登记顺序串行，失败让下一笔继续，销毁拒绝未完成请求并封闭迟到实例。
+
+### 1.1 B08 CLI 可恢复输出用例
+
+以下用例由 `apps/zcode-cli/packages/bootstrap/tests/` 下的 `conversation-topic-publisher.test.ts` 和 `topic-publisher-reservation.test.ts` 直接驱动 publisher；不依赖真实 transport，physical admission 以 `TopicFrameReservation.commit()` 表示。每个用例都要求失败前后的权威水位、订阅代际和可恢复输出可观察：
+
+1. **snapshot/live 并发**：初始 snapshot 已 reserve 但尚未 commit 时接收 live 事件；重试必须返回同一 reservation（同一 logical id、ordinal 和帧内容），先 commit snapshot，再只从 snapshot 的 `toSeq` 续发后继 live delta，禁止把 live 插到 snapshot 前面。
+2. **发布失败不跳水位**：snapshot 构造、序列化或 admission 失败时，不推进 publisher/订阅 `sentSeq`，不清掉旧 reservation；修复输入后再次 reserve 必须从原水位生成可发送帧，失败期间产生的后继事实不能丢失。
+3. **退订迟到句柄**：unsubscribe、同 connection 重订阅、publisher 换代或 dispose 后，旧 reservation 的 commit/rollback 一律返回 false，不能删除新订阅、推进新订阅水位或重新挂回旧连接。
+4. **独立背压与恢复**：一个订阅超过 `500 ops` 或 UTF-8 字节上限时只清理自己的 delta buffer 并标记 `needsResync`；已 reserve 的帧保持稳定，恢复时只取最新 snapshot，并在 snapshot commit 后从其 `toSeq` 继续接收有界后继。另一个连接必须继续按自己的 profile 正常输出。
+5. **状态 topic 同样守恒**：sessions-index 与 workspace-config 的初订、online、recovery 均使用同一 reservation 两阶段提交；conflate/保留窗裁决只能选择 snapshot 或完整 `(fromSeq,toSeq]`，不能把源 session `seq` 当作 index/config topic 水位。
+6. **权威序列**：在线事件、冷批次快路径和逐条重放都只接纳本 session 的非负安全整数序号；0 是空基线，不作一次提交。异会话或非法序号整笔拒绝，不能占用后续合法序号。命令给出的最小水位也要在取最大值前校验。只出现在增量、不进入快照的通知须先取得可序列化的独立值，失败可用原序号重试。
+7. **初订续传期间跳号**：初订锁定 `(B,W]` 后发生缺口，不能重写在途帧；跨缺口的 repair 只能取 snapshot，缺口之后已证明的 base 可以续传。失败回滚不得丢掉缺口标记。两种 profile 共用 W，不能把过滤成空的区间当成缺口。
+8. **同步回入与关闭**：构帧时宿主时钟可回入。内层替换构造失败要交还尚在构造的外层 owner；较新同订阅 repair 已占用 ordinal 时，迟到的外层 repair 不得覆盖它，即使新帧刚提交。非有限时间不能入队或消费 ordinal。断开一端只结清它的 admission 和积压；关闭全部订阅后两种 pending 均为 false，不等远端 ACK。
+
+```text
+publisher W → initial(B,W] 在途 → 跳号至 G → 保留在途 + 该端标记缺口
+                        └→ commit(W) → repair(base < G) = snapshot(G)
+                                          ├→ rollback → 缺口仍在，取最新快照
+                                          └→ commit(G) → 仅投递 (G,N]
+```
+
+验收顺序固定为：先登记 owner 和 subscription generation，再构造不可变 logical frame，最后由 transport admission 成功后 commit；任何失败只保留恢复意图，不把半帧或猜测的水位暴露给客户端。
+
+### 1.2 每订阅编码与 workflowRuns 的增长上界
 
 保留日志里存 native op。每个 subscription 记住自己握手时是否声明了 `workflowRunDeltas`
 （[10-protocol-spec.md](./10-protocol-spec.md) §2），编码在扇出时按订阅决定，与 profile 正交：
@@ -137,15 +175,19 @@ draining
    v
 needsResync
    ├─ 立即清空该 subscription 的 delta buffer
-   ├─ 丢弃此前待发 logical delta frame
-   ├─ 禁止继续发 delta
-   └─ onDrained/可发送时只取最新权威 snapshot
-          │ snapshot 成功写入 transport
+   ├─ 尚未 reserve 的旧 delta 不再发送；已 reserve 批次保持稳定直到提交或显式作废
+   ├─ 等待可发送期间不继续积压 delta
+   └─ onDrained/可发送时只取最新权威 snapshot(W)
+          │ reserve 时重开有界后继 buffer，接收 (W,N]；再次超限仍只影响该端
           v
-draining（新水位之后续流）
+       snapshot 整批入队并 commit(W) → 从 W 续流或再取一次最新快照
 ```
 
-这里的“丢弃”发生在进入 RPC transport 之前，并由 snapshot 恢复；transport 已接受的 physical frame 不做语义丢弃。若连接持续 saturated，publisher 只保留 `needsResync` 标志，不为它积压多个 snapshot。
+这里的“丢弃”发生在进入 RPC transport 之前，并由 snapshot 恢复；transport 已接受的 physical frame 不做语义丢弃。若连接持续 saturated，除已在途的单个 reservation 外，publisher 只保留 `needsResync` 标志，不为它积压多个 snapshot。
+
+V4 的 sessions-index 和 workspace-config 不另建每连接 delta 缓冲，分别从最多 512 / 32 条的共享日志按游标读取。两种日志累计原生增量 JSON 各限 1 MiB；多条重复配置或摘要更新超过保留窗时，落后者取当前快照而非拼接超大补帧。窗内初订、修复与在线发送均按最后一次出现的顺序合并（摘要按 sessionId，配置按整键），合并后超过 500 op 或 1 MiB 的 delta payload 只让该端取快照，不改变帧的覆盖区间。摘要只在同一 session、同一来源 logEpoch 内比较 seq，不能让旧快照覆盖新摘要，不能把源 seq 当成索引帧水位。外部复用配置或种子对象不能改写已记账的历史和预留。
+
+conversation 则保留最多 2,000 条和累计 16 MiB 的原生增量，初订、重放、在线都在订阅编码、合并后再按上式裁决。
 
 ## 4. TopicWireFrame：logical 与 physical 分离
 
@@ -373,8 +415,9 @@ raw adapter SAT/DRN
 - sideband 只有 `saturated|drained`；host 在 port close 时补一次 `closed`。terminal RPC caller 不能直接
   调 transport-control method；remote trusted-host-relay 继续对下游 connectionId 做无歧义 namespace。
 - `saturated` 清该 connection 的 pending flush timer，ingest/coalesce 继续；`drained` 只立即 drain
-  该 connection，`needsResync` subscription 由 publisher 自然优先产最新 snapshot；`closed` 只清 pause
-  state，owned facade dispose 继续负责 unsubscribe/registry 清理。
+  该 connection，`needsResync` subscription 由 publisher 自然优先产最新 snapshot；`closed` 清 pause、
+  timer 和该连接的路由，封闭未完成的 opening，并从三个 topic 摘除该连接的订阅。重复关闭、后续
+  owned facade dispose 和旧句柄回调不影响同 topic 的其他观察者或正在运行的任务。
 - 同一 scope 的快速 SAT→DRN→close 以 promise chain 串行，重复 state 不发 RPC；已 saturated 时新
   subscription ACK 后立即把当前 state 同步到其 trusted connection/workspace route。
 - desktop main 的 50 项 pending buffer 只保留 bootstrap/workspace/platform 等小型 app payload；

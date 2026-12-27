@@ -9,6 +9,7 @@ import {
   numericStats,
   parseBytePair,
   parsePercent,
+  summarizeRendererPerformance,
 } from "./e2e-reporting-stats.js";
 import type {
   E2ELifecycleEvent,
@@ -164,6 +165,7 @@ function summarizeProcessSamples(perfDir: string) {
       ]),
     ),
     cpuTotalPercent: numericStats(cpuTotals),
+    renderer: summarizeRendererPerformance(samples),
     files,
     memoryWorkingSetMb: numericStats(memoryTotalsMb),
     sampleCount: samples.length,

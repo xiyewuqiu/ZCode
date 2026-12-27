@@ -14,9 +14,15 @@ import {
   SAVE_WORKFLOW_TOOL_NAME,
   TASK_OUTPUT_TOOL_NAME,
   TASK_STOP_TOOL_NAME,
+  HookEventName,
+  createSessionId,
+  createWorkspaceId,
+  type SessionMailboxEnvelope,
 } from "@zcode/contracts";
-import { createSessionId } from "@zcode/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { createInMemoryHookRunner } from "../src/hooks/index.js";
+import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
+import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { AgentRuntime } from "../src/runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 import { EXPLORE_AGENT_ALLOWED_TOOLS } from "../src/subagent/explore-tools.js";
@@ -25,7 +31,7 @@ import {
   resolveRuntimeDisallowedTools,
 } from "../src/runtime/helpers/tool-allowlist.js";
 import { registerBuiltInTools } from "../src/tool/handlers/index.js";
-import { createToolRegistry } from "../src/tool/registry.js";
+import { createToolRegistry, ToolRegistryImpl } from "../src/tool/registry.js";
 import type { AgentRuntimeConfig } from "../src/runtime/types.js";
 
 function config(patch: Partial<AgentRuntimeConfig>): AgentRuntimeConfig {
@@ -596,6 +602,280 @@ describe("Agent / Task 描述随灰度门增删工作流那一行", () => {
     const { agent, task } = descriptionsOf(options);
     expect(agent).toContain("CreateWorkflow");
     expect(task).toContain("CreateWorkflow");
+  });
+});
+
+describe("常驻 Runtime 工具资源", () => {
+  it("同配置子代理不逐项重登；首次改别名、覆盖工具或撤销 canonical 都只改本实例", async () => {
+    const create = (id: string, toolDisallowlist: string[] = []) => createTestAgentRuntime(
+      createSessionId(id),
+      {
+        taskType: "subagent_child", workingDirectory: "/project", workspaceIdentity: createWorkspaceId(id),
+        toolAllowlist: ["Read", "TaskStop", "Write"], toolDisallowlist,
+      },
+      { eventStore: createTestSessionEventStore() },
+    );
+    const first = create("index-first");
+    const register = vi.spyOn(ToolRegistryImpl.prototype, "register");
+    const runtimes = [first];
+    try {
+      const second = create("index-second");
+      const third = create("index-third");
+      runtimes.push(second, third);
+      expect(register).not.toHaveBeenCalled();
+      const left = first.getToolRegistry();
+      const right = second.getToolRegistry();
+      const peer = third.getToolRegistry();
+      const stop = left.get("TaskStop")!;
+      expect(stop).toBeDefined();
+      const before = third.getTools();
+      left.unregister("KillShell");
+      expect(left.has("KillShell")).toBe(false);
+      expect(right.get("KillShell")).toBe(stop);
+      left.register(stop);
+      expect(left.get("KillShell")).toBe(stop);
+      const replacement = { ...stop, aliases: ["LocalStop"] };
+      right.register(replacement, { silentDuplicateWarning: true });
+      expect(right.get("LocalStop")).toBe(replacement);
+      expect(right.has("KillShell")).toBe(false);
+      expect(peer.has("LocalStop")).toBe(false);
+      expect(peer.get("KillShell")).toBe(stop);
+      expect(third.getTools()).toEqual(before);
+      peer.unregister("TaskStop");
+      expect(peer.has("KillShell")).toBe(false);
+      expect(left.get("KillShell")).toBe(stop);
+      const restricted = create("index-restricted", ["Write"]);
+      runtimes.push(restricted);
+      expect(restricted.getToolRegistry().has("Write")).toBe(false);
+      expect(left.has("Write")).toBe(true);
+    } finally {
+      register.mockRestore();
+      await Promise.all(runtimes.map((runtime) => runtime.close()));
+    }
+  });
+
+  it("同名不同 Bash 策略不能复用索引；超过四份后重建最旧索引，不改已用定义", async () => {
+    const runtimes: AgentRuntime[] = [];
+    const create = (defaultTimeoutMs: number) => {
+      const runtime = createTestAgentRuntime(createSessionId(`index-${runtimes.length}`), {
+        taskType: "subagent_child", toolAllowlist: ["Bash"],
+        bashTimeoutPolicy: { defaultTimeoutMs, maxTimeoutMs: 9_999 },
+      }, { eventStore: createTestSessionEventStore() });
+      runtimes.push(runtime);
+      return runtime.getToolRegistry().get("Bash")!;
+    };
+    const register = vi.spyOn(ToolRegistryImpl.prototype, "register");
+    try {
+      const original = create(5_001);
+      for (let timeout = 5_002; timeout <= 5_005; timeout++) {
+        expect(create(timeout).resolveTimeoutBudgetMs?.({ command: "pwd" })).toBe(timeout);
+      }
+      register.mockClear();
+      expect(create(5_001)).toBe(original);
+      expect(register).toHaveBeenCalledTimes(1);
+      expect(original.resolveTimeoutBudgetMs?.({ command: "pwd" })).toBe(5_001);
+    } finally {
+      register.mockRestore();
+      await Promise.all(runtimes.map((runtime) => runtime.close()));
+    }
+  });
+
+  it("动态目录增删、替换和原对象重注册只使本实例的热缓存失效", async () => {
+    const create = (id: string) => createTestAgentRuntime(createSessionId(id), {
+      workingDirectory: "/project", workspaceIdentity: createWorkspaceId(id), toolAllowlist: ["Read"],
+    }, { eventStore: createTestSessionEventStore() });
+    const left = create("catalog-left");
+    const right = create("catalog-right");
+    try {
+      const registry = left.getToolRegistry();
+      const project = vi.spyOn(registry, "toContracts");
+      const peerProject = vi.spyOn(right.getToolRegistry(), "toContracts");
+      const read = registry.get("Read")!;
+      const original = left.getTools();
+      const peer = right.getTools();
+      registry.register(read, { silentDuplicateWarning: true });
+      registry.unregister("absent");
+      expect(left.getTools()).toEqual(original);
+      expect(project).toHaveBeenCalledTimes(1);
+
+      const external = {
+        ...read,
+        aliases: ["legacyRead"],
+        // Read 的模型专用 schema 会覆盖基础投影，这里只测动态目录，不继承该覆盖。
+        resolveModelContract: () => ({}),
+        metadata: { ...read.metadata, description: "new declaration", requiresIntent: true },
+      };
+      registry.register(external, { silentDuplicateWarning: true });
+      expect(left.getTools()[0]!.inputSchema.required).toContain("intent");
+      external.metadata.description = "updated declaration";
+      registry.register(external, { silentDuplicateWarning: true });
+      expect(left.getTools()[0]!.description).toContain("updated declaration");
+      registry.unregister("Read");
+      expect(left.getTools()).toEqual([]);
+      expect(registry.has("legacyRead")).toBe(false);
+      registry.register(read);
+      expect(left.getTools()).toEqual(original);
+      expect(right.getTools()).toEqual(peer);
+      expect(peerProject).toHaveBeenCalledTimes(1);
+    } finally {
+      await Promise.all([left.close(), right.close()]);
+    }
+  });
+
+  it("预装目录按本实例的端口和名单收窄，保留额外注册的自定义工具", async () => {
+    const registry = createToolRegistry();
+    registerBuiltInTools(registry, {
+      allowedTools: ["Read", "Bash", "TaskStop", "js", CREATE_WORKFLOW_TOOL_NAME], includeNodeRepl: true,
+    });
+    const read = registry.get("Read")!;
+    const extra = { ...read, metadata: { ...read.metadata, name: "Fixture" } };
+    registry.register(extra);
+    const runtime = createTestAgentRuntime(createSessionId("catalog-preloaded"), {
+      toolAllowlist: ["Read", "Fixture", "js", CREATE_WORKFLOW_TOOL_NAME],
+      dynamicWorkflowEnabled: false,
+    }, { eventStore: createTestSessionEventStore(), toolRegistry: registry });
+    try {
+      expect(registry.get("Fixture")).toBe(extra);
+      expect(registry.has("Read")).toBe(true);
+      for (const name of ["Bash", "TaskStop", "KillShell", "js", CREATE_WORKFLOW_TOOL_NAME]) {
+        expect(registry.has(name), name).toBe(false);
+      }
+      expect(runtime.getTools().map((tool) => tool.name)).toEqual(["Read", "Fixture"]);
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("同路径的另一工作区改用新名单和超时，不影响已装配实例刷新、激活和模型目录", async () => {
+    const toolAllowlist = ["Read", "Write", "Bash", CREATE_WORKFLOW_TOOL_NAME];
+    const toolDisallowlist = ["Write"];
+    const bashTimeoutPolicy = { defaultTimeoutMs: 1_111, maxTimeoutMs: 9_999 };
+    const create = (id: string) => createTestAgentRuntime(createSessionId(id), {
+      workingDirectory: "/project", workspaceIdentity: createWorkspaceId(id),
+      toolAllowlist, toolDisallowlist, bashTimeoutPolicy, dynamicWorkflowToolsOnDemand: true,
+    }, { eventStore: createTestSessionEventStore() });
+    const original = create("catalog-restricted");
+    toolAllowlist.push("Edit");
+    toolDisallowlist.length = 0;
+    bashTimeoutPolicy.defaultTimeoutMs = 2_222;
+    const other = create("catalog-extended");
+    const names = (runtime: AgentRuntime) => runtime.getTools().map((tool) => tool.name);
+    try {
+      const bash = original.getToolRegistry().get("Bash")!;
+      expect(names(original)).toEqual(["Bash", "Read"]);
+      expect(names(other)).toEqual(["Bash", "Edit", "Read", "Write"]);
+      expect(original.initializeSessionShellEnvironmentIfNeeded({
+        dialect: "cmd", display: { name: "CMD" }, id: "cmd", label: "CMD",
+        path: "cmd.exe", source: "user-config",
+      })).toBe(true);
+      expect(names(original)).toEqual(["Bash", "Read"]);
+      await expect(original.activateDynamicWorkflowTools({ source: "command" })).resolves.toBe(true);
+      expect(names(original)).toEqual(["Bash", "Read", CREATE_WORKFLOW_TOOL_NAME]);
+      expect(original.getToolRegistry().get("Bash")).toBe(bash);
+      expect(bash.resolveTimeoutBudgetMs?.({ command: "pwd" })).toBe(1_111);
+      expect(other.getToolRegistry().get("Bash")?.resolveTimeoutBudgetMs?.({ command: "pwd" })).toBe(2_222);
+      expect(names(other)).not.toContain(CREATE_WORKFLOW_TOOL_NAME);
+    } finally {
+      await Promise.all([original.close(), other.close()]);
+    }
+  });
+
+  it("不同权限不共用注册表；首次装配和 shell 刷新复用同一只读定义", async () => {
+    const main = createTestAgentRuntime(createSessionId("catalog-main"), { mode: "yolo" }, {
+      eventStore: createTestSessionEventStore(),
+    });
+    const limited = createTestAgentRuntime(createSessionId("catalog-plan"), {
+      mode: "plan", toolAllowlist: ["Read"],
+    }, { eventStore: createTestSessionEventStore() });
+    try {
+      const registry = main.getToolRegistry();
+      const bash = registry.get("Bash")!;
+      expect(bash).toBeDefined();
+      expect(limited.getToolRegistry()).not.toBe(registry);
+      expect(limited.getToolRegistry().get("Read")).toBe(registry.get("Read"));
+      expect(limited.getToolRegistry().has("Bash")).toBe(false);
+      expect(main.initializeSessionShellEnvironmentIfNeeded({
+        dialect: "cmd", display: { name: "CMD" }, id: "cmd", label: "CMD",
+        path: "cmd.exe", source: "user-config",
+      })).toBe(true);
+      expect(registry.get("Bash")).toBe(bash);
+      expect(() => createTestAgentRuntime(createSessionId("catalog-reuse"), {
+        toolAllowlist: ["Read"],
+      }, { eventStore: createTestSessionEventStore(), toolRegistry: registry })).toThrow(/registry/i);
+      expect(registry.get("Bash")).toBe(bash);
+    } finally {
+      await Promise.all([main.close(), limited.close()]);
+    }
+  });
+
+  function mail(sessionId: SessionMailboxEnvelope["toSessionId"]): SessionMailboxEnvelope {
+    return {
+      version: 1, messageId: "notice", fromSessionId: createSessionId("sender"),
+      toSessionId: sessionId, content: `notice for ${sessionId}`, createdAt: new Date(0).toISOString(),
+    };
+  }
+
+  function submit(runtime: AgentRuntime, signal?: AbortSignal) {
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    return owner.runUserPromptSubmitHooks("work", undefined, owner.rootTraceContext, signal);
+  }
+
+  it("外借 runner 不积累邮箱回调；关闭旧实例不影响另一个实例或原有 Hook", async () => {
+    const hookRunner = createInMemoryHookRunner({ hooks: [{
+      event: HookEventName.UserPromptSubmit,
+      callback: () => ({ additionalContext: "configured", decision: "block", reason: "blocked" }),
+    }] });
+    const register = vi.spyOn(hookRunner, "register");
+    const drainUnread = vi.fn(async ({ sessionId }: { sessionId: SessionMailboxEnvelope["toSessionId"] }) => [mail(sessionId)]);
+    const create = (id: string) => createTestAgentRuntime(createSessionId(id), {}, {
+      eventStore: createTestSessionEventStore(), hookRunner, sessionMailboxPort: { drainUnread },
+    });
+    const old = create("old-mailbox");
+    const current = create("current-mailbox");
+    try {
+      expect(register).not.toHaveBeenCalled();
+      expect(drainUnread).not.toHaveBeenCalled();
+      const result = await submit(current);
+      expect(result).toMatchObject({ blockRequested: true, stopReason: "blocked" });
+      expect(result.additionalContexts).toEqual(["configured", expect.stringContaining("notice for current-mailbox")]);
+      old.beginShutdown();
+      await submit(old);
+      await submit(current);
+      expect(drainUnread.mock.calls.map(([request]) => request.sessionId)).toEqual([
+        createSessionId("current-mailbox"), createSessionId("current-mailbox"),
+      ]);
+    } finally {
+      await Promise.all([old.close(), current.close()]);
+    }
+  });
+
+  it.each(["shutdown", "cancel", "rewind"])("丢弃 %s 期间迟到的 drain 结果", async (cause) => {
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const pending = Promise.withResolvers<SessionMailboxEnvelope[]>();
+    const sessionId = createSessionId(`mailbox-${cause}`);
+    const runtime = createTestAgentRuntime(sessionId, {}, {
+      eventStore: createTestSessionEventStore(),
+      sessionMailboxPort: {
+        drainUnread(_request, options) {
+          started.resolve(options?.signal);
+          return pending.promise;
+        },
+      },
+    });
+    const abort = new AbortController();
+    try {
+      const running = submit(runtime, abort.signal);
+      const signal = await started.promise;
+      if (cause === "shutdown") runtime.beginShutdown();
+      if (cause === "cancel") abort.abort();
+      if (cause === "rewind") (runtime as unknown as AgentRuntimeInternal).branchGeneration++;
+      pending.resolve([mail(sessionId)]);
+      expect((await running).additionalContexts).toEqual([]);
+      if (cause !== "rewind") expect(signal?.aborted).toBe(true);
+    } finally {
+      pending.resolve([]);
+      await runtime.close();
+    }
   });
 });
 

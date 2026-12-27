@@ -55,6 +55,7 @@ import { buildHostE2ECoverageEnv } from "./e2eCoverage.js";
 import { createHostLogRelay } from "./hostLogRelay.js";
 import { resolveHostResourceUsageResult } from "./resourceManagerHostSampling.js";
 import {
+  isMainApplicationWindowWebContents,
   registerHostAgentProcess,
   registerHostProcess,
   unregisterHostAgentProcess,
@@ -109,28 +110,43 @@ export interface SpawnHostProcessOptions {
     onHostId?: (hostId: string) => void;
   };
   onPortReady?: (port: MessagePortMain) => void;
-  /** 共享 SSH/WSL Host 初始化时不创建特殊的首个 workspace RPC port。 */
+  /** 传 false 只初始化执行者，首个页面和重挂页面都在进程登记后独立 AttachServicePort。 */
   attachInitialServicePort?: boolean;
 }
 
 const exitedHostProcesses = new WeakSet<ElectronUtilityProcess>();
 const disposingHostProcesses = new Set<ElectronUtilityProcess>();
-/** 保留/重新 attach 的 Host 需要把窗口绑定切到新窗口（数据库启动 relay、导航、消息归属）。 */
-const hostWindowBindings = new WeakMap<
+/** 进程登记从 fork 持有到真实 exit；窗口映射消失或暂时无路由均不能让退出屏障漏掉 child。 */
+const hostWindowBindings = new Map<
   ElectronUtilityProcess,
-  { rebind: (win: BrowserWindow) => void }
+  {
+    rebind: (win: BrowserWindow) => (() => void) | undefined;
+    bindRenderer: (win: BrowserWindow) => (() => void) | undefined;
+    activeWindow: () => { win: BrowserWindow } | undefined;
+  }
 >();
 
-/** 新窗口显式 attach 到仍存活的 owner Host：只换窗口绑定，不重建 Host/CLI、不复制会话状态。 */
+/** 返回不可跨 reload 复用的页面身份；无窗口、端口未交付或正在退出均无原生能力。 */
+export function getHostProcessRenderer(child: ElectronUtilityProcess) {
+  return hostWindowBindings.get(child)?.activeWindow();
+}
+
+/** 原生能力只随已交付的观察端口开放；同一窗口 reload 也会换一份撤销句柄。 */
+export function bindHostProcessRenderer(child: ElectronUtilityProcess, win: BrowserWindow) {
+  return hostWindowBindings.get(child)?.bindRenderer(win);
+}
+
+export function listLiveHostProcesses(): ElectronUtilityProcess[] {
+  return Array.from(hostWindowBindings.keys());
+}
+
+/** 临时安装原生绑定，交给 Hub 同步提交；提交失败时只撤销这一代。 */
 export function adoptHostProcessWindow(
   child: ElectronUtilityProcess,
   win: BrowserWindow,
-): boolean {
-  if (exitedHostProcesses.has(child)) return false;
-  const binding = hostWindowBindings.get(child);
-  if (!binding) return false;
-  binding.rebind(win);
-  return true;
+): (() => void) | undefined {
+  if (exitedHostProcesses.has(child) || disposingHostProcesses.has(child)) return;
+  return hostWindowBindings.get(child)?.rebind(win);
 }
 
 export function listDisposingHostProcesses(): ElectronUtilityProcess[] {
@@ -195,6 +211,8 @@ export function spawnHostProcess(
     taskRealtimeBus?: TaskRealtimeBus;
     windowHostProcessMap: Map<number, ElectronUtilityProcess>;
     hostRunningTaskCountMap: Map<ElectronUtilityProcess, number>;
+    /** 区分零计数和未收到首个回执；两者都不能替代 Host 的空闲证明。 */
+    hostRunningTaskCountKnownSet?: Set<ElectronUtilityProcess>;
     /** 每个 Host 当前阻止退出的事项（docs/git/worktree.md §6.4）；空集合时删除条目。 */
     hostQuitBlockersMap: Map<ElectronUtilityProcess, HostQuitBlocker[]>;
     onDataBaseDirUpdateResult?: (
@@ -215,7 +233,8 @@ export function spawnHostProcess(
     ) => void;
     onCuaOperationStateSourceExited?: (source: ElectronUtilityProcess) => void;
     /** host → main：定时任务派发结果，转交给 cron scheduler 结算调度状态机。 */
-    onCronRunResult?: (result: {
+    onCronRunResult?: (source: ElectronUtilityProcess, result: {
+      dispatchId: string;
       runId: string;
       ok: boolean;
       taskId?: string;
@@ -225,11 +244,21 @@ export function spawnHostProcess(
     }) => void;
     /** host 中 manual run 落库后请求 main 立即唤醒 scheduler。 */
     onCronSchedulerWakeRequested?: (automationId: string) => void;
+    /** 只转发经 schema 校验的进程级事实；hostId 和 child 取自本次 fork，不信任消息自报身份。 */
+    onHostActivityChanged?: (hostId: string, child: ElectronUtilityProcess) => void;
+    onHostIdleResult?: (
+      hostId: string,
+      child: ElectronUtilityProcess,
+      requestId: string,
+      idle: boolean,
+    ) => void;
     /** Host 进程退出后清理 main 侧的保留 Host 登记（窗口已关闭时不再可 attach）。 */
-    onHostProcessExited?: (child: ElectronUtilityProcess) => void;
+    onHostProcessExited?: (child: ElectronUtilityProcess, hostId: string) => void;
+    isShuttingDown?: () => boolean;
     // browser-use：main 用 WebContentsView+CDP 执行一条命令。实现由宿主注入；缺省则 backend_unavailable。
     handleBrowserExecuteRequest?: (params: {
       win: BrowserWindow;
+      isCurrent: () => boolean;
       requestId: string;
       browserId?: string;
       browserGeneration?: number;
@@ -262,6 +291,18 @@ export function spawnHostProcess(
   options?: SpawnHostProcessOptions,
 ): ElectronUtilityProcess {
   const hostId = randomUUID();
+  const windowId = win.webContents.id;
+  const hostLogRelay = createHostLogRelay(
+    label,
+    dependencies.logger as Parameters<typeof createHostLogRelay>[1],
+  );
+  let broadcastRegistered = false;
+  let resourceRegistered = false;
+  let binding: {
+    win: BrowserWindow;
+    relay: ReturnType<typeof bindDatabaseStartupRelay>;
+    release: () => void;
+  } | undefined;
   // 系统库只由 Main 访问；路径在 fork 时绑定，Host 不能指定其他凭据目录。
   // 与 Host 凭据服务共用同一路径解析入口，保证 Main 绑定的 cipher 与 Host 读写的文件一致。
   const credentialCipher = createSystemCredentialCipher({ filePath: getCredentialsFilePath() });
@@ -288,6 +329,13 @@ export function spawnHostProcess(
     },
   });
 
+  // fork 后先登记真实 exit，再安装窗口资源、发送 Init 或把端口交给外部回调。
+  // PID 尚未发布、端口投递失败及摘窗期间都仍是退出屏障中的同一进程。
+  const browserOwner = new WeakRef(win);
+  let renderer: { win: BrowserWindow; release: () => void } | undefined;
+  child.once("exit", onExit);
+  hostWindowBindings.set(child, { rebind: bindWindow, bindRenderer, activeWindow });
+
   dependencies.logger.info(
     `[spawnHostProcess] forked host process for (${label}), pid=${child.pid}`,
   );
@@ -297,43 +345,96 @@ export function spawnHostProcess(
     `[spawnHostProcess] BIGMODEL_OAUTH_APP_SECRET source: ${process.env.BIGMODEL_OAUTH_APP_SECRET ? "process" : dependencies.hostProcessLocalEnv.BIGMODEL_OAUTH_APP_SECRET ? "dotenv" : "fallback"}`,
   );
 
-  // 远程连接与本地服务共享 window Host，进程级 stdout 没有请求身份。
-  // 连接进度改由 HostResponseTypes.RemoteWorkspaceConnectionLog 按 requestId 上报。
-  const hostLogRelay = createHostLogRelay(
-    label,
-    dependencies.logger as Parameters<typeof createHostLogRelay>[1],
-  );
+  function bindWindow(next: BrowserWindow): (() => void) | undefined {
+    if (binding || next.isDestroyed() || next.webContents.isDestroyed()) return;
+    const mapped = dependencies.windowHostProcessMap.get(next.webContents.id);
+    if (mapped && mapped !== child) return;
+    const relay = bindDatabaseStartupRelay(next, child, hostId);
+    const release = () => {
+      if (binding?.release !== release) return;
+      binding = undefined;
+      next.removeListener("closed", release);
+      renderer?.release();
+      if (!exitedHostProcesses.has(child)) relay.dispose();
+    };
+    // 正常 exit 留给 relay 发布失败状态；未提交的绑定则必须连 IPC 监听一起撤销。
+    const rollback = () => {
+      relay.dispose();
+      release();
+    };
+    try {
+      binding = { win: next, relay, release };
+      // 保留裁决可能同步重入重挂，必须先卸下旧窗的监听，不能等到后继已开始安装。
+      next.prependOnceListener("closed", release);
+      if (next.isDestroyed() || next.webContents.isDestroyed() ||
+          dependencies.windowHostProcessMap.get(next.webContents.id) !== mapped ||
+          exitedHostProcesses.has(child) || disposingHostProcesses.has(child)) {
+        rollback();
+        return;
+      }
+      return rollback;
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+  }
 
-  child.stderr?.on("data", (data: Buffer) => {
-    hostLogRelay.onStderr(data.toString());
-  });
-  child.stdout?.on("data", (data: Buffer) => {
-    hostLogRelay.onStdout(data.toString());
-  });
-
-  let hostWindow = win;
-  let databaseStartupRelay = bindDatabaseStartupRelay(win, child, hostId);
-  let unbindAppNavigation = bindAppControlNavigationHost(win, child, (id) =>
-    BrowserWindow.fromId(id),
-  );
-  const unbindNavigationOnWindowClose = (boundWindow: BrowserWindow) => {
-    boundWindow.once("closed", () => {
-      if (hostWindow === boundWindow) unbindAppNavigation();
+  function bindRenderer(next: BrowserWindow): (() => void) | undefined {
+    if (binding?.win !== next || renderer || disposingHostProcesses.has(child) ||
+        dependencies.isShuttingDown?.() || next.isDestroyed() || next.webContents.isDestroyed() ||
+        next.webContents.isCrashed() || dependencies.windowHostProcessMap.get(next.webContents.id) !== child) return;
+    // 默认导航直接使用构造时的 win，不经过显式目标解析器。监听也必须随页面撤销，
+    // 否则旧页面的在途导航会在同窗 reload 或换窗后继续持有原生权限。
+    const page = { win: next, release };
+    const unbind = bindAppControlNavigationHost(next, child, (id) => {
+      if (activeWindow() !== page) return null;
+      const target = BrowserWindow.fromId(id);
+      if (!target || target.isDestroyed() || target.webContents.isDestroyed() ||
+          !isMainApplicationWindowWebContents(target.webContents.id)) return null;
+      const owner = dependencies.windowHostProcessMap.get(target.webContents.id);
+      return owner && getHostProcessRenderer(owner)?.win === target ? target : null;
     });
-  };
-  unbindNavigationOnWindowClose(win);
-  hostWindowBindings.set(child, {
-    rebind: (nextWindow: BrowserWindow) => {
-      hostWindow = nextWindow;
-      databaseStartupRelay = bindDatabaseStartupRelay(nextWindow, child, hostId);
-      unbindAppNavigation = bindAppControlNavigationHost(nextWindow, child, (id) =>
-        BrowserWindow.fromId(id),
-      );
-      unbindNavigationOnWindowClose(nextWindow);
-    },
-  });
-  child.once("exit", () => unbindAppNavigation());
-  child.on("message", (message: unknown) => {
+    function release() {
+      if (renderer !== page) return;
+      renderer = undefined;
+      try {
+        unbind();
+      } catch (error) {
+        dependencies.logger.warn(`[spawnHostProcess] navigation detach failed (${label})`, error);
+      }
+    }
+    renderer = page;
+    try {
+      binding.relay.replay();
+      if (activeWindow() === page) return release;
+      release();
+    } catch (error) {
+      release();
+      throw error;
+    }
+  }
+
+  function activeWindow() {
+    if (!binding || !renderer || binding.win !== renderer.win || disposingHostProcesses.has(child) ||
+        dependencies.isShuttingDown?.()) return;
+    const current = renderer.win;
+    if (current.isDestroyed() || current.webContents.isDestroyed() || current.webContents.isCrashed()) return;
+    if (dependencies.windowHostProcessMap.get(current.webContents.id) !== child) return;
+    return renderer;
+  }
+
+  function postReply(message: unknown): void {
+    // 主进程异步服务可能晚于 child 退出。发送失败不是业务失败，不得再发一次失败回包。
+    if (exitedHostProcesses.has(child)) return;
+    try {
+      child.postMessage(message);
+    } catch {
+      dependencies.logger.warn(`[spawnHostProcess] host reply unavailable (${label})`);
+    }
+  }
+
+  function onHostMessage(message: unknown): void {
+    if (exitedHostProcesses.has(child)) return;
     const result = hostResponseMessageSchema.safeParse(message);
     if (!result.success) {
       return;
@@ -390,7 +491,7 @@ export function spawnHostProcess(
     }
 
     if (result.data.type === HostResponseTypes.DatabaseStartupState) {
-      databaseStartupRelay.receive(result.data.state);
+      binding?.relay.receive(result.data.state);
       // 启动阶段埋点第 1 段：Host 完成本地数据库/服务初始化（此后才可能接受 attachment）。
       if (result.data.state.phase === "ready") {
         markStartupStage("hostReady", {
@@ -419,18 +520,22 @@ export function spawnHostProcess(
     if (result.data.type === HostResponseTypes.LocalMediaPreviewPathAuthorizeRequest) {
       const request = result.data;
       const authorize = dependencies.authorizeLocalMediaPreviewPath;
-      if (!authorize) {
-        child.postMessage({
-          type: HostMessageTypes.LocalMediaPreviewPathAuthorizeResult,
-          requestId: request.requestId,
-          ok: false,
-          error: "Local media preview path authorization is unavailable.",
-        });
+      const origin = activeWindow();
+      const unavailable = () => postReply({
+        type: HostMessageTypes.LocalMediaPreviewPathAuthorizeResult,
+        requestId: request.requestId,
+        ok: false,
+        error: "Local media preview path authorization is unavailable.",
+      });
+      if (!authorize || !origin) {
+        unavailable();
         return;
       }
+      // realpath 解析期间可能已换页，旧请求的授权路径不能交给后继页面。
       void authorize(request.path)
         .then((path) => {
-          child.postMessage({
+          if (activeWindow() !== origin) return unavailable();
+          postReply({
             type: HostMessageTypes.LocalMediaPreviewPathAuthorizeResult,
             requestId: request.requestId,
             ok: true,
@@ -438,7 +543,8 @@ export function spawnHostProcess(
           });
         })
         .catch((error) => {
-          child.postMessage({
+          if (activeWindow() !== origin) return unavailable();
+          postReply({
             type: HostMessageTypes.LocalMediaPreviewPathAuthorizeResult,
             requestId: request.requestId,
             ok: false,
@@ -451,28 +557,36 @@ export function spawnHostProcess(
     if (result.data.type === HostResponseTypes.PluginSandboxRegisterRequest) {
       const request = result.data;
       const register = dependencies.registerPluginSandbox;
+      const origin = activeWindow();
       const reply = (payload: PluginSandboxRegisterResultPayload) =>
-        child.postMessage({ type: HostMessageTypes.PluginSandboxRegisterResult, ...payload });
-      if (!register || hostWindow.isDestroyed() || request.ownerWebContentsId !== hostWindow.webContents.id) {
-        reply({
-          requestId: request.requestId,
-          ok: false,
-          error: "Plugin UI sandbox is unavailable.",
-        });
+        postReply({ type: HostMessageTypes.PluginSandboxRegisterResult, ...payload });
+      const unavailable = () => reply({
+        requestId: request.requestId,
+        ok: false,
+        error: "Plugin UI sandbox is unavailable.",
+      });
+      if (!register || !origin || request.ownerWebContentsId !== origin.win.webContents.id) {
+        unavailable();
         return;
       }
       void Promise.resolve()
-        // schema 的 refine 已按 contentKind 校验归属（扩展视图无会话，其他类型必须有会话）；
-        // zod 的推导类型表达不出这层判别，这里收窄成契约的判别联合。
-        .then(() => register(request as PluginSandboxRegisterRequestPayload))
-        .then((handle) => reply({ requestId: request.requestId, ok: true, ...handle }))
-        .catch((error: unknown) =>
+        .then(() => {
+          // 同一个 child 可能已绑定另一扇窗口。登记前、异步返回后都只认原绑定实例。
+          if (activeWindow() !== origin) throw new Error("Plugin UI sandbox is unavailable.");
+          // schema 的 refine 已按 contentKind 校验归属，zod 的推导类型表达不出这层判别。
+          return register(request as PluginSandboxRegisterRequestPayload);
+        })
+        .then((handle) => activeWindow() === origin
+          ? reply({ requestId: request.requestId, ok: true, ...handle })
+          : unavailable())
+        .catch((error: unknown) => {
+          if (activeWindow() !== origin) return unavailable();
           reply({
             requestId: request.requestId,
             ok: false,
             error: error instanceof Error ? error.message : String(error),
-          }),
-        );
+          });
+        });
       return;
     }
 
@@ -486,7 +600,7 @@ export function spawnHostProcess(
       const request = result.data;
       const lanes = dependencies.providerProvisioningLanes;
       const reply = (status: ProviderProvisioningLaneStatus) =>
-        child.postMessage({
+        postReply({
           type: HostMessageTypes.ProviderProvisioningLaneResult,
           requestId: request.requestId,
           status,
@@ -516,6 +630,7 @@ export function spawnHostProcess(
       // 缺省实现时返回 backend_unavailable，保证通道打通但不阻塞。
       const requestId = result.data.requestId;
       const handler = dependencies.handleBrowserExecuteRequest;
+      const origin = activeWindow();
       const fallback = {
         ok: false as const,
         error: {
@@ -524,10 +639,13 @@ export function spawnHostProcess(
         },
         elapsedMs: 0,
       };
+      // 内置浏览器的 backend 身份随 InitLocal 固定。重挂只恢复会话，不能把旧窗命令
+      //（尤其未携带 browserId 的兼容请求）改投后继窗口的原生浏览器。
       void (
-        handler
+        handler && origin && origin.win === browserOwner.deref()
           ? handler({
-              win: hostWindow,
+              win: origin.win,
+              isCurrent: () => activeWindow() === origin,
               requestId,
               controlScopeId: result.data.controlScopeId,
               browserId: result.data.browserId,
@@ -551,10 +669,10 @@ export function spawnHostProcess(
             }))
           : Promise.resolve(fallback)
       ).then((commandResult) => {
-        child.postMessage({
+        postReply({
           type: HostMessageTypes.BrowserExecuteResult,
           requestId,
-          result: commandResult,
+          result: activeWindow() === origin ? commandResult : fallback,
         });
       });
       return;
@@ -592,7 +710,8 @@ export function spawnHostProcess(
     }
 
     if (result.data.type === HostResponseTypes.CronRunResult) {
-      dependencies.onCronRunResult?.({
+      dependencies.onCronRunResult?.(child, {
+        dispatchId: result.data.dispatchId,
         runId: result.data.runId,
         ok: result.data.ok,
         taskId: result.data.taskId,
@@ -617,12 +736,20 @@ export function spawnHostProcess(
       return;
     }
 
+    if (result.data.type === HostResponseTypes.HostIdleResult) {
+      dependencies.onHostIdleResult?.(hostId, child, result.data.requestId, result.data.idle);
+      return;
+    }
+
     if (result.data.type === HostResponseTypes.AgentRunningTaskCountChanged) {
+      dependencies.hostRunningTaskCountKnownSet?.add(child);
       if (result.data.runningTaskCount > 0) {
         dependencies.hostRunningTaskCountMap.set(child, result.data.runningTaskCount);
       } else {
         dependencies.hostRunningTaskCountMap.delete(child);
       }
+      // 计数不是完整工作集合；变化只唤醒摘窗后的空闲复核，不能以 0 直接结束 Host。
+      dependencies.onHostActivityChanged?.(hostId, child);
       dependencies.logger.info(
         `[app-quit] host running agent sessions updated (${label}) count=${result.data.runningTaskCount}`,
       );
@@ -637,78 +764,132 @@ export function spawnHostProcess(
       });
       return;
     }
-  });
-
-  const shouldAttachRealtimeHost = options?.taskRealtime != null;
-  const hostInitMessage: HostInitMessage = shouldAttachRealtimeHost
-    ? {
-        ...initMessage,
-        databaseStartupId: databaseStartupRelay.startupId,
-        hostId,
-        deliveryKind: options?.taskRealtime?.deliveryKind,
-      }
-    : { ...initMessage, databaseStartupId: databaseStartupRelay.startupId };
-
-  if (options?.attachInitialServicePort === false) {
-    child.postMessage(hostInitMessage);
-  } else {
-    const { port1, port2 } = new MessageChannelMain();
-    child.postMessage(hostInitMessage, [port2]);
-
-    if (options?.onPortReady) {
-      options.onPortReady(port1);
-    } else {
-      win.webContents.postMessage(
-        options?.internalChannel ?? InternalChannels.ServicePort,
-        options?.internalChannel === InternalChannels.ScopedServicePort
-          ? (options.internalPayload ?? null)
-          : { databaseStartupId: databaseStartupRelay.startupId },
-        [port1],
-      );
-    }
   }
 
-  const windowId = win.webContents.id;
-  const shouldRegisterBroadcast = options?.registerBroadcast ?? true;
-  if (shouldRegisterBroadcast) {
-    dependencies.broadcastHub.register(windowId, child);
+  function onStderr(data: Buffer): void {
+    hostLogRelay.onStderr(data.toString());
   }
-  dependencies.sessionResidentHub?.registerHost({ hostId, windowId, child });
-
-  if (shouldAttachRealtimeHost && dependencies.taskRealtimeBus && options?.taskRealtime) {
-    dependencies.taskRealtimeBus.registerHost({
-      hostId,
-      windowId: win.id,
-      child,
-      workspaceKeys: options.taskRealtime.workspaceKeys,
-      deliveryKind: options.taskRealtime.deliveryKind,
-    });
-    options.taskRealtime.onHostId?.(hostId);
+  function onStdout(data: Buffer): void {
+    hostLogRelay.onStdout(data.toString());
   }
 
-  registerHostProcess(label, child);
-
-  child.on("exit", (code) => {
+  function onExit(code: number): void {
     exitedHostProcesses.add(child);
-    // Host exit 是 fail-hidden 权威边界；不能依赖即将退出的 Host 再补发 inactive。
-    dependencies.onCuaOperationStateSourceExited?.(child);
-    hostLogRelay.flushRawLogs();
-    dependencies.logger.info(`[spawnHostProcess] host process (${label}) exited with code ${code}`);
+    hostWindowBindings.delete(child);
+    disposingHostProcesses.delete(child);
     dependencies.hostRunningTaskCountMap.delete(child);
+    dependencies.hostRunningTaskCountKnownSet?.delete(child);
     dependencies.hostQuitBlockersMap.delete(child);
-    if (shouldRegisterBroadcast) {
-      dependencies.broadcastHub.unregister(windowId);
-    }
-    unregisterHostProcess(label);
-    dependencies.onHostProcessExited?.(child);
+    const replacement = dependencies.windowHostProcessMap.get(windowId);
     for (const [wcId, process] of dependencies.windowHostProcessMap) {
-      if (process === child) {
-        dependencies.windowHostProcessMap.delete(wcId);
-        break;
+      if (process === child) dependencies.windowHostProcessMap.delete(wcId);
+    }
+
+    // 整个进程只登记一次广播和资源采样；重绑不可再次 register，旧 exit 也不能摘掉同窗后继。
+    // 各清理独立收口，避免一个窗口回调异常中断后面的 Hub、总线和退出屏障监听。
+    const cleanup = (release: () => void) => {
+      try {
+        release();
+      } catch (error) {
+        dependencies.logger.warn(`[spawnHostProcess] host exit cleanup failed (${label})`, error);
+      }
+    };
+    cleanup(() => child.removeListener("message", onHostMessage));
+    cleanup(() => child.stderr?.removeListener("data", onStderr));
+    cleanup(() => child.stdout?.removeListener("data", onStdout));
+    cleanup(() => binding?.release());
+    if (!replacement || replacement === child) {
+      if (broadcastRegistered) cleanup(() => dependencies.broadcastHub.unregister(windowId));
+      if (resourceRegistered) cleanup(() => unregisterHostProcess(label));
+    }
+    // Host exit 是 fail-hidden 权威边界；不能依赖即将退出的 Host 再补发 inactive。
+    cleanup(() => dependencies.onCuaOperationStateSourceExited?.(child));
+    cleanup(() => hostLogRelay.flushRawLogs());
+    dependencies.logger.info(`[spawnHostProcess] host process (${label}) exited with code ${code}`);
+    // 本监听早于 Hub 和总线安装。等同一轮 exit 的注销完成，再让最后关窗裁决触发退出快照。
+    queueMicrotask(() => cleanup(() => dependencies.onHostProcessExited?.(child, hostId)));
+  }
+
+  function assertStarting(): void {
+    if (exitedHostProcesses.has(child) || disposingHostProcesses.has(child) || dependencies.isShuttingDown?.()) {
+      throw new Error("Host stopped during initialization");
+    }
+  }
+
+  const hostInitMessage: HostInitMessage = {
+    ...initMessage,
+    databaseStartupId: hostId,
+    ...(options?.taskRealtime ? { hostId, deliveryKind: options.taskRealtime.deliveryKind } : {}),
+  };
+  let initialPort: MessagePortMain | undefined;
+  try {
+    assertStarting();
+    child.stderr?.on("data", onStderr);
+    child.stdout?.on("data", onStdout);
+    child.on("message", onHostMessage);
+    if (!bindWindow(win)) throw new Error("Host window is unavailable");
+    // 先完成进程级路由登记再启动服务。不能让已开始预热或接收工作的执行者
+    // 因稍后某个登记失败而落进“初始化失败”的强制清理路径。
+    if (options?.registerBroadcast !== false) {
+      dependencies.broadcastHub.register(windowId, child);
+      broadcastRegistered = true;
+    }
+    dependencies.sessionResidentHub?.registerHost({ hostId, windowId, child });
+    if (dependencies.taskRealtimeBus && options?.taskRealtime) {
+      dependencies.taskRealtimeBus.registerHost({
+        hostId,
+        windowId: win.id,
+        child,
+        workspaceKeys: options.taskRealtime.workspaceKeys,
+        deliveryKind: options.taskRealtime.deliveryKind,
+      });
+      options.taskRealtime.onHostId?.(hostId);
+    }
+    assertStarting();
+    resourceRegistered = true;
+    registerHostProcess(label, child);
+    assertStarting();
+    if (options?.attachInitialServicePort === false) {
+      child.postMessage(hostInitMessage);
+    } else {
+      const { port1, port2 } = new MessageChannelMain();
+      initialPort = port1;
+      try {
+        child.postMessage(hostInitMessage, [port2]);
+      } catch (error) {
+        port2.close();
+        throw error;
       }
     }
-  });
+  } catch (error) {
+    // Init 尚未成功提交，未交付任何外部端口。与显式退出共用幂等的 Dispose 路径。
+    initialPort?.close();
+    disposeHostProcess(child, label, new WeakMap(), dependencies.logger);
+    throw error;
+  }
 
+  if (initialPort) {
+    try {
+      if (options?.onPortReady) {
+        options.onPortReady(initialPort);
+      } else {
+        win.webContents.postMessage(
+          options?.internalChannel ?? InternalChannels.ServicePort,
+          options?.internalChannel === InternalChannels.ScopedServicePort
+            ? (options.internalPayload ?? null)
+            : { databaseStartupId: hostId },
+          [initialPort],
+        );
+      }
+      // 兼容直接交付首端口的调用方；只有投递成功且仍是原绑定才开放原生能力。
+      bindRenderer(win);
+    } catch (error) {
+      // Init 已被接收。只关闭未送达的本端，保留同一执行者供 reload 重挂。
+      initialPort.close();
+      dependencies.logger.warn(`[spawnHostProcess] initial service port delivery failed (${label})`, error);
+    }
+    assertStarting();
+  }
   return child;
 }
 
@@ -722,25 +903,19 @@ export function disposeHostProcess(
   },
   forceKillDelayMs = 300,
 ) {
-  if (disposingHostProcessTimers.has(child)) {
-    return;
-  }
+  // 退出屏障、关窗和空闲回收可以同时到达。即使强杀计时器已经触发，也只能发一次 Dispose。
+  if (
+    exitedHostProcesses.has(child) ||
+    disposingHostProcesses.has(child) ||
+    disposingHostProcessTimers.has(child)
+  ) return;
   disposingHostProcesses.add(child);
-
-  logger.info(
-    `[disposeHostProcess] disposing host process (${label}), pid=${child.pid ?? "unknown"}`,
-  );
-
-  try {
-    child.postMessage({ type: HostMessageTypes.Dispose });
-  } catch (error) {
-    logger.warn(`[disposeHostProcess] failed to post dispose to (${label}):`, error);
-  }
 
   // host 收到 Dispose 后需要等待 agent 进程树的 SIGTERM/SIGKILL 兜底完成。
   // 如果 main 仍按 150/300ms 强杀 host，host 会先退出，zcode-cli/app-server 子进程就可能被 init 接管成孤儿。
   const effectiveForceKillDelayMs = Math.max(forceKillDelayMs, 3_500);
   const killTimer = setTimeout(() => {
+    if (exitedHostProcesses.has(child) || disposingHostProcessTimers.get(child) !== killTimer) return;
     disposingHostProcessTimers.delete(child);
     try {
       child.kill();
@@ -749,6 +924,7 @@ export function disposeHostProcess(
     }
   }, effectiveForceKillDelayMs);
 
+  // postMessage 可能与 exit 同步交错，必须先安装真实退出的清理路径，不能在退出后再挂死计时器。
   disposingHostProcessTimers.set(child, killTimer);
   child.once("exit", () => {
     exitedHostProcesses.add(child);
@@ -756,6 +932,14 @@ export function disposeHostProcess(
     clearTimeout(killTimer);
     disposingHostProcessTimers.delete(child);
   });
+  logger.info(
+    `[disposeHostProcess] disposing host process (${label}), pid=${child.pid ?? "unknown"}`,
+  );
+  try {
+    child.postMessage({ type: HostMessageTypes.Dispose });
+  } catch (error) {
+    logger.warn(`[disposeHostProcess] failed to post dispose to (${label}):`, error);
+  }
 }
 export function disposeHostProcessAndWait(
   child: ElectronUtilityProcess,
@@ -795,13 +979,16 @@ export function disposeHostProcessAndWait(
       resolve();
     };
 
-    child.once("exit", () => {
+    const onExit = () => {
       exitedHostProcesses.add(child);
       settle();
-    });
+    };
+    child.once("exit", onExit);
 
     if (waitTimeoutMs > 0) {
       waitTimeout = setTimeout(() => {
+        // 等待预算只结束本次等待。进程和强杀兜底仍由真实 exit 清账。
+        child.removeListener("exit", onExit);
         logger.warn(
           `[disposeHostProcessAndWait] host process exit wait timed out (${label}), pid=${child.pid ?? "unknown"}`,
         );

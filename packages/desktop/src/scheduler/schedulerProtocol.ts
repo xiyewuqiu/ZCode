@@ -7,6 +7,8 @@ import type { ModelSelection } from "@zcode/shared";
 export type SchedulerToMainMessage =
   | {
       type: "cron-dispatch-request";
+      /** 本 scheduler 进程内从 1 单调递增；重试复用 runId，但每次请求必须分配新序号。 */
+      requestSeq: number;
       automationId: string;
       runId: string;
       prompt: string;
@@ -29,6 +31,8 @@ export type SchedulerToMainMessage =
 export type MainToSchedulerMessage =
   | {
       type: "cron-dispatch-result";
+      /** 原样回传请求序号，包括未派发和结果未知；不复用 Main → Host 的 dispatchId。 */
+      requestSeq: number;
       runId: string;
       ok: boolean;
       taskId?: string;

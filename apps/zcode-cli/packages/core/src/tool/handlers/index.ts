@@ -31,7 +31,8 @@ import { readToolEntry } from "./read.js";
 import { writeToolEntry } from "./write.js";
 import { editToolEntry } from "./edit.js";
 import { bashToolEntry, createBashToolEntry } from "./bash.js";
-import type { BashTimeoutPolicy } from "../bash-timeout-policy.js";
+import { DEFAULT_BASH_TIMEOUT_POLICY, type BashTimeoutPolicy } from "../bash-timeout-policy.js";
+import { readonlyBuiltInDefinition } from "../registry.js";
 import { createJsToolEntry, jsToolEntry } from "./node-repl.js";
 import { globToolEntry } from "./glob.js";
 import { grepToolEntry } from "./grep.js";
@@ -93,7 +94,7 @@ import { createToolRuleNameSet } from "../tool-visibility.js";
 // direct 分支保留 Glob/Grep 工具实现；embedded search 分支由 registerBuiltInTools
 // 统一隐藏 Glob/Grep，并通过 Bash find/grep 接管搜索。
 
-export const builtInTools: ToolEntry[] = [
+const builtInDeclarations: ToolEntry[] = [
   searchPluginsToolEntry,
   suggestPluginInstallToolEntry,
   ...sessionControlTools,
@@ -179,6 +180,32 @@ export const builtInTools: ToolEntry[] = [
   // workflowToolEntry,
 ];
 
+// 公开目录本身也必须只读；仅冻结数组会让一个调用方改写所有后续 runtime 的权限声明。
+export const builtInTools: readonly ToolEntry[] = Object.freeze(
+  builtInDeclarations.map(readonlyBuiltInDefinition),
+);
+
+// App 变体就是内置目录中的代表项；独立 CLI 首次需要时才建立同名工具的独立索引。
+let cliSessionTools: ReadonlyMap<string, ToolEntry> | undefined;
+
+// 通常只有少数布尔开关组合，但 Bash 的两个超时值由配置提供，不能按任意取值永久驻留。
+const MAX_BUILT_IN_VARIANTS = 32;
+let builtInVariants: Map<string, ToolEntry> | undefined;
+
+function builtInVariant(key: string, create: () => ToolEntry): ToolEntry {
+  const variants = (builtInVariants ??= new Map<string, ToolEntry>());
+  const existing = variants.get(key);
+  const definition = existing ?? readonlyBuiltInDefinition(create());
+  // 只保留声明，不保存工厂、options 或 runtime；淘汰不修改其他 registry 正在使用的定义。
+  if (existing) variants.delete(key);
+  variants.set(key, definition);
+  if (variants.size > MAX_BUILT_IN_VARIANTS) {
+    const oldest = variants.keys().next();
+    if (!oldest.done) variants.delete(oldest.value);
+  }
+  return definition;
+}
+
 /**
  * 动态工作流灰度门关闭时不注册的十个工具
  * （2026-09-28 起含 FillWorkflowHole：关闭态下没有 run 会到达留白）。
@@ -263,22 +290,8 @@ export function registerBuiltInTools(
   const allowedTools = options.allowedTools ? new Set(options.allowedTools) : undefined;
   const disallowedTools = createToolRuleNameSet(options.disallowedTools);
 
-  const sessionControlEntries = options.sessionControlKind
-    ? new Map(
-        sessionControlToolsByKind[options.sessionControlKind].map((entry) => [
-          entry.metadata.name,
-          entry,
-        ]),
-      )
-    : undefined;
   for (const builtIn of builtInTools) {
-    // 会话工具同名两种实现：独立 CLI 只有共有 8 个，App 另有 4 个；缺席即不注册。
     let entry = builtIn;
-    if (SESSION_CONTROL_TOOL_NAMES.has(builtIn.metadata.name)) {
-      const selected = sessionControlEntries?.get(builtIn.metadata.name);
-      if (!selected) continue;
-      entry = selected;
-    }
     if (
       options.embeddedSearchEnabled === true &&
       (entry.metadata.name === "Glob" || entry.metadata.name === "Grep")
@@ -290,6 +303,16 @@ export function registerBuiltInTools(
     }
     if (disallowedTools?.has(entry.metadata.name)) {
       continue;
+    }
+    // 会话工具同名两种实现：独立 CLI 只有共有 8 个，App 另有 4 个；缺席即不注册。
+    if (SESSION_CONTROL_TOOL_NAMES.has(entry.metadata.name) && options.sessionControlKind !== "app") {
+      if (options.sessionControlKind !== "cli") continue;
+      cliSessionTools ??= new Map(
+        sessionControlToolsByKind.cli.map((tool) => [tool.metadata.name, readonlyBuiltInDefinition(tool)]),
+      );
+      const selected = cliSessionTools.get(entry.metadata.name);
+      if (!selected) continue;
+      entry = selected;
     }
     if (isSubagentDispatchToolName(entry.metadata.name) && options.includeAgent !== true) {
       continue;
@@ -378,39 +401,42 @@ function resolveBuiltInToolEntryForBranch(
   entry: ToolEntry,
   options: RegisterBuiltInToolsOptions,
 ): ToolEntry {
-  if (entry.metadata.name === "Bash") {
-    return createBashToolEntry({
-      bashTimeoutPolicy: options.bashTimeoutPolicy,
-      embeddedSearchEnabled: options.embeddedSearchEnabled,
-    });
+  const name = entry.metadata.name;
+  const embeddedSearchEnabled = options.embeddedSearchEnabled === true;
+  if (name === "Bash") {
+    const { defaultTimeoutMs, maxTimeoutMs } = options.bashTimeoutPolicy ?? DEFAULT_BASH_TIMEOUT_POLICY;
+    // 原工厂会把传入对象留在 handler 与超时解析器里。只捕获不可变数值快照，禁止后来修改
+    // 调用方配置时让一个会话的实际 deadline 与另一个会话看到的 schema、描述分离。
+    return builtInVariant(`Bash:${embeddedSearchEnabled}:${defaultTimeoutMs}:${maxTimeoutMs}`, () =>
+      createBashToolEntry({
+        bashTimeoutPolicy: Object.freeze({ defaultTimeoutMs, maxTimeoutMs }),
+        embeddedSearchEnabled,
+      }),
+    );
   }
-  if (entry.metadata.name === SUBMIT_RESULT_TOOL_NAME && options.submitResultSchema !== undefined) {
-    return createSubmitResultToolEntry(options.submitResultSchema);
+  if (name === SUBMIT_RESULT_TOOL_NAME && options.submitResultSchema !== undefined) {
+    // actor schema 是调用方私有数据，既不能按名字缓存，也不能就地冻结调用方的子对象。
+    return readonlyBuiltInDefinition(createSubmitResultToolEntry(structuredClone(options.submitResultSchema)));
   }
   // 灰度门同时管工具面和**描述**：Agent / Task 的描述里有一条「工作流请求必须改用
   // CreateWorkflow」，关闭时那个工具不存在，留着只会把模型指向不存在的工具。用的是与注册过滤同一个
   // options.includeDynamicWorkflow，所以首次装配与分支刷新产出的描述必然一致。
-  if (entry.metadata.name === "Agent") {
-    return createAgentToolEntry({
-      alwaysBackground: options.agentAlwaysBackground !== false,
-      dynamicWorkflowEnabled: options.includeDynamicWorkflow !== false,
-    });
+  if (name === "Agent" || name === "Task") {
+    const alwaysBackground = options.agentAlwaysBackground !== false;
+    const dynamicWorkflowEnabled = options.includeDynamicWorkflow !== false;
+    if (alwaysBackground && dynamicWorkflowEnabled) return entry;
+    const create = name === "Agent" ? createAgentToolEntry : createTaskToolEntry;
+    return builtInVariant(`${name}:${alwaysBackground}:${dynamicWorkflowEnabled}`, () =>
+      create({ alwaysBackground, dynamicWorkflowEnabled }),
+    );
   }
-  if (entry.metadata.name === "Task") {
-    return createTaskToolEntry({
-      alwaysBackground: options.agentAlwaysBackground !== false,
-      dynamicWorkflowEnabled: options.includeDynamicWorkflow !== false,
-    });
+  if (name === "EnterPlanMode" && embeddedSearchEnabled) {
+    return builtInVariant("EnterPlanMode:embedded", () =>
+      createEnterPlanModeToolEntry({ embeddedSearchEnabled: true }),
+    );
   }
-  if (entry.metadata.name === "EnterPlanMode") {
-    return createEnterPlanModeToolEntry({
-      embeddedSearchEnabled: options.embeddedSearchEnabled,
-    });
-  }
-  if (entry.metadata.name === "js") {
-    return createJsToolEntry({
-      browserUseEnabled: options.includeBrowserUse === true,
-    });
+  if (name === "js" && options.includeBrowserUse === true) {
+    return builtInVariant("js:browser", () => createJsToolEntry({ browserUseEnabled: true }));
   }
   return entry;
 }

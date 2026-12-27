@@ -31,6 +31,7 @@ import { createPopplerPdfDocumentAdapter } from "@zcode/adapters/pdf";
 import { createNodeSessionMailboxAdapter } from "@zcode/adapters/mailbox";
 import { createNodeContextSourceAdapter } from "@zcode/adapters/context";
 import { createMcpAdapter } from "@zcode/adapters/mcp";
+import { createNodePluginAdapter } from "@zcode/adapters/plugins";
 import {
   AgentRuntime,
   normalizeAgentProfiles,
@@ -82,6 +83,7 @@ import {
 import {
   getCliStorageRoot,
   getModelIoDir,
+  getPluginStorageRoot,
   getSubagentOutputRootDir,
   projectIdFromDirectory,
 } from "./paths.js";
@@ -98,7 +100,12 @@ import { createPluginFacadeForApp } from "./plugin-facade.js";
 import { resolvePluginRuntimeFeatures } from "./plugin-runtime-features.js";
 import { OFFICIAL_VISUALIZE_PLUGIN_ID } from "./official-plugin-definitions.js";
 import { createSessionFacade } from "./session-facade.js";
-import { resolveAppRuntimeConfig, runtimeConfigLogContext } from "./runtime-config.js";
+import {
+  resolveAppContextIndexRoot,
+  resolveAppRuntimeConfig,
+  runtimeConfigLogContext,
+} from "./runtime-config.js";
+import { createOfficialPluginPreparation } from "./bundled-plugins.js";
 import { resolveBundledSkillRoots } from "./bundled-skills.js";
 import { resolveMcpNodeFallbackProvider } from "./mcp-node-fallback.js";
 import { createWorkspaceHookRuntimeSecurity } from "./workspace-hook-trust.js";
@@ -189,11 +196,27 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
   if (!options?.providerRegistry) {
     throw new Error("createZCodeApp requires a Provider Registry");
   }
+  // 配置、插件发现和管理查询必须拿同一次启动的身份。首个 await 之后再读宿主复用的
+  // runtimeConfig 会串到下一条连接；旧发现入口从 memory 读身份，与工具执行端采用相同优先级。
+  const initialConfig = options.runtimeConfig;
+  if (initialConfig) {
+    const workspaceIdentity = initialConfig.workspaceIdentity?.trim() || initialConfig.memory?.workspaceIdentity?.trim();
+    options = {
+      ...options,
+      runtimeConfig: {
+        ...initialConfig,
+        ...(initialConfig.memory || workspaceIdentity
+          ? { memory: { ...initialConfig.memory, workspaceIdentity } }
+          : {}),
+      },
+    };
+  }
   const startupStartedAt = startupNow();
   const appVersion = options.version ?? "0.0.0";
   const sessionId = options.sessionId ?? createSessionId();
   const traceContext = options.traceContext ?? createRootTraceContext({ sessionId });
   const workingDirectory = resolve(options.runtimeConfig?.workingDirectory ?? process.cwd());
+  const contextIndexRoot = resolveAppContextIndexRoot(options);
   // Hook Trust identity（D23）：受管 worktree 归一为源仓库路径，snapshot 与 Trust record 共用该键。
   // createConfig 是同步函数，resolver 要异步读取 .git 链接，所以在这里先算好再传入。
   const workspaceHookTrustIdentity = await resolveWorkspaceHookTrustIdentityForWorkspace({
@@ -251,13 +274,33 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
   let ownedNodeReplBrowserBroker: NodeReplBrowserBroker | undefined;
   let providerModelRuntime: ApiProviderModelRuntime | undefined;
   let standaloneSessionControl: CliSessionControlRuntime | undefined;
+  let ownedSessionStore: Awaited<ReturnType<typeof openStartupSessionStore>> | undefined;
+  let releaseAppReservation: (() => Promise<void>) | undefined;
   let mcpConfigurationSource:
     | Awaited<ReturnType<typeof createAppMcpConfigurationSource>>
     | undefined;
   let skillCatalogPending: ReturnType<typeof createAppSkillPort> | undefined;
+  // 协议入口注入进程 owner；独立 CLI 只补齐缺少的资源。未注入端口时 discoverNodePlugins
+  // 会在每次发现时新建并销毁 adapter，导致后台根和管理查询无法复用只读解析材料。
+  const standalone = options.standaloneSessionControl || options.sessionControl?.kind === "cli";
+  const ownedPluginPreparation = standalone && !options.pluginPreparation
+    ? createOfficialPluginPreparation()
+    : undefined;
+  let ownedPluginDiscovery: ReturnType<typeof createNodePluginAdapter> | undefined;
   try {
     const storageRoot = resolvePath(configResult.config.storage.dir);
     const cliStorageRoot = getCliStorageRoot(storageRoot);
+    if (standalone && !options.pluginDiscovery) {
+      ownedPluginDiscovery = createNodePluginAdapter({
+        storageRoot: options.pluginStorageRoot ?? getPluginStorageRoot(cliStorageRoot),
+      });
+    }
+    // 复用的是端口，不是 PluginLoadOutcome。每个根和每次查询仍传自己的配置、身份和信任记录。
+    const pluginOptions = {
+      ...options,
+      pluginPreparation: options.pluginPreparation ?? ownedPluginPreparation,
+      pluginDiscovery: options.pluginDiscovery ?? ownedPluginDiscovery,
+    };
     const modelIoDir = getModelIoDir(
       cliStorageRoot,
       resolveZCodeRuntimeEnv(options.env ?? process.env) === "development",
@@ -281,7 +324,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       configResult,
       env: options.env,
       logger,
-      options,
+      options: pluginOptions,
       startupTimer,
       workingDirectory,
     });
@@ -309,10 +352,11 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
     // 用户目录已在 loader 前完成原地迁移；不能给项目/插件旧身份加内存兼容旁路。
     const subagentProfiles = [...zcodeSubagentProfiles, ...pluginSubagentProfiles];
     const ownsSessionStore = options.sessionStore === undefined;
-    const sessionStore =
-      options.sessionStore ?? (await openStartupSessionStore(configResult, startupTimer));
-    // 独立 CLI/TUI 同样登记持有关系，其他 App 进程不能把未加载误判为全局空闲。
-    if (ownsSessionStore) await sessionStore.registerSessionRuntime?.(sessionId);
+    const sessionStore = options.sessionStore ??
+      (ownedSessionStore = await openStartupSessionStore(configResult, startupTimer));
+    // 协议 Worker 的预留随 record 排空；独立 CLI 及其借用同一连接的后台根则由各自 app 持有。
+    if (ownsSessionStore || options.sessionControl?.kind === "cli" || options.standaloneSessionControl)
+      releaseAppReservation = await sessionStore.registerSessionRuntime?.(sessionId);
     let sessionControl = options.sessionControl;
     let standaloneRootProvenance: "new-independent-root" | "unverified-history" =
       "unverified-history";
@@ -365,9 +409,16 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
             env: options.env,
             skipUserConfig: options.skipUserConfig,
             userConfigPath: options.userConfigPath,
+            // 只传准备对象和发现端口；目标工作区的项目配置、信任记录和插件投影由新根重读。
+            pluginPreparation: pluginOptions.pluginPreparation,
+            pluginDiscovery: pluginOptions.pluginDiscovery,
+            pluginStorageRoot: options.pluginStorageRoot,
             version: options.version,
             runtimeConfig: {
               workingDirectory: request.cwd,
+              // 后台根沿用启动进程选定的索引根，不从已经加载过项目 .env 的环境重新选根。
+              // 目录仍由新请求决定，不继承调用者的工作区身份、连接或权限。
+              contextIndexRoot,
               taskType: request.resume ? "fork" : "interactive",
               // 修复原因（2026-12-21）：同函数上方 348 行的注释明确写「只共用通道，
               // 不共用批准结果，权限模式**仍固定 build**」，规格
@@ -449,6 +500,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       mcpConfigurationSource?.getSnapshot().servers ?? options.runtimeConfig?.mcp?.servers ?? {};
     const { runtimeConfig, untrustedProjectMcpServers } = resolveAppRuntimeConfig({
       cliStorageRoot,
+      contextIndexRoot,
       configResult,
       options,
       persistedMode,
@@ -673,6 +725,9 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       return runtime;
     };
     let resumePrepared = false;
+    // 成功恢复后不能再对账新输入；失败时仍由本次预留的持有者重试。
+    let recoveryCompleted = false;
+    let resumeFlight: Promise<ResumeSessionResult> | undefined;
     const resolveDefaultShellSelection = async (): Promise<ExecutionShellSelection> =>
       (
         await resolveEffectiveBashShellSelection({
@@ -730,7 +785,16 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
       return selection;
     };
 
-    const resumeFromStore = async (resumeOptions?: ResumeOptions): Promise<ResumeSessionResult> => {
+    const resumeFromStore = (resumeOptions?: ResumeOptions): Promise<ResumeSessionResult> => {
+      if (resumeFlight) return resumeFlight;
+      // 首次输入和显式恢复可能同时到达；在任何初始化回调前发布同一恢复任务。
+      resumeFlight = Promise.resolve().then(() => restoreSession(resumeOptions)).finally(() => {
+        resumeFlight = undefined;
+      });
+      return resumeFlight;
+    };
+
+    const restoreSession = async (resumeOptions?: ResumeOptions): Promise<ResumeSessionResult> => {
       const runtime = getRuntime();
       const unsubscribe = resumeOptions?.onEvent
         ? runtime.subscribeEvents({ onSessionEvent: resumeOptions.onEvent })
@@ -740,7 +804,12 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         const resumeTraceContext = resumeOptions?.traceContext ?? traceContext;
         const modelSelection = await restorePersistedModelSelection();
         await initializeSessionShellEnvironment();
+        // 后台 fork 的初始输入刚在本次操作写入，不属于崩溃残留。独立根仅首次历史启动有资格。
+        const coldRecoveryOwner = !recoveryCompleted && !resumePrepared && options.resume === true &&
+          (resumeOptions?.coldRecoveryOwner === true ||
+            (releaseAppReservation !== undefined && options.sessionControl?.kind !== "cli"));
         const result = await runtime.resumeFromStore({
+          ...(coldRecoveryOwner ? { coldRecoveryOwner: true as const } : {}),
           ...(resumeOptions?.abortSignal ? { abortSignal: resumeOptions.abortSignal } : {}),
           // 只传调用方原始 mode；项目/全局默认值不能伪装成 invocation override，
           // 否则交互式 resume 将无法恢复真正持久化的 session mode。
@@ -748,6 +817,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
           persistedMessages: resumeOptions?.persistedMessages,
           traceContext: resumeTraceContext,
         });
+        recoveryCompleted = true;
         await runtime.activatePausedTargetAfterResume(resumeTraceContext);
         // SessionResumed 已清理旧投影；即使声明未变也要重新发布当前准入。
         try {
@@ -1269,6 +1339,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
     });
 
     const closeSession = sessionFacade.close;
+    let closeFlight: Promise<void> | undefined;
     const resolvePromptAttachment = async (input: {
       ref: string;
       mime: string;
@@ -1509,7 +1580,8 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
         return { kind: "chunked" };
       },
       ...sessionFacade,
-      close: async () => {
+      // sessionFacade 只保护会话本身。并发退出也要共用外层收尾，不能重复释放插件端口和准备对象。
+      close: () => (closeFlight ??= Promise.resolve().then(async () => {
         try {
           // 先关闭 manager 准入并等后台根中断落盘，再让发起会话关闭其拥有的共享存储。
           try {
@@ -1517,9 +1589,17 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
           } finally {
             await closeSession?.();
           }
+          // 自有连接由 sessionFacade 关闭并清理全部预留；借用连接的后台根只交还自己的句柄。
+          if (!ownsSessionStore) await releaseAppReservation?.();
         } finally {
           try {
-            providerModelRuntime?.dispose();
+            // 后台根退出后才释放自建端口；即使端口释放失败也要排空实际 seed。
+            try {
+              ownedPluginDiscovery?.dispose();
+            } finally {
+              await ownedPluginPreparation?.dispose();
+              providerModelRuntime?.dispose();
+            }
           } finally {
             try {
               await modelTelemetry.shutdown();
@@ -1532,7 +1612,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
             }
           }
         }
-      },
+      })),
       ...workflowFacade,
       ...scriptWorkflowFacade,
       // dwf 事件日志的读面。**可选能力**：journal 不可用时 run service 整个不构造，
@@ -1691,7 +1771,7 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
               return await getRuntime().amendWorkflowRunSettings({ ...input, traceContext });
             },
           }),
-      ...createPluginFacadeForApp({ configResult, options, workingDirectory }),
+      ...createPluginFacadeForApp({ configResult, options: pluginOptions, workingDirectory }),
       getPluginReferenceCatalog: () => pluginReferenceCatalog,
       getSkillCatalog: async () => {
         // Skill 目录属于 context 初始化结果。冷恢复必须先恢复 Session 边界，再读取
@@ -1705,16 +1785,34 @@ export async function createZCodeApp(options: ZCodeAppOptions): Promise<ZCodeApp
     standaloneSessionControl?.attachRoot(app, standaloneRootProvenance);
     return app;
   } catch (error) {
-    await standaloneSessionControl?.close();
-    mcpConfigurationSource?.close();
-    // 启动失败时 runtime 不会关闭端口；等获取完成后释放目录引用。
-    void skillCatalogPending?.then(
-      (port) => port.close(),
-      () => undefined,
-    );
-    providerModelRuntime?.dispose();
-    void modelTelemetry.shutdown().catch(() => undefined);
-    void ownedNodeReplBrowserBroker?.close();
+    // 物化失败时没有可让调用方 close 的 App。某一步释放失败不能跳过后面的目录、锁和
+    // 会话预留清理，也不能用清理异常替换触发启动失败的原始错误。
+    const release = async (resource: string, close: () => unknown) => {
+      try {
+        await close();
+      } catch (cleanupError) {
+        if (cleanupError !== error) {
+          logger.warn("App startup resource cleanup failed", {
+            event: "bootstrap.app.startup.cleanup_failed",
+            resource,
+            errorType: cleanupError instanceof Error ? cleanupError.name : typeof cleanupError,
+          });
+        }
+      }
+    };
+    await release("standalone_session_control", () => standaloneSessionControl?.close());
+    await release("session_reservation", () => {
+      if (ownedSessionStore) return ownedSessionStore.close();
+      return releaseAppReservation?.();
+    });
+    await release("plugin_discovery", () => ownedPluginDiscovery?.dispose());
+    await release("plugin_preparation", () => ownedPluginPreparation?.dispose());
+    await release("mcp_configuration", () => mcpConfigurationSource?.close());
+    // MCP 先失败时，另一条并发获取仍可能返回目录引用。必须等它落定并释放后再交还调用方。
+    await release("skill_catalog", async () => (await skillCatalogPending)?.close());
+    await release("provider_runtime", () => providerModelRuntime?.dispose());
+    await release("model_telemetry", () => modelTelemetry.shutdown());
+    await release("browser_broker", () => ownedNodeReplBrowserBroker?.close());
     startupTimer.fail("ZCode app startup failed", error, {
       context: { sessionId, workingDirectory },
       event: "bootstrap.app.startup.failed",

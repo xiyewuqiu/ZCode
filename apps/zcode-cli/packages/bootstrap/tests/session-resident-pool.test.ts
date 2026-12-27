@@ -46,8 +46,14 @@ import {
 } from "../src/zcode-protocol/session-resident-pool.js";
 import {
   acquireSessionResidencyFinalization,
+  closeSessionRuntime,
+  createSessionResidentPoolHost,
   deactivateSessionRecord,
   getSessionLifecycle,
+  isWorkspaceExecutionIdle,
+  readSessionBusyState,
+  releaseIdleSession,
+  requestPluginSessionReload,
   runWithSessionResidencyFinalization,
 } from "../src/zcode-protocol/session-residency.js";
 import type {
@@ -106,6 +112,7 @@ function makeFakeHost(): FakeHost {
     host: {
       deactivate: (sessionId) => deactivateImpl(sessionId),
       listSessionIds: () => [...sessions.keys()],
+      runtimeToken: (id) => sessions.get(id)?.runtimeToken ?? sessions.get(id),
       onDeactivated: (sessionId, decision) => deactivated.push({ sessionId, decision }),
       onError: (sessionId, error, decision) => errors.push({ sessionId, error, decision }),
       readResidencyFacts: (sessionId) => readImpl(sessionId),
@@ -238,6 +245,201 @@ describe("SessionResidentPool", () => {
     pool.rebalance();
     await pool.waitForDeactivation("sess-background");
     expect(sessionIds(fake.deactivated)).toEqual(["sess-background"]);
+  });
+
+  it("两次采样间新活动或同 ID 更换实例，旧 TTL 不能关闭新 runtime", async () => {
+    const fake = makeFakeHost();
+    const clock = createTestClock();
+    const first = {};
+    fake.sessions.set("session", idleFacts({ runtimeToken: first }));
+    const pool = makePool(fake, { now: clock.now, idleTimeoutMs: 100 });
+    pool.rebalance();
+    clock.advance(100);
+    fake.sessions.set("session", idleFacts({ runtimeToken: first, lastActivityAt: 90 }));
+    pool.rebalance();
+    expect(fake.sessions.has("session")).toBe(true);
+    clock.advance(100);
+    fake.sessions.set("session", idleFacts({ runtimeToken: {}, lastActivityAt: 90 }));
+    pool.rebalance();
+    expect(fake.sessions.has("session")).toBe(true);
+    clock.advance(100);
+    pool.rebalance();
+    await pool.waitForDeactivation("session");
+    expect(sessionIds(fake.deactivated)).toEqual(["session"]);
+  });
+
+  it("runtime busy 证明代次变化会让旧 idle TTL 失效", async () => {
+    const fake = makeFakeHost();
+    const clock = createTestClock();
+    fake.sessions.set("session", idleFacts({ residencyRevision: 0 }));
+    const pool = makePool(fake, { now: clock.now, idleTimeoutMs: 100 });
+
+    pool.rebalance();
+    clock.advance(90);
+    // 这次采样没有看到 busy，但 runtime 已完成一段工作；旧 idle 证明仍不能抵扣新窗口。
+    fake.sessions.set("session", idleFacts({ residencyRevision: 1 }));
+    pool.rebalance();
+    clock.advance(99);
+    pool.rebalance();
+    expect(fake.sessions.has("session")).toBe(true);
+
+    clock.advance(1);
+    pool.rebalance();
+    await pool.waitForDeactivation("session");
+    expect(sessionIds(fake.deactivated)).toEqual(["session"]);
+  });
+
+  it("没有观察者也必须等收尾事实明确解除，缺失或未知的事实不等于 false", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { highWaterCount: 0, idleTimeoutMs: 0, targetCount: 0 });
+    fake.sessions.set("draining", idleFacts({ hasResidencyBlockingWork: true }));
+    const partial: Partial<SessionResidencyFacts> = idleFacts();
+    delete partial.hasQueuedCommands;
+    fake.sessions.set("unknown", partial as SessionResidencyFacts);
+    fake.sessions.set("invalid-time", idleFacts({ lastActivityAt: Number.NaN }));
+    pool.rebalance();
+    expect(fake.sessions.size).toBe(3);
+    fake.sessions.set("draining", idleFacts());
+    pool.rebalance();
+    await pool.waitForDeactivation("draining");
+    expect(sessionIds(fake.deactivated)).toEqual(["draining"]);
+    expect([...fake.sessions.keys()]).toEqual(["unknown", "invalid-time"]);
+  });
+
+  it("LRU 不能沿用另一候选摘除时已被同步 touch 的旧排序", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { highWaterCount: 1, targetCount: 0 });
+    fake.sessions.set("old", idleFacts({ lastActivityAt: 1 }));
+    fake.sessions.set("next", idleFacts({ lastActivityAt: 2 }));
+    fake.setDeactivateImpl(async (id) => {
+      fake.sessions.delete(id);
+      if (id === "old") pool.touch("next");
+    });
+    pool.rebalance();
+    await pool.waitForDeactivation("old");
+    expect(sessionIds(fake.deactivated)).toEqual(["old"]);
+    expect(fake.sessions.has("next")).toBe(true);
+  });
+
+  it("旧实例同步摘除后更换同 ID，不能删掉新代重入写入的 LRU 时间", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { highWaterCount: 1, targetCount: 1, now: () => 10 });
+    fake.sessions.set("same", idleFacts({ runtimeToken: {}, lastActivityAt: 1 }));
+    fake.sessions.set("other", idleFacts({ runtimeToken: {}, lastActivityAt: 2 }));
+    fake.setDeactivateImpl(async (id) => {
+      fake.sessions.delete(id);
+      if (id === "same") {
+        fake.sessions.set(id, idleFacts({ runtimeToken: {}, lastActivityAt: 1 }));
+        pool.touch(id);
+      }
+    });
+    pool.rebalance();
+    await pool.waitForDeactivation("same");
+    pool.rebalance();
+    await waitForAll(pool, ["same", "other"]);
+    expect(sessionIds(fake.deactivated)).toEqual(["same", "other"]);
+  });
+
+  it("进程仍被借用时，未命中的请求及同 ID 旧实例不为新实例续 LRU", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { highWaterCount: 2, targetCount: 1, now: () => 100 });
+    const keepBusy = await pool.acquireOperation();
+    fake.sessions.set("replaced", idleFacts({ runtimeToken: {} }));
+    const release = await pool.acquireOperation(["missing", "replaced"]);
+    release();
+    fake.sessions.set("missing", idleFacts({ runtimeToken: {}, lastActivityAt: 1 }));
+    fake.sessions.set("replaced", idleFacts({ runtimeToken: {}, lastActivityAt: 2 }));
+    fake.sessions.set("recent", idleFacts({ runtimeToken: {}, lastActivityAt: 3 }));
+    keepBusy();
+    await waitForAll(pool, ["missing", "replaced", "recent"]);
+    expect(sessionIds(fake.deactivated)).toEqual(["missing", "replaced"]);
+  });
+
+  it("异步预检拒绝而未摘除，不能虚减驻留数或丢弃原 LRU", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { highWaterCount: 2, targetCount: 2, now: () => 100 });
+    fake.sessions.set("blocked", idleFacts());
+    fake.sessions.set("next", idleFacts({ lastActivityAt: 10 }));
+    fake.sessions.set("recent", idleFacts({ lastActivityAt: 20 }));
+    pool.touch("blocked", 5);
+    fake.setDeactivateImpl(async (id) => {
+      if (id === "blocked") throw new Error("publisher still draining");
+      fake.sessions.delete(id);
+    });
+    pool.rebalance();
+    await waitForAll(pool, ["blocked", "next"]);
+    expect(sessionIds(fake.errors)).toEqual(["blocked"]);
+    expect(sessionIds(fake.deactivated)).toEqual(["next"]);
+    expect(fake.deactivated[0]?.decision.residentCountBefore).toBe(3);
+    fake.sessions.set("older", idleFacts({ lastActivityAt: 3 }));
+    pool.rebalance();
+    await waitForAll(pool, ["blocked", "older"]);
+    expect(sessionIds(fake.errors)).toEqual(["blocked"]);
+    expect(sessionIds(fake.deactivated)).toEqual(["next", "older"]);
+  });
+
+  it("进程级租约在最终校验中重入也阻止摘除；重复 release 不重复计数", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { idleTimeoutMs: 0 });
+    fake.sessions.set("session", idleFacts());
+    let reads = 0;
+    let acquisition!: Promise<() => void>;
+    fake.setReadImpl((id) => {
+      if (++reads === 2) acquisition = pool.acquireOperation();
+      return fake.sessions.get(id) ?? null;
+    });
+    pool.rebalance();
+    expect(fake.sessions.has("session")).toBe(true);
+    expect(pool.hasPendingOperations()).toBe(true);
+    const release = await acquisition;
+    release();
+    release();
+    expect(pool.hasPendingOperations()).toBe(true);
+    await pool.waitForDeactivation("session");
+    expect(pool.hasPendingOperations()).toBe(false);
+    expect(sessionIds(fake.deactivated)).toEqual(["session"]);
+  });
+
+  it("LRU 并发摘除按真实余量收手；重入释放另一候选不会多关最新实例", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { highWaterCount: 3, targetCount: 1 });
+    const first = Promise.withResolvers<void>();
+    for (const id of ["a", "b", "c", "d"]) fake.sessions.set(id, idleFacts());
+    fake.setDeactivateImpl(async (id) => {
+      fake.sessions.delete(id);
+      if (id === "a") {
+        fake.sessions.delete("b");
+        await first.promise;
+      }
+    });
+    pool.rebalance();
+    try {
+      expect([...fake.sessions.keys()]).toEqual(["d"]);
+      await pool.waitForDeactivation("c");
+      expect(sessionIds(fake.deactivated)).toEqual(["c"]);
+      expect(pool.hasPendingOperations("a")).toBe(true);
+      expect(pool.hasPendingOperations("c")).toBe(false);
+    } finally {
+      first.resolve();
+      await pool.waitForDeactivation("a");
+    }
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
+  it("最终采样同步换代，即使宿主返回旧快照也不能按 ID 关闭后继", () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { idleTimeoutMs: 0 });
+    const old = idleFacts({ runtimeToken: {} });
+    const next = idleFacts({ runtimeToken: {} });
+    fake.sessions.set("same", old);
+    let reads = 0;
+    fake.setReadImpl(() => {
+      if (++reads === 2) fake.sessions.set("same", next);
+      return old;
+    });
+    pool.rebalance();
+    expect(fake.sessions.get("same")).toBe(next);
+    expect(pool.hasPendingOperations()).toBe(false);
   });
 
   it("超过 highWater 时按 LRU 回收到 target", async () => {
@@ -389,6 +591,114 @@ describe("SessionResidentPool", () => {
     expect(sessionIds(fake.deactivated)).toEqual(["sess-1"]);
   });
 
+  it("交叠的多会话操作按请求计数，最后一次通知前已经结清整个请求", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake);
+    const observed: Array<[string, number, number, boolean]> = [];
+    fake.host.onOperationsReleased = (id) => {
+      observed.push([id, pool.operationCount("a"), pool.operationCount("b"), pool.hasPendingOperations()]);
+    };
+    const first = await pool.acquireOperation(["a", "b", "a"]);
+    const second = await pool.acquireOperation("a");
+    expect(pool.operationCount("a")).toBe(2);
+    expect(pool.operationCount("b")).toBe(1);
+    first();
+    first();
+    second();
+    expect(observed).toEqual([["b", 1, 0, true], ["a", 0, 0, false]]);
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
+  it("释放观察者抛错不泄漏同一请求的其他租约或进程级计数", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake);
+    const observed: string[] = [];
+    fake.host.onOperationsReleased = (id) => {
+      observed.push(id);
+      if (id === "one") throw new Error("reload check failed");
+    };
+    const release = await pool.acquireOperation(["one", "two", "one"]);
+    expect(() => release()).toThrow("reload check failed");
+    expect(observed).toEqual(["one", "two"]);
+    expect(pool.operationCount("one")).toBe(0);
+    expect(pool.operationCount("two")).toBe(0);
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
+  it("释放通知重入取得后一个会话租约，不按旧快照通知后一个会话已空闲", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake);
+    const observed: string[] = [];
+    let next!: Promise<() => void>;
+    fake.host.onOperationsReleased = (id) => {
+      observed.push(id);
+      if (id === "one") next = pool.acquireOperation("two");
+    };
+    const release = await pool.acquireOperation(["one", "two"]);
+    release();
+    expect(observed).toEqual(["one"]);
+    const releaseNext = await next;
+    releaseNext();
+    expect(observed).toEqual(["one", "two"]);
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
+  it("关闭同步封住在途申请和采样，等待摘除与已发租约，归还不再触发 reload", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { idleTimeoutMs: 0 });
+    const detached = Promise.withResolvers<void>();
+    fake.host.onOperationsReleased = vi.fn();
+    fake.sessions.set("old", idleFacts());
+    fake.setDeactivateImpl((id) => {
+      fake.sessions.delete(id);
+      return detached.promise;
+    });
+    pool.rebalance();
+    fake.sessions.set("current", idleFacts());
+    const release = await pool.acquireOperation("current");
+    const waiting = pool.acquireOperation(["old", "current"]);
+    const rejected = expect(waiting).rejects.toThrow("stopping");
+    const closing = pool.shutdown();
+    expect(pool.shutdown()).toBe(closing);
+    let closed = false;
+    const observed = closing.then(() => { closed = true; });
+    await expect(pool.acquireOperation()).rejects.toThrow("stopping");
+    detached.resolve();
+    await rejected;
+    expect(closed).toBe(false);
+    expect(pool.operationCount("old")).toBe(0);
+    expect(pool.operationCount("current")).toBe(1);
+    release();
+    release();
+    await observed;
+    pool.rebalance();
+    expect(pool.hasPendingOperations()).toBe(false);
+    expect(fake.host.onOperationsReleased).not.toHaveBeenCalled();
+    expect(fake.sessions.has("current")).toBe(true);
+  });
+
+  it("仅去激活在途时也必须等最后一个关闸回调，重入 shutdown 取同一结果", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { idleTimeoutMs: 0 });
+    const close = Promise.withResolvers<void>();
+    let closing!: Promise<void>;
+    fake.sessions.set("session", idleFacts());
+    fake.setDeactivateImpl((id) => {
+      fake.sessions.delete(id);
+      closing = pool.shutdown();
+      return close.promise;
+    });
+    pool.rebalance();
+    expect(pool.shutdown()).toBe(closing);
+    let closed = false;
+    const observed = closing.then(() => { closed = true; });
+    await Promise.resolve();
+    expect(closed).toBe(false);
+    close.resolve();
+    await observed;
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
   it("无显式 sessionId 的进程级 operation lease 也阻止跨 session 回收", async () => {
     const fake = makeFakeHost();
     fake.sessions.set("sess-other", idleFacts());
@@ -466,6 +776,53 @@ describe("SessionResidentPool", () => {
     const release = await acquire;
     expect(acquired).toBe(true);
     release();
+  });
+
+  it("宿主同步摘除时重入的同 ID 请求也必须等旧实例真正 close", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { idleTimeoutMs: 0 });
+    fake.sessions.set("session", idleFacts());
+    const close = Promise.withResolvers<void>();
+    let acquisition!: Promise<() => void>;
+    let acquired = false;
+    let closingSeen = false;
+    fake.setDeactivateImpl((id) => {
+      closingSeen = pool.hasPendingOperations();
+      fake.sessions.delete(id);
+      acquisition = pool.acquireOperation(id).then((release) => {
+        acquired = true;
+        return release;
+      });
+      return close.promise;
+    });
+    pool.rebalance();
+    expect(closingSeen).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(acquired).toBe(false);
+    close.resolve();
+    const release = await acquisition;
+    expect(pool.hasPendingOperations()).toBe(true);
+    release();
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
+  it("TTL 校验同步拒绝后同轮高水位不重复关闭，下一轮可重新判定", async () => {
+    const fake = makeFakeHost();
+    const pool = makePool(fake, { highWaterCount: 0, idleTimeoutMs: 0, targetCount: 0 });
+    fake.sessions.set("session", idleFacts());
+    fake.setDeactivateImpl(() => {
+      throw new Error("publisher still draining");
+    });
+    pool.rebalance();
+    expect(fake.errors).toHaveLength(1);
+    expect(pool.hasPendingOperations()).toBe(false);
+    fake.setDeactivateImpl(async (id) => {
+      fake.sessions.delete(id);
+    });
+    pool.rebalance();
+    await pool.waitForDeactivation("session");
+    expect(sessionIds(fake.deactivated)).toEqual(["session"]);
   });
 
   it("单个 close 失败会上报、释放闸门且不阻断其他候选", async () => {
@@ -562,7 +919,236 @@ function makeExecutorHarness(sessionId: string): ExecutorHarness {
   return { context, record, calls, releaseClose: () => releaseClose() };
 }
 
+function makeResidencyHarness(id: string) {
+  const harness = makeExecutorHarness(id);
+  const { record, context } = harness;
+  const onWork = vi.fn(() => () => {});
+  const hasWork = vi.fn((): boolean | undefined => false);
+  const hasApproval = vi.fn((): boolean | undefined => false);
+  const hasCommands = vi.fn((): boolean | undefined => false);
+  const releaseProjection = vi.fn(async () => {});
+  Object.assign(record.app, {
+    runtime: { hasResidencyBlockingWork: hasWork, onResidencyWorkChanged: onWork },
+  });
+  Object.assign(context, {
+    deps: {},
+    v4Interactions: { hasPendingForSession: hasApproval },
+    sessionRequestCounts: new Map<string, number>(),
+  });
+  Object.assign(context.v4Gateway!, {
+    hasResidencyBlockingCommands: hasCommands,
+    hasConversationSubscribers: () => false,
+    hasPendingWorkspaceWork: () => false,
+    releaseSessionProjection: releaseProjection,
+    finishSessionRelease: async () => {},
+  });
+  const pool = new SessionResidentPool(createSessionResidentPoolHost(context), {
+    highWaterCount: 0, idleTimeoutMs: 0, targetCount: 0,
+  });
+  context.sessionResidentPool = pool;
+  return { ...harness, pool, onWork, hasWork, hasApproval, hasCommands, releaseProjection };
+}
+
 describe("deactivateSessionRecord（执行面）", () => {
+  it.each(["approval", "queue/drain", "runtime", "active", "finalization", "unknown"])(
+    "%s 独立阻止进程判空、空闲交接及 TTL/LRU，排空后才允许摘除",
+    async (reason) => {
+      const id = "sess-work";
+      const { context, pool, record, hasApproval, hasWork, hasCommands, onWork, releaseClose } =
+        makeResidencyHarness(id);
+      if (reason === "approval") hasApproval.mockReturnValue(true);
+      if (reason === "queue/drain") hasCommands.mockReturnValue(true);
+      if (reason === "unknown") hasCommands.mockReturnValue(undefined);
+      if (reason === "runtime") hasWork.mockReturnValue(true);
+      if (reason === "active") record.activeAbortController = new AbortController();
+      const finalize = reason === "finalization" ? acquireSessionResidencyFinalization(record) : undefined;
+      expect(readSessionBusyState(context, id)).toBe("busy");
+      expect(isWorkspaceExecutionIdle(context)).toBe(false);
+      context.sessionRequestCounts!.set(id, 1);
+      expect(await releaseIdleSession(context, id, () => true)).toBe(false);
+      context.sessionRequestCounts!.clear();
+      expect(onWork).not.toHaveBeenCalled();
+      pool.rebalance();
+      expect(context.sessions.get(id)).toBe(record);
+      hasApproval.mockReturnValue(false);
+      hasWork.mockReturnValue(false);
+      hasCommands.mockReturnValue(false);
+      delete record.activeAbortController;
+      finalize?.();
+      expect(isWorkspaceExecutionIdle(context)).toBe(true);
+      pool.rebalance();
+      expect(context.sessions.has(id)).toBe(false);
+      expect(isWorkspaceExecutionIdle(context)).toBe(false);
+      releaseClose();
+      await pool.waitForDeactivation(id);
+      expect(isWorkspaceExecutionIdle(context)).toBe(true);
+    },
+  );
+
+  it.each(["turn", "queue", "child", "permission"])(
+    "Core 已有 %s 时不能仅凭聚合空闲或无订阅交接",
+    async (owner) => {
+      const id = "sess-core";
+      const { record, context, pool, calls } = makeResidencyHarness(id);
+      Object.assign(record.app.runtime, {
+        getActiveTurnInfo: () => owner === "turn" ? { turnId: "turn-1" } : undefined,
+        hasActiveOrQueuedTurnWork: () => owner === "queue",
+        hasRunningBackgroundTasks: () => owner === "child",
+        getPendingPermissionRequests: () => owner === "permission" ? [{}] : [],
+      });
+      expect(isWorkspaceExecutionIdle(context)).toBe(false);
+      context.sessionRequestCounts!.set(id, 1);
+      expect(await releaseIdleSession(context, id, () => true)).toBe(false);
+      context.sessionRequestCounts!.clear();
+      pool.rebalance();
+      expect(context.sessions.get(id)).toBe(record);
+      expect(calls).toEqual([]);
+    },
+  );
+
+  it("只读探测过程中重入取得进程租约，旧空闲快照失效", async () => {
+    const { context, pool, hasWork, onWork } = makeResidencyHarness("sess-reentrant");
+    let borrow!: Promise<() => void>;
+    hasWork.mockImplementationOnce(() => {
+      borrow = pool.acquireOperation();
+      return false;
+    });
+    expect(isWorkspaceExecutionIdle(context)).toBe(false);
+    expect(onWork).not.toHaveBeenCalled();
+    hasWork.mockReturnValue(true);
+    (await borrow)();
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
+  it.each(["touch", "lease", "shutdown"])(
+    "gateway 预检重入 %s 时关闭闸门撤退，不进入 lifecycle 或拆监听",
+    async (kind) => {
+      const id = "sess-preflight";
+      const { context, pool, calls, record, hasWork, releaseClose } = makeResidencyHarness(id);
+      let borrow: Promise<() => void> | undefined;
+      let shutdown: Promise<void> | undefined;
+      vi.spyOn(context.v4Gateway!, "assertSessionRuntimeDeactivatable").mockImplementationOnce(() => {
+        if (kind === "touch") pool.touch(id);
+        if (kind === "lease") borrow = pool.acquireOperation(id);
+        if (kind === "shutdown") shutdown = pool.shutdown();
+      });
+      pool.rebalance();
+      releaseClose();
+      await pool.waitForDeactivation(id);
+      expect(context.sessions.get(id)).toBe(record);
+      expect(calls).toEqual([]);
+      expect(context.sessionLifecycle?.hasPendingWork(id)).not.toBe(true);
+      hasWork.mockReturnValue(true);
+      if (borrow) (await borrow)();
+      await shutdown;
+      expect(pool.hasPendingOperations()).toBe(false);
+    },
+  );
+
+  it("交接跨存储屏障换绑 runtime 后撤退，归还进程租约不触发零 TTL 误杀", async () => {
+    const id = "sess-rebound";
+    const { context, pool, record, calls, releaseClose } = makeResidencyHarness(id);
+    context.sessionRequestCounts!.set(id, 1);
+    context.deps.sessionStore = {
+      assertSessionNotDeleting: async () => {
+        Object.assign(record.app, { runtime: { ...record.app.runtime } });
+      },
+    } as unknown as NonNullable<typeof context.deps.sessionStore>;
+    releaseClose();
+    expect(await releaseIdleSession(context, id, () => true)).toBe(false);
+    expect(calls).toEqual([]);
+    expect(context.sessions.get(id)).toBe(record);
+    expect(pool.hasPendingOperations()).toBe(false);
+  });
+
+  it("异步关闭期间探测不重挂监听，旧回调不能按 ID 摘除替代实例或清其投影", async () => {
+    const id = "sess-replaced";
+    const { context, record, onWork, releaseClose, releaseProjection } = makeResidencyHarness(id);
+    const target = Promise.withResolvers<undefined>();
+    const replacement = makeExecutorHarness(id).record;
+    Object.assign(record.app, { readTarget: () => target.promise });
+    const host = createSessionResidentPoolHost(context);
+    host.readResidencyFacts(id);
+    const closing = closeSessionRuntime(context, id);
+    expect(readSessionBusyState(context, id)).toBe("busy");
+    expect(host.readResidencyFacts(id)?.hasResidencyBlockingWork).toBe(true);
+    expect(onWork).toHaveBeenCalledTimes(1);
+    context.sessions.set(id, replacement);
+    target.resolve(undefined);
+    releaseClose();
+    await expect(closing).rejects.toThrow();
+    expect(context.sessions.get(id)).toBe(replacement);
+    expect(releaseProjection).not.toHaveBeenCalled();
+    expect(getSessionLifecycle(context).hasPendingWork(id)).toBe(true);
+  });
+
+  it("同一 record 只挂一个 residency listener，释放后不保留旧监听闭包", async () => {
+    const sessionId = "sess-listener";
+    const listeners = new Set<() => void>();
+    let registrations = 0;
+    let removals = 0;
+    const runtime = {
+      hasResidencyBlockingWork: () => false,
+      onResidencyWorkChanged: (listener: () => void) => {
+        registrations += 1;
+        listeners.add(listener);
+        return () => {
+          removals += 1;
+          listeners.delete(listener);
+        };
+      },
+      beginShutdown: () => {},
+    };
+    const record = {
+      app: {
+        close: async () => {},
+        readTarget: async () => ({ status: "active" }),
+        runtime,
+        sessionId,
+      },
+      eventStore: { deleteSession: async () => {} },
+      persistence: "immediate",
+      updatedAt: 0,
+    } as unknown as ZCodeProtocolSessionRecord;
+    const context = {
+      deps: { sessionStore: { listSessionInputs: async () => [] } },
+      notify: () => {},
+      sessions: new Map([[sessionId, record]]),
+      v4Interactions: { hasPendingForSession: () => false },
+      v4Gateway: {
+        assertSessionRuntimeDeactivatable: () => {},
+        deactivateSession: () => {},
+        hasConversationSubscribers: () => false,
+        hasResidencyBlockingCommands: () => false,
+      },
+    } as unknown as ZCodeProtocolAgentServerContext;
+    const host = createSessionResidentPoolHost(context);
+
+    host.readResidencyFacts(sessionId);
+    host.readResidencyFacts(sessionId);
+    const gateway = context.v4Gateway as unknown as {
+      hasResidencyBlockingCommands: () => boolean | undefined;
+    };
+    gateway.hasResidencyBlockingCommands = () => undefined;
+    expect(readSessionBusyState(context, sessionId)).toBe("busy");
+    gateway.hasResidencyBlockingCommands = () => false;
+    requestPluginSessionReload(context, record);
+    host.readResidencyFacts(sessionId);
+    expect(registrations).toBe(1);
+    const [notifyResidencyChanged] = [...listeners];
+    notifyResidencyChanged?.();
+    expect(host.readResidencyFacts(sessionId)?.residencyRevision).toBe(1);
+
+    await deactivateSessionRecord(context, sessionId);
+    expect(removals).toBe(1);
+    expect(listeners.size).toBe(0);
+
+    // 旧 record 已不再被 listener 闭包持有；若同一对象被重新物化，应建立新代观察。
+    context.sessions.set(sessionId, record);
+    host.readResidencyFacts(sessionId);
+    expect(registrations).toBe(2);
+  });
+
   it.each([true, false])(
     "自动回收摘除 record 后执行浏览器释放，结果 ok=%s 决定最终生命周期",
     async (ok) => {
@@ -630,6 +1216,54 @@ describe("deactivateSessionRecord（执行面）", () => {
     expect(settled).toBe(true);
     // 内存 event store 在 app.close 之后释放，属于同一次去激活事务的收尾。
     expect(harness.calls.at(-1)).toBe("eventStore.deleteSession:sess-exec");
+  });
+
+  it("摘除旧 record 不等于释放执行预留：等收尾与原句柄结算后新冷恢复才可取得资格", async () => {
+    const id = "sess-retire";
+    const { context, record, releaseClose } = makeExecutorHarness(id);
+    const lifecycle = getSessionLifecycle(context);
+    const finalize = acquireSessionResidencyFinalization(record);
+    const releasing = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const releaseReservation = vi.fn(() => {
+      releasing.resolve();
+      return released.promise;
+    });
+    record.releaseRuntimeReservation = releaseReservation;
+    const closing = deactivateSessionRecord(context, id);
+    expect(context.sessions.has(id)).toBe(false);
+    releaseClose();
+    await Promise.resolve();
+    expect(releaseReservation).not.toHaveBeenCalled();
+    finalize();
+    await releasing.promise;
+    expect(lifecycle.hasPendingWork(id)).toBe(true);
+    const activate = vi.fn(async () => {
+      const next = makeExecutorHarness(id).record;
+      context.sessions.set(id, next);
+      lifecycle.bindRuntime(id, next);
+    });
+    await expect(lifecycle.initialize(id, activate)).rejects.toMatchObject({ code: "conflict" });
+    released.resolve();
+    await closing;
+    await Promise.all([lifecycle.initialize(id, activate), lifecycle.initialize(id, activate)]);
+    expect(activate).toHaveBeenCalledTimes(1);
+    expect(releaseReservation).toHaveBeenCalledTimes(1);
+  });
+
+  it("执行预留释放失败保留隔离，关闭晚到时不重试旧句柄", async () => {
+    const id = "sess-reservation-failure";
+    const { context, record, releaseClose } = makeExecutorHarness(id);
+    const lifecycle = getSessionLifecycle(context);
+    const releaseReservation = vi.fn(async () => { throw new Error("reservation still held"); });
+    record.releaseRuntimeReservation = releaseReservation;
+    releaseClose();
+    await expect(deactivateSessionRecord(context, id)).rejects.toThrow("reservation still held");
+    expect(lifecycle.hasPendingWork(id)).toBe(true);
+    expect(lifecycle.hasReleasedRuntime(id)).toBe(false);
+    await expect(lifecycle.initialize(id, async () => {})).rejects.toMatchObject({ code: "recoveryRequired" });
+    await expect(lifecycle.shutdown([], releaseReservation)).rejects.toBeInstanceOf(AggregateError);
+    expect(releaseReservation).toHaveBeenCalledTimes(1);
   });
 
   it("record 不存在时幂等静默", async () => {

@@ -11,7 +11,12 @@ import { createRequire } from "node:module";
 import process from "node:process";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { resolveExpectedAsarRuntimeClosureEntries } from "./desktop-runtime-manifest.mjs";
+import {
+  resolveExpectedAsarRuntimeClosureEntries,
+  verifyAsarContextEngineAssets,
+  verifyDesktopRuntimeEntries,
+} from "./desktop-runtime-manifest.mjs";
+import { verifyAgentRuntimeAssets } from "./stage-agent-bundle.mjs";
 import {
   findDesktopNativePackageViolations,
   parseAsarListWithPackState,
@@ -704,7 +709,7 @@ function resolveTargetPlatformKeyForBundle(os, arch) {
   return `${targetPlatformOsAliasByOs[os]}-${arch}`;
 }
 
-function verifyPackagedRuntimeDependencies(os, arch) {
+async function verifyPackagedRuntimeDependencies(os, arch) {
   const appAsarPath = resolveAppAsarPath(os, arch);
   if (!existsSync(appAsarPath)) {
     throw new Error(`打包产物缺少 app.asar: ${appAsarPath}`);
@@ -765,7 +770,11 @@ function verifyPackagedRuntimeDependencies(os, arch) {
     }
   }
 
-  verifyPackagedAsarModuleGraph({ appAsarPath });
+  // afterPack 之后仍有签名和平台钩子。模块目录存在不代表 Host 与独立 Agent 都保留了动态资产。
+  await verifyDesktopRuntimeEntries(asarEntriesWithPackState, `${appAsarPath}.unpacked`, targetPlatformKey);
+  await verifyAsarContextEngineAssets(asarEntriesWithPackState, `${appAsarPath}.unpacked`);
+  await verifyAgentRuntimeAssets(resolve(dirname(appAsarPath), "glm"), targetPlatformKey);
+  verifyPackagedAsarModuleGraph({ appAsarPath, targetPlatformKey });
 }
 
 function verifySelectedPackageArtifacts({
@@ -866,8 +875,18 @@ async function main() {
     }),
   );
 
+  if (skipPrepare) {
+    // 跳过 prepare 会复用历史 glm；入口和 meta 仍在并不代表这版所需的 grammar 也在。
+    const platformKey = resolveTargetPlatformKeyForBundle(os, arch);
+    await verifyAgentRuntimeAssets(resolve(desktopRoot, "bundled-agents", platformKey, "glm"), platformKey);
+  }
   await runTimedAsync("bundle:electron-builder", () =>
     runElectronBuilderWithRetry(buildArgs, electronBuilderEnv),
+  );
+
+  // 在生成 Inno 安装包或发布更新元数据前拒绝漏件，不让失败的产物先进入下一步。
+  await runTimedAsync("bundle:verify-runtime-dependencies", () =>
+    verifyPackagedRuntimeDependencies(os, arch),
   );
 
   if (os === "win") {
@@ -909,10 +928,6 @@ async function main() {
       }
     });
   }
-
-  runTimedSync("bundle:verify-runtime-dependencies", () =>
-    verifyPackagedRuntimeDependencies(os, arch),
-  );
 
   // 有安装包格式时审计首个安装包；dir 目标没有安装包文件时回退审计 app.asar。
   const hasPackageArtifacts =

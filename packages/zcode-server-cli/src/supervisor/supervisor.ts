@@ -29,6 +29,7 @@ import { recoverSupervisorStartup } from "../runtime/startupRecovery.js";
 import { waitForUpdateReady } from "../runtime/updateReadiness.js";
 import { createRollbackFailure, updateErrorMessage } from "../runtime/updateErrors.js";
 import { CrashBudget } from "./crashBudget.js";
+import { stopForUpdate } from "./updateIdle.js";
 
 // 生命周期事件按运维排障判据用 info/warn/error（出问题时运维要能在日志里看到）；
 // 高频 heartbeat/task-activity 明细走 debug，避免生产日志膨胀。
@@ -315,6 +316,8 @@ export class Supervisor {
   }
 
   private async applyUpdate(force: boolean): Promise<unknown> {
+    const core = this.core;
+    const generation = this.generation;
     const pending = await this.releaseManager.readPending();
     if (!pending) throw new Error("No pending release is prepared");
     if (this.runningTaskCount > 0 && !force) {
@@ -325,8 +328,26 @@ export class Supervisor {
       );
     }
     const previous = await this.releaseManager.readCurrent();
-    log.info("applying pending release", { version: pending.version, force });
-    await this.stopCore("update");
+    // turn 终态早于队列和发布排空；零计数仅允许询问本代 Core，不能直接进入有强杀预算的 stopCore。
+    const stopped = await stopForUpdate({
+      core,
+      generation,
+      force,
+      canStop: () => this.core === core && this.generation === generation && this.state === "ready" &&
+        !this.serverRootLost && this.coreFatalMessage === undefined && this.runningTaskCount === 0 &&
+        core?.exitCode === null && core.signalCode === null && !core.killed,
+      stop: () => {
+        log.info("applying pending release", { version: pending.version, force });
+        return this.stopCore("update");
+      },
+    });
+    if (!stopped) {
+      throw new ControlRequestError(
+        SOURCE_SERVER_UPDATE_RUNNING_TASKS_ERROR_CODE,
+        "Server Core is busy or could not confirm idle; update was not started",
+        false,
+      );
+    }
     this.state = "updating";
     await this.persistStatusSnapshot();
     try {

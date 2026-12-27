@@ -15,7 +15,6 @@ import type {
 import type {
   DynamicWorkflowMode,
   ModelSelection,
-  ZCodeAutomationBotDeliveryTarget,
 } from "@zcode/shared";
 import type {
   CommandAck,
@@ -28,6 +27,7 @@ import type {
   ConversationRowTarget,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { ZCodeApp } from "../../app/types.js";
+import type { SessionExecutionOwner } from "../../session-execution/index.js";
 import type { V4InteractionRegistry } from "../interaction-registry.js";
 import type {
   ConversationEditTarget,
@@ -63,11 +63,24 @@ export type V4StableForkTargetResolution =
     }
   | Extract<StableForkTargetResolution, { ok: false }>;
 
+export type V4ResidentChildBindingKind = "fork" | "selection_side_chat";
+export type V4ResidentChildBindingStatus = "bound" | "registrationFailed" | "bindingFailed";
+
+/**
+ * commandEnvelopeSchema 在共享契约升级前仍可能没有这个字段；这里按结构读取，
+ * 既兼容旧 CLI 信封，也避免把关联号混入 commandId / requestIdentity 幂等键。
+ */
+export function residentChildBindingIdOf(envelope: CommandEnvelope): string | undefined {
+  const value = (envelope as CommandEnvelope & { residentChildBindingId?: unknown })
+    .residentChildBindingId;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
 /**
  * 旧 ZCodeProtocolSessionRecord 的结构化窄视图（只声明命令层需要的字段）。
  * 结构兼容：binder 直接把旧 record 对象透传进来；v4 自持会话注册表后由其提供同形对象。
  */
-export interface V4SessionRecordView {
+export interface V4SessionRecordView extends SessionExecutionOwner {
   app: ZCodeApp;
   /** 冷恢复保留的 Session 原选择；运行绑定暂不可用时仍保留，显式选模后由 owner 清除。 */
   restoredModelSelection?: ModelSelection;
@@ -80,16 +93,6 @@ export interface V4SessionRecordView {
   workspace: { workspacePath: string };
   /** draft 语义：deferred = 未发送首条消息，不进 sqlite；首条 send 时提升 immediate。 */
   persistence: "immediate" | "deferred";
-  /** active turn 锁：存在 = turn 运行中（sendText 走 steer 分流、stop 有目标）。 */
-  activeAbortController?: AbortController;
-  /** ready lock 已释放但 state mutation 收尾仍在使用 record/runtime 的引用计数。 */
-  residencyFinalizationCount?: number;
-  /** 当前正在执行的 automation 派发 turn；只在 turn 运行期间存在。 */
-  activeAutomationId?: string;
-  /** 当前正在执行的闲时派发 turn；只在 turn 运行期间存在。 */
-  activeOffPeakTaskId?: string;
-  /** 当前 Bot 入站 turn 的稳定回推地址；turn 结束后必须恢复。 */
-  activeBotDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
   /** 恢复失败告警：存在时拒绝新 turn（历史损坏不能静默续写）。 */
   restoreWarning?: { message: string; type: string };
   taskType?: SessionTaskType;
@@ -126,14 +129,14 @@ export interface V4CommandCoreHost {
   recordPersistentCommandFact?(
     sessionId: string,
     source: "timeline" | "child",
-    ack: CommandAck,
+    ack: CommandAck & { requestIdentity?: string },
     metadata?: Record<string, unknown>,
   ): Promise<void>;
   /** createSession.firstInput / selection side firstInput 与普通 send 共用的 durable admission 边界。 */
   admitInputCommand?(
     envelope: CommandEnvelope,
     sessionId: string,
-    admission: { admissionSeq: number; admittedAt: number; queueItemId: string },
+    admission: { admissionSeq: number; admittedAt: number; queueItemId: string; requestIdentity?: string },
   ): Promise<ConversationInputIntent | null>;
   cancelInputCommand?(sessionId: string, queueItemId: string, reason: string): Promise<void>;
   discardSharedContext?(sessionId: string, contextId: string): Promise<boolean>;
@@ -145,6 +148,8 @@ export interface V4CommandCoreHost {
   getInputRoutingMode?(
     sessionId: string,
   ): "startNow" | "enqueue" | "guide" | "reject" | "choice" | null;
+  /** 只排空当前实例已接收的投影和可发送帧，不等待当前命令、慢端或用户 ACK。 */
+  drainSessionExecution?(record: V4SessionRecordView): Promise<void>;
   /** runtime event notification 后，等待目标 event 真正完成 reorder drain + projection apply。 */
   waitForProjectionEventCommit?(
     sessionId: string,
@@ -297,12 +302,18 @@ export interface V4CommandCoreHost {
     sessionId: string,
     options: {
       sourceCommandId: string;
+      /** 随 child 原子提交的父命令内部查重摘要，不进 wire result。 */
+      requestIdentity?: string;
       revisionAtDecision: number;
+      residentChildBindingId?: string;
       modelSelection?: NonNullable<
         CommandPayloadMap["createSelectionSideSession"]["firstInput"]
       >["modelSelection"];
     },
-  ): Promise<{ sessionId: string }>;
+  ): Promise<{
+    sessionId: string;
+    residentChildBindingStatus?: V4ResidentChildBindingStatus;
+  }>;
   /** conversation-only stable fork；不得 stop parent、rewind workspace 或复制 active work/queue。 */
   forkStableConversation?(
     sessionId: string,
@@ -310,20 +321,29 @@ export interface V4CommandCoreHost {
       target: StableForkTarget;
       goalBoundary: StableForkGoalBoundaryMetadata;
       sourceCommandId: string;
+      /** 随 child 原子提交的父命令内部查重摘要，不进 wire result。 */
+      requestIdentity?: string;
       revisionAtDecision: number;
+      residentChildBindingId?: string;
       /** 协议原样透传；校验（仅本地）与项目身份派生由宿主负责。 */
       targetCwd?: CommandPayloadMap["forkAssistant"]["targetCwd"];
     },
-  ): Promise<{ forkedSessionId: string }>;
+  ): Promise<{
+    forkedSessionId: string;
+    residentChildBindingStatus?: V4ResidentChildBindingStatus;
+  }>;
   /** @deprecated 仅旧宿主结构兼容；新 editUserQuery 永不调用，显式 forkAssistant 不受影响。 */
   forkConversationBeforeInput?(
     sessionId: string,
     options: {
       editTarget: ConversationEditTarget;
       envelope: CommandEnvelope;
-      admission: { admissionSeq: number; admittedAt: number; queueItemId: string };
+      admission: { admissionSeq: number; admittedAt: number; queueItemId: string; requestIdentity?: string };
     },
-  ): Promise<{ forkedSessionId: string }>;
+  ): Promise<{
+    forkedSessionId: string;
+    residentChildBindingStatus?: V4ResidentChildBindingStatus;
+  }>;
   /** bundle 已提交后 runtime 同步启动失败：只记 child failure，parent fork ACK 保持 accepted。 */
   recordForkStartFailure?(
     sessionId: string,

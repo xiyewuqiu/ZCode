@@ -49,6 +49,7 @@ export interface AtomicConversationForkOptions {
   messages: readonly MessageWithParts[];
   parentSession: SessionInfo;
   revisionAtDecision?: number;
+  requestIdentity?: string;
   sourceCommandId: string;
   targetMessageId: MessageId;
   target?: StableConversationForkTarget;

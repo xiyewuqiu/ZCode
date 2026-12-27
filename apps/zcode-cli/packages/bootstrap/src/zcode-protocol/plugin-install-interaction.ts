@@ -20,7 +20,10 @@ export async function confirmPluginInstall(
   reason: string,
   context: PluginDiscoveryContext,
 ): Promise<boolean> {
-  context.signal.throwIfAborted();
+  // 安装确认没有反向 RPC，单清理 pendingClientRequests 不会唤醒它。登记和等待
+  // 必须绑定同一工具及连接代，不能让新 sink 回答旧卡片。
+  const signal = server.v4Interactions.bindOwnerSignal(context.signal) ?? context.signal;
+  signal.throwIfAborted();
   if (!context.emitEvent) throw new Error("plugin_install_interaction_unavailable");
   const interactionId = `plugin-install:${context.sessionId}:${context.toolCallId}`;
   const request = pluginInstallRequestPayloadSchema.parse({
@@ -51,11 +54,10 @@ export async function confirmPluginInstall(
       answer(
         value.optionId === "install" && value.action !== "decline" && value.action !== "cancel",
       ),
-    { sessionId: context.sessionId, kind: "pluginInstall" },
+    { sessionId: context.sessionId, kind: "pluginInstall", turnId: context.turnId, signal },
   );
-  const abort = () =>
-    rejectAnswer(context.signal.reason ?? new Error("Plugin installation cancelled"));
-  context.signal.addEventListener("abort", abort, { once: true });
+  const abort = () => rejectAnswer(signal.reason ?? new Error("Plugin installation cancelled"));
+  signal.addEventListener("abort", abort, { once: true });
   let decision: "install" | "skip" | "cancel" = "cancel";
   const emit = (
     type:
@@ -71,13 +73,14 @@ export async function confirmPluginInstall(
     );
   try {
     await emit(SessionEventType.PluginInstallRequested, { interactionId, request });
-    context.signal.throwIfAborted();
+    signal.throwIfAborted();
     const accepted = await response;
+    signal.throwIfAborted();
     decision = accepted ? "install" : "skip";
     return accepted;
   } finally {
     unregister();
-    context.signal.removeEventListener("abort", abort);
+    signal.removeEventListener("abort", abort);
     await emit(SessionEventType.PluginInstallResolved, {
       interactionId,
       pluginId: plugin.pluginId,

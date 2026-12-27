@@ -9,6 +9,7 @@ import type {
 } from "@zcode/shared/zcode-protocol-v4";
 import {
   CONTROLLER_TASKS_INDEX_TOPIC,
+  controllerSubscribeParamsSchema,
   matchesTaskListMembershipKind,
   windowHostTaskAddressSchema,
 } from "@zcode/shared/zcode-protocol-v4";
@@ -218,6 +219,9 @@ export function createWindowHostControllerRuntime(options: {
         ...(resolved.scope.workspaceIdentity
           ? { workspaceIdentity: resolved.scope.workspaceIdentity }
           : {}),
+        ...(resolved.scope.kind === "remote" && resolved.scope.remoteSessionId
+          ? { remoteSessionId: resolved.scope.remoteSessionId }
+          : {}),
       },
       onSessionsChange: (sessions) => {
         if (sourceSessionObservers.get(key)?.observer !== observer) return;
@@ -324,42 +328,72 @@ export function createWindowHostControllerRuntime(options: {
     }
   }
 
+  function disconnectRegisteredSource(scope: WindowHostControllerSourceScope): void {
+    const key = sourceKey(scope);
+    const registered = registeredScopes.get(key);
+    if (!registered || sourceAvailability.get(key) !== "online") return;
+    // 稳定 Source 的 key 不包含物理 session。上代的离线通知不能摘掉已换代的监听。
+    if (scope.kind === "remote" && registered.kind === "remote" &&
+        scope.remoteSessionId && registered.remoteSessionId &&
+        scope.remoteSessionId !== registered.remoteSessionId) return;
+    sourceAvailability.set(key, "offline");
+    sourceRefreshGenerations.set(key, (sourceRefreshGenerations.get(key) ?? 0) + 1);
+    sourceRefreshFlights.delete(key);
+    sourceSnapshotTaskServices.delete(key);
+    sourceTaskServices.delete(key);
+    const events = sourceEventSubscriptions.get(key);
+    const sessions = sourceSessionObservers.get(key);
+    sourceEventSubscriptions.delete(key);
+    sourceSessionObservers.delete(key);
+    projection.disconnectSource(registered);
+    sessions?.observer.dispose();
+    events?.dispose();
+  }
+
   function registerResolvedSource(resolved: ResolvedWindowHostControllerSource): void {
     const key = sourceKey(resolved.scope);
-    if (!registeredScopes.has(key)) {
+    const registered = registeredScopes.get(key);
+    if (registered && resolved.sourceAvailability === "offline") {
+      disconnectRegisteredSource(resolved.scope);
+      return;
+    }
+    // 同一稳定 Source 可能重绑到新 session 或新的物理服务；先撤旧监听和在途刷新，再登记。
+    if (registered && sourceAvailability.get(key) === "online" && (
+      sourceTaskServices.get(key) !== resolved.taskService ||
+      (registered.kind === "remote" && resolved.scope.kind === "remote" &&
+        registered.remoteSessionId !== resolved.scope.remoteSessionId)
+    )) {
+      disconnectRegisteredSource(registered);
+    }
+    if (!registered || sourceAvailability.get(key) !== "online") {
       registeredScopes.set(key, resolved.scope);
       projection.registerSource({
         scope: resolved.scope,
         mutate: (address, mutation) => executeMutation(resolved.scope, address, mutation),
       });
     }
-    const previousAvailability = sourceAvailability.get(key);
     sourceAvailability.set(key, resolved.sourceAvailability);
-    if (
-      resolved.taskService &&
-      sourceSnapshotTaskServices.has(key) &&
-      sourceSnapshotTaskServices.get(key) !== resolved.taskService
-    ) {
-      sourceSnapshotTaskServices.delete(key);
+    if (resolved.taskService && resolved.sourceAvailability === "online") {
+      sourceTaskServices.set(key, resolved.taskService);
     }
     if (
       resolved.taskService &&
       resolved.sourceAvailability === "online" &&
       typeof resolved.taskService.onDynamicWorkspaceEvent === "function" &&
-      sourceTaskServices.get(key) !== resolved.taskService
+      !sourceEventSubscriptions.has(key)
     ) {
-      sourceEventSubscriptions.get(key)?.dispose();
       const taskService = resolved.taskService;
+      const binding = registeredScopes.get(key);
       const isCurrentSource = () => {
         const current = resolveCurrentSource(resolved.scope);
         return (
+          registeredScopes.get(key) === binding &&
           sourceTaskServices.get(key) === taskService &&
           sourceAvailability.get(key) === "online" &&
           current?.taskService === taskService &&
           current?.sourceAvailability === "online"
         );
       };
-      sourceTaskServices.set(key, taskService);
       sourceEventSubscriptions.set(
         key,
         taskService.onDynamicWorkspaceEvent({
@@ -426,12 +460,6 @@ export function createWindowHostControllerRuntime(options: {
           })().catch((error) => options.onSourceError?.(resolved.scope, "refresh", error));
         }),
       );
-    }
-    if (resolved.sourceAvailability === "offline" && previousAvailability === "online") {
-      sourceSessionObservers.get(key)?.observer.dispose();
-      sourceSessionObservers.delete(key);
-      sourceSnapshotTaskServices.delete(key);
-      projection.disconnectSource(resolved.scope);
     }
   }
 
@@ -524,7 +552,17 @@ export function createWindowHostControllerRuntime(options: {
       return;
     }
     const key = sourceKey(resolved.scope);
+    const binding = registeredScopes.get(key);
+    const assertBound = () => {
+      if (
+        registeredScopes.get(key) !== binding ||
+        sourceAvailability.get(key) !== "online" ||
+        sourceTaskServices.get(key) !== resolved.taskService
+      ) throw new Error("Controller source 已换代");
+    };
     await ensureSourceSessionObserver(resolved)?.start();
+    // 订阅 ACK 也会让出执行权；旧请求不能在恢复后获得比新连接更晚的刷新代号。
+    assertBound();
     if (!force && sourceSnapshotTaskServices.get(key) === resolved.taskService) return;
     const existing = sourceRefreshFlights.get(key);
     if (existing?.taskService === resolved.taskService) return existing.promise;
@@ -532,8 +570,12 @@ export function createWindowHostControllerRuntime(options: {
     sourceRefreshGenerations.set(key, generation);
     const promise = (async () => {
       const taskIndex = await readSourceTaskIndex(resolved);
+      assertBound();
       // 手机/其他窗口可能错过实时删除事件；快照恢复前按原 source 补清最小删除凭据。
-      await replayPermanentRemovals(resolved, (signal) => tasksRemovedSignals.fire(signal));
+      await replayPermanentRemovals(resolved, (signal) => {
+        if (sourceRefreshGenerations.get(key) === generation) tasksRemovedSignals.fire(signal);
+      });
+      assertBound();
       if (sourceRefreshGenerations.get(key) !== generation) {
         throw new Error("Controller source refresh generation 已失效");
       }
@@ -546,11 +588,12 @@ export function createWindowHostControllerRuntime(options: {
         // live facts 仅驻 Host 内存；observer 使用 existing-only，列表读取不会启动 Agent。
         sessionsIndex: sourceLiveOverlays.get(key) ?? [],
       });
-      if (previousScope) {
-        forgetRegisteredSource(previousScope);
+      assertBound();
+      if (previousScope && pendingReplacementByNextSourceKey.get(key) === previousScope) {
+        // 同一稳定 Source 下重挂只换物理 session，按旧 key 清理会误删刚发布的观察器。
         pendingReplacementByNextSourceKey.delete(key);
+        if (sourceKey(previousScope) !== key) forgetRegisteredSource(previousScope);
       }
-      sourceAvailability.set(key, "online");
       sourceSnapshotTaskServices.set(key, resolved.taskService!);
     })();
     sourceRefreshFlights.set(key, { taskService: resolved.taskService, promise });
@@ -585,7 +628,9 @@ export function createWindowHostControllerRuntime(options: {
       forgetRegisteredSource(previousScope);
       projection.removeSource(previousScope);
     }
-    pendingReplacementByNextSourceKey.set(sourceKey(resolved.scope), retainedPreviousScope);
+    const key = sourceKey(resolved.scope);
+    const binding = registeredScopes.get(key);
+    pendingReplacementByNextSourceKey.set(key, retainedPreviousScope);
     try {
       await refreshSource(resolved, true, () => {
         if (transaction?.canCommit?.() === false) {
@@ -593,12 +638,17 @@ export function createWindowHostControllerRuntime(options: {
         }
       });
     } catch (error) {
-      if (transaction?.rollbackOnFailure) {
-        const key = sourceKey(resolved.scope);
-        if (pendingReplacementByNextSourceKey.has(key)) {
-          // Bug 原因：Registry 已回滚 provisional logical session 时，Controller 曾继续保留
-          // 新 generation 的 pending source/订阅，下一轮又从旧 session 重试，最终泄漏孤儿 owner。
-          pendingReplacementByNextSourceKey.delete(key);
+      if (
+        transaction?.rollbackOnFailure &&
+        registeredScopes.get(key) === binding &&
+        pendingReplacementByNextSourceKey.get(key) === retainedPreviousScope
+      ) {
+        // 只回滚本次 provisional 绑定。同键的离线投影仍是上一代可信快照，不能随失败删除。
+        pendingReplacementByNextSourceKey.delete(key);
+        if (sourceKey(retainedPreviousScope) === key) {
+          disconnectRegisteredSource(resolved.scope);
+          registeredScopes.set(key, retainedPreviousScope);
+        } else {
           forgetRegisteredSource(resolved.scope);
           projection.discardSource(resolved.scope);
         }
@@ -810,7 +860,11 @@ export function createWindowHostControllerRuntime(options: {
     );
     const subscriptions = new Map<string, { dispose(): void }>();
     let attachmentDisposed = false;
+    function assertAttached(): void {
+      if (attachmentDisposed) throw new Error("fault.connection.closed");
+    }
     function deletionSource(input: WindowHostTaskAddress) {
+      assertAttached();
       const address = windowHostTaskAddressSchema.parse(input);
       const resolved = options.resolveSource({
         workspacePath: address.workspacePath,
@@ -838,7 +892,12 @@ export function createWindowHostControllerRuntime(options: {
       return resolved;
     }
     return {
-      listTaskList,
+      async listTaskList(query) {
+        assertAttached();
+        const result = await listTaskList(query);
+        assertAttached();
+        return result;
+      },
       async previewArchivedTaskDeletion({ address }) {
         const source = deletionSource(address);
         const result = await source.taskService!.previewArchivedTaskDeletion(
@@ -908,7 +967,8 @@ export function createWindowHostControllerRuntime(options: {
           revision,
           operationId,
         });
-        if (result.status === "deleted") {
+        if (result.status === "deleted" && !attachmentDisposed &&
+            resolveCurrentSource(source.scope)?.taskService === source.taskService) {
           notifyTasksRemoved(source.scope, result.sessionIds, true);
           await refreshSource(source, true).catch((error) =>
             options.onSourceError?.(source.scope, "refresh", error),
@@ -958,63 +1018,49 @@ export function createWindowHostControllerRuntime(options: {
         return result ? normalizeTaskMeta(result, resolved!.scope) : null;
       },
       async deleteArchivedTasks({ address, taskIds }) {
+        assertAttached();
         if (taskIds.length === 0) {
           return { deletedTaskIds: [], skippedTaskIds: [], failedTaskIds: [] };
         }
+        const source = deletionSource(address);
         const result = await projection.mutate(address, { kind: "delete-archived-batch", taskIds });
         if (!result || typeof result === "boolean" || !("deletedTaskIds" in result)) {
           throw new Error("归档删除批次未返回逐项目标结果");
         }
-        const resolved = options.resolveSource({
-          workspacePath: address.workspacePath,
-          workspaceIdentity: address.workspaceIdentity,
-        });
-        if (resolved) {
+        if (!attachmentDisposed && resolveCurrentSource(source.scope)?.taskService === source.taskService) {
           // 只在整批结束后收敛投影，与 source 的一次事件共享 single-flight；刷新失败不改写已提交结果。
-          await refreshSource(resolved, true).catch((error) =>
-            options.onSourceError?.(resolved.scope, "refresh", error),
+          await refreshSource(source, true).catch((error) =>
+            options.onSourceError?.(source.scope, "refresh", error),
           );
         }
         return result;
       },
       async deleteArchivedTask({ address }) {
+        const source = deletionSource(address);
         const deleted = await projection.mutate(address, { kind: "delete-archived" });
-        const resolved = options.resolveSource({
-          workspacePath: address.workspacePath,
-          workspaceIdentity: address.workspaceIdentity,
-        });
-        if (resolved) {
+        if (!attachmentDisposed && resolveCurrentSource(source.scope)?.taskService === source.taskService) {
           // 删除已经持久成功，列表重查失败不能改报删除失败；后续事件仍会刷新投影。
-          await refreshSource(resolved, true).catch((error) =>
-            options.onSourceError?.(resolved.scope, "refresh", error),
+          await refreshSource(source, true).catch((error) =>
+            options.onSourceError?.(source.scope, "refresh", error),
           );
         }
         return deleted === true;
       },
       async mutateTask({ address, mutation }) {
-        const resolved = options.resolveSource({
-          workspacePath: address.workspacePath,
-          ...(address.workspaceIdentity ? { workspaceIdentity: address.workspaceIdentity } : {}),
-        });
         // 项目树也包含未打开 tab 的任务；先从唯一 owner 读取行验证，不能依赖 UI 先查另一份列表。
-        if (!resolved || resolved.sourceAvailability !== "online")
-          throw new Error(
-            resolved?.scope.kind === "remote"
-              ? "远程 source 当前离线，禁止列表写操作"
-              : "任务 source 当前不可用",
-          );
+        const resolved = deletionSource(address);
         const taskService = resolved.taskService;
         const assertCurrentUnreadSource = () => {
-          const current = resolveCurrentSource(resolved.scope);
+          // 所有 mutation 均跨越刷新 await，不能让旧端口在刷新后借用同名新连接执行写入。
           if (
-            current?.taskService !== taskService ||
-            current?.sourceAvailability !== "online" ||
+            deletionSource(address).taskService !== taskService ||
             sourceAvailability.get(sourceKey(resolved.scope)) !== "online"
           ) {
-            throw new Error("未读写入期间 source 已失效");
+            throw new Error("任务写入期间 source 已失效");
           }
         };
         await refreshSource(resolved);
+        assertCurrentUnreadSource();
         // 首次读取也会等待 IO；后置检查只能拒绝回包，挡不住 mutation 重解析后误写新 source。
         if (mutation.kind === "mark-read" || mutation.kind === "mark-unread") {
           // 缓存命中不代表在途读取已结束；先等旧快照收口，缺行时再读，避免新任务被旧快照拒绝。
@@ -1051,7 +1097,10 @@ export function createWindowHostControllerRuntime(options: {
           assertCurrentUnreadSource();
           return mutationResult;
         }
+        // 旧请求结算不能把已离线的服务重新注册为当前 source。
+        assertCurrentUnreadSource();
         await refreshSource(resolved, true);
+        assertCurrentUnreadSource();
         return (
           projection
             .getTasks()
@@ -1067,34 +1116,64 @@ export function createWindowHostControllerRuntime(options: {
         );
       },
       async subscribeControllerV4(params: ControllerSubscribeParams) {
+        assertAttached();
+        // projection 会先登记再同步推首帧，非法 topic 必须在登记前拒绝。
+        const { topic } = controllerSubscribeParamsSchema.parse(params);
         const subscription = projection.subscribe({
-          topic: params.topic,
-          onFrame: (frame) => frameEmitter.fire(frame),
+          topic,
+          onFrame: (frame) => {
+            if (!attachmentDisposed) frameEmitter.fire(frame);
+          },
         });
+        // 首帧可能同步触发端口关闭，此时 dispose 还看不到刚创建的订阅。
+        if (attachmentDisposed) {
+          subscription.dispose();
+          throw new Error("fault.connection.closed");
+        }
         subscriptions.set(subscription.subscriptionId, subscription);
         return { ack: subscription.ack };
       },
-      async resyncControllerV4(params) {
+      async resyncControllerV4({ subscriptionId }) {
+        // projection 跨端口共享，只有本门面登记的同一个订阅对象才可重放；
+        // 先校验再做任何 IO，期间退订/关闭也不得向新连接投递旧回包。
+        const subscription = subscriptions.get(subscriptionId);
+        const assertOwned = () => {
+          assertAttached();
+          if (!subscription || subscriptions.get(subscriptionId) !== subscription) {
+            throw new Error("fault.subscription.notOwned");
+          }
+        };
+        assertOwned();
         for (const scope of registeredScopes.values()) {
           const source = resolveCurrentSource(scope);
-          if (source)
-            await replayPermanentRemovals(source, (signal) => tasksRemovedEmitter.fire(signal));
+          if (!source) continue;
+          await replayPermanentRemovals(source, (signal) => {
+            if (!attachmentDisposed && subscriptions.get(subscriptionId) === subscription) {
+              tasksRemovedEmitter.fire(signal);
+            }
+          });
+          assertOwned();
         }
-        if (attachmentDisposed) throw new Error("Controller attachment 已释放");
-        return { ack: projection.resync(params.subscriptionId) };
+        const ack = projection.resync(subscriptionId);
+        assertOwned();
+        return { ack };
       },
-      async unsubscribeControllerV4(params) {
-        subscriptions.get(params.subscriptionId)?.dispose();
-        subscriptions.delete(params.subscriptionId);
+      async unsubscribeControllerV4({ subscriptionId }) {
+        const subscription = subscriptions.get(subscriptionId);
+        subscriptions.delete(subscriptionId);
+        subscription?.dispose();
       },
       onDynamicControllerFrame() {
+        assertAttached();
         return frameEmitter.event;
       },
       onDynamicTaskUnreadSignal() {
+        assertAttached();
         return ownsUnreadSignals ? unreadEmitter.event : Event.None;
       },
       onDynamicTasksRemovedSignal() {
         return (listener) => {
+          assertAttached();
           const subscription = tasksRemovedEmitter.event(listener);
           let disposed = false;
           // 手机的清理监听晚于列表订阅。只在列表快照前发凭据会丢事件，必须在本监听接好后补发。
@@ -1219,22 +1298,13 @@ export function createWindowHostControllerRuntime(options: {
       }
       return matches[0]!.address;
     },
-    disconnectSource(scope: WindowHostControllerSourceScope): void {
-      const key = sourceKey(scope);
-      if (!registeredScopes.has(key) || sourceAvailability.get(key) === "offline") {
-        return;
-      }
-      sourceAvailability.set(key, "offline");
-      sourceRefreshGenerations.set(key, (sourceRefreshGenerations.get(key) ?? 0) + 1);
-      sourceRefreshFlights.delete(key);
-      sourceSessionObservers.get(key)?.observer.dispose();
-      sourceSessionObservers.delete(key);
-      sourceSnapshotTaskServices.delete(key);
-      projection.disconnectSource(scope);
-    },
+    disconnectSource: disconnectRegisteredSource,
     removeSource(scope: WindowHostControllerSourceScope): void {
       const key = sourceKey(scope);
-      if (!registeredScopes.has(key)) {
+      const registered = registeredScopes.get(key);
+      if (!registered || (scope.kind === "remote" && registered.kind === "remote" &&
+          scope.remoteSessionId && registered.remoteSessionId &&
+          scope.remoteSessionId !== registered.remoteSessionId)) {
         return;
       }
       const retainedPreviousScope = pendingReplacementByNextSourceKey.get(key);

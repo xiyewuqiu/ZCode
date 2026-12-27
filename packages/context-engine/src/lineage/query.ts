@@ -30,14 +30,15 @@ export function queryLineageIndex(
   commits: readonly StoredLineageCommit[],
   input: ContextLineageQueryInput,
 ): ContextLineageQueryResult {
-  const terms = collectQueryTerms(input.query);
-  if (terms.length === 0 || commits.length === 0) {
+  const queryPhrase = input.query.trim().toLowerCase();
+  if (!queryPhrase || commits.length === 0) {
     return { items: [], total: 0, indexedCommits: commits.length };
   }
 
-  const limit = Math.min(MAX_LIMIT, Math.max(1, Math.floor(input.limit ?? DEFAULT_LIMIT)));
-  const queryPhrase = input.query.trim().toLowerCase();
-  const normalizedQuery = queryPhrase.replace(/[^a-z0-9]/gu, "");
+  const terms = collectQueryTerms(input.query);
+  const requested = Math.floor(input.limit ?? DEFAULT_LIMIT);
+  const limit = Number.isNaN(requested) ? DEFAULT_LIMIT : Math.min(MAX_LIMIT, Math.max(1, requested));
+  const shaPrefix = /^[0-9a-f]{6,64}$/u.test(queryPhrase);
   const scores = new Map<number, number>();
 
   let averageLength = 0;
@@ -77,9 +78,8 @@ export function queryLineageIndex(
       score += (term.weight * idf * frequency * (K1 + 1)) / denominator;
     }
 
-    if (score <= 0) continue;
-
-    // 结构化短语命中高于普通词：提交说明/文件路径是用户最常直接粘贴的线索。
+    // SHA 不进词表，文件名和标题词也可能被限额裁掉；直接命中不能先被 BM25 零分过滤。
+    if (shaPrefix && commit.sha.startsWith(queryPhrase)) score += SHA_BONUS;
     if (queryPhrase.length >= 4 && commit.subject.toLowerCase().includes(queryPhrase)) {
       score += SUBJECT_PHRASE_BONUS;
     }
@@ -89,9 +89,7 @@ export function queryLineageIndex(
     ) {
       score += FILE_PHRASE_BONUS;
     }
-    if (normalizedQuery.length >= 6 && commit.sha.startsWith(normalizedQuery)) {
-      score += SHA_BONUS;
-    }
+    if (score <= 0) continue;
     // 同分时偏向最近提交：架构演进通常以最新决策为准（量级远小于 BM25，仅作 tiebreak）。
     score += commit.authoredAt / 10_000_000_000_000;
     scores.set(index, score);
@@ -118,10 +116,11 @@ export function queryLineageIndex(
       subject: commit.subject,
       intent: commit.intent,
       summary: commit.summary,
-      modules: commit.modules,
-      files: commit.files,
-      symbols: commit.symbols,
-      edgeCases: commit.edgeCases,
+      // 直接调用引擎时也不能把可变数组借给调用者，否则下一轮会把查询侧修改写回 SQLite。
+      modules: commit.modules.slice(0, 8),
+      files: commit.files.slice(0, 8),
+      symbols: commit.symbols.slice(0, 8),
+      edgeCases: commit.edgeCases.slice(0, 3),
       enriched: commit.enriched,
       score: Math.round(score * 1000) / 1000,
     });

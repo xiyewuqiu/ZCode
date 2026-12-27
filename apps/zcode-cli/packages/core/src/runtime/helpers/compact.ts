@@ -8,7 +8,6 @@ import {
 } from "../deps.js";
 import type { LocalMicrocompactPolicyConfig } from "../deps.js";
 import {
-  cloneModelMessageContent,
   cloneRuntimeMessageEntry,
   invalidateRuntimeTokenUsage,
   isRuntimeAttachmentEntry,
@@ -95,16 +94,17 @@ export function buildPostCompactRuntimeEntries(
 export function getTrailingRuntimeUserEntries(
   entries: readonly RuntimeMessageEntry[],
 ): RuntimeMessageEntry[] {
-  const trailingEntries: RuntimeMessageEntry[] = [];
-  for (let index = entries.length - 1; index >= 0; index -= 1) {
-    const entry = entries[index];
-    if (!entry) continue;
-    if (!isRuntimeAttachmentEntry(entry) && entry.message.role !== "user") {
-      break;
+  // 兼容历史用 user 承载回执，尾部提取不能把它从声明上拆开；长尾一次切片，避免逐项 unshift。
+  let start = entries.length;
+  while (start > 0) {
+    const entry = entries[start - 1]!;
+    if (!isRuntimeAttachmentEntry(entry)) {
+      const { role, toolCallId, toolName, modelCallWrapper } = entry.message;
+      if (role !== "user" || toolCallId !== undefined || toolName !== undefined || modelCallWrapper !== undefined) break;
     }
-    trailingEntries.unshift(cloneRuntimeEntry(entry));
+    start--;
   }
-  return trailingEntries;
+  return entries.slice(start).map(cloneRuntimeEntry);
 }
 
 export function maybeLocalMicrocompactRuntimeEntries(input: {
@@ -123,12 +123,13 @@ export function maybeLocalMicrocompactRuntimeEntries(input: {
     config: input.config,
     lastAssistantCompletedAtMs: input.lastAssistantCompletedAtMs,
     messages: projection.messages,
-    // 候选分类读取权威目标身份，token 估算继续使用真实 provider 包装。
-    resolveToolResultName: (message, index) => {
+    resolveAssistantGroupKey: (index) => {
       const source = projection.sourceEntries[index];
-      return source && !isRuntimeAttachmentEntry(source)
-        ? source.message.toolName
-        : message.toolName;
+      return source && !isRuntimeAttachmentEntry(source) ? source.compactGroupKey : undefined;
+    },
+    resolvePairMessage: (index) => {
+      const source = projection.sourceEntries[index];
+      return source && !isRuntimeAttachmentEntry(source) ? source.message : undefined;
     },
     nowMs: input.nowMs,
   });
@@ -140,35 +141,31 @@ export function maybeLocalMicrocompactRuntimeEntries(input: {
     };
   }
 
-  const entries = [...input.entries];
-  const clearedToolCallIds = new Set<string>(result.payload.clearedToolCallIds);
-  const clearedContentByToolCallId = new Map(
-    result.messages
-      .filter(
-        (message) =>
-          message.role === "tool" &&
-          message.toolCallId &&
-          clearedToolCallIds.has(message.toolCallId),
-      )
-      .map((message) => [message.toolCallId!, cloneModelMessageContent(message.content)]),
-  );
-
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index]!;
-    if (isRuntimeAttachmentEntry(entry)) continue;
-    if (entry.message.role !== "tool" || !entry.message.toolCallId) continue;
-    const clearedContent = clearedContentByToolCallId.get(entry.message.toolCallId);
-    if (!clearedContent) continue;
-    // microcompact 只改被清理的 tool result；对该 entry 做 copy-on-write，
-    // 避免为了保护 MessageHistory 的只读借用而深拷贝整段历史。
-    entries[index] = {
-      ...entry,
-      message: {
-        ...entry.message,
-        content: clearedContent,
-      },
-    };
+  // toolCallId 可跨批复用。事件里的 ID 只用于观测，按 ID 反查会把新批次的正文也清掉；
+  // MCS 又会调整投影下标，所以只能按本次 projection 的真实来源回写。
+  const replacements = new Map<RuntimeMessageEntry, string>();
+  for (const [index, message] of result.messages.entries()) {
+    if (message === projection.messages[index]) continue;
+    const source = projection.sourceEntries[index];
+    if (source && message.toolCallId && typeof message.content === "string") {
+      replacements.set(source, message.content);
+    }
   }
+  let prefixChanged = false;
+  const entries = input.entries.map((entry): RuntimeMessageEntry => {
+    if (isRuntimeAttachmentEntry(entry)) return entry;
+    const content = replacements.get(entry);
+    if (content !== undefined) {
+      prefixChanged = true;
+      return { ...entry, message: { ...entry.message, content } };
+    }
+    // 新前缀不再等于已计量请求：仅失效改动之后的旧锚点。之前的真实 usage 仍然可用，
+    // 后续 auto compact / preflight 从它开始估增量，不修改持久化的计费事实。
+    if (prefixChanged && entry.message.role === "assistant" && entry.tokens) {
+      return { ...entry, tokens: invalidateRuntimeTokenUsage(entry.tokens) };
+    }
+    return entry;
+  });
 
   return {
     decision: result.decision,

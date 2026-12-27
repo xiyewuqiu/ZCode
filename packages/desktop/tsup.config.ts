@@ -169,6 +169,7 @@ export default defineConfig([
       "@zcode/shared",
       "@zcode/rpc",
       "@zcode/services",
+      "@zcode/context-engine",
       "@zcode/client",
       // Provider Refactor 的 workspace 包导出 TypeScript 源码；Electron 生产运行时没有
       // TS loader，必须随 Desktop bundle 内联，不能留下指向 src/index.ts 的裸包引用。
@@ -274,6 +275,7 @@ export default defineConfig([
       "@zcode/shared",
       "@zcode/rpc",
       "@zcode/services",
+      "@zcode/context-engine",
       "@zcode/client",
       "@zcode/provider",
       "@zcode/provider-node",
@@ -305,6 +307,7 @@ export default defineConfig([
       "@zcode/shared",
       "@zcode/rpc",
       "@zcode/services",
+      "@zcode/context-engine",
       "@zcode/client",
       "@zcode/provider",
       "@zcode/provider-node",

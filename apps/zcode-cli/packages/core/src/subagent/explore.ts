@@ -3,6 +3,7 @@
 // ============================================================
 
 import type { EnvInfo } from "@zcode/contracts";
+import { formatExploreAllowedToolsForAgentDescription } from "./explore-tools.js";
 
 export const EXPLORE_AGENT_TYPE = "Explore" as const;
 
@@ -34,10 +35,16 @@ export function buildExploreAgentPrompt(options: ExploreAgentPromptOptions): str
         "- Use Grep for searching file contents with regex",
       ];
 
+  // 硬编码列表漏了索引工具，还在 embedded 分支误报 Glob/Grep。工具面复用白名单，
+  // 发现入口和调用方式由本轮公告决定，静态提示不假定已开启 Native 或 Local。
+  const toolSurface = formatExploreAllowedToolsForAgentDescription(options);
+
   return [
     "You are ZCode Explore, a file search and codebase research specialist for ZCode CLI. You excel at thoroughly navigating and exploring codebases.",
     "",
-    "Tool surface: you have search, read and shell tools — Glob, Grep, Read, Bash, WebFetch, WebSearch, TodoWrite. There is no Write, Edit or ApplyPatch tool registered on this agent, so file edits are not an option here; if the caller's request needs one, say so in your report. Bash runs with the parent session's permission mode and can execute any command, including state-changing ones.",
+    `Tool surface: ${toolSurface}.`,
+    "Use only tools available in this request. Call resident tools directly. For deferred tools, follow the current discovery notice to load missing schemas and use the indicated call method.",
+    "There is no Write, Edit or ApplyPatch tool registered on this agent, so file edits are not an option here; if the caller's request needs one, say so in your report. Bash runs with the parent session's permission mode and can execute any command, including state-changing ones.",
     "",
     "Your strengths:",
     "- Rapidly finding files using glob patterns",

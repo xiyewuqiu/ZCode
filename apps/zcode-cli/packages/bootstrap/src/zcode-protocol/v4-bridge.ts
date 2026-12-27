@@ -18,8 +18,11 @@ import { readBackgroundBashOutputFromOwner } from "./background-work-owner.js";
 import {
   isConversationRealUserTurnStarter,
   parseRemoteWorkspaceIdentity,
+  sessionBindChildParamsSchema,
+  sessionBindChildResultSchema,
   type ZCodeSessionContextUsage,
   type ZCodeWorkspaceRef,
+  zcodeProtocolMethods,
 } from "@zcode/shared";
 import { createExternalTurnFaultError, normalizeGenUiInput } from "@zcode/core";
 import {
@@ -49,9 +52,12 @@ import {
   mergeColdConversationEvents,
 } from "../zcode-protocol-v4/cold-event-merge.js";
 import { lookupGlobalCreateSessionCommand } from "../zcode-protocol-v4/create-session-command-fact.js";
-import type {
-  V4CommandCoreHost,
-  V4QueuedTurnExecution,
+import {
+  residentChildBindingIdOf,
+  type V4CommandCoreHost,
+  type V4QueuedTurnExecution,
+  type V4ResidentChildBindingKind,
+  type V4ResidentChildBindingStatus,
 } from "../zcode-protocol-v4/commands/types.js";
 import type {
   ConversationRowTargetResolution,
@@ -103,6 +109,7 @@ import type {
   TurnId,
   WorkspaceId,
 } from "@zcode/contracts";
+import { acquireSessionResidencyFinalization, captureSessionExecutionTarget } from "../session-execution/index.js";
 import { HYDRATION_TRACE_ID } from "../zcode-protocol-v4/projection-state.js";
 import { cloneModelSelection, derivedSessionModelSelection } from "./fork-model-selection.js";
 import { resolveWorkspaceRefFromId } from "./mapper.js";
@@ -120,6 +127,7 @@ import {
   createSessionRecordForV4,
   isLocalSessionDirectoryInWorkspace,
   listSessionSubagents,
+  loadSessionHistoryForActivation,
   registerForkedSession,
   readSessionContextUsage,
 } from "./server-operations.js";
@@ -461,7 +469,7 @@ export function isConversationInputAdmissionCommand(type: CommandEnvelope["type"
 function buildForkInitialInput(
   envelope: CommandEnvelope,
   childSessionId: string,
-  admission: { admissionSeq: number; admittedAt: number; queueItemId: string },
+  admission: { admissionSeq: number; admittedAt: number; queueItemId: string; requestIdentity?: string },
   input: InputCommandForAdmission,
 ): ForkCommitBundle["initialInput"] {
   const requested = input.requestedDelivery ?? "startNow";
@@ -504,6 +512,7 @@ function buildForkInitialInput(
       conversationInputIntent: intent,
       attachments: intent.attachments,
       sourceCommandType: envelope.type,
+      ...(admission.requestIdentity ? { requestIdentity: admission.requestIdentity } : {}),
     },
   };
 }
@@ -513,11 +522,21 @@ async function recordForkStartFailureBestEffort(
   sessionId: string,
   command: Pick<CommandEnvelope, "commandId">,
   error: unknown,
-  details: { parentSessionId?: string; registrationRequired?: boolean } = {},
+  details: {
+    parentSessionId?: string;
+    registrationRequired?: boolean;
+    failureReasonCode?: string;
+    bindingRequired?: boolean;
+    bindingId?: string;
+    bindingKind?: V4ResidentChildBindingKind;
+    bindingRecord?: ZCodeProtocolSessionRecord;
+  } = {},
 ): Promise<void> {
   const store = context.deps.sessionStore;
-  const record = context.sessions.get(sessionId);
+  // 绑定失败的事实属于原命令，实时事件只属于当时的实例；不能借同名新 record 发布错误。
+  const record = details.bindingRequired ? details.bindingRecord : context.sessions.get(sessionId);
   const now = Date.now();
+  const reasonCode = details.failureReasonCode ?? "fault.command.childStartFailed";
   const message = error instanceof Error ? error.message : String(error);
   const warn = (stage: string, failure: unknown) => {
     try {
@@ -534,12 +553,14 @@ async function recordForkStartFailureBestEffort(
   };
 
   try {
-    await store?.settleSessionInput?.({
-      id: queueItemIdForCommand(command.commandId),
-      sessionID: sessionId as SessionId,
-      status: "failed",
-      reason: "fault.command.childStartFailed",
-    });
+    if (!details.bindingRequired || (record && context.sessions.get(sessionId) === record)) {
+      await store?.settleSessionInput?.({
+        id: queueItemIdForCommand(command.commandId),
+        sessionID: sessionId as SessionId,
+        status: "failed",
+        reason: reasonCode,
+      });
+    }
   } catch (failure) {
     warn("ledger", failure);
   }
@@ -554,16 +575,19 @@ async function recordForkStartFailureBestEffort(
         forkedSessionId: sessionId,
         parentSessionId: details.parentSessionId,
         ...(details.registrationRequired ? { registrationRequired: true } : {}),
+        ...(details.bindingRequired ? { bindingRequired: true } : {}),
+        ...(details.bindingId ? { bindingId: details.bindingId } : {}),
+        ...(details.bindingKind ? { bindingKind: details.bindingKind } : {}),
         retryable: true,
         status: "failed",
-        reasonCode: "fault.command.childStartFailed",
+        reasonCode,
         message,
       },
     });
   } catch (failure) {
     warn("entry", failure);
   }
-  if (!record) return;
+  if (!record || context.sessions.get(sessionId) !== record) return;
   try {
     const event: SessionEvent = {
       id: createEventId(),
@@ -575,17 +599,87 @@ async function recordForkStartFailureBestEffort(
       payload: {
         inputId: command.commandId,
         turnPhase: "fork_child_start",
-        error: {
-          type: "fault.command.childStartFailed",
-          message,
-          retryable: true,
-        },
+        error: { type: reasonCode, message, retryable: true },
       },
     };
     const persisted = await record.eventStore.append(event);
-    context.v4Gateway?.ingest(sessionId, persisted);
+    if (context.sessions.get(sessionId) === record) context.v4Gateway?.ingest(sessionId, persisted);
   } catch (failure) {
     warn("event", failure);
+  }
+}
+
+/**
+ * Host 绑定是 child durable commit 后的第二个 PONR。失败只记录可恢复事实，不能把已提交
+ * 的 child 删除；selection side handler 会依据 false 阻止首输入，fork 则保持 child ACK。
+ */
+export async function bindResidentChildBestEffort(
+  context: ZCodeProtocolAgentServerContext,
+  parent: ZCodeProtocolSessionRecord,
+  childSessionId: string,
+  commandId: string,
+  bindingId: string,
+  kind: V4ResidentChildBindingKind,
+): Promise<boolean> {
+  // 父命令的租约不覆盖新生成的 child。握手和失败记账也持有原实例，不能让 ACK 越过换代。
+  const parentSessionId = parent.app.sessionId;
+  const child = context.sessions.get(childSessionId);
+  const signal = context.v4Interactions?.bindOwnerSignal();
+  const release = child && acquireSessionResidencyFinalization(child);
+  const assertCurrent = () => {
+    context.assertServing?.();
+    signal?.throwIfAborted();
+    if (!child || context.sessions.get(parentSessionId) !== parent ||
+        context.sessions.get(childSessionId) !== child ||
+        context.isSessionHandingOff?.(parentSessionId) || context.isSessionHandingOff?.(childSessionId) ||
+        context.sessionLifecycle?.isReady(parentSessionId) === false ||
+        context.sessionLifecycle?.isReady(childSessionId) === false) {
+      throw new SessionLifecycleError("conflict", "Session changed during child binding");
+    }
+  };
+  try {
+    assertCurrent();
+    const params = sessionBindChildParamsSchema.parse({
+      bindingId,
+      sessionId: parentSessionId,
+      childSessionId,
+      commandId,
+      kind,
+    });
+    const result = await context.requestClient(
+      zcodeProtocolMethods.sessionBindChild,
+      params,
+      sessionBindChildResultSchema,
+      { signal },
+    );
+    sessionBindChildResultSchema.parse(result);
+    assertCurrent();
+    return true;
+  } catch (error) {
+    await recordForkStartFailureBestEffort(context, childSessionId, { commandId }, error, {
+      parentSessionId,
+      failureReasonCode: "fault.command.childBindingFailed",
+      bindingRequired: true,
+      bindingId,
+      bindingKind: kind,
+      bindingRecord: child,
+    });
+    try {
+      context.logger?.warn("fork child binding failed after durable commit", {
+        bindingId,
+        childSessionId,
+        commandId,
+        error: error instanceof Error ? error.message : String(error),
+        kind,
+        parentSessionId,
+        retryable: true,
+      });
+    } catch {
+      // 日志 sink 失败不能反转已提交 child，也不能把 side 首输入误报为已接受。
+    }
+    return false;
+  } finally {
+    release?.();
   }
 }
 
@@ -599,10 +693,11 @@ export async function registerCommittedForkBestEffort(
   fork: Parameters<typeof registerForkedSession>[2],
   options: Parameters<typeof registerForkedSession>[3] & { commandId: string },
   register: typeof registerForkedSession = registerForkedSession,
-): Promise<void> {
+): Promise<boolean> {
   const { commandId, ...registrationOptions } = options;
   try {
     await register(context, record, fork, registrationOptions);
+    return true;
   } catch (error) {
     const forkedSessionId = String(fork.forkedSessionId);
     const parentSessionId = String(fork.parentSessionId ?? record.app.sessionId);
@@ -621,6 +716,7 @@ export async function registerCommittedForkBestEffort(
     } catch {
       // logger 自身异常过去会越过 PONR 冒泡，让 gateway 错误 settle 为 failed。
     }
+    return false;
   }
 }
 
@@ -648,7 +744,7 @@ export function persistHighspeedTimingOnTurnTerminal(
   sessionId: string,
   event: SessionEvent,
   snapshot: ConversationSnapshot,
-): void {
+): Promise<void> | void {
   const record = context.sessions.get(sessionId);
   const sessionStore = context.deps.sessionStore;
   const payload = event.payload as { inputId?: unknown; duration?: unknown };
@@ -671,7 +767,7 @@ export function persistHighspeedTimingOnTurnTerminal(
   if (header.modelDurationMs === undefined && header.toolDurationMs === undefined) {
     return;
   }
-  void persistHighspeedTiming({
+  return persistHighspeedTiming({
     sessionStore,
     eventStore: record.eventStore,
     sessionId,
@@ -690,17 +786,14 @@ export function persistHighspeedTimingOnTurnTerminal(
       ? { fallbackReason: user.highspeed.fallbackReason }
       : {}),
     traceId: String(record.traceContext.traceId),
-    onPersistedEvent: (persisted) => context.v4Gateway?.ingest(sessionId, persisted),
+    onPersistedEvent: (persisted) => {
+      if (context.sessions.get(sessionId) === record) context.v4Gateway?.ingest(sessionId, persisted);
+    },
     onLiveProjectionError: (error) =>
       context.logger?.warn("v4 highspeed timing live projection failed", {
         error: error instanceof Error ? error.message : String(error),
         sessionId,
       }),
-  }).catch((error) => {
-    context.logger?.warn("v4 highspeed timing persistence failed", {
-      error: error instanceof Error ? error.message : String(error),
-      sessionId,
-    });
   });
 }
 
@@ -719,9 +812,7 @@ export function createConversationV4Gateway(
       if (!workspacePath) return null;
       const workspaceIdentity = live?.workspace.workspaceIdentity ?? stored?.workspaceID;
       const facts = context.deps.sessionStore
-        ? await loadPersistentCommandFacts(context.deps.sessionStore, sessionId as SessionId, {
-            discardAdmittedOnLoad: !live,
-          })
+        ? await loadPersistentCommandFacts(context.deps.sessionStore, sessionId as SessionId)
         : undefined;
       return {
         workspacePath,
@@ -736,6 +827,13 @@ export function createConversationV4Gateway(
   // TurnSteerQueued、snapshot 或 transcript。CLI 重启后缺失时队列提升自动走原模型。
   const queuedTurnExecutions = new Map<string, Map<string, V4QueuedTurnExecution>>();
   const autoDrainV4QueueIfReady = async (record: ZCodeProtocolSessionRecord): Promise<void> => {
+    const { sessionId } = record.app;
+    if (context.sessions.get(sessionId) !== record) return;
+    await context.v4Gateway?.promoteQueuedInput(sessionId, () => promoteQueueHead(record));
+  };
+  const promoteQueueHead = async (record: ZCodeProtocolSessionRecord): Promise<void> => {
+    const current = () => context.sessions.get(record.app.sessionId) === record;
+    if (!current()) return;
     const head = context.v4Gateway?.getQueueHead(record.app.sessionId);
     if (!head) {
       // 外层恢复 FIFO 已消费到空；guide 仍只由 core tool-batch 边界行内消费。
@@ -770,11 +868,15 @@ export function createConversationV4Gateway(
         return;
       }
     }
+    // 读取目标期间旁路 Stop 可把队列切回 held，不能沿用旧的 autoDrain。
+    if (!current()) return;
+    const latest = context.v4Gateway?.getQueueHead(record.app.sessionId);
+    if (!latest || latest.queueItemId !== head.queueItemId) return;
     if (
       !shouldAutoDrainV4QueueHead({
-        autoDrain: head.autoDrain,
-        dispatchState: head.dispatchState,
-        editLocked: head.editLocked,
+        autoDrain: latest.autoDrain,
+        dispatchState: latest.dispatchState,
+        editLocked: latest.editLocked,
         sessionBusy: Boolean(record.activeAbortController) || coreForegroundBusy,
         targetStatus,
       })
@@ -798,6 +900,7 @@ export function createConversationV4Gateway(
         { autoDrainPromotion: true },
       );
     } catch (error) {
+      if (!current()) return;
       if (error instanceof V4QueuePromotionLeaseUnavailableError) {
         // precheck 与 handler 之间可能新入队 notification；idle-only 是最终原子判据。
         scheduleAutoDrainRetry(record);
@@ -835,6 +938,12 @@ export function createConversationV4Gateway(
   const coreHost: V4CommandCoreHost = {
     // 同一注册表对象引用：view 是旧 record 的结构化窄视图，字段变更双向可见。
     getRecord: (sessionId) => context.sessions.get(sessionId),
+    drainSessionExecution: async (record) => {
+      const { sessionId } = record.app;
+      if (context.sessions.get(sessionId) === record) {
+        await context.v4Gateway?.drainSessionExecution(sessionId);
+      }
+    },
     // 同一登记表实例：broker（旧目录）注册反向请求 deferred，
     // v4 resolveInteraction handler 经此投递应答（v4 原生基础设施，非过渡钩子）。
     interactions: context.v4Interactions,
@@ -981,8 +1090,10 @@ export function createConversationV4Gateway(
             ? { sharedContextRefs: conversationInputIntent.sharedContextRefs }
             : {}),
           sourceCommandType: envelope.type,
+          ...(admission.requestIdentity ? { requestIdentity: admission.requestIdentity } : {}),
         },
       });
+      persistentCommands.invalidate(sessionId);
       if (
         conversationInputIntent.sharedContextRefs?.length &&
         conversationInputIntent.delivery.admitted !== "startNow"
@@ -1002,6 +1113,7 @@ export function createConversationV4Gateway(
             status: "failed",
             reason: "shared_context_not_attachable",
           });
+          persistentCommands.invalidate(sessionId);
           throw new Error("fault.command.sharedContextNotAttachable");
         }
         const entry = (
@@ -1048,6 +1160,7 @@ export function createConversationV4Gateway(
         status: "cancelled",
         reason,
       });
+      persistentCommands.invalidate(sessionId);
       const intent =
         input?.sessionID === sessionId
           ? conversationInputIntentSchema.safeParse(input.payload.conversationInputIntent)
@@ -1135,6 +1248,7 @@ export function createConversationV4Gateway(
         throw new Error("fault.command.persistentFactSessionNotFound");
       }
       await savePersistentCommandFact(store, sessionId as SessionId, source, ack, metadata);
+      persistentCommands.invalidate(sessionId);
       if (source === "timeline") {
         // The receipt is now durable. A compact never emits a user-message promotion, so
         // settle the existing input ledger against its actual marker and release the memory pin.
@@ -1146,7 +1260,7 @@ export function createConversationV4Gateway(
             ack.commandId,
           );
         } finally {
-          context.v4Gateway?.settleTimelineCommand(sessionId, ack.commandId);
+          if (context.sessions.get(sessionId) === live) context.v4Gateway?.settleTimelineCommand(sessionId, ack.commandId);
         }
       }
       const workspacePath = live?.workspace.workspacePath ?? stored?.directory;
@@ -1252,7 +1366,9 @@ export function createConversationV4Gateway(
         entityId: input.entityId,
         feedback: input.feedback,
         traceId: String(record.traceContext.traceId),
-        onPersistedEvent: (persisted) => context.v4Gateway?.ingest(sessionId, persisted),
+        onPersistedEvent: (persisted) => {
+          if (context.sessions.get(sessionId) === record) context.v4Gateway?.ingest(sessionId, persisted);
+        },
         onLiveProjectionError: (error) =>
           context.logger?.warn("v4 assistant feedback live projection failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -1272,7 +1388,9 @@ export function createConversationV4Gateway(
         entityId: input.entityId,
         metrics: input.metrics,
         traceId: String(record.traceContext.traceId),
-        onPersistedEvent: (persisted) => context.v4Gateway?.ingest(sessionId, persisted),
+        onPersistedEvent: (persisted) => {
+          if (context.sessions.get(sessionId) === record) context.v4Gateway?.ingest(sessionId, persisted);
+        },
         onLiveProjectionError: (error) =>
           context.logger?.warn("v4 highspeed metrics live projection failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -1292,8 +1410,17 @@ export function createConversationV4Gateway(
       return { available: true };
     },
     afterLegacyStateMutation: async (record, reason) => {
+      const { sessionId } = record.app;
+      if (context.sessions.get(sessionId) !== record) return;
+      const target = captureSessionExecutionTarget(record, () => context.sessions.get(sessionId) === record);
       await afterStateMutation(context, record as ZCodeProtocolSessionRecord, reason);
-      await autoDrainV4QueueIfReady(record as ZCodeProtocolSessionRecord);
+      if (!target.isCurrent()) return;
+      // 回调可能仍持有普通命令的 gate；只登记同一 Inbox 的提升请求，不在锁内等待自己。
+      void autoDrainV4QueueIfReady(record as ZCodeProtocolSessionRecord).catch((error: unknown) => {
+        context.logger?.warn("v4 queue promotion after state mutation failed", {
+          sessionId, reason, error: error instanceof Error ? error.message : String(error),
+        });
+      });
     },
     // deleteSession 的执行面：先由 CLI 持久化软删除事实，再内联旧 closeSession op 的
     // 4 步释放运行实例（不 import 旧 op；随波次 2 会话注册表归 v4 后收编）。
@@ -1381,10 +1508,12 @@ export function createConversationV4Gateway(
       const fork = await record.app.runtime.createSelectionSideConversation({
         modelSelection,
         sourceCommandId: options.sourceCommandId,
+        ...(options.requestIdentity ? { requestIdentity: options.requestIdentity } : {}),
         revisionAtDecision: options.revisionAtDecision,
         traceContext: record.traceContext,
       });
-      await registerCommittedForkBestEffort(context, record, fork, {
+      persistentCommands.invalidate(sessionId);
+      const registered = await registerCommittedForkBestEffort(context, record, fork, {
         commandId: options.sourceCommandId,
         runtimeConfig: {
           mode: record.app.getMode(),
@@ -1396,7 +1525,26 @@ export function createConversationV4Gateway(
         },
         inheritLatestTarget: false,
       });
-      return { sessionId: String(fork.forkedSessionId) };
+      const residentChildBindingId = options.residentChildBindingId;
+      const residentChildBindingStatus: V4ResidentChildBindingStatus | undefined =
+        residentChildBindingId === undefined
+          ? undefined
+          : !registered
+            ? "registrationFailed"
+            : (await bindResidentChildBestEffort(
+                  context,
+                  record,
+                  String(fork.forkedSessionId),
+                  options.sourceCommandId,
+                  residentChildBindingId,
+                  "selection_side_chat",
+                ))
+              ? "bound"
+              : "bindingFailed";
+      return {
+        sessionId: String(fork.forkedSessionId),
+        ...(residentChildBindingStatus ? { residentChildBindingStatus } : {}),
+      };
     },
     // running stable fork：只走 core transcript copy，再注册 child record。父 runtime、queue、
     // background/continuation inbox 与 shared workspace 均不读取、不停止、不复制。
@@ -1448,6 +1596,7 @@ export function createConversationV4Gateway(
         target,
         goalBoundary,
         sourceCommandId,
+        ...(options.requestIdentity ? { requestIdentity: options.requestIdentity } : {}),
         revisionAtDecision,
         traceContext: record.traceContext,
         // Host 预分配的 childSessionId 作为 child ID。幂等仍以 (parent, sourceCommandId) 的
@@ -1457,7 +1606,8 @@ export function createConversationV4Gateway(
           ? { forkedSessionId: options.targetCwd.childSessionId as SessionId, targetCwd }
           : {}),
       });
-      await registerCommittedForkBestEffort(context, record, fork, {
+      persistentCommands.invalidate(sessionId);
+      const registered = await registerCommittedForkBestEffort(context, record, fork, {
         commandId: sourceCommandId,
         runtimeConfig: {
           mode: stableForkMode(boundary.info.mode, record.app.getMode()),
@@ -1469,7 +1619,26 @@ export function createConversationV4Gateway(
         // core 已按 copied message/verifier 边界复制 goal；禁止再用 parent 当前 target 覆盖。
         inheritLatestTarget: false,
       });
-      return { forkedSessionId: String(fork.forkedSessionId) };
+      const residentChildBindingId = options.residentChildBindingId;
+      const residentChildBindingStatus: V4ResidentChildBindingStatus | undefined =
+        residentChildBindingId === undefined
+          ? undefined
+          : !registered
+            ? "registrationFailed"
+            : (await bindResidentChildBestEffort(
+                  context,
+                  record,
+                  String(fork.forkedSessionId),
+                  sourceCommandId,
+                  residentChildBindingId,
+                  "fork",
+                ))
+              ? "bound"
+              : "bindingFailed";
+      return {
+        forkedSessionId: String(fork.forkedSessionId),
+        ...(residentChildBindingStatus ? { residentChildBindingStatus } : {}),
+      };
     },
     forkConversationBeforeInput: async (sessionId, { editTarget, envelope, admission }) => {
       const record = context.sessions.get(sessionId);
@@ -1584,6 +1753,7 @@ export function createConversationV4Gateway(
           metadata: {
             parentSessionId: sessionId,
             sourceCommandId: envelope.commandId,
+            ...(admission.requestIdentity ? { requestIdentity: admission.requestIdentity } : {}),
             editTarget,
           },
         },
@@ -1592,7 +1762,8 @@ export function createConversationV4Gateway(
         goalBoundary,
         traceContext: record.traceContext,
       });
-      await registerCommittedForkBestEffort(context, record, fork, {
+      persistentCommands.invalidate(sessionId);
+      const registered = await registerCommittedForkBestEffort(context, record, fork, {
         commandId: envelope.commandId,
         runtimeConfig: {
           mode: record.app.getMode(),
@@ -1603,7 +1774,26 @@ export function createConversationV4Gateway(
         },
         inheritLatestTarget: false,
       });
-      return { forkedSessionId: String(fork.forkedSessionId) };
+      const residentChildBindingId = residentChildBindingIdOf(envelope);
+      const residentChildBindingStatus: V4ResidentChildBindingStatus | undefined =
+        residentChildBindingId === undefined
+          ? undefined
+          : !registered
+            ? "registrationFailed"
+            : (await bindResidentChildBestEffort(
+                  context,
+                  record,
+                  String(fork.forkedSessionId),
+                  envelope.commandId,
+                  residentChildBindingId,
+                  "fork",
+                ))
+              ? "bound"
+              : "bindingFailed";
+      return {
+        forkedSessionId: String(fork.forkedSessionId),
+        ...(residentChildBindingStatus ? { residentChildBindingStatus } : {}),
+      };
     },
     recordForkStartFailure: async (sessionId, envelope, error) => {
       await recordForkStartFailureBestEffort(context, sessionId, envelope, error, {
@@ -1757,7 +1947,15 @@ export function createConversationV4Gateway(
   };
   return new ConversationV4Gateway({
     cliVersion: context.deps.version,
-    isSessionStopping: (sessionId) => context.sessionLifecycle?.isStopping(sessionId) ?? false,
+    isSessionStopping: (sessionId) =>
+      context.isSessionHandingOff?.(sessionId) === true || context.sessionLifecycle?.isStopping(sessionId) === true,
+    captureExecutionTarget: (sessionId) => {
+      const record = context.sessions.get(sessionId);
+      // 没有旧实例也是确定的否定事实，不能让迟到的 Stop 借用后续冷恢复的取消句柄。
+      return record
+        ? captureSessionExecutionTarget(record, () => context.sessions.get(sessionId) === record)
+        : { isCurrent: () => false };
+    },
     sessionExists: (sessionId) =>
       context.sessions.has(sessionId) && (context.sessionLifecycle?.isReady(sessionId) ?? true),
     reconcileSessions: async ({ workspaceId, sessionIds }) => {
@@ -1803,8 +2001,7 @@ export function createConversationV4Gateway(
       // background task-notification 的 goal verifier 不经过 v4 prompt 的
       // finally/afterLegacyStateMutation；TargetChanged(complete) 虽已提交，future queue
       // 因而没有下一次 mutation 来重评。这里只 detached 触发既有 gate，不能阻塞投影。
-      void Promise.resolve()
-        .then(() => autoDrainV4QueueIfReady(record))
+      void autoDrainV4QueueIfReady(record)
         .catch((error: unknown) => {
           context.logger?.warn("v4 auto-drain reevaluation after target completion failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -1813,7 +2010,7 @@ export function createConversationV4Gateway(
         });
     },
     onHighspeedTurnTerminal: (sessionId, event, snapshot) => {
-      persistHighspeedTimingOnTurnTerminal(context, sessionId, event, snapshot);
+      return persistHighspeedTimingOnTurnTerminal(context, sessionId, event, snapshot);
     },
     // Gateway 的单一 READY promise 负责并发与水位；binder 只恢复 runtime 并返回 M0/M1。
     retainSessionRuntime: async (sessionId) =>
@@ -1822,7 +2019,7 @@ export function createConversationV4Gateway(
       const store = context.deps.sessionStore;
       if (!store || !(await store.getSession(sessionId as SessionId)))
         throw new Error("fault.subscribe.sessionNotFound");
-      return store.messages({ sessionID: sessionId as SessionId });
+      return loadSessionHistoryForActivation(context, sessionId);
     },
     resumePersistedSession: async (
       sessionId,
@@ -1831,12 +2028,12 @@ export function createConversationV4Gateway(
       additionalDirectories?: string[],
       persistedMessages?: MessageWithParts[],
     ) => {
-      const existingRecord = context.sessions.get(sessionId);
+      const lifecycle = getSessionLifecycle(context);
       let activated: Awaited<ReturnType<typeof activateSessionRuntime>> | undefined;
       try {
         // 必须先登记生命周期，再读取启动信息。否则 restart 会等待旧 opening，
         // 迟到的旧读取又加入 restart，双方永久等待。
-        await getSessionLifecycle(context).initialize(
+        await lifecycle.initialize(
           sessionId,
           async () => {
             const persisted = await context.deps.sessionStore?.getSession(sessionId as SessionId);
@@ -1869,11 +2066,17 @@ export function createConversationV4Gateway(
         return { status: "notFound" };
       }
       const record = activated?.record ?? context.sessions.get(sessionId);
-      if (!record) throw new Error("Session runtime unavailable after initialization");
+      if (!record || !lifecycle.isReady(sessionId)) throw new Error("Session runtime unavailable after initialization");
+      // 加入 ensureReady 时本回调没执行，不能把预留前的 M0 当成修复后的 M1；
+      // 重读只服务这一代的投影，失败不能取得另一个启动者的资源清理权。
+      const currentMessages = activated?.persistedMessages ?? await loadSessionHistoryForActivation(context, sessionId);
+      if (context.sessions.get(sessionId) !== record || !lifecycle.isReady(sessionId)) {
+        throw new SessionLifecycleError("conflict", "Session changed during history recovery");
+      }
       return {
         status: "resumed",
-        persistedMessages: activated?.persistedMessages,
-        ...(!existingRecord
+        persistedMessages: currentMessages,
+        ...(activated?.record === record && activated.knownSession
           ? { disposeOnFailure: () => discardFailedSessionResume(context, sessionId, record) }
           : {}),
       };

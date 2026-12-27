@@ -38,7 +38,8 @@ export default defineConfig({
   banner: {
     js: 'import { fileURLToPath as __zcodeFileURLToPath } from "node:url"; import { dirname as __zcodeDirname } from "node:path"; const __filename = __zcodeFileURLToPath(import.meta.url); const __dirname = __zcodeDirname(__filename);',
   },
-  noExternal: ["@zcode/shared", "@zcode/rpc", "@zcode/services"],
+  // 发布目录只携带解析器和 grammar；workspace 的 TS 入口必须随服务内联。
+  noExternal: ["@zcode/shared", "@zcode/rpc", "@zcode/services", "@zcode/context-engine"],
   define: SERVER_CLI_DEFINES,
   external: [
     "node-pty",

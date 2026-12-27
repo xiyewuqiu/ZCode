@@ -12,6 +12,7 @@ import { V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
 
 export const SubagentSessionSidePane = memo(function SubagentSessionSidePane({
   tab,
+  isDesktop,
   focused,
   compactForRemoteControl = false,
   onOpenBrowserUrl,
@@ -21,6 +22,7 @@ export const SubagentSessionSidePane = memo(function SubagentSessionSidePane({
   onOpenBackgroundBash,
 }: {
   tab: SubagentSessionSidePaneTab;
+  isDesktop?: boolean;
   focused: boolean;
   compactForRemoteControl?: boolean;
   onOpenBrowserUrl?: (url: string) => void;
@@ -42,6 +44,7 @@ export const SubagentSessionSidePane = memo(function SubagentSessionSidePane({
     <V4PaneConversationProvider scope={scope}>
       <SessionPane
         paneId={tab.id}
+        isDesktop={isDesktop}
         sessionId={tab.childSessionId}
         rootSessionId={tab.rootSessionId}
         readOnly

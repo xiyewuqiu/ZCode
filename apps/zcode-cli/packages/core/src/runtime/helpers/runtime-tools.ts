@@ -1,4 +1,6 @@
+import { resolveSharedContextIndexRootDir } from "@zcode/shared/node";
 import {
+  HookEventName,
   builtInTools,
   createConfiguredHookRunner,
   createInMemoryHookRunner,
@@ -10,7 +12,7 @@ import {
 } from "../deps.js";
 import type { HookRunner, SessionId, ToolExecutor, TraceContext } from "../deps.js";
 import type { AgentRuntimeInternal } from "../internal.js";
-import type { AgentRuntimeDeps } from "../types.js";
+import type { AgentRuntimeConfig, AgentRuntimeDeps } from "../types.js";
 import { resolveRuntimeEmbeddedSearchEnabled } from "../methods/embedded-search-branch.js";
 import { getSessionShellSelectionFromConfig } from "../methods/session-shell-environment.js";
 import { createRuntimeSessionModePort } from "../session-mode-port.js";
@@ -25,6 +27,7 @@ import {
 import { isStaleBranchRuntimeTaskEvent } from "../methods/runtime-command-generation.js";
 import { resolveEnabledProjectMemoryRoot } from "./project-memory.js";
 import { sessionHasLoadedSkill } from "../../agent/loaded-skills.js";
+import { claimToolRegistry } from "../../tool/index.js";
 import { sessionControlForRuntime } from "../../tool/session-control/contract.js";
 import {
   createMcpServerWaitPort,
@@ -33,35 +36,95 @@ import {
 } from "../methods/mcp.js";
 
 const DEFAULT_SUBAGENT_BACKGROUND_BASH_MAX_MS = 3_600_000;
-const EMPTY_RUNTIME_HOOK_CONFIG = {
+const EMPTY_RUNTIME_HOOK_CONFIG = Object.freeze({
   enabled: false,
-  events: {},
+  events: Object.freeze({}),
   maxOutputBytes: 32_768,
   timeoutMs: 60_000,
-} as const;
+});
+
+// 冷恢复会在 executor 创建后补回 memory.workspaceIdentity。与会话持久化一样，优先用
+// Host 本次给出的身份；旧入口只给 memory 身份时，主工具与子代理也必须命中同一实例。
+export function resolveRuntimeWorkspaceIdentity(
+  config: AgentRuntimeConfig,
+): AgentRuntimeConfig["workspaceIdentity"] {
+  const identity = config.workspaceIdentity?.trim() || config.memory?.workspaceIdentity?.trim();
+  return (identity || undefined) as AgentRuntimeConfig["workspaceIdentity"];
+}
 
 export function initializeRuntimeTooling(
   runtime: AgentRuntimeInternal,
   deps: AgentRuntimeDeps,
   sessionId: SessionId,
 ): { executor: ToolExecutor; hookRunner?: HookRunner } {
-  registerRuntimeBuiltInTools(runtime, deps);
+  // 直接改 registry 也必须让下一次 getTools 重建。MCP、页面工具和分支刷新在整批提交后
+  // 仍由 invalidateToolCache 通知上下文，不能在增删每一项时发布半份目录。
+  const owner = new WeakRef(runtime);
+  claimToolRegistry(runtime.registry, () => {
+    const current = owner.deref();
+    if (current) current.cachedTools = null;
+  });
+  snapshotToolRegistrationConfig(runtime.config);
+  // 直建 runtime 也要在父会话装配时固定完整根，避免子代理晚启动时重新读取另一份环境。
+  runtime.config.contextIndexRoot = resolveSharedContextIndexRootDir({
+    contextIndexRoot: runtime.config.contextIndexRoot,
+  });
+  const bindings = registerRuntimeBuiltInTools(runtime, deps);
   const hookRunner = createRuntimeHookRunner(runtime, deps, sessionId);
   return {
-    executor: deps.toolExecutor ?? createRuntimeToolExecutor(runtime, deps, hookRunner),
+    executor: deps.toolExecutor ?? createRuntimeToolExecutor(runtime, deps, hookRunner, bindings),
     hookRunner,
   };
 }
 
-function registerRuntimeBuiltInTools(runtime: AgentRuntimeInternal, deps: AgentRuntimeDeps): void {
+function snapshotToolRegistrationConfig(config: AgentRuntimeConfig): void {
+  // 构造器只浅拷贝 config。宿主复用并改写这些输入时，shell 初始化或工作流激活会拿到
+  // 另一个工作区的名单和变体参数。固定启动输入，激活态仍由当前 Runtime 实时决定。
+  if (config.toolAllowlist) config.toolAllowlist = Object.freeze([...config.toolAllowlist]);
+  if (config.toolDisallowlist) config.toolDisallowlist = Object.freeze([...config.toolDisallowlist]);
+  if (config.bashTimeoutPolicy) {
+    const { defaultTimeoutMs, maxTimeoutMs } = config.bashTimeoutPolicy;
+    config.bashTimeoutPolicy = Object.freeze({ defaultTimeoutMs, maxTimeoutMs });
+  }
+  if (config.subagents) config.subagents = { ...config.subagents };
+  if (config.runtimeFeatures) config.runtimeFeatures = { ...config.runtimeFeatures };
+  // 保留冷恢复对本实例身份的补写，但不能把宿主下一次复用对象的身份带进本实例。
+  if (config.memory) config.memory = { ...config.memory };
+}
+
+function registerRuntimeBuiltInTools(runtime: AgentRuntimeInternal, deps: AgentRuntimeDeps) {
   const nodeReplEnabled = runtime.config.runtimeFeatures?.nodeRepl === true;
-  runtime.sessionControlKind = sessionControlForRuntime(
+  // 可信绑定要读取宿主 context；注册与执行共用这次准入，不能初始化两次得出不同的工具面。
+  const sessionControl = sessionControlForRuntime(
     deps.sessionControl,
     runtime.config.taskType,
     runtime.sessionId,
-  )?.kind;
+  );
+  runtime.sessionControlKind = sessionControl?.kind;
   const browserUseEnabled = resolveRuntimeBrowserUseEnabled(runtime, deps);
-  registerBuiltInTools(runtime.registry, {
+  // 首次注入的目录也可能预装了全量内置工具。注册只会追加或覆盖，过滤掉的旧能力
+  // 不会自行消失。以实际通过全部门的注册为准，只撤掉剩余内置名，不清空自定义项。
+  const preloaded = deps.toolRegistry ? new Set<string>() : undefined;
+  if (preloaded) {
+    for (const { metadata } of builtInTools) {
+      if (runtime.registry.has(metadata.name)) preloaded.add(metadata.name);
+    }
+  }
+  const target: Pick<AgentRuntimeInternal["registry"], "register"> = preloaded?.size
+    ? {
+        register(entry, options) {
+          const name = entry.metadata.name;
+          // 先过本实例全部门，再按只读定义身份去重。不同变体或已撤销的别名仍交给 registry。
+          if (
+            preloaded.delete(name) &&
+            runtime.registry.get(name) === entry &&
+            !entry.aliases?.some((alias) => !runtime.registry.has(alias))
+          ) return;
+          runtime.registry.register(entry, options);
+        },
+      }
+    : runtime.registry;
+  registerBuiltInTools(target, {
     bashTimeoutPolicy: runtime.config.bashTimeoutPolicy,
     includeSkill: Boolean(runtime.skillPort),
     includeAgent: Boolean(runtime.subagentPort),
@@ -105,6 +168,10 @@ function registerRuntimeBuiltInTools(runtime: AgentRuntimeInternal, deps: AgentR
     // 里与 turn 级名单合并，见 tool-allowlist.ts 的根因注释。
     disallowedTools: resolveRuntimeDisallowedTools(runtime.config),
   });
+  if (preloaded) {
+    for (const name of preloaded) runtime.registry.unregister(name);
+  }
+  return { browserUseEnabled, sessionControl };
 }
 
 function createRuntimeHookRunner(
@@ -112,7 +179,7 @@ function createRuntimeHookRunner(
   deps: AgentRuntimeDeps,
   sessionId: SessionId,
 ): HookRunner | undefined {
-  let hookRunner =
+  const hookRunner =
     deps.hookRunner ??
     ((runtime.config.hooks?.enabled || deps.workspaceHookSnapshot) && deps.executionPort
       ? createConfiguredHookRunner({
@@ -128,19 +195,75 @@ function createRuntimeHookRunner(
         })
       : undefined);
 
-  if (!deps.sessionMailboxPort) {
-    return hookRunner;
-  }
+  return deps.sessionMailboxPort
+    ? withRuntimeMailbox(runtime, sessionId, deps.sessionMailboxPort, hookRunner)
+    : hookRunner;
+}
 
-  hookRunner ??= createInMemoryHookRunner({
-    emitEvent: async (event) => {
-      if (isStaleBranchRuntimeTaskEvent(runtime, event)) return;
-      await runtime.appendEvent(event, getCurrentTraceContext() ?? runtime.rootTraceContext);
+type RuntimeMailbox = NonNullable<AgentRuntimeDeps["sessionMailboxPort"]>;
+
+function withRuntimeMailbox(
+  runtime: AgentRuntimeInternal,
+  sessionId: SessionId,
+  mailbox: RuntimeMailbox,
+  base: HookRunner | undefined,
+): HookRunner {
+  // 注入的 runner 可被宿主长期持有，register 没有对应的注销接口。旧实现会永远保留旧
+  // runtime，还会在其他会话的事件里读走它的邮件。现在借用方只调用 run，不回写任何回调。
+  let local: { generation: number; runner: HookRunner } | undefined;
+  return {
+    async run(input, options) {
+      const generation = runtime.branchGeneration;
+      const result = base ? await base.run(input, options) : { additionalContexts: [] };
+      if (
+        input.sessionId !== sessionId ||
+        runtime.shutdownSignal.aborted ||
+        options?.signal?.aborted ||
+        generation !== runtime.branchGeneration ||
+        input.hookEventName === HookEventName.SessionStart ||
+        input.hookEventName === HookEventName.PreToolUse ||
+        input.hookEventName === HookEventName.PermissionRequest
+      ) return result;
+
+      if (local?.generation !== generation) {
+        local = { generation, runner: createMailboxRunner(runtime, sessionId, mailbox, generation) };
+      }
+      const signal = options?.signal
+        ? AbortSignal.any([runtime.shutdownSignal, options.signal])
+        : runtime.shutdownSignal;
+      const mail = await local.runner.run(input, { ...options, signal });
+      if (signal.aborted || generation !== runtime.branchGeneration || !mail.additionalContexts.length) {
+        return result;
+      }
+      // 邮箱只会追加上下文或要求 Stop 继续，不覆盖原 runner 的拒绝、原因、输入等决定。
+      return {
+        ...result,
+        additionalContexts: [...result.additionalContexts, ...mail.additionalContexts],
+        ...(mail.stopShouldContinue ? { stopShouldContinue: true } : {}),
+      };
     },
-    logger: runtime.logger,
-  });
-  for (const hook of createSessionMailboxHookRegistrations({
+  };
+}
+
+function createMailboxRunner(
+  runtime: AgentRuntimeInternal,
+  sessionId: SessionId,
+  mailbox: RuntimeMailbox,
+  generation: number,
+): HookRunner {
+  const stale = () => runtime.shutdownSignal.aborted || runtime.branchGeneration !== generation;
+  const hooks = createSessionMailboxHookRegistrations({
+    mailbox: {
+      async drainUnread(request, options) {
+        if (stale() || options?.signal?.aborted) return [];
+        const messages = await mailbox.drainUnread(request, options);
+        // 端口可能未响应取消。只在当前实例/分支继续，避免其回调在 Hook 超时之后仍触发 steer。
+        if (stale() || options?.signal?.aborted) return [];
+        return messages.filter((message) => message.toSessionId === sessionId);
+      },
+    },
     enqueuePendingInput: async (input, traceContext) => {
+      if (stale()) return;
       const result = await runtime.steerTurn({
         delivery: "guide",
         expectedTurnId: traceContext.turnId,
@@ -157,22 +280,24 @@ function createRuntimeHookRunner(
         });
       }
     },
-    mailbox: deps.sessionMailboxPort,
     sessionId,
-  })) {
-    if ("register" in hookRunner && typeof hookRunner.register === "function") {
-      hookRunner.register(hook);
-    }
-  }
-  return hookRunner;
+  });
+  return createInMemoryHookRunner({
+    hooks,
+    emitEvent: async (event) => {
+      if (stale() || isStaleBranchRuntimeTaskEvent(runtime, event)) return;
+      await runtime.appendEvent(event, getCurrentTraceContext() ?? runtime.rootTraceContext);
+    },
+    logger: runtime.logger,
+  });
 }
 
 function createRuntimeToolExecutor(
   runtime: AgentRuntimeInternal,
   deps: AgentRuntimeDeps,
   hookRunner: HookRunner | undefined,
+  { browserUseEnabled, sessionControl }: ReturnType<typeof registerRuntimeBuiltInTools>,
 ): ToolExecutor {
-  const browserUseEnabled = resolveRuntimeBrowserUseEnabled(runtime, deps);
   return createToolExecutor({
     agentTelemetry: runtime.agentTelemetry.port,
     agentTelemetryActorKind: runtime.agentTelemetry.actorKind,
@@ -210,11 +335,7 @@ function createRuntimeToolExecutor(
     workflowEscalatePort: deps.workflowEscalatePort,
     webSearchBudget: deps.webSearchBudget,
     artifactStore: deps.artifactStore,
-    sessionControl: sessionControlForRuntime(
-      deps.sessionControl,
-      runtime.config.taskType,
-      runtime.sessionId,
-    ),
+    sessionControl,
     automationPort: deps.automationPort,
     offPeakPort: deps.offPeakPort,
     topicResourcePort: deps.topicResourcePort,
@@ -262,11 +383,15 @@ function createRuntimeToolExecutor(
     getWorkingDirectory: () => runtime.workingDirectory,
     setWorkingDirectory: runtime.setWorkingDirectory.bind(runtime),
     getWorkspaceRoot: () => runtime.workspaceRoot,
-    workspaceIdentity: runtime.config.workspaceIdentity?.toString(),
+    getWorkspaceIdentity: () => resolveRuntimeWorkspaceIdentity(runtime.config),
     workspaceKey: runtime.config.workspaceKey,
     remoteSessionId: runtime.config.remoteSessionId,
     clientMode: runtime.config.clientMode,
     deliveryKind: runtime.config.deliveryKind,
+    // memoryRoot 是 Write/Edit 的项目记忆权限边界，不能让启用记忆把检索切到另一份开关文件。
+    contextIndexRoot: runtime.config.contextIndexRoot,
+    indexWorkspaceRoot: runtime.config.subagentContext?.indexWorkspaceRoot,
+    runtimeShutdownSignal: runtime.shutdownSignal,
     getMemoryRoot: () =>
       deps.memoryRoot ?? resolveEnabledProjectMemoryRoot(runtime.config, runtime.workspaceRoot),
     runtimeScope: runtime.config.taskType === "subagent_child" ? "subagent" : "main",

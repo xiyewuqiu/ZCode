@@ -8,18 +8,70 @@
 
 ## 问题
 
-每个 workspace runtime 对应一个常驻 `zcode-cli app-server --stdio` 进程。进程内每个已加载
+每个物理 `zcode-cli app-server --stdio` 进程维护自己的常驻池。本机无项目工作区可[共享同一进程](shared-task-cli.md)，项目与远端按执行环境隔离。进程内每个已加载
 session 都持有完整 `ZCodeApp`、内存事件库、MCP/runtime 接线和 V4 publisher。正常切换 task、
 关闭 pane 或切 workspace 不会删除持久 session，因此同一 CLI 进程浏览过的 session 越多，
 常驻内存越大。
 
-本功能只解决**单个 CLI 进程内已加载 session 的空闲生命周期与突发数量**。它不做跨
-workspace 的全局池，也不按 RSS 设置硬上限。
+session 池不跨进程，也不按 RSS 设置硬上限。**session 去激活不等于进程退出**；进程管理器只管本执行环境的物理 Worker，不能按观察者数量推算任务状态。以下补充[中央执行合同 §4.1](specs/desktop-agent-evolution.md#41-中央执行与多端接入的验收合同目标非验证记录)。
+
+## Worker 启动、复用与退出
+
+```text
+workspaceIdentity?.trim() || workspacePath → 逻辑绑定 flight → 物理进程 flight
+  → 同代 admission → POSIX spawn / Windows Job ready + started → 发布可复用 client
+  → CLI reservation → CommandInbox → 运行与交互 → 提交、publisher 排空 → 释放执行租约
+  → CLI session 池复核 → 只释放该 session
+
+服务退出探测 / 控制面闲置 → manager.captureIdleProbe() → 每个 client 的 workspace/checkIdle
+  → 全部明确 idle + 同批实例、同活动代次、无在途 → 调用方同步封入口后才可退出
+显式进程重建 / 不可恢复协议关闭 → 先撤销旧代可用性 → 等进程树与诊断 → 按实例释放绑定
+```
+
+- 物理进程由 `ZCodeAgentProcessManager` 唯一持有，业务身份、worktree cwd 和连接归属不改。共享进程的不同工作区合并启动但分别发布 available；启动中的句柄只能用于监管。显式撤销后，迟到的分配、启动、退出和清理只能处理原实例，不能复活旧请求、删除新绑定或通知新订阅。启动失败释放未用绑定；已拉起的树若未确认清空须保留归属，重试核验成功后才可重新分配。显式服务退出要等启动取消和所有已接管进程结算，不因一个失败丢掉其他进程。
+- 关闭观察面不等于显式重启或停止任务。主泳道不按闲置定时器销毁；请求超时只拒绝本次等待，不自动重发、不推断副作用结果，也不强杀同进程的其他任务。`plugin` / `mcp-status` 专用泳道的闲置定时器只触发探测，不是杀进程的依据。未收到 CLI 明确的空闲确认（含旧对端、超时、错误）或复核期间出现新工作，均保留 Worker；后续重新探测。
+- `captureIdleProbe()` 同步取得 client 集合及 `isCurrent()` 复核函数。分配、启动、退休、清理、存储等待、业务操作中均不可判空；探测期间即使业务请求已完成、实例数量恢复原值，旧探测也失效。只读探测走 observation，不触发启动、空闲续期或连接淘汰。CLI 的 `SessionResidentPool.hasPendingOperations()` 包含无 sessionId 的进程租约和异步去激活；空闲查询本身不领租约。Host 快照只是并发防护，不替代 CLI 对预约、工作、交互、收尾和发布排空的判断，也不是跨进程写租约。
+
+## 空闲探测、交接与并发回收（G39）
+
+```text
+workspace/checkIdle → 不领租约，仅读取全局及各原实例的工作 → 复核注册表和在途操作
+session/releaseIdle → server 同步封目标 → 绑定原实例、执行轮和预留 → 只领进程租约
+  → 删除屏障 / 历史存在性 → 同步复核 → lifecycle.dispose → 排空投影、执行和预留 → 复核回执
+TTL / LRU → 原实例的空闲窗口 → 关闭闸门 → gateway 预检 → 最后复核窗口及借用 → dispose
+```
+
+- 三条路径共用 Core 的运行、排队、后台任务和权限事实，叠加交互登记及其未完写入、Gateway 的 Inbox、无独立 record 的子任务、事件提交和发布排空、record 收尾和生命周期预留。事件从原实例进入协议回调到投影交付完成之间也受保护。工作区生成只借用匹配的实例；成功、失败和取消都在实际模型调用退出时归还，不能永久阻塞探测。
+- 探测不等待排空、不订阅、不续期。交接只豁免自己的一个请求和进程租约，不豁免同目标的其他借用、创建、去激活或未结算预留。静止的已绑定预留不是任务；归还中或归还失败不能确认空闲。跨异步屏障若换轮、换绑、增加工作或断线，旧交接撤退，不强停，也不借归还租约触发另一次回收。只读订阅仅阻止自动回收。
+- 同一轮淘汰可并发关闭不同实例，不等前一个 close 才摘下一个。同步预检或回调重入产生工作、更新窗口、发起退出时放弃旧候选；LRU 依据实际剩余容量收手。目录释放先整批判忙，再按原实例同步复核、并发摘除，途中换代或新增工作不能误关后继或确认目录可删。
+
+## 本次修复约束（F31）
+
+本修复仍只改变 CLI bootstrap 的常驻池实现，不新增或替换 `SessionLifecycleController` 的生命周期接口。常驻池是唯一的容量策略 owner；生命周期 controller 仍是 session runtime 的状态与释放 owner，二者按下面的边界协作：
+
+```text
+sampler / request release
+  → SessionResidentPool 取得同一批 fresh facts
+  → 严格证明 persisted + 所有 busy owner=false + 无 operation lease
+  → 挂 deactivation gate
+  → SessionLifecycleController.dispose
+  → 同步摘除 record / gateway runtime
+  → await app.close + reservation/finalization settle
+```
+
+- `lastActivityAt` 不是 busy 证明。runtime work 变化通过**每个 record 一个**共享 residency listener 提升 observation revision；同一 record 的 pool、plugin reload 等消费者复用该 listener，释放 runtime 时统一注销。旧 observation、旧 `runtimeToken` 或旧 activity 证据不能命中新实例，不能让旧 TTL/LRU 关闭新代。
+- busy 事实采用 fail-closed 语义：缺少 queue、approval、subscriber 或时间证明时不回收。排队命令、V4 approval/AskUserQuestion、`activeAbortController`、runtime owned work、protocol finalization 和 gateway publish/commit drain 任一在途都阻止回收；active lock 释放后，提交/快照/广播收尾仍由 finalization/command facts 保护。
+- 去激活先关闭 runtime admission，再做同步摘除；新请求只能等待旧 deactivation gate 完成后走既有 cold resume，不能穿透半拆除 runtime。回收失败保留 lifecycle fault 隔离，不重复关闭旧句柄。
+- pool 的 idle/LRU metadata 只保留 resident 或在途关闭/租约所需条目；record 释放时清理共享 listener 与 metadata，不以 sessionId 永久持有旧 runtime。
+- `请求登记 → 等旧关闭闸门 → 持有租约 → 整组归还计数 → 逐个复核并通知 → rebalance`。同一请求去重，同一目标的重叠请求独立计数；归还幂等，最后一个观察者看到的进程与会话计数都已结清。查无实例的请求不留下 LRU 时间，即使其他进程租约一直未归还。
+- LRU 使用当前 record 自己的 touch。启动关闭不等于摘除成功，预检以 rejected Promise 拒绝且原实例仍在册时不能虚减容量、丢掉最近使用时间或同轮再试；继续选择下一个合格候选。
+- `readSessionBusyState` 和工作区探测只读执行事实，不创建 runtime 监听，订阅只保护自动回收。审批、队列或排空事实不明确时不允许自动回收、空闲交接或插件自动重载。生命周期通过 `runtimeToken(id)` 取得原 record；关闭跨过 await 或同步回调后再核对实例，不能摘除同 ID 新 record、清理它的投影或释放其预留。
 
 ## 产品合同
 
 1. 每个 CLI 对满足安全条件的空闲 session 使用 `10 分钟` idle TTL；TTL 到期后无论当前
    resident 数量多少都回收。
+
 2. 每个 CLI 同时使用 `highWater = 16`、`lowWater = 8` 的数量迟滞：超过高水位时不等待
    TTL，按 LRU 回收可安全冷恢复的 session，直到低水位或没有候选。
 3. 正在运行、排队、等待交互、被订阅或有协议操作在途的 session 永不回收。“正在运行”不仅
@@ -173,6 +225,7 @@ record/runtime 的异步 owner”：
 | 已持久化                          | `record.persistence === "immediate"`      | deferred draft 回收后无法冷恢复                                                         |
 | runtime 无 owned work             | `AgentRuntime.hasResidencyBlockingWork()` | 聚合 active/queued turn、task registry、detached sidecar 和待完成的 memory work         |
 | 无协议收尾 work                   | `record.residencyFinalizationCount === 0` | active lock 必须先释放才能进入 ready，但持久化、快照和广播完成前仍需要原 record/runtime |
+| 无预留、无发布积压                | lifecycle / gateway → 阻塞工作事实        | `ready` 及无观察者均不能证明旧命令已提交、publisher 已排空                             |
 | 无 pending interaction            | `V4InteractionRegistry`                   | permission / AskUserQuestion 等仅在当前进程内存中                                       |
 | V4 command queue / inbox pin 为空 | `ConversationV4Gateway`                   | gateway queue、in-flight/live command 是当前进程运行态                                  |
 | conversation 无订阅者             | `ConversationTopicPublisher`              | desktop continuous 与 mobile replayable 的在线消费者都受保护                            |
@@ -247,7 +300,8 @@ workspace 配置同步，避免只给显式 `{sessionId}` 请求加锁后仍留�
 
 ## TTL、LRU 与触发
 
-- `eligibleSinceAt` 只在全部保护事实消失后建立；重新 touch 或再次受保护时删除。
+- `eligibleSinceAt` 只在保护事实明确全部为否且持久化已确认时建立；重新 touch、再次受保护、`lastActivityAt` 变化或 `runtimeToken`（本地 record 引用）更换均使旧窗口失效。未提供完整安全事实不能回收。TTL 与 LRU 执行前均核对原窗口及全局操作数，不能拿旧候选关闭刚复用或替换的实例。
+- 调用宿主去激活之前同步登记关闭闸门，避免 unsubscribe 等同步回调中重入的新请求穿透。关闭失败由生命周期 owner 隔离，pool 只释放自己的闸门；同一轮不对失败候选重复发起关闭。
 - TTL 到期候选无视当前 resident 数量，执行前仍须重读安全事实。
 - 高水位回收以 `lastUsedAt = max(record.updatedAt, pool.lastTouchedAt)` 做 LRU 排序。
 - 一次 rebalance 先回收 TTL 到期项，再用剩余 resident 数判断是否超过 highWater；超过时回收到
@@ -341,5 +395,15 @@ focused 测试必须证明：
 13. legacy 与 V4 的 background prompt/compact/goal continuation 在释放 active lock 后、完成
     state mutation 收尾前仍不可回收。
 
-本期不新增 conversation GUI E2E。容量、竞态与冷恢复由 CLI/core focused 测试覆盖；renderer 内存
-生命周期复用既有 `v4SessionDataLayer` 测试。
+14. 无观察者且 TTL、高水位同时满足时，发布尚未排空或事实缺失仍保活；两次采样间发生新活动、同 ID 实例替换、摘除同步重入与关闭失败均不穿透闸门或重复关闭。
+15. runtime residency observation revision 变化会使旧 busy/idle 证明失效；排队命令、审批交互、protocol finalization 各自单独阻止去激活。
+16. 同一 record 的 pool/plugin reload 共享一个底层 residency listener；record 释放时注销 listener，旧闭包和旧 runtime metadata 不再保留。
+17. 去激活先关闭 runtime admission，再同步摘除；去激活完成前同 session 请求等待同一 gate，生命周期接口和 cold resume 链路不变。
+
+Worker 可重复验收（非已执行记录）：
+
+1. 在项目归属读取、Windows Job ready/start 与 POSIX spawn 各阶段并发获取同一逻辑/共享工作区；只发布一个成功实例，启动期间 existing-only 和空闲探测不借出 client。途中显式撤销再打开，旧等待失败、新请求不得命中旧树。
+2. 命令解析拒绝、无效可执行文件、启动取消、清理失败后再请求；未确认清空不建立第二棵树。切换共享/独立归属后投递旧退出、旧清理，确认新绑定及订阅不受影响。多 Worker 退出中一棵失败仍等待其他树结算。
+3. 主泳道 RPC 过期、无窗口仍在等待审批、控制面闲置时 CLI 报忙/超时、探测期间启动又结束新请求，均不回收。所有 Worker 明确空闲且最后同步复核通过才允许退出；同路径不同远端相互隔离。
+
+本期不新增 conversation GUI E2E。容量、竞态与冷恢复由 CLI/core focused 测试覆盖；renderer 内存生命周期沿用既有验收场景。

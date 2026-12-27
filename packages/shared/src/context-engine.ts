@@ -179,6 +179,8 @@ export interface ContextStatusSnapshot {
   workspaceIdentity?: string;
   /** v3：产生该快照的 Host 标识（本机或远程 endpoint）；全局管理页用于区分同名路径。 */
   hostKey?: string;
+  /** 仅限在线 attachment 返回时关联请求；不参与 Host 索引路径哈希或磁盘持久化。 */
+  remoteSessionId?: string;
   ready: boolean;
   indexing: boolean;
   fileCount: number;
@@ -186,6 +188,8 @@ export interface ContextStatusSnapshot {
   chunkCount?: number;
   edgeCount?: number;
   vectorCount?: number;
+  /** 向量/摘要队列正在补算；与代码构建及完成代独立，旧 Host 可缺省。 */
+  vectorIndexing?: boolean;
   vectorEnabled?: boolean;
   rerankEnabled?: boolean;
   fileSummaryCount?: number;
@@ -228,6 +232,23 @@ export interface ContextStatusSnapshot {
    * 调用方按 `true` 兼容旧行为——那时根本不存在「未启用」这个状态。
    */
   indexEnabled?: boolean;
+}
+
+/** 只解释 Host 已发布的状态；缺字段的旧快照不能靠行数、时间戳或待受理命令猜测进度。 */
+export function resolveContextIndexState(
+  snapshot: Pick<ContextStatusSnapshot, "indexEnabled" | "indexState" | "indexing" | "vectorIndexing" | "lastError">,
+): NonNullable<ContextStatusSnapshot["indexState"]> {
+  // 关闭后仍可读到历史错误；只有本次读面显式标记的 error 才是当前故障。
+  if (snapshot.indexEnabled === false) return snapshot.indexState === "error" ? "error" : "idle";
+  if (snapshot.indexState && snapshot.indexState !== "idle") return snapshot.indexState;
+  if (!snapshot.indexState && snapshot.indexing && snapshot.vectorIndexing !== true) return "building";
+  return snapshot.lastError?.trim() ? "error" : "idle";
+}
+
+/** 只有旧端缺少独立信号时才解释 idle + indexing；显式 false 和暂停不能被旧信号覆盖。 */
+export function isContextVectorIndexing(snapshot: ContextStatusSnapshot): boolean {
+  if (!snapshot.ready || snapshot.indexEnabled === false || snapshot.indexState === "paused") return false;
+  return snapshot.vectorIndexing ?? (snapshot.indexState === "idle" && snapshot.indexing && !snapshot.lastError?.trim());
 }
 
 /** v3：索引根目录信息，供管理页展示与迁移。 */
@@ -355,6 +376,17 @@ export interface PromptEnhanceExternalEvidenceProvider {
 export type PromptEnhanceModePreference = "auto" | "fast" | "deep";
 
 /**
+ * 提示词增强在本轮看到的索引可用性；完整 ready 索引不需要写入 metadata。
+ * 这些值只描述检索现场，不代表工作区内容为空或不存在。
+ */
+export type PromptEnhanceIndexStatus =
+  | "index_disabled"
+  | "building"
+  | "partial"
+  | "unavailable"
+  | "empty";
+
+/**
  * 一次提示词增强请求（V2）。
  *
  * 服务端只读取字段、不回写会话：增强结果只经 `PromptEnhanceStreamEvent` 返回，
@@ -362,7 +394,12 @@ export type PromptEnhanceModePreference = "auto" | "fast" | "deep";
  */
 export interface PromptEnhanceRequest {
   requestId: string;
+  /** 实际执行目录；受管 worktree 可以与项目身份所指的主目录不同。 */
   workspacePath: string;
+  /** 项目隔离键，缺省时由已绑定的 Host attachment 补齐，本机回退到 workspacePath。 */
+  workspaceIdentity?: string;
+  /** 只标识本次远端连接，不作为持久化键或文件路径。 */
+  remoteSessionId?: string;
   draft: string;
   mode?: PromptEnhanceModePreference;
   focusFiles?: string[];
@@ -401,6 +438,8 @@ export interface PromptEnhanceResultMetadata {
   usedExternalSources: boolean;
   /** 外部检索的确定性状态；未请求外部检索时缺席。 */
   externalRetrievalStatus?: PromptEnhanceExternalRetrievalStatus;
+  /** 本轮代码索引的可用性；完整 ready 索引时缺席。 */
+  indexStatus?: PromptEnhanceIndexStatus;
   durationMs: number;
 }
 

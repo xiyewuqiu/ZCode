@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { createMockMcpPort } from "./mcp-runtime-fixture.js";
 import { describe, expect, it, vi } from "vitest";
 import { createTestModelSelection } from "./test-model-selection.js";
@@ -67,7 +68,10 @@ import { InMemoryRuntimeTaskRegistry } from "../src/runtime-task/registry.js";
 import { createReadFileStatePathKey } from "../src/tool/read-file-state.js";
 import type { ReadFileStateEntry, ReadFileStateMap } from "../src/tool/types.js";
 import { estimateCurrentModelInputTokens } from "../src/runtime/methods/compact.js";
-import { resolveApprovedPlanFilePath } from "../src/runtime/helpers/plan-file-continuity.js";
+import { lastModelCacheObservation } from "../src/runtime/methods/turn-model-step-usage.js";
+import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
+import { formatPlanFileReference, resolveApprovedPlanFilePath } from "../src/runtime/helpers/plan-file-continuity.js";
+import { buildLifecycleHookContextEntry } from "../src/runtime/methods/hooks.js";
 import { MemoryFileSystem } from "./memory-test-utils.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 import {
@@ -541,6 +545,31 @@ describe("runtime compact helpers", () => {
 });
 
 describe("AgentRuntime manual compact", () => {
+  it("resets the main request cache observation only after replacing history", async () => {
+    const runtime = createTestAgentRuntime(
+      createSessionId("compact-cache-reset"),
+      {},
+      {
+        eventStore: createTestSessionEventStore(),
+        modelFactory: createTestModelFactory({
+          async generateText() {
+            return {
+              finishReason: "stop",
+              text: "<summary>keep the task</summary>",
+              usage: { inputTokens: 100, outputTokens: 2, cacheReadTokens: 50, cacheWriteTokens: 0 },
+            };
+          },
+        }),
+      },
+    );
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    await runtime.executeTurn("remember task");
+    expect(lastModelCacheObservation(owner)).toBeDefined();
+    const compacted = await runtime.executeTurn("/compact");
+    expect(compacted.events.some((event) => event.type === SessionEventType.CompactBoundary)).toBe(true);
+    expect(lastModelCacheObservation(owner)).toBeUndefined();
+  });
+
   it("applies force MCS to Full Compact when the Active Model property is false", async () => {
     const compactRequests: ModelRequest[] = [];
     const runtime = createTestAgentRuntime(
@@ -2666,6 +2695,17 @@ describe("AgentRuntime manual compact", () => {
       },
     });
 
+    // 普通重读不代表旧执行者已退出，started 必须原样保留；本用例没有待接纳输入。
+    store.listSessionInputs = vi.fn<NonNullable<SessionStorePort["listSessionInputs"]>>(async () => []);
+    const warm = await firstRuntime.resumeFromStore();
+    expect(warm.persistedMessagesReloadRequired).toBe(false);
+    expect(store.listSessionInputs).not.toHaveBeenCalled();
+    expect(store.savedParts.find((part) => part.id === timelinePartId)).toMatchObject({
+      timelineStatus: CompactTimelineStatus.Started,
+      timelineText: "正在压缩上下文",
+    });
+    await firstRuntime.close();
+
     const eventStore = createTestSessionEventStore();
     const resumedRuntime = createTestAgentRuntime(
       sessionId,
@@ -2690,7 +2730,8 @@ describe("AgentRuntime manual compact", () => {
       },
     );
 
-    const resumeResult = await resumedRuntime.resumeFromStore();
+    const resumeResult = await resumedRuntime.resumeFromStore({ coldRecoveryOwner: true });
+    expect(store.listSessionInputs).toHaveBeenCalledWith({ sessionID: sessionId, status: "admitted" });
 
     const recoveredTimeline = (await store.messages({ sessionID: sessionId }))
       .find((message) => message.info.id === timelineMessageId)
@@ -2712,6 +2753,7 @@ describe("AgentRuntime manual compact", () => {
       recoveredCompactTimelineCount: 1,
     });
     expect(resumeResult.persistedMessagesReloadRequired).toBe(true);
+    await resumedRuntime.close();
   });
 
   it("recovers a retrying compact timeline as interrupted on resume", async () => {
@@ -2788,6 +2830,9 @@ describe("AgentRuntime manual compact", () => {
       },
     });
 
+    // 必须先排空并关闭原实例。新实例只补记中断，不启动下一次 compact 尝试。
+    await firstRuntime.close();
+    store.listSessionInputs = vi.fn<NonNullable<SessionStorePort["listSessionInputs"]>>(async () => []);
     const eventStore = createTestSessionEventStore();
     const resumedRuntime = createTestAgentRuntime(
       sessionId,
@@ -2812,8 +2857,20 @@ describe("AgentRuntime manual compact", () => {
       },
     );
 
-    await resumedRuntime.resumeFromStore();
+    // marker 已落盘、compaction part 写失败：不得先发恢复成功，也不能丢失原重试进度。
+    const failure = new Error("interrupted compact part write failed");
+    const savePart = store.savePart.bind(store);
+    const writes = vi.spyOn(store, "savePart").mockImplementationOnce(savePart).mockRejectedValueOnce(failure);
+    await expect(resumedRuntime.resumeFromStore({ coldRecoveryOwner: true })).rejects.toBe(failure);
+    expect(writes.mock.calls[1]?.[0]).toMatchObject({ id: timelinePartId, type: "compaction" });
+    expect(store.savedParts.find((part) => part.id === timelinePartId)).toMatchObject({
+      timelineStatus: CompactTimelineStatus.Retrying, attempt: 2, maxAttempts: 3,
+    });
+    expect((await eventStore.getEvents(sessionId)).map((event) => event.type))
+      .not.toContain(SessionEventType.SessionResumed);
 
+    const retryResult = await resumedRuntime.resumeFromStore({ coldRecoveryOwner: true });
+    expect(retryResult.persistedMessagesReloadRequired).toBe(true);
     const recoveredTimeline = (await store.messages({ sessionID: sessionId }))
       .find((message) => message.info.id === timelineMessageId)
       ?.parts.find((part) => part.type === "compaction");
@@ -2836,6 +2893,11 @@ describe("AgentRuntime manual compact", () => {
     expect(resumedEvent?.payload).toMatchObject({
       recoveredCompactTimelineCount: 1,
     });
+    const recoveryEvents = (await eventStore.getEvents(sessionId)).map((event) => event.type);
+    expect(recoveryEvents.filter((type) => type === SessionEventType.SessionResumed)).toHaveLength(1);
+    expect(recoveryEvents).not.toContain(SessionEventType.CompactStarted);
+    expect(recoveryEvents).not.toContain(SessionEventType.ModelRequest);
+    await resumedRuntime.close();
   });
 
   it("does not anchor post-resume compact timelines to preserved pre-compact messages", async () => {
@@ -4033,6 +4095,15 @@ describe("AgentRuntime manual compact", () => {
 
   it.each([
     { caseId: "empty-text", failedReply: { text: "" } },
+    { caseId: "empty-tag", failedReply: { text: "<analysis>scratch</analysis><summary>  </summary>" } },
+    { caseId: "empty-inline-open-tag", failedReply: { text: "Here is the summary: <summary>  " } },
+    {
+      caseId: "empty-open-tag-with-call",
+      failedReply: {
+        text: "Let me look first.\n<summary>\n",
+        toolCalls: [{ id: "retry-tool", name: "Read", input: {} }],
+      },
+    },
     {
       // 只有工具调用的摘要回复同样没有文本，按可重试失败计入同一次压缩的 3 次尝试。
       caseId: "tool-call-only",
@@ -4383,6 +4454,111 @@ describe("AgentRuntime manual compact", () => {
     expect(postCompactContext).toContain("latest auto empty length setup");
     expect(postCompactContext).toContain("pending request after auto empty length retry");
   });
+
+  it.each([false, true])("only commits missing plan and SessionStart copies after partial overflow (changed=%s)", async (changed) => {
+    const sessionId = createSessionId(`compact-history-repeat-${changed}`);
+    const fileSystemPort = new MemoryFileSystem({});
+    const requests: string[] = [];
+    const runtime = createTestAgentRuntime(sessionId, { modelStreaming: "off" }, {
+      eventStore: createTestSessionEventStore(),
+      fileSystemPort,
+      modelFactory: createTestModelFactory({
+        async generateText(request) {
+          requests.push(request.messages.map((message) => providerContentToText(message.content)).join("\n"));
+          if (requests.length === 1) throw createContextExceededError("101 tokens > 100 maximum");
+          return { finishReason: "stop", text: "<summary>older work</summary>", usage: { inputTokens: 5, outputTokens: 3 } };
+        },
+      }),
+    }) as unknown as AgentRuntimeInternal;
+    const planFilePath = resolveApprovedPlanFilePath({ sessionId, workspaceRoot: runtime.workspaceRoot });
+    const planContent = "long plan ".repeat(500);
+    const hookContent = "standing constraints ".repeat(500);
+    fileSystemPort.files[planFilePath] = changed ? "updated plan" : planContent;
+    const hook = buildLifecycleHookContextEntry(HookEventName.SessionStart, [hookContent])!;
+    const plan = systemReminderAttachmentEntry("plan_file_reference", formatPlanFileReference({ planContent, planFilePath }));
+    vi.spyOn(runtime, "runSessionStartHooks").mockResolvedValue({ additionalContexts: [changed ? "updated hook" : hookContent] });
+    const persist = vi.spyOn(runtime, "persistCompactSummary");
+    const input = { message: { role: "user" as const, content: plan.content }, metadata: realUserRuntimeMetadata() };
+    runtime.messageHistory.replaceMessages([
+      hook,
+      { message: { role: "user", content: "retain the oldest request" } },
+      { message: { role: "assistant", content: "older assistant" } },
+      { message: { role: "assistant", content: "move back on overflow" } },
+      { message: { role: "assistant", content: "recent answer" } },
+      plan, input, input,
+    ]);
+    const result = await runtime.compactActiveConversation(
+      undefined, createRootTraceContext({ sessionId }), [], { trigger: CompactTrigger.Partial },
+    );
+    expect(requests).toHaveLength(2);
+    expect(requests[1]).toContain("retain the oldest request");
+    expect(requests[1]).not.toContain("move back on overflow");
+    expect(requests[0]).not.toContain("recent answer");
+    expect(result.entries).toContainEqual({ message: { role: "assistant", content: "move back on overflow" } });
+    expect(result.entries.filter((entry) => entry.metadata?.source === "real_user")).toHaveLength(2);
+    const attachments = persist.mock.calls[0]![5]?.postCompactReminderEntries ?? [];
+    for (const [source, added] of [["plan_file_reference", changed ? 1 : 0], ["hook_context", changed ? 2 : 1]] as const) {
+      expect(attachments.filter((entry) => entry.metadata?.source === source)).toHaveLength(added);
+      expect(result.entries.filter((entry) => entry.metadata?.source === source)).toHaveLength(changed ? 2 : 1);
+    }
+  });
+
+  it("does not replay an automatic summary when the persistence outcome is unknown", async () => {
+    const sessionId = createSessionId("compact-unknown-save");
+    const generateText = vi.fn(async (): Promise<ModelResult> => ({
+      finishReason: "stop", text: "<summary>keep this</summary>",
+      usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+    }));
+    const runtime = createTestAgentRuntime(sessionId, { modelStreaming: "off" }, {
+      eventStore: createTestSessionEventStore(), modelFactory: createTestModelFactory({ generateText }),
+    }) as unknown as AgentRuntimeInternal;
+    runtime.messageHistory.replaceMessages([
+      { role: "user", content: "task" },
+      { role: "assistant", content: "older" },
+      { role: "assistant", content: "recent" },
+    ]);
+    const before = runtime.messageHistory.toRuntimeEntries();
+    const persist = vi.spyOn(runtime, "persistCompactSummary").mockRejectedValue(new Error("save unknown"));
+    await expect(runtime.compactActiveConversation(
+      undefined, createRootTraceContext({ sessionId }), [], { trigger: CompactTrigger.Auto },
+    )).rejects.toThrow("save unknown");
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(generateText).toHaveBeenCalledTimes(1);
+    expect(runtime.messageHistory.toRuntimeEntries()).toEqual(before);
+  });
+
+  it.each([CompactTrigger.Auto, CompactTrigger.Reactive])(
+    "shares a three-reselection limit across thrown and returned overflows (%s)",
+    async (trigger) => {
+      const sessionId = createSessionId(`compact-reselection-limit-${trigger}`);
+      const events: SessionEvent[] = [];
+      const requests: ModelRequest[] = [];
+      const runtime = createTestAgentRuntime(sessionId, { modelStreaming: "off" }, {
+        eventStore: createTestSessionEventStore(),
+        modelFactory: createTestModelFactory({
+          async generateText(request) {
+            requests.push(request);
+            if (requests.length % 2) throw createContextExceededError("101 tokens > 100 maximum");
+            return { finishReason: "length", text: "", usage: { inputTokens: 101, outputTokens: 0 } };
+          },
+        }),
+      }) as unknown as AgentRuntimeInternal;
+      const entries = Array.from({ length: 10 }, (_, index) => ({
+        message: { role: "assistant" as const, content: `keep round ${index}` },
+      }));
+      runtime.messageHistory.replaceMessages(entries);
+      const before = runtime.messageHistory.toRuntimeEntries();
+      await expect(runtime.compactActiveConversation(
+        undefined, createRootTraceContext({ sessionId }), events, { trigger },
+      )).rejects.toMatchObject({ type: CoreErrorType.ModelContextExceeded });
+      expect(requests).toHaveLength(4);
+      expect(events.filter((event) => event.type === SessionEventType.ModelRequest)
+        .map((event) => (event.payload as { compactPromptTooLongRetry?: number }).compactPromptTooLongRetry))
+        .toEqual([0, 1, 2, 3]);
+      expect(events.some((event) => event.type === SessionEventType.CompactBoundary)).toBe(false);
+      expect(runtime.messageHistory.toRuntimeEntries()).toEqual(before);
+    },
+  );
 
   it("does not multiply compact prompt-too-long retries through the auto compact retry loop", async () => {
     const sessionId = createSessionId("runtime-auto-compact-ptl-no-outer-multiply");
@@ -4827,6 +5003,60 @@ describe("AgentRuntime manual compact", () => {
     },
   );
 
+  it("commits the projected Read view only after the microcompact event is accepted", async () => {
+    const sessionId = createSessionId("runtime-microcompact-read-view");
+    const model = createTestRuntimeModel({ generateText: async () => { throw new Error("unexpected request"); } });
+    const runtime = createTestAgentRuntime(sessionId, {
+      compact: { microcompact: { keepRecentToolResults: 1, minTokenSavings: 1, thresholdTokens: 1 } },
+    }, { eventStore: createTestSessionEventStore(), modelFactory: () => model }) as unknown as AgentRuntimeInternal;
+    const entries: RuntimeMessageEntry[] = [];
+    runtime.readFileState.clear();
+    for (const path of ["old.ts", "latest.ts"]) {
+      entries.push({ message: {
+        role: "assistant", content: "",
+        toolCalls: [{ id: "shared", name: "Read", input: { file_path: path } }],
+      } }, { message: { role: "tool", toolCallId: "shared", toolName: "Read", content: path.repeat(100) } });
+      const absolute = resolve(runtime.workingDirectory, path);
+      runtime.readFileState.set(createReadFileStatePathKey(absolute), {
+        path: absolute, sourceTool: "Read", isPartialView: false, readAt: new Date(0),
+      });
+    }
+    runtime.messageHistory.replaceMessages(entries);
+    const before = runtime.messageHistory.toRuntimeEntries();
+    const events: SessionEvent[] = [];
+    const turnRequestState = { entries, outputTokenContinuationCount: 0 };
+    const run = () => runtime.microcompactIfNeeded(createRootTraceContext({ sessionId }), events, undefined, {
+      model, modelStepIndex: 2, phase: CompactPhase.MidTurn, turnRequestState,
+    });
+    const append = vi.spyOn(runtime, "appendEvent").mockRejectedValueOnce(new Error("event failed"));
+    await expect(run()).rejects.toThrow("event failed");
+    append.mockRestore();
+    expect(events).toEqual([]);
+    expect(runtime.messageHistory.toRuntimeEntries()).toEqual(before);
+    expect(turnRequestState.entries).toBe(entries);
+    expect([...runtime.readFileState.values()].map((entry) => entry.isPartialView)).toEqual([false, false]);
+    await run();
+    await run();
+    expect(events.map((event) => event.type)).toEqual([SessionEventType.MicrocompactBoundary]);
+    expect([...runtime.readFileState.values()].map((entry) => entry.isPartialView)).toEqual([true, false]);
+    expect(turnRequestState.entries[1]).toMatchObject({ message: { content: "[Old tool result content cleared]" } });
+    expect(turnRequestState.entries[3]).toBe(entries[3]);
+
+    // full compact 补回后的视图仍可能与保留段里的旧占位共存。下一次清理不能再次降级它。
+    const restoredKey = createReadFileStatePathKey(resolve(runtime.workingDirectory, "old.ts"));
+    const restored = { ...runtime.readFileState.get(restoredKey)!, isPartialView: false };
+    runtime.readFileState.set(restoredKey, restored);
+    turnRequestState.entries = [
+      ...turnRequestState.entries,
+      { message: { role: "assistant", content: "", toolCalls: [{ id: "new", name: "Grep", input: {} }] } },
+      { message: { role: "tool", toolCallId: "new", toolName: "Grep", content: "new match" } },
+    ];
+    await run();
+    expect(events).toHaveLength(2);
+    expect(runtime.readFileState.get(restoredKey)).toBe(restored);
+    expect([...runtime.readFileState.values()].map((entry) => entry.isPartialView)).toEqual([false, true]);
+  });
+
   it("microcompacts old tool results before a model follow-up request", async () => {
     const sessionId = createSessionId("runtime-local-microcompact");
     const eventStore = createTestSessionEventStore();
@@ -4862,7 +5092,7 @@ describe("AgentRuntime manual compact", () => {
           contextWindow: 10_000,
           microcompact: {
             compactableToolNames: ["LargeRead"],
-            enabled: true,
+            // 省略 enabled，要求默认路径也真的在模型续轮前执行。
             keepRecentToolResults: 1,
             minTokenSavings: 1,
             thresholdTokens: 1,

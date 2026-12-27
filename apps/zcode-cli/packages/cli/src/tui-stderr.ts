@@ -28,7 +28,7 @@ export function isTuiInvocation(argv: readonly string[]): boolean {
     return false;
   }
 
-  return (parsed.positionals[0] ?? "tui") === "tui";
+  return !parsed.positionals.length || ["tui", "attach"].includes(parsed.positionals[0]);
 }
 
 export function interceptTuiStderr(stderr: NodeJS.WriteStream): TuiStderrInterceptor {

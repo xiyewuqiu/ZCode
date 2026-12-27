@@ -8,14 +8,16 @@
 // bundled-agents/，没有 cli/dist/。于是 dev 一直跑着上一次打包时留下的那份 ——
 // 实测陈旧 3 天，任何 agent CLI 侧改动在 dev 里静默不生效，排查时会把「改动没生效」
 // 误判成「代码没起作用」。两边共用这一份，dev 与打包不可能再各自漂移。
-import { stageCredentialKeyring } from "../../../scripts/stage-credential-keyring.mjs";
+import { keyringPlatformPackage, stageCredentialKeyring } from "../../../scripts/stage-credential-keyring.mjs";
+import { copyFile, readFile, stat } from "node:fs/promises";
+import { stageKoffiIntoBundledAgents } from "./koffi-package-assets.mjs";
 import { copyFileSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
-  CONTEXT_ENGINE_VENDORED_WASM_FILES,
-  CONTEXT_ENGINE_VENDORED_WASM_PACKAGE,
-  stagePrunedRuntimePackage,
-} from "./desktop-runtime-manifest.mjs";
+  stageContextEngineAssets,
+  verifyContextEngineAssets,
+} from "../../../scripts/context-engine-assets.mjs";
+import { stripSourceMappingUrlComments } from "./packaged-sourcemap-cleanup.mjs";
 
 export const AGENT_BUNDLE_SOURCE_RELATIVE = "apps/zcode-cli/packages/cli/dist/zcode.cjs";
 
@@ -40,6 +42,40 @@ const STAGED_NODE_REPL_HOST_ENTRIES = [
   "README.md",
   "scripts",
 ];
+
+// Agent 不走 app.asar；暂存、跳过 prepare 的预检与最终产物都要从独立的 zcode.cjs 解析。
+export async function verifyAgentRuntimeAssets(glmDir, platformKey) {
+  const meta = JSON.parse(await readFile(resolve(glmDir, ".node-bundle-meta.json"), "utf8"));
+  if (meta.entry !== "zcode.cjs" || meta.platform !== platformKey || meta.runtime !== "electron-node") {
+    throw new Error(`Agent bundle 与目标 ${platformKey} 不匹配: ${glmDir}`);
+  }
+  // 不允许从 checkout 的上层 node_modules 借到同名依赖而误报通过。
+  const required = [meta.entry, "provider/zcode-builtin.json"];
+  for (const name of ["@napi-rs/keyring", keyringPlatformPackage(platformKey)]) {
+    const manifest = JSON.parse(await readFile(resolve(glmDir, "node_modules", name, "package.json"), "utf8"));
+    if (manifest.name !== name || !manifest.main) throw new Error(`Agent keyring 入口异常: ${name}`);
+    required.push(`node_modules/${name}/${manifest.main}`);
+  }
+  if (platformKey.startsWith("win32-")) {
+    required.push("node_modules/koffi/index.js", `node_modules/koffi/build/koffi/${platformKey.replace("-", "_")}/koffi.node`);
+  }
+  for (const file of required) {
+    const info = await stat(resolve(glmDir, file));
+    if (!info.isFile() || !info.size) throw new Error(`Agent 运行时文件无效: ${file}`);
+  }
+  await verifyContextEngineAssets(resolve(glmDir, "node_modules"), {
+    entryFile: resolve(glmDir, "zcode.cjs"),
+  });
+  const stagedNodeReplHostRoot = resolve(glmDir, "packages", "node-repl-host");
+  if (existsSync(stagedNodeReplHostRoot)) {
+    for (const relativePath of ["package.json", "dist/mcp/server.js"]) {
+      const info = await stat(resolve(stagedNodeReplHostRoot, relativePath));
+      if (!info.isFile() || !info.size) {
+        throw new Error(`Agent node-repl-host 运行时文件无效: ${relativePath}`);
+      }
+    }
+  }
+}
 
 export function resolveAgentBundlePaths({ repoRoot, platformKey }) {
   const glmDir = resolve(repoRoot, "packages", "desktop", "bundled-agents", platformKey, "glm");
@@ -66,80 +102,66 @@ export async function stageAgentBundle({ repoRoot, platformKey, log = console.lo
   }
   rmSync(glmDir, { recursive: true, force: true });
   mkdirSync(glmDir, { recursive: true });
-  copyFileSync(cliBundlePath, stagedBundlePath);
-  const meta = {
-    runtime: "electron-node",
-    entry: "zcode.cjs",
-    platform: platformKey,
-    source: AGENT_BUNDLE_SOURCE_RELATIVE,
-  };
-  writeFileSync(stagedMetaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
-  // node-repl-host 暂存（见 STAGED_NODE_REPL_HOST_ENTRIES 注释）：dist 缺失说明调用方
-  // 还没构建它（build-desktop-agent-cli 的 defaultBuildFilters 会先建再 stage），跳过
-  // 并留给打包链报错，不在共享实现里重复校验。
-  const nodeReplHostSource = resolve(repoRoot, "apps", "zcode-cli", "packages", "node-repl-host");
-  const nodeReplHostTarget = resolve(glmDir, "packages", "node-repl-host");
-  if (existsSync(resolve(nodeReplHostSource, "dist", "mcp", "server.js"))) {
-    mkdirSync(nodeReplHostTarget, { recursive: true });
-    for (const entry of STAGED_NODE_REPL_HOST_ENTRIES) {
-      const sourcePath = resolve(nodeReplHostSource, entry);
-      if (existsSync(sourcePath)) {
-        cpSync(sourcePath, resolve(nodeReplHostTarget, entry), { recursive: true });
+  try {
+    copyFileSync(cliBundlePath, stagedBundlePath);
+    // CLI 直接按入口相邻 provider/ 查找；Host 注入配置并不能覆盖每个独立 Worker。
+    mkdirSync(resolve(glmDir, "provider"), { recursive: true });
+    await copyFile(
+      resolve(dirname(cliBundlePath), "provider/zcode-builtin.json"),
+      resolve(glmDir, "provider/zcode-builtin.json"),
+    );
+    if (platformKey.startsWith("win32-")) {
+      // MCP 的 Job Object 在 zcode.cjs 中加载 koffi，看不到 CUA 插件私有的 node_modules。
+      stageKoffiIntoBundledAgents({
+        koffiPackageRoot: resolve(repoRoot, "apps/zcode-cli/packages/adapters"),
+        glmDir,
+        targetPlatform: { os: "win32", arch: platformKey.split("-")[1] },
+      });
+    }
+    const meta = {
+      runtime: "electron-node",
+      entry: "zcode.cjs",
+      platform: platformKey,
+      source: AGENT_BUNDLE_SOURCE_RELATIVE,
+    };
+    writeFileSync(stagedMetaPath, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
+    // node-repl-host 是独立 Agent runtime 的动态 MCP 入口；不能把缺失 dist 留给发布链路，
+    // 否则 dev staging 会成功但首启只消费旧 cache。源码包存在时，本轮必须有完整入口。
+    const nodeReplHostSource = resolve(repoRoot, "apps", "zcode-cli", "packages", "node-repl-host");
+    const nodeReplHostSourceEntry = resolve(nodeReplHostSource, "dist", "mcp", "server.js");
+    const nodeReplHostTarget = resolve(glmDir, "packages", "node-repl-host");
+    if (existsSync(nodeReplHostSource)) {
+      if (!existsSync(nodeReplHostSourceEntry)) {
+        throw new Error(`[stage:agent-bundle] node-repl-host runtime 源产物不存在：${nodeReplHostSourceEntry}`);
       }
+      mkdirSync(nodeReplHostTarget, { recursive: true });
+      for (const entry of STAGED_NODE_REPL_HOST_ENTRIES) {
+        const sourcePath = resolve(nodeReplHostSource, entry);
+        if (existsSync(sourcePath)) {
+          cpSync(sourcePath, resolve(nodeReplHostTarget, entry), { recursive: true });
+        }
+      }
+      log(`[stage:agent-bundle] staged node-repl-host runtime for dev self-seed`);
     }
-    log(`[stage:agent-bundle] staged node-repl-host runtime for dev self-seed`);
-  }
-  await stageCredentialKeyring({
-    sourceRoot: resolve(repoRoot, "packages/shared"),
-    targetRoot: glmDir,
-    platformKey,
-  });
-  // Context Engine 的纯 WASM 语法包不在 zcode.cjs 里：agent 从 resources/glm 启动时
-  // createRequire 必须能在同级 node_modules 找到运行时与 grammar wasm，否则符号索引静默降级。
-  // 仅裁剪并暂存 Context Engine 实际使用的 grammar 与最小 web-tree-sitter 运行时。
-  for (const packageName of ["web-tree-sitter", "@vscode/tree-sitter-wasm"]) {
-    const sourcePath = resolve(repoRoot, "node_modules", packageName);
-    if (!existsSync(sourcePath)) {
-      log(`[stage:agent-bundle] missing ${packageName}; context engine will fall back to text-only`);
-      continue;
-    }
-    const targetPath = resolve(glmDir, "node_modules", packageName);
-    stagePrunedRuntimePackage({
-      moduleName: packageName,
-      sourceModulePath: sourcePath,
-      targetModulePath: targetPath,
-      targetPlatformKey: platformKey,
-      stripSourcemaps: true,
+    await stageCredentialKeyring({
+      sourceRoot: resolve(repoRoot, "packages/shared"),
+      targetRoot: glmDir,
+      platformKey,
     });
+    // zcode.cjs 使用动态子路径，不能靠裸 import 扫描推导；缺件必须在分发前失败。
+    await stageContextEngineAssets({
+      contextEngineRoot: resolve(repoRoot, "packages/context-engine"),
+      nodeModulesDir: resolve(glmDir, "node_modules"),
+      stripSourcemaps: stripSourceMappingUrlComments,
+      entryFile: stagedBundlePath,
+    });
+    await verifyAgentRuntimeAssets(glmDir, platformKey);
+    log(`[stage:agent-bundle] staged context-engine wasm runtime`);
+    log(`[stage:agent-bundle] staged ${stagedBundlePath}`);
+    return { stagedBundlePath, stagedMetaPath };
+  } catch (error) {
+    // 该目录是一次性发行暂存区；任一资产失败都清空，避免下一轮误用半成品。
+    rmSync(glmDir, { recursive: true, force: true });
+    throw error;
   }
-  // dart/kotlin/swift/scala/lua 的 grammar 不在 @vscode 包里，随包 vendored（v3 M3）。
-  // 暂存成合成的 @zcode/context-engine-wasm 包，与 @vscode grammar 同级 node_modules，
-  // 运行时 `resolveVendoredGrammarWasm` 用同一条定位规则；缺失只降级为文本索引。
-  const vendoredWasmSource = resolve(repoRoot, "packages", "context-engine", "wasm");
-  if (existsSync(vendoredWasmSource)) {
-    const vendoredWasmTarget = resolve(
-      glmDir,
-      "node_modules",
-      CONTEXT_ENGINE_VENDORED_WASM_PACKAGE,
-    );
-    mkdirSync(vendoredWasmTarget, { recursive: true });
-    writeFileSync(
-      resolve(vendoredWasmTarget, "package.json"),
-      `${JSON.stringify({ name: CONTEXT_ENGINE_VENDORED_WASM_PACKAGE, private: true }, null, 2)}\n`,
-      "utf8",
-    );
-    let vendoredCopied = 0;
-    for (const fileName of CONTEXT_ENGINE_VENDORED_WASM_FILES) {
-      const sourcePath = resolve(vendoredWasmSource, fileName);
-      if (!existsSync(sourcePath)) continue;
-      copyFileSync(sourcePath, resolve(vendoredWasmTarget, fileName));
-      vendoredCopied += 1;
-    }
-    log(`[stage:agent-bundle] staged ${vendoredCopied} vendored context-engine grammars`);
-  } else {
-    log(`[stage:agent-bundle] missing packages/context-engine/wasm; dart/kotlin/swift/scala/lua will be text-only`);
-  }
-  log(`[stage:agent-bundle] staged context-engine wasm runtime`);
-  log(`[stage:agent-bundle] staged ${stagedBundlePath}`);
-  return { stagedBundlePath, stagedMetaPath };
 }

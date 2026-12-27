@@ -200,8 +200,12 @@ export interface ContextEngineRetrievalConfig {
 
 export interface ContextEngine {
   queryContext(input: ContextQueryInput): Promise<ContextQueryResult>;
-  getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult>;
-  traceReferences(input: ContextTraceReferencesInput): Promise<ContextTraceReferencesResult>;
+  // CLI 在进程内取消单次查询；信号不进共享 RPC DTO，也不撤销工作区的后台构建。
+  getRepoSymbolMap(input: RepoMapInput, signal?: AbortSignal): Promise<RepoMapResult>;
+  traceReferences(
+    input: ContextTraceReferencesInput,
+    signal?: AbortSignal,
+  ): Promise<ContextTraceReferencesResult>;
   queryLineage(input: ContextLineageQueryInput): Promise<ContextLineageQueryResult>;
   getStatus(workspacePath: string): ContextIndexStatus;
   getLineageStatus(workspacePath: string): {

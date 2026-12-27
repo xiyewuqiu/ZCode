@@ -829,3 +829,58 @@ recurring=false calendar cron
   无年份 cron 区分“陈旧时间”和“用户明确指定下一年”，因此保持 croner 的正常未来时间语义。
 - 正常安排在未来的一次性任务、`scheduleRule` 和循环任务不受该保护影响。
 - 派发、运行锁和结果回写仍由 scheduler / host 原链路完成，不新增第二套 timer。
+
+## 派发结果未知与 stale claim 恢复
+
+自动化派发不能把“没有收到 CronRunResult”解释成“Host 一定没有执行”。Host 可能已经创建目标 task、恢复会话、接受 prompt，随后才在回包前断线或退出；这类结果是未知事实，不能以 transient failure 自动重发同一个 `runId`，更不能为未绑定任务再次调用 `createTask()`。
+
+```text
+scheduler claim(runId)
+  -> Main 生成本次物理 deliveryId，只投递到匹配 workspace/source/task 的 Host
+  -> Host 可能创建/恢复 task 并经 CLI CommandInbox 接受 prompt
+  -> Host/Main/scheduler 任一段在 CronRunResult 前断线
+  -> result = unknown（不得猜测 automationId、不得换 Host、不得重放）
+```
+
+### 状态所有者与恢复规则
+
+- `AutomationRepo` 是 `automations.running/claimed_at` 与 `automation_runs.dispatch_status` 的唯一持久化 owner；scheduler 只持有内存中的在途路由，不复制 accepted-input 队列。
+- Host 回报成功或明确失败时，scheduler 使用原 `runId` 做幂等结算。Main 发现 Host 在途 delivery 丢失时只能上报 unknown；不能把断线伪装成 transient。
+- scheduler 仍在线并收到 unknown 时，可以把本轮 run 记为 `skipped` 并推进原计划；这不是 retry，也不创建新的补偿队列。
+- scheduler 或 Host 在结果前退出导致 schedule claim 变 stale 时，`AutomationRepo` 必须保守收口：无执行证据的本轮记为 `skipped` 并写入 unknown 原因，清除 `running/claimed_at`，将 active automation 标为 `failed` 并停用；paused automation 保持 paused。这样下一次启动不会重用原 `runId`，也不会把 stale claim 当成“安全未发送”。manual 失联只收口该轮和对应的锁，不改原计划、计数、退避或生命周期。
+- `releaseClaim` 只用于 owner 退出收口，也按 unknown 处理；不能把可能已投递的 claim 直接恢复为 `idle`。用户要再次执行必须显式使用失败任务的 restart/重新安排入口，由领域服务计算新的未来 `nextRunAt`；不得从旧草稿或旧 `runId` 自动重建命令。
+- CLI/runtime `CommandInbox` 仍是唯一 accepted-input authority。Host 不创建第二套命令队列；若未来需要确认 prompt 是否已接受，只能按原 command identity 查询 `commands/query`，unknown 不能转换成 rejected 或自动 replay。
+
+### 验收场景
+
+1. Host 在 `createTask` 或 `sendPrompt` 后于结果回包前退出：原 run 只出现一次，运行历史保留 unknown 原因，不产生第二个 task 或第二个 prompt admission。
+2. scheduler 进程在 claim 后退出：重启后的 stale recovery 将 run 收口为 `skipped`、automation 收口为 failed/paused，下一次扫描不再自动派发原 run。
+3. Host 返回明确 transient 且确认尚未开始副作用：才允许按既有退避策略重试；在途或结果未知不得进入 transient retry。
+4. 同一 `runId` 的迟到结果、重复结果和重连结果均不得覆盖已收口状态，也不得改投另一个 workspace、source 或 Host。
+
+### 认领、投递与取消的交错（G45）
+
+```text
+AutomationRepo: 计划锁 + 同 workspace 的 run 台账（同一事务）
+  -> scheduler: runId + attempts + requestSeq
+  -> Main: 选 Host -> 调用 postMessage（dispatchId + 原 Host）
+  -> Host: 复核当前认领 -> 创建/恢复 -> CommandInbox(inputId = runId)
+  -> Repo: ACK 或已持久化的执行证据 -> 只计一次；manual 仍持锁
+           首个真实终态（含 stopped）或明确未准入 -> 仅释放本轮 manual
+```
+
+- `workspaceIdentity?.trim() || workspacePath`、automation、trigger、原触发点、runId 必须一致。schedule 首认领与明确退避后的同轮重认领均在写事务内决定，重试还须匹配台账次数；重排不能覆盖在途计划锁。清理历史不能删除在途认领或待重试的凭据。Host 结果只更新已有台账，缺行、错归属及已删除的轮次不得补造。
+- 调用投递前取消与进入发送后失联分开处理。明确未发的 schedule 可按既有退避处理，manual 明确未发则记失败并释放本轮；进入发送后抛错、回执缺失、通道断开或关闭都不是未执行证明。关闭或撤销路由不等于取消 CLI 输入；只有相同 `inputId` 的真实停止才记 `stopped`。旧路由撤销须核对请求序号，不撤销后继投递。
+- schedule 回执与计数、解锁、退避或推进计划原子提交；结算时再次核对本次尝试。若 `running`、真实终态或会话已先落库，冲突失败或丢包不得改写成未派发、跳过或触发重试。manual 的执行证据也只计一次，迟到 ACK 仅可补本轮缺失的会话。已收口的 unknown 不因迟到回包重新开放。
+- 续租、解锁必须核对同一 manual run。ACK、无回执、写入失败、缺少权威台账、仅有定义或调用者传入的 workspace 都不能作为解锁依据。仅在明确派发失败、真实终态落库或该轮 stale 恢复后放锁。单个工作区的立即运行不代替全局轮询回收其它认领。桌面 continuous 与手机 replayable 均不增加输入队列或重放路径。
+
+以下为待执行的可重复验收。按事件顺序阻断/恢复投递，核对同一 run 的路由、创建会话和准入次数、历史与计划状态，不用固定等待判定执行事实。
+
+| 场景 | 操作与预期 |
+| --- | --- |
+| G45-1 | 同批两个到期项，首项准备失败或退出；逐项收口，未调用发送的项不留悬挂锁，已进入发送的项不得按未投递重发。 |
+| G45-2 | 明确 transient 后按退避再认领；注入上轮 ACK、撤销及错误 Host 的回包，均不命中新尝试。新尝试只投一次，保留已固定模型。 |
+| G45-3 | 发送时抛错、Host 断线或无 ACK 后重启；无重复建会话或准入。先写入执行证据再到失败或超时，保留真实结果、只计一次，不进入退避。 |
+| G45-4 | manual 排队后 ACK、停止、迟到 running/失败/ACK 任意交错；终态不回退，旧心跳和旧释放不碰后继。manual 失联不改变原计划或其它 workspace。 |
+| G45-5 | 同路径不同 identity、删除历史与终态并发、在途计划被重排；错归属写回无效，不补建已删行，不丢认领；先暂停再 ACK 不重新启用。 |
+

@@ -1,5 +1,7 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { databaseStartupErrorDetails } from "@zcode/shared";
 import { yieldToEventLoop } from "./async.js";
-import type { ContextSqliteStore, UpsertFilePayload } from "./sqliteStore.js";
+import { SQLITE_BUSY_TIMEOUT_MS, type ContextSqliteStore, type UpsertFilePayload } from "./sqliteStore.js";
 
 /**
  * 索引写入的分批提交器（增量与全量共用）。
@@ -8,25 +10,20 @@ import type { ContextSqliteStore, UpsertFilePayload } from "./sqliteStore.js";
  * 实测一次工具触发的大改动（40 个大文件）单事务要 14.7s，期间定时器最长停
  * 1425ms，用户感受是「编辑完文件发消息界面卡住」。
  *
- * 另一个后果是写锁：单事务一旦超过 busy_timeout(5000)，共用同一个
- * context-v2.sqlite 的另一端（Host 与 Agent 共用索引库）就会抛 SQLITE_BUSY，
- * 而 CLI 侧的调用点把它 catch 成 undefined —— 索引更新静默丢失。
- * 分批把单事务压到秒级以下，这个窗口基本消失。
+ * Host 与 Agent 还会争用同一份 WAL。短暂等锁失败只在未执行任何批内 SQL 时异步重试；
+ * 沿用原来的五秒总预算，但每次让出事件循环给暂停、取消和关闭，不同步卡住五秒。
  */
 
+const BATCH_LOCK_BUDGET_MS = 5_000;
+const BATCH_LOCK_RETRY_MS = 25;
 const STORE_WRITE_BATCH_SIZE = 40;
 /**
  * 增量写入的批次上限——按**内容量**而不是文件数切分。
  *
  * 为什么不能只看文件数：实测每文件 20 chunk × 100KB 时，40 文件一批的单事务
- * 要 9.2 秒，稳定超过 busy_timeout(5000)，而同一批里若换成 20 个 1KB 小文件
+ * 要 9.2 秒，稳定超过整批的等锁预算，而同一批里若换成 20 个 1KB 小文件
  * 只需几十毫秒。文件数不是成本，chunk 数与正文字节才是。
- *
- * 实测（80 文件 × 20 chunk × 100KB）最大单事务耗时：
- *   文件数 batch=40 -> 9212ms  ❌ 超 busy_timeout
- *   文件数 batch=10 -> 4848ms  ✅
- *   文件数 batch= 4 -> 1436ms  ✅
- *   按 chunk 数封顶 80 -> 与 batch=4 同量级，且不受单文件大小影响
+ * 单文件不可拆；超出切片预算时让它独占事务。
  */
 const STORE_WRITE_MAX_CHUNKS_PER_BATCH = 80;
 const WAL_CHECKPOINT_BATCH_INTERVAL = 25;
@@ -42,6 +39,8 @@ export interface CommitFileWritesInput {
   existingPaths: ReadonlySet<string>;
   /** pause/cancel/dispose 的协作检查点；返回 true 时立即停止后续批次。 */
   shouldStop: () => boolean;
+  /** 当前持久运行代校验；写事务 BEGIN 后和 COMMIT 前还会再次复核。 */
+  isCurrent?: () => boolean;
   /** 每 N 个写入批次触发一次的进度回调（通常是状态广播）。 */
   onCheckpoint?: () => void;
 }
@@ -55,58 +54,95 @@ export interface CommitFileWritesInput {
 export async function commitFileWritesInBatches(
   input: CommitFileWritesInput,
 ): Promise<boolean> {
-  const { store, touchedMtimes, toDelete, toUpsert, existingPaths, shouldStop } = input;
+  return createFileBatchWriter()(input);
+}
 
-  for (let i = 0; i < touchedMtimes.length; i += STORE_WRITE_BATCH_SIZE * 5) {
-    if (shouldStop()) return false;
-    const slice = touchedMtimes.slice(i, i + STORE_WRITE_BATCH_SIZE * 5);
-    store.runTransaction(() => {
-      for (const item of slice) {
-        store.touchFileMtime(item.filePath, item.mtimeMs);
+async function writeBatch(store: ContextSqliteStore, active: () => boolean, write: () => void): Promise<boolean> {
+  const deadline = performance.now() + BATCH_LOCK_BUDGET_MS;
+  let entered = false;
+  while (active()) {
+    try {
+      store.runTransaction(() => {
+        entered = true;
+        write();
+      }, active);
+      return true;
+    } catch (error) {
+      // 回调、提交或回滚一旦开始就绝不重放，包括恰好带有 BUSY 码的业务错误。
+      if (entered) throw error;
+      const { sqliteCode } = databaseStartupErrorDetails(error);
+      const primary = sqliteCode === undefined ? undefined : sqliteCode & 0xff;
+      if (primary !== 5 && primary !== 6) throw error;
+      if (!active()) return false;
+      if (performance.now() + BATCH_LOCK_RETRY_MS + SQLITE_BUSY_TIMEOUT_MS > deadline) throw error;
+      await delay(BATCH_LOCK_RETRY_MS);
+      if (performance.now() + SQLITE_BUSY_TIMEOUT_MS > deadline) {
+        if (!active()) return false;
+        throw error;
       }
-    });
-    await yieldToEventLoop();
+    }
   }
+  return false;
+}
 
-  for (let i = 0; i < toDelete.length; i += STORE_WRITE_BATCH_SIZE) {
-    if (shouldStop()) return false;
-    const slice = toDelete.slice(i, i + STORE_WRITE_BATCH_SIZE);
-    store.runTransaction(() => {
-      for (const delPath of slice) store.deleteFileFtsAndRows(delPath);
-    });
-    await yieldToEventLoop();
-  }
-
+/** 全量扫描分窗交付解析结果，WAL 计数仍属于本轮写入，不能随每个窗口归零。 */
+export function createFileBatchWriter() {
   let writeBatchCount = 0;
-  for (let i = 0; i < toUpsert.length; ) {
-    if (shouldStop()) return false;
-    // 按 chunk 数累加切批：单文件也可能一次带进上千 chunk，
-    // 只看文件数会让一个大文件独自顶穿 busy_timeout。
-    let chunkBudget = 0;
-    let end = i;
-    while (end < toUpsert.length && end - i < STORE_WRITE_BATCH_SIZE) {
-      const chunks = toUpsert[end]?.chunks.length ?? 1;
-      if (end > i && chunkBudget + chunks > STORE_WRITE_MAX_CHUNKS_PER_BATCH) break;
-      chunkBudget += chunks;
-      end += 1;
+  return async (input: CommitFileWritesInput): Promise<boolean> => {
+    const { store, touchedMtimes, toDelete, toUpsert, existingPaths } = input;
+    // 运行令牌和持久代可以独立失效。锁内撤销须回滚并上抛 index_generation_changed，
+    // 只有事务之间收到的停止信号才返回 false；不能把事务失败伪装成已提交后正常退出。
+    const active = () => !input.shouldStop() && (!input.isCurrent || input.isCurrent() === true);
+    const mtimeBatchSize = STORE_WRITE_BATCH_SIZE * 5;
+    for (let i = 0; i < touchedMtimes.length; i += mtimeBatchSize) {
+      const slice = touchedMtimes.slice(i, i + mtimeBatchSize);
+      const committed = await writeBatch(store, active, () => {
+        for (const item of slice) store.touchFileMtime(item.filePath, item.mtimeMs);
+      });
+      if (!committed) return false;
+      await yieldToEventLoop();
     }
-    if (end === i) end = i + 1;
-    const slice = toUpsert.slice(i, end);
-    i = end;
-    store.runTransaction(() => {
-      for (const payload of slice) {
-        store.upsertFileInTransaction(payload, {
-          skipDelete: !existingPaths.has(payload.meta.filePath),
-        });
-      }
-    });
-    writeBatchCount += 1;
-    if (writeBatchCount % WAL_CHECKPOINT_BATCH_INTERVAL === 0) {
-      store.checkpointWal("PASSIVE");
-      input.onCheckpoint?.();
-    }
-    await yieldToEventLoop();
-  }
 
-  return true;
+    for (let i = 0; i < toDelete.length; i += STORE_WRITE_BATCH_SIZE) {
+      const slice = toDelete.slice(i, i + STORE_WRITE_BATCH_SIZE);
+      const committed = await writeBatch(store, active, () => {
+        for (const delPath of slice) store.deleteFileFtsAndRows(delPath);
+      });
+      if (!committed) return false;
+      await yieldToEventLoop();
+    }
+
+    for (let i = 0; i < toUpsert.length; ) {
+      if (!active()) return false;
+      // 文件是最小原子单元；超预算的单文件独占一批，不能拆开 FTS 和对应的文件行。
+      let chunkBudget = 0;
+      let end = i;
+      while (end < toUpsert.length && end - i < STORE_WRITE_BATCH_SIZE) {
+        const chunks = toUpsert[end]!.chunks.length;
+        if (end > i && chunkBudget + chunks > STORE_WRITE_MAX_CHUNKS_PER_BATCH) break;
+        chunkBudget += chunks;
+        end += 1;
+      }
+      const slice = toUpsert.slice(i, end);
+      i = end;
+      const committed = await writeBatch(store, active, () => {
+        for (const payload of slice) {
+          store.upsertFileInTransaction(payload, {
+            skipDelete: !existingPaths.has(payload.meta.filePath),
+          });
+        }
+      });
+      if (!committed) return false;
+      writeBatchCount += 1;
+      if (writeBatchCount % WAL_CHECKPOINT_BATCH_INTERVAL === 0) {
+        // checkpoint 独立于写事务；store 复核授权，回调发布前还要复核本代。
+        if (!active()) return false;
+        store.checkpointWal("PASSIVE", active);
+        if (!active()) return false;
+        input.onCheckpoint?.();
+      }
+      await yieldToEventLoop();
+    }
+    return active();
+  };
 }

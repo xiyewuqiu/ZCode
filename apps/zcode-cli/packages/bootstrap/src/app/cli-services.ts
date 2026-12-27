@@ -1,21 +1,32 @@
+import { relative } from "node:path";
+import { getIndexEnablementId } from "@zcode/context-engine";
 import type { Logger } from "@zcode/contracts";
-import { getContextEngine, isContextIndexDisabledError } from "@zcode/core";
-import type { ContextStatusSnapshot, PromptEnhanceRequest, PromptEnhanceStreamEvent } from "@zcode/shared";
+import {
+  isRemoteWorkspaceIdentity,
+  type ContextStatusSnapshot,
+  type PromptEnhanceRequest,
+  type PromptEnhanceStreamEvent,
+} from "@zcode/shared";
+import { resolveSharedContextIndexRootDir } from "@zcode/shared/node";
+import {
+  getContextEngine,
+  isContextIndexDisabledError,
+  isContextIndexEnabledForWorkspace,
+  peekContextEngine,
+} from "@zcode/core";
 
 type ContextEngineLike = ReturnType<typeof getContextEngine>;
 
-/**
- * 索引未启用（v3 M4 默认关闭）时的零值快照。
- *
- * 为什么不抛错：TUI 底栏只是装饰，抛错会被静默吞掉，用户只看到状态条消失；
- * 返回 `indexEnabled: false` 才能显示「索引：未启用」并解释为什么没有计数。
- */
-function disabledContextIndexStatus(workspacePath: string): ContextStatusSnapshot {
+// 未启用和已启用但没有驻留引擎时都不打开 SQLite；开关与完成代是两件事。
+function idleContextIndexStatus(workspacePath: string): ContextStatusSnapshot {
   return {
     workspacePath,
-    indexEnabled: false,
     ready: false,
+    readyChannels: { fts: false, symbols: false, vectors: false, graph: false },
     indexing: false,
+    // 冷读没有当前进程的监听或补算队列；不能复用上一份活动快照的标志。
+    vectorIndexing: false,
+    watching: false,
     fileCount: 0,
     symbolCount: 0,
     lastIndexedAt: null,
@@ -50,6 +61,11 @@ export interface CliPromptEnhancerService {
 export interface CliContextService {
   getStatus(workspacePath: string): Promise<ContextStatusSnapshot>;
   refresh(workspacePath: string): Promise<ContextStatusSnapshot>;
+  /** v3：只读批量状态；不创建引擎、不打开 SQLite。 */
+  listIndexStatuses?(
+    workspacePaths: readonly string[],
+    options?: { startIndexing?: boolean },
+  ): Promise<ContextStatusSnapshot[]>;
 }
 
 export interface CliServices {
@@ -60,7 +76,12 @@ export interface CliServices {
 
 export interface CreateCliServicesInput {
   workspacePath: string;
-  /** 项目记忆根；core 的缓存目录优先落在该目录下（缺省退回数据根）。 */
+  /** 只关联启动工作区；连接 ID 不作索引持久键。 */
+  workspaceIdentity?: string;
+  remoteSessionId?: string;
+  /** 与 CLI 工具和 Prompt Enhancer 共享的完整索引根。 */
+  contextIndexRoot?: string;
+  /** @deprecated 仅保留旧调用的类型兼容；项目记忆目录不决定 TUI 索引根。 */
   memoryRoot?: string;
   logger?: Logger;
   /**
@@ -69,8 +90,8 @@ export interface CreateCliServicesInput {
    */
   promptEnhancerService?: CliPromptEnhancerService;
   /**
-   * 服务工厂已经拥有的 ContextEngine；传入即复用，不再查询 core 注册表。
-   * 生命周期归调用方。
+   * 服务工厂为启动工作区持有的 ContextEngine；不得借给其他工作区，也不能绕过开关。
+   * 生命周期归调用方。独立实现还须自行在异步写入前复核授权，组合根只控制借用和快照发布。
    */
   contextEngine?: ContextEngineLike;
 }
@@ -78,17 +99,60 @@ export interface CreateCliServicesInput {
 /**
  * 创建 CLI/TUI 的共享服务访问器。
  *
- * ContextEngine 本身是懒建的：`getContextEngine` 第一次调用才创建实例并扫描；
- * 这里不在启动路径上触发索引，也不等待任何文件 IO。
+ * 普通启动不读开关、不建引擎；只有显式注入已有引擎时才在绑定时读取它的授权代。
  */
 export function createCliServices(input: CreateCliServicesInput): CliServices {
-  const getEngine = (): ContextEngineLike =>
-    input.contextEngine ??
-    getContextEngine({
-      workspaceRoot: input.workspacePath,
-      ...(input.memoryRoot ? { memoryRoot: input.memoryRoot } : {}),
-      ...(input.logger ? { logger: input.logger } : {}),
+  const contextIndexRoot = resolveSharedContextIndexRootDir({
+    contextIndexRoot: input.contextIndexRoot,
+  });
+  const { workspacePath: startupPath, contextEngine, logger } = input;
+  const identity = input.workspaceIdentity?.trim() || undefined;
+  const remoteSessionId = input.remoteSessionId?.trim() || undefined;
+  // 只看 enabled 会让关闭前注入的实例在重新启用时复活。固定绑定时的代号，永不替旧实例续期。
+  const injection = contextEngine && !isRemoteWorkspaceIdentity(startupPath.trim())
+    ? { engine: contextEngine, enablementId: getIndexEnablementId(contextIndexRoot, startupPath) }
+    : undefined;
+  const targetFor = (workspacePath: string) => {
+    // 只有无身份的本地路径可以按本机规则比较；Windows 的 relative 会折叠远端路径大小写。
+    // 批读其他路径不能借启动工作区的身份或注入实例，也不能丢掉所属 Host 的连接代。
+    const bound = workspacePath === startupPath || (
+      !identity && !remoteSessionId && Boolean(startupPath.trim()) && relative(startupPath, workspacePath) === ""
+    );
+    const workspaceIdentity = bound ? identity : undefined;
+    const context = { workspaceRoot: workspacePath, workspaceIdentity, remoteSessionId, contextIndexRoot, logger };
+    const peek = () => peekContextEngine(context, bound ? injection : undefined);
+    const snapshot = (enabled: boolean, status?: ContextStatusSnapshot): ContextStatusSnapshot => ({
+      ...(status ?? idleContextIndexStatus(workspacePath)),
+      workspacePath,
+      ...(workspaceIdentity ? { workspaceIdentity } : {}),
+      indexEnabled: enabled,
     });
+    const cold = () => snapshot(isContextIndexEnabledForWorkspace(context));
+    return { context, peek, snapshot, cold };
+  };
+
+  const readStatus = (workspacePath: string): ContextStatusSnapshot => {
+    const { context, peek, snapshot, cold } = targetFor(workspacePath);
+    const engine = peek();
+    if (!engine) return cold();
+    try {
+      const status = engine.getStatus(workspacePath);
+      // 不能把异主或换代的快照改挂到当前行；不为补状态创建替代引擎。
+      const reportedIdentity = status.workspaceIdentity?.trim();
+      const samePath = status.workspacePath === workspacePath || (
+        !remoteSessionId && !isRemoteWorkspaceIdentity(context.workspaceIdentity ?? "") &&
+        relative(status.workspacePath, workspacePath) === ""
+      );
+      if (!samePath || (reportedIdentity && reportedIdentity !== (context.workspaceIdentity || workspacePath))) {
+        return cold();
+      }
+      return peek() === engine ? snapshot(true, status) : cold();
+    } catch (error) {
+      if (isContextIndexDisabledError(error)) return snapshot(false);
+      if (peek() !== engine) return cold();
+      throw error;
+    }
+  };
 
   return {
     ...(input.promptEnhancerService
@@ -96,28 +160,29 @@ export function createCliServices(input: CreateCliServicesInput): CliServices {
       : {}),
     contextService: {
       async getStatus(workspacePath: string): Promise<ContextStatusSnapshot> {
-        try {
-          return getEngine().getStatus(workspacePath);
-        } catch (error) {
-          // 默认关闭是产品事实，不是故障：返回「未启用」快照，别让底栏静默消失。
-          if (isContextIndexDisabledError(error)) {
-            return disabledContextIndexStatus(workspacePath);
-          }
-          throw error;
-        }
+        return readStatus(workspacePath);
+      },
+      async listIndexStatuses(
+        workspacePaths: readonly string[],
+        _options?: { startIndexing?: boolean },
+      ): Promise<ContextStatusSnapshot[]> {
+        // CLI/TUI 只读批量面永远不接受 startIndexing，显式建库仍走 refresh/工具调用。
+        return workspacePaths.map(readStatus);
       },
       async refresh(workspacePath: string): Promise<ContextStatusSnapshot> {
+        const { context, peek, snapshot } = targetFor(workspacePath);
+        let engine: ContextEngineLike | undefined;
         try {
-          const engine = getEngine();
+          // 注入和普通驻留引用都经过同一准入；只有显式刷新允许在已启用时补建当前代。
+          engine = peek() ?? getContextEngine(context);
           await engine.refresh(workspacePath);
-          return engine.getStatus(workspacePath);
         } catch (error) {
-          // 未启用时 refresh 也不得建库：直接回未启用，调用方不会误以为重建成功。
-          if (isContextIndexDisabledError(error)) {
-            return disabledContextIndexStatus(workspacePath);
-          }
-          throw error;
+          if (isContextIndexDisabledError(error)) return snapshot(false);
+          // 旧代的中断不能覆盖新状态；仍属当前代的真实错误继续向上报告。
+          if (!engine || peek() === engine) throw error;
         }
+        // 刷新期间可能关闭或换代；只读新的状态，不重放写命令。
+        return readStatus(workspacePath);
       },
     },
   };

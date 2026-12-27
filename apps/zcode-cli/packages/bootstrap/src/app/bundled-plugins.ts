@@ -98,16 +98,28 @@ type SeaModule = typeof import("node:sea");
 
 const SOURCE_REBUILD_LIMIT = 3;
 // admission 只提供资源互斥；成功描述由注入的进程 owner 持有，不放进会话或全局缓存。
-const pendingSeeds = new Map<string, Promise<unknown>>();
+const pendingSeeds = new Map<string, Set<() => void>>();
 interface PreparationInput {
   logger?: Logger;
   storageRoot: string;
 }
+type FailedSeeds = readonly Readonly<OfficialPluginDefinition>[];
+
+// 同根等待者拿到同一份结果；不能让某个调用方改写另一个会话的回退候选或全局官方定义。
+function freezeSeedSnapshot<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) freezeSeedSnapshot(child);
+  }
+  return value;
+}
+
 export interface OfficialPluginPreparation {
   readonly signal: AbortSignal;
   readonly startupDegraded: boolean;
   resolvePlugins(resolve: () => Promise<PluginLoadOutcome>): Promise<PluginLoadOutcome>;
-  prepare(input: PreparationInput): Promise<OfficialPluginDefinition[]>;
+  /** 同根在途调用返回同一个任务；启用预算时超时拒绝，不把未完成的 seed 伪装成成功。 */
+  prepare(input: PreparationInput): Promise<FailedSeeds>;
   invalidate(): void;
   dispose(): Promise<void>;
 }
@@ -117,8 +129,10 @@ export function createOfficialPluginPreparation(options?: {
   onDegraded?: () => void;
 }): OfficialPluginPreparation {
   const completed = new Map<string, { signature: string; facts: string }>();
-  const pending = new Set<Promise<OfficialPluginDefinition[]>>();
+  type SeedTask = Promise<FailedSeeds>;
+  const pending = new Map<string, { work: SeedTask; ready: SeedTask }>();
   const controller = new AbortController();
+  const { signal } = controller;
   let revision = 0;
   const startup = options
     ? createPluginStartupBudget({
@@ -126,68 +140,76 @@ export function createOfficialPluginPreparation(options?: {
         onTimeout(reason) {
           revision += 1;
           completed.clear();
+          // 超时后不再调度复制或重试。已进入的 replaceSeedRoot 自行屏蔽取消，完成提交或回滚。
           controller.abort(reason);
           options.onDegraded?.();
         },
       })
     : undefined;
+  let disposed = false;
   return {
-    signal: controller.signal,
+    signal,
     get startupDegraded() {
       return startup?.degraded ?? false;
     },
     async resolvePlugins(resolve) {
-      return startup ? await startup.resolvePlugins(resolve) : await resolve();
+      if (startup) return startup.resolvePlugins(resolve);
+      signal.throwIfAborted();
+      const outcome = await resolve();
+      signal.throwIfAborted();
+      return outcome;
     },
     prepare(input) {
-      if (controller.signal.aborted) return Promise.reject(controller.signal.reason);
-      const run = withSeedAdmission(input.storageRoot, async (key) => {
+      if (disposed)
+        return Promise.reject(Object.assign(new Error("Plugin preparation is disposed"), { name: "AbortError" }));
+      if (signal.aborted) return Promise.reject(signal.reason);
+      // 同一 owner、同一 storage root 只允许一条 seed 任务；会话发现等待该任务，不能再次初始化。
+      const root = resolve(input.storageRoot);
+      const active = pending.get(root);
+      if (active) return active.ready;
+      const seedInput = { storageRoot: root, logger: input.logger };
+      const prepareRoot = async (key: string): SeedTask => {
         let lockDeadlineAt: number | undefined;
         let lastSourceError: unknown;
         for (let attempt = 0; attempt < SOURCE_REBUILD_LIMIT; attempt += 1) {
-          controller.signal.throwIfAborted();
+          signal.throwIfAborted();
           try {
             const startedRevision = revision;
-            const source = await resolveSeedSource(controller.signal);
-            controller.signal.throwIfAborted();
+            const source = await resolveSeedSource(signal);
+            signal.throwIfAborted();
             if (!source) {
               completed.delete(key);
-              return [];
+              return Object.freeze([]);
             }
-            const signature = preparationSignature(input.storageRoot, source);
-            const paths = preparationPaths(input.storageRoot, source);
+            const signature = preparationSignature(root, source);
+            const paths = preparationPaths(root, source);
             const previous = completed.get(key);
             const facts = previous ? await readOfficialPluginFileFacts(paths) : undefined;
+            signal.throwIfAborted();
             const reusable =
               previous?.signature === signature && facts !== undefined && previous.facts === facts;
             completed.delete(key);
             lockDeadlineAt ??= Date.now() + SEED_LOCK_TOTAL_BUDGET_MS;
             const failedSeeds = reusable
               ? []
-              : await prepareBundledOfficialPlugins(
-                  input,
-                  source,
-                  controller.signal,
-                  lockDeadlineAt,
-                );
-            controller.signal.throwIfAborted();
-            // 命中时保留首次校验基准，避免把期间的外部改写误记为已准备成功。
+              : await prepareBundledOfficialPlugins(seedInput, source, signal, lockDeadlineAt);
+            signal.throwIfAborted();
             const preparedFacts = reusable ? facts : await readOfficialPluginFileFacts(paths);
-            const current = await resolveSeedSource(controller.signal);
-            controller.signal.throwIfAborted();
-            // 必须在 admission 内复核；失效和持续外部改写不能让旧结果离开边界。
-            if (
-              startedRevision !== revision ||
-              !current ||
-              signature !== preparationSignature(input.storageRoot, current) ||
-              preparedFacts !== (await readOfficialPluginFileFacts(paths))
-            )
-              continue;
+            signal.throwIfAborted();
+            const current = await resolveSeedSource(signal);
+            signal.throwIfAborted();
+            if (!current || signature !== preparationSignature(root, current)) continue;
+            // 最后一次 stat 期间仍会收到 invalidate/dispose。必须在最后一个 await 之后复核，
+            // 否则已清除的成功描述会被旧任务写回，加入同一任务的会话也会收到过期结果。
+            const currentFacts = await readOfficialPluginFileFacts(paths);
+            signal.throwIfAborted();
+            if (startedRevision !== revision || preparedFacts !== currentFacts) continue;
             if (failedSeeds.length === 0 && preparedFacts !== undefined)
               completed.set(key, { signature, facts: preparedFacts });
-            return failedSeeds;
+            return failedSeeds.length ? freezeSeedSnapshot(structuredClone(failedSeeds)) : Object.freeze([]);
           } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ZCODE_PLUGIN_SOURCES_CHANGED")
+            signal.throwIfAborted();
+            if ((error as NodeJS.ErrnoException | undefined)?.code !== "ZCODE_PLUGIN_SOURCES_CHANGED")
               throw error;
             lastSourceError = error;
             continue;
@@ -196,40 +218,93 @@ export function createOfficialPluginPreparation(options?: {
         throw Object.assign(new Error("Plugin seed sources changed", { cause: lastSourceError }), {
           code: "ZCODE_PLUGIN_SOURCES_CHANGED",
         });
+      };
+      // 先登记预算与共享等待，再进入 mkdir/realpath 和跨 owner 排队。首个调用若直接返回
+      // work，就会绕过截止时间，并让没有加入者的 ready 拒绝无人处理。
+      const work = Promise.resolve().then(() => withSeedAdmission(root, signal, prepareRoot));
+      const ready = startup
+        ? startup.resolvePlugins(async () => {
+            await work;
+            return {
+              commandRoots: [],
+              diagnostics: [],
+              hooks: {},
+              mcpServers: {},
+              plugins: [],
+              skillRoots: [],
+            };
+          }).then(() => {
+            signal.throwIfAborted();
+            return work;
+          })
+        : work;
+      pending.set(root, { work, ready });
+      const release = () => {
+        if (pending.get(root)?.work === work) pending.delete(root);
+      };
+      void ready.then(release, () => {
+        // 超时/关闭可以先结束等待，但不能让 dispose 漏掉仍在释放目录锁的实际工作。
+        if (signal.aborted) void work.then(release, release);
+        else release();
       });
-      pending.add(run);
-      void run.then(
-        () => pending.delete(run),
-        () => pending.delete(run),
-      );
-      return run;
+      return ready;
     },
     invalidate() {
       revision += 1;
       completed.clear();
     },
     async dispose() {
-      controller.abort();
-      startup?.dispose(controller.signal.reason);
-      completed.clear();
-      await Promise.allSettled(pending);
+      if (!disposed) {
+        disposed = true;
+        controller.abort();
+        startup?.dispose(signal.reason);
+        completed.clear();
+      }
+      await Promise.allSettled(Array.from(pending.values(), ({ work }) => work));
     },
   };
 }
 
 async function withSeedAdmission<T>(
   storageRoot: string,
+  signal: AbortSignal,
   operation: (key: string) => Promise<T>,
 ): Promise<T> {
+  signal.throwIfAborted();
   await mkdir(storageRoot, { recursive: true });
+  signal.throwIfAborted();
   const key = await realpath(storageRoot);
-  const previous = pendingSeeds.get(key) ?? Promise.resolve();
-  const run = previous.catch(() => undefined).then(() => operation(key));
-  pendingSeeds.set(key, run);
+  signal.throwIfAborted();
+
+  // 旧的 Promise 链让排队者的 dispose 也等前一个 owner 的磁盘事务。按真实目录排队，
+  // 取消只摘掉自己的等待项；拿到准入后则必须等本次提交/回滚真正结束才能交棒。
+  const queue = pendingSeeds.get(key) ?? new Set<() => void>();
+  if (pendingSeeds.has(key)) {
+    const slot = Promise.withResolvers<void>();
+    const cancel = () => {
+      if (queue.delete(slot.resolve)) slot.reject(signal.reason);
+    };
+    queue.add(slot.resolve);
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      await slot.promise;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
+  } else {
+    pendingSeeds.set(key, queue);
+  }
   try {
-    return await run;
+    // 交棒和等待者恢复之间也能发生取消，此时仍由已接棒者唤醒下一项。
+    signal.throwIfAborted();
+    return await operation(key);
   } finally {
-    if (pendingSeeds.get(key) === run) pendingSeeds.delete(key);
+    const next = queue.values().next();
+    if (next.done) pendingSeeds.delete(key);
+    else {
+      queue.delete(next.value);
+      next.value();
+    }
   }
 }
 
@@ -315,8 +390,9 @@ async function prepareBundledOfficialPlugins(
           if (!manifestFile)
             throw new Error(`Bundled plugin manifest is missing: ${plugin.definition.name}`);
           const sourceManifestContents = (
-            await readSeedFileBytes(source, plugin, manifestFile)
+            await readSeedFileBytes(source, plugin, manifestFile, signal)
           ).toString("utf8");
+          signal?.throwIfAborted();
           // 桌面会并发预热多个 workspace Agent；复制插件资源时，
           // 多进程会互删 target 并在 Windows rename 时触发 EPERM。拿锁后必须二次检查，
           // 让等待者直接复用首个进程已经提交的完整缓存。
@@ -333,9 +409,9 @@ async function prepareBundledOfficialPlugins(
 
           const temporaryRoot = `${targetRoot}.tmp-${process.pid}-${Date.now()}`;
           await removeOfficialPluginCacheDirectory(temporaryRoot, retryBudget);
-          await mkdir(temporaryRoot, { recursive: true });
-
+          signal?.throwIfAborted();
           try {
+            await mkdir(temporaryRoot, { recursive: true });
             const files: OfficialPluginSeedFile[] =
               source.kind === "filesystem" && plugin.rootPath
                 ? await collectOfficialPluginSourceFiles(
@@ -369,11 +445,12 @@ async function prepareBundledOfficialPlugins(
 
             signal?.throwIfAborted();
             // 延后枚举后，源入口可能在检查与复制之间消失；不能给残缺目录写成功 marker。
-            if (!(await isSeedUsable(temporaryRoot, plugin.definition))) {
+            if (!(await isSeedUsable(temporaryRoot, plugin.definition, signal))) {
               throw Object.assign(new Error("Plugin seed source became incomplete"), {
                 code: "ZCODE_PLUGIN_SOURCES_CHANGED",
               });
             }
+            signal?.throwIfAborted();
             await writeFile(
               join(temporaryRoot, SEED_MARKER_FILE),
               JSON.stringify(seedMarker(source, plugin), null, 2),
@@ -389,11 +466,15 @@ async function prepareBundledOfficialPlugins(
             });
           } catch (error) {
             try {
-              // 预算超时也必须清理候选目录；业务 signal 已中止时仍要执行 rm 和有界重试。
-              const cleanupBudget = { ...retryBudget, signal: undefined, sleep: delay };
-              await removeOfficialPluginCacheDirectory(temporaryRoot, cleanupBudget);
-            } catch {
-              // 临时目录清理失败不能覆盖真正的 seed 错误；目录名唯一，不会污染后续加载。
+              // 慢盘上复制预算往往已经用尽，不能把过期截止时间和已取消的 signal 借给清理。
+              await removeOfficialPluginCacheDirectory(temporaryRoot, createOfficialPluginCacheRetryBudget());
+            } catch (cleanupError) {
+              // 保留原始失败，同时让临时目录残留可诊断。
+              input.logger?.warn("Official plugin seed cleanup failed", {
+                event: "bootstrap.official_plugin_cache.cleanup_failed",
+                pluginId,
+                errorCode: (cleanupError as NodeJS.ErrnoException | undefined)?.code,
+              });
             }
             throw error;
           }
@@ -455,25 +536,34 @@ export async function resolveOfficialPluginRoots(input: {
   suppressedBuiltins?: ReadonlySet<string>;
   preparation?: OfficialPluginPreparation;
 }): Promise<string[]> {
-  const failedSeeds = await (input.preparation ?? createOfficialPluginPreparation()).prepare({
-    logger: input.logger,
-    storageRoot: input.storageRoot,
-  });
-  input.preparation?.signal.throwIfAborted();
+  const preparation = input.preparation ?? createOfficialPluginPreparation();
+  const { signal } = preparation;
+  try {
+    signal.throwIfAborted();
+    const failedSeeds = await preparation.prepare({
+      logger: input.logger,
+      storageRoot: input.storageRoot,
+    });
+    signal.throwIfAborted();
 
-  const fallbackRoots: string[] = [];
-  for (const definition of failedSeeds) {
-    // Android 0.1.0 可从工作区执行假工具；安全更新失败时不能重新激活旧缓存。
-    if (definition.name === "android-emulator") continue;
-    // CUA 的 frame contract 随 wrapper 与 producer 原子升级。加载旧版本
-    // cache 会把旧 block 布局接到新 consumer 上；当前 cache 不可用时宁可不注册 CUA。
-    if (`${definition.name}@${OFFICIAL_PLUGIN_MARKETPLACE}` === ZCODE_CUA_OFFICIAL_PLUGIN_ID) {
-      continue;
+    const fallbackRoots: string[] = [];
+    for (const definition of failedSeeds) {
+      // Android 0.1.0 可从工作区执行假工具；安全更新失败时不能重新激活旧缓存。
+      if (definition.name === "android-emulator") continue;
+      // CUA 的 frame contract 随 wrapper 与 producer 原子升级。加载旧版本
+      // cache 会把旧 block 布局接到新 consumer 上；当前 cache 不可用时宁可不注册 CUA。
+      if (`${definition.name}@${OFFICIAL_PLUGIN_MARKETPLACE}` === ZCODE_CUA_OFFICIAL_PLUGIN_ID) {
+        continue;
+      }
+      const fallbackRoot = await findUsableOfficialPluginFallback(input.storageRoot, definition, signal);
+      signal.throwIfAborted();
+      if (fallbackRoot) fallbackRoots.push(fallbackRoot);
     }
-    const fallbackRoot = await findUsableOfficialPluginFallback(input.storageRoot, definition);
-    if (fallbackRoot) fallbackRoots.push(fallbackRoot);
+    return [...new Set([...(input.extraRoots ?? []), ...fallbackRoots])];
+  } finally {
+    // 未注入 owner 的单次管理命令自建自收；App 不能关闭协议或独立根借出的准备对象。
+    if (!input.preparation) await preparation.dispose();
   }
-  return [...new Set([...(input.extraRoots ?? []), ...fallbackRoots])];
 }
 
 async function resolveSeedSource(
@@ -700,7 +790,9 @@ async function isSeedCurrent(
 async function isSeedUsable(
   targetRoot: string,
   definition: OfficialPluginDefinition,
+  signal?: AbortSignal,
 ): Promise<boolean> {
+  signal?.throwIfAborted();
   try {
     const manifest = JSON.parse(
       await readFile(join(targetRoot, ".zcode-plugin", "plugin.json"), "utf8"),
@@ -711,6 +803,7 @@ async function isSeedUsable(
   }
 
   for (const requiredPath of definition.requiredSeedPaths ?? []) {
+    signal?.throwIfAborted();
     if (!(await pathExists(join(targetRoot, ...requiredPath.split("/"))))) return false;
   }
   return true;
@@ -719,10 +812,13 @@ async function isSeedUsable(
 async function findUsableOfficialPluginFallback(
   storageRoot: string,
   definition: OfficialPluginDefinition,
+  signal: AbortSignal,
 ): Promise<string | undefined> {
   const targetRoot = officialPluginCacheRoot(storageRoot, definition);
-  if (await isSeedUsable(targetRoot, definition)) return undefined;
+  if (await isSeedUsable(targetRoot, definition, signal)) return undefined;
 
+  // 旧版本回退也属于本批启动工作；检查当前版本时超时就不能再枚举目录。
+  signal.throwIfAborted();
   let entries;
   try {
     entries = await readdir(dirname(targetRoot), { withFileTypes: true });
@@ -747,7 +843,7 @@ async function findUsableOfficialPluginFallback(
     )
     .map((entry) => join(dirname(targetRoot), entry.name));
   for (const rootPath of candidates) {
-    if (await isSeedUsable(rootPath, definition)) return rootPath;
+    if (await isSeedUsable(rootPath, definition, signal)) return rootPath;
   }
   return undefined;
 }

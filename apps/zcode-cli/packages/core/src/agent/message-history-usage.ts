@@ -16,6 +16,11 @@ export interface ModelCacheUsageSample {
   cacheWriteTokens?: number;
 }
 
+// 实测 token 必须是非负整数。向下取整会把异常小数变成一次「实测读零」。
+export function reportedTokenCount(value: number | undefined): number | undefined {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 /**
  * 每个 runtime 一个实例的缓存前缀比对器（Wave 1.5）。
  *
@@ -35,9 +40,8 @@ export class ModelCacheObservationTracker {
     prefix: CachePrefixFingerprint,
     usage: ModelCacheUsageSample | undefined,
   ): Readonly<ZCodeModelCacheObservation> | undefined {
-    const cacheReadTokens = nonNegativeInteger(usage?.cacheReadTokens);
-    const cacheWriteTokens = nonNegativeInteger(usage?.cacheWriteTokens);
-    if (cacheReadTokens === undefined && cacheWriteTokens === undefined) return undefined;
+    const cacheReadTokens = reportedTokenCount(usage?.cacheReadTokens);
+    const cacheWriteTokens = reportedTokenCount(usage?.cacheWriteTokens);
 
     const observation = deriveModelCacheObservation({
       providerId: prefix.providerId,
@@ -47,9 +51,10 @@ export class ModelCacheObservationTracker {
         ? { previousFingerprint: this.previousFingerprint }
         : {}),
       expectedCacheableTokens: prefix.expectedCacheableTokens,
-      cacheReadTokens: cacheReadTokens ?? 0,
-      cacheWriteTokens: cacheWriteTokens ?? 0,
-      providerReportedCache: true,
+      // 只上报写入量时补读零会把未知误报为 cacheMiss。缺项不进入事件。
+      ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+      ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+      providerReportedCache: cacheReadTokens !== undefined || cacheWriteTokens !== undefined,
       stableSystemTokens: prefix.stableSystemTokens,
       toolTokens: prefix.toolTokens,
       prefixMessageTokens: prefix.prefixMessageTokens,
@@ -57,13 +62,17 @@ export class ModelCacheObservationTracker {
       prefixMessageCount: prefix.prefixMessageCount,
     });
 
+    if (!observation) {
+      // 当前请求缺失不能沿用上一笔展示值；下一次比较仍以最近一次真实上报为准。
+      this.lastObservation = undefined;
+      return undefined;
+    }
     this.previousFingerprint = prefix.fingerprint;
-    // 只读状态：UI/观测方以后直接读它，不能反向改比对基线。
     this.lastObservation = Object.freeze(observation);
     return this.lastObservation;
   }
 
-  /** 最近一次观测；进程内首次或 provider 一直没上报时缺席。 */
+  /** 最近一次已完成主请求的观测；该次未上报时缺席。 */
   get last(): Readonly<ZCodeModelCacheObservation> | undefined {
     return this.lastObservation;
   }

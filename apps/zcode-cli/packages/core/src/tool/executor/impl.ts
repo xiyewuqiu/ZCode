@@ -99,6 +99,12 @@ export class ToolExecutorImpl implements ToolExecutor {
       clientMode: options.clientMode,
       deliveryKind: options.deliveryKind,
       getMemoryRoot: options.getMemoryRoot,
+      // 直建内核的旧 memoryRoot 隔离契约必须保留：只有 runtime/bootstrap 明确装配的
+      // contextIndexRoot 才覆盖它；否则由 context-engine 按 memoryRoot 兼容路径或共享根解析。
+      contextIndexRoot: options.contextIndexRoot,
+      indexWorkspaceRoot: options.indexWorkspaceRoot,
+      getWorkspaceIdentity: options.getWorkspaceIdentity,
+      runtimeShutdownSignal: options.runtimeShutdownSignal,
       runtimeScope: options.runtimeScope ?? "main",
       syncSubagent: options.syncSubagent,
       traceContext: options.traceContext,
@@ -168,11 +174,13 @@ export class ToolExecutorImpl implements ToolExecutor {
     return areReadsDeniedWithoutPrompt(this.deps, filePaths, traceContext);
   }
 
-  execute(
+  async execute(
     toolCall: ExecutableToolCall,
     options?: ToolExecuteOptions,
   ): Promise<ToolExecutionResult> {
-    return executeToolCall(this.deps, this.backgroundTasks, toolCall, options);
+    // 单调与流式、普通批次竞争同一份预算；批次内部直接调用已准入的 runner，避免重复拿票。
+    const [result] = await this.executeBatch([toolCall], options);
+    return result;
   }
 
   trackExternalBackgroundTask(
@@ -192,9 +200,8 @@ export class ToolExecutorImpl implements ToolExecutor {
   ): Promise<ToolExecutionResult[]> {
     return executeToolBatch(
       this.deps,
-      (toolCall, executeOptions) => {
-        return this.execute(toolCall, executeOptions);
-      },
+      (toolCall, executeOptions, ticket) =>
+        executeToolCall(this.deps, this.backgroundTasks, toolCall, ticket, executeOptions),
       toolCalls,
       options,
     );

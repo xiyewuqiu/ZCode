@@ -14,6 +14,15 @@ import {
   loadPolicy,
   updateBaseline,
 } from "../architecture/index.mjs";
+import {
+  discoverFiles,
+  importDeclarationsOf,
+  layerForFile,
+  moduleForFile,
+  publicEntrypointMatches,
+  resolveImport,
+} from "../architecture/policy.mjs";
+import { loadWorkspace } from "../architecture/resolver.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -115,6 +124,108 @@ test("repository policy discovers both refactored provider modules", async () =>
     const module = policy.modules.find((item) => item.id === id);
     assert.ok(module, `missing module: ${id}`);
     assert.deepEqual(module.roots, [join(root, "packages", id, "src")]);
+  }
+});
+
+test("terminal attachment stays in the existing CLI adapter scope", async () => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const policy = await loadPolicy(root);
+  const terminalFiles = [
+    join(root, "apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts"),
+    join(root, "apps/zcode-cli/packages/cli/src/terminal-attachment/controller.ts"),
+  ];
+  const cliArguments = policy.modules.find((item) => item.id === "cli-arguments");
+  const sessionExecution = policy.modules.find((item) => item.id === "cli-session-execution");
+  assert.ok(cliArguments);
+  assert.ok(sessionExecution);
+  assert.deepEqual(
+    cliArguments.roots.filter((item) => terminalFiles.includes(item)),
+    terminalFiles,
+  );
+  for (const file of terminalFiles) {
+    assert.equal(moduleForFile(file, policy)?.id, "cli-arguments");
+    assert.ok(publicEntrypointMatches(file, cliArguments, root), file);
+    // zcode-cli 是存量大根，仅查 requires 不能发现 terminal 反向直连 Bootstrap。
+    const imports = importDeclarationsOf(file, await readFile(file, "utf8"));
+    for (const { specifier } of imports) {
+      assert.doesNotMatch(specifier, /(?:^|\/)(?:bootstrap|session-execution)(?:\/|$)/, file);
+    }
+  }
+  assert.equal(cliArguments.requires.includes(sessionExecution.id), false);
+  assert.equal(
+    sessionExecution.roots.some((item) => item.includes("terminal-attachment")),
+    false,
+  );
+  assert.equal(
+    policy.exceptions.some((item) => item.paths?.some((itemPath) => itemPath.includes("terminal-attachment"))),
+    false,
+  );
+});
+
+test("execution adapters have real managed owners and directed public imports", async () => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const policy = await loadPolicy(root);
+  const [files, workspace] = await Promise.all([discoverFiles(policy), loadWorkspace(root)]);
+  const known = new Set(files);
+  const cli = "apps/zcode-cli/packages/cli/src";
+  const core = "apps/zcode-cli/packages/core/src";
+  const services = "packages/services/src";
+  const groups = {
+    "cli-arguments": [
+      `${cli}/terminal-attachment/client.ts`,
+      `${cli}/terminal-attachment/controller.ts`,
+      `${cli}/plan-command.ts`,
+      `${cli}/sea-keyring-runtime.ts`,
+      ...["amendment", "graph", "index", "store", "types", "validation", "workflow"].map(
+        (name) => `${cli}/workflow-plan/${name}.ts`,
+      ),
+    ],
+    "cli-session-execution": [
+      "apps/zcode-cli/packages/bootstrap/src/session-execution/turn-lease.ts",
+      `${core}/runtime/methods/resume-recovery.ts`,
+    ],
+    "cli-file-touch": [`${core}/runtime/file-touch/exchange.ts`, `${core}/runtime/file-touch/runtime.ts`],
+    "tool-result-settlement": [`${core}/tool/concurrency-policy.ts`, `${core}/tool/executor/concurrency.ts`],
+    "node-bootstrap": [
+      `${services}/localRuntimeComposition.ts`,
+      `${services}/prompt-enhancer/promptEnhancerChannel.ts`,
+      `${services}/zcode-agent/sessionChildBinding.ts`,
+      `${services}/zcode-agent/sessionCreationAdmission.ts`,
+      `${services}/zcode-agent/sourceSessionWrites.ts`,
+    ],
+    "web-platform": ["packages/web/src/platform/webAttachment.ts"],
+    "context-engine-settings": ["packages/ui/src/context-engine-settings/indexWorkspaceRouting.ts"],
+    "context-engine": ["packages/context-engine/src/promptEnhancerEvidence.ts", "packages/context-engine/src/promptEnhancerRun.ts"],
+  };
+  for (const [id, paths] of Object.entries(groups)) {
+    for (const path of paths) {
+      const file = join(root, path);
+      // 只看 YAML roots 会漏掉不存在的文件、被更长路径抢走的归属和未配置层的新增实现。
+      assert.ok(known.has(file), path);
+      const owner = moduleForFile(file, policy);
+      assert.equal(owner?.id, id, path);
+      assert.ok(owner.managed && layerForFile(file, owner), path);
+      const imports = importDeclarationsOf(file, await readFile(file, "utf8"));
+      for (const { specifier } of imports) {
+        const target = resolveImport(file, specifier, known, workspace);
+        const dependency = target && moduleForFile(target, policy);
+        if (!dependency || dependency.id === id) continue;
+        const edge = `${path} -> ${specifier} (${dependency.id})`;
+        assert.ok(owner.requires.includes(dependency.id), edge);
+        if (dependency.publicEntrypoints.length) {
+          assert.ok(publicEntrypointMatches(target, dependency, root), edge);
+        }
+      }
+    }
+  }
+  for (const path of [
+    `${cli}/workflow-plan/store.ts`,
+    `${core}/runtime/file-touch/exchange.ts`,
+    "apps/zcode-cli/packages/bootstrap/src/session-execution/turn-lease.ts",
+    "packages/web/src/platform/webAttachment.ts",
+  ]) {
+    const file = join(root, path);
+    assert.equal(publicEntrypointMatches(file, moduleForFile(file, policy), root), false, path);
   }
 });
 

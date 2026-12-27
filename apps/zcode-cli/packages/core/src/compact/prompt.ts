@@ -143,7 +143,11 @@ const LINE_START_SUMMARY_TAG = /^[ \t]*<summary>/m;
  */
 export function hasCompactSummaryBlock(text: string): boolean {
   const withoutAnalysis = text.replace(ANALYSIS_BLOCK, "");
-  return SUMMARY_BLOCK.test(withoutAnalysis) || LINE_START_SUMMARY_TAG.test(withoutAnalysis);
+  const summary = withoutAnalysis.match(SUMMARY_BLOCK);
+  // 空标签只是格式，不是能接替整段历史的摘要。未闭合标签仍允许带正文的截断回复。
+  if (summary) return Boolean(summary[1]?.trim());
+  const opening = LINE_START_SUMMARY_TAG.exec(withoutAnalysis);
+  return Boolean(opening && withoutAnalysis.slice(opening.index + opening[0].length).trim());
 }
 
 export function formatCompactSummary(text: string | undefined): string {
@@ -152,11 +156,14 @@ export function formatCompactSummary(text: string | undefined): string {
 
   formatted = formatted.replace(ANALYSIS_BLOCK, "");
   const summaryMatch = formatted.match(SUMMARY_BLOCK);
+  // 开标签前的同一行也可能只有开场白，不能用它或凭空生成的 “Summary:” 切断历史。
+  if (!summaryMatch && /<summary>\s*$/.test(formatted)) return "";
   if (summaryMatch) {
-    const summary = summaryMatch[1] || "";
+    const summary = summaryMatch[1]?.trim();
+    if (!summary) return "";
     // 修复原因：替换串是模板字符串时，摘要里的 $' $$ $& 会被当成替换语法，文本被改写。
     // 用回调返回替换文本，内容原样保留。
-    formatted = formatted.replace(SUMMARY_BLOCK, () => `Summary:\n${summary.trim()}`);
+    formatted = formatted.replace(SUMMARY_BLOCK, () => `Summary:\n${summary}`);
   }
 
   return formatted.replace(/\n\n+/g, "\n\n").trim();

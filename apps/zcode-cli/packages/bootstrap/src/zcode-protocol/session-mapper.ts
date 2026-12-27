@@ -30,6 +30,7 @@ import {
   EventReducer,
   SessionEventType,
   getModelUsageContextTokens,
+  measuredCacheSample,
   type ActiveToolCall,
   type BackgroundTaskInfo,
   type GoalCompletionVerificationOutput,
@@ -402,6 +403,12 @@ function mapSessionEventPayload(event: SessionEvent): unknown {
       delete legacyPayload.isFirstMessage;
       return legacyPayload;
     }
+    case SessionEventType.ModelComplete: {
+      // 单次前缀观测仅随 V4 usage 下发，不改变旧协议事件或共享的内部事件对象。
+      const legacyPayload = { ...asRecord(payload) };
+      delete legacyPayload.cacheObservation;
+      return legacyPayload;
+    }
     case SessionEventType.ModelRequest:
       return mapModelRequestPayload(payload);
     case SessionEventType.ModelNetworkStatus:
@@ -752,7 +759,8 @@ function contextUsageFromPersistedMessages(
   if (contextWindow <= 0) {
     return undefined;
   }
-  const cache = contextCacheUsageFromMessages(messages);
+  // 压缩边界即使缺少后水位也已提交；可以向前找容量，不能向前借缓存归因。
+  let canRestoreCache = true;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     const message = messages[index];
     if (!message) {
@@ -763,6 +771,7 @@ function contextUsageFromPersistedMessages(
         (part) => part.type === "compaction" && part.compactBoundary,
       );
       if (compactPart?.type === "compaction" && compactPart.compactBoundary) {
+        canRestoreCache = false;
         const used = positiveInteger(
           compactPart.compactBoundary.truePostCompactTokenCount ??
             compactPart.compactBoundary.postCompactTokenCount,
@@ -782,10 +791,20 @@ function contextUsageFromPersistedMessages(
     if (message.info.role !== "assistant" || message.info.summary) {
       continue;
     }
-    const used = contextUsedFromTokens(message.info.tokens);
+    const tokens = message.info.tokens;
+    const used = contextUsedFromTokens(tokens);
     if (used === undefined) {
+      // 只有旧式全零占位可跳过。真实请求即使没有水位，也不能挂上更早请求的命中率。
+      if (
+        tokens.cache.reported !== undefined || tokens.cache.read || tokens.cache.write ||
+        tokens.input || tokens.output || tokens.total || tokens.reasoning
+      ) {
+        canRestoreCache = false;
+      }
       continue;
     }
+    const latest = canRestoreCache ? measuredCacheSample(tokens) : undefined;
+    const cache = latest ? contextCacheUsageFromMessages(messages, latest) : undefined;
     // protocol eventStore 是运行期内存账本，重启 resume 后 projection.contextUsed 会回到 0。
     // context window 消耗是 input + output；恢复时优先用 provider total，否则用持久化的 input/output 还原 meter。
     return {
@@ -826,43 +845,27 @@ function contextUsedFromTokens(
 
 function contextCacheUsageFromMessages(
   messages: readonly MessageWithParts[],
-): ZCodeSessionContextUsage["cache"] | undefined {
+  latest: NonNullable<ReturnType<typeof measuredCacheSample>>,
+): ZCodeSessionContextUsage["cache"] {
   let inputTokens = 0;
   let cacheReadTokens = 0;
   let cacheWriteTokens = 0;
   let requestCount = 0;
-  let latestInputTokens = 0;
-  let latestCacheReadTokens = 0;
-  let latestCacheWriteTokens = 0;
-
-  for (const message of messages) {
-    if (message.info.role !== "assistant" || message.info.summary) {
-      continue;
-    }
-    const input = nonNegativeInteger(message.info.tokens.input) ?? 0;
-    const read = nonNegativeInteger(message.info.tokens.cache.read) ?? 0;
-    const write = nonNegativeInteger(message.info.tokens.cache.write) ?? 0;
-    if (input <= 0 && read <= 0 && write <= 0) {
-      continue;
-    }
+  for (const { info } of messages) {
+    if (info.role !== "assistant" || info.summary) continue;
+    const sample = measuredCacheSample(info.tokens);
+    if (!sample) continue;
     requestCount += 1;
-    inputTokens += input;
-    cacheReadTokens += read;
-    cacheWriteTokens += write;
-    latestInputTokens = input;
-    latestCacheReadTokens = read;
-    latestCacheWriteTokens = write;
+    inputTokens += sample.inputTokens;
+    cacheReadTokens += sample.cacheReadTokens;
+    cacheWriteTokens += sample.cacheWriteTokens;
   }
 
-  if (requestCount <= 0) {
-    return undefined;
-  }
+  // latest 来自上述活动消息中的合格样本，两个分母都已证明为正。
   return {
-    inputTokens: latestInputTokens,
-    cacheReadTokens: latestCacheReadTokens,
-    cacheWriteTokens: latestCacheWriteTokens,
-    latestHitRate: latestInputTokens > 0 ? latestCacheReadTokens / latestInputTokens : null,
-    hitRate: inputTokens > 0 ? cacheReadTokens / inputTokens : null,
+    ...latest,
+    latestHitRate: latest.cacheReadTokens / latest.inputTokens,
+    hitRate: cacheReadTokens / inputTokens,
     hitRateRequestCount: requestCount,
     totalInputTokens: inputTokens,
     totalCacheReadTokens: cacheReadTokens,

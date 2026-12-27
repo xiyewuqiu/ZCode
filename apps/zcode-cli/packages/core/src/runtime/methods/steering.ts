@@ -59,6 +59,7 @@ import {
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import { noteEarlyAdmission, type RecoveryOpening } from "./resume-recovery.js";
 
 function hasSteerInput(request: Pick<TurnSteerInput, "attachments" | "input" | "intent">): boolean {
   return (
@@ -269,6 +270,8 @@ export async function enqueueDeferredInput(
     request.pendingInputId ??
     request.intent?.queueItemId ??
     this.createPendingInputId(targetTurnId);
+  // 先标记本代请求；重建投影让出执行权后，旧代清扫不能再按相同 ID 摘除它。
+  noteEarlyAdmission(this, pendingInputId);
   const projection = await this.rebuildProjection();
   const queueLength = projection.pendingSteerInputs.length + 1;
   const intent = request.intent
@@ -1604,48 +1607,44 @@ export async function discardPendingInput(
 export async function discardPersistedPendingSteerInputs(
   this: AgentRuntimeInternal,
   traceContext: TraceContext,
+  opening?: Pick<RecoveryOpening, "pending" | "admitted" | "refresh" | "eligible">,
 ): Promise<number> {
-  // （重启不保留队列）：先清扫账本残留 admitted——事件日志是
-  // 内存的，崩溃后投影里什么都没有，账本是唯一痕迹（含 background wake：后台
-  // 子进程随 CLI 重启已死，其未消费通知不可恢复）。留痕（discarded/session_resumed）
-  // 不静默，用户/诊断可查「这条输入去哪了」。
-  try {
-    const admitted =
-      (await this.sessionStore?.listSessionInputs?.({
-        sessionID: this.sessionId,
-        status: "admitted",
-      })) ?? [];
-    for (const record of admitted) {
-      await this.sessionStore?.settleSessionInput?.({
-        id: record.id,
-        sessionID: this.sessionId,
-        status: "discarded",
-        reason: "session_resumed",
-      });
+  // 没有打开时的快照就没有清理资格。不能回退为扫描当前队列，误删本次刚接受的命令。
+  if (!opening?.pending.length) return 0;
+
+  const store = this.sessionStore;
+  const lateAdmissions = new Set<string>();
+  if (store?.listSessionInputs && !store.getSessionInputById) {
+    // 只有批量读取能力的存储也要保护打开之后才出现的账本记录；重读只能缩小清理范围。
+    const original = new Map(opening.admitted.map((row) => [row.id, row.admittedSequence]));
+    const rows = await store.listSessionInputs({ sessionID: this.sessionId, status: "admitted" });
+    for (const row of rows) {
+      if (row.sessionID === this.sessionId && row.status === "admitted" &&
+          original.get(row.id) !== row.admittedSequence) lateAdmissions.add(row.id);
     }
-  } catch (error) {
-    this.logger?.warn("Failed to sweep admitted session inputs on resume", {
-      ...traceContextToLogContext(traceContext),
-      errorMessage: error instanceof Error ? error.message : String(error),
-      event: "session_input.resume_sweep_failed",
-      module: "core.runtime",
-      status: "failed",
-    });
   }
-
-  const projection = await this.rebuildProjection();
-  const pendingInputs = projection.pendingSteerInputs;
-  if (pendingInputs.length === 0) return 0;
-
   const pendingByTurn = new Map<TurnId, PendingSteerInputInfo[]>();
-  for (const pendingInput of pendingInputs) {
+  for (const pendingInput of opening.pending) {
+    if (lateAdmissions.has(pendingInput.pendingInputId)) continue;
     const group = pendingByTurn.get(pendingInput.targetTurnId) ?? [];
     group.push(pendingInput);
     pendingByTurn.set(pendingInput.targetTurnId, group);
   }
 
+  let discardedCount = 0;
   for (const [targetTurnId, group] of pendingByTurn) {
-    const pendingInputIds = group.map((item) => item.pendingInputId);
+    const candidates: string[] = [];
+    for (const { pendingInputId: id } of group) {
+      if (!opening.eligible(id)) continue;
+      // admission 先于 queued 事件提交。即使旧快照只有队列投影，也不能以事件尚未到达
+      // 为由清掉同 ID 的新接纳。旧代 admitted 在走到这里前已经完成条件结算。
+      const row = await store?.getSessionInputById?.(id);
+      if (row && (row.sessionID !== this.sessionId || row.id !== id || row.status === "admitted")) continue;
+      candidates.push(id);
+    }
+    await opening.refresh();
+    const pendingInputIds = candidates.filter(opening.eligible);
+    if (!pendingInputIds.length) continue;
     const event = createSessionEvent(
       SessionEventType.TurnSteerDiscarded,
       this.sessionId,
@@ -1660,9 +1659,10 @@ export async function discardPersistedPendingSteerInputs(
       },
     );
     await this.appendEvent(event, traceContext);
+    discardedCount += pendingInputIds.length;
     this.logger?.debug("Turn steer discarded", {
       ...traceContextToLogContext(traceContext),
-      discardedCount: group.length,
+      discardedCount: pendingInputIds.length,
       event: "turn.steer.discarded",
       module: "core.runtime",
       pendingInputIds,
@@ -1672,5 +1672,5 @@ export async function discardPersistedPendingSteerInputs(
     });
   }
 
-  return pendingInputs.length;
+  return discardedCount;
 }

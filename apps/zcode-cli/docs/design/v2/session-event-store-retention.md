@@ -92,6 +92,59 @@ seq  1               2..N+1                              N+3               N+4 (
 - 普通调用、compact、标题、目标验证、workspace 文本生成和 sampling 使用相同释放边界。
 - 回归覆盖 raw cache 与 live 输入隔离、连续序号、结束后的迟到状态，以及保留 sink 外壳时 events/runtime 可被 GC 回收。
 
+## V4 事件交付与排空（publisher 边界）
+
+```text
+EventStore raw seq → gateway 去重、补齐乱序、分配 transport seq
+  → 单个 conversation 投影提交 W → 一份有界 native delta 日志
+    ├─ continuous：逐订阅过滤、合并 → reserve → 本连接整批入队 → commit(W)
+    └─ replayable：snapshot(W) 或从客户端 base 补缺 → 同一管线送 (W, N]
+```
+
+- 两种交付共享 `topic + logEpoch + seq`，不各自编号。gateway 持有 raw 乱序队列和事件 ID；publisher 只接收归一化后的事件，同序/旧序不可再次应用。上游消费但未提交的序号不能被增量伪装成无缺口，跨缺口以快照重建基线。被 profile 过滤至空的已提交事件仍推进水位。
+- native 日志按条数（最多 `eventRetentionPerSession`）与累计 delta JSON UTF-8 字节（最多 `logicalFrameAssemblyMaxBytes`）双限淘汰。初订续传、same-sub repair 与在线流使用同一订阅编码和合并后预算；超限只让该端取最新快照，不为慢端复制权威日志。重物化不得复用已对外可见的旧水位表示另一份快照。
+- `hasPendingDelivery` 包含观察者积压；`hasPendingAdmission` 仅表示当前代有未完成整批入队的 reservation。事件排空看上游投影提交与本地入队，不等客户端 ACK、阅读进度或慢端解除背压。关闭只退该连接；销毁 publisher 作废全部订阅。详见 [V4 订阅与恢复](../../../../../docs/v4-refactor/04-sync-and-recovery.md)。
+- 回归：同一事件重复/迟到、跳号与重物化、同时在线和缺帧重放、慢端超限及快照在途新事件、替换失败与迟到回滚、关连接和销毁后旧句柄失效。无订阅时不产生待发工作。
+
+## G43 命令回执与重启去重
+
+```text
+CommandInbox（唯一准入）→ session_input.admitted → 消费落盘 / 终态结算
+     ↑                                               ↓
+     └── 同会话同命令查账 ← 单飞只读索引 ← 消息、时间线、child 回执、输入账本
+```
+
+- `accepted` 只承诺接纳；`promoted` 或唯一、同会话且与原命令、队列项、客户端、类型一致的真实用户消费记录证明已经消费，不证明模型或外部操作成功。规范意图必须 `drained`。仅原始 `sendText` 可以补回原投递和已确认的消息 ID，不从编辑后的正文推导摘要。
+- 只有 `admitted`、消费半写或多个候选时用 `failed / fault.command.outcomeUnknown` 保留原投递与内部摘要，不能退成未命中、自动重发或伪造执行成功。已结算的未知、失败、取消及重启丢弃不会被旧锚点、裸 marker 或接纳 ACK 覆盖。compact 结算只认原输入对应的唯一同会话、同消息压缩操作；缺失或歧义按结果未知收口。普通查账不写库。
+- 完整回执、原摘要及归属必须一致；同键不同结果、损坏回执、可写却缺相应读能力或读取中断均不得发布半份索引。查账错误为 `fault.command.queryUnavailable`；不同请求重用命令号仍为 `proto.commandConflict`。无任何事实才是 `unknown`，不是自动补发依据。
+- 索引按 session 单飞，四来源共用一次查账；未命中和未决不作下次查账的否定依据。换代后旧读（含异常）跟随新代，旧写不能回灌；重启仅从持久事实重建。摘要不进入 wire ACK，不增加协议状态、重放队列或另一份准入表。
+
+验收：重建 Inbox 和索引，同号同意图只回放、异意图冲突；模拟准入后中断、消费后 promotion 前中断、错误身份及多目标、失败后残留 marker、同号矛盾回执、部分读取失败、空读后补交、未决转已消费和旧代迟到。全程不因缺失回执执行命令或由查询结算账本。
+
+## 删除屏障与 journal 投影一致性（F36）
+
+永久删除的 `session_purge` 行是会话 ID 的终态墓碑：`deleting` 与 `deleted` 都阻止 repository 写入，不能把 `deleted` 当作可重建的空会话。该墓碑属于 SQLite 投影事实；journal 只记录业务投影，不能覆盖墓碑，也不能用旧 snapshot 补回墓碑会话。
+
+- `purgeSessions` 在 SQLite 写锁内展开仍可见的 owned tree，先为其保留终态删除凭据；不能代替 `completeSessionDeletion` 清理已准入、仍待文件清理的树。`completeSessionDeletion` 只按本根的 `deleting` 凭据清单执行。两条路径均在同一事务中清理正文、运行预留和对应的 `session-journal/projection` 水位并提交终态，失败则一起回滚；不清理独立 fork 或其他设置。重复 purge、重复 complete 和重复释放句柄都是幂等空操作。
+- 迟到的 `create`、message/part、entry/input、todo/target、usage 与 runtime 写入统一拒绝 `session-data.deleting`；不得改写新代数据、不得生成可被恢复的会话投影。
+- 会话读取以墓碑为准：`getSession` 返回 `null`，消息、entries、inputs、todos 等 session-scoped 读取返回空结果；读取多表时使用同一 SQLite 只读快照，不能把删除前的父行和删除后的子行拼成一份响应。
+- journal 恢复/快照只对没有删除墓碑的会话应用；删除后重开仍不可见，旧 journal 文件被清理后不因迟到读取或幂等重试重新出现。
+
+```text
+删除准入 → session_purge(deleting) → 文件清理 → purge owned rows
+         → session_purge(deleted) ──┬─ 迟到写：拒绝
+                                    └─ 重开/读取：墓碑优先，返回不存在
+```
+
+### F36 验收 Case
+
+| Case | Setup | Assertions |
+| --- | --- | --- |
+| F36-DEL-001 | 完成永久删除后重放 create、update、message/part、entry/input、todo/target、usage | 全部拒绝；`session`、owned rows、projection watermark 与读取结果不复活 |
+| F36-DEL-002 | 同一删除计划重复 `begin`/`complete`，再调用旧 runtime release | 结果不变；墓碑保留；旧句柄不删除后继代或新数据 |
+| F36-DEL-003 | `deleting` 时已有日志，`complete` 或低层 `purge` 后再迟到写、重开读取 | Store 在写锁内先检查墓碑，再判断 journal 是否存在或捕获基线。已有日志不能绕过屏障；清理后写入报 `session-data.deleting`，不得重建 `seq=0` 快照、日志或水位；会话读取仍为空 |
+| F36-DEL-004 | 另一连接在多表读取之间提交删除 | 返回值来自同一 SQLite 快照，不出现父行/子行跨版本混合 |
+
 ## 观测
 
 `getStats()` 返回 `sessions / events / evictedEvents / retainedTransient`，随进程内存本地诊断日志

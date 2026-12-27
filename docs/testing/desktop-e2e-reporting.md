@@ -35,7 +35,7 @@ Electron 进程采样通过 WDIO 的 Electron session 调用 `app.getAppMetrics(
 - `summary.md`：人工可读报告摘要
 - `workers.ndjson`：完成 worker 级环境登记的 cid/spec；若数量少于 `before-session`，说明前置事务在登记前失败
 - `lifecycle-events.ndjson`：prepare/worker/session/hook/complete 的耗时；失败事件必须同时记录 `status=failed` 与错误摘要
-- `perf/process-samples-*.ndjson`：通过 Electron `app.getAppMetrics()` 采集 main / renderer / GPU / utility 进程 CPU 和内存
+- `perf/process-samples-*.ndjson`：通过 Electron `app.getAppMetrics()` 采集 main / renderer / GPU / utility 进程 CPU 和内存。窗口只留 id、pid、可见性及可选的 `rendererPerformance`；不保存标题、URL、启动参数、进程名或采样异常原文。仅在现有采样开始和结束时读取已加载业务窗口的[本地性能快照](../performance/startup-stages.md#6-desktop-renderer-本地采样)，不在定时器中查询页面。未加载、退出或不支持时保留 CPU/内存，不编造阶段。`summary.json` 的 `performance.processSamples.renderer` 按 worker、进程、窗口、文档代去重；启动按文档、挂接按文档内完成序号计数，缺失未计入分位数，失败不混入成功耗时。两个采样边界之间已销毁的文档不能追溯。
 - `perf/container-samples.ndjson`：容器模式下通过 `docker stats` 采集 CPU、内存、网络 IO、块 IO 和 PID 数
 - `coverage/ui-renderer-istanbul-raw.json`：`ZCODE_E2E_COVERAGE=1` 时从 renderer `globalThis.__coverage__` 采集的 Istanbul 原始覆盖率数据
 - `coverage/ui-renderer-summary.json` / `coverage/ui-renderer-summary.md`：renderer UI 源码级覆盖率摘要

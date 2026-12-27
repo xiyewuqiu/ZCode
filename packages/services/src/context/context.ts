@@ -25,9 +25,9 @@ import { createServiceDescriptor } from "../descriptors.js";
  */
 export interface IContextService {
   readonly onDidChangeStatus: Event<ContextStatusSnapshot>;
-  /** 读取状态；首次调用会触发后台索引（不阻塞构造，也不要求 UI 先调用 refresh）。 */
+  /** 只读已有状态，不创建引擎、不启动监听或后台构建。 */
   getStatus(workspacePath: string): Promise<ContextStatusSnapshot>;
-  /** 触发一次增量刷新，完成后返回最新状态。 */
+  /** 显式刷新已启用的工作区。受理后返回当前快照，不等待扫描；完成或失败由状态事件与只读查询反映。 */
   refresh(workspacePath: string): Promise<ContextStatusSnapshot>;
   query(input: ContextQueryInput): Promise<ContextQueryResult>;
   getRepoSymbolMap(input: RepoMapInput): Promise<RepoMapResult>;
@@ -35,7 +35,7 @@ export interface IContextService {
   queryLineage(input: ContextLineageQueryInput): Promise<ContextLineageQueryResult>;
   /** 基于 AST 与 trigram 的跨文件符号引用追溯（V2 可选能力）。 */
   traceReferences?(input: ContextTraceReferencesInput): Promise<ContextTraceReferencesResult>;
-  /** 文件写入后主动通知增量重索，不等轮询过期（V2 可选能力）。 */
+  /** 文件写入后只通知当前授权代的驻留引擎，不因通知创建引擎或解除暂停。 */
   notifyFileChanges?(workspacePath: string, changedRelativePaths: readonly string[]): Promise<void>;
   /** 测试语义向量连接配置（仅传配置和可选临时 API Key，不持久化凭据）。 */
   testEmbeddingConnection?(
@@ -48,38 +48,35 @@ export interface IContextService {
     apiKey?: string,
   ): Promise<ContextRerankTestResult>;
   /**
-   * v3 全局管理页：只读批量状态。
-   *
-   * 与逐路径 `getStatus` 的差别是**禁止副作用**：默认不得创建引擎、不得触发建库。
-   * 旧 Host 不实现时，调用方按 `getStatus` 逐条降级，但必须在 UI 上标注「可能触发建库」。
+   * v3 管理页和胶囊按所属 Host 批量只读，省略选项也不触发建库。
+   * 旧 Host 缺少批读时显示不支持，不能回退到可能触发建库的旧版 getStatus。
    */
   listIndexStatuses?(
     workspacePaths: readonly string[],
     options?: { startIndexing?: boolean },
   ): Promise<ContextStatusSnapshot[]>;
-  /** v3：删除某工作区索引库并释放引擎；幂等，路径不存在视为成功。 */
+  /** v3：撤权后等待当前及已退休实例、在途借用和摘要落盘，再清盘；已不存在视为成功。 */
   deleteIndex?(workspacePath: string): Promise<void>;
-  /** v3：暂停后台索引；已完成的 chunk 保留，取消后状态回到 paused。 */
+  /** v3：暂停后台索引，保留已提交批次和待处理变更。 */
   pauseIndexing?(workspacePath: string): Promise<ContextStatusSnapshot>;
   /** v3：恢复被暂停的工作区索引。 */
   resumeIndexing?(workspacePath: string): Promise<ContextStatusSnapshot>;
-  /** v3：取消当前构建；不影响已落库数据。 */
+  /** v3：取消当前构建并清空待处理变更；不影响已落库数据。 */
   cancelIndexing?(workspacePath: string): Promise<ContextStatusSnapshot>;
   /** v3：导出该工作区的诊断 JSON（状态、语言、通道就绪度、最近错误）。 */
   exportDiagnostics?(workspacePath: string): Promise<string>;
   /** v3：索引根目录信息（路径、工作区数、总占用）。 */
   getIndexRootInfo?(): Promise<ContextIndexRootInfo>;
-  /** v3：迁移索引根目录；先复制校验再切换，失败保留旧根。 */
+  /** v3：同根只读返回；不能保证跨进程一致切换时拒绝迁移，保留旧根。 */
   migrateIndexRoot?(newRoot: string): Promise<ContextIndexRootInfo>;
   /**
-   * v3 M4：显式启用某工作区索引并立即开始构建（唯一允许建库的入口）。
-   *
-   * 旧 Host 不实现时管理页只展示状态，不提供开关——缺省仍是「未启用」。
+   * v3 M4：显式启用索引的唯一入口。返回表示已接受构建，不代表已经就绪。
+   * 旧 Host 缺少开关方法时管理页只展示状态，不提供对应动作。
    */
   enableIndex?(workspacePath: string): Promise<ContextStatusSnapshot>;
   /**
-   * v3 M4：关闭某工作区索引：取消在跑构建、停止文件监听，**保留**磁盘索引库，
-   * 之后只是不再自动更新，重新启用即可继续用同一份库。
+   * v3 M4：撤销授权、取消构建并停监听后返回，保留磁盘库，不等在途查询和摘要写入。
+   * 旧实例由最后一个借用者归还时释放；再启用使用新授权代。
    */
   disableIndex?(workspacePath: string): Promise<ContextStatusSnapshot>;
 }

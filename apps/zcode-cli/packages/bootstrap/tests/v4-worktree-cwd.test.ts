@@ -316,7 +316,7 @@ describe("受管 worktree 作为会话 cwd（集成：真 git worktree + sqlite 
         method: zcodeProtocolMethods.runtimeCapabilities,
         params: {},
       });
-      expect(capabilities).toMatchObject({ worktreeCwd: true });
+      expect(capabilities).toMatchObject({ worktreeCwd: true, sessionChildBinding: true });
       expect(capabilities).not.toHaveProperty("forkTargetWorkspace");
     } finally {
       await booted.close();

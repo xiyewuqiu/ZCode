@@ -301,11 +301,13 @@ export function TreemappingPane({
   activeTaskId,
   workspacePath,
   workspaceIdentity,
+  remoteSessionId,
   source,
 }: {
   activeTaskId: string | null;
   workspacePath: string;
   workspaceIdentity?: string;
+  remoteSessionId?: string;
   source: TreemappingSidePaneSource;
 }) {
   const { intl } = useZCodeIntl();
@@ -317,6 +319,7 @@ export function TreemappingPane({
     sessionId: activeTaskId,
     workspacePath,
     workspaceIdentity,
+    remoteSessionId,
   });
   const model = useMemo(
     () => buildTreemappingActivityModel(message, workspacePath),

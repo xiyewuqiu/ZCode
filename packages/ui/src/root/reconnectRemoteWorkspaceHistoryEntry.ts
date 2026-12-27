@@ -67,7 +67,9 @@ type ManualReconnectRemoteWorkspaceParams = {
   logger: Pick<typeof logger, "warn">;
   toast: typeof toast;
   shouldKeepReconnectedWorkspace?: (
-    context: Pick<RemoteWorkspaceSessionEntry, "workspacePath" | "workspaceIdentity">,
+    context: Pick<RemoteWorkspaceSessionEntry, "workspacePath" | "workspaceIdentity"> & {
+      previousWorkspaceIdentity: string;
+    },
   ) => boolean;
   /** 目录当前 tab 上仍在线的 owner session；没有或已失效时返回 undefined。 */
   readLiveWorkspaceOwner?: (
@@ -306,6 +308,7 @@ export async function reconnectRemoteWorkspaceHistoryEntry({
       !shouldKeepReconnectedWorkspace({
         workspacePath: resolvedWorkspacePath,
         workspaceIdentity: resolvedWorkspaceIdentity,
+        previousWorkspaceIdentity: fallbackWorkspaceIdentity,
       })
     ) {
       logger.warn("[Root] 远程 workspace 在重连过程中已被移除，跳过恢复并回收 session", {

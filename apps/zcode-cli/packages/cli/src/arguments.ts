@@ -1,7 +1,14 @@
 import { parseArgs } from "node:util";
 
-export const parseGlobalArgs = (argv: string[]) =>
-  parseArgs({
+// parseArgs 默认静默保留最后一个同名值。目标、身份和输入不是可覆盖的配置，
+// 必须在服务发现和本地启动之前处理；tokens 按规范长名合并 -p / --prompt。
+const SINGLE_INTENT_OPTIONS = new Set([
+  "cwd", "resume", "workspace-identity", "remote-session-id", "prompt", "target",
+]);
+
+export const parseGlobalArgs = (argv: string[]) => {
+  const { tokens, ...parsed } = parseArgs({
+    tokens: true,
     allowPositionals: true,
     args: argv,
     options: {
@@ -43,6 +50,13 @@ export const parseGlobalArgs = (argv: string[]) =>
       "memory-bench": {
         type: "boolean",
       },
+      // attach 是会话子命令；既有 --attach 只表示本地附件。
+      service: { type: "boolean" },
+      "list-sessions": { type: "boolean" },
+      standalone: { type: "boolean" },
+      "read-only": { type: "boolean" },
+      "workspace-identity": { type: "string" },
+      "remote-session-id": { type: "string" },
       attach: {
         multiple: true,
         type: "string",
@@ -119,6 +133,42 @@ export const parseGlobalArgs = (argv: string[]) =>
     },
     strict: true,
   });
+  const seen = new Set<string>();
+  for (const token of tokens) {
+    if (token.kind !== "option" || !SINGLE_INTENT_OPTIONS.has(token.name)) continue;
+    if (seen.has(token.name)) throw new Error(`Specify --${token.name} only once.`);
+    seen.add(token.name);
+  }
+  return parsed;
+};
+
+/** 在 main 准备本地资源、run 分派任一执行入口前使用同一互斥规则。 */
+export function terminalInvocationError({ values, positionals }: ReturnType<typeof parseGlobalArgs>) {
+  const [command] = positionals;
+  const protocol = command === "app-server" || command === "agent-server";
+  const explicit = command === "attach" || values.service || values["read-only"] ||
+    values["workspace-identity"] !== undefined || values["remote-session-id"] !== undefined;
+  if (explicit && values.standalone) return "--standalone cannot be combined with service attachment.";
+  if (command === "tui" && positionals.length > 1) return "tui does not accept positional arguments.";
+  if ((values.stdio || values["prepare-storage"]) && !protocol) {
+    return "--stdio and --prepare-storage require app-server or agent-server.";
+  }
+  if (command !== undefined && command !== "tui" && command !== "attach") {
+    if (values.resume !== undefined || values.continue) {
+      return "--resume and --continue require a prompt, target or TUI without other subcommands.";
+    }
+    if (values.prompt !== undefined || values.target !== undefined) {
+      return `${command === "plan" ? "plan" : "A subcommand"} cannot be combined with --prompt or --target.`;
+    }
+    if (explicit || values.standalone) return "Execution mode requires a prompt, target or TUI.";
+  }
+  if (values.resume !== undefined && !values.resume.trim()) return "--resume requires a non-empty session ID.";
+  if (values.resume !== undefined && values.continue) return "--resume and --continue cannot be used together.";
+  if (values.enhance !== undefined && (values.resume !== undefined || values.continue)) {
+    return "--resume and --continue require a prompt, target or TUI without other subcommands.";
+  }
+  return undefined;
+}
 
 /** 入口与命令路由复用同一参数定义，不能把 prompt/cwd 的值误当成协议命令。 */
 export function isProtocolServerInvocation(argv: string[]): boolean {

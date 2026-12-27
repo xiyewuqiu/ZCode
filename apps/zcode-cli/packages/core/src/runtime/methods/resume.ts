@@ -42,6 +42,13 @@ import { stageSessionStartContext } from "./hooks.js";
 import { collectPreviousRuntimeAgentInterruptions } from "./background-notifications.js";
 import { isSubagentDispatchToolName } from "../../tool/compat.js";
 import { createTotalTokensBudgetState } from "../helpers/total-tokens-budget.js";
+import {
+  captureRecoveryAtOpen,
+  classifyInterruptedCalls,
+  finishRecovery,
+  reconcileColdInputs,
+} from "./resume-recovery.js";
+import { discardPersistedPendingSteerInputs } from "./steering.js";
 
 /**
  * fork 子会话在 fork 提示之后还没有输入时，SessionStart 用 fork，之后用 resume。
@@ -78,7 +85,29 @@ export function toScheduleState(
   };
 }
 
+// 跨进程归属由生命周期独占登记；这里仅防同一 Runtime 在首个 await 后重入，
+// 否则两次水化会同时拿到旧账本快照，且后者可能覆盖前者刚重建的运行上下文。
+const resuming = new WeakSet<AgentRuntimeInternal>();
+
 export async function resumeFromStore(
+  this: AgentRuntimeInternal,
+  options?: ResumeSessionOptions,
+): Promise<ResumeSessionResult> {
+  if (resuming.has(this) || (options?.coldRecoveryOwner && this.hasActiveOrQueuedTurnWork())) {
+    throw createCoreError(CoreErrorType.TurnInProgress, "Cannot resume while the runtime is busy", {
+      context: { sessionId: this.sessionId },
+      recoverable: true,
+    });
+  }
+  resuming.add(this);
+  try {
+    return await hydrateFromStore.call(this, options);
+  } finally {
+    resuming.delete(this);
+  }
+}
+
+async function hydrateFromStore(
   this: AgentRuntimeInternal,
   options?: ResumeSessionOptions,
 ): Promise<ResumeSessionResult> {
@@ -91,10 +120,16 @@ export async function resumeFromStore(
   }
 
   const traceContext = options?.traceContext ?? this.rootTraceContext;
-  const persistedSession = await this.sessionStore.getSession(this.sessionId);
+  const signal = options?.abortSignal;
+  signal?.throwIfAborted();
+  const [persistedSession, opening] = await Promise.all([
+    this.sessionStore.getSession(this.sessionId),
+    captureRecoveryAtOpen(this, options?.coldRecoveryOwner, signal),
+  ]);
+  signal?.throwIfAborted();
   // 删除 = CLI 软删除（time_deleted）。归档已归 Host 组织态，CLI 不再有归档列；
   // 旧的 time.archived 判断永远为 false，这里改为拒绝恢复已软删除的会话。
-  if (!persistedSession || persistedSession.time.deleted !== undefined) {
+  if (!persistedSession || persistedSession.id !== this.sessionId || persistedSession.time.deleted !== undefined) {
     throw createCoreError(CoreErrorType.SessionNotFound, `Session not found: ${this.sessionId}`, {
       context: { sessionId: this.sessionId },
       recoverable: true,
@@ -117,6 +152,19 @@ export async function resumeFromStore(
     (await this.sessionStore.messages({
       sessionID: this.sessionId,
     }));
+  // 混入其他会话的预取结果不能当成“本会话没有回执”，更不能在水化时写回别人的 part。
+  if (
+    messages.some(
+      ({ info, parts }) =>
+        info.sessionID !== this.sessionId ||
+        parts.some((part) => part.sessionID !== this.sessionId || part.messageID !== info.id),
+    )
+  ) {
+    throw createCoreError(CoreErrorType.SessionCorrupted, "Session history ownership mismatch", {
+      context: { sessionId: this.sessionId },
+      recoverable: true,
+    });
+  }
   this.transcriptAgentOutputFiles = transcriptAgentOutputFiles(messages);
   const rewindTargetMessageId = session.revert?.targetMessageID;
   const rewindCreatedMessageId = session.revert?.createdMessageID;
@@ -179,10 +227,12 @@ export async function resumeFromStore(
   this.sessionStartGitPrefetch = false;
   // 存储里的"是否仓库"不是本 runtime 读的；第一次环境公告重读一次，变化时宣告。
   this.repositoryRecheckPending = true;
-  const recoveredCompactTimelineCount = await this.recoverInterruptedCompactTimelines(
-    messages,
-    traceContext,
-  );
+  signal?.throwIfAborted();
+  // 普通重读可能正好看见在途的 compact；不能把仍在运行的操作写成 interrupted。
+  await opening?.refresh();
+  const recoveredCompactTimelineCount = opening
+    ? await this.recoverInterruptedCompactTimelines(messages, traceContext)
+    : 0;
   const hydration = await hydrateMessageHistoryFromSession({
     logger: this.logger,
     artifactStore: this.artifactStore,
@@ -266,13 +316,20 @@ export async function resumeFromStore(
     (message) =>
       message.info.role === "user" && !message.info.summary && !isHiddenReminderMessage(message),
   ).length;
-  this.sessionPersisted = true;
+  signal?.throwIfAborted();
+  const { acceptedIntents, reconciledInputCount, recoveredSteerInputCount } = await reconcileColdInputs(
+    this.sessionStore,
+    messages,
+    opening,
+  );
+  signal?.throwIfAborted();
+  await discardPersistedPendingSteerInputs.call(this, traceContext, opening);
+  signal?.throwIfAborted();
   await syncPersistedSessionTitleForResume.call(this, {
     restoredEvents,
     session,
     traceContext,
   });
-  await this.discardPersistedPendingSteerInputs(traceContext);
   this.pendingPreviousRuntimeAgentNotice = await collectPreviousRuntimeAgentInterruptions
     .call(this, activeMessages)
     .catch((error: unknown) => {
@@ -285,10 +342,20 @@ export async function resumeFromStore(
       });
       return undefined;
     });
-  const recoveredSteerInputCount = 0;
   const resumedTodos = await this.readSessionTodosForContext(traceContext);
   const resumedTarget = await this.readSessionTargetForContext(traceContext);
   this.injectTargetStateIntoMessageHistory(resumedTarget);
+  const { safeToContinue, unknownEffects } = classifyInterruptedCalls(this, activeMessages);
+  if (unknownEffects.length > 0 || acceptedIntents.length > 0) {
+    // 已受理但无回执的命令也可能已产生外部效果。只加入固定提示，不能把接纳正文、
+    // 工具参数或客户端提供的标识提升成新的模型指令。
+    this.messageHistory.addAttachment(
+      "diagnostics",
+      "Interrupted tool calls or accepted commands from the previous runtime may have changed external state. " +
+        "Their outcomes are unknown. Do not retry them or assume success or failure. " +
+        "Verify the effects first and ask the user for confirmation before repeating any action.",
+    );
+  }
 
   const resumedEvent = this.createEvent(
     SessionEventType.SessionResumed,
@@ -299,12 +366,23 @@ export async function resumeFromStore(
       partCount: hydration.partCount,
       recoveredCompactTimelineCount,
       recoveredSteerInputCount,
+      recovery: {
+        history: { messageCount: hydration.messageCount, appliedMessageCount: hydration.appliedMessageCount },
+        safeToContinue,
+        acceptedIntents,
+        unknownEffects,
+        reconciledInputCount,
+      },
       resumedTodoCount: resumedTodos.length,
       resumedTarget: resumedTarget?.status,
     },
     traceContext,
   );
+  await opening?.refresh();
+  signal?.throwIfAborted();
   await this.appendEvent(resumedEvent, traceContext);
+  // 发布失败时同实例仍需允许重试，从账本中重新呈现已收口但尚未发布的未知结果。
+  finishRecovery(this);
   const sessionStartHookResult = await this.runSessionStartHooks(
     sessionStartSourceForResume(activeMessages),
     traceContext,
@@ -353,6 +431,10 @@ export async function resumeFromStore(
     directory: session.directory,
     event: "session.resumed",
     interruptedToolCount: hydration.interruptedToolCount,
+    acceptedIntentCount: acceptedIntents.length,
+    reconciledInputCount,
+    safeToContinueCount: safeToContinue.length,
+    unknownEffectCount: unknownEffects.length,
     messageCount: hydration.messageCount,
     module: "core.runtime",
     partCount: hydration.partCount,

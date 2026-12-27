@@ -2,7 +2,7 @@
 // Bug：加速中的会话分叉后没有把原模型带过去——分叉点消息记录的是加速卡的单轮执行
 // Selection（highspeed-card-spec §5），旧实现把它当成会话选型继承给 child。
 import { describe, expect, it } from "vitest";
-import { HIGHSPEED_PROVIDER_IDS } from "@zcode/shared";
+import { HIGHSPEED_PROVIDER_IDS, OFF_PEAK_PROVIDER_IDS } from "@zcode/shared";
 import {
   cloneModelSelection,
   derivedSessionModelSelection,
@@ -38,7 +38,26 @@ describe("派生会话的常驻 Selection", () => {
     ).toBeUndefined();
   });
 
-  it("普通分叉点继承消息选型，缺失推理档位时回落会话档位", () => {
+  it("执行专用选择不能从消息或临时父选择写入分叉；缺少常驻值时不借默认", () => {
+    for (const providerId of [
+      ...Object.values(OFF_PEAK_PROVIDER_IDS),
+      ...Object.values(HIGHSPEED_PROVIDER_IDS),
+    ]) {
+      const temporary = { ...sessionSelection, providerId, options: { reasoningLevel: "max" } };
+      // 辅助对话直接复制选择，不能依赖只有 stable fork 才经过的外层过滤。
+      expect(cloneModelSelection(temporary)).toBeUndefined();
+      expect(modelSelectionWithOptionFallback(temporary, sessionSelection)).toEqual(sessionSelection);
+      expect(modelSelectionWithOptionFallback(undefined, temporary)).toBeUndefined();
+      const child = derivedSessionModelSelection(temporary, sessionSelection);
+      expect(child).toEqual(sessionSelection);
+      expect(child?.options).not.toBe(sessionSelection.options);
+      expect(derivedSessionModelSelection(temporary, temporary)).toBeUndefined();
+      expect(derivedSessionModelSelection(undefined, temporary)).toBeUndefined();
+      expect(derivedSessionModelSelection(sessionSelection, temporary)).toEqual(sessionSelection);
+    }
+  });
+
+  it("普通分叉点继承消息选型，只允许完全相同的模型身份补会话档位", () => {
     expect(
       derivedSessionModelSelection(
         { providerId: "provider-a", modelId: "model-a", options: { reasoningLevel: "low" } },
@@ -49,16 +68,17 @@ describe("派生会话的常驻 Selection", () => {
       modelId: "model-a",
       options: { reasoningLevel: "low" },
     });
-    expect(
-      derivedSessionModelSelection(
-        { providerId: "provider-a", modelId: "model-a" },
-        sessionSelection,
-      ),
-    ).toEqual({
-      providerId: "provider-a",
-      modelId: "model-a",
-      options: { reasoningLevel: "high" },
-    });
+    const { providerId, modelId } = sessionSelection;
+    expect(derivedSessionModelSelection({ providerId, modelId }, sessionSelection)).toEqual(
+      sessionSelection,
+    );
+    for (const other of [
+      { providerId: "provider-a", modelId },
+      { providerId, modelId: "different" },
+      { providerId: "provider-a", modelId: "model-a" },
+    ]) {
+      expect(derivedSessionModelSelection(other, sessionSelection)).toEqual(other);
+    }
   });
 
   it("分叉点消息没有选型事实时按会话常驻 Selection 派生", () => {

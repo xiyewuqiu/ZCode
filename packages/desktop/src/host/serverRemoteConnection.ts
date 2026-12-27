@@ -138,14 +138,17 @@ function wrapNodeWebSocket(
   const onData = new Emitter<VSBuffer>();
   const onSocketClose = new Emitter<void>();
   const onEnd = new Emitter<void>();
-
+  let closed = false;
   const fireClosed = (code: number, reason: Buffer) => {
+    if (closed) return;
+    closed = true;
     onClose?.({ code, reason: reason.toString("utf8") });
     onSocketClose.fire();
     onEnd.fire();
   };
 
   ws.on("message", (raw: RawData) => {
+    if (closed) return;
     const data = Array.isArray(raw)
       ? Buffer.concat(raw)
       : Buffer.isBuffer(raw)
@@ -153,10 +156,12 @@ function wrapNodeWebSocket(
         : Buffer.from(raw);
     onData.fire(VSBuffer.wrap(new Uint8Array(data)));
   });
-  ws.on("close", fireClosed);
-  ws.on("error", () => {
-    onSocketClose.fire();
-    onEnd.fire();
+  ws.on("close", (code, reason) => fireClosed(code, reason));
+  ws.on("error", (error) => {
+    // 某些 SSH/WSL/Docker Duplex 只发 error 不发 close；不把 error 转成 close
+    // 会让 Manager 永久保留旧 Source owner，后续重连没有触发点。
+    fireClosed(1006, Buffer.from(error instanceof Error ? error.message : String(error)));
+    if (ws.readyState !== ws.CLOSED) ws.terminate();
   });
 
   return {
@@ -164,18 +169,18 @@ function wrapNodeWebSocket(
     onClose: onSocketClose.event,
     onEnd: onEnd.event,
     write(buffer: VSBuffer) {
-      if (ws.readyState === ws.OPEN) {
+      if (!closed && ws.readyState === ws.OPEN) {
         ws.send(buffer.buffer);
       }
     },
     end() {
-      ws.close();
+      if (!closed) ws.close();
     },
     drain() {
       return Promise.resolve();
     },
     dispose() {
-      ws.close();
+      if (!closed) ws.close();
     },
   };
 }
@@ -279,32 +284,37 @@ function connectNodeWebSocket(
       },
     });
     let settled = false;
-    const abort = () => {
+    let abort!: () => void;
+    const releaseAbort = () => options.signal?.removeEventListener("abort", abort);
+    abort = () => {
+      if (settled) return;
+      settled = true;
+      releaseAbort();
       socket.terminate();
       reject(options.signal?.reason ?? new Error("远程连接已取消"));
     };
     options.signal?.addEventListener("abort", abort, { once: true });
-    const releaseAbort = () => options.signal?.removeEventListener("abort", abort);
 
     socket.once("error", (error) => {
       releaseAbort();
-      if (!settled) {
-        reject(error);
-      }
+      if (settled) return;
+      settled = true;
+      reject(error);
     });
     socket.once("close", (code, reason) => {
       releaseAbort();
-      if (!settled) {
-        reject(
-          new Error(
-            reason.length > 0
-              ? `WebSocket closed before ready: ${reason.toString("utf8")}`
-              : `WebSocket closed before ready (${code})`,
-          ),
-        );
-      }
+      if (settled) return;
+      settled = true;
+      reject(
+        new Error(
+          reason.length > 0
+            ? `WebSocket closed before ready: ${reason.toString("utf8")}`
+            : `WebSocket closed before ready (${code})`,
+        ),
+      );
     });
     socket.once("open", () => {
+      if (settled) return;
       releaseAbort();
       settled = true;
       resolve({

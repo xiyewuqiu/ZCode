@@ -8,6 +8,7 @@ import { conversationQuotesSchema } from "../conversationSelection.js";
 import { z } from "zod";
 import {
   conversationRowTargetSchema,
+  opaqueProtocolIdSchema,
   timestampSchema,
   v4ColdResumeWorkspaceSchema,
 } from "./core.js";
@@ -90,7 +91,7 @@ export const commandPayloadSchemas = {
   // firstInput 缺省 → phase=draft 空会话；携带 → 直接 turnHeader+userInput rows。
   createSession: z.object({
     // Host 预留归属使用稳定 ID；CLI 仍负责拒绝覆盖既有会话。
-    sessionId: z.string().min(1).optional(),
+    sessionId: opaqueProtocolIdSchema.optional(),
     additionalDirectories: z.array(z.string().min(1)).max(256).optional(),
     workspaceId: z.string(),
     // 会话 cwd 与 workspace 不同（受管 worktree，docs/git/worktree.md §1.1）。只允许本地
@@ -437,18 +438,21 @@ export const ROW_TARGETING_COMMANDS: ReadonlySet<CommandType> = new Set([
 ]);
 
 // ── 信封 ──
-export const commandEnvelopeSchema = z.object({
+// 准入曾允许空 commandId，而同键 query 无法查回。两端校验同一原串，不 trim 或重建幂等键。
+const commandEnvelopeFieldsSchema = z.object({
   workspace: v4ColdResumeWorkspaceSchema,
   /** 仅 Host 根据当前附件握手注入；未知 CLI 不发送。 */
   pluginDiscoveryUi: z.literal(true).optional(),
+  /** Host → CLI 的单次反向请求关联，不能用作业务命令身份或租约。 */
+  residentChildBindingId: opaqueProtocolIdSchema.optional(),
   /** Host 可信 attachment 注入；CLI 保留到原 input intent。 */
   inputOrigin: z.enum(["desktop", "mobile"]).optional(),
   ttft: localTtftContextSchema.optional(),
   // uuid v7，客户端生成，重试不变。
-  commandId: z.string(),
-  clientId: z.string(),
+  commandId: opaqueProtocolIdSchema,
+  clientId: opaqueProtocolIdSchema,
   // createSession 时为 null。
-  sessionId: z.string().nullable(),
+  sessionId: opaqueProtocolIdSchema.nullable(),
   baseRevision: z.number().optional(),
   baseLogEpoch: z.string().trim().min(1).optional(),
   type: commandTypeSchema,
@@ -456,6 +460,12 @@ export const commandEnvelopeSchema = z.object({
   // 客户端时钟，仅遥测；服务端不用于任何裁决。
   issuedAt: timestampSchema,
 });
+// 反向绑定只发生在指定父会话的两种派生命令；旧端不发关联号，仍按原命令准入。
+export const commandEnvelopeSchema = commandEnvelopeFieldsSchema.refine(
+  ({ type, sessionId, residentChildBindingId }) => residentChildBindingId === undefined ||
+    (sessionId !== null && (type === "forkAssistant" || type === "createSelectionSideSession")),
+  { path: ["residentChildBindingId"], message: "Child binding requires a parent and a child command" },
+);
 export type CommandEnvelope = z.infer<typeof commandEnvelopeSchema>;
 
 /** 校验信封并按 type 校验 payload（信封 schema 无法静态关联 payload，收口在这里）。 */
@@ -593,12 +603,9 @@ export type CommandAck = z.infer<typeof commandAckSchema>;
  * 不表示命令执行失败；调用方不能据此做破坏性清理（docs/git/worktree.md §3.5）。
  */
 export const COMMAND_QUERY_UNAVAILABLE_REASON = "fault.command.queryUnavailable" as const;
-export const commandKeySchema = z
-  .object({
-    // null 只属于全局/createSession 幂等桶；session 命令必须携带 sessionId。
-    sessionId: z.string().nullable(),
-    commandId: z.string().min(1),
-  })
+// null 只属于全局/createSession 幂等桶；session 命令必须携带 sessionId。
+export const commandKeySchema = commandEnvelopeFieldsSchema
+  .pick({ sessionId: true, commandId: true })
   .strict();
 export type CommandKey = z.infer<typeof commandKeySchema>;
 
@@ -632,7 +639,12 @@ export const commandQueryItemSchema = z
     turn: commandQueryTurnSchema.optional(),
   })
   .strict()
-  .refine((item) => !item.turn || item.key.sessionId !== null, "global commands carry no turn");
+  .refine((item) => !item.turn || item.key.sessionId !== null, "global commands carry no turn")
+  // 恢复按 key 清理待确认输入，不能将其他命令的 ACK 当成本条的最终结果。
+  .refine(
+    (item) => item.result === "unknown" || item.result.commandId === item.key.commandId,
+    "command query ACK must match the requested commandId",
+  );
 export type CommandQueryItem = z.infer<typeof commandQueryItemSchema>;
 
 export const commandsQueryResultSchema = z

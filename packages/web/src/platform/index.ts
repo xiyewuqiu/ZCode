@@ -2,6 +2,13 @@ import { type IPlatformService, type RemoteTarget } from "@zcode/shared";
 import { playTaskNotificationSound } from "@zcode/ui";
 import { saveBrowserFile } from "#src/platform/saveBrowserFile.js";
 
+export {
+  bindWebAttachment,
+  prepareWebAttachment,
+  WebTargetChangedError,
+  webTarget,
+} from "#src/platform/webAttachment.js";
+
 export function createWebPlatform(): IPlatformService {
   return {
     canSelectFilePath: false,

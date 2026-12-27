@@ -81,7 +81,23 @@ export function TuiApp({
   const [statusDetails, setStatusDetails] = useState<string[]>([]);
   const [traceId, setTraceId] = useState<string | undefined>();
   const [activeTurnId, setActiveTurnId] = useState<TurnId | undefined>();
-  const [contextUsage, setContextUsage] = useState<ContextUsage>({});
+  const [contextUsage, setContextUsage] = useState<ContextUsage>(() => initialResult?.projection ?? {});
+  const { subscribeAttachment, workspaceDirectory } = options;
+  // 服务观察与提交是两条独立路径。后台帧只更新投影，不能清空新草稿、选择器或触发本地审批。
+  useEffect(() => {
+    if (!subscribeAttachment) return;
+    let active = true;
+    const unsubscribe = subscribeAttachment((snapshot) => {
+      if (!active) return;
+      if (snapshot.mode) setMode(snapshot.mode);
+      if (snapshot.projection) setContextUsage(snapshot.projection);
+      setMessages(appendAgentResult([], snapshot, { workspaceDirectory }));
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [subscribeAttachment, workspaceDirectory]);
   const [cacheStats, setCacheStats] = useState<CacheStats | undefined>();
   const [usage, setUsage] = useState<ModelUsageSummary | undefined>();
   const [todos, setTodos] = useState<TodoItem[]>([]);
@@ -247,8 +263,7 @@ export function TuiApp({
     [effortCommand, filteredSlashCommands, modeCommand, modelCommand, slashSelection],
   );
 
-  // 增强流只改文本，不按占位符裁剪附件：取消/错误必须能逐字恢复原草稿，
-  // 而 delta 中间态可能暂时丢掉 @mention，不能因此永久删除附件。
+  // 只在剥离 /enhance 前缀和写回权威终稿时更新编辑器；增量预览不参加输入历史和附件过滤。
   const applyEnhancementDraft = useCallback((value: string) => {
     draftRef.current = value;
     setDraftState(value);
@@ -258,7 +273,7 @@ export function TuiApp({
     inputHistoryDraftRef.current = undefined;
   }, []);
 
-  // 共享 Prompt Enhancer：草稿 → 流式回填；服务与工作区路径都由 CLI 注入。
+  // 共享 Prompt Enhancer：流式预览与可提交草稿隔离。
   const promptEnhancement = usePromptEnhancement({
     draftAttachmentsRef,
     draftRef,
@@ -269,7 +284,12 @@ export function TuiApp({
     setStatus,
     workspacePath: options.workspaceDirectory,
   });
-  const { start: startPromptEnhancement } = promptEnhancement;
+  const { cancel: cancelEnhancement, isActive: isEnhancing, start: startPromptEnhancement } = promptEnhancement;
+  const editPromptDraft = useCallback((value: string) => {
+    // 输入框只显示真实草稿；首个手动修改同步撤销旧请求，避免同帧改回原文后迟到终稿越权写入。
+    setDraftValue(value);
+    cancelEnhancement();
+  }, [cancelEnhancement, setDraftValue]);
   const startEnhancement = useCallback(() => {
     void startPromptEnhancement();
   }, [startPromptEnhancement]);
@@ -305,18 +325,19 @@ export function TuiApp({
     turnRef: abortControllerRef,
   });
 
-  // `/enhance [draft]` 在本地拦截：增强当前草稿（参数即草稿），不创建回合、不提交模型。
-  // 先跑一遍提交解析，补全面板选中的 /enhance 也走这里，而不是落到命令中心。
+  // /enhance 参数优先取本次实际提交值，避免粘贴后立即回车时上一帧的补全选项吞掉参数。
   const submitValueWithEnhance = useCallback(
     async (value: string, submitOptions?: Parameters<typeof submitValue>[1]) => {
-      const enhanceDraft = parsePromptEnhanceCommand(resolveSubmittedText(value));
+      // 焦点仍在输入框，等待终稿时不得用 Enter 把原稿排入活动会话。选择弹窗保留自己的提交路径。
+      if (!selection && isEnhancing()) return;
+      const enhanceDraft = parsePromptEnhanceCommand(value) ?? parsePromptEnhanceCommand(resolveSubmittedText(value));
       if (enhanceDraft !== undefined) {
         await startPromptEnhancement(enhanceDraft);
         return;
       }
       await submitValue(value, submitOptions);
     },
-    [resolveSubmittedText, startPromptEnhancement, submitValue],
+    [isEnhancing, resolveSubmittedText, selection, startPromptEnhancement, submitValue],
   );
 
   const pasteClipboardImage = useClipboardImagePaste({
@@ -351,7 +372,8 @@ export function TuiApp({
   });
 
   const fileMentions = useFileMentionController({
-    busy,
+    // /enhance 的参数可能以 @路径 结尾；增强期间不能由程序回填触发新菜单截住 Esc。
+    busy: busy || promptEnhancement.enhancing,
     draft,
     editorRef: inputEditorRef,
     listWorkspacePathSuggestions: options.listWorkspacePathSuggestions,
@@ -383,10 +405,10 @@ export function TuiApp({
     abortControllerRef,
     approvalQueue,
     busy,
-    cancelEnhancement: promptEnhancement.cancel,
+    cancelEnhancement,
     copyCurrentSelection,
     effortSelection: effortCommand.selection,
-    enhancing: promptEnhancement.enhancing,
+    isEnhancing,
     filteredEffortOptions: effortCommand.filteredOptions,
     filteredSlashCommands,
     filteredModeOptions: modeCommand.filteredOptions,
@@ -434,6 +456,7 @@ export function TuiApp({
     draft,
     editorRef: inputEditorRef,
     enhancingHint: promptEnhancement.statusText,
+    enhancementPreview: promptEnhancement.previewText,
     indexStatus: indexStatusLabel,
     inputCursorToEndVersion,
     lastError,
@@ -448,7 +471,7 @@ export function TuiApp({
     queuedInputs,
     selection,
     fileMention: fileMentions.state,
-    setDraftValue,
+    setDraftValue: editPromptDraft,
     sidebarLayout: sidebar.layout,
     sidebarSections: sidebar.sections,
     effortOptions: effortCommand.filteredOptions,

@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { buildRemoteHostWorkspaceIdentity } from "@zcode/shared";
+import {
+  buildRemoteHostWorkspaceIdentity,
+  remoteHostIdFromWorkspaceIdentity,
+  workspaceRoutePathKey,
+} from "@zcode/shared";
 import { readProjectCatalog } from "#src/project-catalog/index.js";
 import type {
   ProjectNavigationPort,
@@ -70,8 +74,8 @@ export function createProjectWorkspaceNavigation(
           hostId,
         );
         if (
-          directories.workspacePath !== existing.task.workspacePath ||
-          directories.workspaceIdentity !== existing.task.workspaceIdentity
+          workspaceRoutePathKey(directories.workspacePath) !== workspaceRoutePathKey(existing.task.workspacePath) ||
+          (directories.workspaceIdentity?.trim() || undefined) !== (existing.task.workspaceIdentity?.trim() || undefined)
         )
           throw new Error("project.task-directory-mismatch");
         return directories;
@@ -109,12 +113,13 @@ export function createProjectWorkspaceNavigation(
           throw new Error("project.navigation-stale");
       };
       const prepared = await resolveDirectories(existing);
-      const directories = {
-        ...prepared,
-        workspaceIdentity:
-          prepared.workspaceIdentity ??
-          buildRemoteHostWorkspaceIdentity(hostId, prepared.workspacePath),
-      };
+      // ProjectService 已按原任务核对 cwd。受管 worktree 的项目身份可指向另一根目录，
+      // 这里只校验 Host，不按 cwd 重建已有身份，也不拿身份中的路径替换实际目录。
+      const workspaceIdentity = prepared.workspaceIdentity?.trim() ||
+        buildRemoteHostWorkspaceIdentity(hostId, prepared.workspacePath).trim();
+      if (!prepared.workspacePath.trim() || remoteHostIdFromWorkspaceIdentity(workspaceIdentity) !== hostId)
+        throw new Error("project.task-directory-mismatch");
+      const directories = { ...prepared, workspaceIdentity };
       await assertCurrent();
       // Registry 在 provisional scope 提交前再次调用；迟到失败只撤销本次尚未发布的 scope。
       const remote = await port.openRemoteWorkspace({ host, directories, owner, assertCurrent });

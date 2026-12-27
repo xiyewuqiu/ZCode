@@ -1,6 +1,6 @@
 # 稳定外部 API：hello/能力协商与 stdio/HTTP 双 transport
 
-> 状态：执行中（2026-12-26）。上位规格：`docs/specs/desktop-agent-evolution.md` §7「稳定外部 API」。
+> 状态：执行中（2026-12-26）。上位规格：`docs/specs/desktop-agent-evolution.md` §4.1、§7「稳定外部 API」。
 > 本文是该里程碑的契约与当前最小正确切片说明；未实现项在 §5 明确列出，不假装完成。
 
 ## 1. 目标与边界
@@ -19,8 +19,9 @@
 
 ## 2. 传输无关契约
 
-协议实现与 schema 单一来源：`packages/shared/src/zcode-protocol/external-api.ts`，
-通过 `@zcode/shared` 导出。传输层/服务端实现位于 `packages/server/src/external-api/**`。
+基础信封和 v1 操作 schema 来自 `packages/shared/src/zcode-protocol/external-api.ts`，
+通过 `@zcode/shared` 导出。服务端实现及下文明确标注的可选扩展位于 `packages/server/src/external-api/**`。
+扩展复用 v1 通用信封和既有字段 schema，只经显式能力交集启用；未改 shared 常量、客户端或内部协议。
 
 ### 2.1 消息信封
 
@@ -117,18 +118,25 @@ type ExternalSubscriptionClosedMessage = {
   `unsupportedCapabilities`，其余能力照常协商。
 - 每个方法可声明 `requiredCapability`；未启用时返回 `capability_unavailable`（附
   `method` 与 `requiredCapability`），不能由单次请求临时绕过。
-- 核心方法 `server/info` 不依赖能力，任何成功握手都可用。
+- 核心方法 `server/info` 不依赖能力，返回与 hello 一致的版本、能力和连接快照。两个入口用同一公开方法白名单；禁止原型查找、动态内部 RPC 或注入未登记方法。该能力的全部必需 handler 和对应服务端口都已接线才可公布，配置的 `supportedCapabilities` 只能再收窄，不能凭配置扩权。
 
-当前切片公布并实现的能力：
+当前操作面：
 
 | 能力 | 方法 | 说明 |
 | --- | --- | --- |
 | `sessions.read` | `sessions/list`、`sessions/read` | 会话摘要与会话投影只读 |
 | `sessions.write` | `sessions/create`、`sessions/stop`、`sessions/compact` | 经既有 v4 命令面执行的最小会话生命周期写操作（见 §4） |
 | `events.read` | `events/read` | 会话事件追加日志的只读分页 |
-| `events.subscribe` | `events/subscribe`、`events/unsubscribe` | 基于既有事件源的有界轮询订阅与推送（见 §4.1） |
+| `sessions.resume` | `sessions/resume` | 服务端可选扩展，临时只读挂接、恢复当前投影与事件水位 |
+| `sessions.rename` | `sessions/rename` | 服务端可选扩展，显式改名；`sessions.write` 不自动获得 |
+| `commands.read` | `commands/read` | 服务端可选扩展，查询原命令裁决，不触发重发 |
+| `events.subscribe` | `events/subscribe`、`events/unsubscribe` | 真实事件源的有界推送（见 §4.1） |
 | `input.write` | `input/send` | 向既有会话发送文本输入 |
-| `approvals.respond` | `approvals/respond` | 应答既有待审批交互 |
+| `approvals.respond` | `approvals/respond` | 应答 owner 当前 permission 交互，不授权模式切换 |
+| `queue.read` | `queue/read` | 从独立 V4 初始快照读取队列与 CAS 版本 |
+| `queue.write` | `queue/edit`、`queue/reorder`、`queue/delete`、`queue/sendNow`、`queue/setAutoDrain` | 显式队列命令，不能由 `input.write` 推导 |
+| `interactions.read` | `interactions/read` | owner 待答权限与非敏感用户提问的白名单投影 |
+| `interactions.respond` | `interactions/respond` | 仅非敏感 userInput；不授予 permission 应答权 |
 
 ### 2.4 结构化错误
 
@@ -145,7 +153,9 @@ type ExternalSubscriptionClosedMessage = {
 | `connection_not_found` / `connection_expired` | HTTP 连接 id 不存在/过期 | `connectionId` |
 | `workspace_forbidden` | 目标 workspace 不在服务端允许列表 | `workspacePath` |
 | `payload_too_large` | 请求体/行超过上限 | `limitBytes` |
-| `handler_failed` | handler 抛出的非协议错误 | `method`（message 截断） |
+| `handler_failed` | 非协议异常，不向外转发内部异常原文 | `method` |
+| `command_outcome_unknown` | 写请求递交后未取得匹配裁决；不等于执行失败，不可自动重试 | `commandId`、`sessionId`（创建时为 null） |
+| `event_gap` | 事件缺口无法在有界窗口内修复，或同一序号对应不同事件 | `afterSeq`，须恢复快照 |
 | `internal_error` / `invalid_response` | handler 返回值不符合契约 schema | `method`、`issues` |
 
 ## 3. 双 transport
@@ -203,9 +213,9 @@ packages/server/src/external-api/
   过期/不存在返回结构化 `connection_not_found` / `connection_expired`。
 - 请求体上限 1 MiB（与现有物理帧口径一致），超限返回 `payload_too_large`。
 - HTTP 状态码只表达传输结果，错误语义以响应体 `error.code` 为准：
-  `unauthorized`→401、`capability_unavailable`/`workspace_forbidden`→403、
-  `method_not_found`→404、`payload_too_large`→413、`handler_failed`/`internal_error`→500、
-  其余客户端错误→400。
+  `unauthorized`→401、`capability_unavailable`/`workspace_forbidden`/`fault.sessionResident.readonly`→403、
+  `method_not_found`→404、`event_gap`/`command_outcome_unknown`→409、`payload_too_large`→413、
+  `handler_failed`/`invalid_response`/`internal_error`→500、其余客户端错误→400。
 - workspace 范围：入口默认只允许 `ZCODE_SERVER_WORKSPACE`（缺省 `process.cwd()`）；
   请求指向其他 workspace 时在 handler 进入服务前拒绝（`workspace_forbidden`）。
 
@@ -236,20 +246,43 @@ packages/server/src/external-api/
 | `sessions/create` | `sessions.write` | `workspace`、`sessionId?`、`firstInput?`（仅 `text`）、`commandId?` | `sessionId?` + `inputId?` + command ACK 状态 | `sendConversationCommandV4`（`createSession` 信封） |
 | `sessions/stop` | `sessions.write` | `workspace`、`sessionId`、`expectedForegroundExecutionId?`、`commandId?` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`stop` 信封，停当前 turn） |
 | `sessions/compact` | `sessions.write` | `workspace`、`sessionId`、`commandId?` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`compact` 信封） |
+| `sessions/resume` | `sessions.resume` | 同 `sessions/read` | `sessions/read` 结果 + `eventSeq`、`stateRevision`、`activeTurnId?` | `subscribeConversationV4` 后 `readSession`，结束释放作用域 |
+| `sessions/rename` | `sessions.rename` | `workspace`、`sessionId`、`title`（去空后 1..256）、`commandId` | `sessionId` + command ACK 状态 | `sendConversationCommandV4`（`renameSession`） |
+| `commands/read` | `commands.read` | `workspace`、`sessionId`（创建用 null）、`commandId` | `commandId`、`status`（含 `unknown`）、可选 `reasonCode`、`sessionId`、`inputId` | `queryConversationCommandsV4` 单键查询 |
 | `events/read` | `events.read` | `workspace`、`sessionId`、`afterSeq?`、`limit?` | 事件列表稳定投影 | `IZCodeAgentService.readSessionEvents` |
 | `events/subscribe` | `events.subscribe` | `workspace`、`sessionId`、`afterSeq?`、`limit?`、`pollIntervalMs?`、`maxEvents?`、`maxDurationMs?` | 订阅创建结果（`subscriptionId` + 生效上限） | 同上，按窗口轮询 `readSessionEvents` |
 | `events/unsubscribe` | `events.subscribe` | `subscriptionId` | `{ subscriptionId, closed }` | 订阅管理器取消（按连接归属校验） |
 | `input/send` | `input.write` | `workspace`、`sessionId`、`text`、`inputId?`、`requestedDelivery?` | `inputId` + command ACK 状态 | `sendConversationCommandV4`（`sendText` 信封） |
 | `approvals/respond` | `approvals.respond` | `workspace`、`sessionId`、`interactionId`、`answer`、`commandId?` | command ACK 状态 | `sendConversationCommandV4`（`resolveInteraction` 信封） |
 
+| `queue/read` | `queue.read` | `workspace`、`sessionId` | `sessionId`、`revision`、`autoDrain`、`pauseReason?`、`items[]`（`queueItemId`、`kind`、`text`、`state`、`locked`） | 一次性只读 V4 snapshot.queue |
+| `queue/edit` | `queue.write` | `workspace`、`sessionId`、`commandId`、`queueItemId`、`newText` | `sessionId` + ACK | `editQueueItem`，只改正文，不提交 editorId、不解他人锁 |
+| `queue/reorder`、`queue/delete`、`queue/sendNow`、`queue/setAutoDrain` | `queue.write` | `workspace`、`sessionId`、`commandId`、`baseRevision`；前三者带 `queueItemId`，重排另带 `beforeQueueItemId`（null 为末尾）；自动续跑只带 `autoDrain` | `sessionId` + ACK | `reorderQueueItem`、`deleteQueueItem`、`sendQueuedNow`、`setAutoDrain` |
+| `interactions/read` | `interactions.read` | `workspace`、`sessionId` | `sessionId`、`interactions[]`（id、类型、提示、可选项、是否可输入、用户问题） | 一次性只读 V4 snapshot.pendingInteractions |
+| `interactions/respond` | `interactions.respond` | 同审批；`commandId` 必填 | 同审批 | 经同一 `resolveInteraction` 交给 broker |
+
 安全/一致性约束：
 
-- `workspace` 目标统一为 `{ workspacePath, workspaceIdentity?, remoteSessionId? }`，
-  先过允许列表，再传给既有服务；`workspaceIdentity` 缺省时由服务按现有规则解析，
-  外部 API 不手写 identity 格式。
-- `sessions/read` 的 `pendingApprovals[].interactionId` 取既有投影的 permission
+```text
+HTTP / stdio → 外部 hello 固定能力 → 公开方法 + 严格 schema + 可信目标
+  写 → Host terminal-client 绑定 external:<clientId> → 既有会话精确归属校验 → sendConversationCommandV4
+     → CLI lifecycle / CommandInbox → ACK（未知则按原键只读查询）
+  队列/交互读取 → 先监听，再订阅 → 匹配 ACK/首帧/epoch → 裁剪投影 → 释放观察者
+  恢复 → 独立只读 V4 订阅 → 现存 runtime 的快照和事件水位 → 释放该观察者
+  订阅 → 独立只读 V4 订阅 → 通知唤醒同一事件读循环 → 有界补洞 → 写回完成再推进游标
+```
+
+- 无 handler 的握手不公布能力。生产写入必须由绑定的 scope 提交，不能回退到基础服务。按真实端口裁剪：无查询端口不公布查询，无订阅/退订/帧或生命周期端口不公布观察能力；无 scope 的嵌入端只支持基础只读和轮询。核验 Host hello 的版本、模式和连接归属；写前解析完整命令与 payload，写后验证 ACK 结构、幂等键和关联结果。查询只接受单个精确匹配结果。
+- 既有会话经 Host `listSessions({sessionIds:[id]})` 精确确认归属，不以调用方的 `sessionId` 或同名目录猜测。生产 `sessions/read` 与 `events/read` 复用只读挂接，避免冷会话直接读取空 runtime。队列 CAS 仅使用调用者已读 V4 `revision`，不得用 `runtime.stateRevision`、服务端最新版本代填或自动重试。队列文本编辑遵循 CLI 原有无 CAS 规则，锁、忙闲、提升与 staleness 全由 CLI 裁决。
+- 交互应答先在同一作用域核验当前快照的 ID、种类、选项和回答形状；不得跨会话、跨类型、代答敏感输入、授权模式切换或转发 Hook/插件安装交互。不输出原始 input、detail、权限 response、编辑者或配置；校验不是裁决，竞态仍由 broker 处理，ACK 不证明选项已生效。
+
+- 工作区由宿主配置，不信任调用方自报身份。独立入口的路径白名单只允许本机：规范路径命中且 `workspaceIdentity` 缺省或等于本地路径，禁止 `remoteSessionId`；归一后以配置路径传给服务。嵌入端允许显式注入远端完整目标，`workspacePath`、非空 `workspaceIdentity`、`remoteSessionId` 须全部匹配，原样路由。空白名单拒绝所有目标。会话返回值按 `workspaceKey` 和 `sessionId` 校对，不能拿 worktree cwd 代替键。
+- 生产入口在服务内建立 `terminal-client` / `web-remote-replayable` 作用域。每个观察者独立，避免同 topic 相互替换。恢复经 Host 既有冷订阅，不直接调用旧 `resumeSession`、`ensureSessionReady`、运行时 stop/restart，不重发输入、不触发接管。`eventSeq` 来自同一快照的 `runtime`，不是 v4 帧序号，`activeTurnId` 不是 stop 的 `expectedForegroundExecutionId`。
+- 调用方生成并保存 `commandId`（输入为 `inputId`）与原始意图；请求 id 不是幂等键。命令仅递交一次，未知结果先查原键，查询不可用、无记录或回执不匹配均不得推断成功或可重发。外部端不维护第二本命令账；不保证任意命令跨重启去重或检测同键改意图。
+- `sessions/read` 与 `sessions/resume` 共用 `pendingApprovals` 投影。旧 `pendingPermissions` 也记录等待用户输入的工具；即使带有允许/拒绝选项，V4 归为 `userInput` 的 `AskUserQuestion`、`ExitPlanMode`、`McpElicitation` 也不列作权限审批。应答仍以当前 owner 的唯一 `permission` 交互为准，不由旧投影授权。
+- `pendingApprovals[].interactionId` 取既有投影的 permission
   `requestId`（与 v4 `resolveInteraction.interactionId` 同源）；`options[].optionId`
-  原样来自既有权限选项，外部 API 不生成/猜测可选项。
+  原样来自既有权限选项，外部 API 不生成/猜测可选项。旧读投影 `allow_once`、`allow_project` 与 V4 的 `allowOnce`、`allowAlways` 存在固定命名差异；仅应答时在当前 owner 同时给出对应 ID 和种类且唯一时映射。绝不按显示文字、序号或只按种类匹配，`allowSession` 不等于项目授权。
 - `input/send` 的 `inputId` 映射为 v4 `sendText` 的 `commandId`（幂等键与 turn inputId
   对齐）；`approvals/respond` 用 `commandId` 作为 `resolveInteraction` 的幂等键。
   `clientId` 统一加 `external:` 前缀以归属到外部连接，不冒充桌面/手机客户端。
@@ -263,19 +296,19 @@ packages/server/src/external-api/
   可选传递 CLI 的 stale-stop 保护；不暴露运行时生命周期 stop/restart/ensureReady。
 - `sessions/compact` 映射 v4 `compact` 命令且省略 `modelSelection`，由 CLI 在接收边界
   固定当前 Session Selection，不借此暴露配置面。
-- `sessions/create` 的 `accepted`/`duplicate` 结果必须带实际 `sessionId`（结果 schema 强校验）；
-  其余状态透传 `reasonCode/message`。
+- `sessions/create` 的 `accepted`/`duplicate` 结果必须带实际 `sessionId`。原请求带 `firstInput` 时还必须收到 `result.input.inputId === commandId`；缺失或不匹配一律返回 `command_outcome_unknown`，保留原键且不重发。未带 `firstInput` 的空会话允许成功回执省略 `input`，不补造 `inputId`。其余状态仍透传 `reasonCode/message`。
 - 无法安全映射的会话命令明确不提供（见 §5）：`sessions/fork` 需要 CAS
   `baseRevision`/`baseLogEpoch` 与 conversation row target，属于内部行目标语义；
   `sessions/close` 在 v4 命令面无对应（只有 legacy `session/close` 服务方法），
   不直调内部实现绕过 CommandInbox。两者调用返回 `method_not_found`。
 - 外部 API 不声明 trusted-host-relay，不暴露附件上传、文件系统、终端、插件/工作流写入口。
 
-### 4.1 事件订阅语义（轮询式有界推送，不宣称实时）
+### 4.1 事件订阅语义（通知唤醒 + 有界读取）
 
-事件源现状：`IZCodeAgentService.readSessionEvents` 是对 CLI/runtime 事件日志的请求-响应读取，
-没有可用于外部 API 的现成推送流。因此 `events.subscribe` **复用它做轮询**，不复制会话/事件
-状态，也不宣称“实时”：
+- 两个生产入口都挂接 `subscribeConversationV4`，只把该 topic、该 subscriptionId 的 `onDynamicConversationFrame` 当作唤醒信号；不外发内部帧，不把 v4 序号当作 `afterSeq`，不用没有对称退订的旧 `session/subscribe`。连接或实例失效结束观察，不静默换代。嵌入端未注入作用域时只支持原有轮询，不公布恢复和命令查询。
+- `events/read` 和推送唯一来源均为 `readSessionEvents` 的真实事件。CLI `readProtocolSessionEvents` 对 `limit` 取尾页；不能直接以最后序号跳过头部。过滤非目标会话、排序、按序号和事件 ID 去重，缺前序时扩大读取窗口（最多 4096 条），只取游标之后的连续前页。仍有缺口或身份冲突则返回 `event_gap`，订阅以 `poll_failed` + `event_gap` 结束，不编造事件。未消费的页留在 owner。
+- 水位只适用于同一运行实例、同一投递序列。`sessions/resume` 附带不透明 `eventEpoch`，由真实 workspace/会话、运行实例、订阅日志代际和投递种类派生，不含 V4 序号；已协商 `sessions.resume` 的调用方可在 `events/read`、`events/subscribe` 连同最后已消费的 `afterSeq` 原样回传。重新 hello 后也必须重新协商能力。同代从下一条补读；代际不符、游标超前或已知水位内事件缺失返回 `event_gap`（HTTP 409），须重新恢复快照。兼容只带 `afterSeq` 的 v1，但裸序号无法证明跨重启连续性。不是持久化 journal 的无损流。
+- 首帧在订阅 ACK 前到达时按有界窗口暂存，按该 scope 的 topic、subscriptionId、logEpoch、快照会话与 seq 校验重组。挂接中断即释放 scope；HTTP TTL/取消、stdio EOF/输出失败都终止观察，迟到 ACK/读结果不发布。事件推送和结束帧都等待各自创建响应写完。
 
 - 一个订阅只绑定一个 `workspace` + `sessionId`；同连接可创建多个订阅，帧用
   `subscriptionId` 隔离。`afterSeq` 缺省为 0，只推送 `seq > cursor` 的事件，游标随推送
@@ -283,8 +316,7 @@ packages/server/src/external-api/
   `afterSeq` 新建订阅续读，但服务端不持久化订阅状态、不提供自动重连。
 - 显式有界参数（`.strict()`，多余字段拒绝）：
   - `limit`：单次轮询最多读取条数，`1..500`，缺省 100；
-  - `pollIntervalMs`：轮询间隔，`10..60000`，缺省 1000；首次轮询延迟一个间隔，保证
-    `external-response` 先于任何 `external-event` 写回；
+  - `pollIntervalMs`：补读间隔，`10..60000`，缺省 1000；订阅响应先于事件。通知只标记一次待补读，不并发读取，不积压内部帧；
   - `maxEvents`：订阅累计推送上限，`1..1000`，缺省 1000；达到后发
     `external-subscription-closed(max_events)`；
   - `maxDurationMs`：绝对存活上限，`10..3600000`，缺省 300000（5 分钟）；到期发
@@ -293,8 +325,38 @@ packages/server/src/external-api/
   事件内存队列。轮询异常结束订阅并发 `closed(poll_failed)`（message 截断 1024）；传输写回
   失败或连接关闭时静默清理（不写关闭帧）。`events/unsubscribe` 只按同一 `connectionId`
   归属取消，跨连接返回 `closed: false`；取消不额外发关闭帧。
-- 延迟上限约等于 `pollIntervalMs`；若未来 runtime 提供真正事件流，可在保持
-  `external-event` 帧形状与订阅参数不变的前提下替换 `readEvents` 实现，无需改契约版本。
+- 显式取消也结束对应 SSE 响应。HTTP 过期、流断开、stdio 关闭及达到上限均移除监听、定时器和所属观察者，不停止任务。
+
+### 4.2 关闭、权限与能力边界（v1 兼容）
+
+```text
+HTTP 注册表 TTL / 请求断开 ─┐
+stdio 管道结束 / 出错 / 信号 ─┴→ 终止连接或流 → 取消该作用域的等待和推送 → 释放 Host facade
+订阅管理器：创建 → 等本请求响应写完 → 串行读写 → 等待末帧 → 结束
+               └────────── 任一未结束阶段可静默取消 ─────────┘
+```
+
+- 连接和事件出口的取消信号同时生效。一次订阅对应一个独立观察者；同一会话允许多订阅，不把请求关联 id 当作去重键。活动订阅 ID 冲突不得替换原订阅。按 `connectionId + subscriptionId` 首次取消返回 `closed: true`，重复、跨连接或已结束返回 `false`；取消、断流和重复 dispose 不重复释放，不再写等待中的末帧。管理器 dispose 后拒绝迟到的注册。已提交命令不重发、不撤销；创建回执的输入 ID 必须匹配原命令键。
+- stdio 只持有一个连接级取消源，输入结束、输出关闭/失败或 dispose 立即停止准入并解除背压等待，不等待悬挂的 Host 应答。协议致命错误与输出失败走入口既有退出清理。HTTP 关闭与监听并发时也须收口；握手到期而尚未发出响应头的请求返回结构化 `connection_expired`，不返回空的成功响应。
+- 未配置任何有效工作区时只提供核心方法。订阅和取消必须同时接线，订阅管理器释放后新握手不再宣告推送；存量连接的握手快照不改写，但不再准入新订阅。能力只依赖该方法组实际需要的端口：队列写经绑定命令面和调用方版本，不要求快照读取；审批与交互应答必须可读 owner 快照。禁止将未接线的能力退回基础写端口。
+- `sessions/read`、恢复和交互投影都排除权限模式切换选项；无可选项的权限不作为可应答审批展示。拒绝歧义选项、不允许普通提问能力代答 `plan_approval` 或敏感输入。事件分页和推送保留交互事件的序号、类型与关联标识，裁掉权限原始输入、选项响应、问题正文和用户回答，不以事件读取旁路交互权限。
+- 回归场景：受限端口/空授权集合的握手、模式选项与计划审批隔离、创建回执错键、交互事件双出口脱敏、背压期间取消和重复清理、stdio 在挂接或输出等待期间断开、HTTP 监听期间关闭及挂接期间过期。
+
+### 4.3 生产入口与准入边界（2026-12-27）
+
+```text
+HTTP 配置路径 → Source Server.resolveWorkspace → 可信项目键 ┐
+stdio 配置路径 → 独立本机 Host（不接收桌面代理身份）       ├→ 固定能力交集 → terminal-client
+HTTP 注册表握手 / stdio 管道寿命 ──────────────────────────┘        │
+  观察 → 先监听 → 校验 ACK + 同路由 initial → 只读快照/真实事件 → 释放观察者
+  写入 → 同一 Host 的 SourceSessionWrites → 原命令面 → CommandInbox / broker → 原键裁决
+```
+
+- 路径白名单是对外契约，不能把 HTTP 的本地路径当作 Source Server 内部项目键。只用宿主配置路径解析，失败拒绝启动；不接受调用方替换身份。stdio 不继承桌面代理权限。两端可用 `ZCODE_EXTERNAL_API_CAPABILITIES`（逗号分隔）收窄真实可用能力；未设置沿用已接线集合，空值仅留核心，未知名称不扩权。带 `firstInput` 的创建同时要求 `sessions.write` 和 `input.write`，空创建仍只需前者。
+- 两端都按握手寿命向既有 scope 注入同一进程的 Agent 写权所有者；不能按请求、观察者或自报 clientId 交接写权。HTTP 断开单条 RPC/SSE 不等于注销握手；HTTP 到期/删除/关服及 stdio EOF/错误/释放终止该连接授权，已递交命令由 Host 结算，不另造队列或跨进程锁。HTTP 没有主动注销方法。
+- Host 明确在准入前拒绝的 `fault.sessionResident.readonly` 原码返回 `external-error`（HTTP 403），不当作丢 ACK；其他无法证实是否递交的异常、错误关联或不相容的成功结果为 `command_outcome_unknown`（HTTP 409）。两者都不重试、不切换到裸服务。停止和交互应答先按 `existing-only` 核对现有会话；应答还须核实现存运行态，再绑定独立快照。拒绝许可别名歧义、过长反馈以及伪造的权限模式回执。
+- 生产读取、恢复、订阅都必须收到并校验所属 initial 快照；不能凭 subscribe ACK 发布成功。每次事件读取后再核对原 runtime 身份和代际；运行时更换、失效或空洞即中止，不换源续读。通知仍只唤醒，不转发原始帧。
+- 验收：两个同名客户端竞争同一会话时只允许原握手写；原握手只读挂接/释放后再写仍可用，竞争者收到 403 且底层命令计数不变。裁掉输入能力后禁止借创建执行文本。错误首帧、换代中的迟到事件不得发出成功；丢 ACK 只允许按原键查询，拒绝与未知均只调用一次。核实 HTTP 实际传递解析后的项目键、stdio 关闭时释放写权。
 
 ## 5. 尚未暴露的 API 与 transport 能力（明确不假装完成）
 
@@ -302,7 +364,7 @@ packages/server/src/external-api/
 调用未声明能力的方法返回 `capability_unavailable`：
 
 - 会话写面：已提供的最小集合是 `sessions/create`、`sessions/stop`（仅停当前 turn）、
-  `sessions/compact`（见 §4）。其余仍未暴露：恢复/fork/关闭/重命名/归档/置顶/删除项目数据、
+  `sessions/compact` 和独立授权的 `sessions/rename`（见 §4）。仍未暴露：写接管、fork/关闭/归档/置顶/删除项目数据、
   goal 操作、运行时生命周期 stop/restart/ensureReady。其中：
   - `sessions/fork` 明确不做：v4 `forkAssistant` 需要 CAS `baseRevision`/`baseLogEpoch`
     与 conversation row target，并涉及 Host 受管 worktree 预留；暴露会把内部行目标与
@@ -310,10 +372,10 @@ packages/server/src/external-api/
   - `sessions/close` 明确不做：v4 命令面无 close（仅 legacy `session/close` 服务方法），
     直调该服务方法会绕过 CommandInbox 的串行 admission；外部 API 不直调内部实现。
   - `sessions/stop` 不覆盖运行时生命周期 stop/restart/ensureReady（同样的统一收口前提）。
-- 队列面：查看/编辑/重排/删除队列项、`sendQueuedNow`、`setAutoDrain`、steer/guide 控制。
+- 队列面：编辑锁申请/释放、批量配置变更、持久化、切换默认 steer/guide 策略；交互面：敏感输入、插件安装、工作区 Hook、权限模式变更。
 - 配置面：模型/思考深度/协作模式/权限模式切换、provider/账号配置、MCP/插件设置。
-- 事件面：真实事件源推送/WebSocket、跨会话 fan-in 单订阅、事件类型过滤、服务端订阅持久化与
-  自动重连（当前 `events.subscribe` 是基于 `readSessionEvents` 的轮询 + `afterSeq` 客户端
+- 事件面：原生逐帧直推/WebSocket、跨会话 fan-in 单订阅、事件类型过滤、服务端订阅持久化与
+  自动重连（当前 `events.subscribe` 是通知唤醒 `readSessionEvents` + `afterSeq` 客户端
   续读，见 §4.1）；无推送时的降级仍是 `events/read` 分页。
 - 附件面：附件上传 begin/chunk/commit/abort、附件读取/预览、视频预览源。
 - 其他域：workspace 文件/终端/git、插件与技能管理/安装、已保存工作流、自动化任务、
@@ -351,10 +413,7 @@ packages/server/src/external-api/
 
 ### 门禁与已知缺口
 
-- `packages/server/src` 与 `packages/shared/src` 在 `architecture-policy.yaml` 中均为
-  `managed: false`，按现有规则新增源码文件会命中 `unmanaged-new-file`。本项不改 policy，
-  需在 `exceptions` 增补一条 `unmanaged-new-file` 例外列出上述新源码文件（测试文件已被
-  规则的 `TEST_LIKE` 排除，无需列入）；模块所有者后续收编 `server`/`shared` 为 managed 时删除。
+- 现有实现文件由 `architecture-policy.yaml` 的 `wave2-stable-external-api-new-files` 例外覆盖；不接管整包。
 - 新测试文件已登记到 `scripts/engineering-test-files.json`（本项未改该共享文件）。
 
 ## 8. 验证
@@ -376,6 +435,6 @@ packages/server/src/external-api/
   accepted/duplicate 必须带 `sessionId`；`sessions/stop`/`sessions/compact` 生成 `stop`/
   `compact` 信封并透传 ACK 状态；参数 `.strict()` 拒绝多余字段；未声明 `sessions.write`
   返回 `capability_unavailable`；`sessions/close`/`sessions/fork` 返回 `method_not_found`。
-- 定向命令：工程测试运行器只执行新增测试文件（见最终报告实际结果）；
-  `node scripts/architecture/architecture-check.mjs check --changed` 静态确认新文件
-  policy 缺口（预期仅 `unmanaged-new-file`，由 §7 说明）。
+- 双端同声明与裁剪后的 handler：握手、`server/info` 一致；未接线能力、内部方法和原型名不可调用。相同路径不同远端、旧连接和冒充本机身份在调用服务前拒绝。
+- 回归覆盖：裁剪服务端口不宣告能力、错绑握手和错误 ACK 不旁路、队列版本与权限/用户应答隔离、早到初始帧、换代续读拒绝、SSE 取消/过期、stdio 断流及迟到 ACK 回收。
+- 冷恢复不发命令；改名与输入只走绑定的命令面，丢失 ACK 只查原键；覆盖尾窗截断、重复/错序、不可修复缺口、真实通知唤醒和取消释放。以上为验收目标，不代表已执行通过。

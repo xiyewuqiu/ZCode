@@ -56,15 +56,20 @@ export function extensionPosix(value: string): string {
 
 /** 将调用方传入的绝对/相对路径归一化为 workspace 相对的 POSIX 路径。 */
 export function toWorkspaceRelative(workspacePath: string, filePath: string): string | null {
-  const trimmed = filePath.trim();
-  if (!trimmed) {
+  // 路径两端的空格可能就是文件名的一部分；trim 会把 watcher 的定向变更改写成另一条路径，
+  // 造成「只更新了相邻文件」的假成功。只拒绝真正的空字符串，路径内容交给 path API 规范化。
+  if (filePath.length === 0) {
     return null;
   }
-  const absolute = isAbsolute(trimmed) ? trimmed : resolve(workspacePath, trimmed);
+  const absolute = isAbsolute(filePath) ? filePath : resolve(workspacePath, filePath);
   const rel = relative(workspacePath, absolute);
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+  if (!rel || isAbsolute(rel)) {
     return null;
   }
   const normalized = rel.split(sep).join("/");
+  // 只按完整的 `..` 段判越界；`..foo` 是 workspace 内的合法文件名，不能误拒绝。
+  if (normalized === ".." || normalized.startsWith("../")) {
+    return null;
+  }
   return normalized.length > 0 ? normalized : null;
 }

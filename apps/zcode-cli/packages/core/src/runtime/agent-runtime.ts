@@ -86,7 +86,7 @@ import type {
 } from "./methods/dynamic-workflow-run-settings.js";
 import { createRuntimeCommandQueue } from "./command-queue.js";
 import type { RuntimeCommandQueue } from "./command-queue.js";
-import { registerFileTouchSession } from "./file-touch/contract.js";
+import { registerRuntimeFileTouchSession } from "./file-touch/contract.js";
 import type {
   ModelConnectivityTestInput,
   WorkspaceGenerateTextInput,
@@ -96,7 +96,7 @@ import type {
   RuntimeBackgroundStopOptions,
   RuntimeBackgroundStopResult,
 } from "./methods/background.js";
-import { initializeRuntimeTooling } from "./helpers/runtime-tools.js";
+import { initializeRuntimeTooling, resolveRuntimeWorkspaceIdentity } from "./helpers/runtime-tools.js";
 import {
   createTotalTokensBudgetState,
   type TotalTokensBudgetState,
@@ -262,9 +262,7 @@ export class AgentRuntime {
   private skillLoadOutcome?: SkillLoadOutcome;
   private workingDirectory: string;
   private workspaceRoot: string;
-  /**
-   * 本会话在进程内文件触碰索引里的登记（Wave 1.1）。注销函数在 closeOwnedWork 里调用一次。
-   */
+  /** 注册归本 runtime 所有，在所有关闭/退役路径共用的 beginShutdown 解除。 */
   private fileTouchRegistration?: () => void;
   private sessionStore?: SessionStorePort;
   private sessionPersisted = false;
@@ -391,21 +389,6 @@ export class AgentRuntime {
     this.memoryRecallState = createMemoryRecallState();
     this.runtimeCommandQueue = createRuntimeCommandQueue();
     this.workingDirectory = config.workingDirectory ?? ".";
-    // Wave 1.1：把本会话登记进按工作目录隔离的文件触碰索引。别人的写/改落在本会话改过的文件上时，
-    // 索引经这条 steer 通道把窄告警送进来（不新增会话事件，不排队等下一轮）。
-    this.fileTouchRegistration = registerFileTouchSession({
-      handle: {
-        ...(config.parentSessionId === undefined ? {} : { parentSessionId: config.parentSessionId }),
-        sessionId,
-        steer: (input) =>
-          runtime.steerTurn({
-            delivery: "guide",
-            inputPresentation: "task_notification_steer",
-            input,
-          }),
-      },
-      workspaceDirectory: this.workingDirectory,
-    });
     this.contextSourcePort = deps.contextSourcePort;
     this.skillPort = deps.skillPort;
     this.mcpPort = deps.mcpPort;
@@ -431,6 +414,9 @@ export class AgentRuntime {
     this.hookRunner = tooling.hookRunner;
     this.workspaceHookAdmission = deps.workspaceHookAdmission;
     this.executor = tooling.executor;
+    this.fileTouchRegistration = registerRuntimeFileTouchSession(runtime, () =>
+      resolveRuntimeWorkspaceIdentity(this.config),
+    );
 
     this.contextBuilder = deps.contextBuilder ?? null;
     if (this.contextBuilder) {
@@ -520,9 +506,6 @@ export class AgentRuntime {
 
   closeOwnedWork(): Promise<void> {
     this.beginShutdown();
-    // 会话要关了，就不该再被别的会话的文件改动 @ 到（注销是幂等的）。
-    this.fileTouchRegistration?.();
-    this.fileTouchRegistration = undefined;
     this.stopActiveForegroundExecution({ reason: "session_closed" });
     this.ownedWorkClose ??= (async () => {
       const results = await Promise.allSettled([
@@ -630,6 +613,9 @@ export class AgentRuntime {
     // ExecutionPort.close() 会把后台 Bash 收口为 cancelled；若允许
     // teardown terminal event 再唤醒模型，并与随后关闭的 session store 竞态。
     this.shuttingDown = true;
+    // retire 不走 closeOwnedWork；必须在共同的封写入口撤掉本实例的告警目标。
+    this.fileTouchRegistration?.();
+    this.fileTouchRegistration = undefined;
     this.shutdownController.abort(new Error("Session runtime closed"));
     this.mcpSession?.close();
     // 同一条理由：会话在关，提醒钟不能再到点唤起一轮。

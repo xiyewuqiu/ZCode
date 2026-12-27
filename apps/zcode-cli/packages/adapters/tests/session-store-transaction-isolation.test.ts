@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { createSessionId, type SharedContextImportCommitBundle } from "@zcode/contracts";
 import { createSqliteSessionStore } from "../src/storage/index.js";
+import { getSessionJournalPaths, type SessionJournal } from "../src/storage/session-store/journal/index.js";
 import {
   CHILD_ID,
   EXISTING_ID,
@@ -39,6 +40,59 @@ afterEach(async () => {
 });
 
 describe("connection-wide transaction isolation", () => {
+  it("低层 purge 提交失败不丢原日志，提交后清理中断可按终态回执续办", async () => {
+    const { store, directory, dbPath } = await openStore();
+    await store.createSession(sessionInput(PARENT_ID, directory));
+    const paths = getSessionJournalPaths(join(directory, "session-journal"), PARENT_ID);
+    const { db, journal } = store as unknown as { db: DatabaseSync; journal: SessionJournal };
+    const exec = db.exec.bind(db);
+    db.exec = (sql: string) => {
+      if (sql.trim().toLowerCase() === "commit") throw new Error("purge commit failed");
+      exec(sql);
+    };
+    try {
+      await expect(store.purgeSessions([PARENT_ID])).rejects.toThrow("purge commit failed");
+    } finally {
+      db.exec = exec;
+    }
+    expect(await store.getSession(PARENT_ID)).not.toBeNull();
+    await expect(stat(paths.journal)).resolves.toBeDefined();
+    await expect(stat(paths.snapshot)).resolves.toBeDefined();
+
+    const remove = journal.deleteSession.bind(journal);
+    journal.deleteSession = () => { throw new Error("journal cleanup failed"); };
+    try {
+      await expect(store.purgeSessions([PARENT_ID])).rejects.toThrow("journal cleanup failed");
+    } finally {
+      journal.deleteSession = remove;
+    }
+    expect((await store.inspectSessionDeletion(PARENT_ID)).completed).toBe(true);
+    store.close();
+    const reopened = await createSqliteSessionStore({ dbPath });
+    stores.push(reopened);
+    expect(await reopened.getSession(PARENT_ID)).toBeNull();
+    await reopened.purgeSessions([PARENT_ID]);
+    await expect(stat(paths.journal)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(stat(paths.snapshot)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("fork 子条目不能从未参与该批次的会话夺取全局主键", async () => {
+    const { store, directory } = await openStore();
+    await store.createSession(sessionInput(PARENT_ID, directory));
+    await store.createSession(sessionInput(SURVIVOR_ID, directory));
+    const entry = {
+      id: "unrelated-entry", sessionID: SURVIVOR_ID, type: "note",
+      time: { created: 1, updated: 1 }, data: { text: "original" },
+    };
+    await store.saveSessionEntry(entry);
+    const bundle = forkBundle(directory, CHILD_ID);
+    await expect(store.commitForkBundle({
+      ...bundle, entries: [{ ...entry, sessionID: CHILD_ID }],
+    })).rejects.toThrow(/owner mismatch/);
+    expect(await store.getSession(CHILD_ID)).toBeNull();
+    expect(await store.sessionEntries({ sessionID: SURVIVOR_ID })).toMatchObject([entry]);
+  });
+
   it("fork 回滚不撤销其他会话已成功的创建、更新和历史写入", async () => {
     const { store, directory } = await openStore(true);
     const results = await seedFailedForkRace(store, directory);

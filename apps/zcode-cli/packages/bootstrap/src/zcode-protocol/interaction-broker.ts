@@ -69,7 +69,12 @@ export function createProtocolInteractionBroker(
   return {
     requestPermission(request, options) {
       const ready = Promise.withResolvers<void>();
-      const registeredOptions = { ...options, onRegistered: () => ready.resolve() };
+      // AskUserQuestion 先恢复持久化状态；若在恢复后才捕获连接，旧请求会在重连后误登记。
+      const registeredOptions = {
+        ...options,
+        signal: context.v4Interactions.bindOwnerSignal(options?.signal),
+        onRegistered: () => ready.resolve(),
+      };
       const requestResult =
         request.toolName === ASK_USER_QUESTION_TOOL_NAME
           ? requestUserInput(context, request, registeredOptions)
@@ -153,18 +158,22 @@ async function requestPermission(
       options?.claimResponse &&
       context.deps?.sessionStore?.commitPermissionFullAccess
         ? {
-            fullAccess: async (mode) => {
+            fullAccess: async (mode, grantSignal) => {
               if (request.approvalMode === "user-once" && mode !== "yolo")
                 throw new Error("Already in autonomous mode");
+              grantSignal.throwIfAborted();
               if (!options.claimResponse!()) throw new Error("Permission response already settled");
-              options.signal?.throwIfAborted();
+              // claimResponse 会同步取消 Hook，可能重入撤销本代；不能按会话名改投新 runtime。
+              grantSignal.throwIfAborted();
               const record = context.sessions.get(String(request.sessionId));
               if (!record) throw new Error("Permission session unavailable");
               const eventId = await record.app.runtime.grantPermissionMode(
                 request.requestId,
                 mode,
-                options.signal,
+                grantSignal,
               );
+              // 撤销不代表已回滚；旧提交返回也不能再触发投影或放行。
+              grantSignal.throwIfAborted();
               await context.v4Gateway?.waitForPermissionGrantCommit(
                 String(request.sessionId),
                 eventId,
@@ -261,6 +270,8 @@ export async function requestMcpElicitation(
     // 没有正在执行的工具调用可归属（如 server 在空闲时主动提问）：拒绝而不是猜会话。
     return { action: "decline" };
   }
+  const ownerSignal = context.v4Interactions.bindOwnerSignal(options?.signal);
+  ownerSignal?.throwIfAborted();
   const interactionId = `mcp-elicit-${randomUUID()}`;
   const toolCallId = request.trace?.toolCallId ?? interactionId;
   const questions = mcpElicitationQuestions(request.message, request.requestedSchema);
@@ -303,7 +314,7 @@ export async function requestMcpElicitation(
     response = await raceClientRequestWithV4Interaction(
       context,
       interactionId,
-      options?.signal,
+      ownerSignal,
       (signal) =>
         context.requestClient(
           zcodeProtocolMethods.interactionRequestUserInput,
@@ -326,7 +337,7 @@ export async function requestMcpElicitation(
           withInteractionRequestRecovery(options, signal),
         ),
       (answer) => v4AnswerToUserInputResponse(answer),
-      { sessionId, kind: "other" },
+      { sessionId, kind: "other", turnId: request.trace?.turnId },
     );
   } finally {
     await ingestSynthetic(SessionEventType.PermissionResolved, {
@@ -358,7 +369,20 @@ async function requestUserInput(
     };
   }
 
-  const initialAutoResolution = await readPersistedAutoResolution(context, request);
+  // 恢复读取本身不能中止。断线立即结束 broker 等待，但直到真实读取结束都不准回收。
+  const signal = options?.signal;
+  const restored = Promise.withResolvers<V4InteractionRegistrationOptions["initialAutoResolution"]>();
+  const cancel = () => restored.reject(new ProtocolRequestError(
+    PROTOCOL_CLIENT_REQUEST_ERROR_CODES.cancelled, "Client request aborted",
+  ));
+  if (signal?.aborted) cancel();
+  else {
+    signal?.addEventListener("abort", cancel, { once: true });
+    void context.v4Interactions.withSessionWork(String(request.sessionId), () =>
+      readPersistedAutoResolution(context, request),
+    ).then(restored.resolve, restored.reject);
+  }
+  const initialAutoResolution = await restored.promise.finally(() => signal?.removeEventListener("abort", cancel));
 
   const response = await raceClientRequestWithV4Interaction(
     context,
@@ -660,6 +684,8 @@ function createInteractionRegistrationOptions(
 ): V4InteractionRegistrationOptions {
   return {
     sessionId: String(request.sessionId),
+    // Core 已把子代理请求路由到父 session，但 turnId 仍属于真正发起审批的执行轮。
+    ...(request.turnId ? { turnId: String(request.turnId) } : {}),
     kind,
     ...(initialAutoResolution ? { initialAutoResolution } : {}),
     ...(kind === "askUserQuestion" && context
@@ -668,16 +694,18 @@ function createInteractionRegistrationOptions(
             const record = context.sessions?.get(String(request.sessionId));
             if (!record) return;
             try {
-              await record.app.runtime.recordUserInputAutoResolutionUpdate({
-                interactionId: request.requestId,
-                toolCallId: request.toolCallId,
-                autoResolution,
-                traceContext: {
-                  ...record.traceContext,
-                  traceId: request.traceId,
-                  turnId: request.turnId,
-                },
-              });
+              await context.v4Interactions.withSessionWork(String(request.sessionId), () =>
+                record.app.runtime.recordUserInputAutoResolutionUpdate({
+                  interactionId: request.requestId,
+                  toolCallId: request.toolCallId,
+                  autoResolution,
+                  traceContext: {
+                    ...record.traceContext,
+                    traceId: request.traceId,
+                    turnId: request.turnId,
+                  },
+                }),
+              );
             } catch (error) {
               context.logger?.error(
                 "Failed to persist user input auto-resolution state",

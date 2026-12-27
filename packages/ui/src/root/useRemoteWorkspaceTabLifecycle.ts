@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { IPlatformService } from "@zcode/shared";
+import { workspaceRoutePathKey } from "@zcode/shared";
+import { isSameWorkspaceTab } from "@/store/tabWorkspaceIdentity.js";
 import { logger } from "@/logger.js";
 import {
   bindRemoteWorkspaceIdentity,
@@ -18,13 +20,13 @@ import {
 function remoteWorkspaceKey(tab: WorkspaceTabState): string | null {
   if (
     !tab.workspaceIdentity?.trim() &&
-    !tab.remoteSessionId &&
+    !tab.remoteSessionId?.trim() &&
     !tab.remoteTarget
   ) {
     return null;
   }
 
-  return tab.workspaceIdentity?.trim() || tab.workspacePath;
+  return tab.workspaceIdentity?.trim() || workspaceRoutePathKey(tab.workspacePath);
 }
 
 export function collectClosedRemoteWorkspaceKeys(
@@ -188,11 +190,7 @@ export function useRemoteWorkspaceTabLifecycle({
           return false;
         }
 
-        if (previousTab.workspaceIdentity && nextTab.workspaceIdentity) {
-          return nextTab.workspaceIdentity === previousTab.workspaceIdentity;
-        }
-
-        return nextTab.workspacePath === previousTab.workspacePath;
+        return isSameWorkspaceTab(nextTab, previousTab.workspacePath, previousTab);
       });
 
       if (survivingRemoteTab?.remoteSessionId) {
@@ -209,9 +207,9 @@ export function useRemoteWorkspaceTabLifecycle({
           );
         }
       } else {
-        unbindRemoteWorkspacePath(previousTab.workspacePath);
+        unbindRemoteWorkspacePath(previousTab.workspacePath, previousTab.remoteSessionId);
         if (previousTab.workspaceIdentity) {
-          unbindRemoteWorkspaceIdentity(previousTab.workspaceIdentity);
+          unbindRemoteWorkspaceIdentity(previousTab.workspaceIdentity, previousTab.remoteSessionId);
         }
       }
     }

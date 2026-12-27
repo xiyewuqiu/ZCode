@@ -41,12 +41,13 @@ export function createErrorResult(
   // handler 只返回自己的 code/message；这里统一组装 envelope，并保留裸 message 给 UI 和日志。
   // 其他错误给模型的是同一 frame 的原文：保留换行，超过 1 万字符才截掉中间；与摘要相同时不另存。
   // 修复原因：模型收到 UI 摘要时，空白被折叠、500 字符截断，多行错误的细节丢失。
-  const errorText = preservesReason
+  const errorText = preservesReason || handlerFailure
     ? undefined
     : truncateMiddleForModel(selectExecutionErrorMessage(error));
+  // 业务失败也可能包含很长的路径或输入。只裁剪正文，保留开头的错误码、末尾的回退指引和完整的错误标签。
   const errorModelContent =
     getInitialInputValidationModelContent(error) ??
-    (handlerFailure ? `<tool_use_error>${handlerFailure.message}</tool_use_error>` : undefined) ??
+    (handlerFailure ? `<tool_use_error>${truncateMiddleForModel(handlerFailure.message)}</tool_use_error>` : undefined) ??
     (errorText !== undefined && errorText !== message ? errorText : undefined);
   // 工具补充的说明接在模型可见原文之后：没有单独的模型原文时，模型看到的就是 message。
   const modelContent = options?.modelNote

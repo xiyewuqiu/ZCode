@@ -15,6 +15,7 @@ import {
   hasPromptInput,
   V4InputAdmissionRejectedError,
 } from "../input-admission.js";
+import { commandAdmissionOf } from "../executor.js";
 import { inputIntentMetadataFromCanonical, resolveEditedInput } from "../input-intent.js";
 import {
   preflightPromptTurn,
@@ -337,10 +338,13 @@ export async function prepareEditReplacement(
   async function execute(
     foregroundPromotionLeaseId?: string,
   ): Promise<{ result?: CommandResult; leaseTransferred: boolean }> {
+    // 替换命令沿用原 edit 的请求摘要，不能用改写后的操作或正文重新计算。
+    const { requestIdentity } = commandAdmissionOf(envelope);
     switch (replacement.kind) {
       case "compact":
         await startManualCompact(host, record, {
           inputId: envelope.commandId,
+          requestIdentity,
           intent: {
             ...preparedIntent,
             kind: "compact",
@@ -369,6 +373,7 @@ export async function prepareEditReplacement(
         try {
           await host.recordPersistentCommandFact?.(record.app.sessionId, "timeline", {
             commandId: envelope.commandId,
+            ...(requestIdentity ? { requestIdentity } : {}),
             status: "accepted",
             revisionAtDecision: envelope.baseRevision ?? 0,
             result,

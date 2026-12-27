@@ -16,16 +16,19 @@
 // 与 workflow-actor-tools.ts 是同一个接缝上的姊妹模块：一个给出工具面，一个给出模型面，
 // 都由 driver 侧的 runtime 工厂在造 AgentRuntime 时展开。
 
-import type { ModelSelection } from "@zcode/shared/model-selection";
-import { parseModelPickerValue } from "@zcode/shared/model-selection";
-import { parseProviderQualifiedModelSelection } from "./provider-registry-selection.js";
+import { modelSelectionSchema, parseModelPickerValue, type ModelSelection } from "@zcode/shared/model-selection";
+import {
+  isExecutionOnlyProvider,
+  parseProviderQualifiedModelSelection,
+  sameModelIdentity,
+} from "./provider-registry-selection.js";
 
 /** 解析模型面需要的宿主侧事实。 */
 interface WorkflowActorModelHost {
   /**
    * 父会话**当前**的模型选择（`runtime.getSessionModelSelection()`）。只在没有 run 级选择时
-   * 有用：与 pin 比对（判断「钉住的模型是否就是现在的主模型」，从而决定 pin 分支要不要真的
-   * 覆盖）。父会话尚无选择时缺席。
+   * 有用：与 pin 比对（判断「钉住的模型是否就是现在的主模型」，从而决定 pin 是否在判定点
+   * 复制父选择）。父会话尚无选择时缺席。
    */
   parentSelection?: ModelSelection | undefined;
   /**
@@ -103,8 +106,9 @@ export function resolveActorPersonaModel(
   bindings: Readonly<Record<string, string>> | undefined,
 ): ModelSelection | undefined {
   if (personaModel === undefined) return undefined;
-  const canonical = bindings?.[personaModel];
-  if (canonical === undefined) {
+  // 只有本次 run 确认并记入绑定表的自有键有效，不能误取原型属性。
+  const canonical = bindings && Object.hasOwn(bindings, personaModel) ? bindings[personaModel] : undefined;
+  if (typeof canonical !== "string") {
     throw new WorkflowActorModelUnboundError(personaModel, Object.keys(bindings ?? {}));
   }
   return parseModelPickerValue(canonical);
@@ -122,7 +126,7 @@ export function resolveActorPersonaModel(
  * |---|---|---|
  * | 有 | 任意（含畸形，不解析） | 覆盖成 run 选择（整条，含 reasoning 档位） |
  * | 无 | 无 | 不覆盖（父会话当前模型） |
- * | 无 | = 父会话当前模型 | 不覆盖（钉的就是现在的主模型） |
+ * | 无 | = 父会话当前模型 | 在判定点复制父选择（含 reasoning），防止异步装配期间漂移 |
  * | 无 | ≠ 父会话当前模型 | 覆盖成 pin 解析出的选择 |
  * | 无 | 畸形（缺 provider 段） | {@link WorkflowActorPinnedModelError} |
  *
@@ -158,30 +162,27 @@ export function workflowActorModelPolicy(
   host: WorkflowActorModelHost,
   pinnedModel?: string,
 ): WorkflowActorModelPolicy {
-  // persona 点名了模型：它就是这个子代理的显式选择，run 选择与 pin 都只是它要替换的缺省。
-  if (host.actorSelection !== undefined) {
-    return { configOverrides: { modelSelection: host.actorSelection } };
+  // 只取最具体的一整条选择。进入异步 child 装配之前复制 options，不能和 run 或其他
+  // actor 共享可变引用；没有显式覆盖时才允许读取 pin 或继承父模型。
+  const explicit = host.actorSelection ?? host.runSelection;
+  // 独立 actor 没有原执行的动态凭据。只校验获胜的选择，避免旧 pin 阻止显式 amend。
+  const selected = explicit ?? (pinnedModel === undefined ? host.parentSelection : undefined);
+  if (selected && isExecutionOnlyProvider(selected.providerId)) {
+    throw new Error(`Workflow actors cannot persist an execution-only provider: ${selected.providerId}`);
   }
-  // run 选择在场：整条覆盖，pin 连解析都不解析——它只是本 run 要替换掉的那个缺省。
-  if (host.runSelection !== undefined) {
-    return { configOverrides: { modelSelection: host.runSelection } };
-  }
+  if (explicit) return { configOverrides: { modelSelection: structuredClone(explicit) } };
   if (pinnedModel === undefined) return { configOverrides: {} };
   const pinned = parsePinnedModel(pinnedModel);
-  // 钉的就是父会话现在的模型：交给 child runtime 的基线自己表达。「不覆盖」是**更强**的
-  // 表达——基线连 reasoning 选项一起继承，而按身份覆盖会把选项换成一个少了 options 的等价物。
+  // Pin 与父会话当前选择同身份时仍要在此刻复制整条选择。若返回空覆盖，异步 child 装配
+  // 期间父会话切换档位或模型，child 的基线会跟着漂移，resume pin 反而没有守住身份。
+  // 复制整条 options 也保留父会话当时的思考等级；按身份重建会把它静默降成默认档位。
   if (host.parentSelection !== undefined && sameModelIdentity(pinned, host.parentSelection)) {
-    return { configOverrides: {} };
+    return { configOverrides: { modelSelection: structuredClone(host.parentSelection) } };
   }
   // 父会话在两次运行之间换了主模型。仍然钉住 pin——静默换模型正是 pin 要防的事；要换，
-  // 走 AmendWorkflow 的 subagent_model（上面那一支）。
+  // 走 AmendWorkflow 的 subagent_model（上面的显式选择分支）。
   // reasoning 选项在这条路径上不重算：pin 守的是**模型身份**（providerId/modelId），journal 里也只记这两段。
   return { configOverrides: { modelSelection: pinned } };
-}
-
-/** pin 比对只看身份两段：journal 只记 `providerId/modelId`，options 不是身份的一部分。 */
-function sameModelIdentity(a: ModelSelection, b: ModelSelection): boolean {
-  return a.providerId === b.providerId && a.modelId === b.modelId;
 }
 
 /**
@@ -191,6 +192,8 @@ function sameModelIdentity(a: ModelSelection, b: ModelSelection): boolean {
  */
 function parsePinnedModel(pinnedModel: string): ModelSelection {
   const parsed = parseProviderQualifiedModelSelection(pinnedModel);
-  if (parsed === undefined) throw new WorkflowActorPinnedModelError(pinnedModel);
+  if (!parsed || isExecutionOnlyProvider(parsed.providerId)) {
+    throw new WorkflowActorPinnedModelError(pinnedModel);
+  }
   return parsed;
 }

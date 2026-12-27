@@ -1,8 +1,7 @@
-// SessionResidentHub 的 Host 退出清理逻辑（从 hub 主文件拆出，保持单文件行数纪律）。
+// 主进程只校验路由归属、释放跨 Host 等待者，不解释会话内容。
 import {
   SESSION_RESIDENT_ERROR_CODES,
   SessionResidentMessageTypes,
-  type SessionResidentOwnerUnsubscribeMessage,
 } from "@zcode/shared/session-resident";
 import type {
   PendingOwnerRead,
@@ -24,192 +23,121 @@ export interface SessionResidentHostGoneContext {
   pendingOwnerReads: Map<string, PendingOwnerRead>;
   pendingTakeovers: Map<string, PendingTakeover>;
   ownerRequestByLeaseId: Map<string, string>;
-  postToHost(hostId: string, message: unknown): boolean;
-  replyAcquireError(requestId: string, originHostId: string, error: string, code?: string): void;
-  replyTakeoverError(requestId: string, originHostId: string, error: string, code?: string): void;
+  captureReceiver(hostId: string): (message: unknown) => boolean;
 }
 
-function removeLease(context: SessionResidentHostGoneContext, leaseId: string): void {
-  const lease = context.leasesById.get(leaseId);
-  if (!lease) return;
-  context.leasesById.delete(leaseId);
-  context.sessions.get(lease.sessionId)?.readonlyLeaseIds.delete(leaseId);
-}
-
-function sendOwnerUnsubscribeFireAndForget(
+/** 整树摘完后才回投；每条通知绑定原物理进程及窗口代，不能在回调里按同名 hostId 重新寻址。 */
+export function retireSessionResidentRoutes(
   context: SessionResidentHostGoneContext,
-  ownerHostId: string,
-  leaseId: string,
-): void {
-  const ownerRequestId = `cleanup-unsub-${context.hostId}-${leaseId}`;
-  context.pendingOwnerUnsubscribes.set(ownerRequestId, { ownerHostId, leaseId });
-  if (
-    !context.postToHost(ownerHostId, {
-      type: SessionResidentMessageTypes.OwnerUnsubscribe,
-      requestId: ownerRequestId,
-      leaseId,
-    } satisfies SessionResidentOwnerUnsubscribeMessage)
-  ) {
-    context.pendingOwnerUnsubscribes.delete(ownerRequestId);
-  }
-}
-
-function replyError(
-  context: SessionResidentHostGoneContext,
-  type:
-    | typeof SessionResidentMessageTypes.ReleaseResult
-    | typeof SessionResidentMessageTypes.ResyncResult
-    | typeof SessionResidentMessageTypes.ReadResult,
-  requestId: string,
-  hostId: string,
+  record: SessionResidentRecord,
+  reason: string,
   error: string,
-  code?: string,
-): void {
-  context.postToHost(hostId, {
-    type,
-    requestId,
-    ok: false,
-    error,
-    ...(code ? { code } : {}),
-  });
-}
-
-function workspaceTargetOf(record: {
-  workspacePath: string;
-  workspaceIdentity?: string;
-}): { workspacePath: string; workspaceIdentity?: string } {
-  return {
-    workspacePath: record.workspacePath,
-    ...(record.workspaceIdentity ? { workspaceIdentity: record.workspaceIdentity } : {}),
+): (grantedHostId?: string) => void {
+  const { sessionId, ownerHostId } = record;
+  const code = SESSION_RESIDENT_ERROR_CODES.ownerUnavailable;
+  const replies: Array<(grantedHostId?: string) => void> = [];
+  const reply = (hostId: string, message: unknown, observer = false) => {
+    const send = context.captureReceiver(hostId);
+    replies.push((grantedHostId) => {
+      if (!observer || grantedHostId !== hostId) send(message);
+    });
   };
-}
-
-/**
- * Host 已从 hostsById 移除后的收口：
- * 1) 该 Host 作为 owner：通知只读订阅者不可用，删除 owner 记录（不转移写所有权）；
- * 2) 该 Host 作为订阅者：摘除 lease 并通知仍存活的 owner 退订；
- * 3) 所有 pending 请求明确失败/完成，不悬挂、不依赖超时。
- */
-export function cleanupSessionResidentHostGone(context: SessionResidentHostGoneContext): void {
-  const { hostId } = context;
-
-  // 0. 接管握手：目标 owner 退出时明确失败；requester 退出时保留 pending 等 owner 结果收口，
-  //    避免旧 owner 已撤销后记录悬空。
-  for (const [requestId, pending] of context.pendingTakeovers) {
-    if (pending.ownerHostId === hostId) {
-      context.pendingTakeovers.delete(requestId);
-      if (!pending.originGone && pending.originHostId !== hostId) {
-        context.replyTakeoverError(
-          pending.originRequestId,
-          pending.originHostId,
-          "Session owner host exited",
-          SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
-        );
-      }
-      continue;
-    }
-    if (pending.originHostId === hostId) {
-      pending.originGone = true;
+  const retired = record.readonlyLeaseIds;
+  record.readonlyLeaseIds = new Set();
+  for (const leaseId of retired) {
+    const lease = context.leasesById.get(leaseId);
+    context.leasesById.delete(leaseId);
+    const subscribeId = context.ownerRequestByLeaseId.get(leaseId);
+    if (subscribeId) {
+      const pending = context.pendingOwnerSubscribes.get(subscribeId);
+      context.pendingOwnerSubscribes.delete(subscribeId);
+      context.ownerRequestByLeaseId.delete(leaseId);
+      if (pending) reply(pending.originHostId, {
+        type: SessionResidentMessageTypes.AcquireResult,
+        requestId: pending.acquireRequestId,
+        ok: false, error, code,
+      });
+    } else if (lease) {
+      reply(lease.subscriberHostId, {
+        type: SessionResidentMessageTypes.ReadonlyUnavailable,
+        leaseId,
+        sessionId,
+        workspacePath: lease.workspacePath,
+        ...(lease.workspaceIdentity ? { workspaceIdentity: lease.workspaceIdentity } : {}),
+        reason,
+      }, true);
     }
   }
-
-  // 1. Pending owner-side requests targeted to this host: fail closed to subscribers/origins.
-  for (const [requestId, pending] of context.pendingOwnerSubscribes) {
-    if (pending.ownerHostId !== hostId) continue;
-    context.pendingOwnerSubscribes.delete(requestId);
-    context.ownerRequestByLeaseId.delete(pending.leaseId);
-    removeLease(context, pending.leaseId);
-    if (!pending.canceled) {
-      context.replyAcquireError(
-        pending.acquireRequestId,
-        pending.originHostId,
-        "Session owner host exited",
-        SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
-      );
+  for (const [id, pending] of context.pendingOwnerResyncs) {
+    if (!retired.has(pending.leaseId)) continue;
+    context.pendingOwnerResyncs.delete(id);
+    reply(pending.subscriberHostId, {
+      type: SessionResidentMessageTypes.ResyncResult,
+      requestId: pending.subscriberRequestId,
+      ok: false, error, code,
+    });
+  }
+  // 生命周期探测可以没有 lease，显式退订也已先行摘除 lease，必须同时匹配原写代。
+  for (const [id, pending] of context.pendingOwnerReads) {
+    if (pending.ownerHostId !== ownerHostId || pending.sessionId !== sessionId ||
+        pending.writeLeaseId !== record.writeOwner.leaseId) continue;
+    context.pendingOwnerReads.delete(id);
+    reply(pending.originHostId, {
+      type: SessionResidentMessageTypes.ReadResult,
+      requestId: pending.originRequestId,
+      ok: false, error, code,
+    });
+  }
+  for (const [id, pending] of context.pendingOwnerUnsubscribes) {
+    if (pending.ownerHostId !== ownerHostId || pending.sessionId !== sessionId ||
+        pending.writeLeaseId !== record.writeOwner.leaseId) continue;
+    const { subscriberHostId, subscriberRequestId } = pending;
+    // stopping/faulted 只撤观察者，不能用它替代仍存活的原写代的真实退订回执。
+    if (context.sessions.get(sessionId) === record) {
+      delete pending.subscriberHostId;
+      delete pending.subscriberRequestId;
+    } else {
+      context.pendingOwnerUnsubscribes.delete(id);
     }
-  }
-  for (const [requestId, pending] of context.pendingOwnerResyncs) {
-    if (pending.ownerHostId !== hostId) continue;
-    context.pendingOwnerResyncs.delete(requestId);
-    replyError(
-      context,
-      SessionResidentMessageTypes.ResyncResult,
-      pending.subscriberRequestId,
-      pending.subscriberHostId,
-      "Session owner host exited",
-      SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
-    );
-  }
-  for (const [requestId, pending] of context.pendingOwnerReads) {
-    if (pending.ownerHostId !== hostId) continue;
-    context.pendingOwnerReads.delete(requestId);
-    replyError(
-      context,
-      SessionResidentMessageTypes.ReadResult,
-      pending.originRequestId,
-      pending.originHostId,
-      "Session owner host exited",
-      SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
-    );
-  }
-  for (const [requestId, pending] of context.pendingOwnerUnsubscribes) {
-    if (pending.ownerHostId !== hostId) continue;
-    context.pendingOwnerUnsubscribes.delete(requestId);
-    if (pending.subscriberHostId && pending.subscriberRequestId) {
-      context.postToHost(pending.subscriberHostId, {
+    if (subscriberHostId && subscriberRequestId) {
+      reply(subscriberHostId, {
         type: SessionResidentMessageTypes.ReleaseResult,
-        requestId: pending.subscriberRequestId,
+        requestId: subscriberRequestId,
         ok: true,
       });
     }
   }
+  return (grantedHostId) => {
+    for (const send of replies) send(grantedHostId);
+  };
+}
 
-  // 2. Sessions owned by this host: notify readonly subscribers, drop ownership (no takeover).
-  for (const [sessionId, record] of context.sessions) {
-    if (record.ownerHostId !== hostId) continue;
-    const target = workspaceTargetOf(record);
-    for (const leaseId of record.readonlyLeaseIds) {
-      const lease = context.leasesById.get(leaseId);
-      if (!lease) continue;
-      removeLease(context, leaseId);
-      context.postToHost(lease.subscriberHostId, {
-        type: SessionResidentMessageTypes.ReadonlyUnavailable,
-        leaseId,
-        sessionId,
-        ...target,
-        reason: "owner-host-exited",
-      });
-    }
-    context.sessions.delete(sessionId);
+/** Dispose 先封住旧进程，真实 exit 才释放归属；磁盘遗留 hostId 不代表当前进程持有会话。 */
+export function cleanupSessionResidentHostGone(
+  context: SessionResidentHostGoneContext,
+  disposing = false,
+): () => void {
+  const { hostId } = context;
+  const error = "Session owner host exited";
+  const records = [...context.sessions.values()].filter((record) => !record.recoverable && record.ownerHostId === hostId);
+  if (!disposing) {
+    for (const record of records) context.sessions.delete(record.sessionId);
   }
-
-  // 3. Leases whose subscriber is this host: detach locally and unsubscribe owner best effort.
-  for (const lease of context.leasesById.values()) {
-    if (lease.subscriberHostId !== hostId) continue;
-    if (lease.state === "pending-owner-subscribe") {
-      const ownerRequestId = context.ownerRequestByLeaseId.get(lease.leaseId);
-      const pending = ownerRequestId
-        ? context.pendingOwnerSubscribes.get(ownerRequestId)
-        : undefined;
-      if (pending) pending.canceled = true;
-      removeLease(context, lease.leaseId);
-      continue;
-    }
-    removeLease(context, lease.leaseId);
-    sendOwnerUnsubscribeFireAndForget(context, lease.ownerHostId, lease.leaseId);
+  const replies: Array<() => void> = [];
+  for (const [requestId, pending] of context.pendingTakeovers) {
+    if (pending.ownerHostId !== hostId) continue;
+    context.pendingTakeovers.delete(requestId);
+    if (pending.originGone) continue;
+    const send = context.captureReceiver(pending.originHostId);
+    replies.push(() => send({
+      type: SessionResidentMessageTypes.TakeoverResult,
+      requestId: pending.originRequestId,
+      ok: false, error, code: SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
+    }));
   }
-
-  // 4. Pending requests initiated by this host: drop waiters so nothing hangs.
-  for (const [requestId, pending] of context.pendingOwnerResyncs) {
-    if (pending.subscriberHostId === hostId) context.pendingOwnerResyncs.delete(requestId);
-  }
-  for (const [requestId, pending] of context.pendingOwnerReads) {
-    if (pending.originHostId === hostId) context.pendingOwnerReads.delete(requestId);
-  }
-  for (const [requestId, pending] of context.pendingOwnerUnsubscribes) {
-    if (pending.subscriberHostId === hostId) context.pendingOwnerUnsubscribes.delete(requestId);
-  }
-  for (const pending of context.pendingOwnerSubscribes.values()) {
-    if (pending.originHostId === hostId) pending.canceled = true;
-  }
+  const reason = disposing ? "owner-host-disposed" : "owner-host-exited";
+  for (const record of records) replies.push(retireSessionResidentRoutes(context, record, reason, error));
+  return () => {
+    for (const send of replies) send();
+  };
 }

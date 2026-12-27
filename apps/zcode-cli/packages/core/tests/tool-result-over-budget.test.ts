@@ -30,6 +30,141 @@ import {
   resolveToolResultTokenBudget,
 } from "../src/tool/result-persistence-format.js";
 import { createToolRegistry } from "../src/tool/registry.js";
+import type { ToolExecutionResult } from "../src/tool/types.js";
+import {
+  modelContentForToolResult,
+  stringifyToolResultOutput,
+  toolBatchModelEntries,
+} from "../src/runtime/helpers/tool-result.js";
+
+describe("runtime result projection", () => {
+  const result: ToolExecutionResult = {
+    toolCallId: "read-1",
+    toolName: "Read",
+    success: true,
+    output: { raw: "not for the model" },
+    serialization: {
+      content: "short preview",
+      truncated: true,
+      originalBytes: 250_000,
+      returnedBytes: 13,
+      artifactPath: "/session/full.txt",
+      budgetStrategy: "artifact",
+    },
+    startedAt: new Date(0),
+    completedAt: new Date(1),
+    durationMs: 1,
+    hookAdditionalContexts: ["read hook"],
+  };
+
+  it("preserves serialization-only previews and adds a missing recovery reference once", () => {
+    const content = stringifyToolResultOutput(result);
+    expect(content).toContain("short preview");
+    expect(content).toContain("250000");
+    expect(content).toContain("/session/full.txt");
+    expect(content).not.toContain("not for the model");
+    expect(modelContentForToolResult({ ...result, modelContent: content })).toBe(content);
+    const references = [{ type: "tool_reference" as const, toolName: "Read" }];
+    expect(modelContentForToolResult({
+      ...result,
+      serialization: { ...result.serialization!, modelContent: references },
+    })).toBe(references);
+  });
+
+  it("does not mistake a path substring in a preview for the recovery notice", () => {
+    const preview = "Read from /session/full.txt.bak";
+    const text = modelContentForToolResult({ ...result, modelContent: preview });
+    expect(text).toContain(preview);
+    expect(text).toContain("artifactPath=/session/full.txt, originalBytes=250000");
+    expect(modelContentForToolResult({ ...result, modelContent: text })).toBe(text);
+  });
+
+  it("deduplicates replayed call IDs and hooks within a batch, not equal outputs of distinct calls", () => {
+    const batch = toolBatchModelEntries([result, { ...result }, { ...result, toolCallId: "read-2" }], {
+      registry: createToolRegistry(),
+    });
+    expect(batch.toolResults.map((entry) => entry.message.toolCallId)).toEqual(["read-1", "read-2"]);
+    expect(batch.attachments.map((entry) => entry.content)).toEqual(["read hook", "read hook"]);
+    expect(batch.toolResults[0]?.message.content).toBe(stringifyToolResultOutput(result));
+  });
+
+  it("applies each registered budget only to raw results, including exact byte and token limits", () => {
+    const registry = createToolRegistry();
+    const probe = budgetProbeEntry();
+    for (const [name, maxModelTokens] of [["TokenProbe", 2], ["ByteProbe", 0]] as const) {
+      registry.register({
+        ...probe,
+        metadata: { ...probe.metadata, name },
+        resultBudget: { maxInlineBytes: 12, maxModelBytes: 12, maxModelTokens, strategy: "truncate" },
+      }, { silentDuplicateWarning: true });
+    }
+    const { serialization: _serialization, ...raw } = result;
+    const batch = toolBatchModelEntries([
+      { ...raw, toolName: "TokenProbe", toolCallId: "exact", output: "a".repeat(6) },
+      { ...raw, toolName: "TokenProbe", toolCallId: "tokens", output: "b".repeat(7) },
+      { ...raw, toolName: "ByteProbe", toolCallId: "disabled", output: "c".repeat(12) },
+      { ...raw, toolName: "ByteProbe", toolCallId: "bytes", output: "字".repeat(5) },
+      { ...raw, toolName: "TokenProbe", toolCallId: "projected", modelContent: "p".repeat(20) },
+    ], { registry });
+    const messages = batch.toolResults.map((entry) => entry.message);
+    expect(messages.map((message) => message.toolCallId)).toEqual([
+      "exact", "tokens", "disabled", "bytes", "projected",
+    ]);
+    expect(messages[0]?.content).toBe("a".repeat(6));
+    expect(messages[1]?.content).toContain("~3 tokens");
+    expect(messages[1]?.content).toContain("2-token");
+    expect(messages[1]?.content).not.toContain("b".repeat(7));
+    expect(messages[2]?.content).toBe("c".repeat(12));
+    expect(messages[3]?.content).toContain("15 bytes");
+    expect(messages[3]?.content).toContain("12-byte");
+    expect(messages[3]?.content).not.toContain("字");
+    expect(messages[4]?.content).toBe("p".repeat(20));
+  });
+
+  it("marks a partial preview only once and never fabricates a recovery file", () => {
+    const partial: ToolExecutionResult = {
+      ...result,
+      serialization: {
+        content: "partial",
+        truncated: true,
+        originalBytes: 200,
+        returnedBytes: 7,
+        budgetStrategy: "truncate",
+      },
+    };
+    const text = stringifyToolResultOutput(partial);
+    expect(text).toContain("partial");
+    expect(text).toContain("originalBytes=200");
+    expect(text).not.toContain("artifactPath");
+    expect(text).not.toContain("persisted-output");
+    expect(modelContentForToolResult({ ...partial, modelContent: text })).toBe(text);
+  });
+
+  it("closes a call without replay when the raw object has no JSON representation", () => {
+    const { serialization: _serialization, ...raw } = result;
+    const circular: Record<string, unknown> = {};
+    circular.self = circular;
+    for (const output of [circular, { toJSON: () => undefined }]) {
+      const batch = toolBatchModelEntries([{ ...raw, output }], { registry: createToolRegistry() });
+      expect(batch.toolResults).toHaveLength(1);
+      const message = batch.toolResults[0]?.message;
+      expect(message?.toolCallId).toBe(raw.toolCallId);
+      expect(message?.content).toContain("could not serialize");
+      expect(message?.content).toContain("side effects");
+    }
+  });
+
+  it("bounds unprojected UTF-8 output without claiming a file or authorizing side effect replay", () => {
+    const { serialization: _serialization, ...raw } = result;
+    const content = stringifyToolResultOutput({ ...raw, output: "长".repeat(40_000) });
+    expect(content).toContain("120000");
+    expect(content).toContain("read-only");
+    expect(content).toContain("side effects");
+    expect(content).not.toContain("长");
+    expect(content).not.toContain("persisted-output");
+    expect(modelContentForToolResult({ ...raw, output: "ok" })).toBe("ok");
+  });
+});
 
 class RecordingArtifactStore implements ToolArtifactStorePort {
   readonly requests: ToolArtifactWriteRequest[] = [];

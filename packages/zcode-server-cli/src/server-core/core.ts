@@ -6,13 +6,16 @@ import {
 } from "@zcode/shared/credential-security";
 import {
   createServerHostServices,
+  createServiceLogger,
   disposeServiceResourcesAndWait,
   materializeZCodeBuiltinProviderConfig,
+  probeAgentHostIdle,
   getAppConfigDir,
   getCredentialsFilePath,
   ZCODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV,
   createTopicResourcePeers,
 } from "@zcode/services/node";
+import { CoreUpdateGate } from "./updateIdle.js";
 import { IZCodeAgentService } from "@zcode/services";
 import { ZCODE_APP_VERSION_ENV, ZCODE_VERSION, type SourceServerRunningTask } from "@zcode/shared";
 import { createCoreHttpServer } from "./http.js";
@@ -22,6 +25,7 @@ import { resolveCoreServerId } from "./serverIdentity.js";
 import { createTaskActivityTracker } from "./taskActivityTracker.js";
 import {
   CORE_HEARTBEAT_INTERVAL_MS,
+  coreCommandSchema,
   SERVER_CREDENTIAL_FORMAT,
   SERVER_CREDENTIAL_FORMAT_ENV,
 } from "../contracts.js";
@@ -29,19 +33,49 @@ import { resolveServerLayout } from "../runtime/paths.js";
 
 declare const __ZCODE_BUILTIN_PROVIDER_CONFIG_JSON__: string | undefined;
 
+const log = createServiceLogger("server-core");
+
+function send(message: unknown): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (!process.send || !process.connected) {
+      reject(new Error("Supervisor IPC disconnected"));
+      return;
+    }
+    process.send(message, (error: Error | null) => error ? reject(error) : resolve());
+  });
+}
+
+function reportIpcError(error: unknown): void {
+  if (process.connected) log.warn("failed to report Core lifecycle event", error);
+}
+
 export async function runServerCore(generation: number): Promise<void> {
   // Bug 原因：Agent 的模型请求头从 ZCODE_APP_VERSION 读 App 版本，缺失时回退到 CLI 包版本
   // （0.17.0）。本地由 Desktop main 注入；远端 Core 由 SSH/WSL/Docker exec → Supervisor fork 拉起，
   // 整条链都没有这个 env，远端请求于是报 0.17.0（按客户端版本拦截的网关会拒绝）。升级时旧 Supervisor
   // 会拉起新 release 的 Core，所以只能由 Core 用自身编译期版本写入，Agent spawn 时继承。
   process.env[ZCODE_APP_VERSION_ENV] = ZCODE_VERSION;
-  let shutdown: ((reason: string) => Promise<void>) | undefined;
-  let parentDisconnected = false;
-  let disposeParentDisconnectHandler = (): void => undefined;
-  disposeParentDisconnectHandler = installParentDisconnectHandler(() => {
-    if (shutdown) void shutdown("parent-disconnected");
-    else parentDisconnected = true;
+  // 启动期已有 IPC：异步装配完成后才订阅会漏掉 stop，甚至在父进程消失后开放业务入口。
+  let stopReason: string | undefined;
+  let shutdown: (() => Promise<void>) | undefined;
+  let updateGate: CoreUpdateGate | undefined;
+  const requestShutdown = (reason: string): void => {
+    if (stopReason) return;
+    stopReason = reason;
+    if (shutdown) void shutdown();
+  };
+  const disposeParentDisconnectHandler = installParentDisconnectHandler(() => requestShutdown("parent-disconnected"));
+  process.once("SIGTERM", () => requestShutdown("SIGTERM"));
+  process.once("SIGINT", () => requestShutdown("SIGINT"));
+  process.on("message", (message: unknown) => {
+    if (stopReason) return;
+    if (coreCommandSchema.safeParse(message).success) {
+      requestShutdown("requested");
+      return;
+    }
+    void updateGate?.handle(message, generation, send, () => requestShutdown("idle")).catch(reportIpcError);
   });
+  if (process.connected === false) process.exit(0);
   const layout = resolveServerLayout(process.env.ZCODE_SERVER_ROOT?.trim());
   // Bug 原因（ZCT-2120452663971209216）：共享库被同机 Desktop 固定为系统库后，Core 读不到其密钥。
   // 准备命令此时已创建 Server 自有库；Core 只读该事实，并在任何凭据读写方创建前写入或清除
@@ -99,19 +133,26 @@ export async function runServerCore(generation: number): Promise<void> {
         },
       },
     });
-  const taskActivityTracker = createTaskActivityTracker(services.getOptional(IZCodeAgentService));
+  const agent = services.getOptional(IZCodeAgentService);
+  const taskActivityTracker = createTaskActivityTracker(agent);
   // 修复原因：曾只把 worktree 操作计入运行中数量、没有列入清单。只有 worktree 操作时，更新被拒却提示
   // "设备未提供任务清单"，停止与重启的确认显示"没有运行中的任务"（§6.4）。数量取清单长度，两者同源。
   const readRunningTasks = (): SourceServerRunningTask[] => [
     ...taskActivityTracker.readRunningTasks(),
     ...worktreeActivities,
   ];
+  let shutdownStarted = false;
+  const updateGate = new CoreUpdateGate(
+    async () => !!agent && await probeAgentHostIdle(agent),
+    () => shutdownStarted || parentDisconnected || readRunningTasks().length !== 0,
+  );
   const ingressToken = await createIngressToken(layout);
   const http = await createCoreHttpServer(services, {
     serverId: sourceServerId,
     ingressToken,
     workspaceIdentityMapper,
     topicResourcePeers,
+    updateGate,
   });
   const send = (message: unknown): Promise<void> => {
     if (typeof process.send !== "function" || process.connected === false) return Promise.resolve();
@@ -124,9 +165,8 @@ export async function runServerCore(generation: number): Promise<void> {
       }
     });
   };
-  // ready.version 的语义是 Core 版本；不能误发 Node runtime 版本常量
-  // （22.16.0），否则消费方读取会拿到错误值。
-  await send({
+  // 不在 ready 发出与安装 IPC 监听器之间让出事件循环，否则首次更新可能丢失探测请求。
+  void send({
     type: "ready",
     host: http.host,
     port: http.port,
@@ -136,10 +176,11 @@ export async function runServerCore(generation: number): Promise<void> {
       : {}),
     generation,
   });
-  let shutdownStarted = false;
   let lastRunningTaskCount = readRunningTasks().length;
   // 会话数量或 worktree 操作清单变化时发送（两处来源都只在变化时触发）。
   const publishActivity = () => {
+    // 取证期间开始又结束的工作也必须作废本次证明，不能只比较首尾计数。
+    updateGate.activityChanged();
     const runningTasks = readRunningTasks();
     lastRunningTaskCount = runningTasks.length;
     void send({ type: "task-activity", runningTasks, runningTaskCount: runningTasks.length });
@@ -199,7 +240,9 @@ export async function runServerCore(generation: number): Promise<void> {
       message.command === "shutdown"
     ) {
       void shutdown("requested");
+      return;
     }
+    if (!shutdownStarted) void updateGate.handle(message, generation, send);
   });
   process.once("SIGTERM", () => void shutdown("SIGTERM"));
   process.once("SIGINT", () => void shutdown("SIGINT"));

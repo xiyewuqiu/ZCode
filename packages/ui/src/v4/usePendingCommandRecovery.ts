@@ -32,9 +32,13 @@ export function usePendingCommandRecovery({
 
   useEffect(() => pendingCommandRegistry.subscribe(() => setVersion((current) => current + 1)), []);
 
+  const workspaceKey = workspaceIdentity?.trim() || workspacePath;
   useEffect(() => {
-    if (snapshot) pendingCommandRegistry.reconcileSnapshot(snapshot);
-  }, [snapshot]);
+    // wire 快照没有 workspace。不能拿切页前留屏的历史或同名 session 代替当前连接的来源。
+    if (status !== "live" || !sessionId || !subscriptionId || !snapshot) return;
+    if (!layer.isCurrentProjection(sessionId, subscriptionId, snapshot)) return;
+    pendingCommandRegistry.reconcileSnapshot(snapshot, workspaceKey);
+  }, [layer, sessionId, snapshot, status, subscriptionId, workspaceKey]);
 
   useEffect(() => {
     if (status !== "live" || subscriptionId === null) return;
@@ -45,21 +49,20 @@ export function usePendingCommandRecovery({
         pendingCommandRegistry.reconcileSession(
           target,
           (params) => layer.queryCommands(params),
-          workspaceIdentity?.trim() || workspacePath,
+          workspaceKey,
         ),
       ),
     ).catch((error) => {
       logger.warn("[v4-pending-command] 重连对账失败，保留账本等待下次连接", error);
     });
-  }, [layer, sessionId, status, subscriptionId, workspacePath, workspaceIdentity]);
+  }, [layer, sessionId, status, subscriptionId, workspaceKey]);
 
-  // version 是 registry 的窄订阅信号；不把整份账本复制进 React state。
+  // sessionId 与 null bucket 都可能跨 Host 重名。无来源的旧线索不能向任意工作区开放重发。
   void version;
-  const scoped = pendingCommandRegistry.listRecoverable(sessionId);
-  const recoverableCreates = pendingCommandRegistry
-    .listRecoverable(null)
-    .filter((entry) => isPendingCommandForWorkspace(entry, workspacePath, workspaceIdentity));
-  // null bucket 只表示 createSession 尚未绑定 session，不表示它没有 workspace。
-  // 每个 pane 都订阅同一 registry，因此必须在展示/消费前按 workspace identity 隔离。
-  return sessionId === null ? recoverableCreates : [...scoped, ...recoverableCreates];
+  const matchesOrigin = (entry: PendingCommandEntry) =>
+    isPendingCommandForWorkspace(entry, workspacePath, workspaceIdentity);
+  const recoverableCreates = pendingCommandRegistry.listRecoverable(null).filter(matchesOrigin);
+  if (sessionId === null) return recoverableCreates;
+  const scoped = pendingCommandRegistry.listRecoverable(sessionId).filter(matchesOrigin);
+  return [...scoped, ...recoverableCreates];
 }

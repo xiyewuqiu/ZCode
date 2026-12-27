@@ -19,7 +19,6 @@ import {
   SquareIcon,
   Trash2Icon,
 } from "lucide-react";
-import type { ContextStatusSnapshot } from "@zcode/shared";
 import {
   TID_SETTINGS_INDEX_ROW,
   TID_SETTINGS_INDEX_ROW_CANCEL,
@@ -35,7 +34,7 @@ import { Button } from "@/components/ui/button.js";
 import { Spinner } from "@/components/ui/spinner.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { resolveIndexRowActions } from "./indexRowActions.js";
+import { getWorkspaceIndexActions } from "./indexRowActions.js";
 import type { IndexWorkspaceRowState } from "./useIndexOverview.js";
 
 /** 索引库占用展示；只在管理页使用，避免为了一个数字跨模块引依赖。 */
@@ -48,61 +47,56 @@ function formatBytes(bytes: number): string {
   return `${value.toFixed(digits)} ${units[exponent]}`;
 }
 
+// 文件平台传回的是稳定错误码；其余操作保留 Host 的原始诊断。
+const ACTION_ERROR_LABELS = new Map([
+  ["save_failed", "fileActions.saveAsFailed"],
+  ["file_too_large", "fileActions.saveAsTooLarge"],
+  ["unsupported", "settings.contextEngine.index.actionUnsupported"],
+]);
+
 type BadgeTone = "neutral" | "active" | "ready" | "warning" | "error";
 
 const BADGE_TONE_CLASS: Record<BadgeTone, string> = {
   neutral: "bg-surface text-foreground-subtle",
-  active: "bg-amber-500/12 text-amber-500",
-  ready: "bg-emerald-500/12 text-emerald-500",
-  warning: "bg-amber-500/12 text-amber-600",
-  error: "bg-destructive/12 text-destructive",
+  active: "bg-progress-surface text-progress-surface-foreground",
+  ready: "bg-success-surface text-success-surface-foreground",
+  warning: "bg-warning-surface text-warning-surface-foreground",
+  error: "bg-destructive-surface text-destructive-surface-foreground",
 };
 
+type IndexState = NonNullable<IndexWorkspaceRowState["indexState"]>;
+
+const STATE_BADGES = {
+  disabled: { tone: "neutral", id: "settings.contextEngine.index.state.disabled" },
+  idle: { tone: "neutral", id: "settings.contextEngine.index.state.idle" },
+  partial: { tone: "warning", id: "settings.contextEngine.index.state.idle" },
+  building: { tone: "active", id: "settings.contextEngine.index.state.building" },
+  paused: { tone: "warning", id: "settings.contextEngine.index.state.paused" },
+  error: { tone: "error", id: "settings.contextEngine.index.state.error" },
+  ready: { tone: "ready", id: "settings.contextEngine.index.state.ready" },
+} as const;
+
 function StateBadge({
-  snapshot,
-  error,
-  indexEnabled,
+  state,
+  ready,
+  partial,
 }: {
-  snapshot: ContextStatusSnapshot | null;
-  error?: string;
-  /** v3 M4：未启用时状态徽标必须说「未启用」，不能显示成「未建库」误导用户去重建。 */
-  indexEnabled: boolean;
+  state: IndexState;
+  ready: boolean;
+  partial: boolean;
 }) {
   const { intl } = useZCodeIntl();
-  const indexing = snapshot?.indexing === true;
-  const indexState = snapshot?.indexState;
-  let tone: BadgeTone = "neutral";
-  let labelId = "settings.contextEngine.index.state.idle";
-  if (!indexEnabled) {
-    labelId = "settings.contextEngine.index.state.disabled";
-  } else if (indexing || indexState === "building") {
-    tone = "active";
-    labelId = "settings.contextEngine.index.state.building";
-  } else if (indexState === "paused") {
-    tone = "warning";
-    labelId = "settings.contextEngine.index.state.paused";
-  } else if (indexState === "error" || error) {
-    tone = "error";
-    labelId = "settings.contextEngine.index.state.error";
-  } else if (snapshot?.ready) {
-    tone = "ready";
-    labelId = "settings.contextEngine.index.state.ready";
-  }
+  const badgeState = state === "idle" ? (ready ? "ready" : partial ? "partial" : "idle") : state;
+  const { tone, id } = STATE_BADGES[badgeState];
   return (
     <span
       className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-ui-xs font-medium ${BADGE_TONE_CLASS[tone]}`}
-      data-index-state={
-        !indexEnabled
-          ? "disabled"
-          : indexing || indexState === "building"
-            ? "building"
-            : (indexState ?? "idle")
-      }
-      data-ready={snapshot?.ready === true ? "true" : "false"}
+      data-index-state={badgeState}
+      data-ready={String(ready)}
     >
       {tone === "active" ? <Spinner className="size-3" /> : null}
       {tone === "error" ? <CircleAlertIcon className="size-3" aria-hidden="true" /> : null}
-      {intl.formatMessage({ id: labelId })}
+      {intl.formatMessage({ id })}
     </span>
   );
 }
@@ -126,12 +120,23 @@ function TinyBadge({
   );
 }
 
+function hasPartialIndexData(snapshot: NonNullable<IndexWorkspaceRowState["snapshot"]>): boolean {
+  return Boolean(
+    snapshot.lastIndexedAt !== null ||
+    snapshot.fileCount > 0 ||
+    snapshot.symbolCount > 0 ||
+    (snapshot.chunkCount ?? 0) > 0 ||
+    (snapshot.edgeCount ?? 0) > 0 ||
+    (snapshot.vectorCount ?? 0) > 0 ||
+    (snapshot.fileVectorCount ?? 0) > 0 ||
+    (snapshot.fileSummaryCount ?? 0) > 0 ||
+    (snapshot.cochangeEdgeCount ?? 0) > 0 ||
+    (snapshot.indexBytes ?? 0) > 0
+  );
+}
+
 export function IndexWorkspaceRow({
   row,
-  supportsLifecycle,
-  supportsExport,
-  supportsDelete,
-  supportsIndexToggle,
   active,
   onOpen,
   onRebuild,
@@ -144,11 +149,6 @@ export function IndexWorkspaceRow({
   onDelete,
 }: {
   row: IndexWorkspaceRowState;
-  supportsLifecycle: boolean;
-  supportsExport: boolean;
-  supportsDelete: boolean;
-  /** Host 是否实现启用/关闭开关；旧 Host 保持只读行，不伪造开关。 */
-  supportsIndexToggle: boolean;
   active?: boolean;
   onOpen(): void;
   onRebuild(): void;
@@ -161,43 +161,37 @@ export function IndexWorkspaceRow({
   onDelete(): void;
 }) {
   const { intl, locale } = useZCodeIntl();
-  const snapshot = row.snapshot;
-  const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
-  const formatCount = (value: number | undefined): string => numberFormatter.format(value ?? 0);
-
-  // 旧 Host 没有 indexEnabled 字段：按已启用渲染，保持既有动作可见。
-  const indexEnabled = !supportsIndexToggle || snapshot?.indexEnabled !== false;
-  const enabling = row.pending === "enable";
-  const disabling = row.pending === "disable";
-  const rebuilding = row.pending === "rebuild";
-  const deleting = row.pending === "delete";
-  const exporting = row.pending === "export";
-  const busy = rebuilding || deleting || exporting || enabling || disabling;
-  const building = snapshot?.indexing === true || rebuilding || enabling;
-  const rowIndexState = !indexEnabled
-    ? "disabled"
-    : building
-      ? "building"
-      : (snapshot?.indexState ?? "idle");
-  // 没有任何计数、也没有状态 = 这个工作区还没建过索引。
-  const neverIndexed = !snapshot || (snapshot.lastIndexedAt === null && snapshot.fileCount === 0);
-  // 未启用行也必须能删除已落盘的索引库；规则集中在纯函数里，避免组件里两处分支各写一套。
-  const actions = resolveIndexRowActions({
-    supportsIndexToggle,
-    supportsDelete,
-    indexEnabled,
-    busy,
-    neverIndexed,
+  const { snapshot, supportsLifecycle, supportsExport, supportsIndexToggle } = row;
+  const hostLabel = row.target.hostLabel ?? intl.formatMessage({
+    id: row.target.hostKey === "local" ? "settings.scope.localDevice" : "settings.machine.unknownRemote",
   });
+  const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
+  // 旧端缺少可选计数不是实测的零；只有历史提交数约定缺省为零。
+  const formatCount = (value: number | undefined): string => value === undefined ? "—" : numberFormatter.format(value);
+
+  // 缺快照是读取状态，不是开关状态。操作失败（例如导出失败）也不是索引构建失败。
+  const rowIndexState = row.indexState;
+  const indexEnabled = snapshot !== null && rowIndexState !== "disabled";
+  const ready = indexEnabled && snapshot?.ready === true;
+  const partial = Boolean(indexEnabled && snapshot && !ready && rowIndexState === "idle" && hasPartialIndexData(snapshot));
+  const enabling = row.pending === "enable";
+  const rebuilding = row.pending === "rebuild";
+  const busy = row.pending !== undefined;
+  const building = rowIndexState === "building";
+  const actions = getWorkspaceIndexActions(row);
+  // 正常关闭会保留旧摘要但把生命周期重置为 idle；关闭态显式 error 则是本次读摘要失败。
+  // 行操作报错不能覆盖这条诊断，否则一次导出失败会把真正的索引错误藏起来。
+  const indexError = indexEnabled
+    ? snapshot?.lastError
+    : snapshot?.indexState === "error"
+      ? snapshot.lastError || intl.formatMessage({ id: "settings.contextEngine.index.readFailed" })
+      : undefined;
+  const actionErrorId = row.error && ACTION_ERROR_LABELS.get(row.error);
+  const actionError = actionErrorId ? intl.formatMessage({ id: actionErrorId }) : row.error;
 
   const totalVectors = (snapshot?.vectorCount ?? 0) + (snapshot?.fileVectorCount ?? 0);
-  const vectorPercent =
-    snapshot?.chunkCount && snapshot.chunkCount > 0
-      ? Math.min(99, Math.floor(((snapshot.vectorCount ?? 0) / snapshot.chunkCount) * 100))
-      : 0;
-  const vectorBackfilling = Boolean(
-    snapshot?.vectorEnabled && (snapshot.chunkCount ?? 0) > 0 && vectorPercent < 99,
-  );
+  const vectorEnabled = snapshot?.vectorEnabled === true;
+  const vectorBackfilling = row.vectorIndexing;
   const lastIndexedText = snapshot?.lastIndexedAt
     ? new Date(snapshot.lastIndexedAt).toLocaleString(locale, {
         month: "short",
@@ -231,9 +225,9 @@ export function IndexWorkspaceRow({
     {
       key: "vectors",
       labelId: "settings.contextEngine.dashboard.vectors",
-      value: formatCount(totalVectors),
+      value: formatCount(snapshot?.vectorCount === undefined && snapshot?.fileVectorCount === undefined ? undefined : totalVectors),
       sub:
-        snapshot?.vectorEnabled || totalVectors > 0
+        vectorEnabled || totalVectors > 0
           ? intl.formatMessage(
               { id: "settings.contextEngine.dashboard.vectorBreakdown" },
               {
@@ -250,24 +244,25 @@ export function IndexWorkspaceRow({
     },
   ];
 
+  // 旧摘要可能按已有行数标记通道；未完成代不能用于检索，停用向量后也不能借用旧计数。
   const channels = snapshot?.readyChannels;
   const channelEntries = channels
     ? [
-        { id: "fts", labelId: "settings.contextEngine.index.channel.fts", ready: channels.fts },
+        { id: "fts", labelId: "settings.contextEngine.index.channel.fts", ready: ready && channels.fts },
         {
           id: "symbols",
           labelId: "settings.contextEngine.index.channel.symbols",
-          ready: channels.symbols,
+          ready: ready && channels.symbols,
         },
         {
           id: "vectors",
           labelId: "settings.contextEngine.index.channel.vectors",
-          ready: channels.vectors,
+          ready: ready && vectorEnabled && channels.vectors,
         },
         {
           id: "graph",
           labelId: "settings.contextEngine.index.channel.graph",
-          ready: channels.graph,
+          ready: ready && channels.graph,
         },
       ]
     : [];
@@ -276,17 +271,19 @@ export function IndexWorkspaceRow({
     <div
       className="flex flex-col gap-3 rounded-xl border border-border bg-card px-4 py-3.5 transition-colors hover:border-border-hover"
       data-testid={TID_SETTINGS_INDEX_ROW}
+      data-workspace-key={row.target.workspaceKey}
+      data-host-key={row.target.hostKey}
       data-workspace-path={row.target.path}
-      data-workspace-opened={row.target.opened ? "true" : "false"}
+      data-workspace-opened={row.target.tabId ? "true" : "false"}
       data-active={active ? "true" : "false"}
       data-pending={row.pending ?? ""}
-      data-index-enabled={indexEnabled ? "true" : "false"}
-      data-index-state={rowIndexState}
-      data-ready={snapshot?.ready === true ? "true" : "false"}
+      data-index-enabled={snapshot ? String(indexEnabled) : undefined}
+      data-index-state={partial ? "partial" : rowIndexState ?? row.readState}
+      data-ready={snapshot ? String(ready) : undefined}
       onClick={onOpen}
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 flex-1">
+        <div className="min-w-0 grow basis-56">
           <div className="flex flex-wrap items-center gap-2">
             <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-surface text-foreground-subtle">
               <DatabaseIcon className="size-3.5" aria-hidden="true" />
@@ -297,7 +294,7 @@ export function IndexWorkspaceRow({
               className="max-w-[16rem] truncate text-ui-base font-medium text-foreground hover:underline"
               aria-label={intl.formatMessage(
                 { id: "settings.contextEngine.index.openWorkspace" },
-                { workspace: row.target.label },
+                { workspace: `${row.target.label} · ${hostLabel}` },
               )}
               onClick={(event) => {
                 event.stopPropagation();
@@ -306,7 +303,24 @@ export function IndexWorkspaceRow({
             >
               {row.target.label}
             </button>
-            <StateBadge snapshot={snapshot} error={row.error} indexEnabled={indexEnabled} />
+            <span className="max-w-full break-all text-ui-sm text-foreground-subtle" title={hostLabel}>
+              {hostLabel}
+            </span>
+            {rowIndexState ? (
+              <StateBadge state={rowIndexState} ready={ready} partial={partial} />
+            ) : (
+              <TinyBadge tone={row.readState === "failed" ? "warning" : "neutral"}>
+                {intl.formatMessage({
+                  id: row.readState === "offline"
+                    ? "remote.status.offline"
+                    : row.readState === "unsupported"
+                      ? "settings.contextEngine.index.readUnsupported"
+                      : row.readState === "failed"
+                        ? "settings.contextEngine.index.readFailed"
+                        : "common.loading",
+                })}
+              </TinyBadge>
+            )}
             {active ? (
               <TinyBadge>
                 {intl.formatMessage({ id: "settings.contextEngine.index.currentWorkspace" })}
@@ -317,7 +331,7 @@ export function IndexWorkspaceRow({
                 {intl.formatMessage({ id: "settings.contextEngine.index.watching" })}
               </TinyBadge>
             ) : null}
-            {snapshot?.backend ? (
+            {indexEnabled && snapshot?.backend ? (
               <TinyBadge>
                 {intl.formatMessage(
                   { id: "settings.contextEngine.index.backend" },
@@ -325,28 +339,27 @@ export function IndexWorkspaceRow({
                 )}
               </TinyBadge>
             ) : null}
-            {snapshot?.vectorEnabled ? (
+            {vectorBackfilling ? (
+              <TinyBadge tone="active" badge="vector-indexing">
+                <Spinner className="mr-1 inline size-2.5" />
+                {intl.formatMessage({ id: "settings.contextEngine.dashboard.vectorBackfilling" })}
+              </TinyBadge>
+            ) : indexEnabled && vectorEnabled ? (
               <TinyBadge>
-                {vectorBackfilling ? <Spinner className="mr-1 inline size-2.5" /> : null}
-                {vectorBackfilling
-                  ? intl.formatMessage(
-                      { id: "settings.contextEngine.dashboard.vectorBackfilling" },
-                      { percent: vectorPercent },
-                    )
-                  : intl.formatMessage({ id: "settings.contextEngine.dashboard.vectorBadge" })}
+                {intl.formatMessage({ id: "settings.contextEngine.dashboard.vectorBadge" })}
               </TinyBadge>
             ) : null}
-            {snapshot?.rerankEnabled ? (
+            {indexEnabled && snapshot?.rerankEnabled ? (
               <TinyBadge>
                 {intl.formatMessage({ id: "settings.contextEngine.dashboard.rerankBadge" })}
               </TinyBadge>
             ) : null}
-            {snapshot?.truncated ? (
+            {indexEnabled && snapshot?.truncated ? (
               <TinyBadge tone="warning" badge="truncated">
                 {intl.formatMessage({ id: "settings.contextEngine.index.truncated" })}
               </TinyBadge>
             ) : null}
-            {(snapshot?.degradedFileCount ?? 0) > 0 ? (
+            {indexEnabled && (snapshot?.degradedFileCount ?? 0) > 0 ? (
               <TinyBadge tone="warning" badge="degraded">
                 {intl.formatMessage(
                   { id: "settings.contextEngine.index.degraded" },
@@ -354,7 +367,7 @@ export function IndexWorkspaceRow({
                 )}
               </TinyBadge>
             ) : null}
-            {(snapshot?.failedFileCount ?? 0) > 0 ? (
+            {indexEnabled && (snapshot?.failedFileCount ?? 0) > 0 ? (
               <TinyBadge tone="error" badge="failed">
                 {intl.formatMessage(
                   { id: "settings.contextEngine.index.failedFiles" },
@@ -362,7 +375,8 @@ export function IndexWorkspaceRow({
                 )}
               </TinyBadge>
             ) : null}
-            {snapshot?.indexBytes ? (
+            {/* 只有缺字段才是未知。Host 实测为零的索引也必须显示 0 B。 */}
+            {snapshot?.indexBytes !== undefined ? (
               <TinyBadge>
                 {intl.formatMessage(
                   { id: "settings.contextEngine.index.bytes" },
@@ -379,69 +393,71 @@ export function IndexWorkspaceRow({
           </div>
         </div>
         <div
-          className="flex shrink-0 flex-wrap items-center gap-1.5"
+          role="group"
+          aria-label={`${hostLabel} · ${row.target.path}`}
+          aria-busy={busy}
+          className="flex max-w-full flex-wrap items-center gap-1.5"
           onClick={(event) => event.stopPropagation()}
           onKeyDown={(event) => event.stopPropagation()}
         >
-          {indexEnabled ? (
+          {!snapshot ? null : indexEnabled ? (
             <>
-              <ControlHintTooltip
-                title={intl.formatMessage({ id: "settings.contextEngine.index.rebuildHint" })}
-              >
+              {row.supportsRebuild ? (
+                <ControlHintTooltip
+                  title={intl.formatMessage({ id: "settings.contextEngine.index.rebuildHint" })}
+                >
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 text-ui-xs"
+                    onClick={onRebuild}
+                    disabled={busy || rowIndexState === "paused"}
+                    data-testid={TID_SETTINGS_INDEX_ROW_REBUILD}
+                  >
+                    <RefreshCwIcon className={`size-3.5 ${rebuilding ? "animate-spin" : ""}`} />
+                    {intl.formatMessage({ id: "settings.contextEngine.dashboard.rebuild" })}
+                  </Button>
+                </ControlHintTooltip>
+              ) : null}
+              {building && supportsLifecycle.cancel ? (
                 <Button
                   type="button"
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-ui-xs"
-                  onClick={onRebuild}
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={onCancel}
                   disabled={busy}
-                  data-testid={TID_SETTINGS_INDEX_ROW_REBUILD}
+                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.cancel" })}
+                  data-testid={TID_SETTINGS_INDEX_ROW_CANCEL}
                 >
-                  <RefreshCwIcon className={`size-3.5 ${rebuilding ? "animate-spin" : ""}`} />
-                  {intl.formatMessage({ id: "settings.contextEngine.dashboard.rebuild" })}
+                  <SquareIcon className="size-3.5" aria-hidden="true" />
                 </Button>
-              </ControlHintTooltip>
-              {supportsLifecycle ? (
-                <>
-                  {building ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      onClick={onCancel}
-                      disabled={busy}
-                      aria-label={intl.formatMessage({ id: "settings.contextEngine.index.cancel" })}
-                      data-testid={TID_SETTINGS_INDEX_ROW_CANCEL}
-                    >
-                      <SquareIcon className="size-3.5" aria-hidden="true" />
-                    </Button>
-                  ) : null}
-                  {snapshot?.indexState === "paused" ? (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      onClick={onResume}
-                      disabled={busy}
-                      aria-label={intl.formatMessage({ id: "settings.contextEngine.index.resume" })}
-                      data-testid={TID_SETTINGS_INDEX_ROW_RESUME}
-                    >
-                      <PlayIcon className="size-3.5" aria-hidden="true" />
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      onClick={onPause}
-                      disabled={busy || !building}
-                      aria-label={intl.formatMessage({ id: "settings.contextEngine.index.pause" })}
-                      data-testid={TID_SETTINGS_INDEX_ROW_PAUSE}
-                    >
-                      <PauseIcon className="size-3.5" aria-hidden="true" />
-                    </Button>
-                  )}
-                </>
+              ) : null}
+              {rowIndexState === "paused" && supportsLifecycle.resume ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={onResume}
+                  disabled={busy}
+                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.resume" })}
+                  data-testid={TID_SETTINGS_INDEX_ROW_RESUME}
+                >
+                  <PlayIcon className="size-3.5" aria-hidden="true" />
+                </Button>
+              ) : null}
+              {rowIndexState !== "paused" && supportsLifecycle.pause ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={onPause}
+                  disabled={busy || !building}
+                  aria-label={intl.formatMessage({ id: "settings.contextEngine.index.pause" })}
+                  data-testid={TID_SETTINGS_INDEX_ROW_PAUSE}
+                >
+                  <PauseIcon className="size-3.5" aria-hidden="true" />
+                </Button>
               ) : null}
               {supportsExport ? (
                 <Button
@@ -465,7 +481,7 @@ export function IndexWorkspaceRow({
                   disabled={actions.deleteDisabled}
                   aria-label={intl.formatMessage({ id: "settings.contextEngine.index.delete" })}
                   data-testid={TID_SETTINGS_INDEX_ROW_DELETE}
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  className="text-destructive hover:bg-destructive-surface hover:text-destructive-surface-foreground"
                 >
                   <Trash2Icon className="size-3.5" aria-hidden="true" />
                 </Button>
@@ -527,7 +543,7 @@ export function IndexWorkspaceRow({
                   disabled={actions.deleteDisabled}
                   aria-label={intl.formatMessage({ id: "settings.contextEngine.index.delete" })}
                   data-testid={TID_SETTINGS_INDEX_ROW_DELETE}
-                  className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  className="text-destructive hover:bg-destructive-surface hover:text-destructive-surface-foreground"
                 >
                   <Trash2Icon className="size-3.5" aria-hidden="true" />
                 </Button>
@@ -537,59 +553,72 @@ export function IndexWorkspaceRow({
         </div>
       </div>
 
-      {indexEnabled ? (
+      {!snapshot ? null : indexEnabled ? (
         <>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
-        {metrics.map((metric) => (
-          <div
-            key={metric.key}
-            data-metric={metric.key}
-            data-value={metric.value}
-            className="flex flex-col justify-between rounded-lg border border-border/70 bg-background/50 px-3 py-2"
-          >
-            <span className="text-ui-xs text-foreground-subtle">
-              {intl.formatMessage({ id: metric.labelId })}
-            </span>
-            <div className="mt-1 flex items-baseline gap-1.5">
-              <span className="text-ui-lg font-semibold tabular-nums text-foreground">
-                {metric.value}
-              </span>
-              {metric.sub ? (
-                <span className="truncate text-ui-caption tabular-nums text-foreground-subtle">
-                  ({metric.sub})
+            {metrics.map((metric) => (
+              <div
+                key={metric.key}
+                data-metric={metric.key}
+                data-value={metric.value}
+                className="flex min-w-0 flex-col justify-between break-words rounded-lg border border-border/70 bg-background/50 px-3 py-2"
+              >
+                <span className="text-ui-xs text-foreground-subtle">
+                  {intl.formatMessage({ id: metric.labelId })}
                 </span>
-              ) : null}
-            </div>
+                <div className="mt-1 flex flex-wrap items-baseline gap-x-1.5">
+                  <span className="min-w-0 text-ui-lg font-semibold tabular-nums text-foreground">
+                    {metric.value}
+                  </span>
+                  {metric.sub ? (
+                    <span className="min-w-0 text-ui-caption tabular-nums text-foreground-subtle">
+                      ({metric.sub})
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ))}
           </div>
-        ))}
-      </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 text-ui-xs text-foreground-subtle">
-        <div className="flex flex-wrap items-center gap-2">
-          <span>
-            {intl.formatMessage(
-              { id: "settings.contextEngine.dashboard.gitLineage" },
-              { count: formatCount(snapshot?.lineageCommits) },
-            )}
-          </span>
-          {channelEntries.map((channel) => (
-            <span
-              key={channel.id}
-              data-channel={channel.id}
-              data-ready={channel.ready ? "true" : "false"}
-              className={channel.ready ? "text-foreground-subtle" : "text-foreground-subtlest"}
-            >
-              {channel.ready ? "●" : "○"} {intl.formatMessage({ id: channel.labelId })}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-ui-xs text-foreground-subtle">
+            <div className="flex flex-wrap items-center gap-2">
+              <span>
+                {intl.formatMessage(
+                  {
+                    id: snapshot.lineageIndexing
+                      ? "settings.contextEngine.dashboard.gitLineageIndexing"
+                      : "settings.contextEngine.dashboard.gitLineage",
+                  },
+                  { count: formatCount(snapshot.lineageCommits ?? 0) },
+                )}
+              </span>
+              {channelEntries.map((channel) => {
+                const status = intl.formatMessage({
+                  id: channel.ready
+                    ? "settings.contextEngine.index.state.ready"
+                    : "settings.contextEngine.index.state.idle",
+                });
+                return (
+                  <span
+                    key={channel.id}
+                    data-channel={channel.id}
+                    data-ready={String(channel.ready)}
+                    title={status}
+                  >
+                    <span aria-hidden="true">{channel.ready ? "●" : "○"}</span>{" "}
+                    {intl.formatMessage({ id: channel.labelId })}
+                    <span className="sr-only"> {status}</span>
+                  </span>
+                );
+              })}
+            </div>
+            <span>
+              {intl.formatMessage(
+                { id: "settings.contextEngine.dashboard.lastUpdated" },
+                { time: lastIndexedText },
+              )}
             </span>
-          ))}
-        </div>
-        <span>
-          {intl.formatMessage(
-            { id: "settings.contextEngine.dashboard.lastUpdated" },
-            { time: lastIndexedText },
-          )}
-        </span>
-      </div>
+          </div>
         </>
       ) : (
         // 关闭态保持一行，不展示全空指标：用户要看到的是「没开」而不是「全是 0」。
@@ -598,12 +627,18 @@ export function IndexWorkspaceRow({
         </p>
       )}
 
-      {row.error || snapshot?.lastError ? (
+      {actionError !== undefined || indexError ? (
         <div
-          className="rounded-lg bg-destructive-surface px-3 py-2 text-ui-xs text-destructive-surface-foreground"
+          role="alert"
+          className="space-y-1 break-words rounded-lg bg-destructive-surface px-3 py-2 text-ui-sm text-destructive-surface-foreground"
           data-role="error"
         >
-          {row.error ?? snapshot?.lastError}
+          {actionError !== undefined ? (
+            <p>
+              {intl.formatMessage({ id: "settings.contextEngine.index.actionFailed" })} {actionError}
+            </p>
+          ) : null}
+          {indexError && indexError !== actionError ? <p>{indexError}</p> : null}
         </div>
       ) : null}
     </div>

@@ -1,4 +1,4 @@
-import { buildTaskWorkspaceKey } from "@/lib/taskQueryCache.js";
+import { isSameWorkspaceTab } from "@/store/tabWorkspaceIdentity.js";
 
 interface WorkspaceShellTargetTab {
   workspacePath: string;
@@ -48,11 +48,7 @@ export function resolveRootWorkspaceShellTarget({
   const coveredWorkspaceTab =
     activeWorkspacePath === null
       ? undefined
-      : workspaceTabs.find(
-          (tab) =>
-            buildTaskWorkspaceKey(tab.workspacePath, tab.workspaceIdentity) ===
-            buildTaskWorkspaceKey(activeWorkspacePath, workspaceIdentity),
-        );
+      : workspaceTabs.find((tab) => isSameWorkspaceTab(tab, activeWorkspacePath, { workspaceIdentity }));
 
   return {
     workspaceShellPath: activeWorkspacePath,

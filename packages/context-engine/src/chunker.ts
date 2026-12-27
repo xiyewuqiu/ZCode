@@ -77,6 +77,41 @@ function splitLargeSpanByLines(span: Span, lines: readonly string[]): Span[] {
   return out;
 }
 
+function fillAstSpanGaps(spans: readonly Span[], lines: readonly string[]): Span[] {
+  if (spans.length === 0) return [];
+
+  // AST 的 namedChildren 不包含独立注释、空白和部分错误恢复节点。只依赖叶子跨度会把
+  // 文件头之后的许可证/说明注释以及声明之间的自由文本静默丢掉，导致 FTS 与向量都无法
+  // 证明“全文已覆盖”。保留原有结构跨度，同时只对未覆盖的间隙补普通文本块。
+  const ordered = [...spans]
+    .map((span) => ({
+      startLine: Math.max(1, span.startLine),
+      endLine: Math.min(lines.length, span.endLine),
+    }))
+    .filter((span) => span.endLine >= span.startLine)
+    .sort((left, right) => left.startLine - right.startLine || left.endLine - right.endLine);
+  const completed: Span[] = [];
+  let coveredThrough = 0;
+  for (const span of ordered) {
+    if (span.startLine > coveredThrough + 1) {
+      completed.push(
+        ...splitLargeSpanByLines(
+          { startLine: coveredThrough + 1, endLine: span.startLine - 1 },
+          lines,
+        ),
+      );
+    }
+    completed.push(span);
+    coveredThrough = Math.max(coveredThrough, span.endLine);
+  }
+  if (coveredThrough < lines.length) {
+    completed.push(
+      ...splitLargeSpanByLines({ startLine: coveredThrough + 1, endLine: lines.length }, lines),
+    );
+  }
+  return completed;
+}
+
 function resolveAstSpanList(root: Node, lines: readonly string[]): Span[] {
   const leafSpans: Span[] = [];
 
@@ -137,16 +172,13 @@ function resolveAstSpanList(root: Node, lines: readonly string[]): Span[] {
     return splitLargeSpanByLines({ startLine: 1, endLine: lines.length }, lines);
   }
 
-  // 把顶部未被覆盖的 import / file-header 行放进首个切片或独立前导块，保证全文不遗漏。
-  const firstSpan = leafSpans[0]!;
-  if (firstSpan.startLine > 1) {
-    const headerEnd = firstSpan.startLine - 1;
-    leafSpans.unshift(...splitLargeSpanByLines({ startLine: 1, endLine: headerEnd }, lines));
-  }
+  // 把 AST 未覆盖的文件头、声明间注释/文本和文件尾补进切片；不能只补首个跨度，
+  // 否则中间的自由注释会在结构化解析成功时反而比文本降级更容易漏掉。
+  const completedSpans = fillAstSpanGaps(leafSpans, lines);
 
   // 合并相邻小的 sibling 切片（不跨越超大上限），降低碎片率同时保持语义凝聚。
   const merged: Span[] = [];
-  for (const span of leafSpans) {
+  for (const span of completedSpans) {
     if (merged.length === 0) {
       merged.push({ ...span });
       continue;

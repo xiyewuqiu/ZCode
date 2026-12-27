@@ -226,6 +226,22 @@ describe("v4 原生 createSession", () => {
     expect(createSessionRecord).toHaveBeenCalledWith({ workspaceId: "/w", mcpServers });
   });
 
+  it("配置期间换绑，Guarded 的清理和首输入均不得命中新草稿", async () => {
+    const record = makeRecord({ persistence: "deferred" });
+    const next = makeRecord({ persistence: "deferred" });
+    const { host } = makeCreateHost(record);
+    host.deleteSession = vi.fn();
+    host.admitInputCommand = vi.fn();
+    const pending = new V4CommandExecutor(host).execute(envelope("createSession", {
+      workspaceId: "/w", config: { mode: "guarded" }, firstInput: { text: "old" },
+    }, "draft"));
+    await Promise.resolve();
+    host.getRecord = () => next;
+    await expect(pending).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(host.deleteSession).not.toHaveBeenCalled();
+    expect(host.admitInputCommand).not.toHaveBeenCalled();
+  });
+
   it("Guarded 配置失败会清理新草稿且不执行首条输入", async () => {
     const sendInput = vi.fn();
     const deleteSession = vi.fn(async () => {});

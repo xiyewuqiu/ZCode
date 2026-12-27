@@ -112,12 +112,107 @@ describe("feature boundary graph helpers", () => {
     const stats = getFeatureBoundaryGraphStats(graph);
 
     expect(stats).toMatchObject({
-      nodeCount: 324,
-      edgeCount: 629,
+      nodeCount: 440,
+      edgeCount: 857,
       unresolvedEndpointCount: 2,
     });
     expect(graph.nodes.filter((node) => node.kind === "unresolved").map((node) => node.id)).toEqual(
       ["capability.mcp-oauth-authorization", "persistence.desktop-user-data-root"],
     );
+    expect(graph.nodes.map((node) => node.id)).toEqual(
+      expect.arrayContaining([
+        "capability.central-session-execution",
+        "state.session-execution-authority",
+        "persistence.session-journal",
+        "service.session-execution-publisher",
+        "service.cli-terminal-attachment",
+        "capability.dynamic-workflow-plan",
+        "state.workflow-plan-store",
+        "persistence.workflow-plan-files",
+        "service.cli-plan-command",
+        "capability.cli-tool-concurrency",
+        "state.tool-concurrency-coordinator",
+        "capability.cold-resume-reconciliation",
+        "service.cold-resume-recovery",
+        "service.web-remote-attachment",
+        "capability.sea-cli-runtime-packaging",
+        "service.sea-keyring-runtime",
+        "capability.prompt-enhancer-channel",
+        "service.prompt-enhancer-channel",
+        "evidence.execution-centralization-regression",
+      ]),
+    );
+    expect(
+      graph.nodes.find((node) => node.id === "service.cli-terminal-attachment")?.codeSeeds,
+    ).toEqual(
+      expect.arrayContaining([
+        "connectTerminal · apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts",
+        "runAttachedTerminal · apps/zcode-cli/packages/cli/src/terminal-attachment/controller.ts",
+      ]),
+    );
+    expect(
+      graph.nodes.find((node) => node.id === "service.cli-plan-command")?.codeSeeds,
+    ).toContain("runPlanCommand · apps/zcode-cli/packages/cli/src/plan-command.ts");
+    expect(
+      graph.nodes.find((node) => node.id === "state.workflow-plan-store")?.codeSeeds,
+    ).toContain("createFilePlanStore · apps/zcode-cli/packages/cli/src/workflow-plan/store.ts");
+    expect(
+      graph.nodes.find((node) => node.id === "state.tool-concurrency-coordinator")?.codeSeeds,
+    ).toContain("ToolConcurrencyCoordinator · apps/zcode-cli/packages/core/src/tool/executor/concurrency.ts");
+    expect(
+      graph.nodes.find((node) => node.id === "capability.cold-resume-reconciliation")?.codeSeeds,
+    ).toContain("reconcileColdInputs · apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts");
+    expect(
+      graph.nodes.find((node) => node.id === "service.web-remote-attachment")?.codeSeeds,
+    ).toContain("bindWebAttachment · packages/web/src/platform/webAttachment.ts");
+    expect(
+      graph.nodes.find((node) => node.id === "service.sea-keyring-runtime")?.codeSeeds,
+    ).toContain("prepareSeaKeyring · apps/zcode-cli/packages/cli/src/sea-keyring-runtime.ts");
+    expect(
+      graph.nodes.find((node) => node.id === "service.prompt-enhancer-channel")?.codeSeeds,
+    ).toContain("createPromptEnhancerChannel · packages/services/src/prompt-enhancer/promptEnhancerChannel.ts");
+    expect(
+      graph.nodes.find((node) => node.id === "evidence.execution-centralization-regression")?.codeSeeds,
+    ).toContain("apps/zcode-cli/packages/core/tests/tool-concurrency.test.ts");
+    expect(
+      graph.edges.some(
+        (edge) =>
+          edge.from === "service.cli-terminal-attachment" &&
+          edge.to === "capability.central-session-execution" &&
+          edge.type === "submits-commands-through",
+      ),
+    ).toBe(true);
+    expect(
+      graph.edges.some(
+        (edge) =>
+          edge.from === "capability.dynamic-workflow-plan" &&
+          edge.to === "state.workflow-plan-store" &&
+          edge.type === "owned-by",
+      ),
+    ).toBe(true);
+    expect(
+      graph.edges.some(
+        (edge) =>
+          edge.from === "capability.cli-tool-concurrency" &&
+          edge.to === "state.tool-concurrency-coordinator" &&
+          edge.type === "owned-by",
+      ),
+    ).toBe(true);
+    expect(
+      graph.edges.some(
+        (edge) =>
+          edge.from === "capability.cold-resume-reconciliation" &&
+          edge.to === "capability.central-session-execution" &&
+          edge.type === "must-not-redeliver-through",
+      ),
+    ).toBe(true);
+    expect(
+      graph.edges.some(
+        (edge) =>
+          edge.from === "service.web-remote-attachment" &&
+          edge.to === "boundary.web-remote-replayable" &&
+          edge.type === "enforces",
+      ),
+    ).toBe(true);
   });
 });

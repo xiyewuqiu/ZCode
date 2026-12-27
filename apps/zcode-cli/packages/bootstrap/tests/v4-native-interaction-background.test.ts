@@ -73,7 +73,7 @@ describe("v4 原生 resolveInteraction", () => {
   it("正路径：登记表命中，应答投递给等待中的 deferred", async () => {
     const registry = new V4InteractionRegistry();
     const resolve = vi.fn();
-    registry.register("perm_1", resolve);
+    registry.register("perm_1", resolve, { sessionId: "s1", kind: "other" });
     const host = makeHost({ interactions: registry });
 
     await new V4CommandExecutor(host).execute(
@@ -110,6 +110,110 @@ describe("v4 原生 resolveInteraction", () => {
       ),
     ).resolves.toBeUndefined();
   });
+
+  it("命令面拒绝旧 owner/错误 turn，并让同归属重复回复幂等成功", async () => {
+    const registry = new V4InteractionRegistry();
+    const resolve = vi.fn();
+    registry.register("owned-command", resolve, {
+      sessionId: "s1",
+      kind: "other",
+      ownerClientId: "client-new",
+      turnId: "turn-new",
+    });
+    const executor = new V4CommandExecutor(makeHost({ interactions: registry }));
+    const command = {
+      ...envelope("resolveInteraction", {
+        interactionId: "owned-command",
+        answer: { optionId: "allowOnce" },
+      }),
+      clientId: "client-old",
+      turnId: "turn-new",
+    } as unknown as CommandEnvelope;
+
+    await expect(executor.execute(command)).rejects.toMatchObject({
+      reasonCode: "fault.command.interactionRejected.ownerMismatch",
+    });
+    const currentOwner = { ...command, clientId: "client-new" };
+    const staleTurn = { ...currentOwner, turnId: "turn-old" };
+    await expect(executor.execute(staleTurn)).rejects.toMatchObject({
+      reasonCode: "fault.command.interactionRejected.turnMismatch",
+    });
+    const missingTurn = {
+      ...envelope("resolveInteraction", command.payload),
+      clientId: "client-new",
+    };
+    await expect(executor.execute(missingTurn)).rejects.toMatchObject({
+      reasonCode: "fault.command.interactionRejected.turnMismatch",
+    });
+    await expect(executor.execute(currentOwner)).resolves.toBeUndefined();
+    await expect(executor.execute({ ...currentOwner, commandId: "duplicate" })).resolves.toBeUndefined();
+    expect(resolve).toHaveBeenCalledOnce();
+  });
+
+  it("授权回调同步重入时只提交一次，只有先到者拿到授权证明", async () => {
+    const registry = new V4InteractionRegistry();
+    const executor = new V4CommandExecutor(makeHost({ interactions: registry }));
+    const command = {
+      ...envelope("resolveInteraction", {
+        interactionId: "grant",
+        answer: { optionId: "fullAccess" },
+      }),
+      clientId: "owner",
+    };
+    let duplicate: Promise<unknown> | undefined;
+    const fullAccess = vi.fn(async () => {
+      if (fullAccess.mock.calls.length === 1) {
+        duplicate = executor.execute({ ...command, commandId: "retry" });
+      }
+    });
+    const reply = vi.fn();
+    registry.register("grant", reply, { sessionId: "s1", kind: "other", fullAccess });
+    await expect(executor.execute(command)).resolves.toMatchObject({
+      resolvedBy: { clientId: "owner", optionId: "fullAccess" },
+    });
+    await expect(duplicate).resolves.toBeUndefined();
+    expect(fullAccess).toHaveBeenCalledExactlyOnceWith("yolo");
+    expect(reply).toHaveBeenCalledOnce();
+  });
+
+  it.each(["abort", "unregister", "replace"] as const)(
+    "%s：断线或换代立即唤醒所有在途授权，旧结果不再投递",
+    async (action) => {
+      const registry = new V4InteractionRegistry();
+      const controller = new AbortController();
+      let finish!: () => void;
+      const commit = new Promise<void>((resolve) => { finish = resolve; });
+      const fullAccess = vi.fn(() => commit);
+      const oldReply = vi.fn();
+      const newReply = vi.fn();
+      const context = { sessionId: "s1", clientId: "old", turnId: "old-turn" };
+      const unregister = registry.register("disconnect", oldReply, {
+        sessionId: context.sessionId, ownerClientId: context.clientId, turnId: context.turnId,
+        kind: "other", signal: controller.signal, fullAccess,
+      });
+      const first = registry.resolvePermissionModeWithContext("disconnect", context, "yolo");
+      const retry = registry.resolvePermissionModeWithContext("disconnect", context, "yolo");
+      expect(fullAccess).toHaveBeenCalledOnce();
+      if (action === "abort") controller.abort();
+      if (action === "unregister") unregister();
+      registry.register("disconnect", newReply, {
+        sessionId: "s1", kind: "other", ownerClientId: "new", turnId: "new-turn",
+      });
+      unregister();
+      controller.abort();
+      const rejected = { status: "rejected", reasonCode: "fault.command.interactionRejected.cancelled" };
+      await expect(Promise.all([first, retry])).resolves.toEqual([rejected, rejected]);
+      finish();
+      await commit;
+      expect(oldReply).not.toHaveBeenCalled();
+      expect(newReply).not.toHaveBeenCalled();
+      expect(registry.cancel("disconnect", "s1", "old-turn", "old")).toBe(false);
+      expect(registry.resolveWithContext("disconnect", { optionId: "deny" }, {
+        sessionId: "s1", clientId: "new", turnId: "new-turn",
+      })).toEqual({ status: "resolved" });
+      expect(newReply).toHaveBeenCalledExactlyOnceWith({ optionId: "deny" });
+    },
+  );
 
   it("snoozeInteractionAutoResolution 通过同一 registry 幂等暂停", async () => {
     const registry = new V4InteractionRegistry();
@@ -154,6 +258,182 @@ describe("V4InteractionRegistry", () => {
     // 旧注销函数晚到不影响（条目已被 resolve 摘除）。
     unregisterFirst();
     expect(registry.resolve("i1", { optionId: "deny" })).toBe(false);
+  });
+
+  it("rejects a stale owner and wrong turn without consuming the current approval", () => {
+    const registry = new V4InteractionRegistry();
+    const resolve = vi.fn();
+    registry.register("owned", resolve, {
+      sessionId: "s1",
+      kind: "other",
+      ownerClientId: "client-new",
+      turnId: "turn-new",
+    });
+
+    expect(
+      registry.resolveWithContext("owned", { optionId: "allowOnce" }, {
+        sessionId: "s1",
+        clientId: "client-old",
+        turnId: "turn-new",
+      }),
+    ).toEqual({
+      status: "rejected",
+      reasonCode: "fault.command.interactionRejected.ownerMismatch",
+    });
+    expect(
+      registry.resolveWithContext("owned", { optionId: "allowOnce" }, {
+        sessionId: "s1",
+        clientId: "client-new",
+        turnId: "turn-old",
+      }),
+    ).toEqual({
+      status: "rejected",
+      reasonCode: "fault.command.interactionRejected.turnMismatch",
+    });
+    expect(resolve).not.toHaveBeenCalled();
+    expect(registry.resolveWithContext("owned", { optionId: "allowOnce" }, {
+      sessionId: "s1",
+      clientId: "client-new",
+      turnId: "turn-new",
+    })).toEqual({ status: "resolved" });
+    expect(resolve).toHaveBeenCalledOnce();
+  });
+
+  it("rejects an expired interaction and removes it before a late answer", () => {
+    let now = 100;
+    const registry = new V4InteractionRegistry({ now: () => now });
+    const resolve = vi.fn();
+    registry.register("expires", resolve, {
+      sessionId: "s1",
+      kind: "other",
+      expiresAt: 200,
+    });
+
+    now = 201;
+    expect(registry.resolveWithContext("expires", { optionId: "allowOnce" }, {
+      sessionId: "s1",
+    })).toEqual({
+      status: "rejected",
+      reasonCode: "fault.command.interactionRejected.expired",
+    });
+    expect(registry.has("expires")).toBe(false);
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("keeps duplicate replies idempotent while rejecting a different owner after settlement", () => {
+    const registry = new V4InteractionRegistry();
+    const resolve = vi.fn();
+    registry.register("duplicate", resolve, {
+      sessionId: "s1",
+      kind: "other",
+      ownerClientId: "client-a",
+      turnId: "turn-a",
+    });
+
+    const context = { sessionId: "s1", clientId: "client-a", turnId: "turn-a" };
+    expect(registry.resolveWithContext("duplicate", { optionId: "deny" }, context)).toEqual({
+      status: "resolved",
+    });
+    expect(registry.resolveWithContext("duplicate", { optionId: "deny" }, context)).toEqual({
+      status: "alreadyResolved",
+    });
+    expect(registry.resolveWithContext("duplicate", { optionId: "allowOnce" }, {
+      ...context,
+      clientId: "client-b",
+    })).toEqual({
+      status: "rejected",
+      reasonCode: "fault.command.interactionRejected.ownerMismatch",
+    });
+    expect(resolve).toHaveBeenCalledOnce();
+  });
+
+  it("cancels through AbortSignal, clears timers, and rejects the late answer", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const resolve = vi.fn();
+    const registry = new V4InteractionRegistry();
+    registry.register("cancelled", resolve, {
+      sessionId: "s1",
+      kind: "askUserQuestion",
+      signal: controller.signal,
+    });
+
+    controller.abort();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(registry.has("cancelled")).toBe(false);
+    expect(resolve).not.toHaveBeenCalled();
+    const reply = () => registry.resolveWithContext("cancelled", { optionId: "allowOnce" }, {
+      sessionId: "s1",
+    });
+    expect(reply()).toEqual({
+      status: "rejected",
+      reasonCode: "fault.command.interactionRejected.cancelled",
+    });
+    // 五分钟后只保证未知 ID 无副作用，不再保证能区分撤销与重复。
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(reply()).toEqual({ status: "alreadyResolved" });
+    expect(resolve).not.toHaveBeenCalled();
+  });
+
+  it("定时器尚未执行时，授权提交前后仍校验绝对过期时间", async () => {
+    let now = 0;
+    const registry = new V4InteractionRegistry({ now: () => now });
+    const reply = vi.fn();
+    const fullAccess = vi.fn(async () => {});
+    const context = { sessionId: "s1" };
+    for (const id of ["before", "during"]) {
+      registry.register(id, reply, { ...context, kind: "other", expiresAt: 100, fullAccess });
+    }
+    const started = registry.resolvePermissionModeWithContext("during", context, "guarded");
+    now = 100;
+    const expired = { status: "rejected", reasonCode: "fault.command.interactionRejected.expired" };
+    await expect(registry.resolvePermissionModeWithContext("before", context, "yolo"))
+      .resolves.toEqual(expired);
+    await expect(started).resolves.toEqual(expired);
+    expect(fullAccess).toHaveBeenCalledExactlyOnceWith("guarded");
+    expect(reply).not.toHaveBeenCalled();
+    expect(registry.hasPendingForSession("s1")).toBe(false);
+  });
+
+  it("旧代截止微任务、已断线重报和旧注销都不影响同 ID 新审批", async () => {
+    vi.useFakeTimers();
+    const registry = new V4InteractionRegistry({ now: () => 100 });
+    const oldReply = vi.fn();
+    const current = vi.fn();
+    const unregister = registry.register("same-id", oldReply, {
+      sessionId: "s1", kind: "askUserQuestion", turnId: "old",
+      initialAutoResolution: { state: "visibleCountdown", startedAt: 0, visibleAt: 10, deadlineAt: 99 },
+    });
+    registry.register("same-id", current, { sessionId: "s1", kind: "other", turnId: "new" });
+    unregister();
+    await Promise.resolve();
+    expect(current).not.toHaveBeenCalled();
+    registry.register("same-id", oldReply, {
+      sessionId: "s1", kind: "other", turnId: "old", signal: AbortSignal.abort(), expiresAt: 200,
+    });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(registry.resolve("same-id", { optionId: "deny" }, "s1", false, "new")).toBe(true);
+    expect(current).toHaveBeenCalledOnce();
+    expect(oldReply).not.toHaveBeenCalled();
+  });
+
+  it("暂停自动回答不撤销绝对有效期，到期释放队首", async () => {
+    vi.useFakeTimers();
+    const registry = new V4InteractionRegistry();
+    const reply = vi.fn();
+    const next = vi.fn();
+    registry.register("ask", reply, {
+      sessionId: "s1", kind: "askUserQuestion", expiresAt: Date.now() + 100,
+    });
+    registry.register("next", vi.fn(), {
+      sessionId: "s1", kind: "askUserQuestion", onAutoResolutionUpdated: next,
+    });
+    await registry.snoozeAutoResolution("ask", "s1");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(registry.has("ask")).toBe(false);
+    expect(reply).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(expect.objectContaining({ state: "hiddenGrace" }));
+    registry.cancel("next", "s1");
   });
 
   afterEach(() => {
@@ -893,6 +1173,118 @@ function permissionRequest(overrides: Record<string, unknown> = {}) {
     // 结构对齐 @zcode/contracts PermissionBrokerRequest（品牌类型字段用宽松断言）。
   } as never;
 }
+
+describe("生产 broker × stdio 连接代", () => {
+  async function setup() {
+    const { ZCodeProtocolAgentServer } = await import("../src/zcode-protocol/server.js");
+    const server = new ZCodeProtocolAgentServer({
+      createZCodeApp: () => { throw new Error("审批不应创建会话"); },
+    });
+    const sink = vi.fn();
+    server.setNotificationSink(sink);
+    const { context } = server as unknown as { context: ZCodeProtocolAgentServerContext };
+    const registry = context.v4Interactions;
+    const broker = createProtocolInteractionBroker(context);
+    const executor = new V4CommandExecutor(makeHost({ interactions: registry }));
+    const command = {
+      ...envelope("resolveInteraction", {
+        interactionId: "perm_race", answer: { optionId: "allowOnce" },
+      }),
+      clientId: "phone",
+    };
+    return { server, sink, context, registry, broker, executor, command };
+  }
+
+  it.each(["disconnect", "replace"] as const)(
+    "%s：准入等待中的命令不能借用新登记；无 wire turn 的新应答使用入站登记",
+    async (action) => {
+      const { server, registry, broker, executor, command } = await setup();
+      const controller = new AbortController();
+      const first = broker.requestPermission(permissionRequest({ turnId: "old" }), {
+        signal: controller.signal,
+      });
+      const stopped = expect(first).rejects.toThrow();
+      await first.registered;
+      expect(registry.resolveWithContext("perm_race", { optionId: "deny" }, {
+        sessionId: "s1", turnId: "wrong",
+      })).toMatchObject({ reasonCode: "fault.command.interactionRejected.turnMismatch" });
+      const gate = Promise.withResolvers<void>();
+      const delayed = registry.runWithInteractionOwner(command, async () => {
+        await gate.promise;
+        return executor.execute(command);
+      });
+      if (action === "disconnect") {
+        server.disconnectClient(new Error("owner disconnected"));
+        server.setNotificationSink(vi.fn());
+      } else {
+        controller.abort();
+      }
+      expect(registry.has("perm_race")).toBe(false);
+      const second = broker.requestPermission(permissionRequest({ turnId: "new" }));
+      await second.registered;
+      await stopped;
+      gate.resolve();
+      await expect(delayed).rejects.toMatchObject({
+        reasonCode: action === "disconnect"
+          ? "fault.command.interactionRejected.ownerMismatch"
+          : "fault.command.interactionRejected.cancelled",
+      });
+      expect(registry.has("perm_race")).toBe(true);
+      const retry = { ...command, commandId: "fresh" };
+      await registry.runWithInteractionOwner(retry, () => executor.execute(retry));
+      await expect(second).resolves.toMatchObject({ decision: "allow" });
+      server.disconnectClient(new Error("done"));
+    },
+  );
+
+  it("更换 sink 同步撤销在途授权，并把断线信号传到 runtime", async () => {
+    const { server, context, broker, registry } = await setup();
+    const commit = Promise.withResolvers<string>();
+    const grantPermissionMode = vi.fn((_id: string, _mode: string, _signal: AbortSignal) => commit.promise);
+    context.sessions.set("s1", { app: { runtime: { grantPermissionMode } } } as never);
+    context.deps.sessionStore = { commitPermissionFullAccess: vi.fn() } as never;
+    const pending = broker.requestPermission(permissionRequest({ turnId: "turn" }), {
+      claimResponse: () => true,
+    });
+    const stopped = expect(pending).rejects.toThrow();
+    await pending.registered;
+    const grant = registry.resolvePermissionModeWithContext("perm_race", {
+      sessionId: "s1", turnId: "turn",
+    }, "yolo");
+    const signal = grantPermissionMode.mock.calls[0]![2];
+    expect(signal.aborted).toBe(false);
+    server.setNotificationSink(vi.fn());
+    expect(signal.aborted).toBe(true);
+    await expect(grant).resolves.toMatchObject({ reasonCode: "fault.command.interactionRejected.cancelled" });
+    await stopped;
+    commit.resolve("late");
+    expect(registry.has("perm_race")).toBe(false);
+    server.disconnectClient(new Error("done"));
+  });
+
+  it("恢复旧问题的读取越过重连，不得在新连接登记或发出反向请求", async () => {
+    const { server, context, broker, registry } = await setup();
+    const read = Promise.withResolvers<unknown[]>();
+    const sessionEntries = vi.fn(() => read.promise);
+    context.deps.sessionStore = { sessionEntries } as never;
+    const pending = broker.requestPermission(permissionRequest({
+      toolName: "AskUserQuestion", turnId: "old",
+      input: { questions: [{
+        header: "Mode", question: "Which mode?", multiSelect: false,
+        options: [{ label: "A", description: "First" }, { label: "B", description: "Second" }],
+      }] },
+    }));
+    expect(sessionEntries).toHaveBeenCalledOnce();
+    server.disconnectClient(new Error("old connection"));
+    const sink = vi.fn();
+    server.setNotificationSink(sink);
+    read.resolve([]);
+    await expect(pending).rejects.toThrow();
+    expect(registry.has("perm_race")).toBe(false);
+    expect(sink).not.toHaveBeenCalled();
+    server.disconnectClient(new Error("done"));
+  });
+});
 
 describe("broker × v4 竞速", () => {
   it("v4 allowOnce 先到：取消悬空 RPC，映射为 allow", async () => {

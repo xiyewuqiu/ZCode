@@ -8,6 +8,7 @@ import { V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
 
 export const SelectionSideChatPane = memo(function SelectionSideChatPane({
   tab,
+  isDesktop,
   focused,
   onOpenBrowserUrl,
   onOpenCodeViewer,
@@ -15,6 +16,7 @@ export const SelectionSideChatPane = memo(function SelectionSideChatPane({
   onUnavailable,
 }: {
   tab: SelectionSideChatPaneTab;
+  isDesktop?: boolean;
   focused: boolean;
   onOpenBrowserUrl?: (url: string) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
@@ -36,6 +38,7 @@ export const SelectionSideChatPane = memo(function SelectionSideChatPane({
     <V4PaneConversationProvider scope={scope}>
       <SessionPane
         paneId={tab.id}
+        isDesktop={isDesktop}
         sessionId={tab.childSessionId}
         rootSessionId={tab.parentSessionId}
         selectionSideChat

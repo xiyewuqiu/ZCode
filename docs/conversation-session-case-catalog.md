@@ -2,20 +2,52 @@
 
 2026-11-12：本轮 33 个候选文件完成正式独立夹具与默认回放后转正；当前状态与逐文件证据见[覆盖矩阵](testing/conversation-session-e2e-coverage-matrix.md#2026-11-12-对话与会话候选转正)。旧日期的 pending 记录仅表示当时状态。
 
+## 桌面会话只读挂接、写接管与零观察者（SRA，2026-12-26 F33 accepted）
+
+依据：[中央执行合同 §4.1](specs/desktop-agent-evolution.md#41-中央执行与多端接入的验收合同目标非验证记录)、[常驻会话与交接 §13](specs/session-resident-attach.md)。仅本机 `desktop-continuous`，A/B 通过同一工作区身份（`workspaceIdentity?.trim() || workspacePath`）和同一 sessionId 打开；窗口不是执行所有者。`accepted` 只表示本组产品契约已确认，不表示 pending E2E 已运行或通过；运行状态以覆盖矩阵为准。
+
+```text
+A 发起 → CLI 准入并执行 → B 只读订阅 → A 关窗 → B 点击接管（忙时拒绝）
+  → 原流收尾、CLI 确认空闲 → B 再点击 → 换写租约并重订阅 → B 续发
+另一路：CLI 已接纳队列 → 最后会话窗口关闭 → 放行首轮 → 无观察者时发出队首请求 → 重开原会话
+后台：父轮 idle、Bash 仍运行 → A 摘窗 → B 忙拒绝后也关窗 → 零窗推进原进程 → 新窗重绑原 Host → 用户取消原工作
+退出：生产包 before-quit → 取消 → 原流增量 → 再次取消 → 原流自然完成（不同于 Stop）
+```
+
+| ID | 前置和动作 | 必须断言 | Review |
+| --- | --- | --- | --- |
+| SRA01 | A 首轮停在受控正文；B 从侧栏打开同一任务，按 Escape 并在 B 原窗 reload；随后仅放行一段新正文 | B 的 `session-access` 为 `readonly`，只读说明与接管按钮可见，编辑、发送、停止均无入口。A 保留停止权；A/B 在相同消息行收到刷新后才发出的新片段，原请求仍在途且只发一次。工作区、Host 和写租约均不变 | accepted |
+| SRA02 | A 真正关闭，B 仍在；扣住原流点击接管，拒绝后再分段放行，原流完成后再点击 | 首次接管同端口、同请求号回执为 `sessionResidentOwnerBusy`，不是任意 `failed`。B 保持只读，原行继续收到新片段和尾文，收尾不换写权；再次显式接管后才重新订阅，写权换到 B 所在 Host 和新租约。带原用户、助手历史续发，两个主请求各一次 | accepted |
+| SRA03 | 唯一窗口首轮受控、自动消费队列已有一条；关闭最后原生窗口后才放行首轮，队首流在途时重开，再在重开的窗口 reload | 放行前及队首首段到达时窗口均为零；重开前已捕获按角色携带首轮历史的队首请求。新窗重绑和同窗刷新分别放行不同的新片段，均须在原消息行实时可见且可停止。原 Host、写租约与会话不变，路由指向新窗；放行尾文后两轮各一次，队列为空、恢复空闲，无历史重发 | accepted |
+| SRA04 | SAC02/06/07 × [后台 Bash](bash-background-parity.md)：A 的父轮已 idle、仅一个 Bash 在运行。B 只读，A 关闭后 B 尝试接管，再关 B。确认零窗后推进原文件屏障，重开后从活动面板取消原工作 | 只读端无取消权，接管收到同请求 `sessionResidentOwnerBusy`。零窗时原文件新增输出；原 Host、写租约、session、workId、PID、输出路径不变，重挂不重发。只有点击取消才终止原进程；详情 `cancelled`，原工具的 `killed` 通知一次，活动数归零 | accepted |
+
+F33 取证边界（2026-12-27）：按 [V4 访问合同](../packages/ui/src/v4/CONTRACT.md) 验 SRA01 的 B 确实收到 Escape 且未发会话写命令；SRA02 接管后须重新订阅并查询新连接权限，不能靠旧投影解锁。按[时间线滚动记忆](ui/chat-virtual-scroll.md)验 SRA03：新窗先核对原租约已指向该窗口，再从侧栏定位主 pane；正文必须实际溢出。旧页上滚离底后同窗刷新，新页面没有旧页的滚动记忆，应回到最新正文并跟随下一段，不靠脚本滚底。这里不要求重开自动选择历史任务，也不外推到同页切换或手机。
+
+候选复用 `conversation-session/runtime/manual-review/pending/conversation-session-close-confirmation.test.ts`。受控时序不预置工具历史。第二窗口是 E2E 通过产品 `activate` 创建的真实窗口，不代表已有用户新建窗口入口或模型设置冲突用例 F-APP-003。SRA03/04 的零窗阶段不保留辅助窗口；隐藏到托盘、取消退出、仅切换任务都不能代替最后原生窗口的关闭。
+
 ## 会话活动退出确认（SAC，2026-11-12 accepted）
 
-规格：[会话活动退出确认](desktop/session-activity-close-confirmation.md)。只保护 phase
-prewarming/running、后台工作及独立 compact；不扩展 pending interactions/commands 或独立终端。
+规格：[窗口、后台工作与退出确认](desktop/session-activity-close-confirmation.md)、[常驻会话 §13](specs/session-resident-attach.md)。`prewarming`、`running`、后台工作或独立 compact 每会话最多计一次。展示计数不是空闲证明；关窗摘除观察者，不等于退出应用。
+
+```text
+BGV01：父回合结束 → Bash 等文件屏障 → 最后窗口 closed → 零窗口放行下一段
+  → 原输出文件出现新增内容 → activate → 同一 Host、会话和工作 → 放行结束 → 活动数归零
+Hub：摘窗并保活 → 有只读 lease 时空闲证明失效 → 最后退订结算 → Main 重新探测 → 本代确认才可回收
+```
 
 | ID    | 场景与必须断言                                                     | Review   |
 | ----- | ------------------------------------------------------------------ | -------- |
-| SAC01 | 运行中真正退出显示确认，取消后继续运行，结束后活动数归零           | accepted |
+| SAC01 | 前台 Stop 应中断受控流；生产包显式退出确认默认取消，取消后原窗口、会话和写租约继续接收新正文。再次退出仍须确认，再取消后仅原请求自然完成一次，活动数归零 | accepted |
 | SAC02 | 父回合结束但后台工作运行仍计一个活动 session，收口后归零           | accepted |
 | SAC03 | 独立 compact 在终态 phase 下 0→1→0；其他独立 activeWorks 不计入    | accepted |
 | SAC04 | 快照/增量/删除/恢复与 runtime 换代、旧帧、dispose 不重复或复活计数 | accepted |
-| SAC05 | pending interactions/commands 不新增计数；旧帧缺 compact 字段兼容  | accepted |
+| SAC05 | pending interactions/commands 不新增计数，但仍保活；旧帧缺 compact 字段兼容 | accepted |
+| SAC06 | 关闭最后窗口，无只读 lease；有队列、审批、后台工作或收尾时保留原 Host。未知/失败不能授权回收，排空确认后仅回收一次 | accepted |
+| SAC07 | 无窗重开优先重绑原 Host，旧空闲回执不关新窗，再关窗重新握手；reload、Renderer 崩溃或挂接异常不强停活跃 Host | accepted |
+| SAC08 | 读路由或退订在途时不启动探测，最后路由结算后通知 Main 重询。探测期间新只读请求先撤销探测、再转发订阅，不能复用旧空闲证明；接管中重绑被拒不销毁原 owner | accepted |
+| SAC09 | 托盘隐藏不摘窗；显式退出取消后仍可恢复，确认退出清理所有 Host；最后空闲回执不打断在途重开 | accepted |
 
-桌面候选：`conversation-session/runtime/manual-review/pending/conversation-session-close-confirmation.test.ts`。
+SAC01 与 SRA 复用桌面退出候选。SAC02/06/07 复用 `conversation-session/background/conversation-session-background-bash-output.test.ts` 的 BGV01（EXPLICIT）：先证父回合 idle、活动数 1，再验证无窗时原文件新增第三段，重挂后原进程、workId 和内容一致且没有新模型请求。SAC08 的 Hub 路由断言不能代替 Main/CLI 空闲握手实跑。
 
 ## 会话控制工具（SCT，2026-10-23）
 

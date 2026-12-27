@@ -149,7 +149,11 @@ function makeHost(
   return host;
 }
 
-function envelope(type: string, payload: unknown): CommandEnvelope {
+function envelope(
+  type: string,
+  payload: unknown,
+  residentChildBindingId?: string,
+): CommandEnvelope {
   return {
     type,
     payload,
@@ -158,6 +162,7 @@ function envelope(type: string, payload: unknown): CommandEnvelope {
     baseRevision: 0,
     baseLogEpoch: "epoch-1",
     clientId: "client-new",
+    ...(residentChildBindingId ? { residentChildBindingId } : {}),
   } as unknown as CommandEnvelope;
 }
 
@@ -1006,10 +1011,7 @@ describe("v4 原生 editUserQuery", () => {
           calls.push("rewind");
           return { strategy: RewindStrategy.ActiveChain };
         }),
-        getActiveTurnInfo: vi
-          .fn()
-          .mockReturnValueOnce({ turnId: "turn-old" })
-          .mockReturnValue(undefined),
+        getActiveTurnInfo: () => controller.signal.aborted ? undefined : { turnId: "turn-old" },
       },
       sendInput: vi.fn().mockImplementation(async (_input, options) => {
         calls.push("rerun");
@@ -1053,10 +1055,7 @@ describe("v4 原生 editUserQuery", () => {
     const calls: string[] = [];
     const app = makeApp({
       runtime: {
-        getActiveTurnInfo: vi
-          .fn()
-          .mockReturnValueOnce({ turnId: "turn-old" })
-          .mockReturnValue(undefined),
+        getActiveTurnInfo: () => calls.includes("stop") ? undefined : { turnId: "turn-old" },
         stopActiveForegroundExecution: vi.fn().mockImplementation(() => {
           calls.push("stop");
           return { kind: "stopped", foregroundExecutionId: "foreground-old" };
@@ -1113,6 +1112,40 @@ describe("v4 原生 editUserQuery", () => {
 });
 
 describe("v4 原生 retryTurn", () => {
+  it("预检期间原行改指另一条消息，不能抢占或裁剪", async () => {
+    const app = makeApp();
+    const controller = new AbortController();
+    const record = makeRecord({ app, activeAbortController: controller });
+    let messageId = "before";
+    const pending = new V4CommandExecutor(makeHost(record, { getMessageIdForRow: () => messageId }))
+      .execute(envelope("retryTurn", { target: { rowId: 5, entityId: "entity-5" } }));
+    messageId = "after";
+    await expect(pending).rejects.toMatchObject({ reasonCode: "guard.latestAssistantRetryOnly" });
+    expect(controller.signal.aborted).toBe(false);
+    expect(app.runtime.rewindConversationToMessage).not.toHaveBeenCalled();
+  });
+
+  it("branch cut 返回前换绑，不广播旧 ready、不重发且只归还原租约", async () => {
+    const next = makeApp();
+    const releaseForegroundPromotionLease = vi.fn();
+    const app = makeApp({ runtime: {
+      acquireForegroundPromotionLease: () => ({ kind: "acquired", leaseId: "retry:cmd-1" }),
+      releaseForegroundPromotionLease,
+    } });
+    const record = makeRecord({ app });
+    app.runtime.rewindConversationToMessage.mockImplementationOnce(async () => {
+      record.app = next as never;
+      return { strategy: RewindStrategy.ActiveChain };
+    });
+    const afterLegacyStateMutation = vi.fn();
+    const host = makeHost(record, { getMessageIdForRow: () => "msg-b", afterLegacyStateMutation });
+    await expect(new V4CommandExecutor(host).execute(
+      envelope("retryTurn", { target: { rowId: 5, entityId: "entity-5" } }),
+    )).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(afterLegacyStateMutation).not.toHaveBeenCalled();
+    expect(next.sendInput).not.toHaveBeenCalled();
+    expect(releaseForegroundPromotionLease).toHaveBeenCalledExactlyOnceWith("retry:cmd-1");
+  });
   it("Task3：从 canonical cause 以新 commandId 重建完整 intent 与 provenance", async () => {
     const app = makeApp();
     const record = makeRecord({ app });
@@ -1458,7 +1491,9 @@ describe("v4 原生 retryTurn", () => {
   });
 
   it("handler 不按 activeAbortController 二次拒绝，而是进入 resolver 授权后的执行路径", async () => {
-    const record = makeRecord({ activeAbortController: new AbortController() });
+    const controller = new AbortController();
+    const record = makeRecord({ activeAbortController: controller });
+    controller.signal.addEventListener("abort", () => { record.activeAbortController = undefined; });
     const host = makeHost(record, { getMessageIdForRow: () => "msg-b" });
     await expect(
       new V4CommandExecutor(host).execute(
@@ -1659,6 +1694,20 @@ describe("v4 原生 forkAssistant", () => {
   };
   const goalBoundary = { kind: "none" as const };
 
+  it("解析稳定边界期间原行失去 fork 资格时不创建 child", async () => {
+    const record = makeRecord();
+    const forkStableConversation = vi.fn();
+    const host = makeHost(record, { forkStableConversation });
+    host.resolveStableForkTarget = async () => {
+      host.resolveRowActionTarget = () => null;
+      return { ok: true, target: stableTarget, goalBoundary };
+    };
+    await expect(new V4CommandExecutor(host).execute(
+      envelope("forkAssistant", { target: { rowId: 3, entityId: "entity-3" } }),
+    )).rejects.toMatchObject({ reasonCode: "guard.forkTargetNotStable" });
+    expect(forkStableConversation).not.toHaveBeenCalled();
+  });
+
   it("PV4-08：running 时解析稳定 logical turn 后走 conversation-only fork", async () => {
     const record = makeRecord();
     record.activeAbortController = new AbortController();
@@ -1700,6 +1749,36 @@ describe("v4 原生 forkAssistant", () => {
         targetRowId: 3,
         traceId: "trace-1",
       }),
+    );
+  });
+
+  it("forkAssistant 只透传 residentChildBindingId，不改变 command 幂等字段", async () => {
+    const record = makeRecord();
+    const forkStableConversation = vi.fn().mockResolvedValue({ forkedSessionId: "s-fork" });
+    const host = makeHost(record, {
+      resolveStableForkTarget: vi
+        .fn()
+        .mockResolvedValue({ ok: true, target: stableTarget, goalBoundary }),
+      forkStableConversation,
+    });
+
+    const command = envelope(
+      "forkAssistant",
+      { target: { rowId: 3, entityId: "entity-3" } },
+      "binding-1",
+    );
+    await new V4CommandExecutor(host).execute(command);
+
+    expect(forkStableConversation).toHaveBeenCalledWith("s1", {
+      target: stableTarget,
+      goalBoundary,
+      sourceCommandId: "cmd-1",
+      revisionAtDecision: 0,
+      residentChildBindingId: "binding-1",
+    });
+    expect(command.commandId).toBe("cmd-1");
+    expect((command as CommandEnvelope & { residentChildBindingId?: string }).residentChildBindingId).toBe(
+      "binding-1",
     );
   });
 

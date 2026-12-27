@@ -1058,6 +1058,12 @@ export interface IZCodeAgentService {
   conversationAttachmentStatV4(
     params: ZCodeAgentConversationAttachmentStatParams,
   ): Promise<V4ConversationAttachmentStatResult>;
+  /** 本地桌面 attachment 的访问模式；只读查询不授予写权。 */
+  getSessionAccess?(
+    params: ZCodeAgentSessionTarget,
+  ): Promise<"owner" | "readonly" | "unavailable">;
+  /** 仅显式用户操作可发起。成功后仍须按新归属重新订阅。 */
+  takeoverSessionOwnership?(params: ZCodeAgentSessionTarget): Promise<void>;
   getSessionLifecycle(
     params: ZCodeAgentSessionTarget,
   ): Promise<import("@zcode/shared").SessionLifecycleSnapshot | null>;

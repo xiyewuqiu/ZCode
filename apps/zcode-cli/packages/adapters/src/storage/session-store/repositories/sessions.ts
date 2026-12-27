@@ -21,6 +21,7 @@ import { encodeJson } from "../json.js";
 import type { SessionRow } from "../rows.js";
 
 export function createSession(db: DatabaseSync, input: CreateSessionInput): SessionInfo {
+  assertSessionWritable(db, input.id);
   const now = Date.now();
   const timeCreated = input.time?.created ?? now;
   const timeUpdated = input.time?.updated ?? timeCreated;
@@ -79,6 +80,7 @@ export function createSession(db: DatabaseSync, input: CreateSessionInput): Sess
 }
 
 export function updateSession(db: DatabaseSync, input: UpdateSessionInput): SessionInfo {
+  assertSessionWritable(db, input.id);
   const fields: string[] = [];
   const values: SQLInputValue[] = [];
   const set = (column: string, value: SQLInputValue | undefined) => {
@@ -132,6 +134,7 @@ export function softDeleteSession(
   sessionID: SessionId,
   timeDeleted: number,
 ): void {
+  assertSessionWritable(db, sessionID);
   // 软删除保持幂等，并保留 message/part 及活动时间；旧 create/upsert 不能清除此字段。
   db.prepare("update session set time_deleted = coalesce(time_deleted, ?) where id = ?").run(
     timeDeleted,
@@ -164,14 +167,20 @@ export function listOwnedSessionTrees(
   db: DatabaseSync,
   sessionIDs: readonly SessionId[],
 ): Map<SessionId, SessionId[]> {
-  const exists = db.prepare("select 1 from session where id = ?");
+  const exists = db.prepare(
+    "select 1 from session where id = ? and not exists(select 1 from session_purge where session_id = ?)",
+  );
   const children = db.prepare(
-    `select id from session where parent_id = ? and task_type in (${OWNED_CHILD_TASK_TYPES.map(() => "?").join(",")})
-     union select child_session_id as id from session_task_link where parent_session_id = ?`,
+    `select s.id from session s where s.parent_id = ? and s.task_type in (${OWNED_CHILD_TASK_TYPES.map(() => "?").join(",")})
+       and not exists(select 1 from session_purge p where p.session_id = s.id)
+     union select l.child_session_id as id from session_task_link l
+       join session s on s.id = l.child_session_id
+       where l.parent_session_id = ?
+         and not exists(select 1 from session_purge p where p.session_id = s.id)`,
   );
   const trees = new Map<SessionId, SessionId[]>();
   for (const root of sessionIDs) {
-    if (!exists.get(root)) {
+    if (!exists.get(root, root)) {
       trees.set(root, []);
       continue;
     }
@@ -210,7 +219,9 @@ export function listArtifactReferrers(
   const rows = db
     .prepare(
       `select p.session_id, p.data from part p join session s on s.id = p.session_id
-       where s.time_deleted is null and instr(p.data, ?) > 0`,
+       where s.time_deleted is null
+         and not exists(select 1 from session_purge purge where purge.session_id = s.id)
+         and instr(p.data, ?) > 0`,
     )
     .iterate(ARTIFACT_URI_SCHEME) as Iterable<{ session_id: SessionId; data: string }>;
   for (const row of rows) {
@@ -228,28 +239,80 @@ export function listArtifactReferrers(
  * input_history、dwf_run、workflow_run 对 session 没有级联外键，必须显式删除，否则留下孤儿行。
  * 调用方负责先删除会话文件：文件失败时不调用本函数，下次重试仍能按会话找到它们。
  */
-export function purgeSessions(db: DatabaseSync, sessionIDs: readonly SessionId[]): void {
-  const ids = [...new Set([...listOwnedSessionTrees(db, sessionIDs).values()].flat())];
-  if (!ids.length) return;
-  // foreign_keys 不能在事务内切换；启动时已打开，这里再保证一次级联生效。
+export function purgeSessions(
+  db: DatabaseSync,
+  sessionIDs: readonly SessionId[],
+  deleteJournal?: (id: SessionId) => void,
+): void {
   db.exec("pragma foreign_keys = on");
+  withSessionWriteTransaction(db, () => {
+    // 锁外展开会漏掉并发创建的附属会话；已进入 deleting 的树只能由 complete 按凭据清理。
+    const trees = listOwnedSessionTrees(db, sessionIDs);
+    const roots = new Map<SessionId, SessionId>();
+    for (const [root, tree] of trees)
+      for (const id of tree) if (!roots.has(id)) roots.set(id, root);
+    const ids = [...roots.keys()];
+    // 低层 purge 没有准入后的空闲释放阶段，必须等整树交还预留，不能先删除胜者的日志。
+    assertRuntimeAvailable(db, ids);
+    const insertReceipt = db.prepare(
+      `insert into session_purge(
+        session_id,root_id,operation_id,retained_artifacts,workspace_path,workspace_identity,state,owner_project_path
+      ) select id,?,?,'[]',directory,workspace_id,'deleted',owner_project_path from session where id=?`,
+    );
+    for (const [id, root] of roots) {
+      const result = insertReceipt.run(root, `legacy-purge:${root}`, id);
+      if (result.changes !== 1) throw new Error("Session purge receipt was not recorded");
+    }
+    purgeSessionRows(db, ids);
+  });
+  // 文件删除不随 SQL 回滚。低层 purge 没有预先提交的 deleting 屏障，必须先提交终态，
+  // 否则提交失败会留下有水位却丢失日志的可见会话。重试只认本根已提交的终态凭据。
+  if (!deleteJournal) return;
+  for (const chunk of chunked([...new Set(sessionIDs)])) {
+    const rows = db.prepare(
+      `select session_id from session_purge where state='deleted' and root_id in (${chunk.map(() => "?").join(",")})`,
+    ).all(...chunk) as Array<{ session_id: SessionId }>;
+    for (const row of rows) deleteJournal(row.session_id);
+  }
+}
+
+function purgeSessionRows(db: DatabaseSync, ids: readonly SessionId[]): void {
+  for (const chunk of chunked(ids)) {
+    const marks = chunk.map(() => "?").join(",");
+    // part 仅按 message_id 级联；历史错绑会误删别的会话，或给本树留下悬挂分片。
+    if (db.prepare(`select 1 from message m join part p on p.message_id=m.id
+        where m.session_id in (${marks}) and p.session_id<>m.session_id
+        union all select 1 from part p left join message m on m.id=p.message_id
+        where p.session_id in (${marks}) and m.session_id is not p.session_id limit 1`)
+      .get(...chunk, ...chunk)) {
+      throw new Error("Session purge part owner mismatch");
+    }
+    db.prepare(`delete from input_history where session_id in (${marks})`).run(...chunk);
+    db.prepare(`delete from dwf_run where parent_session_id in (${marks})`).run(...chunk);
+    db.prepare(`delete from workflow_run where parent_session_id in (${marks})`).run(...chunk);
+    db.prepare(`delete from session_runtime_presence where session_id in (${marks})`).run(...chunk);
+    // local_setting 没有会话级联外键；仅移除本树的投影水位，不碰用户设置和独立 fork。
+    db.prepare(
+      `delete from local_setting where scope='session' and namespace='session-journal'
+       and key='projection' and scope_id in (${marks})`,
+    ).run(...chunk);
+    db.prepare(`delete from session where id in (${marks})`).run(...chunk);
+  }
+}
+
+function withSessionWriteTransaction(db: DatabaseSync, write: () => void): void {
   db.exec("begin immediate");
   try {
-    for (const chunk of chunked(ids)) {
-      const marks = chunk.map(() => "?").join(",");
-      db.prepare(`delete from input_history where session_id in (${marks})`).run(...chunk);
-      db.prepare(`delete from dwf_run where parent_session_id in (${marks})`).run(...chunk);
-      db.prepare(`delete from workflow_run where parent_session_id in (${marks})`).run(...chunk);
-      db.prepare(`delete from session where id in (${marks})`).run(...chunk);
-    }
+    write();
     db.exec("commit");
   } catch (error) {
-    db.exec("rollback");
+    if (db.isTransaction) db.exec("rollback");
     throw error;
   }
 }
 
 export function getSession(db: DatabaseSync, sessionID: SessionId): SessionInfo | null {
+  if (isSessionPermanentlyDeleted(db, sessionID)) return null;
   const row = db.prepare("select * from session where id = ?").get(sessionID) as
     | SessionRow
     | undefined;
@@ -327,6 +390,7 @@ export function legacySessionWorkspaceClaimTargets(
       `select id from session
        where workspace_id is null
          and directory = ?
+         and not exists(select 1 from session_purge where session_id=session.id)
          and id in (${sessionIDs.map(() => "?").join(", ")})`,
     )
     .all(input.directory, ...sessionIDs) as Array<{ id: SessionId }>;
@@ -348,6 +412,7 @@ export function claimLegacySessionWorkspace(
        set workspace_id = ?
        where workspace_id is null
          and directory = ?
+         and not exists(select 1 from session_purge where session_id=session.id)
          and id in (${sessionIDs.map(() => "?").join(", ")})`,
     )
     .run(input.workspaceID, input.directory, ...sessionIDs);
@@ -439,7 +504,32 @@ export async function clearRevert(db: DatabaseSync, sessionID: SessionId): Promi
   });
 }
 
+export function isSessionPermanentlyDeleted(db: DatabaseSync, sessionID: SessionId): boolean {
+  return Boolean(
+    db.prepare("select 1 from session_purge where session_id=?").get(sessionID),
+  );
+}
+
+/** 删除墓碑覆盖所有 repository 写入口；不能把已完成删除当作空会话重建。 */
+export function assertSessionWritable(db: DatabaseSync, sessionID: SessionId): void {
+  if (isSessionPermanentlyDeleted(db, sessionID)) throw new Error("session-data.deleting");
+}
+
+export function readInSnapshot<T>(db: DatabaseSync, read: () => T): T {
+  const ownsTransaction = !db.isTransaction;
+  if (ownsTransaction) db.exec("begin");
+  try {
+    const result = read();
+    if (ownsTransaction) db.exec("commit");
+    return result;
+  } catch (error) {
+    if (ownsTransaction && db.isTransaction) db.exec("rollback");
+    throw error;
+  }
+}
+
 export function touchSession(db: DatabaseSync, sessionID: SessionId, timeUpdated: number): void {
+  assertSessionWritable(db, sessionID);
   db.prepare("update session set time_updated = max(time_updated, ?) where id = ?").run(
     timeUpdated,
     sessionID,
@@ -506,7 +596,7 @@ function artifactReferenceQueries(): string[] {
 export function inspectSessionDeletion(
   db: DatabaseSync,
   root: SessionId,
-  ownerId: string,
+  ownerId: RuntimeOwner,
   options: { scanArtifactReferences?: boolean } = {},
 ): SessionDeletionSnapshot {
   return inspectSessionDeletions(db, [{ root, ...options }], ownerId)[0]!;
@@ -525,7 +615,16 @@ export function inspectSessionDeletion(
 export function inspectSessionDeletions(
   db: DatabaseSync,
   targets: readonly SessionDeletionInspectTarget[],
-  ownerId: string,
+  ownerId: RuntimeOwner,
+): SessionDeletionSnapshot[] {
+  // 树、凭据、引用与运行代际必须来自同一版本；写锁复检复用调用方事务。
+  return readInSnapshot(db, () => inspectDeletionSnapshot(db, targets, ownerId));
+}
+
+function inspectDeletionSnapshot(
+  db: DatabaseSync,
+  targets: readonly SessionDeletionInspectTarget[],
+  ownerId: RuntimeOwner,
 ): SessionDeletionSnapshot[] {
   const receiptQuery = db.prepare(
     "select session_id,retained_artifacts,state from session_purge where root_id=? order by session_id",
@@ -551,7 +650,7 @@ export function inspectSessionDeletions(
       forks: [] as SessionDeletionSnapshot["forks"],
       references: new Map<string, SessionDeletionReference>(),
       foreignRuntime: false,
-      localRuntimeIds: [] as SessionId[],
+      localRuntimes: [] as Array<{ sessionId: SessionId; ownerId: string }>,
     };
   });
   type RootState = (typeof roots)[number];
@@ -609,29 +708,20 @@ export function inspectSessionDeletions(
           state.references.set(key, { sessionId: row.session_id, artifactId, referrers: [] });
       }
 
-  if (owners.size)
-    for (const row of db
-      .prepare("select session_id,owner_id,process_id from session_runtime_presence")
-      .all() as Array<{ session_id: string; owner_id: string; process_id: number }>) {
+  // 预检只观察，不在锁外按旧快照清退；登记和实际删除在写锁内重新判活。
+  if (owners.size) {
+    const rows = db.prepare(`${RUNTIME_PRESENCE_SQL} order by session_id,owner_id`).all() as RuntimePresence[];
+    for (const row of rows) {
       const states = owners.get(row.session_id);
       if (!states) continue;
-      if (row.owner_id === ownerId) {
-        for (const state of states) state.localRuntimeIds.push(row.session_id as SessionId);
-        continue;
+      if (isLocalRuntime(row, ownerId)) {
+        for (const state of states)
+          state.localRuntimes.push({ sessionId: row.session_id, ownerId: row.owner_id });
+      } else if (runtimeProcessMayBeAlive(row.process_id)) {
+        for (const state of states) state.foreignRuntime = true;
       }
-      let alive = true;
-      try {
-        process.kill(row.process_id, 0);
-      } catch (error) {
-        alive = (error as NodeJS.ErrnoException).code !== "ESRCH";
-      }
-      if (alive) for (const state of states) state.foreignRuntime = true;
-      else
-        db.prepare("delete from session_runtime_presence where session_id=? and owner_id=?").run(
-          row.session_id,
-          row.owner_id,
-        );
     }
+  }
 
   const admittedInput = db.prepare(
     "select 1 from session_input where session_id=? and status='admitted' limit 1",
@@ -664,6 +754,8 @@ export function inspectSessionDeletions(
           facts,
           forks,
           references: orderedReferences,
+          // 文件预检跨 await，同一连接的后台根也可能换代；旧空闲判断不能授权删除新 Runtime。
+          localRuntimes: state.localRuntimes,
           pendingWork,
           workspace,
         }),
@@ -678,7 +770,7 @@ export function inspectSessionDeletions(
       forks,
       references: orderedReferences,
       foreignRuntime: state.foreignRuntime,
-      localRuntimeIds: state.localRuntimeIds,
+      localRuntimeIds: state.localRuntimes.map(({ sessionId }) => sessionId),
       pendingWork,
       deleting: receipt.some((row) => row.state === "deleting"),
       completed: receipt.length > 0 && receipt.every((row) => row.state === "deleted"),
@@ -686,57 +778,145 @@ export function inspectSessionDeletions(
   });
 }
 
+type RuntimePresence = { session_id: SessionId; owner_id: string; process_id: number | null };
+
+// kill 只接受有符号 32 位 PID。先在 SQL 里隔离非法值，避免超大整数在读取时已抛错，
+// 或把 0、负数当作进程组探测。无法判活的行仍参与互斥，不能在 WHERE 中直接滤掉。
+const MAX_PROCESS_ID = 0x7fff_ffff;
+const RUNTIME_PRESENCE_SQL = `select session_id,owner_id,
+  case when typeof(process_id)='integer' and process_id between 1 and ${MAX_PROCESS_ID}
+    then process_id end as process_id from session_runtime_presence`;
+
+type RuntimeOwner = string | ReadonlyMap<SessionId, string>;
+
+function isLocalRuntime(row: RuntimePresence, owner: RuntimeOwner): boolean {
+  // 仅相信实际拿到的本代凭据；同 PID、相同前缀或相同 token 但 session 不同都不是本地拥有。
+  const token = typeof owner === "string" ? owner : owner.get(row.session_id);
+  return row.process_id === process.pid && row.owner_id === token;
+}
+
+function runtimeProcessMayBeAlive(pid: number | null): boolean {
+  // 同一 PID 下不同 Worker / 连接也不能重入；只有明确的 ESRCH 可以回收。
+  if (pid === null || pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | null)?.code !== "ESRCH";
+  }
+}
+
+/** 仅在 BEGIN IMMEDIATE 内调用。只有已准入的 complete 可以清除本连接的空闲预留。 */
+function assertRuntimeAvailable(db: DatabaseSync, ids: readonly SessionId[], admittedOwner?: RuntimeOwner): void {
+  for (const chunk of chunked(ids)) {
+    const marks = chunk.map(() => "?").join(",");
+    const rows = db.prepare(`${RUNTIME_PRESENCE_SQL} where session_id in (${marks})`)
+      .all(...chunk) as RuntimePresence[];
+    for (const row of rows) {
+      if (admittedOwner && isLocalRuntime(row, admittedOwner)) continue;
+      if (runtimeProcessMayBeAlive(row.process_id))
+        throw Object.assign(new Error("session-data.running"), { code: "running" });
+      db.prepare("delete from session_runtime_presence where session_id=? and owner_id=?")
+        .run(row.session_id, row.owner_id);
+    }
+  }
+}
+
+export function releaseSessionRuntimes(
+  db: DatabaseSync,
+  credentials: Iterable<readonly [SessionId, string]>,
+): void {
+  // DELETE 必须独立提交；若混入共享连接当前事务，外层回滚会把已报告释放的预留重新留下。
+  withSessionWriteTransaction(db, () => {
+    const match = "where session_id=? and owner_id=? and process_id=?";
+    const remove = db.prepare(`delete from session_runtime_presence ${match}`);
+    for (const [id, token] of credentials) {
+      const result = remove.run(id, token, process.pid);
+      if (!result.changes && db.prepare(`select 1 from session_runtime_presence ${match}`).get(id, token, process.pid)) {
+        throw new Error("Session runtime reservation was not released");
+      }
+    }
+  });
+}
+
+export function reserveSessionRuntime(db: DatabaseSync, id: SessionId, reservationOwnerId: string): void {
+  // 主键是 (session_id, owner_id)，仅靠 INSERT 不会互斥。墓碑检查、判活和登记共用一把写锁。
+  let inserted = false;
+  try {
+    withSessionWriteTransaction(db, () => {
+      assertSessionWritable(db, id);
+      assertRuntimeAvailable(db, [id]);
+      const result = db.prepare("insert into session_runtime_presence(session_id,owner_id,process_id) values(?,?,?)")
+        .run(id, reservationOwnerId, process.pid);
+      if (result.changes !== 1) throw new Error("Session runtime reservation was not recorded");
+      inserted = true;
+    });
+  } catch (error) {
+    // COMMIT 回执丢失时调用方拿不到释放句柄，按未发布的精确 token 补偿，不能按会话清退。
+    if (inserted && db.isOpen && !db.isTransaction) {
+      try {
+        releaseSessionRuntimes(db, [[id, reservationOwnerId]]);
+      } catch (releaseError) {
+        throw new AggregateError([error, releaseError], "Session runtime reservation cleanup failed", { cause: error });
+      }
+    }
+    throw error;
+  }
+}
+
 export function beginSessionDeletion(
   db: DatabaseSync,
   root: SessionId,
-  ownerId: string,
+  ownerId: RuntimeOwner,
   revision: string,
   operationId: string,
   retained: Array<{ sessionId: SessionId; artifactId: string }>,
   options: { scanArtifactReferences?: boolean; verifiedProjectPath?: string } = {},
 ): void {
-  db.exec("begin immediate");
-  try {
+  withSessionWriteTransaction(db, () => {
     // 写锁内复检与预检走同一批量实现，扫描判定由调用方沿用执行前检查的结果，revision 才可比。
     // 已知边界：无产物根在写锁内不重扫引用；列文件到加锁之间新产物被引用的情况发现不了。
     // 归档会话受 busy/runtime presence 约束不会在此窗口产生产物，接受该边界（见归档管理 spec）。
     const snapshot = inspectSessionDeletion(db, root, ownerId, options);
     if (snapshot.foreignRuntime || snapshot.pendingWork)
       throw Object.assign(new Error("session-data.running"), { code: "running" });
-    if (!snapshot.deleting && !snapshot.completed) {
-      if (snapshot.revision !== revision || !snapshot.sessionIds.length)
-        throw Object.assign(new Error("session-data.changed"), { code: "changed" });
-      const insert = db.prepare(
-        "insert into session_purge(session_id,root_id,operation_id,retained_artifacts,workspace_path,workspace_identity,owner_project_path,state) values(?,?,?,?,?,?,?,'deleting')",
+    if (snapshot.deleting || snapshot.completed) return;
+    if (snapshot.revision !== revision || !snapshot.sessionIds.length)
+      throw Object.assign(new Error("session-data.changed"), { code: "changed" });
+    const insert = db.prepare(
+      "insert into session_purge(session_id,root_id,operation_id,retained_artifacts,workspace_path,workspace_identity,owner_project_path,state) values(?,?,?,?,?,?,?,'deleting')",
+    );
+    for (const id of snapshot.sessionIds)
+      insert.run(
+        id,
+        root,
+        operationId,
+        JSON.stringify(retained.filter((ref) => ref.sessionId === id).map((ref) => ref.artifactId)),
+        snapshot.workspacePath ?? "",
+        snapshot.workspaceIdentity ?? null,
+        snapshot.ownerProjectPath ?? options.verifiedProjectPath ?? null,
       );
-      for (const id of snapshot.sessionIds)
-        insert.run(
-          id,
-          root,
-          operationId,
-          JSON.stringify(
-            retained.filter((ref) => ref.sessionId === id).map((ref) => ref.artifactId),
-          ),
-          snapshot.workspacePath ?? "",
-          snapshot.workspaceIdentity ?? null,
-          snapshot.ownerProjectPath ?? options.verifiedProjectPath ?? null,
-        );
-    }
-    db.exec("commit");
-  } catch (error) {
-    db.exec("rollback");
-    throw error;
-  }
+  });
 }
 
-export function completeSessionDeletion(db: DatabaseSync, root: SessionId): void {
-  // 文件已清理后才删除正文。凭据独立于 session，重启和旧 create/upsert 不能复活同一 ID。
-  const ids = db
-    .prepare("select session_id from session_purge where root_id=?")
-    .all(root) as Array<{ session_id: SessionId }>;
-  purgeSessions(
-    db,
-    ids.map((row) => row.session_id),
-  );
-  db.prepare("update session_purge set state='deleted' where root_id=?").run(root);
+export function completeSessionDeletion(
+  db: DatabaseSync,
+  root: SessionId,
+  ownerId?: RuntimeOwner,
+  deleteJournal?: (id: SessionId) => void,
+): void {
+  // 准入后普通树查询已不可见；按冻结凭据清理，并让终态回写失败时正文和水位一起回滚。
+  db.exec("pragma foreign_keys = on");
+  withSessionWriteTransaction(db, () => {
+    const rows = db
+      .prepare("select session_id from session_purge where root_id=? and state='deleting'")
+      .all(root) as Array<{ session_id: SessionId }>;
+    if (!rows.length) return;
+    const ids = rows.map((row) => row.session_id);
+    // 删除凭据可跨连接续办，但不能代替原连接结算仍在排空的 Runtime。
+    assertRuntimeAvailable(db, ids, ownerId);
+    for (const id of ids) deleteJournal?.(id);
+    purgeSessionRows(db, ids);
+    db.prepare("update session_purge set state='deleted' where root_id=? and state='deleting'").run(root);
+  });
 }

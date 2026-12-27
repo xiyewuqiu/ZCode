@@ -4,12 +4,14 @@ import type { AddressInfo } from "node:net";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { promisify } from "node:util";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONTEXT_SQLITE_FILE,
   createContextEngine,
   createHttpEmbeddingProvider,
+  isContextIndexLifecycle,
   createHttpRerankProvider,
   testEmbeddingProviderConnection,
   testRerankProviderConnection,
@@ -219,12 +221,8 @@ describe("Context Engine V2 core capabilities", () => {
 
       // 5. 量化语义向量（1-bit Hamming + Int8 精排）热注入与无重叠词语义召回
       engine.updateRetrievalConfig({ embeddingProvider: createDeterministicEmbedder() });
-      // 等待后台异步向量队列写入至少 1 批
-      const deadline = Date.now() + 5_000;
-      while ((engine.getStatus(workspace).vectorCount ?? 0) === 0 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 40));
-      }
-      expect(engine.getStatus(workspace).vectorCount ?? 0).toBeGreaterThan(0);
+      // indexing 只回答代码构建进度；向量先写文件、后写切片，等待实际切片提交再查。
+      await expect.poll(() => engine.getStatus(workspace).vectorCount, { timeout: 5_000 }).toBeGreaterThan(0);
 
       const semRes = await engine.queryContext({
         workspacePath: workspace,
@@ -270,7 +268,18 @@ describe("Context Engine V2 core capabilities", () => {
     // 8. 跨实例共享 SQLite WAL (`context-v2.sqlite`) 秒开复原
     const secondEngine = createContextEngine({ cacheDir });
     try {
+      // 冷快照没有句柄，不据此判断磁盘库为空；首次检索必须直接命中旧库而非后台重建。
+      expect(secondEngine.getStatus(workspace)).toMatchObject({
+        ready: false, indexing: false, indexState: "idle", fileCount: 0,
+      });
+      const restored = await secondEngine.queryContext({
+        workspacePath: workspace,
+        query: "revokeTenantCredentials",
+        mode: "lexical",
+      });
+      expect(restored.items[0]?.filePath).toBe("src/auth/revocation.ts");
       const persistedStatus = secondEngine.getStatus(workspace);
+      expect(persistedStatus.indexing).toBe(false);
       expect(persistedStatus.ready).toBe(true);
       expect(persistedStatus.backend).toBe("sqlite-v2");
       expect(persistedStatus.fileCount).toBe(5);
@@ -281,15 +290,8 @@ describe("Context Engine V2 core capabilities", () => {
   }, 30_000);
 
   it("supports HTTP Ollama (/api/embed + legacy fallback) and OpenAI-compatible embedding endpoints & shared index root", async () => {
-    const prevEnv = process.env[ZCODE_CONTEXT_INDEX_ROOT_ENV];
     const customRoot = join(tmpdir(), "zcode-shared-root-check");
-    process.env[ZCODE_CONTEXT_INDEX_ROOT_ENV] = customRoot;
-    try {
-      expect(resolveSharedContextIndexRootDir({ env: process.env })).toBe(customRoot);
-    } finally {
-      if (prevEnv === undefined) delete process.env[ZCODE_CONTEXT_INDEX_ROOT_ENV];
-      else process.env[ZCODE_CONTEXT_INDEX_ROOT_ENV] = prevEnv;
-    }
+    expect(resolveSharedContextIndexRootDir({ env: { [ZCODE_CONTEXT_INDEX_ROOT_ENV]: customRoot } })).toBe(customRoot);
 
     let legacyFallbackHit = false;
     let bearerTokenSeen = "";
@@ -565,24 +567,17 @@ describe("Context Engine V2 core capabilities", () => {
 
       try {
         await engine.refresh(workspace);
-        const deadline = Date.now() + 15_000;
-        let status = engine.getStatus(workspace);
-        while (
-          Date.now() < deadline &&
-          (status.lineageIndexing ||
-            !enrichedSummaryCommitted ||
-            (status.fileVectorCount ?? 0) < 2 ||
-            (status.cochangeEdgeCount ?? 0) < 1 ||
-            enrichCalls < 2)
-        ) {
-          await new Promise((r) => setTimeout(r, 40));
-          status = engine.getStatus(workspace);
-        }
-
-        expect(status.cochangeEdgeCount ?? 0).toBeGreaterThanOrEqual(1);
-        expect(status.fileSummaryCount ?? 0).toBeGreaterThanOrEqual(2);
-        expect(status.fileVectorCount ?? 0).toBeGreaterThanOrEqual(2);
-        expect(status.rerankEnabled).toBe(true);
+        await vi.waitFor(() => {
+          const status = engine.getStatus(workspace);
+          expect(status).toMatchObject({
+            ready: true, indexing: false, vectorIndexing: false, lineageIndexing: false, rerankEnabled: true,
+          });
+          expect(enrichCalls).toBeGreaterThanOrEqual(2);
+          expect(enrichedSummaryCommitted).toBe(true);
+          expect(status.cochangeEdgeCount ?? 0).toBeGreaterThanOrEqual(1);
+          expect(status.fileSummaryCount ?? 0).toBeGreaterThanOrEqual(2);
+          expect(status.fileVectorCount ?? 0).toBeGreaterThanOrEqual(2);
+        }, { timeout: 15_000 });
 
         // 1. 双粒度文件摘要向量 + /v1/rerank 交叉重排命中（源码中无 bilingual-invoice-orchestrator 字样）
         const summaryRes = await engine.queryContext({
@@ -664,6 +659,9 @@ describe("Context Engine V2 core capabilities", () => {
     const engine = createContextEngine({ cacheDir });
     try {
       await engine.refresh(workspace);
+      // 标识符可以与 Object 原型同名，不能被当作可迭代的同义词列表。
+      const prototypeName = await engine.queryContext({ workspacePath: workspace, query: "constructor" });
+      expect(prototypeName.items).toEqual([]);
       const before = await engine.queryContext({
         workspacePath: workspace,
         query: "zxq_legacy_991",
@@ -712,7 +710,7 @@ describe("Context Engine V2 core capabilities", () => {
 
     // Verify configureContextEngineRetrieval updates both already-created and newly-created CLI engines
     // 索引默认关闭（v3 M4）：CLI 引擎必须先显式启用，否则 getContextEngine 按设计拒绝创建。
-    const cliContext = { workspaceRoot: workspace, memoryRoot: cacheDir };
+    const cliContext = { workspaceRoot: workspace, contextIndexRoot: join(cacheDir, "cli-index") };
     await setContextIndexEnabledForWorkspace(cliContext, true);
     const existingCli = getContextEngine(cliContext);
     expect(existingCli.getStatus(workspace).vectorEnabled).toBe(false);
@@ -731,7 +729,7 @@ describe("Context Engine V2 core capabilities", () => {
     expect(existingCli.getStatus(workspace).rerankEnabled).toBe(true);
 
     const workspace2 = await makeTempDir("ce-v2-fts-cli-2-");
-    const cliContext2 = { workspaceRoot: workspace2, memoryRoot: cacheDir };
+    const cliContext2 = { ...cliContext, workspaceRoot: workspace2 };
     await setContextIndexEnabledForWorkspace(cliContext2, true);
     const newCli = getContextEngine(cliContext2);
     expect(newCli.getStatus(workspace2).vectorEnabled).toBe(true);
@@ -763,21 +761,29 @@ describe("Context Engine V2 core capabilities", () => {
       "utf8",
     );
 
-    // First boot builds SQLite v5 index without embedding provider
+    // 首次建库不注入向量模型，留下待补算的切片和文件摘要。
     const firstBoot = createContextEngine({ cacheDir });
-    await firstBoot.refresh(workspace);
-    expect(firstBoot.getStatus(workspace).fileCount).toBe(3);
-    expect(firstBoot.getStatus(workspace).vectorCount).toBe(0);
-    await firstBoot.dispose();
+    try {
+      await firstBoot.refresh(workspace);
+      expect(firstBoot.getStatus(workspace)).toMatchObject({ ready: true, fileCount: 3, vectorCount: 0 });
+    } finally {
+      await firstBoot.dispose();
+    }
 
-    // Second boot opens existing SQLite DB with embedding + fileSummaryEnricher and triggers resumePendingIndexing
     const embedOrder: string[] = [];
+    let firstEmbeddingStarted = false;
+    const releaseFirstEmbedding = Promise.withResolvers<void>();
     const flakyEmbedder: ContextEmbeddingProvider = {
       modelKey: "test:resilient-16d",
       dimensions: 16,
       async embed(texts, inputType) {
         if (inputType === "document") {
           for (const t of texts) embedOrder.push(t);
+          if (!firstEmbeddingStarted) {
+            firstEmbeddingStarted = true;
+            // 让冷读后的后台补算停在模型边界，验证 vectorIndexing 是真实运行态而非磁盘计数推断。
+            await releaseFirstEmbedding.promise;
+          }
           if (texts.some((t) => t.includes("POISON_PAYLOAD_TRIGGER"))) {
             throw new Error("HTTP 400: simulated oversized poison chunk");
           }
@@ -785,37 +791,120 @@ describe("Context Engine V2 core capabilities", () => {
         return texts.map(() => new Float32Array(16).fill(0.25));
       },
     };
+    const enrichedPaths: string[] = [];
     const secondBoot = createContextEngine({
       cacheDir,
       embeddingProvider: flakyEmbedder,
       contextualSummariesEnabled: true,
-      fileSummaryEnricher: async ({ filePath }) => `负责核心业务逻辑与校验 (${filePath})`,
+      fileSummaryEnricher: async ({ filePath }) => {
+        enrichedPaths.push(filePath);
+        return `负责核心业务逻辑与校验 (${filePath})`;
+      },
     });
     try {
-      secondBoot.getStatus(workspace);
-      const deadline = Date.now() + 8_000;
-      while (Date.now() < deadline) {
-        const s = secondBoot.getStatus(workspace);
-        if ((s.vectorCount ?? 0) >= 2 && (s.fileSummaryCount ?? 0) >= 1 && (s.fileVectorCount ?? 0) >= 3) {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      const status = secondBoot.getStatus(workspace);
-      expect(status.fileVectorCount).toBeGreaterThanOrEqual(3);
-      // Poison chunk was isolated while remaining source & doc chunks succeeded
-      expect(status.vectorCount).toBeGreaterThanOrEqual(2);
-      expect(status.fileSummaryCount).toBeGreaterThanOrEqual(1);
+      // 冷读状态不是补建授权；真正的检索请求才恢复上轮未完成的后台任务。
+      expect(secondBoot.getLineageStatus(workspace)).toEqual({ indexedCommits: 0, indexing: false });
+      expect(secondBoot.getStatus(workspace)).toMatchObject({
+        ready: false,
+        indexing: false,
+        fileCount: 0,
+        lastIndexedAt: null,
+        lineageIndexing: false,
+        vectorIndexing: false,
+        readyChannels: { fts: false, symbols: false, graph: false, vectors: false },
+        vectorCount: 0,
+        fileVectorCount: 0,
+      });
+      expect(embedOrder).toEqual([]);
+      expect(enrichedPaths).toEqual([]);
+      await secondBoot.queryContext({
+        workspacePath: workspace,
+        query: "validateTokenSignature",
+        mode: "lexical",
+      });
+      expect(secondBoot.getStatus(workspace).ready).toBe(true);
+      await vi.waitFor(() => expect(firstEmbeddingStarted).toBe(true), { timeout: 5_000 });
+      expect(secondBoot.getStatus(workspace)).toMatchObject({
+        ready: true,
+        indexing: false,
+        vectorIndexing: true,
+        vectorCount: 0,
+      });
+      releaseFirstEmbedding.resolve();
+      await vi.waitFor(() => {
+        const status = secondBoot.getStatus(workspace);
+        expect(status).toMatchObject({ ready: true, indexing: false, vectorIndexing: false });
+        expect(status.fileVectorCount).toBeGreaterThanOrEqual(3);
+        // Poison chunk was isolated while remaining source & doc chunks succeeded
+        expect(status.vectorCount).toBeGreaterThanOrEqual(2);
+        expect(status.fileSummaryCount).toBeGreaterThanOrEqual(1);
+      }, { timeout: 8_000 });
+      // 核对实际增强的是源码，而非按设计只走文本的 Markdown。
+      expect(enrichedPaths).toContain("packages/core/src/service.ts");
+      expect(enrichedPaths).not.toContain("docs/notes.md");
+      expect(embedOrder.some((text) => text.includes("POISON_PAYLOAD_TRIGGER"))).toBe(true);
       // Priority ordering puts packages/*.ts ahead of docs/*.md in chunk queue
       const docFirstCallIdx = embedOrder.findIndex((t) => t.includes("# Documentation"));
       const pkgFirstCallIdx = embedOrder.findIndex((t) => t.includes("export const VAL_0"));
       expect(pkgFirstCallIdx).toBeGreaterThanOrEqual(0);
       expect(docFirstCallIdx).toBeGreaterThan(pkgFirstCallIdx);
     } finally {
+      releaseFirstEmbedding.resolve();
       await secondBoot.dispose();
     }
   }, 20_000);
 
+  it("cancels a vector queue even when the embedding provider ignores AbortSignal", async () => {
+    const workspace = await makeTempDir("ce-v2-vector-cancel-");
+    const cacheDir = await makeTempDir("ce-v2-vector-cancel-cache-");
+    await writeFile(join(workspace, "src.ts"), "export function cancellationProbe(): number { return 1; }\n", "utf8");
+
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const finished = Promise.withResolvers<void>();
+    const releaseEmbedding = Promise.withResolvers<void>();
+    const ignoringEmbedder: ContextEmbeddingProvider = {
+      modelKey: "test:ignores-abort-4d",
+      dimensions: 4,
+      async embed(texts, inputType, signal) {
+        if (inputType === "document") {
+          // 记录本代信号但故意不响应；写库侧必须自行拦住迟到结果。
+          started.resolve(signal);
+          await releaseEmbedding.promise;
+          finished.resolve();
+        }
+        return texts.map(() => new Float32Array([1, 0, 0, 0]));
+      },
+    };
+    const engine = createContextEngine({ cacheDir, embeddingProvider: ignoringEmbedder });
+    try {
+      await engine.refresh(workspace);
+      const signal = await started.promise;
+      expect(signal?.aborted).toBe(false);
+      const { lastIndexedAt } = engine.getStatus(workspace);
+      expect(lastIndexedAt).toBeGreaterThan(0);
+      expect(engine.getStatus(workspace)).toMatchObject({
+        ready: true, indexing: false, vectorIndexing: true, vectorCount: 0, fileVectorCount: 0,
+      });
+      if (!isContextIndexLifecycle(engine)) throw new Error("lifecycle methods missing");
+
+      engine.cancel(workspace);
+      // 首批先写文件向量，只检查切片数会漏掉迟到的文件向量；取消也不能撤掉代码完成代。
+      const cancelled = {
+        ready: true, indexing: false, vectorIndexing: false, vectorCount: 0, fileVectorCount: 0,
+        lastIndexedAt, readyChannels: { vectors: false },
+      };
+      expect(signal?.aborted).toBe(true);
+      expect(engine.getStatus(workspace)).toMatchObject(cancelled);
+      releaseEmbedding.resolve();
+      await finished.promise;
+      // provider 内部 resolve 早于调用方的 await 续体；到下一轮再看同步 SQLite 提交结果。
+      await nextTurn();
+      expect(engine.getStatus(workspace)).toMatchObject(cancelled);
+    } finally {
+      releaseEmbedding.resolve();
+      await engine.dispose();
+    }
+  }, 15_000);
   it("guards HTTP /v1/embeddings and /v1/rerank against empty inputs, dangling UTF-16 surrogates, and out-of-range top_n", async () => {
     const srv = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -931,29 +1020,44 @@ describe("Context Engine V2 core capabilities", () => {
       },
     };
     let enrichCalls = 0;
+    const releaseSummary = Promise.withResolvers<void>();
+    const afterLimit = Promise.withResolvers<void>();
+    let rateLimited = false;
     const engine = createContextEngine({
       cacheDir,
       embeddingProvider: embedder,
       contextualSummariesEnabled: true,
       fileSummaryEnricher: async () => {
         enrichCalls += 1;
+        await releaseSummary.promise;
+        rateLimited = true;
         throw new Error("HTTP 429: Organization has reached its maximum number of concurrent requests.");
+      },
+      onDidUpdateStatus: () => {
+        if (rateLimited) afterLimit.resolve();
       },
     });
     try {
       await engine.refresh(workspace);
-      const deadline = Date.now() + 8_000;
-      let status = engine.getStatus(workspace);
-      while (Date.now() < deadline && ((status.vectorCount ?? 0) < 4 || enrichCalls < 1)) {
-        await new Promise((r) => setTimeout(r, 40));
-        status = engine.getStatus(workspace);
-      }
-      // Short settle window to confirm the circuit breaker prevents firing remaining 3 files
-      await new Promise((r) => setTimeout(r, 200));
-      status = engine.getStatus(workspace);
+      const { lastIndexedAt } = engine.getStatus(workspace);
+      // 摘要挂起时切片必须能全部提交。此后再释放 429，下一次状态通知才是队列收尾而非切片进度。
+      await vi.waitFor(() => {
+        const status = engine.getStatus(workspace);
+        expect(enrichCalls).toBe(1);
+        expect(status.vectorCount).toBeGreaterThanOrEqual(4);
+        expect(status.vectorCount).toBe(status.chunkCount);
+        expect(status).toMatchObject({ ready: true, indexing: false, vectorIndexing: true, lastIndexedAt });
+      }, { timeout: 8_000 });
+      releaseSummary.resolve();
+      await afterLimit.promise;
+      const status = engine.getStatus(workspace);
+      expect(status).toMatchObject({
+        ready: true, indexing: false, vectorIndexing: false, lastIndexedAt, fileVectorCount: 4, fileSummaryCount: 0,
+      });
       expect(status.vectorCount).toBeGreaterThanOrEqual(4);
       expect(enrichCalls).toBe(1);
     } finally {
+      releaseSummary.resolve();
       await engine.dispose();
     }
   }, 15_000);

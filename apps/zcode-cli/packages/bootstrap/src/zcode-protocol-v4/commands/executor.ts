@@ -1,9 +1,9 @@
 // v4 命令原生执行器。
 //
-// 逐命令原生化的推进方式：handlers/ 注册表列出已原生的命令；binder 只在 supports
-// 命中时走本执行器，未命中回落旧桥（binder 侧回落，随每条命令原生化逐条消失）。
-// 完成定义：原生 handler + L2 闭环 + L3 e2e，且写路径不经旧协议代码。
+// 所有外部命令都由同一个 Inbox 准入；唯一内部提升由该 Inbox 的 promoteQueuedInput 持有原 gate。
 import type { CommandEnvelope, CommandResult } from "@zcode/shared/zcode-protocol-v4";
+import { isCommandTargetCurrent } from "../command-inbox.js";
+import { V4CommandNoopError } from "../v4-gateway.js";
 import { NATIVE_HANDLERS } from "./handlers/index.js";
 import type { V4CommandCoreHost } from "./types.js";
 
@@ -28,12 +28,34 @@ export class V4SelectionSideChatRestrictedCommandError extends Error {
 
 export { V4SessionNotFoundError } from "./record-access.js";
 
+function internalPromotionAdmission(
+  host: V4CommandCoreHost,
+  envelope: CommandEnvelope,
+  executionContext: V4CommandExecutionContext | undefined,
+): V4CommandAdmission | undefined {
+  if (executionContext?.autoDrainPromotion !== true || envelope.type !== "sendQueuedNow") {
+    return undefined;
+  }
+  // auto-drain 只消费已经 durable-admitted 的 QueueItem。这里复用原 item 的 admission 水位，
+  // 不再把内部提升伪装成新的用户输入，也不调用 host.admitInputCommand 形成第二次入队。
+  if (envelope.sessionId === null || typeof envelope.payload !== "object" || envelope.payload === null)
+    return undefined;
+  const queueItemId = (envelope.payload as { queueItemId?: unknown }).queueItemId;
+  if (typeof queueItemId !== "string") return undefined;
+  const item = host.getQueueItem?.(envelope.sessionId, queueItemId);
+  if (!item) return undefined;
+  return {
+    admissionSeq: item.order.admissionSeq,
+    admittedAt: item.admittedAt,
+    queueItemId: item.queueItemId,
+  };
+}
+
 export class V4CommandExecutor {
   constructor(private readonly host: V4CommandCoreHost) {}
 
-  /** 已原生化的命令集（binder 据此分流；全部命中后旧桥整体删除）。 */
   supports(type: CommandEnvelope["type"]): boolean {
-    return type in NATIVE_HANDLERS;
+    return Object.hasOwn(NATIVE_HANDLERS, type);
   }
 
   async execute(
@@ -48,19 +70,25 @@ export class V4CommandExecutor {
     ) {
       throw new V4SelectionSideChatRestrictedCommandError(envelope.type);
     }
-    const handler = NATIVE_HANDLERS[envelope.type as keyof typeof NATIVE_HANDLERS];
-    if (!handler) {
+    if (!this.supports(envelope.type)) {
       throw new Error(`v4 native executor does not support: ${envelope.type}`);
     }
+    // gateway 在 guard 和执行之间还会 await durable admission；必须在复制信封前复核最初的执行。
+    if (!isCommandTargetCurrent(envelope)) throw new V4CommandNoopError("guard.stopTargetChanged");
+    const internalAdmission = internalPromotionAdmission(this.host, envelope, executionContext);
+    const effectiveAdmission = admission ?? internalAdmission;
+    const handler = NATIVE_HANDLERS[envelope.type];
     return handler(this.host, {
       ...envelope,
-      ...(admission ? { __v4Admission: admission } : {}),
+      ...(effectiveAdmission ? { __v4Admission: effectiveAdmission } : {}),
       ...(executionContext ? { __v4ExecutionContext: executionContext } : {}),
     });
   }
 }
 
 export interface V4CommandAdmission {
+  /** 仅写入 CLI 输入账本，不能加入公共 intent 或 wire ACK。 */
+  requestIdentity?: string;
   admissionSeq: number;
   admittedAt: number;
   queueItemId: string;

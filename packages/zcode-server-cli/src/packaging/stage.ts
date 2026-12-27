@@ -1,4 +1,4 @@
-import { access, chmod, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, chmod, cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { createRuntimeManifest, type ServerTarget } from "../runtime/manifest.js";
 import { SERVER_CREDENTIAL_FORMAT } from "../contracts.js";
@@ -8,8 +8,12 @@ import {
   ensureNodePtyPrebuild,
   isNodePtyRuntimePath,
   isTargetSpecificPackage,
+  loadTerminalRuntimeAssets,
   pruneKoffiRuntime,
+  requireRuntimeFile,
   resolveProductionPackageClosure,
+  stageContextEngineDependencies,
+  verifyStagedContextEngineDependencies,
 } from "./stageDependencies.js";
 import { createComponentArchive, hashPaths, runPackagingCommand } from "./stageArchives.js";
 
@@ -22,6 +26,12 @@ export interface StageOptions {
   distDir: string;
   /** 既有 CLI/Agent bundle（zcode.cjs，自包含 CJS） */
   agentBundlePath: string;
+  /** 生产 CLI 与入口一起构建的配置；不运行内置 CLI 的独立 bundle 可省略。 */
+  agentProviderConfigPath?: string;
+  /** 正式发布内联了索引引擎；不能靠扫描压缩后的 bundle 决定是否携带动态 grammar。 */
+  requireContextEngineAssets?: boolean;
+  /** 正式 CLI 外置包和目标平台原生包；独立 bundle 仍可仅按自身引用收集。 */
+  requiredAgentPackages?: readonly string[];
   /** CLI 内置技能包；不依赖官方插件缓存。 */
   bundledSkillsDir: string;
   /** 已准备好的目标平台 Node 二进制 */
@@ -38,7 +48,9 @@ export interface StageOptions {
   nativeToolsDir?: string;
   /** 官方插件源码或已 seed 的 packages 目录。 */
   officialPluginsDir?: string;
-  /** 是否同时产出 tar.gz（默认 true） */
+  /** 正式发布需要 Browser Use / CUA 共享宿主；自定义插件集合可不提供。 */
+  requireNodeReplHost?: boolean;
+  /** 是否同时产出整包（默认 true） */
   archive?: boolean;
   /** 是否生成独立组件归档（默认 true）；关闭时仍保留组件内容哈希和大小。 */
   componentArchives?: boolean;
@@ -64,6 +76,8 @@ const WINDOWS_LAUNCHER = [
   "",
 ].join("\r\n");
 
+const NODE_REPL_HOST = "node-repl-host";
+
 async function copyDirectoryIfPresent(
   sourceDir: string | undefined,
   targetDir: string,
@@ -75,7 +89,8 @@ async function copyDirectoryIfPresent(
     return [];
   }
   const candidates = (await readdir(sourceDir, { withFileTypes: true }))
-    .filter((entry) => entry.isDirectory() && entry.name.endsWith("-plugin"))
+    // node-repl-host 是 Browser Use / CUA 共用的隐藏运行时，不以 -plugin 结尾。
+    .filter((entry) => entry.isDirectory() && (entry.name.endsWith("-plugin") || entry.name === NODE_REPL_HOST))
     .map((entry) => entry.name)
     .filter((name) => name !== "superpowers-plugin")
     .sort();
@@ -97,8 +112,12 @@ async function copyDirectoryIfPresent(
     const stagedDir = join(targetDir, name);
     await copyPackageDir(join(sourceDir, name), stagedDir);
     await assertOfficialPluginRuntime(stagedDir, name);
+    if (name === NODE_REPL_HOST) {
+      // 隐藏宿主的 plugin.json 不声明 mcpServers，实际入口由 Agent 直接拼接。
+      await requireRuntimeFile(stagedDir, "dist/mcp/server.js");
+    }
   }
-  return names.map((name) => name.replace(/-plugin$/u, ""));
+  return names;
 }
 
 const PLUGIN_ROOT_PLACEHOLDER_PREFIX = "${ZCODE_PLUGIN_ROOT}/";
@@ -206,7 +225,11 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     force: true,
     recursive: true,
   });
-  await rm(join(outputRoot, ".components"), { force: true, recursive: true });
+  // 缺件或校验失败时不能在发布目录留下上一代同名整包。
+  const windows = options.target.startsWith("win32-");
+  const archiveName = `${releaseName}.${windows ? "zip" : "tar.gz"}`;
+  const archivePath = options.archive === false ? null : join(outputRoot, archiveName);
+  if (archivePath) await rm(archivePath, { force: true });
   await mkdir(join(releaseDir, "bin"), { recursive: true });
   await mkdir(runtimeDir, { recursive: true });
   // 每个可独立下载的组件都要带适用声明，并在计算组件哈希前写入。
@@ -221,22 +244,30 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     );
   }
 
-  // 入口 bundle 与 sourcemap 同名复制，文件名必须与 cli.ts 的相对路径解析保持一致。
+  // 先按相同文件名写入三个入口，再从交付副本扫描，避免读取到正在重建的另一份 dist。
   const bundleSources: string[] = [];
-  for (const entryName of ["server-cli.js", "server-core.js"]) {
-    const sourcePath = join(options.distDir, entryName);
-    const contents = await readFile(sourcePath, "utf8");
+  for (const entryName of ["server-cli.js", "server-core.js", "zcode.cjs"]) {
+    const sourcePath = entryName === "zcode.cjs" ? options.agentBundlePath : join(options.distDir, entryName);
+    const stagedPath = join(runtimeDir, entryName);
+    await cp(sourcePath, stagedPath, { dereference: true });
+    const contents = await readFile(stagedPath, "utf8");
+    if (!contents.trim()) throw new Error(`Empty Server runtime entry: ${entryName}`);
     bundleSources.push(contents);
-    await writeFile(join(runtimeDir, entryName), contents, "utf8");
   }
   await writeFile(
     join(runtimeDir, "package.json"),
     `${JSON.stringify({ name: releaseName, private: true, type: "module", zcodeCredentialFormat: SERVER_CREDENTIAL_FORMAT }, null, 2)}\n`,
     "utf8",
   );
-  await cp(options.agentBundlePath, join(runtimeDir, "zcode.cjs"), {
-    dereference: true,
-  });
+  // server-cli 直接委派 TUI 时没有启动 Server Core，无法使用 Core 内嵌的配置；
+  // 必须按 CLI 的真实入口布局交付伴随文件，并纳入 Agent 组件摘要。
+  const providerPath = "runtime/provider/zcode-builtin.json";
+  if (options.agentProviderConfigPath) {
+    const config = await readFile(options.agentProviderConfigPath);
+    if (!config.length) throw new Error(`Empty CLI provider config: ${options.agentProviderConfigPath}`);
+    await mkdir(join(runtimeDir, "provider"), { recursive: true });
+    await writeFile(join(releaseDir, providerPath), config);
+  }
   // 修复原因：dynamic-workflows 已迁出插件，按 -plugin 复制会漏带工作流的必需技能。
   // 随 Agent 组件独立交付并参与内容哈希，不能依赖服务器旧版本的插件缓存。
   for (const file of ["SKILL.md", "patterns.md", "examples.md"]) {
@@ -253,19 +284,20 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     join(runtimeDir, "packages/bundled-skills"),
     (relativePath) => BUNDLED_SKILL_PACK_TOP_LEVEL_PATHS.includes(relativePath.split(sep)[0] ?? ""),
   );
-  // Agent bundle 是第三个实际运行入口；只扫描 Server bundle 会漏掉外置的 TUI/Playwright。
-  bundleSources.push(await readFile(options.agentBundlePath, "utf8"));
-
-  const nodeTargetPath = join(
-    runtimeDir,
-    options.target.startsWith("win32-") ? "node.exe" : "node",
-  );
+  const nodeFile = windows ? "node.exe" : "node";
+  const nodeTargetPath = join(runtimeDir, nodeFile);
   await cp(options.nodeBinaryPath, nodeTargetPath, { dereference: true });
-  if (!options.target.startsWith("win32-")) await chmod(nodeTargetPath, 0o755);
+  await requireRuntimeFile(runtimeDir, nodeFile);
+  if (!windows) await chmod(nodeTargetPath, 0o755);
 
-  // runtime/node_modules 以产物扫描为事实源：bundle 引用什么就装什么（含传递依赖），
-  // 不使用 tsup external 声明列表，避免声明与实际引用漂移。
-  const referencedPackages = new Set<string>();
+  // 普通模块按产物裸引用收集；运行时拼接的 WASM 子路径必须另由显式资产清单登记。
+  const nodeModulesTargetDir = join(runtimeDir, "node_modules");
+  const dynamicPackages = await stageContextEngineDependencies(
+    options,
+    bundleSources,
+    nodeModulesTargetDir,
+  );
+  const referencedPackages = new Set(options.requiredAgentPackages);
   for (const source of bundleSources) {
     for (const name of collectBareModuleSpecifiers(source)) referencedPackages.add(name);
   }
@@ -275,9 +307,17 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     options.workspacePackageDirs,
   );
   const closure = new Map(
-    [...rawClosure].filter(([packageName]) => isTargetSpecificPackage(packageName, options.target)),
+    [...rawClosure].filter(
+      ([name]) => !dynamicPackages.includes(name) && isTargetSpecificPackage(name, options.target),
+    ),
   );
-  const nodeModulesTargetDir = join(runtimeDir, "node_modules");
+  // 扫描入口时未知包仍是可选项，但生产清单中的目标原生包即使声明为 optional 也不能缺席。
+  for (const name of options.requiredAgentPackages ?? []) {
+    if (!closure.has(name)) {
+      throw new Error(`Missing Agent runtime package for ${options.target}: ${name}`);
+    }
+  }
+  // TUI 也会引用 web-tree-sitter，不得让传递依赖的整包复制覆盖已校验的白名单。
   for (const [packageName, packageDir] of closure) {
     const targetDir = join(nodeModulesTargetDir, ...packageName.split("/"));
     await mkdir(dirname(targetDir), { recursive: true });
@@ -285,6 +325,15 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
       await copyPackageDir(packageDir, targetDir, (relativePath) =>
         isNodePtyRuntimePath(relativePath, options.target),
       );
+    } else if (packageName === "unsafe-pointer") {
+      // 原生加载器会优先探测本机 build；只交付目标 prebuild，Linux 随官方 Node 使用 glibc。
+      const { unsafePointerNativePath } = await loadTerminalRuntimeAssets();
+      const native = unsafePointerNativePath(options.target);
+      await copyPackageDir(packageDir, targetDir, (relativePath) => {
+        const file = relativePath.split(sep).join("/");
+        return native === file || native.startsWith(`${file}/`) ||
+          /^(?:index\.(?:js|mjs|d\.ts)|package\.json|(?:LICENSE|NOTICE|COPYING)(?:[._-][^/]*)?)$/iu.test(file);
+      });
     } else {
       // Agent 的外置依赖存在 peer 版本并存（例如 ajv6 + ajv8）。只为已知 peer
       // 冲突包保留 nested node_modules，避免把 pnpm 的整棵开发依赖树复制进发行包。
@@ -296,6 +345,21 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
       );
       if (packageName === "koffi") await pruneKoffiRuntime(packageDir, targetDir, options.target);
     }
+  }
+
+  const shipsTui = options.requiredAgentPackages?.includes("@zcode/tui");
+  if (shipsTui) {
+    const { verifyTuiRuntimeAssets } = await loadTerminalRuntimeAssets();
+    await verifyTuiRuntimeAssets(options.target, (file) => join(runtimeDir, file));
+  }
+  // 把实际启动的 TUI 也纳入入口解析校验，缺 dist 或更近的影子包必须在封装前暴露。
+  if (dynamicPackages.length > 0) {
+    await verifyStagedContextEngineDependencies(nodeModulesTargetDir, [
+      join(runtimeDir, "server-cli.js"),
+      join(runtimeDir, "server-core.js"),
+      join(runtimeDir, "zcode.cjs"),
+      ...(shipsTui ? [join(nodeModulesTargetDir, "@zcode/tui/dist/index.js")] : []),
+    ]);
   }
 
   if (closure.has("node-pty")) {
@@ -317,10 +381,17 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
       join(targetDir, "zcode-runtime-host.exe"),
     );
   }
-  const plugins = await copyDirectoryIfPresent(
+  const pluginDirectories = await copyDirectoryIfPresent(
     options.officialPluginsDir,
     join(runtimeDir, "packages"),
   );
+  if (options.requireNodeReplHost && !pluginDirectories.includes(NODE_REPL_HOST)) {
+    throw new Error(`Missing official runtime package: ${NODE_REPL_HOST}`);
+  }
+  // 物理目录参与组件摘要；只有可见插件才向 manifest 发布插件 ID。
+  const plugins = pluginDirectories
+    .filter((name) => name !== NODE_REPL_HOST)
+    .map((name) => name.replace(/-plugin$/u, ""));
 
   const launcherPath = join(
     releaseDir,
@@ -356,14 +427,19 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     },
     {
       id: "agent-runtime",
-      paths: ["runtime/zcode.cjs", "runtime/packages/bundled-skills", "runtime/licenses/agent"],
+      paths: [
+        "runtime/zcode.cjs",
+        ...(options.agentProviderConfigPath ? [providerPath] : []),
+        "runtime/packages/bundled-skills",
+        "runtime/licenses/agent",
+      ],
     },
-    ...(plugins.length > 0
+    ...(pluginDirectories.length > 0
       ? [
           {
             id: "official-plugins",
             paths: [
-              ...plugins.map((name) => `runtime/packages/${name}-plugin`),
+              ...pluginDirectories.map((name) => `runtime/packages/${name}`),
               "runtime/licenses/official-plugins",
             ],
           },
@@ -382,7 +458,7 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
   }> = [];
   const componentArchivePaths: string[] = [];
   for (const component of componentSpecs) {
-    const info = await hashPaths(releaseDir, component.paths);
+    const info = await hashPaths(releaseDir, component.paths, options.target);
     componentMeta.push({ ...component, ...info });
   }
   const manifest = createRuntimeManifest(options.target, options.appVersion, {
@@ -400,6 +476,7 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
         options.target,
         component.id,
         component.paths,
+        component.sha256,
       );
       component.archivePath = relative(outputRoot, archive.archivePath).split(sep).join("/");
       componentArchivePaths.push(archive.archivePath);
@@ -411,20 +488,23 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     "utf8",
   );
 
-  let archivePath: string | null = null;
-  if (options.archive !== false) {
-    const extension = options.target.startsWith("win32-") ? "zip" : "tar.gz";
-    archivePath = join(outputRoot, `${releaseName}.${extension}`);
-    await rm(archivePath, { force: true });
-    if (extension === "zip")
-      await runPackagingCommand("zip", ["-qr", archivePath, releaseName], outputRoot);
-    else await runPackagingCommand("tar", ["-czf", archivePath, releaseName], outputRoot);
+  if (archivePath) {
+    // 归档成功前不占用正式文件名，避免收集器拿到中断写入的残包。
+    const staging = await mkdtemp(join(outputRoot, `.${releaseName}-`));
+    try {
+      const temporary = join(staging, archiveName);
+      if (windows) await runPackagingCommand("zip", ["-qr", temporary, releaseName], outputRoot);
+      else await runPackagingCommand("tar", ["-czf", temporary, releaseName], outputRoot);
+      await rename(temporary, archivePath);
+    } finally {
+      await rm(staging, { force: true, recursive: true });
+    }
   }
 
   return {
     releaseDir,
     archivePath,
     componentArchivePaths,
-    packagedDependencies: [...closure.keys()].sort(),
+    packagedDependencies: [...closure.keys(), ...dynamicPackages].sort(),
   };
 }

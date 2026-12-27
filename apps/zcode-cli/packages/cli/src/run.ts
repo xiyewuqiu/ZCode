@@ -1,5 +1,5 @@
 import { ToolSearchModeSchema } from "@zcode/contracts";
-import { extractDisallowedToolsArgs, parseGlobalArgs } from "./arguments.js";
+import { extractDisallowedToolsArgs, parseGlobalArgs, terminalInvocationError } from "./arguments.js";
 import { createNodeLoggerFactory } from "@zcode/adapters";
 import { getRuntimeInfo, type PresentationSurface } from "@zcode/core";
 import { color, formatJson, supportsColor } from "@zcode/core";
@@ -9,7 +9,9 @@ import {
   applyCliRuntimeEnvSanitization,
   loadCliDotenv,
   prepareCliRuntimeEnv,
+  requiresTerminalService,
   shouldLoadCliDotenvForProtocolServer,
+  terminalServiceEnvironment,
 } from "./env.js";
 import { formatCliHelp } from "./help.js";
 import { runHooksCommand } from "./hooks-trust-command.js";
@@ -23,6 +25,7 @@ import { CLI_COMMAND_NAME, CLI_PROCESS_NAME } from "./process-name.js";
 import { isPluginHostInvocation, runPluginHostCommand } from "./plugin-host-command.js";
 import { isDwfChildInvocation, runDwfChildCommand } from "./dwf-child-command.js";
 import { runPrompt } from "./prompt-command.js";
+import { runPlanCommand } from "./plan-command.js";
 import { runEnhanceCommand } from "./enhance-command.js";
 import { runPluginsCommand, type PluginsCommandFlags } from "./plugins-command.js";
 import { runSkillsCommand } from "./skills-command.js";
@@ -406,12 +409,8 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
 
   const resumeRequest: CliResumeRequest = {
     continueSession: parsed.values.continue === true,
-    resumeSessionId: parsed.values.resume as string | undefined,
+    resumeSessionId: parsed.values.resume?.trim(),
   };
-  if (resumeRequest.continueSession && resumeRequest.resumeSessionId) {
-    ctx.stderr.write("--resume and --continue cannot be used together.\n");
-    return 1;
-  }
 
   const env = prepareCliRuntimeEnv(deps.env ?? process.env);
   const detectedLocale = detectCliLocale(env);
@@ -517,10 +516,11 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
     return 1;
   }
 
-  // app-server 的 mode 归 Host 决定（launch.md「The standalone CLI: `--workflow-mode`」），
-  // 其余子命令不建会话；作用域与 --force-mcs 相同：只有 --prompt、--target 与 TUI。
+  // 只有 plan run 会进入 /workflow；计划读写和协议服务均不得启用本地工作流。
+  const planRun = parsed.positionals[0] === "plan" && parsed.positionals[1] === "run";
   if (
     workflowModeOption !== undefined &&
+    !planRun &&
     !isForceMcsSupportedInvocation({
       positionals: parsed.positionals,
       prompt: parsed.values.prompt as string | undefined,
@@ -569,6 +569,19 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
       ctx.stderr.write(`${ENHANCE_REJECTS_COMMAND_ERROR}\n`);
       return 1;
     }
+  }
+
+  // -p 原先优先于子命令分派，不能把含其他子命令的恢复请求误交本地 App。
+  const routeError = terminalInvocationError(parsed);
+  if (routeError) {
+    ctx.stderr.write(`${routeError}\n`);
+    return 1;
+  }
+  // 在读取本地 cwd、.env、Provider 或附件前一次性选路。服务调用失败不能重进 runPrompt。
+  const service = deps.terminalService ?? terminalServiceEnvironment(deps.env ?? process.env);
+  if (requiresTerminalService(parsed, service)) {
+    const { runAttachedTerminal } = await import("./terminal-attachment/controller.js");
+    return runAttachedTerminal({ ctx, parsed, service, deps, options, toolDisallowlist, version });
   }
 
   let workingDirectory: string;
@@ -679,6 +692,39 @@ export const run = async (ctx: RunContext, deps: RunDependencies = {}): Promise<
         commandDeps,
         presentationSurface,
         parsed.values["prepare-storage"] === true,
+      );
+    case "plan":
+      return await runPlanCommand(
+        {
+          cwd: workingDirectory,
+          json: options.json,
+          stderr: ctx.stderr,
+          stdout: ctx.stdout,
+        },
+        parsed.positionals.slice(1),
+        {
+          workflowMode,
+          runWorkflow: async ({ prompt, onProgress }) => ({
+            exitCode: await runPrompt(
+              ctx,
+              prompt,
+              [],
+              options,
+              commandDeps,
+              version,
+              mode ?? DEFAULT_HEADLESS_PROMPT_MODE,
+              resumeRequest,
+              toolDisallowlist,
+              forceMcs,
+              toolsearchMode,
+              presentationSurface,
+              workflowMode,
+              totalTokensReminder,
+              agentAlwaysBackground,
+              onProgress,
+            ),
+          }),
+        },
       );
     case "doctor":
       return runDoctor(ctx, options, workingDirectory);

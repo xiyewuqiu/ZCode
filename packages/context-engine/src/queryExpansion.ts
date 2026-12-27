@@ -79,7 +79,8 @@ const CONCEPT_SYNONYMS: Readonly<Record<string, readonly string[]>> = {
 };
 
 const IDENTIFIER_PATTERN = /[A-Za-z_$][A-Za-z0-9_$]*/gu;
-const PATH_LIKE_PATTERN = /[A-Za-z0-9_$@.\\/-]*[\\/][A-Za-z0-9_$@.\\/-]*/gu;
+// 先线性取出连续片段再判断路径。用两个贪婪量词夹分隔符时，长标识符没有斜杠会从每个位置重新扫描。
+const PATH_SEGMENT_RUN = /[A-Za-z0-9_$@.\\/-]+/gu;
 
 const MAX_EXPANDED_TERMS = 24;
 const WEIGHT_COMPOUND_IDENTIFIER = 2.0;
@@ -118,14 +119,17 @@ export function expandQuery(query: string): ExpandedQuery {
     if (normalized.length >= 3 && !isQueryStopWord(lower)) {
       exactTokens.add(normalized);
     }
-    const synonyms = CONCEPT_SYNONYMS[lower];
+    // constructor 等是合法查询词，不能把原型上的同名属性当作同义词数组。
+    const synonyms = Object.hasOwn(CONCEPT_SYNONYMS, lower) ? CONCEPT_SYNONYMS[lower] : undefined;
     if (synonyms) {
       for (const syn of synonyms) addTerm(syn, WEIGHT_SYNONYM);
     }
   }
 
-  for (const match of query.matchAll(PATH_LIKE_PATTERN)) {
-    for (const token of tokenizePathSegments(match[0] ?? "")) {
+  for (const match of query.matchAll(PATH_SEGMENT_RUN)) {
+    const path = match[0];
+    if (!path || (!path.includes("/") && !path.includes("\\"))) continue;
+    for (const token of tokenizePathSegments(path)) {
       addTerm(token, WEIGHT_PATH_TOKEN);
     }
   }

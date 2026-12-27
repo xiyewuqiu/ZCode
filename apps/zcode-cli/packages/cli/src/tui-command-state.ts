@@ -22,13 +22,8 @@ export type TuiPromptHandler = TuiSubmitPrompt & {
    * 共享 Prompt Enhancer 尚未注入时的 CLI 适配口：用当前 session 的模型经
    * ZCodeApp.generateWorkspaceText 生成增强文本；模型选择与取消归 App/runtime。
    */
-  enhancePrompt?: (input: {
-    abortSignal: AbortSignal;
-    messages: import("@zcode/contracts").ModelInputMessage[];
-    tools?: import("@zcode/contracts").ModelToolContract[];
-    stream?: boolean;
-    onTextDelta?: (text: string) => void;
-  }) => Promise<{ text: string; toolCalls?: import("@zcode/contracts").ModelToolCall[] } | string>;
+  enhancePrompt?: import("./prompt-enhancer-service.js").PromptEnhanceGenerateText;
+  restoreInitialSession?: () => Promise<import("@zcode/tui").TuiSubmitPromptResult>;
   getSessionMetadata?: () => Promise<TuiSessionMetadata>;
   listEffortOptions?: () => Promise<readonly TuiEffortOption[]>;
   listMcpServers?: TuiListMcpServers;

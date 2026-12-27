@@ -22,6 +22,8 @@ export function extractCjkBigrams(text: string): string[] {
     if (!run) continue;
     if (run.length <= 4) {
       tokens.add(run);
+      // 短词本身也占一个名额，不能再多插入一个 bigram 才检查上限。
+      if (tokens.size >= MAX_CJK_BIGRAMS) return [...tokens];
     }
     for (let index = 0; index + 1 < run.length; index += 1) {
       tokens.add(run.slice(index, index + 2));

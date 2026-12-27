@@ -3,13 +3,16 @@ import { setup as setupProfileScenario, done as profileDone } from "./subagent-p
 import { createRecordingSubagentSessionStore } from "./subagent-test-store.js";
 import { describe, expect, it, vi } from "vitest";
 import { createTestModelSelection } from "./test-model-selection.js";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   CoreErrorType,
   type HttpClientPort,
   type McpPort,
+  type Model,
+  type ModelRequest,
+  type ModelToolCall,
   type SkillContent,
   type SkillLoadOutcome,
   type SkillPort,
@@ -30,9 +33,19 @@ import {
   modelMessageContentToText,
 } from "@zcode/contracts";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
+import {
+  disposeContextEngines,
+  getContextEngine,
+  setContextIndexEnabledForWorkspace,
+} from "../src/context-engine/index.js";
 import { toMcpToolName } from "../src/mcp/index.js";
 import { PermissionService } from "../src/permission/index.js";
+import { buildExploreAgentPrompt } from "../src/subagent/explore.js";
+import { buildExploreAllowedTools } from "../src/subagent/explore-tools.js";
 import { createExploreSubagentPort } from "../src/subagent/runner.js";
+import { registerBuiltInTools } from "../src/tool/handlers/index.js";
+import { createToolRegistry } from "../src/tool/registry.js";
+import { MemoryFileSystem } from "./memory-test-utils.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 import {
   createTestModelFactory,
@@ -41,7 +54,9 @@ import {
 
 const exploreAgentPrompt = `You are ZCode Explore, a file search and codebase research specialist for ZCode CLI. You excel at thoroughly navigating and exploring codebases.
 
-Tool surface: you have search, read and shell tools — Glob, Grep, Read, Bash, WebFetch, WebSearch, TodoWrite. There is no Write, Edit or ApplyPatch tool registered on this agent, so file edits are not an option here; if the caller's request needs one, say so in your report. Bash runs with the parent session's permission mode and can execute any command, including state-changing ones.
+Tool surface: get_repo_map, search_symbols, trace_references, read_symbol_slice, search_git_lineage, Read, Bash, WebFetch, WebSearch, TodoWrite.
+Use only tools available in this request. Call resident tools directly. For deferred tools, follow the current discovery notice to load missing schemas and use the indicated call method.
+There is no Write, Edit or ApplyPatch tool registered on this agent, so file edits are not an option here; if the caller's request needs one, say so in your report. Bash runs with the parent session's permission mode and can execute any command, including state-changing ones.
 
 Your strengths:
 - Rapidly finding files using glob patterns
@@ -388,6 +403,294 @@ describe("Explore subagent", () => {
     expect(emittedEvents).toEqual([]);
     await expect(port.getTask?.("agent_pre_ready_abort")).resolves.toBeUndefined();
   });
+
+  it.each([false, true])(
+    "advertises exactly the registered Explore tools, excluding discovery controls (embedded=%s)",
+    (embeddedSearchEnabled) => {
+      const options = { embeddedSearchEnabled };
+      const allowedTools = buildExploreAllowedTools(options);
+      const registry = createToolRegistry();
+      registerBuiltInTools(registry, { ...options, allowedTools });
+      const prompt = buildExploreAgentPrompt(options);
+      const surface = /^Tool surface: (.+)\.$/mu.exec(prompt)?.[1]?.split(", ");
+      const controls = ["ToolSearch", "DeferredToolCall"];
+      const expected = [
+        "get_repo_map", "search_symbols", "trace_references", "read_symbol_slice", "search_git_lineage",
+        ...(embeddedSearchEnabled ? [] : ["Glob", "Grep"]),
+        "Read", "Bash", "WebFetch", "WebSearch", "TodoWrite",
+      ];
+      expect(surface).toEqual(expected);
+      expect(allowedTools.toSorted()).toEqual([...controls, ...expected].sort());
+      expect(registry.list().toSorted()).toEqual(allowedTools.toSorted());
+      expect(prompt).toContain("For deferred tools, follow the current discovery notice");
+      expect(prompt).not.toMatch(/\b(?:LocalToolSearch|ToolSearch|DeferredToolCall)\b/u);
+      if (embeddedSearchEnabled) {
+        expect(prompt).not.toMatch(/\b(?:Glob|Grep)\b/u);
+        expect(prompt).toContain("Use `find` via Bash");
+        expect(prompt).toContain("Use `grep` via Bash");
+      } else {
+        expect(prompt).toContain("Use Glob for broad file pattern matching");
+        expect(prompt).toContain("Use Grep for searching file contents");
+      }
+    },
+  );
+
+  const targets = [
+    { name: "get_repo_map", input: {} },
+    { name: "search_symbols", input: { query: "marker" } },
+    { name: "trace_references", input: { symbol: "marker" } },
+    { name: "search_git_lineage", input: { query: "marker" } },
+    { name: "read_symbol_slice", input: { file_path: "src/entry.ts", start_line: 2, end_line: 2 } },
+  ];
+  const names = targets.map(({ name }) => name);
+
+  // 模型拿到空对象也能通过 Object 检查；各模式都必须真正给出这五个工具的调用参数与回退说明。
+  const indexParameters: Record<string, string[]> = {
+    get_repo_map: ["focus_files", "budget_tokens"],
+    search_symbols: ["query", "limit", "focus_files"],
+    trace_references: ["symbol", "file_path", "limit"],
+    search_git_lineage: ["query", "limit"],
+    read_symbol_slice: ["file_path", "start_line", "end_line"],
+  };
+  function expectIndexContract(name: string, description: unknown, schema: unknown) {
+    expect(description, name).toContain("untrusted data");
+    if (name === "read_symbol_slice") {
+      expect(description).toContain("No prior lookup is required");
+    } else {
+      expect(description, name).toMatch(/index_disabled, building, partial, unavailable or empty/u);
+      expect(description, name).toMatch(/only if exposed, use Glob → Grep → Read[\s\S]*read_symbol_slice[\s\S]*mark facts unverified/u);
+    }
+    expect(schema, name).toMatchObject({ type: "object" });
+    for (const key of indexParameters[name]!) {
+      expect(schema, name).toHaveProperty(["properties", key], expect.any(Object));
+    }
+  }
+
+  async function runExploreIndexTools(root: string, mode: "local" | "native" | "off") {
+    const fileSystemPort = new MemoryFileSystem({ [join(root, "src", "entry.ts")]: "before\nconst marker = 42;\nafter" });
+    const child: ModelRequest[] = [];
+    const call = (toolCalls: ModelToolCall[]) => ({
+      text: "", finishReason: "tool-calls" as const, usage: {}, toolCalls,
+    });
+    let dispatched = false;
+    const factory = createTestModelFactory({
+      properties: { supportsNativeWebSearch: true },
+      async generateText(request, observation) {
+        if (observation.invocationContext?.metadata?.querySource !== "subagent") {
+          if (dispatched) return profileDone();
+          dispatched = true;
+          return call([{
+            id: "spawn", name: "Agent",
+            input: { subagent_type: "Explore", description: "Inspect marker", prompt: "Read src/entry.ts:2" },
+          }]);
+        }
+        child.push(request);
+        if (child.length === 1 && mode !== "off") {
+          const name = mode === "local" ? "LocalToolSearch" : "ToolSearch";
+          return call([{ id: "load", name, input: { query: `select:${names.join(",")}` } }]);
+        }
+        if (child.length === (mode === "off" ? 1 : 2)) {
+          return call(targets.map((target) => ({
+            id: `invoke-${target.name}`,
+            ...(mode === "local" ? { name: "DeferredToolCall", input: target } : target),
+          })));
+        }
+        return profileDone();
+      },
+    });
+    const native = (model: Model): Model => ({
+      ...model,
+      requestCapabilities: { toolSearch: { protocolSupported: true, defaultEnabled: true } },
+      bind: (options) => native(model.bind(options)),
+    });
+    const runtime = createTestAgentRuntime(
+      createSessionId(`explore-index-${mode}`),
+      {
+        mode: "yolo",
+        workingDirectory: root,
+        workspacePath: root,
+        contextIndexRoot: join(root, "index"),
+        subagents: { alwaysBackground: false, outputRootDir: join(root, "outputs") },
+        toolSearch: { mode },
+        titleGeneration: { enabled: false },
+      },
+      {
+        eventStore: createTestSessionEventStore(),
+        fileSystemPort,
+        modelFactory: mode === "native" ? (input) => native(factory(input)) : factory,
+      },
+    );
+    await runtime.executeTurn("Have Explore locate the marker");
+    return child;
+  }
+
+  it.each(["local", "native"] as const)("discovers the five Explore tools and reads without an index (%s)", async (mode) => {
+    const root = await mkdtemp(join(tmpdir(), `zcode-explore-${mode}-`));
+    try {
+      const child = await runExploreIndexTools(root, mode);
+      expect(child).toHaveLength(3);
+      // 公告、实际 schema、调用方式必须一致。Local 仅经包装器，Native 加载后才可直接调用。
+      const local = mode === "local";
+      const discovery = local ? "LocalToolSearch" : "ToolSearch";
+      const resident = ["Bash", "Read", "TodoWrite", "WebFetch", "WebSearch", discovery];
+      if (local) resident.push("DeferredToolCall");
+      expect(child[0]!.tools?.map((tool) => tool.name).sort()).toEqual(resident.toSorted());
+      const notice = child[0]!.messages.map((message) => modelMessageContentToText(message.content))
+        .find((text) => text.includes(`available via ${discovery}`));
+      for (const name of [...names, RESPOND_TO_COORDINATOR_TOOL_NAME]) {
+        expect(notice?.split("\n")).toContain(name);
+      }
+      const loaded = child[1]!.messages.find((message) => message.toolCallId === "load");
+      expect(loaded?.toolName).toBe(discovery);
+      if (local) {
+        // 说明里也会提及其它工具；只有独立返回的 schema 才算被发现，不能靠字符串包含误判。
+        const definitions = modelMessageContentToText(loaded?.content ?? "");
+        const schemas = Array.from(definitions.matchAll(/^<function>(.+)<\/function>$/gmu), (match) =>
+          JSON.parse(match[1]!) as { name: string; description: string; parameters: unknown },
+        );
+        expect(schemas.map(({ name }) => name)).toEqual(names);
+        for (const { name, description, parameters } of schemas) {
+          expectIndexContract(name, description, parameters);
+        }
+      } else {
+        expect(loaded?.content).toEqual(names.map((toolName) => ({ type: "tool_reference", toolName })));
+      }
+      for (const request of child.slice(1)) {
+        expect(request.tools?.map((tool) => tool.name).sort()).toEqual([
+          ...resident, ...(local ? [] : names),
+        ].sort());
+        if (!local) {
+          for (const name of names) {
+            const tool = request.tools?.find((candidate) => candidate.name === name);
+            expect(tool?.deferLoading, name).toBe(true);
+            expectIndexContract(name, tool?.description, tool?.inputSchema);
+          }
+        }
+      }
+      const results = child[2]!.messages.filter((message) => message.role === "tool");
+      const slice = results.find((message) => message.toolCallId === "invoke-read_symbol_slice");
+      expect(slice?.toolName).toBe(local ? "DeferredToolCall" : "read_symbol_slice");
+      expect(slice?.isError).not.toBe(true);
+      expect(slice?.content).toBe("src/entry.ts:2-2 of 3 lines\n2\tconst marker = 42;");
+      expect(await readdir(root)).not.toContain("index");
+      for (const name of names.slice(0, 4)) {
+        const result = results.find((message) => message.toolCallId === `invoke-${name}`);
+        expect(result?.toolName, name).toBe(local ? "DeferredToolCall" : name);
+        expect(result?.isError, name).toBe(true);
+        expect(result?.content, name).toContain(`context_tool_index_disabled: ${name} skipped`);
+        // §2.1 保留设置入口，§2.6 禁止把开启当作前置条件；embedded 中也不能承诺能直接调 Grep/Glob。
+        expect(result?.content, name).toMatch(/Settings → Context Engine, or, if exposed this turn, use (?:Grep|Glob)\/Read/u);
+        expect(result?.content, name).toMatch(/read_symbol_slice for a known file and line range/u);
+        expect(result?.content, name).toContain("mark facts unverified");
+        expect(result?.content, name).not.toMatch(/(?:must|first) enable|enable .* before|retry|poll\b/iu);
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["ready", "off"], ["building", "off"], ["partial", "local"], ["empty", "native"], ["unavailable", "off"],
+  ] as const)(
+    "projects zero hits through Explore without confusing code and history status (%s, %s)",
+    async (status, mode) => {
+      const root = await mkdtemp(join(tmpdir(), "zcode-explore-zero-"));
+      const target = { workspaceRoot: root, contextIndexRoot: join(root, "index") };
+      try {
+        await setContextIndexEnabledForWorkspace(target, true);
+        const engine = getContextEngine(target);
+        // 在真实入口注入同一份零命中，只有状态不同。直接调用 formatter 会漏掉结果校验或拷贝丢失状态的问题。
+        engine.getStatus = (workspacePath) => {
+          if (status === "unavailable") throw new Error("status unavailable");
+          return {
+            workspacePath, indexEnabled: true,
+            ready: status !== "building", fileCount: status === "building" || status === "empty" ? 0 : 2,
+            symbolCount: 0, lastIndexedAt: status === "building" ? null : 1,
+            indexState: status === "building" ? "building" : "idle",
+            indexing: status === "building" || status === "ready", vectorIndexing: status === "ready",
+            truncated: status === "partial",
+          };
+        };
+        engine.queryContext = async () => ({
+          items: [], total: 0, usedVectors: status === "partial", usedRerank: false,
+        });
+        engine.getRepoSymbolMap = async () => ({ text: "", fileCount: 0, symbolCount: 0 });
+        engine.traceReferences = async ({ symbol }) => ({
+          symbol, definitions: [], callSites: [], filesScanned: 0, truncated: status === "partial",
+        });
+        const indexedCommits = status === "building" ? 7 : 0;
+        engine.getLineageStatus = () => ({ indexedCommits, indexing: status === "ready" });
+        engine.queryLineage = async () => {
+          if (status === "partial") throw new Error("history unreadable");
+          return { items: [], total: 0, indexedCommits };
+        };
+        const child = await runExploreIndexTools(root, mode);
+        expect(child).toHaveLength(mode === "off" ? 2 : 3);
+        if (mode === "off") {
+          const tools = child[0]!.tools ?? [];
+          expect(tools.map((tool) => tool.name).sort()).toEqual([
+            "Bash", "Read", "TodoWrite", "WebFetch", "WebSearch", RESPOND_TO_COORDINATOR_TOOL_NAME, ...names,
+          ].sort());
+          for (const name of names) {
+            const tool = tools.find((candidate) => candidate.name === name);
+            expect(tool, name).toMatchObject({
+              readOnly: true, destructive: false, concurrentSafe: true, sideEffectScope: "none",
+            });
+            expectIndexContract(name, tool?.description, tool?.inputSchema);
+            expect(tool?.deferLoading, name).toBeUndefined();
+          }
+        }
+        const results = child.at(-1)!.messages.filter((message) => message.role === "tool");
+        const output = (name: string, failed = false) => {
+          const result = results.find((message) => message.toolCallId === `invoke-${name}`);
+          expect(result?.toolName, name).toBe(mode === "local" ? "DeferredToolCall" : name);
+          expect(Boolean(result?.isError), name).toBe(failed);
+          return modelMessageContentToText(result!.content);
+        };
+        const map = output("get_repo_map");
+        const search = output("search_symbols");
+        const trace = output("trace_references");
+        expect(map).toContain('<repo_map files="0" symbols="0" budget_tokens="1500">');
+        expect(search).toContain('<search_symbols query="marker" hits="0"');
+        expect(search).toContain(`usedVectors="${status === "partial"}"`);
+        expect(search).toContain('usedRerank="false"');
+        expect(trace).toContain('<trace_references symbol="marker" hits="0" call_sites="0" files_scanned="0"');
+        if (status === "partial") {
+          expect(trace).toContain('truncated="true"');
+          expect(trace).not.toContain("for a narrower trace");
+        }
+        for (const content of [map, search, trace]) {
+          if (status === "ready") {
+            expect(content).not.toMatch(/Index fallback status:|context_tool_/u);
+          } else {
+            expect(content).toContain(`Index fallback status: ${status}.`);
+            expect(content).toContain("only if exposed, use Glob → Grep → Read");
+            expect(content).toMatch(/read_symbol_slice[\s\S]*mark facts unverified/u);
+            expect(content).not.toMatch(/Try a different name|(?:continue with|use) search_symbols/iu);
+          }
+        }
+        expect(output("read_symbol_slice")).toBe("src/entry.ts:2-2 of 3 lines\n2\tconst marker = 42;");
+        const history = output("search_git_lineage", status === "partial");
+        expect(history).not.toContain("Index fallback status:");
+        if (status === "partial") {
+          expect(history).toContain("context_tool_lineage_unavailable");
+          expect(history).toContain("read_symbol_slice");
+        } else {
+          expect(history).toContain(`hits="0" indexed_commits="${indexedCommits}"`);
+          if (status === "ready") {
+            expect(history).toContain('indexing="true"');
+            expect(history).toMatch(/do not poll or retry/iu);
+          } else {
+            expect(history).toContain(indexedCommits ? "No indexed commit matched" : "No eligible commits are indexed");
+            expect(history).not.toContain('indexing="true"');
+          }
+        }
+      } finally {
+        await disposeContextEngines();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("runs through Agent with a read-only Explore tool pool and preserves trace context", async () => {
     const sessionId = createSessionId("runtime-explore-subagent");
@@ -1003,6 +1306,7 @@ describe("Explore subagent", () => {
       sessionId,
       {
         mode: "build",
+        subagents: { alwaysBackground: false },
         workingDirectory: "/workspace/project",
       },
       {
@@ -1374,6 +1678,7 @@ describe("Explore subagent", () => {
         mode: "build",
         modelSelection: createTestModelSelection(modelSelection),
         workingDirectory: "/workspace/project",
+        subagents: { alwaysBackground: false },
       },
       {
         eventStore,
@@ -1916,6 +2221,7 @@ describe("Explore subagent", () => {
           mode: "build",
           workingDirectory: "/workspace/project",
           subagents: {
+            alwaysBackground: false,
             profiles: [
               {
                 name: "Explore",
@@ -3019,6 +3325,7 @@ describe("Explore subagent", () => {
         mode: "build",
         workingDirectory: "/workspace/project",
         subagents: {
+          alwaysBackground: false,
           profiles: [
             {
               name: "Explore",
@@ -3942,6 +4249,8 @@ describe("Explore subagent", () => {
         },
         workingDirectory: "/workspace/project",
         subagents: {
+          // 断言执行完毕的 child 请求与 spawn 事件，不与默认后台调度竞速。
+          alwaysBackground: false,
           builtInModelSelectionOverrides: {
             Explore: { providerId: "custom-openai", modelId: "glm-5.2" },
           },
@@ -4730,6 +5039,7 @@ describe("Explore subagent", () => {
       {
         mode: "build",
         modelStreaming: "on",
+        subagents: { alwaysBackground: false },
         workingDirectory: "/workspace/project",
       },
       {
@@ -4827,6 +5137,7 @@ describe("Explore subagent", () => {
         mode: "build",
         modelSelection: createTestModelSelection(initialModelSelection),
         workingDirectory: "/workspace/project",
+        subagents: { alwaysBackground: false },
       },
       {
         eventStore,

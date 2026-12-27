@@ -4,7 +4,7 @@
  */
 export const contextEngineSettingsModule = {
   id: "context-engine-settings",
-  requires: ["settings-search", "shared", "ui"],
+  requires: ["rpc", "settings-search", "shared", "ui"],
   provides: ["context-engine-settings"],
   publicEntrypoints: ["index.ts", "contract.ts"],
 } as const;

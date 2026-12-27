@@ -1267,6 +1267,7 @@ export function AnimatedSidePanePanel({
                           />
                         ) : tab.type === "subagent-session" ? (
                           <SubagentSessionSidePane
+                            isDesktop={isDesktop}
                             tab={tab}
                             focused={isVisible && tab.id === contentActiveTabId}
                             compactForRemoteControl={mobileOverlay}
@@ -1283,6 +1284,7 @@ export function AnimatedSidePanePanel({
                           />
                         ) : tab.type === "selection-side-chat" ? (
                           <SelectionSideChatPane
+                            isDesktop={isDesktop}
                             tab={tab}
                             focused={isVisible && tab.id === contentActiveTabId}
                             onOpenBrowserUrl={onOpenBrowserUrl}
@@ -1340,6 +1342,7 @@ export function AnimatedSidePanePanel({
                           ) : null
                         ) : tab.type === "workflow-actor-session" ? (
                           <WorkflowActorSessionSidePane
+                            isDesktop={isDesktop}
                             tab={tab}
                             focused={isVisible && tab.id === contentActiveTabId}
                             onOpenBrowserUrl={onOpenBrowserUrl}
@@ -1497,6 +1500,7 @@ export function AnimatedSidePanePanel({
                             activeTaskId={activeTaskId}
                             workspacePath={workspaceAbsPath}
                             workspaceIdentity={workspaceIdentity}
+                            remoteSessionId={workspaceRemoteSessionId ?? undefined}
                             source={tab.source ?? { kind: "current" }}
                           />
                         ) : tab.type === "whiteboard" ? (

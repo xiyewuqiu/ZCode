@@ -12,10 +12,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { IZCodeAgentService } from "@zcode/services";
+import {
+  SessionResidentMessageTypes,
+  sessionResidentMessageSchema,
+} from "@zcode/shared/session-resident";
 import { SessionResidentHub } from "../src/main/sessionResidentHub.js";
 import {
   SESSION_RESIDENT_REGISTRY_FILE_NAME,
   SESSION_RESIDENT_REGISTRY_VERSION,
+  type SessionResidentRegistryEntry,
 } from "../src/main/sessionResidentRegistryStore.js";
 import { createSessionResidentBridge } from "../src/host/sessionResidentBridge.js";
 import { createSessionResidentAgentService } from "../src/host/sessionResidentAgentService.js";
@@ -238,14 +243,22 @@ test("registry persists metadata atomically and app restart recovers via explici
     assert.equal(file.entries[0]?.["ownerHostId"], "host-a");
     assert.equal(file.entries[0]?.["ownerWindowId"], 101);
 
+    const parent = hub1.describeSession(SESSION)!;
+    const inherited = await hostA.bridge.acquire({
+      workspacePath: WORKSPACE, sessionId: "ephemeral-child", options: {}, writeOnly: true,
+      childOf: { parentSessionId: SESSION, parentWriteLeaseId: parent.writeLeaseId, kind: "fork" },
+    });
+    assert.equal(inherited.mode, "owner");
+    assert.equal(hub1.describeSession("ephemeral-child")?.ownerHostId, "host-a");
     // 正常退出：先冻结快照，随后 Host 退出清理不得删除盘上可恢复条目。
     hub1.freezeRegistryForShutdown();
     hostA.child.emit("exit");
     assert.equal(hub1.describeSession(SESSION), undefined);
-    assert.equal(readRegistry(rootDir).entries.length, 1);
+    assert.deepEqual(readRegistry(rootDir).entries, file.entries);
 
     // 新进程加载：旧 owner 记录变为 recoverable（无 live owner Host）。
     const hub2 = new SessionResidentHub({ registryRootDir: rootDir });
+    assert.equal(hub2.describeSession("ephemeral-child"), undefined);
     const recovered = hub2.describeSession(SESSION);
     assert.equal(recovered?.recoverable, true);
     assert.equal(recovered?.ownerHostId, "host-a");
@@ -288,6 +301,71 @@ test("registry persists metadata atomically and app restart recovers via explici
   } finally {
     cleanup();
   }
+});
+
+test("concurrent cold opens elect one writer and ignore stale notifications from the previous lease", async () => {
+  const target = { workspacePath: WORKSPACE, workspaceIdentity: "workspace-a", sessionId: SESSION };
+  const previous = {
+    ...target,
+    ownerHostId: "host-a",
+    ownerWindowId: 101,
+    writeLeaseId: "write-27",
+    acquiredAt: 1,
+  };
+  const saves: SessionResidentRegistryEntry[][] = [];
+  const hub = new SessionResidentHub({
+    registryStore: {
+      filePath: "in-memory",
+      // 与磁盘去重一致：重复 ID 后出现的另一工作区不得替换原恢复约束。
+      load: () => [previous, { ...previous, workspaceIdentity: "workspace-b", writeLeaseId: "duplicate" }],
+      save: (entries) => saves.push([...entries]),
+      clear: () => assert.fail("recovery must not clear the registry"),
+    },
+  });
+  // 刻意复用旧 hostId：仅比较 hostId 无法隔离重启前持有的写租约。
+  const hostA = createHostNode(hub, "host-a", 202);
+  const hostB = createHostNode(hub, "host-b", 303);
+  assert.equal(await hostA.wrapped.getSessionAccess?.(target), "unavailable");
+  assert.equal(hub.describeSession(SESSION)?.recoverable, true);
+  assert.equal(saves.length, 0);
+  const [, observer] = await Promise.all([
+    hostA.wrapped.subscribeConversationV4({ ...trustedSubscribeParams(SESSION, "new-a"), ...target }),
+    hostB.wrapped.subscribeConversationV4({ ...trustedSubscribeParams(SESSION, "new-b"), ...target }),
+  ]);
+  const owner = hub.describeSession(SESSION);
+  assert.ok(owner);
+  assert.equal(owner.ownerHostId, "host-a");
+  assert.equal(owner.ownerWindowId, 202);
+  assert.equal(owner.recoverable, false);
+  assert.notEqual(owner.writeLeaseId, previous.writeLeaseId);
+  assert.equal(owner.readonlyLeaseIds.length, 1);
+  assert.equal(saves.length, 1);
+  assert.equal(saves[0]?.[0]?.writeLeaseId, owner.writeLeaseId);
+  assert.equal(hostB.agent.subscribeCalls.length, 0);
+  assert.equal(await hostA.wrapped.getSessionAccess?.(target), "owner");
+  assert.equal(await hostB.wrapped.getSessionAccess?.(target), "readonly");
+  await assert.rejects(() => hostB.wrapped.ensureSessionReady(target), /fault\.sessionResident\.readonly/);
+  await hostA.wrapped.ensureSessionReady(target);
+  assert.equal(hostA.agent.calls.filter((call) => call.method === "ensureSessionReady").length, 1);
+  assert.equal(hostB.agent.calls.some((call) => call.method === "ensureSessionReady"), false);
+
+  const stale = { ...target, writeLeaseId: previous.writeLeaseId };
+  hostA.child.hostPostMessage(
+    sessionResidentMessageSchema.parse({
+      ...stale,
+      type: SessionResidentMessageTypes.OwnerUnavailable,
+      reason: "stopping",
+    }),
+  );
+  assert.deepEqual(hub.describeSession(SESSION), owner);
+  await hostB.wrapped.unsubscribeConversationV4({ ...target, subscriptionId: observer.ack.subscriptionId });
+  assert.deepEqual(hub.describeSession(SESSION)?.readonlyLeaseIds, []);
+  // 等观察者释放后再发旧 release，避免只读 lease 的保护分支掩盖租约校验缺失。
+  hostA.child.hostPostMessage(
+    sessionResidentMessageSchema.parse({ ...stale, type: SessionResidentMessageTypes.OwnerRelease }),
+  );
+  assert.equal(hub.describeSession(SESSION)?.writeLeaseId, owner.writeLeaseId);
+  assert.equal(saves.length, 1);
 });
 
 test("recoverable workspace mismatch fails closed; corrupt registry fails safe", async () => {

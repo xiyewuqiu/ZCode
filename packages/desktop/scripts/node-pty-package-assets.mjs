@@ -1,6 +1,7 @@
-import { cpSync, existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, resolve } from "node:path";
+import { nodePtyTargetFiles } from "../../../apps/zcode-cli/packages/cli/scripts/terminal-runtime-assets.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -9,7 +10,12 @@ export function resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetP
   if (targetPlatform.os === "linux") {
     const sourcePackageName = `@lydell/node-pty-${platformKey}`;
     try {
-      return resolveSourceNodePtyPrebuildPath({ sourcePackageName, platformKey });
+      return resolveSourceNodePtyPrebuildPath({
+        sourcePackageName,
+        platformKey,
+        // 平台包由 @zcode/server 声明，非 hoist 布局不能只从 desktop 找。
+        paths: [resolve(desktopPackageRoot, "../server"), desktopPackageRoot],
+      });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new Error(`缺少 ${sourcePackageName}，无法为 ${platformKey} 打包 node-pty: ${message}`);
@@ -28,45 +34,29 @@ export function resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetP
   return binaryPath;
 }
 
-export function restoreTargetNodePtyPrebuild({ desktopPackageRoot, targetPlatform }) {
-  if (targetPlatform.os !== "linux") {
-    // macOS/Windows 的 node-pty 包自带对应 prebuild；仍然校验存在性，缺失时立即失败。
-    resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetPlatform });
-    console.log(`[beforePack] node-pty prebuild restore skipped for ${targetPlatform.key}`);
-    return;
+export function resolveTargetNodePtyPackageRoot({ desktopPackageRoot, targetPlatform }) {
+  // Linux 的平台包与官方包 resize 参数不兼容。必须用同一来源的 JS、清单和 native，
+  // 不能回写共享 node_modules，更不能拿上一次构建残留的 pty.node 配另一版 JS。
+  const binary = resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetPlatform });
+  const root = resolve(dirname(binary), "../..");
+  for (const file of ["package.json", "lib/index.js", ...nodePtyTargetFiles(targetPlatform.key)]) {
+    if (!existsSync(resolve(root, file))) throw new Error(`缺少 node-pty 运行时: ${root}/${file}`);
   }
-
-  const platformKey = targetPlatform.key;
-  let sourceBinaryPath;
-
-  try {
-    sourceBinaryPath = resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetPlatform });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`缺少 @lydell/node-pty-${platformKey}，无法为 ${platformKey} 打包 node-pty: ${message}`);
-  }
-
-  const nodePtyPackageRoot = dirname(
-    require.resolve("node-pty/package.json", { paths: [desktopPackageRoot] }),
-  );
-  const targetPrebuildDir = resolve(nodePtyPackageRoot, "prebuilds", platformKey);
-  const targetBinaryPath = resolve(targetPrebuildDir, "pty.node");
-
-  // Linux 包中 node-pty 本体只会查自己的 prebuilds/linux-*/pty.node，
-  // 但 Linux 预编译文件实际来自 @lydell/node-pty-linux-* 平台包；若排除该平台包，
-  // 而 node-pty 自身目录没有 linux prebuild，最终安装包里会缺 pty.node，终端启动失败。
-  // 这里在 beforePack 阶段恢复依赖资产，让后续 asarUnpack 按标准链路处理 native addon。
-  mkdirSync(targetPrebuildDir, { recursive: true });
-  cpSync(sourceBinaryPath, targetBinaryPath);
-
-  if (!existsSync(targetBinaryPath))
-    throw new Error(`node-pty 预编译产物恢复失败: ${targetBinaryPath}`);
-
-  console.log(`[beforePack] node-pty prebuild restored: ${targetBinaryPath}`);
+  return root;
 }
 
-export function resolveSourceNodePtyPrebuildPath({ sourcePackageName, platformKey }) {
-  const sourcePackageEntry = require.resolve(sourcePackageName);
+// 官方 node-pty 1.1.0 只替换 node_modules.asar，枚举进程甚至直接使用 __dirname。
+// electron-builder 的归档名是 app.asar；只解包不会改变父模块看到的虚拟路径。
+// 只改暂存副本中这两个启动点，保留其他路径以及上游已有的 node_modules.asar 处理。
+export function unpackWindowsPtyChildPath(source, file) {
+  if (!source.includes("__dirname")) throw new Error(`node-pty 子进程入口路径已变化: ${file}`);
+  return source.replace("__dirname", () =>
+    String.raw`__dirname.replace(/([\\/])app\.asar(?=[\\/]node_modules[\\/]node-pty[\\/]lib$)/, '$1app.asar.unpacked')`,
+  );
+}
+
+export function resolveSourceNodePtyPrebuildPath({ sourcePackageName, platformKey, paths }) {
+  const sourcePackageEntry = require.resolve(sourcePackageName, { paths });
   let currentDir = dirname(sourcePackageEntry);
 
   while (currentDir !== dirname(currentDir)) {

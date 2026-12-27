@@ -551,6 +551,50 @@ describe("v4 冷恢复（gateway 单元）", () => {
     }
   });
 
+  it("historyFirst 首帧未提交也能只读查账；激活后重读 M1 并失效旧命令索引", async () => {
+    const sessionId = "history-query";
+    const key = { sessionId, commandId: "history-command" };
+    const m0: MessageWithParts[] = [];
+    const m1: MessageWithParts[] = [];
+    const materialized: Array<MessageWithParts[] | undefined> = [];
+    const executeCommand = vi.fn(async () => undefined);
+    const resumePersistedSession = vi.fn(async () => ({ status: "resumed" as const, persistedMessages: m1 }));
+    const invalidatePersistentCommandFacts = vi.fn();
+    const gateway = new ConversationV4Gateway({
+      sessionExists: () => false, emitWireFrame: () => {}, executeCommand,
+      loadPersistedMessages: async () => m0,
+      loadPersistedEvents: async (_id, messages) => {
+        materialized.push(messages);
+        return { events: [], synthesized: true };
+      },
+      resumePersistedSession,
+      invalidatePersistentCommandFacts,
+      lookupDiscardedCommand: () => invalidatePersistentCommandFacts.mock.calls.length
+        ? { commandId: key.commandId, status: "accepted", revisionAtDecision: 3 }
+        : { commandId: key.commandId, status: "failed", reasonCode: "fault.command.outcomeUnknown", revisionAtDecision: 0 },
+    });
+    const command = { ...key, type: "sendText", clientId: "origin", payload: { text: "old" }, issuedAt: 1 };
+    try {
+      const initial = await gateway.subscribeReserved({ ...subscribeParams(sessionId), historyFirst: true });
+      const query = () => gateway.queryCommands({ commands: [key] });
+      expect((await query()).results[0]?.result).toMatchObject({ reasonCode: "fault.command.outcomeUnknown" });
+      await expect(gateway.handleCommand(command)).resolves.toMatchObject({
+        status: "failed", reasonCode: "fault.command.outcomeUnknown",
+      });
+      expect(resumePersistedSession).not.toHaveBeenCalled();
+      expect(initial.commit()).toBe(true);
+      await gateway.subscribe({ ...subscribeParams(sessionId), connectionId: "legacy-reader" });
+      expect(materialized[0]).toBe(m0);
+      expect(materialized[1]).toBe(m1);
+      expect(invalidatePersistentCommandFacts).toHaveBeenCalledWith(sessionId);
+      await expect(gateway.handleCommand(command)).resolves.toMatchObject({ status: "duplicate", revisionAtDecision: 3 });
+      expect((await query()).results[0]?.result).toMatchObject({ status: "accepted", revisionAtDecision: 3 });
+      expect(executeCommand).not.toHaveBeenCalled();
+    } finally {
+      gateway.dispose();
+    }
+  });
+
   it("既有 live session 的首次 hydration 不引入 cold READY command 等待", async () => {
     const host = makeColdHost();
     host.sessions.add("sess-live-hydration");
@@ -621,7 +665,7 @@ describe("v4 冷恢复（gateway 单元）", () => {
     }
   });
 
-  it("record 已入册但冷恢复失败时：command 保留 lifecycle error，且绝不 admission", async () => {
+  it("冷恢复失败仅阻断本会话查账，查询与下发同键都由 Inbox 返回不可确认且不准入", async () => {
     const host = makeColdHost();
     const resumeStarted = deferred();
     const resumeGate = deferred();
@@ -654,17 +698,22 @@ describe("v4 冷恢复（gateway 单元）", () => {
       issuedAt: 1_700_000_999_000,
     });
 
+    const key = { sessionId: "sess-command-resume-failed", commandId: "cmd-command-resume-failed" };
+    const querying = gateway.queryCommands({ commands: [
+      key, { ...key, commandId: "another" }, { ...key, sessionId: "independent" },
+    ] });
     try {
+      await nextMacrotask();
       resumeGate.resolve();
-      const [subscribeFailure, commandFailure] = await Promise.all([
-        subscribing.catch((error: unknown) => error),
-        commanding.catch((error: unknown) => error),
+      const [subscribeFailure, commandFailure, query] = await Promise.all([
+        subscribing.catch((error: unknown) => error), commanding, querying,
       ]);
       expect(subscribeFailure).toBeInstanceOf(V4SubscribeSessionUnavailableError);
-      expect(commandFailure).toBe(subscribeFailure);
-      expect((commandFailure as V4SubscribeSessionUnavailableError).reasonCode).toBe(
-        "fault.subscribe.resumeFailed",
-      );
+      expect(subscribeFailure).toMatchObject({ reasonCode: "fault.subscribe.resumeFailed" });
+      expect(commandFailure).toMatchObject({ status: "failed", reasonCode: "fault.command.queryUnavailable" });
+      expect(query.results.map((item) => item.result)).toEqual([
+        commandFailure, { ...commandFailure, commandId: "another" }, "unknown",
+      ]);
       expect(host.sessions.has("sess-command-resume-failed")).toBe(true);
       expect(admitCommandInput).not.toHaveBeenCalled();
       expect(executeCommand).not.toHaveBeenCalled();
@@ -905,6 +954,7 @@ interface ColdFakeAppProbe {
   resumeCalls: number;
   resumeEventTypes?: SessionEvent["type"][];
   resumePersistedMessagesProvided?: boolean[];
+  recoveryOwners?: boolean[];
 }
 
 function createColdFakeApp(
@@ -1005,6 +1055,7 @@ function createColdFakeApp(
       await probe?.resumeGate;
       if (probe?.failResume) throw new Error("controlled resume failure");
       probe?.resumePersistedMessagesProvided?.push(resumeOptions?.persistedMessages !== undefined);
+      probe?.recoveryOwners?.push(resumeOptions?.coldRecoveryOwner === true);
       for (const [index, type] of (probe?.resumeEventTypes ?? []).entries()) {
         const payload =
           type === SessionEventType.WorkspaceHookAdmissionUpdated ||
@@ -3486,6 +3537,35 @@ describe("v4 冷恢复（集成：真 sqlite + server + binder）", () => {
       );
     } finally {
       store.close();
+    }
+  });
+
+  it("竞争者不能执行冷恢复，原持有者关闭后由新预留恢复一次", async () => {
+    const dbPath = join(tempRoot, "sessions.db");
+    await seedPersistedSession(dbPath);
+    const owner = await createSqliteSessionStore({ dbPath });
+    const probe: ColdFakeAppProbe = { readTodosCalls: 0, resumeCalls: 0, recoveryOwners: [] };
+    const { server, store } = await bootRestartedServer(dbPath, [], probe);
+    const resume = (id: string) => requestResult(server, {
+      id, method: zcodeProtocolMethods.sessionResume, params: { sessionId: SESSION_ID, workspace },
+    });
+    try {
+      const release = await owner.registerSessionRuntime(SESSION_ID as SessionId);
+      await expect(resume("blocked-resume")).rejects.toThrow();
+      expect(probe.resumeCalls).toBe(0);
+      await expect(store.registerSessionRuntime(SESSION_ID as SessionId)).rejects.toThrow(
+        "session-data.running",
+      );
+      await release();
+      await resume("cold-resume");
+      await resume("warm-reuse");
+      expect(probe.recoveryOwners).toEqual([true]);
+      await expect(owner.registerSessionRuntime(SESSION_ID as SessionId)).rejects.toThrow(
+        "session-data.running",
+      );
+    } finally {
+      store.close();
+      owner.close();
     }
   });
 

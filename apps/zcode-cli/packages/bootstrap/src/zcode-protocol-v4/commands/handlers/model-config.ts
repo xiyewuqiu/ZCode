@@ -11,7 +11,7 @@ import type {
 } from "@zcode/shared/zcode-protocol-v4";
 import { V4CommandNoopError } from "../../v4-gateway.js";
 import { runSessionModelConfigMutation } from "../../model-config-mutation.js";
-import { requireRecord } from "../record-access.js";
+import { captureRecordOwner, requireRecord, V4SessionNotFoundError } from "../record-access.js";
 import type { V4CommandCoreHost, V4SessionRecordView } from "../types.js";
 
 /** 同值切换的 noop reasonCode。 */
@@ -39,11 +39,10 @@ async function ensureProviderClientReady(
 ): Promise<void> {
   if (!host.ensureProviderAvailable) return;
   const outcome = await host.ensureProviderAvailable(sessionId, providerId);
-  if (!outcome.available && outcome.reason === "provider_not_in_registry") {
-    throw new V4ProviderNotInRegistryError(providerId);
-  }
-  // session_not_found 等其余原因：requireRecord 已在 handler 侧先行校验，理论不达；
-  // 兜底不抛（让后续 setModel 走既有路径/报错），避免吞掉真实定位。
+  if (outcome.available) return;
+  // Provider 查询跨 await；会话已卸载或未知失败都不能继续走 setModel。
+  if (outcome.reason === "session_not_found") throw new V4SessionNotFoundError(sessionId);
+  throw new V4ProviderNotInRegistryError(providerId);
 }
 
 function createModelSelection(provider: string, model: string, thought: string | undefined) {

@@ -50,12 +50,18 @@ function buildInstructionFiles(input: {
   memoryIndexContent?: string;
   memoryRoot?: string;
 }): InstructionFile[] {
-  const files = input.userInstructions
-    ? normalizedInstructionSources(input.userInstructions).flatMap((source) => {
-        const file = buildInstructionSourceFile(source);
-        return file ? [file] : [];
-      })
-    : [];
+  const files: InstructionFile[] = [];
+  if (input.userInstructions) {
+    for (const source of normalizedInstructionSources(input.userInstructions)) {
+      const file = buildInstructionSourceFile(source);
+      if (!file) continue;
+      // 同一快照被相邻来源重复提供时，正文和公告元数据只能各有一份。不能跨文件、作用域或版本去重，
+      // 否则会改变指令的覆盖顺序，尤其是同一路径经历 A → B → A 的场景。
+      const last = files.at(-1);
+      if (last?.path === file.path && last.type === file.type && last.body === file.body) continue;
+      files.push(file);
+    }
+  }
   const memoryIndexFile = buildProjectMemoryIndexFile(input.memoryRoot, input.memoryIndexContent);
   if (memoryIndexFile) files.push(memoryIndexFile);
   return files;

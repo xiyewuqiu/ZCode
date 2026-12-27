@@ -14,6 +14,38 @@ SuggestPluginInstall → 当前连接能力校验 → CLI 待确认 → 桌面/�
        → 恢复历史和订阅；下一条用户输入可使用新实例实际就绪的能力
 ```
 
+### CLI 启动准备与发现边界
+
+Bundled official plugin 的准备和会话插件发现是两条不同的责任链，不能把“预热”偷换成一次没有会话归属的插件初始化：
+
+```text
+CLI protocol startup
+  → OfficialPluginPreparation.prepare(storageRoot)
+  → 只播种官方插件缓存/目录资产，不读取权限、用户配置或工作区插件
+  → session/create 或恢复
+  → createZCodeApp(workspace + config + permission + identity)
+  → resolveStartupPlugins
+  → 只用该会话的配置、权限与 workspaceIdentity 发现插件
+```
+
+- `OfficialPluginPreparation` 的唯一 owner 是当前 CLI 进程，状态只包括官方缓存准备、取消信号和启动预算；它不得缓存或返回依赖 workspace、权限、用户配置或远端连接身份的 discovery 结果。
+- 协议入口的 prewarm 只能调用 `prepare`。App 只调用一次 `resolveStartupPlugins`，不额外调用管理查询 `resolveZCodePlugins`。两条入口都按本次 `workingDirectory`、`workspaceIdentity`、`remoteSessionId` 和配置来源重新投影；项目插件按当前身份的信任记录准入，工具权限仍由本会话执行边界处理，不把权限或批准结果传给 seed。
+- 同一 owner、同一存储根的在途预热与会话共用一次准备，不能排队再初始化。后续独立查询仍复核源、宿主命令和目标元数据；命中不重播种，部分失败、失效和外部改写按[准备缓存合同](../workspace-capability-discovery-cache.md)重试。只合并官方资产，不合并 discovery。独立 CLI 发起根若未获注入则自持准备对象，后台根和管理 facade 借用它；后台根重新读取目标目录配置，保持 `build`，不继承发起方权限。
+- [启动预算](../../apps/zcode-cli/docs/design/v2/plugin-compat.md)为显式选项，协议默认仍关闭，所有插件共享的 15 秒等锁上限不变。启用时从首次 `prepare` 或 `resolvePlugins` 开始计时，包括 admission；重叠请求共用截止时间，正常排空才结束本批。超时后 `prepare` 以 `ZCODE_PLUGIN_STARTUP_TIMEOUT` 拒绝，`resolvePlugins` 返回含 `plugin_startup_timeout` 诊断的空结果，不再启动 discovery 或旧版本 fallback。失效与迟到结果不能解除降级，只有新进程可恢复。
+- 预算先于目录准入生效。首个 `prepare` 与同根加入者拿到同一个受预算约束的 Promise；底层 seed 只用于实际工作和关闭排空，不作为首个调用的旁路。超时后停止调度新 IO，已进入替换事务的目录仍须提交或回滚。
+- 独立 CLI 缺少注入的发现端口时，由发起根创建一个 `NodePluginAdapter`，启动、后台根和管理 facade 借用；退出先排空后台根，再释放自建端口，外部注入的端口不由 App 释放。每个 App 启动各发现一次，每次显式查询仍重新发现；只复用按目录、身份、连接和存储根隔离的解析材料。只读工具定义可共享，注册名单、插件推荐开关和权限结果不可共享。
+- 启动失败或关闭 → 仅持有者取消准备 → 已进入的目录发布完成或回滚、清理候选并释放锁 → 等待真实 seed 收尾。会话失败不能关闭借用的进程对象，非超时异常不能伪装成空成功或被清理异常覆盖。
+- 超时降级同样约束 App 后续装配。实时 Skill/MCP 源会自行重读已安装清单和官方目录，不能仅给它们传空的 `pluginRoots`。本次降级的 App 不获取这两种源，只保留显式端口、普通技能根、内置技能及非插件 MCP 配置，沿用原禁用项与项目信任检查；不改变已就绪实例。
+- 同一准备任务的失败列表是只读快照，不暴露可改写的官方定义。App 在自己的结果对象上做展示能力过滤，不改写借入端口的快照。启动期间任何并行分支失败，撤销本次 Host 读取，但不能取消借入的进程 owner；两种目录引用无论谁先返回都各释放一次，不关闭注入的 registry。首次技能查询等执行入口共享本 App 的 Shell 初始化，失败不缓存，下一次重新申请。
+
+```text
+App → 并发读取 Host/本地 Agent 配置 + 本会话插件发现 → 合并模板
+    → 正常：并发申请 Skill / MCP 视图 → 成功交给会话，失败等迟到引用释放后返回首错
+    → 超时：跳过可重新发现插件的实时源 → 非插件配置快照
+```
+
+- 回归按无会话预热 → 会话接入 → 资产就绪 → 每个会话独立发现的顺序，验证同根只播种一次、不同配置与项目授权不串用；另覆盖等待中超时、失败重试、迟到拒绝和关闭排空。独立管理查询还须从 `resolveZCodePlugins` 进入，在真实 seed 已准入后触发预算到期，验证首次及再次查询合计仅调用一次 `prepare`、零次 discovery；虚拟时钟不能代替配置和私有选项 IO 完成信号。不得通过放宽断言或移除 discovery 断言掩盖重复初始化。
+
 ## 工具曝光
 
 两个工具均为 deferred 工具（`shouldDefer`），与其他 deferred 工具一样由 ToolSearch 公告名称、按需加载 schema，不常驻每次请求。上述设置与可信输入开关仍决定本轮是否进入候选集。暂不注入 Session-specific guidance 中的插件推荐提示，代码保留注释以便恢复。

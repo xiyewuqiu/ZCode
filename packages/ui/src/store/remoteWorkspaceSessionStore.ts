@@ -1,8 +1,9 @@
 import { create } from "zustand";
-import type { RemoteTarget, WorkspacePurpose } from "@zcode/shared";
+import { workspaceRoutePathKey, type RemoteTarget, type WorkspacePurpose } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import { remoteAgentServiceGeneration } from "@/lib/remoteAgentServiceGeneration.js";
 import { createRemoteWorkspaceDisconnectedError } from "@/lib/remoteWorkspaceServiceError.js";
+import { isRemoteWorkspaceTarget, resolveRemoteBinding, type WorkspaceServiceTarget } from "@/lib/workspaceServiceResolver.js";
 
 export interface RemoteWorkspaceSession {
   sessionId: string;
@@ -22,18 +23,18 @@ export type RemoteWorkspaceConnectionOverlay = "disconnected" | "reconnecting";
 interface RemoteWorkspaceSessionState {
   baseServices: IServiceAccessor | null;
   sessionsById: Record<string, RemoteWorkspaceSession>;
+  /** 旧 tab 生命周期的兼容投影；不能用于选择 attachment。 */
   sessionIdByWorkspacePath: Record<string, string>;
-  // 之前只按 workspacePath 建索引，同路径不同远端会互相覆盖。
-  // 这里补充 workspaceIdentity -> session 的映射，保证远程会话按“主机+路径”唯一绑定。
+  /** 项目身份绑定当前连接代；项目根与任务执行目录可以不同。 */
   sessionIdByWorkspaceIdentity: Record<string, string>;
   connectionOverlayByWorkspaceKey: Record<string, RemoteWorkspaceConnectionOverlay>;
   registerBaseServices: (services: IServiceAccessor) => void;
   registerSession: (session: RemoteWorkspaceSession) => void;
   unregisterSession: (sessionId: string) => void;
   bindWorkspacePath: (workspacePath: string, sessionId: string) => void;
-  unbindWorkspacePath: (workspacePath: string) => void;
+  unbindWorkspacePath: (workspacePath: string, expectedSessionId?: string) => void;
   bindWorkspaceIdentity: (workspaceIdentity: string, sessionId: string) => void;
-  unbindWorkspaceIdentity: (workspaceIdentity: string) => void;
+  unbindWorkspaceIdentity: (workspaceIdentity: string, expectedSessionId?: string) => void;
   setConnectionOverlay: (workspaceKey: string, state: RemoteWorkspaceConnectionOverlay) => void;
   clearConnectionOverlay: (workspaceKey: string) => void;
 }
@@ -78,16 +79,18 @@ export const useRemoteWorkspaceSessionStore = create<RemoteWorkspaceSessionState
         sessionIdByWorkspaceIdentity: nextSessionIdByWorkspaceIdentity,
       };
     }),
-  bindWorkspacePath: (workspacePath, sessionId) =>
-    set((state) => ({
-      sessionIdByWorkspacePath: {
-        ...state.sessionIdByWorkspacePath,
-        [workspacePath]: sessionId,
-      },
-    })),
-  unbindWorkspacePath: (workspacePath) =>
+  bindWorkspacePath: (path, sessionId) =>
     set((state) => {
-      if (!(workspacePath in state.sessionIdByWorkspacePath)) {
+      const key = workspaceRoutePathKey(path);
+      if (!key.trim() || state.sessionIdByWorkspacePath[key] === sessionId) return state;
+      return { sessionIdByWorkspacePath: { ...state.sessionIdByWorkspacePath, [key]: sessionId } };
+    }),
+  unbindWorkspacePath: (path, expectedSessionId) =>
+    set((state) => {
+      const workspacePath = workspaceRoutePathKey(path);
+      const owner = state.sessionIdByWorkspacePath[workspacePath];
+      // 旧 tab 的 cleanup 可晚于新绑定，不能删除同路径另一设备或重连后的 owner。
+      if (!owner || (expectedSessionId && expectedSessionId !== owner)) {
         return state;
       }
 
@@ -101,16 +104,22 @@ export const useRemoteWorkspaceSessionStore = create<RemoteWorkspaceSessionState
         sessionIdByWorkspacePath: nextSessionIdByWorkspacePath,
       };
     }),
-  bindWorkspaceIdentity: (workspaceIdentity, sessionId) =>
-    set((state) => ({
-      sessionIdByWorkspaceIdentity: {
-        ...state.sessionIdByWorkspaceIdentity,
-        [workspaceIdentity]: sessionId,
-      },
-    })),
-  unbindWorkspaceIdentity: (workspaceIdentity) =>
+  bindWorkspaceIdentity: (identity, sessionId) =>
     set((state) => {
-      if (!(workspaceIdentity in state.sessionIdByWorkspaceIdentity)) {
+      const key = identity.trim();
+      if (!key || state.sessionIdByWorkspaceIdentity[key] === sessionId) return state;
+      // 激活旧 tab 的 effect 可能晚于重连。已注销的 session 不能覆盖新 owner。
+      const session = state.sessionsById[sessionId];
+      if (!session || session.sessionId !== sessionId) return state;
+      const attachedIdentity = session.workspaceIdentity?.trim();
+      if (attachedIdentity && attachedIdentity !== key) return state;
+      return { sessionIdByWorkspaceIdentity: { ...state.sessionIdByWorkspaceIdentity, [key]: sessionId } };
+    }),
+  unbindWorkspaceIdentity: (identity, expectedSessionId) =>
+    set((state) => {
+      const workspaceIdentity = identity.trim();
+      const owner = state.sessionIdByWorkspaceIdentity[workspaceIdentity];
+      if (!owner || (expectedSessionId && expectedSessionId !== owner)) {
         return state;
       }
 
@@ -176,16 +185,16 @@ export function bindRemoteWorkspacePath(workspacePath: string, sessionId: string
   useRemoteWorkspaceSessionStore.getState().bindWorkspacePath(workspacePath, sessionId);
 }
 
-export function unbindRemoteWorkspacePath(workspacePath: string): void {
-  useRemoteWorkspaceSessionStore.getState().unbindWorkspacePath(workspacePath);
+export function unbindRemoteWorkspacePath(workspacePath: string, expectedSessionId?: string): void {
+  useRemoteWorkspaceSessionStore.getState().unbindWorkspacePath(workspacePath, expectedSessionId);
 }
 
 export function bindRemoteWorkspaceIdentity(workspaceIdentity: string, sessionId: string): void {
   useRemoteWorkspaceSessionStore.getState().bindWorkspaceIdentity(workspaceIdentity, sessionId);
 }
 
-export function unbindRemoteWorkspaceIdentity(workspaceIdentity: string): void {
-  useRemoteWorkspaceSessionStore.getState().unbindWorkspaceIdentity(workspaceIdentity);
+export function unbindRemoteWorkspaceIdentity(workspaceIdentity: string, expectedSessionId?: string): void {
+  useRemoteWorkspaceSessionStore.getState().unbindWorkspaceIdentity(workspaceIdentity, expectedSessionId);
 }
 
 export function setRemoteWorkspaceConnectionState(
@@ -219,49 +228,28 @@ export function findRemoteWorkspaceSessionIdForAgentService(agentService: object
   return null;
 }
 
-export function getRemoteWorkspaceServicesForPath(workspacePath: string): IServiceAccessor | null {
-  const state = useRemoteWorkspaceSessionStore.getState();
-  const sessionId = state.sessionIdByWorkspacePath[workspacePath];
-  if (!sessionId) {
-    return null;
-  }
-
-  return state.sessionsById[sessionId]?.services ?? null;
+/** 旧入口必须另给连接凭据。即使此刻只有一台设备打开该目录，路径也不能证明调用方归属。 */
+export function getRemoteWorkspaceServicesForPath(
+  workspacePath: string,
+  scope?: Omit<WorkspaceServiceTarget, "workspacePath">,
+): IServiceAccessor | null {
+  return resolveRemoteBinding({ ...scope, workspacePath }, useRemoteWorkspaceSessionStore.getState())?.services ?? null;
 }
 
 export function getRemoteWorkspaceServicesForIdentity(
   workspaceIdentity: string,
 ): IServiceAccessor | null {
-  const state = useRemoteWorkspaceSessionStore.getState();
-  const sessionId = state.sessionIdByWorkspaceIdentity[workspaceIdentity];
-  if (!sessionId) {
-    return null;
-  }
-
-  return state.sessionsById[sessionId]?.services ?? null;
+  return workspaceIdentity.trim() ? resolveRegisteredWorkspaceServices({ workspaceIdentity }) : null;
 }
 
 export function getRegisteredBaseWorkspaceServices(): IServiceAccessor | null {
   return useRemoteWorkspaceSessionStore.getState().baseServices;
 }
 
-export function resolveRegisteredWorkspaceServices(params: {
-  workspacePath?: string;
-  workspaceIdentity?: string;
-}): IServiceAccessor | null {
-  if (params.workspaceIdentity?.trim()) {
-    return (
-      getRemoteWorkspaceServicesForIdentity(params.workspaceIdentity) ??
-      getRegisteredBaseWorkspaceServices()
-    );
-  }
-
-  if (params.workspacePath?.trim()) {
-    return (
-      getRemoteWorkspaceServicesForPath(params.workspacePath) ??
-      getRegisteredBaseWorkspaceServices()
-    );
-  }
-
-  return getRegisteredBaseWorkspaceServices();
+export function resolveRegisteredWorkspaceServices(
+  params: Partial<WorkspaceServiceTarget>,
+): IServiceAccessor | null {
+  const state = useRemoteWorkspaceSessionStore.getState();
+  if (!isRemoteWorkspaceTarget(params)) return state.baseServices;
+  return resolveRemoteBinding(params, state)?.services ?? null;
 }

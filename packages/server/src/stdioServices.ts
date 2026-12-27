@@ -1,5 +1,8 @@
 import {
+  createLocalRuntimeComposition,
   createLocalServices,
+  disposeServiceResources,
+  disposeServiceResourcesAndWait,
   getCredentialsFilePath,
   type ZCodeAgentCommandResolver,
 } from "@zcode/services/node";
@@ -36,29 +39,50 @@ export function resolveRemoteAgentNetworkFromEnv(
   };
 }
 
-export async function createStdioServices(options: CreateStdioServicesOptions) {
+// 只有同一管道的启动参数对象代表同一组合；不能按配置路径或环境复用另一管道的反向频道。
+const stdioHosts = new WeakMap<CreateStdioServicesOptions, ReturnType<typeof createStdioHost>>();
+
+function createStdioHost(options: CreateStdioServicesOptions) {
+  const runtime = createLocalRuntimeComposition({
+    dispose: disposeServiceResources,
+    disposeAndWait: disposeServiceResourcesAndWait,
+  });
   const env = options.env ?? process.env;
   const authorityModeParseResult = parseServiceAuthorityMode(env);
-  const remoteAgentNetwork = resolveRemoteAgentNetworkFromEnv(env);
-  // 旧 stdio 入口也必须在发布 ready 前验证存储，不能在同步到一半时才失败。
-  // cipher 与 createLocalServices 内的凭据服务共用同一路径解析入口。
-  const credentialCipherProvider = await createServerCredentialCipher({
-    filePath: getCredentialsFilePath(),
-    env,
-  });
-  // 远程 Desktop 的呈现能力必须从 stdio 入口收到的 authority mode 进入 Services 推导链。
-  // 测试注入 resolver 只用于在 spawn 前观察最终命令，不改变生产默认 resolver。
-  const services = createLocalServices({
-    credentialCipherProvider,
-    zcodeBuiltinProviderConfigFilePath: options.zcodeBuiltinProviderConfigFilePath,
-    topicResourceRelayChannel: options.topicResourceRelayChannel,
-    serviceAuthorityMode: authorityModeParseResult.mode,
-    zcodeAgentCommandResolver: options.zcodeAgentCommandResolver,
-    remoteAgentNetwork,
-  });
+  const { topicResourceRelayChannel, zcodeBuiltinProviderConfigFilePath, zcodeAgentCommandResolver } = options;
+  const start = runtime.start(async () => {
+    // stdio 没有本机 resident bridge，环境变量不能把独立执行端升格为桌面 owner。
+    const mode = authorityModeParseResult.mode ?? "standalone-server";
+    if (mode === "desktop-local") {
+      throw new Error("Desktop-local execution requires the Desktop Host, not stdio");
+    }
+    const remoteAgentNetwork = resolveRemoteAgentNetworkFromEnv(env);
+    const credentialCipherProvider = await createServerCredentialCipher({
+      filePath: getCredentialsFilePath(),
+      env,
+    });
+    // 工厂中途抛错时由组合根等待工厂自己的回收屏障，不能让入口提前退出或重复释放。
+    return createLocalServices({
+      credentialCipherProvider,
+      zcodeBuiltinProviderConfigFilePath,
+      topicResourceRelayChannel,
+      serviceAuthorityMode: mode,
+      zcodeAgentCommandResolver,
+      remoteAgentNetwork,
+    });
+  }).then((services) => ({ authorityModeParseResult, services }));
+  return { runtime, start };
+}
 
-  return {
-    authorityModeParseResult,
-    services,
-  };
+export function createStdioServices(options: CreateStdioServicesOptions) {
+  let host = stdioHosts.get(options);
+  if (!host) {
+    host = createStdioHost(options);
+    stdioHosts.set(options, host);
+  }
+  // 退出由既有 stdio 入口排空集合；关闭后不得把缓存的成功结果交还给迟到启动。
+  if (host.runtime.state === "ready" && !host.runtime.services) {
+    return Promise.reject(new Error("fault.host.draining"));
+  }
+  return host.start;
 }

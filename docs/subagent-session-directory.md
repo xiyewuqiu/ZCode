@@ -65,6 +65,20 @@ CLI ProductProjection V4 snapshot.subagents
 - 已结束查询响应携带独立查询 `revision`，使用稳定 keyset cursor、每页 20 条、最新优先。
   `snapshot.subagents.childSessionIds` 是当前 branch 的 tab 失效清单，不是第二份展示数据。
 
+## 跨端团队摘要（v4）
+
+```text
+RuntimeTaskRegistry + 校验后的历史关系 → CLI 按当前协调者、分支和成员执行投影
+  → subagents.running[] / ended[] 的可选 team → snapshot 或 state.updated 整键替换
+    ├─ desktop-continuous：同一会话的在线帧
+    └─ web-remote-replayable：同一水位的快照与缺口恢复
+```
+
+- 范围仅限 v4 摘要。冷恢复在 CLI 内部使用目录查询种子，既有 `session/subagents` 严格分页 RPC 不增加 `team`；不得把 v4 摘要原样回填旧响应。
+- `team` 是严格的只读对象，仅含非空 `coordinatorSessionId`、非负整数 `branchGeneration`、非空 `taskId`、`source: "spawned" | "resumed" | "history"` 和非负整数 `ownedTaskCount`。计数来自同一团队快照中归属该成员的任务，不按标题、个人 Todo 或其他执行的同名任务推断。
+- 不传 workspace 路径、报告位置、`executionId`、权限或执行句柄。`taskId` 仅标识关系，不是控制凭证；Stop 仍只认运行项独立的 `stopControl`。历史关系不能恢复写权。没有可靠归属时省略 `team`，不拿旧分支或旧执行补齐。
+- 验收：运行项转结束摘要保留已确认的团队关系但不继承停止句柄；续接、回退、重连后各端以当前投影为准。旧帧缺字段可读，旧消费者可忽略新键；负数、小数、非法来源、缺必填项或夹带额外字段的团队摘要在快照和增量中都拒收。
+
 ## UI 合同
 
 ```text

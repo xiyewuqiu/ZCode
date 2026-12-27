@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { cp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 
 // 随 CLI 内置的技能包（apps/zcode-cli/packages/bundled-skills）。它不是官方插件：不进市场目录、
@@ -18,9 +17,24 @@ export const bundledSkillPackRequiredPaths = [
   "skills/dynamic-workflows/examples.md",
 ];
 
+// 普通 Node 发行物没有 SEA 解压步骤，按同一份必需文件清单在真实入口旁交付技能。
+export async function stageBundledSkillPack({ root, outputDirectory }) {
+  const source = resolve(root, bundledSkillPackRootPath);
+  const target = resolve(outputDirectory, bundledSkillPackRootPath);
+  if (!relative(source, target)) throw new Error(`Cannot overwrite bundled skill source: ${source}`);
+  await assertBundledSkillPack(source);
+  const targetSkills = join(target, bundledSkillPackSkillsDirectory);
+  await rm(targetSkills, { force: true, recursive: true });
+  await cp(join(source, bundledSkillPackSkillsDirectory), targetSkills, {
+    recursive: true,
+    filter: (file) => shouldIncludeFile(relative(source, file)),
+  });
+  await assertBundledSkillPack(target);
+}
+
 export const collectSeaBundledSkillAssets = async ({ root, stagingDirectory }) => {
   const packRoot = resolve(root, bundledSkillPackRootPath);
-  assertBundledSkillPack(packRoot);
+  await assertBundledSkillPack(packRoot);
 
   await rm(stagingDirectory, { force: true, recursive: true });
 
@@ -56,14 +70,14 @@ export const collectSeaBundledSkillAssets = async ({ root, stagingDirectory }) =
   return { assets, manifest };
 };
 
-function assertBundledSkillPack(packRoot) {
-  if (!existsSync(join(packRoot, bundledSkillPackSkillsDirectory))) {
-    throw new Error(`Missing bundled skill pack at ${packRoot}`);
-  }
+async function assertBundledSkillPack(packRoot) {
   for (const relativePath of bundledSkillPackRequiredPaths) {
     const assetPath = join(packRoot, ...relativePath.split("/"));
-    if (!existsSync(assetPath)) {
-      throw new Error(`Missing bundled skill pack required asset at ${assetPath}`);
+    const info = await stat(assetPath).catch((cause) => {
+      throw new Error(`Missing bundled skill pack required asset at ${assetPath}`, { cause });
+    });
+    if (!info.isFile() || !info.size) {
+      throw new Error(`Invalid bundled skill pack required asset at ${assetPath}`);
     }
   }
 }
@@ -81,7 +95,8 @@ async function* walkFiles(directory) {
   }
 }
 
-const shouldIncludeFile = (relativePath) => !relativePath.split(sep).includes(".DS_Store");
+const shouldIncludeFile = (relativePath) =>
+  !relativePath.split(sep).some((part) => [".DS_Store", "node_modules", ".turbo"].includes(part));
 
 const toPosixPath = (value) => value.split(sep).join("/");
 

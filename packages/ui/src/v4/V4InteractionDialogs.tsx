@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { SessionLease } from "@/v4/sessionDataLayer.js";
 import {
   type ZCodeElicitationRequest,
   type ZCodePermissionOption,
@@ -9,7 +10,9 @@ import type { ComposerScope } from "@/v4/composer/composerDraftStore.js";
 import {
   committedPermissionGrantMode,
   permissionGrantMode,
+  type CommandEnvelope,
   type ConversationSnapshot,
+  type PendingInteraction,
 } from "@zcode/shared/zcode-protocol-v4";
 import { ElicitationDialog } from "@/ElicitationDialog.js";
 import { PermissionDialog } from "@/PermissionDialog.js";
@@ -52,9 +55,18 @@ export interface V4InteractionDialogsProps {
   remoteSessionId?: string;
   provider?: ZCodeProvider;
   snapshot: ConversationSnapshot | null;
+  store: SessionLease["store"];
+  subscriptionId: string;
+  canWriteSession: () => boolean;
+  refreshSessionAccess?: () => Promise<void>;
   onCommandSettled?: (commandId: string) => void;
   resolveRecentScope: (sessionId: string) => Promise<ComposerScope>;
   onPlanInteractionAccepted?: (interactionId: string) => void;
+}
+
+function isDialogInteraction(interaction: PendingInteraction): boolean {
+  return interaction.payload.kind === "permission" ||
+    interaction.payload.kind === "userInput" || interaction.payload.kind === "pluginInstall";
 }
 
 export function getCurrentSessionInteractionSnapshot(
@@ -69,7 +81,7 @@ export function resolveV4ElicitationRequest(
   botProgress: ZCodeElicitationRequest | null,
 ): ZCodeElicitationRequest | null {
   // Bugfix：V4 snapshot 只保留原始阻塞请求，Bot 代答后的逐题进度必须覆盖同一 request 的投影。
-  if (projected && botProgress?.requestId === projected.requestId) {
+  if (projected && botProgress?.taskId === projected.taskId && botProgress?.requestId === projected.requestId) {
     return botProgress;
   }
   return projected;
@@ -90,11 +102,55 @@ export function V4InteractionDialogs({
   remoteSessionId,
   provider,
   snapshot,
+  store,
+  subscriptionId,
+  canWriteSession,
+  refreshSessionAccess,
   onCommandSettled,
   onPlanInteractionAccepted,
   resolveRecentScope,
 }: V4InteractionDialogsProps) {
-  const { sendCommand } = useV4Conversation();
+  const { sendCommand: send } = useV4Conversation();
+  const logEpoch = snapshot?.logEpoch;
+  // 连接替换保留历史和稳定 transport。旧对话框的回调不能借它向新 Agent 回答旧请求；
+  // 同时校验已提交的视图、当前订阅和权威 pending，不能只看旧 props 上的 sessionId。
+  const binding = useMemo(
+    () => ({ store, subscriptionId, sessionId, logEpoch, send, canWriteSession }),
+    [store, subscriptionId, sessionId, logEpoch, send, canWriteSession],
+  );
+  const active = useRef<typeof binding | null>(null);
+  useLayoutEffect(() => {
+    active.current = binding;
+    return () => { active.current = null; };
+  }, [binding]);
+  const readCurrent = useCallback(() => {
+    if (active.current !== binding || !binding.canWriteSession()) return null;
+    const live = binding.store.getState();
+    return live.status === "live" && live.projectionReady === true &&
+      live.subscriptionId === binding.subscriptionId &&
+      live.snapshot?.sessionId === binding.sessionId && live.snapshot.logEpoch === binding.logEpoch
+      ? live.snapshot : null;
+  }, [binding]);
+  const sendCommand = useCallback(async (envelope: CommandEnvelope) => {
+    const live = readCurrent();
+    const payload = envelope.payload;
+    const id = payload && typeof payload === "object" && "interactionId" in payload
+      ? payload.interactionId : undefined;
+    if (!live || envelope.sessionId !== live.sessionId ||
+        (id !== undefined && !live.pendingInteractions.some((item) => item.interactionId === id))) {
+      // Settings 的 Hook 审核也会保存此回调；未上行的命令不能进入断线对账。
+      pendingCommandRegistry.rejectCommand(envelope.sessionId, envelope.commandId);
+      throw new Error("session.interaction.stale");
+    }
+    try {
+      const ack = await binding.send(envelope);
+      if (ack.status === "rejected" || ack.status === "failed") void refreshSessionAccess?.();
+      return ack;
+    } catch (error) {
+      void refreshSessionAccess?.();
+      throw error;
+    }
+  }, [binding, readCurrent, refreshSessionAccess]);
   const connectWorkspaceHookCommands = useWorkspaceHookReviewStore((state) => state.connect);
   const disconnectWorkspaceHookCommands = useWorkspaceHookReviewStore((state) => state.disconnect);
   const upsertWorkspaceHookReview = useWorkspaceHookReviewStore((state) => state.upsert);
@@ -112,13 +168,13 @@ export function V4InteractionDialogs({
   // Bug 根因：workspaceHookReview 是 Settings/Hooks 处理的特殊交互，不能由通用 Dialog 渲染；
   // 但它可以和 permission/userInput 共存，固定读取 [0] 会遮挡后续真正需要弹窗的交互。
   // 这里只选择本组件可渲染的首个交互，同时保留 permission/userInput 的队列顺序。
-  const pending =
-    currentSnapshot?.pendingInteractions.find(
-      (interaction) =>
-        interaction.payload.kind === "permission" ||
-        interaction.payload.kind === "userInput" ||
-        interaction.payload.kind === "pluginInstall",
-    ) ?? null;
+  const pending = currentSnapshot?.pendingInteractions.find(isDialogInteraction) ?? null;
+  const canRespond = useCallback((interactionId: string) => {
+    if (!pending || pending.interactionId !== interactionId) return false;
+    const current = readCurrent()?.pendingInteractions.find(isDialogInteraction);
+    return current?.interactionId === interactionId && current.kind === pending.kind &&
+      current.createdAt === pending.createdAt && current.anchorRowId === pending.anchorRowId;
+  }, [pending, readCurrent]);
   const workspaceHookReview = currentSnapshot?.pendingInteractions.find(
     (interaction) => interaction.payload.kind === "workspaceHookReview",
   );
@@ -201,6 +257,9 @@ export function V4InteractionDialogs({
         content?: Record<string, unknown>;
       },
     ) => {
+      if (!canRespond(interactionId)) {
+        return { accepted: false, ackStatus: "stale", committedMode: undefined };
+      }
       const envelope = createCommandEnvelope({
         type: "resolveInteraction",
         sessionId,
@@ -209,20 +268,23 @@ export function V4InteractionDialogs({
       // 权限/freeText/content 不落盘；registry 只持摘要，用于 ACK 丢失后的 query 对账。
       try {
         const mode = permissionGrantMode(answer.optionId);
-        if (mode) {
-          const order = captureRecentOrder();
-          pendingCommandRegistry.record(
-            envelope,
-            { workspace: { workspacePath, workspaceIdentity } },
-            async () => ({
-              order,
-              mode,
-              scope: await resolveRecentScope(sessionId),
-            }),
-          );
-        } else pendingCommandRegistry.record(envelope);
+        const order = mode ? captureRecentOrder() : undefined;
+        // 普通回答也会丢 ACK；摘要缺工作区就不能在重挂后按原 Host 对账。
+        pendingCommandRegistry.record(
+          envelope,
+          { workspace: { workspacePath, workspaceIdentity } },
+          mode && order !== undefined
+            ? async () => ({ order, mode, scope: await resolveRecentScope(sessionId) })
+            : undefined,
+        );
         const ack = await sendCommand(envelope);
         pendingCommandRegistry.applyAck(envelope, ack);
+        // ACK 允许晚于本请求的清场帧；若同名请求已被替换，则不能清理后继表单。
+        const live = readCurrent();
+        const replacement = live?.pendingInteractions.find((item) => item.interactionId === interactionId);
+        if (!live || (replacement && !canRespond(interactionId))) {
+          return { accepted: false, ackStatus: "stale", committedMode: undefined };
+        }
         const accepted =
           ack.status === "accepted" || ack.status === "duplicate" || ack.status === "noop";
         if (!accepted) {
@@ -248,7 +310,9 @@ export function V4InteractionDialogs({
       }
     },
     [
+      canRespond,
       onCommandSettled,
+      readCurrent,
       sendCommand,
       sessionId,
       resolveRecentScope,
@@ -259,6 +323,7 @@ export function V4InteractionDialogs({
 
   const snoozeAutoResolution = useCallback(
     async (interactionId: string) => {
+      if (!canRespond(interactionId)) return false;
       return sendInteractionAutoResolutionSnooze({
         sessionId,
         interactionId,
@@ -267,16 +332,17 @@ export function V4InteractionDialogs({
         onCommandSettled,
       });
     },
-    [onCommandSettled, sendCommand, sessionId],
+    [canRespond, onCommandSettled, sendCommand, sessionId],
   );
 
   const persistElicitationDraft = useCallback(
     (requestId: string, draft: ElicitationFormDraft) => {
+      if (!canRespond(requestId)) return;
       useZCodeSessionStore
         .getState()
         .setTaskElicitationFormDraft(workspacePath, sessionId, requestId, draft, workspaceIdentity);
     },
-    [sessionId, workspaceIdentity, workspacePath],
+    [canRespond, sessionId, workspaceIdentity, workspacePath],
   );
 
   const removeElicitationDraft = useCallback(
@@ -328,13 +394,13 @@ export function V4InteractionDialogs({
     [snoozeAutoResolution],
   );
 
+  const pendingId = pending?.interactionId;
+  const autoResolutionReady = Boolean(pending?.autoResolution);
   useEffect(() => {
     // PermissionRequested 可能先投出 userInput，紧接着 autoResolution durable event 才到。
     // 用户若在这两帧之间完成首个分题操作，先记本地意图，registry 就绪后立即补发一次。
-    if (pending) {
-      void sendSnoozeOnce(pending.interactionId, Boolean(pending.autoResolution));
-    }
-  }, [pending?.autoResolution, pending?.interactionId, sendSnoozeOnce]);
+    if (pendingId) void sendSnoozeOnce(pendingId, autoResolutionReady);
+  }, [autoResolutionReady, pendingId, sendSnoozeOnce]);
 
   if (!pending) {
     return null;
@@ -387,8 +453,8 @@ export function V4InteractionDialogs({
               : intl.formatMessage({ id: "chat.permission.responseFailed" })
             : undefined
         }
-        onRespond={(_requestId, option: ZCodePermissionOption, feedback, content) => {
-          if (permissionResponseFlight.current === pending.interactionId) return;
+        onRespond={(requestId, option: ZCodePermissionOption, feedback, content) => {
+          if (!canRespond(requestId) || permissionResponseFlight.current === pending.interactionId) return;
           const interactionId = pending.interactionId;
           permissionResponseFlight.current = interactionId;
           setPermissionResponse({
@@ -457,7 +523,8 @@ export function V4InteractionDialogs({
               }
             : undefined
         }
-        onRespond={(_requestId, action, content) => {
+        onRespond={(requestId, action, content) => {
+          if (!canRespond(requestId)) return;
           void resolveInteraction(pending.interactionId, {
             action,
             ...(content ? { content } : {}),

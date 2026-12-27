@@ -1,3 +1,5 @@
+import { measuredCacheSample } from "@zcode/contracts";
+import { toTokenUsageInfo } from "../helpers/tool-result.js";
 import { createModelUsageSummaryFromEvents, traceContextToLogContext } from "../deps.js";
 import type { MessageId, MessageWithParts, Model, ModelUsage, TraceContext } from "../deps.js";
 import type { MainTurnCacheHitAggregate, RuntimeModelTextResult } from "../types.js";
@@ -9,10 +11,23 @@ import type { RuntimeMessageEntry } from "../../agent/message-history.js";
 import {
   ModelCacheObservationTracker,
   persistedTokenUsageBaseline,
+  reportedTokenCount,
   type PersistedTokenUsageBaseline,
 } from "../../agent/message-history-usage.js";
 import { SUBAGENT_QUERY_SOURCE } from "../../subagent/runner.js";
 import { recordModelUsageFact } from "./usage-observability.js";
+
+/** 只过滤异常缓存计数，保留独立上报的另一侧及所有非缓存用量。 */
+export function withReportedCacheCounts(usage: ModelUsage): ModelUsage {
+  const { cacheReadTokens, cacheWriteTokens, ...rest } = usage;
+  const read = reportedTokenCount(cacheReadTokens);
+  const write = reportedTokenCount(cacheWriteTokens);
+  return {
+    ...rest,
+    ...(read !== undefined ? { cacheReadTokens: read } : {}),
+    ...(write !== undefined ? { cacheWriteTokens: write } : {}),
+  };
+}
 
 interface RecordMainTurnModelUsageInput {
   assistantMessageId: MessageId;
@@ -26,15 +41,24 @@ interface RecordMainTurnModelUsageInput {
   toolCallCount?: number;
 }
 
-// 每个 runtime 的缓存前缀比对器；只挂在主 turn 的成功请求上，sidecar（compact/title 等）
-// 既不读写这份状态，避免不同 system prompt 的请求互相污染归因。
-const cacheObservationTrackers = new WeakMap<AgentRuntimeInternal, ModelCacheObservationTracker>();
+// 每个 Runtime 只保留最近一个执行身份的比较器；不按模型保留多份旧窗口。
+const cacheObservationTrackers = new WeakMap<AgentRuntimeInternal, {
+  providerId: string;
+  modelId: string;
+  tracker: ModelCacheObservationTracker;
+}>();
+
+/** 仅在成功压缩替换历史后调用；普通轮次也会重建上下文，不能按数组身份重置。 */
+export function resetModelCacheObservation(runtime: AgentRuntimeInternal): void {
+  // 清掉本窗口的观测及比较基线，不影响会话级命中率累计。
+  cacheObservationTrackers.delete(runtime);
+}
 
 /** 最近一次主 turn 请求的缓存观测（只读）；provider 未上报 cache 字段时缺席。 */
 export function lastModelCacheObservation(
   runtime: AgentRuntimeInternal,
 ): Readonly<ZCodeModelCacheObservation> | undefined {
-  return cacheObservationTrackers.get(runtime)?.last;
+  return cacheObservationTrackers.get(runtime)?.tracker.last;
 }
 
 /**
@@ -49,12 +73,15 @@ export function recordModelCacheObservation(
     usage: ModelUsage | undefined;
   },
 ): Readonly<ZCodeModelCacheObservation> | undefined {
-  let tracker = cacheObservationTrackers.get(runtime);
-  if (!tracker) {
-    tracker = new ModelCacheObservationTracker();
-    cacheObservationTrackers.set(runtime, tracker);
+  const { providerId, modelId } = input.cachePrefix;
+  let scope = cacheObservationTrackers.get(runtime);
+  // 指纹包含模型，但缺报时不会推进指纹。若先按缺报返回，A → B（缺报）→ A 会误报同前缀 miss。
+  // 只按请求发起时的执行身份换代，不能用等待响应期间已改变的会话选型。
+  if (!scope || scope.providerId !== providerId || scope.modelId !== modelId) {
+    scope = { providerId, modelId, tracker: new ModelCacheObservationTracker() };
+    cacheObservationTrackers.set(runtime, scope);
   }
-  const observation = tracker.observe(input.cachePrefix, input.usage);
+  const observation = scope.tracker.observe(input.cachePrefix, input.usage);
   if (!observation) return undefined;
 
   runtime.logger?.info("Model prompt cache observed", {
@@ -152,12 +179,9 @@ export function mainTurnCacheHitAggregateFromMessages(input: {
 
       // activeMessages 是 provider/context projection，Compact preserved usage
       // 可能已被清零。active IDs 只决定分支成员，cache aggregate 必须读取持久化原始 tokens。
-      const inputTokens = nonNegativeInteger(message.info.tokens.input) ?? 0;
-      const cacheReadTokens = nonNegativeInteger(message.info.tokens.cache.read) ?? 0;
-      const cacheWriteTokens = nonNegativeInteger(message.info.tokens.cache.write) ?? 0;
-      if (inputTokens <= 0 && cacheReadTokens <= 0 && cacheWriteTokens <= 0) {
-        return aggregate;
-      }
+      const sample = measuredCacheSample(message.info.tokens);
+      if (!sample) return aggregate;
+      const { inputTokens, cacheReadTokens, cacheWriteTokens } = sample;
 
       return {
         requestCount: aggregate.requestCount + 1,
@@ -191,17 +215,11 @@ export function recordMainTurnCacheHitUsage(
       totalInputTokens: number;
     }
   | undefined {
-  if (!usage) {
-    return undefined;
-  }
-  // AI SDK v6 已把 Anthropic cache read/write 并入 inputTokens；
-  // 缓存命中率的分母应使用 total input，不能再把 cache 字段重复加到分母或上下文用量里。
-  const inputTokens = modelUsageInputWindowTokens(usage) ?? 0;
-  const cacheReadTokens = nonNegativeInteger(usage.cacheReadTokens) ?? 0;
-  const cacheWriteTokens = nonNegativeInteger(usage.cacheWriteTokens) ?? 0;
-  if (inputTokens <= 0 && cacheReadTokens <= 0 && cacheWriteTokens <= 0) {
-    return undefined;
-  }
+  // 旧 cacheHit 契约要求完整读写值。缺项补零会制造 0% 命中率并污染后续累计；
+  // 只上报一侧时仍由独立的 cacheObservation 传递，不能按上下文估算规则推断分母。
+  const sample = measuredCacheSample(toTokenUsageInfo(usage));
+  if (!sample) return undefined;
+  const { inputTokens, cacheReadTokens, cacheWriteTokens } = sample;
 
   runtime.mainTurnCacheHitAggregate = {
     requestCount: runtime.mainTurnCacheHitAggregate.requestCount + 1,
@@ -216,50 +234,12 @@ export function recordMainTurnCacheHitUsage(
     inputTokens,
     cacheReadTokens,
     cacheWriteTokens,
-    latestHitRate: inputTokens > 0 ? cacheReadTokens / inputTokens : null,
-    hitRate:
-      aggregate.totalInputTokens > 0
-        ? aggregate.totalCacheReadTokens / aggregate.totalInputTokens
-        : null,
+    // AI SDK v6 的 inputTokens 已含 cache read/write，不重复相加。
+    latestHitRate: cacheReadTokens / inputTokens,
+    hitRate: aggregate.totalCacheReadTokens / aggregate.totalInputTokens,
     hitRateRequestCount: aggregate.requestCount,
     totalInputTokens: aggregate.totalInputTokens,
     totalCacheReadTokens: aggregate.totalCacheReadTokens,
     totalCacheWriteTokens: aggregate.totalCacheWriteTokens,
   };
-}
-
-function modelUsageInputWindowTokens(usage?: ModelUsage): number | undefined {
-  if (!usage) return undefined;
-
-  // core test/runtime 通过包入口解析 @zcode/contracts，新增 contracts helper 在未构建时不可用。
-  // 这里保留同一算法：按 Anthropic 口径把 cache read 并入当前请求的 input window。
-  const inputTokens = positiveInteger(usage.inputTokens);
-  if (inputTokens !== undefined) {
-    // AI SDK v6 的 Anthropic inputTokens 已经是普通输入 + cache read/write 的 total input。
-    // 统一使用 provider 已归一化的 input，避免自动压缩和 UI context meter 重复计算 cache。
-    return inputTokens;
-  }
-
-  const totalTokens = positiveInteger(usage.totalTokens);
-  if (totalTokens !== undefined) {
-    const outputTokens = nonNegativeInteger(usage.outputTokens) ?? 0;
-    return Math.max(0, totalTokens - outputTokens);
-  }
-
-  const cacheTokens =
-    (nonNegativeInteger(usage.cacheReadTokens) ?? 0) +
-    (nonNegativeInteger(usage.cacheWriteTokens) ?? 0);
-  return cacheTokens > 0 ? cacheTokens : undefined;
-}
-
-function positiveInteger(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
-  const integer = Math.floor(value);
-  return integer > 0 ? integer : undefined;
-}
-
-function nonNegativeInteger(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isFinite(value)) return undefined;
-  const integer = Math.floor(value);
-  return integer >= 0 ? integer : undefined;
 }

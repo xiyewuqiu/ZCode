@@ -73,6 +73,7 @@ export default defineConfig({
     "@zcode/rpc",
     "@zcode/services",
     "@zcode/services/node",
+    "@zcode/context-engine",
     "@zcode/client",
   ],
   // ssh2 / node-pty 含 .node native addon，不能被 esbuild 处理。

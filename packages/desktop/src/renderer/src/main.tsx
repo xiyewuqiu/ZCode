@@ -16,7 +16,7 @@ import {
   setStreamClientId,
 } from "@zcode/ui";
 import "@zcode/ui/styles.css";
-import { connectViaMessagePort, createMessagePortServiceConnection } from "@zcode/client";
+import { createMessagePortServiceConnection } from "@zcode/client";
 import {
   InternalChannels,
   DesktopCommandIds,
@@ -31,7 +31,10 @@ import {
 import type { Locale } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import { createDesktopPlatform } from "./desktopPlatform.js";
-import { startPerformanceTimelineCleanup } from "./performanceTimelineCleanup.js";
+import {
+  startPerformanceTimelineCleanup,
+  startRendererPerformance,
+} from "./performanceTimelineCleanup.js";
 import { buildRemoteWorkspaceSessionServicesForRegistration } from "./remoteWorkspaceSessionServices.js";
 import { handleSourceSettingsServicePortMessage } from "./sourceSettingsServicePortBridge.js";
 import {
@@ -45,22 +48,33 @@ type DesktopRendererImportMetaEnv = {
   VITE_ZCODE_E2E_STORE_BRIDGE?: string;
 };
 
-startPerformanceTimelineCleanup();
-
-// T4:renderer bundle 开始执行。同时从 loadURL query 解析 main 注入的 T0-T3。
-const rendererStartedAt = Date.now();
-const launchMarks: LaunchMarks | null = parseLaunchMarks(
-  new URLSearchParams(window.location.search).get(LAUNCH_MARKS_QUERY_KEY),
-);
-(
-  window as Window & {
-    __ZCODE_RENDERER_START__?: number;
-    __ZCODE_LAUNCH_MARKS__?: LaunchMarks | null;
-  }
-).__ZCODE_RENDERER_START__ = rendererStartedAt;
-(window as Window & { __ZCODE_LAUNCH_MARKS__?: LaunchMarks | null }).__ZCODE_LAUNCH_MARKS__ =
-  launchMarks;
-registerE2EStoreBridgesIfEnabled();
+// T4 先于观测器安装。热更新仍属于同一文档，不能改写首次执行和首次 commit 的时间。
+const rendererStart = performance.now();
+const rendererInstalled = Symbol.for("zcode.desktop.renderer.installed");
+const startupWindow = window as Window & {
+  [rendererInstalled]?: { performance: ReturnType<typeof startRendererPerformance> };
+  __ZCODE_RENDERER_START__?: number;
+  __ZCODE_LAUNCH_MARKS__?: (LaunchMarks & { initialWindow: boolean }) | null;
+  __ZCODE_REACT_COMMIT_AT__?: number;
+};
+const rendererStartedAt = (startupWindow.__ZCODE_RENDERER_START__ ??= Date.now());
+const launchQuery = new URLSearchParams(window.location.search);
+// reload 沿用旧 loadURL query；旧文档的 T0–T3 不能用来计算本次启动。
+if (startupWindow.__ZCODE_LAUNCH_MARKS__ === undefined) {
+  const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+  const raw = navigation?.type === "navigate" ? launchQuery.get(LAUNCH_MARKS_QUERY_KEY) : null;
+  const marks = parseLaunchMarks(raw);
+  // 共享解析器只返回校验过的四个时刻；额外只取 Main 明示的首载布尔值，不展开 URL 内容。
+  startupWindow.__ZCODE_LAUNCH_MARKS__ = marks && raw
+    ? Object.freeze({ ...marks, initialWindow: JSON.parse(raw).initialWindow === true })
+    : null;
+}
+// 热替换后的通知组件也要指向原观测器，但不得重建根或再次消费同一 MessagePort。
+const installed = startupWindow[rendererInstalled];
+const appRoot = installed ? undefined : createRoot(document.getElementById("root")!);
+const rendererPerformance = installed
+  ? installed.performance
+  : startRendererPerformance(startupWindow.__ZCODE_LAUNCH_MARKS__, rendererStartedAt, rendererStart, launchQuery);
 
 function registerE2EStoreBridgesIfEnabled() {
   const env = ((import.meta as ImportMeta & { env?: DesktopRendererImportMetaEnv }).env ??
@@ -74,8 +88,8 @@ function registerE2EStoreBridgesIfEnabled() {
   });
 }
 
-// 初始化主题：默认 Zai dark，后续由 useTheme hook 接管
-{
+// 初始化主题：默认 Zai dark，后续由 useTheme hook 接管；热替换不能覆盖运行中的主题。
+if (appRoot) {
   const saved = localStorage.getItem("zcode-theme") || "zai-dark";
   const resolved =
     saved === "system"
@@ -113,13 +127,13 @@ const isLocalDevelopmentRuntime =
   ).__ZCODE_LOCAL_DEVELOPMENT_RUNTIME__ === true;
 
 function readBooleanFlag(name: string, defaultValue: boolean): boolean {
-  const value = new URLSearchParams(window.location.search).get(name);
+  const value = launchQuery.get(name);
   if (value == null) return defaultValue;
   return value !== "false" && value !== "0";
 }
 
 function readStringFlag(name: string): string | undefined {
-  const value = new URLSearchParams(window.location.search).get(name);
+  const value = launchQuery.get(name);
   return value == null || value.trim() === "" ? undefined : value;
 }
 
@@ -131,26 +145,18 @@ const unavailableWorkspacePath = readStringFlag("unavailableWorkspacePath");
 const initialLocaleFlag = readStringFlag("locale");
 const initialLocale: Locale = isLocale(initialLocaleFlag) ? initialLocaleFlag : DEFAULT_LOCALE;
 let baseServicesForRemoteSessions: IServiceAccessor | null = null;
-const pendingRemoteWorkspaceServicePorts: RemoteWorkspaceServicePortRegistration[] = [];
-// 登记对象 → attachment：释放通知只作用于当时那次登记；用 WeakMap 随 session 注销自动回收。
-const remoteSessionAttachmentIds = new WeakMap<object, string>();
+// Main 同一 session 只有最后一代候选可被确认；本地准入前不为已替换的端口创建 SDK 和代理。
+const pendingRemoteWorkspaceServicePorts = new Map<string, RemoteWorkspaceServicePortRegistration>();
+const remoteSessionAttachments = new WeakMap<object, { attachmentId: string; port: MessagePort }>();
 
 const desktopPlatform = createDesktopPlatform({ isLocalDevelopmentRuntime });
 const restartAfterCrash = () =>
   desktopPlatform.executeDesktopCommand(DesktopCommandIds.RestartAfterCrash);
 
-/**
- * 等待 preload 通过 window.postMessage 转发 MessagePort。
- *
- * MessagePort 不能经过 contextBridge（会丢失原生方法），
- * 所以 preload 用 window.postMessage + transfer 把 port 原样传递到 renderer。
- * 本地窗口的 port 来自 utilityProcess，远程窗口也一样，renderer 无需区分。
- */
-// 之前用匿名函数注册 addEventListener("message")，reload/HMR 时会重复注册，
-// 导致多次 createRoot 在同一 DOM 节点上挂载。用 flag 防止重复初始化。
+/** preload 通过 window.postMessage 转移原生 MessagePort；本地服务必须先通过同代准入。 */
 let appInitialized = false;
+let firstStartupStateTimer: number | undefined;
 const databaseStartupAdmission = new DatabaseStartupAdmission();
-const appRoot = createRoot(document.getElementById("root")!);
 const sendStartupControl = (control: DatabaseStartupControl) =>
   window.postMessage({ type: InternalChannels.DatabaseStartupControl, control }, "*");
 function renderDatabaseStartup(): void {
@@ -188,7 +194,7 @@ function enterAppIfPrepared(): void {
   const port = databaseStartupAdmission.takeReadyPort();
   if (port) initializeBusinessRoot(port);
 }
-const firstStartupStateTimer = setTimeout(() => {
+function handleStartupStateTimeout(): void {
   if (databaseStartupAdmission.state) return;
   const now = Date.now();
   databaseStartupAdmission.state = {
@@ -203,15 +209,31 @@ const firstStartupStateTimer = setTimeout(() => {
     disk: [],
   };
   renderDatabaseStartup();
-}, 30_000);
+}
 
 function registerRemoteWorkspaceServicePort(params: RemoteWorkspaceServicePortRegistration) {
+  const current = getRemoteWorkspaceSession(params.sessionId);
+  const attached = current && remoteSessionAttachments.get(current);
+  if (attached?.attachmentId === params.attachmentId) {
+    if (attached.port !== params.port) params.port.close();
+    return;
+  }
   if (!baseServicesForRemoteSessions) {
+    // reload 时远端可先到。Main 已淘汰的候选不能在本地准入后短暂注册、触发订阅再被关闭。
+    const previous = pendingRemoteWorkspaceServicePorts.get(params.sessionId);
+    if (previous?.port === params.port) return;
+    if (previous?.attachmentId === params.attachmentId) {
+      params.port.close();
+      return;
+    }
+    previous?.port.close();
+    pendingRemoteWorkspaceServicePorts.set(params.sessionId, params);
     return;
   }
 
   const remoteConnection = createMessagePortServiceConnection(params.port);
-  const remoteServices = remoteConnection.services;
+  const observation = rendererPerformance?.observeConnection(remoteConnection, params.sessionId);
+  const remoteServices = observation?.services ?? remoteConnection.services;
   const services = buildRemoteWorkspaceSessionServicesForRegistration({
     baseServices: baseServicesForRemoteSessions,
     remoteServices,
@@ -226,10 +248,13 @@ function registerRemoteWorkspaceServicePort(params: RemoteWorkspaceServicePortRe
     ...(params.workspacePurpose ? { workspacePurpose: params.workspacePurpose } : {}),
     target: params.target,
     services,
-    dispose: (reason?: Error) =>
-      remoteConnection.dispose(reason ?? createRemoteWorkspaceDisconnectedError()),
+    dispose: (reason?: Error) => {
+      // 先作废观测代，再让旧端口的在途 RPC 拒绝；换绑不是新会话的失败样本。
+      observation?.dispose();
+      remoteConnection.dispose(reason ?? createRemoteWorkspaceDisconnectedError());
+    },
   };
-  remoteSessionAttachmentIds.set(session, params.attachmentId);
+  remoteSessionAttachments.set(session, { attachmentId: params.attachmentId, port: params.port });
   registerRemoteWorkspaceSession(session);
   // canonical workspace bind 会换代 remote-scoped port。
   // 只有 store 已注册新 services 后才能确认 ready，bind IPC 返回后的调用方才可重新读取并使用新代 services。
@@ -237,90 +262,89 @@ function registerRemoteWorkspaceServicePort(params: RemoteWorkspaceServicePortRe
 }
 
 function releaseRemoteWorkspaceServicePort(params: { attachmentId: string; sessionId: string }) {
+  const pending = pendingRemoteWorkspaceServicePorts.get(params.sessionId);
+  if (pending?.attachmentId === params.attachmentId) {
+    pendingRemoteWorkspaceServicePorts.delete(params.sessionId);
+    pending.port.close();
+    return;
+  }
   const session = getRemoteWorkspaceSession(params.sessionId);
   // 只释放通知所指的那次登记；同一 session 已被后续 attachment 覆盖时不受影响。
-  if (session && remoteSessionAttachmentIds.get(session) === params.attachmentId) {
+  if (session && remoteSessionAttachments.get(session)?.attachmentId === params.attachmentId) {
     unregisterRemoteWorkspaceSession(params.sessionId);
   }
 }
 
 function flushPendingRemoteWorkspaceServicePorts(): void {
-  if (!baseServicesForRemoteSessions || pendingRemoteWorkspaceServicePorts.length === 0) {
-    return;
-  }
-
-  const pending = pendingRemoteWorkspaceServicePorts.splice(0);
-  for (const entry of pending) {
+  for (const [id, entry] of pendingRemoteWorkspaceServicePorts) {
+    pendingRemoteWorkspaceServicePorts.delete(id);
     registerRemoteWorkspaceServicePort(entry);
   }
 }
 
-function StartupReadyNotifier() {
+function StartupReadyNotifier({ business = false }: { business?: boolean }) {
   useEffect(() => {
-    // T5:React 首次 commit。供启动分阶段耗时计算 react_commit 段。
-    (window as Window & { __ZCODE_REACT_COMMIT_AT__?: number }).__ZCODE_REACT_COMMIT_AT__ =
-      Date.now();
-    // HTML 启动壳的弹出动画结束时，React 首屏可能还没 commit，直接移除壳会露出空白。
-    // 这里在 React commit 后通知 index.html，再由启动壳统一判断动画和 React ready 两个条件后退场。
-    window.dispatchEvent(new Event("zcode-react-startup-ready"));
-  }, []);
+    // 直接记录 effect 入口：壳的全局事件可被重复派发，且其同步监听耗时不属于 React 提交。
+    rendererPerformance?.reactCommitted(business);
+    if (startupWindow.__ZCODE_REACT_COMMIT_AT__ === undefined) {
+      startupWindow.__ZCODE_REACT_COMMIT_AT__ = Date.now();
+      window.dispatchEvent(new Event("zcode-react-startup-ready"));
+    }
+  }, [business]);
 
   return null;
 }
 
 function handleServicePortMessage(event: MessageEvent): void {
-  if (event.source === window && event.data?.type === InternalChannels.DatabaseStartupState) {
-    const result = databaseStartupStateSchema.safeParse(event.data.state);
-    if (!result.success || appInitialized) return;
-    const next = result.data;
-    if (!databaseStartupAdmission.acceptState(next)) return;
-    if (firstStartupStateTimer) clearTimeout(firstStartupStateTimer);
-    renderDatabaseStartup();
-    enterAppIfPrepared();
-    return;
-  }
-
-  if (event.data === InternalChannels.TaskNotificationSound) {
+  const data = event.data;
+  if (data === InternalChannels.TaskNotificationSound) {
     void playTaskNotificationSound();
     return;
   }
 
-  if (handleSourceSettingsServicePortMessage(event)) return;
-
-  const remoteWorkspacePort = parseRemoteWorkspaceServicePortMessage(event);
-  if (remoteWorkspacePort) {
-    if (!baseServicesForRemoteSessions) {
-      // renderer reload 时 main 可能先补投 remote port，再投本地 ServicePort。
-      // 早到的 remote port 不能直接丢弃，否则 SSH host 仍存活但 UI 会进入断连代理。
-      pendingRemoteWorkspaceServicePorts.push(remoteWorkspacePort);
+  // 窗口还接收大量无关消息。先按通道分派，不让每条消息都走一遍所有端口解析器。
+  switch (data?.type) {
+    case InternalChannels.SourceSettingsServicePort:
+      handleSourceSettingsServicePortMessage(event);
+      return;
+    case InternalChannels.ScopedServicePort: {
+      const port = parseRemoteWorkspaceServicePortMessage(event);
+      if (port) registerRemoteWorkspaceServicePort(port);
       return;
     }
-
-    registerRemoteWorkspaceServicePort(remoteWorkspacePort);
-    return;
+    case InternalChannels.ScopedServicePortReleased: {
+      const released = parseRemoteWorkspaceServicePortReleasedMessage(event);
+      if (released) releaseRemoteWorkspaceServicePort(released);
+      return;
+    }
+    case InternalChannels.DatabaseStartupState: {
+      if (event.source !== window || appInitialized) return;
+      const result = databaseStartupStateSchema.safeParse(data.state);
+      if (!result.success || !databaseStartupAdmission.acceptState(result.data)) return;
+      if (firstStartupStateTimer !== undefined) {
+        window.clearTimeout(firstStartupStateTimer);
+        firstStartupStateTimer = undefined;
+      }
+      // 端口先到时这一轮就能挂业务根，不再为即将被覆盖的数据库页排一次 render。
+      enterAppIfPrepared();
+      if (!appInitialized) renderDatabaseStartup();
+      return;
+    }
+    case InternalChannels.ServicePort: {
+      if (event.source !== window || appInitialized) return;
+      const port = event.ports[0];
+      if (!port) return;
+      databaseStartupAdmission.acceptPort({ databaseStartupId: data.databaseStartupId }, port);
+      enterAppIfPrepared();
+      return;
+    }
   }
-
-  const releasedRemoteWorkspacePort = parseRemoteWorkspaceServicePortReleasedMessage(event);
-  if (releasedRemoteWorkspacePort) {
-    releaseRemoteWorkspaceServicePort(releasedRemoteWorkspacePort);
-    return;
-  }
-
-  if (
-    event.source !== window ||
-    event.data?.type !== InternalChannels.ServicePort ||
-    appInitialized
-  )
-    return;
-  const port = event.ports[0];
-  if (!port) return;
-  databaseStartupAdmission.acceptPort({ databaseStartupId: event.data.databaseStartupId }, port);
-  enterAppIfPrepared();
 }
 
 function initializeBusinessRoot(port: MessagePort): void {
   appInitialized = true;
-  const services = connectViaMessagePort(port, {
+  // 与 connectViaMessagePort 使用同一路径，保留连接实例供观测器识别关闭后迟到的回执。
+  const localConnection = createMessagePortServiceConnection(port, {
     sourceServerManagementService: true,
     deviceSyncStateService: true,
     managedWorktreeService: true,
@@ -328,6 +352,8 @@ function initializeBusinessRoot(port: MessagePort): void {
     // 扩展门面只在桌面本机 Host 注册（docs/plugins/extension-host.md）。
     extensionsService: true,
   });
+  rendererPerformance?.hostAttached(localConnection);
+  const services = rendererPerformance?.observeConnection(localConnection).services ?? localConnection.services;
   baseServicesForRemoteSessions = services;
   registerBaseWorkspaceServices(services);
   flushPendingRemoteWorkspaceServicePorts();
@@ -348,7 +374,7 @@ function initializeBusinessRoot(port: MessagePort): void {
         broadcastService={services.broadcastService}
         resolveSystemLocale={desktopPlatform.getSystemLocale}
       >
-        <StartupReadyNotifier />
+        <StartupReadyNotifier business />
         <Root
           services={services}
           platform={desktopPlatform}
@@ -369,6 +395,18 @@ function initializeBusinessRoot(port: MessagePort): void {
   );
 }
 
-window.addEventListener("message", handleServicePortMessage);
-renderDatabaseStartup();
-sendStartupControl({ action: "snapshot" });
+if (appRoot) {
+  startupWindow[rendererInstalled] = { performance: rendererPerformance };
+  if (rendererPerformance) startPerformanceTimelineCleanup();
+  registerE2EStoreBridgesIfEnabled();
+  firstStartupStateTimer = window.setTimeout(handleStartupStateTimeout, 30_000);
+  window.addEventListener("message", handleServicePortMessage);
+  window.addEventListener("pagehide", () => {
+    window.removeEventListener("message", handleServicePortMessage);
+    window.clearTimeout(firstStartupStateTimer);
+    for (const entry of pendingRemoteWorkspaceServicePorts.values()) entry.port.close();
+    pendingRemoteWorkspaceServicePorts.clear();
+  }, { once: true });
+  renderDatabaseStartup();
+  sendStartupControl({ action: "snapshot" });
+}

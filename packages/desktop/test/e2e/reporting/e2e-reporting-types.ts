@@ -1,3 +1,19 @@
+import type { ConversationOpenTiming } from "@zcode/shared/zcode-protocol-v4";
+
+export interface RendererPerformanceSample {
+  version: 1;
+  timeOrigin: number;
+  startup: Record<string, number>;
+  sessionAttach: Array<{
+    sequence: number;
+    durationMs: number;
+    scope: "local" | "remote";
+    status: "ack" | "failed";
+    mode?: "snapshot" | "resume";
+    openTiming?: ConversationOpenTiming;
+  }>;
+}
+
 export interface ProcessMetricSample {
   capturedAt: string;
   workerId: string;
@@ -5,10 +21,9 @@ export interface ProcessMetricSample {
   mainPid: number;
   windows: Array<{
     id: number;
-    title: string;
     visible: boolean;
-    url: string;
     pid: number;
+    rendererPerformance?: RendererPerformanceSample;
   }>;
   metrics: Array<{
     pid: number;

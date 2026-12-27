@@ -6,7 +6,19 @@ import type {
   RemoteTargetSnapshot,
   RemoteWorkspaceSessionEntry,
 } from "@zcode/shared";
-import { buildServerRemoteWorkspaceIdentity, parseRemoteWorkspaceIdentity } from "@zcode/shared";
+import {
+  buildRemoteWorkspaceIdentity,
+  buildServerRemoteWorkspaceIdentity,
+  parseRemoteWorkspaceIdentity,
+  resolveWorkspaceKey,
+  workspaceRoutePathKey,
+} from "@zcode/shared";
+import {
+  isRemoteWorkspaceTarget,
+  sameRemoteRoute,
+  workspaceIdentityForRemoteTarget,
+} from "./workspaceServiceResolver.js";
+export { buildRemoteWorkspaceIdentity };
 import type { WindowTabState } from "@/store/tabStore.js";
 import { isWorkspaceTab } from "@/store/tabStore.js";
 
@@ -66,9 +78,11 @@ export function getWorkspaceDisplayLabel(workspacePath: string): string {
 export function hasRemoteWorkspaceIdentity(entry: {
   remoteSessionId?: string;
   remoteTarget?: RemoteTarget;
+  remoteHistoryId?: string;
+  sourceServerId?: string;
   workspaceIdentity?: string;
 }): boolean {
-  return Boolean(entry.remoteSessionId || entry.remoteTarget || entry.workspaceIdentity);
+  return isRemoteWorkspaceTarget(entry);
 }
 
 export function isSshRemoteWorkspaceIdentity(workspaceIdentity?: string | null): boolean {
@@ -148,73 +162,20 @@ export function formatRemoteWorkspaceDisplayLabel(
   return label;
 }
 
-function normalizeWorkspacePathForIdentity(path: string): string {
-  // 远程目录可能出现符号链接别名（例如 /dev 与 /home/dev）。
-  // 身份计算前统一做分隔符归一化与收尾斜杠清理，避免同一路径文本噪声导致身份漂移。
-  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
-  return normalized.length > 0 ? normalized : "/";
-}
-
-function getRemoteWorkspaceAuthorityKey(target: RemoteTarget | RemoteTargetSnapshot): string {
-  switch (target.kind) {
-    case "ssh": {
-      const normalizedHost = target.host.trim().toLowerCase();
-      const normalizedUsername = target.username.trim();
-      const normalizedPort = target.port ?? 22;
-      return ["ssh", normalizedHost, normalizedPort, normalizedUsername].join(":");
-    }
-    case "wsl": {
-      // WSL 默认用户与 root/其他显式用户的文件权限边界不同，
-      // workspace identity 必须区分显式 user，避免 session、缓存和队列串用。
-      const user = getWslRemoteTargetUser(target);
-      const base = ["wsl", target.distro ?? "default"];
-      return user ? [...base, user].join(":") : base.join(":");
-    }
-    case "docker":
-      return ["docker", target.container].join(":");
-    case "server": {
-      const identity = buildServerRemoteWorkspaceIdentity({
-        serverId: getServerRemoteTargetIdentityId(target),
-        workspacePath: "/",
-      });
-      return identity.slice("remote:".length, -":/".length);
-    }
-  }
-}
-
-export function buildRemoteWorkspaceIdentity(
-  workspacePath: string,
-  target: RemoteTarget | RemoteTargetSnapshot,
-): string {
-  if (target.kind === "server") {
-    return buildServerRemoteWorkspaceIdentity({
-      serverId: getServerRemoteTargetIdentityId(target),
-      workspacePath,
-    });
-  }
-
-  const authority = getRemoteWorkspaceAuthorityKey(target);
-  const normalizedPath = normalizeWorkspacePathForIdentity(workspacePath);
-  return `remote:${authority}:${normalizedPath}`;
-}
-
-function getServerRemoteTargetIdentityId(
-  target: Extract<RemoteTarget | RemoteTargetSnapshot, { kind: "server" }>,
-): string {
-  return target.serverId?.trim() || target.name?.trim() || formatServerRemoteTargetHost(target);
-}
-
+// 历史快照和在线 Target 共用 shared 构造器；两套路径归一规则会让同一目录产生不同路由键。
 export function resolveRemoteWorkspaceSessionIdentity(
   entry: Pick<RemoteWorkspaceSessionEntry, "workspacePath" | "target" | "workspaceIdentity">,
 ): string {
-  return entry.workspaceIdentity || buildRemoteWorkspaceIdentity(entry.workspacePath, entry.target);
+  return entry.workspaceIdentity?.trim() || buildRemoteWorkspaceIdentity(entry.workspacePath, entry.target).trim();
 }
 
 export function buildWorkspaceSessionKey(entry: {
   workspacePath: string;
   workspaceIdentity?: string;
-}): string {
-  return entry.workspaceIdentity?.trim() || entry.workspacePath;
+} | RemoteWorkspaceSessionEntry): string {
+  // 老版本远端快照可能只有 target。先按明确线路补回身份，不能把多台设备合并到裸路径键。
+  if ("kind" in entry && entry.kind === "remote") return resolveRemoteWorkspaceSessionIdentity(entry);
+  return resolveWorkspaceKey(entry);
 }
 
 function normalizeOptionalPath(path: string | undefined): string | undefined {
@@ -228,20 +189,24 @@ export function findMatchingRemoteWorkspaceSessionEntry(
   target: RemoteTarget | RemoteTargetSnapshot,
   preferredWorkspaceIdentity?: string,
 ): RemoteWorkspaceSessionEntry | null {
-  const preferredWorkspaceKey = preferredWorkspaceIdentity?.trim();
-  if (preferredWorkspaceKey) {
-    const preferred = sessions.find(
-      (entry) =>
-        entry.workspacePath === workspacePath &&
-        buildWorkspaceSessionKey(entry) === preferredWorkspaceKey,
-    );
-    if (preferred) return preferred;
+  if (!workspacePath.trim()) return null;
+  const preferred = preferredWorkspaceIdentity?.trim();
+  const pathKey = workspaceRoutePathKey(workspacePath);
+  // 历史中的项目身份和实际目录不是一回事；同一项目的另一 worktree 不得继承本次快照。
+  const candidates = sessions.filter((entry) => workspaceRoutePathKey(entry.workspacePath) === pathKey);
+  if (preferred) {
+    const exact = candidates.find((entry) => resolveRemoteWorkspaceSessionIdentity(entry) === preferred);
+    if (exact) return exact;
+    // 只允许 Host 绑定后的稳定 Source 接管旧线路条目，不能把另一条稳定 Source 记录当成别名。
+    if (!parseRemoteWorkspaceIdentity(preferred)?.sourceServerId) return null;
   }
-  const workspaceIdentity = buildRemoteWorkspaceIdentity(workspacePath, target);
-  return (
-    sessions.find((entry) => resolveRemoteWorkspaceSessionIdentity(entry) === workspaceIdentity) ??
-    null
-  );
+  const legacy = workspaceIdentityForRemoteTarget(workspacePath, undefined, target);
+  if (!legacy || (preferred && target.kind === "server" && target.serverId?.trim())) return null;
+  return candidates.find((entry) =>
+    resolveRemoteWorkspaceSessionIdentity(entry) === legacy &&
+    (!preferred || (sameRemoteRoute(entry.target, target) &&
+      !(entry.target.kind === "server" && entry.workspaceIdentity?.trim()))),
+  ) ?? null;
 }
 
 export function createRemoteTargetSnapshot(
@@ -405,18 +370,17 @@ export function buildRemoteWorkspaceSessionMutation(params: {
   lastConnectionErrorCode?: string;
   touchOpenedAt: boolean;
 }): RemoteWorkspaceSessionMutation {
-  const currentEntry =
-    findMatchingRemoteWorkspaceSessionEntry(
-      params.remoteSessions,
-      params.workspacePath,
-      params.target,
-      params.workspaceIdentity,
-    ) ?? null;
-  const resolvedWorkspaceIdentity =
-    params.workspaceIdentity ??
-    currentEntry?.workspaceIdentity ??
-    buildRemoteWorkspaceIdentity(params.workspacePath, params.target);
-  const workspaceKey = resolvedWorkspaceIdentity?.trim() || params.workspacePath;
+  const currentEntry = findMatchingRemoteWorkspaceSessionEntry(
+    params.remoteSessions,
+    params.workspacePath,
+    params.target,
+    params.workspaceIdentity,
+  );
+  const workspaceKey = resolveRemoteWorkspaceSessionIdentity({
+    workspacePath: params.workspacePath,
+    workspaceIdentity: params.workspaceIdentity?.trim() || currentEntry?.workspaceIdentity,
+    target: params.target,
+  });
   const nextSnapshot =
     params.lastConnectionStatus === "failed" && currentEntry
       ? currentEntry.target
@@ -442,7 +406,7 @@ export function buildRemoteWorkspaceSessionMutation(params: {
     // Bugfix: filesystem MCP 同步需要用“本机 workspace -> 远端 workspace”映射。
     // 远端历史之前只保存远端路径，已连接后的 Settings/Header 入口无法再恢复本机基准路径。
     ...(localWorkspacePath ? { localWorkspacePath } : {}),
-    workspaceIdentity: resolvedWorkspaceIdentity,
+    workspaceIdentity: workspaceKey,
     target: nextSnapshot,
     lastOpenedAt: params.touchOpenedAt ? Date.now() : (currentEntry?.lastOpenedAt ?? Date.now()),
     lastConnectionStatus: params.lastConnectionStatus,

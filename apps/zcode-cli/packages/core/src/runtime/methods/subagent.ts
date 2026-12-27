@@ -4,14 +4,10 @@ import {
   SESSION_ENTRY_MODEL_SELECTION,
   SessionEventType,
   SkillNotFoundError,
+  createSessionEvent,
   parseModelSelectionValue,
 } from "@zcode/contracts";
-import type {
-  CollaborationMode,
-  SessionEvent,
-  SubagentRunOptions,
-  WorkspaceId,
-} from "@zcode/contracts";
+import type { CollaborationMode, SessionEvent, SubagentRunOptions } from "@zcode/contracts";
 import { inheritPermissionMode, restrictPermissionMode } from "@zcode/contracts";
 import {
   defaultScheduler,
@@ -37,8 +33,11 @@ import { AgentRuntime } from "../agent-runtime.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { cloneModelSelection } from "../model-selection.js";
 import { resolveSubagentSelection } from "../helpers/subagent-selection.js";
+import { resolveRuntimeWorkspaceIdentity } from "../helpers/runtime-tools.js";
 import type { AgentRuntimeDeps } from "../types.js";
 import { toMcpToolName } from "../../mcp/index.js";
+import { isPersistedTeamChild, RuntimeAgentTeam } from "../../subagent/runtime-task-registry.js";
+import { readSubagentRunMetadata } from "../../subagent/runner.js";
 import { createSubagentMessageSink } from "../../subagent/message-steering.js";
 import {
   childRunResult,
@@ -47,7 +46,7 @@ import {
   waitForChildRunEnd,
   type ChildRunEnd,
 } from "../../subagent/child-run-end.js";
-import { runningBackgroundRuntimeTasks } from "../../runtime-task/registry.js";
+import { runningBackgroundRuntimeTasks, sameAgentTeamCoordinator } from "../../runtime-task/registry.js";
 import { latestAnnouncedEnvironment } from "./context-refresh.js";
 import {
   extractRequiredMcpServerNames,
@@ -87,11 +86,38 @@ export function createDefaultSubagentPort(
     return undefined;
   }
 
-  const ownedRuntimes = new Set<AgentRuntime>();
-  return createExploreSubagentPort({
+  // 清理句柄只带创建时的代际，不把枚举时的父分支或连接补给旧 child。
+  const ownedRuntimes = new Map<AgentRuntime, ReturnType<RuntimeAgentTeam["captureExecution"]>>();
+  const coordinator = () => ({
+    sessionId: this.sessionId,
+    branchGeneration: this.branchGeneration,
+    workspaceIdentity: resolveRuntimeWorkspaceIdentity(this.config) ??
+      this.config.workspacePath ?? this.workspaceRoot,
+    remoteSessionId: this.config.remoteSessionId,
+  });
+  const team = new RuntimeAgentTeam({
+    registry: this.runtimeTaskRegistry,
+    historyStore: deps.sessionStore,
+    coordinator,
+    children: function* () {
+      for (const [runtime, delegation] of ownedRuntimes) {
+        const child = runtime as unknown as AgentRuntimeInternal;
+        yield {
+          sessionId: child.sessionId,
+          branchGeneration: child.branchGeneration,
+          registry: child.runtimeTaskRegistry,
+          executionId: delegation.executionId,
+          delegation,
+        };
+      }
+    },
+    transcript: () => this.transcriptAgentOutputFiles,
+    readMetadata: readSubagentRunMetadata,
+  });
+  const port = createExploreSubagentPort({
     closeOwnedRuntimes: async () => {
       const results = await Promise.allSettled(
-        [...ownedRuntimes].map(async (runtime) => {
+        [...ownedRuntimes.keys()].map(async (runtime) => {
           await runtime.close();
           ownedRuntimes.delete(runtime);
         }),
@@ -99,15 +125,20 @@ export function createDefaultSubagentPort(
       const errors = results.flatMap((result) =>
         result.status === "rejected" ? [result.reason] : [],
       );
+      // 仅由上面成功关闭的实例逐一撤销；批次开始后登记的句柄和失败句柄都要留给 owner。
       if (errors.length) throw new AggregateError(errors, "Subagent runtimes cleanup failed");
-      ownedRuntimes.clear();
     },
     logger: this.logger,
     inactivityTimeoutMs: this.config.subagents?.inactivityTimeoutMs,
     autoBackgroundMs: this.config.subagents?.autoBackgroundMs,
     outputRootDir: this.config.subagents?.outputRootDir,
-    readChildSessionUpdatedAt: async (childSessionId) =>
-      (await this.sessionStore?.getSession(childSessionId))?.time.updated,
+    readChildSessionUpdatedAt: async (childSessionId) => {
+      // 复用 runner 已有读取。metadata 中写了父 ID 仍不能把另一父会话的 child 当成本团队续接。
+      const owner = coordinator();
+      const child = await this.sessionStore?.getSession(childSessionId);
+      if (!sameAgentTeamCoordinator(owner, coordinator())) return undefined;
+      return isPersistedTeamChild(owner, childSessionId, child) ? child.time.updated : undefined;
+    },
     // 完成交接（Wave 1.2）读 child 会话自己的 todo 列表：session store 是唯一事实源，不另建车道存储。
     readChildSessionTodos: async (childSessionId) =>
       this.sessionStore?.readTodos({ sessionID: childSessionId }),
@@ -118,7 +149,7 @@ export function createDefaultSubagentPort(
     runtimeTaskRegistry: this.runtimeTaskRegistry,
     emitParentEvent: async (event, traceContext) => {
       if (isStaleBranchRuntimeTaskEvent(this, event)) return;
-      await this.appendEvent(event, traceContext);
+      await this.appendEvent(team.withEventFact(event), traceContext);
     },
     enqueueParentTaskNotification: (notification) => {
       this.enqueueBackgroundTaskNotification({
@@ -135,6 +166,7 @@ export function createDefaultSubagentPort(
       });
     },
     runExploreAgent: async (request, options) => {
+      const execution = team.captureExecution(request);
       const offPeak = getOffPeakExecution(this);
       const childBinding = offPeak?.createChildBinding();
       if (offPeak && !offPeak.lifecycle.terminal) {
@@ -289,7 +321,25 @@ export function createDefaultSubagentPort(
           target.selection.options?.reasoningLevel === childSelection.options?.reasoningLevel
             ? childModel
             : baseChildModelFactory(target);
-        const parentToolCallId = traceStringAttribute(request.traceContext, "parentToolCallId");
+        // 异步准备结束后再从登记表取关系，避免沿用 trace 上继承的调用身份，或让已撤销的执行接管子会话。
+        const member = team.requireActiveMember(execution);
+        // close 失败后旧 promise 已结束，但真实句柄仍归 owner；不能在同一 child 上再启动一个写入者。
+        if (request.resumeFromStore) {
+          for (const retained of ownedRuntimes.values()) {
+            if (retained.sessionId === member.childSessionId) {
+              throw new Error("Cannot resume subagent while its previous runtime still owns the child session");
+            }
+          }
+        }
+        const origin = {
+          agentId: member.agentId,
+          agentType: member.agentType,
+          childSessionId: member.childSessionId,
+          description: request.description,
+          parentSessionId: member.parentSessionId,
+          parentToolCallId: member.parentToolCallId,
+          parentTurnId: member.parentTurnId,
+        };
         // 对外交互端口（permission broker + provider runtime headers）：与 dwf actor、legacy
         // workflow child 共用同一条派生，路由身份统一落到本 runtime 的会话。
         const childClientPorts = deriveChildClientPorts(
@@ -299,17 +349,7 @@ export function createDefaultSubagentPort(
               ? {}
               : { providerRuntimeHeadersPort: this.providerRuntimeHeadersPort }),
           },
-          {
-            agentId: request.agentId,
-            agentType: request.agentType,
-            childSessionId: request.sessionId,
-            description: request.description,
-            parentSessionId: this.sessionId,
-            parentToolCallId,
-            ...(request.traceContext.turnId === undefined
-              ? {}
-              : { parentTurnId: request.traceContext.turnId }),
-          },
+          origin,
         );
         // Browser Use：子代理与当前对话共用 tab（tabOwner: "parent"），用户能在面板里看到它开的 tab，
         // 它也能看到对话里已有的 tab；workspace / clientMode 经 forChildSession 登记回父会话解析。
@@ -332,7 +372,10 @@ export function createDefaultSubagentPort(
         let sessionReadyNotified = false;
         const notifySessionReady = async () => {
           if (sessionReadyNotified) return;
+          // 持久化和发布都可能让出控制权，旧执行不得发布就绪或继续安装交互端口。
+          team.requireActiveMember(execution);
           await request.onSessionReady?.();
+          team.requireActiveMember(execution);
           sessionReadyNotified = true;
         };
         this.logger?.debug("Starting subagent child runtime", {
@@ -353,9 +396,11 @@ export function createDefaultSubagentPort(
             workingDirectory: request.workingDirectory,
             // Bash cd 只改变执行 cwd；若丢失绑定身份，child 会落到另一个 workspace，重启后无法打开。
             workspacePath: this.config.workspacePath ?? request.workspaceRoot,
-            workspaceIdentity:
-              this.config.workspaceIdentity ??
-              (this.config.memory?.workspaceIdentity?.trim() as WorkspaceId | undefined),
+            workspaceIdentity: resolveRuntimeWorkspaceIdentity(this.config),
+            // 子 runtime 必须沿用父 runtime 的索引根和远端连接身份；漏传会让写工具
+            // 回填时按当前进程环境重新解析，跨 Host/远端同路径可能命中另一份索引库。
+            contextIndexRoot: this.config.contextIndexRoot,
+            remoteSessionId: this.config.remoteSessionId,
             workspaceKey: this.config.workspaceKey,
             // 执行模型只由 child Active Model 投影进 Context；envInfo 不保存第二份模型事实。
             envInfo: childRuntimeEnvInfo,
@@ -373,6 +418,8 @@ export function createDefaultSubagentPort(
             currentDate: this.contextSourceSnapshot?.currentDate ?? this.config.currentDate,
             subagentContext: {
               agentPrompt: agentPrompt ?? "",
+              // 父会话 cd 不改变工作区索引；用真实 worktree 根，不能拿 cwd 或项目 key 查开关。
+              indexWorkspaceRoot: request.workspaceRoot,
               ...(agentsMdInstructions ? { userInstructions: agentsMdInstructions } : {}),
             },
             agentName: `zcode-${request.agentType}`,
@@ -433,11 +480,15 @@ export function createDefaultSubagentPort(
               ? {}
               : { browserControlPort: childBrowserControlPort }),
             coordinatorResponsePort: createCoordinatorResponsePort({
-              agentId: request.agentId,
-              agentType: request.agentType,
-              childSessionId: request.sessionId,
-              parentToolCallId,
-              enqueue: (input) => this.enqueueSubagentMessage(input),
+              agentId: member.agentId,
+              agentType: member.agentType,
+              childSessionId: member.childSessionId,
+              parentToolCallId: member.parentToolCallId,
+              enqueue: (input) => {
+                // SendMessage 续接会沿用 agentId 和 childSessionId。旧执行回信必须在同步入队前失败，不能假确认。
+                team.requireActiveMember(execution);
+                return this.enqueueSubagentMessage(input);
+              },
             }),
             // 修复原因：Explore 曾新建默认配置的权限服务，父会话的 allowedTools、disallowedTools 和
             // 会话内授权都不生效。所有子会话（含 Explore）都继承父会话的权限服务。
@@ -465,6 +516,8 @@ export function createDefaultSubagentPort(
                   if (event.type === SessionEventType.TurnError)
                     turnError ??= errorFromTurnErrorEvent(event);
                 }
+                // 账本已写入；外部订阅按 childSessionId 路由，重用该 ID 后不能再转发上次执行的迟到事件。
+                if (event.sessionId !== member.childSessionId || !team.executionMember(execution)) return;
                 noteSubagentActivity(
                   this.runtimeTaskRegistry,
                   request.agentId,
@@ -481,15 +534,30 @@ export function createDefaultSubagentPort(
                   ...request.traceContext,
                   sessionId: request.sessionId,
                 });
+                // 转发 raw 事件期间可能 rewind 或续接。重读归属和后台标记；同执行的停止清理仍需镜像。
+                const current = team.executionMember(execution);
+                if (!current) return;
+                if (
+                  event.type === SessionEventType.BackgroundTaskStarted ||
+                  event.type === SessionEventType.BackgroundTaskCompleted
+                ) {
+                  // 工具结果发出后 tracker 才登记工作。只镜像归属变化，不把 child 的 Bash 等注册为父任务，
+                  // 也不转发命令、输出或交互能力；无正文的 SubagentMessage 不追加时间线文本。
+                  if (current.status !== "running" || !sessionReadyNotified) return;
+                  const change = createSessionEvent(SessionEventType.SubagentMessage, this.sessionId, {
+                    agentId: current.agentId,
+                    childSessionId: current.childSessionId,
+                    executionId: current.executionId,
+                  }, { traceId: event.traceId, turnId: current.parentTurnId });
+                  await this.notifyEventSinks(team.withEventFact(change), {
+                    ...request.traceContext,
+                    sessionId: this.sessionId,
+                  });
+                  return;
+                }
                 const mirroredEvent = mirrorSubagentToolEvent(event, {
-                  agentId: request.agentId,
-                  agentType: request.agentType,
-                  background: request.background,
-                  childSessionId: request.sessionId,
-                  description: request.description,
-                  parentSessionId: this.sessionId,
-                  parentToolCallId,
-                  parentTurnId: request.traceContext.turnId,
+                  ...origin,
+                  background: current.isBackgrounded,
                   toolNameByChildToolCallId: mirroredToolNameByChildToolCallId,
                 });
                 if (!mirroredEvent) return;
@@ -508,7 +576,8 @@ export function createDefaultSubagentPort(
         );
 
         // 已结束的 child 在关闭完成前仍可能有正在停止的后台 Bash 等工作；父 session 关闭时仍需找到它。
-        ownedRuntimes.add(childRuntime);
+        ownedRuntimes.set(childRuntime, execution);
+        let ownership: ReturnType<RuntimeAgentTeam["watchExecution"]> | undefined;
         try {
           const resumesExistingChild = request.resumeFromStore === true;
           if (childBinding)
@@ -518,6 +587,13 @@ export function createDefaultSubagentPort(
             );
           let previousSelection: ModelSelection | undefined;
           if (resumesExistingChild) {
+            // 热续接不会走 runner 的冷读入口；在恢复 child 历史前同样复核持久父子关系。
+            const child = await this.sessionStore?.getSession(execution.sessionId);
+            team.requireActiveMember(execution);
+            if (!isPersistedTeamChild(execution.coordinator, execution.sessionId, child)) {
+              throw createCoreError(CoreErrorType.SessionNotFound,
+                `No owned child session found for agent ${execution.agentId}`, { recoverable: true });
+            }
             const persistedMessages = await this.sessionStore?.messages({
               sessionID: request.sessionId,
             });
@@ -534,6 +610,7 @@ export function createDefaultSubagentPort(
               type: SESSION_ENTRY_MODEL_SELECTION,
             });
             previousSelection = parseModelSelectionValue(entries?.at(-1)?.data);
+            team.requireActiveMember(execution);
             await childRuntime.resumeFromStore({
               // 修复原因：恢复曾沿用子会话落盘时的模式，父会话改模式或升级后（Explore 曾固定 yolo）
               // 恢复的子会话仍按旧模式运行；这里用本次按父会话当前状态算出的模式覆盖。
@@ -542,6 +619,7 @@ export function createDefaultSubagentPort(
               traceContext: request.traceContext,
             });
             // 恢复只导入历史；本轮 profile 选出的模型仍是执行权威，并更新冷恢复所用的选择记录。
+            team.requireActiveMember(execution);
             await persistRuntimeModelSelection(
               childRuntime as unknown as AgentRuntimeInternal,
               childSelection,
@@ -580,10 +658,14 @@ export function createDefaultSubagentPort(
           // registry 要到写入终态时才去掉 parked，等待结束到 runner 写入终态之间仍是 true，
           // 按它开始的一轮会在已开始关闭的 child runtime 上调用模型，结果没有去处。
           let childRunEnd: ChildRunEnd | undefined;
+          // 就绪后到安装 sink 之间仍有异步事件；失效后不能把旧 sink 安进同 agentId 的新登记。
+          team.requireActiveMember(execution);
           request.registerMessageSink?.(
             createSubagentMessageSink(childRuntime, request, {
-              startTurnIfParked: (input, traceContext) =>
-                childRunEnd?.startTurnIfParked(() => {
+              startTurnIfParked: (input, traceContext) => {
+                // 每次尝试都会先经过这里，包含未命中 parked 后直接 steer 和后续重试。
+                team.requireActiveMember(execution);
+                return childRunEnd?.startTurnIfParked(() => {
                   // executeTurn 同步放进 child 命令队列；入队失败（已取消）时队列里没有这一轮，检查不改 parked。
                   void childRuntime
                     .executeTurn(input, undefined, {
@@ -600,7 +682,8 @@ export function createDefaultSubagentPort(
                         error: error instanceof Error ? error.message : String(error),
                       }),
                     );
-                }) === true,
+                }) === true;
+              },
             }),
           );
           const firstTurn = await childRuntime.executeTurn(request.prompt, undefined, {
@@ -623,6 +706,7 @@ export function createDefaultSubagentPort(
           if (startedInForeground) return firstTurn;
           // 后台启动的子代理：一轮结束时还有后台工作就 parked，等后台工作的通知或 SendMessage 让 child runtime
           // 开始新的一轮；child runtime 没有在跑或排队的一轮、也没有后台工作时，这次运行才结束。
+          ownership = team.watchExecution(execution, options?.signal);
           childRunEnd = waitForChildRunEnd({
             runtime: {
               runningBackgroundTasks: () =>
@@ -632,14 +716,16 @@ export function createDefaultSubagentPort(
               hasActiveOrQueuedTurnWork: () => childRuntime.hasActiveOrQueuedTurnWork(),
               onResidencyWorkChanged: (notify) => childRuntime.onResidencyWorkChanged(notify),
             },
-            signal: options?.signal,
+            signal: ownership.signal,
             turnError: () => turnError,
-            onParked: (runningBackgroundTasks) =>
-              request.onParked?.({
-                result: childRunResult(firstTurn, runEvents),
-                runningBackgroundTasks,
-              }),
-            onUnparked: () => request.onUnparked?.(),
+            // parked 回调最终由 runner 按 agentId 更新原登记，过期句柄必须在进入回调前截断。
+            onParked: (runningBackgroundTasks) => {
+              if (!team.activeMember(execution)) return;
+              request.onParked?.({ result: childRunResult(firstTurn, runEvents), runningBackgroundTasks });
+            },
+            onUnparked: () => {
+              if (team.activeMember(execution)) request.onUnparked?.();
+            },
             // 进入和去掉 parked 时的登记（registry、metadata.json、中间通知）不决定这次运行的结果：
             // 抛出异常时只记日志，后台工作结束后仍开始新的一轮，仍发终态通知。
             onCallbackError: (step, error) =>
@@ -653,7 +739,8 @@ export function createDefaultSubagentPort(
           await childRunEnd.done;
           return { ...firstTurn, ...childRunResult(firstTurn, runEvents) };
         } finally {
-          const cancelled = options?.signal?.aborted === true;
+          ownership?.dispose();
+          const cancelled = options?.signal?.aborted === true || ownership?.signal.aborted === true;
           childRuntime.sealBackgroundTaskNotifications({
             reason: cancelled ? "subagent_cancelled" : "subagent_terminal",
             traceContext: request.traceContext,
@@ -688,6 +775,7 @@ export function createDefaultSubagentPort(
       }
     },
   });
+  return team.bind(port);
 }
 
 function resolveSubagentEmbeddedSearchEnabled(): boolean {
@@ -1194,12 +1282,4 @@ function createSubagentComputerUseUnavailableError(skillName: string) {
 
 function matchesSkillRequestName(skill: SkillContent["metadata"], requestName: string): boolean {
   return skill.name === requestName || skill.qualifiedName === requestName;
-}
-
-function traceStringAttribute(
-  traceContext: { attributes?: Record<string, string | number | boolean> },
-  key: string,
-): string | undefined {
-  const value = traceContext.attributes?.[key];
-  return typeof value === "string" ? value : undefined;
 }

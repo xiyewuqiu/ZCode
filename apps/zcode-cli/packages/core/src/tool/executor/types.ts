@@ -158,6 +158,13 @@ export interface ToolExecutorOptions {
   setWorkingDirectory?: (cwd: string) => Promise<void> | void;
   getWorkspaceRoot?: () => string;
   getMemoryRoot?: () => string | undefined;
+  contextIndexRoot?: string;
+  /** 子代理可以在子目录启动，索引仍归发起调用的工作区。 */
+  indexWorkspaceRoot?: string;
+  /** 冷恢复后再读取会话身份；未提供时沿用 workspaceIdentity。 */
+  getWorkspaceIdentity?: () => string | undefined;
+  /** 与单次工具取消分开：只有 runtime 关闭才阻止迟到的索引通知。 */
+  runtimeShutdownSignal?: AbortSignal;
   traceContext?: TraceContext;
   mode?: CollaborationMode;
   getMode?: () => CollaborationMode;
@@ -310,6 +317,13 @@ export interface ToolExecutorDeps {
   clientMode?: "desktop-continuous" | "web-remote-replayable";
   deliveryKind?: "desktop-continuous" | "web-remote-replayable";
   getMemoryRoot?: () => string | undefined;
+  contextIndexRoot?: string;
+  /** 子代理可以在子目录启动，索引仍归发起调用的工作区。 */
+  indexWorkspaceRoot?: string;
+  /** 冷恢复后再读取会话身份；未提供时沿用 workspaceIdentity。 */
+  getWorkspaceIdentity?: () => string | undefined;
+  /** 与单次工具取消分开：只有 runtime 关闭才阻止迟到的索引通知。 */
+  runtimeShutdownSignal?: AbortSignal;
   runtimeScope: ToolRuntimeScope;
   syncSubagent?: boolean;
   traceContext?: TraceContext;

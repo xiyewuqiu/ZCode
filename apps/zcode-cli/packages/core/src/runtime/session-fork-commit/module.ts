@@ -270,6 +270,8 @@ export function buildAtomicConversationForkBundle(
       },
     },
     metadata: {
+      // 父命令摘要必须随 child 同批提交；崩溃后按原意图查重，不能从复制的历史反推或写入 wire ACK。
+      ...(options.requestIdentity !== undefined ? { requestIdentity: options.requestIdentity } : {}),
       forkOrigin: {
         parentSessionId: String(runtime.sessionId),
         targetMessageId: String(options.targetMessageId),

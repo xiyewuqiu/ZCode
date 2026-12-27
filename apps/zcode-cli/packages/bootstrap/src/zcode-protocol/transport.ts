@@ -8,6 +8,8 @@ import type {
 } from "@zcode/shared";
 import {
   networkCaptureControlSchema,
+  sessionLifecycleParamsSchema,
+  workspaceCheckIdleParamsSchema,
   zcodeProtocolMessageSchema,
   zcodeProtocolMethods,
   zcodeProtocolNotifications,
@@ -34,6 +36,9 @@ const SESSION_LIFECYCLE_CONCURRENT_METHODS = new Set<string>([
   V4_METHODS.conversationSubscribe,
   V4_METHODS.commandsQuery,
   zcodeProtocolMethods.sessionLifecycleGetState,
+  // 工作区探测不能排在长任务之后；交接由目标会话的请求计数和 lifecycle 同步封写。
+  zcodeProtocolMethods.workspaceCheckIdle,
+  zcodeProtocolMethods.sessionReleaseIdle,
   zcodeProtocolMethods.sessionLifecycleEnsureReady,
   zcodeProtocolMethods.sessionLifecycleStop,
   zcodeProtocolMethods.sessionLifecycleRestart,
@@ -137,6 +142,7 @@ interface ZCodeProtocolNdjsonConnectionOptions {
 export class ZCodeProtocolNdjsonConnection {
   private buffer = "";
   private processing: Promise<void> = Promise.resolve();
+  private waitingDispatches = 0;
   private readonly presentationReads = new Set<Promise<void>>();
   private lastQueuedMessageStarted: Promise<void> = Promise.resolve();
   private readonly closedPromise: Promise<void>;
@@ -287,6 +293,20 @@ export class ZCodeProtocolNdjsonConnection {
       });
       return;
     }
+    // 同一批 NDJSON 的前序请求还可能在等 FIFO，尚未进入 server 的 operation 计数。
+    // transport 只能否决探测，不能自行授予空闲；畸形参数仍由 server 返回协议错误。
+    if (this.waitingDispatches && "id" in message && "method" in message) {
+      if (message.method === zcodeProtocolMethods.workspaceCheckIdle &&
+          workspaceCheckIdleParamsSchema.safeParse(message.params).success) {
+        this.send({ id: message.id, result: { idle: false } });
+        return;
+      }
+      if (message.method === zcodeProtocolMethods.sessionReleaseIdle &&
+          sessionLifecycleParamsSchema.safeParse(message.params).success) {
+        this.send({ id: message.id, result: { released: false } });
+        return;
+      }
+    }
     if (
       "id" in message &&
       "method" in message &&
@@ -310,8 +330,7 @@ export class ZCodeProtocolNdjsonConnection {
     if (this.shouldBypassProcessingQueue(message)) {
       // 停止/取消控制必须等它前面的普通请求真正进入 handler、建立 abort
       // controller，再越过该请求的异步执行；只延后一轮微任务会让控制请求提前成为空操作。
-      void this.lastQueuedMessageStarted
-        .then(() => this.handleMessage(message))
+      void this.dispatchAfter(this.lastQueuedMessageStarted, message)
         .catch((error: unknown) => {
           this.fail(error instanceof Error ? error : new Error(String(error)));
         });
@@ -325,7 +344,7 @@ export class ZCodeProtocolNdjsonConnection {
       // 根因：命令目录的插件发现占住普通队列，后续 Provider 刷新及依赖它的历史订阅一起等待。
       // 读取仍等待已接收的前序配置更新完成，但其完成不再阻塞后续请求；Provider FIFO 不变。
       // 在途集合只用于 EOF 排空，终止后的待执行/迟到读取由 handleMessage 的 terminal 检查拦截。
-      const reading = this.processing.then(() => this.handleMessage(message));
+      const reading = this.dispatchAfter(this.processing, message);
       this.presentationReads.add(reading);
       void reading.then(
         () => this.presentationReads.delete(reading),
@@ -341,16 +360,27 @@ export class ZCodeProtocolNdjsonConnection {
       markStarted = resolve;
     });
     this.lastQueuedMessageStarted = started;
-    this.processing = this.processing
-      .then(async () => {
-        const handling = this.handleMessage(message);
-        markStarted();
-        await handling;
-      })
+    this.processing = this.dispatchAfter(this.processing, message, markStarted)
       .catch((error: unknown) => {
         markStarted();
         this.fail(error instanceof Error ? error : new Error(String(error)));
       });
+  }
+
+  private async dispatchAfter(
+    barrier: Promise<void>,
+    message: ZCodeProtocolMessage,
+    markStarted?: () => void,
+  ): Promise<void> {
+    this.waitingDispatches++;
+    try {
+      await barrier;
+    } finally {
+      this.waitingDispatches--;
+    }
+    const handling = this.handleMessage(message);
+    markStarted?.();
+    await handling;
   }
 
   private decodeLine(line: string): ZCodeProtocolMessage | null {

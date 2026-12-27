@@ -6,8 +6,11 @@ import {
   ProviderRegistry,
 } from "@zcode/provider";
 import {
+  completeAuxiliaryRegistryModelSelection,
+  getRegistryBackedModel,
   listRegistryBackedModels,
   resolveRegistryOwnedModelSelection,
+  resolveRegistryOwnedSelection,
 } from "../src/app/provider-registry-selection.js";
 import { createApiKeyProviderConfig } from "./provider-config-fixtures.js";
 
@@ -27,16 +30,28 @@ describe("listRegistryBackedModels", () => {
       },
     ]);
 
-    const models = listRegistryBackedModels(registry, {
-      providerId: "provider-a",
-      modelId: "model-b",
-      options: {},
-    });
+    const models = listRegistryBackedModels(registry);
 
     expect(models.map(({ providerLabel, ref }) => [providerLabel, ref])).toEqual([
       ["Provider A", { providerId: "provider-a", modelId: "model-a" }],
       ["Provider A", { providerId: "provider-a", modelId: "model-b" }],
     ]);
+  });
+
+  it("旧入口按第一个斜杠拆身份；型号下架与供应商不存在不能混淆", () => {
+    const providerId = "team";
+    const modelId = "vendor/family/shared";
+    const registry = new ProviderRegistry([{
+      providerId,
+      config: createApiKeyProviderConfig({ models: [modelId] }),
+      models: [{ modelId, config: completeModelConfig() }],
+    }]);
+    const resolve = (id: string) => resolveRegistryOwnedSelection(registry, id, undefined, {
+      allowMissingReasoning: true,
+    });
+    expect(resolve(`${providerId}/${modelId}`)?.selection).toEqual({ providerId, modelId });
+    expect(resolve(`other/${modelId}`)).toBeUndefined();
+    expect(() => resolve(`${providerId}/removed`)).toThrow("不存在 Model: team/removed");
   });
 
   it("主动选择复用 Registry 的 Model Option 校验", () => {
@@ -64,6 +79,31 @@ describe("listRegistryBackedModels", () => {
         ],
       },
     ]);
+
+    const selected = {
+      providerId: "provider-a",
+      modelId: "model-a",
+      options: { reasoningLevel: "high" },
+    };
+    const dedicated = getRegistryBackedModel(registry, selected);
+    const listed = listRegistryBackedModels(registry)[0]!;
+    expect(dedicated).toEqual(listed);
+    // 返回的是各调用方可独立消费的协议数据，不是 Registry 的冻结配置实例。
+    expect(dedicated?.properties.inputFormat).not.toBe(listed.properties.inputFormat);
+    expect(dedicated?.properties.outputFormat).not.toBe(listed.properties.outputFormat);
+    listed.properties.inputFormat.supportsImage = true;
+    listed.properties.outputFormat.supportsText = false;
+    listed.reasoning!.levels.pop();
+    expect(getRegistryBackedModel(registry, selected)).toEqual(dedicated);
+    expect(dedicated?.reasoning?.defaultLevel).toBe("high");
+    expect(getRegistryBackedModel(registry, { ...selected, providerId: "missing" })).toBeUndefined();
+    expect(completeAuxiliaryRegistryModelSelection(registry, selected).options).toEqual({
+      reasoningLevel: "low",
+    });
+    expect(selected.options.reasoningLevel).toBe("high");
+    expect(() => resolveRegistryOwnedModelSelection(registry, dedicated!.ref)).toThrow(
+      "Reasoning level is required",
+    );
 
     expect(() =>
       resolveRegistryOwnedModelSelection(registry, {

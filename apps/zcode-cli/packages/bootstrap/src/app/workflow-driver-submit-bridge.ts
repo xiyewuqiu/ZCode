@@ -27,6 +27,8 @@ import type { SessionState } from "./workflow-driver-types.js";
 export interface SubmitBridgeHost {
   readonly sessions: ReadonlyMap<string, SessionState>;
   readonly sink: WorkflowReportSink;
+  /** 旧 driver 被 resume 替换后，迟到工具调用不得再触碰旧引擎。 */
+  ownsExecution(): boolean;
 }
 
 /**
@@ -42,8 +44,15 @@ export function makeSessionSubmitPort(
     respond: (request: SubmitResultRequest): Promise<ContractsSubmitVerdict> => {
       const state = host.sessions.get(sessionId);
       const instance = state?.currentInstance;
-      if (state === undefined || instance === undefined) {
-        // 无在飞 ask 却收到 submit：不路由到引擎，直接拒绝（避免悬挂）。
+      if (
+        !host.ownsExecution() ||
+        state === undefined ||
+        instance === undefined ||
+        state.cancelled ||
+        state.accepted
+      ) {
+        // 旧 owner / 取消 / 接受后的迟到工具调用不能新建 deferred：引擎已没有回裁决的一方，继续停驻
+        // 就会泄漏一个永远不会 settle 的 submit promise。
         return Promise.resolve(rejectWith("no active ask is awaiting a submitted result"));
       }
       // Untyped ask 守卫（phase 1.5 偏离说明）：spec 要求「全 untyped 的 actor 不注册 submit_result」，

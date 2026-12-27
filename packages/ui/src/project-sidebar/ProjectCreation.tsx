@@ -2,7 +2,7 @@ import { captureV4ComposerDraftHandoff } from "@/v4/composer/composerDraftWorksp
 import { useComposerClientNamespace } from "@/hooks/useServices.js";
 import { useOptionalTabStore } from "@/store/TabStoreProvider.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useOptionalBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useSourceServerManagementSnapshot } from "@/hooks/useSourceServerManagementSnapshot.js";
 import { logger } from "@/logger.js";
@@ -68,13 +68,20 @@ export function ProjectCreation({
   const activeTabId = useOptionalTabStore((state) => state.activeTabId);
   const originTabId = useRef(activeTabId);
   const workspaceKey = workspaceIdentity?.trim() || workspacePath;
-  const currentScope = useRef({ workspaceKey, activeTabId });
-  currentScope.current = { workspaceKey, activeTabId };
+  // 添加设备往返设置后仍可保存原表单，但登记/刷新途中切走又切回，不能复活旧交接。
+  const scope = useMemo(
+    () => ({ workspaceKey, activeTabId, composerClientNamespace, service, remoteService }),
+    [workspaceKey, activeTabId, composerClientNamespace, service, remoteService],
+  );
+  const currentScope = useRef(scope);
+  useLayoutEffect(() => {
+    currentScope.current = scope;
+  }, [scope]);
   const [originDraft] = useState(() => {
     const { activeTaskId, draftFocusVersion, draftProjectId } = useZCodeSessionStore
       .getState()
       .getWorkspaceState(workspacePath, workspaceIdentity);
-    return { workspaceKey, activeTaskId, draftFocusVersion, draftProjectId };
+    return { workspaceKey, composerClientNamespace, activeTaskId, draftFocusVersion, draftProjectId };
   });
   const active = useRef(true);
   const admittedHosts = useRef(new Map(directory.hosts.map((host) => [host.id, host])));
@@ -86,7 +93,7 @@ export function ProjectCreation({
   const addition = useRef<object | null>(null);
   const pendingConnection = useRef(connection);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     active.current = true;
     return () => {
       active.current = false;
@@ -112,7 +119,7 @@ export function ProjectCreation({
         label: remoteHostLabel(host),
         status: host.connectionStatus ?? "offline",
       }));
-  const prepareHost = async (hostId: string, isCurrent = () => active.current) => {
+  const prepareHost = async (hostId: string, isCurrent: () => boolean) => {
     if (hostId === "local") return;
     const current = (await remoteService.readDirectory()).hosts.find((host) => host.id === hostId);
     if (!active.current || !isCurrent()) throw new Error("project.creation-cancelled");
@@ -142,8 +149,8 @@ export function ProjectCreation({
   };
   const saved = async (project: VirtualProject) => {
     if (!active.current) return;
+    const host = project.hostId === "local" ? undefined : admittedHosts.current.get(project.hostId);
     if (project.hostId !== "local") {
-      const host = admittedHosts.current.get(project.hostId);
       if (!host) throw new Error("remote-project.host-removed");
       await remoteService.addEntry({
         hostId: project.hostId,
@@ -160,8 +167,10 @@ export function ProjectCreation({
     // 创建原来只刷新列表，草稿仍绑定旧项目；复用项目选择入口，并拒绝保存期间已失效的草稿。
     if (
       active.current &&
-      currentScope.current.activeTabId === originTabId.current &&
-      currentScope.current.workspaceKey === originDraft.workspaceKey &&
+      currentScope.current === scope &&
+      activeTabId === originTabId.current &&
+      workspaceKey === originDraft.workspaceKey &&
+      composerClientNamespace === originDraft.composerClientNamespace &&
       !originDraft.activeTaskId &&
       !draft.activeTaskId &&
       draft.draftFocusVersion === originDraft.draftFocusVersion &&
@@ -174,6 +183,8 @@ export function ProjectCreation({
       onCreateTask({
         projectId: project.id,
         hostId: project.hostId,
+        // 与 addEntry 使用同一成员代；刷新后被移除又重加的设备不能接收原草稿。
+        ...(host ? { remoteProjectMembershipId: host.membershipId } : {}),
         taskGroupId: draft.draftTaskGroupId ?? null,
         initialComposerDraft: captureV4ComposerDraftHandoff(
           workspacePath,
@@ -214,7 +225,12 @@ export function ProjectCreation({
       });
     }
     const host = await remoteService.connectHost(device.id);
-    if (!active.current) return false;
+    if (!active.current || currentScope.current.remoteService !== remoteService) return false;
+    // 重连只恢复原成员；不能用已移除后重建的同名设备覆盖 prepareHost 的校验凭据。
+    const previous = admittedHosts.current.get(device.id);
+    if (host.id !== device.id || (previous && previous.membershipId !== host.membershipId)) {
+      throw new Error("remote-project.host-removed");
+    }
     admittedHosts.current.set(host.id, host);
     return true;
   };
@@ -222,14 +238,15 @@ export function ProjectCreation({
     <>
       <ProjectEditor
         project={null}
+        isCurrent={() => active.current && currentScope.current === scope}
         projects={projects}
         service={service}
         devices={devices}
         defaultDeviceId={defaultDeviceId}
         onClose={onClose}
         onSaved={saved}
-        onBeforeSave={async (hostId) => {
-          await prepareHost(hostId);
+        onBeforeSave={async (hostId, isCurrent) => {
+          await prepareHost(hostId, isCurrent);
         }}
         remoteService={remoteService}
         onSavedExisting={async (isCurrent) => {

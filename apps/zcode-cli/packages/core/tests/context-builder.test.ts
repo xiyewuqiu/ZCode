@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { createContextBuilder } from "../src/context/index.js";
+import { computeCachePrefixFingerprint } from "../src/context/builder.js";
+import type { ModelInputMessage } from "@zcode/contracts";
 import { createTestRuntimeModel } from "./test-runtime-model.js";
 
 import { buildMemorySection } from "../src/context/sections/memory.js";
@@ -26,6 +28,79 @@ const contextTestModel = createTestRuntimeModel({
   generateText: async () => {
     throw new Error("context rendering must not execute the model");
   },
+});
+
+it("bounds cache prefix reads and counts assistant tool input in the estimated prefix", () => {
+  const messages: ModelInputMessage[] = [
+    { role: "system", content: "stable" },
+    { role: "user", content: "read" },
+    { role: "assistant", content: "", toolCalls: [{ id: "a", name: "Read", input: { path: "x".repeat(300) } }] },
+  ];
+  Object.defineProperty(messages, 3, {
+    get() {
+      throw new Error("fingerprinting scanned beyond the prefix");
+    },
+  });
+  const prefix = computeCachePrefixFingerprint({ model: contextTestModel, messages, tools: [] });
+  expect(prefix.prefixMessageCount).toBe(2);
+  expect(prefix.prefixMessageTokens).toBeGreaterThan(100);
+});
+
+it("keeps call IDs in the fingerprint but not in the message budget", () => {
+  const prefix = (id: string, input: unknown) =>
+    computeCachePrefixFingerprint({
+      model: contextTestModel,
+      messages: [{
+        role: "assistant",
+        content: [{ type: "reasoning", text: "abc" }],
+        toolCalls: [{ id, name: "Read", input }],
+      }],
+      tools: [],
+    });
+  const shared = { x: 1 };
+  const first = prefix("a", [shared, shared]);
+  const copied = prefix("a", [{ x: 1 }, { x: 1 }]);
+  const renamed = prefix("b".repeat(900), [shared, shared]);
+  expect(first).toEqual(copied);
+  expect(first.prefixMessageTokens).toBe(Math.ceil('abcRead[{"x":1},{"x":1}]'.length / 3));
+  expect(renamed.fingerprint).not.toBe(first.fingerprint);
+  expect(renamed.prefixMessageTokens).toBe(first.prefixMessageTokens);
+  // 入参序列化失败时只估算 abcRead{}，不让观测路径中止主请求。
+  expect(prefix("a", { value: BigInt(1) }).prefixMessageTokens).toBe(3);
+});
+
+it("fingerprints receipt identity without charging it as result text", () => {
+  const prefix = (toolCallId: string, toolName: string) =>
+    computeCachePrefixFingerprint({
+      model: contextTestModel,
+      messages: [{ role: "tool", content: "abc", toolCallId, toolName }],
+      tools: [],
+    });
+  const first = prefix("a", "Read");
+  expect(first.prefixMessageTokens).toBe(1);
+  for (const other of [prefix("b".repeat(900), "Read"), prefix("a", "Write")]) {
+    expect(other.fingerprint).not.toBe(first.fingerprint);
+    expect(other.prefixMessageTokens).toBe(first.prefixMessageTokens);
+  }
+});
+
+it("keeps sibling identities when one argument cannot be fingerprinted", () => {
+  const input = {
+    get invalid() {
+      throw new Error("cannot inspect argument");
+    },
+  };
+  const prefix = (id: string) =>
+    computeCachePrefixFingerprint({
+      model: contextTestModel,
+      messages: [{
+        role: "assistant",
+        content: "",
+        toolCalls: [{ id: "first", name: "Read", input }, { id, name: "Read", input: {} }],
+      }],
+      tools: [],
+    });
+  expect(prefix("second").fingerprint).not.toBe(prefix("third").fingerprint);
 });
 
 const DEFAULT_COMMUNICATION_PROMPT =
@@ -1027,6 +1102,44 @@ describe("ContextBuilder meta user context", () => {
       meta.indexOf("default instructions"),
     );
     expect(meta).not.toContain("Today's date");
+  });
+
+  it("injects adjacent identical instruction snapshots once without folding different sources or revisions", () => {
+    const content = "standing constraint ".repeat(1000).trim();
+    const source = {
+      scope: "workspace" as const,
+      filePath: "/workspace/AGENTS.md",
+      fileName: "AGENTS.md",
+      content,
+      bytesRead: content.length,
+      sizeBytes: content.length,
+      truncated: false,
+    };
+    const sources = [
+      source,
+      { ...source },
+      { ...source, filePath: "/other/AGENTS.md" },
+      { ...source, scope: "user" as const },
+      { ...source, content: "changed" },
+      source,
+    ];
+    const builder = createContextBuilder({
+      workingDirectory: "/workspace",
+      envInfo: {
+        cwd: "/workspace",
+        platform: "linux",
+        shell: "bash",
+        osVersion: "Linux 6.6.0",
+        nodeVersion: "v24.14.0",
+      },
+      userInstructions: { ...source, sources },
+    });
+    for (const result of [builder.build(), builder.build()]) {
+      const prefix = result.metaUserAttachments.find((item) => item.source === "context_prefix");
+      expect(prefix?.files?.map((file) => file.body)).toEqual([content, content, content, "changed", content]);
+      expect(metaAttachment(result, "context_prefix").split(content)).toHaveLength(5);
+    }
+    expect(sources).toHaveLength(6);
   });
 
   it("keeps date separate when request user context has no content", () => {

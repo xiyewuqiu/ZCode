@@ -123,18 +123,26 @@ import {
   captureTouchedJournalOps,
   captureToolUsagePutOps,
   captureTurnUsagePutOps,
+  changedJournalOps,
+  compactProjectedJournals,
   createSessionJournal,
+  readJournalWatermark,
   recoverSessionJournal,
+  stageJournalWatermark,
   stableStringify,
   type JournalTouchedRow,
   type SessionJournal,
   type SessionJournalEntry,
   type SessionJournalOp,
+  type SessionJournalWatermark,
 } from "./journal/index.js";
+
+class JournalAppendRollbackError extends Error {}
 
 interface JournalWriteMarker {
   sessionId: string;
   entry: SessionJournalEntry;
+  previous: SessionJournalWatermark | null;
 }
 
 function forkChildSessionId(entry: SessionEntryInfo): SessionId | null {
@@ -328,8 +336,8 @@ export class SqliteSessionStore
         now: options.journal?.now,
         hooks: options.journal?.hooks,
       });
-      // 崩溃前滚：在对外可用前把 journal 中未 ack 的条目重放回 SQLite 投影。
-      recoverSessionJournal(db, journal);
+      // 只有本库事务水位可以证明某条 journal 已投影；恢复完成前不发布 store。
+      recoverSessionJournal(db, journal, preparationOptions?.signal);
       return new SqliteSessionStore(db, dbPath, options, preparation, journal);
     } catch (error) {
       try {
@@ -348,26 +356,30 @@ export class SqliteSessionStore
     return SqliteSessionStore.open(options, preparationOptions);
   }
 
-  private readonly runtimeOwnerId = `${process.pid}:${randomUUID()}`;
+  // 这里只保存本连接拿到的释放凭据；能否登记始终由 SQLite 写锁内的 presence 决定。
+  private readonly runtimeCredentials = new Map<SessionId, string>();
 
   async assertSessionNotDeleting(id: SessionId): Promise<void> {
-    if (this.db.prepare("select 1 from session_purge where session_id=?").get(id))
-      throw new Error("session-data.deleting");
+    sessionRepository.assertSessionWritable(this.db, id);
   }
-  async registerSessionRuntime(id: SessionId): Promise<void> {
-    this.db
-      .prepare(
-        "insert or ignore into session_runtime_presence(session_id,owner_id,process_id) values(?,?,?)",
-      )
-      .run(id, this.runtimeOwnerId, process.pid);
+  // 仅比较同一连接的版本：自身预留不使首帧失效，其他连接的提交必须让旧帧失效。
+  sessionHistoryVersion(): number {
+    return Number(this.db.prepare("pragma data_version").get()!.data_version);
   }
-  async unregisterSessionRuntime(id: SessionId): Promise<void> {
-    this.db
-      .prepare("delete from session_runtime_presence where session_id=? and owner_id=?")
-      .run(id, this.runtimeOwnerId);
+
+  async registerSessionRuntime(id: SessionId): Promise<() => Promise<void>> {
+    const token = `${process.pid}:${randomUUID()}`;
+    sessionRepository.reserveSessionRuntime(this.db, id, token);
+    this.runtimeCredentials.set(id, token);
+    return async () => {
+      // 旧句柄不能消费后继凭据；只有独立事务提交后才算释放成功，失败可用同一句柄重试。
+      if (!this.db.isOpen || this.runtimeCredentials.get(id) !== token) return;
+      sessionRepository.releaseSessionRuntimes(this.db, [[id, token]]);
+      this.runtimeCredentials.delete(id);
+    };
   }
   async inspectSessionDeletion(id: SessionId, options?: SessionDeletionInspectOptions) {
-    return sessionRepository.inspectSessionDeletion(this.db, id, this.runtimeOwnerId, options);
+    return sessionRepository.inspectSessionDeletion(this.db, id, this.runtimeCredentials, options);
   }
   async inspectSessionDeletions(
     targets: ReadonlyArray<{ sessionId: SessionId } & SessionDeletionInspectOptions>,
@@ -378,7 +390,7 @@ export class SqliteSessionStore
         root: sessionId,
         scanArtifactReferences,
       })),
-      this.runtimeOwnerId,
+      this.runtimeCredentials,
     );
   }
   async beginSessionDeletion(
@@ -391,7 +403,7 @@ export class SqliteSessionStore
     sessionRepository.beginSessionDeletion(
       this.db,
       id,
-      this.runtimeOwnerId,
+      this.runtimeCredentials,
       revision,
       operationId,
       retained,
@@ -399,16 +411,13 @@ export class SqliteSessionStore
     );
   }
   async completeSessionDeletion(id: SessionId): Promise<void> {
-    const purged = this.db
-      .prepare("select session_id from session_purge where root_id = ?")
-      .all(id) as Array<{ session_id: SessionId }>;
-    const targets = purged.map((row) => row.session_id);
-    const journalIds = new Set<string>(targets.map(String));
-    for (const tree of sessionRepository.listOwnedSessionTrees(this.db, targets).values()) {
-      for (const sessionId of tree) journalIds.add(String(sessionId));
-    }
-    for (const sessionId of journalIds) this.journal.deleteSession(sessionId);
-    sessionRepository.completeSessionDeletion(this.db, id);
+    const completed: SessionId[] = [];
+    sessionRepository.completeSessionDeletion(this.db, id, this.runtimeCredentials, (sessionId) => {
+      this.journal.deleteSession(sessionId);
+      completed.push(sessionId);
+    });
+    // SQL 回滚时预留仍有效，不能在文件回调里提前丢弃释放凭据。
+    for (const sessionId of completed) this.runtimeCredentials.delete(sessionId);
   }
 
   getDatabasePath(): string {
@@ -416,9 +425,13 @@ export class SqliteSessionStore
   }
 
   close(): void {
-    this.db
-      .prepare("delete from session_runtime_presence where owner_id=?")
-      .run(this.runtimeOwnerId);
+    if (!this.db.isOpen) return;
+    // 关闭不能把外层事务回滚，也不能按 PID 或字符串前缀清掉别的物化实例。
+    if (this.db.isTransaction) throw new Error("Cannot close a session store during a transaction");
+    if (this.runtimeCredentials.size) {
+      sessionRepository.releaseSessionRuntimes(this.db, this.runtimeCredentials);
+      this.runtimeCredentials.clear();
+    }
     this.db.close();
   }
 
@@ -432,88 +445,124 @@ export class SqliteSessionStore
     }
   }
 
-  /**
-   * 事务开始前确保 journal 有基线：旧库/未接入入口写入过的 SQLite 行在这里固化为 seq=0 快照，
-   * 之后的写入通过 journal 追加。SQLite 事务内禁止 await，journal 追加与 ack 均为同步 IO。
-   */
+  /** 锁内捕获首次写入前的基线；已有水位但丢失日志时不能重置序号。 */
   private ensureJournalBaseline(sessionID: SessionId): void {
+    if (!this.db.isTransaction) throw new Error("Session journal baseline requires the write lock");
+    // SQLite 回滚不能撤销落盘的基线；写锁内先查墓碑，已有日志也不能跳过删除屏障。
+    sessionRepository.assertSessionWritable(this.db, sessionID);
     const sessionId = String(sessionID);
     if (this.journal.hasSession(sessionId)) return;
+    if (readJournalWatermark(this.db, sessionId)) throw new Error("Missing session journal for projection");
     this.journal.initializeBaseline(sessionId, captureSessionJournalState(this.db, sessionId));
   }
 
-  private acknowledgeJournalWrite(sessionId: string, seq: number): void {
-    // ack 只是恢复游标：meta 写失败不能让已过 commit 点的写入向调用方报失败；
-    // cache 在持久化成功后才前进，下次写入或恢复会按旧 ack 幂等重放。
-    try {
-      this.journal.acknowledge(sessionId, seq);
-    } catch {
-      /* 保留旧 ack，交由下次写入/恢复重试。 */
+  /** 文件追加成功立刻登记回滚凭据；写水位也可能抛错，不能在它之后才登记。 */
+  private stageJournalWrites(
+    appends: JournalWriteMarker[],
+    writes: Array<{ sessionId: string; ops: SessionJournalOp[] }>,
+    mode: "normal" | "transfer" = "normal",
+  ): void {
+    if (!this.db.isTransaction) throw new Error("Session journal requires the projection transaction");
+    const changes = [];
+    for (const { sessionId, ops } of writes) {
+      if (!ops.length && mode !== "transfer") continue;
+      const watermark = readJournalWatermark(this.db, sessionId);
+      const loaded = this.journal.loadForProjection(sessionId, watermark);
+      if (loaded.lastSeq !== (watermark?.seq ?? 0)) {
+        throw new Error("Session journal contains pending entries; reopen before writing");
+      }
+      const changed = changedJournalOps(loaded.state, ops);
+      // 归属转移不能在去重后退化为单侧写入，单独的 session.touch 也不代表新 owner 已捕获该行。
+      if (mode === "transfer" && !changed.some((op) => op.kind !== "session.touch")) {
+        throw new Error("Session journal ownership transfer is missing a projected row");
+      }
+      if (changed.length) changes.push({ sessionId, ops: changed, previous: watermark });
+    }
+    const batchId = changes.length > 1 ? randomUUID() : undefined;
+    for (const [index, { sessionId, ops, previous }] of changes.entries()) {
+      const batch = batchId ? { id: batchId, index, size: changes.length } : undefined;
+      let entry: SessionJournalEntry;
+      try {
+        entry = this.journal.appendEntry(sessionId, ops, undefined, batch);
+      } catch (error) {
+        // 只有追加边界的复合异常才表明本次文件回滚也失败，不能把 fork 规划错误当成提交不明。
+        if (!(error instanceof AggregateError)) throw error;
+        throw new JournalAppendRollbackError("Session journal append rollback failed", { cause: error });
+      }
+      appends.push({ sessionId, entry, previous });
+      stageJournalWatermark(this.db, sessionId, entry);
     }
   }
 
-  /** 多会话事务（fork/legacy 认领）：先全部推进 ack，再逐会话压缩。 */
   private completeJournalWrites(appends: readonly JournalWriteMarker[]): void {
-    for (const { sessionId, entry } of appends) {
-      this.acknowledgeJournalWrite(sessionId, entry.seq);
-    }
-    for (const { sessionId } of appends) this.journal.maybeCompact(sessionId);
+    compactProjectedJournals(this.db, this.journal, appends.map(({ sessionId }) => sessionId));
   }
 
-  /**
-   * 统一回滚：先回滚 SQLite 事务；只有 DB 确认未提交（回滚成功或已不在事务中）时才撤销
-   * 本次追加的 journal 条目。DB 回滚失败时保留条目走下次打开前滚，并汇总两类错误。
-   */
-  private abortJournaledTransaction(
-    error: unknown,
-    appends: readonly JournalWriteMarker[],
-  ): never {
-    let sqliteRollbackError: unknown;
+  /** COMMIT 抛错时 isTransaction=false 也可能是提交回执丢失，不能据此截掉已提交记录。 */
+  private abortJournaledTransaction(error: unknown, appends: readonly JournalWriteMarker[]): never {
     try {
       if (this.db.isTransaction) this.db.exec("rollback");
-    } catch (rollbackError) {
-      sqliteRollbackError = rollbackError;
-    }
-    const journalRollbackErrors: unknown[] = [];
-    if (!sqliteRollbackError) {
-      for (const { sessionId, entry } of [...appends].reverse()) {
+      // 仓库回滚或 append 内部清尾也可能失败，此时甚至还没有返回可供外层撤销的 marker。
+      if (error instanceof JournalAppendRollbackError || (appends.length > 0 && error instanceof AggregateError)) {
+        throw new Error("Nested session journal rollback could not be confirmed");
+      }
+      if (appends.length) {
+        this.db.exec("begin immediate");
         try {
-          this.journal.rollbackAppend(sessionId, entry.seq);
-        } catch (rollbackError) {
-          journalRollbackErrors.push(rollbackError);
+          for (const { sessionId, previous } of appends) {
+            const position = readJournalWatermark(this.db, sessionId);
+            // 必须回到追加前的确切位置。水位消失、倒退、同序换摘要均不足以证明未提交。
+            if (position?.seq !== previous?.seq || position?.checksum !== previous?.checksum) {
+              throw new Error("Session journal prior watermark not restored; refusing to truncate");
+            }
+            if (!previous) {
+              // 首写前本就没有水位，必须另核对 seq=0 基线；否则会删掉已提交但水位丢失的首条事实。
+              const baseline = this.journal.loadSessionState(sessionId)?.snapshotState;
+              if (!baseline || stableStringify(baseline) !== stableStringify(captureSessionJournalState(this.db, sessionId))) {
+                throw new Error("Session journal prior projection not restored; refusing to truncate");
+              }
+            }
+          }
+          for (const { sessionId, entry } of [...appends].reverse()) {
+            this.journal.rollbackAppend(sessionId, entry.seq);
+          }
+        } finally {
+          if (this.db.isTransaction) this.db.exec("rollback");
         }
       }
-    }
-    if (sqliteRollbackError || journalRollbackErrors.length > 0) {
-      throw new AggregateError(
-        [error, sqliteRollbackError, ...journalRollbackErrors].filter(
-          (candidate): candidate is unknown => candidate !== undefined,
-        ),
-        "Session journal write rollback failed",
-        { cause: error },
-      );
+    } catch (rollbackError) {
+      for (const { sessionId } of appends) this.journal.release(sessionId);
+      // 只清缓存挡不住其他仓库复用同一连接。沿用正常关闭路径回收本连接登记，失败也要尝试断开底层句柄。
+      const failures = [error, rollbackError];
+      try {
+        this.close();
+      } catch (closeError) {
+        failures.push(closeError);
+        try {
+          if (this.db.isOpen) this.db.close();
+        } catch (disconnectError) {
+          failures.push(disconnectError);
+        }
+      }
+      throw new AggregateError(failures, "Session journal commit or rollback outcome uncertain; reopen the store", { cause: error });
     }
     throw error;
   }
 
-  /**
-   * 唯一 journal 写入顺序：SQLite 写入（约束校验）→ 捕获物化行 → journal 追加（提交点）→ COMMIT → ack/压缩。
-   * 任一同步函数抛错都会回滚尚未提交的 SQLite 事务；DB 回滚成功时同时撤销本次 journal 追加。
-   */
+  /** 同一同步段内捕获 seq=0 基线、写业务投影、追加事实、推进 SQL 水位，再提交。 */
   private withJournaledWrite<T>(
     sessionID: SessionId,
     apply: () => T,
     captureOps: (result: T) => SessionJournalOp[],
   ): T {
     const sessionId = String(sessionID);
-    this.ensureJournalBaseline(sessionID);
     this.db.exec("begin immediate");
     const appends: JournalWriteMarker[] = [];
     let result!: T;
     try {
+      this.ensureJournalBaseline(sessionID);
       result = apply();
-      const ops = captureOps(result);
-      if (ops.length > 0) appends.push({ sessionId, entry: this.journal.appendEntry(sessionId, ops) });
+      this.stageJournalWrites(appends, [{ sessionId, ops: captureOps(result) }]);
       this.db.exec("commit");
     } catch (error) {
       this.abortJournaledTransaction(error, appends);
@@ -522,21 +571,7 @@ export class SqliteSessionStore
     return result;
   }
 
-  /** 只对已进入 journal 的会话补写 session 投影；旧库/未迁移会话继续走 SQLite 懒基线。 */
-  private withJournalIfPresent<T>(
-    sessionID: SessionId,
-    apply: () => T,
-    captureOps: (result: T) => SessionJournalOp[],
-  ): T {
-    if (!this.journal.hasSession(String(sessionID))) return apply();
-    return this.withJournaledWrite(sessionID, apply, captureOps);
-  }
-
-  /**
-   * 全局主键表（session_entry / model_usage / tool_usage）在 on conflict(id) 时可能把行改绑到新会话：
-   * 先为新会话追加 put，再给仍持有旧 journal 的旧会话追加同事务 remove。崩溃在两条之间时
-   * 最多留下旧会话的陈旧事实（快照只补缺失行、remove 带 session_id 条件，不会误删新归属）。
-   */
+  /** 全局主键改绑：新归属的 put 与原归属的 remove 必须同批前滚。 */
   private withJournaledOwnedRowWrite(
     sessionID: SessionId,
     table: "session_entry" | "model_usage" | "tool_usage",
@@ -546,25 +581,20 @@ export class SqliteSessionStore
     buildRemoveOp: () => SessionJournalOp,
   ): void {
     const sessionId = String(sessionID);
-    this.ensureJournalBaseline(sessionID);
     const appends: JournalWriteMarker[] = [];
     this.db.exec("begin immediate");
     try {
+      this.ensureJournalBaseline(sessionID);
       const existing = this.db
         .prepare(`select session_id from ${table} where id = ?`)
-        .get(rowID) as { session_id: string } | undefined;
+        .get(rowID) as { session_id: SessionId } | undefined;
+      const previousOwner = existing && existing.session_id !== sessionID ? existing.session_id : undefined;
+      // 先在同一写锁下校验双方删除屏障并捕获原行。改绑后才建旧侧基线会丢失该行，remove 被误判为空操作。
+      if (previousOwner !== undefined) this.ensureJournalBaseline(previousOwner);
       apply();
-      const ops = captureOps(sessionId);
-      if (ops.length > 0) {
-        appends.push({ sessionId, entry: this.journal.appendEntry(sessionId, ops) });
-      }
-      const previousOwner = existing?.session_id;
-      if (previousOwner && previousOwner !== sessionId && this.journal.hasSession(previousOwner)) {
-        appends.push({
-          sessionId: previousOwner,
-          entry: this.journal.appendEntry(previousOwner, [buildRemoveOp()]),
-        });
-      }
+      const writes = [{ sessionId, ops: captureOps(sessionId) }];
+      if (previousOwner !== undefined) writes.push({ sessionId: previousOwner, ops: [buildRemoveOp()] });
+      this.stageJournalWrites(appends, writes, previousOwner === undefined ? "normal" : "transfer");
       this.db.exec("commit");
     } catch (error) {
       this.abortJournaledTransaction(error, appends);
@@ -630,7 +660,6 @@ export class SqliteSessionStore
     const entryId = `v4_command_fact:child:${metadata.parentSessionId}:${metadata.sourceCommandId}`;
     const childId = String(input.id);
     const parentId = input.parentID;
-    const parentJournaled = this.journal.hasSession(String(parentId));
     const appends: JournalWriteMarker[] = [];
     let child!: SessionInfo;
     this.db.exec("begin immediate");
@@ -654,7 +683,8 @@ export class SqliteSessionStore
         return existingChild;
       }
 
-      // 确认不是幂等重放后才为 child 建空基线；且在建基线/写 DB 前记录是否给 parent 追加 touch。
+      // 只在确认不是幂等重放后建立双方基线。
+      this.ensureJournalBaseline(parentId);
       this.ensureJournalBaseline(input.id);
       child = sessionRepository.createSession(this.db, input);
       const now = Date.now();
@@ -674,23 +704,10 @@ export class SqliteSessionStore
           metadata,
         },
       });
-      // 顺序：parent 的 command fact 行及 touch 先入日志，child 创建条目作为 fork 生效标记最后入日志。
-      if (parentJournaled) {
-        const parentOps = captureSessionEntryWriteOps(this.db, String(parentId), entryId, true);
-        if (parentOps.length > 0) {
-          appends.push({
-            sessionId: String(parentId),
-            entry: this.journal.appendEntry(String(parentId), parentOps),
-          });
-        }
-      }
-      const childOps = captureSessionPutOps(this.db, childId);
-      if (childOps.length > 0) {
-        appends.push({
-          sessionId: childId,
-          entry: this.journal.appendEntry(childId, childOps),
-        });
-      }
+      this.stageJournalWrites(appends, [
+        { sessionId: parentId, ops: captureSessionEntryWriteOps(this.db, parentId, entryId, true) },
+        { sessionId: childId, ops: captureSessionPutOps(this.db, childId) },
+      ]);
       this.db.exec("commit");
     } catch (error) {
       this.abortJournaledTransaction(error, appends);
@@ -773,8 +790,7 @@ export class SqliteSessionStore
     assertForkBundleChildLocal(bundle);
     const childId = String(child.id);
     const parentId = String(child.parentID);
-    const parentJournaled = this.journal.hasSession(parentId);
-    // 确认不是幂等重放后，在写 DB 前为 child 建空基线；parent 若已在 journal 中，随后只补 touch。
+    this.ensureJournalBaseline(child.parentID);
     this.ensureJournalBaseline(child.id);
     const persistedChild = sessionRepository.createSession(this.db, child);
     this.maybeThrowForkCommitFault("afterChild");
@@ -830,23 +846,10 @@ export class SqliteSessionStore
     this.maybeThrowForkCommitFault("afterCommandFact");
     this.maybeThrowForkCommitFault("beforeCommit");
 
-    // 顺序：parent 的 command fact 行/touch 先入日志，child 全量状态作为 fork 生效标记最后入日志。
-    if (parentJournaled) {
-      const parentOps = captureSessionEntryWriteOps(this.db, parentId, entryId, true);
-      if (parentOps.length > 0) {
-        journalAppends.push({
-          sessionId: parentId,
-          entry: this.journal.appendEntry(parentId, parentOps),
-        });
-      }
-    }
-    const childOps = captureFullSessionJournalOps(this.db, childId);
-    if (childOps.length > 0) {
-      journalAppends.push({
-        sessionId: childId,
-        entry: this.journal.appendEntry(childId, childOps),
-      });
-    }
+    this.stageJournalWrites(journalAppends, [
+      { sessionId: parentId, ops: captureSessionEntryWriteOps(this.db, parentId, entryId, true) },
+      { sessionId: childId, ops: captureFullSessionJournalOps(this.db, childId) },
+    ]);
     return persistedChild;
   }
 
@@ -1054,14 +1057,8 @@ export class SqliteSessionStore
 
   async purgeSessions(sessionIDs: SessionId[]): Promise<void> {
     this.throwBeforeWrite();
-    const ids = new Set<string>(sessionIDs.map(String));
-    for (const tree of sessionRepository.listOwnedSessionTrees(this.db, sessionIDs).values()) {
-      for (const id of tree) ids.add(String(id));
-    }
-    // 先删日志再删 DB 行：若 DB 删除失败，后续写入会按 SQLite 当前行重建基线，不丢 DB 事实；
-    // 反向顺序会在残留日志恢复时复活已彻底删除的会话。
-    for (const id of ids) this.journal.deleteSession(id);
-    sessionRepository.purgeSessions(this.db, sessionIDs);
+    // 只处理同一写锁内确认可删的树；被预留或已进入归档续删的会话不能在锁外先丢日志。
+    sessionRepository.purgeSessions(this.db, sessionIDs, (id) => this.journal.deleteSession(id));
   }
 
   async getSession(sessionID: SessionId): Promise<SessionInfo | null> {
@@ -1080,20 +1077,14 @@ export class SqliteSessionStore
     let changed = 0;
     this.db.exec("begin immediate");
     try {
-      // 认领条件是 workspace_id is null：必须在 UPDATE 前确定受影响集合，且只为已入 journal 的会话补日志。
-      const targets = sessionRepository
-        .legacySessionWorkspaceClaimTargets(this.db, input)
-        .filter((id) => this.journal.hasSession(String(id)));
+      // 认领条件是 workspace_id is null：必须在 UPDATE 前确定受影响集合，并为每个
+      // 旧库会话先捕获基线；只为已有 journal 建账会让首次认领后的路径状态无法重放。
+      const targets = sessionRepository.legacySessionWorkspaceClaimTargets(this.db, input);
+      for (const sessionId of targets) this.ensureJournalBaseline(sessionId);
       changed = sessionRepository.claimLegacySessionWorkspace(this.db, input);
-      for (const sessionId of targets) {
-        const ops = captureSessionPutOps(this.db, String(sessionId));
-        if (ops.length > 0) {
-          appends.push({
-            sessionId: String(sessionId),
-            entry: this.journal.appendEntry(String(sessionId), ops),
-          });
-        }
-      }
+      this.stageJournalWrites(appends, targets.map((sessionId) => ({
+        sessionId: String(sessionId), ops: captureSessionPutOps(this.db, sessionId),
+      })));
       this.db.exec("commit");
     } catch (error) {
       this.abortJournaledTransaction(error, appends);
@@ -1102,11 +1093,12 @@ export class SqliteSessionStore
     return changed;
   }
 
+  // 维护性 CAS 也会改变会话事实；旧库第一次走修复时必须先捕获 seq=0 基线，不能绕过 journal 留下不可恢复的路径状态。
   async repairLegacyRemoteSessionWorkspace(
     input: RepairLegacyRemoteSessionWorkspaceInput,
   ): Promise<boolean> {
     this.throwBeforeWrite();
-    return this.withJournalIfPresent(
+    return this.withJournaledWrite(
       input.sessionID,
       () => sessionRepository.repairLegacyRemoteSessionWorkspace(this.db, input),
       (changed) => (changed ? captureSessionPutOps(this.db, String(input.sessionID)) : []),
@@ -1115,7 +1107,7 @@ export class SqliteSessionStore
 
   async repairRemoteSessionPaths(input: RepairRemoteSessionPathsInput): Promise<boolean> {
     this.throwBeforeWrite();
-    return this.withJournalIfPresent(
+    return this.withJournaledWrite(
       input.sessionID,
       () => sessionRepository.repairRemoteSessionPaths(this.db, input),
       (changed) => (changed ? captureSessionPutOps(this.db, String(input.sessionID)) : []),
@@ -1221,15 +1213,10 @@ export class SqliteSessionStore
     payload: { text: string; [key: string]: unknown };
   }): Promise<void> {
     this.throwBeforeWrite();
-    // session_input 的 on conflict(id) 保留原 session_id：实际受影响的是既有行的归属会话。
-    const existing = this.db
-      .prepare("select session_id from session_input where id = ?")
-      .get(input.id) as { session_id: string } | undefined;
-    const sessionId = existing?.session_id ?? String(input.sessionID);
     this.withJournaledWrite(
-      sessionId as SessionId,
+      input.sessionID,
       () => sessionInputRepository.saveSessionInput(this.db, input),
-      () => captureSessionInputPutOps(this.db, sessionId, input.id),
+      (changed) => changed ? captureSessionInputPutOps(this.db, input.sessionID, input.id) : [],
     );
   }
 
@@ -1237,11 +1224,11 @@ export class SqliteSessionStore
     input: Parameters<NonNullable<SessionStorePort["commitPermissionFullAccess"]>>[0],
   ): Promise<void> {
     this.throwBeforeWrite();
-    this.ensureJournalBaseline(input.sessionID);
     const sessionId = String(input.sessionID);
     const appends: JournalWriteMarker[] = [];
     try {
-      await permissionFullAccessRepository.commitPermissionFullAccess(this.db, input, {
+      permissionFullAccessRepository.commitPermissionFullAccessSync(this.db, input, {
+        onBegin: () => this.ensureJournalBaseline(input.sessionID),
         onBeforeCommit: (db, sessionID) => {
           const touched: JournalTouchedRow[] = [
             ...input.queueItemIds.map(
@@ -1251,12 +1238,7 @@ export class SqliteSessionStore
             { kind: "session_entry", entryID: input.receipt.id },
           ];
           const ops = captureTouchedJournalOps(db, String(sessionID), touched);
-          if (ops.length > 0) {
-            appends.push({
-              sessionId,
-              entry: this.journal.appendEntry(sessionId, ops),
-            });
-          }
+          this.stageJournalWrites(appends, [{ sessionId, ops }]);
         },
       });
     } catch (error) {
@@ -1271,17 +1253,15 @@ export class SqliteSessionStore
     this.throwBeforeWrite();
     if (input.updates.length === 0) return;
     const sessionId = String(input.sessionID);
-    this.ensureJournalBaseline(input.sessionID);
     const appends: JournalWriteMarker[] = [];
     try {
       sessionInputRepository.updateSessionInputs(this.db, input, {
+        onBegin: () => this.ensureJournalBaseline(input.sessionID),
         onBeforeCommit: (db, _sessionID, updatedInputIDs) => {
-          const ops = updatedInputIDs.flatMap((id) =>
+          const ops = [...new Set(updatedInputIDs)].flatMap((id) =>
             captureSessionInputPutOps(db, sessionId, id),
           );
-          if (ops.length > 0) {
-            appends.push({ sessionId, entry: this.journal.appendEntry(sessionId, ops) });
-          }
+          this.stageJournalWrites(appends, [{ sessionId, ops }]);
         },
       });
     } catch (error) {
@@ -1298,18 +1278,13 @@ export class SqliteSessionStore
   }): Promise<void> {
     this.throwBeforeWrite();
     const sessionId = String(input.sessionID);
-    this.ensureJournalBaseline(input.sessionID);
     const appends: JournalWriteMarker[] = [];
     try {
       sessionInputRepository.promoteSessionInput(this.db, input, {
+        onBegin: () => this.ensureJournalBaseline(input.sessionID),
         onBeforeCommit: (db, touched) => {
           const ops = captureTouchedJournalOps(db, sessionId, touched);
-          if (ops.length > 0) {
-            appends.push({
-              sessionId,
-              entry: this.journal.appendEntry(sessionId, ops),
-            });
-          }
+          this.stageJournalWrites(appends, [{ sessionId, ops }]);
         },
       });
     } catch (error) {
@@ -1366,19 +1341,14 @@ export class SqliteSessionStore
 
   async updateTodos(input: { sessionID: SessionId; todos: TodoItem[] }): Promise<void> {
     this.throwBeforeWrite();
-    this.ensureJournalBaseline(input.sessionID);
     const appends: JournalWriteMarker[] = [];
     try {
       todoRepository.updateTodos(this.db, input, {
+        onBegin: () => this.ensureJournalBaseline(input.sessionID),
         onBeforeCommit: (db, sessionID) => {
           const toSessionId = String(sessionID);
           const ops = captureTodoReplaceOps(db, toSessionId);
-          if (ops.length > 0) {
-            appends.push({
-              sessionId: toSessionId,
-              entry: this.journal.appendEntry(toSessionId, ops),
-            });
-          }
+          this.stageJournalWrites(appends, [{ sessionId: toSessionId, ops }]);
         },
       });
     } catch (error) {

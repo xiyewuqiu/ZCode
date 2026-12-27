@@ -21,54 +21,13 @@
  *   避免再引入一份 C grammar。
  */
 
-/**
- * 索引支持的语言闭集。
- *
- * 注意：`contract.ts` 在 M0 已冻结，其 `ContextLanguage` 仍是 V2 的 6 种语言。
- * v3 的权威集合放在这里，内部模块统一从这里取；跨进程契约只把它当字符串展示
- * （`ContextFileSummaryInput.language` 边界处显式收窄）。
- */
-export type ContextLanguage =
-  | "typescript"
-  | "tsx"
-  | "javascript"
-  | "python"
-  | "go"
-  | "rust"
-  | "dart"
-  | "java"
-  | "kotlin"
-  | "swift"
-  | "c"
-  | "cpp"
-  | "csharp"
-  | "php"
-  | "ruby"
-  | "bash"
-  | "scala"
-  | "lua";
-
-/** 符号提取器键；`c` 与 `cpp` 共用同一套 C/C++ 提取器。 */
-export type ContextExtractorKey =
-  | "typescript"
-  | "python"
-  | "go"
-  | "rust"
-  | "java"
-  | "csharp"
-  | "cpp"
-  | "dart"
-  | "kotlin"
-  | "swift"
-  | "php"
-  | "ruby"
-  | "bash"
-  | "scala"
-  | "lua";
+/** 语言和提取器的闭集都从实际注册项推导，不能声明一种没有 grammar 的语言。 */
+export type ContextLanguage = (typeof definitions)[number]["id"];
+export type ContextExtractorKey = (typeof definitions)[number]["extractor"];
 
 /**
  * 语言分层：1 = V2 已内置，2 = vscode 包已提供 grammar，3 = 包内 vendored grammar。
- * 仅用于诊断与管理页展示，不参与检索决策。
+ * 发行清单校验来源：1/2 由 @vscode 提供，3 取包内资产；不参与检索排序。
  */
 export type ContextLanguageTier = 1 | 2 | 3;
 
@@ -83,7 +42,10 @@ export interface ContextLanguageDefinition {
   tier: ContextLanguageTier;
 }
 
-export const LANGUAGE_REGISTRY: readonly ContextLanguageDefinition[] = [
+// C 是唯一共享 grammar 的别名；TS、TSX 和 JS 只共享提取器，不能据此合并 grammar。
+const cppGrammar = { grammarWasmFile: "tree-sitter-cpp.wasm", extractor: "cpp", tier: 2 } as const;
+
+const definitions = [
   {
     id: "typescript",
     extensions: [".ts", ".mts", ".cts"],
@@ -197,8 +159,7 @@ export const LANGUAGE_REGISTRY: readonly ContextLanguageDefinition[] = [
   {
     id: "cpp",
     extensions: [".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h"],
-    grammarWasmFile: "tree-sitter-cpp.wasm",
-    extractor: "cpp",
+    ...cppGrammar,
     containerNodeTypes: [
       "namespace_definition",
       "class_specifier",
@@ -210,13 +171,11 @@ export const LANGUAGE_REGISTRY: readonly ContextLanguageDefinition[] = [
       "field_declaration_list",
       "function_definition",
     ],
-    tier: 2,
   },
   {
     id: "c",
     extensions: [".c"],
-    grammarWasmFile: "tree-sitter-cpp.wasm",
-    extractor: "cpp",
+    ...cppGrammar,
     containerNodeTypes: [
       "struct_specifier",
       "union_specifier",
@@ -225,7 +184,6 @@ export const LANGUAGE_REGISTRY: readonly ContextLanguageDefinition[] = [
       "field_declaration_list",
       "function_definition",
     ],
-    tier: 2,
   },
   {
     id: "php",
@@ -333,37 +291,38 @@ export const LANGUAGE_REGISTRY: readonly ContextLanguageDefinition[] = [
     ],
     tier: 3,
   },
-];
+] as const;
+
+export const LANGUAGE_REGISTRY: readonly ContextLanguageDefinition[] = Object.freeze(definitions);
+
+// 公开注册表和派生索引必须始终指向同一份定义。空原型防止旧库里的 constructor、
+// __proto__ 等未知语言被误当作文件名传给加载器。
+const byLanguage = Object.create(null) as Record<ContextLanguage, ContextLanguageDefinition>;
+const grammarFiles = Object.create(null) as Record<ContextLanguage, string>;
+const extensionLanguages = new Map<string, ContextLanguage>();
+for (const definition of LANGUAGE_REGISTRY) {
+  Object.freeze(definition.extensions);
+  Object.freeze(definition.containerNodeTypes);
+  byLanguage[definition.id] = Object.freeze(definition);
+  grammarFiles[definition.id] = definition.grammarWasmFile;
+  for (const extension of definition.extensions) extensionLanguages.set(extension, definition.id);
+}
 
 /** `@vscode/tree-sitter-wasm/wasm/` 或包内 vendored 目录下的 grammar 文件名。 */
-export const GRAMMAR_WASM_FILES: Readonly<Record<ContextLanguage, string>> = Object.freeze(
-  Object.fromEntries(
-    LANGUAGE_REGISTRY.map((definition) => [definition.id, definition.grammarWasmFile]),
-  ) as Record<ContextLanguage, string>,
+export const GRAMMAR_WASM_FILES: Readonly<Record<ContextLanguage, string>> = Object.freeze(grammarFiles);
+
+export const CONTEXT_LANGUAGES: readonly ContextLanguage[] = Object.freeze(
+  LANGUAGE_REGISTRY.map((definition) => definition.id),
 );
 
-export const CONTEXT_LANGUAGES: readonly ContextLanguage[] = LANGUAGE_REGISTRY.map(
-  (definition) => definition.id,
-);
-
-const EXTENSION_LANGUAGES: Readonly<Record<string, ContextLanguage>> = Object.freeze(
-  LANGUAGE_REGISTRY.reduce<Record<string, ContextLanguage>>((acc, definition) => {
-    for (const extension of definition.extensions) {
-      acc[extension] = definition.id;
-    }
-    return acc;
-  }, {}),
-);
-
-const EXTRACTOR_BY_LANGUAGE: Readonly<Record<ContextLanguage, ContextExtractorKey>> = Object.freeze(
-  Object.fromEntries(
-    LANGUAGE_REGISTRY.map((definition) => [definition.id, definition.extractor]),
-  ) as Record<ContextLanguage, ContextExtractorKey>,
-);
+/** 加载器按语言取完整定义，不从文件名反查来源，也不把提取器键当语言别名。 */
+export function definitionForLanguage(language: unknown): ContextLanguageDefinition | undefined {
+  return typeof language === "string" ? byLanguage[language as ContextLanguage] : undefined;
+}
 
 /** 语言 → 符号提取器键（`extract/index.ts` 据此分派，避免再手写一遍 switch 映射）。 */
 export function extractorForLanguage(language: ContextLanguage): ContextExtractorKey {
-  return EXTRACTOR_BY_LANGUAGE[language];
+  return byLanguage[language]?.extractor;
 }
 
 /** 所有语言容器节点类型的并集，供 cAST 切片统一判断。 */
@@ -549,7 +508,7 @@ export function detectFileKind(filePath: string): DetectedFileKind | null {
   const dot = lowerName.lastIndexOf(".");
   const extension = dot > 0 ? lowerName.slice(dot) : "";
 
-  const language = EXTENSION_LANGUAGES[extension];
+  const language = extensionLanguages.get(extension);
   if (language !== undefined) {
     return { language, textOnly: false };
   }
@@ -580,6 +539,8 @@ export function isBlacklistedFile(name: string): boolean {
 }
 
 function basenameOfRelative(filePath: string): string {
-  const index = filePath.lastIndexOf("/");
+  // scanner 产出 `/`，但公开的 detectFileKind 也会被 Windows 调用方直接传入 `\\`。
+  // 只看 POSIX 分隔符会漏掉 Dockerfile/Makefile 这类无扩展名文本文件。
+  const index = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
   return index < 0 ? filePath : filePath.slice(index + 1);
 }

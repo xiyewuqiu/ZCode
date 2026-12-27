@@ -18,8 +18,13 @@ import {
 import { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
 import { commandAdmissionOf } from "../executor.js";
 import { V4InputAdmissionRejectedError } from "../input-admission.js";
-import { requireRecord } from "../record-access.js";
-import type { V4CommandCoreHost, V4SessionRecordView } from "../types.js";
+import { assertCurrent, captureExecutionTarget, captureRecordOwner, hasActiveExecution, requireRecord } from "../record-access.js";
+import { V4CommandNoopError } from "../../v4-gateway.js";
+import {
+  residentChildBindingIdOf,
+  type V4CommandCoreHost,
+  type V4SessionRecordView,
+} from "../types.js";
 import {
   preflightCanonicalIntent,
   prepareEditReplacement,
@@ -131,11 +136,16 @@ async function editUserQuery(
     throw new V4EditTargetNotLatestError(payload.target.rowId);
   }
   const editTarget = resolution.editTarget;
+  // 附件 / 模型预检跨 await，旧编辑不能在预检后改为抢占新轮并截断它的分支。
+  const preemption = captureExecutionTarget(host, record);
+  const recordApp = record.app;
+  const { runtime } = recordApp;
   const replacement = await prepareEditReplacement(host, record, envelope, editTarget);
+  if (!preemption.isCurrent()) throw new V4CommandNoopError("guard.stopTargetChanged");
   // CommandInbox serializes external commands; Core's lease also excludes internal auto-drain
   // between Stop, branch cut and replacement admission.
   const leaseId = `edit:${envelope.commandId}`;
-  const lease = record.app.runtime.acquireForegroundPromotionLease?.({
+  const lease = runtime.acquireForegroundPromotionLease?.({
     leaseId,
     mode: "after-current",
     promotedInputId: envelope.commandId,
@@ -146,6 +156,20 @@ async function editUserQuery(
       "Edit foreground promotion is busy",
     );
   let leaseTransferred = false;
+  const assertOwnedAndIdle = () => {
+    // 修复依据：branch cut 是破坏性写入；旧编辑在任一 await 后若实例换绑或新轮已接管，
+    // 继续 rewind 会截断新分支。租约负责正常准入互斥，这里负责把迟到旧执行变成 noop。
+    if (
+      host.getRecord(recordApp.sessionId) !== record ||
+      record.app !== recordApp ||
+      recordApp.runtime !== runtime ||
+      record.activeAbortController !== undefined ||
+      runtime?.getActiveTurnInfo?.() !== undefined ||
+      runtime?.getActiveForegroundExecutionId?.() !== undefined
+    ) {
+      throw new V4CommandNoopError("guard.stopTargetChanged");
+    }
+  };
   try {
     const runtimeHasActiveTurn =
       record.app.runtime?.getActiveTurnInfo?.() !== undefined ||
@@ -155,11 +179,14 @@ async function editUserQuery(
       // activeAbortController；只检查后者会让 rewind 与旧模型请求并发，随后新 prompt 被
       // turn_not_steerable 拒绝。必须把 runtime-owned active turn 也纳入 preempt barrier。
       await preemptActiveTurnAndWait(host, record, {
+        execution: preemption,
         abortMessage: "v4 editUserQuery preempts active turn",
         goalPausedMutationReason: "edit_user_query_goal_paused",
       });
     }
+    assertOwnedAndIdle();
     let conversationRewindCommitted = false;
+
     if ((payload.workspaceMode ?? "preserve") === "rewind") {
       const turnMessageIds = resolution.messageIds ??
         host.getMessageIdsForTurnRow?.(record.app.sessionId, resolution.row.rowId) ?? [
@@ -171,6 +198,7 @@ async function editUserQuery(
         traceContext: record.traceContext,
       };
       const preview = await record.app.runtime.previewWorkspaceFileRewind(fileOptions);
+      assertOwnedAndIdle();
       // shell/ignored 变更无法证明完整回滚。组合模式 fail closed，并把最新 preview 原样返回 UI。
       if (!preview.canApply || preview.ignoredFiles.length > 0 || preview.safeFiles.length === 0) {
         const reasonCode =
@@ -197,10 +225,12 @@ async function editUserQuery(
       const applied = await record.app.runtime.applyWorkspaceFileRewind({
         ...fileOptions,
         commitAfterApply: async () => {
+          assertOwnedAndIdle();
           await submitConversationRewind(host, record, editTarget.transcriptMessageId);
           conversationRewindCommitted = true;
         },
       });
+      assertOwnedAndIdle();
       if (!applied.applied) {
         await host.cancelInputCommand?.(
           record.app.sessionId,
@@ -217,7 +247,9 @@ async function editUserQuery(
       }
     }
     if (!conversationRewindCommitted) {
+      assertOwnedAndIdle();
       await submitConversationRewind(host, record, editTarget.transcriptMessageId);
+      assertOwnedAndIdle();
     }
     const execution = await replacement.execute(lease ? leaseId : undefined);
     leaseTransferred = execution.leaseTransferred;
@@ -248,7 +280,7 @@ async function editUserQuery(
       }
     );
   } finally {
-    if (lease && !leaseTransferred) record.app.runtime.releaseForegroundPromotionLease(leaseId);
+    if (lease && !leaseTransferred) runtime.releaseForegroundPromotionLease(leaseId);
   }
 }
 
@@ -272,8 +304,12 @@ async function retryTurn(
     throw new V4RetryTargetNotLatestError(payload.target.rowId);
   }
   const attachmentRefs = stableAttachmentRefs(resolution.editTarget);
-  const attachments = await mapAttachmentRefsToTurnAttachments(record.app, attachmentRefs);
-  // retry 与 edit 共用破坏性 branch cut；模型不可用时必须保留原活动分支。
+  const recordApp = record.app;
+  const { runtime } = recordApp;
+  // retry 与 edit 共用破坏性 branch cut；模型预检和附件解析期间固定旧执行目标，
+  // 不能等 rewind 前重新读取 controller，否则迟到 retry 会误杀后来启动的新轮。
+  const preemption = captureExecutionTarget(host, record);
+  const attachments = await mapAttachmentRefsToTurnAttachments(recordApp, attachmentRefs);
   const preparedIntent = await preflightCanonicalIntent(
     host,
     record,
@@ -283,20 +319,68 @@ async function retryTurn(
     attachmentRefs,
     attachments,
   );
-  // 从 assistant 就近回溯 user 会误选中途的合成提醒；使用已解析的原始输入边界。
-  await submitConversationRewind(host, record, resolution.editTarget.transcriptMessageId);
-  await startCanonicalIntent(
-    host,
-    record,
-    envelope,
-    resolution.editTarget,
-    resolution.editTarget.intent.text,
-    attachmentRefs,
-    attachments,
-    undefined,
-    { preparedIntent },
-  );
-  return undefined;
+  if (!preemption.isCurrent()) throw new V4CommandNoopError("guard.stopTargetChanged");
+  const leaseId = `retry:${envelope.commandId}`;
+  const lease = runtime.acquireForegroundPromotionLease?.({
+    leaseId,
+    mode: "after-current",
+    promotedInputId: envelope.commandId,
+  });
+  if (lease && lease.kind !== "acquired")
+    throw new V4InputAdmissionRejectedError(
+      "fault.command.inputRejected",
+      "Retry foreground promotion is busy",
+    );
+  // 只有续跑确已接管才移交；不能按 intent 预判，否则抢占或 rewind 失败会永久占住租约。
+  let leaseTransferred = false;
+  const assertOwnedAndIdle = () => {
+    // 修复依据：branch cut 只能作用于捕获的 record/runtime 代际；任何换绑或新轮接管都
+    // 必须 noop，不能把旧 retry 的 rewind 写进新 branch。
+    if (
+      host.getRecord(recordApp.sessionId) !== record ||
+      record.app !== recordApp ||
+      recordApp.runtime !== runtime ||
+      record.activeAbortController !== undefined ||
+      runtime?.getActiveTurnInfo?.() !== undefined ||
+      runtime?.getActiveForegroundExecutionId?.() !== undefined
+    ) {
+      throw new V4CommandNoopError("guard.stopTargetChanged");
+    }
+  };
+  try {
+    const runtimeHasActiveTurn =
+      runtime?.getActiveTurnInfo?.() !== undefined ||
+      runtime?.getActiveForegroundExecutionId?.() !== undefined;
+    if (record.activeAbortController || runtimeHasActiveTurn) {
+      await preemptActiveTurnAndWait(host, record, {
+        execution: preemption,
+        abortMessage: "v4 retryTurn preempts active turn",
+        goalPausedMutationReason: "retry_turn_goal_paused",
+      });
+    }
+    assertOwnedAndIdle();
+    // 从 assistant 就近回溯 user 会误选中途的合成提醒；使用已解析的原始输入边界。
+    await submitConversationRewind(host, record, resolution.editTarget.transcriptMessageId);
+    assertOwnedAndIdle();
+    await startCanonicalIntent(
+      host,
+      record,
+      envelope,
+      resolution.editTarget,
+      resolution.editTarget.intent.text,
+      attachmentRefs,
+      attachments,
+      undefined,
+      {
+        preparedIntent,
+        ...(lease ? { requireIdle: true, foregroundPromotionLeaseId: leaseId } : {}),
+      },
+    );
+    leaseTransferred = resolution.editTarget.intent.kind === "sendGoalCommand";
+    return undefined;
+  } finally {
+    if (lease && !leaseTransferred) runtime.releaseForegroundPromotionLease(leaseId);
+  }
 }
 
 /**
@@ -321,18 +405,29 @@ async function forkAssistant(
   if (!host.resolveStableForkTarget) {
     throw new Error("v4 forkAssistant requires host.resolveStableForkTarget capability");
   }
-  const resolution = await host.resolveStableForkTarget(record.app.sessionId, payload.target.rowId);
+  const { app } = record;
+  const { runtime } = app;
+  const resolution = await host.resolveStableForkTarget(app.sessionId, payload.target.rowId);
   if (!resolution.ok) {
     throw new V4ForkTargetGuardError(resolution.reasonCode, payload.target.rowId);
+  }
+  // 解析稳定边界需要读历史，不能将旧实例的边界提交给同名新实例；允许原实例继续运行。
+  if (host.getRecord(app.sessionId) !== record || record.app !== app || app.runtime !== runtime) {
+    throw new V4CommandNoopError("guard.stopTargetChanged");
   }
   if (!host.forkStableConversation) {
     throw new Error("v4 forkAssistant requires host.forkStableConversation capability");
   }
-  const { forkedSessionId } = await host.forkStableConversation(record.app.sessionId, {
+  const { requestIdentity } = commandAdmissionOf(envelope);
+  const { forkedSessionId } = await host.forkStableConversation(app.sessionId, {
     target: resolution.target,
     goalBoundary: resolution.goalBoundary,
     sourceCommandId: envelope.commandId,
+    ...(requestIdentity ? { requestIdentity } : {}),
     revisionAtDecision: envelope.baseRevision ?? 0,
+    ...(residentChildBindingIdOf(envelope)
+      ? { residentChildBindingId: residentChildBindingIdOf(envelope) }
+      : {}),
     // 目标 cwd 只改变 child 的执行目录；仍是 conversation-only fork，不触发 checkpoint 回退。
     ...(payload.targetCwd ? { targetCwd: payload.targetCwd } : {}),
   });

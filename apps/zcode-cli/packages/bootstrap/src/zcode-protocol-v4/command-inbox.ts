@@ -1,10 +1,12 @@
 // Command inbox：统一命令 admission 与查询入口。
 // 三类事实严格分离：in-flight / live input 永远 pinned；只有 settled 进入 512/session LRU。
 import { createHash } from "node:crypto";
+import type { SessionExecutionTarget } from "../session-execution/index.js";
 import type {
   CommandAck,
   CommandEnvelope,
   CommandKey,
+  CommandPayloadMap,
   ConversationInputIntent,
 } from "@zcode/shared/zcode-protocol-v4";
 import {
@@ -12,6 +14,7 @@ import {
   COMMANDS_REQUIRING_BASE_REVISION,
   PROTOCOL_V4_LIMITS,
   ROW_TARGETING_COMMANDS,
+  commandAckSchema,
   parseCommandEnvelope,
 } from "@zcode/shared/zcode-protocol-v4";
 
@@ -22,7 +25,52 @@ export type GuardDecision =
   | { verdict: "reject"; reasonCode: string; message?: string }
   | { verdict: "noop"; reasonCode: string; result?: CommandAck["result"] };
 
-type PersistentLookup = (key: CommandKey) => Promise<CommandAck | null> | CommandAck | null;
+/** 内部查重元数据不属于 wire ACK，只有 inbox 消费。 */
+export type PersistentCommandAck = CommandAck & { requestIdentity?: string };
+type PersistentLookup = (key: CommandKey) => Promise<PersistentCommandAck | null> | PersistentCommandAck | null;
+
+// 控制不能等持锁的输入。同一交互、后台工作或前台执行则必须共用目标 gate，
+// 否则慢查账会让旧停止越过恢复，或让同一审核的撤销和提交倒序。
+function admissionKey(envelope: CommandEnvelope, bucket: string, target?: ExecutionCheck): string {
+  const { type, payload } = envelope;
+  switch (type) {
+    case "stop": {
+      const expected = (payload as CommandPayloadMap["stop"]).expectedForegroundExecutionId;
+      return JSON.stringify([bucket, "stop", expected ?? target?.foregroundExecutionId]);
+    }
+    case "stopSubagent":
+      return JSON.stringify([bucket, "background", (payload as CommandPayloadMap["stopSubagent"]).taskId]);
+    case "resumeWorkflowRun":
+    case "amendWorkflowRunSettings":
+    case "cancelBackgroundWork":
+      return JSON.stringify([bucket, "background", (payload as CommandPayloadMap[typeof type]).workId]);
+    case "revokeWorkspaceHookTrust":
+    case "resolveInteraction":
+    case "snoozeInteractionAutoResolution":
+    case "respondWorkspaceHookReview":
+    case "toggleWorkspaceHookReviewItem": {
+      const review = payload as CommandPayloadMap[typeof type];
+      // 非 flow 的信任撤销没有交互目标，仍是普通会话写。
+      return "interactionId" in review ? JSON.stringify([bucket, "interaction", review.interactionId]) : bucket;
+    }
+    default:
+      return bucket;
+  }
+}
+
+/** 入站和 Inbox 共用；原始信封可能尚未通过 schema，不能因探测目标而抛错。 */
+export function mayInterruptForeground({ type, payload }: { type?: unknown; payload?: unknown }): boolean {
+  return type === "stop" || type === "pauseGoal" || type === "editUserQuery" || type === "retryTurn" ||
+    type === "sendQueuedNow" ||
+    (type === "sendText" && (payload as { requestedDelivery?: unknown } | null | undefined)?.requestedDelivery === "startNow");
+}
+
+// 只在已解析的本地信封上携带复核能力，既不进入 payload/摘要，也不随 ACK 或持久化传播。
+type ExecutionCheck = Pick<SessionExecutionTarget, "isCurrent"> & Partial<Pick<SessionExecutionTarget, "foregroundExecutionId">>;
+const executionTarget = Symbol("v4.executionTarget");
+export function isCommandTargetCurrent(envelope: CommandEnvelope): boolean {
+  return (envelope as CommandEnvelope & { [executionTarget]?: ExecutionCheck })[executionTarget]?.isCurrent() ?? true;
+}
 
 /** Host 编排、延后发出的 fork 到新 worktree：targetCwd 只有 Host 的 worktree 服务能设置。 */
 function isHostDeferredFork(envelope: CommandEnvelope): boolean {
@@ -33,6 +81,11 @@ function isHostDeferredFork(envelope: CommandEnvelope): boolean {
 }
 
 export interface CommandInboxHost {
+  /** 先于查账 / 等待 FIFO 固定停止、抢占的原执行，宿主复用 session-execution。 */
+  captureExecutionTarget?(sessionId: string): ExecutionCheck | undefined;
+  /** 网关关闭也覆盖无预留 sessionId 的全局创建，与单条连接断开无关。 */
+  isClosed?(): boolean;
+  isSessionStopping?(sessionId: string): boolean;
   /** 幂等查询完成后、持有 session admission 时准备冷会话，不另设接受队列。 */
   prepareDecision?(envelope: CommandEnvelope): Promise<void>;
 
@@ -57,9 +110,19 @@ interface CommandEntry {
   requestIdentity?: string;
 }
 
-interface InFlightEntry extends CommandEntry {
+interface CommandRead {
+  facts: Promise<PersistentCommandAck | null>;
+  /** 先 query 后 handle：绑定本次读取期间的占位，不跨 reset 重新按 sessionId 寻址。 */
+  final?: Promise<CommandAck>;
+}
+
+interface InFlightEntry {
+  /** 首次 await 前已占位，但 guard 尚未给出 ACK。 */
+  ack?: CommandAck;
+  /** 队列已明确取消，但原 execute 还没返回；不提前放行下一条写。 */
+  cancelled?: CommandAck;
+  requestIdentity?: string;
   final: Promise<CommandAck>;
-  resolveFinal: (ack: CommandAck) => void;
 }
 
 type CommandFinal = Pick<
@@ -79,15 +142,17 @@ export type CommandInboxOutcome =
       ack: CommandAck;
       /** CLI 串行 admission 分配的权威顺序；用它构造 ConversationInputIntent。 */
       admissionSeq: number;
+      requestIdentity: string;
       admittedAt: number;
       queueItemId: string;
-      /** 执行完成后回填终态。必须调用一次，用于释放 per-session admission gate。 */
-      settle: (final: CommandFinal) => void;
+      /** 跨异步落账后仍按本次 admission 的真实目标复核封写，不从 wire key 猜会话。 */
+      isStopping: () => boolean;
+      /** 执行完成后回填终态并释放原 gate，返回与重试和查询共享的裁决。 */
+      settle: (final: CommandFinal) => CommandAck;
     };
 
 // createSession 与 null sessionId query 归全局桶。
 const GLOBAL_BUCKET = "@global";
-const APP_CONTROL_COMMAND_PREFIX = "app-control-";
 // Host 每次派发 createSession 时按当时的项目 roots 和灰度开关补入（zcodeAgentService
 // buildConversationCommandEnvelope），不属于调用者请求。
 const HOST_DERIVED_CREATE_SESSION_FIELDS = new Set([
@@ -97,25 +162,29 @@ const HOST_DERIVED_CREATE_SESSION_FIELDS = new Set([
   "offPeakToolEnabled",
 ]);
 
-function requestIdentity(envelope: CommandEnvelope): string | undefined {
-  if (!envelope.commandId.startsWith(APP_CONTROL_COMMAND_PREFIX)) return undefined;
+// 首发与续发的 source.title 都是展示信息；只处理输入位置，不能误删审批 answer 或工作流参数。
+function withoutSourceTitle(input: unknown): unknown {
+  if (!input || typeof input !== "object" || !("source" in input)) return input;
+  const { source } = input;
+  if (!source || typeof source !== "object" || !("title" in source)) return input;
+  const { title: _title, ...identity } = source;
+  return { ...input, source: identity };
+}
+
+function requestIdentity(envelope: CommandEnvelope): string {
+  // 连接重建不改变命令身份；不按前缀区分客户端，否则普通命令同键改正文也能拿到旧 ACK。
   // 同 requestId 改正文曾被当成合法重试，直接回放旧 ACK。摘要随原 owner 条目存活，
   // 不另建 ledger，也不保存凭据正文；issuedAt 和重读得到的 CAS 水位不是业务请求身份。
   let payload = envelope.payload;
   if (envelope.type === "createSession" && payload && typeof payload === "object") {
     // Bug 根因：项目 roots 在两次重试之间变化时，Host 补入的附加目录随之变化（E2E 实测 [] → [新 root]），
     // 同一创建请求被判成 proto.commandConflict。派发时补入的执行上下文不参与请求身份。
-    payload = Object.fromEntries(
+    const create = Object.fromEntries(
       Object.entries(payload).filter(([name]) => !HOST_DERIVED_CREATE_SESSION_FIELDS.has(name)),
     );
-  }
-  if (payload && typeof payload === "object" && "source" in payload) {
-    const source = payload.source;
-    if (source && typeof source === "object" && "kind" in source && source.kind === "session") {
-      // 来源标题可能在重试前自动更新；只排除展示标题，保留来源身份且不改已接纳的来源事实。
-      const { title: _title, ...identity } = source as Record<string, unknown>;
-      payload = { ...payload, source: identity };
-    }
+    payload = { ...create, firstInput: withoutSourceTitle(create.firstInput) };
+  } else {
+    payload = withoutSourceTitle(payload);
   }
   if (payload && typeof payload === "object" && "modelExecution" in payload) {
     const execution = payload.modelExecution;
@@ -130,7 +199,7 @@ function requestIdentity(envelope: CommandEnvelope): string | undefined {
     (_key, value: unknown) =>
       value && typeof value === "object" && !Array.isArray(value)
         ? Object.fromEntries(
-            Object.entries(value).sort(([left], [right]) => left.localeCompare(right)),
+            Object.entries(value).sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)),
           )
         : value,
   );
@@ -149,6 +218,10 @@ type GateRelease = () => void;
  */
 class AsyncGateRegistry {
   private readonly tails = new Map<string, Promise<void>>();
+
+  has(key?: string): boolean {
+    return key === undefined ? this.tails.size > 0 : this.tails.has(key);
+  }
 
   async acquire(key: string): Promise<GateRelease> {
     const previous = this.tails.get(key) ?? Promise.resolve();
@@ -174,7 +247,8 @@ export class CommandInbox {
   private readonly liveInputs = new Map<string, Map<string, LiveInputEntry>>();
   private readonly settled = new Map<string, Map<string, CommandEntry>>();
   private readonly admissionSeq = new Map<string, number>();
-  private readonly keyGates = new AsyncGateRegistry();
+  private readonly reads = new Map<string, Map<string, CommandRead>>();
+  private readonly releases = new Map<string, Promise<void>>();
   private readonly sessionGates = new AsyncGateRegistry();
 
   constructor(private readonly host: CommandInboxHost) {}
@@ -191,104 +265,140 @@ export class CommandInbox {
       });
     }
     const envelope = parsed.envelope;
+    // 必须先确定合法桶再查重，否则带 sessionId 的创建可以绕开全局桶，反向也会泄漏创建回执。
+    if ((envelope.type === "createSession") !== (envelope.sessionId === null)) {
+      return this.ackOnly({
+        commandId: envelope.commandId,
+        status: "rejected",
+        reasonCode: envelope.sessionId === null ? "proto.sessionNotFound" : "proto.invalidPayload",
+        revisionAtDecision: 0,
+      });
+    }
     const identity = requestIdentity(envelope);
     const key = { sessionId: envelope.sessionId, commandId: envelope.commandId };
     const bucketKey = this.bucketKey(envelope.sessionId);
-    const releaseKey = await this.keyGates.acquire(this.keyGateKey(key));
+    const existing = this.memoryEntry(key);
+    if (existing) {
+      if (existing.requestIdentity && existing.requestIdentity !== identity)
+        return this.ackOnly(this.requestConflict(key, existing.ack));
+      const ack = "final" in existing ? await existing.final : existing.ack;
+      // 冷回源的原摘要可能与抢先占位的请求不同；跟随者同样不能拿到原副作用结果。
+      if (existing.requestIdentity && existing.requestIdentity !== identity)
+        return this.ackOnly(this.requestConflict(key, ack));
+      return this.ackOnly(this.retryAck(ack));
+    }
+    // 创建回执按 null 全局键重放；Host 已预留 ID 时，配置和首发必须占该会话的普通写位。
+    // 否则 record 已注册而首发尚未提交时，另一端的发送会先执行，两个输入还会拿到同一序号。
+    const admissionSession = envelope.type === "createSession"
+      ? (envelope.payload as CommandPayloadMap["createSession"]).sessionId ?? null
+      : key.sessionId;
+    const admissionBucket = this.bucketKey(admissionSession);
+    const stopping = (): boolean => this.stopping(admissionSession);
+    // 本地封写不调用宿主；旧代排空期间不能再向其 FIFO 加入等待者。
+    if (admissionSession !== null && this.releases.has(admissionSession)) return this.ackOnly(this.stoppingAck(key));
 
-    try {
-      const conflict = this.requestConflict(key, identity);
-      if (conflict) return this.ackOnly(conflict);
-      const existing = await this.lookupExact(key);
-      if (existing) return this.ackOnly(this.retryAck(existing));
-
-      // 固定锁序：key gate → per-session admission gate。session gate 持有到 settle，
-      // 因而同 session 不同 commandId 以 CLI 实际执行 admission 的顺序串行。
-      const releaseSession = await this.sessionGates.acquire(bucketKey);
-      try {
-        // 等待 session gate 期间，上一条命令可能增量写入了本 key 的持久化事实。
-        const afterWaitConflict = this.requestConflict(key, identity);
-        if (afterWaitConflict) {
-          releaseSession();
-          return this.ackOnly(afterWaitConflict);
-        }
-        const afterWait = await this.lookupExact(key);
-        if (afterWait) {
-          releaseSession();
-          return this.ackOnly(this.retryAck(afterWait));
-        }
-
-        await this.host.prepareDecision?.(envelope);
-        const decision = this.decide(envelope);
-        if (decision.kind === "ack") {
-          if (decision.remember)
-            this.rememberSettled(bucketKey, envelope.commandId, {
-              ack: decision.ack,
-              requestIdentity: identity,
-            });
-          releaseSession();
-          return this.ackOnly(decision.ack);
-        }
-
-        const nextAdmissionSeq = (this.admissionSeq.get(bucketKey) ?? 0) + 1;
-        const admittedAt = this.host.now?.() ?? Date.now();
-        this.admissionSeq.set(bucketKey, nextAdmissionSeq);
-        let resolveFinal!: (ack: CommandAck) => void;
-        const final = new Promise<CommandAck>((resolve) => {
-          resolveFinal = resolve;
-        });
-        const entry: InFlightEntry = {
-          ack: decision.ack,
-          requestIdentity: identity,
-          final,
-          resolveFinal,
-        };
-        this.mapFor(this.inFlight, bucketKey).set(envelope.commandId, entry);
-
-        // 旧单表 LRU 会在 >512 条 churn 时淘汰仍在执行/队列里的命令，随后
-        // query 返回 unknown、重试再次执行。新命令先 pin，再释放 key gate。
-        releaseKey();
-        let settled = false;
-        return {
-          kind: "execute",
-          envelope,
-          ack: decision.ack,
-          admissionSeq: nextAdmissionSeq,
-          admittedAt,
-          queueItemId: queueItemIdForCommand(envelope.commandId),
-          settle: (final) => {
-            if (settled) return;
-            settled = true;
-            const live = this.liveInputs.get(bucketKey)?.get(envelope.commandId);
-            const ack = {
-              ...decision.ack,
-              ...final,
-            };
-            this.inFlight.get(bucketKey)?.delete(envelope.commandId);
-            if (live) {
-              live.ack = ack;
-            } else {
-              this.rememberSettled(bucketKey, envelope.commandId, {
-                ack,
-                requestIdentity: identity,
-              });
-            }
-            // 在途 duplicate 过去直接拿 admission ACK，fork/create 尚无 child
-            // result 时就返回，ACK 丢失重试会导航失败。所有同 key 请求必须共享这一个
-            // final promise，并在释放 session FIFO 前看到同一终态。
-            entry.resolveFinal(ack);
-            releaseSession();
-          },
-        };
-      } catch (error) {
-        releaseSession();
-        throw error;
+    // 第一次 await 之前按键占位并领取会话排位。旧实现先查账再排位，慢读会被后发输入超车；
+    // 重试若持有互斥锁等待 final，又会把其后的异意图冲突一起挂住。
+    const final = Promise.withResolvers<CommandAck>();
+    const entry: InFlightEntry = { requestIdentity: identity, final: final.promise };
+    const active = this.mapFor(this.inFlight, bucketKey);
+    active.set(key.commandId, entry);
+    const reading = this.reads.get(bucketKey)?.get(key.commandId);
+    if (reading) reading.final = entry.final;
+    let release: GateRelease | undefined;
+    const finish = (ack: CommandAck, remember = false): CommandAck => {
+      if (active.get(key.commandId) !== entry) return entry.ack!;
+      entry.ack = ack;
+      active.delete(key.commandId);
+      if (active.size === 0) this.inFlight.delete(bucketKey);
+      if (remember) {
+        const live = this.liveInputs.get(bucketKey)?.get(key.commandId);
+        if (live) live.ack = ack;
+        else this.rememberSettled(bucketKey, key.commandId, { ack, requestIdentity: identity });
       }
+      final.resolve(ack);
+      release?.();
+      return ack;
+    };
+    const stopAdmission = () => {
+      const ack = this.stoppingAck(key);
+      finish(ack);
+      return this.ackOnly(ack);
+    };
+    try {
+      // 只有 Stop 的 gate 需要提前知道原前台；普通写必须先排位再调用可同步重入的宿主。
+      const capture = () => key.sessionId !== null && mayInterruptForeground(envelope)
+        ? this.host.captureExecutionTarget?.(key.sessionId)
+        : undefined;
+      const stopTarget = envelope.type === "stop" ? capture() : undefined;
+      const gate = admissionKey(envelope, admissionBucket, stopTarget);
+      const pending = [this.sessionGates.acquire(gate)];
+      if (envelope.type === "resumeWorkflowRun" || envelope.type === "amendWorkflowRunSettings") {
+        // 恢复和修订仍属普通写，同时与同 workId 的取消互斥。在同一同步段排位，不嵌套拿锁。
+        pending.push(this.sessionGates.acquire(admissionBucket));
+      }
+      // 封写或捕获目标失败可以立即返回，但排位必须等前驱释放后再归还，否则后继会越过前驱。
+      release = () => { for (const grant of pending) void grant.then((unlock) => unlock()); };
+      if (stopping()) return stopAdmission();
+      const target = envelope.type === "stop" ? stopTarget : capture();
+      if (target) Object.defineProperty(envelope, executionTarget, { value: target });
+      const grants = await Promise.all(pending);
+      release = () => { for (const unlock of grants) unlock(); };
+      if (stopping()) return stopAdmission();
+      // query 先到时，读取可能在等待 FIFO 期间已完成并移出 reads；必须消费绑定的原读，
+      // 不能二次查账把已知的失败或未知副作用误判成未执行。
+      const found = await (reading?.facts ?? this.readFacts(key));
+      if (!found && !stopping()) await this.host.prepareDecision?.(envelope);
+      // 冷准备、等待 FIFO 和查账期间，事件流可能已补上原命令的 pin 或终态。
+      // inFlight 只是查账占位，不能遮住这些事实，更不能以本次重试的正文替它补写摘要。
+      const committed = this.recordedEntry(bucketKey, key.commandId);
+      if (committed || found) {
+        if (committed && found?.requestIdentity) committed.requestIdentity ??= found.requestIdentity;
+        const { requestIdentity: original, ...ack } = committed
+          ? { ...committed.ack, requestIdentity: committed.requestIdentity }
+          : found!;
+        entry.requestIdentity = original;
+        finish(ack);
+        return this.ackOnly(original && original !== identity ? this.requestConflict(key, ack) : this.retryAck(ack));
+      }
+      if (stopping()) return stopAdmission();
+      const decision = this.decide(envelope);
+      if (decision.kind === "ack") {
+        finish(decision.ack, true);
+        return this.ackOnly(decision.ack);
+      }
+      const admissionSeq = (this.admissionSeq.get(admissionBucket) ?? 0) + 1;
+      const admittedAt = this.host.now?.() ?? Date.now();
+      this.admissionSeq.set(admissionBucket, admissionSeq);
+      entry.ack = decision.ack;
+      return {
+        kind: "execute",
+        envelope,
+        ack: decision.ack,
+        admissionSeq,
+        requestIdentity: identity,
+        admittedAt,
+        queueItemId: queueItemIdForCommand(envelope.commandId),
+        isStopping: stopping,
+        settle: (result) => finish(entry.cancelled ?? { ...decision.ack, ...result }, true),
+      };
     } catch (error) {
-      return this.ackOnly(this.queryUnavailableAck(key, error));
+      // 封写探测本身也可能抛错。异常路径不能再次调用它，漏掉 final 和排位释放。
+      const ack = admissionSession !== null && this.releases.has(admissionSession)
+        ? this.stoppingAck(key) : this.queryUnavailableAck(key, error);
+      finish(ack);
+      return this.ackOnly(ack);
+    }
+  }
+
+  /** 已受理队首的内部提升复用同一 gate，不生成新的用户命令或建立第二份队列。 */
+  async promoteQueuedInput(sessionId: string, promote: () => Promise<void>): Promise<void> {
+    if (this.stopping(sessionId)) return;
+    const release = await this.sessionGates.acquire(this.bucketKey(sessionId));
+    try {
+      if (!this.stopping(sessionId)) await promote();
     } finally {
-      // execute 路径已在 pin 后提前 release；release 幂等，其他路径在这里释放。
-      releaseKey();
+      release();
     }
   }
 
@@ -302,14 +412,16 @@ export class CommandInbox {
   /** queue/guide admission 后 pin 同一个完整 intent；settled churn 不得触及它。 */
   pinLiveInput(sessionId: string, intent: ConversationInputIntent, ack?: CommandAck): void {
     const bucketKey = this.bucketKey(sessionId);
-    const previous =
-      this.inFlight.get(bucketKey)?.get(intent.sourceCommandId) ??
-      this.liveInputs.get(bucketKey)?.get(intent.sourceCommandId) ??
-      this.settled.get(bucketKey)?.get(intent.sourceCommandId);
-    this.mapFor(this.liveInputs, bucketKey).set(intent.sourceCommandId, {
+    const bucket = this.mapFor(this.liveInputs, bucketKey);
+    const existingLive = bucket.get(intent.sourceCommandId);
+    const flight = this.inFlight.get(bucketKey)?.get(intent.sourceCommandId);
+    // 未经 guard 的占位可能只是冲突重投；只有已准入命令才有权向 live 事实传递摘要。
+    const previous = flight?.ack ? flight : existingLive ?? this.recordedEntry(bucketKey, intent.sourceCommandId);
+    bucket.set(intent.sourceCommandId, {
       intent,
       requestIdentity: previous?.requestIdentity,
       ack: ack ??
+        existingLive?.ack ??
         previous?.ack ?? {
           commandId: intent.sourceCommandId,
           status: "accepted",
@@ -319,22 +431,51 @@ export class CommandInbox {
     this.settled.get(bucketKey)?.delete(intent.sourceCommandId);
   }
 
+  /** 仅消费原队列项的明确取消；移除投影、提升和断线本身都不是取消。 */
+  cancelLiveInput(sessionId: string, item: Pick<ConversationInputIntent, "sourceCommandId" | "queueItemId">): void {
+    const commandId = item.sourceCommandId;
+    const live = this.liveInputs.get(this.bucketKey(sessionId))?.get(commandId);
+    if (!live || live.intent.queueItemId !== item.queueItemId) return;
+    this.releaseLiveInput({ sessionId, commandId }, {
+      commandId,
+      status: "failed",
+      reasonCode: "fault.command.inputCancelled",
+      revisionAtDecision: live.ack.revisionAtDecision,
+    });
+  }
+
   /** queue/guide 进入 transcript、取消或失败时解除 pin，并可把终态转入 settled LRU。 */
   releaseLiveInput(key: CommandKey, finalAck?: CommandAck): void {
     const bucketKey = this.bucketKey(key.sessionId);
-    const live = this.liveInputs.get(bucketKey)?.get(key.commandId);
-    this.liveInputs.get(bucketKey)?.delete(key.commandId);
+    const inputs = this.liveInputs.get(bucketKey);
+    const live = inputs?.get(key.commandId);
+    const settled = this.settled.get(bucketKey)?.get(key.commandId);
+    inputs?.delete(key.commandId);
+    if (inputs?.size === 0) this.liveInputs.delete(bucketKey);
+    const flight = this.inFlight.get(bucketKey)?.get(key.commandId);
+    if (live && flight?.ack && finalAck?.status === "failed") {
+      // 取消可能由控制消息在 execute 返回前触发。沿用该次在途记录，避免迟到的 accepted 覆盖失败。
+      flight.cancelled = finalAck;
+      return;
+    }
     if (finalAck ?? live?.ack) {
       this.rememberSettled(bucketKey, key.commandId, {
         ack: finalAck ?? live!.ack,
-        requestIdentity: live?.requestIdentity,
+        requestIdentity: live?.requestIdentity ?? settled?.requestIdentity,
       });
     }
+  }
+
+  /** 无 record 的 createSession 与队首内部提升同样在此持有工作区准入。 */
+  hasPendingWork(): boolean {
+    return this.inFlight.size > 0 || this.liveInputs.size > 0 || this.sessionGates.has() ||
+      this.reads.size > 0 || this.releases.size > 0;
   }
 
   hasPinnedSessionState(sessionId: string): boolean {
     const bucketKey = this.bucketKey(sessionId);
     return (
+      this.sessionGates.has(bucketKey) || this.reads.has(bucketKey) ||
       (this.inFlight.get(bucketKey)?.size ?? 0) > 0 ||
       (this.liveInputs.get(bucketKey)?.size ?? 0) > 0
     );
@@ -355,40 +496,87 @@ export class CommandInbox {
   }
 
   /** 仅供已关闭执行准入并释放旧实例的换代路径；终态事实仍从持久账本回源。 */
-  async resetReleasedSession(sessionId: string): Promise<void> {
+  resetReleasedSession(sessionId: string): Promise<void> {
+    const previous = this.releases.get(sessionId);
+    if (previous) return previous;
     const bucketKey = this.bucketKey(sessionId);
-    await Promise.all(
-      [...(this.inFlight.get(bucketKey)?.values() ?? [])].map((entry) => entry.final),
-    );
-    this.liveInputs.delete(bucketKey);
-    this.clearSession(sessionId);
+    // 封写必须覆盖冷读取、等待 FIFO、独立控制命令和内部提升；只抓执行中的快照会漏掉前三者。
+    const releasing = Promise.all([
+      this.sessionGates.acquire(bucketKey),
+      ...[...(this.inFlight.get(bucketKey)?.values() ?? [])].map((entry) => entry.final),
+    ] as const).then(([release]) => {
+      release();
+      // 只读请求可以返回自己的旧快照，但新实例不能复用上一代的 pending lookup。
+      this.reads.delete(bucketKey);
+      this.liveInputs.delete(bucketKey);
+      this.clearSession(sessionId);
+    }).finally(() => this.releases.delete(sessionId));
+    this.releases.set(sessionId, releasing);
+    return releasing;
+  }
+
+  private stopping(sessionId: string | null): boolean {
+    return this.host.isClosed?.() === true || (sessionId !== null &&
+      (this.releases.has(sessionId) || this.host.isSessionStopping?.(sessionId) === true));
+  }
+
+  private stoppingAck(key: CommandKey): CommandAck {
+    return { commandId: key.commandId, status: "rejected", reasonCode: "fault.sessionLifecycle.stopping", revisionAtDecision: 0 };
   }
 
   private async queryOne(
     key: CommandKey,
   ): Promise<{ key: CommandKey; result: CommandAck | "unknown" }> {
-    const releaseKey = await this.keyGates.acquire(this.keyGateKey(key));
+    const entry = this.memoryEntry(key);
+    if (entry) return { key, result: "final" in entry ? await entry.final : entry.ack };
+    const bucketKey = this.bucketKey(key.sessionId);
+    const reads = this.mapFor(this.reads, bucketKey);
+    let read = reads.get(key.commandId);
+    if (!read) {
+      // async 函数首个 await 前就会调用宿主。先登记再读，否则同步重入的查询或写入看不到原读。
+      const facts = Promise.withResolvers<PersistentCommandAck | null>();
+      read = { facts: facts.promise };
+      reads.set(key.commandId, read);
+      facts.resolve(this.readFacts(key));
+    }
     try {
-      return { key, result: (await this.lookupExact(key)) ?? "unknown" };
+      const found = await read.facts;
+      if (read.final) return { key, result: await read.final };
+      // 读取期间到达的同代事实优先，且不能因为采用 live ACK 而丢掉已核实的原始摘要。
+      if (this.reads.get(bucketKey) === reads) {
+        const recorded = this.recordedEntry(bucketKey, key.commandId);
+        if (recorded) {
+          recorded.requestIdentity ??= found?.requestIdentity;
+          read.final = Promise.resolve(recorded.ack);
+          return { key, result: recorded.ack };
+        }
+      }
+      if (!found) return { key, result: "unknown" };
+      const { requestIdentity: _identity, ...ack } = found;
+      return { key, result: ack };
     } catch (error) {
-      return { key, result: this.queryUnavailableAck(key, error) };
+      return { key, result: read.final ? await read.final : this.queryUnavailableAck(key, error) };
     } finally {
-      releaseKey();
+      // 换代或下一次同键读已开始时，旧查询不能摘除新占位。
+      if (reads.get(key.commandId) === read) reads.delete(key.commandId);
+      if (!reads.size && this.reads.get(bucketKey) === reads) this.reads.delete(bucketKey);
     }
   }
 
-  private async lookupExact(key: CommandKey): Promise<CommandAck | null> {
+  private memoryEntry(key: CommandKey): InFlightEntry | CommandEntry | undefined {
     const bucketKey = this.bucketKey(key.sessionId);
-    const inflight = this.inFlight.get(bucketKey)?.get(key.commandId);
-    if (inflight) return await inflight.final;
-    const live = this.liveInputs.get(bucketKey)?.get(key.commandId);
-    if (live) return live.ack;
-    const settled = this.settled.get(bucketKey)?.get(key.commandId);
-    if (settled) {
-      this.touchSettled(bucketKey, key.commandId, settled);
-      return settled.ack;
-    }
+    return this.inFlight.get(bucketKey)?.get(key.commandId) ?? this.recordedEntry(bucketKey, key.commandId);
+  }
 
+  private recordedEntry(bucketKey: string, commandId: string): CommandEntry | undefined {
+    const pinned = this.liveInputs.get(bucketKey)?.get(commandId);
+    if (pinned) return pinned;
+    const settled = this.settled.get(bucketKey)?.get(commandId);
+    if (settled) this.touchSettled(bucketKey, commandId, settled);
+    return settled;
+  }
+
+  private async readFacts(key: CommandKey): Promise<PersistentCommandAck | null> {
     for (const lookup of [
       this.host.lookupTranscriptCommand,
       this.host.lookupTimelineCommand,
@@ -396,174 +584,75 @@ export class CommandInbox {
       this.host.lookupDiscardedCommand,
     ]) {
       const found = await lookup?.(key);
-      if (found) return found;
+      if (!found) continue;
+      const parsed = commandAckSchema.safeParse(found);
+      const identity = found.requestIdentity;
+      if (
+        !parsed.success ||
+        parsed.data.commandId !== key.commandId ||
+        (identity !== undefined && (typeof identity !== "string" || !identity))
+      ) {
+        throw new Error(COMMAND_QUERY_UNAVAILABLE_REASON);
+      }
+      return identity === undefined ? parsed.data : { ...parsed.data, requestIdentity: identity };
     }
     return null;
   }
 
-  private decide(
-    envelope: CommandEnvelope,
-  ): { kind: "execute"; ack: CommandAck } | { kind: "ack"; ack: CommandAck; remember: boolean } {
-    const revision = envelope.sessionId === null ? 0 : this.host.getRevision(envelope.sessionId);
-    if (revision === null || (envelope.type !== "createSession" && envelope.sessionId === null)) {
-      return {
-        kind: "ack",
-        remember: false,
-        ack: {
-          commandId: envelope.commandId,
-          status: "rejected",
-          reasonCode: "proto.sessionNotFound",
-          revisionAtDecision: 0,
-        },
-      };
-    }
-
-    if (COMMANDS_REQUIRING_BASE_REVISION.has(envelope.type)) {
-      if (envelope.baseRevision === undefined) {
-        return {
-          kind: "ack",
-          remember: false,
-          ack: {
-            commandId: envelope.commandId,
-            status: "rejected",
-            reasonCode: "proto.missingBaseRevision",
-            revisionAtDecision: revision,
-          },
-        };
-      }
-      const logEpoch =
-        envelope.sessionId === null ? null : this.host.getLogEpoch(envelope.sessionId);
-      if (ROW_TARGETING_COMMANDS.has(envelope.type) && envelope.baseLogEpoch !== logEpoch) {
-        return {
-          kind: "ack",
-          remember: false,
-          ack: {
-            commandId: envelope.commandId,
-            status: "stale",
-            reasonCode: "proto.staleLogEpoch",
-            revisionAtDecision: revision,
-          },
-        };
-      }
-      // 修复原因：Host 编排的 fork 到新 worktree（payload.targetCwd，只有 Host 的 worktree 服务能设置）
-      // 在 worktree 建好后才发出，比用户点击晚数秒；沿用点击时的 baseRevision 时，期间任何投影变化
-      // （例如回复后生成标题）都让命令以 staleRevision 被拒，重试仍带同一个 revision，永远无法成功。
-      // "在这一行分叉"的意图由 log epoch 与下面的行目标校验（行、canFork、会话锁）保证（docs/git/worktree.md §8.2）。
-      if (envelope.baseRevision !== revision && !isHostDeferredFork(envelope)) {
-        return {
-          kind: "ack",
-          remember: false,
-          ack: {
-            commandId: envelope.commandId,
-            status: "stale",
-            reasonCode: "proto.staleRevision",
-            revisionAtDecision: revision,
-          },
-        };
-      }
-    }
-
-    const targetDecision = this.host.validateRowTarget?.(envelope);
-    if (targetDecision?.verdict === "stale") {
-      return {
-        kind: "ack",
-        remember: false,
-        ack: {
-          commandId: envelope.commandId,
-          status: "stale",
-          reasonCode: targetDecision.reasonCode,
-          message: targetDecision.message,
-          revisionAtDecision: revision,
-        },
-      };
-    }
-    if (targetDecision?.verdict === "reject") {
-      return {
-        kind: "ack",
-        remember: false,
-        ack: {
-          commandId: envelope.commandId,
-          status: "rejected",
-          reasonCode: targetDecision.reasonCode,
-          message: targetDecision.message,
-          revisionAtDecision: revision,
-        },
-      };
-    }
-
-    const decision = this.host.guard?.(envelope) ?? {
-      verdict: "allow" as const,
-    };
-    if (decision.verdict === "stale") {
-      return {
-        kind: "ack",
-        remember: false,
-        ack: {
-          commandId: envelope.commandId,
-          status: "stale",
-          reasonCode: decision.reasonCode,
-          message: decision.message,
-          revisionAtDecision: revision,
-        },
-      };
-    }
-    if (decision.verdict === "reject") {
-      return {
-        kind: "ack",
-        remember: false,
-        ack: {
-          commandId: envelope.commandId,
-          status: "rejected",
-          reasonCode: decision.reasonCode,
-          message: decision.message,
-          revisionAtDecision: revision,
-        },
-      };
-    }
-    if (decision.verdict === "noop") {
-      return {
-        kind: "ack",
-        remember: true,
-        ack: {
-          commandId: envelope.commandId,
-          status: "noop",
-          reasonCode: decision.reasonCode,
-          revisionAtDecision: revision,
-          result: decision.result,
-        },
-      };
-    }
-    return {
-      kind: "execute",
+  private decide(envelope: CommandEnvelope): { kind: "execute" | "ack"; ack: CommandAck } {
+    const { commandId, sessionId, type } = envelope;
+    const revision = sessionId === null ? 0 : this.host.getRevision(sessionId);
+    const terminal = (decision: Exclude<GuardDecision, { verdict: "allow" }>) => ({
+      kind: "ack" as const,
       ack: {
-        commandId: envelope.commandId,
-        status: "accepted",
-        revisionAtDecision: revision,
+        commandId,
+        status: decision.verdict === "reject" ? "rejected" as const : decision.verdict,
+        reasonCode: decision.reasonCode,
+        revisionAtDecision: revision ?? 0,
+        ...(decision.verdict === "noop" ? { result: decision.result } : { message: decision.message }),
       },
-    };
+    });
+    if (revision === null) return terminal({ verdict: "reject", reasonCode: "proto.sessionNotFound" });
+
+    // setHighspeedMetrics 只依赖行代际，不要求 revision。把 epoch 校验嵌在 revision CAS 里
+    // 会允许旧投影的指标写到复用行号的新投影；所有行命令统一先校验 epoch（§6.4）。
+    if (ROW_TARGETING_COMMANDS.has(type) && sessionId !== null && envelope.baseLogEpoch !== this.host.getLogEpoch(sessionId)) {
+      return terminal({ verdict: "stale", reasonCode: "proto.staleLogEpoch" });
+    }
+    if (COMMANDS_REQUIRING_BASE_REVISION.has(type)) {
+      if (envelope.baseRevision === undefined) {
+        return terminal({ verdict: "reject", reasonCode: "proto.missingBaseRevision" });
+      }
+      // Host 延后到 worktree 建好才派发 fork，期间标题等投影可能推进 revision；仍校验 epoch、实体和动作。
+      if (envelope.baseRevision !== revision && !isHostDeferredFork(envelope)) {
+        return terminal({ verdict: "stale", reasonCode: "proto.staleRevision" });
+      }
+    }
+
+    // 行目标 noop 也是终态；过去只识别 stale/reject，会继续穿透业务 guard 并执行副作用。
+    const target = this.host.validateRowTarget?.(envelope);
+    if (target && target.verdict !== "allow") return terminal(target);
+    const decision = this.host.guard?.(envelope);
+    if (decision && decision.verdict !== "allow") return terminal(decision);
+    if (!isCommandTargetCurrent(envelope)) {
+      return terminal({ verdict: "noop", reasonCode: "guard.stopTargetChanged" });
+    }
+    return { kind: "execute", ack: { commandId, status: "accepted", revisionAtDecision: revision } };
   }
 
-  private requestConflict(key: CommandKey, identity: string | undefined): CommandAck | null {
-    if (!identity) return null;
-    const bucketKey = this.bucketKey(key.sessionId);
-    const entry =
-      this.inFlight.get(bucketKey)?.get(key.commandId) ??
-      this.liveInputs.get(bucketKey)?.get(key.commandId) ??
-      this.settled.get(bucketKey)?.get(key.commandId);
-    // 冷回源仅有 ACK，不能从派生 intent 或结果反推完整请求；维持原 replay 语义。
-    if (!entry?.requestIdentity || entry.requestIdentity === identity) return null;
+  private requestConflict(key: CommandKey, original?: CommandAck): CommandAck {
     return {
       commandId: key.commandId,
       status: "rejected",
       reasonCode: "proto.commandConflict",
       message: "Command ID was already used for a different request.",
-      revisionAtDecision: entry.ack.revisionAtDecision,
+      revisionAtDecision: original?.revisionAtDecision ?? 0,
     };
   }
 
   private retryAck(ack: CommandAck): CommandAck {
-    // failed 是终态事实，不得被 duplicate 状态覆盖后让 UI/服务误判为可接受。
-    return ack.status === "failed" ? ack : { ...ack, status: "duplicate" };
+    // 仅成功或 noop 可包装为 duplicate；不得把失败、过期或封写拒绝升级成接受。
+    return ack.status === "accepted" || ack.status === "noop" ? { ...ack, status: "duplicate" } : ack;
   }
 
   private queryUnavailableAck(key: CommandKey, _error: unknown): CommandAck {
@@ -571,7 +660,8 @@ export class CommandInbox {
       commandId: key.commandId,
       status: "failed",
       reasonCode: COMMAND_QUERY_UNAVAILABLE_REASON,
-      revisionAtDecision: key.sessionId === null ? 0 : (this.host.getRevision(key.sessionId) ?? 0),
+      // getRevision 本身也可能是失败源，异常路径不能二次读它而漏掉 gate 释放。
+      revisionAtDecision: 0,
     };
   }
 
@@ -580,11 +670,7 @@ export class CommandInbox {
   }
 
   private bucketKey(sessionId: string | null): string {
-    return sessionId ?? GLOBAL_BUCKET;
-  }
-
-  private keyGateKey(key: CommandKey): string {
-    return `${this.bucketKey(key.sessionId)}\0${key.commandId}`;
+    return sessionId === null ? GLOBAL_BUCKET : `session:${sessionId}`;
   }
 
   private mapFor<T>(store: Map<string, Map<string, T>>, bucketKey: string): Map<string, T> {

@@ -2,10 +2,13 @@ import { chmod, readFile, rm } from "node:fs/promises";
 import { basename, dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import contextEnginePackage from "../../../../../packages/context-engine/package.json" with { type: "json" };
 import sharedPackage from "../../../../../packages/shared/package.json" with { type: "json" };
 import { stageBuiltinProviderConfig } from "../../../../../scripts/builtin-provider-config.mjs";
+import { stageContextEngineAssets } from "../../../../../scripts/context-engine-assets.mjs";
 import { stageThirdPartyNotices } from "../../../../../scripts/third-party-notices.mjs";
 import { assertCjsBundleInvariants } from "../../../../../scripts/cjs-bundle-invariants.mjs";
+import { stageBundledSkillPack } from "./sea-bundled-skill-assets.mjs";
 
 const cliRoot = resolve(import.meta.dirname, "..");
 const projectRoot = resolve(cliRoot, "../..");
@@ -147,28 +150,25 @@ export const resolvePackageExportTarget = (target) => {
   return null;
 };
 
+// esbuild 按前缀改写。子路径必须排在主入口前面，否则会把 index.ts 当目录。
+function workspaceAliases(manifest, packageDirectory) {
+  const aliases = {};
+  for (const [subpath, rawTarget] of Object.entries(manifest.exports)) {
+    if (subpath === ".") continue;
+    const target = resolvePackageExportTarget(rawTarget);
+    if (target) aliases[`${manifest.name}/${subpath.slice(2)}`] = resolve(packageDirectory, target);
+  }
+  aliases[manifest.name] = resolve(packageDirectory, resolvePackageExportTarget(manifest.exports["."]));
+  return aliases;
+}
+
 export const resolveBuildAliases = ({
   cliDirectory = cliRoot,
   rootDirectory = projectRoot,
 } = {}) => ({
   "@zcode/shared-types": resolve(cliDirectory, "../shared-types/dist/index.js"),
-  // esbuild 会按前缀改写。曾多次漏加新子路径，导致入口文件被误当成目录；
-  // 直接从包的公开 exports 派生，并将通用入口放在最后，避免两份清单漂移。
-  ...Object.fromEntries(
-    Object.entries(sharedPackage.exports)
-      .sort(([a], [b]) => Number(a === ".") - Number(b === "."))
-      .flatMap(([subpath, rawTarget]) => {
-        const target = resolvePackageExportTarget(rawTarget);
-        return target
-          ? [
-              [
-                subpath === "." ? "@zcode/shared" : `@zcode/shared/${subpath.slice(2)}`,
-                resolve(rootDirectory, "../../packages/shared", target),
-              ],
-            ]
-          : [];
-      }),
-  ),
+  ...workspaceAliases(sharedPackage, resolve(rootDirectory, "../../packages/shared")),
+  ...workspaceAliases(contextEnginePackage, resolve(rootDirectory, "../../packages/context-engine")),
   "@zcode/core": resolve(cliDirectory, "../core/dist/index.js"),
 });
 
@@ -243,6 +243,13 @@ export const buildCli = async ({
 
   assertCjsBundleInvariants(outfile);
 
+  // 直接分发 dist/ 时没有 workspace 或外层安装器替入口补 grammar；SEA 则从同一清单独立内嵌。
+  await stageContextEngineAssets({
+    contextEngineRoot: resolve(rootDirectory, "../../packages/context-engine"),
+    nodeModulesDir: resolve(cliDirectory, "dist/node_modules"),
+    entryFile: outfile,
+  });
+  await stageBundledSkillPack({ root: rootDirectory, outputDirectory: dirname(outfile) });
   await chmod(outfile, executableFileMode);
   // zcode.cjs 内联了第三方代码；dist 旁的伴随声明供发行 CLI 与统一分发包（build-zcode）复制。
   await stageThirdPartyNotices(resolve(cliDirectory, "dist"), resolve(rootDirectory, "../.."));

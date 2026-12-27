@@ -93,6 +93,34 @@ function envelope(sessionId: string, payload: unknown): CommandEnvelope {
 }
 
 describe("v4 原生 switchModelConfig", () => {
+  it("等待 Provider 时同一 record 换绑不会沿旧 App 串行锁修改新模型", async () => {
+    const app = makeApp();
+    const next = makeApp();
+    const record = makeRecord(app);
+    const host = makeHost(record);
+    host.ensureProviderAvailable = async () => {
+      record.app = next as never;
+      return { available: true };
+    };
+    await expect(new V4CommandExecutor(host).execute(
+      envelope("s1", { provider: "prov-b", model: "new-model", thought: "high" }),
+    )).rejects.toBeInstanceOf(V4CommandNoopError);
+    expect(app.setModel).not.toHaveBeenCalled();
+    expect(next.setModel).not.toHaveBeenCalled();
+    expect(next.runtime.emitModelSelected).not.toHaveBeenCalled();
+  });
+
+  it("正式草稿 Selection 跨模型一次写入，显式档位非法时不留下半次切换", async () => {
+    const app = makeApp();
+    const record = makeRecord(app);
+    const modelSelection = { providerId: "prov-b", modelId: "other", options: { reasoningLevel: "bad" } };
+    app.setModel.mockRejectedValueOnce(new Error("unsupported"));
+    await expect(applyRequestedSessionConfig(makeHost(record), record, { modelSelection } as never))
+      .rejects.toThrow("unsupported");
+    expect(app.setModel).toHaveBeenCalledWith(modelSelection);
+    expect(app.setThoughtLevel).not.toHaveBeenCalled();
+    expect(app.runtime.emitModelSelected).not.toHaveBeenCalled();
+  });
   it("跨模型一次提交完整选择，不在换模后另写档位", async () => {
     const app = makeApp();
     const selection = {

@@ -169,8 +169,7 @@ Core 进程存活不等于 Core 可用。Core 的事件循环被同步工作占�
 （ZCT-2113570821476302848：远端 Core 卡死后 status 一直是 ready，只能人工 `kill -9`）：
 
 - 只在 `ready` 状态检查。每个 heartbeat 周期检查一次；当前 Core 发来任何 IPC 消息，计数清零。
-- 连续 `CORE_UNRESPONSIVE_HEARTBEAT_PERIODS`（6）个周期没有消息，判定 Core 无响应。Supervisor 直接
-  SIGKILL 当前 Core，`lastExitReason` 带 `core unresponsive` 摘要。不发 SIGTERM，因为卡住的事件循环执行不了它。
+- 连续 `CORE_UNRESPONSIVE_HEARTBEAT_PERIODS`（6）个周期没有消息，判定 Core 无响应。最后一份快照仍有活动时保留进程并告警，不能靠沉默清零任务；收到有效消息重新计数。无已知活动时沿用故障恢复：Supervisor 对当前 Core 发 SIGKILL，`lastExitReason` 带 `core unresponsive` 摘要。不发 SIGTERM，因为卡住的事件循环执行不了它。此机制不是更新的超时兜底。
 - Core 退出后按普通崩溃处理：计入 crash budget，按 1/2/4/8/16 秒退避重启；运行中的 Task 中断（R2-CLI-07）。
 - 按周期计数，不比较时钟。Supervisor 自身被挂起（主机休眠、SIGSTOP、VM 暂停）时检查不执行，
   恢复后不会把挂起时长算成 Core 无响应。
@@ -626,6 +625,26 @@ Supervisor 的 `stop`、`apply-update`、`confirm-uninstall` 共用一个生命�
 同类幂等 stop 可复用当前 Promise；其他并发写操作立即返回 retryable `operation-in-progress`，不排队。
 Core IPC listener 必须绑定具体 child 与 generation，非当前 child 的消息全部丢弃；Core 终止或换代时
 清空 host、port、startedAt 与 runningTaskCount，不能让已中断任务继续污染下一代 guard。
+
+**非强制在线更新的空闲证明（R2-CLI-08）**：任务清单与 `prepare-update` 仅作预告，零 turn 不能证明队列、审批、后台工作和发布收尾已排空。实际 `apply-update` 必须在既有生命周期互斥内，读完 release 后取得一次当前 Core 的独占空闲证明。控制协议、持久状态及普通 `shutdown` 保持兼容；只有显式 `--force` 可跳过此证明，旧 Core 不认识探测时不能退回计数判定。
+
+```text
+Supervisor（ready child + generation + requestId）→ probe-update-idle
+  Core：拒绝在途 RPC / 会话或 worktree 活动 → 暂封两类 WS 新调用 → probeAgentHostIdle
+      → 复核同一请求、活动没有换代 → 回传本次结果；肯定回执保持封口
+  Supervisor：复核 child、代际、请求、状态和活动 → shutdown-if-idle（同代同请求）
+  Core：复核预约、活动版本与 Worker 空闲 → 同步封写 → 排空连接、在途调用及服务 → shutdown-ack → exit
+  Supervisor：收到排空确认和正常终态才切版本；忙、异常、断连、超时、换代不授权，按原请求撤销
+```
+
+- 条件停机仅走私有 IPC。Core 预约有界，取消、回执发送失败或过期释放原预约；新旧请求不能互相解锁。第一次回执后发生的新活动（包括开始又结束的工作和连接异步注销）也使证明失效；最后一次复核和封写之间不让出事件循环。拒绝保持原服务，不能补发普通 `shutdown`，也不启动强杀预算。条件停机结果不明且未见进程终态时进入 `stop-failed`，保留锁与 child；清理失败报告 `fatal` 而非成功 ack，不切版本。在线卸载确认同样先保护现存 Core，空闲拒绝不得应答成功。普通显式 `stop`、整树 `restart`、`--force` 和失去父进程的退出语义不变。
+- Supervisor 同实例并发启动只取得一次锁，重启退避、进程事件与定时器均绑定本代；候选和回滚期间由更新流程独占启动，不并行自动重启。初次启动由 CLI 等 ready，崩溃自动重启也有 ready 预算。同步启动异常、监听失败、`error + close` 和重复终态可诊断且只结算一次；`fatal` 后的 ready 不生效。Core 初始化期间先监听停止和断连，收到后不再宣告 ready；HTTP 停止先拒绝新连接，连接注销同步封写，等待实际排空后才释放服务。活动跟踪只接受当前 Worker 的订阅与对应 turn 终态。
+
+验收（场景，非运行记录）：
+
+1. 并发 start、退避中 stop、自动重启同步抛错或一直未 ready、候选崩溃后回滚慢于退避：至多一个 Core；旧 child 的多次 error、close、ready、活动和旧定时器不改写新代或多扣预算。
+2. 启动中断连、端口占用、半初始化失败、重复停止、断线注销未返回、服务释放失败：不提前 ready/ack，不跳过后续清理；失败原因符合 status 的 500 字符上限。
+3. 零 turn 但 Worker 忙、回执后出现工作又结束、探测被取消或超时、旧 Core 无应答：不强退、不换指针、不锁死后续请求；两类 WS 均不能越过封写。匹配的空闲证明、成功排空和进程终态才放行；显式强制更新不要求对端支持新消息。
 
 `serve --daemon` 的启动 owner 只有 OS service。descriptor 的命令必须指向 data root 下的稳定入口
 `<serverRoot>/bin/zcode`（Windows 为 `zcode.cmd`），参数固定包含 `serve --supervisor --service-entry

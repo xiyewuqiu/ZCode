@@ -6,8 +6,77 @@
     "./test/e2e/fixtures/upstream/common.json",
     "./test/e2e/fixtures/upstream/conversation-session/conversation-session-close-confirmation.json"
   ],
-  "fileFixtures": [],
+  "fileFixtures": [
+    {
+      "path": ".zcode-e2e/close-confirmation/writer.cjs",
+      "source": "created-by-spec",
+      "description": "SRA04 在独立目录复用后台 Bash writer，以 PID、原输出文件和分段屏障核对无人时执行与取消。"
+    }
+  ],
   "requests": [
+    {
+      "id": "sra-title",
+      "kind": "common",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "只为本组会话提供标题旁路，避免与主请求的 marker 匹配。"
+    },
+    {
+      "id": "sra-owner",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "controlled-stream",
+      "syntheticReason": "B 刷新和忙拒绝后各放行一个新片段，验证原订阅持续收到增量，再放行尾文。"
+    },
+    {
+      "id": "sra-successor",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "新写端须携带原轮尾文续发，独立回复区分真实提交与仅恢复输入框。"
+    },
+    {
+      "id": "sra-head",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "controlled-stream",
+      "syntheticReason": "只在最后一个会话窗口销毁且已有队列项后放行首轮尾文。"
+    },
+    {
+      "id": "sra-queued",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "controlled-stream",
+      "syntheticReason": "队首先发长正文让时间线实际溢出；重开和刷新后各放行一段新正文，最后单独放行尾文。"
+    },
+    {
+      "id": "sra-bg-start",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "固定一次后台 Bash 工具调用，真实进程只随测试文件屏障推进。"
+    },
+    {
+      "id": "sra-bg-parent",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "后台工具启动回执后结束父轮，以后台工作单独阻止接管和回收。"
+    },
+    {
+      "id": "sra-bg-killed",
+      "kind": "main",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "仅匹配原工具的 killed 通知，区分用户取消、自然结束和重复派发。"
+    },
+    {
+      "id": "sac-title",
+      "kind": "common",
+      "source": "synthetic",
+      "timingPolicy": "fast-text",
+      "syntheticReason": "将 SAC 标题请求与活动会话的受控流分开。"
+    },
     {
       "id": "sac-stop",
       "kind": "main",
@@ -27,7 +96,7 @@
       "kind": "main",
       "source": "synthetic",
       "timingPolicy": "controlled-stream",
-      "syntheticReason": "仅 production 打包用例触发原生退出确认，受控流用来验证取消不会停止 session。"
+      "syntheticReason": "生产包两次取消退出之间只放行一个新片段，再放行尾文证明原请求自然完成。"
     }
   ]
 }

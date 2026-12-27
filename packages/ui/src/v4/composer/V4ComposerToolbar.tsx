@@ -386,6 +386,7 @@ function V4ComposerModelControlsImpl({
       used: contextWindow.usedTokens,
       size: contextWindow.maxTokens,
       ...(contextWindow.cache ? { cache: contextWindow.cache } : {}),
+      ...(contextWindow.cacheObservation ? { cacheObservation: contextWindow.cacheObservation } : {}),
       ...(contextWindow.breakdown ? { breakdown: contextWindow.breakdown } : {}),
     };
   }, [usage?.contextWindow]);

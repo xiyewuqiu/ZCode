@@ -74,8 +74,9 @@ export function buildImportGraph(
   knownPaths: ReadonlySet<string>,
   goModulePath: string | null,
   configResolver?: WorkspaceConfigResolver | null,
+  directoryIndex?: ReadonlyMap<string, readonly string[]>,
 ): ImportGraph {
-  const dirIndex = buildDirectoryIndex(knownPaths);
+  const dirIndex = directoryIndex ?? buildDirectoryIndex(knownPaths);
   const targetsByFile = new Map<string, string[]>();
   const importersByFile = new Map<string, string[]>();
   const hasFile = (p: string) => knownPaths.has(p);
@@ -187,26 +188,21 @@ export interface FileReferenceInput {
   references: readonly ExtractedReferenceDraft[];
 }
 
+export interface WorkspaceEdgeResolver {
+  resolve(files: readonly FileReferenceInput[]): { importGraph: ImportGraph; edges: ContextEdge[] };
+}
+
 /**
- * 把文件名与 AST 符号引用解析为统一的有向图边：
- * - import 边：`targetFile` 为被导入文件；
- * - call / type_ref / jsx 边：优先绑定到本文件直接 import 目标里声明了该符号的文件，
- *   否则匹配本文件内部声明或工作区内唯一导出的同名符号，避免把无关重名方法混成误报。
+ * 为一轮全量边构建准备稳定的工作区快照。
+ * 目录索引和导出符号索引只构造一次，窗口化 resolve 不再重复扫描全仓符号。
  */
-export function resolveAllWorkspaceEdges(input: {
-  files: readonly FileReferenceInput[];
+export function createWorkspaceEdgeResolver(input: {
   symbolsByFile: ReadonlyMap<string, readonly ContextSymbol[]>;
   knownPaths: ReadonlySet<string>;
   goModulePath: string | null;
   configResolver?: WorkspaceConfigResolver | null;
-}): { importGraph: ImportGraph; edges: ContextEdge[] } {
-  const importGraph = buildImportGraph(
-    input.files.map((f) => ({ path: f.filePath, imports: f.imports })),
-    input.knownPaths,
-    input.goModulePath,
-    input.configResolver,
-  );
-
+}): WorkspaceEdgeResolver {
+  const directoryIndex = buildDirectoryIndex(input.knownPaths);
   const exportedFilesBySymbol = new Map<string, Set<string>>();
   for (const [filePath, symbols] of input.symbolsByFile) {
     for (const sym of symbols) {
@@ -220,58 +216,79 @@ export function resolveAllWorkspaceEdges(input: {
     }
   }
 
-  const edges: ContextEdge[] = [];
-  for (const [sourceFile, targets] of importGraph.targetsByFile) {
-    for (const targetFile of targets) {
-      edges.push({
-        sourceFile,
-        targetFile,
-        targetSymbol: basenamePosix(targetFile),
-        kind: "import",
-        line: 1,
-      });
-    }
-  }
-
-  for (const file of input.files) {
-    const importedTargets = importGraph.targetsByFile.get(file.filePath) ?? [];
-    const localSymbols = input.symbolsByFile.get(file.filePath) ?? [];
-
-    for (const ref of file.references) {
-      let targetFile: string | undefined;
-
-      // 1. 优先查本文件显式 import 链中定义了 targetSymbol 的目标文件
-      for (const impTarget of importedTargets) {
-        const syms = input.symbolsByFile.get(impTarget);
-        if (syms?.some((s) => s.name === ref.targetSymbol)) {
-          targetFile = impTarget;
-          break;
-        }
-      }
-      // 2. 若未在直接 import 中命中，则看是否指向本文件内另一声明
-      if (!targetFile && localSymbols.some((s) => s.name === ref.targetSymbol)) {
-        targetFile = file.filePath;
-      }
-      // 3. 若全局仅 1~2 处导出同名符号且与当前语言族相同，也可建立跨层参考边
-      if (!targetFile) {
-        const candidates = exportedFilesBySymbol.get(ref.targetSymbol);
-        if (candidates && candidates.size === 1) {
-          targetFile = candidates.values().next().value;
+  return {
+    resolve(files) {
+      const importGraph = buildImportGraph(
+        files.map((f) => ({ path: f.filePath, imports: f.imports })),
+        input.knownPaths,
+        input.goModulePath,
+        input.configResolver,
+        directoryIndex,
+      );
+      const edges: ContextEdge[] = [];
+      for (const [sourceFile, targets] of importGraph.targetsByFile) {
+        for (const targetFile of targets) {
+          edges.push({
+            sourceFile,
+            targetFile,
+            targetSymbol: basenamePosix(targetFile),
+            kind: "import",
+            line: 1,
+          });
         }
       }
 
-      edges.push({
-        sourceFile: file.filePath,
-        ...(ref.sourceSymbol ? { sourceSymbol: ref.sourceSymbol } : {}),
-        ...(targetFile ? { targetFile } : {}),
-        targetSymbol: ref.targetSymbol,
-        kind: ref.kind,
-        line: ref.line,
-      });
-    }
-  }
+      for (const file of files) {
+        const importedTargets = importGraph.targetsByFile.get(file.filePath) ?? [];
+        const localSymbols = input.symbolsByFile.get(file.filePath) ?? [];
+        for (const ref of file.references) {
+          let targetFile: string | undefined;
+          // 1. 优先查本文件显式 import 链中定义了 targetSymbol 的目标文件。
+          for (const impTarget of importedTargets) {
+            const syms = input.symbolsByFile.get(impTarget);
+            if (syms?.some((s) => s.name === ref.targetSymbol)) {
+              targetFile = impTarget;
+              break;
+            }
+          }
+          // 2. 若未在直接 import 中命中，则看是否指向本文件内另一声明。
+          if (!targetFile && localSymbols.some((s) => s.name === ref.targetSymbol)) {
+            targetFile = file.filePath;
+          }
+          // 3. 仅在全局存在唯一导出者时建立跨文件参考边。
+          if (!targetFile) {
+            const candidates = exportedFilesBySymbol.get(ref.targetSymbol);
+            if (candidates && candidates.size === 1) {
+              targetFile = candidates.values().next().value;
+            }
+          }
+          edges.push({
+            sourceFile: file.filePath,
+            ...(ref.sourceSymbol ? { sourceSymbol: ref.sourceSymbol } : {}),
+            ...(targetFile ? { targetFile } : {}),
+            targetSymbol: ref.targetSymbol,
+            kind: ref.kind,
+            line: ref.line,
+          });
+        }
+      }
+      return { importGraph, edges };
+    },
+  };
+}
 
-  return { importGraph, edges };
+/**
+ * 把文件名与 AST 符号引用解析为统一的有向图边。
+ * 保留单次调用入口，窗口化构建由 createWorkspaceEdgeResolver 复用工作区索引。
+ */
+export function resolveAllWorkspaceEdges(input: {
+  files: readonly FileReferenceInput[];
+  symbolsByFile: ReadonlyMap<string, readonly ContextSymbol[]>;
+  knownPaths: ReadonlySet<string>;
+  goModulePath: string | null;
+  configResolver?: WorkspaceConfigResolver | null;
+}): { importGraph: ImportGraph; edges: ContextEdge[] } {
+  return createWorkspaceEdgeResolver(input).resolve(input.files);
 }
 
 function resolvePathLike(

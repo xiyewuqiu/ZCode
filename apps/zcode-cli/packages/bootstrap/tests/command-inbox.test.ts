@@ -3,11 +3,16 @@ import { describe, expect, it, vi } from "vitest";
 import type {
   CommandAck,
   CommandEnvelope,
+  CommandPayloadMap,
   ConversationInputIntent,
 } from "@zcode/shared/zcode-protocol-v4";
 import { PROTOCOL_V4_LIMITS } from "@zcode/shared/zcode-protocol-v4";
 import type { CommandInboxHost } from "../src/zcode-protocol-v4/command-inbox.js";
-import { CommandInbox } from "../src/zcode-protocol-v4/command-inbox.js";
+import { CommandInbox, mayInterruptForeground } from "../src/zcode-protocol-v4/command-inbox.js";
+import { V4CommandExecutor } from "../src/zcode-protocol-v4/commands/executor.js";
+import type { V4SessionRecordView } from "../src/zcode-protocol-v4/commands/types.js";
+import { V4InteractionRegistry } from "../src/zcode-protocol-v4/interaction-registry.js";
+import { captureSessionExecutionTarget } from "../src/session-execution/index.js";
 
 function makeHost(overrides: Partial<CommandInboxHost> = {}): CommandInboxHost {
   return {
@@ -243,6 +248,106 @@ describe("CommandInbox ACK 裁决", () => {
     if (rejected.kind !== "ack") return;
     expect(rejected.ack.status).toBe("rejected");
     expect(rejected.ack.reasonCode).toBe("guard.latestQueryEditOnly");
+  });
+});
+
+describe("CommandInbox 全命令准入合同（§4.1.0）", () => {
+  const target = { rowId: 1, entityId: "entity" };
+  const hook = { sessionId: "s-1", workspaceIdentity: "workspace", bundleDigest: "a".repeat(64) };
+  const review = { ...hook, taskId: "task", runId: "run", reviewFlowId: "flow", generation: 1, interactionId: "ask" };
+  const item = { queueItemId: "item" };
+  // 让协议扩展显式要求新的验收样本；控制、维护、普通写都不能绕过同键查重。
+  const payloads: CommandPayloadMap = {
+    createSession: { workspaceId: "workspace", sessionId: "s-1" },
+    createSelectionSideSession: { firstInput: { text: "side" } },
+    sendText: { text: "hello" }, sendGoalCommand: { text: "finish" },
+    stop: {}, stopSubagent: { taskId: "work", executionId: "execution" }, compact: {},
+    forkAssistant: { target }, applyFileRewind: { target }, editUserQuery: { target, newText: "edit" },
+    retryTurn: { target }, setAssistantFeedback: { target, feedback: "like" },
+    setHighspeedMetrics: { target, regularTps: 1, outputTokens: 2, durationMs: 2, highspeedTps: 2, savedDurationMs: 1 },
+    sendQueuedNow: item, lockQueueItemEdit: { ...item, editorId: "editor" }, releaseQueueItemEdit: item,
+    editQueueItem: { ...item, newText: "edit" }, applyQueueItemsConfig: { queueItemIds: ["item"], mode: "build" },
+    reorderQueueItem: { ...item, beforeQueueItemId: null }, deleteQueueItem: item, setAutoDrain: { autoDrain: true },
+    resolveInteraction: { interactionId: "ask", answer: { optionId: "yes" } },
+    snoozeInteractionAutoResolution: { interactionId: "ask" },
+    respondWorkspaceHookReview: { ...review, decision: { action: "trust_selected", reviewItemIds: ["item"] } },
+    toggleWorkspaceHookReviewItem: { ...review, reviewItemId: "item", enabled: true },
+    revokeWorkspaceHookTrust: { ...review, reviewItemIds: ["item"] }, requestWorkspaceHookReview: hook,
+    switchModelConfig: { provider: "provider", model: "model", thought: "low" },
+    switchCollaborationMode: { mode: "build" }, setFollowupMode: { mode: "guide" },
+    pauseGoal: {}, resumeGoal: {}, cancelBackgroundWork: { workId: "work" },
+    resumeWorkflowRun: { workId: "work" }, startSavedWorkflow: { name: "workflow" },
+    amendWorkflowRunSettings: { workId: "work", maxConcurrency: 2 },
+    renameSession: { title: "title" }, deleteSession: {}, discardSharedContext: { contextId: "context" },
+  };
+
+  it.each(Object.keys(payloads) as CommandEnvelope["type"][])("%s 同号复用一次准入，异客户端拒绝", async (type) => {
+    expect(new V4CommandExecutor({ getRecord: () => undefined }).supports(type)).toBe(true);
+    const lookup = vi.fn(() => null);
+    const inbox = new CommandInbox(makeHost({ lookupTranscriptCommand: lookup }));
+    const request = envelope({
+      type, payload: payloads[type], sessionId: type === "createSession" ? null : "s-1",
+      baseRevision: 7, baseLogEpoch: "epoch-current",
+    });
+    const first = inbox.handle(request);
+    const retry = inbox.handle({ ...request, issuedAt: 2, baseRevision: 9 });
+    const changed = { ...request, clientId: "client-b" };
+    expect((await inbox.handle(changed)).ack.reasonCode).toBe("proto.commandConflict");
+    const admitted = await first;
+    if (admitted.kind !== "execute") throw new Error(`expected admission for ${type}: ${admitted.ack.reasonCode}`);
+    admitted.settle({ status: "accepted" });
+    expect((await retry).ack.status).toBe("duplicate");
+    expect((await inbox.handle(changed)).ack.reasonCode).toBe("proto.commandConflict");
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("无 revision CAS 的指标也须先校验行代际，旧号不能靠刷新水位改投", async () => {
+    const validateRowTarget = vi.fn(() => ({ verdict: "allow" as const }));
+    const inbox = new CommandInbox(makeHost({ validateRowTarget }));
+    const request = envelope({ type: "setHighspeedMetrics", payload: payloads.setHighspeedMetrics, baseLogEpoch: "old" });
+    expect((await inbox.handle(request)).ack.reasonCode).toBe("proto.staleLogEpoch");
+    expect((await inbox.handle({ ...request, baseLogEpoch: "epoch-current" })).ack.status).toBe("stale");
+    expect((await inbox.handle({ ...request, payload: { ...payloads.setHighspeedMetrics, outputTokens: 3 } })).ack.reasonCode)
+      .toBe("proto.commandConflict");
+    expect(validateRowTarget).not.toHaveBeenCalled();
+  });
+
+  it.each(["noop", "reject"] as const)("行目标 %s 不能穿透到业务执行或同号改投", async (verdict) => {
+    const guard = vi.fn(() => ({ verdict: "allow" as const }));
+    const inbox = new CommandInbox(makeHost({ validateRowTarget: () => ({ verdict, reasonCode: "guard.target" }), guard }));
+    const request = envelope({ type: "retryTurn", payload: { target }, baseRevision: 7, baseLogEpoch: "epoch-current" });
+    expect((await inbox.handle(request)).ack.status).toBe(verdict === "noop" ? "noop" : "rejected");
+    expect((await inbox.handle(request)).ack.status).toBe(verdict === "noop" ? "duplicate" : "rejected");
+    expect((await inbox.handle(envelope())).ack.reasonCode).toBe("proto.commandConflict");
+    expect(guard).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["stop", "stop", { expectedForegroundExecutionId: "foreground" }],
+    ["revokeWorkspaceHookTrust", "respondWorkspaceHookReview", payloads.respondWorkspaceHookReview],
+    ["resumeWorkflowRun", "cancelBackgroundWork", payloads.cancelBackgroundWork],
+    ["amendWorkflowRunSettings", "stopSubagent", payloads.stopSubagent],
+  ] as const)("%s 与 %s 操作同一目标：慢查账不许后到者抢跑", async (firstType, nextType, nextPayload) => {
+    const seen: string[] = [];
+    const inbox = new CommandInbox(makeHost({
+      captureExecutionTarget: () => ({ foregroundExecutionId: "foreground", isCurrent: () => true }),
+      lookupTranscriptCommand: ({ commandId }) => { seen.push(commandId); return null; },
+    }));
+    const first = inbox.handle(envelope({ type: firstType, payload: payloads[firstType] }));
+    const next = inbox.handle(envelope({ type: nextType, commandId: "next", payload: nextPayload }));
+    const independent = await inbox.handle(envelope({
+      type: "cancelBackgroundWork", commandId: "other", payload: { workId: "other" },
+    }));
+    if (independent.kind !== "execute") throw new Error("independent control blocked");
+    independent.settle({ status: "accepted" });
+    const admitted = await first;
+    if (admitted.kind !== "execute") throw new Error("expected first");
+    expect(seen).not.toContain("next");
+    admitted.settle({ status: "accepted" });
+    const following = await next;
+    if (following.kind !== "execute") throw new Error("expected next");
+    following.settle({ status: "accepted" });
   });
 });
 
@@ -503,6 +608,39 @@ describe("CommandInbox 幂等（§6.2/§6.3）", () => {
     const retry = await inbox.handle(envelope({ commandId: "app-control-cold-retry" }));
     expect(retry.ack.status).toBe("duplicate");
   });
+  it("创建只允许全局桶；首发来源改名不冲突，换来源或换客户端仍冲突", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const create = (title: string, sessionId = "origin") => envelope({
+      type: "createSession", sessionId: null,
+      payload: { workspaceId: "/repo", firstInput: { text: "hello", source: { kind: "session", sessionId, title } } },
+    });
+    expect((await inbox.handle({ ...create("first"), sessionId: "s-1" })).ack.status).toBe("rejected");
+    const first = await inbox.handle(create("first"));
+    if (first.kind !== "execute") throw new Error("expected create");
+    first.settle({ status: "accepted", result: { type: "createSession", sessionId: "child" } });
+    expect((await inbox.handle(create("renamed"))).ack.status).toBe("duplicate");
+    expect((await inbox.handle(create("first", "other"))).ack.reasonCode).toBe("proto.commandConflict");
+    expect((await inbox.handle({ ...create("first"), clientId: "other" })).ack.reasonCode).toBe("proto.commandConflict");
+  });
+
+  it("旧事实只有 ACK 时不冒用查账请求的摘要，准备期间出现 live pin 不得重新执行", async () => {
+    const preparing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const inbox = new CommandInbox(makeHost({ prepareDecision: () => {
+      preparing.resolve();
+      return resume.promise;
+    } }));
+    const request = inbox.handle(envelope());
+    await preparing.promise;
+    inbox.pinLiveInput("s-1", intent("cmd-1"), accepted("cmd-1"));
+    resume.resolve();
+    const outcome = await request;
+    expect(outcome).toMatchObject({ kind: "ack", ack: { status: "duplicate" } });
+    expect((await inbox.handle(envelope({ payload: { text: "original" } }))).ack.status).toBe("duplicate");
+    inbox.releaseLiveInput({ sessionId: "s-1", commandId: "cmd-1" });
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
   it("同 commandId 网络重试：settle 后 → duplicate 回放 result，不重放副作用", async () => {
     const inbox = new CommandInbox(makeHost());
     const first = await inbox.handle(
@@ -779,7 +917,7 @@ describe("CommandInbox pinned facts 与持久化 fallback（§7.3）", () => {
     expect((await inbox.query([key]))[0]?.result).toEqual(accepted("later"));
   });
 
-  it("持久化读取失败显式返回 fault.command.queryUnavailable", async () => {
+  it("持久化读取失败显式返回 fault.command.queryUnavailable 且不伪造 revision", async () => {
     const inbox = new CommandInbox(
       makeHost({
         lookupTranscriptCommand: () => Promise.reject(new Error("sqlite busy")),
@@ -790,7 +928,52 @@ describe("CommandInbox pinned facts 与持久化 fallback（§7.3）", () => {
       commandId: "cmd-error",
       status: "failed",
       reasonCode: "fault.command.queryUnavailable",
-      revisionAtDecision: 7,
+      revisionAtDecision: 0,
+    });
+  });
+
+  it("持久化回源返回错误 commandId 时显式 queryUnavailable，不借用别的回执", async () => {
+    const inbox = new CommandInbox(
+      makeHost({
+        lookupTranscriptCommand: () => ({
+          commandId: "other-command",
+          status: "accepted",
+          revisionAtDecision: 3,
+        }),
+      }),
+    );
+    const [query] = await inbox.query([{ sessionId: "s-1", commandId: "wanted-command" }]);
+    expect(query?.result).toEqual({
+      commandId: "wanted-command",
+      status: "failed",
+      reasonCode: "fault.command.queryUnavailable",
+      revisionAtDecision: 0,
+    });
+  });
+
+  it("live input 取消会落入 settled 失败事实，重试不再次执行", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const first = await inbox.handle(envelope({ commandId: "cancelled-live" }));
+    expect(first.kind).toBe("execute");
+    if (first.kind !== "execute") return;
+
+    const intentRecord = intent("cancelled-live");
+    inbox.pinLiveInput("s-1", intentRecord);
+    first.settle({ status: "accepted" });
+    inbox.releaseLiveInput(
+      { sessionId: "s-1", commandId: "cancelled-live" },
+      {
+        commandId: "cancelled-live",
+        status: "failed",
+        reasonCode: "fault.command.inputCancelled",
+        revisionAtDecision: first.ack.revisionAtDecision,
+      },
+    );
+
+    const retry = await inbox.handle(envelope({ commandId: "cancelled-live" }));
+    expect(retry).toMatchObject({
+      kind: "ack",
+      ack: { status: "failed", reasonCode: "fault.command.inputCancelled" },
     });
   });
 
@@ -867,7 +1050,521 @@ describe("CommandInbox pinned facts 与持久化 fallback（§7.3）", () => {
   });
 });
 
+describe("CommandInbox 控制与执行边界", () => {
+  it("同一交互按到达顺序准入；未结算的普通写和审批均不阻塞停止、后台取消或独立审核", async () => {
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const seen: string[] = [];
+    const inbox = new CommandInbox(makeHost({
+      lookupTranscriptCommand: async ({ commandId }) => {
+        seen.push(commandId);
+        if (commandId === "snooze") {
+          reading.resolve();
+          await release.promise;
+        }
+        return null;
+      },
+    }));
+    const input = await inbox.handle(envelope());
+    if (input.kind !== "execute") throw new Error("expected prompt");
+    const snooze = inbox.handle(envelope({
+      commandId: "snooze", type: "snoozeInteractionAutoResolution", payload: { interactionId: "ask" },
+    }));
+    await reading.promise;
+    const answer = inbox.handle(envelope({
+      commandId: "answer", type: "resolveInteraction", payload: { interactionId: "ask", answer: { freeText: "yes" } },
+    }));
+    const review = {
+      sessionId: "s-1", taskId: "task", runId: "run", workspaceIdentity: "workspace",
+      bundleDigest: "a".repeat(64), reviewFlowId: "review", generation: 1, interactionId: "hook",
+    };
+    for (const [type, payload] of [
+      ["stop", {}],
+      ["stopSubagent", { taskId: "child", executionId: "execution" }],
+      ["cancelBackgroundWork", { workId: "work" }],
+      ["toggleWorkspaceHookReviewItem", { ...review, reviewItemId: "item", enabled: true }],
+      ["respondWorkspaceHookReview", { ...review, decision: { action: "trust_selected", reviewItemIds: ["item"] } }],
+    ] as const) {
+      const control = await inbox.handle(envelope({ commandId: type, type, payload }));
+      if (control.kind !== "execute") throw new Error(`expected control: ${type}`);
+      control.settle({ status: "accepted" });
+    }
+    expect(seen).not.toContain("answer");
+    release.resolve();
+    const first = await snooze;
+    if (first.kind !== "execute") throw new Error("expected snooze");
+    expect(seen).not.toContain("answer");
+    first.settle({ status: "accepted" });
+    const second = await answer;
+    if (second.kind !== "execute") throw new Error("expected answer");
+    expect(second.admissionSeq).toBeGreaterThan(first.admissionSeq);
+    second.settle({ status: "accepted" });
+    input.settle({ status: "accepted" });
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("无令牌 Stop 在查账前固定原轮，查账或执行前换轮都不得碰下一轮", async () => {
+    const stop = vi.fn();
+    const record = {
+      app: { sessionId: "s-1", runtime: { stopActiveForegroundExecution: stop } },
+      activeAbortController: new AbortController(),
+    } as unknown as V4SessionRecordView;
+    const host = makeHost({ captureExecutionTarget: () => captureSessionExecutionTarget(record, () => true) });
+    const inbox = new CommandInbox(host);
+    const executor = new V4CommandExecutor({ getRecord: () => record });
+    const request = envelope({ type: "stop", payload: {} });
+    const early = inbox.handle(request);
+    record.activeAbortController = new AbortController();
+    expect(await early).toMatchObject({ kind: "ack", ack: { status: "noop", reasonCode: "guard.stopTargetChanged" } });
+    expect((await inbox.handle(request)).ack.status).toBe("duplicate");
+    const late = await inbox.handle({ ...request, commandId: "late" });
+    if (late.kind !== "execute") throw new Error("expected stop");
+    record.activeAbortController = new AbortController();
+    await expect(executor.execute(late.envelope)).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    late.settle({ status: "noop", reasonCode: "guard.stopTargetChanged" });
+    expect(stop).not.toHaveBeenCalled();
+    expect(record.activeAbortController.signal.aborted).toBe(false);
+  });
+
+  it("暂停仅属于原 session，恢复时排入微任务的超时不能越过 snooze 或消耗同 ID 新交互", async () => {
+    const registry = new V4InteractionRegistry({ now: () => 10 });
+    const updates = vi.fn();
+    const resolve = vi.fn();
+    const executor = new V4CommandExecutor({ getRecord: () => undefined, interactions: registry });
+    const ask = { kind: "askUserQuestion" as const, sessionId: "s-1", onAutoResolutionUpdated: updates };
+    const expired = {
+      ...ask, initialAutoResolution: { state: "visibleCountdown" as const, startedAt: 1, visibleAt: 2, deadlineAt: 3 },
+    };
+    const remove = registry.register("ask", resolve, ask);
+    const command = envelope({ type: "snoozeInteractionAutoResolution", payload: { interactionId: "ask" } });
+    await executor.execute({ ...command, sessionId: "s-2" });
+    expect(updates).toHaveBeenCalledTimes(1);
+    remove();
+    const removeExpired = registry.register("ask", resolve, expired);
+    await executor.execute(command);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(updates).toHaveBeenLastCalledWith(expect.objectContaining({ state: "snoozed" }));
+    removeExpired();
+    registry.register("ask", resolve, expired)();
+    const removeNew = registry.register("ask", resolve, ask);
+    await Promise.resolve();
+    expect(resolve).not.toHaveBeenCalled();
+    removeNew();
+  });
+
+  it("FIFO/查账期间执行换代只废弃旧抢占，普通 busy 追加仍可准入", async () => {
+    let turn = 1;
+    const inbox = new CommandInbox(makeHost({ captureExecutionTarget: () => {
+      const current = turn;
+      return { isCurrent: () => turn === current };
+    } }));
+    const write = await inbox.handle(envelope());
+    if (write.kind !== "execute") throw new Error("expected prompt");
+    const commands = [
+      envelope({ commandId: "now", payload: { text: "now", requestedDelivery: "startNow" } }),
+      envelope({ commandId: "pause", type: "pauseGoal", baseRevision: 7, payload: {} }),
+      envelope({ commandId: "promote", type: "sendQueuedNow", baseRevision: 7, payload: { queueItemId: "item" } }),
+      envelope({ commandId: "retry", type: "retryTurn", baseRevision: 7, baseLogEpoch: "epoch-current",
+        payload: { target: { rowId: 2, entityId: "assistant" } } }),
+      envelope({ commandId: "edit", type: "editUserQuery", baseRevision: 7, baseLogEpoch: "epoch-current",
+        payload: { target: { rowId: 1, entityId: "user" }, newText: "replacement" } }),
+    ].map((command) => inbox.handle(command));
+    const append = inbox.handle(envelope({ commandId: "append", payload: { text: "later", requestedDelivery: "guide" } }));
+    turn++;
+    write.settle({ status: "accepted" });
+    for (const command of commands) {
+      expect(await command).toMatchObject({ kind: "ack", ack: { status: "noop", reasonCode: "guard.stopTargetChanged" } });
+    }
+    const last = await append;
+    if (last.kind !== "execute") throw new Error("expected busy append");
+    last.settle({ status: "accepted" });
+  });
+
+  it("入站判据接受未解析信封，只在确有抢占路径时绑定前台", () => {
+    for (const payload of [undefined, null, "text", {}, { requestedDelivery: "queue" }]) {
+      expect(mayInterruptForeground({ type: "sendText", payload })).toBe(false);
+    }
+    expect(mayInterruptForeground({ type: "retryTurn" })).toBe(true);
+    expect(mayInterruptForeground({ type: "sendText", payload: { requestedDelivery: "startNow" } })).toBe(true);
+  });
+
+  it.each(["forkAssistant", "createSelectionSideSession", "compact"] as const)(
+    "%s 的内部事实保留准入摘要，不写入返回结果", async (type) => {
+      const request = envelope({
+        type, baseRevision: 7, baseLogEpoch: "epoch-current",
+        payload: type === "forkAssistant" ? { target: { rowId: 1, entityId: "assistant" } } : {},
+      });
+      const admitted = await new CommandInbox(makeHost()).handle(request);
+      if (admitted.kind !== "execute") throw new Error("expected admission");
+      const record = {
+        app: {
+          sessionId: "s-1", getModel: () => "provider/model", submitPrompt: vi.fn(),
+          runtime: { getActiveTurnInfo: () => undefined },
+        },
+        workspace: { workspacePath: "/workspace" },
+      } as unknown as V4SessionRecordView;
+      const child = vi.fn().mockResolvedValue({ sessionId: "child", forkedSessionId: "child" });
+      const timeline = vi.fn().mockResolvedValue(undefined);
+      const executor = new V4CommandExecutor({
+        getRecord: () => record, createSelectionSideSession: child, forkStableConversation: child,
+        resolveRowActionTarget: vi.fn().mockReturnValue({ ok: true }),
+        resolveStableForkTarget: vi.fn().mockResolvedValue({ ok: true, target: { boundaryMessageId: "message" } }),
+        recordPersistentCommandFact: timeline,
+      });
+      const result = await executor.execute(admitted.envelope, admitted);
+      admitted.settle({ status: "accepted", result });
+      const fact = type === "compact" ? timeline.mock.calls[0]?.[2] : child.mock.calls[0]?.[1];
+      expect(fact).toMatchObject({ requestIdentity: admitted.requestIdentity });
+      expect(result ?? {}).not.toHaveProperty("requestIdentity");
+    },
+  );
+
+  it("Goal 重试在 rewind 失败前没有移交租约，必须由获取方释放", async () => {
+    const release = vi.fn();
+    const record = { app: { sessionId: "s-1", runtime: {
+      acquireForegroundPromotionLease: () => ({ kind: "acquired" }),
+      releaseForegroundPromotionLease: release,
+      rewindConversationToMessage: vi.fn().mockRejectedValue(new Error("rewind failed")),
+    } } } as unknown as V4SessionRecordView;
+    const executor = new V4CommandExecutor({
+      getRecord: () => record,
+      resolveRowActionTarget: vi.fn().mockReturnValue({
+        ok: true, messageId: "assistant", editTarget: {
+          transcriptMessageId: "user", intent: { ...intent("goal"), kind: "sendGoalCommand" },
+        },
+      }),
+    });
+    await expect(executor.execute(envelope({ type: "retryTurn", payload: { target: { rowId: 1, entityId: "assistant" } } })))
+      .rejects.toThrow("rewind failed");
+    expect(release).toHaveBeenCalledExactlyOnceWith("retry:cmd-1");
+  });
+
+  it("带前台令牌的 Stop 在 Core 不支持精确停止时不能退回盲目 abort", async () => {
+    const controller = new AbortController();
+    const record = {
+      app: { sessionId: "s-1", runtime: {} }, activeAbortController: controller,
+    } as unknown as V4SessionRecordView;
+    const executor = new V4CommandExecutor({ getRecord: () => record });
+    await expect(executor.execute(envelope({
+      type: "stop", payload: { expectedForegroundExecutionId: "old" },
+    }))).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(controller.signal.aborted).toBe(false);
+  });
+
+  it("队首 reserve 期间换轮：不抢占新执行并原位释放 reservation", async () => {
+    const reserve = Promise.withResolvers<boolean>();
+    const stop = vi.fn();
+    const release = vi.fn();
+    const record = {
+      app: {
+        sessionId: "s-1", reserveQueueItem: () => reserve.promise, releaseQueueItemReservation: release,
+        runtime: { stopActiveForegroundExecution: stop, acquireForegroundPromotionLease: () => ({ kind: "acquired" }), releaseForegroundPromotionLease: vi.fn() },
+      },
+      activeAbortController: new AbortController(),
+    } as unknown as V4SessionRecordView;
+    const executor = new V4CommandExecutor({
+      getRecord: () => record,
+      getQueueItem: () => ({ ...intent("pending"), dispatch: { state: "queued" } }),
+    });
+    const pending = executor.execute(envelope({ type: "sendQueuedNow", payload: { queueItemId: "queue-pending" } }));
+    record.activeAbortController = new AbortController();
+    reserve.resolve(true);
+    await expect(pending).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(stop).not.toHaveBeenCalled();
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("CommandInbox single-flight 与 admission FIFO", () => {
+  it.each(["isSessionStopping", "captureExecutionTarget"] as const)(
+    "%s 同步重入时原写已占位，重试共享 final，后继不能插队",
+    async (hook) => {
+      const request = envelope({ payload: { text: "first", requestedDelivery: "startNow" } });
+      const order: string[] = [];
+      let reentered = false;
+      let retry!: Promise<CommandAck>;
+      let next!: Promise<CommandAck>;
+      const submit = async (command: CommandEnvelope): Promise<CommandAck> => {
+        const outcome = await inbox.handle(command);
+        if (outcome.kind === "execute") {
+          order.push(command.commandId);
+          outcome.settle({ status: "accepted", result: { type: "inputAccepted", inputId: command.commandId, delivery: "startNow" } });
+        }
+        return outcome.ack;
+      };
+      const reenter = () => {
+        if (reentered) return;
+        reentered = true;
+        retry = submit(request);
+        next = submit(envelope({ commandId: "next" }));
+      };
+      const inbox = new CommandInbox(makeHost({
+        isSessionStopping: () => { if (hook === "isSessionStopping") reenter(); return false; },
+        captureExecutionTarget: () => { if (hook === "captureExecutionTarget") reenter(); return undefined; },
+      }));
+      const first = submit(request);
+      await Promise.all([first, next]);
+      expect(order).toEqual([request.commandId, "next"]);
+      await expect(retry).resolves.toMatchObject({ status: "duplicate", result: { inputId: request.commandId } });
+      expect(inbox.hasPendingWork()).toBe(false);
+    },
+  );
+
+  it("查询回调同步重入同键查询与执行时共享一次查账和执行终态", async () => {
+    const key = { sessionId: "s-1", commandId: "cmd-1" };
+    let nested!: ReturnType<CommandInbox["query"]>;
+    let executing!: ReturnType<CommandInbox["handle"]>;
+    let reads = 0;
+    const inbox = new CommandInbox(makeHost({ lookupTranscriptCommand: () => {
+      if (++reads === 1) {
+        nested = inbox.query([key]);
+        executing = inbox.handle(envelope());
+      }
+      return null;
+    } }));
+    const query = inbox.query([key]);
+    const admitted = await executing;
+    if (admitted.kind !== "execute") throw new Error("expected admission");
+    const failure = { status: "failed" as const, reasonCode: "fault.command.executionFailed" };
+    admitted.settle(failure);
+    for (const results of await Promise.all([query, nested])) expect(results[0]?.result).toMatchObject(failure);
+    expect(reads).toBe(1);
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("查账后的封写探测持续抛错也须释放原 final 和排位，不重复探测故障宿主", async () => {
+    let broken = false;
+    const inbox = new CommandInbox(makeHost({
+      isSessionStopping: () => { if (broken) throw new Error("lifecycle unavailable"); return false; },
+      lookupTranscriptCommand: ({ commandId }) => { broken = commandId === "cmd-1"; return null; },
+    }));
+    const first = inbox.handle(envelope());
+    const retry = inbox.handle(envelope());
+    const failure = await first;
+    expect(failure.ack.reasonCode).toBe("fault.command.queryUnavailable");
+    expect((await retry).ack).toEqual(failure.ack);
+    broken = false;
+    await settleAccepted(inbox, "after-fault");
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
+  it("首次冷读取前已占位，慢查账不让后到输入越过；旁路审批不等待输入", async () => {
+    const reading = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const inbox = new CommandInbox(makeHost({
+      lookupTranscriptCommand: async ({ commandId }) => {
+        if (commandId === "first") {
+          reading.resolve();
+          await release.promise;
+        }
+        return null;
+      },
+    }));
+    const first = inbox.handle(envelope({ commandId: "first" }));
+    await reading.promise;
+    expect(inbox.clearSession("s-1")).toBe(false);
+    const second = inbox.handle(envelope({ commandId: "second" }));
+    const retry = inbox.handle(envelope({ commandId: "first", issuedAt: 42 }));
+    const conflict = await inbox.handle(envelope({ commandId: "first", payload: { text: "changed" } }));
+    expect(conflict.ack.reasonCode).toBe("proto.commandConflict");
+    const answer = await inbox.handle(envelope({
+      commandId: "answer",
+      type: "resolveInteraction",
+      payload: { interactionId: "ask", answer: { optionId: "accept" } },
+    }));
+    if (answer.kind !== "execute") throw new Error("approval must bypass a pending prompt");
+    answer.settle({ status: "accepted" });
+    release.resolve();
+    const admitted = await first;
+    if (admitted.kind !== "execute") throw new Error("expected first admission");
+    admitted.settle({ status: "accepted" });
+    expect((await retry).ack.status).toBe("duplicate");
+    const following = await second;
+    if (following.kind !== "execute") throw new Error("expected second admission");
+    expect(following.admissionSeq).toBeGreaterThan(admitted.admissionSeq);
+    following.settle({ status: "accepted" });
+  });
+
+  it("不同意图不跟随在途 duplicate；控制命令也保持同键去重并阻止回收", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const first = await inbox.handle(envelope());
+    if (first.kind !== "execute") throw new Error("expected execution");
+    const retry = inbox.handle(envelope());
+    const conflict = await inbox.handle(envelope({ type: "stop", payload: {} }));
+    expect(conflict.ack.reasonCode).toBe("proto.commandConflict");
+    const request = envelope({ commandId: "stop-1", type: "stop", payload: { expectedForegroundExecutionId: "run-1" } });
+    const stop = await inbox.handle(request);
+    if (stop.kind !== "execute") throw new Error("stop must bypass a pending prompt");
+    const repeatedStop = inbox.handle(request);
+    first.settle({ status: "accepted" });
+    expect((await retry).ack.status).toBe("duplicate");
+    expect(inbox.hasPinnedSessionState("s-1")).toBe(true);
+    stop.settle({ status: "noop", reasonCode: "guard.stopTargetChanged" });
+    expect((await repeatedStop).ack).toMatchObject({ status: "duplicate", reasonCode: "guard.stopTargetChanged" });
+    expect(inbox.hasPinnedSessionState("s-1")).toBe(false);
+  });
+
+  it("换代期间拒绝旧查账、FIFO 等待者与新命令，排空后才能重新准入", async () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const inbox = new CommandInbox(makeHost({ prepareDecision: async () => {
+      started.resolve();
+      await release.promise;
+    } }));
+    const old = inbox.handle(envelope());
+    await started.promise;
+    const queued = inbox.handle(envelope({ commandId: "queued" }));
+    const reset = inbox.resetReleasedSession("s-1");
+    const late = await inbox.handle(envelope({ commandId: "late", type: "stop", payload: {} }));
+    expect(late.ack.reasonCode).toBe("fault.sessionLifecycle.stopping");
+    release.resolve();
+    for (const outcome of await Promise.all([old, queued])) {
+      expect(outcome).toMatchObject({ kind: "ack", ack: { reasonCode: "fault.sessionLifecycle.stopping" } });
+    }
+    await reset;
+    await settleAccepted(inbox, "new-epoch");
+  });
+
+  it("冷回源带原请求摘要时核对所有客户端，摘要不外泄到 ACK/query", async () => {
+    const previous = await new CommandInbox(makeHost()).handle(envelope());
+    if (previous.kind !== "execute") throw new Error("expected execution");
+    previous.settle({ status: "accepted" });
+    const inbox = new CommandInbox(makeHost({
+      lookupTranscriptCommand: () => ({ ...accepted("cmd-1"), requestIdentity: previous.requestIdentity }),
+    }));
+    expect((await inbox.handle(envelope({ payload: { text: "different" } }))).ack.reasonCode).toBe("proto.commandConflict");
+    expect((await inbox.handle(envelope())).ack).toEqual({ ...accepted("cmd-1"), status: "duplicate" });
+    const [query] = await inbox.query([{ sessionId: "s-1", commandId: "cmd-1" }]);
+    expect(query?.result).toEqual(accepted("cmd-1"));
+  });
+  it("query 先发但查账时已被执行占位，仍共享同一读取和终态而非提前回 unknown", async () => {
+    const read = Promise.withResolvers<null>();
+    const lookup = vi.fn(() => read.promise);
+    const inbox = new CommandInbox(makeHost({ lookupTranscriptCommand: lookup }));
+    const query = inbox.query([{ sessionId: "s-1", commandId: "cmd-1" }]);
+    const pending = inbox.handle(envelope());
+    read.resolve(null);
+    const first = await pending;
+    if (first.kind !== "execute") throw new Error("expected execution");
+    first.settle({ status: "failed", reasonCode: "fault.command.executionFailed" });
+    expect((await query)[0]?.result).toMatchObject({ status: "failed", reasonCode: "fault.command.executionFailed" });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("query 已读到回执但执行仍排在 FIFO 后，不得二次读取并当作未执行", async () => {
+    let reads = 0;
+    const read = Promise.withResolvers<CommandAck>();
+    const inbox = new CommandInbox(makeHost({
+      lookupTranscriptCommand: ({ commandId }) => commandId === "cmd-1" && ++reads === 1 ? read.promise : null,
+    }));
+    const blocker = await inbox.handle(envelope({ commandId: "blocker" }));
+    if (blocker.kind !== "execute") throw new Error("expected blocker");
+    const query = inbox.query([{ sessionId: "s-1", commandId: "cmd-1" }]);
+    const pending = inbox.handle(envelope());
+    read.resolve({ ...accepted("cmd-1"), status: "failed", reasonCode: "fault.command.outcomeUnknown" });
+    // 让读取彻底完成，但不等待它所跟随的 final。
+    await inbox.query([{ sessionId: "s-2", commandId: "unrelated" }]);
+    blocker.settle({ status: "accepted" });
+    const outcome = await pending;
+    expect(outcome).toMatchObject({ kind: "ack", ack: { status: "failed", reasonCode: "fault.command.outcomeUnknown" } });
+    expect((await query)[0]?.result).toEqual(outcome.ack);
+    expect(reads).toBe(1);
+  });
+
+  it("查账中到达的 live pin 不能被抢占请求冒名，原持久摘要随 pin 保留到解除", async () => {
+    const prior = await new CommandInbox(makeHost()).handle(envelope());
+    if (prior.kind !== "execute") throw new Error("expected prior admission");
+    prior.settle({ status: "accepted" });
+    const read = Promise.withResolvers<CommandAck & { requestIdentity: string }>();
+    const inbox = new CommandInbox(makeHost({ lookupTranscriptCommand: () => read.promise }));
+    const changed = envelope({ payload: { text: "different" } });
+    const attempt = inbox.handle(changed);
+    const follower = inbox.handle(changed);
+    inbox.pinLiveInput("s-1", intent("cmd-1"));
+    read.resolve({ ...accepted("cmd-1"), requestIdentity: prior.requestIdentity });
+    for (const result of await Promise.all([attempt, follower])) expect(result.ack.reasonCode).toBe("proto.commandConflict");
+    expect((await inbox.handle(envelope())).ack.status).toBe("duplicate");
+    inbox.releaseLiveInput({ sessionId: "s-1", commandId: "cmd-1" });
+    expect((await inbox.handle(changed)).ack.reasonCode).toBe("proto.commandConflict");
+  });
+
+  it("纯查询与 live pin 交错也保留已查到的原意图摘要，解 pin 后同号改正文仍拒绝", async () => {
+    const prior = await new CommandInbox(makeHost()).handle(envelope());
+    if (prior.kind !== "execute") throw new Error("expected original admission");
+    prior.settle({ status: "accepted" });
+    const key = { sessionId: "s-1", commandId: "cmd-1" };
+    const read = Promise.withResolvers<CommandAck & { requestIdentity: string }>();
+    const inbox = new CommandInbox(makeHost({ lookupTranscriptCommand: () => read.promise }));
+    const query = inbox.query([key]);
+    inbox.pinLiveInput(key.sessionId, intent(key.commandId), accepted(key.commandId));
+    read.resolve({ ...accepted(key.commandId, 0), requestIdentity: prior.requestIdentity });
+    expect((await query)[0]?.result).toEqual(accepted(key.commandId));
+    const changed = envelope({ payload: { text: "changed" } });
+    expect((await inbox.handle(changed)).ack.reasonCode).toBe("proto.commandConflict");
+    inbox.releaseLiveInput(key);
+    expect((await inbox.handle(changed)).ack.reasonCode).toBe("proto.commandConflict");
+    expect((await inbox.handle(envelope())).ack.status).toBe("duplicate");
+  });
+
+  it("纯查询等待期间出现 live pin 及取消，不回旧 unknown", async () => {
+    const read = Promise.withResolvers<null>();
+    const inbox = new CommandInbox(makeHost({ lookupTranscriptCommand: () => read.promise }));
+    const key = { sessionId: "s-1", commandId: "cmd-1" };
+    const query = inbox.query([key]);
+    inbox.pinLiveInput("s-1", intent(key.commandId));
+    const cancelled = { ...accepted(key.commandId), status: "failed" as const, reasonCode: "cancelled" };
+    inbox.releaseLiveInput(key, cancelled);
+    read.resolve(null);
+    expect((await query)[0]?.result).toEqual(cancelled);
+  });
+
+  it("预留 ID 的 create 首发与同会话写共享准入顺序，重试仍按全局键查重", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const request = envelope({
+      type: "createSession", sessionId: null, commandId: "create",
+      payload: { sessionId: "s-1", workspaceId: "/repo", firstInput: { text: "first" } },
+    });
+    const create = await inbox.handle(request);
+    if (create.kind !== "execute") throw new Error("expected create");
+    expect(inbox.hasPinnedSessionState("s-1")).toBe(true);
+    const write = inbox.handle(envelope());
+    const retry = inbox.handle(request);
+    const independent = await inbox.handle(envelope({ sessionId: "s-2" }));
+    if (independent.kind !== "execute") throw new Error("expected independent session");
+    independent.settle({ status: "accepted" });
+    create.settle({ status: "accepted", result: { type: "createSession", sessionId: "s-1" } });
+    expect((await retry).ack).toMatchObject({ status: "duplicate", result: { sessionId: "s-1" } });
+    const next = await write;
+    if (next.kind !== "execute") throw new Error("expected write");
+    expect(next.admissionSeq).toBeGreaterThan(create.admissionSeq);
+    next.settle({ status: "accepted" });
+  });
+
+  it("普通写、内部提升与忙时追加共享同一 FIFO，不等 live 输入完成", async () => {
+    const inbox = new CommandInbox(makeHost());
+    const writing = await inbox.handle(envelope({ type: "renameSession", payload: { title: "new" } }));
+    if (writing.kind !== "execute") throw new Error("expected rename");
+    const order: string[] = [];
+    const promote = inbox.promoteQueuedInput("s-1", async () => { order.push("promote"); });
+    const append = inbox.handle(envelope({ commandId: "append" })).then((outcome) => {
+      if (outcome.kind !== "execute") throw new Error("expected busy append");
+      order.push("append");
+      inbox.pinLiveInput("s-1", intent("append"));
+      outcome.settle({ status: "accepted" });
+    });
+    const config = inbox.handle(envelope({
+      commandId: "config", type: "setFollowupMode", baseRevision: 7, payload: { mode: "guide" },
+    }));
+    writing.settle({ status: "accepted" });
+    await Promise.all([promote, append]);
+    const last = await config;
+    if (last.kind !== "execute") throw new Error("expected config");
+    expect(order).toEqual(["promote", "append"]);
+    last.settle({ status: "accepted" });
+    inbox.releaseLiveInput({ sessionId: "s-1", commandId: "append" });
+    expect(inbox.hasPendingWork()).toBe(false);
+  });
+
   it("query + execute 同 key 竞态：execute pin 后 query 不会 unknown，重复只执行一次", async () => {
     let releaseLookup!: () => void;
     const lookupBlocked = new Promise<void>((resolve) => {

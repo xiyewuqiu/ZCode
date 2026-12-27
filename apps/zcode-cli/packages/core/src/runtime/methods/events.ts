@@ -410,19 +410,16 @@ async function persistDurableSessionEvent(
       pendingInputIds: string[];
       reason?: string;
     };
-    // sendQueuedNow 只是在执行权已保留后把项从 queue 投影摘除；此时若把 ledger
-    // 标成 cancelled，会制造 remove→后台 user message promotion 之间的崩溃丢失窗口。
-    // 保持 admitted，随后由 persistUserPrompt 原子置 promoted；若进程先退出，恢复清扫
-    // 会把它明确置 discarded/session_resumed。
-    if (payload.reason === "promoted") return;
-    // session_resumed=重启不保留队列（裁决，留痕不静默）；其余用户动作归 cancelled。
-    const status = payload.reason === "session_resumed" ? "discarded" : "cancelled";
+    // promoted 仅摘投影，durable promotion 由 persistUserPrompt 原子完成。
+    // 恢复时退役旧投影也不等于用户撤回：若在这里按投影二次清扫，普通重读或 fork
+    // 初始化就能把仍在途的 admitted 错写成 discarded。只有独占冷恢复按原凭据对账。
+    if (payload.reason === "promoted" || payload.reason === "session_resumed") return;
     for (const pendingInputId of payload.pendingInputIds) {
       try {
         await this.sessionStore.settleSessionInput?.({
           id: pendingInputId,
           sessionID: event.sessionId,
-          status,
+          status: "cancelled",
           reason: payload.reason,
         });
       } catch (error) {

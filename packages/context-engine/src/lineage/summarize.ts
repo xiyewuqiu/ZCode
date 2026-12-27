@@ -160,26 +160,28 @@ export function isNoiseOnlyCommit(details: GitCommitDetails): boolean {
 }
 
 function isWhitespaceOnlyPatch(patch: string): boolean {
-  const removed: string[] = [];
-  const added: string[] = [];
-  for (const rawLine of patch.split(/\r?\n/u)) {
-    if (rawLine.startsWith("+++") || rawLine.startsWith("---")) continue;
-    if (rawLine.startsWith("@@")) continue;
-    if (rawLine.startsWith("\\ No newline")) continue;
-    if (rawLine.startsWith("+")) {
-      const content = stripWhitespace(rawLine.slice(1));
-      if (content) added.push(content);
-    } else if (rawLine.startsWith("-")) {
-      const content = stripWhitespace(rawLine.slice(1));
-      if (content) removed.push(content);
+  // 跨文件排序会把删除旧文件、等内容新增新文件的迁移误判成格式化；行顺序变化也不是噪声。
+  // 只在同一 hunk 内按原顺序比较，文件头的 +++/--- 不参与判断。
+  let inHunk = false;
+  let changed = false;
+  let removed = "";
+  let added = "";
+  for (const line of patch.split(/\r?\n/u)) {
+    if (line.startsWith("diff --git ") || line.startsWith("@@")) {
+      if (removed !== added) return false;
+      removed = "";
+      added = "";
+      inHunk = line.startsWith("@@");
+      continue;
     }
+    if (!inHunk || (!line.startsWith("+") && !line.startsWith("-"))) continue;
+    const content = stripWhitespace(line.slice(1));
+    if (!content) continue;
+    changed = true;
+    if (line.startsWith("+")) added += `\n${content}`;
+    else removed += `\n${content}`;
   }
-  if (added.length === 0 && removed.length === 0) {
-    return false;
-  }
-  added.sort();
-  removed.sort();
-  return added.length === removed.length && added.every((line, index) => line === removed[index]);
+  return changed && removed === added;
 }
 
 function stripWhitespace(value: string): string {
@@ -238,6 +240,7 @@ export function buildStoredCommit(
     summary,
     modules,
     files,
+    fileCount: details.files.length,
     symbols,
     edgeCases,
     excerpt: details.patch.slice(0, MAX_EXCERPT_CHARS),
@@ -252,15 +255,19 @@ export function applyEnrichment(
   commit: StoredLineageCommit,
   enrichment: { intent: string; summary: string; edgeCases?: readonly string[] },
 ): StoredLineageCommit {
-  const intent = clamp(enrichment.intent.trim(), MAX_INTENT_CHARS) || commit.intent;
-  const summary = clamp(enrichment.summary.trim(), MAX_SUMMARY_CHARS) || commit.summary;
-  const edgeCases =
-    enrichment.edgeCases && enrichment.edgeCases.length > 0
-      ? enrichment.edgeCases
-          .map((item) => clamp(item.trim(), MAX_EDGE_CASE_CHARS))
-          .filter(Boolean)
-          .slice(0, MAX_EDGE_CASES)
-      : commit.edgeCases;
+  // 外部增强器可能给出空字段或错误类型；没有可用语义时不把确定性结果标成已增强。
+  const modelIntent = typeof enrichment.intent === "string" ? clamp(enrichment.intent, MAX_INTENT_CHARS).trim() : "";
+  const modelSummary = typeof enrichment.summary === "string" ? clamp(enrichment.summary, MAX_SUMMARY_CHARS).trim() : "";
+  if (!modelIntent && !modelSummary) return commit;
+  const intent = modelIntent || commit.intent;
+  const summary = modelSummary || commit.summary;
+  const modelCases = Array.isArray(enrichment.edgeCases)
+    ? enrichment.edgeCases.slice(0, MAX_EDGE_CASES)
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => clamp(item, MAX_EDGE_CASE_CHARS).trim())
+        .filter(Boolean)
+    : [];
+  const edgeCases = modelCases.length ? modelCases : commit.edgeCases;
 
   const termText = [
     commit.subject,

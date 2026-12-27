@@ -64,6 +64,8 @@ export interface DynamicWorkflowRunEntryContext {
   assertOpen(): void;
   deps: DynamicWorkflowRunServiceDeps;
   runs: Map<string, RunRegistryEntry>;
+  /** 与 runs 同属一个 service，只覆盖恢复准入到启动登记，不冒充已启动的引擎。 */
+  resuming: Set<string>;
   escalations: WorkflowEscalationRegistry;
   /**
    * 本次启动的 caps。入参是**请求的**并发上界（`CreateWorkflow` / `AmendWorkflow` 的
@@ -381,6 +383,7 @@ function startNewRun(ctx: DynamicWorkflowRunEntryContext, input: StartNewRunInpu
     runId,
     entry,
     launchDynamicWorkflowRun({
+      ownsExecution: () => runs.get(runId) === entry,
       caps,
       compiled,
       cwd: input.cwd,
@@ -425,6 +428,21 @@ function startNewRun(ctx: DynamicWorkflowRunEntryContext, input: StartNewRunInpu
 
 /** `DynamicWorkflowRunPort.resume` 的实现体。 */
 export async function resumeDynamicWorkflowRun(
+  ctx: DynamicWorkflowRunEntryContext,
+  runId: string,
+): Promise<DynamicWorkflowRunResumeResult> {
+  // 重建修订缓存要跨 await，此时 runs 里还是旧终态。先同步占位，避免两个恢复请求各起一个引擎。
+  if (ctx.resuming.has(runId)) return { ok: false, reason: "already_running" };
+  ctx.resuming.add(runId);
+  try {
+    // 必须 await 到启动登记完成再释放；不等待后台 run 结算，之后由活条目拒绝重复恢复。
+    return await resumeReservedRun(ctx, runId);
+  } finally {
+    ctx.resuming.delete(runId);
+  }
+}
+
+async function resumeReservedRun(
   ctx: DynamicWorkflowRunEntryContext,
   runId: string,
 ): Promise<DynamicWorkflowRunResumeResult> {
@@ -544,6 +562,7 @@ export async function resumeDynamicWorkflowRun(
     runId,
     entry,
     launchDynamicWorkflowRun({
+      ownsExecution: () => runs.get(runId) === entry,
       holeTypeOf: (siteId) => entry.holes?.find((hole) => hole.siteId === siteId)?.type,
       // caps 沿用 journal 记录：spentTokens 是对着这套 caps 累计的，
       // 重算等于悄悄挪门柱。

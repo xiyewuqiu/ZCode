@@ -18,6 +18,8 @@ export interface StoredLineageCommit {
   summary: string;
   modules: string[];
   files: string[];
+  /** files 只留 8 个关键文件；共变过滤必须按原提交规模判断。旧缓存可能缺失。 */
+  fileCount?: number;
   symbols: string[];
   edgeCases: string[];
   /** 有界 diff 摘要，供可选模型增强使用。 */

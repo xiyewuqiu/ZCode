@@ -212,8 +212,9 @@ export async function submitIdleTurn(input: {
   turnRef: React.MutableRefObject<AbortController | undefined>;
 }): Promise<void> {
   const promptInput = toPromptInput(input.text, input.draftAttachments, input.modelSelection);
+  const attached = input.options.subscribeAttachment !== undefined;
   const compactCommand =
-    input.draftAttachments.length === 0 ? compactCommandFromText(input.text) : undefined;
+    !attached && input.draftAttachments.length === 0 ? compactCommandFromText(input.text) : undefined;
   const abortController = new AbortController();
   input.turnRef.current = abortController;
   input.setDraftValue("");
@@ -237,7 +238,8 @@ export async function submitIdleTurn(input: {
         }),
       ),
     );
-  } else {
+  } else if (!attached) {
+    // 挂接时只有服务日志能确认用户行；只读拒绝、历史切换和无回执都不能留下伪提交。
     input.setMessages((current) => [
       ...current,
       { content: redactSensitivePromptForTranscript(input.text), role: "user" },
@@ -249,25 +251,30 @@ export async function submitIdleTurn(input: {
       abortSignal: abortController.signal,
       onEvent: input.applySessionEvent,
     });
+    // 挂接结束后旧请求仍可能送达；不能覆盖新观察者的投影或清掉新请求的 busy。
+    if (attached && input.turnRef.current !== abortController) return;
     input.applyResult(compactCommand ? { ...result, response: "" } : result);
   } catch (error) {
-    if (abortController.signal.aborted) {
+    if (attached && input.turnRef.current && input.turnRef.current !== abortController) return;
+    // Esc 只能取消挂接端的等待。服务可能已收到输入，必须保留带 commandId 的未知结果。
+    if (abortController.signal.aborted && !attached) {
       input.setLastError(undefined);
       input.setStatus(input.submitOptions?.abortStatus ?? "Operation cancelled.");
       return;
     }
     const message = error instanceof Error ? error.message : String(error);
     input.setLastError(message);
-    input.setStatus("Turn failed.");
+    // 服务拒写或回执未知都不是模型回合失败；保留客户端裁决，不推断远端执行终态。
+    input.setStatus(attached ? message : "Turn failed.");
     input.setMessages((current) =>
       compactCommand
         ? failLatestStartedCompactTimeline(current, message)
         : appendSystemErrorMessage(current, message),
     );
   } finally {
-    input.setBusy(false);
-    if (input.turnRef.current === abortController) {
+    if (!input.turnRef.current || input.turnRef.current === abortController) {
       input.turnRef.current = undefined;
+      input.setBusy(false);
     }
   }
 }

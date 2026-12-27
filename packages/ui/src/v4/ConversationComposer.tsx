@@ -30,6 +30,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -106,18 +107,17 @@ import {
 } from "@/v4/composer/PromptEnhanceControl.js";
 import {
   usePromptEnhance,
-  type PromptEnhanceDraftSnapshot,
+  type PromptEnhanceController,
+  type UsePromptEnhanceParams,
 } from "@/v4/composer/usePromptEnhance.js";
-import {
-  extractLiveComposerEnhanceContext,
-  type LiveComposerEnhanceContext,
-} from "@/v4/composer/promptEnhanceLiveContext.js";
+import { extractLiveComposerEnhanceContext } from "@/v4/composer/promptEnhanceLiveContext.js";
 import { WorkspaceIndexStatusCapsule } from "@/v4/composer/WorkspaceIndexStatusCapsule.js";
 import { PromptCacheColdWarning } from "@/v4/composer/PromptCacheColdWarning.js";
 import { usePromptCacheColdWarning } from "@/v4/composer/usePromptCacheColdWarning.js";
 import { usePromptEditorDragState } from "@/prompt-editor/usePromptEditorDragState.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useSettings } from "@/hooks/useSettingService.js";
+import type { SessionAccessNoticeState } from "@/hooks/useZCodeAgentService.js";
 import { advanceComposerDraftRevision } from "@/v4/composer/composerDraftRevision.js";
 import type { AppSlashCommand } from "@/slashCommandHelpers.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
@@ -280,6 +280,20 @@ function getComposerAttachmentTypeLabel(filename: string, mimeType: string): str
   return (mimeType.split("/").at(-1) ?? mimeType).toUpperCase();
 }
 
+// 预览文本每帧都可能变化，进度和终态才需要回到整个 Composer。把高频更新限制在只读浮层，
+// 避免 20k 字增强期间跟着重跑附件、工具栏和编辑器的渲染链。
+function ComposerEnhancePreview({
+  controller,
+  publisherRef,
+}: {
+  controller: PromptEnhanceController;
+  publisherRef: UsePromptEnhanceParams["previewPublisherRef"];
+}) {
+  const [previewText, setPreviewText] = useState(controller.previewText);
+  useImperativeHandle(publisherRef, () => setPreviewText, []);
+  return <PromptEnhancePreview controller={{ ...controller, previewText }} />;
+}
+
 export interface ExternalTextInsertRequest {
   requestId: number;
   text: string;
@@ -374,6 +388,65 @@ export function applyExternalTextInsertRequestToComposer({
 
 function arePromptHistoryEntriesEqual(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((entry, index) => entry === right[index]);
+}
+
+const sessionAccessMessages = {
+  checking: "chat.sessionAccess.checking",
+  readonly: "chat.sessionAccess.readonly",
+  "taking-over": "chat.sessionAccess.takingOver",
+  failed: "chat.sessionAccess.failed",
+  reconnecting: "chat.sessionAccess.reconnecting",
+  disconnected: "chat.sessionAccess.disconnected",
+  unavailable: "chat.sessionAccess.unavailable",
+} as const satisfies Record<SessionAccessNoticeState, string>;
+
+/** 和目录只读提示占用同一底座，不在隐藏的编辑器中保留发送、停止或审批快捷键。 */
+export function SessionAccessNotice({
+  state,
+  onTakeover,
+  onReconnect,
+}: {
+  state: SessionAccessNoticeState;
+  onTakeover?: () => Promise<void>;
+  onReconnect: () => void;
+}) {
+  const { intl } = useZCodeIntl();
+  const takingOver = state === "taking-over";
+  return (
+    <div
+      role="status"
+      data-testid="session-access"
+      data-state={state}
+      className="flex w-full min-w-0 flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-4 py-3 text-ui-base text-foreground-subtle"
+    >
+      <span className="min-w-0 flex-1 break-words">
+        {intl.formatMessage({ id: sessionAccessMessages[state] })}
+      </span>
+      {onTakeover && (state === "readonly" || state === "failed" || takingOver) ? (
+        <Button
+          type="button"
+          data-testid="session-takeover"
+          aria-busy={takingOver}
+          disabled={takingOver}
+          onClick={() => {
+            // 忙时拒绝由访问 hook 展示并保留原流。重绑异常也不能从按钮重放接管或输入。
+            if (takingOver) return;
+            void onTakeover().catch((error) => {
+              logger.warn("[session-access] 接管后未能重新挂接会话", error);
+            });
+          }}
+        >
+          {takingOver ? <Spinner /> : null}
+          {intl.formatMessage({ id: "chat.sessionAccess.takeover" })}
+        </Button>
+      ) : null}
+      {state === "unavailable" || state === "disconnected" ? (
+        <Button type="button" variant="outline" onClick={onReconnect}>
+          {intl.formatMessage({ id: "workspaceSidebar.reconnect" })}
+        </Button>
+      ) : null}
+    </div>
+  );
 }
 
 export interface ConversationComposerProps {
@@ -704,31 +777,7 @@ function ConversationComposerImpl({
   snapshotRef.current = snapshot;
   const inputApiRef = useRef<LexicalChatInputHandle | null>(null);
   const composerRootRef = useRef<HTMLDivElement | null>(null);
-  const getLiveEnhanceContextRef = useRef<(draft: string) => LiveComposerEnhanceContext>(
-    () => ({}),
-  );
-  // 增强只服务当前 composer 的草稿；编辑历史消息/被阻塞的 composer 不接入快捷键。
-  // 快照读写通过 ref 注入：`snapshotDraftOfEditor` / 恢复函数定义在下方（草稿持久化段），
-  // 但 hook 必须保持在当前渲染位置，所以这里先给稳定的间接层，稍后填实现。
-  const promptEnhanceSnapshotRef = useRef<(() => PromptEnhanceDraftSnapshot | null) | null>(null);
-  const promptEnhanceRestoreRef = useRef<((snapshot: PromptEnhanceDraftSnapshot) => void) | null>(
-    null,
-  );
-  const promptEnhance = usePromptEnhance({
-    enabled: !disabled && !isComposerEditScopeId(draftScopeId),
-    draftAvailable: textPresence.trimmed,
-    workspacePath,
-    scopeKey: configPickerScopeKey,
-    inputApiRef,
-    textRef,
-    enhancerModel: composerSettings?.promptEnhancerModelSelection ?? null,
-    locale,
-    getLiveContext: (draft) => getLiveEnhanceContextRef.current(draft),
-    getDraftSnapshot: () => promptEnhanceSnapshotRef.current?.() ?? null,
-    restoreDraftSnapshot: (snapshot) => promptEnhanceRestoreRef.current?.(snapshot),
-  });
-  const promptEnhanceHandleEditorTextChange = promptEnhance.handleEditorTextChange;
-  const promptEnhanceClearSnapshots = promptEnhance.clearSnapshots;
+  const previewPublisherRef = useRef<((text: string) => void) | null>(null);
   const commandResolutionCleanupsRef = useRef(new Set<() => void>());
   const isMobileTextInputViewport = useIsMobileTextInputViewport();
   const primaryModifierPressed = usePrimaryFollowupModifier();
@@ -1030,32 +1079,6 @@ function ConversationComposerImpl({
     }, 350);
   }, [persistDraftNow, stageComposerContent]);
 
-  // ── 提示词增强的草稿快照桥 ──
-  // 增强必须在"编辑器此刻的真实草稿"上取快照：editorStateJson 是逐字恢复（含 mention 节点）
-  // 的唯一权威来源；取消/失败时按 setEditorStateJson → setMention → setText 的顺序还原，
-  // 而不是把 markdown 重新 setText（那样 mention chip 会退化成普通文本）。
-  promptEnhanceSnapshotRef.current = () => {
-    const snapshot = snapshotDraftOfEditor();
-    const mention = composerDraft.mention;
-    return {
-      ...snapshot,
-      ...(mention ? { mention } : {}),
-    };
-  };
-  promptEnhanceRestoreRef.current = (snapshot) => {
-    const inputApi = inputApiRef.current;
-    if (!inputApi) return;
-    const restoredText = restorePersistedComposerDraftIntoInput({
-      draft: snapshot,
-      inputApi,
-      onEditorStateError: (error) => {
-        logger.warn(`[v4-composer] 增强还原 editorState 失败，回退文本: ${String(error)}`);
-      },
-    });
-    updateText(restoredText);
-    scheduleDraftPersist();
-  };
-
   // ── 自动聚焦（新建任务 / 切会话 / 挂载后把光标交还输入框）──
   // 触发源：startDraft 递增的 draftFocusVersion（覆盖 Cmd/Ctrl+N 与所有「新建任务」入口）、
   // sessionId→draftScopeId 变化（切会话/切草稿）、以及挂载。三者置位聚焦意图；因切到需
@@ -1134,14 +1157,6 @@ function ConversationComposerImpl({
     requestFocus: requestComposerFocus,
     scopeKey: `${workspaceKey}\0${draftScopeId}`,
   });
-  getLiveEnhanceContextRef.current = (draft) =>
-    extractLiveComposerEnhanceContext({
-      workspacePath,
-      draft,
-      attachments: attachmentsApi.attachments,
-      codeComments: getCodeCommentContexts(),
-      snapshot: snapshotRef.current,
-    });
 
   // 离开 composer 编辑态的 edit scope 时（取消、切换目标）丢弃其中未提交的附件；
   // 已提交的附件在结算时已 adopt 并移除，这里只剩需要按未发送规则清理的部分。
@@ -1215,7 +1230,8 @@ function ConversationComposerImpl({
       }
       editorDraftScopeTokenRef.current = composerDraftScopeToken;
       if (!draft) {
-        if (textRef.current) {
+        // 空草稿也必须清掉 Lexical 里上一 scope 的正文；只看 textRef 会漏掉 IME/恢复帧尚未发布的旧文本。
+        if (textRef.current || api.getMarkdown()) {
           api.clear();
           updateText("");
         }
@@ -1440,6 +1456,62 @@ function ConversationComposerImpl({
     !hasConversationSelectionReferences &&
     !hasPluginUiContexts;
   const canReload = recoveryAllowed && reloadText && remoteAvailable;
+  const editorDisabled = disabled || (mode === "reject" && !recoveryAvailable);
+
+  // 原来的三个桥接 ref 在 render 时就切到了新草稿。并发渲染尚未提交时，旧请求可借它们
+  // 读取新会话或把原稿持久化到新 owner。直接传本次闭包，由 hook 在 layout commit 后发布。
+  const promptEnhance = usePromptEnhance({
+    enabled: !editorDisabled && !pending && !blockingRequestId && !isComposerEditScopeId(draftScopeId),
+    draftAvailable: textPresence.trimmed,
+    workspacePath,
+    workspaceIdentity,
+    remoteSessionId,
+    workspaceKey,
+    worktreeCwd,
+    scopeKey: configPickerScopeKey,
+    composerDraftScopeToken,
+    inputApiRef,
+    textRef,
+    previewPublisherRef,
+    enhancerModel: composerSettings?.promptEnhancerModelSelection ?? null,
+    locale,
+    getLiveContext: (draft) =>
+      extractLiveComposerEnhanceContext({
+        workspacePath: worktreeCwd || workspacePath,
+        workspaceKey,
+        draft,
+        attachments: attachmentsApi.attachments,
+        codeComments: getCodeCommentContexts(),
+        snapshot: sessionId && snapshot?.sessionId === sessionId ? snapshot : null,
+      }),
+    getDraftSnapshot: () => {
+      // 新 owner 先提交、Lexical 后交接；这段间隙不能把旧正文当成新草稿发给目标 Host。
+      if (editorDraftScopeTokenRef.current !== composerDraftScopeToken) return null;
+      const draft = snapshotDraftOfEditor();
+      const mention = composerDraft.mention;
+      return mention && draft.text.startsWith(mention.markdown) ? { ...draft, mention } : draft;
+    },
+    restoreDraftSnapshot: (draft) => {
+      const inputApi = inputApiRef.current;
+      if (!inputApi || editorDraftScopeTokenRef.current !== composerDraftScopeToken) return;
+      const revision = contentRevisionRef.current;
+      // 优先逐字恢复 editorStateJson，再用结构化 mention；仅有 Markdown 时也不要把内联插件降级为文本。
+      const restored = restorePersistedComposerDraftIntoInput({
+        draft,
+        inputApi: draft.text.includes("](plugin://")
+          ? { ...inputApi, setText: inputApi.setTextWithPluginMentions }
+          : inputApi,
+        onEditorStateError: () => logger.warn("[v4-composer] 增强还原 editorState 失败，按草稿内容恢复"),
+      });
+      // 还原正文时 Lexical 可同步发布 onChange，只有未发布时才主动同步草稿。
+      if (revision === contentRevisionRef.current) {
+        updateText(restored);
+        scheduleDraftPersist();
+      }
+    },
+  });
+  const promptEnhanceHandleEditorTextChange = promptEnhance.handleEditorTextChange;
+  const promptEnhanceClearSnapshots = promptEnhance.clearSnapshots;
   const canSend =
     !disabled &&
     !pending &&
@@ -1828,7 +1900,13 @@ function ConversationComposerImpl({
     [],
   );
 
-  const handleUserInputStart = useCallback(() => {}, []);
+  const handleUserInputStart = useCallback(() => {
+    // IME 组合中或仅改变 mention 节点时，Lexical 尚未发布新的 Markdown。只要增强仍在流式，
+    // 无论 textRef 是否为空都先撤销写入权；是否清空仍由 onUserInputClear 和真实正文判定。
+    if (promptEnhance.streaming) {
+      promptEnhanceHandleEditorTextChange(textRef.current);
+    }
+  }, [promptEnhance.streaming, promptEnhanceHandleEditorTextChange]);
 
   // Lexical onChange（首字符也稳定回传，见 LexicalChatInput.TextContentPlugin）。
   const handleEditorChange = useCallback(
@@ -2784,12 +2862,24 @@ function ConversationComposerImpl({
       {statusContent && !visibleError && initialization?.status !== "failed" ? (
         <ComposerStatusRow key={JSON.stringify([workspaceIdentity, workspacePath, sessionId])}>
           {statusContent}
-          <WorkspaceIndexStatusCapsule key={workspaceKey} workspacePath={workspacePath} />
+          <WorkspaceIndexStatusCapsule
+            key={workspaceKey}
+            workspacePath={workspacePath}
+            worktreeCwd={worktreeCwd}
+            workspaceIdentity={workspaceIdentity}
+            remoteSessionId={remoteSessionId}
+          />
         </ComposerStatusRow>
       ) : layout !== "inline" && !visibleError && initialization?.status !== "failed" ? (
         // 草稿态没有会话状态胶囊，但工作区索引状态仍属于输入区底部状态条。
         <ComposerStatusRow key={JSON.stringify([workspaceIdentity, workspacePath])}>
-          <WorkspaceIndexStatusCapsule key={workspaceKey} workspacePath={workspacePath} />
+          <WorkspaceIndexStatusCapsule
+            key={workspaceKey}
+            workspacePath={workspacePath}
+            worktreeCwd={worktreeCwd}
+            workspaceIdentity={workspaceIdentity}
+            remoteSessionId={remoteSessionId}
+          />
         </ComposerStatusRow>
       ) : null}
       {/* 队列的负下边距用于衔接输入框；必须紧邻输入框，避免遮挡状态胶囊。 */}
@@ -2831,7 +2921,7 @@ function ConversationComposerImpl({
               ? normalPlaceholder
               : intl.formatMessage({ id: "remote.conversation.sendUnavailable" })
           }
-          disabled={disabled || (mode === "reject" && !recoveryAvailable)}
+          disabled={editorDisabled}
           submitting={pending}
           submitDisabled={
             pending ||
@@ -2876,7 +2966,9 @@ function ConversationComposerImpl({
           }
           aboveComposerPanel={
             // 流式预览是只读浮层：编辑器在 done 之前逐字不变，避免每 token 重建 Lexical 文档。
-            promptEnhance.streaming ? <PromptEnhancePreview controller={promptEnhance} /> : null
+            promptEnhance.streaming ? (
+              <ComposerEnhancePreview controller={promptEnhance} publisherRef={previewPublisherRef} />
+            ) : null
           }
           inputTopRightOverlay={
             promptEnhance.snapshotCount > 0 && !promptEnhance.streaming ? (

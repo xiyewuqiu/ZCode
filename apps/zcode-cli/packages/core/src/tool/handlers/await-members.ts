@@ -34,6 +34,7 @@ const AWAIT_MEMBERS_EMPTY_MEMBERS_ERROR_CODE = 1;
 const AWAIT_MEMBERS_TIMEOUT_ABORT = new Error("await_members timeout");
 
 const awaitMembersHandler: ToolHandler = async (input, context) => {
+  throwIfAborted(context.abortSignal);
   const parsed = AwaitMembersInputSchema.parse(input) as AwaitMembersInput;
   const memberIds = uniqueMemberIds(parsed.members);
   if (memberIds.length === 0) {
@@ -44,36 +45,38 @@ const awaitMembersHandler: ToolHandler = async (input, context) => {
   }
   const registry = requireRuntimeTaskRegistry(context);
 
-  if (parsed.mode === "background") {
-    // background 不做任何等待：成员是否还在跑不影响结果，后续完成走既有 task-notification 通道。
-    return projectResult({
-      accepted: true,
-      memberIds,
-      mode: "background",
-      registry,
-      settled: new Map(),
-      timedOut: false,
-      timeoutMs: parsed.timeoutMs,
-    });
+  // 一个调用只认开始时的这批执行。undefined 也是确定的结果，不能在交接时借用新登记。
+  const batch = new Map<string, RuntimeTaskSnapshot | undefined>();
+  for (const id of memberIds) {
+    const task = registry.get(id);
+    // 错父会话的登记不属于本批，不能借同名 id 等待或读取其报告。旧端口未声明归属时仍按本 runtime 处理。
+    const foreign = task?.type === "local_agent" && task.parentSessionId !== undefined &&
+      task.parentSessionId !== context.sessionId;
+    batch.set(id, !foreign && task?.taskId === id ? task : undefined);
   }
-
-  const settled = new Map<string, RuntimeTaskSnapshot>();
-  const timedOut = await waitForMembers(
-    registry,
-    memberIds,
-    parsed.timeoutMs,
-    context.abortSignal,
-    settled,
-  );
-  return projectResult({
-    accepted: false,
-    memberIds,
-    mode: "wait",
-    registry,
-    settled,
-    timedOut,
-    timeoutMs: parsed.timeoutMs,
+  const timedOut = parsed.mode === "wait"
+    ? await waitForMembers(registry, batch, parsed.timeoutMs, context.abortSignal)
+    : false;
+  throwIfAborted(context.abortSignal);
+  const members = Array.from(batch, ([id, task]) => {
+    // SendMessage 复用目录；旧交接保留已得正文，不能把可变路径指到另一份执行的文件。
+    if (task?.type === "local_agent" && task.outputFile && isTerminalRuntimeTask(task)) {
+      const current = registry.get(id);
+      if (!current || !sameExecution(task, current) || current.outputFile !== task.outputFile ||
+          current.status !== task.status || current.restoredFromRunMetadata || !task.outputFile.trim()) {
+        return projectMember(id, { ...task, outputFile: undefined });
+      }
+    }
+    return projectMember(id, task);
   });
+  const message = buildResultMessage({ members, mode: parsed.mode, timedOut, timeoutMs: parsed.timeoutMs });
+  return {
+    mode: parsed.mode,
+    accepted: parsed.mode === "background",
+    timedOut,
+    members,
+    ...(message === undefined ? {} : { message }),
+  };
 };
 
 export const awaitMembersToolEntry: ToolEntry = {
@@ -134,97 +137,76 @@ export const awaitMembersToolEntry: ToolEntry = {
   },
 };
 
-/**
- * 事件驱动的等待：全部终态成员直接投影；其余每个成员一个 `waitForTerminal`，共享一个内部
- * `AbortController`。超时与调用方取消都只 abort 这一个 controller —— registry 的 waiter 在
- * abort 时同步摘除自己，因此三条出口（完成 / 超时 / 取消）都不留 listener。
- *
- * 返回 `timedOut`；成员快照按结算结果放进 `settled`，供调用方在 registry 被 remove 之后
- * 仍能报出它观察到的终态。
- */
+function sameExecution(initial: RuntimeTaskSnapshot, next: RuntimeTaskSnapshot | undefined): boolean {
+  return next?.taskId === initial.taskId && next.type === initial.type &&
+    next.executionId === initial.executionId && next.branchGeneration === initial.branchGeneration &&
+    (initial.type !== "local_agent" || (next.agentId === initial.agentId &&
+      next.parentSessionId === initial.parentSessionId && next.childSessionId === initial.childSessionId &&
+      next.restoredFromRunMetadata === initial.restoredFromRunMetadata)) &&
+    (initial.executionId !== undefined || next.startedAt.getTime() === initial.startedAt.getTime());
+}
+
+/** 只等待运行项；同批共用一个截止时间、一个取消源，不对 registry 或父队列做任何写入。 */
 async function waitForMembers(
   registry: RuntimeTaskRegistry,
-  memberIds: readonly string[],
+  batch: Map<string, RuntimeTaskSnapshot | undefined>,
   timeoutMs: number,
   callerSignal: AbortSignal,
-  settled: Map<string, RuntimeTaskSnapshot>,
 ): Promise<boolean> {
-  const pending: string[] = [];
-  for (const memberId of memberIds) {
-    const task = registry.get(memberId);
-    // 未知 id 不等待：它不会自己变成已知（工具不新建任务）。
-    if (!task) continue;
-    if (isTerminalRuntimeTask(task)) {
-      settled.set(memberId, task);
-      continue;
-    }
-    pending.push(memberId);
+  const pending: RuntimeTaskSnapshot[] = [];
+  for (const task of batch.values()) {
+    if (task && !isTerminalRuntimeTask(task)) pending.push(task);
   }
   if (pending.length === 0) return false;
   throwIfAborted(callerSignal);
-
   const controller = new AbortController();
-  let timedOut = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
   const onCallerAbort = () => controller.abort(callerSignal.reason);
-  // 调用方已经取消时 addEventListener 不会再触发（abort 只派发一次），必须直接转发一次。
-  if (callerSignal.aborted) onCallerAbort();
-  else callerSignal.addEventListener("abort", onCallerAbort, { once: true });
-  timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort(AWAIT_MEMBERS_TIMEOUT_ABORT);
-  }, timeoutMs);
-
+  callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(AWAIT_MEMBERS_TIMEOUT_ABORT), timeoutMs);
   try {
-    await Promise.all(
-      pending.map(async (memberId) => {
-        try {
-          const task = await registry.waitForTerminal(memberId, { signal: controller.signal });
-          // remove(id) 会以 undefined 结算：那时成员已经不在 registry，投影按 unknown 处理。
-          if (task) settled.set(memberId, task);
-        } catch {
-          // 超时 / 调用方取消：这里吞掉即可，出口统一在下面的 finally 与取消检查。
-        }
-      }),
-    );
+    // 取消不能依赖每个适配器都及时 reject。先装整批出口，再注册 waiter；正常结束也由
+    // finally 的 abort 释放这个一次性监听。迟到的端口回调不得改写已经交接的这批快照。
+    const interrupted = new Promise<void>((resolve) => {
+      controller.signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+    const settled = Promise.all(pending.map(async (initial) => {
+      if (controller.signal.aborted) return;
+      const id = initial.taskId;
+      // 前一项的 waitForTerminal 可以同步换代后项。等到 resolve 再核对会让整批空等新执行。
+      const current = registry.get(id);
+      if (controller.signal.aborted) return;
+      if (!current || !sameExecution(initial, current)) {
+        batch.set(id, undefined);
+        return;
+      }
+      const result = isTerminalRuntimeTask(current)
+        ? current
+        : await registry.waitForTerminal(id, { signal: controller.signal });
+      if (controller.signal.aborted) return;
+      const receipt = sameExecution(initial, result) ? result : undefined;
+      if (receipt && !isTerminalRuntimeTask(receipt)) {
+        throw new Error("await_members received a non-terminal task from waitForTerminal");
+      }
+      batch.set(id, receipt);
+    }));
+    await Promise.race([settled, interrupted]);
+    throwIfAborted(callerSignal);
+    if (controller.signal.reason !== AWAIT_MEMBERS_TIMEOUT_ABORT) return false;
+    // 只刷新未交接的项。移除、换代、已得终态均不再借用当前登记。
+    for (const initial of pending) {
+      if (batch.get(initial.taskId) !== initial) continue;
+      const current = registry.get(initial.taskId);
+      batch.set(initial.taskId, sameExecution(initial, current) ? current : undefined);
+    }
+    return true;
+  } catch (error) {
+    throwIfAborted(callerSignal);
+    throw error;
   } finally {
     clearTimeout(timer);
     callerSignal.removeEventListener("abort", onCallerAbort);
-    // 正常完成时 controller 还没 abort；残余 waiter（理论上没有）与它们挂在 signal 上的
-    // listener 必须在这里清掉，否则会一直挂到成员终态。
-    if (!controller.signal.aborted) controller.abort(AWAIT_MEMBERS_TIMEOUT_ABORT);
+    controller.abort();
   }
-
-  // 取消不是超时：必须让 executor 当成取消处理，而不是返回一份看似成功的 partial。
-  throwIfAborted(callerSignal);
-  return timedOut;
-}
-
-function projectResult(input: {
-  accepted: boolean;
-  memberIds: readonly string[];
-  mode: AwaitMembersResult["mode"];
-  registry: RuntimeTaskRegistry;
-  settled: ReadonlyMap<string, RuntimeTaskSnapshot>;
-  timedOut: boolean;
-  timeoutMs: number;
-}): AwaitMembersResult {
-  const members = input.memberIds.map((memberId) =>
-    projectMember(memberId, input.settled.get(memberId) ?? input.registry.get(memberId)),
-  );
-  const message = buildResultMessage({
-    members,
-    mode: input.mode,
-    timedOut: input.timedOut,
-    timeoutMs: input.timeoutMs,
-  });
-  return {
-    mode: input.mode,
-    accepted: input.accepted,
-    timedOut: input.timedOut,
-    members,
-    ...(message === undefined ? {} : { message }),
-  };
 }
 
 function projectMember(
@@ -234,12 +216,14 @@ function projectMember(
   if (!task) return { member: memberId, status: "unknown" };
   const terminal = isTerminalRuntimeTask(task);
   const summary = terminal ? summarizeMemberResult(task) : undefined;
+  const canReadOutput = task.type !== "local_agent" ||
+    (!task.restoredFromRunMetadata && (task.status === "completed" || task.status === "failed"));
   return {
     member: memberId,
     status: task.status,
     ...(task.description ? { title: task.description } : {}),
     ...(summary === undefined ? {} : { summary }),
-    ...(task.outputFile ? { outputFile: task.outputFile } : {}),
+    ...(canReadOutput && task.outputFile ? { outputFile: task.outputFile } : {}),
     ...(task.error ? { error: boundText(task.error, AWAIT_MEMBERS_ERROR_MAX_CHARS) } : {}),
     // parked 只在非终态有意义：它说明「running 是在等自己的后台工作」，不是卡住。
     ...(!terminal && task.parked === true ? { parked: true } : {}),
@@ -283,7 +267,7 @@ function buildResultMessage(input: {
     .map((member) => member.member);
   if (unknownIds.length > 0) {
     sentences.push(
-      `No task in this runtime has the ID(s) ${unknownIds.join(", ")}; nothing was created or guessed. Use the full task ID from the Agent result (backgroundTaskId/agentId) or from the background Bash result and call again.`,
+      `No matching execution was available in this runtime for ID(s) ${unknownIds.join(", ")}; nothing was created or guessed. Use the full task ID from the Agent result (backgroundTaskId/agentId) or from the background Bash result and call again.`,
     );
   }
   if (input.timedOut) {
@@ -302,6 +286,36 @@ function buildResultMessage(input: {
 /** 模型面文本：稳定的 XML 块，成员按调用顺序排列。 */
 export function formatAwaitMembersModelContent(output: unknown): string {
   const parsed = AwaitMembersResultSchema.parse(output);
+  const full = renderAwaitMembersModelContent(parsed);
+  if (Buffer.byteLength(full, "utf8") <= AWAIT_MEMBERS_MAX_MODEL_BYTES) return full;
+
+  // XML 转义后一个字符最多展开为多个字节，固定的「每项 400 字」仍会切掉批尾。
+  // 路径只整条保留或移除；先让出标题和路径，再按实际编码长度等比例收窄摘要、原因。
+  const message = "Result was compacted to preserve every member ID and status; narrow the member batch to retrieve details.";
+  const preview = (limit: number, includePaths: boolean) => renderAwaitMembersModelContent({
+    ...parsed,
+    members: parsed.members.map(({ title, outputFile, error, summary, ...identity }) => ({
+      ...identity,
+      ...(includePaths && outputFile ? { outputFile } : {}),
+      ...(includePaths && title ? { title: boundText(title, AWAIT_MEMBERS_SUMMARY_MAX_CHARS) } : {}),
+      ...(limit && summary ? { summary: boundText(summary, Math.min(limit, AWAIT_MEMBERS_SUMMARY_MAX_CHARS)) } : {}),
+      ...(limit && error ? { error: boundText(error, limit) } : {}),
+    })),
+    message,
+  });
+  const withPaths = preview(AWAIT_MEMBERS_SUMMARY_MAX_CHARS, true);
+  if (Buffer.byteLength(withPaths) <= AWAIT_MEMBERS_MAX_MODEL_BYTES) return withPaths;
+  for (let limit = AWAIT_MEMBERS_ERROR_MAX_CHARS; limit > 0; limit = Math.floor(limit / 2)) {
+    const compact = preview(limit, false);
+    if (Buffer.byteLength(compact) <= AWAIT_MEMBERS_MAX_MODEL_BYTES) return compact;
+  }
+  // 即使只有身份也超限时交还执行器处理，不伪造 id、不分拆或静默丢弃成员。
+  return preview(0, false);
+}
+
+function renderAwaitMembersModelContent(
+  parsed: AwaitMembersResult,
+): string {
   const lines = [
     `<await_members mode="${parsed.mode}" accepted="${parsed.accepted}" timed_out="${parsed.timedOut}">`,
   ];

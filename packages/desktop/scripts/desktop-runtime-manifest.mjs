@@ -8,8 +8,16 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { stat } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { nodePtyTargetFiles } from "../../../apps/zcode-cli/packages/cli/scripts/terminal-runtime-assets.mjs";
+import { resolveTargetNodePtyPackageRoot, unpackWindowsPtyChildPath } from "./node-pty-package-assets.mjs";
 import { dirname, extname, join, relative, resolve } from "node:path";
+import {
+  CONTEXT_ENGINE_RUNTIME_FILES,
+  stageContextEngineAssets,
+  verifyContextEngineAssets,
+} from "../../../scripts/context-engine-assets.mjs";
 import { keyringPlatformPackage } from "../../../scripts/stage-credential-keyring.mjs";
 import { stripSourceMappingUrlComments } from "./packaged-sourcemap-cleanup.mjs";
 import { collectRuntimeModuleClosureEntries } from "./runtime-dependency-closure.mjs";
@@ -37,52 +45,45 @@ export const DESKTOP_NODE_RUNTIME_EXTERNALS = [
 ];
 
 /**
- * Context Engine grammar WASM filenames (synchronized with `packages/context-engine/src/languages.ts`).
- * `@vscode/tree-sitter-wasm` ships many unused languages; only the grammars the
- * Context Engine registry actually references are packaged into desktop `app.asar`
- * and `bundled-agents/glm`.
+ * Desktop 运行时入口的唯一清单。动态 Worker、utilityProcess 和 preload 不一定能由
+ * package.json 或静态依赖闭包完整推导，staging、平台 preflight、afterPack 与模块图必须
+ * 消费同一份清单，避免新增入口只在某一条打包链路里出现。
  */
-export const CONTEXT_ENGINE_GRAMMAR_WASM_FILES = [
-  "tree-sitter-typescript.wasm",
-  "tree-sitter-tsx.wasm",
-  "tree-sitter-javascript.wasm",
-  "tree-sitter-python.wasm",
-  "tree-sitter-go.wasm",
-  "tree-sitter-rust.wasm",
-  "tree-sitter-java.wasm",
-  "tree-sitter-c-sharp.wasm",
-  "tree-sitter-cpp.wasm",
-  "tree-sitter-php.wasm",
-  "tree-sitter-ruby.wasm",
-  "tree-sitter-bash.wasm",
+export const DESKTOP_RUNTIME_ENTRY_FILES = [
+  "out/main/bootstrap.js",
+  "out/main/index.js",
+  "out/main/browserWebmRecorder.js",
+  "out/main/storageScanWorker.js",
+  "out/host/index.js",
+  "out/scheduler/index.js",
+  "out/extension-host/index.js",
+  "out/preload/embeddedBrowserJavaScriptDialog.cjs",
+  "out/preload/browserVideoRecorder.cjs",
+  "out/preload/index.cjs",
+  "out/preload/resourceManager.cjs",
+  "out/preload/cuaPermissionPanel.cjs",
+  "out/preload/pluginSandbox/index.cjs",
 ];
 
-/**
- * Vendored grammars that are NOT in `@vscode/tree-sitter-wasm` (v3 M3).
- * Source of truth: `packages/context-engine/wasm/` (from `tree-sitter-wasms@0.1.13`,
- * Unlicense). They are staged as a synthetic `@zcode/context-engine-wasm` package next
- * to `@vscode/tree-sitter-wasm`; the runtime resolver looks there first and falls back
- * to the package-relative directory in dev.
- */
-export const CONTEXT_ENGINE_VENDORED_WASM_FILES = [
-  "tree-sitter-dart.wasm",
-  "tree-sitter-kotlin.wasm",
-  "tree-sitter-swift.wasm",
-  "tree-sitter-scala.wasm",
-  "tree-sitter-lua.wasm",
-];
+export function resolveDesktopRuntimeEntryPaths(desktopPackageRoot) {
+  return DESKTOP_RUNTIME_ENTRY_FILES.map((relativePath) => resolve(desktopPackageRoot, relativePath));
+}
 
-/** Synthetic package name used to stage vendored grammars next to the vscode grammars. */
-export const CONTEXT_ENGINE_VENDORED_WASM_PACKAGE = "@zcode/context-engine-wasm";
+// 保留桌面打包策略入口；资产清单由桌面、Server 与 SEA 共用。
+export {
+  CONTEXT_ENGINE_GRAMMAR_WASM_FILES,
+  CONTEXT_ENGINE_VENDORED_WASM_FILES,
+  CONTEXT_ENGINE_VENDORED_WASM_PACKAGE,
+} from "../../../scripts/context-engine-assets.mjs";
 
-/**
- * Root runtime modules required inside `app.asar/node_modules` (excluding `electron`,
- * plus dynamic-createRequire Context Engine WASM packages).
- */
+// 只有普通 JS 依赖走 desktop 的闭包解析。grammar 由引擎声明，不能先从桌面或提升目录
+// 解析另一版包的传递依赖。带 JS 入口的两包仍需参加最终模块图检查，合成包只查资产。
+const desktopModuleRoots = DESKTOP_NODE_RUNTIME_EXTERNALS.filter((name) => name !== "electron");
 export const ASAR_RUNTIME_MODULE_ROOTS = [
-  ...DESKTOP_NODE_RUNTIME_EXTERNALS.filter((moduleName) => moduleName !== "electron"),
-  "@vscode/tree-sitter-wasm",
-  "web-tree-sitter",
+  ...desktopModuleRoots,
+  ...Object.keys(CONTEXT_ENGINE_RUNTIME_FILES).filter((name) =>
+    CONTEXT_ENGINE_RUNTIME_FILES[name].some((file) => file.endsWith(".js")),
+  ),
 ];
 
 /**
@@ -96,10 +97,46 @@ export const REQUIRED_ASAR_RUNTIME_MODULES = [
   "tweetnacl",
 ];
 
+// 动态 grammar 不在 JS 模块图中。只查 sidecar 会被上轮残件骗过，只查 asar 目录又看不见坏字节。
+// 重打包候选、afterPack 和最终 bundle 必须核对同一组归档路径、解包标志及物理文件。
+export async function verifyAsarContextEngineAssets(asarEntries, unpackedDir) {
+  const states = new Map(asarEntries.map(({ path, packState }) => [path, packState]));
+  const problems = [];
+  for (const [name, files] of Object.entries(CONTEXT_ENGINE_RUNTIME_FILES)) {
+    for (const file of files) {
+      const path = `/node_modules/${name}/${file}`;
+      if (!states.has(path)) problems.push(`缺少 ${path}`);
+      else if (file.endsWith(".wasm") && states.get(path) !== "unpack") {
+        problems.push(`未解包 ${path}`);
+      }
+    }
+  }
+  if (problems.length) throw new Error(`app.asar Context Engine 资产异常: ${problems.join(", ")}`);
+  await verifyContextEngineAssets(join(unpackedDir, "node_modules"), { wasmOnly: true });
+}
+
+// new Worker / utilityProcess.fork / node-pty 动态加载的入口不会出现在静态 import 图中。
+// 同时要求本次归档登记、解包标记和实际文件；上一次遗留的 sidecar 不能代答。
+export async function verifyDesktopRuntimeEntries(asarEntries, unpackedDir, targetPlatformKey) {
+  const states = new Map(asarEntries.map(({ path, packState }) => [path, packState]));
+  for (const relativePath of DESKTOP_RUNTIME_ENTRY_FILES) {
+    const archivePath = `/${relativePath}`;
+    if (!states.has(archivePath)) {
+      throw new Error(`app.asar 缺少进程入口: ${archivePath}`);
+    }
+  }
+  for (const file of nodePtyTargetFiles(targetPlatformKey)) {
+    const path = `node_modules/node-pty/${file}`;
+    if (states.get(`/${path}`) !== "unpack") throw new Error(`app.asar 缺少已解包的终端资源: /${path}`);
+    const info = await stat(join(unpackedDir, path));
+    if (!info.isFile() || !info.size) throw new Error(`无效的终端运行时文件: /${path}`);
+  }
+}
+
 /**
  * Single source of truth for `asarUnpack` patterns.
  * Uses `**\/node_modules/...` because app-builder-lib evaluates `asarUnpack`
- * against the source path relative to `appDir` (`.packaged-staging/node_modules/...`),
+ * against the source path relative to `appDir` (`.packaged-staging/<target>/node_modules/...`),
  * rather than the remapped `to: "node_modules"` destination.
  */
 export function createDesktopAsarUnpackPatterns(targetPlatformKey) {
@@ -108,12 +145,17 @@ export function createDesktopAsarUnpackPatterns(targetPlatformKey) {
     "**/node_modules/@zcode/context-engine-wasm/*.wasm",
     "**/node_modules/web-tree-sitter/**/*.wasm",
     "**/node_modules/@napi-rs/keyring-*/**/*.node",
+    // Windows 的输出 Worker 和 console-list 子进程还会相对加载 lib 内的 JS。
+    ...(targetPlatformKey.startsWith("win32-") ? ["**/node_modules/node-pty/lib/**"] : []),
     `**/node_modules/node-pty/prebuilds/${targetPlatformKey}/**`,
     "**/node_modules/ssh2/util/*.exe",
   ];
 }
 
 export function isExpectedUnpackedRuntimeFile(normalizedAsarRelativePath, targetPlatformKey) {
+  if (targetPlatformKey.startsWith("win32-") && normalizedAsarRelativePath.startsWith("node_modules/node-pty/lib/")) {
+    return true;
+  }
   if (/\.(?:node|dll|dylib|exe|wasm)$/i.test(normalizedAsarRelativePath)) {
     return true;
   }
@@ -186,24 +228,6 @@ export function verifyStagedAsarUnpackCoverage({
   }
 }
 
-const CONTEXT_ENGINE_VSCODE_ALLOWED_FILES = new Set([
-  "package.json",
-  "LICENSE",
-  "LICENSE.txt",
-  "LICENSE.md",
-  "wasm/tree-sitter.js",
-  "wasm/tree-sitter.wasm",
-  ...CONTEXT_ENGINE_GRAMMAR_WASM_FILES.map((fileName) => `wasm/${fileName}`),
-]);
-
-const WEB_TREE_SITTER_ALLOWED_FILES = new Set([
-  "package.json",
-  "LICENSE",
-  "tree-sitter.js",
-  "tree-sitter.cjs",
-  "tree-sitter.wasm",
-]);
-
 const SKIPPED_OPTIONAL_RUNTIME_PACKAGES = new Set([
   // Build/header/type-only packages never required by prebuilt desktop runtime.
   "@types/node",
@@ -255,8 +279,8 @@ export function shouldIncludePackagedRuntimeFile({ moduleName, relativePath, tar
   const normalized = relativePath.replaceAll("\\", "/");
   const baseName = normalized.split("/").pop() ?? normalized;
 
-  if (moduleName === "@vscode/tree-sitter-wasm") {
-    return CONTEXT_ENGINE_VSCODE_ALLOWED_FILES.has(normalized);
+  if (Object.hasOwn(CONTEXT_ENGINE_RUNTIME_FILES, moduleName)) {
+    return CONTEXT_ENGINE_RUNTIME_FILES[moduleName].includes(normalized);
   }
 
   if (PRUNED_DECLARATION_RE.test(normalized) || PRUNED_EXTENSIONS.has(extname(normalized))) {
@@ -270,10 +294,6 @@ export function shouldIncludePackagedRuntimeFile({ moduleName, relativePath, tar
     if (PRUNED_DIRECTORY_RE.test(normalized)) {
       return false;
     }
-  }
-
-  if (moduleName === "web-tree-sitter") {
-    return WEB_TREE_SITTER_ALLOWED_FILES.has(normalized);
   }
 
   if (moduleName === "node-pty") {
@@ -353,9 +373,12 @@ export function stagePrunedRuntimePackage({
       const targetPath = join(targetModulePath, relativePath);
       mkdirSync(dirname(targetPath), { recursive: true });
 
-      if (stripSourcemaps && SOURCEMAP_STRIP_EXTENSIONS.has(extname(entry.name))) {
+      const ptyChildLauncher = moduleName === "node-pty" && targetPlatformKey.startsWith("win32-") &&
+        (relativePath === "lib/windowsConoutConnection.js" || relativePath === "lib/windowsPtyAgent.js");
+      if (ptyChildLauncher || (stripSourcemaps && SOURCEMAP_STRIP_EXTENSIONS.has(extname(entry.name)))) {
         const content = readFileSync(sourcePath, "utf8");
-        const stripped = stripSourceMappingUrlComments(content);
+        const staged = ptyChildLauncher ? unpackWindowsPtyChildPath(content, relativePath) : content;
+        const stripped = stripSourcemaps ? stripSourceMappingUrlComments(staged) : staged;
         if (stripped !== content) {
           writeFileSync(targetPath, stripped, "utf8");
           filesCopied += 1;
@@ -373,116 +396,70 @@ export function stagePrunedRuntimePackage({
 }
 
 /**
- * Locate `packages/context-engine/wasm` for the vendored grammars.
- *
- * Prefers the workspace package (pnpm symlink in CI, hoisted copy locally) and falls
- * back to the repo-relative source directory so a fresh checkout without a rebuilt
- * hoisted copy still stages the assets.
- */
-function resolveVendoredContextEngineWasmDir(moduleLookupRoots) {
-  for (const lookupRoot of moduleLookupRoots) {
-    const candidates = [
-      resolve(lookupRoot, "node_modules", "@zcode/context-engine", "wasm"),
-      resolve(lookupRoot, "packages", "context-engine", "wasm"),
-    ];
-    for (const candidate of candidates) {
-      if (existsSync(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
-/**
- * Stage vendored grammars as a synthetic package beside `@vscode/tree-sitter-wasm`.
- *
- * Runtime resolver candidate (see `treeSitter.ts::resolveVendoredGrammarWasm`) is
- * `<node_modules-of-@vscode/tree-sitter-wasm>/@zcode/context-engine-wasm/<file>`,
- * so staging into the same `node_modules` directory keeps dev/bundled/packaged layouts
- * on one resolution rule.
- */
-export function stageVendoredContextEngineWasm({ stagingNodeModulesDir, moduleLookupRoots }) {
-  const sourceDir = resolveVendoredContextEngineWasmDir(moduleLookupRoots);
-  if (!sourceDir) {
-    return { staged: false, filesCopied: 0 };
-  }
-  const targetDir = resolve(stagingNodeModulesDir, CONTEXT_ENGINE_VENDORED_WASM_PACKAGE);
-  rmSync(targetDir, { force: true, recursive: true });
-  mkdirSync(targetDir, { recursive: true });
-  writeFileSync(
-    resolve(targetDir, "package.json"),
-    `${JSON.stringify({ name: CONTEXT_ENGINE_VENDORED_WASM_PACKAGE, private: true }, null, 2)}\n`,
-    "utf8",
-  );
-  let filesCopied = 0;
-  for (const fileName of CONTEXT_ENGINE_VENDORED_WASM_FILES) {
-    const sourcePath = resolve(sourceDir, fileName);
-    if (!existsSync(sourcePath)) {
-      continue;
-    }
-    copyFileSync(sourcePath, resolve(targetDir, fileName));
-    filesCopied += 1;
-  }
-  return { staged: filesCopied > 0, filesCopied };
-}
-
-/**
  * Resolve and stage the minimal whitelist runtime closure into a staging `node_modules`
  * folder ready to be copied directly into `app.asar` by electron-builder in a single pass.
  */
-export function stageDesktopRuntimeNodeModules({
+export async function stageDesktopRuntimeNodeModules({
   stagingNodeModulesDir,
   moduleLookupRoots,
   targetPlatformKey,
+  contextEngineRoot = resolve(import.meta.dirname, "../../context-engine"),
 }) {
   rmSync(stagingNodeModulesDir, { force: true, recursive: true });
   mkdirSync(stagingNodeModulesDir, { recursive: true });
 
   const packages = [];
-  for (const entry of resolveExpectedAsarRuntimeClosureEntries({
-    moduleLookupRoots,
-    targetPlatformKey,
-  })) {
-    if (!entry.sourceModulePath) {
-      throw new Error(
-        `[desktop-runtime-manifest] missing required runtime module: ${entry.moduleName}`,
-      );
+  try {
+    for (const entry of resolveExpectedAsarRuntimeClosureEntries({
+      moduleLookupRoots,
+      targetPlatformKey,
+    })) {
+      // 与 glm、Server 走同一条显式资产复制路径，不重复遍历整包。
+      if (Object.hasOwn(CONTEXT_ENGINE_RUNTIME_FILES, entry.moduleName)) continue;
+      if (!entry.sourceModulePath) {
+        throw new Error(
+          `[desktop-runtime-manifest] missing required runtime module: ${entry.moduleName}`,
+        );
+      }
+
+      const targetModulePath = resolve(stagingNodeModulesDir, entry.moduleName);
+      const filesCopied = stagePrunedRuntimePackage({
+        moduleName: entry.moduleName,
+        sourceModulePath: entry.sourceModulePath,
+        targetModulePath,
+        targetPlatformKey,
+        stripSourcemaps: true,
+      });
+      packages.push({ moduleName: entry.moduleName, filesCopied });
     }
 
-    const targetModulePath = resolve(stagingNodeModulesDir, entry.moduleName);
-    const filesCopied = stagePrunedRuntimePackage({
-      moduleName: entry.moduleName,
-      sourceModulePath: entry.sourceModulePath,
-      targetModulePath,
-      targetPlatformKey,
-      stripSourcemaps: true,
+    const assets = await stageContextEngineAssets({
+      contextEngineRoot,
+      nodeModulesDir: stagingNodeModulesDir,
+      stripSourcemaps: stripSourceMappingUrlComments,
     });
-    packages.push({ moduleName: entry.moduleName, filesCopied });
+    return [...packages, ...assets];
+  } catch (error) {
+    // beforePack 的 staging 目录是本函数独占的临时输出；失败后清空，重试不会混入半套依赖。
+    rmSync(stagingNodeModulesDir, { force: true, recursive: true });
+    throw error;
   }
-
-  // vendored grammar（dart/kotlin/swift/scala/lua）作为合成包一起进 asar；
-  // 缺失时仅告警不抛错——对应语言会降级成文本索引，但不能阻断打包。
-  const vendored = stageVendoredContextEngineWasm({
-    stagingNodeModulesDir,
-    moduleLookupRoots,
-  });
-  if (vendored.staged) {
-    packages.push({
-      moduleName: CONTEXT_ENGINE_VENDORED_WASM_PACKAGE,
-      filesCopied: vendored.filesCopied,
-    });
-  }
-
-  return packages;
 }
 
 export function resolveExpectedAsarRuntimeClosureEntries({
   moduleLookupRoots,
   targetPlatformKey,
 }) {
-  return collectRuntimeModuleClosureEntries(
-    ASAR_RUNTIME_MODULE_ROOTS,
-    moduleLookupRoots,
-  ).filter((entry) => !isPackagedRuntimeModuleSkipped({ moduleName: entry.moduleName, targetPlatformKey }));
+  const entries = collectRuntimeModuleClosureEntries(desktopModuleRoots, moduleLookupRoots).filter(
+    (entry) => !isPackagedRuntimeModuleSkipped({ moduleName: entry.moduleName, targetPlatformKey }),
+  );
+  const sourceModulePath = resolveTargetNodePtyPackageRoot({
+    desktopPackageRoot: moduleLookupRoots[0],
+    targetPlatform: { os: targetPlatformKey.split("-")[0], key: targetPlatformKey },
+  });
+  return entries.map((entry) => entry.moduleName === "node-pty"
+    ? { ...entry, sourceModulePath, packageJsonPath: join(sourceModulePath, "package.json") }
+    : entry);
 }
 
 /**

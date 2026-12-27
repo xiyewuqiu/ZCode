@@ -122,6 +122,45 @@ interface PermissionResponderRaceOutcome {
    拒绝必须用 `PreToolUse` hook（在 ask 之前生效）或 permission deny rule 表达；
    `PermissionRequest` hook 从此不保证先于用户应答。
 
+## V4 审批登记与断线边界
+
+```text
+桌面 / 手机命令 → handler 提取归属 → V4InteractionRegistry 当前登记 → broker 提交 → 复核当前代和有效期 → 唯一应答
+                                      └─ abort / 撤销 / 过期 / 换代 → 解除等待，旧提交完成不得再投递
+```
+
+- 登记表只裁决交互，不接管命令准入或连接生命周期。只有相同 session、owner、turn、kind 的重报可沿用问题倒计时；同 ID 换代不继承旧问题的定时状态。旧注销、旧信号、已排队的截止回调都不能消费新登记。已撤销的登记尝试不能挤掉活跃等待。暂停自动应答不暂停绝对过期。
+- 命令必须匹配登记已绑定的归属；缺失或冲突的 owner / turn 不能替代有效身份。未绑定的旧 session 级登记保持兼容，不扩展 wire。反向 RPC 结束后由 broker 注销，不能仅凭注销推断用户拒绝；已知归属仍用于过滤迟到回包。
+- 同代并发授权先占位再调用 broker，只提交一次，只有实际胜者获得 `resolvedBy`。提交失败允许当前代显式重试。断线清理（signal 或在途注销）、撤销、换代和到期必须结束本代等待，拒绝迟到的授权结果，不替 broker 宣称外部写入已回滚。提交前后均按 CLI 时钟检查有效期，不依赖定时器先执行。
+- 验收见 `packages/bootstrap/tests/v4-native-interaction-background.test.ts`：断线重登、并发及重入授权、过期与撤销交错、旧代倒计时与注销隔离。已结算记录仅在进程内短期保留（五分钟、最多 512 条），同归属重复成功不再投递；取消和过期在保留期间明确拒绝，淘汰后按未知 ID 无副作用收口。
+
+### Bootstrap 生产接线
+
+```text
+setNotificationSink → 本代连接信号 ─┬─ 与工具 signal 合并 → broker 读取/登记 → 反向 RPC 与授权提交
+                                    └─ 命令入站锁定连接 + 当时的登记 → Inbox 等待 → handler 复核 → 应答
+disconnectClient / 更换 sink → 撤销旧信号 → 摘除旧登记、唤醒授权等待，迟到回调不能改投新连接
+```
+
+- `ZCodeProtocolAgentServer` 决定连接代；登记表只在当前异步调用链传递该代及入站时的交互引用，不维护第二份准入队列。桌面与手机共享 Host，`clientId` 是回执来源，不是授权 owner；不从输入、最近订阅、投影或首个答复猜审批人。
+- 普通权限、计划和 AskUserQuestion 取 `PermissionBrokerRequest.sessionId/turnId`（子代理保留路由会话与真实发起轮次）；MCP 取调用 trace，插件确认取 `PluginDiscoveryContext`。在第一次异步读取前捕获连接取消信号，不把反向 RPC 自身的中止当作断线。已断线请求不得重登或触发授权。
+- 现有 wire 不带应答轮次。只有入站时捕获的同一登记能提供缺失的轮次；过了等待窗口不得按裸 ID 重查新一代，也不从父会话当前轮次反推子代理。显式不符仍拒绝。断线前已收到但尚未执行的旧命令、同连接等待中被替换的登记都不得操作新审批。无法凭现有 wire 区分换代后才首次到达的完全同 ID 旧意图。
+- 既有 CLI 用例覆盖真实 server 断线与重挂、等待期间同 ID 替换、普通/授权审批的信号传播，以及旧 AskUserQuestion 异步读取结束后禁止重登。
+
+### 登记、恢复与取消的交错
+
+```text
+工具 / 连接信号 → Registry 同步占位 → 撤销前代 →（问题恢复读取）→ 本代可答 → 发布 / 发 RPC
+                       │               旧回调、迟到读取不得重新占位       │
+                       └─ 撤销 / 过期 → 解订、唤醒等待 ← 同代首个有效结果 ┘
+                                         └─ 已启动的读写独立排空
+```
+
+- `V4InteractionRegistry` 持有唯一登记。恢复中的问题可撤销但不可答；同连接复用 ID 也必须立即结束旧等待，不能等旧读取完成后才判代。重报继承倒计时还须匹配工具调用；持久化记录的 session、轮次、工具调用和交互 ID 必须与本次问题一致。只有队首的有效问题能自动提交空答案，审批、计划和插件没有自动批准路径。
+- 以信号状态而非监听器调用顺序判定撤销。登记替换时先阻断旧回调重入，再开放新应答；普通应答、授权提交及其返回、RPC 回包均复核原登记。权限应答显式取消或拒绝优先于冲突的允许选项，完全访问只可提交到原会话实例。已经胜出的应答不被迟到的取消或回包改写。
+- MCP 先登记再发布；撤销或拒绝不得发布允许。插件安装只接受有 UI 能力的原归属显式 `install`，登记撤销或替换也要解除等待；旧收尾不能清掉同号新卡。所有终态解除登记监听和计时，不把 RPC 的取消反向传给工具。
+- 回归源码：`packages/bootstrap/tests/permission-full-access-broker.test.ts`，覆盖同连接读取乱序、取消监听同步重入、旧 RPC 与新登记交错、授权实例替换、倒计时隔离及插件/MCP 收尾。
+
 ## 测试要求
 
 executor 级（`packages/core/tests/permission-responder-race.test.ts`）：

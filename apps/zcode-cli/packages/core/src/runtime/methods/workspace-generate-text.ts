@@ -9,6 +9,7 @@ import {
   type ModelInputMessage,
   type ModelSelection,
   type ModelRequest,
+  type ModelResult,
   type ModelToolCall,
   type ModelToolContract,
   type ModelUsage,
@@ -20,7 +21,11 @@ import { createRefreshRuntimeHeadersBeforeModelAttempt } from "./model-runtime-h
 import { resolveNormalRequestMaxOutputTokens } from "./model-token-limits.js";
 import { recordModelUsageFact } from "./usage-observability.js";
 import { createRuntimeModel } from "./runtime-model.js";
-import { normalizeStreamError } from "../helpers/index.js";
+import { normalizeStreamError, readRawFinishReason } from "../helpers/index.js";
+import {
+  isOutputTokenLimitFinishReason,
+  OUTPUT_TOKEN_LIMIT_ERROR_MESSAGE,
+} from "./turn-output-token-continuation.js";
 import { auxiliaryModelOptions } from "../../model/auxiliary-model-options.js";
 import { INPUT_PREDICTION_QUERY_SOURCE } from "./input-prediction-sidecar.js";
 
@@ -30,6 +35,9 @@ const CONNECTIVITY_PROBE_MAX_OUTPUT_TOKENS = 512;
 const CONNECTIVITY_PROBE_SYSTEM = "You are ZCode connectivity probe.";
 const CONNECTIVITY_PROBE_USER = "hi";
 const GIT_COMMIT_MESSAGE_QUERY_SOURCE = "git_commit_message";
+const PROMPT_ENHANCE_QUERY_SOURCES = new Set(["prompt_enhancer", "prompt_enhance"]);
+
+type WorkspaceTextCompletion = Pick<ModelResult, "finishReason" | "providerMetadata" | "usage">;
 
 export interface WorkspaceGenerateTextInput {
   selection: ModelSelection;
@@ -248,11 +256,12 @@ async function generateWorkspaceTextImpl(
     },
     async () => {
       if (!input.stream || !options?.onTextDelta) {
-        return await model.generateText(modelRequest);
+        const response = await model.generateText(modelRequest);
+        assertPromptEnhanceCompletion(querySource, response, abortSignal);
+        return response;
       }
       let streamedText = "";
-      let finishReason = "stop";
-      let usage: ModelUsage | undefined;
+      let finish: WorkspaceTextCompletion | undefined;
       const streamedToolCalls: ModelToolCall[] = [];
       for await (const event of model.streamText(modelRequest)) {
         if (event.type === "error") {
@@ -264,14 +273,14 @@ async function generateWorkspaceTextImpl(
         } else if (event.type === "tool_call") {
           streamedToolCalls.push(event.toolCall);
         } else if (event.type === "finish") {
-          finishReason = event.finishReason;
-          usage = event.usage;
+          finish = event;
         }
       }
+      assertPromptEnhanceCompletion(querySource, finish, abortSignal);
       return {
         text: streamedText,
-        finishReason,
-        usage: usage ?? {},
+        finishReason: finish ? finish.finishReason : "stop",
+        usage: finish?.usage ?? {},
         ...(streamedToolCalls.length > 0 ? { toolCalls: streamedToolCalls } : {}),
       };
     },
@@ -326,6 +335,23 @@ async function generateWorkspaceTextImpl(
     usage: result.usage,
     ...(toolCalls.length > 0 ? { toolCalls } : {}),
   };
+}
+
+function assertPromptEnhanceCompletion(
+  querySource: string,
+  completion: WorkspaceTextCompletion | undefined,
+  abortSignal: AbortSignal,
+): void {
+  if (!PROMPT_ENHANCE_QUERY_SOURCES.has(querySource)) return;
+  abortSignal.throwIfAborted();
+  // 增量只是预览，text_end 只结束一个文本块。EOF 时预设 stop 会把断流残稿当成终稿。
+  // 旧端整包本身即完成凭据，不要求另有 finish 事件或显式的结束原因。
+  if (!completion) throw new Error("提示词增强流在 finish 事件前结束");
+  // Host 和 CLI 都只转交正文与工具调用，须在丢失结束原因前拦住明确截断的结果。
+  const rawFinishReason = readRawFinishReason(completion.providerMetadata);
+  if (isOutputTokenLimitFinishReason(completion.finishReason, rawFinishReason)) {
+    throw new Error(OUTPUT_TOKEN_LIMIT_ERROR_MESSAGE);
+  }
 }
 
 function resolveWorkspaceRequestMaxOutputTokens(

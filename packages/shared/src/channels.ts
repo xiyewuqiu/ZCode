@@ -559,6 +559,10 @@ export const HostMessageTypes = {
   AttachServicePort: "attach-service-port",
   /** main → host：精确释放一个 RPC MessagePort attachment */
   DetachServicePort: "detach-service-port",
+  /** main → Host：按 requestId 探测所有当前 Worker 是否已排空。 */
+  ProbeHostIdle: "probe-host-idle",
+  /** 重挂或仍有租约时，仅取消对应一代探测。 */
+  CancelHostIdleProbe: "cancel-host-idle-probe",
   /** 窗口关闭，清理资源 */
   Dispose: "dispose",
   /** 广播消息中转 */
@@ -651,6 +655,8 @@ export const HostResponseTypes = {
   /** host → main：资源管理器采样结果（按 requestId 关联） */
   ResourceUsageSnapshotResult: "resource-usage-snapshot-result",
   NetworkCaptureBatch: "network-capture-batch",
+  /** Host → main：仅当前 requestId 的肯定回执可参与回收判断。 */
+  HostIdleResult: "host-idle-result",
   /** host 内当前正在执行 prompt 的 agent session 数量变化 */
   AgentRunningTaskCountChanged: "agent-running-task-count-changed",
   /** host 内阻止退出的事项变化（例如正在创建的 worktree） */

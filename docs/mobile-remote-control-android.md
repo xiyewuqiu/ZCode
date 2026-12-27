@@ -1,29 +1,44 @@
 # Android 远程控制壳
 
-`packages/android` 当前是 ZCode 手机远控的 Android 壳。第一版不重写 ZCode Agent、relay 或
-RPC 协议，而是用原生入口承载现有 `/remote` 手机 Web 远控页面。
+`packages/android` 只用 WebView 承载页面，不创建 Agent、Host、RPC 客户端或第二份会话状态。独立 Web 和历史远控链接不是同一服务，不能互相改写或降级。参见[中央执行与多端接入 §4.1.0](specs/desktop-agent-evolution.md)和[Web 挂接合同](../packages/web/src/platform/CONTRACT.md)。
 
 ## 入口
 
-- 粘贴或分享 `https://zcode.z.ai/remote?...` 链接。
-- 扫描桌面端生成的远控二维码。
-- 通过 `zcode://remote?...` deep link 打开。
-- 首页会保存最近 5 条成功打开过的远控链接，App 重启后可以直接点开。列表只展示设备名、host
-  和时间；实际完整链接保存在 App 私有 `SharedPreferences` 中。
+- 正式包保留 `https://zcode.z.ai` 的历史 `/remote` 和 `/remote/v4` 链接（允许尾斜杠，默认 HTTPS 端口）。既有 `zcode://remote` 深链仅将编码后的查询和片段交给构建配置的远控地址，不从参数取目标。只承诺壳的链接兼容，不表示仓库仍提供旧页面或 relay，也不把官网根目录当作独立 Web。
+- Debug 包保留上述远控路径在 localhost、模拟器、`.local` 与既有私网 IPv4 环境的调试用途。另允许显式打开独立 Web：仅 `http`、`localhost` / `127.0.0.1` / 模拟器宿主别名 `10.0.2.2`、端口 `3030`（同源静态托管）或 `5173`（Vite），仅空路径或 `/`，不得带账号、查询或片段。此例外不适用于局域网、正式包或系统链接过滤器，不要求 Server 开放非回环监听。
+- 粘贴、分享、扫码、Intent、最近链接和恢复都经 `RemoteControlUrlPolicy`。拒绝相似前缀、编码路径、异常 authority 与不允许的端口；旧地址不得把配对参数带到新入口。最近五条链接保存在 App 私有 `SharedPreferences`，列表仅显示设备名、host 和时间。
 
-生产包只允许打开 `https://zcode.z.ai/remote`。Debug 包额外允许 localhost 和局域网
-`/remote`，方便真机调试本地 Vite 页面。
+## 扫码与加载
 
-## 扫码
+CameraX 和 ML Kit 只识别 QR Code，识别不等于允许打开。一次已批准的入口只在 WebView 创建时加载一次，不用 `view.url` 推断是否需要重新挂接。进度变化、地址规范化、页面清理查询参数和 Compose 重组不能重载；用户显式重载除外。入口改变时释放旧视图和历史。网页不能自行从远控切到独立 Web，或切到另一个独立端口。
 
-扫码使用 CameraX 预览和 ML Kit Barcode Scanning。扫描器只识别 QR Code，扫到内容后仍交给
-`RemoteControlUrlPolicy` 校验，非法链接不会进入 WebView。
+```text
+原生入口 → 校验地址 → 按入口创建 WebView → 页面自行握手
+  历史远控 → 仅访问原远控地址，不改投独立 Web
+  独立 Web → 同源 server-info / ws → SDK → 共享 V4 snapshot / resume
+换目标或关闭 → 销毁原视图 → 只摘观察者，不代发输入、审批或停止命令
+```
 
-## 后台稳定性
+## 壳的页面代与恢复边界
 
-远控页面打开后，App 会启动前台服务并保持屏幕常亮。前台服务的作用是降低 Android 在后台回收进程
-或收紧网络的概率；它不改变业务事实源。手机端断线或恢复仍依赖现有 Web 远控的
-`web-remote-replayable` 语义、bridge 重建和 task snapshot 对齐。
+正式包从 `MainActivity` 经 `RemoteControlUrlPolicy` 到 `RemoteControlApp`，只把已批准的历史链接交给 WebView。当前仓库的 `packages/web/src/main.tsx` 反而拒绝 `/remote` 和 `?remote=`；它的同源挂接只在上述 Debug 根地址可达。两者都没有给壳回报握手或会话写权的原生接口。不能把页面加载完成、网络可用、前台通知或 `ZCodeAndroid/` 当成已连接、可写或审批有效的证明。
 
-Android App 不创建独立 Agent runtime、local host 或 SSH/WSL/Docker session。手机端仍只能 attach
-到桌面窗口已经存在的 host。
+```text
+原生打开 → Activity 持有的 RemoteAttachment.current → 页面代 → 唯一 WebView
+  换目标 / 显式重试 / 关闭 → 先撤销旧代 → 释放旧视图；原代的导航、进度、错误和操作失效
+  默认网络丢失 → 保留页面、阻断输入 → 网络返回 → 提示核对页面 / 失败页允许手动重试
+  页面内部重连 → 页面自行核对连接、订阅与审批 → 共享投影及服务裁决写权
+```
+
+- 代按对象身份区分，不按地址判断回调归属。通知唤回同一入口不重载；显式重载即使同址也另起一代，只用经 `resolveNavigation` 复核的当前地址，不回填已清掉的配对参数、不重发表单。关闭后重建 Activity 不能从旧 Intent 复活页面。
+- 已有 `ACCESS_NETWORK_STATE` 仅用于观察默认网络，不要求公网验证，Debug 回环与模拟器宿主不依赖默认网络。离线时原页面仅供查看，原生模态提示挡住触摸、键盘和无障碍操作，仍可关闭。网络恢复不重载、不自动确认；用户返回页面核对状态，页面若仍只读或请求已过期，壳无批准、接管或补发入口。网页设备权限不继承原生扫码权限。
+- 主框架加载、HTTP 错误与渲染进程退出提供本地化恢复提示，子资源错误不打断页面。网络错误可手动重试；拒绝访问、失效地址引导关闭后获取新链接。标题仅展示地址来源，不展示查询、片段、WebView 原始错误或响应正文。前台服务和常亮只改善页面存活，不承诺连接状态。
+
+## 回归场景（待运行）
+
+1. 既有 Android instrumentation 入口覆盖历史链接与深链编码保留、根地址精确准入、伪装地址和跨入口跳转拒绝。正式包不应接收任何 Debug 根地址。
+2. 在 Debug 打开上述独立 Web，观察进度回调与重组只产生一次初始加载；切换已批准地址后，返回键和旧页面迟到事件不得重新挂接旧目标。用户重载仅重开当前页面。
+3. 有审批时后台断网、桌面答复再回前台：恢复由 Web 重新核对投影，壳不重载、不补交，也不创建客户端。旧远控链接即使不可用，也不得改发到本机 `/ws`。
+4. `ExampleInstrumentedTest` 补页面代、离线及恢复门控。真机再交错同址通知、重载两次、A → B → A 和关闭后旋转；旧视图的进度、失败、外跳和返回操作均不能影响新页。清除配对参数后重载只请求当前已批准地址一次。
+5. 真机离线时尝试点击、回车和无障碍激活旧审批；网络返回后先核对提示，再返回原页。只读端不能借重连获得写权，网页请求相机不能复用扫码授权。对照无公网的 Debug 本机入口，不应被误拦。
+6. 分别制造主文档断网、401/403、404/410、5xx、渲染进程退出和图片 404；仅主页面故障给出相应恢复操作，离线不重试，拒绝访问不循环挂接。中英文窄屏均可关闭，提示与标题不含配对参数。

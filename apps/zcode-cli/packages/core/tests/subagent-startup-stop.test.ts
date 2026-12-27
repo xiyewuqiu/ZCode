@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { mkdtemp } from "node:fs/promises";
+import { getEventListeners } from "node:events";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
@@ -25,6 +26,8 @@ import { createTestModelFactory } from "./test-runtime-model.js";
 // 文件写入的控制点：默认不拦截。个别用例用它卡住一次写入，或让写入失败（模拟磁盘满、没有权限、文件被占用）。
 const fileWrites = vi.hoisted(() => ({
   fail: undefined as ((path: string) => boolean) | undefined,
+  staleRead: undefined as ((path: string) => boolean) | undefined,
+  failRead: undefined as ((path: string) => boolean) | undefined,
   hold: undefined as
     | { match: (path: string) => boolean; release: Promise<void>; started: () => void }
     | undefined,
@@ -33,6 +36,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
+    readFile: async (...args: Parameters<typeof actual.readFile>) => {
+      if (fileWrites.staleRead?.(String(args[0]))) return "first report";
+      if (fileWrites.failRead?.(String(args[0]))) throw new Error("report not readable");
+      return actual.readFile(...args);
+    },
     writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
       const path = String(args[0]);
       if (fileWrites.fail?.(path)) {
@@ -422,7 +430,199 @@ const STOP_EVENTS = [
 ];
 
 describe("background start stopped during startup", () => {
-  it("a stop before the child is ready writes no SubagentSpawned and ends the launch as stopped", async () => {
+  it.each(["start", "resume"] as const)(
+    "cancels pending %s without waiting for child persistence or delivering a stale result",
+    async (mode) => {
+      const parent = new AbortController();
+      const started = createDeferred<void>();
+      const release = createDeferred<void>();
+      let signal: AbortSignal | undefined;
+      const harness = await createBackgroundHarness({
+        runExploreAgent: async (request, options) => {
+          if (mode === "start" || request.resumeFromStore) {
+            signal = options?.signal;
+            started.resolve();
+            await release.promise;
+          }
+          await request.onSessionReady?.();
+          return { events: [], response: "first", traceId: "trace_child" };
+        },
+      });
+      const previous = mode === "resume" ? await harness.finishFirstRun() : undefined;
+      const opts = { signal: parent.signal };
+      const launching = mode === "start"
+        ? harness.port.start!(harness.request(), opts)
+        : harness.port.sendMessage!(harness.sendRequest(), opts);
+      try {
+        await started.promise;
+        parent.abort(new Error("parent cancelled"));
+        if (mode === "start") {
+          await expect(launching).rejects.toMatchObject({ type: CoreErrorType.ToolCancelled });
+          expect(harness.registry.get(harness.agentId)).toBeUndefined();
+        } else {
+          await expect(launching).resolves.toMatchObject({ status: "failed" });
+          expect(harness.registry.get(harness.agentId)).toMatchObject({
+            executionId: previous, status: "completed",
+          });
+        }
+        expect(signal?.aborted).toBe(true);
+        expect(getEventListeners(parent.signal, "abort")).toHaveLength(0);
+      } finally {
+        release.resolve();
+        await harness.port.close?.();
+      }
+      expect(harness.callsAfterFirstRun()).toEqual([]);
+      expect(harness.notifications).toEqual([]);
+    },
+  );
+
+  it("pairs an in-flight Spawned with a single failure after parent cancellation, without waking", async () => {
+    const parent = new AbortController();
+    const writing = createDeferred<void>();
+    const release = createDeferred<void>();
+    const harness = await createBackgroundHarness({
+      emitParentEvent: async (event) => {
+        if (event.type === SessionEventType.SubagentSpawned) {
+          writing.resolve();
+          await release.promise;
+        }
+      },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        return { events: [], response: "unreachable", traceId: "trace_child" };
+      },
+    });
+    const launch = harness.port.start!(harness.request(), { signal: parent.signal });
+    try {
+      await writing.promise;
+      parent.abort();
+      await expect(launch).rejects.toMatchObject({ type: CoreErrorType.ToolCancelled });
+      expect(harness.registry.get(harness.agentId)).toBeUndefined();
+    } finally {
+      release.resolve();
+      await harness.port.close?.();
+    }
+    expect(harness.calls).toEqual([
+      `${SessionEventType.SubagentSpawned}:running`, `${SessionEventType.SubagentStopped}:failed`,
+    ]);
+    expect(harness.notifications).toEqual([]);
+  });
+
+  it("detaches the parent at readiness and emits Spawned only once for overlapping callbacks", async () => {
+    const parent = new AbortController();
+    const release = createDeferred<void>();
+    const harness = await createBackgroundHarness({
+      runExploreAgent: async (request, options) => {
+        await Promise.all([request.onSessionReady?.(), request.onSessionReady?.()]);
+        await release.promise;
+        options?.signal?.throwIfAborted();
+        return { events: [], response: "delivered", traceId: "trace_child" };
+      },
+    });
+    try {
+      await harness.port.start!(harness.request(), { signal: parent.signal });
+      expect(getEventListeners(parent.signal, "abort")).toHaveLength(0);
+      parent.abort();
+      release.resolve();
+      await harness.port.waitForTask!(harness.agentId);
+    } finally {
+      release.resolve();
+      await harness.port.close?.();
+    }
+    expect(harness.calls.filter((call) => call.endsWith(":running"))).toHaveLength(1);
+    expect(harness.notifications).toEqual(["completed"]);
+  });
+  it("settles a caller cancellation while startup metadata is still being written", async () => {
+    const parent = new AbortController();
+    const writing = createDeferred<void>();
+    const release = createDeferred<void>();
+    const harness = await createBackgroundHarness({
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        return { events: [], response: "unreachable", traceId: "trace_child" };
+      },
+    });
+    fileWrites.hold = {
+      match: (path) => basename(path) === "metadata.json" && basename(dirname(path)) === harness.agentId,
+      release: release.promise,
+      started: () => writing.resolve(),
+    };
+    try {
+      const launching = harness.port.start!(harness.request(), { signal: parent.signal });
+      await writing.promise;
+      parent.abort(new Error("parent cancelled during startup metadata"));
+      await expect(launching).rejects.toMatchObject({ type: CoreErrorType.ToolCancelled });
+      expect(harness.registry.get(harness.agentId)).toBeUndefined();
+      expect(harness.notifications).toEqual([]);
+    } finally {
+      fileWrites.hold = undefined;
+      release.resolve();
+      await harness.port.close?.();
+    }
+  });
+
+  it("recognizes synchronous reentry while starting the Spawned write", async () => {
+    let ready: (() => Promise<void>) | undefined;
+    let reentered: Promise<void> | undefined;
+    const harness = await createBackgroundHarness({
+      emitParentEvent: async (event) => {
+        if (event.type !== SessionEventType.SubagentSpawned) return;
+        const callback = ready;
+        ready = undefined;
+        if (callback) reentered = callback();
+      },
+      runExploreAgent: async (request) => {
+        ready = request.onSessionReady;
+        await ready?.();
+        await reentered;
+        return { events: [], response: "once", traceId: "trace_child" };
+      },
+    });
+    await harness.port.start!(harness.request());
+    await harness.registry.waitForTerminal(harness.agentId);
+    await harness.port.close?.();
+    expect(reentered).toBeDefined();
+    expect(harness.calls.filter((call) => call.endsWith(":running"))).toHaveLength(1);
+    expect(harness.notifications).toEqual(["completed"]);
+  });
+
+  it("keeps cancelled resume metadata owned until the write settles", async () => {
+    const parent = new AbortController();
+    const writing = createDeferred<void>();
+    const release = createDeferred<void>();
+    const harness = await createBackgroundHarness({
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        return { events: [], response: "original", traceId: "trace_child" };
+      },
+    });
+    const previous = await harness.finishFirstRun();
+    fileWrites.hold = {
+      match: (path) => basename(path) === "metadata.json" && basename(dirname(path)) === harness.agentId,
+      release: release.promise,
+      started: () => writing.resolve(),
+    };
+    try {
+      const sending = harness.port.sendMessage!(harness.sendRequest(), { signal: parent.signal });
+      await writing.promise;
+      parent.abort();
+      await expect(sending).resolves.toMatchObject({ status: "failed" });
+      expect(harness.registry.get(harness.agentId)).toMatchObject({ executionId: previous, status: "completed" });
+      await expect(harness.port.sendMessage!(harness.sendRequest())).resolves.toMatchObject({
+        status: "failed", error: expect.stringContaining("previous run is still stopping"),
+      });
+      expect(getEventListeners(parent.signal, "abort")).toHaveLength(0);
+    } finally {
+      fileWrites.hold = undefined;
+      release.resolve();
+      await harness.port.close?.();
+    }
+    expect(harness.callsAfterFirstRun()).toEqual([]);
+    expect(harness.notifications).toEqual([]);
+    expect(await harness.readMetadata()).toMatchObject({ status: "completed" });
+  });
+
+  it("a stop before the background child is ready prevents a late Spawned", async () => {
     const childStarted = createDeferred<void>();
     const childPersisted = createDeferred<void>();
     const readyResult = createDeferred<unknown>();
@@ -735,7 +935,9 @@ describe("SendMessage resume stopped during startup", () => {
       });
       expect(harness.callsAfterFirstRun()).toEqual(STOP_EVENTS);
 
-      // 旧的准备结束后照常恢复，完成通知照常送达。
+      // Stop 会立即结束发送方的等待，不能把 first 的失败当作在飞写入已结束。
+      // 本例停止产物失败，旧准备释放后唯一会落盘的是它自己的 running。
+      await waitForCondition(async () => (await harness.readMetadata())?.status === "running");
       expect(await harness.port.sendMessage!(harness.sendRequest())).toMatchObject({
         status: "success",
         delivery: "resumed_background",
@@ -1057,9 +1259,8 @@ describe("SendMessage resume stopped during startup", () => {
   });
 });
 
-// 07-subagent.md 后台流程第 7 步（2026-11-21）：收尾先认领终态，在同一段同步代码里把通知放进父队列，然后写结果
-// 文件和终态事件。先认领的一方赢，没认领到的一方什么都不写；停止入口（后台任务）用同一个规则。
-describe("subagent finalize commits the terminal state first", () => {
+// 收尾权先到先得；报告确认可读之后才同步公开终态与通知。killed 不等文件，也不承诺报告。
+describe("subagent finalization fences report publication", () => {
   const agentFileOf = (agentId: string, name: string) => (path: string) =>
     basename(dirname(path)) === agentId && basename(path) === name;
   // 停止入口在提交 killed 的同一段同步代码里取消 child：child 可能还没挂上监听就已被取消，先看 aborted。
@@ -1124,9 +1325,18 @@ describe("subagent finalize commits the terminal state first", () => {
       try {
         await harness.port.start(harness.request());
         await writeStarted.promise;
-        // 收尾已认领终态：停止入口按已结束处理（TaskStop 得到 not running）。
+        // 收尾只认领写权，不能让 waiter 或父模型提前拿到尚不存在的报告。
+        expect(harness.registry.get(harness.agentId)?.status).toBe("running");
+        expect(harness.notifications).toEqual([]);
         expect(await harness.port.stopTask!(harness.agentId)).toBeUndefined();
+        const terminal = harness.registry.waitForTerminal(harness.agentId);
         writeMayFinish.resolve();
+        const result = await terminal;
+        expect(result?.status).toBe(status);
+        expect(harness.notificationTexts[0]).toContain("<output-file>");
+        expect(await readFile(result!.outputFile!, "utf8")).toBe(
+          status === "completed" ? "Done." : "provider overloaded",
+        );
         await waitForCondition(() =>
           harness.calls.includes(`${SessionEventType.SubagentStopped}:${status}`),
         );
@@ -1141,6 +1351,126 @@ describe("subagent finalize commits the terminal state first", () => {
       expect(await harness.readMetadata()).toMatchObject({ status });
     },
   );
+
+  it.each(["completed", "failed"] as const)(
+    "keeps %s and its two events without publishing an unreadable report",
+    async (status) => {
+      const terminalPayloads: unknown[] = [];
+      const harness = await createBackgroundHarness({
+        emitParentEvent: async (event) => {
+          if (event.type === SessionEventType.BackgroundTaskCompleted ||
+              event.type === SessionEventType.SubagentStopped) terminalPayloads.push(event.payload);
+        },
+        runExploreAgent: async (request) => {
+          await request.onSessionReady?.();
+          if (status === "failed") throw new Error("original failure");
+          return { events: [], response: "findings".repeat(1_000), traceId: "trace_child" };
+        },
+      });
+      fileWrites.failRead = agentFileOf(harness.agentId, "output.txt");
+      try {
+        await harness.port.start(harness.request());
+        const task = await harness.registry.waitForTerminal(harness.agentId);
+        expect(task?.status).toBe(status);
+        expect(task?.outputFile).toBeUndefined();
+        expect(harness.notifications).toEqual([status]);
+        expect(harness.notificationTexts[0]).not.toMatch(/<output-file>|read the full report/);
+        expect(harness.notificationTexts[0]).toContain(status === "failed" ? "original failure" : "findings");
+        await expect(harness.port.close!()).rejects.toThrow("Subagent cleanup failed");
+        expect(terminalPayloads).toHaveLength(2);
+        for (const payload of terminalPayloads) {
+          expect(payload).not.toHaveProperty("outputPath");
+          expect(payload).not.toHaveProperty("outputFile");
+        }
+      } finally {
+        fileWrites.failRead = undefined;
+      }
+    },
+  );
+
+  it.each(["completed", "failed", "killed"] as const)(
+    "still publishes SubagentStopped and releases the %s run after a background event failure",
+    async (status) => {
+      const fault = new Error("background event unavailable");
+      const harness = await createBackgroundHarness({
+        emitParentEvent: async (event) => {
+          if (event.type === SessionEventType.BackgroundTaskCompleted) throw fault;
+        },
+        runExploreAgent: async (request, options) => {
+          await request.onSessionReady?.();
+          if (status === "killed") await waitForAbort(options?.signal);
+          if (status === "failed") throw new Error("provider overloaded");
+          return { events: [], response: "Done.", traceId: "trace_child" };
+        },
+      });
+      await harness.port.start!(harness.request());
+      if (status === "killed") {
+        await expect(harness.port.stopTask!(harness.agentId)).rejects.toBe(fault);
+        await harness.port.close?.();
+      } else {
+        await harness.port.waitForTask!(harness.agentId);
+        await expect(harness.port.close!()).rejects.toMatchObject({ errors: [fault] });
+      }
+      expect(harness.calls.at(-1)).toBe(
+        `${SessionEventType.SubagentStopped}:${status === "killed" ? "stopped" : status}`,
+      );
+      expect(harness.notifications).toEqual([status]);
+      expect(harness.registry.get(harness.agentId)?.status).toBe(status);
+    },
+  );
+
+  it("never links the previous report when readback returns stale text after resume", async () => {
+    const harness = await createBackgroundHarness({
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        if (request.resumeFromStore) throw new Error("new failure");
+        return { events: [], response: "first report", traceId: "trace_child" };
+      },
+    });
+    await harness.finishFirstRun();
+    fileWrites.staleRead = agentFileOf(harness.agentId, "output.txt");
+    try {
+      await expect(harness.port.sendMessage!(harness.sendRequest())).resolves.toMatchObject({ status: "success" });
+      const task = await harness.registry.waitForTerminal(harness.agentId);
+      expect(task).toMatchObject({ status: "failed", error: "new failure" });
+      expect(task).not.toHaveProperty("outputFile");
+      expect(harness.notifications).toEqual(["failed"]);
+      expect(harness.notificationTexts[0]).not.toMatch(/first report|<output-file>|read the full report/);
+      await expect(harness.port.close!()).rejects.toThrow("Subagent cleanup failed");
+    } finally {
+      fileWrites.staleRead = undefined;
+    }
+  });
+
+  it("does not publish a previous execution after replacement during report I/O", async () => {
+    const harness = await createBackgroundHarness({
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        return { events: [], response: "old report", traceId: "trace_child" };
+      },
+    });
+    const started = createDeferred<void>();
+    const release = createDeferred<void>();
+    fileWrites.hold = {
+      match: agentFileOf(harness.agentId, "output.txt"),
+      release: release.promise,
+      started: () => started.resolve(),
+    };
+    try {
+      await harness.port.start(harness.request());
+      await started.promise;
+      harness.registry.update(harness.agentId, (task) => ({
+        ...task, executionId: "replacement", status: "completed",
+      }));
+    } finally {
+      fileWrites.hold = undefined;
+      release.resolve();
+      await harness.port.close?.();
+    }
+    expect(harness.notifications).toEqual([]);
+    expect(harness.registry.get(harness.agentId)?.notified).not.toBe(true);
+    expect(harness.calls.some((call) => call.startsWith(`${SessionEventType.SubagentStopped}:`))).toBe(false);
+  });
 
   it("the stop entry has queued its notification before it writes the stop files", async () => {
     const harness = await createBackgroundHarness({
@@ -1163,6 +1493,8 @@ describe("subagent finalize commits the terminal state first", () => {
       // 写停止产物期间：killed 通知已入队，任务已 notified。按 registry 判断的读取方（后台任务追踪器、
       // TaskOutput）这时读到终态，不会再补一条完成事件。
       expect(harness.notifications).toEqual(["killed"]);
+      expect(harness.notificationTexts[0]).not.toContain("<output-file>");
+      expect(harness.registry.get(harness.agentId)?.outputFile).toBeUndefined();
       expect(harness.registry.get(harness.agentId)).toMatchObject({
         notified: true,
         status: "killed",
@@ -1217,6 +1549,8 @@ describe("subagent finalize commits the terminal state first", () => {
       }
       // 原来完成收尾的写入错误转进失败收尾：已经完成的运行被报成 failed。
       expect(harness.notifications).toEqual(["completed"]);
+      expect(harness.notificationTexts[0]).not.toContain("<output-file>");
+      expect(harness.registry.get(harness.agentId)?.outputFile).toBeUndefined();
       expect(harness.registry.get(harness.agentId)).toMatchObject({ status: "completed" });
       expect(harness.calls.slice(-2)).toEqual([
         `${SessionEventType.BackgroundTaskCompleted}:completed`,
@@ -1250,6 +1584,7 @@ async function createBackgroundHarness(options: BackgroundHarnessOptions) {
   // 发起写入时记下：event store 按发起写入的先后分配序号。
   const calls: string[] = [];
   const notifications: string[] = [];
+  const notificationTexts: string[] = [];
   // warn 日志的 context，供产物写不成的用例断言。
   const warnings: Record<string, unknown>[] = [];
   let firstRunCalls = 0;
@@ -1261,6 +1596,7 @@ async function createBackgroundHarness(options: BackgroundHarnessOptions) {
       await options.emitParentEvent?.(event);
     },
     enqueueParentTaskNotification: (notification) => {
+      notificationTexts.push(notification.text);
       notifications.push(/<status>([^<]+)<\/status>/.exec(notification.text)?.[1] ?? "");
     },
     logger: {
@@ -1307,6 +1643,7 @@ async function createBackgroundHarness(options: BackgroundHarnessOptions) {
     callsAfterFirstRun: () => calls.slice(firstRunCalls),
     finishFirstRun,
     notifications,
+    notificationTexts,
     port,
     // runner 的目录布局：<outputRootDir>/<父会话>/<agentId>/metadata.json。
     readMetadata: () =>

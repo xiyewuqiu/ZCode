@@ -1,10 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { collectSeaContextEngineAssets } from "../../../../../scripts/context-engine-assets.mjs";
 import { resolveSpawnRuntimeOptions } from "../../../../../scripts/spawn-command.mjs";
+import { keyringPlatformPackage } from "../../../../../scripts/stage-credential-keyring.mjs";
 import { resolveDownloadedNodeBinary } from "./sea-node-download.mjs";
 import {
   adHocCodesignArgs,
@@ -141,6 +144,36 @@ const resolveNodeBinary = async ({ nodeBinaries, nodeVersion, target }) => {
   });
 };
 
+// 不能只给 TUI 缓存带 JS wrapper：headless 也会导入 keyring，而且跨平台构建不能
+// 让构建机加载目标机的 .node。按 wrapper 的依赖树解析，交付其首选的同目录原生文件名。
+async function collectSeaKeyringAssets(target) {
+  const fromCli = createRequire(join(cliRoot, "package.json"));
+  const wrapper = fromCli.resolve("@napi-rs/keyring");
+  const fromWrapper = createRequire(wrapper);
+  const name = keyringPlatformPackage(target.replace(/^win-/u, "win32-"));
+  const binding = fromWrapper.resolve(name);
+  const [wrapperPackage, nativePackage, loader, nativeFile] = await Promise.all([
+    readFile(join(dirname(wrapper), "package.json"), "utf8").then(JSON.parse),
+    readFile(join(dirname(binding), "package.json"), "utf8").then(JSON.parse),
+    readFile(wrapper, "utf8"),
+    stat(binding),
+  ]);
+  if (
+    nativePackage.name !== name ||
+    nativePackage.version !== wrapperPackage.version ||
+    !/^keyring\.[a-z0-9-]+\.node$/u.test(basename(binding)) ||
+    !nativeFile.isFile() ||
+    !nativeFile.size ||
+    !loader.includes(`./${basename(binding)}`)
+  ) {
+    throw new Error(`Invalid keyring runtime for ${target}: ${binding}`);
+  }
+  return {
+    "zcode-keyring-runtime/index.cjs": wrapper,
+    [`zcode-keyring-runtime/${basename(binding)}`]: binding,
+  };
+}
+
 const prepareSeaBlob = async (target) => {
   const seaBlob = seaBlobForTarget(target);
   const seaConfig = seaConfigForTarget(target);
@@ -177,6 +210,10 @@ const prepareSeaBlob = async (target) => {
       target,
     });
   const providerConfigAssets = await collectSeaProviderConfigAssets({ root: repositoryRoot });
+  // SEA 运行时不再经过 node_modules 或工作目录查找；共享清单先校验每个 WASM，再写入内嵌资产键。
+  const contextEngineAssets = await collectSeaContextEngineAssets(
+    resolve(repositoryRoot, "packages/context-engine"),
+  );
 
   await writeFile(
     seaConfig,
@@ -189,6 +226,8 @@ const prepareSeaBlob = async (target) => {
           ...runtimeToolAssets,
           ...playwrightAssets,
           ...providerConfigAssets,
+          ...(await collectSeaKeyringAssets(target)),
+          ...contextEngineAssets,
         },
         disableExperimentalSEAWarning: true,
         main: "dist/zcode.cjs",
@@ -202,7 +241,7 @@ const prepareSeaBlob = async (target) => {
   );
 
   console.log(
-    `[sea] generating SEA blob for ${target} with ${tuiManifest.files.length} TUI assets, ${pluginManifest.plugins.length} official plugins, ${bundledSkillManifest.files.length} bundled skill files, ${runtimeToolManifest.tools.length} runtime tools, and ${playwrightManifest.files.length} Playwright assets`,
+    `[sea] generating SEA blob for ${target} with ${tuiManifest.files.length} TUI assets, ${pluginManifest.plugins.length} official plugins, ${bundledSkillManifest.files.length} bundled skill files, ${runtimeToolManifest.tools.length} runtime tools, ${playwrightManifest.files.length} Playwright assets, and ${Object.keys(contextEngineAssets).length} context-engine WASM assets`,
   );
   run(process.execPath, ["--experimental-sea-config", seaConfig]);
   return seaBlob;

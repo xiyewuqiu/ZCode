@@ -14,6 +14,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { ModelSelection } from "@zcode/contracts";
+import { HIGHSPEED_PROVIDER_IDS, OFF_PEAK_PROVIDER_IDS } from "@zcode/shared";
 import { InMemoryJournalStore } from "@zcode/dynamic-workflow";
 import {
   WorkflowActorModelUnboundError,
@@ -78,6 +79,21 @@ describe("workflowActorModelPolicy (run-level subagent model)", () => {
     });
   });
 
+  it("同名不同供应商的 run / persona 选择独立于其他会话的可变选项", () => {
+    const parentSelection = { ...RUN_CHOICE, providerId: "other" };
+    for (const key of ["runSelection", "actorSelection"] as const) {
+      const source = { ...RUN_CHOICE, options: { reasoningLevel: "low" } };
+      const { configOverrides } = workflowActorModelPolicy({ parentSelection, [key]: source });
+      source.options.reasoningLevel = "high";
+      expect(configOverrides.modelSelection).toEqual({
+        ...RUN_CHOICE, options: { reasoningLevel: "low" },
+      });
+      expect(parentSelection.options?.reasoningLevel).toBe("high");
+    }
+    expect(workflowActorModelPolicy({ parentSelection }, "zhipu/glm-5.3-flash").configOverrides)
+      .toEqual({ modelSelection: selection("zhipu", "glm-5.3-flash") });
+  });
+
   it("a pin with the run selection's identity yields the run selection, not the pin", () => {
     // resume：pin 记的是身份两段（journal 只存这两段），run 选择带着档位。两者同一个模型时
     // 采用**更完整**的那一份——否则一次 resume 会静默把 `$high` 降级成模型的默认档位。
@@ -139,6 +155,22 @@ describe("workflowActorModelPolicy (persona model)", () => {
     ).toEqual({ modelSelection: ACTOR_CHOICE });
   });
 
+  it("只验证胜出项：非法 persona 不降级，而有效 persona 不受过期 run、父选择或 pin 影响", () => {
+    const invalid = { ...RUN_CHOICE, options: { reasoningLevel: "   " } };
+    expect(() => workflowActorModelPolicy({ actorSelection: invalid, runSelection: RUN_CHOICE })).toThrow();
+    expect(() => workflowActorModelPolicy({ runSelection: { ...RUN_CHOICE, modelId: "" } })).toThrow();
+    const persona = resolveActorPersonaModel("agent", { agent: "team/vendor/model$low" });
+    const { configOverrides } = workflowActorModelPolicy({
+      actorSelection: persona,
+      runSelection: invalid,
+      parentSelection: { ...PARENT, providerId: HIGHSPEED_PROVIDER_IDS.zai },
+    }, "broken");
+    expect(configOverrides.modelSelection).toEqual({
+      providerId: "team", modelId: "vendor/model", options: { reasoningLevel: "low" },
+    });
+    expect(configOverrides.modelSelection?.options).not.toBe(persona?.options);
+  });
+
   it("a malformed pin is never parsed when the persona names a model", () => {
     expect(() =>
       workflowActorModelPolicy({ actorSelection: ACTOR_CHOICE }, "no-provider-segment"),
@@ -158,6 +190,16 @@ describe("resolveActorPersonaModel", () => {
     expect(resolveActorPersonaModel("GLM-5.3-Flash", BINDINGS)).toEqual({
       providerId: "zhipu",
       modelId: "GLM-5.3-Flash",
+    });
+  });
+
+  it("只认本次 run 自己的绑定，同名 persona 不得命中继承属性或其他 run 的选择", () => {
+    const other = Object.create(BINDINGS) as Record<string, string>;
+    expect(() => resolveActorPersonaModel("GLM-5.3$low", other)).toThrow(WorkflowActorModelUnboundError);
+    expect(() => resolveActorPersonaModel("constructor", BINDINGS)).toThrow(WorkflowActorModelUnboundError);
+    other["GLM-5.3$low"] = "other/vendor/glm$medium";
+    expect(resolveActorPersonaModel("GLM-5.3$low", other)).toEqual({
+      providerId: "other", modelId: "vendor/glm", options: { reasoningLevel: "medium" },
     });
   });
 
@@ -182,19 +224,24 @@ describe("workflowActorModelPolicy (resume pin)", () => {
   // pin 是 persona 冻结不变式的持久化那一半：没有 run 选择时，resume 重建的 actor 必须跑在
   // 上一次实际跑的模型上，而不是父会话此刻漂到的模型上。
 
-  it("pin equal to the current parent model overrides nothing", () => {
-    // 不覆盖是更强的表达：child runtime 的基线连 reasoning 选项一起继承；按身份覆盖会把
-    // 选项换成一个少了 options 的等价物。
-    const policy = workflowActorModelPolicy({ parentSelection: PARENT }, "anthropic/sonnet");
-    expect(policy.configOverrides).toEqual({});
+  it("pin equal to the current parent model snapshots the whole selection", () => {
+    // 不能返回空覆盖：异步 child 装配期间父会话可能切换模型或档位，resume pin 必须守住
+    // 判定点的完整选择，而不是等 child runtime 读取一个已变化的父基线。
+    const parent = { ...PARENT, options: { reasoningLevel: "high" } };
+    const policy = workflowActorModelPolicy({ parentSelection: parent }, "anthropic/sonnet");
+    parent.options.reasoningLevel = "low";
+    expect(policy.configOverrides).toEqual({
+      modelSelection: { ...PARENT, options: { reasoningLevel: "high" } },
+    });
+    expect(policy.configOverrides.modelSelection).not.toBe(parent);
   });
 
-  it("pin comparison ignores the parent's reasoning options (identity is provider/model)", () => {
-    const policy = workflowActorModelPolicy(
-      { parentSelection: { ...PARENT, options: { reasoningLevel: "high" } } },
-      "anthropic/sonnet",
-    );
-    expect(policy.configOverrides).toEqual({});
+  it("pin comparison ignores the parent's reasoning options but snapshots them when identity matches", () => {
+    const parent = { ...PARENT, options: { reasoningLevel: "high" } };
+    const policy = workflowActorModelPolicy({ parentSelection: parent }, "anthropic/sonnet");
+    expect(policy.configOverrides).toEqual({
+      modelSelection: { ...PARENT, options: { reasoningLevel: "high" } },
+    });
   });
 
   it("pins a model that is not the current parent model (no run selection: the pin is the default)", () => {
@@ -208,6 +255,24 @@ describe("workflowActorModelPolicy (resume pin)", () => {
     expect(workflowActorModelPolicy({}, "anthropic/haiku").configOverrides).toEqual({
       modelSelection: OTHER,
     });
+  });
+
+  it("临时执行模型不能成为 actor 常驻选择；已批准的普通模型仍整条替换旧 pin", () => {
+    for (const providerId of [
+      ...Object.values(OFF_PEAK_PROVIDER_IDS),
+      ...Object.values(HIGHSPEED_PROVIDER_IDS),
+    ]) {
+      const temporary = { ...RUN_CHOICE, providerId };
+      const pin = `${providerId}/${temporary.modelId}`;
+      expect(() => workflowActorModelPolicy({ parentSelection: PARENT }, pin)).toThrow(
+        WorkflowActorPinnedModelError,
+      );
+      expect(() => workflowActorModelPolicy({ parentSelection: temporary })).toThrow();
+      expect(() => workflowActorModelPolicy({ runSelection: temporary })).toThrow();
+      expect(() => workflowActorModelPolicy({ actorSelection: temporary, runSelection: RUN_CHOICE })).toThrow();
+      expect(workflowActorModelPolicy({ runSelection: RUN_CHOICE }, pin).configOverrides)
+        .toEqual({ modelSelection: RUN_CHOICE });
+    }
   });
 
   it("a malformed pin fails loudly instead of falling back to the parent model", () => {

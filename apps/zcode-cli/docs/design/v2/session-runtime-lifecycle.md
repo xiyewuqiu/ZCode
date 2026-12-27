@@ -70,6 +70,19 @@ ensureReady 只恢复已有会话，ready 时直接成功，正在启动时共�
 
 生命周期变化通过独立的 `session/lifecycle/changed` 通知发布，版本只在当前 CLI 进程内单调递增。App 监听后查询对账，stopping 时使当前 session 的订阅失效，starting 时重新走 history-first 订阅。实例 ready 和新投影已应用是两个完成条件。详细交互、队列边界与验收见 [单任务重启规格](../../../../../docs/session-task-restart.md)。已有条件关闭、软删除和进程退出仍通过内部入口复用资源释放。
 
+### V4 原生命令跨异步边界的写权
+
+```text
+同一 CommandInbox（命令键 + 请求摘要，重复只查回执）→ handler 固定 record / app / runtime
+  → 预检与异步读取 → 复核原实例、执行或行锚点 → Core 一次准入 / 提升
+  → 已提交事实只收尾；原租约归还原 runtime，迟到结果不向替代实例发布 ready
+```
+
+- 普通追加由 Core 实时决定 start / queue；guide 携带可得的原 turn，不能改投后轮。仅明确的 busy 拒绝可按既有策略转入队列，不因超限、目标失效或已受理后的广播失败再次提交。显式 startNow 不降为 queue。
+- Stop、编辑、重试与手动提升在等待前绑定原执行。抢占允许原轮退出，不允许新轮接管；空闲后再跨 await 须保持这一代空闲。裁剪前及组合文件事务回调内复核同一行、轮与原始输入锚点；稳定 fork 只复核选中边界，不中断其他正常运行的父轮。
+- 队列批改按不同 item 各一次；提升只重放已保留的完整原输入。后台 compact / goal 接手后不回滚 reservation，不重复归还租约。已有 Core 前台工作也算 busy。模型变更沿用 App 串行入口，允许同实例运行中切换；等待 Provider、草稿配置或侧聊首发落账时换绑，不向新实例写入、补发、删除或启动。首发使用原命令键与目标账本，不新建 Inbox。
+- 验收：在上述 await 点切换实例、轮次、行锚点或让状态通知失败，断言不误停、不裁错、不重发、不覆盖新 controller，预提交失败只释放原有预留。桌面 continuous 和移动 replayable 共享同一命令事实，wire 协议不变。
+
 ## 错误与恢复
 
 启动失败且部分实例清理成功：回到 unloaded，保留启动错误，允许再次 ensureReady。预检失败：不开始释放、不解除订阅、不改变状态。关键资源释放失败或超时：进入 faulted，保存错误；超时不表示已释放。独立资源仍全部尝试清理，不能因一个失败跳过其余资源。
@@ -103,6 +116,24 @@ flowchart LR
 - 自动回收、条件关闭、恢复、创建/分叉与删除仍保持持久历史和 sessions-index 语义。
 - 关键资源错误与超时可观察；所有独立资源仍执行关闭。
 - 原有冷恢复、桌面 continuous、手机 replayable、工作/队列/订阅保护用例继续通过。
+
+## 终端挂接 External API v1
+
+适用入口与路由优先级见[命令行参考](../../usage/02-cli-reference.md#接入已运行的执行服务)。不创建第二套发现文件、执行服务或权限代理。
+
+```text
+启动环境 → 选定 standalone 或已配置的回环 External API（握手前固定）
+  → hello / enabledCapabilities + connectionId → sessions/list 或指定会话 → read + events/read(afterSeq)
+  → 显式输入 → sessions/create(firstInput) 或 input/send → owner/lease → CommandInbox → ACK
+  → 同一绑定按 seq 投影已提交问答；切换先撤旧观察，退出只取消 HTTP，不 stop
+```
+
+- 身份是连接、`workspaceIdentity?.trim() || workspacePath`、`remoteSessionId`、会话和观察代次的组合；远端 identity 由 shared 解析，cwd 与 identity 分离。服务端校验权限、运行实例和轮次，终端不从裸路径、事件或本地配置推导授权。只读握手不申请写；交互端不申请审批或停止权限，不传本地 yolo、凭据、模型或工具设置。不把 server 的 error.message、请求正文或 token 写入诊断。
+- 读取按当前连接和会话校验，分页水位只前进，历史不作为 prompt 重投。仅展示受支持的终端文本与服务摘要；v1 不暴露完整 V4 快照、连续 seq 或实例 UUID，因此不假定连续投递，不凭本地历史接管。交互没有目标时等第一条输入才建会话，`--continue` 只从服务返回的根会话选择；切换后拒绝旧响应。
+- 通过 v1 开放能力协商可选 `sessions.resume` / `commands.read`。绑定时优先用 `sessions/resume` 获取冷恢复投影；没有此能力时仅用 `sessions/read` 查看已有投影并明确标注，不在恢复失败后另走读路径。`eventSeq` 不替代历史分页游标。写回执丢失时，在同一连接、同一目标按原命令键至多查询一次 `commands/read`，仅精确匹配的确定受理凭据可还原回执，不发送第二次命令；本次连接失效后禁止继续写。
+- 终端 `sessions/create` 始终携带 `firstInput`。直接响应与 `commands/read({ sessionId: null, commandId })` 恢复的 `accepted`/`duplicate` 都必须有合法的会话 ID，且 `inputId` 原串严格等于本次 `commandId`；仅创建会话不能证明首输入已受理。缺失、错键或带首尾空白的回执不得报成功；直接响应不可信时只按原键查证，无法确认则保留 `outcome unknown`，不重发。明确拒绝不要求首输入 ID。
+- 写前分配 UUIDv7，原意图只发一次。`accepted`/`duplicate` 仅证明受理；拒绝、过期或无操作不当成功。断线、无回执、错配回执或执行结果不明时显示 `outcome unknown` 与原命令标识、封闭该连接写入口。取消等待不能宣称服务任务已取消。不得自动重握手、接管、补发或转入独立 App。
+- 终端验收：未配置及显式独立一次性不握手；真实路由的 hello 到读写 RPC 使用同一绑定；只读、能力不足、无令牌、远端身份不全、同路径异来源、错误会话/请求、断线、重复事件、切换后的旧响应分别隔离；增强器只展示当前请求权威 done 的降级事实，不污染标准输出、不自动发送。
 
 ## 共享连接的协议约束
 

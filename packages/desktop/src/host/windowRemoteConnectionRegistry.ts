@@ -2,6 +2,8 @@
 import {
   buildSshRemoteHostKey,
   buildServerRemoteWorkspaceIdentity,
+  parseRemoteWorkspaceIdentity,
+  resolveWorkspaceKey,
   stripRemoteTargetSecrets,
   type RemoteTarget,
   type SourceServerArtifactPolicy,
@@ -98,11 +100,16 @@ interface ConnectionEntry<TServices, TCapabilities> {
   closeSubscription?: { dispose(): void };
   reconnectSubscription?: { dispose(): void };
   reconnectFlight?: Promise<void>;
+  /** 逻辑换代在途时收到的新 Source reconnect；必须串行补跑，不能被在途 flight 吃掉。 */
+  pendingReconnectAttempt?: number;
   replacementRetryTimer?: ReturnType<typeof setTimeout>;
-  recoveryReplacements?: Array<{
+  /** handle.services 是随物理重连变化的 getter，不能用 wrapper 引用代替这次上线的服务实例。 */
+  onlineServices?: TServices;
+  replacement?: {
     previous: LogicalSession<TServices, TCapabilities>;
     current: LogicalSession<TServices, TCapabilities>;
-  }>;
+    controller: AbortController;
+  };
   closePhase: "none" | "recovering" | "terminal";
   lastRecoveryAttemptNotified?: number;
   recoveryReady?: Promise<void>;
@@ -114,7 +121,6 @@ interface ConnectionEntry<TServices, TCapabilities> {
   transitionEpoch: number;
   idleTimer?: ReturnType<typeof setTimeout>;
   idleReason: string;
-  workspaceKeys: Set<string>;
   runningTaskCountByWorkspaceKey: Map<string, number>;
   workspaceRuntimeByKey: Map<string, WorkspaceRuntimeState>;
 }
@@ -129,6 +135,8 @@ class WindowRemoteConnectionTransitionStaleError extends Error {
 interface RemoteWorkspaceContext {
   workspacePath: string;
   workspaceIdentity?: string;
+  /** 连接代只用于路由/释放，不作为 workspace 持久键。 */
+  remoteSessionId?: string;
 }
 
 interface WorkspaceRuntimeState {
@@ -155,6 +163,8 @@ interface LogicalSession<TServices, TCapabilities> {
   workspaceGeneration?: number;
   workspaceReady: Promise<void>;
   workspaceReadyState: "pending" | "ready" | "failed";
+  /** 后继 bind、断连和最终释放同步撤销未提交的绑定，旧异步回调不得再写回。 */
+  cancelBinding?: () => void;
   cancelled: boolean;
   rejectCancellation: (error: WindowRemoteConnectCancelledError) => void;
   cancellation: Promise<never>;
@@ -240,6 +250,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     handle: WindowRemoteConnectionHandle<TServices, TCapabilities>,
     input: {
       sourceServerId: string;
+      remoteSessionId: string;
       workspacePath: string;
       stableWorkspaceIdentity: string;
       routeWorkspaceIdentity?: string;
@@ -312,8 +323,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       serverId: sourceServerId,
       workspacePath: session.workspacePath,
     });
-    session.workspaceKey = session.workspaceIdentity;
-    session.entry.workspaceKeys.add(session.workspaceIdentity);
+    session.workspaceKey = resolveWorkspaceKey({
+      workspacePath: session.workspacePath,
+      workspaceIdentity: session.workspaceIdentity,
+    });
   }
 
   function subscribeEntryHandle(
@@ -321,20 +334,22 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     handle: WindowRemoteConnectionHandle<TServices, TCapabilities>,
   ): void {
     entry.handle = handle;
+    entry.onlineServices = handle.services;
+    // 手动接管后，旧 transport 已排队的通知仍可能到达；不能让它断开或重挂新连接。
     entry.closeSubscription = handle.onDidClose?.((event) => {
-      handleConnectionClosed(entry, event);
+      if (entry.handle === handle && !entry.disposed) handleConnectionClosed(entry, event);
     });
     entry.reconnectSubscription = handle.onDidReconnect?.(() => {
-      handleConnectionReconnected(entry);
+      if (entry.handle === handle && !entry.disposed) handleConnectionReconnected(entry);
     });
   }
 
-  async function takeOverRecoveringSourceOwner(
+  function takeOverDisconnectedSourceOwner(
     provisional: ConnectionEntry<TServices, TCapabilities>,
     owner: ConnectionEntry<TServices, TCapabilities>,
     handle: WindowRemoteConnectionHandle<TServices, TCapabilities>,
     sourceServerId: string,
-  ): Promise<void> {
+  ): void {
     const previousHandle = owner.handle;
     owner.closeSubscription?.dispose();
     owner.closeSubscription = undefined;
@@ -360,9 +375,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     removeEntryOwners(provisional);
     entriesByKey.set(provisional.key, owner);
     provisional.handle = undefined;
-    await disposeSupersededEntryTransport(provisional);
-    await Promise.resolve(previousHandle?.dispose());
+    // 接管与发布必须在同一个同步段；若先等待旧 handle 释放，期间新 handle 的 close 会被迟到上线覆盖。
     handleConnectionReconnected(owner);
+    void Promise.all([disposeSupersededEntryTransport(provisional), previousHandle?.dispose()])
+      .catch((error) => options.onSessionReconnectError?.(error));
   }
 
   async function promoteOrJoinSourceOwner(
@@ -372,21 +388,24 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
   ): Promise<ConnectionEntry<TServices, TCapabilities>> {
     entry.sourceServerId = sourceServerId;
     const existing = entriesBySourceServerId.get(sourceServerId);
+    if (
+      existing &&
+      existing !== entry &&
+      existing.state === "disconnected" &&
+      existing.handle &&
+      !existing.disposed &&
+      !existing.reconnectFlight
+    ) {
+      // Bug 原因：terminal close 的 canonical entry 仍持有离线 logical session；旧判断
+      // 只允许 recovering entry 接管，导致新握手覆盖 Source owner 却丢掉 A→B 的上一代。
+      // terminal 只表示旧 transport 已不可恢复，不表示 logical session 可以删除；必须先
+      // 由新同 Source handshake 接管 canonical entry，再让 replacement CAS 收口。
+      takeOverDisconnectedSourceOwner(entry, existing, handle, sourceServerId);
+      return existing;
+    }
     if (!existing || existing === entry || !canOwnManagedSource(existing)) {
       entriesBySourceServerId.set(sourceServerId, entry);
       return entry;
-    }
-
-    if (
-      existing.state === "disconnected" &&
-      existing.closePhase === "recovering" &&
-      !existing.reconnectFlight
-    ) {
-      // 不同 Profile 的手动连接已经拿到同一 Source 的新 handle，而旧 wrapper 尚未收到
-      // reconnect（Manager 在发布点统一 fire，通常旧 wrapper 会先换代并把 entry 置回 online；
-      // 只有它仍停在 recovering 且没有换代 flight 时才由新 handle 直接接管，避免 join 挂起）。
-      await takeOverRecoveringSourceOwner(entry, existing, handle, sourceServerId);
-      return existing;
     }
 
     // Bug 根因：route entry 在握手后曾直接成为 online owner，导致同一 Source 的多个
@@ -473,20 +492,17 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     return error;
   }
 
-  function rollbackRecoveryReplacements(entry: ConnectionEntry<TServices, TCapabilities>): void {
-    const replacements = entry.recoveryReplacements;
-    if (!replacements) return;
-    entry.recoveryReplacements = undefined;
-    for (const { previous, current } of replacements) {
-      if (sessionsById.get(current.remoteSessionId) === current) {
-        sessionsById.delete(current.remoteSessionId);
-      }
-      entry.sessions.delete(current.remoteSessionId);
-      previous.state = "disconnected";
-      previous.sourceAvailability = "offline";
-      sessionsById.set(previous.remoteSessionId, previous);
-      entry.sessions.add(previous.remoteSessionId);
-    }
+  function cancelReplacement(entry: ConnectionEntry<TServices, TCapabilities>): void {
+    // Controller 首个快照可能一直等旧 RPC。先撤销 canCommit，再取消本次等待；旧 owner 从未摘除，
+    // 不需要按快照回填，也就不会在显式 detach 后复活已释放的 session。
+    const replacement = entry.replacement;
+    entry.replacement = undefined;
+    replacement?.controller.abort();
+  }
+
+  function ownsSource(entry: ConnectionEntry<TServices, TCapabilities>): boolean {
+    return !disposed && !entry.disposed && entriesByKey.get(entry.key) === entry &&
+      (!entry.sourceServerId || entriesBySourceServerId.get(entry.sourceServerId) === entry);
   }
 
   function listDisconnectedSessions(
@@ -507,13 +523,15 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     current: LogicalSession<TServices, TCapabilities>,
     transitionEpoch: number,
   ): boolean {
+    const replacement = entry.replacement;
     return (
-      !entry.disposed &&
-      entriesByKey.get(entry.key) === entry &&
+      ownsSource(entry) &&
       entry.transitionEpoch === transitionEpoch &&
       entry.state === "online" &&
-      sessionsById.get(current.remoteSessionId) === current &&
-      entry.recoveryReplacements?.some((replacement) => replacement.current === current) === true
+      entry.handle?.services === entry.onlineServices &&
+      replacement?.current === current &&
+      sessionsById.get(replacement.previous.remoteSessionId) === replacement.previous &&
+      replacement.previous.generation + 1 === current.generation
     );
   }
 
@@ -559,10 +577,11 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       return state.releaseInFlight;
     }
     state.pendingReleaseGeneration = undefined;
+    const context = state.context;
     const release = options
-      .releaseWorkspace(entry.handle.services, state.context)
+      .releaseWorkspace(entry.handle.services, context)
       .catch((error) => {
-        options.onWorkspaceReleaseError?.(state.context, error);
+        options.onWorkspaceReleaseError?.(context, error);
         throw error;
       })
       .finally(() => {
@@ -570,7 +589,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
           state.releaseInFlight = undefined;
         }
         if (
-          state.generation === generation &&
+          entry.workspaceRuntimeByKey.get(workspaceKey) === state &&
           !state.pendingReleaseGeneration &&
           !Array.from(sessionsById.values()).some((candidate) =>
             sessionOwnsWorkspace(candidate, entry, workspaceKey),
@@ -608,6 +627,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     if (!state || state.generation !== workspaceGeneration) {
       return undefined;
     }
+    state.context = { ...state.context, remoteSessionId: params.remoteSessionId };
     if ((entry.runningTaskCountByWorkspaceKey.get(workspaceKey) ?? 0) > 0) {
       state.pendingReleaseGeneration = workspaceGeneration;
       return undefined;
@@ -623,7 +643,11 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
 
   async function waitWithAbort<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
     if (!signal) return await operation;
-    if (signal.aborted) throw abortError();
+    if (signal.aborted) {
+      // 操作创建时可能同步触发失联；即便不再等待，也要接住已启动操作的迟到拒绝。
+      void operation.catch(() => undefined);
+      throw abortError();
+    }
     let onAbort!: () => void;
     const aborted = new Promise<never>((_resolve, reject) => {
       onAbort = () => reject(abortError());
@@ -640,7 +664,17 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     session: LogicalSession<TServices, TCapabilities>,
     signal?: AbortSignal,
   ): Promise<void> {
+    signal?.throwIfAborted();
     const expectedSessionGeneration = session.generation;
+    const binding = session.cancelBinding;
+    const epoch = session.entry.transitionEpoch;
+    const isCurrent = () =>
+      !session.cancelled && ownsSource(session.entry) && session.entry.state === "online" &&
+      session.entry.transitionEpoch === epoch &&
+      session.entry.handle?.services === session.entry.onlineServices &&
+      (sessionsById.get(session.remoteSessionId) === session || session.entry.replacement?.current === session) &&
+      session.generation === expectedSessionGeneration && session.cancelBinding === binding;
+    if (!isCurrent()) throw new WindowRemoteConnectionUnavailableError(session.remoteSessionId);
     const identityPreparation =
       session.entry.handle &&
       session.sourceServerId &&
@@ -649,8 +683,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       options.prepareWorkspaceIdentity
         ? options.prepareWorkspaceIdentity(session.entry.handle, {
             sourceServerId: session.sourceServerId,
+            remoteSessionId: session.remoteSessionId,
             workspacePath: session.workspacePath,
             stableWorkspaceIdentity: session.workspaceIdentity,
+            ...(session.routeWorkspaceIdentity ? { routeWorkspaceIdentity: session.routeWorkspaceIdentity } : {}),
             ...(signal ? { signal } : {}),
           })
         : null;
@@ -664,11 +700,11 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       session.workspaceReadyState = "pending";
       session.workspaceReady = identityReady.then(
         () => {
-          if (session.generation !== expectedSessionGeneration) throw abortError();
+          if (!isCurrent()) throw abortError();
           session.workspaceReadyState = "ready";
         },
         (error) => {
-          if (session.generation === expectedSessionGeneration) {
+          if (isCurrent()) {
             session.workspaceReadyState = "failed";
           }
           throw error;
@@ -680,21 +716,16 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     const entry = session.entry;
     const existing = entry.workspaceRuntimeByKey.get(workspaceKey);
     const hasOtherOwner = hasOtherWorkspaceOwner(entry, workspaceKey, session.remoteSessionId);
-    const state =
-      existing ??
-      ({
-        context: {
-          workspacePath: session.workspacePath,
-          ...(session.workspaceIdentity ? { workspaceIdentity: session.workspaceIdentity } : {}),
-        },
-        generation: 0,
-      } satisfies WorkspaceRuntimeState);
-    entry.workspaceRuntimeByKey.set(workspaceKey, state);
-    state.context = {
+    const context = {
       workspacePath: session.workspacePath,
       ...(session.workspaceIdentity ? { workspaceIdentity: session.workspaceIdentity } : {}),
     };
-    if (!hasOtherOwner) {
+    const state: WorkspaceRuntimeState = existing ?? { context, generation: 0 };
+    entry.workspaceRuntimeByKey.set(workspaceKey, state);
+    state.context = context;
+    // 两个并发首连都能看到另一个 pending session；首个 runtime 仍必须分配有效代，
+    // 否则 generation=0 会跳过最终释放。同一 owner 原地重绑则沿用已有代，便于失败回滚。
+    if (!existing || (!hasOtherOwner && session.workspaceGeneration !== state.generation)) {
       state.generation += 1;
       // 上一代 release 仍因 running task 等待时，新 logical owner 已重新持有
       // workspace；尚未开始的旧 release 必须失效，不能在 task 归零后误清新 runtime。
@@ -703,19 +734,19 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     session.workspaceGeneration = state.generation;
     session.workspaceReadyState = "pending";
     const releaseToWait = state.releaseInFlight;
-    const ready = Promise.all([identityReady, releaseToWait ?? Promise.resolve()])
+    const workspaceGeneration = state.generation;
+    const ready = waitWithAbort(Promise.all([identityReady, releaseToWait]), signal)
       .then(() => {
         if (
-          sessionsById.get(session.remoteSessionId) !== session ||
-          session.cancelled ||
-          entry.workspaceRuntimeByKey.get(workspaceKey)?.generation !== session.workspaceGeneration
+          !isCurrent() || entry.workspaceRuntimeByKey.get(workspaceKey) !== state ||
+          state.generation !== workspaceGeneration
         ) {
           throw new WindowRemoteConnectCancelledError();
         }
         session.workspaceReadyState = "ready";
       })
       .catch((error) => {
-        session.workspaceReadyState = "failed";
+        if (isCurrent()) session.workspaceReadyState = "failed";
         throw error;
       });
     session.workspaceReady = ready;
@@ -755,7 +786,9 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       return entry.disposePromise;
     }
     entry.disposed = true;
+    cancelReplacement(entry);
     clearIdleTimer(entry);
+    entry.pendingReconnectAttempt = undefined;
     if (entry.replacementRetryTimer) clearTimeout(entry.replacementRetryTimer);
     entry.replacementRetryTimer = undefined;
     failRecovery(entry, new WindowRemoteConnectCancelledError());
@@ -775,6 +808,14 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     entry: ConnectionEntry<TServices, TCapabilities>,
   ): Promise<void> {
     if (entry.disposePromise) return entry.disposePromise;
+    if (entry.state === "disconnected" && entry.sourceServerId && entry.handle && entry.sessions.size > 0) {
+      // Bug 原因：按同一 target 发起手动重连时，resolveEntry 会先登记 provisional entry；
+      // 若这里立即退休 terminal owner，会把仍需 A→B replacement 的 offline logical session
+      // 一并删除，后续新握手即使得到同一 Source 也无法恢复旧 Controller。保留这一条
+      // canonical offline owner 及其 wrapper，待 promoteOrJoinSourceOwner 以新 handle
+      // 接管；Manager 已经摘掉旧物理 connection，接管完成后再由 takeover 统一释放 wrapper。
+      return;
+    }
     // Bug 原因：自动恢复的旧 entry 在手动重连抢占 connection key 后只是 return，
     // 旧 handle 上的 Manager state/reconnect 订阅永不释放。这里只回收失去 owner 的 transport
     // wrapper。旧 logical session 已经不可路由，必须在新 owner 接管时同步退休；否则每轮
@@ -793,9 +834,12 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       entry.sessions.delete(remoteSessionId);
     }
     entry.disposed = true;
+    cancelReplacement(entry);
     clearIdleTimer(entry);
+    entry.pendingReconnectAttempt = undefined;
     if (entry.replacementRetryTimer) clearTimeout(entry.replacementRetryTimer);
     entry.replacementRetryTimer = undefined;
+    removeEntryOwners(entry);
     // Bug 原因：abort 只取消 transport，不能结束 connect 对 recoveryReady 的等待。
     // 旧 entry 被抢占后不再收到恢复事件，必须在释放订阅前主动拒绝其等待者。
     failRecovery(entry, new WindowRemoteConnectCancelledError());
@@ -816,6 +860,9 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     // 耗尽预算后还会提前放行 recovery waiter。close 必须撤销旧 transport 的逻辑重试。
     if (entry.replacementRetryTimer) clearTimeout(entry.replacementRetryTimer);
     entry.replacementRetryTimer = undefined;
+    // Bug 原因：逻辑换代期间收到 reconnect 后，当前物理连接又关闭时，旧 reconnect 记录不能在
+    // 下一次 retry flight 收口后复活已失效的 owner；close 是新的 transport epoch，必须清掉 pending。
+    entry.pendingReconnectAttempt = undefined;
     if (entry.disposed || entry.state === "closing") return;
     if (entry.state === "disconnected") {
       if (entry.closePhase === "recovering" && event.recoverable !== false) {
@@ -838,22 +885,12 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       return;
     }
     entry.transitionEpoch += 1;
-    const hadRecoveryReplacement = Boolean(entry.recoveryReplacements?.length);
-    if (hadRecoveryReplacement) {
-      rollbackRecoveryReplacements(entry);
-    }
-    if (
-      (entry.state === "connecting" || hadRecoveryReplacement || Boolean(entry.recoveryReady)) &&
-      event.recoverable === false
-    ) {
-      // Bug 原因：恢复换代已经先发布了 provisional session id，终态 close 若直接沿用它，
-      // Renderer 会收到一个从未完成连接的幽灵 id；同时 recoveryReady 无人 reject，join 永久等待。
-      // 终态到达时先恢复上一代 logical session，再拒绝 recovery flight 并广播真实离线 owner。
-      failRecovery(entry, createRecoveryFailure(entry, event));
-    }
     entry.state = "disconnected";
-    options.onConnectionChanged?.();
+    entry.onlineServices = undefined;
     entry.closePhase = event.recoverable === true ? "recovering" : "terminal";
+    cancelReplacement(entry);
+    // 未标 recoverable 的关闭也必须拒绝等待者，否则旧 recoveryReady 将永久悬空。
+    if (entry.closePhase === "terminal") failRecovery(entry, createRecoveryFailure(entry, event));
     entry.lastRecoveryAttemptNotified = event.recoveryAttempt;
     if (entry.closePhase === "recovering") beginRecovery(entry);
     clearIdleTimer(entry);
@@ -862,11 +899,18 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     }
     for (const remoteSessionId of entry.sessions) {
       const session = sessionsById.get(remoteSessionId);
-      if (!session || pendingSessionsByRequestId.get(session.requestId) === session) continue;
+      if (!session || session.entry !== entry) continue;
+      if (pendingSessionsByRequestId.get(session.requestId) === session) {
+        // 首连/准入还在旧服务上等待，不能跨代继续执行，更不能让旧 IO 卡住取消。
+        session.rejectCancellation(new WindowRemoteConnectCancelledError());
+        continue;
+      }
+      session.cancelBinding?.();
       session.state = "disconnected";
       session.sourceAvailability = "offline";
-      options.onSessionClosed?.({ remoteSessionId, ...event });
     }
+    options.onConnectionChanged?.();
+    notifyEntrySessionsClosed(entry, event);
   }
 
   async function replaceDisconnectedSessions(
@@ -881,8 +925,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     const transitionEpoch = entry.transitionEpoch;
     // 物理 Source 已经恢复；logical replacement 的失败只属于对应 workspace，不能把
     // 已提交 sibling 的共享 transport 再标回 disconnected。
-    entry.state = "online";
-    entriesByKey.set(entry.key, entry);
+    const services = entry.handle.services;
     const disconnectedSessions = listDisconnectedSessions(entry);
     let firstReplacementError: unknown;
     let hasReplacementError = false;
@@ -915,13 +958,12 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         rejectCancellation: () => undefined,
         cancellation: new Promise<never>(() => undefined),
       };
-      entry.recoveryReplacements = [{ previous, current }];
-      entry.sessions.delete(previous.remoteSessionId);
-      sessionsById.delete(previous.remoteSessionId);
-      sessionsById.set(current.remoteSessionId, current);
-      entry.sessions.add(current.remoteSessionId);
+      // 交接前 Controller 和 Main 仍按 previous 路由。只在 commit 时原子替换两张索引，
+      // 避免查询绕过离线投影，也避免 detach 旧 id 时留下一个无人持有的候选。
+      const controller = new AbortController();
+      entry.replacement = { previous, current, controller };
       try {
-        await prepareWorkspaceRuntime(current);
+        await prepareWorkspaceRuntime(current, controller.signal);
         if (!isCurrentRecoveryReplacement(entry, current, transitionEpoch)) {
           throw new WindowRemoteConnectionTransitionStaleError();
         }
@@ -929,20 +971,25 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
           if (!isCurrentRecoveryReplacement(entry, current, transitionEpoch)) {
             return false;
           }
+          sessionsById.delete(previous.remoteSessionId);
+          entry.sessions.delete(previous.remoteSessionId);
+          sessionsById.set(current.remoteSessionId, current);
+          entry.sessions.add(current.remoteSessionId);
           current.state = "online";
           current.sourceAvailability = "online";
           // 当前 workspace 的外部 owner 已提交；后续 sibling 失败不得再回滚本 generation。
-          entry.recoveryReplacements = undefined;
+          entry.replacement = undefined;
           return true;
         };
         if (options.onSessionReconnected) {
-          await options.onSessionReconnected({
+          const delivery = options.onSessionReconnected({
             previous: toSessionSnapshot(previous),
             current: toSessionSnapshot(current),
-            services: entry.handle.services,
+            services,
             isCurrent: () => isCurrentRecoveryReplacement(entry, current, transitionEpoch),
             commit,
           });
+          await waitWithAbort(Promise.resolve(delivery), controller.signal);
         } else {
           commit();
         }
@@ -950,17 +997,22 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
           sessionsById.get(current.remoteSessionId) !== current ||
           current.state !== "online" ||
           current.sourceAvailability !== "online" ||
-          entry.recoveryReplacements !== undefined
+          entry.replacement !== undefined
         ) {
-          throw new WindowRemoteConnectionTransitionStaleError();
+          throw new WindowRemoteConnectionUnavailableError(current.remoteSessionId);
         }
       } catch (error) {
-        rollbackRecoveryReplacements(entry);
+        if (entry.replacement?.current === current) cancelReplacement(entry);
+        // 挂回期间最后一个使用者可按旧 id 关闭项目；已摘下的这一项不再回滚，也不阻塞兄弟项。
+        if (
+          !entry.disposed && entry.state === "online" && entry.transitionEpoch === transitionEpoch &&
+          !sessionsById.has(previous.remoteSessionId) && !sessionsById.has(current.remoteSessionId)
+        ) continue;
         if (
           sessionsById.get(current.remoteSessionId) === current &&
           current.state === "online" &&
           current.sourceAvailability === "online" &&
-          entry.recoveryReplacements === undefined
+          entry.replacement === undefined
         ) {
           // commit 是不可逆边界；提交后的旁路日志/通知异常只能上报，不能把已经对外发布的
           // generation 再塞回 rollback 路径。
@@ -982,7 +1034,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         hasReplacementError = true;
       }
     }
-    if (hasReplacementError) throw firstReplacementError;
+    if (!ownsSource(entry) || entry.transitionEpoch !== transitionEpoch || entry.state !== "online") {
+      throw new WindowRemoteConnectionTransitionStaleError();
+    }
+    if (hasReplacementError && listDisconnectedSessions(entry).length) throw firstReplacementError;
     completeRecovery(entry);
   }
 
@@ -1018,12 +1073,14 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     }
     if (entry.replacementRetryTimer) clearTimeout(entry.replacementRetryTimer);
     const retryEpoch = entry.transitionEpoch;
-    entry.replacementRetryTimer = setTimeout(() => {
-      // 迟到回调只属于安排时仍在线的 transport；先校验，避免摘掉新 epoch 的 timer。
-      if (entry.state !== "online" || entry.transitionEpoch !== retryEpoch) return;
+    const timer = setTimeout(() => {
+      // 同一 epoch 也可能已取消并重排 retry，旧回调不得摘走新 timer。
+      if (entry.replacementRetryTimer !== timer || !ownsSource(entry) ||
+          entry.state !== "online" || entry.transitionEpoch !== retryEpoch) return;
       entry.replacementRetryTimer = undefined;
       handleConnectionReconnected(entry, attempt + 1);
     }, delay);
+    entry.replacementRetryTimer = timer;
   }
 
   function handleConnectionReconnected(
@@ -1031,37 +1088,86 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     attempt = 0,
   ): void {
     if (
-      entry.reconnectFlight ||
       entry.disposed ||
       (entry.state !== "disconnected" && entry.state !== "online")
-    )
+    ) {
+      // terminal close/dispose 已经夺回 owner；迟到 reconnect 不能在下一轮复活它。
+      entry.pendingReconnectAttempt = undefined;
       return;
+    }
     const currentOwner = entriesByKey.get(entry.key);
-    if (currentOwner && currentOwner !== entry) {
-      // Bug 原因：自动 retry 与用户手动重连可能共享 Manager 的新 connection。迟到的旧 entry
-      // 曾无条件 set 回 connection key，制造两个 online logical session 并互相 dispose。
-      // connection key 已有新 owner 时，旧恢复 flight 必须失效，交给 Host 清理离线 session。
+    if ((currentOwner && currentOwner !== entry) ||
+        (entry.sourceServerId && entriesBySourceServerId.get(entry.sourceServerId) !== entry)) {
+      // Profile 与 Source 两层均须仍归本 entry；旧线路不能反向抢回已换代的 Source。
       void disposeSupersededEntryTransport(entry);
       return;
     }
+    if (!entry.handle || disposed) return;
+    if (entry.sourceServerId && options.resolveSourceServerId?.(entry.handle) !== entry.sourceServerId) {
+      handleConnectionClosed(entry, { exitCode: null, signal: null, recoverable: false });
+      return;
+    }
+    if (attempt === 0 && entry.state === "online") {
+      // Manager 按 Source 发布、close 按 Profile 投递。线路切换漏掉 close 时也要先失效旧 scope。
+      if (entry.onlineServices === entry.handle.services) return;
+      handleConnectionClosed(entry, { exitCode: null, signal: null, recoverable: true });
+      if (entry.disposed) return;
+    }
+    if (entry.reconnectFlight) {
+      // Bug 原因：replacement 在途时第二个 physical reconnect 曾直接 return，导致新 services
+      // 没有对应的 logical replacement。只保留最小 attempt（物理 reconnect 优先于旧 retry），
+      // 等当前 flight 收口后串行补跑，绝不并发两个共享 rollback 状态机。
+      entry.pendingReconnectAttempt =
+        entry.pendingReconnectAttempt === undefined
+          ? attempt
+          : Math.min(entry.pendingReconnectAttempt, attempt);
+      return;
+    }
+    if (entry.replacementRetryTimer) {
+      clearTimeout(entry.replacementRetryTimer);
+      entry.replacementRetryTimer = undefined;
+    }
+    entriesByKey.set(entry.key, entry);
     if (entry.closePhase === "terminal") {
       // 新物理连接到达后，旧终态失败不能污染新线路的 join；挂回完成前用新屏障等待。
       entry.closePhase = "recovering";
       beginRecovery(entry);
     }
+    // 物理上线与通知同一同步段生效；紧接着到达的 close 必须推进 epoch，而非被当作重复进度。
+    entry.onlineServices = entry.handle.services;
+    entry.state = "online";
     let shouldRetry = false;
     let retryError: unknown;
-    const flight = replaceDisconnectedSessions(entry)
+    const epoch = entry.transitionEpoch;
+    // 先登记 flight，再进入能同步触发断线通知的目录准备，防止重入启动第二个交接。
+    const flight = Promise.resolve().then(() => {
+      if (ownsSource(entry) && entry.transitionEpoch === epoch) return replaceDisconnectedSessions(entry);
+    })
       .catch((error) => {
+        if (error instanceof WindowRemoteConnectionTransitionStaleError || !ownsSource(entry) ||
+            entry.transitionEpoch !== epoch) return;
         options.onSessionReconnectError?.(error);
-        shouldRetry =
-          !(error instanceof WindowRemoteConnectionTransitionStaleError) &&
-          listDisconnectedSessions(entry).length > 0;
+        shouldRetry = true;
         retryError = error;
       })
       .finally(() => {
-        if (entry.reconnectFlight === flight) entry.reconnectFlight = undefined;
-        if (shouldRetry) scheduleLogicalReplacementRetry(entry, attempt, retryError);
+        if (entry.reconnectFlight !== flight) return;
+        entry.reconnectFlight = undefined;
+        const pendingAttempt = entry.pendingReconnectAttempt;
+        entry.pendingReconnectAttempt = undefined;
+        if (
+          pendingAttempt !== undefined &&
+          !entry.disposed &&
+          entriesByKey.get(entry.key) === entry &&
+          (entry.state === "disconnected" || entry.state === "online")
+        ) {
+          // 上轮提交或撤销后再处理最新 transport，旧候选没有提交资格。
+          handleConnectionReconnected(entry, pendingAttempt);
+          return;
+        }
+        if (!shouldRetry || !ownsSource(entry) || entry.transitionEpoch !== epoch) return;
+        if (listDisconnectedSessions(entry).length === 0) completeRecovery(entry);
+        else scheduleLogicalReplacementRetry(entry, attempt, retryError);
       });
     entry.reconnectFlight = flight;
   }
@@ -1086,7 +1192,6 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       transitionEpoch: 0,
       closePhase: "none",
       idleReason: "wsl-host-idle",
-      workspaceKeys: new Set(),
       runningTaskCountByWorkspaceKey: new Map(),
       workspaceRuntimeByKey: new Map(),
     };
@@ -1121,6 +1226,11 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
           ? await promoteOrJoinSourceOwner(entry, handle, sourceServerId)
           : entry;
         if (sourceOwner !== entry) return handle;
+        // 等待 Source 归属期间最后一个连接请求可能已取消，不能重新订阅已释放的 handle。
+        if (disposed || entry.disposed || entriesByKey.get(entry.key) !== entry || abortController.signal.aborted) {
+          await disposeEntry(entry);
+          throw new WindowRemoteConnectCancelledError();
+        }
         entry.target = handle.reusedConnectionTarget ?? entry.target;
         entry.state = "online";
         subscribeEntryHandle(entry, handle);
@@ -1268,13 +1378,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       // 当权威值返回；随后 bind 把它改写成 stable，两条 session 同 key，findSessionForWorkspace 多解。
       applyStableWorkspaceIdentity(session, sourceServerId);
     }
-    if (!session.workspaceKey) {
-      const initialWorkspaceKey = params.workspaceIdentity?.trim() || params.workspacePath;
-      if (initialWorkspaceKey) {
-        initialEntry.workspaceKeys.add(initialWorkspaceKey);
-        session.workspaceKey = initialWorkspaceKey;
-      }
-    }
+    session.workspaceKey ??= session.workspaceIdentity?.trim() || session.workspacePath;
     sessionsById.set(remoteSessionId, session);
     pendingSessionsByRequestId.set(params.requestId, session);
     const preparationController = new AbortController();
@@ -1295,6 +1399,16 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         await Promise.race([entry.recoveryReady, cancellation]);
       }
       if (entry.recoveryFailure) throw entry.recoveryFailure;
+      // stable identity 指定的是执行环境而不是迁移提示。不同 Profile 可以汇合，但不能反向
+      // 把其它 Source 的同名目录改写成本次握手结果，再发起远端目录 IO。
+      const requestedIdentity = params.workspaceIdentity?.trim();
+      if (!ownsSource(entry) || entry.transitionEpoch !== transitionEpoch || entry.state !== "online" ||
+          (admission && entry.handle?.services !== admission.services) ||
+          (entry.target.kind !== "server" && requestedIdentity &&
+            parseRemoteWorkspaceIdentity(requestedIdentity)?.kind === "server" &&
+            requestedIdentity !== session.workspaceIdentity?.trim())) {
+        throw new WindowRemoteConnectionUnavailableError(remoteSessionId);
+      }
       await Promise.race([
         prepareWorkspaceRuntime(session, preparationController.signal),
         cancellation,
@@ -1327,7 +1441,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
                     candidate.sourceServerId === session.sourceServerId)) &&
                 candidate.workspaceKey === session.workspaceKey &&
                 candidate.workspacePath === session.workspacePath &&
-                candidate.workspaceIdentity === session.workspaceIdentity &&
+                candidate.workspaceIdentity?.trim() === session.workspaceIdentity?.trim() &&
+                // 另一首连可能仍在等待自身准入；不能把即将被取消的 provisional id 返回给后来者。
+                pendingSessionsByRequestId.get(candidate.requestId) !== candidate &&
+                !candidate.cancelBinding && !candidate.entry.disposed &&
                 candidate.state === "online" &&
                 candidate.sourceAvailability === "online" &&
                 // Bug 原因：entry online 会先把 logical session 标成 online，但 workspace identity
@@ -1379,6 +1496,11 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         entry.sessions.delete(remoteSessionId);
         session.state = "failed";
         session.sourceAvailability = "offline";
+        // 目录准备或最后一道准入失败也会丢失最后一个 owner，走与主动 detach 相同的释放路径。
+        void requestWorkspaceRelease(session)?.catch(() => undefined);
+        if (entry.sessions.size === 0 && entry.target.kind === "wsl" && !shouldKeepConnectionAlive(entry)) {
+          scheduleWslIdleDispose(entry, "failed-logical-connect");
+        }
         if (
           entry.sessions.size === 0 &&
           !shouldKeepConnectionAlive(entry) &&
@@ -1461,6 +1583,20 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     if (!session) {
       throw new Error(`未找到远程 logical session，remoteSessionId=${params.remoteSessionId}`);
     }
+    if (disposed || session.entry.disposed || session.state !== "online" || session.entry.state !== "online") {
+      throw new WindowRemoteConnectionUnavailableError(params.remoteSessionId);
+    }
+    params.signal?.throwIfAborted();
+    const workspaceIdentity = session.sourceServerId
+      ? buildServerRemoteWorkspaceIdentity({ serverId: session.sourceServerId, workspacePath: params.workspacePath })
+      : params.workspaceIdentity;
+    if (session.target.kind !== "server" &&
+        parseRemoteWorkspaceIdentity(params.workspaceIdentity.trim())?.kind === "server" &&
+        params.workspaceIdentity.trim() !== workspaceIdentity.trim()) {
+      throw new WindowRemoteConnectionUnavailableError(params.remoteSessionId);
+    }
+    // 下一次 bind 的回滚点必须是最后一次已提交绑定，不能是仍在等待 IO 的上一份草稿。
+    session.cancelBinding?.();
     const previousOwnership = {
       entry: session.entry,
       remoteSessionId: session.remoteSessionId,
@@ -1480,56 +1616,49 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     };
     session.workspacePath = params.workspacePath;
     session.routeWorkspaceIdentity = params.routeWorkspaceIdentity ?? params.workspaceIdentity;
-    session.workspaceIdentity = session.sourceServerId
-      ? buildServerRemoteWorkspaceIdentity({
-          serverId: session.sourceServerId,
-          workspacePath: params.workspacePath,
-        })
-      : params.workspaceIdentity;
+    session.workspaceIdentity = workspaceIdentity;
     session.workspacePurpose = params.workspacePurpose ?? session.workspacePurpose;
     session.generation += 1;
-    // Bug 原因：managed Source 会把 params 中的 route identity 换成 stable identity，
-    // workspaceKey 若仍从原参数取值，session 就会同时持有两个身份源。
-    session.workspaceKey = session.workspaceIdentity.trim() || params.workspacePath;
-    session.entry.workspaceKeys.add(session.workspaceKey);
-    const nextWorkspaceKey = session.workspaceKey;
-    const ready = prepareWorkspaceRuntime(session, params.signal);
-    return ready.then(
-      () => {
-        if (previousOwnership.workspaceKey !== nextWorkspaceKey) {
-          const release = requestWorkspaceRelease(previousOwnership);
-          void release?.catch(() => undefined);
-        }
-      },
-      (error) => {
-        const failedOwnership = {
-          entry: session.entry,
-          remoteSessionId: session.remoteSessionId,
-          workspaceKey: nextWorkspaceKey,
-          workspaceGeneration: session.workspaceGeneration,
-        };
-        session.workspacePath = previousSession.workspacePath;
-        session.routeWorkspaceIdentity = previousSession.routeWorkspaceIdentity;
-        session.workspaceIdentity = previousSession.workspaceIdentity;
-        session.workspacePurpose = previousSession.workspacePurpose;
-        session.generation = previousSession.generation;
-        session.workspaceKey = previousSession.workspaceKey;
-        session.workspaceGeneration = previousSession.workspaceGeneration;
-        session.workspaceReady = previousSession.workspaceReady;
-        session.workspaceReadyState = previousSession.workspaceReadyState;
-        if (
-          nextWorkspaceKey &&
-          !Array.from(sessionsById.values()).some(
-            (candidate) => candidate !== session && candidate.workspaceKey === nextWorkspaceKey,
-          )
-        ) {
-          session.entry.workspaceKeys.delete(nextWorkspaceKey);
-        }
-        const release = requestWorkspaceRelease(failedOwnership);
-        void release?.catch(() => undefined);
-        throw error;
-      },
-    );
+    // 只用 Host 已确认的稳定身份做键，route 身份只随本次准备请求传递。
+    session.workspaceKey = resolveWorkspaceKey({ workspacePath: params.workspacePath, workspaceIdentity });
+    const changedWorkspace = previousOwnership.workspaceKey !== session.workspaceKey;
+    if (changedWorkspace) session.workspaceGeneration = undefined;
+    const controller = new AbortController();
+    const signal = params.signal ? AbortSignal.any([params.signal, controller.signal]) : controller.signal;
+    const rollback = (): void => {
+      if (session.cancelBinding !== rollback) return;
+      const failedOwnership = {
+        entry: session.entry,
+        remoteSessionId: session.remoteSessionId,
+        workspaceKey: session.workspaceKey,
+        workspaceGeneration: session.workspaceGeneration,
+      };
+      session.cancelBinding = undefined;
+      Object.assign(session, previousSession);
+      // 回滚到同一目录时原 owner 仍在；不能以失败请求的名义释放恢复后的 runtime。
+      if (changedWorkspace) void requestWorkspaceRelease(failedOwnership)?.catch(() => undefined);
+      controller.abort();
+    };
+    session.cancelBinding = rollback;
+    let ready: Promise<void>;
+    try {
+      ready = prepareWorkspaceRuntime(session, signal);
+    } catch (error) {
+      rollback();
+      throw error;
+    }
+    return ready.then(() => {
+      if (session.cancelBinding !== rollback || sessionsById.get(session.remoteSessionId) !== session) {
+        throw abortError();
+      }
+      signal.throwIfAborted();
+      session.cancelBinding = undefined;
+      if (changedWorkspace) void requestWorkspaceRelease(previousOwnership)?.catch(() => undefined);
+    }).catch((error) => {
+      // 旧请求迟到时 rollback 已失权，不能覆盖后继请求的身份、就绪状态或代号。
+      rollback();
+      throw error;
+    });
   }
 
   function resolveScopedHandle(
@@ -1544,13 +1673,18 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     }
     if (
       session.workspacePath !== scope.workspacePath ||
-      session.workspaceIdentity !== scope.workspaceIdentity
+      session.workspaceIdentity?.trim() !== scope.workspaceIdentity.trim() ||
+      (scope.sourceServerId !== undefined && scope.sourceServerId !== session.sourceServerId)
     ) {
       throw new Error(
         `远程 attachment scope 与 logical session 不匹配，remoteSessionId=${scope.remoteSessionId}`,
       );
     }
     if (
+      !ownsSource(session.entry) || session.entry.state !== "online" ||
+      session.entry.handle?.services !== session.entry.onlineServices ||
+      pendingSessionsByRequestId.get(session.requestId) === session ||
+      !session.entry.sessions.has(session.remoteSessionId) || session.cancelBinding ||
       session.state !== "online" ||
       session.sourceAvailability !== "online" ||
       session.workspaceReadyState !== "ready" ||
@@ -1571,18 +1705,24 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
 
   async function disposeSession(remoteSessionId: string): Promise<void> {
     const session = sessionsById.get(remoteSessionId);
-    if (!session) {
+    if (!session) return;
+    if (pendingSessionsByRequestId.get(session.requestId) === session) {
+      cancelConnect(session.requestId);
       return;
     }
-    sessionsById.delete(remoteSessionId);
-    pendingSessionsByRequestId.delete(session.requestId);
-    session.entry.sessions.delete(remoteSessionId);
-    const workspaceRelease = requestWorkspaceRelease({
-      entry: session.entry,
-      remoteSessionId,
-      workspaceKey: session.workspaceKey,
-      workspaceGeneration: session.workspaceGeneration,
-    });
+    // 已完成请求的 requestId 可以被重新使用，不能删除另一条正在连接的请求。
+    session.cancelBinding?.();
+    sessionsById.delete(session.remoteSessionId);
+    session.entry.sessions.delete(session.remoteSessionId);
+    const entry = session.entry;
+    if (entry.replacement?.previous === session) cancelReplacement(entry);
+    // 最后一个待补挂目录在退避期间被关闭时，不能让健康 sibling 继续等一个空重试。
+    if (entry.replacementRetryTimer && entry.state === "online" && !listDisconnectedSessions(entry).length) {
+      clearTimeout(entry.replacementRetryTimer);
+      entry.replacementRetryTimer = undefined;
+      completeRecovery(entry);
+    }
+    const workspaceRelease = requestWorkspaceRelease(session);
     if (session.entry.sessions.size === 0) {
       if (shouldKeepConnectionAlive(session.entry)) {
         // Bug 原因：把“物理 Source 常驻”误当成“logical wrapper 常驻”，关最后 tab
@@ -1603,7 +1743,8 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
 
   function getOnlineSource(sourceServerId: string) {
     const entry = entriesBySourceServerId.get(sourceServerId);
-    return entry && !entry.disposed && entry.state === "online" ? entry.handle : undefined;
+    return entry && ownsSource(entry) && entry.state === "online" &&
+      entry.handle?.services === entry.onlineServices ? entry.handle : undefined;
   }
 
   return {
@@ -1619,16 +1760,17 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         if (current) return { sourceServerId: params.existingSourceServerId, handle: current };
       }
       const entry = resolveEntry({ ...params, key: buildConnectionKey(params.target) });
+      const epoch = entry.transitionEpoch;
       await entry.ready;
       const owner = entry.sourceServerId
         ? entriesBySourceServerId.get(entry.sourceServerId)
         : entry;
       if (
-        !owner ||
-        owner.disposed ||
-        owner.state !== "online" ||
-        !owner.sourceServerId ||
-        !owner.handle
+        !owner || !ownsSource(owner) || entriesByKey.get(entry.key) !== owner ||
+        (owner === entry && epoch !== entry.transitionEpoch) ||
+        (params.existingSourceServerId && owner.sourceServerId !== params.existingSourceServerId) ||
+        owner.state !== "online" || !owner.sourceServerId || !owner.handle ||
+        owner.handle.services !== owner.onlineServices
       )
         throw new WindowRemoteConnectionUnavailableError("host-connection");
       return { sourceServerId: owner.sourceServerId, handle: owner.handle };
@@ -1679,20 +1821,27 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
      * 供窗口级事实广播给每个远程 Host，例如动态工作流的用户选择（launch.md「The user's choice」）。
      */
     listReadyConnections(): Array<{ target: RemoteTarget; services: TServices }> {
-      return Array.from(entriesByKey.values()).flatMap((entry) =>
-        entry.handle && !entry.disposed
+      // 多个 Profile 可映射到同一 Source；断线期间不能向旧 services 广播，也不能按 alias 重复投递。
+      return Array.from(new Set(entriesByKey.values())).flatMap((entry) =>
+        entry.handle && ownsSource(entry) && entry.state === "online" &&
+        entry.handle.services === entry.onlineServices
           ? [{ target: entry.target, services: entry.handle.services }]
           : [],
       );
     },
-    findSessionForWorkspace(params: {
-      workspacePath: string;
-      workspaceIdentity?: string;
-    }): WindowRemoteLogicalSessionSnapshot | null {
+    findSessionForWorkspace(params: RemoteWorkspaceContext): WindowRemoteLogicalSessionSnapshot | null {
+      const identity = params.workspaceIdentity?.trim();
+      const remoteSessionId = params.remoteSessionId?.trim();
+      // 本机裸路径不能误中正在选目录的远端连接；指定连接代时绝不能借用同身份的新连接。
+      if (!identity && !remoteSessionId) return null;
       const matches = Array.from(sessionsById.values()).filter(
         (session) =>
+          (!remoteSessionId || session.remoteSessionId === remoteSessionId) &&
           session.workspacePath === params.workspacePath &&
-          session.workspaceIdentity === params.workspaceIdentity,
+          (!identity || session.workspaceIdentity?.trim() === identity) &&
+          !session.cancelBinding && !session.entry.disposed &&
+          pendingSessionsByRequestId.get(session.requestId) !== session &&
+          (session.state === "disconnected" || session.workspaceReadyState === "ready"),
       );
       const onlineMatches = matches.filter(
         (session) => session.state === "online" && session.sourceAvailability === "online",
@@ -1711,33 +1860,31 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         logicalSessionCount: sessionsById.size,
       };
     },
-    setWorkspaceRunningTaskCount(params: {
-      workspacePath: string;
-      workspaceIdentity?: string;
-      runningTaskCount: number;
-    }): void {
-      const workspaceKey = params.workspaceIdentity?.trim() || params.workspacePath;
-      // 同一 Source entry 可能被多条 route alias 引用；workspace 生命周期副作用只执行一次。
-      for (const entry of new Set(entriesByKey.values())) {
-        if (entry.target.kind !== "wsl" || !entry.workspaceKeys.has(workspaceKey)) {
-          continue;
+    setWorkspaceRunningTaskCount(params: RemoteWorkspaceContext & { runningTaskCount: number }): void {
+      const workspaceKey = resolveWorkspaceKey(params);
+      const remoteSessionId = params.remoteSessionId?.trim();
+      // 只认已准备的 runtime（包含等待任务归零的最后一个 owner），不能拿历史 route 或
+      // 另一台 WSL 的同名路径更新计数。多条 alias 仍只处理一次，缺少路由且有多解时不猜。
+      const owners = Array.from(new Set(entriesByKey.values())).filter((entry) => {
+        const state = entry.workspaceRuntimeByKey.get(workspaceKey);
+        if (!state || state.context.workspacePath !== params.workspacePath) return false;
+        if (!remoteSessionId || state.context.remoteSessionId === remoteSessionId) return true;
+        const session = sessionsById.get(remoteSessionId);
+        return session && sessionOwnsWorkspace(session, entry, workspaceKey);
+      });
+      const entry = owners.length === 1 ? owners[0] : undefined;
+      if (!entry) return;
+      if (params.runningTaskCount > 0) {
+        entry.runningTaskCountByWorkspaceKey.set(workspaceKey, params.runningTaskCount);
+        clearIdleTimer(entry);
+      } else {
+        entry.runningTaskCountByWorkspaceKey.delete(workspaceKey);
+        const state = entry.workspaceRuntimeByKey.get(workspaceKey);
+        if (state?.pendingReleaseGeneration) {
+          void startWorkspaceRelease(entry, workspaceKey, state, state.pendingReleaseGeneration)
+            ?.catch(() => undefined);
         }
-        if (params.runningTaskCount > 0) {
-          entry.runningTaskCountByWorkspaceKey.set(workspaceKey, params.runningTaskCount);
-          clearIdleTimer(entry);
-        } else {
-          entry.runningTaskCountByWorkspaceKey.delete(workspaceKey);
-          const state = entry.workspaceRuntimeByKey.get(workspaceKey);
-          if (state?.pendingReleaseGeneration) {
-            void startWorkspaceRelease(
-              entry,
-              workspaceKey,
-              state,
-              state.pendingReleaseGeneration,
-            )?.catch(() => undefined);
-          }
-          scheduleWslIdleDispose(entry, entry.idleReason);
-        }
+        scheduleWslIdleDispose(entry, entry.idleReason);
       }
     },
     async waitForScopedServices(scope: WindowHostAttachmentScope): Promise<TServices> {
@@ -1748,7 +1895,14 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       if (!session) {
         throw new WindowRemoteConnectionUnavailableError(scope.remoteSessionId);
       }
-      await session.workspaceReady;
+      // 即便路径和身份经历 A→B→A 后相同，等待旧准备结果的请求也不能借用新 attachment。
+      const ready = session.workspaceReady;
+      const generation = session.generation;
+      await ready;
+      if (sessionsById.get(scope.remoteSessionId) !== session ||
+          session.generation !== generation || session.workspaceReady !== ready) {
+        throw new WindowRemoteConnectionUnavailableError(scope.remoteSessionId);
+      }
       return resolveScopedServices(scope);
     },
     disposeSession,
@@ -1764,6 +1918,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       for (const entry of entriesByKey.values()) {
         entries.add(entry);
       }
+      for (const session of sessionsById.values()) session.cancelBinding?.();
       sessionsById.clear();
       pendingSessionsByRequestId.clear();
       disposePromise = Promise.all(Array.from(entries, disposeEntry)).then(() => undefined);

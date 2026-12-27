@@ -42,6 +42,7 @@ import {
   type ServerRemoteInfo,
 } from "@zcode/shared";
 import { createHostCapabilityStore, type HostCapabilityStore } from "./hostCapability.js";
+import { CoreUpdateGate } from "./updateIdle.js";
 
 export interface CoreHttpServer {
   host: string;
@@ -52,8 +53,12 @@ export interface CoreHttpServer {
 const WEBSOCKET_DRAIN_TIMEOUT_MS = 250;
 const log = createServiceLogger("server-core");
 
+// 服务停机和 socket error/close 共用一次注销；不能等 WebSocket 排空窗口结束才封新写。
+const detachBySocket = new WeakMap<WebSocket, () => void>();
+
 async function closeWebSocketServer(wss: WebSocketServer): Promise<void> {
   for (const client of wss.clients) {
+    detachBySocket.get(client)?.();
     // HTTP server.close() 不会收敛已经 upgrade 的 WebSocket，活跃 desktop
     // continuous 连接会让 Core 的 shutdown ack 永远发不出去。先发 close frame 给正常
     // 客户端一个短暂排空窗口，再 terminate 兜底，保证 Supervisor 能在预算内释放资源。
@@ -104,6 +109,7 @@ function wrapWebSocket(ws: WebSocket): ISocket {
 function exposeWebSocket(
   ws: WebSocket,
   services: ServiceCollection,
+  updateGate: CoreUpdateGate,
   clientMode: "desktop-continuous" | "web-remote-replayable",
   workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper,
   resourcePeers?: TopicResourcePeers,
@@ -155,6 +161,8 @@ function exposeWebSocket(
     ? createZCodeAgentConnectionScope(
         peer ? peer.wrapAgent(agentService) : agentService,
         connectionContext,
+        // relay 包装器不是执行权威，Web 与 Desktop 必须共享底层 Agent 的写归属。
+        agentService,
       )
     : undefined;
   const overrides = new Map<string, unknown>();
@@ -194,13 +202,26 @@ function exposeWebSocket(
     if (services.getOptional(IManagedWorktreeInventoryService))
       overrides.set(IManagedWorktreeInventoryService.channelName, stub);
   }
-  services.exposeOnChannelServer(server, overrides);
-  socket.onClose(() => {
+  const detach = () => {
+    if (detachBySocket.get(ws) !== detach) return;
+    detachBySocket.delete(ws);
+    if (scope) updateGate.detach(() => scope.dispose());
     peer?.dispose();
     reverseClient?.dispose();
-    void scope?.dispose();
     rawServer.dispose();
-  });
+  };
+  detachBySocket.set(ws, detach);
+  socket.onClose(detach);
+  try {
+    // 更新门仍包住所有业务调用；Task、Session 等转调复用本连接的写权。
+    const guarded = updateGate.guard(server);
+    if (scope && !scope.bindSourceChannels) throw new Error("fault.connection.closed");
+    services.exposeOnChannelServer(scope?.bindSourceChannels?.(guarded) ?? guarded, overrides);
+  } catch (error) {
+    detach();
+    ws.close(1011, "RPC setup failed");
+    throw error;
+  }
 }
 
 export async function createCoreHttpServer(
@@ -213,9 +234,27 @@ export async function createCoreHttpServer(
     hostCapabilityStore?: HostCapabilityStore;
     workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
     topicResourcePeers?: TopicResourcePeers;
+    updateGate?: CoreUpdateGate;
   } = {},
 ): Promise<CoreHttpServer> {
   const app = new Hono();
+  // 嵌入入口也等待连接注销，但没有实际 Agent 探测器时绝不提供空闲证明。
+  const updateGate = options.updateGate ?? new CoreUpdateGate(async () => false, () => true);
+  let closing: Promise<void> | undefined;
+  const open = (ws: WebSocket, mode: "desktop-continuous" | "web-remote-replayable") => {
+    // 请求通过中间件之后、升级完成之前也可能发起停止。
+    if (closing || services.lifecycle !== "open") {
+      ws.close(1001, "Server shutting down");
+      return;
+    }
+    try {
+      exposeWebSocket(ws, services, updateGate, mode, options.workspaceIdentityMapper,
+        mode === "desktop-continuous" ? options.topicResourcePeers : undefined);
+    } catch (error) {
+      log.error("failed to attach Source Server RPC connection", error);
+      ws.close(1011, "RPC setup failed");
+    }
+  };
   const { injectWebSocket, upgradeWebSocket, wss } = createNodeWebSocket({ app });
   const host = options.host ?? "127.0.0.1";
   if (!isLoopbackHost(host)) {
@@ -244,6 +283,7 @@ export async function createCoreHttpServer(
   // 使用与 packages/server 兼容的 TTL 一次性 store，使有效期和消费语义与返回信息一致。
   const capabilities = options.hostCapabilityStore ?? createHostCapabilityStore();
   app.use("*", async (context, next) => {
+    if (closing) return context.json({ error: "Server shutting down" }, 503);
     if (!ingressToken) {
       await next();
       return;
@@ -280,12 +320,7 @@ export async function createCoreHttpServer(
     "/ws",
     upgradeWebSocket(() => ({
       onOpen(_event, socket) {
-        exposeWebSocket(
-          socket.raw as WebSocket,
-          services,
-          "web-remote-replayable",
-          options.workspaceIdentityMapper,
-        );
+        open(socket.raw as WebSocket, "web-remote-replayable");
       },
     })),
   );
@@ -300,37 +335,38 @@ export async function createCoreHttpServer(
     "/ws/host",
     upgradeWebSocket(() => ({
       onOpen(_event, socket) {
-        exposeWebSocket(
-          socket.raw as WebSocket,
-          services,
-          "desktop-continuous",
-          options.workspaceIdentityMapper,
-          options.topicResourcePeers,
-        );
+        open(socket.raw as WebSocket, "desktop-continuous");
       },
     })),
   );
   app.post("/api/rpc-host-capability", (context) => context.json(capabilities.issue()));
-  let resolveListening: (value: { port: number }) => void = () => undefined;
-  const listening = new Promise<{ port: number }>((resolve) => {
-    resolveListening = resolve;
-  });
-  const server = serve({ fetch: app.fetch, hostname: host, port: options.port ?? 0 }, () => {
-    const address = server.address();
-    resolveListening({
-      port: typeof address === "object" && address ? address.port : (options.port ?? 0),
+  const server = serve({ fetch: app.fetch, hostname: host, port: options.port ?? 0 });
+  // listen 失败只有 error、没有 listening。不能让 Core 永远卡在 starting 或上报回退端口 0。
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.once("listening", () => {
+      server.off("error", reject);
+      resolve();
     });
   });
-  injectWebSocket(server);
-  const { port } = await listening;
-  return {
-    host,
-    port,
-    close: async () => {
-      await closeWebSocketServer(wss);
-      await new Promise<void>((resolve, reject) =>
-        server.close((error?: Error) => (error ? reject(error) : resolve())),
-      );
-    },
-  };
+  try {
+    injectWebSocket(server);
+    const address = server.address();
+    if (!address || typeof address === "string" || !address.port) {
+      throw new Error("Source Server listener has no TCP address");
+    }
+    const close = async (): Promise<void> => {
+      updateGate.beginClosing();
+      // 先停止接收新连接，再等待已升级连接和此前已断线的异步注销。任一路失败仍排空其它路径。
+      const httpClosed = new Promise<void>((resolve, reject) => {
+        server.close((error?: Error) => (error ? reject(error) : resolve()));
+      });
+      const outcomes = await Promise.allSettled([httpClosed, closeWebSocketServer(wss), updateGate.drain()]);
+      for (const outcome of outcomes) if (outcome.status === "rejected") throw outcome.reason;
+    };
+    return { host, port: address.port, close: () => (closing ??= close()) };
+  } catch (error) {
+    server.close();
+    throw error;
+  }
 }

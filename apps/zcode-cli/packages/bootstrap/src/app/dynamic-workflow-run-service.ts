@@ -409,6 +409,7 @@ export function createDynamicWorkflowRunService(
   const entryContext: DynamicWorkflowRunEntryContext = {
     deps,
     runs,
+    resuming: new Set<string>(),
     escalations,
     caps,
     assertOpen,
@@ -573,12 +574,14 @@ export function createDynamicWorkflowRunService(
         );
       }
       if (entry.terminal === undefined) await settleOrAbort(entry.settlement, options?.signal);
-      // 停驻项在**等待之后**重新投影：等待期间问题可能已被作答或随取消撤下。
+      // 结算监听器可在等待者醒来前同步 resume 同一 runId。等待绑定的是旧条目的 promise，
+      // 不能用新条目把本次停止投影成 running，也不能捎上新一轮刚停驻的问题。
+      const replaced = runs.get(taskId) !== entry;
       return snapshotOf(
         taskId,
-        runs,
+        replaced ? new Map([[taskId, entry]]) : runs,
         deps.journal,
-        escalations.pendingFor(taskId),
+        replaced ? [] : escalations.pendingFor(taskId),
         defaultConcurrency(),
         runHolesOf(taskId, entry, deps.journal),
       );
@@ -607,7 +610,10 @@ export function createDynamicWorkflowRunService(
       const entry = runs.get(runId);
       // 未知 run（或已结算）没有可中止的东西。返回 false 让上层归一成结构化的 not_found，
       // 而不是报告一次没发生的取消。
-      if (entry === undefined || entry.terminal !== undefined) return false;
+      // abort 先于结算 promise 同步生效；同一轮的第二个发起方不能再认领取消。
+      if (entry === undefined || entry.terminal !== undefined || entry.controller.signal.aborted) {
+        return false;
+      }
       // abort 是 harness 里唯一的「真停止」：中止在飞 ask、kill 子进程，引擎经 stop(initiator)
       // 结算 stopped（已完结 journal 条目保留 → 可 resume）。abort 的 reason 就是 initiator——
       // harness 读 `signal.reason` 决定 stopped(user) 还是 stopped(model)，从此原因落库，

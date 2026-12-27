@@ -13,6 +13,7 @@ import type {
   SessionEvent,
   SessionEventType as SessionEventTypeUnion,
   SessionId,
+  SessionStorePort,
   TraceId,
   TurnId,
 } from "@zcode/contracts";
@@ -50,7 +51,10 @@ import type { SessionConfigSeed } from "../src/zcode-protocol-v4/index.js";
 import { V4CommandExecutor } from "../src/zcode-protocol-v4/commands/executor.js";
 import type { V4SessionRecordView } from "../src/zcode-protocol-v4/commands/types.js";
 import { loadPersistentCommandFacts } from "../src/zcode-protocol-v4/persistent-command-facts.js";
-import { registerCommittedForkBestEffort } from "../src/zcode-protocol/v4-bridge.js";
+import {
+  bindResidentChildBestEffort,
+  registerCommittedForkBestEffort,
+} from "../src/zcode-protocol/v4-bridge.js";
 
 // ── 事件构造（与 conversation-topic-publisher.test.ts 同一套）──
 
@@ -2055,6 +2059,68 @@ describe("订阅与帧调度", () => {
     ]);
   });
 
+  it("终态写失败也排空其回调新登记的写入，后续排空不继承旧失败", async () => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const failure = new Error("terminal persistence failed");
+    const write = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const gateway = new ConversationV4Gateway({
+      sessionExists: () => true,
+      emitWireFrame: () => {},
+      executeCommand: async () => undefined,
+      onHighspeedTurnTerminal: write,
+    });
+    const log = new EventLog();
+    const terminal = (turnId: string) => {
+      gateway.ingest("session-1", log.push(SessionEventType.TurnStarted, { input: turnId }, { turnId }));
+      gateway.ingest("session-1", log.push(SessionEventType.TurnComplete, { duration: 1 }, { turnId }));
+    };
+    try {
+      gateway.ingest("session-1", sessionCreated(log));
+      terminal("turn-1");
+      const settled = vi.fn();
+      const drain = gateway.drainSessionExecution("session-1").then(settled, settled);
+      void first.promise.catch(() => terminal("turn-2"));
+      first.reject(failure);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(settled).not.toHaveBeenCalled();
+      second.resolve();
+      await drain;
+      expect(settled).toHaveBeenCalledWith(failure);
+      await expect(gateway.drainSessionExecution("session-1")).resolves.toBeUndefined();
+    } finally {
+      second.resolve();
+      gateway.dispose();
+    }
+  });
+
+  it("未提交控制帧、raw 缺口和慢端有实际积压时才阻止回收；关闭只摘本连接", async () => {
+    const host = makeHost();
+    const gateway = makeGateway(host);
+    const log = new EventLog();
+    gateway.ingest("session-1", sessionCreated(log));
+    const initial = await gateway.subscribeReserved(subscribeParams());
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(true);
+    expect(initial.commit()).toBe(true);
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(false);
+    const mobile = await gateway.subscribeReserved(subscribeParams({ connectionId: "mobile", clientMode: "web-remote-replayable" }));
+    gateway.setConnectionFlowState({ connectionId: "mobile", state: "saturated" });
+    const before = textDelta(log, "before");
+    gateway.ingest("session-1", textDelta(log, "after"));
+    const drain = gateway.drainSessionExecution("session-1");
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(true);
+    gateway.ingest("session-1", before);
+    await drain;
+    expect(host.frames.map((frame) => frame.subscriptionId)).toEqual([initial.ack.subscriptionId]);
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(true);
+    gateway.setConnectionFlowState({ connectionId: "mobile", state: "closed" });
+    expect(mobile.commit()).toBe(false);
+    expect(gateway.hasConversationSubscribers("session-1")).toBe(true);
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(false);
+    gateway.dispose();
+  });
+
   it("saturated mobile pauses only its connection and drained catches up immediately", async () => {
     const host = makeHost();
     const gateway = makeGateway(host);
@@ -2073,6 +2139,10 @@ describe("订阅与帧调度", () => {
     gateway.setConnectionFlowState({ connectionId: "mobile-b", state: "saturated" });
     gateway.ingest("session-1", textDelta(log, "while-mobile-paused"));
     vi.advanceTimersByTime(REPLAYABLE_WINDOW);
+    await gateway.drainSessionExecution("session-1");
+    // 观察者落后不等于 Worker 有未结算命令，解压后仍须能补齐增量。
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(false);
+    expect(gateway.hasPendingWorkspaceWork()).toBe(false);
 
     expect(host.frames.map((frame) => frame.subscriptionId)).toEqual([desktop.ack.subscriptionId]);
 
@@ -3923,6 +3993,79 @@ describe("v4/command 收口", () => {
     gateway.dispose();
   });
 
+  it("resident child bind 只在 durable child 已物化后走反向握手，失败留下可恢复事实", async () => {
+    const parent = { app: { sessionId: "parent-1" } } as never;
+    const child = { app: { sessionId: "child-1" } };
+    const sessions = new Map([["parent-1", parent], ["child-1", child]]);
+    const requestClient = vi.fn().mockResolvedValue({ bound: true });
+    const connection = new AbortController();
+    const context = {
+      deps: {},
+      logger: { warn: vi.fn() },
+      requestClient,
+      sessions,
+      v4Interactions: { bindOwnerSignal: () => connection.signal },
+    } as never;
+    const bind = () => bindResidentChildBestEffort(
+      context, parent, "child-1", "cmd-child", "binding-1", "selection_side_chat",
+    );
+
+    await expect(bind()).resolves.toBe(true);
+    expect(requestClient).toHaveBeenCalledWith(
+      "session/bindChild",
+      {
+        bindingId: "binding-1",
+        sessionId: "parent-1",
+        childSessionId: "child-1",
+        commandId: "cmd-child",
+        kind: "selection_side_chat",
+      },
+      expect.objectContaining({ parse: expect.any(Function) }),
+      expect.objectContaining({ signal: connection.signal }),
+    );
+    requestClient.mockResolvedValueOnce({ bound: true, unexpected: true });
+    await expect(bind()).resolves.toBe(false);
+    const stale = bind();
+    sessions.set("child-1", { ...child });
+    await expect(stale).resolves.toBe(false);
+    const disconnected = bind();
+    connection.abort();
+    await expect(disconnected).resolves.toBe(false);
+    sessions.delete("child-1");
+    await expect(bind()).resolves.toBe(false);
+    expect(requestClient).toHaveBeenCalledTimes(4);
+    sessions.set("child-1", child);
+
+    const entries: unknown[] = [];
+    const failedRequestClient = vi.fn().mockRejectedValue(new Error("Host bind unavailable"));
+    const failedContext = {
+      deps: { sessionStore: { saveSessionEntry: async (entry: unknown) => entries.push(entry) } },
+      logger: { warn: vi.fn() },
+      requestClient: failedRequestClient,
+      sessions,
+    } as never;
+    await expect(
+      bindResidentChildBestEffort(
+        failedContext,
+        parent,
+        "child-1",
+        "cmd-child",
+        "binding-1",
+        "fork",
+      ),
+    ).resolves.toBe(false);
+    expect(entries[0]).toMatchObject({
+      type: "v4/fork_start_failure",
+      data: {
+        bindingId: "binding-1",
+        bindingKind: "fork",
+        bindingRequired: true,
+        reasonCode: "fault.command.childBindingFailed",
+        retryable: true,
+      },
+    });
+  });
+
   it("stable fork commit 后 registration 异常仍固化 accepted child 并可跨重启重放", async () => {
     const store = await createSqliteSessionStore({ dbPath: ":memory:" });
     const parentSessionId = createSessionId("post-commit-parent");
@@ -4693,6 +4836,21 @@ describe("v4/command 收口", () => {
     ]);
   });
 
+  it("全局创建没有 record 也阻止工作区回收，settled 回放缓存不算忙", async () => {
+    const host = makeHost();
+    const gateway = makeGateway(host);
+    const pending = gateway.handleCommand(commandParams({
+      sessionId: null,
+      commandId: "pending-create",
+      type: "createSession",
+      payload: { workspaceId: "/tmp/ws" },
+    }));
+    expect(gateway.hasPendingWorkspaceWork()).toBe(true);
+    await pending;
+    expect(gateway.hasPendingWorkspaceWork()).toBe(false);
+    gateway.dispose();
+  });
+
   it("createSession：sessionId=null 放行，ACK 即时携带 result.sessionId", async () => {
     const host = makeHost();
     const gateway = makeGateway(host);
@@ -4775,6 +4933,95 @@ describe("v4/command 收口", () => {
     );
     expect(replay.status).toBe("failed");
     expect(replay.reasonCode).toBe("fault.command.notImplemented");
+  });
+
+  it("切换连接只摘除观察者；同一输入重试与查询读取原 ACK，重启后仍检验准入摘要", async () => {
+    const sessionId = "session-1";
+    const commandId = "cross-connection";
+    const key = { sessionId, commandId };
+    const command = commandParams({ ...key, payload: { text: "original", requestedDelivery: "queue" } });
+    const retry = { ...command, issuedAt: command.issuedAt + 1, payload: { requestedDelivery: "queue", text: "original" } };
+    const changed = { ...command, payload: { text: "edited", requestedDelivery: "queue" } };
+    const result = { type: "inputAccepted", delivery: "queue", inputId: commandId } as const;
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let requestIdentity: string | undefined;
+    const execute = vi.fn(async () => {
+      entered.resolve();
+      await release.promise;
+      return result;
+    });
+    const gateway = new ConversationV4Gateway({
+      sessionExists: () => true, emitWireFrame: () => {},
+      admitCommandInput: async (_envelope, admission) => {
+        requestIdentity = admission.requestIdentity;
+        return null;
+      },
+      executeCommand: execute,
+    });
+    await gateway.subscribe(subscribeParams());
+    const first = gateway.handleCommand(command);
+    await entered.promise;
+    gateway.setConnectionFlowState({ connectionId: "conn-1", state: "closed" });
+    await gateway.subscribe(subscribeParams({ connectionId: "conn-2", clientMode: "web-remote-replayable" }));
+    const duplicate = gateway.handleCommand(retry);
+    const query = gateway.queryCommands({ commands: [key] });
+    const conflict = await gateway.handleCommand(changed);
+    release.resolve();
+    const original = await first;
+    expect(conflict).toMatchObject({ status: "rejected", reasonCode: "proto.commandConflict" });
+    expect(requestIdentity).toMatch(/^[a-f0-9]{64}$/);
+    expect(original).toMatchObject({ status: "accepted", result });
+    expect(original).not.toHaveProperty("requestIdentity");
+    expect(await duplicate).toEqual({ ...original, status: "duplicate" });
+    expect((await query).results).toEqual([{ key, result: original }]);
+    expect(execute).toHaveBeenCalledTimes(1);
+    gateway.dispose();
+
+    const facts = await loadPersistentCommandFacts({
+      messages: async () => [],
+      listSessionInputs: async () => [{
+        id: `queue_${commandId}`, sessionID: sessionId, kind: "sendText", delivery: "queue",
+        status: "promoted", admittedSequence: 1, time: { created: 1, updated: 2 },
+        payload: { text: "edited", sourceCommandType: "sendText", requestIdentity, intent: { sourceCommandId: commandId } },
+      }],
+    } as unknown as SessionStorePort, sessionId as SessionId);
+    const host = makeHost();
+    host.persistentCommands.discarded.set(`${sessionId}\0${commandId}`, facts.discarded![0]!);
+    const restarted = makeGateway(host);
+    for (const different of [changed, { ...command, clientId: "other-client" }]) {
+      await expect(restarted.handleCommand(different)).resolves.toMatchObject({
+        status: "rejected", reasonCode: "proto.commandConflict",
+      });
+    }
+    const replay = await restarted.handleCommand(retry);
+    expect(replay).toEqual({ commandId, status: "duplicate", revisionAtDecision: 0, result });
+    expect((await restarted.queryCommands({ commands: [key] })).results[0]?.result).toEqual({
+      ...replay, status: "accepted",
+    });
+    expect(host.executed).toEqual([]);
+    expect(host.inputAdmissions).toEqual([]);
+    restarted.dispose();
+  });
+
+  it("stop 在查账前捕获目标，跨 await 换轮只回 noop，不停止新执行", async () => {
+    let run = "original";
+    const captureExecutionTarget = vi.fn(() => {
+      const target = run;
+      return { isCurrent: () => target === run };
+    });
+    const executeCommand = vi.fn(async () => undefined);
+    const gateway = new ConversationV4Gateway({
+      sessionExists: () => true, emitWireFrame: () => {}, captureExecutionTarget, executeCommand,
+    });
+    const stop = commandParams({ type: "stop", payload: {} });
+    const pending = gateway.handleCommand(stop);
+    run = "replacement";
+    expect(captureExecutionTarget).toHaveBeenCalledWith("session-1");
+    await expect(pending).resolves.toMatchObject({ status: "noop", reasonCode: "guard.stopTargetChanged" });
+    await expect(gateway.handleCommand(stop)).resolves.toMatchObject({ status: "duplicate" });
+    expect(executeCommand).not.toHaveBeenCalled();
+    gateway.dispose();
   });
 
   it("commands/query 保持输入顺序，并与 command in-flight 共用 gate", async () => {
@@ -4890,6 +5137,104 @@ describe("v4/command 收口", () => {
       order: { admissionSeq: 1 },
       dispatch: { state: "queued" },
     });
+  });
+
+  it.each(["user_removed", "turn_cancelled", "turn_failed"] as const)(
+    "%s 解 pin 后重连仍查到取消，早于执行返回的取消也不被 accepted 冲掉",
+    async (reason) => {
+      const host = makeHost();
+      const gateway = makeGateway(host);
+      const log = new EventLog();
+      const command = commandParams({ payload: { text: "queued", requestedDelivery: "queue" } });
+      const { sessionId, commandId } = command;
+      const queueItemId = `queue_${commandId}`;
+      const key = { sessionId, commandId };
+      const discard = () => gateway.ingest(sessionId, log.push(SessionEventType.TurnSteerDiscarded, {
+        pendingInputIds: [queueItemId], reason, targetTurnId: "turn-1",
+      }, { turnId: "turn-1" }));
+      gateway.ingest(sessionId, sessionCreated(log));
+      host.executeImpl = async () => {
+        gateway.ingest(sessionId, log.push(SessionEventType.TurnSteerQueued, {
+          pendingInputId: queueItemId, inputId: commandId, input: "queued", delivery: "queue",
+          targetTurnId: "turn-1", queueLength: 1,
+        }, { turnId: "turn-1" }));
+        if (reason !== "user_removed") discard();
+        return { type: "inputAccepted", inputId: commandId, delivery: "queue" };
+      };
+      const first = gateway.handleCommand(command);
+      const following = gateway.queryCommands({ commands: [key] });
+      const ack = await first;
+      expect((await following).results[0]?.result).toEqual(ack);
+      if (reason === "user_removed") {
+        expect(ack.status).toBe("accepted");
+        discard();
+      } else expect(ack.status).toBe("failed");
+      gateway.setConnectionFlowState({ connectionId: "conn-1", state: "closed" });
+      const cancelled = (await gateway.queryCommands({ commands: [key] })).results[0]?.result;
+      expect(cancelled).toMatchObject({ commandId, status: "failed", reasonCode: "fault.command.inputCancelled" });
+      expect(cancelled).not.toHaveProperty("result");
+      expect(await gateway.handleCommand(command)).toEqual(cancelled);
+      expect((await gateway.handleCommand({ ...command, payload: { text: "different" } })).reasonCode)
+        .toBe("proto.commandConflict");
+      expect(host.executed).toHaveLength(1);
+      expect(host.inputCancellations).toEqual([]);
+      expect(gateway.hasResidencyBlockingCommands(sessionId)).toBe(false);
+      gateway.dispose();
+    },
+  );
+
+  it("会话换代封写覆盖 durable admission 的 await，取消一次且不调用旧 executor", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const executeCommand = vi.fn(async () => undefined);
+    const cancelCommandInput = vi.fn(async () => undefined);
+    const gateway = new ConversationV4Gateway({
+      sessionExists: () => true, emitWireFrame: () => {}, executeCommand, cancelCommandInput,
+      admitCommandInput: async (command, admission) => {
+        entered.resolve();
+        await release.promise;
+        return {
+          sourceCommandId: command.commandId, queueItemId: admission.queueItemId, clientId: command.clientId,
+          kind: "sendText", text: "queued", attachments: [], delivery: { requested: "queue", admitted: "queue" },
+          order: { admissionSeq: admission.admissionSeq }, steer: { state: "notRequested" },
+          dispatch: { state: "admitted" }, admittedAt: admission.admittedAt,
+        };
+      },
+    });
+    const command = commandParams();
+    const first = gateway.handleCommand(command);
+    await entered.promise;
+    const retry = gateway.handleCommand(command);
+    const closing = gateway.finishSessionRelease(command.sessionId);
+    release.resolve();
+    const ack = await first;
+    expect(ack).toMatchObject({ status: "failed", reasonCode: "fault.sessionLifecycle.stopping" });
+    expect(await retry).toEqual(ack);
+    await closing;
+    expect(cancelCommandInput).toHaveBeenCalledTimes(1);
+    expect(executeCommand).not.toHaveBeenCalled();
+    expect(gateway.hasPendingWorkspaceWork()).toBe(false);
+    gateway.dispose();
+  });
+
+  it("创建复核预留的目标会话；网关关闭后全局创建也不得查账或重建投影", async () => {
+    let stopping = false;
+    const lookup = vi.fn(() => null);
+    const executeCommand = vi.fn(async () => undefined);
+    const gateway = new ConversationV4Gateway({
+      sessionExists: () => false, emitWireFrame: () => {}, executeCommand, lookupTranscriptCommand: lookup,
+      isSessionStopping: (id) => id === "reserved" && stopping,
+      admitCommandInput: async () => { stopping = true; return null; },
+    });
+    const command = commandParams({ type: "createSession", sessionId: null,
+      payload: { workspaceId: "/repo", sessionId: "reserved", firstInput: { text: "first" } } });
+    expect((await gateway.handleCommand(command)).reasonCode).toBe("fault.sessionLifecycle.stopping");
+    gateway.dispose();
+    const global = { ...command, commandId: "late", payload: { workspaceId: "/repo" } };
+    expect((await gateway.handleCommand(global)).reasonCode).toBe("fault.sessionLifecycle.stopping");
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(executeCommand).not.toHaveBeenCalled();
+    expect(gateway.collectMemoryDiagnostics().publishers).toBe(0);
   });
 
   it("send-now remove 不提前解 pin；只在 session_input 原子 promotion 后释放", async () => {
@@ -5153,6 +5498,19 @@ describe("detached subagent child publisher 生命周期（session-idle-deactiva
       { turnId: "turn-1" },
     );
   }
+
+  it("无 record 的活跃 child 保护自身、父会话及工作区；已终态的缓存不算忙", () => {
+    const gateway = makeGateway(makeHost());
+    const child = new EventLog("child-running");
+    gateway.ingestDetachedLiveSession("child-running", sessionCreated(child), "session-1");
+    expect(gateway.hasResidencyBlockingCommands("child-running")).toBe(true);
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(true);
+    expect(gateway.hasPendingWorkspaceWork()).toBe(true);
+    gateway.ingestDetachedLiveSession("child-running", childTurnComplete(child), "session-1");
+    expect(gateway.hasResidencyBlockingCommands("session-1")).toBe(false);
+    expect(gateway.hasPendingWorkspaceWork()).toBe(false);
+    gateway.dispose();
+  });
 
   it("父 record 释放时连带释放没有 record 的 detached child publisher", () => {
     const host = makeHost();

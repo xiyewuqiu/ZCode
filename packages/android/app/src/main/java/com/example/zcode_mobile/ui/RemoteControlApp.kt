@@ -1,17 +1,24 @@
 package com.example.zcode_mobile.ui
 
-import android.annotation.SuppressLint
 import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Context
-import android.content.pm.PackageManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -32,6 +39,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -40,11 +48,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -52,6 +61,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -64,11 +74,17 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.zcode_mobile.BuildConfig
+import com.example.zcode_mobile.PageFailure
+import com.example.zcode_mobile.PageNetwork
 import com.example.zcode_mobile.R
+import com.example.zcode_mobile.RemoteAttachment
 import com.example.zcode_mobile.remote.RemoteControlRecentLink
 import com.example.zcode_mobile.remote.RemoteControlUrlPolicy
 import com.example.zcode_mobile.remote.displaySubtitle
@@ -83,16 +99,16 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
-fun RemoteControlApp(
-    remoteUrl: String?,
+internal fun RemoteControlApp(
+    page: RemoteAttachment.Page?,
     recentLinks: List<RemoteControlRecentLink>,
     modifier: Modifier = Modifier,
     onOpenUrl: (String) -> Boolean,
-    onCloseRemote: () -> Unit,
+    onCloseRemote: (RemoteAttachment.Page) -> Unit,
     onClearRecentLinks: () -> Unit,
 ) {
     val context = LocalContext.current
-    var scannerOpen by rememberSaveable { mutableStateOf(false) }
+    var scannerOpen by rememberSaveable(page) { mutableStateOf(false) }
     var launcherError by rememberSaveable { mutableStateOf<String?>(null) }
     val cameraPermissionDenied = stringResource(R.string.remote_scan_permission_denied)
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
@@ -111,7 +127,14 @@ fun RemoteControlApp(
         color = MaterialTheme.colorScheme.background,
         contentColor = MaterialTheme.colorScheme.onBackground,
     ) {
-        if (scannerOpen) {
+        if (page != null) {
+            key(page) {
+                RemoteControlWebViewScreen(
+                    page = page,
+                    onCloseRemote = { onCloseRemote(page) },
+                )
+            }
+        } else if (scannerOpen) {
             RemoteControlQrScanner(
                 onClose = {
                     scannerOpen = false
@@ -127,7 +150,7 @@ fun RemoteControlApp(
                     opened
                 },
             )
-        } else if (remoteUrl == null) {
+        } else {
             RemoteControlLauncher(
                 recentLinks = recentLinks,
                 errorMessage = launcherError,
@@ -152,11 +175,6 @@ fun RemoteControlApp(
                     }
                 },
                 onClearRecentLinks = onClearRecentLinks,
-            )
-        } else {
-            RemoteControlWebViewScreen(
-                remoteUrl = remoteUrl,
-                onCloseRemote = onCloseRemote,
             )
         }
     }
@@ -515,100 +533,159 @@ private fun RemoteControlLauncher(
 }
 
 @Composable
+private fun ObserveRemoteNetwork(page: RemoteAttachment.Page) {
+    // 本机和模拟器宿主可在无默认网络时使用；局域网也不要求通过公网验证。
+    val host = remember(page) { Uri.parse(page.entryUrl).host?.lowercase() }
+    if (BuildConfig.DEBUG && (host == "localhost" || host == "127.0.0.1" || host == "10.0.2.2")) return
+    val context = LocalContext.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(page, context, lifecycle) {
+        val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val main = ContextCompat.getMainExecutor(context)
+        var observing = true
+        fun refresh() {
+            // 切网时旧网络的 onLost 可晚于新网络的 onAvailable，以主线程读取的当前路由为准。
+            if (observing) page.networkChanged(manager.activeNetwork != null)
+        }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = main.execute { refresh() }
+            override fun onLost(network: Network) = main.execute { refresh() }
+        }
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refresh()
+        }
+        manager.registerDefaultNetworkCallback(callback)
+        lifecycle.addObserver(observer)
+        refresh()
+        onDispose {
+            observing = false
+            lifecycle.removeObserver(observer)
+            manager.unregisterNetworkCallback(callback)
+        }
+    }
+}
+
+@Composable
 private fun RemoteControlWebViewScreen(
-    remoteUrl: String,
+    page: RemoteAttachment.Page,
     onCloseRemote: () -> Unit,
 ) {
-    val context = LocalContext.current
     var webView by remember { mutableStateOf<WebView?>(null) }
     var progress by remember { mutableStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
-    var pageError by remember { mutableStateOf<String?>(null) }
+    val failure = page.failure
+    val retry: () -> Unit = {
+        if (page.canRetry) {
+            // 仅显式操作读取当前位置。新视图重新 GET，不重发表单，也不根据 view.url 自动重载。
+            if (page.isLive) webView?.url?.let(page::recordLocation)
+            page.retry()
+        }
+    }
 
+    ObserveRemoteNetwork(page)
     BackHandler {
         val view = webView
-        if (view != null && view.canGoBack()) {
+        if (page.canInteract && view != null && view.canGoBack()) {
             view.goBack()
         } else {
             onCloseRemote()
         }
     }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            webView?.destroy()
-            webView = null
-        }
-    }
-
     Column(modifier = Modifier.fillMaxSize()) {
         RemoteControlTopBar(
-            remoteUrl = remoteUrl,
-            isLoading = isLoading,
-            onReload = {
-                pageError = null
-                webView?.reload()
-            },
+            origin = remember(page) { Uri.parse(page.entryUrl).encodedAuthority.orEmpty() },
+            isLoading = failure == null && isLoading,
+            onReload = retry.takeIf { failure == null && page.canRetry },
             onClose = onCloseRemote,
         )
+        if (failure != null) {
+            RemoteControlErrorOverlay(page, failure, retry, onCloseRemote)
+            return@Column
+        }
         if (isLoading) {
             LinearProgressIndicator(
-                progress = { (progress.coerceIn(0, 100) / 100f) },
+                progress = { progress.coerceIn(0, 100) / 100f },
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        Box(modifier = Modifier.fillMaxSize()) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = {
-                    createRemoteControlWebView(
-                        context = context,
-                        onLoadingChanged = { loading ->
-                            isLoading = loading
-                        },
-                        onProgressChanged = { nextProgress ->
-                            progress = nextProgress
-                        },
-                        onMainFrameError = { message ->
-                            pageError = message
-                        },
-                    ).also { view ->
-                        webView = view
-                        view.loadUrl(remoteUrl)
-                    }
-                },
-                update = { view ->
-                    if (view.url != remoteUrl) {
-                        pageError = null
-                        view.loadUrl(remoteUrl)
-                    }
-                },
-            )
-            if (pageError != null) {
-                RemoteControlErrorOverlay(
-                    message = pageError.orEmpty(),
-                    onRetry = {
-                        pageError = null
-                        webView?.reload()
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                createRemoteControlWebView(
+                    context = context,
+                    page = page,
+                    owns = { view -> view != null && webView === view && page.isLive },
+                    onLoadingChanged = { loading ->
+                        isLoading = loading
+                        if (loading) progress = 0
                     },
-                )
-            }
+                    onProgressChanged = { progress = it },
+                ).also { view ->
+                    webView = view
+                    if (page.isLive) view.loadUrl(page.url)
+                }
+            },
+            onRelease = { view ->
+                // 先摘掉回调归属。渲染进程退出的 WebView 只能移除并销毁，不能再 reload。
+                if (webView === view) webView = null
+                view.destroy()
+            },
+            update = { view ->
+                val interactive = page.canInteract
+                if (!interactive) view.clearFocus()
+                view.isEnabled = interactive
+                view.importantForAccessibility = if (interactive) {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                } else {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                }
+            },
+        )
+        if (page.network != PageNetwork.Available) {
+            RemoteNetworkDialog(page, onCloseRemote)
         }
     }
 }
 
 @Composable
+private fun RemoteNetworkDialog(page: RemoteAttachment.Page, onClose: () -> Unit) {
+    val offline = page.network == PageNetwork.Offline
+    // 普通遮罩不会阻止键盘和旧审批按钮；用独立模态窗口，恢复网络也不自动放行。
+    AlertDialog(
+        onDismissRequest = {},
+        properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+        title = { Text(stringResource(if (offline) R.string.remote_offline else R.string.remote_network_back)) },
+        text = {
+            Text(stringResource(if (offline) R.string.remote_offline_hint else R.string.remote_review_hint))
+        },
+        confirmButton = {
+            if (offline) {
+                TextButton(onClick = onClose) { Text(stringResource(R.string.remote_close_button)) }
+            } else {
+                Button(onClick = page::returnToPage) { Text(stringResource(R.string.remote_return_button)) }
+            }
+        },
+        dismissButton = {
+            if (!offline) {
+                TextButton(onClick = onClose) { Text(stringResource(R.string.remote_close_button)) }
+            }
+        },
+    )
+}
+
+@Composable
 private fun RemoteControlTopBar(
-    remoteUrl: String,
+    origin: String,
     isLoading: Boolean,
-    onReload: () -> Unit,
+    onReload: (() -> Unit)?,
     onClose: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .height(48.dp)
+            .heightIn(min = 48.dp)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -620,7 +697,7 @@ private fun RemoteControlTopBar(
                 style = MaterialTheme.typography.titleSmall,
             )
             Text(
-                text = remoteUrl,
+                text = origin,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 style = MaterialTheme.typography.labelSmall,
@@ -681,6 +758,7 @@ private fun RemoteControlErrorOverlay(
 @SuppressLint("SetJavaScriptEnabled")
 private fun createRemoteControlWebView(
     context: android.content.Context,
+    entryUrl: String,
     onLoadingChanged: (Boolean) -> Unit,
     onProgressChanged: (Int) -> Unit,
     onMainFrameError: (String) -> Unit,
@@ -728,7 +806,7 @@ private fun createRemoteControlWebView(
                     return false
                 }
 
-                val resolved = RemoteControlUrlPolicy.resolve(request.url)
+                val resolved = RemoteControlUrlPolicy.resolveNavigation(entryUrl, request.url)
                 if (resolved != null) {
                     if (request.url.scheme == "zcode") {
                         view.loadUrl(resolved)
@@ -737,7 +815,13 @@ private fun createRemoteControlWebView(
                     return false
                 }
 
-                openExternalUrl(view.context, request.url)
+                // 跨挂接跳转不能绕到外部 Intent 再回到本壳；只把用户点击的普通网页交给浏览器。
+                if (request.hasGesture() &&
+                    (request.url.scheme == "https" || request.url.scheme == "http") &&
+                    RemoteControlUrlPolicy.resolve(request.url) == null
+                ) {
+                    openExternalUrl(view.context, request.url)
+                }
                 return true
             }
 

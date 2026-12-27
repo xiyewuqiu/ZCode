@@ -8,26 +8,26 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   rmSync,
-  truncateSync,
   writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 import {
   DEFAULT_SESSION_JOURNAL_MAX_BYTES,
   DEFAULT_SESSION_JOURNAL_MAX_ENTRIES,
-  SESSION_JOURNAL_FORMAT_VERSION,
   emptyJournalState,
+  type SessionJournalBatch,
   type SessionJournalEntry,
   type SessionJournalLoaded,
-  type SessionJournalMeta,
   type SessionJournalOp,
   type SessionJournalOptions,
   type SessionJournalPaths,
-  type SessionJournalSnapshot,
   type SessionJournalState,
+  type SessionJournalWatermark,
 } from "./contract.js";
 import {
   applyJournalOps,
@@ -38,30 +38,40 @@ import {
   encodeJournalEntry,
   encodeJournalSnapshot,
   journalOpOwnershipError,
+  isInterruptedRecord,
+  projectionDigest,
 } from "./codecs.js";
+
+/** 建基线、恢复和压缩共用同一投影读取，不能只凭最后一条事件摘要证明整份快照一致。 */
+export function captureSessionJournalState(db: DatabaseSync, sessionId: string): SessionJournalState {
+  function rows<T>(table: string, order: string): T[] {
+    return db.prepare(`select * from ${table} where session_id = ? order by ${order}`)
+      .all(sessionId).map((row) => ({ ...row }) as unknown as T);
+  }
+  const session = db.prepare("select * from session where id = ?").get(sessionId);
+  const target = db.prepare("select * from session_target where session_id = ?").get(sessionId);
+  return {
+    session: session ? { ...session } as unknown as SessionJournalState["session"] : null,
+    messages: rows("message", "sequence is null, sequence, time_created, rowid"),
+    parts: rows("part", "message_id, sequence is null, sequence, time_created, id"),
+    sessionEntries: rows("session_entry", "time_created, rowid"),
+    sessionInputs: rows("session_input", "admitted_sequence, rowid"),
+    todos: rows("todo", "position"),
+    sessionTarget: target ? { ...target } as unknown as SessionJournalState["sessionTarget"] : null,
+    modelUsages: rows("model_usage", "started_at, id"),
+    toolUsages: rows("tool_usage", "started_at, id"),
+    turnUsages: rows("turn_usage", "started_at, turn_id"),
+  };
+}
 
 const SNAPSHOT_SUFFIX = ".snapshot.json";
 const JOURNAL_SUFFIX = ".journal";
 const META_SUFFIX = ".meta.json";
 
-interface SessionJournalCache {
-  state: SessionJournalState;
-  snapshotState: SessionJournalState;
-  snapshotSeq: number;
-  lastSeq: number;
-  ackedSeq: number;
-  entries: SessionJournalEntry[];
-  journalBytes: number;
-  physicalEntryCount: number;
-  truncatedInvalidTail: boolean;
-  /** 最近一次 append 的物理信息，用于 SQLite commit 失败时精确回滚该条未 ack 追加。 */
-  lastAppend?: { seq: number; previousJournalBytes: number; lineBytes: number };
-}
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-interface MemorySession {
-  snapshot: SessionJournalSnapshot;
-  entries: SessionJournalEntry[];
-  meta: SessionJournalMeta;
+interface SessionJournalCache extends SessionJournalLoaded {
+  lastAppend?: { seq: number; previousBytes: number };
 }
 
 export function encodeSessionJournalKey(sessionId: string): string {
@@ -69,199 +79,175 @@ export function encodeSessionJournalKey(sessionId: string): string {
 }
 
 export function decodeSessionJournalKey(key: string): string | null {
-  try {
-    const sessionId = Buffer.from(key, "base64url").toString("utf8");
-    if (!sessionId) return null;
-    return encodeSessionJournalKey(sessionId) === key ? sessionId : null;
-  } catch {
-    return null;
-  }
+  const sessionId = Buffer.from(key, "base64url").toString("utf8");
+  return sessionId && encodeSessionJournalKey(sessionId) === key ? sessionId : null;
 }
 
-export function getSessionJournalPaths(
-  rootDir: string,
-  sessionId: string,
-): SessionJournalPaths {
+export function getSessionJournalPaths(rootDir: string, sessionId: string): SessionJournalPaths {
   const key = encodeSessionJournalKey(sessionId);
+  if (decodeSessionJournalKey(key) !== sessionId) throw new Error("Invalid session journal key");
   return {
     journal: join(rootDir, `${key}${JOURNAL_SUFFIX}`),
     snapshot: join(rootDir, `${key}${SNAPSHOT_SUFFIX}`),
+    // 只为显式永久删除保留旧文件定位；文件 ack 不证明本库已经提交。
     meta: join(rootDir, `${key}${META_SUFFIX}`),
   };
 }
 
-function atomicWriteFileSync(path: string, content: string): void {
+function writeAll(handle: number, bytes: Buffer, progress = { written: 0 }): void {
+  // writeSync 允许短写；记录每次实际写入字节数，以便 fsync、close 异常时也能核对尾部。
+  while (progress.written < bytes.length) {
+    const count = writeSync(handle, bytes, progress.written, bytes.length - progress.written);
+    if (count <= 0) throw new Error("Session journal write made no progress");
+    progress.written += count;
+  }
+  fsyncSync(handle);
+}
+
+function atomicWriteFileSync(path: string, bytes: Buffer): void {
   mkdirSync(dirname(path), { recursive: true });
   const temporaryPath = `${path}.tmp-${process.pid}-${randomUUID()}`;
-  let handle: number | undefined;
+  const handle = openSync(temporaryPath, "wx", 0o600);
   try {
-    handle = openSync(temporaryPath, "w");
-    writeSync(handle, content, null, "utf8");
-    fsyncSync(handle);
-    closeSync(handle);
-    handle = undefined;
+    try {
+      writeAll(handle, bytes);
+    } finally {
+      closeSync(handle);
+    }
     renameSync(temporaryPath, path);
   } catch (error) {
-    if (handle !== undefined) {
-      try {
-        closeSync(handle);
-      } catch {
-        /* 关闭失败不能覆盖原始 IO 错误。 */
-      }
-    }
     try {
       rmSync(temporaryPath, { force: true });
-    } catch {
-      /* 临时文件清理失败同样不能覆盖原始错误。 */
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Session journal temporary file cleanup failed", { cause: error });
     }
     throw error;
   }
 }
 
-function appendLineSync(path: string, line: string): { previousBytes: number } {
-  mkdirSync(dirname(path), { recursive: true });
-  const handle = openSync(path, "a");
-  const previousBytes = fstatSync(handle).size;
+function appendLineSync(path: string, line: Buffer, expectedBytes: number, afterSync: () => void): void {
+  const progress = { written: 0 };
+  const handle = openSync(path, "a", 0o600);
   try {
-    writeSync(handle, `${line}\n`, null, "utf8");
-    fsyncSync(handle);
-  } catch (error) {
-    // 半行会让后续有效追加跟在校验失败行之后被读取端丢弃；同进程必须尝试截回旧长度。
     try {
-      ftruncateSync(handle, previousBytes);
-      fsyncSync(handle);
-    } catch {
-      /* 截断失败时保留原始写入错误；下次 load 会按损坏尾部截断。 */
+      if (fstatSync(handle).size !== expectedBytes) throw new Error("Session journal changed before append");
+      writeAll(handle, line, progress);
+    } finally {
+      closeSync(handle);
+    }
+    afterSync();
+  } catch (error) {
+    // append 尚未返回，外层没有 rollbackAppend 凭据。不可直接截到旧长度，否则会删掉别人的尾部。
+    if (progress.written) {
+      try {
+        truncateTail(path, expectedBytes, line.subarray(0, progress.written));
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], "Session journal append rollback failed", { cause: error });
+      }
     }
     throw error;
+  }
+}
+
+function truncateTail(path: string, offset: number, expected: Buffer): void {
+  const handle = openSync(path, "r+");
+  try {
+    const length = expected.length;
+    if (fstatSync(handle).size !== offset + length) throw new Error("Session journal tail changed");
+    const actual = Buffer.alloc(length);
+    if (readSync(handle, actual, 0, length, offset) !== length || !actual.equals(expected)) {
+      throw new Error("Session journal rollback tail mismatch");
+    }
+    ftruncateSync(handle, offset);
+    fsyncSync(handle);
   } finally {
     closeSync(handle);
   }
-  return { previousBytes };
 }
 
-function readMetaFile(path: string, sessionId: string): SessionJournalMeta | null {
-  if (!existsSync(path)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-    const value = parsed as Record<string, unknown>;
-    if (value.version !== SESSION_JOURNAL_FORMAT_VERSION) return null;
-    if (value.sessionId !== sessionId) return null;
-    if (!Number.isSafeInteger(value.ackedSeq) || (value.ackedSeq as number) < 0) return null;
-    if (!Number.isSafeInteger(value.snapshotSeq) || (value.snapshotSeq as number) < 0) return null;
-    return {
-      version: SESSION_JOURNAL_FORMAT_VERSION,
-      sessionId,
-      ackedSeq: value.ackedSeq as number,
-      snapshotSeq: value.snapshotSeq as number,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function assertStateOwnership(sessionId: string, state: SessionJournalState, source: string): void {
-  if (state.session && state.session.id !== sessionId) {
-    throw new Error(`Session journal ${source} session mismatch: ${state.session.id} != ${sessionId}`);
-  }
-  for (const row of state.messages) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} message owner mismatch: ${row.id}`);
-    }
-  }
-  for (const row of state.parts) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} part owner mismatch: ${row.id}`);
-    }
-  }
-  for (const row of state.sessionEntries) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} session_entry owner mismatch: ${row.id}`);
-    }
-  }
-  for (const row of state.sessionInputs) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} session_input owner mismatch: ${row.id}`);
-    }
-  }
-  for (const row of state.todos) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} todo owner mismatch: ${row.position}`);
-    }
-  }
+function assertStateOwnership(sessionId: string, state: SessionJournalState): void {
+  if (state.session && state.session.id !== sessionId) throw new Error("Session journal snapshot session mismatch");
   if (state.sessionTarget && state.sessionTarget.session_id !== sessionId) {
-    throw new Error(`Session journal ${source} session_target owner mismatch: ${sessionId}`);
+    throw new Error("Session journal snapshot target owner mismatch");
   }
-  for (const row of state.modelUsages) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} model_usage owner mismatch: ${row.id}`);
-    }
-  }
-  for (const row of state.toolUsages) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} tool_usage owner mismatch: ${row.id}`);
-    }
-  }
-  for (const row of state.turnUsages) {
-    if (row.session_id !== sessionId) {
-      throw new Error(`Session journal ${source} turn_usage owner mismatch: ${row.turn_id}`);
+  const collections = [state.messages, state.parts, state.sessionEntries, state.sessionInputs,
+    state.todos, state.modelUsages, state.toolUsages, state.turnUsages];
+  for (const rows of collections) {
+    for (const row of rows) {
+      if (row.session_id !== sessionId) throw new Error("Session journal snapshot row owner mismatch");
     }
   }
 }
 
-function validateJournalBytes(
-  sessionId: string,
-  buffer: Buffer,
-  snapshotSeq: number,
-): {
-  entries: SessionJournalEntry[];
-  lastSeq: number;
-  physicalEntryCount: number;
-  validBytes: number;
-  invalidTail: boolean;
-} {
-  const entries: SessionJournalEntry[] = [];
-  let lastSeq = snapshotSeq;
-  let physicalEntryCount = 0;
-  let start = 0;
-  let validBytes = 0;
-  let invalidTail = false;
+function snapshotCache(sessionId: string, state: SessionJournalState, seq: number, entryChecksum?: string): SessionJournalCache {
+  assertStateOwnership(sessionId, state);
+  return {
+    sessionId, state, snapshotState: state, snapshotSeq: seq, snapshotEntryChecksum: entryChecksum,
+    lastSeq: seq, entries: [], journalBytes: 0, journalEntryCount: 0, truncatedInvalidTail: false,
+  };
+}
 
-  while (start < buffer.length) {
-    const newline = buffer.indexOf(0x0a, start);
+function readJournalBytes(cache: SessionJournalCache, bytes: Buffer): void {
+  let previous: number | undefined;
+  while (cache.journalBytes < bytes.length) {
+    const newline = bytes.indexOf(0x0a, cache.journalBytes);
     if (newline < 0) {
-      invalidTail = true;
+      // 完整 JSON 但缺换行不是可安全丢弃的中断写；先做语法探测，避免把完整坏记录当尾片段吞掉。
+      const tail = bytes.subarray(cache.journalBytes);
+      let completeJson = false;
+      try {
+        const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(tail, { stream: true });
+        try {
+          JSON.parse(text);
+          completeJson = true;
+        } catch {
+          // 语法未闭合时再由严格的写入器前缀解析判断是否可安全截尾。
+        }
+      } catch {
+        throw new Error("Unrecognized or unterminated session journal record");
+      }
+      if (completeJson || !isInterruptedRecord(tail, cache.sessionId, cache.lastSeq + 1)) {
+        throw new Error("Unrecognized or unterminated session journal record");
+      }
+      cache.interruptedTail = Buffer.from(tail);
       break;
     }
-    const line = buffer.subarray(start, newline).toString("utf8");
-    const endOffset = newline + 1;
+    const line = decoder.decode(bytes.subarray(cache.journalBytes, newline));
     const entry = decodeJournalEntryLine(line);
-    if (!entry || entry.sessionId !== sessionId) {
-      invalidTail = true;
-      break;
+    if (!entry || entry.sessionId !== cache.sessionId ||
+      entry.ops.some((op) => journalOpOwnershipError(cache.sessionId, op) !== null)) {
+      throw new Error(`Corrupt or incompatible session journal record at byte ${cache.journalBytes}`);
     }
-    if (entry.ops.some((op) => journalOpOwnershipError(sessionId, op) !== null)) {
-      invalidTail = true;
-      break;
-    }
-    physicalEntryCount += 1;
-    if (entry.seq <= snapshotSeq) {
-      validBytes = endOffset;
-      start = endOffset;
+    if (previous !== undefined && entry.seq !== previous + 1) throw new Error("Session journal sequence gap");
+    previous = entry.seq;
+    cache.journalBytes = newline + 1;
+    cache.journalEntryCount++;
+    // 已换快照、还没换日志就崩溃时，旧日志仍含被覆盖的连续前缀。
+    if (entry.seq <= cache.snapshotSeq) {
+      if (entry.seq === cache.snapshotSeq) {
+        if (cache.snapshotEntryChecksum && entry.checksum !== cache.snapshotEntryChecksum) {
+          throw new Error("Session journal snapshot boundary mismatch");
+        }
+        cache.snapshotEntryChecksum = entry.checksum;
+      }
       continue;
     }
-    if (entry.seq !== lastSeq + 1) {
-      invalidTail = true;
-      break;
-    }
-    entries.push(entry);
-    lastSeq = entry.seq;
-    validBytes = endOffset;
-    start = endOffset;
+    if (entry.seq !== cache.lastSeq + 1) throw new Error("Session journal sequence gap after snapshot");
+    cache.lastSeq = entry.seq;
+    cache.entries.push(entry);
+    cache.state = applyJournalOps(cache.state, entry.ops);
   }
+  // 两次 rename 之间只可能留下完整旧前缀；若少了边界，继续追加会永久造出序号缺口。
+  if (previous !== undefined && previous < cache.snapshotSeq) throw new Error("Missing session journal snapshot boundary");
+}
 
-  return { entries, lastSeq, physicalEntryCount, validBytes, invalidTail };
+function validatePosition(cache: SessionJournalCache, watermark: SessionJournalWatermark): void {
+  const checksum = watermark.seq === cache.snapshotSeq
+    ? cache.snapshotEntryChecksum
+    : cache.entries[watermark.seq - cache.snapshotSeq - 1]?.checksum;
+  if (watermark.seq < cache.snapshotSeq || watermark.seq > cache.lastSeq || checksum !== watermark.checksum) {
+    throw new Error("Session journal watermark is outside the verified log or has a different checksum");
+  }
 }
 
 export class SessionJournal {
@@ -272,14 +258,11 @@ export class SessionJournal {
   private readonly now: () => number;
   private readonly hooks: NonNullable<SessionJournalOptions["hooks"]>;
   private readonly cache = new Map<string, SessionJournalCache>();
-  private readonly memorySessions = new Map<string, MemorySession>();
 
   constructor(options: SessionJournalOptions) {
     this.inMemory = options.inMemory ?? false;
     this.rootDir = options.rootDir;
-    if (!this.inMemory && this.rootDir.trim().length === 0) {
-      throw new Error("Session journal file backend requires a rootDir");
-    }
+    if (!this.inMemory && !this.rootDir.trim()) throw new Error("Session journal file backend requires a rootDir");
     this.maxJournalBytes = options.maxJournalBytes ?? DEFAULT_SESSION_JOURNAL_MAX_BYTES;
     this.maxJournalEntries = options.maxJournalEntries ?? DEFAULT_SESSION_JOURNAL_MAX_ENTRIES;
     if (!Number.isSafeInteger(this.maxJournalBytes) || this.maxJournalBytes <= 0) {
@@ -288,464 +271,315 @@ export class SessionJournal {
     if (!Number.isSafeInteger(this.maxJournalEntries) || this.maxJournalEntries <= 0) {
       throw new Error("Session journal maxJournalEntries must be a positive integer");
     }
-    this.now = options.now ?? (() => Date.now());
+    this.now = options.now ?? Date.now;
     this.hooks = options.hooks ?? {};
   }
 
   hasSession(sessionId: string): boolean {
-    if (this.cache.has(sessionId) || this.memorySessions.has(sessionId)) return true;
-    if (this.inMemory) return false;
+    if (this.inMemory) return this.cache.has(sessionId);
     const paths = getSessionJournalPaths(this.rootDir, sessionId);
-    return existsSync(paths.journal) || existsSync(paths.snapshot);
+    return existsSync(paths.snapshot) || existsSync(paths.journal);
   }
 
   sessionIds(): string[] {
-    if (this.inMemory) return [...new Set([...this.memorySessions.keys(), ...this.cache.keys()])];
+    if (this.inMemory) return [...this.cache.keys()];
     if (!existsSync(this.rootDir)) return [];
     const ids = new Set<string>();
-    for (const entry of readdirSync(this.rootDir)) {
-      let key: string | null = null;
-      if (entry.endsWith(SNAPSHOT_SUFFIX)) key = entry.slice(0, -SNAPSHOT_SUFFIX.length);
-      else if (entry.endsWith(JOURNAL_SUFFIX)) key = entry.slice(0, -JOURNAL_SUFFIX.length);
-      else if (entry.endsWith(META_SUFFIX)) key = entry.slice(0, -META_SUFFIX.length);
-      if (!key) continue;
-      const sessionId = decodeSessionJournalKey(key);
-      if (sessionId) ids.add(sessionId);
+    for (const name of readdirSync(this.rootDir)) {
+      const suffix = [SNAPSHOT_SUFFIX, JOURNAL_SUFFIX].find((candidate) => name.endsWith(candidate));
+      if (!suffix) continue;
+      const sessionId = decodeSessionJournalKey(name.slice(0, -suffix.length));
+      if (!sessionId) throw new Error("Invalid session journal filename");
+      ids.add(sessionId);
     }
     return [...ids];
   }
 
   initializeBaseline(sessionId: string, state: SessionJournalState): boolean {
     if (this.hasSession(sessionId)) return false;
-    assertStateOwnership(sessionId, state, "baseline");
-    const snapshot = createJournalSnapshot({
-      sessionId,
-      seq: 0,
-      time: this.now(),
-      state,
-    });
-    if (this.inMemory) {
-      const meta: SessionJournalMeta = {
-        version: SESSION_JOURNAL_FORMAT_VERSION,
-        sessionId,
-        ackedSeq: 0,
-        snapshotSeq: 0,
-      };
-      this.memorySessions.set(sessionId, { snapshot, entries: [], meta });
-      this.cache.set(sessionId, {
-        state: snapshot.state,
-        snapshotState: snapshot.state,
-        snapshotSeq: 0,
-        lastSeq: 0,
-        ackedSeq: 0,
-        entries: [],
-        journalBytes: 0,
-        physicalEntryCount: 0,
-        truncatedInvalidTail: false,
-      });
-      return true;
+    const snapshot = createJournalSnapshot({ sessionId, seq: 0, time: this.now(), state });
+    const cache = snapshotCache(sessionId, snapshot.state, 0);
+    if (!this.inMemory) {
+      const paths = getSessionJournalPaths(this.rootDir, sessionId);
+      atomicWriteFileSync(paths.snapshot, Buffer.from(encodeJournalSnapshot(snapshot)));
     }
-    const paths = getSessionJournalPaths(this.rootDir, sessionId);
-    atomicWriteFileSync(paths.snapshot, encodeJournalSnapshot(snapshot));
-    this.writeMetaFile(
-      {
-        version: SESSION_JOURNAL_FORMAT_VERSION,
-        sessionId,
-        ackedSeq: 0,
-        snapshotSeq: 0,
-      },
-      paths.meta,
-    );
-    this.cache.set(sessionId, {
-      state: snapshot.state,
-      snapshotState: snapshot.state,
-      snapshotSeq: 0,
-      lastSeq: 0,
-      ackedSeq: 0,
-      entries: [],
-      journalBytes: 0,
-      physicalEntryCount: 0,
-      truncatedInvalidTail: false,
-    });
+    this.cache.set(sessionId, cache);
     return true;
+  }
+
+  release(sessionId: string): void {
+    if (!this.inMemory) this.cache.delete(sessionId);
+  }
+
+  private loadCache(sessionId: string, journalBytes?: Buffer): SessionJournalCache {
+    const cached = this.cache.get(sessionId);
+    if (cached) return cached;
+    const paths = getSessionJournalPaths(this.rootDir, sessionId);
+    if (this.inMemory) throw new Error("Missing session journal snapshot");
+    if (!existsSync(paths.snapshot)) {
+      // 压缩后的日志只有后缀，或旧会话首次写入仅有增量；不能默认缺失的快照总是空基线。
+      const cache = snapshotCache(sessionId, emptyJournalState(), 0);
+      readJournalBytes(cache, journalBytes ?? readFileSync(paths.journal));
+      if (cache.entries[0]?.ops[0]?.kind !== "session.put") throw new Error("Missing session journal creation boundary");
+      cache.missingSnapshot = true;
+      this.cache.set(sessionId, cache);
+      return cache;
+    }
+    const snapshot = decodeJournalSnapshotText(decoder.decode(readFileSync(paths.snapshot)));
+    if (!snapshot || snapshot.sessionId !== sessionId) throw new Error("Corrupt or mismatched session journal snapshot");
+    const cache = snapshotCache(sessionId, snapshot.state, snapshot.seq, snapshot.entryChecksum);
+    if (existsSync(paths.journal)) readJournalBytes(cache, journalBytes ?? readFileSync(paths.journal));
+    // 原 v1 压缩后可能只剩快照，此处绑定已校验的内容，不能把旧文件 ack 当成 SQL 提交凭据。
+    if (snapshot.seq > 0) cache.snapshotEntryChecksum ??= snapshot.checksum;
+    this.cache.set(sessionId, cache);
+    return cache;
   }
 
   loadSessionState(sessionId: string): SessionJournalLoaded | null {
     if (!this.hasSession(sessionId)) return null;
     const cache = this.loadCache(sessionId);
-    return this.toLoaded(sessionId, cache);
+    return { ...cache, entries: [...cache.entries] };
   }
 
-  appendEntry(sessionId: string, ops: SessionJournalOp[], time?: number): SessionJournalEntry {
-    if (ops.length === 0) throw new Error("Session journal entry requires at least one op");
-    for (const op of ops) {
-      const error = journalOpOwnershipError(sessionId, op);
-      if (error) throw new Error(`Session journal op ownership error: ${error}`);
-    }
-    if (!this.hasSession(sessionId)) {
-      this.initializeBaseline(sessionId, emptyJournalState());
-    }
-    const cache = this.loadCache(sessionId);
-    const seq = cache.lastSeq + 1;
-    const entry = createJournalRecord({
-      sessionId,
-      seq,
-      time: time ?? this.now(),
-      ops,
-    });
-    const line = encodeJournalEntry(entry);
-    const lineBytes = Buffer.byteLength(`${line}\n`, "utf8");
-    let previousJournalBytes: number;
-    if (this.inMemory) {
-      previousJournalBytes = cache.journalBytes;
-      const memory = this.memorySessions.get(sessionId)!;
-      memory.entries.push(entry);
-    } else {
+  /** 仅在投影写锁内调用。每次都按磁盘原文重载，等长替换也不能沿用旧缓存。 */
+  loadForProjection(sessionId: string, watermark: SessionJournalWatermark | null): SessionJournalLoaded {
+    let journalBytes: Buffer | undefined;
+    const cached = this.cache.get(sessionId);
+    if (cached && !this.inMemory) {
       const paths = getSessionJournalPaths(this.rootDir, sessionId);
-      previousJournalBytes = appendLineSync(paths.journal, line).previousBytes;
+      // 修复依据：仅比较长度会把等长损坏/替换文件误当成旧日志；写锁内重读快照和日志才能核对真实前缀。
+      journalBytes = existsSync(paths.journal) ? readFileSync(paths.journal) : Buffer.alloc(0);
+      this.release(sessionId);
     }
-    cache.state = applyJournalOps(cache.state, ops);
-    cache.entries.push(entry);
-    cache.lastSeq = seq;
-    cache.physicalEntryCount += 1;
-    cache.journalBytes += lineBytes;
-    cache.lastAppend = { seq, previousJournalBytes, lineBytes };
-    return entry;
+    const cache = this.loadCache(sessionId, journalBytes);
+    if (watermark) validatePosition(cache, watermark);
+    return cache;
   }
 
-  /**
-   * SQLite 明确提交失败且事务已回滚后，撤销刚追加的最后一条未 ack 条目。
-   * 只处理同进程内刚 append 的尾部；覆盖不了/已 ack 时显式失败，保留前滚语义。
-   */
-  rollbackAppend(sessionId: string, seq: number): void {
-    const cache = this.loadCache(sessionId);
-    if (cache.ackedSeq >= seq) {
-      throw new Error(`Cannot roll back acknowledged session journal entry ${sessionId}#${seq}`);
+  /** 恢复提交后重新取写锁。若其他连接已经完成修复，不拿旧的字节偏移去截新文件。 */
+  repairInterruptedTail(previous: SessionJournalLoaded, watermark: SessionJournalWatermark | null): boolean {
+    const { sessionId, journalBytes, interruptedTail } = previous;
+    if (!interruptedTail || this.inMemory) return false;
+    this.release(sessionId);
+    const cache = this.loadForProjection(sessionId, watermark);
+    if (!cache.interruptedTail) return false;
+    if (cache.lastSeq !== (watermark?.seq ?? 0) || cache.lastSeq !== previous.lastSeq ||
+      cache.journalBytes !== journalBytes || !cache.interruptedTail.equals(interruptedTail)) {
+      throw new Error("Session journal interrupted tail changed during recovery");
     }
-    if (cache.lastSeq !== seq) {
-      throw new Error(
-        `Cannot roll back session journal entry ${sessionId}#${seq}: latest is ${cache.lastSeq}`,
-      );
-    }
-    const lastAppend = cache.lastAppend;
-    if (!lastAppend || lastAppend.seq !== seq) {
-      throw new Error(`Cannot roll back session journal entry ${sessionId}#${seq}: append metadata missing`);
-    }
-    if (this.inMemory) {
-      const memory = this.memorySessions.get(sessionId);
-      if (!memory || memory.entries.at(-1)?.seq !== seq) {
-        throw new Error(`Cannot roll back in-memory session journal entry ${sessionId}#${seq}`);
-      }
-      memory.entries.pop();
-    } else {
-      const paths = getSessionJournalPaths(this.rootDir, sessionId);
-      truncateSync(paths.journal, lastAppend.previousJournalBytes);
-      let handle: number | undefined;
-      try {
-        handle = openSync(paths.journal, "r+");
-        fsyncSync(handle);
-      } finally {
-        if (handle !== undefined) closeSync(handle);
-      }
-    }
-    const entries = cache.entries.filter((entry) => entry.seq !== seq);
-    let state = cache.snapshotState;
-    for (const entry of entries) state = applyJournalOps(state, entry.ops);
-    cache.entries = entries;
-    cache.state = state;
-    cache.lastSeq = seq - 1;
-    cache.journalBytes = lastAppend.previousJournalBytes;
-    cache.physicalEntryCount = Math.max(0, cache.physicalEntryCount - 1);
-    delete cache.lastAppend;
-  }
-
-  acknowledge(sessionId: string, seq: number): void {
-    const cache = this.loadCache(sessionId);
-    const next = Math.min(cache.lastSeq, Math.max(cache.ackedSeq, seq));
-    if (next === cache.ackedSeq) return;
-    const meta: SessionJournalMeta = {
-      version: SESSION_JOURNAL_FORMAT_VERSION,
-      sessionId,
-      ackedSeq: next,
-      snapshotSeq: cache.snapshotSeq,
-    };
-    if (this.inMemory) {
-      this.memorySessions.get(sessionId)!.meta = meta;
-      cache.ackedSeq = next;
-      return;
-    }
-    const paths = getSessionJournalPaths(this.rootDir, sessionId);
-    // ack 是恢复游标：只有 meta 持久化成功后才更新内存，避免内存领先磁盘。
-    this.writeMetaFile(meta, paths.meta);
-    cache.ackedSeq = next;
-  }
-
-  maybeCompact(sessionId: string): boolean {
-    const cache = this.loadCache(sessionId);
-    if (
-      cache.journalBytes < this.maxJournalBytes &&
-      cache.physicalEntryCount < this.maxJournalEntries
-    ) {
-      return false;
-    }
-    this.compact(sessionId);
+    truncateTail(getSessionJournalPaths(this.rootDir, sessionId).journal, journalBytes, interruptedTail);
+    delete cache.interruptedTail;
+    cache.truncatedInvalidTail = true;
     return true;
   }
 
-  compact(sessionId: string): void {
+  appendEntry(sessionId: string, ops: SessionJournalOp[], time?: number, batch?: SessionJournalBatch): SessionJournalEntry {
+    if (!ops.length) throw new Error("Session journal entry requires at least one op");
+    if (!this.hasSession(sessionId)) this.initializeBaseline(sessionId, emptyJournalState());
     const cache = this.loadCache(sessionId);
-    if (
-      cache.snapshotSeq === cache.lastSeq &&
-      cache.physicalEntryCount === 0 &&
-      cache.journalBytes === 0
-    ) {
+    if (cache.interruptedTail || cache.missingSnapshot) throw new Error("Session journal requires recovery before append");
+    const seq = cache.lastSeq + 1;
+    const entry = createJournalRecord({ sessionId, seq, time: time ?? this.now(), ops, batch });
+    const line = Buffer.from(`${encodeJournalEntry(entry)}\n`);
+    const state = applyJournalOps(cache.state, entry.ops);
+    const previousBytes = cache.journalBytes;
+    if (!this.inMemory) {
+      try {
+        appendLineSync(getSessionJournalPaths(this.rootDir, sessionId).journal, line, previousBytes,
+          () => this.hooks.afterAppendSync?.(sessionId));
+      } catch (error) {
+        this.release(sessionId);
+        throw error;
+      }
+    }
+    cache.state = state;
+    cache.entries.push(entry);
+    cache.lastSeq = seq;
+    cache.journalEntryCount++;
+    cache.journalBytes += line.length;
+    cache.lastAppend = { seq, previousBytes };
+    return entry;
+  }
+
+  /** 必须由调用方先证明 SQL 事务未提交。长度与尾部原文都相同，才有权撤销这次追加。 */
+  rollbackAppend(sessionId: string, seq: number): void {
+    const cache = this.loadCache(sessionId);
+    const last = cache.entries.at(-1);
+    if (cache.lastSeq !== seq || cache.lastAppend?.seq !== seq || !last || last.seq !== seq) {
+      throw new Error("Session journal rollback cannot identify the last append");
+    }
+    const { previousBytes } = cache.lastAppend;
+    if (!this.inMemory) {
+      const line = Buffer.from(`${encodeJournalEntry(last)}\n`);
+      try {
+        truncateTail(getSessionJournalPaths(this.rootDir, sessionId).journal, previousBytes, line);
+      } finally {
+        this.release(sessionId);
+      }
       return;
     }
-    const snapshot = createJournalSnapshot({
-      sessionId,
-      seq: cache.lastSeq,
-      time: this.now(),
-      state: cache.state,
-    });
-    if (this.inMemory) {
-      const memory = this.memorySessions.get(sessionId)!;
-      memory.snapshot = snapshot;
-      memory.entries = [];
-      memory.meta = {
-        ...memory.meta,
-        snapshotSeq: cache.lastSeq,
-      };
-      this.hooks.afterSnapshotWrite?.(sessionId);
-      this.hooks.beforeJournalReplace?.(sessionId);
-      this.hooks.afterJournalReplace?.(sessionId);
-    } else {
-      const paths = getSessionJournalPaths(this.rootDir, sessionId);
-      atomicWriteFileSync(paths.snapshot, encodeJournalSnapshot(snapshot));
-      this.hooks.afterSnapshotWrite?.(sessionId);
-      this.hooks.beforeJournalReplace?.(sessionId);
-      // 先持久化新快照，再用原子替换把旧日志截断为空；中间崩溃由 snapshotSeq 跳过旧条目。
-      atomicWriteFileSync(paths.journal, "");
-      this.hooks.afterJournalReplace?.(sessionId);
-      this.writeMetaFile(
-        {
-          version: SESSION_JOURNAL_FORMAT_VERSION,
-          sessionId,
-          ackedSeq: cache.ackedSeq,
-          snapshotSeq: cache.lastSeq,
-        },
-        paths.meta,
-      );
+    cache.entries.pop();
+    cache.state = cache.entries.reduce((state, entry) => applyJournalOps(state, entry.ops), cache.snapshotState);
+    cache.lastSeq--;
+    cache.journalEntryCount--;
+    cache.journalBytes = previousBytes;
+    delete cache.lastAppend;
+  }
+
+  needsCompaction(sessionId: string): boolean {
+    const cache = this.cache.get(sessionId);
+    return !!cache && (cache.missingSnapshot === true || cache.journalBytes >= this.maxJournalBytes ||
+      cache.journalEntryCount >= this.maxJournalEntries);
+  }
+
+  /** 第一把写锁只发布已核实的快照。返回的清理步骤必须在成功释放该锁后重新持锁执行。 */
+  prepareCompaction(db: DatabaseSync, sessionId: string): (() => void) | undefined {
+    if (!db.isTransaction) throw new Error("Session journal compaction requires the write lock");
+    const deleting = db.prepare("select 1 from session_purge where session_id=?");
+    if (deleting.get(sessionId)) return;
+    const watermark = readJournalWatermark(db, sessionId);
+    if (!watermark) return;
+    const rebuilding = this.cache.get(sessionId)?.missingSnapshot;
+    this.release(sessionId);
+    // 解析和清理复核必须使用同一份原文字节，不能在校验之后再读另一份文件作为删除凭据。
+    const paths = getSessionJournalPaths(this.rootDir, sessionId);
+    const oldLog = this.inMemory ? undefined : readFileSync(paths.journal);
+    const cache = this.loadCache(sessionId, oldLog);
+    validatePosition(cache, watermark);
+    if (cache.missingSnapshot && !rebuilding) throw new Error("Session journal snapshot lost before compaction");
+    if (cache.interruptedTail || cache.lastSeq !== watermark.seq) {
+      throw new Error("Cannot compact unprojected session journal entries");
     }
-    cache.snapshotSeq = cache.lastSeq;
-    cache.snapshotState = cache.state;
-    cache.entries = [];
-    cache.journalBytes = 0;
-    cache.physicalEntryCount = 0;
+    if (!cache.journalEntryCount) return;
+    if (projectionDigest(cache.state) !== projectionDigest(captureSessionJournalState(db, sessionId))) {
+      throw new Error("Session journal compaction projection mismatch");
+    }
+    const snapshot = createJournalSnapshot({
+      sessionId, seq: cache.lastSeq, entryChecksum: watermark.checksum, time: this.now(), state: cache.state,
+    });
+    const snapshotBytes = Buffer.from(encodeJournalSnapshot(snapshot));
+    if (!this.inMemory) atomicWriteFileSync(paths.snapshot, snapshotBytes);
+    this.release(sessionId);
+    this.hooks.afterSnapshotWrite?.(sessionId);
+    return () => {
+      if (!db.isTransaction) throw new Error("Session journal trim requires the write lock");
+      this.hooks.beforeJournalReplace?.(sessionId);
+      // 两次锁之间可能另有写入或清理。即便长度未变，也不能把另一份日志当成本次快照的前缀。
+      const current = readJournalWatermark(db, sessionId);
+      if (deleting.get(sessionId) || current?.seq !== watermark.seq || current.checksum !== watermark.checksum) return;
+      if (oldLog) {
+        if (!readFileSync(paths.snapshot).equals(snapshotBytes) || !readFileSync(paths.journal).equals(oldLog)) {
+          throw new Error("Session journal changed before trim");
+        }
+        atomicWriteFileSync(paths.journal, Buffer.alloc(0));
+      }
+      this.cache.set(sessionId, snapshotCache(sessionId, snapshot.state, snapshot.seq, snapshot.entryChecksum));
+      this.hooks.afterJournalReplace?.(sessionId);
+    };
   }
 
   deleteSession(sessionId: string): void {
     this.cache.delete(sessionId);
-    if (this.inMemory) {
-      this.memorySessions.delete(sessionId);
-      return;
-    }
+    if (this.inMemory) return;
     const paths = getSessionJournalPaths(this.rootDir, sessionId);
-    for (const path of [paths.journal, paths.snapshot, paths.meta]) {
-      rmSync(path, { force: true });
-    }
+    for (const path of [paths.journal, paths.snapshot, paths.meta]) rmSync(path, { force: true });
   }
+}
 
-  /**
-   * 快路径：仅在 journal 中存在未 ack 的有效条目时才完整加载快照。
-   * 返回 null 表示该会话无需恢复。
-   */
-  loadPendingRecovery(sessionId: string): SessionJournalLoaded | null {
-    if (!this.hasSession(sessionId)) return null;
-    if (this.inMemory) {
-      const memory = this.memorySessions.get(sessionId);
-      if (!memory) return null;
-      const pending = memory.entries.some(
-        (entry) => entry.seq > memory.snapshot.seq && entry.seq > memory.meta.ackedSeq,
-      );
-      return pending ? this.loadSessionState(sessionId) : null;
-    }
-    const paths = getSessionJournalPaths(this.rootDir, sessionId);
-    if (!existsSync(paths.journal)) return null;
-    const buffer = readFileSync(paths.journal);
-    if (buffer.length === 0) return null;
-    const meta = readMetaFile(paths.meta, sessionId);
-    if (!meta) {
-      const loaded = this.loadSessionState(sessionId);
-      if (!loaded) return null;
-      const pending = loaded.entries.some(
-        (entry) => entry.seq > loaded.snapshotSeq && entry.seq > loaded.ackedSeq,
-      );
-      return pending ? loaded : null;
-    }
-    const validation = validateJournalBytes(sessionId, buffer, meta.snapshotSeq);
-    if (validation.invalidTail) {
-      // 让完整加载负责截断损坏尾部并计算真实 state。
-      const loaded = this.loadSessionState(sessionId);
-      if (!loaded) return null;
-      const pending = loaded.entries.some(
-        (entry) => entry.seq > loaded.snapshotSeq && entry.seq > loaded.ackedSeq,
-      );
-      return pending ? loaded : null;
-    }
-    const pending = validation.entries.some(
-      (entry) => entry.seq > meta.snapshotSeq && entry.seq > meta.ackedSeq,
-    );
-    return pending ? this.loadSessionState(sessionId) : null;
+const POSITION_SCOPE = "scope='session' and namespace='session-journal' and key='projection'";
+
+export function projectedSessionIds(db: DatabaseSync): string[] {
+  return db.prepare(`select scope_id from local_setting where ${POSITION_SCOPE}`).all()
+    .map((row) => String(row.scope_id));
+}
+
+export function readJournalWatermark(db: DatabaseSync, sessionId: string): SessionJournalWatermark | null {
+  const row = db.prepare(`select schema_version, value from local_setting where ${POSITION_SCOPE} and scope_id=?`)
+    .get(sessionId);
+  if (!row) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(String(row.value));
+  } catch (error) {
+    throw new Error("Invalid session journal watermark", { cause: error });
   }
-
-  private loadCache(sessionId: string): SessionJournalCache {
-    const cached = this.cache.get(sessionId);
-    if (cached) return cached;
-    return this.inMemory ? this.loadMemoryCache(sessionId) : this.loadFileCache(sessionId);
+  if (row.schema_version !== 1 || !value || typeof value !== "object" ||
+    !("seq" in value) || typeof value.seq !== "number" || !Number.isSafeInteger(value.seq) || value.seq < 1 ||
+    !("checksum" in value) || typeof value.checksum !== "string" || !/^[a-f0-9]{64}$/.test(value.checksum)) {
+    throw new Error("Invalid session journal watermark");
   }
+  return { seq: value.seq, checksum: value.checksum };
+}
 
-  private loadMemoryCache(sessionId: string): SessionJournalCache {
-    let memory = this.memorySessions.get(sessionId);
-    if (!memory) {
-      const snapshot = createJournalSnapshot({
-        sessionId,
-        seq: 0,
-        time: this.now(),
-        state: emptyJournalState(),
-      });
-      memory = {
-        snapshot,
-        entries: [],
-        meta: {
-          version: SESSION_JOURNAL_FORMAT_VERSION,
-          sessionId,
-          ackedSeq: 0,
-          snapshotSeq: 0,
-        },
-      };
-      this.memorySessions.set(sessionId, memory);
+export function stageJournalWatermark(db: DatabaseSync, sessionId: string, position: SessionJournalWatermark): void {
+  if (!db.isTransaction) throw new Error("Session journal watermark requires a projection transaction");
+  const { seq, checksum } = position;
+  const now = Date.now();
+  // 只保存位置和摘要，不把 entry 的 ops 或正文再次写进水位。恢复和业务提交共用本入口。
+  const updated = db.prepare(`insert into local_setting
+    (scope,scope_id,namespace,key,value,schema_version,time_created,time_updated)
+    values ('session',?,'session-journal','projection',?,1,?,?)
+    on conflict(scope,scope_id,namespace,key) do update set
+      value=excluded.value,time_updated=excluded.time_updated
+    where local_setting.schema_version=1 and json_extract(local_setting.value, '$.seq') < ?`)
+    .run(sessionId, JSON.stringify({ seq, checksum }), now, now, seq);
+  // changes 只证明外层语句命中，不能证明触发器执行后同事务可见的水位仍对应本次追加。
+  const staged = readJournalWatermark(db, sessionId);
+  if (updated.changes !== 1 || staged?.seq !== seq || staged.checksum !== checksum) {
+    throw new Error("Session journal watermark did not advance to the projected entry");
+  }
+}
+
+export function repairInterruptedTails(
+  db: DatabaseSync,
+  journal: SessionJournal,
+  tails: readonly SessionJournalLoaded[],
+): number {
+  if (!tails.length) return 0;
+  let repaired = 0;
+  db.exec("begin immediate");
+  try {
+    const deleting = db.prepare("select 1 from session_purge where session_id=?");
+    for (const loaded of tails) {
+      if (deleting.get(loaded.sessionId)) continue;
+      if (journal.repairInterruptedTail(loaded, readJournalWatermark(db, loaded.sessionId))) repaired++;
     }
-    const snapshotState = memory.snapshot.state;
-    assertStateOwnership(sessionId, snapshotState, "snapshot");
-    let state = snapshotState;
-    let lastSeq = memory.snapshot.seq;
-    let physicalEntryCount = 0;
-    const entries: SessionJournalEntry[] = [];
-    for (const entry of memory.entries) {
-      physicalEntryCount += 1;
-      if (entry.sessionId !== sessionId) {
-        throw new Error(`Session journal entry session mismatch: ${entry.sessionId} != ${sessionId}`);
+    db.exec("commit");
+    return repaired;
+  } catch (error) {
+    try {
+      if (db.isTransaction) db.exec("rollback");
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "Session journal tail repair rollback failed", { cause: error });
+    }
+    throw error;
+  }
+}
+
+export function compactProjectedJournals(db: DatabaseSync, journal: SessionJournal, sessionIds: readonly string[]): void {
+  // 不能从未提交的投影发布快照，也不能回滚调用方的业务事务。
+  if (db.isTransaction) throw new Error("Session journal maintenance requires a committed projection");
+  for (const id of new Set(sessionIds)) {
+    if (!journal.needsCompaction(id)) continue;
+    try {
+      db.exec("begin immediate");
+      const trim = journal.prepareCompaction(db, id);
+      db.exec("commit");
+      if (!trim) continue;
+      db.exec("begin immediate");
+      trim();
+      db.exec("commit");
+    } catch (error) {
+      // 维护提交失败只留下快照和完整旧前缀。业务已提交，不诱导调用方重发命令。
+      journal.release(id);
+      try {
+        if (db.isTransaction) db.exec("rollback");
+      } catch (rollbackError) {
+        throw new AggregateError([error, rollbackError], "Session journal maintenance rollback failed", { cause: error });
       }
-      if (entry.seq <= memory.snapshot.seq) continue;
-      if (entry.seq !== lastSeq + 1) {
-        throw new Error(`Session journal sequence gap: expected ${lastSeq + 1}, got ${entry.seq}`);
-      }
-      state = applyJournalOps(state, entry.ops);
-      entries.push(entry);
-      lastSeq = entry.seq;
+      const code = error && typeof error === "object" && "code" in error ? String(error.code) : "IO";
+      process.emitWarning(`Session journal compaction deferred after commit (${code})`, { code: "SESSION_JOURNAL_COMPACTION" });
     }
-    const cache: SessionJournalCache = {
-      state,
-      snapshotState,
-      snapshotSeq: memory.snapshot.seq,
-      lastSeq,
-      ackedSeq: Math.min(lastSeq, Math.max(0, memory.meta.ackedSeq)),
-      entries,
-      journalBytes: entries.reduce(
-        (total, entry) => total + Buffer.byteLength(`${encodeJournalEntry(entry)}\n`, "utf8"),
-        0,
-      ),
-      physicalEntryCount,
-      truncatedInvalidTail: false,
-    };
-    this.cache.set(sessionId, cache);
-    return cache;
-  }
-
-  private loadFileCache(sessionId: string): SessionJournalCache {
-    const paths = getSessionJournalPaths(this.rootDir, sessionId);
-    const snapshotState = emptyJournalState();
-    let snapshotSeq = 0;
-    if (existsSync(paths.snapshot)) {
-      const snapshot = decodeJournalSnapshotText(readFileSync(paths.snapshot, "utf8"));
-      if (!snapshot || snapshot.sessionId !== sessionId) {
-        throw new Error(`Session journal snapshot is corrupt or mismatched: ${paths.snapshot}`);
-      }
-      assertStateOwnership(sessionId, snapshot.state, "snapshot");
-      snapshotSeq = snapshot.seq;
-      snapshotState.session = snapshot.state.session;
-      snapshotState.messages = snapshot.state.messages;
-      snapshotState.parts = snapshot.state.parts;
-      snapshotState.sessionEntries = snapshot.state.sessionEntries;
-      snapshotState.sessionInputs = snapshot.state.sessionInputs;
-      snapshotState.todos = snapshot.state.todos;
-      snapshotState.sessionTarget = snapshot.state.sessionTarget;
-      snapshotState.modelUsages = snapshot.state.modelUsages;
-      snapshotState.toolUsages = snapshot.state.toolUsages;
-      snapshotState.turnUsages = snapshot.state.turnUsages;
-    }
-    let state: SessionJournalState = snapshotState;
-    let lastSeq = snapshotSeq;
-    let physicalEntryCount = 0;
-    let journalBytes = 0;
-    let truncatedInvalidTail = false;
-    const entries: SessionJournalEntry[] = [];
-    if (existsSync(paths.journal)) {
-      const buffer = readFileSync(paths.journal);
-      journalBytes = buffer.length;
-      const validation = validateJournalBytes(sessionId, buffer, snapshotSeq);
-      entries.push(...validation.entries);
-      for (const entry of validation.entries) state = applyJournalOps(state, entry.ops);
-      lastSeq = validation.lastSeq;
-      physicalEntryCount = validation.physicalEntryCount;
-      if (validation.invalidTail || validation.validBytes < buffer.length) {
-        truncatedInvalidTail = true;
-        try {
-          truncateSync(paths.journal, validation.validBytes);
-        } catch (error) {
-          // 尾部损坏无法截断时不能继续追加，否则后续有效行会跟在损坏半行后面。
-          throw new Error(`Failed to truncate corrupt session journal tail: ${paths.journal}`, {
-            cause: error,
-          });
-        }
-        journalBytes = validation.validBytes;
-      }
-    }
-    const meta = readMetaFile(paths.meta, sessionId);
-    const ackedSeq = Math.min(lastSeq, Math.max(0, meta?.ackedSeq ?? 0));
-    const cache: SessionJournalCache = {
-      state,
-      snapshotState,
-      snapshotSeq,
-      lastSeq,
-      ackedSeq,
-      entries,
-      journalBytes,
-      physicalEntryCount,
-      truncatedInvalidTail,
-    };
-    this.cache.set(sessionId, cache);
-    return cache;
-  }
-
-  private toLoaded(sessionId: string, cache: SessionJournalCache): SessionJournalLoaded {
-    return {
-      sessionId,
-      state: cache.state,
-      snapshotState: cache.snapshotState,
-      snapshotSeq: cache.snapshotSeq,
-      lastSeq: cache.lastSeq,
-      ackedSeq: cache.ackedSeq,
-      entries: [...cache.entries],
-      journalBytes: cache.journalBytes,
-      journalEntryCount: cache.physicalEntryCount,
-      truncatedInvalidTail: cache.truncatedInvalidTail,
-    };
-  }
-
-  private writeMetaFile(meta: SessionJournalMeta, path: string): void {
-    this.hooks.beforeMetaWrite?.(meta.sessionId, meta);
-    atomicWriteFileSync(path, `${JSON.stringify(meta, null, 2)}\n`);
   }
 }
 

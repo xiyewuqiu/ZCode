@@ -186,9 +186,11 @@ export function snapshotOf(
   // 状态合成的唯一实现（见 {@link synthesizeRunStatus}）。快照面的词汇表没有 pending，
   // 所以在最后一步折叠：runStatusToTaskStatus 把 pending 与 running 一起报成 running——
   // 这正是"在注册表里就是在跑"的既有行为（缺了它，刚 submit 的 run 第一次轮询就被判成 lost）。
-  const status: DynamicWorkflowRunSnapshot["status"] = runStatusToTaskStatus(
-    synthesizeRunStatus(entry, record?.status),
-  );
+  const runStatus = synthesizeRunStatus(entry, record?.status);
+  const status = runStatusToTaskStatus(runStatus);
+  // 外来 completed 行曾绕开状态合成，让 running / stopped 的快照带出别人的产物。
+  // 快照与详情共用同一条终态投影，只在对外字段名上区分 output 和 result。
+  const { result } = terminalResultField(runStatus, entry, record);
 
   // reports / artifacts / 活动时长只在终态取数：它们的唯一消费者是终态通知与终态 TaskOutput，
   // 而快照被后台追踪器反复轮询——在飞时读它们没有读者，只有成本。
@@ -200,7 +202,6 @@ export function snapshotOf(
   // 真实终态词 + 停止原因 + 结构化失败（apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md）：快照基类的
   // `status` 是后台任务追踪器的通用词汇（stopped 折成 cancelled、errored 折成 failed），通知
   // 要说真话只能读这三个字段。终态之前不带（还没有可说的终局）。
-  const runStatus = synthesizeRunStatus(entry, record?.status);
   const terminal = TERMINAL_RUN_STATUSES.has(runStatus);
   const stopReason = terminal ? stopReasonOf(entry, record) : undefined;
   const failure = terminal ? terminalErrorField(runStatus, entry, record).error : undefined;
@@ -258,13 +259,7 @@ export function snapshotOf(
     // （`entry.terminal.artifact` = 脚本顶层返回值，引擎内部也叫 artifact）是**两件不同的东西**：
     // 这里是脚本经 `artifact.*` 发布给用户看的产出，那里是给模型看的返回值。
     ...(settled ? artifactsOf(taskId, journal) : {}),
-    ...(entry?.terminal?.status === "completed"
-      ? { output: entry.terminal.artifact }
-      : // 重启后本进程的注册表是空的，产物只能从 journal 记录取（migration 0020 的
-        // result_json）。内存终态在上一支里优先——它是本进程刚从引擎手里接过的原值。
-        record?.status === "completed" && record.result !== undefined
-        ? { output: record.result }
-        : {}),
+    ...(result === undefined ? {} : { output: result }),
   };
 }
 
@@ -516,8 +511,11 @@ export function terminalResultField(
   row?: { result?: unknown },
 ): { result?: unknown } {
   if (status !== "completed") return {};
-  if (entry?.terminal?.status === "completed" && entry.terminal.artifact !== undefined) {
-    return { result: entry.terminal.artifact };
+  // 本地无返回值也是结论，不能用恰好同 runId 的旧行把它补成一次有产物的完成。
+  if (entry !== undefined) {
+    return entry.terminal?.status === "completed" && entry.terminal.artifact !== undefined
+      ? { result: entry.terminal.artifact }
+      : {};
   }
   // `result: null` 是合法产物（`ask<T | null>` 会返回它），所以判据是 `!== undefined`
   // 而不是真值性——解码侧同样只在列非 NULL 时才写出这个键。
@@ -559,7 +557,8 @@ export function terminalErrorField(
       },
     };
   }
-  if (row?.failure !== undefined) {
+  // 本地 user/model 停止没有失败；外来的失败行不能把它变成另一次 provider 停止。
+  if (entry === undefined && row?.failure !== undefined) {
     return {
       error: {
         code: row.failure.code,
@@ -663,7 +662,8 @@ export function toSessionSummary(
   // run，而快照 / 列表 / 详情三处都说它在跑。
   const status = synthesizeRunStatus(entry, row.status);
   const stopReason = stopReasonOf(entry, row);
-  const live = entry !== undefined && entry.terminal === undefined;
+  // 与快照、详情同源，不能一边报本地 stopped(provider)，一边读外来行的失败明细。
+  const { error } = terminalErrorField(status, entry, row);
   return {
     runId: row.runId,
     ...(row.toolCallId === undefined ? {} : { toolCallId: row.toolCallId }),
@@ -672,8 +672,7 @@ export function toSessionSummary(
     status,
     ...(stopReason === undefined ? {} : { stopReason }),
     ...lineageFields(row.resumedFrom, supersededByOf(entry, row)),
-    ...(live || row.failure?.code === undefined ? {} : { failureCode: row.failure.code }),
-    ...(live || row.failure?.message === undefined ? {} : { failureMessage: row.failure.message }),
+    ...(error === undefined ? {} : { failureCode: error.code, failureMessage: error.message }),
     resumable: isResumableSettlement(status, stopReason),
   };
 }

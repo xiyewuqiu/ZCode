@@ -4,33 +4,33 @@
 
 # Conversation Session E2E Coverage Matrix
 
-## 会话活动退出确认 SAC（2026-11-13）
+## 桌面会话只读挂接、写接管与零观察者 SRA（2026-12-26 F33）
 
-规格：[会话活动退出确认](../desktop/session-activity-close-confirmation.md)。候选：
-`packages/desktop/test/e2e/conversation-session/runtime/manual-review/pending/conversation-session-close-confirmation.test.ts`。
+[场景 SRA01–04](../conversation-session-case-catalog.md#桌面会话只读挂接写接管与零观察者sra2026-12-26-f33-accepted) · [总规格 §4.1](../specs/desktop-agent-evolution.md#41-中央执行与多端接入的验收合同目标非验证记录)。候选：`packages/desktop/test/e2e/conversation-session/runtime/manual-review/pending/conversation-session-close-confirmation.test.ts`。仅维护候选源码与同名 case-local 回放合同；本轮禁止执行，**以下断言全部未运行，没有通过产物，未晋升**。SAC01 的旧启动阻塞与历史检查结果均不能作为本组证据。
 
-- SAC01 前台 Host/CLI 活动计数：候选用真实 V4 command 和受控 provider stream 检查 idle→running→stopped/natural-finish 的 `GetDesktopSessionActivity` 变化。两次标准 replay 均未到达断言：第一次卡在 onboarding 按钮不可点击，第二次构建 renderer 时因磁盘空间不足（`os error 112`）在用例启动前失败。运行证据待补。
-- SAC01 原生退出确认取消：只在 production 打包 Desktop 上触发真实 `app.quit()` 和同步 native dialog；普通 E2E test 后端会 skip。尚无 production 打包运行证据。
-- SAC02 父 turn 结束后后台 Bash/子 Agent/workflow 仍运行：未覆盖。
-- SAC03 终态下独立 compact 开始/结束：CLI projection 回归已覆盖；Desktop/Main 运行时未覆盖。
-- SAC04 snapshot/delta/remove/runtime unavailable/换代/dispose：服务层运行时验收未覆盖。
-- SAC05 pending interaction/command 排除：本期不将它们纳入活动计数；端到端排除断言未覆盖。
+| ID | 状态 | 取证路径与待验断言 |
+| --- | --- | --- |
+| SRA01 | pending / 未运行 | `sra-owner` 首段 → 同会话双窗，B 聚焦收到 Escape，旁听确认无 `sendConversationCommandV4` 或接管；原窗 reload → 才放行 `SRA_READER_LIVE`。A/B 原行均收到新片段，A 可停止，B 显示只读说明、可接管、无写入口；主请求仍唯一在途，登记的工作区、owner 和租约未换。 |
+| SRA02 | pending / 未运行 | A 关闭后 B 点击接管 → `failed` 与同端口同号 `sessionResidentOwnerBusy` 同时成立 → 单独放行 `SRA_BUSY_LIVE`，原行继续更新；收尾仍只读且未换租约。再点击 → 同会话重订阅、重查 `getSessionAccess` → B 新 Host 与新写租约、输入可用 → `sra-successor`。核对上游用户/助手/续发角色顺序及两次主请求各一次。 |
+| SRA03 | pending / 未运行 | `sra-head` 在途且已排队 → 零原生窗口放行 → 仍为零窗时 `sra-queued` 已带首轮历史。`activate` 后选任务前即核对新窗路由；主 pane 长正文贴底 → `SRA_REOPEN_LIVE` → 上滚离底 → 原窗 reload → 自动贴底 → `SRA_RELOAD_LIVE`。核对原行增量、可见尾文、停止入口、Host PID、写租约；收尾后空队列、空闲及两次请求各一次。 |
+| SRA04 | pending / 未运行 | `sra-bg-start` → `sra-bg-parent`（父轮 idle，活动数 1）→ A 关、B 忙拒绝、B 关 → 零窗口原 Bash 输出增加 → `activate` 重绑，原 PID、workId、文件和写租约仍在。重挂不增请求；取消该 workId → 详情 `cancelled`、进程退出、仅一次 `sra-bg-killed`，活动数 0。复用 BGV 的 writer，不继承 BGV 的通过证据。 |
 
-SAC 候选和夹具合同、E2E typecheck、格式与架构检查通过。所有 SAC E2E 状态保持 pending；没有通过 artifact 前不得标记 covered。
+按 [§13](../specs/session-resident-attach.md#13-执行端空闲交接与后台保活覆盖-10-12-的旧判据) 和 [§4.1.0](../specs/desktop-agent-evolution.md#410-多入口并发与退出裁决验收要求不代表已运行) 取证。只读 Main 注册表用于比对归属元数据（路由号为 `webContents.id`），不以 PID、登记或活动计数证明 CLI 空闲。仅布置第二窗口时控制 `activate` 的既有窗口发现；旁听真实接管 RPC，不制造回执。SRA03 不留辅助窗；零窗期间的 Main CDP、回放网关及驱动重绑仍待实跑。未验证：忙拒绝具体由运行租约还是原 Host 裁决、接管与旧命令竞争、重绑回滚/迟到回执、无人审批、排空回收、后台 Cron 交错、并发冷恢复、远端及跨端重放；不计 F-APP-003。
 
-## 会话活动退出确认 SAC（2026-11-13）
+## 会话活动退出确认 SAC（2026-12-26 F34 增量）
 
-规格：[会话活动退出确认](../desktop/session-activity-close-confirmation.md)。候选：
-`packages/desktop/test/e2e/conversation-session/runtime/manual-review/pending/conversation-session-close-confirmation.test.ts`。
+[场景 SAC01–09](../conversation-session-case-catalog.md#会话活动退出确认sac2026-11-12-accepted) · [关窗与退出](../desktop/session-activity-close-confirmation.md) · [常驻会话 §13](../specs/session-resident-attach.md)。退出候选同上；BGV01 为已有正式用例 `packages/desktop/test/e2e/conversation-session/background/conversation-session-background-bash-output.test.ts`。**本轮仅静态维护，所有增量均未执行，无新增产物。** 2026-11-13 的 SAC 候选夹具、类型、格式与架构检查结果只对应当时版本。
 
 - SAC01 前台 Host/CLI 活动计数：候选通过真实 V4 command 与受控 provider stream 检查 idle→running→stopped/natural-finish 的 `GetDesktopSessionActivity` 变化。两次标准 replay 均未到达该断言：第一次卡在 onboarding 跳过按钮不可点击，第二次 build renderer 时磁盘空间不足（`os error 112`）而在用例启动前失败。运行证据待补。
-- SAC01 原生退出确认取消：只在打包且 `ZCODE_ENV=production` 的 Desktop 上触发真实 `app.quit()` 和同步 native dialog；普通 E2E test 后端会 skip，尚未取得 production 打包运行证据。
-- SAC02 父 turn 结束后后台 Bash/子 Agent/workflow 仍运行：未覆盖。
+- SAC01 取消（F33，2026-12-27，pending / 未运行）：Stop 分支核对原受控流在未放行时断开。显式退出仅限 production 打包验收，普通 WDIO 未打包时跳过；`isPackaged` 本身不证明编译环境。两次真实 `app.quit()`，只替代同步对话框的用户选择，两次都应默认取消。第一次后 `SAC_QUIT_LIVE` 必须在原行出现且活动数仍为 1，第二次后放行 `SAC_QUIT_DONE`；原窗、写租约未换，主请求一次，归零。无生产包运行证据。
+- SAC02 pending / 未运行：BGV01 父回合 idle 后后台 Bash 仍运行，关窗前和重挂后活动会话均为 1，任务及通知结束后归零。子 Agent、workflow 的活动计数未验。
 - SAC03 终态下独立 compact 开始/结束：CLI projection 回归已覆盖，Desktop/Main 运行时未覆盖。
 - SAC04 snapshot/delta/remove/runtime unavailable/换代/dispose：服务层运行时验收未覆盖。
-- SAC05 pending interaction/command 排除：本期实现不将它们纳入活动计数；端到端排除断言未覆盖。
-
-SAC 候选和夹具合同、E2E typecheck、格式与架构检查通过。所有 SAC E2E 状态保持 pending；没有通过 artifact 前不得标记 covered。
+- SAC05 仅 pending interaction/command 不增加显示计数，但不能判空；端到端未验。
+- SAC06 pending / 未运行：SRA03 观察队列推进；BGV01 在零原生窗口时才释放 `EXPLICIT` 第二道文件屏障，重开前从原文件读到 `EXPLICIT_THIRD_no_newline`。未知探测、无人审批、排空后仅回收一次未实跑。
+- SAC07 pending / 未运行：BGV01 原 Host PID、Bash PID、sessionId、workId 和输出路径保持，重挂后无额外主请求；SRA01/03 分别验只读/可写原窗 reload。仅走 `activate`，不是托盘/第二实例实测；崩溃、投递失败及探测代际竞争未在桌面执行。
+- SAC08 pending / 未运行：`packages/desktop/test/sessionResidentAttach.test.ts` 的 Hub 断言包括读路由阻塞探测、最后退订回执后唤醒、探测中新 acquire 先通知 `onRetainedHostRouted` 再发 `owner-subscribe`。`sessionResidentTakeover.test.ts` 的接管握手拒绝重绑保留原 owner。这些是定向源码，不是 Main 撤销探测或 CLI 空闲的 E2E 证据。
+- SAC09 未覆盖：托盘隐藏/退出、显式确认清理及重开与回收竞争。
 
 ## 2026-11-12 对话与会话候选转正
 
@@ -1560,7 +1560,7 @@ BGV01–BGV06：accepted；2026-09-10 用户确认实时演示后通过 promotio
 
 | 范围              | 已有证据                                                                                              | 尚未执行                                    |
 | ----------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| BGV01/02/03/05/06 | Desktop 本地真实文件、barrier、进程与 UI；hook 单测覆盖隐藏无请求、慢响应、重试和迟到结果             | —                                           |
+| BGV01/02/03/05/06 | Desktop 本地真实文件、barrier、进程与 UI；hook 单测覆盖隐藏无请求、慢响应、重试和迟到结果             | BGV01 关窗后台输出、重挂和活动数（SAC02/06/07，F34 未执行） |
 | BGV04             | Desktop 主/子会话及并发会话；service/tab 单测覆盖 workspaceIdentity、remoteSessionId、两种 clientMode | Desktop SSH/WSL 工作区和手机远控完整 UI E2E |
 | 平台读取          | macOS/Linux Node 24.14.0；Windows Git Bash/CMD Node 24.14.0、25.9.0，均实跑 adapter                   | Windows/Linux Desktop UI E2E                |
 

@@ -19,6 +19,15 @@ export function toDisposable(fn: () => void): IDisposable {
   return { dispose: once(fn) };
 }
 
+// 释放外部监听器可能同步抛错；不能因此跳过同一连接剩余的退订和请求结算。
+export function disposeSafely(item: IDisposable | undefined | null): void {
+  try {
+    item?.dispose();
+  } catch (error) {
+    console.error("RPC cleanup failed", error);
+  }
+}
+
 function once(fn: () => void): () => void {
   let called = false;
   return () => {
@@ -53,7 +62,7 @@ export class DisposableStore implements IDisposable {
     }
     this.isDisposed = true;
     for (const item of this.items) {
-      item.dispose();
+      disposeSafely(item);
     }
     this.items.clear();
   }
@@ -76,15 +85,20 @@ export namespace Event {
   /** 只触发一次就自动取消订阅 */
   export function once<T>(event: Event<T>): Event<T> {
     return (listener) => {
-      let fired = false;
-      const disposable = event((e) => {
-        if (!fired) {
-          fired = true;
-          disposable.dispose();
-          listener(e);
-        }
+      // 注册时就可能同步回放首帧。先封住重入，等源返回真实句柄后再补退订。
+      let done = false;
+      let subscription: IDisposable | undefined;
+      const stop = toDisposable(() => {
+        done = true;
+        disposeSafely(subscription);
       });
-      return disposable;
+      subscription = event((e) => {
+        if (done) return;
+        stop.dispose();
+        listener(e);
+      });
+      if (done) disposeSafely(subscription);
+      return stop;
     };
   }
 
@@ -138,16 +152,21 @@ export class Emitter<T> implements IDisposable {
       const isFirst = this.listeners.size === 0;
       this.listeners.add(listener);
 
-      if (isFirst) {
-        this.options?.onWillAddFirstListener?.();
-      }
-
-      return toDisposable(() => {
-        this.listeners.delete(listener);
-        if (this.listeners.size === 0) {
+      const subscription = toDisposable(() => {
+        if (this.listeners.delete(listener) && this.listeners.size === 0) {
           this.options?.onDidRemoveLastListener?.();
         }
       });
+      if (isFirst) {
+        try {
+          this.options?.onWillAddFirstListener?.();
+        } catch (error) {
+          // 首次绑定失败时调用方拿不到句柄，必须在这里撤掉占位监听。
+          disposeSafely(subscription);
+          throw error;
+        }
+      }
+      return subscription;
     };
   }
 
@@ -155,14 +174,26 @@ export class Emitter<T> implements IDisposable {
     if (this.disposed) {
       return;
     }
+    // 一端异常不能截断其他订阅的终态；同步投递失败仍须对上层可见，不能误 ACK。
+    let errors: unknown[] | undefined;
     for (const listener of [...this.listeners]) {
-      listener(event);
+      if (!this.listeners.has(listener)) continue;
+      try {
+        listener(event);
+      } catch (error) {
+        (errors ??= []).push(error);
+      }
     }
+    if (errors?.length === 1) throw errors[0];
+    if (errors) throw new AggregateError(errors, "RPC event delivery failed");
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
+    const hadListeners = this.listeners.size > 0;
     this.listeners.clear();
+    if (hadListeners) this.options?.onDidRemoveLastListener?.();
   }
 }
 
@@ -176,18 +207,44 @@ interface EmitterOptions {
  * 用于 getDelayedChannel 中：先创建 Relay，等 channel promise resolve 后切换 input。
  */
 export class Relay<T> implements IDisposable {
-  private emitter = new Emitter<T>();
-  private inputDisposable: IDisposable = { dispose() {} };
+  private source?: Event<T>;
+  private binding?: { subscription?: IDisposable };
+  private disposed = false;
+  private emitter = new Emitter<T>({
+    onWillAddFirstListener: () => this.bind(),
+    onDidRemoveLastListener: () => {
+      const previous = this.binding;
+      this.binding = undefined;
+      disposeSafely(previous?.subscription);
+    },
+  });
 
   readonly event = this.emitter.event;
 
   set input(event: Event<T>) {
-    this.inputDisposable.dispose();
-    this.inputDisposable = event((e) => this.emitter.fire(e));
+    if (this.disposed) return;
+    this.source = event;
+    // delayed channel 的 Promise 可能在最后一位听众离开后才返回。
+    if (this.binding) this.bind();
+  }
+
+  private bind(): void {
+    const previous = this.binding;
+    const binding: { subscription?: IDisposable } = {};
+    this.binding = binding;
+    disposeSafely(previous?.subscription);
+    if (!this.source || this.binding !== binding) return;
+    const subscription = this.source((e) => {
+      if (this.binding === binding) this.emitter.fire(e);
+    });
+    // 首帧回调可同步切源或退订，旧句柄不得覆盖新一代。
+    if (this.binding === binding) binding.subscription = subscription;
+    else disposeSafely(subscription);
   }
 
   dispose(): void {
-    this.inputDisposable.dispose();
+    this.disposed = true;
+    this.source = undefined;
     this.emitter.dispose();
   }
 }
@@ -198,21 +255,37 @@ export class Relay<T> implements IDisposable {
  */
 export class EventMultiplexer<T> implements IDisposable {
   private readonly emitter = new Emitter<T>();
-  private readonly disposables: IDisposable[] = [];
+  private readonly disposables = new Set<IDisposable>();
+  private disposed = false;
 
   readonly event = this.emitter.event;
 
   add(event: Event<T>): IDisposable {
-    const d = event((e) => this.emitter.fire(e));
-    this.disposables.push(d);
-    return d;
+    if (this.disposed) return toDisposable(() => {});
+    let subscription: IDisposable | undefined;
+    // 每路退出时从集合摘掉自身，不能把已断开的连接一直保留到多播结束。
+    const entry = toDisposable(() => {
+      this.disposables.delete(entry);
+      disposeSafely(subscription);
+    });
+    this.disposables.add(entry);
+    try {
+      subscription = event((e) => {
+        if (this.disposables.has(entry)) this.emitter.fire(e);
+      });
+    } catch (error) {
+      entry.dispose();
+      throw error;
+    }
+    if (this.disposed) disposeSafely(subscription);
+    return entry;
   }
 
   dispose(): void {
-    for (const d of this.disposables) {
-      d.dispose();
-    }
+    if (this.disposed) return;
+    this.disposed = true;
     this.emitter.dispose();
+    for (const d of this.disposables) d.dispose();
   }
 }
 
@@ -239,8 +312,13 @@ export class CancellationTokenSource implements IDisposable {
 
   get token(): CancellationToken {
     if (!this._token) {
+      const source = this;
       this._token = {
-        isCancellationRequested: false,
+        get isCancellationRequested() {
+          // 取消状态必须是动态读取；快照值会让 ChannelServer 的退订/断连
+          // 已触发 cancel，但业务 channel 仍观察到 false，导致工作继续占住旧连接。
+          return source._isCancelled;
+        },
         onCancellationRequested: this.emitter.event,
       };
     }

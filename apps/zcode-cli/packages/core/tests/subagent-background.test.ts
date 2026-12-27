@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -36,7 +36,7 @@ import { createRuntimeCommandId } from "../src/runtime/command-queue.js";
 import type { PromptRuntimeCommand } from "../src/runtime/command-queue.js";
 import { createTurnFailureError } from "../src/runtime/helpers/turn-errors.js";
 import { createInMemoryHookRunner } from "../src/hooks/index.js";
-import { createExploreSubagentPort } from "../src/subagent/runner.js";
+import { createExploreSubagentPort, type ParentTaskNotificationCommand } from "../src/subagent/runner.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 import { createTestModelFactory } from "./test-runtime-model.js";
 
@@ -185,7 +185,7 @@ describe("subagent background notifications", () => {
     ).toContain(longError);
     expect(stoppedByModel).toBe(
       [
-        ...header,
+        ...header.slice(0, -1),
         "<status>killed</status>",
         '<summary>Agent "Review "auth" changes" was stopped by ZCode</summary>',
         note,
@@ -198,6 +198,299 @@ describe("subagent background notifications", () => {
     expect(stoppedBySystem).toContain(
       '<summary>Agent "Review "auth" changes" was stopped</summary>',
     );
+  });
+
+  it("keeps the report and a closed notification when the escaped failure exceeds the block budget", () => {
+    const notification = formatLocalAgentTaskNotification({
+      agentId: "agent_failure", description: "review", parentToolCallId: "review-tool",
+      status: "failed", error: `original failure ${"&".repeat(30_000)}`, result: "partial <report>",
+    });
+    expect(notification).toContain("failed: original failure");
+    expect(notification).toContain("<result>partial &lt;report&gt;</result>");
+    expect(notification).not.toContain("<output-file>");
+    expect(notification.endsWith("</task-notification>")).toBe(true);
+  });
+
+  it("accepts separate cross-turn messages only for the owning parent and seals callbacks before todo I/O", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const notifications: ParentTaskNotificationCommand[] = [];
+    const delivered: string[] = [];
+    const finish = createDeferred<void>();
+    const reading = createDeferred<void>();
+    const release = createDeferred<void>();
+    const installed = createDeferred<void>();
+    const base = createSubagentRunRequest({ sessionId: createSessionId("message-owner"), turnId: createTurnId() });
+    let late!: () => void;
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry,
+      emitParentEvent: async () => {},
+      enqueueParentTaskNotification: (command) => { notifications.push(command); },
+      readChildSessionTodos: async () => {
+        reading.resolve();
+        await release.promise;
+        return [];
+      },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        late = () => {
+          request.registerMessageSink?.({ send: async ({ message }) => {
+            delivered.push(message);
+            request.onUnparked?.();
+            return delivered.length === 1 ? "new_turn" : "steered";
+          } });
+          request.onParked?.({ result: { response: "waiting", events: [] }, runningBackgroundTasks: [] });
+        };
+        late();
+        installed.resolve();
+        await finish.promise;
+        return { events: [], response: "done", traceId: request.traceContext.traceId };
+      },
+    });
+    try {
+      const launch = await port.start!(base);
+      await installed.promise;
+      const message = { ...base, to: launch.agentId, message: " same body ", summary: "preview" };
+      await expect(port.sendMessage!({ ...message, sessionId: createSessionId("other-parent") }))
+        .resolves.toMatchObject({ status: "failed" });
+      // 同一父工具调用在解除 parked 的同步订阅中重入，不能再次 steer；不同调用即使同文也要送达。
+      let replay: ReturnType<NonNullable<typeof port.sendMessage>> | undefined;
+      const unsubscribe = registry.subscribe(() => {
+        if (registry.get(launch.agentId)?.parked) return;
+        unsubscribe();
+        replay = port.sendMessage!(message);
+      });
+      const first = port.sendMessage!(message);
+      const separate = port.sendMessage!({ ...message, parentToolCallId: "another-call" });
+      const receipt = await first;
+      expect(receipt).toMatchObject({ delivery: "queued" });
+      await expect(replay).resolves.toEqual(receipt);
+      await expect(separate).resolves.toMatchObject({ delivery: "steered" });
+      await expect(port.sendMessage!({ ...message, turnId: createTurnId() })).resolves.toMatchObject({ delivery: "steered" });
+      finish.resolve();
+      await reading.promise;
+      late();
+      expect(registry.get(launch.agentId)).not.toHaveProperty("messageSink");
+      await expect(port.sendMessage!(message)).resolves.toMatchObject({ status: "failed" });
+      expect(delivered).toEqual([" same body ", " same body ", " same body "]);
+      release.resolve();
+      await registry.waitForTerminal(launch.agentId);
+      expect(notifications.map((item) => item.originMeta.subagentInterim ?? false)).toEqual([true, false]);
+    } finally {
+      finish.resolve();
+      release.resolve();
+      await port.close?.();
+    }
+  });
+
+  it("hands both await_members results to one model continuation, not separate wake turns", async () => {
+    const sessionId = createSessionId("await-members-handoff");
+    const eventStore = createTestSessionEventStore();
+    const calls: string[] = [];
+    const members = ["agent_group_a", "agent_group_b"];
+    const runtime = createTestAgentRuntime(
+      sessionId,
+      { mode: "yolo", workingDirectory: tmpdir(), titleGeneration: { enabled: false } },
+      {
+        eventStore,
+        modelFactory: createTestModelFactory({
+          async generateText(request: { messages: readonly { content: ModelMessageContent }[] }) {
+            calls.push(providerMessagesToText(request.messages));
+            if (calls.length > 1) return modelTextResult("group summary");
+            return {
+              ...modelTextResult(""),
+              finishReason: "tool-calls",
+              toolCalls: [{
+                id: "wait-group", name: "await_members", input: { members: [...members, members[0]] },
+              }],
+            };
+          },
+        } as never),
+      },
+    );
+    const owner = runtime as unknown as {
+      runtimeTaskRegistry: InMemoryRuntimeTaskRegistry;
+      enqueueBackgroundTaskNotification(command: ParentTaskNotificationCommand): void;
+    };
+    const waiting = vi.spyOn(owner.runtimeTaskRegistry, "waitForTerminal");
+    const gates = members.map(() => createDeferred<void>());
+    const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-members-handoff-"));
+    let nextAgent = 0;
+    const port = createExploreSubagentPort({
+      createAgentId: () => members[nextAgent++]!,
+      outputRootDir,
+      runtimeTaskRegistry: owner.runtimeTaskRegistry,
+      emitParentEvent: async () => {},
+      enqueueParentTaskNotification(command) {
+        owner.enqueueBackgroundTaskNotification(command);
+      },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        await gates[members.indexOf(request.agentId)]!.promise;
+        if (request.agentId === members[1]) {
+          const park = () => request.onParked?.({
+            result: { events: [], response: "interim findings" }, runningBackgroundTasks: [],
+          });
+          park();
+          request.onUnparked?.();
+          park();
+          throw new Error("member failed");
+        }
+        return { events: [], response: "member finished", traceId: "trace_members" };
+      },
+    });
+    try {
+      for (const member of members) {
+        await port.start!({
+          ...createSubagentRunRequest({ sessionId, turnId: createTurnId("members-start") }),
+          parentToolCallId: `start_${member}`,
+        });
+      }
+      const turn = runtime.executeTurn("Wait for both agents");
+      await waitForCondition(() => waiting.mock.calls.length === members.length);
+      gates[1]!.resolve();
+      await owner.runtimeTaskRegistry.waitForTerminal(members[1]!);
+      expect(calls).toHaveLength(1);
+      gates[0]!.resolve();
+      await expect(turn).resolves.toMatchObject({ response: "group summary" });
+      await waitForMacrotask();
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toContain("<await_members");
+      expect(calls[1]).toContain('<member id="agent_group_a" status="completed"');
+      expect(calls[1]).toContain('<member id="agent_group_b" status="failed"');
+      expect(calls[1]!.match(/<task-id>agent_group_a<\/task-id>/gu)).toHaveLength(1);
+      expect(calls[1]!.match(/<task-id>agent_group_b<\/task-id>/gu)).toHaveLength(3);
+      expect(calls[1]!.match(/<result>interim findings<\/result>/gu)).toHaveLength(2);
+      expect(calls[1]).toContain("<status>failed</status>");
+      expect((await eventStore.getEvents(sessionId)).filter(
+        (event) => event.type === SessionEventType.TurnStarted,
+      )).toHaveLength(1);
+    } finally {
+      for (const gate of gates) gate.resolve();
+      waiting.mockRestore();
+      await port.close?.();
+      await runtime.close();
+      await rm(outputRootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits one interim per parked interval and ignores late sinks and parked callbacks", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const notifications: ParentTaskNotificationCommand[] = [];
+    const updates: boolean[] = [];
+    let lateCallback!: () => void;
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry,
+      emitParentEvent: async (event) => {
+        if (event.type === SessionEventType.BackgroundTaskUpdated) {
+          updates.push((event.payload as { parked: boolean }).parked);
+        }
+      },
+      enqueueParentTaskNotification: (command) => { notifications.push(command); },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        const park = () => request.onParked?.({
+          result: { response: "waiting".repeat(800), events: [] },
+          runningBackgroundTasks: [{
+            taskId: "shell", type: "local_bash", agentId: request.agentId, agentType: "Bash",
+            description: "pending", startedAt: new Date(), status: "running", isBackgrounded: true,
+          }],
+        });
+        park();
+        park();
+        request.onUnparked?.();
+        request.onUnparked?.();
+        park();
+        lateCallback = () => {
+          park();
+          request.registerMessageSink?.({ send: async () => "steered" });
+        };
+        return { events: [], response: "delivered", traceId: request.traceContext.traceId };
+      },
+    });
+    const launch = await port.start!(createSubagentRunRequest({
+      sessionId: createSessionId("parked-intervals"), turnId: createTurnId("parked-intervals-turn"),
+    }));
+    await port.waitForTask!(launch.agentId);
+    await port.close!();
+    lateCallback();
+    expect(registry.get(launch.agentId)).not.toHaveProperty("messageSink");
+    registry.register({
+      ...registry.get(launch.agentId)!, status: "running", executionId: "new", notified: false,
+    });
+    lateCallback();
+    expect(registry.get(launch.agentId)?.executionId).toBe("new");
+    expect(registry.get(launch.agentId)).not.toHaveProperty("messageSink");
+    expect(updates).toEqual([true, false, true]);
+    expect(notifications.map(({ originMeta }) => originMeta.subagentInterim ?? false)).toEqual([
+      true, true, false,
+    ]);
+    for (const { text } of notifications.slice(0, 2)) {
+      expect(text).toContain("<status>parked</status>");
+      expect(text).not.toMatch(/<output-file>|read the full report/);
+    }
+    expect(notifications[2]?.text).toContain("<result>delivered</result>");
+  });
+
+  it("does not wake on pre-ready callbacks or a parked interval superseded during publication", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const notifications: string[] = [];
+    const updates: boolean[] = [];
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry,
+      emitParentEvent: async (event) => {
+        if (event.type === SessionEventType.BackgroundTaskUpdated) {
+          updates.push((event.payload as { parked: boolean }).parked);
+        }
+      },
+      enqueueParentTaskNotification: ({ text }) => { notifications.push(text); },
+      runExploreAgent: async (request) => {
+        const park = (response: string) => request.onParked?.({
+          result: { response, events: [] }, runningBackgroundTasks: [],
+        });
+        request.registerMessageSink?.({ send: async () => "new_turn" });
+        park("too early");
+        expect(registry.get(request.agentId)).not.toHaveProperty("messageSink");
+        await request.onSessionReady?.();
+        const off = registry.subscribe(() => {
+          if (!registry.get(request.agentId)?.parked) return;
+          off();
+          request.onUnparked?.();
+          park("current interval");
+        });
+        park("superseded interval");
+        return { response: "done", traceId: request.traceContext.traceId, events: [] };
+      },
+    });
+    try {
+      const launch = await port.start!(createSubagentRunRequest({ sessionId: createSessionId(), turnId: createTurnId() }));
+      await port.waitForTask!(launch.agentId);
+      expect(updates).toEqual([false, true]);
+      expect(notifications).toHaveLength(2);
+      expect(notifications[0]).toContain("<result>current interval</result>");
+      expect(notifications[1]).toContain("<status>completed</status>");
+    } finally {
+      await port.close?.();
+    }
+  });
+
+  it("does not mark a replacement notified when the queue callback changes execution", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry,
+      emitParentEvent: async () => {},
+      enqueueParentTaskNotification: ({ taskId }) => {
+        registry.register({ ...registry.get(taskId)!, executionId: "new", notified: false });
+      },
+      runExploreAgent: async (request) => ({
+        events: [], response: "delivered", traceId: request.traceContext.traceId,
+      }),
+    });
+    const launch = await port.start!(createSubagentRunRequest({
+      sessionId: createSessionId("queue-reentry"), turnId: createTurnId("queue-reentry-turn"),
+    }));
+    await port.waitForTask!(launch.agentId);
+    await port.close!();
+    expect(registry.get(launch.agentId)).toMatchObject({ executionId: "new", notified: false });
   });
 
   it("drains pending background notifications as strict snapshot batches", async () => {
@@ -1514,6 +1807,7 @@ describe("subagent background notifications", () => {
   it("adds the partial report to failed background notifications", async () => {
     // 回归：后台失败通知原来不带 <result>。现在取本次运行最近一段非空 step 正文，
     // 原样放进 <result>（不套框架）；sink 转发的其他 session 事件不算。
+    const partial = `Interim findings: module A. ${"f".repeat(5_000)} End of report.`;
     const notifications: string[] = [];
     const port = createExploreSubagentPort({
       createAgentId: () => "agent_background_partial",
@@ -1523,7 +1817,7 @@ describe("subagent background notifications", () => {
       },
       runExploreAgent: async (request) => {
         await request.onSessionReady?.();
-        request.onEvent?.(subagentModelStep(request.sessionId, "Interim findings: module A."));
+        request.onEvent?.(subagentModelStep(request.sessionId, partial));
         request.onEvent?.(subagentModelStep(request.sessionId, ""));
         request.onEvent?.(
           subagentModelStep(createSessionId("subagent-background-other"), "Foreign findings."),
@@ -1540,8 +1834,15 @@ describe("subagent background notifications", () => {
     );
     await waitForCondition(() => notifications.length === 1);
 
+    const task = await port.getTask?.("agent_background_partial");
+    const report = await readFile(task!.outputFile!, "utf8");
+    expect(report).toContain(partial);
+    expect(report).toContain("Requests are too frequent.");
+    expect(report).not.toContain("Foreign findings.");
     expect(notifications[0]).toContain("<status>failed</status>");
-    expect(notifications[0]).toContain("<result>Interim findings: module A.</result>");
+    expect(notifications[0]).toContain("<result>Interim findings: module A.");
+    expect(notifications[0]).toContain("[truncated: read the full report from ");
+    expect(notifications[0]).not.toContain("End of report.");
     expect(notifications[0]).not.toContain("Foreign findings.");
     expect(notifications[0]).not.toContain("[Subagent hand-back]");
   });
@@ -1579,9 +1880,122 @@ describe("subagent background notifications", () => {
     expect(notifications[0]).toContain("<result>Findings before backgrounding.</result>");
   });
 
+  it("keeps a foreground handoff owned through its last event and cancels a later cold read without waking", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const original = createSubagentRunRequest({ sessionId: createSessionId(), turnId: createTurnId() });
+    const agentId = "agent_event_handoff";
+    const resume = { ...original, parentToolCallId: "resume", to: agentId, message: "resume" };
+    const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-foreground-handoff-"));
+    const reading = createDeferred<void>();
+    const release = createDeferred<void>();
+    const controller = new AbortController();
+    const notifications: string[] = [];
+    let runs = 0;
+    const port = createExploreSubagentPort({
+      createAgentId: () => agentId,
+      outputRootDir,
+      runtimeTaskRegistry: registry,
+      enqueueParentTaskNotification: ({ text }) => { notifications.push(text); },
+      emitParentEvent: async (event) => {
+        if (event.type !== SessionEventType.SubagentStopped || runs !== 1) return;
+        await expect(port.sendMessage!(resume)).resolves.toMatchObject({
+          status: "failed", error: expect.stringContaining("previous run is still stopping"),
+        });
+      },
+      runExploreAgent: async (request) => {
+        runs++;
+        await request.onSessionReady?.();
+        return { response: "first", events: [], traceId: request.traceContext.traceId };
+      },
+      findTranscriptAgentOutputFile: () => join(outputRootDir, original.sessionId, agentId, "output.txt"),
+      readChildSessionUpdatedAt: async () => {
+        reading.resolve();
+        await release.promise;
+        return 0;
+      },
+    });
+    try {
+      await port.run(original);
+      registry.remove(agentId);
+      const sending = port.sendMessage!(resume, { signal: controller.signal });
+      await reading.promise;
+      controller.abort();
+      await expect(sending).resolves.toMatchObject({ status: "failed", error: expect.stringContaining("aborted") });
+      let closed = false;
+      const closing = port.close!().then(() => { closed = true; });
+      await waitForMacrotask();
+      expect(closed).toBe(false);
+      release.resolve();
+      await closing;
+      expect(runs).toBe(1);
+      expect(notifications).toEqual([]);
+      expect(registry.get(agentId)).toBeUndefined();
+    } finally {
+      release.resolve();
+      await port.close?.();
+      await rm(outputRootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not write an old report after a synchronous subscriber replaces its reservation", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-report-claim-"));
+    const notifications: string[] = [];
+    const port = createExploreSubagentPort({
+      runtimeTaskRegistry: registry, outputRootDir,
+      emitParentEvent: async () => {},
+      enqueueParentTaskNotification: ({ text }) => { notifications.push(text); },
+      runExploreAgent: async (request) => ({ response: "obsolete", events: [], traceId: request.traceContext.traceId }),
+    });
+    const off = registry.subscribe((id) => {
+      const task = id && registry.get(id);
+      if (!task || task.outputFile || task.status !== "running") return;
+      registry.register({ ...task, executionId: "replacement", status: "completed" });
+    });
+    try {
+      const launch = await port.start!(createSubagentRunRequest({ sessionId: createSessionId(), turnId: createTurnId() }));
+      await registry.waitForTerminal(launch.agentId);
+      await port.close?.();
+      expect(registry.get(launch.agentId)?.executionId).toBe("replacement");
+      expect(notifications).toEqual([]);
+      await expect(readFile(launch.outputFile, "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      off();
+      await port.close?.();
+      await rm(outputRootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not advertise the primary report when writing its companion fails", async () => {
+    const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-report-companion-"));
+    const original = createSubagentRunRequest({ sessionId: createSessionId(), turnId: createTurnId() });
+    const notifications: string[] = [];
+    const port = createExploreSubagentPort({
+      outputRootDir, emitParentEvent: async () => {},
+      enqueueParentTaskNotification: ({ text }) => { notifications.push(text); },
+      runExploreAgent: async (request) => {
+        await request.onSessionReady?.();
+        await mkdir(join(outputRootDir, original.sessionId, request.agentId, "task.output"));
+        return { response: "long report".repeat(500), events: [], traceId: request.traceContext.traceId };
+      },
+    });
+    try {
+      const launch = await port.start!(original);
+      const result = await port.waitForTask!(launch.agentId);
+      expect(result?.status).toBe("completed");
+      expect(result).not.toHaveProperty("outputFile");
+      expect(notifications).toHaveLength(1);
+      expect(notifications[0]).toContain("[truncated]");
+      expect(notifications[0]).not.toMatch(/<output-file>|read the full report/);
+      await expect(port.close!()).rejects.toThrow("Subagent cleanup failed");
+    } finally {
+      await rm(outputRootDir, { recursive: true, force: true });
+    }
+  });
+
   it("still fails and notifies when the failed-run artifacts cannot be written", async () => {
     // 回归：failed 文件写不出时原来直接抛错，任务一直停在 running，main 收不到通知（07-subagent.md 后台流程第 7 步）。
-    // 现在先认领 failed、入队通知，再写文件；写不出只记 warn，终态事件照写，最后再抛出写入错误。
+    // 报告不可写时也要同步提交真实失败和无指针通知，写入错误由 owner 在收尾后报告。
     const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-subagent-artifacts-fail-"));
     const sessionId = createSessionId("subagent-artifacts-fail");
     const registry = new InMemoryRuntimeTaskRegistry();
@@ -1625,6 +2039,8 @@ describe("subagent background notifications", () => {
       });
       expect(notifications).toHaveLength(1);
       expect(notifications[0]).toContain("<status>failed</status>");
+      expect(notifications[0]).not.toContain("<output-file>");
+      expect(registry.get("agent_artifacts_fail")?.outputFile).toBeUndefined();
       expect(events).toContain(SessionEventType.BackgroundTaskCompleted);
       expect(warn).toHaveBeenCalledWith(
         expect.any(String),
@@ -1941,6 +2357,9 @@ describe("subagent background notifications", () => {
       agentId: "agent_notification_enqueue_fails",
     });
     expect(task?.notified).not.toBe(true);
+    await expect(port.close!()).rejects.toMatchObject({
+      errors: [expect.objectContaining({ message: "parent queue unavailable" })],
+    });
   });
 
   it.each(["completes", "fails"] as const)(
@@ -2261,6 +2680,36 @@ describe("subagent completion handoff", () => {
       true,
     );
     expect(body).not.toContain("</result>");
+  });
+
+  it("uses a bounded path-free truncation notice when no report can be referenced", () => {
+    for (const outputFile of [undefined, "x".repeat(4_500), "report\nother-file"]) {
+      const text = formatLocalAgentTaskNotification({
+        agentId: "agent_handoff",
+        description: "Partial findings",
+        status: "failed",
+        error: "provider error",
+        result: "x".repeat(6_000),
+        parentToolCallId: "call_partial",
+        outputFile,
+      });
+      const body = /<result>([\s\S]*?)<\/result>/.exec(text)![1]!;
+      expect(body.length).toBeLessThanOrEqual(4_000);
+      expect(body).toContain("[truncated]");
+      expect(body).not.toContain("read the full report");
+      expect(text).not.toContain("<output-file>");
+    }
+  });
+
+  it("omits an oversized optional tool reference instead of cutting the report and the next notification", () => {
+    const text = formatLocalAgentTaskNotification({
+      agentId: "agent_handoff", description: "Review", status: "completed",
+      parentToolCallId: "&".repeat(30_000), result: "complete findings", outputFile: "verified.txt",
+    });
+    expect(text).not.toContain("<tool-use-id>");
+    expect(text).toContain("<output-file>verified.txt</output-file>");
+    expect(text).toContain("<result>complete findings</result>");
+    expect(text.endsWith("</task-notification>")).toBe(true);
   });
 
   it("caps the remaining list and counts what it dropped", () => {

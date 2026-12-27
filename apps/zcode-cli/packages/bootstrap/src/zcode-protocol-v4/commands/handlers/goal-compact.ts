@@ -14,9 +14,10 @@ import type {
 } from "@zcode/shared/zcode-protocol-v4";
 import type { SteerTurnOptions, SubmitPromptOptions } from "../../../app/types.js";
 import { runWithSessionResidencyFinalization } from "../../../session-execution/index.js";
+import { commandAdmissionOf } from "../executor.js";
 import { inputIntentMetadata } from "../input-intent.js";
 import { MODEL_UNAVAILABLE_REASON_CODE, resolveModelUnavailableMessage } from "../prompt-turn.js";
-import { requireRecord } from "../record-access.js";
+import { assertCurrent, captureExecutionTarget, captureRecordOwner, hasActiveExecution, requireRecord } from "../record-access.js";
 import type { V4CommandCoreHost, V4SessionRecordView } from "../types.js";
 import {
   applyHeldQueueDisposition,
@@ -102,7 +103,8 @@ async function compact(
     resolveSubmittedExecutionState(record, payload).modelSelection,
   );
   const routingMode = host.getInputRoutingMode?.(record.app.sessionId) ?? null;
-  const busy = Boolean(record.activeAbortController) || Boolean(activeTurn);
+  const busy = Boolean(record.activeAbortController || activeTurn ||
+    record.app.runtime.getActiveForegroundExecutionId?.());
   if (busy || routingMode === "enqueue" || routingMode === "guide" || routingMode === "choice") {
     const intent = inputIntentMetadata(envelope, {
       requestedDelivery: "queue",
@@ -137,6 +139,7 @@ async function compact(
 
   await startManualCompact(host, record, {
     inputId: envelope.commandId,
+    requestIdentity: commandAdmissionOf(envelope).requestIdentity,
     intent: inputIntentMetadata(envelope, {
       requestedDelivery: "startNow",
       text: "/compact",
@@ -146,16 +149,20 @@ async function compact(
   return undefined;
 }
 
+interface ManualCompactParams {
+  inputId: string;
+  // 仅原命令有权传递摘要；排队提升不能拿 sendQueuedNow 或 auto-drain 的摘要当原请求。
+  requestIdentity?: string;
+  intent: NonNullable<SubmitPromptOptions["intent"]>;
+  foregroundPromotionLeaseId?: string;
+  preflighted?: boolean;
+}
+
 /** queue promotion 与直接命令共用唯一手动 compact 启动路径。 */
 export async function startManualCompact(
   host: V4CommandCoreHost,
   record: V4SessionRecordView,
-  params: {
-    inputId: string;
-    intent: NonNullable<SubmitPromptOptions["intent"]>;
-    foregroundPromotionLeaseId?: string;
-    preflighted?: boolean;
-  },
+  params: ManualCompactParams,
 ): Promise<void> {
   if (!params.preflighted && record.restoreWarning) {
     throw new V4GoalCompactRejectedError("restoreWarning", record.restoreWarning.message);
@@ -169,36 +176,50 @@ export async function startManualCompact(
   // record.activeAbortController 中断。不登记 controller，压缩中的请求会跑到自然结束。
   record.activeAbortController = abortController;
   manualCompactControllers.add(abortController);
-  void runWithSessionResidencyFinalization(record, () =>
-    runCompactTurnInBackground(host, record, {
-      ...params,
-      abortController,
-    }),
-  ).catch(() => {
-    // 后台 compact 的错误经事件流（CompactStarted/终态 marker）降级上报；兜底防 unhandled rejection。
+  finalizeBackgroundExecution(host, record, params.inputId, () =>
+    runCompactTurnInBackground(host, record, { ...params, abortController }),
+  );
+}
+
+/** ready 可早于投影收口；复用原 record 的执行租约，既不等待 Inbox 自身，也不能给替代实例排空。 */
+function finalizeBackgroundExecution(
+  host: V4CommandCoreHost,
+  record: V4SessionRecordView,
+  inputId: string,
+  run: () => Promise<void>,
+): void {
+  void runWithSessionResidencyFinalization(record, async () => {
+    try {
+      await run();
+    } finally {
+      if (host.getRecord(record.app.sessionId) === record) await host.drainSessionExecution?.(record);
+    }
+  }).catch((error: unknown) => {
+    host.logger?.warn?.("v4 background execution finalization failed", {
+      inputId, sessionId: record.app.sessionId, error: error instanceof Error ? error.message : String(error),
+    });
   });
 }
 
 async function runCompactTurnInBackground(
   host: V4CommandCoreHost,
   record: V4SessionRecordView,
-  params: {
-    abortController: AbortController;
-    foregroundPromotionLeaseId?: string;
-    inputId: string;
-    intent: NonNullable<SubmitPromptOptions["intent"]>;
-  },
+  params: ManualCompactParams & { abortController: AbortController },
 ): Promise<void> {
+  // 异步压缩完成时 record 可能已换绑；原租约只还给获取方，不向新实例补写旧命令事实。
+  const { app } = record;
+  const { runtime, sessionId } = app;
+  const ownsInstance = () => host.getRecord(sessionId) === record && record.app === app && app.runtime === runtime;
   const startedAt = Date.now();
   let mutationReason = "session_compacted";
   let lifecycleStatus: "success" | "failed" | "cancelled" = "success";
   host.logger?.info?.("v4 background compact started", {
     inputId: params.inputId,
-    sessionId: record.app.sessionId,
+    sessionId,
     workspacePath: record.workspace.workspacePath,
   });
   try {
-    await record.app.submitPrompt("/compact", {
+    await app.submitPrompt("/compact", {
       abortSignal: params.abortController.signal,
       inputId: params.inputId,
       intent: params.intent,
@@ -207,16 +228,17 @@ async function runCompactTurnInBackground(
     lifecycleStatus = params.abortController.signal.aborted ? "cancelled" : "failed";
     mutationReason =
       lifecycleStatus === "cancelled" ? "session_compact_cancelled" : "session_compact_failed";
-    if ((host.getQueueLength?.(record.app.sessionId) ?? 0) > 0) {
+    if (ownsInstance() && record.activeAbortController === params.abortController &&
+        (host.getQueueLength?.(sessionId) ?? 0) > 0) {
       try {
         // queued compact 是 FIFO barrier；失败/Stop 后若继续 auto-drain，
         // 后续文本会越过用户显式维护意图。与普通 Stop 一致切为 held。
-        await record.app.setQueueAutoDrain(false);
+        await app.setQueueAutoDrain(false);
       } catch (holdError) {
         host.logger?.warn?.("v4 compact failed to hold following queue", {
           error: holdError instanceof Error ? holdError.message : String(holdError),
           inputId: params.inputId,
-          sessionId: record.app.sessionId,
+          sessionId,
         });
       }
     }
@@ -224,12 +246,12 @@ async function runCompactTurnInBackground(
       durationMs: Date.now() - startedAt,
       error: error instanceof Error ? error.message : String(error),
       inputId: params.inputId,
-      sessionId: record.app.sessionId,
+      sessionId,
       workspacePath: record.workspace.workspacePath,
     });
   } finally {
     if (params.foregroundPromotionLeaseId) {
-      record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
+      runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
     }
     manualCompactControllers.delete(params.abortController);
     if (record.activeAbortController === params.abortController) {
@@ -238,14 +260,17 @@ async function runCompactTurnInBackground(
       record.activeAbortController = undefined;
     }
   }
+  if (!ownsInstance()) return;
+  const completion = captureExecutionTarget(host, record);
   try {
     // compact 没有 user message，不能依赖 SessionInputPromoted 解 pin；无论 lifecycle
     // 成功/失败/取消，都用 timeline command fact 阻止重启后把已执行命令再次提示重放。
     await host.recordPersistentCommandFact?.(
-      record.app.sessionId,
+      sessionId,
       "timeline",
       {
         commandId: params.inputId,
+        ...(params.requestIdentity ? { requestIdentity: params.requestIdentity } : {}),
         status: "accepted",
         revisionAtDecision: 0,
       },
@@ -259,8 +284,8 @@ async function runCompactTurnInBackground(
       sessionId: record.app.sessionId,
     });
   }
-  // 旧协议路径在此调 afterStateMutation → 用钩子等价替代（随旧广播删除）。
-  await host.afterLegacyStateMutation?.(record, mutationReason);
+  // 等待持久化期间新 turn 可以接管同一 record，旧的完成广播不能再触发队首提升。
+  if (!completion.controller && completion.isCurrent()) await host.afterLegacyStateMutation?.(record, mutationReason);
 }
 
 /**
@@ -415,17 +440,14 @@ async function pauseGoal(
   envelope: CommandEnvelope,
 ): Promise<CommandResult | undefined> {
   const record = requireRecord(host, envelope.sessionId);
+  const execution = captureExecutionTarget(host, record);
   const target = await record.app.readTarget();
-  if (!target || target.status !== "active") {
-    return undefined;
-  }
-
-  const activeController = record.activeAbortController;
+  if (!execution.isCurrent() || target?.status !== "active") return undefined;
   const paused = await record.app.updateTargetStatus("paused");
-  if (!paused) return undefined;
+  if (!paused || !execution.isCurrent()) return undefined;
 
-  activeController?.abort(new Error("v4 goal paused"));
-  await host.afterLegacyStateMutation?.(record, "goal_paused");
+  execution.abort(new Error("v4 goal paused"));
+  if (execution.isCurrent()) await host.afterLegacyStateMutation?.(record, "goal_paused");
   return undefined;
 }
 
@@ -506,22 +528,24 @@ async function continueGoalAfterChange(
     reason: string;
   },
 ): Promise<void> {
+  if (host.getRecord(record.app.sessionId) !== record) {
+    if (params.foregroundPromotionLeaseId) record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
+    return;
+  }
   const isPlanMode = record.app.runtime?.getPlanEnabled?.() ?? record.app.getMode?.() === "plan";
   // continueActiveTarget 是 App 的必选能力；能否继续只取决于当前模式和是否已有活跃 turn。
   const canContinue = !isPlanMode && !record.activeAbortController;
   if (canContinue) {
     const abortController = new AbortController();
     record.activeAbortController = abortController;
-    void runWithSessionResidencyFinalization(record, () =>
+    finalizeBackgroundExecution(host, record, params.inputId, () =>
       runGoalContinuationInBackground(host, record, {
         abortController,
         foregroundPromotionLeaseId: params.foregroundPromotionLeaseId,
         inputId: params.inputId,
         intent: params.intent,
       }),
-    ).catch(() => {
-      // 后台 goal continuation 的失败经事件流降级上报；兜底防 unhandled rejection。
-    });
+    );
   } else if (params.foregroundPromotionLeaseId) {
     record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
   }
@@ -548,8 +572,12 @@ async function runGoalContinuationInBackground(
       intent: params.intent,
       queryId: params.inputId as SubmitPromptOptions["queryId"],
     });
-  } catch {
+  } catch (error) {
     mutationReason = "goal_continuation_failed";
+    host.logger?.warn?.("v4 goal continuation failed", {
+      sessionId: record.app.sessionId, inputId: params.inputId,
+      error: error instanceof Error ? error.message : String(error),
+    });
   } finally {
     if (params.foregroundPromotionLeaseId) {
       record.app.runtime.releaseForegroundPromotionLease(params.foregroundPromotionLeaseId);
@@ -560,7 +588,9 @@ async function runGoalContinuationInBackground(
       record.activeAbortController = undefined;
     }
   }
-  await host.afterLegacyStateMutation?.(record, mutationReason);
+  if (host.getRecord(record.app.sessionId) === record && !record.activeAbortController) {
+    await host.afterLegacyStateMutation?.(record, mutationReason);
+  }
 }
 
 export const goalCompactHandlers = { compact, pauseGoal, resumeGoal, sendGoalCommand };

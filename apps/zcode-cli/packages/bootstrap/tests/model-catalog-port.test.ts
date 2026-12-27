@@ -9,16 +9,21 @@
 import { describe, expect, it } from "vitest";
 import type { ModelSelection } from "@zcode/shared/model-selection";
 import { createModelCatalogPort } from "../src/app/model-catalog-port.js";
+import { listRegistryBackedModels } from "../src/app/provider-registry-selection.js";
 import type { ProviderRegistryModelSource } from "../src/app/provider-registry-model-runtime.js";
 
 interface FakeModel {
   modelId: string;
+  enabled?: boolean;
   reasoningLevels: string[];
   contextWindow?: number;
+  supportsImage?: boolean;
+  maxOutputTokens?: number;
 }
 
 interface FakeProvider {
   providerId: string;
+  visibility?: "visible" | "hidden";
   /** 注册表真实的三态：取过名、显式清掉（`null`）、从未取过（缺席）。 */
   providerName?: string | null;
   models: FakeModel[];
@@ -43,12 +48,20 @@ function fakeRegistry(providers: FakeProvider[]): {
         providers: current.map((provider) => ({
           providerId: provider.providerId,
           ...(provider.providerName === undefined ? {} : { providerName: provider.providerName }),
-          config: {},
+          config: { visibility: provider.visibility },
           models: provider.models.map((model) => ({
             modelId: model.modelId,
             config: {
-              optionSpecs: { reasoningLevel: { values: model.reasoningLevels } },
-              properties: { contextWindow: model.contextWindow },
+              enabled: model.enabled ?? true,
+              optionSpecs: {
+                reasoningLevel: { values: model.reasoningLevels },
+                maxOutputTokens: { max: model.maxOutputTokens ?? 8_192 },
+              },
+              properties: {
+                contextWindow: model.contextWindow,
+                inputFormat: { supportsImage: model.supportsImage ?? false },
+                outputFormat: { supportsText: true },
+              },
             },
           })),
         })),
@@ -105,6 +118,51 @@ describe("createModelCatalogPort", () => {
     expect(fake.viewReads()).toBe(2);
   });
 
+  it("主模型与两会话工作流共享可见成员及能力，不共享当前项或缓存旧目录", () => {
+    const modelId = "vendor/shared";
+    const primary: FakeProvider = {
+      providerId: "primary",
+      models: [{ modelId, reasoningLevels: ["low", "high"], contextWindow: 128_000 }],
+    };
+    const other: FakeProvider = {
+      providerId: "other",
+      models: [{ modelId, reasoningLevels: ["enabled"], contextWindow: 64_000,
+        supportsImage: true, maxOutputTokens: 4_096 }],
+    };
+    const fake = fakeRegistry([
+      primary,
+      { ...primary, providerId: "internal", visibility: "hidden" },
+      other,
+    ]);
+    let first = { providerId: "primary", modelId, options: { reasoningLevel: "low" } };
+    const second = { providerId: "other", modelId, options: { reasoningLevel: "enabled" } };
+    const a = createModelCatalogPort({ registry: fake.registry, currentSelection: () => first });
+    const b = createModelCatalogPort({ registry: fake.registry, currentSelection: () => second });
+    const options = listRegistryBackedModels(fake.registry);
+    expect(options.map((option) => option.ref)).toEqual([
+      { providerId: "primary", modelId }, { providerId: "other", modelId },
+    ]);
+    expect(options[1]).toMatchObject({
+      contextWindow: 64_000,
+      maxOutputTokens: 4_096,
+      properties: { inputFormat: { supportsImage: true } },
+    });
+    expect(a.listModels()).toEqual(options.map((option) => ({
+      ...option.ref,
+      contextWindow: option.contextWindow,
+      reasoningLevels: option.reasoning!.levels.map((level) => level.value),
+      defaultReasoningLevel: option.reasoning!.defaultLevel,
+      current: option.ref.providerId === "primary",
+    })));
+    expect(b.listModels().map((entry) => entry.current)).toEqual([false, true]);
+    expect(first.options.reasoningLevel).toBe("low");
+    first = second;
+    expect(a.listModels().map((entry) => entry.current)).toEqual([false, true]);
+    fake.setProviders([primary]);
+    expect(b.listModels().map((entry) => entry.current)).toEqual([false]);
+    expect(second.providerId).toBe("other");
+  });
+
   it("flags exactly the entry that matches the session selection, ignoring reasoning options", () => {
     const fake = fakeRegistry([
       ZHIPU,
@@ -155,6 +213,21 @@ describe("createModelCatalogPort", () => {
       defaultReasoningLevel: "high",
       contextWindow: 200_000,
     });
+  });
+
+  it("停用的当前项不进入目录；同名成员按自身档位声明顺序推荐，不继承当前选择", () => {
+    const current = { providerId: "a", modelId: "same", options: { reasoningLevel: "high" } };
+    const fake = fakeRegistry([
+      { providerId: "a", models: [{ modelId: "same", enabled: false, reasoningLevels: ["high"] }] },
+      { providerId: "b", models: [{ modelId: "same", reasoningLevels: ["off", "standard", "deep"] }] },
+    ]);
+    const catalog = createModelCatalogPort({ registry: fake.registry, currentSelection: () => current });
+    expect(catalog.listModels()).toEqual([{
+      providerId: "b", modelId: "same", current: false,
+      reasoningLevels: ["off", "standard", "deep"], defaultReasoningLevel: "deep",
+    }]);
+    expect(fake.viewReads()).toBe(1);
+    expect(current.options.reasoningLevel).toBe("high");
   });
 
   it("a model with no reasoning levels gets an empty array and no default", () => {
@@ -212,6 +285,22 @@ describe("createModelCatalogPort", () => {
     // 取过名字的照常在场，且顺手去掉两端空白（读侧拿到的就是要显示的那个词）。
     expect(named!.providerLabel).toBe("Zhipu");
   });
+
+  it.each([0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+    "嵌入宿主的非法容量 %s 不泄漏到主目录和工作流",
+    (limit) => {
+      const fake = fakeRegistry([{
+        providerId: "team",
+        models: [{ modelId: "m", reasoningLevels: [], contextWindow: limit, maxOutputTokens: limit }],
+      }]);
+      const [option] = listRegistryBackedModels(fake.registry);
+      expect(option).not.toHaveProperty("contextWindow");
+      expect(option).not.toHaveProperty("maxOutputTokens");
+      expect(option?.reasoning).not.toHaveProperty("defaultLevel");
+      const port = createModelCatalogPort({ registry: fake.registry, currentSelection: () => undefined });
+      expect(port.listModels()[0]).not.toHaveProperty("contextWindow");
+    },
+  );
 
   it("copies the reasoning level array so the caller cannot mutate the registry's view", () => {
     const levels = ["low", "high"];

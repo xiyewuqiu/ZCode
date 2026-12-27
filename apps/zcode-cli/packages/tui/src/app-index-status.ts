@@ -1,4 +1,4 @@
-import type { ContextStatusSnapshot } from "@zcode/shared";
+import { isContextVectorIndexing, resolveContextIndexState, type ContextStatusSnapshot } from "@zcode/shared";
 import { useEffect, useState } from "react";
 import type { TuiContextService } from "./types.js";
 
@@ -12,31 +12,42 @@ export const CONTEXT_INDEX_STATUS_POLL_MS = 15_000;
  *
  * v3 契约（docs/specs/code-index-v3.md §2）：挂载时**不再** fire-and-forget 一次 `refresh`。
  * 底栏状态只是装饰，启动即触发建库会让「打开 TUI 就在后台扫盘」无法解释；建库由真正的
- * 查询/工具调用决定。这里只保留低频 `getStatus` 轮询与失败静默降级。
+ * 查询/工具调用决定。这里只使用 v3 明确的只读批量状态接口；旧 Host 缺少该接口时不读
+ * `getStatus`，因为旧实现可能懒建引擎，宁可暂时不显示装饰状态也不越权打开索引。
  */
 export function useContextIndexStatus(
   service: TuiContextService | undefined,
   workspacePath: string | undefined,
 ): ContextStatusSnapshot | undefined {
-  const [status, setStatus] = useState<ContextStatusSnapshot | undefined>();
+  const [result, setResult] = useState<{
+    service: TuiContextService;
+    workspacePath: string;
+    snapshot: ContextStatusSnapshot;
+  }>();
 
   useEffect(() => {
-    if (!service || !workspacePath) {
-      setStatus(undefined);
-      return undefined;
-    }
+    const listIndexStatuses = service?.listIndexStatuses;
+    // 旧 Host 的 getStatus 可能懒建引擎；只读能力缺失或失败时不回退，也不沿用旧的就绪态。
+    setResult(undefined);
+    if (!service || !workspacePath?.trim() || typeof listIndexStatuses !== "function") return undefined;
     let cancelled = false;
+    let reading = false;
     const read = async (): Promise<void> => {
+      // 一次只在途一条批读，避免慢响应倒序覆盖；换服务/工作区后的旧响应也不能回填。
+      if (cancelled || reading) return;
+      reading = true;
       try {
-        // 优先走 v3 只读批量读面：底栏只是装饰，不能因为它轮询就顺手建库。
-        // 旧 Host 没有该方法时才退回 getStatus（此时才可能触发后台索引）。
-        const next =
-          typeof service.listIndexStatuses === "function"
-            ? (await service.listIndexStatuses([workspacePath], { startIndexing: false }))[0]
-            : await service.getStatus(workspacePath);
-        if (!cancelled) setStatus(next);
+        const snapshots = await listIndexStatuses.call(service, [workspacePath], { startIndexing: false });
+        if (cancelled) return;
+        const snapshot = snapshots[0];
+        setResult(snapshots.length === 1 && snapshot?.workspacePath === workspacePath
+          ? { service, workspacePath, snapshot }
+          : undefined);
       } catch {
-        // 状态是可选装饰；读取失败不应打断输入或弹出错误。
+        // 状态是可选装饰；普通读失败留待下轮重试，不能把故障冒充未启用。
+        if (!cancelled) setResult(undefined);
+      } finally {
+        reading = false;
       }
     };
     void read();
@@ -50,21 +61,27 @@ export function useContextIndexStatus(
     };
   }, [service, workspacePath]);
 
-  return status;
+  return result && result.service === service && result.workspacePath === workspacePath
+    ? result.snapshot
+    : undefined;
 }
 
-/** 底栏一行状态文案；`ready` 前不显示，避免给空仓库凭空加 chrome。 */
+/** 底栏只投影已知状态；冷读零值不代表就绪，也不能推断正在建库。 */
 export function contextIndexStatusLabel(
   status: ContextStatusSnapshot | undefined,
   locale?: string,
 ): string | undefined {
   if (!status) return undefined;
   const zh = locale?.toLowerCase().startsWith("zh") ?? false;
-  // 索引默认关闭（v3 M4）：未启用时不能显示「就绪」，旧摘要里的计数不代表还在更新。
-  if (status.indexEnabled === false) return zh ? "索引：未启用" : "index: off";
-  if (status.indexing) return zh ? "索引：构建中" : "index: indexing";
-  if (!status.ready) return undefined;
-  return zh
+  // 关闭后仍可能保有旧计数；代码构建只认显式状态，缺字段的老 Host 才用 indexing。
+  if (status.indexEnabled === false) return zh ? "索引：未启用" : "index: disabled";
+  const state = resolveContextIndexState(status);
+  if (state === "building") return zh ? "索引：构建中" : "index: indexing";
+  if (state === "paused") return zh ? "索引：已暂停" : "index: paused";
+  if (state === "error") return zh ? "索引：失败" : "index: error";
+  if (!status.ready) return zh ? "索引：未就绪" : "index: not ready";
+  const ready = zh
     ? `索引：就绪 · ${status.symbolCount} 个符号`
     : `index: ready · ${status.symbolCount} symbols`;
+  return isContextVectorIndexing(status) ? `${ready} · ${zh ? "向量补算中" : "updating vectors"}` : ready;
 }

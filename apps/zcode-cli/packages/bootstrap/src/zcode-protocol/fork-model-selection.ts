@@ -1,12 +1,13 @@
 // 会话派生（stable fork / 编辑前分叉 / 辅助对话）的常驻 Selection 推导。
 // 从 v4-bridge 抽出：这些函数是纯选型推导，与网关接线无关，需要独立回归测试。
 import type { ModelSelection } from "@zcode/contracts";
-import { isHighspeedProviderId } from "@zcode/shared";
+import { isExecutionOnlyProvider, sameModelIdentity } from "../app/provider-registry-selection.js";
 
 export function cloneModelSelection(
   selection: ModelSelection | undefined,
 ): ModelSelection | undefined {
-  if (!selection) return undefined;
+  // 辅助对话直接走复制入口，不一定经过分叉点推导。执行专用选择不能脱离原轮凭据常驻。
+  if (!selection || isExecutionOnlyProvider(selection.providerId)) return undefined;
   return {
     providerId: selection.providerId,
     modelId: selection.modelId,
@@ -19,8 +20,10 @@ export function modelSelectionWithOptionFallback(
   fallback: ModelSelection | undefined,
 ): ModelSelection | undefined {
   if (!selection) return fallback && cloneModelSelection(fallback);
-  // 兼容旧 fork 消息可能缺少 reasoning；输出预算属于单次请求，不属于 Selection。
-  const reasoningLevel = selection.options?.reasoningLevel ?? fallback?.options?.reasoningLevel;
+  // 旧消息可能只有身份。不同供应商的同名模型也有独立的档位表，跨身份挪用父会话
+  // 档位会生成从未选择过的组合；保留稀疏意图，由既有选型校验提示补选。
+  const reasoningLevel = selection.options?.reasoningLevel ??
+    (fallback && sameModelIdentity(selection, fallback) ? fallback.options?.reasoningLevel : undefined);
   return {
     providerId: selection.providerId,
     modelId: selection.modelId,
@@ -42,9 +45,14 @@ export function derivedSessionModelSelection(
   messageSelection: ModelSelection | undefined,
   sessionSelection: ModelSelection | undefined,
 ): ModelSelection | undefined {
-  const inheritable =
-    messageSelection && isHighspeedProviderId(messageSelection.providerId)
-      ? undefined
-      : messageSelection;
-  return modelSelectionWithOptionFallback(inheritable, sessionSelection);
+  // 闲时后台工作会暂时占用父会话的内存选择，不能只过滤消息再把同一临时值从回退口写回。
+  // 此处看不到原普通选择时保持未绑定，不能借另一会话或环境默认值。
+  return modelSelectionWithOptionFallback(
+    messageSelection && !isExecutionOnlyProvider(messageSelection.providerId)
+      ? messageSelection
+      : undefined,
+    sessionSelection && !isExecutionOnlyProvider(sessionSelection.providerId)
+      ? sessionSelection
+      : undefined,
+  );
 }

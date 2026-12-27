@@ -22,6 +22,57 @@ Anthropic path, so the denominator must not add cache fields again.
 - Task stream emits the same value on `usage_update.cache`, so desktop `continuous` and mobile `/remote` `replayable` clients consume one shared payload.
 - UI displays `cache.hitRate` in the chat input context panel when the field is present. Production builds keep the aggregate `0.78` (78%) threshold so lower rates do not distract from context capacity; development builds always display every valid rate to make provider cache diagnostics observable. It does not invent a fallback when the provider omits cache usage, and it does not infer cache hit rate from task cumulative token usage.
 
+## Per-request prefix observation (v4)
+
+```text
+Runtime ModelComplete.cacheObservation → main_turn projection → usage.contextWindow.cacheObservation
+                                      → snapshot and state.updated (same SessionUsageState)
+```
+
+The optional observation uses the strict `zcodeModelCacheObservationSchema` beside `cache`, never inside that aggregate. Runtime owns the prefix fingerprint, estimated prefix size and comparison flags; provider token reports are not inferred from those estimates. The field carries no prompt text. No observation means unknown, not a zero read or a cache miss. A main-turn replacement without an observation must not retain one from a prior request. Do not synthesize observations from recovered totals.
+
+Provider read/write counts are independently optional. At least one must be reported for an observation; an absent count stays unknown. Only an explicit zero read for an unchanged, nonempty cacheable prefix is a miss. Write-only data must not create a miss, and read-only data must not imply a zero write.
+
+The legacy aggregate requires a positive provider `inputTokens` and both cache counters for a live sample. Incomplete samples do not update that aggregate; the separate observation can still report one counter. Never use the prefix estimate, a sum of cache counters, or an output-subtracted fallback as a measured denominator.
+
+A completion from another session, a conflicting active turn or a known closed turn cannot replace the context window or update usage totals. Historical replay without an active turn still accepts usage. Only an explicit `main_turn` may supply request cache fields. Legacy completions can still advance capacity. If the provider omits all usage, clear the previous diagnostics without manufacturing a measurement. A late hydration seed must not overwrite live zero or missing usage; synthetic transcript placeholders can still be filled.
+
+On successful compaction the Runtime drops its comparison baseline after history replacement; the projection drops the old request's `cacheObservation` and `cache` even if no post-compact token count is available. Keep cumulative usage. Started, failed, cancelled and no-op compactions do not reset the observation. The first subsequent report has no previous fingerprint, even for byte-identical prefixes. Redelivery of the same completed operation must not reset a newer report.
+
+The V4 toolbar shows the **executing** provider/model from the observation, not the current model picker. When capacity is known but only a zero-valued cache count was reported, the cache details remain accessible without a fabricated zero context percentage. An unknown maximum stays a null window. Out-of-range rates are not displayed. A missing counter never becomes a hit, a miss or a zero by rounding.
+
+Acceptance: an observation round-trips in snapshots and deltas; invalid observations are rejected. Missing observations and a null context window remain valid. Older consumers strip the new sibling field without rejecting the existing `cache` object.
+
+UI acceptance (desktop continuous and mobile replayable; light/dark, zh-CN/en-US): open the context meter after a main request. Show estimated cacheable prefix tokens separately from reported read/write counts, including explicit zero. Mark a missing side as not reported. Explain a newly observed/changed prefix as a possible rebuild, not measured eviction; distinguish an unchanged-prefix miss. The aggregate display threshold does not hide these diagnostics. Sidecars must not replace them; after a report with no cache fields, a successful compact or a switch to a session with no observation, hide the previous request's details. No extra polling, TTL alerts or send gating are driven by the estimate.
+
+### Request evidence and reset boundaries
+
+```text
+main_turn result → Runtime validates each reported count → ModelComplete
+  → V4 matches the diagnostics to that request's usage → snapshot / state.updated
+  → desktop continuous / mobile replayable → context popover (read-only)
+```
+
+- An invalid positive fraction is not a read hit, including in the turn's legacy cache summary. A valid opposite counter remains independently visible. When replaying a completion, drop an invalid observation or one whose counters differ from the valid reports in that completion. Independently drop a stale aggregate whose sample does not match a complete measured input/read/write triple. Neither error should reject the rest of the usage update or preserve the previous request's diagnostics.
+- No report clears the displayed observation but **keeps** the last measured comparison baseline within the same executing provider/model. A successful history replacement or a change of execution identity clears **both**, even when the new model reports neither counter. No previous fingerprint means first observation or a reset, not proof of a particular reset cause. A different previous fingerprint within one identity means a prefix change. Neither is a measured miss. Only `cacheMiss` justifies the unchanged-prefix miss message.
+- With a known maximum, a zero watermark and a valid observation, show the cache details through a cache icon with the latest-request cache label. Do not show the capacity ring, percentage, progress bar or source shares. Without an observation there is no zero-watermark trigger. Show provider/model identifiers as wrapping text, never localized numbers. A positive watermark uses the usual meter.
+
+Acceptance: replay a complete sample followed by a partial report carrying stale diagnostics, then a bad prefix estimate, then an explicit read zero. Check both delivery profiles: only matching evidence survives each replacement and cumulative usage is preserved. In the popover, compare a numeric-looking model ID, an unbroken long provider ID, and the zero-only case before and after successful compact. Confirm the cache-only trigger opens by hover and touch and disappears when the observation clears.
+
+### Model boundaries and legacy snapshots
+
+```text
+main ModelRequest(A) → ModelSelected(B) → completion(A) → main ModelRequest(B) → completion(B)
+                       clear diagnostics   usage only     Runtime compares B     B observation
+                                           keep B limit   in its own scope      if reported
+```
+
+- A committed change of provider or model removes both request diagnostics (`cacheObservation`, `cache`) in the same V4 update, even with an unchanged or omitted maximum. Keep the watermark, source breakdown and cumulative usage; an explicit null maximum still hides the window. Re-selecting the same identity, changing thought or resizing the window is not a reset. A draft picker change is not a runtime event.
+- A main request already in flight at the switch still contributes usage, but cannot restore the old diagnostics or limit. When available, the matching main `ModelRequest` supplies the executing identity for checking the observation, never the picker. An execution override is valid. A sidecar cannot change the request association. Do not require a request event in old logs. A committed compact must not borrow a post-compact count from a previous attempt.
+- On restoration never manufacture per-request data from `cache` or a usage seed. An invalid optional aggregate must not invalidate a valid watermark or an independent observation. A legacy complete aggregate without the newer totals can still display its recorded rate.
+
+Acceptance (continuous and replayable): run A → B without cache fields → A with read zero; the last request has no prior fingerprint or miss. Switch provider only and model only, including during a request; check the published deltas against the parsed snapshot. Open the popover with a legacy aggregate only, then a write-only zero: no estimated prefix for the former; for the latter, label each prefix component as approximate, display write `0` and read as not reported. Recheck after compact with no final count and with a final zero.
+
 ## Cold Prefix Warning
 
 The v4 composer warns when the prompt-cache prefix has almost certainly expired, so the next
@@ -51,6 +102,17 @@ Runtime snapshots can arrive while a follow-up turn is already running. During t
 ## Recovery
 
 Runtime snapshots restore aggregate cache hit information from persisted non-summary assistant messages. This keeps visible main-session history recoverable without mixing in title generation or other sidecar requests that do not create normal assistant messages.
+
+```text
+provider usage → toTokenUsageInfo → assistant / step-finish token JSON
+                                    ├─ active-branch resume/rewind → Runtime aggregate
+                                    ├─ latest eligible assistant → V4 meter seed
+                                    └─ legacy message mapper → read/write only
+```
+
+`TokenUsageInfo.cache.reported` is internal evidence (`both`, `read`, `write` or `none`), not a protocol or database column. Token numbers retain the legacy numeric shape. Only non-negative safe integers are reports. A positive measured input and both reported cache counters fitting inside that input qualify for the rate. In older records without evidence, **each zero is unknown** because writers substituted zero for missing fields. Two positive counters remain recoverable. No historical counter creates a fingerprint, an individual observation or a miss. Neither the internal marker nor the V4 observation is sent through legacy message, step-finish or event payloads.
+
+Acceptance: round-trip full, one-sided, missing and explicit zero counts through JSON; both aggregate paths must skip the same incomplete samples. If the most recent real request is incomplete, do not show an older aggregate as the latest request's cache. A committed summary boundary clears earlier diagnostics even without a usable post-compact count; older token watermarks may still provide capacity. The next complete report resumes the eligible session aggregate. Legacy messages and parts must still parse using the strict existing schemas.
 
 Active-branch selection determines which persisted assistant requests belong to the recovered
 aggregate, while the original persisted token metadata supplies their input and cache usage.

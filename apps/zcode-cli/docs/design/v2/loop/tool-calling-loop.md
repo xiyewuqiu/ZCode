@@ -430,18 +430,19 @@ export class MessageHistoryImpl implements MessageHistory {
 }
 ```
 
-### 5.2 缓存命中检测
+### 5.2 主轮缓存观测与命中率
 
-```typescript
-private recordUsage(usage: ModelUsage): void {
-  if (usage.cacheReadTokens && usage.cacheReadTokens > 0) {
-    // Provider 报告了 cache hit
-    // 可以更新缓存统计
-    this.lastCacheHit = true;
-    this.lastCacheTokens = usage.cacheReadTokens;
-  }
-}
+```text
+主轮发起（执行模型 + stable system + 工具 + 首部消息）→ 固定前缀指纹和估算量
+  → 成功响应的 provider usage → 本 Runtime 的前缀比较器 → ModelComplete.cacheObservation
+  → V4 usage.contextWindow.cacheObservation → 快照 / 增量 → 输入栏上下文弹层
+压缩提交并替换历史 → 清除本 Runtime 的比较器 → 下一次真实观测无 previousFingerprint
 ```
+
+- 仅 `main_turn` 的成功请求参与。指纹比较与估算不是 provider 命中证明；不记录提示词或响应正文。读写仅接受独立上报的非负整数，不把缺项、异常值或历史累计转换为实测零。两项都缺时清空当前观测、不推进比较基线；同一非空前缀且显式读零才是 `cacheMiss`。
+- 首次观测或指纹变化只提示前缀可能需要重建。压缩后即使指纹相同也按首次处理；未提交的压缩、普通上下文重建和旁路请求不能清空比较器。复位不修改会话累计用量。
+- 旧 `cacheHit` 需完整的正数 `inputTokens` 及读写字段才能产生；不由 `totalTokens`、缓存量或前缀估算推算分母。单侧数据仍通过独立的 `cacheObservation` 传递。历史 assistant 原有的聚合恢复不产生请求观测。
+- 回归：主轮只读、只写、全缺、真零分别断言事件字段和比较基线；成功压缩前后同一前缀不误报 miss；V4 主轮替换清旧值，旁路不覆盖，成功压缩即使没有新水位也清除旧缓存诊断。
 
 ---
 

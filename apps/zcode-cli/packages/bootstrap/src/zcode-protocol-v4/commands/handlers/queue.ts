@@ -13,7 +13,7 @@ import { createModelExecutionContext } from "../../../session-execution/index.js
 import { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
 import { inputIntentMetadataFromQueueItem } from "../input-intent.js";
 import { startPromptTurn, turnBackgroundAttributionOf } from "../prompt-turn.js";
-import { requireRecord } from "../record-access.js";
+import { assertCurrent, captureExecutionTarget, captureIdleExecution, captureRecordOwner, requireRecord } from "../record-access.js";
 import type { V4CommandCoreHost } from "../types.js";
 import {
   applyGoalCommand,
@@ -181,8 +181,11 @@ async function applyQueueItemsConfig(
 ): Promise<CommandResult | undefined> {
   const payload = envelope.payload as CommandPayloadMap["applyQueueItemsConfig"];
   const record = requireRecord(host, envelope.sessionId);
+  const owner = captureRecordOwner(host, record);
   let applied = 0;
-  for (const queueItemId of payload.queueItemIds) {
+  // 同一次批改可能包含重复 ID；每个队列项只写一次，上一项等待期间换代则停止。
+  for (const queueItemId of new Set(payload.queueItemIds)) {
+    owner.assertCurrent();
     const queueItem = host.getQueueItem?.(record.app.sessionId, queueItemId) ?? null;
     if (!queueItem || queueItem.kind === "compact" || queueItem.dispatch.state !== "queued") {
       continue;
@@ -300,7 +303,16 @@ async function sendQueuedNow(
   const record = requireRecord(host, envelope.sessionId);
   const reservationId = envelope.commandId;
   const autoDrainPromotion = commandExecutionContextOf(envelope)?.autoDrainPromotion === true;
+  // reserve 和解析附件都可能让出执行权。手动提升不能到抢占时才去挑选新的取消目标。
+  const preemption = autoDrainPromotion ? undefined : captureExecutionTarget(host, record);
+  const { app } = record;
+  const { runtime } = app;
   const foregroundPromotionLeaseId = `queue-promotion:${reservationId}`;
+  const assertOwner = () => {
+    if (host.getRecord(app.sessionId) !== record || record.app !== app || app.runtime !== runtime) {
+      throw new V4CommandNoopError("guard.stopTargetChanged");
+    }
+  };
   const traceOptions = { traceContext: record.traceContext };
   let queueItemReserved = false;
   let startAdmitted = false;
@@ -312,7 +324,7 @@ async function sendQueuedNow(
       throw new V4QueueItemTextUnavailableError(payload.queueItemId);
     }
     const acquirePromotionLease = (mode: "after-current" | "idle-only"): void => {
-      const leaseResult = record.app.runtime.acquireForegroundPromotionLease({
+      const leaseResult = runtime.acquireForegroundPromotionLease({
         leaseId: foregroundPromotionLeaseId,
         mode,
         promotedInputId: queueItem.sourceCommandId,
@@ -337,6 +349,7 @@ async function sendQueuedNow(
       throw new V4QueueItemReservedError(payload.queueItemId);
     }
     queueItemReserved = true;
+    assertOwner();
     const objective =
       queueItem.kind === "sendGoalCommand"
         ? parseGoalObjectiveFromCommandText(queueItem.text)
@@ -348,19 +361,21 @@ async function sendQueuedNow(
       queueItem.kind === "compact"
         ? undefined
         : await mapAttachmentRefsToTurnAttachments(record.app, queueItem.attachments);
-    if (!autoDrainPromotion) acquirePromotionLease("after-current");
-    if (!autoDrainPromotion) {
+    if (preemption) {
+      if (!preemption.isCurrent()) throw new V4CommandNoopError("guard.stopTargetChanged");
+      acquirePromotionLease("after-current");
       await preemptActiveTurnAndWait(host, record, {
+        execution: preemption,
         abortMessage: "v4 sendQueuedNow preempts active turn",
         goalPausedMutationReason: "send_queued_now_goal_paused",
         preserveQueueAutoDrainOnCancel: true,
       });
     }
-    if (
-      !(await record.app.markQueueItemPromoting(payload.queueItemId, reservationId, traceOptions))
-    ) {
+    assertOwner();
+    if (!(await app.markQueueItemPromoting(payload.queueItemId, reservationId, traceOptions))) {
       throw new V4QueueItemReservedError(payload.queueItemId);
     }
+    assertOwner();
     if (queueItem.kind === "compact") {
       // 旧提升只传 commandId，丢失入队时的 B；与普通输入一样恢复完整意图，禁止重读 Composer。
       const intent = inputIntentMetadataFromQueueItem(queueItem, queueItem.text);
@@ -466,11 +481,14 @@ async function sendQueuedNow(
       if (started.admission.kind === "queued" || started.admission.kind === "rejected") {
         throw new V4QueuePromotionLeaseUnavailableError();
       }
-      // 凭据已随本轮冻结进 Core；启动成功后立刻销毁暂存副本，失败路径保留以便重试仍能加速。
-      host.deleteQueuedTurnExecution?.(record.app.sessionId, queueItem.sourceCommandId);
     }
     startAdmitted = true;
-    const removed = await record.app.removeQueueItem(payload.queueItemId, {
+    // 已启动后即使遇到换代也不得回滚 reservation 或清掉新实例的同名凭据。
+    assertOwner();
+    if (queueItem.kind !== "compact" && queueItem.kind !== "sendGoalCommand") {
+      host.deleteQueuedTurnExecution?.(app.sessionId, queueItem.sourceCommandId);
+    }
+    const removed = await app.removeQueueItem(payload.queueItemId, {
       reason: "promoted",
       reservationId,
       ...traceOptions,
@@ -485,12 +503,12 @@ async function sendQueuedNow(
     return undefined;
   } finally {
     if (foregroundPromotionLeaseAcquired && !leaseReleaseOwnedByBackground) {
-      record.app.runtime.releaseForegroundPromotionLease(foregroundPromotionLeaseId);
+      runtime.releaseForegroundPromotionLease(foregroundPromotionLeaseId);
     }
     // start 一旦 admitted 就不能 release，否则 remove 异常时另一端会重复执行；此时保持
     // promoting 供显式 resync/故障处理。start 前失败则安全回滚到 queued。
     if (queueItemReserved && !startAdmitted) {
-      await record.app.releaseQueueItemReservation(
+      await app.releaseQueueItemReservation(
         payload.queueItemId,
         reservationId,
         traceOptions,

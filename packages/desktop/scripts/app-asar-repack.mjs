@@ -1,4 +1,5 @@
 import { access, rename, rm } from "node:fs/promises";
+import { join } from "node:path";
 
 export const ASAR_UNPACK_NATIVE_GLOB = "*.{node,dll,dylib,exe,wasm}";
 
@@ -19,7 +20,10 @@ export function createAppAsarPackArgs({ sourceDir, destinationPath, targetPlatfo
     "--unpack",
     ASAR_UNPACK_NATIVE_GLOB,
     "--unpack-dir",
-    `node_modules/node-pty/prebuilds/${targetPlatformKey}`,
+    // @electron/asar 按宿主 path.relative 的前缀匹配。Windows 目标还要解包输出 Worker 和枚举脚本。
+    targetPlatformKey.startsWith("win32-")
+      ? join("node_modules", "node-pty")
+      : join("node_modules", "node-pty", "prebuilds", targetPlatformKey),
   ];
 }
 
@@ -28,6 +32,7 @@ export async function replaceAppAsarFromStaging({
   appAsarPath,
   targetPlatformKey,
   runAsarCommand,
+  verifyUnpacked,
 }) {
   const candidateAsarPath = `${appAsarPath}.next`;
   const candidateUnpackedPath = `${candidateAsarPath}.unpacked`;
@@ -39,7 +44,7 @@ export async function replaceAppAsarFromStaging({
   ]);
 
   try {
-    runAsarCommand(
+    await runAsarCommand(
       createAppAsarPackArgs({
         sourceDir,
         destinationPath: candidateAsarPath,
@@ -53,6 +58,8 @@ export async function replaceAppAsarFromStaging({
       throw new Error(`重打包结果缺少 app.asar 或 app.asar.unpacked: ${candidateAsarPath}`);
     }
 
+    // 仅有 sidecar 目录不能证明候选归档登记了每个动态 grammar；两者都校验通过前保留旧产物。
+    await verifyUnpacked?.(candidateUnpackedPath, candidateAsarPath);
     // 先完整生成候选文件，再替换旧 archive 和 sidecar；不会把上一次打包的跨平台 native 留在 unpacked。
     await rm(unpackedPath, { force: true, recursive: true });
     await rename(candidateUnpackedPath, unpackedPath);

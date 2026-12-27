@@ -5,6 +5,9 @@ import {
   sessionLifecycleActivationParamsSchema,
   sessionLifecycleParamsSchema,
   sessionLifecycleSnapshotSchema,
+  sessionReleaseIdleResultSchema,
+  workspaceCheckIdleParamsSchema,
+  workspaceCheckIdleResultSchema,
   type ZCodeWorkspaceRef,
 } from "@zcode/shared";
 import { querySessionDebug } from "./session-debug.js";
@@ -141,10 +144,14 @@ import {
   V4InteractionRegistry,
   resolveV4InteractionRegistryOptionsFromEnv,
 } from "../zcode-protocol-v4/interaction-registry.js";
+import { captureSessionExecutionTarget } from "../session-execution/index.js";
+import { mayInterruptForeground } from "../zcode-protocol-v4/command-inbox.js";
 import { createConversationV4Gateway } from "./v4-bridge.js";
 import {
   createSessionResidentPoolHost,
   getSessionLifecycle,
+  isWorkspaceExecutionIdle,
+  releaseIdleSession,
   shutdownSessionRuntime,
 } from "./session-residency.js";
 import {
@@ -226,14 +233,28 @@ export async function notifyWorkspaceHookTrustGrantSessions(input: {
   );
 }
 
-function collectResidencySessionIds(params: unknown): string[] {
-  if (!params || typeof params !== "object") return [];
+function collectResidencySessionIds(params: unknown, method?: string): string[] {
+  if (!params || typeof params !== "object" || method === zcodeProtocolMethods.workspaceCheckIdle) return [];
   const candidate = params as {
     commands?: unknown;
     sessionId?: unknown;
     topic?: unknown;
+    type?: unknown;
+    payload?: { sessionId?: unknown; targetCwd?: { childSessionId?: unknown } };
   };
   const sessionIds = new Set<string>();
+  // create 的 envelope.sessionId 为 null；worktree fork 则同时写父、子两个目标。
+  // 只取协议声明的 ID，不能把任意 payload 当作另一个会话的操作租约。
+  if (method === V4_METHODS.command) {
+    const target = candidate.type === "createSession"
+      ? candidate.payload?.sessionId
+      : candidate.type === "forkAssistant"
+        ? candidate.payload?.targetCwd?.childSessionId
+        : undefined;
+    if (typeof target === "string" && target.trim()) {
+      sessionIds.add(candidate.type === "forkAssistant" ? target.trim() : target);
+    }
+  }
   if (typeof candidate.sessionId === "string" && candidate.sessionId.length > 0) {
     sessionIds.add(candidate.sessionId);
   }
@@ -276,6 +297,7 @@ export interface ZCodeProtocolPostResponseBatch {
 
 interface PendingClientRequest<T> {
   method: string;
+  sessionIds: readonly string[];
   reject: (error: Error) => void;
   resolve: (value: T) => void;
   resultSchema: ParamsSchema<T>;
@@ -320,9 +342,12 @@ export class ZCodeProtocolAgentServer {
 
   private messageSink?: (message: ZCodeProtocolOutboundMessage) => void;
   private clientDisconnectError?: Error;
+  private connectionEpoch = 0;
   private readonly context: ZCodeProtocolAgentServerContext;
   private readonly logger;
   private readonly pendingClientRequests = new Map<string, PendingClientRequest<unknown>>();
+  // 释放期间连 history-only 的异步 opening 也不能重新创建被摘除的会话。
+  private readonly handingOffSessions = new Set<string>();
   private readonly pluginOperationControllers = new Map<string, AbortController>();
   private readonly workspaceGenerateTextControllers = new Map<string, AbortController>();
   private readonly cancelledWorkspaceGenerateOps = new Set<string>();
@@ -357,6 +382,7 @@ export class ZCodeProtocolAgentServer {
     this.logger = createProtocolLogger(resolvedDeps);
     this.context = {
       assertServing: () => this.runtimeResources.assertServing(),
+      isSessionHandingOff: (sessionId) => this.handingOffSessions.has(sessionId),
       deps: resolvedDeps,
       logger: this.logger,
       appRuntimePreferences: {
@@ -458,6 +484,9 @@ export class ZCodeProtocolAgentServer {
 
   setNotificationSink(sink: (message: ZCodeProtocolOutboundMessage) => void): void {
     this.runtimeResources.assertServing();
+    this.connectionEpoch++;
+    // 同一 Worker 可直接换 sink；先撤销旧连接的工具等待，再允许新连接处理审批。
+    this.context.v4Interactions.attachConnection();
     this.clientDisconnectError = undefined;
     this.messageSink = sink;
   }
@@ -472,6 +501,8 @@ export class ZCodeProtocolAgentServer {
       this.cleanupClientRequest(pending);
       pending.reject(error);
     }
+    // 只拒绝 RPC 不会唤醒正在等待授权提交的 broker，也覆盖不到未发 RPC 的插件确认。
+    this.context.v4Interactions.disconnectConnection(error);
     // Bug 原因：Server Core 被 SIGKILL 后，Agent 的 stdin 虽然收到 EOF，但连接关闭
     // 只拒绝了反向请求，没有打断已经进入 Bash/工具循环的前台执行。transport 会继续
     // 等待该请求自然结束，旧 Agent 因而成为 PPID 1 的孤儿并在新 Core generation 之外
@@ -508,29 +539,17 @@ export class ZCodeProtocolAgentServer {
     const shutdown = Promise.withResolvers<void>();
     this.shutdownPromise = shutdown.promise;
     const closingResources = this.runtimeResources.close();
-    const closingSessions: Promise<void>[] = [];
-    const error = new Error("ZCode Protocol runtime stopping");
-    this.disconnectClient(error);
+    this.disconnectClient(new Error("ZCode Protocol runtime stopping"));
     this.messageSink = undefined;
     this.clearPostResponseMessages();
-    for (const controller of this.pluginOperationControllers.values()) controller.abort(error);
-    for (const controller of this.workspaceGenerateTextControllers.values())
-      controller.abort(error);
-    for (const record of this.context.sessions.values()) {
-      record.activeAbortController?.abort(error);
-      if (getSessionLifecycle(this.context).isReady(record.app.sessionId)) {
-        closingSessions.push(shutdownSessionRuntime(this.context, record.app.sessionId));
-        continue;
-      }
-      try {
-        record.unsubscribe?.();
-      } catch {
-        this.logger?.warn("Session unsubscribe failed during protocol shutdown", {
-          event: "zcode_protocol.session.unsubscribe.failed",
-        });
-      }
-    }
-    void Promise.allSettled([closingResources, ...closingSessions]).then((results) => {
+    // registry 会漏掉启动中的预留和已经摘除的关闭任务。三个 owner 同步封准入、并行排空；
+    // 生命周期回调只清理资源，若再次 dispose 就会等待自己的 stop flight。
+    const closingPool = this.context.sessionResidentPool?.shutdown();
+    const closingSessions = getSessionLifecycle(this.context).shutdown(
+      this.context.sessions.keys(),
+      (id) => shutdownSessionRuntime(this.context, id),
+    );
+    void Promise.allSettled([closingResources, closingPool, closingSessions]).then((results) => {
       const errors = results.flatMap((result) =>
         result.status === "rejected" ? [result.reason] : [],
       );
@@ -582,7 +601,11 @@ export class ZCodeProtocolAgentServer {
       return undefined;
     }
     if (isRequest(message)) {
-      return await this.handleRequest(message);
+      // 驻留租约、删除预检和 Inbox 都可能等待；必须在这些 await 之前捕获连接和交互代。
+      return await this.context.v4Interactions.runWithInteractionOwner(
+        message.method === V4_METHODS.command ? message.params : undefined,
+        () => this.handleRequest(message),
+      );
     }
     if (isNotification(message)) {
       if (message.method === zcodeProtocolMethods.processNetworkCapture) {
@@ -609,7 +632,8 @@ export class ZCodeProtocolAgentServer {
       request.method === V4_METHODS.sessionDeletionPreview ||
       request.method === V4_METHODS.sessionDeletionPreviewBatch ||
       request.method === V4_METHODS.sessionDeletionExecute;
-    const requestSessionIds = deletionRequest ? [] : collectResidencySessionIds(request.params);
+    const targets = collectResidencySessionIds(request.params, request.method);
+    const requestSessionIds = deletionRequest ? [] : targets;
     const requestCounts = (this.context.sessionRequestCounts ??= new Map<string, number>());
     // 运行态还未进入 busy 的异步请求也必须阻止删除，避免确认期间恢复与删除交错。
     for (const id of requestSessionIds) requestCounts.set(id, (requestCounts.get(id) ?? 0) + 1);
@@ -619,13 +643,35 @@ export class ZCodeProtocolAgentServer {
       // subscribe hydration、workspace 配置与 resume 都可能跨 await。若只看
       // session 当前状态，sampler 会在 handler 持有旧 record 时把它关闭。进程级 lease
       // 覆盖整个 request；能识别的 sessionIds 额外用于冷恢复闸门与 LRU touch。
+      // 探测不能经由 operation / 删除检查；交接必须在第一个 await 前先按真实目标封写。
+      if (request.method === zcodeProtocolMethods.workspaceCheckIdle ||
+          request.method === zcodeProtocolMethods.sessionReleaseIdle) {
+        return this.ok(request.id, await this.dispatchRequest(request));
+      }
+      if (targets.some((id) => this.handingOffSessions.has(id))) {
+        throw new ProtocolRequestError(-32009, "Session ownership transfer in progress", {
+          code: "conflict",
+        });
+      }
+      // Inbox 只能保护入队之后的等待。驻留租约和删除屏障之前也必须固定原实例和执行轮，
+      // 否则迟到的 stop 会打断下一轮，旧连接的条件关闭也会摘掉同 ID 的新草稿。
+      const command = request.params as { sessionId?: unknown; type?: unknown; payload?: unknown } | undefined;
+      const stop = request.method === zcodeProtocolMethods.sessionStop;
+      const close = request.method === zcodeProtocolMethods.sessionClose;
+      const interrupt = stop || (request.method === V4_METHODS.command && !!command && mayInterruptForeground(command));
+      const targetId = (interrupt || close) && typeof command?.sessionId === "string" ? command.sessionId : undefined;
+      const original = targetId ? this.context.sessions.get(targetId) : undefined;
+      const execution = interrupt && original && targetId
+        ? captureSessionExecutionTarget(original, () => this.context.sessions.get(targetId) === original)
+        : undefined;
+      const epoch = this.connectionEpoch;
       const lifecycleQuery = request.method === zcodeProtocolMethods.sessionLifecycleGetState;
       const lifecycleMutation =
         request.method === zcodeProtocolMethods.sessionLifecycleEnsureReady ||
         request.method === zcodeProtocolMethods.sessionLifecycleStop ||
         request.method === zcodeProtocolMethods.sessionLifecycleRestart;
       // 查询不能续期或触发回收。生命周期变更使用进程 lease，按 session 的互斥由 owner 管理。
-      const sessionIds = lifecycleMutation ? [] : collectResidencySessionIds(request.params);
+      const sessionIds = lifecycleMutation ? [] : targets;
       if (!lifecycleQuery) {
         // 若先一步取得自动重载资格，新请求等新实例就绪才获取租约，不能在旧 Inbox 留下输入。
         for (const id of sessionIds) {
@@ -635,9 +681,15 @@ export class ZCodeProtocolAgentServer {
         releaseResidencyOperation =
           await this.context.sessionResidentPool?.acquireOperation(sessionIds);
       }
-      if (!deletionRequest)
-        for (const id of collectResidencySessionIds(request.params))
-          await this.context.deps.sessionStore?.assertSessionNotDeleting?.(id as SessionId);
+      for (const id of requestSessionIds)
+        await this.context.deps.sessionStore?.assertSessionNotDeleting?.(id as SessionId);
+      this.runtimeResources.assertServing();
+      if (targetId && (this.clientDisconnectError || epoch !== this.connectionEpoch ||
+          this.context.sessions.get(targetId) !== original || execution?.isCurrent() === false)) {
+        if (stop) return this.ok(request.id, {});
+        if (close) return this.ok(request.id, { closed: false });
+        throw new ProtocolRequestError(-32009, "Session execution changed during admission", { code: "conflict" });
+      }
       const result = await this.dispatchRequest(request);
       return this.ok(request.id, result);
     } catch (error) {
@@ -797,6 +849,37 @@ export class ZCodeProtocolAgentServer {
         return this.requireV4Gateway().reconcileSessions(request.params);
       case zcodeProtocolMethods.sessionCreate:
         return await createSession(this.context, request.params, request.trace);
+      case zcodeProtocolMethods.workspaceCheckIdle: {
+        parseParams(workspaceCheckIdleParamsSchema, request.params);
+        // 反向请求和尚未提交给 transport 的回复同样属于 Worker；不能只数前台 turn。
+        return workspaceCheckIdleResultSchema.parse({
+          idle:
+            !this.shutdownPromise && !this.clientDisconnectError &&
+            this.pendingClientRequests.size === 0 &&
+            this.pluginOperationControllers.size === 0 &&
+            this.workspaceGenerateTextControllers.size === 0 &&
+            this.postResponseOutbox.size === 0 &&
+            this.handingOffSessions.size === 0 &&
+            isWorkspaceExecutionIdle(this.context),
+        });
+      }
+      case zcodeProtocolMethods.sessionReleaseIdle: {
+        const { sessionId } = parseParams(sessionLifecycleParamsSchema, request.params);
+        const epoch = this.connectionEpoch;
+        // 后台反向请求也可能早于审批登记；只阻塞实际目标，不把其他会话算在本次交接上。
+        const current = () => !this.shutdownPromise && !this.clientDisconnectError &&
+          this.connectionEpoch === epoch &&
+          ![...this.pendingClientRequests.values()].some((pending) => pending.sessionIds.includes(sessionId));
+        if (!current() || this.handingOffSessions.has(sessionId)) return { released: false };
+        this.handingOffSessions.add(sessionId);
+        try {
+          const released = await releaseIdleSession(this.context, sessionId, current);
+          // disconnect 后即使同一 Worker 又挂上了 sink，旧回执也不再代表本次授权。
+          return sessionReleaseIdleResultSchema.parse({ released: released && current() });
+        } finally {
+          this.handingOffSessions.delete(sessionId);
+        }
+      }
       case zcodeProtocolMethods.sessionLifecycleGetState: {
         const { sessionId } = parseParams(sessionLifecycleParamsSchema, request.params);
         return sessionLifecycleSnapshotSchema.parse(
@@ -1000,6 +1083,8 @@ export class ZCodeProtocolAgentServer {
           // 认识 {kind:"extension"} 输入来源（sendText / createSession.firstInput）。旧 CLI 会拒绝或
           // 静默剥掉它，Host 据此决定能否代扩展发消息（docs/design/v2/conversation-input-source.md §7）。
           extensionInputSource: true,
+          // fork/selection_side_chat child 在首输入前可通过 session/bindChild 取得 Host 归属。
+          sessionChildBinding: true,
           // 对话引用的 comment / agent 字段会进入模型输入（选区批注）；旧 CLI 会静默剥掉。
           conversationQuoteComment: true,
           // plugins/overview 认识 includeExtensionSummary，并按它在商店信息里带扩展摘要
@@ -1167,6 +1252,7 @@ export class ZCodeProtocolAgentServer {
       let active = true;
       const pending: PendingClientRequest<T> = {
         method,
+        sessionIds: collectResidencySessionIds(params),
         reject,
         resolve,
         resultSchema,
@@ -1213,14 +1299,21 @@ export class ZCodeProtocolAgentServer {
         const key = String(id);
         pending.requestKeys.add(key);
         this.pendingClientRequests.set(key, pending as PendingClientRequest<unknown>);
-        this.messageSink?.({
-          id,
-          method,
-          params,
-          ...(options?.trace ? { trace: options.trace } : {}),
-        });
+        try {
+          this.messageSink?.({
+            id,
+            method,
+            params,
+            ...(options?.trace ? { trace: options.trace } : {}),
+          });
+        } catch (error) {
+          // 首发或重投同步失败不会再有回包。只移除本次请求的关联号，避免永久阻塞空闲探测。
+          cleanup();
+          reject(error);
+        }
       };
       sendClientRequest();
+      if (!active || pending.requestKeys.size === 0) return;
       const reannounceIntervalMs =
         options?.reannounceIntervalMs !== undefined &&
         Number.isFinite(options.reannounceIntervalMs) &&

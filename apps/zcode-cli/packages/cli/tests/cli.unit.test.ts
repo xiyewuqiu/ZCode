@@ -8,7 +8,14 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { ZCODE_OFFICIAL_PLUGIN_MARKETPLACE, ZCODE_PLUGIN_HOST_COMMAND } from "@zcode/contracts";
+import {
+  SessionEventType,
+  ZCODE_OFFICIAL_PLUGIN_MARKETPLACE,
+  ZCODE_PLUGIN_HOST_COMMAND,
+  type DynamicWorkflowRunProgressPayload,
+  type SessionEvent,
+} from "@zcode/contracts";
+import { runPrompt } from "../src/prompt-command.js";
 import {
   ZCODE_CUA_OFFICIAL_PLUGIN_ID,
   ZCODE_CUA_NODE_REPL_HOST_ENV_KEY,
@@ -18,6 +25,10 @@ import {
   readZCodeToolEnvPassthroughEnv,
   resetCapturedZCodeCuaBrokerCredentialsForTest,
   sanitizeZCodeRuntimeEnvInPlace,
+  buildServerRemoteWorkspaceIdentity,
+  type ExternalApiEvent,
+  type ExternalApiSessionSummary,
+  type PromptEnhanceStreamEvent,
   type ModelSelection,
   type ZCodeModelOption,
 } from "@zcode/shared";
@@ -152,13 +163,13 @@ const loadTuiStartup = async (options: TuiOptions): Promise<TuiOptions> => ({
 
 const createPromptDeps = (): RunDependencies => ({
   createModelAdapter: () => ({}) as never,
-  createZCodeApp: () =>
+  createZCodeApp: (options) =>
     ({
       getModel: () => "openai/gpt-test",
       getLocale: () => "en-US",
       getThoughtLevel: () => "medium",
       listModels: selectableTestModels,
-      sessionId: "session-test",
+      sessionId: options?.sessionId ?? "session-test",
       traceId: "trace-test",
       runtime: {} as never,
       submitPrompt: async (prompt: string) => ({
@@ -231,6 +242,1042 @@ test("preserves explicit storage root when beta mode is enabled", () => {
   );
 
   assert.equal(env.ZCODE_STORAGE_DIR, "/tmp/custom-zcode-home");
+});
+
+function terminalService() {
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const env = { ZCODE_EXTERNAL_API_TOKEN: "fixture-only", ZCODE_EXTERNAL_API_PORT: "3037" };
+  const session = {
+    sessionId: "s-a", title: "One", status: "idle", mode: "plan", sessionKind: "user",
+    createdAt: 1, updatedAt: 2,
+  };
+  let localStarts = 0;
+  const service = {
+    calls, env,
+    localStarts: () => localStarts,
+    connectionId: "terminal-a",
+    extensions: false,
+    readOnly: false,
+    sessions: [session] as ExternalApiSessionSummary[],
+    eventSeq: 2,
+    eventEpoch: undefined as string | undefined,
+    eventGap: false,
+    resumeFailure: false,
+    create: (params: Record<string, unknown>) => ({
+      sessionId: "s-new", status: "accepted", inputId: params.commandId,
+    }),
+    query: (params: Record<string, unknown>) => ({
+      commandId: params.commandId, status: "accepted", inputId: params.commandId,
+    }),
+    send: async (params: Record<string, unknown>) => ({
+      sessionId: params.sessionId, inputId: params.inputId, status: "accepted",
+    }),
+    events: async (params: Record<string, unknown>): Promise<{ events: ExternalApiEvent[] }> => ({
+      events: [
+        { eventId: "e1", seq: 1, timestamp: 1, sessionId: String(params.sessionId),
+          type: "turn.started", payload: { input: "history", turnNumber: 1 } },
+        { eventId: "e2", seq: 2, timestamp: 2, sessionId: String(params.sessionId),
+          type: "turn.completed", payload: { response: "answer", resultType: "success" } },
+      ],
+    }),
+  };
+  const deps: RunDependencies = {
+    env,
+    createZCodeApp: () => { localStarts++; throw new Error("Unexpected local execution"); },
+    terminalFetch: async (url, init) => {
+      assert.equal(init?.redirect, "error");
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("authorization"), `Bearer ${env.ZCODE_EXTERNAL_API_TOKEN}`);
+      const body = JSON.parse(String(init?.body));
+      if (body.type === "external-hello") {
+        assert.equal(String(url), "http://127.0.0.1:3037/v1/hello");
+        calls.push({ method: "hello", params: body });
+        const enabled = service.readOnly ? ["sessions.read", "events.read"] :
+          body.capabilities.filter((name: string) => service.extensions || !["sessions.resume", "commands.read"].includes(name));
+        return Response.json({ type: "external-hello-ack", connectionId: service.connectionId,
+          protocolVersion: 1, serverVersion: "test", capabilities: enabled,
+          enabledCapabilities: enabled, unsupportedCapabilities: [] });
+      }
+      assert.equal(String(url), "http://127.0.0.1:3037/v1/rpc");
+      assert.equal(headers.get("x-zcode-external-connection-id"), service.connectionId);
+      const { method, params, id } = body;
+      calls.push({ method, params });
+      const reply = (result: unknown) => Response.json({ type: "external-response", id, result });
+      switch (method) {
+        case "sessions/list": return reply({ sessions: service.sessions });
+        case "commands/read": return reply(service.query(params));
+        case "sessions/resume":
+        case "sessions/read": {
+          if (method === "sessions/resume" && service.resumeFailure) {
+            return Response.json({ type: "external-error", id,
+              error: { code: "handler_failed", message: "private server diagnostic" } });
+          }
+          return reply({
+            session: service.sessions.find((row) => row.sessionId === params.sessionId) ??
+              { ...session, sessionId: params.sessionId },
+            ...(method === "sessions/resume" ? {
+              eventSeq: service.eventSeq, eventEpoch: service.eventEpoch, stateRevision: 1,
+            } : {}),
+            projection: { ...fakeProjection, mode: "plan", pendingApprovals: [] },
+          });
+        }
+        case "sessions/create": return reply(service.create(params));
+        case "events/read":
+          if (service.eventGap) return Response.json({ type: "external-error", id,
+            error: { code: "event_gap", message: "private server diagnostic" } }, { status: 409 });
+          return reply(await service.events(params));
+        case "input/send": return reply(await service.send(params));
+        default: throw new Error("Unexpected service method");
+      }
+    },
+  };
+  return { service, deps };
+}
+
+test("terminal entry rejects competing commands and ambiguous destinations before touching either owner", async () => {
+  for (const argv of [
+    ["--service", "--standalone", "-p", "never"], ["tui", "extra", "--standalone"],
+    ["tui", "-p", "never"], ["tui", "--target", "never"], ["--list-sessions"],
+    ["--service", "--list-sessions", "-p", "never"], ["--service", "--list-sessions", "-c"],
+    ["--service", "--list-sessions", "--resume", "s-a"], ["--service", "--list-sessions", "tui"],
+    ["--service", "--list-sessions", "attach", "s-a"],
+    ["doctor", "-p", "never"], ["app-server", "--stdio", "-p", "never"],
+    ["--standalone", "--prepare-storage", "-p", "never"], ["--stdio", "--standalone"],
+    ["--resume", "s-a", "--resume=s-b", "-p", "never"],
+    ["--service", "-p", "first", "--prompt=second"],
+    ["--cwd", ".", "--cwd=other", "--service"],
+    ["--workspace-identity", "a", "--workspace-identity=b", "--remote-session-id", "r"],
+    ["--remote-session-id", "r1", "--remote-session-id=r2"],
+  ]) {
+    const { service, deps } = terminalService();
+    const ctx = createContext(argv);
+    let started = false;
+    const code = await run(ctx, { ...deps,
+      runTui: async () => { started = true; return 0; },
+      runZCodeProtocolAgent: async () => { started = true; },
+    });
+    assert.equal(code, 1, argv.join(" "));
+    assert.equal(started, false);
+    assert.deepEqual(service.calls, []);
+    assert.equal(service.localStarts(), 0);
+    assert.equal(ctx.stdout.output(), "");
+    assert.doesNotMatch(ctx.stderr.output(), /fixture-only|--prompt=second/);
+  }
+});
+
+test("discovered service failure never enters local setup, including a captured pre-sanitization route", async () => {
+  for (const argv of [[], ["tui"], ["--continue"], ["--resume", "s-a", "-p", "never"],
+    ["--service", "--list-sessions"], ["--service", "-p", "never"]]) {
+    for (const token of [undefined, "", "fixture-only"]) {
+      const { deps, service } = terminalService();
+      const ctx = createContext(argv);
+      let hellos = 0;
+      let local = 0;
+      const code = await run(ctx, { ...deps, env: {},
+        terminalService: { token, host: undefined, port: "3037" },
+        terminalFetch: async () => { hellos++; throw new Error("private network details"); },
+        runTui: async () => { local++; return 0; },
+        loadDotenv: () => { local++; throw new Error("unexpected local setup"); },
+      });
+      assert.equal(code, 1, argv.join(" "));
+      assert.equal(hellos, token ? 1 : 0);
+      assert.equal(local + service.localStarts(), 0);
+      assert.equal(ctx.stdout.output(), "");
+      assert.doesNotMatch(ctx.stderr.output(), /fixture-only|private|never/);
+    }
+  }
+});
+
+test("headless service discovery lists independent tasks without starting observers or requesting writes", async () => {
+  const { service, deps } = terminalService();
+  const root = service.sessions[0]!;
+  service.sessions.push(
+    { ...root, sessionKind: "fork", sessionId: "fork", parentSessionId: "s-a", updatedAt: 3 },
+    { ...root, sessionKind: "workflow_child", sessionId: "child", updatedAt: 4 },
+    { ...root, sessionKind: "selection_side_chat", sessionId: "side", updatedAt: 5 },
+  );
+  const ctx = createContext(["--service", "--list-sessions", "--json"]);
+  let opened = false;
+  assert.equal(await run(ctx, { ...deps, runTui: async () => { opened = true; return 0; } }), 0, ctx.stderr.output());
+  assert.equal(opened, false);
+  assert.deepEqual(service.calls.map(({ method }) => method), ["hello", "sessions/list"]);
+  assert.deepEqual(service.calls[0]!.params.capabilities, ["sessions.read"]);
+  assert.deepEqual(JSON.parse(ctx.stdout.output()).sessions.map((s: ExternalApiSessionSummary) => s.sessionId), ["fork", "s-a"]);
+  assert.equal(service.localStarts(), 0);
+});
+
+test("bound epoch survives paging, projection refresh and live catch-up; sequence holes stop the writer", async () => {
+  const { service, deps } = terminalService();
+  service.extensions = true;
+  service.eventEpoch = "c".repeat(64);
+  service.eventSeq = 202;
+  service.events = async ({ afterSeq }) => {
+    const start = Number(afterSeq);
+    const count = start < service.eventSeq ? 100 : 1;
+    return { events: Array.from({ length: count }, (_, index) => {
+      const seq = start + index + (start > service.eventSeq ? 2 : 1);
+      return { sessionId: "s-a", eventId: `e-${seq}`, seq, timestamp: seq,
+        type: "turn.completed", payload: { response: `row-${seq}` } };
+    }) };
+  };
+  const ctx = createContext(["attach", "s-a"]);
+  const code = await run(ctx, { ...deps, runTui: async (options) => {
+    const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+    await assert.rejects(submit("/continue s-b"), /continue/);
+    const gap = Promise.withResolvers<void>();
+    const frames: string[] = [];
+    const detach = options.subscribeAttachment!((frame) => {
+      frames.push(frame.restoredMessages?.at(-2)?.content ?? "");
+      if (frame.restoredMessages?.at(-1)?.content.includes("event gap")) gap.resolve();
+    });
+    await withTimeout(gap.promise, 5000, "missing event gap");
+    detach();
+    assert.deepEqual(frames, ["row-203", "row-203"]);
+    await assert.rejects(submit("never"), /event gap/i);
+    return 0;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.deepEqual(service.calls.filter(({ method }) => method === "events/read")
+    .map(({ params }) => [params.afterSeq, params.eventEpoch]),
+    [2, 102, 202, 203].map((seq) => [seq, service.eventEpoch]));
+  assert.equal(service.calls.some(({ method }) => method === "input/send"), false);
+});
+
+test("cancelled attachment switch cannot send to the last visible task or start another session", async () => {
+  const { service, deps } = terminalService();
+  const ctx = createContext(["attach", "s-a"]);
+  const code = await run(ctx, { ...deps, runTui: async (options) => {
+    const cancel = new AbortController();
+    const page = service.events;
+    service.events = async (params) => {
+      cancel.abort(new Error("private cancellation detail"));
+      return page(params);
+    };
+    await assert.rejects(options.submitPrompt("/resume s-b", { abortSignal: cancel.signal }), /attach again/i);
+    await assert.rejects(options.submitPrompt("never", { abortSignal: new AbortController().signal }), /attach again/i);
+    return 0;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.deepEqual(service.calls.map(({ method }) => method), [
+    "hello", "sessions/read", "events/read", "sessions/read", "events/read",
+  ]);
+});
+
+test("explicit denials, expired connections and mismatched errors do not imply the same write outcome", async () => {
+  for (const status of ["rejected", "stale", "noop", "connection_expired", "foreign", "failed"]) {
+    const { service, deps } = terminalService();
+    service.extensions = true;
+    service.query = ({ commandId }) => ({ commandId, status: "unknown", inputId: commandId });
+    service.send = async ({ sessionId, inputId }) => ({ sessionId, inputId, status, message: "private diagnostic" });
+    const ctx = createContext(["--resume", "s-a", "-p", "private input", "--json"]);
+    const code = await run(ctx, { ...deps, terminalFetch: async (url, init) => {
+      const response = await deps.terminalFetch!(url, init);
+      const body = JSON.parse(String(init?.body));
+      if (body.method !== "input/send" || !["foreign", "connection_expired"].includes(status)) return response;
+      return Response.json({ type: "external-error", ...(status === "foreign" ? { id: "other" } : {}),
+        error: { code: "connection_expired", message: "private diagnostic" } }, { status: 400 });
+    } });
+    assert.equal(code, 1);
+    assert.equal(ctx.stdout.output(), "");
+    assert.doesNotMatch(ctx.stderr.output(), /private|fixture-only/);
+    const unknown = status === "foreign" || status === "failed";
+    assert.match(ctx.stderr.output(), unknown ? /outcome unknown/i : new RegExp(status));
+    if (!unknown) assert.doesNotMatch(ctx.stderr.output(), /unknown/i);
+    if (status === "failed") assert.match(ctx.stderr.output(), /failed/);
+    assert.equal(service.calls.filter(({ method }) => method === "commands/read").length, unknown ? 1 : 0);
+    assert.equal(service.calls.filter(({ method }) => method === "input/send").length, 1);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("expiry during dispatch carries the original request ID and cannot prove non-admission", async () => {
+  const { service, deps } = terminalService();
+  service.extensions = true;
+  service.query = ({ commandId }) => ({ commandId, inputId: commandId, status: "unknown" });
+  const ctx = createContext(["--resume", "s-a", "-p", "once"]);
+  const code = await run(ctx, { ...deps, terminalFetch: async (url, init) => {
+    const response = await deps.terminalFetch!(url, init);
+    const { method, id } = JSON.parse(String(init?.body));
+    if (method !== "input/send") return response;
+    return Response.json({ type: "external-error", id, error: {
+      code: "connection_expired", message: "private diagnostic", details: { connectionId: service.connectionId },
+    } }, { status: 400 });
+  } });
+  assert.equal(code, 1);
+  assert.deepEqual(service.calls.map(({ method }) => method), ["hello", "sessions/resume", "input/send", "commands/read"]);
+  const inputId = service.calls[2]!.params.inputId;
+  assert.equal(service.calls[3]!.params.commandId, inputId);
+  assert.match(ctx.stderr.output(), /outcome unknown/i);
+  assert.ok(ctx.stderr.output().includes(String(inputId)));
+  assert.equal(service.localStarts(), 0);
+});
+
+test("padded session IDs cannot redirect discovery, admission or receipt recovery", async () => {
+  for (const discovery of [true, false]) {
+    const { service, deps } = terminalService();
+    service.extensions = true;
+    if (discovery) service.sessions[0]!.sessionId = " s-a ";
+    service.send = async ({ inputId }) => ({ inputId, sessionId: " s-a ", status: "accepted" });
+    service.query = ({ commandId }) => ({ commandId, inputId: commandId, sessionId: " s-a ", status: "accepted" });
+    const ctx = createContext([...(discovery ? ["-c"] : ["--resume", "s-a"]), "-p", "once"]);
+    assert.equal(await run(ctx, deps), 1);
+    assert.equal(ctx.stdout.output(), "");
+    assert.deepEqual(service.calls.map(({ method }) => method), discovery ? ["hello", "sessions/list"] :
+      ["hello", "sessions/resume", "input/send", "commands/read"]);
+    if (!discovery) assert.match(ctx.stderr.output(), /outcome unknown/i);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("standalone input cannot bypass failed initial recovery or choose a different latest session", async () => {
+  const ctx = createContext(["--standalone", "--continue"]);
+  const calls: string[] = [];
+  const code = await run(ctx, { ...createPromptDeps(), env: {},
+    resolveLatestSession: async () => { calls.push("select"); return { id: "s-a" } as never; },
+    createZCodeApp: () => ({
+      sessionId: "s-a", runtime: {}, listModels: selectableTestModels,
+      resume: async () => { calls.push("resume"); throw new Error("restore failed"); },
+      submitPrompt: async () => { calls.push("write"); },
+    }) as never,
+    runTui: async (options) => {
+      const off = options.subscribeSessionEvents?.(() => {});
+      const startup = loadTuiStartup(options);
+      await Promise.all([
+        assert.rejects(startup, /restore failed/),
+        assert.rejects(options.submitPrompt("never", { abortSignal: new AbortController().signal }), /restore failed/),
+      ]);
+      await assert.rejects(options.submitPrompt("never", { abortSignal: new AbortController().signal }), /restore failed/);
+      off?.();
+      return 0;
+    },
+  });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.deepEqual(calls, ["select", "resume"]);
+});
+
+test("discovered service resume cannot escape through a subcommand, a failed bind or an empty list", async () => {
+  for (const argv of [["doctor", "--resume", "s-a", "-p", "never"],
+    ["--resume", "s-a", "-p", "never"], ["--continue"], ["--resume", "s-a"]]) {
+    const { service, deps } = terminalService();
+    service.extensions = true;
+    service.resumeFailure = true;
+    service.sessions = [];
+    const ctx = createContext(argv);
+    assert.equal(await run(ctx, deps), 1);
+    assert.deepEqual(service.calls.map(({ method }) => method), argv[0] === "doctor" ? [] :
+      ["hello", argv[0] === "--continue" ? "sessions/list" : "sessions/resume"]);
+    assert.equal(service.localStarts(), 0);
+    assert.doesNotMatch(ctx.stderr.output(), /private server diagnostic|fixture-only/);
+  }
+});
+
+test("a service picker and /continue use independent roots, while a child attachment never writes", async () => {
+  const { service, deps } = terminalService();
+  const root = service.sessions[0]!;
+  service.sessions.push(
+    { ...root, sessionKind: "fork", sessionId: "fork", parentSessionId: "s-a", updatedAt: 3 },
+    { ...root, sessionKind: "subagent_child", sessionId: "child", updatedAt: 4 },
+    { ...root, sessionKind: "selection_side_chat", sessionId: "side", updatedAt: 5 },
+  );
+  service.readOnly = true;
+  const ctx = createContext([]);
+  assert.equal(await run(ctx, { ...deps, runTui: async (options) => {
+    const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+    assert.deepEqual(options.initialResult?.selection?.items.map((row) => row.id), ["fork", "s-a"]);
+    assert.equal((await submit("/continue")).sessionId, "fork");
+    const picker = await submit("/resume");
+    assert.equal((await submit(picker.selection!.items[1]!.command!)).sessionId, "s-a");
+    return 0;
+  } }), 0, ctx.stderr.output());
+  service.readOnly = false;
+  for (const argv of [["attach", "child"], ["--resume", "child", "-p", "never"]]) {
+    const target = createContext(argv);
+    const code = await run(target, { ...deps, runTui: async (options) => {
+      assert.match(options.initialResult!.restoredMessages!.at(-1)!.content, /read-only/i);
+      await assert.rejects(options.submitPrompt("never", { abortSignal: new AbortController().signal }), /read-only/i);
+      return 0;
+    } });
+    assert.equal(code, argv.includes("-p") ? 1 : 0, target.stderr.output());
+  }
+  assert.equal(service.calls.some(({ method }) => method === "input/send" || method === "sessions/create"), false);
+  assert.equal(service.localStarts(), 0);
+});
+
+test("service resume fills the snapshot watermark before painting and rejects a conflicting page", async () => {
+  for (const conflict of [false, true]) {
+    const { service, deps } = terminalService();
+    service.extensions = true;
+    service.eventSeq = 300;
+    service.events = async ({ afterSeq, limit }) => {
+      const events = Array.from({ length: Number(limit) }, (_, index) => {
+        const seq = Number(afterSeq) + index + 1;
+        return { sessionId: "s-a", eventId: `e-${seq}`, seq, timestamp: seq,
+          type: "turn.completed", payload: { response: `row-${seq}`, resultType: "success" } };
+      });
+      if (conflict) events[1]!.seq = events[0]!.seq;
+      return { events: events.reverse() };
+    };
+    const ctx = createContext(["attach", "s-a"]);
+    let opened = false;
+    const code = await run(ctx, { ...deps, runTui: async (options) => {
+      opened = true;
+      const rows = options.initialResult!.restoredMessages!.filter((row) => row.role === "agent");
+      assert.equal(rows.length, 200);
+      assert.equal(rows[0]?.content, "row-101");
+      assert.equal(rows.at(-1)?.content, "row-300");
+      return 0;
+    } });
+    assert.equal(code, conflict ? 1 : 0, ctx.stderr.output());
+    assert.equal(opened, !conflict);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("service history and live reads use the bound epoch; a gap seals writes without reattaching", async () => {
+  const { service, deps } = terminalService();
+  service.extensions = true;
+  const first = "a".repeat(64);
+  const second = "b".repeat(64);
+  service.eventEpoch = first;
+  const ctx = createContext(["attach", "s-a"]);
+  const code = await run(ctx, { ...deps, runTui: async (options) => {
+    service.eventEpoch = second;
+    const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+    await submit("/resume s-b");
+    service.eventGap = true;
+    const errorFrame = Promise.withResolvers<string>();
+    const detach = options.subscribeAttachment!((frame) => {
+      errorFrame.resolve(frame.restoredMessages?.at(-1)?.content ?? "");
+    });
+    const message = await errorFrame.promise;
+    detach();
+    assert.match(message, /event gap/i);
+    assert.doesNotMatch(message, /private server diagnostic/);
+    await assert.rejects(submit("never"), /event gap/i);
+    return 0;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.deepEqual(service.calls.filter(({ method }) => method === "events/read")
+    .map(({ params }) => [params.sessionId, params.eventEpoch, params.afterSeq]),
+    [["s-a", first, 0], ["s-b", second, 0], ["s-b", second, 2]]);
+  assert.equal(service.calls.filter(({ method }) => method === "hello").length, 1);
+  assert.equal(service.calls.some(({ method }) => method === "input/send" || method === "sessions/create"), false);
+  assert.equal(service.localStarts(), 0);
+});
+
+test("only explicit reconnect can rebind the same service fork after a gap, with fresh negotiation and history", async () => {
+  for (const variant of ["renewed", "downgrade", "missing-epoch", "readonly"]) {
+    const { service, deps } = terminalService();
+    service.extensions = true;
+    service.eventEpoch = "a".repeat(64);
+    service.sessions.push({ ...service.sessions[0]!, sessionId: "fork", parentSessionId: "s-a", sessionKind: "fork", updatedAt: 3 });
+    const ctx = createContext(["--continue", ...(variant === "readonly" ? ["--read-only"] : [])]);
+    const code = await run(ctx, { ...deps, runTui: async (options) => {
+      const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+      assert.equal(options.initialResult?.sessionId, "fork");
+      await assert.rejects(submit("/reconnect"));
+      await assert.rejects(submit("/fork latest"), /fork/i);
+      service.eventGap = true;
+      const gap = Promise.withResolvers<void>();
+      const detach = options.subscribeAttachment!((frame) => {
+        if (frame.restoredMessages?.at(-1)?.content.includes("event gap")) gap.resolve();
+      });
+      await withTimeout(gap.promise, 5000, "missing gap notification");
+      detach();
+      await assert.rejects(submit("never"), /event gap/i);
+      await assert.rejects(submit("/reconnect other"));
+      assert.equal(service.calls.filter(({ method }) => method === "hello").length, 1);
+      service.connectionId = "terminal-b";
+      service.sessions[0]!.updatedAt = 4;
+      service.extensions = variant !== "downgrade";
+      service.eventGap = false;
+      service.eventSeq = 1;
+      service.eventEpoch = variant === "missing-epoch" ? undefined : "b".repeat(64);
+      service.events = async () => ({ events: [{ sessionId: "fork", eventId: "fresh", seq: 1,
+        timestamp: 4, type: "turn.completed", payload: { response: "new history" } }] });
+      if (variant === "downgrade" || variant === "missing-epoch") {
+        await assert.rejects(submit("/reconnect"));
+        await assert.rejects(submit("never"));
+      } else {
+        const frame = await submit("/reconnect");
+        assert.equal(frame.sessionId, "fork");
+        assert.equal(frame.resetSessionProjection, true);
+        assert.deepEqual(frame.restoredMessages?.filter((row) => row.role === "agent").map((row) => row.content), ["new history"]);
+        const page = service.calls.at(-1)!;
+        assert.equal(page.method, "events/read");
+        assert.equal(page.params.eventEpoch, service.eventEpoch);
+        assert.equal(page.params.afterSeq, 0);
+        if (variant === "readonly") await assert.rejects(submit("never"), /read-only/i);
+        else await submit("new input");
+      }
+      return 0;
+    } });
+    assert.equal(code, 0, ctx.stderr.output());
+    const hellos = service.calls.filter(({ method }) => method === "hello");
+    assert.equal(hellos.length, 2);
+    assert.notEqual(hellos[0]!.params.clientId, hellos[1]!.params.clientId);
+    assert.equal(service.calls.filter(({ method }) => method === "sessions/list").length, 1);
+    assert.ok(service.calls.every(({ method, params }) => method !== "sessions/create" && (!params.sessionId || params.sessionId === "fork")));
+    assert.deepEqual(service.calls.filter(({ method }) => method === "input/send").map(({ params }) => params.text),
+      variant === "renewed" ? ["new input"] : []);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("manual reconnect after an unknown outcome is observation only and retains the command ID", async () => {
+  const { service, deps } = terminalService();
+  service.send = async () => { throw new Error("no receipt"); };
+  const ctx = createContext(["attach", "s-a"]);
+  assert.equal(await run(ctx, { ...deps, runTui: async (options) => {
+    const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+    await assert.rejects(submit("once"), /outcome unknown/i);
+    const commandId = service.calls.at(-1)!.params.inputId;
+    service.connectionId = "terminal-b";
+    const snapshot = await submit("/reconnect");
+    assert.ok(snapshot.restoredMessages?.at(-1)?.content.includes(String(commandId)));
+    await assert.rejects(submit("once"), /read-only/i);
+    return 0;
+  } }), 0, ctx.stderr.output());
+  const hellos = service.calls.filter(({ method }) => method === "hello");
+  assert.deepEqual(hellos[1]!.params.capabilities, ["sessions.read", "sessions.resume", "events.read"]);
+  assert.equal(service.calls.filter(({ method }) => method === "input/send").length, 1);
+  assert.equal(service.localStarts(), 0);
+});
+
+test("a failed /resume cannot leave a writable previous service session or create a fresh one", async () => {
+  const { service, deps } = terminalService();
+  service.extensions = true;
+  const ctx = createContext(["attach", "s-a"]);
+  assert.equal(await run(ctx, { ...deps, runTui: async (options) => {
+    const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+    service.resumeFailure = true;
+    await assert.rejects(submit("/resume s-b"), /handler_failed/);
+    await assert.rejects(submit("/reconnect"));
+    await assert.rejects(submit("don't send"));
+    return 0;
+  } }), 0, ctx.stderr.output());
+  assert.deepEqual(service.calls.map(({ method }) => method), ["hello", "sessions/resume", "events/read", "sessions/resume"]);
+  assert.equal(service.localStarts(), 0);
+});
+
+test("standalone TUI startup restores the selected App once without a synthetic prompt", async () => {
+  for (const flags of [["--resume", "s-a"], ["--continue"]]) {
+    const ctx = createContext(["--standalone", ...flags]);
+    const calls: string[] = [];
+    const code = await run(ctx, {
+      ...createPromptDeps(), env: {},
+      resolveLatestSession: async () => ({ id: "s-a" }) as never,
+      createZCodeApp: (options) => {
+        assert.equal(options?.resume, true);
+        assert.equal(options?.sessionId, "s-a");
+        calls.push("open");
+        return {
+          sessionId: "s-a", runtime: {}, listModels: selectableTestModels,
+          resume: async () => { calls.push("resume"); return {}; },
+          loadSessionTranscript: async () => { calls.push("history"); return [{ role: "agent", content: "saved" }]; },
+          submitPrompt: async () => { throw new Error("unexpected prompt"); },
+        } as never;
+      },
+      runTui: async (options) => {
+        assert.deepEqual(calls, []);
+        const [startup, second] = await Promise.all([loadTuiStartup(options), loadTuiStartup(options)]);
+        assert.equal(startup.initialResult?.sessionId, "s-a");
+        assert.equal(second.initialResult, startup.initialResult);
+        assert.equal(startup.initialResult?.restoredMessages?.[0]?.content, "saved");
+        return 0;
+      },
+    });
+    assert.equal(code, 0, ctx.stderr.output());
+    assert.deepEqual(calls, ["open", "resume", "history"]);
+  }
+});
+
+test("standalone restore failure is not swallowed by startup metadata or retried", async () => {
+  const ctx = createContext(["--standalone", "--resume", "s-a"]);
+  const calls: string[] = [];
+  const code = await run(ctx, {
+    ...createPromptDeps(), env: {},
+    createZCodeApp: () => {
+      calls.push("open");
+      return {
+        sessionId: "s-a", runtime: {},
+        resume: async () => { calls.push("resume"); throw new Error("restore failed"); },
+        listModels: () => { calls.push("metadata"); return selectableTestModels(); },
+        close: async () => { calls.push("close"); },
+      } as never;
+    },
+    runTui: async (options) => {
+      await assert.rejects(loadTuiStartup(options), /restore failed/);
+      await loadTuiStartup(options);
+      return 0;
+    },
+  });
+  assert.equal(code, 1);
+  assert.match(ctx.stderr.output(), /restore failed/);
+  assert.deepEqual(calls, ["open", "resume", "close"]);
+});
+
+test("plan run alone accepts workflow mode and owns the sole output document", async () => {
+  const invalid = createContext(["plan", "show", "release", "--workflow-mode", "onDemand"]);
+  assert.equal(await run(invalid, createPromptDeps()), 1);
+  assert.match(invalid.stderr.output(), /--workflow-mode/);
+  const missing = createContext(["plan", "run", "--workflow-mode", "onDemand", "--json"]);
+  assert.equal(await run(missing, createPromptDeps()), 1);
+  assert.equal(JSON.parse(missing.stdout.output()).ok, false);
+});
+
+test("plan progress uses one live sink, survives runner failure and never emits a prompt summary", async () => {
+  for (const persistent of [true, false]) {
+    for (const fails of [true, false]) {
+      const ctx = createContext([]);
+      const progress: DynamicWorkflowRunProgressPayload[] = [];
+      const payload = { runId: "run-1", sequence: 1, eventType: "run-started", payload: {} };
+      let sink: ((event: SessionEvent) => void) | undefined;
+      const deps: RunDependencies = {
+        ...createPromptDeps(), env: {},
+        createZCodeApp: () => ({
+          sessionId: "s-plan", traceId: "trace-plan",
+          runtime: persistent ? {
+            subscribeEvents: ({ onSessionEvent }: { onSessionEvent: (event: SessionEvent) => void }) => {
+              sink = onSessionEvent;
+              return () => { sink = undefined; };
+            },
+          } : {},
+          submitPrompt: async (_: unknown, options: { onEvent?: (event: SessionEvent) => void }) => {
+            assert.equal(Boolean(options.onEvent), !persistent);
+            const emit = sink ?? options.onEvent!;
+            emit({ type: SessionEventType.TurnStarted, payload } as unknown as SessionEvent);
+            emit({ type: SessionEventType.DynamicWorkflowRunProgress, payload } as unknown as SessionEvent);
+            if (fails) throw new Error("runner failed after start");
+            return { response: "not a second result", events: [], projection: fakeProjection };
+          },
+        }) as never,
+      };
+      const code = await runPrompt(ctx, "/workflow\nexecute the validated plan", [], {
+        force: false, json: true, noColor: true, verbose: false, outputFormat: "stream-json",
+      }, deps, "test", undefined, undefined, undefined, false, "off", "terminal", "onDemand",
+      false, true, (event) => progress.push(event));
+      assert.equal(code, fails ? 1 : 0, ctx.stderr.output());
+      assert.deepEqual(progress, [payload]);
+      assert.equal(sink, undefined);
+      assert.equal(ctx.stdout.output(), "");
+    }
+  }
+});
+
+test("service write ownership denial leaves an observer, never a retry or a takeover", async () => {
+  for (const argv of [["attach", "s-a"], ["--resume", "s-a", "-p", "private"], ["--service", "-p", "private"]]) {
+    const { service, deps } = terminalService();
+    service.extensions = true;
+    const ctx = createContext(argv);
+    const code = await run(ctx, { ...deps, terminalFetch: async (url, init) => {
+      const response = await deps.terminalFetch!(url, init);
+      const body = JSON.parse(String(init?.body));
+      if (body.method !== "input/send" && body.method !== "sessions/create") return response;
+      return Response.json({ type: "external-error", id: body.id,
+        error: { code: "fault.sessionResident.readonly", message: "private diagnostic" } }, { status: 403 });
+    }, runTui: async (options) => {
+      const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+      const frames: string[] = [];
+      const detach = options.subscribeAttachment!((frame) => frames.push(frame.restoredMessages?.at(-1)?.content ?? ""));
+      await assert.rejects(submit("private"), /read-only/i);
+      assert.match(frames.at(-1)!, /read-only/i);
+      detach();
+      const next = await submit("/resume s-b");
+      assert.equal(next.sessionId, "s-b");
+      assert.match(next.restoredMessages!.at(-1)!.content, /read-only/i);
+      await assert.rejects(submit("never"), /read-only/i);
+      return 0;
+    } });
+    assert.equal(code, argv.includes("-p") ? 1 : 0, ctx.stderr.output());
+    if (code) assert.match(ctx.stderr.output(), /read-only/i);
+    assert.doesNotMatch(ctx.stderr.output(), /private|unknown|fixture-only/i);
+    assert.equal(ctx.stdout.output(), "");
+    assert.equal(service.calls.filter(({ method }) => method === "hello").length, 1);
+    assert.equal(service.calls.filter(({ method }) => method === "input/send" || method === "sessions/create").length, 1);
+    assert.equal(service.calls.some(({ method }) => method === "commands/read"), false);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("a foreign or uncorrelated readonly error is not proof that an input was rejected", async () => {
+  for (const id of [undefined, "foreign"]) {
+    const { service, deps } = terminalService();
+    const ctx = createContext(["--resume", "s-a", "-p", "once"]);
+    assert.equal(await run(ctx, { ...deps, terminalFetch: async (url, init) => {
+      const response = await deps.terminalFetch!(url, init);
+      if (JSON.parse(String(init?.body)).method !== "input/send") return response;
+      return Response.json({ type: "external-error", id,
+        error: { code: "fault.sessionResident.readonly", message: "private" } }, { status: 403 });
+    } }), 1);
+    assert.match(ctx.stderr.output(), /outcome unknown/i);
+    assert.equal(service.calls.filter(({ method }) => method === "input/send").length, 1);
+  }
+});
+
+test("terminal closure cancels only its own flight, suppresses late results and revokes callbacks", async () => {
+  const { service, deps } = terminalService();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const send = service.send;
+  service.send = async (params) => { started.resolve(); await release.promise; return send(params); };
+  const ctx = createContext(["attach", "s-a"]);
+  let terminal!: TuiOptions;
+  let rejected!: Promise<void>;
+  let frames = 0;
+  assert.equal(await run(ctx, { ...deps, runTui: async (options) => {
+    terminal = options;
+    options.subscribeAttachment!(() => { frames++; });
+    rejected = assert.rejects(options.submitPrompt("once", { abortSignal: new AbortController().signal }), /outcome unknown/i);
+    await started.promise;
+    return 0;
+  } }), 0);
+  const calls = service.calls.length;
+  release.resolve();
+  await rejected;
+  assert.equal(terminal.getMainSessionId?.(), undefined);
+  await assert.rejects(terminal.submitPrompt("late", { abortSignal: new AbortController().signal }), /closed/i);
+  assert.equal(frames, 0);
+  assert.equal(service.calls.length, calls);
+  assert.equal(ctx.stderr.output().match(/outcome unknown/gi)?.length, 1);
+  assert.ok(ctx.stderr.output().includes(String(service.calls.find(({ method }) => method === "input/send")!.params.inputId)));
+});
+
+test("standalone and service session commands never become prompts on a fresh or foreign owner", async () => {
+  for (const argv of [["-p", "/resume s-a"], ["-p", "/continue"], ["-p", "/fork latest"],
+    ["-p", "  /resume s-a"], ["-p", "  /fork latest"], ["-p", "/rewind fork checkpoint"],
+    ["--standalone", "-p", "  /rewind fork"], ["--standalone", "--resume", "s-a", "-p", "/fork latest", "--attach", "file"],
+    ["--resume", "s-a", "-p", "/fork checkpoint"], ["--service", "-p", "/fork latest"]]) {
+    const { service, deps } = terminalService();
+    const ctx = createContext(argv);
+    assert.equal(await run(ctx, deps), 1);
+    assert.match(ctx.stderr.output(), /resume|continue|fork/i);
+    assert.deepEqual(service.calls, []);
+    assert.equal(service.localStarts(), 0);
+  }
+  for (const argv of [["--standalone", "--resume", "s-a", "-p", "/fork latest"],
+    ["--standalone", "--resume", "s-a", "-p", "never"], ["--standalone", "--resume", "s-a"]]) {
+    const ctx = createContext(argv);
+    const calls: string[] = [];
+    const code = await run(ctx, { ...createPromptDeps(), env: {}, createZCodeApp: () => ({
+      sessionId: "other", runtime: {}, close: async () => { calls.push("close"); },
+      resume: async () => { calls.push("resume"); return {}; },
+      submitPrompt: async () => { calls.push("write"); },
+    }) as never, runTui: async (options) => { await loadTuiStartup(options); return 0; } });
+    assert.equal(code, 1);
+    assert.match(ctx.stderr.output(), /session mismatch/i);
+    assert.deepEqual(calls, ["close"]);
+  }
+});
+
+test("standalone one-shot prompts do not discover or forward terminal credentials", async () => {
+  for (const argv of [["-p", "one"], ["--standalone", "--resume", "s-a", "-p", "two"]]) {
+    const { service, deps } = terminalService();
+    const ctx = createContext(argv);
+    const code = await run(ctx, { ...deps, ...createPromptDeps(), loadDotenv: ({ env } = {}) => {
+      assert.equal(env?.ZCODE_EXTERNAL_API_TOKEN, undefined);
+      return { keys: [], loaded: false };
+    } });
+    assert.equal(code, 0, ctx.stderr.output());
+    assert.deepEqual(service.calls, []);
+  }
+});
+
+test("one-shot CLI strips all discovery hints, including those loaded again from dotenv", async () => {
+  const { service, deps } = terminalService();
+  const injected = { ...service.env, ZCODE_EXTERNAL_API_HOST: "localhost" };
+  const ctx = createContext(["-p", "once"]);
+  let checked = false;
+  const code = await run(ctx, { ...deps, ...createPromptDeps(), env: injected,
+    loadDotenv: ({ env } = {}) => {
+      for (const key of Object.keys(injected)) assert.equal(env?.[key], undefined);
+      Object.assign(env!, injected);
+      return { loaded: true, keys: Object.keys(injected) };
+    },
+    createZCodeApp: (options) => {
+      for (const key of Object.keys(injected)) assert.equal(options?.env?.[key], undefined);
+      checked = true;
+      return createPromptDeps().createZCodeApp!(options);
+    },
+  });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.equal(checked, true);
+  assert.equal(service.calls.length, 0);
+});
+
+test("service send cannot borrow a snapshot from another connection or an obsolete binding", async () => {
+  const { connectTerminal } = await import("../src/terminal-attachment/client.js");
+  const { service, deps } = terminalService();
+  const lifetime = new AbortController();
+  const open = () => connectTerminal({
+    service: { token: service.env.ZCODE_EXTERNAL_API_TOKEN, port: service.env.ZCODE_EXTERNAL_API_PORT, host: undefined },
+    workspace: { workspacePath: "/repo" }, version: "test", signal: lifetime.signal,
+    fetcher: deps.terminalFetch, interactive: true, readOnly: false, canCreate: true,
+  });
+  const first = await open();
+  const second = await open();
+  const own = await first.read("s-a", lifetime.signal, true);
+  const other = await second.read("s-a", lifetime.signal, true);
+  await assert.rejects(first.send(other.session, "foreign"), /binding/i);
+  await first.read("s-b", lifetime.signal, true);
+  await assert.rejects(first.send(own.session, "stale"), /binding/i);
+  await assert.rejects(first.send(undefined, "fresh"), /binding/i);
+  lifetime.abort();
+  assert.ok(service.calls.every(({ method }) => method === "hello" || method === "sessions/read"));
+});
+
+test("independent fork keeps the selected parent and never enters a configured service", async () => {
+  const { service, deps } = terminalService();
+  const ctx = createContext(["--standalone", "--resume", "s-a", "-p", "/fork latest"]);
+  const calls: string[] = [];
+  const code = await run(ctx, { ...deps, ...createPromptDeps(), createZCodeApp: (options) => {
+    assert.equal(options?.resume, true);
+    assert.equal(options?.sessionId, "s-a");
+    return { sessionId: "s-a", runtime: {}, close: async () => { calls.push("close"); },
+      submitPrompt: async (text: string) => {
+        calls.push(text);
+        return { response: "forked", projection: fakeProjection, events: [] };
+      },
+    } as never;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.deepEqual(service.calls, []);
+  assert.deepEqual(calls, ["/fork latest", "close"]);
+});
+
+test("service discovery, resume, command identity and remote worktree stay bound", async () => {
+  for (const serverId of ["alpha", "beta"]) {
+    const { service, deps } = terminalService();
+    const identity = buildServerRemoteWorkspaceIdentity({ serverId, workspacePath: "/repo" });
+    const ctx = createContext(["-c", "-p", "input", "--json", "--workspace-identity", identity,
+      "--remote-session-id", serverId, "--cwd", "/worktree"]);
+    assert.equal(await run(ctx, deps), 0, ctx.stderr.output());
+    const receipt = JSON.parse(ctx.stdout.output());
+    assert.equal(receipt.status, "accepted");
+    assert.equal(receipt.sessionId, "s-a");
+    assert.match(receipt.commandId, /^[0-9a-f]{8}-[0-9a-f]{4}-7/u);
+    assert.ok(service.calls.some(({ method }) => method === "sessions/list"));
+    for (const { params } of service.calls.slice(1)) {
+      assert.deepEqual(params.workspace, { workspacePath: "/worktree", workspaceIdentity: identity,
+        remoteSessionId: serverId });
+    }
+    const sent = service.calls.filter(({ method }) => method === "input/send");
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.params.inputId, receipt.commandId);
+    assert.equal(sent[0]!.params.mode, undefined);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("service TUI attaches without replaying history, follows /resume and sends once", async () => {
+  const { service, deps } = terminalService();
+  const ctx = createContext(["--resume", "s-a"]);
+  assert.equal(isTuiInvocation(["attach", "s-a"]), true);
+  const code = await run(ctx, { ...deps, runTui: async (options) => {
+    assert.equal(options.initialResult?.mode, "plan");
+    assert.ok(options.initialResult?.restoredMessages?.some((item) => item.content === "answer"));
+    assert.equal(options.registerPermissionRequester, undefined);
+    assert.equal(options.setMode, undefined);
+    assert.equal(options.listWorkspacePathSuggestions, undefined);
+    const submit = (text: string) => options.submitPrompt(text, { abortSignal: new AbortController().signal });
+    assert.equal((await submit("/resume s-b")).sessionId, "s-b");
+    assert.equal(options.getMainSessionId?.(), "s-b");
+    await submit("next");
+    return 0;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  const sent = service.calls.filter(({ method }) => method === "input/send");
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.params.sessionId, "s-b");
+  assert.equal(sent[0]!.params.text, "next");
+  assert.equal(service.localStarts(), 0);
+});
+
+test("read-only and downgraded attachments cannot send, approve, stop or switch local", async () => {
+  for (const explicit of [true, false]) {
+    const { service, deps } = terminalService();
+    service.readOnly = !explicit;
+    const ctx = createContext(["attach", "s-a", ...(explicit ? ["--read-only"] : [])]);
+    const code = await run(ctx, { ...deps, runTui: async (options) => {
+      await assert.rejects(options.submitPrompt("new", { abortSignal: new AbortController().signal }), /read.only/i);
+      return 0;
+    } });
+    assert.equal(code, 0, ctx.stderr.output());
+    const capabilities = service.calls[0]!.params.capabilities as string[];
+    assert.equal(capabilities.includes("approvals.respond"), false);
+    if (explicit) assert.deepEqual(capabilities.toSorted(), ["events.read", "sessions.read", "sessions.resume"]);
+    assert.ok(service.calls.every(({ method }) => ["hello", "sessions/read", "events/read"].includes(method)));
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("an ambiguous terminal write is never replayed, including after a second submit", async () => {
+  const { service, deps } = terminalService();
+  service.send = async () => { throw new Error("fixture-only secret detail"); };
+  const ctx = createContext(["attach", "s-a"]);
+  const code = await run(ctx, { ...deps, runTui: async (options) => {
+    const submit = () => options.submitPrompt("one", { abortSignal: new AbortController().signal });
+    await assert.rejects(submit(), /outcome unknown.*[0-9a-f-]{36}/i);
+    await assert.rejects(submit());
+    return 0;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.equal(service.calls.filter(({ method }) => method === "input/send").length, 1);
+  assert.equal(service.localStarts(), 0);
+  assert.doesNotMatch(ctx.stderr.output(), /fixture-only/);
+});
+
+test("service refuses invalid routes and unsupported permissions before any side effects", async () => {
+  for (const argv of [["attach"], ["attach", "s-a", "--standalone"], ["--service", "--mode", "yolo"],
+    ["--remote-session-id", "remote"], ["--workspace-identity", "bad"],
+    ["attach", "s-a", "--read-only", "-p", "write"], ["--service", "-p", "write", "--attach", "file"]]) {
+    const { service, deps } = terminalService();
+    assert.equal(await run(createContext(argv), deps), 1);
+    assert.deepEqual(service.calls, []);
+    assert.equal(service.localStarts(), 0);
+  }
+  for (const env of [{}, { ZCODE_EXTERNAL_API_HOST: "not-loopback.example", ZCODE_EXTERNAL_API_TOKEN: "fixture-only" }]) {
+    const { service, deps } = terminalService();
+    assert.equal(await run(createContext(["attach", "s-a"]), { ...deps, env }), 1);
+    assert.deepEqual(service.calls, []);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("service prompt creation is one intent; mismatched input receipts fail closed", async () => {
+  const { service, deps } = terminalService();
+  const created = createContext(["--service", "-p", "first", "--json"]);
+  assert.equal(await run(created, deps), 0, created.stderr.output());
+  assert.deepEqual(service.calls.map(({ method }) => method), ["hello", "sessions/create"]);
+  assert.deepEqual(service.calls[1]!.params.firstInput, { text: "first" });
+  service.send = async (params) => ({ sessionId: "other", inputId: params.inputId, status: "accepted" });
+  const failed = createContext(["-p", "later", "--resume", "s-a"]);
+  assert.equal(await run(failed, deps), 1);
+  assert.match(failed.stderr.output(), /outcome unknown/i);
+  assert.equal(failed.stdout.output(), "");
+  assert.equal(service.localStarts(), 0);
+});
+
+test("terminal creation requires the original first input ID on both ACK and recovery", async () => {
+  for (const status of ["accepted", "duplicate"]) {
+    for (const variant of ["missing", "foreign", "padded", "recovered"]) {
+      const { service, deps } = terminalService();
+      service.extensions = true;
+      const invalidId = (id: unknown) => {
+        if (variant === "padded") return ` ${String(id)} `;
+        return variant === "foreign" ? "another-input" : undefined;
+      };
+      service.create = ({ commandId }) => ({ sessionId: "s-new", status, inputId: invalidId(commandId) });
+      service.query = ({ commandId }) => ({
+        commandId, sessionId: "s-new", status,
+        inputId: variant === "recovered" ? commandId : invalidId(commandId),
+      });
+      const ctx = createContext(["--service", "-p", "first", "--json"]);
+      const code = await run(ctx, deps);
+      assert.deepEqual(service.calls.map(({ method }) => method), ["hello", "sessions/create", "commands/read"]);
+      const { workspace, commandId } = service.calls[1]!.params;
+      assert.deepEqual(service.calls[2]!.params, { workspace, sessionId: null, commandId });
+      assert.equal(service.localStarts(), 0);
+      if (variant === "recovered") {
+        assert.equal(code, 0, ctx.stderr.output());
+        assert.deepEqual(JSON.parse(ctx.stdout.output()), { sessionId: "s-new", commandId, status });
+      } else {
+        assert.equal(code, 1);
+        assert.equal(ctx.stdout.output(), "");
+        assert.match(ctx.stderr.output(), /outcome unknown/i);
+        assert.ok(ctx.stderr.output().includes(String(commandId)));
+      }
+    }
+  }
+});
+
+test("a denied session creation needs no first input receipt or lookup", async () => {
+  const { service, deps } = terminalService();
+  service.extensions = true;
+  service.create = () => ({ sessionId: "s-new", status: "rejected", inputId: undefined });
+  const ctx = createContext(["--service", "-p", "first", "--json"]);
+  assert.equal(await run(ctx, deps), 1);
+  assert.match(ctx.stderr.output(), /rejected/i);
+  assert.deepEqual(service.calls.map(({ method }) => method), ["hello", "sessions/create"]);
+});
+
+test("negotiated resume and lost ACK lookup use one connection and never replay a write", async () => {
+  for (const matching of [true, false]) {
+    const { service, deps } = terminalService();
+    service.extensions = true;
+    service.send = async () => { throw new Error("lost receipt"); };
+    if (!matching) service.query = () => ({ commandId: "foreign", inputId: "foreign", status: "accepted" });
+    const ctx = createContext(["--resume", "s-a", "-p", "once", "--json"]);
+    assert.equal(await run(ctx, deps), matching ? 0 : 1, ctx.stderr.output());
+    assert.deepEqual(service.calls.map(({ method }) => method), [
+      "hello", "sessions/resume", "input/send", "commands/read",
+    ]);
+    const sent = service.calls[2]!.params;
+    assert.deepEqual(service.calls[3]!.params, {
+      workspace: sent.workspace, sessionId: "s-a", commandId: sent.inputId,
+    });
+    if (matching) assert.equal(JSON.parse(ctx.stdout.output()).commandId, sent.inputId);
+    else assert.match(ctx.stderr.output(), /outcome unknown/i);
+    assert.equal(service.localStarts(), 0);
+  }
+});
+
+test("late observation after /resume cannot publish old rows or duplicate a page", async () => {
+  const { service, deps } = terminalService();
+  const ctx = createContext(["attach", "s-a"]);
+  const page = service.events;
+  const oldRead = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  service.events = async (params) => {
+    if (params.sessionId === "s-a" && params.afterSeq === 2) {
+      oldRead.resolve();
+      await release.promise;
+    }
+    const result = await page(params);
+    if (params.sessionId === "s-b" && params.afterSeq === 2) {
+      result.events.push({ ...result.events[1]!, eventId: "e3", seq: 3, type: "session.updated" });
+    }
+    return result;
+  };
+  const code = await run(ctx, { ...deps, runTui: async (options) => {
+    const observations: string[] = [];
+    const arrived = Promise.withResolvers<void>();
+    const unsubscribe = options.subscribeAttachment!((frame) => {
+      observations.push(frame.sessionId!);
+      if (frame.sessionId === "s-b") arrived.resolve();
+    });
+    await oldRead.promise;
+    const switched = await options.submitPrompt("/resume s-b", { abortSignal: new AbortController().signal });
+    assert.equal(switched.restoredMessages?.filter((row) => row.content === "answer").length, 1);
+    release.resolve();
+    await arrived.promise;
+    unsubscribe();
+    assert.deepEqual(observations, ["s-b"]);
+    return 0;
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+});
+
+test("--enhance reports only its own degradation on stderr and writes a single final draft", async () => {
+  const ctx = createContext(["--enhance", "draft"]);
+  let emit!: (event: PromptEnhanceStreamEvent) => void;
+  const code = await run(ctx, { env: {}, promptEnhancerService: {
+    onDidEnhanceEvent: (sink) => { emit = sink; return () => {}; },
+    cancel: () => {},
+    enhance: async ({ requestId }) => {
+      const metadata: import("@zcode/shared").PromptEnhanceResultMetadata = {
+        strategy: "fast", hopsUsed: 0, groundedFiles: [], groundedSymbols: [],
+        lineageCommits: 0, usedLiveDiff: false, usedVectors: false, usedExternalSources: false,
+        durationMs: 1, indexStatus: "index_disabled",
+      };
+      emit({ type: "done", requestId: "other", text: "stale", metadata: { ...metadata, indexStatus: "partial" } });
+      emit({ type: "done", requestId, text: "authoritative", metadata: { ...metadata } });
+    },
+  } });
+  assert.equal(code, 0, ctx.stderr.output());
+  assert.equal(ctx.stdout.output(), "authoritative\n");
+  assert.match(ctx.stderr.output(), /index_disabled/);
+  assert.doesNotMatch(ctx.stderr.output(), /partial|stale/);
 });
 
 test("opens the TUI by default", async () => {

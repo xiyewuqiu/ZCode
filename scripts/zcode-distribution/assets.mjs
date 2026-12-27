@@ -5,6 +5,7 @@ import {
   collectSeaTuiAssets,
   seaTuiAssetPrefix,
 } from "../../apps/zcode-cli/packages/cli/scripts/sea-tui-assets.mjs";
+import { CONTEXT_ENGINE_RUNTIME_FILES } from "../context-engine-assets.mjs";
 import { supportedTargets } from "../../apps/zcode-cli/packages/cli/scripts/sea-targets.mjs";
 const root = resolve(import.meta.dirname, "../..");
 const readJson = async (file) => JSON.parse(await readFile(file, "utf8"));
@@ -32,6 +33,12 @@ const runtimePackageNames = [
 export async function stageTuiRuntime(packageRoot) {
   const stagingDirectory = resolve(packageRoot, "../tui-staging");
   const copied = new Map();
+  // SEA 的 TUI 缓存是独立依赖树；统一 tarball 则由发行根提供同一套绑定和 WASM。
+  // 若复制到 agent/node_modules，Agent 会优先命中 TUI 版本，遮蔽校验过的根包。
+  // keyring 的 JS 入口也由发行根连同目标平台原生包一起提供，不能混用 TUI 闭包里的另一份。
+  const sharedPackagePrefixes = [...Object.keys(CONTEXT_ENGINE_RUNTIME_FILES), "@napi-rs/keyring"].map(
+    (name) => `node_modules/${name}/`,
+  );
   try {
     for (const target of supportedTargets) {
       const { assets, manifest } = await collectSeaTuiAssets({
@@ -40,6 +47,7 @@ export async function stageTuiRuntime(packageRoot) {
         target,
       });
       for (const file of manifest.files) {
+        if (sharedPackagePrefixes.some((prefix) => file.path.startsWith(prefix))) continue;
         const previous = copied.get(file.path);
         if (previous) {
           if (previous !== file.sha256)
@@ -155,12 +163,14 @@ async function copyRuntimePackageTree({ packageName, packageRoot, requireFrom, s
 
 export async function copyRuntimeNodeModules(packageRoot) {
   const requireFromServer = createRequire(resolve(root, "packages", "server", "package.json"));
+  // yauzl 是独立 Server CLI 的直接依赖，不是 packages/server 的声明依赖。
+  const requireFromServerCli = createRequire(resolve(root, "packages/zcode-server-cli/package.json"));
   const seen = new Set();
   for (const packageName of runtimePackageNames) {
     await copyRuntimePackageTree({
       packageName,
       packageRoot,
-      requireFrom: requireFromServer,
+      requireFrom: packageName === "yauzl" ? requireFromServerCli : requireFromServer,
       seen,
     });
   }

@@ -1,5 +1,6 @@
 import { ZCODE_FILE_LOCK_TIMEOUT_ERROR_CODE } from "../errors.js";
-import { mkdir, readFile, readdir, rmdir, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { lstat, mkdir, readFile, readdir, rename, rmdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createLockInstanceObserver, type ObserveLockInstance } from "./lockInstanceObserver.js";
@@ -57,7 +58,8 @@ function parseLockMetadata(raw: string, observedAt: number): FileLockMetadata {
       // 0、负数、小数或非有限 PID 传给 process.kill 后可能被误判为活进程，
       // 导致损坏锁永久无法回收。只有操作系统可用的正安全整数才具有 owner 语义。
       pid:
-        typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) && parsed.pid > 0
+        typeof parsed.pid === "number" && Number.isSafeInteger(parsed.pid) &&
+        parsed.pid > 0 && parsed.pid <= 0x7fffffff
           ? parsed.pid
           : null,
     };
@@ -97,7 +99,8 @@ async function isOwnerFileReclaimable(
   }
   const ownerExited = metadata.pid !== null && !isProcessAlive(metadata.pid);
   const ownerlessLockIsStale = metadata.pid === null && observedAt - createdAt >= ownerlessGraceMs;
-  return ownerExited || ownerlessLockIsStale;
+  // 兼容仍在原地写 owner 的旧进程。读取空文件后若写入方已发布完整的 PID，不能再按无主锁回收。
+  return (ownerExited || ownerlessLockIsStale) && (await readFile(ownerFile, "utf-8")) === raw;
 }
 
 async function removeAbandonedLock(
@@ -106,7 +109,9 @@ async function removeAbandonedLock(
   observeLockInstance: ObserveLockInstance,
 ): Promise<LockRemovalAttempt> {
   try {
-    const lockStat = await stat(lockFile);
+    const lockStat = await lstat(lockFile);
+    // 不能顺着被替换成链接的锁路径清理别的目录。
+    if (lockStat.isSymbolicLink()) return { removed: false };
     if (lockStat.isDirectory()) {
       const entries = await readdir(lockFile);
       const owners = entries.filter(
@@ -120,7 +125,7 @@ async function removeAbandonedLock(
 
         // 按唯一 owner 文件删除相当于所有权校验。旧锁目录被替换后，新 owner 的
         // 文件名不同，当前 rm 不会命中新锁；随后 rmdir 也会因目录非空而拒绝删除。
-        await rm(ownerFile, { force: true });
+        await rm(ownerFile);
         await rmdir(lockFile);
         return { removed: true };
       }
@@ -191,15 +196,8 @@ export async function acquireFileLock(
   retryDelaysMs: readonly number[],
   ownerlessGraceMs: number,
   maxWaitMs: number,
-): Promise<() => Promise<void>> {
+): Promise<(() => Promise<void>) & { assertOwned: () => Promise<void> }> {
   const lockFile = `${filePath}.lock`;
-  const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  const ownerFile = join(lockFile, `owner-${token}.json`);
-  const payload = `${JSON.stringify({
-    pid: process.pid,
-    createdAt: Date.now(),
-    token,
-  })}\n`;
   const startedAt = Date.now();
   const effectiveOwnerlessGraceMs = Math.min(
     Math.max(ownerlessGraceMs, 0),
@@ -210,12 +208,24 @@ export async function acquireFileLock(
 
   for (let attempt = 0; ; attempt += 1) {
     let createdLock = false;
+    let publishedOwner = false;
+    // 重试也必须换 token，否则上一轮回收者的迟到 rm 会删掉本轮已经生效的 owner。
+    const token = `${process.pid}-${randomUUID()}`;
+    const ownerFile = join(lockFile, `owner-${token}.json`);
+    const pendingOwner = `${ownerFile}.tmp`;
     try {
       await mkdir(lockFile);
       createdLock = true;
-      const createdLockStat = await stat(lockFile);
-      await writeFile(ownerFile, payload, { encoding: "utf-8", flag: "wx" });
-      const currentLockStat = await stat(lockFile);
+      const createdLockStat = await lstat(lockFile, { bigint: true });
+      if (!createdLockStat.isDirectory()) {
+        throw Object.assign(new Error("ZCode file lock directory replaced"), { code: "EEXIST" });
+      }
+      // 直接写 owner 会短暂暴露空 JSON；慢盘超过 grace 时，活进程的锁也会被当成无主锁。
+      const payload = `${JSON.stringify({ pid: process.pid, createdAt: Date.now(), token })}\n`;
+      await writeFile(pendingOwner, payload, { encoding: "utf-8", flag: "wx" });
+      await rename(pendingOwner, ownerFile);
+      publishedOwner = true;
+      const currentLockStat = await lstat(lockFile, { bigint: true });
       const currentOwners = (await readdir(lockFile)).filter(
         (entry) => entry.startsWith("owner-") && entry.endsWith(".json"),
       );
@@ -229,17 +239,35 @@ export async function acquireFileLock(
           code: "EEXIST",
         });
       }
-      return async () => {
-        // 只删除本 writer 的唯一 owner 文件；锁已被接管时不会碰到后来 writer 的 token。
-        await rm(ownerFile, { force: true }).catch(() => {});
-        await rmdir(lockFile).catch(() => {
-          // best-effort cleanup
-        });
+      let released = false;
+      const assertOwned = async (): Promise<void> => {
+        // 回调可能长时间等待清盘或另一把锁。提交前须确认还是原目录、原 token，不能只查 PID。
+        const current = await lstat(lockFile, { bigint: true });
+        if (
+          released || current.dev !== createdLockStat.dev || current.ino !== createdLockStat.ino ||
+          (await readFile(ownerFile, "utf-8")) !== payload
+        ) {
+          throw new Error(`ZCode file lock ownership changed: ${lockFile}`);
+        }
       };
+      const release = async (): Promise<void> => {
+        if (released) return;
+        released = true;
+        // 只在确实移除了自己的 token 后才尝试 rmdir，重复释放不能碰到新持有者的空目录。
+        try {
+          await rm(ownerFile);
+          await rmdir(lockFile);
+        } catch {
+          // best-effort cleanup; stale recovery only removes abandoned owners
+        }
+      };
+      return Object.assign(release, { assertOwned });
     } catch (error) {
       if (createdLock) {
-        await rm(ownerFile, { force: true }).catch(() => {});
-        await rmdir(lockFile).catch(() => {});
+        // 回收者可能已移除整个目录；找不到自己的标记时不再动同名新锁。
+        await rm(publishedOwner ? ownerFile : pendingOwner)
+          .then(() => rmdir(lockFile))
+          .catch(() => {});
       }
       const lostCreatedLock = createdLock && getErrorCode(error) === "ENOENT";
       const lockPathBusyOnWindows = !createdLock && isWindowsLockPathBusyError(error);

@@ -13,9 +13,11 @@ import type {
   TurnUsageRecord,
 } from "@zcode/contracts";
 import { encodeJson } from "../json.js";
+import { assertSessionWritable } from "./sessions.js";
 
 // 用量事实永久保留；查询时间范围只负责筛选，写入时不能清理历史统计。
 export function recordModelUsage(db: DatabaseSync, input: ModelUsageRecord): void {
+  assertSessionWritable(db, input.sessionID);
   const computedTotalTokens =
     input.computedTotalTokens ??
     inputSideTokensFromNormalizedUsage(
@@ -161,6 +163,7 @@ export function recordModelUsage(db: DatabaseSync, input: ModelUsageRecord): voi
 }
 
 export function upsertTurnUsage(db: DatabaseSync, input: TurnUsageRecord): void {
+  assertSessionWritable(db, input.sessionID);
   db.prepare(
     `
       insert into turn_usage (
@@ -253,6 +256,7 @@ export function upsertTurnUsage(db: DatabaseSync, input: TurnUsageRecord): void 
 }
 
 export function upsertToolUsage(db: DatabaseSync, input: ToolUsageRecord): void {
+  assertSessionWritable(db, input.sessionID);
   db.prepare(
     `
       insert into tool_usage (

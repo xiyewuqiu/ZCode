@@ -4,6 +4,7 @@
 
 import type { ModelToolSideEffectScope, ToolCallId } from "@zcode/contracts";
 import { createCoreError, CoreErrorType } from "@zcode/contracts";
+import { normalizeToolConcurrency, resolveToolConcurrencyResource } from "./concurrency-policy.js";
 
 // -----------------------------------------------
 // Types
@@ -24,6 +25,10 @@ export interface ToolScheduleItem {
   destructive?: boolean;
   concurrentSafe?: boolean;
   sideEffectScope?: ModelToolSideEffectScope;
+  /** 静态计划的诊断信息；旧调用方提供的计划不必携带准入状态。 */
+  resourceKey?: string;
+  resourceCapacity?: number;
+  countsTowardParallelGroupLimit?: boolean;
 }
 
 export interface ToolDependency {
@@ -45,35 +50,36 @@ interface ToolSchedulerOptions {
   readOnlyTools?: Set<string>;
 }
 
-const DEFAULT_MAX_CONCURRENCY = 10;
-
 export class ToolScheduler {
-  private itemsMap = new Map<ToolCallId, ToolScheduleItem>();
-  private maxConcurrency: number;
-  private readOnlyTools: Set<string>;
+  private readonly maxConcurrency: number;
+  private readonly readOnlyTools: Set<string>;
 
   constructor(options: ToolSchedulerOptions = {}) {
-    this.maxConcurrency = options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY;
+    this.maxConcurrency = normalizeToolConcurrency(options.maxConcurrency);
     this.readOnlyTools = options.readOnlyTools ?? READ_ONLY_TOOLS;
   }
 
   schedule(tools: ToolDependency[]): ToolSchedule {
-    const items = tools.map((tool) => ({
-      toolCallId: tool.toolCallId,
-      toolName: tool.toolName,
-      dependencies: tool.dependsOn,
-      canRunParallel: this.canRunInParallel(tool),
-      readOnly: tool.readOnly ?? (tool.toolName ? this.readOnlyTools.has(tool.toolName) : undefined),
-      destructive: tool.destructive,
-      concurrentSafe: tool.concurrentSafe,
-      sideEffectScope: tool.sideEffectScope,
-    }));
-
-    this.itemsMap = new Map(items.map((item) => [item.toolCallId, item]));
+    const items = tools.map((tool) => {
+      const resource = resolveToolConcurrencyResource(tool, this.maxConcurrency);
+      return {
+        toolCallId: tool.toolCallId,
+        toolName: tool.toolName,
+        dependencies: tool.dependsOn,
+        canRunParallel: this.canRunInParallel(tool),
+        readOnly: tool.readOnly ?? (tool.toolName ? this.readOnlyTools.has(tool.toolName) : undefined),
+        destructive: tool.destructive,
+        concurrentSafe: tool.concurrentSafe,
+        sideEffectScope: tool.sideEffectScope,
+        resourceKey: resource.key,
+        resourceCapacity: resource.capacity,
+        countsTowardParallelGroupLimit: resource.countsTowardParallelGroupLimit,
+      } satisfies ToolScheduleItem;
+    });
 
     const sorted = this.topologicalSort(items);
     const groups = this.groupByParallel(sorted);
-    this.validateNoCycles(groups);
+    this.validateNoCycles(groups, items);
 
     return {
       items,
@@ -105,6 +111,9 @@ export class ToolScheduler {
   private topologicalSort(items: ToolScheduleItem[]): ToolScheduleItem[] {
     const result: ToolScheduleItem[] = [];
     const remaining = new Map(items.map((item) => [item.toolCallId, item]));
+    // 模型直接给出的调用通常没有依赖。大量独立 Agent 不应为每项再遍历一次剩余计划；
+    // 保留原先按 ID 去重的插入顺序，后续仍由 groupByParallel 处理串行栅栏与资源宽度。
+    if (items.every((item) => item.dependencies.length === 0)) return [...remaining.values()];
     const inDegree = new Map<string, number>();
 
     for (const item of items) {
@@ -174,20 +183,25 @@ export class ToolScheduler {
 
     for (const level of sortedLevels) {
       let parallelGroup: ToolCallId[] = [];
+      let boundedCount = 0;
 
       const flushParallelGroup = () => {
         if (parallelGroup.length === 0) return;
         groups.push(parallelGroup);
         parallelGroup = [];
+        boundedCount = 0;
       };
 
       for (const item of byLevel.get(level) ?? []) {
         if (item.canRunParallel) {
-          // Flush if current group is full
-          if (parallelGroup.length >= this.maxConcurrency) {
+          // Agent/Task 每个调用有自己的资源 key，不得把它们按总 Agent 数粗限；
+          // 其它共享资源仍按 maxConcurrency 拆组，parallelGroups 继续是执行顺序事实。
+          const countsTowardLimit = item.countsTowardParallelGroupLimit !== false;
+          if (countsTowardLimit && boundedCount >= this.maxConcurrency) {
             flushParallelGroup();
           }
           parallelGroup.push(item.toolCallId);
+          if (countsTowardLimit) boundedCount += 1;
           continue;
         }
 
@@ -201,12 +215,14 @@ export class ToolScheduler {
     return groups;
   }
 
-  private validateNoCycles(groups: ToolCallId[][]): void {
+  private validateNoCycles(groups: ToolCallId[][], items: ToolScheduleItem[]): void {
+    // 默认 scheduler 可以被不同 runtime 复用，不能在实例上保留上一份计划。
+    const itemsMap = new Map(items.map((item) => [item.toolCallId, item]));
     for (const group of groups) {
       const groupSet = new Set(group);
 
       for (const toolId of group) {
-        const item = this.itemsMap.get(toolId);
+        const item = itemsMap.get(toolId);
         if (!item) continue;
 
         for (const dep of item.dependencies) {

@@ -198,6 +198,8 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
   // 终态不代表这些工作已结束；这里有记录时 SendMessage 不恢复。前台启动的收尾在 Agent 结果返回前做完：child 自己
   // 结束时，模型拿到 agentId 时只可能还剩 child runtime 的关闭；中止时还可能剩 child 执行和启动阶段补写的终态事件。
   const agentWork = new Map<string, Set<Promise<unknown>>>();
+  // 仅合并进入同一执行的在飞 sink 调用；不保留消息历史，也不另设待投递队列。
+  const activeDeliveries = new Map<string, Promise<SubagentSendMessageResult>>();
   const track = <T>(work: Promise<T>, critical = false, agentId?: string): Promise<T> => {
     pending.add(work);
     if (agentId !== undefined) {
@@ -312,9 +314,25 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
           status: "running",
         }),
       );
+      const setupAbort = createSubagentTaskAbortController(
+        abortControllers,
+        lifecycle.agentId,
+        runOptions?.signal,
+      );
       try {
-        await writeAgentMetadataFile(lifecycle, request, "running");
+        // 启动元数据也是外部 I/O。先挂取消闸门，否则父级已经取消时仍会等磁盘写完，
+        // 随后再把这次执行当成可启动，造成“取消后迟到 Spawned”的假成员。
+        await guardSubagentPromiseWithAbort(
+          setupAbort.signal.aborted
+            ? Promise.resolve()
+            : track(writeAgentMetadataFile(lifecycle, request, "running"), false, lifecycle.agentId),
+          request,
+          lifecycle,
+          setupAbort.signal,
+        );
       } catch (error) {
+        setupAbort.abort(error);
+        setupAbort.dispose();
         // 启动元数据写入失败时，child runtime 还没有开始执行；
         // 保留 running task 会让父 runtime 误以为仍有后台任务并持续 defer。按 registry 处理，与就绪前失败同一规则。
         if (
@@ -326,7 +344,12 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         }
         throw error;
       }
+      setupAbort.dispose();
 
+      // 元数据写入期间 Stop 已能收口；这里再挂控制器会让已停止或已换代的 child 继续启动。
+      if (!isLiveSubagentExecution(registry, lifecycle)) {
+        throw createSubagentStoppedByUserError(lifecycle, request);
+      }
       const hasForegroundModelOverride = runOptions?.modelOverride?.background === "deny";
       // 立即发送抢占时的唯一判断：executor 调用它；前台等待中本 run 也在同一次 abort 里调用，两次结果一致。
       // 只有前台等待中（race 期间）才认领：转后台后本 run 在几个微任务内返回启动结果，executor 仍能及时取消。
@@ -454,35 +477,10 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         // SubagentSpawned，这里却从不写 SubagentStopped；V4 投影因此留下一个一直运行、
         // 没有停止入口的子代理。没写过 Spawned 就不再写；写过就等它写完再补终态。
         if (spawnedWritten) {
-          const totalDurationMs = Date.now() - lifecycle.startedAt;
-          const errorMessage =
-            error instanceof Error ? selectExecutionErrorMessage(error) : String(error);
-          // 不等待终态写入：取消结果照常立刻返回；owner close 经 track 等它落地。
+          // 取消结果不等事件写入；补写由 owner 跟踪，失败不能被当成正常释放。
           void track(
-            spawnedWritten
-              .then(
-                () =>
-                  emitForegroundSubagentFailed(
-                    options,
-                    request,
-                    lifecycle,
-                    totalDurationMs,
-                    errorMessage,
-                  ),
-                // SubagentSpawned 本身没写成：父会话没有这一行，也就不需要终态。
-                () => undefined,
-              )
-              .catch((emitError: unknown) => {
-                options.logger?.warn("Startup-stopped subagent terminal event failed", {
-                  ...traceContextToLogContext(lifecycle.runTraceContext),
-                  agentId: lifecycle.agentId,
-                  errorMessage: emitError instanceof Error ? emitError.message : String(emitError),
-                  event: "subagent.startup_stop.terminal_event_failed",
-                  module: "core.subagent",
-                  parentToolCallId: request.parentToolCallId,
-                });
-              }),
-            false,
+            finishFailedStartup(options, request, lifecycle, spawnedWritten, error, false),
+            true,
             lifecycle.agentId,
           );
         }
@@ -542,6 +540,8 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
           winner = { error, kind: "failed" };
         }
         claimable = false;
+        // 报告回读期间仍是 running，不能让旧定时器把前台结果改成无人交接的后台任务。
+        autoBackgroundTimer?.cancel();
         // 修复原因：转后台与 child 完成或失败几乎同时发生时，race 可能先选中 child 的结果，而 registry
         // 已标为后台、executor 也已按 wait 等着；前台再返回结果就和 registry 矛盾。以 registry 为准
         // 走后台分支，结果经 task-notification 送回。
@@ -591,25 +591,7 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         taskAbort.dispose();
         borrowedForegroundAgentIds.delete(lifecycle.agentId);
 
-        let completedClaimed = false;
-        registry.update(lifecycle.agentId, (task) => {
-          if (task.executionId !== lifecycle.executionId || isTerminalRuntimeTask(task))
-            return task;
-          completedClaimed = true;
-          return {
-            ...withoutRunningState(task),
-            status: "completed",
-            completedAt: new Date(),
-            output: completed.output,
-            usage: {
-              durationMs: completed.output.totalDurationMs,
-              modelUsage: completed.output.usage,
-              toolUseCount: completed.output.totalToolUseCount,
-              totalTokens: completed.output.totalTokens,
-            },
-          };
-        });
-        if (!completedClaimed) {
+        if (!reserveReportWrite(registry, lifecycle)) {
           throw createSubagentStoppedByUserError(lifecycle, request);
         }
         const artifactFailure = await writeAgentArtifactsOrWarn(
@@ -618,6 +600,12 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
           { background: false, status: "completed" },
           () => writeCompletedAgentArtifacts(lifecycle, request, completed.output),
         );
+        const task = commitAgentReport(registry, lifecycle, {
+          status: "completed",
+          output: completed.output,
+          usage: completedAgentUsage(completed.output),
+        }, artifactFailure);
+        if (!task) throw createSubagentStoppedByUserError(lifecycle, request);
 
         await emitSubagentEvent(
           options,
@@ -675,27 +663,22 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         // metadata.json、输出文件和 SubagentStopped 因此都只有 wrapper 文字。与后台失败一样取根因原文。
         const errorMessage =
           error instanceof Error ? selectExecutionErrorMessage(error) : String(error);
-        let failedClaimed = false;
-        registry.update(lifecycle.agentId, (task) => {
-          if (task.executionId !== lifecycle.executionId || isTerminalRuntimeTask(task))
-            return task;
-          failedClaimed = true;
-          return {
-            ...withoutRunningState(task),
-            status: "failed",
-            completedAt: new Date(),
-            error: errorMessage,
-            usage: { durationMs: totalDurationMs },
-          };
-        });
-        if (!failedClaimed) throw error;
+        const report = findLatestSubagentStepText(runModelEvents);
+        if (!reserveReportWrite(registry, lifecycle)) throw error;
         const artifactFailure = await writeAgentArtifactsOrWarn(
           options,
           lifecycle,
           { background: false, status: "failed" },
-          () => writeFailedAgentArtifacts(lifecycle, request, errorMessage),
+          () => writeFailedAgentArtifacts(lifecycle, request, errorMessage, report),
         );
-        await emitForegroundSubagentFailed(
+        const failed = commitAgentReport(registry, lifecycle, {
+          status: "failed",
+          error: errorMessage,
+          resultText: report,
+          usage: { durationMs: totalDurationMs },
+        }, artifactFailure);
+        if (!failed) throw error;
+        await emitInlineSubagentFailed(
           options,
           request,
           lifecycle,
@@ -711,7 +694,7 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         const usage = aggregateModelUsage(runModelEvents);
         const handback = {
           agentId: lifecycle.agentId,
-          report: findLatestSubagentStepText(runModelEvents),
+          report,
           // 交接 schema 要求非负；墙钟回拨时耗时为负，不能让整段交接（含 agentId）被校验丢弃。
           totalDurationMs: Math.max(0, totalDurationMs),
           totalToolUseCount: countSubagentStepToolCalls(runModelEvents),
@@ -763,9 +746,25 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
           status: "running",
         }),
       );
+      const setupAbort = createSubagentTaskAbortController(
+        abortControllers,
+        lifecycle.agentId,
+        startOptions?.signal,
+      );
       try {
-        await writeAgentMetadataFile(lifecycle, request, "running");
+        // 启动元数据写入必须服从调用方取消；否则 start 已取消仍会继续等磁盘 I/O，
+        // 之后可能迟到发布 Spawned 或把已撤销登记当成可运行任务。
+        await guardSubagentPromiseWithAbort(
+          setupAbort.signal.aborted
+            ? Promise.resolve()
+            : track(writeAgentMetadataFile(lifecycle, request, "running"), false, lifecycle.agentId),
+          request,
+          lifecycle,
+          setupAbort.signal,
+        );
       } catch (error) {
+        setupAbort.abort(error);
+        setupAbort.dispose();
         // setup 失败时移除 registry 记录，避免 fake running background task；按 registry 处理，与就绪前失败同一规则。
         if (
           settleSubagentSetupFailure(registry, lifecycle, () =>
@@ -776,12 +775,17 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         }
         throw error;
       }
+      setupAbort.dispose();
 
-      const taskAbort = createSubagentTaskAbortController(abortControllers, lifecycle.agentId);
-      if (startOptions?.signal?.aborted) {
-        taskAbort.abort(startOptions.signal.reason);
+      if (!isLiveSubagentExecution(registry, lifecycle)) {
+        throw createSubagentStoppedByUserError(lifecycle, request);
       }
+      // 交接之前仍属调用方；原来只在此处读一次 aborted，后续取消会假报启动成功。
+      const taskAbort = createSubagentTaskAbortController(
+        abortControllers, lifecycle.agentId, startOptions?.signal,
+      );
       const readyGate = createSubagentSessionReadyGate();
+      let spawnedWritten: Promise<void> | undefined;
       void track(
         runBackgroundAgent(
           options,
@@ -798,6 +802,7 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
               await announceSubagentStart({
                 lifecycle,
                 onChildSessionReady: startOptions?.onChildSessionReady,
+                onSpawnedWrite: (write) => { spawnedWritten = write; },
                 options,
                 payload: {
                   agentId: lifecycle.agentId,
@@ -820,6 +825,8 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
                 request,
                 signal: taskAbort.signal,
               });
+              taskAbort.signal.throwIfAborted();
+              taskAbort.detachParent();
               readyGate.resolve();
             },
             onSessionStartFailed: readyGate.reject,
@@ -830,15 +837,19 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         lifecycle.agentId,
       );
       try {
-        await readyGate.promise;
+        await guardSubagentPromiseWithAbort(readyGate.promise, request, lifecycle, taskAbort.signal);
       } catch (error) {
         taskAbort.abort(error);
+        taskAbort.dispose();
         if (
           settleSubagentSetupFailure(registry, lifecycle, () =>
             registry.remove(lifecycle.agentId),
           ) === "stopped"
         ) {
           throw createSubagentStoppedByUserError(lifecycle, request);
+        }
+        if (spawnedWritten) {
+          void track(finishFailedStartup(options, request, lifecycle, spawnedWritten, error), true, lifecycle.agentId);
         }
         throw error;
       }
@@ -860,8 +871,9 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
     },
 
     async backgroundTask(taskId: string): Promise<SubagentTaskSnapshot | undefined> {
-      if (borrowedForegroundAgentIds.has(taskId)) {
-        return registry.get(taskId);
+      const current = registry.get(taskId);
+      if (borrowedForegroundAgentIds.has(taskId) || (current && ownsReportWrite(current))) {
+        return current;
       }
       registry.requestBackground(taskId);
       return registry.get(taskId);
@@ -909,20 +921,20 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
       // 顺序」）：按 registry 判断的读取方（后台任务追踪器、TaskOutput、-p 的退出判断）看到 killed 时通知一定已在队列里。
       // 修复原因：原来先等写停止产物再入队。这段时间里追踪器读到 killed、还没 notified，多写一条 BackgroundTaskCompleted；
       // TaskOutput 读到终态时先标 notified，停止入口随后入队落空，以 notification was not enqueued 报错。
-      let notificationFailed = false;
+      let notificationFailure: { error: unknown } | undefined;
       if (stopped.previousTask.isBackgrounded) {
         abortTask();
-        notificationFailed = !enqueueBackgroundNotification(
+        notificationFailure = enqueueBackgroundNotification(
           options,
           registry,
-          taskId,
+          stopped.task,
           createStoppedNotification(stopped),
           stopped.traceContext,
         );
       }
       // 收尾与提交 killed 在同一段同步代码里记在 agentId 名下：SendMessage 读到 killed 时一定也读到它。
       const finishing = track(
-        finalizeBackgroundStopped(options, registry, stopped, notificationFailed),
+        finalizeBackgroundStopped(options, registry, stopped, notificationFailure),
         false,
         taskId,
       );
@@ -944,9 +956,15 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
         registry,
         abortControllers,
         request,
-        sendOptions,
+        {
+          ...sendOptions,
+          signal: sendOptions?.signal
+            ? AbortSignal.any([shutdown.signal, sendOptions.signal])
+            : shutdown.signal,
+        },
         track,
         (task) => agentWork.has(task.agentId),
+        activeDeliveries,
       );
     },
   };
@@ -1280,9 +1298,10 @@ function createSubagentLifecycleFromTask(
   const agentId = task.agentId;
   const childSessionId = task.childSessionId;
   const startedAt = Date.now();
-  // 续接沿用这次运行定下的输出目录；快照没有 outputFile 时按原来的规则推算（保持引入结构化字段之前的行为）。
-  const agentOutputDir = task.outputFile
-    ? dirname(task.outputFile)
+  // 写入失败或停止后终态不带报告指针；续接仍优先使用父 transcript 保存的原输出目录。
+  const originalOutput = task.outputFile ?? options.findTranscriptAgentOutputFile?.(agentId);
+  const agentOutputDir = originalOutput
+    ? dirname(originalOutput)
     : join(resolveAgentOutputRootDir(options.outputRootDir), request.sessionId, agentId);
   const metadataFile = join(agentOutputDir, "metadata.json");
   const outputFile = join(agentOutputDir, "output.txt");
@@ -1333,22 +1352,52 @@ async function sendMessageToLocalAgent(
   sendOptions: SubagentSendMessageOptions | undefined,
   track: <T>(work: Promise<T>, critical?: boolean, agentId?: string) => Promise<T>,
   hasUnfinishedPreviousRun: (task: RuntimeTaskSnapshot) => boolean,
+  activeDeliveries: Map<string, Promise<SubagentSendMessageResult>>,
 ): Promise<SubagentSendMessageResult> {
   if (sendOptions?.signal?.aborted) {
     return createSendMessageFailure(request, `SendMessage was aborted for ${request.to}.`);
   }
 
   let task = registry.get(request.to);
+  let recoveredProfiles: readonly AgentProfile[] | undefined;
   if (!task) {
-    // 修复原因（2026-11-10）：registry 只在进程内存里，冷恢复后之前的子代理都不在里面，原来直接返回找不到，
-    // 父模型拿着 transcript 里的 agentId 也无法续接。按 metadata.json 重建终态快照，走下面同一条恢复路径。
-    const restored = await restoreLocalAgentTaskFromRunMetadata(options, request);
-    // 读文件期间另一次 SendMessage 可能已恢复同一目标：以 registry 为准，不再起第二个 runtime。
-    // 这只协调本进程内的调用。两个进程同时打开同一父会话时，两边可能各自从同一份 metadata.json 恢复同一个
-    // child；当前产品不支持多进程同时打开同一会话，所以不加跨进程锁（07-subagent.md「SendMessage 当前范围」）。
-    task = registry.get(request.to) ?? restored;
+    // 冷读开始和结束时都查不到任务，并不能排除期间换过分支、或同 ID 登记后又撤销。
+    // 只观察本次读取：无 ID 是原登记表的分支换代信号，其他成员的进度不能误伤本次续接。
+    let changed = false;
+    let unsubscribe = registry.subscribe?.((id) => {
+      if (id === undefined || id === request.to) changed = true;
+    });
+    const release = () => {
+      unsubscribe?.();
+      unsubscribe = undefined;
+    };
+    const signal = sendOptions?.signal;
+    signal?.addEventListener("abort", release, { once: true });
+    try {
+      const outputFile = options.findTranscriptAgentOutputFile?.(request.to);
+      const isCurrent = () => options.findTranscriptAgentOutputFile?.(request.to) === outputFile &&
+        !registry.get(request.to) && !changed && !signal?.aborted;
+      task = await restoreLocalAgentTaskFromRunMetadata(options, request, outputFile, isCurrent);
+      // 读完到调用方续跑还有一个微任务边界；定义读取也可同步重入。最后复核后直接进入同步登记，
+      // 新登记优先，但不能把旧消息改投给新执行的 sink，或拿它的终态再启动一次。
+      if (task) recoveredProfiles = getProfiles();
+      if (signal?.aborted) {
+        return createSendMessageFailure(request, `SendMessage was aborted for ${request.to}.`);
+      }
+      if (!isCurrent()) {
+        return createSendMessageFailure(
+          request,
+          `${request.to} could not take the message right now. Nothing was queued; the agent or conversation changed during recovery. Confirm the target before sending again.`,
+        );
+      }
+    } finally {
+      signal?.removeEventListener("abort", release);
+      release();
+    }
   }
-  if (!task || task.type !== "local_agent") {
+  // 热登记也要核对父会话。父 turn 可变化，不能用 turnId 拦下跨轮消息。
+  if (!task || task.type !== "local_agent" || task.parentSessionId !== request.sessionId ||
+      task.agentId !== request.to || task.taskId !== request.to) {
     // 文字（2026-11-14，07-subagent.md）：ZCode 没有列出可联系对象的工具，第二行指向 Agent 结果里的 agentId。
     return createSendMessageFailure(
       request,
@@ -1357,7 +1406,7 @@ async function sendMessageToLocalAgent(
   }
 
   const message = createRuntimeTaskMessage(request);
-  if (!isTerminalRuntimeTask(task)) {
+  if (!isTerminalRuntimeTask(task) && !ownsReportWrite(task)) {
     return deliverMessageToRunningAgent(options, request, task, message);
   }
 
@@ -1372,7 +1421,7 @@ async function sendMessageToLocalAgent(
   // 再写结果文件和终态事件之后，认领到写完事件之间恢复，上一次执行的 BackgroundTaskCompleted（不带 executionId）
   // 会排在新执行之后，把新执行的后台行标成已结束。现在上一次执行在 agentId 名下的全部工作结束前一律拒绝
   // （07-subagent.md「SendMessage 当前范围」）。
-  if (hasUnfinishedPreviousRun(task)) {
+  if (ownsReportWrite(task) || hasUnfinishedPreviousRun(task)) {
     options.logger?.info("Refused to resume a local agent whose previous run is still stopping", {
       ...traceContextToLogContext(request.trace),
       agentId: task.agentId,
@@ -1393,7 +1442,7 @@ async function sendMessageToLocalAgent(
   return track(
     resumeTerminalAgentInBackground(
       options,
-      getProfiles(),
+      recoveredProfiles ?? getProfiles(),
       registry,
       abortControllers,
       task,
@@ -1494,21 +1543,59 @@ async function resumeTerminalAgentInBackground(
   );
   // SendMessage resume setup 失败不能覆盖原 terminal task：还原旧 snapshot，避免一个未启动的新 turn 卡成 running。
   // 按 registry 处理（与前台、后台启动同一规则）：恢复准备期间已被停止，或被停止后又被恢复成另一次执行时，不碰
-  // 记录，返回被停止的结果（先 SendMessage、后停止就不唤醒）。
-  const settleSetupFailure = () =>
-    settleSubagentSetupFailure(registry, lifecycle, () => registry.register(previousTask));
+  // 记录，返回被停止的结果（先 SendMessage、后停止不唤醒）。
+  const setupAbort = createSubagentTaskAbortController(
+    abortControllers,
+    lifecycle.agentId,
+    sendOptions?.signal,
+  );
+  let previousMetadata: string | undefined;
+  const settleSetupFailure = () => settleSubagentSetupFailure(registry, lifecycle, () => {
+    registry.register(previousTask);
+    // 取消只结束等待，不会撤回正在写入的 running。沿同一文件写队列还原原文，
+    // 否则重启后会把原来已完成的任务当成中断；回滚完成前 owner 仍禁止再次续接。
+    void track(writeMetadataInOrder(lifecycle.metadataFile, async () => {
+      const current = registry.get(lifecycle.agentId);
+      if (previousMetadata !== undefined && current && current.executionId === previousTask.executionId &&
+          current.status === previousTask.status && current.parentSessionId === previousTask.parentSessionId) {
+        await writeTextFile(lifecycle.metadataFile, previousMetadata);
+      }
+    }), true, lifecycle.agentId);
+  });
   try {
-    await writeAgentMetadataFile(lifecycle, resumeRequest, "running", {
-      resumedAt: new Date().toISOString(),
-      resumedFromMessageId: message.id,
-    });
+    // 续接的 metadata 写入同样受 SendMessage 取消约束；实际写入单独交给 owner 跟踪。
+    await guardSubagentPromiseWithAbort(
+      setupAbort.signal.aborted ? Promise.resolve() : track(
+        writeAgentMetadataFile(lifecycle, resumeRequest, "running", {
+          resumedAt: new Date().toISOString(),
+          resumedFromMessageId: message.id,
+        }, (text) => { previousMetadata = text; }),
+        false,
+        lifecycle.agentId,
+      ),
+      resumeRequest,
+      lifecycle,
+      setupAbort.signal,
+    );
   } catch (error) {
+    setupAbort.abort(error);
+    setupAbort.dispose();
     if (settleSetupFailure() === "stopped")
       return createResumeStoppedResult(options, request, task.agentId);
+    if (sendOptions?.signal?.aborted) {
+      return createSendMessageFailure(request, `SendMessage was aborted for ${request.to}.`);
+    }
     throw error;
   }
+  setupAbort.dispose();
 
-  const taskAbort = createSubagentTaskAbortController(abortControllers, lifecycle.agentId);
+  if (!isLiveSubagentExecution(registry, lifecycle)) {
+    return createResumeStoppedResult(options, request, task.agentId);
+  }
+  const taskAbort = createSubagentTaskAbortController(
+    abortControllers, lifecycle.agentId, sendOptions?.signal,
+  );
+  let spawnedWritten: Promise<void> | undefined;
   const readyGate = createSubagentSessionReadyGate();
   void track(
     runBackgroundAgent(
@@ -1526,6 +1613,7 @@ async function resumeTerminalAgentInBackground(
         onSessionReady: async () => {
           await announceSubagentStart({
             lifecycle,
+            onSpawnedWrite: (write) => { spawnedWritten = write; },
             options,
             payload: {
               agentId: lifecycle.agentId,
@@ -1545,6 +1633,8 @@ async function resumeTerminalAgentInBackground(
             request: resumeRequest,
             signal: taskAbort.signal,
           });
+          taskAbort.signal.throwIfAborted();
+          taskAbort.detachParent();
           readyGate.resolve();
         },
         onSessionStartFailed: readyGate.reject,
@@ -1555,11 +1645,18 @@ async function resumeTerminalAgentInBackground(
     lifecycle.agentId,
   );
   try {
-    await readyGate.promise;
+    await guardSubagentPromiseWithAbort(readyGate.promise, resumeRequest, lifecycle, taskAbort.signal);
   } catch (error) {
     taskAbort.abort(error);
+    taskAbort.dispose();
     if (settleSetupFailure() === "stopped")
       return createResumeStoppedResult(options, request, task.agentId);
+    if (spawnedWritten) {
+      void track(finishFailedStartup(options, resumeRequest, lifecycle, spawnedWritten, error), true, task.agentId);
+    }
+    if (sendOptions?.signal?.aborted) {
+      return createSendMessageFailure(request, `SendMessage was aborted for ${request.to}.`);
+    }
     throw error;
   }
   // terminal 状态属于旧 snapshot，但 resume 输出路径属于新 lifecycle；
@@ -1582,6 +1679,8 @@ async function resumeTerminalAgentInBackground(
 async function restoreLocalAgentTaskFromRunMetadata(
   options: ExploreSubagentPortOptions,
   request: SubagentSendMessageRequest,
+  outputFile: string | undefined,
+  isCurrent: () => boolean,
 ): Promise<RuntimeTaskSnapshot | undefined> {
   // 每次找回只写一条 info：结果或不恢复的原因。只有 registry 里没有目标（冷恢复后、to 写错）才走到这里，频率很低。
   const log = (outcome: string, context: Record<string, unknown> = {}) =>
@@ -1596,12 +1695,19 @@ async function restoreLocalAgentTaskFromRunMetadata(
     });
   // 修复原因（2026-11-10）：原来按当前配置推算 <outputRootDir>/<父会话>/<agentId>，用户改过存储配置就找不到；
   // 现在只用父 transcript 里记下的输出文件，路径只有这一个来源。
-  const outputFile = options.findTranscriptAgentOutputFile?.(request.to);
-  if (!outputFile) {
+  if (!outputFile?.trim()) {
     log("not_in_transcript");
     return undefined;
   }
+  // 路径来自父 transcript，但不能代表代际。每次异步读取后都要重新核对，
+  // 尤其不能用旧 metadata 里的 childId 继续向新分支查询会话。
+  const stale = () => {
+    log("scope_changed");
+    return undefined;
+  };
+  if (!isCurrent()) return stale();
   const run = await readSubagentRunMetadata({ agentId: request.to, outputFile });
+  if (!isCurrent()) return stale();
   if (!run) {
     log("no_metadata");
     return undefined;
@@ -1617,6 +1723,7 @@ async function restoreLocalAgentTaskFromRunMetadata(
     return undefined;
   }
   const childUpdatedAt = await options.readChildSessionUpdatedAt?.(run.childSessionId);
+  if (!isCurrent()) return stale();
   // child session 不存在时无法从历史续接。
   if (options.readChildSessionUpdatedAt && childUpdatedAt === undefined) {
     log("child_session_missing", { childSessionId: run.childSessionId });
@@ -1732,12 +1839,15 @@ async function runAgentToCompletion(
   monitorOptions: { onEvent?: (event: SessionEvent) => void; reportActivity?: () => void } = {},
   executionOptions: SubagentExecutionOptions = {},
 ): Promise<{ events: SessionEvent[]; output: AgentCompletedOutput }> {
-  let sessionReady = false;
-  const notifySessionReady = async () => {
-    if (sessionReady) return;
-    await executionOptions.onSessionReady?.();
-    sessionReady = true;
-  };
+  runOptions?.signal?.throwIfAborted();
+  // 先保存 promise 再发 Spawned：事件端口可同步重入，直接 ??= 调用会在赋值前重复发布。
+  let sessionReady: Promise<void> | undefined;
+  const notifySessionReady = () =>
+    (sessionReady ??= Promise.resolve().then(() => executionOptions.onSessionReady?.()));
+  // child 实际退出和报告认领之间还有 todo I/O。此时 Stop 仍可获胜，但已没人能接消息。
+  let childActive = true;
+  const acceptsCallbacks = () => childActive && !runOptions?.signal?.aborted;
+  const registerSink = createMessageSinkRegistration(lifecycle, registry);
   const childResult = await options.runExploreAgent(
     {
       agentId: lifecycle.agentId,
@@ -1755,14 +1865,18 @@ async function runAgentToCompletion(
       sessionId: lifecycle.childSessionId,
       description: request.description,
       maxTurns: lifecycle.profile.maxTurns,
-      onEvent: monitorOptions.onEvent,
-      onParked: (state) => noteParked(options, request, lifecycle, registry, state),
-      onUnparked: () => noteUnparked(options, request, lifecycle, registry),
+      onEvent: (event) => { if (acceptsCallbacks()) monitorOptions.onEvent?.(event); },
+      onParked: (state) => {
+        if (acceptsCallbacks()) noteParked(options, request, lifecycle, registry, state);
+      },
+      onUnparked: () => {
+        if (acceptsCallbacks()) noteUnparked(options, request, lifecycle, registry);
+      },
       onSessionReady: notifySessionReady,
       permissionMode: lifecycle.profile.permissionMode,
       prompt: request.prompt,
       profile: lifecycle.profile,
-      registerMessageSink: createMessageSinkRegistration(lifecycle, registry),
+      registerMessageSink: (sink) => { if (acceptsCallbacks()) registerSink(sink); },
       reportActivity: monitorOptions.reportActivity,
       resumeFromStore: executionOptions.resumeFromStore,
       systemPrompt: lifecycle.profile.systemPrompt,
@@ -1771,7 +1885,17 @@ async function runAgentToCompletion(
       traceContext: lifecycle.childTraceContext,
     },
     runOptions,
-  );
+  ).finally(() => {
+    childActive = false;
+    if (!isLiveSubagentExecution(registry, lifecycle)) return;
+    const task = registry.get(lifecycle.agentId);
+    if (!task?.messageSink && !task?.parked) return;
+    registry.update(lifecycle.agentId, (current) => {
+      if (current !== task) return current;
+      const { messageSink: _sink, parked: _parked, ...rest } = current;
+      return rest;
+    });
+  });
   // 测试桩和旧注入实现可能尚未主动调用 readiness hook；真实 AgentRuntime 会在
   // persist 后调用。回落只保证兼容，不改变生产链路的 persist-before-spawn 顺序。
   await notifySessionReady();
@@ -1814,13 +1938,10 @@ function noteParked(
   registry: RuntimeTaskRegistry,
   state: SubagentParkedState,
 ): void {
-  let parked = false;
-  registry.update(lifecycle.agentId, (task) => {
-    if (task.executionId !== lifecycle.executionId || isTerminalRuntimeTask(task)) return task;
-    parked = true;
-    return { ...task, parked: true };
-  });
-  if (!parked) return;
+  // parked 是边沿而不是心跳。重复回调既不能再次叫醒父模型，也不能越过收尾屏障。
+  if (!isLiveSubagentExecution(registry, lifecycle) || registry.get(lifecycle.agentId)?.parked) return;
+  const parked = registry.update(lifecycle.agentId, (task) => ({ ...task, parked: true }));
+  if (!parked || !isLiveSubagentExecution(registry, lifecycle)) return;
   const waitsOnAgents = state.runningBackgroundTasks.some(
     (task) => runtimeTaskTypeOf(task) === "local_agent",
   );
@@ -1841,11 +1962,10 @@ function noteParked(
   enqueueBackgroundNotification(
     options,
     registry,
-    lifecycle.agentId,
+    parked,
     {
       agentId: lifecycle.agentId,
       description: request.description,
-      outputFile: lifecycle.outputFile,
       parentToolCallId: String(request.parentToolCallId),
       result: resolveSubagentReport(state.result),
       status: "parked",
@@ -1868,17 +1988,15 @@ function noteUnparked(
   lifecycle: SubagentLifecycle,
   registry: RuntimeTaskRegistry,
 ): void {
-  let unparked = false;
+  if (!isLiveSubagentExecution(registry, lifecycle) || !registry.get(lifecycle.agentId)?.parked) return;
   registry.update(lifecycle.agentId, (task) => {
-    if (task.executionId !== lifecycle.executionId || task.parked !== true) return task;
-    unparked = true;
     const { parked: _parked, ...rest } = task;
     // parked 期间没有进展，lastProgressAt 停在 parked 之前；从开始新的一轮时重新计时，否则无进展提醒马上触发。
     return rest.activity
       ? { ...rest, activity: { ...rest.activity, lastProgressAt: Date.now() } }
       : rest;
   });
-  if (!unparked) return;
+  if (!isLiveSubagentExecution(registry, lifecycle)) return;
   options.logger?.info("Subagent unparked", {
     ...traceContextToLogContext(lifecycle.runTraceContext),
     agentId: lifecycle.agentId,
@@ -2159,9 +2277,9 @@ interface SubagentExecutionOptions {
  * （07-subagent.md 执行流程第 11 步）：
  * - 写之前读 registry：本次执行已移除、已换执行或已是终态（停止入口先提交 killed）时不写，抛错让 child 收尾。
  * - 写完后再看一次取消信号和 registry：写入期间被取消或停止同样抛错。Spawned 已写出：被停止时终态由停止入口写；
- *   没被停止时只有前台启动的失败处理补写 SubagentStopped(failed)，后台启动和恢复撤销登记、不补写终态。
+ *   回滚登记时由启动调用方等 Spawned 写成后补写失败事件；Stop 已经提交则只由 Stop 写。
  *   onChildSessionReady 只要 Spawned 写完就调用，在这次检查之前。
- * onSpawnedWrite 在发起写入时同步拿到写入的 promise：前台启动的失败处理要排在它之后补写终态。
+ * onSpawnedWrite 在发起写入时同步拿到写入的 promise，启动失败处理排在它之后补写终态。
  * 修复原因（2026-11-19）：后台启动与 SendMessage 恢复原来各写一份、不读 registry。恢复准备期间被停止时，
  * 「开始运行」排在「已停止」之后，界面一直显示运行中，停止无效。
  */
@@ -2176,6 +2294,7 @@ async function announceSubagentStart(input: {
   signal: AbortSignal;
 }): Promise<void> {
   const { lifecycle } = input;
+  input.signal.throwIfAborted();
   assertLiveSubagentExecution(input);
   const write = emitSubagentEvent(
     input.options,
@@ -2212,7 +2331,8 @@ function isLiveSubagentExecution(
   lifecycle: SubagentLifecycle,
 ): boolean {
   const current = registry.get(lifecycle.agentId);
-  return current?.executionId === lifecycle.executionId && !isTerminalRuntimeTask(current);
+  return current?.executionId === lifecycle.executionId && !isTerminalRuntimeTask(current) &&
+    !ownsReportWrite(current);
 }
 
 /**
@@ -2289,6 +2409,8 @@ function createMessageSinkRegistration(
   registry: RuntimeTaskRegistry,
 ): (sink: RuntimeTaskMessageSink) => void {
   return (sink) => {
+    // 旧 child 的迟到注册不能覆盖新执行，也不能把已停止的 sink 带回终态。
+    if (!isLiveSubagentExecution(registry, lifecycle)) return;
     registry.update(lifecycle.agentId, (task) => ({
       ...task,
       messageSink: sink,
@@ -2324,10 +2446,62 @@ function createRuntimeTaskSnapshot(input: {
   };
 }
 
-/** 终态快照不带只属于运行中的状态：消息投递（sink）与 parked。 */
-function withoutRunningState(task: RuntimeTaskSnapshot): RuntimeTaskSnapshot {
-  const { messageSink: _messageSink, parked: _parked, ...snapshot } = task;
+// 收尾权随 registry 的执行快照走，不另建任务表。私有标记不进入协议或 JSON；
+// 记录执行身份，不能让换代时复制的旧标记挡住新任务的停止。
+const REPORT_WRITER = Symbol("subagent.reportWriter");
+type RunnerTaskSnapshot = RuntimeTaskSnapshot & { [REPORT_WRITER]?: string };
+
+function ownsReportWrite(task: RunnerTaskSnapshot): boolean {
+  return task.executionId !== undefined && task[REPORT_WRITER] === task.executionId;
+}
+
+/** 运行期的输出路径只是预留目录，不是可供父模型读取的报告。 */
+function withoutRunningState(task: RunnerTaskSnapshot): RuntimeTaskSnapshot {
+  const {
+    messageSink: _messageSink,
+    parked: _parked,
+    outputFile: _outputFile,
+    [REPORT_WRITER]: _writer,
+    ...snapshot
+  } = task;
   return snapshot;
+}
+
+/**
+ * 修复原因：先发布终态会让 waiter、TaskOutput 和父通知拿到尚未写好的文件；直接把写入
+ * 提到认领前，又会和 Stop 同写一份产物。只先在原登记表抢占本次写权，终态留给回读之后。
+ */
+function reserveReportWrite(registry: RuntimeTaskRegistry, lifecycle: SubagentLifecycle): boolean {
+  let reserved = false;
+  registry.update(lifecycle.agentId, (current) => {
+    if (current.executionId !== lifecycle.executionId || isTerminalRuntimeTask(current) ||
+        ownsReportWrite(current)) return current;
+    reserved = true;
+    return { ...withoutRunningState(current), [REPORT_WRITER]: lifecycle.executionId };
+  });
+  return reserved;
+}
+
+/** 发布后由调用方在同一同步段入队；文件故障不改变 child 的真实结果。 */
+function commitAgentReport(
+  registry: RuntimeTaskRegistry,
+  lifecycle: SubagentLifecycle,
+  outcome: Pick<RuntimeTaskSnapshot, "status" | "output" | "error" | "usage" | "resultText">,
+  artifactFailure: { error: unknown } | undefined,
+): RuntimeTaskSnapshot | undefined {
+  let committed: RuntimeTaskSnapshot | undefined;
+  registry.update(lifecycle.agentId, (current) => {
+    if (current.executionId !== lifecycle.executionId || !ownsReportWrite(current) ||
+        isTerminalRuntimeTask(current)) return current;
+    committed = {
+      ...withoutRunningState(current),
+      ...outcome,
+      completedAt: new Date(),
+      ...(artifactFailure ? {} : { outputFile: lifecycle.outputFile }),
+    };
+    return committed;
+  });
+  return committed;
 }
 
 /**
@@ -2373,13 +2547,16 @@ function createAgentBackgroundedOutput(
   };
 }
 
-/**
- * 后台完成、失败的收尾（07-subagent.md 后台流程第 7 步）。先在同一段同步代码里认领终态、把通知放进父命令队列，
- * 再写结果文件，最后写终态事件。先认领的一方赢，没认领到（已被停止入口收口）就什么都不写。
- * 认领和入队不能分开：-p 的退出判断、后台任务追踪器、TaskOutput 按 registry 判断，看到终态时通知必须已在队列里。
- * 修复原因：原来先写结果文件再认领，写文件期间被停止时两边都写文件，registry 是 killed，metadata.json 却可能是
- * completed。
- */
+function completedAgentUsage(output: AgentCompletedOutput): RuntimeTaskSnapshot["usage"] {
+  return {
+    durationMs: output.totalDurationMs,
+    modelUsage: output.usage,
+    toolUseCount: output.totalToolUseCount,
+    totalTokens: output.totalTokens,
+  };
+}
+
+/** 先取快照、抢占写权，再落盘；终态提交与通知入队之间不能 await。 */
 async function finalizeBackgroundCompletion(
   options: ExploreSubagentPortOptions,
   request: SubagentRunRequest,
@@ -2387,13 +2564,25 @@ async function finalizeBackgroundCompletion(
   registry: RuntimeTaskRegistry,
   completed: { output: AgentCompletedOutput },
 ): Promise<void> {
-  // 车道快照先读：读库可能失败，失败只退回「无快照」；它必须在认领终态**之前**完成，
-  // 认领与通知入队仍留在同一段同步代码里（见上面的顺序要求）。
+  if (!isLiveSubagentExecution(registry, lifecycle)) return;
   const todoSnapshot = await readChildSessionTodoSnapshot(options, lifecycle);
+  if (!reserveReportWrite(registry, lifecycle)) return;
+  const artifactFailure = await writeAgentArtifactsOrWarn(
+    options,
+    lifecycle,
+    { background: true, status: "completed" },
+    () => writeCompletedAgentArtifacts(lifecycle, request, completed.output),
+  );
+  const task = commitAgentReport(registry, lifecycle, {
+    status: "completed",
+    output: completed.output,
+    usage: completedAgentUsage(completed.output),
+  }, artifactFailure);
+  if (!task) return;
   const notification: LocalAgentTaskNotificationInput = {
     agentId: completed.output.agentId,
     description: completed.output.description,
-    outputFile: lifecycle.outputFile,
+    outputFile: task.outputFile,
     parentToolCallId: String(request.parentToolCallId),
     result: completed.output.content.map((block) => block.text).join("\n\n"),
     status: "completed",
@@ -2403,61 +2592,30 @@ async function finalizeBackgroundCompletion(
     totalToolUseCount: completed.output.totalToolUseCount,
     usage: completed.output.usage,
   };
-  const completedAt = new Date();
-  let claimed = false;
-  const task = registry.update(lifecycle.agentId, (current) => {
-    if (current.executionId !== lifecycle.executionId || isTerminalRuntimeTask(current))
-      return current;
-    claimed = true;
-    return {
-      ...withoutRunningState(current),
-      status: "completed",
-      completedAt,
-      output: completed.output,
-      usage: {
-        durationMs: completed.output.totalDurationMs,
-        modelUsage: completed.output.usage,
-        toolUseCount: completed.output.totalToolUseCount,
+  const notificationFailure = enqueueBackgroundNotification(
+    options, registry, task, notification, lifecycle.runTraceContext,
+  );
+  await emitTerminalEvents(registry, task, [artifactFailure, notificationFailure],
+    () => emitBackgroundTaskCompletedEvent(options, request, lifecycle.runTraceContext, task),
+    () => emitSubagentEvent(
+      options,
+      SessionEventType.SubagentStopped,
+      request,
+      lifecycle.runTraceContext,
+      {
+        agentId: lifecycle.agentId,
+        executionId: lifecycle.executionId,
+        agentType: request.agentType,
+        background: true,
+        childSessionId: lifecycle.childSessionId,
+        parentToolCallId: request.parentToolCallId,
+        status: "completed",
+        ...(task.outputFile ? { outputFile: task.outputFile } : {}),
+        totalDurationMs: completed.output.totalDurationMs,
+        totalToolUseCount: completed.output.totalToolUseCount,
         totalTokens: completed.output.totalTokens,
       },
-    };
-  });
-  if (!claimed) return;
-  enqueueBackgroundNotification(
-    options,
-    registry,
-    lifecycle.agentId,
-    notification,
-    lifecycle.runTraceContext,
-  );
-  const artifactFailure = await writeAgentArtifactsOrWarn(
-    options,
-    lifecycle,
-    { background: true, status: "completed" },
-    () => writeCompletedAgentArtifacts(lifecycle, request, completed.output),
-  );
-  if (task) {
-    await emitBackgroundTaskCompletedEvent(options, request, lifecycle.runTraceContext, task);
-  }
-
-  await emitSubagentEvent(
-    options,
-    SessionEventType.SubagentStopped,
-    request,
-    lifecycle.runTraceContext,
-    {
-      agentId: lifecycle.agentId,
-      executionId: lifecycle.executionId,
-      agentType: request.agentType,
-      background: true,
-      childSessionId: lifecycle.childSessionId,
-      parentToolCallId: request.parentToolCallId,
-      status: "completed",
-      outputFile: lifecycle.outputFile,
-      totalDurationMs: completed.output.totalDurationMs,
-      totalToolUseCount: completed.output.totalToolUseCount,
-      totalTokens: completed.output.totalTokens,
-    },
+    ),
   );
 
   options.logger?.info("Subagent background task completed", {
@@ -2470,7 +2628,6 @@ async function finalizeBackgroundCompletion(
     totalToolUseCount: completed.output.totalToolUseCount,
     totalTokens: completed.output.totalTokens,
   });
-  if (artifactFailure) throw artifactFailure.error;
 }
 
 /** 后台失败的收尾，顺序与 finalizeBackgroundCompletion 相同。 */
@@ -2486,71 +2643,62 @@ async function finalizeBackgroundFailure(
   // 会把 provider 的 429 原文替换成通用的 “Turn execution failed”；这里只选择
   // wrapper 下的根因 message，不压缩空白或截断 provider 原文。
   const errorMessage = error instanceof Error ? selectExecutionErrorMessage(error) : String(error);
-  const completedAt = new Date();
+  if (!isLiveSubagentExecution(registry, lifecycle)) return;
   const totalDurationMs = Date.now() - lifecycle.startedAt;
-  // 失败终态同样是交接：todo 未完成项让父模型知道这次跑到哪，部分报告在格式器里截到 4000 字。
   const todoSnapshot = await readChildSessionTodoSnapshot(options, lifecycle);
-  const notification: LocalAgentTaskNotificationInput = {
-    agentId: lifecycle.agentId,
-    description: request.description,
-    error: errorMessage,
-    outputFile: lifecycle.outputFile,
-    parentToolCallId: String(request.parentToolCallId),
-    // 修复原因（2026-11-09）：失败通知原来不带 <result>，后台子代理跑了很多步后失败，父模型拿不到
-    // 已写出的正文，只能从头重跑。与同步失败取同一段部分报告；没有正文时不带。
-    result: findLatestSubagentStepText(runModelEvents),
-    status: "failed",
-    todoSnapshot,
-    totalDurationMs,
-  };
-  let claimed = false;
-  const task = registry.update(lifecycle.agentId, (current) => {
-    if (current.executionId !== lifecycle.executionId || isTerminalRuntimeTask(current))
-      return current;
-    claimed = true;
-    return {
-      ...withoutRunningState(current),
-      status: "failed",
-      completedAt,
-      error: errorMessage,
-      usage: { durationMs: totalDurationMs },
-    };
-  });
-  if (!claimed) return;
-  enqueueBackgroundNotification(
-    options,
-    registry,
-    lifecycle.agentId,
-    notification,
-    lifecycle.runTraceContext,
-  );
+  if (!reserveReportWrite(registry, lifecycle)) return;
+  // 同一段部分报告用于通知、成员摘要和完整文件；不能把截断后的指针指向只有错误的文件。
+  const report = findLatestSubagentStepText(runModelEvents);
   const artifactFailure = await writeAgentArtifactsOrWarn(
     options,
     lifecycle,
     { background: true, status: "failed" },
-    () => writeFailedAgentArtifacts(lifecycle, request, errorMessage),
+    () => writeFailedAgentArtifacts(lifecycle, request, errorMessage, report),
   );
-  if (task) {
-    await emitBackgroundTaskCompletedEvent(options, request, lifecycle.runTraceContext, task);
-  }
-
-  await emitSubagentEvent(
+  const task = commitAgentReport(registry, lifecycle, {
+    status: "failed",
+    error: errorMessage,
+    resultText: report,
+    usage: { durationMs: totalDurationMs },
+  }, artifactFailure);
+  if (!task) return;
+  const notificationFailure = enqueueBackgroundNotification(
     options,
-    SessionEventType.SubagentStopped,
-    request,
-    lifecycle.runTraceContext,
+    registry,
+    task,
     {
       agentId: lifecycle.agentId,
-      executionId: lifecycle.executionId,
-      agentType: request.agentType,
-      background: true,
-      childSessionId: lifecycle.childSessionId,
-      parentToolCallId: request.parentToolCallId,
-      status: "failed",
-      outputFile: lifecycle.outputFile,
-      totalDurationMs,
+      description: request.description,
       error: errorMessage,
+      outputFile: task.outputFile,
+      parentToolCallId: String(request.parentToolCallId),
+      result: report,
+      status: "failed",
+      todoSnapshot,
+      totalDurationMs,
     },
+    lifecycle.runTraceContext,
+  );
+  await emitTerminalEvents(registry, task, [artifactFailure, notificationFailure],
+    () => emitBackgroundTaskCompletedEvent(options, request, lifecycle.runTraceContext, task),
+    () => emitSubagentEvent(
+      options,
+      SessionEventType.SubagentStopped,
+      request,
+      lifecycle.runTraceContext,
+      {
+        agentId: lifecycle.agentId,
+        executionId: lifecycle.executionId,
+        agentType: request.agentType,
+        background: true,
+        childSessionId: lifecycle.childSessionId,
+        parentToolCallId: request.parentToolCallId,
+        status: "failed",
+        ...(task.outputFile ? { outputFile: task.outputFile } : {}),
+        totalDurationMs,
+        error: errorMessage,
+      },
+    ),
   );
 
   options.logger?.warn("Subagent background task failed", {
@@ -2561,7 +2709,31 @@ async function finalizeBackgroundFailure(
     module: "core.subagent",
     status: "failed",
   });
-  if (artifactFailure) throw artifactFailure.error;
+}
+
+/**
+ * 两张投影分别收口。前一项异常不能留下不可停止的 running 行，也不能触发第二次终态通知。
+ * 每个异步边界重新确认执行，单一故障保持原始异常；多处故障交给同一个 owner 处理。
+ */
+async function emitTerminalEvents(
+  registry: RuntimeTaskRegistry,
+  task: RuntimeTaskSnapshot,
+  failures: readonly ({ error: unknown } | undefined)[],
+  ...events: Array<(() => Promise<void>) | undefined>
+): Promise<void> {
+  const errors = failures.flatMap((failure) => failure ? [failure.error] : []);
+  for (const emit of events) {
+    if (!emit) continue;
+    const current = registry.get(task.taskId);
+    if (!current || current.executionId !== task.executionId || current.status !== task.status) break;
+    try {
+      await emit();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, `Subagent finalization failed: ${task.taskId}`);
 }
 
 interface StoppedBackgroundAgentTask {
@@ -2588,7 +2760,7 @@ function createBackgroundStoppedTask(
   initiator: SubagentStopOptions["initiator"],
 ): StoppedBackgroundAgentTask | undefined {
   const current = registry.get(task.taskId);
-  if (!current || isTerminalRuntimeTask(current)) return undefined;
+  if (!current || isTerminalRuntimeTask(current) || ownsReportWrite(current)) return undefined;
 
   const completedAt = new Date();
   const totalDurationMs = Math.max(0, completedAt.getTime() - current.startedAt.getTime());
@@ -2613,7 +2785,6 @@ function createStoppedNotification(
   return {
     agentId: stopped.task.agentId,
     description: stopped.task.description,
-    outputFile: stopped.task.outputFile ?? "",
     parentToolCallId: String(stopped.task.parentToolCallId ?? stopped.task.taskId),
     status: BACKGROUND_AGENT_STOPPED_STATE.notificationStatus,
     stoppedBy: stopped.initiator,
@@ -2623,17 +2794,18 @@ function createStoppedNotification(
 
 /**
  * 停止入口提交 killed 之后的收尾：写停止产物，再写终态事件（07-subagent.md 后台流程第 7 步「停止的顺序」）。
- * 后台任务的取消和 killed 通知已由 stopTask 在提交 killed 的同一段同步代码里做完；notificationFailed 是那次入队的结果。
+ * 后台任务的取消和 killed 通知已由 stopTask 在提交 killed 的同一段同步代码里做完。
  */
 async function finalizeBackgroundStopped(
   options: ExploreSubagentPortOptions,
   registry: RuntimeTaskRegistry,
   stopped: StoppedBackgroundAgentTask,
-  notificationFailed: boolean,
+  notificationFailure: { error: unknown } | undefined,
 ): Promise<RuntimeTaskSnapshot | undefined> {
   let artifactFailure: { error: unknown } | undefined;
   try {
-    await writeStoppedAgentArtifacts(stopped.task);
+    // 停止产物只用执行时预留的写入位置；对外的 killed 快照和通知从未承诺有可读报告。
+    await writeStoppedAgentArtifacts(stopped.previousTask);
   } catch (error) {
     // killed 已提交；产物写入失败不能阻断结束事件，否则后续 Stop 被拒后胶囊永久残留。
     // 先完成取消和终态发布，再向调用方报告原始文件错误。
@@ -2647,23 +2819,18 @@ async function finalizeBackgroundStopped(
     });
   }
   // killed 已提交，通知没能入队也不能阻断终态投影，否则胶囊会残留不可停止的 running 行；最后再报告。
-  const committed = registry.get(stopped.task.taskId);
-  if (
-    !committed ||
-    committed.executionId !== stopped.task.executionId ||
-    committed.status !== "killed"
-  ) {
-    if (artifactFailure) throw artifactFailure.error;
-    return stopped.task;
-  }
-  if (stopped.previousTask.isBackgrounded) {
-    await emitRuntimeTaskBackgroundCompletedEvent(options, committed, stopped.traceContext);
-  }
-  await emitRuntimeTaskSubagentStoppedEvent(
-    options,
-    committed,
-    stopped.traceContext,
-    stopped.totalDurationMs,
+  const current = registry.get(stopped.task.taskId);
+  const committed = current?.executionId === stopped.task.executionId && current?.status === "killed"
+    ? current
+    : stopped.task;
+  await emitTerminalEvents(
+    registry, committed, [artifactFailure, notificationFailure],
+    stopped.previousTask.isBackgrounded
+      ? () => emitRuntimeTaskBackgroundCompletedEvent(options, committed, stopped.traceContext)
+      : undefined,
+    () => emitRuntimeTaskSubagentStoppedEvent(
+      options, committed, stopped.traceContext, stopped.totalDurationMs,
+    ),
   );
   options.logger?.info("Subagent background task stopped", {
     ...traceContextToLogContext(stopped.traceContext),
@@ -2672,12 +2839,6 @@ async function finalizeBackgroundStopped(
     module: "core.subagent",
     status: BACKGROUND_AGENT_STOPPED_STATE.backgroundEventStatus,
   });
-  if (artifactFailure) throw artifactFailure.error;
-  if (notificationFailed) {
-    throw new Error(
-      `Background agent task stopped notification was not enqueued: ${stopped.task.taskId}`,
-    );
-  }
   return committed;
 }
 
@@ -2706,7 +2867,7 @@ async function emitBackgroundTaskCompletedEvent(
       status: task.status,
       startedAt: task.startedAt,
       completedAt: task.completedAt ?? new Date(),
-      outputPath: task.outputFile,
+      ...(task.outputFile ? { outputPath: task.outputFile } : {}),
       terminalId: task.taskId,
     },
   );
@@ -2734,7 +2895,7 @@ async function emitRuntimeTaskBackgroundCompletedEvent(
       status: BACKGROUND_AGENT_STOPPED_STATE.backgroundEventStatus,
       startedAt: task.startedAt,
       completedAt: task.completedAt ?? new Date(),
-      outputPath: task.outputFile,
+      ...(task.outputFile ? { outputPath: task.outputFile } : {}),
       terminalId: task.taskId,
     },
     {
@@ -2763,7 +2924,6 @@ async function emitRuntimeTaskSubagentStoppedEvent(
       childSessionId: task.childSessionId,
       parentToolCallId: task.parentToolCallId,
       status: BACKGROUND_AGENT_STOPPED_STATE.subagentEventStatus,
-      outputFile: task.outputFile,
       totalDurationMs,
       error: task.error,
     },
@@ -2778,10 +2938,14 @@ async function emitRuntimeTaskSubagentStoppedEvent(
 function enqueueBackgroundNotification(
   options: ExploreSubagentPortOptions,
   registry: RuntimeTaskRegistry,
-  taskId: string,
+  expected: RuntimeTaskSnapshot,
   notification: LocalAgentTaskNotificationInput,
   traceContext: TraceContext,
-): boolean {
+): { error: unknown } | undefined {
+  const { taskId } = expected;
+  const stoppedFailure = (cause?: unknown) => ({
+    error: new Error(`Background agent task stopped notification was not enqueued: ${taskId}`, { cause }),
+  });
   if (!options.enqueueParentTaskNotification) {
     options.logger?.warn("Skipped subagent background notification without parent queue", {
       ...traceContextToLogContext(traceContext),
@@ -2789,19 +2953,22 @@ function enqueueBackgroundNotification(
       module: "core.subagent",
       taskId,
     });
-    return false;
+    return notification.status === "killed" ? stoppedFailure() : undefined;
   }
 
   const task = registry.get(taskId);
-  if (!task || task.notified) {
+  // registry 订阅与父队列回调都可能同步重入，入队和标记必须分别核对本次执行。
+  if (!task || task.executionId !== expected.executionId || task.status !== expected.status ||
+      task.branchGeneration !== expected.branchGeneration || task.notified ||
+      (notification.status === "parked" && !task.parked)) {
     options.logger?.debug("Skipped duplicate subagent background notification", {
       ...traceContextToLogContext(traceContext),
       event: "subagent.background.notification.duplicate",
       module: "core.subagent",
-      reason: task ? "already_notified" : "task_missing",
+      reason: !task ? "task_missing" : task.notified ? "already_notified" : "stale_execution",
       taskId,
     });
-    return false;
+    return undefined;
   }
 
   try {
@@ -2833,18 +3000,16 @@ function enqueueBackgroundNotification(
       module: "core.subagent",
       taskId,
     });
-    return false;
+    return notification.status === "killed" ? stoppedFailure(error) : { error };
   }
 
   // 中间通知不占用终态通知：运行结束时同一个 task-id 还要再通知一次。
   if (notification.status !== "parked") {
     registry.update(taskId, (current) =>
-      current.notified
+      current.notified || current.executionId !== task.executionId ||
+      current.branchGeneration !== task.branchGeneration || current.status !== task.status
         ? current
-        : {
-            ...current,
-            notified: true,
-          },
+        : { ...current, notified: true },
     );
   }
   options.logger?.info?.("Subagent background notification enqueued", {
@@ -2854,7 +3019,7 @@ function enqueueBackgroundNotification(
     taskId,
     ...(notification.status === "parked" ? { interim: true } : {}),
   });
-  return true;
+  return undefined;
 }
 
 function traceContextFromRuntimeTask(task: RuntimeTaskSnapshot): TraceContext {
@@ -2882,13 +3047,37 @@ async function emitSubagentEvent(
   await options.emitParentEvent(event, traceContext);
 }
 
-/** 前台 Agent 失败的终态事件；就绪后的失败与启动阶段补写共用这一份载荷。 */
-function emitForegroundSubagentFailed(
+/** 取消的启动没有交接给父队列；只给确实写成的 Spawned 配对，不生成唤醒。 */
+async function finishFailedStartup(
+  options: ExploreSubagentPortOptions,
+  request: SubagentRunRequest,
+  lifecycle: SubagentLifecycle,
+  spawnedWritten: Promise<void>,
+  error: unknown,
+  background = true,
+): Promise<void> {
+  const duration = Date.now() - lifecycle.startedAt;
+  try {
+    await spawnedWritten;
+  } catch {
+    // Spawned 自身失败已经由启动调用处理，父会话没有可收口的行。
+    return;
+  }
+  await emitInlineSubagentFailed(
+    options, request, lifecycle, duration,
+    error instanceof Error ? selectExecutionErrorMessage(error) : String(error),
+    background,
+  );
+}
+
+/** 前台失败与尚未交接的启动失败只写终态事件。 */
+function emitInlineSubagentFailed(
   options: ExploreSubagentPortOptions,
   request: SubagentRunRequest,
   lifecycle: SubagentLifecycle,
   totalDurationMs: number,
   errorMessage: string,
+  background = false,
 ): Promise<void> {
   return emitSubagentEvent(
     options,
@@ -2896,6 +3085,7 @@ function emitForegroundSubagentFailed(
     request,
     lifecycle.runTraceContext,
     {
+      ...(background ? { background: true } : {}),
       agentId: lifecycle.agentId,
       executionId: lifecycle.executionId,
       agentType: request.agentType,
@@ -2969,8 +3159,9 @@ async function writeFailedAgentArtifacts(
   lifecycle: SubagentLifecycle,
   request: SubagentRunRequest,
   errorMessage: string,
+  partialReport?: string,
 ): Promise<void> {
-  await writeAgentOutputFiles(lifecycle, errorMessage);
+  await writeAgentOutputFiles(lifecycle, partialReport ? `${errorMessage}\n\n${partialReport}` : errorMessage);
   await writeAgentMetadataFile(lifecycle, request, "failed", {
     completedAt: new Date().toISOString(),
     error: errorMessage,
@@ -3015,6 +3206,10 @@ async function writeAgentOutputFiles(
 ): Promise<void> {
   await writeTextFile(lifecycle.outputFile, content);
   await writeTextFile(lifecycle.taskOutputFile, content);
+  // 恢复会复用文件名；仅判断路径存在会把上次执行的报告当成本次结果。回读不匹配也不发指针。
+  if ((await readFile(lifecycle.outputFile, "utf8")) !== content) {
+    throw new Error("Subagent report did not match the current execution after writing");
+  }
 }
 
 function resolveAgentOutputRootDir(outputRootDir: string | undefined): string {
@@ -3159,9 +3354,19 @@ async function writeAgentMetadataFile(
   request: SubagentRunRequest,
   status: "running" | "completed" | "failed" | "stopped",
   extra: Record<string, unknown> = {},
+  capturePrevious?: (text: string) => void,
 ): Promise<void> {
-  await writeMetadataInOrder(lifecycle.metadataFile, () =>
-    writeTextFile(
+  await writeMetadataInOrder(lifecycle.metadataFile, async () => {
+    // 必须和覆盖写在同一串行段：既不能读到半份旧 metadata，也不能越过 Stop 的写入。
+    if (capturePrevious) {
+      try {
+        capturePrevious(await readFile(lifecycle.metadataFile, "utf8"));
+      } catch (error) {
+        // 有热登记但旧产物缺失时仍允许续接；其它读取故障不能冒充「从未有过文件」。
+        if (!isRecord(error) || error.code !== "ENOENT") throw error;
+      }
+    }
+    await writeTextFile(
       lifecycle.metadataFile,
       `${JSON.stringify(
         {
@@ -3174,7 +3379,7 @@ async function writeAgentMetadataFile(
           outputFile: lifecycle.outputFile,
           parentSessionId: request.sessionId,
           parentToolUseId: request.parentToolCallId,
-          profileId: request.agentType,
+          profileId: lifecycle.profile.name,
           profileSnapshot: lifecycle.profile,
           prompt: request.prompt,
           status,
@@ -3186,8 +3391,8 @@ async function writeAgentMetadataFile(
         null,
         2,
       )}\n`,
-    ),
-  );
+    );
+  });
 }
 
 /**

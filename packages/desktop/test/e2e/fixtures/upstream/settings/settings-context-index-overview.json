@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "caseName": "settings-context-index-overview",
+  "spec": "./test/e2e/settings/context/settings-context-index-overview.test.ts",
+  "fixtures": []
+}

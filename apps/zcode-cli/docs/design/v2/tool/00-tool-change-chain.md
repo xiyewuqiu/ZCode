@@ -48,6 +48,29 @@ Agent 卡片的“执行失败”hover 仍只显示原文；只影响新产生�
   `PostToolUseFailure:<ToolName> hook additional context:`。tool_result 字节、`is_error`、`ToolCallResult` 事件和 UI 不变
   （hooks.md「失败的定义」）。
 
+## 结果回灌与长历史（2026-12-26）
+
+- 主循环与 Memory 的 `toolBatchModelEntries` 按本批 `toolCallId` 保留首个结算及其 Hook、批次提示，重复投递不追加结果；不同 ID 即使正文相同也各有一条结果。这里只处理模型历史，不代替执行器和持久化层的幂等结算。
+- 模型历史和文本持久化共用 `modelContentForToolResult`：显式模型投影、失败文案、序列化模型投影/正文依次优先于原始输出。已截断且声明 artifact 的文本缺少引用时只补既有引用和原字节数，不拼原文、不另写文件、不替换媒体和工具引用；没有序列化的超大原始输出不直接回灌，告知体量、收窄只读查询、先核实副作用，不伪造落盘成功。执行状态不因投影变更而改写。
+- 历史中的重复正文和落盘预览仅按[压缩规格](../compact/README.md#151-长历史结果节省与恢复2026-12-26)处理。清空最新 `Read` 正文后仅把对应 live 读取状态降级为部分视图，避免同范围重读只收到空指针；不影响已有写前检查。工具 schema、权限、执行器、协议与 UI 不变。回归见 core `tool-result-over-budget.test.ts`、`microcompact.test.ts`、`compact-safety.test.ts`、`post-compact-file-restore.test.ts`。
+
+## 常驻 Runtime 的工具定义与邮箱资源（2026-12-26）
+
+```text
+首次装配 / 分支刷新 → 当前 Runtime 的端口、名单和功能门 → 只读内置定义 → 本实例 registry
+                                                           └→ 按定义身份惰性投影 → 本轮模型过滤
+会话 Hook → 原 runner → 本实例私有 mailbox runner → drainUnread → 核对实例/分支/取消 → 上下文或 guide
+                         ↑ beginShutdown 中止在飞读取；外部 runner 不持有本实例回调
+```
+
+- `registerBuiltInTools` 在过滤之后才解析变体。只共享无会话引用的只读定义（包括嵌套 JSON、权限**声明**、预算与校验入口）及其只读查找索引，不共享执行上下文、授权结果、可变注册表、端口或模型可见工具列表。一个可变 registry 只能交给一个 Runtime；拒绝重复注入，不能靠覆盖同名项清理上一实例的额外能力。
+- 批量 Agent 首次装配（2026-12-27）：每个 Runtime 重新过名单、结构性禁用、端口与配置门 → 按通过的内置定义**身份和顺序**精确匹配至多 4 份弱引用索引 → 本实例首次实际写入时分离 canonical 和 alias 两表，再按原规则失效本实例投影。配置变体、增删或顺序改变不能误命中；注入目录、typed actor、MCP 和自定义项不进索引。淘汰或回收只影响复用，不改变现有路由。模型能力、权限、工作区身份和执行端口仍在本实例解析。
+- Runtime 目录只向调用方暴露内置校验器的只读解析入口，不能改写另一实例的解析方法，也不递归冻结 Zod 内部缓存。默认 registry 对预装和后续注册的同一外部可变条目拒绝跨 Runtime 复用；同实例原对象重注册仍刷新投影。回归覆盖同配置子代理免逐项重登、名单/变体切换、索引淘汰、别名和自定义覆盖隔离及校验入口防改写。
+- CLI / App 同名会话工具按可信 kind 分开；Agent / Task 区分后台策略与工作流开关，EnterPlanMode 区分搜索分支，js 区分浏览器能力。Bash 复制两个超时数值并区分搜索分支；任意配置不能撑大进程缓存，变体缓存最多 32 项，按最近使用淘汰，只移除缓存引用，不影响在用定义。typed `submit_result` 隔离调用方 schema，不进跨实例变体缓存。
+- registry 只为上述只读定义按对象身份弱关联基础 provider 投影，按需生成描述和 `intent`，不按名字复用。外部工具、同名重注册、模型能力与授权判断不得命中其他定义的投影。工具顺序、schema 字节、执行、权限、协议和 UI 规则不变。
+- 邮箱只在有端口且首次需要时装配，不向注入的 runner 注册回调；原 Hook 的决定和上下文顺序保留。读取继承调用取消与 Runtime 关闭，旧分支、关闭后或错会话结果不得继续注入或唤醒；不增加轮询、定时回收或重发。已被端口取走的消息无回滚协议。
+- CLI 回归源码：`runtime-tool-allowlist.test.ts`、`tool-registry-alias.test.ts`。覆盖权限隔离、真实分支刷新、变体复用与淘汰、投影替换、借用同一 runner 及关闭竞态；源码不代表已运行通过。
+
 ## 前台 Memory 写入移除路径豁免（2026-12-01）
 
 只改前台工具权限判定链路，工具 schema、描述、事件类型/字段、持久化与 UI/V4 投影不变。

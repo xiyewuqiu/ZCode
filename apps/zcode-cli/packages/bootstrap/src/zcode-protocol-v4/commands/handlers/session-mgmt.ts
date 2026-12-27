@@ -10,7 +10,7 @@ import { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
 import { inputIntentMetadata } from "../input-intent.js";
 import { commandAdmissionOf } from "../executor.js";
 import { startPromptTurn } from "../prompt-turn.js";
-import { requireRecord } from "../record-access.js";
+import { captureRecordOwner, requireRecord } from "../record-access.js";
 import type { V4CommandCoreHost } from "../types.js";
 import { applyRequestedSessionConfig } from "./model-config.js";
 import {
@@ -64,11 +64,12 @@ async function createSession(
     dynamicWorkflowEnabled: payload.dynamicWorkflowEnabled,
     dynamicWorkflowMode: payload.dynamicWorkflowMode,
   });
+  // 只能向本次创建的实例提交首输入；配置等待期间同名新 record 也不是这次草稿。
+  const record = requireRecord(host, sessionId);
+  const owner = captureRecordOwner(host, record);
   if (payload.worktreeCreation) {
     // 首轮持久化会话后、TurnStarted 之前落盘并投影（docs/git/worktree.md §6.6.4）。
-    requireRecord(host, sessionId).app.runtime.recordPendingWorktreeCreation(
-      payload.worktreeCreation,
-    );
+    owner.runtime.recordPendingWorktreeCreation(payload.worktreeCreation);
   }
   // createSession.config 消费——草稿态 UI 的先行选择（模型/思考深度/
   // 模式）在首发之前应用并补发事件，首条 turn 即用所选配置。必须在 firstInput 之前。

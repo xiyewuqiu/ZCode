@@ -497,12 +497,10 @@ export interface UsageStatsModelUsage {
   share: number;
 }
 
-// ── Prompt/KV 缓存观测（Wave 1.5，内部事件，不是 v4 协议字段）──────────
+// ── Prompt/KV 缓存观测（Wave 1.5，Runtime 事件和 v4 投影共用）──────────
 //
-// 描述「一次已完成的模型请求，可缓存前缀与 provider 上报的 cache_read / cache_write
-// 对得上吗」。协议投影若以后要展示冷缓存事件，必须显式新增字段并在 bootstrap 里做
-// 投影，不能把它塞进 `usage.contextWindow.cache`（那个 schema 是 strict 的，且属于
-// v4 协议）。
+// 描述一次已完成的模型请求的可缓存前缀与 provider 上报值。v4 在
+// usage.contextWindow.cacheObservation 投影，独立于严格的 cache 聚合字段。
 //
 // 归因规则（唯一口径在 core 的 `context/builder.ts` 指纹）：
 // - 指纹只覆盖真正的可缓存前缀：stable system（CLI 前缀 + 稳定主体）+ tools +
@@ -513,22 +511,25 @@ export interface UsageStatsModelUsage {
 // - `cacheMiss` 只在「前缀与上次一致（本应命中）但 cacheRead 为 0」时置位；首次
 //   请求或前缀变化后的 0 读取属于冷前缀的正常表现，不算 miss，避免误报。
 // - provider 完全没上报 cache 字段时，core 不产出观测（unknown，而不是 0）。
-export const zcodeModelCacheObservationSchema = z
+// 指纹是比较键，不能把空白指纹当成两个主请求前缀相同的证据，也不改写旧键。
+const cacheFingerprintSchema = z.string().min(1).refine((value) => value.trim() === value);
+const modelCacheObservationFieldsSchema = z
   .object({
     providerId: z.string(),
     modelId: z.string(),
     /** sha256 前 16 位；同一可缓存前缀稳定，system/tools/模型变化即变化。 */
-    fingerprint: z.string().min(1),
+    fingerprint: cacheFingerprintSchema,
     /** 上一次观测到的请求指纹；进程内首次观测时缺席。 */
-    previousFingerprint: z.string().min(1).optional(),
+    previousFingerprint: cacheFingerprintSchema.optional(),
     /** 与上一次观测相比指纹变了（首次观测按变化处理）。 */
     fingerprintChanged: z.boolean(),
     /** 指纹变了且本次确实有可缓存内容：本请求读的是冷前缀。 */
     coldSinceLastTurn: z.boolean(),
     /** stable system + tools + 最早消息的估算 token 数，即「本应被缓存的前缀」体量。 */
     expectedCacheableTokens: z.number().int().nonnegative(),
-    cacheReadTokens: z.number().int().nonnegative(),
-    cacheWriteTokens: z.number().int().nonnegative(),
+    // provider 只上报写入量时，缺失的读取量不能补 0，否则会误判同前缀未命中。
+    cacheReadTokens: z.number().int().nonnegative().optional(),
+    cacheWriteTokens: z.number().int().nonnegative().optional(),
     /** provider 是否上报了 cache 字段；false 时 core 不产出本观测。 */
     providerReportedCache: z.boolean(),
     /** 前缀与上次一致、有可缓存内容、但 cacheRead 为 0。 */
@@ -539,36 +540,57 @@ export const zcodeModelCacheObservationSchema = z
     toolCount: z.number().int().nonnegative(),
     prefixMessageCount: z.number().int().nonnegative(),
   })
-  .strict();
-
-export type ZCodeModelCacheObservation = z.infer<typeof zcodeModelCacheObservationSchema>;
+  .strict()
+  .refine(
+    (value) => value.providerReportedCache &&
+      (value.cacheReadTokens !== undefined || value.cacheWriteTokens !== undefined),
+    "Cache observation requires at least one reported cache counter",
+  )
+  // 前缀是否为空直接决定 cold/miss，估算总量必须与 Core 的三个分量一致，不能用实测值补齐。
+  .refine(
+    (value) => value.expectedCacheableTokens ===
+      value.stableSystemTokens + value.toolTokens + value.prefixMessageTokens,
+    "Cache prefix estimate must match its components",
+  );
 
 export type DeriveModelCacheObservationInput = Omit<
-  ZCodeModelCacheObservation,
+  z.infer<typeof modelCacheObservationFieldsSchema>,
   "fingerprintChanged" | "coldSinceLastTurn" | "cacheMiss"
 >;
 
-/**
- * 纯归因函数：只由「前缀指纹 + provider 上报值」推导三个布尔标记，方便单测与复用。
- * 不读时钟、不读全局状态。
- */
-export function deriveModelCacheObservation(
-  input: DeriveModelCacheObservationInput,
-): ZCodeModelCacheObservation {
+function cacheAttribution(input: DeriveModelCacheObservationInput) {
   const fingerprintChanged =
     input.previousFingerprint === undefined || input.previousFingerprint !== input.fingerprint;
   const coldSinceLastTurn = fingerprintChanged && input.expectedCacheableTokens > 0;
-  // 只有「本应命中却读到 0」才算 miss；冷前缀的 0 读取是正常重建，不重复报错。
+  // 只有「本应命中且显式读到 0」才算 miss；只上报写入量不能证明未命中。
   const cacheMiss =
-    !fingerprintChanged &&
-    input.providerReportedCache &&
-    input.expectedCacheableTokens > 0 &&
-    input.cacheReadTokens === 0;
+    !fingerprintChanged && input.expectedCacheableTokens > 0 && input.cacheReadTokens === 0;
 
-  return {
+  return { fingerprintChanged, coldSinceLastTurn, cacheMiss };
+}
+
+// 事件和 v4 快照共用派生规则；接收端只校验，不能替发送端重写归因。
+export const zcodeModelCacheObservationSchema = modelCacheObservationFieldsSchema.refine(
+  (value) => {
+    const flags = cacheAttribution(value);
+    return (
+      value.fingerprintChanged === flags.fingerprintChanged &&
+      value.coldSinceLastTurn === flags.coldSinceLastTurn &&
+      value.cacheMiss === flags.cacheMiss
+    );
+  },
+  "Cache observation must have consistent prefix attribution",
+);
+export type ZCodeModelCacheObservation = z.infer<typeof zcodeModelCacheObservationSchema>;
+
+/** 未上报或无效的观测不推进比较基线，也不能污染整帧会话投影。 */
+export function deriveModelCacheObservation(
+  input: DeriveModelCacheObservationInput,
+): ZCodeModelCacheObservation | undefined {
+  if (!input.providerReportedCache) return undefined;
+  const observation = modelCacheObservationFieldsSchema.safeParse({
     ...input,
-    fingerprintChanged,
-    coldSinceLastTurn,
-    cacheMiss,
-  };
+    ...cacheAttribution(input),
+  });
+  return observation.success ? observation.data : undefined;
 }

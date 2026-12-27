@@ -8,6 +8,7 @@ import {
   extractProcessSystemCode,
   type DatabaseStartupState,
 } from "@zcode/shared";
+import { logger } from "./logger.js";
 
 let localStorageReady = false;
 let quit: (() => void) | undefined;
@@ -21,13 +22,22 @@ export function onLocalDatabaseStartupReady(listener: () => void): void {
   else readyListeners.add(listener);
 }
 
-const windowBindings = new WeakMap<BrowserWindow, () => void>();
-const hostStartupIds = new WeakMap<UtilityProcess, string>();
+interface StartupBinding {
+  win: BrowserWindow;
+  child: UtilityProcess;
+  startupId: string;
+  dispose: () => void;
+}
+
+const windowBindings = new WeakMap<BrowserWindow, StartupBinding>();
+const hostBindings = new WeakMap<UtilityProcess, StartupBinding>();
 export function getDatabaseStartupPortPayload(
   child: UtilityProcess,
+  win?: BrowserWindow,
 ): { databaseStartupId: string } | undefined {
-  const databaseStartupId = hostStartupIds.get(child);
-  return databaseStartupId ? { databaseStartupId } : undefined;
+  const current = hostBindings.get(child);
+  if (!current || (win && current.win !== win) || windowBindings.get(current.win) !== current) return;
+  return { databaseStartupId: current.startupId };
 }
 
 export function bindDatabaseStartupRelay(
@@ -35,15 +45,25 @@ export function bindDatabaseStartupRelay(
   child: UtilityProcess,
   startupId = randomUUID(),
 ) {
-  // 同窗口重建 Host 时，旧监听不能继续重放 ready 或接收用户控制命令。
-  windowBindings.get(win)?.();
-  hostStartupIds.set(child, startupId);
+  // 重挂是可回滚的预绑定。不能先拆掉另一个活 Host 的控制面再试装新监听。
+  const previous = windowBindings.get(win);
+  if (hostBindings.has(child) || (previous && hostBindings.get(previous.child) === previous)) {
+    throw new Error("Database startup relay is already bound");
+  }
   let disposed = false;
   let latest: DatabaseStartupState | undefined;
   let exited = false;
+  const current = () => !disposed && windowBindings.get(win) === binding;
+  const canSend = () => current() && !win.isDestroyed() && !win.webContents.isDestroyed() &&
+    !win.webContents.isCrashed();
   const forward = (state: DatabaseStartupState) => {
-    if (!disposed && !win.isDestroyed() && !win.webContents.isDestroyed())
+    if (!canSend()) return;
+    try {
       win.webContents.send(InternalChannels.DatabaseStartupState, state);
+    } catch (error) {
+      // 页面退出与 send 可交错；保留镜像供新文档补取，不能打断 child 的其它退出监听。
+      logger.warn("[database-startup] renderer unavailable", error);
+    }
   };
   const applyState = (state: DatabaseStartupState) => {
     if (latest && state.startupId === latest.startupId && state.sequence <= latest.sequence) return;
@@ -56,11 +76,24 @@ export function bindDatabaseStartupRelay(
     }
   };
   const receive = (state: DatabaseStartupState) => {
-    if (disposed || exited || state.startupId !== startupId) return;
+    if (!current() || exited || state.startupId !== startupId) return;
     applyState(state);
   };
+  const sendControl = (control: ReturnType<typeof databaseStartupControlSchema.parse>) => {
+    if (!current() || exited || hostBindings.get(child) !== binding) return;
+    try {
+      child.postMessage({ type: HostMessageTypes.DatabaseStartupControl, control });
+    } catch (error) {
+      logger.warn("[database-startup] host control unavailable", error);
+    }
+  };
+  // 重挂时页面的首次 snapshot 可能早于绑定。交付端口时主动补齐同代镜像，不重跑初始化。
+  const replay = () => {
+    if (latest) forward(latest);
+    else sendControl({ action: "snapshot" });
+  };
   const control = (event: Electron.IpcMainEvent, raw: unknown) => {
-    if (disposed || event.sender !== win.webContents) return;
+    if (!canSend() || event.sender !== win.webContents || event.senderFrame !== event.sender.mainFrame) return;
     const result = databaseStartupControlSchema.safeParse(raw);
     if (!result.success) return;
     if (result.data.action === "exit") {
@@ -68,12 +101,13 @@ export function bindDatabaseStartupRelay(
       return;
     }
     if (result.data.action === "snapshot" && latest) forward(latest);
-    if (!exited)
-      child.postMessage({ type: HostMessageTypes.DatabaseStartupControl, control: result.data });
+    if (result.data.action === "retry" && result.data.attemptId !== latest?.attemptId) return;
+    sendControl(result.data);
   };
   const onExit = (code: number) => {
+    if (!current() || hostBindings.get(child) !== binding) return;
     exited = true;
-    hostStartupIds.delete(child);
+    hostBindings.delete(child);
     const handshakeReceived = Boolean(latest && latest.phase !== "starting");
     if (!latest) {
       const now = Date.now();
@@ -109,12 +143,23 @@ export function bindDatabaseStartupRelay(
     ipcMain.removeListener(InternalChannels.DatabaseStartupControl, control);
     win.removeListener("closed", dispose);
     child.removeListener("exit", onExit);
-    hostStartupIds.delete(child);
-    if (windowBindings.get(win) === dispose) windowBindings.delete(win);
+    if (hostBindings.get(child) === binding) hostBindings.delete(child);
+    if (windowBindings.get(win) === binding) windowBindings.delete(win);
   };
-  windowBindings.set(win, dispose);
-  ipcMain.on(InternalChannels.DatabaseStartupControl, control);
-  win.once("closed", dispose);
-  child.once("exit", onExit);
-  return { receive, startupId };
+  const binding: StartupBinding = { win, child, startupId, dispose };
+  try {
+    ipcMain.on(InternalChannels.DatabaseStartupControl, control);
+    win.once("closed", dispose);
+    child.once("exit", onExit);
+    if (disposed || windowBindings.get(win) !== previous || hostBindings.has(child)) {
+      throw new Error("Database startup binding changed during registration");
+    }
+    windowBindings.set(win, binding);
+    hostBindings.set(child, binding);
+    previous?.dispose();
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  return { receive, startupId, replay, dispose };
 }

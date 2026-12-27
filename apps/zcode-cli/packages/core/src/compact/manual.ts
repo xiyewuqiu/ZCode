@@ -62,9 +62,9 @@ export const COMPACT_PROMPT_TOO_LONG_USER_MESSAGE =
 export function getMessagesToSummarize(
   messages: readonly CompactModelMessage[],
 ): CompactModelMessage[] {
-  return messages
-    .filter((message) => !isContextPrefixMessage(message))
-    .map((message) => ({ ...message }));
+  // 前缀是连续区间，不能按内容从正文中间抽走 system 公告或形似 reminder 的工具结果。
+  const start = messages.findIndex((message) => !isContextPrefixMessage(message));
+  return start < 0 ? [] : messages.slice(start).map((message) => ({ ...message }));
 }
 
 export function hasEnoughMessagesToCompact(messages: readonly CompactModelMessage[]): boolean {

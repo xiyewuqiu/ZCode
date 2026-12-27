@@ -10,7 +10,11 @@ import { conversationTopic, type ConversationTransport } from "@/v4/transport.js
 
 export type SessionOpenKind = "cold" | "warm" | "keep_warm";
 import { logger } from "@/logger.js";
-import type { CommandsQueryParams, CommandsQueryResult } from "@zcode/shared/zcode-protocol-v4";
+import type {
+  CommandsQueryParams,
+  CommandsQueryResult,
+  ConversationSnapshot,
+} from "@zcode/shared/zcode-protocol-v4";
 
 /** pane 持有的租约；release 幂等。 */
 export interface SessionLease {
@@ -25,6 +29,8 @@ export interface SessionLease {
 
 export interface SessionDataLayerOptions {
   transport: ConversationTransport;
+  /** 稳定代理的物理连接由 registry 持有。null 表示 attachment 已失效，直连无需注入。 */
+  currentConnection?: () => AbortSignal | null;
   /** 引用归零后延迟退订窗口（ms），默认 30s。 */
   keepWarmMs?: number;
 }
@@ -52,6 +58,7 @@ function monotonicNow(): number {
 
 export class SessionDataLayer {
   private readonly transport: ConversationTransport;
+  private readonly currentConnection: SessionDataLayerOptions["currentConnection"];
   private readonly keepWarmMs: number;
   private readonly entries = new Map<string, SessionEntry>();
   // 行结构共享池跨 store 生命周期：keep-warm 过期冷打开的新 store 仍能复用被留住的旧行
@@ -62,6 +69,7 @@ export class SessionDataLayer {
 
   constructor(options: SessionDataLayerOptions) {
     this.transport = options.transport;
+    this.currentConnection = options.currentConnection;
     this.keepWarmMs = options.keepWarmMs ?? resolveSessionDataLayerKeepWarmMs();
     // 连接级单监听：按 topic 扇入到各 store（pane 间共享的正是这一条连接）。
     this.offFrame = this.transport.onFrame((frame, context) => {
@@ -99,7 +107,7 @@ export class SessionDataLayer {
     }
     logger.lifecycle.info("v4 session data lease acquired", {
       event: "v4.session_data.acquire",
-      keepWarm: entry.keepWarmTimer !== null,
+      keepWarm: openKind === "keep_warm",
       module: "ui.v4.session_data_layer",
       openKind,
       refCount: entry.refCount,
@@ -108,16 +116,17 @@ export class SessionDataLayer {
       topic,
     });
 
+    const leasedEntry = entry;
     let released = false;
     return {
       sessionId,
-      store: entry.store,
+      store: leasedEntry.store,
       openKind,
       startedAt,
       release: () => {
         if (released) return;
         released = true;
-        this.releaseEntry(topic);
+        this.releaseEntry(topic, leasedEntry);
       },
     };
   }
@@ -127,16 +136,50 @@ export class SessionDataLayer {
     return this.entries.size;
   }
 
-  /** renderer pending-command registry 的只读对账入口；仍复用本 layer 的同一 host connection。 */
-  queryCommands(params: CommandsQueryParams): Promise<CommandsQueryResult> {
-    return this.transport.queryCommands(params);
+  private get connection(): AbortSignal | null | undefined {
+    if (this.disposed) return null;
+    const signal = this.currentConnection?.();
+    return signal?.aborted ? null : signal;
   }
 
-  private releaseEntry(topic: string): void {
-    const entry = this.entries.get(topic);
-    if (!entry) return;
+  /** React effect 可能滞后于重挂或同名 entry 重建，旧画面不能替当前投影结算草稿。 */
+  isCurrentProjection(sessionId: string, subscriptionId: string, snapshot: ConversationSnapshot): boolean {
+    const state = this.entries.get(conversationTopic(sessionId))?.store.getState();
+    return this.connection !== null && state?.status === "live" && state.projectionReady === true &&
+      state.subscriptionId === subscriptionId && state.snapshot === snapshot && snapshot.sessionId === sessionId;
+  }
+
+  /** renderer pending-command registry 的只读对账入口；仍复用本 layer 的同一 host connection。 */
+  async queryCommands(params: CommandsQueryParams): Promise<CommandsQueryResult> {
+    // createSession 查询没有 topic，且 transport 返回到这里之间仍可换绑。
+    const connection = this.connection;
+    if (connection === null) throw new Error("fault.subscription.transportReplaced");
+    // transport 能拦截连接换代，但同一连接内的 forget / 重挂不会更换 transport。
+    // 草稿恢复允许尚未 acquire 的目标；不能拿新 entry 或复用的 subId 接受旧回包。
+    const owners = new Map<string, { store?: ConversationProjectionStore; generation?: number }>();
+    for (const { sessionId } of params.commands) {
+      if (sessionId === null) continue;
+      const topic = conversationTopic(sessionId);
+      if (owners.has(topic)) continue;
+      const store = this.entries.get(topic)?.store;
+      owners.set(topic, { store, generation: store?.subscriptionGeneration });
+    }
+    const result = await this.transport.queryCommands(params);
+    if (connection !== this.connection) throw new Error("fault.subscription.transportReplaced");
+    for (const [topic, owner] of owners) {
+      const store = this.entries.get(topic)?.store;
+      if (store !== owner.store || store?.subscriptionGeneration !== owner.generation) {
+        throw new Error("fault.subscription.notOwned");
+      }
+    }
+    return result;
+  }
+
+  private releaseEntry(topic: string, entry: SessionEntry): void {
+    // forget 后同名 topic 可以立即重建，旧 pane 的迟到 cleanup 只能释放原来的 entry。
+    if (this.disposed || this.entries.get(topic) !== entry) return;
     entry.refCount--;
-    if (entry.refCount > 0 || this.disposed) {
+    if (entry.refCount > 0) {
       logger.lifecycle.info("v4 session data lease released", {
         event: "v4.session_data.release",
         module: "ui.v4.session_data_layer",
@@ -147,7 +190,9 @@ export class SessionDataLayer {
       return;
     }
     // 关 pane ≠ 停 session：这里只是退订视图，session 在 CLI 里照跑。
-    entry.keepWarmTimer = setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (this.entries.get(topic) !== entry || entry.keepWarmTimer !== timer || entry.refCount !== 0) return;
+      entry.keepWarmTimer = null;
       this.entries.delete(topic);
       logger.lifecycle.info("v4 session data keep-warm expired", {
         event: "v4.session_data.keep_warm_expired",
@@ -158,6 +203,7 @@ export class SessionDataLayer {
       });
       void entry.store.close();
     }, this.keepWarmMs);
+    entry.keepWarmTimer = timer;
     logger.lifecycle.info("v4 session data lease released", {
       event: "v4.session_data.release",
       keepWarmMs: this.keepWarmMs,
@@ -172,9 +218,13 @@ export class SessionDataLayer {
   forget(sessionId: string): void {
     const topic = conversationTopic(sessionId);
     const entry = this.entries.get(topic);
-    if (entry?.keepWarmTimer) clearTimeout(entry.keepWarmTimer);
+    if (!entry) return;
     this.entries.delete(topic);
-    if (entry) void entry.store.close({ forget: true });
+    if (entry.keepWarmTimer !== null) {
+      clearTimeout(entry.keepWarmTimer);
+      entry.keepWarmTimer = null;
+    }
+    void entry.store.close({ forget: true });
   }
 
   /** 连接销毁时清场（window/workspace 卸载）。 */
@@ -188,13 +238,14 @@ export class SessionDataLayer {
     });
     this.disposed = true;
     this.offFrame();
-    for (const entry of this.entries.values()) {
+    for (const [topic, entry] of this.entries) {
+      this.entries.delete(topic);
       if (entry.keepWarmTimer !== null) {
         clearTimeout(entry.keepWarmTimer);
+        entry.keepWarmTimer = null;
       }
       void entry.store.close();
     }
-    this.entries.clear();
     logger.lifecycle.info("v4 session data layer dispose completed", {
       event: "v4.session_data.dispose.completed",
       module: "ui.v4.session_data_layer",

@@ -1,6 +1,7 @@
 import type { CreateAiSdkModelOptions } from "@zcode/adapters/model";
 import { ModelErrorCode, ModelProtocolError, type Model } from "@zcode/contracts";
 import {
+  createRegistryModelConfig,
   ModelConfig,
   ModelOptionSpecsConfig,
   ModelPropertiesConfig,
@@ -12,6 +13,13 @@ import {
 } from "@zcode/provider";
 import { describe, expect, it, vi } from "vitest";
 import { ApiProviderModelRuntime } from "../src/app/provider-registry-model-runtime.js";
+import {
+  completeAuxiliaryRegistryModelSelection,
+  getRegistryBackedModel,
+  listRegistryBackedModels,
+  resolveRegistryOwnedModelSelection,
+  resolveRegistryOwnedSelection,
+} from "../src/app/provider-registry-selection.js";
 import {
   createAccountProviderConfig,
   createApiKeyProviderConfig,
@@ -34,10 +42,9 @@ const properties = new ModelPropertiesConfig({
   supportsMidConversationSystem: true,
 });
 
-function modelConfig(): ModelConfig {
-  return new ModelConfig({
-    enabled: true,
-    visibility: "visible",
+function modelConfig(enabled = true) {
+  const config = new ModelConfig({
+    enabled,
     properties,
     optionSpecs: new ModelOptionSpecsConfig({
       reasoningLevel: {
@@ -50,6 +57,7 @@ function modelConfig(): ModelConfig {
       },
     }),
   });
+  return config;
 }
 
 function provider(
@@ -118,6 +126,49 @@ describe("ApiProviderModelRuntime", () => {
     expect(created[0]?.modelConfig).toBe(registry.getModel("api-provider", "model-a")?.config);
   });
 
+  it("各执行入口按完整身份取同一份生效能力，缺档位或同名供应商下架都不能借用另一个", () => {
+    const team = provider("team");
+    const personal = provider("personal");
+    const registry = new ProviderRegistry([team, personal]);
+    const { runtime, created } = captureRuntime(registry);
+    const target = { ...selection("personal"), options: { reasoningLevel: "low" } };
+    runtime.modelFactory({ selection: selection("team") });
+    runtime.modelFactory({ selection: target });
+    expect(created[0]?.modelConfig).toBe(team.models[0]!.config);
+    expect(created[1]?.modelConfig).toBe(personal.models[0]!.config);
+    expect(created[1]?.options?.reasoningLevel).toBe("low");
+    expect(() => runtime.modelFactory({ selection: getRegistryBackedModel(registry, target)!.ref }))
+      .toThrow("Reasoning level is required");
+    registry.replace([team], "remove personal");
+    expect(() => runtime.modelFactory({ selection: target })).toThrow("Provider: personal");
+    expect(created).toHaveLength(2);
+  });
+
+  it("已停用成员不能从列表、直接选型、旧字符串入口或执行工厂复活", () => {
+    const original = provider();
+    const disabled = createRegistryModelConfig(modelConfig().overlay(new ModelConfig({ enabled: false })));
+    if (!disabled.ok) throw new Error("停用用例需要完整的模型配置");
+    const registry = new ProviderRegistry([
+      { ...original, models: [{ modelId: "model-a", config: disabled.config }] },
+      provider("other"),
+    ]);
+    const { created, runtime } = captureRuntime(registry);
+    expect(listRegistryBackedModels(registry).map(({ ref }) => ref.providerId)).toEqual(["other"]);
+    expect(getRegistryBackedModel(registry, selection())).toBeUndefined();
+    expect(() => resolveRegistryOwnedModelSelection(registry, selection())).toThrow("不存在 Model");
+    expect(() =>
+      resolveRegistryOwnedSelection(registry, "api-provider/model-a", undefined, {
+        allowMissingReasoning: true,
+      }),
+    ).toThrow("不存在 Model");
+    expect(() => runtime.modelFactory({ selection: selection() })).toThrow("不存在 Model");
+    expect(() => completeAuxiliaryRegistryModelSelection(registry, selection())).toThrow("不存在 Model");
+    expect(() => runtime.modelFactory({
+      selection: { ...selection(), options: { reasoningLevel: "retired" } },
+    })).toThrow("不存在 Model");
+    expect(created).toEqual([]);
+  });
+
   it("Registry 更新只影响之后创建的 Model", () => {
     const first = provider();
     const registry = new ProviderRegistry([first]);
@@ -136,6 +187,41 @@ describe("ApiProviderModelRuntime", () => {
     runtime.modelFactory({ selection: selection() });
     expect(created[0]?.providerConfig).toBe(first.config);
     expect(created[1]?.providerConfig).toBe(second.config);
+  });
+
+  it("同身份刷新只替换后续模型的档位和能力，旧选择不可执行也不被改写", () => {
+    const original = provider();
+    const registry = new ProviderRegistry([original, provider("other")]);
+    const { runtime, created } = captureRuntime(registry);
+    const previous = selection();
+    const before = getRegistryBackedModel(registry, previous);
+    runtime.modelFactory({ selection: previous });
+    const updated = createRegistryModelConfig(modelConfig().overlay(new ModelConfig({
+      properties: new ModelPropertiesConfig({ contextWindow: 64_000, inputFormat: { supportsImage: false } }),
+      optionSpecs: new ModelOptionSpecsConfig({
+        reasoningLevel: { values: ["off", "deep"] },
+        maxOutputTokens: { max: 4_096 },
+      }),
+    })));
+    if (!updated.ok) throw new Error("更新用例需要完整的模型配置");
+    registry.replace([
+      { ...original, models: [{ modelId: previous.modelId, config: updated.config }] },
+      provider("other"),
+    ], "capability change");
+    expect(before).toMatchObject({ contextWindow: 200_000, reasoning: { defaultLevel: "high" } });
+    expect(created[0]?.modelConfig).toBe(original.models[0]!.config);
+    expect(getRegistryBackedModel(registry, previous)).toMatchObject({
+      contextWindow: 64_000, maxOutputTokens: 4_096, reasoning: { defaultLevel: "deep" },
+      properties: { inputFormat: { supportsImage: false, supportsVideo: true } },
+    });
+    expect(() => runtime.modelFactory({ selection: previous })).toThrow('Reasoning effort "high"');
+    const auxiliary = completeAuxiliaryRegistryModelSelection(registry, previous);
+    runtime.modelFactory({ selection: auxiliary });
+    expect(created).toHaveLength(2);
+    expect(created[1]?.modelConfig).toBe(updated.config);
+    expect(created[1]?.options?.reasoningLevel).toBe("off");
+    expect(previous.options.reasoningLevel).toBe("high");
+    expect(getRegistryBackedModel(registry, selection("other"))?.contextWindow).toBe(200_000);
   });
 
   it("Account Provider 直接传递账号访问配置", () => {
@@ -170,9 +256,26 @@ describe("ApiProviderModelRuntime", () => {
       }),
     );
     const source = { resolve: vi.fn() };
-    const { created, runtime } = captureRuntime(new ProviderRegistry([requestProvider]));
+    const registry = new ProviderRegistry([provider(), requestProvider]);
+    const internal = selection("request-provider");
+    // 隐藏项不能从 /model、增强器点查或工作流公开候选选入；执行授权仍能用精确身份创建。
+    expect(listRegistryBackedModels(registry).map((model) => model.ref.providerId)).toEqual([
+      "api-provider",
+    ]);
+    expect(getRegistryBackedModel(registry, internal)).toBeUndefined();
+    expect(() => completeAuxiliaryRegistryModelSelection(registry, internal)).toThrow(
+      "不存在 Provider: request-provider",
+    );
+    expect(resolveRegistryOwnedModelSelection(registry, internal)).toBeUndefined();
+    expect(resolveRegistryOwnedSelection(registry, "main", internal)).toBeUndefined();
+    expect(
+      resolveRegistryOwnedSelection(registry, "request-provider/model-a", undefined, {
+        allowMissingReasoning: true,
+      }),
+    ).toBeUndefined();
+    const { created, runtime } = captureRuntime(registry);
     runtime.modelFactory({
-      selection: selection("request-provider"),
+      selection: internal,
       requestDependencies: { requestAuth: { source } },
     });
     expect(created[0]?.requestDependencies?.requestAuth?.source).toBe(source);

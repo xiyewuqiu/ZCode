@@ -272,6 +272,34 @@ function makeAbortablePendingPromptApp() {
 }
 
 describe("v4 原生 sendText", () => {
+  it("guide 只向原轮提交；附件映射期间换轮不能引导新轮", async () => {
+    let turnId = "old";
+    const app = makeApp({ runtime: { getActiveTurnInfo: () => ({ turnId, steerable: true }) } });
+    const executor = new V4CommandExecutor(makeHost(makeRecord({ app }), {
+      getInputRoutingMode: () => "guide",
+    }));
+    const pending = executor.execute(envelope("sendText", { text: "guide" }));
+    turnId = "next";
+    await expect(pending).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(app.sendInput).not.toHaveBeenCalled();
+    await executor.execute(envelope("sendText", { text: "next guide" }));
+    expect(app.sendInput).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      expectedTurnId: "next", queueDelivery: "guide",
+    }));
+  });
+
+  it("held 清空期间 app 换绑，不清新实例的临时凭据或重投旧输入", async () => {
+    const next = makeApp();
+    const record = makeRecord();
+    record.app = makeApp({ clearQueueItems: async () => { record.app = next as never; } }) as never;
+    const clearQueuedTurnExecutions = vi.fn();
+    const host = makeHost(record, { getInputRoutingMode: () => "choice", clearQueuedTurnExecutions });
+    await expect(new V4CommandExecutor(host).execute(envelope("sendText", {
+      text: "old", heldQueueDisposition: "clearQueueAndSend",
+    }))).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(clearQueuedTurnExecutions).not.toHaveBeenCalled();
+    expect(next.sendInput).not.toHaveBeenCalled();
+  });
   it("旧发送端 admission 保留 runtime 的稀疏 Session Selection，不回填 effective thought", async () => {
     let capturedOptions: SendInputOptions | undefined;
     const app = makeApp({
@@ -2055,6 +2083,29 @@ describe("v4 原生 stop", () => {
       runtimeStopKind: "stopped",
       sessionId: "s1",
     });
+  });
+
+  it("已取消的外层执行不因第二条 Stop 再次暂停目标", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const app = makeApp({ readTarget: vi.fn().mockResolvedValue({ status: "active" }) });
+    const record = makeRecord({ app, activeAbortController: controller });
+    await expect(new V4CommandExecutor(makeHost(record)).execute(envelope("stop", {})))
+      .rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(app.updateTargetStatus).not.toHaveBeenCalled();
+  });
+
+  it("旧 Stop 在读取目标期间换轮，不得暂停或中断新执行", async () => {
+    const next = new AbortController();
+    const readTarget = Promise.withResolvers<{ targetID: string; status: "active" }>();
+    const app = makeApp({ readTarget: vi.fn().mockReturnValue(readTarget.promise) });
+    const record = makeRecord({ app, activeAbortController: new AbortController() });
+    const pending = new V4CommandExecutor(makeHost(record)).execute(envelope("stop", {}));
+    record.activeAbortController = next;
+    readTarget.resolve({ targetID: "goal", status: "active" });
+    await pending;
+    expect(next.signal.aborted).toBe(false);
+    expect(app.updateTargetStatus).not.toHaveBeenCalled();
   });
 
   it("迟到 Stop 的 execution id 已变化：返回 noop，且不误杀新执行", async () => {

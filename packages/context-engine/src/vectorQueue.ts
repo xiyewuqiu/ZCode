@@ -1,467 +1,364 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { mapLimit, yieldToEventLoop } from "./async.js";
 import type {
   ContextEmbeddingProvider,
   ContextEngineLogger,
   ContextFileSummaryEnricher,
 } from "./contract.js";
-import { sanitizeContextTextInput } from "./embeddingClient.js";
+import {
+  chunkEmbeddingText,
+  EmbeddingResponseError,
+  packEmbeddingBatches,
+  sanitizeContextTextInput,
+  snapshotEmbeddingBatch,
+  withModelTimeout,
+} from "./embeddingClient.js";
 import {
   ensureStructuralFileSummaries,
+  isRateLimitError,
   processFileSummaryEnrichmentQueue,
 } from "./fileSummaryQueue.js";
-import { quantizeVector } from "./quantizedVectors.js";
+import { quantizeVector, type QuantizedVectorPayload } from "./quantizedVectors.js";
 import {
+  listPendingFileVectorIds,
   listPendingFileVectors,
+  listPendingVectorChunkIds,
   listPendingVectorChunks,
-  type PendingVectorChunkRow,
 } from "./sqliteQueries.js";
 import type { ContextSqliteStore } from "./sqliteStore.js";
 
 const VECTOR_BATCH_SIZE = 24;
 const VECTOR_CONCURRENCY = 4;
+// 与内置 HTTP provider 的整批请求预算一致，后台索引不套用交互查询的短时限。
+const BACKGROUND_EMBED_TIMEOUT_MS = 25_000;
 const MAX_EMBED_TEXT_CHARS = 12_000;
-const MAX_BATCH_EMBED_CHARS = 64_000;
 const FALLBACK_COMPACT_EMBED_CHARS = 6_000;
 const MAX_ENRICH_ROUNDS_PER_CYCLE = 6;
-const ENRICH_INITIAL_DELAY_MS = 1_200;
-const ENRICH_ROUND_INTERVAL_MS = 250;
 const WAL_CHECKPOINT_INTERVAL_ROUNDS = 20;
 const TRANSIENT_BACKOFF_MS = [1_000, 2_500, 5_000] as const;
-/** 重试预算耗尽后的批量冷却；与 file summary 侧同一套退避思路。 */
 const VECTOR_RATE_LIMIT_COOLDOWN_MS = 60_000;
 const VECTOR_RATE_LIMIT_MAX_COOLDOWN_MS = 5 * 60_000;
-const vectorCooldownUntilByStore = new WeakMap<ContextSqliteStore, number>();
-const vectorCooldownStreakByStore = new WeakMap<ContextSqliteStore, number>();
 
-function formatChunkEmbeddingText(
-  chunk: PendingVectorChunkRow,
-  maxChars = MAX_EMBED_TEXT_CHARS,
-): string {
-  const headerParts: string[] = [
-    `File: ${chunk.filePath}${chunk.language ? ` (${chunk.language})` : ""}`,
-  ];
-  if (chunk.imports.length > 0) {
-    headerParts.push(`Imports: ${chunk.imports.slice(0, 8).join(", ")}`);
-  }
-  if (chunk.fileSummary) {
-    const firstSummaryLine = chunk.fileSummary
-      .split(/\r?\n/u)
-      .find((line) => line.trim() && !line.startsWith("File:"));
-    if (firstSummaryLine) {
-      headerParts.push(`Context: ${firstSummaryLine.slice(0, 180)}`);
-    }
-  }
-  if (chunk.symbolName || chunk.signature) {
-    const kindPrefix = chunk.kind ? `${chunk.kind} ` : "";
-    const sigPart = chunk.signature ? ` — ${chunk.signature.slice(0, 180)}` : "";
-    headerParts.push(`Symbol: ${kindPrefix}${chunk.symbolName ?? ""}${sigPart}`);
-  }
-  const combined = `${headerParts.join("\n")}\n${chunk.content}`;
-  return sanitizeContextTextInput(combined, maxChars);
+interface VectorQueueInput {
+  store: ContextSqliteStore;
+  workspacePath: string;
+  getProvider: () => ContextEmbeddingProvider | null;
+  fileSummaryEnricher?: ContextFileSummaryEnricher | null;
+  isContextualSummariesEnabled?: () => boolean;
+  isDisposed: () => boolean;
+  signal: AbortSignal;
+  logger: ContextEngineLogger;
+  onBatchCommitted: () => void;
 }
 
-function packTextBatches<T>(
-  items: readonly T[],
-  getText: (item: T) => string,
-  maxItems: number,
-  maxTotalChars: number,
-): Array<Array<{ item: T; text: string }>> {
-  const batches: Array<Array<{ item: T; text: string }>> = [];
-  let current: Array<{ item: T; text: string }> = [];
-  let currentChars = 0;
-
-  for (const item of items) {
-    const text = getText(item);
-    if (!text) continue;
-    if (
-      current.length > 0 &&
-      (current.length >= maxItems || currentChars + text.length > maxTotalChars)
-    ) {
-      batches.push(current);
-      current = [];
-      currentChars = 0;
-    }
-    current.push({ item, text });
-    currentChars += text.length;
-  }
-  if (current.length > 0) {
-    batches.push(current);
-  }
-  return batches;
+interface VectorRun extends VectorQueueInput {
+  provider: ContextEmbeddingProvider;
+  targetModelKey: string;
+  isStopped: () => boolean;
+  attemptedFiles: Map<string, string>;
+  dimensions: number | undefined;
+  warnedAboutPayload?: boolean;
 }
 
-function isNonRecoverableAuthError(error: unknown): boolean {
+// 文件和切片用的是同一上游；一次故障只计一次退避，不把旧模型的冷却带给新模型。
+const vectorCooldownByStore = new WeakMap<
+  ContextSqliteStore,
+  { provider: WeakRef<ContextEmbeddingProvider>; modelKey: string; until: number; streak: number }
+>();
+
+function cooldownFor(run: VectorRun) {
+  const cooldown = vectorCooldownByStore.get(run.store);
+  // 仅更新凭据也会重建 provider，但不能让旧请求的 401 阻止新凭据生效。
+  return cooldown?.modelKey === run.targetModelKey && cooldown.provider.deref() === run.provider
+    ? cooldown : undefined;
+}
+
+function isCoolingDown(run: VectorRun): boolean {
+  return Date.now() < (cooldownFor(run)?.until ?? 0);
+}
+
+function pauseVectorBatches(run: VectorRun, error: unknown): void {
+  if (run.isStopped() || isCoolingDown(run)) return;
+  const streak = (cooldownFor(run)?.streak ?? 0) + 1;
+  const cooldownMs = Math.min(
+    VECTOR_RATE_LIMIT_COOLDOWN_MS * 2 ** (streak - 1),
+    VECTOR_RATE_LIMIT_MAX_COOLDOWN_MS,
+  );
+  vectorCooldownByStore.set(run.store, {
+    provider: new WeakRef(run.provider),
+    modelKey: run.targetModelKey,
+    until: Date.now() + cooldownMs,
+    streak,
+  });
+  const details = {
+    cooldownMs,
+    streak,
+    error: error instanceof Error ? error.message : String(error),
+  };
+  if (streak === 1) run.logger.warn("context-engine: vector batches paused", details);
+  else run.logger.debug("context-engine: vector batches still paused", details);
+}
+
+function isProviderFailure(error: unknown): boolean {
+  if (error instanceof EmbeddingResponseError || isRateLimitError(error)) return true;
+  if (error instanceof Error && error.name === "TimeoutError") return true;
   const msg = error instanceof Error ? error.message : String(error);
-  return /\bHTTP (?:401|403)\b/u.test(msg);
+  // 模型名、鉴权或维度配置有误时拆单毫无意义，尤其不能把网关的一次 400 放大成全仓请求。
+  return /\bHTTP\s+(?:401|403|404|405)\b/iu.test(msg) ||
+    /\b(?:model[_ -]?not[_ -]?found|invalid[_ -]?(?:api[_ -]?key|model)|unsupported[_ -]?model|model does not exist)\b/iu.test(msg);
 }
 
 function isDeterministicPayloadError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
-  return /\bHTTP (?:400|413|422)\b/u.test(msg);
+  // 有的网关用 400 携带并发限额。此时拆成单条只会把一次限流放大成整批请求。
+  return /\bHTTP\s+(?:400|413|422)\b/iu.test(msg) && !isProviderFailure(error);
 }
 
 async function waitBackoff(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return;
   try {
     await delay(ms, undefined, { signal });
-  } catch {
-    // 取消中断时直接返回
+  } catch (error) {
+    if (!signal.aborted) throw error;
   }
+}
+
+async function embedDocuments(
+  run: VectorRun,
+  texts: readonly string[],
+): Promise<Float32Array[]> {
+  // 只包住模型请求，避免阻塞 dispose。自定义 provider 收到独立数组，不能改掉
+  // 本地批次的预期条数或失败后逐条重发的输入；写入前由调用者在模型 catch 外复核库代。
+  const vectors = await withModelTimeout(BACKGROUND_EMBED_TIMEOUT_MS, run.signal, (signal) =>
+    run.provider.embed([...texts], "document", signal),
+  );
+  run.signal.throwIfAborted();
+  // auto 维度也必须在同一轮文件、切片和逐条回退之间一致，否则补算计数会包含无法检索的行。
+  const owned = snapshotEmbeddingBatch(vectors, texts.length, run.dimensions);
+  run.dimensions ??= owned[0]!.length;
+  return owned;
+}
+
+async function embedIndividually(
+  run: VectorRun,
+  texts: readonly string[],
+): Promise<Array<Float32Array | null> | null> {
+  // 文件摘要和切片都可能包含单条非法输入。保留失败槽位，避免后一条向量错配到前一行。
+  const singles: Array<Float32Array | null> = [];
+  for (const text of texts) {
+    if (run.isStopped() || isCoolingDown(run)) break;
+    const compact = sanitizeContextTextInput(text, FALLBACK_COMPACT_EMBED_CHARS);
+    // 同包某一条过长时，先按原文隔离，不能把其余正常切片也截半后当作完整向量缓存。
+    // 单条请求已失败过，只有确实能压缩时才允许再发一次。
+    const attempts = texts.length > 1 ? [text] : [];
+    if (compact && compact !== text) attempts.push(compact);
+    let vector: Float32Array | null = null;
+    for (const candidate of attempts) {
+      if (run.isStopped() || isCoolingDown(run)) break;
+      try {
+        vector = (await embedDocuments(run, [candidate]))[0]!;
+        break;
+      } catch (error) {
+        if (run.isStopped()) return null;
+        if (!isDeterministicPayloadError(error)) {
+          pauseVectorBatches(run, error);
+          break;
+        }
+      }
+    }
+    singles.push(vector);
+  }
+  return singles;
 }
 
 async function embedWithRetry(
-  provider: ContextEmbeddingProvider,
+  run: VectorRun,
   texts: readonly string[],
-  signal: AbortSignal,
-): Promise<Float32Array[]> {
-  let lastError: unknown;
-  for (let attempt = 0; attempt <= TRANSIENT_BACKOFF_MS.length; attempt += 1) {
-    if (signal.aborted) {
-      throw new Error("aborted");
-    }
+): Promise<Array<Float32Array | null> | null> {
+  for (let attempt = 0; !run.isStopped() && !isCoolingDown(run); attempt += 1) {
     try {
-      return await provider.embed(texts, "document", signal);
+      return await embedDocuments(run, texts);
     } catch (error) {
-      lastError = error;
-      if (
-        signal.aborted ||
-        isNonRecoverableAuthError(error) ||
-        isDeterministicPayloadError(error)
-      ) {
-        throw error;
-      }
-      const waitMs = TRANSIENT_BACKOFF_MS[attempt];
-      if (waitMs === undefined) break;
-      await waitBackoff(waitMs, signal);
-    }
-  }
-  throw lastError;
-}
-
-async function embedPendingFileVectors(input: {
-  store: ContextSqliteStore;
-  provider: ContextEmbeddingProvider;
-  targetModelKey: string;
-  isDisposed: () => boolean;
-  signal: AbortSignal;
-  logger: ContextEngineLogger;
-  onBatchCommitted: () => void;
-}): Promise<boolean> {
-  // 上一轮限流后仍在冷却期内则整轮跳过，避免紧接着重撞上游。
-  if (Date.now() < (vectorCooldownUntilByStore.get(input.store) ?? 0)) {
-    return false;
-  }
-  let embeddedAny = false;
-  while (!input.isDisposed() && !input.signal.aborted) {
-    const batch = listPendingFileVectors(input.store, input.targetModelKey, VECTOR_BATCH_SIZE);
-    if (batch.length === 0) break;
-
-    let embeddings: Float32Array[];
-    try {
-      embeddings = await embedWithRetry(
-        input.provider,
-        batch.map((item) => sanitizeContextTextInput(item.summary, MAX_EMBED_TEXT_CHARS)),
-        input.signal,
-      );
-    } catch (error) {
-      if (!input.signal.aborted) {
-        // 修复原因：重试预算耗尽后原先直接 return，但调用方会立刻再次进入本函数，
-        // 于是在上游持续限流时形成「重试→失败→立刻重试」的紧密循环。实测用户日志里
-        // 两天出现 12 次分批降级 + 9 次批量暂停，全是同一个限流窗口内的重复挣扎。
-        // 这里记录一段冷却时间，让下一轮先等而不是立刻重撞。
-        const streak = (vectorCooldownStreakByStore.get(input.store) ?? 0) + 1;
-        vectorCooldownStreakByStore.set(input.store, streak);
-        const cooldownMs = Math.min(
-          VECTOR_RATE_LIMIT_COOLDOWN_MS * 2 ** (streak - 1),
-          VECTOR_RATE_LIMIT_MAX_COOLDOWN_MS,
-        );
-        vectorCooldownUntilByStore.set(input.store, Date.now() + cooldownMs);
-        // 只在首次限流时 warn，连续限流是同一次故障的延续。
-        if (streak === 1) {
-          input.logger.warn("context-engine: file vector batch paused", {
-            cooldownMs,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        } else {
-          input.logger.debug("context-engine: file vector batch still paused", {
-            cooldownMs,
-            streak,
+      if (run.isStopped() || isCoolingDown(run)) return null;
+      if (isDeterministicPayloadError(error)) {
+        if (!run.warnedAboutPayload) {
+          run.warnedAboutPayload = true;
+          run.logger.warn("context-engine: isolating invalid embedding inputs", {
             error: error instanceof Error ? error.message : String(error),
           });
         }
+        return embedIndividually(run, texts);
       }
-      return embeddedAny;
+      const waitMs = TRANSIENT_BACKOFF_MS[attempt];
+      // 超时只代表本地停止等待，不能让忽略信号的请求在重试中越积越多。
+      if (waitMs === undefined || isProviderFailure(error)) {
+        pauseVectorBatches(run, error);
+        return null;
+      }
+      await waitBackoff(waitMs, run.signal);
     }
-    if (input.isDisposed() || input.signal.aborted) return embeddedAny;
-
-    const toWrite: Array<{
-      filePath: string;
-      summaryHash: string;
-      dims: number;
-      scale: number;
-      binary: Uint8Array;
-      int8: Uint8Array;
-    }> = [];
-    for (let i = 0; i < batch.length; i += 1) {
-      const vec = embeddings[i];
-      const row = batch[i]!;
-      if (!vec || vec.length === 0) continue;
-      const q = quantizeVector(vec);
-      toWrite.push({
-        filePath: row.filePath,
-        summaryHash: row.summaryHash,
-        dims: q.dims,
-        scale: q.scale,
-        binary: q.binary,
-        int8: q.int8,
-      });
-    }
-    if (toWrite.length === 0) break;
-    input.store.upsertFileVectorsInTransaction(input.targetModelKey, toWrite);
-    embeddedAny = true;
-    input.onBatchCommitted();
-    // 成功写下这批说明上游已恢复，退避计数清零。
-    vectorCooldownStreakByStore.delete(input.store);
   }
-  return embeddedAny;
+  return null;
 }
 
-async function runEnrichmentMicroPass(input: {
-  store: ContextSqliteStore;
-  workspacePath: string;
-  getProvider: () => ContextEmbeddingProvider | null;
-  targetModelKey: string;
-  fileSummaryEnricher?: ContextFileSummaryEnricher | null;
-  isContextualSummariesEnabled?: () => boolean;
-  isDisposed: () => boolean;
-  signal: AbortSignal;
-  logger: ContextEngineLogger;
-  onBatchCommitted: () => void;
-}): Promise<{ enrichedCount: number; rateLimited: boolean }> {
-  if (
-    !input.fileSummaryEnricher ||
-    !input.isContextualSummariesEnabled?.() ||
-    input.isDisposed() ||
-    input.signal.aborted
-  ) {
-    return { enrichedCount: 0, rateLimited: false };
-  }
-  const { enrichedCount, rateLimited } = await processFileSummaryEnrichmentQueue({
-    store: input.store,
-    workspacePath: input.workspacePath,
-    enricher: input.fileSummaryEnricher,
-    isEnabled: () => Boolean(input.isContextualSummariesEnabled?.()),
-    isDisposed: input.isDisposed,
-    signal: input.signal,
-    logger: input.logger,
-    onBatchCommitted: input.onBatchCommitted,
+function notifyCommitted(run: VectorRun): void {
+  if (run.isStopped()) return;
+  // 并发批次迟到的成功不能清空另一批刚设置的冷却。
+  if (!isCoolingDown(run)) vectorCooldownByStore.delete(run.store);
+  run.onBatchCommitted();
+}
+
+async function embedPage<T>(
+  run: VectorRun,
+  rows: readonly T[],
+  concurrency: number,
+  getText: (row: T) => string,
+  commit: (entries: Array<T & QuantizedVectorPayload>, current: () => boolean) => number,
+): Promise<void> {
+  const batches = packEmbeddingBatches(rows, getText, VECTOR_BATCH_SIZE);
+  const pending: Array<T & QuantizedVectorPayload> = [];
+  await mapLimit(batches, concurrency, async (batch) => {
+    const vectors = await embedWithRetry(run, batch.map(({ text }) => text));
+    if (!vectors || run.isStopped()) return null;
+    for (const [index, { item }] of batch.entries()) {
+      const vector = vectors[index];
+      if (vector) pending.push({ ...item, ...quantizeVector(vector) });
+    }
+    // 同时完成的网络包合并为一次有界事务和一次进度通知；只让出一个微任务，
+    // 不等慢包，不跨 await 持有写锁。取消或整批被另一端抢先补齐时不报假进度。
+    await Promise.resolve();
+    if (!pending.length || run.isStopped()) return null;
+    const written = commit(pending.splice(0), () => !run.isStopped());
+    if (written > 0) notifyCommitted(run);
+    return written;
   });
-  const currentProvider = input.getProvider();
-  if (
-    enrichedCount > 0 &&
-    currentProvider &&
-    currentProvider.modelKey === input.targetModelKey &&
-    !input.isDisposed() &&
-    !input.signal.aborted
-  ) {
-    await embedPendingFileVectors({
-      store: input.store,
-      provider: currentProvider,
-      targetModelKey: input.targetModelKey,
-      isDisposed: input.isDisposed,
-      signal: input.signal,
-      logger: input.logger,
-      onBatchCommitted: input.onBatchCommitted,
-    });
-  }
-  return { enrichedCount, rateLimited };
 }
 
-async function runBackgroundEnrichmentLoop(input: {
-  store: ContextSqliteStore;
-  workspacePath: string;
-  getProvider: () => ContextEmbeddingProvider | null;
-  targetModelKey: string;
-  fileSummaryEnricher?: ContextFileSummaryEnricher | null;
-  isContextualSummariesEnabled?: () => boolean;
-  isDisposed: () => boolean;
-  signal: AbortSignal;
-  logger: ContextEngineLogger;
-  onBatchCommitted: () => void;
-}): Promise<void> {
-  if (
-    !input.fileSummaryEnricher ||
-    !input.isContextualSummariesEnabled?.() ||
-    input.isDisposed() ||
-    input.signal.aborted
-  ) {
+async function embedPendingFileVectors(run: VectorRun, concurrency: number): Promise<void> {
+  if (run.isStopped() || isCoolingDown(run)) return;
+  const ids = listPendingFileVectorIds(run.store, run.targetModelKey);
+  const pageSize = VECTOR_BATCH_SIZE * concurrency;
+  for (let start = 0; start < ids.length; start += pageSize) {
+    if (run.isStopped() || isCoolingDown(run)) return;
+    const rows = listPendingFileVectors(run.store, run.targetModelKey, ids.slice(start, start + pageSize))
+      .filter((row) => run.attemptedFiles.get(row.filePath) !== row.summaryHash);
+    for (const row of rows) run.attemptedFiles.set(row.filePath, row.summaryHash);
+    await embedPage(run, rows, concurrency,
+      (row) => sanitizeContextTextInput(row.summary, MAX_EMBED_TEXT_CHARS),
+      (entries, current) => run.store.upsertFileVectorsInTransaction(run.targetModelKey, entries, current),
+    );
+    // 空页也要让出事件循环：另一连接可能已补齐大批行，但不能因此漏掉后面的缺口。
+    if (!run.isStopped() && start + pageSize < ids.length) await yieldToEventLoop();
+  }
+}
+
+async function runBackgroundEnrichmentLoop(run: VectorRun): Promise<void> {
+  const isEnabled = () => Boolean(run.isContextualSummariesEnabled?.());
+  if (run.isStopped() || !run.fileSummaryEnricher || !isEnabled()) return;
+
+  const attempted = new Map<string, string>();
+  for (let round = 0; round < MAX_ENRICH_ROUNDS_PER_CYCLE; round += 1) {
+    if (run.isStopped() || !isEnabled()) return;
+    const { enrichedCount, rateLimited, timedOut } = await processFileSummaryEnrichmentQueue({
+      ...run,
+      attempted,
+      enricher: run.fileSummaryEnricher,
+      isEnabled,
+      isDisposed: run.isStopped,
+    });
+    if (run.isStopped() || !isEnabled() || enrichedCount === 0) return;
+    await embedPendingFileVectors(run, 1);
+    if (run.isStopped() || !isEnabled() || rateLimited || timedOut) return;
+  }
+}
+
+async function runChunkVectors(run: VectorRun, concurrency: number): Promise<void> {
+  if (run.isStopped() || isCoolingDown(run)) return;
+  const ids = listPendingVectorChunkIds(run.store, run.targetModelKey);
+  const pageSize = VECTOR_BATCH_SIZE * concurrency;
+  let chunkRounds = 0;
+  for (let start = 0; start < ids.length; start += pageSize) {
+    if (run.isStopped() || isCoolingDown(run)) return;
+    const rows = listPendingVectorChunks(run.store, run.targetModelKey, ids.slice(start, start + pageSize));
+    await embedPage(run, rows, concurrency,
+      (row) => chunkEmbeddingText(row.filePath, row.content),
+      (entries, current) => run.store.upsertVectorsInTransaction(
+        run.targetModelKey,
+        entries.map(({ id, contentHash, dims, scale, binary, int8 }) => ({
+          chunkId: id, contentHash, dims, scale, binary, int8,
+        })),
+        current,
+      ),
+    );
+    if (run.isStopped()) return;
+    if (++chunkRounds % WAL_CHECKPOINT_INTERVAL_ROUNDS === 0) run.store.checkpointWal("PASSIVE");
+    if (!rows.length) await yieldToEventLoop();
+  }
+}
+
+async function releaseQueueOnAbort(
+  work: Promise<void>,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted) {
+    // 让调用方立即归还 owner；迟到工作仍由自身的 isStopped/事务 guard 收尾，不能丢掉拒绝。
+    void work.catch(() => undefined);
     return;
   }
 
-  // 启动后短暂停顿，让首轮确定性向量、文件索引与用户即时消息优先拿到网关并发额度。
-  await waitBackoff(ENRICH_INITIAL_DELAY_MS, input.signal);
-
-  for (let round = 0; round < MAX_ENRICH_ROUNDS_PER_CYCLE; round += 1) {
-    if (input.isDisposed() || input.signal.aborted) break;
-    const activeProvider = input.getProvider();
-    if (!activeProvider || activeProvider.modelKey !== input.targetModelKey) break;
-
-    const { enrichedCount, rateLimited } = await runEnrichmentMicroPass(input);
-    if (rateLimited || enrichedCount === 0) break;
-
-    if (round + 1 < MAX_ENRICH_ROUNDS_PER_CYCLE) {
-      await waitBackoff(ENRICH_ROUND_INTERVAL_MS, input.signal);
-    }
+  const released = Promise.withResolvers<void>();
+  const onAbort = () => released.resolve();
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    await Promise.race([work, released.promise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    // race 在取消分支已经放行，但不能留下无观察的队列拒绝。
+    void work.catch(() => undefined);
   }
 }
 
-/**
- * 异步增量双粒度向量化管线（文件摘要粗粒度 + 富元数据 AST 切片细粒度）：
- *
- * 1. 先以确定性结构摘要快速建好 `file_vectors`，几秒内启用文件级架构语义召回；
- * 2. 切片向量化（4 路并发 + 64K 字符包）全速直通，不再被 AI 摘要同步阻塞；
- * 3. AI 双语职责摘要在独立并行低并发后台循环（concurrency=1 + 429 熔断冷却）运行，
- *    产出批后异步重刷 `file_vectors`，与切片流与聊天主路径互不干扰。
- */
-export async function processVectorQueue(input: {
-  store: ContextSqliteStore;
-  workspacePath: string;
-  getProvider: () => ContextEmbeddingProvider | null;
-  fileSummaryEnricher?: ContextFileSummaryEnricher | null;
-  isContextualSummariesEnabled?: () => boolean;
-  isDisposed: () => boolean;
-  signal: AbortSignal;
-  logger: ContextEngineLogger;
-  onBatchCommitted: () => void;
-}): Promise<void> {
-  ensureStructuralFileSummaries(input.store, input.isDisposed);
+async function runVectorQueue(input: VectorQueueInput): Promise<void> {
+  if (input.signal.aborted || input.isDisposed()) return;
+  const provider = input.getProvider();
+  const targetModelKey = provider?.modelKey;
+  const dimensions = provider?.dimensions;
+  const stopSiblings = new AbortController();
+  const signal = AbortSignal.any([input.signal, stopSiblings.signal]);
+  // 与检索侧对齐：固定请求实例、原始键和配置维度。配置代信号还负责区分 A → B → A；
+  // 自定义 provider 就地换键或维度时，也不能给前一批写回、设置冷却或发布进度。
+  const isStopped = () =>
+    signal.aborted || input.isDisposed() || input.getProvider() !== provider ||
+    provider?.modelKey !== targetModelKey || provider?.dimensions !== dimensions;
+  ensureStructuralFileSummaries(input.store, isStopped);
+  if (
+    !provider || typeof targetModelKey !== "string" || !targetModelKey.trim() ||
+    (dimensions !== undefined && (!Number.isSafeInteger(dimensions) || dimensions <= 0)) || isStopped()
+  ) return;
 
-  const initialProvider = input.getProvider();
-  if (!initialProvider) return;
-  const targetModelKey = initialProvider.modelKey;
-
-  await embedPendingFileVectors({
-    store: input.store,
-    provider: initialProvider,
-    targetModelKey,
-    isDisposed: input.isDisposed,
-    signal: input.signal,
-    logger: input.logger,
-    onBatchCommitted: input.onBatchCommitted,
-  });
-
-  const runChunkVectors = async (): Promise<void> => {
-    const skippedChunkIds = new Set<string>();
-    let chunkRounds = 0;
-    let loggedBatchWarn = false;
-
-    while (!input.isDisposed() && !input.signal.aborted) {
-      const activeProvider = input.getProvider();
-      if (!activeProvider || activeProvider.modelKey !== targetModelKey) return;
-
-      const roundRows = listPendingVectorChunks(
-        input.store,
-        targetModelKey,
-        VECTOR_BATCH_SIZE * VECTOR_CONCURRENCY,
-        skippedChunkIds,
-      );
-      if (roundRows.length === 0) break;
-
-      const batches = packTextBatches(
-        roundRows,
-        (row) => formatChunkEmbeddingText(row),
-        VECTOR_BATCH_SIZE,
-        MAX_BATCH_EMBED_CHARS,
-      ).map((packed) => packed.map((p) => p.item));
-      if (batches.length === 0) break;
-
-      const batchResults = await Promise.all(
-        batches.map(async (batch) => {
-          const texts = batch.map((row) => formatChunkEmbeddingText(row));
-          try {
-            const embeddings = await embedWithRetry(activeProvider, texts, input.signal);
-            return { batch, embeddings, authFailed: false };
-          } catch (error) {
-            if (input.signal.aborted) return { batch, embeddings: null, authFailed: false };
-            if (isNonRecoverableAuthError(error)) {
-              input.logger.warn("context-engine: vector queue stopped due to auth error", {
-                error: error instanceof Error ? error.message : String(error),
-              });
-              return { batch, embeddings: null, authFailed: true };
-            }
-            // 整批失败时逐条降级并截断超长文本，隔离单条畸形/超限分片，避免卡死剩余数万分片。
-            if (!loggedBatchWarn) {
-              loggedBatchWarn = true;
-              input.logger.warn(
-                "context-engine: chunk embedding batch degraded to per-chunk fallback",
-                {
-                  error: error instanceof Error ? error.message : String(error),
-                },
-              );
-            }
-            const singleEmbeddings: Float32Array[] = [];
-            for (const row of batch) {
-              if (input.isDisposed() || input.signal.aborted) break;
-              try {
-                const compact = formatChunkEmbeddingText(row, FALLBACK_COMPACT_EMBED_CHARS);
-                const [singleVec] = await activeProvider.embed([compact], "document", input.signal);
-                singleEmbeddings.push(singleVec ?? new Float32Array(0));
-              } catch (singleErr) {
-                if (isNonRecoverableAuthError(singleErr)) {
-                  return { batch, embeddings: null, authFailed: true };
-                }
-                skippedChunkIds.add(row.id);
-                singleEmbeddings.push(new Float32Array(0));
-              }
-            }
-            return { batch, embeddings: singleEmbeddings, authFailed: false };
-          }
-        }),
-      );
-
-      if (batchResults.some((r) => r.authFailed)) return;
-      if (input.isDisposed() || input.signal.aborted) return;
-
-      const toWrite: Array<{
-        chunkId: string;
-        contentHash: string;
-        dims: number;
-        scale: number;
-        binary: Uint8Array;
-        int8: Uint8Array;
-      }> = [];
-      for (const res of batchResults) {
-        if (!res.embeddings) continue;
-        for (let i = 0; i < res.batch.length; i += 1) {
-          const chunk = res.batch[i]!;
-          const vec = res.embeddings[i];
-          if (!vec || vec.length === 0) {
-            skippedChunkIds.add(chunk.id);
-            continue;
-          }
-          const q = quantizeVector(vec);
-          toWrite.push({
-            chunkId: chunk.id,
-            contentHash: chunk.contentHash,
-            dims: q.dims,
-            scale: q.scale,
-            binary: q.binary,
-            int8: q.int8,
-          });
-        }
-      }
-
-      if (toWrite.length > 0) {
-        input.store.upsertVectorsInTransaction(targetModelKey, toWrite);
-        input.onBatchCommitted();
-      }
-
-      chunkRounds += 1;
-      if (chunkRounds % WAL_CHECKPOINT_INTERVAL_ROUNDS === 0) {
-        input.store.checkpointWal("PASSIVE");
-      }
-    }
+  const run: VectorRun = {
+    ...input, signal, isStopped, provider, targetModelKey, dimensions, attemptedFiles: new Map(),
   };
+  const tasks: Promise<void>[] = [];
+  try {
+    await embedPendingFileVectors(run, VECTOR_CONCURRENCY);
+    if (isStopped()) return;
+    // 增强摘要回填也走同一个 embedding provider，给它预留一条并发，不能变成 4 + 1。
+    const canEnrich = run.fileSummaryEnricher && run.isContextualSummariesEnabled?.();
+    tasks.push(runChunkVectors(run, canEnrich ? VECTOR_CONCURRENCY - 1 : VECTOR_CONCURRENCY));
+    if (canEnrich) tasks.push(runBackgroundEnrichmentLoop(run));
+    await Promise.all(tasks);
+  } catch (error) {
+    // Promise.all 首错即返回；若不收齐另一支，indexer 会在旧任务仍能落库时释放 owner。
+    stopSiblings.abort();
+    await Promise.allSettled(tasks);
+    throw error;
+  }
+}
 
-  await Promise.all([runChunkVectors(), runBackgroundEnrichmentLoop({ ...input, targetModelKey })]);
+/** 确定性文件摘要优先，随后并行处理切片和低并发 AI 摘要；调度与运行代归 indexer。 */
+export async function processVectorQueue(input: VectorQueueInput): Promise<void> {
+  if (input.signal.aborted || input.isDisposed()) return;
+  // 取消是队列 owner 的释放线性化点，不要求自定义 provider 先响应 AbortSignal。
+  await releaseQueueOnAbort(runVectorQueue(input), input.signal);
 }

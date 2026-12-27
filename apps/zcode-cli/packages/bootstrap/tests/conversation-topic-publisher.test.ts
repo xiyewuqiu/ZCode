@@ -350,6 +350,112 @@ describe("恢复协议黄金路径：snapshot/resume + 续流 ≡ 全量重放",
 });
 
 describe("帧区间记账与替换语义", () => {
+  it("同一序列拒绝异会话和非法水位，冷批次不得绕过校验或污染原预留", () => {
+    const log = makeLog(1);
+    const publisher = new ConversationTopicPublisher("session-1", "epoch-1");
+    const [created, started] = log.events;
+    publisher.ingest(created!);
+    const reader = publisher.subscribeReserved({ connectionId: "reader" });
+    const before = publisher.getSnapshot();
+    const foreign = { ...started!, sessionId: "other" as SessionId };
+    for (const invalid of [foreign, { ...started!, sequenceNumber: -1 }]) {
+      expect(() => publisher.ingest(invalid)).toThrow();
+      expect(() => publisher.rehydrate([created!, invalid])).toThrow();
+      expect(() => publisher.rehydrate([invalid, created!])).toThrow();
+    }
+    for (const minimum of [-1, 0.5, -Infinity]) {
+      expect(() => publisher.setPendingCommands([], minimum)).toThrow(RangeError);
+    }
+    expect(publisher.getSnapshot()).toBe(before);
+    expect(publisher.reserveFlush(reader.ack.subscriptionId)).toBe(reader.reservation);
+    publisher.ingest(started!);
+    expect(reader.reservation!.commit()).toBe(true);
+    const store = { seq: 0, snapshot: null as ConversationSnapshot | null };
+    clientApply(store, reader.frame!);
+    clientApply(store, publisher.flush(reader.ack.subscriptionId)!);
+    expect(store.snapshot).toEqual(authoritativeSnapshot(log.events.slice(0, 2)));
+  });
+
+  it("仅增量通知序列化失败不消耗序号；复用源数组不能污染重试、后继或补缺", () => {
+    const log = new EventLog();
+    const publisher = new ConversationTopicPublisher("session-1", "epoch-1");
+    const slow = publisher.subscribeReserved({ connectionId: "slow" });
+    const fast = publisher.subscribe({ connectionId: "fast", deliveryProfile: "continuous" });
+    const subscribers: unknown[] = [];
+    const notification = log.push(SessionEventType.PluginUiResourceListChanged, {
+      pluginId: "plugin", serverName: "server", subscribers,
+    });
+    const before = publisher.getSnapshot();
+    subscribers.push(subscribers);
+    expect(() => publisher.ingest(notification)).toThrow();
+    expect(publisher.getSnapshot()).toBe(before);
+    expect(publisher.hasPendingDelivery(fast.ack.subscriptionId)).toBe(false);
+    expect(publisher.reserveFlush(slow.ack.subscriptionId)).toBe(slow.reservation);
+
+    subscribers.length = 0;
+    publisher.ingest(notification);
+    const reserved = publisher.reserveFlush(fast.ack.subscriptionId)!;
+    const bytes = JSON.stringify(reserved.frame);
+    subscribers.push(subscribers);
+    expect(JSON.stringify(publisher.reserveFlush(fast.ack.subscriptionId)!.frame)).toBe(bytes);
+    expect(reserved.commit()).toBe(true);
+    expect(slow.reservation!.commit()).toBe(true);
+    const recovery = publisher.resyncReserved(fast.ack.subscriptionId, { base: { logEpoch: "epoch-1", seq: 0 } })!;
+    for (const frame of [publisher.flush(slow.ack.subscriptionId), recovery.frame]) {
+      expect(frame).toMatchObject({ fromSeq: 0, toSeq: 1, payload: {
+        kind: "deltas", deltas: [{ op: "pluginUi.resourceListChanged", subscribers: [] }],
+      } });
+    }
+    expect(recovery.reservation!.commit()).toBe(true);
+    expect(publisher.hasPendingDelivery()).toBe(false);
+  });
+
+  it.each(["continuous", "replayable"] as const)(
+    "初订续传在途时跳号，repair 回滚仍按最新快照跨洞，只从已确认水位续流（%s）",
+    (deliveryProfile) => {
+      const publisher = new ConversationTopicPublisher("session-1", "epoch-1");
+      const log = new EventLog();
+      const title = (value: string) => log.push(SessionEventType.SessionTitleUpdated, { title: value, source: "custom" });
+      publisher.ingest(title("base"));
+      const reader = publisher.subscribe({ connectionId: "reader", deliveryProfile });
+      const store = { seq: 0, snapshot: null as ConversationSnapshot | null };
+      clientApply(store, reader.frame!);
+      publisher.ingest(title("initial"));
+      const { ack, reservation } = publisher.subscribeReserved({
+        connectionId: "reader", deliveryProfile, base: { logEpoch: reader.ack.logEpoch, seq: store.seq },
+      });
+      expect(ack.mode).toBe("resume");
+      const id = ack.subscriptionId;
+      const bytes = JSON.stringify(reservation!.frame);
+      title("skipped");
+      publisher.ingest(title("after gap"));
+      expect(publisher.reserveFlush(id)).toBe(reservation);
+      expect(JSON.stringify(reservation!.frame)).toBe(bytes);
+      expect(reservation!.commit()).toBe(true);
+      clientApply(store, reservation!.frame);
+      expect(store.seq).toBe(2);
+      const repair = publisher.resyncReserved(id, { base: { logEpoch: ack.logEpoch, seq: store.seq } })!;
+      expect(repair.frame).toMatchObject({ fromSeq: 0, toSeq: 4, payload: { kind: "snapshot" } });
+      publisher.ingest(title("while encoding"));
+      expect(repair.rollback()).toBe(true);
+      expect(repair.reservation!.commit()).toBe(false);
+      expect(publisher.hasPendingAdmission()).toBe(false);
+      const latest = publisher.reserveFlush(id)!;
+      expect(latest).toMatchObject({ deliveryKind: "online", frame: { toSeq: 5, payload: { kind: "snapshot" } } });
+      publisher.ingest(title("successor"));
+      expect(latest.commit()).toBe(true);
+      clientApply(store, latest.frame);
+      // 模拟 transport 接管了后继帧，但客户端没有收到；恢复仍从快照水位而非 sentSeq 开始。
+      expect(publisher.flush(id)).toMatchObject({ fromSeq: 5, toSeq: 6 });
+      const resumed = publisher.resyncReserved(id, { base: { logEpoch: ack.logEpoch, seq: store.seq } })!;
+      expect(resumed.ack.mode).toBe("resume");
+      expect(resumed.reservation!.commit()).toBe(true);
+      clientApply(store, resumed.frame!);
+      expect(store.snapshot).toEqual(publisher.getSnapshot());
+      expect(publisher.hasPendingDelivery()).toBe(false);
+    },
+  );
+
   it.each(["continuous", "replayable"] as const)(
     "历史初始化与重试保持已分页窗口（%s）",
     (deliveryProfile) => {
@@ -626,6 +732,7 @@ describe("帧区间记账与替换语义", () => {
     });
     for (const event of log.events) publisher.ingest(event);
     const { ack } = publisher.subscribe({ connectionId: "conn-1" }); // replayable
+    const desktop = publisher.subscribeReserved({ connectionId: "desk", deliveryProfile: "continuous" });
 
     // 纯 inputText 流事件：deltas 全被过滤。
     const pureStream = log.push(
@@ -638,6 +745,19 @@ describe("帧区间记账与替换语义", () => {
     expect(frame).not.toBeNull();
     expect(frame!.payload).toEqual({ kind: "deltas", deltas: [] });
     expect(frame!.toSeq).toBe(pureStream.sequenceNumber);
+    const repair = publisher.resyncReserved(ack.subscriptionId, {
+      base: { logEpoch: ack.logEpoch, seq: frame!.fromSeq },
+    })!;
+    expect(repair.reservation!.deliveryKind).toBe("recovery");
+    expect(repair.frame!.payload).toEqual(frame!.payload);
+    expect(repair.reservation!.commit()).toBe(true);
+    expect(desktop.reservation!.commit()).toBe(true);
+    const preview = publisher.flush(desktop.ack.subscriptionId)!;
+    expect(preview).toMatchObject({
+      fromSeq: frame!.fromSeq, toSeq: frame!.toSeq,
+      payload: { kind: "deltas", deltas: [{ op: "row.delta", path: "inputText" }] },
+    });
+    expect(publisher.hasPendingDelivery()).toBe(false);
 
     // 随后的结构性事件从新水位续接。
     const scheduled = log.push(
@@ -1001,6 +1121,42 @@ describe("帧区间记账与替换语义", () => {
 });
 
 describe("subscriber 有界缓冲与自动 resync", () => {
+  it("手机初帧阻塞跨终态时只补一次最新快照，桌面连续交付，排空不等待客户端确认", () => {
+    const publisher = new ConversationTopicPublisher("session-1", "epoch-1", { subscriberBufferMaxOps: 12 });
+    const log = makeLog(6);
+    publisher.ingest(log.events[0]!);
+    const desktop = publisher.subscribe({ connectionId: "desk", deliveryProfile: "continuous" });
+    const phone = publisher.subscribeReserved({ connectionId: "phone", deliveryProfile: "replayable" });
+    const initial = phone.reservation!;
+    const phoneId = phone.ack.subscriptionId;
+    const store = { seq: 0, snapshot: null as ConversationSnapshot | null };
+    clientApply(store, desktop.frame!);
+    const original = JSON.stringify(initial.frame);
+    for (const event of log.events.slice(1)) {
+      publisher.ingest(event);
+      const live = publisher.reserveFlush(desktop.ack.subscriptionId)!;
+      expect(live.deliveryKind).toBe("online");
+      expect(live.frame.payload.kind).toBe("deltas");
+      expect(live.commit()).toBe(true);
+      clientApply(store, live.frame);
+      expect(publisher.reserveFlush(phoneId)).toBe(initial);
+    }
+    publisher.ingest(log.events.at(-1)!);
+    publisher.ingest(log.events.at(-2)!);
+    expect(store.snapshot).toEqual(authoritativeSnapshot(log.events));
+    expect(publisher.hasPendingDelivery(desktop.ack.subscriptionId)).toBe(false);
+    expect(JSON.stringify(initial.frame)).toBe(original);
+    expect(initial.commit()).toBe(true);
+    expect(publisher.hasPendingAdmission()).toBe(false);
+    expect(publisher.hasPendingDelivery(phoneId)).toBe(true);
+    const terminal = publisher.reserveFlush(phoneId)!;
+    expect(terminal.deliveryKind).toBe("online");
+    expect(terminal.frame.payload).toEqual({ kind: "snapshot", snapshot: store.snapshot });
+    expect(terminal.commit()).toBe(true);
+    expect(publisher.hasPendingAdmission()).toBe(false);
+    expect(publisher.hasPendingDelivery()).toBe(false);
+    expect(publisher.reserveFlush(phoneId)).toBeNull();
+  });
   function uniqueDeltas(count: number): ConversationDelta[] {
     return Array.from({ length: count }, (_, index) => ({
       op: "row.delta" as const,

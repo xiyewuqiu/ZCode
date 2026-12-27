@@ -573,6 +573,24 @@ export interface ProviderStopDetails {
 
 The engine enriches the details with the stopping subagent's birth phase before recording. The failure is stored as the stopped run's `failure`, and the notification reads `kind` to choose its wording, never the message (`transcript-and-notifications.md`). A stopped-for-provider run is resumable once the cause is fixed: the in-flight asks re-execute, and the completed ones replay from the journal.
 
+The scheduler's live set at `stopRun` defines cancellation, not the number of calls in the script's `Promise.all`. Each admitted, unsettled ask (including the trigger) gets exactly one `node-settled(cancelled)` before the single `run-settled`. The first permanent error wins. The driver closes admission **before** reporting it to the engine: cancellation is a synchronous walk, so an abort listener or the first cancellation event can otherwise submit a result or park a question on a sibling the walk has not reached yet. This does not change the engine's ownership of settlement.
+
+| Sibling at the stop | Required evidence |
+| --- | --- |
+| Not admitted | No node row or lifecycle event for that ask; declaring an actor is not admission. |
+| Queued without a seat | A `running` row and one cancellation, no runtime creation or dispatch. |
+| Creating or attaching its session | Same node evidence as queued. The driver owns the runtime as soon as the factory returns, even if preparation fails. After stop or replacement, start no further pin, rehydration, persistence, link, seed or observation step. Do not undo writes already started. A late runtime goes through normal cleanup, never through `startAsk`. |
+| Both model requests started | Both distinct instances were dispatched and both must be cancelled. The engine calls `cancelAsk` on each dispatched ask before publishing its cancellation. A late success or error cannot add usage, a result, a new turn or another settlement to the cancelled ask. |
+
+```text
+first permanent error → driver closes admission → engine.stopRun → cancel dispatched asks as visited
+                                                                  └─ one cancellation per live ask → run-settled → dispose
+pending factory / session preparation → check driver and registry entry → release only → residency drain
+pending turn / transcript count       → check cancelled instance and owner → discard
+```
+
+Run settlement and the service's single settlement notice do not wait for a slow factory, request or cleanup; the residency promise does. Resume can reuse the run and ask IDs while this drain is outstanding. Only the current registry entry may write back. In particular, a cancelled ask must not report a late turn outcome or write a completed exchange boundary to its running row. An already accepted ask is not a cancellation: its normal accounting may finish while it still owns the execution.
+
 A run whose subagents are all retrying makes no progress and emits no failure. The driver keeps one run-level stall clock: any successful model request resets it, any scheduled retry arms it, and when `WORKFLOW_STALL_NOTIFY_AFTER_MS` (twenty minutes) pass without a success while a retry has been scheduled, it fires once and the engine records `run-stalled {sinceMs, reason?, cap?}`. The run keeps going; the notice exists so the user can decide to cancel. The clock is described from the governor's side in `concurrency.md`.
 
 ### From `errored` to an amended run
@@ -588,6 +606,17 @@ A cancel travels one path regardless of who asked: the run service's `cancel(run
 ### Resume
 
 `ResumeWorkflowRun {run_id}` is the model's entry; the CLI and the GUI reach the same port method. The gate is the table under "Resume by replay", plus one rule read from the settlement: a run stopped as `superseded` is refused with `superseded` and the successor's id, because its unfinished work now belongs to that successor and replaying it would do the same work twice against a workspace the successor is changing. One more rule is read from the script: the stored text is type-checked against the **current** facade before anything is touched, and a script that no longer compiles (the facade changed after the run) is refused with `compile_failed` and a bounded diagnostics message. Replaying it verbatim could only fail; the way forward is a script rewritten for the current facade and submitted with `AmendWorkflow`, which keeps the finished work. Success starts the run in the background and returns `{ok: true, runId, status: "backgrounded", backgroundTaskId}`; the tool card joins the resumed run to the original `CreateWorkflow` call through the journaled `toolCallId`. Whether a run is resumable is computed once, in the CLI, by `isResumableSettlement`, and shipped as a boolean: on the `run-settled` progress payload as `resumable: true`, and on each row of the session's run list. Neither the projection nor the UI derives it from status.
+
+Resume admission belongs to the service's `runs` registry, not to the process. It reserves the run ID synchronously before reading or compiling the script. A concurrent resume of that ID returns `already_running` without compiling or launching again, including while an amendment's imported cache is being rebuilt. Other IDs and independent registries do not share this reservation. A reservation is not a live engine: it neither replaces a stopped snapshot nor registers residency. A `finally` releases it after settlement tracking is installed or on any refusal or exception, so a failed attempt may be retried.
+
+```text
+resume → reserve ID → compile → rebuild cache if needed → assert open → install entry
+      ↳ duplicate: already_running                                     ↓
+submit / amend ────────────────────────────────────────────────→ launch → trackSettlement
+                                                                     ↳ release reservation (resume only)
+```
+
+Once the entry is installed, synchronous errors during launch setup or invocation of `runWorkflowScript` follow the same settlement path as a rejected launch promise. The launch owns `setRunBound` / `clearRunBound` through settlement, including startup failure. Tracking is installed in the launch's synchronous slice: a failed start leaves one `errored` entry, one settlement notification, and no live count or governor bound. Successful launch does not wait for run completion before returning its ID.
 
 Resuming re-arms the run in the background-task tracker: the terminal fields of the previous settlement are cleared when the `run-started` event of the resumed run arrives, so the card does not show a stale failure beside a running lamp.
 

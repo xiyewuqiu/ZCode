@@ -122,8 +122,24 @@ sub-a frame -> port A only        sub-b overflow/resync -X-> port A
 ```
 
 ACK 丢失或重连时，`commands/query` 每次最多查询 64 个 `{sessionId, commandId}`。CLI 查找顺序固定为
-内存 LRU、transcript/message anchor、timeline marker、fork child metadata、discarded input ledger、
-`unknown`；同 key 查询与执行必须 single-flight。
+内存在途 / live pin / settled LRU、transcript/message anchor、timeline marker、fork child metadata、
+持久输入账本、`unknown`；同 key 查询与执行必须 single-flight。
+
+### 多端准入、重连与收尾（桌面 Agent 演进 §4.1）
+
+```text
+已验证的 owner/lease → lifecycle reservation → 单一 CLI CommandInbox（sessionId, commandId）
+  普通命令：同步占位 → 同会话 FIFO → 查询持久事实 → 冷准备 / CAS / guard → durable admission → Core
+  控制命令：同一幂等占位、查询、guard → 精确匹配原执行或交互，不排在等待其应答的输入之后
+  同键重试 / 查询 → 同一 final ACK；断开只摘除该 connection 的订阅，不撤销执行
+  旧实例封写 → 拒绝尚未准入的旧请求 → 在途及后台收尾 → 投影提交 / 在线发送 → 才能判定可回收
+```
+
+- 普通命令在首次异步读取前确定 FIFO；同一会话内只串行到命令 settle，不等整轮模型完成。busy 时仍走 Core 的 queue/guide、held 选择和原队首提升租约。`stop`、`stopSubagent`、`cancelBackgroundWork`、`resolveInteraction`、`snoozeInteractionAutoResolution`、`respondWorkspaceHookReview`、`toggleWorkspaceHookReviewItem` 可旁路普通 FIFO，不能绕过会话、目标、权限或幂等检查。跨 await 的取消只作用于捕获的旧执行，不能重新读取并取消下一轮。
+- 同键仅重试原请求。所有客户端按稳定 clientId、命令类型和规范化业务 payload 校验，忽略发送时间、CAS 水位、临时鉴权、来源展示标题和 Host 注入的创建上下文；不同意图返回 `rejected/proto.commandConflict`，不得覆盖原结果。新输入在现有账本同写摘要，不存第二份请求；旧事实仅有 ACK 时只能回源既有结果，不得据派生队列内容倒推原意图。工作区与连接归属仍由可信路由校验。
+- `commands/query` **只读**，不得把 `admitted` 改为 `discarded`、修补 promotion 或重新发起执行。已有 transcript、timeline、child 等确定事实优先；仅有 `admitted` 则显式返回 `failed/fault.command.outcomeUnknown`，需确认而非自动重试；只有已持久化的 `discarded/session_resumed` 才是下述重启丢弃事实。失败、取消和已进入 transcript 的输入在内存淘汰后也不得再执行。
+- publisher 只等待本地入 transport，不等待观察者 ACK。初始/恢复帧遵守 post-response outbox，commit 后仍有未投递内容则继续调度；饱和连接等待流控恢复而不阻塞其他端。未提交投影、raw 缺口、发送 reservation、待投递内容和命令收尾都阻止空闲回收；仅有空订阅不算执行忙。断连、换代、释放后旧 reservation 不得推进新实例水位。
+- 回归场景：慢查账不被后发输入超越；相同 / 不同意图并发、断线后 query 与重试；等待应答时停止或审批；封写与冷查账、旧取消及收尾交错；控制帧后继续发送、饱和与断连、旧 commit 失效。
 
 `turn.steerQueued` 与 `turn.steerDrained` 的 shared strict schema 必须完整覆盖 CLI runtime 发出的
 additive 事实。queued payload 包括可选的 `delivery`、`intent`、`toolDisallowlist`；drained payload
@@ -131,11 +147,25 @@ additive 事实。queued payload 包括可选的 `delivery`、`intent`、`toolDi
 Agent Service 不得因这些已声明字段触发 `unrecognized_keys` 并丢弃事件；queue/guide 的权威状态仍只
 由 CLI runtime 持有。
 
-`SessionResumed` 是 raw event sequence 的显式 runtime epoch 边界。Gateway 即使已持有旧 runtime
-的 continuous publisher，也必须在收到新的 `SessionResumed` 时清空旧 epoch 的 pending gap，并以
+legacy session event 的 strict schema 只补声明 CLI 已经发出的 wire，不新增生产者字段或改变旧的合法
+形状。当前必须保留并校验这些既有事实：`turn.started.backgroundSource` 可为 `bash|subagent|workflow`；
+`turn.completed`/`turn.failed` 可携带 `workflowResultConsumed`，被内部抢占取消的 `turn.completed`
+可携带 `preserveQueueAutoDrainOnCancel`；`session.resumed` 的 recovery 记录保留历史应用计数、可安全
+继续的工具调用、未知副作用、未收口准入意图及 `reconciledInputCount`，并可带 `resumedTarget`。
+`tool.updated` 还必须覆盖 runtime 已发出的 MCP display、MCP progress/total/message，以及 skill/plugin
+归因元数据。`kind=started` 可携带执行器归一化后的非空字符串 `intent`，也可缺省；其他分支不因此接收该字段。
+`session.resumed.recovery` 中，CLI 将 `messageId`、`partId` 或 `toolCallId` 为空白的中断调用归入
+`unknownEffects`，而非 `safeToContinue`。前者须原样保留这三个历史字符串并要求 `requiresConfirmation: true`，
+不将其当作可执行标识。验收：空白 `toolCallId` 在待确认列表可往返，在安全继续列表应拒绝；带或不带
+`intent` 的合法工具开始事件均可解析，非字符串意图仍拒绝。
+任一已发字段漏在 strict schema 中都会让 Agent Service 的整条事件 `safeParse` 失败并丢弃；
+未知字段仍由 legacy mapper 在需要保护旧桌面时于源头剥离，不能靠放宽 shared schema 伪装完成版本兼容。
+
+`SessionResumed` 是 raw event sequence 的显式 runtime epoch 边界。Gateway 即使已持有旧 runtime 的 continuous publisher，也必须在收到新的 `SessionResumed` 时清空旧 epoch 的 pending gap，并以
 该事件的 raw sequence 重新建立连续 cursor。旧 runtime 在 unsubscribe/重建窗口内遗漏的尾部事件不再
 可能补齐，禁止让这些 gap 阻塞新 epoch 的 `TurnStarted` projection authority；同时不得把这个本地
-desktop continuous 规则替代为手机 `web-remote-replayable` 的 snapshot/gap 恢复协议。
+`desktop continuous` 规则替代为手机 `web-remote-replayable` 的 snapshot/gap 恢复协议。
+
 
 `commands/query` 对 `fault.command.inputDiscardedOnRestart` 必须同时返回持久输入事实里的
 `delivery=startNow|queue|guide`。Renderer 的提交恢复账本只覆盖“上行是否被权威层接收”的短窗口，

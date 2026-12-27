@@ -1228,6 +1228,130 @@ describe("workflow driver — 结算后释放 actor runtime", () => {
     expect(busy.closeBrowserSession).toHaveBeenCalledTimes(1);
   });
 
+  it("首次 ProviderStop 同步封住新派发；已取消的第二个 turn 真正 resolve 也不能再上报", async () => {
+    const first = Promise.withResolvers<never>();
+    const late = Promise.withResolvers<{ response: string; usage: { totalTokens: number } }>();
+    const alpha = stubRuntime();
+    const beta = stubRuntime();
+    const idle = stubRuntime();
+    alpha.executeTurn.mockReturnValue(first.promise);
+    beta.executeTurn.mockReturnValue(late.promise);
+    const stopped = Promise.withResolvers<void>();
+    const unexpected = vi.fn();
+    const one = { siteId: "ask#1", ordinal: 1 };
+    const two = { siteId: "ask#2", ordinal: 1 };
+    const message = { instructions: "go", typed: false };
+    let probe!: { drain(): Promise<void> };
+    const stopRun = vi.fn(() => {
+      // 与引擎同栈逐个取消；在 dispose 之前重入，尝试给空闲会话派第三问。
+      driver.cancelAsk(one);
+      driver.startAsk(unused, { siteId: "ask#3", ordinal: 1 }, message);
+      driver.cancelAsk(two);
+      driver.dispose?.();
+      stopped.resolve();
+    });
+    const driver = createAgentRuntimeWorkflowDriver({
+      journal: new InMemoryJournalStore(),
+      emit: unexpected,
+      escalationRegistry: createWorkflowEscalationRegistry(),
+      executionPort: unsupportedExecutionPort(),
+      fileSystemPort: fakeFileSystemPort({}),
+      cwd: process.cwd(),
+      runId: RUN,
+      runtimeFactory: ({ actor }) => {
+        if (actor.siteId === A1.siteId) return alpha as never;
+        if (actor.siteId === A2.siteId) return beta as never;
+        return idle as never;
+      },
+      onQuiescenceProbe: (value) => { probe = value; },
+    })({
+      ...NOOP_SINK,
+      stopRun,
+      askProgress: unexpected,
+      askStats: unexpected,
+      askTurnEnded: unexpected,
+      askWaiting: unexpected,
+      askFailed: unexpected,
+    });
+    const a = await driver.createActorSession(A1, {});
+    const b = await driver.createActorSession(A2, {});
+    const unused = await driver.createActorSession({ siteId: "actor#3", ordinal: 1 }, {});
+    driver.startAsk(a, one, message);
+    driver.startAsk(b, two, message);
+    first.reject(Object.assign(new Error("first failure"), {
+      name: "AiSdkModelAdapterError",
+      code: "model_request_failed",
+      context: { reason: "auth_failed", retryable: false },
+    }));
+    await stopped.promise;
+    expect(idle.executeTurn).not.toHaveBeenCalled();
+    for (const runtime of [alpha, beta]) {
+      expect(runtime.executeTurn).toHaveBeenCalledTimes(1);
+      expect(runtime.executeTurn.mock.calls[0]?.[2]?.abortSignal?.aborted).toBe(true);
+    }
+    late.resolve({ response: "late success", usage: { totalTokens: 42 } });
+    await probe.drain();
+    expect(stopRun).toHaveBeenCalledTimes(1);
+    expect(stopRun).toHaveBeenCalledWith(expect.objectContaining({ code: "ProviderStop" }));
+    expect(unexpected).not.toHaveBeenCalled();
+    for (const runtime of [alpha, beta, idle]) expect(runtime.closeBrowserSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("ProviderStop 在兄弟 ask 等待转录计数时取消它，迟到计数不能再报终局或写交换边界", async () => {
+    const instance = { siteId: "ask#2", ordinal: 1 };
+    const journal = new InMemoryJournalStore();
+    journal.createRun({ runId: RUN, caps: { maxConcurrency: 2 }, spentTokens: 0, status: "running" });
+    journal.putNode({
+      runId: RUN,
+      ...instance,
+      kind: "ask",
+      actorSiteId: A2.siteId,
+      actorOrdinal: A2.ordinal,
+      actorSeq: 1,
+      inputHash: "second",
+      status: "running",
+    });
+    const counting = Promise.withResolvers<void>();
+    const releaseCount = Promise.withResolvers<void>();
+    const runtime = stubRuntime();
+    runtime.executeTurn.mockResolvedValue({ response: "late" });
+    const askTurnEnded = vi.fn();
+    let probe!: { drain(): Promise<void> };
+    const driver = createAgentRuntimeWorkflowDriver({
+      journal,
+      emit: () => {},
+      escalationRegistry: createWorkflowEscalationRegistry(),
+      fileSystemPort: fakeFileSystemPort({}),
+      cwd: process.cwd(),
+      runId: RUN,
+      runtimeFactory: () => runtime as never,
+      actorTranscriptStore: {
+        async messages() {
+          counting.resolve();
+          await releaseCount.promise;
+          return [];
+        },
+        saveMessage: async () => {},
+        savePart: async () => {},
+      },
+      onQuiescenceProbe: (value) => {
+        probe = value;
+      },
+    })({ ...NOOP_SINK, askTurnEnded });
+    const session = await driver.createActorSession(A2, {});
+    driver.startAsk(session, instance, { instructions: "second", typed: false });
+    await counting.promise;
+    // 与引擎停止时的顺序一致：先取消，后 dispose；不恢复 run，故实例和 owner 都没换。
+    driver.cancelAsk(instance);
+    driver.dispose?.();
+    releaseCount.resolve();
+    await probe.drain();
+    expect(askTurnEnded).not.toHaveBeenCalled();
+    const node = journal.getNode(RUN, instance.siteId, instance.ordinal);
+    expect(node?.status).toBe("running");
+    expect(node).not.toHaveProperty("messageBoundary");
+  });
+
   it("在飞 turn 未落地前不关它的 runtime（等待是载荷性的：askStats 在 settle 之后才到）", async () => {
     const busy = stubRuntime();
     // 这个桩的 turn 不响应 abort：模拟一条仍在收尾的 turn。

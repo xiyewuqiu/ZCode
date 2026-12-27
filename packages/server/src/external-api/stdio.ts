@@ -12,11 +12,8 @@ import {
   dispatchExternalApiRequest,
   establishExternalApiConnection,
 } from "./dispatcher.js";
-import type {
-  ExternalApiConnection,
-  ExternalApiEventSink,
-  ExternalApiHandlers,
-} from "./types.js";
+import { bindExternalApiConnectionLifetime } from "./connections.js";
+import type { ExternalApiConnection, ExternalApiHandlers } from "./types.js";
 
 export const EXTERNAL_API_STDIO_MAX_LINE_BYTES = 1024 * 1024;
 
@@ -31,6 +28,8 @@ export interface CreateExternalApiStdioServerOptions {
   supportedCapabilities?: readonly string[];
   maxLineBytes?: number;
   now?: () => number;
+  /** 协议或输出致命错误也必须通知入口，不能等仍然打开的 stdin 自行结束。 */
+  onFatalError?: () => void;
 }
 
 export interface ExternalApiStdioServer {
@@ -39,12 +38,7 @@ export interface ExternalApiStdioServer {
   dispose(): void;
 }
 
-/**
- * 独立外部 API stdio transport（NDJSON）。
- * - 首条消息必须是 external-hello；成功后才接受 external-request；
- * - 与 HTTP transport 复用同一 establish/dispatch/handlers，不解析业务参数；
- * - stdout 只写协议帧；入口负责把日志重定向到 stderr。
- */
+/** 独立 NDJSON 入口；握手和业务分派与 HTTP 共用，协议帧共用一条串行写队列。 */
 export function createExternalApiStdioServer(
   options: CreateExternalApiStdioServerOptions,
 ): ExternalApiStdioServer {
@@ -52,221 +46,151 @@ export function createExternalApiStdioServer(
   const decoder = new StringDecoder("utf8");
   const maxLineBytes = options.maxLineBytes ?? EXTERNAL_API_STDIO_MAX_LINE_BYTES;
   const serverVersion = options.serverVersion ?? ZCODE_VERSION;
-
-  let phase: "awaiting-hello" | "connected" = "awaiting-hello";
+  // 管道只握手一次。重新赋值不仅会抛错，也会令旧订阅逃逸连接级取消。
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
   let connection: ExternalApiConnection | undefined;
   let lineBuffer = "";
   let accepting = true;
-  let stopped = false;
-  let outputEnded = false;
-  let queue: Promise<void> = Promise.resolve();
-  /** 所有协议帧（响应 + 订阅推送）串行写回，避免并发写坏 NDJSON。 */
-  let writeChain: Promise<void> = Promise.resolve();
-  let subscriptionAbort: AbortController | undefined;
-  let eventSink: ExternalApiEventSink | undefined;
+  let queue = Promise.resolve();
+  let writeChain = Promise.resolve();
   let resolveClosed!: () => void;
-  const closed = new Promise<void>((resolve) => {
-    resolveClosed = resolve;
-  });
+  const closed = new Promise<void>((resolve) => { resolveClosed = resolve; });
 
-  const writeLine = (message: unknown): Promise<void> => {
-    const line = JSON.stringify(message) + "\n";
-    const task = writeChain.then(() => {
-      if (stopped || outputEnded || output.destroyed || output.writableEnded) return;
-      if (output.write(line)) return;
-      return new Promise<void>((resolve) => {
-        const onDrain = () => {
-          output.off("close", onClose);
-          resolve();
-        };
-        const onClose = () => {
-          output.off("drain", onDrain);
-          resolve();
-        };
-        output.once("drain", onDrain);
-        output.once("close", onClose);
-      });
-    });
-    writeChain = task.catch(() => undefined);
-    return task;
-  };
-
-  const stop = (endOutput: boolean): void => {
-    if (stopped) return;
-    stopped = true;
-    // 先 abort 订阅作用域：管理器静默清理轮询，不尝试往已关闭的 stdout 写引用帧。
-    subscriptionAbort?.abort();
-    subscriptionAbort = undefined;
-    eventSink = undefined;
+  function stop(endOutput: boolean, fatal = false): void {
+    if (signal.aborted) return;
     accepting = false;
+    connection = undefined;
+    lineBuffer = "";
+    lifetime.abort();
     input.off("data", onData);
     input.off("end", onInputEnd);
     input.off("close", onInputEnd);
     input.off("error", onInputError);
-    if (endOutput && !outputEnded) {
-      outputEnded = true;
-      output.end();
-    }
+    output.off("error", onOutputFailure);
+    output.off("close", onOutputFailure);
+    output.off("finish", onOutputFailure);
+    if (endOutput && !output.destroyed && !output.writableEnded) output.end();
     resolveClosed();
-  };
+    if (fatal) options.onFatalError?.();
+  }
 
-  const failAndStop = async (error: ExternalApiError): Promise<void> => {
-    await writeLine(createExternalApiErrorResponse(error));
+  function onInputEnd(): void {
+    // 队列头可能正在等 Host ACK 或 stdout drain，不能等队列结束才取消它自己。
     stop(true);
-  };
+  }
+  function onInputError(): void {
+    stop(true, true);
+  }
+  function onOutputFailure(): void {
+    stop(false, true);
+  }
 
-  const processLine = async (line: string): Promise<void> => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-
-    if (phase === "awaiting-hello") {
-      let raw: unknown;
-      try {
-        raw = JSON.parse(trimmed) as unknown;
-      } catch {
-        await failAndStop(
-          createExternalApiError(
-            EXTERNAL_API_ERROR_CODES.invalidRequest,
-            "First line must be a valid external-hello JSON message",
-          ),
-        );
-        return;
-      }
-      const established = establishExternalApiConnection(raw, {
-        serverVersion,
-        connectionId: options.connectionId ?? `ext_${randomUUID()}`,
-        ...(options.minProtocolVersion !== undefined
-          ? { minProtocolVersion: options.minProtocolVersion }
-          : {}),
-        ...(options.maxProtocolVersion !== undefined
-          ? { maxProtocolVersion: options.maxProtocolVersion }
-          : {}),
-        ...(options.supportedCapabilities !== undefined
-          ? { supportedCapabilities: options.supportedCapabilities }
-          : {}),
-        ...(options.now !== undefined ? { now: options.now } : {}),
+  function writeLine(message: unknown): Promise<void> {
+    const line = JSON.stringify(message) + "\n";
+    const task = writeChain.then(() => {
+      if (signal.aborted) return;
+      if (output.destroyed || output.writableEnded) return onOutputFailure();
+      if (output.write(line) || signal.aborted) return;
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          output.off("drain", done);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        output.once("drain", done);
+        signal.addEventListener("abort", done, { once: true });
       });
-      if (!established.ok) {
-        await failAndStop(established.error);
-        return;
-      }
-      connection = established.connection;
-      phase = "connected";
-      subscriptionAbort = new AbortController();
-      eventSink = {
-        ownerId: `stdio:${connection.connectionId}`,
-        signal: subscriptionAbort.signal,
-        emit: (frame) => writeLine(frame),
-      };
-      await writeLine(established.ack);
-      return;
-    }
+    });
+    // 同步 write 抛错与异步 EPIPE 走同一关闭路径，绝不向坏管道再写错误帧。
+    writeChain = task.catch(onOutputFailure);
+    return writeChain;
+  }
 
-    if (!connection) return;
+  async function failAndStop(error: ExternalApiError): Promise<void> {
+    accepting = false;
+    await writeLine(createExternalApiErrorResponse(error));
+    stop(true, true);
+  }
+
+  async function processLine(line: string): Promise<void> {
+    // 握手失败或 dispose 后，同一数据块已排队的行也不能再调用服务。
+    if (signal.aborted || !line.trim()) return;
     let raw: unknown;
     try {
-      raw = JSON.parse(trimmed) as unknown;
+      raw = JSON.parse(line) as unknown;
     } catch {
-      await writeLine(
-        createExternalApiErrorResponse(
-          createExternalApiError(
-            EXTERNAL_API_ERROR_CODES.invalidRequest,
-            "Request line is not valid JSON",
-          ),
-        ),
+      const error = createExternalApiError(
+        EXTERNAL_API_ERROR_CODES.invalidRequest,
+        connection ? "Request line is not valid JSON" : "First line must be a valid external-hello JSON message",
       );
-      return;
+      if (!connection) return failAndStop(error);
+      return writeLine(createExternalApiErrorResponse(error));
     }
-    const response = await dispatchExternalApiRequest(
-      connection,
-      raw,
-      handlers,
-      eventSink !== undefined ? { eventSink } : {},
-    );
-    await writeLine(response);
-  };
-
-  const enqueueLine = (line: string): void => {
-    if (!accepting) return;
-    queue = queue
-      .then(() => processLine(line))
-      .catch(async () => {
-        await writeLine(
-          createExternalApiErrorResponse(
-            createExternalApiError(
-              EXTERNAL_API_ERROR_CODES.internalError,
-              "External API internal error",
-            ),
-          ),
-        );
+    if (!connection) {
+      const established = establishExternalApiConnection(raw, {
+        serverVersion,
+        handlers,
+        connectionId: options.connectionId ?? `ext_${randomUUID()}`,
+        ...(options.minProtocolVersion !== undefined ? { minProtocolVersion: options.minProtocolVersion } : {}),
+        ...(options.maxProtocolVersion !== undefined ? { maxProtocolVersion: options.maxProtocolVersion } : {}),
+        ...(options.supportedCapabilities !== undefined ? { supportedCapabilities: options.supportedCapabilities } : {}),
+        ...(options.now !== undefined ? { now: options.now } : {}),
       });
-  };
+      if (!established.ok) return failAndStop(established.error);
+      // 不能传观察者的组合 signal：读完一次快照就会 abort，导致同一握手提前丢写权。
+      connection = bindExternalApiConnectionLifetime(established.connection, signal);
+      return writeLine(established.ack);
+    }
 
-  const onData = (chunk: Buffer | string): void => {
+    // 每个请求单独的写回屏障；共享连接不能用上一次订阅的 ready 提前放行本次推送。
+    let markReady!: () => void;
+    const ready = new Promise<void>((resolve) => { markReady = resolve; });
+    try {
+      const response = await dispatchExternalApiRequest(connection, raw, handlers, {
+        eventSink: { ownerId: `stdio:${connection.connectionId}`, signal, ready, emit: writeLine },
+      });
+      if (!signal.aborted) await writeLine(response);
+    } finally {
+      markReady();
+    }
+  }
+
+  function tooLarge(): void {
+    accepting = false;
+    lineBuffer = "";
+    queue = queue.then(() => failAndStop(createExternalApiError(
+      EXTERNAL_API_ERROR_CODES.payloadTooLarge,
+      `Request line exceeds ${maxLineBytes} bytes`,
+      { limitBytes: maxLineBytes },
+    )));
+  }
+
+  function onData(chunk: Buffer | string): void {
     if (!accepting) return;
-    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
-    lineBuffer += text;
+    lineBuffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
     while (true) {
       const newlineIndex = lineBuffer.indexOf("\n");
       if (newlineIndex === -1) break;
       const line = lineBuffer.slice(0, newlineIndex);
       lineBuffer = lineBuffer.slice(newlineIndex + 1);
-      if (Buffer.byteLength(line, "utf8") > maxLineBytes) {
-        accepting = false;
-        lineBuffer = "";
-        queue = queue.then(() =>
-          failAndStop(
-            createExternalApiError(
-              EXTERNAL_API_ERROR_CODES.payloadTooLarge,
-              `Request line exceeds ${maxLineBytes} bytes`,
-              { limitBytes: maxLineBytes },
-            ),
-          ),
-        );
-        return;
-      }
-      enqueueLine(line);
+      if (Buffer.byteLength(line, "utf8") > maxLineBytes) return tooLarge();
+      queue = queue.then(() => processLine(line)).catch(() => failAndStop(
+        createExternalApiError(EXTERNAL_API_ERROR_CODES.internalError, "External API internal error"),
+      ));
     }
-    if (accepting && Buffer.byteLength(lineBuffer, "utf8") > maxLineBytes) {
-      accepting = false;
-      lineBuffer = "";
-      queue = queue.then(() =>
-        failAndStop(
-          createExternalApiError(
-            EXTERNAL_API_ERROR_CODES.payloadTooLarge,
-            `Request line exceeds ${maxLineBytes} bytes`,
-            { limitBytes: maxLineBytes },
-          ),
-        ),
-      );
-    }
-  };
+    if (Buffer.byteLength(lineBuffer, "utf8") > maxLineBytes) tooLarge();
+  }
 
-  const onInputEnd = (): void => {
-    if (stopped) return;
-    accepting = false;
-    void queue.finally(() => stop(true));
-  };
-
-  const onInputError = (): void => {
-    if (stopped) return;
-    accepting = false;
-    void queue.finally(() => stop(true));
-  };
-
-  input.on("data", onData);
   input.on("end", onInputEnd);
   input.on("close", onInputEnd);
   input.on("error", onInputError);
+  output.on("error", onOutputFailure);
+  output.on("close", onOutputFailure);
+  output.on("finish", onOutputFailure);
+  input.on("data", onData);
+  if (output.destroyed || output.writableEnded) onOutputFailure();
+  else if (input.destroyed || input.readableEnded) onInputEnd();
 
-  return {
-    closed,
-    getConnection() {
-      return connection;
-    },
-    dispose() {
-      accepting = false;
-      stop(false);
-    },
-  };
+  return { closed, getConnection: () => connection, dispose: () => stop(false) };
 }

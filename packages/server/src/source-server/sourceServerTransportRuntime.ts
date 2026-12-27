@@ -90,6 +90,23 @@ function waitForClose(stream: StdioStream): Promise<number> {
   });
 }
 
+/**
+ * 收口一个 backend exec 返回的整组 stdio。不能只销毁 stdout：WSL/Docker 的 proxy
+ * 可能仍卡在 stdin 或 stderr，旧代因此继续占着进程与管道。
+ */
+export function destroyStdioStream(stream: StdioStream): void {
+  for (const candidate of [stream.stdin, stream.stdout, stream.stderr]) {
+    const destroyable = candidate as NodeJS.ReadableStream & NodeJS.WritableStream & {
+      destroy?: () => void;
+    };
+    try {
+      destroyable.destroy?.();
+    } catch {
+      // 释放路径必须继续尝试其余管道；底层 close/error 仍由原 owner 记录。
+    }
+  }
+}
+
 async function readText(stream: NodeJS.ReadableStream, onLine?: (line: string) => void): Promise<string> {
   const chunks: Buffer[] = [];
   const decoder = new StringDecoder("utf8");
@@ -110,51 +127,87 @@ async function readText(stream: NodeJS.ReadableStream, onLine?: (line: string) =
   return Buffer.concat(chunks).toString("utf8");
 }
 
-export async function collectCommand(stream: StdioStream, onStdoutLine?: (line: string) => void): Promise<RemoteExecResult> {
-  const [stdout, stderr, exitCode] = await Promise.all([
-    readText(stream.stdout, onStdoutLine),
-    readText(stream.stderr),
-    waitForClose(stream),
-  ]);
-  return { exitCode, stdout, stderr };
+export async function collectCommand(
+  stream: StdioStream,
+  onStdoutLine?: (line: string) => void,
+  signal?: AbortSignal,
+): Promise<RemoteExecResult> {
+  const abort = () => {
+    const error = new Error("Source Server transport operation was canceled");
+    error.name = "AbortError";
+    return error;
+  };
+  if (signal?.aborted) {
+    destroyStdioStream(stream);
+    throw abort();
+  }
+  let rejectAbort!: (error: Error) => void;
+  const aborted = signal
+    ? new Promise<never>((_, reject) => {
+        rejectAbort = (error) => reject(error);
+      })
+    : undefined;
+  const destroyOnAbort = () => {
+    destroyStdioStream(stream);
+    rejectAbort?.(abort());
+  };
+  signal?.addEventListener("abort", destroyOnAbort, { once: true });
+  try {
+    const collected = Promise.all([
+      readText(stream.stdout, onStdoutLine),
+      readText(stream.stderr),
+      waitForClose(stream),
+    ]).then(([stdout, stderr, exitCode]) => ({ exitCode, stdout, stderr }));
+    return await (aborted ? Promise.race([collected, aborted]) : collected);
+  } finally {
+    signal?.removeEventListener("abort", destroyOnAbort);
+  }
 }
 
 export function duplexFromStdio(stream: StdioStream): Duplex {
   const input = stream.stdin;
   const output = stream.stdout;
+  let closeSubscription: { dispose(): void } | undefined;
   const duplex = new Duplex({
+    // proxy 退出后不允许保留可写半边；否则 ws 等不到 close，Manager 不会开始恢复。
+    allowHalfOpen: false,
     read() {
       output.resume();
     },
     write(chunk, encoding, callback) {
-      if (input.write(chunk, encoding)) callback();
-      else input.once("drain", callback);
+      // 写回调由底层流结算，失联时无需继续等待永远不会出现的 drain。
+      input.write(chunk, encoding, callback);
     },
     final(callback) {
       input.end(callback);
     },
     destroy(error, callback) {
-      const destroyableInput = input as NodeJS.WritableStream & {
-        destroy?: (error?: Error | null) => void;
-      };
-      const destroyableOutput = output as NodeJS.ReadableStream & {
-        destroy?: (error?: Error | null) => void;
-      };
-      destroyableInput.destroy?.(error);
-      destroyableOutput.destroy?.(error);
+      closeSubscription?.dispose();
+      // 错误只由外层 Duplex 上报，不能再向各子流注入一次相同的 error。
+      destroyStdioStream(stream);
       callback(error);
     },
   });
+  let ended = false;
+  const end = () => {
+    if (ended || duplex.destroyed) return;
+    ended = true;
+    duplex.push(null);
+  };
   output.pause();
   output.on("data", (chunk) => {
-    if (!duplex.push(chunk)) output.pause();
+    if (!ended && !duplex.destroyed && !duplex.push(chunk)) output.pause();
   });
-  output.once("end", () => duplex.push(null));
+  output.once("end", end);
+  output.once("close", end);
   output.once("error", (error) => duplex.destroy(error));
   input.once("error", (error) => duplex.destroy(error));
-  stream.onClose((code) => {
+  // WSL/Docker 的诊断输出走独立管道；不消费会让代理阻塞，且不能混入 HTTP/WS 字节流。
+  stream.stderr.once("error", (error) => duplex.destroy(error));
+  stream.stderr.resume();
+  closeSubscription = stream.onClose((code) => {
     if (code !== 0) duplex.destroy(new Error(`proxy-stdio exited with code ${code}`));
-    else duplex.push(null);
+    else end();
   });
   return duplex;
 }

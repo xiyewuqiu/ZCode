@@ -38,6 +38,8 @@ import { createWorkflowRunTransportMethods } from "@/v4/agentConversationTranspo
 import { createAckActivationBarrier } from "@/v4/ackActivationBarrier.js";
 import { createTopicWireDecoder } from "@/v4/topicWireDecoder.js";
 import { logger } from "@/logger.js";
+import { resolveWorkspaceServices } from "@/lib/workspaceServiceResolver.js";
+import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
 import {
   uploadAttachmentTransaction,
   type AttachmentUploadOptions,
@@ -46,6 +48,7 @@ import {
 export interface AgentConversationTransportTarget {
   workspacePath: string;
   workspaceIdentity?: string;
+  remoteSessionId?: string;
   /** Desktop 本地媒体协议 URL；Web/remote 不注入，因此保持分片读取。 */
   createLocalMediaPreviewUrl?: (path: string) => string;
 }
@@ -83,6 +86,60 @@ type ConversationV4AgentService = Pick<
 > &
   Partial<Pick<IZCodeAgentService, "onAgentRuntimeLifecycle">>;
 
+/** 注册表键与直连 transport 共用同一条路由。旧 tab 的 session 不能覆盖当前服务绑定。 */
+export function resolveAgentConversationWorkspace(
+  agentService: ConversationV4AgentService,
+  target: AgentConversationTransportTarget,
+) {
+  const workspacePath = target.workspacePath;
+  const workspaceIdentity = target.workspaceIdentity?.trim();
+  const remoteSessionId = target.remoteSessionId?.trim();
+  const requested = {
+    workspacePath,
+    ...(workspaceIdentity ? { workspaceIdentity } : {}),
+    ...(remoteSessionId ? { remoteSessionId } : {}),
+  };
+  const state = useRemoteWorkspaceSessionStore.getState();
+  if (!workspaceIdentity && !remoteSessionId) {
+    return {
+      workspace: requested,
+      isCurrent: () => {
+        const base = useRemoteWorkspaceSessionStore.getState().baseServices;
+        return !base || base.zcodeAgentService === agentService;
+      },
+    };
+  }
+  const endpoint =
+    (workspaceIdentity && state.sessionIdByWorkspaceIdentity[workspaceIdentity]) || remoteSessionId;
+  const attachment = endpoint ? state.sessionsById[endpoint] : undefined;
+  // 独立注入的服务没有窗口 Registry，沿用调用者给出的显式坐标；不能借此跨入已登记的窗口。
+  if (!state.baseServices && !attachment && !Object.keys(state.sessionsById).length) {
+    return {
+      workspace: requested,
+      isCurrent: () => {
+        const current = useRemoteWorkspaceSessionStore.getState();
+        return !current.baseServices && !Object.keys(current.sessionsById).length;
+      },
+    };
+  }
+  const resolved = attachment?.services.zcodeAgentService === agentService
+    ? resolveWorkspaceServices(requested, attachment.services, state)
+    : null;
+  const identity = resolved?.workspaceIdentity;
+  const id = resolved?.remoteSessionId;
+  if (!id || !identity || !attachment) return { workspace: requested, isCurrent: () => false };
+  return {
+    workspace: { workspacePath, workspaceIdentity: identity, remoteSessionId: id },
+    isCurrent: () => {
+      const current = useRemoteWorkspaceSessionStore.getState();
+      // 换绑可先于 React commit；原对象、身份和端口三者必须仍同时成立。
+      return current.sessionsById[id] === attachment &&
+        current.sessionIdByWorkspaceIdentity[identity] === id &&
+        !current.connectionOverlayByWorkspaceKey[identity];
+    },
+  };
+}
+
 /**
  * 一条 host 连接（= 一个 workspace）上的 v4 conversation 传输面。
  * connectionId 由 host 侧补齐；这里只负责 workspace 定位与帧监听生命周期。
@@ -90,11 +147,11 @@ type ConversationV4AgentService = Pick<
 export function createAgentConversationTransport(
   agentService: ConversationV4AgentService,
   target: AgentConversationTransportTarget,
+  lifetime?: AbortSignal,
 ): ConversationTransport {
-  const workspace = {
-    workspacePath: target.workspacePath,
-    ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
-  };
+  const binding = resolveAgentConversationWorkspace(agentService, target);
+  const { workspace } = binding;
+  const isCurrent = () => !lifetime?.aborted && binding.isCurrent();
   const ensureHandshake = () => ensureAgentV4ConnectionHandshake(agentService);
   const listeners = new Set<
     (frame: ConversationTopicFrame, context?: { deliveryKind: TopicFrameDeliveryKind }) => void
@@ -111,55 +168,155 @@ export function createAgentConversationTransport(
     Parameters<ConversationTransport["onRuntimeRestart"]>[0]
   >();
   const runtimeLifecycleListeners = new Set<(state: "available" | "unavailable") => void>();
+  const subscriptions = new Map<string, { topic: string }>();
+  const pendingTopics = new Map<object, string>();
   const decoder = createTopicWireDecoder(
     new TopicWireFrameAssembler(conversationTopicFrameSchema),
     (frame: ConversationTopicFrame, deliveryKind) => {
+      if (!isCurrent() || subscriptions.get(frame.subscriptionId)?.topic !== frame.topic) return;
       for (const listener of listeners) listener(frame, { deliveryKind });
     },
     (fault) => {
+      if (!isCurrent() || subscriptions.get(fault.subscriptionId)?.topic !== fault.topic) return;
       for (const listener of faultListeners) listener(fault);
     },
   );
   const barrier = createAckActivationBarrier<ConversationTopicWireCandidate>((wire) => {
     decoder.accept(wire);
   });
-  const topicBySubscriptionId = new Map<string, string>();
+  let observerGeneration = 0;
+  let invalidatedOnUnavailable = false;
   let upstream: { dispose(): void } | null = null;
   let runtimeRestartUpstream: { dispose(): void } | null = null;
   let runtimeLifecycleUpstream: { dispose(): void } | null = null;
   let runtimeGeneration = 0;
-  const sessionGenerations = new Map<string, number>();
+  const sessionGenerations = new Map<string, { stops: number }>();
   const sessionLifecycleListeners = new Set<(snapshot: SessionLifecycleSnapshot) => void>();
   let sessionLifecycleUpstream: { dispose(): void } | null = null;
-  const targetWorkspaceKey = target.workspaceIdentity?.trim() || target.workspacePath;
+  const targetWorkspaceKey = workspace.workspaceIdentity ?? workspace.workspacePath;
   const lifecycleContext = {
     workspaceKey: targetWorkspaceKey,
-    workspacePath: target.workspacePath,
-    ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
+    ...workspace,
   };
+
+  // 必须在握手前冻结代际。最后一个观察者离开、服务换绑、runtime 重启、单任务停止
+  // 是不同的失效边界；只读结果和失败也要复核，不能让旧错误触发新连接的恢复/重试。
+  type RequestScope = string | null | readonly (string | null)[];
+  const capture = (scope: RequestScope) => {
+    const observer = observerGeneration;
+    const runtime = runtimeGeneration;
+    const ids = typeof scope === "string" || scope === null ? [scope] : scope;
+    const sessions = ids.map((id) => {
+      const topic = id === null ? null : `conversation/${id}`;
+      return { topic, generation: topic ? sessionGenerations.get(topic) : undefined };
+    });
+    const check = () => {
+      if (observer !== observerGeneration || !isCurrent()) {
+        throw new Error("fault.subscription.transportReplaced");
+      }
+      if (runtime !== runtimeGeneration || sessions.some(({ topic, generation }) =>
+        topic !== null && sessionGenerations.get(topic) !== generation
+      )) throw new Error("fault.subscription.runtimeRestarted");
+    };
+    check();
+    return check;
+  };
+  const request = async <T>(
+    scope: RequestScope,
+    dispatch: (hello: Awaited<ReturnType<typeof ensureHandshake>>, check: () => void) => Promise<T>,
+  ): Promise<T> => {
+    const check = capture(scope);
+    try {
+      const hello = await ensureHandshake();
+      check();
+      return await dispatch(hello, check);
+    } finally {
+      check();
+    }
+  };
+  const clearRuntime = () => {
+    runtimeGeneration += 1;
+    pendingTopics.clear();
+    barrier.clear();
+    decoder.clear();
+    subscriptions.clear();
+    sessionGenerations.clear();
+  };
+  const forget = (subscriptionId: string) => {
+    const owner = subscriptions.get(subscriptionId);
+    if (!owner) return false;
+    subscriptions.delete(subscriptionId);
+    barrier.forget(subscriptionId);
+    decoder.discard(owner.topic, subscriptionId);
+    return true;
+  };
+  // 只有已收到 ACK 的原连接需要退订，握手在 subscribe 前已经完成。此处不能再次
+  // await 握手后再投递，否则新 runtime 可能已经复用了同名 subscriptionId。
+  const releaseRemote = async (subscriptionId: string) => {
+    await agentService.unsubscribeConversationV4({ ...workspace, subscriptionId });
+  };
+  const releaseDetached = (subscriptionId: string) => {
+    void releaseRemote(subscriptionId).catch((error) => {
+      logger.warn("[v4-conversation] failed to release detached subscription", error);
+    });
+  };
+  const detach = () => {
+    observerGeneration += 1;
+    pendingTopics.clear();
+    barrier.clear();
+    decoder.clear();
+    for (const id of subscriptions.keys()) {
+      subscriptions.delete(id);
+      releaseDetached(id);
+    }
+  };
+  lifetime?.addEventListener("abort", () => {
+    detach();
+    upstream?.dispose();
+    upstream = null;
+    sessionLifecycleUpstream?.dispose();
+    sessionLifecycleUpstream = null;
+    runtimeRestartUpstream?.dispose();
+    runtimeRestartUpstream = null;
+    runtimeLifecycleUpstream?.dispose();
+    runtimeLifecycleUpstream = null;
+  }, { once: true });
 
   // Bug 原因：上游回调若创建在 onX(listener) 内，会与退订闭包共享作用域，
   // Set.delete 后仍保留首个 listener 及其已关闭 store。上游创建只捕获 transport 本身。
   const attachSessionLifecycleUpstream = () => {
+    if (!isCurrent()) return;
     sessionLifecycleUpstream ??= agentService.onDynamicSessionLifecycle(workspace)((snapshot) => {
-      if (snapshot.state === "stopping") {
+      if (!isCurrent() || !sessionLifecycleUpstream) return;
+      if (snapshot.state === "stopping" || snapshot.state === "faulted") {
         const topic = `conversation/${snapshot.sessionId}`;
-        sessionGenerations.set(topic, (sessionGenerations.get(topic) ?? 0) + 1);
-        for (const [id, subscriptionTopic] of topicBySubscriptionId) {
-          if (subscriptionTopic !== topic) continue;
-          barrier.forget(id);
-          decoder.discard(topic, id);
-          topicBySubscriptionId.delete(id);
+        const stops = sessionGenerations.get(topic)?.stops ?? 0;
+        // Bug 根因：faulted 过去不推进 session generation，失联 owner 的旧请求会绕过
+        // capture() 的末尾校验，继续把写操作投给已失效的 attachment。stopping 与 faulted
+        // 都是本 session 的写入代际边界；新订阅必须显式建立在下一代上。
+        sessionGenerations.set(topic, { stops: stops + 1 });
+        // ACK 可能永远不来，立即停止为这条旧订阅暂存新实例的首帧。
+        for (const [token, pendingTopic] of pendingTopics) {
+          if (pendingTopic !== topic) continue;
+          pendingTopics.delete(token);
+          barrier.cancel(token);
+        }
+        for (const [id, owner] of subscriptions) {
+          if (owner.topic !== topic) continue;
+          forget(id);
+          // stopping 由 Host 先撤销 publisher；faulted 则可能仍持有只读 lease。
+          if (snapshot.state === "faulted") releaseDetached(id);
         }
       }
       for (const callback of sessionLifecycleListeners) callback(snapshot);
     });
   };
   const attachFrameUpstream = () => {
-    if (!upstream) {
-      upstream = agentService.onDynamicConversationFrame(workspace)((frame) =>
-        barrier.accept(frame),
-      );
+    if (!upstream && isCurrent()) {
+      const observer = observerGeneration;
+      upstream = agentService.onDynamicConversationFrame(workspace)((frame) => {
+        if (observer === observerGeneration && isCurrent()) barrier.accept(frame);
+      });
       logger.lifecycle.info("v4 conversation frame upstream attached", {
         ...lifecycleContext,
         event: "v4.conversation.frames.upstream_attached",
@@ -171,24 +328,25 @@ export function createAgentConversationTransport(
     }
   };
   const attachRuntimeRestartUpstream = () => {
+    if (!isCurrent()) return;
     runtimeRestartUpstream ??= agentService.onAgentRuntimeRestarted((event) => {
-      if (event.workspaceKey !== targetWorkspaceKey) return;
-      runtimeGeneration += 1;
-      // runtime generation 可复用 subId/ordinal；ownership 与 assembler 必须原子失效。
-      barrier.clear();
-      decoder.clear();
-      topicBySubscriptionId.clear();
+      if (!isCurrent() || !runtimeRestartUpstream || event.workspaceKey !== targetWorkspaceKey) return;
+      // unavailable 后的首个订阅可能亲自拉起新进程；restart 不能再次作废这份新请求。
+      if (!invalidatedOnUnavailable) clearRuntime();
+      invalidatedOnUnavailable = false;
       for (const restartListener of runtimeRestartListeners) restartListener("runtimeRestart");
     });
   };
   const attachRuntimeLifecycleUpstream = () => {
+    if (!isCurrent()) return;
     runtimeLifecycleUpstream ??=
       agentService.onAgentRuntimeLifecycle?.((event) => {
-        if (event.workspaceKey !== targetWorkspaceKey) return;
-        // 只转发、不动 runtimeGeneration/barrier/decoder/topicBySubscriptionId：那是
-        // onRuntimeRestart 的语义（新 runtime 已存在、可安全重订阅）。unavailable 时
-        // 旧 CLI 已死不会再有帧到达，而提前递增 generation 会让随后 restart 的
-        // ownership 判定错位。available 与 restart 同刻到达，清理由那一路完成。
+        if (!isCurrent() || !runtimeLifecycleUpstream || event.workspaceKey !== targetWorkspaceKey) return;
+        // unavailable 当场撤销旧代，不能等到懒启动；首次冷启的 available 则仍属在途订阅。
+        if (event.state === "unavailable") {
+          clearRuntime();
+          invalidatedOnUnavailable = true;
+        }
         for (const lifecycleListener of runtimeLifecycleListeners) {
           lifecycleListener(event.state);
         }
@@ -203,9 +361,26 @@ export function createAgentConversationTransport(
     }
     return bytes;
   };
+  const workflow = createWorkflowRunTransportMethods({ agentService, ensureHandshake, workspace });
+  const guardedRead = <P extends { sessionId: string }, T>(read: (params: P) => Promise<T>) =>
+    async (params: P): Promise<T> => {
+      const check = capture(params.sessionId);
+      try {
+        return await read(params);
+      } finally {
+        check();
+      }
+    };
   return {
-    getSessionLifecycle(sessionId) {
-      return agentService.getSessionLifecycle({ ...workspace, sessionId });
+    async getSessionLifecycle(sessionId) {
+      const check = capture(sessionId);
+      try {
+        const snapshot = await agentService.getSessionLifecycle({ ...workspace, sessionId });
+        if (snapshot && snapshot.sessionId !== sessionId) throw new Error("fault.subscription.notOwned");
+        return snapshot;
+      } finally {
+        check();
+      }
     },
     onSessionLifecycle(listener) {
       sessionLifecycleListeners.add(listener);
@@ -233,12 +408,15 @@ export function createAgentConversationTransport(
         status: "started",
         topic: params.topic,
       });
+      const check = capture(sessionId);
+      const subscribeRuntimeGeneration = runtimeGeneration;
+      const stops = sessionGenerations.get(params.topic)?.stops ?? 0;
       let pending: ReturnType<typeof barrier.begin> | undefined;
       try {
         await ensureHandshake();
+        check();
         pending = barrier.begin(params.topic);
-        const subscribeRuntimeGeneration = runtimeGeneration;
-        const subscribeSessionGeneration = sessionGenerations.get(params.topic) ?? 0;
+        pendingTopics.set(pending, params.topic);
         const result = await agentService.subscribeConversationV4({
           ...workspace,
           sessionId,
@@ -248,41 +426,22 @@ export function createAgentConversationTransport(
             ? { retryInitialization: params.retryInitialization }
             : {}),
         });
-        if (
-          subscribeRuntimeGeneration !== runtimeGeneration ||
-          subscribeSessionGeneration !== (sessionGenerations.get(params.topic) ?? 0)
-        ) {
-          // 旧 runtime 的迟到 ACK 可能复用新 runtime 的 subId；此处只能
-          // 丢本地 pending，不能向新 runtime 盲退订同名 subscription。
-          barrier.cancel(pending);
-          logger.lifecycle.warn("v4 conversation subscription ACK became stale", {
-            ...lifecycleContext,
-            durationMs: Date.now() - startedAt,
-            event: "v4.conversation.subscribe.stale_ack",
-            module: "ui.v4.conversation_transport",
-            runtimeGeneration,
-            sessionId,
-            status: "failed",
-            topic: params.topic,
-          });
-          throw new Error("fault.subscription.runtimeRestarted");
-        }
+        const { subscriptionId } = result.ack;
         try {
-          barrier.bind(pending, result.ack.subscriptionId);
+          check();
+          if (subscriptions.has(subscriptionId)) throw new Error("fault.subscription.notOwned");
+          barrier.bind(pending, subscriptionId);
         } catch (error) {
-          // ACK 前 physical batch 一旦越界就已经不完整，必须撤销 host
-          // subscription 并把明确 fault 交给调用方，不能返回一个可 activate 的 ACK。
-          try {
-            await agentService.unsubscribeConversationV4({
-              ...workspace,
-              subscriptionId: result.ack.subscriptionId,
-            });
-          } catch (cleanupError) {
-            logger.warn("[v4-conversation] failed to undo rejected subscription", cleanupError);
-          }
+          // 旧端口脱离或首帧越界仍需回收原 ACK；runtime/任务已停止时，同名 ID
+          // 却可能属于新实例。不得穿过这两道边界，更不能通过换绑后的代理退订。
+          if (
+            subscribeRuntimeGeneration === runtimeGeneration &&
+            stops === (sessionGenerations.get(params.topic)?.stops ?? 0) &&
+            !subscriptions.has(subscriptionId)
+          ) releaseDetached(subscriptionId);
           throw error;
         }
-        topicBySubscriptionId.set(result.ack.subscriptionId, params.topic);
+        subscriptions.set(subscriptionId, { topic: params.topic });
         logger.lifecycle.info("v4 conversation subscription acknowledged", {
           ...lifecycleContext,
           durationMs: Date.now() - startedAt,
@@ -297,6 +456,7 @@ export function createAgentConversationTransport(
         return result;
       } catch (error) {
         if (pending) barrier.cancel(pending);
+        check();
         logger.lifecycle.warn("v4 conversation subscription failed", {
           ...lifecycleContext,
           durationMs: Date.now() - startedAt,
@@ -309,14 +469,15 @@ export function createAgentConversationTransport(
           topic: params.topic,
         });
         throw error;
+      } finally {
+        if (pending) pendingTopics.delete(pending);
       }
     },
     activate(subscriptionId: string): void {
+      if (!isCurrent() || !subscriptions.has(subscriptionId)) return;
       const activation = barrier.activate(subscriptionId);
-      if (activation?.previousSubscriptionId) {
-        decoder.discard(activation.topic, activation.previousSubscriptionId);
-        topicBySubscriptionId.delete(activation.previousSubscriptionId);
-      }
+      const previous = activation?.previousSubscriptionId;
+      if (previous && previous !== subscriptionId && forget(previous)) releaseDetached(previous);
       logger.lifecycle.info("v4 conversation subscription activated", {
         ...lifecycleContext,
         event: "v4.conversation.subscribe.activated",
@@ -328,26 +489,30 @@ export function createAgentConversationTransport(
       });
     },
     async resync(params: ConversationResyncParams): Promise<V4ConversationResyncResult> {
-      await ensureHandshake();
-      const topic = topicBySubscriptionId.get(params.subscriptionId);
-      if (!topic) throw new Error("fault.subscription.notOwned");
-      // 必须在 RPC 前解开 decoder fail-closed 门；assembler ordinal tombstone 仍保留，
-      // 因此同 read 中早于 Promise continuation 到达的 K+1 recovery 可进入，<=K 仍丢。
-      decoder.recover(topic, params.subscriptionId);
-      return agentService.resyncConversationV4({
-        ...workspace,
-        subscriptionId: params.subscriptionId,
-        base: params.base,
-        ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
+      const { subscriptionId } = params;
+      const owner = subscriptions.get(subscriptionId);
+      if (!owner) throw new Error("fault.subscription.notOwned");
+      return request(parseConversationTopic(owner.topic), async () => {
+        if (subscriptions.get(subscriptionId) !== owner) throw new Error("fault.subscription.notOwned");
+        // RPC 前解开 fail-closed 门，保留 ordinal tombstone；退订后同 ID 也不再是原 owner。
+        decoder.recover(owner.topic, subscriptionId);
+        const result = await agentService.resyncConversationV4({
+          ...workspace,
+          subscriptionId,
+          base: params.base,
+          ...(params.forceSnapshot !== undefined ? { forceSnapshot: params.forceSnapshot } : {}),
+        });
+        if (subscriptions.get(subscriptionId) !== owner || result.ack.subscriptionId !== subscriptionId) {
+          throw new Error("fault.subscription.notOwned");
+        }
+        return result;
       });
     },
     async unsubscribe(subscriptionId: string): Promise<void> {
       // 本地 ownership 先释放；旧 service proxy 的 handshake/RPC 已失败时也不能继续投帧。
       const startedAt = Date.now();
-      barrier.forget(subscriptionId);
-      const subscriptionTopic = topicBySubscriptionId.get(subscriptionId);
-      topicBySubscriptionId.delete(subscriptionId);
-      if (subscriptionTopic) decoder.discard(subscriptionTopic, subscriptionId);
+      const subscriptionTopic = subscriptions.get(subscriptionId)?.topic;
+      if (!forget(subscriptionId)) return;
       logger.lifecycle.info("v4 conversation unsubscription started", {
         ...lifecycleContext,
         event: "v4.conversation.unsubscribe.started",
@@ -358,11 +523,7 @@ export function createAgentConversationTransport(
         ...(subscriptionTopic ? { topic: subscriptionTopic } : {}),
       });
       try {
-        await ensureHandshake();
-        await agentService.unsubscribeConversationV4({
-          ...workspace,
-          subscriptionId,
-        });
+        await releaseRemote(subscriptionId);
         logger.lifecycle.info("v4 conversation unsubscription completed", {
           ...lifecycleContext,
           durationMs: Date.now() - startedAt,
@@ -388,97 +549,124 @@ export function createAgentConversationTransport(
         throw error;
       }
     },
-    async sendCommand(
+    sendCommand(
       envelope: CommandEnvelope,
       context?: { projectId?: string | null },
     ): Promise<CommandAck> {
-      const hello = await ensureHandshake();
-      const payload = envelope.payload as {
-        planEnabled?: boolean;
-        config?: { planEnabled?: boolean };
-        firstInput?: { planEnabled?: boolean };
-        genUiContext?: unknown[];
-      };
-      // 旧 Host 会剥掉未知字段；不能把 yolo + Plan 错发成完全访问执行。
-      if (
-        hello.capabilities.independentPlanState !== true &&
-        (payload.planEnabled || payload.config?.planEnabled || payload.firstInput?.planEnabled)
-      ) {
-        throw new Error("proto.independentPlanUnsupported");
-      }
-      // 旧 Host 可能先剥掉未知字段，执行端检查无法找回已丢失的状态。
-      if (
-        envelope.type === "sendText" &&
-        payload.genUiContext?.length &&
-        hello.capabilities.genUiContext !== true
-      ) {
-        throw new Error("proto.genUiContextUnsupported");
-      }
-      return sendWithConversationDelayE2E(envelope, () =>
-        agentService.sendConversationCommandV4({ ...workspace, ...context, envelope }),
-      );
-    },
-    async queryCommands(params: CommandsQueryParams): Promise<CommandsQueryResult> {
-      await ensureHandshake();
-      return agentService.queryConversationCommandsV4({
-        ...workspace,
-        commands: params.commands,
+      return request(envelope.sessionId, async (hello, check) => {
+        const payload = envelope.payload as {
+          planEnabled?: boolean;
+          config?: { planEnabled?: boolean };
+          firstInput?: { planEnabled?: boolean };
+          genUiContext?: unknown[];
+        };
+        // 旧 Host 会剥掉未知字段；不能把 yolo + Plan 错发成完全访问执行。
+        if (
+          hello.capabilities.independentPlanState !== true &&
+          (payload.planEnabled || payload.config?.planEnabled || payload.firstInput?.planEnabled)
+        ) {
+          throw new Error("proto.independentPlanUnsupported");
+        }
+        if (
+          envelope.type === "sendText" &&
+          payload.genUiContext?.length &&
+          hello.capabilities.genUiContext !== true
+        ) {
+          throw new Error("proto.genUiContextUnsupported");
+        }
+        const ack = await sendWithConversationDelayE2E(envelope, () => {
+          // 即使发送本身被延迟，也只允许在原连接上行一次，绝不借换代重发。
+          check();
+          return agentService.sendConversationCommandV4({ ...workspace, ...context, envelope });
+        });
+        if (ack.commandId !== envelope.commandId) throw new Error("fault.command.ackMismatch");
+        return ack;
       });
     },
-    async rowsRange(params: V4ConversationRowsRangeParams): Promise<V4ConversationRowsRangeResult> {
-      await ensureHandshake();
-      return agentService.conversationRowsRangeV4({
+    queryCommands(params: CommandsQueryParams): Promise<CommandsQueryResult> {
+      return request(params.commands.map((key) => key.sessionId), () =>
+        agentService.queryConversationCommandsV4({ ...workspace, commands: params.commands }),
+      );
+    },
+    rowsRange(params: V4ConversationRowsRangeParams): Promise<V4ConversationRowsRangeResult> {
+      return request(params.sessionId, () => agentService.conversationRowsRangeV4({
         ...workspace,
         sessionId: params.sessionId,
         ...(params.beforeRowId !== undefined ? { beforeRowId: params.beforeRowId } : {}),
         limit: params.limit,
-      });
+      }));
     },
-    async plans(params: V4ConversationPlansParams): Promise<V4ConversationPlansResult> {
-      await ensureHandshake();
-      return agentService.conversationPlansV4({
-        ...workspace,
-        sessionId: params.sessionId,
-      });
+    plans(params: V4ConversationPlansParams): Promise<V4ConversationPlansResult> {
+      return request(params.sessionId, () =>
+        agentService.conversationPlansV4({ ...workspace, sessionId: params.sessionId }),
+      );
     },
-    // dwf journal 的两个只读查询拆在 agentConversationTransportWorkflowRuns.ts（max-lines 边界）。
-    ...createWorkflowRunTransportMethods({ agentService, ensureHandshake, workspace }),
-    async fileChanges(
+    workflowRunEvents: guardedRead(workflow.workflowRunEvents),
+    workflowRuns: guardedRead(workflow.workflowRuns),
+    workflowRunArtifacts: guardedRead(workflow.workflowRunArtifacts),
+    workflowRunArtifactData: guardedRead(workflow.workflowRunArtifactData),
+    workflowRunArtifactRead: guardedRead(workflow.workflowRunArtifactRead),
+    workflowRunWorkspace: guardedRead(workflow.workflowRunWorkspace),
+    workflowRunNodeResult: guardedRead(workflow.workflowRunNodeResult),
+    fileChanges(
       params: V4ConversationFileChangesParams,
     ): Promise<V4ConversationFileChangesResult> {
-      await ensureHandshake();
-      return agentService.conversationFileChangesV4({
+      return request(params.sessionId, () => agentService.conversationFileChangesV4({
         ...workspace,
         sessionId: params.sessionId,
         target: params.target,
         baseRevision: params.baseRevision,
         baseLogEpoch: params.baseLogEpoch,
-      });
+      }));
     },
-    async fileRewindPreview(
+    fileRewindPreview(
       params: V4ConversationFileRewindPreviewParams,
     ): Promise<V4ConversationFileRewindPreviewResult> {
-      await ensureHandshake();
-      return agentService.conversationFileRewindPreviewV4({
+      return request(params.sessionId, () => agentService.conversationFileRewindPreviewV4({
         ...workspace,
         sessionId: params.sessionId,
         target: params.target,
         baseRevision: params.baseRevision,
         baseLogEpoch: params.baseLogEpoch,
-      });
+      }));
     },
-    async attachmentPut(
+    attachmentPut(
       params: V4AttachmentPutParams,
       options?: AttachmentUploadOptions,
     ): Promise<V4AttachmentPutResult> {
-      await ensureHandshake();
-      return uploadAttachmentTransaction(agentService, workspace, params, options);
+      return request(params.sessionId, (_, check) =>
+        uploadAttachmentTransaction({
+          attachmentBeginV4(input) {
+            check();
+            return agentService.attachmentBeginV4(input);
+          },
+          attachmentChunkV4(input) {
+            check();
+            return agentService.attachmentChunkV4(input);
+          },
+          attachmentCommitV4(input) {
+            check();
+            return agentService.attachmentCommitV4(input);
+          },
+          // 中途换代仍应在原代理上清理已开始的上传事务。
+          attachmentAbortV4: (input) => agentService.attachmentAbortV4(input),
+        }, workspace, params, {
+          ...options,
+          onProgress(progress) {
+            check();
+            options?.onProgress?.(progress);
+          },
+        }),
+      );
     },
     async attachmentRead(params) {
       params.signal?.throwIfAborted();
+      const check = capture(params.sessionId);
       await ensureHandshake();
+      check();
       params.signal?.throwIfAborted();
-      if (target.createLocalMediaPreviewUrl && params.mediaType?.startsWith("video/")) {
+      if (!workspace.remoteSessionId && !workspace.workspaceIdentity &&
+        target.createLocalMediaPreviewUrl && params.mediaType?.startsWith("video/")) {
         const source = await agentService.attachmentPreviewSourceV4({
           ...workspace,
           sessionId: params.sessionId,
@@ -488,6 +676,7 @@ export function createAgentConversationTransport(
             ? { attachmentIndex: params.attachmentIndex }
             : {}),
         });
+        check();
         params.signal?.throwIfAborted();
         if (source.kind === "local_path") {
           return {
@@ -520,6 +709,7 @@ export function createAgentConversationTransport(
         });
         // 旧的 request-id 保护只会忽略晚到结果，Dialog 关闭后仍会继续拉取
         // 最多 30MiB 视频。高层读取拥有取消语义，在每个在途 chunk 返回后立即停住。
+        check();
         params.signal?.throwIfAborted();
         totalBytes ??= result.totalBytes;
         mediaType ??= result.mediaType;
@@ -556,7 +746,9 @@ export function createAgentConversationTransport(
     },
     async attachmentReadRange(params) {
       params.signal?.throwIfAborted();
+      const check = capture(params.sessionId);
       await ensureHandshake();
+      check();
       params.signal?.throwIfAborted();
       const result = await agentService.attachmentReadV4({
         ...workspace,
@@ -569,6 +761,7 @@ export function createAgentConversationTransport(
         offset: params.offset,
         limit: params.limit,
       });
+      check();
       params.signal?.throwIfAborted();
       return {
         bytes: decodeBase64Chunk(result.dataBase64),
@@ -586,8 +779,10 @@ export function createAgentConversationTransport(
       listeners.add(listener);
       attachFrameUpstream();
       return () => {
-        listeners.delete(listener);
+        if (!listeners.delete(listener)) return;
         if (listeners.size === 0) {
+          // 直连 Layer 没有 registry 的 abort 信号；末个帧观察者退出也必须封住迟到 ACK。
+          detach();
           upstream?.dispose();
           upstream = null;
           logger.lifecycle.info("v4 conversation frame upstream detached", {

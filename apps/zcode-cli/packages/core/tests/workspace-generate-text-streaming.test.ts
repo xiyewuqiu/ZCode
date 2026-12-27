@@ -375,6 +375,60 @@ describe("workspace generateText streaming aggregation", () => {
     expect(result.toolCalls?.[0]?.name).toBe("search_symbols");
   });
 
+  it.each([
+    ["prompt_enhance", undefined, /finish/u],
+    ["prompt_enhancer", undefined, /finish/u],
+    ["prompt_enhancer", { finishReason: "length" }, /output token/u],
+    [
+      "prompt_enhance",
+      { finishReason: "other", providerMetadata: { rawFinishReason: "max_tokens" } },
+      /output token/u,
+    ],
+  ] as const)(
+    "keeps partial %s deltas as previews only when finish is %j",
+    async (querySource, finish, expectedError) => {
+      const model = createStreamingModel({
+        streamEvents: (async function* () {
+          yield { type: "start" };
+          yield { type: "text_start", id: "t1" };
+          yield { type: "text_delta", id: "t1", text: "partial" };
+          yield { type: "text_end", id: "t1" };
+          if (finish) yield { type: "finish", ...finish, usage: {} };
+        })(),
+      });
+      const deltas: string[] = [];
+      await expect(
+        createRuntimeWithModel(model).generateWorkspaceText(
+          {
+            selection: { providerId: "test-provider", modelId: "glm-test" },
+            prompt: "enhance",
+            querySource,
+            stream: true,
+          },
+          { onTextDelta: (text) => deltas.push(text) },
+        ),
+      ).rejects.toThrow(expectedError);
+      expect(deltas).toEqual(["partial"]);
+    },
+  );
+
+  it("rejects explicit truncation only for enhancement on the whole-response fallback", async () => {
+    const model = createStreamingModel();
+    model.generateText = async () => ({ text: "partial", finishReason: "length", usage: {} });
+    const runtime = createRuntimeWithModel(model);
+    const input = {
+      selection: { providerId: "test-provider", modelId: "glm-test" },
+      prompt: "summarize",
+      stream: true,
+    };
+    await expect(
+      runtime.generateWorkspaceText({ ...input, querySource: "prompt_enhancer" }),
+    ).rejects.toThrow(/output token/u);
+    await expect(
+      runtime.generateWorkspaceText({ ...input, querySource: "context_file_summary" }),
+    ).resolves.toMatchObject({ text: "partial", finishReason: "length" });
+  });
+
   it("propagates maxRetries=0 as single-attempt and skips usage persistence for unpersisted runtimes", async () => {
     const seen: (ModelInvocationContext | undefined)[] = [];
     const model = createStreamingModel({ maxOutputTokens: 4_096 });

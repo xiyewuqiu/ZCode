@@ -451,7 +451,7 @@ Provider-visible 恢复规则：
   provider-neutral 媒体 block，没有附件时继续使用 `state.output`。`metadata.providerIsError` 为 true
   时带 `is_error`，否则不带。
 - `error` tool part 转为失败 tool result。
-- `pending` / `running` tool part 一律转为失败 tool result，内容为 `[Tool execution was interrupted before resume]`。这样可以避免 provider 收到 dangling tool call。
+- `pending` / `running` tool part 仍用 `[Tool execution was interrupted before resume]` 配齐失败 tool result，避免 dangling tool call。该占位只表示没有终态回执，不代表外部操作失败、没有发生或可自动重试。冷恢复另按下文区分安全继续与结果未知。
 - 没有有效文本、reasoning 或 tool part 的未完成 assistant message 不进入模型上下文。
 - 每条恢复的条目带 `time`（不进入 provider 请求）：assistant message 及其 tool result 取
   `time.completed`，缺失时取 `time.created`；其余取 `time.created`。静默提醒按它计时，规则见
@@ -605,10 +605,25 @@ V4 `forkAssistant` 可带 `targetCwd: { cwd, childSessionId, worktreeCreation }`
 
 ### 崩溃恢复
 
-恢复时不尝试恢复进程内 runner。
+```text
+生命周期独占登记（禁止并发准入）→ 新 Runtime.resumeFromStore({ coldRecoveryOwner: true })
+  → 固定本 session 已接纳输入与旧排队、待审批快照 → 重建历史、按原身份查回执
+  → 仅对 admitted 做条件结算并核对终态 → 退役旧队列投影 → session_resumed.recovery → 开放新准入
+非独占恢复 / fork 初始化 / 已打开的 Runtime → historyOnly，不扫账本、不裁决在途执行
+```
 
-- assistant message 没有 `time.completed`：标记为 interrupted。
-- tool part 是 `running`：标记为 stale/interrupted，必要时允许用户重试。
+`coldRecoveryOwner` 仅是 CLI 内部调用参数，不能从命令正文、trace、时钟、旧事件缺席或目录相同推断。执行归属由上层生命周期保障；Core 不转让 lease，不重建 runner、审批、编辑锁、预留或自动执行队列。只有独占冷恢复才读取并结算 `session_input`，普通重读、fork 初始化、已打开 Runtime 都不得退役队列投影或写账本。存储读取或必要结算失败时不宣布成功。`session_resumed` 保留原字段，附加 `recovery`，不增加共享协议事件：
+
+- `mode` 为 `historyOnly` 或 `coldRecovery`，取决于本次实际取得的独占快照，不取决于调用参数本身。两者均 `executionResumed: false`，原 `recoveredSteerInputCount` 恒为 0。`history` 只记录有效分支水化量，原 `interruptedToolCount` 是模型历史补齐量，不是执行终态。普通重读不重新裁决或宣布旧操作安全，重建模型历史不能丢掉此前的待确认提示。
+- 冷恢复的 `incompleteSteps` 按同一 assistant 分别计数已成功、已报错和中断工具。成功与报错、中断或未完成步骤并存为 `partial`；无成功则按证据标记 `interrupted` 或 `failed`。`completed` 带 `providerIsError` 是报错；只有部分工具成功绝不等于整轮成功。只保留消息、轮次、状态与计数，不带参数或输出。合成时间线、fork 复制历史不构成本会话执行。
+- `safeToContinue`：中断调用需有原消息、part 与调用 ID，注册契约明确只读、无破坏性，且工具与权限声明的作用范围都为 `none`，才能从历史边界安全继续。该分类不是外部幂等令牌，打开会话本身不执行工具或模型。允许自动续做的本地步骤只有拿到确切回执后的幂等对账：同会话用户消息的原命令、队列项、客户端和意图类型一致，或同命令的 compact 时间线已落盘，按原输入 ID 补 `promoted`，不重发消息、不伪造工具成功。恢复中断的 compact 时保留同会话、同消息、同操作的原 marker 命令身份；多个消费目标不猜测。读到待结算记录但缺少对应的条件写入能力时，恢复失败，不发布成功事件。
+- `acceptedIntents`：`admitted` 只证明受理。无确定消费回执的用户输入保留 `id`、原 `sourceCommandId`、`queueItemId`、`clientId`、`kind`、投递方式、接纳序号及账本原始意图的安全身份字段；不得带入原始正文、附件、凭据、请求摘要或其它敏感 payload。独占冷恢复将孤立记录结算为 `failed / fault.command.outcomeUnknown`，需核实确认，不再算活跃工作，也不等于执行失败。旧后台通知只退役为 `discarded / session_resumed`。`TurnSteerDiscarded(session_resumed)` 只清旧内存投影，不反向改写账本。已终态、其他会话或新准入不得覆盖。原 `requestIdentity`、`sourceCommandType` 由存储同 ID 更新原子保留。
+- `reconciledInputCount` 只计核对过原行和目标的晋升，不等于执行。回执只认本会话有效分支的真实输入（含压缩前原始证据），不认空消息壳、fork 副本或回退分支。条件写无返回值时按主键或批量读回；仍是原 `admitted` 则失败，若并发收口则尊重实际终态。部分写入后中断，再次独占打开只修余项并重现已落盘的未知结果。
+- `retiredSteerInputCount` 只计实际摘除的旧队列项。仅有排队事件、查无账本行时列为 `unconfirmedQueue`（输入与目标轮 ID），不造接纳或可重发凭据。旧 `pendingApprovals` 只留请求和调用身份，不代替用户决定或重建审批；待审批调用不能判为安全。暖恢复和新准入不参与清扫。
+- `unknownEffects`：无终态回执的 `pending` / `running` 调用和服务端中断占位，除明确安全的只读调用外，按原消息、part、调用与轮次标记外部效果未知。同号但工具、声明位置或参数冲突的回执不得覆盖未决调用。未知副作用、未决输入、孤立排队或旧审批令冷恢复 `requiresConfirmation: true`。不改写历史结果；在模型上下文中明确要求先核实、征得确认再重试。没有 `time.completed` 的 assistant 不作为成功证据。
+
+回归验收：混合成功、报错与中断工具，同号不同参数、服务端占位、旧审批、纯事件队列、回退及 fork 回执隔离、部分结算后重开、暖恢复不查账、并发替换与无主键查询时条件写落空。验证原投递身份与正文隔离，打开时模型、工具和新准入调用均为零。
+
 - session 有 `time_compacting`：清掉并重新判断是否需要 compact。
 - session 有 `revert`：展示可 cleanup / unrevert 的状态。
 

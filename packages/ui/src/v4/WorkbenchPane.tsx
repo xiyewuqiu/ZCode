@@ -4,7 +4,9 @@ import {
 } from "@/project-sidebar/RemoteConversationDisconnected.js";
 /* oxlint-disable eslint(max-lines) -- WorkbenchLeafPane 集中承载 pane focus、per-pane provider 与恢复守卫；拆散会让 focus/session 绑定链路跨文件跳转。 */
 // 分屏叶子 pane：Focus 层外壳 + per-pane 数据面接线 + 恢复守卫。宿主 = V4WorkspaceChatArea。
-import { memo, useCallback, useEffect, useMemo, type CSSProperties, type ReactNode } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, type CSSProperties, type ReactNode } from "react";
+import { V4PaneConversationProvider, useV4Conversation } from "@/v4/V4ConversationContext.js";
+import { useRemoteConversationAvailable } from "@/v4/RemoteConversationAvailability.js";
 import { TID_V4_PANE_SHELL, testId } from "@zcode/shared/test-ids";
 import type {
   GitChangeSourceId,
@@ -26,16 +28,15 @@ import type {
   OpenScopedPlanDetailSideTabRequest,
   OpenScopedWorkflowActorSessionSideTabRequest,
   OpenScopedWorkflowArtifactSideTabRequest,
-  OpenScopedAttachmentPreviewSideTabRequest,
   OpenScopedWorkflowRunSideTabRequest,
   OpenScopedWorkflowRunDirectorySideTabRequest,
   OpenScopedWorkflowWorkspaceSideTabRequest,
+  OpenScopedAttachmentPreviewSideTabRequest,
   SyncSubagentSessionTabsRequest,
 } from "@/lib/workspaceSidePane.js";
 import { SessionPane } from "@/v4/SessionPane.js";
 import type { PaneWorkspaceBadge } from "@/v4/ConversationHeader.js";
 import { type RegisterConversationDropTarget } from "@/v4/composer/conversationDropTarget.js";
-import { V4PaneConversationProvider } from "@/v4/V4ConversationContext.js";
 import {
   paneWorkspaceKey,
   V4_PRIMARY_PANE_ID,
@@ -147,12 +148,13 @@ function PaneRestoredGuard({
 }: PaneRestoredGuardProps) {
   const services = useServices();
   const agentService = services.zcodeAgentService;
-  const { workspacePath, workspaceIdentity, remoteSessionId } = scope;
+  const { workspacePath, workspaceIdentity } = scope;
+  const { remoteSessionId } = useV4Conversation();
+  const available = useRemoteConversationAvailable();
 
-  useEffect(() => {
-    if (!agentService) {
-      return;
-    }
+  // 分屏复用 paneId。提交新绑定时同步撤掉旧监听，断线留屏期间不拿旧端点的缓存判删除。
+  useLayoutEffect(() => {
+    if (!agentService || !available) return;
     const indexScope: SessionsIndexScope = {
       workspaceKey: paneWorkspaceKey({ workspacePath, workspaceIdentity }),
       workspacePath,
@@ -162,10 +164,16 @@ function PaneRestoredGuard({
     const store = acquireSessionsIndex(indexScope, agentService);
     let disposed = false;
     let settled = false;
+    let retained = store.getStatus() === "live" ? null : store.getState();
     const evaluate = () => {
-      if (disposed || settled || store.getState().workspaceId === null) {
+      if (disposed || settled) return;
+      const current = store.getState();
+      if (store.getStatus() !== "live") {
+        retained = current;
         return;
       }
+      // ACK 先于首帧；换连接后仍可能保留旧 workspaceId，它不能证明新索引缺少会话。
+      if (current.workspaceId === null || current === retained) return;
       settled = true;
       const exists = store.getSessions().some((summary) => summary.sessionId === sessionId);
       if (exists) {
@@ -183,6 +191,7 @@ function PaneRestoredGuard({
     };
   }, [
     agentService,
+    available,
     paneId,
     sessionId,
     workspacePath,
@@ -198,6 +207,7 @@ function PaneRestoredGuard({
 /** primary pane 的 shell 侧绑定（activeTaskId 选择态 + 回调，不进 paneLayoutStore）。 */
 export interface WorkbenchShellBinding {
   workspacePath: string;
+  isDesktop?: boolean;
   workspaceIdentity?: string;
   remoteSessionId?: string;
   readOnly?: boolean;
@@ -367,7 +377,11 @@ export function WorkbenchLeafPane({
     return null;
   }
 
-  const isShellWorkspace = paneWorkspaceKey(scope) === shellWorkspaceKey;
+  // 只有路径、没有持久身份的恢复页还需核对连接，不能继承同路径另一 Host 的只读状态或操作。
+  const isShellWorkspace = paneWorkspaceKey(scope) === shellWorkspaceKey && (
+    Boolean(scope.workspaceIdentity?.trim()) ||
+    (scope.remoteSessionId?.trim() || null) === (shell.remoteSessionId?.trim() || null)
+  );
   const sessionId = isPrimary
     ? (primaryBinding?.sessionId ?? shell.sessionId)
     : (binding?.sessionId ?? null);
@@ -408,6 +422,7 @@ export function WorkbenchLeafPane({
         ) : null}
         <SessionPane
           paneId={paneId}
+          isDesktop={shell.isDesktop}
           readOnly={readOnly}
           readOnlyReason={isShellWorkspace ? shell.readOnlyReason : undefined}
           sessionId={sessionId}
@@ -424,7 +439,7 @@ export function WorkbenchLeafPane({
           onSessionCreated={handleSessionCreated}
           onSessionDeleted={handleSessionDeleted}
           focused={focused}
-          allowEscapeStopOutsidePane={shell.allowEscapeStopOutsidePane}
+          allowEscapeStopOutsidePane={shell.allowEscapeStopOutsidePane && !readOnly}
           onClosePane={isPrimary ? undefined : handleClosePane}
           workspaceBadge={!isPrimary && !isShellWorkspace ? workspaceBadgeFor(scope) : undefined}
           draftComposerHeader={isPrimary && !primaryBinding ? shell.draftComposerHeader : undefined}

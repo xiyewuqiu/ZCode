@@ -20,7 +20,10 @@ import {
   resolveNativeSearchReleasePlan,
 } from "../../../scripts/native-search-tools-config.mjs";
 import { isSharpRequiredByComputerUse, verifyStagedSharp } from "./sharp-package-assets.mjs";
-import { resolveTargetNodePtyPrebuildSource } from "./node-pty-package-assets.mjs";
+import { resolveTargetNodePtyPackageRoot } from "./node-pty-package-assets.mjs";
+import {
+  resolveDesktopRuntimeEntryPaths,
+} from "./desktop-runtime-manifest.mjs";
 import { resolveTargetPlatform } from "./target-platform.mjs";
 import {
   collectPackageToolProblems,
@@ -269,7 +272,7 @@ export function collectPlatformPreflightProblems({
   }
 
   const requiredProductionFiles = [
-    resolve(desktopPackageRoot, "out", "main", "bootstrap.js"),
+    ...resolveDesktopRuntimeEntryPaths(desktopPackageRoot),
     resolve(desktopPackageRoot, "out", "renderer", "index.html"),
   ];
   for (const filePath of requiredProductionFiles) {
@@ -314,7 +317,7 @@ export function collectPlatformPreflightProblems({
   }
 
   try {
-    resolveTargetNodePtyPrebuildSource({ desktopPackageRoot, targetPlatform });
+    resolveTargetNodePtyPackageRoot({ desktopPackageRoot, targetPlatform });
   } catch (error) {
     problems.push(error instanceof Error ? error.message : String(error));
   }

@@ -1,28 +1,33 @@
 import type { ContextEdge, ContextEngineLogger, ContextSymbol } from "./contract.js";
+import { yieldToEventLoop } from "./async.js";
 import type { ExtractedReferenceDraft } from "./extract/index.js";
-import { resolveAllWorkspaceEdges } from "./imports.js";
+import { createWorkspaceEdgeResolver, type FileReferenceInput, type WorkspaceEdgeResolver } from "./imports.js";
 import { loadAllFilesForGraph, loadAllSymbolsGroupedByFile } from "./sqliteQueries.js";
 import type { ContextSqliteStore } from "./sqliteStore.js";
 import { buildWorkspaceConfigResolver } from "./workspaceConfigResolver.js";
 
 /**
  * 引用图（import / call / type_ref / jsx）重建（v3 M2 从 indexer 抽出）。
- *
- * 两条不变量：
- * 1. **只替换重算过的 source_file**，绝不 `DELETE FROM edges` 清全表——
- *    冷启动后 `refsByFile` 只包含本轮变化的文件，整表重建会抹掉未变化文件的调用边；
- * 2. 没有内存引用的文件保留库里的旧行（内容没变，旧边仍然有效）。
+ * 只替换重算过的 source_file，绝不清全表。未知 refs 必须保留磁盘边；
+ * 已解析且确实没有引用的文件才用空数组清理旧边。
  */
-
 export interface EdgeRebuildInput {
   workspacePath: string;
   store: ContextSqliteStore;
   /** 本进程已解析过的文件引用；缺席表示该文件引用未知。 */
   refsByFile: ReadonlyMap<string, readonly ExtractedReferenceDraft[]>;
   logger: ContextEngineLogger;
+  /** true 表示本代已被 pause/cancel 或持久 generation 作废。 */
+  isInterrupted?: () => boolean;
 }
 
-/** 增量：只重算指定 source files 的边（refs 必须已知，否则会写入空引用）。 */
+// 解析窗口与写锁预算分开：解析要摊薄目录/导出表的构造成本，写入则要及时让出事件循环。
+const MAX_SOURCES_PER_WINDOW = 1_024;
+const MAX_DRAFTS_PER_WINDOW = 32_768;
+const MAX_SOURCES_PER_TRANSACTION = 128;
+const MAX_EDGES_PER_TRANSACTION = 4_096;
+
+/** 增量：只重算指定 source files 的边。 */
 export async function rebuildEdgesForSubset(
   input: EdgeRebuildInput & {
     sourceFiles: readonly string[];
@@ -31,93 +36,126 @@ export async function rebuildEdgesForSubset(
     symbolsByFile?: ReadonlyMap<string, ContextSymbol[]>;
   },
 ): Promise<void> {
-  const { sourceFiles } = input;
-  if (sourceFiles.length === 0) return;
-  const allFiles = loadAllFilesForGraph(input.store);
-  if (allFiles.length === 0) return;
-  const knownPaths = new Set(allFiles.map((file) => file.path));
-  const symbolsByFile = input.symbolsByFile ?? loadAllSymbolsGroupedByFile(input.store);
-  const configResolver = await buildWorkspaceConfigResolver(input.workspacePath, [...knownPaths]);
-  const goModulePath =
-    input.knownGoModulePath !== undefined
-      ? input.knownGoModulePath
-      : input.store.getMeta("go_module_path");
-
-  const fileMap = new Map(allFiles.map((file) => [file.path, file]));
-  const subsetInputs = sourceFiles
-    .map((path) => fileMap.get(path))
-    .filter((file): file is NonNullable<typeof file> => Boolean(file))
-    .map((file) => ({
-      filePath: file.path,
-      imports: file.imports,
-      references: input.refsByFile.get(file.path) ?? [],
-    }));
-  if (subsetInputs.length === 0) return;
-
-  const { edges } = resolveAllWorkspaceEdges({
-    files: subsetInputs,
-    symbolsByFile,
-    knownPaths,
-    goModulePath,
-    configResolver,
-  });
-
-  const grouped = new Map<string, ContextEdge[]>();
-  for (const sourceFile of sourceFiles) grouped.set(sourceFile, []);
-  for (const edge of edges) {
-    grouped.get(edge.sourceFile)?.push(edge);
-  }
-  input.store.runTransaction(() => {
-    input.store.replaceEdgesForFiles(grouped);
-  });
+  await rebuildKnownSources(input, new Set(input.sourceFiles));
 }
 
 /** 全量：只重算 refs 已知的文件，其余文件保留库中已有的边。 */
 export async function rebuildWorkspaceEdges(
   input: EdgeRebuildInput & { knownGoModulePath?: string | null },
 ): Promise<void> {
-  const allFiles = loadAllFilesForGraph(input.store);
-  if (allFiles.length === 0) return;
-  const knownPaths = new Set(allFiles.map((file) => file.path));
-  const symbolsByFile = loadAllSymbolsGroupedByFile(input.store);
-  const configResolver = await buildWorkspaceConfigResolver(input.workspacePath, [...knownPaths]);
-  const goModulePath =
-    input.knownGoModulePath !== undefined
-      ? input.knownGoModulePath
-      : input.store.getMeta("go_module_path");
+  await rebuildKnownSources(input);
+}
 
-  const filesWithKnownRefs = allFiles.filter((file) => input.refsByFile.has(file.path));
-  if (filesWithKnownRefs.length === 0) {
-    input.logger.debug(
-      "context-engine: skip workspace edge rebuild; no in-memory references after restart",
-    );
+async function rebuildKnownSources(
+  input: EdgeRebuildInput & {
+    knownGoModulePath?: string | null;
+    symbolsByFile?: ReadonlyMap<string, ContextSymbol[]>;
+  },
+  subset?: ReadonlySet<string>,
+): Promise<void> {
+  assertEdgeRebuildActive(input);
+  if (subset?.size === 0) return;
+  const allFiles = loadAllFilesForGraph(input.store);
+  if (!allFiles.length) {
+    // 全量构建后工作区已为空时，文件删除不会级联清理无外键的 edges；只在全量入口清空残留边。
+    if (!subset) {
+      input.store.runTransaction(
+        () => input.store.clearAllEdgesInTransaction(),
+        () => !input.isInterrupted?.(),
+      );
+    }
     return;
   }
-  if (filesWithKnownRefs.length < allFiles.length) {
-    input.logger.debug(
-      `context-engine: partial edge rebuild ${filesWithKnownRefs.length}/${allFiles.length}; keeping stored edges for unchanged files`,
-    );
-  }
+  if (!input.refsByFile.size) return;
+  const knownPaths = new Set(allFiles.map((file) => file.path));
+  const configResolver = await buildWorkspaceConfigResolver(input.workspacePath, [...knownPaths]);
+  assertEdgeRebuildActive(input);
+  let symbolsByFile = input.symbolsByFile;
+  let edgeResolver: WorkspaceEdgeResolver | undefined;
+  let resolverHasSymbols = false;
+  const goModulePath = input.knownGoModulePath !== undefined
+    ? input.knownGoModulePath : input.store.getMeta("go_module_path");
 
-  const fileInputs = filesWithKnownRefs.map((file) => ({
-    filePath: file.path,
-    imports: file.imports,
-    references: input.refsByFile.get(file.path) ?? [],
-  }));
-  const { edges } = resolveAllWorkspaceEdges({
-    files: fileInputs,
-    symbolsByFile,
-    knownPaths,
-    goModulePath,
-    configResolver,
-  });
+  // 一次性解析全仓既复制整张边图，又会撞到 buildImportGraph 的全局边数上限，
+  // 后半仓的显式 import 会被当成没有。只分割源文件，所有窗口仍使用同一份全仓目标快照。
+  let files: FileReferenceInput[] = [];
+  let drafts = 0;
+  const flush = async (): Promise<void> => {
+    assertEdgeRebuildActive(input);
+    const grouped = new Map<string, ContextEdge[]>();
+    for (const file of files) grouped.set(file.filePath, []);
+    if (drafts > 0) {
+      // 纯文本或只含 import 的窗口无需遍历整仓导出符号表。
+      const hasReferences = files.some((file) => file.references.length > 0);
+      if (hasReferences) symbolsByFile ??= loadAllSymbolsGroupedByFile(input.store);
+      if (!edgeResolver || (hasReferences && !resolverHasSymbols)) {
+        edgeResolver = createWorkspaceEdgeResolver({
+          symbolsByFile: hasReferences && symbolsByFile ? symbolsByFile : new Map(),
+          knownPaths,
+          goModulePath,
+          configResolver,
+        });
+        resolverHasSymbols = hasReferences;
+      }
+      const { edges } = edgeResolver.resolve(files);
+      assertEdgeRebuildActive(input);
+      for (const edge of edges) grouped.get(edge.sourceFile)!.push(edge);
+    }
+    files = [];
+    drafts = 0;
+    await replaceSourceBatches(input, grouped);
+  };
 
-  const grouped = new Map<string, ContextEdge[]>();
-  for (const file of filesWithKnownRefs) grouped.set(file.path, []);
-  for (const edge of edges) {
-    grouped.get(edge.sourceFile)?.push(edge);
+  let skipped = 0;
+  for (const file of allFiles) {
+    if (subset && !subset.has(file.path)) continue;
+    const references = input.refsByFile.get(file.path);
+    if (!references) {
+      skipped += 1;
+      continue;
+    }
+    const count = file.imports.length + references.length;
+    if (files.length && (files.length >= MAX_SOURCES_PER_WINDOW || drafts + count > MAX_DRAFTS_PER_WINDOW)) {
+      await flush();
+    }
+    files.push({ filePath: file.path, imports: file.imports, references });
+    drafts += count;
   }
-  input.store.runTransaction(() => {
-    input.store.replaceEdgesForFiles(grouped);
-  });
+  if (files.length) await flush();
+  if (skipped) input.logger.debug(`context-engine: preserving ${skipped} edge sources without hydrated references`);
+}
+
+async function replaceSourceBatches(
+  input: EdgeRebuildInput,
+  grouped: ReadonlyMap<string, ContextEdge[]>,
+): Promise<void> {
+  const batch = new Map<string, ContextEdge[]>();
+  let edgeCount = 0;
+  const commit = async (): Promise<void> => {
+    assertEdgeRebuildActive(input);
+    // 同一源文件的删旧和插新不可拆分。事务锁内及提交前复核运行代，store 同时复核授权代。
+    input.store.runTransaction(() => input.store.replaceEdgesForFiles(batch), () => !input.isInterrupted?.());
+    batch.clear();
+    edgeCount = 0;
+    await yieldToEventLoop();
+    assertEdgeRebuildActive(input);
+  };
+  for (const [sourceFile, edges] of grouped) {
+    if (batch.size && (batch.size >= MAX_SOURCES_PER_TRANSACTION || edgeCount + edges.length > MAX_EDGES_PER_TRANSACTION)) {
+      await commit();
+    }
+    batch.set(sourceFile, edges);
+    edgeCount += edges.length;
+  }
+  if (batch.size) await commit();
+}
+
+function assertEdgeRebuildActive(input: EdgeRebuildInput): void {
+  if (!input.isInterrupted?.()) return;
+  // 过期代在配置解析后也必须显式失败；静默 return 会让外层误签 complete。
+  const error = new Error("context-engine: index generation changed during edge rebuild") as Error & {
+    code?: string;
+  };
+  error.code = "index_generation_changed";
+  throw error;
 }

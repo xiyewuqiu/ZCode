@@ -6,32 +6,40 @@
 // - 第二窗口只读订阅复用既有 v4 物理帧（ConversationTopicWireCandidate）与 ACK 形状，
 //   不另造投影、delta 或第二套会话事件类型。
 import { z } from "zod";
+import { commandsQueryParamsSchema } from "../zcode-protocol-v4/command.js";
+import { opaqueProtocolIdSchema as residentIdSchema } from "../zcode-protocol-v4/core.js";
 import {
+  conversationResyncParamsSchema,
   conversationTopicWireCandidateSchema,
   v4ConversationResyncResultSchema,
+  v4ConversationSubscribeParamsSchema,
   v4ConversationSubscribeResultSchema,
 } from "../zcode-protocol-v4/transport.js";
 
 const nonEmptyStringSchema = z.string().trim().min(1);
-
+// Host 仅规范化 workspaceIdentity，实际路径与租约等关联键不能修剪后重定向。
 const workspaceFields = {
-  workspacePath: nonEmptyStringSchema,
-  workspaceIdentity: nonEmptyStringSchema.optional(),
+  workspacePath: residentIdSchema,
+  workspaceIdentity: nonEmptyStringSchema.refine((value) => !value.includes("\0")).optional(),
 } as const;
 
 export const sessionResidentWorkspaceTargetSchema = z.object(workspaceFields).strict();
 export type SessionResidentWorkspaceTarget = z.infer<typeof sessionResidentWorkspaceTargetSchema>;
 
+const v4SubscribeFields = v4ConversationSubscribeParamsSchema.shape;
+
 export const sessionResidentSubscribeOptionsSchema = z
   .object({
-    base: z.object({ logEpoch: z.string(), seq: z.number() }).optional(),
-    visibility: z.enum(["foreground", "background"]).optional(),
-    retryInitialization: nonEmptyStringSchema.optional(),
-    // 由 Host B 从其可信 clientHello 得到；透传给 owner Host 的内部可信 base 订阅，
-    // 保证 owner CLI 发出的帧形状与订阅窗口期望的消费者能力一致。
-    workflowRunDeltas: z.boolean().optional(),
-    pluginDiscoveryUi: z.boolean().optional(),
-    historyFirst: z.boolean().optional(),
+    // 旧副本允许负数、小数水位；复用 v4 恢复校验，首订阅无水位时省略而不传 null。
+    base: conversationResyncParamsSchema.shape.base.unwrap().optional(),
+    visibility: v4SubscribeFields.visibility,
+    retryInitialization: residentIdSchema.optional(),
+    // owner 固定使用桌面模式会让手机误走连续投递和本地预览。模式取自可信端口，
+    // 能力取自该连接的 clientHello，随只读 lease 绑定；clientMode 仅为兼容旧信封可省略。
+    clientMode: v4SubscribeFields.clientMode.optional(),
+    workflowRunDeltas: v4SubscribeFields.workflowRunDeltas,
+    pluginDiscoveryUi: v4SubscribeFields.pluginDiscoveryUi,
+    historyFirst: v4SubscribeFields.historyFirst,
   })
   .strict();
 export type SessionResidentSubscribeOptions = z.infer<
@@ -138,7 +146,7 @@ function errorResultSchema<T extends SessionResidentMessageType>(type: T) {
   return z
     .object({
       type: z.literal(type),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(false),
       error: nonEmptyStringSchema,
       code: nonEmptyStringSchema.optional(),
@@ -149,32 +157,51 @@ function errorResultSchema<T extends SessionResidentMessageType>(type: T) {
 export const sessionResidentAcquireMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.Acquire),
-    requestId: nonEmptyStringSchema,
-    sessionId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    sessionId: residentIdSchema,
     ...workspaceFields,
+    // 无订阅首写只申请写权；已有异主时拒绝，不能为此唤醒 owner 或创建只读订阅。
+    writeOnly: z.literal(true).optional(),
+    // 只允许持有父代的 Host 登记已物化 child，不能退化成普通 first-wins。
+    childOf: z.object({
+      parentSessionId: residentIdSchema,
+      parentWriteLeaseId: residentIdSchema,
+      kind: z.enum(["fork", "selection_side_chat"]),
+    }).strict().optional(),
     options: sessionResidentSubscribeOptionsSchema.default({}),
   })
-  .strict();
+  .strict()
+  // 写准入（包括 child 登记）不建立订阅。旧 Host 会带 options: {}，不能夹带端口能力或水位。
+  .refine((message) => !message.writeOnly || Object.keys(message.options).length === 0, {
+    path: ["options"],
+    message: "Write-only acquire cannot request a subscription",
+  })
+  .refine(
+    (message) => !message.childOf ||
+      (message.writeOnly === true && message.childOf.parentSessionId !== message.sessionId),
+    { path: ["childOf"], message: "Child binding requires write-only acquire and a distinct parent" },
+  );
 export type SessionResidentAcquireMessage = z.infer<typeof sessionResidentAcquireMessageSchema>;
 
 export const sessionResidentAcquireResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.AcquireResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       mode: z.literal("owner"),
-      ownerHostId: nonEmptyStringSchema,
+      ownerHostId: residentIdSchema,
+      writeLeaseId: residentIdSchema.optional(),
     })
     .strict(),
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.AcquireResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       mode: z.literal("readonly"),
-      leaseId: nonEmptyStringSchema,
-      ownerHostId: nonEmptyStringSchema,
+      leaseId: residentIdSchema,
+      ownerHostId: residentIdSchema,
       result: v4ConversationSubscribeResultSchema,
     })
     .strict(),
@@ -187,8 +214,8 @@ export type SessionResidentAcquireResultMessage = z.infer<
 export const sessionResidentReleaseMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.Release),
-    requestId: nonEmptyStringSchema,
-    leaseId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    leaseId: residentIdSchema,
   })
   .strict();
 export type SessionResidentReleaseMessage = z.infer<typeof sessionResidentReleaseMessageSchema>;
@@ -197,7 +224,7 @@ export const sessionResidentReleaseResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.ReleaseResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       alreadyReleased: z.boolean().optional(),
     })
@@ -211,9 +238,9 @@ export type SessionResidentReleaseResultMessage = z.infer<
 export const sessionResidentResyncMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.Resync),
-    requestId: nonEmptyStringSchema,
-    leaseId: nonEmptyStringSchema,
-    base: z.object({ logEpoch: z.string(), seq: z.number() }).nullable(),
+    requestId: residentIdSchema,
+    leaseId: residentIdSchema,
+    base: conversationResyncParamsSchema.shape.base,
     forceSnapshot: z.boolean().optional(),
   })
   .strict();
@@ -223,7 +250,7 @@ export const sessionResidentResyncResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.ResyncResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       result: v4ConversationResyncResultSchema,
     })
@@ -237,9 +264,9 @@ export type SessionResidentResyncResultMessage = z.infer<
 export const sessionResidentReadMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.Read),
-    requestId: nonEmptyStringSchema,
-    leaseId: nonEmptyStringSchema.optional(),
-    sessionId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    leaseId: residentIdSchema.optional(),
+    sessionId: residentIdSchema,
     ...workspaceFields,
     method: sessionResidentReadonlyMethodSchema,
     params: z.record(z.string(), z.unknown()),
@@ -247,16 +274,15 @@ export const sessionResidentReadMessageSchema = z
   .strict();
 export type SessionResidentReadMessage = z.infer<typeof sessionResidentReadMessageSchema>;
 
+// local 只是让请求端自行查询；只有远端已经执行的查询才有 result（允许合法的 null）。
+const readSuccessFields = {
+  type: z.literal(SessionResidentMessageTypes.ReadResult),
+  requestId: residentIdSchema,
+  ok: z.literal(true),
+};
 export const sessionResidentReadResultMessageSchema = z.union([
-  z
-    .object({
-      type: z.literal(SessionResidentMessageTypes.ReadResult),
-      requestId: nonEmptyStringSchema,
-      ok: z.literal(true),
-      route: z.enum(["local", "remote"]),
-      result: z.unknown().optional(),
-    })
-    .strict(),
+  z.strictObject({ ...readSuccessFields, route: z.literal("local") }),
+  z.strictObject({ ...readSuccessFields, route: z.literal("remote"), result: z.unknown() }),
   errorResultSchema(SessionResidentMessageTypes.ReadResult),
 ]);
 export type SessionResidentReadResultMessage = z.infer<
@@ -266,11 +292,12 @@ export type SessionResidentReadResultMessage = z.infer<
 export const sessionResidentOwnerSubscribeMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.OwnerSubscribe),
-    requestId: nonEmptyStringSchema,
-    leaseId: nonEmptyStringSchema,
-    sessionId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    leaseId: residentIdSchema,
+    sessionId: residentIdSchema,
     ...workspaceFields,
-    options: sessionResidentSubscribeOptionsSchema,
+    // 与 acquire 同步兼容旧信封；缺省不额外开启任何能力。
+    options: sessionResidentSubscribeOptionsSchema.default({}),
   })
   .strict();
 export type SessionResidentOwnerSubscribeMessage = z.infer<
@@ -281,7 +308,7 @@ export const sessionResidentOwnerSubscribeResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.OwnerSubscribeResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       result: v4ConversationSubscribeResultSchema,
     })
@@ -295,8 +322,8 @@ export type SessionResidentOwnerSubscribeResultMessage = z.infer<
 export const sessionResidentOwnerUnsubscribeMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.OwnerUnsubscribe),
-    requestId: nonEmptyStringSchema,
-    leaseId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    leaseId: residentIdSchema,
   })
   .strict();
 export type SessionResidentOwnerUnsubscribeMessage = z.infer<
@@ -307,7 +334,7 @@ export const sessionResidentOwnerUnsubscribeResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.OwnerUnsubscribeResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
     })
     .strict(),
@@ -320,9 +347,9 @@ export type SessionResidentOwnerUnsubscribeResultMessage = z.infer<
 export const sessionResidentOwnerResyncMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.OwnerResync),
-    requestId: nonEmptyStringSchema,
-    leaseId: nonEmptyStringSchema,
-    base: z.object({ logEpoch: z.string(), seq: z.number() }).nullable(),
+    requestId: residentIdSchema,
+    leaseId: residentIdSchema,
+    base: conversationResyncParamsSchema.shape.base,
     forceSnapshot: z.boolean().optional(),
   })
   .strict();
@@ -334,7 +361,7 @@ export const sessionResidentOwnerResyncResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.OwnerResyncResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       result: v4ConversationResyncResultSchema,
     })
@@ -348,10 +375,10 @@ export type SessionResidentOwnerResyncResultMessage = z.infer<
 export const sessionResidentOwnerReadMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.OwnerRead),
-    requestId: nonEmptyStringSchema,
-    leaseId: nonEmptyStringSchema.optional(),
-    connectionId: nonEmptyStringSchema,
-    sessionId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    leaseId: residentIdSchema.optional(),
+    connectionId: residentIdSchema,
+    sessionId: residentIdSchema,
     ...workspaceFields,
     method: sessionResidentReadonlyMethodSchema,
     params: z.record(z.string(), z.unknown()),
@@ -365,7 +392,7 @@ export const sessionResidentOwnerReadResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.OwnerReadResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       result: z.unknown(),
     })
@@ -379,7 +406,7 @@ export type SessionResidentOwnerReadResultMessage = z.infer<
 export const sessionResidentFrameMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.Frame),
-    leaseId: nonEmptyStringSchema,
+    leaseId: residentIdSchema,
     frame: conversationTopicWireCandidateSchema,
   })
   .strict();
@@ -388,7 +415,7 @@ export type SessionResidentFrameMessage = z.infer<typeof sessionResidentFrameMes
 export const sessionResidentReadonlyFrameMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.ReadonlyFrame),
-    leaseId: nonEmptyStringSchema,
+    leaseId: residentIdSchema,
     frame: conversationTopicWireCandidateSchema,
   })
   .strict();
@@ -399,7 +426,8 @@ export type SessionResidentReadonlyFrameMessage = z.infer<
 export const sessionResidentOwnerUnavailableMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.OwnerUnavailable),
-    sessionId: nonEmptyStringSchema,
+    sessionId: residentIdSchema,
+    writeLeaseId: residentIdSchema.optional(),
     ...workspaceFields,
     reason: nonEmptyStringSchema,
   })
@@ -411,8 +439,8 @@ export type SessionResidentOwnerUnavailableMessage = z.infer<
 export const sessionResidentReadonlyUnavailableMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.ReadonlyUnavailable),
-    leaseId: nonEmptyStringSchema,
-    sessionId: nonEmptyStringSchema,
+    leaseId: residentIdSchema,
+    sessionId: residentIdSchema,
     ...workspaceFields,
     reason: nonEmptyStringSchema,
   })
@@ -424,7 +452,8 @@ export type SessionResidentReadonlyUnavailableMessage = z.infer<
 export const sessionResidentOwnerReleaseMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.OwnerRelease),
-    sessionId: nonEmptyStringSchema,
+    sessionId: residentIdSchema,
+    writeLeaseId: residentIdSchema.optional(),
     ...workspaceFields,
   })
   .strict();
@@ -435,14 +464,14 @@ export type SessionResidentOwnerReleaseMessage = z.infer<
 /**
  * 显式跨窗口写接管请求。仅由 Host 侧 bridge 发起（用户显式动作），main 必须校验安全条件：
  * - 无 live owner（recoverable/owner Host 缺失）可直接接管；
- * - live owner 仅在其窗口已关闭并保留（detached）时向 owner Host 发起显式同意握手；
- * - 正常活跃 owner 一律结构化拒绝，不自动把只读订阅者升级为写。
+ * - live owner 先封写，由原 Worker 确认 releaseIdle，再由 main 复核原写租约；
+ * - 窗口是否 detach、生命周期是否 ready 都不是空闲证明，不能自动升级只读订阅。
  */
 export const sessionResidentTakeoverMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.Takeover),
-    requestId: nonEmptyStringSchema,
-    sessionId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    sessionId: residentIdSchema,
     ...workspaceFields,
   })
   .strict();
@@ -454,11 +483,12 @@ export const sessionResidentTakeoverResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.TakeoverResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
       mode: z.literal("owner"),
-      ownerHostId: nonEmptyStringSchema,
-      previousOwnerHostId: nonEmptyStringSchema.optional(),
+      ownerHostId: residentIdSchema,
+      writeLeaseId: residentIdSchema.optional(),
+      previousOwnerHostId: residentIdSchema.optional(),
     })
     .strict(),
   errorResultSchema(SessionResidentMessageTypes.TakeoverResult),
@@ -471,8 +501,10 @@ export type SessionResidentTakeoverResultMessage = z.infer<
 export const sessionResidentOwnerTakeoverRequestMessageSchema = z
   .object({
     type: z.literal(SessionResidentMessageTypes.OwnerTakeoverRequest),
-    requestId: nonEmptyStringSchema,
-    sessionId: nonEmptyStringSchema,
+    requestId: residentIdSchema,
+    sessionId: residentIdSchema,
+    // 即便同一 Host 再次成为 owner，旧接管请求也不能撤销新的写租约。
+    writeLeaseId: residentIdSchema.optional(),
     ...workspaceFields,
     reason: nonEmptyStringSchema,
   })
@@ -485,7 +517,7 @@ export const sessionResidentOwnerTakeoverResultMessageSchema = z.union([
   z
     .object({
       type: z.literal(SessionResidentMessageTypes.OwnerTakeoverResult),
-      requestId: nonEmptyStringSchema,
+      requestId: residentIdSchema,
       ok: z.literal(true),
     })
     .strict(),
@@ -529,4 +561,40 @@ export function sessionResidentWorkspaceKey(
   target: Pick<SessionResidentWorkspaceTarget, "workspacePath" | "workspaceIdentity">,
 ): string {
   return target.workspaceIdentity?.trim() || target.workspacePath;
+}
+
+/** Main 和 owner 校验同一目标。方法白名单不能防止内层参数另选会话或连接。 */
+export function residentReadMatchesTarget(
+  message: SessionResidentReadMessage | SessionResidentOwnerReadMessage,
+): boolean {
+  const { params, sessionId } = message;
+  if (!message.leaseId && message.method !== "getSessionLifecycle") return false;
+  if (params.sessionId !== undefined && params.sessionId !== sessionId) return false;
+  if (params.workspacePath !== undefined && params.workspacePath !== message.workspacePath) return false;
+  if (params.workspaceKey !== undefined && params.workspaceKey !== sessionResidentWorkspaceKey(message)) {
+    return false;
+  }
+  // 本地 attachment 对外层 identity 做过 trim，原始参数里的空白也须按同一规则回落路径。
+  if (params.workspaceIdentity !== undefined && (
+    typeof params.workspaceIdentity !== "string" ||
+    (params.workspaceIdentity.trim() || undefined) !== message.workspaceIdentity
+  )) return false;
+  // 转发的是业务参数，连接和投递模式只取自原 lease。保留在语义校验层，
+  // 让 Main 和 owner 对目标不匹配的合法信封返回错误，而不是丢包让 pending 悬挂。
+  if (
+    params.workspace !== undefined || params.remoteSessionId !== undefined ||
+    params.connectionId !== undefined || params.subscriptionId !== undefined ||
+    params.clientMode !== undefined || params.deliveryProfile !== undefined ||
+    params.leaseId !== undefined || params.writeLeaseId !== undefined ||
+    // 订阅协商和子会话登记不属于查询参数，不能在转发时覆盖当前 lease 的事实。
+    params.writeOnly !== undefined || params.childOf !== undefined || params.residentChildBindingId !== undefined ||
+    params.workflowRunDeltas !== undefined || params.pluginDiscoveryUi !== undefined ||
+    params.historyFirst !== undefined || params.workspaceHookReviewUi !== undefined ||
+    params.__zcodeTrustedV4Connection !== undefined || params.__zcodeTrustedV4UnsubscribeRoute !== undefined
+  ) return false;
+  if (message.method !== "queryConversationCommandsV4") {
+    return params.commands === undefined && params.clock === undefined;
+  }
+  const parsed = commandsQueryParamsSchema.safeParse({ commands: params.commands, clock: params.clock });
+  return parsed.success && parsed.data.commands.every((command) => command.sessionId === sessionId);
 }

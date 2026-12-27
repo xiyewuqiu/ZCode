@@ -7,6 +7,7 @@ import {
   type SessionStorePort,
   type ToolArtifactStorePort,
 } from "@zcode/contracts";
+import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
 import { createToolRegistry } from "../src/tool/registry.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
@@ -21,7 +22,7 @@ const INTERRUPTED_RESULT = "[Tool execution was interrupted before resume]";
 type Failure = "part" | "media" | "usage";
 
 function createFixture(
-  options: { failure?: Failure; image?: boolean; blockSiblings?: boolean } = {},
+  options: { failure?: Failure; image?: boolean; blockSiblings?: boolean; rawBudget?: boolean } = {},
 ) {
   const sessionId = createSessionId("tool-result-settlement");
   const failure = new Error(`injected ${options.failure} persistence failure`);
@@ -121,6 +122,9 @@ function createFixture(
         sideEffectScope: "none",
       },
       handler,
+      ...(options.rawBudget && index === 0
+        ? { resultBudget: { maxInlineBytes: 1000, maxModelBytes: 1000, maxModelTokens: 50, strategy: "truncate" as const } }
+        : {}),
       ...(options.image && index === 0 ? { formatModelContent: () => IMAGE_CONTENT } : {}),
     });
     return handler;
@@ -253,6 +257,30 @@ describe("runtime tool result settlement", () => {
       }
     },
   );
+
+  it("persists the same budgeted receipt on cold resume for an unprojected executor result", async () => {
+    const fixture = createFixture({ rawBudget: true });
+    const owner = fixture.runtime as unknown as AgentRuntimeInternal;
+    const execute = owner.executeTools.bind(owner);
+    const raw = "unprojected body ".repeat(20);
+    vi.spyOn(owner, "executeTools").mockImplementationOnce(async (...args) => {
+      const batch = await execute(...args);
+      // 模拟只返回执行事实的兼容执行器；正常 executor 已预算的结果不能走这条兜底。
+      const first = batch.results[0]!;
+      delete first.modelContent;
+      delete first.serialization;
+      first.output = raw;
+      return batch;
+    });
+    await fixture.runtime.executeTurn("run tools");
+    const live = pairedResults(fixture.requests[1]!);
+    expect(live[0]!.content).toContain("50-token");
+    expect(live[0]!.content).not.toContain("unprojected body");
+    expect(live[0]!.isError).toBe(false);
+    const cold = pairedResults(await fixture.coldResume());
+    expect(cold.map((result) => result.content)).toEqual(live.map((result) => result.content));
+    for (const handler of fixture.handlers) expect(handler).toHaveBeenCalledTimes(1);
+  });
 
   it("preserves successful image and cancelled siblings across Stop and cold resume", async () => {
     const fixture = createFixture({ image: true, blockSiblings: true });

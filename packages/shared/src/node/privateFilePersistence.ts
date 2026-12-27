@@ -121,8 +121,11 @@ async function renameWithRetry(
   tempFile: string,
   filePath: string,
   retryDelaysMs: readonly number[],
+  beforeRename?: () => Promise<void>,
 ): Promise<void> {
   for (let attempt = 0; ; attempt += 1) {
+    // Windows 上 rename 重试会让出执行权；每次提交前重新核对，而不是只在临时文件写入前检查一次。
+    if (beforeRename) await beforeRename();
     try {
       await rename(tempFile, filePath);
       return;
@@ -138,7 +141,7 @@ async function renameWithRetry(
 
 export async function withFileLock<T>(
   filePath: string,
-  operation: () => Promise<T>,
+  operation: (assertOwned: () => Promise<void>) => Promise<T>,
   options: SharedFileLockOptions = {},
 ): Promise<T> {
   // 同一进程几十个 caller 同时轮询目录锁会形成惊群，后排请求可能在
@@ -151,7 +154,7 @@ export async function withFileLock<T>(
   processFileLockTails.set(filePath, currentTail);
   await previousTail;
 
-  let releaseLock: (() => Promise<void>) | undefined;
+  let releaseLock: Awaited<ReturnType<typeof acquireFileLock>> | undefined;
   try {
     await mkdir(dirname(filePath), { recursive: true });
     releaseLock = await acquireFileLock(
@@ -160,7 +163,7 @@ export async function withFileLock<T>(
       options.lockOwnerlessGraceMs ?? DEFAULT_LOCK_OWNERLESS_GRACE_MS,
       options.lockMaxWaitMs ?? DEFAULT_LOCK_MAX_WAIT_MS,
     );
-    return await operation();
+    return await operation(releaseLock.assertOwned);
   } finally {
     try {
       await releaseLock?.();
@@ -177,6 +180,7 @@ export async function atomicWritePrivateTextFile(
   filePath: string,
   content: string,
   renameRetryDelaysMs: readonly number[] = DEFAULT_RENAME_RETRY_DELAYS_MS,
+  beforeRename?: () => Promise<void>,
 ): Promise<void> {
   const directory = dirname(filePath);
   const tempPath = join(
@@ -186,7 +190,7 @@ export async function atomicWritePrivateTextFile(
   await mkdir(directory, { recursive: true });
   try {
     await writeFile(tempPath, content, { encoding: "utf-8", mode: 0o600 });
-    await renameWithRetry(tempPath, filePath, renameRetryDelaysMs);
+    await renameWithRetry(tempPath, filePath, renameRetryDelaysMs, beforeRename);
   } catch (error) {
     await rm(tempPath, { force: true }).catch(() => undefined);
     throw error;

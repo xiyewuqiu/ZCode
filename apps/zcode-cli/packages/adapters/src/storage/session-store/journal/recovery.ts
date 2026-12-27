@@ -20,42 +20,30 @@ import {
 } from "../rows.js";
 import type {
   SessionJournalEntry,
+  SessionJournalLoaded,
   SessionJournalOp,
   SessionJournalState,
+  SessionJournalWatermark,
 } from "./contract.js";
-import type { SessionJournal } from "./store.js";
-
-const SESSION_COLUMNS = [
-  "owner_project_path",
-  "id",
-  "project_id",
-  "workspace_id",
-  "parent_id",
-  "trace_id",
-  "task_type",
-  "slug",
-  "directory",
-  "path",
-  "title",
-  "title_source",
-  "title_message_id",
-  "version",
-  "share_url",
-  "summary_additions",
-  "summary_deletions",
-  "summary_files",
-  "summary_diffs",
-  "revert",
-  "permission",
-  "time_created",
-  "time_updated",
-  "time_title_updated",
-  "time_compacting",
-  "time_deleted",
-  "last_outcome",
-] as const;
-
-const SESSION_UPDATE_COLUMNS = SESSION_COLUMNS.filter((column) => column !== "id");
+import {
+  captureSessionJournalState,
+  compactProjectedJournals,
+  projectedSessionIds,
+  readJournalWatermark,
+  repairInterruptedTails,
+  stageJournalWatermark,
+  type SessionJournal,
+} from "./store.js";
+import {
+  MESSAGE_ROW_COLUMNS,
+  PART_ROW_COLUMNS,
+  SESSION_ROW_COLUMNS,
+  applyJournalEntry,
+  assertPendingProjection,
+  journalOpOwnershipError,
+  projectionDigest,
+  stableStringify,
+} from "./codecs.js";
 
 type SqlValue = string | number | null;
 
@@ -198,82 +186,7 @@ export function captureSessionTouchTime(
   return row ? row.time_updated : undefined;
 }
 
-export function captureSessionJournalState(
-  db: DatabaseSync,
-  sessionId: string,
-): SessionJournalState {
-  const session = captureSessionRow(db, sessionId) ?? null;
-  const messages = spreadRows<MessageRow>(
-    db
-      .prepare(
-        `select * from message where session_id = ?
-         order by sequence is null, sequence, time_created, rowid`,
-      )
-      .all(sessionId) as readonly unknown[],
-  );
-  const parts = spreadRows<PartRow>(
-    db
-      .prepare(
-        `select * from part where session_id = ?
-         order by message_id, sequence is null, sequence, time_created, id`,
-      )
-      .all(sessionId) as readonly unknown[],
-  );
-  const sessionEntries = spreadRows<SessionEntryRow>(
-    db
-      .prepare(
-        `select * from session_entry where session_id = ?
-         order by time_created, rowid`,
-      )
-      .all(sessionId) as readonly unknown[],
-  );
-  const sessionInputs = spreadRows<SessionInputRow>(
-    db
-      .prepare(
-        `select * from session_input where session_id = ?
-         order by admitted_sequence, rowid`,
-      )
-      .all(sessionId) as readonly unknown[],
-  );
-  const todos = captureTodoRows(db, sessionId);
-  const sessionTarget = captureSessionTargetRow(db, sessionId) ?? null;
-  const modelUsages = spreadRows<ModelUsageRow>(
-    db
-      .prepare(
-        `select * from model_usage where session_id = ?
-         order by started_at, id`,
-      )
-      .all(sessionId) as readonly unknown[],
-  );
-  const toolUsages = spreadRows<ToolUsageRow>(
-    db
-      .prepare(
-        `select * from tool_usage where session_id = ?
-         order by started_at, id`,
-      )
-      .all(sessionId) as readonly unknown[],
-  );
-  const turnUsages = spreadRows<TurnUsageRow>(
-    db
-      .prepare(
-        `select * from turn_usage where session_id = ?
-         order by started_at, turn_id`,
-      )
-      .all(sessionId) as readonly unknown[],
-  );
-  return {
-    session,
-    messages,
-    parts,
-    sessionEntries,
-    sessionInputs,
-    todos,
-    sessionTarget,
-    modelUsages,
-    toolUsages,
-    turnUsages,
-  };
-}
+export { captureSessionJournalState } from "./store.js";
 
 export function captureSessionPutOps(db: DatabaseSync, sessionId: string): SessionJournalOp[] {
   const row = captureSessionRow(db, sessionId);
@@ -355,7 +268,10 @@ export function captureFullSessionJournalOps(
   db: DatabaseSync,
   sessionId: string,
 ): SessionJournalOp[] {
-  const state = captureSessionJournalState(db, sessionId);
+  return fullSessionOps(captureSessionJournalState(db, sessionId));
+}
+
+function fullSessionOps(state: SessionJournalState): SessionJournalOp[] {
   const ops: SessionJournalOp[] = [];
   if (state.session) ops.push({ kind: "session.put", row: state.session });
   for (const row of state.messages) ops.push({ kind: "message.put", row });
@@ -419,7 +335,8 @@ export function captureTouchedJournalOps(
       const row = captureMessageRow(db, sessionId, item.messageID);
       if (row) ops.push({ kind: "message.put", row });
     } else if (item.kind === "part") {
-      const key = `part:${item.messageID}:${item.partID}`;
+      // part.id 是全局主键；拼接两个可含冒号的 ID 会把不同分片当成同一行。
+      const key = `part:${item.partID}`;
       if (seen.has(key)) continue;
       seen.add(key);
       const row = capturePartRow(db, sessionId, item.messageID, item.partID);
@@ -447,94 +364,31 @@ function sessionRowExists(db: DatabaseSync, id: string): boolean {
   return Boolean(db.prepare("select 1 from session where id = ?").get(id));
 }
 
-function messageRowExists(db: DatabaseSync, id: string): boolean {
-  return Boolean(db.prepare("select 1 from message where id = ?").get(id));
-}
-
-function partRowExists(db: DatabaseSync, id: string): boolean {
-  return Boolean(db.prepare("select 1 from part where id = ?").get(id));
-}
-
-function insertSessionRow(db: DatabaseSync, row: SessionRow): void {
-  db.prepare(
-    `insert into session (${SESSION_COLUMNS.join(",")})
-     values (${SESSION_COLUMNS.map(() => "?").join(",")})`,
-  ).run(...columnValues(row as unknown as Record<string, unknown>, SESSION_COLUMNS));
-}
-
 export function upsertSessionRow(db: DatabaseSync, row: SessionRow): void {
-  if (!sessionRowExists(db, row.id)) {
-    insertSessionRow(db, row);
-    return;
-  }
-  db.prepare(
-    `update session set ${SESSION_UPDATE_COLUMNS.map((column) => `${column} = ?`).join(", ")}
-     where id = ?`,
-  ).run(
-    ...columnValues(row as unknown as Record<string, unknown>, SESSION_UPDATE_COLUMNS),
-    row.id,
-  );
-}
-
-function insertMessageRow(db: DatabaseSync, row: MessageRow): void {
-  db.prepare(
-    `insert into message (id, session_id, time_created, time_updated, data, sequence)
-     values (?, ?, ?, ?, ?, ?)`,
-  ).run(row.id, row.session_id, row.time_created, row.time_updated, row.data, row.sequence);
-  // sequence_autofill 触发器会把 NULL 改写成 max+1；历史 NULL sequence 必须原样保留。
-  if (row.sequence === null) {
-    db.prepare("update message set sequence = null where id = ?").run(row.id);
-  }
+  upsertColumnRow(db, "session", SESSION_ROW_COLUMNS, ["id"], row);
 }
 
 export function upsertMessageRow(db: DatabaseSync, row: MessageRow): void {
-  if (!messageRowExists(db, row.id)) {
-    insertMessageRow(db, row);
-    return;
-  }
-  db.prepare(
-    `update message
-     set session_id = ?, time_created = ?, time_updated = ?, data = ?, sequence = ?
-     where id = ?`,
-  ).run(row.session_id, row.time_created, row.time_updated, row.data, row.sequence, row.id);
-}
-
-function insertPartRow(db: DatabaseSync, row: PartRow): void {
-  db.prepare(
-    `insert into part (id, message_id, session_id, time_created, time_updated, data, sequence)
-     values (?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    row.id,
-    row.message_id,
-    row.session_id,
-    row.time_created,
-    row.time_updated,
-    row.data,
-    row.sequence,
-  );
-  if (row.sequence === null) {
-    db.prepare("update part set sequence = null where id = ?").run(row.id);
-  }
+  upsertColumnRow(db, "message", MESSAGE_ROW_COLUMNS, ["id"], row);
+  // sequence_autofill 触发器会把 NULL 改写成 max+1；历史 NULL sequence 必须原样保留。
+  if (row.sequence === null) db.prepare("update message set sequence = null where id = ?").run(row.id);
 }
 
 export function upsertPartRow(db: DatabaseSync, row: PartRow): void {
-  if (!partRowExists(db, row.id)) {
-    insertPartRow(db, row);
-    return;
+  // 外键只验证 message.id，不能据此推断分片的 session_id 也和父消息一致。
+  if (!db.prepare("select 1 from message where id=? and session_id=?").get(row.message_id, row.session_id)) {
+    throw new Error("Session journal part parent owner mismatch");
   }
-  db.prepare(
-    `update part
-     set message_id = ?, session_id = ?, time_created = ?, time_updated = ?, data = ?, sequence = ?
-     where id = ?`,
-  ).run(
-    row.message_id,
-    row.session_id,
-    row.time_created,
-    row.time_updated,
-    row.data,
-    row.sequence,
-    row.id,
-  );
+  // 修复依据：在线 savePart 的冲突条件同时锁定 message_id/session_id；回放若只检查父行存在，
+  // 就会把同会话的既有分片改绑到另一条消息，导致 live/replay 两套归属规则不一致。
+  const existing = db.prepare("select message_id, session_id from part where id=?").get(row.id) as
+    | { message_id: string; session_id: string }
+    | undefined;
+  if (existing && (existing.message_id !== row.message_id || existing.session_id !== row.session_id)) {
+    throw new Error("Session journal part identity mismatch");
+  }
+  upsertColumnRow(db, "part", PART_ROW_COLUMNS, ["id"], row);
+  if (row.sequence === null) db.prepare("update part set sequence = null where id = ?").run(row.id);
 }
 
 function insertColumnRow(
@@ -554,116 +408,72 @@ function upsertColumnRow(
   table: string,
   columns: readonly string[],
   conflictColumns: readonly string[],
-  row: Record<string, unknown>,
+  row: object,
+  previousOwner?: string,
 ): void {
   const updateColumns = columns.filter((column) => !conflictColumns.includes(column));
-  db.prepare(
+  const values = columnValues(row as Record<string, unknown>, columns);
+  let binding = "";
+  if (columns.includes("session_id") && !conflictColumns.includes("session_id")) {
+    // 全局主键冲突不是转移授权。只有同批旧 owner 的 remove 才能允许对应 entry/usage 改绑。
+    binding = ` where ${table}.session_id in (excluded.session_id, ?)`;
+    values.push(previousOwner ?? null);
+    if (table === "part") binding += " and part.message_id = excluded.message_id";
+  }
+  const result = db.prepare(
     `insert into ${table} (${columns.join(",")})
      values (${columns.map(() => "?").join(",")})
      on conflict(${conflictColumns.join(",")}) do update set
-       ${updateColumns.map((column) => `${column} = excluded.${column}`).join(", ")}`,
-  ).run(...columnValues(row, columns));
+       ${updateColumns.map((column) => `${column} = excluded.${column}`).join(", ")}${binding}`,
+  ).run(...values);
+  if (!result.changes) throw new Error("Session journal projection owner mismatch");
 }
 
-function insertIfMissing(
-  db: DatabaseSync,
-  existsSql: string,
-  existsArgs: readonly SqlValue[],
-  table: string,
-  columns: readonly string[],
-  row: Record<string, unknown>,
-): void {
-  if (db.prepare(existsSql).get(...existsArgs)) return;
-  insertColumnRow(db, table, columns, row);
-}
-
-/** 快照只补缺失行，不覆盖 SQLite 中已经更新的行（未迁移写入面可能领先于快照）。 */
+/** 已有投影中缺失的行可能已被删除；绝不能用旧快照逐行补回。 */
 export function applyJournalSnapshotState(db: DatabaseSync, state: SessionJournalState): void {
-  if (state.session && !sessionRowExists(db, state.session.id)) {
-    insertSessionRow(db, state.session);
+  if (!state.session || sessionRowExists(db, state.session.id)) return;
+  for (const [table, rows] of [
+    ["message", state.messages], ["part", state.parts], ["session_entry", state.sessionEntries],
+    ["session_input", state.sessionInputs], ["model_usage", state.modelUsages], ["tool_usage", state.toolUsages],
+  ] as const) {
+    const exists = db.prepare(`select 1 from ${table} where id = ?`);
+    for (const row of rows) {
+      if (exists.get(row.id)) throw new Error("Session journal snapshot owner conflict");
+    }
   }
-  for (const message of state.messages) {
-    if (!messageRowExists(db, message.id)) insertMessageRow(db, message);
-  }
-  for (const part of state.parts) {
-    if (!partRowExists(db, part.id)) insertPartRow(db, part);
-  }
-  for (const row of state.sessionEntries) {
-    insertIfMissing(
-      db,
-      "select 1 from session_entry where id = ?",
-      [row.id],
-      "session_entry",
-      SESSION_ENTRY_COLUMNS,
-      row as unknown as Record<string, unknown>,
-    );
-  }
-  for (const row of state.sessionInputs) {
-    insertIfMissing(
-      db,
-      "select 1 from session_input where id = ?",
-      [row.id],
-      "session_input",
-      SESSION_INPUT_COLUMNS,
-      row as unknown as Record<string, unknown>,
-    );
-  }
-  for (const row of state.todos) {
-    insertIfMissing(
-      db,
-      "select 1 from todo where session_id = ? and position = ?",
-      [row.session_id, row.position],
-      "todo",
-      TODO_COLUMNS,
-      row as unknown as Record<string, unknown>,
-    );
-  }
-  if (state.sessionTarget) {
-    const row = state.sessionTarget;
-    insertIfMissing(
-      db,
-      "select 1 from session_target where session_id = ?",
-      [row.session_id],
-      "session_target",
-      SESSION_TARGET_COLUMNS,
-      row as unknown as Record<string, unknown>,
-    );
-  }
-  for (const row of state.modelUsages) {
-    insertIfMissing(
-      db,
-      "select 1 from model_usage where id = ?",
-      [row.id],
-      "model_usage",
-      MODEL_USAGE_COLUMNS,
-      row as unknown as Record<string, unknown>,
-    );
-  }
-  for (const row of state.toolUsages) {
-    insertIfMissing(
-      db,
-      "select 1 from tool_usage where id = ?",
-      [row.id],
-      "tool_usage",
-      TOOL_USAGE_COLUMNS,
-      row as unknown as Record<string, unknown>,
-    );
-  }
-  for (const row of state.turnUsages) {
-    insertIfMissing(
-      db,
-      "select 1 from turn_usage where session_id = ? and turn_id = ?",
-      [row.session_id, row.turn_id],
-      "turn_usage",
-      TURN_USAGE_COLUMNS,
-      row as unknown as Record<string, unknown>,
-    );
-  }
+  projectOps(db, state.session.id, fullSessionOps(state));
 }
 
-export function applyJournalEntryToDatabase(db: DatabaseSync, entry: SessionJournalEntry): void {
-  const sessionId = entry.sessionId;
-  for (const op of entry.ops) {
+export function applyJournalEntryToDatabase(
+  db: DatabaseSync,
+  entry: SessionJournalEntry,
+  batch: readonly SessionJournalEntry[] = [entry],
+  settledInputs?: ReadonlySet<string>,
+): void {
+  if (!db.isTransaction) throw new Error("Session journal replay requires a projection transaction");
+  const position = readJournalWatermark(db, entry.sessionId);
+  if (position && entry.seq <= position.seq) {
+    if (entry.seq === position.seq && entry.checksum !== position.checksum) throw new Error("Session journal watermark mismatch");
+    return;
+  }
+  if (entry.batch && entry.batch.size !== batch.length) throw new Error("Incomplete session journal batch");
+  // 游标落后不代表每一行都落后。同批还有消息要恢复时，也不能将已经核对过的终态输入重新准入。
+  const ops = settledInputs?.size ? entry.ops.filter((op) => {
+    if (op.kind === "session_input.put") return !settledInputs.has(op.row.id);
+    if (op.kind === "session_input.remove") return !settledInputs.has(op.inputID);
+    return true;
+  }) : entry.ops;
+  projectOps(db, entry.sessionId, ops, batch);
+}
+
+function projectOps(
+  db: DatabaseSync,
+  sessionId: string,
+  ops: SessionJournalOp[],
+  batch: readonly SessionJournalEntry[] = [],
+): void {
+  for (const op of ops) {
+    if (journalOpOwnershipError(sessionId, op)) throw new Error("Session journal op owner mismatch");
     switch (op.kind) {
       case "session.put":
         upsertSessionRow(db, op.row);
@@ -677,6 +487,8 @@ export function applyJournalEntryToDatabase(db: DatabaseSync, entry: SessionJour
         upsertMessageRow(db, op.row);
         break;
       case "message.remove":
+        if (db.prepare("select 1 from part where message_id=? and session_id<>?").get(op.messageID, sessionId) &&
+          captureMessageRow(db, sessionId, op.messageID)) throw new Error("Session journal cascade owner mismatch");
         db.prepare("delete from part where message_id = ? and session_id = ?").run(
           op.messageID,
           sessionId,
@@ -695,29 +507,34 @@ export function applyJournalEntryToDatabase(db: DatabaseSync, entry: SessionJour
         ).run(op.partID, op.messageID, sessionId);
         break;
       case "session_entry.put":
-        upsertColumnRow(
-          db,
-          "session_entry",
-          SESSION_ENTRY_COLUMNS,
-          ["id"],
-          op.row as unknown as Record<string, unknown>,
-        );
+      case "model_usage.put":
+      case "tool_usage.put": {
+        const [table, columns] = op.kind === "session_entry.put" ? ["session_entry", SESSION_ENTRY_COLUMNS] as const
+          : op.kind === "model_usage.put" ? ["model_usage", MODEL_USAGE_COLUMNS] as const
+          : ["tool_usage", TOOL_USAGE_COLUMNS] as const;
+        const previous = batch.find((member) => member.sessionId !== sessionId && member.ops.some((remove) => {
+          if (remove.kind === "session_entry.remove") return table === "session_entry" && remove.entryID === op.row.id;
+          return (remove.kind === "model_usage.remove" || remove.kind === "tool_usage.remove") &&
+            remove.kind === `${table}.remove` && remove.usageID === op.row.id;
+        }));
+        upsertColumnRow(db, table, columns, ["id"], op.row, previous?.sessionId);
         break;
+      }
       case "session_entry.remove":
         db.prepare("delete from session_entry where id = ? and session_id = ?").run(
           op.entryID,
           sessionId,
         );
         break;
-      case "session_input.put":
-        upsertColumnRow(
-          db,
-          "session_input",
-          SESSION_INPUT_COLUMNS,
-          ["id"],
-          op.row as unknown as Record<string, unknown>,
-        );
+      case "session_input.put": {
+        const existing = captureSessionInputRow(db, sessionId, op.row.id);
+        if (existing && existing.status !== "admitted") {
+          if (stableStringify(existing) !== stableStringify(op.row)) throw new Error("Session journal terminal input conflict");
+          break;
+        }
+        upsertColumnRow(db, "session_input", SESSION_INPUT_COLUMNS, ["id"], op.row);
         break;
+      }
       case "session_input.remove":
         db.prepare("delete from session_input where id = ? and session_id = ?").run(
           op.inputID,
@@ -731,39 +548,15 @@ export function applyJournalEntryToDatabase(db: DatabaseSync, entry: SessionJour
         }
         break;
       case "session_target.put":
-        upsertColumnRow(
-          db,
-          "session_target",
-          SESSION_TARGET_COLUMNS,
-          ["session_id"],
-          op.row as unknown as Record<string, unknown>,
-        );
+        upsertColumnRow(db, "session_target", SESSION_TARGET_COLUMNS, ["session_id"], op.row);
         break;
       case "session_target.remove":
         db.prepare("delete from session_target where session_id = ?").run(sessionId);
-        break;
-      case "model_usage.put":
-        upsertColumnRow(
-          db,
-          "model_usage",
-          MODEL_USAGE_COLUMNS,
-          ["id"],
-          op.row as unknown as Record<string, unknown>,
-        );
         break;
       case "model_usage.remove":
         db.prepare("delete from model_usage where id = ? and session_id = ?").run(
           op.usageID,
           sessionId,
-        );
-        break;
-      case "tool_usage.put":
-        upsertColumnRow(
-          db,
-          "tool_usage",
-          TOOL_USAGE_COLUMNS,
-          ["id"],
-          op.row as unknown as Record<string, unknown>,
         );
         break;
       case "tool_usage.remove":
@@ -773,13 +566,7 @@ export function applyJournalEntryToDatabase(db: DatabaseSync, entry: SessionJour
         );
         break;
       case "turn_usage.put":
-        upsertColumnRow(
-          db,
-          "turn_usage",
-          TURN_USAGE_COLUMNS,
-          ["session_id", "turn_id"],
-          op.row as unknown as Record<string, unknown>,
-        );
+        upsertColumnRow(db, "turn_usage", TURN_USAGE_COLUMNS, ["session_id", "turn_id"], op.row);
         break;
       case "turn_usage.remove":
         db.prepare("delete from turn_usage where session_id = ? and turn_id = ?").run(
@@ -797,48 +584,170 @@ export interface SessionJournalRecoverySummary {
   truncatedSessions: number;
 }
 
-/**
- * 打开数据库后、对外可用前执行恢复：
- * 快照只补缺失行 → 在单个事务内按 seq 升序重放 seq > max(snapshotSeq, ackedSeq) 的条目 → 更新 ack。
- */
+interface RecoveryPlan {
+  loaded: SessionJournalLoaded;
+  restoreSnapshot: boolean;
+  pending: SessionJournalEntry[];
+  materialized: boolean;
+  expectedDigest: string;
+  settledInputs?: ReadonlySet<string>;
+  position?: SessionJournalWatermark;
+}
+
+function planRecovery(
+  db: DatabaseSync,
+  loaded: SessionJournalLoaded,
+  watermark: SessionJournalWatermark | null,
+): RecoveryPlan | undefined {
+  const { sessionId, snapshotState, snapshotSeq, snapshotEntryChecksum, entries, lastSeq } = loaded;
+  const exists = sessionRowExists(db, sessionId);
+  if (watermark && !exists) throw new Error("Session journal watermark has no projection");
+  const restoreSnapshot = !exists && snapshotState.session !== null;
+  if (!restoreSnapshot && !loaded.missingSnapshot && lastSeq === (watermark?.seq ?? 0)) return;
+  const position = entries.at(-1) ?? (snapshotEntryChecksum ? { seq: snapshotSeq, checksum: snapshotEntryChecksum } : undefined);
+  if (lastSeq > 0 && !position) throw new Error("Missing session journal snapshot boundary");
+  const applied = (watermark?.seq ?? snapshotSeq) - snapshotSeq;
+  const pending = entries.slice(applied);
+  if (!exists) return { loaded, restoreSnapshot, pending, position, materialized: false, expectedDigest: projectionDigest(loaded.state) };
+
+  const current = captureSessionJournalState(db, sessionId);
+  let materialized: boolean;
+  if (!watermark) {
+    // 旧 ack 不能证明 SQL 已提交。即使终态一致，也要保留成员用于批次完整性校验。
+    const digest = projectionDigest(current);
+    materialized = digest === projectionDigest(loaded.state);
+    if (!materialized && (entries.length !== 1 || !snapshotState.session || digest !== projectionDigest(snapshotState))) {
+      throw new Error("Session journal projection has no verified watermark");
+    }
+  } else {
+    const before = entries.slice(0, applied).reduce(applyJournalEntry, snapshotState);
+    if (loaded.missingSnapshot && projectionDigest(current) !== projectionDigest(before)) {
+      throw new Error("Missing session journal snapshot for nonempty projection baseline");
+    }
+    if (!pending.length) return;
+    materialized = assertPendingProjection(current, before, loaded.state, pending);
+  }
+  // 预期值从真实 SQL 前态归约，保留未触及的行和更大的 touch，不能按旧快照补回已删除的行。
+  const expected = materialized ? current : pending.reduce(applyJournalEntry, current);
+  const terminal = new Map(current.sessionInputs.filter((row) => row.status !== "admitted").map((row) => [row.id, row]));
+  const settledInputs = new Set(expected.sessionInputs.filter((row) =>
+    terminal.has(row.id) && stableStringify(terminal.get(row.id)) === stableStringify(row)).map((row) => row.id));
+  return { loaded, restoreSnapshot, pending, position, materialized, settledInputs, expectedDigest: projectionDigest(expected) };
+}
+
+interface RecoveryBatch {
+  entries: SessionJournalEntry[];
+  next: RecoveryBatch[];
+  waiting: number;
+}
+
+/** 每会话 seq 只约束本会话；同批次共享一个节点，不能以文件名排序决定多次改绑的输赢。 */
+function orderedRecoveryBatches(plans: readonly RecoveryPlan[]): RecoveryBatch[] {
+  const groups = new Map<string, RecoveryBatch>();
+  const batches: RecoveryBatch[] = [];
+  for (const { pending } of plans) {
+    let previous: RecoveryBatch | undefined;
+    for (const entry of pending) {
+      const { batch } = entry;
+      let group = batch && groups.get(batch.id);
+      if (!group) {
+        group = { entries: [], next: [], waiting: 0 };
+        if (batch) groups.set(batch.id, group);
+        batches.push(group);
+      }
+      group.entries.push(entry);
+      if (previous) {
+        previous.next.push(group);
+        group.waiting++;
+      }
+      previous = group;
+    }
+  }
+  for (const { entries } of groups.values()) {
+    const size = entries[0]!.batch!.size;
+    if (size !== entries.length) throw new Error("Incomplete session journal batch");
+    entries.sort((a, b) => a.batch!.index - b.batch!.index);
+    if (new Set(entries.map((entry) => entry.sessionId)).size !== size ||
+      entries.some(({ batch }, i) => batch?.size !== size || batch.index !== i)) {
+      throw new Error("Inconsistent session journal batch");
+    }
+  }
+  const ordered = batches.filter((batch) => !batch.waiting);
+  for (const batch of ordered) {
+    for (const next of batch.next) if (--next.waiting === 0) ordered.push(next);
+  }
+  if (ordered.length !== batches.length) throw new Error("Cyclic session journal batch order");
+  return ordered;
+}
+
+/** 水位和投影必须共用同一事务；未记录的部分 fork 不能被当作已执行命令。 */
 export function recoverSessionJournal(
   db: DatabaseSync,
   journal: SessionJournal,
+  signal?: AbortSignal,
 ): SessionJournalRecoverySummary {
-  let recoveredSessions = 0;
+  const plans: RecoveryPlan[] = [];
+  const due: string[] = [];
+  const tails: SessionJournalLoaded[] = [];
   let replayedEntries = 0;
-  let truncatedSessions = 0;
-  for (const sessionId of journal.sessionIds()) {
-    const loaded = journal.loadPendingRecovery(sessionId);
-    if (!loaded) continue;
-    if (loaded.truncatedInvalidTail) truncatedSessions += 1;
-    const applied = Math.max(loaded.snapshotSeq, loaded.ackedSeq);
-    const pending = loaded.entries.filter((entry) => entry.seq > applied);
-    if (pending.length === 0) continue;
-    db.exec("begin immediate");
-    try {
-      applyJournalSnapshotState(db, loaded.snapshotState);
-      for (const entry of pending) applyJournalEntryToDatabase(db, entry);
-      db.exec("commit");
-    } catch (error) {
-      try {
-        if (db.isTransaction) db.exec("rollback");
-      } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], "Session journal recovery rollback failed", {
-          cause: error,
-        });
+  signal?.throwIfAborted();
+  db.exec("begin immediate");
+  try {
+    const ids = new Set([...journal.sessionIds(), ...projectedSessionIds(db)]);
+    const deleting = db.prepare("select 1 from session_purge where session_id=?");
+    for (const id of ids) {
+      signal?.throwIfAborted();
+      if (deleting.get(id)) continue;
+      if (!journal.hasSession(id)) throw new Error("Missing session journal for committed watermark");
+      const watermark = readJournalWatermark(db, id);
+      journal.release(id);
+      const loaded = journal.loadForProjection(id, watermark);
+      if (loaded.interruptedTail) tails.push(loaded);
+      const plan = planRecovery(db, loaded, watermark);
+      if (plan) plans.push(plan);
+      if (journal.needsCompaction(id)) due.push(id);
+      else journal.release(id);
+    }
+    const batches = orderedRecoveryBatches(plans);
+    for (const { loaded, restoreSnapshot } of plans) {
+      signal?.throwIfAborted();
+      if (restoreSnapshot) applyJournalSnapshotState(db, loaded.snapshotState);
+    }
+    const bySession = new Map(plans.map((plan) => [plan.loaded.sessionId, plan]));
+    const active = new Set(plans.filter((plan) => !plan.materialized).map((plan) => plan.loaded.sessionId));
+    for (const { entries } of batches) {
+      signal?.throwIfAborted();
+      // 整批已物化只补水位。A→B→C 时 B 的前后态都为空，但仍须串起中间两次移交。
+      if (!entries.some((entry) => active.has(entry.sessionId))) continue;
+      for (const entry of entries) {
+        const plan = bySession.get(entry.sessionId)!;
+        if (plan.materialized && plan.pending.length === 1) continue;
+        active.add(entry.sessionId);
+        applyJournalEntryToDatabase(db, entry, entries, plan.settledInputs);
+        replayedEntries++;
       }
-      throw error;
     }
-    // ack 只加速下次恢复，不产生事实；meta 写失败不能让已完成的 DB 前滚导致打开失败。
+    for (const { loaded, position, expectedDigest } of plans) {
+      const actual = captureSessionJournalState(db, loaded.sessionId);
+      if (!actual.session || projectionDigest(actual) !== expectedDigest) {
+        throw new Error("Session journal projection differs from the recovered facts");
+      }
+      if (position) stageJournalWatermark(db, loaded.sessionId, position);
+    }
+    signal?.throwIfAborted();
+    db.exec("commit");
+  } catch (error) {
     try {
-      journal.acknowledge(sessionId, loaded.lastSeq);
-    } catch {
-      /* 下次打开按旧 ack 幂等重放。 */
+      if (db.isTransaction) db.exec("rollback");
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "Session journal recovery rollback failed", { cause: error });
     }
-    journal.maybeCompact(sessionId);
-    recoveredSessions += 1;
-    replayedEntries += pending.length;
+    throw error;
   }
-  return { recoveredSessions, replayedEntries, truncatedSessions };
+  // 在 SQL 提交前清尾，会让后续批次失败或取消时丢失原始恢复证据。
+  const truncatedSessions = repairInterruptedTails(db, journal, tails);
+  compactProjectedJournals(db, journal, due);
+  for (const id of due) journal.release(id);
+  for (const tail of tails) journal.release(tail.sessionId);
+  return { recoveredSessions: plans.length, replayedEntries, truncatedSessions };
 }

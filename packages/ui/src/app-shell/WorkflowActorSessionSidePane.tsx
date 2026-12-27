@@ -12,6 +12,7 @@ import { useV4Conversation, V4PaneConversationProvider } from "@/v4/V4Conversati
 
 interface WorkflowActorSessionSidePaneProps {
   tab: WorkflowActorSessionSidePaneTab;
+  isDesktop?: boolean;
   focused: boolean;
   onOpenBrowserUrl?: (url: string) => void;
   onOpenCodeViewer?: (source: CodeViewerSource) => void;
@@ -55,6 +56,7 @@ function WorkflowActorNotStarted() {
  */
 const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
   tab,
+  isDesktop,
   focused,
   onOpenBrowserUrl,
   onOpenCodeViewer,
@@ -93,6 +95,7 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
   return (
     <SessionPane
       paneId={tab.id}
+      isDesktop={isDesktop}
       sessionId={gate.sessionId}
       readOnly
       allowWorkspaceFileRewind
@@ -123,6 +126,7 @@ const WorkflowActorSessionContent = memo(function WorkflowActorSessionContent({
  */
 export const WorkflowActorSessionSidePane = memo(function WorkflowActorSessionSidePane({
   tab,
+  isDesktop,
   focused,
   onOpenBrowserUrl,
   onOpenCodeViewer,
@@ -141,6 +145,7 @@ export const WorkflowActorSessionSidePane = memo(function WorkflowActorSessionSi
     <V4PaneConversationProvider scope={scope}>
       <WorkflowActorSessionContent
         tab={tab}
+        isDesktop={isDesktop}
         focused={focused}
         onOpenBrowserUrl={onOpenBrowserUrl}
         onOpenCodeViewer={onOpenCodeViewer}

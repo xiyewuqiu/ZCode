@@ -68,8 +68,9 @@ export function useTreemappingConversationMessage(params: {
   sessionId: string | null;
   workspacePath: string;
   workspaceIdentity?: string;
+  remoteSessionId?: string;
 }): TaskChatMessage | null {
-  const { sessionId, workspacePath, workspaceIdentity } = params;
+  const { sessionId, workspacePath, workspaceIdentity, remoteSessionId } = params;
   const { zcodeAgentService } = useServices();
   const layer = useMemo(
     () =>
@@ -77,9 +78,10 @@ export function useTreemappingConversationMessage(params: {
         transport: createAgentConversationTransport(zcodeAgentService, {
           workspacePath,
           workspaceIdentity,
+          remoteSessionId,
         }),
       }),
-    [zcodeAgentService, workspacePath, workspaceIdentity],
+    [zcodeAgentService, workspacePath, workspaceIdentity, remoteSessionId],
   );
   useEffect(() => {
     return () => layer.dispose();

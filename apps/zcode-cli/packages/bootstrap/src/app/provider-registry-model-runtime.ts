@@ -9,7 +9,11 @@ import {
   type ProviderModel,
   type ProviderRegistryView,
 } from "@zcode/provider";
-import { createRegistrySelectionProtocolError } from "./provider-registry-selection.js";
+import {
+  createRegistrySelectionProtocolError,
+  resolveRegistryExecutionSelection,
+  type ResolvedRegistrySelection,
+} from "./provider-registry-selection.js";
 
 export type RuntimeModelFactory = NonNullable<AgentRuntimeDeps["modelFactory"]>;
 
@@ -55,15 +59,9 @@ export class ApiProviderModelRuntime {
 
   readonly modelFactory: RuntimeModelFactory = (target): Model => {
     if (!this.#started) throw new Error("ApiProviderModelRuntime 必须先 start() 再创建 Model");
-    const validation = this.#registry.validateSelection(target.selection);
-    if (!validation.ok) throw createRegistrySelectionProtocolError(validation);
-    const providerId = target.selection.providerId;
-    const modelId = target.selection.modelId;
-    const provider = this.#registry.getProvider(providerId);
-    if (!provider) throw new Error("Registry Selection 校验与 Provider 索引结果不一致");
-    const registryModel = this.#registry.getModel(providerId, modelId);
-    if (!registryModel) throw new Error("Registry Selection 校验与 Model 索引结果不一致");
-    return this.#createRegistryModel(provider, registryModel, target);
+    const result = resolveRegistryExecutionSelection(this.#registry, target.selection);
+    if (!result.ok) throw createRegistrySelectionProtocolError(result);
+    return this.#createRegistryModel(result.resolved, target.requestDependencies);
   };
 
   start(): void {
@@ -76,14 +74,13 @@ export class ApiProviderModelRuntime {
   }
 
   #createRegistryModel(
-    provider: Provider,
-    registryModel: ProviderModel,
-    target: Parameters<RuntimeModelFactory>[0],
+    { provider, model: registryModel, selection }: ResolvedRegistrySelection,
+    requestDependencies: Parameters<RuntimeModelFactory>[0]["requestDependencies"],
   ): Model {
     const config = registryModel.config;
     // 输出预算属于单次请求，由 Agent 执行链显式决定，不能在 ModelFactory 中静默绑定。
     // Selection 已在上面的 Registry 边界完成校验，Factory 不再承担任何缺省修复。
-    const normalReasoningLevel = target.selection.options!.reasoningLevel!;
+    const normalReasoningLevel = selection.options!.reasoningLevel!;
     return this.#modelAdapter.createModel({
       providerId: provider.providerId,
       modelId: registryModel.modelId,
@@ -99,7 +96,7 @@ export class ApiProviderModelRuntime {
         ? {
             requestDependencies: {
               requestAuth: {
-                source: target.requestDependencies?.requestAuth?.source,
+                source: requestDependencies?.requestAuth?.source,
               },
             },
           }

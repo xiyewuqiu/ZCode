@@ -91,6 +91,7 @@ import {
   recordMainTurnCacheHitUsage,
   recordMainTurnModelUsage,
   recordModelCacheObservation,
+  withReportedCacheCounts,
 } from "./turn-model-step-usage.js";
 import { estimateCurrentModelInputTokens } from "./compact.js";
 import {
@@ -193,13 +194,15 @@ async function runModelBackedTurnStepImpl(
       querySource,
     },
   });
-  // 只哈希「本应被缓存的前缀」（stable system + tools + 最早消息），
-  // 不哈希整个对话：同一 turn 内追加消息不会让指纹抖动。
-  const cachePrefix = computeCachePrefixFingerprint({
-    model: { providerId: String(model.providerId), modelId: String(model.modelId) },
-    messages: options.messages,
-    tools: options.tools,
-  });
+  // 估算只属于实际执行的主请求，不能在 await 后重新读取可能已切换的模型。
+  const cachePrefix =
+    querySource === "main_turn"
+      ? computeCachePrefixFingerprint({
+          model: executionModelSelection,
+          messages: options.messages,
+          tools: options.tools,
+        })
+      : undefined;
 
   this.logModelRequestSteeringContext({
     activeTurn: state.activeTurn,
@@ -231,8 +234,8 @@ async function runModelBackedTurnStepImpl(
     SessionEventType.ModelRequest,
     {
       messages: options.messages,
-      providerId: String(model.providerId),
-      modelId: String(model.modelId),
+      // V4 用请求身份核对本次观测；与前缀共用持久化前截取的执行快照。
+      ...executionModelSelection,
       querySource,
       toolCount: options.tools.length,
       iteration: state.toolCallCount === 0 ? 0 : Math.ceil(state.toolCallCount / 10),
@@ -608,11 +611,10 @@ async function runModelBackedTurnStepImpl(
 
   state.modelResponse = result.text;
   state.modelStepCount += 1;
-  state.tokenCount += getModelUsageTotalTokens(result.usage);
-
-  if (result.usage.cacheReadTokens && result.usage.cacheReadTokens > 0) {
-    this.messageHistory.setCacheHit(result.usage.cacheReadTokens);
-  }
+  // 只在观测器内过滤异常值仍会让原始小数进入完成事件及总量回退；所有下游共用同一份有效读写。
+  const usage = withReportedCacheCounts(result.usage ?? {});
+  result.usage = usage;
+  state.tokenCount += getModelUsageTotalTokens(usage);
 
   // 服务端内置工具在流中已切成独立的前序轮次（各自带结果提交），不是本 step 的最终调用：
   // 续写、超窗、fileChanges 不计它们；空结果判定仍算作有内容（最后一轮正文可以为空）。
@@ -650,7 +652,6 @@ async function runModelBackedTurnStepImpl(
       },
     ];
   }
-  const usage = result.usage ?? {};
   const responseLength = state.modelResponse.length;
   const rawFinishReason = readRawFinishReason(result.providerMetadata);
   // Automation create-limit 已经接管当前响应的终止语义；若在清空
@@ -790,18 +791,18 @@ async function runModelBackedTurnStepImpl(
     modelTraceContext,
   );
 
-  const cacheHit =
-    querySource === "main_turn" ? recordMainTurnCacheHitUsage(this, result.usage) : undefined;
-  // Wave 1.5：每次主 turn 请求一条结构化缓存观测，随 ModelComplete 事件出去；
-  // 没有轮询、没有第二条通道。provider 未上报 cache 字段时保持 unknown（无事件字段）。
-  const cacheObservation =
-    querySource === "main_turn"
-      ? recordModelCacheObservation(this, {
-          cachePrefix,
-          traceContext: modelTraceContext,
-          usage: result.usage,
-        })
-      : undefined;
+  // 一轮可有多次工具往返或续写。旧布尔摘要只表示本次有无实测命中，不能沿用上一步；
+  // 清除旧命中不代表一次实测 miss，后者仍只由比较器按同前缀且显式读零判定。
+  if (usage.cacheReadTokens !== undefined && usage.cacheReadTokens > 0) {
+    this.messageHistory.setCacheHit(usage.cacheReadTokens);
+  } else {
+    this.messageHistory.setCacheMiss();
+  }
+  // 观测直接消费本次 provider usage。旧聚合需要完整计数，不能作为单次读写的数据源。
+  const cacheObservation = cachePrefix
+    ? recordModelCacheObservation(this, { cachePrefix, traceContext: modelTraceContext, usage })
+    : undefined;
+  const cacheHit = cachePrefix ? recordMainTurnCacheHitUsage(this, usage) : undefined;
   // subagent 的文件 checkpoint 已经持久化，但旧 gate 只允许 main_turn 把
   // 汇总写入 ModelComplete，导致 child 详情无法从权威事件恢复摘要和撤销入口。
   const supportsTurnFileChanges = querySource === "main_turn" || querySource === "subagent";
@@ -821,7 +822,7 @@ async function runModelBackedTurnStepImpl(
         : {}),
       querySource,
       stopReason: result.finishReason,
-      usage: result.usage,
+      usage,
       ...(cacheHit ? { cacheHit } : {}),
       ...(cacheObservation ? { cacheObservation } : {}),
       ...(fileChanges ? { fileChanges } : {}),

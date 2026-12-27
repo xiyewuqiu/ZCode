@@ -3,14 +3,20 @@ import { interceptTuiStderr, isTuiInvocation } from "./tui-stderr.js";
 import { interceptKnownRuntimeWarnings } from "./runtime-warnings.js";
 import { installStderrConsoleBoundary } from "./protocol-console.js";
 import { setCliProcessTitle, setPluginHostProcessTitle } from "./process-name.js";
-import { applyCliRuntimeEnvSanitization, mintStandaloneCuaCredentialsIfEligible } from "./env.js";
+import {
+  applyCliRuntimeEnvSanitization,
+  mintStandaloneCuaCredentialsIfEligible,
+  requiresTerminalService,
+  terminalServiceEnvironment,
+} from "./env.js";
 import { ensureSeaRuntimeTools } from "./sea-runtime-tools.js";
+import { prepareSeaKeyring } from "./sea-keyring-runtime.js";
 import { isPluginHostInvocation, runPluginHostCommand } from "./plugin-host-command.js";
 import { scheduleCliExitWatchdog } from "./shutdown.js";
 import { installCliProcessErrorBoundary } from "./process-errors.js";
 import { installProtocolStderrBoundary } from "./protocol-stderr.js";
 import { createProtocolProcessLifecycle } from "./protocol-lifecycle.js";
-import { isProtocolServerInvocation } from "./arguments.js";
+import { extractDisallowedToolsArgs, isProtocolServerInvocation, parseGlobalArgs, terminalInvocationError } from "./arguments.js";
 
 void main();
 
@@ -27,16 +33,35 @@ async function main(): Promise<void> {
   }
   // 真实 zcode CLI 进程里仍可能有少量路径直接读取 process.env。
   // 入口先清洗用户 shell 注入的 NODE_ENV、代理和证书变量；网络变量只封存给后续 Bash/tool 子进程恢复。
+  const terminalService = terminalServiceEnvironment(process.env);
   applyCliRuntimeEnvSanitization(process.env);
   const isProtocol = isProtocolServerInvocation(argv);
+  let attached = false;
+  let planRun = false;
+  let invalidRoute = false;
+  if (!isPluginHostInvocation(argv)) {
+    try {
+      const parsed = parseGlobalArgs(extractDisallowedToolsArgs(argv).args);
+      invalidRoute = terminalInvocationError(parsed) !== undefined;
+      attached = !isProtocol && !invalidRoute && requiresTerminalService(parsed, terminalService);
+      planRun = parsed.positionals[0] === "plan" && parsed.positionals[1] === "run";
+    } catch {
+      // 专用入口自行解析私有参数。全局参数错误仍由 run 格式化，但不能先启动本地执行环境。
+      invalidRoute = !argv[0]?.startsWith("__") && argv[0] !== "hooks";
+    }
+  }
+  const prepareLocal = !attached && !invalidRoute;
   const isTui = isTuiInvocation(argv);
   // --enhance 独占 stdout（流式输出增强结果）；依赖的普通 console 日志必须走 stderr。
   const isEnhance = argv.some((arg) => arg === "--enhance" || arg.startsWith("--enhance="));
-  mintStandaloneCuaCredentialsIfEligible({
-    isProtocol,
-    isPluginHost: isPluginHostInvocation(argv),
-    platform: process.platform,
-  });
+  // 观察者不创建本地授权、模型环境或执行工具。服务的权限仅由该连接协商。
+  if (prepareLocal) {
+    mintStandaloneCuaCredentialsIfEligible({
+      isProtocol,
+      isPluginHost: isPluginHostInvocation(argv),
+      platform: process.platform,
+    });
+  }
   if (isProtocol) installProtocolStderrBoundary(process.stderr);
   const lifecycle =
     isProtocol && !argv.includes("--prepare-storage")
@@ -47,7 +72,7 @@ async function main(): Promise<void> {
   // 进程级 console 统一引导到 stderr，否则任意依赖的一行普通日志都会触发传输层 JSON 解析崩溃。
   // TUI 同样独占 stdout；AI SDK 的首条提示使用 console.info，不能绕过 stderr 捕获。
   const restoreConsole =
-    isProtocol || isTui || isEnhance
+    isProtocol || isTui || isEnhance || attached || planRun
       ? installStderrConsoleBoundary(process.stderr)
       : undefined;
   const runtimeWarnings = interceptKnownRuntimeWarnings(process.stderr);
@@ -65,7 +90,7 @@ async function main(): Promise<void> {
     : undefined;
 
   try {
-    if (!argv.includes("--prepare-storage"))
+    if (prepareLocal && !argv.includes("--prepare-storage"))
       Object.assign(process.env, await ensureSeaRuntimeTools());
     lifecycle?.signal.throwIfAborted();
     const context = {
@@ -80,7 +105,9 @@ async function main(): Promise<void> {
       process.exitCode = await runPluginHostCommand(context, argv.slice(1));
       return;
     }
-    if (!argv.includes("--prepare-storage")) {
+    if (prepareLocal && !argv.includes("--prepare-storage")) {
+      // 在加载凭据适配器前准备 SEA 的原生依赖；插件宿主和普通 Node 不需要这份缓存。
+      await prepareSeaKeyring();
       const { prepareCliProviderRuntimeEnv } = await import("./provider-runtime-env.js");
       Object.assign(
         process.env,
@@ -94,6 +121,8 @@ async function main(): Promise<void> {
     const { run } = await import("./run.js");
     lifecycle?.signal.throwIfAborted();
     const exitCode = await run(context, {
+      // 不能在 Provider 环境准备后再次发现服务，也不能把已捕获的 bearer 交给独立执行链。
+      terminalService: attached ? terminalService : terminalServiceEnvironment({}),
       protocolLifecycle: lifecycle,
       protocolInput: lifecycle?.input,
     });

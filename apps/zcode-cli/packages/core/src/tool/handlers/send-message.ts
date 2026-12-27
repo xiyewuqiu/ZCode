@@ -38,6 +38,8 @@ const SEND_MESSAGE_TOOL_OUTPUT_SCHEMA = {
 };
 
 const sendMessageHandler: ToolHandler = async (input, context) => {
+  // 已取消时不能依赖端口自行拦截；一旦交给 sink 就以其回执为准，不能重投。
+  context.abortSignal.throwIfAborted();
   const parsed = SendMessageRuntimeInputSchema.parse(input) as SendMessageInput;
   // hook 改写后的输入不再经过 validateInput，这里同样拒绝只有空白的 message。
   const invalid = validateSendMessageInput(parsed);
@@ -158,14 +160,19 @@ function validateSendMessageInput(input: unknown): ToolInputValidationResult {
 
 function formatSendMessageModelContent(output: unknown): string {
   const result = SendMessageOutputSchema.parse(output);
-  if (result.message) return result.message;
-  if (result.status === "success") {
-    if (result.delivery) {
-      return `Message ${result.messageId} was ${result.delivery} for local agent ${result.agentId ?? result.taskId ?? "unknown"}.`;
-    }
-    return `Message ${result.messageId} was queued for local agent ${result.agentId ?? result.taskId ?? "unknown"}.`;
+  // 失败必须优先落到失败文案；不能因为 adapter 误带一条旧的 message，
+  // 把模型误导成消息已送达，进而把消息静默吞掉。
+  if (result.status === "failed") {
+    // `error` 是结构化失败事实；兼容 adapter 没提供它时才回退到 message 原文。
+    // 无论 adapter 填了什么 message，状态仍明确渲染为失败，不能伪装成 queued。
+    return `Message ${result.messageId} failed to send to local agent ${result.agentId ?? result.taskId ?? "unknown"}: ${result.error ?? result.message ?? "unknown error"}.`;
   }
-  return `Message ${result.messageId} failed to send to local agent ${result.agentId ?? result.taskId ?? "unknown"}: ${result.error ?? "unknown error"}.`;
+  if (result.delivery) {
+    if (result.message?.trim()) return result.message;
+    return `Message ${result.messageId} was ${result.delivery} for local agent ${result.agentId ?? result.taskId ?? "unknown"}.`;
+  }
+  // 兼容端口可能只确认接收；没有 delivery 时也不能原样转发上一次排队或恢复的文案。
+  return `Message ${result.messageId} was accepted for local agent ${result.agentId ?? result.taskId ?? "unknown"}.`;
 }
 
 function resolveToolTraceContext(context: Parameters<ToolHandler>[1]): TraceContext {

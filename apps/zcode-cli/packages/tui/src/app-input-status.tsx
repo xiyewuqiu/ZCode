@@ -116,16 +116,15 @@ export function inputActiveStatusRow(
     indexStatus?: string;
   } = {},
 ): React.ReactElement {
-  const hint = options.enhancingHint ?? copy.input.activeStatusHint;
-  const indexStatus = options.indexStatus?.trim() ? options.indexStatus.trim() : undefined;
+  const indexStatus = options.indexStatus?.trim() || undefined;
+  const statusSpace = { contentWidth: options.contentWidth, frame, indexStatus };
+  // 工具名和查询可能很长；只裁进度，留出右侧索引状态和旋转指示器实际占用的列。
+  const hint = options.enhancingHint && frame
+    ? truncateDisplay(options.enhancingHint, activeStatusContextBadgeWidth({ ...statusSpace, hint: "" }))
+    : copy.input.activeStatusHint;
   const contextBadge = fitStatusContextBadge(
     inputContextUsageBadge(options.contextUsage),
-    activeStatusContextBadgeWidth({
-      contentWidth: options.contentWidth,
-      hint,
-      frame,
-      indexStatus,
-    }),
+    activeStatusContextBadgeWidth({ ...statusSpace, hint }),
   );
   return h(
     "box",
@@ -242,7 +241,7 @@ function activeStatusContextBadgeWidth({
   hint: string;
   frame?: string;
   indexStatus?: string;
-}): number | undefined {
+}): number {
   const rowWidth = normalizeComposerStatusContentWidth(contentWidth);
   const activeHintWidth = frame ? displayWidth(frame) + 1 + displayWidth(hint) : 0;
   const activeSpacerWidth = activeHintWidth > 0 ? ACTIVE_STATUS_CONTEXT_SPACER_WIDTH : 0;
@@ -253,8 +252,8 @@ function activeStatusContextBadgeWidth({
     activeHintWidth -
     activeSpacerWidth -
     indexStatusWidth;
-  if (availableWidth < STATUS_MIN_CONTEXT_WIDTH) return undefined;
-  return Math.floor(availableWidth);
+  // undefined 在 fitStatusContextBadge 中表示无限宽；零剩余必须显式传 0，否则徽标反而挤掉进度。
+  return Math.max(0, Math.floor(availableWidth));
 }
 
 function fitStatusContextBadge(

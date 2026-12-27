@@ -10,19 +10,22 @@ import { homedir, userInfo } from "node:os";
 export const ZCODE_CONTEXT_INDEX_ROOT_ENV = "ZCODE_CONTEXT_INDEX_ROOT";
 
 /**
- * 解析 Host 与 CLI 共享的工作区上下文索引根目录（不含单工作区 hash 子目录）。
- * 优先级：显式 ZCODE_CONTEXT_INDEX_ROOT > {dataBaseDir}/.zcode/v2/context-index > ~/.zcode/v2/context-index。
+ * 解析 Host、CLI 和 TUI 共享的上下文索引根目录（不含单工作区 hash 子目录）。
+ * 显式索引根优先；否则与 Host getDataBaseDir 一样按数据根、HOME、homedir() 回退。
+ * TODO：根迁移需要 Host 原子发布新根并通知驻留进程重绑；不能靠探测旧库位置推断当前根。
  */
 export function resolveSharedContextIndexRootDir(options?: {
+  contextIndexRoot?: string | null;
   dataBaseDir?: string | null;
   env?: Record<string, string | undefined>;
 }): string {
-  const explicit = options?.env?.[ZCODE_CONTEXT_INDEX_ROOT_ENV]?.trim();
+  const env = options?.env ?? process.env;
+  const explicit = options?.contextIndexRoot?.trim() || env[ZCODE_CONTEXT_INDEX_ROOT_ENV]?.trim();
   if (explicit) {
     return resolve(explicit);
   }
   const baseDir =
-    options?.dataBaseDir?.trim() || options?.env?.ZCODE_DATA_BASE_DIR?.trim() || homedir();
+    options?.dataBaseDir?.trim() || env.ZCODE_DATA_BASE_DIR?.trim() || env.HOME?.trim() || homedir();
   return join(resolve(baseDir), ".zcode", "v2", "context-index");
 }
 

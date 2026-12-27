@@ -203,10 +203,6 @@ interface TaskTargetWithMcpServers extends TaskTarget {
 }
 
 type WorkspaceEventInput = string | ZCodeWorkspaceEventSubscriptionParams;
-type ZCodeSendPromptRuntimeCommand = Extract<ZCodeTaskRuntimeCommand, { type: "send_prompt" }>;
-type ZCodeTerminalStreamEvent =
-  | Extract<ZCodeStreamEvent, { type: "task_complete" }>
-  | Extract<ZCodeStreamEvent, { type: "task_error" }>;
 
 const GLM_PROVIDER: ZCodeProvider = ZCODE_AGENT_PROVIDER;
 const EMPTY_SLASH_COMMANDS: ZCodeSlashCommand[] = [];
@@ -264,8 +260,6 @@ export function createZCodeTaskServiceAdapter(
   const globalTaskEmitters = new Map<string, Emitter<ZCodeStreamEvent>>();
   const taskTargets = new Map<string, TaskTarget>();
   const topicAdmission = createBotTopicAdmission();
-  const runtimeCommands = new Map<string, ZCodeTaskRuntimeCommand[]>();
-  const runtimeCommandDrains = new Map<string, Promise<void>>();
   const apiRetryByTaskKey = new Map<string, ZCodeApiRetryStatus | null>();
   const backgroundTaskControlsByTaskKey = new Map<string, ZCodeBackgroundTaskControlItem[]>();
   const streamedTurnText = new Map<string, { messageId?: string; text: string }>();
@@ -277,7 +271,6 @@ export function createZCodeTaskServiceAdapter(
   // 内存诊断计数器（docs/monitoring/memory-diagnostics-log.md）：对应审计里 deleteTask
   // 不清理的 per-task 表，只读 size。
   const memoryDiagnostics = registerMemoryDiagnosticsProvider("task", () => ({
-    runtimeCommands: runtimeCommands.size,
     toolMemoryTasks: toolProjectionMemoryByTaskKey.size,
     taskEmitters: taskEmitters.size,
   }));
@@ -393,10 +386,93 @@ export function createZCodeTaskServiceAdapter(
     }
   }
 
+  /**
+   * V4 文本命令的唯一提交入口。
+   *
+   * 中文修复依据：旧 Host queue 在 CLI 尚未确认前先返回 accepted，导致 Host 自己变成第二个
+   * admission owner；同时 transport ACK 丢失后若重新生成 commandId，会把同一输入提交两次。
+   * 这里先固定 envelope，再发送；只有同一个 {sessionId, commandId} 的 commands/query 返回已知
+   * ACK 才收口成功，unknown 或 query 不可用都保留原始不确定错误，不自动重发。
+   */
+  async function sendTextCommandWithAckRecovery(
+    target: TaskTarget,
+    params: {
+      traceId: TraceId;
+      commandId?: string;
+      content: string;
+      toolDenylist?: string[];
+      botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
+      clientId?: string;
+      clientMode?: ZCodeTaskClientMode;
+      requestedDelivery?: CommandPayloadMap["sendText"]["requestedDelivery"];
+      modelSelection?: CommandPayloadMap["sendText"]["modelSelection"];
+      modelSelectionBasis?: CommandPayloadMap["sendText"]["modelSelectionBasis"];
+      modelExecution?: CommandPayloadMap["sendText"]["modelExecution"];
+    } & ZCodeBackgroundTurnAttribution,
+  ): Promise<CommandAck> {
+    const promptToolDenylist = resolvePromptToolDenylist(params);
+    const envelope = createHostCommandEnvelope({
+      type: "sendText",
+      payload: {
+        text: params.content,
+        ...(params.requestedDelivery ? { requestedDelivery: params.requestedDelivery } : {}),
+        heldQueueDisposition: "keepQueueAndSend",
+        ...(params.modelSelection ? { modelSelection: params.modelSelection } : {}),
+        ...(params.modelSelectionBasis
+          ? { modelSelectionBasis: params.modelSelectionBasis }
+          : {}),
+        ...(params.modelExecution ? { modelExecution: params.modelExecution } : {}),
+        ...turnAttributionOf(params),
+        ...(params.botDeliveryTarget ? { botDeliveryTarget: params.botDeliveryTarget } : {}),
+        ...(promptToolDenylist ? { toolDisallowlist: promptToolDenylist } : {}),
+      },
+      sessionId: target.taskId,
+      // traceId 是旧 facade 的 inputId；enqueue 的 commandId 才是跨 Host 重试必须复用的
+      // V4 幂等键。两者显式分开时，query 必须跟 envelope.commandId 走。
+      commandId: params.commandId ?? params.traceId,
+      clientId: params.clientId,
+    });
+    const workspace = {
+      workspacePath: target.workspacePath,
+      workspaceIdentity: target.workspaceIdentity,
+      ...(target.remoteSessionId ? { remoteSessionId: target.remoteSessionId } : {}),
+    };
+
+    let sendAck: CommandAck;
+    try {
+      sendAck = await options.zcodeAgentService.sendConversationCommandV4({
+        ...workspace,
+        ...(params.clientMode ? { clientMode: params.clientMode } : {}),
+        envelope,
+      });
+    } catch (error) {
+      // ACK 丢失只查询同一个 key；unknown 不能推断未执行，更不能用新 commandId 重发。
+      const query = await options.zcodeAgentService
+        .queryConversationCommandsV4({
+          ...workspace,
+          commands: [{ sessionId: target.taskId, commandId: envelope.commandId }],
+        })
+        .catch(() => null);
+      const result = query?.results[0]?.result;
+      if (
+        result &&
+        result !== "unknown" &&
+        result.reasonCode !== "fault.command.queryUnavailable"
+      ) {
+        return assertV4CommandAckOk("sendText", result, `session=${target.taskId}`);
+      }
+      throw error;
+    }
+
+    return assertV4CommandAckOk("sendText", sendAck, `session=${target.taskId}`);
+  }
+
   async function sendPromptToAgent(
     target: TaskTarget,
     params: {
       traceId: TraceId;
+      /** V4 commandId；缺省沿用 traceId，owner relay 传入时必须稳定复用。 */
+      commandId?: string;
       queryId?: string;
       messageId?: string;
       content: string;
@@ -405,6 +481,9 @@ export function createZCodeTaskServiceAdapter(
       botDeliveryTarget?: ZCodeAutomationBotDeliveryTarget;
       clientId?: string;
       clientMode?: ZCodeTaskClientMode;
+      /** enqueue 已经处于 CLI admission 中的 busy 输入，不得覆盖当前 active turn。 */
+      trackActivePrompt?: boolean;
+      requestedDelivery?: CommandPayloadMap["sendText"]["requestedDelivery"];
       logReason?: string;
       modelSelection?: CommandPayloadMap["sendText"]["modelSelection"];
       modelSelectionBasis?: CommandPayloadMap["sendText"]["modelSelectionBasis"];
@@ -413,13 +492,16 @@ export function createZCodeTaskServiceAdapter(
   ): Promise<CommandAck | undefined> {
     const startedAt = Date.now();
     notifySyncerSession(target);
-    // live tool projection 只用于当前运行的终态收口。
-    // 新输入开始时必须清掉上一轮 live-only 子工具，避免后续 snapshot 把旧工具补到新回复尾部。
-    clearLiveToolProjection(target);
-    clearStreamingToolInputCache(target);
-    // ZCode task wrapper 的字段仍叫 traceId，但这里语义已经是单次输入 inputId。
-    // 先记录 inputId，后续 ZCode session 事件回投 ZCode Agent 时才能让 UI 终态按输入轮次收口。
-    activePromptInputIds.set(taskKey(target), params.traceId);
+    const trackActivePrompt = params.trackActivePrompt !== false;
+    if (trackActivePrompt) {
+      // live tool projection 只用于当前运行的终态收口。
+      // 新输入开始时必须清掉上一轮 live-only 子工具，避免后续 snapshot 把旧工具补到新回复尾部。
+      clearLiveToolProjection(target);
+      clearStreamingToolInputCache(target);
+      // ZCode task wrapper 的字段仍叫 traceId，但这里语义已经是单次输入 inputId。
+      // 先记录 inputId，后续 ZCode session 事件回投 ZCode Agent 时才能让 UI 终态按输入轮次收口。
+      activePromptInputIds.set(taskKey(target), params.traceId);
+    }
     logger.info(params.traceId, "ZCode task facade sendPrompt 开始", {
       attachmentCount: params.attachments?.length ?? 0,
       queryId: params.queryId ?? null,
@@ -431,14 +513,12 @@ export function createZCodeTaskServiceAdapter(
       workspacePath: target.workspacePath,
     });
     try {
-      const promptToolDenylist = resolvePromptToolDenylist(params);
       // 附件旧路径没有 v4 ACK，保持 undefined。
       let ack: CommandAck | undefined;
       if (params.attachments?.length) {
         // 遗留（附件命令面）：v4 sendText 的 attachments 是 attachmentRef 引用模型，
-        // 上传/寄存命令面尚未建模（CLI 侧 fork-edit-retry.ts 同款裁决“附件命令面后续”）。
-        // 带附件输入保留旧 session/send，避免手机 replayable 图片/文件输入回归；
-        // 过渡归宿 = v4 附件命令面（届时由 v4 sendText 承接）。
+        // 上传/寄存命令面尚未建模。带附件输入保留旧 session/send，避免现有附件能力回归；
+        // enqueueTaskCommand 对附件会在调用前拒绝，绝不把无 ACK 的旧路径包装成 accepted。
         await options.zcodeAgentService.sendPrompt({
           workspacePath: target.workspacePath,
           workspaceIdentity: target.workspaceIdentity,
@@ -456,42 +536,28 @@ export function createZCodeTaskServiceAdapter(
           modelSelectionBasis: params.modelSelectionBasis,
           modelExecution: params.modelExecution,
           ...turnAttributionOf(params),
-          toolDenylist: promptToolDenylist,
+          toolDenylist: resolvePromptToolDenylist(params),
           botDeliveryTarget: params.botDeliveryTarget,
           ...(params.clientMode ? { clientMode: params.clientMode } : {}),
         });
       } else {
-        // send 主路径收敛 v4 sendText。幂等键 inputId→commandId 对齐：
-        // CLI 侧以 commandId 为 inputId 起 turn，终态事件 inputId 才能与 host command
-        // queue 的 traceId 对账（completeRuntimeCommandByInputId 语义不变）。
-        // heldQueueDisposition=keepQueueAndSend：旧 session/send 没有 held choice 闸门，
-        // replayable 无人机交互路径按“立即发送、不动队列”等价老语义。
-        const sendAck = await options.zcodeAgentService.sendConversationCommandV4({
-          workspacePath: target.workspacePath,
-          workspaceIdentity: target.workspaceIdentity,
-          ...(target.remoteSessionId ? { remoteSessionId: target.remoteSessionId } : {}),
+        // 桌面、Automation 与 owner relay 的文本输入共用同一个 V4 CommandInbox 入口。
+        ack = await sendTextCommandWithAckRecovery(target, {
+          traceId: params.traceId,
+          ...(params.commandId ? { commandId: params.commandId } : {}),
+          content: params.content,
+          ...turnAttributionOf(params),
+          ...(params.toolDenylist ? { toolDenylist: params.toolDenylist } : {}),
+          ...(params.botDeliveryTarget ? { botDeliveryTarget: params.botDeliveryTarget } : {}),
+          ...(params.clientId ? { clientId: params.clientId } : {}),
           ...(params.clientMode ? { clientMode: params.clientMode } : {}),
-          envelope: createHostCommandEnvelope({
-            type: "sendText",
-            payload: {
-              text: params.content,
-              heldQueueDisposition: "keepQueueAndSend",
-              ...(params.modelSelection ? { modelSelection: params.modelSelection } : {}),
-              ...(params.modelSelectionBasis
-                ? { modelSelectionBasis: params.modelSelectionBasis }
-                : {}),
-              ...(params.modelExecution ? { modelExecution: params.modelExecution } : {}),
-              ...turnAttributionOf(params),
-              ...(params.botDeliveryTarget ? { botDeliveryTarget: params.botDeliveryTarget } : {}),
-              ...(promptToolDenylist ? { toolDisallowlist: promptToolDenylist } : {}),
-            },
-            sessionId: target.taskId,
-            commandId: params.traceId,
-            clientId: params.clientId,
-          }),
+          ...(params.requestedDelivery ? { requestedDelivery: params.requestedDelivery } : {}),
+          ...(params.modelSelection ? { modelSelection: params.modelSelection } : {}),
+          ...(params.modelSelectionBasis
+            ? { modelSelectionBasis: params.modelSelectionBasis }
+            : {}),
+          ...(params.modelExecution ? { modelExecution: params.modelExecution } : {}),
         });
-        // 调用方需要区分 accepted 与 duplicate：duplicate 不会开新一轮，也没有终态事件。
-        ack = assertV4CommandAckOk("sendText", sendAck, `session=${target.taskId}`);
       }
       logger.info(params.traceId, "ZCode task facade sendPrompt ACK", {
         ackStatus: ack?.status ?? null,
@@ -505,7 +571,10 @@ export function createZCodeTaskServiceAdapter(
       });
       return ack;
     } catch (error) {
-      activePromptInputIds.delete(taskKey(target));
+      // enqueue 的 queued input 不拥有当前 active turn；不能因旧 session/send 失败清掉别人的 owner。
+      if (trackActivePrompt && activePromptInputIds.get(taskKey(target)) === params.traceId) {
+        activePromptInputIds.delete(taskKey(target));
+      }
       logger.warn(params.traceId, "ZCode task facade sendPrompt 失败", {
         durationMs: Date.now() - startedAt,
         error: error instanceof Error ? error.message : String(error),
@@ -518,206 +587,6 @@ export function createZCodeTaskServiceAdapter(
       });
       throw error;
     }
-  }
-
-  function setRuntimeCommands(params: TaskTarget, commands: ZCodeTaskRuntimeCommand[]): void {
-    const key = taskKey(params);
-    if (commands.length === 0) {
-      runtimeCommands.delete(key);
-      return;
-    }
-    runtimeCommands.set(key, commands);
-  }
-
-  function markRuntimeCommandRunning(
-    params: TaskTarget,
-    command: ZCodeSendPromptRuntimeCommand,
-  ): ZCodeSendPromptRuntimeCommand {
-    const key = taskKey(params);
-    const runningCommand: ZCodeSendPromptRuntimeCommand = {
-      ...command,
-      status: "running",
-      updatedAt: Date.now(),
-    };
-    runtimeCommands.set(
-      key,
-      (runtimeCommands.get(key) ?? []).map((item) =>
-        item.commandId === command.commandId ? runningCommand : item,
-      ),
-    );
-    return runningCommand;
-  }
-
-  function markRuntimeCommandFailed(
-    params: TaskTarget,
-    command: ZCodeSendPromptRuntimeCommand,
-    error: unknown,
-  ): void {
-    const key = taskKey(params);
-    const failedCommand: ZCodeSendPromptRuntimeCommand = {
-      ...command,
-      status: "failed",
-      updatedAt: Date.now(),
-      error: error instanceof Error ? error.message : String(error),
-    };
-    runtimeCommands.set(
-      key,
-      (runtimeCommands.get(key) ?? []).map((item) =>
-        item.commandId === command.commandId ? failedCommand : item,
-      ),
-    );
-  }
-
-  function removeRuntimeCommand(params: TaskTarget, commandId: string): void {
-    setRuntimeCommands(
-      params,
-      (runtimeCommands.get(taskKey(params)) ?? []).filter(
-        (command) => command.commandId !== commandId,
-      ),
-    );
-  }
-
-  function emitRuntimeCommandSnapshotUpdated(params: TaskTarget, traceId?: TraceId): void {
-    emitTaskEvent(params, {
-      type: "task_snapshot_updated",
-      workspacePath: params.workspacePath,
-      workspaceIdentity: params.workspaceIdentity,
-      workspaceKey: workspaceKey(params),
-      taskId: params.taskId,
-      traceId: traceId ?? generateTraceId(params.taskId),
-      reason: "task_status_changed",
-    });
-  }
-
-  function completeRuntimeCommandByInputId(
-    params: TaskTarget,
-    terminalInputId: string | undefined,
-    terminalType: string,
-  ): void {
-    if (!terminalInputId) {
-      return;
-    }
-    const command = (runtimeCommands.get(taskKey(params)) ?? []).find(
-      (candidate) =>
-        candidate.type === "send_prompt" &&
-        candidate.status === "running" &&
-        candidate.traceId === terminalInputId,
-    );
-    if (!command) {
-      return;
-    }
-    // 手机 host command 在 sendPrompt ACK 后仍要保持 running，
-    // 否则手机刷新拿不到“已开始发送”的 pendingCommands。只有真实终态到达后才能从 host 队列移除。
-    removeRuntimeCommand(params, command.commandId);
-    logger.info(command.traceId, "ZCode task command 终态收口", {
-      commandId: command.commandId,
-      terminalType,
-      taskId: params.taskId,
-      workspaceIdentity: params.workspaceIdentity ?? null,
-      workspaceKey: resolveWorkspaceKey(params),
-      workspacePath: params.workspacePath,
-    });
-  }
-
-  function completeRuntimeCommandForTerminalEvent(
-    params: TaskTarget,
-    event: ZCodeTerminalStreamEvent,
-  ): void {
-    completeRuntimeCommandByInputId(params, event.inputId ?? event.traceId, event.type);
-  }
-
-  async function drainRuntimeCommands(params: TaskTarget, reason: string): Promise<void> {
-    const key = taskKey(params);
-    if (activePromptInputIds.has(key)) {
-      return;
-    }
-    const commands = runtimeCommands.get(key) ?? [];
-    if (commands.some((command) => command.status === "running")) {
-      return;
-    }
-    const command = commands.find(
-      (candidate): candidate is ZCodeSendPromptRuntimeCommand =>
-        candidate.type === "send_prompt" && candidate.status === "accepted",
-    );
-    if (!command) {
-      return;
-    }
-
-    const runningCommand = markRuntimeCommandRunning(params, command);
-    logger.info(runningCommand.traceId, "ZCode task command drain 开始", {
-      commandId: runningCommand.commandId,
-      queryId: runningCommand.queryId ?? null,
-      reason,
-      taskId: params.taskId,
-      workspaceIdentity: params.workspaceIdentity ?? null,
-      workspaceKey: resolveWorkspaceKey(params),
-      workspacePath: params.workspacePath,
-    });
-    try {
-      await sendPromptToAgent(params, {
-        traceId: runningCommand.traceId,
-        queryId: runningCommand.queryId,
-        messageId: runningCommand.commandId,
-        content: runningCommand.content,
-        attachments: runningCommand.attachments,
-        ...turnAttributionOf(
-          runningCommand.automationId ? { automationId: runningCommand.automationId } : {},
-        ),
-        // v4 sendText 信封保留手机提交端 clientId（pendingCommands 展示与幂等表按提交端区分）。
-        clientId: runningCommand.clientId,
-        logReason: "host-command-drain",
-      });
-    } catch (error) {
-      markRuntimeCommandFailed(params, runningCommand, error);
-      logger.warn(runningCommand.traceId, "ZCode task command drain 失败", {
-        commandId: runningCommand.commandId,
-        error: error instanceof Error ? error.message : String(error),
-        reason,
-        taskId: params.taskId,
-        workspaceIdentity: params.workspaceIdentity ?? null,
-        workspaceKey: resolveWorkspaceKey(params),
-        workspacePath: params.workspacePath,
-      });
-    }
-  }
-
-  async function drainRuntimeCommandsSafely(params: TaskTarget, reason: string): Promise<void> {
-    try {
-      await drainRuntimeCommands(params, reason);
-    } catch (error) {
-      logger.warn(undefined, "ZCode task command drain 调度失败", {
-        error: error instanceof Error ? error.message : String(error),
-        reason,
-        taskId: params.taskId,
-        workspaceIdentity: params.workspaceIdentity ?? null,
-        workspaceKey: resolveWorkspaceKey(params),
-        workspacePath: params.workspacePath,
-      });
-    }
-  }
-
-  function scheduleRuntimeCommandDrain(params: TaskTarget, reason: string): void {
-    const key = taskKey(params);
-    const existingDrain = runtimeCommandDrains.get(key);
-    if (existingDrain) {
-      const nextDrainPromise = existingDrain
-        .finally(() => drainRuntimeCommandsSafely(params, reason))
-        .finally(() => {
-          if (runtimeCommandDrains.get(key) === nextDrainPromise) {
-            runtimeCommandDrains.delete(key);
-          }
-        });
-      runtimeCommandDrains.set(key, nextDrainPromise);
-      return;
-    }
-    const drainPromise = (async () => {
-      await drainRuntimeCommandsSafely(params, reason);
-    })().finally(() => {
-      if (runtimeCommandDrains.get(key) === drainPromise) {
-        runtimeCommandDrains.delete(key);
-      }
-    });
-    runtimeCommandDrains.set(key, drainPromise);
   }
 
   function getLiveToolProjectionMap(params: TaskTarget): Map<string, LiveToolProjection> {
@@ -1247,10 +1116,11 @@ export function createZCodeTaskServiceAdapter(
           ...legacyMeta,
           ...(indexedMeta ? { title: indexedMeta.title, unreadAt: indexedMeta.unreadAt } : {}),
         },
-        runtime: {
-          apiRetry: apiRetryByTaskKey.get(taskKey(params)) ?? null,
-          pendingCommands: runtimeCommands.get(taskKey(params)) ?? [],
-        },
+          runtime: {
+            apiRetry: apiRetryByTaskKey.get(taskKey(params)) ?? null,
+            // CLI CommandInbox 是 pending input 的唯一 owner；legacy snapshot 不再重建 Host queue。
+            pendingCommands: [],
+          },
       };
       legacySnapshotTaskKeys.add(taskKey(params));
       rememberIndexedTaskMeta(snapshot.meta);
@@ -1551,12 +1421,11 @@ export function createZCodeTaskServiceAdapter(
           undefined,
         pendingPermissions,
         backgroundBashJobs: backgroundTaskControls,
-        // 手机 replayable 快照需要用空数组表达“用户输入队列已清空”。
-        // desktop-continuous 主链路仍保持原投影形态，避免把 replayable 的集合恢复语义扩散过去。
         ...(pendingElicitations.length > 0 || options?.includeEmptyPendingElicitations
           ? { pendingElicitations }
           : {}),
-        pendingCommands: runtimeCommands.get(taskKey(meta)) ?? [],
+        // CLI CommandInbox/commands-query 是 pending input 的唯一权威，Host 不复制 accepted queue。
+        pendingCommands: [],
         // todo 的权威数据在 agent DB；历史恢复时必须随 snapshot 映射给 UI，
         // 不能只依赖 renderer 运行期收到过的 plan stream event。
         plan: sessionTodosToPlanSteps(snapshot.todos),
@@ -1637,9 +1506,6 @@ export function createZCodeTaskServiceAdapter(
       rememberLiveToolProjection(params, streamEvent);
       updateTaskApiRetryFromStreamEvent(params, streamEvent);
       emitTaskEvent(params, streamEvent);
-      if (streamEvent.type === "task_complete" || streamEvent.type === "task_error") {
-        completeRuntimeCommandForTerminalEvent(params, streamEvent);
-      }
     }
     if (event.event.type === "turn.completed" || event.event.type === "turn.failed") {
       activePromptInputIds.delete(taskKey(params));
@@ -1655,15 +1521,11 @@ export function createZCodeTaskServiceAdapter(
       workspaceIdentity: event.target.workspaceIdentity,
     };
     const key = taskKey(params);
-    if (!activePromptInputIds.has(key) && !runtimeCommands.has(key)) {
+    if (!activePromptInputIds.has(key)) {
       return;
     }
-    // 终态事件源换成 v4 sessions-index 的 phase 迁移，摘要不携带 inputId，
-    // 一律用本地记录的 active input 收口（旧协议 payload.inputId 缺失时的兜底路径，语义不变）。
-    const terminalInputId = activePromptInputIds.get(key);
-    completeRuntimeCommandByInputId(params, terminalInputId, event.kind);
-    // turn 终态只说明 stream 收口已到，不代表 agent server 的 active lock 已释放。
-    // 这里仅收口当前 input；下一条 host command 必须等 ready 事件触发。
+    // 终态事件源换成 v4 sessions-index 的 phase 迁移，摘要不携带 inputId；这里只收口当前
+    // active input，不再唤醒 Host 私有 queue。下一条输入由 CLI CommandInbox 自己按 admission 处理。
     activePromptInputIds.delete(key);
   }
 
@@ -1682,16 +1544,12 @@ export function createZCodeTaskServiceAdapter(
       workspaceIdentity: event.target.workspaceIdentity,
     };
     const key = taskKey(params);
-    if (!activePromptInputIds.has(key) && !runtimeCommands.has(key)) {
+    if (!activePromptInputIds.has(key)) {
       return;
     }
-    const activeInputId = activePromptInputIds.get(key);
-    completeRuntimeCommandByInputId(params, activeInputId, event.reason);
-    // prompt_completed/prompt_failed 由 agent server 在释放 activeAbortController 后发出。
-    // 手机 host command queue 以它作为“下一条可以发送”的 ready 边界，避免 fixed delay 重试，
-    // 也不改变桌面 continuous 的 renderer-local queue。
+    // ready 只表示 CLI active lock 已释放；不再驱动 Host drain，后续输入早已由同一个
+    // CommandInbox admission gate 排队或收口。
     activePromptInputIds.delete(key);
-    scheduleRuntimeCommandDrain(params, "session-ready");
   }
 
   const taskIndexReadyDisposable = taskIndexSyncer.onSessionReadyEvent((event) => {
@@ -1711,7 +1569,6 @@ export function createZCodeTaskServiceAdapter(
     errorEmitter.dispose();
     taskEmitters.clear();
     globalTaskEmitters.clear();
-    runtimeCommandDrains.clear();
     streamedTurnText.clear();
   }
 
@@ -2114,7 +1971,35 @@ export function createZCodeTaskServiceAdapter(
 
     async enqueueTaskCommand(params): Promise<ZCodeEnqueueTaskCommandResult> {
       assertCurrentOwnerRun(params, params.ownerRunId);
-      const workspaceKeyValue = workspaceKey(params);
+      if (params.attachments?.length) {
+        // 中文修复依据：ZCodePromptAttachment 不是 V4 AttachmentRef，旧 session/send 又没有
+        // 可查询 ACK。宁可显式拒绝，也不能让 Host 用无 ACK 的旧路径伪造 accepted。
+        throw Object.assign(
+          new Error("V4 owner command does not support legacy attachments without an ACK."),
+          { code: "ZCODE_V4_ATTACHMENT_COMMAND_UNSUPPORTED" },
+        );
+      }
+
+      const ack = await sendPromptToAgent(params, {
+        traceId: params.traceId,
+        commandId: params.commandId,
+        queryId: params.queryId,
+        messageId: params.commandId,
+        content: params.content,
+        automationId: params.automationId,
+        clientId: params.clientId,
+        clientMode: "web-remote-replayable",
+        // owner relay 只把输入送入 CLI；不能覆盖当前 turn，也不能在 Host 侧 drain。
+        trackActivePrompt: false,
+        requestedDelivery: "queue",
+        logReason: "owner-command-admission",
+      });
+      if (!ack) {
+        // 该分支只允许文本 V4 ACK；保留防御性失败，避免未来回退又制造假 accepted。
+        throw new Error("V4 owner command did not return an admission ACK.");
+      }
+
+      const now = Date.now();
       const command: ZCodeTaskRuntimeCommand = {
         commandId: params.commandId,
         taskId: params.taskId,
@@ -2122,104 +2007,45 @@ export function createZCodeTaskServiceAdapter(
         queryId: params.queryId,
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
-        workspaceKey: workspaceKeyValue,
+        workspaceKey: workspaceKey(params),
+        // 只有 CLI 已返回 accepted/duplicate/noop 后才允许形成这个响应投影。
         status: "accepted",
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
         clientId: params.clientId,
         clientLabel: params.clientLabel,
         type: "send_prompt",
         content: params.content,
-        attachments: params.attachments,
-        // manual run / 手机 replayable 的 prompt 可能先进入 host command queue；
-        // 若这里丢 automationId，drain 时会按普通用户输入发送，CronCreate 会重新暴露。
         automationId: params.automationId,
       };
-      const key = taskKey(params);
-      runtimeCommands.set(key, [...(runtimeCommands.get(key) ?? []), command]);
-      // 手机 replayable host command 被 accepted 后，前端本地 drain 会主动跳过 hostCommand。
-      // 因此 host 需要在当前 task 已空闲时自行触发消费；桌面 continuous 不调用该入口，不会受影响。
-      scheduleRuntimeCommandDrain(params, "enqueue");
-      return { accepted: true, command };
-    },
-
-    async promoteTaskCommand(params): Promise<ZCodeEnqueueTaskCommandResult> {
-      assertCurrentOwnerRun(params, params.ownerRunId);
-      const key = taskKey(params);
-      const commands = runtimeCommands.get(key) ?? [];
-      const command = commands.find((candidate) => candidate.commandId === params.commandId);
-      if (!command) {
-        throw Object.assign(new Error("Task command not found."), {
-          code: "OWNER_COMMAND_FAILED",
-        });
-      }
-      if (command.status === "running") {
-        return { accepted: true, command };
-      }
-      const nextCommand = {
-        ...command,
-        status: "accepted" as const,
-        updatedAt: Date.now(),
-      };
-      runtimeCommands.set(key, [nextCommand, ...commands.filter((item) => item !== command)]);
-      scheduleRuntimeCommandDrain(params, "promote");
-      return { accepted: true, command: nextCommand };
-    },
-
-    async cancelTaskCommand(params): Promise<ZCodeCancelTaskCommandResult> {
-      assertCurrentOwnerRun(params, params.ownerRunId);
-      const key = taskKey(params);
-      const commands = runtimeCommands.get(key) ?? [];
-      const command = commands.find((candidate) => candidate.commandId === params.commandId);
-      if (!command) {
-        logger.info(undefined, "ZCode task command 取消时已不存在", {
-          commandId: params.commandId,
-          taskId: params.taskId,
-          workspaceIdentity: params.workspaceIdentity ?? null,
-          workspaceKey: resolveWorkspaceKey(params),
-          workspacePath: params.workspacePath,
-        });
-        return {
-          canceled: true,
-          commandId: params.commandId,
-          reason: "not_found",
-        };
-      }
-      if (command.status === "running") {
-        logger.info(command.traceId, "ZCode task command 已开始运行，跳过取消", {
-          commandId: command.commandId,
-          taskId: params.taskId,
-          workspaceIdentity: params.workspaceIdentity ?? null,
-          workspaceKey: resolveWorkspaceKey(params),
-          workspacePath: params.workspacePath,
-        });
-        return {
-          canceled: false,
-          commandId: command.commandId,
-          reason: "already_running",
-          status: command.status,
-        };
-      }
-      // 手机 replayable 队列的事实源在 host runtime command queue。
-      // 删除按钮不能只清 renderer 本地 store，否则下一次 snapshot 会把已 accepted 的命令恢复回来。
-      setRuntimeCommands(
-        params,
-        commands.filter((item) => item.commandId !== command.commandId),
-      );
-      emitRuntimeCommandSnapshotUpdated(params, command.traceId);
-      logger.info(command.traceId, "ZCode task command 已取消", {
-        commandId: command.commandId,
-        status: command.status,
+      logger.info(params.traceId, "ZCode owner command 已由 CLI CommandInbox 收口", {
+        ackStatus: ack.status,
+        commandId: params.commandId,
         taskId: params.taskId,
         workspaceIdentity: params.workspaceIdentity ?? null,
         workspaceKey: resolveWorkspaceKey(params),
         workspacePath: params.workspacePath,
       });
-      return {
-        canceled: true,
-        commandId: command.commandId,
-        status: command.status,
-      };
+      return { accepted: true, command };
+    },
+
+    async promoteTaskCommand(params): Promise<ZCodeEnqueueTaskCommandResult> {
+      assertCurrentOwnerRun(params, params.ownerRunId);
+      // V4 的 queue item 由 CLI 自己拥有；Host 已不再保存可 promote 的第二份 queue。
+      throw Object.assign(
+        new Error("Task command promotion is owned by the CLI CommandInbox."),
+        { code: "ZCODE_AGENT_UNSUPPORTED_LEGACY_TASK_METHOD" },
+      );
+    },
+
+    async cancelTaskCommand(params): Promise<ZCodeCancelTaskCommandResult> {
+      assertCurrentOwnerRun(params, params.ownerRunId);
+      // commandId 是 sendText 的 sourceCommandId，不等同于 CLI queueItemId；Host 不猜 ID，
+      // 也不在无法确认时返回 canceled。取消应直接使用 V4 deleteQueueItem 的真实 queueItemId。
+      throw Object.assign(
+        new Error("Task command cancellation is owned by the CLI CommandInbox."),
+        { code: "ZCODE_AGENT_UNSUPPORTED_LEGACY_TASK_METHOD" },
+      );
     },
 
     async stopGeneration(params): Promise<void> {
@@ -3153,25 +2979,24 @@ export function createZCodeTaskServiceAdapter(
     },
 
     onDynamicTaskTerminalOutcome(taskId: string): Event<ZCodeTaskTerminalOutcome> {
-      // 合并迁移：V4 syncer 只暴露归一化后的终态 kind，不再携带旧协议 event payload。
-      // automation 只需要稳定收口运行结果，因此 completed/failed 在此映射为公开 outcome。
-      return (listener) =>
-        taskIndexSyncer.onSessionTerminalEvent((terminal) => {
-          if (terminal.target.sessionId !== taskId) {
-            return;
-          }
-          const target = {
-            taskId,
-            workspacePath: terminal.target.workspacePath,
-            workspaceIdentity: terminal.target.workspaceIdentity,
-          };
-          const inputId = activePromptInputIds.get(taskKey(target));
+      // sessions-index 只有会话 phase，连续 queued 轮次可能根本没有中间 phase，最后一次
+      // sendPrompt 更不是旧轮的 inputId。CLI 的 live turn.terminal 直接来自 TurnComplete /
+      // TurnError，sourceCommandId 取自该轮 inputId，不需要再建一个无法退订的旧流。
+      return (listener) => {
+        const target = getTaskTarget(taskId);
+        return options.zcodeAgentService.onDynamicConversationTelemetryFact(target)((fact) => {
+          if (disposed || fact.kind !== "turn.terminal" || fact.sessionId !== taskId) return;
+          const current = taskTargets.get(taskId);
+          if (!current || workspaceKey(current) !== workspaceKey(target) ||
+              current.remoteSessionId !== target.remoteSessionId) return;
           listener({
             taskId,
-            ...(inputId ? { inputId } : {}),
-            outcome: terminal.kind === "turn.failed" ? "failed" : "succeeded",
+            ...(fact.sourceCommandId ? { inputId: fact.sourceCommandId } : {}),
+            outcome: fact.status === "interrupted" ? "stopped" : fact.status === "failed" ? "failed" : "succeeded",
+            ...(fact.errorMessage ? { error: fact.errorMessage } : {}),
           });
         });
+      };
     },
 
     onDynamicTaskReady(taskId: string): Event<ZCodeTaskReadyOutcome> {

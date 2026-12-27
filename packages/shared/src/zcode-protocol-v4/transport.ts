@@ -10,6 +10,7 @@ import {
   PROTOCOL_V4_LIMITS,
   V4_WIRE_PROTOCOL_VERSION,
   conversationRowTargetSchema,
+  opaqueProtocolIdSchema,
   timestampSchema,
   v4ColdResumeWorkspaceSchema,
 } from "./core.js";
@@ -17,7 +18,7 @@ import { conversationDeltaSchema } from "./delta.js";
 import { displayConversationRowSchema, toolCallRowSchema } from "./rows.js";
 import { sessionsIndexDeltaSchema, sessionsIndexSnapshotSchema } from "./sessions-index.js";
 import { WORKFLOW_RUN_STOP_REASONS } from "./workflow-observation-display.js";
-import { conversationSnapshotSchema } from "./snapshot.js";
+import { conversationSnapshotSchema, type SubagentProjectionState } from "./snapshot.js";
 import { workspaceConfigDeltaSchema, workspaceConfigSnapshotSchema } from "./workspace-config.js";
 import { createTopicWireFrameSchema, topicWireFrameCandidateSchema } from "./wire.js";
 
@@ -120,14 +121,20 @@ export function clientSupportsWorkflowRunDeltas(clientHello: ClientHello): boole
 }
 
 // ── §3.1 订阅 ──
+// 初订阅、重同步及退订必须逐字匹配同一代。不能先 trim 再按另一订阅或纪元恢复。
+const subscriptionIdSchema = opaqueProtocolIdSchema.max(1024);
+const subscriptionBaseSchema = z.strictObject({
+  logEpoch: opaqueProtocolIdSchema.max(1024),
+  seq: z.number().int().nonnegative(),
+});
 export const subscribeParamsSchema = z
   .object({
     // "conversation/<sessionId>" | "sessions-index/<workspaceId>" | ...
-    topic: z.string(),
+    topic: opaqueProtocolIdSchema.max(2048),
     // 水位不变量：仅当客户端真持有该时刻一致状态才允许带。
-    base: z.object({ logEpoch: z.string(), seq: z.number() }).optional(),
+    base: subscriptionBaseSchema.optional(),
     // 手动重试仅消费当前 failed attempt；普通重连不重跑 hook。
-    retryInitialization: z.string().min(1).optional(),
+    retryInitialization: opaqueProtocolIdSchema.optional(),
     // QoS hint，只影响调度，不影响语义。
     visibility: z.enum(["foreground", "background"]).optional(),
   })
@@ -135,10 +142,10 @@ export const subscribeParamsSchema = z
 export type SubscribeParams = z.infer<typeof subscribeParamsSchema>;
 
 export const subscribeAckSchema = z.object({
-  subscriptionId: z.string(),
+  subscriptionId: subscriptionIdSchema,
   // resume = base 有效，从 base.seq 续传增量；否则 snapshot。
   mode: z.enum(["snapshot", "resume"]),
-  logEpoch: z.string(),
+  logEpoch: subscriptionBaseSchema.shape.logEpoch,
 });
 export type SubscribeAck = z.infer<typeof subscribeAckSchema>;
 
@@ -203,6 +210,20 @@ export interface TopicFrame<S, D> {
 }
 type Timestamp = z.infer<typeof timestampSchema>;
 
+// state.updated 不重复携带 sessionId。只在逻辑帧边界用 topic 复核团队归属，
+// 不给增量增加身份字段，也不改变旧快照可被扩展的对象 schema。
+function hasForeignTeam(
+  state: SubagentProjectionState | undefined,
+  sessionId: string,
+  snapshotSessionId = sessionId,
+): boolean {
+  if (!state) return false;
+  const foreign = ({ team }: Pick<SubagentProjectionState["running"][number], "team">) =>
+    team !== undefined &&
+    (team.coordinatorSessionId !== sessionId || team.coordinatorSessionId !== snapshotSessionId);
+  return state.running.some(foreign) || state.ended?.some(foreign) === true;
+}
+
 // conversation topic 的具体帧 schema（五件套实例化）。
 // 传输外壳/黄金测试用它做帧合法性校验；host 通道层 复用。
 export const conversationTopicFrameSchema = createTopicFrameSchema(
@@ -214,8 +235,23 @@ export const conversationTopicFrameSchema = createTopicFrameSchema(
     ttftRelated: z.array(localTtftFactsSchema).max(16).optional(),
   })
   .superRefine((frame, context) => {
-    if (!frame.topic.startsWith("conversation/") || frame.topic.length === "conversation/".length) {
+    const sessionId = parseConversationTopic(frame.topic);
+    if (sessionId === null) {
       context.addIssue({ code: "custom", message: "invalid conversation topic", path: ["topic"] });
+      return;
+    }
+    const { payload } = frame;
+    const foreignTeam = payload.kind === "snapshot"
+      ? hasForeignTeam(payload.snapshot.subagents, sessionId, payload.snapshot.sessionId)
+      : payload.deltas.some((delta) =>
+          delta.op === "state.updated" && hasForeignTeam(delta.patch.subagents, sessionId),
+        );
+    if (foreignTeam) {
+      context.addIssue({
+        code: "custom",
+        message: "subagent team coordinator must match the conversation session",
+        path: ["payload"],
+      });
     }
   });
 export type ConversationTopicFrame = z.infer<typeof conversationTopicFrameSchema>;
@@ -463,7 +499,7 @@ export const MAX_LEGACY_TASK_IDS_PER_SUBSCRIBE = 200;
 // (connectionId, topic) 判定；stdio 单管道场景由 host 为每个下游客户端分配）。
 export const v4ConversationSubscribeParamsSchema = subscribeParamsSchema.extend({
   additionalDirectories: z.array(z.string().trim().min(1)).max(256).optional(),
-  connectionId: z.string(),
+  connectionId: opaqueProtocolIdSchema.max(1024),
   clientMode: z.enum(["desktop-continuous", "web-remote-replayable"]),
   // 当前可信 attachment 的 workspace；cold resume 优先使用它恢复身份，live 不消费。
   workspace: zcodeWorkspaceRefSchema.optional(),
@@ -519,14 +555,8 @@ export type V4WorkspaceConfigSubscribeResult = z.infer<
 // 反查，客户端只能声明自己已确认的水位与是否强制 snapshot。
 export const conversationResyncParamsSchema = z
   .object({
-    subscriptionId: z.string().trim().min(1).max(1024),
-    base: z
-      .object({
-        logEpoch: z.string().trim().min(1).max(1024),
-        seq: z.number().int().nonnegative(),
-      })
-      .strict()
-      .nullable(),
+    subscriptionId: subscriptionIdSchema,
+    base: subscriptionBaseSchema.nullable(),
     forceSnapshot: z.boolean().optional(),
   })
   .strict();
@@ -535,8 +565,8 @@ export type ConversationResyncParams = z.infer<typeof conversationResyncParamsSc
 // CLI-facing 形状：topic/connectionId 只能由 connection facade 从 owned registry 注入。
 export const v4ConversationResyncParamsSchema = conversationResyncParamsSchema
   .extend({
-    topic: z.string().trim().min(1).max(2048),
-    connectionId: z.string().trim().min(1).max(1024),
+    topic: subscribeParamsSchema.shape.topic,
+    connectionId: v4ConversationSubscribeParamsSchema.shape.connectionId,
   })
   .strict();
 export type V4ConversationResyncParams = z.infer<typeof v4ConversationResyncParamsSchema>;
@@ -550,9 +580,9 @@ export type V4ConversationResyncResult = z.infer<typeof v4ConversationResyncResu
 
 export const v4ConversationUnsubscribeParamsSchema = z
   .object({
-    topic: z.string().trim().min(1).max(2048),
-    subscriptionId: z.string().trim().min(1).max(1024),
-    connectionId: z.string().trim().min(1).max(1024),
+    topic: subscribeParamsSchema.shape.topic,
+    subscriptionId: subscriptionIdSchema,
+    connectionId: v4ConversationSubscribeParamsSchema.shape.connectionId,
   })
   .strict();
 export type V4ConversationUnsubscribeParams = z.infer<typeof v4ConversationUnsubscribeParamsSchema>;

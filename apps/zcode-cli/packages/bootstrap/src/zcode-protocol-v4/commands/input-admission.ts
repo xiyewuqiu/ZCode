@@ -8,6 +8,7 @@ import { isHighspeedProviderId, resolveExecutionState, type ModelSelection } fro
 import type { TurnAttachment } from "@zcode/core";
 import type { SteerTurnOptions } from "../../app/types.js";
 import { parseProviderQualifiedModelSelection } from "../../app/provider-registry-selection.js";
+import { captureRecordOwner } from "./record-access.js";
 import type { V4CommandCoreHost, V4SessionRecordView } from "./types.js";
 
 export class V4InputAdmissionRejectedError extends Error {
@@ -98,7 +99,7 @@ export async function applyHeldQueueDisposition(
       expected.size === expectedQueueItemIds.length &&
       host.getQueueLength?.(record.app.sessionId) === expected.size &&
       expectedQueueItemIds.every(
-        (queueItemId) => host.getQueueItem?.(record.app.sessionId, queueItemId) !== null,
+        (queueItemId) => host.getQueueItem?.(record.app.sessionId, queueItemId)?.queueItemId === queueItemId,
       );
     if (!sameItems) {
       throw new V4HeldQueueConfirmationStaleError();

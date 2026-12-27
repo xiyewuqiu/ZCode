@@ -18,6 +18,7 @@ import {
   CompactReason,
   CompactTrigger,
   CompactTimelineStatus,
+  MAX_COMPACT_PROMPT_TOO_LONG_RETRIES,
   SessionEventType,
   createChildTraceContext,
   isCoreError,
@@ -92,6 +93,7 @@ import { resetProjectMemoryRecall } from "../helpers/project-memory-recall.js";
 import { createRuntimeModel } from "./runtime-model.js";
 import { supersedeContextComposition } from "../context-composition/state.js";
 import { preserveCanonicalContextPrefix } from "./turn-output-token-continuation.js";
+import { resetModelCacheObservation } from "./turn-model-step-usage.js";
 import {
   applyRereadInstructionSources,
   buildRereadInstructionContext,
@@ -218,16 +220,14 @@ async function compactActiveConversationImpl(
     ...(options.activeEntries ?? this.messageHistory.borrowReadOnlyRuntimeEntries()),
   ];
   const useMidConversationSystem = shouldUseMidConversationSystem(this.config, compactModel);
-  const initialSelection = selectInitialCompactEntriesForActiveConversation({
+  let currentSelection = selectInitialCompactEntriesForActiveConversation({
     activeEntries,
     initialPromptTooLongCause: options.initialPromptTooLongCause,
     trigger,
     useMidConversationSystem,
   });
-  let currentSelection = initialSelection;
   let preservedEntries = currentSelection.preservedEntries;
-  const initialEntriesForSummary = currentSelection.entriesForSummary;
-  let entriesForSummary = initialEntriesForSummary;
+  let entriesForSummary = currentSelection.entriesForSummary;
   let entriesToSummarize = getRuntimeEntriesToSummarize(entriesForSummary);
   const preCompactTokenCount = estimateRuntimeEntryTokens(activeEntries, {
     useMidConversationSystem,
@@ -288,6 +288,10 @@ async function compactActiveConversationImpl(
   // tools 段与主循环不同，整个摘要请求不命中主循环的前缀缓存。
   const compactCandidates = options.getContinuationTools?.() ?? this.getTools(compactModel);
   const registry = this.getToolRegistry();
+  // 超窗重选属于整次压缩。普通自动重试沿用已经缩小的请求，不重置额度或再发已知超窗的原历史。
+  let compactPromptTooLongAttempts = 0;
+  let stripMediaForSummary = false;
+  let generatingSummary = true;
 
   while (true) {
     try {
@@ -300,9 +304,9 @@ async function compactActiveConversationImpl(
       });
       const compactPrompt = buildCompactPrompt(customInstructions);
       let result: RuntimeModelTextResult;
-      let compactPromptTooLongAttempts = 0;
-      let stripMediaForSummary = false;
       const reselectEntriesAfterPromptTooLong = (cause: unknown): boolean => {
+        if (canUseCompactSummaryTruncationFallback(trigger)) return false;
+        if (compactPromptTooLongAttempts >= MAX_COMPACT_PROMPT_TOO_LONG_RETRIES) return false;
         const reselected = selectCompactEntriesAfterPromptTooLong({
           currentGroupsPreserved: currentSelection.groupsPreserved,
           entries: activeEntries,
@@ -313,6 +317,15 @@ async function compactActiveConversationImpl(
         if (!reselected) return false;
 
         compactPromptTooLongAttempts += 1;
+        this.logger?.warn("Compact summary prompt was too long; preserving more recent rounds", {
+          ...traceContextToLogContext(modelTraceContext),
+          event: "compact.prompt_too_long.reselect",
+          module: "core.runtime",
+          attempt: compactPromptTooLongAttempts,
+          maxAttempts: MAX_COMPACT_PROMPT_TOO_LONG_RETRIES,
+          movedToPreserved: entriesForSummary.length - reselected.entriesForSummary.length,
+          remainingMessages: reselected.entriesForSummary.length,
+        });
         currentSelection = reselected;
         preservedEntries = reselected.preservedEntries;
         entriesForSummary = reselected.entriesForSummary;
@@ -507,6 +520,8 @@ async function compactActiveConversationImpl(
       }
 
       const summary = formatCompactSummaryOrThrow(this, result, modelTraceContext);
+      // 已有有效摘要后会重读、调用 hook、提交持久化；这类失败不证明未产生副作用，禁止整段重放。
+      generatingSummary = false;
       const persistedSummary = summary;
       // 修复原因：文件恢复曾用读取状态里缓存的视图，补回的可能是旧内容或片段；现在重读当前文件。
       // plan 文件、补回文件和指令文件互不依赖，并行读取。
@@ -769,6 +784,8 @@ async function compactActiveConversationImpl(
             )
           : postCompactEntries,
       );
+      // 活跃链已换代，旧窗口命中不能归到新摘要；普通前缀刷新与未提交的压缩不复位。
+      resetModelCacheObservation(this);
       replaceReadFileStateAfterCompact(this.readFileState, fileRestore.readFileStateEntries);
       if (instructionReread) {
         applyRereadInstructionSources(this, instructionReread, compactModel);
@@ -799,6 +816,7 @@ async function compactActiveConversationImpl(
       };
     } catch (error) {
       if (
+        generatingSummary &&
         trigger === CompactTrigger.Auto &&
         attempt < maxAttempts &&
         !isTurnCancellationError(error, options.abortSignal) &&
@@ -829,10 +847,6 @@ async function compactActiveConversationImpl(
           module: "core.runtime",
           timelineStatus: CompactTimelineStatus.Retrying,
         });
-        currentSelection = initialSelection;
-        preservedEntries = currentSelection.preservedEntries;
-        entriesForSummary = initialEntriesForSummary;
-        entriesToSummarize = getRuntimeEntriesToSummarize(entriesForSummary);
         continue;
       }
       await this.finishCompactTimelineFailure({

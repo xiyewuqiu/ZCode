@@ -21,8 +21,8 @@ export interface CronRunLifecycleRepo {
     dispatchStatus: "failed_to_dispatch";
     error: string;
   }): Promise<void>;
-  touchManualClaim(automationId: string, workspaceKey: string): Promise<void>;
-  releaseManualClaim(automationId: string, workspaceKey: string): Promise<void>;
+  touchManualClaim(automationId: string, workspaceKey: string, runId: string): Promise<void>;
+  releaseManualClaim(automationId: string, workspaceKey: string, runId: string): Promise<void>;
 }
 
 export interface CronRunLifecycleIdentity {
@@ -44,17 +44,28 @@ export function startManualClaimHeartbeat(
     intervalMs?: number;
   },
 ): { dispose(): void } {
-  const timer = setInterval(() => {
-    void params.repo
-      .touchManualClaim(params.automationId, params.workspaceKey)
-      .catch((error) =>
-        params.logWarn(
-          `续租 manual automation claim 失败 automation=${params.automationId} runId=${params.runId}`,
-          error,
-        ),
-      );
-  }, params.intervalMs ?? MANUAL_CLAIM_HEARTBEAT_MS);
-  return { dispose: () => clearInterval(timer) };
+  const { automationId, workspaceKey, runId } = params;
+  let renewing = false;
+  let disposed = false;
+  const renew = async () => {
+    if (disposed || renewing) return;
+    renewing = true;
+    try {
+      // clearInterval 撤不回已发出的续租。旧轮迟到时由 Repo 用 runId 核对当前认领。
+      await params.repo.touchManualClaim(automationId, workspaceKey, runId);
+    } catch (error) {
+      params.logWarn(`续租 manual automation claim 失败 automation=${automationId} runId=${runId}`, error);
+    } finally {
+      renewing = false;
+    }
+  };
+  const timer = setInterval(() => void renew(), params.intervalMs ?? MANUAL_CLAIM_HEARTBEAT_MS);
+  return {
+    dispose() {
+      disposed = true;
+      clearInterval(timer);
+    },
+  };
 }
 
 export async function recordCronRunOutcomeBestEffort(
@@ -83,7 +94,8 @@ export async function releaseManualClaimBestEffort(
   },
 ): Promise<void> {
   try {
-    await params.repo.releaseManualClaim(params.automationId, params.workspaceKey);
+    // 同一 automation 的下轮可能已经开始，不能仅凭工作区和 automationId 释放新锁。
+    await params.repo.releaseManualClaim(params.automationId, params.workspaceKey, params.runId);
   } catch (error) {
     params.logWarn(
       `释放 manual automation claim 失败 automation=${params.automationId} runId=${params.runId}`,

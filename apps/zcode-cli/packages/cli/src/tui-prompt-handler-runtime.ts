@@ -4,7 +4,7 @@
 // 公开面仍从 tui-prompt-handler.ts 导出。
 import type { ZCodeAppOptions } from "@zcode/bootstrap";
 import { loadBootstrapModule } from "./bootstrap-loader.js";
-import { loadCliDotenv } from "./env.js";
+import { prepareCliWorkspace } from "./env.js";
 import { createCliProviderRefreshReporter } from "./provider-runtime-env.js";
 import { resolveResumeSession } from "./resume.js";
 import type { CliResumeRequest, RunDependencies } from "./cli-types.js";
@@ -16,6 +16,7 @@ type ProviderRegistryRuntime = Awaited<
 // 跨 App 替换（/new、/resume、/fork）复用的进程级句柄：整个 Prompt Handler 生命期只起一份，
 // 只在终态 close 时对称 shutdown。之前是 createTuiSubmitPrompt 里的三个 let 闭包变量。
 interface TuiProcessRuntimeState {
+  workspace?: ReturnType<typeof prepareCliWorkspace>;
   providerEndpointRoutingPort: ZCodeAppOptions["providerEndpointRoutingPort"];
   providerRegistryRuntimePromise: Promise<ProviderRegistryRuntime> | undefined;
   shutdownTelemetry: (() => Promise<void>) | undefined;
@@ -35,18 +36,8 @@ export async function prepareTuiAppRuntime(
   request: CliResumeRequest,
   state: TuiProcessRuntimeState,
 ) {
-  const env = deps.env ?? process.env;
-  const workingDirectory = (deps.cwd ?? process.cwd)();
-  const dotenvResult = (deps.loadDotenv ?? loadCliDotenv)({
-    cwd: workingDirectory,
-    env,
-  });
-
-  if (dotenvResult.error) {
-    throw new Error(`Failed to load environment file: ${dotenvResult.path}`, {
-      cause: dotenvResult.error,
-    });
-  }
+  // 组合根已为只读状态和增强器选定工作区；直接构造 prompt handler 时才在这里首次准备。
+  const { workingDirectory, env, contextIndexRoot } = (state.workspace ??= prepareCliWorkspace(deps));
 
   const sessionId = await resolveResumeSession(request, workingDirectory, env, deps);
   const bootstrapModule = deps.createZCodeApp ? undefined : await loadBootstrapModule();
@@ -99,6 +90,7 @@ export async function prepareTuiAppRuntime(
 
   return {
     appEnv,
+    contextIndexRoot,
     configuredDefaultModelSelection,
     createAppFactory,
     providerRegistryRuntime,

@@ -1,6 +1,6 @@
 /* eslint-disable max-lines -- workspace 模型协议与兼容请求处理仍集中在本文件。 */
 import { createInMemorySessionEventStore } from "@zcode/adapters/storage";
-import type { ModelSelection } from "@zcode/contracts";
+import type { WorkspaceId } from "@zcode/contracts";
 import {
   ZCODE_REPLY_LANGUAGE_REQUEST_TIMEOUT_MS,
   zcodeProtocolMethods,
@@ -14,6 +14,7 @@ import type { ZCodeApp, ZCodeAppOptions } from "../app/types.js";
 import { listProtocolSlashCommands } from "./slash-commands.js";
 import {
   parseParams,
+  ProtocolRequestError,
   protocolTraceFromTraceContext,
   type ZCodeProtocolAgentServerContext,
   type ZCodeProtocolSessionRecord,
@@ -51,30 +52,25 @@ export async function testProviderModelConnectivity(
   abortSignal?: AbortSignal,
 ) {
   const params = parseParams(zcodeProviderTestModelConnectivityParamsSchema, rawParams);
-  // 旧 Personal Config 跨进程 watcher 可能永久漏掉原子写事件；连接测试若不先
-  // 主动刷新，会反复查询旧 Registry。这里复用正式 Registry refresh，不旁路创建配置事实。
-  await context.deps.refreshProviderRegistry?.("provider-connectivity");
-  const active = Array.from(context.sessions.values()).find(
-    (record) => record.workspace.workspaceKey === params.workspace.workspaceKey,
-  );
-  const app =
-    active?.app ??
-    (await createWorkspaceZCodeApp(context, params.workspace, {
-      env: context.deps.env,
-      eventStore: createInMemorySessionEventStore(),
-      runtimeConfig: { workingDirectory: params.workspace.workspacePath },
-      sessionStore: context.deps.sessionStore,
-      version: context.deps.version,
-    }));
-  try {
-    await app.testModelConnectivity(
-      { selection: params.selection as ModelSelection },
-      { abortSignal },
-    );
+  return withWorkspaceProviderApp(context, params.workspace, "provider-connectivity", abortSignal, async (app) => {
+    await app.testModelConnectivity({ selection: params.selection }, { abortSignal });
     return { success: true as const };
-  } finally {
-    if (!active) await app.close?.();
+  });
+}
+
+// 点查是可选的宿主能力。只有接口缺席才从本次公开目录建立供应商内索引，
+// 不能把点查未命中当成回退信号，也不能拿当前借用会话的模型来补同名成员。
+function providerModelLookup(app: ZCodeApp, providerId: string) {
+  if (app.getModelOption) {
+    const getModelOption = app.getModelOption.bind(app);
+    return (modelId: string) => getModelOption({ providerId, modelId });
   }
+  const models = new Map(
+    app.listModels()
+      .filter(({ ref }) => ref.providerId === providerId)
+      .map((option) => [option.ref.modelId, option] as const),
+  );
+  return (modelId: string) => models.get(modelId);
 }
 
 /**
@@ -89,30 +85,79 @@ export async function listProviderRemoteModels(
   abortSignal?: AbortSignal,
 ) {
   const params = parseParams(zcodeProviderListRemoteModelsParamsSchema, rawParams);
-  // 与连接测试同理：先刷新 Registry，否则刚改完配置就拉列表会读到旧凭据。
-  await context.deps.refreshProviderRegistry?.("provider-list-remote-models");
-  const active = Array.from(context.sessions.values()).find(
-    (record) => record.workspace.workspaceKey === params.workspace.workspaceKey,
+  return withWorkspaceProviderApp(
+    context,
+    params.workspace,
+    "provider-list-remote-models",
+    abortSignal,
+    async (app) => {
+      const { providerId } = params;
+      const listing = await app.listRemoteModels({ providerId }, { abortSignal });
+      // 发现提示只按型号查外部目录，不能盖过当前供应商的个人规则。未加入 Registry
+      // 的远端成员仍然可发现，不把它们误作可执行候选，也不把未知图片能力写成 false。
+      const lookup = providerModelLookup(app, providerId);
+      const models = listing.models.map((entry) => {
+        const option = lookup(entry.modelId);
+        if (!option) return entry;
+        return {
+          ...entry,
+          contextWindow: option.contextWindow,
+          supportsImage: option.properties.inputFormat.supportsImage,
+        };
+      });
+      return { endpoint: listing.endpoint, models: projectRemoteModelEntries(models) };
+    },
   );
-  const app =
-    active?.app ??
-    (await createWorkspaceZCodeApp(context, params.workspace, {
-      env: context.deps.env,
-      eventStore: createInMemorySessionEventStore(),
-      runtimeConfig: { workingDirectory: params.workspace.workspacePath },
-      sessionStore: context.deps.sessionStore,
-      version: context.deps.version,
-    }));
+}
+
+const PROVIDER_PROBE_OWNER_CHANGED = -32010;
+
+async function withWorkspaceProviderApp<T>(
+  context: ZCodeProtocolAgentServerContext,
+  workspace: ZCodeWorkspaceRef,
+  reason: "provider-connectivity" | "provider-list-remote-models",
+  abortSignal: AbortSignal | undefined,
+  run: (app: ZCodeApp) => Promise<T>,
+): Promise<T> {
+  const assertCurrent = () => {
+    abortSignal?.throwIfAborted();
+    context.assertServing?.();
+  };
+  assertCurrent();
+  // 跨进程 watcher 可能漏掉原子替换，两个探测入口都先刷新正式 Registry。
+  await context.deps.refreshProviderRegistry?.(reason);
+  assertCurrent();
+  // 同项目 worktree 可共用 workspaceKey，重连也可保留原身份。借用旧 App 会让
+  // Provider 鉴权反向请求随旧连接发出，不能只按项目或路径命中。
+  const matches = (target: ZCodeWorkspaceRef) =>
+    target.workspaceKey === workspace.workspaceKey &&
+    target.workspacePath === workspace.workspacePath &&
+    (target.workspaceIdentity?.trim() || target.workspacePath) ===
+      (workspace.workspaceIdentity?.trim() || workspace.workspacePath) &&
+    (target.remoteSessionId?.trim() || undefined) === (workspace.remoteSessionId?.trim() || undefined);
+  const active = Array.from(context.sessions.entries()).find(([, record]) => matches(record.workspace));
+  const app = active?.[1].app ?? await createWorkspaceZCodeApp(context, workspace, {
+    env: context.deps.env,
+    eventStore: createInMemorySessionEventStore(),
+    runtimeConfig: { workingDirectory: workspace.workspacePath },
+    sessionStore: context.deps.sessionStore,
+    version: context.deps.version,
+  });
+  let result: T;
   try {
-    const listing = await app.listRemoteModels({ providerId: params.providerId }, { abortSignal });
-    return {
-      endpoint: listing.endpoint,
-      // 单一投影函数：与 Host 侧共用同一形状定义，避免两处各写一遍时漏字段。
-      models: projectRemoteModelEntries(listing.models),
-    };
+    assertCurrent();
+    result = await run(app);
   } finally {
     if (!active) await app.close?.();
   }
+  assertCurrent();
+  if (active) {
+    const [sessionId, owner] = active;
+    if (context.sessions.get(sessionId) !== owner || owner.app !== app || !matches(owner.workspace)) {
+      throw new ProtocolRequestError(PROVIDER_PROBE_OWNER_CHANGED, "Provider probe owner changed");
+    }
+  }
+  return result;
 }
 
 export async function createWorkspaceZCodeApp(
@@ -123,8 +168,19 @@ export async function createWorkspaceZCodeApp(
   const providerRuntimeHeadersPort =
     options.providerRuntimeHeadersPort ?? createProviderRuntimeHeadersPort(context, workspace);
   const readReplyLanguage = options.readReplyLanguage ?? createReplyLanguageReader(context);
+  // 工作区级临时 App 不经过 session/create；和常驻 App 一样只信本次协议目标，
+  // 避免同一路径的旧连接通过 options 或进程环境串到新的索引实例。
+  const workspaceIdentity = workspace.workspaceIdentity?.trim() || undefined;
+  const remoteSessionId = workspace.remoteSessionId?.trim() || undefined;
+  // App 装配会等待项目配置和插件。调用方复用参数时，主模型、推荐、标题和子代理都要
+  // 保留本次请求的选择；只复制这些纯数据，不能克隆含端口、回调的整个 App 配置。
+  const { modelSelection, titleGeneration, subagents } = options.runtimeConfig ?? {};
+  const { configuredDefaultModelSelection } = options;
   return context.deps.createZCodeApp({
     ...options,
+    ...(configuredDefaultModelSelection
+      ? { configuredDefaultModelSelection: structuredClone(configuredDefaultModelSelection) }
+      : {}),
     // Hook Trust 等对外字段用会话所属 workspace 的 key；受管 worktree 会话 = 项目 key。
     workspaceKey: workspace.workspaceKey,
     onOffPeakLifecycleEvent: (event) =>
@@ -138,20 +194,19 @@ export async function createWorkspaceZCodeApp(
     readReplyLanguage,
     runtimeConfig: {
       ...options.runtimeConfig,
+      ...(modelSelection ? { modelSelection: structuredClone(modelSelection) } : {}),
+      ...(titleGeneration ? { titleGeneration: structuredClone(titleGeneration) } : {}),
+      ...(subagents ? { subagents: structuredClone(subagents) } : {}),
       // createZCodeApp 会把 workingDirectory 规范化为执行 cwd。把协议入口的
       // workspacePath 单独注入 runtime，session 持久化才能保留本地 workspaceKey 的路径表示。
       workspacePath: workspace.workspacePath,
       // 远端 session 是 shared-host CUA 的第二层隔离边界：不能只传 workspacePath/identity，
       // 否则同一远端 workspace 的不同 attachment 会复用 Accessibility frame/action 状态。
       // 放在这个 helper 里而不是各调用点，是为了两条 session 创建路径都拿到同一份隔离键。
-      ...(workspace.remoteSessionId ? { remoteSessionId: workspace.remoteSessionId } : {}),
-      ...(workspace.workspaceIdentity
-        ? {
-            memory: {
-              ...options.runtimeConfig?.memory,
-              workspaceIdentity: workspace.workspaceIdentity,
-            },
-          }
+      workspaceIdentity: workspaceIdentity as WorkspaceId | undefined,
+      remoteSessionId,
+      ...(workspaceIdentity || options.runtimeConfig?.memory
+        ? { memory: { ...options.runtimeConfig?.memory, workspaceIdentity } }
         : {}),
       // Electron/Protocol 主会话之前没有像 CLI/TUI 那样显式开启模型流式，
       // 导致主 turn 退回 generateText 非流式请求，遇到返回 SSE 的兼容端点会按 JSON 解析失败。
@@ -174,7 +229,9 @@ export function resolveSessionModelContextWindow(
 ): number | undefined {
   // 缺档位会让恢复选择暂不绑定 Runtime，但模型身份仍可只读查询容量，不能伪造 20 万。
   const selection = record.app.runtime.getSessionModelSelection() ?? record.restoredModelSelection;
-  const value = selection && record.app.getModelOption?.(selection)?.contextWindow;
+  if (!selection) return undefined;
+  const lookup = providerModelLookup(record.app, selection.providerId);
+  const value = lookup(selection.modelId)?.contextWindow;
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 

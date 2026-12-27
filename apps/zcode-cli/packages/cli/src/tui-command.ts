@@ -2,6 +2,7 @@ import type { ToolSearchMode } from "@zcode/contracts";
 import { disposeContextEngines } from "@zcode/core";
 import type { RunContext, GlobalOptions } from "@zcode/shared-types";
 import { resolveZCodeRuntimeEnv, type DynamicWorkflowMode } from "@zcode/shared";
+import { prepareCliWorkspace } from "./env.js";
 import { createNodeClipboardImageReader } from "./clipboard-image.js";
 import { createNodeClipboardTextWriter } from "./clipboard-text.js";
 import { listSlashCommandSuggestions } from "./command-center.js";
@@ -34,9 +35,9 @@ export const runTuiCommand = async (
 ): Promise<number> => {
   try {
     const modeState = createCliModeState(mode);
+    const workspace = prepareCliWorkspace(deps);
+    const { workingDirectory: workspaceDirectory, env, contextIndexRoot } = workspace;
     const runTui = deps.runTui ?? (await loadTuiRuntime()).runTui;
-    const workspaceDirectory = (deps.cwd ?? process.cwd)();
-    const env = deps.env ?? process.env;
     const developerMode = resolveZCodeRuntimeEnv(env) === "development";
     const startupLocale = resolveTuiStartupLocale({
       deps,
@@ -60,37 +61,54 @@ export const runTuiCommand = async (
       totalTokensReminder,
       agentAlwaysBackground,
       options.browserState,
+      workspace,
     );
-    const unregisterShutdownHandlers = registerCliShutdownHandlers({
-      cleanup: async () => {
+    // OpenTUI 收到退出信号也会卸载并返回；信号与 finally 必须共用关闭操作，
+    // 否则第二次释放会扫到第一轮退出后新借出的引擎。先停本 TUI 的模型，不动注入服务的其他请求。
+    const lifetime = new AbortController();
+    let cleanupPromise: Promise<void> | undefined;
+    const cleanup = () => (cleanupPromise ??= (async () => {
+      lifetime.abort();
+      try {
         await promptHandler.close?.();
-        // 信号退出不会走到下面的 finally；这里补一次进程级 engine 释放。
+      } finally {
         await disposeContextEngines();
-      },
+      }
+    })());
+    const unregisterShutdownHandlers = registerCliShutdownHandlers({
+      cleanup,
       cleanupTimeoutMs: deps.shutdownCleanupTimeoutMs,
       exitProcess: deps.exitProcess,
       process: deps.shutdownProcess,
     });
     // 每次 TUI 启动只创建一个共享服务访问器：ContextEngine 复用 core 的 workspace 注册表，
     // Prompt Enhancer 优先用共享注入，缺省用 App.generateWorkspaceText 的 CLI 薄适配。
-    const createCliServices = deps.createCliServices ?? (await loadBootstrapModule()).createCliServices;
-    const promptEnhancerService =
-      deps.promptEnhancerService ??
-      createCliPromptEnhancerService({
-        generateText: async ({ messages, tools, stream, onTextDelta, abortSignal }) => {
-          const enhancePrompt = promptHandler.enhancePrompt;
-          if (!enhancePrompt) throw new Error("Prompt enhancement is unavailable.");
-          return await enhancePrompt({ messages, tools, stream, onTextDelta, abortSignal });
-        },
-      });
-    const cliServices = createCliServices({
-      workspacePath: workspaceDirectory,
-      ...(deps.logger ? { logger: deps.logger } : {}),
-      promptEnhancerService,
-    });
     try {
+      const createCliServices =
+        deps.createCliServices ?? (await loadBootstrapModule()).createCliServices;
+      const promptEnhancerService =
+        deps.promptEnhancerService ??
+        createCliPromptEnhancerService({
+          contextIndexRoot,
+          generateText: async (input) => {
+            const enhancePrompt = promptHandler.enhancePrompt;
+            if (!enhancePrompt) throw new Error("Prompt enhancement is unavailable.");
+            return await enhancePrompt({
+              ...input,
+              abortSignal: AbortSignal.any([input.abortSignal, lifetime.signal]),
+            });
+          },
+        });
+      const cliServices = createCliServices({
+        workspacePath: workspaceDirectory,
+        contextIndexRoot,
+        ...(deps.logger ? { logger: deps.logger } : {}),
+        promptEnhancerService,
+      });
       return await runTui({
         loadStartupOptions: async () => {
+          // 首帧后先恢复所选会话，再读它的模型等元数据；恢复错误不能被元数据的可选降级吞掉。
+          const initialResult = await promptHandler.restoreInitialSession?.();
           const [metadata, customCommands, workspaceGitBranch] = await Promise.all([
             loadInitialTuiSessionMetadata(promptHandler),
             listCustomCommandsForTui(deps).catch(() => undefined),
@@ -99,6 +117,7 @@ export const runTuiCommand = async (
             }).catch(() => undefined),
           ]);
           return {
+            ...(initialResult ? { initialResult } : {}),
             initialMode: currentCliMode(modeState),
             initialModel: metadata.model,
             initialThoughtLevel: metadata.thoughtLevel,
@@ -139,7 +158,10 @@ export const runTuiCommand = async (
           ...(cliServices.promptEnhancerService
             ? { promptEnhancerService: cliServices.promptEnhancerService }
             : {}),
-          contextService: cliServices.contextService,
+          // 旧宿主只有 getStatus / refresh，两者都可能启动建库；缺只读入口时不向底栏发布此能力。
+          ...(typeof cliServices.contextService?.listIndexStatuses === "function"
+            ? { contextService: cliServices.contextService }
+            : {}),
         },
         setMode: promptHandler.setMode,
         submitPrompt: promptHandler,
@@ -147,10 +169,7 @@ export const runTuiCommand = async (
       });
     } finally {
       unregisterShutdownHandlers();
-      await promptHandler.close?.();
-      // 进程级 workspace engine 注册表在 TUI 正常退出时释放一次；
-      // 会话替换走 promptHandler 内部 close，不在这里重复释放。
-      await disposeContextEngines();
+      await cleanup();
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);

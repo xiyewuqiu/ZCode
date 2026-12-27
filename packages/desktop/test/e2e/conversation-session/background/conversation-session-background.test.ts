@@ -2887,11 +2887,12 @@ async function waitForBackgroundTaskControlRow(
 interface ParkedAgentControlRowSnapshot {
   parkedLabel: string | null;
   status: string | null;
+  teamTaskMatches: boolean;
   stopEnabled: boolean;
   text: string;
 }
 
-/** 等 Agent 行显示为 parked：状态属性是 parked、状态文字可见，停止按钮可用。 */
+/** parked 不等于脱离团队：运行行必须展示与停止目标相同的服务端任务归属。 */
 async function waitForParkedBackgroundAgentRow(textIncludes: string, timeoutMsg: string) {
   let latest: ParkedAgentControlRowSnapshot[] = [];
   await browser.waitUntil(
@@ -2912,7 +2913,12 @@ async function waitForParkedBackgroundAgentRow(textIncludes: string, timeoutMsg:
             const stop = row.querySelector<HTMLButtonElement>(
               '[data-testid="v4-running-subagent-stop"]',
             );
+            const team = row.querySelector<HTMLElement>('[data-testid="v4-subagent-team"]');
             return {
+              teamTaskMatches: Boolean(
+                team && isElementVisible(team) && team.innerText.trim() &&
+                team.dataset.teamTaskId === stop?.dataset.subagentTaskId,
+              ),
               parkedLabel:
                 label && isElementVisible(label)
                   ? label.innerText.replace(/\u00a0/g, " ").trim()
@@ -2927,6 +2933,7 @@ async function waitForParkedBackgroundAgentRow(textIncludes: string, timeoutMsg:
         (row) =>
           row.text.includes(textIncludes) &&
           row.status === "parked" &&
+          row.teamTaskMatches &&
           Boolean(row.parkedLabel) &&
           row.stopEnabled,
       );

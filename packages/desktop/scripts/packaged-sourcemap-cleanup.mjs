@@ -100,6 +100,7 @@ export async function cleanupPackagedSourcemaps({
   runTimedAsync,
   replaceAppAsarFromStaging,
   pruneStagingDirectory = null,
+  forceRepack = false,
   skipAppAsar = false,
   logger = console,
 }) {
@@ -113,7 +114,9 @@ export async function cleanupPackagedSourcemaps({
       const stripSummary = stripSourceMappingUrlCommentsInDirectory(stagingDir);
       const mapSummary = removeSourceMapFilesInDirectory(stagingDir);
       const pruneSummary = pruneStagingDirectory ? await pruneStagingDirectory(stagingDir) : null;
+      // sourcemap 已清干净不代表首次归档正确；若 native/WASM 仍在 payload，必须从归档解出再重打。
       if (
+        forceRepack ||
         stripSummary.referencesRemoved > 0 ||
         mapSummary.filesRemoved > 0 ||
         (pruneSummary?.packagesRemoved ?? 0) > 0

@@ -51,10 +51,8 @@ export interface Deferred<T> {
  * 把「如何构造 runtime」抽成注入点：生产侧包装 createScriptWorkflowAgentRuntime（携真实 model adapter
  * 与全套 deps）；测试侧用最小 deps bag + 脚本化 model adapter。driver 本体只管生命周期与桥接。
  *
- * 允许返回 Promise：生产侧要在返回前把 actor 会话落库并建 task link，而
- * `session_task_link.child_session_id` 对 `session(id)` 有 FK，因此「建会话行」必须先于「建 link」。
- * 引擎的 ensureSession 会 await createActorSession，所以 await 在此处天然安全——第一次 ask
- * 派发前，会话已完成持久化。
+ * 工厂只负责构造，允许异步返回。driver 拿到 runtime 后负责释放，随后才在 prepareActorSession
+ * 中接入会话；这样建链失败或取消抢先时，已创建但尚未登记的实例也有主人。
  */
 export type ActorRuntimeFactory = (input: {
   sessionId: SessionId;
@@ -148,6 +146,13 @@ export interface AgentRuntimeWorkflowDriverDeps {
    */
   actorSubmitProfiles?: ReadonlyMap<string, ActorSubmitProfile>;
   runtimeFactory: ActorRuntimeFactory;
+  /** 模型记账与会话重挂/落库。跨 await 后，在下一步副作用前用 driver 的同一准入条件复核。 */
+  prepareActorSession?: (input: {
+    actor: ActorRef;
+    sessionId: SessionId;
+    runtime: AgentRuntime;
+    assertOpen: () => void;
+  }) => Promise<void>;
   /**
    * 进程级并发治理器的窄端口。在场时
    * driver 给每个 actor runtime 一个 `ModelRequestAdmission`（经 runtimeFactory 入参下传到 runtime
@@ -203,11 +208,14 @@ export interface AgentRuntimeWorkflowDriverDeps {
    * （测试装配、直接用 harness 的路径）。
    */
   onQuiescenceProbe?: (probe: ActorSessionQuiescence) => void;
+  /** 注册表条目身份校验。无服务注册表的独立 driver 不会被同 runId 的新执行替换。 */
+  ownsExecution?: () => boolean;
 }
 
 /**
  * 每个 actor 会话的运行态。per-actor FIFO（引擎保证）→ 每会话至多一个在飞 ask，因此
- * currentInstance / pendingSubmit / accepted / cancelled 都是「当前实例」语义，无需按 instance 细分。
+ * currentInstance / pendingSubmit / accepted / cancelled 都是「当前实例」语义。提交接受后，
+ * 下一问先登记取消路由，等上一个 turn 回填用量和转录边界后再切换会话状态。
  */
 export interface SessionState {
   readonly ref: SessionRef;

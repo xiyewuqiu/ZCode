@@ -396,6 +396,8 @@ export type TuiOptions = {
   services?: TuiServices;
   submitPrompt: TuiSubmitPrompt;
   subscribeSessionEvents?: TuiSubscribeSessionEvents;
+  /** 服务观察者仅发布已校验的只读投影。不是本地运行时事件，不能触发本地审批、排队或重新提交。 */
+  subscribeAttachment?: (publish: (snapshot: TuiSubmitPromptResult) => void) => () => void;
   subscribeThemeMode?: (listener: (mode: UiThemeMode) => void) => () => void;
   setTerminalBackgroundColor?: (color: string) => void;
   writeClipboardText?: TuiWriteClipboardText;

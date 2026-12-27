@@ -1,6 +1,9 @@
 /* oxlint-disable eslint(max-lines) -- task realtime bus owns lease, stream batching, replay and command routing state in one main-process coordinator. */
+import { randomUUID } from "node:crypto";
 import type { UtilityProcess as ElectronUtilityProcess } from "electron";
 import {
+  isRemoteWorkspaceIdentity,
+  resolveWorkspaceKey,
   type TaskOwnerCommandDelivery,
   type TaskOwnerCommandRequest,
   type TaskOwnerCommandResult,
@@ -25,7 +28,7 @@ const STREAM_MIRROR_FLUSH_INTERVAL_MS = 1000;
 const STREAM_MIRROR_MAX_REPLAY_BATCHES = 60;
 const STREAM_MIRROR_MAX_REPLAY_BYTES = 512 * 1024;
 const STREAM_MIRROR_MAX_BATCH_BYTES = 512 * 1024;
-const STREAM_MIRROR_TEXT_OP_MAX_CHARS = 128 * 1024;
+const STREAM_MIRROR_TEXT_OP_MAX_CHARS = 64 * 1024; // 控制字符 JSON 转义后每个码元最多 6 字节。
 const OWNER_COMMAND_TIMEOUT_MS = 30_000;
 const SESSION_MESSAGE_DELIVERY_TIMEOUT_MS = 30_000;
 const TASK_REALTIME_MESSAGE_TYPES = new Set<string>([
@@ -47,53 +50,45 @@ interface RegisteredRealtimeHost {
   hostId: string;
   windowId: number;
   child: ElectronUtilityProcess;
-  workspaceKeys: Set<string>;
+  // 同一进程换窗、移除再加入工作区都要建立新投递代；其他工作区变更不影响本代。
+  workspaceKeys: Map<string, symbol>;
   deliveryKind: TaskRealtimeHostDeliveryKind;
   onMessage: HostMessageListener;
   onExit: HostExitListener;
 }
 
-interface TaskRunLease {
+interface RealtimeRecipient {
+  host: RegisteredRealtimeHost;
+  scope: symbol;
+}
+
+interface TaskRunLease extends TaskRunLeaseTarget {
   key: string;
-  workspaceKey: string;
-  workspacePath: string;
-  workspaceIdentity?: string;
-  taskId: string;
-  runId: string;
-  traceId: string;
-  ownerClientId?: string;
-  ownerDeviceLabel?: string;
-  ownerHostId: string;
-  acquiredAt: number;
-  updatedAt: number;
+  owner: RegisteredRealtimeHost;
+  delivered: boolean;
 }
 
 interface PendingStreamBatch {
-  batchKey: string;
-  workspaceKey: string;
-  taskId: string;
-  runId: string;
-  traceId: string;
-  ownerClientId?: string;
-  ownerDeviceLabel?: string;
-  workspacePath: string;
-  workspaceIdentity?: string;
-  ownerHostId: string;
+  lease: TaskRunLease;
+  missed: WeakMap<RegisteredRealtimeHost, symbol>;
   nextBatchSeq: number;
   nextOpSeq: number;
   pendingOps: TaskStreamMirrorPublishOp[];
   replay: TaskStreamMirrorBatchEvent[];
+  replayBytes: number;
   replayUnavailable: boolean;
   timer: ReturnType<typeof setTimeout> | null;
-  replayInitializedHostIds: Set<string>;
 }
 
-interface PendingOwnerCommandRoute {
-  commandRequestId: string;
-  requesterHostId: string;
-  ownerHostId: string;
-  createdAt: number;
+interface PendingRoute {
+  source: RegisteredRealtimeHost;
+  target: RegisteredRealtimeHost;
   timeout: ReturnType<typeof setTimeout>;
+  fail(error: string): void;
+}
+
+interface PendingOwnerCommandRoute extends PendingRoute {
+  command: TaskOwnerCommandRequest;
 }
 
 interface SessionMessageRequest {
@@ -113,11 +108,8 @@ interface SessionMessageDeliveryResult {
   status: "success" | "failed";
 }
 
-interface PendingSessionMessageDelivery {
+interface PendingSessionMessageDelivery extends PendingRoute {
   request: SessionMessageRequest;
-  sourceHostId: string;
-  targetHostId: string;
-  timeout: ReturnType<typeof setTimeout>;
 }
 
 interface TaskRealtimeBusLogger {
@@ -125,21 +117,27 @@ interface TaskRealtimeBusLogger {
   warn: (...args: unknown[]) => void;
 }
 
+type ConflictingRunOwner = (hostId: string, workspaceKey: string, taskId: string) => string | undefined;
+
 interface TaskRealtimeBusOptions {
   logger?: TaskRealtimeBusLogger;
   seenEventLimit?: number;
+  conflictingRunOwner?: ConflictingRunOwner;
 }
 
 export class TaskRealtimeBus {
+  private readonly conflictingRunOwner?: ConflictingRunOwner;
   private readonly logger: TaskRealtimeBusLogger;
   private readonly seenEventLimit: number;
   private readonly hosts = new Map<string, RegisteredRealtimeHost>();
   private readonly seenEventIds = new Set<string>();
   private readonly seenEventOrder: string[] = [];
   private readonly leases = new Map<string, TaskRunLease>();
-  private readonly streamBatches = new Map<string, PendingStreamBatch>();
+  private readonly streamBatches = new Map<TaskRunLease, PendingStreamBatch>();
+  // 只在同步广播栈内有内容。先完成本批所有收件人，再投递 postMessage 重入产生的下一批。
+  private readonly broadcasts: Array<() => void> = [];
   private readonly pendingOwnerCommands = new Map<string, PendingOwnerCommandRoute>();
-  private readonly sessionRoutes = new Map<string, string>();
+  private readonly sessionRoutes = new Map<string, RegisteredRealtimeHost>();
   private readonly pendingSessionMessageDeliveries = new Map<
     string,
     PendingSessionMessageDelivery
@@ -147,7 +145,8 @@ export class TaskRealtimeBus {
 
   constructor(options: TaskRealtimeBusOptions = {}) {
     this.logger = options.logger ?? defaultLogger;
-    this.seenEventLimit = options.seenEventLimit ?? 1000;
+    this.conflictingRunOwner = options.conflictingRunOwner;
+    this.seenEventLimit = Math.max(1, options.seenEventLimit ?? 1000);
   }
 
   registerHost(params: {
@@ -157,41 +156,41 @@ export class TaskRealtimeBus {
     workspaceKeys: Iterable<string>;
     deliveryKind?: TaskRealtimeHostDeliveryKind;
   }): void {
-    const existing = this.hosts.get(params.hostId);
-    if (existing) {
-      this.unregisterHost(params.hostId);
+    const { hostId, windowId, child } = params;
+    const workspaceKeys = new Map<string, symbol>();
+    for (const key of params.workspaceKeys) workspaceKeys.set(key, Symbol());
+    // 重挂走 updateHostWorkspaceKeys。重复登记不能模拟原进程 exit，抢走运行租约或在途回执。
+    for (const current of this.hosts.values()) {
+      if (current.hostId === hostId || current.child === child ||
+          (windowId > 0 && current.windowId === windowId)) {
+        this.logger.warn("[task-realtime] host binding already registered", { hostId, windowId });
+        return;
+      }
     }
 
-    const onMessage: HostMessageListener = (message) => {
-      this.handleHostMessage(params.hostId, message);
+    const host: RegisteredRealtimeHost = {
+      hostId, windowId, child, workspaceKeys,
+      deliveryKind: params.deliveryKind ?? "desktop_window",
+      onMessage: (message) => {
+        if (this.hosts.get(hostId) === host) this.handleHostMessage(host, message);
+      },
+      onExit: () => {
+        if (this.hosts.get(hostId) === host) this.unregisterHost(hostId);
+      },
     };
-    const onExit: HostExitListener = () => {
-      this.unregisterHost(params.hostId);
-    };
-
-    params.child.on("message", onMessage);
-    params.child.once("exit", onExit);
-
-    const workspaceKeys = new Set(params.workspaceKeys);
-    const deliveryKind = params.deliveryKind ?? "desktop_window";
-    this.hosts.set(params.hostId, {
-      hostId: params.hostId,
-      windowId: params.windowId,
-      child: params.child,
-      workspaceKeys,
-      deliveryKind,
-      onMessage,
-      onExit,
-    });
-
+    this.hosts.set(hostId, host);
+    try {
+      child.once("exit", host.onExit);
+      if (this.hosts.get(hostId) !== host) return;
+      child.on("message", host.onMessage);
+    } catch (error) {
+      if (this.hosts.get(hostId) === host) this.unregisterHost(hostId);
+      throw error;
+    }
+    this.replayVisibleRunsToHost(host, workspaceKeys.keys());
     this.logger.info("[task-realtime] registered host", {
-      hostId: params.hostId,
-      windowId: params.windowId,
-      workspaceKeyCount: workspaceKeys.size,
-      deliveryKind,
+      hostId, windowId, workspaceKeyCount: workspaceKeys.size, deliveryKind: host.deliveryKind,
     });
-
-    this.replayVisibleRunsToHost(params.hostId, workspaceKeys);
   }
 
   unregisterHost(hostId: string): void {
@@ -200,16 +199,24 @@ export class TaskRealtimeBus {
       return;
     }
 
+    this.hosts.delete(hostId);
+    for (const [sessionId, route] of this.sessionRoutes) {
+      if (route === registered) this.sessionRoutes.delete(sessionId);
+    }
+    // off、末批及失败回执都可能重入。先摘下全部旧租约，锁定本批原接收端，不能向同名后继广播。
+    const released = this.releaseLeasesForHost(registered);
+    const notifyFailures = this.takePendingFailuresForHost(registered);
     registered.child.off?.("message", registered.onMessage);
     registered.child.off?.("exit", registered.onExit);
-    this.hosts.delete(hostId);
-    this.failPendingOwnerCommandsForHost(hostId, "Owner command host exited.");
-    this.unregisterSessionRoutesForHost(hostId);
-    this.failPendingSessionMessagesForHost(hostId, "Session message host exited.");
-    const releasedLeases = this.releaseLeasesForHost(hostId);
-    for (const lease of releasedLeases) {
-      this.deliverSnapshotInvalidation(lease, hostId, "stream_mirror_owner_lost");
+    for (const { lease, batch, recipients } of released) {
+      if (batch) this.flushBatch(batch, recipients);
+      this.broadcast(() => {
+        for (const target of recipients) {
+          this.postInvalidation(target, lease, "stream_mirror_owner_lost");
+        }
+      });
     }
+    notifyFailures();
 
     this.logger.info("[task-realtime] unregistered host", {
       hostId,
@@ -217,7 +224,7 @@ export class TaskRealtimeBus {
     });
   }
 
-  updateHostWorkspaceKeys(hostId: string, workspaceKeys: Iterable<string>): void {
+  updateHostWorkspaceKeys(hostId: string, workspaceKeys: Iterable<string>, windowId?: number): void {
     const registered = this.hosts.get(hostId);
     if (!registered) {
       this.logger.warn("[task-realtime] workspace update for unknown host", { hostId });
@@ -225,23 +232,27 @@ export class TaskRealtimeBus {
     }
 
     const previous = registered.workspaceKeys;
-    const next = new Set(workspaceKeys);
+    const reattached = windowId !== undefined && windowId !== registered.windowId;
+    const next = new Map<string, symbol>();
+    for (const key of workspaceKeys) next.set(key, (!reattached && previous.get(key)) || Symbol());
+    if (this.hosts.get(hostId) !== registered || registered.workspaceKeys !== previous) return;
+    if (windowId !== undefined && reattached) {
+      for (const other of this.hosts.values()) {
+        if (windowId > 0 && other.windowId === windowId) return;
+      }
+      registered.windowId = windowId;
+    }
+    // 换窗保留进程及执行租约，但即使工作区没变，新观察端仍需完整前缀或当前水位。
     registered.workspaceKeys = next;
-    this.logger.info("[task-realtime] updated host workspace scopes", {
-      hostId,
-      workspaceKeyCount: registered.workspaceKeys.size,
-    });
-    this.replayVisibleRunsToHost(
-      hostId,
-      [...next].filter((workspaceKey) => !previous.has(workspaceKey)),
-    );
+    this.replayVisibleRunsToHost(registered, [...next.keys()].filter((key) => reattached || !previous.has(key)));
+    this.logger.info("[task-realtime] updated host workspace scopes", { hostId, workspaceKeyCount: next.size });
   }
 
   getHostDeliveryKindForTest(hostId: string): TaskRealtimeHostDeliveryKind | undefined {
     return this.hosts.get(hostId)?.deliveryKind;
   }
 
-  private handleHostMessage(hostId: string, message: unknown): void {
+  private handleHostMessage(origin: RegisteredRealtimeHost, message: unknown): void {
     const messageType =
       typeof message === "object" && message !== null
         ? (message as { type?: unknown }).type
@@ -258,11 +269,7 @@ export class TaskRealtimeBus {
       return;
     }
 
-    const origin = this.hosts.get(hostId);
-    if (!origin) {
-      this.logger.warn("[task-realtime] publish from unknown host", { hostId });
-      return;
-    }
+    if (this.hosts.get(origin.hostId) !== origin) return;
 
     switch (parsed.data.type) {
       case HostResponseTypes.TaskRealtimePublish:
@@ -272,7 +279,7 @@ export class TaskRealtimeBus {
         this.handleLeaseAcquire(origin, parsed.data.request);
         break;
       case HostResponseTypes.TaskRunLeaseRelease:
-        this.releaseLease(origin.hostId, parsed.data.target);
+        this.releaseLease(origin, parsed.data.target);
         break;
       case HostResponseTypes.TaskStreamOpPublish:
         this.handleStreamOpPublish(
@@ -307,69 +314,72 @@ export class TaskRealtimeBus {
       sessionId: string;
     },
   ): void {
-    this.sessionRoutes.set(route.sessionId, origin.hostId);
+    this.sessionRoutes.set(route.sessionId, origin);
   }
 
   private handleRealtimePublish(origin: RegisteredRealtimeHost, event: TaskRealtimeEvent): void {
-    if (!this.rememberEventId(event.eventId)) {
-      return;
-    }
-    this.flushMatchingStreamBatchBeforeInvalidation(event);
-    this.deliverRealtimeEvent({ ...event, originHostId: origin.hostId }, () => true);
+    // 只有租约路径能分配镜像序号；通用 publish 不能伪造整批、跨轮终态或缺口。
+    if (event.type === "task_stream_mirror_batch" || event.reason === "stream_mirror_gap" ||
+        event.reason === "stream_mirror_owner_lost" || !this.rememberEventId(event.eventId)) return;
+    const recipients = this.recipients(event.workspaceKey);
+    this.flushMatchingStreamBatchBeforeInvalidation(origin, event);
+    this.broadcast(() => {
+      const delivered = { ...event, originHostId: origin.hostId };
+      for (const target of recipients) this.postRealtime(target, delivered);
+    });
   }
 
   private handleLeaseAcquire(
     origin: RegisteredRealtimeHost,
     request: TaskRunLeaseAcquireRequest,
   ): void {
-    origin.child.postMessage({
-      type: HostMessageTypes.TaskRunLeaseResult,
-      result: this.acquireLease(origin.hostId, request),
-    });
+    const { leaseRequestId, ...target } = request;
+    const key = this.getLeaseKey(target.workspaceKey, target.taskId);
+    const conflict = this.runConflict(origin, target);
+    if (this.hosts.get(origin.hostId) !== origin) return;
+    const existing = this.leases.get(key);
+    const denied = conflict !== undefined || (existing && !this.matchesLease(existing, origin, target));
+    // 同轮重投复用原对象。先占位挡住并发 acquire，回投成功才可供其他进程路由。
+    const lease = existing ?? { ...target, key, owner: origin, delivered: false };
+    if (!denied && !existing) this.leases.set(key, lease);
+    const result: TaskRunLeaseResult = denied
+      ? { leaseRequestId, acquired: false, ownerHostId: conflict ?? lease.owner.hostId, reason: "owned_by_other_host" }
+      : { leaseRequestId, acquired: true, ownerHostId: origin.hostId };
+    try {
+      origin.child.postMessage({ type: HostMessageTypes.TaskRunLeaseResult, result });
+      if (!denied) lease.delivered = true;
+    } catch {
+      // 重入的同轮已回投成功、或终态已摘下并换代时，外层异常无权撤销胜者。
+      if (!denied && !existing && !lease.delivered) this.detachLease(lease);
+      this.logger.warn("[task-realtime] lease result recipient unavailable", { hostId: origin.hostId });
+      return;
+    }
+    if (!denied && !existing && this.leases.get(key) === lease) {
+      this.logger.info("[task-realtime] task run lease acquired", {
+        hostId: origin.hostId, workspaceKey: lease.workspaceKey, taskId: lease.taskId, runId: lease.runId,
+      });
+    }
+  }
+
+  /** Hub 冷开与交接也须看见同步回投中的占位，不能以最后一次消息公告代替运行租约。 */
+  getRunOwnerHostId(workspaceKey: string, taskId: string): string | undefined {
+    return this.leases.get(this.getLeaseKey(workspaceKey, taskId))?.owner.hostId;
   }
 
   private getLeaseKey(workspaceKey: string, taskId: string): string {
-    return `${workspaceKey}\u0000${taskId}`;
+    return JSON.stringify([workspaceKey, taskId]);
   }
 
-  private getBatchKey(workspaceKey: string, taskId: string, runId: string): string {
-    return `${this.getLeaseKey(workspaceKey, taskId)}\u0000${runId}`;
-  }
-
-  private acquireLease(hostId: string, request: TaskRunLeaseAcquireRequest): TaskRunLeaseResult {
-    const key = this.getLeaseKey(request.workspaceKey, request.taskId);
-    const existing = this.leases.get(key);
-    if (existing && (existing.ownerHostId !== hostId || existing.runId !== request.runId)) {
-      return {
-        leaseRequestId: request.leaseRequestId,
-        acquired: false,
-        ownerHostId: existing.ownerHostId,
-        reason: "owned_by_other_host",
-      };
+  private runConflict(origin: RegisteredRealtimeHost, target: TaskRunLeaseTarget): string | undefined {
+    const identity = target.workspaceIdentity?.trim();
+    if (identity && isRemoteWorkspaceIdentity(identity)) return;
+    // 只查询 Hub，不把本地写权、接管或回收标志复制到总线。无法核实时拒绝新准入。
+    try {
+      return this.conflictingRunOwner?.(origin.hostId, target.workspaceKey, target.taskId);
+    } catch {
+      this.logger.warn("[task-realtime] cannot verify execution owner", { hostId: origin.hostId });
+      return origin.hostId;
     }
-
-    const now = Date.now();
-    this.leases.set(key, {
-      key,
-      workspaceKey: request.workspaceKey,
-      workspacePath: request.workspacePath,
-      workspaceIdentity: request.workspaceIdentity,
-      taskId: request.taskId,
-      runId: request.runId,
-      traceId: request.traceId,
-      ownerClientId: request.ownerClientId,
-      ownerDeviceLabel: request.ownerDeviceLabel,
-      ownerHostId: hostId,
-      acquiredAt: existing?.acquiredAt ?? now,
-      updatedAt: now,
-    });
-    this.logger.info("[task-realtime] task run lease acquired", {
-      hostId,
-      workspaceKey: request.workspaceKey,
-      taskId: request.taskId,
-      runId: request.runId,
-    });
-    return { leaseRequestId: request.leaseRequestId, acquired: true, ownerHostId: hostId };
   }
 
   /** 内存诊断计数器；只读 size。 */
@@ -381,53 +391,47 @@ export class TaskRealtimeBus {
     };
   }
 
-  private releaseLease(hostId: string, target: TaskRunLeaseTarget): void {
-    const key = this.getLeaseKey(target.workspaceKey, target.taskId);
-    const existing = this.leases.get(key);
-    if (!existing || existing.ownerHostId !== hostId || existing.runId !== target.runId) {
-      return;
-    }
-    const batchKey = this.getBatchKey(target.workspaceKey, target.taskId, target.runId);
-    this.flushBatch(batchKey, true);
-    // 修复原因：flushBatch 只清 pendingOps 与 timer，不删 entry。lease 释放代表这一轮
-    // run 已结束（中断 / 取消 / sendPrompt 抛错 / 远端断连都不会产生终态事件），
-    // 不在这里删就会让 PendingStreamBatch 永久驻留；registerHost /
-    // updateHostWorkspaceKeys 还会遍历残留 batch 向新 host 重放，开窗越多滚得越大。
-    this.discardStreamBatch(batchKey);
-    this.leases.delete(key);
+  private sameWorkspace(lease: TaskRunLease, target: Pick<TaskRunLeaseTarget, "workspacePath" | "workspaceIdentity">): boolean {
+    return lease.workspaceKey === resolveWorkspaceKey(target) && lease.workspacePath === target.workspacePath &&
+      lease.workspaceIdentity?.trim() === target.workspaceIdentity?.trim();
+  }
+
+  private matchesLease(lease: TaskRunLease, owner: RegisteredRealtimeHost, target: TaskRunLeaseTarget): boolean {
+    return lease.owner === owner && lease.runId === target.runId &&
+      lease.traceId === target.traceId && this.sameWorkspace(lease, target);
+  }
+
+  private releaseLease(owner: RegisteredRealtimeHost, target: TaskRunLeaseTarget): void {
+    const lease = this.leases.get(this.getLeaseKey(target.workspaceKey, target.taskId));
+    if (!lease || !this.matchesLease(lease, owner, target)) return;
+    const batch = this.detachLease(lease);
+    if (batch) this.flushBatch(batch);
     this.logger.info("[task-realtime] task run lease released", {
-      hostId,
-      workspaceKey: target.workspaceKey,
-      taskId: target.taskId,
-      runId: target.runId,
+      hostId: owner.hostId, workspaceKey: target.workspaceKey, taskId: target.taskId, runId: target.runId,
     });
   }
 
-  private releaseLeasesForHost(hostId: string): TaskRunLease[] {
-    const released: TaskRunLease[] = [];
-    for (const [key, lease] of this.leases) {
-      if (lease.ownerHostId !== hostId) {
-        continue;
-      }
-      const batchKey = this.getBatchKey(lease.workspaceKey, lease.taskId, lease.runId);
-      this.flushBatch(batchKey, true);
-      // 同 releaseLease：host 卸载时必须连同 batch 一起丢弃，否则断连后无人再引用它。
-      this.discardStreamBatch(batchKey);
-      this.leases.delete(key);
-      released.push(lease);
+  private releaseLeasesForHost(owner: RegisteredRealtimeHost) {
+    const released = [];
+    for (const lease of this.leases.values()) {
+      if (lease.owner !== owner) continue;
+      released.push({ lease, batch: this.detachLease(lease), recipients: this.recipients(lease.workspaceKey) });
     }
     return released;
   }
 
-  /** 释放一个 stream batch 占用的 timer 与 entry；entry 已不存在时是空操作。 */
-  private discardStreamBatch(batchKey: string): void {
-    const batch = this.streamBatches.get(batchKey);
+  /** 先按对象撤销本代，再 flush 已摘下的独立批次。投递回来后不能按 key 清理后继。 */
+  private detachLease(lease: TaskRunLease): PendingStreamBatch | undefined {
+    if (this.leases.get(lease.key) !== lease) return;
+    this.leases.delete(lease.key);
+    const batch = this.streamBatches.get(lease);
     if (!batch) return;
+    this.streamBatches.delete(lease);
     if (batch.timer) {
       clearTimeout(batch.timer);
       batch.timer = null;
     }
-    this.streamBatches.delete(batchKey);
+    return batch;
   }
 
   private handleStreamOpPublish(
@@ -436,18 +440,19 @@ export class TaskRealtimeBus {
     op: TaskStreamMirrorPublishOp,
   ): void {
     const lease = this.leases.get(this.getLeaseKey(target.workspaceKey, target.taskId));
-    if (!lease || lease.ownerHostId !== origin.hostId || lease.runId !== target.runId) {
-      return;
-    }
+    if (!lease || !this.matchesLease(lease, origin, target)) return;
+    // 旧轮动态流可能在下一轮监听期间迟到，不能借新 target 的身份结束新租约。
+    if (op.kind === "stream_event" && (op.event.taskId !== target.taskId ||
+        op.event.traceId !== target.traceId)) return;
 
-    const batchKey = this.getBatchKey(target.workspaceKey, target.taskId, target.runId);
-    const batch = this.getOrCreateBatch(batchKey, origin.hostId, target);
+    const batch = this.getOrCreateBatch(lease);
     batch.pendingOps.push(op);
 
     if (this.isTerminalOrImmediateOp(op)) {
-      this.flushBatch(batchKey, true);
       if (op.kind === "stream_event" && this.isTerminalEventType(op.event.type)) {
-        this.leases.delete(this.getLeaseKey(target.workspaceKey, target.taskId));
+        this.releaseLease(origin, target);
+      } else {
+        this.flushBatch(batch);
       }
       return;
     }
@@ -455,38 +460,23 @@ export class TaskRealtimeBus {
     if (!batch.timer) {
       batch.timer = setTimeout(() => {
         batch.timer = null;
-        this.flushBatch(batchKey, false);
+        if (this.streamBatches.get(lease) === batch) this.flushBatch(batch);
       }, STREAM_MIRROR_FLUSH_INTERVAL_MS);
     }
   }
 
-  private getOrCreateBatch(
-    batchKey: string,
-    ownerHostId: string,
-    target: TaskRunLeaseTarget,
-  ): PendingStreamBatch {
-    let batch = this.streamBatches.get(batchKey);
-    if (batch) {
-      return batch;
-    }
+  private getOrCreateBatch(lease: TaskRunLease): PendingStreamBatch {
+    let batch = this.streamBatches.get(lease);
+    if (batch) return batch;
     batch = {
-      batchKey,
-      workspaceKey: target.workspaceKey,
-      workspacePath: target.workspacePath,
-      workspaceIdentity: target.workspaceIdentity,
-      taskId: target.taskId,
-      runId: target.runId,
-      traceId: target.traceId,
-      ownerClientId: target.ownerClientId,
-      ownerDeviceLabel: target.ownerDeviceLabel,
-      ownerHostId,
-      nextBatchSeq: 1,
+      lease,
+      missed: new WeakMap(),
       nextOpSeq: 1,
       pendingOps: [],
       replay: [],
+      replayBytes: 0,
       replayUnavailable: false,
       timer: null,
-      replayInitializedHostIds: new Set<string>(),
     };
     this.streamBatches.set(batchKey, batch);
     return batch;
@@ -503,15 +493,14 @@ export class TaskRealtimeBus {
     ) {
       return;
     }
-    this.flushBatch(this.getBatchKey(event.workspaceKey, event.taskId, event.traceId), true);
+    const lease = this.leases.get(this.getLeaseKey(event.workspaceKey, event.taskId));
+    if (!lease || lease.traceId !== event.traceId) return;
+    const batch = this.streamBatches.get(this.getBatchKey(event.workspaceKey, event.taskId, lease.runId));
+    if (batch) this.flushBatch(batch);
   }
 
-  private flushBatch(batchKey: string, force: boolean): void {
-    const batch = this.streamBatches.get(batchKey);
-    if (!batch || batch.pendingOps.length === 0) {
-      return;
-    }
-    if (!force && batch.pendingOps.length === 0) {
+  private flushBatch(batch: PendingStreamBatch): void {
+    if (batch.pendingOps.length === 0) {
       return;
     }
     if (batch.timer) {
@@ -545,19 +534,13 @@ export class TaskRealtimeBus {
         (op) => op.kind === "stream_event" && this.isTerminalEventType(op.event.type),
       ),
     };
-    if (JSON.stringify(event).length > STREAM_MIRROR_MAX_BATCH_BYTES) {
-      // 单次 mirror batch 过大时，RPC/base64/JSON 会在链路上多次复制，导致 host 堆内存打满。
-      // owner 仍依赖 mirror seq 流渲染主动发送端，所以这里对 owner 做小批次分片；observer
-      // 不消费正文流，只收到 snapshot invalidation/remoteGenerating 状态。
+    const bytes = Buffer.byteLength(JSON.stringify(event), "utf8");
+    if (bytes > STREAM_MIRROR_MAX_BATCH_BYTES) {
       this.deliverOversizedStreamBatchFallback(batch, event);
       return;
     }
-    this.rememberReplayBatch(batch, event);
+    this.rememberReplayBatch(batch, event, bytes);
     this.deliverStreamBatch(batch, event);
-
-    if (event.terminal) {
-      this.streamBatches.delete(batchKey);
-    }
   }
 
   private deliverOversizedStreamBatchFallback(
@@ -568,9 +551,18 @@ export class TaskRealtimeBus {
     // 如果 oversized batch 只发 gap，service 会因为后续 seq 缺口禁用 mirror，桌面端就停到终态快照。
     // 这里只给 owner 发送连续小批次；observer 和 late subscriber 统一走快照补齐，避免大 payload 扩散。
     batch.replayUnavailable = true;
-    batch.replay = [];
-    for (const chunk of this.splitOversizedBatchForOwner(batch, event)) {
-      this.deliverStreamBatchToHost(batch.ownerHostId, batch, chunk, "relay_owner");
+    batch.replay.length = 0;
+    batch.replayBytes = 0;
+    const owner = this.hosts.get(batch.ownerHostId);
+    const chunks = this.splitOversizedBatchForOwner(batch, event);
+    if (owner?.workspaceKeys.has(batch.workspaceKey)) {
+      // 单条不可拆分的结构化事件也可能超限；不能投递残缺序列，改让 owner 同样拉快照。
+      if (!chunks.length || !chunks.every((chunk) => this.postRealtime(owner, {
+        ...chunk, originHostId: batch.ownerHostId, deliveryPurpose: "relay_owner",
+      }))) {
+        this.deliverSnapshotInvalidation(this.batchToLeaseLike(batch), batch.ownerHostId,
+          "stream_mirror_gap", owner.hostId, { runId: event.runId, opSeq: event.toSeq });
+      }
     }
     this.deliverSnapshotInvalidation(
       this.batchToLeaseLike(batch),
@@ -579,9 +571,6 @@ export class TaskRealtimeBus {
       undefined,
       { runId: event.runId, opSeq: event.toSeq },
     );
-    if (event.terminal) {
-      this.streamBatches.delete(batch.batchKey);
-    }
   }
 
   private splitOversizedBatchForOwner(
@@ -606,26 +595,31 @@ export class TaskRealtimeBus {
       ),
     });
 
-    const flushPending = () => {
-      if (pendingOps.length === 0) {
-        return;
-      }
-      chunks.push(createChunk(pendingOps, batch.nextBatchSeq++));
-      pendingOps = [];
+    // 原 batchSeq 已经预留，首片必须复用它。空壳按当前 from/to 计量，正文只序列化一次，
+    // 不在每次追加时重建并序列化整个前缀。false 比 true 多一个字节，预算以 false 为准。
+    let batchSeq = event.batchSeq;
+    let opsBytes = 0;
+    const fits = (op: TaskStreamMirrorOp, bytes: number) => {
+      const fromSeq = pendingOps[0]?.seq ?? op.seq;
+      const envelope = { ...createChunk([], batchSeq), fromSeq, toSeq: op.seq };
+      return Buffer.byteLength(JSON.stringify(envelope)) + opsBytes + bytes +
+        (pendingOps.length ? 1 : 0) <= STREAM_MIRROR_MAX_BATCH_BYTES;
     };
-
     for (const op of event.ops) {
-      const candidate = [...pendingOps, op];
-      const candidateChunk = createChunk(candidate, batch.nextBatchSeq);
-      if (
-        pendingOps.length > 0 &&
-        JSON.stringify(candidateChunk).length > STREAM_MIRROR_MAX_BATCH_BYTES
-      ) {
-        flushPending();
+      const bytes = Buffer.byteLength(JSON.stringify(op));
+      if (!fits(op, bytes)) {
+        if (!pendingOps.length) return [];
+        chunks.push(createChunk(pendingOps, batchSeq));
+        pendingOps = [];
+        opsBytes = 0;
+        batchSeq++;
+        if (!fits(op, bytes)) return [];
       }
+      opsBytes += bytes + (pendingOps.length ? 1 : 0);
       pendingOps.push(op);
     }
-    flushPending();
+    if (pendingOps.length) chunks.push(createChunk(pendingOps, batchSeq));
+    batch.nextBatchSeq = batchSeq + 1;
     return chunks;
   }
 
@@ -675,18 +669,18 @@ export class TaskRealtimeBus {
 
       // 文本 chunk 可能被 coalesce 合成超大单 op；后续即使按 op 分 batch，
       // 单个 op 仍会超过 RPC 安全预算。这里先把文本切成连续小 op，再统一分配 seq。
-      for (
-        let offset = 0;
-        offset < op.event.content.length;
-        offset += STREAM_MIRROR_TEXT_OP_MAX_CHARS
-      ) {
+      const content = op.event.content;
+      for (let offset = 0; offset < content.length;) {
+        let end = Math.min(content.length, offset + STREAM_MIRROR_TEXT_OP_MAX_CHARS);
+        // 分片不能把一个 UTF-16 代理对劈开；每片都可能被独立编码后交给前端。
+        if (end < content.length && content.charCodeAt(end - 1) >= 0xd800 &&
+            content.charCodeAt(end - 1) <= 0xdbff && content.charCodeAt(end) >= 0xdc00 &&
+            content.charCodeAt(end) <= 0xdfff) end--;
         splitOps.push({
           kind: "stream_event",
-          event: {
-            ...op.event,
-            content: op.event.content.slice(offset, offset + STREAM_MIRROR_TEXT_OP_MAX_CHARS),
-          },
+          event: { ...op.event, content: content.slice(offset, end) },
         });
+        offset = end;
       }
     }
     return splitOps;
@@ -732,59 +726,45 @@ export class TaskRealtimeBus {
     );
   }
 
+  private postRealtime(target: RegisteredRealtimeHost, event: TaskRealtimeDeliveredEvent): boolean {
+    if (this.hosts.get(target.hostId) !== target) return false;
+    try {
+      target.child.postMessage({ type: HostMessageTypes.TaskRealtimeDeliver, event });
+      return true;
+    } catch {
+      // 一个已断开的观察端不能阻断其余广播，也不能把 run lease 卡在 flush 中。
+      this.logger.warn("[task-realtime] event recipient unavailable", { hostId: target.hostId });
+      return false;
+    }
+  }
+
   private deliverStreamBatch(batch: PendingStreamBatch, event: TaskStreamMirrorBatchEvent): void {
     for (const target of this.hosts.values()) {
-      if (!target.workspaceKeys.has(batch.workspaceKey)) {
-        continue;
-      }
-      target.child.postMessage({
-        type: HostMessageTypes.TaskRealtimeDeliver,
-        event: {
-          ...event,
-          originHostId: batch.ownerHostId,
-          // owner 和 observer 以前消费两条不同事件源：owner 走不可重放 direct event，
-          // observer 走 mirror batch。切换 task 或跨端 relay 时两边会因为事件丢失/乱序产生分叉。
-          // 这里统一把 mirror batch 回投给 owner，让所有 renderer 都按同一条 seq 流更新 task store。
-          deliveryPurpose: target.hostId === batch.ownerHostId ? "relay_owner" : "observer",
-        } satisfies TaskRealtimeDeliveredEvent,
+      if (!target.workspaceKeys.has(batch.workspaceKey)) continue;
+      this.postRealtime(target, {
+        ...event,
+        originHostId: batch.ownerHostId,
+        deliveryPurpose: target.hostId === batch.ownerHostId ? "relay_owner" : "observer",
       });
     }
   }
 
-  private deliverStreamBatchToHost(
-    hostId: string,
+  private rememberReplayBatch(
     batch: PendingStreamBatch,
     event: TaskStreamMirrorBatchEvent,
-    deliveryPurpose: "relay_owner" | "observer",
+    bytes: number,
   ): void {
-    const target = this.hosts.get(hostId);
-    if (!target?.workspaceKeys.has(batch.workspaceKey)) {
+    if (batch.replayUnavailable) return;
+    // 仅允许从 seq=1 重放。丢失前缀后尾部不能独立消费，保留水位即可。
+    if (batch.replay.length >= STREAM_MIRROR_MAX_REPLAY_BATCHES ||
+        batch.replayBytes + bytes > STREAM_MIRROR_MAX_REPLAY_BYTES) {
+      batch.replayUnavailable = true;
+      batch.replay.length = 0;
+      batch.replayBytes = 0;
       return;
     }
-    target.child.postMessage({
-      type: HostMessageTypes.TaskRealtimeDeliver,
-      event: {
-        ...event,
-        originHostId: batch.ownerHostId,
-        deliveryPurpose,
-      } satisfies TaskRealtimeDeliveredEvent,
-    });
-  }
-
-  private rememberReplayBatch(batch: PendingStreamBatch, event: TaskStreamMirrorBatchEvent): void {
-    // 无上限 replay 在长任务中会线性占用主进程内存。
-    // 这里恢复批次数+字节数双阈值，超限后由 replayVisibleRunsToHost 触发 stream_mirror_gap 并走快照补齐。
     batch.replay.push(event);
-    while (batch.replay.length > STREAM_MIRROR_MAX_REPLAY_BATCHES) {
-      batch.replay.shift();
-    }
-    while (this.replayBytes(batch.replay) > STREAM_MIRROR_MAX_REPLAY_BYTES) {
-      batch.replay.shift();
-    }
-  }
-
-  private replayBytes(replay: TaskStreamMirrorBatchEvent[]): number {
-    return replay.reduce((total, replayEvent) => total + JSON.stringify(replayEvent).length, 0);
+    batch.replayBytes += bytes;
   }
 
   private replayVisibleRunsToHost(hostId: string, workspaceKeys: Iterable<string>): void {
@@ -797,12 +777,8 @@ export class TaskRealtimeBus {
       if (!visible.has(batch.workspaceKey)) {
         continue;
       }
-      const replayKey = `${hostId}\u0000${batch.workspaceKey}\u0000${batch.taskId}\u0000${batch.runId}`;
-      if (batch.replayInitializedHostIds.has(replayKey)) {
-        continue;
-      }
-      batch.replayInitializedHostIds.add(replayKey);
-      if (batch.replayUnavailable || batch.replay.length === 0 || batch.replay[0]?.fromSeq !== 1) {
+      // register 和工作区新增是唯一入口；同名新进程、移除后重加都必须重新取水位。
+      if (batch.replayUnavailable || batch.replay[0]?.fromSeq !== 1) {
         this.deliverSnapshotInvalidation(
           this.batchToLeaseLike(batch),
           batch.ownerHostId,
@@ -813,10 +789,11 @@ export class TaskRealtimeBus {
         continue;
       }
       for (const event of batch.replay) {
-        host.child.postMessage({
-          type: HostMessageTypes.TaskRealtimeDeliver,
-          event: { ...event, originHostId: batch.ownerHostId, deliveryPurpose: "observer" },
-        });
+        if (!this.postRealtime(host, {
+          ...event,
+          originHostId: batch.ownerHostId,
+          deliveryPurpose: hostId === batch.ownerHostId ? "relay_owner" : "observer",
+        })) break;
       }
     }
   }
@@ -878,10 +855,7 @@ export class TaskRealtimeBus {
       if (!shouldDeliver(target) || !target.workspaceKeys.has(delivered.workspaceKey)) {
         continue;
       }
-      target.child.postMessage({
-        type: HostMessageTypes.TaskRealtimeDeliver,
-        event: delivered,
-      });
+      this.postRealtime(target, delivered);
     }
   }
 
@@ -889,6 +863,10 @@ export class TaskRealtimeBus {
     requester: RegisteredRealtimeHost,
     command: TaskOwnerCommandRequest,
   ): void {
+    // 在途请求先于目标复核去重，否则重投可能在租约释放后给原请求抢回一条失败回执。
+    for (const pending of this.pendingOwnerCommands.values()) {
+      if (pending.requesterHostId === requester.hostId && pending.commandRequestId === command.commandRequestId) return;
+    }
     const lease = this.leases.get(this.getLeaseKey(command.workspaceKey, command.taskId));
     if (!lease) {
       this.postOwnerCommandResult(requester.hostId, {
@@ -919,27 +897,33 @@ export class TaskRealtimeBus {
       return;
     }
 
-    const timeout = setTimeout(() => {
-      this.pendingOwnerCommands.delete(command.commandRequestId);
+    // 请求号属于发起端，物理投递使用独立关联号，隔离同号迟到 ACK。
+    const routeId = randomUUID();
+    const commandRequestId = command.commandRequestId;
+    const fail = (error: string) => {
+      const pending = this.pendingOwnerCommands.get(routeId);
+      if (!pending) return;
+      this.pendingOwnerCommands.delete(routeId);
+      clearTimeout(pending.timeout);
       this.postOwnerCommandResult(requester.hostId, {
-        commandRequestId: command.commandRequestId,
-        success: false,
-        error: "Owner command timed out.",
-        code: "OWNER_COMMAND_FAILED",
+        commandRequestId, success: false, error, code: "OWNER_COMMAND_FAILED",
       });
-    }, OWNER_COMMAND_TIMEOUT_MS);
-    this.pendingOwnerCommands.set(command.commandRequestId, {
-      commandRequestId: command.commandRequestId,
+    };
+    this.pendingOwnerCommands.set(routeId, {
+      commandRequestId,
       requesterHostId: requester.hostId,
       ownerHostId: owner.hostId,
       createdAt: Date.now(),
-      timeout,
+      timeout: setTimeout(() => fail("Owner command timed out; outcome unknown."), OWNER_COMMAND_TIMEOUT_MS),
     });
-
-    owner.child.postMessage({
-      type: HostMessageTypes.TaskOwnerCommandDeliver,
-      command: { ...command, requesterHostId: requester.hostId } satisfies TaskOwnerCommandDelivery,
-    });
+    try {
+      owner.child.postMessage({
+        type: HostMessageTypes.TaskOwnerCommandDeliver,
+        command: { ...command, commandRequestId: routeId, requesterHostId: requester.hostId } satisfies TaskOwnerCommandDelivery,
+      });
+    } catch {
+      fail("Could not deliver owner command.");
+    }
   }
 
   private handleOwnerCommandResult(
@@ -952,20 +936,27 @@ export class TaskRealtimeBus {
     }
     clearTimeout(pending.timeout);
     this.pendingOwnerCommands.delete(result.commandRequestId);
-    this.postOwnerCommandResult(pending.requesterHostId, result);
+    this.postOwnerCommandResult(pending.requesterHostId, {
+      ...result, commandRequestId: pending.commandRequestId,
+    });
   }
 
   private postOwnerCommandResult(hostId: string, result: TaskOwnerCommandResult): void {
-    this.hosts.get(hostId)?.child.postMessage({
-      type: HostMessageTypes.TaskOwnerCommandResult,
-      result,
-    });
+    try {
+      this.hosts.get(hostId)?.child.postMessage({ type: HostMessageTypes.TaskOwnerCommandResult, result });
+    } catch {
+      this.logger.warn("[task-realtime] owner command requester unavailable", { hostId });
+    }
   }
 
   private handleSessionMessageSendRequested(
     source: RegisteredRealtimeHost,
     request: SessionMessageRequest,
   ): void {
+    // 路由换代不能使原请求收到第二次投递或提前失败。
+    for (const pending of this.pendingSessionMessageDeliveries.values()) {
+      if (pending.sourceHostId === source.hostId && pending.request.requestId === request.requestId) return;
+    }
     const targetHostId = this.sessionRoutes.get(request.toSessionId);
     if (!targetHostId) {
       this.postSessionMessageDeliveryResult(source.hostId, {
@@ -991,33 +982,33 @@ export class TaskRealtimeBus {
       return;
     }
 
-    const existing = this.pendingSessionMessageDeliveries.get(request.requestId);
-    if (existing) {
-      clearTimeout(existing.timeout);
-      this.pendingSessionMessageDeliveries.delete(request.requestId);
-    }
-
-    const timeout = setTimeout(() => {
-      this.pendingSessionMessageDeliveries.delete(request.requestId);
+    // messageId 是业务去重键；转发只替换请求关联号，避免另一个窗口的同号请求劫持回执。
+    const routeId = randomUUID();
+    const fail = (error: string) => {
+      const pending = this.pendingSessionMessageDeliveries.get(routeId);
+      if (!pending) return;
+      this.pendingSessionMessageDeliveries.delete(routeId);
+      clearTimeout(pending.timeout);
       this.postSessionMessageDeliveryResult(source.hostId, {
-        error: "Session message delivery timed out.",
-        messageId: request.messageId,
-        requestId: request.requestId,
-        sessionId: request.fromSessionId,
-        status: "failed",
+        error, messageId: request.messageId, requestId: request.requestId,
+        sessionId: request.fromSessionId, status: "failed",
       });
-    }, SESSION_MESSAGE_DELIVERY_TIMEOUT_MS);
-    this.pendingSessionMessageDeliveries.set(request.requestId, {
+    };
+    this.pendingSessionMessageDeliveries.set(routeId, {
       request,
       sourceHostId: source.hostId,
       targetHostId: target.hostId,
-      timeout,
+      timeout: setTimeout(() => fail("Session message delivery timed out; outcome unknown."),
+        SESSION_MESSAGE_DELIVERY_TIMEOUT_MS),
     });
-
-    target.child.postMessage({
-      type: HostMessageTypes.SessionMessageDeliver,
-      request,
-    });
+    try {
+      target.child.postMessage({
+        type: HostMessageTypes.SessionMessageDeliver,
+        request: { ...request, requestId: routeId },
+      });
+    } catch {
+      fail("Could not deliver session message.");
+    }
   }
 
   private handleSessionMessageDeliverResult(
@@ -1025,22 +1016,26 @@ export class TaskRealtimeBus {
     result: SessionMessageDeliveryResult,
   ): void {
     const pending = this.pendingSessionMessageDeliveries.get(result.requestId);
-    if (!pending || pending.targetHostId !== target.hostId) {
+    if (!pending || pending.targetHostId !== target.hostId ||
+        pending.request.messageId !== result.messageId || pending.request.fromSessionId !== result.sessionId) {
       return;
     }
     clearTimeout(pending.timeout);
     this.pendingSessionMessageDeliveries.delete(result.requestId);
-    this.postSessionMessageDeliveryResult(pending.sourceHostId, result);
+    this.postSessionMessageDeliveryResult(pending.sourceHostId, {
+      ...result, requestId: pending.request.requestId,
+    });
   }
 
   private postSessionMessageDeliveryResult(
     hostId: string,
     result: SessionMessageDeliveryResult,
   ): void {
-    this.hosts.get(hostId)?.child.postMessage({
-      type: HostMessageTypes.SessionMessageDeliveryResult,
-      result,
-    });
+    try {
+      this.hosts.get(hostId)?.child.postMessage({ type: HostMessageTypes.SessionMessageDeliveryResult, result });
+    } catch {
+      this.logger.warn("[task-realtime] session message sender unavailable", { hostId });
+    }
   }
 
   private unregisterSessionRoutesForHost(hostId: string): void {
@@ -1051,43 +1046,44 @@ export class TaskRealtimeBus {
     }
   }
 
-  private failPendingSessionMessagesForHost(hostId: string, error: string): void {
-    const pendingDeliveries = Array.from(this.pendingSessionMessageDeliveries);
-    for (const [requestId, pending] of pendingDeliveries) {
-      if (pending.sourceHostId !== hostId && pending.targetHostId !== hostId) {
-        continue;
-      }
+  private takePendingFailuresForHost(hostId: string): () => void {
+    const notifications: Array<() => void> = [];
+    for (const [routeId, pending] of this.pendingSessionMessageDeliveries) {
+      if (pending.sourceHostId !== hostId && pending.targetHostId !== hostId) continue;
+      this.pendingSessionMessageDeliveries.delete(routeId);
       clearTimeout(pending.timeout);
-      this.pendingSessionMessageDeliveries.delete(requestId);
-      if (pending.sourceHostId !== hostId) {
-        this.postSessionMessageDeliveryResult(pending.sourceHostId, {
-          error,
+      const source = this.hosts.get(pending.sourceHostId);
+      if (!source) continue;
+      notifications.push(() => {
+        if (this.hosts.get(source.hostId) !== source) return;
+        this.postSessionMessageDeliveryResult(source.hostId, {
+          error: "Session message host exited; outcome unknown.",
           messageId: pending.request.messageId,
-          requestId,
+          requestId: pending.request.requestId,
           sessionId: pending.request.fromSessionId,
           status: "failed",
         });
-      }
+      });
     }
-  }
-
-  private failPendingOwnerCommandsForHost(hostId: string, error: string): void {
-    const pendingCommands = Array.from(this.pendingOwnerCommands);
-    for (const [commandRequestId, pending] of pendingCommands) {
-      if (pending.ownerHostId !== hostId && pending.requesterHostId !== hostId) {
-        continue;
-      }
+    for (const [routeId, pending] of this.pendingOwnerCommands) {
+      if (pending.ownerHostId !== hostId && pending.requesterHostId !== hostId) continue;
+      this.pendingOwnerCommands.delete(routeId);
       clearTimeout(pending.timeout);
-      this.pendingOwnerCommands.delete(commandRequestId);
-      if (pending.requesterHostId !== hostId) {
-        this.postOwnerCommandResult(pending.requesterHostId, {
-          commandRequestId,
+      const requester = this.hosts.get(pending.requesterHostId);
+      if (!requester) continue;
+      notifications.push(() => {
+        if (this.hosts.get(requester.hostId) !== requester) return;
+        this.postOwnerCommandResult(requester.hostId, {
+          commandRequestId: pending.commandRequestId,
           success: false,
-          error,
+          error: "Owner command host exited; outcome unknown.",
           code: "OWNER_COMMAND_FAILED",
         });
-      }
+      });
     }
+    return () => {
+      for (const notify of notifications) notify();
+    };
   }
 
   private rememberEventId(eventId: string): boolean {

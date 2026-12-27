@@ -1,3 +1,5 @@
+import type { IndexWorkspaceRowState } from "./useIndexOverview.js";
+
 /**
  * 索引管理页行内动作的可见/可用判定（纯函数，便于钉死产品规则）。
  *
@@ -20,7 +22,7 @@ export interface IndexRowActionAvailability {
 export function resolveIndexRowActions(input: {
   supportsIndexToggle: boolean;
   supportsDelete: boolean;
-  /** 按 `supportsIndexToggle` 归一化后的开关态（旧 Host 视为已启用）。 */
+  /** 快照中的真实开关态；仅缺少该字段的旧 Host 视为已启用。 */
   indexEnabled: boolean;
   /** 行内动作进行中：全部动作禁用，不隐藏。 */
   busy: boolean;
@@ -32,4 +34,27 @@ export function resolveIndexRowActions(input: {
     delete: input.supportsDelete,
     deleteDisabled: input.busy || (input.indexEnabled && input.neverIndexed),
   };
+}
+
+/** 弹窗打开后仍会收到状态推送，行按钮和确认按钮必须按同一份最新快照判定。 */
+export function getWorkspaceIndexActions(row: IndexWorkspaceRowState): IndexRowActionAvailability {
+  const { snapshot } = row;
+  // 缺摘要时 idle 和零计数不代表磁盘空；未明确返回占用或读取报错，不能据此挡住清理重试。
+  const neverIndexed = Boolean(
+    snapshot &&
+      !snapshot.ready &&
+      !snapshot.indexing &&
+      !snapshot.lastError &&
+      (snapshot.indexState ?? "idle") === "idle" &&
+      snapshot.lastIndexedAt === null &&
+      snapshot.fileCount === 0 &&
+      snapshot.indexBytes === 0,
+  );
+  return resolveIndexRowActions({
+    supportsIndexToggle: snapshot !== null && row.supportsIndexToggle,
+    supportsDelete: snapshot !== null && row.supportsDelete,
+    indexEnabled: snapshot?.indexEnabled !== false,
+    busy: row.pending !== undefined,
+    neverIndexed,
+  });
 }

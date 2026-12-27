@@ -1,112 +1,181 @@
-/**
- * 工作区索引状态胶囊（输入框底部状态条）—— **只读**状态。
- *
- * v3 契约（docs/specs/code-index-v3.md §2）：
- * - 胶囊不再触发 refresh，也不再为了读状态去调 `getStatus`：后者首次读取会开始建库，
- *   「打开工作区就在后台索引」必须消失。读面只走 `listIndexStatuses`（服务端保证零副作用）。
- * - 点击胶囊只做导航：把设置页切到 `contextEngine` 分区（唯一的索引管理入口）。
- * - 12s 低频轮询 + 窗口重新聚焦/恢复可见时补读；workspacePath 变化时重新订阅并丢弃旧快照。
- */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+/** 输入框只读索引胶囊：只向所属 Host 批读状态，点击仅打开唯一的索引管理页。 */
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { DatabaseIcon, RefreshCwIcon } from "lucide-react";
-import type { ContextStatusSnapshot } from "@zcode/shared";
+import { useShallow } from "zustand/react/shallow";
+import { isProxyMethodNotFoundError } from "@zcode/rpc";
+import { isContextVectorIndexing, resolveContextIndexState, type ContextStatusSnapshot } from "@zcode/shared";
 import { Button } from "@/components/ui/button.js";
+import {
+  matchIndexSnapshot,
+  resolveIndexTarget,
+  sameIndexRoute,
+  type IndexWorkspaceTarget,
+} from "@/context-engine-settings/contract.js";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
-import { useOptionalServices } from "@/hooks/useServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { setPendingSettingsSection } from "@/lib/settingsNavigation.js";
 import { logger } from "@/logger.js";
+import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
 import { useTabStoreApi } from "@/store/TabStoreProvider.js";
+import { useRemoteConversationAvailable } from "@/v4/RemoteConversationAvailability.js";
 
-/** 轮询下限 5s；12s 足以覆盖索引进度变化，又避免 composer 常驻造成额外压力。 */
 const INDEX_STATUS_POLL_INTERVAL_MS = 12_000;
+const READ_LABELS = {
+  offline: "remote.status.offline",
+  unsupported: "settings.contextEngine.index.readUnsupported",
+  loading: "common.loading",
+  failed: "status.index.unavailable",
+} as const;
 
-interface StatusDisposable {
-  dispose(): void;
+const STATE_LABELS = {
+  building: "status.index.indexing",
+  paused: "settings.contextEngine.index.state.paused",
+  error: "settings.contextEngine.index.state.error",
+} as const;
+
+interface WorkspaceIndexStatusCapsuleProps {
+  workspacePath: string;
+  worktreeCwd?: string;
+  workspaceIdentity?: string;
+  remoteSessionId?: string;
 }
 
-export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: string }) {
-  const services = useOptionalServices();
-  const service = services?.contextService ?? null;
-  const tabStoreApi = useTabStoreApi();
-  const { intl, locale } = useZCodeIntl();
-  const [snapshot, setSnapshot] = useState<ContextStatusSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const requestSequenceRef = useRef(0);
-  const mountedRef = useRef(true);
+function useWorkspaceIndexStatus({
+  workspacePath,
+  worktreeCwd,
+  workspaceIdentity,
+  remoteSessionId,
+}: WorkspaceIndexStatusCapsuleProps): ContextStatusSnapshot | keyof typeof READ_LABELS {
+  // 同路径可以同时出现在多个窗格，且断线时会话 Provider 仍会保留旧代理。只认本窗格目标与在册服务。
+  const available = useRemoteConversationAvailable();
+  const resolveTarget = useCallback(
+    (registry: ReturnType<typeof useRemoteWorkspaceSessionStore.getState>) => {
+      const base = registry.baseServices;
+      if (!available || !base || !workspacePath.trim()) return null;
+      const route = resolveIndexTarget({ workspacePath, worktreeCwd, workspaceIdentity, remoteSessionId }, base, registry);
+      // 同 session 重连时外层 accessor 和索引代理可能复用。冻结注册时的 agent 代理，
+      // 不从旧 attachment 反查可变的当前代，也不借用活动页签的代理。
+      const agent = route.attachment?.services.zcodeAgentService;
+      return { ...route, agent };
+    },
+    [available, workspacePath, worktreeCwd, workspaceIdentity, remoteSessionId],
+  );
+  const target = useRemoteWorkspaceSessionStore(useShallow(resolveTarget));
+  const [result, setResult] = useState<{
+    target: IndexWorkspaceTarget;
+    value: ContextStatusSnapshot | "unsupported" | "failed";
+  } | null>(null);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
-  const normalizedWorkspacePath = workspacePath.trim();
-  // 旧 Host 没有零副作用读面时宁可不显示胶囊，也不退回会触发建库的 getStatus。
-  const canReadStatus = typeof service?.listIndexStatuses === "function";
-
-  useEffect(() => {
-    if (!normalizedWorkspacePath || !service || !canReadStatus) {
-      setSnapshot(null);
-      setLoading(false);
-      return;
-    }
+    const service = target?.service;
+    if (!target || typeof service?.listIndexStatuses !== "function") return;
     let disposed = false;
-    let subscription: StatusDisposable | null = null;
-    setLoading(true);
+    // 聚焦补读可取代首读，但不能丢掉探测能力期间（包括同步订阅时）收到的有效推送。
+    let probe: { pushed?: ContextStatusSnapshot } | undefined = {};
+    let latestRead: { pushed: boolean } | undefined;
+    let subscription: { dispose(): void } | undefined;
+    const isCurrent = () => {
+      if (disposed) return false;
+      // 注册表换代早于 React 清理旧 effect，窗口聚焦与迟到推送都要复核原路由。
+      const current = resolveTarget(useRemoteWorkspaceSessionStore.getState());
+      return Boolean(current && current.agent === target.agent && sameIndexRoute(target, current));
+    };
+    if (!isCurrent()) return;
 
     const readStatus = async () => {
-      const sequence = ++requestSequenceRef.current;
+      if (!isCurrent()) return;
+      const read = { pushed: false };
+      latestRead = read;
+      let response: ContextStatusSnapshot | "failed" | undefined;
       try {
-        const next = await service.listIndexStatuses!([normalizedWorkspacePath]);
-        // 同一胶囊的并发请求只允许最新一次提交，避免旧 workspace/旧读取覆盖新状态。
-        if (!disposed && sequence === requestSequenceRef.current && mountedRef.current) {
-          setSnapshot(next[0] ?? null);
-          setLoading(false);
-        }
+        const statuses = await service.listIndexStatuses!([target.path], { startIndexing: false });
+        if (!isCurrent() || latestRead !== read) return;
+        response = statuses.find((item) => matchIndexSnapshot([target], item));
       } catch (cause) {
-        logger.debug("[workspace-index] 读取索引状态失败", {
-          workspacePath: normalizedWorkspacePath,
-          error: cause instanceof Error ? cause.message : String(cause),
-        });
-        if (mountedRef.current) setLoading(false);
+        if (!isCurrent()) return;
+        // 缺方法是当前连接代的能力结论，即使更新的补读或推送先到也要停止本代订阅和轮询。
+        if (isProxyMethodNotFoundError(cause, "listIndexStatuses")) {
+          setResult({ target, value: "unsupported" });
+          stop();
+          return;
+        }
+        if (latestRead !== read) return;
+        logger.debug("[workspace-index] 读取索引状态失败", { error: String(cause) });
+        response = "failed";
+      } finally {
+        if (latestRead === read) latestRead = undefined;
+      }
+      // 读后到达的推送优先；更早的暂存推送只在本次补读失败或缺行时采用。
+      if (!probe && read.pushed) return;
+      const value = probe?.pushed && (read.pushed || !response || response === "failed")
+        ? probe.pushed
+        : response;
+      probe = undefined;
+      if (value) {
+        setResult({ target, value });
+      } else {
+        // 缺失或归属冲突的快照不能清掉本代已有状态，也不能冒充「未启用」。
+        setResult((previous) =>
+          previous?.target === target ? previous : { target, value: "failed" },
+        );
       }
     };
 
-    // 先订阅再首读：Host 在读取期间发布的变更不能被丢失。
     try {
-      subscription =
-        service.onDidChangeStatus?.((next: ContextStatusSnapshot) => {
-          if (disposed || next.workspacePath !== normalizedWorkspacePath) return;
-          if (mountedRef.current) setSnapshot(next);
-        }) ?? null;
-    } catch (cause) {
-      logger.debug("[workspace-index] 订阅索引状态失败", {
-        error: cause instanceof Error ? cause.message : String(cause),
+      subscription = service.onDidChangeStatus?.((snapshot) => {
+        if (!isCurrent() || !matchIndexSnapshot([target], snapshot)) return;
+        // 旧 Host 可能有事件却没有只读批查。探测期间只暂存，不能先闪出错误的启用状态。
+        if (latestRead) latestRead.pushed = true;
+        if (probe) probe.pushed = snapshot;
+        else setResult({ target, value: snapshot });
       });
+    } catch (cause) {
+      logger.debug("[workspace-index] 订阅索引状态失败", { error: String(cause) });
     }
-    void readStatus();
-
-    const interval = window.setInterval(() => {
-      void readStatus();
-    }, INDEX_STATUS_POLL_INTERVAL_MS);
-    const handleWindowFocus = () => void readStatus();
+    const poll = () => void readStatus();
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") void readStatus();
+      if (document.visibilityState === "visible") poll();
     };
-    window.addEventListener("focus", handleWindowFocus);
+    // 慢线路一次读超过轮询周期时，不能每轮都作废尚未返回的读，否则胶囊会一直加载。
+    const interval = window.setInterval(() => {
+      if (!latestRead) poll();
+    }, INDEX_STATUS_POLL_INTERVAL_MS);
+    window.addEventListener("focus", poll);
     document.addEventListener("visibilitychange", handleVisibilityChange);
-
-    return () => {
+    function disposeSubscription() {
+      const currentSubscription = subscription;
+      subscription = undefined;
+      if (!currentSubscription) return;
+      try {
+        currentSubscription.dispose();
+      } catch (cause) {
+        // 旧 Host 的代理可能在断连后才执行 dispose；清理失败不能阻断胶囊的其他监听清理。
+        logger.debug("[workspace-index] 注销索引状态订阅失败", { error: String(cause) });
+      }
+    }
+    function stop() {
+      if (disposed) return;
       disposed = true;
       window.clearInterval(interval);
-      window.removeEventListener("focus", handleWindowFocus);
+      window.removeEventListener("focus", poll);
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-      subscription?.dispose();
-    };
-  }, [normalizedWorkspacePath, service, canReadStatus]);
+      disposeSubscription();
+    }
+    poll();
+    return stop;
+  }, [resolveTarget, target]);
+
+  if (!target?.service) return "offline";
+  if (typeof target.service.listIndexStatuses !== "function") return "unsupported";
+  // 切换路由的第一帧就隔离旧结果，不能等新 Host 返回才替换旧计数。
+  return result?.target === target ? result.value : "loading";
+}
+
+export function WorkspaceIndexStatusCapsule(props: WorkspaceIndexStatusCapsuleProps) {
+  const status = useWorkspaceIndexStatus(props);
+  const tabStoreApi = useTabStoreApi();
+  const { intl, locale } = useZCodeIntl();
+  const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
 
   const handleOpenSettings = useCallback(() => {
     // 唯一管理入口是设置页的 contextEngine 分区：写入一次性意图后打开设置 tab。
@@ -114,26 +183,31 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
     tabStoreApi.getState().openSettingsTab();
   }, [tabStoreApi]);
 
-  if (!normalizedWorkspacePath || !service || !canReadStatus) return null;
+  if (!props.workspacePath.trim()) return null;
 
-  const ready = snapshot?.ready === true;
-  const indexing = snapshot?.indexing === true;
-  // 索引默认关闭（v3 M4）：未启用时即便磁盘上还有旧计数也不能显示「就绪」，
-  // 否则用户会以为索引仍在持续更新。旧 Host 缺省 indexEnabled 时按已启用兼容。
-  const indexEnabled = snapshot?.indexEnabled !== false;
-  const busy = (loading && !snapshot) || indexing;
-  const statusLabel = !indexEnabled
-    ? intl.formatMessage({ id: "status.index.disabled" })
-    : (loading && !snapshot) || indexing
-      ? intl.formatMessage({ id: "status.index.indexing" })
-      : ready
-        ? intl.formatMessage(
-            { id: "status.index.readySummary" },
-            { count: numberFormatter.format(snapshot?.symbolCount ?? 0) },
-          )
-        : intl.formatMessage({ id: "status.index.unavailable" });
+  const snapshot = typeof status === "string" ? null : status;
+  // 关闭后可能保留旧计数和运行标记；离线、能力缺失或仍在读也不是「未启用」。
+  const indexEnabled = snapshot ? snapshot.indexEnabled !== false : undefined;
+  const state = snapshot && indexEnabled ? resolveContextIndexState(snapshot) : undefined;
+  const busy = status === "loading" || state === "building";
+  const statusLabel = typeof status === "string"
+    ? intl.formatMessage({ id: READ_LABELS[status] })
+    : !indexEnabled
+      ? intl.formatMessage({ id: "status.index.disabled" })
+      : state && state !== "idle"
+        ? intl.formatMessage({ id: STATE_LABELS[state] })
+        : status.ready
+          ? intl.formatMessage(
+              { id: "status.index.readySummary" },
+              { count: numberFormatter.format(status.symbolCount) },
+            )
+          : intl.formatMessage({ id: "settings.contextEngine.index.state.idle" });
   const lastIndexedAt = snapshot?.lastIndexedAt ?? null;
-  const tooltipTitle = [
+  const details = !snapshot || !indexEnabled ? [statusLabel] : [
+    ...(state !== "idle" || !snapshot.ready ? [statusLabel] : []),
+    ...(isContextVectorIndexing(snapshot)
+      ? [intl.formatMessage({ id: "settings.contextEngine.dashboard.vectorBackfilling" })]
+      : []),
     intl.formatMessage(
       { id: "status.index.files" },
       { count: numberFormatter.format(snapshot?.fileCount ?? 0) },
@@ -158,7 +232,7 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
           ),
         ]
       : []),
-    ...(snapshot?.cochangeEdgeCount
+    ...(snapshot.cochangeEdgeCount !== undefined
       ? [
           intl.formatMessage(
             { id: "status.index.cochange" },
@@ -166,15 +240,15 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
           ),
         ]
       : []),
-    ...(snapshot?.vectorEnabled || (snapshot?.vectorCount ?? 0) > 0
+    ...(snapshot.vectorCount !== undefined
       ? [
           intl.formatMessage(
             { id: "status.index.vectors" },
-            { count: numberFormatter.format(snapshot?.vectorCount ?? 0) },
+            { count: numberFormatter.format(snapshot.vectorCount) },
           ),
         ]
       : []),
-    ...(snapshot?.fileVectorCount
+    ...(snapshot.fileVectorCount !== undefined
       ? [
           intl.formatMessage(
             { id: "status.index.fileVectors" },
@@ -182,7 +256,7 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
           ),
         ]
       : []),
-    ...(snapshot?.fileSummaryCount
+    ...(snapshot.fileSummaryCount !== undefined
       ? [
           intl.formatMessage(
             { id: "status.index.fileSummaries" },
@@ -205,9 +279,8 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
           },
         )
       : intl.formatMessage({ id: "status.index.neverIndexed" }),
-    // 从「点击刷新索引」改为「点击打开管理页」：胶囊不再改数据，只导航。
-    intl.formatMessage({ id: "status.index.openSettingsHint" }),
-  ].join("\n");
+  ];
+  const tooltipTitle = [...details, intl.formatMessage({ id: "status.index.openSettingsHint" })].join("\n");
 
   return (
     <ControlHintTooltip title={tooltipTitle} collisionPadding={12} triggerClassName="shrink">
@@ -217,7 +290,7 @@ export function WorkspaceIndexStatusCapsule({ workspacePath }: { workspacePath: 
         size="sm"
         data-status-capsule="workspace-index"
         data-testid="workspace-index-status-capsule"
-        data-index-enabled={indexEnabled ? "true" : "false"}
+        data-index-enabled={indexEnabled === undefined ? undefined : String(indexEnabled)}
         aria-label={tooltipTitle}
         onClick={handleOpenSettings}
         className="relative grid h-8 min-w-min max-w-64 shrink grid-cols-[auto_minmax(0,1fr)] gap-1.5 rounded-full border-[0.5px] border-input-border bg-input bg-clip-border pl-2 pr-2.5 text-ui-base shadow-(--shadow-composer-soft)"

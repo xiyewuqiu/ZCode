@@ -55,6 +55,15 @@ const FIELD_LABEL = "text-ui-sm font-medium text-foreground";
 // SelectItem 的 ItemText 默认按内容收缩；撑满整行后状态才能靠右，长名称截断时不挤掉状态。
 const DEVICE_ITEM = "pr-8 *:[span]:last:min-w-0 *:[span]:last:flex-1";
 
+function CreationInsights(props: {
+  service: IProjectService;
+  hostId?: string;
+  roots: readonly string[];
+}) {
+  const view = useCreateProjectInsights({ ...props, enabled: true });
+  return <ProjectInsightsStrip view={view} />;
+}
+
 export function ProjectEditor({
   project,
   host,
@@ -85,7 +94,7 @@ export function ProjectEditor({
   devices?: ProjectDevice[];
   defaultDeviceId?: string;
   suspended?: boolean;
-  onBeforeSave?(hostId: string): Promise<void>;
+  onBeforeSave?(hostId: string, isCurrent: () => boolean): Promise<void>;
   onConnectDevice?(device: ProjectDevice): Promise<boolean>;
   onAddDevice?(selectDevice: (id: string) => Promise<void>): void;
   host?: RemoteProjectHost;
@@ -106,8 +115,6 @@ export function ProjectEditor({
   const hostId =
     project?.hostId ?? fixedFolder?.hostId ?? host?.id ?? (devices ? selectedDeviceId : undefined);
   const remote = Boolean(hostId && hostId !== "local");
-  // 创建后启用代码索引：只对本机创建开放，默认不勾。
-  const indexOnCreate = useProjectIndexOnCreate({ enabled: !remote });
   const msg = (id: string) => intl.formatMessage({ id: `project.${id}` });
   const [name, setName] = useState(
     project?.name ?? (fixedFolder ? getPathLeaf(fixedFolder.path) : ""),
@@ -123,6 +130,8 @@ export function ProjectEditor({
       initialRoots[0] ??
       "",
   );
+  const indexRoot = !project && (hostId ?? "local") === "local" ? primary || roots[0] : undefined;
+  const indexOnCreate = useProjectIndexOnCreate(indexRoot, service);
   const [existing, setExisting] = useState(false);
   const [legacyDeviceId, setLegacyDeviceId] = useState<string | null>(null);
   const existingButton = useRef<HTMLButtonElement>(null);
@@ -140,14 +149,6 @@ export function ProjectEditor({
   const acknowledgeBoundary = useRemoteBoundaryAcknowledgement();
   const epoch = useRef(0);
   const alive = useRef(true);
-  // 只读仓库画像：仅创建模式、不在目录浏览/已有项目页、且已选目录时读取；
-  // 防抖与请求失效都在 hook 内，迟到的结果不能覆盖新目录或新设备。
-  const insightView = useCreateProjectInsights({
-    service,
-    hostId,
-    roots,
-    enabled: !project && !browsing && !existing && !created,
-  });
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -281,16 +282,16 @@ export function ProjectEditor({
           remote && (devices || fixedFolder)
             ? await service.readTree({ hostId, includeDeleted: true })
             : undefined;
+        if (!canCommit()) return;
         if (tree?.legacySingleRoot) {
           setLegacyDeviceId(hostId!);
           throw new Error(msg("legacyUpgradeRequired"));
         }
-        const candidates = tree?.projects ?? projects;
-        if (!canCommit()) return;
-        const deleted = candidates.find(
+        // 未传 hostId 表示本机，不是任意设备；同一路径的远端墓碑不能触发本机恢复。
+        const deleted = (tree?.projects ?? projects).find(
           (candidate) =>
             candidate.deleted &&
-            (!hostId || candidate.hostId === hostId) &&
+            (candidate.hostId ?? "local") === (hostId ?? "local") &&
             candidate.roots.length === roots.length &&
             candidate.roots.every((root) => roots.includes(root.rootPath)),
         );
@@ -337,7 +338,8 @@ export function ProjectEditor({
         });
         if (!accepted || !canCommit()) return;
       }
-      await onBeforeSave?.(hostId ?? "local");
+      // 远端登记成员本身也会写入口，查询成员期间隐藏或作废的表单不能继续写。
+      await onBeforeSave?.(hostId ?? "local", canCommit);
       if (!canCommit()) return;
       const saved = await service.saveProject({
         ...(hostId ? { hostId } : {}),
@@ -349,8 +351,8 @@ export function ProjectEditor({
         ...(primary ? { primaryRoot: primary } : {}),
       });
       if (!alive.current) return;
-      // 勾选了「创建后启用代码索引」时在这里触发：fire-and-forget，不阻塞关闭、不改保存结果。
-      if (!project) indexOnCreate.requestEnable(saved);
+      // 只随本次新建成功发一次；恢复、编辑和上方 created 登记重试都不能重放启用命令。
+      if (indexRoot && !restoreProject && indexOnCreate.checked) void indexOnCreate.requestEnable(saved);
       // 远端创建与本机入口登记分两步；登记失败重试必须复用已创建的项目，不能再生成一个 ID。
       if (!project) setCreated(saved);
       // 外层聊天可能已换代；保留已保存结果，但不继续登记、导航或关闭新流程。
@@ -689,16 +691,15 @@ export function ProjectEditor({
                     ) : null}
                   </div>
                 </fieldset>
-                {/*
-                只读仓库画像 + 创建后启用索引（Tier 2）：Host 说不知道就不显示——旧对端返回 null、
-                读取失败也只是少一行，不报错、不在客户端自己扫盘。
-              */}
-                {!project ? <ProjectInsightsStrip view={insightView} /> : null}
+                {/* 仓库画像随请求换代，目录切换只隐藏旧画像，不重挂表单或重置其他字段。 */}
+                {!project && !existing && !created && !suspended && roots.length > 0 ? (
+                  <CreationInsights service={service} hostId={hostId} roots={roots} />
+                ) : null}
                 {/*
                 创建后启用索引：只对本机可见。远程项目的工作区归远端 Host，控制端不该代它写开关。
                 默认不勾，也不因为仓库大小自动勾——提示只改颜色，不改默认值。
               */}
-                {!project && !remote && roots.length > 0 ? (
+                {indexOnCreate.available ? (
                   <ProjectIndexOnCreateToggle
                     checked={indexOnCreate.checked}
                     disabled={busy || Boolean(created)}

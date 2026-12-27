@@ -95,6 +95,7 @@ import {
   mapViolations,
   mintActorSessionId,
   reportTurnObservations,
+  reportTurnStats,
   schemaEpilogue,
   toWorkflowError,
 } from "./workflow-driver-helpers.js";
@@ -123,8 +124,8 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
   private readonly qidToSession = new Map<string, SessionState>();
   /** per-run 单调的升级序号；qid 的第二段。与 runId 一起构成无碰撞的 id。 */
   private escalationSeq = 0;
-  /** dispose 幂等门（引擎契约是恰好一次，但门在这里更便宜也更稳）。 */
-  private disposed = false;
+  /** 停止先封住新工作，但引擎仍需逐个 cancelAsk，最后才由 dispose 释放会话。 */
+  private phase: "open" | "stopping" | "disposed" = "open";
   /** 本 run 对治理器 cap 变化的订阅（run 级一次，dispose 时退订）。 */
   private readonly concurrencyUnsubscribe?: () => void;
   /**
@@ -168,14 +169,25 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
       deps,
       sessions: this.sessions,
       qidToSession: this.qidToSession,
+      ownsExecution: () => this.canStartWork(),
       nextEscalationSeq: () => ++this.escalationSeq,
       record: (event) => this.record(event),
     };
-    this.submitHost = { sessions: this.sessions, sink };
+    this.submitHost = {
+      sessions: this.sessions,
+      sink,
+      ownsExecution: () => this.canStartWork(),
+    };
     this.modelFailureHost = {
       deps,
       sink,
-      isDisposed: () => this.disposed,
+      canStartWork: () => this.canStartWork(),
+      stopRun: (error) => {
+        // stopRun 同步逐个 cancel、同步发事件。首个 abort/结算的监听器能重入仍未轮到的
+        // 兄弟端口；先关闭准入，避免迟到 submit 把兄弟抢先结算为 ok 或另挂一个升级问题。
+        this.phase = "stopping";
+        sink.stopRun(error);
+      },
       runTurn: (state, instance, input, epilogueStart) =>
         this.runTurn(state, instance, input, epilogueStart),
     };
@@ -206,7 +218,7 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
     persona: PersonaSpec,
     seed?: ActorSessionSeed,
   ): Promise<SessionRef> {
-    if (this.disposed) return Promise.reject(new Error("Workflow driver is closed"));
+    if (!this.canStartWork()) return Promise.reject(new Error("Workflow driver is closed"));
     const creation = this.createOwnedActorSession(actor, persona, seed);
     // 工厂异步持久化时 dispose 也必须看得见它，避免新 actor 落在关闭快照之外。
     this.quiescence.trackRelease(
@@ -346,6 +358,7 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
   }
 
   startAsk(session: SessionRef, instance: InstanceRef, message: AskMessage): void {
+    if (this.disposed || !this.ownsExecution()) return;
     const state = this.sessions.get(session.id);
     if (state === undefined) {
       // 理论不会发生（引擎先建会话再 ask）；归一成 DriverError 上报而非静默。
@@ -355,8 +368,24 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
       );
       return;
     }
-    // 上一个 ask 若在异常路径上留下了停驻项（turn 被 abort 之外的方式打断），在这里一并撤下：
-    // 新的 ask 一旦开跑，那些问题就再也不会有人读答案了，留在注册表里只会让快照说谎。
+    // submit 被接受即释放调度席位，但旧 turn 还在使用同一个 runtime、工具计数和转录。
+    // 先登记新实例以便 cancelAsk 撤回，只串行化同一会话的交接，不阻塞其他 actor 或 run 停止。
+    if (state.currentInstance) this.instanceToSession.delete(refToString(state.currentInstance));
+    const key = refToString(instance);
+    this.instanceToSession.set(key, state);
+    if (state.accepted && state.turn) {
+      const pending = () => this.instanceToSession.get(key) === state && this.ownsExecution();
+      void state.turn.then(() => {
+        if (pending()) this.beginAsk(state, instance, message);
+      }).catch((error: unknown) => {
+        if (pending()) this.sink.askFailed(instance, toWorkflowError(error));
+      });
+      return;
+    }
+    this.beginAsk(state, instance, message);
+  }
+
+  private beginAsk(state: SessionState, instance: InstanceRef, message: AskMessage): void {
     this.withdrawEscalations(state);
     state.currentInstance = instance;
     state.currentTyped = message.typed;
@@ -376,7 +405,6 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
     state.transientAttempts = 0;
     state.cancelRedrive?.();
     state.cancelRedrive = undefined;
-    this.instanceToSession.set(refToString(instance), state);
 
     // 质量尾注对 typed / untyped 一视同仁；schema 尾注只有 typed 有。两段都在 scheduler 算完
     // inputHash 之后追加，所以不进缓存身份。
@@ -399,11 +427,13 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
 
   respondToSubmit(instance: InstanceRef, verdict: EngineSubmitVerdict): void {
     const state = this.instanceToSession.get(refToString(instance));
-    if (state === undefined) return;
+    if (state === undefined || state.cancelled || state.accepted) return;
     switch (verdict.kind) {
       case "accept": {
         // 标记 accept：该 ask 的 turn resolve 时不再上报 askTurnEnded（引擎已 settleOk）。
+        // 同一个 turn 还可能有并行停驻的问题；裁决后不会再有 cancelAsk 来替它们解挂。
         state.accepted = true;
+        this.withdrawEscalations(state);
         const deferred = state.pendingSubmit;
         state.pendingSubmit = undefined;
         deferred?.resolve({ accept: true });
@@ -426,8 +456,12 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
   }
 
   cancelAsk(instance: InstanceRef): void {
-    const state = this.instanceToSession.get(refToString(instance));
+    const key = refToString(instance);
+    const state = this.instanceToSession.get(key);
     if (state === undefined) return;
+    // 等上一问收尾时，新实例还没有在飞请求；撤销交接即可，不能 abort 已接受的上一问。
+    this.instanceToSession.delete(key);
+    if (state.cancelled || state.accepted) return;
     // 引擎主动取消（repair/nudge 预算耗尽、run 取消/失败）：中止在飞 turn，并解开可能挂起的 submit
     // deferred，避免 handler 永久阻塞；标记 cancelled 使 turn reject 不再上报 askFailed。
     state.cancelled = true;
@@ -543,15 +577,29 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
       );
   }
 
-  private onTurnResolved(state: SessionState, instance: InstanceRef, result: TurnResult): void {
-    // 一次 turn 解析的两条回报（进度先于用量），顺序与载荷都在 reportTurnObservations 里。
-    reportTurnObservations(this.sink, state, instance, result);
+  // 转录计数也是本轮收尾的一部分。把 promise 交还 state.turn，释放账本才能等到回写完成或被取消；
+  // 引擎的 stop / dispose 仍同步返回，不需要等存储或 provider。
+  private onTurnResolved(
+    state: SessionState,
+    instance: InstanceRef,
+    result: TurnResult,
+  ): void | Promise<void> {
+    // resume 复用同一 runId 和实例坐标，旧 driver 即使在收尾也不能再写回。
+    if (!this.ownsExecution() || !this.isCurrentInstance(state, instance) || state.cancelled) return;
+    if (state.accepted) {
+      // accept 已结算节点；同一会话的下一问等本轮收尾后才接管计数和转录。
+      reportTurnStats(this.sink, state, instance, result);
+    } else {
+      if (this.disposed) return;
+      reportTurnObservations(this.sink, state, instance, result);
+      // 进度和用量的观察者都能同步发起取消，不能继续驱动 nudge / 计数。
+      if (state.cancelled || this.disposed || !this.ownsExecution()) return;
+    }
     if (this.deps.actorTranscriptStore === undefined) {
-      // 无转录存取面：原样的同步路径，一个 await 都不多欠（边界记账整体缺席，见 deps 字段注释）。
       this.reportTurnOutcome(state, instance, result);
       return;
     }
-    void this.settleExchange(state, instance, result);
+    return this.settleExchange(state, instance, result);
   }
 
   /**
@@ -586,23 +634,41 @@ class AgentRuntimeWorkflowDriver implements WorkflowDriver {
     result: TurnResult,
   ): Promise<void> {
     const boundary = await countSessionTranscript(this.deps, state, instance);
+    // 等待计数期间，兄弟 ask 的 ProviderStop 会取消本实例，却不会立即更换 owner 或实例坐标。
+    // 此时节点仍为 running，留给 resume 重派；不能再报终局或补写一次已完成交换的边界。
+    if (state.cancelled || !this.ownsExecution() || !this.isCurrentInstance(state, instance)) return;
     const ended = this.reportTurnOutcome(state, instance, result);
-    if (!ended || boundary === undefined) return;
+    if (!ended || boundary === undefined || !this.ownsExecution()) return;
     journalAskMessageBoundary(this.deps, state, instance, boundary);
   }
 
   private onTurnRejected(state: SessionState, instance: InstanceRef, error: unknown): void {
-    // turn 死了就没有人再读工具结果了：停驻中的升级问答必须一并撤下，否则它们会永远留在
-    // 快照的 pendingQuestions 里，请主代理去回答一个没有听众的问题。
+    // submit 接受即是该节点的终局。之后 turn 收尾失败不能再触发 ProviderStop、重驱或节点失败，
+    // 否则一个已完成的 ask 会取消仍在工作的兄弟。resume 后还须核对执行归属而非只比较坐标。
+    if (
+      this.disposed ||
+      !this.ownsExecution() ||
+      !this.isCurrentInstance(state, instance) ||
+      state.accepted ||
+      state.cancelled
+    ) return;
     this.withdrawEscalations(state);
-    if (state.cancelled || isTurnCancelled(error)) {
-      // 引擎发起的取消（abort）：引擎已结算该 ask，driver 不重复上报。
-      return;
-    }
+    if (isTurnCancelled(error) && state.abortController?.signal.aborted) return;
     // 模型侧错误的收容住在 workflow-driver-model-failure.ts（策略表判 stop / context_exceeded /
     // 瞬态重驱）；不是模型层错误才是 driver 侧失败。
     if (handleModelTurnFailure(this.modelFailureHost, state, instance, error)) return;
     this.sink.askFailed(instance, toWorkflowError(error));
+  }
+
+  /** 当前 driver 是否仍是 run 注册表里这次执行的 owner。独立 harness 未接线时默认拥有。 */
+  private ownsExecution(): boolean {
+    return this.deps.ownsExecution?.() ?? true;
+  }
+
+  /** 历史 instance 只用于迟到观察回填，任何会驱动状态的动作都必须命中当前 ask。 */
+  private isCurrentInstance(state: SessionState, instance: InstanceRef): boolean {
+    const current = state.currentInstance;
+    return current !== undefined && refToString(current) === refToString(instance);
   }
 
   // ——————————————————————————————— 内部：升级问答桥接 ———————————————————————————————

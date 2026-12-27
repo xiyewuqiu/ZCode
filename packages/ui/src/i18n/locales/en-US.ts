@@ -3711,6 +3711,8 @@ const enUS: Record<string, string> = {
   "chat.history.loadOlderMessages": "Load earlier messages",
   "chat.pendingCommand.discarded":
     "An input submitted before the CLI restarted did not reach the conversation. Confirm whether to send it again.",
+  "chat.pendingCommand.outcomeUnknown":
+    "The outcome is unknown. Check whether the action completed before retrying. Do not resend automatically.",
   "chat.pendingCommand.resend": "Send again",
   "chat.pendingCommand.dismiss": "Later",
   "chat.runtimeExit.outOfMemory":
@@ -4726,7 +4728,7 @@ const enUS: Record<string, string> = {
   "settings.contextEngine.dashboard.ready": "Ready",
   "settings.contextEngine.dashboard.idle": "Idle",
   "settings.contextEngine.dashboard.vectorBadge": "Vectors active",
-  "settings.contextEngine.dashboard.vectorBackfilling": "Embedding chunks {percent}%",
+  "settings.contextEngine.dashboard.vectorBackfilling": "Updating vectors and summaries",
   "settings.contextEngine.dashboard.rerankBadge": "Rerank active",
   "settings.contextEngine.dashboard.rebuild": "Rebuild index",
   "settings.contextEngine.dashboard.files": "Indexed files",
@@ -4736,13 +4738,15 @@ const enUS: Record<string, string> = {
   "settings.contextEngine.dashboard.vectors": "Vector entries",
   "settings.contextEngine.dashboard.vectorBreakdown": "{files} files · {chunks} chunks",
   "settings.contextEngine.dashboard.cochange": "Git co-change edges",
-  "settings.contextEngine.dashboard.gitLineage": "SQLite WAL v2 · {count} Git commits indexed",
+  "settings.contextEngine.dashboard.gitLineage": "Git commits indexed: {count}",
+  "settings.contextEngine.dashboard.gitLineageIndexing": "Indexing Git history · {count} commits indexed",
   "settings.contextEngine.dashboard.lastUpdated": "Last updated: {time}",
-  "settings.contextEngine.dashboard.never": "Not indexed yet",
+  "settings.contextEngine.dashboard.never": "No timestamp available",
   "settings.contextEngine.section.index": "Workspace Code Index",
   "settings.contextEngine.index.title": "All workspaces",
-  "settings.contextEngine.index.readUnsupported":
-    "This host does not support read-only index status. Listing workspaces is disabled to avoid starting an index by accident.",
+  "settings.contextEngine.index.readUnsupported": "This device does not support read-only index status.",
+  "settings.contextEngine.index.actionFailed": "Index action failed.",
+  "settings.contextEngine.index.actionUnsupported": "This device does not support this index action.",
   "settings.contextEngine.index.readFailed": "Failed to read index status. Retrying in the background.",
   "settings.contextEngine.index.enableHint":
     "The code index is off by default. Enable it only for large repositories (10k+ files); Grep is enough for small ones.",
@@ -4754,7 +4758,9 @@ const enUS: Record<string, string> = {
     "Stop indexing and file watching for this workspace. The index on disk is kept.",
   "settings.contextEngine.index.disabledRowHint":
     "Index is off for this workspace. Nothing is scanned or built until you enable it.",
-  "settings.contextEngine.index.state.idle": "Not built",
+  "settings.contextEngine.index.state.idle": "Not ready",
+  "settings.contextEngine.index.summary.unread":
+    "Workspaces with unknown status: {count}. These are not counted as enabled or off.",
   "settings.contextEngine.index.state.building": "Indexing",
   "settings.contextEngine.index.state.paused": "Paused",
   "settings.contextEngine.index.state.error": "Failed",
@@ -4794,7 +4800,7 @@ const enUS: Record<string, string> = {
   "settings.contextEngine.index.deleteDescription":
     "Delete the code index of {workspace}. Search, symbol graph and Git co-change data for this workspace will be removed from disk.",
   "settings.contextEngine.index.deleteNote":
-    "The workspace files are not touched. The index can be rebuilt, but a full rebuild can take minutes on large repositories.",
+    "Indexing will be off. Your workspace files will not be changed. Rebuilding the index can take several minutes for a large repository.",
   "settings.contextEngine.index.deleteType": "Type {word} to confirm",
   "settings.contextEngine.index.deleteWord": "DELETE",
   "settings.contextEngine.index.deleteCancel": "Cancel",
@@ -6987,6 +6993,18 @@ const enUS: Record<string, string> = {
   "chat.contextUsageDescription":
     "Prompt text, tool calls, and responses all share this context window.",
   "chat.contextUsage.cacheHitRate": "Average cache hit rate",
+  "chat.contextUsage.cacheObservation.title": "Latest request cache",
+  "chat.contextUsage.cacheObservation.estimatedPrefix": "Cacheable prefix (estimated)",
+  "chat.contextUsage.cacheObservation.reportedRead": "Cache read (reported)",
+  "chat.contextUsage.cacheObservation.reportedWrite": "Cache write (reported)",
+  "chat.contextUsage.cacheObservation.missing": "Not reported",
+  "chat.contextUsage.cacheObservation.baseline":
+    "First observation or reset baseline. No earlier request to compare.",
+  "chat.contextUsage.cacheObservation.changed":
+    "The cacheable prefix changed and may need rebuilding.",
+  "chat.contextUsage.cacheObservation.cold":
+    "First observation or prefix change. The cache may need rebuilding.",
+  "chat.contextUsage.cacheObservation.miss": "Same prefix, but no cached tokens were read.",
   "chat.contextUsage.breakdown": "Context sources",
   "chat.contextUsage.breakdown.messages": "Messages",
   "chat.contextUsage.breakdown.systemPrompt": "System prompt",
@@ -8186,7 +8204,19 @@ const enUS: Record<string, string> = {
   "chat.slash.emptyUnavailable":
     "No slash commands have been broadcast for the current ZCode Agent session",
   "chat.slash.emptyResults": "No matching slash commands",
+  "chat.subagent.teamOwnership": "Team task {taskId} · Assigned tasks: {count}",
+  "chat.subagent.teamHistory": "Past team task {taskId} · Previously assigned tasks: {count}",
+  "chat.pendingCommand.resendFailed": "Couldn’t confirm that your message was sent again. Check the conversation before retrying.",
   // Errors
+  "chat.sessionAccess.checking": "Checking session access…",
+  "chat.sessionAccess.readonly": "Another window controls this session. You can view it here.",
+  "chat.sessionAccess.takeover": "Take control",
+  "chat.sessionAccess.takingOver": "Requesting control…",
+  "chat.sessionAccess.failed":
+    "Couldn’t take control. This session is still read-only. Try again when the other window is closed and the task is idle.",
+  "chat.sessionAccess.reconnecting": "Reconnecting to the session. Editing is temporarily disabled.",
+  "chat.sessionAccess.disconnected": "Session disconnected. Reconnect to see the latest messages and check access.",
+  "chat.sessionAccess.unavailable": "Can’t verify session access. This session is read-only.",
   "chat.error.connectionLost": "Connection to agent lost",
   "chat.error.runtimeRecycledReconnectFailed":
     "The ZCode agent runtime was recycled and reconnecting failed",

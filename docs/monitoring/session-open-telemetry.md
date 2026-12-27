@@ -1,8 +1,28 @@
 # Session 首次打开 ARMS 埋点
 
-## 目标
+> **口径区分（2026-12-26）**：下文 ARMS 逻辑打开是目标合同，不能据此认定当前构建已有 ARMS 上报。
+> [Desktop Renderer 本地采样](../performance/startup-stages.md#6-desktop-renderer-本地采样) 的 `sessionAttach` 只测实际 `subscribeConversationV4` 调用到 ACK 或拒绝；不包含 pane acquire、握手、首个投影应用或 paint，不能作为 `total_ms`。复用投影而不发 RPC 时没有新样本。只提取 ACK 中允许的分段，不上报 session、路径、正文或错误原文。
 
-记录桌面端 Renderer 从 pane acquire 一个已有 session，到首个权威 snapshot 完成渲染并可以输入之间的关键耗时，区分 Renderer、Window Host、CLI runtime 和历史 session 恢复阶段。当前实现把 pane acquire 作为 Renderer 可观测起点；用户原始鼠标事件尚未进入这条统一链路。
+## Desktop Renderer 本地挂接生命周期
+
+```text
+文档观测器 → 每个 SDK 连接复用一个代理 → 前台实际调用 → 唯一在途令牌 → ACK / 失败 → 终态序号
+                                             └→ 换代 / 过期 / 容量淘汰 / pagehide → 丢弃
+```
+
+- 窗口入口只消费一次消息。本地服务未准入时，同一 remote session 的候选端口只保留 Main 最后一次投递，换代关闭旧候选，释放消息按 session 与 attachment 精确匹配；不同 session 不合并。当前已登记的同代重复投递不重建连接，不重发 ready。新代仍由原 store 换绑并在登记后确认，不按路径去重。
+- 同一物理连接内以 `workspaceIdentity?.trim() || workspacePath`、`remoteSessionId` 和会话区分目标。显式后台调用不参与。前台新调用替代同目标的旧在途观测；已结算后的真实重试仍是新 RPC。不会按可复用的订阅号合并，也不因重复读取或代理重装多记一次。
+- 连接关闭或换绑、目标会话 `stopping` 或 `faulted`，作废对应在途观测。沿用 UI 订阅代际：`unavailable(N)` 立即作废旧请求；此后触发拉起的请求不因配套的 `available(N+1) → restarted(N+1)` 再次失效。没有先行失联的独立重启仍作废旧请求。多个既有监听收到同代通知时仅处理一次，有代号的过期通知不回滚。每条物理连接最多暂存 64 个工作区的最近代际，不写入快照，不额外订阅。
+- 文档最多保留 64 条在途观测，超量淘汰最早者；单条最多观察 5 分钟。挂接跟踪只为有在途请求的连接各保留一个关闭监听，文档共用一个按最早期限唤醒的计时器。清空或卸载即释放；计时器被节流时，结算回调仍按实际时钟判期。失效只释放观测，不取消业务 RPC、不补失败或超时耗时；未结算的观测不占终态序号。
+- `durationMs` 从实际调用前到本地收到结果按单调时钟测量。基础 ACK 合法才记 `ack` 和 `snapshot` / `resume`；单独校验可选 `openTiming` v1，仅保留协议白名单中的耗时、行数与状态枚举，缺失或非法就省略，不从总耗时反推分项。仅 `cliProcessState=spawned` 允许记录 `cliBootstrapMs`；进程复用、会话冷暖、ACK 模式和窗口是否首载彼此独立。同步抛错、拒绝或无效 ACK 只记 `failed`，调用方仍收到原始 Promise 或异常。快照仅含这些信息、`local` / `remote` 和递增序号，不写日志、不发网络报告。
+
+手工验收（待执行）：本地服务前先投 A、再投同 session 的 B、再释放 A，确认只登记 B，重复 B 不换代，另一 session 独立保留；同一连接并发多个目标时只装一个挂接关闭监听，最后一个结算后释放，跨连接只有一个到期计时器。覆盖同路径多远端、重复安装、重启后复用订阅号、新请求先完成、关闭后旧请求拒绝；无效 timing、无效 ACK、同步异常；长期不结算、连续超过 64 次挂接、重复读取和卸载后迟到回调均不重计或泄露正文及凭据。
+
+重挂验收（待执行）：旧订阅未决 → 多监听收到失联 → 新订阅拉起下一代 → 可用、重启及旧代失联交错 → 仅记新 ACK；独立重启、目标 `faulted` 之后的旧 ACK 均不入样，其他会话不受单会话失效影响。组合 `reused + cold`、`spawned + warm` 和缺失进程状态，确认不跨请求补启动耗时、不修改原 ACK。
+
+## ARMS 目标
+
+记录桌面端 Renderer 从 pane acquire 一个已有 session，到首个权威 snapshot 完成渲染并可以输入之间的关键耗时，区分 Renderer、Window Host、CLI runtime 和历史 session 恢复阶段。目标以 pane acquire 作为 Renderer 可观测起点；用户原始鼠标事件不在这条链路中。
 
 本方案只增加两条 ARMS Custom Event：
 
@@ -90,8 +110,8 @@ R8 interactive_ready
 
 `openTiming` 只允许出现在 `v4/conversation/subscribe` ACK，不进入 sessions-index、workspace-config、resync 或 conversation snapshot：
 
-- Host：`hostPrepareMs`、`providerRegistrySyncMs`、`taskMetaReadMs`、`cliRequestMs`；这些 timing 现在全部映射到最终 ARMS result 的 snake_case 字段。
-- CLI：`cliBootstrapMs`（新进程）、`cliSessionRestoreMs`、`initialFrameEncodeMs`；这些 timing 现在全部映射到最终 ARMS result 的 snake_case 字段。
+- Host：`hostPrepareMs`、`providerRegistrySyncMs`、`taskMetaReadMs`、`cliRequestMs`；目标为映射到 ARMS result 的同名 snake_case 字段，不代表已发送。
+- CLI：`cliSessionRestoreMs`（history-first 分支为 `historyReadyMs`）、`initialFrameEncodeMs`。`cliBootstrapMs` 由 Host 在新进程分支测量；这些字段以实际 ACK 为准，不将历史就绪解释为完整恢复。
 - Renderer：`rendererPrepareMs`、`initialFrameTransportMs`、`rendererSnapshotApplyMs` 由 Renderer 本地 monotonic clock 计算，`reactRenderMs` 用 snapshot apply 到 React commit 的时间计算，再映射到 ARMS result。
 - CLI 同时返回 `sessionRuntimeState` 和 `snapshotRowCount`；`cliProcessState` 由 Host 根据 runtime 是否复用补齐。
 - `plugin/skill/memory/history` 的更细阶段不逐条发 ARMS；如果线上核心阶段异常，再通过已有 CLI/Host debug/trace 做第二层诊断，避免把每个 session 放大成多条事件。

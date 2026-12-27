@@ -1,0 +1,413 @@
+import { randomUUID } from "node:crypto";
+import {
+  EXTERNAL_API_CAPABILITIES as capability,
+  EXTERNAL_API_ERROR_CODES,
+  EXTERNAL_API_METHODS as method,
+  EXTERNAL_API_PROTOCOL_VERSION,
+  externalApiErrorMessageSchema,
+  externalApiEventsReadResultSchema,
+  externalApiHelloAckMessageSchema,
+  externalApiHelloMessageSchema,
+  externalApiInputSendParamsSchema,
+  externalApiInputSendResultSchema,
+  externalApiRequestMessageSchema,
+  externalApiResponseMessageSchema,
+  externalApiSessionsCreateParamsSchema,
+  externalApiSessionsCreateResultSchema,
+  externalApiSessionsListResultSchema,
+  externalApiSessionsReadParamsSchema,
+  externalApiSessionsReadResultSchema,
+  isAuxiliarySessionKind,
+  isReadonlyAgentSessionKind,
+  uuidv7,
+  type ExternalApiMethod,
+  type ExternalApiSessionSummary,
+  type ExternalApiSessionsReadResult,
+  type ExternalApiWorkspaceTarget,
+} from "@zcode/shared";
+import type { TerminalServiceEnvironment } from "../env.js";
+
+const DEFAULT_PORT = 3031;
+const MAX_PORT = 65_535;
+const REQUEST_TIMEOUT_MS = 30_000;
+const CONNECTION_HEADER = "x-zcode-external-connection-id";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1"]);
+const KNOWN_ERRORS = new Set<string>(Object.values(EXTERNAL_API_ERROR_CODES));
+const PAGE_SIZE = 100;
+const EVENT_GAP = "Service event gap or conflicting identity; attach again to refresh the snapshot.";
+const INVALID_RESPONSE = "Invalid or mismatched External API response.";
+const sessionIdSchema = externalApiSessionsReadParamsSchema.shape.sessionId.refine(
+  (id) => !/[\s\p{Cc}]/u.test(id),
+);
+
+// stable-external-api §4 的可选 v1 能力尚未收入 shared 常量；只复用公开 schema，
+// 不跨包导入 server 实现。握手未启用的扩展绝不调用。
+const RESUME = "sessions/resume";
+const COMMAND_READ = "commands/read";
+const RESUME_CAPABILITY = "sessions.resume";
+const COMMAND_READ_CAPABILITY = "commands.read";
+const counter = externalApiSessionsReadResultSchema.shape.projection.shape.turnCount;
+const resumeSchema = externalApiSessionsReadResultSchema.extend({
+  // 仅校验服务发来的不透明标识，不能从工作区或裸 seq 自行构造；旧版恢复扩展没有此字段。
+  eventEpoch: externalApiHelloAckMessageSchema.shape.connectionId.regex(/^[a-f0-9]{64}$/u).optional(),
+  eventSeq: counter.max(Number.MAX_SAFE_INTEGER),
+  stateRevision: counter,
+  activeTurnId: externalApiSessionsReadParamsSchema.shape.sessionId.optional(),
+});
+const lookupSchema = externalApiInputSendResultSchema.omit({ message: true }).extend({
+  commandId: externalApiInputSendResultSchema.shape.inputId,
+  sessionId: externalApiInputSendResultSchema.shape.sessionId.optional(),
+  inputId: externalApiInputSendResultSchema.shape.inputId.optional(),
+});
+
+export type TerminalClient = Awaited<ReturnType<typeof connectTerminal>>;
+
+/** 每次绑定独占；后续 sessions/read 没有代际字段，不能用刷新投影覆盖这组游标。 */
+export interface TerminalEventCursor {
+  readonly sessionId: string;
+  readonly eventEpoch?: string;
+  readonly watermark: number;
+  afterSeq: number;
+  readonly recent: Map<number, string>;
+}
+
+interface ConnectionOptions {
+  service: TerminalServiceEnvironment;
+  workspace: ExternalApiWorkspaceTarget;
+  readOnly: boolean;
+  canCreate: boolean;
+  interactive: boolean;
+  version: string;
+  signal: AbortSignal;
+  fetcher?: typeof fetch;
+}
+
+/** 仅本地构造的安全诊断可以交给终端；不回显 transport、服务端消息或原始响应。 */
+export class ServiceFailure extends Error {}
+class RequestDenied extends ServiceFailure {}
+class AdmissionDenied extends ServiceFailure {}
+
+export function terminalError(error: unknown): string {
+  return error instanceof ServiceFailure ? error.message : "Service disconnected; attach again to inspect the session.";
+}
+
+export function unknownOutcome(commandId: string): string {
+  return `Service outcome unknown (${commandId}). Verify on the original service before sending again.`;
+}
+
+/** 不探测端口、不接受 URL：启动环境携带 bearer，不能跟随重定向将它交给另一来源。 */
+function endpoint({ token, host, port }: TerminalServiceEnvironment) {
+  const hostname = host?.trim().toLowerCase() ?? "127.0.0.1";
+  const raw = port?.trim() ?? String(DEFAULT_PORT);
+  if (!token?.trim()) throw new ServiceFailure("Service requires ZCODE_EXTERNAL_API_TOKEN.");
+  if (!LOOPBACK_HOSTS.has(hostname) || !/^\d+$/u.test(raw) || Number(raw) < 1 || Number(raw) > MAX_PORT) {
+    throw new ServiceFailure("External API requires a loopback host and a valid port.");
+  }
+  return {
+    origin: `http://${hostname === "::1" ? "[::1]" : hostname}:${Number(raw)}`,
+    authorization: `Bearer ${token.trim()}`,
+  };
+}
+
+// HTTP 层先鉴权、检查连接与请求大小，再解析 RPC，因此这些前置拒绝可以没有请求 id。
+// 其他错误必须关联当前请求；仅靠状态码或未关联的错误正文不能判定命令没有递交。
+function rejectedBeforeDispatch(code: string, status: number, matched: boolean) {
+  switch (code) {
+    case EXTERNAL_API_ERROR_CODES.unauthorized: return status === 401;
+    case EXTERNAL_API_ERROR_CODES.connectionNotFound:
+    case EXTERNAL_API_ERROR_CODES.connectionExpired: return status === 400;
+    case EXTERNAL_API_ERROR_CODES.payloadTooLarge: return status === 413;
+    case EXTERNAL_API_ERROR_CODES.workspaceForbidden:
+    case EXTERNAL_API_ERROR_CODES.capabilityUnavailable: return matched && status === 403;
+    case EXTERNAL_API_ERROR_CODES.methodNotFound: return matched && status === 404;
+    case EXTERNAL_API_ERROR_CODES.invalidRequest: return matched && status === 400;
+    default: return false;
+  }
+}
+
+export async function connectTerminal(options: ConnectionOptions) {
+  const { workspace, signal, fetcher = fetch } = options;
+  const { origin, authorization } = endpoint(options.service);
+  const requested: string[] = [capability.sessionsRead, RESUME_CAPABILITY];
+  if (options.interactive) requested.push(capability.eventsRead);
+  if (!options.readOnly) {
+    requested.push(capability.inputWrite, COMMAND_READ_CAPABILITY);
+    if (options.canCreate) requested.push(capability.sessionsWrite);
+  }
+
+  async function post(body: unknown, connectionId?: string, abort?: AbortSignal, requestId?: string | number) {
+    // 超时只终止本次 HTTP 等待；它从不是执行失败、空闲、接管或重试的依据。
+    const requestSignal = AbortSignal.any([
+      signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS), ...(abort ? [abort] : []),
+    ]);
+    requestSignal.throwIfAborted();
+    const response = await fetcher(`${origin}/v1/${connectionId ? "rpc" : "hello"}`, {
+      method: "POST", redirect: "error", signal: requestSignal,
+      headers: {
+        authorization, "content-type": "application/json",
+        ...(connectionId ? { [CONNECTION_HEADER]: connectionId } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+    const data: unknown = await response.json();
+    requestSignal.throwIfAborted();
+    const failure = externalApiErrorMessageSchema.safeParse(data);
+    if (failure.success) {
+      const { id, error: { code } } = failure.data;
+      if (id !== undefined && id !== requestId) throw new ServiceFailure(INVALID_RESPONSE);
+      // Source 的写门在递交命令前拒绝。只有当前 RPC 的明确裁决才能免查账，不能凭 403 或文案猜测。
+      if (id !== undefined && response.status === 403 && code === "fault.sessionResident.readonly") {
+        writeDenied = true;
+        throw new AdmissionDenied("Read-only service attachment; another connection holds write access.");
+      }
+      if (rejectedBeforeDispatch(code, response.status, id !== undefined)) {
+        throw new RequestDenied(`External API: ${code}.`);
+      }
+      if (requestId !== undefined && id === undefined) throw new ServiceFailure(INVALID_RESPONSE);
+      if (code === "event_gap") throw new ServiceFailure(EVENT_GAP);
+      throw new ServiceFailure(`External API: ${KNOWN_ERRORS.has(code) ? code : "request failed"}.`);
+    }
+    if (!response.ok) throw new ServiceFailure(`External API HTTP ${response.status}.`);
+    return data;
+  }
+
+  const hello = externalApiHelloMessageSchema.parse({
+    type: "external-hello", protocolVersion: EXTERNAL_API_PROTOCOL_VERSION,
+    clientId: `terminal-${randomUUID()}`, clientVersion: options.version, capabilities: requested,
+  });
+  const handshake = await post(hello).catch((error: unknown) => {
+    throw new ServiceFailure(terminalError(error), { cause: error });
+  });
+  const parsed = externalApiHelloAckMessageSchema.safeParse(handshake);
+  if (!parsed.success || parsed.data.protocolVersion !== hello.protocolVersion ||
+      !parsed.data.connectionId.trim() || /[\s\p{Cc}]/u.test(parsed.data.connectionId) ||
+      parsed.data.enabledCapabilities.some((name) => !requested.includes(name) ||
+        !parsed.data.capabilities.includes(name) || parsed.data.unsupportedCapabilities.includes(name))) {
+    throw new ServiceFailure("Incompatible External API handshake.");
+  }
+  const { connectionId, enabledCapabilities } = parsed.data;
+  if (!enabledCapabilities.includes(capability.sessionsRead) ||
+      (options.interactive && !enabledCapabilities.includes(capability.eventsRead))) {
+    throw new ServiceFailure("External API did not grant session observation.");
+  }
+  const readOnly = options.readOnly || !enabledCapabilities.includes(capability.inputWrite);
+  const canCreate = !readOnly && options.canCreate && enabledCapabilities.includes(capability.sessionsWrite);
+  const canResume = enabledCapabilities.includes(RESUME_CAPABILITY);
+  const canLookup = !readOnly && enabledCapabilities.includes(COMMAND_READ_CAPABILITY);
+  let sealed: string | undefined;
+  let pendingCommand: string | undefined;
+  let writeDenied = false;
+  // 只认本连接最后一次绑定读出的摘要对象。相同 sessionId 的另一个观察者不共享写入资格。
+  let bindingGeneration = 0;
+  let boundSession: ExternalApiSessionSummary | undefined;
+  signal.addEventListener("abort", () => {
+    bindingGeneration++;
+    boundSession = undefined;
+    sealed ??= "Service attachment closed.";
+  }, { once: true });
+
+  function seal(error: unknown) {
+    sealed ??= terminalError(error);
+    return new ServiceFailure(sealed, { cause: error });
+  }
+
+  async function rpc(name: ExternalApiMethod | typeof RESUME | typeof COMMAND_READ, params: unknown, abort?: AbortSignal) {
+    if (sealed) throw new ServiceFailure(sealed);
+    const request = externalApiRequestMessageSchema.parse({
+      type: "external-request", method: name, id: randomUUID(), params,
+    });
+    const response = externalApiResponseMessageSchema.safeParse(await post(request, connectionId, abort, request.id));
+    if (!response.success || response.data.id !== request.id) throw new ServiceFailure(INVALID_RESPONSE);
+    return response.data.result;
+  }
+
+  async function observe<T>(read: () => Promise<T>, abort?: AbortSignal): Promise<T> {
+    try {
+      const value = await read();
+      abort?.throwIfAborted();
+      if (sealed) throw new ServiceFailure(sealed);
+      return value;
+    } catch (error) {
+      // 换会话主动撤销的是旧读者，不能因此封锁新观察者。切换本身失败由绑定方封写。
+      if (signal.aborted || abort?.aborted) throw new ServiceFailure("Observation cancelled; attach again.", { cause: error });
+      throw seal(error);
+    }
+  }
+
+  async function list(abort?: AbortSignal) {
+    return observe(async () => {
+      const result = externalApiSessionsListResultSchema.parse(
+        await rpc(method.sessionsList, { workspace, limit: PAGE_SIZE }, abort),
+      );
+      // fork / workflow_parent 的 parent 只记录来源；反过来，旧数据里缺 parent 的辅助会话也不是根。
+      if (result.sessions.some((item) => !sessionIdSchema.safeParse(item.sessionId).success)) {
+        throw new ServiceFailure("Invalid service session ID.");
+      }
+      return result.sessions.filter((item) => !isAuxiliarySessionKind(item.sessionKind) &&
+        (!item.parentSessionId || item.sessionKind === "fork" || item.sessionKind === "workflow_parent"))
+        .sort((left, right) => right.updatedAt - left.updatedAt);
+    }, abort);
+  }
+
+  async function read(sessionId: string, abort?: AbortSignal, bind = false): Promise<
+    ExternalApiSessionsReadResult & { eventEpoch?: string; eventSeq?: number }
+  > {
+    if (bind) {
+      if (pendingCommand) throw new ServiceFailure("Awaiting an earlier service receipt.");
+      bindingGeneration++;
+      boundSession = undefined;
+    }
+    const generation = bindingGeneration;
+    const previous = boundSession;
+    const params = externalApiSessionsReadParamsSchema.safeParse({ workspace, sessionId });
+    if (!params.success || !sessionIdSchema.safeParse(sessionId).success) throw new ServiceFailure("Invalid service session ID.");
+    const snapshot = await observe(async () => {
+      const raw = await rpc(bind && canResume ? RESUME : method.sessionsRead, params.data, abort);
+      const result = bind && canResume ? resumeSchema.parse(raw) : externalApiSessionsReadResultSchema.parse(raw);
+      // shared 的 trim 不能把错目标修成正确目标；刷新只接受原绑定，不从另一次读推导新的权限。
+      if (result.session.sessionId !== sessionId || (raw as ExternalApiSessionsReadResult).session.sessionId !== sessionId) {
+        throw new ServiceFailure("Service session mismatch.");
+      }
+      return result;
+    }, abort);
+    if (generation !== bindingGeneration || previous !== boundSession || signal.aborted || abort?.aborted) {
+      throw new ServiceFailure("Service session binding changed.");
+    }
+    if (bind || previous?.sessionId === sessionId) {
+      if (!bind && previous && isReadonlyAgentSessionKind(previous.sessionKind) &&
+          !isReadonlyAgentSessionKind(snapshot.session.sessionKind)) {
+        throw seal(new ServiceFailure("Session access changed; attach again before sending."));
+      }
+      boundSession = Object.freeze(snapshot.session);
+    }
+    return snapshot;
+  }
+
+  async function events(view: Readonly<TerminalEventCursor>, abort: AbortSignal) {
+    const { sessionId, afterSeq, eventEpoch, recent, watermark } = view;
+    if (!enabledCapabilities.includes(capability.eventsRead) || (eventEpoch !== undefined && !canResume)) {
+      throw new ServiceFailure("Service event observation is not enabled.");
+    }
+    return observe(async () => {
+      const page = externalApiEventsReadResultSchema.parse(await rpc(method.eventsRead, {
+        workspace, sessionId, afterSeq, eventEpoch, limit: PAGE_SIZE,
+      }, abort));
+      if (page.events.length > PAGE_SIZE || page.events.some((event) =>
+        event.sessionId !== sessionId || !Number.isSafeInteger(event.seq))) {
+        throw new ServiceFailure("Invalid service event binding.");
+      }
+      // 先校验整页再交给观察者推进游标。旧端日志允许跳号，提供代际标识的服务负责补齐前序；
+      // 不能把冲突事件、尾页或空页误判为已经追平，也不能从这些事件重建并投递用户输入。
+      const ids = new Map(recent);
+      const sequences = new Map(Array.from(recent, ([seq, id]) => [id, seq] as const));
+      const fresh: typeof page.events = [];
+      let cursor = afterSeq;
+      for (const event of page.events.sort((left, right) => left.seq - right.seq)) {
+        const { seq, eventId } = event;
+        if ((ids.has(seq) && ids.get(seq) !== eventId) ||
+            (sequences.has(eventId) && sequences.get(eventId) !== seq)) throw new ServiceFailure(EVENT_GAP);
+        ids.set(seq, eventId);
+        sequences.set(eventId, seq);
+        if (seq <= cursor) continue;
+        if (eventEpoch !== undefined && seq !== cursor + 1) throw new ServiceFailure(EVENT_GAP);
+        fresh.push(event);
+        cursor = seq;
+      }
+      if (cursor < watermark && !fresh.length) throw new ServiceFailure(EVENT_GAP);
+      return { events: fresh, full: page.events.length === PAGE_SIZE };
+    }, abort);
+  }
+
+  // 终端创建一定携带 firstInput，只有 sessionId 不能证明首输入被接纳。
+  // shared 的字符串 schema 会 trim，故直接回执与查证都要比对响应原串，不能把错键归一成原键。
+  function matchesInputReceipt(result: unknown, commandId: string): boolean {
+    return result !== null && typeof result === "object" &&
+      "inputId" in result && result.inputId === commandId &&
+      (!("commandId" in result) || result.commandId === commandId);
+  }
+
+  async function lookup(sessionId: string | undefined, commandId: string, abort?: AbortSignal) {
+    if (!canLookup || sealed || signal.aborted || abort?.aborted) return;
+    try {
+      const result = await rpc(COMMAND_READ, { workspace, sessionId: sessionId ?? null, commandId }, abort);
+      const parsed = lookupSchema.safeParse(result);
+      if (!parsed.success) return; // 包括显式 unknown，不当成可重新递交。
+      const record = parsed.data;
+      if (!matchesInputReceipt(result, commandId) || (record.status !== "accepted" && record.status !== "duplicate")) return;
+      if (sessionId && record.sessionId && record.sessionId !== sessionId) return;
+      const target = sessionId ?? record.sessionId;
+      if (target && sessionIdSchema.safeParse(target).success) {
+        return { sessionId: target, commandId, status: record.status };
+      }
+    } catch {
+      // 查询不可用与查无记录都保留原写入的未知状态，由 send 封写并展示原 commandId。
+      return;
+    }
+  }
+
+  // 连接的 input.write 不是任意会话的写许可；两种终端入口都以本次服务端返回的种类为准。
+  function isReadOnly(session?: ExternalApiSessionSummary) {
+    return Boolean(sealed) || signal.aborted || readOnly || writeDenied || isReadonlyAgentSessionKind(session?.sessionKind);
+  }
+
+  async function send(session: ExternalApiSessionSummary | undefined, text: string, abort?: AbortSignal) {
+    if (sealed) throw new ServiceFailure(sealed);
+    if (pendingCommand) throw new ServiceFailure("Awaiting an earlier service receipt.");
+    if (isReadOnly(session)) throw new ServiceFailure("Read-only service attachment.");
+    // 切换开始即撤销旧摘要；未绑定是新建资格的必要条件，但切换中断绝不能恢复这份资格。
+    if (session !== boundSession || (!session && bindingGeneration !== 0)) {
+      throw new ServiceFailure("No matching service session binding.");
+    }
+    const sessionId = session?.sessionId;
+    if (session && !sessionIdSchema.safeParse(sessionId).success) throw new ServiceFailure("Invalid service session ID.");
+    if (!sessionId && !canCreate) throw new ServiceFailure("Session creation is not enabled.");
+    if (!text.trim()) throw new ServiceFailure("--prompt requires non-empty text.");
+    const commandId = uuidv7();
+    const params = sessionId
+      ? externalApiInputSendParamsSchema.safeParse({ workspace, sessionId, text, inputId: commandId })
+      : externalApiSessionsCreateParamsSchema.safeParse({ workspace, firstInput: { text }, commandId });
+    if (!params.success) throw new ServiceFailure("Invalid service input.");
+    if (abort?.aborted || signal.aborted) throw new ServiceFailure("Input not submitted.");
+    pendingCommand = commandId;
+    let failed = false;
+    try {
+      const result = await rpc(sessionId ? method.inputSend : method.sessionsCreate, params.data, abort);
+      const receipt = sessionId
+        ? externalApiInputSendResultSchema.parse(result)
+        : externalApiSessionsCreateResultSchema.parse(result);
+      const admitted = receipt.status === "accepted" || receipt.status === "duplicate";
+      if ((sessionId && receipt.sessionId !== sessionId) ||
+          ((sessionId !== undefined || admitted) && !matchesInputReceipt(result, commandId))) {
+        throw new ServiceFailure("Service receipt mismatch.");
+      }
+      if (receipt.status === "rejected" || receipt.status === "stale" || receipt.status === "noop") {
+        // 一般的 stale/noop 只裁决本条命令，不能据此推断会话写权发生变化。
+        if (receipt.reasonCode === "fault.sessionResident.readonly") writeDenied = true;
+        throw new AdmissionDenied(`Service input ${receipt.status} (${commandId}).`);
+      }
+      failed = receipt.status === "failed";
+      if (!admitted || !receipt.sessionId || !sessionIdSchema.safeParse(receipt.sessionId).success) {
+        throw new ServiceFailure("Missing admission receipt.");
+      }
+      if (!sessionId) bindingGeneration++; // 首次创建已受理，绑定前也不能再提交另一份 firstInput。
+      return { sessionId: receipt.sessionId, commandId, status: receipt.status };
+    } catch (error) {
+      if (error instanceof AdmissionDenied) throw error;
+      if (error instanceof RequestDenied) throw seal(error);
+      // 只有原连接可按原键查证。查到回执也不隐式重连或把这条失效连接重新开放给下一次写。
+      const recovered = await lookup(sessionId, commandId, abort);
+      if (recovered) {
+        sealed = "Receipt verified after interruption. Reattach before sending again.";
+        return recovered;
+      }
+      // 网络中断、无效 ACK 和执行失败都不能证明未执行。只保留标识，不保存或重投草稿。
+      sealed = (failed ? "Service input failed. " : "") + unknownOutcome(commandId);
+      throw new ServiceFailure(sealed, { cause: error });
+    } finally {
+      pendingCommand = undefined;
+    }
+  }
+
+  return { readOnly, isReadOnly, canCreate, canResume, read, list, send, events, seal,
+    pending: () => pendingCommand, failure: () => sealed };
+}

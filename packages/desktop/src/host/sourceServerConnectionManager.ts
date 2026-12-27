@@ -444,6 +444,9 @@ export class SourceServerConnectionManager {
     // 进行，用户却只看到“必须升级”。更新的内部重连走 connectForSource，不经过这里；其他入口在
     // 写状态、写日志和建 transport 之前拒绝，原连接意图由发起更新的一方继续。
     const { profile } = options;
+    const hadOnlineSourceOwner = Boolean(
+      profile.sourceServerId && this.onlineBySourceServerId.has(profile.sourceServerId),
+    );
     for (const flight of this.lifecycleOperationFlights) {
       if (
         flight.kind === "update" &&
@@ -454,14 +457,20 @@ export class SourceServerConnectionManager {
         throw new SourceServerUpdateInProgressError(profile.profileId);
       }
     }
+    let connection: ManagedSourceServerConnection | undefined;
     try {
-      return await this.connectForSource(
+      connection = await this.connectForSource(
         { ...options, membershipIntent: options.membershipIntent ?? "add" },
         options.profile.sourceServerId,
       );
+      return connection;
     } finally {
-      // 连接失败、被拒或复用已有连接时，本次 target 没有成为恢复意图，不能留下空闲会话。
-      this.releaseTargetTransport(options.target);
+      // 复用现有 Source owner 时，调用方拿到的是别的 target 对应的共享 transport；即便
+      // target 是等价对象也不能在 finally 里按 key cancel 掉当前 owner。只有本次 flight
+      // 真正创建/尝试的线路才在这里释放，恢复意图仍由 reconnectInputs 持有。
+      if (!connection?.reusedConnectionTarget && !hadOnlineSourceOwner) {
+        this.releaseTargetTransport(options.target);
+      }
     }
   }
 
@@ -1578,7 +1587,13 @@ export class SourceServerConnectionManager {
         serverInfo: connection.serverInfo,
         services: connection.services,
         connection,
-        profileIds: new Set([effectiveProfile.profileId]),
+        // Source 级恢复重新发布时，之前挂在同一物理 owner 上的 sibling Profile 也必须
+        // 一起回到 online。只写本次握手 profile 会让 sibling 永久停在 retrying，进而
+        // 继续持有旧 logical scope 或错误触发第二轮恢复。
+        profileIds: new Set([
+          ...(this.profileIdsBySourceServerId.get(sourceServerId) ?? []),
+          effectiveProfile.profileId,
+        ]),
       };
       if (this.options.onProjectChange) {
         managed.projectSubscription = connection.services.broadcastService.onMessage((event) => {
@@ -1612,11 +1627,13 @@ export class SourceServerConnectionManager {
       // Bug 原因：更新、身份确认等用新 target 重新发布时，旧 target 的会话不再有 owner，过去一直留到
       // Host 退出，每次更新都多留一条到设备的空闲 SSH 连接。恢复意图换 target 时释放旧会话。
       if (replacedTarget) this.releaseTargetTransport(replacedTarget);
-      this.setState(effectiveProfile.profileId, {
-        state: "online",
-        sourceServerId,
-        ...compatibilityState,
-      });
+      for (const profileId of managed.profileIds) {
+        this.setState(profileId, {
+          state: "online",
+          sourceServerId,
+          ...compatibilityState,
+        });
+      }
       if (isRepublish) this.reconnectEmitter.fire(managed);
       return managed;
     } catch (error) {

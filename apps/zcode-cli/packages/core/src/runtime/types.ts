@@ -141,6 +141,8 @@ export interface AgentRuntimeConfig {
   presentationSurface?: PresentationSurface;
   /** Execution Host's output root, independent of the working repository. */
   genUiOutputRoot?: string;
+  /** 执行端共享的代码索引根，不随项目记忆开关或工作目录变化。 */
+  contextIndexRoot?: string;
   mode?: CollaborationMode;
   planEnabled?: boolean;
   modelStreaming?: "off" | "on";
@@ -286,6 +288,8 @@ export interface AgentRuntimeConfig {
   subagentContext?: {
     agentPrompt: string;
     userInstructions?: ResolvedUserInstructions;
+    /** 父会话所在的实际工作区（含 worktree），仅供索引定位，不改变子代理的执行和权限边界。 */
+    indexWorkspaceRoot?: string;
   };
   outputStyle?: OutputStylePromptConfig;
   agentName?: string; // Default: "zcode-agent"
@@ -322,6 +326,8 @@ export interface AgentRuntimeConfig {
 }
 
 export interface ResumeSessionOptions {
+  /** 仅由已跨进程独占登记、尚未开放新准入的冷启动生命周期传入；普通重读和 fork 初始化不传。 */
+  coldRecoveryOwner?: true;
   /** 中止 cold-resume admission wait；不会伪造 Workspace Hook review decision。 */
   abortSignal?: AbortSignal;
   traceContext?: TraceContext;
@@ -828,6 +834,7 @@ export interface StableConversationForkOptions {
   modelSelection?: ModelSelection;
   goalBoundary: StableConversationForkGoalBoundary;
   sourceCommandId: string;
+  requestIdentity?: string;
   revisionAtDecision?: number;
   target: StableConversationForkTarget;
   traceContext?: TraceContext;
@@ -837,6 +844,7 @@ export interface StableConversationForkOptions {
 export interface SelectionSideChatCreateOptions {
   modelSelection?: ModelSelection;
   sourceCommandId: string;
+  requestIdentity?: string;
   revisionAtDecision?: number;
   traceContext?: TraceContext;
 }

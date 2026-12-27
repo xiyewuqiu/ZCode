@@ -333,6 +333,31 @@ describe("v4 原生 compact", () => {
 });
 
 describe("v4 原生 sendGoalCommand", () => {
+  it.each(["compact", "sendGoalCommand"])("%s 仅 Core foreground busy 时仍只走一次 deferred FIFO", async (type) => {
+    const enqueueDeferredInput = vi.fn().mockResolvedValue({ kind: "queued" });
+    const app = makeApp({
+      enqueueDeferredInput,
+      runtime: { getActiveTurnInfo: () => undefined, getActiveForegroundExecutionId: () => "notification" },
+    });
+    await new V4CommandExecutor(makeHost(makeRecord({ app }))).execute(envelope(type, { text: "next" }));
+    expect(enqueueDeferredInput).toHaveBeenCalledOnce();
+    expect(app.steerTurn).not.toHaveBeenCalled();
+    expect(app.submitPrompt).not.toHaveBeenCalled();
+    expect(app.setTarget).not.toHaveBeenCalled();
+  });
+
+  it("读取旧目标期间开始新轮，不能再写执行模式和目标", async () => {
+    const next = new AbortController();
+    const app = makeApp();
+    const record = makeRecord({ app });
+    app.readTarget.mockImplementationOnce(async () => { record.activeAbortController = next; return null; });
+    await expect(new V4CommandExecutor(makeHost(record)).execute(
+      envelope("sendGoalCommand", { text: "old" }),
+    )).rejects.toMatchObject({ reasonCode: "guard.stopTargetChanged" });
+    expect(app.runtime.setExecutionState).not.toHaveBeenCalled();
+    expect(app.setTarget).not.toHaveBeenCalled();
+    expect(record.activeAbortController).toBe(next);
+  });
   it("set 正路径：setTarget(active) + 后台续跑 + 锁生命周期", async () => {
     let finishContinuation!: () => void;
     const continuationGate = new Promise<null>((resolve) => {

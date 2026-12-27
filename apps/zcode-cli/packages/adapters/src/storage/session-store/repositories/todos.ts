@@ -2,12 +2,13 @@ import type { DatabaseSync } from "node:sqlite";
 import type { SessionId, TodoItem } from "@zcode/contracts";
 import { decodeTodoRow } from "../codecs.js";
 import type { TodoRow } from "../rows.js";
-import { touchSession } from "./sessions.js";
+import { assertSessionWritable, isSessionPermanentlyDeleted, touchSession } from "./sessions.js";
 
 export async function readTodos(
   db: DatabaseSync,
   input: { sessionID: SessionId },
 ): Promise<TodoItem[]> {
+  if (isSessionPermanentlyDeleted(db, input.sessionID)) return [];
   const rows = db
     .prepare(
       `
@@ -22,6 +23,7 @@ export async function readTodos(
 }
 
 export interface UpdateTodosJournalHook {
+  onBegin(): void;
   /** 事务提交前在锁内调用：store 据此追加同事务的 session.touch。 */
   onBeforeCommit(db: DatabaseSync, sessionID: SessionId): void;
 }
@@ -31,10 +33,12 @@ export function updateTodos(
   input: { sessionID: SessionId; todos: TodoItem[] },
   journalHook?: UpdateTodosJournalHook,
 ): void {
+  assertSessionWritable(db, input.sessionID);
   const now = Date.now();
 
   db.exec("begin immediate");
   try {
+    journalHook?.onBegin();
     db.prepare("delete from todo where session_id = ?").run(input.sessionID);
     if (input.todos.length > 0) {
       const insert = db.prepare(

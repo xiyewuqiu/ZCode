@@ -1,9 +1,10 @@
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { traceContextToLogContext, type TraceContext } from "@zcode/contracts";
 import type { ReadFileStateEntry, ReadFileStateMap } from "../deps.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import {
   systemReminderAttachmentEntry,
+  type ModelInputMessage,
   type RuntimeAttachmentEntry,
   type RuntimeMessageEntry,
 } from "../../agent/message-history.js";
@@ -15,7 +16,8 @@ import {
   readFileForCompactRestore,
   type PostCompactFileRead,
 } from "../../tool/handlers/read.js";
-import { READ_FILE_UNCHANGED_STUB } from "../../tool/handlers/read-text.js";
+import { classifyCompactToolText } from "../../compact/microcompact.js";
+import { scanToolPairs } from "../../compact/rounds.js";
 import {
   createReadFileStatePathKey,
   requestedPathField,
@@ -59,12 +61,14 @@ export async function buildPostCompactFileRestore(input: {
 }): Promise<PostCompactFileRestore> {
   const maxFileTokens = input.maxFileTokens ?? POST_COMPACT_MAX_FILE_TOKENS;
   const maxTotalTokens = input.maxTotalTokens ?? POST_COMPACT_MAX_TOTAL_TOKENS;
-  const excludedKeys = new Set(
-    [
-      ...(input.excludedPaths ?? []),
-      ...collectPreservedReadFilePaths(input.preservedEntries ?? [], input.workingDirectory),
-    ].map((filePath) => createReadFileStatePathKey(filePath)),
-  );
+  const excludedKeys = new Set((input.excludedPaths ?? []).map((path) => createReadFileStatePathKey(path)));
+  const preservedReads = latestReadViews(input.preservedEntries ?? [], input.workingDirectory);
+  for (const [key, view] of preservedReads) {
+    // 后续 Edit/Write 已改变文件，保留段中的旧 Read 不能替代当前磁盘内容。
+    if (view.kind === "body" && input.readFileState?.get(key)?.sourceTool === "Read") {
+      excludedKeys.add(key);
+    }
+  }
   // 先选再读：读取失败或被跳过的文件照样占名额。
   const candidates = Array.from(input.readFileState?.values() ?? [])
     .filter((entry) => entry.sourceTool && POST_COMPACT_RESTORE_SOURCE_TOOLS.has(entry.sourceTool))
@@ -266,29 +270,59 @@ function compactFileReferenceEntry(filePath: string): RuntimeAttachmentEntry {
   );
 }
 
-// 保留段里 Read 过的文件已在上下文中，不补回；返回 file_unchanged 的 Read 只指向已被摘要的旧结果，不算。
-function collectPreservedReadFilePaths(
+/** 原地降级最新被清理的 Read；不能把旧结果当成新读，改变 Map 的最近使用次序。 */
+export function invalidateClearedReadViews(
+  readFileState: ReadFileStateMap,
+  entries: readonly RuntimeMessageEntry[],
+  workingDirectory?: string,
+  previousEntries?: readonly RuntimeMessageEntry[],
+): void {
+  if (readFileState.size === 0) return;
+  for (const [key, view] of latestReadViews(entries, workingDirectory)) {
+    // 写时复制保证未修改结果保持同一引用。旧占位可能早已由 full compact 从磁盘补回。
+    if (view.kind !== "cleared" || previousEntries?.[view.index] === entries[view.index]) continue;
+    const current = readFileState.get(key);
+    if (current?.sourceTool !== "Read" || current.isPartialView) continue;
+    readFileState.set(key, { ...current, isPartialView: true });
+  }
+}
+
+interface PairedReadView {
+  kind: "body" | "cleared";
+  index: number;
+}
+
+function latestReadViews(
   entries: readonly RuntimeMessageEntry[],
   workingDirectory: string | undefined,
-): string[] {
-  const unchangedToolCallIds = new Set<string>();
-  for (const entry of entries) {
-    if (!("message" in entry) || entry.message.role !== "tool") continue;
-    const { content, toolCallId } = entry.message;
-    if (toolCallId && content === READ_FILE_UNCHANGED_STUB) unchangedToolCallIds.add(toolCallId);
-  }
-  const paths: string[] = [];
-  for (const entry of entries) {
-    if (!("message" in entry)) continue;
-    if (entry.message.role !== "assistant" || !entry.message.toolCalls) continue;
-    for (const toolCall of entry.message.toolCalls) {
-      if (toolCall.name !== "Read" || unchangedToolCallIds.has(toolCall.id)) continue;
-      const filePath = readToolCallFilePath(toolCall.input);
-      // 修复原因：read-state 记录用解析后的绝对路径，相对路径的 Read 不解析就排除不掉。
-      if (filePath) paths.push(workingDirectory ? resolve(workingDirectory, filePath) : filePath);
-    }
-  }
-  return paths;
+): Map<string, PairedReadView> {
+  // ID 可以跨批复用。只有按声明位置配对的成功结果才能证明该路径当前是否有正文；
+  // 失败、在途调用和 file_unchanged 不产生新视图，不能覆盖前一次真实读取。
+  const views = new Map<string, PairedReadView>();
+  const attachment: ModelInputMessage = { role: "user", content: "" };
+  const messages = entries.map((entry) => entry.kind === "attachment" ? attachment : entry.message);
+  const state = scanToolPairs(messages, {
+    pair: (assistantIndex, resultIndex, callIndex) => {
+      const call = messages[assistantIndex]!.toolCalls![callIndex]!;
+      const result = messages[resultIndex]!;
+      if (call.name !== "Read" || result.isError) return;
+      const filePath = readToolCallFilePath(call.input);
+      if (!filePath) return;
+      // 与 Read 相同：相对路径才拼 cwd，绝对路径保留自己的盘符/根目录语义。
+      const path = workingDirectory && !isAbsolute(filePath) ? resolve(workingDirectory, filePath) : filePath;
+      const key = createReadFileStatePathKey(path);
+      const text = typeof result.content === "string"
+        ? result.content
+        : result.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+      const kind = classifyCompactToolText(text);
+      if (kind === "unchanged") return;
+      if (kind === "body" || kind === "cleared") views.set(key, { kind, index: resultIndex });
+      else views.delete(key);
+    },
+  });
+  // 非法配对后的历史无法证明哪次是最新读取，不据此排除补回或改写读取状态。
+  if (state === "invalid") views.clear();
+  return views;
 }
 
 function readToolCallFilePath(input: unknown): string | undefined {

@@ -3,7 +3,8 @@ import type { McpServerConfig } from "@zcode/contracts";
 import { describe, expect, it } from "vitest";
 import { createConfig } from "@zcode/adapters/config";
 import { ZCODE_CUA_OFFICIAL_PLUGIN_ID, ZCODE_PLUGIN_ID_ENV_KEY } from "@zcode/shared";
-import { ProviderRegistry } from "@zcode/provider";
+import { createRegistryModelConfig, ModelConfig, ProviderRegistry } from "@zcode/provider";
+import { createTestProviderRegistry } from "./helpers/registry-backed-test-app.js";
 import {
   resolveAppRuntimeConfig as resolveProductionAppRuntimeConfig,
   runtimeConfigLogContext,
@@ -339,8 +340,82 @@ describe("resolveAppRuntimeConfig", () => {
       subagentProfiles: [],
     });
 
+    expect(resolved.runtimeConfig.modelSelection).toBeUndefined();
     expect(resolved.runtimeConfig.contextWindow).toBeUndefined();
     expect(resolved.runtimeConfig.maxOutputTokens).toBeUndefined();
+  });
+
+  it("仅全新根会话允许默认推荐；恢复和未绑定的派生会话不能借环境默认", () => {
+    const preferred = { ...testModelSelection, options: { reasoningLevel: "low" } };
+    const providerRegistry = createTestProviderRegistry([preferred]);
+    const initial = (options: Parameters<typeof resolveAppRuntimeConfig>[0]["options"]) =>
+      resolveAppRuntimeConfig({
+        cliStorageRoot: "/tmp/zcode-cli",
+        configResult: createConfigResult(),
+        options: { configuredDefaultModelSelection: preferred, ...options },
+        workingDirectory,
+        subagentOutputRootDir: "/tmp/zcode-cli/agents",
+      }).runtimeConfig.modelSelection;
+    const modelSelection = undefined;
+    expect(initial({ providerRegistry, runtimeConfig: { modelSelection } })).toEqual(preferred);
+    for (const taskType of ["fork", "selection_side_chat", "subagent_child", "workflow_child", "nested_workflow_child"] as const) {
+      expect(initial({ providerRegistry, runtimeConfig: { taskType, modelSelection } })).toBeUndefined();
+    }
+    for (const stored of [undefined, testModelSelection, { ...preferred, providerId: "missing" }]) {
+      expect(initial({ providerRegistry, resume: true, runtimeConfig: { modelSelection: stored } }))
+        .toBeUndefined();
+    }
+    for (const taskType of ["fork", "selection_side_chat"] as const) {
+      for (const stale of [
+        testModelSelection,
+        { ...preferred, modelId: "removed" },
+        { ...preferred, options: { reasoningLevel: "retired" } },
+      ]) {
+        expect(initial({ providerRegistry, runtimeConfig: { taskType, modelSelection: stale } }))
+          .toBeUndefined();
+      }
+    }
+    expect(() => initial({
+      providerRegistry,
+      runtimeConfig: { modelSelection: { ...preferred, options: { reasoningLevel: "retired" } } },
+    })).toThrow("not supported");
+    const explicit = { ...preferred, options: { reasoningLevel: "medium" } };
+    const fork = initial({ providerRegistry, runtimeConfig: { taskType: "fork", modelSelection: explicit } });
+    expect(fork).toEqual(explicit);
+    explicit.options.reasoningLevel = "high";
+    expect(fork?.options?.reasoningLevel).toBe("medium");
+    expect(preferred.options.reasoningLevel).toBe("low");
+  });
+
+  it("新会话的默认与自动推荐均跳过停用成员，使用公开候选自己的最后一档", () => {
+    const registry = createTestProviderRegistry([testModelSelection]);
+    const [first, second] = registry.listProviders();
+    const disabled = createRegistryModelConfig(
+      first!.models[0]!.config.overlay(new ModelConfig({ enabled: false })),
+    );
+    if (!disabled.ok) throw new Error("停用用例需要完整的模型配置");
+    const modelId = first!.models[0]!.modelId;
+    registry.replace([
+      { ...first!, models: [{ modelId, config: disabled.config }] },
+      second!,
+    ], "disable first");
+    const { runtimeConfig } = resolveAppRuntimeConfig({
+      cliStorageRoot: "/tmp/zcode-cli",
+      configResult: createConfigResult(),
+      options: {
+        configuredDefaultModelSelection: {
+          providerId: first!.providerId, modelId, options: { reasoningLevel: "low" },
+        },
+        providerRegistry: registry,
+        runtimeConfig: { modelSelection: undefined },
+      },
+      workingDirectory,
+      subagentOutputRootDir: "/tmp/zcode-cli/agents",
+    });
+    expect(runtimeConfig.modelSelection).toEqual({
+      ...testModelSelection,
+      options: { reasoningLevel: "deep" },
+    });
   });
 
   it("keeps default title generation bound to the current runtime model", () => {
@@ -698,6 +773,12 @@ describe("resolveAppRuntimeConfig", () => {
   });
 
   it("merges loaded subagent profiles into runtime config", () => {
+    const loaded = {
+      name: "loaded-agent",
+      description: "加载 agent",
+      source: "user" as const,
+      systemPrompt: "加载 prompt",
+    };
     const resolved = resolveAppRuntimeConfig({
       cliStorageRoot: "/tmp/zcode-cli",
       configResult: createConfigResult(),
@@ -716,22 +797,70 @@ describe("resolveAppRuntimeConfig", () => {
         },
       },
       subagentOutputRootDir: "/tmp/zcode-cli/agents-output",
-      subagentProfiles: [
-        {
-          name: "loaded-agent",
-          description: "加载 agent",
-          source: "user",
-          systemPrompt: "加载 prompt",
-        },
-      ],
+      subagentProfiles: [loaded],
       workingDirectory,
     });
 
+    // 调用方在下一会话才给 profile 指定模型，不能改变旧会话的默认继承。
+    Object.assign(loaded, { modelSelection: testModelSelection });
+    expect(resolved.runtimeConfig.subagents?.profiles?.[1]?.modelSelection).toBeUndefined();
     expect(resolved.runtimeConfig.subagents?.outputRootDir).toBe("/tmp/zcode-cli/agents-output");
     expect(resolved.runtimeConfig.subagents?.profiles?.map((profile) => profile.name)).toEqual([
       "inline-agent",
       "loaded-agent",
     ]);
+  });
+
+  it("内置代理的显式跟随替换旧覆盖；另一会话、配置和自定义代理的选型互不改写", () => {
+    const saved = { ...testModelSelection, options: { reasoningLevel: "low" } };
+    const explicit = { ...testModelSelection, options: { reasoningLevel: "high" } };
+    const providerRegistry = createTestProviderRegistry([saved]);
+    const common = {
+      cliStorageRoot: "/tmp/zcode-cli",
+      configResult: createConfigResult(),
+      workingDirectory,
+      subagentOutputRootDir: "/tmp/zcode-cli/agents",
+      builtInSubagentModelSelectionOverrides: { Explore: saved },
+      builtInSubagentModelInheritParent: ["general-purpose"] as const,
+      subagentProfiles: [{
+        name: "research", source: "user" as const, description: "research", systemPrompt: "read",
+        modelSelection: saved,
+      }],
+    };
+    const runtimeConfig = { modelSelection: saved, titleGeneration: { modelSelection: saved } };
+    const a = resolveAppRuntimeConfig({
+      ...common,
+      options: { providerRegistry, runtimeConfig: {
+        ...runtimeConfig,
+        subagents: {
+          builtInModelInheritParent: ["Explore", "Explore", "general-purpose"],
+          builtInModelSelectionOverrides: { "general-purpose": explicit },
+        },
+      } },
+    }).runtimeConfig;
+    const b = resolveAppRuntimeConfig({ ...common, options: { providerRegistry, runtimeConfig } }).runtimeConfig;
+    // 嵌入端按原型复用参数时，上一会话的选择不属于本次显式覆盖。
+    const inherited = Object.create({ Explore: explicit, "general-purpose": explicit });
+    const c = resolveAppRuntimeConfig({
+      ...common,
+      options: {
+        providerRegistry,
+        runtimeConfig: { ...runtimeConfig, subagents: { builtInModelSelectionOverrides: inherited } },
+      },
+    }).runtimeConfig;
+    expect(c.subagents?.builtInModelSelectionOverrides).toEqual({ Explore: saved });
+    expect(c.subagents?.builtInModelInheritParent).toEqual(["general-purpose"]);
+    expect(a.subagents?.builtInModelInheritParent).toEqual(["Explore"]);
+    expect(a.subagents?.builtInModelSelectionOverrides).toEqual({ "general-purpose": explicit });
+    expect(b.subagents?.builtInModelInheritParent).toEqual(["general-purpose"]);
+    expect(b.subagents?.builtInModelSelectionOverrides).toEqual({ Explore: saved });
+    saved.options.reasoningLevel = "medium";
+    explicit.options.reasoningLevel = "deep";
+    expect(a.subagents?.builtInModelSelectionOverrides?.["general-purpose"]?.options?.reasoningLevel).toBe("high");
+    expect(b.subagents?.builtInModelSelectionOverrides?.Explore?.options?.reasoningLevel).toBe("low");
+    expect(a.subagents?.profiles?.[0]?.modelSelection?.options?.reasoningLevel).toBe("low");
+    expect(a.modelSelection?.options).not.toBe(b.modelSelection?.options);
+    expect(b.titleGeneration?.modelSelection?.options?.reasoningLevel).toBe("low");
   });
 
   it("merges built-in subagent model overrides with explicit runtime config taking precedence", () => {
