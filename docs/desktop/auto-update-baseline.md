@@ -1,6 +1,8 @@
 # 自动更新临时 Baseline（历史方案）
 
-## 当前状态
+> ⛔ **历史文档（2026-12-27 核对）**：`71357ab6` 删除主进程 `autoUpdater.ts`，`d7b01e79` 移除 `electron-updater` 依赖和相关测试命令，`54939391` 删除自动更新 smoke 脚本。本文仅作历史记录。现有 [macOS / Linux 清单生成脚本](../../packages/desktop/scripts/platform-update-metadata.mjs) 只写本地元数据，不提供自动更新客户端。
+
+## 当时的发布方式
 
 桌面端新包默认通过服务端 manifest 接口检查更新。CI 上传 OSS 时只写版本化静态产物：
 

@@ -118,7 +118,6 @@ import { usePromptCacheColdWarning } from "@/v4/composer/usePromptCacheColdWarni
 import { usePromptEditorDragState } from "@/prompt-editor/usePromptEditorDragState.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useSettings } from "@/hooks/useSettingService.js";
-import type { SessionAccessNoticeState } from "@/hooks/useZCodeAgentService.js";
 import { advanceComposerDraftRevision } from "@/v4/composer/composerDraftRevision.js";
 import type { AppSlashCommand } from "@/slashCommandHelpers.js";
 import { useOptionalServices } from "@/hooks/useServices.js";
@@ -391,76 +390,6 @@ function arePromptHistoryEntriesEqual(left: readonly string[], right: readonly s
   return left.length === right.length && left.every((entry, index) => entry === right[index]);
 }
 
-const sessionAccessMessages = {
-  checking: "chat.sessionAccess.checking",
-  readonly: "chat.sessionAccess.readonly",
-  "taking-over": "chat.sessionAccess.takingOver",
-  failed: "chat.sessionAccess.failed",
-  reconnecting: "chat.sessionAccess.reconnecting",
-  disconnected: "chat.sessionAccess.disconnected",
-  unavailable: "chat.sessionAccess.unavailable",
-} as const satisfies Record<SessionAccessNoticeState, string>;
-
-/** 和目录只读提示占用同一底座，不在隐藏的编辑器中保留发送、停止或审批快捷键。 */
-export function SessionAccessNotice({
-  state,
-  ownerBusy,
-  backgroundRunning,
-  onTakeover,
-  onReconnect,
-}: {
-  state: SessionAccessNoticeState;
-  ownerBusy: boolean;
-  backgroundRunning: boolean;
-  onTakeover?: () => Promise<void>;
-  onReconnect: () => void;
-}) {
-  const { intl } = useZCodeIntl();
-  const takingOver = state === "taking-over";
-  const message = state === "failed" && ownerBusy
-    ? "chat.sessionAccess.ownerBusy"
-    : state === "readonly" && !onTakeover
-      ? "chat.sessionAccess.viewOnly"
-      : sessionAccessMessages[state];
-  return (
-    <div
-      role="status"
-      data-testid="session-access"
-      data-state={state}
-      className="flex w-full min-w-0 flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-4 py-3 text-ui-base text-foreground-subtle"
-    >
-      <span className="min-w-0 flex-1 break-words">
-        {intl.formatMessage({ id: message })}
-        {backgroundRunning && (state === "readonly" || state === "failed") ? (
-          <span className="block">{intl.formatMessage({ id: "chat.sessionAccess.backgroundRunning" })}</span>
-        ) : null}
-      </span>
-      {onTakeover && (state === "readonly" || state === "failed" || takingOver) ? (
-        <Button
-          type="button"
-          data-testid="session-takeover"
-          aria-busy={takingOver}
-          disabled={takingOver}
-          onClick={() => {
-            // 忙时拒绝由访问 hook 展示并保留原流。重绑异常也不能从按钮重放接管或输入。
-            if (takingOver) return;
-            void onTakeover().catch((error) => {
-              logger.warn("[session-access] 接管后未能重新挂接会话", error);
-            });
-          }}
-        >
-          {takingOver ? <Spinner /> : null}
-          {intl.formatMessage({ id: "chat.sessionAccess.takeover" })}
-        </Button>
-      ) : null}
-      {state === "unavailable" || state === "disconnected" ? (
-        <Button type="button" variant="outline" data-testid={TID_V4_RETRY_SUBSCRIBE} onClick={onReconnect}>
-          {intl.formatMessage({ id: "workspaceSidebar.reconnect" })}
-        </Button>
-      ) : null}
-    </div>
-  );
-}
 
 export interface ConversationComposerProps {
   statusContent?: ReactNode;

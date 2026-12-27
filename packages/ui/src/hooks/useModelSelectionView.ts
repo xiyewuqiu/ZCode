@@ -145,8 +145,10 @@ export function useModelSelectionServiceView(
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       retryTimer = undefined;
     };
-    const commit = (candidate: ModelSelectionView): void => {
-      if (generation !== generationRef.current || candidate.revision < latestRevision) return;
+    const commit = (candidate: ModelSelectionView): ModelSelectionRefreshResult => {
+      // 修复原因（2026-12-27）：菜单拒绝旧目录时，等待 refresh 的调用方也不能拿到旧选择。
+      if (generation !== generationRef.current || candidate.revision < latestRevision)
+        return { kind: "superseded" };
       latestRevision = candidate.revision;
       hasReadyView = true;
       cancelRetry();
@@ -157,16 +159,15 @@ export function useModelSelectionServiceView(
         inputKey,
         state: { status: "ready", view: candidate },
       });
+      return { kind: "ready", view: candidate };
     };
     const read = (): Promise<ModelSelectionRefreshResult> => {
       cancelRetry();
       const request = ++requestId;
       return normalizedService.getView(stableInput).then(
         (candidate) => {
-          if (generation !== generationRef.current || request !== requestId)
-            return { kind: "superseded" };
-          commit(candidate);
-          return { kind: "ready", view: candidate };
+          if (request !== requestId) return { kind: "superseded" };
+          return commit(candidate);
         },
         (cause: unknown) => {
           // 原因：旧读取虽不能写展示 state，其 rejection 仍会被等待它的 Composer 当成当前失败。
@@ -209,11 +210,14 @@ export function useModelSelectionServiceView(
     // 原因：相同目录不会再发事件；显式重读与订阅读取共享请求序号，迟到旧失败不能覆盖重试。
     readRef.current = read;
     const subscription = normalizedService.onDidChange((candidate) => {
-      if (generation !== generationRef.current) return;
-      if (stableInput === undefined) commit(candidate);
-      else {
+      if (generation !== generationRef.current || candidate.revision < latestRevision) return;
+      if (stableInput === undefined) {
+        // 修复原因（2026-12-27）：公共目录已接管展示，旧请求的失败也必须同时失效。
+        requestId += 1;
+        commit(candidate);
+      } else {
         // 公共事件没有某个调用者的原意图；只能用它触发当前输入重读，不能直接接管结果。
-        latestRevision = Math.max(latestRevision, candidate.revision);
+        latestRevision = candidate.revision;
         void read().catch(() => {});
       }
     });

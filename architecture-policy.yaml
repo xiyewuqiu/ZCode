@@ -176,6 +176,7 @@ modules:
       - packages/services/src/session/index.ts
       - packages/services/src/session/taskIndexRepo.ts
       - packages/services/src/session/automationRepo.ts
+      - packages/services/src/session/automationService.ts
     owner: conversation
   - id: storage
     roots: [packages/services/src/storage]
@@ -211,6 +212,9 @@ modules:
     roots:
       - packages/desktop/src/local-execution
       - packages/desktop/src/main/localExecutionProcess.ts
+      - packages/desktop/src/main/sessionResidentHub-implementation.ts
+      - packages/desktop/src/main/sessionResidentHubRouting.ts
+      - packages/desktop/src/main/sessionResidentHubSubscriptions.ts
       - packages/desktop/src/main/taskRealtimeBus.ts
       - packages/desktop/src/main/taskRealtimeBus
       - packages/desktop/src/host/localExecutionSurface.ts
@@ -702,6 +706,13 @@ modules:
       - apps/zcode-cli/packages/core/src/runtime/methods/model
       - apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery.ts
       - apps/zcode-cli/packages/core/src/runtime/methods/resume-recovery-checkpoint.ts
+      - apps/zcode-cli/packages/core/src/subagent/runner-implementation.ts
+      - apps/zcode-cli/packages/core/src/subagent/runner-artifacts.ts
+      - apps/zcode-cli/packages/core/src/subagent/runner-execution.ts
+      - apps/zcode-cli/packages/core/src/subagent/runner-foreground.ts
+      - apps/zcode-cli/packages/core/src/subagent/runner-lifecycle.ts
+      - apps/zcode-cli/packages/core/src/subagent/runner-messages.ts
+      - apps/zcode-cli/packages/core/src/subagent/runner-settlement.ts
       - apps/zcode-cli/packages/adapters/src/storage/session-store/recovery-checkpoint.ts
       - apps/zcode-cli/packages/adapters/tests/session-store-recovery-checkpoint.test.ts
       - apps/zcode-cli/packages/adapters/src/storage/session-store/repositories/permission-full-access.ts
@@ -2005,10 +2016,37 @@ modules:
       - packages/services/src/zcode-agent/sessionCreationAdmission.ts
       - packages/services/src/zcode-agent/sessionWriteAdmission.ts
       - packages/services/src/zcode-agent/sourceSessionWrites.ts
+      - packages/services/src/context/contextService-implementation.ts
+      - packages/services/src/context/contextServiceEngines.ts
+      - packages/services/src/zcode-agent/zcodeAgentService-implementation.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceClients.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceConversation.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceExtensions.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceInteraction.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceInternals.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceLifecycle.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceMcp.ts
+      - packages/services/src/zcode-agent/zcodeAgentServicePolicy.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceRequests.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceResources.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceRoutes.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceSessions.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceState.ts
+      - packages/services/src/zcode-agent/zcodeAgentServiceWire.ts
     managed: true
     requires:
+      - app-control
+      - context-composition
+      - context-engine
+      - credential-security
+      - mcp-apps-protocol
+      - plugin-host-queries
+      - remote-input-prediction
+      - remote-resident-rows-range
       - rpc
       - services
+      - session
+      - session-control
       - shared
     publicEntrypoints:
       - packages/services/src/node-bootstrap/index.ts

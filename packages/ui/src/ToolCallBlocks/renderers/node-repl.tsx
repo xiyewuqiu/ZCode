@@ -158,6 +158,8 @@ function FriendlyCodeBlock({
 export function NodeReplToolCallBlock(context: ToolCallBlockRenderContext) {
   const { intl } = useZCodeIntl();
   const { toolCall } = context.toolCallNode;
+  // 展开区只绑定打开回调，避免把每次渲染的新 context 留在点击闭包里。
+  const { onOpenCodeViewer } = context;
   const model = useMemo(() => buildNodeReplDisplayModel(toolCall), [toolCall]);
   const formatMessage = useCallback((id: string) => intl.formatMessage({ id }), [intl]);
   const summary = useMemo(
@@ -268,14 +270,14 @@ export function NodeReplToolCallBlock(context: ToolCallBlockRenderContext) {
         {model.persistedResult && fullResultLabel ? (
           <div className="flex flex-wrap items-center gap-2 text-ui-base text-foreground-subtle">
             <span>{fullResultLabel}</span>
-            {context.onOpenCodeViewer ? (
+            {onOpenCodeViewer ? (
               <Button
                 type="button"
                 variant="link"
                 size="xs"
                 className="px-0"
                 onClick={() =>
-                  context.onOpenCodeViewer?.({
+                  onOpenCodeViewer({
                     type: "file",
                     title: resultLabel,
                     path: model.persistedResult!.artifactPath,
@@ -344,7 +346,7 @@ export function NodeReplToolCallBlock(context: ToolCallBlockRenderContext) {
     ),
     [
       context.isRunning,
-      context.onOpenCodeViewer,
+      onOpenCodeViewer,
       copyDetailsLabel,
       copyResultLabel,
       detailContentLabel,

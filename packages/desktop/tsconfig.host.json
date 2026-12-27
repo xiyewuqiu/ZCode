@@ -11,6 +11,7 @@
     { "path": "../shared" },
     { "path": "../services" },
     { "path": "../rpc" },
-    { "path": "./tsconfig.app-navigation.json" }
+    { "path": "./tsconfig.app-navigation.json" },
+    { "path": "./tsconfig.local-execution.json" }
   ]
 }

@@ -8,7 +8,7 @@
  *   - 预算可配置（工具 `maxModelTokens` > 环境变量 > 字节预算推导），`0` 显式关闭守卫。
  */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   CoreErrorType,
   createRootTraceContext,
@@ -22,7 +22,9 @@ import {
   type ToolArtifactWriteRequest,
   type ToolEntry,
 } from "@zcode/contracts";
+import * as frameContract from "@zcode/zcode-cua/frame-contract";
 import { PermissionService, defaultPermissionConfig } from "../src/permission/service.js";
+import * as resultProjection from "../src/tool/executor/result-content-projection.js";
 import { createToolExecutor } from "../src/tool/executor.js";
 import {
   TOOL_RESULT_MAX_TOKENS_ENV,
@@ -38,6 +40,19 @@ import {
   stringifyToolResultOutput,
   toolBatchModelEntries,
 } from "../src/runtime/helpers/tool-result.js";
+
+const officialCuaPairMock = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@zcode/zcode-cua/frame-contract", async (importOriginal) => {
+  const original = await importOriginal<typeof import("@zcode/zcode-cua/frame-contract")>();
+  return {
+    ...original,
+    findOfficialCuaFrameContentPair: (content: unknown) => {
+      const blocks: readonly unknown[] = Array.isArray(content) ? content : [];
+      if (!officialCuaPairMock.enabled || blocks.length < 2) return undefined;
+      return { image: blocks[0], imageRef: blocks[1], imageIndex: 0, imageRefIndex: 1 };
+    },
+  };
+});
 
 describe("runtime result projection", () => {
   const result: ToolExecutionResult = {
@@ -439,6 +454,80 @@ describe("executor result budget guard", () => {
     expect(result.error?.message).toContain("per-result budget of ~0.04k tokens");
     expect(result.error?.message).not.toContain("BOUNDED-");
     expect(resultEvent).toBeUndefined();
+  });
+
+  it("rejects over-budget tool references before preserving reference blocks", async () => {
+    const payload = `REFERENCE-${"x".repeat(2_000)}`;
+    const { result, resultEvent } = await runBudgetTool(
+      budgetProbeEntry({
+        handler: async () => payload,
+        // tool_reference projection is an early return, but it still carries ordinary text cost.
+        formatModelContent: () => [
+          { type: "tool_reference" as const, toolName: "DeferredTool" },
+          { type: "text" as const, text: payload },
+        ],
+        resultBudget: {
+          maxInlineBytes: 10_000,
+          maxModelBytes: 10_000,
+          maxModelTokens: 40,
+          strategy: "truncate",
+        },
+      }),
+    );
+
+    expect(result.success).toBe(false);
+    expect(result.error?.message).toContain("Tool result withheld");
+    expect(result.error?.message).not.toContain("REFERENCE-");
+    expect(resultEvent).toBeUndefined();
+  });
+
+  it("rejects over-budget CUA content after projecting the mocked frame pair", async () => {
+    // 修复原因（2026-12-27）：普通预算拒收也返回相同错误，必须核对本次模拟配对和真实投影的返回值。
+    const findPair = vi.spyOn(frameContract, "findOfficialCuaFrameContentPair");
+    const project = vi.spyOn(resultProjection, "projectOfficialCuaStructuredContent");
+    officialCuaPairMock.enabled = true;
+    try {
+      const image = {
+        type: "image" as const,
+        mediaType: "image/png",
+        dataUrl: "data:image/png;base64,aW1hZ2U=",
+      };
+      const imageRef = {
+        type: "text" as const,
+        text: JSON.stringify({
+          image_ref: { frame_id: "frame-budget", width: 1, height: 1, actionable: true },
+        }),
+      };
+      const blocks = [image, imageRef, { type: "text" as const, text: `CUA-${"x".repeat(2_000)}` }];
+      const { result, resultEvent } = await runBudgetTool(
+        budgetProbeEntry({
+          handler: async () => ({ ok: true }),
+          formatModelContent: () => blocks,
+          modelContentProtection: "official_cua_frame_v1",
+          resultBudget: {
+            maxInlineBytes: 10_000,
+            maxModelBytes: 10_000,
+            maxModelTokens: 40,
+            strategy: "truncate",
+          },
+        }),
+      );
+
+      expect(findPair).toHaveBeenCalledTimes(1);
+      expect(findPair).toHaveBeenCalledWith(blocks);
+      expect(findPair).toHaveReturnedWith({ image, imageRef, imageIndex: 0, imageRefIndex: 1 });
+      expect(project).toHaveBeenCalledTimes(1);
+      expect(project).toHaveBeenCalledWith(blocks, 10_000, "head");
+      expect(project).toHaveReturnedWith({ content: blocks, truncated: false });
+      expect(result.success).toBe(false);
+      expect(result.error?.message).toContain("Tool result withheld");
+      expect(result.error?.message).not.toContain("CUA-");
+      expect(resultEvent).toBeUndefined();
+    } finally {
+      officialCuaPairMock.enabled = false;
+      project.mockRestore();
+      findPair.mockRestore();
+    }
   });
 
   it("keeps the persisted-output path instead of rejecting (no silent loss)", async () => {

@@ -124,26 +124,30 @@ export async function collectCommand(
   onStdoutLine?: (line: string) => void,
   signal?: AbortSignal,
 ): Promise<RemoteExecResult> {
-  const exit = Promise.withResolvers<number>();
-  const failure = Promise.withResolvers<never>();
-  const abort = () => failure.reject(signal?.reason ?? new Error("Source Server command canceled"));
+  // 修复原因（2026-12-27）：Promise.withResolvers 需要 ES2024 lib；用标准 Promise 捕获器
+  // 保持退出/失败竞速，不扩大 server tsconfig 的运行库目标。
+  let resolveExit!: (code: number) => void;
+  const exit = new Promise<number>((resolve) => { resolveExit = resolve; });
+  let rejectFailure!: (error: unknown) => void;
+  const failure = new Promise<never>((_, reject) => { rejectFailure = reject; });
+  const abort = () => rejectFailure(signal?.reason ?? new Error("Source Server command canceled"));
   let subscription: { dispose(): void } | undefined;
   let settled = false;
   try {
     throwIfAborted(signal);
     // SSH exit 可能比 stdout 早到：成功需等三者，取消/读失败则不能继续挂着退出监听。
-    subscription = stream.onClose(exit.resolve);
+    subscription = stream.onClose(resolveExit);
     throwIfAborted(signal);
     signal?.addEventListener("abort", abort, { once: true });
-    stream.stdin.once("error", failure.reject);
+    stream.stdin.once("error", rejectFailure);
     const collected = Promise.all([
       readText(stream.stdout, onStdoutLine && ((line) => {
         if (!settled && !signal?.aborted) onStdoutLine(line);
       })),
       readText(stream.stderr),
-      exit.promise,
+      exit,
     ]);
-    const [stdout, stderr, exitCode] = await Promise.race([collected, failure.promise]);
+    const [stdout, stderr, exitCode] = await Promise.race([collected, failure]);
     throwIfAborted(signal);
     return { stdout, stderr, exitCode };
   } catch (error) {
@@ -152,7 +156,7 @@ export async function collectCommand(
   } finally {
     settled = true;
     signal?.removeEventListener("abort", abort);
-    stream.stdin.removeListener("error", failure.reject);
+    stream.stdin.removeListener("error", rejectFailure);
     subscription?.dispose();
   }
 }

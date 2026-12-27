@@ -1975,8 +1975,8 @@ function decorateLocalAgentService(raw: IZCodeAgentService): IZCodeAgentService 
           if (caller && !caller.isCurrent()) throw new Error("fault.connection.closed");
           return Reflect.apply(Reflect.get(agent, key), agent, args);
         };
-        // 事件工厂及监听器注册同步返回，不能把 Event / IDisposable 包成 Promise。
-        return /^on[A-Z]/.test(key) ? invoke() : runHostRequest(invoke);
+        // 修复原因（2026-12-27）：反射调用的返回值未知，仅普通请求在准入后转为 Promise，事件仍同步注册。
+        return /^on[A-Z]/.test(key) ? invoke() : runHostRequest(() => Promise.resolve(invoke()));
       };
     },
   });

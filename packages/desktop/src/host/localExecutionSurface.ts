@@ -400,12 +400,21 @@ export function createExecutionWindowChannel(options: {
   };
 }
 
+// 修复原因（2026-12-27）：显式沿用公开句柄的 AppControl 类型，避免桥的声明引用 services 私有实现。
+interface ExecutionNativeBridge {
+  browser: Browser;
+  appControl: AppControl;
+  bindOwner(grant: object, page: ExecutionPage): void;
+  ownsEvent(grant: object, channel: IChannel, id: number): boolean;
+  authorize(path: string): Promise<string>;
+}
+
 /** 原生权限只跟随原连接。Worker 的反向回调可能脱离 ALS，只能复核原 grant，不能猜当前窗口。 */
 export function createExecutionNativeBridge(
   caller: () => ExecutionPage | null | undefined,
   owner: (input: { workspacePath: string; workspaceIdentity?: string; sessionId: string }) =>
     { grant: object; route: IChannel } | undefined,
-) {
+): ExecutionNativeBridge {
   const pages = new WeakMap<object, ExecutionPage>();
   async function invoke<T>(page: ExecutionPage, request: NativeRequest, signal?: AbortSignal): Promise<T> {
     if (!page.current()) throw new Error("Execution connection closed");

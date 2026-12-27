@@ -1,8 +1,7 @@
 # 桌面端服务端 Manifest 自动更新
 
-> 个人构建已改为直接读取 `github.com/xiyewuqiu/ZCode` 的 GitHub Releases（generic provider），
-> 本文描述的上游服务端 manifest 链路当前代码不再使用，仅保留作历史参考。
-
+> ⛔ **历史文档（2026-12-27 核对）**：`71357ab6` 删除主进程 `autoUpdater.ts`，`d7b01e79` 移除 `electron-updater` 依赖和相关测试命令，`54939391` 删除自动更新 smoke 脚本。服务端 manifest 和个人构建曾用的 GitHub Releases 自动更新方案均已退役，本文仅作历史记录。
+> 现有 [macOS / Linux 清单生成脚本](../../packages/desktop/scripts/platform-update-metadata.mjs) 只写本地元数据，不负责上传、检查更新或安装。
 
 ## 背景
 

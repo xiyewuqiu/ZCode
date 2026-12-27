@@ -13,9 +13,13 @@ export function attachPluginUiResourceDeltaFeed(
   store: ConversationProjectionStore,
   scope: PluginUiSessionScope,
 ): () => void {
+  return attachFeedBySessionKey(store, buildPluginUiSessionKey(scope));
+}
+
+// 订阅只消费逻辑会话键；同一会话重新创建 scope 对象时不拆装监听。
+function attachFeedBySessionKey(store: ConversationProjectionStore, sessionKey: string): () => void {
   let entry = feeds.get(store);
   if (!entry) {
-    const sessionKey = buildPluginUiSessionKey(scope);
     const off = store.onLiveDeltas((deltas) => {
       for (const delta of deltas) {
         if (
@@ -48,8 +52,7 @@ export function usePluginUiResourceDeltaFeed(
 ): void {
   const sessionKey = scope ? buildPluginUiSessionKey(scope) : null;
   useEffect(() => {
-    if (!store || !scope) return;
-    return attachPluginUiResourceDeltaFeed(store, scope);
-    // scope 按会话键比较（SessionPane 每次渲染可能新建对象），不把对象本身放进依赖。
+    if (!store || sessionKey === null) return;
+    return attachFeedBySessionKey(store, sessionKey);
   }, [store, sessionKey]);
 }

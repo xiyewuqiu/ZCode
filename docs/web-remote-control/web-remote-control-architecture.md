@@ -1,6 +1,7 @@
 # Web 远程控制概览与外部 Relay 架构
 
-本文描述当前有效实现。旧的仓库内 relay、窗口 control socket、bridge token、HTTP bootstrap API 已移除，不再作为兼容路径。
+> ⛔ **历史架构（2026-12-27 核对）**：`71357ab6` 删除了桌面端 `webRemoteControlManager.ts` 和 `web-remote-relay/`，`d7b01e79` 删除了远控联调脚本和独立测试构建命令。下文记录当时的手机远控方案，不是现行部署或验收指南。
+> 当前的[独立 Web 客户端](../../README.md#web-开发)连接本地服务端，不是下文的桌面扫码远控入口。
 
 ## 产品概览
 
@@ -53,36 +54,18 @@
 | 远程工作区断开与重连               | [工作区重连](./mobile-remote-workspace-reconnect.md)                 |
 | 实时同步、snapshot 与 gap 恢复     | [任务实时同步](./task-realtime-sync.md)                              |
 | 输入 admission、队列与跨端命令路由 | [任务命令队列](../web-remote-control-task-command-queue.md)          |
-| V4 静态资源发布                    | [V4 部署](./remote-v4-static-deployment.md)                          |
+| V4 静态资源发布（历史）            | [静态部署](#静态部署)                                                |
 | 独立 OAuth 登录入口                | [Web Remote Login](./web-remote-login.md)                            |
 
-下文描述当前技术实现；[最小跑通规划](./web-remote-control-minimal-plan.md)仅作为历史记录，
-其中的仓库内 relay、专用 mobile host 和旧联调命令不适用于当前链路。
+下文记录外部 Relay V2 方案。更早的[最小跑通规划](./web-remote-control-minimal-plan.md)采用仓库内 relay 和专用 mobile host，不属于这套方案。
 
 ## 入口
 
-Desktop 和 mobile web 使用当前 endpoint origin 的 Relay V2 入口；HTTPS 对应 WSS，HTTP 对应 WS：
-
-```bash
-production/default: wss://zcode.z.ai/api/v1/remote/ws2
-test endpoint:       wss://zcode.z.ai/api/v1/remote/ws2
-local/custom:        ws://localhost:3030/api/v1/remote/ws2
-```
-
-`ZCODE_WEB_REMOTE_CONTROL_RELAY_WS_URL` 仍是桌面 relay 的最高优先级显式调试覆盖，必须指向 V2
-入口。没有覆盖时，localhost/custom endpoint 同样从各自 origin 推导 relay。当前桌面版本生成
-`/remote/v4` 二维码；`ZCODE_WEB_REMOTE_CONTROL_URL` 用于显式调试覆盖。
-
-开发时可以把手机页指向本地 web：
-
-```bash
-ZCODE_WEB_REMOTE_CONTROL_URL=http://localhost:5173/remote/v4 \
-# 历史：dev:web-remote-control（该包已移除）
-```
+旧版 Desktop 和 mobile web 从 endpoint origin 推导 `/api/v1/remote/ws2`，HTTPS 对应 WSS，HTTP 对应 WS。桌面生成 `/remote/v4` 二维码；当时可分别覆盖 relay 地址和手机页面地址用于联调。
 
 ## 静态部署
 
-手机 V2 页面只通过 OSS 多版本流水线发布，无需入口变量。在主流水线手动运行 `upload:remote:test`、`upload:remote:prod`，或各自的 `:latest` job；环境、版本选源与生产限制见 [OSS 多版本部署](./remote-v4-static-deployment.md#gitlab-ci-测试与生产-oss-多版本产物)。
+旧版手机页面按 App 版本隔离静态资源，网关根据 `app_version` 选择页面。下图只记录当时的设计：
 
 ```text
 选定 commit/tag → 按 app 版本构建 /remote/v4/<version>/ 资源
@@ -90,9 +73,7 @@ ZCODE_WEB_REMOTE_CONTROL_URL=http://localhost:5173/remote/v4 \
               → 网关按 app_version 选择 index、按目录选择静态资源
 ```
 
-页面路由固定为 `/remote/v4`。旧 `/remote`、`/remote/v3`、`/remote/v4` Docker 单版本部署冻结在最后一次 V1 镜像；仓库已删除相应构建、推送、验证入口，不得覆盖旧部署。`/remote/__test__` 的独立测试链继续保留，使用方式见[静态部署文档](./remote-v4-static-deployment.md)。
-
-OSS 的版本选择、环境隔离、latest 规则、网关路由及验收见[多版本部署](./remote-v4-static-deployment.md)。发布前必须完成 [Relay V2 外部依赖与真机验收](./relay-v2-pairing.md#外部依赖与发布顺序07)。
+`0a1fc56d` 移除了 `/remote`、`/remote/v3` 和 `/remote/v4` 的单版本构建命令，`d7b01e79` 移除了 `/remote/__test__` 的独立测试构建命令。截至 2026-12-27，当前树没有原 V4 静态部署文档和 OSS 发布任务。[Relay V2 收口任务](../issues/web-remote-control-relay-v2/07-contract-v1-removal-and-docs.md) 仅记录当时的迁移与验收进度，不是发布手册。
 
 ## Transport
 
@@ -156,7 +137,7 @@ bytes。raw frame/ACK 不进入 desktop main 的普通 50 项 app payload buffer
 
 验收见 MRL01/MRL02：真实 Web 页面读取合成 8 MiB RPC 响应后只挂载一次；真实 adapter
 覆盖 6/8/16 MiB、在途余量、ACK 丢失后重放、暂时不可发送、身份隔离、硬上限与 deadline。
-候选入口：`pnpm exec tsx packages/web/test/e2e/remote-control/transport/manual-review/pending/remote-large-rpc.mjs`。
+当时的候选脚本 `packages/web/test/e2e/remote-control/transport/manual-review/pending/remote-large-rpc.mjs` 已不在当前树。
 
 `mobile-view-state-update` 除了 `activeWorkspaceKey`、`activeTaskId`、`updatedAt`，还可以携带
 `deviceInfo`。该字段由手机浏览器端采集，只包含浏览器可稳定获得的受控信息：`platform/version/name`、
@@ -443,7 +424,7 @@ Mobile web 连接流程：
 2. 通过 `WebRemoteControlTerminalTransport` 申请 role=terminal token，连接 ws2?token&mid，再发送 V2 auth_init(device_sid)；401 回登录，AUTH_FAILED 显示账号归属失败与切换账号动作。
 3. paired 后发送 `bootstrap-request`；v4 使用响应中的可选 `desktopAppVersion` 校验 URL。
    首次不一致时校正并导航，已进入页面时保留页面并提示确认后重新加载；旧桌面缺字段时保持原行为。
-   重连/回前台时即使 bridge 健康也重新校验，具体边界见 [v4 版本同步](./remote-v4-static-deployment.md#v4-url-与桌面实际版本同步)。
+   重连或回到前台时，即使 bridge 健康也会重新校验 URL 中的 `app_version`。
 4. 优先采用 `mobileViewState ?? initialViewState` 中可 bridge 的 workspace；旧目标缺席或离线时，
    回退到第一个可 bridge 的 workspace。只有没有可 bridge 候选时才选择离线项。
 5. 若目标远程工作区尚不具备 bridge 条件，渲染 home-only `Root`，保留工作区列表与重连入口；

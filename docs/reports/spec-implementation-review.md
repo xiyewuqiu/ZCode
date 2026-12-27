@@ -1,10 +1,10 @@
-# S4-3 规格与实现对照复核（Wave 3.2）
+# S4-3 规格与实现对照复核（Wave 3.3）
 
-复核时点：2026-12-27 20:29:53 +08:00（最后一次只读取证，开始于 20:22:37）。基线为 `0c590328` 加当时未提交的 S1–S3 工作树，不等同于该提交自身。只写本报告。未运行仓库脚本、门禁、freshness、测试、构建、类型检查、Lint、应用或数据库，未安装依赖、未写 Git。**静态已实现不等于 Verify、E2E 或真机通过。**
+静态取证：2026-12-27 13:53:18–13:56:57 UTC。基线为 `4ff5b3d7`（HEAD）加当时未提交的 S1–S3 工作树，含未跟踪的拆分文件，不等同于该提交自身。本轮对照四个拆分入口的状态归属和关键分支，复核模型目录回执、外部 API 合同及 S3-4 回执。C3-A 仍为部分，C7-5 仍为已实现；未逐项重审的场景沿用 Wave 3.2 静态判定。**静态已实现不等于 Verify、E2E、instrumentation 或真机通过。**
 
 ## 口径与统计
 
-按 `git log --name-status` 的新增记录取集：`b2a84530` 新增 10 个专题（另有 README 索引），`0c590328` 新增 `agent-team-runtime.md`。前轮误计的 `desktop-agent-evolution.md` 是已有路线图，保留其有效边界说明，不进分母。补入 `shared-wire-validation.md`。范围为 `docs/specs/` 下这 11 个文件的当前内容，不把相邻旧规格、退役功能或重复的补充合同另算。
+按 `git log --name-status` 的新增记录取集：`b2a84530` 新增 10 个专题（另有 README 索引），`0c590328` 新增 `agent-team-runtime.md`。前轮误计的 `desktop-agent-evolution.md` 是已有路线图，保留其有效边界说明，不进分母。补入 `shared-wire-validation.md`。范围为 `docs/specs/` 下这 11 个文件，不把相邻旧规格、退役功能、实现拆分或重复的补充合同另算。
 
 | 规格（含验收行号） | 场景 | 已实现 | 部分 | 缺失 |
 | --- | ---: | ---: | ---: | ---: |
@@ -14,7 +14,7 @@
 | indexing-enhancer-v3.md:46–51 | 6 | 5 | 1 | 0 |
 | source-authority-reconnect.md:84–89 | 6 | 2 | 4 | 0 |
 | cross-window-takeover.md:137–143,144 | 8 | 5 | 3 | 0 |
-| external-api-control-plane.md:167–178 | 12 | 10 | 2 | 0 |
+| external-api-control-plane.md:169–180 | 12 | 10 | 2 | 0 |
 | session-execution-recovery.md:144–156 | 13 | 12 | 1 | 0 |
 | context-economics.md:161–167 | 7 | 4 | 3 | 0 |
 | agent-team-runtime.md:147–152 | 6 | 2 | 4 | 0 |
@@ -23,47 +23,60 @@
 
 按规格实际列出的验收行计数：Team 将 AT01–24 合写为六组，没有人为拆分编号；共享 wire 单列内部恢复事件一条和七条可重复验收。若仅计后者七条，则总数 88，已实现 59、部分 29、缺失 0。C3 两张表按同 ID 合并；补充合同落实到原行。**已实现**指主要判定分支可静态对应；**部分**指已有实现但仍有具体子条件或跨端链未证实，不直接认定为缺陷；**缺失**指场景没有实现入口。零缺失不说明所有子条件均满足。
 
-下表行号均为上述工作树的 1 起始行。路径前缀：`D` = `packages/desktop/src`，`S` = `packages/services/src`，`Z` = `S/zcode-agent`，`W` = `packages/web/src`，`U` = `packages/ui/src`，`X` = `packages/server/src/external-api`，`P` = `packages/shared/src`，`E` = `packages/context-engine/src`，`K` = `apps/zcode-cli/packages/core/src`，`B` = `apps/zcode-cli/packages/bootstrap/src`，`V` = `B/zcode-protocol-v4`，`T` = `apps/zcode-cli/packages/cli/src/terminal-attachment`。相同目录中重复出现的文件可沿用本节别名。
+行号从 1 起。路径前缀：`D` = `packages/desktop/src`，`S` = `packages/services/src`，`Z` = `S/zcode-agent`，`W` = `packages/web/src`，`U` = `packages/ui/src`，`X` = `packages/server/src/external-api`，`P` = `packages/shared/src`，`E` = `packages/context-engine/src`，`K` = `apps/zcode-cli/packages/core/src`，`B` = `apps/zcode-cli/packages/bootstrap/src`，`V` = `B/zcode-protocol-v4`，`T` = `apps/zcode-cli/packages/cli/src/terminal-attachment`。后文可沿用已定义的文件别名。
+
+## Wave 3.3 拆分对照
+
+`architecture-policy.yaml:211–223,691–715,2010–2047` 将 23 个新增实现文件归入 3 个既有 managed 模块，未新增例外。下表行数仅指入口文件，由 HEAD 到工作树；不把移出的代码当成删除的能力。抽查的原件复核、准入与清理顺序仍由原所有者负责，未见新增并行权威；这不是全量语义等价证明。
+
+| 入口（HEAD → 工作树行数） | 归属与新增文件 | 关键顺序与等价边界 |
+| --- | --- | --- |
+| `D/main/sessionResidentHub-implementation.ts` 1902 → 541 | `desktop-local-execution`，2 个 | `sessionResidentHubRouting.ts:71–110` 持有 Host、session、lease、pending 表 → `sessionResidentHubSubscriptions.ts:29–92,170–217` 在同一实例上处理挂接和回执 → 入口 `:37,244–303,465–535` 复用该实例重绑和分派。重绑不另发写代，接管仍由 Routing 复核。 |
+| `Z/zcodeAgentService-implementation.ts` 7195 → 451 | `node-bootstrap`，14 个 | 入口 `:62–89,237–297` 创建一次 state，组合 routes、policy、clients 与 RPC 方法，再安装写闸门；`Z/zcodeAgentServiceState.ts:198–225` 持有 client/session、临时路由及 child 登记。命令发出 → 复核原 Worker、父路由和 ACK → 按实际 accepted 结算临时路由，不另建 accepted 表。 |
+| `S/context/contextService-implementation.ts` 1139 → 494 | `node-bootstrap`，1 个 | 入口 `:62–69,189–219,316–349,491–492` 从同一个 pool 取得队列、借用、撤权与释放操作；`S/context/contextServiceEngines.ts:132–146,189,218–220,275–320,668–677` 管引擎及退休集合。删除仍在排队前固定目标，排空后经注册表锁复核，不另建 enablement。 |
+| `K/subagent/runner-implementation.ts` 3602 → 468 | `cli-session-execution`，6 个 | 入口 `:118–119,174–198,338,440–465` 选用注入的 registry 或创建缺省实例，前台、后台和等待共用它；`runner-lifecycle.ts:551–579,634–644` 按原登记回滚，`runner-settlement.ts:39–58,360–378` 复核登记和执行代。关闭仍先尝试停止，再取消、排空、释放并汇总异常。 |
+
+`S/session/index.ts:8` 公开导出 `buildPerTurnChangeSummaries`；`S/node-bootstrap/module.ts` 的依赖清单包含 `session`。摘要的公开入口不是对 `taskChangeSummary` 实现文件的跨模块深引用。
 
 ## 1. 本地中央执行服务（C1）
 
-`Hub` = `D/main/sessionResidentHub-implementation.ts`；`Root` = `D/main/localExecutionProcess.ts`；`Central` = `S/localRuntimeComposition/centralService.ts`。
+`Hub` = `D/main/sessionResidentHub-implementation.ts`；`Routing` = `D/main/sessionResidentHubRouting.ts`；`Subs` = `D/main/sessionResidentHubSubscriptions.ts`；`Root` = `D/main/localExecutionProcess.ts`；`Central` = `S/localRuntimeComposition/centralService.ts`。
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
-| 1 双窗冷开、空库、重复组装 | 部分 | `Root:19–42`、`Hub:182–197`、`Central:33–36,73–117`、`S/localRuntimeComposition.ts:77–122` 先登记单根再等待启动；两窗同时阻塞读库时均不早就绪且握手零 Worker 未完整串证。 |
+| 1 双窗冷开、空库、重复组装 | 部分 | `Root:19–42`、`Hub:47–68`、`Central:33–36,73–117`、`S/localRuntimeComposition.ts:77–122` 先登记单根再等待启动；两窗同时阻塞读库时均不早就绪且握手零 Worker 未完整串证。 |
 | 2 单 Worker、只读与管理面 | 部分 | `Central:144–152`、`S/node.ts:1827–1843,2065–2072`、`D/host/sessionResidentAgentService.ts:385–429` 分隔 spawn 和写权；重挂期间管理面插件、MCP 可用性未逐项闭合。 |
 | 3 首读前断开、退出、探测期间进出工作 | 部分 | `S/localRuntimeComposition/windowSurface.ts:20–40` 连接后复查；`Central:81–117`、`S/node.ts:1827,2674–2694` 有存活和关闭屏障；尚不足以证明所有异常均回收扫描与传输且探测必失效。 |
 | 4 项目库/worktree 等待中关闭 | 已实现 | `S/node.ts:1829–1843,1856–1879,2674–2694`、`Central:125–143`：闸门与预留提交前复核原服务，已进入操作由 runWhileOpen 和关闭屏障收尾。 |
-| 5 最后一窗、重开与显式退出 | 部分 | `Hub:182–197,385–448`、`Root:19–42`、`D/main/desktopHostProcess.ts:912–953` 保留/重用根并拒绝 closing；未串完真实 exit、审批排空及独立 Server/远端隔离。 |
-| 6 接线、InitLocal 和 A 窗交付失败 | 部分 | `Root:36–70`、`D/main/desktopHostProcess.ts:899–953,976–993`、`Hub:192–239` 有注册、端口关闭与路由边界；延迟 exit 禁止再 fork、serve 已送达后只撤 A 且 B 继续的完整异常路径未确认。 |
+| 5 最后一窗、重开与显式退出 | 部分 | `Hub:47–68,244–307`、`Root:19–42`、`D/main/desktopHostProcess.ts:912–953` 保留/重用根并拒绝 closing；未串完真实 exit、审批排空及独立 Server/远端隔离。 |
+| 6 接线、InitLocal 和 A 窗交付失败 | 部分 | `Root:36–70`、`D/main/desktopHostProcess.ts:899–953,976–993`、`Hub:57–128,148–165` 有注册、端口关闭与路由边界；延迟 exit 禁止再 fork、serve 已送达后只撤 A 且 B 继续的完整异常路径未确认。 |
 
 ## 2. 多端挂接（C3）
 
-`Web` = `W/platform/webAttachment.ts`，`Android` = `packages/android/app/src/main/java/com/example/zcode_mobile`。覆盖规格 82–95 行的原值与入口收口。
+`Web` = `W/platform/webAttachment.ts`，`Android` = `packages/android/app/src/main/java/com/example/zcode_mobile`，`AndroidTest` = `packages/android/app/src/androidTest/java/com/example/zcode_mobile`。覆盖规格 82–95 行的原值与入口收口。
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
 | W1 冷挂接 | 已实现 | `W/session-attach/index.ts:17–50`、`W/main.tsx:88–91` 拒非根、未知参数和非法目标；`Web:49–97,394–427` 按原值匹配，单次 existing-only 定向读取；`T/controller.ts:53–81` 固定目标。 |
 | W2 观察、拒写仍可读 | 部分 | `W/platform/webAttachmentSession.ts:40–102`、`Web:151–215,256–274,424–434`、`U/v4/SessionPane.tsx:708,4156–4221,4747–4753`、`T/client.ts:404–447` 有代理和写守卫；旧对话框、拖放、审批等所有手势零写尚未逐路证实。 |
 | W3 断线、缺口与旧 ACK | 已实现 | `packages/client/src/session-attach/controller.ts:60–134,157`、`W/main.tsx:358–424,485`、`Web:151–215` 绑定当前代；`T/client.ts:297–365,453–484`、`T/controller.ts:271–301` 重建游标与连接，不补造 epoch、不重送原输入。 |
-| A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/MainActivity.kt:59–67,96,144,221–224`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查；旋转、恢复、通知和正式包所有入口均拒绝的链未穷尽。 |
+| C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查。按 S3-4 回执复核 `Android/MainActivity.kt:65–118,137–140,158–185,201–209`、`Android/ui/RemoteControlApp.kt:600–624`：入口与当前位置分存，恢复按入口复核；无位置失败页不从 `entryUrl` 回填，显示错误后直接返回，不自动加载、不可重试。非法 `data` 不回退 `EXTRA_TEXT`，`ACTION_MAIN` 不选目标。`AndroidTest/ExampleInstrumentedTest.kt:78–96,266–319` 含连续两次保存恢复及 Intent 断言，未执行。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知不携带 URL；正式包全入口、通知唤回与旋转交错仍缺真机证据。 |
 | T 终端 | 已实现 | `T/client.ts:143–162,211–266,283–322,383–411,441–484`、`T/controller.ts:53–81,239–243,271–301` 校验工作区与种类，明确 failed 不作 unknown，未知只查原键，重连保留只读屏障。 |
 
 ## 3. 命令准入（C5）
 
-`Source` = `Z/sourceSessionWrites.ts`，`Admission` = `Z/sessionWriteAdmission.ts`，`Agent` = `Z/zcodeAgentService-implementation.ts`，`Inbox` = `V/commands/inbox.ts`，`Gateway` = `V/v4-gateway.ts`。
+`Source` = `Z/sourceSessionWrites.ts`，`Admission` = `Z/sessionWriteAdmission.ts`，`Agent` = `Z/zcodeAgentService-implementation.ts`，`Routes` = `Z/zcodeAgentServiceRoutes.ts`，`Conversation` = `Z/zcodeAgentServiceConversation.ts`，`Inbox` = `V/commands/inbox.ts`，`Gateway` = `V/v4-gateway.ts`。
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
 | 1 同 owner 竞争 | 已实现 | `Source:75–115,128–174,184–197` 按物理 Agent 分表，同步预占，按原 signal、active 与 epoch 结算和清理。 |
-| 2 唯一写入口 | 已实现 | `S/extensions/sessionControls.ts:165,218`、`S/app-control/execution.ts:270`、`Z/zcodeTaskIndexSyncer.ts:597`、`Z/zcodeTaskServiceAdapter.ts:435,1817,1875`、`D/host/sessionResidentAgentService.ts:427–429`、`Source:272–292` → `Admission:91–109,139–158`、`Agent:5928` → `Inbox:281–367`。 |
+| 2 唯一写入口 | 已实现 | `S/extensions/sessionControls.ts:165,218`、`S/app-control/execution.ts:270`、`Z/zcodeTaskIndexSyncer.ts:597`、`Z/zcodeTaskServiceAdapter.ts:435,1817,1875`、`D/host/sessionResidentAgentService.ts:427–429`、`Source:272–292` → `Agent:237–297`、`Admission:91–109,139–158` → `Conversation:256–273,392–431` → `Inbox:281–367`。 |
 | 3 同键去重、改意图冲突 | 已实现 | `Inbox:123–149,306–316,381–393,439–452` 比较 requestIdentity，按会话隔离飞行与已结算记录；`Admission:32–50` 固定工作区。 |
-| 4 丢 ACK | 已实现 | `Admission:139–158`、`Agent:5452–5453`、`Inbox:622–667` 只查原键，错号、不可查不重投。 |
-| 5 无 ID 创建一次性授权 | 已实现 | `Z/sessionCreationAdmission.ts:24–38,78–82`、`Source:216–230,272–283`、`Admission:80–91,109–123` 一次消费并复核目标、预留和 ACK。 |
-| 6 fork/selection child | 已实现 | `Agent:1697–1829,6076`、`Source:240–265`、`Admission:109–123` 绑定物理 client、父与 nonce，登记和结算不得复用异代子路由。 |
+| 4 丢 ACK | 已实现 | `Admission:139–158`、`Z/zcodeAgentServiceInteraction.ts:450–464`、`Inbox:622–667` 只查原键，错号、不可查不重投。 |
+| 5 无 ID 创建一次性授权 | 已实现 | `Z/sessionCreationAdmission.ts:24–38,78–82`、`Source:216–230,272–283`、`Admission:80–91,109–123`、`Conversation:420–431` 一次消费并复核目标、预留和 ACK。 |
+| 6 fork/selection child | 已实现 | `Routes:194–297`、`Conversation:395–420`、`Source:240–265`、`Admission:109–123` 绑定物理 client、父与 nonce，登记和结算不得复用异代子路由。 |
 | 7 blocked 与相似 payload | 已实现 | `Admission:24–27,109–123`、`P/zcode-protocol-v4/command.ts:464–500`、`V/commands/handlers/fork-edit-retry.ts:185–232`、`Gateway:2936–2940` 按精确 kind 派生，阻止编辑回父且释放原 pin。 |
-| 8 闸门期间换代 | 部分 | `Source:159–197,415–464`、`Agent:914–977,5928–6076`、`S/node.ts:1839–1843` 检查代及路由；Worker 重启、父路由替换与迟到清理所有交错尚未逐分支闭合。 |
+| 8 闸门期间换代 | 部分 | `Source:159–197,419–468`、`Routes:48–111`、`Conversation:256–273,380–431`、`S/node.ts:1839–1843` 检查代及路由；Worker 重启、父路由替换与迟到清理所有交错尚未逐分支闭合。 |
 | 9 有界 CAS | 已实现 | `Z/zcodeV4HostCommand.ts:141–175`、`Admission:109–123`、`Inbox:293–316` 匹配 ACK 后仅 stale 用 revisionAtDecision。 |
 | 10 不另建 accepted 权威 | 已实现 | `Inbox:281–367,439–479`、`Gateway:2920–2940`、`Admission:91–109` 由 Inbox 准入、网关结算，索引更新不是执行裁决。 |
 | 11 旧 RPC 规范化屏障 | 部分 | `B/zcode-protocol/server.ts:719–821`、`Gateway:3094–3097`、`Inbox:428–452` 有 legacy 交接；空白 ID 的 stop、close、后台取消在等待换代后的全部实例复核未证齐。 |
@@ -71,7 +84,7 @@
 
 ## 4. 索引与增强（C8）
 
-`Enhance` = `S/prompt-enhancer/promptEnhancerService.ts`，`Run` = `E/promptEnhancerRun.ts`，`Context` = `S/context/contextService-implementation.ts`。
+`Enhance` = `S/prompt-enhancer/promptEnhancerService.ts`，`Run` = `E/promptEnhancerRun.ts`，`Context` = `S/context/contextService-implementation.ts`，`Engines` = `S/context/contextServiceEngines.ts`。
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
@@ -80,7 +93,7 @@
 | 3 建库中、部分、空和普通故障 | 已实现 | `Enhance:149–173` 禁止启动索引，`E/promptEnhancerTools.ts:39–53` 分类，`Run:102–118,277` 传状态和元数据。 |
 | 4 错身份、断连 | 已实现 | `Enhance:125–173,327–349`、`Run:144–157,247–257` 校验身份及端点，失权不继续交付旧证据。 |
 | 5 有界正文与截断 | 已实现 | `Enhance:197–240,304` 以同一 readTextFile 的 offset、bytesRead、totalBytes 与 truncated 判定前缀。 |
-| 6 删除排空时启用新代 | 已实现 | **纠正前轮缺失**：`Context:907–938` 在排队前读取目标，`Context:761–790` 撤权并等 retired 借用，`E/indexRegistry.ts:214–235,262–285` 锁内再验目标与 enabled；有新代则拒绝，不执行目录删除和旧零值发布。 |
+| 6 删除排空时启用新代 | 已实现 | `Context:316–349` 在排队前读取目标，`Context:189–219`、`Engines:275–320,396–401` 撤权并等 retired 借用，`E/indexRegistry.ts:214–235,262–285` 锁内再验目标与 enabled；有新代则拒绝，不执行目录删除和旧零值发布。 |
 
 ## 5. Source 与重连（C9）
 
@@ -101,33 +114,33 @@
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
-| 1 一个 owner、一个只读 | 已实现 | `Hub:806–883,883–954`、`D/host/sessionResidentAgentService.ts:190–207,427–429`、`U/v4/SessionPane.tsx:708,4211–4221` 独立只读流，重连不授写。 |
-| 2 忙拒绝、下次重新查询 | 已实现 | `Hub:1571–1606`、`Bus:298–326,378–405`、`U/hooks/useZCodeAgentService.ts:109–140,165–168`；比较 state 和 ownerBusy，重新查权仍只读可清旧提示，不改变 lease。 |
-| 3 detached owner 树释放 | 已实现 | `Owner:543–596,686–690` 先封树释放并排空，`Hub:1488–1515,1612–1709` 复核旧写代后签发新 lease。 |
-| 4 握手中两端退出 | 已实现 | `Hub:1438–1473,1631–1656,1681–1709,1795–1816` 摘 pending 并复查原对象和写租约，迟到结果不改同号后继。 |
-| 5 重挂保留 Host | 已实现 | `Hub:385–448` 检查占用和交接，仅更新窗口绑定，不复制 Runtime 或写代。 |
+| 1 一个 owner、一个只读 | 已实现 | `Subs:29–217,282–360,363–546`、`D/host/sessionResidentAgentService.ts:190–207,427–429`、`U/v4/SessionPane.tsx:708,4211–4221` 独立只读流，重连不授写。 |
+| 2 忙拒绝、下次重新查询 | 已实现 | `Routing:430–653`、`Bus:298–326,378–405`、`U/hooks/useZCodeAgentService.ts:109–140,165–168`；比较 state 和 ownerBusy，重新查权仍只读可清旧提示，不改变 lease。 |
+| 3 detached owner 树释放 | 已实现 | `Owner:543–596,686–690` 先封树释放并排空，`Routing:430–653` 复核旧写代后签发新 lease。 |
+| 4 握手中两端退出 | 已实现 | `Subs:170–360,363–546,679–689`、`Routing:430–653` 摘 pending 并复查原对象和写租约，迟到结果不改同号后继。 |
+| 5 重挂保留 Host | 已实现 | `Hub:244–303` 检查占用和交接，仅更新窗口绑定，不复制 Runtime 或写代。 |
 | 6 远端换代 | 部分 | `Registry:584–755`、`Remote:313–362,492–534,961–975` 有旧回调屏障；失败提示到渲染端不伪造停止尚未逐路证齐。 |
-| 7 后台 run 保活 | 部分 | `Hub:448,1571–1578`、`Bus:208,298–326,378–405,480,539–560,610–611` 有 run 路由和原件释放；所有后台终态到最终回收链未闭合。 |
-| 8 静态清理与导入导出 | 部分 | `Hub:182–239,806–883`、`Owner:543–596`、`Bus:378–405` 支持 owner/lease 分工；未完成全目标文件占位、冲突、导入和导出穷举，不以局部审阅代替全量审计。 |
+| 7 后台 run 保活 | 部分 | `Hub:307,391–409`、`Routing:515–523`、`Bus:208,298–326,378–405,480,539–560,610–611` 有 run 路由和原件释放；所有后台终态到最终回收链未闭合。 |
+| 8 静态清理与导入导出 | 部分 | `Hub:47–128,465–535`、`Routing:71–110`、`Owner:543–596`、`Bus:378–405` 支持 owner/lease 分工；拆分文件局部检索不等于全目标文件占位、冲突、导入和导出穷举。 |
 
 ## 7. 外部 API 控制面
 
-本节省略 `X/` 前缀，含规格 184–203 行适配层合同。
+本节省略 `X/` 前缀，含规格 111、124、136、186–207 行补充合同。
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
 | 1 先握手、错误帧和标准输出 | 已实现 | `stdio.ts:47–69,98–196`、`http.ts:321–381`、`dispatcher.ts:98–136,189–213` 分流握手与请求；maxLineBytes 已验正安全整数。 |
 | 2 loopback、Bearer、替换和过期 | 已实现 | `http.ts:40–48,248–258`、`auth.ts:24`、`connections.ts:139–176` 绑定 lifetime，删除、替换与到期撤销旧连接。 |
 | 3 同 clientId 两连接 | 已实现 | `connections.ts:47–96`、`Source:80–115,128–174` 使用独立连接 signal，不按声明 clientId 分享写权。 |
-| 4 HTTP、stdio、可信 relay | 部分 | `dispatcher.ts:189–266`、`handlers.ts:427–484` 统一调用 Agent；未独立证实所有可信 relay 都注入同一物理 Agent。 |
-| 5 queue/input/approval/session | 已实现 | `handlers.ts:468–484,522–555,686,736–778,860` → `Source:272–292` → `Inbox:281–367`，未另设 accepted 表。 |
-| 6 复投和未知查询 | 已实现 | `handlers.ts:379–404,700–709`、`Inbox:439–452,622–667`、`T/client.ts:383–411,441–467` 只按原键查询一次，业务 failed 不作未知。 |
-| 7 abort 与迟到 ACK | 已实现 | `connections.ts:139–176`、`Source:82–103,159–197,272–292` 区分 active 和 committed，只清本代，已进入操作按原结果收尾。 |
-| 8 目标原值和授权 | 已实现 | `dispatcher.ts:161–181,251–266` 先验原值后解析；`handlers.ts:134–164,607–612`、`connections.ts:8–17,78–96` 复核 cwd、identity、端点、会话和 existing-only。 |
-| 9 连续事件 | 已实现 | `subscriptions.ts:105–144,240–255,352–355` 基于 readSessionEvents，错 session、seq 或 epoch 拒绝，不合成补帧。 |
-| 10 订阅背压 | 已实现 | `subscriptions.ts:474–515,568–625,655–668`、`http.ts:391–443` 按连接串行 poll，等待 sink，再推进游标并按上限或关闭收尾。 |
-| 11 能力交集 | 已实现 | `dispatcher.ts:48,98–136,213–286`、`handlers.ts:434–450` 握手冻结与逐请求 handler/能力复查并存。 |
-| 12 ACK 与派生绑定 | 部分 | `handlers.ts:339–379,468–484`、`Admission:109–123`、`Agent:1697–1755` 有目标、命令和 child 校验；所有 interaction/child 与 clientId 错配组合未逐项证实。 |
+| 4 HTTP、stdio、可信 relay | 部分 | `dispatcher.ts:189–266`、`handlers.ts:432–489` 统一调用 Agent；未独立证实所有可信 relay 都注入同一物理 Agent。 |
+| 5 queue/input/approval/session | 已实现 | `handlers.ts:473–503,527–560,691,742–784,866` → `Source:272–292` → `Inbox:281–367`，未另设 accepted 表。 |
+| 6 复投和未知查询 | 已实现 | `handlers.ts:337–409,705–718`、`Inbox:439–452,622–667`、`T/client.ts:383–411,441–467` 只按原键查询一次，业务 failed 不作未知。 |
+| 7 abort 与迟到 ACK | 已实现 | `connections.ts:139–176`、`Source:82–103,159–197,272–292` 区分 active 和 committed，只清本代，已进入操作按原结果收尾；关闭 scope 的对外失败不重写 Agent 结算。 |
+| 8 目标原值和授权 | 已实现 | `dispatcher.ts:161–181,251–266` 先验原值后解析；`handlers.ts:134–164,612–624`、`connections.ts:8–17,78–96` 复核 cwd、identity、端点、会话和 existing-only。只有 identity 时按本地候选授权，不借同路径远端绑定；远端句柄不能缺 identity。 |
+| 9 连续事件 | 已实现 | `subscriptions.ts:71–97,121–170,256–271,368–371` 基于 readSessionEvents，错 session、seq 或 epoch 拒绝，不合成补帧；`turn.started` 共用投影，隐藏 model-only 正文，只保留可供 stop 使用的合法原执行号。 |
+| 10 订阅背压 | 已实现 | `subscriptions.ts:490–531,551–554,584–641,671–684`、`http.ts:391–443` 按连接串行 poll，等待 sink，再推进游标并按上限或关闭收尾。 |
+| 11 能力交集 | 已实现 | `dispatcher.ts:48,98–136,213–286`、`handlers.ts:439–455` 握手冻结与逐请求 handler/能力复查并存。 |
+| 12 ACK 与派生绑定 | 部分 | `handlers.ts:337–384,473–503,713–718` 直接回执和查账均核验交互裁决的握手身份，排除模式切换，只有直接回执可比较原选项；`Admission:109–123`、`Routes:194–252` 核验目标、命令和 child。所有 interaction/child 与 clientId 错配组合未逐项证实。 |
 
 ## 8. 会话执行恢复
 
@@ -135,18 +148,18 @@
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
-| 1 只读工具候选 | 已实现 | `R:104–123,381–393`、`C:184–198`、`H:250–289` 校验只读、原输入与已验证边界，只输出候选，不调用模型或工具。 |
+| 1 只读工具候选 | 已实现 | `R:104–123,381–393`、`C:195–209`、`H:250–289` 校验只读、原输入与已验证边界，只输出候选，不调用模型或工具。 |
 | 2 重复调用号、输入及声明位置 | 部分 | `R:70–83,104–123` 遇到工具、位置、输入冲突才将声明记空；同号且字段完全相同仍进入 selectToolPartsForHistory，不能由此证明所有重复号一律进入 unknown。 |
 | 3 provider-native 同号 | 已实现 | `R:67–69,83–87,110–119` 分离本地与 provider 回执。 |
-| 4 usage 完成缺唯一回执 | 已实现 | `C:118–128,167–175` 仅唯一完成或错误结果可对账，缺证据保留未知。 |
+| 4 usage 完成缺唯一回执 | 已实现 | `C:129–139,178–186` 仅唯一完成或错误结果可对账，缺证据保留未知。 |
 | 5 用户输入缺 promotion | 已实现 | `R:423–457,473–514` 按原行和序号 CAS，未知保留并再次读取，不重发。 |
 | 6 后台缺回执 | 已实现 | `R:458–464,495–505` 仅旧后台通知 discarded/session_resumed，非 admitted 不重复结算。 |
-| 7 遗留审批 | 已实现 | `R:216–219`、`C:88–94,178–185` 只投影待确认，不恢复旧 waiter。 |
+| 7 遗留审批 | 已实现 | `R:216–219`、`C:99–105,189–196` 只投影待确认，不恢复旧 waiter。 |
 | 8 todo/target 不可读 | 已实现 | `H:233–243`、`recovery/context.ts:6–52` 两者独立默认 unavailable，读取异常不阻断历史。 |
-| 9 checkpoint 无效、过期或缺失 | 已实现 | `C:68–81,122–128,185–193` 区分 notRead、missing、invalid、stale 和 verified，仅有真实证据才生成候选。 |
+| 9 checkpoint 无效、过期或缺失 | 已实现 | `C:79–92,133–139,196–204` 区分 notRead、missing、invalid、stale 和 verified，仅有真实证据才生成候选。 |
 | 10 恢复事件发布失败 | 已实现 | `H:267–294` 先发布再 finishRecovery；`R:157` 的清理不提前发生。 |
 | 11 warm/history-only | 已实现 | `H:50–81,143–151,211–214,277–278`、`R:50` 仅冷恢复 owner 取得 opening，缺 opening 时不分类中断。 |
-| 12 unknown 全局阻断 | 已实现 | `C:174–193` 未知使 requiresConfirmation 为真，并截断候选生成。 |
+| 12 unknown 全局阻断 | 已实现 | `C:185–204` 未知使 requiresConfirmation 为真，并截断候选生成。 |
 | 13 historyFirst 失败与 READY | 已实现 | `Gateway:794–818,846–869` 失败不重启，捕获原 opening/ready，guard 拒绝新写；`Inbox:381–393,439–452` 另行回放原键。 |
 
 ## 9. 上下文经济性
@@ -159,24 +172,24 @@
 | 2 仅 cache 子集不算总量 | 部分 | `Usage:119,207–245`、`runtime/helpers/tool-result.ts:43–55`、`runtime/methods/compact.ts:297–338` 有分层，未穷尽各 provider 缺报进入 boundary 的转换。 |
 | 3 损坏或未闭合工具对 | 已实现 | `runtime/helpers/compact-selection.ts:18–77,127–178,322–337`、`runtime/methods/compact.ts:200,445` 原始历史先扫描再投影。 |
 | 4 持久化及替换失败 | 部分 | `runtime/methods/compact-active.ts:800`、`Usage:52` 定位 reset；所有部分写入及 replacement 异常均跳过该点未逐分支证实。 |
-| 5 token/byte 双预算与预览 | 已实现 | `tool/result-persistence-format.ts:26–42,111–122`、`tool/executor/result-serialization.ts:84–119,144–187,246–290`、`runtime/helpers/tool-result.ts:103–109,148–151` 区分非法值、显式零和 artifact 预览。 |
+| 5 token/byte 双预算与预览（C7-5） | 已实现 | `tool/result-persistence-format.ts:26–42`、`tool/executor/result-serialization.ts:84–119,131–157,182–219,246–294`、`runtime/helpers/tool-result.ts:103–109,148–151` 区分非法值、显式零和 artifact 预览；`apps/zcode-cli/packages/core/tests/tool-result-over-budget.test.ts:457–518` 含 tool reference 与官方 CUA 超预算拒收用例。按 S3-4 回执复核 `docs/specs/context-economics.md:128`、`tool/result-persistence-format.ts:60–79`、`apps/zcode-cli/packages/core/tests/result-persistence-format.test.ts:7–21`：不足千的成本与预算按单 token 精度显示，40 token 为 `~0.04k`；格式化不改变预算判定。仅核对源码与断言，未执行测试。 |
 | 6 前缀与最终 provider 投影 | 部分 | `context/builder.ts:285–294,429–459,504–505`、`runtime/methods/turn/model-step.ts:181`、`Usage:68–103` 有稳定段和最终归因入口；冷恢复、切模型、流式/非流式及压缩后快照未逐组合证齐。 |
-| 7 Context Service 边界 | 已实现 | `Context:318–378,439–487,761–790,907–938` 管 watcher、索引授权和释放；prompt 指纹、观测与 reset 在上述 CLI 链，不把索引代作为第二份经济性状态。 |
+| 7 Context Service 边界 | 已实现 | `Context:62–69,189–219,316–349,491–492`、`Engines:218–220,265–320,396–417,668–677` 管 watcher、索引授权和释放；prompt 指纹、观测与 reset 在上述 CLI 链，不把索引代作为第二份经济性状态。 |
 
 ## 10. Agent Team Runtime
 
-`Tasks` = `K/runtime-task/registry.ts`，`Team` = `K/subagent/runtime-task-registry.ts`（更正前轮不存在的 runtime-agent-team.ts 路径），`Runner` = `K/subagent/runner-implementation.ts`。
+`Tasks` = `K/runtime-task/registry.ts`，`Team` = `K/subagent/runtime-task-registry.ts`，`Runner` = `K/subagent/runner-implementation.ts`。以下 `runner-*.ts` 均在 `K/subagent/`。
 
 | 组号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
-| AT01–06 父子登记、错父、冷恢复、seed、移除 | 部分 | `Tasks:674–706,826–855`、`Team:177–191,336–456,584–591`、`Runner:369–402` 登记与历史分离；V4 seed 和关闭移除全链未闭合。 |
-| AT07–12 版本、冲突与恢复中替换 | 已实现 | `Tasks:344–389,522–576,674–688`、`Team:177–191,336–456,631` 检查原登记、作用域、版本与 member/child collision。 |
-| AT13–18 waiter、park、回滚、stale patch | 部分 | `Tasks:706–768,808–855`、`Runner:928,2476–2482` 按登记等待和回滚；非法时间、park/unpark 与同名换代的组合未证齐。 |
-| AT19–20 owner close、硬退出 | 部分 | `Team:456,584–591` 将遗留运行事实投影为 lost；owner close 抛错后只清原代的异常收尾未完全核对。 |
-| AT21–22 同步重入、迟到终态和 Windows 冷恢复 | 部分 | `Tasks:768–826,855–889`、`Runner:1033–1088`、`Team:336–456` 有发布与原件复核；Windows 冷恢复和同步重入交错未完全串证。 |
-| AT23–24 声明版本、冲突、依赖与回滚 | 已实现 | `Team:95–107,204–241`、`Tasks:365–421`、`Runner:2476–2482` 按执行代和版本更新文件/依赖，Windows 折叠大小写，准备失败回滚原件。 |
+| AT01–06 父子登记、错父、冷恢复、seed、移除 | 部分 | `Tasks:674–706,826–855`、`Team:177–191,338–458,586–593`、`Runner:174–232`、`runner-foreground.ts:98–136` 登记与历史分离；V4 seed 和关闭移除全链未闭合。 |
+| AT07–12 版本、冲突与恢复中替换 | 已实现 | `Tasks:344–389,522–576,674–688`、`Team:177–191,338–458,633` 检查原登记、作用域、版本与 member/child collision。 |
+| AT13–18 waiter、park、回滚、stale patch | 部分 | `Tasks:706–768,808–855`、`Runner:338`、`runner-lifecycle.ts:551–579`、`runner-messages.ts:264–299` 按登记等待和回滚；非法时间、park/unpark 与同名换代的组合未证齐。 |
+| AT19–20 owner close、硬退出 | 部分 | `Team:458,586–593` 将遗留运行事实投影为 lost；`Runner:440–465` 有停止、排空与错误汇总，owner close 抛错后只清原代的异常收尾未完全核对。 |
+| AT21–22 同步重入、迟到终态和 Windows 冷恢复 | 部分 | `Tasks:768–826,855–889`、`runner-settlement.ts:39–58,360–378,518–566`、`Team:338–458` 有发布与原件复核；Windows 冷恢复和同步重入交错未完全串证。 |
+| AT23–24 声明版本、冲突、依赖与回滚 | 已实现 | `Team:95–107,204–241`、`Tasks:365–421`、`runner-lifecycle.ts:551–579`、`runner-messages.ts:277–299` 按执行代和版本更新文件/依赖，Windows 折叠大小写，准备失败回滚原件。 |
 
-补充边界：`Tasks:855–889` 与 `Runner:928` 是等待入口；`K/runtime/file-touch/index.ts:81–95,260`、`K/runtime/file-touch/exchange.ts:60–94,164` 是实际触碰与跨进程交换，不把 WorkClaim 当第二份实际冲突索引。通知格式不是终态提交的独立证明。
+补充边界：`Tasks:855–889` 与 `Runner:338` 是等待入口；`K/runtime/file-touch/index.ts:81–95,260`、`K/runtime/file-touch/exchange.ts:60–94,164` 是实际触碰与跨进程交换，不把 WorkClaim 当第二份实际冲突索引。通知格式不是终态提交的独立证明。
 
 ## 11. 共享线协议校验
 
@@ -184,7 +197,7 @@
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
-| 内部恢复事件（第 7 行） | 已实现 | `apps/zcode-cli/packages/contracts/src/events/session.events.ts:211–249`、`H:3,267–289`、`C:68–81,174–178` 使用类型投影，缺锚不补造；`B/zcode-protocol/session-mapper.ts:401–443`、`Legacy:1487–1500` 白名单映射，兼容无 recovery 旧事件。 |
+| 内部恢复事件（第 7 行） | 已实现 | `apps/zcode-cli/packages/contracts/src/events/session.events.ts:211–249`、`H:3,267–289`、`C:79–92,185–189` 使用类型投影，缺锚不补造；`B/zcode-protocol/session-mapper.ts:401–443`、`Legacy:1487–1500` 白名单映射，兼容无 recovery 旧事件。 |
 | 1 v1/v2 与能力 | 已实现 | `Wire:8–38,111–136,201–262,284` 只列六组，v1 排除 sessions.write、v2 取交集并支持扩展；`X/dispatcher.ts:98–136`、`T/client.ts:208–231` 校验握手。 |
 | 2 原值 ID、stop、创建与订阅上下限 | 已实现 | `P/zcode-protocol-v4/core.ts:11–18`、`Wire:78–83,272–304,319–381,398–426,517–559,594–628` 区分 ID 和正文，保留 stop 执行号、创建成功会话号及订阅生效边界。 |
 | 3 派生绑定 | 已实现 | `P/zcode-protocol-v4/command.ts:411–477,482–500` 校验父、命令种类、对象自有 replacementKind 与 CAS，未借 schema 授权。 |
@@ -195,7 +208,8 @@
 
 ## 跨范围与保留结论
 
-- **自动更新不属这 11 个专题。** `docs/specs/cross-platform-packaging.md:133–145,242` 仅约定本地更新元数据；`docs/desktop/post-update-release-notes.md:3,19` 已注明旧 updater 和验证入口退役。`packages/desktop/src/main/pluginSandbox/session.ts:18` 注释仍提 auto-updater，不能当作当前存在更新客户端的证据。旧说明与现行实现之间的冲突单列，不恢复旧模块，不计作专题缺失。
+- **模型目录回执不另计场景。** `docs/ui/chat-model-select-menu.md:37–41` 与 `U/hooks/useModelSelectionView.ts:118–152,165–186,212–226` 对照：Host 发布目录 → 当前订阅检查代与 revision → 无选择输入时推进 requestId 并提交目录，有输入时按原选择重读。被取代的旧请求成功或失败均返回 `superseded`；低版本事件不触发重读。未运行交互验收，权限及工具目录其余路径未全部复核。
+- **自动更新不属这 11 个专题。** `docs/specs/cross-platform-packaging.md:133–145,242` 仅约定本地更新元数据；`docs/desktop/post-update-release-notes.md:3,19` 已注明旧 updater 和验证入口退役。`packages/desktop/src/main/pluginSandbox/session.ts:18` 注释仍提 auto-updater，不能当作当前存在更新客户端的证据。不恢复旧模块，不计作专题缺失。
 - 保留旧路线图 `docs/specs/desktop-agent-evolution.md:76–148` 的边界：窗口、Web、终端等是入口，不是第二份执行权威；Hub/Source 负责归属与代，CLI Inbox 负责 accepted。**并行模型永久失败后逐 ask 取消、单次 node-settled 到 run-settled 的完整时序仍未证实**，不将 Team 的任务登记或通知格式当作该链的完成证据。
-- `workspaceIdentity?.trim() || workspacePath` 是身份键，不能代替真实 cwd；remoteSessionId、物理连接、Source 身份和写权不可互换。前轮把 C8 删除、C9 多端、C10 静态审计均列为缺失；本轮按实际 owner 分别改为已实现、部分、部分。仍需优先跟进 C1 启退交错、C5 封写与旧 RPC、C9 多端恢复、Team 关闭和恢复重复号语义。
-- 本次仅改 Markdown，不引入代码导入、类型、运行依赖或临时工程文件；未做全树冲突与占位穷举、编译或动态验收，不据此宣称工作树或工程验证通过。
+- `workspaceIdentity?.trim() || workspacePath` 是身份键，不能代替真实 cwd；remoteSessionId、物理连接、Source 身份和写权不可互换。C8 删除、C9 多端、C10 静态审计分别保留已实现、部分、部分。仍需跟进 C1 启退交错、C5 封写与旧 RPC、C9 多端恢复、Team 关闭和恢复重复号语义。
+- **审计边界：** S4-3 仅写本报告；S3-4 的 Android 连续恢复与小预算显示按当前源码和断言记录，没有执行用例。拆分文件及报告的局部检索未见冲突标记、常见占位或本次审阅产生的仓库临时文件，不代表全树审计。未运行仓库脚本、门禁、freshness、测试、构建、类型检查、Lint、应用或数据库，未安装依赖、未写 Git。Wave 3.2 记录的 Verify `52111392357` 失败只属历史证据；未取得覆盖本工作树的 Verify 结论，不能宣称工程或运行时验证通过。

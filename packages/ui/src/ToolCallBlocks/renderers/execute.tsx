@@ -355,6 +355,8 @@ export function ExecuteToolCallBlock(context: ToolCallBlockRenderContext) {
       isRunning,
       resultText,
       outputPreview,
+      // 文本不变时也可能补到截断元数据，展开区需要同步刷新。
+      outputTruncated,
     ],
   );
 

@@ -376,7 +376,7 @@ export function useAppPanels(options: {
       sidePaneOwnerIdRef.current,
       false,
     );
-  }, []);
+  }, [setIsSidePaneCollapsed]);
 
   const commitSidePaneState = useCallback(
     (updater: (current: WorkspaceSidePaneState | null) => WorkspaceSidePaneState | null) => {
@@ -403,7 +403,7 @@ export function useAppPanels(options: {
       setSidePaneState(next);
       return next;
     },
-    [currentSidePaneScope],
+    [currentSidePaneScope, setIsSidePaneCollapsed],
   );
 
   const commitOpenedSidePaneState = useCallback(
@@ -471,7 +471,7 @@ export function useAppPanels(options: {
       restored.isSidePaneCollapsed;
     setIsSidePaneCollapsed(collapsed);
     commitSidePaneState(() => (moved ? moved.next : restored.sidePaneState));
-  }, [commitSidePaneState, sidePaneMemoryKey]);
+  }, [commitSidePaneState, setIsSidePaneCollapsed, sidePaneMemoryKey]);
 
   const markSidePaneDraftPromotion = useCallback((sessionId: string) => {
     pendingDraftPromotionRef.current = sessionId;
@@ -599,6 +599,7 @@ export function useAppPanels(options: {
     activeTaskId,
     activeWorkspaceKey,
     commitSidePaneState,
+    setIsSidePaneCollapsed,
     sidePaneOwnerId,
     pluginUiTarget.sessionId,
     pluginUiWorkspaceKey,

@@ -181,8 +181,13 @@ export function PreviewPaneContent({
     unavailable: intl.formatMessage({ id: "codeViewer.mediaUnavailable" }),
     unsupported: intl.formatMessage({ id: "codeViewer.mediaUnsupported" }),
   };
+  // 先收窄联合类型，memo 只观察 DiffViewer 真正使用的文件名和内容；空字符串是合法文件。
+  const diff = source.type === "multi-file-diff" ? source : null;
+  const diffName = diff?.path ?? diff?.title;
+  const beforeContent = diff?.beforeContent;
+  const afterContent = diff?.afterContent;
   const multiFileDiffFiles = useMemo(() => {
-    if (source.type !== "multi-file-diff") {
+    if (diffName === undefined || beforeContent === undefined || afterContent === undefined) {
       return null;
     }
 
@@ -190,23 +195,17 @@ export function PreviewPaneContent({
     // JSX 内联 oldFile/newFile 会生成新对象并强制 diff 重新渲染。
     return {
       oldFile: {
-        name: source.path ?? source.title,
-        contents: source.beforeContent,
-        cacheKey: `old:${source.path ?? source.title}:${source.beforeContent.length}:${source.beforeContent.slice(0, 100)}:${source.beforeContent.slice(-100)}`,
+        name: diffName,
+        contents: beforeContent,
+        cacheKey: `old:${diffName}:${beforeContent.length}:${beforeContent.slice(0, 100)}:${beforeContent.slice(-100)}`,
       },
       newFile: {
-        name: source.path ?? source.title,
-        contents: source.afterContent,
-        cacheKey: `new:${source.path ?? source.title}:${source.afterContent.length}:${source.afterContent.slice(0, 100)}:${source.afterContent.slice(-100)}`,
+        name: diffName,
+        contents: afterContent,
+        cacheKey: `new:${diffName}:${afterContent.length}:${afterContent.slice(0, 100)}:${afterContent.slice(-100)}`,
       },
     };
-  }, [
-    source.type,
-    source.type === "multi-file-diff" ? source.afterContent : null,
-    source.type === "multi-file-diff" ? source.beforeContent : null,
-    source.type === "multi-file-diff" ? source.path : null,
-    source.type === "multi-file-diff" ? source.title : null,
-  ]);
+  }, [diffName, beforeContent, afterContent]);
 
   if (source.type === "patch") {
     return (

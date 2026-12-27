@@ -73,6 +73,24 @@ export async function createReusableDuplexHttpAgent(
   return agent;
 }
 
+function createSingleUseAgent(connection: Duplex) {
+  const stream = asSocketCompatibleDuplex(connection);
+  const agent = new Agent({ keepAlive: false });
+  agent.createConnection = () => stream;
+  // 修复原因（2026-12-27）：只有 Duplex 接收销毁原因，Node 的 Agent.destroy 无参；两条失败路径共用一次清理。
+  const destroyAgent = agent.destroy.bind(agent);
+  let destroyed = false;
+  const destroyOwnedAgent = (error?: Error) => {
+    if (destroyed) return;
+    destroyed = true;
+    if (!stream.destroyed) stream.destroy(error);
+    destroyAgent();
+  };
+  agent.destroy = destroyOwnedAgent;
+  stream.once("error", destroyOwnedAgent);
+  return { agent, destroyOwnedAgent };
+}
+
 export interface DuplexJsonRequestOptions {
   url: string;
   method?: "GET" | "POST";
@@ -89,27 +107,12 @@ export async function requestJsonOverDuplex<T>(
   if (url.protocol !== "http:") {
     throw new Error(`Duplex Server requests require http:, received ${url.protocol}`);
   }
-  const ownsAgent = !options.agent;
-  let agent = options.agent;
-  if (!agent) {
-    const stream = asSocketCompatibleDuplex(await options.createConnection());
-    agent = new Agent({ keepAlive: false });
-    agent.createConnection = (() => stream) as Agent["createConnection"];
-    const ownedAgent = agent;
-    let destroyed = false;
-    const destroyAgent = ownedAgent.destroy.bind(ownedAgent);
-    ownedAgent.destroy = ((error?: Error) => {
-      if (destroyed) return;
-      destroyed = true;
-      if (!stream.destroyed) stream.destroy(error);
-      destroyAgent(error);
-    }) as Agent["destroy"];
-    stream.once("error", (error) => ownedAgent.destroy(error));
-  }
-  const requestAgent = agent;
+  const { agent: requestAgent, destroyOwnedAgent } = options.agent
+    ? { agent: options.agent, destroyOwnedAgent: undefined }
+    : createSingleUseAgent(await options.createConnection());
   return await new Promise((resolve, reject) => {
     const fail = (error: unknown) => {
-      if (ownsAgent) requestAgent.destroy(error instanceof Error ? error : undefined);
+      destroyOwnedAgent?.(error instanceof Error ? error : undefined);
       reject(error);
     };
     const clientRequest = request(
@@ -163,30 +166,15 @@ export async function connectWebSocketOverDuplex(
   if (url.protocol !== "ws:") {
     throw new Error(`Duplex Server WebSockets require ws:, received ${url.protocol}`);
   }
-  const ownsAgent = !options.agent;
-  let agent = options.agent;
-  if (!agent) {
-    const stream = asSocketCompatibleDuplex(await options.createConnection());
-    agent = new Agent({ keepAlive: false });
-    agent.createConnection = (() => stream) as Agent["createConnection"];
-    const ownedAgent = agent;
-    let destroyed = false;
-    const destroyAgent = ownedAgent.destroy.bind(ownedAgent);
-    ownedAgent.destroy = ((error?: Error) => {
-      if (destroyed) return;
-      destroyed = true;
-      if (!stream.destroyed) stream.destroy(error);
-      destroyAgent(error);
-    }) as Agent["destroy"];
-    stream.once("error", (error) => ownedAgent.destroy(error));
-  }
-  const requestAgent = agent;
+  const { agent: requestAgent, destroyOwnedAgent } = options.agent
+    ? { agent: options.agent, destroyOwnedAgent: undefined }
+    : createSingleUseAgent(await options.createConnection());
   return await new Promise((resolve, reject) => {
     let settled = false;
     const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
-      if (ownsAgent) requestAgent.destroy(error instanceof Error ? error : undefined);
+      destroyOwnedAgent?.(error instanceof Error ? error : undefined);
       reject(error);
     };
     let webSocket: WebSocket;

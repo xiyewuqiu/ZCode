@@ -269,12 +269,12 @@ ID 仅随请求期鉴权材料传递，不写入模型静态配置、不添加�
 
 本次验证：服务/Host 回归 76 项、CLI 专项 201 项、协议 ID 透传 1 项通过（共 278 项，含本地 HTTP 实际 Header 验证）。根 typecheck、lint、architecture 检查及 CLI contracts/adapters/bootstrap 独立类型检查通过。CLI 总入口缺少 turbo；三个包的完整 lint 有 50 个既有 max-lines 错误，变更文件排除该存量规则后通过。扩大执行时另有 3 个旧安全校验测试、2 个旧协议测试失败，已用 HEAD 测试/实现复现对应失败，不计入本次通过数。真实平台及 SSH 环境尚未联调；需使用包含 apiKeyId 私有协议的配套 Host/Server 与 Agent。
 
-## Retry-After 的可重复验收
+## Retry-After 的历史验收记录
 
-Host 的真实 HTTP 响应必须先经过 `readApiJson` 的诊断响应头白名单，再由 `createAccountProjectTokenClient` 解析为相对等待量，最后交给共享 owner。响应头大小写由 Headers 处理，不得在白名单中丢弃 `retry-after`。
+Host 的真实 HTTP 响应历史上曾先经过 `readApiJson` 的诊断响应头白名单，再由 `createAccountProjectTokenClient` 解析为相对等待量，最后交给共享 owner。响应头大小写由 Headers 处理，不得在白名单中丢弃 `retry-after`。下述链路已随被测实现移除，仅保留历史行为说明。
 
-MR 自动检查通过 `pnpm --filter @zcode/desktop test:project-token-retry-after-smoke` 执行该链路。修改响应头读取、Host adapter、共享 PAT owner、脚本或相关依赖/CI 配置时，`test:project-token-retry-after` 必须自动运行；正常模式必须通过，移除响应头的隔离变异必须在“60 秒不得提前重试”断言失败。仅运行解析器单测不能替代 Host 透传回归。该 job 不启动应用、不连接生产接口、不打包或部署；日志与结果按流水线 artifact 保留。
+该链路原有的独立 smoke 回归入口由 `e34422e4` 移除；此前被测的 `accountProjectTokenClient` 已在 `ae4b9870` 另行移除。当前仓库没有该链路的可执行回归入口；下述内容仅保留历史验收事实，不是现行 MR 检查要求。不要按本节寻找或执行已移除的脚本。
 
-运行 `node packages/desktop/scripts/project-token-retry-after-smoke.mjs` 覆盖真实 HTTP 的 60 秒超预算（一次请求并保留 429）、1 秒、小数秒、HTTP 日期、非法及缺失响应头。变异命令加 `--omit-retry-after-header` 只改变隔离探针构建，应在超预算用例失败，证明该测试覆盖 Host 透传链路。另在隔离签名完整包验证实际 Host 的请求次数、时间间隔、日志与登录保留；使用合成凭据，不能视为生产账户验收。App 业务单测已退役，此处使用可重复运行时验收，不新增 shared/services 业务单测。
+历史探针曾覆盖真实 HTTP 的 60 秒超预算（一次请求并保留 429）、1 秒、小数秒、HTTP 日期、非法及缺失响应头，以及移除诊断头透传后的隔离变异。由于入口和被测实现均已移除，当前不能重放本段验收；历史记录使用合成凭据，不能视为生产账户验收。
 
 2026-11-02 新增验证：CLI 2 个文件 59 项通过，包含 9 个 Retry-After 解析边界；真实 HTTP 的 Host 透传链路 6 个场景通过，删除诊断头透传的变异探针按预期失败。签名完整包 3.17.111 的 5 个场景通过：1 秒等待、HTTP 日期、长等待不进入自动重试、有效旧 PAT 刷新失败降级、原 PAT 过期后重新签发；登录及独立凭据未改写，PAT 未持久化。长等待的单次 owner 调用在 HTTP 探针中只发 1 次；完整 App 启动有多个独立调用，本次观测共 5 次请求、0 个自动重试事件，不把它误写为全应用总共 1 次请求。本轮不引入全局限流冷却策略。使用隔离合成账号，不代表生产限流或原机网络验收。

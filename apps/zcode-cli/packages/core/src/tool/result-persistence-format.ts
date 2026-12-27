@@ -72,7 +72,10 @@ export function formatToolResultOverBudgetMessage(input: {
 }
 
 function formatThousands(tokens: number): string {
-  return (Math.max(0, tokens) / 1_000).toFixed(1).replace(/\.0$/, "");
+  // 修复原因（2026-12-27）：统一保留一位小数会把 40 token 的有效预算显示成 0k，
+  // 也会抹掉 40 与 41 的差别。千以内保留单个 token 的精度，千以上沿用原展示。
+  const thousands = Math.max(0, tokens) / 1_000;
+  return thousands < 1 ? String(thousands) : thousands.toFixed(1).replace(/\.0$/, "");
 }
 
 export interface PersistedOutputEnvelopeInput {

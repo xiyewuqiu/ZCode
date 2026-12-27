@@ -327,6 +327,10 @@ export function createSourceSessionWrites(
     } : {}),
     ...guardSessionWrites(base, guard, facade),
   };
+  // 修复原因（2026-12-27）：connection scope 的维护入口必须 fail-closed；缺少拒绝实现会让
+  // overrides 既无法通过类型检查，也可能让调用落回共享 Agent 的整库维护方法。
+  const rejectMaintenance = (..._args: unknown[]): Promise<never> =>
+    Promise.reject(new Error("fault.sessionResident.readonly"));
   const maintenanceOverrides = {
     disposeAll: rejectMaintenance,
     disposeAllAndWait: rejectMaintenance,

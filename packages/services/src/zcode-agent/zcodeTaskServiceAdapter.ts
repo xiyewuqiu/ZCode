@@ -1923,7 +1923,9 @@ export function createZCodeTaskServiceAdapter(
         queryId: params.queryId,
         messageId: params.commandId,
         content: params.content,
-        automationId: params.automationId,
+        // 修复原因（2026-12-27）：exactOptionalPropertyTypes 下不能把 `undefined` 写进自动化归因字段；
+        // 只在调用方明确提供时展开，保留空字符串等原始值交给既有协议校验。
+        ...(params.automationId !== undefined ? { automationId: params.automationId } : {}),
         clientId: params.clientId,
         clientMode: "web-remote-replayable",
         // owner relay 只把输入送入 CLI；不能覆盖当前 turn，也不能在 Host 侧 drain。

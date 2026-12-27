@@ -95,14 +95,21 @@ export async function pipeRemoteUpload(
   let bytes = 0;
   let stderr = "";
   let settled = false;
-  const completion = Promise.withResolvers<void>();
+  // 修复原因（2026-12-27）：Promise.withResolvers 需要 ES2024 lib；标准 Promise 捕获器可保留
+  // 上传完成/失败的单次结算语义，不必为一个 API 提升服务端目标库。
+  let resolveCompletion!: () => void;
+  let rejectCompletion!: (error: unknown) => void;
+  const completion = new Promise<void>((resolve, reject) => {
+    resolveCompletion = resolve;
+    rejectCompletion = reject;
+  });
   const fail = (error: unknown) => {
     if (settled) return;
     settled = true;
     source.unpipe(stream.stdin);
     source.destroy();
     destroyStdioStream(stream);
-    completion.reject(error);
+    rejectCompletion(error);
   };
   const abort = () => fail(signal?.reason ?? new Error("Remote upload canceled"));
   const report = (final: boolean) => {
@@ -132,7 +139,7 @@ export async function pipeRemoteUpload(
       report(true);
       if (settled) return;
       settled = true;
-      completion.resolve();
+      resolveCompletion();
     });
     if (!settled) {
       source.on("data", (chunk: Buffer) => {
@@ -145,7 +152,7 @@ export async function pipeRemoteUpload(
     fail(error);
   }
   try {
-    await completion.promise;
+    await completion;
     signal?.throwIfAborted();
   } finally {
     signal?.removeEventListener("abort", abort);

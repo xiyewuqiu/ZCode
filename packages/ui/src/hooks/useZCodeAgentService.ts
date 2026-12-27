@@ -20,9 +20,7 @@ export function useZCodeAgentService(
   return (workspacePath ? scoped : context).zcodeAgentService;
 }
 
-export type SessionAccessNoticeState = SessionResidentNoticeState;
-
-type SessionAccessState = "owner" | SessionAccessNoticeState;
+type SessionAccessState = "owner" | SessionResidentNoticeState;
 
 interface AccessView {
   binding: object;

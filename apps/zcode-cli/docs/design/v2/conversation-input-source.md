@@ -97,7 +97,7 @@ App 发送带 `extension` 来源的命令之前，必须先确认能力位（`ZC
           没有逐行降级 → 整个 snapshot 被拒 → fault.subscription.contentRejected，会话打不开
 ```
 
-- 默认没有运行中的版本偏斜：本地 CLI 随 App 打包；远端 Source Server 默认只承诺同版本（`minCompatibleVersion` 缺省等于产品版本，见 [R3 远程架构](../../../../../docs/architecture/r3-source-server-remote-architecture.md)）；手机页面按 `app_version` 分目录发布（[Remote v4 静态部署](../../../../../docs/web-remote-control/remote-v4-static-deployment.md)）。
+- 默认没有运行中的版本偏斜：本地 CLI 随 App 打包；远端 Source Server 默认只承诺同版本（`minCompatibleVersion` 缺省等于产品版本，见 [R3 远程架构](../../../../../docs/architecture/r3-source-server-remote-architecture.md)）。手机端入口与恢复边界见 [Android 远控规格](../../../../../docs/mobile-remote-control-android.md)，不再以已退役的 Remote v4 静态部署流程推断版本兼容性。
 - 逐行降级见 [04-sync 规则 13](../../../../../docs/v4-refactor/04-sync-and-recovery.md)。
 - 偏斜只在回退时出现：用户装回旧 App，旧 App 自带的旧 CLI 读新 CLI 写的历史。
 - 各位置的结果：

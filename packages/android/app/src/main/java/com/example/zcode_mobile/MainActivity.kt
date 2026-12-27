@@ -64,21 +64,41 @@ internal class RemoteAttachment {
 
     fun restore(state: Bundle): Page? {
         if (current != null) return null
-        val url = RemoteControlUrlPolicy.resolve(state.getString(KEY_REMOTE_URL)) ?: return null
-        return Page(url, state = state).also { current = it }
+        // 修复原因（2026-12-27）：旋转状态只保存当前位置会把 Debug attach 的
+        // 原始入口丢掉；清掉参数后恢复成根页，直接越过只读挂接边界。
+        val entryUrl = RemoteControlUrlPolicy.resolve(state.getString(KEY_REMOTE_ENTRY_URL)) ?: return null
+        // 修复原因（2026-12-27）：未知失败状态不能被当成正常页面；位置被清空后也不能用
+        // Page 的默认入口回填，否则下次旋转就会把已撤销的配对地址重新保存为可重试位置。
+        val failure = state.getString(KEY_FAILURE)?.let { name ->
+            PageFailure.entries.find { it.name == name } ?: return null
+        }
+        val location = state.getString(KEY_REMOTE_URL)?.let { raw ->
+            RemoteControlUrlPolicy.resolveNavigation(entryUrl, Uri.parse(raw)) ?: return null
+        }
+        if (location == null && failure == null) return null
+        val network = PageNetwork.restore(state.getString(KEY_NETWORK))
+        return Page(entryUrl, location, failure, network).also { current = it }
     }
 
-    inner class Page(val entryUrl: String, val url: String = entryUrl, state: Bundle? = null) {
-        var location by mutableStateOf<String?>(url)
+    inner class Page(
+        val entryUrl: String,
+        private val initialLocation: String? = entryUrl,
+        initialFailure: PageFailure? = null,
+        initialNetwork: PageNetwork = PageNetwork.Available,
+    ) {
+        // 仅活动页创建 WebView；无位置的失败页没有可加载地址，不能回退到 entryUrl。
+        val url get() = checkNotNull(initialLocation) { "No approved location for this page" }
+        var location by mutableStateOf(initialLocation)
             private set
-        var failure by mutableStateOf(PageFailure.entries.find { it.name == state?.getString(KEY_FAILURE) })
+        var failure by mutableStateOf(initialFailure)
             private set
-        var network by mutableStateOf(PageNetwork.restore(state?.getString(KEY_NETWORK)))
+        var network by mutableStateOf(initialNetwork)
             private set
 
         fun save(state: Bundle) {
             if (current !== this) return
             // 旋转不能跳过错误页重新提交已拒绝的请求，也不能恢复已清除的配对参数。
+            state.putString(KEY_REMOTE_ENTRY_URL, entryUrl)
             state.putString(KEY_REMOTE_URL, location)
             state.putString(KEY_FAILURE, failure?.name)
             state.putString(KEY_NETWORK, network.name)
@@ -128,10 +148,18 @@ internal class RemoteAttachment {
     }
 
     private companion object {
+        const val KEY_REMOTE_ENTRY_URL = "remoteEntryUrl"
         const val KEY_REMOTE_URL = "remoteUrl"
         const val KEY_FAILURE = "remotePageFailure"
         const val KEY_NETWORK = "remotePageNetwork"
     }
+}
+
+internal fun resolveRemoteUrlFromIntent(intent: Intent?): String? {
+    // 修复原因（2026-12-27）：通知只负责唤回；深链校验失败也不能改用附带的分享文本换目标。
+    if (intent == null || intent.action == Intent.ACTION_MAIN) return null
+    intent.data?.let { return RemoteControlUrlPolicy.resolve(it) }
+    return RemoteControlUrlPolicy.resolve(intent.getStringExtra(Intent.EXTRA_TEXT))
 }
 
 class MainActivity : ComponentActivity() {
@@ -209,22 +237,6 @@ class MainActivity : ComponentActivity() {
 
     private fun clearRecentLinks() {
         recentLinks = RemoteControlRecentLinksStore.clear(this)
-    }
-
-    private fun resolveRemoteUrlFromIntent(intent: Intent?): String? {
-        if (intent == null) {
-            return null
-        }
-
-        // 通知只负责唤回；旧版本通知里残留的入口参数不得替换当前页面。
-        intent.data?.let { uri ->
-            RemoteControlUrlPolicy.resolve(uri)?.let { return it }
-        }
-        intent.getStringExtra(Intent.EXTRA_TEXT)?.let { raw ->
-            RemoteControlUrlPolicy.resolve(raw)?.let { return it }
-        }
-
-        return null
     }
 
     private fun requestNotificationPermissionIfNeeded() {

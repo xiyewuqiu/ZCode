@@ -5,4 +5,5 @@ export { IZCodeTaskService } from "./zcodeTaskService.js";
 export type * from "./zcodeTaskService.js";
 export type { ZCodeTaskListItem } from "./zcodeTaskListTypes.js";
 export type { SessionRealtimePort } from "./sessionRealtimePort.js";
+export { buildPerTurnChangeSummaries } from "./taskChangeSummary.js";
 export { isValidCronExpr } from "./automationCronValidation.js";

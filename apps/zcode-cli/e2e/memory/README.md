@@ -30,7 +30,7 @@ scripted provider。它验证 Memory 主链路已经正确组合，不依赖线�
 `--memory-bench` 另外从 CLI `run` 入口启动真实子进程，注入隔离配置和 scripted provider，验证
 阻塞 Extraction 时进程仍存活、写入后才退出，以及默认 headless、Memory 关闭与 SIGTERM 取消。
 该 fixture 使用非流式 provider；CLI text/JSON/stream-json 的最终输出顺序由 `memory-bench.test.ts`
-覆盖。独立运行 `pnpm --dir apps/zcode-cli/e2e/memory run e2e:bench`，产物路径打印在控制台，
+覆盖。独立运行 `pnpm --dir apps/zcode-cli/e2e/memory exec node --import tsx --test memory-bench.test.mjs`，产物路径打印在控制台，
 包含各场景的 provider capture、生命周期顺序、stdout/stderr、最终 Memory 文件与结果。
 
 ```bash
@@ -40,7 +40,8 @@ pnpm --dir apps/zcode-cli run test:e2e:memory
 复用已构建产物：
 
 ```bash
-pnpm --dir apps/zcode-cli/e2e/memory run e2e -- --artifacts /tmp/zcode-memory-e2e
+pnpm --dir apps/zcode-cli/e2e/memory run test
+pnpm --dir apps/zcode-cli/e2e/memory exec node --import tsx run.mjs --artifacts /tmp/zcode-memory-e2e
 ```
 
 输出：

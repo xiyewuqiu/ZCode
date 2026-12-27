@@ -338,14 +338,14 @@ export async function handlePlaywrightAction(
       signal,
     );
     if (execution.kind === "cancelled") {
-      return done({
-        ok: false,
+      // 修复原因（2026-12-27）：错误构造器已返回完整的失败结果，不能再嵌入对象字面量。
+      return done(
         buildBrowserCommandError(
           BROWSER_COMMAND_ERROR_CODES.cancelled,
           "browser request cancelled",
           "none",
         ),
-      });
+      );
     }
     if (execution.kind === "timeout") return locatorTimeoutResult(done, execution.reason);
     return done({ ok: true, value: execution.value });

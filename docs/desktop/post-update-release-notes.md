@@ -1,6 +1,6 @@
 # Post-Update Release Notes
 
-> ⛔ 当前树已移除桌面自动更新实现（移除提交 `71357ab6`）；`packages/desktop/src/main/autoUpdater.ts`、对应更新测试、`packages/desktop/scripts/auto-update-source-security-smoke.mjs` 及本页所述回滚 smoke 入口均不存在（截至 2026-12-27 核对）。本文仅作历史记录，不是当前实现或可执行验收。
+> ⛔ **历史文档（2026-12-27 核对）**：桌面自动更新已移除。`71357ab6` 删除 `packages/desktop/src/main/autoUpdater.ts`，`d7b01e79` 移除 `electron-updater` 依赖和相关测试命令，`54939391` 删除 `packages/desktop/scripts/auto-update-source-security-smoke.mjs` 和回滚 smoke 脚本。本文仅作历史记录，不是当前实现或可执行验收。
 
 发布日志由 infra 通过 API 直接编辑 runner 共享目录中的 `latest.yml`，并保留 electron-updater 兼容的 `releaseName` / `releaseNotes`。z-code CI 不再生成单版本 `changelogs/vX.Y.Z*.md`、不读取根目录 `CHANGELOG.md` 注入日志，也不生成独立的 `latest-en.yml`；approve 放行后先校验共享目录中的清单，校验通过后才上传。
 

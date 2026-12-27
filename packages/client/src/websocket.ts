@@ -81,13 +81,24 @@ export interface ConnectionAttempt {
 
 // 桌面 base 和远端端口直接走 create*，不一定有 Surface 或外部 signal。重载只撤销
 // 本页的观察者；BFCache 恢复后新申请用新信号，旧代理及迟到的申请不能随页面复活。
+// 修复原因（2026-12-27）：client 的 Node consumer lib 没有 window ambient；通过 globalThis 的最小页面事件面
+// 识别浏览器生命周期，既保留 BFCache 语义又不把 DOM 全局引入服务端编译。
+type PageEventGlobal = typeof globalThis & {
+  addEventListener?: (
+    type: "pagehide" | "pageshow",
+    listener: () => void,
+    options?: { capture?: boolean },
+  ) => void;
+};
+
 let page: AbortController | undefined;
 function pageLifetime(): AbortSignal | undefined {
-  if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+  const browser = globalThis as PageEventGlobal;
+  if (typeof browser.addEventListener !== "function") return;
   if (!page) {
     page = new AbortController();
-    window.addEventListener("pagehide", () => page?.abort(), { capture: true });
-    window.addEventListener("pageshow", () => {
+    browser.addEventListener("pagehide", () => page?.abort(), { capture: true });
+    browser.addEventListener("pageshow", () => {
       if (page?.signal.aborted) page = new AbortController();
     }, { capture: true });
   }
@@ -439,7 +450,9 @@ export interface WebSocketConnectionOptions extends ConnectionLifetimeOptions {
 
 function wrapBrowserWebSocket(ws: WebSocket, disconnect: () => void): ISocket {
   const onData = new Emitter<VSBuffer>();
-  const onMessage = (e: MessageEvent<ArrayBuffer>) => {
+  // 修复原因（2026-12-27）：当前 client consumer lib 的 MessageEvent 不是泛型，直接参数化会阻断 Node 目标编译；
+  // 仍通过运行时 ArrayBuffer 检查保留二进制帧边界。
+  const onMessage = (e: MessageEvent) => {
     // 非二进制消息不能当作空 chunk 丢掉，否则错误端点会让 Initialize 无限等待。
     if (ws.readyState !== WebSocket.OPEN || !(e.data instanceof ArrayBuffer)) return disconnect();
     onData.fire(VSBuffer.wrap(new Uint8Array(e.data)));

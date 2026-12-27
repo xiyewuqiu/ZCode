@@ -29,6 +29,17 @@ const checkpointSchema = z.strictObject({
 
 type Evidence = z.infer<typeof checkpointSchema>;
 type Recovery = NonNullable<SessionResumedPayload["recovery"]>;
+// 修复原因（2026-12-27）：返回值只取恢复事件的投影字段，避免生成声明时引用分类器和事件模块的私有类型。
+type CheckpointResult = Pick<Recovery,
+  | "checkpoint"
+  | "execution"
+  | "retryableSteps"
+  | "requiresConfirmation"
+  | "safeToContinue"
+  | "unknownEffects"
+  | "incompleteSteps"
+  | "pendingApprovals"
+>;
 type Boundary = { checkpoint: RecoveryCheckpointProjection["checkpoint"]; evidence?: Evidence };
 
 function matchesHistory(data: Evidence, messages: readonly MessageWithParts[]): boolean {
@@ -136,7 +147,7 @@ export async function projectRecoveryCheckpoint(
   messages: readonly MessageWithParts[],
   opening: RecoveryOpening | undefined,
   otherConfirmation: boolean,
-) {
+): Promise<CheckpointResult> {
   const boundary = verifyBoundary(runtime, messages, opening);
   const { evidence, checkpoint } = boundary;
   await opening?.refresh();

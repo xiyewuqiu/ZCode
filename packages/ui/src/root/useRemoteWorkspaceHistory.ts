@@ -896,8 +896,11 @@ export async function selectRemoteWorkspaceProjectFromDialog({
       : {}),
   };
 
+  // 修复原因（2026-12-27）：existingOwner 由可选 workspace tab 推导，使用前必须保留 tab 存在性收窄，
+  // 避免后续升级现有 tab 时把可能缺失的状态当作真实 owner。
   if (
     existingOwner &&
+    existingWorkspaceTab &&
     activateTabByPath(workspacePath, { workspaceIdentity })
   ) {
     if (

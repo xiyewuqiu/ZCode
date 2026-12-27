@@ -1,5 +1,25 @@
 import { describe, expect, it } from "vitest";
-import { truncateMiddleForModel } from "../src/tool/result-persistence-format.js";
+import {
+  formatToolResultOverBudgetMessage,
+  truncateMiddleForModel,
+} from "../src/tool/result-persistence-format.js";
+
+describe("formatToolResultOverBudgetMessage", () => {
+  it.each([
+    { budgetTokens: 1, estimatedTokens: 40, budget: "0.001", cost: "0.04" },
+    { budgetTokens: 40, estimatedTokens: 41, budget: "0.04", cost: "0.041" },
+    { budgetTokens: 999, estimatedTokens: 1_000, budget: "0.999", cost: "1" },
+    { budgetTokens: 1_234, estimatedTokens: 34_000, budget: "1.2", cost: "34" },
+  ])("reports the cost of exceeding $budgetTokens tokens", (sample) => {
+    const message = formatToolResultOverBudgetMessage({
+      budgetTokens: sample.budgetTokens,
+      estimatedTokens: sample.estimatedTokens,
+      originalBytes: 120,
+    });
+    expect(message).toContain(`Tool result withheld: ~${sample.cost}k tokens`);
+    expect(message).toContain(`per-result budget of ~${sample.budget}k tokens.`);
+  });
+});
 
 const HEAD_CHARS = 5_000;
 const TAIL_CHARS = 5_000;

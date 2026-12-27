@@ -33,18 +33,18 @@ export function ToolPresentation({
   >
 >) {
   const { intl } = useZCodeIntl();
-  const capabilities = useToolPresentationCapabilities();
+  // 规范化只由回调决定，其他宿主能力变化不应重建工具节点。
+  const { normalizeOutputText } = useToolPresentationCapabilities();
   const { childToolCalls } = toolCallNode;
   const normalizedNode = useMemo(() => {
-    if (!capabilities.normalizeOutputText || typeof toolCallNode.toolCall.output !== "string")
-      return toolCallNode;
-    const output = capabilities.normalizeOutputText(toolCallNode.toolCall.output);
+    if (!normalizeOutputText || typeof toolCallNode.toolCall.output !== "string") return toolCallNode;
+    const output = normalizeOutputText(toolCallNode.toolCall.output);
     const raw = toolCallNode.toolCall.raw as Record<string, unknown> | undefined;
     return {
       ...toolCallNode,
       toolCall: { ...toolCallNode.toolCall, output, raw: { ...raw, rawOutput: output } },
     };
-  }, [capabilities.normalizeOutputText, toolCallNode]);
+  }, [normalizeOutputText, toolCallNode]);
   const { toolCall } = normalizedNode;
   const state = mapToolStatus(toolCall.status);
   const displayModel = useMemo(() => buildToolDisplayModel(toolCall, ""), [toolCall]);

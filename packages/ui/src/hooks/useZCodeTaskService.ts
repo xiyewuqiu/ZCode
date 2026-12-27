@@ -318,11 +318,10 @@ export function useZCodeTaskService(
   preferredRemoteSessionId?: string | null,
   workspaceIdentity?: string | null,
 ): IZCodeTaskService {
-  // ZCode task 服务按 workspace 身份解析，保证所有 task RPC 都落到对应的 host。
-  const services = workspacePath
-    ? useWorkspaceServices(workspacePath, preferredRemoteSessionId, workspaceIdentity)
-    : useServices();
-  const rawService = services.zcodeTaskService;
+  // 工作区可在同一组件中切换；保持 Hook 顺序，仍按原作用域选取代理缓存的键。
+  const context = useServices();
+  const scoped = useWorkspaceServices(workspacePath, preferredRemoteSessionId, workspaceIdentity);
+  const rawService = (workspacePath ? scoped : context).zcodeTaskService;
   if (!rawService || typeof rawService !== "object") {
     return rawService;
   }

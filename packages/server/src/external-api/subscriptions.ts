@@ -10,7 +10,9 @@ import {
   externalApiEventSchema,
   externalApiEventsSubscribeResultSchema,
   externalApiEventNotificationMessageSchema,
+  externalApiSessionsStopParamsSchema,
   zcodeModelStreamingKindSchema,
+  zcodeTurnStartedEventPayloadSchema,
   type ZCodeSessionStateSnapshot,
   type ExternalApiWorkspaceTarget,
   EXTERNAL_API_EVENTS_SUBSCRIBE_DEFAULT_MAX_DURATION_MS,
@@ -58,6 +60,9 @@ const toolPart = z.object({
   type: z.literal("tool"), sessionId: ref, messageId: ref, partId: ref, callId: ref, tool: ref,
 });
 const toolPartDelta = z.object({ messageId: ref, partId: ref, field: z.enum(["input", "output"]) });
+const turnStarted = zcodeTurnStartedEventPayloadSchema.pick({
+  turnNumber: true, input: true, inputVisibility: true,
+}).strip();
 
 function eventFields(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -78,6 +83,17 @@ function publicEventPayload(type: string, payload: unknown): unknown {
       if (!stream) return {};
       const text = stream.kind === "text_delta" || stream.kind === "reasoning_delta";
       return text && typeof fields.delta === "string" ? { ...stream, delta: fields.delta } : stream;
+    }
+    case "turn.started": {
+      // 修复原因（2026-12-27）：分页和推送都需保留原执行 ID，不能 trim 后改停其他轮，也不能透出模型专用输入。
+      const turn = turnStarted.safeParse(fields).data;
+      if (!turn) return {};
+      const target = externalApiSessionsStopParamsSchema.shape.expectedForegroundExecutionId.safeParse(fields.foregroundExecutionId);
+      return {
+        turnNumber: turn.turnNumber,
+        ...(turn.inputVisibility !== "model-only" ? { input: turn.input } : {}),
+        ...(target.success ? { foregroundExecutionId: target.data } : {}),
+      };
     }
     // 修复原因（2026-12-27）：旧协议还允许在消息和工具分片中携带同一调用的 input/output 副本。
     case "message.upserted":

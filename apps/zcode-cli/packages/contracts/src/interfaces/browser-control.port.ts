@@ -75,6 +75,8 @@ export type {
   BrowserCommandContext,
   BrowserCommandMethod,
   BrowserCommandResult,
+  // 修复原因（2026-12-27）：原入口只转发了弹窗 schema，facade 还需复用 shared 的弹窗类型。
+  BrowserDialog,
   BrowserDiscoveryContext,
   BrowserElementRect,
   BrowserErrorCode,

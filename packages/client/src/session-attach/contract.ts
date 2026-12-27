@@ -1,8 +1,10 @@
 import type { IServiceAccessor } from "@zcode/services";
+// 修复原因（2026-12-27）：SurfaceServiceAccess 由 messageport transport 声明，不能从 websocket 模块导入，
+// 否则 attach contract 在 Node consumer 编译时会引用不存在的导出。
+import type { SurfaceServiceAccess } from "../messageport.js";
 import type {
   ServiceConnection,
   ServiceConnectionState,
-  SurfaceServiceAccess,
 } from "../websocket.js";
 
 /**

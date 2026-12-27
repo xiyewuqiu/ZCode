@@ -20,6 +20,7 @@
     { "path": "../services" },
     // 扩展进程源码随 main 一起类型检查（根 typecheck 只覆盖 main/host/e2e 三个工程）。
     { "path": "../rpc" },
-    { "path": "./tsconfig.app-navigation.json" }
+    { "path": "./tsconfig.app-navigation.json" },
+    { "path": "./tsconfig.local-execution.json" }
   ]
 }

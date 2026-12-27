@@ -1,5 +1,7 @@
 # Windows 安装器改造 Spec
 
+> ⛔ **历史文档（2026-12-27 核对）**：`71357ab6` 删除主进程 `autoUpdater.ts`，`d7b01e79` 移除 `electron-updater` 依赖，`54939391` 删除 `installer.nsh` 和 NSIS 测试脚本。本文仅记录旧版覆盖安装方案，当前 Windows 安装器使用 [Inno Setup](../../packages/desktop/build/installer.iss)。
+
 ## 目标
 
 本 spec 约束 Windows NSIS 覆盖安装的四个用户问题：

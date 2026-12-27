@@ -121,8 +121,10 @@ export class ServiceCollection {
       const executionChannel = name === ServiceChannels.ZCodeAgent || name === ServiceChannels.ZCodeTask ||
         name === ServiceChannels.ZCodeSession || name === ServiceChannels.Bots;
       server.registerChannel(name, {
-        call: <T>(ctx: string, command: string, args?: unknown, token?: CancellationToken) => {
-          if (!isOpen()) return Promise.reject(new Error("fault.host.draining"));
+        // 修复原因（2026-12-27）：显式固定 RPC channel 的泛型返回值；拒绝分支必须仍是 Promise<T>，
+        // 否则 TypeScript 会把 Promise<never> 与业务 Promise<T> 推成不兼容的联合返回类型。
+        call: <T>(ctx: string, command: string, args?: unknown, token?: CancellationToken): Promise<T> => {
+          if (!isOpen()) return Promise.reject<T>(new Error("fault.host.draining"));
           // ProxyChannel 按运行时属性分派。网络入口也不能调用原型、事件或服务级释放方法。
           if (
             typeof command !== "string" || !/^[a-zA-Z]/.test(command) ||
@@ -131,7 +133,7 @@ export class ServiceCollection {
             (command === "dispose" && name !== ServiceChannels.Terminal) ||
             (executionChannel && (command === "disposeWorkspace" || command === "releaseSessionsUnderDirectory"))
           ) {
-            return Promise.reject(new Error("fault.connection.hostOnly"));
+            return Promise.reject<T>(new Error("fault.connection.hostOnly"));
           }
           return this.runWhileOpen(() => channel.call<T>(ctx, command, args, token));
         },

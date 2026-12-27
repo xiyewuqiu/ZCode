@@ -278,6 +278,8 @@ export function EditToolCallBlock(context: ToolCallBlockRenderContext) {
         </>
       ),
     [
+      // 多文件子块跟随父级的首帧动画策略，不复用旧开关。
+      context.animateDiffCountOnMount,
       context.childToolList,
       context.codePreviewSettings,
       context.displayModel,

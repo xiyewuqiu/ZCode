@@ -209,10 +209,11 @@ function ReadyV4ConversationProvider({
       transport,
       currentConnection: () => isConnectionCurrent() ? lifetime.signal : null,
     });
+    // 修复原因（2026-12-27）：lifetime 只负责 Provider 私有销毁，不属于公开 V4 context；分离 bundle 私有资源与 context 值。
     return {
-      lifetime,
-      remoteSessionId,
-      isConnectionCurrent,
+      context: {
+        remoteSessionId,
+        isConnectionCurrent,
       layer,
       sendCommand: (envelope: CommandEnvelope, context?: { projectId?: string | null }) =>
         isConnectionCurrent()
@@ -247,7 +248,9 @@ function ReadyV4ConversationProvider({
               transport.onRuntimeLifecycle?.(listener) ?? (() => {}),
           }
         : {}),
-    } satisfies V4ConversationContextValue;
+      } satisfies V4ConversationContextValue,
+      lifetime,
+    };
   }, [
     platform.createLocalMediaPreviewUrl,
     remoteSessionId,
@@ -259,7 +262,7 @@ function ReadyV4ConversationProvider({
 
   useEffect(() => {
     return () => {
-      bundle.layer.dispose();
+      bundle.context.layer.dispose();
       // Provider 卸载不能留下可继续写入旧 Host 的 in-flight transport；abort 会让
       // capture()/request() 在回执前失败关闭，而不会把迟到结果交给后继 Provider。
       bundle.lifetime.abort();
@@ -268,7 +271,7 @@ function ReadyV4ConversationProvider({
 
   return (
     <ConversationServices services={services}>
-      <V4ConversationContext.Provider value={bundle}>{children}</V4ConversationContext.Provider>
+      <V4ConversationContext.Provider value={bundle.context}>{children}</V4ConversationContext.Provider>
     </ConversationServices>
   );
 }

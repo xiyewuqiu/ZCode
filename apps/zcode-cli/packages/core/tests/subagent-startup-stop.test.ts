@@ -676,6 +676,8 @@ describe("background start stopped during startup", () => {
     expect(childCalls).toBe(0);
     expect(harness.calls).toEqual(STOP_EVENTS);
     expect(harness.registry.get(harness.agentId)).toMatchObject({ status: "killed" });
+    // 修复原因（2026-12-27）：拆分后启动和停止仍须共用同一文件的写入队列，不能只核对内存终态。
+    expect(await harness.readMetadata()).toMatchObject({ status: "stopped" });
   });
 
   it("a stop while SubagentSpawned is written ends the launch as stopped after Spawned", async () => {

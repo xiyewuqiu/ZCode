@@ -65,33 +65,8 @@ export function ResumeWorkflowRunToolCallBlock(context: ToolCallBlockRenderConte
 
   const onOpenWorkflowRun = context.onOpenWorkflowRun;
 
-  // —— run 态：紧凑可点卡（与 CreateWorkflow 共享组件，语义见组件头注释）——
-  if (context.workflowRun !== undefined) {
-    const runStatusLabel = intl.formatMessage({
-      id: `chat.toolCall.workflow.run.status.${context.workflowRun.status}`,
-    });
-    const runStepsLabel = intl.formatMessage(
-      { id: "chat.toolCall.workflow.card.steps" },
-      { done: context.workflowRun.nodesSettled, total: context.workflowRun.nodesTotal },
-    );
-    return (
-      <WorkflowRunCompactCard
-        ariaLabel={kindLabel}
-        icon={RESUME_WORKFLOW_RUN_TOOL_ICON}
-        labelText={kindLabel}
-        primaryText={runDisplay?.runId ?? context.workflowRun.runId}
-        workflowRun={context.workflowRun}
-        statusLabel={runStatusLabel}
-        stepsLabel={runStepsLabel}
-        onOpen={onOpenWorkflowRun !== undefined ? () => onOpenWorkflowRun({}) : undefined}
-        showIcon={context.showIcon !== false}
-      >
-        {snapshotNotice}
-      </WorkflowRunCompactCard>
-    );
-  }
-
-  // —— 折叠态：ToolLayout + 状态点词 + 展开说明 ——
+  // 投影可在同一卡片挂载后才联接；先执行全部 Hook，再选择紧凑卡或折叠卡。
+  const hasRunDisplay = runDisplay !== undefined;
   const runId = runDisplay?.runId;
 
   const primaryText = useMemo(
@@ -108,7 +83,7 @@ export function ResumeWorkflowRunToolCallBlock(context: ToolCallBlockRenderConte
   // display 只在成功输出上构造，失败路径走 showFailureStatus + 文本面板。
   const statusLabel = useMemo(
     () =>
-      runDisplay === undefined ? undefined : (
+      !hasRunDisplay ? undefined : (
         <span className="flex shrink-0 items-center gap-1.5">
           <span
             aria-hidden="true"
@@ -117,11 +92,11 @@ export function ResumeWorkflowRunToolCallBlock(context: ToolCallBlockRenderConte
           <span className={cn("text-ui-sm", RUN_STATUS_TEXT.running)}>{backgroundLabel}</span>
         </span>
       ),
-    [backgroundLabel, runDisplay],
+    [backgroundLabel, hasRunDisplay],
   );
 
   const renderContent = useCallback(() => {
-    if (runDisplay === undefined) {
+    if (!hasRunDisplay) {
       // 无 display 的老会话 / 失败路径：formatModelContent 的文本投影也是有界信息，直接给
       // 面板，不做 JSON dump。
       const fallbackText =
@@ -142,8 +117,35 @@ export function ResumeWorkflowRunToolCallBlock(context: ToolCallBlockRenderConte
         {hintLabel}
       </p>
     );
-  }, [hintLabel, runDisplay, toolCall.output]);
+  }, [hintLabel, hasRunDisplay, toolCall.output]);
 
+  // —— run 态：紧凑可点卡（与 CreateWorkflow 共享组件，语义见组件头注释）——
+  if (context.workflowRun !== undefined) {
+    const runStatusLabel = intl.formatMessage({
+      id: `chat.toolCall.workflow.run.status.${context.workflowRun.status}`,
+    });
+    const runStepsLabel = intl.formatMessage(
+      { id: "chat.toolCall.workflow.card.steps" },
+      { done: context.workflowRun.nodesSettled, total: context.workflowRun.nodesTotal },
+    );
+    return (
+      <WorkflowRunCompactCard
+        ariaLabel={kindLabel}
+        icon={RESUME_WORKFLOW_RUN_TOOL_ICON}
+        labelText={kindLabel}
+        primaryText={runId ?? context.workflowRun.runId}
+        workflowRun={context.workflowRun}
+        statusLabel={runStatusLabel}
+        stepsLabel={runStepsLabel}
+        onOpen={onOpenWorkflowRun !== undefined ? () => onOpenWorkflowRun({}) : undefined}
+        showIcon={context.showIcon !== false}
+      >
+        {snapshotNotice}
+      </WorkflowRunCompactCard>
+    );
+  }
+
+  // —— 折叠态：ToolLayout + 状态点词 + 展开说明 ——
   const hasDetails =
     runDisplay !== undefined ||
     (typeof toolCall.output === "string" && toolCall.output.trim().length > 0);

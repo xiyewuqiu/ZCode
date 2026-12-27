@@ -7,7 +7,7 @@
 - 独立 Web 的 `/` 仍是完整工作台。根路径 `/?attach=sess_example` 打开单会话观察页；浏览器可显式追加 `&mode=interactive` 请求交互。`attach` 必须是 1–256 个 ASCII 字母、数字、下划线或连字符；不能夹带重复键、配对参数、凭据、片段或任意目标地址。多目录须用 `workspace` 指定 URL 编码的完整工作区键，单目录可省略。它只在当前 Source 已声明的清单内精确选择，不传逻辑端点、不按裸路径猜远端。无匹配、歧义、非法请求或不存在的会话不能打开工作台或创建草稿。
 - 每代经 `/ws` 的同一 Surface 完成握手及项目核实，再用 `listSessions({sessionIds:[id]})` 定向读取持久身份。只接受唯一同 ID、同工作区键、无冲突端点的结果。工作区键是 `workspaceIdentity?.trim() || workspacePath`；`workspacePath` 保留已核实的执行目录。交互是上限而非授予，Agent 驱动的子会话只能观察。定向页只发布选中线路，复用共享 `V4PaneConversationProvider` 和 `SessionPane`，不启动 Root、工作区初始化、后台草稿、自动已读或审批代理。
 - 观察页无输入、附件上传、停止、审批、编辑、工作区回退或接管。服务边界默认拒绝，包括未识别 RPC、间接任务写、设置同步、重试初始化及旧回调；只放行握手、观察所需的事件、订阅、补帧、历史和只读查询。定向交互页也只允许对原会话提交 V4 命令；页面不代发，不提供新建或跨会话写。订阅、首帧、UA 和 URL 都不能证明持有写权。无桌面查权或接管调用。
-- [Android](../mobile-remote-control-android.md) 正式包仍只承载历史远控。Debug 的独立根入口另接受精确 `/?attach=<id>`，仅限单目录只读。扫码、粘贴、恢复、主文档重定向与历史项共用原生白名单；不能借同源导航去掉参数、切换会话或进入交互模式。原生不保留会话事实或在最近链接中记录定向地址。
+- [Android](../mobile-remote-control-android.md) 正式包仍只承载历史远控。Debug 的独立根入口另接受精确 `/?attach=<id>`，仅限单目录只读。扫码、粘贴、恢复、主文档重定向与历史项共用原生白名单；不能借同源导航去掉参数、切换会话或进入交互模式。Activity 旋转保存的状态必须同时保留最初获准的 `entryUrl` 与当前位置：当前位置仍经该入口复核才恢复活动页；当前位置已被清空但存在失败状态时只恢复失败页，不重新加载原入口。原生不保留会话事实或在最近链接中记录定向地址。
 - CLI `zcode attach sess_example --read-only`、`zcode attach sess_example`、`zcode --service --list-sessions` 使用启动环境指定的回环 External API（默认 3031），不连接 Web 端口、不另起 App。终端只允许显式文本；审批在授权端操作。`input.write` 不等于 owner；首输入创建还需 v2 `sessions.write`。已知可交互种类（包括兼容摘要 `user`）按本连接最后一次成功绑定判断；未知种类只能定向观察，不参与最近任务选择。拒绝被归一化的错误目标、错键回执和变更后的工作区指针。
 
 ## 所有者与恢复顺序
@@ -92,6 +92,6 @@ CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read �
 - 根路径解析只有 `params.size === 0` 才能返回完整工作台。`/?foo=bar`、未知 query、重复或混合未知参数均为非法定向入口；任何非法入口都必须阻止 Root、草稿和业务连接，不能借“没有 attach/mode/workspace”分支回落工作台。
 - 目标的 canonical workspace key 仍按 `workspaceIdentity?.trim() || workspacePath` 计算，但定向请求与服务回包在适配层必须先做原值核验：显式 `workspaceIdentity` 不能为空、不能带首尾空白，响应不能缺失、改写或以 trim 后相等替代逐字匹配。`workspacePath`、`workspaceIdentity`、`remoteSessionId`、`sessionId` 不得因 schema 解析、route 绑定或重连而被归一化后继续路由。
 - Web 的 route 绑定、当前代判定和 `listSessions({ sessionIds: [id], runtimePolicy: "existing-only" })` 回包复核必须共享上述原值拒绝规则；异常只撤销当前代，不创建替代 route，不回退到本地裸路径或另一 identity。
-- Android Debug attach 继续只接受根地址中唯一的 `attach=<id>` 查询，正式包继续拒绝独立 attach；未知参数、workspace、mode、fragment、重复键和同源导航剥离 attach 都不得放行或改变只读观察边界。
+- Android Debug attach 继续只接受根地址中唯一的 `attach=<id>` 查询，正式包继续拒绝独立 attach；未知参数、workspace、mode、fragment、重复键和同源导航剥离 attach 都不得放行或改变只读观察边界。`ACTION_MAIN` 只唤回；Intent 已指定 `data` 时，校验失败不得改用 `EXTRA_TEXT` 选另一个目标。恢复时未知失败状态不得当作活动页；失败页已清空的位置在连续旋转后仍为空，不得从 `entryUrl` 补出重试目标。
 
 验收补充：`/?foo=bar` 不得渲染 Root；请求及回包带首尾空白 identity、缺失 identity、改写 identity 或错误 endpoint 均拒绝整代；有效 attach 仍只使用既有 runtime 与现有 `CommandInbox`，不产生第二状态、队列、租约或成员表。

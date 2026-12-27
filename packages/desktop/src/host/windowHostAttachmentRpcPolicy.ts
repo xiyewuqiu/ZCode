@@ -285,7 +285,8 @@ function createAttachmentRpcServer(
         name === ServiceChannels.Bots ||
         name === ServiceChannels.WindowController;
       server.registerChannel(name, {
-        call<T>(ctx: string, command: string, arg?: unknown, token?: CancellationToken) {
+        // 修复原因（2026-12-27）：拒绝、订阅与普通调用都绑定本次调用的 T，避免上下文推断出不同的泛型。
+        call<T>(ctx: string, command: string, arg?: unknown, token?: CancellationToken): Promise<T> {
           // ProxyChannel 按属性取函数；原型、内部属性和事件都不是可调用的业务命令。
           if (
             typeof command !== "string" ||

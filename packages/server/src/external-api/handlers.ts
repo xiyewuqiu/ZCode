@@ -334,7 +334,10 @@ function mapSnapshotToReadResult(
 }
 
 // 修复原因（2026-12-27）：原键查询也会收到内部命令的 ACK。错桶、矛盾的成功结果或未决事实都不能变成确认。
-function confirmedReceipt(key: CommandKey | CommandEnvelope, ack: CommandAck): boolean {
+function confirmedReceipt(
+  key: (CommandKey & Pick<CommandEnvelope, "clientId">) | CommandEnvelope,
+  ack: CommandAck,
+): boolean {
   const { commandId, sessionId } = key;
   if (ack.commandId !== commandId || !Number.isSafeInteger(ack.revisionAtDecision) || ack.revisionAtDecision < 0 ||
       ack.reasonCode === COMMAND_QUERY_UNAVAILABLE_REASON || ack.reasonCode === "fault.command.outcomeUnknown" ||
@@ -364,11 +367,13 @@ function confirmedReceipt(key: CommandKey | CommandEnvelope, ack: CommandAck): b
       return ack.status === "failed" && (!direct || direct.type === "sendText" || direct.type === "compact" ||
         (direct.type === "createSession" && Boolean((direct.payload as CommandPayloadMap["createSession"]).firstInput)));
     case "resolveInteraction": {
-      if (!success || sessionId === null || (direct && direct.type !== "resolveInteraction")) return false;
-      if (!direct) return true;
-      const payload = direct.payload as CommandPayloadMap["resolveInteraction"];
-      return result.resolvedBy.clientId === direct.clientId &&
-        result.resolvedBy.optionId === payload.answer.optionId;
+      // 修复原因（2026-12-27）：同键查账也可能返回内部客户端的交互裁决，不能借用其身份或模式切换结果。
+      const { clientId, optionId } = result.resolvedBy;
+      if (!success || sessionId === null || clientId !== key.clientId || permissionGrantMode(optionId) ||
+          (optionId !== undefined && !externalApiIdSchema.safeParse(optionId).success)) return false;
+      if (!direct) return true; // 查询只有原键和握手身份，不能推断第一次提交的选项。
+      return direct.type === "resolveInteraction" &&
+        optionId === (direct.payload as CommandPayloadMap["resolveInteraction"]).answer.optionId;
     }
     default:
       // 派生、模式切换等未开放结果不能作为外部命令成功证据。
@@ -706,8 +711,9 @@ export function createExternalApiServiceHandlers(
             scope.service.queryConversationCommandsV4({ ...target, commands: [key] }), context.signal,
           ));
           const item = response.success && response.data.results.length === 1 ? response.data.results[0] : undefined;
+          const receiptKey = { ...key, clientId: externalClientId(context.connection) };
           if (!item || item.key.sessionId !== sessionId || item.key.commandId !== commandId ||
-              item.result === "unknown" || !confirmedReceipt(key, item.result)) {
+              item.result === "unknown" || !confirmedReceipt(receiptKey, item.result)) {
             return { commandId, status: "unknown" };
           }
           const { result, status, reasonCode } = item.result;

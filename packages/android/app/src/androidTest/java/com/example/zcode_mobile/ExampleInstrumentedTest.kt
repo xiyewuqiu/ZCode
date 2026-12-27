@@ -1,5 +1,6 @@
 package com.example.zcode_mobile
 
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.test.platform.app.InstrumentationRegistry
@@ -86,6 +87,8 @@ class ExampleInstrumentedTest {
         requireNotNull(attachment.current).save(state)
         val restored = requireNotNull(RemoteAttachment().restore(state))
         assertEquals(url, restored.url)
+        state.putString("remoteUrl", root)
+        assertNull(RemoteAttachment().restore(state))
         restored.recordLocation(root)
         assertFalse(restored.canInteract)
         assertFalse(restored.retry())
@@ -275,9 +278,44 @@ class ExampleInstrumentedTest {
         assertFalse(page.canInteract)
         assertFalse(page.retry())
         assertEquals(PageFailure.Unavailable, page.failure)
-        val saved = Bundle()
+        var saved = Bundle()
         page.save(saved)
+        // 修复原因（2026-12-27）：失败页可恢复提示，但不能恢复已撤销的位置或生成可加载的页面。
+        repeat(2) {
+            val restored = requireNotNull(RemoteAttachment().restore(saved))
+            assertEquals(PageFailure.Unavailable, restored.failure)
+            assertNull(restored.location)
+            assertFalse(restored.isLive)
+            assertFalse(restored.canInteract)
+            assertFalse(restored.canRetry)
+            assertFalse(restored.retry())
+            saved = Bundle().also { restored.save(it) }
+            assertNull(saved.getString("remoteUrl"))
+        }
+    }
+
+    @Test
+    fun unrecognizedFailureOrMissingTargetCannotRestoreAnActivePage() {
+        val saved = Bundle()
+        val page = requireNotNull(RemoteAttachment().open("https://zcode.z.ai/remote"))
+        page.save(saved)
+        saved.putString("remotePageFailure", "unknown")
         assertNull(RemoteAttachment().restore(saved))
+        saved.remove("remotePageFailure")
+        saved.remove("remoteUrl")
+        assertNull(RemoteAttachment().restore(saved))
+    }
+
+    @Test
+    fun wakeAndRejectedDataCannotChooseAnAlternateTextTarget() {
+        val remote = "https://zcode.z.ai/remote"
+        val wake = Intent(Intent.ACTION_MAIN, Uri.parse(remote)).putExtra(Intent.EXTRA_TEXT, remote)
+        val rejected = Intent(Intent.ACTION_VIEW, Uri.parse("https://zcode.z.ai/"))
+            .putExtra(Intent.EXTRA_TEXT, remote)
+        assertNull(resolveRemoteUrlFromIntent(wake))
+        assertNull(resolveRemoteUrlFromIntent(rejected))
+        assertEquals(remote, resolveRemoteUrlFromIntent(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, remote)))
+        assertEquals(remote, resolveRemoteUrlFromIntent(Intent(Intent.ACTION_VIEW, Uri.parse(remote))))
     }
 
     @Test

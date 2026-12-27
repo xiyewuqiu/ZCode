@@ -5,6 +5,7 @@ import type {
   BrowserBackendDescriptor as SharedBrowserBackendDescriptor,
   BrowserCommand as SharedBrowserCommand,
   BrowserCommandResult as SharedBrowserCommandResult,
+  BrowserDialog as SharedBrowserDialog,
   BrowserRecordingOptions as SharedBrowserRecordingOptions,
   BrowserSnapshot as SharedBrowserSnapshot,
 } from "@zcode/shared";
@@ -21,6 +22,7 @@ import type {
   BrowserBackendDescriptor,
   BrowserCommand,
   BrowserCommandResult,
+  BrowserDialog,
   BrowserRecordingOptions,
   BrowserSnapshot,
 } from "../src/interfaces/browser-control.port.js";
@@ -30,6 +32,7 @@ describe("Browser contracts stay aligned with shared", () => {
     expectTypeOf<BrowserBackendDescriptor>().toEqualTypeOf<SharedBrowserBackendDescriptor>();
     expectTypeOf<BrowserCommand>().toEqualTypeOf<SharedBrowserCommand>();
     expectTypeOf<BrowserCommandResult>().toEqualTypeOf<SharedBrowserCommandResult>();
+    expectTypeOf<BrowserDialog>().toEqualTypeOf<SharedBrowserDialog>();
     expectTypeOf<BrowserRecordingOptions>().toEqualTypeOf<SharedBrowserRecordingOptions>();
     expectTypeOf<BrowserSnapshot>().toEqualTypeOf<SharedBrowserSnapshot>();
   });

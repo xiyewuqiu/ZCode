@@ -534,9 +534,16 @@ export function createHttpServer(
   listener.close = (callback?: (error?: Error) => void) => {
     if (!closing) {
       // 撤权可能同步重入 close；先公布同一个屏障，再逐个关闭本发布点拥有的连接。
-      const flight = Promise.withResolvers<void>();
-      closing = flight.promise;
-      void closing.catch((error) => log("HTTP shutdown failed", error));
+      // 修复原因（2026-12-27）：Promise.withResolvers 需要 ES2024 lib，服务端仍以 ES2022 为目标；
+      // 用标准 Promise 捕获器保持同一关闭屏障，避免为兼容单个 API 提升整包编译库。
+      let resolveFlight!: () => void;
+      let rejectFlight!: (error: unknown) => void;
+      const flight = new Promise<void>((resolve, reject) => {
+        resolveFlight = resolve;
+        rejectFlight = reject;
+      });
+      closing = flight;
+      void flight.catch((error) => log("HTTP shutdown failed", error));
       const stopped = new Promise<void>((resolve, reject) => {
         stopListening((error?: Error) => error ? reject(error) : resolve());
       });
@@ -549,11 +556,12 @@ export function createHttpServer(
       // 同一轮收集退订，避免它先于 socket 关闭失败、从 draining 摘除后被误报成功。
       void Promise.allSettled([stopped, socketsClosed, ...draining]).then((results) => {
         const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
-        if (errors.length) flight.reject(new AggregateError(errors, "HTTP shutdown failed"));
-        else flight.resolve();
+        if (errors.length) rejectFlight(new AggregateError(errors, "HTTP shutdown failed"));
+        else resolveFlight();
       });
     }
-    if (callback) void closing.then(() => callback(), callback);
+    const closingPromise = closing;
+    if (callback && closingPromise) void closingPromise.then(() => callback(), callback);
     return listener;
   };
 

@@ -7,8 +7,8 @@ export function useZCodeSessionService(
   preferredRemoteSessionId?: string | null,
   workspaceIdentity?: string | null,
 ): IZCodeSessionService {
-  const services = workspacePath
-    ? useWorkspaceServices(workspacePath, preferredRemoteSessionId, workspaceIdentity)
-    : useServices();
-  return services.zcodeSessionService;
+  // 路由切换时 workspacePath 可从空变为有值；只切换服务，不切换 Hook。
+  const context = useServices();
+  const scoped = useWorkspaceServices(workspacePath, preferredRemoteSessionId, workspaceIdentity);
+  return (workspacePath ? scoped : context).zcodeSessionService;
 }

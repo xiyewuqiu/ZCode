@@ -1,6 +1,6 @@
 import { TID_TASK_ITEM, TID_TASK_ROW_WORKTREE_ICON, testId } from "@zcode/shared/test-ids";
 import type { ProjectTask as ZCodeTaskMeta } from "@/project-sidebar/contract.js";
-import { memo, useContext, useState } from "react";
+import { memo, useState } from "react";
 import type { KeyboardEvent, MouseEvent } from "react";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
 import type { UniqueIdentifier } from "@dnd-kit/core";
@@ -9,7 +9,6 @@ import { ArrowUpToLine, Clock, GitBranch, ListTree, LoaderCircle, X } from "luci
 import { formatWorktreeLabel } from "@/managed-worktrees/index.js";
 import { cn } from "@/components/lib/utils.js";
 import { Badge } from "@/components/ui/badge.js";
-import { toast } from "@/components/ui/toast.js";
 import { ContextMenu, ContextMenuTrigger } from "@/components/ui/context-menu.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import {
@@ -25,7 +24,6 @@ import {
   isTaskListRowRunning,
 } from "@/v4/taskListRowActivity.js";
 import { GroupedTaskContextMenuContent } from "@/project-sidebar/grouped/task-context-menu-content.js";
-import { ProjectTaskListContext } from "@/project-sidebar/ProjectTaskListContext.js";
 import { TaskRowActionButton } from "@/workspace-grouped-tasks/task-row-action-button.js";
 import { TaskInteractionBadge } from "@/TaskInteractionBadge.js";
 import { TaskRowIdentityHoverCard } from "@/task-row-hover/index.js";
@@ -40,27 +38,7 @@ import { useOptionalTabStore } from "@/store/TabStoreProvider.js";
 import { isWorkspaceReadOnly } from "@/store/tabStore.js";
 import { TaskTitleOverflowText } from "@/components/TaskTitleOverflowText.js";
 
-function GroupedTaskRowComponent({
-  task,
-  currentGroupId,
-  groups,
-  remoteSessionId,
-  isActive,
-  isMobileActive,
-  workspaceLabel,
-  onSelectTask,
-  onCloseTask,
-  onOpenFileTree,
-  onMoveTaskToGroup,
-  onMoveTaskToTop,
-  onStartRenameTask,
-  onArchiveTask,
-  onMarkTaskAsUnread,
-  dragId,
-  dragging,
-  dragOverlay,
-  tooltipsDisabled,
-}: {
+interface GroupedTaskRowProps {
   task: ZCodeTaskMeta;
   currentGroupId?: string;
   groups: TaskGroupMenuItem[];
@@ -80,31 +58,24 @@ function GroupedTaskRowComponent({
   dragging?: boolean;
   dragOverlay?: boolean;
   tooltipsDisabled?: boolean;
-}) {
-  const { intl } = useZCodeIntl();
-  const presentation = useContext(ProjectTaskListContext);
-  const workspaceActionsDisabled = useOptionalTabStore((state) =>
-    isWorkspaceReadOnly(state, task.workspacePath, task.workspaceIdentity),
+}
+
+function GroupedTaskRowComponent(props: GroupedTaskRowProps) {
+  // 预览不能和真实行重复注册同一个拖拽 ID；用独立组件隔离交互 Hook，切换时不改变调用顺序。
+  return props.dragOverlay ? (
+    <GroupedTaskOverlay {...props} />
+  ) : (
+    <InteractiveGroupedTaskRow {...props} />
   );
-  const workspaceActionsDisabledReason = workspaceActionsDisabled
-    ? intl.formatMessage({ id: "workspaceSidebar.unavailableLocalDirectory" })
-    : undefined;
-  const snoozeInteractionAutoResolution = useTaskInteractionAutoResolutionSnooze({
-    workspacePath: task.workspacePath,
-    ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
-    ...(remoteSessionId ? { remoteSessionId } : {}),
-    sessionId: task.taskId,
-  });
-  const workspaceKey = buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity);
+}
+
+function useGroupedTaskPresentation(task: ZCodeTaskMeta) {
+  const { intl } = useZCodeIntl();
   const taskActivity = getTaskListRowActivity(task);
   const taskAttention = getTaskListAttention(task);
   // 交互胶囊是当前最高优先级的右侧状态；无论来自 sessions-index 摘要还是
   // activity attention，都不应再并排显示相对时间并挤压任务标题。
   const hasPendingInteraction = Boolean(task.pendingInteraction) || taskAttention !== null;
-  // Bugfix：远端 session 未就绪时打开文件树必然会被 resolver 拒绝，因此不要暴露
-  // 无效 action；本地 task 不需要 remoteSessionId，仍保持入口可用。
-  const canOpenFileTree =
-    Boolean(onOpenFileTree) && (!task.workspaceIdentity?.trim() || Boolean(remoteSessionId));
   const taskAttentionLabel = taskAttention
     ? intl.formatMessage({
         id: taskAttention.kind === "userInput" ? "taskList.userInputTag" : "taskList.permissionTag",
@@ -125,8 +96,6 @@ function GroupedTaskRowComponent({
     });
   const taskTimeLabel = formatTaskRelativeTime(task.updatedAt, intl);
   const isTaskCron = isCronTask(task);
-  // worktree 标识只读任务的 worktree 根目录（tasks-index worktree_root，docs/git/worktree.md §3.7）。
-  const worktreeLabel = formatWorktreeLabel(intl, task.worktreeRoot);
   const statusDotClassName =
     leadingIndicator === "error"
       ? "bg-destructive"
@@ -134,44 +103,29 @@ function GroupedTaskRowComponent({
         ? // Bugfix: grouped task 未读点需要和普通 task list 共用 sky 色，避免 brand 色在不同主题下表达漂移。
           "bg-sky-500 dark:bg-sky-400"
         : null;
-  const canShowHoverActions = !dragOverlay;
-  // 工作流运行行：分组行同样长在标题下；
-  // drag overlay 只是纯展示，不挂确认副作用与点击入口。
-  const workflowRunLinesNode =
-    taskActivity?.workflowActivity && !dragOverlay ? (
-      <TaskWorkflowRunLines
-        activity={taskActivity.workflowActivity}
-        isActive={isActive}
-        intl={intl}
-        session={{
-          workspacePath: task.workspacePath,
-          ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
-          sessionId: task.taskId,
-        }}
-      />
-    ) : null;
+  return {
+    intl, taskActivity, hasPendingInteraction, taskAttentionDisplay, leadingIndicator,
+    taskTitle, taskTimeLabel, isTaskCron, statusDotClassName,
+  };
+}
 
-  const taskRow = (
+function GroupedTaskOverlay({ task, isActive, dragging }: GroupedTaskRowProps) {
+  const {
+    intl, hasPendingInteraction, taskAttentionDisplay, leadingIndicator,
+    taskTitle, taskTimeLabel, isTaskCron, statusDotClassName,
+  } = useGroupedTaskPresentation(task);
+  return (
     <div
-      role={dragOverlay ? undefined : "button"}
-      tabIndex={dragOverlay ? undefined : 0}
-      data-mobile-active-task={!dragOverlay && isMobileActive ? "true" : undefined}
       className={cn(
         "group/task-row",
         TASK_GROUP_ROW_CLASS,
-        dragOverlay
-          ? "pointer-events-none cursor-grabbing border border-border bg-background shadow-lg opacity-100"
-          : "cursor-pointer",
-        isActive ? "bg-selected" : canShowHoverActions && "hover:bg-surface-hover",
+        "pointer-events-none cursor-grabbing border border-border bg-background shadow-lg opacity-100",
+        isActive && "bg-selected",
         dragging && "opacity-0",
       )}
     >
       <span className={TASK_GROUP_ROW_LINE_CLASS}>
-        <TaskTitleOverflowText
-          as="span"
-          className="text-foreground"
-          title={dragOverlay ? undefined : taskTitle}
-        >
+        <TaskTitleOverflowText as="span" className="text-foreground">
           {/* Bugfix: grouped task 标题超出时不要显示省略号，右侧渐隐能保留标题连续性，避免和右侧状态元信息挤在一起。 */}
           {taskTitle}
         </TaskTitleOverflowText>
@@ -180,24 +134,13 @@ function GroupedTaskRowComponent({
             <TaskInteractionBadge
               interaction={task.pendingInteraction}
               formatMessage={(id) => intl.formatMessage({ id })}
-              onSnoozeCountdown={dragOverlay ? undefined : snoozeInteractionAutoResolution}
             />
           ) : taskAttentionDisplay ? (
-            <Badge
-              className={cn(
-                "h-5 border-transparent bg-success/14 px-2 text-ui-base font-medium text-success dark:bg-success/18",
-                canShowHoverActions && "group-hover/task-row:hidden",
-              )}
-            >
+            <Badge className="h-5 border-transparent bg-success/14 px-2 text-ui-base font-medium text-success dark:bg-success/18">
               {taskAttentionDisplay}
             </Badge>
           ) : null}
-          <span
-            className={cn(
-              "flex shrink-0 items-center gap-1",
-              canShowHoverActions && "group-hover/task-row:hidden",
-            )}
-          >
+          <span className="flex shrink-0 items-center gap-1">
             {leadingIndicator === "loading" ? (
               <LoaderCircle className="size-3.5 animate-spin text-foreground-subtle" />
             ) : statusDotClassName ? (
@@ -219,9 +162,64 @@ function GroupedTaskRowComponent({
       </span>
     </div>
   );
+}
 
-  // DragOverlay 高频渲染时只返回纯展示节点，避免隐藏 action tooltip 的 Radix ref 循环和 task 路径 RPC。
-  if (dragOverlay) return taskRow;
+function InteractiveGroupedTaskRow({
+  task,
+  currentGroupId,
+  groups,
+  remoteSessionId,
+  isActive,
+  isMobileActive,
+  workspaceLabel,
+  onSelectTask,
+  onCloseTask,
+  onOpenFileTree,
+  onMoveTaskToGroup,
+  onMoveTaskToTop,
+  onStartRenameTask,
+  onArchiveTask,
+  onMarkTaskAsUnread,
+  dragId,
+  dragging,
+  tooltipsDisabled,
+}: GroupedTaskRowProps) {
+  const {
+    intl, taskActivity, hasPendingInteraction, taskAttentionDisplay, leadingIndicator,
+    taskTitle, taskTimeLabel, isTaskCron, statusDotClassName,
+  } = useGroupedTaskPresentation(task);
+  const workspaceActionsDisabled = useOptionalTabStore((state) =>
+    isWorkspaceReadOnly(state, task.workspacePath, task.workspaceIdentity),
+  );
+  const workspaceActionsDisabledReason = workspaceActionsDisabled
+    ? intl.formatMessage({ id: "workspaceSidebar.unavailableLocalDirectory" })
+    : undefined;
+  const snoozeInteractionAutoResolution = useTaskInteractionAutoResolutionSnooze({
+    workspacePath: task.workspacePath,
+    ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+    ...(remoteSessionId ? { remoteSessionId } : {}),
+    sessionId: task.taskId,
+  });
+  const workspaceKey = buildTaskWorkspaceKey(task.workspacePath, task.workspaceIdentity);
+  // Bugfix：远端 session 未就绪时打开文件树必然会被 resolver 拒绝，因此不要暴露
+  // 无效 action；本地 task 不需要 remoteSessionId，仍保持入口可用。
+  const canOpenFileTree =
+    Boolean(onOpenFileTree) && (!task.workspaceIdentity?.trim() || Boolean(remoteSessionId));
+  // worktree 标识只读任务的 worktree 根目录（tasks-index worktree_root，docs/git/worktree.md §3.7）。
+  const worktreeLabel = formatWorktreeLabel(intl, task.worktreeRoot);
+  // 工作流运行行只挂在真实行，拖拽预览不挂确认副作用与点击入口。
+  const workflowRunLinesNode = taskActivity?.workflowActivity ? (
+    <TaskWorkflowRunLines
+      activity={taskActivity.workflowActivity}
+      isActive={isActive}
+      intl={intl}
+      session={{
+        workspacePath: task.workspacePath,
+        ...(task.workspaceIdentity ? { workspaceIdentity: task.workspaceIdentity } : {}),
+        sessionId: task.taskId,
+      }}
+    />
+  ) : null;
 
   const [contextMenuOpen, setContextMenuOpen] = useState(false);
   const [taskRowHovered, setTaskRowHovered] = useState(false);
@@ -302,7 +300,7 @@ function GroupedTaskRowComponent({
     event.preventDefault();
     handleSelect();
   };
-  const dragDisabled = workspaceActionsDisabled || !dragId || contextMenuOpen || dragOverlay;
+  const dragDisabled = workspaceActionsDisabled || !dragId || contextMenuOpen;
   const draggable = useDraggable({
     id: dragId ?? `disabled:${workspaceKey}:${task.taskId}`,
     disabled: dragDisabled,
@@ -310,7 +308,7 @@ function GroupedTaskRowComponent({
   });
   const droppable = useDroppable({
     id: dragId ?? `disabled-drop:${workspaceKey}:${task.taskId}`,
-    disabled: workspaceActionsDisabled || !dragId || dragOverlay,
+    disabled: workspaceActionsDisabled || !dragId,
     data: { type: "grouped-task", taskKey: dragId },
   });
 

@@ -1,5 +1,7 @@
 # Update Button Release Notes Hover
 
+> ⛔ **历史文档（2026-12-27 核对）**：桌面自动更新已移除。`71357ab6` 删除主进程 `autoUpdater.ts`，`d7b01e79` 移除 `electron-updater` 依赖和相关测试命令，`54939391` 删除自动更新 smoke 脚本。本文仅作历史记录，不是当前更新按钮的交互或验收规范。
+
 ## 背景
 
 桌面端自动更新下载完成后，左上角更新按钮只展示“可安装更新”的入口。发布链路已经把单版本 changelog 注入到 update feed 的 `releaseNotes` 中，但 renderer 当前不会在按钮 hover 时展示这份内容。

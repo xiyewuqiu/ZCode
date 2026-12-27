@@ -150,6 +150,8 @@ export async function serializeOutput(
     effectiveBudget.preview?.direction ?? "head",
   );
   if (referenceProjection) {
+    // tool_reference 只保证引用块与文本的结构，不免除同一条结果的 token 预算。
+    if (exceedsResultTokenBudget) throwOverBudgetResult();
     return {
       ...referenceProjection,
       originalBytes,
@@ -209,6 +211,8 @@ export async function serializeOutput(
       );
     }
     if (protectedProjection) {
+      // 官方 CUA 的配对投影也不免除同一条结果的 token 预算；媒体保护与文本经济学各自生效。
+      if (exceedsResultTokenBudget) throwOverBudgetResult();
       const projectedModelContent = protectedProjection.content;
       const projectedContent = stringifyModelContentForSerialization(projectedModelContent);
       const projectedBytes = Buffer.byteLength(projectedContent, "utf8");

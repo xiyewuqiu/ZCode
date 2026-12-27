@@ -6,6 +6,7 @@ import {
   ServiceConnectionError,
   type SessionAttachBinding,
   type SessionAttachController,
+  type SessionAttachStateChange,
   type SessionAttachTarget,
   type ServiceConnection,
 } from "@zcode/client";
@@ -187,7 +188,9 @@ export function createWebSessionAttachController(
     }
   }
 
-  const core: SessionAttachController<WebAttachBinding, WebAttachPreparation> =
+  // 修复原因（2026-12-27）：SessionAttachController 只接受 binding 泛型；准备态由 prepare/bind 的同一推断链传递，
+  // 不能把已移除的第二个泛型参数写回调用方。
+  const core: SessionAttachController<WebAttachBinding> =
     createSessionAttachController({
       access,
       prepare: readTarget,
@@ -255,7 +258,8 @@ export function createWebSessionAttachController(
       },
     });
 
-  core.onDidChange((change) => {
+  // 修复原因（2026-12-27）：显式使用 client contract 的状态变更类型，避免独立 Web 的回调参数退化为未标注类型。
+  core.onDidChange((change: SessionAttachStateChange) => {
     const reason = change.reason ? publicError(change.reason) : undefined;
     if (reason) error = reason;
     if (change.phase === "ready") error = undefined;

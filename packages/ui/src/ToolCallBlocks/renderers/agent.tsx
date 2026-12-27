@@ -359,7 +359,10 @@ export function AgentToolCallBlock(context: ToolCallBlockRenderContext) {
       backgroundAgentInfo,
       childToolCalls,
       context.codePreviewSettings,
+      // 子工具的宿主和自动化入口可以独立于工具内容切换。
+      context.nestedToolRenderer,
       context.onLoadFullToolCallFields,
+      context.onOpenAutomationsMain,
       context.onOpenBrowserUrl,
       context.onOpenCodeViewer,
       context.onOpenFileLink,

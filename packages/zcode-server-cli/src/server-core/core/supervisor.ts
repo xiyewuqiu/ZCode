@@ -4,7 +4,8 @@ import { CORE_HEARTBEAT_INTERVAL_MS, coreCommandSchema } from "../../contracts.j
 import { installParentDisconnectHandler } from "../parentDisconnect.js";
 import type { CoreSupervisionPort } from "./contract.js";
 
-export const log = createServiceLogger("server-core");
+// 修复原因（2026-12-27）：导出声明须经公开工厂引用日志类型，不能依赖 services 内部的 ServiceLogger 路径。
+export const log: ReturnType<typeof createServiceLogger> = createServiceLogger("server-core");
 
 export function send(message: unknown): Promise<void> {
   return new Promise((resolve, reject) => {

@@ -1,7 +1,5 @@
 # Web Remote v3 静态资源并行部署设计
 
-> 已归档：部署部分被 [Relay V2 收口任务](../../issues/web-remote-control-relay-v2/07-contract-v1-removal-and-docs.md) 取代。旧步骤及已迁走的基础设施引用已移除，不能作为当前发布操作手册。
+> ⛔ **历史设计（2026-12-27 核对）**：`0a1fc56d` 删除了 `/remote/v3/` 等单版本构建命令，`d7b01e79` 删除了独立测试构建命令和远控联调脚本。当前树没有原 V4 静态部署文档或相应发布流水线，本文仅作历史记录。
 
-历史设计的目标是将手机静态资源按路径隔离，防止新资源覆盖旧版本 App。当前 V2 以 OSS 版本目录实现该隔离，参见 [Remote v4 静态部署](../../web-remote-control/remote-v4-static-deployment.md)。
-
-`/remote/__test__` 独立测试链继续保留；构建、镜像推送和路由验证以当前静态部署文档为准。应用层 relay 配对、workspace bridge 与任务恢复的最终行为见 [Relay V2](../../web-remote-control/relay-v2-pairing.md)。
+当时按路径隔离不同版本的手机页面，避免新资源覆盖旧版 App 使用的页面。[Relay V2 收口任务](../../issues/web-remote-control-relay-v2/07-contract-v1-removal-and-docs.md) 记录了当时的迁移和未完成的验收，不是现行发布手册。

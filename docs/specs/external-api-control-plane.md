@@ -108,7 +108,7 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 
 - Source HTTP connection lifetime 是写 owner；每个临时 command/observation scope 只管理自己的路由，不能替代 transport owner。
 - `sourceSessionWrites` 在首个写进入 Agent 前同步占位；只有对应 ACK 明确 accepted 才提交 lease。失败、rejected、stale、failed 或未知结果不单独留下新 lease。
-- owner abort、连接替换、TTL 到期或 dispose 立即封住新写；已进入 Agent 的调用继续按原调用结算，迟到 ACK 不能复活旧 owner、清理新 owner 或修改后继 lease。
+- owner abort、连接替换、TTL 到期或 dispose 立即封住新写；已进入 Agent 的调用继续按原调用结算，迟到 ACK 不能复活旧 owner、清理新 owner 或修改后继 lease。验收时在释放首个临时 scope 后、同一握手再次写入前验证另一握手仍不能抢写。若关闭的是 owner，在途调用排空前仍拒绝竞争写，Agent 正常结算但已关闭的 scope 向调用者报告 `fault.connection.closed`。
 - 不新增等待队列。不同 owner 竞争写必须快速拒绝；同 owner 的临时 scope 可以复用既有 owner lease。
 - 成功且明确针对目标的 close/delete 才释放对应会话或已绑定派生树；失败和 duplicate 不释放既有授权，不按整个 workspace 批量撤权。
 - 派生会话只使用既有 child binding admission，沿父 owner 登记和关闭；不得新增成员表或外部 child lease。
@@ -121,6 +121,7 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 - 只有传输结果未知时，才允许用原 workspace、sessionId、commandId 查询既有命令事实一次；查询未知、错键、错误或无法确认时返回 unknown/handler failure，绝不自动重投。
 - 明确准入拒绝、失权、连接关闭、错 ACK 或非目标结果都不能被历史命令查询伪装成功。
 - ACK 必须与原 commandId、clientId、sessionId、命令类型及派生绑定相符；创建必须返回合法实际 sessionId，首输入必须匹配原 inputId，审批必须匹配 interactionId/clientId/optionId。
+- `resolveInteraction` 结果仅在会话桶且 `resolvedBy.clientId` 逐字等于握手绑定的 `external:<clientId>` 时才可确认。显式 `optionId` 必须是合法原键且不是模式切换；直接回执还须与已核验的原命令选项一致。`commands/read` 仍只传原键，无原始正文时不推断交互或选项，归属不符返回 `unknown`，不得查询第二次或重投。
 
 ## 6. 读取、订阅与事件时序
 
@@ -133,6 +134,7 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 ### 6.2 events/read
 
 - 事件页从 `readSessionEvents` 读取，按 afterSeq/limit 返回连续的外部 event projection。
+- 分页与订阅在同一出口投影 `turn.started`。保留合法轮号、普通输入正文和能原样提交给 `sessions/stop` 的 `foregroundExecutionId`；`inputVisibility: "model-only"` 不输出正文，非法执行 ID 不改写、不补位、不输出。不得回传 originMeta、附件或其他内部字段。验收两种出口的完整事件、关联键与顺序相同，原始事件不被修改。
 - adapter 可以对 CLI 尾页做有界恢复窗口，但不能无限扩窗、缓存正文或合成缺失事件。
 - 出现 seq 缺口、重复 seq 对应不同 eventId、错误 session/epoch/delivery kind 时返回 `event_gap` 或 `invalid_response`，交由客户端重新从明确 cursor 恢复。
 - event seq 是持久事件日志的 seq，不是 V4 frame seq；adapter 不把动态 frame 伪装为外部事件事实。
@@ -197,9 +199,9 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 
 本节只闭合共享 schema 会改写原值所暴露的适配层缺口，不修改 `packages/shared/**`，不增加方法、能力、状态或传输：
 
-- `externalApiWorkspaceTargetSchema` 的兼容解析不能证明调用方提交的 workspace target 原值未被改写。dispatcher 必须在调用 `handler.paramsSchema.safeParse` 之前，对原始 `params.workspace` 做 fail-closed 检查：对象形状、`workspacePath`、显式 `workspaceIdentity`、`remoteSessionId` 必须保持协议允许的原串；显式 identity 不得为空或带首尾空白，远端 identity 与 endpoint 的存在性必须一致。失败返回 `invalid_request`，不得创建 scope、读取会话或写入命令。
+- `externalApiWorkspaceTargetSchema` 的兼容解析不能证明调用方提交的 workspace target 原值未被改写。dispatcher 必须在调用 `handler.paramsSchema.safeParse` 之前，对原始 `params.workspace` 做 fail-closed 检查：对象形状、`workspacePath`、显式 `workspaceIdentity`、`remoteSessionId` 必须保持协议允许的原串；显式 identity 不得为空或带首尾空白，`remoteSessionId` 不能缺少配套 identity。失败返回 `invalid_request`，不得创建 scope、读取会话或写入命令。仅含 identity 的合法原串仍是本地候选，不能借用同路径的远端绑定；本地未授权、远端身份不符或端点过期均返回 `workspace_forbidden`。
 - 原值预检只负责拒绝被 schema trim 或其他适配逻辑改写的目标；通过后仍须执行 handler 的 schema、workspace allowlist、existing-only、能力 gate、session response 和 runtime generation 校验。预检不能替代 `assertSessionTarget`，也不能放宽任何既有 capability 或 owner/lease 边界。
 - session response 与 Web attachment route 的 identity 比较必须逐字进行。canonical key 仍可按 `workspaceIdentity?.trim() || workspacePath` 计算用于稳定索引，但请求/回包目标不可先 trim 后接受；缺失显式 identity、改写 identity、错误 path、错误 remoteSessionId 或错 sessionId 均为 `invalid_response`/目标变更。
 - HTTP 与 stdio 共用同一 dispatcher 预检和 handler，不能在 transport 层另实现一套目标归一化；`failed` ACK、unknown 对账、脱敏、existing-only、能力快照和订阅背压规则保持不变。
 
-验收补充：原始 `workspaceIdentity` 带首尾空白、schema 解析后才暴露的改写 identity、缺失远端 endpoint 或 identity/endpoint 不一致的请求都在进入 handler 前失败，服务调用次数为零；合法原值仍按同一命令入口和同一观察事实源处理。
+验收补充：原始 `workspaceIdentity` 带首尾空白、会被 schema 改写的 identity 或仅有远端句柄的请求均在进入 handler 前失败；未绑定本地身份、缺失远端 endpoint 的远端目标或旧端点不能通过白名单。两类失败均不创建 scope、服务调用次数为零；合法已授权原值仍按同一命令入口和同一观察事实源处理。

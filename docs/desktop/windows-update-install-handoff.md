@@ -1,5 +1,7 @@
 # Windows 更新安装交接
 
+> ⛔ **历史文档（2026-12-27 核对）**：`71357ab6` 删除主进程 `autoUpdater.ts`，`d7b01e79` 移除 `electron-updater` 依赖，`54939391` 删除 `installer.nsh` 和自动更新 smoke 脚本。本文仅记录旧版更新交接流程，当前 Windows 安装器使用 [Inno Setup](../../packages/desktop/build/installer.iss)，不走下述 NSIS 交接流程。
+
 ## 目标
 
 Windows 桌面端继续使用 `electron-updater` 下载和校验更新，并通过

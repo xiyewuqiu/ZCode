@@ -1,4 +1,5 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type {
   SessionId,
@@ -91,6 +92,11 @@ export async function readSubagentRunMetadata(input: {
   outputFile: string;
 }): Promise<SubagentRunMetadata | undefined> {
   return readMetadataIn(dirname(input.outputFile), input.agentId);
+}
+
+// 修复原因（2026-12-27）：拆分后旧记录读取和 runner 启动都要解析输出根目录，共用原规则以免路径分叉。
+export function resolveAgentOutputRootDir(outputRootDir: string | undefined): string {
+  return outputRootDir ?? join(tmpdir(), "zcode-agents");
 }
 
 /**
@@ -232,7 +238,8 @@ export function rewriteAgentMetadataStatus(
 // metadata.json 的写入按调用顺序执行。parked / running 的改写由回调发起、不被等待，不能晚于之后的终态写入落盘。
 const metadataWrites = new Map<string, Promise<void>>();
 
-function writeMetadataInOrder(path: string, write: () => Promise<void>): Promise<void> {
+// 修复原因（2026-12-27）：runner 的续接回滚和停止写入也必须排在同一文件的状态改写之后。
+export function writeMetadataInOrder(path: string, write: () => Promise<void>): Promise<void> {
   const next = (metadataWrites.get(path) ?? Promise.resolve()).then(write, write);
   metadataWrites.set(path, next);
   const forget = (): void => {

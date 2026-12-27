@@ -32,7 +32,9 @@ AppImage deb     rpm     pacman (.pkg.tar.zst)
 - pacman 依赖由配置中的 Arch 官方仓库运行时依赖列表生成（gtk3、nss、libxss、libxtst、libnotify、alsa-lib、mesa、xdg-utils）；计划在 Arch x64/arm64 上执行安装、启动、卸载 smoke test。
 - `.pkg.tar.zst` 进入 CI artifact manifest、OSS 上传和 release metadata，但不替代 AppImage 更新路径。
 
-## 客户端自动更新契约（2026-09-16 修订）
+## 客户端自动更新契约（2026-09-16 修订，历史记录）
+
+> ⛔ 历史记录（2026-12-27 核对）：`71357ab6` 删除主进程更新器，`d7b01e79` 移除 `electron-updater` 依赖。以下内容仅记录当时的安装包选择问题；[更新基线的退役说明](auto-update-baseline.md)区分了本地元数据生成和客户端更新。
 
 ZCT-2100231841920471040：3.12.1 在 Ubuntu deb 安装形态下载 3.12.2 时，旧过滤器删除 deb，只留下 AppImage；DebUpdater 找不到文件，读取 `fileInfo.info` 抛错。旧约定“Linux 仅 AppImage 支持自动更新”错误，现予以替换。
 

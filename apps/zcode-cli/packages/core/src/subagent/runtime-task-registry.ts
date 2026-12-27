@@ -242,8 +242,10 @@ export class RuntimeAgentTeam {
   }
 
   /** 只在生命周期边界取本成员快照，不为 token、工具进度或其它成员扫描登记表。 */
-  withEventFact(event: SessionEvent): SessionEvent {
-    const original = (event as TeamEvent)[eventFact];
+  withEventFact(input: SessionEvent): SessionEvent {
+    // 修复原因（2026-12-27）：在检查 symbol 前声明内部可选凭据，避免 in 把它收窄为 unknown 后再复制。
+    let event: TeamEvent = input;
+    const original = event[eventFact];
     // 事件可能是先前对象的展开副本。重新核验失败时，返回值也不能继续带着旧执行的 symbol。
     if (eventFact in event) {
       const copy: TeamEvent = { ...event };

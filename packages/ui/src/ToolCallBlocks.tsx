@@ -182,12 +182,16 @@ function ToolCallBlockComponent({
         </div>
       ) : null,
     [
+      // 子树不变时，工作流入口和动画策略也可能随宿主更新。
+      animateDiffCountOnMount,
       childToolCalls,
       depth,
+      disableSummaryContentAnimation,
       onLoadFullToolCallFields,
       onOpenAutomationsMain,
       onOpenBrowserUrl,
       onOpenPlanDetail,
+      onOpenWorkflowRun,
       onOpenFileLink,
       showIcon,
       showTodoToolCalls,
@@ -268,7 +272,6 @@ function ToolCallBlockComponent({
       showTodoToolCalls,
       sourceLabel,
       statusLabel,
-      suppressSourceLabel,
       theme,
       toolCallNode,
       toolPreviewCodeViewer,

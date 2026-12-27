@@ -2,7 +2,8 @@
 
 ## 公开入口与依赖方向
 
-- `index.ts` 是浏览器安全的 session 契约入口：只导出 `IZCodeTaskService`、任务类型、`SessionRealtimePort` 与纯 cron 校验；它不装载仓库、SQLite schema 或调度器。跨包契约通过 `@zcode/services/session`，Node/Host 实现仍通过 `@zcode/services/node` 装配。
+- `index.ts` 是浏览器安全的 session 契约入口：只导出 `IZCodeTaskService`、任务类型、`SessionRealtimePort`、纯 cron 校验与 `buildPerTurnChangeSummaries`（只依赖 `@zcode/shared` 的纯 diff 计算，不访问存储、不承载调度）；它不装载仓库、SQLite schema 或调度器。跨包契约通过 `@zcode/services/session`，Node/Host 实现仍通过 `@zcode/services/node` 装配。
+- `automationService.ts` 是包内 Host 的 Node-only 调度实现，仍由 `@zcode/services/node` 装配；它不进入 `index.ts`，不改变纯投影 helper 的无存储/调度依赖边界。
 - Node/Host 只能从 `@zcode/services/node` 装配 `TaskIndexRepo`、`AutomationRepo` 和 `AutomationService`；这些实现不反向导入 `index.ts`，避免入口循环。
 - `automation/index.ts` 是自动化存储子域的公开入口，仅供 `TaskIndexRepo` 与自动化仓库在同一数据库连接上调用；它不是新的 RPC、队列或调度 owner。
 

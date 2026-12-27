@@ -4,7 +4,21 @@
  */
 export const nodeBootstrapModule = {
   id: "node-bootstrap",
-  requires: ["rpc", "services", "shared"],
+  requires: [
+    "app-control",
+    "context-composition",
+    "context-engine",
+    "credential-security",
+    "mcp-apps-protocol",
+    "plugin-host-queries",
+    "remote-input-prediction",
+    "remote-resident-rows-range",
+    "rpc",
+    "services",
+    "session",
+    "session-control",
+    "shared",
+  ],
   provides: ["node-bootstrap"],
   publicEntrypoints: [
     "index.ts",

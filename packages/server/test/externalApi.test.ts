@@ -91,13 +91,14 @@ const sampleEvent = {
   seq: 3,
   timestamp: 123,
   type: "turn.started",
-  payload: { input: "hello" },
-};
+  // 真正的 turn.started 要求轮号和正文；不能让缺字段的夹具掩盖执行 ID 投影错误。
+  payload: { turnNumber: 1, input: "hello" },
+} satisfies ZCodeSessionEvent;
 
 function createFakeService() {
   const listSessions = vi.fn(async () => [sampleSessionInfo]);
   const readSession = vi.fn(async () => sampleSnapshot);
-  const readSessionEvents = vi.fn(async () => [sampleEvent]);
+  const readSessionEvents = vi.fn<ExternalApiServicePort["readSessionEvents"]>(async () => [sampleEvent]);
   const sendConversationCommandV4 = vi.fn<ExternalApiServicePort["sendConversationCommandV4"]>(
     async ({ envelope }): Promise<CommandAck> => {
       const { commandId } = envelope;
@@ -340,10 +341,10 @@ describe("external API shared dispatcher and service handlers", () => {
       type: "external-response",
       result: { sessions: [{ sessionId: "sess_1", title: "Demo session", status: "idle" }] },
     });
-    // 列表只读走基础端口；目标挂接及写入使用独立、已握手的 scope。
-    expect(base.mocks.listSessions).toHaveBeenCalledWith(
-      expect.objectContaining({ workspacePath: WORKSPACE, limit: 5 }),
-    );
+    // 无筛选与定向列表都只能读取已有 runtime，不能为摘要冷启动 Agent。
+    expect(base.mocks.listSessions).toHaveBeenCalledWith({
+      workspacePath: WORKSPACE, limit: 5, runtimePolicy: "existing-only",
+    });
 
     const selected = (sessionIds: string[]) => dispatchExternalApiRequest(connection, {
       type: "external-request", id: "list", method: EXTERNAL_API_METHODS.sessionsList,
@@ -356,7 +357,9 @@ describe("external API shared dispatcher and service handlers", () => {
     expect(await selected([])).toMatchObject({ type: "external-response", result: { sessions: [] } });
     expect(base.mocks.listSessions).toHaveBeenCalledOnce();
     expect(await selected(["sess_1"])).toMatchObject({ result: { sessions: [{ sessionId: "sess_1" }] } });
-    expect(base.mocks.listSessions).toHaveBeenLastCalledWith({ workspacePath: WORKSPACE, sessionIds: ["sess_1"] });
+    expect(base.mocks.listSessions).toHaveBeenLastCalledWith({
+      workspacePath: WORKSPACE, sessionIds: ["sess_1"], runtimePolicy: "existing-only",
+    });
     for (const sessions of [
       [sampleSessionInfo, { ...sampleSessionInfo, sessionId: "sess_2" }],
       [sampleSessionInfo, sampleSessionInfo],
@@ -923,6 +926,10 @@ describe("HTTP session write ownership", () => {
     try {
       await writer.service.sendConversationCommandV4(command("one"));
       await writer.dispose();
+      // 修复原因（2026-12-27）：若同一握手先写第二次，重新抢到的 lease 会掩盖临时 scope 误放权。
+      await expect(observer.service.sendConversationCommandV4(command("between-scopes")))
+        .rejects.toThrow(/^fault\.sessionResident\.readonly$/);
+      expect(fake.mocks.sendConversationCommandV4).toHaveBeenCalledOnce();
       const next = await open(first);
       await next.service.sendConversationCommandV4(command("two"));
       await observer.service.queryConversationCommandsV4({
@@ -935,6 +942,8 @@ describe("HTTP session write ownership", () => {
       await expect(next.service.sendConversationCommandV4(command("expired")))
         .rejects.toThrow("fault.connection.closed");
       await observer.service.sendConversationCommandV4(command("admitted"));
+      expect(fake.mocks.sendConversationCommandV4.mock.calls.map(([{ envelope }]) => envelope.commandId))
+        .toEqual(["one", "two", "admitted"]);
       await next.dispose();
     } finally {
       registry.dispose();
@@ -966,16 +975,26 @@ describe("HTTP session write ownership", () => {
     await web.service.sendConversationCommandV4(command("other", "sess_2"));
     await relay.dispose();
     await expect(web.service.sendConversationCommandV4(command("draining"))).rejects.toThrow("fault.sessionResident.readonly");
-    pending.resolve({ commandId: "pending", status: "accepted", revisionAtDecision: 1 });
-    await write;
+    // 修复原因（2026-12-27）：Agent 已接收的调用照常结算，但 write 结算时复核 scope，不能把迟到 ACK 交给旧连接。
+    const originalAck = { commandId: "pending", status: "accepted", revisionAtDecision: 1 } satisfies CommandAck;
+    expect(fake.mocks.sendConversationCommandV4.mock.calls[0]?.[0].envelope).toEqual(command("pending").envelope);
+    pending.resolve({ ...originalAck });
+    await Promise.all([
+      expect(fake.mocks.sendConversationCommandV4.mock.results[0]?.value).resolves.toStrictEqual(originalAck),
+      expect(write).rejects.toThrow(/^fault\.connection\.closed$/),
+    ]);
     fake.mocks.sendConversationCommandV4.mockRejectedValueOnce(new Error("rejected before send"));
     await expect(web.service.sendConversationCommandV4(command("failed"))).rejects.toThrow("rejected before send");
     const replacement = createZCodeAgentConnectionScope(agent, {
       connectionId: "relay", clientMode: "desktop-continuous", role: "trusted-host-relay",
     }, agent);
-    await replacement.service.sendConversationCommandV4(command("reconnected"));
+    await expect(replacement.service.sendConversationCommandV4(command("reconnected"))).resolves.toStrictEqual({
+      commandId: "reconnected", status: "accepted", revisionAtDecision: 7,
+    });
     await relay.dispose();
     await expect(web.service.sendConversationCommandV4(command("stale"))).rejects.toThrow("fault.sessionResident.readonly");
+    expect(fake.mocks.sendConversationCommandV4.mock.calls.map(([{ envelope }]) => envelope.commandId))
+      .toEqual(["pending", "other", "failed", "reconnected"]);
     await Promise.all([web.dispose(), replacement.dispose()]);
   });
 });
@@ -1219,18 +1238,28 @@ describe("external API scoped owner", () => {
   it("projects interaction event references identically on reads and subscriptions", async () => {
     const { handlers, fake } = scopedFixture();
     const { call } = connect(handlers, ["events.read", "events.subscribe"]);
-    const events = ["permission.requested", "permission.resolved", "userInput.requested", "userInput.resolved"].map((type, i) => ({
-      ...sampleEvent, eventId: `ref-${i}`, seq: i + 1, type,
-      payload: { requestId: "ref", input: "private-input", modifiedInput: "private-edit", options: ["private-response"],
+    const interactionTypes = ["permission.requested", "permission.resolved", "userInput.requested", "userInput.resolved"] as const;
+    // 修复原因（2026-12-27）：同类请求交错出现，完成事件必须沿用各自的引用，才能检测分页或推送时串换 ID。
+    const refs = interactionTypes.flatMap((type) => ["a", "b"].map((id) => ({
+      type,
+      payload: type.startsWith("permission.")
+        ? { requestId: `permission-${id}`, toolCallId: `call-${id}` }
+        : { requestId: `question-${id}` },
+    }))).map((ref, i) => ({ ...sampleEvent, eventId: `ref-${i}`, seq: i + 1, ...ref }));
+    fake.mocks.readSession.mockResolvedValue({ ...sampleSnapshot, runtime: { ...sampleSnapshot.runtime, eventSeq: refs.length } });
+    const events = refs.map((event) => ({
+      ...event,
+      payload: { ...event.payload, input: "private-input", modifiedInput: "private-edit", options: ["private-response"],
         value: "private-answer", prompt: "private-prompt" },
     }));
     fake.mocks.readSessionEvents.mockResolvedValue(events);
     const read = await call("events/read");
-    expect(read).toMatchObject({ result: { events: events.map(({ seq }) => ({ seq, payload: { requestId: "ref" } })) } });
+    expect(read).toEqual({ type: "external-response", id: "events/read", result: { events: refs } });
     const frames: ExternalApiSubscriptionFrame[] = [];
     await call("events/subscribe", { maxEvents: events.length }, { ownerId: "refs", emit: (frame) => void frames.push(frame) });
     await waitFor(() => frames.length === events.length + 1);
-    expect(frames.slice(0, -1)).toMatchObject(events.map(({ seq }) => ({ event: { seq, payload: { requestId: "ref" } } })));
+    expect(frames.map((frame) => frame.type === "external-event" ? frame.event : frame.reason))
+      .toEqual([...refs, "max_events"]);
     expect(JSON.stringify([read, frames])).not.toContain("private-");
 
     // 修复原因（2026-12-27）：CLI 把问题和答案分别放在调度与结果事件里；结果和流式分片可以没有工具名。
@@ -1241,7 +1270,13 @@ describe("external API scoped owner", () => {
     const part = { type: "tool", callId: toolCallId, tool: toolName, messageId: assistantMessageId, partId: "part-1" };
     // 每行依次为事件类型、允许出站的字段、只存在于 owner 事件中的字段。
     const samples: Array<[ZCodeSessionEvent["type"], Record<string, unknown>, Record<string, unknown>?]> = [
-      ["turn.started", { turnNumber: 1, input: "hello", foregroundExecutionId: "original-execution" }],
+      ["turn.started", { turnNumber: 1, input: "hello", foregroundExecutionId: "original-execution" }, {
+        originMeta: { source: "private-origin" }, attachments: [{ name: "private-attachment" }],
+      }],
+      ["turn.started", { turnNumber: 2, foregroundExecutionId: "model-execution" }, {
+        inputVisibility: "model-only", input: "private-model-context",
+      }],
+      ["turn.started", { turnNumber: 3, input: "normal input" }, { foregroundExecutionId: " invalid-target" }],
       ["model.streaming", { kind: "text_delta", delta: "normal text", done: false }, { input }],
       ["model.streaming", { kind: "reasoning_delta", delta: "normal reasoning", done: false }],
       ["model.streaming", { kind: "tool_input_start", toolCallId, toolName, assistantMessageId }, { delta: "private-start" }],
@@ -1603,24 +1638,32 @@ describe("external API scoped owner", () => {
     expect(emit).not.toHaveBeenCalled();
   });
   it("rejects same-path foreign identities and old remote bindings before command admission", async () => {
-    const { options, fake: { mocks } } = scopedFixture();
+    const { options, fake: { mocks }, base, createScope } = scopedFixture();
     const handlers = createExternalApiServiceHandlers({ ...options, allowedWorkspaces: [WORKSPACE, {
       workspacePath: WORKSPACE, workspaceIdentity: "box", remoteSessionId: "new",
     }] });
     const result = establishExternalApiConnection(helloMessage(), { serverVersion: "1", handlers });
     if (!result.ok) throw new Error(result.error.code);
     result.ack.enabledCapabilities.length = 0;
-    for (const identity of [
-      { workspaceIdentity: "box" }, { remoteSessionId: "new" },
-      { workspaceIdentity: "box", remoteSessionId: "old" },
-      { workspaceIdentity: "other", remoteSessionId: "new" },
-    ]) {
+    // 缺身份的远端句柄及会被 trim 的原值先由 dispatcher 拒绝；形状合法但未授权的目标才走白名单。
+    for (const [identity, expectedCode] of [
+      [{ remoteSessionId: "new" }, "invalid_request"],
+      [{ workspaceIdentity: " box", remoteSessionId: "new" }, "invalid_request"],
+      [{ workspaceIdentity: "box", remoteSessionId: "new " }, "invalid_request"],
+      [{ workspaceIdentity: "box" }, "workspace_forbidden"],
+      [{ workspaceIdentity: "box", remoteSessionId: "old" }, "workspace_forbidden"],
+      [{ workspaceIdentity: "other", remoteSessionId: "new" }, "workspace_forbidden"],
+    ] as const) {
       const response = await dispatchExternalApiRequest(result.connection, {
         type: "external-request", id: 1, method: "input/send",
         params: { workspace: { workspacePath: WORKSPACE, ...identity }, sessionId: "sess_1", text: "go" },
       }, handlers);
-      expect(errorFrom(response).code).toBe("workspace_forbidden");
+      expect(errorFrom(response).code).toBe(expectedCode);
     }
+    expect(createScope).not.toHaveBeenCalled();
+    expect(base.mocks.listSessions).not.toHaveBeenCalled();
+    expect(mocks.listSessions).not.toHaveBeenCalled();
+    expect(base.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
     expect(mocks.sendConversationCommandV4).not.toHaveBeenCalled();
   });
 
@@ -1728,6 +1771,40 @@ describe("external API scoped owner", () => {
     }
     expect(fake.mocks.sendConversationCommandV4.mock.calls.map(([{ envelope }]) => envelope.commandId))
       .toEqual(["rename", "lost"]);
+    expect(base.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
+  });
+
+  it.each(["accepted", "duplicate"] as const)("checks %s interaction receipts against the bound client without resending", async (status) => {
+    const { handlers, scoped, fake, base } = scopedFixture();
+    const { call } = connect(handlers, ["commands.read", "approvals.respond"]);
+    const key = { sessionId: "sess_1", commandId: "approval" };
+    const send = fake.mocks.sendConversationCommandV4;
+    const query = scoped.queryConversationCommandsV4;
+    const receipt = (clientId: string, optionId: string): CommandAck => ({
+      commandId: key.commandId, status, revisionAtDecision: 8,
+      result: { type: "resolveInteraction", resolvedBy: { clientId, optionId } },
+    });
+    // 修复原因（2026-12-27）：直接回执有原选项可核验；查账只有原键，不能认领其他客户端或越权模式的裁决。
+    send.mockResolvedValueOnce(receipt("external:client-a", "deny"));
+    expect(errorFrom(await call("approvals/respond", {
+      ...key, interactionId: "perm_1", answer: { optionId: "allow_once" },
+    })).code).toBe("command_outcome_unknown");
+    expect(query).not.toHaveBeenCalled();
+    for (const [clientId, optionId, expected] of [
+      ["client-a", "allow_once", "unknown"],
+      ["external:client-b", "allow_once", "unknown"],
+      ["external:client-a", " allow_once", "unknown"],
+      ["external:client-a", "allowAndSwitchGuarded", "unknown"],
+      ["external:client-a", "allow_once", status],
+    ] as const) {
+      query.mockResolvedValueOnce({ results: [{ key, result: receipt(clientId, optionId) }] });
+      expect(await call("commands/read", key)).toEqual({
+        type: "external-response", id: "commands/read", result: { commandId: key.commandId, status: expected },
+      });
+      expect(query).toHaveBeenLastCalledWith({ workspacePath: WORKSPACE, commands: [key] });
+    }
+    expect(query).toHaveBeenCalledTimes(5);
+    expect(send).toHaveBeenCalledOnce();
     expect(base.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
   });
 

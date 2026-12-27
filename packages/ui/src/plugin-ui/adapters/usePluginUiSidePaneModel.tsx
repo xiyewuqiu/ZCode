@@ -74,7 +74,8 @@ export function usePluginUiSidePaneModel({
       ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
       sessionId: tab.parentSessionId,
     }),
-    [tab.parentSessionId, tab.workspaceIdentity, tab.workspacePath],
+    // 重连可能只替换 remoteSessionId，不能沿用旧连接的作用域。
+    [tab.parentSessionId, tab.remoteSessionId, tab.workspaceIdentity, tab.workspacePath],
   );
   usePluginUiResourceDeltaFeed(lease?.store, feedScope);
 

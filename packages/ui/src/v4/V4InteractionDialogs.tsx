@@ -14,6 +14,7 @@ import {
   type CommandEnvelope,
   type ConversationSnapshot,
   type PendingInteraction,
+  type WorkspaceHookReviewCommandTarget,
 } from "@zcode/shared/zcode-protocol-v4";
 import { ElicitationDialog } from "@/ElicitationDialog.js";
 import { PermissionDialog } from "@/PermissionDialog.js";
@@ -68,22 +69,26 @@ export interface V4InteractionDialogsProps {
 // 同一订阅在分屏中共享；这里只去重正在提交的操作，不保留答案、命令或待执行任务。
 const respondingByOwner = new WeakMap<object, Set<string>>();
 
-function matchesHookTarget(
-  envelope: CommandEnvelope,
+// 修复原因（2026-12-27）：审核命令 payload 在 schema 解析后才能获得具体 target 字段；先按命令分支收窄，
+// 禁止把 safeParse 的 unknown 结果直接当作带 interaction/task/review 字段的对象。
+function matchesWorkspaceHookScope(
+  target: { sessionId: string; workspaceIdentity: string; remoteSessionId?: string },
   live: ConversationSnapshot,
   workspaceKey: string,
   remoteSessionId?: string,
 ): boolean {
-  const { type, payload } = envelope;
-  if (type !== "requestWorkspaceHookReview" && type !== "respondWorkspaceHookReview" &&
-      type !== "toggleWorkspaceHookReviewItem" && type !== "revokeWorkspaceHookTrust") return false;
-  const parsed = commandPayloadSchemas[type].safeParse(payload);
-  if (!parsed.success) return false;
-  const target = parsed.data;
-  if (target.sessionId !== live.sessionId || target.workspaceIdentity !== workspaceKey ||
-      target.remoteSessionId !== remoteSessionId) return false;
-  // 按需申请审核和按声明撤销没有 flow；其余命令必须命中同一不可变请求及原条目。
-  if (!("reviewFlowId" in target)) return true;
+  return target.sessionId === live.sessionId && target.workspaceIdentity === workspaceKey &&
+    target.remoteSessionId === remoteSessionId;
+}
+
+function matchesReviewFlowTarget(
+  target: WorkspaceHookReviewCommandTarget,
+  live: ConversationSnapshot,
+  workspaceKey: string,
+  remoteSessionId: string | undefined,
+  reviewItemIds: readonly string[],
+): boolean {
+  if (!matchesWorkspaceHookScope(target, live, workspaceKey, remoteSessionId)) return false;
   const request = live.pendingInteractions.find((item) => item.kind === "workspaceHookReview" &&
     item.interactionId === target.interactionId)?.payload;
   if (request?.kind !== "workspaceHookReview" || request.interactionId !== target.interactionId ||
@@ -91,9 +96,58 @@ function matchesHookTarget(
       request.remoteSessionId !== remoteSessionId || request.taskId !== target.taskId ||
       request.runId !== target.runId || request.bundleDigest !== target.bundleDigest ||
       request.reviewFlowId !== target.reviewFlowId || request.generation !== target.generation) return false;
-  const ids = "decision" in target ? target.decision.reviewItemIds :
-    "reviewItemIds" in target ? target.reviewItemIds : [target.reviewItemId];
-  return ids.every((id) => request.items.some((item) => item.reviewItemId === id));
+  return reviewItemIds.every((id) => request.items.some((item) => item.reviewItemId === id));
+}
+
+function matchesHookTarget(
+  envelope: CommandEnvelope,
+  live: ConversationSnapshot,
+  workspaceKey: string,
+  remoteSessionId?: string,
+): boolean {
+  const { type, payload } = envelope;
+  switch (type) {
+    case "requestWorkspaceHookReview": {
+      const parsed = commandPayloadSchemas[type].safeParse(payload);
+      return parsed.success && matchesWorkspaceHookScope(parsed.data, live, workspaceKey, remoteSessionId);
+    }
+    case "respondWorkspaceHookReview": {
+      const parsed = commandPayloadSchemas[type].safeParse(payload);
+      return parsed.success && matchesReviewFlowTarget(
+        parsed.data,
+        live,
+        workspaceKey,
+        remoteSessionId,
+        parsed.data.decision.reviewItemIds,
+      );
+    }
+    case "toggleWorkspaceHookReviewItem": {
+      const parsed = commandPayloadSchemas[type].safeParse(payload);
+      return parsed.success && matchesReviewFlowTarget(
+        parsed.data,
+        live,
+        workspaceKey,
+        remoteSessionId,
+        [parsed.data.reviewItemId],
+      );
+    }
+    case "revokeWorkspaceHookTrust": {
+      const parsed = commandPayloadSchemas[type].safeParse(payload);
+      if (!parsed.success) return false;
+      if ("reviewFlowId" in parsed.data) {
+        return matchesReviewFlowTarget(
+          parsed.data,
+          live,
+          workspaceKey,
+          remoteSessionId,
+          parsed.data.reviewItemIds,
+        );
+      }
+      return matchesWorkspaceHookScope(parsed.data, live, workspaceKey, remoteSessionId);
+    }
+    default:
+      return false;
+  }
 }
 
 function isDialogInteraction(interaction: PendingInteraction): boolean {
