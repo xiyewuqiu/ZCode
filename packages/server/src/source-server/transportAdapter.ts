@@ -381,31 +381,31 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
     // 附件能力只能借用已握手的这一代；旧闭包不能按同一个 target 重建 backend。
     const lease = this.backends.get(target);
     const ingress = lease?.activeIngress;
-    const generationSignal = lease?.opening?.signal;
-    if (!lease?.acquired || !ingress || !generationSignal) {
+    const issued = ingress && this.ingressLeases.get(ingress);
+    if (!lease?.acquired || !ingress || !issued?.binding) {
       throw new Error("Source Server file transfer is unavailable");
     }
-    this.assertActiveIngress(target, lease, ingress);
-    // 修复原因（2026-12-27）：WS 断开后 backend 可继续用于恢复，但旧命令和上传必须随在线代一起撤销。
-    const signal = AbortSignal.any([lease.controller.signal, generationSignal, ownerSignal]);
+    this.assertContextBinding(target, lease, issued.binding);
+    // 修复原因（2026-12-27）：未认证的 opening 不是文件能力；命令和上传只借原 ingress 的完整信号及在线代。
+    const signal = AbortSignal.any([issued.signal, ownerSignal]);
     signal.throwIfAborted();
-    const assertCurrent = () => {
+    const assertCurrent = (operationSignal: AbortSignal) => {
       this.assertActiveIngress(target, lease, ingress);
-      signal.throwIfAborted();
+      operationSignal.throwIfAborted();
     };
     return {
       exec: async (command, callerSignal) => {
         const commandSignal = callerSignal ? AbortSignal.any([callerSignal, signal]) : signal;
-        assertCurrent();
+        assertCurrent(commandSignal);
         const backend = await waitForTransport(lease.ready, commandSignal);
-        assertCurrent();
+        assertCurrent(commandSignal);
         const stream = await waitForTransport(
           backend.exec(command, commandSignal),
           commandSignal,
           destroyStdioStream,
         );
         try {
-          assertCurrent();
+          assertCurrent(commandSignal);
           return bindCommandLifetime(stream, commandSignal);
         } catch (error) {
           destroyStdioStream(stream);
@@ -414,9 +414,9 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       },
       upload: async (localPath, remotePath, options) => {
         const uploadSignal = options?.signal ? AbortSignal.any([options.signal, signal]) : signal;
-        assertCurrent();
+        assertCurrent(uploadSignal);
         const backend = await waitForTransport(lease.ready, uploadSignal);
-        assertCurrent();
+        assertCurrent(uploadSignal);
         // 修复原因（2026-12-27）：backend 的最后一次进度可能晚于撤销或请求结算，不能送到复用操作号的新代。
         let settled = false;
         const onProgress = options?.onProgress;
@@ -426,7 +426,7 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
             onProgress: onProgress && ((progress) => {
               if (!settled && !uploadSignal.aborted) {
                 try {
-                  assertCurrent();
+                  assertCurrent(uploadSignal);
                   onProgress(progress);
                 } catch {
                   // 当前代已失权；调用方会从 upload 的失败结果收口，不能再交付迟到进度。
@@ -434,7 +434,7 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
               }
             }),
           }), uploadSignal);
-          assertCurrent();
+          assertCurrent(uploadSignal);
         } finally {
           settled = true;
         }
@@ -761,24 +761,33 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       return duplexFromStdio(stream);
     };
     // 交接前操作取消负责回收迟到的流；交接后只跟随物理代际，不把正常 HTTP close 当作掉线。
-    const channel = await waitForTransport(open(), signal, (late) => late.destroy());
-    this.assertActiveIngress(target, issued.lease, ingress);
-    this.assertContextBinding(target, issued.lease, context);
-    if (signal.aborted || channel.destroyed || channel.readableEnded || channel.writableEnded) {
-      channel.destroy();
+    const release = (stream: Duplex) => {
+      if (stream.destroyed) return;
+      try {
+        stream.destroy();
+      } catch {
+        console.warn("[source-server] Failed to release transport channel");
+      }
+    };
+    const channel = await waitForTransport(open(), signal, release);
+    const close = () => release(channel);
+    try {
+      // 修复原因（2026-12-27）：开流完成到交付之间仍可换代；复核失败时流尚未移交，必须由本次打开者回收。
+      this.assertActiveIngress(target, issued.lease, ingress);
+      this.assertContextBinding(target, issued.lease, context);
       signal.throwIfAborted();
-      throw new Error("Source Server channel closed before attachment");
-    }
-    const close = () => { channel.destroy(); };
-    lifetime.addEventListener("abort", close, { once: true });
-    // 修复原因（2026-12-27）：物理断线可能夹在交付检查与监听注册之间；补一次 CAS，避免已失联的 channel 逃出当前代。
-    if (lifetime.aborted) {
+      if (channel.destroyed || channel.readableEnded || channel.writableEnded) {
+        throw new Error("Source Server channel closed before attachment");
+      }
+      lifetime.addEventListener("abort", close, { once: true });
+      if (lifetime.aborted) throw abortTransportError(lifetime);
+      channel.once("close", () => lifetime.removeEventListener("abort", close));
+      return channel;
+    } catch (error) {
       lifetime.removeEventListener("abort", close);
-      channel.destroy();
-      throw abortTransportError(lifetime);
+      close();
+      throw error;
     }
-    channel.once("close", () => lifetime.removeEventListener("abort", close));
-    return channel;
   }
 
   public async exec(
@@ -894,12 +903,13 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       const previous = lease.opening;
       const opening = new AbortController();
       const generation = lease.nextGeneration + 1;
-      previous?.abort(staleChannelGeneration());
       lease.nextGeneration = generation;
       lease.opening = opening;
       lease.openingGeneration = generation;
       lease.activeIngress = undefined;
       signal = AbortSignal.any([signal, opening.signal]);
+      // 修复原因（2026-12-27）：abort 可同步触发又一次重连，先登记本代，回调返回后不得覆盖更晚的 opening。
+      previous?.abort(staleChannelGeneration());
     }
     lease.waiters++;
     try {

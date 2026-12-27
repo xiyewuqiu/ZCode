@@ -6075,8 +6075,10 @@ nodes:
       - "docs/specs/multi-surface-attach.md"
       - "packages/web/src/platform/CONTRACT.md"
     codeSeeds:
-      - symbol: "resolveSessionLink"
-        file: "packages/web/src/main.tsx"
+      - symbol: "parseWebSessionAttachUrl"
+        file: "packages/web/src/session-attach/index.ts"
+      - symbol: "createWebSessionAttachController"
+        file: "packages/web/src/session-attach/controller.ts"
       - symbol: "AttachedSession"
         file: "packages/web/src/main.tsx"
       - symbol: "connect"

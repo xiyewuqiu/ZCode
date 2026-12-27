@@ -1469,7 +1469,7 @@ interrupted 冷恢复，不保证原始输出。Desktop continuous 与手机 rep
 - 修改 MCP、plugin、subagent、background task 等动态或间接 tool 接入。
 
 Skill tool 的 telemetry 增量遵循独立规范
-[Skill `agent_step` telemetry](../../../../../docs/monitoring/skill-agent-step-telemetry.md)：
+[Skill `agent_step` telemetry](../../../../../../docs/monitoring/skill-agent-step-telemetry.md)：
 resolved skill metadata 只能作为 telemetry-only 字段沿 session event、V4 fact 和既有
 `agent_step` 收口链路传播；不得新增 skill description step，也不得把 SKILL.md 正文写入
 高频埋点。非 `Skill` tool step 不得继承 `skill_*` 字段。
@@ -1665,7 +1665,7 @@ MCP 动态 tool 还需要额外确认：
   authority gate 后将其投影到 versioned tool-result display；live、persisted、desktop
   continuous 与 web-remote replayable 必须消费同一字段，禁止 UI 反向解析普通结果文本。
   具体契约见
-  [CUA 目标应用展示元数据 Spec](../../../../../docs/cua/2026-08-19-cua-target-app-display-metadata-spec.md)。
+  [CUA 目标应用展示元数据 Spec](../../../../../../docs/cua/2026-08-19-cua-target-app-display-metadata-spec.md)。
 
 插件兼容动态 tool 还需要额外确认：
 
@@ -2102,7 +2102,7 @@ Tool Agent Trace 统一在单调用 Executor 外层建立，handler 不单独埋
   background task 语义。
 
 对应执行 Trace 主规范见
-[`../../../../../docs/trace/cli-agent-telemetry.md`](../../../../../docs/trace/cli-agent-telemetry.md)。
+[`../../../../../../docs/trace/cli-agent-telemetry.md`](../../../../../../docs/trace/cli-agent-telemetry.md)。
 
 ### 8. I/O Adapter 与跨平台边界
 
@@ -2397,7 +2397,7 @@ history。重点检查：
 
 官方 CUA 的子 Agent 限制不是 prompt 约束，而是 provider-visible surface 与 producer
 execution backstop 的双层 tool 边界。实现细节和稳定错误见
-[`docs/cua/2026-08-18-subagent-computer-use-unavailable-spec.md`](../../../../../docs/cua/2026-08-18-subagent-computer-use-unavailable-spec.md)。
+[`docs/cua/2026-08-18-subagent-computer-use-unavailable-spec.md`](../../../../../../docs/cua/2026-08-18-subagent-computer-use-unavailable-spec.md)。
 
 - Core 必须使用 `computeOfficialCuaServerNames` 的 authority 结果，不得按 server/tool 字符串匹配。
 - wildcard child 过滤 borrowed MCP snapshot；explicit CUA server/tool/selector/Skill 在模型请求前失败。

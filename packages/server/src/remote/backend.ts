@@ -142,11 +142,12 @@ export async function pipeRemoteUpload(
       resolveCompletion();
     });
     if (!settled) {
+      // 修复原因（2026-12-27）：进度可同步撤销上传，unpipe 不能移除本次 data 分发已取出的写回调；先写本块再报进度。
+      source.pipe(stream.stdin);
       source.on("data", (chunk: Buffer) => {
         bytes += chunk.length;
         report(false);
       });
-      source.pipe(stream.stdin);
     }
   } catch (error) {
     fail(error);

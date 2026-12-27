@@ -20,22 +20,23 @@ import {
 /** 造三条启动入口的窄端口；状态仍由父 service 的 entry context 唯一持有。 */
 export function createRunLaunchMethods(
   ctx: DynamicWorkflowRunEntryContext,
+  trackOperation: <T>(operation: () => Promise<T>) => Promise<T>,
 ): Pick<DynamicWorkflowRunPort, "submit" | "amend" | "resume"> {
   return {
     // 三条入口的关闭门与 operation tracking 必须共用同一同步片，不能在这里 await 后再 launch。
     async submit(request: DynamicWorkflowRunSubmitRequest) {
       ctx.assertOpen();
-      return ctx.trackOperation(() => submitDynamicWorkflowRun(ctx, request));
+      return trackOperation(() => submitDynamicWorkflowRun(ctx, request));
     },
 
     async amend(request: DynamicWorkflowRunAmendRequest) {
       ctx.assertOpen();
-      return ctx.trackOperation(() => amendDynamicWorkflowRun(ctx, request));
+      return trackOperation(() => amendDynamicWorkflowRun(ctx, request));
     },
 
     async resume(runId: string) {
       ctx.assertOpen();
-      return ctx.trackOperation(() => resumeDynamicWorkflowRun(ctx, runId));
+      return trackOperation(() => resumeDynamicWorkflowRun(ctx, runId));
     },
   };
 }

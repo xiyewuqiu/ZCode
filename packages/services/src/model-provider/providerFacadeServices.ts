@@ -261,6 +261,7 @@ export function createProviderSettingsService(
           error: { message: "当前 Environment 未装配远程模型发现能力" },
         };
       }
+      await facade.waitForProviderOperations(input.providerId);
       // 与连接测试一致：只转发，不在服务层判断凭据/权益；那些事实属于 Agent 侧。
       return discoverRemoteModels({
         workspacePath: input.workspacePath,
@@ -283,10 +284,12 @@ export function createModelSelectionService(
   let disposed = false;
   const listeners = new Set<(view: ModelSelectionView) => void>();
   const getView = async (input?: ModelSelectionViewInput): Promise<ModelSelectionView> => {
+    const operationRevision = revision;
     await ensureReady();
     if (disposed) throw new Error("ModelSelectionService 已 dispose");
     const configuredDefault = await configuredDefaultSource?.read();
     if (disposed) throw new Error("ModelSelectionService 已 dispose");
+    if (operationRevision !== revision) return getView(input);
     const base = facade.getView(configuredDefault);
     if (revision < base.revision) revision = base.revision;
     return facade.getView(configuredDefault, revision, input);

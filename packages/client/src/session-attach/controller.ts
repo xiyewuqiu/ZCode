@@ -1,9 +1,6 @@
-import {
-  ServiceConnectionError,
-  type ServiceConnection,
-  type ServiceConnectionStateChange,
-  type SurfaceServiceAccess,
-} from "../index.js";
+import type { SurfaceServiceAccess } from "../messageport.js";
+import { ServiceConnectionError } from "../remoteServiceAccess.js";
+import type { ServiceConnection, ServiceConnectionStateChange } from "../websocket.js";
 import {
   phaseFromConnectionState,
   type SessionAttachBinding,

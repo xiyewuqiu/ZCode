@@ -309,6 +309,18 @@ function registerRemoteWorkspaceServicePort(params: RemoteWorkspaceServicePortRe
   };
   remoteSessionAttachments.set(session, { attachmentId: params.attachmentId, port: params.port });
   registerRemoteWorkspaceSession(session);
+  // 修复原因（2026-12-27）：登记与 ready ACK 之间可能发生页面隐藏、换绑或 SDK 关闭；未复核就 ACK 会把失效 services 交给调用方。
+  const registered = getRemoteWorkspaceSession(params.sessionId);
+  if (
+    pageHidden ||
+    registered !== session ||
+    remoteConnection.state === "closing" ||
+    remoteConnection.state === "closed"
+  ) {
+    // 修复原因（2026-12-27）：注销和替换都会由 store 释放原登记，不能再次 dispose 或摘掉后继。
+    if (registered === session) unregisterRemoteWorkspaceSession(params.sessionId);
+    return;
+  }
   // canonical workspace bind 会换代 remote-scoped port。
   // 只有 store 已注册新 services 后才能确认 ready，bind IPC 返回后的调用方才可重新读取并使用新代 services。
   notifyRemoteWorkspaceServicePortReady(params);

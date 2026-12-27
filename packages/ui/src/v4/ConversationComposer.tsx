@@ -54,7 +54,6 @@ import {
   TID_V4_ATTACHMENT,
   TID_V4_ATTACHMENT_UPLOAD_PROGRESS,
   TID_V4_ATTACHMENT_UPLOAD_RETRY,
-  TID_V4_RETRY_SUBSCRIBE,
   TID_V4_STOP,
   testId,
 } from "@zcode/shared/test-ids";
@@ -389,7 +388,6 @@ export function applyExternalTextInsertRequestToComposer({
 function arePromptHistoryEntriesEqual(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((entry, index) => entry === right[index]);
 }
-
 
 export interface ConversationComposerProps {
   statusContent?: ReactNode;

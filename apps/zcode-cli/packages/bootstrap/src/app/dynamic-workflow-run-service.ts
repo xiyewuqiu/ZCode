@@ -174,6 +174,7 @@ export function createDynamicWorkflowRunService(
 
   // 两条入口（submit / resume）的实现体在 dynamic-workflow-run-submit.ts：它们只借用这里的
   // 注册表、停驻表、caps 与结算簿记，经 ctx 显式递过去，本文件不再复制那两段。
+  // 修复原因（2026-12-27）：trackOperation 的 operations 集合与 close 由 lifecycle 唯一持有；这里只传窄 callback，避免启动方法簇复制关闭状态。
   const entryContext: DynamicWorkflowRunEntryContext = {
     deps,
     runs,
@@ -189,7 +190,7 @@ export function createDynamicWorkflowRunService(
     subscribeRunSettled,
     close,
 
-    ...createRunLaunchMethods(entryContext),
+    ...createRunLaunchMethods(entryContext, trackOperation),
 
     /**
      * 本进程的默认并发（端口契约见 {@link DynamicWorkflowRunPort.defaultConcurrency}）。

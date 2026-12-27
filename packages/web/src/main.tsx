@@ -199,7 +199,7 @@ attachController?.onDidChange((change) => {
   } else if (change.phase === "offline") {
     attached = attachController.attachment ?? attached;
     current = undefined;
-    recovery = "automatic";
+    if (recovery !== "manual") recovery = "automatic";
     render("remote.status.offline");
   }
 });
@@ -277,9 +277,17 @@ function render(notice?: ConnectionNotice): void {
   );
 }
 
+function isCurrentAttachment(): boolean {
+  // 修复原因（2026-12-27）：定向页的绑定信号与页面尝试不同；迟到取消和全局交互必须认同一代。
+  if (!attached || attached.signal.aborted) return false;
+  return attachController
+    ? attachController.phase === "ready" && attachController.attachment === attached
+    : current?.signal === attached.signal;
+}
+
 function cancelConnect(attempt?: AbortController): void {
   // 旧对话框的取消不能撤掉刚刚开始的下一次尝试。
-  if (!attempt || current !== attempt || attempt.signal === attached?.signal) return;
+  if (!attempt || current !== attempt || isCurrentAttachment()) return;
   disconnect("remote.error.connectionCanceled.reason");
 }
 
@@ -439,7 +447,7 @@ const pageEvents = { signal: page.signal };
 // 断线到 React 提交 showModal 之间仍可能点击 portal 或按回车提交旧审批。
 // 在 Root 注册全局快捷键前拦截，保留重连按钮的原生键盘激活和点击。
 function blockRetiredInteraction(event: Event): void {
-  if (recovery !== "reload" && (!attached || current?.signal === attached.signal)) return;
+  if (recovery !== "reload" && ((!sessionLink && !attached) || isCurrentAttachment())) return;
   const inDialog = event.target instanceof Element && event.target.closest("#web-connection-dialog");
   if (inDialog && event.type !== "keydown") return;
   if (!inDialog) event.preventDefault();

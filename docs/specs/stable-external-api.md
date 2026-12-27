@@ -173,6 +173,7 @@ packages/server/src/external-api/
   dispatcher.ts  establishExternalApiConnection + dispatchExternalApiRequest
   subscriptions.ts 有界轮询订阅管理器（游标/上限/背压/生命周期，与 transport 无关）
   handlers.ts    createExternalApiServiceHandlers（薄适配 IZCodeAgentService）
+  handlers-support.ts 会话与待答交互的对外投影、基于同一投影的应答校验
   auth.ts        HTTP bearer token 解析与常量时间校验
   http.ts        node:http 服务器：/v1/hello + /v1/rpc + /v1/events（SSE）
   stdio.ts       NDJSON stdio 服务器：必须先 hello，再顺序处理请求并推送订阅帧
@@ -183,6 +184,8 @@ packages/server/src/external-api/
   不复制业务 handler。
 - 业务 handler 是 `IZCodeAgentService` 的薄适配：只做参数校验、workspace 允许列表检查、
   稳定投影与 v4 command 信封构造，不实现会话/权限/队列逻辑。
+- 队列读取、交互读取与应答共用 `withOwnerSnapshot`：确认观察者仍属当前代后才调用 `consumeObservation` 回调，
+  等回调完成或失败后在 `finally` 释放观察者。投影与应答校验不管理观察者生命周期。
 
 ### 3.2 HTTP transport
 

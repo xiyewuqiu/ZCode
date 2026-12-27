@@ -218,6 +218,9 @@ modules:
       - packages/desktop/src/main/taskRealtimeBus.ts
       - packages/desktop/src/main/taskRealtimeBus
       - packages/desktop/src/host/localExecutionSurface.ts
+      - packages/desktop/src/host/sessionResidentAgentService.ts
+      - packages/desktop/src/host/sessionResidentAgentServiceExecution.ts
+      - packages/desktop/src/host/sessionResidentAgentServiceFactory.ts
       - packages/desktop/src/host/sessionResidentBridge.ts
       - packages/desktop/src/host/session-resident
     managed: true
@@ -228,6 +231,7 @@ modules:
       - packages/desktop/src/main/taskRealtimeBus.ts
       - packages/desktop/src/main/taskRealtimeBus/index.ts
       - packages/desktop/src/host/localExecutionSurface.ts
+      - packages/desktop/src/host/sessionResidentAgentService.ts
       - packages/desktop/src/host/sessionResidentBridge.ts
       - packages/desktop/src/host/session-resident/index.ts
     layers: { adapters: . }
@@ -2832,6 +2836,7 @@ exceptions:
       - packages/server/src/external-api/dispatcher.ts
       - packages/server/src/external-api/errors.ts
       - packages/server/src/external-api/handlers.ts
+      - packages/server/src/external-api/handlers-support.ts
       - packages/server/src/external-api/http.ts
       - packages/server/src/external-api/index.ts
       - packages/server/src/external-api/stdio.ts

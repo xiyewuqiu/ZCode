@@ -671,9 +671,11 @@ export class SourceServerConnectionManager {
       }
     };
     return {
-      exec: async (command) => {
+      exec: async (command, callerSignal) => {
         assertCurrent();
-        const stream = await backend.exec(command);
+        // 修复原因（2026-12-27）：单次命令取消不能等到整条在线连接失效才回收流。
+        const stream = await backend.exec(command, callerSignal);
+        callerSignal?.throwIfAborted();
         // 修复原因（2026-12-27）：由 Adapter 统一销毁在途和已移交的旧流，这里只复核交付资格。
         assertCurrent();
         return stream;
@@ -1484,7 +1486,7 @@ export class SourceServerConnectionManager {
         throwIfAborted();
       }
       options.onDiagnosticPhase?.("daemon");
-      const ingress = await adapter.ensureDaemon(target, options.context ?? {}, {
+      let ingress = await adapter.ensureDaemon(target, options.context ?? {}, {
         observedStatus: probe.daemonStatus,
       });
       throwIfAborted();
@@ -1554,10 +1556,11 @@ export class SourceServerConnectionManager {
           message: "Reused Source Server did not respond; checking it with serve --daemon",
         });
         options.onDiagnosticPhase?.("daemon");
-        const restarted = await adapter.ensureDaemon(target, options.context ?? {});
+        // 修复原因（2026-12-27）：回退会撤销探测入口，认证绑定必须使用实际完成握手的同一份 ingress。
+        ingress = await adapter.ensureDaemon(target, options.context ?? {});
         throwIfAborted();
         options.onDiagnosticPhase?.("protocol-handshake");
-        connection = await handshake(restarted);
+        connection = await handshake(ingress);
       }
       // 不可取消的 connector 可能在 abort listener 已执行后才交回连接，单独回收迟到结果。
       if (signal.aborted) {

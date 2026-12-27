@@ -97,7 +97,7 @@ export function sessionServices(services: WebServices, agent: Agent, session: Se
     zcodeTaskService: restricted<WebServices["zcodeTaskService"]>({
       async getTaskMeta(params) {
         if (params.taskId !== session.sessionId || params.workspacePath !== path ||
-            params.workspaceIdentity?.trim() !== workspaceIdentity) return denied();
+            params.workspaceIdentity !== workspaceIdentity) return denied();
         signal.throwIfAborted();
         const meta = await services.zcodeTaskService.getTaskMeta({ taskId: session.sessionId, workspacePath: path, workspaceIdentity });
         signal.throwIfAborted();

@@ -1,6 +1,6 @@
 # 索引与提示词增强边界 v3
 
-> 状态：C8 缺陷收口（2026-12-27）。范围仅为 `packages/services/src/prompt-enhancer/**`；当前检出不存在 `packages/services/src/indexing/**`，不凭空创建索引实现。
+> 状态：C8 缺陷收口（2026-12-27）。范围覆盖 `packages/context-engine/**` 的索引状态/授权代合同与 `packages/services/src/prompt-enhancer/**` 的增强器接线；不新增索引实现或产品能力。
 
 ## 1. 目标与非目标
 
@@ -12,7 +12,7 @@
 - 每个模型生成跳、工具执行后的下一跳和终稿守卫前都复核原授权代；失权后清理索引清单、索引引用和模型回放，只保留现场与真实直读证据，不重借新代。
 - `index_disabled`、`building`、`partial`、`unavailable`、`empty` 必须通过进度和最终 `metadata.indexStatus` 对调用方可见；降级不代表发生过直读，也不得把空结果说成仓库无命中。
 
-非目标：不修改 `packages/shared/**`、`packages/context-engine/**`、CLI、UI、RPC 或其他服务模块；不增加测试、命令或新的索引目录。
+非目标：不修改 `packages/shared/**`、CLI、UI、RPC 或其他服务模块；不增加测试、命令或新的索引目录。
 
 ## 2. 状态所有者与调用链
 

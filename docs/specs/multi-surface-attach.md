@@ -95,3 +95,15 @@ CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read �
 - Android Debug attach 继续只接受根地址中唯一的 `attach=<id>` 查询，正式包继续拒绝独立 attach；未知参数、workspace、mode、fragment、重复键和同源导航剥离 attach 都不得放行或改变只读观察边界。`ACTION_MAIN` 只唤回；Intent 已指定 `data` 时，校验失败不得改用 `EXTRA_TEXT` 选另一个目标。恢复时未知失败状态不得当作活动页；失败页已清空的位置在连续旋转后仍为空，不得从 `entryUrl` 补出重试目标。
 
 验收补充：`/?foo=bar` 不得渲染 Root；请求及回包带首尾空白 identity、缺失 identity、改写 identity 或错误 endpoint 均拒绝整代；有效 attach 仍只使用既有 runtime 与现有 `CommandInbox`，不产生第二状态、队列、租约或成员表。
+
+## C3-A attach 交互与恢复收口（2026-12-27）
+
+- 定向页的全局交互屏障按当前 `WebAttachment` 判定：只有 attachment 存在、attach controller 处于 `ready` 且 attachment signal 未撤销时，才视为当前 attach 可交互；SDK attachment signal 是绑定代，不要求等于页面的 Root connect attempt signal。连接未 ready、已撤销或进入 reload 时，旧 Root、portal 和提交事件必须继续被拦截。
+- 普通 Root 仍沿用页面 connect attempt 与当前 attachment signal 的相等性检查；该检查不得挪用到定向 attach，避免把合法 ready attach 误判成旧页面。
+- 手动 disconnect 的 offline 回调只能保留手动恢复策略，不能把 `recovery` 改回 automatic；真实连接离线仍可进入 automatic recovery。手动重连不得重发旧输入、审批或 stop。
+
+对应静态证据：`packages/web/src/main.tsx` 的 attach 屏障区分 session attach ready/未撤销与普通 Root signal 检查；`attachController` offline 回调仅在非手动恢复时切换 automatic。
+
+- Terminal 的 `failed` 回执只要以本次 `commandId`（即使缺少 `inputId`）和原 `sessionId` 明确确认，就按已知业务失败封写，不得进入 unknown 或触发原键查证；只有传输结果未知才允许一次查证。
+- Desktop renderer 收到远端 service-port 登记后，发送 ready ACK 前必须再次核对当前 session 登记对象、页面未隐藏以及 SDK connection 未进入 `closing`/`closed`；核对失败时撤销本次登记并关闭连接，不发送 ACK。
+- 定向 Web RPC 对 session route 的 `workspacePath`、`workspaceIdentity` 和 `remoteSessionId` 必须逐字匹配；路径分隔符、尾斜杠等 alias、缺失 endpoint 和会改变 canonical workspace key 的 metadata identity 都必须拒绝，不得依赖 trim 后相等继续调用。

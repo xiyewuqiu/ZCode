@@ -24,6 +24,8 @@ Workspace App（Agent 侧：持有明文凭据、Base URL、供应商级出口�
 - 写入路径不新增：勾选结果走既有 `addPersonalModels` 批量事务。
 - 凭据只有 Agent 侧持有，Host 侧 Provider 视图是脱敏的，因此请求必须发生在 Agent 侧。
 - 发现端点遵守供应商级 `proxyMode`，不能悄悄改走全局代理。
+- 发现请求必须等待同一 Provider Settings Facade 已接纳的 provider mutation tail 完成，再读取连接配置并发起探测；因此保存、启停、删除或重排与「拉取模型」并发时，发现只使用该 provider 的最新已发布事实，不另建发现队列或缓存。等待结束后仍按解析层连接事实判定可发现性，不能用 Registry 可执行成员名单替代。
+- 发现与连通性测试共用 provider mutation tail 屏障；屏障只保证写入顺序，不把发现结果写入配置。
 
 ## 关键裁决：可发现性不等于可执行性
 

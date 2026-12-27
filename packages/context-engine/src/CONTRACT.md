@@ -38,3 +38,9 @@ Git Co-change 共变图 + 可选双粒度量化语义向量（`1-bit` + `Int8` +
   `ContextEngine` 接口；旧引擎没有方法时调用方按只读快照降级。
 - 状态必须可解释：`truncated`、`degradedFileCount`、`failedFileCount`、`indexState`、`lastError`、
   `readyChannels` 与计数同源于一次快照，UI 不得自行推算。
+
+## [C8 场景 2](../../../docs/specs/indexing-enhancer-v3.md#4-验收场景)：增强末帧交付
+
+共享 runner 以原 `Run` 为准：`进度或末帧 → 逐个监听器校验订阅和原请求 → 复核证据 → 单次终态`。
+验收：首个监听器在 `delta` 或 `progress` 中同步取消并复用同一 `requestId`，后续监听器跳过已撤销请求的待发预览和进度，
+先收到旧 `error(cancelled)` 再收到新 `started`；旧请求不再生成，也不发 `done`。仅索引降级时仍按原候选重裁，不重发模型请求。

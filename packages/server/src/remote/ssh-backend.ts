@@ -583,13 +583,6 @@ export class SSHBackend implements IRemoteBackend {
         }
         options?.signal?.addEventListener("abort", abortOnce, { once: true });
 
-        readStream.on("data", (chunk: Buffer) => {
-          if (settled) {
-            return;
-          }
-          transferredBytes += chunk.length;
-          reportProgress(transferredBytes, false);
-        });
         writeStream.on("close", resolveOnce);
         // Bug 原因（ZCT-2128146603387752448）：上传中 SSH 连接断开时，
         // ssh2 会让在途 WRITE 以 "No response from server" 失败，但 WriteStream 先 destroy 再回调错误：
@@ -624,7 +617,13 @@ export class SSHBackend implements IRemoteBackend {
           );
           rejectOnce(error, "local-read", `Failed to read local file ${localPath}`);
         });
+        // 修复原因（2026-12-27）：首块进度可同步断线，必须让同一 data 的 SFTP 写入先于撤销回调。
         readStream.pipe(writeStream);
+        readStream.on("data", (chunk: Buffer) => {
+          if (settled) return;
+          transferredBytes += chunk.length;
+          reportProgress(transferredBytes, false);
+        });
       });
     });
   }

@@ -1,5 +1,7 @@
 # Web Remote Login V2
 
+> ⛔ **历史文档（2026-12-27 核对）**：桌面扫码远控与 Relay V2 入口已从当前实现移除；本文仅保留旧版 OAuth、二维码和回跳设计，不是当前登录、部署或验收指南。本文不提供已退役开发脚本的执行命令。独立 Web 客户端的当前入口见 [根 README 的 Web 开发说明](../../README.md#web-开发)。
+
 `/remote/v4`（含尾斜杠）是手机远控唯一正式 OAuth/二维码入口。手机只使用 Relay V2；`/web-remote`、其回调与等待页、remoteControlToken/relayOrigin bootstrap 已移除。普通 Web + Server 的 `/ws`、`/ws/remote/:id` 保持不变。
 
 ## 入口与认证
@@ -39,7 +41,7 @@
 
 完整时序、错误映射、文案表和验收矩阵见 [Relay V2 手机首次进入与恢复](./relay-v2-pairing.md#手机首次进入与恢复05)。
 
-本地开发入口（已移除）保留 Vite root base，桌面默认二维码地址同步为 `http://localhost:5173/remote/v4`；手机调试时用 `ZCODE_WEB_REMOTE_CONTROL_URL` 指向可访问的同一路径，并配置对应 `VITE_DEV_ORIGIN`。避免使用不在 OAuth 回跳白名单中的 `/remote` 别名丢失 SID。
+历史记录：原本地远控开发入口已移除；本文不提供当前调试步骤。手机远控回跳路径、环境变量和测试资源只保留为历史设计事实，不能据此启动本地服务或声称当前入口可用。
 
 ### 独立测试入口的登录回跳
 

@@ -1,20 +1,3 @@
-import { IGenUiService, type ZCodeAgentWorkspaceTarget } from "@zcode/services";
-import { workspaceRoutePathKey } from "@zcode/shared";
-import {
-  SESSION_RESIDENT_ERROR_CODES,
-  SESSION_RESIDENT_OWNER_UNAVAILABLE_FAULT,
-  SESSION_RESIDENT_READONLY_FAULT,
-} from "@zcode/shared/session-resident";
-import {
-  commandAckSchema,
-  helloMessageSchema,
-  opaqueProtocolIdSchema,
-  v4ConversationSubscribeResultSchema,
-  type CommandEnvelope,
-  type HelloMessage,
-  type HostCapabilities,
-} from "@zcode/shared/zcode-protocol-v4";
-import { ProxyChannel, type IChannelClient } from "@zcode/rpc";
 import {
   IFileService,
   IMediaPreviewService,
@@ -71,9 +54,27 @@ import {
   IWindowProjectService,
   IWindowRemoteProjectService,
   IWindowProjectChangesService,
+  IGenUiService,
   type WindowProjectDirectoryServices,
   type IServiceAccessor,
+  type ZCodeAgentWorkspaceTarget,
 } from "@zcode/services";
+import { workspaceRoutePathKey } from "@zcode/shared";
+import {
+  SESSION_RESIDENT_ERROR_CODES,
+  SESSION_RESIDENT_OWNER_UNAVAILABLE_FAULT,
+  SESSION_RESIDENT_READONLY_FAULT,
+} from "@zcode/shared/session-resident";
+import {
+  commandAckSchema,
+  helloMessageSchema,
+  opaqueProtocolIdSchema,
+  v4ConversationSubscribeResultSchema,
+  type CommandEnvelope,
+  type HelloMessage,
+  type HostCapabilities,
+} from "@zcode/shared/zcode-protocol-v4";
+import { ProxyChannel, type IChannelClient } from "@zcode/rpc";
 
 export interface ServiceAccessOptions {
   sourceServerManagementService?: boolean;
@@ -419,11 +420,7 @@ function bindAgentConnection(agent: IZCodeAgentService, connection: AgentConnect
   });
 }
 
-/**
- * RemoteServiceAccess — 通过 ChannelClient 自动创建类型安全的服务代理
- *
- * 新增服务只需在此添加一个 getter。
- */
+/** 通过 ChannelClient 创建类型安全的服务代理。 */
 export class RemoteServiceAccess implements IServiceAccessor {
   readonly windowProjectDirectory?: WindowProjectDirectoryServices;
   readonly fileService: IFileService;
@@ -609,7 +606,6 @@ export class RemoteServiceAccess implements IServiceAccessor {
           channelClient.getChannel(IDeviceSyncStateService.channelName),
         )
       : undefined;
-    // 与设备同步状态同属数据同步页的本机 Host 服务：同一开关（只在桌面 base 连接打开）。
     this.extensionsService = options.extensionsService === true
       ? ProxyChannel.toService<IExtensionsService>(
           channelClient.getChannel(IExtensionsService.channelName),
@@ -627,6 +623,7 @@ export class RemoteServiceAccess implements IServiceAccessor {
           channelClient.getChannel(IExtensionGrantsService.channelName),
         )
       : undefined;
+    // 与设备同步状态同属数据同步页的本机 Host 服务：同一开关（只在桌面 base 连接打开）。
     this.providerProvisioningStatusService = options.deviceSyncStateService === true
       ? ProxyChannel.toService<IProviderProvisioningStatusService>(
           channelClient.getChannel(IProviderProvisioningStatusService.channelName),

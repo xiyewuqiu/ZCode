@@ -1,10 +1,12 @@
 # Web Remote Control 浏览器标签图标设计
 
+> ⛔ **历史文档（2026-12-27 核对）**：独立 Web Remote Control 开发包与对应开发脚本已移除。本文仅保留旧 favicon 设计记录，不是当前实现、开发入口或验收指南；下文不提供已退役命令。
+
 ## 背景
 
 手机端通过浏览器打开 Web Remote Control 页面时，标签页显示浏览器默认图标。根因是 `packages/web/index.html` 只设置了页面标题，没有声明 favicon；`packages/web/public` 中也没有 ZCode 品牌 favicon。
 
-本地 `pnpm dev:web-remote-control` 还存在一个额外问题：Chrome 在部分 dev 场景下不会为 favicon 发起独立网络请求，只依赖入口 HTML 中已经可用的 icon metadata。仅提供 `/favicon.ico` 或 `/remote/favicon.ico` 静态资源无法覆盖这种情况。
+旧开发环境还存在一个额外问题：Chrome 在部分 dev 场景下不会为 favicon 发起独立网络请求，只依赖入口 HTML 中已经可用的 icon metadata。仅提供 `/favicon.ico` 或 `/remote/favicon.ico` 静态资源无法覆盖这种情况。
 
 ## 目标
 
@@ -28,13 +30,13 @@
 
 选择 ICO 是因为现有文件已经包含多种尺寸，浏览器可按标签页显示密度选择合适图层；复制到 Web 的 `public` 目录可以让 Vite 在开发和生产构建中提供该静态资源。入口 HTML 使用 data URL 是为了覆盖 Chrome dev 不发 favicon 网络请求的场景，让浏览器在解析 HTML 时就拿到图标。data URL 来自 `public/logo/icons/32x32.png`，该图标集的 `icon.ico` 与桌面端 `packages/desktop/build/icon.ico` 二进制一致。
 
-`dev:web-remote-control` 本地脚本继续使用 Vite root base，以保持既有 `/remote` SPA 路由行为；否则 Vite 会把 `/remote` 拦截成 base URL 提示页。
+旧本地脚本继续使用 Vite root base，以保持既有 `/remote` SPA 路由行为；否则 Vite 会把 `/remote` 拦截成 base URL 提示页。
 
 ## 验证
 
 - 在现有 `packages/web/test/webRemoteControlBootstrapShell.test.ts` 中增加回归断言，确认入口 HTML 内嵌 `public/logo/icons/32x32.png` 的 data URL favicon。
 - 断言 Web favicon 与桌面 App ICO 的二进制内容一致，防止误用 Material Icons 中同名的通用文件图标。
-- 在 root build scripts 测试中断言 `dev:web-remote-control` 继续用 root base 启动 Vite，覆盖本地复制链接场景。
+- 在旧 root build scripts 测试中曾增加回归断言，确认入口 HTML 内嵌 `public/logo/icons/32x32.png` 的 data URL favicon。
 - 运行 Web 定向测试、`pnpm typecheck` 和 `pnpm lint`。
 - 执行带非根 base 的 Web 构建，确认输出 HTML 保留 base 无关的 data URL favicon，且传统 `favicon.ico` 文件进入构建产物。
 

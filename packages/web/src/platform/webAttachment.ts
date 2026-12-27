@@ -124,8 +124,9 @@ function webAgent(
     if (identity !== undefined && (!identity || identity.trim() !== identity)) return undefined;
     const selected = target.session;
     if (selected && (
-      !sameWorkspaceRoutePath(selected.route.path, request.workspacePath) ||
+      selected.route.path !== request.workspacePath ||
       selected.route.workspaceIdentity !== identity ||
+      selected.route.remoteSessionId !== request.remoteSessionId ||
       ("sessionId" in request && request.sessionId !== selected.sessionId)
     )) return undefined;
     if (!identity) {
@@ -140,6 +141,7 @@ function webAgent(
     const binding = target.routes.find((item) => item.workspaceIdentity === identity);
     if (
       !binding?.remoteSessionId ||
+      // 修复原因（2026-12-27）：定向页已在上方逐字核验；工作台索引仍可按本代 identity 补齐端点。
       !sameWorkspaceRoutePath(binding.path, request.workspacePath) ||
       (request.remoteSessionId !== undefined && request.remoteSessionId !== binding.remoteSessionId)
     ) {

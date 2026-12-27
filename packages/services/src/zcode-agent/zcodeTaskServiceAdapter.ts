@@ -317,7 +317,13 @@ export function createZCodeTaskServiceAdapter(
   function turnAttributionOf(
     params: ZCodeBackgroundTurnAttribution,
   ): ZCodeBackgroundTurnAttribution {
-    if (params.automationId) return { automationId: params.automationId };
+    if (params.automationId !== undefined) return { automationId: params.automationId };
+    if (params.offPeakTaskId !== undefined) {
+      return {
+        offPeakTaskId: params.offPeakTaskId,
+        ...(params.offPeakRunType !== undefined ? { offPeakRunType: params.offPeakRunType } : {}),
+      };
+    }
     return {};
   }
 
@@ -1917,15 +1923,17 @@ export function createZCodeTaskServiceAdapter(
         );
       }
 
+      // 修复原因（2026-12-27）：直接展开条件对象会把互斥归因合并成可选字段。先选定本轮身份，
+      // inputOrigin 仍由 Agent 根据可信 clientMode 注入。
+      const attribution: ZCodeBackgroundTurnAttribution =
+        params.automationId === undefined ? {} : { automationId: params.automationId };
       const ack = await sendPromptToAgent(target, {
         traceId: params.traceId,
         commandId: params.commandId,
         queryId: params.queryId,
         messageId: params.commandId,
         content: params.content,
-        // 修复原因（2026-12-27）：exactOptionalPropertyTypes 下不能把 `undefined` 写进自动化归因字段；
-        // 只在调用方明确提供时展开，保留空字符串等原始值交给既有协议校验。
-        ...(params.automationId !== undefined ? { automationId: params.automationId } : {}),
+        ...attribution,
         clientId: params.clientId,
         clientMode: "web-remote-replayable",
         // owner relay 只把输入送入 CLI；不能覆盖当前 turn，也不能在 Host 侧 drain。

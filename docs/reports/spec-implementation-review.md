@@ -58,10 +58,19 @@
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
 | W1 冷挂接 | 已实现 | `W/session-attach/index.ts:17–50`、`W/main.tsx:88–91` 拒非根、未知参数和非法目标；`Web:49–97,394–427` 按原值匹配，单次 existing-only 定向读取；`T/controller.ts:53–81` 固定目标。 |
-| W2 观察、拒写仍可读 | 部分 | `W/platform/webAttachmentSession.ts:40–102`、`Web:151–215,256–274,424–434`、`U/v4/SessionPane.tsx:708,4156–4221,4747–4753`、`T/client.ts:404–447` 有代理和写守卫；旧对话框、拖放、审批等所有手势零写尚未逐路证实。 |
-| W3 断线、缺口与旧 ACK | 已实现 | `packages/client/src/session-attach/controller.ts:60–134,157`、`W/main.tsx:358–424,485`、`Web:151–215` 绑定当前代；`T/client.ts:297–365,453–484`、`T/controller.ts:271–301` 重建游标与连接，不补造 epoch、不重送原输入。 |
-| C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查。按 S3-4 回执复核 `Android/MainActivity.kt:65–118,137–140,158–185,201–209`、`Android/ui/RemoteControlApp.kt:600–624`：入口与当前位置分存，恢复按入口复核；无位置失败页不从 `entryUrl` 回填，显示错误后直接返回，不自动加载、不可重试。非法 `data` 不回退 `EXTRA_TEXT`，`ACTION_MAIN` 不选目标。`AndroidTest/ExampleInstrumentedTest.kt:78–96,266–319` 含连续两次保存恢复及 Intent 断言，未执行。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知不携带 URL；正式包全入口、通知唤回与旋转交错仍缺真机证据。 |
-| T 终端 | 已实现 | `T/client.ts:143–162,211–266,283–322,383–411,441–484`、`T/controller.ts:53–81,239–243,271–301` 校验工作区与种类，明确 failed 不作 unknown，未知只查原键，重连保留只读屏障。 |
+| W2 观察、拒写仍可读 | 部分 | `W/platform/webAttachmentSession.ts:40–102`、`Web:151–215,256–274,424–434`、`U/v4/SessionPane.tsx:708,4156–4221,4747–4753`、`T/client.ts:404–447` 有代理和写守卫；`W/main.tsx:441–454` 现按 ready attach 的当前 attachment 与未撤销 signal 放行交互，普通 Root 仍单独检查 connect attempt signal；旧对话框、拖放、审批等所有手势零写尚未逐路证实。 |
+| W3 断线、缺口与旧 ACK | 已实现 | `packages/client/src/session-attach/controller.ts:60–134,157`、`W/main.tsx:358–424,485` 绑定当前代；`T/client.ts:297–365,453–484`、`T/controller.ts:271–301` 重建游标与连接，不补造 epoch、不重送原输入。 |
+| C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查。按 S3-4 回执复核 `Android/MainActivity.kt:65–118,137–140,158–185,201–209`、`Android/ui/RemoteControlApp.kt:600–624`：入口与当前位置分存，恢复按入口复核；无位置失败页不从 `entryUrl` 回填，显示错误后直接返回，不自动加载、不可重试。非法 `data` 不回退 `EXTRA_TEXT`，`ACTION_MAIN` 不选目标。`AndroidTest/ExampleInstrumentedTest.kt:78–96,266–319` 含连续两次保存恢复及 Intent 断言，未执行。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知不携带 URL；正式包全入口、通知唤回与旋转交错仍缺真机证据。Web attach 屏障证据为 `W/main.tsx:441–454`；renderer service-port ACK 证据为 `D/renderer/main.tsx:310–327`，ACK 前复核 session 登记、pageHidden 和 SDK close state。 |
+| T 终端 | 已实现 | `T/client.ts:143–162,211–266,283–322,383–411,441–484`、`T/controller.ts:53–81,239–243,271–301` 校验工作区与种类，明确 failed 不作 unknown，未知只查原键，重连保留只读屏障；`T/client.ts:376–395,429–452` 进一步接受以原 `commandId` 明确确认但缺少 `inputId` 的 failed ACK，并保持已知失败，不进入查证/unknown。 |
+
+### C3 S3-4 收口增量（2026-12-27）
+
+- `packages/web/src/main.tsx:195–204,441–454`：定向 attach 不再要求页面 Root connect attempt signal 与 SDK attachment signal 相等；只有当前 attachment、controller `ready` 且 signal 未撤销时视为可交互，普通 Root 保留原 signal 检查；手动恢复策略不会被 offline 回调改回 automatic。
+- `packages/web/src/platform/webAttachment.ts:121–148`、`packages/web/src/platform/webAttachmentSession.ts:97–103`：session route RPC 逐字核对路径、identity 与 `remoteSessionId`，拒绝 alias、缺 endpoint 和 trim 后改变 canonical key 的 identity。
+- `apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts:376–395,429–452`：失败 ACK 在 strict success schema 前按原 `commandId`/sessionId 复核；无 `inputId` 但明确 failed 的回执按已知业务失败封写，不查证为 unknown。
+- `packages/desktop/src/renderer/src/main.tsx:310–327`：远端 service-port 登记后、ready ACK 前重新核对 store 中仍是同一 session、页面未隐藏且 SDK connection 未 closing/closed；失败则撤销登记并关闭连接，不发送 ACK。
+
+静态审计未运行仓库脚本、测试、构建、类型检查、Lint、freshness 或安装依赖；未做 git mutation。Android 真机/正式包入口与通知恢复、Web/CLI 全手势写 RPC、跨端 replay frame 运行时交错仍未在本次范围内证实，不宣称已验证通过。
 
 ## 3. 命令准入（C5）
 

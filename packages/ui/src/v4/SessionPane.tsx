@@ -70,8 +70,8 @@ import { buildChatSessionScrollMemoryKey } from "@/lib/chatSessionScrollMemory.j
 import type { MessageFileLinkTarget } from "@/components/ai-elements/message.js";
 import { useDesktopSessionAccess } from "@/hooks/useZCodeAgentService.js";
 import {
+  resolveSessionResidentAccessView,
   SessionResidentAccessNotice,
-  type SessionResidentAccessView,
   type SessionResidentAccessNoticeCopy,
 } from "@/session-resident/index.js";
 import { useServices } from "@/hooks/useServices.js";
@@ -4880,32 +4880,31 @@ export function SessionPane({
     takeover: intl.formatMessage({ id: "chat.sessionAccess.takeover" }),
     reconnect: intl.formatMessage({ id: "workspaceSidebar.reconnect" }),
   }), [intl]);
-  const sessionResidentAccessView = useMemo<SessionResidentAccessView>(() => ({
-    visible: sessionId !== null && accessNotice !== null,
-    state: accessNotice ?? "checking",
+  const sessionResidentAccessView = accessNotice && worktreeAvailable && (
+    !workspaceReadOnly || accessNotice === "disconnected" || accessNotice === "reconnecting"
+  ) ? resolveSessionResidentAccessView({
+    ...(accessNotice === "readonly" || accessNotice === "unavailable"
+      ? { role: accessNotice }
+      : { role: null, transition: accessNotice }),
     ownerBusy,
-    canWrite: hasWriteAccess(),
-    canTakeover: Boolean(
-      accessNotice && takeoverSession && !selectionSideChat && !workspaceReadOnly && remoteAvailable &&
-      lease && sessionId && lease.sessionId === sessionId && currentProjection,
-    ),
-    // 修复原因（2026-12-27）：后台提示只读取当前 live projection，断线旧画面不能证明仍在运行。
-    backgroundRunning: Boolean(
-      currentProjection && snapshot?.backgroundWorks.some((work) => work.status === "running"),
-    ),
-  }), [
-    accessNotice,
-    currentProjection,
-    hasWriteAccess,
-    lease,
-    ownerBusy,
-    remoteAvailable,
+    isDesktop: isDesktop && !compactForRemoteControl,
+    workspacePath,
+    workspaceIdentity,
+    remoteSessionId,
     selectionSideChat,
-    sessionId,
-    snapshot?.backgroundWorks,
-    takeoverSession,
     workspaceReadOnly,
-  ]);
+    worktreeAvailable,
+    sessionId,
+    readonlyLeaseActive: Boolean(takeoverSession && sessionLeaseReady),
+    // 修复原因（2026-12-27）：后台提示只读取当前 live projection，断线旧画面不能证明仍在运行。
+    projection: currentProjection && snapshot ? {
+      sessionId: snapshot.sessionId,
+      status: state.status,
+      projectionReady: currentProjection,
+      lifecycleState: state.lifecycle?.state,
+      backgroundWorks: snapshot.backgroundWorks,
+    } : null,
+  }) : null;
   // 目录失效仍禁止输入；将宿主已有原因放回原输入区，不在 pane 内探测或恢复目录。
   const conversationBottomDockContent = readOnly ? (
     <>
@@ -4923,17 +4922,15 @@ export function SessionPane({
           {readOnlyReason}
         </div>
       ) : null}
-      {accessNotice && worktreeAvailable && (
-        !workspaceReadOnly || accessNotice === "disconnected" || accessNotice === "reconnecting"
-      ) ? (
+      {sessionResidentAccessView ? (
         <SessionResidentAccessNotice
           view={sessionResidentAccessView}
           copy={sessionResidentNoticeCopy}
           onTakeover={
-            sessionResidentAccessView.canTakeover
+            takeoverSession && currentProjection && !selectionSideChat
               ? async () => {
                   // 同一订阅可以留在其他分屏或 keep-warm 中。旧按钮不能替已切走的 pane 申请写权。
-                  if (!isCurrentPane() || !takeoverSession || !lease || !sessionId) return;
+                  if (!sessionResidentAccessView.canTakeover || !isCurrentPane() || !lease || !sessionId) return;
                   const live = lease.store.getState();
                   if (live.status !== "live" || !live.projectionReady ||
                       live.subscriptionId !== state.subscriptionId || live.snapshot?.sessionId !== sessionId ||

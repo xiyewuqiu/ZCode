@@ -63,7 +63,7 @@ export function createContextService(options: CreateContextServiceOptions = {}):
   const pool = createContextEnginePool(options);
   const {
     indexRootDir, storage, entryFor, retiredEntries, currentEnablement, assertServiceActive,
-    getEngineEntry, useEntry, finishEntryUse, isCurrentEntry, activateEntry, clearWatchChanges,
+    getEngineEntry, acquireEntry, finishEntryUse, isCurrentEntry, activateEntry, clearWatchChanges,
     runQuery, startIndexing, applyChanges, enqueueWorkspaceCommand, waitForCleanup,
     fireStatus, publishStatus, liveSnapshot, markSnapshotEnabled,
     onDidChangeStatus, updateRetrievalConfig, dispose,
@@ -176,7 +176,7 @@ export function createContextService(options: CreateContextServiceOptions = {}):
     // 冷启动时也要把暂停/取消交给内核；内核可在不开库的情况下记住抑制，
     // 只读一次摘要当作动作成功会让下一次查询直接启动首建。
     const entry = getEngineEntry(key, enablementId);
-    return useEntry(entry, async (engine) => {
+    return acquireEntry(entry, async (engine) => {
       const method = (engine as Partial<ContextIndexLifecycle>)[action];
       if (typeof method !== "function") return readWorkspaceSnapshot(key);
       method.call(engine, entry.workspaceKey);
@@ -233,7 +233,7 @@ export function createContextService(options: CreateContextServiceOptions = {}):
         const enablementId = currentEnablement(key);
         if (enablementId === undefined) return readWorkspaceSnapshot(workspacePath);
         const entry = getEngineEntry(key, enablementId);
-        return useEntry(entry, async () => {
+        return acquireEntry(entry, async () => {
           activateEntry(entry);
           await startIndexing(entry.workspaceKey, entry);
           entry.lifecyclePinned = null;
@@ -254,7 +254,7 @@ export function createContextService(options: CreateContextServiceOptions = {}):
         const previousEntry = entryFor(key);
         if (enablementId === undefined) await setIndexEnabled(indexRootDir, key, true);
         const entry = getEngineEntry(key, enablementId);
-        return useEntry(entry, async (engine) => {
+        return acquireEntry(entry, async (engine) => {
           // 重复启用不是继续；尤其 cancel 后 indexState 可为 idle/error，不能据此解除抑制。
           if (!entry.lifecyclePinned) {
             activateEntry(entry);

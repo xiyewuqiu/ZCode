@@ -298,6 +298,8 @@ export function createPromptEnhanceRunner(options: RunnerOptions) {
     for (const [listener, subscription] of listeners) {
       deliveries.push(() => {
         if (listeners.get(listener) !== subscription) return;
+        // 修复原因（2026-12-27）：前一监听器可同步取消并复用请求号，剩余预览和进度不能交给后继请求。
+        if ((event.type === "delta" || event.type === "progress") && active.get(frame.requestId) !== frame.owner) return;
         notifying = frame;
         try {
           listener(event);

@@ -330,11 +330,11 @@ export function createContextEnginePool(options: CreateContextServiceOptions) {
     return retirement.promise;
   };
 
-  const finishEntryUse = (entry: EngineEntry, use: "operation" | "status" = "operation"): void => {
+  const finishEntryUse = (entry: EngineEntry, purpose: "operation" | "status" = "operation"): void => {
     entry.active -= 1;
     disposeRetiredEntryIfIdle(entry);
     // 状态轮询只归还借用，不因列表顺序触发 LRU 淘汰或停掉其他工作区的监听。
-    if (use === "operation") trimEngines();
+    if (purpose === "operation") trimEngines();
   };
 
   /** 淘汰判据必须是无异常的：trimEngines 在操作 finally 里执行，不能覆盖原调用的结果。 */
@@ -501,7 +501,7 @@ export function createContextEnginePool(options: CreateContextServiceOptions) {
     }
   };
 
-  const useEntry = async <T>(
+  const acquireEntry = async <T>(
     entry: EngineEntry,
     operation: (engine: ContextEngine, entry: EngineEntry) => Promise<T>,
   ): Promise<T> => {
@@ -517,7 +517,7 @@ export function createContextEnginePool(options: CreateContextServiceOptions) {
   };
 
   const applyChanges = (entry: EngineEntry, paths: readonly string[]): Promise<void> =>
-    useEntry(entry, async (engine) => {
+    acquireEntry(entry, async (engine) => {
       try {
         await engine.applyFileChanges(entry.workspaceKey, paths);
       } finally {
@@ -554,7 +554,7 @@ export function createContextEnginePool(options: CreateContextServiceOptions) {
     const request = { ...input };
     const entry = getEngineEntry(request.workspacePath);
     request.workspacePath = entry.workspaceKey;
-    return useEntry(entry, async (engine) => {
+    return acquireEntry(entry, async (engine) => {
       activateEntry(entry);
       let result: Result;
       try {
@@ -572,7 +572,7 @@ export function createContextEnginePool(options: CreateContextServiceOptions) {
 
   const startIndexing = async (workspacePath: string, entry: EngineEntry): Promise<void> => {
     // RPC 只持有受理期间的借用；构建必须另借一次，直到内核真正排空才能归还。
-    const running = useEntry(entry, async (engine) => {
+    const running = acquireEntry(entry, async (engine) => {
       try {
         await engine.refresh(workspacePath);
       } finally {
@@ -602,7 +602,7 @@ export function createContextEnginePool(options: CreateContextServiceOptions) {
   return {
     get disposed() { return disposed; },
     indexRootDir, storage, entryFor, retiredEntries, currentEnablement, assertServiceActive,
-    getEngineEntry, useEntry, finishEntryUse, isCurrentEntry, activateEntry, clearWatchChanges,
+    getEngineEntry, acquireEntry, finishEntryUse, isCurrentEntry, activateEntry, clearWatchChanges,
     runQuery, startIndexing, applyChanges, enqueueWorkspaceCommand, waitForCleanup,
     fireStatus, publishStatus, liveSnapshot, markSnapshotEnabled,
     onDidChangeStatus(listener: (snapshot: ContextStatusSnapshot) => void) {

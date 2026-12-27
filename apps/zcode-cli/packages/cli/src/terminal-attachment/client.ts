@@ -380,6 +380,21 @@ export async function connectTerminal(options: ConnectionOptions) {
       (!("commandId" in result) || result.commandId === commandId);
   }
 
+  function matchesFailedCommandReceipt(result: unknown, commandId: string, sessionId: string | undefined): boolean {
+    if (result === null || typeof result !== "object" ||
+        !("status" in result) || result.status !== "failed" ||
+        !("commandId" in result) || result.commandId !== commandId ||
+        ("inputId" in result && result.inputId !== undefined)) return false;
+    // 已绑定会话的失败回执仍必须回显原会话；创建失败没有 sessionId 可供匹配。
+    return sessionId === undefined || ("sessionId" in result && result.sessionId === sessionId);
+  }
+
+  // 修复原因（2026-12-27）：直接回执和原键查证的 failed 都是已知裁决。只封写，保留当前观察与重连只读屏障。
+  function failedInput(commandId: string) {
+    writeDenied = true;
+    return new AdmissionDenied(`Service input failed (${commandId}).`);
+  }
+
   async function lookup(sessionId: string | undefined, commandId: string, abort?: AbortSignal) {
     if (!canLookup || sealed || signal.aborted || abort?.aborted) return;
     try {
@@ -387,6 +402,14 @@ export async function connectTerminal(options: ConnectionOptions) {
       const parsed = lookupSchema.safeParse(result);
       if (!parsed.success) return; // 包括显式 unknown，不当成可重新递交。
       const record = parsed.data;
+      // 查证已固定原会话桶；failed 可只回 commandId，但必须逐字核对所有回显键，不能采信 trim 后的值。
+      if (record.status === "failed") {
+        const raw = result as typeof record;
+        if (raw.commandId !== commandId ||
+            (raw.sessionId !== undefined && raw.sessionId !== sessionId) ||
+            (raw.inputId !== undefined && raw.inputId !== commandId)) return;
+        return "failed" as const;
+      }
       if (!matchesInputReceipt(result, commandId, record.sessionId) ||
           (record.status !== "accepted" && record.status !== "duplicate")) return;
       if (sessionId && record.sessionId && record.sessionId !== sessionId) return;
@@ -424,9 +447,10 @@ export async function connectTerminal(options: ConnectionOptions) {
     if (!params.success) throw new ServiceFailure("Invalid service input.");
     if (abort?.aborted || signal.aborted) throw new ServiceFailure("Input not submitted.");
     pendingCommand = commandId;
-    let knownFailure = false;
     try {
       const result = await rpc(sessionId ? method.inputSend : method.sessionsCreate, params.data, abort);
+      // 修复原因（2026-12-27）：External API 的失败裁决可能只带 commandId；先核对原键再解析成功回执，避免 strict schema 把已知失败误送进 unknown。
+      if (matchesFailedCommandReceipt(result, commandId, sessionId)) throw failedInput(commandId);
       const receipt = sessionId
         ? externalApiInputSendResultSchema.parse(result)
         : externalApiSessionsCreateResultSchema.parse(result);
@@ -441,12 +465,7 @@ export async function connectTerminal(options: ConnectionOptions) {
         if (receipt.reasonCode === "fault.sessionResident.readonly") writeDenied = true;
         throw new AdmissionDenied(`Service input ${receipt.status} (${commandId}).`);
       }
-      if (receipt.status === "failed") {
-        // 修复原因（2026-12-27）：failed 是 runtime 已确认的业务失败，不是传输未知；不能查账或重投。
-        knownFailure = true;
-        if (receipt.reasonCode === "fault.sessionResident.readonly") writeDenied = true;
-        throw new ServiceFailure(`Service input failed (${commandId}).`);
-      }
+      if (receipt.status === "failed") throw failedInput(commandId);
       if (!admitted || !receipt.sessionId || !sessionIdSchema.safeParse(receipt.sessionId).success) {
         throw new ServiceFailure("Missing admission receipt.");
       }
@@ -455,14 +474,14 @@ export async function connectTerminal(options: ConnectionOptions) {
     } catch (error) {
       if (error instanceof AdmissionDenied) throw error;
       if (error instanceof RequestDenied) throw seal(error);
-      if (knownFailure) throw error;
       // 只有原连接可按原键查证。查到回执也不隐式重连或把这条失效连接重新开放给下一次写。
       const recovered = await lookup(sessionId, commandId, abort);
+      if (recovered === "failed") throw failedInput(commandId);
       if (recovered) {
         sealed = "Receipt verified after interruption. Reattach before sending again.";
         return recovered;
       }
-      // 网络中断、无效 ACK 和执行失败都不能证明未执行。只保留标识，不保存或重投草稿。
+      // 网络中断或无效 ACK 且查证无果，不能证明未执行。只保留标识，不保存或重投草稿。
       unconfirmedCommand = commandId;
       sealed = unknownOutcome(commandId);
       throw new ServiceFailure(sealed, { cause: error });

@@ -130,6 +130,11 @@ Source 注册的原始 Agent → 每次 call 门面 → 连接级写租约 → �
 - 后台首写验收：阻塞 worktree 检出，先返回创建编号，再放行检出。仅原连接、原命令和 `HOST_WORKTREE_COMMAND` 能在返回后首次进入写门；普通异步分支、换目标、重复提交和重连前的旧分支均拒绝。无 RPC 上下文的后台工作走原入口，Desktop 仍由原 resident 装饰器准入。
 - 验收：首次消费后从原 ALS 分支重入、未消费就退出后再调用、迟到或重复预留投递均失败；Worker 内部正常无上下文调用不受影响。反向请求排入微任务后撤销 nonce、Host 确认中换父或子路由、同 ID 重建后旧释放成功，均不得登记或确认新代。原始 Agent 可按正常流程交接，任一包装器不能代其取证。
 
+## Task 文本输入归因
+
+- `sendPrompt` 只投影本轮提供的身份：自动化（`automationId`）与闲时（`offPeakTaskId` 及可选的 `offPeakRunType`）互斥。`enqueueTaskCommand` 只接收可选的 `automationId`；未提供时不补后台身份，不从会话归属推断。
+- 验收：同一会话依次提交自动化、普通 owner relay 和带 `offPeakRunType` 的闲时文本，核对 CLI 收到的 `sendText`：分别只有自动化身份、无后台身份、保留闲时 ID 和运行类型。`inputOrigin` 由 Agent 按可信连接模式注入，`web-remote-replayable` 为 `mobile`，`desktop-continuous` 为 `desktop`，不由后台身份决定。
+
 ## §13 / §4.1.0 创建、生命周期和任务终态准入
 
 ```text

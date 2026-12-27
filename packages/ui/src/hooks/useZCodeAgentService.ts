@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { IZCodeAgentService } from "@zcode/services";
-import { isRemoteWorkspaceIdentity } from "@zcode/shared";
 import { SESSION_RESIDENT_ERROR_CODES } from "@zcode/shared/session-resident";
-import type { SessionResidentNoticeState } from "@/session-resident/contract.js";
+import { isLocalSessionResidentTarget, type SessionResidentAccessState } from "@/session-resident/contract.js";
 import { logger } from "@/logger.js";
 import type { ConversationStoreState } from "@/v4/conversationProjectionStore.js";
 import type { SessionLease } from "@/v4/sessionDataLayer.js";
@@ -20,11 +19,9 @@ export function useZCodeAgentService(
   return (workspacePath ? scoped : context).zcodeAgentService;
 }
 
-type SessionAccessState = "owner" | SessionResidentNoticeState;
-
 interface AccessView {
   binding: object;
-  state: SessionAccessState;
+  state: SessionResidentAccessState;
   ownerBusy: boolean;
   canWrite: () => boolean;
   refresh: () => Promise<void>;
@@ -59,8 +56,7 @@ export function useDesktopSessionAccess({
   // Pane 已注入精确的连接；按路径二次解析会误借同路径的活动远端。
   const service = useServices().zcodeAgentService;
   const identity = workspaceIdentity?.trim();
-  const enabled =
-    isDesktop && !!sessionId && !remoteSessionId?.trim() && !isRemoteWorkspaceIdentity(identity ?? "");
+  const enabled = !!sessionId && isLocalSessionResidentTarget({ isDesktop, workspaceIdentity, remoteSessionId });
   const store = lease && lease.sessionId === sessionId ? lease.store : null;
   const subscriptionId =
     projection.status === "live" &&
@@ -103,11 +99,11 @@ export function useDesktopSessionAccess({
     const { service, store, sameSubscription, target } = binding;
     let active = true;
     let request = 0;
-    let state: SessionAccessState = "checking";
+    let state: SessionResidentAccessState = "checking";
     let ownerBusy = false;
     const current = () => active && sameSubscription();
     const canWrite = () => state === "owner" && current();
-    const publish = (next: SessionAccessState, nextOwnerBusy = false) => {
+    const publish = (next: SessionResidentAccessState, nextOwnerBusy = false) => {
       // 修复原因（2026-12-27）：忙拒绝只是上一次接管的结果；若只比较 state，后续
       // getSessionAccess 仍为 readonly 时会永久保留过期 ownerBusy 文案。
       if (state === next && ownerBusy === nextOwnerBusy) return;
@@ -119,7 +115,8 @@ export function useDesktopSessionAccess({
         ownerBusy,
         canWrite,
         refresh,
-        takeover: service.takeoverSessionOwnership ? takeover : undefined,
+        takeover: service.takeoverSessionOwnership &&
+          (next === "readonly" || next === "failed" || next === "taking-over") ? takeover : undefined,
       });
     };
     const refresh = async () => {
@@ -199,7 +196,7 @@ export function useDesktopSessionAccess({
 
   // 旧投影不是权限查询失败。断线保留可读记录和手动重挂入口，不能自动重放写请求。
   const retained = sessionId !== null && projection.snapshot?.sessionId === sessionId;
-  const state: SessionAccessState = currentView?.state ?? (
+  const state: SessionResidentAccessState = currentView?.state ?? (
     projection.status === "error" || (retained && projection.status === "closed") ? "disconnected" :
     !binding && retained ? "reconnecting" : "checking"
   );

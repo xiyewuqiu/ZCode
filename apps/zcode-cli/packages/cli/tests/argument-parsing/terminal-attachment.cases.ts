@@ -7,7 +7,7 @@ import {
 } from "@zcode/shared";
 import { connectTerminal } from "../../src/terminal-attachment/client.js";
 
-function fixture() {
+function fixture(failure?: "direct" | "lookup" | "wrong-key") {
   const workspace: ExternalApiWorkspaceTarget = {
     workspacePath: "/worktree",
     workspaceIdentity: buildServerRemoteWorkspaceIdentity({ serverId: "source-a", workspacePath: "/project" }),
@@ -23,7 +23,7 @@ function fixture() {
     if (body.type === "external-hello") {
       const result = negotiateExternalApiHello(body, {
         serverVersion: "test", connectionId: "terminal-a",
-        supportedCapabilities: ["sessions.read", "events.read", "input.write"],
+        supportedCapabilities: ["sessions.read", "events.read", "input.write", "commands.read"],
       });
       assert.ok(result.ok);
       return Response.json(result.ack);
@@ -39,7 +39,12 @@ function fixture() {
           totalTokenCount: 0, turnCount: 0, pendingApprovals: [] },
       });
       case "events/read": return reply({ events: [] });
-      case "input/send": return reply({ sessionId: params.sessionId, inputId: params.inputId, status: "accepted" });
+      case "input/send":
+        if (failure === "direct") return reply({ sessionId: params.sessionId, commandId: params.inputId, status: "failed" });
+        if (failure) throw new Error("Lost receipt");
+        return reply({ sessionId: params.sessionId, inputId: params.inputId, status: "accepted" });
+      case "commands/read":
+        return reply({ commandId: failure === "wrong-key" ? `${params.commandId} ` : params.commandId, status: "failed" });
       default: throw new Error("Unexpected terminal operation");
     }
   };
@@ -49,6 +54,24 @@ function fixture() {
   });
   return { calls, session, workspace, connect };
 }
+
+test("terminal seals failed input without retry and only trusts a matching lookup", async () => {
+  for (const failure of ["direct", "lookup", "wrong-key"] as const) {
+    const { calls, connect } = fixture(failure);
+    const client = await connect();
+    const { session } = await client.read("s-a", undefined, true);
+    await assert.rejects(client.send(session, "once"), failure === "wrong-key" ? /outcome unknown/ : /input failed/);
+    assert.equal(client.isReadOnly(session), true);
+    const policy = client.reconnectPolicy(session);
+    assert.equal(policy.readOnly, true);
+    assert.equal(Boolean(policy.unconfirmedCommand), failure === "wrong-key");
+    if (failure !== "wrong-key") assert.equal(client.failure(), undefined);
+    await assert.rejects(client.send(session, "never"), /read-only|outcome unknown/i);
+    assert.deepEqual(calls.map(({ method }) => method), ["sessions/read", "input/send",
+      ...(failure === "direct" ? [] : ["commands/read"])]);
+    client.close();
+  }
+});
 
 test("terminal handshake pins the original project, worktree and endpoint before the first await", async () => {
   const { calls, workspace, connect } = fixture();

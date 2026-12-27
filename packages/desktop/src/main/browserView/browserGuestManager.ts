@@ -487,7 +487,6 @@ export class BrowserGuestManager {
     }
     if (!sameScope(scope.context, context))
       return {
-        ok: false,
         elapsedMs: 0,
         ...buildBrowserCommandError(
           BROWSER_COMMAND_ERROR_CODES.executionError,
@@ -1139,7 +1138,6 @@ export class BrowserGuestManager {
     ) {
       const id = context.controlScopeId;
       const reject = (message: string): BrowserCommandResult => ({
-        ok: false,
         elapsedMs: 0,
         ...(command.method === "openScope" && id
           ? { scope: { id, state: "rejected" as const } }
@@ -1170,7 +1168,6 @@ export class BrowserGuestManager {
       const owner = this.getBackendIdentity(context.windowId);
       if (context.browserId !== owner.id || context.browserGeneration !== owner.generation)
         return {
-          ok: false,
           elapsedMs: 0,
           ...buildBrowserCommandError(
             BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
@@ -1185,7 +1182,6 @@ export class BrowserGuestManager {
       // 取消命中错误 scope，且旧 finally 会删除仍在执行的新 entry。重复请求必须在下发前失败。
       return this.withMeta(
         {
-          ok: false,
           ...buildBrowserCommandError(
             BROWSER_COMMAND_ERROR_CODES.duplicateRequestId,
             `browser requestId '${context.requestId}' is already running`,
@@ -1305,7 +1301,6 @@ export class BrowserGuestManager {
       if (!entry || !sameScope(entry.context, context)) {
         return this.withMeta(
           {
-            ok: false,
             ...buildBrowserCommandError(
               BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
               `browser recording '${command.recordingId}' is unavailable in this context`,
@@ -1319,7 +1314,6 @@ export class BrowserGuestManager {
       if ("tabId" in command && command.tabId && command.tabId !== entry.tabId) {
         return this.withMeta(
           {
-            ok: false,
             ...buildBrowserCommandError(
               BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
               `browser recording '${command.recordingId}' does not belong to tab '${command.tabId}'`,
@@ -1350,7 +1344,6 @@ export class BrowserGuestManager {
       if (!tab || tab.lifecycle === "closed" || !sameScope(tab.owner, context)) {
         return this.withMeta(
           {
-            ok: false,
               ...buildBrowserCommandError(
                 BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
                 `browser tab '${command.tabId}' is unavailable for activation. ${TAB_CONTEXT_RECOVERY_HINT}`,
@@ -1367,7 +1360,6 @@ export class BrowserGuestManager {
       if (!guest || safeBool(() => guest.isDestroyed(), true)) {
         return this.withMeta(
           {
-            ok: false,
               ...buildBrowserCommandError(
                 BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
                 `browser tab '${command.tabId}' could not be restored for activation`,
@@ -1399,7 +1391,6 @@ export class BrowserGuestManager {
       if (!candidate || !this.canClaimUserTab(candidate, context)) {
         return this.withMeta(
           {
-            ok: false,
               ...buildBrowserCommandError(
                 BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
                 `user browser tab '${command.tabId}' is unavailable or already claimed`,
@@ -1430,7 +1421,6 @@ export class BrowserGuestManager {
       if (unknown.length > 0) {
         return this.withMeta(
           {
-            ok: false,
               ...buildBrowserCommandError(
                 BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
                 `cannot finalize unknown tab(s): ${unknown.join(", ")}`,
@@ -1472,7 +1462,6 @@ export class BrowserGuestManager {
     if (!tab) {
       return this.withMeta(
         {
-          ok: false,
             ...buildBrowserCommandError(
               BROWSER_COMMAND_ERROR_CODES.backendUnavailable,
               "tabId" in command && command.tabId
@@ -1495,7 +1484,6 @@ export class BrowserGuestManager {
       if (active) {
         return this.withMeta(
           {
-            ok: false,
             ...buildBrowserCommandError(
               BROWSER_COMMAND_ERROR_CODES.executionError,
               `browser tab '${tab.tabId}' already has active recording '${active.id}'`,

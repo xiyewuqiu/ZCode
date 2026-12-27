@@ -1,3 +1,4 @@
+import { TID_V4_RETRY_SUBSCRIBE } from "@zcode/shared/test-ids";
 import { LoaderCircle } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import type { SessionResidentAccessView, SessionResidentNoticeState } from "./contract.js";
@@ -66,7 +67,7 @@ export function SessionResidentAccessNotice({
     <div
       role="status"
       aria-live="polite"
-      data-testid="session-resident-access"
+      data-testid="session-access"
       data-state={state}
       className="flex w-full min-w-0 flex-wrap items-center gap-2 rounded-xl border border-border bg-surface px-4 py-3 text-ui-base text-foreground-subtle"
     >
@@ -79,7 +80,7 @@ export function SessionResidentAccessNotice({
       {showTakeover ? (
         <Button
           type="button"
-          data-testid="session-resident-takeover"
+          data-testid="session-takeover"
           aria-busy={takingOver}
           disabled={takingOver}
           onClick={() => {
@@ -94,7 +95,7 @@ export function SessionResidentAccessNotice({
         <Button
           type="button"
           variant="outline"
-          data-testid="session-resident-reconnect"
+          data-testid={TID_V4_RETRY_SUBSCRIBE}
           onClick={onReconnect}
         >
           {copy.reconnect}

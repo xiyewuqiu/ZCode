@@ -29,19 +29,4 @@ export {
   type SurfaceConnectionTarget,
   type SurfaceServiceAccess,
 } from "./messageport.js";
-export {
-  createSessionAttachController,
-  type SessionAttachControllerOptions,
-} from "./session-attach/controller.js";
-export {
-  assertSessionAttachTarget,
-  phaseFromConnectionState,
-  sameSessionAttachTarget,
-  sessionAttachWorkspaceKey,
-  type SessionAttachBinding,
-  type SessionAttachController,
-  type SessionAttachPermission,
-  type SessionAttachPhase,
-  type SessionAttachStateChange,
-  type SessionAttachTarget,
-} from "./session-attach/contract.js";
+export * from "./session-attach/index.js";
