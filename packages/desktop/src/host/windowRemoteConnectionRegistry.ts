@@ -1,8 +1,8 @@
 /**
- * Host-owned remote transport and logical-session registry.
+ * Host registry for remote connection handles and logical sessions.
  *
- * The registry owns connection generations and workspace routing facts only;
- * remote task/session authority stays in the connected Host/Source services.
+ * Managed Source transports belong to SourceServerConnectionManager. This
+ * registry owns logical generations and workspace routing, not task state.
  * Main receives descriptors through the Host boundary rather than this module.
  */
 /* eslint-disable max-lines -- 所有 transport 生命周期共享同一个 registry 状态机，必须原子演进。 */
@@ -174,7 +174,7 @@ interface LogicalSession<TServices, TCapabilities> {
   workspaceReady: Promise<void>;
   workspaceReadyState: "pending" | "ready" | "failed";
   /** 后继 bind、断连和最终释放同步撤销未提交的绑定，旧异步回调不得再写回。 */
-  cancelBinding?: (() => void) & { previousWorkspaceKey?: string };
+  cancelBinding?: () => void;
   cancelled: boolean;
   rejectCancellation: (error: Error) => void;
   replacementError?: ReturnType<typeof normalizeRemoteConnectionError>;
@@ -313,7 +313,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
   ): void {
     session.entry = owner;
     session.target = owner.target;
-    session.state = owner.state === "online" ? "online" : owner.state;
+    session.state = owner.state;
     session.sourceAvailability = owner.state === "online" ? "online" : "offline";
     applyStableWorkspaceIdentity(session, sourceServerId);
   }
@@ -355,6 +355,14 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     });
   }
 
+  // 修复原因（2026-12-29）：接管、正常释放和旧连接淘汰都要成对撤销原 handle 的订阅，顺序与注册一致。
+  function unsubscribeEntryHandle(entry: ConnectionEntry<TServices, TCapabilities>): void {
+    entry.closeSubscription?.dispose();
+    entry.closeSubscription = undefined;
+    entry.reconnectSubscription?.dispose();
+    entry.reconnectSubscription = undefined;
+  }
+
   function takeOverDisconnectedSourceOwner(
     provisional: ConnectionEntry<TServices, TCapabilities>,
     owner: ConnectionEntry<TServices, TCapabilities>,
@@ -362,10 +370,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     sourceServerId: string,
   ): void {
     const previousHandle = owner.handle;
-    owner.closeSubscription?.dispose();
-    owner.closeSubscription = undefined;
-    owner.reconnectSubscription?.dispose();
-    owner.reconnectSubscription = undefined;
+    unsubscribeEntryHandle(owner);
     if (owner.replacementRetryTimer) {
       clearTimeout(owner.replacementRetryTimer);
       owner.replacementRetryTimer = undefined;
@@ -817,10 +822,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     failRecovery(entry, new WindowRemoteConnectCancelledError());
     entry.state = "closing";
     entry.abortController.abort();
-    entry.closeSubscription?.dispose();
-    entry.closeSubscription = undefined;
-    entry.reconnectSubscription?.dispose();
-    entry.reconnectSubscription = undefined;
+    unsubscribeEntryHandle(entry);
     removeEntryOwners(entry);
     options.onConnectionChanged?.();
     entry.disposePromise = Promise.resolve(entry.handle?.dispose()).then(() => undefined);
@@ -867,10 +869,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     // 旧 entry 被抢占后不再收到恢复事件，必须在释放订阅前主动拒绝其等待者。
     failRecovery(entry, new WindowRemoteConnectCancelledError());
     entry.abortController.abort();
-    entry.closeSubscription?.dispose();
-    entry.closeSubscription = undefined;
-    entry.reconnectSubscription?.dispose();
-    entry.reconnectSubscription = undefined;
+    unsubscribeEntryHandle(entry);
     entry.disposePromise = Promise.resolve(entry.handle?.dispose()).then(() => undefined);
     return entry.disposePromise;
   }
@@ -1218,14 +1217,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     entry.reconnectFlight = flight;
   }
 
-  function createEntry(params: {
-    key: string;
-    membershipIntent?: "add" | "retain";
-    existingSourceServerId?: string;
-    target: RemoteTarget;
-    remoteAssets: WindowRemoteAssetDirs;
-    confirmSourceServerInstall?: boolean;
-  }): ConnectionEntry<TServices, TCapabilities> {
+  // 修复原因（2026-12-29）：查找与新建 entry 接收同一份参数，取消信号只由新建的 entry 提供。
+  type EntryRequest = Omit<WindowRemoteConnectionConnectRequest, "signal"> & { key: string };
+
+  function createEntry(params: EntryRequest): ConnectionEntry<TServices, TCapabilities> {
     const abortController = new AbortController();
     const entry: ConnectionEntry<TServices, TCapabilities> = {
       key: params.key,
@@ -1322,14 +1317,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     return entry;
   }
 
-  function resolveEntry(params: {
-    key: string;
-    membershipIntent?: "add" | "retain";
-    existingSourceServerId?: string;
-    target: RemoteTarget;
-    remoteAssets: WindowRemoteAssetDirs;
-    confirmSourceServerInstall?: boolean;
-  }): ConnectionEntry<TServices, TCapabilities> {
+  function resolveEntry(params: EntryRequest): ConnectionEntry<TServices, TCapabilities> {
     const existing = entriesByKey.get(params.key);
     if (
       existing &&

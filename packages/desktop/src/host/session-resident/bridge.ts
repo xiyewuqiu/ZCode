@@ -45,6 +45,13 @@ import {
   workspaceFieldsOf,
 } from "./utils.js";
 
+// 修复原因（2026-12-29）：五类回包都必须先摘除原请求再结算，避免同步回调重入时重复命中。
+function takePending<T>(requests: Map<string, T>, requestId: string): T | undefined {
+  const pending = requests.get(requestId);
+  if (pending) requests.delete(requestId);
+  return pending;
+}
+
 export function createSessionResidentBridge(
   options: SessionResidentBridgeOptions,
 ): SessionResidentBridge {
@@ -139,9 +146,8 @@ export function createSessionResidentBridge(
   };
 
   const handleAcquireResult = (message: SessionResidentAcquireResultMessage): void => {
-    const pending = pendingAcquire.get(message.requestId);
+    const pending = takePending(pendingAcquire, message.requestId);
     if (!pending) return;
-    pendingAcquire.delete(message.requestId);
     if (!message.ok) {
       pending.reject(
         createSessionResidentError(message.code ?? "sessionResidentUnavailable", message.error),
@@ -189,9 +195,8 @@ export function createSessionResidentBridge(
   };
 
   const handleTakeoverResult = (message: SessionResidentTakeoverResultMessage): void => {
-    const pending = pendingTakeover.get(message.requestId);
+    const pending = takePending(pendingTakeover, message.requestId);
     if (!pending) return;
-    pendingTakeover.delete(message.requestId);
     if (!message.ok) {
       pending.reject(
         createSessionResidentError(message.code ?? "sessionResidentTakeoverRejected", message.error),
@@ -218,9 +223,8 @@ export function createSessionResidentBridge(
   };
 
   const handleReleaseResult = (message: SessionResidentReleaseResultMessage): void => {
-    const pending = pendingRelease.get(message.requestId);
+    const pending = takePending(pendingRelease, message.requestId);
     if (!pending) return;
-    pendingRelease.delete(message.requestId);
     if (message.ok) {
       pending.resolve();
       return;
@@ -231,9 +235,8 @@ export function createSessionResidentBridge(
   };
 
   const handleResyncResult = (message: SessionResidentResyncResultMessage): void => {
-    const pending = pendingResync.get(message.requestId);
+    const pending = takePending(pendingResync, message.requestId);
     if (!pending) return;
-    pendingResync.delete(message.requestId);
     if (message.ok) {
       pending.resolve(message.result);
       return;
@@ -244,9 +247,8 @@ export function createSessionResidentBridge(
   };
 
   const handleReadResult = (message: SessionResidentReadResultMessage): void => {
-    const pending = pendingRead.get(message.requestId);
+    const pending = takePending(pendingRead, message.requestId);
     if (!pending) return;
-    pendingRead.delete(message.requestId);
     if (!message.ok) {
       pending.reject(
         createSessionResidentError(message.code ?? "sessionResidentReadFailed", message.error),

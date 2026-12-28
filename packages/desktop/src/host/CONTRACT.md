@@ -9,9 +9,10 @@
 - `session-resident/readonly-subscriber.ts` 管理本桥的只读 lease 索引、原观察代的生命周期水位、失联提示和工作区 emitter；不创建额外请求表或本地 Agent 订阅。
 - `session-resident/owner-bridge.ts` 维护 Main 已授予本路由的 owner 对象、操作计数、可信订阅、首帧暂存、退订和整树交接。`owner-types.ts` 区分只读 grant 与可变内部记录；`owner-queries.ts` 只借用原登记表，按白名单分派查询并复核 resync 原连接。
 - `session-resident/utils.ts` 只做工作区目标规范化、可信 carrier 清理与构造、错误转换，不持有状态。身份为 `workspaceIdentity?.trim() || workspacePath`，路径仍用于物理操作；本地驻留查询不接收调用者自带的远端句柄或连接授权。
-- `sessionResidentAgentService.ts` 是每个 attachment 的服务门面。每个 attachment 只保存自己的订阅与本地 grant 绑定，不能借用其他 attachment 的订阅或权限。连接注册、角色校验、端口创建和进程调度不归这两个桥。
+- `sessionResidentAgentService.ts` 是服务公开入口。`sessionResidentAgentServiceFactory.ts` 创建每个 attachment 的服务门面，只保存本端口的订阅与本地 grant 绑定，不能借用其他 attachment 的订阅或权限。`sessionResidentAgentServiceExecution.ts` 实现执行连接的客户端和服务端。
 - `windowHostAttachmentRegistry.ts` 是 Host attachment 的唯一生命周期登记表，负责可信 scope、端口换代、父子 attachment 关联和实例级撤销；它不保存服务业务状态，也不替代 `sessionResidentBridge` 的 lease。
-- `windowRemoteConnectionRegistry.ts` 是 Host 内远端 transport/logical-session 的唯一 owner，负责连接代、workspace scope、重连和释放；它只维护路由事实，不向 Main 或 Renderer 暴露另一份会话业务状态。
+- `windowRemoteConnectionRegistry.ts` 是 Host 内远端逻辑会话的唯一 owner，负责 `remoteSessionId`、工作区绑定、逻辑换代和释放。受管 Source 的物理连接和自动重连由 `sourceServerConnectionManager.ts` 负责；注册表只订阅连接变化，不复制会话业务状态。见[远端 Source 断线重连契约](../../../../docs/specs/remote-source-authority-reconnect.md)。
+- 连接注册、角色校验、端口创建和进程调度不归驻留桥或任务实时桥。
 - `taskRealtimeBridge.ts` 的 `createTaskRealtimeBridgeForHostInit` 只为含 `hostId` 的 `InitLocal` 创建端口；`createTaskRealtimeBridge` 将 `SessionRealtimePort` 接到该 Host 的 parentPort，并提供 `hasPendingWork()`。
 
 ```text
