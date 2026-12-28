@@ -1,6 +1,6 @@
 import type { KeyEvent } from "@mbears/opentui-core";
 import React from "react";
-import { clampIndex } from "./app-input.js";
+import { clampIndex, visibleItemWindow } from "./app-selection-keyboard.js";
 import type { PromptInputEditor } from "./app-input-pane.js";
 import type { DraftAttachment, SlashSelectionState } from "./app-model.js";
 import type { TuiListWorkspacePathSuggestions, TuiWorkspacePathSuggestion } from "./types.js";
@@ -189,24 +189,7 @@ export function visibleFileMentionWindow(
   selectedIndex: number;
   startIndex: number;
 } {
-  if (items.length === 0 || maxVisible <= 0) {
-    return {
-      items: [],
-      selectedIndex: 0,
-      startIndex: 0,
-    };
-  }
-
-  const clampedSelectedIndex = clampIndex(selectedIndex, items.length);
-  const visibleCount = Math.min(maxVisible, items.length);
-  const maxStartIndex = items.length - visibleCount;
-  const startIndex = Math.min(Math.max(0, clampedSelectedIndex - visibleCount + 1), maxStartIndex);
-
-  return {
-    items: items.slice(startIndex, startIndex + visibleCount),
-    selectedIndex: clampedSelectedIndex - startIndex,
-    startIndex,
-  };
+  return visibleItemWindow(items, selectedIndex, maxVisible);
 }
 
 function completeFileMention(

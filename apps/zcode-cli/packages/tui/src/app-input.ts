@@ -7,7 +7,7 @@ import type {
   SlashCommand,
   SlashSelectionState,
 } from "./app-model.js";
-import { clampIndex } from "./app-selection-keyboard.js";
+import { clampIndex, visibleItemWindow } from "./app-selection-keyboard.js";
 import { matchesText } from "./state.js";
 import type {
   TuiClipboardImage,
@@ -66,24 +66,8 @@ export function visibleSlashCommandWindow(
   selectedIndex: number;
   startIndex: number;
 } {
-  if (commands.length === 0 || maxVisible <= 0) {
-    return {
-      commands: [],
-      selectedIndex: 0,
-      startIndex: 0,
-    };
-  }
-
-  const clampedSelectedIndex = clampIndex(selectedIndex, commands.length);
-  const visibleCount = Math.min(maxVisible, commands.length);
-  const maxStartIndex = commands.length - visibleCount;
-  const startIndex = Math.min(Math.max(0, clampedSelectedIndex - visibleCount + 1), maxStartIndex);
-
-  return {
-    commands: commands.slice(startIndex, startIndex + visibleCount),
-    selectedIndex: clampedSelectedIndex - startIndex,
-    startIndex,
-  };
+  const visible = visibleItemWindow(commands, selectedIndex, maxVisible);
+  return { commands: visible.items, selectedIndex: visible.selectedIndex, startIndex: visible.startIndex };
 }
 
 export function modelCommandQuery(draft: string): string | undefined {
@@ -143,24 +127,8 @@ export function visibleModelOptionWindow(
   selectedIndex: number;
   startIndex: number;
 } {
-  if (models.length === 0 || maxVisible <= 0) {
-    return {
-      models: [],
-      selectedIndex: 0,
-      startIndex: 0,
-    };
-  }
-
-  const clampedSelectedIndex = clampIndex(selectedIndex, models.length);
-  const visibleCount = Math.min(maxVisible, models.length);
-  const maxStartIndex = models.length - visibleCount;
-  const startIndex = Math.min(Math.max(0, clampedSelectedIndex - visibleCount + 1), maxStartIndex);
-
-  return {
-    models: models.slice(startIndex, startIndex + visibleCount),
-    selectedIndex: clampedSelectedIndex - startIndex,
-    startIndex,
-  };
+  const visible = visibleItemWindow(models, selectedIndex, maxVisible);
+  return { models: visible.items, selectedIndex: visible.selectedIndex, startIndex: visible.startIndex };
 }
 
 export function effortCommandQuery(draft: string): string | undefined {
@@ -227,24 +195,8 @@ export function visibleEffortOptionWindow(
   selectedIndex: number;
   startIndex: number;
 } {
-  if (efforts.length === 0 || maxVisible <= 0) {
-    return {
-      efforts: [],
-      selectedIndex: 0,
-      startIndex: 0,
-    };
-  }
-
-  const clampedSelectedIndex = clampIndex(selectedIndex, efforts.length);
-  const visibleCount = Math.min(maxVisible, efforts.length);
-  const maxStartIndex = efforts.length - visibleCount;
-  const startIndex = Math.min(Math.max(0, clampedSelectedIndex - visibleCount + 1), maxStartIndex);
-
-  return {
-    efforts: efforts.slice(startIndex, startIndex + visibleCount),
-    selectedIndex: clampedSelectedIndex - startIndex,
-    startIndex,
-  };
+  const visible = visibleItemWindow(efforts, selectedIndex, maxVisible);
+  return { efforts: visible.items, selectedIndex: visible.selectedIndex, startIndex: visible.startIndex };
 }
 
 export function isValidClipboardImage(image: TuiClipboardImage): boolean {

@@ -31,6 +31,8 @@ const h = React.createElement as (
 
 const SIDEBAR_LABEL_WIDTH = 9;
 const SIDEBAR_ROW_VALUE_WIDTH = SIDEBAR_CONTENT_WIDTH - SIDEBAR_LABEL_WIDTH - 1;
+// 修复原因（2026-12-29）：可见条数与剩余条数复用同一上限，进度仍按完整列表计算。
+const SIDEBAR_TODO_ROW_LIMIT = 6;
 const SIDEBAR_TODO_CONTENT_WIDTH = SIDEBAR_CONTENT_WIDTH - 4;
 const SIDEBAR_TEXT_ROW_STYLE = { flexShrink: 0, height: 1, truncate: true, wrapMode: "none" };
 const PRODUCT_NAME = "ZCode";
@@ -286,7 +288,7 @@ function todoLines(props: SidebarProps): React.ReactNode[] {
     return lines;
   }
 
-  for (const [index, todo] of props.todos.slice(0, 6).entries()) {
+  for (const [index, todo] of props.todos.slice(0, SIDEBAR_TODO_ROW_LIMIT).entries()) {
     lines.push(
       textLine(
         `${todoMarker(todo.status)} ${truncateDisplay(todo.content, SIDEBAR_TODO_CONTENT_WIDTH)}`,
@@ -295,9 +297,13 @@ function todoLines(props: SidebarProps): React.ReactNode[] {
       ),
     );
   }
-  if (props.todos.length > 6) {
+  if (props.todos.length > SIDEBAR_TODO_ROW_LIMIT) {
     lines.push(
-      textLine(copy.sidebar.todos.more(props.todos.length - 6), palette.muted, "todo-more"),
+      textLine(
+        copy.sidebar.todos.more(props.todos.length - SIDEBAR_TODO_ROW_LIMIT),
+        palette.muted,
+        "todo-more",
+      ),
     );
   }
   return lines;

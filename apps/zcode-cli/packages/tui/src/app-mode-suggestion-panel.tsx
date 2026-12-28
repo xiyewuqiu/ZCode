@@ -1,5 +1,5 @@
 import React from "react";
-import { clampIndex } from "./app-input.js";
+import { visibleItemWindow } from "./app-selection-keyboard.js";
 import { palette } from "./app-model.js";
 import { displayWidth, truncateDisplay } from "./app-terminal-width.js";
 import type { TuiModeOption } from "./types.js";
@@ -103,24 +103,8 @@ export function visibleModeOptionWindow(
   selectedIndex: number;
   startIndex: number;
 } {
-  if (modes.length === 0 || maxVisible <= 0) {
-    return {
-      modes: [],
-      selectedIndex: 0,
-      startIndex: 0,
-    };
-  }
-
-  const clampedSelectedIndex = clampIndex(selectedIndex, modes.length);
-  const visibleCount = Math.min(maxVisible, modes.length);
-  const maxStartIndex = modes.length - visibleCount;
-  const startIndex = Math.min(Math.max(0, clampedSelectedIndex - visibleCount + 1), maxStartIndex);
-
-  return {
-    modes: modes.slice(startIndex, startIndex + visibleCount),
-    selectedIndex: clampedSelectedIndex - startIndex,
-    startIndex,
-  };
+  const visible = visibleItemWindow(modes, selectedIndex, maxVisible);
+  return { modes: visible.items, selectedIndex: visible.selectedIndex, startIndex: visible.startIndex };
 }
 
 function ModeSuggestionRow({

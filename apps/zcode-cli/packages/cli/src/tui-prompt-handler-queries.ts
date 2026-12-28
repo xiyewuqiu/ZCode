@@ -2,6 +2,7 @@
 // 那组「拿到当前 App 就只读转发」的查询方法拆到本文件；公开面仍从 tui-prompt-handler.ts 导出。
 import type { CommandCenterApp } from "./command-center.js";
 import { listAppEffortOptions } from "./command-center/effort-options.js";
+import { hasSelectableTuiModel } from "./tui-login-state.js";
 import type { TuiPromptHandler } from "./tui-command-state.js";
 import type { TuiSessionMetadata } from "@zcode/tui";
 
@@ -14,7 +15,7 @@ export async function readTuiSessionMetadata(app: CommandCenterApp): Promise<Tui
     thoughtLevel: app.getThoughtLevel?.(),
     modelOptions,
     effortOptions: (await listAppEffortOptions(app)) ?? [],
-    loginRequired: !modelOptions.some((model) => !model.disabledReason),
+    loginRequired: !hasSelectableTuiModel(modelOptions),
   };
 }
 

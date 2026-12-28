@@ -14,6 +14,8 @@ const h = React.createElement as (
   ...children: React.ReactNode[]
 ) => React.ReactElement;
 
+// 修复原因（2026-12-29）：请求行截取和剩余数量必须使用同一展示上限，不能套用事件保留数。
+const API_REQUEST_ROW_LIMIT = 5;
 const SIDEBAR_LABEL_WIDTH = 9;
 const SIDEBAR_ROW_VALUE_WIDTH = SIDEBAR_CONTENT_WIDTH - SIDEBAR_LABEL_WIDTH - 1;
 const COMPACT_IDENTIFIER_PREFIX_LENGTH = 8;
@@ -79,15 +81,15 @@ function apiLines(props: {
     return lines;
   }
 
-  for (const request of props.networkRequests.slice(0, 5)) {
+  for (const request of props.networkRequests.slice(0, API_REQUEST_ROW_LIMIT)) {
     lines.push(
       textLine(formatRequestLine(request, props.copy), requestColor(request), `api-${request.id}`),
     );
   }
-  if (props.networkRequests.length > 5) {
+  if (props.networkRequests.length > API_REQUEST_ROW_LIMIT) {
     lines.push(
       textLine(
-        props.copy.sidebar.api.more(props.networkRequests.length - 5),
+        props.copy.sidebar.api.more(props.networkRequests.length - API_REQUEST_ROW_LIMIT),
         palette.muted,
         "api-more",
       ),

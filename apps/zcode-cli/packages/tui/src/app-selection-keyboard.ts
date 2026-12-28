@@ -48,8 +48,6 @@ export function clampIndex(index: number, length: number): number {
   return Math.max(0, Math.min(index, length - 1));
 }
 
-// selectedIndex is global within the filtered rows, so the rendered
-// slice must follow it instead of always drawing the first page.
 export function visibleSelectionItemWindow(
   items: readonly TuiSelectionItem[],
   selectedIndex: number,
@@ -59,6 +57,16 @@ export function visibleSelectionItemWindow(
   selectedIndex: number;
   startIndex: number;
 } {
+  return visibleItemWindow(items, selectedIndex, maxVisible);
+}
+
+// 修复原因（2026-12-29）：六处候选列表重复计算滚动窗口。统一把过滤后的全局索引换成行内索引，
+// 让高亮和只读预览指向同一项；可见行数仍由各面板决定。
+export function visibleItemWindow<T>(
+  items: readonly T[],
+  selectedIndex: number,
+  maxVisible: number,
+): { items: readonly T[]; selectedIndex: number; startIndex: number } {
   if (items.length === 0 || maxVisible <= 0) {
     return {
       items: [],
