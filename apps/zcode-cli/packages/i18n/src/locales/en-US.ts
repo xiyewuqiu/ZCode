@@ -114,6 +114,14 @@ ${slashCommands}
       failed: "Could not copy selected text.",
       unavailable: "Text clipboard copy is not available in this terminal.",
     },
+    attachment: {
+      readOnly: "Read-only · You can still view this session and new messages.",
+      offline: "Messages may be out of date. Run /reconnect to observe again.",
+      reconnecting: "Reconnecting...",
+      writeDenied: "Read-only service attachment; sending is unavailable.",
+      outcomeUnknown: (commandId) =>
+        `Service outcome unknown (${commandId}). Verify on the original service before sending again.`,
+    },
     effort: {
       disabled: "disabled",
       enabled: "enabled",

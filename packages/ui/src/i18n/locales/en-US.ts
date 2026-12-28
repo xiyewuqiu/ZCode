@@ -599,11 +599,11 @@ const enUS: Record<string, string> = {
     "Delete all unfinished connection records. Previously connected devices are kept.",
   "remote.chooseLater": "Choose later",
   "remote.conversation.unavailable": "Reconnect to continue working.",
-  "remote.conversation.tasksContinue": "Tasks already running on the device will continue.",
+  // 修复原因（2026-12-28）：断线不能保证任务仍在执行。
+  "remote.conversation.tasksContinue": "Reconnect to check the latest task status.",
   "remote.conversation.reconnect": "Reconnect",
-  "remote.conversation.placeholder":
-    "Device disconnected. Reconnect to continue this conversation.",
-  "remote.conversation.sendUnavailable": "Device disconnected. Sending is unavailable.",
+  "remote.conversation.placeholder": "Reconnect to see the latest messages.",
+  "remote.conversation.sendUnavailable": "Messages may be out of date. Sending is unavailable.",
   "remote.conversation.draft": "Unsent draft",
   "remote.status.online": "Connected",
   "remote.status.connecting": "Connecting",
@@ -8215,7 +8215,7 @@ const enUS: Record<string, string> = {
   "chat.sessionAccess.checking": "Checking session access…",
   "chat.sessionAccess.readonly": "This window is read-only. You can take control once the other window is closed and all work has finished.",
   "chat.sessionAccess.viewOnly": "You can only view this session and its updates in this window.",
-  "chat.sessionAccess.backgroundRunning": "Work is still running in the background. Check Activity for progress.",
+  "chat.sessionAccess.backgroundRunning": "Background work is still running.",
   "chat.sessionAccess.takeover": "Take control",
   "chat.sessionAccess.takingOver": "Requesting control…",
   "chat.sessionAccess.ownerBusy":

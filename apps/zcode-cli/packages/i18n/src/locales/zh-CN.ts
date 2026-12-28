@@ -113,6 +113,14 @@ ${slashCommands}
       failed: "无法复制选中文本。",
       unavailable: "当前终端不可用文本剪贴板复制。",
     },
+    attachment: {
+      readOnly: "只读 · 仍可查看当前会话和新消息。",
+      offline: "消息可能不是最新。使用 /reconnect 重新观察。",
+      reconnecting: "正在重新连接...",
+      writeDenied: "只读服务挂接，暂时无法发送。",
+      outcomeUnknown: (commandId) =>
+        `结果未确认（${commandId}）。请先在原服务核实，不要重发。`,
+    },
     effort: {
       disabled: "关闭",
       enabled: "开启",

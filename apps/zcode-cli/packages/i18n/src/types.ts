@@ -22,6 +22,18 @@ export interface TuiCopy {
     /** 审批请求来自主会话之外的会话（例如 CreateSession 建的后台会话）时，面板上方的来源标注。 */
     fromSession(sessionId: string): string;
   };
+  attachment: {
+    /** 只读挂接仍可查看历史和新消息；不提示本机接管或后台任务。 */
+    readOnly: string;
+    /** 断线或换代时旧画面不保证最新；只提示重连和核实，不宣告任务终态。 */
+    offline: string;
+    /** 显式 /reconnect 等待期间不显示模型思考。 */
+    reconnecting: string;
+    /** 只读拒写不是断线，继续观察原会话。 */
+    writeDenied: string;
+    /** 未确认结果保留原编号，提示核实，绝不重发。 */
+    outcomeUnknown(commandId: string): string;
+  };
   copy: {
     copied: string;
     failed: string;
