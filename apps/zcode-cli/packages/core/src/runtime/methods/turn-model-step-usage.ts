@@ -184,6 +184,19 @@ export function latestContextTokens(entries: readonly (RuntimeMessageEntry | und
   return baseline ? (baseline.contextUsageTokens ?? baseline.inputTokens) : 0;
 }
 
+// 修复原因（2026-12-29）：恢复与实时结算重复维护同一套累计公式；只合并已通过实测校验的样本。
+function addCacheHitSample(
+  aggregate: MainTurnCacheHitAggregate,
+  sample: NonNullable<ReturnType<typeof measuredCacheSample>>,
+): MainTurnCacheHitAggregate {
+  return {
+    requestCount: aggregate.requestCount + 1,
+    totalInputTokens: aggregate.totalInputTokens + sample.inputTokens,
+    totalCacheReadTokens: aggregate.totalCacheReadTokens + sample.cacheReadTokens,
+    totalCacheWriteTokens: aggregate.totalCacheWriteTokens + sample.cacheWriteTokens,
+  };
+}
+
 export function mainTurnCacheHitAggregateFromMessages(input: {
   activeMessages: readonly MessageWithParts[];
   persistedMessages: readonly MessageWithParts[];
@@ -203,15 +216,7 @@ export function mainTurnCacheHitAggregateFromMessages(input: {
       // activeMessages 是 provider/context projection，Compact preserved usage
       // 可能已被清零。active IDs 只决定分支成员，cache aggregate 必须读取持久化原始 tokens。
       const sample = measuredCacheSample(message.info.tokens);
-      if (!sample) return aggregate;
-      const { inputTokens, cacheReadTokens, cacheWriteTokens } = sample;
-
-      return {
-        requestCount: aggregate.requestCount + 1,
-        totalInputTokens: aggregate.totalInputTokens + inputTokens,
-        totalCacheReadTokens: aggregate.totalCacheReadTokens + cacheReadTokens,
-        totalCacheWriteTokens: aggregate.totalCacheWriteTokens + cacheWriteTokens,
-      };
+      return sample ? addCacheHitSample(aggregate, sample) : aggregate;
     },
     {
       requestCount: 0,
@@ -244,13 +249,7 @@ export function recordMainTurnCacheHitUsage(
   if (!sample) return undefined;
   const { inputTokens, cacheReadTokens, cacheWriteTokens } = sample;
 
-  runtime.mainTurnCacheHitAggregate = {
-    requestCount: runtime.mainTurnCacheHitAggregate.requestCount + 1,
-    totalInputTokens: runtime.mainTurnCacheHitAggregate.totalInputTokens + inputTokens,
-    totalCacheReadTokens: runtime.mainTurnCacheHitAggregate.totalCacheReadTokens + cacheReadTokens,
-    totalCacheWriteTokens:
-      runtime.mainTurnCacheHitAggregate.totalCacheWriteTokens + cacheWriteTokens,
-  };
+  runtime.mainTurnCacheHitAggregate = addCacheHitSample(runtime.mainTurnCacheHitAggregate, sample);
 
   const aggregate = runtime.mainTurnCacheHitAggregate;
   return {
