@@ -11,6 +11,7 @@ import {
 import { reportedTokenCount } from "../../agent/message-history-usage.js";
 import { modelMessageContentToText } from "../deps.js";
 import { isToolOutputError } from "../../tool/executor/errors.js";
+import { isEmptyToolName } from "../../tool/executor/live-entry-resolution.js";
 import {
   createRuntimeToolResultEntry,
   systemReminderAttachmentEntry,
@@ -194,7 +195,8 @@ export function toolBatchModelEntries(
     if (options.toolCallById && (!call || call.name !== result.toolName)) continue;
     seen.add(result.toolCallId);
     acceptedResults.push(result);
-    const tool = options.registry.get(result.toolName);
+    // 修复原因（2026-12-28）：空名失败已在执行器定稿，结算不能为查预算或批次提示重新查表。
+    const tool = isEmptyToolName(result.toolName) ? undefined : options.registry.get(result.toolName);
     toolResults.push(
       createRuntimeToolResultEntry(
         result.toolCallId,

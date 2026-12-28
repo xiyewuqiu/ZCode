@@ -297,6 +297,8 @@ describe("trackBackgroundTask 终态残留复位（单元级）", () => {
       resultText: "旧产物",
       parentToolCallId: "call-create-origin",
     });
+    const originalTime = startedAt.getTime();
+    startedAt.setTime(0);
 
     const tracker = new BackgroundTaskTracker(deps);
     const toolCall: ExecutableToolCall = {
@@ -321,7 +323,12 @@ describe("trackBackgroundTask 终态残留复位（单元级）", () => {
     expect(rearmed?.resultText).toBeUndefined();
     // 身份面保留：parentToolCallId/startedAt 维持 existing，不换成本次重臂的描述子。
     expect(rearmed?.parentToolCallId).toBe("call-create-origin");
-    expect(rearmed?.startedAt).toBe(startedAt);
+    // 修复原因（2026-12-28）：registry 的日期 getter 每次返回副本，身份锚点是毫秒值而非 Date 引用。
+    const borrowed = rearmed!.startedAt;
+    expect(borrowed).toStrictEqual(new Date(originalTime));
+    expect(borrowed).not.toBe(startedAt);
+    borrowed.setTime(0);
+    expect(registry.get("dwfrun-relive")?.startedAt.getTime()).toBe(originalTime);
 
     // 二次结算的终态通知必须送达：修复前 notified:true 残留让 claim 拒收、通知被吞。
     settleTerminal({

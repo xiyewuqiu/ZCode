@@ -192,15 +192,10 @@ export async function executeToolCall(
     ? { ...admission.call, input: structuredClone(admission.call.input) }
     : admission.call;
   const totalStartedAt = Date.now();
-  const entry = isEmptyToolName(toolCall.name) ? undefined : deps.registry.get(toolCall.name);
-  const canonicalToolCall =
-    entry && toolCall.name !== entry.metadata.name
-      ? { ...toolCall, name: entry.metadata.name }
-      : toolCall;
-  // 隐私与基数边界：未注册工具名来自模型输出，不能假定是受控枚举。
-  // 业务错误仍保留真实名称供模型自修复，远端 Trace 统一落入固定 unknown 桶。
-  const telemetryToolCall = entry ? canonicalToolCall : { ...toolCall, name: "unknown" };
-  return runToolCallWithTelemetry(deps, telemetryToolCall, options, (telemetry) =>
+  const entry = deps.agentTelemetry && !isEmptyToolName(toolCall.name)
+    ? deps.registry.get(toolCall.name)
+    : undefined;
+  return runToolCallWithTelemetry(deps, toolCall.id, entry, options?.signal, (telemetry) =>
     executeToolCallImpl(deps, backgroundTasks, toolCall, ticket, totalStartedAt, options, telemetry),
   );
 }
@@ -264,7 +259,8 @@ async function executeToolCallImpl(
     // 修复原因：非空的未知工具名只发 `Tool not found: X` 时没有 tool_use_error 包装。
     // MCP 工具附上所属 server 的状态（仍在连接时指向 WaitForMcpServers），模型据此决定等待还是放弃；
     // 其他后缀（Grep/Glob、未注册的内置工具、大小写）见 docs/model-tool-call-validation.md「未知工具的后缀」。
-    const reason = deps.describeUnavailableTool?.(toolCall.name, model) ?? "";
+    // 修复原因（2026-12-28）：候选提示会枚举目录或探测 MCP。空名没有可纠正的目标，不能间接查表。
+    const reason = emptyToolName ? "" : (deps.describeUnavailableTool?.(toolCall.name, model) ?? "");
     result.modelContent = `<tool_use_error>Error: No such tool available: ${toolCall.name}${reason}</tool_use_error>`;
     // registry miss 发生在 handler/ToolCallStarted 之前；旧代码只把失败
     // 返回给 provider，没有发布 ToolCallError，V4 tool row 因而永久停在 inputStreaming。

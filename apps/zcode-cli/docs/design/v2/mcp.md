@@ -238,7 +238,8 @@ This keeps unknown remote behavior visible to permission review. A later version
 - `selectMcpTools` 是注册和实时搜索的共同筛选入口；官方 CUA 的原名、规范名或已验证的 provider 别名任一命中禁用规则都排除工具。别名不得单独赋权。会话配置发布后，即使工具描述字节不变，官方身份改变也要让下一正常 step 更新注册表、别名和权限组。
 - `visibility` 仍由 `resolveMcpToolVisibility` 决定。仅 App 可见的工具保留宿主元数据，但模型直接点名（含本步晚到工具）不得触发连接等待、审批或调用。已发出的模型请求不改写，实时 ToolSearch 以最新视图为准。
 - 以 `McpSession` 的当前配置和 adapter 内存快照为准；[动态目录合同](../../../../../docs/mcp-async-tool-catalog-cache.md#工具调用)规定真实路由与执行约束复核。已审批时发现收窄，当前调用失败，不自动换工具、补授权或重试；不改变 App 独立审批和连接绑定。
-- 回归：`packages/core/tests/mcp/permission-catalog.test.ts` 用真实执行器与可控目录覆盖仅 App、审批中收窄、同名路由替换、正常描述刷新、官方身份撤回及恢复、别名禁用。静态场景不代替运行结果。
+- 修复原因（2026-12-28）：等连接结束才记录配置键会把同名新配置当作原目标。普通注册和本步晚到工具都以各自投影时的目标 `mcpConfigKey` 和官方身份为准，等连接前后、审批结束均须匹配；同名同描述换配置也由下一正常 step 重建注册。已知当前路由改为仅 App 可见时，不发起连接等待或重新授权。
+- 回归：`packages/core/tests/mcp/permission-catalog.test.ts` 用真实执行器与可控目录覆盖仅 App、审批中收窄、同名路由替换、正常描述刷新、官方身份撤回及恢复、别名禁用，以及别名审批中撤回身份、同名换配置和等价配置重发。静态场景不代替运行结果。
 
 MCP result content uses the same provider-neutral model content path as built-in tools:
 

@@ -1,6 +1,6 @@
 # ZCode 桌面 Agent 平台演进规格（jcode 对照 + 可执行路线）
 
-> 状态：分项实施中（Wave 3.7，2026-12-28）。本文维护跨模块目标、里程碑与验收边界；具体规则见[分项规格索引](./README.md)，静态证据及未覆盖项见[规格与实现复核](../reports/spec-implementation-review.md)。
+> 状态：中央执行与多端接入分项实施中（Wave 3.8），未取得覆盖本轮工作树的 Verify 或实机验收结论。本文维护跨模块目标、里程碑与验收边界；专题规则与基线口径见[分项规格索引](./README.md)，逐项静态证据和缺口见[规格与实现复核](../reports/spec-implementation-review.md)。
 > §1–3 是立项时的对照与问题，§4 是目标，§5–7 区分已接入的源码和待验收项；不据此宣称运行通过或已发布。
 > 状态标记：`已接入` 只表示当前检出源码已有入口或接线；`目标` 表示合同仍待验收；`⛔ 已退役` 只表示旧路径不再是当前实现。源码入口、历史记录和场景表都不能替代 Verify 或实机验收。
 > 目标：把二开 ZCode 做成**最统一的桌面 Agent 开发环境**——单一会话权威、单一管理入口、
@@ -210,8 +210,14 @@ CLI 路径相对 `apps/zcode-cli/packages/core/src/`。以下描述已有实现�
 - **唯一事实源**：child 会话自己的 todo 列表，即 `SessionStorePort.readTodos({ sessionID })`；
   不新增第二套任务/车道存储。runner 通过新端口 `readChildSessionTodos` 读取，装配方
   （`runtime/methods/subagent.ts`）把它接到父 runtime 的 `sessionStore`。
-- **时机**：`finalizeBackgroundCompletion` / `finalizeBackgroundFailure` 认领终态之前读取，
-  失败只记 `warn` 并退回「无车道快照」；读取不阻塞认领与通知入队的同步顺序。
+- **时机**：[后台收尾](../../apps/zcode-cli/packages/core/src/subagent/runner-settlement.ts)的完成和失败分支均先为原登记认领报告写权，再等待读取子会话 Todo；读取失败只记 `warn` 并省略快照。写权认领不是终态提交，等待期间不得借用同号后继的登记。
+
+  ```text
+  原登记认领报告写权 → 读取 Todo → 写入并核对报告 → 复核原登记
+    → 提交终态 → 同步尝试父队列通知 → 发布终态事件
+  ```
+
+  终态提交和尝试通知之间不得 `await`。登记换代、报告不可读与通知失败的边界见[团队收尾](./agent-team-runtime.md)及[成员等待](./subagent-await-members.md)。
 - **通知形状**：`<task-notification>` 内新增 `<todo-progress completed="N" total="M">`，
   未完成项按 `- [in_progress|pending] 内容` 列出（最多 10 条、单条 120 字，超出记
   `<omitted>` 条数）。`completion-notification.ts` 把 `<result>` 正文连同截断提示限制在 4000 个字符内。

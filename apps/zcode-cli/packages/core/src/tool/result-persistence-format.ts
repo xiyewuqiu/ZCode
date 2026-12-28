@@ -33,17 +33,28 @@ export function normalizeToolResultBudgetValue(value: number | undefined): numbe
  * 推导沿用仓库既有的估算除数（`ESTIMATED_TOKEN_CHAR_DIVISOR`），默认阈值因此与既有字节预算同源，
  * 不再新增第二个阈值口径；`0` 表示显式关闭守卫（退回旧的截断行为）。
  */
-export function resolveToolResultTokenBudget(budget: ToolResultTokenBudget): number {
+export function resolveToolResultTokenBudgetWithSource(budget: ToolResultTokenBudget): {
+  tokens: number;
+  source: "tool" | "environment" | "bytes";
+} {
   const explicit = normalizeToolResultBudgetValue(budget.maxModelTokens);
-  if (explicit !== undefined) return explicit;
+  if (explicit !== undefined) return { tokens: explicit, source: "tool" };
 
   const configuredRaw = process.env[TOOL_RESULT_MAX_TOKENS_ENV]?.trim();
   const configured = configuredRaw && /^\d+$/.test(configuredRaw)
     ? normalizeToolResultBudgetValue(Number(configuredRaw))
     : undefined;
-  if (configured !== undefined) return configured;
+  if (configured !== undefined) return { tokens: configured, source: "environment" };
 
-  return Math.ceil(Math.max(0, budget.maxModelBytes) / ESTIMATED_TOKEN_CHAR_DIVISOR);
+  return {
+    tokens: Math.ceil(Math.max(0, budget.maxModelBytes) / ESTIMATED_TOKEN_CHAR_DIVISOR),
+    source: "bytes",
+  };
+}
+
+// 修复原因（2026-12-28）：相同数值可来自显式限额或字节推导，不能按数值猜测预算来源。
+export function resolveToolResultTokenBudget(budget: ToolResultTokenBudget): number {
+  return resolveToolResultTokenBudgetWithSource(budget).tokens;
 }
 
 /** 结果文本的 token 估算；与上下文预估共用一个估算器，避免第二套口径。 */

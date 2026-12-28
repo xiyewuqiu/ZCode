@@ -1,5 +1,6 @@
 import {
   CoreErrorType,
+  TOOL_SEARCH_NAME,
   createCoreError,
   traceContextToLogContext,
   type ModelMessageContent,
@@ -14,7 +15,7 @@ import {
   estimateToolResultTokens,
   formatGenericPersistedOutputContent,
   formatToolResultOverBudgetMessage,
-  resolveToolResultTokenBudget,
+  resolveToolResultTokenBudgetWithSource,
 } from "../result-persistence-format.js";
 import {
   fitContentWithSuffix,
@@ -81,13 +82,27 @@ export async function serializeOutput(
   // Wave 0.4（docs/specs/desktop-agent-evolution.md §5）：单条结果的 token 预算。预算只在「结果
   // 要么整段、要么截断进上下文」时决定拒收；落盘成功（artifact 的 <persisted-output> 预览）与工具自己已经定界的投影
   //（isModelContentBounded / 工具引用 / 官方 CUA 帧）仍可保留各自投影，但不能跳过统一 token guard。
-  const resultTokenBudget = resolveToolResultTokenBudget({
+  const { tokens: resultTokenBudget, source } = resolveToolResultTokenBudgetWithSource({
     // 与真正生效的字节阈值同源（maxModelBytes 会先被 maxInlineBytes 夹住），
     // 否则两个上限会按不同基数推导出互相矛盾的阈值。
     maxModelBytes,
     maxModelTokens: effectiveBudget.maxModelTokens,
   });
-  const estimatedResultTokens = estimateToolResultTokens(content);
+  const bounded = entry.isModelContentBounded?.(output) === true;
+  const referenceProjection = bounded
+    ? undefined
+    : projectToolReferenceContent(
+        modelContent,
+        maxModelBytes,
+        effectiveBudget.preview?.direction ?? "head",
+      );
+  // 修复原因（2026-12-28）：仅 ToolSearch 的默认字节预算约束裁剪后的正文，误计引用名会
+  // 跳过 PostToolUse 与 completed 写入。显式或环境上限仍核算原始完整内容，包括纯引用。
+  const budgetContent =
+    source === "bytes" && entry.metadata.name === TOOL_SEARCH_NAME && referenceProjection
+      ? referenceProjection.budgetText
+      : content;
+  const estimatedResultTokens = estimateToolResultTokens(budgetContent);
   const exceedsResultTokenBudget =
     resultTokenBudget > 0 && estimatedResultTokens > resultTokenBudget;
   // 修复原因：原来这里把超预算结果截成 maxModelBytes 的前缀，只加一行 suffix。调用方照样付了前缀的
@@ -128,7 +143,7 @@ export async function serializeOutput(
       },
     );
   };
-  if (entry.isModelContentBounded?.(output) === true) {
+  if (bounded) {
     // 修复原因（2026-12-27）：工具的 head/tail 定界只证明内容已经做过有意投影，不能把
     // `isModelContentBounded` 当成 token 预算豁免；否则同一条结果会绕过统一 guard，留下成功但超预算的历史。
     if (exceedsResultTokenBudget) throwOverBudgetResult();
@@ -144,16 +159,10 @@ export async function serializeOutput(
       artifactPath,
     };
   }
-  const referenceProjection = projectToolReferenceContent(
-    modelContent,
-    maxModelBytes,
-    effectiveBudget.preview?.direction ?? "head",
-  );
   if (referenceProjection) {
-    // tool_reference 只保证引用块与文本的结构，不免除同一条结果的 token 预算。
     if (exceedsResultTokenBudget) throwOverBudgetResult();
     return {
-      ...referenceProjection,
+      ...referenceProjection.serialization,
       originalBytes,
       budgetStrategy: effectiveBudget.strategy,
       artifactPath,

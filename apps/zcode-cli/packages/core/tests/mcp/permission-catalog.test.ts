@@ -8,7 +8,7 @@ import {
   ZCODE_CUA_PLUGIN_AUTHORITY_ENV_KEY,
   ZCODE_PLUGIN_ID_ENV_KEY,
 } from "@zcode/shared";
-import { createRuntime, mcpStatus, messagesText, stdioServer, tool, toolNames } from "../mcp-runtime-fixture.js";
+import { createRuntime, deferred, mcpStatus, messagesText, stdioServer, tool, toolNames } from "../mcp-runtime-fixture.js";
 
 const lookupName = "mcp__local__lookup";
 const lookup = { ...tool("local", "lookup"), name: lookupName };
@@ -21,9 +21,9 @@ function call(name: string, input: Record<string, unknown> = { intent: "Look up 
   return { text: "", finishReason: "tool-calls", usage: {}, toolCalls: [{ id: "lookup", name, input }] };
 }
 
-it.each(["registered", "late"])("blocks a model naming an app-only tool before approval: %s", async (phase) => {
+it.each(["registered", "late", "narrowed"])("blocks a model naming an app-only tool before approval: %s", async (phase) => {
   const hidden = connected({ ...lookup, visibility: ["app"] });
-  const snapshot = { local: phase === "registered" ? hidden : connected() };
+  const snapshot = { local: phase === "registered" ? hidden : phase === "late" ? connected() : connected(lookup) };
   const requestPermission = vi.fn(async () => ({ decision: "allow" as const }));
   const callTool = vi.fn(async () => ({ content: [] }));
   const waitForServer = vi.fn(async () => ({ timedOut: false }));
@@ -40,7 +40,7 @@ it.each(["registered", "late"])("blocks a model naming an app-only tool before a
   });
   try {
     await runtime.executeTurn("lookup");
-    expect(toolNames(requests[0])).not.toContain(lookupName);
+    expect(toolNames(requests[0]).includes(lookupName)).toBe(phase === "narrowed");
     expect(messagesText(requests[1])).toContain("MCP tool is unavailable");
     expect(waitForServer).not.toHaveBeenCalled();
     expect(requestPermission).not.toHaveBeenCalled();
@@ -104,7 +104,71 @@ it("does not transfer the registered route to a different live tool with the sam
   }
 });
 
-it.each(["authority", "approval", "alias"])("keeps official CUA admission aligned with the live catalog: %s", async (scenario) => {
+// 修复原因（2026-12-28）：工具字节完全相同也不能把在途调用交给改过启动参数的 server。
+it.each([
+  { phase: "before-wait", waits: 0, approvals: 0, calls: 0 },
+  { phase: "waiting", waits: 1, approvals: 0, calls: 0 },
+  { phase: "late-waiting", waits: 1, approvals: 0, calls: 0 },
+  { phase: "approval", waits: 1, approvals: 1, calls: 0 },
+  { phase: "equivalent", waits: 1, approvals: 1, calls: 1 },
+  { phase: "unrelated", waits: 1, approvals: 1, calls: 1 },
+])("keeps the projected MCP configuration through $phase", async ({ phase, waits, approvals, calls }) => {
+  const snapshot = { local: phase === "late-waiting" ? connected() : connected(lookup) };
+  let config: McpConfigurationSnapshot = { enabled: true, servers: { local: stdioServer() } };
+  let notify = () => {};
+  const publish = () => {
+    const local = phase === "equivalent" ? stdioServer({ timeoutMs: undefined }) : stdioServer({ args: ["next.js"] });
+    config = {
+      enabled: true,
+      servers: phase === "unrelated" ? { ...config.servers, other: stdioServer() } : { local },
+    };
+    notify();
+  };
+  const waitForServer = vi.fn(async () => {
+    if (phase === "waiting" || phase === "late-waiting") publish();
+    return { timedOut: false };
+  });
+  const requestPermission = vi.fn(async () => {
+    if (phase === "approval" || phase === "equivalent" || phase === "unrelated") publish();
+    return { decision: "allow" as const };
+  });
+  const callTool = vi.fn(async () => ({ content: [{ type: "text", text: "record found" }] }));
+  const { runtime, requests } = createRuntime({
+    label: `config-${phase}`,
+    snapshot,
+    mcpPort: { callTool, waitForServer },
+    permissionBroker: { requestPermission },
+    mcpConfigurationSource: {
+      getSnapshot: () => config,
+      subscribe(listener) {
+        notify = listener;
+        return () => {};
+      },
+      close() {},
+    },
+    respond: (_request, index) => {
+      if (index !== 0) return;
+      if (phase === "before-wait") publish();
+      if (phase === "late-waiting") snapshot.local = connected(lookup);
+      return call(lookupName);
+    },
+  });
+  try {
+    await runtime.executeTurn("lookup");
+    expect(toolNames(requests[0]).includes(lookupName)).toBe(phase !== "late-waiting");
+    expect(waitForServer).toHaveBeenCalledTimes(waits);
+    expect(requestPermission).toHaveBeenCalledTimes(approvals);
+    expect(callTool).toHaveBeenCalledTimes(calls);
+    expect(messagesText(requests[1])).toContain(calls ? "record found" : "MCP tool is unavailable");
+    // 下一正常请求必须已重新绑定；不能只拒绝旧调用，却永久保留失效的 resolver。
+    const next = runtime.getToolRegistry().get(lookupName)!;
+    await expect(next.resolveForExecution!({})).resolves.toMatchObject({ status: "ready" });
+  } finally {
+    runtime.beginShutdown();
+  }
+});
+
+it.each(["authority", "approval", "alias-approval", "alias"])("keeps official CUA admission aligned with the live catalog: %s", async (scenario) => {
   const server = ZCODE_CUA_OFFICIAL_MCP_NAMESPACE_NAME;
   const authority = "fixture-authority";
   const canonical = "mcp__computer-use__lookup";
@@ -133,8 +197,12 @@ it.each(["authority", "approval", "alias"])("keeps official CUA admission aligne
     config = { ...config, trustedOfficialCuaServerNames: [] };
     notify();
   };
+  const approvalName = scenario === "approval" ? canonical : scenario === "alias-approval" ? alias : undefined;
+  const requested = deferred<void>();
+  const approved = deferred<void>();
   const requestPermission = vi.fn(async () => {
-    revoke();
+    requested.resolve(undefined);
+    await approved.promise;
     return { decision: "allow" as const };
   });
   const callTool = vi.fn(async () => ({ content: [] }));
@@ -155,17 +223,28 @@ it.each(["authority", "approval", "alias"])("keeps official CUA admission aligne
     },
     respond: (_request, index) => {
       if (index !== 0) return;
-      if (scenario === "approval") return call(canonical);
+      if (approvalName) return call(approvalName);
       if (scenario === "alias") return call("ToolSearch", { query: description, max_results: 5 });
     },
   });
   try {
-    await runtime.executeTurn("first");
+    const turn = runtime.executeTurn("first");
+    if (approvalName) {
+      // 修复原因（2026-12-28）：用真实待决审批隔开别名解析和身份撤销，不靠计时器猜测执行顺序。
+      await Promise.race([requested.promise, turn]);
+      revoke();
+    }
+    approved.resolve(undefined);
+    await turn;
     const registry = runtime.getToolRegistry();
-    if (scenario === "approval") {
+    if (approvalName) {
       expect(requestPermission).toHaveBeenCalledOnce();
       expect(callTool).not.toHaveBeenCalled();
       expect(messagesText(requests[1])).toContain("MCP tool is unavailable");
+      expect(registry.get(alias)).toBeUndefined();
+      expect(registry.get(canonical)).toBeUndefined();
+      expect(registry.get(original)).toBeDefined();
+      expect(registry.get(original)?.permissionCapabilityGroup).toBeUndefined();
       return;
     }
     if (scenario === "alias") {

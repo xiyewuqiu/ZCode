@@ -49,7 +49,17 @@ FileTouchIndex / FileTouchExchange ───── 唯一实际文件读写冲�
 coordinator scope + taskId + agentId + childSessionId + executionId + registration token
 ```
 
-旧代的 token、child registry、sink、取消、报告写权或事件不能命中新登记。删除后即使 taskId、agentId、executionId 等业务字段重用，旧句柄仍然失效。续接产生新 `executionId` 和新控制凭据，不继承旧消息入口、旧终态或旧通知；只有 runner 已验证的紧邻冷恢复原件可以回滚原登记事实。
+旧代的 token、child registry、sink、取消、报告写权或事件不能命中新登记。删除后即使 taskId、agentId、executionId 等业务字段重用，旧句柄仍然失效。续接产生新 `executionId` 和新控制凭据，不继承旧消息入口、旧终态或旧通知；准备失败只允许 runner 经 registry 验证的紧邻冷热续接原件回滚。
+
+```text
+AT04 登记换代 → registry 释放旧 waiter → 前台 run 可先拒绝
+              → 旧 child 在入队点复核失败 → 返回失败回执 → child 排空并释放占用
+热续接登记 → standalone 持有 child，拒绝占用 → 恢复原终态事实，换发登记 token
+```
+
+- AT04 分别核验前台结果和 child 回执，不能用前台拒绝推断 child 已排空。原登记有效时只入队一次；换代后旧回信不得入队、假报成功或重新登记覆盖后继。
+- standalone 拒绝热续接时原错上抛，不再次运行模型或释放他人的占用。任务全部业务字段（含执行 ID、时间、报告）不变；registry 的私有登记 symbol 必须更新，旧凭据不可复用。
+- 借用同一 Hook runner 的各 runtime 只用本实例的规范 `SessionId` 读取邮箱并原样投影正文；关闭旧实例不再读取其邮箱，也不影响当前实例和原有 Hook。
 
 ## 3. Agent Team 投影
 

@@ -449,6 +449,7 @@ Phase 3：
 - `UserPromptSubmit continue:false` 在写入用户消息和发起模型请求前阻断。
 - `UserPromptSubmit` / `SessionStart` 的 `additionalContext` 会进入下一次模型请求。
 - startup、`UserPromptSubmit`、`Stop` 的上下文在冷恢复前后逐字不变，位置不变；每个来源都返回同一段静态文本时（内置 design 插件），冷恢复后的每次请求与热态逐字相同。
+  `runtime-lifecycle-hook-context.test.ts` 在两种 MCS 设置下使用相同工作目录和 sessionId，对照热态 `startup` 与冷态 `startup → resume`。两组独立 SQLite 投影必须各自使用独立的 [journal 根目录](../../../../../docs/specs/session-journal-persistence.md)；冷态重开复用自己的库与日志，不能读取热态的记录或跳过水位检查。
 - resume 的上下文写在下一轮 prompt 之前；resume 后不发消息不写；多次 resume 不重复；下一轮是通知轮时写在通知之后。
 - 带工具调用的一轮只写一份 `UserPromptSubmit` 上下文。
 - startup / resume / fork 的正文与历史里最近一份 SessionStart 上下文相同时不写；不同时写入；重开后 rewind 切掉最近那一份时照常写入。

@@ -248,6 +248,8 @@ export abstract class SessionResidentHubRouting {
         }
       }
       if (this.hostsById.get(hostId) !== host || host.retiring) return false;
+      // 修复原因（2026-12-28）：撤销探测可同步进入退出屏障。只拦尚未投递的卸载，不截断退订和收尾。
+      if (this.registryFrozenForShutdown && message.type === SessionResidentMessageTypes.OwnerTakeoverRequest) return false;
       if (!this.pendingOwnerSubscribes.has(requestId) && !this.pendingOwnerUnsubscribes.has(requestId) &&
           !this.pendingOwnerReads.has(requestId) && !this.pendingOwnerResyncs.has(requestId) &&
           !this.pendingTakeovers.has(requestId)) return false;
@@ -467,6 +469,11 @@ export abstract class SessionResidentHubRouting {
     const origin = this.hostsById.get(originHostId);
     if (!origin) return;
     const generation = origin.windowGeneration;
+    // 修复原因（2026-12-28）：接管和冷开都能签发写代。先由入口合并在途重投，再按同一退出边界拒绝新请求。
+    const rejectClosing = () => this.replyTakeoverError(
+      message.requestId, originHostId, "Execution is closing", SESSION_RESIDENT_ERROR_CODES.hostUnavailable,
+    );
+    if (this.registryFrozenForShutdown) return rejectClosing();
     if (origin.detached || origin.retiring || origin.changingWindow) {
       this.replyTakeoverError(message.requestId, originHostId, "Subscriber window closed",
         SESSION_RESIDENT_ERROR_CODES.hostUnavailable);
@@ -525,6 +532,7 @@ export abstract class SessionResidentHubRouting {
     const currentTree = this.ownerTree(record);
     // 回查运行租约会进入其它组件。回来时必须仍是原请求端、原树和原代，不能覆盖重入的胜者。
     if (this.hostsById.get(originHostId) !== origin || origin.windowGeneration !== generation) return;
+    if (this.registryFrozenForShutdown) return rejectClosing();
     if (origin.detached || origin.retiring || this.sessions.get(message.sessionId) !== record ||
         !matchesWorkspace(record, message) || this.findPendingTakeoverForSession(record.sessionId) ||
         currentTree.size !== tree.size || [...currentTree].some((node) => !tree.has(node))) {
@@ -575,7 +583,9 @@ export abstract class SessionResidentHubRouting {
       if (!pending) return;
       this.pendingTakeovers.delete(ownerRequestId);
       this.withRoute(ownerHost, () => {
-        if (!pending.originGone) this.replyTakeoverError(
+        if (pending.originGone) return;
+        if (this.registryFrozenForShutdown) return rejectClosing();
+        this.replyTakeoverError(
           message.requestId, originHostId, "Session owner host is unavailable",
           SESSION_RESIDENT_ERROR_CODES.ownerUnavailable,
         );
@@ -596,6 +606,15 @@ export abstract class SessionResidentHubRouting {
   ): void {
     const pending = this.pendingTakeovers.get(message.requestId);
     if (!pending || pending.ownerHostId !== sourceHostId) return;
+    const record = this.sessions.get(pending.sessionId);
+    const sameOwner = record !== undefined && record.ownerHostId === pending.ownerHostId &&
+      record.writeOwner.leaseId === pending.writeLeaseId && record.workspaceKey === pending.workspaceKey;
+    if (message.ok && sameOwner && this.registryFrozenForShutdown) {
+      // 修复原因（2026-12-28）：卸载成功不可逆，但退出已冻结授权。让摘树逻辑连同原握手一起
+      // 结算，不能先删 pending 丢掉请求方，也不能复活旧主或向正在关闭的窗口签发新写代。
+      this.retireOwnerTree(record, "owner-unavailable", "Execution is closing");
+      return;
+    }
     this.pendingTakeovers.delete(message.requestId);
     const requester = this.hostsById.get(pending.originHostId);
     const origin = !pending.originGone && requester && !requester.detached &&
@@ -617,13 +636,7 @@ export abstract class SessionResidentHubRouting {
       });
       return;
     }
-    const record = this.sessions.get(pending.sessionId);
-    if (
-      !record ||
-      record.ownerHostId !== pending.ownerHostId ||
-      record.writeOwner.leaseId !== pending.writeLeaseId ||
-      record.workspaceKey !== pending.workspaceKey
-    ) {
+    if (!sameOwner) {
       // 握手期间归属已变：owner 已撤销本地写能力（ok），失败关闭不制造重复 owner。
       if (origin) {
         this.replyTakeoverError(

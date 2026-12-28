@@ -30,8 +30,10 @@ import { collectToolSearchHistory } from "../../tool/search/history.js";
 import { sanitizeMcpDiagnostic } from "../../tool/search/mcp-diagnostics.js";
 import type { RegularTurnLoopState } from "./turn-loop-state.js";
 import type { ToolSearchExecutionContext, WaitForMcpServersOutput } from "@zcode/contracts";
+import { createHash } from "node:crypto";
 import {
   WAIT_FOR_MCP_SERVERS_TOOL_NAME,
+  mcpConfigKey,
   resolveMcpToolVisibility,
   type McpToolDefinition,
   type McpServerToolSnapshot,
@@ -130,15 +132,21 @@ export async function initializeMcp(
     .map((tool) => tool.name)
     .filter((name) => !admitted.has(name));
   if (deniedTools.length) this.mcpServerStatusFacts.deniedTools = deniedTools;
-  // 修复原因（2026-12-28）：同一份描述可在官方与普通身份间切换，权限组和别名不能只按工具字节复用。
-  const signature = JSON.stringify([...officialCuaServerNames].sort()) + "\n" + mcpToolsSignature(view.tools);
+  // 修复原因（2026-12-28）：同名同描述换配置也要重建 resolver；只把有工具的配置身份摘要并入原签名，不保存环境变量明文。
+  const names = [...new Set(view.tools.map((tool) => tool.serverName))].sort();
+  const bindings = names.map((name) => [name, view.configuration.servers?.[name], officialCuaServerNames.has(name)]);
+  const signature = createHash("sha256")
+    .update(mcpConfigKey(bindings))
+    .update("\n")
+    .update(mcpToolsSignature(view.tools))
+    .digest("hex");
   if (signature === this.mcpToolsSignature) return view;
   for (const name of this.registeredMcpToolNames ?? []) this.registry.unregister(name);
   this.registeredMcpToolNames = registerMcpTools(
     this.registry,
     port,
     view.tools,
-    mcpToolRegistration(this, session, officialCuaServerNames),
+    mcpToolRegistration(this, session, view.configuration, officialCuaServerNames),
   );
   for (const name of this.registeredMcpToolNames) {
     const serverName = this.registry.get(name)?.metadata.mcpPresentation?.serverName;
@@ -190,6 +198,7 @@ function computeMcpServerStatusFacts(
 function mcpToolRegistration(
   runtime: AgentRuntimeInternal,
   session: McpSession,
+  registeredConfiguration: McpSessionView["configuration"],
   officialCuaServerNames: ReadonlySet<string>,
 ) {
   return {
@@ -198,14 +207,19 @@ function mcpToolRegistration(
     officialCuaServerNames,
     pluginIdByServerName: buildPluginIdByServerName(runtime.config.pluginReferenceCatalog),
     resolveLiveDescriptor: (descriptor: McpToolDefinition, signal?: AbortSignal) =>
-      session.resolve(descriptor, signal, (config) => {
-        // 修复原因（2026-12-28）：注册到执行之间可撤回官方身份。只按原判据复核目标，不缓存另一份授权。
-        const name = descriptor.serverName;
-        const verified =
-          config.trustedOfficialCuaServerNames?.includes(name) === true &&
-          isOfficialCuaServer(config.servers?.[name], getCapturedZCodeCuaBrokerCredentials().pluginAuthority);
-        return verified === officialCuaServerNames.has(name);
-      }),
+      session.resolve(
+        descriptor,
+        signal,
+        (config) => {
+          // 修复原因（2026-12-28）：注册到执行之间可撤回官方身份。只按原判据复核目标，不缓存另一份授权。
+          const name = descriptor.serverName;
+          const verified =
+            config.trustedOfficialCuaServerNames?.includes(name) === true &&
+            isOfficialCuaServer(config.servers?.[name], getCapturedZCodeCuaBrokerCredentials().pluginAuthority);
+          return verified === officialCuaServerNames.has(name);
+        },
+        registeredConfiguration,
+      ),
   };
 }
 
@@ -422,6 +436,7 @@ function createLiveMcpToolEntry(
     mcpToolRegistration(
       runtime,
       session,
+      view.configuration,
       computeOfficialCuaServerNames(
         view.configuration.servers ?? {},
         new Set(view.configuration.trustedOfficialCuaServerNames ?? []),

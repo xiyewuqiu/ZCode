@@ -325,6 +325,86 @@ test("closing a joining window retires only its route; a replacement never inher
   assert.equal(hub.describeSession(SESSION), undefined);
   assert.equal(hub.hasLiveExecution("reopened"), false);
   assert.deepEqual(reopened.mainToHost, [{ type: "execution/lost", routeId: fresh.routeId }]);
+
+  // C1-5：显式退出不是最后一窗摘除。沿真实的双 route 信封在各个交接边界冻结 Hub。
+  for (const phase of ["acquire", "before", "lookup", "wake", "busy", "released"]) {
+    let lookups = 0;
+    const closing: SessionResidentHub = new SessionResidentHub({
+      getRunOwnerHostId: () => {
+        lookups++;
+        if (phase === "acquire" || (phase === "lookup" && lookups === 2)) closing.freezeRegistryForShutdown();
+        return undefined;
+      },
+      onRetainedHostRouted: () => {
+        if (phase === "wake") closing.freezeRegistryForShutdown();
+      },
+    });
+    const execution = new FakeHostProcess();
+    closing.registerLocalExecutionRoot({ hostId: "root", child: execution, environment: "env" });
+    const join = (hostId: string, windowId: number) => {
+      const child = new FakeHostProcess();
+      closing.registerHost({ hostId, windowId, child });
+      const binding = closing.bindLocalExecution(hostId, child, "env", execution);
+      assert.ok(binding);
+      return {
+        send: (message: unknown) => execution.hostPostMessage({ type: "execution/route", routeId: binding.routeId, message }),
+        replies: () => execution.mainToHost.flatMap((raw) => {
+          const control = residentExecutionControlSchema.parse(raw);
+          return control.type === "execution/route" && control.routeId === binding.routeId ? [control.message] : [];
+        }),
+      };
+    };
+    const owner = join("owner", 1);
+    const requester = join("requester", 2);
+    owner.send(acquire);
+    if (phase === "acquire") {
+      const [reply] = owner.replies();
+      assert.ok(reply?.type === SessionResidentMessageTypes.AcquireResult && !reply.ok);
+      assert.equal(reply.code, "sessionResidentHostUnavailable");
+      assert.equal(closing.describeSession(SESSION), undefined);
+      continue;
+    }
+    const lease = closing.describeSession(SESSION)?.writeLeaseId;
+    assert.ok(lease);
+    assert.equal(closing.detachHostWindowIfRetained(1, true)?.hostId, "owner");
+    const takeover = { type: SessionResidentMessageTypes.Takeover, ...TARGET, requestId: "handoff" };
+    if (phase === "before") closing.freezeRegistryForShutdown();
+    requester.send(takeover);
+    assert.equal(lookups, phase === "before" ? 1 : 2, phase);
+    const requests = owner.replies().filter((reply) => reply.type === SessionResidentMessageTypes.OwnerTakeoverRequest);
+    if (phase === "busy" || phase === "released") {
+      assert.equal(requests.length, 1);
+      const request = requests[0];
+      assert.ok(request);
+      assert.equal(request.writeLeaseId, lease);
+      closing.freezeRegistryForShutdown();
+      requester.send(takeover);
+      assert.deepEqual(requester.replies(), [], "重投不能抢先结算已经发出的握手");
+      const ack = {
+        type: SessionResidentMessageTypes.OwnerTakeoverResult, requestId: request.requestId,
+        ...(phase === "busy" ? { ok: false, code: "sessionResidentOwnerBusy", error: "busy" } : { ok: true }),
+      };
+      owner.send(ack);
+      owner.send(ack);
+    } else {
+      assert.equal(requests.length, 0, phase);
+    }
+    const replies = requester.replies();
+    assert.equal(replies.length, 1, phase);
+    const [reply] = replies;
+    assert.ok(reply?.type === SessionResidentMessageTypes.TakeoverResult && !reply.ok, phase);
+    assert.equal(reply.requestId, takeover.requestId);
+    if (phase === "busy") {
+      assert.equal(reply.code, "sessionResidentOwnerBusy");
+      assert.equal(reply.error, "busy");
+    } else if (phase === "released") {
+      assert.equal(reply.code, "sessionResidentOwnerUnavailable");
+    } else {
+      assert.equal(reply.code, "sessionResidentHostUnavailable");
+    }
+    if (phase === "released") assert.equal(closing.describeSession(SESSION), undefined);
+    else assert.equal(closing.describeSession(SESSION)?.writeLeaseId, lease, phase);
+  }
 });
 
 test("live windows initialize and create through one execution Agent, without sharing write grants", async () => {

@@ -63,10 +63,13 @@ async function createRoot(): Promise<string> {
 
 async function createHarness(options: HarnessOptions) {
   const dbPath = join(options.root, options.dbName ?? "session.sqlite");
+  // 修复原因（2026-12-28）：同目录的不同库默认共用 session-journal，同一 sessionId 会串用
+  // 另一库的日志却没有对应投影水位。每个库独占日志目录，重开仍使用原目录和真实磁盘日志。
+  const journal = { rootDir: `${dbPath}.session-journal` };
   // 记录每次整组提交（compaction 用 commitMessageBundle 一次写入边界、摘要和附件）。
   const bundles: Array<Array<{ kind?: string; source?: string; text: string }>> = [];
   const openStore = async (): Promise<Store> => {
-    const opened = await createSqliteSessionStore({ dbPath });
+    const opened = await createSqliteSessionStore({ dbPath, journal });
     const commit = opened.commitMessageBundle.bind(opened);
     opened.commitMessageBundle = async (bundle) => {
       bundles.push(
@@ -353,6 +356,8 @@ describe.each([true, false])("lifecycle hook context persistence (MCS=%s)", (mcs
       await cold.createRuntime(sessionId).executeTurn("first");
       await (await cold.reopen(sessionId)).executeTurn("second");
 
+      expect(hot.sessionStartSources).toEqual(["startup"]);
+      expect(cold.sessionStartSources).toEqual(["startup", "resume"]);
       expect(hot.requests).toHaveLength(3);
       expect(cold.requests).toHaveLength(3);
       expect(cold.requests.map(comparable)).toEqual(hot.requests.map(comparable));

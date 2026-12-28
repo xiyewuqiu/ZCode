@@ -141,6 +141,7 @@ checkpoint boundary 只有在下列条件都成立时才是 `verified`：
 - opening 只固定启动时集合；恢复期间用 event sequence 增量刷新。水位倒退、runtime 进入执行/关闭、reservation 不再可用、新输入或审批变化触碰同一 ID 时，旧快照不得继续结算。
 - 所有 session input 条件写都必须使用原 session、admitted sequence、delivery 和 payload 快照复核；写后重新读取，竞争输给其他终态时以读回事实为准。
 - `promoted`、`failed/outcomeUnknown` 和 `discarded/session_resumed` 的重复对账不产生第二次 promotion 或新的执行动作。
+- 只有冷恢复 owner 可收敛活动分支上 `started` / `retrying` 的压缩记录。按写入端的 `createPartId(已生成的压缩分片 ID + "_timeline")` 定位 marker，不能用未加前缀的种子代替分片 ID。目标位置已有 marker 时，会话、消息、类型和 `operationId` 必须一致；一致则保留原 `sourceCommandId`，冲突则在覆盖该记录、结算输入及发布 `session_resumed` 前拒绝恢复。
 - `session_resumed` 追加失败时不调用 `finishRecovery`，不清 checkpoint，不把未知结果改成成功；调用方可以在保留证据的前提下再次恢复。
 - 任何事实读取或 checkpoint 校验失败都必须保留原数据并显式失败，不能用空值、时间或相邻轮次推断成功。
 

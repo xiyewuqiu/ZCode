@@ -13,7 +13,13 @@ export function projectToolReferenceContent(
   maxTextBytes: number,
   direction: "head" | "tail",
 ):
-  | Pick<ToolResultSerialization, "modelContent" | "content" | "returnedBytes" | "truncated">
+  | {
+      budgetText: string;
+      serialization: Pick<
+        ToolResultSerialization,
+        "modelContent" | "content" | "returnedBytes" | "truncated"
+      >;
+    }
   | undefined {
   if (
     !Array.isArray(modelContent) ||
@@ -24,7 +30,8 @@ export function projectToolReferenceContent(
 
   // 引用既是 schema 加载协议也是发现状态，不能按展示文本截断或转成 artifact。
   // 仅裁剪文本，原始引用及块顺序必须保留；展示内容和计量统一从最终块派生。
-  const truncated = Buffer.byteLength(joinTextBlocks(modelContent), "utf8") > maxTextBytes;
+  const originalText = joinTextBlocks(modelContent);
+  const truncated = Buffer.byteLength(originalText, "utf8") > maxTextBytes;
   let projected: ModelMessageContentBlock[] = modelContent;
   if (truncated) {
     const marker = fitStringToBytes(TOOL_REFERENCE_TEXT_TRUNCATION_MARKER, maxTextBytes, "head");
@@ -47,10 +54,14 @@ export function projectToolReferenceContent(
   }
   const content = stringifyModelContentForSerialization(projected);
   return {
-    modelContent: projected,
-    content,
-    returnedBytes: Buffer.byteLength(content, "utf8"),
-    truncated,
+    // 只在本次判定中使用最终正文；不把计费文本另存到结果、历史或 metadata。
+    budgetText: truncated ? joinTextBlocks(projected) : originalText,
+    serialization: {
+      modelContent: projected,
+      content,
+      returnedBytes: Buffer.byteLength(content, "utf8"),
+      truncated,
+    },
   };
 }
 

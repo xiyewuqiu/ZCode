@@ -31,6 +31,7 @@ import type {
   ExecuteToolsResult,
 } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import { isEmptyToolName } from "../../tool/executor/live-entry-resolution.js";
 import { createMcpToolDisplay } from "../../tool/executor/result-display.js";
 
 export async function scheduleTools(
@@ -38,7 +39,8 @@ export async function scheduleTools(
   toolCalls: ToolCall[],
 ): Promise<ToolSchedule> {
   const dependencies: ToolDependency[] = toolCalls.map((tc) => {
-    const entry = this.registry.get(tc.name);
+    // 修复原因（2026-12-28）：调度先于执行器，空名不能从注册表继承并发或副作用声明。
+    const entry = isEmptyToolName(tc.name) ? undefined : this.registry.get(tc.name);
     const metadata = entry?.metadata;
     const sideEffectScope = entry?.permission?.sideEffectScope ?? metadata?.sideEffectScope;
     return {
@@ -139,7 +141,7 @@ export async function emitToolScheduledEvents(
   for (const item of schedule.items) {
     const toolCall = toolCallById.get(item.toolCallId as string);
     if (!toolCall) continue;
-    if (toolCall.name.trim().length === 0) {
+    if (isEmptyToolName(toolCall.name)) {
       // 把空名投影成普通字符串再发 scheduled 事件，会与合法同名工具发生身份碰撞。
       // 空名只需要 registry-miss result 完成模型恢复，不建立产品工具生命周期。
       continue;

@@ -358,6 +358,18 @@ advanced-tool-use-2025-11-20 beta，不用服务端搜索。媒体/缓存/token 
 文本，引用完整保留且顺序不变。Hook 文本是批次后的附件，不进 tool result；文本超限时给出
 截断提示，不能把引用数组降级成工具名字符串。展示文本从最终块派生，字节统计仍按现有
 文本序列化口径计入工具名，不因引用免于截断而漏记；`truncated` 仅反映实际文本裁剪。
+修复原因（2026-12-28）：ToolSearch 由字节上限推导的默认 token 预算也只约束正文，
+否则把引用名与已裁掉的文本当正文会误拒大目录搜索，跳过成功 Hook。仅对 ToolSearch 的
+文本/真实 `tool_reference` 数组，在该默认预算下先按 UTF-8 字节保序裁剪，再核算最终正文
+（含分隔符与截断提示）。展示和字节统计仍计入工具名。工具显式 `maxModelTokens` 或环境
+`ZCODE_TOOL_RESULT_MAX_TOKENS` 优先，按原始完整内容执行守卫，极低正上限必须拒收纯引用；
+`0` 仍显式关闭 token 守卫。其他工具不享受此默认正文口径。
+
+```text
+执行器最终引用块 → PostToolUse 一次 → 结算按 callID 将同一投影一次写入 completed metadata
+  → 整批结果后另存 Hook 附件 → 冷恢复按原序重放，不重跑 Hook
+```
+
 普通文本、媒体和官方 CUA 的预算合同不变。不收紧 `max_results` 或 `select:`：大目录结果
 仍可包含大量引用，对应 schema 进入后续请求。验收覆盖超过 100 KB 的真实 executor 输出、
 超长 Hook 文本、最终 Anthropic wire，以及 completed part 原子保存与真实 SQLite 冷恢复。
@@ -632,7 +644,7 @@ Docker preset 仍需额外的容器隔离验证，不将本次本地转正自动
 | 场景               | 必须断言                                                                                                                                                                                |
 | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 执行边界           | 未发现的 deferred 工具合法调用仍执行且不生成发现；已发现工具参数错误不再提示搜索；关闭或缺失搜索 context 时 ToolSearch 失败且无引用                                                     |
-| Hook 结果冷恢复    | 真实搜索经 PostToolUse 追加文本后，最终有序引用/文本与 completed 同次保存；关闭 SQLite、新 Runtime hydrate 后保持 callID/块顺序，首请求带原生引用与已发现 schema；覆盖 streaming on/off |
+| Hook 结果冷恢复    | 每次 completed 写入都包含最终有序引用块，PostToolUse 文本只作为批后附件出现一次；SQLite 重开后 callID、引用顺序和已发现 schema 不变，Hook 不重跑；覆盖普通及大目录、streaming on/off |
 | 搜索细分输入       | 显式 MCP metadata 的分词、多项 required 的交集、正则特殊字符按字面匹配、名称/hint/description 竞争的完整排序与截断                                                                      |
 | 开启时引用全部失效 | 保持 ToolSearch 开启且移除结果中所有目标时，空结果使用 tools no longer available 占位；保留 call/result 配对，原始历史与发现事实不变                                                    |
 

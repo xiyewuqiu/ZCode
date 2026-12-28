@@ -60,6 +60,8 @@ export abstract class SessionResidentHubSubscriptions extends SessionResidentHub
       const generation = origin.windowGeneration;
       const running = this.getRunOwnerHostId?.(workspaceKey, sessionId);
       if (this.hostsById.get(originHostId) !== origin || generation !== origin.windowGeneration) return;
+      // 修复原因（2026-12-28）：运行租约回查能同步触发退出，入口检查不能授权冻结后的首次写代。
+      if (this.registryFrozenForShutdown) return reject("Execution is closing", SESSION_RESIDENT_ERROR_CODES.hostUnavailable);
       // 运行租约回查不能跨过另一轮首次发布或父代交接覆盖已有归属。
       if ((running && running !== originHostId) || this.sessions.get(sessionId) !== existing || origin.retiring ||
           (origin.detached && !parent) || (parent && (this.liveOwner(parent) !== origin ||

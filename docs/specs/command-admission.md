@@ -33,7 +33,7 @@ C5 约束所有会改变会话、执行、交互、队列、设置或删除事�
 | 命令 accepted、在途、终态、FIFO gate、持久命令回执 | CLI `CommandInbox`：`apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/commands/inbox.ts` | 以原命令键 admission；在 gateway 执行并 settle 前保持 gate；重复请求只回放原裁决。 |
 | Runtime 执行 FIFO、取消代、前台 promotion lease | `apps/zcode-cli/packages/core/src/runtime/methods/queue/**` 与 `runtime/command-queue.ts` | 只执行已准入的 runtime command；promotion 消费原 QueueItem，不重新向 Inbox 入队。实际不存在 `runtime/queue/**`，不得创建同义目录。 |
 | 服务目标固定、派生识别、ACK 核对、未知结果对账 | `packages/services/src/zcode-agent/sessionWriteAdmission.ts` | 无状态门面；复用注入的 Agent，不持有 accepted、session 或成员事实。 |
-| Source connection owner/lease | `packages/services/src/zcode-agent/sourceSessionWrites.ts` | 同 Agent 进程内按工作区身份、真实路径、远端句柄和 session 绑定 owner；首写同步 first-wins，成功 ACK 才提交。 |
+| Source connection owner/lease | [`sourceSessionWrites.ts`](../../packages/services/src/zcode-agent/sourceSessionWrites.ts) | 同一原始 Agent 按 `[workspaceIdentity?.trim() \|\| workspacePath, sessionId]` 竞争写权，首写同步占位。实际 cwd 和 `remoteSessionId` 随原路由核验与转发，不因 worktree 或连接句柄变化另开写权；结算见 [Source 写归属](./source-session-write-ownership.md)。 |
 | 无 ID 创建的一次性授权 | `packages/services/src/zcode-agent/sessionCreationAdmission.ts` | ALS scope 只允许原始调用消费一次；调用结束、关闭或换代立即失效。 |
 | Child 反向绑定 nonce | `packages/services/src/zcode-agent/sessionChildBinding.ts` 与 `zcodeAgentService.ts` | 绑定物理 `ZCodeProtocolClient`、父 session、commandId、kind 和 nonce；只认同一次真实 `session/bindChild`。 |
 | Host/Worker/route/worktree 当前代 | `packages/services/src/zcode-agent/zcodeAgentService.ts`；Desktop resident 另由 `packages/desktop/src/host/sessionResidentAgentService.ts` 裁决 | 在每个异步边界前后复核原 Worker、route、runtime epoch 和 owner；旧代不能投递或清理新代。 |

@@ -56,10 +56,10 @@ export async function executeToolBatch(
 ): Promise<ToolExecutionResult[]> {
   const results = new Array<ToolExecutionResult>(toolCalls.length);
   const signal = executionSignal(options?.signal, deps.runtimeShutdownSignal);
+  const executionOptions = signal === options?.signal ? options : { ...options, signal };
   // shutdown 之后身份和注册表可能已经失效。未派发的组仍要补完整取消结果，不应再查工作区。
   if (toolCalls.length === 0 || signal?.aborted) return settleCancelled();
   const failed = new AbortController();
-  const executionOptions = signal === options?.signal ? options : { ...options, signal };
   const admission = toolCalls.length <= 1 ? signal : signal
     ? AbortSignal.any([signal, failed.signal])
     : failed.signal;
@@ -103,28 +103,33 @@ export async function executeToolBatch(
   async function settleCancelled(): Promise<ToolExecutionResult[]> {
     // 已发放、等待中和还没提交的调用只补未结算位置，保留真实返回及原输入顺序。
     for (const [index, tool] of toolCalls.entries()) {
-      results[index] ??= await cancelAdmission(deps, tool, options);
+      results[index] ??= await cancelAdmission(deps, tool, executionOptions);
     }
     return results;
   }
 }
 
-async function cancelAdmission(
+function cancelAdmission(
   deps: ToolExecutorDeps,
   toolCall: ExecutableToolCall,
-  options?: ToolBatchExecuteOptions,
+  options?: ToolExecuteOptions,
 ): Promise<ToolExecutionResult> {
-  const result = createErrorResult(
-    toolCall,
-    createCoreError(CoreErrorType.ToolCancelled, TOOL_CANCELLED_BY_ADMISSION, {
-      context: { toolCallId: toolCall.id, toolName: toolCall.name },
-      recoverable: true,
-    }),
-  );
-  const trace = options?.traceContext ?? deps.traceContext ??
-    createRootTraceContext({ sessionId: deps.sessionId, turnId: deps.turnId });
-  await emitToolCallError(deps, result.toolCallId, trace, trace.turnId ?? deps.turnId, result.error);
-  return result;
+  // 修复原因（2026-12-28）：未准入的调用绕过 call-runner，原来连取消 span 也一起跳过了。
+  // 仅在补位时开作用域；发布成功后收口，发布抛错则由同一作用域按合并信号收口并原样抛出。
+  return runToolCallWithTelemetry(deps, toolCall.id, undefined, options?.signal, async (telemetry) => {
+    const result = createErrorResult(
+      toolCall,
+      createCoreError(CoreErrorType.ToolCancelled, TOOL_CANCELLED_BY_ADMISSION, {
+        context: { toolCallId: toolCall.id, toolName: toolCall.name },
+        recoverable: true,
+      }),
+    );
+    const trace = options?.traceContext ?? deps.traceContext ??
+      createRootTraceContext({ sessionId: deps.sessionId, turnId: deps.turnId });
+    await emitToolCallError(deps, result.toolCallId, trace, trace.turnId ?? deps.turnId, result.error);
+    telemetry?.finishCancelled("abort_signal");
+    return result;
+  });
 }
 
 export async function* executeToolSchedule(

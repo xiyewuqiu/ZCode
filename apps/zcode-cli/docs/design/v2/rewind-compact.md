@@ -105,6 +105,8 @@ Partial compact 必须记录 `preservedSegment`：
 
 Partial compact 不能拆开 tool_use/tool_result pair，不能拆开同一个 assistant message id 的 thinking/tool block。`up_to` 方向保留的 segment 里必须移除旧 compact boundary 和旧 compact summary，避免后向扫描命中旧边界。
 
+摘要请求超窗后，移出重试请求的完整组必须原样回到保留段前端。`runtime-compact.test.ts` 对照压缩前的历史，核对 summary 后连续条目的角色、正文、来源、原 `time` 与顺序；不能把保留条目当作新消息重新计时。相同正文的真实输入仍各占一条，Plan 与 SessionStart 只补缺少的副本。
+
 ### 最近保留段的持久化与冷恢复
 
 Auto/reactive compact 已选中的 recent groups 不进入 summary，必须在 live 与冷恢复中保留相同的已持久化内容。以既有 assistant-started round 为选择单位：持久化侧按相同的组数取最近组，再记录原始 `headMessageId / tailMessageId`；不得把 runtime 中按来源过滤得到的消息数用于截取数据库中的另一份候选列表。`keptMessageCount` 从实际选中的持久化记录计算，仅作统计，不能反过来决定区间。

@@ -57,7 +57,7 @@ export function planWorkers(
     const target = tool.name === DEFERRED_TOOL_CALL_NAME
       ? resolveDeferredToolCall(tool, options?.toolSearch, deps.registry).call
       : tool;
-    const resource = resourceFor(target, deps.registry?.get?.(target.name), ownerLimit);
+    const resource = resourceFor(target, planningEntry(deps, target.name), ownerLimit);
     // 收窄的是实际在飞叶子数，不能把不同资源塞进同一 worker 队列：等写锁时会饿死可用的读槽。
     // 每条泳道只提交自己的有限窗口，跨资源的本批额度与共享资源由 coordinator 一起发放。
     let lane = lanes.get(resource.key);
@@ -90,7 +90,7 @@ export function independentGroupKeys(
     const call = toolMap.get(id);
     if (!call || !item?.resourceKey || !item.canRunParallel || item.dependencies.length ||
         !item.concurrentSafe || item.destructive) return undefined;
-    const entry = deps.registry.get(call.name);
+    const entry = planningEntry(deps, call.name);
     const metadata = entry?.metadata;
     if (!entry || !metadata?.readOnly || !metadata.concurrentSafe || metadata.destructive ||
         entry.resolveForExecution || metadata.stopTurnOnSuccess || metadata.needsApproval ||

@@ -12,6 +12,7 @@ import type {
   ServerRemoteInfo,
   CompatibilityManifest,
   SourceServerArtifactPolicy,
+  SourceServerCompatibilityResult,
   SourceServerConnectionStateSnapshot,
 } from "@zcode/shared";
 import {
@@ -327,13 +328,12 @@ function isAutomaticRecoveryUserActionCode(code: unknown): boolean {
 }
 
 function buildCompatibilityState(
-  controller: CompatibilityManifest,
+  result: SourceServerCompatibilityResult,
   server: CompatibilityManifest,
 ): Pick<
   SourceServerConnectionStateSnapshot,
   "updateAvailability" | "currentVersion" | "availableVersion" | "minimumVersion" | "upgradeTarget"
 > {
-  const result = evaluateSourceServerCompatibility(controller, server);
   if (!result.compatible && result.upgradeTarget) {
     return {
       updateAvailability: "required",
@@ -1617,7 +1617,8 @@ export class SourceServerConnectionManager {
         this.compatibilityManifest,
         compatibility,
       );
-      const compatibilityState = buildCompatibilityState(this.compatibilityManifest, compatibility);
+      // 修复原因（2026-12-28）：握手准入和状态展示使用同一份兼容性判定，避免重复解析两端版本。
+      const compatibilityState = buildCompatibilityState(compatibilityResult, compatibility);
       if (!compatibilityResult.compatible && compatibilityResult.upgradeTarget) {
         this.setState(profile.profileId, {
           state: "needs-upgrade",

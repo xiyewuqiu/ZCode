@@ -869,23 +869,24 @@ describe("常驻 Runtime 工具资源", () => {
     }] });
     const register = vi.spyOn(hookRunner, "register");
     const drainUnread = vi.fn(async ({ sessionId }: { sessionId: SessionMailboxEnvelope["toSessionId"] }) => [mail(sessionId)]);
-    const create = (id: string) => createTestAgentRuntime(createSessionId(id), {}, {
+    // 修复原因（2026-12-28）：邮箱收到的是规范 SessionId，正文与两次 drain 均应指向同一实例，而非构造 ID 的短名。
+    const create = (sessionId: SessionMailboxEnvelope["toSessionId"]) => createTestAgentRuntime(sessionId, {}, {
       eventStore: createTestSessionEventStore(), hookRunner, sessionMailboxPort: { drainUnread },
     });
-    const old = create("old-mailbox");
-    const current = create("current-mailbox");
+    const currentId = createSessionId("current-mailbox");
+    const old = create(createSessionId("old-mailbox"));
+    const current = create(currentId);
     try {
       expect(register).not.toHaveBeenCalled();
       expect(drainUnread).not.toHaveBeenCalled();
       const result = await submit(current);
       expect(result).toMatchObject({ blockRequested: true, stopReason: "blocked" });
-      expect(result.additionalContexts).toEqual(["configured", expect.stringContaining("notice for current-mailbox")]);
+      const contexts = ["configured", expect.stringContaining(`notice for ${currentId}`)];
+      expect(result.additionalContexts).toEqual(contexts);
       old.beginShutdown();
       await submit(old);
-      await submit(current);
-      expect(drainUnread.mock.calls.map(([request]) => request.sessionId)).toEqual([
-        createSessionId("current-mailbox"), createSessionId("current-mailbox"),
-      ]);
+      expect((await submit(current)).additionalContexts).toEqual(contexts);
+      expect(drainUnread.mock.calls.map(([request]) => request.sessionId)).toEqual([currentId, currentId]);
     } finally {
       await Promise.all([old.close(), current.close()]);
     }

@@ -464,22 +464,31 @@ describe("cold recovery uses receipts, never transcript replay", () => {
   });
 
   it("does not overwrite a compact marker belonging to a different operation", async () => {
+    // 修复原因（2026-12-28）：createPartId 会加前缀；写入端用已生成的 stepId 派生 marker，
+    // 用原始种子拼接会造出另一个键，根本没有触发同一位置的操作冲突。
+    const stepId = createPartId("compact-step");
     const f = fixture([admitted("maintenance", "queue", "compact")], [
       {
         type: "timeline", timelineType: "context_compaction", operationId: "other-operation",
-        id: createPartId("compact-step_timeline"), sessionID, messageID: assistantID,
+        id: createPartId(`${stepId}_timeline`), sessionID, messageID: assistantID,
         sourceCommandId: "command-maintenance", display: "separator", trigger: CompactTrigger.Manual,
         status: "completed",
       },
       {
-        type: "compaction", operationId: "interrupted-operation", id: createPartId("compact-step"),
+        type: "compaction", operationId: "interrupted-operation", id: stepId,
         sessionID, messageID: assistantID, auto: false, timelineStatus: "started",
       },
     ]);
-    await expect(f.runtime.resumeFromStore({ coldRecoveryOwner: true })).rejects.toThrow(/compact/i);
+    const before = structuredClone(f.messages);
+    await expect(f.runtime.resumeFromStore({ coldRecoveryOwner: true })).rejects.toThrow(
+      "Conflicting compact timeline marker identity during recovery",
+    );
+    expect(f.messages).toStrictEqual(before);
     expect(f.store.saveMessage).not.toHaveBeenCalled();
     expect(f.store.savePart).not.toHaveBeenCalled();
     expect(f.store.markSessionInputPromoted).not.toHaveBeenCalled();
+    expect(f.store.settleSessionInput).not.toHaveBeenCalled();
+    expect(f.generateText).not.toHaveBeenCalled();
     expect(await f.resumed()).toBeUndefined();
   });
 

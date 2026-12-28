@@ -137,6 +137,7 @@ raw runtime entries
 - 显式 `0` 只关闭 token guard；`maxModelBytes` / `maxInlineBytes` 仍独立生效。
 - 完整 artifact 仍可以落盘，模型只接收独立且受控的 `<persisted-output>` preview；preview 预算不等于原始结果预算。
 - 普通文本、未注册兼容执行器、tool reference、structured output 和官方 CUA 路径必须共享同一预算判定。图片/文件媒体保护可以有独立媒体上限，但不能借合法媒体块绕过普通文本预算。
+- 修复原因（2026-12-28）：[ToolSearch](../../apps/zcode-cli/docs/design/v2/tool/19-tool-search.md) 的字节上限约束文本而非结构化工具名。仅在 token 上限由该字节上限推导时，对其引用投影中的最终正文（含裁剪提示）估算，引用保序且仍计入展示字节；不能再把引用名和已裁掉的内容当作返回正文。显式或环境指定的正 token 上限仍检查含工具名的完整原文，纯引用也可被拒收。其他工具不继承此投影规则。
 - 超预算结果拒收，不静默截断；错误正文只说明未进入上下文、估算成本、原始大小和收窄查询建议，不回显大结果。成本与预算沿用 `k tokens`，不足 1,000 token 时精确到单个 token（如 40 为 `~0.04k`，不能显示成 `~0k`），其余仍至多一位小数；不改变实际预算判定。
 - 拒收必须保持失败/可恢复生命周期，不产生“成功但被截断”的历史、usage 或 checkpoint 事实。
 

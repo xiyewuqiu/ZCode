@@ -79,6 +79,7 @@ owner A: 核实安全 → recover(v4) → 新派发 D2(v6，携 v3 检查点) �
 - `node-dispatched` 的落库/观察回调发生在 `startAsk` 前。回调同步停止或抛错时不得启动 driver；节点必须走唯一失败/取消结算，归还 actor 串行槽和 run 并发槽，且不得留下未处理的异步 rejection。`startAsk` 同步抛错同样只能结算一次，后续迟到回报必须无效。
 - 节点结算的 journal 写入、事件扇出和 Promise 交接必须以同一执行身份为界；任何一步失败都不能让 `liveNodes`、`actor.current` 或 `activeAsks` 永久占用。终态记录以首次结算为准，重复回报只读无副作用。
 - `setMaxConcurrency` 先持久化安全整数，再替换调度器读取的 cap 并记事件；持久化失败时内存额度和事件均不改变，可由同一调用方重试。provider key 的模型请求 ticket 仍由 driver/admission 层拥有，workflow scheduler 只拥有 run 级 ask 上限。
+- 同进程恢复已结算的 run：命令与工具入口 → `trackBackgroundTask` → registry 重臂 → 新终态只通知一次。清除旧结算和通知认领，保留原 `parentToolCallId` 和 `startedAt` 的毫秒值。日期由 registry 按值保存，每次读取返回独立 `Date`；修改传入或读出的日期都不能改写该时间锚点。
 
 ## 验收场景（CLI 回归源码）
 

@@ -4555,22 +4555,31 @@ describe("AgentRuntime manual compact", () => {
     vi.spyOn(runtime, "runSessionStartHooks").mockResolvedValue({ additionalContexts: [changed ? "updated hook" : hookContent] });
     const persist = vi.spyOn(runtime, "persistCompactSummary");
     const input = { message: { role: "user" as const, content: plan.content }, metadata: realUserRuntimeMetadata() };
+    // 修复原因（2026-12-28）：保留段携带入史时间，不能拿缺少 time 的裸消息比对。
+    // 给移回的组一个确定的旧时间，避免同毫秒内重写时间也误判为保留成功。
+    const preserved: RuntimeMessageEntry[] = [
+      { message: { role: "assistant", content: "move back on overflow" }, time: 1 },
+      { message: { role: "assistant", content: "recent answer" } },
+      plan, input, input,
+    ];
     runtime.messageHistory.replaceMessages([
       hook,
       { message: { role: "user", content: "retain the oldest request" } },
       { message: { role: "assistant", content: "older assistant" } },
-      { message: { role: "assistant", content: "move back on overflow" } },
-      { message: { role: "assistant", content: "recent answer" } },
-      plan, input, input,
+      ...preserved,
     ]);
+    const expectedTail = runtime.messageHistory.toRuntimeEntries().slice(-preserved.length);
     const result = await runtime.compactActiveConversation(
       undefined, createRootTraceContext({ sessionId }), [], { trigger: CompactTrigger.Partial },
     );
     expect(requests).toHaveLength(2);
+    expect(requests[0]).toContain("move back on overflow");
     expect(requests[1]).toContain("retain the oldest request");
     expect(requests[1]).not.toContain("move back on overflow");
     expect(requests[0]).not.toContain("recent answer");
-    expect(result.entries).toContainEqual({ message: { role: "assistant", content: "move back on overflow" } });
+    const summaryIndex = result.entries.findIndex((entry) => entry.metadata?.compactBoundary !== undefined);
+    expect(summaryIndex).toBeGreaterThanOrEqual(0);
+    expect(result.entries.slice(summaryIndex + 1, summaryIndex + 1 + expectedTail.length)).toStrictEqual(expectedTail);
     expect(result.entries.filter((entry) => entry.metadata?.source === "real_user")).toHaveLength(2);
     const attachments = persist.mock.calls[0]![5]?.postCompactReminderEntries ?? [];
     for (const [source, added] of [["plan_file_reference", changed ? 1 : 0], ["hook_context", changed ? 2 : 1]] as const) {

@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
+  CoreErrorType,
   RESPOND_TO_COORDINATOR_TOOL_NAME,
   SessionEventType,
   createSessionEvent,
@@ -1113,14 +1114,20 @@ describe("default runtime Agent Team wiring", () => {
     const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-team-route-"));
     const registry = new InMemoryRuntimeTaskRegistry();
     let original: RuntimeTaskSnapshot | undefined;
+    let replacement: symbol | undefined;
     let receipt = "";
+    // 修复原因（2026-12-28）：换代会唤醒旧前台 waiter，run 拒绝不代表 child 已收到工具回执。
+    // 以真实 child 关闭后的占用释放为界，再核验回执与旧登记重放结果。
+    const drained = Promise.withResolvers<void>();
+    const sessionStore = createRecordingSubagentSessionStore();
+    sessionStore.registerSessionRuntime = async () => async () => { drained.resolve(); };
     const runtime = createTestAgentRuntime(parent, {
       mode: "build", workingDirectory: outputRootDir,
       titleGeneration: { enabled: false }, subagents: { outputRootDir },
     }, {
       runtimeTaskRegistry: registry,
       eventStore: createTestSessionEventStore(),
-      sessionStore: createRecordingSubagentSessionStore(),
+      sessionStore,
       modelFactory: createTestModelFactory({
         async generateText(request) {
           if (original) {
@@ -1129,7 +1136,7 @@ describe("default runtime Agent Team wiring", () => {
             return done();
           }
           original = Object.values(registry.all())[0]!;
-          if (replace) registry.register({ ...original, executionId: "replacement" });
+          if (replace) replacement = registry.register({ ...original, executionId: "replacement" });
           return {
             finishReason: "tool-calls", text: "", usage,
             toolCalls: [{
@@ -1158,15 +1165,18 @@ describe("default runtime Agent Team wiring", () => {
       registry.remove("foreign");
       const run = internal.subagentPort!.run(request);
       if (replace) {
-        // 旧 child 回传失败后再次登记自己，也不能复活旧代来提交报告。
-        await expect(run).rejects.toThrow();
-        expect(registry.get(original!.taskId)).toMatchObject({ executionId: "replacement", status: "running" });
+        await expect(run).rejects.toMatchObject({ type: CoreErrorType.ToolCancelled });
+        expect(typeof replacement).toBe("symbol");
       } else {
         await run;
       }
+      await drained.promise;
       expect(enqueue).toHaveBeenCalledTimes(replace ? 0 : 1);
       if (replace) {
         expect(receipt).toContain("failed to queue for the coordinator");
+        expect(receipt).toContain("Subagent execution no longer belongs to this coordinator");
+        expect(registry.agentTeamRegistration(original!.taskId)).toBe(replacement);
+        expect(registry.get(original!.taskId)).toMatchObject({ executionId: "replacement", status: "running" });
       } else {
         expect(receipt).toContain("was queued for the coordinator");
         expect(enqueue).toHaveBeenCalledWith(expect.objectContaining({

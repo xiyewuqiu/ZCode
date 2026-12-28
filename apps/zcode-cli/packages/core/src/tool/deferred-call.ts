@@ -8,6 +8,7 @@ import type { ExecutableToolCall } from "./types.js";
 import type { ToolRegistry } from "./registry.js";
 import { deferredToolCallEntry } from "./handlers/deferred-tool-call.js";
 import { createToolHandlerFailureError } from "./executor/errors.js";
+import { isEmptyToolName } from "./executor/live-entry-resolution.js";
 import {
   createUnparsedToolInputError,
   validateInitialModelToolInput,
@@ -47,7 +48,8 @@ export function resolveDeferredToolCall<T extends ExecutableToolCall>(
   if (!parsed.success) return reject("Invalid DeferredToolCall input.");
   const { name, input } = parsed.data;
   const candidate = search.catalog.find((tool) => tool.name === name);
-  const entry = registry.get(name);
+  // 修复原因（2026-12-28）：min(1) 仍允许纯空白目标；查表前拦截，错误继续与包装调用配对。
+  const entry = isEmptyToolName(name) ? undefined : registry.get(name);
   if (!candidate || !entry) return reject(`Tool not available in this request: ${name}`);
   if (
     name === TOOL_SEARCH_NAME ||

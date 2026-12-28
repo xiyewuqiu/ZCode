@@ -1,4 +1,5 @@
 import { modelMessageContentToText, providerReplayPartMetadata } from "@zcode/contracts";
+import { isEmptyToolName } from "../../tool/executor/live-entry-resolution.js";
 import { fileMutationCheckpointFiles } from "./tools.js";
 import { traceContextToLogContext, TurnMachineImpl } from "../deps.js";
 import type {
@@ -232,7 +233,10 @@ export async function settleToolResults(
                   // modelContent 更笼统；仅附加保存 string 内容供冷恢复精确重放。
                   metadata: {
                     ...mcpToolPartMetadata(
-                      this.registry.getMetadata(result.toolName)?.mcpPresentation,
+                      // 修复原因（2026-12-28）：空名没有 MCP 身份，持久化不能再次查询注册表。
+                      isEmptyToolName(result.toolName)
+                        ? undefined
+                        : this.registry.getMetadata(result.toolName)?.mcpPresentation,
                     ),
                     ...(typeof modelContent === "string" &&
                     (result.modelContent !== undefined || modelContent !== result.error?.message)

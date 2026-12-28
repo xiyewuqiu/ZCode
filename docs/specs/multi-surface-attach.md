@@ -50,7 +50,7 @@ CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read �
 
 - 会话事实的唯一 owner 是原 Source/CLI runtime；Web、Android 和 Terminal 只持有当前物理代的观察投影。`workspaceIdentity?.trim() || workspacePath` 是身份 key，`remoteSessionId` 只标识已核实的逻辑 route；任何 Surface 都不能用裸路径、URL、UA、订阅 ACK、ready 或 `input.write` 推导 owner/lease。
 - Web 定向页默认 `readOnly=true`。`mode=interactive` 只表达请求交互，不授予写权；会话种类为只读 child、Source 回传 `fault.sessionResident.readonly` 或当前 route 失效时，代理立即收窄为只读。观察页没有输入、附件上传、停止、审批、设置同步、初始化重试、自动已读或接管入口；交互页仅能送原会话 `sendText`、`resolveInteraction` 或 `stop`，且仍由既有 Source 写门裁决。
-- Terminal 先用 hello 能力交集决定是否可请求 `input.write`，再用本次连接 `sessions/read`/`sessions/resume` 返回的原始 `sessionKind` 判断。未知种类和 `isReadonlyAgentSessionKind` 结果只能观察；`sessions.write` 只决定未绑定会话是否可创建，不能替代 `sessions.write` v2 的首输入 admission。每条输入必须带新 `inputId`，只接受同 ID、同 sessionId 的 accepted/duplicate 回执；超时、无 ACK、错误回执和连接断开一律保留 unknown 状态，不重投草稿、不把拒写当掉线。
+- [终端客户端](../../apps/zcode-cli/packages/cli/src/terminal-attachment/client.ts)先核对 `input.write` 和本次绑定的 `sessionKind`，未知种类和只读 child 只能观察。未绑定时创建并发送首输入另需 v2 `sessions.write`。已绑定输入使用新的 `inputId`，创建使用 `commandId`；只有原键及会话匹配的 `accepted` / `duplicate` 才确认受理。明确的 `failed` 或只读拒写封写而不查账，普通 `stale` / `noop` 只裁决本条命令。结果未确认时，若原连接仍可查询，按[原命令键](./command-admission.md)至多查一次；仍不确定则保留 `unknown`，不重投。
 - 既有 lease 不由 Surface 创建、续租、释放或迁移。拒写是权限状态，不是断线；重连仅重新握手、重新读取原 workspace/会话和补事件水位。若写结果未知，重连保持只读封锁，必须用户重新 attach 后再决定下一次输入。
 
 ### 验收场景（可重复观察）
@@ -59,7 +59,7 @@ CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read �
 2. **C3-W2 只读/拒写**：同时打开完整工作台、Web 观察页、Web `mode=interactive` 和 Terminal `--read-only`。观察页触发回车、Escape、拖放、重试初始化、审批/停止快捷键；预期所有业务写 RPC 为零。交互页或 Terminal 被 Source 明确拒写后仍可读历史和补帧，后续输入、附件、停止与自动重试均为零。
 3. **C3-W3 断线/重连**：在首帧、事件 gap 和输入回执等待时断网或关闭旧 ACK；恢复后只接受新 generation/新 External API connection 的 snapshot 与游标，旧代 frame、ACK、拒写不得影响新页。新代无 epoch 不能伪造 epoch；写回执 unknown 不携带旧输入重送。
 4. **C3-A 原生**：Android Debug 只能从同源根 URL 打开单目录只读挂接；去掉 `attach`、换 ID、换端口、追加未知参数或切到旧 `/remote` 全部拒绝。正式历史远控不因同源导航获得独立 attach。
-5. **C3-T 终端**：在握手前改写 workspace path、identity 或 remoteSessionId，服务端不得收到请求；未知/只读种类只能 `sessions/read`、`events/read`；明确拒写后仅保留原 commandId 查证一次；`/reconnect` 使用固定原 workspace 和新 connection，不发送旧输入、`stop` 或原 lease 操作。
+5. **C3-T 终端**：在握手前改写 workspace path、identity 或 remoteSessionId，服务端不得收到请求；未知/只读种类只能观察。分别注入只读拒写、原键 `failed` 与丢 ACK：前两者查证次数为零，只有未确认结果可按原键查证至多一次；`/reconnect` 使用固定原 workspace 和新 connection，不发送旧输入、`stop` 或原 lease 操作。
 
 ## C3 实现闭合合同（2026-12-27）
 

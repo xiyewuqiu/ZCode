@@ -64,6 +64,19 @@ debug app 支持读取用户显式传入的 session event JSONL 文件或目录�
 
 如果只有 SQLite `step-finish.tokens.input`，debug app 可以展示一条 `模型输入（SQLite 聚合）` 的低置信度 fallback，让开发者看到本轮确实有 provider input token；该 fallback 不得伪装成 system prompt、skills、tools 或 message 分块。
 
+### 工具取消与 Agent Trace 的事件顺序
+
+修复原因（2026-12-28）：单次调用也走批次准入，预取消会绕过 handler。`tool.start` / `tool.run` 表示遥测作用域，不表示已发出业务事件 `ToolCallStarted`。启用遥测时，按 `toolCallId` 观察以下顺序：
+
+```text
+批次结果槽未结算且准入取消 → start(unknown) → run → ToolCallError → cancel(abort_signal)
+已准入 → start(注册名) → run → 权限 → ToolCallStarted → handler 抛错
+       → ToolCallError → fail(handler) 或 cancel(abort_signal)
+```
+
+- 批次执行器只补未结算的槽位。请求或 runtime 关闭已取消时，不为归因查注册表、跑权限或执行 handler。业务结果保留原名；`unknown` 只用于遥测，不能拿它反查工具。空白工具名同样不查目录或生成候选提示，按原名返回未找到错误。
+- handler 抛错由执行器转为失败结果。若事件发布本身抛错，遥测作用域按执行信号区分 `cancel(abort_signal)` 和 `fail(unhandled)`，再原样抛出发布异常。每次调用只收一个终态，不因批次补位再开一个 span。
+
 ### Network capture proxy
 
 debug server 默认启动本地 HTTP(S) MITM 代理，契约见 `docs/design/v2/network-capture-debug.md`。该数据源是开发期实时内存视图，不写入 session DB，也不替代 runtime 事件。它通过 `x-zcode-trace-id` header 或 trace query 参数与 trace 关联；没有归因字段的请求必须显示为未归因。

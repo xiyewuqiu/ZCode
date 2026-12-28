@@ -1,4 +1,5 @@
 import { resolveDeferredToolCall } from "../../tool/deferred-call.js";
+import { isEmptyToolName } from "../../tool/executor/live-entry-resolution.js";
 import {
   LOCAL_TOOL_SEARCH_NAME,
   TOOL_SEARCH_NAME,
@@ -267,14 +268,17 @@ export function createStreamingToolCoordinator(
       const admission = admit({ ...toolCall });
       const acceptedCall = admission.call;
       if (streamFenced || admission.error) return;
-      const entry = runtime.registry.get(acceptedCall.name);
+      // 修复原因（2026-12-28）：空名按缺失注册项建立栅栏，不能先查表或让后续读调用越过它。
+      const entry = isEmptyToolName(acceptedCall.name)
+        ? undefined
+        : runtime.registry.get(acceptedCall.name);
       // 单项 schedule 看不到前面的独占调用，会把后置读提前到写入或终态之前。
       // 仅允许安全调用穿过同样可并发的前缀，真正执行仍交给现有 scheduler 和 lease。
       if (!entry || !entry.metadata.concurrentSafe || entry.metadata.destructive || entry.metadata.stopTurnOnSuccess) {
         streamFenced = true;
         return;
       }
-      if (!shouldExecuteToolDuringStream(runtime, acceptedCall, entry)) return;
+      if (!shouldExecuteToolDuringStream(runtime, entry)) return;
       const execution: StreamingToolHandleResult = {};
       const done = executeDuringStream(runtime, state, {
         abortSignal: abortController.signal,
@@ -538,12 +542,7 @@ async function executeDuringStream(
   options.execution.events = execution.events;
 }
 
-function shouldExecuteToolDuringStream(
-  runtime: AgentRuntimeInternal,
-  toolCall: ModelToolCall,
-  entry: ToolEntry,
-): boolean {
-  if (toolCall.name.trim().length === 0) return false;
+function shouldExecuteToolDuringStream(runtime: AgentRuntimeInternal, entry: ToolEntry): boolean {
   if (runtime.config.modelStreaming !== "on") return false;
   if ((runtime.config.streamingToolExecution ?? STREAMING_TOOL_EXECUTION_MODE) === "off") {
     return false;

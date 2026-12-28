@@ -11,7 +11,7 @@ import type {
   McpToolCatalogPublication,
   McpToolDefinition,
 } from "@zcode/contracts";
-import { mcpConfigKey } from "@zcode/contracts";
+import { mcpConfigKey, resolveMcpToolVisibility } from "@zcode/contracts";
 import { toMcpToolName } from "../name.js";
 import type { McpToolResolution } from "../index.js";
 
@@ -213,31 +213,43 @@ export function createMcpSession(options: {
       descriptor: McpToolDefinition,
       signal?: AbortSignal,
       matchesAuthority?: (config: Configuration) => boolean,
+      registeredConfiguration: Configuration = configuration,
     ): Promise<McpToolResolution> {
       const { serverName: name, toolName } = descriptor;
-      const currentClass = () =>
-        classifyServer(configuration, name, port.getToolSnapshot()[name]?.status);
-      const unavailable = () => ({ unavailableReason: mcpUnavailableReason(currentClass(), name) });
-      const admitted = currentClass();
+      // 修复原因（2026-12-28）：不能等连接结束才取配置键，否则同名新 server 会继承旧目录发出的调用。
+      const configKey = mcpConfigKey(registeredConfiguration.servers?.[name]);
+      const sameConfig = () => mcpConfigKey(configuration.servers?.[name]) === configKey;
+      const unavailable = () => ({
+        unavailableReason: mcpUnavailableReason(
+          classifyServer(configuration, name, port.getToolSnapshot()[name]?.status), name,
+        ),
+      });
+      const initial = port.getToolSnapshot()[name];
+      const admitted = classifyServer(configuration, name, initial?.status);
       if (closed || admitted === "disabled" || admitted === "not_configured" ||
-        matchesAuthority?.(configuration) === false) return unavailable();
+        !sameConfig() || matchesAuthority?.(configuration) === false) return unavailable();
+      // 修复原因（2026-12-28）：模型名归一化会合并不同的原始名称，不能让另一条真实路由继承已发出的调用。
+      const projectedName = toMcpToolName(descriptor);
+      const matchesRoute = (tool: McpToolDefinition) =>
+        tool.serverName === name && tool.toolName === toolName && toMcpToolName(tool) === projectedName;
+      // 修复原因（2026-12-28）：注册后已收窄为仅 App 可见时，连带重新授权的连接等待也不能发起。
+      const known = initial?.tools?.find(matchesRoute);
+      if (known && !resolveMcpToolVisibility(known).includes("model")) {
+        return { unavailableReason: "The tool now has a stricter live visibility constraint and is not available to the model." };
+      }
       const waited = await port.waitForServer?.(name, {
         signal,
         timeoutMs: configuration.servers?.[name]?.timeoutMs ?? MCP_EXECUTION_WAIT_MS,
         reconnect: true,
         reauthorize: true,
       });
-      if (closed || waited?.timedOut || matchesAuthority?.(configuration) === false) return unavailable();
+      if (closed || waited?.timedOut || !sameConfig() || matchesAuthority?.(configuration) === false)
+        return unavailable();
       // 执行读取必须看到尚未分发通知的同步连接替换，不能用上一条事件的视图授权。
       const row = port.getToolSnapshot()[name];
       if (classifyServer(configuration, name, row?.status) !== "connected") return unavailable();
-      // 修复原因（2026-12-28）：模型名归一化会合并不同的原始名称，不能让另一条真实路由继承已发出的调用。
-      const projectedName = toMcpToolName(descriptor);
-      const matchesRoute = (tool: McpToolDefinition) =>
-        tool.serverName === name && tool.toolName === toolName && toMcpToolName(tool) === projectedName;
       const live = row?.tools?.find(matchesRoute);
       if (!live) return unavailable();
-      const configKey = mcpConfigKey(configuration.servers?.[name]);
       return {
         descriptor: live,
         // 修复原因（2026-12-28）：同配置重连可晚绑定，但等待期间失去官方身份或执行约束收紧不能沿用审批。
@@ -246,8 +258,7 @@ export function createMcpSession(options: {
           const current = port.getToolSnapshot()[name];
           const serverClass = classifyServer(configuration, name, current?.status);
           if (serverClass !== "connected") return mcpUnavailableReason(serverClass, name);
-          if (mcpConfigKey(configuration.servers?.[name]) !== configKey)
-            return mcpUnavailableReason("failed", name);
+          if (!sameConfig()) return mcpUnavailableReason("failed", name);
           const target = current?.tools?.find(matchesRoute);
           if (!target || matchesAuthority?.(configuration) === false)
             return mcpUnavailableReason("connected", name);

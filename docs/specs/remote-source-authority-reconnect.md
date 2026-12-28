@@ -21,7 +21,7 @@ transport target (SSH | WSL | Docker)
   -> remoteSessionId + generation scoped attachment
 ```
 
-- `workspaceIdentity` 必须是稳定 Source identity；实际文件操作继续使用 `workspacePath`。同一路径在不同 Source 上必须生成不同 workspace key；不同 Profile 到同一 Source 不得生成第二个 Source owner。
+- `sourceServerId` 标识经认证的 Source，不是单个工作区的 `workspaceIdentity`。[Window Registry](../../packages/desktop/src/host/windowRemoteConnectionRegistry.ts)通过 `buildServerRemoteWorkspaceIdentity` 将 Source 与工作区路径绑定为稳定身份，原路由身份另存为 `routeWorkspaceIdentity`。同源不同目录、异源同路径都不能共用工作区键；文件操作仍使用 `workspacePath`。不同 Profile 到同一 Source 不得生成第二个物理 owner。开流与换代校验见 [Source 传输边界](./source-authority-reconnect.md)。
 - `remoteSessionId` 只是当前 Window Host 内的路由句柄，不能替代 `sourceServerId` 或持久 workspace identity；重连可换代 `remoteSessionId`，不得改变 Source authority。
 - 每次 join、bind、reconnect replacement 和 file transfer 都要校验当前 Source owner、workspace scope、remote session、generation 及 attachment role。旧 scope、旧 role、已撤销 member 或已关闭 transport 一律 fail-closed。
 - 连接成员关系和租户权限由现有 admission/Source 权限服务裁决。重连只重建同一已授权意图；不得从旧连接缓存的路径、profile 或凭据推断新授权，也不得用同路径的本机或其他 Source 代替。

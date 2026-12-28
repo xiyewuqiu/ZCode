@@ -1,11 +1,12 @@
-import { describe, expect, it } from "vitest";
-import type {
-  AgentExecutionTelemetryPort,
-  ToolExecutionSpanWriter,
-  ToolTraceStart,
-} from "@zcode/contracts";
+import { describe, expect, it, vi } from "vitest";
 import {
+  type AgentExecutionTelemetryPort,
+  type SessionEvent,
+  type ToolExecutionSpanWriter,
+  type ToolTraceStart,
+  CoreErrorType,
   HookEventName,
+  SessionEventType,
   createRootTraceContext,
   createSessionId,
   createToolCallId,
@@ -107,6 +108,33 @@ describe("ToolExecutor Agent telemetry", () => {
     expect(result.toolName).toBe("untrusted-user-derived-tool-name");
   });
 
+  it("空白工具名不查目录或候选提示，遥测占位不覆盖原名", async () => {
+    const lifecycle: string[] = [];
+    const registry = createToolRegistry();
+    const get = vi.spyOn(registry, "get");
+    const describeUnavailableTool = vi.fn(() => "unexpected");
+    const onStart = vi.fn();
+    const executor = createToolExecutor({
+      agentTelemetry: recordingTelemetry(lifecycle, onStart),
+      describeUnavailableTool,
+      emitEvent: async (event) => {
+        lifecycle.push(event.type);
+      },
+      permissionService: new PermissionService(defaultPermissionConfig),
+      registry,
+      sessionId: createSessionId("tool-agent-empty"),
+      turnId: createTurnId("turn-agent-empty"),
+    });
+    const toolCallId = createToolCallId("tool-call-agent-empty");
+    const result = await executor.execute({ id: toolCallId, input: {}, name: "  " });
+
+    expect(get).not.toHaveBeenCalled();
+    expect(describeUnavailableTool).not.toHaveBeenCalled();
+    expect(onStart).toHaveBeenCalledWith({ registeredToolName: "unknown", toolCallId });
+    expect(result).toMatchObject({ toolName: "  ", error: { type: CoreErrorType.ToolNotFound } });
+    expect(lifecycle).toEqual(["tool.start", "tool.run", SessionEventType.ToolCallError, "tool.fail:lookup"]);
+  });
+
   it("工具专属语义校验失败按 validation 显式收口", async () => {
     const lifecycle: string[] = [];
     let handlerCalled = false;
@@ -168,12 +196,23 @@ describe("ToolExecutor Agent telemetry", () => {
         riskLevel: "low",
         sideEffectScope: "none",
       },
-      handler: async () => "unexpected",
+      handler: async () => {
+        lifecycle.push("handler.execute");
+        return "unexpected";
+      },
     });
+    const get = vi.spyOn(registry, "get");
+    const toolCallId = createToolCallId("tool-call-agent-cancelled-before-handler");
     let start: ToolTraceStart | undefined;
+    const emitEvent = vi.fn(async (event: SessionEvent) => {
+      expect(event.type).toBe(SessionEventType.ToolCallError);
+      expect(lifecycle).toEqual(["tool.start", "tool.run"]);
+    });
     const executor = createToolExecutor({
-      agentTelemetry: recordingTelemetry(lifecycle, (input) => { start = input; }),
-      emitEvent: async () => {},
+      agentTelemetry: recordingTelemetry(lifecycle, (input) => {
+        start = input;
+      }),
+      emitEvent,
       permissionService: new PermissionService(defaultPermissionConfig),
       registry,
       sessionId: createSessionId("tool-agent-cancelled-before-handler"),
@@ -181,18 +220,22 @@ describe("ToolExecutor Agent telemetry", () => {
     });
 
     const result = await executor.execute(
-      {
-        id: createToolCallId("tool-call-agent-cancelled-before-handler"),
-        input: {},
-        name: "CancelledBeforeHandler",
-      },
+      { id: toolCallId, input: {}, name: "CancelledBeforeHandler" },
       { signal: controller.signal },
     );
 
     // 修复原因（2026-12-28）：未准入不能再查目录，业务结果仍保留原名，遥测只能用受控占位。
+    expect(get).not.toHaveBeenCalled();
+    expect(emitEvent).toHaveBeenCalledTimes(1);
+    expect(emitEvent).toHaveBeenCalledWith(expect.objectContaining({
+      type: SessionEventType.ToolCallError,
+      payload: { toolCallId, error: result.error },
+    }));
+    expect(start?.toolCallId).toBe(toolCallId);
     expect(start?.registeredToolName).toBe("unknown");
     expect(result.toolName).toBe("CancelledBeforeHandler");
     expect(result.success).toBe(false);
+    expect(result.error?.type).toBe(CoreErrorType.ToolCancelled);
     expect(lifecycle).toEqual(["tool.start", "tool.run", "tool.cancel:abort_signal"]);
   });
 
@@ -280,33 +323,93 @@ describe("ToolExecutor Agent telemetry", () => {
     expect(lifecycle).toEqual(["tool.start", "tool.run", "tool.fail:unhandled"]);
   });
 
-  it("已取消信号下工具执行直接抛出异常时按取消收口", async () => {
+  it.each(["turn", "shutdown"])("预取消后事件发布直接抛错仍按取消收口：%s", async (source) => {
     const lifecycle: string[] = [];
     const controller = new AbortController();
     controller.abort(new Error("cancelled"));
+    const failure = new Error("event sink failed after cancellation");
     const executor = createToolExecutor({
       agentTelemetry: recordingTelemetry(lifecycle, () => {}),
-      emitEvent: async () => {
-        throw new Error("event sink failed after cancellation");
+      emitEvent: async (event) => {
+        expect(event.type).toBe(SessionEventType.ToolCallError);
+        expect(lifecycle).toEqual(["tool.start", "tool.run"]);
+        throw failure;
       },
       permissionService: new PermissionService(defaultPermissionConfig),
       registry: createToolRegistry(),
+      runtimeShutdownSignal: source === "shutdown" ? controller.signal : undefined,
       sessionId: createSessionId("tool-agent-cancelled-reject"),
       turnId: createTurnId("turn-agent-cancelled-reject"),
     });
 
-    await expect(
-      executor.execute(
-        {
-          id: createToolCallId("tool-call-agent-cancelled-reject"),
-          input: {},
-          name: "missing-tool",
-        },
-        { signal: controller.signal },
-      ),
-    ).rejects.toThrow("event sink failed after cancellation");
-
+    const execution = executor.execute(
+      {
+        id: createToolCallId("tool-call-agent-cancelled-reject"),
+        input: {},
+        name: "missing-tool",
+      },
+      { signal: source === "turn" ? controller.signal : new AbortController().signal },
+    );
+    await expect(execution).rejects.toThrow("event sink failed after cancellation");
+    await expect(execution).rejects.toBe(failure);
     expect(lifecycle).toEqual(["tool.start", "tool.run", "tool.cancel:abort_signal"]);
+  });
+
+  // 修复原因（2026-12-28）：预取消只会走准入补位，无法证明已经进入 handler 的调用不会被二次结算。
+  it.each([
+    { cancel: false, terminal: "tool.fail:handler" },
+    { cancel: true, terminal: "tool.cancel:abort_signal" },
+  ])("进入 handler 后直接抛错只结算一次：$terminal", async ({ cancel, terminal }) => {
+    const lifecycle: string[] = [];
+    const controller = new AbortController();
+    const registry = createToolRegistry();
+    registry.register({
+      inputSchema: {},
+      metadata: {
+        concurrentSafe: true,
+        destructive: false,
+        name: "ThrowingHandler",
+        needsApproval: false,
+        readOnly: true,
+        riskLevel: "low",
+        sideEffectScope: "none",
+      },
+      handler: () => {
+        lifecycle.push("handler.execute");
+        if (cancel) controller.abort();
+        throw new Error("handler failed");
+      },
+    });
+    const onStart = vi.fn();
+    const executor = createToolExecutor({
+      agentTelemetry: recordingTelemetry(lifecycle, onStart),
+      emitEvent: async (event) => {
+        lifecycle.push(event.type);
+      },
+      permissionService: new PermissionService(defaultPermissionConfig),
+      registry,
+      sessionId: createSessionId("tool-agent-throwing-handler"),
+      turnId: createTurnId("turn-agent-throwing-handler"),
+    });
+    const toolCallId = createToolCallId("tool-call-agent-throwing-handler");
+    const result = await executor.execute(
+      { id: toolCallId, input: {}, name: "ThrowingHandler" },
+      { signal: controller.signal },
+    );
+
+    expect(onStart).toHaveBeenCalledWith({ registeredToolName: "ThrowingHandler", toolCallId });
+    expect(result.success).toBe(false);
+    if (cancel) expect(result.error?.type).toBe(CoreErrorType.ToolCancelled);
+    else expect(result.error?.message).toBe("handler failed");
+    expect(lifecycle).toEqual([
+      "tool.start",
+      "tool.run",
+      "permission:not_required",
+      SessionEventType.ToolCallStarted,
+      "handler.execute",
+      SessionEventType.ToolCallError,
+      terminal,
+    ]);
   });
 });
 

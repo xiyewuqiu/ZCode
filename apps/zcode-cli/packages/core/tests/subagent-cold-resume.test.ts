@@ -18,7 +18,7 @@ import {
   type ExploreSubagentPortOptions,
   type ExploreSubagentRuntimeRequest,
 } from "../src/subagent/runner.js";
-import { InMemoryRuntimeTaskRegistry } from "../src/runtime-task/registry.js";
+import { InMemoryRuntimeTaskRegistry, taskRegistrationToken } from "../src/runtime-task/registry.js";
 import { createRecordingSubagentSessionStore } from "./subagent-test-store.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
@@ -360,12 +360,26 @@ describe("child runtime presence", () => {
     try {
       const child = await port.run(run);
       await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
-      const before = await port.getTask!(child.agentId);
+      const registry = (runtime as unknown as { runtimeTaskRegistry: InMemoryRuntimeTaskRegistry }).runtimeTaskRegistry;
+      const before = (await port.getTask!(child.agentId))!;
+      const original = registry.agentTeamRegistration(child.agentId);
+      expect(typeof original).toBe("symbol");
+      expect(before.status).toBe("completed");
       const held = new Error("standalone owns child");
       reserve.mockRejectedValueOnce(held);
       await expect(port.sendMessage!(sendRequest(child.agentId))).rejects.toBe(held);
-      expect(reserve.mock.calls).toEqual([[before!.childSessionId], [before!.childSessionId]]);
-      expect(await port.getTask!(child.agentId)).toEqual(before);
+      expect(reserve.mock.calls).toEqual([[before.childSessionId], [before.childSessionId]]);
+      // 修复原因（2026-12-28）：热续接回滚还原全部业务字段，但可枚举的私有 patch 来源 symbol 必须换代。
+      // 分别核验完整字符串键快照与真实登记，不能把旧控制权也当成应恢复的终态。
+      const after = (await port.getTask!(child.agentId))!;
+      expect(Object.fromEntries(Object.entries(after))).toStrictEqual(Object.fromEntries(Object.entries(before)));
+      const restored = registry.agentTeamRegistration(child.agentId);
+      expect(typeof restored).toBe("symbol");
+      expect(restored).not.toBe(original);
+      // getTask 的公开类型缺少必填的 type；只补任务种类，展开后的 patchOrigin 必须来自各自快照。
+      const { type } = registry.get(child.agentId)!;
+      expect(taskRegistrationToken({ type, ...before })).toBe(original);
+      expect(taskRegistrationToken({ type, ...after })).toBe(restored);
       expect(model).toHaveBeenCalledOnce();
       expect(release).toHaveBeenCalledOnce();
     } finally {

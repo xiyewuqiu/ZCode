@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import {
   createSessionId,
   createTurnId,
@@ -7,6 +7,7 @@ import {
 } from "@zcode/contracts";
 import { createToolExecutor } from "../src/tool/executor.js";
 import { createToolRegistry } from "../src/tool/registry.js";
+import { TOOL_RESULT_MAX_TOKENS_ENV } from "../src/tool/result-persistence-format.js";
 import { toolSearchToolEntry } from "../src/tool/handlers/tool-search.js";
 import { PermissionService, defaultPermissionConfig } from "../src/permission/service.js";
 import { collectDiscoveredTools } from "../src/tool/search/history.js";
@@ -55,6 +56,27 @@ it.each([
   },
 );
 
+it.each(["tool", "environment"] as const)(
+  "rejects pure references under a one-token %s limit",
+  async (source) => {
+    if (source === "environment") vi.stubEnv(TOOL_RESULT_MAX_TOKENS_ENV, "1");
+    try {
+      const result = await execute(
+        { query: "lookup", max_results: 1 },
+        undefined,
+        [{ type: "tool_reference", toolName: "WebFetch" }],
+        "head",
+        source === "tool" ? 1 : undefined,
+      );
+      expect(result.success).toBe(false);
+      expect(result.error?.message).toContain("Tool result withheld");
+      expect(result.error?.message).not.toContain("WebFetch");
+    } finally {
+      if (source === "environment") vi.unstubAllEnvs();
+    }
+  },
+);
+
 it("keeps all references unchanged when a Hook returns a large context", async () => {
   const hookText = "说明".repeat(60_000);
   const result = await execute({ query: "lookup", max_results: -1 }, hookText);
@@ -86,6 +108,13 @@ it.each(["head", "tail"] as const)(
     const result = await execute({ query: "lookup", max_results: 1 }, undefined, blocks, direction);
     expect(Array.isArray(result.modelContent)).toBe(true);
     const projected = result.modelContent as ModelMessageContentBlock[];
+    // 引用不占正文预算，但仍须按完整展示文本计量，并与冷恢复的最终块一致。
+    expect(result.serialization).toMatchObject({
+      originalBytes: Buffer.byteLength(modelMessageContentToText(original)),
+      returnedBytes: Buffer.byteLength(modelMessageContentToText(projected)),
+      truncated: true,
+    });
+    expect(completedToolPartMetadata(result).modelContent).toEqual(projected);
     expect(projected.filter((b) => b.type === "tool_reference")).toEqual([blocks[1], blocks[3]]);
     if (direction === "head") expect(projected[0]).toEqual(blocks[0]);
     else expect(projected.slice(0, -1).at(-1)).toEqual(blocks[4]);
@@ -101,6 +130,7 @@ async function execute(
   hookText?: string,
   content?: ModelMessageContentBlock[],
   direction: "head" | "tail" = "head",
+  maxModelTokens?: number,
 ) {
   const registry = createToolRegistry();
   registry.register(
@@ -111,6 +141,7 @@ async function execute(
           resultBudget: {
             maxInlineBytes: 80,
             maxModelBytes: 80,
+            ...(maxModelTokens === undefined ? {} : { maxModelTokens }),
             strategy: "truncate",
             preview: { direction },
           },

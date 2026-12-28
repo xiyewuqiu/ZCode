@@ -427,8 +427,7 @@ HTTP 连接头 / stdio 管道 → 固定 hello（版本 ∩ 已接线整组 ∩ 
   `EventSource` 支持承诺（`/v1/events` 是 POST + Authorization 头，不是浏览器 EventSource
   的 GET cookie/bearer 模式）、无远程（非回环）绑定；stdio 仍按行串行处理请求，无请求并发
   乱序执行（订阅帧是在顺序处理响应之间穿插推送的）。
-- 构建入口：`packages/server/tsup.config.ts` 已声明 `entry-external-http` / `entry-external-stdio`
-  入口；远程单文件 bundle 是否纳入另行接线（本轮不构建、不改构建流程）。
+- 构建入口：[Server 构建配置](../../packages/server/tsup.config.ts)单独声明 `entry-external-http` 和 `entry-external-stdio`。[远端单文件构建](../../packages/server/build-remote.ts)的入口是内部 `src/entry-stdio.ts`，不是外部 stdio 入口。独立入口的声明不能证明远端已开放[外部控制面](./external-api-control-plane.md)，也不是产物验证记录。
 
 ## 6. 兼容与版本规则
 
