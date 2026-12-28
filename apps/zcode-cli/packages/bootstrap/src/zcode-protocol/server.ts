@@ -725,10 +725,15 @@ export class ZCodeProtocolAgentServer {
       const stop = request.method === zcodeProtocolMethods.sessionStop;
       const pause = request.method === zcodeProtocolMethods.sessionGoal && command?.action === "pause";
       const close = request.method === zcodeProtocolMethods.sessionClose;
+      const resume = request.method === zcodeProtocolMethods.sessionResume;
       const interrupt = stop || pause || (request.method === V4_METHODS.command && !!command && mayInterruptForeground(command));
-      const targetId = interrupt || close || request.method === zcodeProtocolMethods.sessionCancelBackgroundTask
+      const targetId = interrupt || close || resume || request.method === zcodeProtocolMethods.sessionCancelBackgroundTask
         ? requestSessionId(request.method, command?.sessionId) : undefined;
       const original = targetId ? this.context.sessions.get(targetId) : undefined;
+      // 修复原因（2026-12-28）：关闭先摘册再排空，不能把此时收到的 resume 当成下一次冷启动。
+      if (resume && targetId && this.context.sessionLifecycle?.isStopping(targetId)) {
+        throw new ProtocolRequestError(-32009, "Session runtime is retiring", { code: "conflict" });
+      }
       const execution = interrupt && original && targetId
         ? captureSessionExecutionTarget(original, () => this.context.sessions.get(targetId) === original)
         : undefined;
@@ -751,8 +756,10 @@ export class ZCodeProtocolAgentServer {
       for (const id of requestSessionIds)
         await this.context.deps.sessionStore?.assertSessionNotDeleting?.(id as SessionId);
       this.runtimeResources.assertServing();
+      // 修复原因（2026-12-28）：热恢复不能在屏障后改用后继或重启已关闭的实例；冷请求仍可合并首次激活。
+      const pinned = !resume || original !== undefined;
       if (targetId && (this.clientDisconnectError || epoch !== this.connectionEpoch ||
-          this.context.sessions.get(targetId) !== original || execution?.isCurrent() === false)) {
+          (pinned && this.context.sessions.get(targetId) !== original) || execution?.isCurrent() === false)) {
         if (stop) return this.ok(request.id, {});
         if (close) return this.ok(request.id, { closed: false });
         throw new ProtocolRequestError(-32009, "Session execution changed during admission", { code: "conflict" });
@@ -765,6 +772,16 @@ export class ZCodeProtocolAgentServer {
       const result = isLegacySessionWrite(request.method)
         ? await this.dispatchLegacyWrite(request.method, request, pause ? execution : undefined)
         : await this.dispatchRequest(request);
+      // 修复原因（2026-12-28）：关闭必须排空原代，但旧连接不能用迟到的成功回执确认后继也已关闭。
+      if (targetId && (close || resume)) {
+        const disconnected = this.clientDisconnectError || epoch !== this.connectionEpoch;
+        if (close && (disconnected || this.context.sessions.has(targetId) || this.context.sessionLifecycle?.hasPendingWork(targetId))) {
+          return this.ok(request.id, { closed: false });
+        }
+        if (resume && (disconnected || !this.context.sessionLifecycle?.isReady(targetId))) {
+          throw new ProtocolRequestError(-32009, "Session changed during resume", { code: "conflict" });
+        }
+      }
       return this.ok(request.id, result);
     } catch (error) {
       if (epoch === this.connectionEpoch) this.postResponseOutbox.delete(request.id);

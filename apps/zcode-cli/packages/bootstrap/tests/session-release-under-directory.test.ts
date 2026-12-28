@@ -191,6 +191,13 @@ describe("执行宿主空闲握手", () => {
       expect(await server.handleMessage({
         id: 3, method: zcodeProtocolMethods.sessionLifecycleEnsureReady, params: { sessionId },
       })).toMatchObject({ error: { code: -32009 } });
+      for (const method of [
+        zcodeProtocolMethods.sessionResume, zcodeProtocolMethods.sessionStop, zcodeProtocolMethods.sessionClose,
+        zcodeProtocolMethods.sessionCancelBackgroundTask, zcodeProtocolMethods.sessionSend,
+      ]) {
+        expect(await server.handleMessage({ id: 4, method, params: { sessionId: ` ${sessionId} ` } }))
+          .toMatchObject({ error: { code: -32009 } });
+      }
       expect(check).toHaveBeenCalledTimes(1);
       expect(await request(server, zcodeProtocolMethods.sessionReleaseIdle, { sessionId: inWorktree.sessionId }))
         .toEqual({ released: true });
@@ -341,6 +348,168 @@ describe("执行宿主空闲握手", () => {
       .toEqual({ released: false });
   });
 
+  it("旧 resume 按规范化 ID 持有请求；删除预检期间关闭后不重新激活", async () => {
+    const { server, context, inProject } = await boot();
+    const { sessionId } = inProject;
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const check = vi.fn(async () => {}).mockImplementationOnce(() => {
+      entered.resolve();
+      return proceed.promise;
+    });
+    context.deps.sessionStore = { assertSessionNotDeleting: check } as unknown as NonNullable<typeof context.deps.sessionStore>;
+    const initialize = vi.spyOn(context.sessionLifecycle!, "initialize");
+    const pending = server.handleMessage({
+      id: 2, method: zcodeProtocolMethods.sessionResume, params: { sessionId: ` ${sessionId}\t` },
+    });
+    try {
+      await entered.promise;
+      expect(check).toHaveBeenCalledWith(sessionId);
+      expect(context.sessionRequestCounts?.get(sessionId)).toBe(1);
+      expect(context.sessionResidentPool!.operationCount(sessionId)).toBe(1);
+      expect(await request(server, zcodeProtocolMethods.sessionReleaseIdle, { sessionId })).toEqual({ released: false });
+      expect(await request(server, zcodeProtocolMethods.sessionClose, { sessionId: ` ${sessionId} ` }))
+        .toEqual({ closed: true });
+    } finally {
+      proceed.resolve();
+    }
+    expect(await pending).toMatchObject({ error: { code: -32009 } });
+    expect(initialize).not.toHaveBeenCalled();
+    expect(context.sessionRequestCounts?.has(sessionId)).toBe(false);
+    expect(context.sessionResidentPool!.operationCount(sessionId)).toBe(0);
+  });
+
+  it.each(["record", "connection"])("旧 resume 快照等待时更换 %s，只拒绝迟到快照", async (change) => {
+    const { server, context, inProject } = await boot();
+    const { sessionId } = inProject;
+    const original = context.sessions.get(sessionId)!;
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    vi.spyOn(inProject, "readTodos").mockImplementationOnce(async () => {
+      entered.resolve();
+      await proceed.promise;
+      return [];
+    });
+    const close = vi.spyOn(inProject, "close");
+    const pending = server.handleMessage({
+      id: 2, method: zcodeProtocolMethods.sessionResume, params: { sessionId: ` ${sessionId} ` },
+    });
+    const current = change === "record" ? { ...original } : original;
+    try {
+      await entered.promise;
+      if (change === "record") context.sessions.set(sessionId, current);
+      else server.setNotificationSink(vi.fn());
+    } finally {
+      proceed.resolve();
+    }
+    expect(await pending).toMatchObject({ error: { code: -32009 } });
+    expect(context.sessions.get(sessionId)).toBe(current);
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it("旧 close 不排在旧写后；摘册后仍封住 resume，真实 Inbox 排空才归还预留，换接不签成功", async () => {
+    const { server, context, inProject } = await boot();
+    const { sessionId } = inProject;
+    const params = { sessionId: ` ${sessionId} ` };
+    const release = vi.fn(async () => {});
+    context.sessions.get(sessionId)!.releaseRuntimeReservation = release;
+    const writing = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const setMode = inProject.setMode.bind(inProject);
+    vi.spyOn(inProject, "setMode").mockImplementationOnce(async (mode) => {
+      writing.resolve();
+      await proceed.promise;
+      return setMode(mode);
+    });
+    const gateway = context.v4Gateway!;
+    const draining = Promise.withResolvers<void>();
+    const finish = gateway.finishSessionRelease.bind(gateway);
+    vi.spyOn(gateway, "finishSessionRelease").mockImplementationOnce((id) => {
+      draining.resolve();
+      return finish(id);
+    });
+    const projection = vi.spyOn(gateway, "releaseSessionProjection");
+    const notify = vi.spyOn(context, "notify");
+    const write = server.handleMessage({
+      id: 2, method: zcodeProtocolMethods.sessionSetMode, params: { ...params, mode: "plan" },
+    });
+    await writing.promise;
+    const closing = request(server, zcodeProtocolMethods.sessionClose, params);
+    const checked = Promise.withResolvers<void>();
+    const resumeGate = Promise.withResolvers<void>();
+    const initialize = vi.spyOn(context.sessionLifecycle!, "initialize");
+    try {
+      await draining.promise;
+      expect(projection).toHaveBeenCalledWith(sessionId);
+      expect(context.sessions.has(sessionId)).toBe(false);
+      expect(context.sessionLifecycle!.isStopping(sessionId)).toBe(true);
+      expect(release).not.toHaveBeenCalled();
+      server.setNotificationSink(vi.fn());
+      context.deps.sessionStore = {
+        assertSessionNotDeleting: () => { checked.resolve(); return resumeGate.promise; },
+        getSession: async () => null,
+        messages: async () => [],
+      } as unknown as NonNullable<typeof context.deps.sessionStore>;
+      const resume = server.handleMessage({ id: 3, method: zcodeProtocolMethods.sessionResume, params });
+      await Promise.race([checked.promise, resume]);
+      proceed.resolve();
+      expect(await write).toHaveProperty("result");
+      expect(await closing).toEqual({ closed: false });
+      expect(release).toHaveBeenCalledOnce();
+      resumeGate.resolve();
+      expect(await resume).toMatchObject({ error: { code: -32009 } });
+      expect(initialize).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({ method: "state.updated" }));
+      expect(context.sessionRequestCounts?.has(sessionId)).toBe(false);
+    } finally {
+      proceed.resolve();
+      resumeGate.resolve();
+    }
+  });
+
+  it("旧 close 排空失败不签成功，不归还原预留", async () => {
+    const { server, context, inProject } = await boot();
+    const { sessionId } = inProject;
+    const release = vi.fn(async () => {});
+    context.sessions.get(sessionId)!.releaseRuntimeReservation = release;
+    vi.spyOn(context.v4Gateway!, "finishSessionRelease").mockRejectedValueOnce(new Error("drain failed"));
+    expect(await server.handleMessage({
+      id: 2, method: zcodeProtocolMethods.sessionClose, params: { sessionId: ` ${sessionId} ` },
+    })).toHaveProperty("error");
+    expect(release).not.toHaveBeenCalled();
+    expect(context.sessionLifecycle!.hasPendingWork(sessionId)).toBe(true);
+  });
+
+  it("后台取消迟到只结算原调用，不更新同号后继的状态", async () => {
+    const { server, context, inProject } = await boot();
+    const { sessionId } = inProject;
+    const original = context.sessions.get(sessionId)!;
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const cancel = vi.fn(async (taskId: string) => {
+      entered.resolve();
+      await proceed.promise;
+      return { taskId, status: "cancelled" as const, cancelled: true };
+    });
+    inProject.cancelBackgroundTask = cancel;
+    const notify = vi.spyOn(context, "notify");
+    const pending = request(server, zcodeProtocolMethods.sessionCancelBackgroundTask, {
+      sessionId: ` ${sessionId} `, taskId: "work",
+    });
+    const next = { ...original, app: { ...inProject, cancelBackgroundTask: vi.fn() } };
+    try {
+      await entered.promise;
+      context.sessions.set(sessionId, next);
+    } finally {
+      proceed.resolve();
+    }
+    expect(await pending).toMatchObject({ taskId: "work", cancelled: true });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(next.app.cancelBackgroundTask).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalledWith(expect.objectContaining({ method: "state.updated" }));
+    expect(context.sessions.get(sessionId)).toBe(next);
+  });
+
   it("条件关闭不能越过在途命令、尚未发事件的首发持久化或原实例边界", async () => {
     const { server, context, inProject } = await boot();
     const { sessionId } = inProject;
@@ -348,7 +517,7 @@ describe("执行宿主空闲握手", () => {
     record.persistence = "deferred";
     const close = vi.spyOn(inProject, "close");
     const releaseDraft = () => request(server, zcodeProtocolMethods.sessionClose, {
-      sessionId, expectedPersistence: "deferred",
+      sessionId: ` ${sessionId} `, expectedPersistence: "deferred",
     });
     const commands = vi.spyOn(context.v4Gateway!, "hasResidencyBlockingCommands").mockReturnValue(true);
     expect(await releaseDraft()).toEqual({ closed: false });
@@ -369,7 +538,7 @@ describe("执行宿主空闲握手", () => {
     const record = context.sessions.get(sessionId)!;
     const command = vi.spyOn(context.v4Gateway!, "handleCommand");
     record.activeAbortController = new AbortController();
-    const stop = request(server, zcodeProtocolMethods.sessionStop, { sessionId });
+    const stop = request(server, zcodeProtocolMethods.sessionStop, { sessionId: ` ${sessionId} ` });
     const v4 = server.handleMessage({
       id: 4, method: V4_METHODS.command,
       params: { type: "pauseGoal", sessionId, commandId: "old", payload: {} },

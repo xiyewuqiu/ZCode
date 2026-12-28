@@ -89,7 +89,11 @@ export function getSessionLifecycle(
 ): SessionLifecycleController {
   return (context.sessionLifecycle ??= new SessionLifecycleController({
     exists: async (sessionId) => {
-      const persisted = await context.deps.sessionStore?.getSession(sessionId as SessionId);
+      // 修复原因（2026-12-28）：局部替身会话存储可能只实现本轮需要的接口；缺 getSession
+      // 时按内存登记判断，不能把测试存储的缺省方法变成未处理异常。
+      const store = context.deps.sessionStore;
+      const persisted = typeof store?.getSession === "function"
+        ? await store.getSession(sessionId as SessionId) : undefined;
       if (persisted?.time.deleted !== undefined) return false;
       return Boolean(persisted || context.sessions.has(sessionId));
     },

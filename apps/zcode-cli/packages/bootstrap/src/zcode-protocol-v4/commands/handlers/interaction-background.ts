@@ -118,7 +118,8 @@ async function resolveInteraction(
   const delivered = resolution.status === "resolved";
   // 未命中或同一归属的重复回复都返回 accepted；只有实际提交的授权才能作为新会话
   // 默认权限的依据。已知的错误 owner/turn/生命周期状态在上面已经明确拒绝。
-  if (delivered && mode) {
+  // 修复原因（2026-12-28）：外部普通审批也要证明实际送达；迟到响应不补凭据，不回显自由文本或答案正文。
+  if (delivered && (mode || envelope.clientId.startsWith("external:"))) {
     return {
       type: "resolveInteraction",
       resolvedBy: { clientId: envelope.clientId, optionId: payload.answer.optionId },

@@ -1682,7 +1682,12 @@ async function activateReservedSession(
 export async function resumeSession(context: ZCodeProtocolAgentServerContext, rawParams: unknown) {
   const params = parseParams(zcodeSessionResumeParamsSchema, rawParams);
   const activated = await activateSessionForResume(context, params);
-  return await snapshot(context, activated.record, activated.knownSession);
+  const result = await snapshot(context, activated.record, activated.knownSession);
+  // 修复原因（2026-12-28）：快照异步读期间原代可被关闭。只拒绝迟到回执，不按 ID 清理或重启。
+  if (context.sessions.get(params.sessionId) !== activated.record || !context.sessionLifecycle?.isReady(params.sessionId)) {
+    throw new ProtocolRequestError(-32009, "Session changed during resume", { code: "conflict" });
+  }
+  return result;
 }
 
 async function repairLegacyRemoteSessionWorkspaceForResume(
@@ -3194,6 +3199,10 @@ export async function cancelBackgroundTask(
   }
 
   const result = await record.app.cancelBackgroundTask(params.taskId);
+  // 修复原因（2026-12-28）：旧取消已由原 app 结算，不能借同号后继生成快照或递增版本。
+  if (context.sessions.get(params.sessionId) !== record || context.sessionLifecycle?.isStopping(params.sessionId)) {
+    return result;
+  }
   // 后台 bash 取消是运行态变更，不会经过普通 prompt 终态。
   // 取消后立即发 state.updated，让桌面 continuous 和手机 replayable 都通过各自 snapshot 边界刷新投影。
   await afterStateMutation(context, record, "background_task_cancelled");
@@ -3271,16 +3280,23 @@ export async function releaseSessionsUnderDirectory(
   rawParams: unknown,
 ) {
   const params = parseParams(zcodeSessionReleaseUnderDirectoryParamsSchema, rawParams);
-  const sessionIds = [...context.sessions]
-    .filter(([, record]) => isPathWithin(params.directory, record.workspace.workspacePath))
-    .map(([sessionId]) => sessionId);
-  const busy = sessionIds.filter((id) =>
-    context.isSessionHandingOff?.(id) || context.sessionRequestCounts?.has(id) ||
-    context.sessionResidentPool?.operationCount(id) || readSessionBusyState(context, id) !== "idle",
-  );
+  const captured = [...context.sessions]
+    .filter(([, record]) => isPathWithin(params.directory, record.workspace.workspacePath));
+  const sessionIds = captured.map(([sessionId]) => sessionId);
+  const records = new Map(captured);
+  // 修复原因（2026-12-28）：首个实例退订可同步重入启动事件，必须在每个实例占位前
+  // 复核原登记仍空闲；发现新的会话工作就撤退，不能强关已被唤醒的实例。
+  const stillEligible = (id: string) => {
+    const record = records.get(id);
+    return record !== undefined && context.sessions.get(id) === record &&
+      !context.isSessionHandingOff?.(id) && !context.sessionRequestCounts?.has(id) &&
+      !context.sessionResidentPool?.operationCount(id) && readSessionBusyState(context, id) === "idle";
+  };
+  const busy = sessionIds.filter((id) => !stillEligible(id));
   if (busy.length > 0) return { released: [], busy };
   // 串行等待会让后面的 ID 在首个 close 期间被复用；整批先同步占位，再等所有实例收尾。
-  const results = await Promise.allSettled(sessionIds.map((id) => deactivateSessionRecord(context, id)));
+  const results = await Promise.allSettled(sessionIds.map((id) =>
+    deactivateSessionRecord(context, id, () => stillEligible(id))));
   const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
   if (errors.length) throw new AggregateError(errors, "Directory session release failed");
   return { released: sessionIds, busy: [] };
@@ -3386,9 +3402,15 @@ export async function generateWorkspaceText(
     };
   } finally {
     streaming = false;
-    if (!active) {
-      await app.close?.();
-      abortSignal?.throwIfAborted();
+    // 修复原因（2026-12-28）：借用不论模型成功、失败还是取消都必须在本轮结束时归还；
+    // 遗漏会让原 record 的收尾计数永远非零，工作区生成完成后仍被判定忙碌。
+    try {
+      if (!active) {
+        await app.close?.();
+        abortSignal?.throwIfAborted();
+      }
+    } finally {
+      if (releaseBorrow) releaseBorrow();
     }
   }
 }
@@ -4701,6 +4723,9 @@ function emitStateUpdated(
   reason: string,
   patch: unknown,
 ): void {
+  // 修复原因（2026-12-28）：关闭排空仍会收到旧写和取消的快照，不能向同号后继发布旧版本。
+  const { sessionId } = record.app;
+  if (context.sessions.get(sessionId) !== record || context.sessionLifecycle?.isStopping(sessionId)) return;
   const notification: ZCodeStateUpdatedNotification = {
     patch,
     reason,

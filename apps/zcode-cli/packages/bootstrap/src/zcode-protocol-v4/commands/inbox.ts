@@ -394,6 +394,15 @@ export class CommandInbox {
       }
       if (stopping()) return stopAdmission();
       const decision = this.decide(envelope);
+      // 修复原因（2026-12-28）：空结果 ACK 也须证明原始目标。只绑定新裁决，绝不拿重投信封给回源事实补身份。
+      if (envelope.clientId.startsWith("external:") && !missingStopTarget) {
+        const { clientId, sessionId, type, payload } = envelope;
+        decision.ack.externalBinding = {
+          clientId, sessionId, type,
+          ...(type === "stop" ? { expectedForegroundExecutionId: (payload as CommandPayloadMap["stop"]).expectedForegroundExecutionId } : {}),
+          ...(type === "resolveInteraction" ? { interactionId: (payload as CommandPayloadMap["resolveInteraction"]).interactionId } : {}),
+        };
+      }
       if (decision.kind === "ack") {
         // 缺目标的旧重试不能用一次新 noop 覆盖已淘汰、结果仍不明的原键。
         finish(decision.ack, !missingStopTarget);

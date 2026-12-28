@@ -35,6 +35,46 @@ function envelope(partial: Partial<CommandEnvelope> = {}): CommandEnvelope {
 }
 
 describe("CommandInbox ACK 裁决", () => {
+  it("外部交互只把实际送达的裁决关联到原会话，原键回放不补写后来者身份", async () => {
+    const registry = new V4InteractionRegistry({ now: () => 10 });
+    const executor = new V4CommandExecutor({ getRecord: () => undefined, interactions: registry });
+    const delivered = vi.fn();
+    const remove = registry.register("ask", delivered, { kind: "askUserQuestion", sessionId: "s-1" });
+    const inbox = new CommandInbox(makeHost());
+    const request = envelope({
+      type: "resolveInteraction", clientId: "external:a",
+      payload: { interactionId: "ask", answer: { freeText: "private response" } },
+    });
+    const admitted = await inbox.handle(request);
+    if (admitted.kind !== "execute") throw new Error("expected interaction admission");
+    const result = await executor.execute(admitted.envelope);
+    remove();
+    const ack = admitted.settle({ status: "accepted", result });
+    expect(ack).toMatchObject({
+      externalBinding: { sessionId: "s-1", type: "resolveInteraction", clientId: "external:a", interactionId: "ask" },
+      result: { type: "resolveInteraction", resolvedBy: { clientId: "external:a" } },
+    });
+    expect(JSON.stringify(ack)).not.toContain("private response");
+    expect((await inbox.handle(request)).ack).toEqual({ ...ack, status: "duplicate" });
+    expect((await inbox.handle({ ...request, clientId: "external:b" })).ack.reasonCode).toBe("proto.commandConflict");
+    expect((await inbox.query([{ sessionId: "s-1", commandId: request.commandId }]))[0]?.result).toEqual(ack);
+    expect(delivered).toHaveBeenCalledOnce();
+    await expect(executor.execute({ ...request, commandId: "late" })).resolves.toBeUndefined();
+  });
+
+  it("外部空结果控制命令只绑定新裁决，不以重投参数认领旧事实", async () => {
+    const request = envelope({ type: "compact", payload: {}, clientId: "external:a" });
+    const inbox = new CommandInbox(makeHost());
+    const admitted = await inbox.handle(request);
+    if (admitted.kind !== "execute") throw new Error("expected compact admission");
+    const ack = admitted.settle({ status: "accepted" });
+    expect(ack.externalBinding).toEqual({ clientId: "external:a", sessionId: "s-1", type: "compact" });
+    expect(ack.result).toBeUndefined();
+    const cold = new CommandInbox(makeHost({
+      lookupTimelineCommand: async () => ({ commandId: request.commandId, status: "accepted", revisionAtDecision: 7 }),
+    }));
+    expect((await cold.handle(request)).ack).not.toHaveProperty("externalBinding");
+  });
   it("重启等待在途命令结算，之后查询重新读取持久事实", async () => {
     const lookup = vi.fn(async () => null);
     const inbox = new CommandInbox(makeHost({ lookupDiscardedCommand: lookup }));
