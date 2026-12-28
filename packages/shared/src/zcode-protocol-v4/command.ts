@@ -592,7 +592,21 @@ export const commandResultSchema = z.discriminatedUnion("type", [
 ]);
 export type CommandResult = z.infer<typeof commandResultSchema>;
 
+// 修复原因（2026-12-28）：Host 与查询都会重解析 ACK；原始目标必须穿过同一 schema，不能由接收端回填。
+const externalBindingSchema = commandEnvelopeFieldsSchema.pick({ clientId: true, sessionId: true, type: true })
+  .extend({
+    interactionId: opaqueProtocolIdSchema.optional(),
+    expectedForegroundExecutionId: opaqueProtocolIdSchema.optional(),
+  })
+  .strict()
+  .refine((binding) =>
+    (binding.type === "createSession") === (binding.sessionId === null) &&
+    (binding.type === "resolveInteraction") === (binding.interactionId !== undefined) &&
+    (binding.type === "stop") === (binding.expectedForegroundExecutionId !== undefined),
+  );
+
 export const commandAckSchema = z.object({
+  externalBinding: externalBindingSchema.optional(),
   /** 会话创建期采用的 App Memory 开关；旧发送端缺省表示未知。 */
   memoryEnabled: z.boolean().optional(),
   ttftExcluded: z.literal("capacity").optional(),

@@ -4,6 +4,7 @@
 
 - 旧主协议版本与 v4 物理帧版本相互独立。共同的显示载荷、版本常量直接复用叶子定义；只有线形状相同才允许别名，不能反向导入依赖旧入口的 v4 命令模块。
 - `external-api.ts` 是六组核心能力、版本交集、请求与响应 schema 的定义处。未知声明可协商，不自动授权；可选扩展与实际端口裁剪由 server 负责。业务 ID 原样往返，文本与 workspace 身份按各自规则校验；请求 id 不是命令幂等键。
+- External API 的原生命令回执仍走 `@zcode/shared/zcode-protocol-v4` 的 `commandAckSchema`。可选且严格的 `externalBinding` 仅关联原 clientId、sessionId 桶、type 和适用的交互号或执行号；不携带回答、子绑定或租约，不新增对外字段。旧 ACK 可解析，外部成功确认要求绑定，见[控制面 §5.3](../../../../docs/specs/external-api-control-plane.md)。
 - `session/bindChild` 是 CLI 向发起服务的反向确认，不是用户写命令。`residentChildBindingId` 仅作当次关联；Host、服务和原 Worker 校验归属后才能执行。`session/releaseIdle` 只认可目标实例的明确回执，`workspace/checkIdle` 不生成或转移租约。
 - 传输解析、命令准入、权限和异步结果归属分层处理。这里不持有连接或会话状态，不实现兜底重发。类型由 schema 推导；消费者仍可从原路径使用 `shape` 及 Zod 对象组合方法。
 
