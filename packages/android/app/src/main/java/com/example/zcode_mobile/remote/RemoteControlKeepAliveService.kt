@@ -20,9 +20,8 @@ class RemoteControlKeepAliveService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         ensureNotificationChannel()
 
-        // Bugfix: 纯浏览器后台后 WebView/JS/WebSocket 容易被系统暂停或回收。
-        // 前台服务不能保证 WebView socket 永不断，但能给远控会话一个用户可见的保活边界，
-        // 降低进程被杀概率；真正的状态恢复仍交给 web 端 replayable snapshot 协议完成。
+        // 修复原因（2026-12-29）：前台服务只能降低进程被回收的概率，无法判断页面是否已连接。
+        // 通知只唤回 Activity；连接状态和会话恢复由页面负责。
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_remote_control)
             .setContentTitle(getString(R.string.remote_keep_alive_title))

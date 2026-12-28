@@ -31,5 +31,5 @@
     <string name="remote_keep_alive_title">ZCode remote page is open</string>
     <string name="remote_keep_alive_text">Tap to return and check the connection.</string>
     <string name="remote_keep_alive_channel">Remote control</string>
-    <string name="remote_keep_alive_channel_description">Connection status for ZCode remote control sessions.</string>
+    <string name="remote_keep_alive_channel_description">Tap the notification to return to ZCode and check the connection on the remote page.</string>
 </resources>

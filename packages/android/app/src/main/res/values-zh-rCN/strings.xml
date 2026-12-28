@@ -32,5 +32,5 @@
     <string name="remote_keep_alive_title">ZCode 远控页面已打开</string>
     <string name="remote_keep_alive_text">点击返回页面查看连接状态。</string>
     <string name="remote_keep_alive_channel">远程控制</string>
-    <string name="remote_keep_alive_channel_description">ZCode 手机远控会话的连接状态。</string>
+    <string name="remote_keep_alive_channel_description">点击通知返回 ZCode，在远控页面查看连接状态。</string>
 </resources>
