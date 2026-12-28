@@ -51,15 +51,14 @@ export function SessionResidentAccessNotice({
 
   const state = view.state;
   const takingOver = state === "taking-over";
-  const message = state === "failed" && view.ownerBusy
-    ? copy.ownerBusy
-    : state === "readonly" && !view.canTakeover
-      ? copy.viewOnly
+  // 修复原因（2026-12-28）：只有当前页面确实提供接管按钮时，才提示用户可以接管。
+  const showTakeover = Boolean(onTakeover) && (takingOver ||
+    (view.canTakeover && (state === "readonly" || state === "failed")));
+  const message = (state === "readonly" || state === "failed") && !showTakeover
+    ? copy.viewOnly
+    : state === "failed" && view.ownerBusy
+      ? copy.ownerBusy
       : copy[messageKey[state]];
-  const showTakeover =
-    Boolean(onTakeover) &&
-    (view.canTakeover || takingOver) &&
-    (state === "readonly" || state === "failed" || takingOver);
   const showReconnect =
     Boolean(onReconnect) && (state === "unavailable" || state === "disconnected");
 
@@ -74,7 +73,7 @@ export function SessionResidentAccessNotice({
       <span className="min-w-0 flex-1 break-words">
         {message}
         {view.backgroundRunning && (state === "readonly" || state === "failed") ? (
-          <span className="block">{copy.backgroundRunning}</span>
+          <span className="block" data-testid="session-background-running">{copy.backgroundRunning}</span>
         ) : null}
       </span>
       {showTakeover ? (
