@@ -154,9 +154,11 @@ export interface WorkspaceZCodeUIState {
   /**
    * ZCode Agent 的 workspace 初始化状态。
    *
-   * 单 ZCode Agent 迁移后继续按 provider 分桶会保留多份已经不会再被真实运行时更新的旧状态，
-   * UI 在 task / draft / remote identity 切换时容易读到历史 provider 的 ready/failed。这里把状态收敛成
-   * workspace 单一事实源，provider 参数只作为旧调用兼容输入。
+   * 迁移后若继续为同一 workspace 保留多份初始化状态，会让 task / draft / remote identity 切换时读到历史
+   * ready/failed。这里统一以 workspace 为唯一事实源，调用方只按 workspace identity 定位。
+   *
+   * 修复原因（2026-12-29）：`setWorkspaceInitState` 已不再接收旧的 provider 参数，原注释仍描述分桶兼容语义，
+   * 会把已经退役的状态模型误导为当前契约；本次只更新注释，不改变状态读写。
    */
   workspaceInit: WorkspaceInitState;
   /** 草稿态尚未创建 taskId 前的短期运行状态；已有 task 的状态从 taskRuntimeByTaskId 派生。 */
