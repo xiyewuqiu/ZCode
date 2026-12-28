@@ -3225,23 +3225,26 @@ function disposeResidentOwner(): void {
   rawLocalAgent = undefined;
 }
 
-async function disposeHostResources(reason: string): Promise<HostShutdownResult> {
-  databaseStartup?.dispose();
+function disposeHostResources(reason: string): Promise<HostShutdownResult> {
+  if (disposeHostResourcesInFlight) return disposeHostResourcesInFlight;
   if (hasDisposedHostResources) {
-    return (
-      (await disposeHostResourcesInFlight) ?? {
-        exitCode: 0,
-        failedPhases: [],
-        timedOutPhases: [],
-      }
-    );
+    return Promise.reject(new Error("Host exit cleanup already started without a shutdown drain"));
   }
+  // 修复原因（2026-12-28）：撤销启动和 abort 会同步重入。先发布同一屏障，不能让重入者把空引用当成排空成功。
+  const shutdown = Promise.withResolvers<HostShutdownResult>();
   hasDisposedHostResources = true;
+  disposeHostResourcesInFlight = shutdown.promise;
+  shutdown.resolve(drainAndDisposeHostResources(reason));
+  return shutdown.promise;
+}
+
+async function drainAndDisposeHostResources(reason: string): Promise<HostShutdownResult> {
+  databaseStartup?.dispose();
   for (const controller of workspaceBindAbortControllers.values()) controller.abort();
   for (const controller of projectNavigationAbortControllers.values()) controller.abort();
   projectNavigationAbortControllers.clear();
 
-  disposeHostResourcesInFlight = (async () => {
+  const shutdownResult = await (async () => {
     logger.info(`disposing host resources, reason=${reason}`);
 
     appControlNavigation.dispose();
@@ -3351,7 +3354,6 @@ async function disposeHostResources(reason: string): Promise<HostShutdownResult>
     return shutdownResult;
   })();
 
-  const shutdownResult = await disposeHostResourcesInFlight;
   flushHostE2ECoverage((error) => {
     logger.warn("[e2e-coverage] host coverage flush failed", error);
   });

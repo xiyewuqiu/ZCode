@@ -326,7 +326,28 @@ export function createResidentExecutionClient(channel: IChannel, warn: (error: u
             };
             return key.startsWith("onDynamic") ? (...args: unknown[]) => event(args) : event([]);
           }
-          if (!executionMethods.has(key) && !workspaceManagement.has(key) && !modelCalls.has(key)) return Reflect.get(target, key);
+          if (!executionMethods.has(key) && !workspaceManagement.has(key) && !modelCalls.has(key)) {
+            const member = Reflect.get(target, key);
+            // 修复原因（2026-12-28）：管理面由窗口复用，直接返回方法会让旧页面在重挂后继续调用它。
+            // 复用本连接的关闭事实，在实际调用时检查；Host 回收私有 Agent 不依赖内部连接仍在线。
+            if (typeof member !== "function") return member;
+            if (key === "disposeAll" || key === "disposeAllAndWait") return origin === "internal" ? member : undefined;
+            if (key === "hasActiveCuaOperationTurn") return () => !closed && target.hasActiveCuaOperationTurn?.() === true;
+            if (key === "onDynamicPluginOperationProgress") {
+              return (operationId: string): Event<unknown> => {
+                if (closed) throw new Error("fault.connection.closed");
+                const event = target.onDynamicPluginOperationProgress(operationId);
+                return (listener) => {
+                  if (closed) throw new Error("fault.connection.closed");
+                  return event((value) => { if (!closed) listener(value); });
+                };
+              };
+            }
+            return (...args: unknown[]) => {
+              if (closed) return Promise.reject(new Error("fault.connection.closed"));
+              return Reflect.apply(member, target, args);
+            };
+          }
           return (...args: unknown[]) => {
             if (closed) {
               // 执行侧 scope.dispose 已独立完成同一连接的流控、退订与上传回收。

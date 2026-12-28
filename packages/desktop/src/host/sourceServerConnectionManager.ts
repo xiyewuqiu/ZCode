@@ -665,12 +665,15 @@ export class SourceServerConnectionManager {
     if (!online || !input) throw new Error("Source Server file transfer is unavailable");
     const backend = this.getAdapter(input.profile.transport).createFileTransfer(input.target, online.transfers.signal);
     const assertCurrent = () => {
-      // 暂存属于当前 attachment generation；旧能力不能在重连后悄悄使用新线路或重建连接。
+      // 修复原因（2026-12-28）：SSH 失联或同一 backend 重开 ingress 可先于 WS close，
+      // Adapter 返回到 Manager 交付之间即使在线对象未换，也不能把原代结果报成成功。
+      backend.signal.throwIfAborted();
       if (this.onlineBySourceServerId.get(sourceServerId) !== online) {
         throw new Error("Source Server file transfer generation is unavailable");
       }
     };
     return {
+      signal: backend.signal,
       exec: async (command, callerSignal) => {
         assertCurrent();
         // 修复原因（2026-12-27）：单次命令取消不能等到整条在线连接失效才回收流。

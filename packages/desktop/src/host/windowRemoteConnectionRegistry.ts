@@ -174,7 +174,7 @@ interface LogicalSession<TServices, TCapabilities> {
   workspaceReady: Promise<void>;
   workspaceReadyState: "pending" | "ready" | "failed";
   /** 后继 bind、断连和最终释放同步撤销未提交的绑定，旧异步回调不得再写回。 */
-  cancelBinding?: () => void;
+  cancelBinding?: (() => void) & { previousWorkspaceKey?: string };
   cancelled: boolean;
   rejectCancellation: (error: Error) => void;
   replacementError?: ReturnType<typeof normalizeRemoteConnectionError>;
@@ -460,6 +460,15 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     void entry.recoveryReady.catch(() => undefined);
   }
 
+  // 修复原因（2026-12-28）：原 recoveryReady 等到整台 Source 全部重试完才结算。
+  // 沿用同一等待槽，每次交接唤醒后按工作区重查，不为目录另建队列或完成水位。
+  function notifyRecoveryProgress(entry: ConnectionEntry<TServices, TCapabilities>): void {
+    if (!entry.recoveryReady) return;
+    entry.resolveRecovery?.();
+    entry.recoveryReady = undefined;
+    beginRecovery(entry);
+  }
+
   function completeRecovery(entry: ConnectionEntry<TServices, TCapabilities>): void {
     entry.resolveRecovery?.();
     entry.recoveryReady = undefined;
@@ -527,6 +536,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         (session): session is LogicalSession<TServices, TCapabilities> =>
           Boolean(session) &&
           session?.state === "disconnected" &&
+          session.replacementError?.retryable !== false &&
           pendingSessionsByRequestId.get(session.requestId) !== session,
       );
   }
@@ -919,6 +929,8 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         continue;
       }
       session.cancelBinding?.();
+      // 修复原因（2026-12-28）：目录的不可重试结论仅属于本次物理代，不覆盖下次重新准入。
+      session.replacementError = undefined;
       session.state = "disconnected";
       session.sourceAvailability = "offline";
     }
@@ -993,6 +1005,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
           current.sourceAvailability = "online";
           // 当前 workspace 的外部 owner 已提交；后续 sibling 失败不得再回滚本 generation。
           entry.replacement = undefined;
+          notifyRecoveryProgress(entry);
           return true;
         };
         if (options.onSessionReconnected) {
@@ -1045,6 +1058,12 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
         // 单个 workspace 的 replacement 失败不能阻断同一 Source 上后续 sibling；继续提交
         // 其余 workspace，最后只为仍 disconnected 的 owner 安排下一轮 retry。
         previous.replacementError = normalizeRemoteConnectionError(error);
+        // 修复原因（2026-12-28）：不可重试项必须立即按自身错误收口，不能随另一个目录反复准备。
+        if (previous.replacementError.retryable === false) {
+          notifyReplacementFailure(previous, previous.replacementError);
+          notifyRecoveryProgress(entry);
+          continue;
+        }
         if (!hasReplacementError) firstReplacementError = error;
         hasReplacementError = true;
       }
@@ -1056,6 +1075,21 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     completeRecovery(entry);
   }
 
+  function notifyReplacementFailure(
+    session: LogicalSession<TServices, TCapabilities>,
+    failure: ReturnType<typeof normalizeRemoteConnectionError>,
+  ): void {
+    options.onSessionClosed?.({
+      remoteSessionId: session.remoteSessionId,
+      exitCode: null,
+      signal: null,
+      recoverable: false,
+      error: failure.message,
+      reasonCode: failure.code,
+      ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}),
+    });
+  }
+
   function scheduleLogicalReplacementRetry(
     entry: ConnectionEntry<TServices, TCapabilities>,
     attempt: number,
@@ -1064,27 +1098,21 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     const delay = logicalReplacementRetryDelaysMs[attempt];
     if (entry.disposed || entry.state !== "online" || listDisconnectedSessions(entry).length === 0)
       return;
+    const retryEpoch = entry.transitionEpoch;
     if (delay === undefined) {
       for (const session of listDisconnectedSessions(entry)) {
         // 同 Source 的目录可能分别因权限、目录缺失而失败，不能复用第一个失败的原因。
-        const failure = session.replacementError ?? normalizeRemoteConnectionError(error);
-        options.onSessionClosed?.({
-          remoteSessionId: session.remoteSessionId,
-          exitCode: null,
-          signal: null,
-          recoverable: false,
-          error: failure.message,
-          reasonCode: failure.code,
-          ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}),
-        });
+        if (!ownsSource(entry) || entry.transitionEpoch !== retryEpoch) return;
+        if (sessionsById.get(session.remoteSessionId) !== session) continue;
+        notifyReplacementFailure(session, session.replacementError ?? normalizeRemoteConnectionError(error));
       }
+      if (!ownsSource(entry) || entry.transitionEpoch !== retryEpoch) return;
       // logical replacement 预算耗尽不能污染仍在线的 Source entry；等待中的手动 join
       // 继续使用已恢复 transport，并由自身 workspace admission 决定结果。
       completeRecovery(entry);
       return;
     }
     if (entry.replacementRetryTimer) clearTimeout(entry.replacementRetryTimer);
-    const retryEpoch = entry.transitionEpoch;
     const timer = setTimeout(() => {
       // 同一 epoch 也可能已取消并重排 retry，旧回调不得摘走新 timer。
       if (entry.replacementRetryTimer !== timer || !ownsSource(entry) ||
@@ -1119,6 +1147,11 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       handleConnectionClosed(entry, { exitCode: null, signal: null, recoverable: false });
       return;
     }
+    if (attempt > 0 && entry.handle.services !== entry.onlineServices) {
+      // 修复原因（2026-12-28）：目录退避不能在 Manager 通知前把变动的 services 当成原物理代。
+      handleConnectionClosed(entry, { exitCode: null, signal: null, recoverable: true });
+      return;
+    }
     if (attempt === 0 && entry.state === "online") {
       // Manager 按 Source 发布、close 按 Profile 投递。线路切换漏掉 close 时也要先失效旧 scope。
       if (entry.onlineServices === entry.handle.services) return;
@@ -1148,6 +1181,7 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     // 物理上线与通知同一同步段生效；紧接着到达的 close 必须推进 epoch，而非被当作重复进度。
     entry.onlineServices = entry.handle.services;
     entry.state = "online";
+    if (attempt === 0) notifyRecoveryProgress(entry);
     let shouldRetry = false;
     let retryError: unknown;
     const epoch = entry.transitionEpoch;
@@ -1411,8 +1445,10 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
       const entry = session.entry;
       const transitionEpoch =
         entry === initialEntry ? initialTransitionEpoch : entry.transitionEpoch;
-      if (entry.recoveryFailure) throw entry.recoveryFailure;
-      if (entry.recoveryReady) {
+      while (entry.recoveryReady && entry.transitionEpoch === transitionEpoch &&
+          (entry.state !== "online" || listDisconnectedSessions(entry).some(
+            (previous) => previous.workspaceKey === session.workspaceKey,
+          ))) {
         await Promise.race([entry.recoveryReady, cancellation]);
       }
       if (entry.recoveryFailure) throw entry.recoveryFailure;
@@ -1726,10 +1762,14 @@ export function createWindowRemoteConnectionRegistry<TServices, TCapabilities = 
     const entry = session.entry;
     if (entry.replacement?.previous === session) cancelReplacement(entry);
     // 最后一个待补挂目录在退避期间被关闭时，不能让健康 sibling 继续等一个空重试。
-    if (entry.replacementRetryTimer && entry.state === "online" && !listDisconnectedSessions(entry).length) {
-      clearTimeout(entry.replacementRetryTimer);
-      entry.replacementRetryTimer = undefined;
-      completeRecovery(entry);
+    if (session.state === "disconnected" && entry.state === "online") {
+      if (entry.replacementRetryTimer && !listDisconnectedSessions(entry).length) {
+        clearTimeout(entry.replacementRetryTimer);
+        entry.replacementRetryTimer = undefined;
+        completeRecovery(entry);
+      } else {
+        notifyRecoveryProgress(entry);
+      }
     }
     const workspaceRelease = requestWorkspaceRelease(session);
     if (session.entry.sessions.size === 0 && !session.entry.sourceWaiters) {

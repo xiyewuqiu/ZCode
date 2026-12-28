@@ -689,7 +689,12 @@ export function createSessionResidentOwnerBridge(
       assertFenced(nodes, base);
       await drainSubscriptions(nodes);
       assertFenced(nodes, base);
-      if (nodes.some((node) => node.retiring.size > 0)) throw busy();
+      // 修复原因（2026-12-28）：排空快照之后仍可能摘端口。与关闭路径一样，等原树最后一笔退订
+      // 真正结算再提交；每次让出执行权后都复核封写，不能用迟到的成功解封后继。
+      while (nodes.some((node) => node.retiring.size > 0)) {
+        await Promise.all(nodes.flatMap((node) => [...node.retiring]));
+        assertFenced(nodes, base);
+      }
     } catch (error) {
       // 已卸载的后代仍归原代，允许按原路重新物化；不能先给 Main 发 child unbind 再尝试回滚。
       for (const node of nodes) cancelRelease(node);
