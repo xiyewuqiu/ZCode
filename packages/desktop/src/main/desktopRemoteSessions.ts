@@ -751,7 +751,7 @@ export function createRemoteWorkspaceSessionManager(options: {
           remoteSessionId: rendererSessionId,
           exitCode: null,
           signal: null,
-          error: "远程连接暂时不可用，请重新连接",
+          error: reconnectFailure,
           recoverable: false,
         });
       });
