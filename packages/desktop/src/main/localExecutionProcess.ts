@@ -38,16 +38,26 @@ export function ensureLocalExecutionProcess(launch: ExecutionLaunch) {
     execArgv: ["--no-warnings"],
     env: { ...env, ZCODE_PROCESS_LABEL: label },
   });
-  try {
-    hub.registerLocalExecutionRoot({ hostId, child: root, environment });
-    launch.bindProcess(root, label);
+  const assertRoot = () => {
     if (launch.unavailable(root) || hub.findLocalExecutionRoot(environment) !== root) {
       throw new Error("Local execution root stopped during initialization");
     }
+  };
+  try {
+    // 修复原因（2026-12-28）：登记、接线和 InitLocal 都可能同步触发退出；投递返回不等于原根仍可交付。
+    hub.registerLocalExecutionRoot({ hostId, child: root, environment });
+    assertRoot();
+    launch.bindProcess(root, label);
+    assertRoot();
     root.postMessage(init);
+    assertRoot();
     return { environment, root };
   } catch (error) {
-    launch.dispose(root, label);
+    try {
+      launch.dispose(root, label);
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Local execution root initialization and disposal failed");
+    }
     throw error;
   }
 }
@@ -55,19 +65,36 @@ export function ensureLocalExecutionProcess(launch: ExecutionLaunch) {
 /** 首窗也只有一条私有端口，不因根未就绪或退出而选举窗口执行者。 */
 export function connectLocalExecutionProcess(
   hub: SessionResidentHub, execution: ReturnType<typeof ensureLocalExecutionProcess>,
-  hostId: string, child: UtilityProcess,
+  hostId: string, child: UtilityProcess, assertStarting: () => void,
 ): void {
   const { environment, root } = execution;
   const binding = hub.bindLocalExecution(hostId, child, environment, root);
   if (binding?.root !== root) throw new Error("Local execution binding unavailable");
+  const assertBound = () => {
+    assertStarting();
+    if (!hub.hasLiveExecution(hostId)) {
+      throw new Error("Local execution binding closed during delivery");
+    }
+  };
+  assertBound();
   const { routeId } = binding;
   const { port1, port2 } = new MessageChannelMain();
   try {
     root.postMessage({ type: "execution/serve", routeId } satisfies ResidentExecutionControl, [port1]);
+    assertBound();
     child.postMessage({ type: "execution/connect", routeId } satisfies ResidentExecutionControl, [port2]);
+    assertBound();
   } catch (error) {
-    port1.close();
-    port2.close();
+    // 修复原因（2026-12-28）：serve 可能已转移第一端，关闭它失败也必须撤掉第二端，不处置共享根。
+    const failures = [error];
+    for (const port of [port1, port2]) {
+      try {
+        port.close();
+      } catch (closeError) {
+        failures.push(closeError);
+      }
+    }
+    if (failures.length > 1) throw new AggregateError(failures, "Local execution port delivery and cleanup failed");
     throw error;
   }
 }

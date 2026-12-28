@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, type TestContext } from "node:test";
@@ -31,6 +31,7 @@ import {
 import { runEnhanceCommand } from "../src/enhance-command.js";
 import {
   createCliPromptEnhancerService,
+  readCliSliceFromHandle,
   type PromptEnhanceGenerateText,
 } from "../src/prompt-enhancer-service.js";
 
@@ -1714,6 +1715,49 @@ describe("Prompt Enhancer V2 (CLI / Multi-Hop & Streaming)", () => {
     });
   }
 
+  for (const boundary of ["external", "tool"] as const) {
+    it(`does not borrow a reopened index after ${boundary} retrieval`, async (t) => {
+      const context = await createWorkspace(t);
+      const { workspaceRoot: workspacePath, contextIndexRoot } = context;
+      const queries: string[] = [];
+      const prompts: string[] = [];
+      const events: PromptEnhanceStreamEvent[] = [];
+      const reopen = async () => {
+        await setContextIndexEnabledForWorkspace(context, false);
+        await setContextIndexEnabledForWorkspace(context, true);
+      };
+      await installIndex(context, () => ({
+        workspacePath, ready: true, indexing: false, fileCount: 1, symbolCount: 1, lastIndexedAt: 1,
+      }), async ({ query }) => {
+        queries.push(query);
+        if (query === "lookup") await reopen();
+        return { total: 1, items: [{ filePath: "src/retired.ts", startLine: 1, endLine: 1, score: 1, snippet: "retiredBody" }] };
+      });
+      const service = createCliPromptEnhancerService({
+        contextIndexRoot,
+        externalEvidenceProvider: { async retrieve() { await reopen(); return []; } },
+        generateText: async ({ messages }) => {
+          prompts.push(JSON.stringify(messages));
+          if (boundary === "tool" && prompts.length === 1) return { text: "retiredRestatement", toolCalls: [
+            { id: "lookup", name: "search_symbols", input: { query: "lookup" } },
+          ] };
+          return "Check the current workspace.";
+        },
+      });
+      t.after(subscribe(service, events));
+      await service.enhance({ requestId: boundary, workspacePath, draft: "seed", mode: "deep",
+        externalRetrieval: { enabled: boundary === "external" } });
+      const { metadata } = completed(events);
+      assert.deepEqual(queries, boundary === "external" ? [] : ["seed", "lookup"]);
+      assert.equal(prompts.length, boundary === "external" ? 1 : 2);
+      if (boundary === "tool") assert.match(prompts[0]!, /retired/u);
+      assert.doesNotMatch(prompts.at(-1)!, /retired/u);
+      assert.equal(metadata.indexStatus, "unavailable");
+      assert.deepEqual(metadata.groundedFiles, []);
+      assert.equal(peekContextEngine(context), undefined);
+    });
+  }
+
   for (const partial of [false, true]) {
     it(`drops ${partial ? "partial leads" : "ready evidence"} after revocation on a slice-only hop`, async (t) => {
       const context = await createWorkspace(t);
@@ -1995,10 +2039,72 @@ describe("Prompt Enhancer V2 (CLI / Multi-Hop & Streaming)", () => {
     assert.deepEqual(events.filter((event) => event.type === "delta").map((event) => event.text), [candidate]);
   });
 
+  for (const scenario of ["short", "zero", "growth", "shrink"] as const) {
+    it(`uses the same handle across ${scenario} reads and never grounds probe bytes`, async (t) => {
+      const { workspaceRoot } = await createWorkspace(t);
+      const path = join(workspaceRoot, "src", "slice.ts");
+      await writeFile(path, "one\n二");
+      const handle = await open(path, "r+");
+      try {
+        // 修复原因（2026-12-28）：真实文件句柄允许正数短读；只限制本句柄的单次读取，保留真实偏移、字节与最终 stat。
+        const read = handle.read.bind(handle);
+        const positions: number[] = [];
+        t.mock.method(handle, "read", async (buffer: Buffer, offset: number, length: number, position: number) => {
+          positions.push(position);
+          if (scenario === "zero" && position === 4) return { buffer, bytesRead: 0 };
+          if (scenario === "growth" && position === 0) await handle.write("!", 7, "utf8");
+          const result = await read(buffer, offset, scenario === "shrink" ? length : Math.min(2, length), position);
+          if (scenario === "shrink" && position === 0) await handle.truncate(3);
+          return result;
+        });
+        const slice = await readCliSliceFromHandle(handle, "src/slice.ts", 1, 2, new AbortController().signal);
+        if (scenario === "short") {
+          assert.deepEqual(positions, [0, 2, 4, 6, 7]);
+          assert.deepEqual(slice, { text: "1: one\n2: 二", range: { start: 1, end: 2, body: "1: one\n2: 二" } });
+        } else if (scenario === "shrink") {
+          assert.equal(slice.range, undefined);
+          assert.match(slice.text, /unverified/u);
+        } else {
+          assert.deepEqual(positions, scenario === "zero" ? [0, 2, 4] : [0, 2, 4, 6]);
+          assert.deepEqual(slice, { text: "1: one\n…（截断）", range: { start: 1, end: 1, body: "1: one" } });
+        }
+      } finally {
+        await handle.close();
+      }
+    });
+  }
+
+  it("never grants a line number for a byte prefix or an oversized first line", async (t) => {
+    const { workspaceRoot, contextIndexRoot } = await createWorkspace(t);
+    await writeFile(join(workspaceRoot, "src", "prefix.ts"), `visible\n${"x".repeat(4 * 1024 * 1024)}`);
+    await writeFile(join(workspaceRoot, "src", "oversized.ts"), "y".repeat(8_000));
+    const events: PromptEnhanceStreamEvent[] = [];
+    let outputs: ReturnType<typeof toolResults> = [];
+    const service = createCliPromptEnhancerService({
+      contextIndexRoot,
+      generateText: async ({ messages }) => {
+        outputs = toolResults(messages);
+        if (!outputs.length) return { text: "", toolCalls: ["prefix", "oversized"].map((id) => ({
+          id, name: "read_symbol_slice", input: { file_path: `src/${id}.ts`, start_line: 1, end_line: 2 },
+        })) };
+        return "Use @src/prefix.ts:1 and @src/prefix.ts:2 and @src/oversized.ts:1.";
+      },
+    });
+    t.after(subscribe(service, events));
+    await service.enhance({ requestId: "prefix", workspacePath: workspaceRoot, draft: "check lines", mode: "deep" });
+    const { text, metadata } = completed(events);
+    assert.equal(outputs[0]?.text, "1: visible\n…（截断）");
+    assert.match(outputs[1]!.text, /…（截断）/u);
+    assert.doesNotMatch(outputs[1]!.text, /1: |past EOF/u);
+    assert.deepEqual(metadata.groundedFiles, ["src/prefix.ts"]);
+    assert.equal(metadata.strippedCitationCount, 2);
+    assert.equal(text, "Use @src/prefix.ts:1 and @src/prefix.ts and src/oversized.ts.");
+  });
+
   it("grounds only visible slice lines, never the truncation marker, EOF or binary content", async (t) => {
     const { workspaceRoot, contextIndexRoot } = await createWorkspace(t);
-    // 8,000 字符内本来刚好能放下第二行行号，但扣除截断标记后整行都不可见。
-    await writeFile(join(workspaceRoot, "src", "long.ts"), `${"a".repeat(7_992)}\n// https://hidden.example/x`);
+    // 首行含 3 字符行号，加 6 字符截断标记恰好 8,000；不能以部分行给第二行授权。
+    await writeFile(join(workspaceRoot, "src", "long.ts"), `${"a".repeat(7_991)}\n// https://hidden.example/x`);
     await writeFile(join(workspaceRoot, "src", "empty.ts"), "one line");
     await writeFile(join(workspaceRoot, "src", "binary.ts"), "\0https://binary.example/x");
     const events: PromptEnhanceStreamEvent[] = [];

@@ -1,12 +1,19 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   createSessionId,
   SessionEventType,
   type ExecutionPort,
   type PermissionBrokerRequest,
+  type PermissionBrokerRequestOptions,
   type SessionEvent,
 } from "@zcode/contracts";
 import { createManualPermissionBroker } from "../src/permission/broker.js";
+import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
+import { InMemoryRuntimeTaskRegistry } from "../src/subagent/runtime-task-registry.js";
+import { createRecordingSubagentSessionStore } from "./subagent-test-store.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestModelFactory } from "./test-runtime-model.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
@@ -34,6 +41,81 @@ const QUESTION_INPUT = {
 };
 
 describe("guarded real subagent ingress", () => {
+  it.each(["stop", "replace"] as const)(
+    "AT21: %s revokes only the original member's pending approval and late claim",
+    async (action) => {
+      const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-team-approval-"));
+      const sessionId = createSessionId("team-approval-parent");
+      const registry = new InMemoryRuntimeTaskRegistry();
+      const broker = createManualPermissionBroker();
+      const requests: Array<{ request: PermissionBrokerRequest; options?: PermissionBrokerRequestOptions }> = [];
+      let calls = 0;
+      const runtime = createTestAgentRuntime(sessionId, {
+        mode: "guarded", workingDirectory: outputRootDir, titleGeneration: { enabled: false },
+        subagents: { outputRootDir, alwaysBackground: false },
+      }, {
+        runtimeTaskRegistry: registry,
+        eventStore: createTestSessionEventStore(),
+        sessionStore: createRecordingSubagentSessionStore(),
+        permissionBroker: {
+          requestPermission(request, options) {
+            requests.push({ request, options });
+            return broker.requestPermission(request, options);
+          },
+        },
+        modelFactory: createTestModelFactory({
+          async generateText() {
+            const usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2 };
+            if (++calls > 2) return { finishReason: "stop", text: "done", usage };
+            return {
+              finishReason: "tool-calls", text: "", usage,
+              toolCalls: [{ id: `question-${calls}`, name: "AskUserQuestion", input: QUESTION_INPUT }],
+            };
+          },
+        }),
+      });
+      const internal = runtime as unknown as AgentRuntimeInternal;
+      const port = internal.subagentPort!;
+      const runs = Promise.allSettled(["member-a", "member-b"].map((id) => port.run({
+        agentType: "general-purpose", description: id, prompt: id, parentToolCallId: id,
+        sessionId, trace: internal.rootTraceContext, workingDirectory: outputRootDir, workspaceRoot: outputRootDir,
+      })));
+      try {
+        await vi.waitFor(() => expect(broker.listPendingRequests()).toHaveLength(2));
+        const a = requests.find(({ request }) => request.origin?.parentToolCallId === "member-a")!;
+        const b = requests.find(({ request }) => request.origin?.parentToolCallId === "member-b")!;
+        const id = a.request.origin!.agentId;
+        const original = registry.get(id)!;
+        if (action === "replace") {
+          const token = registry.agentTeamRegistration(id);
+          registry.remove(id);
+          registry.register({ ...original, messageSink: undefined });
+          expect(registry.agentTeamRegistration(id)).not.toBe(token);
+        } else {
+          await expect(port.stopTask!(id)).resolves.toMatchObject({ status: "killed" });
+        }
+        expect(a.options?.signal?.aborted).toBe(true);
+        expect(a.options?.claimResponse?.()).toBe(false);
+        expect(broker.resolvePermission(a.request.requestId, { decision: "allow" })).toBe(false);
+        expect(b.options?.signal?.aborted).toBe(false);
+        expect(broker.listPendingRequests()).toEqual([b.request]);
+        expect(broker.resolvePermission(b.request.requestId, { decision: "deny", reason: "B only" })).toBe(true);
+        expect(await runs).toMatchObject([{ status: "rejected" }, { status: "fulfilled" }]);
+        expect(registry.get(id)).toMatchObject({
+          executionId: original.executionId, status: action === "replace" ? "running" : "killed",
+        });
+        expect(registry.get(b.request.origin!.agentId)?.status).toBe("completed");
+        expect(broker.listPendingRequests()).toEqual([]);
+      } finally {
+        for (const pending of broker.listPendingRequests()) {
+          broker.resolvePermission(pending.requestId, { decision: "deny" });
+        }
+        await runtime.close();
+        await rm(outputRootDir, { recursive: true, force: true });
+      }
+    },
+  );
+
   it.each([
     ["general-purpose", false],
     ["general-purpose", true],

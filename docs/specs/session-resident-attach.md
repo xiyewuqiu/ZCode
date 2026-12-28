@@ -1,6 +1,6 @@
 # 会话常驻注册表与第二窗口只读 attach（Wave 2 最小正确切片）
 
-关联：`docs/specs/desktop-agent-evolution.md` §7「会话常驻 server / 只读会话旁路（原 1.4）」。
+关联：[桌面 Agent 演进](./desktop-agent-evolution.md) §7「会话驻留与只读挂接（含 1.4）」。
 本规格交付最小正确切片：**main 会话常驻注册表 + 第二窗口只读 lease 的协议与路由 + owner Host
 转发 + 订阅生命周期/清理**；完整 daemon 常驻与断线自动恢复不在本切片内，见 §9。
 显式跨窗口写接管见 §12（不自动升级只读订阅者）。

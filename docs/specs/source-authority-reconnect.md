@@ -88,6 +88,8 @@ physical disconnect
    - Desktop provisioning：同一 Environment 的 A 同步未结束时用相同登记号替换为 B，重复调用 A 的 `dispose`，再分别放行 A 的成功或失败。旧回调不得摘 B、推进完成代或发布结果；现有 lane 的同一 drain 交给当前登记，只有 B 的实际结果能结算这次同步。若已无登记则停止，不重建登记。当前登记首连失败仍拒绝发布，后续变更失败仍只记结果。
    - 首连与尾随交错：A 正在等待 `environment-online`，同号 B 替换 A 并共享 `initialSync`，再触发 `requestAll` 或 `retry`。无论 A 迟到成功还是失败，B 必须先接管未完成的首连代；B 首连失败时两者的 `initialSync` 都拒绝，不得放行桌面 attachment。B 首连成功后才按最新尾随代执行普通同步，尾随失败只记结果；显式 `retry` 在首连失败后仍可独立执行其已请求的代，不把原失败改为成功。
 5. Desktop ACK 延迟、手机 replayable 补帧延迟和某一个 workspace 准备失败互不冒充；成功 sibling 不回滚，失败项独立重试。
+   - C9-5 交错（2026-12-28，待验）：记录 A 的实际桌面 attachment，在持有 B 的真实 ready ACK 时把 A 的 attachmentId 配上 B 的 sessionId 送给原 Main 监听器；再分别只给 B 的 sessionId 或 attachmentId 加一个前导或尾随空格（四种变体）。两键均须按原值精确匹配，不能修剪后代签；以上回执均不得发布 B 的换代事件或消耗待确认项。仅放行完整的 B ACK 后，A → B 通知恰好一次，迟到的 A 字节不增加原输入的模型请求次数。
+   - 手机独立核验：同一 B 上先扣住桌面 ACK，手机按自身已应用水位恢复；再反向扣住手机缺口，桌面 ACK 仍可独立结算，手机缺口不得越过，补齐或快照后不重复应用。上述桌面实验不代表手机真实链路已验，模拟窄屏也不算。
 6. 同路径不同 Source、同 Source 不同 workspace、不同 Profile 同 Source 均保持 identity/lease/session 隔离。
 
 ## 8. 禁止事项

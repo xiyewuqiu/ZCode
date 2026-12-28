@@ -88,8 +88,11 @@ export function prepareLocalCentralService(
   const service: LocalCentralService = {
     processId: process.pid,
     async probeIdle() {
-      // 探测本身不能进入 runWhileOpen，否则 idleRevision 永远不可用。
-      return discoverLocalCentralService() === service && await startup.probeIdle(agent) &&
+      // 修复原因（2026-12-28）：Agent 取证结束到本层 await 返回间也可能进出一次工作。
+      // 复用原集合的活动代；探测本身不能进入 runWhileOpen，否则 idleRevision 永远不可用。
+      const revision = services.idleRevision;
+      if (revision === undefined || discoverLocalCentralService() !== service) return false;
+      return await startup.probeIdle(agent) && services.idleRevision === revision &&
         discoverLocalCentralService() === service;
     },
     async getWorkspaceRuntimeIdentity(target) {

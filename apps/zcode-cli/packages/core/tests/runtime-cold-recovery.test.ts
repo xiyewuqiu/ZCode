@@ -193,12 +193,14 @@ describe("cold recovery uses receipts, never transcript replay", () => {
       recovery: {
         mode: "coldRecovery", executionResumed: false, requiresConfirmation: true,
         history: { messageCount: 2 },
+        // 修复原因（2026-12-28）：历史水化仍取末项，执行恢复不能据此抹掉另一条同号 pending。
         incompleteSteps: [{ messageId: assistantID, status: "partial", completedToolCount: 1,
-          failedToolCount: 0, interruptedToolCount: 3 }],
+          failedToolCount: 0, interruptedToolCount: 4 }],
         safeToContinue: [{ messageId: assistantID, toolCallId: "read" }],
         unknownEffects: [
           { turnId, messageId: assistantID, partId: createPartId("write-running"), toolCallId: "write", requiresConfirmation: true },
           { toolCallId: "gone", requiresConfirmation: true },
+          { toolCallId: "settled", partId: createPartId("settled-pending"), requiresConfirmation: true },
         ],
       },
     });

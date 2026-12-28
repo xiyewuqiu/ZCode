@@ -938,6 +938,10 @@ const zhCN: Record<string, string> = {
   "manualClaimPlan.banner.subtitle.oneTime": "{model} 一次性额度",
   "manualClaimPlan.claim.ticket.benefit": "{model} {amount} {unit}",
   "manualClaimPlan.claim.ticket.benefit.daily": "{model} 每日 {amount} {unit}",
+  // 修复原因（2026-12-28）：中文基础表不回退到英文，需补齐其他语言已有的领取周期和奖励标签。
+  "manualClaimPlan.banner.period.daily": "每日",
+  "manualClaimPlan.banner.period.oneTime": "一次性",
+  "manualClaimPlan.banner.bonus": "奖励",
   "manualClaimPlan.banner.close": "关闭活动",
   "manualClaimPlan.banner.claim": "领取",
   "manualClaimPlan.banner.dismissConfirm.title": "您将错过一次领取机会",
@@ -3783,6 +3787,7 @@ const zhCN: Record<string, string> = {
   "settings.memory.workspaceMemory": "工作区记忆",
   "settings.memoryDescription":
     "在工作区中保存并复用长期上下文，新会话生效。开启后可能增加模型调用和 Token 成本。",
+  "settings.memory.viewer.disabled": "开启工作区记忆后，即可查看已保存的记忆。",
   "settings.memory.viewer.remoteUnavailable": "暂不支持查看远程设备的记忆详情。",
   "settings.memory.viewer.localOnly":
     "记忆详情仅支持在本地桌面端查看，请前往本地桌面端的“记忆”设置。",
@@ -5848,6 +5853,7 @@ const zhCN: Record<string, string> = {
   "settings.plugins.marketplacePlugins.install": "安装",
   "settings.plugins.marketplacePlugins.installed": "已安装",
   "settings.plugins.marketplace.searchPlaceholder": "搜索插件、技能、MCP…",
+  "settings.plugins.marketplace.recommendTitle": "推荐",
   "settings.plugins.marketplace.claudeCodePlugins": "Claude Code 插件",
   "settings.plugins.marketplace.catalogLoading": "正在加载插件…",
   "settings.plugins.marketplace.sourceInfo.label": "发现页来源说明",

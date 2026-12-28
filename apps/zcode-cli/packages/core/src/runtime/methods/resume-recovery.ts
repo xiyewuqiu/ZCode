@@ -11,7 +11,6 @@ import {
   type ToolPart,
   type TurnId,
 } from "@zcode/contracts";
-import { selectToolPartsForHistory } from "../../agent/tool-part-order.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import {
   isProviderExecutedToolPartMetadata,
@@ -49,39 +48,44 @@ export function classifyInterruptedCalls(
   // 普通水化读到的 running 可能仍在执行，不能将它判为旧进程的中断或重试许可。
   if (!opening) return { safeToContinue, unknownEffects, incompleteSteps };
   const awaitingApproval = new Set(approvals.map((item) => item.toolCallId));
-  for (const { info, parts } of activeMessages) {
+  // 修复原因（2026-12-28）：历史展示取同号末项，不代表执行只有一次。先看完整活动分支，
+  // 同轮不同 assistant 也不能互相补回执；没有轮次锚点时只在原消息内判重。
+  const declarations = new Map<string, { first: ToolPart; count: number; unfinished: boolean }>();
+  const assistants = activeMessages.flatMap(({ info, parts }) => {
     if (info.role !== "assistant" || info.sessionID !== runtime.sessionId || info.summary ||
-        info.metadata?.forkOrigin !== undefined || info.semantics?.kind === "timeline_event") continue;
+        info.metadata?.forkOrigin !== undefined || info.semantics?.kind === "timeline_event") return [];
+    const scope = info.anchor?.turnId && info.parentID ? [info.anchor.turnId, info.parentID] : [info.id];
+    const tools = parts.filter(
+      (part): part is ToolPart => part.type === "tool" && part.sessionID === info.sessionID &&
+        part.messageID === info.id && !isBrowserTurnScreenshotPart(part),
+    ).map((part) => {
+      if (isProviderExecutedToolPartMetadata(part.metadata)) return { part, declaration: undefined };
+      const key = JSON.stringify([...scope, part.callID]);
+      const declaration = declarations.get(key) ?? { first: part, count: 0, unfinished: false };
+      declaration.count++;
+      declaration.unfinished ||= part.state.status === "pending" || part.state.status === "running";
+      declarations.set(key, declaration);
+      return { part, declaration };
+    });
+    return [{ info, parts, tools }];
+  });
+  for (const { info, parts, tools } of assistants) {
     const discarded = info.error?.name === STREAM_RECOVERY_DISCARDED_ERROR_NAME;
     let completedToolCount = 0;
     let failedToolCount = 0;
     let interruptedToolCount = 0;
-    // 断流重试可能以相同 callID 新建 part；必须与历史水化选同一份最终记录。
-    const tools = parts.filter(
-      (part): part is ToolPart =>
-        part.type === "tool" &&
-        part.sessionID === info.sessionID &&
-        part.messageID === info.id &&
-        !isBrowserTurnScreenshotPart(part),
-    );
-    // provider 轮次和本地 handler 不共用执行身份。服务端的同名回执不能替本地写操作结算。
-    const local = tools.filter((part) => !isProviderExecutedToolPartMetadata(part.metadata));
-    const provider = tools.filter((part) => isProviderExecutedToolPartMetadata(part.metadata));
-    // 同号、同工具仍可能是另一次写入；声明位置或输入不同，后来的成功不能覆盖前面的未知效果。
-    const declarations = new Map<string, ToolPart | null>();
-    for (const part of local) {
-      const prior = declarations.get(part.callID);
-      if (prior === undefined) declarations.set(part.callID, part);
-      else if (prior && (prior.tool !== part.tool || prior.blockIndex !== part.blockIndex ||
-        prior.declarationIndex !== part.declarationIndex || !isDeepStrictEqual(prior.state.input, part.state.input))) {
-        declarations.set(part.callID, null);
+    for (const { part, declaration } of tools) {
+      const server = declaration === undefined;
+      const call = {
+        messageId: info.id,
+        partId: part.id,
+        toolCallId: part.callID,
+        ...(info.anchor?.turnId ? { turnId: info.anchor.turnId } : {}),
+      };
+      // 全是终态也不能证明同号只执行一次；有未决分片时由下方按实际分片报告，不再重复报组。
+      if (declaration && declaration.count > 1 && !declaration.unfinished && declaration.first === part) {
+        unknownEffects.push({ ...call, requiresConfirmation: true });
       }
-    }
-    const identifiable = (part: ToolPart) =>
-      !!validId(part.callID) && !!validId(part.tool) && !!declarations.get(part.callID);
-    const selected = new Set(selectToolPartsForHistory(local.filter(identifiable)));
-    for (const part of [...local.filter((item) => !identifiable(item) || selected.has(item)), ...provider]) {
-      const server = isProviderExecutedToolPartMetadata(part.metadata);
       // 服务端断流时写入的协议占位仅为配齐历史，不是服务端的失败回执。
       const missingResult = server && part.state.status === "error" &&
         part.state.error === PROVIDER_TOOL_INTERRUPTED_RESULT;
@@ -95,20 +99,15 @@ export function classifyInterruptedCalls(
         continue;
       }
       interruptedToolCount++;
-      const call = {
-        messageId: info.id,
-        partId: part.id,
-        toolCallId: part.callID,
-        ...(info.anchor?.turnId ? { turnId: info.anchor.turnId } : {}),
-      };
       const tool = runtime.registry.get(part.tool);
       const metadata = tool?.metadata;
       if (
         validId(info.id) &&
         validId(part.id) &&
-        identifiable(part) &&
+        validId(part.callID) &&
+        validId(part.tool) &&
+        declaration?.count === 1 &&
         !awaitingApproval.has(part.callID) &&
-        !server &&
         tool?.executionMode !== "providerNative" &&
         !tool?.providerNative &&
         metadata?.name === part.tool &&

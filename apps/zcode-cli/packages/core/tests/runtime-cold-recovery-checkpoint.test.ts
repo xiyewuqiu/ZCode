@@ -103,9 +103,64 @@ describe("restart continuity without the original EventStore", () => {
     f.store.readTodos.mockRejectedValueOnce(new Error("todo unavailable"));
     expect(await f.resume()).toMatchObject({ recovery: {
       checkpoint: { status }, history: { messageCount: 2 }, state: { todos: "unavailable", target: "unavailable" },
-      execution: { status: "unverified" }, retryableSteps: [],
+      execution: { status: status === "missing" ? "notEvaluated" : "unverified" }, retryableSteps: [],
     } });
   });
+
+  it.each(["identical", "input", "block", "declaration", "terminal"])(
+    "requires confirmation for duplicate local declarations even with a verified checkpoint: %s", async (variant) => {
+      const secondId = createPartId("second");
+      const terminal = variant === "terminal";
+      const status = terminal ? "completed" : "running";
+      const f = fixture({ ...checkpoint, ...(terminal ? { assistantStatus: "completed", turnStatus: "completed" } : {}),
+        parts: [{ ...call, status }, { ...call, partId: secondId, status }], usage: [{ ...usage, status }] });
+      const assistant = f.messages[1]!;
+      const first = assistant.parts[0];
+      if (assistant.info.role !== "assistant" || first?.type !== "tool") throw new Error("Missing tool fixture");
+      if (terminal) {
+        assistant.info.time.completed = 4;
+        first.state = { status: "completed", input: first.state.input, output: "done", title: "read", metadata: {},
+          time: { start: 2, end: 3 } };
+      }
+      const second = structuredClone(first);
+      second.id = secondId;
+      if (variant === "input") second.state.input = { path: "other" };
+      if (variant === "block") second.blockIndex = 1;
+      if (variant === "declaration") second.declarationIndex = 1;
+      assistant.parts.push(second);
+      const before = structuredClone(f.messages);
+      expect(await f.resume()).toMatchObject({ recovery: {
+        checkpoint: { status: "verified" }, execution: { status: "interrupted", requiresExplicitConfirmation: true },
+        requiresConfirmation: true, executionResumed: false, safeToContinue: [], retryableSteps: [],
+        unknownEffects: (terminal ? [partId] : [partId, secondId]).map((id) => ({
+          messageId: assistantMessageId, turnId, partId: id, toolCallId: "tc", requiresConfirmation: true,
+        })),
+      } });
+      expect(f.messages).toEqual(before);
+    },
+  );
+
+  it.each(["same turn", "different turn", "provider"])(
+    "checks earlier declarations in the same local execution scope only: %s", async (scope) => {
+      const f = fixture();
+      const assistant = f.messages[1]!;
+      if (assistant.info.role !== "assistant") throw new Error("Missing assistant fixture");
+      const earlier = createMessageId("previous-step");
+      f.messages.splice(1, 0, {
+        info: { ...assistant.info, id: earlier, time: { created: 1, completed: 2 },
+          anchor: { turnId: scope === "different turn" ? createTurnId("other") : turnId } },
+        parts: [{ type: "tool", id: createPartId("earlier"), sessionID, messageID: earlier, callID: "tc", tool: "Read",
+          ...(scope === "provider" ? { metadata: { providerExecuted: true } } : {}),
+          state: { status: "completed", input: {}, output: "done", title: "read", metadata: {}, time: { start: 1, end: 2 } } }],
+      });
+      const duplicate = scope === "same turn";
+      expect(await f.resume()).toMatchObject({ recovery: {
+        checkpoint: { status: "verified" }, requiresConfirmation: duplicate,
+        unknownEffects: duplicate ? [{ partId, toolCallId: "tc", requiresConfirmation: true }] : [],
+        retryableSteps: duplicate ? [] : [{ partId, toolCallId: "tc", inputId }],
+      } });
+    },
+  );
 
   it.each(["digest", "receipt", "source", "tool", "duplicate", "cancelled"])("withholds the candidate on %s mismatch", async (reason) => {
     const f = fixture({ ...checkpoint,

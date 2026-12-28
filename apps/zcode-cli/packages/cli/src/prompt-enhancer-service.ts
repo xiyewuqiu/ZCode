@@ -1,8 +1,7 @@
-import { open, realpath } from "node:fs/promises";
+import { open, realpath, type FileHandle } from "node:fs/promises";
 import { isAbsolute, relative, resolve } from "node:path";
 import {
   classifyPromptEnhanceIndexStatus,
-  clampEnhanceText,
   createPromptEnhanceRunner,
   enhanceWorkspaceFile,
   getContextEngine,
@@ -122,35 +121,51 @@ async function readCliSlice(
   const [realRoot, target] = await Promise.all([realpath(workspacePath), realpath(resolve(workspacePath, file))]);
   signal.throwIfAborted();
   if (!enhanceWorkspaceFile(realRoot, target)) return { text: "Error: path outside workspace" };
-  // 不能为了一个 240 行的切片把整个大文件读入内存；扫描预算耗尽时舍弃最后一行残片。
   const handle = await open(target, "r");
-  let raw: string;
   try {
-    signal.throwIfAborted();
-    const stat = await handle.stat();
-    signal.throwIfAborted();
-    if (!stat.isFile()) return { text: "File read failed; range unverified." };
-    const length = Math.min(stat.size, SLICE_SCAN_BYTES);
-    const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, 0);
-    signal.throwIfAborted();
-    raw = buffer.toString("utf8", 0, bytesRead);
-    if (bytesRead < stat.size) raw = raw.slice(0, raw.lastIndexOf("\n") + 1);
+    return await readCliSliceFromHandle(handle, file, start, end, signal);
   } finally {
     await handle.close();
   }
+}
+
+/** 只借本次已打开的文件；句柄的关闭由调用方负责。 */
+export async function readCliSliceFromHandle(
+  handle: Pick<FileHandle, "stat" | "read">, file: string, start: number, end: number, signal: AbortSignal,
+): Promise<PromptEnhanceSlice> {
   signal.throwIfAborted();
+  const stat = await handle.stat();
+  signal.throwIfAborted();
+  if (!stat.isFile()) return { text: "File read failed; range unverified." };
+  // 修复原因（2026-12-28）：正数短读不是 EOF。沿原句柄按实读偏移续读，另探一字节，不把增长部分拼入正文。
+  const budget = Math.min(stat.size, SLICE_SCAN_BYTES);
+  const buffer = Buffer.allocUnsafe(budget + 1);
+  let observed = 0;
+  while (observed < buffer.length) {
+    const { bytesRead } = await handle.read(buffer, observed, buffer.length - observed, observed);
+    signal.throwIfAborted();
+    if (!bytesRead) break;
+    observed += bytesRead;
+  }
+  const finalStat = await handle.stat();
+  signal.throwIfAborted();
+  const bytes = Math.min(observed, budget);
+  if (bytes > finalStat.size) return { text: "File changed during read; range unverified." };
+  const prefix = observed > budget || bytes < finalStat.size;
+  let raw = buffer.toString("utf8", 0, bytes);
   if (looksLikeBinaryText(raw)) return { text: `File is binary: ${file}` };
-  // 文件末尾的换行不产生额外的空行证据，越过 EOF 也不授权。
+  if (prefix) raw = raw.slice(0, raw.lastIndexOf("\n") + 1);
   const lines = raw.split(/\r?\n/u);
   if (lines.at(-1) === "") lines.pop();
   const numbered = lines.slice(start - 1, end).map((line, index) => `${start + index}: ${line}`).join("\n");
-  const text = clampEnhanceText(numbered, SLICE_MAX_CHARS);
-  const visible = text === numbered ? text : text.slice(0, text.lastIndexOf("\n"));
-  const count = visible.split("\n").filter((line) => /^\d+: /u.test(line)).length;
-  if (!count) return { text };
-  const body = /\S/u.test(numbered.charAt(visible.length)) ? visible.replace(/\S+$/u, "") : visible;
-  return { text, range: { start, end: start + count - 1, body } };
+  // 修复原因（2026-12-28）：截断行只露出行号也会被引用守卫当成整行；先扣标记，再退到完整行边界。
+  const marker = "\n…（截断）";
+  const truncated = prefix || numbered.length > SLICE_MAX_CHARS;
+  const limit = truncated ? SLICE_MAX_CHARS - marker.length : SLICE_MAX_CHARS;
+  const body = numbered.length <= limit ? numbered : numbered.slice(0, Math.max(0, numbered.lastIndexOf("\n", limit)));
+  if (!body) return { text: truncated ? "…（截断） Read budget exhausted; range unverified." : "" };
+  const count = body.split("\n").length;
+  return { text: truncated ? body + marker : body, range: { start, end: start + count - 1, body } };
 }
 
 function looksLikeBinaryText(raw: string): boolean {

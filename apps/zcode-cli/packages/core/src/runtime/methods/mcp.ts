@@ -74,18 +74,18 @@ export function computeOfficialCuaServerNames(
   if (!expectedAuthority) return names;
 
   for (const [name, config] of Object.entries(servers)) {
-    if (!trustedServerNames.has(name)) continue;
-    if (config.type !== "stdio") continue;
-    if (
-      config.env?.[ZCODE_PLUGIN_ID_ENV_KEY]?.trim().toLowerCase() !==
-        ZCODE_CUA_OFFICIAL_PLUGIN_ID ||
-      config.env?.[ZCODE_CUA_PLUGIN_AUTHORITY_ENV_KEY]?.trim() !== expectedAuthority
-    ) {
-      continue;
-    }
-    names.add(name);
+    if (trustedServerNames.has(name) && isOfficialCuaServer(config, expectedAuthority)) names.add(name);
   }
   return names;
+}
+
+function isOfficialCuaServer(config: McpServerConfig | undefined, authority: string | undefined): boolean {
+  return (
+    !!authority &&
+    config?.type === "stdio" &&
+    config.env?.[ZCODE_PLUGIN_ID_ENV_KEY]?.trim().toLowerCase() === ZCODE_CUA_OFFICIAL_PLUGIN_ID &&
+    config.env?.[ZCODE_CUA_PLUGIN_AUTHORITY_ENV_KEY]?.trim() === authority
+  );
 }
 
 export function startMcpStartup(
@@ -130,7 +130,8 @@ export async function initializeMcp(
     .map((tool) => tool.name)
     .filter((name) => !admitted.has(name));
   if (deniedTools.length) this.mcpServerStatusFacts.deniedTools = deniedTools;
-  const signature = mcpToolsSignature(view.tools);
+  // 修复原因（2026-12-28）：同一份描述可在官方与普通身份间切换，权限组和别名不能只按工具字节复用。
+  const signature = JSON.stringify([...officialCuaServerNames].sort()) + "\n" + mcpToolsSignature(view.tools);
   if (signature === this.mcpToolsSignature) return view;
   for (const name of this.registeredMcpToolNames ?? []) this.registry.unregister(name);
   this.registeredMcpToolNames = registerMcpTools(
@@ -197,7 +198,14 @@ function mcpToolRegistration(
     officialCuaServerNames,
     pluginIdByServerName: buildPluginIdByServerName(runtime.config.pluginReferenceCatalog),
     resolveLiveDescriptor: (descriptor: McpToolDefinition, signal?: AbortSignal) =>
-      session.resolve(descriptor, signal),
+      session.resolve(descriptor, signal, (config) => {
+        // 修复原因（2026-12-28）：注册到执行之间可撤回官方身份。只按原判据复核目标，不缓存另一份授权。
+        const name = descriptor.serverName;
+        const verified =
+          config.trustedOfficialCuaServerNames?.includes(name) === true &&
+          isOfficialCuaServer(config.servers?.[name], getCapturedZCodeCuaBrokerCredentials().pluginAuthority);
+        return verified === officialCuaServerNames.has(name);
+      }),
   };
 }
 

@@ -1,6 +1,6 @@
 # ZCode 桌面 Agent 平台演进规格（jcode 对照 + 可执行路线）
 
-> 状态：分项实施中（2026-12-27）。本文维护跨模块目标、里程碑与验收边界；[分项规格](./README.md)维护各自的接口和实现进度。
+> 状态：分项实施中（Wave 3.7，2026-12-28）。本文维护跨模块目标、里程碑与验收边界；具体规则见[分项规格索引](./README.md)，静态证据及未覆盖项见[规格与实现复核](../reports/spec-implementation-review.md)。
 > §1–3 是立项时的对照与问题，§4 是目标，§5–7 区分已接入的源码和待验收项；不据此宣称运行通过或已发布。
 > 状态标记：`已接入` 只表示当前检出源码已有入口或接线；`目标` 表示合同仍待验收；`⛔ 已退役` 只表示旧路径不再是当前实现。源码入口、历史记录和场景表都不能替代 Verify 或实机验收。
 > 目标：把二开 ZCode 做成**最统一的桌面 Agent 开发环境**——单一会话权威、单一管理入口、
@@ -155,21 +155,20 @@ CLI 路径相对 `apps/zcode-cli/packages/core/src/`。以下描述已有实现�
 | 0.1 | 按声明校验 `intent` | `tool/tool-intent.ts`、`tool/executor/call-runner.ts` | 需声明的工具缺失时拒绝；意图随 started 事件投影，不透传给 handler |
 | 0.2 | 冷缓存预警 | [提醒规则](../../packages/ui/src/v4/composer/promptCacheColdWarningRules.ts) | 保留期将尽/已过期，按锚点去重；估算 TTL 不提示，不阻断发送 |
 | 0.3 | 启动阶段埋点 | [阶段定义与基线格式](../performance/startup-stages.md) | App → Host → Agent → 首帧 → 可输入；仅有采样点不等于 CI 已采到全平台基线 |
-| 0.4 | 超预算工具结果拒收 | `tool/result-persistence-format.ts`、`tool/executor/result-serialization.ts` | 见下方预算与例外，不把拒收解释为工具未执行 |
+| 0.4 | 超预算工具结果拒收 | `tool/result-persistence-format.ts`、`tool/executor/result-serialization.ts` | 见 [Context Economics §6](./context-economics.md)；拒收的是模型上下文中的结果，不是工具调用 |
 | 0.5 | 压缩安全边界 | `runtime/helpers/compact-selection.ts` 的 `safeCutoff` | 不拆声明与结果；重试、截断与配对见[压缩合同](../../apps/zcode-cli/docs/design/v2/compact/README.md) |
 | 0.6 | 取消 epoch | `runtime/command-queue.ts` | 同代重复取消幂等，旧句柄不打断新 turn |
 
-实现说明（0.1 / 0.4，2026-12-26）：
+实现说明（0.1 为 2026-12-26 切片，0.4 以当前专题为准）：
 
 - **0.1 `intent`**：强制与否由工具契约显式声明 `ToolMetadata.requiresIntent`（Write/Edit/ApplyPatch/
   Bash/NodeRepl 与 MCP 代理为 true，只读与协议类不声明）。registry 据此把 `intent` 投影进 provider
   schema 的 `required`，executor 在 Hook/权限之前集中读取、归一化并从执行入参摘掉（MCP server 与内置
   zod schema 都看不到它），归一化后的值写进既有 `ToolCallStarted` 载荷的 `intent` 字段。能力判据
   `isToolIntentRequired` 仍是新工具「该不该声明」的唯一依据，由契约测试守住。
-- **0.4 超预算拒收**：`ToolResultBudget.maxModelTokens`（缺席时按 `maxModelBytes / 3` 推导，环境变量
-  `ZCODE_TOOL_RESULT_MAX_TOKENS` 覆盖，`0` 显式关闭）是单条结果的 token 预算。artifact 落盘成功、
-  工具自定界投影与官方 CUA 帧照旧；只能截断且超预算时改为返回带成本与收窄建议的可恢复错误，
-  并记录 `tool.result.over_budget` 日志事件。
+- **0.4 超预算拒收（Wave 3.7 对照）**：以 [Context Economics §6](./context-economics.md) 为准。
+  [结果序列化](../../apps/zcode-cli/packages/core/src/tool/executor/result-serialization.ts)对已定界文本、工具引用和官方 CUA 帧仍检查 token 预算；
+  artifact 落盘后交给模型的是受控预览。拒收结果不代表工具未执行。
 
 ### 5.1 创建项目 Tier 2（2026-12-26）
 
@@ -241,6 +240,8 @@ CLI 路径相对 `apps/zcode-cli/packages/core/src/`。以下描述已有实现�
 ## 7. Wave 2（分项接入，中央执行与多端验收仍按 §4.1）
 
 以下区分现有接线与各切片目标；不能据此认定后台保活、跨来源互斥或全部端到端场景已通过。跨端行为按[多端挂接](./multi-surface-attach.md)验收，兼容与校验见[共享线协议](./shared-wire-validation.md)。
+
+**Wave 3.7 对照**：[本地中央执行服务](./local-central-service.md)定义进程就绪条件，[跨窗口接管](./cross-window-takeover.md)区分只读挂接与取得写权，[命令准入](./command-admission.md)定义命令裁决。[外部适配层](./external-api-control-plane.md)和 [Source 传输](./source-authority-reconnect.md)不是新的执行者；[会话执行恢复](./session-execution-recovery.md)与[团队登记和收尾](./agent-team-runtime.md)分别验收，不能代替 §4.1.1 的逐节点取消证据。
 
 | 里程碑 | 当前实现入口 | 验收目标与未交付边界 | 状态 |
 | --- | --- | --- | --- |

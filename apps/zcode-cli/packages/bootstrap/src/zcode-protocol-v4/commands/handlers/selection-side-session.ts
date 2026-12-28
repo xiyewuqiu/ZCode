@@ -76,9 +76,12 @@ async function createSelectionSideSession(
     }
 
     // 父命令只占一次 Inbox，首输入只落 child 账本。错键既不能派发，也不能按猜测的键取消。
+    // 修复原因（2026-12-28）：替代 Host 可返回同键但错序的首输入，不能据此派发或取消别次准入。
+    const { admissionSeq } = admission;
     const intent = await host.admitInputCommand?.(envelope, childSessionId, admission);
     if (!intent || intent.sourceCommandId !== envelope.commandId ||
         intent.queueItemId !== admission.queueItemId || intent.clientId !== envelope.clientId ||
+        intent.order.admissionSeq !== admissionSeq ||
         intent.kind !== "sendText" || intent.text !== firstInput.text || intent.dispatch.state !== "admitted") {
       throw new V4InputAdmissionRejectedError(
         "fault.command.outcomeUnknown", "selection side first input admission missing or mismatched",

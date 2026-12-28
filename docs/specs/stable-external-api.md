@@ -446,7 +446,7 @@ HTTP 连接头 / stdio 管道 → 固定 hello（版本 ∩ 已接线整组 ∩ 
   `negotiateExternalApiHello` 纯函数与错误详情格式化。
 - `packages/shared/src/zcode-protocol/index.ts`：导出上述契约。
 - `packages/server/src/external-api/types.ts` / `errors.ts` / `connections.ts` /
-  `dispatcher.ts` / `subscriptions.ts` / `handlers.ts` / `auth.ts` / `http.ts` / `stdio.ts` /
+  `dispatcher.ts` / `subscriptions.ts` / `handlers.ts` / `handlers-support.ts` / `auth.ts` / `http.ts` / `stdio.ts` /
   `index.ts`。
 - `packages/server/src/entry-external-http.ts`、`packages/server/src/entry-external-stdio.ts`：
   独立入口。

@@ -1,5 +1,5 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { createRootTraceContext, createSessionId, SessionEventType } from "@zcode/contracts";
+import { CompactPhase, CompactReason, createRootTraceContext, createSessionId, SessionEventType } from "@zcode/contracts";
 import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
 import { createTestAgentRuntime } from "./test-agent-runtime.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
@@ -32,6 +32,8 @@ describe("compact usage evidence", () => {
     { usage: { inputTokens: 70, outputTokens: 8 }, total: 78, outputs: [8], skip: false },
     { usage: { totalTokens: 0, outputTokens: 0 }, total: 0, outputs: [0], skip: false },
     { usage: { cacheReadTokens: 5 }, total: undefined, outputs: [], skip: false },
+    { usage: { cacheReadTokens: 5, cacheWriteTokens: 7 }, total: undefined, outputs: [], skip: false },
+    { usage: { cacheReadTokens: 5, cacheWriteTokens: 7, outputTokens: 3 }, total: undefined, outputs: [3], skip: false },
     { usage: { totalTokens: 10 }, total: 10, outputs: [], skip: false },
     { usage: {}, total: undefined, outputs: [], skip: true },
   ])("separates boundary totals from span outputs ($usage, skip=$skip)", async ({ usage, total, outputs, skip }) => {
@@ -52,12 +54,77 @@ describe("compact usage evidence", () => {
     if (!skip) owner.messageHistory.addAssistant("answer");
     const { events } = await runtime.executeTurn("/compact");
     const boundary = events.find((event) => event.type === SessionEventType.CompactBoundary)?.payload;
+    const completed = events.find((event) => event.type === SessionEventType.CompactCompleted)?.payload;
     if (skip) expect(boundary).toBeUndefined();
-    else if (total === undefined) expect(boundary).not.toHaveProperty("postCompactTokenCount");
-    else expect(boundary).toMatchObject({ postCompactTokenCount: total });
+    else {
+      for (const payload of [boundary, completed]) {
+        expect(payload).toMatchObject({ truePostCompactTokenCount: expect.any(Number) });
+        if (total === undefined) expect(payload).not.toHaveProperty("postCompactTokenCount");
+        else expect(payload).toMatchObject({ postCompactTokenCount: total });
+      }
+    }
     expect(events.find((event) => event.type === SessionEventType.TurnComplete)?.payload)
       .toMatchObject({ tokenCount: total ?? 0 });
     expect(setOutputTokens.mock.calls.map(([value]) => value)).toEqual(outputs);
+  });
+
+  it.each([
+    { total: undefined, expected: "compacted" },
+    { total: 24_000, expected: "compacted" },
+    { total: 64, expected: "skipped" },
+  ])("reads continuation tools at each authorization boundary, skipping anchored estimates ($total)", async ({ total, expected }) => {
+    const sessionId = createSessionId();
+    const runtime = createTestAgentRuntime(sessionId, {
+      compact: { contextWindow: 32_000, bufferTokens: 1_000 },
+      titleGeneration: { enabled: false },
+    }, { eventStore: createTestSessionEventStore() });
+    onTestFinished(() => runtime.close());
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const entries = [
+      { message: { role: "user" as const, content: "work".repeat(12_000) } },
+      { message: { role: "assistant" as const, content: "older" } },
+      { message: { role: "user" as const, content: "follow up" } },
+      { message: { role: "assistant" as const, content: "recent" }, tokens: toTokenUsageInfo({ totalTokens: total }) },
+      { message: { role: "user" as const, content: "pending" } },
+    ];
+    owner.messageHistory.replaceMessages(entries);
+    // 空目录也是当轮策略的结果，不能在摘要或公告阶段回退到完整目录。
+    const getContinuationTools = vi.fn(() => []);
+    const generateText = vi.fn(async () => ({
+      finishReason: "stop" as const, text: "<summary>facts</summary>", usage: { totalTokens: 32 },
+    }));
+    const outcome = await owner.autoCompactIfNeeded(createRootTraceContext({ sessionId }), [], undefined, {
+      model: createTestRuntimeModel({ generateText }), modelStepIndex: 1,
+      phase: CompactPhase.PreRequest, compactReason: CompactReason.ContextLimit,
+      rapidRefill: { shouldBlock: false, toolTurnsSinceCompact: 0, consecutiveRapidRefills: 0 },
+      turnRequestState: { entries, outputTokenContinuationCount: 0 },
+      getAgentListingTools: () => [], getContinuationTools,
+    });
+    expect(outcome).toBe(expected);
+    expect(generateText).toHaveBeenCalledTimes(expected === "skipped" ? 0 : 1);
+    const decisionReads = total === undefined ? 1 : 0;
+    expect(getContinuationTools).toHaveBeenCalledTimes(decisionReads + (expected === "skipped" ? 0 : 2));
+    if (expected === "compacted") {
+      const summaryCall = generateText.mock.invocationCallOrder[0]!;
+      expect(getContinuationTools.mock.invocationCallOrder[decisionReads]).toBeLessThan(summaryCall);
+      expect(getContinuationTools.mock.invocationCallOrder[decisionReads + 1]).toBeGreaterThan(summaryCall);
+    }
+  });
+
+  it.each([
+    { usage: { inputTokens: 100 }, includeAssistant: true },
+    { usage: { inputTokens: 100, outputTokens: 0 }, includeAssistant: true },
+    { usage: { inputTokens: 100, outputTokens: 0, totalTokens: 100 }, includeAssistant: false },
+  ])("estimates only the uncovered suffix without copying history ($usage)", ({ usage, includeAssistant }) => {
+    const assistant = { role: "assistant" as const, content: "unconfirmed output" };
+    const next = { role: "user" as const, content: "next" };
+    const messages = [{ role: "user" as const, content: "covered" }, assistant, next];
+    const entries = [undefined, { message: assistant, tokens: toTokenUsageInfo(usage) }, undefined];
+    const slice = vi.spyOn(messages, "slice");
+    expect(estimateCurrentModelInputTokens(messages, entries, 500)).toBe(
+      100 + estimateMessageTokens(includeAssistant ? [assistant, next] : [next]),
+    );
+    expect(slice).not.toHaveBeenCalled();
   });
 
   it.each([true, false])("uses one reactive decision for logging and telemetry (anchor: %s)", async (anchor) => {
@@ -89,6 +156,9 @@ describe("compact usage evidence", () => {
     expect(log.estimatedIncrementalTokenCount).toBe(anchor ? incremental : undefined);
     expect(compact.mock.calls[0]?.[3]?.compactContextTelemetry).toMatchObject({ inputTokens: tokenCount, tokenSource });
     expect(getContinuationTools).toHaveBeenCalledTimes(anchor ? 0 : 1);
+    // 估算完成后若本轮收紧了授权，透传给真实 compact 的入口必须能看到空目录。
+    getContinuationTools.mockReturnValueOnce([]);
+    expect(compact.mock.calls[0]?.[3]?.getContinuationTools?.()).toEqual([]);
   });
 });
 

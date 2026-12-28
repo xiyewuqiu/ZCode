@@ -125,6 +125,17 @@ await_members 读取 task + registration + execution
 
 非超时错误、外部取消、跨进程交接失败或终态交接失败必须撤销同批等待并抛出；只有内部 timeout 才返回 partial + `timedOut=true`，并且只刷新尚未交接且仍同代的成员。终态报告缺失时，结果仍以 registry 的真实 `output`/`resultText`/`error` 为准，不把旧路径借给新登记。
 
+### 6.1 并行成员的取消、审批和报告认领
+
+```text
+成员 A/B 各自的原登记 → child 请求审批 → 父 broker 按 requestId 登记
+  A 停止或换代 → 原 A 的等待和应答认领失效；B 的请求仍可单独应答
+  登记回调同步抛错 → broker 清理该请求并返回原错 → 同一 requestId 可重新登记
+原 A 认领报告 → 等待 Todo / 文件 → 同号删除重登 → 旧完成或失败不得提交，新登记仍可收消息和停止
+```
+
+审批沿用原执行的 `watchExecution` 和 broker 的取消信号，原样传递响应 Promise 及 `registered`，不得借父会话或同号后继的权限代答。报告写权归属原 registration；复制 running 快照的私有标记不授予新登记写权，也不得阻塞其控制入口。正常同代认领仍优先于迟到的 Stop。
+
 ## 7. 跨进程文件冲突边界
 
 `FileTouchIndex` 只登记已经发生且经过 runtime 权限/工作区校验的读证据与文件 mutation；`FileTouchExchange` 只发布不可变、有限的 path key/range/来源元数据。它们负责：

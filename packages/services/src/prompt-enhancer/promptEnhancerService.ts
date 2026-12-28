@@ -210,8 +210,8 @@ async function readSlice(
   const validByteFacts = Number.isSafeInteger(page.bytesRead) && page.bytesRead >= 0 &&
     Number.isSafeInteger(page.totalBytes) && page.totalBytes >= 0 &&
     page.bytesRead <= page.totalBytes && page.bytesRead <= SLICE_SCAN_BYTES;
+  // 修复原因（2026-12-28）：探针已见下一字节后文件可能缩到页尾。不能抹掉已观察到的截断，也不能重开补读。
   if (page.path !== path || page.offset !== 0 || !validByteFacts ||
-      (page.truncated && page.bytesRead >= page.totalBytes) ||
       (!page.truncated && page.bytesRead < page.totalBytes)) {
     return { text: "Unexpected file page; range unverified." };
   }
@@ -219,10 +219,6 @@ async function readSlice(
 
   const truncated = page.truncated || page.bytesRead < page.totalBytes;
   const content = truncated ? page.content.slice(0, page.content.lastIndexOf("\n") + 1) : page.content;
-  if (!content && truncated) {
-    return { text: "Read budget exhausted before a complete requested line. This is not EOF; leave the range unverified." };
-  }
-
   const lines = content.split(/\r?\n/u);
   if (!content || content.endsWith("\n")) lines.pop();
   let line = 0;
@@ -242,10 +238,15 @@ async function readSlice(
     if (++line === end) break;
   }
 
-  if (!body) return { text: truncated
-    ? "Read budget exhausted before a complete requested line. This is not EOF; leave the range unverified."
-    : clampEnhanceText(`File ${file} has ${line} lines; start_line=${start} is past EOF.`, SLICE_MAX_CHARS) };
+  // 修复原因（2026-12-28）：完整页也可能先撞字符预算。标记占用正文额度，首行放不下不代表越过 EOF。
   const factTruncated = truncated || bodyTruncated;
+  if (factTruncated && body.length + marker.length > SLICE_MAX_CHARS) {
+    body = body.slice(0, Math.max(0, body.lastIndexOf("\n", SLICE_MAX_CHARS - marker.length)));
+    if (body) line = start + body.split("\n").length - 1;
+  }
+  if (!body) return { text: factTruncated
+    ? "…（截断） Read budget exhausted before a complete requested line. This is not EOF; leave the range unverified."
+    : clampEnhanceText(`File ${file} has ${line} lines; start_line=${start} is past EOF.`, SLICE_MAX_CHARS) };
   const suffix = factTruncated ? " (truncated)" : line < end ? " (EOF)" : "";
   const header = `File: \`${file}:${start}-${line}\`${suffix}\n`;
   const text = header.length + body.length + (factTruncated ? marker.length : 0) <= SLICE_MAX_CHARS

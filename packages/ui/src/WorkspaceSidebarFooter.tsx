@@ -142,7 +142,8 @@ export const WorkspaceSidebarFooter = memo(function WorkspaceSidebarFooterCompon
   const canResetDesktopZoom = desktopZoomLevel !== 0;
   const canZoomIn = desktopZoomLevel < DESKTOP_ZOOM_MAX_LEVEL;
   const canZoomOut = desktopZoomLevel > DESKTOP_ZOOM_MIN_LEVEL;
-  const appearanceLabel = intl.formatMessage({ id: "settings.appearance" });
+  // 修复原因（2026-12-28）：外观按钮的提示和无障碍标签应复用设置页标题，避免显示不存在的键名。
+  const appearanceLabel = intl.formatMessage({ id: "settings.appearanceTitle" });
 
   return (
     <footer className={cn("flex shrink-0 flex-col gap-2.5 px-4 pt-2 pb-4", className)}>

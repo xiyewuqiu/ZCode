@@ -41,7 +41,7 @@ function envelope(
   } as CommandEnvelope;
 }
 
-function admittedFirstInput(text: string): ConversationInputIntent {
+function admittedFirstInput(text: string, admissionSeq = 1): ConversationInputIntent {
   return {
     sourceCommandId: "cmd-createSelectionSideSession",
     queueItemId: "queue_cmd-createSelectionSideSession",
@@ -50,7 +50,7 @@ function admittedFirstInput(text: string): ConversationInputIntent {
     text,
     attachments: [],
     delivery: { requested: "startNow", admitted: "startNow" },
-    order: { admissionSeq: 1 },
+    order: { admissionSeq },
     steer: { state: "notRequested" },
     dispatch: { state: "admitted" },
     admittedAt: 1,
@@ -148,6 +148,48 @@ describe("selection side child 创建回执与首输入分开对账", () => {
     gateway.dispose();
   });
 
+  it("替代 Host 只错首输入准入序号：保留 child，查账和重试都不补投", async () => {
+    const admit = vi.fn<NonNullable<V4CommandCoreHost["admitInputCommand"]>>(
+      async (_command, _child, admission) => admittedFirstInput("你好", admission.admissionSeq + 1),
+    );
+    const { gateway, cancelInputCommand } = inputGateway(admit);
+    try {
+      const ack = await gateway.handleCommand(command);
+      expect(ack).toEqual({ ...childFact, reasonCode: "fault.command.outcomeUnknown" });
+      expect((await gateway.queryCommands({ commands: [key] })).results).toEqual([{ key, result: ack }]);
+      expect(await gateway.handleCommand(command)).toEqual({ ...ack, status: "duplicate" });
+      expect(admit).toHaveBeenCalledTimes(1);
+      expect(startPromptTurn).not.toHaveBeenCalled();
+      expect(cancelInputCommand).not.toHaveBeenCalled();
+    } finally {
+      gateway.dispose();
+    }
+  });
+
+  it.each(["stopping", "disposed"] as const)("%s：迟到的 child 首输入不重建投影", async (gate) => {
+    let stopping = false;
+    const gateway = new ConversationV4Gateway({
+      emitWireFrame: () => {},
+      sessionExists: () => true,
+      isSessionStopping: (id) => stopping && id === childOnly.sessionId,
+      executeCommand: async () => undefined,
+    });
+    try {
+      // 模拟落账后才恢复的 bridge 回调，封写/关闭必须先于该微任务生效。
+      const late = Promise.resolve().then(() => gateway.admitPendingInput(childOnly.sessionId, command, 1));
+      if (gate === "disposed") gateway.dispose();
+      else stopping = true;
+      await late;
+      expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 0, rawSeqStates: 0 });
+      if (gate === "stopping") {
+        gateway.admitPendingInput("other-child", command, 1);
+        expect(gateway.collectMemoryDiagnostics()).toMatchObject({ publishers: 1, rawSeqStates: 1 });
+      }
+    } finally {
+      if (gate !== "disposed") gateway.dispose();
+    }
+  });
+
   it.each(["modelUnavailable", "fault.command.outcomeUnknown", "fault.command.inputCancelled"])(
     "首输入 %s：只取消明确失败的原准入，重试不再执行",
     async (reasonCode) => {
@@ -212,9 +254,9 @@ describe("v4 native selection side chat", () => {
     const host: V4CommandCoreHost = {
       getRecord: (id) => id === "child-1" ? child : parent,
       createSelectionSideSession: async () => ({ sessionId: "child-1" }),
-      admitInputCommand: async () => {
+      admitInputCommand: async (_command, _child, admission) => {
         child.app = { ...child.app };
-        return admittedFirstInput("old");
+        return admittedFirstInput("old", admission.admissionSeq);
       },
       cancelInputCommand,
     };
@@ -259,7 +301,9 @@ describe("v4 native selection side chat", () => {
       sessionId: "child-1",
       residentChildBindingStatus: "bound",
     });
-    const admitInputCommand = vi.fn(async () => admittedFirstInput("你好"));
+    const admitInputCommand = vi.fn<NonNullable<V4CommandCoreHost["admitInputCommand"]>>(
+      async (_command, _child, admission) => admittedFirstInput("你好", admission.admissionSeq),
+    );
     vi.mocked(startPromptTurn).mockResolvedValue({
       turnStarted: Promise.resolve(),
       admission: {
@@ -317,7 +361,9 @@ describe("v4 native selection side chat", () => {
     const child = record();
     child.app.sessionId = "child-1";
     const createSelectionSideSession = vi.fn().mockResolvedValue({ sessionId: "child-1" });
-    const admitInputCommand = vi.fn(async () => admittedFirstInput("你好"));
+    const admitInputCommand = vi.fn<NonNullable<V4CommandCoreHost["admitInputCommand"]>>(
+      async (_command, _child, admission) => admittedFirstInput("你好", admission.admissionSeq),
+    );
     vi.mocked(startPromptTurn).mockResolvedValue({
       turnStarted: Promise.resolve(),
       admission: {
@@ -375,7 +421,9 @@ describe("v4 native selection side chat", () => {
     const child = record();
     child.app.sessionId = "child-1";
     const createSelectionSideSession = vi.fn().mockResolvedValue({ sessionId: "child-1" });
-    const admitInputCommand = vi.fn(async () => admittedFirstInput("你好"));
+    const admitInputCommand = vi.fn<NonNullable<V4CommandCoreHost["admitInputCommand"]>>(
+      async (_command, _child, admission) => admittedFirstInput("你好", admission.admissionSeq),
+    );
     vi.mocked(startPromptTurn).mockResolvedValue({
       turnStarted: Promise.resolve(),
       admission: {

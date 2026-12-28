@@ -209,40 +209,50 @@ export function createMcpSession(options: {
     async prepare(background: boolean): Promise<void> {
       if (!background) await startup;
     },
-    async resolve(descriptor: McpToolDefinition, signal?: AbortSignal): Promise<McpToolResolution> {
-      const name = descriptor.serverName;
+    async resolve(
+      descriptor: McpToolDefinition,
+      signal?: AbortSignal,
+      matchesAuthority?: (config: Configuration) => boolean,
+    ): Promise<McpToolResolution> {
+      const { serverName: name, toolName } = descriptor;
       const currentClass = () =>
         classifyServer(configuration, name, port.getToolSnapshot()[name]?.status);
       const unavailable = () => ({ unavailableReason: mcpUnavailableReason(currentClass(), name) });
       const admitted = currentClass();
-      if (closed || admitted === "disabled" || admitted === "not_configured") return unavailable();
+      if (closed || admitted === "disabled" || admitted === "not_configured" ||
+        matchesAuthority?.(configuration) === false) return unavailable();
       const waited = await port.waitForServer?.(name, {
         signal,
         timeoutMs: configuration.servers?.[name]?.timeoutMs ?? MCP_EXECUTION_WAIT_MS,
         reconnect: true,
         reauthorize: true,
       });
-      if (closed || waited?.timedOut) return unavailable();
+      if (closed || waited?.timedOut || matchesAuthority?.(configuration) === false) return unavailable();
       // 执行读取必须看到尚未分发通知的同步连接替换，不能用上一条事件的视图授权。
       const row = port.getToolSnapshot()[name];
       if (classifyServer(configuration, name, row?.status) !== "connected") return unavailable();
-      const toolName = toMcpToolName(descriptor);
-      const live = row?.tools?.find((tool) => toMcpToolName(tool) === toolName);
+      // 修复原因（2026-12-28）：模型名归一化会合并不同的原始名称，不能让另一条真实路由继承已发出的调用。
+      const projectedName = toMcpToolName(descriptor);
+      const matchesRoute = (tool: McpToolDefinition) =>
+        tool.serverName === name && tool.toolName === toolName && toMcpToolName(tool) === projectedName;
+      const live = row?.tools?.find(matchesRoute);
       if (!live) return unavailable();
       const configKey = mcpConfigKey(configuration.servers?.[name]);
       return {
         descriptor: live,
-        // 模型调用晚绑定当前连接：权限或 hook 等待之后只要求配置未变、已连接且仍提供该工具；
-        // 同配置重连后的新连接直接可用，不比较连接身份或完整定义。
-        checkTarget: () => {
+        // 修复原因（2026-12-28）：同配置重连可晚绑定，但等待期间失去官方身份或执行约束收紧不能沿用审批。
+        checkTarget: (accepts) => {
           if (closed) return mcpUnavailableReason("absent", name);
           const current = port.getToolSnapshot()[name];
           const serverClass = classifyServer(configuration, name, current?.status);
           if (serverClass !== "connected") return mcpUnavailableReason(serverClass, name);
           if (mcpConfigKey(configuration.servers?.[name]) !== configKey)
             return mcpUnavailableReason("failed", name);
-          if (!current?.tools?.some((tool) => toMcpToolName(tool) === toolName))
+          const target = current?.tools?.find(matchesRoute);
+          if (!target || matchesAuthority?.(configuration) === false)
             return mcpUnavailableReason("connected", name);
+          if (accepts?.(target) === false)
+            return "The tool constraints changed during approval. Retry in the next request.";
           return undefined;
         },
         authorizationReason: () =>

@@ -1,10 +1,10 @@
 # External API Control Plane 规格
 
+> 状态：HTTP、stdio 与共用 dispatcher 已接入（Wave 3.7，2026-12-28）。§8 是验收场景，§10–11 是补充条件，不是运行记录。公开方法、版本与未开放范围见[稳定外部 API](./stable-external-api.md)。
+
 ## 1. 范围与不变量
 
-本规格定义 `packages/server/src/external-api/` 的 HTTP、stdio、RPC handler、观察订阅和能力协商边界。它只规定外部适配层如何接入已有 Agent/runtime 控制面，不创建新的会话、命令、事件、租约或成员状态。
-
-核心不变量：
+本规格只定义 [server 适配层](../../packages/server/src/external-api/)如何接入已有控制面。单帧兼容见[共享线协议校验](./shared-wire-validation.md)，写权与命令裁决分别见 [Source 写归属](./source-session-write-ownership.md)和[命令准入](./command-admission.md)。
 
 - 会话、命令、队列、审批、输入、事件事实的唯一所有者仍是既有 Agent/runtime 与 CLI `CommandInbox`。
 - 外部 API 只负责认证、工作区授权、请求 schema、能力裁剪、路由生命周期和对外投影。
@@ -15,13 +15,12 @@
 ## 2. 状态所有者与依赖方向
 
 ```text
-HTTP / stdio transport
+HTTP（loopback + Bearer）/ stdio（独占管道）
   → external-hello / 固定能力快照
-  → Bearer、loopback、workspace allowlist
-  → external handler schema 与 capability gate
-  → terminal-client connection scope
-  → sourceSessionWrites / 既有 sessionWriteAdmission
+  → 公开方法与能力复核 → 原始目标预检 → 参数 schema 与附加能力检查
+  → 工作区授权 → terminal-client connection scope
   → IZCodeAgentService.sendConversationCommandV4
+  → sourceSessionWrites / 既有 sessionWriteAdmission
   → CLI/runtime CommandInbox
   → ACK 与持久命令事实
 
@@ -74,21 +73,22 @@ transport → existing-only observation → subscribeConversationV4 冷挂接
 - 客户端首帧声明最高协议版本、可接受的最低版本、clientId 和能力集合。
 - 服务端按双方版本区间协商，结果不得高于实现支持的固定上限；低于双方下限返回 `incompatible_protocol`。
 - `capabilities` 是服务端当前实际可用能力的上限；`enabledCapabilities` 是客户端声明与服务端能力的交集；未知客户端能力进入 `unsupportedCapabilities`，不能使 handler 获得额外权限。
-- 握手成功后能力快照固定。请求不得通过 params 改变 enabled capability；handler 不存在、不可用或 schema 不完整时必须返回 `capability_unavailable`。
-- dispatcher 在每次请求仍复核 handler availability，防止旧握手快照在 handler 撤下后继续执行。
-- 每个方法只属于一个 capability group。能力检查先于 scope 创建和业务调用；额外保护（例如 event epoch 或首输入）只能收窄，不得扩权。
+- 握手成功后能力快照固定。请求不得通过 params 改变 enabled capability；握手时组内 handler 或参数、结果 schema 不全，不公布该组。
+- 每次请求仍复核方法与能力。未登记的方法、缺少当前方法的处理函数或声明的能力不符，返回 `method_not_found`；方法仍在但组不可用、未启用或版本不足，返回 `capability_unavailable`。
+- 核心方法 `server/info` 无需能力。其余方法各有一个主能力组；首输入与带 `eventEpoch` 的续读还要在创建 scope 前复核附加能力。
 
-能力组至少包括：
+Wave 3.7 对照：[稳定外部 API §2.2–2.4](./stable-external-api.md)定义公开合同；[dispatcher](../../packages/server/src/external-api/dispatcher.ts)按以下分组检查，不把 [server 扩展](../../packages/server/src/external-api/types.ts)当作 shared 默认能力：
 
-- `sessions.read`：`server/info`、`sessions/list`、`sessions/read`。
-- `sessions.write`：`sessions/create`、`sessions/stop`、`sessions/compact`、`sessions/rename`。
-- `sessions.resume`：带 runtime/event epoch 的恢复与观察校验。
+- `sessions.read`：`sessions/list`、`sessions/read`。
+- `sessions.write`：仅 v2 的 `sessions/create`、`sessions/stop`、`sessions/compact`；创建带首输入另需 `input.write`。
+- `sessions.rename`：`sessions/rename` 单独授权，不从 `sessions.write` 推导。
+- `sessions.resume`：`sessions/resume`；事件读取或订阅带 `eventEpoch` 时也需此能力。
 - `commands.read`：命令事实查询。
 - `queue.read` / `queue.write`：队列投影及 queue edit/reorder/delete/sendNow/setAutoDrain 命令。
-- `interactions.read` / `interactions.respond`：审批/交互读取与响应。
-- `events.read` / `events.subscribe`：事件分页与订阅。
+- `interactions.read` / `interactions.respond`：读取公开交互、回答非敏感用户输入。
+- `approvals.respond`：独立授权的权限审批回答，不由 `interactions.respond` 授予。
+- `events.read` / `events.subscribe`：事件分页与订阅/取消。
 - `input.write`：文本输入投递。
-- `approvals.respond`：审批回答，最终仍由 runtime/CLI 裁决。
 
 ## 5. 写入、队列、审批与幂等
 
@@ -176,7 +176,7 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 8. 远程目标缺任一 path、identity、remoteSessionId，或 workspace identity 与 session 返回值不一致时拒绝；不同 cwd 不能绕过 workspace authorization。
 9. `events/read` 只返回来自 `readSessionEvents` 的连续投影；缺 seq、错 epoch、错 session 或重复 seq 冲突时报告 gap/invalid response，不合成事件。
 10. `events/subscribe` 在 sink 背压期间不并发读取、不推进 cursor；unsubscribe、连接断开、runtime 换代和达到上限后按规则关闭，旧 frame 不发布到新订阅。
-11. capability 未在握手交集内、handler 被撤下、协议版本不足或请求需要额外 resume 能力时返回 `capability_unavailable`，不能中途提权。
+11. 按 §4 区分未知方法（`method_not_found`）与已登记方法缺能力（`capability_unavailable`）。例如撤下 `queue/sendNow` 后，旧连接调用仍在的 `queue/delete` 也不能通过；版本不足或缺少续读能力同样不得中途提权。
 12. 创建、停止、压缩、审批和派生命令的 ACK 目标、commandId、clientId、sessionId 与 interaction/child binding 不匹配时不得把响应当作成功。
 
 ## 9. 非目标
@@ -205,3 +205,8 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 - HTTP 与 stdio 共用同一 dispatcher 预检和 handler，不能在 transport 层另实现一套目标归一化；`failed` ACK、unknown 对账、脱敏、existing-only、能力快照和订阅背压规则保持不变。
 
 验收补充：原始 `workspaceIdentity` 带首尾空白、会被 schema 改写的 identity 或仅有远端句柄的请求均在进入 handler 前失败；未绑定本地身份、缺失远端 endpoint 的远端目标或旧端点不能通过白名单。两类失败均不创建 scope、服务调用次数为零；合法已授权原值仍按同一命令入口和同一观察事实源处理。
+
+## Wave 3.7 静态对照
+
+- **场景 3–5**：[HTTP](../../packages/server/src/entry-external-http.ts) 和 [stdio](../../packages/server/src/entry-external-stdio.ts) 各自把本进程的原始 Agent 和连接寿命传入 [connection scope](../../packages/services/src/zcode-agent/zcodeAgentConnectionScope.ts)。同一写门不表示不同进程共享租约，也不证明所有 relay 都绑定同一 Agent。
+- **场景 6、12**：[handlers-support.ts](../../packages/server/src/external-api/handlers-support.ts) 从公开交互投影校验回答；[handlers.ts](../../packages/server/src/external-api/handlers.ts) 仍由 `submit` 投递，直接回执与 `commands/read` 共用 `confirmedReceipt`。查账没有原始回答，不能据此证明选项匹配；派生命令不是公开方法。

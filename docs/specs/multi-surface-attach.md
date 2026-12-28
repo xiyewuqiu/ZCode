@@ -117,6 +117,18 @@ CLI / TUI → 回环 hello 能力交集 → sessions/resume 或 sessions/read �
 - **C3-A 恢复**：Android 保存并恢复 `entryUrl`、已核实当前位置及失败/网络提示。失败页位置为空时连续旋转不得从 `entryUrl` 补发请求；非法主文档、同源去掉 `attach`、切换 ID/参数和旧通知不得恢复为工作台或新目标。
 - **C3-W2/W3 运行时回调隔离**：定向代理转交 `onAgentRuntimeRestarted`、`onAgentRuntimeLifecycle` 和 `onAgentRuntimeExited` 前，必须同时核对当前 attachment 仍是本代、事件 `workspaceKey` 与已绑定 route 的 workspace key 相等；其他工作区或旧代的生命周期回调不得唤醒、撤销或改写当前 SessionPane。
 
+### C3-A 原生恢复与唤回（2026-12-28）
+
+```text
+Activity 重建 → 只验证保存的原入口、当前位置、失败及网络提示 → 原观察目标或失败提示 / 启动页
+保活通知、最近任务历史唤回 → 不解析旧 data / 分享文本 → 保留当前 Page，不存在则留在启动页
+新显式深链或分享 → 既有白名单 → 新目标或沿用同一 Page
+```
+
+- `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY` 标识的 Intent 可能带最初的 `ACTION_VIEW` 和旧链接，不是新选目标。和 `ACTION_MAIN` 一样，无论冷启动、切页、连续旋转或已经关闭都不能凭它创建页面或替换当前页。通知继续只携带唤回动作，无 URI、分享参数或会话状态。
+- 保存的是已经过白名单解析的 Web URL，恢复不再把带空白或自定义深链的原值转成新的获准地址；当前位置须按原入口逐字复核。未知网络提示不得默认解除离线或人工复核屏障。位置已清空的失败页继续只恢复提示，不能补出请求。
+- C3-A 待验：观察 A 后显式切换到 B，交错系统通知、带 A 的历史 Intent 和连续两次旋转；B 的地址及未确认网络提示不变，旧提示不能解锁。关闭后重复唤回仍无页面。正式包从直接入口、分享、导航和保存状态均拒绝独立观察地址。
+
 ### 本轮静态交互验收证据（待运行）
 
 1. `packages/web/src/platform/webAttachment.ts` 先用 `zcodeSessionInfoSchema` 做形状校验，再逐一比较未被 schema 改写的原始 `row` 的 `sessionId`、`workspacePath`、`workspaceIdentity`、`workspaceKey`、`remoteSessionId`；`packages/web/src/session-attach/controller.ts` 与 `packages/web/src/main.tsx` 对 `/api/server-info` 使用同一原值核验，不以 trim 后值继续挂接。

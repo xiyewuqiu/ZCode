@@ -7,6 +7,30 @@ export const enUS: ZCodeCopy = {
       localeUnsupported: (value) =>
         `Unsupported --locale value: ${value}. Supported locales: en-US, zh-CN, auto.`,
     },
+    // 修复原因（2026-12-28）：缺少英文摘要会让进程帮助回退到共享文案，遗漏 CLI 特有的限制。
+    slashCommandSummaries: {
+      help: "Show help for slash commands",
+      login: "Choose a Coding Plan sign-in method",
+      logout: "Remove shared Z.AI login credentials",
+      compact: "Compact the current conversation with optional instructions",
+      init: "Create or update workspace instructions in AGENTS.md",
+      expert: "Run or manage expert workflows",
+      effort: "View or change reasoning effort for this session",
+      dwf: "List or cancel runs; resume only when dynamic workflows are enabled",
+      fork: "Fork a new session from a workspace checkpoint",
+      locale: "View or change the UI language",
+      mcp: "View or manage MCP servers",
+      plugins: "Open the plugin manager",
+      mode: "View or change the permission mode",
+      model: "View or change the model for this session",
+      new: "Start a new session in the TUI",
+      resume: "Select or resume a saved session",
+      rewind: "View or restore workspace checkpoints",
+      skill: "List skills or choose one to load for the next request",
+      goal: "View or set the goal for this session",
+      workflow: "Design and launch a dynamic workflow for a task",
+      enhance: "Enhance the current prompt draft and return it to the editor without submitting it",
+    },
     help: (version, slashCommands = "  Use /help in the TUI to list available commands.") => `zcode ${version}
 
 Usage:

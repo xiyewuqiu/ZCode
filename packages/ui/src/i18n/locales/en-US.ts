@@ -8522,6 +8522,8 @@ const enUS: Record<string, string> = {
     "This run exceeded the maximum single-run time. Create a new idle-time task to continue.",
   "zcode.error.offPeakTicketExpired":
     "This idle-time task can no longer continue. Create a new idle-time task.",
+  // 修复原因（2026-12-28）：模型空响应提示缺少英文基础文案，回退到英文的语言也会显示原始键名。
+  "zcode.error.modelSuspiciousEmpty": "The model returned no content.",
   "zcode.error.providerBusiness.2007":
     "The upstream service is temporarily unavailable. Please try again later.",
   "zcode.error.providerBusiness.429":

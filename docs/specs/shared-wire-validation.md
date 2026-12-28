@@ -1,6 +1,6 @@
 # 共享线协议校验与兼容边界
 
-2026-12-27。下列为验收条件，不是测试结果。配套 [External API](stable-external-api.md)、[resident](session-resident-attach.md)、[Source 写归属](source-session-write-ownership.md) 与 [远端重连](remote-source-authority-reconnect.md)。
+> 状态：单帧校验已接入（Wave 3.7，2026-12-28）。下列是验收条件，不是测试结果。恢复判定见[执行恢复](./session-execution-recovery.md)，只读租约与接管见[会话驻留](./session-resident-attach.md)和[跨窗口接管](./cross-window-takeover.md)，写权见 [Source 写归属](./source-session-write-ownership.md)。
 
 ## CLI 内部恢复事件验收
 
@@ -30,3 +30,8 @@ Source Manager 发布物理连接 → Registry 换 logical session → Main 复�
 5. **运行租约**：针对同一 workspace、task 和 run 依次申请、发布、控制、释放。申请与目标共同检查 workspace key、`runId === traceId`；向请求号、owner、task、run 或 trace 加空白/NUL 均不得命中原代。远端 Hook 审核请求和投递均需 workspace 身份。缺身份或其他错误不得因加上 `requesterHostId` 而通过。用同名新进程重放旧回执，由总线核对原对象。
 6. **Source**：原路由 A 以 generation 1 连接，A→B 使用新句柄和 generation 2；重复句柄、换代声称首代、负数或非整数、污染的 source/session/attachment/request 键均拒绝。首连复用已有合法代，未绑定的描述符仍可省略工作区；绑定及端口要求原工作区。合法形状的过时代、错误 Host 或另一 Source 由 Main/Registry 继续拒绝，而非由 shared 猜测。
 7. **导出兼容**：从原入口读取 v4 物理版本和旧协议版本，前者与 v4 同源，后者不变；同一 CreateWorkflow 显示载荷含插值名或留白在两个入口得到相同结果，未知扩展 kind 不能触发对象原型方法。服务端对既有参数 schema 的 `shape`、`extend`、`safeExtend` 和 `omit` 保持可用。
+
+## Wave 3.7 静态对照
+
+- **第 1–2 项**：[共享协议](../../packages/shared/src/zcode-protocol/external-api.ts)列出默认六组，版本与公开扩展见[稳定外部 API](./stable-external-api.md)。`externalApiWorkspaceTargetSchema` 兼容解析会修剪 `workspaceIdentity`，不证明原值合法；[控制面 §11](./external-api-control-plane.md)的 [dispatcher](../../packages/server/src/external-api/dispatcher.ts) 在参数解析前核对原始目标。
+- **第 6 项**：[共享校验](../../packages/shared/src/validation.ts)允许连接描述符省略工作区；绑定请求、`remote` attachment scope 和渲染端口载荷要求路径与身份。重连帧只校验句柄不同、代为大于 1 的整数等单帧条件；[Main](../../packages/desktop/src/main/desktopRemoteSessions.ts)对照原 Host、Source、工作区和前代加一。跨帧时序见[远端重连](./remote-source-authority-reconnect.md)，传输准入见 [Source Authority](./source-authority-reconnect.md)。

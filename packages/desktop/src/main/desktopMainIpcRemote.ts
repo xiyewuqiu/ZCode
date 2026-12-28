@@ -152,7 +152,8 @@ export function registerRemoteIpcHandlers(options: {
     const sessionId = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
     const attachmentId =
       typeof payload.attachmentId === "string" ? payload.attachmentId.trim() : "";
-    if (!sessionId || !attachmentId) return;
+    // 修复原因（2026-12-28）：ready ACK 必须精确匹配原键，修剪空白后签收会错误放行当前代的 attachment。
+    if (!sessionId || !attachmentId || sessionId !== payload.sessionId || attachmentId !== payload.attachmentId) return;
     options.confirmRendererAttachmentReady(event.sender.id, {
       sessionId,
       attachmentId,

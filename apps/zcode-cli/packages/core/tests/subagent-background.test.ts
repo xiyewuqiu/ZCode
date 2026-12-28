@@ -263,6 +263,57 @@ describe("subagent background notifications", () => {
     }
   });
 
+  it.each(["completed", "failed"] as const)(
+    "AT21: a late %s writer cannot lock or settle a replacement with identical IDs",
+    async (status) => {
+      const registry = new InMemoryRuntimeTaskRegistry();
+      const reading = createDeferred<void>();
+      const release = createDeferred<void>();
+      const notifications: ParentTaskNotificationCommand[] = [];
+      const terminals: unknown[] = [];
+      const base = createSubagentRunRequest({ sessionId: createSessionId(), turnId: createTurnId() });
+      const port = createExploreSubagentPort({
+        runtimeTaskRegistry: registry,
+        enqueueParentTaskNotification: (command) => { notifications.push(command); },
+        emitParentEvent: async (event) => {
+          if (event.type === SessionEventType.SubagentStopped) terminals.push(event.payload);
+        },
+        readChildSessionTodos: async () => { reading.resolve(); await release.promise; return []; },
+        runExploreAgent: async (request) => {
+          await request.onSessionReady?.();
+          if (status === "failed") throw new Error("obsolete failure");
+          return { events: [], response: "obsolete report", traceId: request.traceContext.traceId };
+        },
+      });
+      try {
+        const { agentId } = await port.start!(base);
+        await reading.promise;
+        const claimed = registry.get(agentId)!;
+        const token = registry.agentTeamRegistration(agentId);
+        expect(await port.stopTask!(agentId)).toBeUndefined();
+        const oldWait = registry.waitForTerminal(agentId);
+        registry.remove(agentId);
+        const send = vi.fn(async () => "steered" as const);
+        registry.register({ ...claimed, messageSink: { send } });
+        expect(registry.agentTeamRegistration(agentId)).not.toBe(token);
+        await expect(oldWait).resolves.toBeUndefined();
+        await expect(port.sendMessage!({ ...base, to: agentId, message: "new only" }))
+          .resolves.toMatchObject({ delivery: "steered" });
+        expect(send).toHaveBeenCalledTimes(1);
+        await expect(port.stopTask!(agentId)).resolves.toMatchObject({ status: "killed" });
+        release.resolve();
+        await port.close?.();
+        expect(registry.get(agentId)).toMatchObject({ status: "killed", notified: true });
+        expect(terminals).toMatchObject([{ agentId, status: "stopped" }]);
+        expect(notifications).toHaveLength(1);
+        expect(notifications[0]!.text).not.toContain("obsolete");
+      } finally {
+        release.resolve();
+        await port.close?.();
+      }
+    },
+  );
+
   it("accepts separate cross-turn messages only for the owning parent and seals callbacks before todo I/O", async () => {
     const registry = new InMemoryRuntimeTaskRegistry();
     const notifications: ParentTaskNotificationCommand[] = [];

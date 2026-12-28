@@ -153,15 +153,10 @@ export function findLatestCommittedAssistantUsage(
     const entry = sourceEntries[messageIndex];
     if (!entry || entry.kind === "attachment" || entry.message.role !== "assistant") continue;
     const { tokens } = entry;
-    // 修复原因（2026-12-27）：旧兼容函数会从缓存子集推窗口，并向下取整。只有真实输入
-    // 或可用总量能覆盖之前的消息；否则继续找更早的锚点，后缀交给本地估算。
-    if (!tokens || (!reportedTokenCount(tokens.input) && !reportedTokenCount(tokens.total))) continue;
-    const baseline = persistedTokenUsageBaseline({
-      ...tokens,
-      input: reportedTokenCount(tokens.input) ?? 0,
-      output: reportedTokenCount(tokens.output) ?? 0,
-      total: reportedTokenCount(tokens.total),
-    });
+    // 修复原因（2026-12-28）：持久化会把缺报 output 补为 0，不能据此认定 input 已覆盖
+    // 本条回复。只有实测 total 或正输出才覆盖 assistant；否则从该条起估算增量。
+    if (!tokens) continue;
+    const baseline = persistedTokenUsageBaseline(tokens);
     if (!baseline || !Number.isSafeInteger(baseline.contextUsageTokens ?? baseline.inputTokens)) continue;
     // 只读这条 assistant 的原始报告。兼容占位的零不是实测，旧记录的正值仍可独立证明一侧。
     const { read, write, reported } = tokens.cache;
@@ -171,6 +166,9 @@ export function findLatestCommittedAssistantUsage(
       messageIndex,
       baseline: {
         ...baseline,
+        contextUsageTokens: reportedTokenCount(tokens.total) !== undefined || baseline.outputTokens > 0
+          ? baseline.contextUsageTokens
+          : undefined,
         cacheReadTokens: hasRead ? reportedTokenCount(read) : undefined,
         cacheWriteTokens: hasWrite ? reportedTokenCount(write) : undefined,
         outputTokens: baseline.outputTokens || undefined,

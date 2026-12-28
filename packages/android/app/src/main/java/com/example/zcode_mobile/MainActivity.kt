@@ -64,19 +64,21 @@ internal class RemoteAttachment {
 
     fun restore(state: Bundle): Page? {
         if (current != null) return null
-        // 修复原因（2026-12-27）：旋转状态只保存当前位置会把 Debug attach 的
-        // 原始入口丢掉；清掉参数后恢复成根页，直接越过只读挂接边界。
-        val entryUrl = RemoteControlUrlPolicy.resolve(state.getString(KEY_REMOTE_ENTRY_URL)) ?: return null
-        // 修复原因（2026-12-27）：未知失败状态不能被当成正常页面；位置被清空后也不能用
-        // Page 的默认入口回填，否则下次旋转就会把已撤销的配对地址重新保存为可重试位置。
+        // 修复原因（2026-12-28）：保存值已是获准的 Web 地址，恢复不是新的深链入口。
+        // 不接受 trim、深链改写或切换观察目标后才匹配的地址，也不能把未知网络提示当作已联网。
+        val entryUrl = state.getString(KEY_REMOTE_ENTRY_URL) ?: return null
+        if (RemoteControlUrlPolicy.resolve(entryUrl) != entryUrl) return null
         val failure = state.getString(KEY_FAILURE)?.let { name ->
             PageFailure.entries.find { it.name == name } ?: return null
         }
-        val location = state.getString(KEY_REMOTE_URL)?.let { raw ->
-            RemoteControlUrlPolicy.resolveNavigation(entryUrl, Uri.parse(raw)) ?: return null
-        }
+        val location = state.getString(KEY_REMOTE_URL)
         if (location == null && failure == null) return null
-        val network = PageNetwork.restore(state.getString(KEY_NETWORK))
+        if (location != null && RemoteControlUrlPolicy.resolveNavigation(entryUrl, Uri.parse(location)) != location) {
+            return null
+        }
+        val networkName = state.getString(KEY_NETWORK)
+        val network = PageNetwork.restore(networkName)
+        if (network.name != networkName) return null
         return Page(entryUrl, location, failure, network).also { current = it }
     }
 
@@ -156,8 +158,10 @@ internal class RemoteAttachment {
 }
 
 internal fun resolveRemoteUrlFromIntent(intent: Intent?): String? {
-    // 修复原因（2026-12-27）：通知只负责唤回；深链校验失败也不能改用附带的分享文本换目标。
-    if (intent == null || intent.action == Intent.ACTION_MAIN) return null
+    // 修复原因（2026-12-28）：最近任务可能重放最初的 VIEW 或分享，和保活通知一样只唤回，不重新选目标。
+    if (intent == null || intent.action == Intent.ACTION_MAIN ||
+        (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+    ) return null
     intent.data?.let { return RemoteControlUrlPolicy.resolve(it) }
     return RemoteControlUrlPolicy.resolve(intent.getStringExtra(Intent.EXTRA_TEXT))
 }

@@ -103,16 +103,21 @@ export function buildManualCompactBoundary(
   };
 }
 
-export function estimateMessageTokens(messages: readonly CompactModelMessage[]): number {
-  return messages.reduce((total, message) => {
+export function estimateMessageTokens(messages: readonly CompactModelMessage[], startIndex = 0): number {
+  // 修复原因（2026-12-28）：锚点后的增量只需按下标读取，slice 会在压缩判据和输出预算中重复复制长后缀。
+  let total = 0;
+  const start = Number.isSafeInteger(startIndex) && startIndex > 0 ? startIndex : 0;
+  for (let index = start; index < messages.length; index++) {
+    const message = messages[index]!;
     let estimatedCharacterCount = modelMessageContentEstimateLength(message.content);
     // assistant toolCalls 独立保存在 content 之外，旧估算只读取 content，
     // 大型工具入参会被完整发给 provider，却在 auto compact 和 preflight 中计为 0。
     for (const toolCall of message.toolCalls ?? []) {
       estimatedCharacterCount += toolCall.name.length + stringifyToolCallInputForTokenEstimate(toolCall.input).length;
     }
-    return total + Math.ceil(estimatedCharacterCount / ESTIMATED_TOKEN_CHAR_DIVISOR);
-  }, 0);
+    total += Math.ceil(estimatedCharacterCount / ESTIMATED_TOKEN_CHAR_DIVISOR);
+  }
+  return total;
 }
 
 function stringifyToolCallInputForTokenEstimate(input: unknown): string {

@@ -18,7 +18,8 @@ function asSocketCompatibleDuplex(stream: Duplex): SocketCompatibleDuplex {
   // 因而在普通 Duplex 上提供链式 no-op，避免把 transport 具体类型泄漏到握手层。
   // openChannel 到 HTTP 接管之间也可能撤销；已经结束的流不会再为新请求补发 close。
   if (stream.destroyed || stream.readableEnded || stream.writableEnded) {
-    stream.destroy();
+    // 修复原因（2026-12-28）：Manager 可在开流返回到 HTTP 接管之间取消，不能再次销毁已由原握手回收的通道。
+    if (!stream.destroyed) stream.destroy();
     throw new Error("Source Server channel closed before handshake");
   }
   const socket = stream as SocketCompatibleDuplex;

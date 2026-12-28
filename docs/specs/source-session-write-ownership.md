@@ -2,7 +2,7 @@
 
 ## 范围与身份
 
-- 仅在独立 HTTP 服务创建 V4 connection scope 时显式注入未包装的 `IZCodeAgentService`。Source Web、Desktop relay（包括 `peer.wrapAgent` 代理）在同一实例上共享裁决；不同实例不共享。Desktop 本地 resident、单连接 stdio、内部 Agent 直调不在此重复裁决；这不是跨进程锁。
+- Source Web、Desktop relay（包括 `peer.wrapAgent` 代理）与外部 API 仅在同一进程、同一原始 `IZCodeAgentService` 实例上共用会话写门，不是跨进程锁。[外部 HTTP](../../packages/server/src/entry-external-http.ts) 和[外部 stdio](../../packages/server/src/entry-external-stdio.ts) 创建 V4 connection scope 时均传入原始 Agent 和连接 owner；[内部单连接 stdio](../../packages/server/src/stdio.ts) 不传第三个参数，不启用此门。Desktop 本地 resident、内部 Agent 直调不在此重复裁决。
 - 会话键是 `[workspaceIdentity?.trim() || workspacePath, sessionId]`。已有可信工作区路由与 `remoteSessionId` 仍原样送往 Agent，不以可更换的传输句柄、同项目不同 cwd、命令或订阅 ID 拆分同一会话。此门不替代工作区授权。
 - Source 的 owner 是服务端创建的 WebSocket attachment；同一可信 Host relay 的下游使用同一写授权，但保留各自的订阅、背压、命令来源和幂等身份。External HTTP 使用注册表每次握手签发的 lifetime，临时 observer / command scope 只拥有各自路由。即使 `clientId` 相同，新连接也不是旧 owner。信号和 Agent 引用只经进程内工厂参数传递，不改变 wire。
 
@@ -35,7 +35,7 @@ closed / 握手注销 → 同步停收并失效订阅 → 原 lease 在途计数
 - 两个 Source HTTP 发布点在业务 RPC `call` 的异步调用链内绑定当前连接，`listen` 不保存调用授权。Task、Session 等进程内适配器在调用时通过 `getSourceConnectionAgent(注册的原始 Agent)` 取得同一写门，不缓存短连接、不替换服务注册；仅无外部调用上下文的后台任务沿用原入口。业务服务生成的命令保留自身幂等 ID，终端直送仍须匹配握手。直接 Agent RPC 不提供整库/目录操作；受控的项目和 worktree 编排不经过该公开入口。
 - 预留不是写入凭证；回调只在发起它的调用中有效，缺失、重复、目标不符、关闭后到达均不得补发。ID 按协议原值验证，不用 trim 改写。没有 ID 时不靠 ACK 猜 owner。
 - 只按对应命令的本次 `accepted` 改变授权；`duplicate` 是历史裁决，不得释放已重建会话。普通关闭仅以 `true`、永久删除仅以同目标 `deleted` 为准。绑定成功已是子会话物化事实，父 ACK 丢失不撤销该事实；直到父操作结算，关闭或断线都不能让另一个连接跨过子会话的在途写。
-- 连接开始关闭即拒绝新请求；握手到期也使旧 scope 失效。已交给 Agent 的写按原调用结算，不能复活已撤销的 owner。订阅按下游连接独立替换；旧订阅 ACK、背压等待和查询完成时不得借同字符串的新路由发布或清理。Core 停服先封调用再排空 WebSocket；重复错误/关闭只注销一次。单管道 stdio 不创建 HTTP 握手或共享写表。
+- 连接开始关闭即拒绝新请求；握手到期也使旧 scope 失效。已交给 Agent 的写按原调用结算，不能复活已撤销的 owner。订阅按下游连接独立替换；旧订阅 ACK、背压等待和查询完成时不得借同字符串的新路由发布或清理。Core 停服先封调用再排空 WebSocket；重复错误/关闭只注销一次。两种 stdio 均不创建 HTTP 握手；外部 stdio 的写权绑定管道寿命，内部 stdio 不参与此写门。
 
 ## 请求与派生授权的边界
 

@@ -163,6 +163,17 @@ Manager 发现 A 失联 → 摘在线 owner、撤销 A.transfers → Registry �
 - 一个 `ensureDaemon` 尝试可为同次握手多次开 HTTP/WS 通道。新尝试在读取凭据前撤销旧尝试，原尝试取消也撤销其 ingress；即使复用同一 lease、相同端口和 token，旧对象、复制品和迟到开流结果都不能交付。换代或对象归属不符的开流请求返回 `remote-connection-canceled`、`retryable: false`，拒绝的是旧请求，不是新代。撤销只回收未交付通道，已交付连接仍归 Manager，正常 HTTP 关闭不改变 Source 状态。远端 CLI 的公开错误码和显式 `retryable` 原样保留。
 - 文件能力固定在 Manager 签发时的在线代信号和原 backend lease；单个上传再叠加本次调用信号。异步解析目标、打开命令或 SFTP 后，必须在实际写入前再验证，撤销后不新建写流、不切到备用上传、不继续转发进度；已发出的远端操作不承诺回滚，迟到流只回收一次。单项取消不能影响同代其它调用或后继 owner。
 
+**C9-T2 Desktop 交付点（2026-12-28，待验）**
+
+```text
+SSH / WSL / Docker → Adapter 原 ingress + 在线代 → Manager 原物理 owner → 调用方
+  开流迟到 / 握手失败 / 取消 → 只回收本次尚未交付且未销毁的 Duplex
+  上传完成 → 再验本次上传信号 + 原在线对象 → 才可交付成功
+```
+
+- 同一握手的取消、Agent 销毁与握手拒绝可以重叠。Manager 先摘除本次待回收引用；若通道已销毁，不再调用其 `destroy()`。已交给连接的通道由连接释放，不留给下一次握手。
+- Adapter 已完成最后一次上传检查、Manager 尚未交付时取消单项，原等待者仍需拒绝；不重复上传、不回滚已经写出的字节，不影响同代其它操作。原代已断时，旧命令的关闭通知仍由 Adapter 原有命令生命周期唯一结算。
+
 **交错验收（待运行）**
 
 1. `C9-T1`：同一 target 保留 backend，扣住 A 的 token 读取、SSH 转发或 proxy 开流，启动 B 后释放 A。A 拒绝且迟到流释放；原 ingress 无法再开流，B 可连续完成 info、capability、WS。另测仅取消 A 后换新调用信号重用旧 ingress，仍拒绝；不同 target 不连坐。

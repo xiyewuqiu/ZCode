@@ -29,6 +29,7 @@ import { EXPLORE_AGENT_ALLOWED_TOOLS } from "./explore-tools.js";
 import { filterSubagentChildToolNames } from "./tool-policy.js";
 import {
   isTerminalRuntimeTask,
+  taskRegistrationToken,
   type RuntimeTaskMessageSink,
   type RuntimeTaskRegistry,
   type RuntimeTaskSnapshot,
@@ -675,10 +676,12 @@ export function createRuntimeTaskSnapshot(input: {
 // 记录执行身份，不能让换代时复制的旧标记挡住新任务的停止。
 const REPORT_WRITER = Symbol("subagent.reportWriter");
 export const PARKED_INTERVAL = Symbol("subagent.parkedInterval");
-export type RunnerTaskSnapshot = RuntimeTaskSnapshot & { [REPORT_WRITER]?: string; [PARKED_INTERVAL]?: symbol };
+export type RunnerTaskSnapshot = RuntimeTaskSnapshot & { [REPORT_WRITER]?: symbol | string; [PARKED_INTERVAL]?: symbol };
 
 export function ownsReportWrite(task: RunnerTaskSnapshot): boolean {
-  return task.executionId !== undefined && task[REPORT_WRITER] === task.executionId;
+  // 修复原因（2026-12-28）：展开快照会复制认领标记；删除后同号重登不能继承旧写权并挡住 Stop 和消息。
+  // 只有未提供登记凭据的旧 registry 才沿用 executionId。
+  return task.executionId !== undefined && task[REPORT_WRITER] === (taskRegistrationToken(task) ?? task.executionId);
 }
 
 /** 运行期的输出路径只是预留目录，不是可供父模型读取的报告。 */
@@ -707,7 +710,7 @@ export function reserveReportWrite(registry: RuntimeTaskRegistry, lifecycle: Sub
     if (current.executionId !== lifecycle.executionId || isTerminalRuntimeTask(current) ||
         ownsReportWrite(current)) return current;
     reserved = true;
-    return { ...withoutRunningState(current), [REPORT_WRITER]: lifecycle.executionId };
+    return { ...withoutRunningState(current), [REPORT_WRITER]: taskRegistrationToken(current) ?? lifecycle.executionId };
   });
   if (!reserved) return false;
   // update 内订阅者可同步替换登记。认领成功只证明刚才拥有写权，不代表下一次 I/O 仍可写。

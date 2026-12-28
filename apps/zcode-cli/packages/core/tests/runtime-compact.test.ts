@@ -545,6 +545,37 @@ describe("runtime compact helpers", () => {
 });
 
 describe("AgentRuntime manual compact", () => {
+  it("keeps the last main observation when replacement fails after a durable summary", async ({ onTestFinished }) => {
+    const sessionId = createSessionId();
+    const store = createRecordingSessionStore();
+    const runtime = createTestAgentRuntime(sessionId, { titleGeneration: { enabled: false } }, {
+      eventStore: createTestSessionEventStore(),
+      sessionStore: store,
+      modelFactory: createTestModelFactory({
+        generateText: async () => ({
+          finishReason: "stop", text: "<summary>summary for replacement</summary>",
+          usage: { inputTokens: 100, outputTokens: 2, cacheReadTokens: 50 },
+        }),
+      }),
+    });
+    onTestFinished(() => runtime.close());
+    await runtime.executeTurn("remember task");
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const before = lastModelCacheObservation(owner);
+    expect(before).toBeDefined();
+    const events: SessionEvent[] = [];
+    vi.spyOn(owner.messageHistory, "replaceMessages").mockImplementationOnce(() => {
+      throw new Error("history replacement failed");
+    });
+    await expect(owner.compactActiveConversation(
+      undefined, createRootTraceContext({ sessionId }), events, { trigger: CompactTrigger.Manual },
+    )).rejects.toThrow("history replacement failed");
+    expect(events.some((event) => event.type === SessionEventType.CompactBoundary)).toBe(true);
+    const persisted = await store.messages({ sessionID: sessionId });
+    expect(persisted.some((message) => message.parts.some((part) => part.type === "compaction"))).toBe(true);
+    expect(lastModelCacheObservation(owner)).toBe(before);
+  });
+
   it("resets the main request cache observation only after replacing history", async () => {
     const runtime = createTestAgentRuntime(
       createSessionId("compact-cache-reset"),
@@ -3800,7 +3831,7 @@ describe("AgentRuntime manual compact", () => {
               return {
                 finishReason: "stop",
                 text: "normal response",
-                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cacheReadTokens: 1 },
               };
             },
           }) as never,
@@ -3811,7 +3842,11 @@ describe("AgentRuntime manual compact", () => {
 
     await runtime.executeTurn("first persistence failure setup");
     await runtime.executeTurn("second persistence failure setup");
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const before = lastModelCacheObservation(owner);
+    expect(before).toBeDefined();
     await expect(runtime.executeTurn("/compact")).rejects.toThrow("Compact failed");
+    expect(lastModelCacheObservation(owner)).toBe(before);
 
     const messages = await store.messages({ sessionID: sessionId });
     const events = await eventStore.getEvents(sessionId);
@@ -3860,7 +3895,7 @@ describe("AgentRuntime manual compact", () => {
               return {
                 finishReason: "stop",
                 text: "normal response",
-                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, cacheReadTokens: 1 },
               };
             },
           }) as never,
@@ -3888,7 +3923,11 @@ describe("AgentRuntime manual compact", () => {
 
     await runtime.executeTurn("first reminder persistence failure setup");
     await runtime.executeTurn("second reminder persistence failure setup");
+    const owner = runtime as unknown as AgentRuntimeInternal;
+    const before = lastModelCacheObservation(owner);
+    expect(before).toBeDefined();
     await expect(runtime.executeTurn("/compact")).rejects.toThrow("Compact failed");
+    expect(lastModelCacheObservation(owner)).toBe(before);
 
     const messages = await store.messages({ sessionID: sessionId });
     const events = await eventStore.getEvents(sessionId);
@@ -4016,6 +4055,43 @@ describe("AgentRuntime manual compact", () => {
     );
     expect(postCompactRequest).not.toContain(longPrompt);
   });
+
+  it.each([true, false])(
+    "uses post-summary continuation authority for the compact Plan reminder (canAsk=%s)",
+    async (canAsk) => {
+      const sessionId = createSessionId();
+      const runtime = createTestAgentRuntime(sessionId, {
+        taskType: "subagent_child", planEnabled: true, titleGeneration: { enabled: false },
+      }, {
+        eventStore: createTestSessionEventStore(),
+        modelFactory: createTestModelFactory({
+          generateText: async () => ({
+            finishReason: "stop", text: "<summary>Continue planning.</summary>", usage: { totalTokens: 12 },
+          }),
+        }),
+      });
+      try {
+        const owner = runtime as unknown as AgentRuntimeInternal;
+        owner.messageHistory.addUser("plan the next step");
+        owner.messageHistory.addAssistant("initial findings");
+        const ask = [{ name: "AskUserQuestion", description: "Clarify", inputSchema: {} }];
+        const before = canAsk ? [] : ask;
+        const getContinuationTools = vi.fn(() => canAsk ? ask : []).mockReturnValueOnce(before);
+        const result = await owner.compactActiveConversation(
+          undefined, createRootTraceContext({ sessionId }), [],
+          { trigger: CompactTrigger.Manual, getContinuationTools, agentListingTools: before },
+        );
+        expect(result.outcome).toBe("compacted");
+        expect(getContinuationTools).toHaveBeenCalledTimes(2);
+        const reminder = result.entries
+          .map((entry) => "message" in entry ? providerContentToText(entry.message.content) : entry.content)
+          .find((text) => text.includes("Only take read-only actions"));
+        expect(reminder?.includes("AskUserQuestion")).toBe(canAsk);
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
 
   it.each([
     { kept: "full", planFromStart: false, warmupTurns: 2, expected: [1, 0] },

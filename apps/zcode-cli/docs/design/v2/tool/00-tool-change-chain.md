@@ -1,5 +1,15 @@
 # Tool Change Chain Spec
 
+## 2026-12-28：MCP 目录收窄与在途审批
+
+```text
+配置源 / adapter 最新快照 → 会话准入 → 同一名称与别名过滤 → step 注册 / ToolSearch 实时目录
+模型调用 → live 路由与能力复核 → Hook / 既有权限矩阵 → handler 复核 → 同配置当前 client
+```
+
+- 仅 App 可见的条目保留注册元数据，不接受模型点名调用。官方 CUA 身份变化即重建对应目录投影，别名命中禁用规则也不得曝光。旧授权不跨真实工具路由、官方身份或更严格的执行约束复用；不锁定连接代次，不修改 MCP App 调用、工具 schema、权限规则持久化和协议。
+- 详见 [MCP 工具合同](../mcp.md#tool-contract)；回归源码 `packages/core/tests/mcp/permission-catalog.test.ts`。
+
 ## 2026-12-27：执行边界（工具协议不变）
 
 - A1：`tool/executor/concurrency` 仅等价拆分并发解析；准入资源、契约与行为不变。C7：仅更新 Runtime 压缩与工具结果预算投影，不改工具本身。

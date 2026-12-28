@@ -1,4 +1,5 @@
 import { mkdir, writeFile } from "node:fs/promises";
+import { InternalChannels, PlatformChannels } from "@zcode/shared";
 import { createHeldResponseProxy } from "#e2e/helpers/ssh-held-response-proxy";
 import { releaseControlledReplay } from "#e2e/helpers/controlled-replay";
 import { resolve } from "node:path";
@@ -38,12 +39,92 @@ const artifactDir = resolve(
   process.env.ZCODE_E2E_ARTIFACT_DIR ?? ".e2e-artifacts/r3-stale-generation",
 );
 
+declare global {
+  var __r3GenerationAck: {
+    arm(previous: string): void;
+    candidate?: string;
+    published: string[];
+    release(): void;
+    restore(): void;
+  } | undefined;
+}
+
+// 修复原因（2026-12-28）：仅看换代后的 tab 无法排除按 sessionId 误认旧 ACK。扣住真实 B，先交付 A 的 attachmentId。
+async function observeAttachmentHandoff() {
+  await browser.electron.execute((electron, ready, reconnected) => {
+    globalThis.__r3GenerationAck?.restore();
+    const ipc = electron.ipcMain;
+    const listeners = ipc.listeners(ready) as Array<(...args: unknown[]) => void>;
+    if (!listeners.length) throw new Error("Missing scoped port ready listener");
+    const registered = new Map<string, string>();
+    let previous: string | undefined;
+    let held: (() => void) | undefined;
+    const published: string[] = [];
+    const restores = electron.BrowserWindow.getAllWindows().map(({ webContents }) => {
+      const send = webContents.send;
+      webContents.send = (channel: string, ...args: unknown[]) => {
+        const event = args[0] as { previousSessionId?: string; sessionId?: string } | undefined;
+        if (channel === reconnected && previous && event?.previousSessionId === previous && event.sessionId) {
+          published.push(event.sessionId);
+        }
+        return send.call(webContents, channel, ...args);
+      };
+      return () => { webContents.send = send; };
+    });
+    const intercept = (...args: unknown[]) => {
+      const payload = args[1] as { sessionId?: string; attachmentId?: string } | undefined;
+      const probe = globalThis.__r3GenerationAck;
+      if (payload?.sessionId && payload.attachmentId) {
+        registered.set(payload.sessionId, payload.attachmentId);
+        if (previous && payload.sessionId !== previous && probe && !probe.candidate) {
+          probe.candidate = payload.sessionId;
+          held = () => { for (const listener of listeners) listener(...args); };
+          // 修复原因（2026-12-28）：单独污染 B 的任一原键，防止 Main 修剪后误签；保留真实 ACK 给 release。
+          for (const invalid of [
+            { ...payload, attachmentId: registered.get(previous) },
+            { ...payload, sessionId: ` ${payload.sessionId}` },
+            { ...payload, sessionId: `${payload.sessionId} ` },
+            { ...payload, attachmentId: ` ${payload.attachmentId}` },
+            { ...payload, attachmentId: `${payload.attachmentId} ` },
+          ]) {
+            for (const listener of listeners) listener(args[0], invalid);
+          }
+          return;
+        }
+      }
+      for (const listener of listeners) listener(...args);
+    };
+    for (const listener of listeners) ipc.removeListener(ready, listener);
+    ipc.on(ready, intercept);
+    globalThis.__r3GenerationAck = {
+      published,
+      arm(id) {
+        if (!registered.has(id)) throw new Error("Missing original desktop ACK");
+        previous = id;
+      },
+      release() {
+        const deliver = held;
+        held = undefined;
+        deliver?.();
+      },
+      restore() {
+        ipc.removeListener(ready, intercept);
+        for (const listener of listeners) ipc.on(ready, listener);
+        for (const restore of restores) restore();
+        delete globalThis.__r3GenerationAck;
+        this.release();
+      },
+    };
+  }, InternalChannels.ScopedServicePortReady, PlatformChannels.RemoteSessionReconnected);
+}
+
 describe(`${CASE_MARKER}: 旧连接代际的回包/close 迟到不得覆盖新 session`, () => {
   let provider: SSHLifecycleProvider | null = null;
   let proxy: Awaited<ReturnType<typeof createHeldResponseProxy>> | null = null;
   const facts: Record<string, unknown> = {};
 
   after(async () => {
+    await browser.electron.execute(() => globalThis.__r3GenerationAck?.restore());
     await mkdir(artifactDir, { recursive: true });
     await writeFile(resolve(artifactDir, "stale-generation.json"), JSON.stringify(facts, null, 2));
     await provider?.tunnel.close().catch(() => undefined);
@@ -72,6 +153,7 @@ describe(`${CASE_MARKER}: 旧连接代际的回包/close 迟到不得覆盖新 s
       tunnelUsername: "tunnel",
     });
     const [workspaceA] = direct.workspacePaths;
+    await observeAttachmentHandoff();
     const taskA = await connectSSHWorkspaceAndSendFirstTurn({
       caseMarker: CASE_MARKER,
       config: proxied,
@@ -97,6 +179,7 @@ describe(`${CASE_MARKER}: 旧连接代际的回包/close 迟到不得覆盖新 s
       30_000,
       { afterIndex: slowStart - 1 },
     );
+    await browser.electron.execute((_electron, id) => globalThis.__r3GenerationAck!.arm(id), taskA.remoteSessionId);
     const heldPairs = proxy.holdCurrent();
     facts.held = { pairs: heldPairs, at: Date.now() };
     expect(heldPairs).toBeGreaterThan(0);
@@ -137,6 +220,19 @@ describe(`${CASE_MARKER}: 旧连接代际的回包/close 迟到不得覆盖新 s
     facts.sourceCompletedWhileOldConnectionHeld = true;
 
     // 传输失活 → Desktop 自动换代（新 TCP 连接经代理正常放行）。
+    await browser.waitUntil(
+      () => browser.electron.execute(() => Boolean(globalThis.__r3GenerationAck?.candidate)),
+      { timeout: 240_000, interval: 250, timeoutMsg: `${CASE_MARKER}: 未收到桌面新代 ACK` },
+    );
+    const candidate = await browser.electron.execute(() => globalThis.__r3GenerationAck!.candidate);
+    try {
+      expect(candidate).toBeTruthy();
+      expect(candidate).not.toBe(taskA.remoteSessionId);
+      expect((await readRemoteTabSnapshot(taskA.identity)).remoteSessionId).not.toBe(candidate);
+      expect(await browser.electron.execute(() => globalThis.__r3GenerationAck!.published)).toEqual([]);
+    } finally {
+      await browser.electron.execute(() => globalThis.__r3GenerationAck!.release());
+    }
     let regenerated: string | null = null;
     await browser.waitUntil(
       async () => {
@@ -198,6 +294,15 @@ describe(`${CASE_MARKER}: 旧连接代际的回包/close 迟到不得覆盖新 s
     );
     await browser.pause(8_000);
     await assertCurrentGeneration();
+    expect(regenerated).toBe(candidate);
+    const published = await browser.electron.execute(() => globalThis.__r3GenerationAck!.published);
+    expect(published).toEqual([candidate]);
+    const slowRequests = await getUpstreamRequestEvidence(
+      { lastUserMessageIncludes: [`${CASE_MARKER}_SLOW`], excludes: ["CRITICAL: Respond with TEXT ONLY"] },
+      { afterIndex: slowStart - 1 },
+    );
+    expect(slowRequests).toHaveLength(1);
+    facts.desktopHandoff = { published, originalRequests: slowRequests.length };
     const afterRelease = await readRemoteTabSnapshot(taskA.identity);
     facts.afterRelease = {
       remoteSessionId: afterRelease.remoteSessionId,

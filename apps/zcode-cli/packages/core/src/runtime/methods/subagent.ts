@@ -385,9 +385,28 @@ export function createDefaultSubagentPort(
         };
         // 对外交互端口（permission broker + provider runtime headers）：与 dwf actor、legacy
         // workflow child 共用同一条派生，路由身份统一落到本 runtime 的会话。
+        let ownership: ReturnType<RuntimeAgentTeam["watchExecution"]> | undefined;
         const childClientPorts = deriveChildClientPorts(
           {
-            permissionBroker: this.permissionBroker,
+            permissionBroker: {
+              requestPermission: (approval, brokerOptions) => {
+                // 修复原因（2026-12-28）：首轮审批早于 parked 等待，原登记换代后仍可留在父 broker 并认领应答。
+                // 按需提前复用本执行的观察者，只撤销该成员；原样返回带 registered 的 Promise。
+                requireChildExecution();
+                ownership ??= team.watchExecution(execution, options?.signal);
+                const signal = brokerOptions?.signal
+                  ? AbortSignal.any([ownership.signal, brokerOptions.signal])
+                  : ownership.signal;
+                signal.throwIfAborted();
+                const claim = brokerOptions?.claimResponse;
+                const canClaim = () => !signal.aborted && !!team.activeMember(execution);
+                return this.permissionBroker.requestPermission(approval, {
+                  ...brokerOptions,
+                  signal,
+                  ...(claim && { claimResponse: () => canClaim() && claim() && canClaim() }),
+                });
+              },
+            },
             ...(this.providerRuntimeHeadersPort === undefined
               ? {}
               : { providerRuntimeHeadersPort: this.providerRuntimeHeadersPort }),
@@ -620,7 +639,6 @@ export function createDefaultSubagentPort(
 
         // 已结束的 child 在关闭完成前仍可能有正在停止的后台 Bash 等工作；父 session 关闭时仍需找到它。
         childOwner.runtime = childRuntime;
-        let ownership: ReturnType<RuntimeAgentTeam["watchExecution"]> | undefined;
         try {
           requireChildExecution();
           const resumesExistingChild = request.resumeFromStore === true;
@@ -752,7 +770,7 @@ export function createDefaultSubagentPort(
           if (startedInForeground) return firstTurn;
           // 后台启动的子代理：一轮结束时还有后台工作就 parked，等后台工作的通知或 SendMessage 让 child runtime
           // 开始新的一轮；child runtime 没有在跑或排队的一轮、也没有后台工作时，这次运行才结束。
-          ownership = team.watchExecution(execution, options?.signal);
+          ownership ??= team.watchExecution(execution, options?.signal);
           childRunEnd = waitForChildRunEnd({
             runtime: {
               runningBackgroundTasks: () =>

@@ -1,4 +1,6 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { computeCachePrefixFingerprint } from "../src/context/builder.js";
+import { lastModelCacheObservation } from "../src/runtime/methods/turn-model-step-usage.js";
 import {
   SESSION_ENTRY_PROMPT_SNAPSHOT,
   createRootTraceContext,
@@ -151,33 +153,42 @@ beforeEach(() => {
 });
 
 describe("prompt snapshot", () => {
-  it("records the first request and resends its system after an upgrade, with the current tools", async () => {
-    const runtime = createRuntime();
-    runtime.getToolRegistry().register(probeTool("Probe", "Probe v1"));
-    await runtime.executeTurn("first");
-    const first = requests.at(-1);
-    const recorded = snapshotOf(store);
-    expect(recorded?.model).toEqual({
-      providerId: expect.any(String),
-      modelId: expect.any(String),
-    });
-    expect(recorded?.system.map((message) => String(message.content)).join("")).toContain(
-      "Rules v1",
-    );
-    // 只记录 system：MCP 工具在会话中途会变，记录的工具列表无法保持不变。
-    expect(recorded).not.toHaveProperty("tools");
+  it.each(["on", "off"] as const)(
+    "replays the stored system and fingerprints the current tools after a cold upgrade (streaming=%s)",
+    async (modelStreaming) => {
+      respond.mockResolvedValue({ ...done, usage: { inputTokens: 80, outputTokens: 1, cacheReadTokens: 7 } });
+      const runtime = createRuntime({ modelStreaming });
+      onTestFinished(() => runtime.close());
+      runtime.getToolRegistry().register(probeTool("Probe", "Probe v1"));
+      await runtime.executeTurn("first");
+      const first = requests.at(-1)!;
+      const recorded = snapshotOf(store)!;
+      expect(recorded.model).toEqual({ providerId: expect.any(String), modelId: expect.any(String) });
+      expect(recorded.system.map((message) => String(message.content)).join("")).toContain("Rules v1");
+      expect(recorded).not.toHaveProperty("tools");
 
-    // 新版本改了 system 文本和工具描述：恢复后的请求仍发送记录的 system，工具按当前注册表。
-    const { runtime: cold } = await resume({ systemPrompt: "Rules v2" }, [
-      probeTool("Probe", "Probe v2"),
-    ]);
-    await cold.executeTurn("resumed");
-    const resumed = requests.at(-1);
-    expect(systemTexts(resumed)).toEqual(systemTexts(first));
-    expect(systemTexts(resumed).join("")).not.toContain("Rules v2");
-    expect(toolShape(first).find((tool) => tool.name === "Probe")?.description).toBe("Probe v1");
-    expect(toolShape(resumed).find((tool) => tool.name === "Probe")?.description).toBe("Probe v2");
-  });
+      // 冷恢复沿用旧 system 和缓存标记，但只按本次实际发送的工具与消息复算指纹。
+      const { runtime: cold } = await resume({ systemPrompt: "Rules v2", modelStreaming }, [
+        probeTool("Probe", "Probe v2"),
+      ]);
+      onTestFinished(() => cold.close());
+      await cold.executeTurn("resumed");
+      const resumed = requests.at(-1)!;
+      const system = (request: ModelRequest) => request.messages.filter((message) => message.role === "system");
+      expect(system(resumed)).toEqual(system(first));
+      expect(systemTexts(resumed).join("")).not.toContain("Rules v2");
+      expect(toolShape(first).find((tool) => tool.name === "Probe")?.description).toBe("Probe v1");
+      expect(toolShape(resumed).find((tool) => tool.name === "Probe")?.description).toBe("Probe v2");
+      const observation = lastModelCacheObservation(cold as unknown as AgentRuntimeInternal);
+      expect(observation).toMatchObject({
+        ...computeCachePrefixFingerprint({
+          model: recorded.model, messages: resumed.messages, tools: resumed.tools ?? [],
+        }),
+        cacheReadTokens: 7,
+      });
+      expect(observation).not.toHaveProperty("previousFingerprint");
+    },
+  );
 
   it("re-records for a new session model and leaves it alone for a temporary model", async () => {
     const runtime = createRuntime();

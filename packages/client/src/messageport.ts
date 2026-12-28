@@ -17,8 +17,8 @@ import {
 export type MessagePortServiceConnection = ServiceConnection;
 
 type CloseAwareMessagePort = MessagePort & {
-  // 标准 MessagePort 没有 close 事件，但 Electron/Worker host 可能提供该扩展；
-  // 用能力探测式类型保留扩展事件，不把 RPC 协议层绑死在平台实现上。
+  // 修复原因（2026-12-28）：这里仅补齐不同宿主类型声明中的 close 事件签名，
+  // 不做运行时能力探测，也不要求 RPC 协议层感知宿主差异。
   addEventListener(type: "close", listener: EventListener): void;
   removeEventListener(type: "close", listener: EventListener): void;
 };
@@ -31,11 +31,15 @@ const portBindings = new WeakMap<MessagePort, {
 } | null>();
 
 function samePortOptions(left: ServiceConnectionOptions, right: ServiceConnectionOptions): boolean {
-  const { requiredCapabilities: a = [], ...first } = left;
-  const { requiredCapabilities: b = [], ...second } = right;
-  const keys = Object.keys({ ...first, ...second }) as (keyof typeof first)[];
-  return keys.every((key) => first[key] === second[key]) &&
-    a.every((key) => b.includes(key)) && b.every((key) => a.includes(key));
+  const { requiredCapabilities: leftCapabilities = [], ...leftOptions } = left;
+  const { requiredCapabilities: rightCapabilities = [], ...rightOptions } = right;
+  const keys = Object.keys({ ...leftOptions, ...rightOptions }) as (keyof typeof leftOptions)[];
+  // 能力按集合比较，顺序和重复项不影响复用；其他选项（包括 signal、scope）须严格相等。
+  return (
+    keys.every((key) => leftOptions[key] === rightOptions[key]) &&
+    leftCapabilities.every((key) => rightCapabilities.includes(key)) &&
+    rightCapabilities.every((key) => leftCapabilities.includes(key))
+  );
 }
 
 /** 先判断能否复用，再申请新代；占用中、Surface 独占和已释放的端口都不可二次绑定。 */

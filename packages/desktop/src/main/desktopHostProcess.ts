@@ -260,13 +260,21 @@ function bindExecutionProcess(child: ElectronUtilityProcess, label: string, logg
   child.once("exit", (code) => {
     exitedHostProcesses.add(child);
     disposingHostProcesses.delete(child);
-    child.removeListener("message", receive);
+    // 修复原因（2026-12-28）：根与窗口共享真实 exit 屏障；观察者抛错不能截断后续监听和强杀计时器清理。
+    const cleanup = (release: () => void) => {
+      try {
+        release();
+      } catch (error) {
+        logger.warn(`[execution] root exit cleanup failed (${label})`, error);
+      }
+    };
+    cleanup(() => child.removeListener("message", receive));
     facts.hostQuitBlockersMap.delete(child);
     facts.hostRunningTaskCountMap.delete(child);
-    facts.onCuaOperationStateSourceExited?.(child);
-    unregisterHostProcess(label);
-    logs.flushRawLogs();
-    logger.info(`[execution] root exited code=${code}`);
+    cleanup(() => facts.onCuaOperationStateSourceExited?.(child));
+    cleanup(() => unregisterHostProcess(label));
+    cleanup(() => logs.flushRawLogs());
+    cleanup(() => logger.info(`[execution] root exited code=${code}`));
   });
   child.on("message", receive);
   registerHostProcess(label, child);
@@ -900,6 +908,11 @@ export function spawnHostProcess(
     if (exitedHostProcesses.has(child) || disposingHostProcesses.has(child) || dependencies.isShuttingDown?.()) {
       throw new Error("Host stopped during initialization");
     }
+    // 修复原因（2026-12-28）：窗口接线可能同步重入退出；不能向已经排空或换代的根继续交付端口和 InitLocal。
+    if (execution && (exitedHostProcesses.has(execution.root) || disposingHostProcesses.has(execution.root) ||
+        hub?.findLocalExecutionRoot(execution.environment) !== execution.root)) {
+      throw new Error("Local execution root stopped during window initialization");
+    }
   }
 
   const hostInitMessage: HostInitMessage = {
@@ -922,8 +935,8 @@ export function spawnHostProcess(
     }
     hub?.registerHost({ hostId, windowId, child });
     if (hub && execution) {
-      if (disposingHostProcesses.has(execution.root)) throw new Error("Local execution root closing");
-      connectLocalExecutionProcess(hub, execution, hostId, child);
+      assertStarting();
+      connectLocalExecutionProcess(hub, execution, hostId, child, assertStarting);
     }
     // InitLocal 的启动名单最多一项。先登记再同步占位，不能等另一窗的 Worker ready 才去重。
     // 显式空名单只关闭推测性预热；存储准备仍从真实工作目录启动，不借用其它窗口的连接。

@@ -98,6 +98,13 @@ checkpoint boundary 只有在下列条件都成立时才是 `verified`：
 - 本地 tool declaration 与 checkpoint 的工具名、call ID、part ID 和状态一致；
 - provider-native tool 的同号结果不替代本地 handler 证据。
 
+**声明唯一性（2026-12-28）**：冷恢复按活动分支上的同一 session、真实父消息和 turn 统计本地 `callID`，包括不同 assistant 的声明；缺少轮次锚点时只在原 assistant 内判重。不跨轮次凑证据，provider-native 和浏览器截图不参与本地计数。相同 part 在存储中重复提交后若只物化一项，仍按一项处理；物化出多项时，即使工具、输入、位置及状态全同，也不能用历史展示的末项去重替代执行证据。每个未结算分片保留原身份进入 `unknownEffects`；同号全为终态也以首项身份报告一次歧义。已观察的终态计数和模型历史水化不改，但重复组不进 `safeToContinue`，全局不发重试候选。
+
+```text
+活动分支 → 冷恢复 owner 按轮次和父消息核对原始声明 → 重复号要求确认 → session_resumed（不执行）
+        └→ 历史水化依旧选展示分片，不反向签发回执
+```
+
 执行结论必须保守：
 
 - `turnStatus=completed`、assistant completed、没有 incomplete step、没有 unknown effect、所有 usage completed 且没有 requested approval，才是 `completed`；

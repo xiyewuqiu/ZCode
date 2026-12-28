@@ -544,8 +544,8 @@ async function compactActiveConversationImpl(
         }),
         rereadInstructionSources(this, modelTraceContext, options.abortSignal),
       ]);
-      // Bug 根因：compact 丢弃旧公告后曾依赖下一次请求补齐，纯 Continue 无正常收集机会。
-      // 在取消检查后按保留历史重建，使用继续执行的作用域，不使用摘要候选工具。
+      // 修复原因（2026-12-28）：摘要期间授权可变，公告必须按继续执行的最新作用域重投影；
+      // 纯 Continue 不一定有后续收集机会，不能等下一轮才重建公告。
       throwIfTurnAborted(options.abortSignal);
       // 重读的指令内容只用于 summary 之前的完整公告；compact 落库后才交给 runtime。
       const rereadInstructionContext = instructionReread
@@ -566,27 +566,23 @@ async function compactActiveConversationImpl(
         message: { role: "user" as const, content: "" },
         toolSearchDelivery,
       };
+      const continuationTools = options.getContinuationTools?.() ?? this.getTools(compactModel);
       const toolAnnouncement = buildToolSearchAnnouncement(
         {
           model: compactModel,
           mode: this.config.toolSearch?.mode,
-          tools: options.getContinuationTools?.() ?? this.getTools(compactModel),
+          tools: continuationTools,
           registry,
           entries: [...preservedEntries, deliveryCarrier],
           mcp: this.mcpServerStatusFacts,
         },
         preCompactDiscoveredTools,
       );
-      const agentListingEntry = collectRuntimeAgentListing(
-        this,
-        preservedEntries,
-        options.agentListingTools ?? this.getTools(options.model ?? compactModel),
-      );
-      const skillsListingEntry = collectSkillsListing(
-        this,
-        preservedEntries,
-        options.agentListingTools ?? this.getTools(options.model ?? compactModel),
-      );
+      // 同步生成两类 listing 时共用一次读取；独立 continuation 过滤不能代替 listing 作用域。
+      const listingTools = options.agentListingTools ??
+        (options.getContinuationTools ? this.getTools(compactModel) : continuationTools);
+      const agentListingEntry = collectRuntimeAgentListing(this, preservedEntries, listingTools);
+      const skillsListingEntry = collectSkillsListing(this, preservedEntries, listingTools);
       // 保留段非空时，请求前公告放在 summary 之前（去掉保留段已有的来源），Git 按当前目录重读；
       // 保留段为空时由下一次请求的请求前公告追加在末尾，Git 也在那时读取。
       const leadingReminderEntries =
@@ -615,7 +611,8 @@ async function compactActiveConversationImpl(
             mode: this.getMode(),
             planEnabled: this.getPlanEnabled(),
             taskType: this.config.taskType,
-            tools: compactCandidates,
+            // 修复原因（2026-12-28）：摘要期间授权可能变化，Plan 提醒与公告共用摘要后取得的可见工具。
+            tools: continuationTools,
           });
       const compactSessionStart = await runCompactSessionStartHooks(
         this,

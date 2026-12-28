@@ -208,10 +208,11 @@ export async function autoCompactIfNeeded(
   // 修复原因（2026-12-20）：压缩判据此前只算 messages，忽略 tools（内置 + MCP 可达数万
   // token）。provider usage 是权威值（已含 tools），此时不再叠加；只有回落到本地估算时，
   // 才把工具面 token 补进来，让阈值与 provider 看到的请求体量对齐。
-  // 工具来源与本次请求一致（getContinuationTools 就是 turn-loop 递给模型的那份）。
+  // 修复原因（2026-12-28）：未提供轮内入口时也要计量运行时的真实候选；显式空目录
+  // 不能回退到完整目录。锚点已含工具，跳过压缩时无需提前求值。
   const toolsTokenCount = tokenOverride
     ? 0
-    : estimateRequestToolsTokens(context.getContinuationTools?.());
+    : estimateRequestToolsTokens(context.getContinuationTools?.() ?? this.getTools(context.model));
   const decision = shouldAutoCompact({
     messages: activeMessages,
     config,
@@ -352,7 +353,7 @@ function buildProviderUsageTokenOverride(
   const { baseline, messageIndex } = latestUsage;
   const incrementalStartIndex =
     baseline.contextUsageTokens === undefined ? messageIndex : messageIndex + 1;
-  const incrementalTokenCount = estimateMessageTokens(messages.slice(incrementalStartIndex));
+  const incrementalTokenCount = estimateMessageTokens(messages, incrementalStartIndex);
   // usage 归属于已提交 assistant，反向扫描可随 history replacement 自然移动，
   // 不再依赖可能失效的绝对 message cursor。若 output 是否存在已被历史归一化抹平，
   // 则 provider input 只覆盖 assistant 之前的请求，assistant 本身仍进入本地增量。
@@ -468,10 +469,12 @@ export async function reactiveCompactAfterContextExceeded(
 
   const tokenOverride = buildProviderUsageTokenOverride(activeMessages, sourceEntries);
   const contextWindow = context.model.properties.contextWindow;
-  // 修复原因（2026-12-27）：超窗日志原本只估算消息，和 span 不同源且漏掉工具面。
-  // 只有无有效锚点时才取工具，摘要复用本次目录，避免第二次取值与估算漂移。
-  const tools = tokenOverride ? undefined : (context.getContinuationTools?.() ?? this.getTools(context.model));
-  const tokenCount = tokenOverride?.tokenCount ?? (estimateMessageTokens(activeMessages) + estimateRequestToolsTokens(tools));
+  // 修复原因（2026-12-28）：日志与 span 共用本次估算，但估算目录不是授权快照。
+  // 捕获它的闭包会让摘要返回后的公告看不到已撤回的工具，必须继续传原始入口。
+  const tokenCount = tokenOverride?.tokenCount ?? (
+    estimateMessageTokens(activeMessages) +
+    estimateRequestToolsTokens(context.getContinuationTools?.() ?? this.getTools(context.model))
+  );
   const tokenSource = tokenOverride?.source ?? "estimate";
 
   this.logger?.warn("Reactive compact started after model context overflow", {
@@ -509,7 +512,7 @@ export async function reactiveCompactAfterContextExceeded(
         trigger: CompactTrigger.Reactive,
         agentListingTools: context.agentListingTools,
         activeEntries,
-        getContinuationTools: tools ? () => tools : context.getContinuationTools,
+        getContinuationTools: context.getContinuationTools,
         model: context.model,
       },
     );

@@ -682,7 +682,11 @@ export class SourceServerConnectionManager {
       },
       upload: async (localPath, remotePath, options) => {
         assertCurrent();
+        // 修复原因（2026-12-28）：Adapter 结算与 Manager 交付间仍可单项取消；只复核在线代会把已取消上传报成成功。
+        const callerSignal = options?.signal;
+        callerSignal?.throwIfAborted();
         await backend.upload(localPath, remotePath, options);
+        callerSignal?.throwIfAborted();
         assertCurrent();
       },
     };
@@ -1514,25 +1518,33 @@ export class SourceServerConnectionManager {
         // 关闭记录只属于当前这次握手，开始时清空。
         closedBeforePublish = undefined;
         try {
-          return await this.connectServer({
+          const connection = await this.connectServer({
             ingressToken: daemon.ingressToken,
             createConnection: async () => {
               throwIfAborted();
               const channel = await adapter.openChannel(target, daemon, options.context ?? {});
-              if (signal.aborted || liveHandshake !== attempt) {
-                channel.destroy();
-                signal.throwIfAborted();
-                throw new SourceServerHandshakeClosedError("channel superseded");
+              // 修复原因（2026-12-28）：开流等待期间恢复意图也可被替换。迟到通道只归本次尝试，不能覆盖后继清理入口。
+              try {
+                throwIfAborted();
+                if (liveHandshake !== attempt) throw new SourceServerHandshakeClosedError("channel superseded");
+              } catch (error) {
+                if (!channel.destroyed) channel.destroy();
+                throw error;
               }
-              closePendingChannel = () => { channel.destroy(); };
+              // 修复原因（2026-12-28）：取消、Agent 销毁和握手拒绝会交错；先摘引用，再回收尚未销毁的本代通道。
+              closePendingChannel = () => {
+                closePendingChannel = undefined;
+                if (!channel.destroyed) channel.destroy();
+              };
               return channel;
             },
             onClose: ({ reason }) => onHandshakeClose(attempt, reason),
           });
+          closePendingChannel = undefined;
+          return connection;
         } catch (error) {
           liveHandshake = undefined;
           closePendingChannel?.();
-          closePendingChannel = undefined;
           throw error;
         }
       };

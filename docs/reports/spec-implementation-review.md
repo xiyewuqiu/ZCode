@@ -1,6 +1,8 @@
-# S4-3 规格与实现对照复核（Wave 3.6）
+# S4-3 规格与实现对照复核（Wave 3.7）
 
-2026-12-28（UTC+8），基线 `31c9d0e2` 加本轮未提交工作树。此次复核 C5、C8、C9 的补充合同与实现、Team 关闭、浏览器候选和退役符号；其余保留历史取证，不视为全量重审。**取证时 CLI 未出终态，未取得覆盖本工作树的 Verify run。静态预检、源码分支和已落盘断言都不是运行通过证据。**
+**独立复核起照：2026-12-28 10:59:01（UTC+8），`main` / `dface3d2` 加未提交工作树。** 按实际落盘的规格、生产分支及断言交叉核对本轮变化；未改的细项沿用历史证据，不是逐项重新执行。范围含两份未跟踪候选，不能只看 `git diff`。**没有覆盖本轮工作树的运行结论；静态已实现不等于验证通过。**
+
+> Wave 3.6 历史快照：2026-12-28，`31c9d0e2` 加当轮工作树，61 已实现、29 部分、0 未做。核过 C5、C8、C9 补充合同、Team 关闭、浏览器候选和退役符号；当时 CLI 未出终态，无覆盖当轮工作树的 Verify 记录。
 
 > Wave 3.5 历史基线：`ae0a8215` 加当轮工作树，覆盖 C3 挂接、C6 关闭、C8 末帧、模型候选与旧导出，其余沿用 Wave 3.3。`52134630806` 仅覆盖原提交。历史行号与验证记录按当轮快照解读。
 
@@ -8,24 +10,24 @@
 
 按 `git log --name-status` 的新增记录取集：`b2a84530` 新增 10 个专题（另有 README 索引），`0c590328` 新增 `agent-team-runtime.md`。前轮误计的 `desktop-agent-evolution.md` 是已有路线图，保留其有效边界说明，不进分母。补入 `shared-wire-validation.md`。范围为 `docs/specs/` 下这 11 个文件，不把相邻旧规格、退役功能、实现拆分或重复的补充合同另算。
 
-| 规格（含验收行号） | 场景 | 已实现 | 部分 | 未做 |
-| --- | ---: | ---: | ---: | ---: |
-| local-central-service.md:51–56 | 6 | 1 | 5 | 0 |
-| multi-surface-attach.md:33–37,58–62 | 5 | 3 | 2 | 0 |
-| command-admission.md:185–202 | 12 | 9 | 3 | 0 |
-| indexing-enhancer-v3.md:46–53 | 7 | 6 | 1 | 0 |
-| source-authority-reconnect.md:84–91 | 6 | 2 | 4 | 0 |
-| cross-window-takeover.md:137–143,144 | 8 | 5 | 3 | 0 |
-| external-api-control-plane.md:169–180 | 12 | 10 | 2 | 0 |
-| session-execution-recovery.md:144–156 | 13 | 12 | 1 | 0 |
-| context-economics.md:161–167 | 7 | 4 | 3 | 0 |
-| agent-team-runtime.md:147–152 | 6 | 2 | 4 | 0 |
-| shared-wire-validation.md:7,26–32 | 8 | 7 | 1 | 0 |
-| **合计** | **90** | **61** | **29** | **0** |
+| 规格（验收行号） | 场景 | 静态已实现 | 部分 | 未做 | 运行待验 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| local-central-service.md:62–67 | 6 | 2 | 4 | 0 | 6 |
+| multi-surface-attach.md:33–37,58–62 | 5 | 3 | 2 | 0 | 5 |
+| command-admission.md:185–204 | 12 | 11 | 1 | 0 | 12 |
+| indexing-enhancer-v3.md:46–53 | 7 | 7 | 0 | 0 | 7 |
+| source-authority-reconnect.md:84–93 | 6 | 2 | 4 | 0 | 6 |
+| cross-window-takeover.md:151–159 | 8 | 5 | 3 | 0 | 8 |
+| external-api-control-plane.md:169–180 | 12 | 11 | 1 | 0 | 12 |
+| session-execution-recovery.md:151–163 | 13 | 13 | 0 | 0 | 13 |
+| context-economics.md:173–181 | 7 | 6 | 1 | 0 | 7 |
+| agent-team-runtime.md:158–163 | 6 | 2 | 4 | 0 | 6 |
+| shared-wire-validation.md:7,26–32 | 8 | 8 | 0 | 0 | 8 |
+| **合计** | **90** | **70** | **20** | **0** | **90** |
 
-**实现与验证分开计。** 已实现指主要分支有静态证据；部分指存在具体缺口或未串证的子条件；未做（历史称「缺失」）指整项没有实现入口。**待验**指缺本次运行证据，可与已实现、部分并存，不再相加。零项未做不代表子条件全满足。取证时这 90 项均无覆盖当前工作树的运行结论。
+**实现与验证分开计。** 明细中的「已实现」仅指合同主要分支有静态证据；「部分」有具体缺口或子条件未串证；「未做」（历史称「缺失」）指整项没有实现入口。运行待验横跨三列，不另加到分母。无整项未做不表示所有分支都已覆盖。
 
-Team 按 AT01–24 合写的六组计；共享 wire 含内部恢复事件一条和七条可重复验收（去掉前者为 89 项：60 已实现、29 部分、0 未做）。C3 同 ID 合并。C5-8 三个复现、C8-2、C9-4 和 AT19–20 增补均回填原行，RMD、MCP 及导出核对不进分母。
+Team 按 AT01–24 原六组计，等待/通知并回相关组；共享 wire 含内部恢复事件一条和七条可重复验收（去掉前者为 89 项：69 已实现、20 部分）。C3 同 ID 合并。C1 启停、C3-A、C5 错序与封写、C8 多跳与切片、C9 ACK、C10 后台、恢复重复声明、预算与 Team 新增交错均回填原行；MCP、RMD、日志、文案和导出不另计。相较 Wave 3.6，由部分改判静态已实现的九项是 **C1-6、C5-8、C5-12、C8-2、外部 API 4、恢复 2、上下文 2 和 4、wire 6**。下文列证据及边界，不按回执数量计分。
 
 行号从 1 起。路径前缀：`D` = `packages/desktop/src`，`S` = `packages/services/src`，`Z` = `S/zcode-agent`，`W` = `packages/web/src`，`U` = `packages/ui/src`，`X` = `packages/server/src/external-api`，`P` = `packages/shared/src`，`E` = `packages/context-engine/src`，`K` = `apps/zcode-cli/packages/core/src`，`B` = `apps/zcode-cli/packages/bootstrap/src`，`V` = `B/zcode-protocol-v4`，`T` = `apps/zcode-cli/packages/cli/src/terminal-attachment`。后文可沿用已定义的文件别名。
 
@@ -50,10 +52,10 @@ Team 按 AT01–24 合写的六组计；共享 wire 含内部恢复事件一条�
 | --- | --- | --- |
 | 1 双窗冷开、空库、重复组装 | 部分 | `Root:19–42`、`Hub:47–68`、`Central:33–36,73–117`、`S/localRuntimeComposition.ts:77–122` 先登记单根再等待启动；两窗同时阻塞读库时均不早就绪且握手零 Worker 未完整串证。 |
 | 2 单 Worker、只读与管理面 | 部分 | `Central:144–152`、`S/node.ts:1827–1843,2065–2072`、`D/host/sessionResidentAgentService.ts:385–429` 分隔 spawn 和写权；重挂期间管理面插件、MCP 可用性未逐项闭合。 |
-| 3 首读前断开、退出、探测期间进出工作 | 部分 | `S/localRuntimeComposition/windowSurface.ts:20–40` 连接后复查；`Central:81–117`、`S/node.ts:1827,2674–2694` 有存活和关闭屏障；尚不足以证明所有异常均回收扫描与传输且探测必失效。 |
-| 4 项目库/worktree 等待中关闭 | 已实现 | `S/node.ts:1829–1843,1856–1879,2674–2694`、`Central:125–143`：闸门与预留提交前复核原服务，已进入操作由 runWhileOpen 和关闭屏障收尾。 |
-| 5 最后一窗、重开与显式退出 | 部分 | `Hub:47–68,244–307`、`Root:19–42`、`D/main/desktopHostProcess.ts:912–953` 保留/重用根并拒绝 closing；未串完真实 exit、审批排空及独立 Server/远端隔离。 |
-| 6 接线、InitLocal 和 A 窗交付失败 | 部分 | `Root:36–70`、`D/main/desktopHostProcess.ts:899–953,976–993`、`Hub:57–128,148–165` 有注册、端口关闭与路由边界；延迟 exit 禁止再 fork、serve 已送达后只撤 A 且 B 继续的完整异常路径未确认。 |
+| 3 首读前断开、退出、探测期间进出工作 | 部分 | `S/localRuntimeComposition/windowSurface.ts:20–40` 连接后复查；`Central:81–120` 在探测前后核对已发布实例和 `services.idleRevision`，中间曾忙即失效。`S/node.ts:1827,2674–2694` 有关闭屏障；首读断开与读库中退出是否均回收扫描、Worker、传输未全证。 |
+| 4 项目库/worktree 等待中关闭 | 已实现 | `S/node.ts:1829–1843,1856–1879,2674–2694`、`Central:128–146`：闸门与预留提交前复核原服务，已进入操作由 runWhileOpen 和关闭屏障收尾。 |
+| 5 最后一窗、重开与显式退出 | 部分 | `Hub:47–68,244–307`、`Root:19–42`、`D/main/desktopHostProcess.ts:907–972,1059–1115` 保留/重用根并拒绝 closing；未串完真实 exit、审批排空及独立 Server/远端隔离。 |
+| 6 接线、InitLocal 和 A 窗交付失败 | 已实现 | `Root:26–62,66–97`、`Hub:47–65,106–136,145–169,188–205`、`D/main/desktopHostProcess.ts:261–279,419–426,907–972,1011–1057`：登记、接线、根初始化逐次复核；失败的原根进入 disposing 或 retiring，同环境查到旧根即拒绝，原 child 的 exit 才撤址。窗口按原 root/route 绑定，serve 与 connect 后复查，失败分别尝试关闭两端，保留清理错误，只处置 A；A 退出仅 retire 自己的 route，B 不替换共享根。延迟 exit 和同步重入待验。 |
 
 ## 2. 多端挂接（C3）
 
@@ -64,7 +66,7 @@ Team 按 AT01–24 合写的六组计；共享 wire 含内部恢复事件一条�
 | W1 冷挂接 | 已实现 | `W/session-attach/index.ts:17–50`、`W/main.tsx:88–110,188–195` 区分普通与定向入口。`Web:32–62` 由 `W/session-attach/controller.ts:156–170` 与普通连接入口共用，拒绝 server-info 关键字段首尾空白。`Web:446–457` 仍先校验形状，再逐字比对原始 row；不是本轮新加的路由校验。 |
 | W2 观察、拒写仍可读 | 部分 | `W/platform/webAttachmentSession.ts:40–102`、`U/v4/SessionPane.tsx:708,4156–4221,4747–4753`、`T/client.ts:404–447` 有代理和写守卫；`W/main.tsx:281–286,454–461` 按 ready attach 的当前 attachment 与未撤销 signal 放行交互，普通 Root 仍单独检查 connect attempt signal；旧对话框、拖放、审批等所有手势零写尚未逐路证实。 |
 | W3 断线、缺口与旧 ACK | 已实现 | `packages/client/src/session-attach/controller.ts:60–134,157`、`W/main.tsx:358–424,485` 绑定当前代；`T/client.ts:297–365,453–484`、`T/controller.ts:271–301` 重建游标与连接，不补造 epoch、不重送原输入。 |
-| C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查。按 S3-4 回执复核 `Android/MainActivity.kt:65–118,137–140,158–185,201–209`、`Android/ui/RemoteControlApp.kt:600–624`：入口与当前位置分存，恢复按入口复核；无位置失败页不从 `entryUrl` 回填，显示错误后直接返回，不自动加载、不可重试。非法 `data` 不回退 `EXTRA_TEXT`，`ACTION_MAIN` 不选目标。`AndroidTest/ExampleInstrumentedTest.kt:78–96,266–319` 含连续两次保存恢复及 Intent 断言，未执行。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知不携带 URL；正式包全入口、通知唤回与旋转交错仍缺真机证据。Web attach 屏障证据为 `W/main.tsx:281–286,454–461`；renderer service-port ACK 证据为 `D/renderer/src/main.tsx:310–327`，ACK 前复核 session 登记、pageHidden 和 SDK close state。 |
+| C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:14–24,50–55,81–102`、`Android/ui/RemoteControlApp.kt:600–624,815–866` 分离 Debug 观察地址、导航与失败提示。`Android/MainActivity.kt:58–82,115–120,160–166,181–197,205–225` 恢复分别逐字复核原入口与位置，未知网络枚举拒绝；无位置的失败页不从入口补请求；历史 Intent 和 MAIN 不选目标，非法 data 不回退分享文本。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知只唤回。`AndroidTest/ExampleInstrumentedTest.kt:266–319,321–398` 覆盖切页后通知、历史与两次恢复、关闭不复活及异常保存值；未串齐正式包全部入口与实际 WebView 重试/旋转期间的旧回调。 |
 | T 终端 | 已实现 | `T/client.ts:143–162,211–266,283–322,383–411,441–484`、`T/controller.ts:53–81,239–243,271–301` 校验工作区与种类，明确 failed 不作 unknown，未知只查原键，重连保留只读屏障；`T/client.ts:376–395,429–452` 进一步接受以原 `commandId` 明确确认但缺少 `inputId` 的 failed ACK，并保持已知失败，不进入查证/unknown。 |
 
 ### Wave 3.6：C3-W2/W3 生命周期事件（待验）
@@ -93,11 +95,11 @@ Team 按 AT01–24 合写的六组计；共享 wire 含内部恢复事件一条�
 | 5 无 ID 创建一次性授权 | 已实现 | `Z/sessionCreationAdmission.ts:24–38,78–82`、`Source:216–230,272–283`、`Admission:80–91,109–123`、`Conversation:420–431` 一次消费并复核目标、预留和 ACK。 |
 | 6 fork/selection child | 已实现 | `Routes:194–297`、`Conversation:395–420`、`Source:240–265`、`Admission:109–123` 绑定物理 client、父与 nonce，登记和结算不得复用异代子路由。 |
 | 7 blocked 与相似 payload | 已实现 | `Admission:24–27,109–123`、`P/zcode-protocol-v4/command.ts:464–500`、`V/commands/handlers/fork-edit-retry.ts:185–232`、`Gateway:2936–2940` 按精确 kind 派生，阻止编辑回父且释放原 pin。 |
-| 8 闸门期间换代 | 部分 | `Agent:247–289` 固定已有 Worker 与父路由，过 worktree 后校验；`Conversation:261–277,388–452` 在模型准备前后复核，冷启动允许首建，迟到 ACK 不清同号后继。下列三个复现未运行，尤其不能把保留子写权解读为旧观察流不受影响。 |
+| 8 闸门期间换代 | 已实现 | `Agent:247–289` 固定已有 Worker 与父路由，过 worktree 后校验；`Source:285–295` 固定 epoch，`Conversation:261–277,388–430,439–459` 在模型准备前后核验原件和 Source，冷启动允许首建；迟到 ACK 不清同号后继。`Routes:208–242,261–282` 复用 flight 前后校验原父。下列三条仍待运行；按规格第 195 行，重复删除保留的是写权，不保证已释放的子观察流继续有效。 |
 | 9 有界 CAS | 已实现 | `Z/zcodeV4HostCommand.ts:141–175`、`Admission:109–123`、`Inbox:293–316` 匹配 ACK 后仅 stale 用 revisionAtDecision。 |
 | 10 不另建 accepted 权威 | 已实现 | `Inbox:281–367,439–479`、`Gateway:2920–2940`、`Admission:91–109` 由 Inbox 准入、网关结算，索引更新不是执行裁决。 |
 | 11 旧 RPC 规范化屏障 | 部分 | `B/zcode-protocol/server.ts:264–269,294,701–766,1065–1070` 只规范化指定 legacy ID，登记、交接及删除等待后复核连接、原 record 与捕获的执行；换代 stop 返回空、close 返回未关闭。`B/zcode-protocol/server-operations.ts:3111–3133,3173–3200,3239–3260` 分别使用原执行取消、原 app 取消后台、按草稿状态转生命周期关闭；不另做 accepted。`Gateway:3094–3097`、`Inbox:428–452` 承接旧写。resume 与关闭排空、迟到回执的组合未全证。 |
-| 12 blocked 与未决输入 | 部分 | `V/commands/handlers/fork-edit-retry.ts:185–232`、`Gateway:759,2936–2949` 分离 blocked 解 pin 与取消。`V/commands/handlers/selection-side-session.ts:79–90,118–139` 核对命令、队列项、客户端等，但未独立比较 `intent.order.admissionSeq`；替代 Host 单独错序的路径未封住。生产 `B/zcode-protocol/v4-bridge.ts:1049,1073` 取同一 admission 序号，不能据此判定生产已发生错序。封写后迟到 pending 不重建投影仍未逐条证齐。 |
+| 12 blocked 与未决输入 | 已实现 | `V/commands/handlers/fork-edit-retry.ts:183–232`、`Gateway:2818–2843,2882–2899,2910–2940` 普通 blocked 由 handler 取消，网关仅解原 pin；改发侧聊不碰父账本。`V/commands/handlers/selection-side-session.ts:78–110,120–142` 等待前保存序号，再比命令、队列、客户端、序号、正文与状态；替代 Host 仅错序也保留已提交 child，首输入未决，不猜键取消或派发。`Gateway:737–746` 在创建 publisher 前挡住 disposed/stopping；`apps/zcode-cli/packages/bootstrap/tests/v4-native-selection-side-chat.test.ts:145–190` 含错序及迟到投影断言。 |
 
 ### Wave 3.6：C5-8 三条复现（待验）
 
@@ -112,11 +114,11 @@ Team 按 AT01–24 合写的六组计；共享 wire 含内部恢复事件一条�
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
 | 1 模型等待期间重开 | 已实现 | `Enhance:120–165,338–350` 在模型选择前固定 enablement，`Run:144–157` 在生成前重验，不借后继代。 |
-| 2 异步关停与末帧 | 部分 | `Run:144–157,207,247–257` → `E/promptEnhancerEvidence.ts:117–126,371–373` → `Enhance:111–117,139–165`：末帧前已降为 unavailable 也仍批查。空数组先验原代再取首项，普通读取异常分类后也在返回前验原代；同代两者降级，换代抛 `prompt_enhance_index_authorization_changed`，断连直接抛出。`Enhance:333–350`、`Run:323–329,371–379` 由原 Run 发错误，不走 done 或模型重试。规格第 48 行两组挂起复现待验，外部资料、进度、直读、工具各自跨关停的组合尚未证齐。 |
+| 2 异步关停与末帧 | 已实现 | `Run:144–158,200–210,224–258` 统一在生成前、取回候选后和末帧分发后复核；`E/promptEnhancerEvidence.ts:117–126,371–385` 对索引工具再验前后状态，纯直读也经过下一跳守卫。`Enhance:111–117,139–165` 即使已降级，空批次或普通异常返回前仍验原代，换代抛 `prompt_enhance_index_authorization_changed`，断连终止。`Run:323–329,371–379` 只由原 Run 报错。`apps/zcode-cli/packages/cli/src/prompt-enhancer-service.ts:41–55,91–107` 固定原 facade，失效降级不换借。`apps/zcode-cli/packages/core/tests/context-index-registry.test.ts:588–646` 覆盖外部、进度、直读、工具和末帧的致命探测；`apps/zcode-cli/packages/cli/tests/prompt-enhancer-v2.test.ts:1718–1760` 覆盖重开。注入异常不是实际 Host 空批次或断连的运行结果。 |
 | 3 建库中、部分、空和普通故障 | 已实现 | `Enhance:147–182` 禁止启动索引，`E/promptEnhancerTools.ts:39–53` 分类，`Run:102–118,277` 传状态和元数据。 |
 | 4 错身份、断连 | 已实现 | `Enhance:97–117,166–182,333–350`、`Run:144–157,247–257` 校验身份及端点，失权不继续交付旧证据。 |
-| 5 有界正文与截断 | 已实现 | `Enhance:197–240,304` 以同一 readTextFile 的 offset、bytesRead、totalBytes 与 truncated 判定前缀。 |
-| 6 删除排空时启用新代 | 已实现 | `Context:316–349` 在排队前读取目标，`Context:189–219`、`Engines:275–320,396–401` 撤权并等 retired 借用，`E/indexRegistry.ts:214–235,262–285` 锁内再验目标与 enabled；有新代则拒绝，不执行目录删除和旧零值发布。 |
+| 5 有界正文与截断 | 已实现 | `Enhance:197–255` 一次 `readTextFile` 保留已见截断，即使随后大小等于实读量也不抹去。CLI `prompt-enhancer-service.ts:124–169` 在同句柄按实读偏移续读，扫描至多 4 MiB 加一探针字节，再查大小；超出末次大小拒绝授信。两端在 8,000 字符内预留标记、只认完整行，首行放不下不报 EOF，不给 range。`prompt-enhancer-v2.test.ts:2042–2107` 覆盖短读、增长、零读、缩短和超限。 |
+| 6 删除排空时启用新代 | 已实现 | `Context:316–349` 在排队前读取目标，`Context:189–219`、`Engines:275–320,396–401` 撤权并等 retired 借用，`E/indexRegistry.ts:214–235,262–285` 锁内再验目标与 enabled；有新代则拒绝，不执行目录删除和旧零值发布。`context-index-registry.test.ts:124–145` 用目录标记与通知次数区分 B 启用和再次关闭，不能替代 Host 排空实验。 |
 | 7 末帧分发时取消、同号重开 | 已实现 | `Run:292–330,335–390` 每帧冻结订阅代，分发 `delta/progress` 前核对原 Run；终态先排入原投递序列，旧回调不能取消后继。`E/CONTRACT.md:42–46` 与既有 `prompt-enhancer-v2.test.ts:1295–1354` 要求一致。此行是新增验收项，不是新运行时行为，也不替代场景 2 的全链路验证。 |
 
 ## 5. Source 与重连（C9）
@@ -165,15 +167,17 @@ A 首连挂起 → 同号 B 登记，共用 initialSync → requestAll / retry �
 | 1 先握手、错误帧和标准输出 | 已实现 | `stdio.ts:47–69,98–196`、`http.ts:321–381`、`dispatcher.ts:98–136,189–213` 分流握手与请求；maxLineBytes 已验正安全整数。 |
 | 2 loopback、Bearer、替换和过期 | 已实现 | `http.ts:40–48,248–258`、`auth.ts:24`、`connections.ts:139–176` 绑定 lifetime，删除、替换与到期撤销旧连接。 |
 | 3 同 clientId 两连接 | 已实现 | `connections.ts:47–96`、`Source:80–115,128–174` 使用独立连接 signal，不按声明 clientId 分享写权。 |
-| 4 HTTP、stdio、可信 relay | 部分 | `dispatcher.ts:189–266`、`handlers.ts:432–489` 统一调用 Agent；未独立证实所有可信 relay 都注入同一物理 Agent。 |
-| 5 queue/input/approval/session | 已实现 | `handlers.ts:473–503,527–560,691,742–784,866` → `Source:272–292` → `Inbox:281–367`，未另设 accepted 表。 |
-| 6 复投和未知查询 | 已实现 | `handlers.ts:337–409,705–718`、`Inbox:439–452,622–667`、`T/client.ts:383–411,441–467` 只按原键查询一次，业务 failed 不作未知。 |
+| 4 HTTP、stdio、可信 relay | 已实现 | `packages/server/src/entry-external-http.ts:53–66`、`entry-external-stdio.ts:41–47` 注入本进程原 Agent 和连接寿命。可信代理见下，判据是同一物理 Agent 走同一写门，不是跨进程共享租约。 |
+| 5 queue/input/approval/session | 已实现 | `handlers.ts:310–355,388–412,533–545,584–639,708–754` 冻结握手身份、生成信封并经 `sendConversationCommandV4` → `Source:280–295` → `Inbox:281–367`，无另设 accepted 表。 |
+| 6 复投和未知查询 | 已实现 | `handlers.ts:186–229,337–355,547–577`、`Inbox:439–452,622–667`、`T/client.ts:383–411,441–467` 只按原键查询一次，业务 failed 不作未知。 |
 | 7 abort 与迟到 ACK | 已实现 | `connections.ts:139–176`、`Source:82–103,159–197,272–292` 区分 active 和 committed，只清本代，已进入操作按原结果收尾；关闭 scope 的对外失败不重写 Agent 结算。 |
-| 8 目标原值和授权 | 已实现 | `dispatcher.ts:161–181,251–266` 先验原值后解析；`handlers.ts:134–164,612–624`、`connections.ts:8–17,78–96` 复核 cwd、identity、端点、会话和 existing-only。只有 identity 时按本地候选授权，不借同路径远端绑定；远端句柄不能缺 identity。 |
+| 8 目标原值和授权 | 已实现 | `dispatcher.ts:161–181,251–266` 先验原值后解析；`handlers.ts:143–182,322–326,461–473,610–623`、`connections.ts:8–17,78–96` 复核 cwd、identity、端点、会话和 existing-only。只有 identity 时按本地候选授权，不借同路径远端绑定；远端句柄不能缺 identity。 |
 | 9 连续事件 | 已实现 | `subscriptions.ts:71–97,121–170,256–271,368–371` 基于 readSessionEvents，错 session、seq 或 epoch 拒绝，不合成补帧；`turn.started` 共用投影，隐藏 model-only 正文，只保留可供 stop 使用的合法原执行号。 |
 | 10 订阅背压 | 已实现 | `subscriptions.ts:490–531,551–554,584–641,671–684`、`http.ts:391–443` 按连接串行 poll，等待 sink，再推进游标并按上限或关闭收尾。 |
-| 11 能力交集 | 已实现 | `dispatcher.ts:48,98–136,213–286`、`handlers.ts:439–455` 握手冻结与逐请求 handler/能力复查并存。 |
-| 12 ACK 与派生绑定 | 部分 | `handlers.ts:337–384,473–503,713–718` 直接回执和查账均核验交互裁决的握手身份，排除模式切换，只有直接回执可比较原选项；`Admission:109–123`、`Routes:194–252` 核验目标、命令和 child。所有 interaction/child 与 clientId 错配组合未逐项证实。 |
+| 11 能力交集 | 已实现 | `dispatcher.ts:48,98–136,213–286`、`handlers.ts:291–306,440–453` 握手冻结与逐请求 handler/能力复查并存。 |
+| 12 ACK 与派生绑定 | 部分 | `handlers-support.ts:85–110` 从唯一公开交互校验种类及回答；`handlers.ts:186–229,310–355,407–412,547–577` 直接回执和查账共用 `confirmedReceipt`，对交互结果验握手 clientId、拒模式切换，直接提交再比 optionId。原键查询无原回答，普通控制成功可不含 result；不能反证每种错配均可检出。公开面没有派生命令，内部 `Admission:109–137`、`Routes:194–252` 不能替代公开 ACK 证据。 |
+
+**场景 4 的实例边界。** `packages/server/src/http.ts:142–161` 和 `packages/zcode-server-cli/src/server-core/http.ts:194–213` 都传原 Agent 作第三参。`Z/topicResourcePeers.ts:50–60` 仅绑定路由再转发。`Z/zcodeAgentConnectionScope.ts:864–871,1160–1166` 有第三参才装 Source 写门；`Source:90,138–141,280–295` 按 authority 实例共享表、按 owner signal 隔离并复核 epoch，仍投原 Agent。内部 `packages/server/src/stdio.ts:70–82` 没有该第三参，不是外部 stdio 入口；也不推断未接入的 relay。
 
 ## 8. 会话执行恢复
 
@@ -182,8 +186,8 @@ A 首连挂起 → 同号 B 登记，共用 initialSync → requestAll / retry �
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
 | 1 只读工具候选 | 已实现 | `R:104–123,381–393`、`C:195–209`、`H:250–289` 校验只读、原输入与已验证边界，只输出候选，不调用模型或工具。 |
-| 2 重复调用号、输入及声明位置 | 部分 | `R:70–83,104–123` 遇到工具、位置、输入冲突才将声明记空；同号且字段完全相同仍进入 selectToolPartsForHistory，不能由此证明所有重复号一律进入 unknown。 |
-| 3 provider-native 同号 | 已实现 | `R:67–69,83–87,110–119` 分离本地与 provider 回执。 |
+| 2 重复调用号、输入及声明位置 | 已实现 | `R:51–121` 按活动 session 内父消息、turn 和本地 callID 对完整分片计数，缺锚仅原 assistant 内判重。即使字段相同，未决逐片、全终态按首项报一次 unknown，不借展示去重。`C:178–210` 全局截断重试。`apps/zcode-cli/packages/core/tests/runtime-cold-recovery-checkpoint.test.ts:105–165`、`runtime-cold-recovery.test.ts:195–204` 有同号、异位置、跨消息和终态断言；`C:133–135` 区分 missing 的 notEvaluated 与失效证据的 unverified。 |
+| 3 provider-native 同号 | 已实现 | `R:53–72,77–114` 排除截图、分离本地与 provider 回执，不跨轮次凑证。 |
 | 4 usage 完成缺唯一回执 | 已实现 | `C:129–139,178–186` 仅唯一完成或错误结果可对账，缺证据保留未知。 |
 | 5 用户输入缺 promotion | 已实现 | `R:423–457,473–514` 按原行和序号 CAS，未知保留并再次读取，不重发。 |
 | 6 后台缺回执 | 已实现 | `R:458–464,495–505` 仅旧后台通知 discarded/session_resumed，非 admitted 不重复结算。 |
@@ -202,9 +206,9 @@ A 首连挂起 → 同号 B 登记，共用 initialSync → requestAll / retry �
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
 | 1 缺 cache 字段 | 已实现 | `Usage:52–103` 区分未报告与实际 fingerprint，缺报不复用旧命中。 |
-| 2 仅 cache 子集不算总量 | 部分 | `Usage:119,207–245`、`runtime/helpers/tool-result.ts:43–55`、`runtime/methods/compact.ts:297–338` 有分层，未穷尽各 provider 缺报进入 boundary 的转换。 |
+| 2 仅 cache 子集不算总量 | 已实现 | `compact/manual.ts:159–172` 仅接受合法 total 或完整 input + output；`runtime/methods/compact-active.ts:710–738,765–783` 同源传给 boundary 与 completed，本地估算另列。`Usage:154–175`、`runtime/methods/compact.ts:349–360`、`compact/manual.ts:106–120`：无 total 且历史 output 补零时从该 assistant 起估未覆盖后缀，不复制数组；不重复计量只限增量，`compact/policy.ts:126` 仍有全文日志估计。 |
 | 3 损坏或未闭合工具对 | 已实现 | `runtime/helpers/compact-selection.ts:18–77,127–178,322–337`、`runtime/methods/compact.ts:200,445` 原始历史先扫描再投影。 |
-| 4 持久化及替换失败 | 部分 | `runtime/methods/compact-active.ts:800`、`Usage:52` 定位 reset；所有部分写入及 replacement 异常均跳过该点未逐分支证实。 |
+| 4 持久化及替换失败 | 已实现 | `runtime/methods/compact-persistence.ts:392–414` 等待 bundle 或逐条写入，失败清理后抛出；`runtime/methods/compact-active.ts:741–798` 等摘要和事件提交 → replaceMessages 返回 → reset。上述写入及替换抛错均不走 reset。`apps/zcode-cli/packages/core/tests/runtime-compact.test.ts:548–578,3834–3849,3898–3930` 比较三种失败前后的同一观测，不证明所有持久化操作均原子。 |
 | 5 token/byte 双预算与预览（C7-5） | 已实现 | `tool/result-persistence-format.ts:26–42`、`tool/executor/result-serialization.ts:84–119,131–157,182–219,246–294`、`runtime/helpers/tool-result.ts:103–109,148–151` 区分非法值、显式零和 artifact 预览；`apps/zcode-cli/packages/core/tests/tool-result-over-budget.test.ts:457–518` 含 tool reference 与官方 CUA 超预算拒收用例。按 S3-4 回执复核 `docs/specs/context-economics.md:128`、`tool/result-persistence-format.ts:60–79`、`apps/zcode-cli/packages/core/tests/result-persistence-format.test.ts:7–21`：不足千的成本与预算按单 token 精度显示，40 token 为 `~0.04k`；格式化不改变预算判定。仅核对源码与断言，未执行测试。 |
 | 6 前缀与最终 provider 投影 | 部分 | `context/builder.ts:285–294,429–459,504–505`、`runtime/methods/turn/model-step.ts:181`、`Usage:68–103` 有稳定段和最终归因入口；冷恢复、切模型、流式/非流式及压缩后快照未逐组合证齐。 |
 | 7 Context Service 边界 | 已实现 | `Context:62–69,189–219,316–349,491–492`、`Engines:218–220,265–320,396–417,668–677` 管 watcher、索引授权和释放；prompt 指纹、观测与 reset 在上述 CLI 链，不把索引代作为第二份经济性状态。 |
@@ -238,10 +242,23 @@ A 首连挂起 → 同号 B 登记，共用 initialSync → requestAll / retry �
 | 3 派生绑定 | 已实现 | `P/zcode-protocol-v4/command.ts:411–477,482–500` 校验父、命令种类、对象自有 replacementKind 与 CAS，未借 schema 授权。 |
 | 4 只读 lease 与私有路由 | 已实现 | `P/session-resident/index.ts:29–47,168–211,232–258,286–341,361–373,484–519,535–557` 共用严格解码，区分初订阅和 resync，复核只读方法、目标及 candidate 帧。 |
 | 5 run lease 与远端 Hook | 已实现 | `P/task-realtime-core.ts:124–132,221,307–311,373`、`Bus:298–326,374–405,480,539–560` 检查 workspace key、run/trace、Hook 身份与原 Host 对象。 |
-| 6 Source 描述符与端口 | 部分 | `P/validation.ts:813–852,883–886`、`P/source-server/contracts.ts:347–357`、`Remote:313–362,492–534` 校验新句柄、代以及实际 attachment；首连可省 workspace 与绑定后强制要求的全部消息形状未核完。 |
+| 6 Source 描述符与端口 | 已实现 | `P/validation.ts:249–345,813–827,840–853` 连接描述符可省工作区、代为正整数；bind、remote scope 和端口要求路径与身份。原值键与规范化 identity 区分；换代必须新句柄且代大于 1。`Remote:297–304,313–343,524–565,643–650` 另验原 Host、Source 或匹配目标、workspace、前代加一及当前 attachment。判定限共享单帧及对应消费点，不代替 C9 多端验收。 |
 | 7 导出与扩展兼容 | 已实现 | `Legacy:143–145,227–251`、`P/zcode-protocol-v4/core.ts:8`、`P/zcode-protocol-v4/toolDisplay.ts:10,144` 同源版本和 display schema，Map 隔离原型名；`X/types.ts:47–62,86–92` 仍使用 shape、extend、omit 和 safeExtend。 |
 
-## Wave 3.6 跨范围复核（2026-12-28）
+## Wave 3.7 交叉证据与末照（2026-12-28 11:09:35，UTC+8）
+
+对照起照，末照工作树新增本报告和 `D/main/desktopMainIpcRemote.ts` 的修改，以下两份未跟踪候选仍在。明细按主题复计为 70 已实现、20 部分、0 未做；全部 90 项运行待验。报告内相对链接目标存在，未见冲突标记或常见占位，不等于 C10-8 全仓导入导出核验。以下证据并入原行或仅供跨范围参考。
+
+- **C9-2、4、5。** `Manager:684–690,1520–1548` 上传前后复核调用方取消和在线对象；迟到开流按原尝试回收，先摘 pending 引用，`D/host/serverRemoteDuplexTransport.ts:20–24` 不重复销毁。`D/main/desktopMainIpcRemote.ts:146–160` 现拒绝两键修剪后不等于原值的 ready，再交 `Remote:524–565,705–711`。`packages/desktop/test/e2e/conversation-session/remote/connection/conversation-session-r3-stale-generation.test.ts:52–110,222–235,297–305` 扣住 B 的真实 ACK，按事件、载荷双参交错 A 的 attachment 与两键首尾空白，放行后断言换代发布和原请求各一次。只见 SSH 候选，不推及 WSL、Docker、手机水位或失败 sibling。
+- **C10-7。** 未跟踪 `packages/desktop/test/e2e/conversation-session/runtime/manual-review/pending/conversation-session-c10-retained-host.test.ts:191–304`：后台 Bash 关窗后继续 → 扣住 idle(P) → 同 Host/租约重挂 → 异窗接管换租约 → 迟到 P 不回收，Q 才 Dispose 并等真实 exit。只覆盖正常收尾，不替代取消、异常和定时任务。
+- **上下文 2、6。** `K/runtime/methods/compact.ts:209–216,290,469–478,513–515` 有锚点跳过工具估算，无锚点保留显式空目录，传原回调而非估算快照。`compact-active.ts:295,359,525–585,608–616` 摘要重试共用本批候选；摘要后再取 `continuationTools`，ToolSearch 和子会话 Plan 提示均用新值，显式 listing 作用域独立。`apps/zcode-cli/packages/core/tests/compact-policy.test.ts:34–129`、`prompt-snapshot.test.ts:156–251` 有调用顺序、后缀、冷恢复流式开关、换模型和压缩断言，不推断全部 provider 组合闭合。
+- **Team AT21–22。** `K/runtime/methods/subagent.ts:388–411,773` 在首轮审批即复用执行观察者，合并取消信号，认领前后核验原成员，保留 broker 原 Promise；`K/subagent/runner-lifecycle.ts:678–686,709–715` 报告认领优先登记 token。core 测试 `guarded-subagent.test.ts:44–118`、`subagent-background.test.ts:266–316`、`subagent-interaction-broker.test.ts:16–44` 分别涉及成员隔离、同号重登与同步抛错。不能替代 Windows 恢复或并行模型逐 ask 收尾证明。
+- **权限与 MCP 执行。** `docs/mcp-async-tool-catalog-cache.md:130–139` 与 `apps/zcode-cli/docs/design/v2/mcp.md:236–243` 对照 `K/mcp/index.ts:128–148,165–179,305–313,382–437`、`K/runtime/methods/mcp.ts:122–140,199–209,476–507`：注册和实时搜索同筛，官方身份参与失效，别名禁用不授权；仅 App 可见不进入模型执行。`K/mcp/runtime/session.ts:212–258` 等连接前后核官方身份，按真实 server/tool 路由选 live 定义，Hook/审批后再核配置、当前目标及只读、并发、破坏性和可见性约束。允许同配置重连，不重放旧审批。未跟踪 `apps/zcode-cli/packages/core/tests/mcp/permission-catalog.test.ts:24–196` 有晚到工具、审批收窄、同名异路由、描述刷新、撤回与恢复官方身份及别名断言；不是实际服务或 OAuth 验收。
+- **文档、日志与文案。** `docs/specs/README.md:7`、`desktop-agent-evolution.md:169–171,245` 回指专题，不把结果拒收当工具未执行。`Z/zcodeAgentServiceInteraction.ts:719–726` 订阅耗尽重试时用已有 logger 和会话 trace，仅附次数与错误名（`Z/zcodeAgentServiceState.ts:719–721`、`S/logger/serviceLogger.ts:19–23`），不再展开原始路径、会话号及异常正文。`apps/zcode-cli/packages/i18n/src/locales/en-US.ts:10–33` 补英文摘要，`tests/i18n.test.ts:11–58` 独立列出 21 个必备键；`U/WorkspaceSidebarFooter.tsx:144–146` 复用外观标题，两端基础语言表补缺。均为静态变更。
+
+**运行证据单列。** 据主会话提供的远端记录，`52198677175` 只覆盖 `dface3d2`，明确失败 1 项（CLI i18n）；6,303 pass / 90 skipped 仅合计有汇总的部分，core、tui 无结果，另五包无启动证据。不能据此判定其余包结果，也不能用当前文案补丁反推该次或本轮通过。S4-3 只静态读写本报告，未执行仓库脚本、测试、门禁、应用或 Git 写操作。
+
+## Wave 3.6 跨范围复核（2026-12-28，历史快照）
 
 下表的浏览器路径相对 `packages/ui/test/browser/manual-review/pending/`。**候选已落盘，运行待验**；夹具控制回包时序，不充当生产状态所有者。
 
@@ -260,7 +277,7 @@ A 首连挂起 → 同号 B 登记，共用 initialSync → requestAll / retry �
 - **导出。** `assertSourceServerAttachment`、`SourceServerGenerationGuard` 和 `SessionAccessNotice` 已退役。现有 `packages/server/src/source-server/transportAdapter.ts` 消费 generation 校验，`U/v4/SessionPane.tsx` 经 `U/session-resident/index.ts` 使用 `SessionResidentAccessNotice`，不新增兼容入口。
 - **保留项。** C5 旧 RPC 与封写、C9 多端恢复、C10 跨窗口换代未获新的完整交错证据。Owner、执行登记、补帧与命令准入继续走各自原有路径；仅基于静态抽核，不推断运行结果。
 
-## 跨范围与保留结论
+## 跨范围与保留结论（Wave 3.6 历史快照，重复号等变更以本轮明细为准）
 
 - **模型目录回执不另计场景。** `docs/ui/chat-model-select-menu.md:37–41` 与 `U/hooks/useModelSelectionView.ts:118–152,165–186,212–226` 对照：Host 发布目录 → 当前订阅检查代与 revision → 无选择输入时推进 requestId 并提交目录，有输入时按原选择重读。被取代的旧请求成功或失败均返回 `superseded`；低版本事件不触发重读。未运行交互验收，权限及工具目录其余路径未全部复核。
 - **自动更新不属这 11 个专题。** `docs/specs/cross-platform-packaging.md:133–145,242` 仅约定本地更新元数据；`docs/desktop/post-update-release-notes.md:3,19` 已注明旧 updater 和验证入口退役。`packages/desktop/src/main/pluginSandbox/session.ts:18` 注释仍提 auto-updater，不能当作当前存在更新客户端的证据。不恢复旧模块，不计作专题缺失。

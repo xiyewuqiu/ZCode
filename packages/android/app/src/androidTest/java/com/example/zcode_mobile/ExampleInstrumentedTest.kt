@@ -319,6 +319,84 @@ class ExampleInstrumentedTest {
     }
 
     @Test
+    fun historyAndNotificationWakeCannotReplaceOrReviveAnObservationAcrossRotations() {
+        val root = "http://localhost:3030/"
+        val first = "${root}?attach=sess_A"
+        val second = "${root}?attach=sess_B"
+        val wake = Intent(Intent.ACTION_MAIN)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val history = Intent(Intent.ACTION_VIEW, Uri.parse(first))
+            .addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)
+            .putExtra(Intent.EXTRA_TEXT, "https://zcode.z.ai/remote")
+        val share = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, second)
+        val view = Intent(Intent.ACTION_VIEW, Uri.parse(first))
+        assertNull(resolveRemoteUrlFromIntent(wake))
+        assertNull(resolveRemoteUrlFromIntent(history))
+        assertNull(resolveRemoteUrlFromIntent(Intent(share).addFlags(Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)))
+        assertEquals(first.takeIf { BuildConfig.DEBUG }, resolveRemoteUrlFromIntent(view))
+        assertEquals(second.takeIf { BuildConfig.DEBUG }, resolveRemoteUrlFromIntent(share))
+        if (!BuildConfig.DEBUG) {
+            val saved = Bundle().apply {
+                putString("remoteEntryUrl", first)
+                putString("remoteUrl", first)
+                putString("remotePageNetwork", "Available")
+            }
+            assertNull(RemoteAttachment().restore(saved))
+            assertNull(RemoteAttachment().open(first))
+            return
+        }
+
+        var owner = RemoteAttachment()
+        fun deliver(intent: Intent) {
+            resolveRemoteUrlFromIntent(intent)?.let { owner.open(it) }
+        }
+        deliver(view)
+        val old = requireNotNull(owner.current)
+        deliver(share)
+        old.recordLocation(first)
+        assertFalse(old.close())
+        val selected = requireNotNull(owner.current)
+        selected.networkChanged(false)
+        selected.networkChanged(true)
+        repeat(2) {
+            val current = requireNotNull(owner.current)
+            val review = current.network
+            deliver(wake)
+            deliver(history)
+            assertSame(current, owner.current)
+            assertSame(review, current.network)
+            val saved = Bundle().also { current.save(it) }
+            assertTrue(current.close())
+            owner = RemoteAttachment()
+            val restored = requireNotNull(owner.restore(saved))
+            assertEquals(second, restored.entryUrl)
+            assertEquals(second, restored.location)
+            assertTrue(restored.network is PageNetwork.Review)
+            restored.returnToPage(review)
+            assertFalse(restored.canInteract)
+            assertFalse(restored.retry())
+        }
+        assertTrue(requireNotNull(owner.current).close())
+        deliver(history)
+        deliver(wake)
+        assertNull(owner.current)
+    }
+
+    @Test
+    fun savedPagesRejectReparsedEntryAliasesAndUnknownNetworkHints() {
+        val entry = "https://zcode.z.ai/remote"
+        val page = requireNotNull(RemoteAttachment().open(entry))
+        val state = Bundle().also { page.save(it) }
+        for ((key, value) in listOf(
+            "remoteEntryUrl" to " $entry ", "remoteEntryUrl" to "zcode://remote",
+            "remoteUrl" to "zcode://remote", "remotePageNetwork" to "unknown",
+        )) {
+            assertNull(RemoteAttachment().restore(Bundle(state).apply { putString(key, value) }))
+        }
+        assertEquals(entry, RemoteAttachment().restore(state)?.location)
+    }
+
+    @Test
     fun pageNavigationCannotSwitchAttachment() {
         val remote = "https://zcode.z.ai/remote"
         val local = "http://localhost:5173/"

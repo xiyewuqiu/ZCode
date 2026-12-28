@@ -121,17 +121,28 @@ describe("工作区索引开关注册表（index-settings.json）", () => {
       // 旧删除此时等待释放借用和摘要，外部窗口不受本地命令链约束。
       await setIndexEnabled(root, workspace, true);
       const replacement = await entry();
-      const cleanup = vi.fn(async () => {});
+      // 修复原因（2026-12-28）：排空后不能只断言注册表拒绝；清盘或零值通知若早于复核，B 仍会受损。
+      const directory = join(root, key);
+      const marker = join(directory, "replacement");
+      await mkdir(directory);
+      await writeFile(marker, "generation B");
+      const cleanup = vi.fn(() => rm(directory, { recursive: true, force: true }));
+      const notify = vi.fn();
       await expect(setIndexEnabled(root, workspace, false, target)).rejects.toThrow(/authorization changed/u);
       expect(await entry()).toEqual(replacement);
-      await expect(forgetIndexEntry(root, workspace, cleanup, target)).rejects.toThrow();
+      await expect(forgetIndexEntry(root, workspace, cleanup, target, notify)).rejects.toThrow(/enabled index/u);
+      expect(await readFile(marker, "utf8")).toBe("generation B");
       await setIndexEnabled(root, workspace, false);
       const disabled = await entry();
-      await expect(forgetIndexEntry(root, workspace, cleanup, target)).rejects.toThrow(/authorization changed/u);
+      await expect(forgetIndexEntry(root, workspace, cleanup, target, notify)).rejects.toThrow(/authorization changed/u);
       expect(cleanup).not.toHaveBeenCalled();
+      expect(notify).not.toHaveBeenCalled();
+      expect(await readFile(marker, "utf8")).toBe("generation B");
       expect(await entry()).toEqual(disabled);
-      await forgetIndexEntry(root, workspace, cleanup, disabled);
+      await forgetIndexEntry(root, workspace, cleanup, disabled, notify);
       expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(existsSync(directory)).toBe(false);
       expect(await entry()).toBeNull();
 
       // 两条删除都在同一代准入。前一条已清盘时后一条幂等成功，不能再执行清盘回调。
@@ -573,6 +584,65 @@ describe("CLI 索引准入与只读入口", () => {
       runner.dispose();
     }
   });
+
+  it.each(["external", "progress", "slice", "tool", "last-frame"] as const)(
+    "原代在 %s 后异步失权：等待复核，不发布 done、不重跑模型",
+    async (boundary) => {
+      const events: PromptEnhanceStreamEvent[] = [];
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const revoked = new Error("prompt_enhance_index_authorization_changed");
+      let crossed = false;
+      const deep = boundary === "slice" || boundary === "tool";
+      const generate = vi.fn(async () => deep ? {
+        text: "", toolCalls: [boundary === "slice"
+          ? { id: "direct", name: "read_symbol_slice", input: { file_path: "live.ts", start_line: 1, end_line: 1 } }
+          : { id: "lookup", name: "search_symbols", input: { query: "lookup" } }],
+      } : "candidate");
+      const runner = createPromptEnhanceRunner({
+        formatError: (error) => error === revoked ? revoked.message : "unexpected failure",
+        externalEvidenceProvider: { async retrieve() { crossed = true; return []; } },
+        prepare: () => ({
+          index: { ...seedIndex, async query(input) {
+            if (input.query === "lookup") crossed = true;
+            return seedIndex.query();
+          } },
+          async readSlice() {
+            crossed = true;
+            return { text: "1: live", range: { start: 1, end: 1, body: "1: live" } };
+          },
+          async readIndexStatus() {
+            // 修复原因（2026-12-28）：末帧前已经降级也必须等待原代的致命探测结果，不得绕过最后一跳。
+            if (!crossed) return boundary === "last-frame" ? "unavailable" as const : undefined;
+            entered.resolve();
+            await release.promise;
+            throw revoked;
+          },
+          indexFailure(error) { throw error; },
+          generate,
+        }),
+      });
+      onTestFinished(runner.dispose);
+      runner.subscribe((event) => {
+        events.push(event);
+        if (boundary === "progress" && event.type === "progress" && event.stage === "drafting") crossed = true;
+        if (boundary === "last-frame" && event.type === "delta") crossed = true;
+      });
+      const pending = runner.enhance({ requestId: boundary, workspacePath: tmpdir(), draft: "seed",
+        mode: deep ? "deep" : "fast", externalRetrieval: { enabled: boundary === "external" } });
+      const terminals = () => events.filter((event) => event.type === "done" || event.type === "error");
+      try {
+        await Promise.race([pending, entered.promise]);
+        expect(crossed).toBe(true);
+        expect(terminals()).toEqual([]);
+      } finally {
+        release.resolve();
+        await pending;
+      }
+      expect(terminals()).toEqual([{ requestId: boundary, type: "error", message: revoked.message }]);
+      expect(generate).toHaveBeenCalledTimes(deep || boundary === "last-frame" ? 1 : 0);
+    },
+  );
 
   it.each(["ready", "index_disabled", "partial", "empty", "building", "unavailable"] as const)(
     "末帧状态为 %s，监听器同步撤权后按原候选重算引用与模型使用事实且不重新生成",

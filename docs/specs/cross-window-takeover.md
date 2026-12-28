@@ -104,7 +104,21 @@ owner lease 变化 / owner unavailable / takeover
 - 真正 Host exit 先摘旧 Host route、TaskRealtime run lease、pending delivery 和 resident routes，再通知 subscriber；同号后继 Host 不得消费旧回包。
 - 已提交回收屏障的 Host 在真实 exit 前拒绝新请求；idle 证明失效后必须重新取证，不能靠超时复活或回收。
 
-### 4.3 远程连接换代
+### 4.3 后台收尾、重挂与迟到空闲回执（本机 Desktop）
+
+```text
+B 父轮 idle，后台 Bash 未结束 → B 关窗，只摘窗，原执行者继续
+  → 原工作终态、通知轮收尾，路由排空 → Main 探测 P，Host 封写并回复 idle(P)
+  → 扣住真实回执，重开 B′ → 撤销 P，同一 Host 和写租约换绑到 B′
+  → B′ 在原写代恢复输入，A 只读打开，B′ 再关窗 → A 显式接管，旧树释放，A 新写代重订阅
+  → 旧 Host 的最后路由结算 → 重新探测 Q ≠ P → 暂扣 idle(Q)
+  → 先交回 idle(P)，不得 Dispose 或改变 A 写权 → 交回同代 idle(Q) → 一次 Dispose → 真实 exit
+```
+
+- `TaskRealtimeBus` 只按原物理 Host、工作区、task、run 和 trace 释放对应执行租约；镜像、父轮 idle、窗口数与活动计数不能给 Host 签发空闲证明。仍有实际后台工作、通知或回写时，原执行端不能确认空闲。
+- Main 仅接受当前保留记录、原 child、当前未撤销 `requestId` 上的空闲回执；提交回收前重验总线在途工作和 Hub 路由。重挂消耗保留记录，不消耗写权。迟到的 P 既不能绕过窗口重挂，也不能代替再摘窗后的 Q。普通关窗、换绑、接管均不重投旧命令。
+
+### 4.4 远程连接换代
 
 ```text
 旧 remote connection/session generation 断线
@@ -141,6 +155,7 @@ owner lease 变化 / owner unavailable / takeover
 5. detached Host rebind 到新窗口：Host、Runtime、write lease 和会话 authority 不变，只更新窗口 generation；目标占用或绑定失败不消费原保留记录。
 6. 远程连接重连换代：旧 close/ready/bind/attachment 回调不能撤掉新代；新代失败只显示重连提示，不伪造停止。
 7. 后台 run 在窗口关闭后继续：任务路由命中原 Host/中央 run lease，不能因无窗口另起执行者；只有真实终态结算后才可回收。
+   - SAC06/07 × SRA02 定向复现（候选源码，未运行）：`packages/desktop/test/e2e/conversation-session/runtime/manual-review/pending/conversation-session-c10-retained-host.test.ts`。单独回放，显式指定既有 `fixtures/upstream/common.json` 与 `fixtures/upstream/conversation-session/conversation-session-background-bash-output.json`，复用 BGV01 的 `EXPLICIT` writer。在另一真实窗口 A 留在草稿时，按 §4.3 依次核对原文件关窗后追加、完成通知一次、P 的撤销和迟到投递、换绑前后写代、A 接管前后权限、Q 与进程退出。只覆盖后台 Bash 正常完成，不以此证明取消、故障、Cron 或所有终态。
 8. 清理所有目标文件中的临时占位、TODO/FIXME、冲突标记；静态复核 owner 唯一性、lease 代际、stale-run、事件顺序和 import/export 闭合。
 
 ## 8. 已确认的 UI 取证缺口（2026-12-27）

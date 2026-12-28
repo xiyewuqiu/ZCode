@@ -2,15 +2,43 @@ import { describe, expect, it, vi } from "vitest";
 import {
   createSessionId,
   createToolCallId,
+  createTraceId,
   createTurnId,
   type PermissionBrokerPort,
   type PermissionBrokerRequest,
   type PermissionBrokerRequestOptions,
   type PermissionBrokerResult,
 } from "@zcode/contracts";
+import { createManualPermissionBroker } from "../src/permission/broker.js";
 import { createSubagentInteractionBroker } from "../src/runtime/helpers/subagent-interaction-broker.js";
 
 describe("createSubagentInteractionBroker", () => {
+  it("clears a synchronously failed parent registration before retrying the same child request", async () => {
+    const failure = new Error("parent approval unavailable");
+    const parent = createManualPermissionBroker({
+      onRequest: vi.fn<() => void>().mockImplementationOnce(() => { throw failure; }),
+    });
+    const childSessionId = createSessionId("retry-child");
+    const broker = createSubagentInteractionBroker(parent, {
+      agentId: "agent_retry", agentType: "general", childSessionId,
+      parentSessionId: createSessionId("retry-parent"), description: "Retry registration",
+    });
+    const request: PermissionBrokerRequest = {
+      input: {}, mode: "guarded", reason: "confirm", requestedAt: new Date(1),
+      requestId: "same-request", riskLevel: "medium", ruleId: "ask", sessionId: childSessionId,
+      toolCallId: createToolCallId("same-tool"), toolName: "AskUserQuestion", traceId: createTraceId(),
+    };
+    const original = new AbortController();
+    const failed = broker.requestPermission(request, { signal: original.signal });
+    expect(parent.listPendingRequests()).toEqual([]);
+    await expect(failed).rejects.toBe(failure);
+    const retry = broker.requestPermission(request);
+    original.abort();
+    expect(parent.listPendingRequests()).toMatchObject([{ origin: { childSessionId } }]);
+    expect(parent.resolvePermission(request.requestId, { decision: "deny" })).toBe(true);
+    await expect(retry).resolves.toMatchObject({ decision: "deny" });
+    expect(parent.resolvePermission(request.requestId, { decision: "allow" })).toBe(false);
+  });
   it("delegates subagent blocking interactions through the parent session", async () => {
     const parentSessionId = createSessionId("parent");
     const childSessionId = createSessionId("child");
@@ -109,6 +137,7 @@ describe("createSubagentInteractionBroker", () => {
       requestId: "req_registered",
       requestedAt: new Date(1),
       riskLevel: "high",
+      ruleId: "ask",
       sessionId: createSessionId("child-registered"),
       toolCallId: createToolCallId("child-registered"),
       toolName: "Bash",

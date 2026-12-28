@@ -130,7 +130,8 @@ function executionStatus(
   incomplete: Recovery["incompleteSteps"],
   unknownEffects: Recovery["unknownEffects"],
 ): RecoveryCheckpointProjection["execution"]["status"] {
-  if (!evidence) return checkpoint.status === "notRead" ? "notEvaluated" : "unverified";
+  // 修复原因（2026-12-28）：没有 checkpoint 与读到失效证据不同，不能把未分级报告成校验失败。
+  if (!evidence) return checkpoint.status === "notRead" || checkpoint.status === "missing" ? "notEvaluated" : "unverified";
   if (evidence.turnStatus === "cancelled") return "cancelled";
   if (evidence.turnStatus === "error" || evidence.assistantStatus === "failed") return "failed";
   // 修复原因（2026-12-27）：单条 assistant 结束、轮次用量和工具终态不是彼此的替代回执。

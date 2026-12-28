@@ -58,6 +58,18 @@ Measured 只表示 provider 在**本次执行请求**中明确上报、且字段
 
 Provider usage anchor 只覆盖它明确覆盖的 message window。未覆盖的历史增量仍需本地估算；已有 anchor 时不能再次叠加已经包含在 input/context usage 中的 tools。
 
+### 2.3 S3-4 请求内复用与历史覆盖（2026-12-28）
+
+- 历史 `TokenUsageInfo.output` 兼容占位为 `0`，与实测零不可区分。没有合法 `total` 时，正 `input` 只能覆盖请求输入；只有正的合法 `output` 才能再覆盖该条 assistant，否则从该条开始估算。合法 `total` 仍覆盖该条。此规则仅用于恢复窗口覆盖范围，不改变原始响应实测零的结算规则。
+- `findLatestCommittedAssistantUsage` 决定覆盖终点；`estimateMessageTokens` 从未覆盖的下标开始逐条估算，不为增量复制消息数组，不重复估算已覆盖的正文。跨异步边界需要的成员快照、选组隔离和最终 provider 投影保留。
+- auto/reactive 无锚点时按本轮 continuation 入口计量候选，有锚点时判据不读目录。计量结果不是授权凭据：跨异步边界后，摘要开始时按当时作用域取候选，摘要重试复用该批候选并按每次历史重新投影；摘要返回后公告再读最新授权，不能用估算阶段捕获的闭包固定旧目录。重发子会话 Plan 提醒时，`AskUserQuestion` 可见性与 ToolSearch 公告共用该次 continuation 授权，不使用摘要前候选、独立 listing 或额外读取。空目录是有效结果；同一同步阶段的同作用域 listing 复用一次读取，显式 listing 作用域独立。不跨请求保存目录或另建缓存。
+
+```text
+原始历史安全扫描 → 当前投影 + usage 锚点 → 未覆盖后缀估算 → compact 判据
+                              无锚点计量本轮候选 ────────┘
+判据允许 → 取当前摘要候选 → 摘要投影 / 重试 → 重取 continuation 授权 → 保留段公告投影
+```
+
 ## 3. 三个独立决策
 
 1. **Context admission / compact threshold**：`autoCompactIfNeeded` 和 reactive compact 使用 provider usage anchor，或使用 messages + tools 的本地估算；它们决定是否需要换代历史。
@@ -160,10 +172,13 @@ Context builder 负责 prompt section 组装，model request 负责最终 provid
 
 1. provider 缺少 cache read/write 时，`ModelComplete` 不沿用旧命中；下一次真实上报仍以最近一次真实 fingerprint 比较。
 2. provider 只上报 cache read/write 子集时，compact boundary 不把子集写成 measured total。
+   - 即使另带 output，boundary 与 completed 仍省略 measured total，保留本地估算。历史只有 input 时本条回复仍计入后缀，已有 total 时不重算；已有锚点且未进入摘要时不读取工具目录。
 3. 损坏 tool declaration、异名/异 wrapper、孤儿 result 或未闭合尾部在 projection 前被拒绝，不会生成摘要或重放孤儿。
 4. compact summary 持久化或 history replacement 任一步失败时，cache baseline 不 reset；成功后才 reset。
+   - 分别在 compaction part、后续提醒写入或提交后的历史替换抛错，核对原主请求观测保留。
 5. explicit invalid token budget 不会放开 guard；explicit zero 仍受 byte guard 约束；artifact 只给模型受控 preview。
 6. stable system、dynamic system、snapshot 和最终 provider projection 在冷恢复、模型切换、streaming/non-streaming 与 compact 后保持上述边界。
+   - 冷恢复在流式、非流式主请求中均保留原 system 与标记，按当前 tools 与实际请求复算指纹；候选复用仅限当次压缩，不替代下一请求的授权与投影。
 7. Context Service 的 watcher/index 代切换不创建第二份 prompt/cache/economics 状态。
 
 本规格不替代工程验证门禁。当前 C7 变更按任务要求不运行测试、构建、typecheck、lint、架构检查、freshness 或脚本；实现回执只报告静态自审与真实未执行项。

@@ -60,8 +60,8 @@ const ZCODE_CUA_PROVIDER_SPELLING_ALIAS_PREFIX = "mcp__computer_use__";
 
 export interface ResolvedMcpTool {
   descriptor: McpToolDescriptor;
-  /** 权限或 hook 等待之后复查目标；返回不可用原因，仍可调用时返回 undefined。 */
-  checkTarget(): string | undefined;
+  /** 会话复查路由，桥接层按同一份当前描述复查已审批的执行约束。 */
+  checkTarget(accepts?: (current: McpToolDescriptor) => boolean): string | undefined;
   /** 调用失败后复查：server 正等待或需要用户授权时返回固定原因，否则返回 undefined。 */
   authorizationReason(): string | undefined;
 }
@@ -136,15 +136,12 @@ export function* selectMcpTools(
       options.officialCuaServerNames?.has(descriptor.serverName) === true;
     const descriptorName = toMcpToolName(descriptor);
     const name = toRegisteredMcpToolName(descriptor, officialCuaAuthorityVerified);
-    // 新旧名称任一命中 deny 即拒绝，任一命中 allow 即接受，不能在搜索时放宽。
     if (allowed && !allowed.has(name) && !allowed.has(descriptorName)) continue;
-    if (disallowed?.has(name) || disallowed?.has(descriptorName)) continue;
-    yield {
-      name,
-      descriptor,
-      officialCuaAuthorityVerified,
-      aliases: officialCuaProviderSpellingAliases(name, descriptor, officialCuaAuthorityVerified),
-    };
+    // 修复原因（2026-12-28）：已验证的 provider 别名也能定位同一个 handler，禁用任一拼写都要同步移出搜索和注册表。
+    const aliases = officialCuaProviderSpellingAliases(name, descriptor, officialCuaAuthorityVerified);
+    if (disallowed && (disallowed.has(name) || disallowed.has(descriptorName) ||
+      aliases?.some((alias) => disallowed.has(alias)))) continue;
+    yield { name, descriptor, officialCuaAuthorityVerified, aliases };
   }
 }
 
@@ -164,6 +161,23 @@ function toRegisteredMcpToolName(
   return toMcpToolName(descriptor);
 }
 
+type McpExecutionConstraints = Pick<
+  ToolEntry["metadata"],
+  "readOnly" | "destructive" | "concurrentSafe" | "providerVisible"
+>;
+
+function mcpExecutionConstraints(descriptor: McpToolDefinition): McpExecutionConstraints {
+  const readOnly = descriptor.annotations?.readOnlyHint === true;
+  return {
+    readOnly,
+    // 缓存未携带执行注解，必须按可能破坏性调度，不能把未知当成 false。
+    destructive: descriptor.catalogOnly === true || descriptor.annotations?.destructiveHint === true,
+    concurrentSafe: readOnly || descriptor.annotations?.idempotentHint === true,
+    // 无 resourceUri 的数据工具同样遵守 visibility；仅 App 可见的工具保留注册元数据。
+    providerVisible: resolveMcpToolVisibility(descriptor).includes("model"),
+  };
+}
+
 export function createMcpToolEntry(
   name: string,
   descriptor: McpToolDefinition,
@@ -173,14 +187,7 @@ export function createMcpToolEntry(
   resolveLiveDescriptor?: RegisterMcpToolsOptions["resolveLiveDescriptor"],
   target?: ResolvedMcpTool,
 ): ToolEntry {
-  const readOnly = descriptor.annotations?.readOnlyHint === true;
-  // 缓存未携带执行注解，必须按可能破坏性调度，不能把未知当成 false。
-  const destructive =
-    descriptor.catalogOnly === true || descriptor.annotations?.destructiveHint === true;
-  // 插件 UI：visibility 不含 "model" 的工具只供 UI 回调（mcp/uiCallTool），
-  // 仍进 registry 以复用元数据，但不进 provider contracts（registry.toContracts 已过滤 providerVisible=false）。
-  // 修复：之前只看 ui.visibility，没有 resourceUri 的 app-only 数据工具会被当成模型可见。
-  const providerVisible = resolveMcpToolVisibility(descriptor).includes("model");
+  const { readOnly, destructive, concurrentSafe, providerVisible } = mcpExecutionConstraints(descriptor);
   const isHostNodeReplExecution =
     descriptor.serverName === "node_repl" && descriptor.toolName === "js";
   const isCuaAppObservation = isZCodeCuaGetAppState(descriptor);
@@ -243,7 +250,7 @@ export function createMcpToolEntry(
       shouldDefer: true,
       alwaysLoad: descriptor.alwaysLoad,
       searchHint: descriptor.searchHint,
-      concurrentSafe: readOnly || descriptor.annotations?.idempotentHint === true,
+      concurrentSafe,
       destructive,
       // 必须把 MCP tool 的 description 透传到 metadata，让 registry 把它带进模型输入，
       // 否则模型侧只看到 name + inputSchema，调用 MCP 工具时缺乏判断依据。
@@ -295,9 +302,11 @@ export function createMcpToolEntry(
       recordOutput: "summary",
     },
     handler: async (input, context) => {
-      // 权限/hook 可异步等待；准入之后配置被替换、连接不可用或工具已下线时不能继承这次授权。
-      if (descriptor.catalogOnly) throw new Error(`MCP tool is unavailable: ${name}`);
-      const unavailable = target?.checkTarget();
+      if (descriptor.catalogOnly || !providerVisible) throw new Error(unavailableToolMessage(name));
+      // 修复原因（2026-12-28）：等待 Hook 或审批时目录仍会刷新，旧权限不能用于收紧后的同名工具。
+      const unavailable = target?.checkTarget(
+        (current) => !findStricterLiveConstraint(entry.metadata, mcpExecutionConstraints(current)),
+      );
       if (unavailable) throw unavailableToolError(name, unavailable);
       const startedAt = Date.now();
       const result = await mcpPort
@@ -372,6 +381,8 @@ export function createMcpToolEntry(
   };
   if (resolveLiveDescriptor) {
     entry.resolveForExecution = async ({ signal }) => {
+      // 修复原因（2026-12-28）：仅过滤 provider 列表挡不住直接点名；App 调用由独立授权入口处理。
+      if (!providerVisible) return { status: "unavailable", message: unavailableToolMessage(name) };
       const resolved = await resolveLiveDescriptor(descriptor, signal);
       if (resolved && "unavailableReason" in resolved)
         return {
@@ -400,7 +411,7 @@ export function createMcpToolEntry(
       );
       // 调度（提前执行、并发分组、可见性）按注册时定义做出；live 定义更严格时，
       // 本次不调用 handler，也不在旧并发组内重试，下一次请求会拿到新定义。
-      const stricter = findStricterLiveConstraint(entry, liveEntry);
+      const stricter = findStricterLiveConstraint(entry.metadata, liveEntry.metadata);
       if (stricter) {
         return {
           status: "unavailable",
@@ -413,12 +424,15 @@ export function createMcpToolEntry(
   return entry;
 }
 
-// 直接比较两份 entry metadata：未声明 destructiveHint 的注册定义按非破坏性调度，live 改为 true 同样算收紧。
-function findStricterLiveConstraint(registered: ToolEntry, live: ToolEntry): string | undefined {
-  if (registered.metadata.readOnly && !live.metadata.readOnly) return "readOnly";
-  if (registered.metadata.concurrentSafe && !live.metadata.concurrentSafe) return "concurrency";
-  if (!registered.metadata.destructive && live.metadata.destructive) return "destructive";
-  if (registered.metadata.providerVisible !== false && live.metadata.providerVisible === false) {
+// 未声明 destructiveHint 的注册定义按非破坏性调度，live 改为 true 同样算收紧。
+function findStricterLiveConstraint(
+  registered: McpExecutionConstraints,
+  live: McpExecutionConstraints,
+): string | undefined {
+  if (registered.readOnly && !live.readOnly) return "readOnly";
+  if (registered.concurrentSafe && !live.concurrentSafe) return "concurrency";
+  if (!registered.destructive && live.destructive) return "destructive";
+  if (registered.providerVisible !== false && live.providerVisible === false) {
     return "visibility";
   }
   return undefined;
