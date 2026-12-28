@@ -144,6 +144,8 @@ export interface ExploreSubagentPortOptions {
   >;
   builtInModelInheritParent?: readonly ("general-purpose" | "Explore")[];
   runtimeTaskRegistry?: RuntimeTaskRegistry;
+  /** 默认 Runner 关闭时只停止仍属于当前协调者的活跃成员；缺省沿用原任务类型筛选。 */
+  isCloseableTask?: (taskId: string, task: RuntimeTaskSnapshot) => boolean;
   createAgentId?: () => string;
   getAllowedTools?: (profile: AgentProfile) => readonly string[];
   inactivityTimeoutMs?: number;

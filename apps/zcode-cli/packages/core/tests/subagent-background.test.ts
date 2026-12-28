@@ -2044,8 +2044,13 @@ describe("subagent background notifications", () => {
     const registry = new InMemoryRuntimeTaskRegistry();
     const outputRootDir = await mkdtemp(join(tmpdir(), "zcode-report-order-"));
     const order: string[] = [];
+    const terminals: SessionEventType[] = [];
     const port = createExploreSubagentPort({
-      runtimeTaskRegistry: registry, outputRootDir, emitParentEvent: async () => {},
+      runtimeTaskRegistry: registry, outputRootDir, emitParentEvent: async (event) => {
+        if (event.type === SessionEventType.BackgroundTaskCompleted || event.type === SessionEventType.SubagentStopped) {
+          terminals.push(event.type);
+        }
+      },
       enqueueParentTaskNotification: ({ taskId }) => { order.push(`queued:${taskId}`); },
       runExploreAgent: async (request) => {
         await request.onSessionReady?.();

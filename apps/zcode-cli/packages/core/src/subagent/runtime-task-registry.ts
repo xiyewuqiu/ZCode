@@ -432,44 +432,63 @@ export class RuntimeAgentTeam {
         return this.executionMember({ ...member, sessionId: member.childSessionId, coordinator, registration })
           ? result : undefined;
       };
-    // 第一次关闭开始即固定待清理对象；失败重试只重试原 owner，不把其间出现的新登记当作残留。
-    let closing = false;
-    const close = async () => {
-      const pending: ReturnType<RuntimeAgentTeam["captureExecution"]>[] = [];
-      if (!closing && registry.update) {
-        closing = true;
-        const coordinator = this.sources.coordinator();
-        for (const [id, entry] of Object.entries(registry.all())) {
-          const member = registeredAgentTeamMember(coordinator, id, entry, registry);
-          if (member?.status === "running") pending.push(this.captureExecution({ ...member, sessionId: member.childSessionId }));
-        }
+    // 修复原因（2026-12-28）：关闭会被同步订阅重入，也会在失败后重试。首次关闭先同步发布同一
+    // Promise 并固定原成员，重入只等它，重试只核验首次对象，不把其间出现的新登记当作残留。
+    let closeTargets: ReturnType<RuntimeAgentTeam["captureExecution"]>[] | undefined;
+    let closePromise: Promise<void> | undefined;
+    const close = () => {
+      if (!closePromise) {
+        const flight = Promise.withResolvers<void>();
+        closePromise = flight.promise;
+        void (async () => {
+          if (closeTargets === undefined) {
+            closeTargets = [];
+            if (registry.update) {
+              const coordinator = this.sources.coordinator();
+              for (const [id, entry] of Object.entries(registry.all())) {
+                const member = registeredAgentTeamMember(coordinator, id, entry, registry);
+                if (member?.status === "running") {
+                  closeTargets.push(this.captureExecution({ ...member, sessionId: member.childSessionId }));
+                }
+              }
+            }
+          }
+          // 修复原因（2026-12-28）：owner 可用 undefined 拒绝，不能把拒绝原因当作关闭成功的标记。
+          let closeFailure: { reason: unknown } | undefined;
+          try {
+            await port.close?.();
+          } catch (error) {
+            closeFailure = { reason: error };
+          }
+          const cleanupFailures: unknown[] = [];
+          for (const execution of closeTargets) {
+            if (!this.activeMember(execution)) continue;
+            try {
+              registry.update?.(execution.agentId, (current) => {
+                const abandoned: RuntimeTaskSnapshot = { ...current, status: "lost" };
+                for (const key of ["outputFile", "completedAt", "output", "resultText", "notified"] as const) delete abandoned[key];
+                return abandoned;
+              });
+            } catch (error) {
+              // 修复原因（2026-12-27）：一个成员的同步订阅异常不能截断其余原代清理，也不能覆盖 owner.close 的原始错误。
+              cleanupFailures.push(error);
+            }
+          }
+          if (closeFailure) {
+            if (cleanupFailures.length) throw new AggregateError([closeFailure.reason, ...cleanupFailures], "Agent team close failed");
+            throw closeFailure.reason;
+          }
+          if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Agent team member cleanup failed");
+        })().then(
+          () => flight.resolve(),
+          (error: unknown) => {
+            // 失败只清除本次 Promise，保留首次固定的成员供原 owner 重试。
+            closePromise = undefined;
+            flight.reject(error);
+          },
+        );
       }
-      // 修复原因（2026-12-28）：owner 可用 undefined 拒绝，不能把拒绝原因当作关闭成功的标记。
-      let closeFailure: { reason: unknown } | undefined;
-      try {
-        await port.close?.();
-      } catch (error) {
-        closeFailure = { reason: error };
-      }
-      const cleanupFailures: unknown[] = [];
-      for (const execution of pending) {
-        if (!this.activeMember(execution)) continue;
-        try {
-          registry.update?.(execution.agentId, (current) => {
-            const abandoned: RuntimeTaskSnapshot = { ...current, status: "lost" };
-            for (const key of ["outputFile", "completedAt", "output", "resultText", "notified"] as const) delete abandoned[key];
-            return abandoned;
-          });
-        } catch (error) {
-          // 修复原因（2026-12-27）：一个成员的同步订阅异常不能截断其余原代清理，也不能覆盖 owner.close 的原始错误。
-          cleanupFailures.push(error);
-        }
-      }
-      if (closeFailure) {
-        if (cleanupFailures.length) throw new AggregateError([closeFailure.reason, ...cleanupFailures], "Agent team close failed");
-        throw closeFailure.reason;
-      }
-      if (cleanupFailures.length) throw new AggregateError(cleanupFailures, "Agent team member cleanup failed");
+      return closePromise;
     };
     return {
       ...port,

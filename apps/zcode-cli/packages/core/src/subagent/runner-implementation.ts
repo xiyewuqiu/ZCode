@@ -438,51 +438,60 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
     sendMessage: admit(port.sendMessage!),
     close: () => {
       closed = true;
-      closePromise ??= (async () => {
-        // 修复原因（2026-12-28）：owner close 失败后重试不能重新枚举 registry；同 taskId 的后继登记
-        // 不是本次 owner 的残留，必须同时核对首次登记 token 与 executionId。
-        const retrying = closeTargets !== undefined;
-        const targets = closeTargets ??= Object.values(registry.all())
-          .filter((task) => task.type === "local_agent" && !isTerminalRuntimeTask(task))
-          .map(({ taskId, executionId }) => ({
-            taskId,
-            executionId,
-            registration: registry.agentTeamRegistration?.(taskId),
-          }));
-        const stopped = await Promise.allSettled(
-          targets.map(({ taskId, executionId, registration }) => {
-            const current = registry.get(taskId);
-            const currentRegistration = registry.agentTeamRegistration?.(taskId);
-            // 已有 registration 时首次尝试也必须认原件；无 token 仅允许首次按旧语义尝试，重试直接拒绝。
-            if (
-              (registration !== undefined && currentRegistration !== registration) ||
-              (registration === undefined && retrying) ||
-              current === undefined ||
-              (executionId !== undefined && current.executionId !== executionId)
-            ) return undefined;
-            return port.stopTask!(
+      if (!closePromise) {
+        const flight = Promise.withResolvers<void>();
+        closePromise = flight.promise;
+        void (async () => {
+          // 修复原因（2026-12-28）：owner close 失败后重试不能重新枚举 registry；同 taskId 的后继登记
+          // 不是本次 owner 的残留，必须同时核对首次登记 token 与 executionId。
+          const retrying = closeTargets !== undefined;
+          const targets = closeTargets ??= Object.entries(registry.all())
+            .filter(([taskId, task]) => task.type === "local_agent" && !isTerminalRuntimeTask(task) &&
+              (options.isCloseableTask?.(taskId, task) ?? true))
+            .map(([taskId, { executionId }]) => ({
               taskId,
-              executionId === undefined ? undefined : { expectedExecutionId: executionId },
-            );
-          }),
+              executionId,
+              registration: registry.agentTeamRegistration?.(taskId),
+            }));
+          const stopped = await Promise.allSettled(
+            targets.map(({ taskId, executionId, registration }) => {
+              const current = registry.get(taskId);
+              const currentRegistration = registry.agentTeamRegistration?.(taskId);
+              // 已有 registration 时首次尝试也必须认原件；无 token 仅允许首次按旧语义尝试，重试直接拒绝。
+              if (
+                (registration !== undefined && currentRegistration !== registration) ||
+                (registration === undefined && retrying) ||
+                current === undefined ||
+                (executionId !== undefined && current.executionId !== executionId)
+              ) return undefined;
+              return port.stopTask!(
+                taskId,
+                executionId === undefined ? undefined : { expectedExecutionId: executionId },
+              );
+            }),
+          );
+          shutdown.abort(new Error("Session runtime closed"));
+          for (const controller of abortControllers.values())
+            controller.abort(shutdown.signal.reason);
+          while (pending.size > 0) await Promise.allSettled(pending);
+          // 释放失败属于本次尝试；不能把它写入永久事件错误账，否则重试成功也无法关闭。
+          const errors = [...cleanupErrors];
+          try {
+            await options.closeOwnedRuntimes?.();
+          } catch (error) {
+            errors.push(error);
+          }
+          for (const result of stopped) if (result.status === "rejected") errors.push(result.reason);
+          if (errors.length > 0) throw new AggregateError(errors, "Subagent cleanup failed");
+        })().then(
+          () => flight.resolve(),
+          (error: unknown) => {
+            // 同步订阅重入必须拿到同一 Promise；失败后清除本次航班，保留首次目标供重试。
+            closePromise = undefined;
+            flight.reject(error);
+          },
         );
-        shutdown.abort(new Error("Session runtime closed"));
-        for (const controller of abortControllers.values())
-          controller.abort(shutdown.signal.reason);
-        while (pending.size > 0) await Promise.allSettled(pending);
-        // 释放失败属于本次尝试；不能把它写入永久事件错误账，否则重试成功也无法关闭。
-        const errors = [...cleanupErrors];
-        try {
-          await options.closeOwnedRuntimes?.();
-        } catch (error) {
-          errors.push(error);
-        }
-        for (const result of stopped) if (result.status === "rejected") errors.push(result.reason);
-        if (errors.length > 0) throw new AggregateError(errors, "Subagent cleanup failed");
-      })().catch((error) => {
-        closePromise = undefined;
-        throw error;
-      });
+      }
       return closePromise;
     },
   };

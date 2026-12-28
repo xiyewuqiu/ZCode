@@ -756,17 +756,30 @@ describe("Agent Team registration and versioned plan", () => {
     expect(registry.get("a")).toBeUndefined();
     registry.register(running, prior);
     const pending = registry.waitForTerminal("a");
+    // 目录拼接后的同路径副本没有写权；原引用也不能把登记后修改的字段带回历史。
     registry.register({ ...prior });
     expect(registry.get("a")?.status).toBe("running");
+    registry.register({ ...prior, outputFile: running.outputFile });
+    expect(registry.get("a")?.status).toBe("running");
+    prior.outputFile = "D:\\other\\output.txt";
+    prior.startedAt.setTime(99);
     registry.register(prior);
     expect(await pending).toBeUndefined();
     expect(registry.get("a")).toMatchObject({ outputFile, status, restoredFromRunMetadata: true, notified: true });
+    expect(registry.get("a")?.startedAt.getTime()).toBe(0);
+    prior.outputFile = outputFile;
+    prior.startedAt.setTime(0);
     expect(team.snapshot().members).toEqual([]);
     const sendMessage = vi.fn<NonNullable<SubagentPort["sendMessage"]>>().mockResolvedValue({ status: "success", messageId: "ok" });
-    await team.bind({ launch: vi.fn(), run: vi.fn(), sendMessage }).sendMessage!({
+    const port = team.bind({ launch: vi.fn(), run: vi.fn(), sendMessage });
+    const retry = () => port.sendMessage!({
       sessionId: parent, to: "a", parentToolCallId: "retry", message: "Continue",
       workingDirectory: "root", workspaceRoot: "root", trace: { sessionId: parent, traceId: createTraceId() },
     });
+    transcript.set("a", running.outputFile!);
+    await expect(retry()).rejects.toThrow(/coordinator/i);
+    transcript.set("a", outputFile);
+    await retry();
     expect(sendMessage).toHaveBeenCalledOnce();
     registry.remove("a");
     registry.register(running, { ...prior });
@@ -869,6 +882,56 @@ describe("Agent Team registration and versioned plan", () => {
 });
 
 describe("Agent Team coordinator exit", () => {
+  it("AT19: shutdown reentry joins the runtime flight and the default runner stops only scoped members", async () => {
+    const registry = new InMemoryRuntimeTaskRegistry();
+    const runtime = createTestAgentRuntime(parent, { mode: "build", workingDirectory: "root" }, {
+      runtimeTaskRegistry: registry, eventStore: createTestSessionEventStore(),
+    });
+    registry.register(task("a", { outputFile: undefined }));
+    registry.register(task("foreign", { parentSessionId: other, outputFile: undefined }));
+    registry.register(task("old", { branchGeneration: 1, outputFile: undefined }));
+    registry.register(task("left", { childSessionId: other, outputFile: undefined }));
+    registry.register(task("right", { childSessionId: other, outputFile: undefined }));
+    let nested: Promise<void> | undefined;
+    runtime.shutdownSignal.addEventListener("abort", () => { nested = runtime.closeOwnedWork(); }, { once: true });
+    try {
+      const first = runtime.closeOwnedWork();
+      await first;
+      expect(nested).toBe(first);
+      expect(registry.get("a")?.status).toBe("killed");
+      for (const id of ["foreign", "old", "left", "right"]) expect(registry.get(id)?.status).toBe("running");
+    } finally {
+      await runtime.close();
+    }
+  });
+
+  it("AT19: a failed lost publication retries only the original and preserves undefined before cleanup errors", async () => {
+    const { team, registry } = projectionFixture();
+    registry.register(task("a"));
+    registry.register(task("b", { childSessionId: other }));
+    const failure = new Error("lost publication failed");
+    vi.spyOn(registry, "update").mockImplementationOnce(() => { throw failure; });
+    const close = vi.fn(async () => {}).mockRejectedValueOnce(undefined);
+    const port = team.bind({ launch: vi.fn(), run: vi.fn(), close });
+    let nested: Promise<void> | undefined;
+    const off = registry.subscribe((id) => {
+      if (id === "b" && registry.get(id)?.status === "lost") nested = port.close!();
+    });
+    const first = port.close!();
+    await expect(first).rejects.toMatchObject({ errors: [undefined, failure] });
+    off();
+    expect(nested).toBe(first);
+    expect(registry.get("a")?.status).toBe("running");
+    expect(registry.get("b")?.status).toBe("lost");
+    registry.remove("b");
+    registry.register(task("b", { childSessionId: other }));
+    await port.close!();
+    await port.close!();
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(registry.get("a")?.status).toBe("lost");
+    expect(registry.get("b")?.status).toBe("running");
+  });
+
   it("AT19: reconciles only abandoned registrations after owner cleanup, without hiding the close error", async () => {
     const { registry, team } = projectionFixture();
     registry.register(task("a", { parked: true, messageSink: { send: vi.fn() } }));
@@ -925,7 +988,15 @@ describe("Agent Team coordinator exit", () => {
     const port = team.bind(owner);
     registry.register(task("a", { outputFile: undefined }));
 
+    let nested: Promise<void> | undefined;
+    const off = registry.subscribe((id) => {
+      if (id === "a" && registry.get(id)?.status === "killed") nested = owner.close!();
+    });
     const firstCloseError = await port.close!().catch((error: unknown) => error);
+    off();
+    expect(nested).toBeDefined();
+    await expect(nested).rejects.toBe(firstCloseError);
+    expect(closeOwnedRuntimes).toHaveBeenCalledOnce();
     expect(firstCloseError).toBeInstanceOf(AggregateError);
     if (!(firstCloseError instanceof AggregateError)) throw new Error("Expected aggregate close error");
     expect(firstCloseError.errors).toHaveLength(1);
@@ -951,6 +1022,27 @@ describe("Agent Team coordinator exit", () => {
     registry.register(task("a"));
     await port.close!();
     expect(close).toHaveBeenCalledTimes(2);
+    expect(registry.get("a")?.status).toBe("running");
+  });
+
+  it.each(["running", "parked"] as const)("AT20: a late %s hard-exit read cannot replace a restarted execution", async (status) => {
+    const { registry, team, transcript, readMetadata, metadata } = projectionFixture();
+    transcript.set("a", "C:\\runs/team-a/output.txt");
+    readMetadata.mockResolvedValue({ ...metadata, status });
+    const first = await team.recoverSnapshot();
+    expect(first.members).toMatchObject([{ source: "history", status: "lost", completedAt: undefined }]);
+    expect(first.tasks[0]).not.toHaveProperty("terminalEvidence");
+    expect(first.plan.complete).toBe(false);
+    expect(registry.all()).toEqual({});
+    const stale = team.recoverSnapshot();
+    registry.register(task("a"));
+    registry.remove("a");
+    await expect(stale).resolves.toMatchObject({ historyComplete: false, members: [], plan: { complete: false } });
+    const replacing = team.recoverSnapshot();
+    registry.register(task("a"));
+    await expect(replacing).resolves.toMatchObject({
+      members: [{ source: "spawned", status: "running", executionId: "run-a" }], plan: { complete: false },
+    });
     expect(registry.get("a")?.status).toBe("running");
   });
 
