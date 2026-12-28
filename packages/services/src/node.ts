@@ -385,6 +385,7 @@ import {
   runLocalCentralOperation,
 } from "./localRuntimeComposition/centralService.js";
 import { assertWindowManagementSurface, connectLocalCentralService } from "./localRuntimeComposition/windowSurface.js";
+export { connectLocalCentralService };
 export { discoverLocalCentralService, type LocalCentralService } from "./localRuntimeComposition/centralService.js";
 import { getSourceConnectionAgent, sendSourceWorktreeCommand } from "./zcode-agent/sourceSessionWrites.js";
 import { IFileService } from "./file/file.js";
@@ -617,6 +618,8 @@ const providerProvisioningSources = new WeakMap<ServiceCollection, ProviderProvi
 // RPC 发布时 Host 还会给 Task 套统计代理。清理必须绑定真实构造的对象，不能从发布的频道反查 owner。
 interface HostExecution {
   taskIndexRepo: TaskIndexRepo;
+  /** 仅引用接收原集合的 Desktop 组合，不复制启动或关闭状态。 */
+  owner?: Pick<LocalRuntimeComposition<ServiceCollection>, "services">;
   /** 仅无窗执行根延迟开放后台输入；不以是否存在窗口、路由或会话推断角色。 */
   activateRoot?: () => void;
   connectSurface?: () => Promise<() => void>;
@@ -665,6 +668,15 @@ export function createLocalRuntimeComposition<TServices extends ServiceCollectio
       activate,
       probeIdle: probeAgentHostIdle,
     });
+  }, (services) => {
+    // 修复原因（2026-12-28）：进程占位只能挡住第二次构造，挡不住两个组合接收同一集合。
+    // 首次移交就固定原组合，不能等读库或首个内部回包之后才裁决。
+    const execution = hostExecutions.get(services);
+    if (!execution?.activateRoot && !execution?.connectSurface) return;
+    if (execution.owner && execution.owner !== runtime) {
+      throw new Error("Desktop service collection already belongs to another composition");
+    }
+    execution.owner = runtime;
   });
   return runtime;
 }
@@ -2077,6 +2089,15 @@ function assembleLocalServices(services: ServiceCollection, options: LocalServic
     : rawAgentService;
   if (desktop && (!registeredAgent || registeredAgent === rawAgentService)) {
     throw new Error("Desktop owner binding must return a protected Agent service");
+  }
+  if (surface) {
+    // 修复原因（2026-12-28）：中央只读往返能成功，不代表管理面方法仍可达。只取方法，
+    // 不能用真实插件或 MCP 请求探活，否则空库冷开也会拉起控制进程。
+    for (const agent of [rawAgentService, registeredAgent]) {
+      if (typeof agent.listPlugins !== "function" || typeof agent.listMcpServerStatuses !== "function") {
+        throw new Error("Window surface requires plugin and MCP status management");
+      }
+    }
   }
   services.register(IZCodeAgentService, registeredAgent);
   if (surface) {

@@ -92,23 +92,27 @@ export function prepareLocalCentralService(
       // 复用原集合的活动代；探测本身不能进入 runWhileOpen，否则 idleRevision 永远不可用。
       const revision = services.idleRevision;
       if (revision === undefined || discoverLocalCentralService() !== service) return false;
-      return await startup.probeIdle(agent) && services.idleRevision === revision &&
+      return (await startup.probeIdle(agent)) === true && services.idleRevision === revision &&
         discoverLocalCentralService() === service;
     },
     async getWorkspaceRuntimeIdentity(target) {
       const { workspacePath, workspaceIdentity, remoteSessionId } = target;
       const workspace = { workspacePath, workspaceIdentity, remoteSessionId };
       assertLocalTarget(workspace);
-      return services.runWhileOpen(async () => {
+      const identity = await services.runWhileOpen(() => {
         if (discoverLocalCentralService() !== service) throw new Error("fault.host.draining");
-        const identity = await agent.getWorkspaceRuntimeIdentity(workspace);
-        if (discoverLocalCentralService() !== service) throw new Error("fault.host.draining");
-        return identity;
+        return agent.getWorkspaceRuntimeIdentity(workspace);
       });
+      // 修复原因（2026-12-28）：集合解除在途占用到查询返回之间也能关闭；最后一次复核必须在屏障外。
+      if (discoverLocalCentralService() !== service) throw new Error("fault.host.draining");
+      return identity;
     },
   };
   return services.runWhileOpen(async () => {
+    // 修复原因（2026-12-28）：读索引期间关停会摘除原装配。不能把失效读的成功当成可激活动作交回组合。
+    assertCurrent();
     await startup.readTaskIndex();
+    assertCurrent();
     return () => {
       assertCurrent();
       services.get(IZCodeSessionService);

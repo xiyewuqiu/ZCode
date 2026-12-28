@@ -12,7 +12,7 @@ export function assertWindowManagementSurface(management: IZCodeAgentService): v
 }
 
 /** 复用 Window Host 的 internal 连接。只有原 Host 负责 $open / $close 和端口撤销。 */
-export function connectLocalCentralService(
+export async function connectLocalCentralService(
   services: ServiceCollection,
   connection: IZCodeAgentService,
   startupDirectory: string | undefined,
@@ -22,7 +22,7 @@ export function connectLocalCentralService(
       throw new Error("fault.connection.closed");
     }
   };
-  return services.runWhileOpen(async () => {
+  const snapshot = await services.runWhileOpen(() => {
     assertCurrent();
     if (typeof connection.getStorageStartupState !== "function" ||
         typeof connection.sendConversationCommandV4 !== "function" ||
@@ -31,12 +31,14 @@ export function connectLocalCentralService(
     }
     // 修复原因（2026-12-27）：Initialize 只表示私有频道已发布，$open 仍可能失败。
     // 在同一连接号后排一次纯观察，不能用 initialize / prepareStorage 冷启 Worker 试连。
-    const snapshot = await connection.getStorageStartupState({ workspacePath: startupDirectory || process.cwd() });
-    assertCurrent();
-    if (snapshot !== null && (!snapshot || !Number.isSafeInteger(snapshot.generation) || snapshot.generation < 1 ||
-        (snapshot.state !== null && !zcodeStorageStartupStateSchema.safeParse(snapshot.state).success))) {
-      throw new Error("Invalid local execution connection response");
-    }
-    return assertCurrent;
+    return connection.getStorageStartupState({ workspacePath: startupDirectory || process.cwd() });
   });
+  // 修复原因（2026-12-28）：断链由原 RPC 拒绝；成功回包也可能跨过集合排空，交出激活动作前再验原连接。
+  assertCurrent();
+  if (snapshot !== null && (typeof snapshot !== "object" || Array.isArray(snapshot) ||
+      !Number.isSafeInteger(snapshot.generation) || snapshot.generation < 1 ||
+      (snapshot.state !== null && !zcodeStorageStartupStateSchema.safeParse(snapshot.state).success))) {
+    throw new Error("Invalid local execution connection response");
+  }
+  return assertCurrent;
 }

@@ -30,6 +30,7 @@ export function createLocalRuntimeComposition<TServices extends ServiceCollectio
   options: LocalRuntimeCompositionOptions<TServices>,
   // Node 装配层持有真实依赖。异步检查只返回同步激活动作，不能自行发布端口或改变组合状态。
   prepare?: (services: TServices) => Promise<() => void> | undefined,
+  claim?: (services: TServices) => void,
 ): LocalRuntimeComposition<TServices> {
   let state: LocalRuntimeCompositionState = "new";
   let services: TServices | undefined;
@@ -78,6 +79,9 @@ export function createLocalRuntimeComposition<TServices extends ServiceCollectio
   }
 
   function adopt(created: TServices): void {
+    // 修复原因（2026-12-28）：另一个组合可能交回原集合，甚至在本次工厂结束后才交回。
+    // 必须先确认接收权，再决定是否回收异物；拒绝借用不能顺带关闭原 owner 的集合。
+    if (created !== services) claim?.(created);
     const replacement = services && services !== created;
     if (!factoryPending || state !== "starting" || replacement || created.lifecycle !== "open" || released.has(created)) {
       // 迟到/替换不能覆盖 owner，也不能因抛错把新集合遗留给已结束的工厂。
