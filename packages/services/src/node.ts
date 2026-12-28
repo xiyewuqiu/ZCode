@@ -1328,7 +1328,10 @@ type LocalServicesOptions = ExecutionAuthority & {
   cuaOperationStateReporter?: CuaOperationStateReporter;
 };
 
-/** 只在执行 Host 初始化时创建；窗口和网络连接只挂接各自的频道。 */
+/**
+ * 修复原因（2026-12-29）：桌面无窗执行根和窗口 Host 各自调用此工厂装配服务集合；
+ * 窗口通过私有连接接入原根，renderer 重挂不重新装配。Server 和 stdio 也复用此工厂。
+ */
 export function createLocalServices(options: LocalServicesOptions): ServiceCollection {
   const services = new ServiceCollection();
   try {
