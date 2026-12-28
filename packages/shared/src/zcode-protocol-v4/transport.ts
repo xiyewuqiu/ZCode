@@ -210,6 +210,11 @@ export interface TopicFrame<S, D> {
 }
 type Timestamp = z.infer<typeof timestampSchema>;
 
+// 修复原因（2026-12-29）：三个 topic 的 logical、wire 与 candidate schema 重复构造相同错误，抽出无副作用的报告函数，保持各自原有判定与类型收窄。
+function addInvalidTopicIssue(context: z.RefinementCtx, message: string): void {
+  context.addIssue({ code: "custom", message, path: ["topic"] });
+}
+
 // state.updated 不重复携带 sessionId。只在逻辑帧边界用 topic 复核团队归属，
 // 不给增量增加身份字段，也不改变旧快照可被扩展的对象 schema。
 function hasForeignTeam(
@@ -237,7 +242,7 @@ export const conversationTopicFrameSchema = createTopicFrameSchema(
   .superRefine((frame, context) => {
     const sessionId = parseConversationTopic(frame.topic);
     if (sessionId === null) {
-      context.addIssue({ code: "custom", message: "invalid conversation topic", path: ["topic"] });
+      addInvalidTopicIssue(context, "invalid conversation topic");
       return;
     }
     const { payload } = frame;
@@ -259,14 +264,14 @@ export const conversationTopicWireFrameSchema = createTopicWireFrameSchema(
   conversationTopicFrameSchema,
 ).superRefine((wire, context) => {
   if (!wire.topic.startsWith("conversation/") || wire.topic.length === "conversation/".length) {
-    context.addIssue({ code: "custom", message: "invalid conversation topic", path: ["topic"] });
+    addInvalidTopicIssue(context, "invalid conversation topic");
   }
 });
 export type ConversationTopicWireFrame = z.infer<typeof conversationTopicWireFrameSchema>;
 export const conversationTopicWireCandidateSchema = topicWireFrameCandidateSchema.superRefine(
   (wire, context) => {
     if (!wire.topic.startsWith("conversation/") || wire.topic.length === "conversation/".length) {
-      context.addIssue({ code: "custom", message: "invalid conversation topic", path: ["topic"] });
+      addInvalidTopicIssue(context, "invalid conversation topic");
     }
   },
 );
@@ -281,7 +286,7 @@ export const sessionsIndexTopicFrameSchema = createTopicFrameSchema(
     !frame.topic.startsWith("sessions-index/") ||
     frame.topic.length === "sessions-index/".length
   ) {
-    context.addIssue({ code: "custom", message: "invalid sessions-index topic", path: ["topic"] });
+    addInvalidTopicIssue(context, "invalid sessions-index topic");
   }
 });
 export type SessionsIndexTopicFrame = z.infer<typeof sessionsIndexTopicFrameSchema>;
@@ -289,7 +294,7 @@ export const sessionsIndexTopicWireFrameSchema = createTopicWireFrameSchema(
   sessionsIndexTopicFrameSchema,
 ).superRefine((wire, context) => {
   if (!wire.topic.startsWith("sessions-index/") || wire.topic.length === "sessions-index/".length) {
-    context.addIssue({ code: "custom", message: "invalid sessions-index topic", path: ["topic"] });
+    addInvalidTopicIssue(context, "invalid sessions-index topic");
   }
 });
 export type SessionsIndexTopicWireFrame = z.infer<typeof sessionsIndexTopicWireFrameSchema>;
@@ -299,11 +304,7 @@ export const sessionsIndexTopicWireCandidateSchema = topicWireFrameCandidateSche
       !wire.topic.startsWith("sessions-index/") ||
       wire.topic.length === "sessions-index/".length
     ) {
-      context.addIssue({
-        code: "custom",
-        message: "invalid sessions-index topic",
-        path: ["topic"],
-      });
+      addInvalidTopicIssue(context, "invalid sessions-index topic");
     }
   },
 );
@@ -318,11 +319,7 @@ export const workspaceConfigTopicFrameSchema = createTopicFrameSchema(
     !frame.topic.startsWith("workspace-config/") ||
     frame.topic.length === "workspace-config/".length
   ) {
-    context.addIssue({
-      code: "custom",
-      message: "invalid workspace-config topic",
-      path: ["topic"],
-    });
+    addInvalidTopicIssue(context, "invalid workspace-config topic");
   }
 });
 export type WorkspaceConfigTopicFrame = z.infer<typeof workspaceConfigTopicFrameSchema>;
@@ -333,11 +330,7 @@ export const workspaceConfigTopicWireFrameSchema = createTopicWireFrameSchema(
     !wire.topic.startsWith("workspace-config/") ||
     wire.topic.length === "workspace-config/".length
   ) {
-    context.addIssue({
-      code: "custom",
-      message: "invalid workspace-config topic",
-      path: ["topic"],
-    });
+    addInvalidTopicIssue(context, "invalid workspace-config topic");
   }
 });
 export type WorkspaceConfigTopicWireFrame = z.infer<typeof workspaceConfigTopicWireFrameSchema>;
@@ -347,11 +340,7 @@ export const workspaceConfigTopicWireCandidateSchema = topicWireFrameCandidateSc
       !wire.topic.startsWith("workspace-config/") ||
       wire.topic.length === "workspace-config/".length
     ) {
-      context.addIssue({
-        code: "custom",
-        message: "invalid workspace-config topic",
-        path: ["topic"],
-      });
+      addInvalidTopicIssue(context, "invalid workspace-config topic");
     }
   },
 );
