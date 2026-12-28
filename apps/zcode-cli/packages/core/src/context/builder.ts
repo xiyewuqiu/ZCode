@@ -403,7 +403,7 @@ export function createContextBuilder(config: ContextBuilderConfig): ContextBuild
 export const CACHE_PREFIX_HEAD_MESSAGE_LIMIT = 2;
 
 /** 指纹口径版本；改哈希内容/顺序时必须一起升，避免新旧值混比。 */
-const CACHE_PREFIX_FINGERPRINT_VERSION = "zcode-cache-prefix-v4";
+const CACHE_PREFIX_FINGERPRINT_VERSION = "zcode-cache-prefix-v5";
 
 /** sha256 前 16 位足够做进程内比对，日志里也更短。 */
 const FINGERPRINT_HEX_LENGTH = 16;
@@ -453,6 +453,9 @@ export function computeCachePrefixFingerprint(input: CachePrefixInput): CachePre
     stableSystemTokens += estimateTokens(content);
     stableSystemCount += 1;
     hasher.update("\u0000system\u0000");
+    // 修复原因（2026-12-28）：稳定段同文但缓存作用域不同不能共用基线；标记不是正文，不计入 token。
+    hasher.update(stableStringify(message.cacheControl ?? null));
+    hasher.update("\u0000");
     hasher.update(content);
   }
   // 长度封口：避免「两段拼接 == 另一段」这类边界歧义。

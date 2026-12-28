@@ -34,6 +34,7 @@ const done: ModelResult = {
 let sessionId: ReturnType<typeof createSessionId>;
 let store: ReturnType<typeof createStore>;
 let requests: ModelRequest[];
+let providerModel: PromptSnapshot["model"];
 const respond = vi.fn<(request: ModelRequest) => Promise<ModelResult>>();
 
 /** 录制 store 加上 session entry 的读写；rewind 的分支信息用 updateSession 承接。 */
@@ -75,7 +76,8 @@ function createRuntime(
       eventStore: createTestSessionEventStore(),
       sessionStore: sessionStore as never,
       modelFactory: createTestModelFactory({
-        generateText: async (request) => {
+        generateText: async (request, { model }) => {
+          providerModel = { providerId: model.providerId, modelId: model.modelId };
           requests.push(structuredClone({ ...request, abortSignal: undefined }));
           return respond(request);
         },
@@ -168,7 +170,7 @@ describe("prompt snapshot", () => {
       expect(recorded).not.toHaveProperty("tools");
 
       // 冷恢复沿用旧 system 和缓存标记，但只按本次实际发送的工具与消息复算指纹。
-      const { runtime: cold } = await resume({ systemPrompt: "Rules v2", modelStreaming }, [
+      const { runtime: cold, cold: coldStore } = await resume({ systemPrompt: "Rules v2", modelStreaming }, [
         probeTool("Probe", "Probe v2"),
       ]);
       onTestFinished(() => cold.close());
@@ -179,14 +181,36 @@ describe("prompt snapshot", () => {
       expect(systemTexts(resumed).join("")).not.toContain("Rules v2");
       expect(toolShape(first).find((tool) => tool.name === "Probe")?.description).toBe("Probe v1");
       expect(toolShape(resumed).find((tool) => tool.name === "Probe")?.description).toBe("Probe v2");
-      const observation = lastModelCacheObservation(cold as unknown as AgentRuntimeInternal);
-      expect(observation).toMatchObject({
-        ...computeCachePrefixFingerprint({
-          model: recorded.model, messages: resumed.messages, tools: resumed.tools ?? [],
-        }),
-        cacheReadTokens: 7,
-      });
-      expect(observation).not.toHaveProperty("previousFingerprint");
+      const owner = cold as unknown as AgentRuntimeInternal;
+      const checkFreshPrefix = () => {
+        const request = requests.at(-1)!;
+        const snapshot = snapshotOf(coldStore)!;
+        expect(snapshot.model).toEqual(providerModel);
+        expect(system(request).slice(0, snapshot.system.length)).toEqual(snapshot.system);
+        expect(snapshot.system.some((message) => message.cacheControl?.ttl === "1h")).toBe(true);
+        expect(snapshot).not.toHaveProperty("tools");
+        const observation = lastModelCacheObservation(owner);
+        expect(observation).toMatchObject({
+          ...computeCachePrefixFingerprint({ model: providerModel, messages: request.messages, tools: request.tools ?? [] }),
+          cacheReadTokens: 7,
+        });
+        expect(observation).not.toHaveProperty("previousFingerprint");
+      };
+      checkFreshPrefix();
+      owner.setSessionModelSelection(createTestModelSelection("test/other-model"));
+      await cold.executeTurn("switch");
+      expect(providerModel).toEqual({ providerId: "test", modelId: "other-model" });
+      expect(recordedSystem(coldStore)).toContain("Rules v2");
+      checkFreshPrefix();
+
+      owner.config.systemPrompt = "Rules v3";
+      const compacted = await owner.compactActiveConversation(undefined, trace(), [], {});
+      expect(compacted.outcome).toBe("compacted");
+      expect(snapshotOf(coldStore)).toEqual({ cleared: true });
+      expect(lastModelCacheObservation(owner)).toBeUndefined();
+      await cold.executeTurn("after compact");
+      expect(recordedSystem(coldStore)).toContain("Rules v3");
+      checkFreshPrefix();
     },
   );
 

@@ -46,6 +46,24 @@ it("bounds cache prefix reads and counts assistant tool input in the estimated p
   expect(prefix.prefixMessageTokens).toBeGreaterThan(100);
 });
 
+it("distinguishes stable cache scopes without charging marker bytes or hashing dynamic system", () => {
+  const prefix = (scope: "global" | "org", dynamic: string) => computeCachePrefixFingerprint({
+    model: contextTestModel,
+    messages: [
+      { role: "system", content: "CLI" },
+      { role: "system", content: "rules", cacheControl: { type: "ephemeral", ttl: "1h", scope } },
+      { role: "system", content: dynamic, cacheControl: { type: "ephemeral" } },
+      { role: "user", content: "hello" },
+    ],
+    tools: [],
+  });
+  const first = prefix("org", "today");
+  expect(prefix("org", "tomorrow")).toEqual(first);
+  const other = prefix("global", "today");
+  expect(other.fingerprint).not.toBe(first.fingerprint);
+  expect(other.expectedCacheableTokens).toBe(first.expectedCacheableTokens);
+});
+
 it("keeps call IDs in the fingerprint but not in the message budget", () => {
   const prefix = (id: string, input: unknown) =>
     computeCachePrefixFingerprint({

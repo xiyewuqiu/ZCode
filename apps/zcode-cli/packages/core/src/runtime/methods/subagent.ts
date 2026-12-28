@@ -46,7 +46,7 @@ import {
   waitForChildRunEnd,
   type ChildRunEnd,
 } from "../../subagent/child-run-end.js";
-import { runningBackgroundRuntimeTasks, sameAgentTeamCoordinator } from "../../runtime-task/registry.js";
+import { registeredAgentTeamMember, runningBackgroundRuntimeTasks, sameAgentTeamCoordinator } from "../../runtime-task/registry.js";
 import { latestAnnouncedEnvironment } from "./context-refresh.js";
 import {
   extractRequiredMcpServerNames,
@@ -181,6 +181,10 @@ export function createDefaultSubagentPort(
     builtInModelSelectionOverrides: this.config.subagents?.builtInModelSelectionOverrides,
     builtInModelInheritParent: this.config.subagents?.builtInModelInheritParent,
     runtimeTaskRegistry: this.runtimeTaskRegistry,
+    // 修复原因（2026-12-28）：默认 Runner 关闭只停止仍属当前协调者、无碰撞的活跃成员，
+    // 错父、旧分支和同号重登留给各自 owner；不另立成员表，沿用 Team 的登记判据。
+    isCloseableTask: (taskId, task) =>
+      registeredAgentTeamMember(coordinator(), taskId, task, this.runtimeTaskRegistry) !== undefined,
     emitParentEvent: async (event, traceContext) => {
       if (isStaleBranchRuntimeTaskEvent(this, event)) return;
       await this.appendEvent(team.withEventFact(event), traceContext);
