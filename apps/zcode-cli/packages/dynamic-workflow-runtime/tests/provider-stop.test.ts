@@ -71,7 +71,13 @@ describe("provider stop 过界", () => {
       ).toBe(started);
     }
     expect(journal.getNode("run", "ask#1", 1)?.status).toBe("running");
-    expect(journal.getNode("run", "ask#2", 1)?.status).toBe("running");
+    // 修复原因（2026-12-28，Verify run 52251445427）：与上面的 cancels 断言同源的合法两态。
+    // stop-run 让 run 结算时，ask#2 可能还没走到 admitLive（没有节点记录），也可能已准入停在
+    // running。只有确实存在记录或已派发时才要求停在 running，不能把「尚未准入」判成失败。
+    const ask2 = journal.getNode("run", "ask#2", 1);
+    if (ask2 !== undefined || startedSites.has("ask#2")) {
+      expect(ask2?.status).toBe("running");
+    }
     const settled = driver.eventsOfType("run-settled");
     expect(settled).toEqual([
       {
