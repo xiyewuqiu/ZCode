@@ -103,5 +103,12 @@ export default defineConfig({
     // 真正 hang 住的用例（等一个永不兑现的闸门）仍会超时，只是不再被误报成「5 秒就挂」。
     testTimeout: 30_000,
     hookTimeout: 30_000,
+    // 修复原因（2026-12-28）：run 52237756536 的 CLI 套件在 context-engine-v3.test.ts 的
+    // fork worker 报 `Fatal process out of memory: Zone`（随后 Worker exited unexpectedly）。
+    // 该文件加载十余个 tree-sitter WASM 语法，V8 默认会对大函数做 TurboFan 后台优化，
+    // 编译期 Zone 内存在 CI 共享 runner 上耗尽；与 desktop-native-package-policy 探针
+    // 的 OOM 同因（该处已用 --liftoff-only 限定子进程）。只让测试 worker 走 Liftoff
+    // 基线编译，避免后台优化耗尽 Zone；不影响断言、超时或被测实现。
+    execArgv: ["--liftoff-only"],
   },
 });
