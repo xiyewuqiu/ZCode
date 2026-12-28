@@ -128,21 +128,23 @@ type ReadJsonBodyResult =
   | { ok: true; value: unknown }
   | { ok: false; status: number; error: ExternalApiError };
 
+// 修复原因（2026-12-29）：声明长度和流式计数超限应返回同一错误，复用统一的 HTTP 413 映射。
+function requestBodyTooLarge(maxBodyBytes: number): ReadJsonBodyResult {
+  const error = createExternalApiError(
+    EXTERNAL_API_ERROR_CODES.payloadTooLarge,
+    `Request body exceeds ${maxBodyBytes} bytes`,
+    { limitBytes: maxBodyBytes },
+  );
+  return { ok: false, status: responseStatusForError(error), error };
+}
+
 async function readJsonBody(
   req: IncomingMessage,
   maxBodyBytes: number,
 ): Promise<ReadJsonBodyResult> {
   const declaredLength = Number(req.headers["content-length"]);
   if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
-    return {
-      ok: false,
-      status: 413,
-      error: createExternalApiError(
-        EXTERNAL_API_ERROR_CODES.payloadTooLarge,
-        `Request body exceeds ${maxBodyBytes} bytes`,
-        { limitBytes: maxBodyBytes },
-      ),
-    };
+    return requestBodyTooLarge(maxBodyBytes);
   }
   const chunks: Buffer[] = [];
   let totalBytes = 0;
@@ -158,15 +160,7 @@ async function readJsonBody(
     if (!tooLarge) chunks.push(buffer);
   }
   if (tooLarge) {
-    return {
-      ok: false,
-      status: 413,
-      error: createExternalApiError(
-        EXTERNAL_API_ERROR_CODES.payloadTooLarge,
-        `Request body exceeds ${maxBodyBytes} bytes`,
-        { limitBytes: maxBodyBytes },
-      ),
-    };
+    return requestBodyTooLarge(maxBodyBytes);
   }
   const rawText = Buffer.concat(chunks).toString("utf8").trim();
   if (!rawText) {
