@@ -16,7 +16,7 @@ import {
   type ExternalApiHelloMessage,
   type ZCodeSessionEvent,
 } from "@zcode/shared";
-import { V4_WIRE_PROTOCOL_VERSION, type CommandAck } from "@zcode/shared/zcode-protocol-v4";
+import { V4_WIRE_PROTOCOL_VERSION, type CommandAck, type CommandEnvelope, type CommandPayloadMap } from "@zcode/shared/zcode-protocol-v4";
 import type { ZCodeAgentV4ConnectionContext } from "@zcode/services";
 import {
   createExternalApiConnectionRegistry,
@@ -95,6 +95,14 @@ const sampleEvent = {
   payload: { turnNumber: 1, input: "hello" },
 } satisfies ZCodeSessionEvent;
 
+function externalBinding({ clientId, type, sessionId, payload }: CommandEnvelope): NonNullable<CommandAck["externalBinding"]> {
+  return {
+    clientId, sessionId, type,
+    ...(type === "stop" ? { expectedForegroundExecutionId: (payload as CommandPayloadMap["stop"]).expectedForegroundExecutionId } : {}),
+    ...(type === "resolveInteraction" ? { interactionId: (payload as CommandPayloadMap["resolveInteraction"]).interactionId } : {}),
+  };
+}
+
 function createFakeService() {
   const listSessions = vi.fn(async () => [sampleSessionInfo]);
   const readSession = vi.fn(async () => sampleSnapshot);
@@ -102,9 +110,16 @@ function createFakeService() {
   const sendConversationCommandV4 = vi.fn<ExternalApiServicePort["sendConversationCommandV4"]>(
     async ({ envelope }): Promise<CommandAck> => {
       const { commandId } = envelope;
+      if (envelope.type === "resolveInteraction") {
+        const { answer } = envelope.payload as CommandPayloadMap["resolveInteraction"];
+        return {
+          commandId, status: "accepted", revisionAtDecision: 7, externalBinding: externalBinding(envelope),
+          result: { type: "resolveInteraction", resolvedBy: { clientId: envelope.clientId, optionId: answer.optionId } },
+        };
+      }
       // 文本准入必须有匹配的 inputAccepted；普通控制命令不携带这份回执。
       return {
-        commandId, status: "accepted", revisionAtDecision: 7,
+        commandId, status: "accepted", revisionAtDecision: 7, externalBinding: externalBinding(envelope),
         ...(envelope.type === "sendText" ? {
           result: { type: "inputAccepted", delivery: "queue", inputId: commandId } as const,
         } : {}),
@@ -495,9 +510,11 @@ describe("external API shared dispatcher and service handlers", () => {
 
   it("maps session lifecycle writes to v4 commands and keeps close/fork unexposed", async () => {
     const sendConversationCommandV4 = vi.fn(
-      async (params: { envelope: { commandId: string; type: string; payload: unknown } }) => {
+      async (params: { envelope: CommandEnvelope }) => {
+        const binding = externalBinding(params.envelope);
         if (params.envelope.type === "createSession") {
           return {
+            externalBinding: binding,
             commandId: params.envelope.commandId,
             status: "accepted",
             revisionAtDecision: 3,
@@ -509,6 +526,7 @@ describe("external API shared dispatcher and service handlers", () => {
           };
         }
         return {
+          externalBinding: binding,
           commandId: params.envelope.commandId,
           status: "accepted",
           revisionAtDecision: 8,
@@ -990,6 +1008,7 @@ describe("HTTP session write ownership", () => {
     }, agent);
     await expect(replacement.service.sendConversationCommandV4(command("reconnected"))).resolves.toStrictEqual({
       commandId: "reconnected", status: "accepted", revisionAtDecision: 7,
+      externalBinding: { clientId: "external:client-a", sessionId: "sess_1", type: "renameSession" },
     });
     await relay.dispose();
     await expect(web.service.sendConversationCommandV4(command("stale"))).rejects.toThrow("fault.sessionResident.readonly");
@@ -1206,9 +1225,10 @@ describe("external API scoped owner", () => {
     const { handlers, fake } = scopedFixture();
     const { call } = connect(handlers, ["sessions.write", "input.write"]);
     const result = { type: "createSession", sessionId: "sess_1" } as const;
+    const binding = { clientId: "external:client-a", sessionId: null, type: "createSession" } as const;
     const firstInput = { text: "one" };
     for (const [commandId, inputId] of [["missing", undefined], ["mismatch", "other"], ["matching", "matching"]] as const) {
-      const ack: CommandAck = { status, commandId, revisionAtDecision: 1, result: {
+      const ack: CommandAck = { status, commandId, revisionAtDecision: 1, externalBinding: binding, result: {
         ...result, ...(inputId === undefined ? {} : { input: { delivery: "startNow" as const, inputId } }),
       } };
       fake.mocks.sendConversationCommandV4.mockResolvedValueOnce(ack);
@@ -1221,12 +1241,14 @@ describe("external API scoped owner", () => {
     }
     // 空创建不要求 input.write，也不能把意料之外的输入成功回执当作本次创建结果。
     const createOnly = connect(handlers, ["sessions.write"]);
-    fake.mocks.sendConversationCommandV4.mockResolvedValueOnce({ status, commandId: "empty", revisionAtDecision: 1, result });
+    fake.mocks.sendConversationCommandV4.mockResolvedValueOnce({
+      status, commandId: "empty", revisionAtDecision: 1, externalBinding: binding, result,
+    });
     const empty = await createOnly.call("sessions/create", { commandId: "empty" });
     expect(empty).toMatchObject({ result: { status, sessionId: "sess_1" } });
     expect(empty).not.toHaveProperty("result.inputId");
     fake.mocks.sendConversationCommandV4.mockResolvedValueOnce({
-      status, commandId: "extra", revisionAtDecision: 1,
+      status, commandId: "extra", revisionAtDecision: 1, externalBinding: binding,
       result: { ...result, input: { delivery: "startNow", inputId: "extra" } },
     });
     expect(errorFrom(await createOnly.call("sessions/create", { commandId: "extra" }))).toMatchObject({
@@ -1416,7 +1438,10 @@ describe("external API scoped owner", () => {
       ["confirmed", { type: "inputAccepted", delivery: "queue", inputId: "confirmed" }],
     ];
     for (const [inputId, result] of cases) {
-      send.mockResolvedValueOnce({ status, commandId: inputId, revisionAtDecision: 1, result });
+      send.mockResolvedValueOnce({
+        status, commandId: inputId, revisionAtDecision: 1, result,
+        externalBinding: { clientId: "external:client-a", sessionId: "sess_1", type: "sendText" },
+      });
       const response = await call("input/send", { text: "once", inputId });
       if (inputId === "confirmed") {
         expect(response).toMatchObject({ type: "external-response", result: { sessionId: "sess_1", inputId, status } });
@@ -1428,6 +1453,51 @@ describe("external API scoped owner", () => {
     }
     expect(send.mock.calls.map(([params]) => params.envelope.commandId)).toEqual(cases.map(([id]) => id));
     expect(base.mocks.sendConversationCommandV4).not.toHaveBeenCalled();
+  });
+
+  it("rejects accepted and duplicate ACKs whose externalBinding is absent or belongs to another target", async () => {
+    const { handlers, fake } = scopedFixture();
+    const { call } = connect(handlers, ["sessions.write", "input.write", "approvals.respond", "commands.read"]);
+    const send = fake.mocks.sendConversationCommandV4;
+    const unknown = { code: "command_outcome_unknown" };
+    const inputAck = (binding: Record<string, unknown> | undefined): CommandAck => ({
+      commandId: "input-1", status: "accepted", revisionAtDecision: 1,
+      ...(binding ? { externalBinding: binding as never } : {}),
+      result: { type: "inputAccepted", delivery: "queue", inputId: "input-1" },
+    });
+    for (const binding of [
+      undefined,
+      { clientId: "external:other", sessionId: "sess_1", type: "sendText" },
+      { clientId: "external:client-a", sessionId: "sess_2", type: "sendText" },
+      { clientId: "external:client-a", sessionId: "sess_1", type: "renameSession" },
+    ]) {
+      send.mockResolvedValueOnce(inputAck(binding));
+      expect(errorFrom(await call("input/send", { text: "once", inputId: "input-1" }))).toMatchObject(unknown);
+    }
+    expect(await call("input/send", { text: "once", inputId: "input-1" })).toMatchObject({
+      result: { status: "accepted", inputId: "input-1" },
+    });
+    const resolved = (binding: Record<string, unknown>): CommandAck => ({
+      commandId: "approve", status: "duplicate", revisionAtDecision: 1,
+      externalBinding: binding as never,
+      result: { type: "resolveInteraction", resolvedBy: { clientId: "external:client-a", optionId: "allow_once" } },
+    });
+    for (const binding of [
+      { clientId: "external:client-a", sessionId: "sess_1", type: "resolveInteraction", interactionId: "other" },
+      { clientId: "external:other", sessionId: "sess_1", type: "resolveInteraction", interactionId: "perm_1" },
+      { clientId: "external:client-a", sessionId: "sess_1", type: "sendText", interactionId: "perm_1" },
+    ]) {
+      send.mockResolvedValueOnce(resolved(binding));
+      expect(errorFrom(await call("approvals/respond", {
+        sessionId: "sess_1", interactionId: "perm_1", commandId: "approve", answer: { optionId: "allow_once" },
+      }))).toMatchObject(unknown);
+    }
+    send.mockResolvedValueOnce(resolved({
+      clientId: "external:client-a", sessionId: "sess_1", type: "resolveInteraction", interactionId: "perm_1",
+    }));
+    expect(await call("approvals/respond", {
+      sessionId: "sess_1", interactionId: "perm_1", commandId: "approve", answer: { optionId: "allow_once" },
+    })).toMatchObject({ result: { status: "duplicate" } });
   });
 
   it("uses owner snapshot revision, strictly maps queue commands and filters pending interactions", async () => {
@@ -1719,6 +1789,7 @@ describe("external API scoped owner", () => {
     const key = { sessionId: "sess_1", commandId: "lost" };
     const ack: CommandAck = {
       commandId: key.commandId, status: "accepted", revisionAtDecision: 8,
+      externalBinding: { clientId: "external:client-a", sessionId: "sess_1", type: "sendText" },
       result: { type: "inputAccepted", inputId: key.commandId, delivery: "queue" },
     };
     const match = { key, result: ack };
@@ -1756,13 +1827,16 @@ describe("external API scoped owner", () => {
     expect(query).toHaveBeenCalledTimes(mismatches.length + 3);
     for (const [params] of query.mock.calls) expect(params.commands).toEqual([key]);
     const createKey = { commandId: "create", sessionId: null };
+    const createBinding = { clientId: "external:client-a", sessionId: null, type: "createSession" } as const;
     for (const result of [
       { type: "inputAccepted", delivery: "queue", inputId: createKey.commandId },
       { type: "createSession", sessionId: " sess_1" },
       { type: "createSession", sessionId: "sess_1", input: { delivery: "queue", inputId: "other" } },
       { type: "createSession", sessionId: "sess_1" },
     ] as const) {
-      query.mockResolvedValueOnce({ results: [{ key: createKey, result: { ...ack, commandId: createKey.commandId, result } }] });
+      query.mockResolvedValueOnce({ results: [{ key: createKey, result: {
+        ...ack, commandId: createKey.commandId, externalBinding: createBinding, result,
+      } }] });
       const expected = result.type === "createSession" && result.sessionId === "sess_1" && !("input" in result)
         ? { commandId: "create", status: "accepted", sessionId: "sess_1" }
         : { commandId: "create", status: "unknown" };
@@ -1782,6 +1856,9 @@ describe("external API scoped owner", () => {
     const query = scoped.queryConversationCommandsV4;
     const receipt = (clientId: string, optionId: string): CommandAck => ({
       commandId: key.commandId, status, revisionAtDecision: 8,
+      externalBinding: {
+        clientId: "external:client-a", sessionId: key.sessionId, type: "resolveInteraction", interactionId: "perm_1",
+      },
       result: { type: "resolveInteraction", resolvedBy: { clientId, optionId } },
     });
     // 修复原因（2026-12-27）：直接回执有原选项可核验；查账只有原键，不能认领其他客户端或越权模式的裁决。

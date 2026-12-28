@@ -194,11 +194,21 @@ function confirmedReceipt(
 
   const direct = "type" in key ? key : undefined;
   const success = ack.status === "accepted" || ack.status === "duplicate";
-  const { result } = ack;
+  const { result, externalBinding: binding } = ack;
+  // 修复原因（2026-12-28）：同号甚至空 result 都可能来自另一条控制或派生命令，不能用请求反填回执。
+  if (success && !binding) return false;
+  if (binding) {
+    if (binding.clientId !== key.clientId || binding.sessionId !== sessionId ||
+        (direct && binding.type !== direct.type)) return false;
+    if (direct?.type === "stop" && binding.expectedForegroundExecutionId !==
+        (direct.payload as CommandPayloadMap["stop"]).expectedForegroundExecutionId) return false;
+    if (direct?.type === "resolveInteraction" && binding.interactionId !==
+        (direct.payload as CommandPayloadMap["resolveInteraction"]).interactionId) return false;
+    if (binding.type !== "createSession" && binding.type !== "sendText" &&
+        binding.type !== "resolveInteraction" && !isOrdinaryExternalControl(binding.type)) return false;
+  }
   if (!result) {
-    // 修复原因（2026-12-27）：CommandInbox 的普通控制命令允许 accepted/duplicate 不携带 result；
-    // 只有创建和输入需要结果证明，不能把无结果的控制 ACK 错判成丢失副作用。
-    return !success || (direct !== undefined && sessionId !== null && isOrdinaryExternalControl(direct.type));
+    return !success || (binding !== undefined && isOrdinaryExternalControl(binding.type));
   }
   switch (result.type) {
     case "createSession": {
@@ -210,7 +220,7 @@ function confirmedReceipt(
         Boolean(create.firstInput) === Boolean(result.input);
     }
     case "inputAccepted":
-      return success && sessionId !== null && (!direct || direct.type === "sendText") && result.inputId === commandId;
+      return success && binding?.type === "sendText" && result.inputId === commandId;
     case "inputDisposition":
       // 重启丢弃可以是普通输入、首输入或排队压缩的确定失败，不是新的一次准入。
       return ack.status === "failed" && (!direct || direct.type === "sendText" || direct.type === "compact" ||
@@ -218,7 +228,8 @@ function confirmedReceipt(
     case "resolveInteraction": {
       // 修复原因（2026-12-27）：同键查账也可能返回内部客户端的交互裁决，不能借用其身份或模式切换结果。
       const { clientId, optionId } = result.resolvedBy;
-      if (!success || sessionId === null || clientId !== key.clientId || permissionGrantMode(optionId) ||
+      if (!success || binding?.type !== "resolveInteraction" || !externalApiIdSchema.safeParse(binding.interactionId).success ||
+          clientId !== key.clientId || permissionGrantMode(optionId) ||
           (optionId !== undefined && !externalApiIdSchema.safeParse(optionId).success)) return false;
       if (!direct) return true; // 查询只有原键和握手身份，不能推断第一次提交的选项。
       return direct.type === "resolveInteraction" &&
@@ -248,7 +259,6 @@ function isOrdinaryExternalControl(type: CommandEnvelope["type"]): boolean {
     case "deleteQueueItem":
     case "sendQueuedNow":
     case "setAutoDrain":
-    case "resolveInteraction":
       return true;
     default:
       return false;
