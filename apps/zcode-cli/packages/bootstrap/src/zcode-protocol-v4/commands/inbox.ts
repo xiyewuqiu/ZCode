@@ -31,6 +31,11 @@ export type GuardDecision =
 export type PersistentCommandAck = CommandAck & { requestIdentity?: string };
 type PersistentLookup = (key: CommandKey) => Promise<PersistentCommandAck | null> | PersistentCommandAck | null;
 
+// 修复原因（2026-12-29）：旧 RPC 暂停与 V4 停止必须竞争同一前台控制位，不能分开拼键。
+function foregroundGateKey(bucket: string, executionId: string | undefined): string {
+  return JSON.stringify([bucket, "stop", executionId]);
+}
+
 // 控制不能等持锁的输入。同一交互、后台工作或前台执行则必须共用目标 gate，
 // 否则慢查账会让旧停止越过恢复，或让同一审核的撤销和提交倒序。
 function admissionKey(envelope: CommandEnvelope, bucket: string): string {
@@ -38,7 +43,7 @@ function admissionKey(envelope: CommandEnvelope, bucket: string): string {
   switch (type) {
     case "stop":
       // 只用原意图排位。捕获钩子可重入，先调用它会让同一执行的后到命令抢跑。
-      return JSON.stringify([bucket, "stop", (payload as CommandPayloadMap["stop"]).expectedForegroundExecutionId]);
+      return foregroundGateKey(bucket, (payload as CommandPayloadMap["stop"]).expectedForegroundExecutionId);
     case "stopSubagent":
       return JSON.stringify([bucket, "background", (payload as CommandPayloadMap["stopSubagent"]).taskId]);
     case "resumeWorkflowRun":
@@ -459,7 +464,7 @@ export class CommandInbox {
     const final = Promise.withResolvers<LegacyOutcome>();
     active.set(key, { legacy: true, requestIdentity: identity, final: final.promise });
     const release = await this.sessionGates.acquire(pauseTarget
-      ? JSON.stringify([bucket, "stop", pauseTarget.foregroundExecutionId]) : bucket);
+      ? foregroundGateKey(bucket, pauseTarget.foregroundExecutionId) : bucket);
     let outcome: LegacyOutcome;
     try {
       if (this.stopping(sessionId)) outcome = stopping;

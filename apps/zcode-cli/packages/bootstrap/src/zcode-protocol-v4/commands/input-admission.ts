@@ -152,26 +152,16 @@ export function resolveSubmittedExecutionState(
     record.app.runtime?.getSessionModelSelection?.() ?? record.restoredModelSelection;
   let modelSelection = resolveModelSelectionAtAdmission(sessionSelection, payload);
   if (!modelSelection) {
-    const entrySelection = sessionSelection
-      ? undefined
-      : parseProviderQualifiedModelSelection(record.app.getModel());
-    if (!sessionSelection && !entrySelection) {
+    const fallback = sessionSelection || parseProviderQualifiedModelSelection(record.app.getModel());
+    if (!fallback) {
       throw new Error(`Session model must be provider-qualified: ${record.app.getModel()}`);
     }
-    // 修复原因：getThoughtLevel() 是 Active Model 的 effective 展示事实。把它补回
-    // canonical intent 会把 Config 默认值伪装成显式 pin；旧发送端只能固定 Session
-    // 已经持有的稀疏 Selection，不能在 admission 时重新解释它。
-    modelSelection = sessionSelection
-      ? {
-          providerId: sessionSelection.providerId,
-          modelId: sessionSelection.modelId,
-          ...(sessionSelection.options ? { options: { ...sessionSelection.options } } : {}),
-        }
-      : {
-          providerId: entrySelection!.providerId,
-          modelId: entrySelection!.modelId,
-          ...(entrySelection!.options ? { options: { ...entrySelection!.options } } : {}),
-        };
+    // 修复原因（2026-12-29）：两种来源都只复制已有的稀疏选项，不能用 getThoughtLevel() 把生效默认值写成显式选择。
+    modelSelection = {
+      providerId: fallback.providerId,
+      modelId: fallback.modelId,
+      ...(fallback.options ? { options: { ...fallback.options } } : {}),
+    };
   }
   const current = resolveExecutionState({
     mode: record.app.getMode?.(),

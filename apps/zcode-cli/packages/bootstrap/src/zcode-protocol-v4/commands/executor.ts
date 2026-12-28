@@ -2,7 +2,7 @@
 //
 // 所有外部命令都由同一个 Inbox 准入；唯一内部提升由该 Inbox 的 promoteQueuedInput 持有原 gate。
 import type { CommandEnvelope, CommandResult } from "@zcode/shared/zcode-protocol-v4";
-import { isCommandTargetCurrent } from "./inbox.js";
+import { isCommandTargetCurrent, queueItemIdForCommand } from "./inbox.js";
 import { V4CommandNoopError } from "../v4-gateway.js";
 import { NATIVE_HANDLERS } from "./handlers/index.js";
 import type { V4CommandCoreHost } from "./types.js";
@@ -109,7 +109,8 @@ export function commandAdmissionOf(envelope: CommandEnvelope): V4CommandAdmissio
     (envelope as V4AdmittedCommandEnvelope).__v4Admission ?? {
       admissionSeq: 0,
       admittedAt: Date.now(),
-      queueItemId: `queue_${envelope.commandId}`,
+      // 修复原因（2026-12-29）：未注入准入信息时也要与 Inbox 和持久查账使用同一队列项键。
+      queueItemId: queueItemIdForCommand(envelope.commandId),
     }
   );
 }
