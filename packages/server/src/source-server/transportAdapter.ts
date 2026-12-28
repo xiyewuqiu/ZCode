@@ -135,7 +135,10 @@ export function readServerCommandResult(
   return readLastJsonLine(result.stdout);
 }
 
-export type SourceServerFileTransfer = Pick<IRemoteBackend, "exec" | "upload">;
+export type SourceServerFileTransfer = Pick<IRemoteBackend, "exec" | "upload"> & {
+  /** 原 ingress 与在线 owner 的合并信号；转交结果时仍须复核，不按 target 重新查找。 */
+  readonly signal: AbortSignal;
+};
 
 export interface SourceServerTransportAdapter {
   readonly kind: "ssh" | "wsl" | "docker";
@@ -394,6 +397,7 @@ class BackendSourceServerTransportAdapter implements SourceServerTransportAdapte
       operationSignal.throwIfAborted();
     };
     return {
+      signal,
       exec: async (command, callerSignal) => {
         const commandSignal = callerSignal ? AbortSignal.any([callerSignal, signal]) : signal;
         assertCurrent(commandSignal);

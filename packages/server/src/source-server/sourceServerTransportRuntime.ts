@@ -1,4 +1,4 @@
-import { Duplex } from "node:stream";
+import { Duplex, finished as watchStreamEnd } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { destroyStdioStream, type StdioStream } from "@zcode/server/remote/backend.js";
 import { createCloseEventController, resolveRemoteExitCode } from "@zcode/server/remote/closeEvent.js";
@@ -70,30 +70,50 @@ export function bindCommandLifetime(stream: StdioStream, signal: AbortSignal): S
   }
   const close = createCloseEventController();
   let subscription: { dispose(): void } | undefined;
+  // 修复原因（2026-12-28）：SSH exit 和子进程 exit 都可早于 HOME 尾块。只有退出成功且
+  // 两路输出正常 EOF 才能交付成功；期间断线、管道早关和迟到 exit 必须走同一个结算点。
+  const outputs = new Set([stream.stdout, stream.stderr]);
+  const failureCode = resolveRemoteExitCode(undefined, undefined);
+  let pendingOutputs = outputs.size;
+  let exited = false;
   let finished = false;
-  const finish = (code: number) => {
+  const finish = (code: number, destroy = false) => {
     if (finished) return;
     finished = true;
     signal.removeEventListener("abort", cancel);
     subscription?.dispose();
+    // destroy 可能同步重入 close；先封口再回收，最后通知等待者。
+    if (destroy) destroyStdioStream(stream);
     close.fire(code);
   };
-  // 修复原因（2026-12-27）：exit 可早于订阅，补发成功码时原代可能已失权；管道错误也不能留下永久等待。
-  const failureCode = resolveRemoteExitCode(undefined, undefined);
-  const cancel = () => {
-    if (finished) return;
-    finish(failureCode);
-    destroyStdioStream(stream);
+  const cancel = () => finish(failureCode, true);
+  const complete = () => {
+    if (exited && pendingOutputs === 0) finish(0);
   };
   signal.addEventListener("abort", cancel, { once: true });
-  for (const pipe of new Set([stream.stdin, stream.stdout, stream.stderr])) {
-    pipe.once("error", cancel);
+  stream.stdin.on("error", cancel);
+  for (const output of outputs) {
+    // SSH 的 stdin/stdout 可为同一 Duplex，不能等本地可写端 finish。
+    watchStreamEnd(output, { writable: false }, (error) => {
+      if (error) return cancel();
+      pendingOutputs -= 1;
+      complete();
+    });
   }
-  subscription = stream.onClose(finish);
+  subscription = stream.onClose((code) => {
+    if (code !== 0) return finish(code);
+    exited = true;
+    complete();
+  });
   if (finished) subscription.dispose();
   return {
     ...stream,
-    onClose: (listener) => close.event((code) => listener(code === 0 && signal.aborted ? failureCode : code)),
+    onClose: (listener) => {
+      const waiter = close.event((code) => listener(code === 0 && signal.aborted ? failureCode : code));
+      // 目录解析先订阅 data；mkdir/chmod 只等退出。不能在交付前吞掉 HOME，也不能让空管道等不到 EOF。
+      if (!finished) for (const output of outputs) output.resume();
+      return waiter;
+    },
   };
 }
 
