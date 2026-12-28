@@ -194,14 +194,14 @@ const attachController: WebSessionAttachController | undefined = sessionLink
     })
   : undefined;
 attachController?.onDidChange((change) => {
-  if (change.phase === "ready" && attachController.attachment) {
-    attached = attachController.attachment;
+  // 修复原因（2026-12-28）：ready 通知先于 connect 返回，旧代关闭也可迟到。只让本次
+  // 尝试发布新挂接；事件只更新已交付的同代只读状态，不能代替 SessionLease 补帧。
+  if (!current || !attached || change.generation !== attached.generation) return;
+  if (change.phase === "ready" && isCurrentAttachment()) {
     render();
-  } else if (change.phase === "offline") {
-    attached = attachController.attachment ?? attached;
-    current = undefined;
-    if (recovery !== "manual") recovery = "automatic";
-    render("remote.status.offline");
+  } else if (change.phase === "offline" && change.previous === "ready" &&
+      attachController.phase === "offline" && attachController.attachment === attached) {
+    disconnect("remote.status.offline");
   }
 });
 
@@ -333,9 +333,15 @@ async function connect(): Promise<void> {
   const { signal } = attempt;
   render("remote.status.connecting");
   try {
-    if (sessionLink) {
-      const next = await attachController!.connect();
+    if (attachController) {
+      const next = await (attached ? attachController.reconnect() : attachController.connect());
       if (current !== attempt) return;
+      // 修复原因（2026-12-28）：SDK ready 到页面接管之间也会断线，不能用已撤销的
+      // replayable 代理解锁旧投影。沿用原 pane，由共享投影按已应用水位重新订阅。
+      if (next.signal.aborted || attachController.phase !== "ready" ||
+          attachController.attachment !== next || (attached && next.generation <= attached.generation)) {
+        return disconnect("remote.status.offline");
+      }
       attached = next;
       return render();
     }
@@ -378,7 +384,8 @@ async function connect(): Promise<void> {
     }
     // SDK 在释放监听之前先进入 closing；不能等原生 close 才封住审批和旧代理。
     const closing = connection.onDidChangeState((event) => {
-      if (current !== attempt || event.generation !== generation || event.state !== "closing") return;
+      if (current !== attempt || event.generation !== generation ||
+          (event.state !== "closing" && event.state !== "closed")) return;
       disconnect(attached ? "remote.status.offline" : "remote.status.failed");
     });
     signal.addEventListener("abort", () => closing.dispose(), { once: true });
