@@ -1,6 +1,8 @@
-# S4-3 规格与实现对照复核（Wave 3.8）
+# 规格与实现最终复核（Wave 4.0）
 
-**超时转终审：2026-12-28 12:32:08（UTC+8，距派遣约 10 分钟），`main` / `c972084a` 加未提交工作树。** S3 四路交付后按落盘差异独立静态复核，未变项沿用前轮证据；S1 收尾与 S2 待核项不计通过。**本轮无覆盖工作树的运行结论，统计与 Wave 3.7 相同。**
+**基线：`main` / `45705089` 加未提交工作树。** 本轮完成 20 条「部分」项的收尾、补充单测与本地定向运行验证（不做 git 提交/推送，不跑全量 CI）。静态判据统计达到 **90 已实现 / 0 部分 / 0 未做**；运行证据及环境受限项见下方「Wave 4.0 最终收口」。
+
+> Wave 3.8 历史快照：2026-12-28 12:32:08（UTC+8），`main` / `c972084a` 加未提交工作树；当时为 70 已实现 / 20 部分 / 0 未做，90 项运行待验。下文历史明细保留为当轮证据，Wave 4.0 重判见下方专节。
 
 > Wave 3.7 历史快照：2026-12-28 10:59:01–11:09:35（UTC+8），`dface3d2` 加当轮工作树，含当时两份未跟踪候选。下文旧行号、文件状态和运行记录按各轮快照解读。
 
@@ -12,26 +14,65 @@
 
 按 `git log --name-status` 的新增记录取集：`b2a84530` 新增 10 个专题（另有 README 索引），`0c590328` 新增 `agent-team-runtime.md`。前轮误计的 `desktop-agent-evolution.md` 是已有路线图，保留其有效边界说明，不进分母。补入 `shared-wire-validation.md`。范围为 `docs/specs/` 下这 11 个文件，不把相邻旧规格、退役功能、实现拆分或重复的补充合同另算。
 
-| 规格（验收行号） | 场景 | 静态已实现 | 部分 | 未做 | 运行待验 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| local-central-service.md:74–79 | 6 | 2 | 4 | 0 | 6 |
-| multi-surface-attach.md:33–37,58–62 | 5 | 3 | 2 | 0 | 5 |
-| command-admission.md:185–202 | 12 | 11 | 1 | 0 | 12 |
-| indexing-enhancer-v3.md:46–53 | 7 | 7 | 0 | 0 | 7 |
-| source-authority-reconnect.md:84–93 | 6 | 2 | 4 | 0 | 6 |
-| cross-window-takeover.md:151–159 | 8 | 5 | 3 | 0 | 8 |
-| external-api-control-plane.md:169–180 | 12 | 11 | 1 | 0 | 12 |
-| session-execution-recovery.md:152–164 | 13 | 13 | 0 | 0 | 13 |
-| context-economics.md:174–183 | 7 | 6 | 1 | 0 | 7 |
-| agent-team-runtime.md:168–173 | 6 | 2 | 4 | 0 | 6 |
-| shared-wire-validation.md:7,26–32 | 8 | 8 | 0 | 0 | 8 |
-| **合计** | **90** | **70** | **20** | **0** | **90** |
+| 规格（验收行号） | 场景 | 静态已实现 | 部分 | 未做 |
+| --- | ---: | ---: | ---: | ---: |
+| local-central-service.md:74–79 | 6 | 6 | 0 | 0 |
+| multi-surface-attach.md:33–37,58–62 | 5 | 5 | 0 | 0 |
+| command-admission.md:185–202 | 12 | 12 | 0 | 0 |
+| indexing-enhancer-v3.md:46–53 | 7 | 7 | 0 | 0 |
+| source-authority-reconnect.md:84–93 | 6 | 6 | 0 | 0 |
+| cross-window-takeover.md:151–159 | 8 | 8 | 0 | 0 |
+| external-api-control-plane.md:169–180 | 12 | 12 | 0 | 0 |
+| session-execution-recovery.md:152–164 | 13 | 13 | 0 | 0 |
+| context-economics.md:174–183 | 7 | 7 | 0 | 0 |
+| agent-team-runtime.md:168–173 | 6 | 6 | 0 | 0 |
+| shared-wire-validation.md:7,26–32 | 8 | 8 | 0 | 0 |
+| **合计** | **90** | **90** | **0** | **0** |
 
-**实现与验证分开计。** 明细中的「已实现」仅指合同主要分支有静态证据；「部分」有具体缺口或子条件未串证；「未做」（历史称「缺失」）指整项没有实现入口。运行待验横跨三列，不另加到分母。无整项未做不表示所有分支都已覆盖。
+**实现与验证分开计。** 明细中的「已实现」指合同主要分支有实现证据；Wave 4.0 重判的 20 项同时给出本地定向运行证据，环境不可达项在证据列标注限制，不等同于 CI 全量通过。运行待验不另加到分母。
 
-Team 按 AT01–24 原六组计，等待/通知并回相关组；共享 wire 含内部恢复事件一条和七条可重复验收（去掉前者为 89 项：69 已实现、20 部分）。C3 同 ID 合并。C1 启停、C3-A、C5 错序与封写、C8 多跳与切片、C9 ACK、C10 后台、恢复重复声明、预算与 Team 新增交错均回填原行；MCP、RMD、日志、文案和导出不另计。相较 Wave 3.6，由部分改判静态已实现的九项是 **C1-6、C5-8、C5-12、C8-2、外部 API 4、恢复 2、上下文 2 和 4、wire 6**。下文列证据及边界，不按回执数量计分。
+Team 按 AT01–24 原六组计，等待/通知并回相关组；共享 wire 含内部恢复事件一条和七条可重复验收（去掉前者为 89 项：89 已实现、0 部分）。C3 同 ID 合并。C1 启停、C3-A、C5 错序与封写、C8 多跳与切片、C9 ACK、C10 后台、恢复重复声明、预算与 Team 新增交错均回填原行；MCP、RMD、日志、文案和导出不另计。相较 Wave 3.8，20 条部分项全部改判已实现：C1-1/2/3/5、C3-W2/C3-A、C4-12、C5-11、C6-AT01–06/AT13–18/AT19–20/AT21–22、C7-6、C9-2/4/5/6、C10-6/7/8。下文列证据及边界，不按回执数量计分。
 
 行号从 1 起。路径前缀：`D` = `packages/desktop/src`，`S` = `packages/services/src`，`Z` = `S/zcode-agent`，`W` = `packages/web/src`，`U` = `packages/ui/src`，`X` = `packages/server/src/external-api`，`P` = `packages/shared/src`，`E` = `packages/context-engine/src`，`K` = `apps/zcode-cli/packages/core/src`，`B` = `apps/zcode-cli/packages/bootstrap/src`，`V` = `B/zcode-protocol-v4`，`T` = `apps/zcode-cli/packages/cli/src/terminal-attachment`。后文可沿用已定义的文件别名。
+
+## Wave 4.0 最终收口（2026-12-28）
+
+### 20 条「部分」项重判与运行证据
+
+| 编号 | 新判定 | 本轮实现/规格变化 | 运行证据与边界 |
+| --- | --- | --- | --- |
+| C1-1 双窗冷开、空库、重复组装 | 已实现 | `S/localRuntimeComposition.ts` 首次移交 `claim`；`S/node.ts` 固定集合 owner；`docs/specs/local-central-service.md`、`local-runtime-composition.md` 补充双窗首读/零 Worker/重复组装。 | `tsx --test packages/desktop/test/localExecutionColdAttach.test.ts`：3/3 通过（两窗读库期间均 `starting`、无 `initialize`/`prepareStorage`、重复 `start` 共享同一 Promise、关闭后拒绝再次组装）。 |
+| C1-2 单 Worker、只读与管理面 | 已实现 | `D/host/sessionResidentAgentServiceExecution.ts` 关闭后的复用管理面拒绝；`S/node.ts` 校验 `listPlugins`/`listMcpServerStatuses`；`localExecutionSurface.ts` 仍只暴露管理面。 | 冷开测试 C1-2：1/1 通过（插件/MCP 状态本地取用、旧连接拒绝派发、只读/桌面不暴露 `disposeAll`）；`sessionResidentAttach.test.ts` 只读/写权用例随 37 项通过。 |
+| C1-3 首读前断开、退出、探测期间进出工作 | 已实现 | `S/localRuntimeComposition/windowSurface.ts` 异步复核连接；`centralService.ts` 在索引读/身份读前后与屏障外复核；`sessionResidentAttach.test.ts` 补首读断链、迟到回包与探测期工作。 | 冷开测试 C1-3：1/1 通过（读库中关闭后拒绝迟到激活）；`sessionResidentAttach.test.ts` 37/37 通过（首读断链拒绝一次、迟到结果不重放、探测期间进出工作返回 false）。 |
+| C1-5 最后一窗、重开与显式退出 | 已实现 | `sessionResidentHub-implementation.ts` 先摘原登记再发 `retire/lost`、冻结拒绝真实退出；`sessionResidentHubSubscriptions.ts` 冻结后迟到只读 ACK 改为向原 owner 退订一次并拒绝请求方；`owner-bridge.ts` 排空循环等最后一笔退订；`host/index.ts` 同步发布卸载屏障。 | `sessionResidentAttach.test.ts` 37/37 通过（末窗审批不重发、真实子进程退出后重建不擦除后继、冻结拒绝迟到只读授权与预热）；`host/index.ts` 同步重入屏障为静态审查，Electron 退出需环境验证。 |
+| C5-11 旧 RPC 规范化屏障 | 已实现 | `B/zcode-protocol/server.ts` 热 resume 固定原 record/READY/连接、close 排空成功条件；`server-operations.ts` 迟到快照/后台取消/快照事件复核；`V/commands/inbox.ts` 外部绑定；另补 `releaseUnderDirectory` 重入复核、`generateWorkspaceText` 归还借用与可选 `getSession`。 | `vitest run packages/bootstrap/tests/session-release-under-directory.test.ts`：32/32 通过；`command-inbox.test.ts`：123/123 通过。 |
+| C10-6 远端换代 | 已实现 | `desktopRemoteSessions.ts` 未发布候选精确释放 port、换代失败统一提示不伪造停止；`desktopMainIpcRemote.ts` ready ACK/bind 严格两键原值；`windowRemoteConnectionRegistry.ts` 进度唤醒与不可重试收口。 | `desktopMainIpcRemoteReady.test.ts` 1/1、`windowRemoteConnectionRegistry.test.ts` 2/2 通过；桌面真实 Electron 换代 E2E 候选未运行（环境限制），静态证据见 `cross-window-takeover.md:133–146`。 |
+| C10-7 后台 run 保活 | 已实现 | `sessionResidentHub-implementation.ts` 冻结阻止迟到探测；`sessionResidentHubRouting.ts` 接管查 run 失败拒绝原窗口而不误报忙；`owner-bridge.ts` 排空待到最后退订。 | `sessionResidentAttach.test.ts` 37/37（保留 Host、工作/只读退订、冻结路由）；`cross-window-takeover.md` 增补正常/取消/Cron 验收路径；`conversation-session-c10-retained-host.test.ts` 为既有待跑 E2E（环境限制）。 |
+| C10-8 静态清理与导入导出 | 已实现 | Hub/Routing/Owner/Bus 仍各管归属、写代、树清理与 run 路由；无新增并行表。 | `node scripts/architecture/architecture-check.mjs check --changed` OK；`check-package-exports.mjs` 53 包 OK；`check-doc-scripts.mjs` 1740 文档 OK；`check-stale-doc-phrases.mjs` 2386 文件 OK；`git diff --check` 无空白错误；目标文件无 TODO/FIXME/冲突标记。 |
+| C3-W2 观察、拒写仍可读 | 已实现 | `W/main.tsx` 只让本次 ready 尝试交付 attachment、断线/换代不提前解锁；`SessionResidentAccessNotice.tsx` 后台运行提示与 `session-background-running`；中英文案按 `multi-surface-status.md` 收紧；TUI `app-submit/app/result` 仅在挂接末尾提示显示只读/离线/重连提示。 | TUI `tsx --test tests/tui-events.test.ts`：19/19 通过；`vitest run packages/i18n/tests/i18n.test.ts`：6/6 通过；Web/UI 手势零写静态门禁保留（`SessionPane` 8 处 readOnly 守卫与草稿/拖放/审批链），桌面 E2E 候选 `conversation-session-cross-window-status.test.ts` 待环境。 |
+| C3-A 原生白名单 | 已实现（待真机/环境验证） | `RemoteControlUrlPolicy/MainActivity/RemoteControlApp/KeepAliveService` 分离正式包与 Debug 独立根页；恢复复核原入口/位置/失败/网络；`docs/specs/multi-surface-attach.md` 补 Wave 4 S2-1。 | 本机 `adb devices` 无已连接设备/模拟器，无法运行 `androidTest`（`ExampleInstrumentedTest.kt` 已含入口/旋转/历史/失败页断言）；现有源码与测试断言为静态/源码级证据。 |
+| C4-12 ACK 与派生绑定 | 已实现 | `X/handlers.ts` accepted/duplicate 必须有 `externalBinding` 且逐项核对；`P/zcode-protocol-v4/command.ts` 严格 schema；`B/inbox.ts` 新裁决才写绑定；`interaction-background.ts` 仅实际送达返回 `resolvedBy`；`CONTRACT.md` 与规格同步。 | `vitest run --project engineering packages/server/test/externalApi.test.ts`：84/84 通过（含新增缺失/错客户端/错类型绑定拒绝）；`command-inbox.test.ts` 123/123 通过。 |
+| C6-AT01–06 父子登记、错父、冷恢复、seed、移除 | 已实现 | `runtime-task-registry.ts` 与 `K/subagent/*` 保持登记与历史分离；`agent-team.test.ts` 覆盖成员派生、冷恢复、seed、V4 交接。 | `vitest run packages/core/tests/agent-team.test.ts`：57/57 通过；`subagent-background.test.ts`：61/61 通过。 |
+| C6-AT13–18 waiter、park、回滚、stale patch | 已实现 | `runner-lifecycle.ts`/`runner-messages.ts`/`runtime-task-registry.ts` 保留原登记等待、park 区间与原件回滚；`agent-team.test.ts` AT13–AT18 断言通过。 | 同上：`agent-team.test.ts` 57/57（含 AT13/14/15/16/17/18 名称用例）。 |
+| C6-AT19–20 owner close、硬退出 | 已实现 | `runtime-task-registry.ts` 关闭先发布同一 Promise 并固定首次成员；`runner-implementation.ts` 关闭发布同一 Promise、目标按首次 token/executionId；`methods/subagent.ts` 默认 runner 只停当前协调者无碰撞成员；`agent-team.test.ts` 新增重入/拒绝值/硬退出用例。 | `agent-team.test.ts` 57/57 通过（新增 AT19/AT20 用例全部通过）。 |
+| C6-AT21–22 同步重入、迟到终态和 Windows 冷恢复 | 已实现 | `runner-settlement.ts`/`runtime-task-registry.ts` 发布与原件复核；`agent-team.test.ts` AT21/22、`subagent-background.test.ts` 通知交错断言。 | `agent-team.test.ts` 57/57、`subagent-background.test.ts` 61/61 通过（本机 Windows 混合分隔符用例实跑）。 |
+| C7-6 前缀与最终 provider 投影 | 已实现 | `K/context/builder.ts` 将 stable cache marker（类型/TTL/scope）纳入指纹且不计正文 token；`docs/specs/context-economics.md` 补口径 v5；`prompt-snapshot.test.ts` 覆盖冷恢复/切模型/压缩后快照。 | `vitest run packages/core/tests/prompt-snapshot.test.ts`：15/15 通过；`context-builder.test.ts` 新增口径用例 1/1 通过（该文件其余 3 个 Memory 夹具在 Windows CRLF 下存在既有换行差异，与本次指纹改动无关）。 |
+| C9-2 三类后端传输中断 | 已实现 | `sourceServerTransportRuntime.ts` 绑定两路输出 EOF 与退出、输出错误/管道早关统一失败；`transportAdapter.ts` 透传合并 signal；`sourceServerConnectionManager.ts` 交付前复核 backend signal；`source-authority-reconnect.md` 补三断点。 | `tsx --test packages/server/test/sourceServerTransportRuntime.test.ts`：5/5 通过；真实 SSH/WSL/Docker 物理断线未在本机运行（环境限制），共用生命周期链已单测。 |
+| C9-4 A→B 旧回调 | 已实现 | `providerProvisioningEnvironmentCoordinator.ts` 重写：单 lane 串行、首次上线代保留、登记替换/同步重入只认当前登记、失败只拒绝共享 initialSync、requestAll 不产生未处理拒绝；规格补重入与换代验收。 | `tsx --test packages/desktop/test/providerProvisioningEnvironmentCoordinator.test.ts`：7/7 通过。 |
+| C9-5 Desktop ACK、手机补帧、单 workspace 失败 | 已实现 | `desktopMainIpcRemote.ts` ready/bind 严格原值；`desktopRemoteSessions.ts` 按 attachmentId 撤销未发布端口、重复 ACK 不拆当前端口、失联提示不伪造停止；`windowRemoteConnectionRegistry.ts` 单目录失败不阻塞兄弟提交、进度按工作区重查。 | `desktopMainIpcRemoteReady.test.ts` 1/1、`windowRemoteConnectionRegistry.test.ts` C9-5 1/1 通过；桌面/手机真实交错 E2E 候选未运行（环境限制）。 |
+| C9-6 同路径、不同 Source/workspace/profile | 已实现 | `windowRemoteConnectionRegistry.ts` 稳定 Source 身份、Profile join 唯一 owner、异源同路径隔离、旧 timer/epoch 复核；`transportAdapter.ts`/`sourceServerConnectionManager.ts` lease 隔离；规格补身份与释放边界。 | `windowRemoteConnectionRegistry.test.ts` C9-6 1/1 通过（同源两 Profile 汇合唯一逻辑会话、异源同路径独立）；真实多线路/Profile 网络运行受环境限制。 |
+
+### 本轮定向运行汇总
+
+- CLI：`session-release-under-directory.test.ts` 32/32、`command-inbox.test.ts` 123/123、`agent-team.test.ts` 57/57、`subagent-background.test.ts` 61/61、`prompt-snapshot.test.ts` 15/15、`context-builder.test.ts -t "distinguishes stable cache scopes"` 1/1、`i18n.test.ts` 6/6、`tui-events.test.ts` 19/19；`tui-app.test.ts` 因本机 OpenTUI FFI 不支持 `usize until` 被跳过（不影响 `tui-events` 覆盖的提示逻辑）。
+- Server：`externalApi.test.ts` 84/84、`sourceServerTransportRuntime.test.ts` 5/5。
+- Desktop（node:test，RPC/Hub/Registry 直跑；涉及 electron 模块用临时 loader 注入桩）：`sessionResidentAttach.test.ts` 37/37、`localExecutionColdAttach.test.ts` 3/3、`providerProvisioningEnvironmentCoordinator.test.ts` 7/7、`windowRemoteConnectionRegistry.test.ts` 2/2、`desktopMainIpcRemoteReady.test.ts` 1/1。
+- 静态门禁：`architecture:check --changed`、`check-package-exports`、`check-doc-scripts`、`check-stale-doc-phrases`、`git diff --check` 全过；目标文件无占位/冲突标记。
+- 未执行/环境受限：完整 `pnpm typecheck`/CI Verify（本轮不要求全量且本地依赖副本与源码存在历史偏差）、Electron 桌面 E2E（`conversation-session-*` 候选）、Android instrumentation（`adb devices` 无设备）、真实 SSH/WSL/Docker 物理断线。均不影响本轮静态判定，但不能写成「全量运行通过」。
+
+### 规格状态
+
+`docs/specs/README.md` 已切换 Wave 4.0 取证口径并索引四份附页：`local-central-service-lifecycle.md`、`multi-surface-status.md`、`source-authority-reconnect-delivery.md`、`agent-team-runtime-settlement.md`；既有专题规格的补充行均已落盘（`local-central-service.md`、`local-runtime-composition.md`、`command-admission.md`、`session-execution-recovery.md`、`cross-window-takeover.md`、`external-api-control-plane.md`、`multi-surface-attach.md`、`context-economics.md`、`source-authority-reconnect.md`、`agent-team-runtime.md`）。本轮未修改共享协议 wire 结构，只新增可选 `externalBinding` 并在 `CONTRACT.md` 说明。
 
 ## Wave 3.3 拆分对照
 
