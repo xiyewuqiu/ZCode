@@ -4301,8 +4301,9 @@ const zhCN: Record<string, string> = {
   "settings.mcp.form.editDescription": "修改当前 MCP 配置，保存后返回列表。",
   "settings.mcp.form.jsonParseError": "JSON 解析失败",
   "settings.mcp.form.jsonMultipleServers": "JSON 模式暂时只支持一次编辑一个 MCP server",
-  "settings.mcp.form.jsonInvalidServerConfig": "JSON 内容不是有效的 MCP server 配置对象",
-  "settings.mcp.form.jsonMissingServerName": "JSON 模式需要提供 server 名称",
+  // 修复原因（2026-12-29）：这两条校验提示中的 server 指表单里的服务器，并非 JSON 字段名。
+  "settings.mcp.form.jsonInvalidServerConfig": "JSON 内容不是有效的 MCP 服务器配置对象",
+  "settings.mcp.form.jsonMissingServerName": "JSON 模式需要提供服务器名称",
   "settings.mcp.form.envOptional": "环境变量（可选）",
   "settings.mcp.form.headersOptional": "请求头（可选）",
   "settings.mcp.form.mode.form": "表单",

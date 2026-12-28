@@ -252,11 +252,12 @@ ${slashCommands}
         more: (count) => `还有 ${count} 个文件`,
       },
       mcp: {
-        empty: "未配置 MCP server。",
+        // 修复原因（2026-12-29）：侧栏统计的是服务器数量，空状态和计数标签沿用 /mcp 摘要的“服务器”。
+        empty: "未配置 MCP 服务器。",
         loadFailed: "无法获取 MCP 状态。",
         loading: "正在加载 MCP 状态...",
         more: (count) => `还有 ${count} 个`,
-        servers: "服务",
+        servers: "服务器",
         status: {
           connected: "已连接",
           connecting: "连接中",
@@ -318,7 +319,8 @@ ${slashCommands}
       ready: "就绪。",
       recoveringStream: "正在恢复中断的模型流...",
       retryingStream: "正在重试模型流...",
-      sessionResumed: "Session 已恢复。",
+      // 修复原因（2026-12-29）：恢复状态和 /resume 摘要都指同一会话，不混用英文 Session。
+      sessionResumed: "会话已恢复。",
       targetChanged: (action) => `目标 ${action}。`,
       thinking: "思考中...",
       toolCompleted: (toolName) => `工具 ${toolName} 已完成。`,

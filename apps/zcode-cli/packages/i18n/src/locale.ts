@@ -14,7 +14,8 @@ export interface LocaleDetectionInput {
 }
 
 export function isSupportedLocale(value: string | undefined): value is SupportedLocale {
-  return value === "en-US" || value === "zh-CN";
+  // 修复原因（2026-12-29）：与 /locale 共用支持清单，避免新增语言时漏改校验分支。
+  return SUPPORTED_LOCALES.some((locale) => locale === value);
 }
 
 export function isUiLocale(value: string | undefined): value is UiLocale {
