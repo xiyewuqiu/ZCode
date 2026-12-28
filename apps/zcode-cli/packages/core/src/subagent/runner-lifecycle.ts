@@ -395,42 +395,7 @@ export function createSubagentLifecycle(
     request.sessionId,
     agentId,
   );
-  const metadataFile = join(agentOutputDir, "metadata.json");
-  const outputFile = join(agentOutputDir, "output.txt");
-  const taskOutputFile = join(agentOutputDir, "task.output");
-  const runTraceContext = createChildTraceContext(request.trace, {
-    sessionId: request.sessionId,
-    turnId: request.turnId,
-    attributes: {
-      agentId,
-      agentType: request.agentType,
-      parentToolCallId: request.parentToolCallId,
-    },
-  });
-  const childTraceContext = createChildTraceContext(runTraceContext, {
-    sessionId: childSessionId,
-    rootSessionId: runTraceContext.rootSessionId ?? request.sessionId,
-    turnId: request.turnId,
-    attributes: {
-      agentId,
-      agentType: request.agentType,
-      parentSessionId: request.sessionId,
-      parentToolCallId: request.parentToolCallId,
-    },
-  });
-
-  return {
-    agentId,
-    executionId: crypto.randomUUID(),
-    childSessionId,
-    metadataFile,
-    outputFile,
-    taskOutputFile,
-    profile,
-    startedAt,
-    runTraceContext,
-    childTraceContext,
-  };
+  return buildSubagentLifecycle(request, profile, { agentId, childSessionId, startedAt, agentOutputDir, resumed: false });
 }
 
 export function createSubagentLifecycleFromTask(
@@ -448,6 +413,19 @@ export function createSubagentLifecycleFromTask(
   const agentOutputDir = originalOutput
     ? dirname(originalOutput)
     : join(resolveAgentOutputRootDir(options.outputRootDir), request.sessionId, agentId);
+  return buildSubagentLifecycle(request, profile, { agentId, childSessionId, startedAt, agentOutputDir, resumed: true });
+}
+
+// 修复原因（2026-12-29）：新建与续接各自选择身份和目录，产物路径及父子 trace 共用一处；新建不写 resumed 字段。
+function buildSubagentLifecycle(
+  request: SubagentRunRequest,
+  profile: AgentProfile,
+  input: Pick<SubagentLifecycle, "agentId" | "childSessionId" | "startedAt"> & {
+    agentOutputDir: string;
+    resumed: boolean;
+  },
+): SubagentLifecycle {
+  const { agentId, childSessionId, startedAt, agentOutputDir, resumed } = input;
   const metadataFile = join(agentOutputDir, "metadata.json");
   const outputFile = join(agentOutputDir, "output.txt");
   const taskOutputFile = join(agentOutputDir, "task.output");
@@ -458,7 +436,7 @@ export function createSubagentLifecycleFromTask(
       agentId,
       agentType: request.agentType,
       parentToolCallId: request.parentToolCallId,
-      resumed: true,
+      ...(resumed ? { resumed: true } : {}),
     },
   });
   const childTraceContext = createChildTraceContext(runTraceContext, {
@@ -470,7 +448,7 @@ export function createSubagentLifecycleFromTask(
       agentType: request.agentType,
       parentSessionId: request.sessionId,
       parentToolCallId: request.parentToolCallId,
-      resumed: true,
+      ...(resumed ? { resumed: true } : {}),
     },
   });
 

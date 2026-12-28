@@ -40,6 +40,9 @@ import {
 
 export * from "../runtime-task/registry.js";
 
+const EXECUTION_NOT_OWNED_MESSAGE = "Subagent execution no longer belongs to this coordinator";
+const RECOVERY_SCOPE_CHANGED_MESSAGE = "Agent team scope changed during recovery";
+
 type HistoryStore = Pick<SessionStorePort, "getSession" | "messages">;
 interface AgentTeamSources {
   readonly registry: Pick<RuntimeTaskRegistry, "all" | "get" | "hasAgentTeamConflict" | "subscribe" |
@@ -311,7 +314,7 @@ export class RuntimeAgentTeam {
 
   requireActiveMember(request: MemberExecution): RegisteredAgentTeamMember {
     const member = this.activeMember(request);
-    if (!member) throw new Error("Subagent execution no longer belongs to this coordinator");
+    if (!member) throw new Error(EXECUTION_NOT_OWNED_MESSAGE);
     return member;
   }
 
@@ -325,7 +328,7 @@ export class RuntimeAgentTeam {
         if (task?.type !== "local_agent" ||
             (task.childSessionId !== execution.sessionId && task.executionId !== execution.executionId)) return;
       }
-      if (!this.activeMember(execution)) lost.abort(new Error("Subagent execution no longer belongs to this coordinator"));
+      if (!this.activeMember(execution)) lost.abort(new Error(EXECUTION_NOT_OWNED_MESSAGE));
     };
     check();
     const unsubscribe = lost.signal.aborted ? undefined : registry.subscribe?.(check);
@@ -345,7 +348,7 @@ export class RuntimeAgentTeam {
       if (!sameAgentTeamCoordinator(this.sources.coordinator(), coordinator) ||
           this.sources.transcript() !== transcript || transcript.size !== indexed.size ||
           (id !== undefined && transcript.get(id) !== indexed.get(id))) {
-        throw new Error("Agent team scope changed during recovery");
+        throw new Error(RECOVERY_SCOPE_CHANGED_MESSAGE);
       }
     };
     // 仅在此次 IO 期间观察原登记表。两次 get 都为空，不代表期间没有注册、结算又撤销的新一代。
@@ -383,7 +386,7 @@ export class RuntimeAgentTeam {
       }
       // ReadonlyMap 的 owner 仍可原地替换早先读过的路径。最后一次复验到投影之间不能有 await。
       for (const [id, path] of indexed) {
-        if (transcript.get(id) !== path) throw new Error("Agent team scope changed during recovery");
+        if (transcript.get(id) !== path) throw new Error(RECOVERY_SCOPE_CHANGED_MESSAGE);
         if (active?.get(id) === null) continue;
         const current = registry.get(id);
         if (changed.has(id) || (current?.restoredFromRunMetadata && current.outputFile !== path)) {
@@ -538,7 +541,7 @@ async function activeDelegations(store: HistoryStore, coordinator: AgentTeamCoor
   const parent = await store.getSession(coordinator.sessionId);
   if (!parent || parent.id !== coordinator.sessionId || parent.time.deleted !== undefined ||
       (parent.revert?.branchGeneration ?? 0) !== coordinator.branchGeneration ||
-      !belongsToWorkspace(coordinator, parent)) throw new Error("Agent team scope changed during recovery");
+      !belongsToWorkspace(coordinator, parent)) throw new Error(RECOVERY_SCOPE_CHANGED_MESSAGE);
   // SendMessage 的旧索引覆盖全部 transcript；不能把被 rewind 的委派重新盖上当前分支代。
   const messages = await store.messages({ sessionID: parent.id });
   const active = new Set(selectActiveConversationBranch(messages, {

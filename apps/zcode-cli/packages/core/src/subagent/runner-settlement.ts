@@ -359,7 +359,7 @@ export async function finalizeBackgroundStopped(
     await writeStoppedAgentArtifacts(stopped.previousTask, () =>
       registry.agentTeamRegistration?.(stopped.task.taskId) === stopped.registration &&
       registry.get(stopped.task.taskId)?.executionId === stopped.task.executionId &&
-      registry.get(stopped.task.taskId)?.status === "killed");
+      registry.get(stopped.task.taskId)?.status === BACKGROUND_AGENT_STOPPED_STATE.registryStatus);
   } catch (error) {
     // killed 已提交；产物写入失败不能阻断结束事件，否则后续 Stop 被拒后胶囊永久残留。
     // 先完成取消和终态发布，再向调用方报告原始文件错误。
@@ -375,7 +375,7 @@ export async function finalizeBackgroundStopped(
   // killed 已提交，通知没能入队也不能阻断终态投影，否则胶囊会残留不可停止的 running 行；最后再报告。
   const current = registry.get(stopped.task.taskId);
   const committed = registry.agentTeamRegistration?.(stopped.task.taskId) === stopped.registration &&
-      current?.executionId === stopped.task.executionId && current?.status === "killed"
+      current?.executionId === stopped.task.executionId && current?.status === BACKGROUND_AGENT_STOPPED_STATE.registryStatus
     ? current
     : stopped.task;
   await emitTerminalEvents(
@@ -397,6 +397,29 @@ export async function finalizeBackgroundStopped(
   return committed;
 }
 
+// 修复原因（2026-12-29）：正常收尾和 Stop 共用终态投影，显式清除 parked；状态和工具调用号仍由各入口决定。
+function backgroundCompletionPayload(
+  task: RuntimeTaskSnapshot,
+  toolCallId: string,
+  status: RuntimeTaskSnapshot["status"],
+) {
+  return {
+    taskId: task.taskId,
+    toolCallId,
+    toolName: "Agent",
+    taskKind: "subagent",
+    childSessionId: task.childSessionId,
+    cancellable: false,
+    parked: false,
+    description: task.description,
+    status,
+    startedAt: task.startedAt,
+    completedAt: task.completedAt ?? new Date(),
+    ...(task.outputFile ? { outputPath: task.outputFile } : {}),
+    terminalId: task.taskId,
+  };
+}
+
 async function emitBackgroundTaskCompletedEvent(
   options: ExploreSubagentPortOptions,
   request: SubagentRunRequest,
@@ -409,22 +432,7 @@ async function emitBackgroundTaskCompletedEvent(
     SessionEventType.BackgroundTaskCompleted,
     request,
     traceContext,
-    {
-      taskId: task.taskId,
-      toolCallId: String(request.parentToolCallId),
-      toolName: "Agent",
-      taskKind: "subagent",
-      childSessionId: task.childSessionId,
-      cancellable: false,
-      // 事件合并时忽略缺席的字段：从 parked 进入终态时不显式带 false，投影里会留下 parked: true。
-      parked: false,
-      description: task.description,
-      status: task.status,
-      startedAt: task.startedAt,
-      completedAt: task.completedAt ?? new Date(),
-      ...(task.outputFile ? { outputPath: task.outputFile } : {}),
-      terminalId: task.taskId,
-    },
+    backgroundCompletionPayload(task, String(request.parentToolCallId), task.status),
   );
 }
 
@@ -437,22 +445,11 @@ async function emitRuntimeTaskBackgroundCompletedEvent(
   const event = createSessionEvent(
     SessionEventType.BackgroundTaskCompleted,
     task.parentSessionId,
-    {
-      taskId: task.taskId,
-      toolCallId: String(task.parentToolCallId ?? task.taskId),
-      toolName: "Agent",
-      taskKind: "subagent",
-      childSessionId: task.childSessionId,
-      cancellable: false,
-      // 与 emitBackgroundTaskCompletedEvent 相同：显式带 false，不留下运行中的 parked。
-      parked: false,
-      description: task.description,
-      status: BACKGROUND_AGENT_STOPPED_STATE.backgroundEventStatus,
-      startedAt: task.startedAt,
-      completedAt: task.completedAt ?? new Date(),
-      ...(task.outputFile ? { outputPath: task.outputFile } : {}),
-      terminalId: task.taskId,
-    },
+    backgroundCompletionPayload(
+      task,
+      String(task.parentToolCallId ?? task.taskId),
+      BACKGROUND_AGENT_STOPPED_STATE.backgroundEventStatus,
+    ),
     {
       turnId: task.turnId,
       traceId: traceContext.traceId,
@@ -509,7 +506,7 @@ export function enqueueBackgroundNotification(
       module: "core.subagent",
       taskId,
     });
-    return notification.status === "killed" ? stoppedFailure() : undefined;
+    return notification.status === BACKGROUND_AGENT_STOPPED_STATE.notificationStatus ? stoppedFailure() : undefined;
   }
 
   const task = registry.get(taskId);
@@ -559,7 +556,7 @@ export function enqueueBackgroundNotification(
       module: "core.subagent",
       taskId,
     });
-    return notification.status === "killed" ? stoppedFailure(error) : { error };
+    return notification.status === BACKGROUND_AGENT_STOPPED_STATE.notificationStatus ? stoppedFailure(error) : { error };
   }
 
   // 中间通知不占用终态通知：运行结束时同一个 task-id 还要再通知一次。
