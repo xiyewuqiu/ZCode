@@ -110,6 +110,15 @@ test("attachment observations update the transcript and detach on unmount", { sk
       publish({ response: "", mode: "plan", restoredMessages: [{ role: "agent", content: "live answer" }] });
     });
     await view.renderOnce();
+    // 修复原因（2026-12-28）：agent 正文走 opentui 的 markdown 渲染节点，其首帧绘制是异步的；
+    // 只做一次 renderOnce 后同步 captureCharFrame 会在 CI 上读到尚未绘制的空 transcript
+    // （Verify run 52243676074 失败）。有界轮询到文本出现，断言本身不变。
+    const deadline = Date.now() + 2_000;
+    while (!/live answer/.test(view.captureCharFrame())) {
+      if (Date.now() > deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await view.renderOnce();
+    }
     assert.match(view.captureCharFrame(), /live answer/);
   } finally {
     await act(async () => { view.renderer.destroy(); });
