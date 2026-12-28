@@ -2,6 +2,7 @@ import { Duplex, finished as watchStreamEnd } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import { destroyStdioStream, type StdioStream } from "@zcode/server/remote/backend.js";
 import { createCloseEventController, resolveRemoteExitCode } from "@zcode/server/remote/closeEvent.js";
+import { quotePosixShellArg } from "@zcode/server/remote/posixShell.js";
 
 export interface RemoteExecResult {
   exitCode: number;
@@ -9,8 +10,9 @@ export interface RemoteExecResult {
   stderr: string;
 }
 
+// 修复原因（2026-12-29）：保留传输入口，命令参数与各后端共用同一套 POSIX 单引号转义规则。
 export function quoteShellArg(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
+  return quotePosixShellArg(value);
 }
 
 export function throwIfAborted(signal?: AbortSignal): void {

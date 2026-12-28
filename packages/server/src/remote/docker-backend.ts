@@ -23,6 +23,7 @@ import {
   normalizeRemotePlatform,
   resolveRemotePlatform,
 } from "@zcode/server/remote/detectEnv.js";
+import { quotePosixShellArg } from "@zcode/server/remote/posixShell.js";
 
 interface ResolvedDockerInfo {
   containerName: string;
@@ -30,10 +31,6 @@ interface ResolvedDockerInfo {
 }
 
 const DOCKER_EXEC_MAX_BUFFER = 8 * 1024 * 1024;
-
-function quotePosixShellArg(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
-}
 
 function normalizeDockerOutput(raw: string): string {
   return raw.replace(/\r/g, "");

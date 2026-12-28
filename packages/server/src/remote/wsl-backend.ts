@@ -20,6 +20,7 @@ import {
   normalizeRemotePlatform,
   resolveRemotePlatform,
 } from "@zcode/server/remote/detectEnv.js";
+import { quotePosixShellArg } from "@zcode/server/remote/posixShell.js";
 import {
   createWslExecError,
   isWSLAvailable,
@@ -61,10 +62,6 @@ const WSL_IDENTITY_COMMAND_ARGS = [
   "-c",
   `printf '%s\\n' '${WSL_IDENTITY_SENTINEL}' "$WSL_DISTRO_NAME" "$(id -un)" "$HOME"`,
 ];
-
-function quotePosixShellArg(value: string): string {
-  return `'${value.replaceAll("'", `'"'"'`)}'`;
-}
 
 function decodeWslOutput(buffer: Buffer): string {
   if (buffer.length === 0) {
