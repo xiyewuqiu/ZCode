@@ -330,12 +330,14 @@ async function connect(): Promise<void> {
   recovery = "automatic";
   const attempt = new AbortController();
   current = attempt;
+  // 修复原因（2026-12-29）：连接尝试在多个异步边界重复检查当前引用；集中纯同步判定，保留每个边界原有的时序门禁。
+  const isStaleAttempt = (): boolean => current !== attempt;
   const { signal } = attempt;
   render("remote.status.connecting");
   try {
     if (attachController) {
       const next = await (attached ? attachController.reconnect() : attachController.connect());
-      if (current !== attempt) return;
+      if (isStaleAttempt()) return;
       // 修复原因（2026-12-28）：SDK ready 到页面接管之间也会断线，不能用已撤销的
       // replayable 代理解锁旧投影。沿用原 pane，由共享投影按已应用水位重新订阅。
       if (next.signal.aborted || attachController.phase !== "ready" ||
@@ -384,7 +386,7 @@ async function connect(): Promise<void> {
     }
     // SDK 在释放监听之前先进入 closing；不能等原生 close 才封住审批和旧代理。
     const closing = connection.onDidChangeState((event) => {
-      if (current !== attempt || event.generation !== generation ||
+      if (isStaleAttempt() || event.generation !== generation ||
           (event.state !== "closing" && event.state !== "closed")) return;
       disconnect(attached ? "remote.status.offline" : "remote.status.failed");
     });
@@ -426,9 +428,9 @@ async function connect(): Promise<void> {
     // 注册表同步发布会唤醒旧树。将它和 Root 的新 props 放在同一次提交，避免旧弹窗抢先解锁。
     // 不给 Root 换 key：选择与草稿属于逻辑目标，重订阅/水位修复属于共享投影。
     flushSync(() => {
-      if (current !== attempt) return;
+      if (isStaleAttempt()) return;
       bindWebAttachment(next);
-      if (current !== attempt) return;
+      if (isStaleAttempt()) return;
       if (access.current !== connection) throw new Error("fault.connection.staleWorkspace");
       attached = { ...next, generation };
       render();
