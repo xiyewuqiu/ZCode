@@ -83,10 +83,13 @@ physical disconnect
 
 1. 同一 target 保留 backend，A 的 token/转发/开流被挂起，B 启动后释放 A：A 的 ingress、binding 和迟到 stream 全部拒绝或回收；B 可完成 server-info、capability 和 WS；不同 target 不受影响。
 2. SSH、WSL、Docker 分别在目录解析、开流、首块上传后断线：A 不再送字节、进度或成功；旧命令等待者收到一次失败；同 Source 新 generation 可以重新传输。
+   - 三种线路各跑三个断点（2026-12-28，待运行）：① 扣住 `printf %s "$HOME"` 的 stdout 尾部，先送 exit 0，不送 EOF；② 扣住 `exec` 的开流返回；③ 上传多块文件，在首次正进度回调内同步断开。SSH 触发底层 disconnect，WSL、Docker 关闭当前 Source WS 使 Manager 撤销在线代；另测仅取消单次调用，不影响同代 sibling。SSH 上传分别覆盖 SFTP 和已降级的 exec 通道。
+   - `A 断开 → 原 ingress 或在线代 signal 撤销 → 未交付的开流请求拒绝 / 已交付命令 onClose 非零一次 → B 重新认证 → 放行 A 的返回、尾块、重复 error/close 和成功`。每个场景并挂一个旧命令，核对早订阅和撤销后订阅各只收一次失败；迟到流只回收一次，不把开流拒绝再当成已交付命令失败。记录断开时的写入字节与进度次数，放行后均不增长；A 不再创建目录或写文件，B 独立读取完整 HOME 并上传成功。另在 Adapter 成功与 Manager 交付之间撤销原 ingress，Manager 也不得返回成功。
 3. 认证后的 `server-info.serverId` 为空或与已绑定 Source 不同：拒绝当前 ingress，不落盘、不发布、不改投其它 Source。
 4. A workspace 已换到 B generation，旧 A session、旧 attachment、旧 ACK、旧 file transfer 和旧 provisioning 回调均不能影响 B。
    - Desktop provisioning：同一 Environment 的 A 同步未结束时用相同登记号替换为 B，重复调用 A 的 `dispose`，再分别放行 A 的成功或失败。旧回调不得摘 B、推进完成代或发布结果；现有 lane 的同一 drain 交给当前登记，只有 B 的实际结果能结算这次同步。若已无登记则停止，不重建登记。当前登记首连失败仍拒绝发布，后续变更失败仍只记结果。
    - 首连与尾随交错：A 正在等待 `environment-online`，同号 B 替换 A 并共享 `initialSync`，再触发 `requestAll` 或 `retry`。无论 A 迟到成功还是失败，B 必须先接管未完成的首连代；B 首连失败时两者的 `initialSync` 都拒绝，不得放行桌面 attachment。B 首连成功后才按最新尾随代执行普通同步，尾随失败只记结果；显式 `retry` 在首连失败后仍可独立执行其已请求的代，不把原失败改为成功。
+   - 重入与换代（2026-12-28，待运行）：`A.execute 同步重入登记 B / 请求变更 → A 晚到成功或失败 → 原 drain 只选当前登记 → B 首连 → 最新尾随`，最大并发执行数为一。另在 A 的普通同步中撤掉最后登记，换新会话号登记 B，随即触发变更或重试；B 先执行本次重新上线代，不能沿用 A 的触发类型。首连拒绝只交给等待发布的 `initialSync`，只发通知的 `requestAll` 不产生未处理拒绝；A 的重试不为不同 Source 的 B 再起同步。完成回调与下一次请求在同轮微任务交错时，新触发不得因复用已结束的 drain 而丢失。
 5. Desktop ACK 延迟、手机 replayable 补帧延迟和某一个 workspace 准备失败互不冒充；成功 sibling 不回滚，失败项独立重试。
    - C9-5 交错（2026-12-28，待验）：记录 A 的实际桌面 attachment，在持有 B 的真实 ready ACK 时把 A 的 attachmentId 配上 B 的 sessionId 送给原 Main 监听器；再分别只给 B 的 sessionId 或 attachmentId 加一个前导或尾随空格（四种变体）。两键均须按原值精确匹配，不能修剪后代签；以上回执均不得发布 B 的换代事件或消耗待确认项。仅放行完整的 B ACK 后，A → B 通知恰好一次，迟到的 A 字节不增加原输入的模型请求次数。
    - 手机独立核验：同一 B 上先扣住桌面 ACK，手机按自身已应用水位恢复；再反向扣住手机缺口，桌面 ACK 仍可独立结算，手机缺口不得越过，补齐或快照后不重复应用。上述桌面实验不代表手机真实链路已验，模拟窄屏也不算。

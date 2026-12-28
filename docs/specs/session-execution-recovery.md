@@ -165,6 +165,8 @@ checkpoint boundary 只有在下列条件都成立时才是 `verified`：
 
 ## 7. 与 C5 写准入的交接
 
+旧 `session/resume` 是显式生命周期请求，不是恢复失败后的自动重试。按[旧 RPC 屏障](./command-admission.md#8-验收场景)固定规范化目标；关闭排空时登记表暂时缺席不代表可冷启动。迟到的热恢复或快照失效只返回冲突，不再调用激活、模型、工具或输入派发，也不代替用户确认未知副作用。
+
 ```text
 server 固定真实目标 → CommandInbox 原键查账 ── 命中 → 回放，不激活
                                       └─ 未命中 → 冷 rename/delete 复用原 opening 和 READY

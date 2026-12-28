@@ -198,7 +198,9 @@ Host CAS 明确 stale     → 仅当 ACK commandId/type 匹配时，用 revision
 11. **旧 RPC 屏障**：旧写、resume、stop、close 和后台取消按旧 schema 的同一规范化 sessionId 登记请求、检查交接与删除。带首尾空白的旧 stop/close 在等待期间换代，不停止或关闭后继实例。V4 opaque ID 不作此转换。
    - 旧写是会产生 accepted/执行事实的命令，必须通过 `handleLegacyCommand` 复用原 `CommandInbox` gate、in-flight 和 settled；不得另建旧 RPC 队列。
    - `resume`、`stop`、`close` 和后台取消是生命周期/运行时控制，不伪造 V4 accepted，不排到待解除的普通写后面，也不把控制请求塞进普通写的 Inbox gate。它们先由 server 固定规范化目标并登记同一请求/交接屏障，再分别交给生命周期 owner 或当前 runtime owner：resume 由生命周期 owner 负责激活与恢复；stop 使用收包时捕获的前台执行目标，只解除该原代；close 由生命周期 owner 先封新准入、再按原代收尾并排空投影；后台取消只调用原 record 的后台任务 owner。
-   - 控制请求可以等待 owner 的安全收尾结果，但不能等待普通写先完成后才取得控制权；收尾期间的新普通写由生命周期/InBox stopping guard 拒绝，旧控制回执也不得清理或复活后继代。上述差异是优先级屏障，不是第二个 accepted authority、队列或状态表。
+   - 控制请求可以等待 owner 的安全收尾结果，但不能等待普通写先完成后才取得控制权；收尾期间的新普通写由生命周期/Inbox stopping guard 拒绝，旧控制回执也不得清理或复活后继代。上述差异是优先级屏障，不是第二个 accepted authority、队列或状态表。
+   - 组合验收（2026-12-28）：带空白的热 `resume` 在删除预检期间遇原实例消失或替换，返回 conflict，不得转为冷恢复；`resume` 到达时若已 stopping，即使登记表已摘除、预检结束时关闭已完成，也不能激活。正常冷请求仍可共用生命周期的首次激活。快照读取结束时复核本次激活的 record、READY 和连接，失效只拒绝旧响应，不拆当前实例。
+   - 排空顺序：旧写已占 Inbox → 同会话 `close` 直接封写并关闭原执行 → 投影释放、原执行收尾及 Inbox 排空 → 归还原预留 → 原连接且无后继才回 `closed:true`。排空异常不得签成功或提前归还预留；中途换接仍完成原清理，但旧请求只回 `closed:false`。旧写或后台取消的异步结果不能向已关闭或同号替换的实例广播 `state.updated`。
 12. **阻止编辑与未决输入**：普通 edit 已落父输入后回滚被阻止，handler 取消原输入，gateway 只解该输入的 live pin，保留父 `blocked` 回执，不重复取消；改发侧聊被阻止时不碰父账本。非空准入回执必须匹配原命令、队列项、客户端和准入序号；错配或执行端明确 `fault.command.outcomeUnknown` 时不得代为取消或重投。网关关闭或会话封写后迟到的 pending 不重建投影。
    - 侧聊（含 edit 改发）复现：Inbox 给父命令分配序号 N → child 持久创建 → 替代 Host 只将 `intent.order.admissionSeq` 改为 N + 1。handler 在确认首输入前以原 `admission.admissionSeq` 严格比对；错序只回已提交的 child（`accepted` + `fault.command.outcomeUnknown`，不含 `input`），不启动、不取消。原键查账与重试只复用这次裁决，不能再落账。N 相等才继续复核原父、子实例并投递 Core。
    - 迟到投影复现：延迟持久输入返回 → 分别封写目标会话或关闭网关 → 送达 `admitPendingInput`。原先没有 publisher 的目标不得新增 publisher 或原始序列状态；同一未关闭网关的其他未封写会话仍能正常发布。

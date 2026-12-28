@@ -155,6 +155,7 @@ Context builder 负责 prompt section 组装，model request 负责最终 provid
 - 日期、环境、memory 和其他动态公告留在独立 dynamic system/meta-user 段，使用默认 ephemeral，不进入 stable prefix fingerprint。
 - fingerprint 必须在媒体路径、能力投影、tools 和最终 messages 确定后计算，绑定本次实际执行的 provider/model identity；streaming 与 non-streaming 共用同一结果。
 - fingerprint 只纳入 stable system、provider-visible tools 和规定数量的首部非-system messages；动态段和整个长历史不得意外进入指纹。
+- 修复原因（2026-12-28）：同一 system 正文的缓存作用域不同，不能沿用原命中比较。稳定段的缓存标记（类型、TTL、scope）参与指纹但不增加正文 token；动态 system 的正文和标记均不参与。仅升级进程内指纹口径，不改快照格式。
 - prompt snapshot 只保存合法的 system 原文与 cache marker，不保存 tools。有效 snapshot 按 provider/model identity 复用；坏记录整份拒绝，不能截去坏段再拼接。
 - compact 成功提交后清除旧 snapshot；冷恢复、模型升级和 compact 后重建不得无意义地改写已经发送的稳定 system 字节。
 
@@ -180,6 +181,7 @@ Context builder 负责 prompt section 组装，model request 负责最终 provid
 5. explicit invalid token budget 不会放开 guard；explicit zero 仍受 byte guard 约束；artifact 只给模型受控 preview。
 6. stable system、dynamic system、snapshot 和最终 provider projection 在冷恢复、模型切换、streaming/non-streaming 与 compact 后保持上述边界。
    - 冷恢复在流式、非流式主请求中均保留原 system 与标记，按当前 tools 与实际请求复算指纹；候选复用仅限当次压缩，不替代下一请求的授权与投影。
+   - 两种传输分别执行冷恢复 → 切换会话模型 → 成功压缩 → 下一主请求，按模型端捕获的实际身份、messages 和 tools 逐步复算；换模和压缩后首次观测均无旧比较基线，快照只对应当前 system。
 7. Context Service 的 watcher/index 代切换不创建第二份 prompt/cache/economics 状态。
 
 本规格不替代工程验证门禁。当前 C7 变更按任务要求不运行测试、构建、typecheck、lint、架构检查、freshness 或脚本；实现回执只报告静态自审与真实未执行项。

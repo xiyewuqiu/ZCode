@@ -121,6 +121,8 @@ handler → sendConversationCommandV4 → sourceSessionWrites
 - 只有传输结果未知时，才允许用原 workspace、sessionId、commandId 查询既有命令事实一次；查询未知、错键、错误或无法确认时返回 unknown/handler failure，绝不自动重投。
 - 明确准入拒绝、失权、连接关闭、错 ACK 或非目标结果都不能被历史命令查询伪装成功。
 - ACK 必须与原 commandId、clientId、sessionId、命令类型及派生绑定相符；创建必须返回合法实际 sessionId，首输入必须匹配原 inputId，审批必须匹配 interactionId/clientId/optionId。
+- 修复原因（2026-12-28）：同号 ACK 和合法空 result 本身不能证明目标。`external:` 信封 → `CommandInbox` 新裁决在原 ACK 加 `externalBinding`（clientId、原 sessionId 桶、命令类型；stop 带原执行号，交互带 interactionId）→ 原在途/结算条目 → 直接响应或原键查询。重放只沿用原绑定，不按后来请求补造；非外部 V4 和旧记录仍可解析，但缺绑定的 accepted/duplicate 不能对外确认为成功。明确业务失败不升级为未知。
+- `resolveInteraction` 仅实际送达才返回 `resolvedBy`，不把迟到的空回执当作审批成功。直接提交须核对交互号、握手身份和原选项，查询只核原键、绑定、合法选项和裁决身份，不推断原回答。外部响应不投影内部绑定或回答。stop、compact 等普通控制允许匹配绑定的空 result。未开放派生写法；拒绝派生类型、派生结果及混入绑定内的 child 字段，不用内部 child 登记代替外部成功凭证。
 - `resolveInteraction` 结果仅在会话桶且 `resolvedBy.clientId` 逐字等于握手绑定的 `external:<clientId>` 时才可确认。显式 `optionId` 必须是合法原键且不是模式切换；直接回执还须与已核验的原命令选项一致。`commands/read` 仍只传原键，无原始正文时不推断交互或选项，归属不符返回 `unknown`，不得查询第二次或重投。
 
 ## 6. 读取、订阅与事件时序

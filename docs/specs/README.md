@@ -4,7 +4,9 @@
 
 > 状态约定：`已接入` 仅表示当前检出源码有入口或接线，`目标` 表示合同或验收仍待完成，`⛔ 已退役` 表示旧路径不再是当前实现。本文是索引，不复制专题规格的规则。
 >
-> Wave 3.8 取证口径：[规格与实现复核](../reports/spec-implementation-review.md)只统计报告列出的专题和场景。同一场景的补充条件并回原项，运行待验不另加到总数；静态已实现不等于运行通过。路线图和本索引不单独计项。
+> Wave 4.0 取证口径：[规格与实现复核](../reports/spec-implementation-review.md)只统计报告列出的专题和场景。同一场景的补充条件并回原项，运行待验不另加到总数；静态已实现不等于运行通过。路线图和本索引不单独计项。
+>
+> 专题附页沿用原场景编号：[本地服务启退（C1）](./local-central-service-lifecycle.md)、[跨端状态提示（C3）](./multi-surface-status.md)、[重连交付与隔离（C9）](./source-authority-reconnect-delivery.md)、[成员退出与终态（AT19–22）](./agent-team-runtime-settlement.md)。
 >
 > Verify `52216797680` 仅是基线：CLI 有 11 个文件、23 个用例失败，另有 1 个 worker 异常。该记录不覆盖本轮工作树，不能据此判定本轮通过或把基线失败归因于本轮改动。
 
