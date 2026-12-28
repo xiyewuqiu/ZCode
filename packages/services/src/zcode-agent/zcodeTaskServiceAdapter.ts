@@ -1213,7 +1213,7 @@ export function createZCodeTaskServiceAdapter(
       workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
       createdAt: snapshot.session.createdAt,
       updatedAt: snapshot.session.updatedAt,
-      mode: fromZCodeMode(snapshot.session.mode),
+      mode: snapshot.session.mode,
       model: formatTaskMetaModelSelectionFromSnapshot(snapshot),
       thoughtLevel: snapshot.settings.thoughtLevel.current,
       provider: GLM_PROVIDER,
@@ -3115,10 +3115,6 @@ function toZCodeMode(mode: ZCodeTaskMode | undefined): ZCodeSessionMode | undefi
     default:
       return undefined;
   }
-}
-
-function fromZCodeMode(mode: ZCodeSessionMode): ZCodeTaskMode {
-  return mode === "build" ? "build" : mode;
 }
 
 function addSessionForkSnapshotFallback(

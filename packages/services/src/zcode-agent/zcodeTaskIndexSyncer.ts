@@ -9,10 +9,8 @@ import {
   resolveWorkspaceKey,
   ZCODE_AGENT_PROVIDER_NOT_READY_CODE,
   type ZCodeTaskGoal,
-  type ZCodeTaskMode,
   type ZCodeTaskMeta,
   type ZCodeMessagePart,
-  type ZCodeSessionMode,
   type ZCodeSessionStateSnapshot,
   type ZCodeWorkspaceEvent,
   type ZCodeWorkspaceTaskListChanged,
@@ -1907,7 +1905,7 @@ function buildPresentationFromSnapshot(
   const modelOverride = options?.modelOverride?.trim();
   const thoughtLevelOverride = options?.thoughtLevelOverride?.trim();
   const meta: Pick<ZCodeTaskMeta, "mode" | "model" | "thoughtLevel" | "lastError" | "target"> = {
-    mode: fromZCodeMode(snapshot.session.mode),
+    mode: snapshot.session.mode,
     // 用户显式切模型或历史模型不可用时，session 操作已经带了新的可用模型。
     // 这类场景要同步覆盖 sqlite 的 task model，否则下次恢复仍会从已删除的历史模型起跳；
     // 普通历史快照仍走最近消息模型优先，避免被误污染的 settings.current 反向污染索引。
@@ -1999,10 +1997,6 @@ function buildSearchableTextFromSnapshot(snapshot: ZCodeSessionStateSnapshot): s
   }
   // 关键业务逻辑：上限截断，避免长任务把 tasks.sqlite 放大到影响启动和列表查询。
   return parts.join("\n").slice(0, TASK_SEARCH_TEXT_MAX_CHARS);
-}
-
-function fromZCodeMode(mode: ZCodeSessionMode): ZCodeTaskMode {
-  return mode === "build" ? "build" : mode;
 }
 
 function fromZCodeGoal(
