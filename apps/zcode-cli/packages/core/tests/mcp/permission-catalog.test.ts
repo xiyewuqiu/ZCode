@@ -241,6 +241,12 @@ it.each(["authority", "approval", "alias-approval", "alias"])("keeps official CU
       expect(requestPermission).toHaveBeenCalledOnce();
       expect(callTool).not.toHaveBeenCalled();
       expect(messagesText(requests[1])).toContain("MCP tool is unavailable");
+      // 修复原因（2026-12-28）：审批中撤权后，别名调用与失败回执仍须以原 ID 和准入时的规范名配对。
+      const messages = requests[1]!.messages;
+      expect(
+        messages.flatMap((message) => message.toolCalls ?? []).find((item) => item.id === "lookup")?.name,
+      ).toBe(canonical);
+      expect(messages.find((message) => message.toolCallId === "lookup")?.toolName).toBe(canonical);
       expect(registry.get(alias)).toBeUndefined();
       expect(registry.get(canonical)).toBeUndefined();
       expect(registry.get(original)).toBeDefined();

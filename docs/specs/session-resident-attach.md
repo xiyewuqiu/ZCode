@@ -3,7 +3,7 @@
 关联：[桌面 Agent 演进](./desktop-agent-evolution.md) §7「会话驻留与只读挂接（含 1.4）」。
 本规格交付最小正确切片：**main 会话常驻注册表 + 第二窗口只读 lease 的协议与路由 + owner Host
 转发 + 订阅生命周期/清理**；完整 daemon 常驻与断线自动恢复不在本切片内，见 §9。
-显式跨窗口写接管见 §12（不自动升级只读订阅者）。
+显式跨窗口写接管见 §12（不自动升级只读订阅者）；§9–12 的早期保活与空闲判据以 §13 和[跨窗口接管 §3.3](./cross-window-takeover.md#33-takeover-安全条件)为准。
 
 ## 1. 问题与目标
 
@@ -325,9 +325,9 @@ UI v4（`packages/ui/src/v4/**`）本切片**无需新增投影/事件类型**�
 
 ## 9. 明确未完成项（本切片不假装完成）
 
-- **完整常驻 daemon**：Host/CLI 仍随窗口生命周期；owner 窗口关闭且**没有**只读订阅者时
-  会话随 owner Host 退出，不提供无条件脱离窗口的常驻 server（窗口关闭保留仅覆盖仍有只读
-  lease 的 owner Host，见 §10）。
+- **完整常驻 daemon**：未交付脱离 Main 的系统服务。窗口关闭后的本地执行根生命周期
+  见[本地服务组合 §3.1](./local-runtime-composition.md#31-启动)，
+  窗口 Host 保活见 §13。
 - **断线自动恢复**：owner 短暂不可用后不自动重连/重放；订阅者停留在不可用错误，需显式重开。
 - **跨窗口写接管 / lease 转移**：由 §12 的显式 `session-resident/takeover` 承接；只在 owner Host
   已不可用、已 detach（窗口关闭/保留）且 owner 同意无活跃执行，或 recoverable/无 live owner 时
@@ -453,8 +453,8 @@ owner 窗口关闭（无只读 lease）→ Host exit → subscriber 收到 reado
 
 ### 10.5 本切片未完成项
 
-- **完整 daemon 化**：保留 Host 仅在有只读 lease 时存活；没有后台无消费者常驻、窗口全部关闭后的
-  后台 Session Server。应用重启恢复仅覆盖 §11 的注册表元数据持久化 + 显式 acquire 懒接管。
+- **完整 daemon 化**：仅按只读 lease 保留 Host 是早期判据，现行保活与回收见 §13。
+  应用重启恢复仅覆盖 §11 的注册表元数据持久化 + 显式 acquire 懒接管。
 - **保留 Host 的完整窗口级服务重绑**：仅重绑数据库启动 relay、导航与 agent attachment；
   浏览器/插件沙箱/终端/设置等窗口级能力在旧窗口销毁后不承诺跨窗口接管（业务会话读取仍可用）。
 - **远程 workspace 会话**：保留/重绑只覆盖本地 owner 会话；窗口关闭仍按既有逻辑释放该窗口
@@ -602,8 +602,8 @@ Fail-safe 与防复活说明：
 
 ### 11.5 本切片未完成项
 
-- **独立常驻 OS 进程 / 系统服务**：不启动脱离 Electron main 的 daemon；会话仍随窗口 Host/CLI
-  存活，应用退出后没有后台进程继续运行会话或任务。
+- **独立常驻 OS 进程 / 系统服务**：不启动脱离 Electron Main 的 daemon；本地执行根生命周期
+  见 §9，应用退出后没有后台进程继续运行会话或任务。
 - **启动自动恢复 / 自动后台重开**：重启后只把归属元数据转为 recoverable；不自动恢复运行中的
   turn、队列、流式帧、订阅或自动为所有条目拉起 Host/CLI；必须由用户/UI 显式打开会话触发 acquire。
 - **断线自动重连 / 重放**：与 §9 一致，不自动重连或重放，恢复后订阅从新 base 订阅开始。
@@ -614,8 +614,8 @@ Fail-safe 与防复活说明：
 - **跨应用实例 / 远程 workspace**：注册表只服务本机 desktop main 的本地会话；多实例并发写同一
   userData、远程 workspace、手机 replayable attachment 不接入。注册表随 `userData` 存放，不随
   `dataBaseDir` 迁移自动搬迁（clear-all-data 会清空）。
-- **完整 daemon 化的其余能力**：保留 Host 后台无消费者常驻、只读流控透传等仍未实现
-  （见 §9/§10.5）；跨窗口写接管见 §12。
+- **完整 daemon 化的其余能力**：只读流控透传仍未实现（见 §9）；无窗口时的保活
+  见 §13；跨窗口写接管见 §12、§13.5。
 
 ## 12. 跨窗口写接管（显式 `session-resident/takeover`）
 
@@ -646,9 +646,9 @@ Fail-safe 与防复活说明：
    owner Host 退出后记录仍按 §10 cleanup 删除，显式 takeover 返回 `sessionResidentSessionNotFound`
    或在握手期间明确失败 `sessionResidentOwnerUnavailable`。
 
-> 活跃执行判定的已知边界：`IZCodeAgentService` 没有暴露 per-session 活跃 turn 查询，owner Host
-> 以 `getSessionLifecycle` 的 `starting`/`stopping` 以及 owner 窗口已 detach（main 验证）作为
-> 可释放条件；完整 turn 级 busy 查询与 owner 主动提前释放写能力的独立 UI 入口不在本切片。
+> 活跃执行判定：上文仅按 `getSessionLifecycle` 和窗口 detach 判断的做法属于早期切片。
+> 现行空闲释放见 §3.1、§13.3，接管条件见[跨窗口接管 §3.3](./cross-window-takeover.md#33-takeover-安全条件)。
+> owner 主动提前释放写能力的独立 UI 入口见 §12.5。
 
 ### 12.2 状态与事件顺序
 
@@ -749,8 +749,8 @@ Host B bridge: session-resident/takeover
   `session-resident/takeover` 或显式重新 acquire。
 - **owner 主动提前释放写能力的 UI/协议入口**：目前仅支持 detached owner 的握手同意与无 live
   owner 接管；owner 正常活跃时没有 “主动释放但不关闭窗口” 的独立消息。
-- **turn 级活跃执行判定**：仅检查 lifecycle `starting`/`stopping` 与窗口 detach，未查询正在进行的
-  turn/队列；完整 busy 判定需 services/CLI 暴露只读能力，不在本切片。
+- **turn 级活跃执行判定**：仅检查 lifecycle `starting`/`stopping` 与窗口 detach 是旧判据；
+  现行空闲探测与释放见 §3.1、§13.3。
 - **无缝订阅过渡**：接管本身不把 requester 现有只读 UI 订阅原地改造成本地 owner 订阅；新 owner
   后续显式 subscribe/写命令走本地 base，其他只读订阅者需显式重新 acquire。
 - **完整 daemon / 流控透传 / 远程 workspace**：见 §9/§10.5/§11.5，仍不在本切片。

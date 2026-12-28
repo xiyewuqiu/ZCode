@@ -1,3 +1,4 @@
+import { isMcpToolName } from "../../mcp/name.js";
 import { resolveDeferredToolCall } from "../../tool/deferred-call.js";
 import { isEmptyToolName } from "../../tool/executor/live-entry-resolution.js";
 import {
@@ -122,6 +123,18 @@ export function createStreamingToolCoordinator(
     if (toolCall.name === LOCAL_TOOL_SEARCH_NAME &&
         runtime.registry.getMetadata(toolCall.name)?.name === TOOL_SEARCH_NAME) {
       admission.call = { ...admission.call, name: TOOL_SEARCH_NAME };
+    } else if (
+      isMcpToolName(toolCall.name) && !state.turnAbortSignal.aborted && !abortController.signal.aborted
+    ) {
+      // 修复原因（2026-12-28）：执行器按规范名回执，审批中撤权后不能再靠新目录匹配旧别名。
+      // 首次准入只认本步注册表实际命中的官方 CUA 别名，保留原调用 ID 和严格同名校验。
+      const canonicalName = runtime.registry.getMetadata(toolCall.name)?.name;
+      if (
+        canonicalName && canonicalName !== toolCall.name &&
+        runtime.registry.get(toolCall.name)?.permissionCapabilityGroup === "official_cua"
+      ) {
+        admission.call = { ...admission.call, name: canonicalName };
+      }
     }
     acceptedToolCalls.set(toolCall.id, admission);
     return admission;
