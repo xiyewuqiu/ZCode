@@ -194,16 +194,19 @@ export class SessionResidentHub extends SessionResidentHubSubscriptions {
     this.hostsById.delete(hostId);
     // 只有真实 exit 结算执行业务地址。root 退场必须连带失效其代理的 lease；不能让仍活的
     // 原生窗口接管旧 Worker，或把同号后继的回包转给已丢失的执行根。
+    // 修复原因（2026-12-28）：retire/lost 投递可同步触发注销并重用 hostId。先清原代，
+    // 再通知对端；不能在回投返回后按同一个字符串清掉后继刚取得的写代。
+    this.handleHostGone(hostId);
     const route = host.executionRoute;
     if (route && this.hostsById.get(route.root.hostId) === route.root) {
       this.postExecutionControl(route.root, "execution/retire", route.routeId);
     }
     for (const peer of [...this.hostsById.values()]) {
       if (peer.executionRoute?.root !== host || this.hostsById.get(peer.hostId) !== peer) continue;
-      this.postExecutionControl(peer, "execution/lost", peer.executionRoute.routeId);
+      const { routeId } = peer.executionRoute;
       this.handleHostGone(peer.hostId);
+      if (this.hostsById.get(peer.hostId) === peer) this.postExecutionControl(peer, "execution/lost", routeId);
     }
-    this.handleHostGone(hostId);
     try {
       host.child.off?.("message", host.onMessage);
       host.child.off?.("exit", host.onExit);
@@ -346,7 +349,8 @@ export class SessionResidentHub extends SessionResidentHubSubscriptions {
   /** 有路由时由最后一条路由结算唤醒探测，不把只读订阅当作可丢弃的 CLI 工作。 */
   beginHostIdleProbe(hostId: string, child: SessionResidentHostProcess): boolean {
     const host = this.hostsById.get(hostId);
-    if (!host?.detached || host.child !== child || host.retiring) return false;
+    // 修复原因（2026-12-28）：冻结后只走显式退出屏障，迟到探测不能再触发独立回收。
+    if (this.registryFrozenForShutdown || !host?.detached || host.child !== child || host.retiring) return false;
     // 最后一条路由结算可以唤醒探测，但已提交 Dispose 后任何重入都不得重新发布路由。
     host.retentionIdleNotified = false;
     host.workPending = !this.hasOwnerRoutes(hostId);
@@ -384,6 +388,8 @@ export class SessionResidentHub extends SessionResidentHubSubscriptions {
     target: { workspacePath: string; workspaceIdentity?: string; targetTaskId?: string },
     runOwnerHostId?: string,
   ): string | undefined {
+    // 修复原因（2026-12-28）：显式退出冻结后不再签发新路由；迟到查询不能把旧根当成可调度执行者。
+    if (this.registryFrozenForShutdown) return;
     const key = sessionResidentWorkspaceKey(target);
     const sessionId = target.targetTaskId;
     const record = sessionId ? this.sessions.get(sessionId) : undefined;
@@ -418,7 +424,8 @@ export class SessionResidentHub extends SessionResidentHubSubscriptions {
     target: { workspacePath: string; workspaceIdentity?: string },
   ): boolean {
     const host = this.hostsById.get(hostId);
-    if (host?.role !== "window" || host.child !== child || host.detached || !this.hasLiveExecution(hostId) || host.startupWarmupKey) return false;
+    // 修复原因（2026-12-28）：冻结后只走退出屏障，预热不能借旧活代重新占位。
+    if (this.registryFrozenForShutdown || host?.role !== "window" || host.child !== child || host.detached || !this.hasLiveExecution(hostId) || host.startupWarmupKey) return false;
     const key = sessionResidentWorkspaceKey(target);
     const root = host.executionRoute?.root ?? host;
     for (const other of this.hostsById.values()) {

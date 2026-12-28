@@ -522,7 +522,20 @@ export abstract class SessionResidentHubRouting {
     const tree = this.ownerTree(record);
     const retiringLeases = new Set(Array.from(this.pendingOwnerUnsubscribes.values(), (item) => item.writeLeaseId));
     for (const node of tree) {
-      if (this.getRunOwnerHostId?.(node.workspaceKey, node.sessionId) || retiringLeases.has(node.writeOwner.leaseId) ||
+      // 修复原因（2026-12-28）：查 run 可抛错或同步换窗。查不到证明就拒绝，不能把旧请求的忙回执投给同号后继。
+      let running: string | undefined;
+      try {
+        running = this.getRunOwnerHostId?.(node.workspaceKey, node.sessionId);
+      } catch (error) {
+        this.logger.warn("[session-resident] cannot verify takeover run owner", { sessionId: node.sessionId, error });
+        if (this.hostsById.get(originHostId) === origin && origin.windowGeneration === generation) {
+          this.replyTakeoverError(message.requestId, originHostId, "Cannot verify session execution",
+            SESSION_RESIDENT_ERROR_CODES.ownerUnavailable);
+        }
+        return;
+      }
+      if (this.hostsById.get(originHostId) !== origin || origin.windowGeneration !== generation) return;
+      if (running !== undefined || retiringLeases.has(node.writeOwner.leaseId) ||
           [...node.readonlyLeaseIds].some((id) => this.ownerRequestByLeaseId.has(id))) {
         this.replyTakeoverError(message.requestId, originHostId, "Session tree has a run or subscription in progress",
           SESSION_RESIDENT_ERROR_CODES.ownerBusy);

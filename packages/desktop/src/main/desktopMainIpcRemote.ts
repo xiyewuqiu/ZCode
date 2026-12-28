@@ -9,6 +9,7 @@ import {
   isPublicZCodeErrorCode,
   PlatformChannels,
   remoteTargetSchema,
+  scopedServicePortPayloadSchema,
   type BindRemoteWorkspaceSessionContextIpcResult,
   type RemoteTarget,
   type WindowHostRemoteWorkspaceDescriptor,
@@ -93,6 +94,10 @@ function parseOpenExternalRequest(payload: unknown): OpenExternalRequest | null 
   };
 }
 
+// 修复原因（2026-12-28）：preload 只回传原端口的两个键。沿用严格协议的原值校验，
+// 不修剪、不接受附带其它投递模式或代号的回执；窗口与待确认项仍由路由 owner 核对。
+const rendererReadySchema = scopedServicePortPayloadSchema.pick({ sessionId: true, attachmentId: true }).strict();
+
 export function registerRemoteIpcHandlers(options: {
   logger: {
     info: (...args: unknown[]) => void;
@@ -144,20 +149,8 @@ export function registerRemoteIpcHandlers(options: {
   listSSHConfigAliases: () => Promise<unknown[]>;
 }) {
   ipcMain.on(InternalChannels.ScopedServicePortReady, (event, rawPayload: unknown) => {
-    if (!rawPayload || typeof rawPayload !== "object") return;
-    const payload = rawPayload as {
-      sessionId?: unknown;
-      attachmentId?: unknown;
-    };
-    const sessionId = typeof payload.sessionId === "string" ? payload.sessionId.trim() : "";
-    const attachmentId =
-      typeof payload.attachmentId === "string" ? payload.attachmentId.trim() : "";
-    // 修复原因（2026-12-28）：ready ACK 必须精确匹配原键，修剪空白后签收会错误放行当前代的 attachment。
-    if (!sessionId || !attachmentId || sessionId !== payload.sessionId || attachmentId !== payload.attachmentId) return;
-    options.confirmRendererAttachmentReady(event.sender.id, {
-      sessionId,
-      attachmentId,
-    });
+    const ready = rendererReadySchema.safeParse(rawPayload);
+    if (ready.success) options.confirmRendererAttachmentReady(event.sender.id, ready.data);
   });
 
   ipcMain.on(PlatformChannels.OpenExternal, (_event, payload: unknown) => {
@@ -381,8 +374,8 @@ export function registerRemoteIpcHandlers(options: {
           workspaceIdentity?: unknown;
           workspacePurpose?: unknown;
         };
-        const remoteSessionId =
-          typeof payload.remoteSessionId === "string" ? payload.remoteSessionId.trim() : "";
+        // 修复原因（2026-12-28）：bind 和 ACK 必须指向同一原始 session，不能修剪后改投另一条路由。
+        const remoteSessionId = rendererReadySchema.shape.sessionId.parse(payload.remoteSessionId);
         const workspacePath =
           typeof payload.workspacePath === "string" ? payload.workspacePath : "";
         const workspaceIdentity =

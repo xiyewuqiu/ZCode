@@ -5,9 +5,10 @@
 // - 只读查询与 lifecycle 经 owner Host 转发；
 // - owner Host 退出发出 faulted lifecycle，不自动转移写所有权。
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { test } from "node:test";
-import type { IChannel } from "@zcode/rpc";
+import { ChannelClient, ChannelServer, createQueuePair, type IChannel } from "@zcode/rpc";
 import type { IZCodeAgentService } from "@zcode/services";
 import {
   SessionResidentMessageTypes,
@@ -407,6 +408,157 @@ test("closing a joining window retires only its route; a replacement never inher
   }
 });
 
+test("disconnect after internal open rejects the first read and cannot replay its late result", async () => {
+  const agent = createFakeAgent();
+  const bridge = createSessionResidentBridge({ postMessage: () => assert.fail("read acquired a lease"), getAgentService: () => agent.base });
+  const entered = Promise.withResolvers<void>();
+  const read = Promise.withResolvers<null>();
+  let reads = 0;
+  agent.base.getStorageStartupState = async () => {
+    reads++;
+    entered.resolve();
+    return read.promise;
+  };
+  const server = createResidentExecutionServer({ agent: agent.base, bridge, probe: async () => true,
+    run: (_agent, request) => request() });
+  const [up, down] = createQueuePair();
+  const rpc = new ChannelClient(up);
+  const publisher = new ChannelServer(down, "execution", 1000, true);
+  publisher.registerChannel("execution", server.channel);
+  publisher.ready();
+  const failures: unknown[] = [];
+  const opened = Promise.withResolvers<void>();
+  const raw = rpc.getChannel<IChannel>("execution");
+  const client = createResidentExecutionClient({
+    call: (command, arg) => {
+      const call = raw.call(command, arg);
+      if (command === "$open") void call.then(() => opened.resolve(), () => opened.resolve());
+      return call;
+    },
+    listen: (event, arg) => raw.listen(event, arg),
+  }, (error) => failures.push(error));
+  const internal = client.open(agent.base, "desktop-continuous", "internal");
+  try {
+    const first = internal.service.getStorageStartupState({ workspacePath: WORKSPACE });
+    await Promise.race([entered.promise, first.then(() => assert.fail("read completed before release"))]);
+    // 与场景一致：$open 回执先到，随后才断开首个只读请求。
+    await opened.promise;
+    assert.equal(server.hasPendingWork(), true);
+    rpc.dispose();
+    await assert.rejects(first);
+    read.resolve(null);
+    await server.dispose();
+    assert.equal(reads, 1);
+    assert.deepEqual(failures, []);
+    assert.deepEqual(agent.calls, []);
+  } finally {
+    read.resolve(null);
+    rpc.dispose();
+    publisher.dispose();
+    bridge.dispose();
+  }
+});
+
+test("last window keeps the original approval in flight; reattachment does not resend it", async () => {
+  const hub = new SessionResidentHub();
+  const root = new FakeHostProcess();
+  const window = new FakeHostProcess();
+  hub.registerLocalExecutionRoot({ hostId: "root", child: root, environment: "env" });
+  hub.registerHost({ hostId: "surface", child: window, windowId: 1 });
+  const route = hub.bindLocalExecution("surface", window, "env", root)!;
+  const agent = createFakeAgent();
+  const bridge = createSessionResidentBridge({
+    getAgentService: () => agent.base,
+    postMessage: (message) => root.hostPostMessage({ type: "execution/route", routeId: route.routeId, message }),
+  });
+  root.setHostHandler((raw) => {
+    const control = residentExecutionControlSchema.parse(raw);
+    return control.type === "execution/route" && control.routeId === route.routeId && bridge.handleMessage(control.message);
+  });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const send = agent.base.sendConversationCommandV4;
+  agent.base.sendConversationCommandV4 = async (params) => {
+    const ack = await send(params);
+    entered.resolve();
+    await release.promise;
+    return ack;
+  };
+  const proof = Promise.withResolvers<boolean>();
+  const server = createResidentExecutionServer({ agent: agent.base, bridge, probe: () => proof.promise,
+    run: (_agent, request) => request() });
+  const client = createResidentExecutionClient({
+    call: (command, arg) => server.channel.call("test", command, structuredClone(arg)),
+    listen: (event, arg) => server.channel.listen("test", event, structuredClone(arg)),
+  }, (error) => assert.fail(String(error)));
+  const internal = client.open(agent.base, "desktop-continuous", "internal");
+  const page = client.open(agent.base, "desktop-continuous", "desktop");
+  const approval = page.service.sendConversationCommandV4({
+    workspacePath: WORKSPACE,
+    envelope: { workspace: { workspacePath: WORKSPACE }, sessionId: SESSION, commandId: "approve-once",
+      clientId: "client", type: "resolveInteraction", issuedAt: 1,
+      payload: { interactionId: "permission", answer: { action: "accept" } } },
+  });
+  await Promise.race([entered.promise, approval.then(() => assert.fail("approval did not reach the original Agent"))]);
+  const lease = hub.describeSession(SESSION)?.writeLeaseId;
+  assert.ok(lease);
+  assert.equal(hub.detachHostWindowIfRetained(1, true, window)?.hostId, "surface");
+  await page.dispose();
+  assert.equal(server.hasPendingWork(), true);
+  assert.equal(await client.probe(), false);
+  assert.equal(hub.rebindHostWindow("surface", 2), true);
+  assert.equal(hub.findLocalExecutionRoot("env"), root);
+  assert.equal(hub.describeSession(SESSION)?.writeLeaseId, lease);
+  release.resolve();
+  assert.equal((await approval).commandId, "approve-once");
+  assert.equal(agent.calls.filter(({ method }) => method === "sendConversationCommandV4").length, 1);
+  assert.equal(server.hasPendingWork(), false);
+  // 修复原因（2026-12-28）：只在探测末尾数在途会漏掉已经进出的一次只读请求。
+  const stale = client.probe();
+  await internal.service.getStorageStartupState({ workspacePath: WORKSPACE });
+  proof.resolve(true);
+  assert.equal(await stale, false);
+  assert.equal(await client.probe(), true);
+  await internal.dispose();
+  await server.dispose();
+  bridge.dispose();
+});
+
+test("a real child exit releases its environment without erasing a replacement during lost delivery", async (t) => {
+  const hub = new SessionResidentHub();
+  // 只用 Node 子进程提供真实 exit；消息适配器不启动 Electron、CLI 或业务存储。
+  const root = Object.assign(spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+    stdio: ["pipe", "ignore", "ignore"], windowsHide: true,
+  }), { postMessage: (_message: unknown) => {} });
+  t.after(() => { if (root.exitCode === null && root.signalCode === null) root.kill(); });
+  hub.registerLocalExecutionRoot({ hostId: "root", child: root, environment: "env" });
+  const exited = once(root, "exit");
+  const old = new FakeHostProcess();
+  const next = new FakeHostProcess();
+  const replacement = new FakeHostProcess();
+  const registration = { hostId: "root", child: next, environment: "env" };
+  hub.registerHost({ hostId: "surface", child: old, windowId: 1 });
+  hub.bindLocalExecution("surface", old, "env", root);
+  old.setHostHandler(() => {
+    old.emit("exit");
+    hub.registerLocalExecutionRoot(registration);
+    hub.registerHost({ hostId: "surface", child: replacement, windowId: 1 });
+    const fresh = hub.bindLocalExecution("surface", replacement, "env", next)!;
+    next.hostPostMessage({ type: "execution/route", routeId: fresh.routeId, message: {
+      type: SessionResidentMessageTypes.Acquire, requestId: "fresh", ...TARGET, writeOnly: true,
+    } });
+    return true;
+  });
+  hub.unregisterHostById("root");
+  assert.throws(() => hub.registerLocalExecutionRoot(registration), /Duplicate/);
+  root.stdin.end();
+  assert.equal(hub.findLocalExecutionRoot("env"), root);
+  assert.deepEqual(await exited, [0, null]);
+  assert.equal(hub.findLocalExecutionRoot("env"), next);
+  assert.equal(hub.getHostProcess("surface"), replacement);
+  assert.equal(hub.describeSession(SESSION)?.ownerHostId, "surface");
+});
+
 test("live windows initialize and create through one execution Agent, without sharing write grants", async () => {
   const retired: string[] = [];
   const hub = new SessionResidentHub({ onRetainedHostIdle: (id) => retired.push(id) });
@@ -460,7 +612,13 @@ test("live windows initialize and create through one execution Agent, without sh
   assert.deepEqual(frames, [readonly.ack.subscriptionId], "same raw emitter and Hub must deliver exactly once");
   listener.dispose();
   await assert.rejects(port.service.createSession(create(SESSION)));
-  await assert.rejects(channel.call("setWorkspaceMcpTrust", { id: 2, args: [{}] }));
+  // 修复原因（2026-12-28）：Hook/MCP 授信走 desktop/internal 白名单，桌面连接可转交共享执行 Agent；
+  // 观察者连接仍不得调用管理工作面，也不能把只读观察当作本地管理进程。
+  const observer = client.open(b.agent.base, "web-remote-replayable", "observer");
+  await assert.rejects(channel.call("setWorkspaceMcpTrust", { id: 3, args: [{}] }));
+  await observer.dispose();
+  await channel.call("setWorkspaceMcpTrust", { id: 2, args: [{}] });
+  assert.equal(a.agent.calls.filter(({ method }) => method === "setWorkspaceMcpTrust").length, 1);
   const release = { directory: WORKSPACE };
   await assert.rejects(channel.call("releaseSessionsUnderDirectory", { id: 2, args: [release] }));
   await internal.service.releaseSessionsUnderDirectory!(release);
@@ -1618,6 +1776,36 @@ test("detached child bind survives rebind but a retired generation cannot dispat
   b.hostPostMessage({ ...acquire, sessionId: "child", requestId: "explicit" });
   a.hostPostMessage(release);
   assert.equal(hub.resolveExecutionHost(cron), "b");
+});
+
+test("shutdown rejects a late readonly grant, drains its original unsubscribe and fences scheduling", () => {
+  const hub = new SessionResidentHub();
+  const owner = new FakeHostProcess();
+  const viewer = new FakeHostProcess();
+  hub.registerHost({ hostId: "owner", windowId: 1, child: owner });
+  hub.registerHost({ hostId: "viewer", windowId: 2, child: viewer });
+  const acquire = { type: SessionResidentMessageTypes.Acquire, ...TARGET, options: {} };
+  owner.hostPostMessage({ ...acquire, requestId: "own" });
+  viewer.hostPostMessage({ ...acquire, requestId: "view" });
+  const subscribe = sessionResidentMessageSchema.parse(owner.mainToHost.at(-1));
+  assert.equal(subscribe.type, SessionResidentMessageTypes.OwnerSubscribe);
+  hub.freezeRegistryForShutdown();
+  assert.equal(hub.resolveExecutionHost({ workspacePath: WORKSPACE, targetTaskId: SESSION }), undefined);
+  assert.equal(hub.reserveStartupWarmup("viewer", viewer, { workspacePath: "/other" }), false);
+  const result = { type: SessionResidentMessageTypes.OwnerSubscribeResult, requestId: subscribe.requestId,
+    ok: true, result: { ack: { subscriptionId: "late", mode: "snapshot", logEpoch: "epoch" } } };
+  owner.hostPostMessage(result);
+  owner.hostPostMessage(result);
+  const unsubscribe = sessionResidentMessageSchema.parse(owner.mainToHost.at(-1));
+  assert.equal(unsubscribe.type, SessionResidentMessageTypes.OwnerUnsubscribe);
+  assert.equal(unsubscribe.leaseId, subscribe.leaseId);
+  assert.equal(owner.mainToHost.length, 3);
+  assert.equal(viewer.mainToHost.length, 1);
+  assert.deepEqual(viewer.mainToHost[0], { type: SessionResidentMessageTypes.AcquireResult, requestId: "view",
+    ok: false, code: "sessionResidentHostUnavailable", error: "Execution is closing" });
+  assert.deepEqual(hub.describeSession(SESSION)?.readonlyLeaseIds, []);
+  owner.hostPostMessage({ type: SessionResidentMessageTypes.OwnerUnsubscribeResult, requestId: unsubscribe.requestId, ok: true });
+  assert.equal(viewer.mainToHost.length, 1);
 });
 
 test("cancelled subscribe holds the retained owner through unsubscribe and ignores the late ACK", () => {

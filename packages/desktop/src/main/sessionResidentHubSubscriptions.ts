@@ -180,7 +180,10 @@ export abstract class SessionResidentHubSubscriptions extends SessionResidentHub
     const lease = this.leasesById.get(pending.leaseId);
     const origin = this.hostsById.get(pending.originHostId);
     const originAvailable = origin && !origin.detached && !origin.retiring;
-    if (message.ok && lease && this.hasCurrentLease(lease) && originAvailable) {
+    // 修复原因（2026-12-28）：显式退出冻结后，已投递的只读订阅成功回包不能再发布新 lease；
+    // 只向原 owner 退订一次，并向仍在的原请求方明确拒绝。
+    const closing = this.registryFrozenForShutdown;
+    if (message.ok && lease && this.hasCurrentLease(lease) && originAvailable && !closing) {
       lease.state = "active";
       lease.ownerSubscriptionId = message.result.ack.subscriptionId;
       const sent = this.postToHost(pending.originHostId, {
@@ -210,8 +213,8 @@ export abstract class SessionResidentHubSubscriptions extends SessionResidentHub
       this.replyAcquireError(
         pending.acquireRequestId,
         pending.originHostId,
-        message.ok ? "Readonly lease was released before subscribe completed" : message.error,
-        message.ok ? SESSION_RESIDENT_ERROR_CODES.ownerUnavailable : message.code,
+        closing ? "Execution is closing" : message.ok ? "Readonly lease was released before subscribe completed" : message.error,
+        closing ? SESSION_RESIDENT_ERROR_CODES.hostUnavailable : message.ok ? SESSION_RESIDENT_ERROR_CODES.ownerUnavailable : message.code,
       );
     }
     unsubscribe?.();
