@@ -22,6 +22,16 @@ import type {
 import { HOST_WORKTREE_COMMAND } from "./zcodeAgent.js";
 import { withSessionChildBinding, withSessionCreationAdmission } from "./sessionCreationAdmission.js";
 
+// 修复原因（2026-12-28）：进程内的 Source 已取写权，但投递前还可能等待 worktree 或模型。
+// 仅携带本次原 scope 的失效检查，不把连接对象、权限或检查函数写入 wire 信封。
+const sourceDispatchGuard = Symbol("sourceDispatchGuard");
+
+export function assertSourceCommandCurrent(
+  params: ZCodeAgentConversationCommandParams & { [sourceDispatchGuard]?: () => void },
+): void {
+  params[sourceDispatchGuard]?.();
+}
+
 interface SourceCall {
   current?: { authority: IZCodeAgentService; agent: IZCodeAgentService };
   worktree?: { authority: IZCodeAgentService; send: IZCodeAgentService["sendConversationCommandV4"] };
@@ -272,7 +282,16 @@ export function createSourceSessionWrites(
     const params = prepareSessionWrite(input);
     const { envelope } = params;
     const { type } = envelope;
-    const send = () => base.sendConversationCommandV4(params);
+    const key = workspaceKey(params);
+    const epoch = runtimeEpoch(key);
+    const guarded = {
+      ...params,
+      [sourceDispatchGuard]() {
+        assertWritable();
+        if (runtimeEpoch(key) !== epoch) throw new Error("fault.subscription.runtimeRestarted");
+      },
+    };
+    const send = () => base.sendConversationCommandV4(guarded);
     const sendChecked = async () => assertSessionWriteAck(envelope, await send());
     if (type === "createSession") {
       const sessionId = (envelope.payload as { sessionId?: string }).sessionId;

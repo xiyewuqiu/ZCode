@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { atomicWritePrivateTextFile } from "@zcode/shared/node";
 import { z } from "zod";
 import type { SessionId } from "@zcode/contracts";
-import type { FileTouchMutation, FileTouchWorkspace } from "./contract.js";
+import type { FileTouchMutation, FileTouchWorkspace } from "./contract.types.js";
 import { exchangeRoot, missing, scopeKey } from "./workspace.js";
 
 export const FILE_TOUCH_TTL_MS = 15 * 60_000;

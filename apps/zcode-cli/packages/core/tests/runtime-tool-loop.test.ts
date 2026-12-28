@@ -66,7 +66,7 @@ import { InMemoryRuntimeTaskRegistry } from "../src/runtime-task/registry.js";
 import { createToolRegistry } from "../src/tool/registry.js";
 import { BackgroundTaskTracker } from "../src/tool/executor/background-tasks.js";
 import { formatReadBatchNotice } from "../src/tool/handlers/read-text.js";
-import type { ToolExecutionContext } from "../src/tool/types.js";
+import type { ToolEntry, ToolExecutionContext } from "../src/tool/types.js";
 import { createTestSessionEventStore } from "./test-event-store.js";
 import { START_PLAN_BUSY_AUTO_RETRY_EXHAUSTED_MESSAGE } from "../src/runtime/methods/streaming-recovery.js";
 import type { StableConversationForkChildMetadata } from "../src/runtime/types.js";
@@ -83,6 +83,19 @@ type TestBashBackgroundLifecycleExecutionPort = BashBackgroundLifecycleExecution
     options?: { signal?: AbortSignal },
   ): Promise<BackgroundExecutionSnapshot | undefined>;
 };
+
+// 修复原因（2026-12-28）：冷恢复只共享持久化数据，不复用已被原 runtime 认领的目录或外部条目。
+// 调用方每次构造当次执行的夹具工具，保留与热路径相同的声明和行为。
+function createFixtureRegistry(...entries: ToolEntry[]) {
+  const registry = createToolRegistry();
+  for (const entry of entries) registry.register(entry);
+  return registry;
+}
+
+// ApplyPatch 未列入默认内置目录，测试显式注入时属于外部条目；静态 handler 从执行上下文取端口。
+function createFixtureApplyPatch(): ToolEntry {
+  return { ...applyPatchToolEntry, metadata: { ...applyPatchToolEntry.metadata } };
+}
 
 function providerContentToText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -5249,8 +5262,7 @@ describe("AgentRuntime tool loop", () => {
       },
     };
     const notice = `[Truncated: PARTIAL view — ${workingDirectory}/big.txt: showing lines 1-1 of 99 total (30000 tokens, cap 25000). Do NOT answer from this page alone if the answer may be further in the file.]`;
-    const registry = createToolRegistry();
-    registry.register({
+    const createRegistry = () => createFixtureRegistry({
       inputSchema: {},
       metadata: {
         concurrentSafe: true,
@@ -5276,8 +5288,7 @@ describe("AgentRuntime tool loop", () => {
         ],
         type: "update",
       }),
-    });
-    registry.register({
+    }, {
       inputSchema: {},
       metadata: {
         concurrentSafe: true,
@@ -5335,7 +5346,7 @@ describe("AgentRuntime tool loop", () => {
             },
           } as never),
           sessionStore,
-          toolRegistry: registry,
+          toolRegistry: createRegistry(),
         },
       );
     };
@@ -8274,10 +8285,9 @@ describe("AgentRuntime tool loop", () => {
     const eventStore = createTestSessionEventStore();
     const sessionStore = new RecordingSessionStore();
     const artifactStore = new RecordingArtifactStore();
-    const registry = createToolRegistry();
     const dataUrl = "data:video/mp4;base64,cmVhZC12aWRlbw==";
 
-    registry.register({
+    const createRegistry = () => createFixtureRegistry({
       inputSchema: {},
       metadata: {
         concurrentSafe: true,
@@ -8315,7 +8325,7 @@ describe("AgentRuntime tool loop", () => {
         artifactStore,
         eventStore,
         sessionStore,
-        toolRegistry: registry,
+        toolRegistry: createRegistry(),
         modelFactory: createTestModelFactory({
           async generateText(request: any, observation) {
             requests.push(request);
@@ -8415,7 +8425,7 @@ describe("AgentRuntime tool loop", () => {
         artifactStore,
         eventStore: createTestSessionEventStore(),
         sessionStore,
-        toolRegistry: registry,
+        toolRegistry: createRegistry(),
         modelFactory: createTestModelFactory({
           async generateText(request: any, observation) {
             coldRequest = request;
@@ -13401,8 +13411,7 @@ describe("AgentRuntime tool loop", () => {
           throw new Error("TOOL_PART_WRITE_FAILED");
         return savePart(part);
       };
-      const registry = createToolRegistry();
-      registry.register({
+      const createRegistry = () => createFixtureRegistry({
         inputSchema: {},
         metadata: {
           name: "WriteLike",
@@ -13434,7 +13443,7 @@ describe("AgentRuntime tool loop", () => {
           eventStore,
           sessionStore,
           fileSystemPort,
-          toolRegistry: registry,
+          toolRegistry: createRegistry(),
           modelFactory: createTestModelFactory({
             async generateText() {
               return {
@@ -13473,7 +13482,7 @@ describe("AgentRuntime tool loop", () => {
           eventStore: createTestSessionEventStore(),
           sessionStore,
           fileSystemPort,
-          toolRegistry: registry,
+          toolRegistry: createRegistry(),
         },
       );
       await restoreWorkspaceCheckpointEntries(
@@ -13503,7 +13512,6 @@ describe("AgentRuntime tool loop", () => {
       const artifactStore = new RecordingArtifactStore();
       const sessionStore = new RecordingSessionStore();
       const fileSystemPort = new MemoryFileSystem({ "/work/a": "old\n", "/work/b": "old\n" });
-      const registry = createToolRegistry();
       const abort = new AbortController();
       const logger = {
         debug: vi.fn(),
@@ -13527,7 +13535,7 @@ describe("AgentRuntime tool loop", () => {
           throw new Error("BATCH_EVENT_WRITE_FAILED");
         return append(event);
       };
-      registry.register({
+      const createRegistry = () => createFixtureRegistry({
         inputSchema: {},
         metadata: {
           name: "WriteLike",
@@ -13582,7 +13590,7 @@ describe("AgentRuntime tool loop", () => {
           eventStore,
           sessionStore,
           fileSystemPort,
-          toolRegistry: registry,
+          toolRegistry: createRegistry(),
           modelFactory,
           logger,
           eventSink: {
@@ -13653,7 +13661,7 @@ describe("AgentRuntime tool loop", () => {
             eventStore: createTestSessionEventStore(),
             sessionStore,
             fileSystemPort,
-            toolRegistry: registry,
+            toolRegistry: createRegistry(),
             modelFactory,
             logger,
           },
@@ -13861,9 +13869,7 @@ describe("AgentRuntime tool loop", () => {
           const eventStore = createTestSessionEventStore();
           const sessionStore = new RecordingSessionStore();
           const artifactStore = new RecordingArtifactStore();
-          const registry = createToolRegistry();
-          for (const entry of [readToolEntry, writeToolEntry, editToolEntry, applyPatchToolEntry])
-            registry.register(entry);
+          const registry = createFixtureRegistry(readToolEntry, writeToolEntry, editToolEntry, createFixtureApplyPatch());
           const sessionId = createSessionId(`external-${tool}-${fault}`);
           let calls = 0;
           const runtime = createTestAgentRuntime(
@@ -13968,8 +13974,7 @@ describe("AgentRuntime tool loop", () => {
               sessionStore = new RecordingSessionStore(),
               artifactStore = new RecordingArtifactStore();
             const fs = createNodeFileSystemAdapter();
-            const registry = createToolRegistry();
-            registry.register(applyPatchToolEntry);
+            const registry = createFixtureRegistry(createFixtureApplyPatch());
             let calls = 0;
             const patch =
               operation === "delete"
@@ -14115,8 +14120,7 @@ describe("AgentRuntime tool loop", () => {
                 failCheckpoint();
               return save(entry);
             };
-            const registry = createToolRegistry();
-            registry.register({
+            const createRegistry = () => createFixtureRegistry({
               inputSchema: {},
               metadata: {
                 name: "WriteLike",
@@ -14157,7 +14161,7 @@ describe("AgentRuntime tool loop", () => {
                 eventStore,
                 sessionStore,
                 fileSystemPort,
-                toolRegistry: registry,
+                toolRegistry: createRegistry(),
                 modelFactory: createTestModelFactory({
                   async generateText() {
                     calls++;
@@ -14239,7 +14243,7 @@ describe("AgentRuntime tool loop", () => {
                 eventStore: coldEvents,
                 sessionStore,
                 fileSystemPort,
-                toolRegistry: registry,
+                toolRegistry: createRegistry(),
               },
             );
             await restoreWorkspaceCheckpointEntries(
@@ -14725,8 +14729,7 @@ describe("AgentRuntime tool loop", () => {
         ...(kind === "empty" ? { "/work/d.txt": "destination\n" } : {}),
       };
       const fileSystemPort = new MemoryFileSystem(initial);
-      const registry = createToolRegistry();
-      registry.register(applyPatchToolEntry);
+      const registry = createFixtureRegistry(createFixtureApplyPatch());
       registry.register({
         inputSchema: {},
         metadata: {

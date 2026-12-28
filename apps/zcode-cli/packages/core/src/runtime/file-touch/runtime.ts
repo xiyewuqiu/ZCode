@@ -7,10 +7,10 @@ import type { ToolExecutionResult } from "../../tool/types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import type {
   FileTouchMutation,
-  FileTouchSettlementTurn as SettlementTurn,
+  FileTouchSettlementTurn,
   FileTouchTarget,
   FileTouchWorkspace,
-} from "./contract.js";
+} from "./contract.types.js";
 import { FileTouchIndex } from "./index.js";
 import { lineRangesOf } from "./ranges.js";
 import { bindingKey } from "./workspace.js";
@@ -64,7 +64,7 @@ function cooperatingParent(runtime: AgentRuntimeInternal) {
   return runtime.config.taskType === "fork" ? undefined : runtime.config.parentSessionId;
 }
 
-type RuntimeRegistration = (turn?: SettlementTurn) => ReturnType<typeof acquire> | undefined;
+type RuntimeRegistration = (turn?: FileTouchSettlementTurn) => ReturnType<typeof acquire> | undefined;
 const registrations = new WeakMap<AgentRuntimeInternal, RuntimeRegistration>();
 
 function warn(runtime: AgentRuntimeInternal, error: unknown): void {
@@ -83,7 +83,7 @@ export function registerRuntimeFileTouchSession(
   readIdentity: () => string | undefined,
 ): () => void {
   let binding: ReturnType<typeof acquire> | undefined;
-  let turnRef: WeakRef<SettlementTurn> | undefined;
+  let turnRef: WeakRef<FileTouchSettlementTurn> | undefined;
   const workspace = (): FileTouchWorkspace | undefined => {
     const workspaceIdentity = readIdentity()?.trim();
     const remoteSessionId = runtime.config.remoteSessionId?.trim();
@@ -191,7 +191,7 @@ export async function noteFileTouchConflicts(
   runtime: AgentRuntimeInternal,
   results: readonly ToolExecutionResult[],
   toolCallById: ReadonlyMap<string, ToolCall>,
-  turn?: SettlementTurn,
+  turn?: FileTouchSettlementTurn,
 ): Promise<void> {
   try {
     const registration = registrations.get(runtime);

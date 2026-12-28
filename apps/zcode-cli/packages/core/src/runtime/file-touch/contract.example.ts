@@ -2,7 +2,7 @@
  * cli-file-touch 标准调用示例：先改的会话在别人改了同一条区间后收到一条窄告警。
  */
 import { createSessionId, createTurnId } from "@zcode/contracts";
-import type { FileTouchIndex } from "./contract.js";
+import type { FileTouchIndex } from "./contract.types.js";
 import { FileTouchIndex as RuntimeFileTouchIndex } from "./runtime.js";
 
 export async function exampleWarnEarlierSession(): Promise<string[]> {

@@ -74,11 +74,12 @@ export class ProviderProvisioningEnvironmentCoordinator {
   } {
     const lane = this.#lanes.get(environmentKey) ?? createLane();
     const wasOffline = lane.registrations.size === 0;
-    lane.registrations.set(registrationId, {
+    const registration: Registration = {
       id: registrationId,
       execute,
       ...(sourceServerId ? { sourceServerId } : {}),
-    });
+    };
+    lane.registrations.set(registrationId, registration);
     this.#lanes.set(environmentKey, lane);
     if (wasOffline) {
       lane.generation += 1;
@@ -88,7 +89,8 @@ export class ProviderProvisioningEnvironmentCoordinator {
     return {
       initialSync,
       dispose: () => {
-        lane.registrations.delete(registrationId);
+        // 修复原因（2026-12-28）：登记号可被后继复用，旧清理只能撤下自己登记的执行者。
+        if (lane.registrations.get(registrationId) === registration) lane.registrations.delete(registrationId);
       },
     };
   }
@@ -183,19 +185,28 @@ export class ProviderProvisioningEnvironmentCoordinator {
   }
 
   async #drain(lane: EnvironmentLane): Promise<void> {
+    // 修复原因（2026-12-28）：首连等待时 requestAll/retry 会覆盖最新 trigger。旧登记失效后，
+    // 本次 drain 必须把未完成的首连原代交给接任者，不能用尾随变更的非阻断语义放行首连。
+    let onlineGeneration: number | undefined;
     while (lane.completedGeneration < lane.generation && lane.registrations.size > 0) {
-      const targetGeneration = lane.generation;
-      const trigger = lane.trigger;
+      if (lane.trigger === "environment-online") onlineGeneration = lane.generation;
+      const targetGeneration = onlineGeneration ?? lane.generation;
+      const trigger = onlineGeneration === undefined ? lane.trigger : "environment-online";
       const registration = lane.registrations.values().next().value as Registration | undefined;
       if (!registration) return;
       try {
         await registration.execute(trigger);
+        // 修复原因（2026-12-28）：同步返回到续体执行之间也能换代。成功、失败都只认原登记；
+        // 失效结果不记账，原 drain 继续选取当前执行者，无人登记时由循环条件退出。
+        if (lane.registrations.get(registration.id) !== registration) continue;
         lane.completedGeneration = targetGeneration;
+        onlineGeneration = undefined;
         lane.lastResult = { at: this.#now(), outcome: "success" };
       } catch (error) {
-        // 执行 Host 退出时，其注册会先被移除；同一 Environment 仍有其它 Host
-        // 就立即接管当前代际。普通远端失败不自动重试，等待下一次正式触发或用户重试。
-        if (!lane.registrations.has(registration.id) && lane.registrations.size > 0) continue;
+        if (lane.registrations.get(registration.id) !== registration) {
+          if (lane.registrations.size === 0 && trigger === "environment-online") throw error;
+          continue;
+        }
         lane.completedGeneration = targetGeneration;
         lane.lastResult = {
           at: this.#now(),

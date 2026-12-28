@@ -16,6 +16,7 @@ import {
   type BatchLane,
 } from "./concurrency.js";
 import { emitToolCallError } from "./events.js";
+import { runToolCallWithTelemetry } from "./telemetry.js";
 import type { ToolBatchExecuteOptions, ToolExecuteOptions, ToolExecutorDeps } from "./types.js";
 
 const TOOL_CANCELLED_AFTER_TURN_STOP =

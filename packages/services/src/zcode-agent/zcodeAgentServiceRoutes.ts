@@ -220,7 +220,9 @@ export function createAgentServiceRoutes(state: AgentServiceState) {
       pending.kind !== params.kind ||
       !parent ||
       !routed ||
-      !sameWorkerRoute(parent, pending.target) ||
+      // 修复原因（2026-12-28）：重复 child 请求会复用已完成的绑定，不再进入 bind 内的父代检查。
+      // 必须先匹配登记 nonce 时的父对象；同路径、同 ID 的新父路由不能复用旧成功结果。
+      parent !== pending.target ||
       !sameWorkerRoute(routed, pending.target) ||
       active?.client !== client ||
       processManager.getExistingClient(pending.target) !== client

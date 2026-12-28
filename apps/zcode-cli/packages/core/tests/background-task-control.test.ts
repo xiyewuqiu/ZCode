@@ -10,6 +10,7 @@ import {
   createModelProviderId,
   createSessionEvent,
   createSessionId,
+  createTraceId,
   createTurnId,
   type ExecutionPort,
   type SessionEvent,
@@ -476,6 +477,9 @@ describe("background task control", () => {
     let abortObserved = false;
     const notifications: string[] = [];
     const notificationOriginMetas: unknown[] = [];
+    // 修复原因（2026-12-28）：killed 在写停止产物前同步通知，不应把预留路径当作可读报告。
+    // 在停止前固定本次运行的真实路径，入队和停止完成后检查同一份产物。
+    let stoppedOutputFile: string | undefined;
     const notificationArtifactStates: Array<{ exists: boolean; content: string }> = [];
     const emittedEvents: Array<{ type: SessionEventType; payload: unknown }> = [];
     const backgroundCompletedAbortStates: boolean[] = [];
@@ -489,10 +493,11 @@ describe("background task control", () => {
         emittedEvents.push({ type: event.type, payload: event.payload });
       },
       enqueueParentTaskNotification: (notification) => {
-        const outputFile = notification.text.match(/<output-file>([^<]+)<\/output-file>/u)?.[1];
+        if (!stoppedOutputFile) throw new Error("Missing running subagent output path at notification");
+        const exists = existsSync(stoppedOutputFile);
         notificationArtifactStates.push({
-          exists: outputFile ? existsSync(outputFile) : false,
-          content: outputFile && existsSync(outputFile) ? readFileSync(outputFile, "utf8") : "",
+          exists,
+          content: exists ? readFileSync(stoppedOutputFile, "utf8") : "",
         });
         notifications.push(notification.text);
         notificationOriginMetas.push(notification.originMeta);
@@ -532,6 +537,8 @@ describe("background task control", () => {
         workspaceRoot: outputRootDir,
       });
 
+      stoppedOutputFile = registry.get("agent_stop")?.outputFile;
+      if (!stoppedOutputFile) throw new Error("Expected a reserved output path before stopping agent_stop");
       const stopped = await port.stopTask?.("agent_stop", { initiator: "model" });
       await aborted.promise;
 
@@ -560,10 +567,8 @@ describe("background task control", () => {
       // killed 通知与提交 killed 在同一段同步代码里入队，停止产物之后才写（07-subagent.md 后台流程第 7 步
       // 「停止的顺序」）：入队时文件还不存在，停止结束时已写好。
       expect(notificationArtifactStates).toEqual([{ exists: false, content: "" }]);
-      const stoppedOutputFile = notifications[0]!.match(
-        /<output-file>([^<]+)<\/output-file>/u,
-      )?.[1];
-      expect(readFileSync(stoppedOutputFile!, "utf8")).toContain("Background agent task stopped.");
+      expect(notifications[0]).not.toContain("<output-file>");
+      expect(readFileSync(stoppedOutputFile, "utf8")).toContain("Background agent task stopped.");
       expect(backgroundCompletedAbortStates).toEqual([true]);
       expect(
         emittedEvents.filter((event) => event.type === SessionEventType.BackgroundTaskCompleted),
@@ -2956,9 +2961,14 @@ it("hasRuntimeTask 不把 SendMessage 冷恢复失败后写回的占位快照算
     { eventStore: createTestSessionEventStore(), runtimeTaskRegistry: registry },
   );
 
+  // 修复原因（2026-12-28）：占位与续接必须属于同一父子会话；没有新 executionId 的同号登记
+  // 会被拒绝，不能靠普通覆盖来模拟 SendMessage 恢复。
+  const childSessionId = createSessionId("background-control-restored-child");
   registry.register({
     agentId: "agent_restored",
     agentType: "general-purpose",
+    parentSessionId: sessionId,
+    childSessionId,
     description: "Review",
     isBackgrounded: true,
     startedAt: new Date(1),
@@ -2975,11 +2985,16 @@ it("hasRuntimeTask 不把 SendMessage 冷恢复失败后写回的占位快照算
   registry.register({
     agentId: "agent_restored",
     agentType: "general-purpose",
+    parentSessionId: sessionId,
+    childSessionId,
+    executionId: "exec-restored",
+    traceContext: { traceId: createTraceId(), attributes: { resumed: true } },
     description: "Review",
     startedAt: new Date(2),
     status: "running",
     taskId: "agent_restored",
     type: "local_agent",
-  });
+  }, registry.get("agent_restored"));
+  expect(registry.get("agent_restored")).toMatchObject({ status: "running", executionId: "exec-restored" });
   expect(runtime.hasRuntimeTask("agent_restored")).toBe(true);
 });

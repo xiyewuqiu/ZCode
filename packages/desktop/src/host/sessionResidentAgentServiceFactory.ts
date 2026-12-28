@@ -473,7 +473,8 @@ export function createSessionResidentAgentService(
       return bridge.runOwnerRelease(
         [owner],
         () => base.sendConversationCommandV4(params),
-        (ack) => ack.status === "accepted" || ack.status === "duplicate" ? "session-deleted" : undefined,
+        // 修复原因（2026-12-28）：duplicate 只回放历史删除，不能通知 Hub 连同本代 owner 和子树一起撤权。
+        (ack) => ack.status === "accepted" ? "session-deleted" : undefined,
       );
     });
   };

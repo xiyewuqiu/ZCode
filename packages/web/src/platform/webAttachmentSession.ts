@@ -2,6 +2,7 @@ import {
   SESSION_RESIDENT_OWNER_UNAVAILABLE_FAULT,
   SESSION_RESIDENT_READONLY_FAULT,
 } from "@zcode/shared/session-resident";
+import { resolveWorkspaceKey } from "@zcode/shared";
 import type { WebServices, WebTarget } from "#src/platform/contract.js";
 
 type Agent = WebServices["zcodeAgentService"];
@@ -54,13 +55,37 @@ export function sessionAgent(
     onReadOnly?.();
   }
 
+  const workspaceKey = resolveWorkspaceKey({
+    workspacePath: session.route.path,
+    workspaceIdentity: session.route.workspaceIdentity,
+  });
+  const onRuntimeLifecycle = events.onAgentRuntimeLifecycle;
+  const onRuntimeExited = events.onAgentRuntimeExited;
+  const acceptsRuntimeEvent = (event: { workspaceKey: string }): boolean => {
+    // 修复原因（2026-12-28）：运行时生命周期事件是 workspace 全局广播；定向页若直接透传，
+    // 其他工作区或旧 attachment 的迟到回调会唤醒/撤销当前 SessionPane。事件必须同时经过本代和 workspace key 门控。
+    return isCurrent() && event.workspaceKey === workspaceKey;
+  };
+
   return restricted<Agent>({
     ...Object.fromEntries(reads.map((key) => [key, methods[key]])),
     getSessionAccess: undefined,
     takeoverSessionOwnership: undefined,
-    onAgentRuntimeRestarted: events.onAgentRuntimeRestarted,
-    onAgentRuntimeLifecycle: events.onAgentRuntimeLifecycle,
-    onAgentRuntimeExited: events.onAgentRuntimeExited,
+    onAgentRuntimeRestarted(listener) {
+      return events.onAgentRuntimeRestarted.call(events, (event) => {
+        if (acceptsRuntimeEvent(event)) listener(event);
+      });
+    },
+    onAgentRuntimeLifecycle: onRuntimeLifecycle
+      ? (listener) => onRuntimeLifecycle.call(events, (event) => {
+          if (acceptsRuntimeEvent(event)) listener(event);
+        })
+      : undefined,
+    onAgentRuntimeExited: onRuntimeExited
+      ? (listener) => onRuntimeExited.call(events, (event) => {
+          if (acceptsRuntimeEvent(event)) listener(event);
+        })
+      : undefined,
     subscribeConversationV4(params) {
       if (params.sessionId !== session.sessionId || params.retryInitialization !== undefined) return denied();
       return methods.subscribeConversationV4(params);

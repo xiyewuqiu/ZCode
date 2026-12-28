@@ -7,7 +7,14 @@ import {
   resolveToolConcurrencyResource,
   type ToolConcurrencyResource,
 } from "../../concurrency-policy.js";
+import { isEmptyToolName } from "../live-entry-resolution.js";
 import type { ToolBatchExecuteOptions, ToolExecutorDeps } from "../types.js";
+
+// 修复原因（2026-12-28）：并发规划先于 runner，空名若在这里查表就能误借真实工具的资源声明。
+// 单批与跨组探测共用执行入口的空名判定，保留原调用给 registry-miss 生成配对错误。
+function planningEntry(deps: ToolExecutorDeps, name: string): ToolEntry | undefined {
+  return isEmptyToolName(name) ? undefined : deps.registry?.get?.(name);
+}
 
 export function resourceFor(
   tool: ExecutableToolCall,

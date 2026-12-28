@@ -1,12 +1,11 @@
-import type {
-  ContextEmbeddingSettings,
-  ContextEmbeddingTestResult,
-  ContextRerankSettings,
-  ContextRerankTestResult,
-  TabId,
-} from "@zcode/shared";
+import type { TabId } from "@zcode/shared";
 import type { useModelSelectionServiceView } from "@/hooks/useModelSelectionView.js";
 import type { buildRegistryModelSelectGroups } from "@/lib/modelSelectionGroups.js";
+
+// 修复原因（2026-12-28）：基础端口若留在本文件，路由公开重导出会形成
+// contract.ts → indexWorkspaceRouting.ts → contract.index.ts → contract.ts 的环。
+// 抽到无反向依赖的叶子契约后，保留原公开导出与路由语义，同时让各契约按单向依赖聚合。
+export type { ContextServicePort } from "./contract.context.js";
 
 // 胶囊与管理页共用只读路由判定，不经页面入口加载设置组件，也不各自猜测当前 Host。
 export {
@@ -27,23 +26,6 @@ export interface ContextEngineSettingsSectionProps {
   remoteSessionId?: string;
   /** 旧远端 tab 可能还未写回 identity，此时不能仅凭路径高亮同名本机行。 */
   workspaceTabId?: TabId;
-}
-
-/**
- * UI 只消费 Context Engine 的读面（v3 管理动作见 `contract.index.ts`）。
- *
- * `ContextIndexAdminPort` 单独承载索引批读与管理动作；基础服务只保留端点连通性测试能力。
- * 管理页和胶囊只用批读状态，不回退到可能触发建库的旧版 `getStatus`。
- */
-export interface ContextServicePort {
-  testEmbeddingConnection?(
-    settings: ContextEmbeddingSettings,
-    apiKey?: string,
-  ): Promise<ContextEmbeddingTestResult>;
-  testRerankConnection?(
-    settings: ContextRerankSettings,
-    apiKey?: string,
-  ): Promise<ContextRerankTestResult>;
 }
 
 export interface CredentialServicePort {

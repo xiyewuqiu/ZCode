@@ -226,7 +226,10 @@ async function resumeOnDemandRuntime(input: {
   config?: Record<string, unknown>;
   failActivationWrite?: boolean;
 }) {
-  const sessionId = createSessionId(`dwf-on-demand-resume-${Math.random().toString(36).slice(2)}`);
+  // 修复原因（2026-12-28）：恢复必须使用持久化会话本身的 ID。另造 ID 会先触发跨会话校验，
+  // 无法验证按需激活；不改写消息和 part，混入异会话的历史仍应由 runtime 拒绝。
+  const sessionId =
+    input.messages[0]?.info.sessionID ?? input.entries?.[0]?.sessionID ?? createSessionId();
   const saveSessionEntry = vi.fn(async (entry: SessionEntryInfo) => {
     if (input.failActivationWrite && entry.type === SESSION_ENTRY_DYNAMIC_WORKFLOW_ACTIVATION)
       throw new Error("disk I/O error");

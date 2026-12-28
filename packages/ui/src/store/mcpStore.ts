@@ -141,7 +141,6 @@ interface McpStoreState {
 
 export const useMcpStore = create<McpStoreState>((set, get) => {
   let loadMcpPromise: Promise<boolean> | null = null;
-  let loadMcpWorkspaceKey: string | null = null;
   const statusListEpochs: Record<ZCodeMcpListMode, number> = {
     connect: 0,
     status: 0,
@@ -150,11 +149,6 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
   function invalidateStatusListRequests(): void {
     statusListEpochs.connect += 1;
     statusListEpochs.status += 1;
-  }
-
-  function currentTargetKey(): string {
-    const { currentAuthorityKey, currentWorkspaceIdentity, currentProjectPath } = get();
-    return `${currentAuthorityKey?.trim() || "workspace"}\0${currentWorkspaceIdentity?.trim() || currentProjectPath}`;
   }
 
   /**
@@ -295,29 +289,14 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         return false;
       }
 
-      const requestWorkspaceKey = currentTargetKey();
-      if (loadMcpPromise && loadMcpWorkspaceKey === requestWorkspaceKey) {
-        return await loadMcpPromise;
-      }
-      if (loadMcpPromise) {
-        await loadMcpPromise;
-      }
-
-      if (currentTargetKey() !== requestWorkspaceKey) {
-        // 该调用等待上一轮 load 时已从 B 切到 C；交给 C 自己发起的 ensure/load 调用处理。
-        return false;
-      }
-      if (loadMcpPromise && loadMcpWorkspaceKey === requestWorkspaceKey) {
-        return await loadMcpPromise;
-      }
-
-      const { currentProjectPath, currentWorkspaceIdentity } = get();
-      const latestWorkspacePath = currentProjectPath || undefined;
-      loadMcpWorkspaceKey = requestWorkspaceKey;
-      loadMcpPromise = (async () => {
+      // 修复原因（2026-12-28）：同键换服务或 A→B→A 时，字符串键相等不代表仍是原读取。
+      // 换绑同步摘除旧 promise，只有当前 promise 能写回和收尾。先登记再调用服务，避免同步抛错或重入。
+      if (loadMcpPromise) return await loadMcpPromise;
+      const request: Promise<boolean> = Promise.resolve().then(async () => {
+        if (loadMcpPromise !== request) return false;
+        const { currentProjectPath, currentWorkspaceIdentity } = get();
+        const latestWorkspacePath = currentProjectPath || undefined;
         try {
-          // 等待上一目标 load 期间可能再次切换；目录服务取等待后的最新绑定，
-          // 与 requestWorkspaceKey 属于同一组目标，不能拿 B 的服务读取 C 的路径。
           const activeDirectoryService = resolveTargetDirectoryService();
           logger.info(
             `[mcpStore] loadMcpFromUserDirectory workspace=${latestWorkspacePath ?? "<none>"} identity=${currentWorkspaceIdentity ?? "<none>"}`,
@@ -327,29 +306,21 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
             { workspacePath: latestWorkspacePath },
             activeDirectoryService,
           );
-          if (currentTargetKey() !== requestWorkspaceKey) {
-            // workspace A 的异步目录读取可能晚于切换到 B 才返回；
-            // 旧结果包含 env/header/OAuth secret，不能写回共享 store 后被 B 的 Agent 消费。
-            return false;
-          }
+          if (loadMcpPromise !== request) return false;
           set(commitState({ nativeServers: servers }));
-          return true;
+          return loadMcpPromise === request;
         } catch (e) {
-          // 读取失败不是“配置为空”；调用方必须保持 workspace not-ready，
-          // 否则会显式下发空 mcpServers 并触发 replace，断开仍在运行的 MCP。
-          // remote session attachment 绑定前只能拿到断连代理；这是初始化时序，不是
-          // MCP 配置读取失败。只过滤该精确错误码，避免吞掉真实的目录或 RPC 故障。
-          if (!isRemoteWorkspaceDisconnectedError(e)) {
+          // 读取失败不是空目录；attachment 尚未就绪时的断连不报配置错误。
+          if (loadMcpPromise === request && !isRemoteWorkspaceDisconnectedError(e)) {
             logger.warn("[mcpStore] loadMcpFromUserDirectory failed", String(e));
           }
           return false;
         } finally {
-          loadMcpPromise = null;
-          loadMcpWorkspaceKey = null;
+          if (loadMcpPromise === request) loadMcpPromise = null;
         }
-      })();
-
-      return await loadMcpPromise;
+      });
+      loadMcpPromise = request;
+      return await request;
     },
 
     ensureLoadedForWorkspace: async (
@@ -362,25 +333,7 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         get().loadConfig();
       }
 
-      const normalizedWorkspacePath = workspacePath ?? "";
-      const normalizedWorkspaceIdentity = workspaceIdentity?.trim() || undefined;
-      const normalizedAuthorityKey = authorityKey?.trim() || undefined;
-      if (
-        normalizedWorkspacePath !== get().currentProjectPath ||
-        normalizedWorkspaceIdentity !== get().currentWorkspaceIdentity ||
-        normalizedAuthorityKey !== get().currentAuthorityKey
-      ) {
-        get().setCurrentProjectPath(
-          normalizedWorkspacePath,
-          normalizedWorkspaceIdentity,
-          directoryService,
-          normalizedAuthorityKey,
-        );
-      } else if ((directoryService ?? null) !== get().currentDirectoryService) {
-        // 同一目标换了服务对象（例如 attachment 换代）：只换绑服务，不清空列表。
-        set({ currentDirectoryService: directoryService ?? null });
-      }
-
+      get().setCurrentProjectPath(workspacePath ?? "", workspaceIdentity, directoryService, authorityKey);
       return await get().loadMcpFromUserDirectory();
     },
 
@@ -593,8 +546,15 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         return;
       }
       set((state) => {
+        // 修复原因（2026-12-28）：Host 用当前审核结论覆盖旧连接状态时仍可带回旧授权地址。
+        // 行、OAuth 轮询和焦点刷新必须消费同一份收窄后的投影，不能只隐藏行上的按钮。
         const nextStatusSnapshots =
-          mode === "status" ? { ...state.statusSnapshots, ...statuses } : statuses;
+          mode === "status" ? { ...state.statusSnapshots, ...statuses } : { ...statuses };
+        for (const [name, snapshot] of Object.entries(statuses)) {
+          if (snapshot.status === "untrusted" || snapshot.status === "disabled") {
+            nextStatusSnapshots[name] = { ...snapshot, authorization: undefined, toolCount: 0 };
+          }
+        }
         return {
           statusSnapshots: nextStatusSnapshots,
           servers: mergeMcpServerStatusSnapshots(state.servers, nextStatusSnapshots, {
@@ -609,45 +569,30 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
     getServer: (id) => get().servers.find((s) => s.id === id),
 
     setCurrentProjectPath: (path, workspaceIdentity, directoryService, authorityKey) => {
+      const state = get();
+      const identity = workspaceIdentity?.trim() || undefined;
+      const authority = authorityKey?.trim() || undefined;
+      const service = directoryService ?? null;
+      if (
+        path === state.currentProjectPath && identity === state.currentWorkspaceIdentity &&
+        authority === state.currentAuthorityKey && service === state.currentDirectoryService
+      ) return;
+
+      // 修复原因（2026-12-28）：旧服务可见的目录、启停投影和审核摘要不代表新绑定有权读取。
+      // 在通知订阅者之前一起作废读取和两种状态回包，不能等待旧服务让出单飞位置。
+      loadMcpPromise = null;
       invalidateStatusListRequests();
-      const {
-        config,
-        currentProjectPath,
-        currentWorkspaceIdentity,
-        currentAuthorityKey,
-        deletedPreloadMcpServers,
-        enabledStates,
-        isConfigLoaded,
-        nativeServers,
-        servers,
-      } = get();
-      const normalizedWorkspaceIdentity = workspaceIdentity?.trim() || undefined;
-      const normalizedAuthorityKey = authorityKey?.trim() || undefined;
-      const workspaceChanged =
-        path !== currentProjectPath ||
-        normalizedWorkspaceIdentity !== currentWorkspaceIdentity ||
-        normalizedAuthorityKey !== currentAuthorityKey;
-      const nextNativeServers = workspaceChanged ? [] : nativeServers;
       set({
         currentProjectPath: path,
-        currentWorkspaceIdentity: normalizedWorkspaceIdentity,
-        currentAuthorityKey: normalizedAuthorityKey,
-        currentDirectoryService: directoryService ?? null,
-        nativeServers: nextNativeServers,
+        currentWorkspaceIdentity: identity,
+        currentAuthorityKey: authority,
+        currentDirectoryService: service,
+        nativeServers: [],
+        enabledStates: {},
         statusSnapshots: {},
-        servers: buildServerList(
-          config,
-          nextNativeServers,
-          enabledStates,
-          deletedPreloadMcpServers,
-          workspaceChanged ? [] : servers,
-        ),
+        servers: [],
       });
-      if (isConfigLoaded && workspaceChanged) {
-        // 切换到远程 workspace 后配置加载是异步的；等待期间必须先清空 A 的
-        // user-level MCP，不能把其 env/header/OAuth clientSecret 暂存为 B 的可发送配置。
-        void get().loadMcpFromUserDirectory();
-      }
+      if (state.isConfigLoaded) void get().loadMcpFromUserDirectory();
     },
 
     getEnabledMcpServersForZCode: (_provider) => {

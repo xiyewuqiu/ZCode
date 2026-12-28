@@ -1,5 +1,7 @@
 import { resolveDeferredToolCall } from "../../tool/deferred-call.js";
 import {
+  LOCAL_TOOL_SEARCH_NAME,
+  TOOL_SEARCH_NAME,
   providerReplayPartMetadata,
   sortByCompleteIndex,
   type ToolSearchExecutionContext,
@@ -114,6 +116,12 @@ export function createStreamingToolCoordinator(
     const accepted = acceptedToolCalls.get(toolCall.id);
     if (accepted) return accepted;
     const admission = resolveDeferredToolCall(toolCall, options.toolSearch, runtime.registry);
+    // 修复原因（2026-12-28）：executor 以 ToolSearch 正名回执，原先按 LocalToolSearch 准入，
+    // 真回执被严格同名校验拒收。仅在本步目录确认别名时统一调用身份，不改模型原件或放宽结算。
+    if (toolCall.name === LOCAL_TOOL_SEARCH_NAME &&
+        runtime.registry.getMetadata(toolCall.name)?.name === TOOL_SEARCH_NAME) {
+      admission.call = { ...admission.call, name: TOOL_SEARCH_NAME };
+    }
     acceptedToolCalls.set(toolCall.id, admission);
     return admission;
   };

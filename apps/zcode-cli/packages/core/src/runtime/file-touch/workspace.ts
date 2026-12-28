@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { isRemoteWorkspaceIdentity } from "@zcode/shared";
 import { isPathWithin } from "@zcode/shared/node";
 import { normalizeToolPathForComparison } from "../../tool/path-normalization.js";
-import type { FileTouchWorkspace } from "./contract.js";
+import type { FileTouchWorkspace } from "./contract.types.js";
 
 const MAX_LINK_HOPS = 40;
 

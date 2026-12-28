@@ -147,7 +147,7 @@ Agent Team `WorkClaim.files` 不写入 FileTouch 索引，也不从 FileTouch �
 - **AT01–AT06**：父子登记、错父/旧分支、冷恢复、V4 seed、移除与关闭只反映 registry 真实事实；历史无执行权。
 - **AT07–AT12**：版本稳定与冲突、member/child registry collision、恢复期间替换/删除、无效历史和作用域变化均 fail-closed。
 - **AT13–AT18**：旧登记 waiter、park/unpark、终态能力清理、回滚原件、同名换代、非法时间和 stale patch 不污染后继。
-- **AT19–AT20**：owner close 抛错只收敛原代残留。即使拒绝原因为 `undefined`，本次关闭也必须保留该拒绝；若清理同时失败，聚合错误首项仍为原拒绝原因。重试不收敛新登记。硬退出把历史 running/parked 标为 lost，不伪造成功。
+- **AT19–AT20**：owner close 抛错只收敛原代残留。即使拒绝原因为 `undefined`，本次关闭也必须保留该拒绝；若清理同时失败，聚合错误首项仍为原拒绝原因。重试必须复用首次关闭捕获的原登记执行身份，不能把同号新登记传给 owner 的停止入口或收敛为 `lost`。硬退出把历史 running/parked 标为 lost，不伪造成功。
 - **AT21–AT22**：同步发布重入、迟到取消/完成、Windows 冷恢复路径和原件校验不跨代。
 - **AT23–AT24**：文件/依赖声明版本化、Windows 大小写冲突、parked 持有、失败释放、依赖 stale、旧 claim 不能覆盖新 claim，准备失败只允许原件回滚。
 - **等待/通知**：已终态不注册 waiter；同批共享 timeout；背景模式不增加 open-set；registry remove/换代释放旧 waiter；报告写完后通知和终态事件只认原 execution。

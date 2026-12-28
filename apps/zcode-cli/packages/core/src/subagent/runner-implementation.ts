@@ -67,6 +67,7 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
   const shutdown = new AbortController();
   let closed = false;
   let closePromise: Promise<void> | undefined;
+  let closeTargets: readonly { taskId: string; executionId?: string; registration?: symbol }[] | undefined;
   // agentId → 这个 agent 当前执行还没结束的工作（07-subagent.md「SendMessage 当前范围」）：child 执行、child runtime
   // 的关闭（失败时句柄留给 owner 关闭）、后台运行与收尾、停止入口的收尾、恢复的准备、启动阶段补写的终态事件。task 是
   // 终态不代表这些工作已结束；这里有记录时 SendMessage 不恢复。前台启动的收尾在 Agent 结果返回前做完：child 自己
@@ -438,12 +439,32 @@ export function createExploreSubagentPort(options: ExploreSubagentPortOptions): 
     close: () => {
       closed = true;
       closePromise ??= (async () => {
-        // 沿单任务停止链先提交终态再取消，避免 abort guard 与停止入口竞争发布终态。
-        // 全部 stop 并行发起；某个终态写入失败也必须继续广播 owner 取消。
+        // 修复原因（2026-12-28）：owner close 失败后重试不能重新枚举 registry；同 taskId 的后继登记
+        // 不是本次 owner 的残留，必须同时核对首次登记 token 与 executionId。
+        const retrying = closeTargets !== undefined;
+        const targets = closeTargets ??= Object.values(registry.all())
+          .filter((task) => task.type === "local_agent" && !isTerminalRuntimeTask(task))
+          .map(({ taskId, executionId }) => ({
+            taskId,
+            executionId,
+            registration: registry.agentTeamRegistration?.(taskId),
+          }));
         const stopped = await Promise.allSettled(
-          Object.values(registry.all())
-            .filter((task) => task.type === "local_agent" && !isTerminalRuntimeTask(task))
-            .map((task) => port.stopTask!(task.taskId)),
+          targets.map(({ taskId, executionId, registration }) => {
+            const current = registry.get(taskId);
+            const currentRegistration = registry.agentTeamRegistration?.(taskId);
+            // 已有 registration 时首次尝试也必须认原件；无 token 仅允许首次按旧语义尝试，重试直接拒绝。
+            if (
+              (registration !== undefined && currentRegistration !== registration) ||
+              (registration === undefined && retrying) ||
+              current === undefined ||
+              (executionId !== undefined && current.executionId !== executionId)
+            ) return undefined;
+            return port.stopTask!(
+              taskId,
+              executionId === undefined ? undefined : { expectedExecutionId: executionId },
+            );
+          }),
         );
         shutdown.abort(new Error("Session runtime closed"));
         for (const controller of abortControllers.values())

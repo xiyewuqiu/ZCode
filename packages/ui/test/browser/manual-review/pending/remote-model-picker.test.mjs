@@ -15,6 +15,7 @@ import { chromium } from "playwright-core";
 
 const root = fileURLToPath(new URL("../../../../../../", import.meta.url));
 const entry = "/packages/ui/test/browser/manual-review/pending/remote-model-picker.fixture.tsx";
+const discoveryEntry = "/packages/ui/test/browser/manual-review/pending/remote-model-discovery.fixture.tsx";
 const artifacts = join(root, "packages/desktop/.e2e-artifacts/remote-model-picker");
 const PANEL = '[data-testid="model-provider-fetch-remote-panel"]';
 const CONFIRM = '[data-testid="model-provider-fetch-remote-confirm"]';
@@ -33,11 +34,14 @@ before(async () => {
         configureServer(vite) {
           vite.middlewares.use(async (req, res, next) => {
             if (!req.url?.startsWith("/fixture?")) return next();
+            const script = new URL(req.url, "http://localhost").searchParams.has("rmd")
+              ? discoveryEntry
+              : entry;
             res.setHeader("Content-Type", "text/html");
             res.end(
               await vite.transformIndexHtml(
                 req.url,
-                `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1" /></head><body><div id="root"></div><script type="module" src="${entry}"></script></body></html>`,
+                `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1" /></head><body><div id="root"></div><script type="module" src="${script}"></script></body></html>`,
               ),
             );
           });
@@ -47,7 +51,7 @@ before(async () => {
       tailwindcss(),
     ],
     resolve: { alias: { "@": `${root}packages/ui/src` } },
-    optimizeDeps: { entries: [entry.slice(1)] },
+    optimizeDeps: { entries: [entry.slice(1), discoveryEntry.slice(1)] },
     server: {
       host: "127.0.0.1",
       port: 0,
@@ -93,6 +97,167 @@ async function openPage(page, options = {}) {
   }
   await page.evaluate(() => document.fonts.ready);
   return errors;
+}
+
+// 这里使用真实供应商卡片，不能借独立 Picker 夹具的本地 selection 验证请求生命周期。
+async function withDiscovery(run, compact = false) {
+  const page = await browser.newPage({ viewport: { width: compact ? 390 : 1120, height: 940 } });
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  try {
+    await page.goto(`${origin}fixture?rmd${compact ? "&compact" : ""}`);
+    const fetch = page.getByTestId("model-provider-fetch-remote-button");
+    const panel = page.locator(PANEL);
+    const confirm = page.locator(CONFIRM);
+    const alert = page.getByTestId("model-provider-fetch-remote-error");
+    const calls = () => page.evaluate(() => window.rmd.requests);
+    const release = (index, ids = [], error) => page.evaluate(
+      (args) => window.rmd.release(...args), [index, error, ids],
+    );
+    const discover = async () => {
+      const index = (await calls()).length;
+      await fetch.click();
+      assert.equal((await calls())[index]?.kind, "discover");
+      assert.equal(await fetch.getAttribute("aria-busy"), "true");
+      return index;
+    };
+    await fetch.waitFor();
+    await release(await discover(), ["seed-one", "seed-two"]);
+    await panel.waitFor();
+    await run({
+      page, fetch, panel, confirm, alert, calls, release, discover,
+      cancel: panel.getByRole("button", { name: compact ? "取消" : "Cancel", exact: true }),
+      checkbox: (id) => panel.getByRole("checkbox", { name: id, exact: true }),
+    });
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
+}
+
+test("RMD01 关闭后迟到的成功或失败均不重开；未关闭时刷新失败保留原选择", () =>
+  withDiscovery(async ({ page, alert, panel, cancel, checkbox, discover, release, confirm }) => {
+    await checkbox("seed-one").click();
+    await release(await discover(), [], "current-error");
+    assert.equal(await alert.textContent(), "current-error");
+    assert.deepEqual(await rowIds(page), ["seed-one", "seed-two"]);
+    assert.equal(await checkbox("seed-one").isChecked(), false);
+    assert.equal(await checkbox("seed-two").isChecked(), true);
+    for (const error of [undefined, "closed-error"]) {
+      const old = await discover();
+      assert.ok(await confirm.isDisabled());
+      await cancel.click();
+      await release(old, ["stale"], error);
+      assert.equal(await panel.count(), 0);
+      assert.equal(await alert.count(), 0);
+      if (!error) await release(await discover(), ["again"]);
+    }
+  }, true));
+
+for (const late of [false, true]) {
+  for (const staleError of [undefined, "stale-error"]) {
+    test(`RMD01 A ${staleError ? "失败" : "成功"}在 B ${late ? "之后" : "之前"}，不覆盖新一轮`, () =>
+      withDiscovery(async ({ page, fetch, panel, alert, cancel, checkbox, discover, release }) => {
+        const a = await discover();
+        await cancel.click();
+        const b = await discover();
+        if (!late) await release(a, ["stale"], staleError);
+        assert.equal(await panel.count(), 0);
+        assert.equal(await alert.count(), 0);
+        assert.ok(await fetch.isDisabled());
+        assert.equal(await fetch.getAttribute("aria-busy"), "true");
+        const currentError = late && !staleError ? "new-error" : undefined;
+        await release(b, ["fresh"], currentError);
+        if (late) await release(a, ["stale"], staleError);
+        assert.ok(await fetch.isEnabled());
+        if (currentError) {
+          assert.equal(await panel.count(), 0);
+          assert.equal(await alert.textContent(), currentError);
+        } else {
+          assert.equal(await alert.count(), 0);
+          assert.deepEqual(await rowIds(page), ["fresh"]);
+          assert.ok(await checkbox("fresh").isChecked());
+        }
+      }));
+  }
+}
+
+test("RMD02 拉取前后各保存一个模型，31 → 30 → 29；搜索、提交和重试服从 Host 发布", () =>
+  withDiscovery(async ({ page, fetch, panel, alert, confirm, checkbox, calls, discover, release }) => {
+    const ids = Array.from({ length: 31 }, (_, i) => `sample-${String(i).padStart(2, "0")}`);
+    const publish = (members) => page.evaluate((value) => window.rmd.publish(value), members);
+    async function saveMember(i) {
+      const index = (await calls()).length;
+      await page.getByTestId("model-provider-add-model-button").click();
+      const id = page.locator("[data-model-identity-row] input");
+      await id.fill(ids[i]);
+      await id.blur();
+      await page.getByRole("button", { name: "Save", exact: true }).click();
+      await page.waitForFunction((n) => window.rmd.requests.length > n, index);
+      assert.deepEqual((await calls())[index], { kind: "single", providerId: "A", ids: [ids[i]] });
+      await publish(ids.slice(0, i + 1));
+      await release(index);
+      await id.waitFor({ state: "detached" });
+    }
+    const discovery = await discover();
+    await saveMember(0);
+    await release(discovery, ids);
+    assert.equal(await confirm.textContent(), "Add 30 selected");
+    await saveMember(1);
+    assert.equal(await confirm.textContent(), "Add 29 selected");
+    const search = panel.getByRole("searchbox");
+    await search.fill("sample-0");
+    await panel.getByRole("button", { name: "Clear all" }).click();
+    assert.equal(await confirm.textContent(), "Add 21 selected");
+    await panel.getByRole("button", { name: "Select all" }).click();
+    for (const id of ids.slice(0, 2)) {
+      assert.ok(await checkbox(id).isDisabled());
+      assert.equal(await checkbox(id).isChecked(), false);
+    }
+    await search.fill("");
+    assert.equal((await calls()).filter((call) => call.kind === "discover").length, 2);
+    const batch = (await calls()).length;
+    await confirm.click();
+    assert.ok(await fetch.isDisabled());
+    assert.deepEqual((await calls())[batch], { kind: "batch", providerId: "A", ids: ids.slice(2) });
+    await release(batch, [], "batch-error");
+    assert.deepEqual((await calls())[batch + 1].ids, [ids[2]]);
+    await release(batch + 1, [], "first-error");
+    assert.deepEqual((await calls())[batch + 2].ids, [ids[3]]);
+    // 第二项待决期间，Host 确认首个失败项和其余成员；不能重复补写或把已确认项放回重试列表。
+    await publish(ids.filter((id) => id !== ids[3]));
+    await release(batch + 2, [], "remaining-error");
+    assert.equal((await calls()).length, batch + 3);
+    assert.ok(await fetch.isEnabled());
+    assert.equal(await alert.textContent(), `Failed to add: ${ids[3]}`);
+    assert.equal(await confirm.textContent(), "Add 1 selected");
+    assert.ok(await checkbox(ids[3]).isChecked());
+    assert.equal(await panel.getByRole("checkbox", { checked: true }).count(), 1);
+  }));
+
+for (const action of ["switch-card", "toggle-entry"]) {
+  test(`RMD03 ${action} 往返不继承预览或迟到回执`, () =>
+    withDiscovery(async ({ page, fetch, panel, confirm, alert, calls, discover, release }) => {
+      const change = page.getByTestId(action);
+      for (const error of [undefined, "old-card-error"]) {
+        const old = await discover();
+        await change.click();
+        if (action === "toggle-entry") assert.equal(await fetch.count(), 0);
+        else await page.locator('main[data-provider="B"]').waitFor();
+        assert.equal(await confirm.count(), 0);
+        if (!error) await release(old, ["old-card"]);
+        assert.equal(await panel.count(), 0);
+        await change.click();
+        assert.equal(await panel.count(), 0);
+        assert.equal((await calls()).length, old + 1);
+        const next = await discover();
+        if (error) await release(old, [], error);
+        assert.equal(await alert.count(), 0);
+        assert.ok(await fetch.isDisabled());
+        await release(next, ["new-card"]);
+        assert.deepEqual(await rowIds(page), ["new-card"]);
+      }
+    }));
 }
 
 test("搜索框在候选超过 8 个时出现，并能过滤列表", async () => {

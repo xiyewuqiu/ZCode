@@ -170,8 +170,9 @@ describe("ToolExecutor Agent telemetry", () => {
       },
       handler: async () => "unexpected",
     });
+    let start: ToolTraceStart | undefined;
     const executor = createToolExecutor({
-      agentTelemetry: recordingTelemetry(lifecycle, () => {}),
+      agentTelemetry: recordingTelemetry(lifecycle, (input) => { start = input; }),
       emitEvent: async () => {},
       permissionService: new PermissionService(defaultPermissionConfig),
       registry,
@@ -188,6 +189,9 @@ describe("ToolExecutor Agent telemetry", () => {
       { signal: controller.signal },
     );
 
+    // 修复原因（2026-12-28）：未准入不能再查目录，业务结果仍保留原名，遥测只能用受控占位。
+    expect(start?.registeredToolName).toBe("unknown");
+    expect(result.toolName).toBe("CancelledBeforeHandler");
     expect(result.success).toBe(false);
     expect(lifecycle).toEqual(["tool.start", "tool.run", "tool.cancel:abort_signal"]);
   });

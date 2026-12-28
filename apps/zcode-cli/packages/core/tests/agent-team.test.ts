@@ -20,6 +20,7 @@ import {
   type AgentTeamChildTasks,
   type RuntimeTaskSnapshot,
 } from "../src/subagent/runtime-task-registry.js";
+import { createExploreSubagentPort } from "../src/subagent/runner-implementation.js";
 import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
 import type { SubagentRunMetadata } from "../src/subagent/runner.js";
 import { done, usage } from "./subagent-profile-scenario.js";
@@ -908,6 +909,33 @@ describe("Agent Team coordinator exit", () => {
     } finally {
       watch.dispose();
     }
+  });
+
+  it("AT19: owner close retry does not stop a same-id replacement registration", async () => {
+    const { registry, team } = projectionFixture();
+    const ownerFailure = new Error("owner close failed");
+    const closeOwnedRuntimes = vi.fn(async () => {}).mockRejectedValueOnce(ownerFailure);
+    const owner = createExploreSubagentPort({
+      runtimeTaskRegistry: registry,
+      runExploreAgent: vi.fn(async () => { throw new Error("not used"); }),
+      emitParentEvent: vi.fn(async () => {}),
+      closeOwnedRuntimes,
+    });
+    const port = team.bind(owner);
+    registry.register(task("a", { outputFile: undefined }));
+
+    const firstCloseError = await port.close!().catch((error: unknown) => error);
+    expect(firstCloseError).toBeInstanceOf(AggregateError);
+    if (!(firstCloseError instanceof AggregateError)) throw new Error("Expected aggregate close error");
+    expect(firstCloseError.errors).toHaveLength(1);
+    expect(firstCloseError.errors[0]).toBe(ownerFailure);
+    expect(registry.get("a")?.status).toBe("killed");
+    registry.remove("a");
+    registry.register(task("a", { executionId: "run-a", outputFile: undefined }));
+
+    await port.close!();
+    expect(closeOwnedRuntimes).toHaveBeenCalledTimes(2);
+    expect(registry.get("a")).toMatchObject({ executionId: "run-a", status: "running" });
   });
 
   it("AT19: preserves an undefined owner rejection and leaves new registrations alone on retry", async () => {

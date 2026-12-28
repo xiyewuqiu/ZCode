@@ -227,9 +227,9 @@ describe("冷恢复", () => {
     /** 只让前 N 次 entry 读取失败（默认全部失败）。 */
     failEntryReadTimes?: number;
   }) {
-    const sessionId = createSessionId(
-      `session-features-resume-${Math.random().toString(36).slice(2)}`,
-    );
+    // 修复原因（2026-12-28）：恢复的 runtime 必须属于这批历史；随机生成另一会话会先触发归属校验，
+    // 根本走不到标签合并或 entry 读失败的分支。
+    const sessionId = input.messages[0]?.info.sessionID ?? input.entries?.[0]?.sessionID ?? createSessionId();
     const saveSessionEntry = vi.fn(async (_entry: SessionEntryInfo) => {});
     const { logger, warn } = warnLogger();
     let featureReads = 0;

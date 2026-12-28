@@ -1,6 +1,11 @@
 import { restorePermissionGrantMarker } from "../../helpers/permission-grant-resume.js";
 import { executionStateSchema, resolveExecutionState } from "@zcode/shared";
-import { SESSION_ENTRY_EXECUTION_STATE, type RecoveryCheckpointProjection, type SessionResumedPayload } from "@zcode/contracts";
+import {
+  SESSION_ENTRY_EXECUTION_STATE,
+  type MessageWithParts,
+  type RecoveryCheckpointProjection,
+  type SessionResumedPayload,
+} from "@zcode/contracts";
 import {
   CoreErrorType,
   SessionEventType,
@@ -106,19 +111,9 @@ async function hydrateFromStore(
     (await this.sessionStore.messages({
       sessionID: this.sessionId,
     }));
-  // 混入其他会话的预取结果不能当成“本会话没有回执”，更不能在水化时写回别人的 part。
-  if (
-    messages.some(
-      ({ info, parts }) =>
-        info.sessionID !== this.sessionId ||
-        parts.some((part) => part.sessionID !== this.sessionId || part.messageID !== info.id),
-    )
-  ) {
-    throw createCoreError(CoreErrorType.SessionCorrupted, "Session history ownership mismatch", {
-      context: { sessionId: this.sessionId },
-      recoverable: true,
-    });
-  }
+  // 恢复只能消费当前 session 的 materialization；混入其他会话的预取结果不能被过滤后继续水化，
+  // 否则后续 transcript / part 写回会把别人的历史带进当前 runtime。
+  assertSessionHistoryOwnership(this.sessionId, messages);
   const branch = initializeResumeTranscript.call(this, session, messages, traceContext);
   const { rewindCreatedMessageId, rewindKeptMessageIds, rewindTargetMessageId } = branch;
   // cold resume 的历史 hydration 会先清空 runtime-local read-state；必须在
@@ -366,4 +361,22 @@ async function hydrateFromStore(
     readFileStateSkippedUnreadableEditCount: readFileStateHydration.skippedUnreadableEditCount,
     traceId: traceContext.traceId,
   };
+}
+
+function assertSessionHistoryOwnership(
+  sessionId: AgentRuntimeInternal["sessionId"],
+  messages: readonly MessageWithParts[],
+): void {
+  if (
+    messages.some(
+      ({ info, parts }) =>
+        info.sessionID !== sessionId ||
+        parts.some((part) => part.sessionID !== sessionId || part.messageID !== info.id),
+    )
+  ) {
+    throw createCoreError(CoreErrorType.SessionCorrupted, "Session history ownership mismatch", {
+      context: { sessionId },
+      recoverable: true,
+    });
+  }
 }

@@ -14,7 +14,7 @@ import {
   REMOTE_WORKSPACE_BIND_SESSION_MISSING_ERROR_CODE, WORKSPACE_SESSION_GENERATION_CHANGED_ERROR_CODE,
 } from "@zcode/shared";
 import type {
-  GitFileChange, ModelSelection, PromptEnhanceExternalEvidenceProvider,
+  ContextStatusSnapshot, GitFileChange, ModelSelection, PromptEnhanceExternalEvidenceProvider,
   PromptEnhanceIndexStatus, PromptEnhanceRequest,
   ZCodeWorkspaceModelMessage, ZCodeWorkspaceModelTool, ZCodeWorkspaceModelToolCall,
 } from "@zcode/shared";
@@ -150,7 +150,17 @@ function createStatusReader(service: CreatePromptEnhancerServiceOptions["context
     // 修复原因（2026-12-27）：请求已在模型选择前冻结为未启用时，不能再读冷摘要把旧索引借给本轮。
     if (readEnablement && !initialEnablement) return "index_disabled";
     if (!service.listIndexStatuses) return "unavailable"; // 旧 getStatus 可能建库。
-    const snapshots = await service.listIndexStatuses([workspacePath], { startIndexing: false });
+    // 修复原因（2026-12-28）：末帧批查也可能跨过关停点。空结果或普通异常若直接降级，
+    // 已处于 unavailable 的请求不会再触发下一次复核，旧稿就会被当作有效终稿。
+    let snapshots: ContextStatusSnapshot[];
+    try {
+      snapshots = await service.listIndexStatuses([workspacePath], { startIndexing: false });
+    } catch (error) {
+      const failure = indexFailure(error);
+      assertOriginalEnablement();
+      return failure;
+    }
+    assertOriginalEnablement();
     const snapshot = snapshots?.[0];
     if (!snapshot) return "unavailable";
     const identity = snapshot.workspaceIdentity?.trim() ?? "";
@@ -169,7 +179,6 @@ function createStatusReader(service: CreatePromptEnhancerServiceOptions["context
     }
     owner ??= host;
     connection ||= session;
-    assertOriginalEnablement();
     return classifyPromptEnhanceIndexStatus(snapshot);
   };
 }

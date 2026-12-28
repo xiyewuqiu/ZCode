@@ -2670,6 +2670,8 @@ from the runtime, never from the config object the app assembled.
 | `resumeWorkflowRun` or `amendWorkflowRunSettings` accepted for a run of this session, or a saved workflow launched into this session from the hub (`startSavedWorkflowRun`) | the runtime methods behind those commands, after the run is started and before its turn is queued | each starts an engine whose completion notification tells the model to use `GetWorkflowRun`; a model told that with no such tool would be stuck |
 | resume of a session whose records show a workflow | `resume.ts`, after the persisted messages are loaded, before the first turn | the activation entry is present; or, for sessions born under `alwaysOn` or before this rule, a persisted user message whose text is a `/workflow` command (user prompts persist as `displayInput`, the raw command), or any persisted tool call named one of the ten |
 
+Cold resume consumes only a materialization owned by the resumed session: every message and part must carry that session ID, and every part must point to its containing message. A foreign or mixed prefetch is session corruption and is rejected before transcript hydration; it is not filtered into a partial history. The history scan above therefore runs only after the ownership check, so activation cannot be inferred from another session's records.
+
 Nothing else activates. An explicit request in prose ("use a workflow to …") is not a
 trigger: before activation the model has no `CreateWorkflow`, so it does what it does under
 `disabled`, delegates with `Agent` or does the work itself. Under `onDemand` the `/workflow`

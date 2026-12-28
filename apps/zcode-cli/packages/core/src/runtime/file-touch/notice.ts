@@ -1,4 +1,4 @@
-import type { FileTouchConflict, FileTouchLineRange } from "./contract.js";
+import type { FileTouchConflict, FileTouchLineRange } from "./contract.types.js";
 
 export const MAX_CONFLICTS_PER_NOTICE = 8;
 

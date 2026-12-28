@@ -17,7 +17,9 @@ import { createTestSessionEventStore } from "./test-event-store.js";
 import { createTestModelFactory } from "./test-runtime-model.js";
 import { createRecordingMessageStore } from "./runtime-output-token-continuation-test-helpers.js";
 
-const CALL_IDS = ["settlement-first", "settlement-second", "settlement-third"];
+// 修复原因（2026-12-28）：createToolCallId 会加前缀。模型与流式回执必须从同一批 ID 取值，
+// 否则模拟回执会被当成无关调用，测试实际执行的是普通批量路径。
+const CALL_IDS = ["settlement-first", "settlement-second", "settlement-third"].map((id) => createToolCallId(id));
 const OUTPUTS = ["first output", "second output", "third output"];
 const IMAGE_DATA = "data:image/png;base64,c2V0dGxlbWVudA==";
 const IMAGE_CONTENT = [{ type: "image" as const, mediaType: "image/png", dataUrl: IMAGE_DATA }];
@@ -39,7 +41,6 @@ function createFixture(
   const firstCompleted = Promise.withResolvers<void>();
   const siblingsStarted = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
   const requests: Array<readonly ModelInputMessage[]> = [];
-  const registry = createToolRegistry();
   const artifacts = new Map<string, string>();
   let injectFailure = Boolean(options.failure);
   const savePart = store.savePart.bind(store);
@@ -95,8 +96,8 @@ function createFixture(
       return { uri, content, bytes: content.length, contentType: "text/plain" };
     },
   };
-  const handlers = CALL_IDS.map((id, index) => {
-    const handler = vi.fn(async (_input, context) => {
+  const handlers = CALL_IDS.map((_, index) => {
+    return vi.fn(async (_input, context) => {
       if (options.blockSiblings && index > 0) {
         siblingsStarted[index - 1]!.resolve();
         await new Promise<void>((_resolve, reject) => {
@@ -113,25 +114,31 @@ function createFixture(
         ? { text: OUTPUTS[index], modelUsage: { inputTokens: 1, outputTokens: 1 } }
         : OUTPUTS[index];
     });
-    registry.register({
-      inputSchema: {},
-      metadata: {
-        name: `Read${index}`,
-        concurrentSafe: true,
-        destructive: false,
-        needsApproval: false,
-        readOnly: true,
-        riskLevel: "low",
-        sideEffectScope: "none",
-      },
-      handler,
-      ...(options.rawBudget && index === 0
-        ? { resultBudget: { maxInlineBytes: 1000, maxModelBytes: 1000, maxModelTokens: 50, strategy: "truncate" as const } }
-        : {}),
-      ...(options.image && index === 0 ? { formatModelContent: () => IMAGE_CONTENT } : {}),
-    });
-    return handler;
   });
+  // 修复原因（2026-12-28）：冷启动需独占新目录和新条目；共用 handler 探针，仍能发现恢复时重复执行。
+  function createRegistry() {
+    const registry = createToolRegistry();
+    handlers.forEach((handler, index) => {
+      registry.register({
+        inputSchema: {},
+        metadata: {
+          name: `Read${index}`,
+          concurrentSafe: true,
+          destructive: false,
+          needsApproval: false,
+          readOnly: true,
+          riskLevel: "low",
+          sideEffectScope: "none",
+        },
+        handler,
+        ...(options.rawBudget && index === 0
+          ? { resultBudget: { maxInlineBytes: 1000, maxModelBytes: 1000, maxModelTokens: 50, strategy: "truncate" as const } }
+          : {}),
+        ...(options.image && index === 0 ? { formatModelContent: () => IMAGE_CONTENT } : {}),
+      });
+    });
+    return registry;
+  }
   const modelFactory = createTestModelFactory({
     async generateText(request) {
       requests.push(structuredClone(request.messages));
@@ -153,7 +160,7 @@ function createFixture(
         eventStore: events,
         sessionStore: store as unknown as SessionStorePort,
         artifactStore,
-        toolRegistry: registry,
+        toolRegistry: createRegistry(),
         modelFactory,
       },
     );
@@ -264,7 +271,7 @@ describe("runtime tool result settlement", () => {
   it.each([true, false])("does not re-execute streamed calls (matching receipt: %s)", async (matched) => {
     const fixture = createFixture();
     const owner = fixture.runtime as unknown as AgentRuntimeInternal;
-    const toolCallId = createToolCallId(CALL_IDS[0]);
+    const toolCallId = CALL_IDS[0]!;
     const first = {
       toolCallId, partID: createPartId(), input: { source: "first" },
       result: {

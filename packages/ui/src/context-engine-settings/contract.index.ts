@@ -7,7 +7,7 @@
  * 普通失败不能污染其他能力、其他 Host 或重连后的新代理。
  */
 import type { ContextIndexRootInfo, ContextStatusSnapshot } from "@zcode/shared";
-import type { ContextServicePort } from "./contract.js";
+import type { ContextServicePort } from "./contract.context.js";
 
 export { isProxyMethodNotFoundError } from "@zcode/rpc";
 export type IndexService = ContextServicePort & ContextIndexAdminPort;

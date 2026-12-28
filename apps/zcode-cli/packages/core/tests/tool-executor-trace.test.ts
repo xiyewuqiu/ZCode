@@ -180,7 +180,7 @@ describe("ToolExecutor trace propagation", () => {
     });
   });
 
-  it("forces empty names through registry miss before hooks, permission, or handler", async () => {
+  it.each(["", "  "])("forces empty name %j through registry miss before hooks, permission, or handler", async (name) => {
     const sessionId = createSessionId("empty-tool-registry-miss");
     const turnId = createTurnId("empty-tool-turn");
     const traceContext = createRootTraceContext({ sessionId, turnId });
@@ -220,7 +220,7 @@ describe("ToolExecutor trace propagation", () => {
       {
         id: toolCallId,
         input: {},
-        name: "  ",
+        name,
       },
       { traceContext },
     );
@@ -230,10 +230,10 @@ describe("ToolExecutor trace propagation", () => {
         message: "Model returned an invalid tool call: tool name is empty.",
         type: CoreErrorType.ToolNotFound,
       },
-      modelContent: "<tool_use_error>Error: No such tool available:   </tool_use_error>",
+      modelContent: `<tool_use_error>Error: No such tool available: ${name}</tool_use_error>`,
       success: false,
       toolCallId,
-      toolName: "  ",
+      toolName: name,
     });
     expect(registryGet).not.toHaveBeenCalled();
     expect(handler).not.toHaveBeenCalled();

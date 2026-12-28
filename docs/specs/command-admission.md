@@ -190,6 +190,9 @@ Host CAS 明确 stale     → 仅当 ACK commandId/type 匹配时，用 revision
 6. **child 绑定**：fork 和精确 selection side-chat 只允许同物理 client 的一次 nonce 反向绑定；换 client、换父代、第二 child、伪造 nonce、未确认 binding 和历史 duplicate 都不能登记 child。
 7. **blocked edit**：回滚被阻止时只返回原父 `editUserQuery / blocked`，不创建、不绑定、不登记侧聊路由；普通 edit 和数组/相似 payload 同样不能触发派生。
 8. **stale-run**：worktree gate、Worker 重启、runtime epoch 变化、连接关闭和父路由替换期间的旧命令不得投递；迟到 ACK 不清理后继 route。
+   - 服务端复现：在已有只读 Worker 上挂起模型就绪，先关闭并重开同号父会话或替换 Worker，再释放等待；原命令不得进入 `V4_METHODS.command`。冷启动原先没有 Worker 时仍可首次建路。Source 在闸门或模型准备期间断开、换代也必须在实际投递前拒绝；已投递的命令仍按原调用结算，不重发。
+   - 绑定复现：首次 `session/bindChild` 已确认，父 ACK 尚未到达时，同 Worker 以相同路径和 ID 重建父路由；重复同一 nonce 和 child 的反向请求不得回成功、不得再调 Host。同代重入仍共享首次结果。
+   - 桌面复现：删除 A 成功后同 ID 重新取得 B 的写代，重放原删除命令得到 `duplicate`；写权结算只解除本次封写，不向 Hub 发送 `session-deleted`，B 的 owner 及其派生写权不撤销。仅本次 `accepted` 可按原树结算删除。此约束不保证观察流不变，ACK 前已按原释放流程卸载的空闲子投影仍可失效。
 9. **CAS 边界**：只有匹配 commandId 的 stale ACK 使用 `revisionAtDecision` 做有限 CAS 重试；未知结果、失权或错 ACK 不重试。
 10. **不建第二事实源**：服务 busy、task index、projection、RuntimeCommandQueue 和历史 ACK 均不能单独报告 accepted、授权写入或 session 终态。
 11. **旧 RPC 屏障**：旧写、resume、stop、close 和后台取消按旧 schema 的同一规范化 sessionId 登记请求、检查交接与删除。带首尾空白的旧 stop/close 在等待期间换代，不停止或关闭后继实例。V4 opaque ID 不作此转换。

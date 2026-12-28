@@ -59,6 +59,16 @@ Native 保持 `ToolSearch`，Off 不暴露搜索控制工具。Registry 保持�
 `ToolSearch` handler，`LocalToolSearch` 通过既有 alias 机制执行；权限、Hook、scope 和持久化
 继续使用原身份，不在模式切换时修改共享 Registry，也不增加第二份搜索状态。
 
+流式与普通调用共用的 step 准入点只在当次 Registry 确认 `LocalToolSearch` 指向 `ToolSearch` 时，
+把该调用按 `ToolSearch` 固定到本步已有的准入记录。未登记或同名独立工具不改写。验收顺序：
+
+```text
+Local 模型声明 LocalToolSearch(id) → 准入 ToolSearch(id) → executor 回执 ToolSearch(id)
+  → 以原 ID 和准入名严格配对一次 → 记录 ToolSearch 历史 → Local 请求投影 LocalToolSearch
+```
+
+普通、流式和断流结算均不能放宽同号异名拒收；`DeferredToolCall` 的目标准入仍独立执行。
+
 `LocalToolSearch` 与 `ToolSearch` 共用同一 UI 搜索卡片、图标和中英文文案，均不可展开，
 悬停标题统一沿用 `ToolSearch`。
 参数生成期间及停止后可能仍保留模型原始名称，UI 必须同时识别两者，不依赖执行阶段

@@ -85,6 +85,8 @@ physical disconnect
 2. SSH、WSL、Docker 分别在目录解析、开流、首块上传后断线：A 不再送字节、进度或成功；旧命令等待者收到一次失败；同 Source 新 generation 可以重新传输。
 3. 认证后的 `server-info.serverId` 为空或与已绑定 Source 不同：拒绝当前 ingress，不落盘、不发布、不改投其它 Source。
 4. A workspace 已换到 B generation，旧 A session、旧 attachment、旧 ACK、旧 file transfer 和旧 provisioning 回调均不能影响 B。
+   - Desktop provisioning：同一 Environment 的 A 同步未结束时用相同登记号替换为 B，重复调用 A 的 `dispose`，再分别放行 A 的成功或失败。旧回调不得摘 B、推进完成代或发布结果；现有 lane 的同一 drain 交给当前登记，只有 B 的实际结果能结算这次同步。若已无登记则停止，不重建登记。当前登记首连失败仍拒绝发布，后续变更失败仍只记结果。
+   - 首连与尾随交错：A 正在等待 `environment-online`，同号 B 替换 A 并共享 `initialSync`，再触发 `requestAll` 或 `retry`。无论 A 迟到成功还是失败，B 必须先接管未完成的首连代；B 首连失败时两者的 `initialSync` 都拒绝，不得放行桌面 attachment。B 首连成功后才按最新尾随代执行普通同步，尾随失败只记结果；显式 `retry` 在首连失败后仍可独立执行其已请求的代，不把原失败改为成功。
 5. Desktop ACK 延迟、手机 replayable 补帧延迟和某一个 workspace 准备失败互不冒充；成功 sibling 不回滚，失败项独立重试。
 6. 同路径不同 Source、同 Source 不同 workspace、不同 Profile 同 Source 均保持 identity/lease/session 隔离。
 

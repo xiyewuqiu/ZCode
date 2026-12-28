@@ -51,6 +51,7 @@ import {
 import {
   collectBrowserAmbientContext,
 } from "./zcodeAgentBrowserAmbientContext.js";
+import { assertSourceCommandCurrent } from "./sourceSessionWrites.js";
 import type { AgentServiceRuntime } from "./zcodeAgentServiceClients.js";
 import { createRuntimeUnavailableError, logger, permissionRequestKey, sessionTargetOf } from "./zcodeAgentServiceInternals.js";
 
@@ -258,19 +259,26 @@ export function createConversationMethods(runtime: AgentServiceRuntime): Convers
       childBindingAdmissionCallback?: PendingSessionChildBinding["bind"],
     ) {
       const { type, sessionId } = params.envelope;
-      const liveControl = isLiveControl(type);
-      const client = liveControl && sessionId
-        ? boundSessionClient(sessionTargetOf(params, sessionId))
-        : await getClient(params);
-      if (childBindingAdmissionCallback && !sessionChildBindingClients.has(client)) {
-        // 旧 CLI 会丢弃关联号并直接启动侧聊首输入。需要绑定时不能降级为无主执行。
-        throw new Error("fault.sessionChildBinding.unsupported");
-      }
       // createSession 的幂等桶可以是 null，真正的首写目标是预留后的 payload.sessionId。
       const routeId = type === "createSession"
         ? commandPayloadSchemas.createSession.parse(params.envelope.payload).sessionId
         : sessionId ?? undefined;
+      // 修复原因（2026-12-28）：worktree 放行后，getClient 仍会等待模型就绪；等待期间
+      // 同 ID 父会话可能已重开。先固定已有 Worker 和路由，不能把后继当作本次原件。
+      assertSourceCommandCurrent(params);
+      const previousClient = processManager.getExistingClient(params);
+      const previousRoute = previousClient && routeId && clientSessions.get(previousClient)?.get(routeId);
+      const client = isLiveControl(type) && sessionId
+        ? boundSessionClient(sessionTargetOf(params, sessionId))
+        : await getClient(params);
       const initialRoute = routeId && clientSessions.get(client)?.get(routeId);
+      if ((previousClient && client !== previousClient) || (previousRoute && initialRoute !== previousRoute)) {
+        throw createRuntimeUnavailableError(params);
+      }
+      if (childBindingAdmissionCallback && !sessionChildBindingClients.has(client)) {
+        // 旧 CLI 会丢弃关联号并直接启动侧聊首输入。需要绑定时不能降级为无主执行。
+        throw new Error("fault.sessionChildBinding.unsupported");
+      }
       // 新 Host 可能连接旧 CLI；先检查执行端，避免 z.object 静默丢弃状态后仍执行用户输入。
       const genUiContext = (params.envelope.payload as { genUiContext?: unknown } | null)
         ?.genUiContext;
@@ -392,6 +400,8 @@ export function createConversationMethods(runtime: AgentServiceRuntime): Convers
       if (initialRoute && clientSessions.get(client)?.get(initialRoute.sessionId) !== initialRoute) {
         throw createRuntimeUnavailableError(params);
       }
+      // 修复原因（2026-12-28）：异步准备结束后再验原 Source，断线或 epoch 失效不得登记临时路由并投递。
+      assertSourceCommandCurrent(params);
       const derivation = sessionDerivation(envelope);
       const originalRoute = rememberClientTarget(client, params, routeId, true);
       let pendingChildBinding: PendingSessionChildBinding | undefined;

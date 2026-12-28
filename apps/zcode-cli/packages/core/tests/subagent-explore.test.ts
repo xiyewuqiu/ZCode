@@ -4606,8 +4606,10 @@ describe("Explore subagent", () => {
       sessionId,
       turnId,
       trace,
-      workingDirectory: "/workspace/project",
-      workspaceRoot: "/workspace/project",
+      // 修复原因（2026-12-28）：直接调 port 也要沿用父 runtime 的真实工作区。
+      // 另填绝对路径会把 child 持久化到不同作用域，续接在校验亲子关系时就会被拒绝。
+      workingDirectory: internal.workingDirectory,
+      workspaceRoot: internal.workspaceRoot,
     };
     const prepare = () =>
       internal.prepareAgentDefinitions({

@@ -145,6 +145,8 @@ L2 已经使公共契约不只用于登记和展示，runtime 会实际读取这
 
 - executor 使用 `timeout.defaultMs`、`timeout.maxMs` 和 `timeout.allowCallOverride` 计算每次 tool 调用的外层超时。
 - executor 为每次 tool 调用创建子 `AbortSignal`，超时和用户取消都必须传播给 handler 以及后续 adapter I/O。
+- 空白工具名不参与目录查找，包括并发分组和跨组窗口探测；沿用未注册工具的失败事件，保留原始名称，不进入 Hook、权限或 handler。
+- 准入前取消（含 shutdown）→ 仅对尚无结果的调用按序补 `ToolCancelled` → 每项发一次 `ToolCallError` 并结束原遥测 `abort_signal`。不访问工作区或目录，遥测使用 `unknown`，业务回执保留原名；事件写入抛错时也须取消收口并原样向上传播，不发 started 或重跑 handler。
 - executor 使用 `resultBudget` 生成模型可见的 `modelContent`；完整 `output` 可以留给内部状态、UI 或 artifact，但不得直接回灌模型消息历史。
 - scheduler 优先使用 `permission.sideEffectScope` 判断并发安全边界，避免 metadata 和权限声明分叉后继续按旧信息调度。
 - tool result event 应包含截断状态、原始大小、返回大小、预算策略和可用 artifact 引用，方便后续 UI、审计和恢复链路接管。

@@ -1,18 +1,20 @@
-# S4-3 规格与实现对照复核（Wave 3.5）
+# S4-3 规格与实现对照复核（Wave 3.6）
 
-2026-12-28（UTC+8），取证基线为 `ae0a8215` 加本轮未提交的工作树。复核范围为 C3 挂接、C6 关闭、C8 末帧、模型候选与旧导出；其余沿用 Wave 3.3 的静态判定。`52134630806` 仅覆盖原提交，不覆盖本轮修复。**静态已实现不等于 Verify、E2E、instrumentation 或真机通过。**
+2026-12-28（UTC+8），基线 `31c9d0e2` 加本轮未提交工作树。此次复核 C5、C8、C9 的补充合同与实现、Team 关闭、浏览器候选和退役符号；其余保留历史取证，不视为全量重审。**取证时 CLI 未出终态，未取得覆盖本工作树的 Verify run。静态预检、源码分支和已落盘断言都不是运行通过证据。**
+
+> Wave 3.5 历史基线：`ae0a8215` 加当轮工作树，覆盖 C3 挂接、C6 关闭、C8 末帧、模型候选与旧导出，其余沿用 Wave 3.3。`52134630806` 仅覆盖原提交。历史行号与验证记录按当轮快照解读。
 
 ## 口径与统计
 
 按 `git log --name-status` 的新增记录取集：`b2a84530` 新增 10 个专题（另有 README 索引），`0c590328` 新增 `agent-team-runtime.md`。前轮误计的 `desktop-agent-evolution.md` 是已有路线图，保留其有效边界说明，不进分母。补入 `shared-wire-validation.md`。范围为 `docs/specs/` 下这 11 个文件，不把相邻旧规格、退役功能、实现拆分或重复的补充合同另算。
 
-| 规格（含验收行号） | 场景 | 已实现 | 部分 | 缺失 |
+| 规格（含验收行号） | 场景 | 已实现 | 部分 | 未做 |
 | --- | ---: | ---: | ---: | ---: |
 | local-central-service.md:51–56 | 6 | 1 | 5 | 0 |
 | multi-surface-attach.md:33–37,58–62 | 5 | 3 | 2 | 0 |
-| command-admission.md:185–199 | 12 | 9 | 3 | 0 |
-| indexing-enhancer-v3.md:46–52 | 7 | 6 | 1 | 0 |
-| source-authority-reconnect.md:84–89 | 6 | 2 | 4 | 0 |
+| command-admission.md:185–202 | 12 | 9 | 3 | 0 |
+| indexing-enhancer-v3.md:46–53 | 7 | 6 | 1 | 0 |
+| source-authority-reconnect.md:84–91 | 6 | 2 | 4 | 0 |
 | cross-window-takeover.md:137–143,144 | 8 | 5 | 3 | 0 |
 | external-api-control-plane.md:169–180 | 12 | 10 | 2 | 0 |
 | session-execution-recovery.md:144–156 | 13 | 12 | 1 | 0 |
@@ -21,7 +23,9 @@
 | shared-wire-validation.md:7,26–32 | 8 | 7 | 1 | 0 |
 | **合计** | **90** | **61** | **29** | **0** |
 
-按规格实际列出的验收行计数：Team 将 AT01–24 合写为六组，没有人为拆分编号；共享 wire 单列内部恢复事件一条和七条可重复验收。若仅计后者七条，则总数 89，已实现 60、部分 29、缺失 0。C3 两张表按同 ID 合并；补充合同落实到原行。**已实现**指主要判定分支可静态对应；**部分**指已有实现但仍有具体子条件或跨端链未证实，不直接认定为缺陷；**缺失**指场景没有实现入口。零缺失不说明所有子条件均满足。
+**实现与验证分开计。** 已实现指主要分支有静态证据；部分指存在具体缺口或未串证的子条件；未做（历史称「缺失」）指整项没有实现入口。**待验**指缺本次运行证据，可与已实现、部分并存，不再相加。零项未做不代表子条件全满足。取证时这 90 项均无覆盖当前工作树的运行结论。
+
+Team 按 AT01–24 合写的六组计；共享 wire 含内部恢复事件一条和七条可重复验收（去掉前者为 89 项：60 已实现、29 部分、0 未做）。C3 同 ID 合并。C5-8 三个复现、C8-2、C9-4 和 AT19–20 增补均回填原行，RMD、MCP 及导出核对不进分母。
 
 行号从 1 起。路径前缀：`D` = `packages/desktop/src`，`S` = `packages/services/src`，`Z` = `S/zcode-agent`，`W` = `packages/web/src`，`U` = `packages/ui/src`，`X` = `packages/server/src/external-api`，`P` = `packages/shared/src`，`E` = `packages/context-engine/src`，`K` = `apps/zcode-cli/packages/core/src`，`B` = `apps/zcode-cli/packages/bootstrap/src`，`V` = `B/zcode-protocol-v4`，`T` = `apps/zcode-cli/packages/cli/src/terminal-attachment`。后文可沿用已定义的文件别名。
 
@@ -63,7 +67,11 @@
 | C3-A 原生白名单 | 部分 | `Android/remote/RemoteControlUrlPolicy.kt:10–23,81–102`、`Android/ui/RemoteControlApp.kt:815–866` 有 Debug 与导航检查。按 S3-4 回执复核 `Android/MainActivity.kt:65–118,137–140,158–185,201–209`、`Android/ui/RemoteControlApp.kt:600–624`：入口与当前位置分存，恢复按入口复核；无位置失败页不从 `entryUrl` 回填，显示错误后直接返回，不自动加载、不可重试。非法 `data` 不回退 `EXTRA_TEXT`，`ACTION_MAIN` 不选目标。`AndroidTest/ExampleInstrumentedTest.kt:78–96,266–319` 含连续两次保存恢复及 Intent 断言，未执行。`Android/remote/RemoteControlKeepAliveService.kt:74–83` 通知不携带 URL；正式包全入口、通知唤回与旋转交错仍缺真机证据。Web attach 屏障证据为 `W/main.tsx:281–286,454–461`；renderer service-port ACK 证据为 `D/renderer/src/main.tsx:310–327`，ACK 前复核 session 登记、pageHidden 和 SDK close state。 |
 | T 终端 | 已实现 | `T/client.ts:143–162,211–266,283–322,383–411,441–484`、`T/controller.ts:53–81,239–243,271–301` 校验工作区与种类，明确 failed 不作 unknown，未知只查原键，重连保留只读屏障；`T/client.ts:376–395,429–452` 进一步接受以原 `commandId` 明确确认但缺少 `inputId` 的 failed ACK，并保持已知失败，不进入查证/unknown。 |
 
-### C3 S3-4 收口增量（2026-12-27）
+### Wave 3.6：C3-W2/W3 生命周期事件（待验）
+
+`docs/specs/multi-surface-attach.md:118` → `W/platform/webAttachmentSession.ts:57–82`：定向代理在转交 restarted、lifecycle、exited 前，同时要求 `isCurrent()` 且事件 `workspaceKey` 与已绑定 route 一致。可选事件源缺席仍不注册；未增加连接槽、事件表或命令队列。不同工作区广播和旧 attachment 回调是两种拒收条件，不等同于所有交互手势都已验证。Android 仍缺真机证据；CLI 原有 ACK 与只读边界不因 Web 改动升级。
+
+### C3 S3-4 收口增量（2026-12-27，历史快照）
 
 - `packages/web/src/main.tsx:196–205,281–286,454–461`：定向 attach 不再要求页面 Root connect attempt signal 与 SDK attachment signal 相等；只有当前 attachment、controller `ready` 且 signal 未撤销时视为可交互，普通 Root 保留原 signal 检查；手动恢复策略不会被 offline 回调改回 automatic。
 - `packages/web/src/platform/webAttachment.ts:153–180`、`packages/web/src/platform/webAttachmentSession.ts:97–103`：session route RPC 逐字核对路径、identity 与 `remoteSessionId`，拒绝 alias、缺 endpoint 和 trim 后改变 canonical key 的 identity。
@@ -85,11 +93,17 @@
 | 5 无 ID 创建一次性授权 | 已实现 | `Z/sessionCreationAdmission.ts:24–38,78–82`、`Source:216–230,272–283`、`Admission:80–91,109–123`、`Conversation:420–431` 一次消费并复核目标、预留和 ACK。 |
 | 6 fork/selection child | 已实现 | `Routes:194–297`、`Conversation:395–420`、`Source:240–265`、`Admission:109–123` 绑定物理 client、父与 nonce，登记和结算不得复用异代子路由。 |
 | 7 blocked 与相似 payload | 已实现 | `Admission:24–27,109–123`、`P/zcode-protocol-v4/command.ts:464–500`、`V/commands/handlers/fork-edit-retry.ts:185–232`、`Gateway:2936–2940` 按精确 kind 派生，阻止编辑回父且释放原 pin。 |
-| 8 闸门期间换代 | 部分 | `Source:159–197,419–468`、`Routes:48–111`、`Conversation:256–273,380–431`、`S/node.ts:1839–1843` 检查代及路由；Worker 重启、父路由替换与迟到清理所有交错尚未逐分支闭合。 |
+| 8 闸门期间换代 | 部分 | `Agent:247–289` 固定已有 Worker 与父路由，过 worktree 后校验；`Conversation:261–277,388–452` 在模型准备前后复核，冷启动允许首建，迟到 ACK 不清同号后继。下列三个复现未运行，尤其不能把保留子写权解读为旧观察流不受影响。 |
 | 9 有界 CAS | 已实现 | `Z/zcodeV4HostCommand.ts:141–175`、`Admission:109–123`、`Inbox:293–316` 匹配 ACK 后仅 stale 用 revisionAtDecision。 |
 | 10 不另建 accepted 权威 | 已实现 | `Inbox:281–367,439–479`、`Gateway:2920–2940`、`Admission:91–109` 由 Inbox 准入、网关结算，索引更新不是执行裁决。 |
-| 11 旧 RPC 规范化屏障 | 部分 | `B/zcode-protocol/server.ts:719–821`、`Gateway:3094–3097`、`Inbox:428–452` 有 legacy 交接；空白 ID 的 stop、close、后台取消在等待换代后的全部实例复核未证齐。 |
-| 12 blocked 与未决输入 | 部分 | `V/commands/handlers/fork-edit-retry.ts:185–232`、`V/commands/handlers/selection-side-session.ts:84–122`、`Gateway:759,2936–2949` 分离 blocked 解 pin 与取消；序号错配、封写后迟到 pending 不重建投影未逐条闭合。 |
+| 11 旧 RPC 规范化屏障 | 部分 | `B/zcode-protocol/server.ts:264–269,294,701–766,1065–1070` 只规范化指定 legacy ID，登记、交接及删除等待后复核连接、原 record 与捕获的执行；换代 stop 返回空、close 返回未关闭。`B/zcode-protocol/server-operations.ts:3111–3133,3173–3200,3239–3260` 分别使用原执行取消、原 app 取消后台、按草稿状态转生命周期关闭；不另做 accepted。`Gateway:3094–3097`、`Inbox:428–452` 承接旧写。resume 与关闭排空、迟到回执的组合未全证。 |
+| 12 blocked 与未决输入 | 部分 | `V/commands/handlers/fork-edit-retry.ts:185–232`、`Gateway:759,2936–2949` 分离 blocked 解 pin 与取消。`V/commands/handlers/selection-side-session.ts:79–90,118–139` 核对命令、队列项、客户端等，但未独立比较 `intent.order.admissionSeq`；替代 Host 单独错序的路径未封住。生产 `B/zcode-protocol/v4-bridge.ts:1049,1073` 取同一 admission 序号，不能据此判定生产已发生错序。封写后迟到 pending 不重建投影仍未逐条证齐。 |
+
+### Wave 3.6：C5-8 三条复现（待验）
+
+- **Source 断开或换代。** `Source:25–33,143–146,280–311` 的 guard 是对象字面量的自有可枚举 Symbol 方法，闭包读取原 signal、epoch。`Admission:50–54,99–104` 用对象展开保留它，`Agent:262–272,286` 创建时展开、普通写直传。`Conversation:268,404,420` 在准备前和真正投递前检查；只发 envelope，不串行化回调，也不增加 accepted 表。
+- **同号父路由重建。** `Routes:99–108,261–282` 登记的是 map 中的 `parent`；`Z/sessionChildBinding.ts:45–53,81–98,117–119` 直接赋给 `target`，未复制。`Routes:208–242` 在复用同一 flight 前比较对象，返回后再验原登记；地址相同的后继父对象不能借旧 nonce。
+- **重复删除。** `Source:174–181,310–311`、`Conversation:439–453`、`D/host/sessionResidentAgentServiceFactory.ts:471–479` 仅本次 accepted 结算删除。`D/host/session-resident/owner-bridge.ts:611–645` 对 duplicate 不发 `session-deleted`，解封而不摘 owner 树。但 `:212–224,575–608` 在根 ACK 前可释放空闲子运行时，已释放者解封时通知 `runtime-released`；`Agent:380–409` 也会替换子地址对象。写权保留与子订阅继续有效是两件事。
 
 ## 4. 索引与增强（C8）
 
@@ -97,10 +111,10 @@
 
 | 编号 | 状态 | 实现证据与边界 |
 | --- | --- | --- |
-| 1 模型等待期间重开 | 已实现 | `Enhance:125–173` 保存最初 enablement 并在读取前后复核；`Run:144–157` 不借后继代。 |
-| 2 异步关停与末帧 | 部分 | `Run:144–157,207,247–257,277` 有反复校验与终态；末帧监听器同步重入后所有回调不重发尚未串证。 |
-| 3 建库中、部分、空和普通故障 | 已实现 | `Enhance:149–173` 禁止启动索引，`E/promptEnhancerTools.ts:39–53` 分类，`Run:102–118,277` 传状态和元数据。 |
-| 4 错身份、断连 | 已实现 | `Enhance:125–173,327–349`、`Run:144–157,247–257` 校验身份及端点，失权不继续交付旧证据。 |
+| 1 模型等待期间重开 | 已实现 | `Enhance:120–165,338–350` 在模型选择前固定 enablement，`Run:144–157` 在生成前重验，不借后继代。 |
+| 2 异步关停与末帧 | 部分 | `Run:144–157,207,247–257` → `E/promptEnhancerEvidence.ts:117–126,371–373` → `Enhance:111–117,139–165`：末帧前已降为 unavailable 也仍批查。空数组先验原代再取首项，普通读取异常分类后也在返回前验原代；同代两者降级，换代抛 `prompt_enhance_index_authorization_changed`，断连直接抛出。`Enhance:333–350`、`Run:323–329,371–379` 由原 Run 发错误，不走 done 或模型重试。规格第 48 行两组挂起复现待验，外部资料、进度、直读、工具各自跨关停的组合尚未证齐。 |
+| 3 建库中、部分、空和普通故障 | 已实现 | `Enhance:147–182` 禁止启动索引，`E/promptEnhancerTools.ts:39–53` 分类，`Run:102–118,277` 传状态和元数据。 |
+| 4 错身份、断连 | 已实现 | `Enhance:97–117,166–182,333–350`、`Run:144–157,247–257` 校验身份及端点，失权不继续交付旧证据。 |
 | 5 有界正文与截断 | 已实现 | `Enhance:197–240,304` 以同一 readTextFile 的 offset、bytesRead、totalBytes 与 truncated 判定前缀。 |
 | 6 删除排空时启用新代 | 已实现 | `Context:316–349` 在排队前读取目标，`Context:189–219`、`Engines:275–320,396–401` 撤权并等 retired 借用，`E/indexRegistry.ts:214–235,262–285` 锁内再验目标与 enabled；有新代则拒绝，不执行目录删除和旧零值发布。 |
 | 7 末帧分发时取消、同号重开 | 已实现 | `Run:292–330,335–390` 每帧冻结订阅代，分发 `delta/progress` 前核对原 Run；终态先排入原投递序列，旧回调不能取消后继。`E/CONTRACT.md:42–46` 与既有 `prompt-enhancer-v2.test.ts:1295–1354` 要求一致。此行是新增验收项，不是新运行时行为，也不替代场景 2 的全链路验证。 |
@@ -114,9 +128,18 @@
 | 1 同 target 后开替换挂起连接 | 已实现 | `Transport:267–324,343–366,718–765,792–825` 分 target 持 lease，在开流及异步返回后复核 ingress。 |
 | 2 三类后端传输中断 | 部分 | `Transport:380–430,587,657`、`Manager:659–683` 绑定物理连接、进度和上传；SSH/WSL/Docker 分别在解析、开流、首块断开时旧等待者仅失败一次未全证。 |
 | 3 server-info 为空或冲突 | 已实现 | `Transport:343–366`、`Manager:1519–1569,1705–1724` 按认证返回的 serverId 核对后才发布。 |
-| 4 A→B 旧回调 | 部分 | `Registry:584–755,1920`、`Remote:313–362,492–534,961–975`、`Manager:662–683` 有代与 attachment 复核；provisioning 全回调链尚待核对。 |
+| 4 A→B 旧回调 | 部分 | `Registry:584–755,1920`、`Remote:313–362,466–500,961–975`、`Manager:662–683` 有代与 attachment 复核。`D/main/providerProvisioningEnvironmentCoordinator.ts:75–95,128–145,178–221` 的 dispose、异步成功和失败都比较登记对象，不仅比较登记号。首连交接的静态证据见下，旧传输、各 attachment 和 provisioning 全回调交错仍待验。 |
 | 5 Desktop ACK、手机补帧、单 workspace 失败 | 部分 | `Registry:940–1045,1728`、`Manager:1655–1724`、`Remote:492–534`、`W/main.tsx:358–424` 有 sibling 和投影分界，故不再判缺失；手机可重放水位、桌面 ACK 和失败项独立重试未形成完整交错证明。 |
 | 6 同路径、不同 Source/workspace/profile | 部分 | `Transport:267–324`、`Manager:513–557,1705–1724`、`Source:128–145` 分别隔离 target、物理 Source 与会话；不同 Profile 同 Source 复用时逻辑会话和 lease 的全链隔离未证齐。 |
+
+**Wave 3.6 C9-4（规格第 88–89 行，待验）。** 只做登记 CAS 时，尾随触发可覆盖 `lane.trigger`，让接任者按普通变更吞掉首连错误。现有 drain 在局部保存 `onlineGeneration`，不另建同步队列或另一份完成水位。
+
+```text
+A 首连挂起 → 同号 B 登记，共用 initialSync → requestAll / retry 记录尾随代
+  → 旧 A dispose、成功或失败均不能替 B 记账 → B 先执行原首连代
+    ├─ 失败 → 原 initialSync 拒绝，Remote 不发桌面端口；显式 retry 可另行完成请求代
+    └─ 成功 → 清局部首连代，推进同一 lane → 执行最新尾随代，普通失败只记结果
+```
 
 ## 6. 跨窗口接管（C10）
 
@@ -195,9 +218,11 @@
 | AT01–06 父子登记、错父、冷恢复、seed、移除 | 部分 | `Tasks:674–706,826–855`、`Team:177–191,338–458,586–593`、`Runner:174–232`、`runner-foreground.ts:98–136` 登记与历史分离；V4 seed 和关闭移除全链未闭合。 |
 | AT07–12 版本、冲突与恢复中替换 | 已实现 | `Tasks:344–389,522–576,674–688`、`Team:177–191,338–458,633` 检查原登记、作用域、版本与 member/child collision。 |
 | AT13–18 waiter、park、回滚、stale patch | 部分 | `Tasks:706–768,808–855`、`Runner:338`、`runner-lifecycle.ts:551–579`、`runner-messages.ts:264–299` 按登记等待和回滚；非法时间、park/unpark 与同名换代的组合未证齐。 |
-| AT19–20 owner close、硬退出 | 部分 | `K/runtime/agent-runtime.ts:405,507–529` → `K/runtime/methods/subagent.ts:126–129,183,820` → `Team:435–473`：沿用同一 registry，先停 owner，再仅对原登记中仍 active 的成员标记 lost。拒绝原因即使为 `undefined` 也保留，重试不再次收集成员。`K/../tests/agent-team.test.ts:869–944` 覆盖错误、替代登记与历史恢复；尚未证明 `Runner:440–465` 在所有停止失败、重试与替换交错下都只触及原代。 |
+| AT19–20 owner close、硬退出 | 部分 | `K/runtime/agent-runtime.ts:405,507–529` → `K/runtime/methods/subagent.ts:126–129,183,820` → `Team:426–473` 复用 registry，先停 owner，再仅将仍属原登记的活跃残留标 lost。`Tasks:680`、`Runner:70,440–485` 在首次 close 保存任务、执行号和登记 token；重试不重新枚举，同号换登记不再进 stopTask。真实 Runner 的释放失败进入 `AggregateError`；Team 另有成员清理错时才再聚合，首项保留 owner 的原拒绝值（含 `undefined`）。`apps/zcode-cli/packages/core/tests/agent-team.test.ts:869–970` 已补同号（含同 executionId）替换、聚合错误、拒绝值与历史恢复的静态断言；尚未运行，硬退出与重试交错仍待验，不能据候选文件认定通过。 |
 | AT21–22 同步重入、迟到终态和 Windows 冷恢复 | 部分 | `Tasks:768–826,855–889`、`runner-settlement.ts:39–58,360–378,518–566`、`Team:338–458` 有发布与原件复核；Windows 冷恢复和同步重入交错未完全串证。 |
 | AT23–24 声明版本、冲突、依赖与回滚 | 已实现 | `Team:95–107,204–241`、`Tasks:365–421`、`runner-lifecycle.ts:551–579`、`runner-messages.ts:277–299` 按执行代和版本更新文件/依赖，Windows 折叠大小写，准备失败回滚原件。 |
+
+**AT19 回归取证点（Wave 3.6，非运行结果）。** `apps/zcode-cli/packages/core/tests/agent-team.test.ts:914–938` 现在按真实 Runner 语义先捕获外层 `AggregateError`，严格检查其中唯一的 `ownerFailure`，并把后继替换改为同一 `executionId` 以验证登记 token 保护；这些断言尚未运行，不能写成通过。
 
 补充边界：`Tasks:855–889` 与 `Runner:338` 是等待入口；`K/runtime/file-touch/index.ts:81–95,260`、`K/runtime/file-touch/exchange.ts:60–94,164` 是实际触碰与跨进程交换，不把 WorkClaim 当第二份实际冲突索引。通知格式不是终态提交的独立证明。
 
@@ -216,7 +241,19 @@
 | 6 Source 描述符与端口 | 部分 | `P/validation.ts:813–852,883–886`、`P/source-server/contracts.ts:347–357`、`Remote:313–362,492–534` 校验新句柄、代以及实际 attachment；首连可省 workspace 与绑定后强制要求的全部消息形状未核完。 |
 | 7 导出与扩展兼容 | 已实现 | `Legacy:143–145,227–251`、`P/zcode-protocol-v4/core.ts:8`、`P/zcode-protocol-v4/toolDisplay.ts:10,144` 同源版本和 display schema，Map 隔离原型名；`X/types.ts:47–62,86–92` 仍使用 shape、extend、omit 和 safeExtend。 |
 
-## Wave 3.5 跨范围复核（2026-12-28）
+## Wave 3.6 跨范围复核（2026-12-28）
+
+下表的浏览器路径相对 `packages/ui/test/browser/manual-review/pending/`。**候选已落盘，运行待验**；夹具控制回包时序，不充当生产状态所有者。
+
+| 方向 | 规格、实现和回归证据 | 未证边界 |
+| --- | --- | --- |
+| RMD01–03 | [远端模型发现](../model-provider-remote-model-discovery.md) 第 100–109 行；`remote-model-discovery.fixture.tsx:12–26,45–89` 挂真实 `InlineEditableProviderCard`，手动放行发现、写入与 Host View 发布。`remote-model-picker.test.mjs:138–261` 断言取消后迟到成败、B 前后交错、31 → 30 → 29、批量失败后排除已发布项，以及切卡和撤回入口。选择仍由 `U/settings/model-provider-section/ProviderCardSections.tsx` 按当前成员计算。 | 独立 Picker 展示不能证明卡片换代；夹具不覆盖真实上游、落库或授权。 |
+| MCP | [工具目录缓存](../mcp-async-tool-catalog-cache.md) 第 110–120 行；`U/store/mcpStore.ts:287–323,485–545,570–594` 同绑定共享读取，换绑摘旧 Promise、清投影并作废状态代；`U/settings/McpSettingsSection.tsx:745–775,874–908,1303–1350` 在换目标时撤旧操作，按当前目标提交信任。`mcp-directory-refresh.fixture.tsx:40–81` 挂真实设置页和同一 store；`mcp-directory-refresh.test.mjs:104–229` 含首载合并、A→B→A、同键换服务、重读失败再试、撤信任后只查状态、撤旧审核与卸载。 | 首载按钮隐藏时验证的是并发读取，不是点击。Host 仍决定信任，设置行只显示快照；未证明真实服务、OAuth 轮询或运行中会话权限变化。 |
+| S3-3 退役核对 | `f3748728` 从 `packages/server/src/source-server/sourceServerAuthority.ts` 删除 `assertSourceServerAttachment`、`SourceServerGenerationGuard`，从 `U/v4/ConversationComposer.tsx` 删除 `SessionAccessNotice`。当前 `Transport:340–341` 复核 generation，`U/v4/SessionPane.tsx:74,4926` 经 `U/session-resident/index.ts:12–15` 消费 `SessionResidentAccessNotice`。 | 三个旧符号不恢复，不另建代际表或通知入口。`Z/zcodeAgent.ts` 清理资源类型导入是另一件事，不等于删除 shared 类型。 |
+
+**边界结论。** 在本轮核对的链路中，Source 与 resident 管写权，CLI Inbox 裁决 accepted，Context Service 管索引授权，Desktop 既有 lane 结算同步，Team 复用任务登记。局部 guard、首连代、关闭目标快照和 UI 请求标识只做失效判断，不是第二份业务事实。C5-8、C8-2、C9-4 的增补是可重复场景描述，不是运行回执。未做本地执行、浏览器回放或真机验收；CLI 与 Verify 的终态均不得从本报告推断。
+
+## Wave 3.5 跨范围复核（2026-12-28，历史快照）
 
 - **权限与工具目录。** `docs/mcp-async-tool-catalog-cache.md:100–113` → `U/settings/McpSettingsSection.tsx:728–755,850–896`：点击时用唯一的 `mcpStore` 绑定并读取；排队、回包和收尾都核对当前操作。旧 A 不能在 B 中再发校验或重置按钮。`U/store/mcpStore.ts:298–312,355–384` 同键合并读取的服务换代、权限收窄后的实时可见性与 A→B→A 仍需运行验证。
 - **Provider。** `docs/model-provider-remote-model-discovery.md` RMD01–03 → `U/settings/model-provider-section/ProviderCardSections.tsx:584–770`：预览关闭、离开或入口撤回后旧回执失效；候选可选性来自最新模型成员，拉取与导入互斥，写入仍走原入口。未执行交互用例，不据此宣称全部 Provider 能力一致。

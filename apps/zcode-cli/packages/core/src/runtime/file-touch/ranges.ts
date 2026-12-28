@@ -1,5 +1,5 @@
 import type { DiffHunk } from "@zcode/contracts";
-import type { FileTouchLineRange } from "./contract.js";
+import type { FileTouchLineRange } from "./contract.types.js";
 
 export function validRanges(ranges: readonly FileTouchLineRange[]): boolean {
   return ranges.every(({ start, end }) => Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(end) && end > 0);

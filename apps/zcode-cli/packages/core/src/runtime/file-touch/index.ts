@@ -8,7 +8,7 @@ import type {
   FileTouchMutation,
   FileTouchTarget,
   FileTouchWorkspace,
-} from "./contract.js";
+} from "./contract.types.js";
 import {
   FILE_TOUCH_TTL_MS,
   FileTouchExchange,

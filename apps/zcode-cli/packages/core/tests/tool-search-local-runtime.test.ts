@@ -161,6 +161,7 @@ it.each(["off", "on"] as const)(
         ...(modelStreaming === "on" ? { blockIndex: 0 } : {}),
       });
       const searchResult = requests[1]!.messages.find((m) => m.toolCallId === "search");
+      expect(searchResult?.toolName).toBe("LocalToolSearch");
       expect(JSON.stringify(searchResult)).toContain("<functions>");
       expect(requests[2]!.messages.find((m) => m.toolCallId === "search")?.content).toEqual(
         searchResult?.content,
@@ -185,6 +186,10 @@ it.each(["off", "on"] as const)(
       const rows = await store.messages({ sessionID: sessionId });
       const parts = rows.flatMap((row) => row.parts).filter((part) => part.type === "tool");
       expect(parts).toHaveLength(2);
+      // 修复原因（2026-12-28）：本地别名只用于模型投影，普通与流式回执均须按同一正名结算。
+      expect(parts.find((part) => part.callID === "search")).toMatchObject({
+        tool: "ToolSearch", state: { status: "completed" },
+      });
       expect(parts.find((part) => part.callID === "invoke")).toMatchObject({
         tool: "Lookup",
         metadata: {

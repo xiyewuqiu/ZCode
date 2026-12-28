@@ -617,14 +617,19 @@ describe("CLI 索引准入与只读入口", () => {
   it("精排等待中切换 A → B → A，旧查询只能向工具交付原词法命中", async () => {
     const workspace = await makeTempDir("zcode-idx-model-ws-");
     const context = createToolContext(workspace, await makeTempDir("zcode-idx-model-root-"));
+    // 修复原因（2026-12-28）：工具会回显查询词和词法命中，不能把 unrelated 同时当查询词和旧代泄漏标记。
+    // 前两份文件构成词法基线；第三份只靠下方相同的向量进入精排池，换代后必须消失。
     await writeFile(join(workspace, "entry.ts"), "export const expiryMarker = 42;\n");
+    await writeFile(join(workspace, "next.ts"), "export const renewalDeadline = 84;\n");
     await writeFile(join(workspace, "other.ts"), "export const unrelated = 7;\n");
     await setContextIndexEnabledForWorkspace(context, true);
     const engine = getContextEngine(context);
     await engine.refresh(workspace);
-    const input = { query: "expiryMarker unrelated" };
+    const input = { query: "expiryMarker renewalDeadline" };
     const baseline = await searchSymbolsHandler(input, context);
-    expect(SearchSymbolsOutputSchema.parse(baseline).hits).toHaveLength(2);
+    const lexicalHits = SearchSymbolsOutputSchema.parse(baseline).hits;
+    expect(lexicalHits).toHaveLength(2);
+    expect(lexicalHits.map((hit) => hit.file_path).toSorted()).toEqual(["entry.ts", "next.ts"]);
 
     const modelA = {
       modelKey: "test:a", dimensions: 2,
@@ -667,6 +672,8 @@ describe("CLI 索引准入与只读入口", () => {
       expect(result).toStrictEqual(baseline);
       const text = searchSymbolsToolEntry.formatModelContent!(result);
       expect(text).toContain('usedVectors="false"');
+      expect(text).toContain("entry.ts");
+      expect(text).toContain("next.ts");
       expect(text).not.toMatch(/usedRerank="true"|Index fallback status:|unrelated/u);
     } finally {
       release.resolve();

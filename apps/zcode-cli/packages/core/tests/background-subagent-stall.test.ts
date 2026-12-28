@@ -6,6 +6,7 @@ import { createSqliteSessionStore } from "../../adapters/src/storage/session-sto
 import {
   SessionEventType,
   createSessionId,
+  createTraceId,
   createTurnId,
   modelMessageContentToText,
   type ModelMessageContent,
@@ -656,9 +657,18 @@ describe("background subagent stall reminders", () => {
 
     it("drops it once SendMessage resumed the agent as a new execution", () => {
       expect(
-        queued((registry) =>
-          registry.update("agent_solver", (task) => ({ ...task, executionId: "exec-2" })),
-        ),
+        queued((registry) => {
+          // 修复原因（2026-12-28）：update 不允许偷换 executionId。按 SendMessage 从原终态登记新执行，
+          // 并让新执行的起始时间与旧进度一致，确保丢弃只因执行换代，不是进度变化或仍在终态。
+          const previous = registry.update("agent_solver", (task) => ({ ...task, status: "completed" }));
+          expect(previous?.status).toBe("completed");
+          registry.register(backgroundAgent({
+            executionId: "exec-2",
+            startedAt: new Date(STALL_AT),
+            traceContext: { traceId: createTraceId(), attributes: { resumed: true } },
+          }), previous);
+          expect(registry.get("agent_solver")).toMatchObject({ status: "running", executionId: "exec-2" });
+        }),
       ).toBe(true);
     });
   });
