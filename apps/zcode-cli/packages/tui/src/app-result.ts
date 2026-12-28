@@ -56,7 +56,10 @@ export function useTuiApplyResult(input: TuiApplyResultInput) {
       if (result.modelOptions) input.setModelOptions(result.modelOptions);
       if ("thoughtLevel" in result) input.setThoughtLevel(result.thoughtLevel ?? "");
       input.setMessages((current) =>
-        appendAgentResult(current, result, { workspaceDirectory: input.workspaceDirectory }),
+        appendAgentResult(current, result, {
+          workspaceDirectory: input.workspaceDirectory,
+          attachmentLocale: result.locale ?? input.fallback.locale,
+        }),
       );
       if (preserveTurnState) {
         input.setStatus("Agent is still responding.");

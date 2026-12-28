@@ -1,5 +1,6 @@
 import type { SessionEvent, TurnId } from "@zcode/contracts";
 import type { ModelSelection } from "@zcode/shared";
+import { getZCodeCopy, type SupportedLocale, type TuiCopy } from "@zcode/i18n";
 import type React from "react";
 import type {
   DraftAttachment,
@@ -34,7 +35,7 @@ let localUserMessageSequence = 0;
 export function appendAgentResult(
   current: Message[],
   result: TuiSubmitPromptResult,
-  options: { workspaceDirectory?: string } = {},
+  options: { workspaceDirectory?: string; attachmentLocale?: SupportedLocale } = {},
 ): Message[] {
   // resume 回放以前只保留 content/role，导致已持久化的 reasoning/tool
   // part 被初始渲染丢掉；这里恢复成 TUI 结构化 parts，继续复用实时流式组件。
@@ -45,7 +46,10 @@ export function appendAgentResult(
     : result.resetSessionProjection
       ? []
       : current;
-  const finalized = finalizeStreamProjectedMessages(restored);
+  const withHint = options.attachmentLocale
+    ? applyAttachmentHint(restored, result.sessionId, options.attachmentLocale)
+    : restored;
+  const finalized = finalizeStreamProjectedMessages(withHint);
   if (!result.restoredMessages && projectedTranscriptHasResponse(finalized, result.response)) {
     return finalized;
   }
@@ -61,6 +65,68 @@ export function appendAgentResult(
       role: "agent",
     },
   ];
+}
+
+/**
+ * 挂接模式的界面提示：只改 CLI 观察者生成的末尾系统尾注，不改历史系统行、用户正文或本地结果。
+ * 尾注仍是展示文本，不作为权限、连接或任务状态的判据。
+ */
+const NORMAL_ATTACHMENT_FOOTER_SUFFIX = [
+  /^resume unavailable; existing projection only$/u,
+  /^Last submission: .+$/u,
+  /^\d+ pending approval\(s\); respond on the authorized client$/u,
+];
+
+function applyAttachmentHint(
+  messages: Message[],
+  sessionId: string | undefined,
+  locale: SupportedLocale,
+): Message[] {
+  if (!sessionId || messages.length === 0) return messages;
+  const index = messages.length - 1;
+  const footer = messages[index]!;
+  if (footer.role !== "system") return messages;
+  const hint = attachmentFooterHint(footer.content, sessionId);
+  if (!hint) return messages;
+  const copy = getZCodeCopy(locale).tui.attachment;
+  const content = hint.offline ? copy.offline : hint.readOnly ? copy.readOnly : undefined;
+  if (content === undefined || content === footer.content) return messages;
+  return [...messages.slice(0, index), { ...footer, content }];
+}
+
+function attachmentFooterHint(
+  content: string,
+  sessionId: string,
+): { offline: boolean; readOnly: boolean } | undefined {
+  const segments = content.split(" · ");
+  if (segments[0] !== "Service" || segments[1] !== sessionId) return undefined;
+  const mode = segments[2];
+  if (mode !== "read-only" && mode !== "text input") return undefined;
+  const [status, ...extras] = segments.slice(3);
+  // 正常状态词是单个小写标识；失败正文（可能来自 transport 或外部 API）含空格或标点。
+  const offline = status !== undefined && !/^[a-z]+$/u.test(status)
+    ? true
+    : extras.some((segment) =>
+        !NORMAL_ATTACHMENT_FOOTER_SUFFIX.some((pattern) => pattern.test(segment)));
+  return { offline, readOnly: mode === "read-only" };
+}
+
+function attachmentFailureMessage(
+  message: string,
+  copy: TuiCopy["attachment"],
+): string | undefined {
+  if (
+    message === "Service disconnected; attach again to inspect the session." ||
+    message.startsWith("Service event gap") ||
+    message.startsWith("External API:") ||
+    message.startsWith("Receipt verified after interruption") ||
+    message.startsWith("Service attachment closed.")
+  ) {
+    return copy.offline;
+  }
+  if (message.startsWith("Read-only service attachment")) return copy.writeDenied;
+  const unknown = /^Service outcome unknown \(([^)]+)\)\./u.exec(message);
+  return unknown ? copy.outcomeUnknown(unknown[1]!) : undefined;
 }
 
 function restoreTranscriptMessage(
@@ -213,6 +279,9 @@ export async function submitIdleTurn(input: {
 }): Promise<void> {
   const promptInput = toPromptInput(input.text, input.draftAttachments, input.modelSelection);
   const attached = input.options.subscribeAttachment !== undefined;
+  const attachmentCopy = attached
+    ? getZCodeCopy(input.options.locale ?? "en-US").tui.attachment
+    : undefined;
   const compactCommand =
     !attached && input.draftAttachments.length === 0 ? compactCommandFromText(input.text) : undefined;
   const abortController = new AbortController();
@@ -221,7 +290,12 @@ export async function submitIdleTurn(input: {
   input.setDraftAttachments([]);
   input.setBusy(true);
   input.setLastError(undefined);
-  input.setStatus("Thinking...");
+  // 重连等待只说明正在重新连接，不显示模型思考；其他挂接提交仍沿用原状态。
+  input.setStatus(
+    attached && input.text.trim() === "/reconnect" && attachmentCopy
+      ? attachmentCopy.reconnecting
+      : "Thinking...",
+  );
   input.setStatusDetails([]);
   input.setLiveModelText("");
   if (!input.submitOptions?.preserveSelection) input.setSelection(undefined);
@@ -262,7 +336,10 @@ export async function submitIdleTurn(input: {
       input.setStatus(input.submitOptions?.abortStatus ?? "Operation cancelled.");
       return;
     }
-    const message = error instanceof Error ? error.message : String(error);
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const message = attachmentCopy
+      ? attachmentFailureMessage(rawMessage, attachmentCopy) ?? rawMessage
+      : rawMessage;
     input.setLastError(message);
     // 服务拒写或回执未知都不是模型回合失败；保留客户端裁决，不推断远端执行终态。
     input.setStatus(attached ? message : "Turn failed.");

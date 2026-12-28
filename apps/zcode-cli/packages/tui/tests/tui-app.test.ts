@@ -90,6 +90,9 @@ test("attachment observations update the transcript and detach on unmount", { sk
   let active = false;
   const options: TuiOptions = {
     noColor: true, stderr: process.stderr, stdin: process.stdin, stdout: process.stdout,
+    initialResult: { sessionId: "s-a", response: "", restoredMessages: [
+      { role: "system", content: "Service · s-a · read-only · idle" },
+    ] },
     submitPrompt: async () => assert.fail("observation must not submit"),
     subscribeAttachment(listener) {
       publish = listener;
@@ -106,10 +109,15 @@ test("attachment observations update the transcript and detach on unmount", { sk
     await view.renderOnce();
   });
   try {
+    assert.match(view.captureCharFrame(), /Read-only.*new messages/u);
     await act(async () => {
-      publish({ response: "", mode: "plan", restoredMessages: [{ role: "agent", content: "live answer" }] });
+      publish({ sessionId: "s-a", response: "", mode: "plan", restoredMessages: [
+        { role: "agent", content: "live answer" },
+        { role: "system", content: "Service · s-a · read-only · running · Service disconnected; attach again to inspect the session." },
+      ] });
     });
     await view.renderOnce();
+    assert.match(view.captureCharFrame(), /Messages may be out of date/u);
     // 修复原因（2026-12-28）：agent 正文走 opentui 的 markdown 渲染节点，其首帧绘制是异步的；
     // 只做一次 renderOnce 后同步 captureCharFrame 会在 CI 上读到尚未绘制的空 transcript
     // （Verify run 52243676074 失败）。有界轮询到文本出现，断言本身不变。

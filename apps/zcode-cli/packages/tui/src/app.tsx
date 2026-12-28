@@ -60,7 +60,10 @@ export function TuiApp({
   useTuiThemeSync(options);
   const [messages, setMessages] = useState<Message[]>(() =>
     initialResult
-      ? appendAgentResult([], initialResult, { workspaceDirectory: options.workspaceDirectory })
+      ? appendAgentResult([], initialResult, {
+          workspaceDirectory: options.workspaceDirectory,
+          attachmentLocale: initialLocale,
+        })
       : [],
   );
   const [draft, setDraftState] = useState("");
@@ -91,13 +94,16 @@ export function TuiApp({
       if (!active) return;
       if (snapshot.mode) setMode(snapshot.mode);
       if (snapshot.projection) setContextUsage(snapshot.projection);
-      setMessages(appendAgentResult([], snapshot, { workspaceDirectory }));
+      setMessages(appendAgentResult([], snapshot, {
+        workspaceDirectory,
+        attachmentLocale: snapshot.locale ?? locale,
+      }));
     });
     return () => {
       active = false;
       unsubscribe();
     };
-  }, [subscribeAttachment, workspaceDirectory]);
+  }, [locale, subscribeAttachment, workspaceDirectory]);
   const [cacheStats, setCacheStats] = useState<CacheStats | undefined>();
   const [usage, setUsage] = useState<ModelUsageSummary | undefined>();
   const [todos, setTodos] = useState<TodoItem[]>([]);

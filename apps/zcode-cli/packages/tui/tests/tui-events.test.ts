@@ -398,6 +398,55 @@ test("renders compact turn errors on the timeline instead of system transcript e
   assert.equal(state.messages[0]?.timeline?.reason, "No summary produced.");
 });
 
+test("only the attached session footer changes; stale work and codes are not presented as current", () => {
+  const history = { role: "system" as const, content: "Service · s-a · read-only · running" };
+  const result: TuiSubmitPromptResult = {
+    sessionId: "s-a", response: "", restoredMessages: [history, { ...history }],
+  };
+  assert.deepEqual(appendAgentResult([], result), [history, history]);
+  const zh = appendAgentResult([], result, { attachmentLocale: "zh-CN" });
+  assert.deepEqual(zh[0], history);
+  assert.match(zh[1]!.content, /只读.*新消息/u);
+  assert.doesNotMatch(zh[1]!.content, /接管|后台任务|重连/u);
+  assert.deepEqual(appendAgentResult([], { ...result, sessionId: "s-b" }, { attachmentLocale: "en-US" }), [history, history]);
+  const offline = appendAgentResult([], {
+    ...result, restoredMessages: [{ ...history, content: `${history.content} · External API: event_gap.` }],
+  }, { attachmentLocale: "en-US" });
+  assert.match(offline[0]!.content, /Messages may be out of date.*\/reconnect/u);
+  assert.doesNotMatch(offline[0]!.content, /running|event_gap|External API|stopped/iu);
+  assert.equal(result.restoredMessages?.[1]?.content, history.content);
+});
+
+test("attachment reconnect, denial and unknown receipts are not model failures or replayed prompts", async () => {
+  for (const [text, failure, expected] of [
+    ["/reconnect", "Service disconnected; attach again to inspect the session.", /消息可能不是最新.*\/reconnect/u],
+    ["hello", "Read-only service attachment; another connection holds write access.", /只读.*无法发送/u],
+    ["hello", "Service outcome unknown (cmd-1). Verify on the original service before sending again.", /未确认.*cmd-1.*核实/u],
+  ] as const) {
+    const state = createSessionEventState();
+    const statuses: string[] = [];
+    let submissions = 0;
+    await submitIdleTurn({
+      applyResult: () => assert.fail("no successful reply"), applySessionEvent: state.apply,
+      draftAttachments: [], text, turnRef: { current: undefined },
+      options: {
+        locale: "zh-CN", noColor: true, stderr: process.stderr, stdin: process.stdin, stdout: process.stdout,
+        subscribeAttachment: () => () => {},
+        submitPrompt: async () => { submissions++; throw new Error(failure); },
+      },
+      setBusy: () => {}, setDraftAttachments: () => {}, setDraftValue: () => {},
+      setLastError: () => {}, setLiveModelText: () => {}, setMessages: state.setMessages,
+      setSelection: () => {}, setSlashSelection: () => {}, setStatusDetails: () => {},
+      setStatus: (status) => { statuses.push(status); },
+    });
+    assert.equal(submissions, 1);
+    if (text === "/reconnect") assert.match(statuses[0]!, /正在重新连接/u);
+    assert.match(statuses.at(-1)!, expected);
+    assert.deepEqual(state.messages.map((row) => row.role), ["system"]);
+    assert.match(state.messages[0]!.content, expected);
+  }
+});
+
 test("submitting compact slash command creates timeline row without a user row", async () => {
   const state = createSessionEventState();
   const options: TuiOptions = {
