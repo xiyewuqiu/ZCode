@@ -10,6 +10,15 @@ export const SITES_SURFACE_ID = "sites";
 export const PANEL_URI = "ui://zcode-site/panel.html";
 export const PANEL_MIME = "text/html;profile=mcp-app";
 
+/**
+ * 修复原因（2026-12-29）：server、资源路由与页面路由各自维护同一 ID 正则，统一到契约常量。
+ * 站点与部署 ID：正整数十进制串，最多 20 位。工具 schema、资源路由和页面路由共用同一份模式，
+ * 不在 server 与 panel 各自维护一份拷贝。
+ */
+export const SITE_ID_PATTERN = "^[1-9][0-9]{0,19}$";
+/** 修复原因（2026-12-29）：工具 schema、输入框与保存校验各自写死 100，统一到契约常量。 */
+export const SITE_NAME_MAX_LENGTH = 100;
+
 /** 数据资源的 URI 以插件名开头，路径与 REST 一致：`zcode-site://sites/{siteId}` ↔ `GET /api/v1/sites/{siteId}`。 */
 export const RESOURCE_SCHEME = "zcode-site:";
 export const RESOURCE_MIME = "application/json";

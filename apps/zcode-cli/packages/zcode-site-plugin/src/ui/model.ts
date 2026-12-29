@@ -76,12 +76,6 @@ export interface Meter {
 }
 
 export type Metric = "traffic" | "requests" | "storage" | "sites";
-export const METRICS: readonly Metric[] = [
-  "traffic",
-  "requests",
-  "storage",
-  "sites",
-];
 
 export interface Usage {
   plan: string;
@@ -125,6 +119,23 @@ export interface LogEntry {
 export interface Page<T> {
   items: T[];
   nextCursor: string | null;
+}
+
+/**
+ * 修复原因（2026-12-29）：站点列表与部署列表各自实现同一套分页合并，抽成共享 helper。
+ * 轮询刷新分页列表时的合并：只刷新第一页，已加载的后续页保留，按 id 去重。
+ */
+export function mergePage<T extends { id: string }>(
+  current: Page<T> | undefined,
+  fresh: Page<T>,
+): Page<T> {
+  const rest =
+    current?.items.filter((item) => !fresh.items.some((next) => next.id === item.id)) ?? [];
+  const keepMore = (current?.items.length ?? 0) > fresh.items.length;
+  return {
+    items: [...fresh.items, ...(keepMore ? rest : [])],
+    nextCursor: keepMore && current ? current.nextCursor : fresh.nextCursor,
+  };
 }
 
 export interface DeploymentLogs {
@@ -291,7 +302,7 @@ export function listMenu(commands: readonly SiteCommand[]): MenuItem[] {
   }));
 }
 
-/** 站点概览的运维菜单：带站点 ID；日志带最近一次部署 ID；下线和再上线按当前状态二选一。 */
+/** 站点概览的菜单：带站点 ID；日志带最近一次部署 ID；下线和再上线按当前状态二选一。 */
 export function siteMenu(
   commands: readonly SiteCommand[],
   site: Site,

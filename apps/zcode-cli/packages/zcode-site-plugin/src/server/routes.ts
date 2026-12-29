@@ -2,9 +2,10 @@ import {
   ANALYTICS_RANGES,
   MAX_PV24H_SITES,
   RESOURCE_SCHEME,
+  SITE_ID_PATTERN,
 } from "../contract.ts";
 
-const ID = /^[1-9][0-9]{0,19}$/;
+const ID = new RegExp(SITE_ID_PATTERN);
 const COUNT = /^[0-9]{1,9}$/;
 const RANGES: readonly string[] = ANALYTICS_RANGES;
 

@@ -15,6 +15,7 @@ import {
   formatMeter,
   IDLE_POLL_MS,
   listMenu,
+  mergePage,
   meterPercent,
   planName,
   pollInterval,
@@ -234,6 +235,21 @@ describe("helpers", () => {
     expect(filterSites(sites, "ABCD").map((item) => item.id)).toEqual(["3"]);
     expect(filterSites(sites, " birth ").map((item) => item.id)).toEqual(["1"]);
     expect(filterSites(sites, "")).toHaveLength(2);
+  });
+
+  it("keeps loaded later pages when a poll refreshes the first page", () => {
+    const older = site({ id: "1" });
+    const newer = site({ id: "2" });
+    const current = { items: [newer, older], nextCursor: "more" };
+    const fresh = { items: [newer], nextCursor: "fresh" };
+    expect(mergePage(current, fresh)).toEqual({
+      items: [newer, older],
+      nextCursor: "more",
+    });
+    expect(mergePage(undefined, fresh)).toEqual(fresh);
+    expect(
+      mergePage({ items: [], nextCursor: "old" }, { items: [newer], nextCursor: null }),
+    ).toEqual({ items: [newer], nextCursor: null });
   });
 
   it("shows plan tiers as given, only capitalized", () => {

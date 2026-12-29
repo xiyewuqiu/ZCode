@@ -106,7 +106,7 @@ export function Loading() {
 
 /**
  * 「新建部署 / 重新部署」分体按钮：主按钮复制第一条命令，箭头展开全部命令。
- * 面板拿不到宿主输入框，只复制，用户自己粘贴发送（docs/site/sites-panel.md「运维菜单」）。
+ * 面板拿不到宿主输入框，只复制，用户自己粘贴发送（docs/site/sites-panel.md「菜单」）。
  */
 export function PromptMenu({
   items,

@@ -17,6 +17,15 @@ export async function rejectSymlink(path) {
     if (error.code !== "ENOENT") throw error;
   }
 }
+// 修复原因（2026-12-29）：市场根目录解析与越界判定在 create/upsert/validate 各自重复，统一在这里。
+/** 市场清单路径对应的市场根目录（`.claude-plugin/marketplace.json` 的根是其父目录）。 */
+export function marketplaceRoot(path) {
+  return basename(dirname(path)) === ".claude-plugin" ? dirname(dirname(path)) : dirname(path);
+}
+/** 相对路径是否逃出根目录（`..` 或绝对路径）。 */
+export function escapesRoot(relativePath) {
+  return relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath);
+}
 export async function atomicJson(path, value) {
   await mkdir(dirname(path), { recursive: true });
   const temporary = `${path}.${process.pid}.tmp`;
@@ -36,15 +45,9 @@ export async function atomicJson(path, value) {
 export async function marketplacePlan(path, pluginRoot, name, force, requireSameSource = false) {
   await rejectSymlink(dirname(path));
   await rejectSymlink(path);
-  const root =
-    basename(dirname(path)) === ".claude-plugin" ? dirname(dirname(path)) : dirname(path);
+  const root = marketplaceRoot(path);
   const sourcePath = relative(root, pluginRoot);
-  if (
-    !sourcePath ||
-    sourcePath === ".." ||
-    sourcePath.startsWith(`..${sep}`) ||
-    isAbsolute(sourcePath)
-  )
+  if (!sourcePath || escapesRoot(sourcePath))
     throw new Error("Plugin source is outside the marketplace root");
   // source 的词法路径合法仍可能经过符号链接逃出市场，生成前检查完整祖先链。
   let parent = pluginRoot;

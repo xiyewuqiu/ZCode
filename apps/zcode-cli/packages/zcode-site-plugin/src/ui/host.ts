@@ -10,6 +10,7 @@ import {
   DELETE_SITE_TOOL,
   RENAME_SITE_TOOL,
   SET_SITE_BADGE_TOOL,
+  SITE_ID_PATTERN,
   type SitesError,
   type SitesResult,
 } from "../contract.ts";
@@ -26,7 +27,7 @@ export type SiteTab = "deployments" | "analytics";
 
 const WIDGET_STATE_KEY = "zcode/widgetState";
 const SET_WIDGET_STATE = "ui/set-widget-state";
-const ID = /^[1-9][0-9]{0,19}$/;
+const ID = new RegExp(SITE_ID_PATTERN);
 
 export interface SitesHost {
   context(): McpUiHostContext | undefined;

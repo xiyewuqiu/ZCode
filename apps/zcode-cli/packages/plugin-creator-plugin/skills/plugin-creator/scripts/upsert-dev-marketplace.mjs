@@ -8,6 +8,7 @@ import {
   atomicJson,
   exists,
   marketplacePlan,
+  marketplaceRoot,
   rejectSymlink,
   withMarketplaceLock,
 } from "./marketplace-files.mjs";
@@ -48,10 +49,7 @@ export async function upsertDevMarketplace({
   const requestedPath = marketplacePath
     ? resolve(marketplacePath)
     : join(dirname(pluginRoot), "marketplace.json");
-  const root =
-    basename(dirname(requestedPath)) === ".claude-plugin"
-      ? dirname(dirname(requestedPath))
-      : dirname(requestedPath);
+  const root = marketplaceRoot(requestedPath);
   await rejectSymlink(root);
   await rejectSymlink(dirname(requestedPath));
   await rejectSymlink(requestedPath);

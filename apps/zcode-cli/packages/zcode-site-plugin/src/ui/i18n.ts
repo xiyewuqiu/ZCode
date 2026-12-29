@@ -285,7 +285,7 @@ const zh: Record<MessageKey, string> = {
   "sites.error.plan":
     "Coding Plan 已失效或类型不符，续费或在设置里断开后可用；部署仍可让 Agent 完成。",
   "sites.error.appVersion": "当前 ZCode 版本过旧，请升级 ZCode。",
-  "sites.error.network": "暂时无法连接部署服务。",
+  "sites.error.network": "暂时无法连接 Sites 服务。",
   "sites.error.logid": "请求 ID：{logid}",
   "sites.error.action": "操作没有成功，请重试。",
   "sites.error.copy": "复制失败，请手动选择文本复制。",

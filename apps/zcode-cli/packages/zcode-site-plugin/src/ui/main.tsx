@@ -3,6 +3,7 @@ import {
   PLANS_URI,
   PV24H_URI,
   type AnalyticsRange,
+  SITE_NAME_MAX_LENGTH,
   SITES_URI,
   USAGE_URI,
   type SiteCommand,
@@ -18,6 +19,7 @@ import {
   coverKey,
   errorView,
   LOG_POLL_MS,
+  mergePage,
   pv24hBatches,
   type AnalyticsPending,
   type SiteAnalytics,
@@ -34,7 +36,6 @@ import {
 import { App, type ViewActions, type ViewState } from "./views.tsx";
 
 const TOAST_MS = 2_500;
-const NAME_MAX = 100;
 
 function initialState(route: Route): ViewState {
   return {
@@ -214,17 +215,7 @@ async function start(): Promise<void> {
         () => loadList(current),
       );
     // 轮询只刷新第一页；已加载的后续页保留，按 id 合并。
-    const rest =
-      state.sites?.items.filter(
-        (site) => !sites.items.some((fresh) => fresh.id === site.id),
-      ) ?? [];
-    const keepMore = (state.sites?.items.length ?? 0) > sites.items.length;
-    update({
-      sites: {
-        items: [...sites.items, ...(keepMore ? rest : [])],
-        nextCursor: keepMore ? state.sites!.nextCursor : sites.nextCursor,
-      },
-    });
+    update({ sites: mergePage(state.sites, sites) });
     ok(current);
     loadCovers(state.sites!.items);
     loadPV24h(state.sites!.items.map((site) => site.id));
@@ -235,25 +226,23 @@ async function start(): Promise<void> {
     );
   }
 
-  async function loadSite(siteId: string, current: number): Promise<void> {
-    const [site, deployments] = await Promise.all([
+  // 修复原因（2026-12-29）：站点详情与部署详情页重复读取站点与部署列表，统一走这一入口。
+  async function readSiteAndDeployments(
+    siteId: string,
+    current: number,
+  ): Promise<[Site | undefined, Page<Deployment> | undefined]> {
+    return Promise.all([
       read<Site>(`${SITES_URI}/${siteId}`, current),
       read<Page<Deployment>>(`${SITES_URI}/${siteId}/deployments`, current),
     ]);
+  }
+
+  async function loadSite(siteId: string, current: number): Promise<void> {
+    const [site, deployments] = await readSiteAndDeployments(siteId, current);
     if (site && deployments) {
-      const more = (state.deployments?.items ?? []).filter(
-        (old) => !deployments.items.some((fresh) => fresh.id === old.id),
-      );
-      const keepMore =
-        (state.deployments?.items.length ?? 0) > deployments.items.length;
       update({
         site,
-        deployments: {
-          items: [...deployments.items, ...(keepMore ? more : [])],
-          nextCursor: keepMore
-            ? state.deployments!.nextCursor
-            : deployments.nextCursor,
-        },
+        deployments: mergePage(state.deployments, deployments),
       });
       ok(current);
     }
@@ -292,10 +281,7 @@ async function start(): Promise<void> {
   }
 
   async function loadSiteOnce(siteId: string, current: number): Promise<void> {
-    const [site, deployments] = await Promise.all([
-      read<Site>(`${SITES_URI}/${siteId}`, current),
-      read<Page<Deployment>>(`${SITES_URI}/${siteId}/deployments`, current),
-    ]);
+    const [site, deployments] = await readSiteAndDeployments(siteId, current);
     if (site) update({ site });
     if (deployments) update({ deployments });
   }
@@ -471,7 +457,7 @@ async function start(): Promise<void> {
       const site = state.site;
       const value = name.trim();
       if (!site || !state.rename) return;
-      if (!value || value.length > NAME_MAX)
+      if (!value || value.length > SITE_NAME_MAX_LENGTH)
         return update({
           rename: { saving: false, error: "sites.site.nameInvalid" },
         });

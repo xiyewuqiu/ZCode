@@ -77,7 +77,7 @@ async function main() {
   });
   if (positionals.length !== 1)
     throw new Error(
-      "Usage: node create-basic-plugin.mjs <name> [--path parent] [--with-skills] [--with-mcp] [--with-hooks] [--marketplace-path file] [--force]",
+      "Usage: node create-basic-plugin.mjs <name> [--path parent] [--with-skills] [--with-commands] [--with-mcp] [--with-hooks] [--with-scripts] [--with-assets] [--marketplace-path file] [--force]",
     );
   const root = await createPlugin({
     name: positionals[0],

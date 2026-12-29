@@ -5,6 +5,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { SITE_NAME_MAX_LENGTH } from "../contract.ts";
 import {
   ArrowUpRight,
   Check,
@@ -612,6 +613,7 @@ function LogViewer({ entries }: { entries: LogEntry[] }) {
   );
 }
 
+// 修复原因（2026-12-29）：改名对话框重复了 Dialog 的遮罩关闭与 Esc 监听，改用共享 Dialog。
 function RenameDialog({
   site,
   rename,
@@ -621,24 +623,10 @@ function RenameDialog({
 }) {
   const { t, actions } = useView();
   const [draft, setDraft] = useState(site.name);
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) =>
-      event.key === "Escape" && actions.cancelRename();
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [actions]);
   return (
-    <div
-      className="overlay"
-      onMouseDown={(event) =>
-        event.target === event.currentTarget && actions.cancelRename()
-      }
-    >
+    <Dialog onCancel={actions.cancelRename} titleId="rename-title">
       <form
-        className="dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="rename-title"
+        className="stack-4"
         onSubmit={(event) => {
           event.preventDefault();
           actions.saveRename(draft);
@@ -656,7 +644,7 @@ function RenameDialog({
             id="rename"
             className="input"
             autoFocus
-            maxLength={100}
+            maxLength={SITE_NAME_MAX_LENGTH}
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
           />
@@ -687,7 +675,7 @@ function RenameDialog({
           </button>
         </div>
       </form>
-    </div>
+    </Dialog>
   );
 }
 

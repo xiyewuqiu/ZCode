@@ -1,14 +1,14 @@
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { escapesRoot } from "./marketplace-files.mjs";
 
 const ROOT_TOKEN = "${CLAUDE_PLUGIN_ROOT}/";
 const PLACEHOLDER = /\bTODO\b|\bFIXME\b|<your[-_ ][^>]+>|YOUR_API_KEY/u;
 function outside(root, path) {
-  const value = relative(root, path);
-  return value === ".." || value.startsWith(`..${sep}`) || isAbsolute(value);
+  return escapesRoot(relative(root, path));
 }
 /** 附加完整性检查，不复制 ZCode 的 manifest schema。 */
 export async function preflightPlugin(path) {

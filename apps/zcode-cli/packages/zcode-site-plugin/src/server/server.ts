@@ -16,15 +16,15 @@ import {
   RENAME_SITE_TOOL,
   RESOURCE_MIME,
   SET_SITE_BADGE_TOOL,
+  SITE_ID_PATTERN,
+  SITE_NAME_MAX_LENGTH,
   type SitesResult,
 } from "../contract.ts";
 import type { SitesApi } from "./api.ts";
 import { readCommands } from "./commands.ts";
 import { resourcePath } from "./routes.ts";
 
-const SITE_ID = "^[1-9][0-9]{0,19}$";
-const SITE_ID_RE = new RegExp(SITE_ID);
-const MAX_NAME_LENGTH = 100;
+const SITE_ID_RE = new RegExp(SITE_ID_PATTERN);
 // 前缀由服务端规范化（小写、非 [a-z0-9] 变 -、截断 30），这里只挡明显过长的输入。
 
 // 页面里点「复制」不弹授权：宿主据此给 iframe 加 allow="clipboard-write"。
@@ -41,8 +41,8 @@ const TOOLS = [
     inputSchema: {
       type: "object" as const,
       properties: {
-        siteId: { type: "string", pattern: SITE_ID },
-        name: { type: "string", minLength: 1, maxLength: MAX_NAME_LENGTH },
+        siteId: { type: "string", pattern: SITE_ID_PATTERN },
+        name: { type: "string", minLength: 1, maxLength: SITE_NAME_MAX_LENGTH },
       },
       required: ["siteId", "name"],
       additionalProperties: false,
@@ -61,7 +61,7 @@ const TOOLS = [
     inputSchema: {
       type: "object" as const,
       properties: {
-        siteId: { type: "string", pattern: SITE_ID },
+        siteId: { type: "string", pattern: SITE_ID_PATTERN },
         hidden: { type: "boolean" },
       },
       required: ["siteId", "hidden"],
@@ -81,7 +81,7 @@ const TOOLS = [
       "Permanently delete a ZCode Sites site: its address returns 404 at once and it cannot be restored.",
     inputSchema: {
       type: "object" as const,
-      properties: { siteId: { type: "string", pattern: SITE_ID } },
+      properties: { siteId: { type: "string", pattern: SITE_ID_PATTERN } },
       required: ["siteId"],
       additionalProperties: false,
     },
@@ -105,7 +105,7 @@ export interface SitesServerOptions {
 
 /**
  * 不写 server instructions：模型不该知道这个 server，读资源也没有面向模型的工具。
- * 读走资源，宿主处理页面的资源读取时不经过工具审批，轮询不会弹窗；写走工具（改名、角标、改前缀、删除），经宿主现有审批链。
+ * 读走资源，宿主处理页面的资源读取时不经过工具审批，轮询不会弹窗；写走工具（改名、角标、删除），经宿主现有审批链。
  */
 export function createSitesServer(options: SitesServerOptions): Server {
   const server = new Server(
