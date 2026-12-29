@@ -1,6 +1,7 @@
 import { UNPHASED_ID } from "./constants.js";
 import type { OrderEvent, PhaseInfo } from "./causality-order.js";
 import { KIND_RANK, reduceOrdering, type OrderKind } from "./causality-reduce.js";
+import { weakest } from "./causality-graph-lanes.js";
 import type { CausalityGraph, Certainty, OrderEdge, Phase, Step } from "./causality-graph.js";
 
 /**
@@ -374,8 +375,4 @@ function dedupePhaseFacts(facts: readonly PhaseSourceFact[]): PhaseSourceFact[] 
     if (fact.certainty === "maybe") existing.certainty = "maybe";
   }
   return [...byPair.values()];
-}
-
-function weakest(values: readonly Certainty[]): Certainty {
-  return values.includes("maybe") ? "maybe" : "always";
 }

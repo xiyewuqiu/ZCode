@@ -26,7 +26,10 @@ const settlement = await runWorkflowScript({
   signal,                     // 可选：AbortSignal
   timeoutMs,                  // 可选：墙钟超时
 });
-// settlement: { status: "completed", artifact } | { status: "failed", error } | { status: "cancelled" }
+// settlement:
+//   | { status: "completed", artifact }
+//   | { status: "errored", error }
+//   | { status: "stopped", reason, supersededBy?, error? }
 ```
 
 ## 架构
@@ -54,8 +57,10 @@ world-read）/ `event`（log）/ `complete`；parent→child：`response`。
 
 ## 失败裁决与取舍
 
-- run 的裁决归引擎所有。终结失败（脚本抛错 / 子进程崩溃 / 超时 / 协议损坏）都调
-  `engine.fail(error)`——结算 `failed`、driver 侧取消在飞 ask、journal 记 `dwf_run.status =
-  "failed"` + `failure_json`，journal 与调用方看到的结果一致。abort 信号是唯一的"真取消"，
-  调 `engine.cancel()`（结算 `cancelled`，可 resume）。harness 侧的 first-wins finalize 只管
-  子进程清理（清 timer、关 stdin、kill child），不自造结算。
+- run 的裁决归引擎所有。脚本抛错（`complete(ok:false)`）与引擎自身的 run 级失败只走
+  `engine.fail(error)`——逻辑结算 `errored`、driver 侧取消在飞 ask、journal 落终态 +
+  `failure_json`。宿主侧故障（spawn/入口文件失败、子进程崩溃、墙钟超时、协议损坏）走
+  `engine.stop("interrupted", WorkflowError("Interrupted", …))`——结算 `stopped(interrupted)`，
+  可 resume。abort 信号才是"真取消"：按 `signal.reason` 走
+  `engine.stop("model" | "interrupted" | "superseded" | "user")`，结算 `stopped(reason)`。
+  harness 侧的 first-wins finalize 只管子进程清理（清 timer、关 stdin、kill child），不自造结算。

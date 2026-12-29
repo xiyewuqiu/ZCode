@@ -17,6 +17,7 @@ import {
   resolveDefaultCustomCommandRoots,
   type CustomCommandRootResolutionOptions,
 } from "./roots.js";
+import { extractFrontmatter, parseScalar } from "../plugins/markdown-frontmatter.js";
 
 const COMMAND_EXTENSION = ".md";
 const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_:-]{0,63}$/;
@@ -283,16 +284,6 @@ function normalizeCommandName(name: string): string {
   return name.trim().replace(/^\/+/, "").toLowerCase();
 }
 
-function extractFrontmatter(content: string): string | null {
-  const normalized = content.replace(/^\uFEFF/, "");
-  if (!normalized.startsWith("---")) return null;
-  const lines = normalized.split(/\r?\n/);
-  if (lines[0]?.trim() !== "---") return null;
-  const endIndex = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
-  if (endIndex <= 0) return null;
-  return lines.slice(1, endIndex).join("\n");
-}
-
 function stripFrontmatter(content: string): string {
   const normalized = content.replace(/^\uFEFF/, "");
   if (!normalized.startsWith("---")) return content;
@@ -335,19 +326,6 @@ function parseFlatYaml(
   }
 
   return { keys, values };
-}
-
-function parseScalar(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return undefined;
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
-  }
-  return trimmed;
 }
 
 function parseBoolean(value: string | undefined): boolean {

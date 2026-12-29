@@ -544,11 +544,10 @@ export class WorkflowEngine implements WorkflowHostApi, WorkflowReportSink {
   }
 
   /**
-   * 外部失败：complete 的失败对偶。harness 用它把子进程 `{complete, ok:false, error}`（脚本抛出）、
-   * 子进程崩溃、墙钟超时、NDJSON 解析失败等都归为 run 失败，
-   * 而非伪装成 cancel——否则 journal 的 failure 与调用方看到的结果会分叉。
-   * 走内部 failRun 路径：first-wins（对 complete/cancel/内部失败）、driver 侧取消在飞 ask、
-   * journal run 状态 failed + failure_json、发 run-failure 事件、settled 结算为 failed。
+   * 外部失败：complete 的失败对偶。harness 用它把子进程 `{complete, ok:false, error}`（脚本抛出）
+   * 归为脚本失败（沙箱/超时/协议损坏等宿主侧故障走 `stop("interrupted")`）。
+   * 走内部 failRun 路径：first-wins（对 complete/stop/内部失败）、driver 侧取消在飞 ask、
+   * journal 落 `errored` + failure_json、发 `run-settled(errored)` 事件、settled 结算为 `errored`。
    */
   fail(error: WorkflowError): void {
     this.failRun(error);

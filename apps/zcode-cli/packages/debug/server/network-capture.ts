@@ -402,7 +402,7 @@ function durationMs(start: string, end: string): number {
   return Math.max(0, new Date(end).getTime() - new Date(start).getTime());
 }
 
-function parsePositiveInteger(value?: string): number | undefined {
+export function parsePositiveInteger(value?: string): number | undefined {
   if (!value) return undefined;
   const parsed = Number(value);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;

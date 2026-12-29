@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
-import type { NodeReplRequestMeta, NodeReplSession } from "@zcode/core";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { NodeReplRequestMeta, NodeReplSession } from "@zcode/core/repl";
+import type { CallToolResult } from "@modelcontextprotocol/server";
 
 export const NODE_REPL_CUA_BRIDGE_SYMBOL = Symbol.for("zcode.node-repl.computer-use-bridge");
 export const CUA_UNAVAILABLE_IN_SUBAGENT_MESSAGE = "Computer Use is not available in subagent";

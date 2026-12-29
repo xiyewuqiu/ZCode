@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { access, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 
@@ -146,6 +146,16 @@ export function validateUninstallTarget(
 
 export async function canonicalExistingPath(pathValue: string): Promise<string> {
   return await realpath(pathValue);
+}
+
+/** 路径存在且当前身份可访问；打包与运行时多处共用同一判定。 */
+export async function pathExists(path: string): Promise<boolean> {
+  try {
+    await access(path);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function assertServerDataRoot(serverRoot: string): string {

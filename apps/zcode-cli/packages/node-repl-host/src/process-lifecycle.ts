@@ -1,3 +1,6 @@
+import { realpath } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+
 const processGuardInstalled = new WeakSet<object>();
 const OUTPUT_CLOSED_ERROR_CODES = new Set([
   "EPIPE",
@@ -96,5 +99,3 @@ export async function isDirectMcpEntrypoint(
     return false;
   }
 }
-import { realpath } from "node:fs/promises";
-import { fileURLToPath } from "node:url";

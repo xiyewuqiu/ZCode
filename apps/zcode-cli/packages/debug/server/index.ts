@@ -10,6 +10,7 @@ import { inspectTrace, listTraces } from "./analyzer.js";
 import {
   createNetworkCaptureServiceFromEnv,
   disabledNetworkCaptureStatus,
+  parsePositiveInteger,
   type NetworkCaptureService,
 } from "./network-capture.js";
 import { createObservationEventStream } from "./observation-events.js";
@@ -137,12 +138,6 @@ function queryToOptions(query: Record<string, string>): ObservationOptions {
     projectId: query.projectId || undefined,
     limit: parsePositiveInteger(query.limit),
   };
-}
-
-function parsePositiveInteger(value?: string): number | undefined {
-  if (!value) return undefined;
-  const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 function createNetworkEventStream(

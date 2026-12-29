@@ -2,6 +2,7 @@ import { access, chmod, cp, mkdir, readFile, realpath, rm, stat } from "node:fs/
 import { builtinModules } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { ServerTarget } from "../runtime/manifest.js";
+import { pathExists } from "../runtime/paths.js";
 
 const NODE_BUILTIN_MODULES = new Set(builtinModules);
 const CONTEXT_ENGINE_PACKAGE = "@zcode/context-engine";
@@ -282,15 +283,6 @@ export async function pruneKoffiRuntime(
       recursive: true,
       dereference: true,
     });
-  }
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
   }
 }
 

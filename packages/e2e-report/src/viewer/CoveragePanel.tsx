@@ -1,6 +1,5 @@
-import type { ReactNode } from "react";
 import type { UIRendererCoverageSummary } from "../shared/types.js";
-import { formatNumber } from "./format.js";
+import { formatNumber, Panel } from "./format.js";
 
 export function CoveragePanel({
   coverage,
@@ -132,23 +131,6 @@ function CoverageMetric({
       <strong>{total ? formatNumber(total.pct, "%") : "n/a"}</strong>
       <small>{total ? `${total.covered}/${total.total}` : "not mapped"}</small>
     </div>
-  );
-}
-
-function Panel(props: {
-  children: ReactNode;
-  meta?: string;
-  title: string;
-  wide?: boolean;
-}) {
-  return (
-    <section className={props.wide ? "panel wide" : "panel"}>
-      <div className="panelHeader">
-        <h2>{props.title}</h2>
-        {props.meta ? <span>{props.meta}</span> : null}
-      </div>
-      {props.children}
-    </section>
   );
 }
 

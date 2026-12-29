@@ -15,9 +15,14 @@ bridge（Browser Use、Computer Use）都在这里。
 注册侧本来就已经收在 CLI 核心（`bootstrap/src/app/built-in-node-repl.ts`，判据是
 「bua 或 cua 任一启用」），缺的一直是**产物归属**。这个包把源码归位。
 
-## 产物仍由插件包携带
+## 产物归属与打包
 
-`dist/mcp/server.js` 与 `scripts/computer-use-client.mjs` 在 SEA 发布清单
-（`OFFICIAL_BROWSER_USE_REQUIRED_SEED_PATHS`）里，路径不能动。所以 browser-use 的构建从本
-包的 `src/server.ts` 打包产出，CUA 的 client/docs 副本由构建脚本生成而非手工维护。
-把产物也搬出插件根目录，需要同时改 SEA 清单与 bootstrap 的 hostPackage 解析，是独立一步。
+`dist/mcp/server.js` 由本包自己的 `scripts/build.mjs` 从 `src/server.ts` 打包产出，并写出
+`dist/build-identity.json`（内嵌的 CUA Helper build id 发生变化时供 bootstrap 复核 seed 缓存）。
+SEA / 桌面 seed 清单把 `node-repl-host` 作为独立官方插件单元
+（`OFFICIAL_NODE_REPL_HOST_PLUGIN_NAME` / `OFFICIAL_NODE_REPL_HOST_REQUIRED_SEED_PATHS`）携带该产物，
+`resolveBuiltInNodeReplMcpServers` 从注册结果中的 `OFFICIAL_NODE_REPL_HOST_PLUGIN_ID` 解析宿主。
+
+browser-use 的构建只产出自己的 `scripts/browser-client.mjs`；CUA 的
+`scripts/computer-use-client.mjs` 与文档归 `zcode-cua-plugin`（`OFFICIAL_CUA_REQUIRED_SEED_PATHS`）。
+宿主产物不再借道 browser-use 插件根目录。

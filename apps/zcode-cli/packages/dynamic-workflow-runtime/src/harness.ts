@@ -20,10 +20,12 @@
  *     │◀────── complete(ok,value) ──│  脚本 return
  *     │  engine.complete(value) → settled=completed
  *
- * 失败/取消：run 的裁决归引擎所有。终结失败（脚本抛错 error-complete、子进程崩溃/非零退出、
- * 墙钟超时、子进程行 JSON 解析失败）都调 `engine.fail(error)`（结算 failed + journal failure_json）；
- * abort 信号是唯一的"真取消"，调 `engine.stop(initiator)`（结算 stopped；`signal.reason` 为
- * `"model"` 即主代理 TaskStop，`"interrupted"` 即宿主 App 关闭时停下自己拥有的 run，否则算用户）。引擎自身的 run 级失败
+ * 失败/取消：run 的裁决归引擎所有。脚本抛错（error-complete）走 `engine.fail(error)`
+ * （逻辑结算 `errored` + journal failure_json）；宿主侧故障（子进程无法启动/崩溃/非零退出、
+ * 墙钟超时、NDJSON 解析或形状损坏）走 `engine.stop("interrupted", WorkflowError Interrupted)`
+ * （结算 `stopped(interrupted)`，可 resume）；abort 信号是唯一的"真取消"，调
+ * `engine.stop(initiator)`（`signal.reason` 为 `"model"` 即主代理 TaskStop，
+ * `"interrupted"` 即宿主 App 关闭时停下自己拥有的 run，否则算用户）。引擎自身的 run 级失败
  * （reportCap/inputHash/unknownActor）同样经 engine.settled 冒出。harness 侧的 first-wins
  * finalize 只管子进程清理（清 timer、关 stdin、kill child），不自造结算。
  */
@@ -120,7 +122,7 @@ export interface RunWorkflowOptions {
   worldRunCommands?: ReadonlySet<string>;
   /** 注入的 schema 校验器（引擎不 import schema 实现）。 */
   validate: ValidateFn;
-  /** 外部取消信号：中止在飞 ask 并 kill 子进程，run 结算 cancelled。 */
+  /** 外部取消信号：中止在飞 ask 并 kill 子进程，run 结算 `stopped`（reason 见模块注释）。 */
   signal?: AbortSignal;
   /**
    * 活体控制面的绑定口（见 {@link RunControlBinding}）。与 `signal` 同一条缝递进来：
@@ -128,7 +130,7 @@ export interface RunWorkflowOptions {
    * 没有控制面（集成测试、snippet 执行）。
    */
   control?: RunControlBinding;
-  /** 墙钟超时（ms）：到点 kill 子进程，run 结算 failed。缺省不限。 */
+  /** 墙钟超时（ms）：到点 kill 子进程，run 结算 `stopped(interrupted)`（可 resume）。缺省不限。 */
   timeoutMs?: number;
   /** 子进程堆上限（MB），映射为 `--max-old-space-size`。缺省 256。 */
   maxOldSpaceSizeMb?: number;
@@ -383,8 +385,8 @@ function bridge(deps: BridgeDeps): Promise<RunSettlement> {
       resolve(settlement);
     };
 
-    // 终结失败（脚本抛错 / 子进程崩溃 / 超时 / 协议损坏）都是 run 失败：交给引擎的公有 fail()，
-    // 由它 first-wins 结算、driver 侧取消在飞 ask、journal 记 failed + failure_json——run 的裁决
+    // 脚本失败（脚本抛错 / createActor 失败）都是 run 失败：交给引擎的公有 fail()，
+    // 由它 first-wins 结算 errored、driver 侧取消在飞 ask、journal 落终态 + failure_json——run 的裁决
     // 归引擎所有，journal 与调用方看到的结果不分叉。子进程清理由 finalize（经 engine.settled）负责。
     const failRun = (error: WorkflowError): void => {
       if (finalized) return;

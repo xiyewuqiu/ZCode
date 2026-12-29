@@ -1,10 +1,10 @@
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReleaseManifest } from "../contracts.js";
 import { ComponentCache } from "./componentCache.js";
 import { currentServerTarget, serverRuntimeManifestSchema } from "./manifest.js";
-import type { ServerLayout } from "./paths.js";
+import { pathExists, type ServerLayout } from "./paths.js";
 import { fetchReleaseCatalog, fetchReleaseJson, ReleaseDownloader } from "./releaseDownload.js";
 import { ReleaseInstaller } from "./releaseInstaller.js";
 import { ReleaseManager } from "./releaseManager.js";
@@ -13,10 +13,6 @@ export type UpdatePreparation =
   | { status: "up-to-date"; version: string }
   | { status: "prepared"; version: string; discard: () => Promise<void> }
   | { status: "prepared-offline"; version: string };
-
-async function pathExists(path: string): Promise<boolean> {
-  return await access(path).then(() => true, () => false);
-}
 
 function sameRelease(left: ReleaseManifest | null, right: ReleaseManifest): boolean {
   return left?.version === right.version && left.releaseDir === right.releaseDir;

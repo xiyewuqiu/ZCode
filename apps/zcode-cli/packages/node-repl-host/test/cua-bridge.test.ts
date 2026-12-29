@@ -1,6 +1,6 @@
 import { createConnection } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/server";
 import type { ComputerUseRuntime } from "@zcode/zcode-cua";
 import { createComputerUseBridgeGlobals, NODE_REPL_CUA_BRIDGE_SYMBOL } from "../src/cua-bridge.js";
 import { createNodeReplCuaBroker, type NodeReplCuaBroker } from "../src/cua-broker.js";

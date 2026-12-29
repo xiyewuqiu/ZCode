@@ -1,4 +1,4 @@
-import { access, readFile, readdir, rm } from "node:fs/promises";
+import { readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
   createDaemonServiceDescriptor,
@@ -7,7 +7,7 @@ import {
   unregisterService,
   type ServicePlatform,
 } from "../platform/serviceManager.js";
-import { resolveCanonicalServerRoot, type ServerLayout } from "./paths.js";
+import { pathExists, resolveCanonicalServerRoot, type ServerLayout } from "./paths.js";
 
 export async function unregisterInstalledService(layout: ServerLayout): Promise<void> {
   const platform = currentServicePlatform();
@@ -52,15 +52,6 @@ async function resolveLegacyServiceRegistration(layout: ServerLayout): Promise<{
 
 function currentServicePlatform(): ServicePlatform {
   return process.platform === "darwin" || process.platform === "linux" ? process.platform : "win32";
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 async function legacyDescriptorBelongsToRoot(

@@ -10,10 +10,9 @@ import {
   type ChartOptions,
   type TooltipItem,
 } from "chart.js";
-import type { ReactNode } from "react";
 import { Line } from "react-chartjs-2";
 import type { PerformanceTrends, TrendSeries } from "./trendData.js";
-import { formatNumber } from "./format.js";
+import { formatNumber, Panel } from "./format.js";
 
 ChartJS.register(
   CategoryScale,
@@ -86,23 +85,6 @@ function TrendLinePanel({
         <EmptyText text="没有可绘制的时间序列采样。" />
       )}
     </Panel>
-  );
-}
-
-function Panel(props: {
-  children: ReactNode;
-  meta?: string;
-  title: string;
-  wide?: boolean;
-}) {
-  return (
-    <section className={props.wide ? "panel wide" : "panel"}>
-      <div className="panelHeader">
-        <h2>{props.title}</h2>
-        {props.meta ? <span>{props.meta}</span> : null}
-      </div>
-      {props.children}
-    </section>
   );
 }
 

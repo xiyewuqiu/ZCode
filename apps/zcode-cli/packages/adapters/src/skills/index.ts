@@ -16,6 +16,12 @@ import type {
 import { SkillNotFoundError } from "@zcode/contracts";
 import { resolveDefaultSkillRoots, type SkillRootResolutionOptions } from "./roots.js";
 import { scanSkillFilesUnderRoot, type ScanSkillFilesOptions } from "./scan.js";
+import {
+  extractFrontmatter,
+  parseBlockScalarStyle,
+  parseScalar,
+  readBlockScalar,
+} from "../plugins/markdown-frontmatter.js";
 
 const MAX_DESCRIPTION_LENGTH = 1024;
 const HIGH_SURROGATE_MIN = 0xd800;
@@ -343,16 +349,6 @@ export async function readSkillContent(
   };
 }
 
-function extractFrontmatter(content: string): string | null {
-  const normalized = content.replace(/^\uFEFF/, "");
-  if (!normalized.startsWith("---")) return null;
-  const lines = normalized.split(/\r?\n/);
-  if (lines[0]?.trim() !== "---") return null;
-  const endIndex = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
-  if (endIndex <= 0) return null;
-  return lines.slice(1, endIndex).join("\n");
-}
-
 function stripFrontmatter(content: string): string {
   const normalized = content.replace(/^\uFEFF/, "");
   if (!normalized.startsWith("---")) return content;
@@ -403,80 +399,6 @@ function parseFlatYaml(
   }
 
   return { values, keys };
-}
-
-function parseBlockScalarStyle(value: string): "folded" | "literal" | null {
-  if (/^>[+-]?$/.test(value)) return "folded";
-  if (/^\|[+-]?$/.test(value)) return "literal";
-  return null;
-}
-
-function readBlockScalar(
-  lines: string[],
-  startIndex: number,
-  style: "folded" | "literal",
-): { value: string; nextIndex: number } {
-  const rawLines: string[] = [];
-  let index = startIndex;
-  while (index < lines.length) {
-    const line = lines[index] ?? "";
-    if (line.trim().length > 0 && !/^\s/.test(line)) {
-      break;
-    }
-    rawLines.push(line);
-    index += 1;
-  }
-
-  const indent = rawLines.reduce<number | null>((current, line) => {
-    if (line.trim().length === 0) return current;
-    const lineIndent = leadingWhitespaceLength(line);
-    return current === null ? lineIndent : Math.min(current, lineIndent);
-  }, null);
-  const contentLines = rawLines.map((line) =>
-    line.trim().length === 0 ? "" : line.slice(indent ?? 0),
-  );
-  return {
-    value: style === "folded" ? foldBlockScalarLines(contentLines) : contentLines.join("\n").trim(),
-    nextIndex: index,
-  };
-}
-
-function leadingWhitespaceLength(value: string): number {
-  const match = /^(\s*)/.exec(value);
-  return match?.[1]?.length ?? 0;
-}
-
-function foldBlockScalarLines(lines: string[]): string {
-  const paragraphs: string[] = [];
-  let current: string[] = [];
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) {
-      if (current.length > 0) {
-        paragraphs.push(current.join(" "));
-        current = [];
-      }
-      continue;
-    }
-    current.push(trimmed);
-  }
-  if (current.length > 0) {
-    paragraphs.push(current.join(" "));
-  }
-  return paragraphs.join("\n").trim();
-}
-
-function parseScalar(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  const trimmed = value.trim();
-  if (trimmed.length === 0) return undefined;
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1).trim();
-  }
-  return trimmed;
 }
 
 function truncateDescription(value: string, maxLength: number): string {

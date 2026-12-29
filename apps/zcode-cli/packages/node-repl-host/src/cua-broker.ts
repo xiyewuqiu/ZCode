@@ -10,7 +10,7 @@ import type {
 import type { Logger } from "@zcode/contracts";
 import type { NodeReplCuaAppIdentity, NodeReplRequestMeta } from "@zcode/core/repl";
 import { CUA_APP_ASSOCIATIONS_META_KEY } from "@zcode/zcode-cua/host-display-contract";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/server";
 import type { NodeReplCallLedger } from "./call-ledger/contract.js";
 import { CUA_UNAVAILABLE_IN_SUBAGENT_MESSAGE } from "./cua-bridge.js";
 

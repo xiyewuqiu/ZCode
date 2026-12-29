@@ -14,6 +14,7 @@ import type {
   ModelAttemptSpanWriter,
   ModelCallSpanWriter,
   ModelExecutionTelemetryPort,
+  ProviderEndpointIdentity,
   TelemetryIdentitySnapshot,
   TelemetryResourceContext,
   ToolExecutionSpanWriter,
@@ -23,7 +24,6 @@ import type {
   ModelRequestFailedStatusEvent,
   ModelStatusSink,
 } from "@zcode/contracts/model";
-import type { ProviderEndpointIdentity } from "@zcode/contracts/telemetry";
 
 const NOOP_SCOPE = {
   captureCausation: () => undefined,

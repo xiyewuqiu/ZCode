@@ -11,7 +11,7 @@
  *   - 目录里由本模块写一份 `.gitignore`（`*`），只在缺席时写一次，绝不碰项目自己的 `.gitignore`；
  *   - 项目目录写不进（只读 checkout、cwd 不存在、`.zcode` 是个普通文件…）→ 回落到
  *     `os.tmpdir()/zcode-workflow-runs/` 并经 `onWarning` 报一声，run 照常启动。回落也失败就抛，
- *     由 harness 归一成 failed 结算。
+ *     由 harness 归一成 `stopped(interrupted)` 结算。
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";

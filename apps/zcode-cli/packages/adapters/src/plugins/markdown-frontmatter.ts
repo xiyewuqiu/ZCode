@@ -25,7 +25,7 @@ export async function readMarkdownFrontmatters(paths: string[], materials?: Plug
  *
  * 插件市场详情 (plugins/describe) 用一行正则读 `name`/`description` 时，遇到
  * `description: >` 这类块标量时会把指示符 `>` 当成描述本体，导致技能列表里每项描述只剩一个 `>`。
- * 这里复用与 skills adapter 同款的块标量解析规则（见 skills/index.ts），把后续缩进行
+ * 这里与 skills / commands adapter 共用本模块的 frontmatter 抽取与块标量解析规则，把后续缩进行
  * 正确折叠/拼接成完整描述；缺失 frontmatter 或无对应键时按「省略」优雅降级，绝不伪造。
  *
  * 仅提取 name / description 两个标量键（与 skills/commands 详情展示所需一致），不做完整 YAML 解析。
@@ -64,7 +64,7 @@ export function parseMarkdownFrontmatter(content: string): {
   return result;
 }
 
-function extractFrontmatter(content: string): string | null {
+export function extractFrontmatter(content: string): string | null {
   const normalized = content.replace(/^﻿/, "");
   if (!normalized.startsWith("---")) return null;
   const lines = normalized.split(/\r?\n/);
@@ -100,13 +100,13 @@ function parseFlatYamlScalars(frontmatter: string): Record<string, string> {
   return values;
 }
 
-function parseBlockScalarStyle(value: string): "folded" | "literal" | null {
+export function parseBlockScalarStyle(value: string): "folded" | "literal" | null {
   if (/^>[+-]?$/.test(value)) return "folded";
   if (/^\|[+-]?$/.test(value)) return "literal";
   return null;
 }
 
-function readBlockScalar(
+export function readBlockScalar(
   lines: string[],
   startIndex: number,
   style: "folded" | "literal",
@@ -158,7 +158,7 @@ function foldBlockScalarLines(lines: string[]): string {
   return paragraphs.join("\n").trim();
 }
 
-function parseScalar(value: string | undefined): string | undefined {
+export function parseScalar(value: string | undefined): string | undefined {
   if (value === undefined) return undefined;
   const trimmed = value.trim();
   if (trimmed.length === 0) return undefined;

@@ -21,6 +21,7 @@ import {
   formatDateTime,
   formatDuration,
   formatNumber,
+  Panel,
 } from "./format.js";
 import { loadReportSummary } from "./reportData.js";
 import { loadPerformanceTrends } from "./trendData.js";
@@ -225,23 +226,6 @@ function InfoPanel({ rows, title }: { rows: Array<[string, string]>; title: stri
         ))}
       </dl>
     </Panel>
-  );
-}
-
-function Panel(props: {
-  children: ReactNode;
-  meta?: string;
-  title: string;
-  wide?: boolean;
-}) {
-  return (
-    <section className={props.wide ? "panel wide" : "panel"}>
-      <div className="panelHeader">
-        <h2>{props.title}</h2>
-        {props.meta ? <span>{props.meta}</span> : null}
-      </div>
-      {props.children}
-    </section>
   );
 }
 

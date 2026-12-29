@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
-import { access, chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -12,20 +12,12 @@ import {
   supportedServerTargets,
   type ServerTarget,
 } from "../runtime/manifest.js";
+import { pathExists } from "../runtime/paths.js";
 import { stageRelease } from "./stage.js";
 import { resolveNodeDistBase } from "./nodeDistMirror.js";
 import { resolveHostTarCommand } from "./tarCommand.js";
 
 const log = (...args: unknown[]): void => console.log("[stage]", ...args);
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 async function findRepoRoot(startDir: string): Promise<string> {
   let current = resolve(startDir);
